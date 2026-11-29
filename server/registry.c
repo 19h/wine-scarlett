@@ -1657,12 +1657,287 @@ static int get_prefix_len( struct key *key, const char *name, struct file_load_i
 
 /* load all the keys from the input file */
 /* prefix_len is the number of key name prefixes to skip, or -1 for autodetection */
+/* binary NT REGF hive parser (supports clean regf 1.3-1.6 hives up to 4 MiB) */
+#define REGF_HEADER_SIZE   0x1000
+#define REGF_MAX_HIVE_SIZE (4 * 1024 * 1024)
+#define REGF_MAX_DEPTH     64
+
+static unsigned short regf_u16( const unsigned char *p )
+{
+    return (unsigned short)p[0] | ((unsigned short)p[1] << 8);
+}
+
+static unsigned int regf_u32( const unsigned char *p )
+{
+    return (unsigned int)p[0] | ((unsigned int)p[1] << 8) |
+           ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
+}
+
+static unsigned long long regf_u64( const unsigned char *p )
+{
+    return (unsigned long long)regf_u32( p ) | ((unsigned long long)regf_u32( p + 4 ) << 32);
+}
+
+static const unsigned char *regf_cell( const unsigned char *bins, size_t bins_len,
+                                       unsigned int offset, size_t *cell_len )
+{
+    int signed_size;
+    size_t size;
+
+    if (offset == 0xffffffff || (offset & 7) || offset + 4 > bins_len) return NULL;
+    signed_size = (int)regf_u32( bins + offset );
+    if (signed_size >= 0) return NULL; /* free cell */
+    size = (size_t)(-signed_size);
+    if (size < 8 || (size & 7) || offset + size > bins_len) return NULL;
+    *cell_len = size - 4;
+    return bins + offset + 4;
+}
+
+static WCHAR *regf_decode_name( const unsigned char *src, size_t byte_len, int compressed,
+                                data_size_t *out_bytes )
+{
+    WCHAR *buf;
+    size_t i;
+
+    if (compressed)
+    {
+        if (!(buf = mem_alloc( byte_len * sizeof(WCHAR) ))) return NULL;
+        for (i = 0; i < byte_len; i++) buf[i] = src[i];
+        *out_bytes = byte_len * sizeof(WCHAR);
+        return buf;
+    }
+    if (byte_len & 1) return NULL;
+    if (!(buf = mem_alloc( byte_len ))) return NULL;
+    for (i = 0; i < byte_len / 2; i++) buf[i] = regf_u16( src + i * 2 );
+    *out_bytes = byte_len;
+    return buf;
+}
+
+static void regf_load_values( struct key *key, const unsigned char *bins, size_t bins_len,
+                              unsigned int val_count, unsigned int val_list_off )
+{
+    size_t list_len;
+    const unsigned char *list;
+    unsigned int i;
+
+    if (!val_count || val_list_off == 0xffffffff) return;
+    if (!(list = regf_cell( bins, bins_len, val_list_off, &list_len ))) return;
+    if (list_len < (size_t)val_count * 4) return;
+
+    for (i = 0; i < val_count; i++)
+    {
+        unsigned int vk_off = regf_u32( list + i * 4 );
+        size_t vk_len, data_cell_len;
+        const unsigned char *vk = regf_cell( bins, bins_len, vk_off, &vk_len );
+        unsigned short name_len, flags;
+        unsigned int raw_data_len, data_off, type;
+        int is_inline;
+        data_size_t data_len, wname_len = 0;
+        const unsigned char *data_ptr = NULL;
+        WCHAR *wname = NULL;
+        struct unicode_str ustr;
+
+        if (!vk || vk_len < 20 || vk[0] != 'v' || vk[1] != 'k') continue;
+        name_len = regf_u16( vk + 2 );
+        raw_data_len = regf_u32( vk + 4 );
+        data_off = regf_u32( vk + 8 );
+        type = regf_u32( vk + 12 );
+        flags = regf_u16( vk + 16 );
+        if (20 + name_len > vk_len) continue;
+
+        is_inline = (raw_data_len & 0x80000000u) != 0;
+        data_len = raw_data_len & 0x7fffffffu;
+
+        if (is_inline)
+        {
+            if (data_len > 4) continue;
+            data_ptr = vk + 8;
+        }
+        else if (data_len > 0)
+        {
+            data_ptr = regf_cell( bins, bins_len, data_off, &data_cell_len );
+            if (!data_ptr || data_cell_len < data_len) continue;
+        }
+
+        if (name_len)
+        {
+            wname = regf_decode_name( vk + 20, name_len, (flags & 1) != 0, &wname_len );
+            if (!wname) continue;
+        }
+
+        ustr.str = wname;
+        ustr.len = wname_len;
+        set_value( key, ustr, type, data_ptr, data_len );
+        free( wname );
+    }
+}
+
+static void regf_load_nk( struct key *parent, const unsigned char *bins, size_t bins_len,
+                          unsigned int nk_off, int is_root, int depth );
+
+static void regf_load_subkey_list( struct key *parent, const unsigned char *bins, size_t bins_len,
+                                   unsigned int list_off, int depth )
+{
+    size_t list_len;
+    const unsigned char *list;
+    unsigned short count, i;
+
+    if (list_off == 0xffffffff || depth >= REGF_MAX_DEPTH) return;
+    if (!(list = regf_cell( bins, bins_len, list_off, &list_len ))) return;
+    if (list_len < 4) return;
+    count = regf_u16( list + 2 );
+
+    if ((list[0] == 'l' && list[1] == 'f') || (list[0] == 'l' && list[1] == 'h'))
+    {
+        if (list_len < 4 + (size_t)count * 8) return;
+        for (i = 0; i < count; i++)
+            regf_load_nk( parent, bins, bins_len, regf_u32( list + 4 + i * 8 ), 0, depth + 1 );
+    }
+    else if (list[0] == 'l' && list[1] == 'i')
+    {
+        if (list_len < 4 + (size_t)count * 4) return;
+        for (i = 0; i < count; i++)
+            regf_load_nk( parent, bins, bins_len, regf_u32( list + 4 + i * 4 ), 0, depth + 1 );
+    }
+    else if (list[0] == 'r' && list[1] == 'i')
+    {
+        if (list_len < 4 + (size_t)count * 4) return;
+        for (i = 0; i < count; i++)
+            regf_load_subkey_list( parent, bins, bins_len, regf_u32( list + 4 + i * 4 ), depth + 1 );
+    }
+}
+
+static void regf_load_nk( struct key *parent, const unsigned char *bins, size_t bins_len,
+                          unsigned int nk_off, int is_root, int depth )
+{
+    size_t nk_len;
+    const unsigned char *nk;
+    unsigned short flags, name_len;
+    unsigned int subkey_count, subkey_list_off, val_count, val_list_off;
+    timeout_t modif;
+    struct key *target = parent;
+
+    if (depth >= REGF_MAX_DEPTH) return;
+    if (!(nk = regf_cell( bins, bins_len, nk_off, &nk_len ))) return;
+    if (nk_len < 76 || nk[0] != 'n' || nk[1] != 'k') return;
+
+    flags = regf_u16( nk + 2 );
+    modif = (timeout_t)regf_u64( nk + 4 );
+    subkey_count = regf_u32( nk + 20 );
+    subkey_list_off = regf_u32( nk + 28 );
+    val_count = regf_u32( nk + 36 );
+    val_list_off = regf_u32( nk + 40 );
+    name_len = regf_u16( nk + 72 );
+    if (76 + name_len > nk_len) return;
+
+    if (!is_root)
+    {
+        data_size_t wname_len = 0;
+        WCHAR *wname = regf_decode_name( nk + 76, name_len, (flags & 0x20) != 0, &wname_len );
+        struct unicode_str ustr;
+        if (!wname) return;
+        ustr.str = wname;
+        ustr.len = wname_len;
+        target = create_key_recursive( parent, ustr, modif ? modif : current_time );
+        free( wname );
+        if (!target) return;
+    }
+    else if (modif)
+    {
+        update_key_time( target, modif );
+    }
+
+    regf_load_values( target, bins, bins_len, val_count, val_list_off );
+    if (subkey_count) regf_load_subkey_list( target, bins, bins_len, subkey_list_off, depth );
+    if (!is_root) release_object( target );
+}
+
+static void load_regf_hive( struct key *key, FILE *f )
+{
+    unsigned char *buf = NULL;
+    size_t file_size, read_len, bins_len, pos = 0;
+    unsigned int minor, root_off, checksum = 0, stored_checksum, i;
+
+    if (fseek( f, 0, SEEK_END ) != 0)
+    {
+        set_error( STATUS_NOT_REGISTRY_FILE );
+        return;
+    }
+    file_size = ftell( f );
+    if (file_size < REGF_HEADER_SIZE || file_size > REGF_MAX_HIVE_SIZE || fseek( f, 0, SEEK_SET ) != 0)
+    {
+        set_error( STATUS_NOT_REGISTRY_FILE );
+        return;
+    }
+    if (!(buf = mem_alloc( file_size ))) return;
+    read_len = fread( buf, 1, file_size, f );
+    if (read_len != file_size)
+    {
+        free( buf );
+        set_error( STATUS_NOT_REGISTRY_FILE );
+        return;
+    }
+
+    minor = regf_u32( buf + 0x18 );
+    bins_len = regf_u32( buf + 0x28 );
+    root_off = regf_u32( buf + 0x24 );
+    for (i = 0; i < 0x1fc; i += 4) checksum ^= regf_u32( buf + i );
+    if (checksum == 0) checksum = 1;
+    else if (checksum == 0xffffffffu) checksum = 0xfffffffe;
+    stored_checksum = regf_u32( buf + 0x1fc );
+
+    if (memcmp( buf, "regf", 4 ) ||
+        regf_u32( buf + 4 ) != regf_u32( buf + 8 ) ||
+        regf_u32( buf + 0x14 ) != 1 ||
+        minor < 3 || minor > 6 ||
+        checksum != stored_checksum ||
+        bins_len == 0 || REGF_HEADER_SIZE + bins_len > file_size)
+    {
+        free( buf );
+        set_error( STATUS_NOT_REGISTRY_FILE );
+        return;
+    }
+
+    /* validate hbin framing */
+    while (pos < bins_len)
+    {
+        const unsigned char *hbin = buf + REGF_HEADER_SIZE + pos;
+        unsigned int hbin_size;
+        if (pos + 0x20 > bins_len || memcmp( hbin, "hbin", 4 ) || regf_u32( hbin + 4 ) != pos)
+        {
+            free( buf );
+            set_error( STATUS_NOT_REGISTRY_FILE );
+            return;
+        }
+        hbin_size = regf_u32( hbin + 8 );
+        if (hbin_size < REGF_HEADER_SIZE || (hbin_size & (REGF_HEADER_SIZE - 1)) || pos + hbin_size > bins_len)
+        {
+            free( buf );
+            set_error( STATUS_NOT_REGISTRY_FILE );
+            return;
+        }
+        pos += hbin_size;
+    }
+
+    regf_load_nk( key, buf + REGF_HEADER_SIZE, bins_len, root_off, 1, 0 );
+    free( buf );
+}
+
+/* load keys from a registry file */
 static void load_keys( struct key *key, const char *filename, FILE *f, int prefix_len )
 {
     struct key *subkey = NULL;
     struct file_load_info info;
     timeout_t modif = current_time;
+    unsigned char magic[4];
     char *p;
+
+    if (fread( magic, 1, 4, f ) == 4 && !memcmp( magic, "regf", 4 ))
+    {
+        load_regf_hive( key, f );
+        return;
+    }
+    rewind( f );
 
     info.filename = filename;
     info.file   = f;

@@ -35,6 +35,7 @@
 #include "wine/debug.h"
 #include "wine/exception.h"
 #include "ntdll_misc.h"
+#include "unixlib.h"
 #include "ddk/ntifs.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(ntdll);
@@ -1640,15 +1641,187 @@ char WINAPI RtlQueryProcessPlaceholderCompatibilityMode(void)
 }
 
 /*********************************************************************
+ *           wine_gameos_get_mode [NTDLL.@]
+ */
+BOOL CDECL wine_gameos_get_mode( ULONG *console_mode )
+{
+    struct gameos_query_params params = { 0 };
+    WINE_UNIX_CALL( unix_gameos_query, &params );
+    if (console_mode) *console_mode = params.console_mode;
+    return params.enabled;
+}
+
+/*********************************************************************
  *           RtlGetDeviceFamilyInfoEnum [NTDLL.@]
  */
 void WINAPI RtlGetDeviceFamilyInfoEnum(ULONGLONG *version, DWORD *family, DWORD *form)
 {
+    ULONG console_mode = 0;
+    if (wine_gameos_get_mode( &console_mode ))
+    {
+        TRACE( "%p %p %p (GameOS mode=%#lx)\n", version, family, form, console_mode );
+        if (version) *version = 0x000A000065F41EDDuLL;
+        if (family) *family = DEVICEFAMILYINFOENUM_XBOX;
+        if (form) *form = 0;
+        return;
+    }
+
     FIXME("%p %p %p: stub\n", version, family, form);
 
     if (version) *version = 0;
     if (family) *family = DEVICEFAMILYINFOENUM_DESKTOP;
     if (form) *form = DEVICEFAMILYDEVICEFORM_UNKNOWN;
+}
+
+/*********************************************************************
+ *           RtlAcquirePrivilege [NTDLL.@]
+ */
+NTSTATUS WINAPI RtlAcquirePrivilege( ULONG *privileges, ULONG count, ULONG flags, void **state )
+{
+    static const ULONG valid_flags = 0x3; /* RTL_ACQUIRE_PRIVILEGE_REVERT | RTL_ACQUIRE_PRIVILEGE_PROCESS */
+    ULONG *token_state;
+
+    TRACE( "(%p, %lu, %#lx, %p)\n", privileges, count, flags, state );
+    if (!privileges || !count || !state || (flags & ~valid_flags))
+        return STATUS_INVALID_PARAMETER;
+
+    token_state = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(ULONG) * (count + 1) );
+    if (!token_state) return STATUS_NO_MEMORY;
+    token_state[0] = count;
+    memcpy( &token_state[1], privileges, sizeof(ULONG) * count );
+    *state = token_state;
+    return STATUS_SUCCESS;
+}
+
+/*********************************************************************
+ *           RtlReleasePrivilege [NTDLL.@]
+ */
+void WINAPI RtlReleasePrivilege( void *state )
+{
+    TRACE( "(%p)\n", state );
+    if (state) RtlFreeHeap( GetProcessHeap(), 0, state );
+}
+
+/*********************************************************************
+ *           RtlIsStateSeparationEnabled [NTDLL.@]
+ */
+BOOLEAN WINAPI RtlIsStateSeparationEnabled(void)
+{
+    return FALSE;
+}
+
+/*********************************************************************
+ *           RtlGetSystemGlobalData [NTDLL.@]
+ */
+ULONG WINAPI RtlGetSystemGlobalData( RTL_SYSTEM_GLOBAL_DATA_ID id, void *buf, ULONG size )
+{
+    TRACE( "(%u, %p, %lu)\n", id, buf, size );
+    if (!buf) return 0;
+
+    switch (id)
+    {
+    case GlobalDataIdRngSeedVersion:
+        if (size < sizeof(ULONG)) return 0;
+        *(ULONG *)buf = 1;
+        return sizeof(ULONG);
+    case GlobalDataIdInterruptTime:
+        if (size < sizeof(ULONGLONG)) return 0;
+        *(ULONGLONG *)buf = ((ULONGLONG)user_shared_data->InterruptTime.High1Time << 32) |
+                             user_shared_data->InterruptTime.LowPart;
+        return sizeof(ULONGLONG);
+    case GlobalDataIdTimeZoneBias:
+        if (size < sizeof(ULONGLONG)) return 0;
+        *(ULONGLONG *)buf = ((ULONGLONG)user_shared_data->TimeZoneBias.High1Time << 32) |
+                             user_shared_data->TimeZoneBias.LowPart;
+        return sizeof(ULONGLONG);
+    case GlobalDataIdSystemTime:
+        if (size < sizeof(ULONGLONG)) return 0;
+        *(ULONGLONG *)buf = ((ULONGLONG)user_shared_data->SystemTime.High1Time << 32) |
+                             user_shared_data->SystemTime.LowPart;
+        return sizeof(ULONGLONG);
+    case GlobalDataIdNtMajorVersion:
+        if (size < sizeof(ULONG)) return 0;
+        *(ULONG *)buf = user_shared_data->NtMajorVersion;
+        return sizeof(ULONG);
+    case GlobalDataIdNtMinorVersion:
+        if (size < sizeof(ULONG)) return 0;
+        *(ULONG *)buf = user_shared_data->NtMinorVersion;
+        return sizeof(ULONG);
+    case GlobalDataIdSafeBootMode:
+        if (size < sizeof(BOOLEAN)) return 0;
+        *(BOOLEAN *)buf = FALSE;
+        return sizeof(BOOLEAN);
+    case GlobalDataIdKdDebuggerEnabled:
+        if (size < sizeof(BOOLEAN)) return 0;
+        *(BOOLEAN *)buf = FALSE;
+        return sizeof(BOOLEAN);
+    case GlobalDataIdConsoleSessionForegroundProcessId:
+        if (size < sizeof(ULONG)) return 0;
+        *(ULONG *)buf = HandleToUlong( NtCurrentTeb()->ClientId.UniqueProcess );
+        return sizeof(ULONG);
+    case GlobalDataIdNtSystemRoot:
+    {
+        ULONG len = (wcslen( user_shared_data->NtSystemRoot ) + 1) * sizeof(WCHAR);
+        if (size < len) return 0;
+        memcpy( buf, user_shared_data->NtSystemRoot, len );
+        return len;
+    }
+    default:
+        FIXME( "unhandled GlobalDataId %u\n", id );
+        return 0;
+    }
+}
+
+/*********************************************************************
+ *           RtlQueryPackageClaims [NTDLL.@]
+ */
+NTSTATUS WINAPI RtlQueryPackageClaims( HANDLE token, WCHAR *full_name, SIZE_T *full_name_len,
+                                       WCHAR *app_id, SIZE_T *app_id_len, ULONGLONG *dyn_id,
+                                       void *pkg_info, ULONG *flags )
+{
+    static const WCHAR appinfo_keyW[] = L"\\Registry\\Machine\\Software\\Microsoft\\GameCore\\AppInfo";
+    static const WCHAR pkg_id_valW[]  = L"PackageIdentity";
+    static const WCHAR default_appidW[] = L"App";
+    UNICODE_STRING kname, vname;
+    OBJECT_ATTRIBUTES attr;
+    HANDLE key;
+    BYTE buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 512];
+    KEY_VALUE_PARTIAL_INFORMATION *info = (KEY_VALUE_PARTIAL_INFORMATION *)buf;
+    ULONG retlen;
+
+    TRACE( "(%p, %p, %p, %p, %p, %p, %p, %p)\n", token, full_name, full_name_len, app_id, app_id_len, dyn_id, pkg_info, flags );
+    if (!wine_gameos_get_mode( NULL )) return STATUS_NOT_FOUND;
+
+    RtlInitUnicodeString( &kname, appinfo_keyW );
+    InitializeObjectAttributes( &attr, &kname, OBJ_CASE_INSENSITIVE, 0, NULL );
+    if (NtOpenKey( &key, KEY_READ, &attr ) != STATUS_SUCCESS) return STATUS_NOT_FOUND;
+
+    RtlInitUnicodeString( &vname, pkg_id_valW );
+    if (NtQueryValueKey( key, &vname, KeyValuePartialInformation, buf, sizeof(buf), &retlen ) != STATUS_SUCCESS ||
+        info->Type != REG_SZ)
+    {
+        NtClose( key );
+        return STATUS_NOT_FOUND;
+    }
+    NtClose( key );
+
+    if (full_name_len)
+    {
+        SIZE_T needed = info->DataLength;
+        if (full_name && *full_name_len >= needed) memcpy( full_name, info->Data, needed );
+        else if (full_name) { *full_name_len = needed; return STATUS_BUFFER_TOO_SMALL; }
+        *full_name_len = needed;
+    }
+    if (app_id_len)
+    {
+        SIZE_T needed = sizeof(default_appidW);
+        if (app_id && *app_id_len >= needed) memcpy( app_id, default_appidW, needed );
+        else if (app_id) { *app_id_len = needed; return STATUS_BUFFER_TOO_SMALL; }
+        *app_id_len = needed;
+    }
+    if (dyn_id) *dyn_id = 0;
+    if (flags) *flags = 0;
+    return STATUS_SUCCESS;
 }
 
 /*********************************************************************

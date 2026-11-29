@@ -4973,6 +4973,167 @@ NTSYSAPI NTSTATUS  WINAPI NtQueryTimer(HANDLE,TIMER_INFORMATION_CLASS,PVOID,ULON
 NTSYSAPI NTSTATUS  WINAPI NtQueryTimerResolution(PULONG,PULONG,PULONG);
 NTSYSAPI NTSTATUS  WINAPI NtQueryValueKey(HANDLE,const UNICODE_STRING *,KEY_VALUE_INFORMATION_CLASS,void *,DWORD,DWORD *);
 NTSYSAPI NTSTATUS  WINAPI NtQueryLicenseValue(const UNICODE_STRING *,ULONG *,PVOID,ULONG,ULONG *);
+
+typedef enum _MEMORY_PARTITION_INFORMATION_CLASS
+{
+    SystemMemoryPartitionInformation = 0,
+    SystemMemoryPartitionMoveMemory = 1,
+    SystemMemoryPartitionAddPagefile = 2,
+    SystemMemoryPartitionCombineMemory = 3,
+    SystemMemoryPartitionInitialAddMemory = 4,
+    SystemMemoryPartitionGetMemoryEvents = 5,
+    SystemMemoryPartitionSetAttributes = 6,
+    SystemMemoryPartitionNodeInformation = 7,
+    SystemMemoryPartitionCreateLargePages = 8,
+    SystemMemoryPartitionDedicatedMemoryInformation = 9,
+    SystemMemoryPartitionOpenDedicatedMemory = 10,
+    SystemMemoryPartitionMemoryChargeAttributes = 11,
+    SystemMemoryPartitionClearAttributes = 12,
+    SystemMemoryPartitionSetMemoryThresholds = 13,
+    SystemMemoryPartitionMax = 14
+} MEMORY_PARTITION_INFORMATION_CLASS;
+
+typedef struct _MEMORY_PARTITION_CONFIGURATION_INFORMATION
+{
+    ULONG Flags;
+    ULONG NumaNode;
+    ULONG Channel;
+    ULONG NumberOfNumaNodes;
+    ULONG_PTR ResidentAvailablePages;
+    ULONG_PTR CommittedPages;
+    ULONG_PTR CommitLimit;
+    ULONG_PTR PeakCommitment;
+    ULONG_PTR TotalNumberOfPages;
+    ULONG_PTR AvailablePages;
+    ULONG_PTR ZeroPages;
+    ULONG_PTR FreePages;
+    ULONG_PTR StandbyPages;
+    ULONG_PTR StandbyPageCountByPriority[8];
+    ULONG_PTR RepurposedPagesByPriority[8];
+    ULONG_PTR MaximumCommitLimit;
+    ULONG_PTR Reserved;
+    ULONG PartitionId;
+    ULONG Pad;
+} MEMORY_PARTITION_CONFIGURATION_INFORMATION, *PMEMORY_PARTITION_CONFIGURATION_INFORMATION;
+
+typedef struct _MEMORY_PARTITION_NODE_PAGE_INFORMATION
+{
+    ULONG_PTR SmallZeroPageCount;
+    ULONG_PTR SmallFreePageCount;
+    ULONG_PTR MediumZeroPageCount;
+    ULONG_PTR MediumFreePageCount;
+    ULONG_PTR LargeZeroPageCount;
+    ULONG_PTR LargeFreePageCount;
+    ULONG_PTR HugeZeroPageCount;
+    ULONG_PTR HugeFreePageCount;
+} MEMORY_PARTITION_NODE_PAGE_INFORMATION, *PMEMORY_PARTITION_NODE_PAGE_INFORMATION;
+
+typedef struct _MEMORY_PARTITION_NODE_INFORMATION
+{
+    ULONG Flags;
+    ULONG NumberOfNodes;
+    MEMORY_PARTITION_NODE_PAGE_INFORMATION *NodePageInformation;
+} MEMORY_PARTITION_NODE_INFORMATION, *PMEMORY_PARTITION_NODE_INFORMATION;
+
+#define TOKEN_SECURITY_ATTRIBUTE_TYPE_INVALID          0x00
+#define TOKEN_SECURITY_ATTRIBUTE_TYPE_INT64            0x01
+#define TOKEN_SECURITY_ATTRIBUTE_TYPE_UINT64           0x02
+#define TOKEN_SECURITY_ATTRIBUTE_TYPE_STRING           0x03
+#define TOKEN_SECURITY_ATTRIBUTE_TYPE_FQBN             0x04
+#define TOKEN_SECURITY_ATTRIBUTE_TYPE_SID              0x05
+#define TOKEN_SECURITY_ATTRIBUTE_TYPE_BOOLEAN          0x06
+#define TOKEN_SECURITY_ATTRIBUTE_TYPE_OCTET_STRING     0x10
+
+typedef struct _TOKEN_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE
+{
+    PVOID pValue;
+    ULONG ValueLength;
+} TOKEN_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE, *PTOKEN_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE;
+
+typedef struct _TOKEN_SECURITY_ATTRIBUTE_FQBN_VALUE
+{
+    ULONG64 Version;
+    UNICODE_STRING Name;
+} TOKEN_SECURITY_ATTRIBUTE_FQBN_VALUE, *PTOKEN_SECURITY_ATTRIBUTE_FQBN_VALUE;
+
+typedef struct _TOKEN_SECURITY_ATTRIBUTE_V1
+{
+    UNICODE_STRING Name;
+    USHORT ValueType;
+    USHORT Reserved;
+    ULONG Flags;
+    ULONG ValueCount;
+    union
+    {
+        PLONG64 pInt64;
+        PULONG64 pUint64;
+        PUNICODE_STRING pString;
+        PTOKEN_SECURITY_ATTRIBUTE_FQBN_VALUE pFqbn;
+        PTOKEN_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE pOctetString;
+    } Values;
+} TOKEN_SECURITY_ATTRIBUTE_V1, *PTOKEN_SECURITY_ATTRIBUTE_V1;
+
+typedef struct _TOKEN_SECURITY_ATTRIBUTES_INFORMATION
+{
+    USHORT Version;
+    USHORT Reserved;
+    ULONG AttributeCount;
+    union
+    {
+        PTOKEN_SECURITY_ATTRIBUTE_V1 pAttributeV1;
+    } Attribute;
+} TOKEN_SECURITY_ATTRIBUTES_INFORMATION, *PTOKEN_SECURITY_ATTRIBUTES_INFORMATION;
+
+typedef struct _WNF_STATE_NAME
+{
+    ULONG Data[2];
+} WNF_STATE_NAME, *PWNF_STATE_NAME;
+
+typedef const WNF_STATE_NAME *PCWNF_STATE_NAME;
+typedef ULONG WNF_CHANGE_STAMP, *PWNF_CHANGE_STAMP;
+
+typedef struct _WNF_TYPE_ID
+{
+    GUID TypeId;
+} WNF_TYPE_ID, *PWNF_TYPE_ID;
+
+typedef const WNF_TYPE_ID *PCWNF_TYPE_ID;
+
+typedef enum _WNF_STATE_NAME_INFORMATION
+{
+    WnfInfoStateNameExist = 0,
+    WnfInfoSubscribersPresent = 1,
+    WnfInfoIsQuiescent = 2
+} WNF_STATE_NAME_INFORMATION;
+
+typedef enum _RTL_SYSTEM_GLOBAL_DATA_ID
+{
+    GlobalDataIdUnknown = 0,
+    GlobalDataIdRngSeedVersion = 1,
+    GlobalDataIdInterruptTime = 2,
+    GlobalDataIdTimeZoneBias = 3,
+    GlobalDataIdImageNumberLow = 4,
+    GlobalDataIdImageNumberHigh = 5,
+    GlobalDataIdTimeZoneId = 6,
+    GlobalDataIdNtMajorVersion = 7,
+    GlobalDataIdNtMinorVersion = 8,
+    GlobalDataIdSystemExpirationDate = 9,
+    GlobalDataIdKdDebuggerEnabled = 10,
+    GlobalDataIdCyclesPerYield = 11,
+    GlobalDataIdSafeBootMode = 12,
+    GlobalDataIdLastSystemRITEventTickCount = 13,
+    GlobalDataIdConsoleSessionForegroundProcessId = 14,
+    GlobalDataIdNtSystemRoot = 15,
+    GlobalDataIdSystemTime = 16
+} RTL_SYSTEM_GLOBAL_DATA_ID;
+
+typedef NTSTATUS (NTAPI *PWNF_USER_CALLBACK)(WNF_STATE_NAME,WNF_CHANGE_STAMP,PWNF_TYPE_ID,PVOID,const VOID *,ULONG);
+
+NTSYSAPI NTSTATUS  WINAPI RtlAcquirePrivilege(ULONG *,ULONG,ULONG,PVOID *);
+NTSYSAPI void      WINAPI RtlReleasePrivilege(PVOID);
+NTSYSAPI ULONG     WINAPI RtlGetSystemGlobalData(RTL_SYSTEM_GLOBAL_DATA_ID,PVOID,ULONG);
+NTSYSAPI BOOLEAN   WINAPI RtlIsStateSeparationEnabled(void);
+NTSYSAPI NTSTATUS  WINAPI RtlQueryPackageClaims(HANDLE,WCHAR *,SIZE_T *,WCHAR *,SIZE_T *,ULONGLONG *,PVOID,ULONG *);
 NTSYSAPI NTSTATUS  WINAPI NtQueryVirtualMemory(HANDLE,LPCVOID,MEMORY_INFORMATION_CLASS,PVOID,SIZE_T,SIZE_T*);
 NTSYSAPI NTSTATUS  WINAPI NtQueryVolumeInformationFile(HANDLE,PIO_STATUS_BLOCK,PVOID,ULONG,FS_INFORMATION_CLASS);
 NTSYSAPI NTSTATUS  WINAPI NtRaiseException(PEXCEPTION_RECORD,PCONTEXT,BOOL);

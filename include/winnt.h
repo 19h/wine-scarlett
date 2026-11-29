@@ -868,6 +868,9 @@ typedef struct DECLSPEC_ALIGN(8) MEM_EXTENDED_PARAMETER {
 #define MEM_PHYSICAL             0x00400000
 #define MEM_RESET_UNDO           0x10000000
 #define MEM_LARGE_PAGES          0x20000000
+#define MEM_64K_PAGES            0x20000000
+#define MEM_GRAPHICS             0x10000000
+#define MEM_TITLE                0x40000000
 
 #define MEM_COALESCE_PLACEHOLDERS 0x00000001
 #define MEM_PRESERVE_PLACEHOLDER  0x00000002
@@ -881,6 +884,8 @@ typedef struct DECLSPEC_ALIGN(8) MEM_EXTENDED_PARAMETER {
 #define MEM_WRITE_WATCH         0x00200000
 #define MEM_4MB_PAGES           0x80000000
 
+#define SEC_USER_PHYSICAL       0x00040000
+#define SEC_64K_PAGES           0x00080000
 #define SEC_FILE                0x00800000
 #define SEC_IMAGE               0x01000000
 #define SEC_PROTECTED_IMAGE     0x02000000

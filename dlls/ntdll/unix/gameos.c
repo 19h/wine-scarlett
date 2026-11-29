@@ -30,6 +30,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sys/stat.h>
 #ifdef HAVE_SYS_SYSINFO_H
 # include <sys/sysinfo.h>
 #endif
@@ -267,8 +268,31 @@ static void mount_gameconfig_and_launch_info( const WCHAR *config_nt_path )
     source_name.MaximumLength = source_name.Length + sizeof(WCHAR);
     InitializeObjectAttributes( &source_attr, &source_name, OBJ_CASE_INSENSITIVE, 0, NULL );
 
-    status = NtLoadKey( &target_attr, &source_attr );
-    TRACE( "NtLoadKey(%s -> HKLM\\GAMECONFIG) = %#x\n", debugstr_w(config_nt_path), status );
+    {
+        HANDLE tok = 0;
+        TOKEN_PRIVILEGES tp, prev;
+        ULONG ret_len = 0;
+        BOOL adjusted = FALSE;
+
+        if (NtOpenProcessToken( NtCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok ) == STATUS_SUCCESS)
+        {
+            tp.PrivilegeCount = 1;
+            tp.Privileges[0].Luid.LowPart = SE_RESTORE_PRIVILEGE;
+            tp.Privileges[0].Luid.HighPart = 0;
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            if (NtAdjustPrivilegesToken( tok, FALSE, &tp, sizeof(prev), &prev, &ret_len ) == STATUS_SUCCESS)
+                adjusted = TRUE;
+        }
+
+        status = NtLoadKey( &target_attr, &source_attr );
+        TRACE( "NtLoadKey(%s -> HKLM\\GAMECONFIG) = %#x\n", debugstr_w(config_nt_path), status );
+
+        if (tok)
+        {
+            if (adjusted) NtAdjustPrivilegesToken( tok, FALSE, &prev, 0, NULL, NULL );
+            NtClose( tok );
+        }
+    }
 
     set_reg_sz_ascii( gamecore_root, "SandboxId", "WINE-OFFLINE" );
 
@@ -297,6 +321,33 @@ static void mount_gameconfig_and_launch_info( const WCHAR *config_nt_path )
     }
 }
 
+static void ensure_gameos_drives( const char *game_unix_dir )
+{
+    char link_path[1024], target_dir[1024];
+    struct stat st;
+
+    if (!config_dir || !*config_dir) return;
+
+    if (game_unix_dir && *game_unix_dir)
+    {
+        snprintf( link_path, sizeof(link_path), "%s/dosdevices/g:", config_dir );
+        if (lstat( link_path, &st ) != 0)
+        {
+            if (symlink( game_unix_dir, link_path ) == 0)
+                TRACE( "Mapped GameOS drive G: -> %s\n", game_unix_dir );
+        }
+    }
+
+    snprintf( link_path, sizeof(link_path), "%s/dosdevices/t:", config_dir );
+    if (lstat( link_path, &st ) != 0)
+    {
+        snprintf( target_dir, sizeof(target_dir), "%s/drive_t", config_dir );
+        mkdir( target_dir, 0755 );
+        if (symlink( "../drive_t", link_path ) == 0)
+            TRACE( "Mapped GameOS scratch drive T: -> %s\n", target_dir );
+    }
+}
+
 void gameos_init(void)
 {
     static const WCHAR prefixW[]   = {'\\','?','?','\\',0};
@@ -304,6 +355,7 @@ void gameos_init(void)
     const char *env = getenv( "WINE_GAMEOS" );
     const char *cm_env = getenv( "WINE_GAMEOS_CONSOLE_MODE" );
     WCHAR *config_nt_path = NULL;
+    char *game_unix_dir = NULL;
     BOOL has_gameconfig = FALSE;
 
     if (cm_env && *cm_env)
@@ -353,8 +405,20 @@ void gameos_init(void)
                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                 FILE_SYNCHRONOUS_IO_NONALERT ) == STATUS_SUCCESS)
                 {
+                    UNICODE_STRING nt_dummy;
+                    char *unix_cfg = NULL;
                     has_gameconfig = TRUE;
                     NtClose( h );
+                    if (get_nt_and_unix_names( &attr, &nt_dummy, &unix_cfg, FILE_OPEN, FALSE ) == STATUS_SUCCESS && unix_cfg)
+                    {
+                        char *slash = strrchr( unix_cfg, '/' );
+                        if (slash && slash > unix_cfg)
+                        {
+                            *slash = 0;
+                            game_unix_dir = unix_cfg;
+                        }
+                        else free( unix_cfg );
+                    }
                 }
             }
         }
@@ -365,6 +429,7 @@ void gameos_init(void)
         gameos_mode_enabled = TRUE;
         TRACE( "GameOS mode enabled (env=%s, has_gameconfig=%d, ConsoleMode=%#x)\n",
                debugstr_a(env), has_gameconfig, gameos_console_mode_val );
+        ensure_gameos_drives( game_unix_dir );
         if (has_gameconfig && config_nt_path)
             mount_gameconfig_and_launch_info( config_nt_path );
         ensure_reg_dword( "\\Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\OEM",
@@ -373,6 +438,7 @@ void gameos_init(void)
                           "Kernel-ProductInfo", PRODUCT_XBOX_GAMEOS, TRUE );
     }
 
+    free( game_unix_dir );
     free( config_nt_path );
 }
 

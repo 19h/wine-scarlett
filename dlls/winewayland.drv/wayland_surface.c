@@ -544,6 +544,12 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
             xdg_surface_destroy(surface->xdg_surface);
             surface->xdg_surface = NULL;
         }
+
+        if (surface->zwp_idle_inhibitor_v1)
+        {
+            zwp_idle_inhibitor_v1_destroy(surface->zwp_idle_inhibitor_v1);
+            surface->zwp_idle_inhibitor_v1 = NULL;
+        }
         break;
 
     case WAYLAND_SURFACE_ROLE_SUBSURFACE:

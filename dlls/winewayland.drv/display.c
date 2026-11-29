@@ -271,9 +271,10 @@ static void wayland_add_device_modes(const struct gdi_device_manager *device_man
 UINT WAYLAND_UpdateDisplayDevices(const struct gdi_device_manager *device_manager, void *param)
 {
     struct wayland_output *output;
-    DWORD state_flags = DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE;
+    DWORD state_flags;
     struct output_info *primary = NULL, *output_info;
     struct wl_array output_info_array;
+    char *primary_output_override = getenv("WAYLANDDRV_PRIMARY_MONITOR");
 
     TRACE("\n");
 
@@ -294,13 +295,35 @@ UINT WAYLAND_UpdateDisplayDevices(const struct gdi_device_manager *device_manage
     /* Populate GDI devices. */
     wayland_add_device_gpu(device_manager, param);
 
+    /* Guess the primary output. */
     wl_array_for_each(output_info, &output_info_array)
     {
-        if (!primary) primary = output_info;
+        /* If an override is provided, use that. */
+        if (primary_output_override && strcmp(primary_output_override, output_info->output->name) == 0)
+        {
+            primary = output_info;
+            break;
+        }
+        if (primary == NULL)
+        {
+            primary = output_info;
+            continue;
+        }
+        /* Assume the output with the widest resolution is the primary. */
+        if (output_info->output->current_mode->width > primary->output->current_mode->width ||
+            (output_info->output->current_mode->width == primary->output->current_mode->width &&
+            output_info->output->current_mode->height > primary->output->current_mode->height))
+            primary = output_info;
+    }
+
+    wl_array_for_each(output_info, &output_info_array)
+    {
+        state_flags = DISPLAY_DEVICE_ATTACHED_TO_DESKTOP;
+        if (output_info == primary)
+            state_flags |= DISPLAY_DEVICE_PRIMARY_DEVICE;
         wayland_add_device_source(device_manager, param, state_flags, output_info);
         wayland_add_device_monitor(device_manager, param, output_info, primary);
         wayland_add_device_modes(device_manager, param, output_info, primary);
-        state_flags &= ~DISPLAY_DEVICE_PRIMARY_DEVICE;
     }
 
     wl_array_release(&output_info_array);

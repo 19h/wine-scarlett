@@ -405,11 +405,15 @@ static void free_debug_report_callbacks( struct list *callbacks )
 
 static VkResult convert_instance_create_info( struct mempool *pool, VkInstanceCreateInfo *info, struct instance *instance )
 {
-    const VkBaseInStructure *header = (const VkBaseInStructure *)info;
+    VkBaseInStructure *header = (VkBaseInStructure *)info;
     const VkDebugReportCallbackCreateInfoEXT *debug_report_callback;
     const char **extensions;
     uint32_t count = 0;
 
+    if ((header = header->pNext) && header->sType == VK_STRUCTURE_TYPE_CREATE_INFO_WINE_INSTANCE_CALLBACK)
+        info->pNext = header->pNext;
+
+    header = (VkBaseInStructure *)info;
     while ((header = find_next_struct( header->pNext, VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT )))
     {
         const VkDebugUtilsMessengerCreateInfoEXT *debug_utils_messenger = (const VkDebugUtilsMessengerCreateInfoEXT *)header;
@@ -539,6 +543,8 @@ static VkResult init_physical_device( struct vulkan_physical_device *physical_de
     extensions.has_VK_KHR_win32_keyed_mutex = extensions.has_VK_KHR_timeline_semaphore &&
                                               extensions.has_VK_KHR_external_semaphore_fd;
 
+    extensions.has_VK_WINE_openxr_device_extensions = 1;
+
     /* filter out unsupported client device extensions */
 #define USE_VK_EXT(x) client_physical_device->extensions.has_ ## x = extensions.has_ ## x;
     ALL_VK_CLIENT_DEVICE_EXTS
@@ -593,6 +599,9 @@ failed:
 static VkResult win32u_vkCreateInstance( const VkInstanceCreateInfo *client_create_info, const VkAllocationCallbacks *allocator,
                                          VkInstance *client_instance_ptr )
 {
+    PFN_native_vkCreateInstance native_create_instance = NULL;
+    void *native_create_instance_context = NULL;
+    VkCreateInfoWineInstanceCallback *callback;
     VkInstanceCreateInfo *create_info = (VkInstanceCreateInfo *)client_create_info; /* cast away const, chain has been copied in the thunks */
     VkInstance host_instance = VK_NULL_HANDLE, client_instance = *client_instance_ptr;
     struct vulkan_physical_device *physical_devices;
@@ -608,8 +617,20 @@ static VkResult win32u_vkCreateInstance( const VkInstanceCreateInfo *client_crea
     list_init( &instance->utils_messengers );
     list_init( &instance->report_callbacks );
 
+    if ((callback = (VkCreateInfoWineInstanceCallback *)create_info->pNext)
+            && callback->sType == VK_STRUCTURE_TYPE_CREATE_INFO_WINE_INSTANCE_CALLBACK)
+    {
+        native_create_instance = (void *)(UINT_PTR)callback->native_create_callback;
+        native_create_instance_context = (void *)(UINT_PTR)callback->context;
+    }
+
     if ((res = convert_instance_create_info( &pool, create_info, instance ))) goto failed;
-    if ((res = p_vkCreateInstance( create_info, NULL /* allocator */, &host_instance ))) goto failed;
+    if (native_create_instance)
+        res = native_create_instance( create_info, NULL /* allocator */, &host_instance,
+                (void *)p_vkGetInstanceProcAddr, native_create_instance_context );
+    else
+        res = p_vkCreateInstance( create_info, NULL /* allocator */, &host_instance );
+    if (res) goto failed;
 
     vulkan_object_init_ptr( &instance->obj.obj, (UINT_PTR)host_instance, &client_instance->obj );
     instance->obj.p_insert_object = vulkan_instance_insert_object;
@@ -665,12 +686,34 @@ static void win32u_vkDestroyInstance( VkInstance client_instance, const VkAlloca
     free( instance );
 }
 
+static inline int has_extension(const char *extensions, const char *extension)
+{
+    char *exts = strdup( extensions );
+    if (exts)
+    {
+        char *token = strtok( exts, " " );
+        while (token) {
+            if (!strcmp( token, extension )) {
+                free( exts );
+                return 1;
+            }
+            token = strtok( NULL, " " );
+        }
+        free( exts );
+    }
+    return 0;
+}
+
 static VkResult convert_device_create_info( struct vulkan_physical_device *physical_device, VkDeviceCreateInfo *info,
                                             struct mempool *pool, struct vulkan_device *device )
 {
     struct vulkan_instance *instance = physical_device->instance;
     const char **extensions;
     uint32_t count = 0;
+
+    VkBaseOutStructure *header = (VkBaseOutStructure *)info;
+    if ((header = header->pNext) && header->sType == VK_STRUCTURE_TYPE_CREATE_INFO_WINE_DEVICE_CALLBACK)
+        info->pNext = header->pNext;
 
     /* Should be filtered out by loader as ICDs don't support layers. */
     info->enabledLayerCount = 0;
@@ -681,6 +724,17 @@ static VkResult convert_device_create_info( struct vulkan_physical_device *physi
         device->extensions.has_VK_KHR_timeline_semaphore = 1;
         device->extensions.has_VK_KHR_external_semaphore_fd = 1;
         device->extensions.has_VK_KHR_external_semaphore = 1;
+    }
+
+    if (device->extensions.has_VK_WINE_openxr_device_extensions)
+    {
+        char *exts = getenv("__WINE_OPENXR_VK_DEVICE_EXTENSIONS");
+        if (exts) {
+#define USE_VK_EXT(x) if (has_extension( exts, #x )) device->extensions.has_ ## x = 1;
+            ALL_VK_DEVICE_EXTS
+#undef USE_VK_EXT
+        }
+        device->extensions.has_VK_WINE_openxr_device_extensions = 0;
     }
 
     driver_funcs->p_map_device_extensions( &device->extensions );
@@ -774,6 +828,10 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device, 
     struct mempool pool = {0};
     VkResult res;
 
+    PFN_native_vkCreateDevice native_create_device = NULL;
+    void *native_create_device_context = NULL;
+    VkCreateInfoWineDeviceCallback *callback;
+
     if (TRACE_ON(vulkan))
     {
         VkPhysicalDeviceProperties properties = {0};
@@ -789,8 +847,22 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device, 
     if (!(device = calloc( 1, offsetof(struct vulkan_device, queues[queue_count]) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
     device->extensions = client_device->extensions;
 
+    if ((callback = (VkCreateInfoWineDeviceCallback *)create_info->pNext)
+            && callback->sType == VK_STRUCTURE_TYPE_CREATE_INFO_WINE_DEVICE_CALLBACK)
+    {
+        native_create_device = (void *)(UINT_PTR)callback->native_create_callback;
+        native_create_device_context = (void *)(UINT_PTR)callback->context;
+    }
+
     if ((res = convert_device_create_info( physical_device, create_info, &pool, device ))) goto failed;
-    if ((res = instance->p_vkCreateDevice( physical_device->host.physical_device, create_info, NULL /* allocator */, &host_device ))) goto failed;
+    if (native_create_device)
+        res = native_create_device( physical_device->host.physical_device, create_info,
+                                    NULL /* allocator */, &host_device,
+                                    (void *)p_vkGetInstanceProcAddr, native_create_device_context);
+    else
+        res = instance->p_vkCreateDevice( physical_device->host.physical_device, create_info,
+                                          NULL /* allocator */, &host_device );
+    if (res) goto failed;
 
     vulkan_object_init_ptr( &device->obj, (UINT_PTR)host_device, &client_device->obj );
     device->physical_device = physical_device;

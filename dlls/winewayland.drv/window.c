@@ -283,6 +283,19 @@ static void wayland_surface_update_state_toplevel(struct wayland_surface *surfac
         {
             xdg_toplevel_set_minimized(surface->xdg_toplevel);
         }
+
+        if (process_wayland.zwp_idle_inhibit_manager_v1)
+        {
+            if (surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN && !surface->zwp_idle_inhibitor_v1)
+            {
+                surface->zwp_idle_inhibitor_v1 = zwp_idle_inhibit_manager_v1_create_inhibitor(process_wayland.zwp_idle_inhibit_manager_v1, surface->wl_surface);
+            }
+            else if (!(surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) && surface->zwp_idle_inhibitor_v1)
+            {
+                zwp_idle_inhibitor_v1_destroy(surface->zwp_idle_inhibitor_v1);
+                surface->zwp_idle_inhibitor_v1 = NULL;
+            }
+        }
     }
     else
     {

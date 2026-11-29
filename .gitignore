@@ -1,0 +1,23 @@
+# Patch artifacts from wine-tkg patch application
+*.patch
+*.orig
+*.rej
+*~
+
+# Autotools
+autom4te.cache/
+config.log
+config.status
+config.cache
+Makefile
+
+# Build output
+*.o
+*.a
+*.so
+*.so.*
+*.lo
+*.la
+*.fake
+*.tab.c
+*.tab.h

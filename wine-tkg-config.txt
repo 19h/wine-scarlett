@@ -1,0 +1,48 @@
+# Last wine-tkg-experimental-git configuration - Sun Nov 29 20:05:05 CET 2026 :
+
+External configuration file /media/null/ares/gta6/work/wine-tkg-build-tmp-prep/lug-wine-tkg-default.cfg used
+
+Wine (plain) version: 11.23.r0.g6a4bd25bb98
+
+Not using vkd3d native library for d3d12 translation (allows using vkd3d-proton)
+
+Done applying backports hotfixes (if any) - list available in prepare.log
+Done applying reverting hotfixes (if any) - list available in prepare.log
+
+2941e58d7d6e630e88b6e9539414f1d86736c7aa reverted 
+( Restore heap.h header file )
+
+
+enable_dynamic_wow64_def.patch -- ( Enable WINEARCH=wow64 by default )
+
+josh-flat-theme.patch -- ( Add Josh's better-theme )
+proton-win10-default.patch -- ( Enforce win10 as default wine version )
+
+Applied hotfix Return_nt_filename_and_resolve_DOS_drive_path.mypatch
+Applied hotfix a608ef1.mypatch
+Applied hotfix nostale_mouse_fix.mypatch
+Applied hotfix opencl-fixup.mypatch
+Applied your own patch 0001-wineopenxr_add.mypatch
+Applied your own patch 0002-wineopenxr_enable.mypatch
+Applied your own patch 10.2+_eac_fix.mypatch
+Applied your own patch append_cmd.mypatch
+Applied your own patch cache-committed-size.mypatch
+Applied your own patch d3dkmt-sync-getfd.mypatch
+Applied your own patch disable_syscall_dispatch.mypatch
+Applied your own patch dummy_dlls.mypatch
+Applied your own patch eac_60101_timeout.mypatch
+Applied your own patch eac_locale.mypatch
+Applied your own patch enables_dxvk-nvapi.mypatch
+Applied your own patch hidewineexports.mypatch
+Applied your own patch nvngx_dlls.mypatch
+Applied your own patch reg_hide_wine.mypatch
+Applied your own patch sc_gpumem.mypatch
+Applied your own patch silence-sc-unsupported-os.mypatch
+Applied your own patch systray-title.mypatch
+Applied your own patch winewayland-disable-ime.mypatch
+Applied your own patch winewayland-fullscreen-idle-inhibit.mypatch
+Applied your own patch winewayland-guess-primary-output.mypatch
+Applied your own patch winewayland-prefer-relative-pointer.mypatch
+Applied your own patch winewayland-systray.mypatch
+
+wine-tkg.patch -- ( Please don't report bugs about this wine build on winehq.org and use https://github.com/Frogging-Family/wine-tkg-git/issues instead. )

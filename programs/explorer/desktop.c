@@ -1052,6 +1052,9 @@ static void load_graphics_driver( const WCHAR *driver, GUID *guid )
 
     TRACE( "display %s driver %s\n", debugstr_guid(guid), debugstr_w(libname) );
 
+    if (!wcsicmp( libname, L"winewayland.drv" ))
+        GlobalAddAtomW( L"WINE_IS_WAYLAND" );
+
     swprintf( key, ARRAY_SIZE(key), device_keyW, guid->Data1, guid->Data2, guid->Data3,
               guid->Data4[0], guid->Data4[1], guid->Data4[2], guid->Data4[3],
               guid->Data4[4], guid->Data4[5], guid->Data4[6], guid->Data4[7] );

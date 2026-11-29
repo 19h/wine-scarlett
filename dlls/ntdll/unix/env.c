@@ -353,6 +353,7 @@ static BOOL is_ignored_env_var( const char *var )
 {
     return (STARTS_WITH( var, "NIXPKGS_" ) ||
             STARTS_WITH( var, "QT_" ) ||
+            STARTS_WITH( var, "XR_" ) ||
             STARTS_WITH( var, "SDL_AUDIODRIVER=" ) ||
             STARTS_WITH( var, "SDL_AUDIO_DRIVER=" ) ||
             STARTS_WITH( var, "SDL_VIDEODRIVER=" ) ||
@@ -731,7 +732,11 @@ static void init_locale(void)
     struct locale_nls_header *header;
     const NLS_LOCALE_HEADER *locale_table;
     const NLS_LOCALE_DATA *locale;
-    char *p;
+    char *p, *eac_launchers[] = {
+        "start_protected_game.exe",
+        "StarCitizen_Launcher.exe",
+        NULL
+    };
 
     setlocale( LC_ALL, "" );
     if (!unix_to_win_locale( setlocale( LC_CTYPE, NULL ), system_locale )) system_locale[0] = 0;
@@ -815,6 +820,13 @@ static void init_locale(void)
     }
     if (!system_lcid) system_lcid = MAKELANGID( LANG_ENGLISH, SUBLANG_DEFAULT );
     if (!user_lcid) user_lcid = system_lcid;
+    if (user_lcid != MAKELANGID( LANG_ENGLISH, SUBLANG_DEFAULT ) && main_argc > 1)
+        for (char **pp = eac_launchers; *pp; pp++)
+            if (strstr(main_argv[1], *pp))
+            {
+                user_lcid = MAKELANGID( LANG_ENGLISH, SUBLANG_DEFAULT );
+                break;
+            }
     user_ui_language = user_lcid;
 
     setlocale( LC_NUMERIC, "C" );  /* FIXME: oleaut32 depends on this */
@@ -2545,4 +2557,14 @@ HANDLE WINAPI PsGetCurrentProcessId(void)
 HANDLE WINAPI PsGetCurrentThreadId(void)
 {
     return ULongToHandle( get_thread_data()->tid );
+}
+
+/**********************************************************************
+ *      __wine_set_unix_env  (ntdll.so)
+ */
+NTSTATUS WINAPI __wine_set_unix_env( const char *var, const char *val )
+{
+    if (!val) unsetenv(var);
+    else setenv(var, val, 1);
+    return 0;
 }

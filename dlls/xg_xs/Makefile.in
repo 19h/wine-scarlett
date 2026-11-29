@@ -1,0 +1,5 @@
+MODULE    = xg_xs.dll
+IMPORTS   = kernel32
+
+SOURCES = \
+	xg_xs.c

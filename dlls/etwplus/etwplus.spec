@@ -1,0 +1,6 @@
+@ stdcall EtxEventWrite(ptr ptr int64 long ptr)
+@ stdcall EtxFillCommonFields_v7(ptr ptr long)
+@ stdcall EtxRegister(ptr ptr)
+@ stdcall EtxResumeUploading()
+@ stdcall EtxSuspendUploading()
+@ stdcall EtxUnregister(ptr int64)

@@ -1,0 +1,4 @@
+MODULE    = etwplus.dll
+
+SOURCES = \
+	etwplus.c

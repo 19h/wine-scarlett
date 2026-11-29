@@ -143,6 +143,7 @@ struct file_view
 #define VPROT_SYSTEM           0x0200  /* system view (underlying mmap not under our control) */
 #define VPROT_PLACEHOLDER      0x0400
 #define VPROT_FREE_PLACEHOLDER 0x0800
+#define VPROT_PHYSICAL         0x1000
 
 /* Conversion from VPROT_* to Win32 flags */
 static const BYTE VIRTUAL_Win32Flags[16] =
@@ -5086,6 +5087,11 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
         if (type & (MEM_COMMIT | MEM_RESET)) return STATUS_INVALID_PARAMETER;
         break;
     case MEM_LARGE_PAGES:
+        if (is_gameos_mode())
+        {
+            if (size & granularity_mask) size = (size + granularity_mask) & ~granularity_mask;
+            break;
+        }
         if (size & (user_shared_data->LargePageMinimum - 1)) return STATUS_INVALID_PARAMETER;
         if (!(type & MEM_COMMIT)) return STATUS_INVALID_PARAMETER;
         return STATUS_PRIVILEGE_NOT_HELD;
@@ -5106,6 +5112,7 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
         {
             if (type & MEM_COMMIT) vprot |= VPROT_COMMITTED;
             if (type & MEM_WRITE_WATCH) vprot |= VPROT_WRITEWATCH;
+            if (type & MEM_PHYSICAL) vprot |= VPROT_PHYSICAL;
             if (type & MEM_RESERVE_PLACEHOLDER) vprot |= VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER;
             if (protect & PAGE_NOCACHE) vprot |= SEC_NOCACHE;
 
@@ -5291,7 +5298,8 @@ static NTSTATUS get_extended_params( const MEM_EXTENDED_PARAMETER *parameters, U
         case MemExtendedParameterNumaNode:
         case MemExtendedParameterPartitionHandle:
         case MemExtendedParameterUserPhysicalHandle:
-            FIXME( "Parameter type %d is not supported.\n", parameters[i].Type );
+            TRACE( "Accepting extended parameter type %d (val=%s).\n",
+                   parameters[i].Type, wine_dbgstr_longlong( parameters[i].ULong64 ) );
             break;
 
         default:
@@ -7323,3 +7331,291 @@ NTSTATUS WINAPI NtWow64IsProcessorFeaturePresent( UINT feature )
 }
 
 #endif  /* _WIN64 */
+
+
+/***********************************************************************
+ * GameOS / AWE user-physical memory backing pool
+ */
+
+#define GAMEOS_PHYS_PAGE_SIZE   0x10000u  /* 64 KiB physical frames on Scarlett */
+#define GAMEOS_PHYS_MAX_PAGES   262144u   /* 16 GiB sparse backing */
+#define GAMEOS_PHYS_BITMAP_LEN  (GAMEOS_PHYS_MAX_PAGES / 64u)
+
+static struct
+{
+    int       fd;
+    SIZE_T    frame_size;
+    ULONG_PTR total_pages;
+    ULONG_PTR allocated_pages;
+    ULONG_PTR next_hint;
+    UINT64    bitmap[GAMEOS_PHYS_BITMAP_LEN];
+    HANDLE    section_handles[16];
+    ULONG     section_count;
+} phys_pool = { -1 };
+
+static int create_phys_backing_fd( SIZE_T total_bytes )
+{
+    int fd = -1;
+#if defined(__linux__) && defined(__NR_memfd_create)
+    fd = syscall( __NR_memfd_create, "wine-gameos-phys", 1u /* MFD_CLOEXEC */ );
+#endif
+    if (fd == -1)
+    {
+        char tmpl[] = "/tmp/wine-phys-XXXXXX";
+        fd = mkstemp( tmpl );
+        if (fd != -1) unlink( tmpl );
+    }
+    if (fd != -1 && ftruncate( fd, (off_t)total_bytes ) != 0)
+    {
+        close( fd );
+        return -1;
+    }
+    return fd;
+}
+
+static NTSTATUS ensure_phys_pool_locked(void)
+{
+    if (phys_pool.fd != -1) return STATUS_SUCCESS;
+    phys_pool.frame_size = is_gameos_mode() ? GAMEOS_PHYS_PAGE_SIZE : page_size;
+    phys_pool.total_pages = GAMEOS_PHYS_MAX_PAGES;
+    phys_pool.allocated_pages = 0;
+    phys_pool.next_hint = 1; /* keep PFN 0 unused as sentinel */
+    memset( phys_pool.bitmap, 0, sizeof(phys_pool.bitmap) );
+    phys_pool.bitmap[0] |= 1ull; /* reserve PFN 0 */
+    phys_pool.fd = create_phys_backing_fd( (SIZE_T)phys_pool.total_pages * phys_pool.frame_size );
+    if (phys_pool.fd == -1) return STATUS_NO_MEMORY;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS gameos_create_physical_section( HANDLE *handle, ACCESS_MASK access,
+                                         const OBJECT_ATTRIBUTES *attr, const LARGE_INTEGER *size,
+                                         ULONG protect, ULONG sec_flags, HANDLE partition )
+{
+    sigset_t sigset;
+    NTSTATUS status;
+    HANDLE h;
+
+    TRACE( "(%p, %#x, %p, %p, %#x, %#x, %p)\n", handle, access, attr, size, protect, sec_flags, partition );
+    if (!handle) return STATUS_INVALID_PARAMETER;
+    *handle = 0;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    status = ensure_phys_pool_locked();
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    if (status) return status;
+
+    status = NtCreateEvent( &h, EVENT_ALL_ACCESS, NULL, NotificationEvent, FALSE );
+    if (status) return status;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if (phys_pool.section_count < ARRAY_SIZE(phys_pool.section_handles))
+        phys_pool.section_handles[phys_pool.section_count++] = h;
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+
+    *handle = h;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS gameos_alloc_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PTR *pfns )
+{
+    sigset_t sigset;
+    NTSTATUS status;
+    ULONG_PTR requested, allocated = 0, idx, word, bit;
+
+    if (!count || !pfns) return STATUS_INVALID_PARAMETER;
+    requested = *count;
+    if (!requested) return STATUS_SUCCESS;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    status = ensure_phys_pool_locked();
+    if (!status)
+    {
+        for (idx = phys_pool.next_hint; idx < phys_pool.total_pages && allocated < requested; idx++)
+        {
+            word = idx >> 6;
+            bit = 1ull << (idx & 63);
+            if (!(phys_pool.bitmap[word] & bit))
+            {
+                phys_pool.bitmap[word] |= bit;
+                pfns[allocated++] = idx;
+                phys_pool.allocated_pages++;
+            }
+        }
+        if (allocated < requested)
+        {
+            for (idx = 1; idx < phys_pool.next_hint && allocated < requested; idx++)
+            {
+                word = idx >> 6;
+                bit = 1ull << (idx & 63);
+                if (!(phys_pool.bitmap[word] & bit))
+                {
+                    phys_pool.bitmap[word] |= bit;
+                    pfns[allocated++] = idx;
+                    phys_pool.allocated_pages++;
+                }
+            }
+        }
+        if (allocated) phys_pool.next_hint = (pfns[allocated - 1] + 1) % phys_pool.total_pages;
+        if (!phys_pool.next_hint) phys_pool.next_hint = 1;
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+
+    *count = allocated;
+    return status ? status : (allocated ? STATUS_SUCCESS : STATUS_NO_MEMORY);
+}
+
+NTSTATUS gameos_free_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PTR *pfns )
+{
+    sigset_t sigset;
+    ULONG_PTR i, freed = 0;
+
+    if (!count || !pfns) return STATUS_INVALID_PARAMETER;
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if (phys_pool.fd != -1)
+    {
+        for (i = 0; i < *count; i++)
+        {
+            ULONG_PTR pfn = pfns[i];
+            if (pfn > 0 && pfn < phys_pool.total_pages)
+            {
+                ULONG_PTR word = pfn >> 6;
+                UINT64 bit = 1ull << (pfn & 63);
+                if (phys_pool.bitmap[word] & bit)
+                {
+                    phys_pool.bitmap[word] &= ~bit;
+                    if (phys_pool.allocated_pages) phys_pool.allocated_pages--;
+#if defined(__linux__) && defined(FALLOC_FL_PUNCH_HOLE) && defined(FALLOC_FL_KEEP_SIZE)
+                    fallocate( phys_pool.fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                               (off_t)pfn * phys_pool.frame_size, phys_pool.frame_size );
+#endif
+                    freed++;
+                }
+            }
+        }
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    *count = freed;
+    return STATUS_SUCCESS;
+}
+
+ULONG_PTR gameos_query_physical_page_count( HANDLE section )
+{
+    sigset_t sigset;
+    ULONG_PTR allocated;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    allocated = phys_pool.allocated_pages;
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return allocated;
+}
+
+/***********************************************************************
+ *             NtAllocateUserPhysicalPages   (NTDLL.@)
+ */
+NTSTATUS WINAPI NtAllocateUserPhysicalPages( HANDLE process, ULONG_PTR *count, ULONG_PTR *pfns )
+{
+    TRACE( "(%p, %p, %p)\n", process, count, pfns );
+    if (process != NtCurrentProcess())
+    {
+        FIXME( "cross-process NtAllocateUserPhysicalPages not supported\n" );
+        return STATUS_NOT_SUPPORTED;
+    }
+    return gameos_alloc_physical_pages( NULL, count, pfns );
+}
+
+/***********************************************************************
+ *             NtFreeUserPhysicalPages   (NTDLL.@)
+ */
+NTSTATUS WINAPI NtFreeUserPhysicalPages( HANDLE process, ULONG_PTR *count, ULONG_PTR *pfns )
+{
+    TRACE( "(%p, %p, %p)\n", process, count, pfns );
+    if (process != NtCurrentProcess())
+    {
+        FIXME( "cross-process NtFreeUserPhysicalPages not supported\n" );
+        return STATUS_NOT_SUPPORTED;
+    }
+    return gameos_free_physical_pages( NULL, count, pfns );
+}
+
+/***********************************************************************
+ *             NtMapUserPhysicalPages   (NTDLL.@)
+ */
+NTSTATUS WINAPI NtMapUserPhysicalPages( void *addr, ULONG_PTR count, ULONG_PTR *pfns )
+{
+    sigset_t sigset;
+    NTSTATUS status = STATUS_SUCCESS;
+    struct file_view *view;
+    SIZE_T frame_size, total_bytes;
+    ULONG_PTR i;
+
+    TRACE( "(%p, %lu, %p)\n", addr, count, pfns );
+    if (!addr || !count) return STATUS_INVALID_PARAMETER;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    status = ensure_phys_pool_locked();
+    if (!status)
+    {
+        frame_size = phys_pool.frame_size;
+        total_bytes = count * frame_size;
+        if (((ULONG_PTR)addr & (frame_size - 1)) || !(view = find_view( addr, total_bytes )))
+        {
+            status = STATUS_INVALID_PARAMETER;
+        }
+        else if (!pfns)
+        {
+            if (mmap( addr, total_bytes, PROT_NONE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0 ) == MAP_FAILED)
+                status = STATUS_NO_MEMORY;
+            else
+                set_page_vprot_bits( addr, total_bytes, 0, VPROT_COMMITTED | VPROT_READ | VPROT_WRITE | VPROT_EXEC );
+        }
+        else
+        {
+            i = 0;
+            while (i < count)
+            {
+                ULONG_PTR run_start = pfns[i], run_len = 1;
+                char *va = (char *)addr + i * frame_size;
+                if (run_start == 0 || run_start >= phys_pool.total_pages)
+                {
+                    status = STATUS_INVALID_PARAMETER;
+                    break;
+                }
+                while (i + run_len < count && pfns[i + run_len] == run_start + run_len &&
+                       run_start + run_len < phys_pool.total_pages)
+                    run_len++;
+                if (mmap( va, run_len * frame_size, PROT_READ | PROT_WRITE,
+                          MAP_SHARED | MAP_FIXED, phys_pool.fd,
+                          (off_t)run_start * frame_size ) == MAP_FAILED)
+                {
+                    status = STATUS_NO_MEMORY;
+                    break;
+                }
+                set_page_vprot_bits( va, run_len * frame_size, VPROT_COMMITTED | VPROT_READ | VPROT_WRITE, 0 );
+                i += run_len;
+            }
+        }
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return status;
+}
+
+/***********************************************************************
+ *             NtMapUserPhysicalPagesScatter   (NTDLL.@)
+ */
+NTSTATUS WINAPI NtMapUserPhysicalPagesScatter( void **addrs, ULONG_PTR count, ULONG_PTR *pfns )
+{
+    ULONG_PTR i;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    TRACE( "(%p, %lu, %p)\n", addrs, count, pfns );
+    if (!addrs || !count) return STATUS_INVALID_PARAMETER;
+
+    for (i = 0; i < count; i++)
+    {
+        if (!addrs[i]) continue;
+        status = NtMapUserPhysicalPages( addrs[i], 1, pfns ? &pfns[i] : NULL );
+        if (status) break;
+    }
+    return status;
+}

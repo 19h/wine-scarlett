@@ -315,6 +315,8 @@ DECL_HANDLER(d3dkmt_mutex_release);
 DECL_HANDLER(d3dkmt_sync_wait);
 DECL_HANDLER(d3dkmt_sync_signal);
 DECL_HANDLER(alpc_create_port);
+DECL_HANDLER(open_partition);
+DECL_HANDLER(get_partition_info);
 
 typedef void (*req_handler)( const void *req, void *reply );
 static const req_handler req_handlers[REQ_NB_REQUESTS] =
@@ -627,6 +629,8 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_d3dkmt_sync_wait,
     (req_handler)req_d3dkmt_sync_signal,
     (req_handler)req_alpc_create_port,
+    (req_handler)req_open_partition,
+    (req_handler)req_get_partition_info,
 };
 
 C_ASSERT( sizeof(abstime_t) == 8 );
@@ -2398,3 +2402,13 @@ C_ASSERT( offsetof(struct alpc_create_port_request, max_msg_len) == 16 );
 C_ASSERT( sizeof(struct alpc_create_port_request) == 24 );
 C_ASSERT( offsetof(struct alpc_create_port_reply, handle) == 8 );
 C_ASSERT( sizeof(struct alpc_create_port_reply) == 16 );
+C_ASSERT( offsetof(struct open_partition_request, access) == 12 );
+C_ASSERT( offsetof(struct open_partition_request, attributes) == 16 );
+C_ASSERT( offsetof(struct open_partition_request, rootdir) == 20 );
+C_ASSERT( sizeof(struct open_partition_request) == 24 );
+C_ASSERT( offsetof(struct open_partition_reply, handle) == 8 );
+C_ASSERT( sizeof(struct open_partition_reply) == 16 );
+C_ASSERT( offsetof(struct get_partition_info_request, handle) == 12 );
+C_ASSERT( sizeof(struct get_partition_info_request) == 16 );
+C_ASSERT( offsetof(struct get_partition_info_reply, partition_id) == 8 );
+C_ASSERT( sizeof(struct get_partition_info_reply) == 16 );

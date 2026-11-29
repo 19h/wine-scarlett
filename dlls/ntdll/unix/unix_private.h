@@ -747,5 +747,11 @@ extern BOOL is_gameos_mode(void);
 extern ULONG gameos_console_mode(void);
 extern void gameos_init(void);
 extern NTSTATUS gameos_query( void *args );
+extern NTSTATUS gameos_create_physical_section( HANDLE *handle, ACCESS_MASK access,
+                                                const OBJECT_ATTRIBUTES *attr, const LARGE_INTEGER *size,
+                                                ULONG protect, ULONG sec_flags, HANDLE partition );
+extern NTSTATUS gameos_alloc_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PTR *pfns );
+extern NTSTATUS gameos_free_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PTR *pfns );
+extern ULONG_PTR gameos_query_physical_page_count( HANDLE section );
 
 #endif /* __NTDLL_UNIX_PRIVATE_H */

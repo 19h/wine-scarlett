@@ -6285,6 +6285,37 @@ struct alpc_create_port_reply
 };
 
 
+
+struct open_partition_request
+{
+    struct request_header __header;
+    unsigned int        access;
+    unsigned int        attributes;
+    obj_handle_t        rootdir;
+    /* VARARG(name,unicode_str); */
+};
+struct open_partition_reply
+{
+    struct reply_header __header;
+    obj_handle_t        handle;
+    char __pad_12[4];
+};
+
+
+
+struct get_partition_info_request
+{
+    struct request_header __header;
+    obj_handle_t        handle;
+};
+struct get_partition_info_reply
+{
+    struct reply_header __header;
+    unsigned int        partition_id;
+    char __pad_12[4];
+};
+
+
 enum request
 {
     REQ_new_process,
@@ -6595,6 +6626,8 @@ enum request
     REQ_d3dkmt_sync_wait,
     REQ_d3dkmt_sync_signal,
     REQ_alpc_create_port,
+    REQ_open_partition,
+    REQ_get_partition_info,
     REQ_NB_REQUESTS
 };
 
@@ -6910,6 +6943,8 @@ union generic_request
     struct d3dkmt_sync_wait_request d3dkmt_sync_wait_request;
     struct d3dkmt_sync_signal_request d3dkmt_sync_signal_request;
     struct alpc_create_port_request alpc_create_port_request;
+    struct open_partition_request open_partition_request;
+    struct get_partition_info_request get_partition_info_request;
 };
 union generic_reply
 {
@@ -7223,8 +7258,10 @@ union generic_reply
     struct d3dkmt_sync_wait_reply d3dkmt_sync_wait_reply;
     struct d3dkmt_sync_signal_reply d3dkmt_sync_signal_reply;
     struct alpc_create_port_reply alpc_create_port_reply;
+    struct open_partition_reply open_partition_reply;
+    struct get_partition_info_reply get_partition_info_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 988
+#define SERVER_PROTOCOL_VERSION 989
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

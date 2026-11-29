@@ -28,6 +28,9 @@
 #include <string.h>
 #include <stdio.h>
 #include <unistd.h>
+#ifdef HAVE_SYS_SYSINFO_H
+# include <sys/sysinfo.h>
+#endif
 
 #include "ntstatus.h"
 #define WIN32_NO_STATUS
@@ -35,6 +38,7 @@
 #include "winternl.h"
 #include "unix_private.h"
 #include "wine/debug.h"
+#include "wine/server.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(gameos);
 
@@ -368,4 +372,176 @@ void gameos_init(void)
     }
 
     free( config_nt_path );
+}
+
+/***********************************************************************
+ *             NtOpenPartition   (NTDLL.@)
+ */
+NTSTATUS WINAPI NtOpenPartition( HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr )
+{
+    NTSTATUS ret;
+
+    TRACE( "(%p, %#x, %p)\n", handle, access, attr );
+    if (!handle || !attr || attr->Length != sizeof(*attr)) return STATUS_INVALID_PARAMETER;
+    if (!attr->ObjectName || !attr->ObjectName->Buffer || !attr->ObjectName->Length)
+        return STATUS_OBJECT_NAME_INVALID;
+    *handle = 0;
+
+    SERVER_START_REQ( open_partition )
+    {
+        req->access     = access;
+        req->attributes = attr->Attributes;
+        req->rootdir    = wine_server_obj_handle( attr->RootDirectory );
+        if (attr->ObjectName)
+            wine_server_add_data( req, attr->ObjectName->Buffer, attr->ObjectName->Length );
+        ret = wine_server_call( req );
+        *handle = wine_server_ptr_handle( reply->handle );
+    }
+    SERVER_END_REQ;
+    return ret;
+}
+
+static void get_partition_mem_stats( ULONG_PTR *total_pages, ULONG_PTR *avail_pages, ULONG_PTR *committed_pages )
+{
+    ULONGLONG total_bytes = 16ull << 30;
+    ULONGLONG avail_bytes = 12ull << 30;
+#ifdef HAVE_SYS_SYSINFO_H
+    struct sysinfo si;
+    if (sysinfo( &si ) == 0)
+    {
+        total_bytes = (ULONGLONG)si.totalram * si.mem_unit;
+        avail_bytes = (ULONGLONG)(si.freeram + si.bufferram) * si.mem_unit;
+        if (avail_bytes > total_bytes) avail_bytes = total_bytes;
+    }
+#endif
+    if (is_gameos_mode())
+    {
+        ULONGLONG cap = (gameos_console_mode_val == 0x60) ? (10ull << 30) : (16ull << 30);
+        if (total_bytes > cap) total_bytes = cap;
+        if (avail_bytes > total_bytes) avail_bytes = total_bytes;
+    }
+    *total_pages = (ULONG_PTR)(total_bytes / page_size);
+    *avail_pages = (ULONG_PTR)(avail_bytes / page_size);
+    *committed_pages = (ULONG_PTR)((total_bytes - avail_bytes) / page_size);
+}
+
+/***********************************************************************
+ *             NtManagePartition   (NTDLL.@)
+ */
+NTSTATUS WINAPI NtManagePartition( HANDLE target, HANDLE source,
+                                   MEMORY_PARTITION_INFORMATION_CLASS class,
+                                   void *info, ULONG length )
+{
+    NTSTATUS ret;
+    unsigned int partition_id = 0;
+
+    TRACE( "(%p, %p, %u, %p, %u)\n", target, source, class, info, length );
+    if (!info) return STATUS_INVALID_PARAMETER;
+
+    SERVER_START_REQ( get_partition_info )
+    {
+        req->handle = wine_server_obj_handle( target );
+        ret = wine_server_call( req );
+        partition_id = reply->partition_id;
+    }
+    SERVER_END_REQ;
+    if (ret) return ret;
+
+    switch (class)
+    {
+    case SystemMemoryPartitionInformation:
+    {
+        MEMORY_PARTITION_CONFIGURATION_INFORMATION *cfg = info;
+        ULONG_PTR total_pages, avail_pages, committed_pages;
+        ULONG flags, node, chan;
+
+        if (length < sizeof(*cfg)) return STATUS_INFO_LENGTH_MISMATCH;
+        flags = cfg->Flags;
+        node = cfg->NumaNode;
+        chan = cfg->Channel;
+        get_partition_mem_stats( &total_pages, &avail_pages, &committed_pages );
+
+        memset( cfg, 0, sizeof(*cfg) );
+        cfg->Flags = flags;
+        cfg->NumaNode = node;
+        cfg->Channel = chan;
+        cfg->NumberOfNumaNodes = 1;
+        cfg->ResidentAvailablePages = avail_pages;
+        cfg->CommittedPages = committed_pages;
+        cfg->CommitLimit = total_pages;
+        cfg->PeakCommitment = committed_pages;
+        cfg->TotalNumberOfPages = total_pages;
+        cfg->AvailablePages = avail_pages;
+        cfg->FreePages = avail_pages;
+        cfg->MaximumCommitLimit = total_pages;
+        cfg->PartitionId = partition_id;
+        return STATUS_SUCCESS;
+    }
+
+    case SystemMemoryPartitionNodeInformation:
+    {
+        MEMORY_PARTITION_NODE_INFORMATION *ni = info;
+        ULONG_PTR total_pages, avail_pages, committed_pages;
+
+        if (length < sizeof(*ni) || !ni->NodePageInformation) return STATUS_INFO_LENGTH_MISMATCH;
+        get_partition_mem_stats( &total_pages, &avail_pages, &committed_pages );
+        ni->NumberOfNodes = 1;
+        memset( ni->NodePageInformation, 0, sizeof(*ni->NodePageInformation) );
+        ni->NodePageInformation[0].SmallFreePageCount = avail_pages;
+        ni->NodePageInformation[0].MediumFreePageCount = avail_pages / 16;
+        ni->NodePageInformation[0].LargeFreePageCount = avail_pages / 512;
+        return STATUS_SUCCESS;
+    }
+
+    default:
+        FIXME( "unhandled NtManagePartition class %u\n", class );
+        return STATUS_INVALID_INFO_CLASS;
+    }
+}
+
+/***********************************************************************
+ *             NtDirectGraphicsCall   (NTDLL.@)
+ */
+NTSTATUS WINAPI NtDirectGraphicsCall( ULONG code, void *in_buf, ULONG in_len,
+                                      void *out_buf, ULONG out_len )
+{
+    TRACE( "(%#x, %p, %u, %p, %u)\n", code, in_buf, in_len, out_buf, out_len );
+
+    switch (code)
+    {
+    case 0x00150000: /* XMem direct transport probe */
+        return is_gameos_mode() ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+    case 0x79000000: /* D3D12 direct transport probe */
+        return STATUS_NOT_SUPPORTED;
+    case 0x00150068: /* XvcMgmt query memory capabilities */
+        if (!out_buf || out_len < sizeof(UINT64)) return STATUS_INVALID_PARAMETER;
+        *(UINT64 *)out_buf = 0;
+        return STATUS_SUCCESS;
+    case 0x001500B8: /* XMemAllocatePhysicalPages */
+    {
+        UINT64 *args = in_buf;
+        if (!args || in_len < 32) return STATUS_INVALID_PARAMETER;
+        return gameos_alloc_physical_pages( (HANDLE)(ULONG_PTR)args[0],
+                                            (ULONG_PTR *)(ULONG_PTR)args[1],
+                                            (ULONG_PTR *)(ULONG_PTR)args[2] );
+    }
+    case 0x001500BC: /* XMemFreePhysicalPages */
+    {
+        UINT64 *args = in_buf;
+        if (!args || in_len < 24) return STATUS_INVALID_PARAMETER;
+        return gameos_free_physical_pages( (HANDLE)(ULONG_PTR)args[0],
+                                           (ULONG_PTR *)(ULONG_PTR)args[1],
+                                           (ULONG_PTR *)(ULONG_PTR)args[2] );
+    }
+    case 0x001500F0: /* XMem query allocated physical page count */
+    {
+        UINT64 *buf = in_buf;
+        if (!buf || in_len < 16) return STATUS_INVALID_PARAMETER;
+        buf[1] = gameos_query_physical_page_count( (HANDLE)(ULONG_PTR)buf[0] );
+        return STATUS_SUCCESS;
+    }
+    default:
+        FIXME( "unhandled NtDirectGraphicsCall code %#x\n", code );
+        return STATUS_NOT_SUPPORTED;
+    }
 }

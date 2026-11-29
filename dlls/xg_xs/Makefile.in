@@ -1,5 +1,8 @@
 MODULE    = xg_xs.dll
+IMPORTLIB = xg_xs
 IMPORTS   = kernel32
 
 SOURCES = \
+	xg_format.c \
+	xg_swizzle.c \
 	xg_xs.c

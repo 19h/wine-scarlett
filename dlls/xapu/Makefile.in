@@ -1,0 +1,5 @@
+MODULE    = xapu.dll
+IMPORTS   = kernel32
+
+SOURCES = \
+	xapu.c

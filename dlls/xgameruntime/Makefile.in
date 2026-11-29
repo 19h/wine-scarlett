@@ -1,0 +1,7 @@
+MODULE    = xgameruntime.dll
+IMPORTS   = kernel32 advapi32
+
+SOURCES = \
+	async.c \
+	interfaces.c \
+	xgameruntime.c

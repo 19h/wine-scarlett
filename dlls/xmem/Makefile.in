@@ -1,0 +1,5 @@
+MODULE    = xmem.dll
+IMPORTS   = kernel32
+
+SOURCES = \
+	xmem.c

@@ -1,0 +1,7 @@
+1 stdcall -private DllCanUnloadNow()
+2 stdcall InitializeApiImpl(long long)
+3 stdcall InitializeApiImplEx(long ptr)
+4 stdcall QueryApiImpl(ptr ptr ptr)
+5 stdcall UninitializeApiImpl()
+6 stdcall XErrorReport(long str)
+@ stdcall InitializeApiImplEx2(int64 int64 ptr)

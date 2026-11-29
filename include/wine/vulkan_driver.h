@@ -55,6 +55,7 @@ struct vulkan_device_extensions
 #define USE_VK_EXT(x) unsigned has_ ## x : 1;
     ALL_VK_DEVICE_EXTS
 #undef USE_VK_EXT
+    unsigned has_VK_WINE_openxr_device_extensions : 1;
 };
 
 struct VkPhysicalDevice_T

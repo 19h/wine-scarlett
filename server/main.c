@@ -35,6 +35,12 @@
 # include <sys/sysctl.h>
 #endif
 
+#if defined(__x86_64__)
+# include <sys/stat.h>
+# include <dlfcn.h>
+# include <libgen.h>
+#endif
+
 #include "object.h"
 #include "file.h"
 #include "thread.h"
@@ -241,6 +247,51 @@ static void init_limits(void)
 #endif
 }
 
+static void symlink_nvidia_wine_dlls( int pfx_dir_fd )
+{
+#if defined(__x86_64__)
+    char *dlls[] = { "_nvngx.dll", "nvngx.dll", "nvngx_dlssg.dll" };
+    char lib[] = "libGLX_nvidia.so.0";
+    char sub_dir[] = "/nvidia/wine";
+    int sys32_dir_fd = pfx_dir_fd >= 0 ? openat( pfx_dir_fd, "drive_c/windows/system32", O_RDONLY | O_DIRECTORY ) : -1;
+    if (sys32_dir_fd == -1) return;
+
+    unsigned int i;
+    struct stat buf;
+    for (i = 0; i < ARRAY_SIZE( dlls ) && !fstatat( sys32_dir_fd, dlls[i], &buf, AT_SYMLINK_NOFOLLOW ) && S_ISLNK( buf.st_mode ); i++);
+
+    void *hlib;
+    if ((i < ARRAY_SIZE( dlls ) || fstatat( sys32_dir_fd, dlls[0], &buf, 0 )) && (hlib = dlopen( lib, RTLD_LAZY ))) {
+        Dl_info info;
+        char *lib_path;
+        if (dladdr( dlsym( hlib, "glXCreateContext" ), &info ) && (lib_path = realpath( info.dli_fname, NULL ))) {
+            char *lib_dir = dirname( lib_path ), *dll_dir;
+            if ((dll_dir = malloc( strlen( lib_dir ) + sizeof( sub_dir ) ))) {
+                strcpy( dll_dir, lib_dir );
+                strcat( dll_dir, sub_dir );
+                if (!stat( dll_dir, &buf ) && S_ISDIR( buf.st_mode ))
+                    for (i = 0; i < ARRAY_SIZE( dlls ); i++) {
+                        char *dll_path = malloc( strlen( dll_dir ) + strlen( dlls[i] ) + 2 );
+                        if (dll_path) {
+                            strcpy( dll_path, dll_dir );
+                            strcat( dll_path, "/" );
+                            strcat( dll_path, dlls[i] );
+                            unlinkat( sys32_dir_fd, dlls[i], 0 );
+                            symlinkat( dll_path, sys32_dir_fd, dlls[i] );
+                            free( dll_path );
+                        }
+                    }
+                free( dll_dir );
+            }
+            free( lib_path );
+        }
+        dlclose( hlib );
+    }
+
+    close( sys32_dir_fd );
+#endif
+}
+
 int main( int argc, char *argv[] )
 {
     setvbuf( stderr, NULL, _IOLBF, 0 );
@@ -266,6 +317,7 @@ int main( int argc, char *argv[] )
     init_directories( load_intl_file() );
     init_threading();
     init_registry();
+    symlink_nvidia_wine_dlls( config_dir_fd );
     main_loop();
     return 0;
 }

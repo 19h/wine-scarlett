@@ -119,7 +119,16 @@ struct file_view
     void         *base;          /* base address */
     size_t        size;          /* size in bytes */
     unsigned int  protect;       /* protection for all pages at allocation time and SEC_* flags */
+    /* Cached result of the last fill_basic_memory_info() page table walk over this view.
+     * Star Citizen profiles every Wwise allocation, which drives VirtualQuery thousands of
+     * times a second and makes the get_vprot_range_size() scan a bottleneck. */
+    char              *query_run_start;  /* first page of the cached uniform protection run */
+    char              *query_run_end;    /* end of that run, NULL when the cache is empty */
+    unsigned long long query_run_gen;    /* value of vprot_gen when the run was computed */
+    BYTE               query_run_vprot;  /* protection byte shared by every page in the run */
 };
+
+#define SYMBOLIC_LINK_QUERY 0x0001
 
 /* per-page protection flags */
 #define VPROT_READ       0x01
@@ -941,6 +950,12 @@ static SIZE_T get_vprot_range_size( char *base, SIZE_T size, BYTE mask, BYTE *vp
     return size;
 }
 
+/* Bumped whenever a page protection byte changes in a way that can move the run
+ * boundaries get_vprot_range_size() reports. VPROT_WRITEWATCH is exempt: it is masked
+ * out of the run comparison and no MEMORY_BASIC_INFORMATION field derives from it.
+ * Guarded by virtual_mutex along with the page table itself. */
+static unsigned long long vprot_gen = 1;
+
 /***********************************************************************
  *           set_page_vprot
  *
@@ -951,6 +966,7 @@ static void set_page_vprot( const void *addr, size_t size, BYTE vprot )
     size_t idx = (size_t)addr >> page_shift;
     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
 
+    vprot_gen++;
 #ifdef _WIN64
     while (idx >> pages_vprot_shift != end >> pages_vprot_shift)
     {
@@ -1000,6 +1016,10 @@ static void set_page_vprot_bits( const void *addr, size_t size, BYTE set, BYTE c
 {
     size_t idx = (size_t)addr >> page_shift;
     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
+
+    /* Software write watch toggles VPROT_WRITEWATCH constantly. Leaving the generation
+     * alone for it keeps those updates from flushing the query cache. */
+    if ((set | clear) & ~VPROT_WRITEWATCH) vprot_gen++;
 
 #ifdef _WIN64
     for ( ; idx < end; idx++)
@@ -1543,20 +1563,29 @@ static void unmap_area( void *start, size_t size )
  */
 static struct file_view *alloc_view(void)
 {
+    struct file_view *ret;
+
     if (next_free_view)
     {
-        struct file_view *ret = next_free_view;
+        ret = next_free_view;
         next_free_view = *(struct file_view **)ret;
-        return ret;
     }
-    if (view_block_start == view_block_end)
+    else
     {
-        void *ptr = anon_mmap_alloc( view_block_size, PROT_READ | PROT_WRITE );
-        if (ptr == MAP_FAILED) return NULL;
-        view_block_start = ptr;
-        view_block_end = view_block_start + view_block_size / sizeof(*view_block_start);
+        if (view_block_start == view_block_end)
+        {
+            void *ptr = anon_mmap_alloc( view_block_size, PROT_READ | PROT_WRITE );
+            if (ptr == MAP_FAILED) return NULL;
+            view_block_start = ptr;
+            view_block_end = view_block_start + view_block_size / sizeof(*view_block_start);
+        }
+        ret = view_block_start++;
     }
-    return view_block_start++;
+    /* free_view() only overwrites the first pointer of the struct, so a recycled view
+     * still carries the previous occupant's cached run. Clear it here rather than in
+     * create_view(), which remove_pages_from_view() bypasses. */
+    ret->query_run_start = ret->query_run_end = NULL;
+    return ret;
 }
 
 
@@ -2329,6 +2358,10 @@ static NTSTATUS remove_pages_from_view( struct file_view *view, char *base, size
 {
     assert( size < view->size );
 
+    /* The view is about to be resized, so a run cached against its old extent could
+     * reach past the new end. */
+    view->query_run_start = view->query_run_end = NULL;
+
     if (view->base != base && base + size != (char *)view->base + view->size)
     {
         struct file_view *new_view = alloc_view();
@@ -2491,6 +2524,7 @@ static NTSTATUS coalesce_placeholders( struct file_view *view, char *base, size_
     }
 
     unregister_view( view );
+    view->query_run_start = view->query_run_end = NULL;
     view->size = views_size;
     register_view( view );
 
@@ -5654,7 +5688,28 @@ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFOR
         BYTE vprot;
 
         info->AllocationBase = alloc_base;
-        info->RegionSize = get_committed_size( view, base, ~(size_t)0, &vprot, ~VPROT_WRITEWATCH );
+        if (view->query_run_gen == vprot_gen && base >= view->query_run_start && base < view->query_run_end)
+        {
+            /* Every page in the run shares one masked protection byte, and the run ends at
+             * the same address wherever it is entered, so this is the answer the scan would
+             * have produced. get_win32_prot() and the State test below only read bits that
+             * the ~VPROT_WRITEWATCH mask compares, so the whole run maps to one result. */
+            info->RegionSize = view->query_run_end - base;
+            vprot = view->query_run_vprot;
+        }
+        else
+        {
+            info->RegionSize = get_committed_size( view, base, ~(size_t)0, &vprot, ~VPROT_WRITEWATCH );
+            /* SEC_RESERVE sizes come from the server and can change with no local
+             * protection change, so vprot_gen cannot vouch for them. */
+            if (!(view->protect & SEC_RESERVE))
+            {
+                view->query_run_start = base;
+                view->query_run_end   = base + info->RegionSize;
+                view->query_run_vprot = vprot;
+                view->query_run_gen   = vprot_gen;
+            }
+        }
         info->State = (vprot & VPROT_COMMITTED) ? MEM_COMMIT : MEM_RESERVE;
         info->Protect = (vprot & VPROT_COMMITTED) ? get_win32_prot( vprot, view->protect ) : 0;
         info->AllocationProtect = get_win32_prot( view->protect, view->protect );
@@ -6004,34 +6059,113 @@ static NTSTATUS get_working_set_ex( HANDLE process, LPCVOID addr,
     return STATUS_SUCCESS;
 }
 
+static unsigned int read_nt_symlink( UNICODE_STRING *name, WCHAR *target, DWORD size )
+{
+    unsigned int status;
+    OBJECT_ATTRIBUTES attr;
+    HANDLE handle;
+
+    attr.Length = sizeof(attr);
+    attr.RootDirectory = 0;
+    attr.Attributes = OBJ_CASE_INSENSITIVE;
+    attr.ObjectName = name;
+    attr.SecurityDescriptor = NULL;
+    attr.SecurityQualityOfService = NULL;
+
+    if (!(status = NtOpenSymbolicLinkObject( &handle, SYMBOLIC_LINK_QUERY, &attr )))
+    {
+        UNICODE_STRING targetW;
+        targetW.Buffer = target;
+        targetW.MaximumLength = (size - 1) * sizeof(WCHAR);
+        status = NtQuerySymbolicLinkObject( handle, &targetW, NULL );
+        if (!status) target[targetW.Length / sizeof(WCHAR)] = 0;
+        NtClose( handle );
+    }
+    return status;
+}
+
+static unsigned int follow_device_symlink( WCHAR *name, SIZE_T max_path_len, WCHAR *buffer,
+                                           SIZE_T buffer_len, SIZE_T *current_path_len )
+{
+    WCHAR *p;
+    unsigned int status = STATUS_SUCCESS;
+    SIZE_T devname_len = 6 * sizeof(WCHAR); // e.g. \??\C:
+    UNICODE_STRING devname;
+    SIZE_T target_len;
+
+    if (*current_path_len > buffer_len) return STATUS_INVALID_PARAMETER;
+
+    if (*current_path_len >= devname_len && buffer[devname_len / sizeof(WCHAR) - 1] == ':') {
+        devname.Buffer = buffer;
+        devname.Length = devname_len;
+
+        p = buffer + (*current_path_len / sizeof(WCHAR));
+        if (!(status = read_nt_symlink( &devname, p, (buffer_len - *current_path_len) / sizeof(WCHAR) )))
+        {
+            *current_path_len -= devname_len; // skip the device name
+            target_len = lstrlenW(p) * sizeof(WCHAR);
+            *current_path_len += target_len;
+
+            if (*current_path_len <= max_path_len)
+            {
+                memcpy( name, p, target_len );
+                p = buffer + devname_len / sizeof(WCHAR);
+                memcpy( name + target_len / sizeof(WCHAR), p, *current_path_len - target_len);
+            }
+            else status = STATUS_BUFFER_OVERFLOW;
+        }
+    }
+    else if (*current_path_len <= max_path_len) {
+        memcpy( name, buffer, *current_path_len );
+    }
+    else status = STATUS_BUFFER_OVERFLOW;
+
+    return status;
+}
+
 static unsigned int get_memory_section_name( HANDLE process, LPCVOID addr,
                                              MEMORY_SECTION_NAME *info, SIZE_T len, SIZE_T *ret_len )
 {
+    SIZE_T current_path_len, max_path_len = 0;
+    // buffer to hold the path + 6 chars devname (e.g. \??\C:)
+    SIZE_T buffer_len = (MAX_PATH + 6) * sizeof(WCHAR);
+    WCHAR *buffer = NULL;
     unsigned int status;
 
     if (!info) return STATUS_ACCESS_VIOLATION;
+    if (!(buffer = malloc( buffer_len ))) return STATUS_NO_MEMORY;
+    if (len > sizeof(*info) + sizeof(WCHAR))
+    {
+        max_path_len = len - sizeof(*info) - sizeof(WCHAR); // dont count null char
+    }
 
     SERVER_START_REQ( get_mapping_filename )
     {
         req->process = wine_server_obj_handle( process );
         req->addr = wine_server_client_ptr( addr );
-        if (len > sizeof(*info) + sizeof(WCHAR))
-            wine_server_set_reply( req, info + 1, len - sizeof(*info) - sizeof(WCHAR) );
+        wine_server_set_reply( req, buffer, MAX_PATH );
         status = wine_server_call( req );
-        if (!status || status == STATUS_BUFFER_OVERFLOW)
+        if (!status)
         {
-            if (ret_len) *ret_len = sizeof(*info) + reply->len + sizeof(WCHAR);
-            if (len < sizeof(*info)) status = STATUS_INFO_LENGTH_MISMATCH;
+            current_path_len = reply->len;
+            status = follow_device_symlink( (WCHAR *)(info + 1), max_path_len, buffer, buffer_len, &current_path_len);
+            if (len < sizeof(*info))
+            {
+                status = STATUS_INFO_LENGTH_MISMATCH;
+            }
+
+            if (ret_len) *ret_len = sizeof(*info) + current_path_len + sizeof(WCHAR);
             if (!status)
             {
                 info->SectionFileName.Buffer = (WCHAR *)(info + 1);
-                info->SectionFileName.Length = reply->len;
-                info->SectionFileName.MaximumLength = reply->len + sizeof(WCHAR);
-                info->SectionFileName.Buffer[reply->len / sizeof(WCHAR)] = 0;
+                info->SectionFileName.Length = current_path_len;
+                info->SectionFileName.MaximumLength = current_path_len + sizeof(WCHAR);
+                info->SectionFileName.Buffer[current_path_len / sizeof(WCHAR)] = 0;
             }
         }
     }
     SERVER_END_REQ;
+    free(buffer);
     return status;
 }
 

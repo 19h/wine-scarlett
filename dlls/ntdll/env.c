@@ -671,6 +671,50 @@ void WINAPI RtlDestroyProcessParameters( RTL_USER_PROCESS_PARAMETERS *params )
     RtlFreeHeap( GetProcessHeap(), 0, params );
 }
 
+static UNICODE_STRING hack_append_command_line( WCHAR *env, UNICODE_STRING image, UNICODE_STRING cmdline )
+{
+    UNICODE_STRING ret = {0};
+    RTL_ATOM atom;
+    BOOL is_wayland = NT_SUCCESS(NtFindAtom( L"WINE_IS_WAYLAND", 15 * sizeof(WCHAR), &atom )) && atom;
+
+    static const WCHAR rsi_args[] = L" --in-process-gpu --no-deprecation";
+    static const WCHAR rsi_args_wayland[] = L" --in-process-gpu --disable-gpu --no-deprecation";
+
+    static const struct
+    {
+        const UNICODE_STRING exe_name;
+        const BOOL launcher;
+        const WCHAR *append;
+        const WCHAR *append_wayland;
+    }
+    options[] =
+    {
+        {RTL_CONSTANT_STRING(L"RSI Launcher.exe"), TRUE, rsi_args, rsi_args_wayland},
+        {RTL_CONSTANT_STRING(L"RSI RC Launcher.exe"), TRUE, rsi_args, rsi_args_wayland}
+
+    };
+
+    for (unsigned int i = 0, x; i < ARRAY_SIZE(options); ++i)
+    {
+        const UNICODE_STRING *s1 = &options[i].exe_name, *s2 = &image;
+        if (options[i].launcher && cmdline.Length > image.Length + 2 * sizeof(WCHAR)) continue;
+        if (s1->Length > s2->Length) continue;
+        x = (s2->Length - s1->Length) / sizeof(WCHAR);
+        if (!RtlCompareUnicodeStrings( s1->Buffer, s1->Length / sizeof(WCHAR), s2->Buffer + x, s1->Length / sizeof(WCHAR), TRUE ) && (!x || s2->Buffer[x - 1] == '\\'))
+        {
+            const WCHAR *append = is_wayland ? options[i].append_wayland : options[i].append;
+            if (append)
+            {
+                ret.MaximumLength = cmdline.Length + wcslen(append) * sizeof(WCHAR) + sizeof(WCHAR);
+                ret.Buffer = RtlAllocateHeap( GetProcessHeap(), 0, ret.MaximumLength );
+                RtlCopyUnicodeString( &ret, &cmdline );
+                RtlAppendUnicodeToString( &ret, append );
+            }
+            break;
+        }
+    }
+    return ret;
+}
 
 /***********************************************************************
  *           init_user_process_params
@@ -682,7 +726,7 @@ void init_user_process_params(void)
     WCHAR *env;
     SIZE_T size = 0, env_size;
     RTL_USER_PROCESS_PARAMETERS *new_params, *params = NtCurrentTeb()->Peb->ProcessParameters;
-    UNICODE_STRING curdir = { 0 };
+    UNICODE_STRING curdir = { 0 }, *cmdline, x;
 
     /* environment needs to be a separate memory block */
     env_size = params->EnvironmentSize;
@@ -692,12 +736,16 @@ void init_user_process_params(void)
         else env[0] = 0;
     }
 
+    cmdline = &params->CommandLine;
+    x = hack_append_command_line( env, params->ImagePathName, params->CommandLine );
+    if (x.Buffer) cmdline = &x;
+
     curdir.MaximumLength = params->CurrentDirectory.DosPath.MaximumLength;
     if (!(new_params = alloc_process_params( 1, &params->ImagePathName, &params->DllPath,
-                                             &curdir, &params->CommandLine,
+                                             &curdir, cmdline,
                                              NULL, &params->WindowTitle, &params->Desktop,
                                              &params->ShellInfo, &params->RuntimeInfo )))
-        return;
+        goto done;
 
     new_params->Environment     = env;
     new_params->Flags           = params->Flags;
@@ -729,4 +777,7 @@ void init_user_process_params(void)
     NtFreeVirtualMemory( GetCurrentProcess(), (void **)&params, &size, MEM_RELEASE );
     set_wow64_environment( &new_params->Environment );
     new_params->EnvironmentSize = RtlSizeHeap( GetProcessHeap(), 0, new_params->Environment );
+
+done:
+    RtlFreeUnicodeString( &x );
 }

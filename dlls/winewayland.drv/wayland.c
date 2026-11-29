@@ -145,7 +145,7 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
         seat->global_id = id;
         wl_seat_add_listener(seat->wl_seat, &seat_listener, NULL);
         pthread_mutex_unlock(&seat->mutex);
-        if (process_wayland.zwp_text_input_manager_v3) wayland_text_input_init();
+        /* if (process_wayland.zwp_text_input_manager_v3) wayland_text_input_init(); */
         /* Recreate the data device for the new seat. */
         if (process_wayland.data_device.zwlr_data_control_device_v1 ||
             process_wayland.data_device.wl_data_device)
@@ -177,7 +177,7 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
     {
         process_wayland.zwp_text_input_manager_v3 =
             wl_registry_bind(registry, id, &zwp_text_input_manager_v3_interface, 1);
-        if (process_wayland.seat.wl_seat) wayland_text_input_init();
+        /* if (process_wayland.seat.wl_seat) wayland_text_input_init(); */
     }
     else if (strcmp(interface, "zwlr_data_control_manager_v1") == 0)
     {
@@ -222,6 +222,11 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
                              version < 3 ? version : 3);
         wp_color_manager_v1_add_listener(process_wayland.wp_color_manager_v1,
                                          &color_manager_listener, NULL);
+    }
+    else if (strcmp(interface, "zwp_idle_inhibit_manager_v1") == 0)
+    {
+        process_wayland.zwp_idle_inhibit_manager_v1 =
+            wl_registry_bind(registry, id, &zwp_idle_inhibit_manager_v1_interface, 1);
     }
 #ifdef WL_FIXES_ACK_GLOBAL_REMOVE
     else if (strcmp(interface, "wl_fixes") == 0)

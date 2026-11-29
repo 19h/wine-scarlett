@@ -2735,6 +2735,8 @@ static void d3d12_command_list_reset_state(struct d3d12_command_list *list,
     memset(list->so_counter_buffer_offsets, 0, sizeof(list->so_counter_buffer_offsets));
 
     list->descriptor_heap_count = 0;
+    list->bound_cbv_srv_uav_heap = NULL;
+    list->bound_sampler_heap = NULL;
 
     ID3D12GraphicsCommandList6_SetPipelineState(iface, initial_pipeline_state);
 }
@@ -3497,6 +3499,11 @@ static void d3d12_command_list_update_heap_descriptors(struct d3d12_command_list
                 rs->main_set, bindings->descriptor_set_count, bindings->descriptor_sets, 0, NULL));
         bindings->in_use = true;
     }
+
+    if (!cbv_srv_uav_heap && (rs->flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED))
+        cbv_srv_uav_heap = list->bound_cbv_srv_uav_heap;
+    if (!sampler_heap && (rs->flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED))
+        sampler_heap = list->bound_sampler_heap;
 
     d3d12_command_list_bind_descriptor_heap(list, bind_point, cbv_srv_uav_heap);
     d3d12_command_list_bind_descriptor_heap(list, bind_point, sampler_heap);
@@ -4721,14 +4728,25 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteBundle(ID3D12GraphicsCom
 static void STDMETHODCALLTYPE d3d12_command_list_SetDescriptorHeaps(ID3D12GraphicsCommandList6 *iface,
         UINT heap_count, ID3D12DescriptorHeap *const *heaps)
 {
+    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList6(iface);
+    UINT i;
+
     TRACE("iface %p, heap_count %u, heaps %p.\n", iface, heap_count, heaps);
 
-    /* Our current implementation does not need this method.
-     * In Windows it doesn't need to be called at all for correct operation, and
-     * at least on AMD the wrong heaps can be set here and tests still succeed.
-     *
-     * It could be used to validate descriptor tables but we do not have an
-     * equivalent of the D3D12 Debug Layer. */
+    list->bound_cbv_srv_uav_heap = NULL;
+    list->bound_sampler_heap = NULL;
+
+    for (i = 0; i < heap_count; ++i)
+    {
+        struct d3d12_descriptor_heap *heap = unsafe_impl_from_ID3D12DescriptorHeap(heaps[i]);
+        if (!heap)
+            continue;
+        command_list_add_descriptor_heap(list, heap);
+        if (heap->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            list->bound_cbv_srv_uav_heap = heap;
+        else if (heap->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
+            list->bound_sampler_heap = heap;
+    }
 }
 
 static void d3d12_command_list_set_root_signature(struct d3d12_command_list *list,
@@ -6432,7 +6450,24 @@ static void STDMETHODCALLTYPE d3d12_command_list_RSSetShadingRateImage(ID3D12Gra
 
 static void STDMETHODCALLTYPE d3d12_command_list_DispatchMesh(ID3D12GraphicsCommandList6 *iface, UINT x, UINT y, UINT z)
 {
-    FIXME("iface %p, x %u, y %u, z %u stub!\n", iface, x, y, z);
+    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList6(iface);
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+
+    TRACE("iface %p, x %u, y %u, z %u.\n", iface, x, y, z);
+
+    if (!list->device->vk_info.EXT_mesh_shader || !vk_procs->vkCmdDrawMeshTasksEXT)
+    {
+        FIXME("VK_EXT_mesh_shader is not supported by Vulkan implementation.\n");
+        return;
+    }
+
+    if (!d3d12_command_list_begin_render_pass(list))
+    {
+        WARN("Failed to begin render pass, ignoring mesh dispatch.\n");
+        return;
+    }
+
+    VK_CALL(vkCmdDrawMeshTasksEXT(list->vk_command_buffer, x, y, z));
 }
 
 static const struct ID3D12GraphicsCommandList6Vtbl d3d12_command_list_vtbl =

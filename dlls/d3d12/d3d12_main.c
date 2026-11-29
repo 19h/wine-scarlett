@@ -282,6 +282,25 @@ static VkPhysicalDevice d3d12_get_vk_physical_device(struct vkd3d_instance *inst
         }
     }
 
+    if (vk_physical_device)
+    {
+        pfn_vkGetPhysicalDeviceProperties(vk_physical_device, &properties);
+        if (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU)
+        {
+            for (i = 0; i < count; ++i)
+            {
+                pfn_vkGetPhysicalDeviceProperties(vk_physical_devices[i], &properties);
+                if (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+                        || properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
+                {
+                    TRACE("Preferring hardware GPU %s over CPU Vulkan device.\n", properties.deviceName);
+                    vk_physical_device = vk_physical_devices[i];
+                    break;
+                }
+            }
+        }
+    }
+
     if (!vk_physical_device)
         FIXME("Could not find Vulkan physical device for DXGI adapter.\n");
 

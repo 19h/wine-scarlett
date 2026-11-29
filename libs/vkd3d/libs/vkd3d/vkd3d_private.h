@@ -122,6 +122,7 @@ struct vkd3d_vulkan_info
     bool EXT_debug_report;
 
     /* KHR device extensions */
+    bool KHR_buffer_device_address;
     bool KHR_dedicated_allocation;
     bool KHR_draw_indirect_count;
     bool KHR_get_memory_requirements2;
@@ -142,12 +143,14 @@ struct vkd3d_vulkan_info
     bool EXT_depth_range_unrestricted;
     bool EXT_descriptor_indexing;
     bool EXT_fragment_shader_interlock;
+    bool EXT_mesh_shader;
     bool EXT_mutable_descriptor_type;
     bool EXT_robustness2;
     bool EXT_sampler_filter_minmax;
     bool EXT_shader_demote_to_helper_invocation;
     bool EXT_shader_stencil_export;
     bool EXT_shader_viewport_index_layer;
+    bool EXT_subgroup_size_control;
     bool EXT_texel_buffer_alignment;
     bool EXT_transform_feedback;
     bool EXT_vertex_attribute_divisor;
@@ -887,6 +890,7 @@ static inline unsigned int d3d12_desc_heap_range_size(const struct d3d12_desc *d
 
 HRESULT d3d12_descriptor_heap_create(struct d3d12_device *device,
         const D3D12_DESCRIPTOR_HEAP_DESC *desc, struct d3d12_descriptor_heap **descriptor_heap);
+struct d3d12_descriptor_heap *unsafe_impl_from_ID3D12DescriptorHeap(ID3D12DescriptorHeap *iface);
 
 /* ID3D12QueryHeap */
 struct d3d12_query_heap
@@ -1067,6 +1071,7 @@ struct d3d12_graphics_pipeline_state
     struct list compiled_pipelines;
 
     bool xfb_enabled;
+    bool is_mesh_pipeline;
 };
 
 static inline unsigned int dsv_attachment_mask(const struct d3d12_graphics_pipeline_state *graphics)
@@ -1345,6 +1350,8 @@ struct d3d12_command_list
 
     struct d3d12_descriptor_heap *descriptor_heaps[64];
     unsigned int descriptor_heap_count;
+    struct d3d12_descriptor_heap *bound_cbv_srv_uav_heap;
+    struct d3d12_descriptor_heap *bound_sampler_heap;
 
     struct vkd3d_private_store private_store;
 };

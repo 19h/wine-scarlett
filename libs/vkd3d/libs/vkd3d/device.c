@@ -88,6 +88,7 @@ static const char * const required_device_extensions[] =
 static const struct vkd3d_optional_extension_info optional_device_extensions[] =
 {
     /* KHR extensions */
+    VK_EXTENSION(KHR_BUFFER_DEVICE_ADDRESS, KHR_buffer_device_address),
     VK_EXTENSION(KHR_DEDICATED_ALLOCATION, KHR_dedicated_allocation),
     VK_EXTENSION(KHR_DRAW_INDIRECT_COUNT, KHR_draw_indirect_count),
     VK_EXTENSION(KHR_GET_MEMORY_REQUIREMENTS_2, KHR_get_memory_requirements2),
@@ -108,12 +109,14 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
     VK_EXTENSION(EXT_DEPTH_RANGE_UNRESTRICTED, EXT_depth_range_unrestricted),
     VK_EXTENSION(EXT_DESCRIPTOR_INDEXING, EXT_descriptor_indexing),
     VK_EXTENSION(EXT_FRAGMENT_SHADER_INTERLOCK, EXT_fragment_shader_interlock),
+    VK_EXTENSION(EXT_MESH_SHADER, EXT_mesh_shader),
     VK_EXTENSION(EXT_MUTABLE_DESCRIPTOR_TYPE, EXT_mutable_descriptor_type),
     VK_EXTENSION(EXT_ROBUSTNESS_2, EXT_robustness2),
     VK_EXTENSION(EXT_SAMPLER_FILTER_MINMAX, EXT_sampler_filter_minmax),
     VK_EXTENSION(EXT_SHADER_DEMOTE_TO_HELPER_INVOCATION, EXT_shader_demote_to_helper_invocation),
     VK_EXTENSION(EXT_SHADER_STENCIL_EXPORT, EXT_shader_stencil_export),
     VK_EXTENSION(EXT_SHADER_VIEWPORT_INDEX_LAYER, EXT_shader_viewport_index_layer),
+    VK_EXTENSION(EXT_SUBGROUP_SIZE_CONTROL, EXT_subgroup_size_control),
     VK_EXTENSION(EXT_TEXEL_BUFFER_ALIGNMENT, EXT_texel_buffer_alignment),
     VK_EXTENSION(EXT_TRANSFORM_FEEDBACK, EXT_transform_feedback),
     VK_EXTENSION(EXT_VERTEX_ATTRIBUTE_DIVISOR, EXT_vertex_attribute_divisor),
@@ -860,6 +863,9 @@ struct vkd3d_physical_device_info
     VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mutable_features;
     VkPhysicalDevice4444FormatsFeaturesEXT formats4444_features;
     VkPhysicalDeviceZeroInitializeWorkgroupMemoryFeaturesKHR zero_initialize_workgroup_memory_features;
+    VkPhysicalDeviceBufferDeviceAddressFeaturesKHR buffer_device_address_features;
+    VkPhysicalDeviceMeshShaderFeaturesEXT mesh_shader_features;
+    VkPhysicalDeviceSubgroupSizeControlFeaturesEXT subgroup_size_control_features;
 
     VkPhysicalDeviceFeatures2 features2;
 };
@@ -871,6 +877,8 @@ static void vkd3d_chain_physical_device_info_structures(struct vkd3d_physical_de
 
     info->features2.pNext = NULL;
 
+    if (vulkan_info->KHR_buffer_device_address)
+        vk_prepend_struct(&info->features2, &info->buffer_device_address_features);
     if (vulkan_info->KHR_timeline_semaphore)
         vk_prepend_struct(&info->features2, &info->timeline_semaphore_features);
     if (vulkan_info->KHR_zero_initialize_workgroup_memory)
@@ -885,12 +893,16 @@ static void vkd3d_chain_physical_device_info_structures(struct vkd3d_physical_de
         vk_prepend_struct(&info->features2, &info->descriptor_indexing_features);
     if (vulkan_info->EXT_fragment_shader_interlock)
         vk_prepend_struct(&info->features2, &info->fragment_shader_interlock_features);
+    if (vulkan_info->EXT_mesh_shader)
+        vk_prepend_struct(&info->features2, &info->mesh_shader_features);
     if (vulkan_info->EXT_mutable_descriptor_type)
         vk_prepend_struct(&info->features2, &info->mutable_features);
     if (vulkan_info->EXT_robustness2)
         vk_prepend_struct(&info->features2, &info->robustness2_features);
     if (vulkan_info->EXT_shader_demote_to_helper_invocation)
         vk_prepend_struct(&info->features2, &info->demote_features);
+    if (vulkan_info->EXT_subgroup_size_control)
+        vk_prepend_struct(&info->features2, &info->subgroup_size_control_features);
     if (vulkan_info->EXT_texel_buffer_alignment)
         vk_prepend_struct(&info->features2, &info->texel_buffer_alignment_features);
     if (vulkan_info->EXT_transform_feedback)
@@ -940,6 +952,9 @@ static void vkd3d_physical_device_info_init(struct vkd3d_physical_device_info *i
     info->mutable_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT;
     info->formats4444_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT;
     info->zero_initialize_workgroup_memory_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES_KHR;
+    info->buffer_device_address_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR;
+    info->mesh_shader_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
+    info->subgroup_size_control_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT;
 
     info->properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
     info->descriptor_indexing_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES_EXT;
@@ -1497,7 +1512,7 @@ static void vkd3d_init_feature_level(struct vkd3d_vulkan_info *vk_info,
 
     /* TODO: MinMaxFiltering */
     if (vk_info->max_feature_level >= D3D_FEATURE_LEVEL_11_1
-            && d3d12_options->TiledResourcesTier >= D3D12_TILED_RESOURCES_TIER_2
+            && (d3d12_options->TiledResourcesTier >= D3D12_TILED_RESOURCES_TIER_2 || vk_info->sparse_binding)
             && d3d12_options->ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_2
             && d3d12_options->TypedUAVLoadAdditionalFormats)
         vk_info->max_feature_level = D3D_FEATURE_LEVEL_12_0;
@@ -1898,6 +1913,25 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
         vulkan_info->KHR_timeline_semaphore = false;
     if (!physical_device_info->zero_initialize_workgroup_memory_features.shaderZeroInitializeWorkgroupMemory)
         vulkan_info->KHR_zero_initialize_workgroup_memory = false;
+
+    if (!physical_device_info->buffer_device_address_features.bufferDeviceAddress)
+        vulkan_info->KHR_buffer_device_address = false;
+    else
+    {
+        physical_device_info->buffer_device_address_features.bufferDeviceAddressCaptureReplay = VK_FALSE;
+        physical_device_info->buffer_device_address_features.bufferDeviceAddressMultiDevice = VK_FALSE;
+    }
+
+    if (!physical_device_info->mesh_shader_features.meshShader)
+        vulkan_info->EXT_mesh_shader = false;
+    else
+    {
+        physical_device_info->mesh_shader_features.multiviewMeshShader = VK_FALSE;
+        physical_device_info->mesh_shader_features.primitiveFragmentShadingRateMeshShader = VK_FALSE;
+    }
+
+    if (!physical_device_info->subgroup_size_control_features.subgroupSizeControl)
+        vulkan_info->EXT_subgroup_size_control = false;
 
     physical_device_info->formats4444_features.formatA4B4G4R4 = VK_FALSE;
 
@@ -3976,7 +4010,8 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CheckFeatureSupport(ID3D12Device9 
                 return E_INVALIDARG;
             }
 
-            data->MeshShaderTier = D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+            data->MeshShaderTier = device->vk_info.EXT_mesh_shader
+                    ? D3D12_MESH_SHADER_TIER_1 : D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
             data->SamplerFeedbackTier = D3D12_SAMPLER_FEEDBACK_TIER_NOT_SUPPORTED;
 
             TRACE("Mesh shading tier %#x.\n", data->MeshShaderTier);

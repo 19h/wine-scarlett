@@ -151,7 +151,7 @@
 @ stdcall -syscall NtAlertThreadByThreadId(ptr)
 @ stdcall -syscall NtAllocateLocallyUniqueId(ptr)
 @ stdcall -syscall NtAllocateReserveObject(ptr ptr long)
-# @ stub NtAllocateUserPhysicalPages
+@ stdcall -syscall NtAllocateUserPhysicalPages(long ptr ptr)
 @ stdcall -syscall NtAllocateUuids(ptr ptr ptr ptr)
 @ stdcall -syscall=0x0018 NtAllocateVirtualMemory(long ptr long ptr long long)
 @ stdcall -syscall NtAllocateVirtualMemoryEx(long ptr ptr long long ptr long)
@@ -224,6 +224,7 @@
 # @ stub NtDeleteObjectAuditAlarm
 @ stdcall -syscall NtDeleteValueKey(long ptr)
 @ stdcall -syscall=0x0007 NtDeviceIoControlFile(long long ptr ptr ptr long ptr long ptr long)
+@ stdcall -syscall NtDirectGraphicsCall(long ptr long ptr long)
 @ stdcall -syscall NtDisplayString(ptr)
 @ stdcall -syscall=0x003c NtDuplicateObject(long long long ptr long long long)
 @ stdcall -syscall=0x0042 NtDuplicateToken(long long ptr long long ptr)
@@ -241,7 +242,7 @@
 @ stdcall -syscall NtFlushProcessWriteBuffers()
 @ stdcall -syscall NtFlushVirtualMemory(long ptr ptr ptr)
 # @ stub NtFlushWriteBuffer
-# @ stub NtFreeUserPhysicalPages
+@ stdcall -syscall NtFreeUserPhysicalPages(long ptr ptr)
 @ stdcall -syscall=0x001e NtFreeVirtualMemory(long ptr ptr long)
 @ stdcall -syscall=0x0039 NtFsControlFile(long long ptr ptr ptr long ptr long ptr long)
 @ stdcall -norelay -syscall NtGetContextThread(long ptr)
@@ -272,8 +273,9 @@
 @ stdcall -syscall NtLockVirtualMemory(long ptr ptr long)
 @ stdcall -syscall NtMakePermanentObject(long)
 @ stdcall -syscall NtMakeTemporaryObject(long)
-# @ stub NtMapUserPhysicalPages
-@ stub -syscall=0x0003 NtMapUserPhysicalPagesScatter
+@ stdcall -syscall NtManagePartition(long long long ptr long)
+@ stdcall -syscall NtMapUserPhysicalPages(ptr long ptr)
+@ stdcall -syscall=0x0003 NtMapUserPhysicalPagesScatter(ptr long ptr)
 @ stdcall -syscall=0x0028 NtMapViewOfSection(long long ptr long long ptr ptr long long long)
 @ stdcall -syscall NtMapViewOfSectionEx(long long ptr ptr ptr long long ptr long)
 # @ stub NtModifyBootEntry
@@ -292,6 +294,7 @@
 @ stdcall -syscall NtOpenKeyTransactedEx(ptr long ptr long long)
 @ stdcall -syscall NtOpenKeyedEvent(ptr long ptr)
 @ stdcall -syscall NtOpenMutant(ptr long ptr)
+@ stdcall -syscall NtOpenPartition(ptr long ptr)
 # @ stub NtOpenObjectAuditAlarm
 @ stdcall -syscall NtOpenPrivateNamespace(ptr long ptr ptr)
 @ stdcall -syscall=0x0026 NtOpenProcess(ptr long ptr ptr)
@@ -1240,7 +1243,7 @@
 @ stdcall -private ZwAlertThreadByThreadId(ptr) NtAlertThreadByThreadId
 @ stdcall -private ZwAllocateLocallyUniqueId(ptr) NtAllocateLocallyUniqueId
 @ stdcall -private ZwAllocateReserveObject(ptr ptr long) NtAllocateReserveObject
-# @ stub ZwAllocateUserPhysicalPages
+@ stdcall -private ZwAllocateUserPhysicalPages(long ptr ptr) NtAllocateUserPhysicalPages
 @ stdcall -private ZwAllocateUuids(ptr ptr ptr ptr) NtAllocateUuids
 @ stdcall -private ZwAllocateVirtualMemory(long ptr long ptr long long) NtAllocateVirtualMemory
 @ stdcall -private ZwAllocateVirtualMemoryEx(long ptr ptr long long ptr long) NtAllocateVirtualMemoryEx
@@ -1312,6 +1315,7 @@
 # @ stub ZwDeleteObjectAuditAlarm
 @ stdcall -private ZwDeleteValueKey(long ptr) NtDeleteValueKey
 @ stdcall -private ZwDeviceIoControlFile(long long ptr ptr ptr long ptr long ptr long) NtDeviceIoControlFile
+@ stdcall -private ZwDirectGraphicsCall(long ptr long ptr long) NtDirectGraphicsCall
 @ stdcall -private ZwDisplayString(ptr) NtDisplayString
 @ stdcall -private ZwDuplicateObject(long long long ptr long long long) NtDuplicateObject
 @ stdcall -private ZwDuplicateToken(long long ptr long long ptr) NtDuplicateToken
@@ -1329,7 +1333,7 @@
 @ stdcall -private ZwFlushProcessWriteBuffers() NtFlushProcessWriteBuffers
 @ stdcall -private ZwFlushVirtualMemory(long ptr ptr ptr) NtFlushVirtualMemory
 # @ stub ZwFlushWriteBuffer
-# @ stub ZwFreeUserPhysicalPages
+@ stdcall -private ZwFreeUserPhysicalPages(long ptr ptr) NtFreeUserPhysicalPages
 @ stdcall -private ZwFreeVirtualMemory(long ptr ptr long) NtFreeVirtualMemory
 @ stdcall -private ZwFsControlFile(long long ptr ptr ptr long ptr long ptr long) NtFsControlFile
 @ stdcall -private -norelay ZwGetContextThread(long ptr) NtGetContextThread
@@ -1359,8 +1363,9 @@
 @ stdcall -private ZwLockVirtualMemory(long ptr ptr long) NtLockVirtualMemory
 @ stdcall -private ZwMakePermanentObject(long) NtMakePermanentObject
 @ stdcall -private ZwMakeTemporaryObject(long) NtMakeTemporaryObject
-# @ stub ZwMapUserPhysicalPages
-@ stdcall -private ZwMapUserPhysicalPagesScatter() NtMapUserPhysicalPagesScatter
+@ stdcall -private ZwManagePartition(long long long ptr long) NtManagePartition
+@ stdcall -private ZwMapUserPhysicalPages(ptr long ptr) NtMapUserPhysicalPages
+@ stdcall -private ZwMapUserPhysicalPagesScatter(ptr long ptr) NtMapUserPhysicalPagesScatter
 @ stdcall -private ZwMapViewOfSection(long long ptr long long ptr ptr long long long) NtMapViewOfSection
 @ stdcall -private ZwMapViewOfSectionEx(long long ptr ptr ptr long long ptr long) NtMapViewOfSectionEx
 # @ stub ZwModifyBootEntry
@@ -1379,6 +1384,7 @@
 @ stdcall -private ZwOpenKeyTransactedEx(ptr long ptr long long) NtOpenKeyTransactedEx
 @ stdcall -private ZwOpenKeyedEvent(ptr long ptr) NtOpenKeyedEvent
 @ stdcall -private ZwOpenMutant(ptr long ptr) NtOpenMutant
+@ stdcall -private ZwOpenPartition(ptr long ptr) NtOpenPartition
 # @ stub ZwOpenObjectAuditAlarm
 @ stdcall -private ZwOpenPrivateNamespace(ptr long ptr ptr) NtOpenPrivateNamespace
 @ stdcall -private ZwOpenProcess(ptr long ptr ptr) NtOpenProcess

@@ -3040,7 +3040,18 @@ NTSTATUS WINAPI NtCreateSectionEx( HANDLE *handle, ACCESS_MASK access, const OBJ
                                    const LARGE_INTEGER *size, ULONG protect, ULONG sec_flags,
                                    HANDLE file, MEM_EXTENDED_PARAMETER *parameters, ULONG count )
 {
-    if (count) FIXME( "extended params not supported\n" );
+    ULONG i;
+    BOOL is_user_physical = (sec_flags & (SEC_USER_PHYSICAL | SEC_64K_PAGES)) != 0;
+
+    for (i = 0; i < count && parameters; i++)
+    {
+        if (parameters[i].Type == 1) /* MemSectionExtendedParameterUserPhysicalFlags */
+            is_user_physical = TRUE;
+    }
+    if (is_user_physical)
+        return gameos_create_physical_section( handle, access, attr, size, protect, sec_flags, file );
+
+    if (count) FIXME( "extended params not supported (count=%u)\n", count );
     return NtCreateSection( handle, access, attr, size, protect, sec_flags, file );
 }
 

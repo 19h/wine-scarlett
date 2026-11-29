@@ -1356,9 +1356,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH QueryMemoryResourceNotification( HANDLE handle, BO
 BOOL WINAPI DECLSPEC_HOTPATCH AllocateUserPhysicalPages( HANDLE process, ULONG_PTR *pages,
                                                          ULONG_PTR *userarray )
 {
-    FIXME( "stub: %p %p %p\n", process, pages, userarray );
-    SetLastError( ERROR_CALL_NOT_IMPLEMENTED );
-    return FALSE;
+    return set_ntstatus( NtAllocateUserPhysicalPages( process, pages, userarray ));
 }
 
 
@@ -1368,10 +1366,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH AllocateUserPhysicalPages( HANDLE process, ULONG_P
 BOOL WINAPI DECLSPEC_HOTPATCH FreeUserPhysicalPages( HANDLE process, ULONG_PTR *pages,
                                                      ULONG_PTR *userarray )
 {
-    FIXME( "stub: %p %p %p\n", process, pages, userarray );
-    *pages = 0;
-    SetLastError( ERROR_CALL_NOT_IMPLEMENTED );
-    return FALSE;
+    return set_ntstatus( NtFreeUserPhysicalPages( process, pages, userarray ));
 }
 
 
@@ -1463,10 +1458,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH GlobalMemoryStatusEx( MEMORYSTATUSEX *status )
  */
 BOOL WINAPI DECLSPEC_HOTPATCH MapUserPhysicalPages( void *addr, ULONG_PTR page_count, ULONG_PTR *pages )
 {
-    FIXME( "stub: %p %Iu %p\n", addr, page_count, pages );
-    *pages = 0;
-    SetLastError( ERROR_CALL_NOT_IMPLEMENTED );
-    return FALSE;
+    return set_ntstatus( NtMapUserPhysicalPages( addr, page_count, pages ));
 }
 
 

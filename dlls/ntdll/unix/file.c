@@ -4341,6 +4341,12 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
     if ((options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT)) && !(access & SYNCHRONIZE))
         return STATUS_INVALID_PARAMETER;
 
+    if (is_gameos_mode())
+    {
+        status = gameos_try_open_device( handle, access, attr, io, disposition, options );
+        if (status != STATUS_NOT_SUPPORTED) return status;
+    }
+
     if (alloc_size) FIXME( "alloc_size not supported\n" );
 
     new_attr = *attr;
@@ -6512,6 +6518,14 @@ NTSTATUS WINAPI NtDeviceIoControlFile( HANDLE handle, HANDLE event, PIO_APC_ROUT
     if (HandleToLong( handle ) == ~0)
         return STATUS_INVALID_HANDLE;
 
+    if (is_gameos_mode())
+    {
+        status = gameos_device_ioctl( handle, event, apc, apc_context, io, code,
+                                      in_buffer, in_size, out_buffer, out_size );
+        if (status != STATUS_NOT_SUPPORTED) return status;
+        status = STATUS_NOT_SUPPORTED;
+    }
+
     switch (device)
     {
     case FILE_DEVICE_BEEP:
@@ -6789,6 +6803,12 @@ NTSTATUS WINAPI NtCancelIoFile( HANDLE handle, IO_STATUS_BLOCK *io_status )
 NTSTATUS WINAPI NtCancelIoFileEx( HANDLE handle, IO_STATUS_BLOCK *io, IO_STATUS_BLOCK *io_status )
 {
     TRACE( "%p %p %p\n", handle, io, io_status );
+
+    if (is_gameos_mode())
+    {
+        NTSTATUS st = gameos_cancel_io( handle, io, io_status );
+        if (st != STATUS_NOT_SUPPORTED) return st;
+    }
 
     return cancel_io( handle, io, io_status, FALSE );
 }

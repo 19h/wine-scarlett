@@ -1911,6 +1911,16 @@ HRESULT WINAPI DECLSPEC_HOTPATCH CoCreateInstanceEx(REFCLSID rclsid, IUnknown *o
     if (!(cls_context & CLSCTX_APPCONTAINER))
         CoGetTreatAsClass(rclsid, &clsid);
 
+    {
+        static const GUID CLSID_GameOSCompanionVM =
+            { 0xc12a416b, 0xf347, 0x405c, { 0xb7, 0x65, 0x2d, 0xe0, 0x27, 0xa6, 0x24, 0x9e } };
+        if (IsEqualGUID(&clsid, &CLSID_GameOSCompanionVM) && wine_gameos_get_mode(NULL))
+        {
+            TRACE("GameOS offline mode: declining Companion VM activation\n");
+            return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+        }
+    }
+
     if (FAILED(hr = com_get_class_object(&clsid, cls_context, NULL, &IID_IClassFactory, (void **)&factory)))
         return hr;
 

@@ -767,15 +767,15 @@ IOKIT_LIBS
 DISKARBITRATION_LIBS
 COREFOUNDATION_LIBS
 CORETEXT_LIBS
-CONFIGURE_TARGETS
-DISABLED_SUBDIRS
-SUBDIRS
 READELF
 OTOOL
 LDD
 WINEPRELOADER_LDFLAGS
 WINELOADER_LDFLAGS
 WINELOADER_PROGRAMS
+CONFIGURE_TARGETS
+DISABLED_SUBDIRS
+SUBDIRS
 TOP_INSTALL_DEV
 TOP_INSTALL_LIB
 UNIXLDFLAGS
@@ -991,6 +991,7 @@ enable_largefile
 with_x
 enable_acledit
 enable_aclui
+enable_acphal
 enable_activeds_tlb
 enable_activeds
 enable_actxprxy
@@ -1024,6 +1025,7 @@ enable_bluetoothapis
 enable_browseui
 enable_bthprops_cpl
 enable_cabinet
+enable_chad
 enable_capabilityaccessmanagerclient
 enable_capi2032
 enable_cards
@@ -1628,6 +1630,7 @@ enable_winegstreamer
 enable_winehid_sys
 enable_winemac_drv
 enable_winemapi
+enable_wineopenxr
 enable_wineoss_drv
 enable_wineps_drv
 enable_wineps16_drv16
@@ -1695,6 +1698,9 @@ enable_x3daudio1_4
 enable_x3daudio1_5
 enable_x3daudio1_6
 enable_x3daudio1_7
+enable_xapu
+enable_xcrdapi
+enable_xgameruntime
 enable_xactengine2_0
 enable_xactengine2_4
 enable_xactengine2_7
@@ -1726,6 +1732,7 @@ enable_xinput1_1
 enable_xinput1_2
 enable_xinput1_3
 enable_xinput1_4
+enable_xmem
 enable_xinput9_1_0
 enable_xinputuap
 enable_xmllite
@@ -4485,7 +4492,7 @@ fi
 # Check whether --with-opencl was given.
 if test ${with_opencl+y}
 then :
-  withval=$with_opencl; if test "x$withval" = "xno"; then ac_cv_header_OpenCL_opencl_h=no; fi
+  withval=$with_opencl; if test "x$withval" = "xno"; then ac_cv_header_CL_opencl_h=no; fi
 fi
 
 
@@ -10835,12 +10842,6 @@ then :
 printf '%s\n' "#define STDC_HEADERS 1" >>confdefs.h
 
 fi
-ac_fn_c_check_header_compile "$LINENO" "OpenCL/opencl.h" "ac_cv_header_OpenCL_opencl_h" "$ac_includes_default"
-if test "x$ac_cv_header_OpenCL_opencl_h" = xyes
-then :
-  printf '%s\n' "#define HAVE_OPENCL_OPENCL_H 1" >>confdefs.h
-
-fi
 ac_fn_c_check_header_compile "$LINENO" "arpa/inet.h" "ac_cv_header_arpa_inet_h" "$ac_includes_default"
 if test "x$ac_cv_header_arpa_inet_h" = xyes
 then :
@@ -11331,6 +11332,14 @@ ac_fn_c_check_header_compile "$LINENO" "valgrind/valgrind.h" "ac_cv_header_valgr
 if test "x$ac_cv_header_valgrind_valgrind_h" = xyes
 then :
   printf '%s\n' "#define HAVE_VALGRIND_VALGRIND_H 1" >>confdefs.h
+
+fi
+
+ac_fn_c_check_header_compile "$LINENO" "CL/opencl.h" "ac_cv_header_CL_opencl_h" "$ac_includes_default"
+if test "x$ac_cv_header_CL_opencl_h" = xyes
+then :
+
+printf '%s\n' "#define HAVE_OPENCL_OPENCL_H 1" >>confdefs.h
 
 fi
 
@@ -12110,7 +12119,30 @@ TOP_INSTALL_LIB=""
 
 TOP_INSTALL_DEV=""
 
-WINELOADER_PROGRAMS="wine"
+case "$HOST_ARCH,$PE_ARCHS" in
+  x86_64,i386) wine_binary="wine" ;;
+  x86_64,*) wine_binary="wine64" ;;
+  *) wine_binary="wine" ;;
+esac
+test "$wine_binary" = wine || wine_rules="all:
+	@echo 'Wine build complete.'"
+SUBDIRS=""
+
+DISABLED_SUBDIRS=""
+
+CONFIGURE_TARGETS=""
+
+
+wine_fn_config_makefile ()
+{
+    as_fn_append SUBDIRS " \\$as_nl	$1"
+    if eval test \"x\$"$2"\" = x"no"
+then :
+  as_fn_append DISABLED_SUBDIRS " $1"
+fi
+}
+as_fn_append CONFIGURE_TARGETS " loader/wine"
+WINELOADER_PROGRAMS="$wine_binary"
 
 WINELOADER_LDFLAGS=""
 
@@ -12596,7 +12628,7 @@ fi
 
         enable_winecoreaudio_drv=${enable_winecoreaudio_drv:-yes}
     fi
-    if test "$ac_cv_header_OpenCL_opencl_h" = "yes"
+    if test "$ac_cv_header_CL_opencl_h" = "yes"
     then
         OPENCL_LIBS="-framework OpenCL"
 
@@ -20952,7 +20984,8 @@ esac
 
 if test "$wine_use_preloader" = "yes"
 then
-  WINELOADER_PROGRAMS="$WINELOADER_PROGRAMS wine-preloader"
+  test "$wine_binary" = wine || as_fn_append CONFIGURE_TARGETS " loader/wine-preloader"
+  WINELOADER_PROGRAMS="$WINELOADER_PROGRAMS $wine_binary-preloader"
 
 printf '%s\n' "#define HAVE_WINE_PRELOADER 1" >>confdefs.h
 
@@ -22060,6 +22093,7 @@ test "$srcdir" = . || wine_srcdir="$srcdir/"
 
 wine_fn_config_makefile dlls/acledit enable_acledit
 wine_fn_config_makefile dlls/aclui enable_aclui
+wine_fn_config_makefile dlls/acphal enable_acphal
 wine_fn_config_makefile dlls/activeds.tlb enable_activeds_tlb
 wine_fn_config_makefile dlls/activeds enable_activeds
 wine_fn_config_makefile dlls/activeds/tests enable_tests
@@ -22110,6 +22144,7 @@ wine_fn_config_makefile dlls/browseui/tests enable_tests
 wine_fn_config_makefile dlls/bthprops.cpl enable_bthprops_cpl
 wine_fn_config_makefile dlls/cabinet enable_cabinet
 wine_fn_config_makefile dlls/cabinet/tests enable_tests
+wine_fn_config_makefile dlls/chad enable_chad
 wine_fn_config_makefile dlls/capabilityaccessmanagerclient enable_capabilityaccessmanagerclient
 wine_fn_config_makefile dlls/capabilityaccessmanagerclient/tests enable_tests
 wine_fn_config_makefile dlls/capi2032 enable_capi2032
@@ -22997,6 +23032,7 @@ wine_fn_config_makefile dlls/winegstreamer enable_winegstreamer
 wine_fn_config_makefile dlls/winehid.sys enable_winehid_sys
 wine_fn_config_makefile dlls/winemac.drv enable_winemac_drv
 wine_fn_config_makefile dlls/winemapi enable_winemapi
+wine_fn_config_makefile dlls/wineopenxr enable_wineopenxr
 wine_fn_config_makefile dlls/wineoss.drv enable_wineoss_drv
 wine_fn_config_makefile dlls/wineps.drv enable_wineps_drv
 wine_fn_config_makefile dlls/wineps16.drv16 enable_wineps16_drv16
@@ -23088,6 +23124,9 @@ wine_fn_config_makefile dlls/x3daudio1_4 enable_x3daudio1_4
 wine_fn_config_makefile dlls/x3daudio1_5 enable_x3daudio1_5
 wine_fn_config_makefile dlls/x3daudio1_6 enable_x3daudio1_6
 wine_fn_config_makefile dlls/x3daudio1_7 enable_x3daudio1_7
+wine_fn_config_makefile dlls/xapu enable_xapu
+wine_fn_config_makefile dlls/xcrdapi enable_xcrdapi
+wine_fn_config_makefile dlls/xgameruntime enable_xgameruntime
 wine_fn_config_makefile dlls/xactengine2_0 enable_xactengine2_0
 wine_fn_config_makefile dlls/xactengine2_4 enable_xactengine2_4
 wine_fn_config_makefile dlls/xactengine2_7 enable_xactengine2_7
@@ -23123,6 +23162,7 @@ wine_fn_config_makefile dlls/xinput1_2 enable_xinput1_2
 wine_fn_config_makefile dlls/xinput1_3 enable_xinput1_3
 wine_fn_config_makefile dlls/xinput1_3/tests enable_tests
 wine_fn_config_makefile dlls/xinput1_4 enable_xinput1_4
+wine_fn_config_makefile dlls/xmem enable_xmem
 wine_fn_config_makefile dlls/xinput9_1_0 enable_xinput9_1_0
 wine_fn_config_makefile dlls/xinputuap enable_xinputuap
 wine_fn_config_makefile dlls/xmllite enable_xmllite
@@ -24206,15 +24246,15 @@ UNIXDLLFLAGS = $UNIXDLLFLAGS
 UNIXLDFLAGS = $UNIXLDFLAGS
 TOP_INSTALL_LIB = $TOP_INSTALL_LIB
 TOP_INSTALL_DEV = $TOP_INSTALL_DEV
+SUBDIRS = $SUBDIRS
+DISABLED_SUBDIRS = $DISABLED_SUBDIRS
+CONFIGURE_TARGETS = $CONFIGURE_TARGETS
 WINELOADER_PROGRAMS = $WINELOADER_PROGRAMS
 WINELOADER_LDFLAGS = $WINELOADER_LDFLAGS
 WINEPRELOADER_LDFLAGS = $WINEPRELOADER_LDFLAGS
 LDD = $LDD
 OTOOL = $OTOOL
 READELF = $READELF
-SUBDIRS = $SUBDIRS
-DISABLED_SUBDIRS = $DISABLED_SUBDIRS
-CONFIGURE_TARGETS = $CONFIGURE_TARGETS
 CORETEXT_LIBS = $CORETEXT_LIBS
 COREFOUNDATION_LIBS = $COREFOUNDATION_LIBS
 DISKARBITRATION_LIBS = $DISKARBITRATION_LIBS

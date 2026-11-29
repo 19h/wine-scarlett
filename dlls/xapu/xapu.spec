@@ -1,0 +1,6 @@
+1 stdcall XApuConnect(ptr ptr ptr)
+2 stdcall XApuDequeueResult(ptr ptr)
+3 stdcall XApuDisconnect(ptr)
+4 stdcall XApuEnqueueCommand(ptr ptr long)
+5 stdcall XApuGetResultCount(ptr)
+6 stdcall XApuGetUtilization(ptr ptr)

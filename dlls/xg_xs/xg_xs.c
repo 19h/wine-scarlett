@@ -18,155 +18,703 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
-#include <stdarg.h>
-#include <stdint.h>
-#include <string.h>
-
-#include "windef.h"
-#include "winbase.h"
-#include "winerror.h"
-#include "wine/debug.h"
+#include "xg_xs_private.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(xg_xs);
+
+static CRITICAL_SECTION g_xg_lock;
+static BOOL g_xg_lock_enabled = FALSE;
+static BOOL g_xg_initialized = FALSE;
+
+static void xg_ensure_init(void)
+{
+    if (!g_xg_initialized)
+    {
+        InitializeCriticalSection(&g_xg_lock);
+        g_xg_initialized = TRUE;
+    }
+}
+
+/* ============================================================================
+ * XGTextureAddressComputer (14-slot vtable, NO QueryInterface)
+ * ============================================================================ */
 
 struct xg_computer
 {
     const void *lpVtbl;
     LONG        ref;
-    UINT64      size_bytes;
-    UINT64      base_align;
-    UINT32      pitch_bytes;
+    XG_RESOURCE_DESC        desc;
+    XG_RESOURCE_LAYOUT      layout;
+    struct xg_plane_swizzle swiz[XG_MAX_PLANES];
+    bool                    is_tiled;
 };
 
-static ULONG WINAPI xg_AddRef( struct xg_computer *c ) { return InterlockedIncrement( &c->ref ); }
-
-static ULONG WINAPI xg_Release( struct xg_computer *c )
+static ULONG __cdecl xg_AddRef(struct xg_computer *c)
 {
-    ULONG r = InterlockedDecrement( &c->ref );
-    if (!r) HeapFree( GetProcessHeap(), 0, c );
+    return (ULONG)InterlockedIncrement(&c->ref);
+}
+
+static ULONG __cdecl xg_Release(struct xg_computer *c)
+{
+    ULONG r = (ULONG)InterlockedDecrement(&c->ref);
+    if (!r) HeapFree(GetProcessHeap(), 0, c);
     return r;
 }
 
-static HRESULT WINAPI xg_GetResourceLayout( struct xg_computer *c, void *layout )
+static HRESULT __cdecl xg_GetResourceLayout(struct xg_computer *c, XG_RESOURCE_LAYOUT *out)
 {
-    if (layout)
+    if (!out) return E_INVALIDARG;
+    *out = c->layout;
+    return S_OK;
+}
+
+static UINT64 __cdecl xg_GetResourceSizeBytes(struct xg_computer *c)
+{
+    return c->layout.SizeBytes;
+}
+
+static UINT64 __cdecl xg_GetResourceBaseAlignmentBytes(struct xg_computer *c)
+{
+    return c->layout.BaseAlignmentBytes;
+}
+
+static UINT64 __cdecl xg_GetMipLevelOffsetBytes(struct xg_computer *c, UINT32 plane, UINT32 mip)
+{
+    if (plane >= c->layout.Planes || mip >= c->layout.MipLevels)
+        return 0;
+    return c->layout.Plane[plane].BaseOffsetBytes + c->layout.Plane[plane].MipLayout[mip].OffsetBytes;
+}
+
+static UINT64 __cdecl xg_GetTexelElementOffsetBytes(struct xg_computer *c, UINT32 plane, UINT32 mip,
+        UINT64 x, UINT32 y, UINT32 z_or_slice, UINT32 sample, UINT32 *bit_position)
+{
+    if (bit_position) *bit_position = 0;
+    if (plane >= c->layout.Planes || mip >= c->layout.MipLevels)
+        return 0;
+    return xg_texel_offset_bytes(&c->layout.Plane[plane], &c->swiz[plane], mip, x, y, z_or_slice);
+}
+
+static HRESULT __cdecl xg_GetTexelCoordinate(struct xg_computer *c, UINT64 offset,
+        UINT32 *plane_out, UINT32 *mip_out, UINT64 *x_out, UINT32 *y_out, UINT32 *z_out, UINT32 *sample_out)
+{
+    UINT32 p;
+    if (sample_out) *sample_out = 0;
+    for (p = 0; p < c->layout.Planes; ++p)
     {
-        memset( layout, 0, 128 );
-        ((UINT64 *)layout)[0] = c->size_bytes;
-        ((UINT64 *)layout)[1] = c->base_align;
+        const XG_PLANE_LAYOUT *pl = &c->layout.Plane[p];
+        if (offset >= pl->BaseOffsetBytes && offset < pl->BaseOffsetBytes + pl->SizeBytes)
+        {
+            HRESULT hr = xg_offset_to_coord(pl, &c->swiz[p], offset - pl->BaseOffsetBytes,
+                    mip_out, x_out, y_out, z_out);
+            if (SUCCEEDED(hr) && plane_out)
+                *plane_out = p;
+            return hr;
+        }
     }
+    return E_INVALIDARG;
+}
+
+static HRESULT __cdecl xg_CopyIntoSubresource(struct xg_computer *c, void *tiled_base, UINT32 plane,
+        UINT32 subresource, const void *linear_data, UINT32 row_pitch, UINT32 slice_pitch)
+{
+    if (plane >= c->layout.Planes)
+        return E_INVALIDARG;
+    return xg_copy_subresource(&c->layout.Plane[plane], &c->swiz[plane], tiled_base,
+            subresource, (void *)linear_data, row_pitch, slice_pitch, false);
+}
+
+static HRESULT __cdecl xg_CopyFromSubresource(struct xg_computer *c, void *linear_data, UINT32 plane,
+        UINT32 subresource, UINT32 sample, const void *tiled_base, UINT32 row_pitch, UINT32 slice_pitch)
+{
+    if (plane >= c->layout.Planes)
+        return E_INVALIDARG;
+    return xg_copy_subresource(&c->layout.Plane[plane], &c->swiz[plane], (void *)tiled_base,
+            subresource, linear_data, row_pitch, slice_pitch, true);
+}
+
+static HRESULT __cdecl xg_GetResourceTiling(struct xg_computer *c,
+        UINT32 *num_tiles_total, XG_PACKED_MIP_DESC *packed_mip, XG_TILE_SHAPE *tile_shape,
+        UINT32 *num_subres_tilings, UINT32 first_subres, XG_SUBRESOURCE_TILING *subres_tilings)
+{
+    const XG_PLANE_LAYOUT *pl = &c->layout.Plane[0];
+    const struct xg_plane_swizzle *sw = &c->swiz[0];
+    UINT32 total_tiles = (UINT32)((c->layout.SizeBytes + XG_GPU_PAGE_SIZE_MASK) >> XG_GPU_PAGE_SIZE_SHIFT);
+    UINT32 mips = c->layout.MipLevels;
+    UINT32 array_slices = (c->layout.Dimension == XG_RESOURCE_DIMENSION_TEXTURE3D) ? 1u : c->desc.DepthOrArraySize;
+    UINT32 total_subres = mips * (array_slices ? array_slices : 1u);
+    UINT32 std_mips = pl->StandardMipCount;
+    UINT32 packed_mips = pl->MipTailMipCount;
+
+    if (num_tiles_total)
+        *num_tiles_total = total_tiles;
+
+    if (tile_shape)
+    {
+        tile_shape->WidthInTexels = sw->tile_w * sw->block_texels;
+        tile_shape->HeightInTexels = sw->tile_h * sw->block_texels;
+        tile_shape->DepthInTexels = sw->tile_d;
+    }
+
+    if (packed_mip)
+    {
+        packed_mip->NumStandardMips = (UINT8)std_mips;
+        packed_mip->NumPackedMips = (UINT8)packed_mips;
+        packed_mip->NumTilesForPackedMips = packed_mips ? 1u : 0u;
+        packed_mip->StartTileIndexInOverallResource = 0;
+    }
+
+    if (num_subres_tilings)
+    {
+        UINT32 req = *num_subres_tilings;
+        UINT32 avail = (first_subres < total_subres) ? (total_subres - first_subres) : 0;
+        UINT32 count = (req < avail) ? req : avail;
+        UINT32 i;
+
+        *num_subres_tilings = count;
+        if (subres_tilings)
+        {
+            for (i = 0; i < count; ++i)
+            {
+                UINT32 sub = first_subres + i;
+                UINT32 m = sub % mips;
+                UINT32 s = sub / mips;
+                const XG_MIPLEVEL_LAYOUT *ml = &pl->MipLayout[m];
+                if (ml->IsMipTail)
+                {
+                    subres_tilings[i].WidthInTiles = 0;
+                    subres_tilings[i].HeightInTiles = 0;
+                    subres_tilings[i].DepthInTiles = 0;
+                    subres_tilings[i].StartTileIndexInOverallResource = XG_PACKED_TILE;
+                }
+                else
+                {
+                    UINT64 byte_off = (UINT64)s * pl->SliceSizeBytes + ml->OffsetBytes;
+                    subres_tilings[i].WidthInTiles = sw->tile_w ? (ml->PaddedWidthElements / sw->tile_w) : 1u;
+                    subres_tilings[i].HeightInTiles = (UINT16)(sw->tile_h ? (ml->PaddedHeightElements / sw->tile_h) : 1u);
+                    subres_tilings[i].DepthInTiles = (UINT16)((c->layout.Dimension == XG_RESOURCE_DIMENSION_TEXTURE3D && sw->tile_d)
+                            ? (ml->PaddedDepthOrArraySize / sw->tile_d) : 1u);
+                    subres_tilings[i].StartTileIndexInOverallResource = (UINT32)(byte_off >> XG_GPU_PAGE_SIZE_SHIFT);
+                }
+            }
+        }
+    }
+
     return S_OK;
 }
 
-static UINT64 WINAPI xg_GetResourceSizeBytes( struct xg_computer *c )      { return c->size_bytes; }
-static UINT64 WINAPI xg_GetResourceBaseAlignmentBytes( struct xg_computer *c ) { return c->base_align; }
-static UINT32 WINAPI xg_GetMipLevelOffsetBytes( struct xg_computer *c, UINT32 plane, UINT32 mip ) { return 0; }
-static UINT64 WINAPI xg_GetTexelElementOffsetBytes( struct xg_computer *c, UINT32 plane, UINT32 mip,
-                                                    UINT64 x, UINT32 y, UINT32 z, UINT32 sample )
+static HRESULT __cdecl xg_GetTextureViewDescriptor(struct xg_computer *c, UINT32 plane,
+        XG_DESCRIPTOR_TEXTURE_VIEW *out)
 {
-    return (y * (UINT64)c->pitch_bytes) + x * 4;
-}
-static HRESULT WINAPI xg_CopyIntoSubresource( struct xg_computer *c, void *dst, UINT32 plane, UINT32 sub,
-                                              const void *src, UINT32 row_pitch, UINT32 slice_pitch )
-{
+    if (!out || plane >= c->layout.Planes)
+        return E_INVALIDARG;
+    memset(out, 0, sizeof(*out));
+    /* Encode minimal RDNA2 SQ_IMG_RSRC_WORD metadata */
+    out->Dword[1] = ((c->desc.Format & 0xffu) << 20);
+    out->Dword[2] = (((UINT32)c->desc.Width - 1u) & 0x3fffu) | (((c->desc.Height ? c->desc.Height - 1u : 0u) & 0x3fffu) << 14);
+    out->Dword[3] = ((UINT32)c->swiz[plane].swizzle & 0x1fu) << 20;
+    out->Dword[4] = (c->desc.DepthOrArraySize ? c->desc.DepthOrArraySize - 1u : 0u) & 0x1fffu;
     return S_OK;
 }
-static HRESULT WINAPI xg_CopyFromSubresource( struct xg_computer *c, void *dst, UINT32 plane, UINT32 sub,
-                                              const void *src, UINT32 row_pitch, UINT32 slice_pitch )
-{
-    return S_OK;
-}
-static HRESULT WINAPI xg_stub_ok( struct xg_computer *c ) { return S_OK; }
 
-static const void * const xg_computer_vtbl[24] =
+static bool __cdecl xg_IsTiledResource(struct xg_computer *c)
 {
-    xg_AddRef,
-    xg_Release,
-    xg_GetResourceLayout,
-    xg_GetResourceSizeBytes,
-    xg_GetResourceBaseAlignmentBytes,
-    xg_GetMipLevelOffsetBytes,
-    xg_GetTexelElementOffsetBytes,
-    xg_CopyIntoSubresource,
-    xg_CopyFromSubresource,
-    xg_stub_ok, xg_stub_ok, xg_stub_ok, xg_stub_ok, xg_stub_ok,
-    xg_stub_ok, xg_stub_ok, xg_stub_ok, xg_stub_ok, xg_stub_ok,
-    xg_stub_ok, xg_stub_ok, xg_stub_ok, xg_stub_ok, xg_stub_ok,
+    return c->is_tiled;
+}
+
+static HRESULT __cdecl xg_GetSwizzlePatternInfo(struct xg_computer *c, UINT32 plane,
+        XG_SWIZZLE_PATTERN_INFO *info)
+{
+    if (!info || plane >= c->layout.Planes)
+        return E_INVALIDARG;
+    info->EquationIndex = (UINT32)c->swiz[plane].swizzle;
+    info->BlockWidth = c->swiz[plane].tile_w;
+    info->BlockHeight = c->swiz[plane].tile_h;
+    info->BlockSlices = c->swiz[plane].tile_d;
+    return S_OK;
+}
+
+/* Exact 14-slot XGTextureAddressComputer vtable (NO QueryInterface) */
+static const void * const g_xg_computer_vtbl[14] =
+{
+    xg_AddRef,                      /* [0]  +0x00 */
+    xg_Release,                     /* [1]  +0x08 */
+    xg_GetResourceLayout,           /* [2]  +0x10 */
+    xg_GetResourceSizeBytes,        /* [3]  +0x18 */
+    xg_GetResourceBaseAlignmentBytes,/* [4] +0x20 */
+    xg_GetMipLevelOffsetBytes,      /* [5]  +0x28 */
+    xg_GetTexelElementOffsetBytes,  /* [6]  +0x30 */
+    xg_GetTexelCoordinate,          /* [7]  +0x38 */
+    xg_CopyIntoSubresource,         /* [8]  +0x40 */
+    xg_CopyFromSubresource,         /* [9]  +0x48 */
+    xg_GetResourceTiling,           /* [10] +0x50 */
+    xg_GetTextureViewDescriptor,    /* [11] +0x58 */
+    xg_IsTiledResource,             /* [12] +0x60 */
+    xg_GetSwizzlePatternInfo,       /* [13] +0x68 */
 };
 
-static HRESULT create_computer( void **out )
+static HRESULT create_computer_from_resource_desc(const XG_RESOURCE_DESC *desc, UINT32 pitch_override,
+        bool is_tiled, void **out)
 {
     struct xg_computer *c;
-    if (!out) return E_POINTER;
-    c = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*c) );
-    if (!c) return E_OUTOFMEMORY;
-    c->lpVtbl = xg_computer_vtbl;
+    HRESULT hr;
+
+    if (!desc || !out)
+        return E_INVALIDARG;
+    if (desc->Dimension == XG_RESOURCE_DIMENSION_BUFFER)
+        return E_INVALIDARG;
+
+    xg_ensure_init();
+    if (g_xg_lock_enabled) EnterCriticalSection(&g_xg_lock);
+
+    c = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*c));
+    if (!c)
+    {
+        if (g_xg_lock_enabled) LeaveCriticalSection(&g_xg_lock);
+        return E_OUTOFMEMORY;
+    }
+
+    c->lpVtbl = g_xg_computer_vtbl;
     c->ref = 1;
-    c->size_bytes = 65536;
-    c->base_align = 65536;
-    c->pitch_bytes = 256;
+    c->desc = *desc;
+    c->is_tiled = is_tiled || (desc->Layout == XG_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE);
+
+    hr = xg_compute_resource_layout(desc, pitch_override, xg_is_series_x_hardware(),
+            &c->layout, c->swiz);
+    if (g_xg_lock_enabled) LeaveCriticalSection(&g_xg_lock);
+
+    if (FAILED(hr))
+    {
+        HeapFree(GetProcessHeap(), 0, c);
+        return hr;
+    }
+
     *out = c;
     return S_OK;
 }
 
-HRESULT WINAPI XGCreateTextureComputer( const void *desc, void **out )
+/* ============================================================================
+ * XGBVHComputer (9-slot vtable starting with virtual destructor)
+ * ============================================================================ */
+
+struct xg_bvh_computer
 {
-    TRACE( "(%p, %p)\n", desc, out );
-    return create_computer( out );
+    const void *lpVtbl;
+    LONG        ref;
+    void       *device;
+};
+
+static void * __cdecl bvh_Dtor(struct xg_bvh_computer *c, UINT flags)
+{
+    if (flags & 1) HeapFree(GetProcessHeap(), 0, c);
+    return c;
 }
 
-HRESULT WINAPI XGCreateTextureComputerFromDescriptor( const void *desc, void **out ) { return create_computer( out ); }
-HRESULT WINAPI XGCreateTexture1DComputer( const void *desc, void **out ) { return create_computer( out ); }
-HRESULT WINAPI XGCreateTexture2DComputer( const void *desc, void **out ) { return create_computer( out ); }
-HRESULT WINAPI XGCreateTexture3DComputer( const void *desc, void **out ) { return create_computer( out ); }
-HRESULT WINAPI XGCreateBVHComputer( const void *desc, void **out )       { return create_computer( out ); }
-
-HRESULT WINAPI XGSuggestSwizzleMode( const void *desc, UINT32 *out_mode )
+static ULONG __cdecl bvh_AddRef(struct xg_bvh_computer *c) { return (ULONG)InterlockedIncrement(&c->ref); }
+static ULONG __cdecl bvh_Release(struct xg_bvh_computer *c)
 {
-    TRACE( "(%p, %p)\n", desc, out_mode );
-    if (out_mode) *out_mode = 0; /* XG_SWIZZLE_MODE_LINEAR */
+    ULONG r = (ULONG)InterlockedDecrement(&c->ref);
+    if (!r) HeapFree(GetProcessHeap(), 0, c);
+    return r;
+}
+static HRESULT __cdecl bvh_DeserializeBVH(struct xg_bvh_computer *c, const void *hdr, UINT64 *out_va)
+{
+    FIXME("(%p, %p, %p) stub\n", c, hdr, out_va);
+    if (out_va) *out_va = (UINT64)(uintptr_t)hdr;
+    return S_OK;
+}
+static HRESULT __cdecl bvh_DecompressBVH(struct xg_bvh_computer *c, const void *desc)
+{
+    FIXME("(%p, %p) stub\n", c, desc);
+    return S_OK;
+}
+static HRESULT __cdecl bvh_DecompressBVH_Legacy(struct xg_bvh_computer *c, const void *a, void *b,
+        UINT64 sz, const void **vb, UINT32 *vs, UINT32 *vf, const void **ib, UINT32 *inf, UINT32 n)
+{
+    FIXME("(%p, n=%u) stub\n", c, n);
+    return S_OK;
+}
+static HRESULT __cdecl bvh_ValidateDecompressedBVH(struct xg_bvh_computer *c, const void *a, const void *b)
+{
+    return S_OK;
+}
+static UINT64 __cdecl bvh_GetRequiredGpuScratchSizeInBytes(struct xg_bvh_computer *c, UINT num_geom)
+{
+    return (UINT64)(num_geom ? num_geom : 1u) * 4096u;
+}
+static HRESULT __cdecl bvh_DecompressBVH_BatchedGPU(struct xg_bvh_computer *c, void *cl, const void *descs, UINT32 n)
+{
+    FIXME("(%p, cl=%p, n=%u) stub\n", c, cl, n);
     return S_OK;
 }
 
-UINT32 WINAPI XGComputeOptimalSwizzleMode( UINT32 a, UINT32 b, UINT32 c, UINT32 d, UINT32 e, UINT32 f, UINT32 g )
+static const void * const g_xg_bvh_vtbl[9] =
 {
-    return 0;
+    bvh_Dtor,
+    bvh_AddRef,
+    bvh_Release,
+    bvh_DeserializeBVH,
+    bvh_DecompressBVH,
+    bvh_DecompressBVH_Legacy,
+    bvh_ValidateDecompressedBVH,
+    bvh_GetRequiredGpuScratchSizeInBytes,
+    bvh_DecompressBVH_BatchedGPU,
+};
+
+/* ============================================================================
+ * Exported XG API functions (exact Scarlett ABI)
+ * ============================================================================ */
+
+static void res_desc_from_tex1d(const XG_TEXTURE1D_DESC *d, XG_RESOURCE_DESC *r)
+{
+    memset(r, 0, sizeof(*r));
+    r->Dimension = XG_RESOURCE_DIMENSION_TEXTURE1D;
+    r->Width = d->Width;
+    r->Height = 1;
+    r->DepthOrArraySize = (UINT16)(d->ArraySize ? d->ArraySize : 1);
+    r->MipLevels = (UINT16)d->MipLevels;
+    r->Format = d->Format;
+    r->SampleDesc.Count = 1;
+    r->Layout = (XG_TEXTURE_LAYOUT)(0x100u | ((UINT32)d->SwizzleMode & 0x1fu));
+    r->MiscFlags = (d->BindFlags & 0x20u ? 0x1u : 0u) | (d->BindFlags & 0x40u ? 0x2u : 0u)
+                 | (d->BindFlags & 0x80u ? 0x4u : 0u);
 }
 
-UINT32 WINAPI XGComputeOptimalDepthStencilSwizzleMode( UINT32 a, UINT32 b, UINT32 c, UINT32 d, UINT32 e, UINT32 f, UINT32 g )
+static void res_desc_from_tex2d(const XG_TEXTURE2D_DESC *d, XG_RESOURCE_DESC *r)
 {
-    return 0;
+    memset(r, 0, sizeof(*r));
+    r->Dimension = XG_RESOURCE_DIMENSION_TEXTURE2D;
+    r->Width = d->Width;
+    r->Height = d->Height;
+    r->DepthOrArraySize = (UINT16)(d->ArraySize ? d->ArraySize : 1);
+    r->MipLevels = (UINT16)d->MipLevels;
+    r->Format = d->Format;
+    r->SampleDesc = d->SampleDesc;
+    if (!r->SampleDesc.Count) r->SampleDesc.Count = 1;
+    r->Layout = (XG_TEXTURE_LAYOUT)(0x100u | ((UINT32)d->SwizzleMode & 0x1fu));
+    r->MiscFlags = (d->BindFlags & 0x20u ? 0x1u : 0u) | (d->BindFlags & 0x40u ? 0x2u : 0u)
+                 | (d->BindFlags & 0x80u ? 0x4u : 0u);
 }
 
-HRESULT WINAPI XGComputeBufferLayout( const void *desc, void *layout )
+static void res_desc_from_tex3d(const XG_TEXTURE3D_DESC *d, XG_RESOURCE_DESC *r)
 {
-    if (layout) { memset( layout, 0, 64 ); ((UINT64 *)layout)[0] = 65536; ((UINT64 *)layout)[1] = 256; }
+    memset(r, 0, sizeof(*r));
+    r->Dimension = XG_RESOURCE_DIMENSION_TEXTURE3D;
+    r->Width = d->Width;
+    r->Height = d->Height;
+    r->DepthOrArraySize = (UINT16)(d->Depth ? d->Depth : 1);
+    r->MipLevels = (UINT16)d->MipLevels;
+    r->Format = d->Format;
+    r->SampleDesc.Count = 1;
+    r->Layout = (XG_TEXTURE_LAYOUT)(0x100u | ((UINT32)d->SwizzleMode & 0x1fu));
+    r->MiscFlags = (d->BindFlags & 0x20u ? 0x1u : 0u) | (d->BindFlags & 0x40u ? 0x2u : 0u)
+                 | (d->BindFlags & 0x80u ? 0x4u : 0u);
+}
+
+HRESULT CDECL XGComputeBufferLayout(const XG_BUFFER_DESC *desc, XG_RESOURCE_LAYOUT *layout)
+{
+    XG_RESOURCE_DESC r;
+    if (!desc || !layout) return E_INVALIDARG;
+    memset(&r, 0, sizeof(r));
+    r.Dimension = XG_RESOURCE_DIMENSION_BUFFER;
+    r.Width = desc->ByteWidth;
+    r.Height = 1;
+    r.DepthOrArraySize = 1;
+    r.MipLevels = 1;
+    r.SampleDesc.Count = 1;
+    return xg_compute_resource_layout(&r, 0, xg_is_series_x_hardware(), layout, NULL);
+}
+
+HRESULT CDECL XGComputeTexture1DLayout(const XG_TEXTURE1D_DESC *desc, XG_RESOURCE_LAYOUT *layout)
+{
+    XG_RESOURCE_DESC r;
+    if (!desc || !layout) return E_INVALIDARG;
+    res_desc_from_tex1d(desc, &r);
+    return xg_compute_resource_layout(&r, desc->Pitch, xg_is_series_x_hardware(), layout, NULL);
+}
+
+HRESULT CDECL XGComputeTexture2DLayout(const XG_TEXTURE2D_DESC *desc, XG_RESOURCE_LAYOUT *layout)
+{
+    XG_RESOURCE_DESC r;
+    if (!desc || !layout) return E_INVALIDARG;
+    res_desc_from_tex2d(desc, &r);
+    return xg_compute_resource_layout(&r, desc->Pitch, xg_is_series_x_hardware(), layout, NULL);
+}
+
+HRESULT CDECL XGComputeTexture3DLayout(const XG_TEXTURE3D_DESC *desc, XG_RESOURCE_LAYOUT *layout)
+{
+    XG_RESOURCE_DESC r;
+    if (!desc || !layout) return E_INVALIDARG;
+    res_desc_from_tex3d(desc, &r);
+    return xg_compute_resource_layout(&r, desc->Pitch, xg_is_series_x_hardware(), layout, NULL);
+}
+
+HRESULT CDECL XGSuggestSwizzleMode(const XG_RESOURCE_DESC *desc, UINT32 flags, XG_TEXTURE_LAYOUT *out_layout)
+{
+    XG_SWIZZLE_MODE sw;
+    TRACE("(%p, flags=%#x, %p)\n", desc, flags, out_layout);
+    if (!desc || !out_layout)
+        return E_INVALIDARG;
+    if ((desc->MiscFlags & 0x1u) && (desc->MiscFlags & 0x2u))
+        return E_INVALIDARG;
+    if ((flags & 1u) && (flags & 2u))
+        return E_INVALIDARG;
+
+    if (desc->Dimension == XG_RESOURCE_DIMENSION_BUFFER)
+    {
+        *out_layout = XG_TEXTURE_LAYOUT_SWIZZLE_MODE_LINEAR;
+        return S_OK;
+    }
+
+    sw = xg_choose_swizzle_mode(desc->Dimension, desc->Format, (UINT32)desc->Width,
+            desc->Height ? desc->Height : 1u, desc->DepthOrArraySize ? desc->DepthOrArraySize : 1u,
+            desc->SampleDesc.Count ? desc->SampleDesc.Count : 1u, desc->MiscFlags,
+            (flags & 2u) != 0, desc->Layout == XG_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE);
+    *out_layout = (XG_TEXTURE_LAYOUT)(0x100u | ((UINT32)sw & 0x1fu));
     return S_OK;
 }
 
-HRESULT WINAPI XGComputeTexture1DLayout( const void *desc, void *layout ) { return XGComputeBufferLayout( desc, layout ); }
-HRESULT WINAPI XGComputeTexture2DLayout( const void *desc, void *layout ) { return XGComputeBufferLayout( desc, layout ); }
-HRESULT WINAPI XGComputeTexture3DLayout( const void *desc, void *layout ) { return XGComputeBufferLayout( desc, layout ); }
-
-HRESULT WINAPI XGComputeTileShape( UINT32 a, UINT32 b, UINT32 c, UINT32 d, UINT32 e, UINT32 f, void *shape )
+XG_SWIZZLE_MODE CDECL XGComputeOptimalSwizzleMode(XG_RESOURCE_DIMENSION dim, UINT32 format,
+        UINT32 width, UINT32 height, UINT32 depth_or_array, UINT32 samples,
+        UINT32 bind_flags, UINT32 misc_flags)
 {
-    if (shape) memset( shape, 0, 32 );
+    UINT32 xg12_flags = (bind_flags & 0x20u ? 0x1u : 0u) | (bind_flags & 0x40u ? 0x2u : 0u)
+                      | (bind_flags & 0x80u ? 0x4u : 0u) | (misc_flags & 0x400000u);
+    return xg_choose_swizzle_mode(dim, format, width, height, depth_or_array,
+            samples ? samples : 1u, xg12_flags, false, (misc_flags & 0x8000000u) != 0);
+}
+
+void CDECL XGComputeOptimalDepthStencilSwizzleMode(UINT32 format, UINT32 width, UINT32 height,
+        UINT32 depth_or_array, UINT32 samples, BOOL compressed, BOOL tiled, BOOL tex_compat,
+        XG_SWIZZLE_MODE *out_mode)
+{
+    if (out_mode)
+        *out_mode = XG_SWIZZLE_MODE_64KB_Z_X;
+}
+
+HRESULT CDECL XGValidateDepthStencilSwizzleMode(UINT32 format, UINT32 samples, XG_SWIZZLE_MODE swizzle)
+{
+    struct xg_format_info fi;
+    if (!xg_get_format_info(format, &fi) || !fi.is_depth)
+        return E_INVALIDARG;
+    if (swizzle == XG_SWIZZLE_MODE_64KB_Z_X || swizzle == XG_SWIZZLE_MODE_64KB_Z
+            || swizzle == XG_SWIZZLE_MODE_64KB_Z_T || swizzle == XG_SWIZZLE_MODE_4KB_Z_X)
+        return S_OK;
+    return E_FAIL;
+}
+
+HRESULT CDECL XGCreateTextureComputer(const XG_RESOURCE_DESC *desc, void **out)
+{
+    TRACE("(%p, %p)\n", desc, out);
+    return create_computer_from_resource_desc(desc, 0, false, out);
+}
+
+HRESULT CDECL XGCreateTexture1DComputer(const XG_TEXTURE1D_DESC *desc, void **out)
+{
+    XG_RESOURCE_DESC r;
+    if (!desc) return E_INVALIDARG;
+    res_desc_from_tex1d(desc, &r);
+    return create_computer_from_resource_desc(&r, desc->Pitch, (desc->MiscFlags & 0x8000000u) != 0, out);
+}
+
+HRESULT CDECL XGCreateTexture2DComputer(const XG_TEXTURE2D_DESC *desc, void **out)
+{
+    XG_RESOURCE_DESC r;
+    if (!desc) return E_INVALIDARG;
+    res_desc_from_tex2d(desc, &r);
+    return create_computer_from_resource_desc(&r, desc->Pitch, (desc->MiscFlags & 0x8000000u) != 0, out);
+}
+
+HRESULT CDECL XGCreateTexture3DComputer(const XG_TEXTURE3D_DESC *desc, void **out)
+{
+    XG_RESOURCE_DESC r;
+    if (!desc) return E_INVALIDARG;
+    res_desc_from_tex3d(desc, &r);
+    return create_computer_from_resource_desc(&r, desc->Pitch, (desc->MiscFlags & 0x8000000u) != 0, out);
+}
+
+HRESULT CDECL XGCreateTextureComputerFromDescriptor(const XG_DESCRIPTOR_TEXTURE_VIEW *view, void **out)
+{
+    XG_RESOURCE_DESC r;
+    if (!view || !out) return E_INVALIDARG;
+    memset(&r, 0, sizeof(r));
+    r.Dimension = XG_RESOURCE_DIMENSION_TEXTURE2D;
+    r.Width = (view->Dword[2] & 0x3fffu) + 1u;
+    r.Height = ((view->Dword[2] >> 14) & 0x3fffu) + 1u;
+    r.DepthOrArraySize = (UINT16)((view->Dword[4] & 0x1fffu) + 1u);
+    r.MipLevels = 1;
+    r.Format = (view->Dword[1] >> 20) & 0xffu;
+    if (!r.Format) r.Format = 28; /* R8G8B8A8_UNORM */
+    r.SampleDesc.Count = 1;
+    r.Layout = (XG_TEXTURE_LAYOUT)(0x100u | ((view->Dword[3] >> 20) & 0x1fu));
+    return create_computer_from_resource_desc(&r, 0, false, out);
+}
+
+HRESULT CDECL XGComputeTileShape(XG_RESOURCE_DIMENSION dim, UINT32 format, UINT32 bpe_in,
+        UINT32 samples, XG_TILE_SHAPE *shape_texels, XG_TILE_SHAPE_ELEMENTS *shape_elems)
+{
+    struct xg_format_info fi;
+    UINT32 bpe = bpe_in;
+    UINT32 block_texels = 1;
+    UINT32 w_el = 1, h_el = 1, d_el = 1;
+
+    if (!samples) samples = 1;
+    if (format != 0)
+    {
+        if (!xg_get_format_info(format, &fi))
+            return E_INVALIDARG;
+        bpe = fi.bpe[0];
+        block_texels = fi.block_w;
+    }
+    if (!bpe || (bpe & (bpe - 1u)) != 0 || bpe > 16)
+        return E_INVALIDARG;
+
+    if (dim == XG_RESOURCE_DIMENSION_TEXTURE3D)
+    {
+        static const UINT32 b64k_3d[5][3] = {{64, 32, 32}, {32, 32, 32}, {32, 32, 16}, {32, 16, 16}, {16, 16, 16}};
+        UINT32 l = (UINT32)__builtin_ctz(bpe);
+        w_el = b64k_3d[l][0];
+        h_el = b64k_3d[l][1];
+        d_el = b64k_3d[l][2];
+    }
+    else
+    {
+        UINT32 elems_log2 = 16u - (UINT32)__builtin_ctz(bpe) - (UINT32)__builtin_ctz(samples);
+        UINT32 w_log2 = (elems_log2 + ((__builtin_ctz(samples) & 1) == 0 ? 1u : 0u)) / 2u;
+        w_el = 1u << w_log2;
+        h_el = 1u << (elems_log2 - w_log2);
+        d_el = 1u;
+    }
+
+    if (shape_elems)
+    {
+        shape_elems->WidthInElements = w_el;
+        shape_elems->HeightInElements = h_el;
+        shape_elems->DepthInElements = d_el;
+    }
+    if (shape_texels)
+    {
+        if (format == 0)
+            memset(shape_texels, 0, sizeof(*shape_texels));
+        else
+        {
+            shape_texels->WidthInTexels = w_el * block_texels;
+            shape_texels->HeightInTexels = h_el * block_texels;
+            shape_texels->DepthInTexels = d_el;
+        }
+    }
     return S_OK;
 }
 
-HRESULT WINAPI XGDecodeDCC( const void *a, void *b ) { return S_OK; }
-HRESULT WINAPI XGEncodeDCC( const void *a, void *b ) { return S_OK; }
-void    WINAPI XGEnableExclusiveLocking( BOOL enable ) {}
-void    WINAPI XGEnterExclusiveLock(void) {}
-void    WINAPI XGLeaveExclusiveLock(void) {}
-HRESULT WINAPI XGInitializeLibrary( const void *opts ) { return S_OK; }
-void    WINAPI XGTerminateLibrary(void) {}
-void    WINAPI XGSetHardwareVersion( UINT32 ver ) {}
-BOOL    WINAPI XGValidateDepthStencilSwizzleMode( UINT32 a, UINT32 b, UINT32 c, UINT32 d, UINT32 e, UINT32 f, UINT32 g ) { return TRUE; }
-HRESULT WINAPI XGValidateDescriptor( const void *desc ) { return S_OK; }
-
-BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, void *reserved )
+HRESULT CDECL XGCreateBVHComputer(void **out)
 {
-    if (reason == DLL_PROCESS_ATTACH) DisableThreadLibraryCalls( inst );
+    struct xg_bvh_computer *c;
+    if (!out) return E_POINTER;
+    c = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*c));
+    if (!c) return E_OUTOFMEMORY;
+    c->lpVtbl = g_xg_bvh_vtbl;
+    c->ref = 1;
+    *out = c;
+    return S_OK;
+}
+
+HRESULT CDECL XGCreateBVHComputer2(void *device, void **out)
+{
+    HRESULT hr = XGCreateBVHComputer(out);
+    if (SUCCEEDED(hr) && out && *out)
+        ((struct xg_bvh_computer *)*out)->device = device;
+    return hr;
+}
+
+HRESULT CDECL XGDecodeDCC(UINT32 blocks, const void *src, const void *keys, void *dst,
+        UINT32 format, XG_SWIZZLE_MODE swizzle, XG_RESOURCE_DIMENSION dim, const void *opts)
+{
+    if (src && dst && blocks)
+        memcpy(dst, src, (SIZE_T)blocks * 256u);
+    return S_OK;
+}
+
+HRESULT CDECL XGDecodeDCCSurface(UINT32 a, UINT32 b, UINT32 format, XG_SWIZZLE_MODE swizzle,
+        const void *opts, UINT64 c, UINT64 d, const void *src, const void *keys, void *dst)
+{
+    FIXME("stub\n");
+    return S_OK;
+}
+
+HRESULT CDECL XGEncodeDCC(UINT32 blocks, const void *src, void *dst, void *keys, UINT *sizes,
+        UINT32 format, XG_SWIZZLE_MODE swizzle, XG_RESOURCE_DIMENSION dim, const void *opts)
+{
+    if (src && dst && blocks)
+        memcpy(dst, src, (SIZE_T)blocks * 256u);
+    if (keys && blocks)
+        memset(keys, 0xff, blocks); /* uncompressed DCC key = 0xFF */
+    if (sizes && blocks)
+    {
+        UINT32 i;
+        for (i = 0; i < blocks; ++i) sizes[i] = 256;
+    }
+    return S_OK;
+}
+
+void CDECL XGEnableExclusiveLocking(BOOL enable)
+{
+    xg_ensure_init();
+    g_xg_lock_enabled = enable;
+}
+
+BOOL CDECL XGEnterExclusiveLock(void)
+{
+    if (!g_xg_lock_enabled) return FALSE;
+    xg_ensure_init();
+    EnterCriticalSection(&g_xg_lock);
+    return TRUE;
+}
+
+void CDECL XGLeaveExclusiveLock(void)
+{
+    if (g_xg_lock_enabled && g_xg_initialized)
+        LeaveCriticalSection(&g_xg_lock);
+}
+
+HRESULT CDECL XGInitializeLibrary(void)
+{
+    if (g_xg_initialized) return S_FALSE;
+    xg_ensure_init();
+    return S_OK;
+}
+
+HRESULT CDECL XGTerminateLibrary(void)
+{
+    if (!g_xg_initialized) return S_FALSE;
+    DeleteCriticalSection(&g_xg_lock);
+    g_xg_initialized = FALSE;
+    return S_OK;
+}
+
+void CDECL XGSetHardwareVersion(XG_HARDWARE_VERSION ver)
+{
+    xg_ensure_init();
+    xg_set_hardware_version_internal(ver);
+}
+
+HRESULT CDECL XGValidateDescriptor(UINT32 dword_count, const UINT32 *desc, UINT32 flags)
+{
+    if (!desc || (dword_count != 4 && dword_count != 8))
+        return E_INVALIDARG;
+    return S_OK;
+}
+
+HRESULT CDECL XGShuffleTextureBufferForDirectStorage(const void *src, void *dst, SIZE_T size,
+        UINT32 format, UINT32 *out_mode)
+{
+    if (!src || !dst) return E_INVALIDARG;
+    if (size) memcpy(dst, src, size);
+    if (out_mode) *out_mode = 0;
+    return S_OK;
+}
+
+BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void *reserved)
+{
+    if (reason == DLL_PROCESS_ATTACH)
+        DisableThreadLibraryCalls(inst);
     return TRUE;
 }

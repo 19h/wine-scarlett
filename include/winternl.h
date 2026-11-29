@@ -5537,6 +5537,8 @@ NTSYSAPI NTSTATUS  WINAPI vDbgPrintExWithPrefix(LPCSTR,ULONG,ULONG,LPCSTR,__ms_v
 
 /* 32-bit or 64-bit only functions */
 
+NTSYSAPI NTSTATUS WINAPI __wine_set_unix_env( const char *var, const char *val );
+
 #ifdef _WIN64
 NTSYSAPI void      WINAPI RtlOpenCrossProcessEmulatorWorkConnection(HANDLE,HANDLE*,void**);
 NTSYSAPI NTSTATUS  WINAPI RtlWow64GetCpuAreaInfo(WOW64_CPURESERVED*,ULONG,WOW64_CPU_AREA_INFO*);

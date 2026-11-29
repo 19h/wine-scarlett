@@ -626,6 +626,7 @@ VkResult WINAPI vkCreateDevice(VkPhysicalDevice physical_device, const VkDeviceC
     for (uint32_t i = 0; i < create_info->enabledExtensionCount; i++)
     {
         const char *extension = create_info->ppEnabledExtensionNames[i];
+        if (!strcmp(extension, "VK_WINE_openxr_device_extensions")) continue;
         if (!is_device_extension_supported(physical_device, extension, &extensions))
             return VK_ERROR_EXTENSION_NOT_PRESENT;
         TRACE("  - %s\n", extension);

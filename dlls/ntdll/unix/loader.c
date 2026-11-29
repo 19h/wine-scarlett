@@ -391,6 +391,8 @@ static void init_paths(void)
     {
 #if defined(__APPLE__) && defined(__aarch64__)
         wineloader = build_path( build_dir, "loader/wine.app/Contents/MacOS/wine" );
+#elif defined(_WIN64)
+        wineloader = build_path( build_dir, "loader/wine64" );
 #else
         wineloader = build_path( build_dir, "loader/wine" );
 #endif
@@ -403,6 +405,8 @@ static void init_paths(void)
         data_dir = build_relative_path( dll_dir, LIBDIR "/wine", DATADIR "/wine" );
 #if defined(__APPLE__) && defined(__aarch64__)
         wineloader = build_path( ntdll_dir, "wine.app/Contents/MacOS/wine" );
+#elif defined(_WIN64)
+        wineloader = build_path( ntdll_dir, "wine64" );
 #else
         wineloader = build_path( ntdll_dir, "wine" );
 #endif
@@ -421,7 +425,7 @@ static void init_paths(void)
 char *get_alternate_wineloader( WORD machine )
 {
     const char *arch;
-    BOOL force_wow64 = (arch = getenv( "WINEARCH" )) && !strcmp( arch, "wow64" );
+    BOOL force_wow64 = !(arch = getenv( "WINEARCH" )) || !strcmp( arch, "wow64" );
     char *ret = NULL;
 
     if (is_win64)
@@ -435,10 +439,17 @@ char *get_alternate_wineloader( WORD machine )
         machine = get_alt_machine( current_machine );
     }
 
+#ifdef _WIN64
     if (!build_dir)
         asprintf( &ret, "%s%s/wine", dll_dir, get_so_dir( machine ));
     else if (alt_build_dir)
         asprintf( &ret, "%s/loader/wine", alt_build_dir );
+#else
+    if (!build_dir)
+        asprintf( &ret, "%s%s/wine64", dll_dir, get_so_dir( machine ));
+    else if (alt_build_dir)
+        asprintf( &ret, "%s/loader/wine64", alt_build_dir );
+#endif
 
     return ret;
 }
@@ -2109,6 +2120,8 @@ DECLSPEC_EXPORT void __wine_main( int argc, char *argv[] )
 
     virtual_init();
     init_environment();
+
+    setenv("DXVK_ENABLE_NVAPI", "1", 0);
 
 #ifdef __APPLE__
     apple_main_thread();

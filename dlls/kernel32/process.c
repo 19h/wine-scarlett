@@ -784,9 +784,7 @@ BOOL WINAPI GetNumaNodeProcessorMask( UCHAR node, ULONGLONG *mask )
  */
 BOOL WINAPI GetNumaAvailableMemoryNode(UCHAR node, PULONGLONG available_bytes)
 {
-    FIXME("(%c %p): stub\n", node, available_bytes);
-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
-    return FALSE;
+    return GetNumaAvailableMemoryNodeEx(node, available_bytes);
 }
 
 /**********************************************************************
@@ -794,9 +792,19 @@ BOOL WINAPI GetNumaAvailableMemoryNode(UCHAR node, PULONGLONG available_bytes)
  */
 BOOL WINAPI GetNumaAvailableMemoryNodeEx(USHORT node, PULONGLONG available_bytes)
 {
-    FIXME("(%hu %p): stub\n", node, available_bytes);
-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
-    return FALSE;
+    MEMORYSTATUSEX st;
+
+    TRACE("(%hu %p)\n", node, available_bytes);
+    if (!available_bytes || node != 0)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    st.dwLength = sizeof(st);
+    if (!GlobalMemoryStatusEx(&st)) return FALSE;
+    *available_bytes = st.ullAvailPhys;
+    return TRUE;
 }
 
 /***********************************************************************

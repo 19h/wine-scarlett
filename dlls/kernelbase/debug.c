@@ -1814,3 +1814,23 @@ cleanup:
     HeapFree( GetProcessHeap(), 0, dynamic_buffer );
     return set_ntstatus( status );
 }
+
+/***********************************************************************
+ *           IsDeveloperModeEnabled   (kernelbase.@)
+ */
+HRESULT WINAPI IsDeveloperModeEnabled( BOOL *enabled )
+{
+    TRACE( "(%p)\n", enabled );
+    if (!enabled) return E_INVALIDARG;
+    *enabled = FALSE;
+    return S_OK;
+}
+
+/***********************************************************************
+ *           GetIsEdpEnabled   (kernelbase.@)
+ */
+BOOL WINAPI GetIsEdpEnabled(void)
+{
+    TRACE( "()\n" );
+    return FALSE;
+}

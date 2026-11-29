@@ -1825,18 +1825,145 @@ NTSTATUS WINAPI RtlQueryPackageClaims( HANDLE token, WCHAR *full_name, SIZE_T *f
 }
 
 /*********************************************************************
+ *           RtlQueryWnfStateData [NTDLL.@]
+ */
+NTSTATUS WINAPI RtlQueryWnfStateData( PWNF_CHANGE_STAMP change_stamp, WNF_STATE_NAME state_name,
+                                      PWNF_USER_CALLBACK callback, void *callback_context,
+                                      PWNF_TYPE_ID type_id )
+{
+    WNF_CHANGE_STAMP stamp = 0;
+    BYTE stack_buf[256];
+    BYTE *buf = stack_buf;
+    ULONG size = sizeof(stack_buf);
+    NTSTATUS status;
+
+    TRACE( "(%p, %08lx%08lx, %p, %p, %p)\n", change_stamp,
+           state_name.Data[1], state_name.Data[0], callback, callback_context, type_id );
+
+    status = NtQueryWnfStateData( &state_name, type_id, NULL, &stamp, buf, &size );
+    if (status == STATUS_BUFFER_TOO_SMALL && size)
+    {
+        buf = RtlAllocateHeap( GetProcessHeap(), 0, size );
+        if (!buf) return STATUS_NO_MEMORY;
+        status = NtQueryWnfStateData( &state_name, type_id, NULL, &stamp, buf, &size );
+    }
+    if (status == STATUS_SUCCESS)
+    {
+        if (change_stamp) *change_stamp = stamp;
+        if (callback)
+            callback( state_name, stamp, type_id, callback_context, size ? buf : NULL, size );
+    }
+    if (buf != stack_buf) RtlFreeHeap( GetProcessHeap(), 0, buf );
+    return status;
+}
+
+/*********************************************************************
+ *           RtlQueryWnfStateDataWithExplicitScope [NTDLL.@]
+ */
+NTSTATUS WINAPI RtlQueryWnfStateDataWithExplicitScope( PWNF_CHANGE_STAMP change_stamp, WNF_STATE_NAME state_name,
+                                                       PWNF_USER_CALLBACK callback, void *callback_context,
+                                                       PWNF_TYPE_ID type_id, const void *scope )
+{
+    WNF_CHANGE_STAMP stamp = 0;
+    BYTE stack_buf[256];
+    BYTE *buf = stack_buf;
+    ULONG size = sizeof(stack_buf);
+    NTSTATUS status;
+
+    TRACE( "(%p, %08lx%08lx, %p, %p, %p, %p)\n", change_stamp,
+           state_name.Data[1], state_name.Data[0], callback, callback_context, type_id, scope );
+
+    status = NtQueryWnfStateData( &state_name, type_id, scope, &stamp, buf, &size );
+    if (status == STATUS_BUFFER_TOO_SMALL && size)
+    {
+        buf = RtlAllocateHeap( GetProcessHeap(), 0, size );
+        if (!buf) return STATUS_NO_MEMORY;
+        status = NtQueryWnfStateData( &state_name, type_id, scope, &stamp, buf, &size );
+    }
+    if (status == STATUS_SUCCESS)
+    {
+        if (change_stamp) *change_stamp = stamp;
+        if (callback)
+            callback( state_name, stamp, type_id, callback_context, size ? buf : NULL, size );
+    }
+    if (buf != stack_buf) RtlFreeHeap( GetProcessHeap(), 0, buf );
+    return status;
+}
+
+struct rtl_wnf_subscription
+{
+    WNF_STATE_NAME state_name;
+    ULONG64        sub_id;
+};
+
+/*********************************************************************
+ *           RtlSubscribeWnfStateChangeNotification [NTDLL.@]
+ */
+NTSTATUS WINAPI RtlSubscribeWnfStateChangeNotification( void **subscription, WNF_STATE_NAME state_name,
+                                                        WNF_CHANGE_STAMP change_stamp, PWNF_USER_CALLBACK callback,
+                                                        void *callback_context, PWNF_TYPE_ID type_id,
+                                                        ULONG serialization_group, ULONG flags )
+{
+    struct rtl_wnf_subscription *sub;
+    NTSTATUS status;
+
+    TRACE( "(%p, %08lx%08lx, %lu, %p, %p, %p, %lu, %#lx)\n", subscription,
+           state_name.Data[1], state_name.Data[0], change_stamp, callback,
+           callback_context, type_id, serialization_group, flags );
+
+    if (!subscription) return STATUS_INVALID_PARAMETER;
+    sub = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*sub) );
+    if (!sub) return STATUS_NO_MEMORY;
+    sub->state_name = state_name;
+    status = NtSubscribeWnfStateChange( &state_name, change_stamp, 0, &sub->sub_id );
+    if (status != STATUS_SUCCESS)
+    {
+        RtlFreeHeap( GetProcessHeap(), 0, sub );
+        return status;
+    }
+    *subscription = sub;
+    if (callback)
+        RtlQueryWnfStateDataWithExplicitScope( NULL, state_name, callback, callback_context, type_id, NULL );
+    return STATUS_SUCCESS;
+}
+
+/*********************************************************************
+ *           RtlUnsubscribeWnfStateChangeNotification [NTDLL.@]
+ */
+NTSTATUS WINAPI RtlUnsubscribeWnfStateChangeNotification( void *subscription )
+{
+    struct rtl_wnf_subscription *sub = subscription;
+
+    TRACE( "(%p)\n", subscription );
+    if (!sub) return STATUS_SUCCESS;
+    NtUnsubscribeWnfStateChange( &sub->state_name );
+    RtlFreeHeap( GetProcessHeap(), 0, sub );
+    return STATUS_SUCCESS;
+}
+
+/*********************************************************************
+ *           RtlUnsubscribeWnfNotificationWaitForCompletion [NTDLL.@]
+ */
+NTSTATUS WINAPI RtlUnsubscribeWnfNotificationWaitForCompletion( void *subscription )
+{
+    return RtlUnsubscribeWnfStateChangeNotification( subscription );
+}
+
+/*********************************************************************
  *           RtlConvertDeviceFamilyInfoToString [NTDLL.@]
  */
 DWORD WINAPI RtlConvertDeviceFamilyInfoToString(DWORD *device_family_size, DWORD *device_form_size,
                                                 WCHAR *device_family, WCHAR *device_form)
 {
-    static const WCHAR *windows_desktop = L"Windows.Desktop";
-    static const WCHAR *unknown_form = L"Unknown";
+    static const WCHAR windows_desktop[] = L"Windows.Desktop";
+    static const WCHAR windows_xbox[] = L"Windows.Xbox";
+    static const WCHAR unknown_form[] = L"Unknown";
+    const WCHAR *family_str = wine_gameos_get_mode( NULL ) ? windows_xbox : windows_desktop;
     DWORD family_length, form_length;
 
     TRACE("%p %p %p %p\n", device_family_size, device_form_size, device_family, device_form);
 
-    family_length = (wcslen(windows_desktop) + 1) * sizeof(WCHAR);
+    family_length = (wcslen(family_str) + 1) * sizeof(WCHAR);
     form_length = (wcslen(unknown_form) + 1) * sizeof(WCHAR);
 
     if (*device_family_size < family_length || *device_form_size < form_length)
@@ -1846,7 +1973,7 @@ DWORD WINAPI RtlConvertDeviceFamilyInfoToString(DWORD *device_family_size, DWORD
         return STATUS_BUFFER_TOO_SMALL;
     }
 
-    memcpy(device_family, windows_desktop, family_length);
+    memcpy(device_family, family_str, family_length);
     memcpy(device_form, unknown_form, form_length);
     return STATUS_SUCCESS;
 }

@@ -259,6 +259,9 @@ static enum vkd3d_shader_visibility vkd3d_shader_visibility_from_d3d12(D3D12_SHA
             return VKD3D_SHADER_VISIBILITY_GEOMETRY;
         case D3D12_SHADER_VISIBILITY_PIXEL:
             return VKD3D_SHADER_VISIBILITY_PIXEL;
+        case D3D12_SHADER_VISIBILITY_AMPLIFICATION:
+        case D3D12_SHADER_VISIBILITY_MESH:
+            return VKD3D_SHADER_VISIBILITY_ALL;
         default:
             FIXME("Unhandled visibility %#x.\n", visibility);
             return VKD3D_SHADER_VISIBILITY_ALL;
@@ -618,7 +621,8 @@ static HRESULT d3d12_root_signature_init_push_constants(struct d3d12_root_signat
         if (p->ParameterType != D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS)
             continue;
 
-        visibility = use_vk_heaps ? D3D12_SHADER_VISIBILITY_ALL : p->ShaderVisibility;
+        visibility = (use_vk_heaps || p->ShaderVisibility > D3D12_SHADER_VISIBILITY_PIXEL)
+                ? D3D12_SHADER_VISIBILITY_ALL : p->ShaderVisibility;
         VKD3D_ASSERT(visibility <= D3D12_SHADER_VISIBILITY_PIXEL);
 
         push_constants[visibility].stageFlags = stage_flags_from_visibility(visibility);
@@ -1722,7 +1726,9 @@ static HRESULT d3d12_root_signature_init(struct d3d12_root_signature *root_signa
     root_signature->device = device;
 
     if (desc->Flags & ~(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
-            | D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT))
+            | D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT
+            | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+            | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED))
         FIXME("Ignoring root signature flags %s.\n", debug_d3d12_root_signature_flags(desc->Flags));
 
     if (FAILED(hr = d3d12_root_signature_info_from_desc(&info, desc, device->vk_info.EXT_descriptor_indexing)))
@@ -2204,7 +2210,8 @@ static HRESULT pipeline_state_desc_from_d3d12_stream_desc(struct d3d12_pipeline_
     }
 
     /* Deduce pipeline type from specified shaders. */
-    if (desc->vs.BytecodeLength && desc->vs.pShaderBytecode)
+    if ((desc->vs.BytecodeLength && desc->vs.pShaderBytecode)
+            || (desc->ms.BytecodeLength && desc->ms.pShaderBytecode))
     {
         *vk_bind_point = VK_PIPELINE_BIND_POINT_GRAPHICS;
     }
@@ -2225,9 +2232,11 @@ static HRESULT pipeline_state_desc_from_d3d12_stream_desc(struct d3d12_pipeline_
         return E_INVALIDARG;
     }
 
-    if (desc->as.BytecodeLength || desc->ms.BytecodeLength)
+    if ((desc->as.BytecodeLength || desc->ms.BytecodeLength)
+            && ((desc->vs.BytecodeLength && desc->vs.pShaderBytecode)
+                || (desc->cs.BytecodeLength && desc->cs.pShaderBytecode)))
     {
-        WARN("Amplification and mesh shaders are not supported.\n");
+        WARN("Invalid combination of mesh/amplification shaders with VS or CS.\n");
         return E_INVALIDARG;
     }
 
@@ -2472,6 +2481,13 @@ struct compile_option_overrides
     uint32_t flags0_override_value;
 };
 
+static bool is_spirv_bytecode(const D3D12_SHADER_BYTECODE *code)
+{
+    return code && code->pShaderBytecode && code->BytecodeLength >= 20
+            && !(code->BytecodeLength & 3)
+            && *(const uint32_t *)code->pShaderBytecode == 0x07230203u;
+}
+
 static HRESULT create_shader_stage(struct d3d12_device *device,
         struct VkPipelineShaderStageCreateInfo *stage_desc, enum VkShaderStageFlagBits stage,
         const D3D12_SHADER_BYTECODE *code, const struct vkd3d_shader_interface_info *shader_interface,
@@ -2509,6 +2525,21 @@ static HRESULT create_shader_stage(struct d3d12_device *device,
     shader_desc.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
     shader_desc.pNext = NULL;
     shader_desc.flags = 0;
+
+    if (is_spirv_bytecode(code))
+    {
+        TRACE("Passing through raw SPIR-V shader (%zu bytes) for stage %#x.\n",
+                code->BytecodeLength, stage);
+        shader_desc.codeSize = code->BytecodeLength;
+        shader_desc.pCode = code->pShaderBytecode;
+        vr = VK_CALL(vkCreateShaderModule(device->vk_device, &shader_desc, NULL, &stage_desc->module));
+        if (vr < 0)
+        {
+            WARN("Failed to create Vulkan shader module from raw SPIR-V, vr %d.\n", vr);
+            return hresult_from_vk_result(vr);
+        }
+        return S_OK;
+    }
 
     compile_info.type = VKD3D_SHADER_STRUCTURE_TYPE_COMPILE_INFO;
     compile_info.next = shader_interface;
@@ -2562,6 +2593,18 @@ static int vkd3d_scan_dxbc(const struct d3d12_device *device, const D3D12_SHADER
         {VKD3D_SHADER_COMPILE_OPTION_API_VERSION, VKD3D_SHADER_API_VERSION_CURRENT},
         {VKD3D_SHADER_COMPILE_OPTION_TYPED_UAV, typed_uav_compile_option(device)},
     };
+
+    if (is_spirv_bytecode(code))
+    {
+        if (descriptor_info)
+            memset(descriptor_info, 0, sizeof(*descriptor_info));
+        if (denormal_info)
+        {
+            memset(denormal_info, 0, sizeof(*denormal_info));
+            denormal_info->type = VKD3D_SHADER_STRUCTURE_TYPE_SCAN_DENORMAL_MODE_INFO;
+        }
+        return VKD3D_OK;
+    }
 
     compile_info.type = VKD3D_SHADER_STRUCTURE_TYPE_COMPILE_INFO;
     compile_info.next = NULL;
@@ -3430,6 +3473,8 @@ static HRESULT d3d12_pipeline_state_init_graphics(struct d3d12_pipeline_state *s
         {VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,    offsetof(struct d3d12_pipeline_state_desc, hs)},
         {VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, offsetof(struct d3d12_pipeline_state_desc, ds)},
         {VK_SHADER_STAGE_GEOMETRY_BIT,                offsetof(struct d3d12_pipeline_state_desc, gs)},
+        {VK_SHADER_STAGE_TASK_BIT_EXT,                offsetof(struct d3d12_pipeline_state_desc, as)},
+        {VK_SHADER_STAGE_MESH_BIT_EXT,                offsetof(struct d3d12_pipeline_state_desc, ms)},
         {VK_SHADER_STAGE_FRAGMENT_BIT,                offsetof(struct d3d12_pipeline_state_desc, ps)},
     };
 
@@ -3438,6 +3483,7 @@ static HRESULT d3d12_pipeline_state_init_graphics(struct d3d12_pipeline_state *s
 
     memset(&state->uav_counters, 0, sizeof(state->uav_counters));
     graphics->stage_count = 0;
+    graphics->is_mesh_pipeline = !!(desc->ms.pShaderBytecode && desc->ms.BytecodeLength);
 
     memset(&signature_info, 0, sizeof(signature_info));
     signature_info.type = VKD3D_SHADER_STRUCTURE_TYPE_SCAN_SIGNATURE_INFO;
@@ -3714,6 +3760,16 @@ static HRESULT d3d12_pipeline_state_init_graphics(struct d3d12_pipeline_state *s
             case VK_SHADER_STAGE_GEOMETRY_BIT:
                 break;
 
+            case VK_SHADER_STAGE_TASK_BIT_EXT:
+            case VK_SHADER_STAGE_MESH_BIT_EXT:
+                if (!vk_info->EXT_mesh_shader)
+                {
+                    FIXME("Mesh shaders are not supported by Vulkan implementation.\n");
+                    hr = E_NOTIMPL;
+                    goto fail;
+                }
+                break;
+
             case VK_SHADER_STAGE_FRAGMENT_BIT:
                 shader_interface.uav_counters = root_signature->uav_counter_mapping
                         ? root_signature->uav_counter_mapping : state->uav_counters.bindings;
@@ -3790,14 +3846,20 @@ static HRESULT d3d12_pipeline_state_init_graphics(struct d3d12_pipeline_state *s
             goto fail;
         }
 
-        if (!(signature_element = vkd3d_shader_find_signature_element(&signature_info.input,
+        if (is_spirv_bytecode(&desc->vs) && !signature_info.input.element_count)
+        {
+            graphics->attributes[j].location = i;
+        }
+        else if (!(signature_element = vkd3d_shader_find_signature_element(&signature_info.input,
                 e->SemanticName, e->SemanticIndex, 0)))
         {
             WARN("Unused input element %u.\n", i);
             continue;
         }
-
-        graphics->attributes[j].location = signature_element->register_index;
+        else
+        {
+            graphics->attributes[j].location = signature_element->register_index;
+        }
         graphics->attributes[j].binding = e->InputSlot;
         graphics->attributes[j].format = format->vk_format;
         if (e->AlignedByteOffset != D3D12_APPEND_ALIGNED_ELEMENT)
@@ -4244,7 +4306,7 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
     ia_desc.primitiveRestartEnable = graphics->index_buffer_strip_cut_value
             && vk_topology_can_restart(ia_desc.topology);
 
-    if (ia_desc.topology == VK_PRIMITIVE_TOPOLOGY_MAX_ENUM)
+    if (!graphics->is_mesh_pipeline && ia_desc.topology == VK_PRIMITIVE_TOPOLOGY_MAX_ENUM)
     {
         WARN("Primitive topology is undefined.\n");
         return VK_NULL_HANDLE;
@@ -4273,9 +4335,9 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
     pipeline_desc.flags = 0;
     pipeline_desc.stageCount = graphics->stage_count;
     pipeline_desc.pStages = graphics->stages;
-    pipeline_desc.pVertexInputState = &input_desc;
-    pipeline_desc.pInputAssemblyState = &ia_desc;
-    pipeline_desc.pTessellationState = &tessellation_info;
+    pipeline_desc.pVertexInputState = graphics->is_mesh_pipeline ? NULL : &input_desc;
+    pipeline_desc.pInputAssemblyState = graphics->is_mesh_pipeline ? NULL : &ia_desc;
+    pipeline_desc.pTessellationState = graphics->is_mesh_pipeline ? NULL : &tessellation_info;
     pipeline_desc.pViewportState = &vp_desc;
     pipeline_desc.pRasterizationState = &graphics->rs_desc;
     pipeline_desc.pMultisampleState = &graphics->ms_desc;

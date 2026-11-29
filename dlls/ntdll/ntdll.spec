@@ -358,6 +358,8 @@
 @ stdcall -syscall=0x0017 NtQueryValueKey(long ptr long ptr long ptr)
 @ stdcall -syscall=0x0023 NtQueryVirtualMemory(long ptr long ptr long ptr)
 @ stdcall -syscall=0x0049 NtQueryVolumeInformationFile(long ptr ptr long long)
+@ stdcall -syscall NtQueryWnfStateData(ptr ptr ptr ptr ptr ptr)
+@ stdcall -syscall NtQueryWnfStateNameInformation(ptr long ptr ptr long)
 @ stdcall -syscall=0x0045 NtQueueApcThread(long ptr long long long)
 @ stdcall -syscall NtQueueApcThreadEx(long long ptr long long long)
 @ stdcall -syscall NtQueueApcThreadEx2(long long long ptr long long long)
@@ -434,6 +436,7 @@
 @ stdcall -syscall NtSetVolumeInformationFile(long ptr ptr long long)
 @ stdcall -syscall NtShutdownSystem(long)
 @ stdcall -syscall NtSignalAndWaitForSingleObject(long long long ptr)
+@ stdcall -syscall NtSubscribeWnfStateChange(ptr long long ptr)
 # @ stub NtStartProfile
 # @ stub NtStopProfile
 @ stdcall -syscall NtSuspendProcess(long)
@@ -453,6 +456,8 @@
 @ stdcall -syscall NtUnlockVirtualMemory(long ptr ptr long)
 @ stdcall -syscall=0x002a NtUnmapViewOfSection(long ptr)
 @ stdcall -syscall NtUnmapViewOfSectionEx(long ptr long)
+@ stdcall -syscall NtUnsubscribeWnfStateChange(ptr)
+@ stdcall -syscall NtUpdateWnfStateData(ptr ptr long ptr ptr long long)
 # @ stub NtVdmControl
 @ stdcall -syscall NtWaitForAlertByThreadId(ptr ptr)
 @ stdcall -syscall NtWaitForDebugEvent(long long ptr ptr)
@@ -978,6 +983,8 @@
 @ stub RtlQueryTagHeap
 @ stdcall RtlQueryTimeZoneInformation(ptr)
 @ stdcall RtlQueryUnbiasedInterruptTime(ptr)
+@ stdcall RtlQueryWnfStateData(ptr int64 ptr ptr ptr)
+@ stdcall RtlQueryWnfStateDataWithExplicitScope(ptr int64 ptr ptr ptr ptr)
 @ stub RtlQueueApcWow64Thread
 @ stdcall RtlQueueWorkItem(ptr ptr long)
 @ stdcall -norelay RtlRaiseException(ptr)
@@ -1071,6 +1078,7 @@
 @ stdcall RtlStringFromGUID(ptr ptr)
 @ stdcall RtlSubAuthorityCountSid(ptr)
 @ stdcall RtlSubAuthoritySid(ptr long)
+@ stdcall RtlSubscribeWnfStateChangeNotification(ptr int64 long ptr ptr ptr long long)
 @ stdcall RtlSubtreePredecessor(ptr)
 @ stdcall RtlSubtreeSuccessor(ptr)
 @ stdcall RtlSystemTimeToLocalTime(ptr ptr)
@@ -1110,6 +1118,8 @@
 # @ stub RtlUnlockBootStatusData
 @ stdcall RtlUnlockHeap(long)
 # @ stub RtlUnlockMemoryStreamRegion
+@ stdcall RtlUnsubscribeWnfNotificationWaitForCompletion(ptr)
+@ stdcall RtlUnsubscribeWnfStateChangeNotification(ptr)
 @ stdcall -norelay RtlUnwind(ptr ptr ptr ptr)
 @ stdcall -arch=!i386 RtlUnwindEx(ptr ptr ptr ptr ptr ptr)
 @ stdcall RtlUpcaseUnicodeChar(long)
@@ -1448,6 +1458,8 @@
 @ stdcall -private ZwQueryValueKey(long ptr long ptr long ptr) NtQueryValueKey
 @ stdcall -private ZwQueryVirtualMemory(long ptr long ptr long ptr) NtQueryVirtualMemory
 @ stdcall -private ZwQueryVolumeInformationFile(long ptr ptr long long) NtQueryVolumeInformationFile
+@ stdcall -private ZwQueryWnfStateData(ptr ptr ptr ptr ptr ptr) NtQueryWnfStateData
+@ stdcall -private ZwQueryWnfStateNameInformation(ptr long ptr ptr long) NtQueryWnfStateNameInformation
 @ stdcall -private ZwQueueApcThread(long ptr long long long) NtQueueApcThread
 @ stdcall -private ZwQueueApcThreadEx(long long ptr long long long) NtQueueApcThreadEx
 @ stdcall -private ZwQueueApcThreadEx2(long long long ptr long long long) NtQueueApcThreadEx2
@@ -1524,6 +1536,7 @@
 @ stdcall -private ZwSetVolumeInformationFile(long ptr ptr long long) NtSetVolumeInformationFile
 @ stdcall -private ZwShutdownSystem(long) NtShutdownSystem
 @ stdcall -private ZwSignalAndWaitForSingleObject(long long long ptr) NtSignalAndWaitForSingleObject
+@ stdcall -private ZwSubscribeWnfStateChange(ptr long long ptr) NtSubscribeWnfStateChange
 # @ stub ZwStartProfile
 # @ stub ZwStopProfile
 @ stdcall -private ZwSuspendProcess(long) NtSuspendProcess
@@ -1543,6 +1556,8 @@
 @ stdcall -private ZwUnlockVirtualMemory(long ptr ptr long) NtUnlockVirtualMemory
 @ stdcall -private ZwUnmapViewOfSection(long ptr) NtUnmapViewOfSection
 @ stdcall -private ZwUnmapViewOfSectionEx(long ptr long) NtUnmapViewOfSectionEx
+@ stdcall -private ZwUnsubscribeWnfStateChange(ptr) NtUnsubscribeWnfStateChange
+@ stdcall -private ZwUpdateWnfStateData(ptr ptr long ptr ptr long long) NtUpdateWnfStateData
 # @ stub ZwVdmControl
 @ stdcall -private ZwWaitForAlertByThreadId(ptr ptr) NtWaitForAlertByThreadId
 @ stdcall -private ZwWaitForDebugEvent(long long ptr ptr) NtWaitForDebugEvent

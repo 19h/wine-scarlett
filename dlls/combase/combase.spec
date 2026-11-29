@@ -337,6 +337,11 @@
 @ stdcall WindowsCompareStringOrdinal(ptr ptr ptr)
 @ stdcall WindowsConcatString(ptr ptr ptr)
 @ stdcall WindowsCreateString(wstr long ptr)
+@ stdcall SysAllocString(wstr) oleaut32.SysAllocString
+@ stdcall SysAllocStringLen(wstr long) oleaut32.SysAllocStringLen
+@ stdcall SysFreeString(ptr) oleaut32.SysFreeString
+@ stdcall SysStringByteLen(ptr) oleaut32.SysStringByteLen
+@ stdcall SysStringLen(ptr) oleaut32.SysStringLen
 @ stdcall WindowsCreateStringReference(wstr long ptr ptr)
 @ stdcall WindowsDeleteString(ptr)
 @ stdcall WindowsDeleteStringBuffer(ptr)

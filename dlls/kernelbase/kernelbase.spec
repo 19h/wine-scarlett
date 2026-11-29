@@ -570,7 +570,7 @@
 @ stdcall GetHandleInformation(long ptr)
 # @ stub GetHivePath
 @ stdcall GetIntegratedDisplaySize(ptr)
-# @ stub GetIsEdpEnabled
+@ stdcall GetIsEdpEnabled()
 @ stdcall GetKernelObjectSecurity(long long ptr long ptr)
 @ stdcall GetLargePageMinimum()
 @ stdcall GetLargestConsoleWindowSize(long)
@@ -899,7 +899,7 @@
 @ stdcall IsDBCSLeadByte(long)
 @ stdcall IsDBCSLeadByteEx(long long)
 @ stdcall IsDebuggerPresent()
-# @ stub IsDeveloperModeEnabled
+@ stdcall IsDeveloperModeEnabled(ptr)
 # @ stub IsDeveloperModePolicyApplied
 @ stdcall IsEnclaveTypeSupported(long)
 # @ stub IsGlobalizationUserSettingsKeyRedirected

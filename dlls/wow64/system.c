@@ -897,3 +897,71 @@ NTSTATUS WINAPI wow64___wine_set_unix_env( UINT *args )
 
     return __wine_set_unix_env( var, val );
 }
+
+/**********************************************************************
+ *           wow64_NtQueryWnfStateData
+ */
+NTSTATUS WINAPI wow64_NtQueryWnfStateData( UINT *args )
+{
+    PCWNF_STATE_NAME state_name = get_ptr( &args );
+    PCWNF_TYPE_ID type_id = get_ptr( &args );
+    const void *scope = get_ptr( &args );
+    PWNF_CHANGE_STAMP change_stamp = get_ptr( &args );
+    void *buffer = get_ptr( &args );
+    ULONG *buffer_size = get_ptr( &args );
+
+    return NtQueryWnfStateData( state_name, type_id, scope, change_stamp, buffer, buffer_size );
+}
+
+/**********************************************************************
+ *           wow64_NtQueryWnfStateNameInformation
+ */
+NTSTATUS WINAPI wow64_NtQueryWnfStateNameInformation( UINT *args )
+{
+    PCWNF_STATE_NAME state_name = get_ptr( &args );
+    WNF_STATE_NAME_INFORMATION info_class = get_ulong( &args );
+    const void *scope = get_ptr( &args );
+    void *buffer = get_ptr( &args );
+    ULONG buffer_size = get_ulong( &args );
+
+    return NtQueryWnfStateNameInformation( state_name, info_class, scope, buffer, buffer_size );
+}
+
+/**********************************************************************
+ *           wow64_NtSubscribeWnfStateChange
+ */
+NTSTATUS WINAPI wow64_NtSubscribeWnfStateChange( UINT *args )
+{
+    PCWNF_STATE_NAME state_name = get_ptr( &args );
+    WNF_CHANGE_STAMP change_stamp = get_ulong( &args );
+    ULONG event_mask = get_ulong( &args );
+    ULONG64 *subscription_id = get_ptr( &args );
+
+    return NtSubscribeWnfStateChange( state_name, change_stamp, event_mask, subscription_id );
+}
+
+/**********************************************************************
+ *           wow64_NtUnsubscribeWnfStateChange
+ */
+NTSTATUS WINAPI wow64_NtUnsubscribeWnfStateChange( UINT *args )
+{
+    PCWNF_STATE_NAME state_name = get_ptr( &args );
+
+    return NtUnsubscribeWnfStateChange( state_name );
+}
+
+/**********************************************************************
+ *           wow64_NtUpdateWnfStateData
+ */
+NTSTATUS WINAPI wow64_NtUpdateWnfStateData( UINT *args )
+{
+    PCWNF_STATE_NAME state_name = get_ptr( &args );
+    const void *buffer = get_ptr( &args );
+    ULONG length = get_ulong( &args );
+    PCWNF_TYPE_ID type_id = get_ptr( &args );
+    const void *scope = get_ptr( &args );
+    WNF_CHANGE_STAMP matching_stamp = get_ulong( &args );
+    ULONG check_stamp = get_ulong( &args );
+
+    return NtUpdateWnfStateData( state_name, buffer, length, type_id, scope, matching_stamp, check_stamp );
+}

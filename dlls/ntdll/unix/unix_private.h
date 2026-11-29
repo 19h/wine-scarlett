@@ -753,5 +753,12 @@ extern NTSTATUS gameos_create_physical_section( HANDLE *handle, ACCESS_MASK acce
 extern NTSTATUS gameos_alloc_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PTR *pfns );
 extern NTSTATUS gameos_free_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PTR *pfns );
 extern ULONG_PTR gameos_query_physical_page_count( HANDLE section );
+extern NTSTATUS gameos_try_open_device( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
+                                        IO_STATUS_BLOCK *io, ULONG disposition, ULONG options );
+extern NTSTATUS gameos_device_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_context,
+                                     IO_STATUS_BLOCK *io, ULONG code, void *in_buffer, ULONG in_size,
+                                     void *out_buffer, ULONG out_size );
+extern NTSTATUS gameos_cancel_io( HANDLE handle, IO_STATUS_BLOCK *io, IO_STATUS_BLOCK *io_status );
+extern void gameos_on_close_handle( HANDLE handle );
 
 #endif /* __NTDLL_UNIX_PRIVATE_H */

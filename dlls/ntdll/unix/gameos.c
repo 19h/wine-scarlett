@@ -28,6 +28,8 @@
 #include <string.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <pthread.h>
 #ifdef HAVE_SYS_SYSINFO_H
 # include <sys/sysinfo.h>
 #endif
@@ -544,4 +546,507 @@ NTSTATUS WINAPI NtDirectGraphicsCall( ULONG code, void *in_buf, ULONG in_len,
         FIXME( "unhandled NtDirectGraphicsCall code %#x\n", code );
         return STATUS_NOT_SUPPORTED;
     }
+}
+
+/***********************************************************************
+ * GameOS synthetic kernel devices (\Device\xvcmgmt, \Device\Scsi0,
+ * \Device\CNG, \Device\KsecDD)
+ */
+
+enum gameos_device_kind
+{
+    GAMEOS_DEV_NONE = 0,
+    GAMEOS_DEV_XVCMGMT,
+    GAMEOS_DEV_SCSI0,
+    GAMEOS_DEV_CNG,
+    GAMEOS_DEV_KSECDD,
+};
+
+#define MAX_GAMEOS_DEVICES 64
+#define MAX_XVC_INPUT_SLOTS 32
+
+struct gameos_device_entry
+{
+    HANDLE                  handle;
+    enum gameos_device_kind kind;
+    UINT64                  cookie;
+    BOOL                    registered;
+    BOOL                    bound;
+    IO_STATUS_BLOCK        *pending_io;
+    void                   *pending_ctx;
+    HANDLE                  input_events[MAX_XVC_INPUT_SLOTS];
+};
+
+static pthread_mutex_t gameos_dev_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct gameos_device_entry gameos_devices[MAX_GAMEOS_DEVICES];
+static UINT64 gameos_next_cookie = 0x100;
+
+static BOOL ustr_equals_ascii_ci( const UNICODE_STRING *ustr, const char *ascii )
+{
+    size_t len, i;
+    if (!ustr || !ustr->Buffer) return FALSE;
+    len = strlen( ascii );
+    if (ustr->Length != len * sizeof(WCHAR)) return FALSE;
+    for (i = 0; i < len; i++)
+    {
+        WCHAR c = ustr->Buffer[i];
+        unsigned char a = (unsigned char)ascii[i];
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
+        if (c != a) return FALSE;
+    }
+    return TRUE;
+}
+
+static enum gameos_device_kind classify_gameos_device( const OBJECT_ATTRIBUTES *attr )
+{
+    const UNICODE_STRING *name;
+    if (!attr || attr->RootDirectory || !attr->ObjectName) return GAMEOS_DEV_NONE;
+    name = attr->ObjectName;
+    if (ustr_equals_ascii_ci( name, "\\Device\\xvcmgmt" ) ||
+        ustr_equals_ascii_ci( name, "\\??\\xvcmgmt" ) ||
+        ustr_equals_ascii_ci( name, "\\GLOBAL??\\xvcmgmt" ))
+        return GAMEOS_DEV_XVCMGMT;
+    if (ustr_equals_ascii_ci( name, "\\Device\\Scsi0" ) ||
+        ustr_equals_ascii_ci( name, "\\??\\Scsi0:" ) ||
+        ustr_equals_ascii_ci( name, "\\GLOBAL??\\Scsi0:" ) ||
+        ustr_equals_ascii_ci( name, "\\Device\\ScsiPort0" ))
+        return GAMEOS_DEV_SCSI0;
+    if (ustr_equals_ascii_ci( name, "\\Device\\CNG" ))
+        return GAMEOS_DEV_CNG;
+    if (ustr_equals_ascii_ci( name, "\\Device\\KsecDD" ))
+        return GAMEOS_DEV_KSECDD;
+    return GAMEOS_DEV_NONE;
+}
+
+static struct gameos_device_entry *find_gameos_device_locked( HANDLE handle )
+{
+    int i;
+    for (i = 0; i < MAX_GAMEOS_DEVICES; i++)
+        if (gameos_devices[i].kind != GAMEOS_DEV_NONE && gameos_devices[i].handle == handle)
+            return &gameos_devices[i];
+    return NULL;
+}
+
+void gameos_on_close_handle( HANDLE handle )
+{
+    struct gameos_device_entry *entry;
+    int i;
+
+    if (!handle) return;
+    pthread_mutex_lock( &gameos_dev_mutex );
+    entry = find_gameos_device_locked( handle );
+    if (entry)
+    {
+        for (i = 0; i < MAX_XVC_INPUT_SLOTS; i++)
+            entry->input_events[i] = 0;
+        memset( entry, 0, sizeof(*entry) );
+    }
+    pthread_mutex_unlock( &gameos_dev_mutex );
+}
+
+NTSTATUS gameos_try_open_device( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
+                                 IO_STATUS_BLOCK *io, ULONG disposition, ULONG options )
+{
+    enum gameos_device_kind kind = classify_gameos_device( attr );
+    int fd, i;
+    NTSTATUS status;
+    HANDLE h = 0;
+
+    if (kind == GAMEOS_DEV_NONE) return STATUS_NOT_SUPPORTED;
+    if (!handle || !io) return STATUS_INVALID_PARAMETER;
+
+    fd = open( "/dev/null", O_RDWR );
+    if (fd < 0) return STATUS_INSUFFICIENT_RESOURCES;
+    status = wine_server_fd_to_handle( fd, access | SYNCHRONIZE, attr->Attributes, &h );
+    close( fd );
+    if (status != STATUS_SUCCESS) return status;
+
+    pthread_mutex_lock( &gameos_dev_mutex );
+    for (i = 0; i < MAX_GAMEOS_DEVICES; i++)
+    {
+        if (gameos_devices[i].kind == GAMEOS_DEV_NONE)
+        {
+            memset( &gameos_devices[i], 0, sizeof(gameos_devices[i]) );
+            gameos_devices[i].handle = h;
+            gameos_devices[i].kind = kind;
+            gameos_devices[i].cookie = ++gameos_next_cookie;
+            break;
+        }
+    }
+    pthread_mutex_unlock( &gameos_dev_mutex );
+
+    if (i == MAX_GAMEOS_DEVICES)
+    {
+        NtClose( h );
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    *handle = h;
+    io->Status = STATUS_SUCCESS;
+    io->Information = FILE_OPENED;
+    TRACE( "opened synthetic GameOS device %s -> handle %p (kind=%d)\n",
+           debugstr_us(attr->ObjectName), h, kind );
+    return STATUS_SUCCESS;
+}
+
+static void put_le32( BYTE *dst, UINT32 val )
+{
+    dst[0] = (BYTE)(val & 0xff);
+    dst[1] = (BYTE)((val >> 8) & 0xff);
+    dst[2] = (BYTE)((val >> 16) & 0xff);
+    dst[3] = (BYTE)((val >> 24) & 0xff);
+}
+
+static void put_le64( BYTE *dst, UINT64 val )
+{
+    put_le32( dst, (UINT32)(val & 0xffffffffu) );
+    put_le32( dst + 4, (UINT32)(val >> 32) );
+}
+
+static void put_utf16_ascii( BYTE *dst, size_t max_bytes, const char *ascii )
+{
+    size_t i = 0;
+    while (ascii[i] && (i + 1) * 2 <= max_bytes)
+    {
+        dst[i * 2] = (BYTE)ascii[i];
+        dst[i * 2 + 1] = 0;
+        i++;
+    }
+}
+
+static NTSTATUS fill_urandom( void *out, ULONG size )
+{
+    int fd = open( "/dev/urandom", O_RDONLY );
+    ULONG done = 0;
+    if (fd < 0) return STATUS_UNSUCCESSFUL;
+    while (done < size)
+    {
+        ssize_t r = read( fd, (BYTE *)out + done, size - done );
+        if (r <= 0) { close( fd ); return STATUS_UNSUCCESSFUL; }
+        done += (ULONG)r;
+    }
+    close( fd );
+    return STATUS_SUCCESS;
+}
+
+static void write_ksecdd_sha256_reply( BYTE reply[224] )
+{
+    static const UINT64 absent = ~0ull;
+    memset( reply, 0, 224 );
+    put_le32( reply + 0x00, 1 );
+    put_le32( reply + 0x04, 0x00020000 );
+    put_le64( reply + 0x08, 0x10 );   /* reference array */
+    put_le64( reply + 0x10, 0x18 );   /* reference */
+    put_le64( reply + 0x18, 2 );      /* BCRYPT_HASH_INTERFACE */
+    put_le64( reply + 0x20, 0x50 );   /* algorithm name */
+    put_le64( reply + 0x28, 0x60 );   /* provider name */
+    put_le64( reply + 0x38, absent ); /* property array */
+    put_le64( reply + 0x40, 0xa0 );   /* user-mode image */
+    put_le64( reply + 0x48, absent ); /* kernel-mode image */
+    put_le64( reply + 0xa0, 0xb0 );   /* user-mode image name */
+    put_le64( reply + 0xa8, 1 );      /* image flags */
+    put_utf16_ascii( reply + 0x50, 0x10, "SHA256" );
+    put_utf16_ascii( reply + 0x60, 0x40, "Microsoft Primitive Provider" );
+    put_utf16_ascii( reply + 0xb0, 224 - 0xb0, "bcryptprimitives.dll" );
+}
+
+NTSTATUS gameos_device_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_context,
+                              IO_STATUS_BLOCK *io, ULONG code, void *in_buffer, ULONG in_size,
+                              void *out_buffer, ULONG out_size )
+{
+    struct gameos_device_entry *entry;
+    enum gameos_device_kind kind;
+    NTSTATUS status = STATUS_SUCCESS;
+    ULONG_PTR info = 0;
+
+    pthread_mutex_lock( &gameos_dev_mutex );
+    entry = find_gameos_device_locked( handle );
+    if (!entry)
+    {
+        pthread_mutex_unlock( &gameos_dev_mutex );
+        return STATUS_NOT_SUPPORTED;
+    }
+    kind = entry->kind;
+
+    switch (kind)
+    {
+    case GAMEOS_DEV_CNG:
+        pthread_mutex_unlock( &gameos_dev_mutex );
+        if (code != 0x00390008 || !out_buffer || out_size == 0)
+            return STATUS_INVALID_DEVICE_REQUEST;
+        status = fill_urandom( out_buffer, out_size );
+        if (status == STATUS_SUCCESS) info = out_size;
+        break;
+
+    case GAMEOS_DEV_KSECDD:
+        pthread_mutex_unlock( &gameos_dev_mutex );
+        if (code != 0x00390400) return STATUS_INVALID_DEVICE_REQUEST;
+        if (in_size == 104 && out_size >= 8)
+        {
+            /* Watch registration */
+            info = 0;
+            status = STATUS_SUCCESS;
+        }
+        else if (in_size == 64 && out_buffer && out_size >= 224)
+        {
+            write_ksecdd_sha256_reply( (BYTE *)out_buffer );
+            info = 224;
+            status = STATUS_SUCCESS;
+        }
+        else
+        {
+            status = STATUS_INVALID_PARAMETER;
+        }
+        break;
+
+    case GAMEOS_DEV_SCSI0:
+        pthread_mutex_unlock( &gameos_dev_mutex );
+        if (code != 0x0004D008 || !in_buffer || !out_buffer || in_size < 28 || out_size < 28)
+            return STATUS_INVALID_DEVICE_REQUEST;
+        {
+            UINT32 hdr_len, ctrl_code;
+            BYTE hdr[28];
+            memcpy( hdr, in_buffer, 28 );
+            memcpy( &hdr_len, hdr, 4 );
+            memcpy( &ctrl_code, hdr + 16, 4 );
+            if (hdr_len != 28 || ctrl_code != 0x7800000C)
+                return STATUS_INVALID_DEVICE_REQUEST;
+            memcpy( hdr + 4, "MSFT_XVD", 8 );
+            memset( hdr + 20, 0, 4 );
+            memcpy( out_buffer, hdr, 28 );
+            info = 28;
+            status = STATUS_SUCCESS;
+        }
+        break;
+
+    case GAMEOS_DEV_XVCMGMT:
+        switch (code)
+        {
+        case 0x00150068: /* QUERY_MEMORY_CAPABILITIES */
+            pthread_mutex_unlock( &gameos_dev_mutex );
+            if (!out_buffer || out_size < sizeof(UINT64)) return STATUS_INVALID_PARAMETER;
+            *(UINT64 *)out_buffer = 0;
+            info = sizeof(UINT64);
+            break;
+
+        case 0x001500B8: /* XMemAllocatePhysicalPages */
+            pthread_mutex_unlock( &gameos_dev_mutex );
+            if (!in_buffer || in_size < 32) return STATUS_INVALID_PARAMETER;
+            {
+                UINT64 *args = in_buffer;
+                status = gameos_alloc_physical_pages( (HANDLE)(ULONG_PTR)args[0],
+                                                      (ULONG_PTR *)(ULONG_PTR)args[1],
+                                                      (ULONG_PTR *)(ULONG_PTR)args[2] );
+            }
+            break;
+
+        case 0x001500BC: /* XMemFreePhysicalPages */
+            pthread_mutex_unlock( &gameos_dev_mutex );
+            if (!in_buffer || in_size < 24) return STATUS_INVALID_PARAMETER;
+            {
+                UINT64 *args = in_buffer;
+                status = gameos_free_physical_pages( (HANDLE)(ULONG_PTR)args[0],
+                                                     (ULONG_PTR *)(ULONG_PTR)args[1],
+                                                     (ULONG_PTR *)(ULONG_PTR)args[2] );
+            }
+            break;
+
+        case 0x001500F0: /* Query allocated physical page count */
+            pthread_mutex_unlock( &gameos_dev_mutex );
+            if (!in_buffer || in_size < 16) return STATUS_INVALID_PARAMETER;
+            {
+                UINT64 *buf = in_buffer;
+                buf[1] = gameos_query_physical_page_count( (HANDLE)(ULONG_PTR)buf[0] );
+            }
+            break;
+
+        case 0x00150098: /* QUEUE_REGISTER */
+            if (in_size != 32 || out_size < 8 || !out_buffer || entry->registered)
+            {
+                pthread_mutex_unlock( &gameos_dev_mutex );
+                return STATUS_INVALID_PARAMETER;
+            }
+            entry->registered = TRUE;
+            entry->bound = FALSE;
+            *(UINT64 *)out_buffer = entry->cookie;
+            info = 8;
+            pthread_mutex_unlock( &gameos_dev_mutex );
+            break;
+
+        case 0x001500A0: /* QUEUE_BIND */
+            if (in_size != 8 || !in_buffer || !entry->registered || entry->bound)
+            {
+                pthread_mutex_unlock( &gameos_dev_mutex );
+                return STATUS_INVALID_PARAMETER;
+            }
+            if (*(const UINT64 *)in_buffer != entry->cookie)
+            {
+                pthread_mutex_unlock( &gameos_dev_mutex );
+                return STATUS_INVALID_HANDLE;
+            }
+            entry->bound = TRUE;
+            pthread_mutex_unlock( &gameos_dev_mutex );
+            break;
+
+        case 0x001500AC: /* QUEUE_RECEIVE */
+            if (in_size != 8 || !in_buffer || !entry->bound || entry->pending_io ||
+                out_size == 0 || out_size > 0x4000)
+            {
+                pthread_mutex_unlock( &gameos_dev_mutex );
+                return STATUS_INVALID_PARAMETER;
+            }
+            if (*(const UINT64 *)in_buffer != entry->cookie)
+            {
+                pthread_mutex_unlock( &gameos_dev_mutex );
+                return STATUS_INVALID_HANDLE;
+            }
+            entry->pending_io = io;
+            entry->pending_ctx = apc_context;
+            pthread_mutex_unlock( &gameos_dev_mutex );
+            if (io)
+            {
+                io->Status = STATUS_PENDING;
+                io->Information = 0;
+            }
+            return STATUS_PENDING;
+
+        case 0x001500B0: /* QUEUE_UNREGISTER */
+        case 0x001500F4: /* QUEUE_DISCONNECT */
+            if (in_size != 8 || !in_buffer || !entry->registered)
+            {
+                pthread_mutex_unlock( &gameos_dev_mutex );
+                return STATUS_INVALID_PARAMETER;
+            }
+            if (*(const UINT64 *)in_buffer != entry->cookie)
+            {
+                pthread_mutex_unlock( &gameos_dev_mutex );
+                return STATUS_INVALID_HANDLE;
+            }
+            if (code == 0x001500F4)
+            {
+                pthread_mutex_unlock( &gameos_dev_mutex );
+                return STATUS_CONNECTION_ABORTED;
+            }
+            entry->registered = FALSE;
+            entry->bound = FALSE;
+            pthread_mutex_unlock( &gameos_dev_mutex );
+            break;
+
+        case 0x0015008C: /* INPUT_EVENT_REGISTER */
+            if (in_size != 8 || out_size < 2 || !in_buffer || !out_buffer)
+            {
+                pthread_mutex_unlock( &gameos_dev_mutex );
+                return STATUS_INVALID_PARAMETER;
+            }
+            {
+                HANDLE ev = (HANDLE)(ULONG_PTR)*(const UINT64 *)in_buffer;
+                int slot = -1, j;
+                for (j = 1; j < MAX_XVC_INPUT_SLOTS; j++)
+                    if (!entry->input_events[j]) { slot = j; break; }
+                if (slot < 0)
+                {
+                    pthread_mutex_unlock( &gameos_dev_mutex );
+                    return STATUS_INSUFFICIENT_RESOURCES;
+                }
+                entry->input_events[slot] = ev;
+                *(UINT16 *)out_buffer = (UINT16)slot;
+                info = 2;
+                pthread_mutex_unlock( &gameos_dev_mutex );
+            }
+            break;
+
+        case 0x00150090: /* INPUT_EVENT_UNREGISTER */
+            if (in_size != 2 || !in_buffer)
+            {
+                pthread_mutex_unlock( &gameos_dev_mutex );
+                return STATUS_INVALID_PARAMETER;
+            }
+            {
+                UINT16 slot = *(const UINT16 *)in_buffer;
+                if (slot < MAX_XVC_INPUT_SLOTS) entry->input_events[slot] = 0;
+                pthread_mutex_unlock( &gameos_dev_mutex );
+            }
+            break;
+
+        case 0x00150084: /* INPUT_EVENT_NEXT */
+            if (in_size != 2 || out_size < 16 || !in_buffer || !out_buffer)
+            {
+                pthread_mutex_unlock( &gameos_dev_mutex );
+                return STATUS_INVALID_PARAMETER;
+            }
+            {
+                UINT16 slot = *(const UINT16 *)in_buffer;
+                BOOL valid = (slot > 0 && slot < MAX_XVC_INPUT_SLOTS && entry->input_events[slot] != 0);
+                pthread_mutex_unlock( &gameos_dev_mutex );
+                status = valid ? STATUS_NO_MORE_ENTRIES : STATUS_INVALID_PARAMETER;
+            }
+            break;
+
+        default:
+            pthread_mutex_unlock( &gameos_dev_mutex );
+            FIXME( "unhandled XvcMgmt IOCTL %#x\n", code );
+            return STATUS_INVALID_DEVICE_REQUEST;
+        }
+        break;
+
+    default:
+        pthread_mutex_unlock( &gameos_dev_mutex );
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    if (io)
+    {
+        io->Status = status;
+        io->Information = info;
+    }
+    if (status == STATUS_SUCCESS && event)
+        NtSetEvent( event, NULL );
+    return status;
+}
+
+NTSTATUS gameos_cancel_io( HANDLE handle, IO_STATUS_BLOCK *io, IO_STATUS_BLOCK *io_status )
+{
+    struct gameos_device_entry *entry;
+    IO_STATUS_BLOCK *pending_io;
+    void *pending_ctx;
+
+    pthread_mutex_lock( &gameos_dev_mutex );
+    entry = find_gameos_device_locked( handle );
+    if (!entry)
+    {
+        pthread_mutex_unlock( &gameos_dev_mutex );
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (!entry->pending_io || (io && entry->pending_io != io))
+    {
+        pthread_mutex_unlock( &gameos_dev_mutex );
+        return STATUS_NOT_FOUND;
+    }
+    pending_io = entry->pending_io;
+    pending_ctx = entry->pending_ctx;
+    entry->pending_io = NULL;
+    entry->pending_ctx = NULL;
+    pthread_mutex_unlock( &gameos_dev_mutex );
+
+    pending_io->Status = STATUS_CANCELLED;
+    pending_io->Information = 0;
+
+    SERVER_START_REQ( add_fd_completion )
+    {
+        req->handle      = wine_server_obj_handle( handle );
+        req->cvalue      = (ULONG_PTR)pending_ctx;
+        req->status      = STATUS_CANCELLED;
+        req->information = 0;
+        req->async       = TRUE;
+        wine_server_call( req );
+    }
+    SERVER_END_REQ;
+
+    if (io_status)
+    {
+        io_status->Status = STATUS_SUCCESS;
+        io_status->Information = 0;
+    }
+    return STATUS_SUCCESS;
 }

@@ -743,4 +743,9 @@ static inline int is_gdt_sel( WORD sel )
 
 #endif  /* defined(__i386__) || defined(__x86_64__) */
 
+extern BOOL is_gameos_mode(void);
+extern ULONG gameos_console_mode(void);
+extern void gameos_init(void);
+extern NTSTATUS gameos_query( void *args );
+
 #endif /* __NTDLL_UNIX_PRIVATE_H */

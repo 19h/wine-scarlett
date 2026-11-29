@@ -1017,6 +1017,7 @@ static const unixlib_entry_t unix_call_funcs[] =
     unixcall_wine_server_handle_to_fd,
     unixcall_wine_spawnvp,
     system_time_precise,
+    gameos_query,
 };
 
 
@@ -1035,6 +1036,7 @@ const unixlib_entry_t unix_call_wow64_funcs[] =
     wow64_wine_server_handle_to_fd,
     wow64_wine_spawnvp,
     system_time_precise,
+    gameos_query,
 };
 
 #endif  /* _WIN64 */
@@ -1860,6 +1862,7 @@ static void start_main_thread(void)
     init_cpu_info();
     init_files();
     init_startup_info();
+    gameos_init();
     dbg_init();
     *(ULONG_PTR *)&peb->CloudFileFlags = get_image_address();
     set_load_order_app_name( main_wargv[0] );

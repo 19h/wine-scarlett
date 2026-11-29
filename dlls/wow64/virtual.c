@@ -264,6 +264,134 @@ NTSTATUS WINAPI wow64_NtCreateSectionEx( UINT *args )
 
 
 /**********************************************************************
+ *           wow64_NtAllocateUserPhysicalPages
+ */
+NTSTATUS WINAPI wow64_NtAllocateUserPhysicalPages( UINT *args )
+{
+    HANDLE process = get_handle( &args );
+    ULONG *count32 = get_ptr( &args );
+    ULONG *pfns32 = get_ptr( &args );
+    ULONG_PTR count = count32 ? *count32 : 0;
+    ULONG_PTR *pfns64;
+    NTSTATUS status;
+    ULONG_PTR i;
+
+    if (!count32 || !pfns32) return STATUS_INVALID_PARAMETER;
+    if (!(pfns64 = Wow64AllocateTemp( count * sizeof(*pfns64) ))) return STATUS_NO_MEMORY;
+    status = NtAllocateUserPhysicalPages( process, &count, pfns64 );
+    *count32 = (ULONG)count;
+    for (i = 0; i < count; i++) pfns32[i] = (ULONG)pfns64[i];
+    return status;
+}
+
+/**********************************************************************
+ *           wow64_NtFreeUserPhysicalPages
+ */
+NTSTATUS WINAPI wow64_NtFreeUserPhysicalPages( UINT *args )
+{
+    HANDLE process = get_handle( &args );
+    ULONG *count32 = get_ptr( &args );
+    ULONG *pfns32 = get_ptr( &args );
+    ULONG_PTR count = count32 ? *count32 : 0;
+    ULONG_PTR *pfns64;
+    NTSTATUS status;
+    ULONG_PTR i;
+
+    if (!count32 || !pfns32) return STATUS_INVALID_PARAMETER;
+    if (!(pfns64 = Wow64AllocateTemp( count * sizeof(*pfns64) ))) return STATUS_NO_MEMORY;
+    for (i = 0; i < count; i++) pfns64[i] = pfns32[i];
+    status = NtFreeUserPhysicalPages( process, &count, pfns64 );
+    *count32 = (ULONG)count;
+    return status;
+}
+
+/**********************************************************************
+ *           wow64_NtMapUserPhysicalPages
+ */
+NTSTATUS WINAPI wow64_NtMapUserPhysicalPages( UINT *args )
+{
+    void *addr = get_ptr( &args );
+    ULONG count = get_ulong( &args );
+    ULONG *pfns32 = get_ptr( &args );
+    ULONG_PTR *pfns64 = NULL;
+    ULONG i;
+
+    if (pfns32)
+    {
+        if (!(pfns64 = Wow64AllocateTemp( count * sizeof(*pfns64) ))) return STATUS_NO_MEMORY;
+        for (i = 0; i < count; i++) pfns64[i] = pfns32[i];
+    }
+    return NtMapUserPhysicalPages( addr, count, pfns64 );
+}
+
+/**********************************************************************
+ *           wow64_NtMapUserPhysicalPagesScatter
+ */
+NTSTATUS WINAPI wow64_NtMapUserPhysicalPagesScatter( UINT *args )
+{
+    ULONG *addrs32 = get_ptr( &args );
+    ULONG count = get_ulong( &args );
+    ULONG *pfns32 = get_ptr( &args );
+    void **addrs64;
+    ULONG_PTR *pfns64 = NULL;
+    ULONG i;
+
+    if (!addrs32) return STATUS_INVALID_PARAMETER;
+    if (!(addrs64 = Wow64AllocateTemp( count * sizeof(*addrs64) ))) return STATUS_NO_MEMORY;
+    for (i = 0; i < count; i++) addrs64[i] = ULongToPtr( addrs32[i] );
+    if (pfns32)
+    {
+        if (!(pfns64 = Wow64AllocateTemp( count * sizeof(*pfns64) ))) return STATUS_NO_MEMORY;
+        for (i = 0; i < count; i++) pfns64[i] = pfns32[i];
+    }
+    return NtMapUserPhysicalPagesScatter( addrs64, count, pfns64 );
+}
+
+/**********************************************************************
+ *           wow64_NtOpenPartition
+ */
+NTSTATUS WINAPI wow64_NtOpenPartition( UINT *args )
+{
+    ULONG *handle_ptr = get_ptr( &args );
+    ACCESS_MASK access = get_ulong( &args );
+    OBJECT_ATTRIBUTES32 *attr32 = get_ptr( &args );
+    struct object_attr64 attr;
+    HANDLE handle = 0;
+    NTSTATUS status;
+
+    *handle_ptr = 0;
+    status = NtOpenPartition( &handle, access, objattr_32to64( &attr, attr32 ));
+    put_handle( handle_ptr, handle );
+    return status;
+}
+
+/**********************************************************************
+ *           wow64_NtManagePartition
+ */
+NTSTATUS WINAPI wow64_NtManagePartition( UINT *args )
+{
+    HANDLE target = get_handle( &args );
+    HANDLE source = get_handle( &args );
+    MEMORY_PARTITION_INFORMATION_CLASS class = get_ulong( &args );
+    void *info = get_ptr( &args );
+    ULONG length = get_ulong( &args );
+    return NtManagePartition( target, source, class, info, length );
+}
+
+/**********************************************************************
+ *           wow64_NtDirectGraphicsCall
+ */
+NTSTATUS WINAPI wow64_NtDirectGraphicsCall( UINT *args )
+{
+    ULONG code = get_ulong( &args );
+    void *in_buf = get_ptr( &args );
+    ULONG in_len = get_ulong( &args );
+    void *out_buf = get_ptr( &args );
+    ULONG out_len = get_ulong( &args );
+    return NtDirectGraphicsCall( code, in_buf, in_len, out_buf, out_len );
+}
+
+/**********************************************************************
  *           wow64_NtFlushInstructionCache
  */
 NTSTATUS WINAPI wow64_NtFlushInstructionCache( UINT *args )

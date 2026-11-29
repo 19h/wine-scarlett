@@ -1,0 +1,4 @@
+MODULE    = pixevt.dll
+
+SOURCES = \
+	pixevt.c

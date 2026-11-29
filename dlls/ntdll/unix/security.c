@@ -669,6 +669,59 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
         SERVER_END_REQ;
         break;
 
+    case TokenSecurityAttributes:
+        if (!is_gameos_mode())
+        {
+            TOKEN_SECURITY_ATTRIBUTES_INFORMATION *attr_info = info;
+            len = sizeof(*attr_info);
+            if (retlen) *retlen = len;
+            if (length < len) return STATUS_BUFFER_TOO_SMALL;
+            memset( attr_info, 0, sizeof(*attr_info) );
+            attr_info->Version = 1;
+            attr_info->AttributeCount = 0;
+        }
+        else
+        {
+            static const WCHAR launch_attr_name[] = {'X','B','O','X',':','/','/','L','I',0};
+            static const char launch_id[16] = "WINE GameOS Prob";
+            SIZE_T name_bytes = sizeof(launch_attr_name) - sizeof(WCHAR);
+            SIZE_T off_attr = (sizeof(TOKEN_SECURITY_ATTRIBUTES_INFORMATION) + 7) & ~7;
+            SIZE_T off_oct  = (off_attr + sizeof(TOKEN_SECURITY_ATTRIBUTE_V1) + 7) & ~7;
+            SIZE_T off_name = (off_oct + sizeof(TOKEN_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE) + 7) & ~7;
+            SIZE_T off_val  = (off_name + sizeof(launch_attr_name) + 7) & ~7;
+            SIZE_T needed   = off_val + sizeof(launch_id);
+            BYTE *base = info;
+            TOKEN_SECURITY_ATTRIBUTES_INFORMATION *attr_info;
+            TOKEN_SECURITY_ATTRIBUTE_V1 *attr;
+            TOKEN_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE *oct;
+
+            if (retlen) *retlen = (ULONG)needed;
+            if (length < needed) return STATUS_BUFFER_TOO_SMALL;
+            memset( base, 0, needed );
+            attr_info = (TOKEN_SECURITY_ATTRIBUTES_INFORMATION *)base;
+            attr = (TOKEN_SECURITY_ATTRIBUTE_V1 *)(base + off_attr);
+            oct = (TOKEN_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE *)(base + off_oct);
+
+            attr_info->Version = 1;
+            attr_info->AttributeCount = 1;
+            attr_info->Attribute.pAttributeV1 = attr;
+
+            memcpy( base + off_name, launch_attr_name, sizeof(launch_attr_name) );
+            memcpy( base + off_val, launch_id, sizeof(launch_id) );
+
+            attr->Name.Buffer = (WCHAR *)(base + off_name);
+            attr->Name.Length = (USHORT)name_bytes;
+            attr->Name.MaximumLength = (USHORT)sizeof(launch_attr_name);
+            attr->ValueType = TOKEN_SECURITY_ATTRIBUTE_TYPE_OCTET_STRING;
+            attr->Flags = 0;
+            attr->ValueCount = 1;
+            attr->Values.pOctetString = oct;
+
+            oct->pValue = base + off_val;
+            oct->ValueLength = sizeof(launch_id);
+        }
+        break;
+
     default:
         ERR( "Unhandled token information class %s\n", debugstr_TokenInformationClass(class) );
         return STATUS_NOT_IMPLEMENTED;

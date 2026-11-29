@@ -159,8 +159,8 @@ static DWORD sanitize_alloc_type( DWORD alloc_type )
                               MEM_RESERVE_PLACEHOLDER | MEM_64K_PAGES | MEM_GRAPHICS | MEM_TITLE);
     if (!(out & (MEM_COMMIT | MEM_RESERVE | MEM_RESET | MEM_RESERVE_PLACEHOLDER)))
         out |= MEM_COMMIT | MEM_RESERVE;
-    if (out & MEM_PHYSICAL)
-        out &= ~MEM_COMMIT;
+    if ((out & MEM_PHYSICAL) && (out & MEM_COMMIT))
+        out &= ~MEM_PHYSICAL;
     return out;
 }
 

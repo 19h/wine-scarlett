@@ -369,6 +369,7 @@ HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_
         void *tiled_base, UINT32 subresource, void *linear_data,
         UINT32 row_pitch, UINT32 slice_pitch, bool detile);
 
+XG_SWIZZLE_MODE xg_layout_to_swizzle(XG_RESOURCE_DIMENSION dim, UINT32 layout, UINT32 misc_flags);
 XG_SWIZZLE_MODE xg_choose_swizzle_mode(XG_RESOURCE_DIMENSION dim, UINT32 format,
         UINT32 width, UINT32 height, UINT32 depth_or_array, UINT32 samples,
         UINT32 misc_flags, bool optimize_memory, bool tiled_resource);

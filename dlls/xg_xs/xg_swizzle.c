@@ -501,6 +501,8 @@ HRESULT xg_compute_plane_layout(XG_RESOURCE_DIMENSION dim, UINT32 width, UINT32 
 
     if (!width || !height || !depth_or_array || !bpe || !block_texels)
         return E_INVALIDARG;
+    if ((bpe & (bpe - 1u)) != 0 || bpe > 16)
+        return E_INVALIDARG;
     if (block_log2 == 0xffffffffu)
         return E_INVALIDARG;
     if (!samples) samples = 1;
@@ -719,8 +721,8 @@ HRESULT xg_compute_plane_layout(XG_RESOURCE_DIMENSION dim, UINT32 width, UINT32 
                     ml->SampleCount = samples;
                     ml->SwizzleMode = swizzle;
                     ml->SliceDepthElements = bd;
-                    ml->Slice2DSizeBytes = one;
-                    ml->SizeBytes = one * bd;
+                    ml->Slice2DSizeBytes = one * samples;
+                    ml->SizeBytes = ml->Slice2DSizeBytes * (three_d ? pd : 1u);
                     ml->IsMipTail = 0;
 
                     slice_size += one;
@@ -747,6 +749,7 @@ HRESULT xg_compute_plane_layout(XG_RESOURCE_DIMENSION dim, UINT32 width, UINT32 
                 UINT32 m_idx = max_in_tail - 1u - (i - first_tail_mip);
                 UINT32 tail_off = (m_idx > 6) ? (16u << m_idx) : (m_idx << 8);
                 UINT32 tx = 0, ty = 0, b;
+                UINT32 pd_tail = thick ? align_up_u32(padded_elem_dim(depth_or_array, i, 1), g_block_256_3d[bpe_log2][2]) : 1u;
 
                 for (b = 0; b < 6; ++b)
                 {
@@ -770,20 +773,31 @@ HRESULT xg_compute_plane_layout(XG_RESOURCE_DIMENSION dim, UINT32 width, UINT32 
                 ml->DepthOrArraySize = three_d ? ((depth_or_array >> i) ? (depth_or_array >> i) : 1u) : depth_or_array;
                 ml->PaddedWidthElements = tp;
                 ml->PaddedHeightElements = tr;
-                ml->PaddedDepthOrArraySize = thick ? align_up_u32(padded_elem_dim(depth_or_array, i, 1), g_block_256_3d[bpe_log2][2]) : 1u;
+                ml->PaddedDepthOrArraySize = three_d ? pd_tail : depth_or_array;
                 ml->PitchPixels = tp * block_texels;
                 ml->PitchBytes = tp * bpe;
-                ml->AlignmentBytes = (UINT32)block_bytes;
+                ml->AlignmentBytes = 256u;
                 ml->SampleCount = samples;
                 ml->SwizzleMode = swizzle;
                 ml->SliceDepthElements = bd;
-                ml->OffsetBytes = 0;
-                ml->Slice2DSizeBytes = block_bytes;
-                ml->SizeBytes = block_bytes;
                 ml->IsMipTail = 1;
-                ml->MipTailOffsetElementsX = (tx * micro_w) & 0x7ffu;
-                ml->MipTailOffsetElementsY = (ty * micro_h) & 0x7ffu;
-                ml->MipTailOffsetElementsZ = 0;
+                if (thick)
+                {
+                    ml->OffsetBytes = 0;
+                    ml->Slice2DSizeBytes = block_bytes / bd;
+                    ml->MipTailOffsetElementsX = (tx * micro_w) & 0x7ffu;
+                    ml->MipTailOffsetElementsY = (ty * micro_h) & 0x7ffu;
+                    ml->MipTailOffsetElementsZ = 0;
+                }
+                else
+                {
+                    ml->OffsetBytes = tail_off;
+                    ml->Slice2DSizeBytes = (UINT64)tp * tr * bpe;
+                    ml->MipTailOffsetElementsX = 0;
+                    ml->MipTailOffsetElementsY = 0;
+                    ml->MipTailOffsetElementsZ = 0;
+                }
+                ml->SizeBytes = ml->Slice2DSizeBytes * (three_d ? pd_tail : 1u);
 
                 if (swiz)
                 {
@@ -828,70 +842,65 @@ HRESULT xg_compute_plane_layout(XG_RESOURCE_DIMENSION dim, UINT32 width, UINT32 
     return S_OK;
 }
 
+XG_SWIZZLE_MODE xg_layout_to_swizzle(XG_RESOURCE_DIMENSION dim, UINT32 layout, UINT32 misc_flags)
+{
+    if (dim == XG_RESOURCE_DIMENSION_BUFFER)
+        return XG_SWIZZLE_MODE_LINEAR;
+
+    if (layout == XG_TEXTURE_LAYOUT_UNKNOWN)
+    {
+        if (dim == XG_RESOURCE_DIMENSION_TEXTURE1D)
+            return XG_SWIZZLE_MODE_LINEAR;
+        if (misc_flags & 0x2u) /* ALLOW_DEPTH_STENCIL */
+            return XG_SWIZZLE_MODE_64KB_Z_X;
+        if (misc_flags & 0x1u) /* ALLOW_RENDER_TARGET */
+            return XG_SWIZZLE_MODE_64KB_R_X;
+        return XG_SWIZZLE_MODE_4KB_S;
+    }
+
+    if (layout == XG_TEXTURE_LAYOUT_ROW_MAJOR)
+        return XG_SWIZZLE_MODE_LINEAR;
+
+    if (layout == XG_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE
+            || layout == XG_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE)
+    {
+        if (dim == XG_RESOURCE_DIMENSION_TEXTURE1D || (misc_flags & 0x2u))
+            return XG_SWIZZLE_MODE_INVALID;
+        return XG_SWIZZLE_MODE_64KB_S;
+    }
+
+    if ((layout & ~0xffu) == 0x100u)
+    {
+        XG_SWIZZLE_MODE sw = (XG_SWIZZLE_MODE)(layout & 0xffu);
+        if (swizzle_block_log2(sw) == 0xffffffffu)
+            return XG_SWIZZLE_MODE_INVALID;
+        return sw;
+    }
+
+    return XG_SWIZZLE_MODE_INVALID;
+}
+
 XG_SWIZZLE_MODE xg_choose_swizzle_mode(XG_RESOURCE_DIMENSION dim, UINT32 format,
         UINT32 width, UINT32 height, UINT32 depth_or_array, UINT32 samples,
         UINT32 misc_flags, bool optimize_memory, bool tiled_resource)
 {
-    struct xg_format_info fi;
-    if (dim == XG_RESOURCE_DIMENSION_BUFFER)
-        return XG_SWIZZLE_MODE_LINEAR;
-
-    if (!xg_get_format_info(format, &fi))
-        return XG_SWIZZLE_MODE_64KB_S_X;
-
-    if ((misc_flags & 0x2u) || fi.is_depth)
-        return XG_SWIZZLE_MODE_64KB_Z_X;
-
-    if (tiled_resource)
-        return XG_SWIZZLE_MODE_64KB_S_X;
-
-    if (samples > 1)
-        return XG_SWIZZLE_MODE_64KB_R_X;
-
-    if ((misc_flags & 0x400000u) && (misc_flags & 0x5u))
-        return XG_SWIZZLE_MODE_64KB_R_X;
-
-    if (dim == XG_RESOURCE_DIMENSION_TEXTURE1D)
-        return XG_SWIZZLE_MODE_LINEAR;
-
-    if (dim == XG_RESOURCE_DIMENSION_TEXTURE3D)
-        return optimize_memory && width <= 32 && height <= 32 ? XG_SWIZZLE_MODE_4KB_S_X : XG_SWIZZLE_MODE_64KB_S_X;
-
-    if (optimize_memory && width <= 64 && height <= 64)
-        return XG_SWIZZLE_MODE_4KB_S_X;
-
-    if (misc_flags & 0x1u) /* render target */
-        return XG_SWIZZLE_MODE_64KB_D_X;
-
-    return XG_SWIZZLE_MODE_64KB_S_X;
+    UINT32 layout = tiled_resource ? XG_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE : XG_TEXTURE_LAYOUT_UNKNOWN;
+    return xg_layout_to_swizzle(dim, layout, misc_flags);
 }
 
-static XG_SWIZZLE_MODE layout_to_swizzle(const XG_RESOURCE_DESC *desc)
+static bool xg_mode_allowed(const XG_RESOURCE_DESC *desc, const struct xg_format_info *fi, XG_SWIZZLE_MODE sw)
 {
-    if (desc->Dimension == XG_RESOURCE_DIMENSION_BUFFER)
-        return XG_SWIZZLE_MODE_LINEAR;
+    bool depth_2d = (desc->MiscFlags & 0x2u) && desc->Dimension == XG_RESOURCE_DIMENSION_TEXTURE2D;
+    bool wide = fi->bpe[0] > 8 || fi->block_w != 1;
+    bool z = (sw == XG_SWIZZLE_MODE_64KB_Z_X);
 
-    if (desc->Layout >= XG_TEXTURE_LAYOUT_SWIZZLE_MODE_LINEAR
-            && desc->Layout <= (XG_TEXTURE_LAYOUT)(0x100u | 0x1fu))
-        return (XG_SWIZZLE_MODE)(desc->Layout & 0x1fu);
-
-    switch (desc->Layout)
-    {
-    case XG_TEXTURE_LAYOUT_ROW_MAJOR:
-        return XG_SWIZZLE_MODE_LINEAR;
-    case XG_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE:
-        return XG_SWIZZLE_MODE_64KB_S;
-    case XG_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE:
-        return xg_choose_swizzle_mode(desc->Dimension, desc->Format,
-                (UINT32)desc->Width, desc->Height, desc->DepthOrArraySize,
-                desc->SampleDesc.Count ? desc->SampleDesc.Count : 1,
-                desc->MiscFlags, false, true);
-    default:
-        return xg_choose_swizzle_mode(desc->Dimension, desc->Format,
-                (UINT32)desc->Width, desc->Height, desc->DepthOrArraySize,
-                desc->SampleDesc.Count ? desc->SampleDesc.Count : 1,
-                desc->MiscFlags, false, false);
-    }
+    if (sw == XG_SWIZZLE_MODE_4KB_R_X)
+        return false;
+    if (depth_2d && !z)
+        return false;
+    if (z && wide)
+        return false;
+    return true;
 }
 
 HRESULT xg_compute_resource_layout(const XG_RESOURCE_DESC *desc, UINT32 pitch_override,
@@ -901,6 +910,7 @@ HRESULT xg_compute_resource_layout(const XG_RESOURCE_DESC *desc, UINT32 pitch_ov
     XG_SWIZZLE_MODE sw;
     UINT32 mips, samples, p;
     UINT64 total_size = 0, max_align = 256;
+    bool depth_usage;
 
     if (!desc || !layout_out)
         return E_INVALIDARG;
@@ -912,48 +922,63 @@ HRESULT xg_compute_resource_layout(const XG_RESOURCE_DESC *desc, UINT32 pitch_ov
 
     if (desc->Dimension == XG_RESOURCE_DIMENSION_BUFFER)
     {
-        UINT64 sz = align_up_u64(desc->Width, 256);
+        UINT64 sz;
+        if (!desc->Width)
+            return E_INVALIDARG;
+        sz = align_up_u64(desc->Width, XG_GPU_PAGE_SIZE_BYTES);
         layout_out->SizeBytes = sz;
-        layout_out->BaseAlignmentBytes = desc->Alignment ? desc->Alignment : 65536;
+        layout_out->BaseAlignmentBytes = XG_GPU_PAGE_SIZE_BYTES;
         layout_out->MipLevels = 1;
         layout_out->Planes = 1;
         layout_out->Plane[0].Usage = XG_PLANE_USAGE_DEFAULT;
         layout_out->Plane[0].SizeBytes = sz;
         layout_out->Plane[0].SliceSizeBytes = sz;
-        layout_out->Plane[0].BaseAlignmentBytes = 256;
+        layout_out->Plane[0].BaseAlignmentBytes = XG_GPU_PAGE_SIZE_BYTES;
         layout_out->Plane[0].BytesPerElement = 1;
         layout_out->Plane[0].StandardMipCount = 1;
         layout_out->Plane[0].MipLayout[0].SizeBytes = sz;
         layout_out->Plane[0].MipLayout[0].Slice2DSizeBytes = sz;
-        layout_out->Plane[0].MipLayout[0].PitchBytes = (UINT32)sz;
+        layout_out->Plane[0].MipLayout[0].PitchBytes = (UINT32)desc->Width;
         layout_out->Plane[0].MipLayout[0].PitchPixels = (UINT32)desc->Width;
+        layout_out->Plane[0].MipLayout[0].PaddedWidthElements = (UINT32)desc->Width;
+        layout_out->Plane[0].MipLayout[0].PaddedHeightElements = 1;
+        layout_out->Plane[0].MipLayout[0].PaddedDepthOrArraySize = 1;
         layout_out->Plane[0].MipLayout[0].WidthPixels = (UINT32)desc->Width;
         layout_out->Plane[0].MipLayout[0].WidthElements = (UINT32)desc->Width;
         layout_out->Plane[0].MipLayout[0].HeightPixels = 1;
         layout_out->Plane[0].MipLayout[0].HeightElements = 1;
         layout_out->Plane[0].MipLayout[0].DepthOrArraySize = 1;
         layout_out->Plane[0].MipLayout[0].SampleCount = 1;
-        layout_out->Plane[0].MipLayout[0].AlignmentBytes = 256;
+        layout_out->Plane[0].MipLayout[0].AlignmentBytes = XG_GPU_PAGE_SIZE_BYTES;
         return S_OK;
     }
 
+    if (desc->Dimension != XG_RESOURCE_DIMENSION_TEXTURE1D
+            && desc->Dimension != XG_RESOURCE_DIMENSION_TEXTURE2D
+            && desc->Dimension != XG_RESOURCE_DIMENSION_TEXTURE3D)
+        return E_INVALIDARG;
+
     if (!xg_get_format_info(desc->Format, &fi))
     {
-        WARN("Unsupported XG_FORMAT %u, falling back to 4 BPE\n", desc->Format);
-        memset(&fi, 0, sizeof(fi));
-        fi.planes = 1;
-        fi.block_w = 1;
-        fi.block_h = 1;
-        fi.bpe[0] = 4;
-        fi.usage[0] = XG_PLANE_USAGE_DEFAULT;
+        WARN("Unsupported XG_FORMAT %u\n", desc->Format);
+        return E_INVALIDARG;
     }
 
-    sw = layout_to_swizzle(desc);
+    sw = xg_layout_to_swizzle(desc->Dimension, desc->Layout, desc->MiscFlags);
+    if (sw == XG_SWIZZLE_MODE_INVALID || !xg_mode_allowed(desc, &fi, sw))
+        return E_INVALIDARG;
+
+    if (desc->Width == 0 || desc->Width > XG_MAX_EXTENT)
+        return E_INVALIDARG;
+
     samples = desc->SampleDesc.Count ? desc->SampleDesc.Count : 1u;
     mips = desc->MipLevels ? desc->MipLevels :
            compute_mip_count(desc->Dimension, (UINT32)desc->Width, desc->Height ? desc->Height : 1u,
                              desc->DepthOrArraySize ? desc->DepthOrArraySize : 1u);
-    if (mips > XG_MAX_MIPS) mips = XG_MAX_MIPS;
+    if (mips > XG_MAX_MIPS)
+        return E_INVALIDARG;
+
+    depth_usage = (desc->MiscFlags & 0x2u) && (fi.planes > 1 || mips == 1);
 
     layout_out->MipLevels = mips;
     layout_out->Planes = fi.planes;
@@ -963,16 +988,24 @@ HRESULT xg_compute_resource_layout(const XG_RESOURCE_DESC *desc, UINT32 pitch_ov
         UINT32 pw = (UINT32)desc->Width;
         UINT32 ph = (desc->Dimension >= XG_RESOURCE_DIMENSION_TEXTURE2D) ? (desc->Height ? desc->Height : 1u) : 1u;
         UINT32 pd = desc->DepthOrArraySize ? desc->DepthOrArraySize : 1u;
+        XG_PLANE_USAGE usage = fi.usage[p];
         HRESULT hr;
 
-        if (fi.is_yuv && p == 1)
+        if (!fi.is_yuv)
+        {
+            if (p == 1 && fi.is_stencil)
+                usage = XG_PLANE_USAGE_STENCIL;
+            else
+                usage = depth_usage ? XG_PLANE_USAGE_DEPTH : XG_PLANE_USAGE_DEFAULT;
+        }
+        else if (p == 1)
         {
             pw = div_ceil_u32(pw, 2);
             ph = div_ceil_u32(ph, 2);
         }
 
         hr = xg_compute_plane_layout(desc->Dimension, pw, ph, pd, mips, samples,
-                fi.bpe[p], fi.block_w, fi.usage[p], sw, p == 0 ? pitch_override : 0,
+                fi.bpe[p], fi.block_w, usage, sw, p == 0 ? pitch_override : 0,
                 is_series_x, &layout_out->Plane[p], swiz_out ? &swiz_out[p] : NULL);
         if (FAILED(hr))
             return hr;
@@ -985,8 +1018,8 @@ HRESULT xg_compute_resource_layout(const XG_RESOURCE_DESC *desc, UINT32 pitch_ov
             max_align = layout_out->Plane[p].BaseAlignmentBytes;
     }
 
-    layout_out->BaseAlignmentBytes = (desc->Alignment > max_align) ? desc->Alignment : max_align;
-    layout_out->SizeBytes = align_up_u64(total_size, max_align);
+    layout_out->BaseAlignmentBytes = max_align;
+    layout_out->SizeBytes = total_size;
     return S_OK;
 }
 
@@ -1025,7 +1058,8 @@ UINT64 xg_texel_offset_bytes(const XG_PLANE_LAYOUT *plane, const struct xg_plane
         UINT32 by = sy / swiz->tile_h;
         UINT32 pitch_blocks = ml->PaddedWidthElements / swiz->tile_w;
         UINT64 block_idx = (UINT64)by * pitch_blocks + bx;
-        UINT64 base = swiz->base_offset + (UINT64)slice * swiz->slice_size + ml->OffsetBytes
+        UINT64 mip_off = ml->IsMipTail ? 0ull : ml->OffsetBytes;
+        UINT64 base = swiz->base_offset + (UINT64)slice * swiz->slice_size + mip_off
                 + (block_idx << swiz->block_log2);
 
         if (swiz->is_xor && swiz->xor_family >= 0)
@@ -1241,7 +1275,8 @@ HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_
             UINT32 cur_z = (swiz->dim == XG_RESOURCE_DIMENSION_TEXTURE3D) ? z : array_slice;
             UINT32 slice_idx = swiz->thick ? (cur_z / swiz->tile_d) : cur_z;
             UINT32 z_in = swiz->thick ? (cur_z % swiz->tile_d) : 0;
-            UINT64 slice_base = swiz->base_offset + (UINT64)slice_idx * swiz->slice_size + ml->OffsetBytes;
+            UINT64 mip_off = ml->IsMipTail ? 0ull : ml->OffsetBytes;
+            UINT64 slice_base = swiz->base_offset + (UINT64)slice_idx * swiz->slice_size + mip_off;
             BYTE *lin_slice = lin + (UINT64)z * slice_pitch;
 
             for (y = 0; y < ml->HeightElements; ++y)

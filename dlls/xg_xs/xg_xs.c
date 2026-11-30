@@ -82,7 +82,7 @@ static UINT64 __cdecl xg_GetMipLevelOffsetBytes(struct xg_computer *c, UINT32 pl
 {
     if (plane >= c->layout.Planes || mip >= c->layout.MipLevels)
         return 0;
-    return c->layout.Plane[plane].BaseOffsetBytes + c->layout.Plane[plane].MipLayout[mip].OffsetBytes;
+    return xg_texel_offset_bytes(&c->layout.Plane[plane], &c->swiz[plane], mip, 0, 0, 0);
 }
 
 static UINT64 __cdecl xg_GetTexelElementOffsetBytes(struct xg_computer *c, UINT32 plane, UINT32 mip,
@@ -138,15 +138,26 @@ static HRESULT __cdecl xg_GetResourceTiling(struct xg_computer *c,
 {
     const XG_PLANE_LAYOUT *pl = &c->layout.Plane[0];
     const struct xg_plane_swizzle *sw = &c->swiz[0];
-    UINT32 total_tiles = (UINT32)((c->layout.SizeBytes + XG_GPU_PAGE_SIZE_MASK) >> XG_GPU_PAGE_SIZE_SHIFT);
     UINT32 mips = c->layout.MipLevels;
-    UINT32 array_slices = (c->layout.Dimension == XG_RESOURCE_DIMENSION_TEXTURE3D) ? 1u : c->desc.DepthOrArraySize;
-    UINT32 total_subres = mips * (array_slices ? array_slices : 1u);
     UINT32 std_mips = pl->StandardMipCount;
     UINT32 packed_mips = pl->MipTailMipCount;
+    bool has_tail = std_mips < mips;
+    UINT64 tail_tiles;
+
+    if (pl->BaseAlignmentBytes != XG_GPU_PAGE_SIZE_BYTES)
+        return E_FAIL;
+    if (sw->thick)
+        return E_NOTIMPL;
+
+    if (std_mips == 0)
+        tail_tiles = pl->SliceSizeBytes / XG_GPU_PAGE_SIZE_BYTES;
+    else if (has_tail)
+        tail_tiles = pl->MipLayout[std_mips - 1].OffsetBytes / XG_GPU_PAGE_SIZE_BYTES;
+    else
+        tail_tiles = 0;
 
     if (num_tiles_total)
-        *num_tiles_total = total_tiles;
+        *num_tiles_total = (UINT32)(pl->SizeBytes / XG_GPU_PAGE_SIZE_BYTES);
 
     if (tile_shape)
     {
@@ -159,44 +170,41 @@ static HRESULT __cdecl xg_GetResourceTiling(struct xg_computer *c,
     {
         packed_mip->NumStandardMips = (UINT8)std_mips;
         packed_mip->NumPackedMips = (UINT8)packed_mips;
-        packed_mip->NumTilesForPackedMips = packed_mips ? 1u : 0u;
+        packed_mip->NumTilesForPackedMips = (UINT32)tail_tiles;
         packed_mip->StartTileIndexInOverallResource = 0;
     }
 
     if (num_subres_tilings)
     {
-        UINT32 req = *num_subres_tilings;
-        UINT32 avail = (first_subres < total_subres) ? (total_subres - first_subres) : 0;
-        UINT32 count = (req < avail) ? req : avail;
+        UINT32 slices = has_tail ? (sw->slices < 2u ? sw->slices : 2u) : sw->slices;
+        UINT32 total = std_mips * slices;
+        UINT32 avail = (first_subres < total) ? (total - first_subres) : 0u;
+        UINT32 count = (*num_subres_tilings < avail) ? *num_subres_tilings : avail;
         UINT32 i;
 
-        *num_subres_tilings = count;
         if (subres_tilings)
         {
             for (i = 0; i < count; ++i)
             {
                 UINT32 sub = first_subres + i;
-                UINT32 m = sub % mips;
-                UINT32 s = sub / mips;
+                UINT32 s = sub / std_mips;
+                UINT32 m = sub % std_mips;
                 const XG_MIPLEVEL_LAYOUT *ml = &pl->MipLayout[m];
-                if (ml->IsMipTail)
+                if (has_tail && s > 0)
                 {
-                    subres_tilings[i].WidthInTiles = 0;
-                    subres_tilings[i].HeightInTiles = 0;
-                    subres_tilings[i].DepthInTiles = 0;
-                    subres_tilings[i].StartTileIndexInOverallResource = XG_PACKED_TILE;
+                    memset(&subres_tilings[i], 0, sizeof(subres_tilings[i]));
                 }
                 else
                 {
                     UINT64 byte_off = (UINT64)s * pl->SliceSizeBytes + ml->OffsetBytes;
                     subres_tilings[i].WidthInTiles = sw->tile_w ? (ml->PaddedWidthElements / sw->tile_w) : 1u;
                     subres_tilings[i].HeightInTiles = (UINT16)(sw->tile_h ? (ml->PaddedHeightElements / sw->tile_h) : 1u);
-                    subres_tilings[i].DepthInTiles = (UINT16)((c->layout.Dimension == XG_RESOURCE_DIMENSION_TEXTURE3D && sw->tile_d)
-                            ? (ml->PaddedDepthOrArraySize / sw->tile_d) : 1u);
-                    subres_tilings[i].StartTileIndexInOverallResource = (UINT32)(byte_off >> XG_GPU_PAGE_SIZE_SHIFT);
+                    subres_tilings[i].DepthInTiles = 1u;
+                    subres_tilings[i].StartTileIndexInOverallResource = (UINT32)(byte_off / XG_GPU_PAGE_SIZE_BYTES);
                 }
             }
         }
+        *num_subres_tilings = count;
     }
 
     return S_OK;
@@ -226,10 +234,11 @@ static HRESULT __cdecl xg_GetSwizzlePatternInfo(struct xg_computer *c, UINT32 pl
 {
     if (!info || plane >= c->layout.Planes)
         return E_INVALIDARG;
-    info->EquationIndex = (UINT32)c->swiz[plane].swizzle;
+    info->EquationIndex = (c->swiz[plane].swizzle == XG_SWIZZLE_MODE_LINEAR)
+            ? 0xffffffffu : (UINT32)c->swiz[plane].swizzle;
     info->BlockWidth = c->swiz[plane].tile_w;
     info->BlockHeight = c->swiz[plane].tile_h;
-    info->BlockSlices = c->swiz[plane].tile_d;
+    info->BlockSlices = c->swiz[plane].thick ? c->swiz[plane].tile_d : 1u;
     return S_OK;
 }
 
@@ -450,6 +459,7 @@ HRESULT CDECL XGComputeTexture3DLayout(const XG_TEXTURE3D_DESC *desc, XG_RESOURC
 
 HRESULT CDECL XGSuggestSwizzleMode(const XG_RESOURCE_DESC *desc, UINT32 flags, XG_TEXTURE_LAYOUT *out_layout)
 {
+    UINT32 layout;
     XG_SWIZZLE_MODE sw;
     TRACE("(%p, flags=%#x, %p)\n", desc, flags, out_layout);
     if (!desc || !out_layout)
@@ -465,11 +475,20 @@ HRESULT CDECL XGSuggestSwizzleMode(const XG_RESOURCE_DESC *desc, UINT32 flags, X
         return S_OK;
     }
 
-    sw = xg_choose_swizzle_mode(desc->Dimension, desc->Format, (UINT32)desc->Width,
-            desc->Height ? desc->Height : 1u, desc->DepthOrArraySize ? desc->DepthOrArraySize : 1u,
-            desc->SampleDesc.Count ? desc->SampleDesc.Count : 1u, desc->MiscFlags,
-            (flags & 2u) != 0, desc->Layout == XG_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE);
-    *out_layout = (XG_TEXTURE_LAYOUT)(0x100u | ((UINT32)sw & 0x1fu));
+    if (desc->Dimension != XG_RESOURCE_DIMENSION_TEXTURE1D
+            && desc->Dimension != XG_RESOURCE_DIMENSION_TEXTURE2D
+            && desc->Dimension != XG_RESOURCE_DIMENSION_TEXTURE3D)
+        return E_INVALIDARG;
+
+    layout = (desc->Layout == XG_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE
+              || desc->Layout == XG_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE)
+             ? (UINT32)desc->Layout : XG_TEXTURE_LAYOUT_UNKNOWN;
+
+    sw = xg_layout_to_swizzle(desc->Dimension, layout, desc->MiscFlags);
+    if (sw == XG_SWIZZLE_MODE_INVALID)
+        return E_NOTIMPL;
+
+    *out_layout = (XG_TEXTURE_LAYOUT)(0x100u | ((UINT32)sw & 0xffu));
     return S_OK;
 }
 
@@ -477,10 +496,13 @@ XG_SWIZZLE_MODE CDECL XGComputeOptimalSwizzleMode(XG_RESOURCE_DIMENSION dim, UIN
         UINT32 width, UINT32 height, UINT32 depth_or_array, UINT32 samples,
         UINT32 bind_flags, UINT32 misc_flags)
 {
-    UINT32 xg12_flags = (bind_flags & 0x20u ? 0x1u : 0u) | (bind_flags & 0x40u ? 0x2u : 0u)
-                      | (bind_flags & 0x80u ? 0x4u : 0u) | (misc_flags & 0x400000u);
-    return xg_choose_swizzle_mode(dim, format, width, height, depth_or_array,
-            samples ? samples : 1u, xg12_flags, false, (misc_flags & 0x8000000u) != 0);
+    UINT32 xg12_flags = (bind_flags & 0x20u ? 0x1u : 0u) | (bind_flags & 0x40u ? 0x2u : 0u);
+    UINT32 layout = (misc_flags & 0x8000000u) ? XG_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE : XG_TEXTURE_LAYOUT_UNKNOWN;
+    if (dim != XG_RESOURCE_DIMENSION_TEXTURE1D
+            && dim != XG_RESOURCE_DIMENSION_TEXTURE2D
+            && dim != XG_RESOURCE_DIMENSION_TEXTURE3D)
+        return XG_SWIZZLE_MODE_INVALID;
+    return xg_layout_to_swizzle(dim, layout, xg12_flags);
 }
 
 void CDECL XGComputeOptimalDepthStencilSwizzleMode(UINT32 format, UINT32 width, UINT32 height,
@@ -488,7 +510,7 @@ void CDECL XGComputeOptimalDepthStencilSwizzleMode(UINT32 format, UINT32 width, 
         XG_SWIZZLE_MODE *out_mode)
 {
     if (out_mode)
-        *out_mode = XG_SWIZZLE_MODE_64KB_Z_X;
+        *out_mode = tiled ? XG_SWIZZLE_MODE_INVALID : XG_SWIZZLE_MODE_64KB_Z_X;
 }
 
 HRESULT CDECL XGValidateDepthStencilSwizzleMode(UINT32 format, UINT32 samples, XG_SWIZZLE_MODE swizzle)

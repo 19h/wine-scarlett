@@ -154,11 +154,16 @@ extern xgri_iface g_iface_gameui;
 extern xgri_iface g_iface_analytics;
 extern xgri_iface g_iface_sysid;
 extern xgri_iface g_iface_users;
+extern xgri_iface g_iface_users_gamertag;
+extern xgri_iface g_iface_user_devices;
 extern xgri_iface g_iface_speech;
 extern xgri_iface g_iface_package;
 extern xgri_iface g_iface_networking;
 extern xgri_iface g_iface_store;
 extern xgri_iface g_iface_appcapture;
+extern xgri_iface g_iface_storage;
 extern xgri_iface g_iface_activation;
+extern xgri_iface g_iface_invites;
+extern xgri_iface g_iface_protocol;
 
 #endif /* __WINE_XGAMERUNTIME_PRIVATE_H */

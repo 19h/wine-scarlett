@@ -573,8 +573,8 @@ static HRESULT WINAPI xs_cq_PresentX(struct xs_cmd_queue *q, UINT plane_count,
     LeaveCriticalSection(&q->sc_lock);
 
     if (q->present_count <= 5 || (q->present_count % 120) == 0)
-        TRACE("PresentX frame=%I64u (%ux%u fmt=%u) -> IDXGISwapChain3::Present hr=%#x\n",
-                q->present_count, w, h, sc_fmt, (unsigned)hr);
+        TRACE("PresentX frame=%I64u src=%p (%ux%u fmt=%u state=%#x) -> IDXGISwapChain3::Present hr=%#x\n",
+                q->present_count, src, w, h, sc_fmt, src->current_state, (unsigned)hr);
     return S_OK;
 }
 

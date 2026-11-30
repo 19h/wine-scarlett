@@ -50,6 +50,15 @@ WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 #ifndef SpvDecorationNonUniform
 #define SpvDecorationNonUniform 5300u
 #endif
+#ifndef SpvCapabilityUniformBufferArrayDynamicIndexing
+#define SpvCapabilityUniformBufferArrayDynamicIndexing 28u
+#endif
+#ifndef SpvCapabilitySampledImageArrayDynamicIndexing
+#define SpvCapabilitySampledImageArrayDynamicIndexing 29u
+#endif
+#ifndef SpvCapabilityStorageImageArrayDynamicIndexing
+#define SpvCapabilityStorageImageArrayDynamicIndexing 31u
+#endif
 #ifndef SpvCapabilityRuntimeDescriptorArray
 #define SpvCapabilityRuntimeDescriptorArray 5302u
 #endif
@@ -62,20 +71,20 @@ WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 #ifndef SpvCapabilityStorageTexelBufferArrayDynamicIndexing
 #define SpvCapabilityStorageTexelBufferArrayDynamicIndexing 5305u
 #endif
+#ifndef SpvCapabilityUniformBufferArrayNonUniformIndexing
+#define SpvCapabilityUniformBufferArrayNonUniformIndexing 5306u
+#endif
 #ifndef SpvCapabilitySampledImageArrayNonUniformIndexing
 #define SpvCapabilitySampledImageArrayNonUniformIndexing 5307u
 #endif
 #ifndef SpvCapabilityStorageImageArrayNonUniformIndexing
-#define SpvCapabilityStorageImageArrayNonUniformIndexing 5308u
+#define SpvCapabilityStorageImageArrayNonUniformIndexing 5309u
 #endif
 #ifndef SpvCapabilityUniformTexelBufferArrayNonUniformIndexing
-#define SpvCapabilityUniformTexelBufferArrayNonUniformIndexing 5310u
+#define SpvCapabilityUniformTexelBufferArrayNonUniformIndexing 5311u
 #endif
 #ifndef SpvCapabilityStorageTexelBufferArrayNonUniformIndexing
-#define SpvCapabilityStorageTexelBufferArrayNonUniformIndexing 5311u
-#endif
-#ifndef SpvCapabilityUniformBufferArrayNonUniformIndexing
-#define SpvCapabilityUniformBufferArrayNonUniformIndexing 5306u
+#define SpvCapabilityStorageTexelBufferArrayNonUniformIndexing 5312u
 #endif
 
 /* ============================================================================
@@ -169,6 +178,7 @@ struct sgpr_prov
     enum prov_kind kind;
     UINT32         set;
     UINT32         binding;
+    UINT32         root_slot;
     UINT32         pc_table_idx;
     UINT32         static_offset_descs;
     UINT32         dyn_idx_var; /* OpVariable Function uint holding dynamic heap index, or 0 */
@@ -228,11 +238,13 @@ struct spv_ctx
     UINT32 t_cbv_struct, t_ptr_unif_cbv, t_ptr_unif_u32;
 
     /* Runtime descriptor arrays (mutable heap + sampler heap, created lazily) */
+    UINT32 var_heap_cbv;
     UINT32 var_heap_buf_srv;
     UINT32 var_heap_buf_uav;
     UINT32 var_heap_tex2d_srv;
     UINT32 var_heap_tex2d_uav;
     UINT32 var_heap_sampler;
+    UINT32 var_static_samplers[16];
     bool   used_descriptor_indexing;
     bool   used_subgroup_ops;
     bool   used_image_buffer;
@@ -714,13 +726,14 @@ static void ensure_cbv_type(struct spv_ctx *c)
 {
     UINT32 t_arr, c_4096;
     if (c->t_cbv_struct) return;
+    /* Vulkan std140 UBO layout: v4uint[4096] with ArrayStride 16 (64 KiB max D3D12 CBV) */
     c_4096 = const_u32(c, 4096);
     t_arr = alloc_id(c);
     spv_op(&c->sec_types, SpvOpTypeArray, 4);
     spv_put(&c->sec_types, t_arr);
-    spv_put(&c->sec_types, c->t_u32);
+    spv_put(&c->sec_types, c->t_v4u32);
     spv_put(&c->sec_types, c_4096);
-    add_decor1(c, t_arr, SpvDecorationArrayStride, 4);
+    add_decor1(c, t_arr, SpvDecorationArrayStride, 16);
 
     c->t_cbv_struct = alloc_id(c);
     spv_op(&c->sec_types, SpvOpTypeStruct, 3);
@@ -740,6 +753,116 @@ static void ensure_cbv_type(struct spv_ctx *c)
     spv_put(&c->sec_types, c->t_ptr_unif_u32);
     spv_put(&c->sec_types, SpvStorageClassUniform);
     spv_put(&c->sec_types, c->t_u32);
+}
+
+static UINT32 ensure_heap_cbv_array(struct spv_ctx *c)
+{
+    UINT32 t_rta, t_ptr;
+    if (c->var_heap_cbv) return c->var_heap_cbv;
+    ensure_cbv_type(c);
+    c->used_descriptor_indexing = true;
+
+    t_rta = alloc_id(c);
+    spv_op(&c->sec_types, SpvOpTypeRuntimeArray, 3);
+    spv_put(&c->sec_types, t_rta);
+    spv_put(&c->sec_types, c->t_cbv_struct);
+
+    t_ptr = alloc_id(c);
+    spv_op(&c->sec_types, SpvOpTypePointer, 4);
+    spv_put(&c->sec_types, t_ptr);
+    spv_put(&c->sec_types, SpvStorageClassUniform);
+    spv_put(&c->sec_types, t_rta);
+
+    c->var_heap_cbv = alloc_id(c);
+    spv_op(&c->sec_types, SpvOpVariable, 4);
+    spv_put(&c->sec_types, t_ptr);
+    spv_put(&c->sec_types, c->var_heap_cbv);
+    spv_put(&c->sec_types, SpvStorageClassUniform);
+    add_decor1(c, c->var_heap_cbv, SpvDecorationDescriptorSet, c->mutable_heap_set);
+    add_decor1(c, c->var_heap_cbv, SpvDecorationBinding, 0);
+    return c->var_heap_cbv;
+}
+
+static UINT32 ensure_static_sampler(struct spv_ctx *c, UINT32 binding)
+{
+    UINT32 var_id;
+    if (binding >= 16) binding = 0;
+    if (c->var_static_samplers[binding]) return c->var_static_samplers[binding];
+    ensure_img_2d_types(c);
+
+    var_id = alloc_id(c);
+    spv_op(&c->sec_types, SpvOpVariable, 4);
+    spv_put(&c->sec_types, c->t_ptr_uc_sampler);
+    spv_put(&c->sec_types, var_id);
+    spv_put(&c->sec_types, SpvStorageClassUniformConstant);
+    add_decor1(c, var_id, SpvDecorationDescriptorSet, c->static_samp_set);
+    add_decor1(c, var_id, SpvDecorationBinding, binding);
+    c->var_static_samplers[binding] = var_id;
+    return var_id;
+}
+
+static enum prov_kind resolve_table_desc_kind(const struct spv_ctx *c, UINT32 root_slot, UINT32 desc_off_descs,
+        bool is_smem_4dw)
+{
+    UINT32 i;
+    /* 1. Check FSSM used_res metadata first (exact compiler resource type) */
+    if (c->prog)
+    {
+        UINT32 off_dw = desc_off_descs * 8u;
+        for (i = 0; i < c->prog->used_res_count; ++i)
+        {
+            const struct xs_fssm_used_res *u = &c->prog->used_res[i];
+            if (u->root_slot == root_slot && u->table_offset_dwords == off_dw)
+            {
+                if (u->res_type == XS_RES_CBV) return PROV_HEAP_CBV;
+                if (u->res_type == XS_RES_UAV) return PROV_HEAP_UAV;
+                if (u->res_type == XS_RES_SAMPLER) return PROV_HEAP_SAMPLER;
+                return PROV_HEAP_SRV;
+            }
+        }
+    }
+    /* 2. Check D3D12 Root Signature descriptor table range definitions */
+    if (c->rs && root_slot < c->rs->num_params)
+    {
+        const struct xs_root_param *rp = &c->rs->params[root_slot];
+        if (rp->type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
+        {
+            for (i = 0; i < rp->num_ranges; ++i)
+            {
+                UINT32 rstart = rp->ranges[i].offset_in_descs;
+                UINT32 rcnt = rp->ranges[i].num_descs;
+                if (desc_off_descs >= rstart && (rcnt == UINT_MAX || desc_off_descs < rstart + rcnt))
+                {
+                    switch (rp->ranges[i].range_type)
+                    {
+                    case D3D12_DESCRIPTOR_RANGE_TYPE_CBV:     return PROV_HEAP_CBV;
+                    case D3D12_DESCRIPTOR_RANGE_TYPE_UAV:     return PROV_HEAP_UAV;
+                    case D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER: return PROV_HEAP_SAMPLER;
+                    default:                                  return PROV_HEAP_SRV;
+                    }
+                }
+            }
+            /* Fallback: if single-range or first-range table */
+            if (rp->num_ranges == 1)
+            {
+                switch (rp->ranges[0].range_type)
+                {
+                case D3D12_DESCRIPTOR_RANGE_TYPE_CBV:     return PROV_HEAP_CBV;
+                case D3D12_DESCRIPTOR_RANGE_TYPE_UAV:     return PROV_HEAP_UAV;
+                case D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER: return PROV_HEAP_SAMPLER;
+                default:                                  return PROV_HEAP_SRV;
+                }
+            }
+        }
+    }
+    /* 3. Fallback: if any used_res in this root_slot is CBV and we loaded a 4-dword V# */
+    if (c->prog && is_smem_4dw)
+    {
+        for (i = 0; i < c->prog->used_res_count; ++i)
+            if (c->prog->used_res[i].root_slot == root_slot && c->prog->used_res[i].res_type == XS_RES_CBV)
+                return PROV_HEAP_CBV;
+    }
+    return PROV_HEAP_SRV;
 }
 
 static UINT32 ensure_push_constants(struct spv_ctx *c, UINT32 min_dwords)
@@ -868,13 +991,16 @@ static UINT32 emit_buffer_read_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_o
     if (p && p->kind == PROV_ROOT_CBV)
     {
         UINT32 cbv = get_root_var(c, p->binding, 2);
+        UINT32 vec_idx = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, byte_off_id, const_u32(c, 4));
+        UINT32 comp_idx = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, texel_idx, const_u32(c, 3));
         UINT32 ptr = alloc_id(c);
-        spv_op(&c->sec_body, SpvOpAccessChain, 6);
+        spv_op(&c->sec_body, SpvOpAccessChain, 7);
         spv_put(&c->sec_body, c->t_ptr_unif_u32);
         spv_put(&c->sec_body, ptr);
         spv_put(&c->sec_body, cbv);
         spv_put(&c->sec_body, const_u32(c, 0));
-        spv_put(&c->sec_body, texel_idx);
+        spv_put(&c->sec_body, vec_idx);
+        spv_put(&c->sec_body, comp_idx);
         return emit_load(c, c->t_u32, ptr);
     }
     if (p && p->kind == PROV_ROOT_UAV)
@@ -884,15 +1010,33 @@ static UINT32 emit_buffer_read_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_o
         UINT32 v4  = emit_binop(c, SpvOpImageRead, c->t_v4u32, img, idx_i32);
         return emit_extract(c, c->t_u32, v4, 0);
     }
-    if (p && (p->kind == PROV_HEAP_SRV || p->kind == PROV_HEAP_UAV || p->kind == PROV_DESC_TABLE))
+    if (p && (p->kind == PROV_HEAP_CBV || p->kind == PROV_HEAP_SRV || p->kind == PROV_HEAP_UAV || p->kind == PROV_DESC_TABLE))
     {
+        enum prov_kind eff_kind = p->kind;
         UINT32 heap_idx = p->dyn_idx_var ? emit_load(c, c->t_u32, p->dyn_idx_var) : const_u32(c, p->static_offset_descs);
         if (p->kind == PROV_DESC_TABLE)
         {
             UINT32 base = load_pc_u32(c, c->desc_table_pc_word_off + p->pc_table_idx);
             heap_idx = emit_binop(c, SpvOpIAdd, c->t_u32, base, const_u32(c, p->static_offset_descs));
+            eff_kind = resolve_table_desc_kind(c, p->root_slot, p->static_offset_descs, true);
         }
-        if (p->kind == PROV_HEAP_UAV)
+        if (eff_kind == PROV_HEAP_CBV)
+        {
+            UINT32 arr = ensure_heap_cbv_array(c);
+            UINT32 vec_idx = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, byte_off_id, const_u32(c, 4));
+            UINT32 comp_idx = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, texel_idx, const_u32(c, 3));
+            UINT32 ptr = alloc_id(c);
+            spv_op(&c->sec_body, SpvOpAccessChain, 8);
+            spv_put(&c->sec_body, c->t_ptr_unif_u32);
+            spv_put(&c->sec_body, ptr);
+            spv_put(&c->sec_body, arr);
+            spv_put(&c->sec_body, heap_idx);
+            spv_put(&c->sec_body, const_u32(c, 0));
+            spv_put(&c->sec_body, vec_idx);
+            spv_put(&c->sec_body, comp_idx);
+            return emit_load(c, c->t_u32, ptr);
+        }
+        if (eff_kind == PROV_HEAP_UAV)
         {
             UINT32 arr, ptr, img, v4;
             ensure_img_buf_uav_type(c);
@@ -1430,6 +1574,11 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
         case 0x15u: /* s_flbit_i32_b32 */
             wr_s_u32(c, in->dst, emit_glsl1(c, GLSLstd450FindUMsb, c->t_u32, rd_op_u32(c, in->src0, in->literal)));
             break;
+        case 0x1cu: case 0x1du: /* s_wqm_b64 / s_wqm_b32 (Whole Quad Mode) */
+            if (in->dst != GFX10_OP_EXEC_LO)
+                wr_s_u32(c, in->dst, rd_op_u32(c, in->src0, in->literal));
+            emit_store(c, c->scc_var, c->c_true);
+            break;
         case 0x34u: /* s_abs_i32 */
             a = emit_bitcast(c, c->t_i32, rd_op_u32(c, in->src0, in->literal));
             wr_s_u32(c, in->dst, emit_bitcast(c, c->t_u32, emit_glsl1(c, GLSLstd450SAbs, c->t_i32, a)));
@@ -1871,26 +2020,43 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             if (in->soffset != GFX10_OP_NULL && in->soffset < MAX_SGPRS)
                 off_id = emit_binop(c, SpvOpIAdd, c->t_u32, off_id, rd_s_u32(c, in->soffset));
 
-            if (bp && (bp->kind == PROV_DESC_TABLE || bp->kind == PROV_RES_HEAP_BASE || bp->kind == PROV_SMP_HEAP_BASE)
+            if (in->op <= 0x04u && bp
+                    && (bp->kind == PROV_DESC_TABLE || bp->kind == PROV_RES_HEAP_BASE || bp->kind == PROV_SMP_HEAP_BASE)
                     && (nwords == 4 || nwords == 8))
             {
-                /* Descriptor load from table/heap -> propagate heap descriptor provenance to dst SGPR! */
-                UINT32 stride_shift = (bp->kind == PROV_SMP_HEAP_BASE) ? 4u : 5u; /* 16B sampler / 32B view */
-                UINT32 rel_idx = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, off_id, const_u32(c, stride_shift));
-                UINT32 idx_var;
-                UINT32 heap_idx = rel_idx;
+                /* Descriptor load from table/heap -> propagate exact CBV/SRV/UAV/SAMPLER provenance! */
+                enum prov_kind dst_kind = PROV_HEAP_SRV;
+                bool is_smp = (bp->kind == PROV_SMP_HEAP_BASE);
+                UINT32 stride_shift, rel_idx, idx_var, heap_idx;
                 if (bp->kind == PROV_DESC_TABLE)
                 {
+                    /* Check if this table is a sampler table first (16B descriptors vs 32B views) */
+                    enum prov_kind probe = resolve_table_desc_kind(c, bp->root_slot, bp->static_offset_descs, nwords == 4);
+                    if (probe == PROV_HEAP_SAMPLER) is_smp = true;
+                }
+                stride_shift = is_smp ? 4u : 5u; /* 16B sampler / 32B view */
+                rel_idx = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, off_id, const_u32(c, stride_shift));
+                heap_idx = rel_idx;
+                if (bp->kind == PROV_DESC_TABLE)
+                {
+                    UINT32 static_desc_off = bp->static_offset_descs + ((UINT32)in->offset >> stride_shift);
                     UINT32 tbase = load_pc_u32(c, c->desc_table_pc_word_off + bp->pc_table_idx);
                     heap_idx = emit_binop(c, SpvOpIAdd, c->t_u32, tbase,
                             emit_binop(c, SpvOpIAdd, c->t_u32, const_u32(c, bp->static_offset_descs), rel_idx));
+                    dst_kind = resolve_table_desc_kind(c, bp->root_slot, static_desc_off, nwords == 4);
+                }
+                else if (is_smp)
+                {
+                    dst_kind = PROV_HEAP_SAMPLER;
                 }
                 idx_var = alloc_fn_var(c, c->t_ptr_fn_u32, const_u32(c, 0));
                 emit_store(c, idx_var, heap_idx);
                 if (in->dst < MAX_SGPRS)
                 {
-                    c->prov[in->dst].kind = (bp->kind == PROV_SMP_HEAP_BASE) ? PROV_HEAP_SAMPLER : PROV_HEAP_SRV;
+                    c->prov[in->dst].kind = dst_kind;
+                    c->prov[in->dst].root_slot = bp->root_slot;
                     c->prov[in->dst].dyn_idx_var = idx_var;
+                    c->prov[in->dst].stride_bytes = (dst_kind == PROV_HEAP_CBV || dst_kind == PROV_ROOT_CBV) ? 16u : 0u;
                 }
             }
             else
@@ -1914,16 +2080,22 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             byte_off = emit_binop(c, SpvOpIAdd, c->t_u32, byte_off, rd_op_u32(c, in->soffset, 0));
         if (in->idxen && in->offen)
         {
+            UINT32 def_stride = (in->sbase < MAX_SGPRS
+                    && (c->prov[in->sbase].kind == PROV_HEAP_CBV || c->prov[in->sbase].kind == PROV_ROOT_CBV))
+                    ? 16u : 4u;
             UINT32 stride = (in->sbase < MAX_SGPRS && c->prov[in->sbase].stride_bytes)
-                    ? c->prov[in->sbase].stride_bytes : 4u;
+                    ? c->prov[in->sbase].stride_bytes : def_stride;
             UINT32 idx_b = emit_binop(c, SpvOpIMul, c->t_u32, rd_v_u32(c, in->vaddr), const_u32(c, stride));
             byte_off = emit_binop(c, SpvOpIAdd, c->t_u32, byte_off,
                     emit_binop(c, SpvOpIAdd, c->t_u32, idx_b, rd_v_u32(c, in->vaddr + 1)));
         }
         else if (in->idxen)
         {
+            UINT32 def_stride = (in->sbase < MAX_SGPRS
+                    && (c->prov[in->sbase].kind == PROV_HEAP_CBV || c->prov[in->sbase].kind == PROV_ROOT_CBV))
+                    ? 16u : 4u;
             UINT32 stride = (in->sbase < MAX_SGPRS && c->prov[in->sbase].stride_bytes)
-                    ? c->prov[in->sbase].stride_bytes : 4u;
+                    ? c->prov[in->sbase].stride_bytes : def_stride;
             byte_off = emit_binop(c, SpvOpIAdd, c->t_u32, byte_off,
                     emit_binop(c, SpvOpIMul, c->t_u32, rd_v_u32(c, in->vaddr), const_u32(c, stride)));
         }
@@ -2028,9 +2200,7 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
         if (in->op >= 0x20u && in->op <= 0x3fu) /* image_sample* */
         {
             UINT32 tarr = ensure_heap_array(c, &c->var_heap_tex2d_srv, c->t_img_2d_srv, c->mutable_heap_set);
-            UINT32 sarr = ensure_heap_array(c, &c->var_heap_sampler, c->t_sampler, c->sampler_heap_set);
-            UINT32 smp_idx = (sp && sp->dyn_idx_var) ? emit_load(c, c->t_u32, sp->dyn_idx_var) : const_u32(c, sp ? sp->static_offset_descs : 0);
-            UINT32 tptr = alloc_id(c), sptr = alloc_id(c), img, smp, simg, uv, res_v4;
+            UINT32 tptr = alloc_id(c), img, smp, simg, uv, res_v4;
             UINT32 k, dst_v = in->vdata;
 
             spv_op(&c->sec_body, SpvOpAccessChain, 5);
@@ -2038,10 +2208,23 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             spv_put(&c->sec_body, tarr); spv_put(&c->sec_body, heap_idx);
             img = emit_load(c, c->t_img_2d_srv, tptr);
 
-            spv_op(&c->sec_body, SpvOpAccessChain, 5);
-            spv_put(&c->sec_body, c->t_ptr_uc_sampler); spv_put(&c->sec_body, sptr);
-            spv_put(&c->sec_body, sarr); spv_put(&c->sec_body, smp_idx);
-            smp = emit_load(c, c->t_sampler, sptr);
+            if ((sp && sp->kind == PROV_STATIC_SAMPLER)
+                    || ((!sp || sp->kind == PROV_NONE) && c->rs && c->rs->num_static_samplers > 0))
+            {
+                UINT32 ss_var = ensure_static_sampler(c, (sp && sp->kind == PROV_STATIC_SAMPLER) ? sp->binding : 0u);
+                smp = emit_load(c, c->t_sampler, ss_var);
+            }
+            else
+            {
+                UINT32 sarr = ensure_heap_array(c, &c->var_heap_sampler, c->t_sampler, c->sampler_heap_set);
+                UINT32 smp_idx = (sp && sp->dyn_idx_var) ? emit_load(c, c->t_u32, sp->dyn_idx_var)
+                                                         : const_u32(c, sp ? sp->static_offset_descs : 0);
+                UINT32 sptr = alloc_id(c);
+                spv_op(&c->sec_body, SpvOpAccessChain, 5);
+                spv_put(&c->sec_body, c->t_ptr_uc_sampler); spv_put(&c->sec_body, sptr);
+                spv_put(&c->sec_body, sarr); spv_put(&c->sec_body, smp_idx);
+                smp = emit_load(c, c->t_sampler, sptr);
+            }
 
             simg = emit_binop(c, SpvOpSampledImage, c->t_sampled_img_2d, img, smp);
             {
@@ -2413,9 +2596,12 @@ static void seed_stage_and_abi(struct spv_ctx *c)
         }
         else if (rl->root_type == XS_ROOT_TABLE)
         {
+            /* Each rl[] entry for XS_ROOT_TABLE describes one range inside root_slot;
+             * the shader's SMEM offset is ALREADY relative to the table base SGPR! */
             c->prov[sgpr].kind = PROV_DESC_TABLE;
+            c->prov[sgpr].root_slot = slot;
             c->prov[sgpr].pc_table_idx = rp ? rp->table_idx : 0u;
-            c->prov[sgpr].static_offset_descs = rl->table_offset_dwords / 8u;
+            c->prov[sgpr].static_offset_descs = 0u;
         }
         else if (rl->root_type == XS_ROOT_RESOURCE_HEAP)
         {
@@ -2455,10 +2641,11 @@ static void seed_stage_and_abi(struct spv_ctx *c)
         for (i = 0; i < p->vs_output_count; ++i)
         {
             UINT32 par = p->vs_outputs[i].param;
+            UINT32 loc = p->vs_outputs[i].row;
             if (par < XS_MAX_SIG_ELEMS && !c->var_vs_out[par])
             {
                 UINT32 ovar = add_global_var(c, c->t_ptr_out_v4f32, SpvStorageClassOutput);
-                add_decor1(c, ovar, SpvDecorationLocation, par);
+                add_decor1(c, ovar, SpvDecorationLocation, loc);
                 c->var_vs_out[par] = ovar;
             }
         }
@@ -2468,10 +2655,11 @@ static void seed_stage_and_abi(struct spv_ctx *c)
         for (i = 0; i < p->ps_input_count; ++i)
         {
             UINT32 attr = p->ps_inputs[i].attr;
+            UINT32 loc = p->ps_inputs[i].sig_row;
             if (attr < XS_MAX_SIG_ELEMS && !c->var_ps_in[attr])
             {
                 UINT32 ivar = add_global_var(c, c->t_ptr_in_v4f32, SpvStorageClassInput);
-                add_decor1(c, ivar, SpvDecorationLocation, attr);
+                add_decor1(c, ivar, SpvDecorationLocation, loc);
                 if (p->ps_inputs[i].flags & 1u) add_decor(c, ivar, SpvDecorationFlat);
                 else if (p->ps_inputs[i].flags & 2u) add_decor(c, ivar, SpvDecorationNoPerspective);
                 c->var_ps_in[attr] = ivar;
@@ -2812,10 +3000,14 @@ bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_r
     }
     if (c->used_descriptor_indexing)
     {
+        add_cap(c, SpvCapabilityUniformBufferArrayDynamicIndexing);
+        add_cap(c, SpvCapabilitySampledImageArrayDynamicIndexing);
+        add_cap(c, SpvCapabilityStorageImageArrayDynamicIndexing);
         add_cap(c, SpvCapabilityRuntimeDescriptorArray);
         add_cap(c, SpvCapabilityShaderNonUniform);
         add_cap(c, SpvCapabilityUniformTexelBufferArrayDynamicIndexing);
         add_cap(c, SpvCapabilityStorageTexelBufferArrayDynamicIndexing);
+        add_cap(c, SpvCapabilityUniformBufferArrayNonUniformIndexing);
         add_cap(c, SpvCapabilitySampledImageArrayNonUniformIndexing);
         add_cap(c, SpvCapabilityStorageImageArrayNonUniformIndexing);
         add_cap(c, SpvCapabilityUniformTexelBufferArrayNonUniformIndexing);
@@ -2832,13 +3024,17 @@ bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_r
         /* SPIR-V 1.4 requires all statically referenced global variables in OpEntryPoint */
         add_iface(c, c->var_pc);
         add_iface(c, c->lds_var);
+        add_iface(c, c->var_heap_cbv);
         add_iface(c, c->var_heap_buf_srv);
         add_iface(c, c->var_heap_buf_uav);
         add_iface(c, c->var_heap_tex2d_srv);
         add_iface(c, c->var_heap_tex2d_uav);
         add_iface(c, c->var_heap_sampler);
         for (i = 0; i < 16; ++i)
+        {
             if (c->root_vars[i].used) add_iface(c, c->root_vars[i].var_id);
+            if (c->var_static_samplers[i]) add_iface(c, c->var_static_samplers[i]);
+        }
     }
 
     /* Emit ExtInstImport, MemoryModel, EntryPoint, ExecutionModes */

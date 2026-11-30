@@ -56,7 +56,7 @@ void xs_sanitize_resource_desc(const D3D12_RESOURCE_DESC *src, D3D12_RESOURCE_DE
     UINT32 raw_layout = (UINT32)src->Layout;
     *dst = *src;
     dst->Format = xs_sanitize_format(src->Format);
-    dst->Flags = (D3D12_RESOURCE_FLAGS)((UINT32)src->Flags & ~XS_RESOURCE_XBOX_FLAG_MASK);
+    dst->Flags = (D3D12_RESOURCE_FLAGS)((UINT32)src->Flags & 0x000000ffu);
 
     if (xg_layout_out) *xg_layout_out = raw_layout;
 
@@ -89,6 +89,16 @@ static UINT64 estimate_resource_bytes(struct xs_device *dev, const D3D12_RESOURC
     D3D12_RESOURCE_ALLOCATION_INFO info;
     if (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
         return (desc->Width + 255ull) & ~255ull;
+    {
+        void *comp = NULL;
+        if (SUCCEEDED(XGCreateTextureComputer(desc, &comp)) && comp)
+        {
+            void *const *vt = *(void *const *const *)comp;
+            UINT64 sz = ((UINT64 (__cdecl *)(void *))vt[3])(comp); /* GetResourceSizeBytes */
+            ((ULONG (__cdecl *)(void *))vt[1])(comp);              /* Release */
+            if (sz) return sz;
+        }
+    }
     xs_sanitize_resource_desc(desc, &clean, NULL, NULL);
     if (dev && dev->host_dev)
     {
@@ -171,15 +181,206 @@ struct xs_resource *xs_va_lookup(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRES
     return found;
 }
 
+/* Return number of contiguous committed CPU-readable bytes starting at ptr (up to max_bytes). */
+static UINT64 readable_bytes_at(const void *ptr, UINT64 max_bytes)
+{
+    const BYTE *cur = (const BYTE *)ptr;
+    UINT64 total = 0;
+    MEMORY_BASIC_INFORMATION mbi;
+
+    if (!ptr || !max_bytes) return 0;
+    while (total < max_bytes)
+    {
+        SIZE_T q = VirtualQuery(cur, &mbi, sizeof(mbi));
+        DWORD p;
+        UINT64 avail;
+        if (!q || mbi.State != MEM_COMMIT || !mbi.RegionSize)
+            break;
+        p = mbi.Protect;
+        if ((p & (PAGE_GUARD | PAGE_NOACCESS)) ||
+            !(p & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                   PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
+            break;
+        if ((const BYTE *)mbi.BaseAddress + mbi.RegionSize <= cur)
+            break;
+        avail = (UINT64)(((const BYTE *)mbi.BaseAddress + mbi.RegionSize) - cur);
+        if (avail >= max_bytes - total)
+            return max_bytes;
+        total += avail;
+        cur += avail;
+    }
+    return total;
+}
+
+/* Verify every page of [ptr, ptr + size) is currently committed & CPU-readable
+ * (Scarlett TileHeap frequently unmaps physical tiles via XMemMapPhysicalPagesScatter
+ * while placed ID3D12Resource wrappers remain alive). */
+static bool is_memory_readable(const void *ptr, UINT64 size)
+{
+    return size && readable_bytes_at(ptr, size) >= size;
+}
+
+static bool ensure_transient_ring_locked(struct xs_device *dev)
+{
+    D3D12_HEAP_PROPERTIES hp;
+    D3D12_RESOURCE_DESC rd;
+    void *mapped = NULL;
+    HRESULT hr;
+
+    if (dev->transient_buf) return true;
+    if (!dev->host_dev) return false;
+
+    memset(&hp, 0, sizeof(hp));
+    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    hp.CreationNodeMask = 1;
+    hp.VisibleNodeMask = 1;
+
+    memset(&rd, 0, sizeof(rd));
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Alignment = 0;
+    rd.Width = 64ull * 1024 * 1024;
+    rd.Height = 1;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1;
+    rd.Format = DXGI_FORMAT_UNKNOWN;
+    rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+    hr = ID3D12Device2_CreateCommittedResource(dev->host_dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+            D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&dev->transient_buf);
+    if (FAILED(hr) || !dev->transient_buf)
+    {
+        WARN("Failed to create 64MB transient UMA staging buffer hr=%#x\n", (unsigned)hr);
+        return false;
+    }
+
+    if (FAILED(ID3D12Resource_Map(dev->transient_buf, 0, NULL, &mapped)) || !mapped)
+    {
+        ID3D12Resource_Release(dev->transient_buf);
+        dev->transient_buf = NULL;
+        return false;
+    }
+
+    dev->transient_ptr = (BYTE *)mapped;
+    dev->transient_gpu_va = ID3D12Resource_GetGPUVirtualAddress(dev->transient_buf);
+    dev->transient_size = rd.Width;
+    dev->transient_head = 4096;
+    memset(dev->transient_ptr, 0, 4096); /* offset 0..4095 reserved as valid zeroed scratch page */
+    TRACE("Allocated 64MB Scarlett UMA transient staging ring host_va=%#I64x\n", dev->transient_gpu_va);
+    return true;
+}
+
+D3D12_GPU_VIRTUAL_ADDRESS xs_stage_cpu_bytes(struct xs_device *dev, const void *src, UINT64 byte_size)
+{
+    UINT64 alloc_sz, dst_off;
+    D3D12_GPU_VIRTUAL_ADDRESS out_va;
+    if (!dev || !src || !byte_size) return 0;
+
+    EnterCriticalSection(&dev->lock);
+    if (!ensure_transient_ring_locked(dev))
+    {
+        LeaveCriticalSection(&dev->lock);
+        return 0;
+    }
+    alloc_sz = (byte_size + 255ull) & ~255ull;
+    if (alloc_sz > dev->transient_size - 4096) alloc_sz = dev->transient_size - 4096;
+    if (dev->transient_head + alloc_sz > dev->transient_size)
+        dev->transient_head = 4096;
+    dst_off = dev->transient_head;
+    dev->transient_head += alloc_sz;
+    if (byte_size > alloc_sz) byte_size = alloc_sz;
+    memcpy(dev->transient_ptr + dst_off, src, (SIZE_T)byte_size);
+    out_va = dev->transient_gpu_va + dst_off;
+    LeaveCriticalSection(&dev->lock);
+    return out_va;
+}
+
+D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size)
+{
+    UINT64 off = 0, copy_sz, avail, alloc_sz, dst_off;
+    struct xs_resource *res;
+    if (!xbox_va || !dev) return 0;
+
+    if (dev->m_NullConstantBufferAddress && xbox_va == dev->m_NullConstantBufferAddress)
+        return xbox_va;
+
+    res = xs_va_lookup(dev, xbox_va, &off);
+    if (res && res->host_va)
+    {
+        /* If this is a CreatePlacedResourceX buffer backed by a DEFAULT heap (e.g. UAV-capable global
+         * ring buffer with mapped_upload_ptr == NULL), CPU writes live in res->cpu_ptr and are NOT
+         * in res->host_res! Stage the live CPU slice through our 64MB upload ring for VB/IB/CBV/SRV reads. */
+        if (res->is_placed_x && res->cpu_ptr && !res->mapped_upload_ptr
+                && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+        {
+            /* Fall through to transient staging ring below */
+        }
+        else
+        {
+            if (res->is_placed_x && res->mapped_upload_ptr && res->cpu_ptr
+                    && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && off < res->desc.Width)
+            {
+                UINT64 rem = res->desc.Width - off;
+                UINT64 sync_sz = byte_size ? byte_size : 65536;
+                if (sync_sz > rem) sync_sz = rem;
+                if (sync_sz > 8ull * 1024 * 1024) sync_sz = 8ull * 1024 * 1024;
+                avail = readable_bytes_at((const BYTE *)res->cpu_ptr + off, sync_sz);
+                if (avail)
+                    memcpy((BYTE *)res->mapped_upload_ptr + off, (const BYTE *)res->cpu_ptr + off, (SIZE_T)avail);
+            }
+            return res->host_va + off;
+        }
+    }
+
+    /* Raw Scarlett UMA XMem virtual address (or DEFAULT-heap UAV placed buffer read):
+     * stage live CPU bytes into the host Vulkan upload ring so vkd3d receives a valid GPU VA. */
+    copy_sz = byte_size ? byte_size : 65536;
+    if (copy_sz > 8ull * 1024 * 1024) copy_sz = 8ull * 1024 * 1024;
+    avail = readable_bytes_at((const void *)(ULONG_PTR)xbox_va, copy_sz);
+
+    EnterCriticalSection(&dev->lock);
+    if (!ensure_transient_ring_locked(dev))
+    {
+        LeaveCriticalSection(&dev->lock);
+        return dev->m_NullConstantBufferAddress ? dev->m_NullConstantBufferAddress : 0;
+    }
+    if (!avail)
+    {
+        D3D12_GPU_VIRTUAL_ADDRESS zero_va = dev->transient_gpu_va;
+        LeaveCriticalSection(&dev->lock);
+        return zero_va;
+    }
+    alloc_sz = (copy_sz + 255ull) & ~255ull;
+    if (alloc_sz > dev->transient_size - 4096) alloc_sz = dev->transient_size - 4096;
+    if (dev->transient_head + alloc_sz > dev->transient_size)
+        dev->transient_head = 4096;
+    dst_off = dev->transient_head;
+    dev->transient_head += alloc_sz;
+    if (avail > alloc_sz) avail = alloc_sz;
+    memcpy(dev->transient_ptr + dst_off, (const void *)(ULONG_PTR)xbox_va, (SIZE_T)avail);
+    if (avail < copy_sz && copy_sz <= alloc_sz)
+        memset(dev->transient_ptr + dst_off + avail, 0, (SIZE_T)(copy_sz - avail));
+    {
+        D3D12_GPU_VIRTUAL_ADDRESS out_va = dev->transient_gpu_va + dst_off;
+        LeaveCriticalSection(&dev->lock);
+        return out_va;
+    }
+}
+
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va)
+{
+    return xs_va_to_host_sized(dev, xbox_va, 0);
+}
+
+D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_uav(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va)
 {
     UINT64 off = 0;
     struct xs_resource *res;
-    if (!xbox_va) return 0;
+    if (!xbox_va || !dev) return 0;
     res = xs_va_lookup(dev, xbox_va, &off);
     if (res && res->host_va)
         return res->host_va + off;
-    return xbox_va;
+    return xs_va_to_host_sized(dev, xbox_va, 65536);
 }
 
 /* Quick FNV-1a sample checksum over placed CPU memory to detect CPU writes cheaply */
@@ -214,13 +415,18 @@ bool xs_device_flush_dirty_placed_resources(struct xs_device *dev, ID3D12Graphic
     for (i = 0; i < dev->va_count; ++i)
     {
         struct xs_resource *res = dev->va_nodes[i].res;
-        UINT64 csum;
+        UINT64 csum, check_bytes;
         if (!res || !res->is_placed_x || !res->cpu_ptr || !res->host_res)
             continue;
         if (res->desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
             continue;
 
-        csum = quick_mem_checksum(res->cpu_ptr, res->size_bytes);
+        check_bytes = (res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+                ? res->desc.Width : res->size_bytes;
+        if (!check_bytes || !is_memory_readable(res->cpu_ptr, check_bytes))
+            continue;
+
+        csum = quick_mem_checksum(res->cpu_ptr, check_bytes);
         if (!res->cpu_dirty && csum == res->last_upload_checksum)
             continue;
 
@@ -353,6 +559,15 @@ static ULONG WINAPI xs_res_Release(struct xs_resource *r)
         }
         if (r->host_res)
             ID3D12Resource_Release(r->host_res);
+        if (r->xmem_committed_ptr)
+        {
+            HMODULE xmem = GetModuleHandleW(L"xmem.dll");
+            if (xmem)
+            {
+                void (WINAPI *pXMemFree)(void *, ULONGLONG) = (void *)GetProcAddress(xmem, "XMemFree");
+                if (pXMemFree) pXMemFree(r->xmem_committed_ptr, 0x00808000ull);
+            }
+        }
         if (r->owns_cpu_mem && r->cpu_ptr)
             VirtualFree(r->cpu_ptr, 0, MEM_RELEASE);
         xs_priv_destroy(&r->priv);
@@ -590,6 +805,29 @@ HRESULT xs_resource_create_committed(struct xs_device *dev, const D3D12_HEAP_PRO
         r->xbox_va = r->host_va;
         xs_va_register(dev, r);
     }
+    /* Honor title __XMemAllocationHooks__ for Scarlett displayable committed resources (e.g. swapchain pools) */
+    if ((heap_flags & D3D12_HEAP_FLAG_ALLOW_DISPLAY) && r->size_bytes)
+    {
+        HMODULE xmem = GetModuleHandleW(L"xmem.dll");
+        if (xmem)
+        {
+            void *(WINAPI *pXMemAlloc)(SIZE_T, ULONGLONG) = (void *)GetProcAddress(xmem, "XMemAlloc");
+            if (pXMemAlloc)
+            {
+                /* BYTE2 = 0x80 (eXALLOCAllocatorId_D3D), bits [15:14] = 2 (0x8000 = graphics physical) */
+                r->xmem_committed_ptr = pXMemAlloc((SIZE_T)r->size_bytes, 0x00808000ull);
+                TRACE("Display committed resource (%ux%u fmt=%u) XMemAlloc(%#llx) -> %p\n",
+                        (UINT32)desc->Width, desc->Height, desc->Format,
+                        (unsigned long long)r->size_bytes, r->xmem_committed_ptr);
+                if (r->xmem_committed_ptr && !r->xbox_va)
+                {
+                    r->xbox_va = (D3D12_GPU_VIRTUAL_ADDRESS)(uintptr_t)r->xmem_committed_ptr;
+                    xs_va_register(dev, r);
+                }
+            }
+        }
+    }
+
     r->current_state = init_state;
 
     if (out) *out = r;

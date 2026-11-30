@@ -802,9 +802,8 @@ static HRESULT vkd3d_create_image(struct d3d12_device *device,
     image_info.flags = 0;
     if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
     {
-        /* Format compatibility rules are more relaxed for UAVs. */
-        if (format->type != VKD3D_FORMAT_TYPE_UINT)
-            image_info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        /* Format compatibility rules are more relaxed for UAVs (including R32_UINT <-> R9G9B9E5_SHAREDEXP). */
+        image_info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     }
     else if (!(desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && format->type == VKD3D_FORMAT_TYPE_TYPELESS)
     {
@@ -3029,9 +3028,17 @@ static bool init_default_texture_view_desc(struct vkd3d_texture_view_desc *desc,
     }
     else if (!(desc->format = vkd3d_format_from_d3d12_resource_desc(device, &resource->desc, view_format)))
     {
-        FIXME("Failed to find format (resource format %#x, view format %#x).\n",
-                resource->desc.Format, view_format);
-        return false;
+        const struct vkd3d_format *vf = view_format ? vkd3d_get_format(device, view_format, false) : NULL;
+        if (vf && resource->format && vf->byte_count == resource->format->byte_count)
+        {
+            desc->format = vf;
+        }
+        else
+        {
+            FIXME("Failed to find format (resource format %#x, view format %#x).\n",
+                    resource->desc.Format, view_format);
+            return false;
+        }
     }
 
     desc->miplevel_idx = 0;
@@ -4342,7 +4349,8 @@ static HRESULT d3d12_descriptor_heap_create_descriptor_set(struct d3d12_descript
         struct d3d12_device *device, unsigned int set)
 {
     struct d3d12_descriptor_heap_vk_set *descriptor_set = &descriptor_heap->vk_descriptor_sets[set];
-    uint32_t variable_binding_size = descriptor_heap->desc.NumDescriptors;
+    uint32_t variable_binding_size = min(descriptor_heap->desc.NumDescriptors,
+            device->vk_descriptor_heap_layouts[set].count);
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     VkDescriptorSetVariableDescriptorCountAllocateInfoEXT set_size;
     VkDescriptorSetAllocateInfo set_desc;

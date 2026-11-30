@@ -45,17 +45,41 @@ static void record_user_data_u64(struct xs_root_sig *rs, UINT32 *ud, bool *dirty
     record_user_data_const(rs, ud, dirty, param_idx, 0, 2, pair);
 }
 
-static void write_cpu_va_u32(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va, UINT32 val)
+static void cl_sync_gpu_buf_write(struct xs_cmd_list *cl, struct xs_resource *res, UINT64 off,
+        const void *data, UINT64 size_bytes)
 {
+    if (!cl || !cl->host_cl || !res || !res->host_res || res->mapped_upload_ptr
+            || res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+            || !size_bytes || off + size_bytes > res->desc.Width)
+        return;
+    if (res->uav_buf_shadow && off + size_bytes <= res->desc.Width)
+        memcpy(res->uav_buf_shadow + off, data, (SIZE_T)size_bytes);
+    if (size_bytes <= 16ull * 1024 * 1024)
+    {
+        D3D12_GPU_VIRTUAL_ADDRESS tva = xs_stage_cpu_bytes(cl->dev, data, size_bytes);
+        if (cl->dev->transient_buf && tva >= cl->dev->transient_gpu_va
+                && tva + size_bytes <= cl->dev->transient_gpu_va + cl->dev->transient_size)
+        {
+            ID3D12GraphicsCommandList6_CopyBufferRegion(cl->host_cl,
+                    res->host_res, off, cl->dev->transient_buf, tva - cl->dev->transient_gpu_va, size_bytes);
+        }
+    }
+}
+
+static void write_cpu_va_u32(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADDRESS va, UINT32 val)
+{
+    struct xs_device *dev = cl ? cl->dev : NULL;
     UINT64 off = 0;
     struct xs_resource *res;
-    if (!va) return;
+    if (!va || !dev) return;
     res = xs_va_lookup(dev, va, &off);
     if (res && res->cpu_ptr && off + 4 <= res->size_bytes)
     {
         *(UINT32 *)((BYTE *)res->cpu_ptr + off) = val;
         if (res->mapped_upload_ptr && off + 4 <= res->desc.Width)
             *(UINT32 *)((BYTE *)res->mapped_upload_ptr + off) = val;
+        else
+            cl_sync_gpu_buf_write(cl, res, off, &val, 4);
         res->cpu_dirty = true;
     }
     else if (va >= 0x10000ull && va < 0x0000800000000000ull)
@@ -71,17 +95,20 @@ static void write_cpu_va_u32(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va
     }
 }
 
-static void write_cpu_va_u64(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va, UINT64 val)
+static void write_cpu_va_u64(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADDRESS va, UINT64 val)
 {
+    struct xs_device *dev = cl ? cl->dev : NULL;
     UINT64 off = 0;
     struct xs_resource *res;
-    if (!va) return;
+    if (!va || !dev) return;
     res = xs_va_lookup(dev, va, &off);
     if (res && res->cpu_ptr && off + 8 <= res->size_bytes)
     {
         *(UINT64 *)((BYTE *)res->cpu_ptr + off) = val;
         if (res->mapped_upload_ptr && off + 8 <= res->desc.Width)
             *(UINT64 *)((BYTE *)res->mapped_upload_ptr + off) = val;
+        else
+            cl_sync_gpu_buf_write(cl, res, off, &val, 8);
         res->cpu_dirty = true;
     }
     else if (va >= 0x10000ull && va < 0x0000800000000000ull)
@@ -99,13 +126,17 @@ static void write_cpu_va_u64(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va
 static bool ensure_host_pso_bound(struct xs_cmd_list *cl)
 {
     ID3D12PipelineState *hp;
+    bool want_rect;
     if (!cl->host_cl || !cl->cur_pso) return false;
-    hp = xs_pso_materialize(cl->cur_pso);
+    want_rect = (cl->cur_topology == 17u && !cl->cur_pso->is_compute
+            && !cl->cur_pso->is_mesh && !cl->cur_pso->has_rect_gs && !cl->cur_pso->gs.data);
+    hp = want_rect ? xs_pso_materialize_rect(cl->cur_pso) : xs_pso_materialize(cl->cur_pso);
     if (!hp) return false;
-    if (!cl->pso_bound_on_host)
+    if (!cl->pso_bound_on_host || cl->rect_pso_bound_on_host != want_rect)
     {
         ID3D12GraphicsCommandList6_SetPipelineState(cl->host_cl, hp);
         cl->pso_bound_on_host = true;
+        cl->rect_pso_bound_on_host = want_rect;
     }
     return true;
 }
@@ -185,6 +216,9 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
     cl->gfx_ud_dirty = false;
     cl->cmp_ud_dirty = false;
     cl->pso_bound_on_host = false;
+    cl->rect_pso_bound_on_host = false;
+    cl->cur_topology = 0;
+    cl->dbg_op_count = 0;
     memset(cl->gfx_user_data, 0, sizeof(cl->gfx_user_data));
     memset(cl->cmp_user_data, 0, sizeof(cl->cmp_user_data));
 
@@ -192,6 +226,7 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
     {
         host_pso = init_pso->host_pso;
         cl->pso_bound_on_host = true;
+        cl->rect_pso_bound_on_host = false;
     }
     hr = cl->host_cl ? ID3D12GraphicsCommandList6_Reset(cl->host_cl, alloc->host_alloc, host_pso) : S_OK;
     if (SUCCEEDED(hr)) cl->is_recording = true;
@@ -206,162 +241,383 @@ static void WINAPI xs_cl_ClearState(struct xs_cmd_list *cl, struct xs_pso *pso)
     cl->bound_srv_heap = NULL;
     cl->bound_smp_heap = NULL;
     cl->pso_bound_on_host = false;
+    cl->rect_pso_bound_on_host = false;
+    cl->cur_topology = 0;
     if (cl->host_cl)
         ID3D12GraphicsCommandList6_ClearState(cl->host_cl, pso ? pso->host_pso : NULL);
 }
 
-static bool try_draw_rectlist(struct xs_cmd_list *cl, UINT vc, UINT ic, UINT sv, UINT si)
+static UINT32 root_table_sync_count(const struct xs_root_sig *rs, UINT param_idx, UINT32 def_cnt)
 {
-    const D3D12_VERTEX_BUFFER_VIEW *vb = &cl->cur_vbs[0];
-    D3D12_GPU_VIRTUAL_ADDRESS src_va = cl->cur_vb_xbox_vas[0];
-    UINT stride = vb->StrideInBytes;
-    UINT nrects, out_bytes, r, e;
-    const BYTE *src_base;
-    BYTE *tmp;
-    D3D12_VERTEX_BUFFER_VIEW exp_vb;
-    D3D12_GPU_VIRTUAL_ADDRESS exp_va;
-    MEMORY_BASIC_INFORMATION mbi;
-
-    if (cl->cur_topology != 17u || vc < 3 || (vc % 3) != 0 || stride < 12 || stride > 256 || !src_va)
-        return false;
-    if ((UINT64)(sv + vc) * stride > vb->SizeInBytes)
-        return false;
-
-    src_base = (const BYTE *)(ULONG_PTR)src_va + (SIZE_T)sv * stride;
-    if (VirtualQuery(src_base, &mbi, sizeof(mbi)) != sizeof(mbi) || mbi.State != MEM_COMMIT)
-        return false;
-
-    nrects = vc / 3;
-    out_bytes = nrects * 6u * stride;
-    tmp = HeapAlloc(GetProcessHeap(), 0, out_bytes);
-    if (!tmp) return false;
-
-    for (r = 0; r < nrects; ++r)
+    UINT32 r, max_end = def_cnt;
+    if (rs && param_idx < rs->num_params && rs->params[param_idx].type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
     {
-        const BYTE *v0 = src_base + (SIZE_T)(r * 3 + 0) * stride;
-        const BYTE *v1 = src_base + (SIZE_T)(r * 3 + 1) * stride;
-        const BYTE *v2 = src_base + (SIZE_T)(r * 3 + 2) * stride;
-        const BYTE *vc_ptr, *va_ptr, *vb_ptr;
-        BYTE v3[256];
-        BYTE *dst = tmp + (SIZE_T)(r * 6) * stride;
-        const float *p0 = (const float *)v0;
-        const float *p1 = (const float *)v1;
-        const float *p2 = (const float *)v2;
-        float d0 = (p1[0] - p0[0]) * (p2[0] - p0[0]) + (p1[1] - p0[1]) * (p2[1] - p0[1]);
-        float d1 = (p0[0] - p1[0]) * (p2[0] - p1[0]) + (p0[1] - p1[1]) * (p2[1] - p1[1]);
-        float d2 = (p0[0] - p2[0]) * (p1[0] - p2[0]) + (p0[1] - p2[1]) * (p1[1] - p2[1]);
-        const float *pc, *pa, *pb;
-        float cross;
-        if (d0 < 0.0f) d0 = -d0;
-        if (d1 < 0.0f) d1 = -d1;
-        if (d2 < 0.0f) d2 = -d2;
-
-        /* Identify the right-angle corner vc_ptr so diagonal endpoints are va_ptr, vb_ptr
-         * and missing 4th corner is v3 = va + vb - vc! */
-        if (d1 <= d0 && d1 <= d2)      { vc_ptr = v1; va_ptr = v0; vb_ptr = v2; }
-        else if (d2 <= d0 && d2 <= d1) { vc_ptr = v2; va_ptr = v0; vb_ptr = v1; }
-        else                           { vc_ptr = v0; va_ptr = v1; vb_ptr = v2; }
-
-        pc = (const float *)vc_ptr;
-        pa = (const float *)va_ptr;
-        pb = (const float *)vb_ptr;
-        cross = (pa[0] - pc[0]) * (pb[1] - pc[1]) - (pa[1] - pc[1]) * (pb[0] - pc[0]);
-
-        memcpy(v3, vc_ptr, stride);
-        /* Extrapolate all FLOAT attributes in the PSO input layout: v3 = va + vb - vc */
-        if (cl->cur_pso && cl->cur_pso->num_input_elems && cl->cur_pso->input_elems)
+        const struct xs_root_param *rp = &rs->params[param_idx];
+        for (r = 0; r < rp->num_ranges; ++r)
         {
-            UINT run_off = 0;
-            for (e = 0; e < cl->cur_pso->num_input_elems; ++e)
+            if (rp->ranges[r].num_descs != UINT_MAX)
             {
-                const D3D12_INPUT_ELEMENT_DESC *ie = &cl->cur_pso->input_elems[e];
-                UINT off, nfloats = 0, elem_bytes = 0, k;
-                if (ie->InputSlot != 0) continue;
-                off = (ie->AlignedByteOffset == D3D12_APPEND_ALIGNED_ELEMENT) ? run_off : ie->AlignedByteOffset;
-                switch (ie->Format)
-                {
-                case DXGI_FORMAT_R32G32B32A32_FLOAT: nfloats = 4; elem_bytes = 16; break;
-                case DXGI_FORMAT_R32G32B32_FLOAT:    nfloats = 3; elem_bytes = 12; break;
-                case DXGI_FORMAT_R32G32_FLOAT:       nfloats = 2; elem_bytes = 8;  break;
-                case DXGI_FORMAT_R32_FLOAT:          nfloats = 1; elem_bytes = 4;  break;
-                case DXGI_FORMAT_R8G8B8A8_UNORM:
-                case DXGI_FORMAT_B8G8R8A8_UNORM:
-                case DXGI_FORMAT_R8G8B8A8_UINT:
-                case DXGI_FORMAT_R16G16_FLOAT:
-                case DXGI_FORMAT_R16G16_UNORM:       elem_bytes = 4; break;
-                case DXGI_FORMAT_R16G16B16A16_FLOAT:
-                case DXGI_FORMAT_R16G16B16A16_UNORM: elem_bytes = 8; break;
-                default:                             elem_bytes = 4; break;
-                }
-                for (k = 0; k < nfloats && off + (k + 1) * 4 <= stride; ++k)
-                {
-                    float fc = *(const float *)(vc_ptr + off + k * 4);
-                    float fa = *(const float *)(va_ptr + off + k * 4);
-                    float fb = *(const float *)(vb_ptr + off + k * 4);
-                    *(float *)(v3 + off + k * 4) = fa + fb - fc;
-                }
-                run_off = off + elem_bytes;
+                UINT32 end = rp->ranges[r].offset_in_descs + rp->ranges[r].num_descs;
+                if (end > max_end) max_end = end;
+            }
+            else if (rp->ranges[r].offset_in_descs + 64u > max_end)
+            {
+                max_end = rp->ranges[r].offset_in_descs + 64u;
             }
         }
-        else
-        {
-            UINT k;
-            for (k = 0; k < 3; ++k)
-                *(float *)(v3 + k * 4) = pa[k] + pb[k] - pc[k];
-        }
-
-        /* Emit 2 clockwise triangles covering the full rectangle (vc, va, vb, v3) along diagonal (va, vb) */
-        if (cross > 0.0f)
-        {
-            memcpy(dst + 0 * stride, vc_ptr, stride);
-            memcpy(dst + 1 * stride, vb_ptr, stride);
-            memcpy(dst + 2 * stride, va_ptr, stride);
-            memcpy(dst + 3 * stride, va_ptr, stride);
-            memcpy(dst + 4 * stride, vb_ptr, stride);
-            memcpy(dst + 5 * stride, v3, stride);
-        }
-        else
-        {
-            memcpy(dst + 0 * stride, vc_ptr, stride);
-            memcpy(dst + 1 * stride, va_ptr, stride);
-            memcpy(dst + 2 * stride, vb_ptr, stride);
-            memcpy(dst + 3 * stride, va_ptr, stride);
-            memcpy(dst + 4 * stride, v3, stride);
-            memcpy(dst + 5 * stride, vb_ptr, stride);
-        }
     }
+    if (max_end > 512u) max_end = 512u;
+    return max_end;
+}
 
-    exp_va = xs_stage_cpu_bytes(cl->dev, tmp, out_bytes);
-    HeapFree(GetProcessHeap(), 0, tmp);
-    if (!exp_va) return false;
+static bool xs_cl_should_dump(const struct xs_cmd_list *cl)
+{
+    static int s_init = 0;
+    static UINT64 s_frames[8];
+    static UINT s_nframes = 0;
+    UINT64 cur;
+    UINT i;
+    if (!cl || !cl->dev) return false;
+    if (!s_init)
+    {
+        const char *env = getenv("XS_DUMP_FRAME");
+        if (env && *env)
+        {
+            const char *p = env;
+            while (*p && s_nframes < ARRAY_SIZE(s_frames))
+            {
+                char *end = NULL;
+                unsigned long long v = strtoull(p, &end, 10);
+                if (end && end != p) s_frames[s_nframes++] = (UINT64)v;
+                if (!end || !*end) break;
+                p = (*end == ',') ? end + 1 : end;
+            }
+        }
+        s_init = 1;
+    }
+    if (!s_nframes) return false;
+    cur = cl->dev->dbg_present_count;
+    for (i = 0; i < s_nframes; ++i)
+        if (cur == s_frames[i]) return true;
+    return false;
+}
 
-    exp_vb.BufferLocation = exp_va;
-    exp_vb.SizeInBytes = out_bytes;
-    exp_vb.StrideInBytes = stride;
-    ID3D12GraphicsCommandList6_IASetVertexBuffers(cl->host_cl, 0, 1, &exp_vb);
-    ID3D12GraphicsCommandList6_DrawInstanced(cl->host_cl, nrects * 6u, ic, 0, si);
-    ID3D12GraphicsCommandList6_IASetVertexBuffers(cl->host_cl, 0, 1, vb);
-    return true;
+static UINT32 xs_quick_blob_tag(const void *p, SIZE_T sz)
+{
+    const BYTE *b = (const BYTE *)p;
+    UINT32 h = 2166136261u;
+    SIZE_T i;
+    if (!b || !sz) return 0;
+    for (i = 0; i < sz; ++i) { h ^= b[i]; h *= 16777619u; }
+    return h;
+}
+
+static void dbg_record_op(struct xs_cmd_list *cl, char kind, UINT32 a, UINT32 b, UINT32 c_arg)
+{
+    static int s_sync = -1;
+    if (s_sync < 0) s_sync = getenv("XS_SYNC_CL") ? 1 : 0;
+    if (!s_sync || !cl || cl->dbg_op_count >= ARRAY_SIZE(cl->dbg_ops)) return;
+    {
+        UINT32 idx = cl->dbg_op_count++;
+        const struct xs_pso *p = cl->cur_pso;
+        const struct xs_shader_blob *b0 = NULL, *b1 = NULL;
+        UINT32 h0 = 0, h1 = 0;
+        if (p)
+        {
+            if (p->is_compute) b0 = &p->cs;
+            else if (p->is_mesh) { b0 = &p->ms; b1 = &p->ps; }
+            else { b0 = &p->vs; b1 = &p->ps; }
+        }
+        if (b0 && b0->data && b0->size >= 20)
+        {
+            const BYTE *p0 = (const BYTE *)b0->data;
+            h0 = ((UINT32)p0[4] << 24) | ((UINT32)p0[5] << 16) | ((UINT32)p0[6] << 8) | p0[7];
+        }
+        if (b1 && b1->data && b1->size >= 20)
+        {
+            const BYTE *p1 = (const BYTE *)b1->data;
+            h1 = ((UINT32)p1[4] << 24) | ((UINT32)p1[5] << 16) | ((UINT32)p1[6] << 8) | p1[7];
+        }
+        cl->dbg_ops[idx].kind = kind;
+        cl->dbg_ops[idx].a = a;
+        cl->dbg_ops[idx].b = b;
+        cl->dbg_ops[idx].c = c_arg;
+        cl->dbg_ops[idx].h0 = h0;
+        cl->dbg_ops[idx].h1 = h1;
+        cl->dbg_ops[idx].sz0 = b0 ? (UINT32)b0->size : 0;
+        cl->dbg_ops[idx].sz1 = b1 ? (UINT32)b1->size : 0;
+    }
 }
 
 static void WINAPI xs_cl_DrawInstanced(struct xs_cmd_list *cl, UINT vc, UINT ic, UINT sv, UINT si)
 {
-    if (ensure_host_pso_bound(cl))
+    if (xs_cl_should_dump(cl))
     {
-        if (cl->cur_topology == 17u && try_draw_rectlist(cl, vc, ic, sv, si))
-            return;
-        ID3D12GraphicsCommandList6_DrawInstanced(cl->host_cl, vc, ic, sv, si);
+        const struct xs_pso *p = cl->cur_pso;
+        WARN("FDUMP[%I64u] DrawInstanced vc=%u ic=%u sv=%u si=%u topo=%u pso=%p vs=%08x(%Iu) ps=%08x(%Iu) depth=%u/%u sten=%u/%#x/%#x/%u blend=%u/%u/%u cull=%u nrt=%u rtf0=%u dsvf=%u il=%u\n",
+                cl->dev->dbg_present_count, vc, ic, sv, si, (UINT)cl->cur_topology, p,
+                p ? xs_quick_blob_tag(p->vs.data, p->vs.size) : 0u, p ? p->vs.size : 0,
+                p ? xs_quick_blob_tag(p->ps.data, p->ps.size) : 0u, p ? p->ps.size : 0,
+                p ? (UINT)p->gfx_desc.DepthStencilState.DepthEnable : 0u,
+                p ? (UINT)p->gfx_desc.DepthStencilState.DepthFunc : 0u,
+                p ? (UINT)p->gfx_desc.DepthStencilState.StencilEnable : 0u,
+                p ? (UINT)p->gfx_desc.DepthStencilState.StencilReadMask : 0u,
+                p ? (UINT)p->gfx_desc.DepthStencilState.StencilWriteMask : 0u,
+                p ? (UINT)p->gfx_desc.DepthStencilState.FrontFace.StencilFunc : 0u,
+                p ? (UINT)p->gfx_desc.BlendState.RenderTarget[0].BlendEnable : 0u,
+                p ? (UINT)p->gfx_desc.BlendState.RenderTarget[0].SrcBlend : 0u,
+                p ? (UINT)p->gfx_desc.BlendState.RenderTarget[0].DestBlend : 0u,
+                p ? (UINT)p->gfx_desc.RasterizerState.CullMode : 0u,
+                p ? p->gfx_desc.NumRenderTargets : 0u,
+                p ? (UINT)p->gfx_desc.RTVFormats[0] : 0u,
+                p ? (UINT)p->gfx_desc.DSVFormat : 0u,
+                p ? p->num_input_elems : 0u);
+        if (cl->cur_vb_xbox_vas[0] && cl->cur_vbs[0].StrideInBytes >= 12 && vc >= 3 && vc <= 6)
+        {
+            MEMORY_BASIC_INFORMATION mbi;
+            if (VirtualQuery((LPCVOID)(uintptr_t)cl->cur_vb_xbox_vas[0], &mbi, sizeof(mbi)) == sizeof(mbi)
+                    && mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+            {
+                const BYTE *vb = (const BYTE *)(uintptr_t)cl->cur_vb_xbox_vas[0];
+                UINT st = cl->cur_vbs[0].StrideInBytes, vi;
+                for (vi = 0; vi < vc && (UINT64)(sv + vi + 1) * st <= cl->cur_vbs[0].SizeInBytes; ++vi)
+                {
+                    float f[6] = {0};
+                    UINT nf = st / 4;
+                    if (nf > 6) nf = 6;
+                    memcpy(f, vb + (UINT64)(sv + vi) * st, nf * 4);
+                    WARN("  FDUMP IVERT[%u]: (%.4g, %.4g, %.4g, %.4g, %.4g, %.4g)\n",
+                            vi, f[0], f[1], f[2], f[3], f[4], f[5]);
+                }
+            }
+        }
     }
+    dbg_record_op(cl, 'D', vc, ic, sv);
+    if (ensure_host_pso_bound(cl))
+        ID3D12GraphicsCommandList6_DrawInstanced(cl->host_cl, vc, ic, sv, si);
 }
 
 static void WINAPI xs_cl_DrawIndexedInstanced(struct xs_cmd_list *cl, UINT ic, UINT inst, UINT si, INT bv, UINT sinst)
 {
+    if (xs_cl_should_dump(cl))
+    {
+        const struct xs_pso *p = cl->cur_pso;
+        WARN("FDUMP[%I64u] DrawIndexed ic=%u inst=%u si=%u bv=%d sinst=%u topo=%u pso=%p vs=%08x(%Iu) ps=%08x(%Iu) depth=%u/%u sten=%u/%#x/%#x/%u/%u blend=%u cull=%u nrt=%u rtf0=%u dsvf=%u il=%u\n",
+                cl->dev->dbg_present_count, ic, inst, si, bv, sinst, (UINT)cl->cur_topology, p,
+                p ? xs_quick_blob_tag(p->vs.data, p->vs.size) : 0u, p ? p->vs.size : 0,
+                p ? xs_quick_blob_tag(p->ps.data, p->ps.size) : 0u, p ? p->ps.size : 0,
+                p ? (UINT)p->gfx_desc.DepthStencilState.DepthEnable : 0u,
+                p ? (UINT)p->gfx_desc.DepthStencilState.DepthFunc : 0u,
+                p ? (UINT)p->gfx_desc.DepthStencilState.StencilEnable : 0u,
+                p ? (UINT)p->gfx_desc.DepthStencilState.StencilReadMask : 0u,
+                p ? (UINT)p->gfx_desc.DepthStencilState.StencilWriteMask : 0u,
+                p ? (UINT)p->gfx_desc.DepthStencilState.FrontFace.StencilFunc : 0u,
+                p ? (UINT)p->gfx_desc.DepthStencilState.FrontFace.StencilPassOp : 0u,
+                p ? (UINT)p->gfx_desc.BlendState.RenderTarget[0].BlendEnable : 0u,
+                p ? (UINT)p->gfx_desc.RasterizerState.CullMode : 0u,
+                p ? p->gfx_desc.NumRenderTargets : 0u,
+                p ? (UINT)p->gfx_desc.RTVFormats[0] : 0u,
+                p ? (UINT)p->gfx_desc.DSVFormat : 0u,
+                p ? p->num_input_elems : 0u);
+        if (p && p->input_elems)
+        {
+            UINT ie, pos_off = 0, pos_fmt = 0;
+            for (ie = 0; ie < p->num_input_elems && ie < 6; ++ie)
+            {
+                if (p->input_elems[ie].SemanticName && !strcmp(p->input_elems[ie].SemanticName, "POSITION"))
+                {
+                    pos_off = p->input_elems[ie].AlignedByteOffset;
+                    pos_fmt = (UINT)p->input_elems[ie].Format;
+                }
+            }
+            if (cl->cur_vb_xbox_vas[0] && cl->cur_vbs[0].StrideInBytes)
+            {
+                UINT32 idxs[4] = {0, 1, 2, 3};
+                UINT stride = cl->cur_vbs[0].StrideInBytes;
+                MEMORY_BASIC_INFORMATION mbi;
+                if (cl->cur_ib_xbox_va && VirtualQuery((LPCVOID)(uintptr_t)cl->cur_ib_xbox_va, &mbi, sizeof(mbi)) == sizeof(mbi)
+                        && mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+                {
+                    UINT k;
+                    for (k = 0; k < 4 && k < ic; ++k)
+                    {
+                        if (cl->cur_ib_fmt == DXGI_FORMAT_R16_UINT)
+                            idxs[k] = ((const UINT16 *)(uintptr_t)cl->cur_ib_xbox_va)[si + k];
+                        else
+                            idxs[k] = ((const UINT32 *)(uintptr_t)cl->cur_ib_xbox_va)[si + k];
+                    }
+                }
+                if (VirtualQuery((LPCVOID)(uintptr_t)cl->cur_vb_xbox_vas[0], &mbi, sizeof(mbi)) == sizeof(mbi)
+                        && mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+                {
+                    const BYTE *vb = (const BYTE *)(uintptr_t)cl->cur_vb_xbox_vas[0];
+                    float p0[2]={0}, p1[2]={0}, p2[2]={0};
+                    UINT32 c0=0, c1=0;
+                    UINT32 i0 = (UINT32)((INT)idxs[0] + bv), i1 = (UINT32)((INT)idxs[1] + bv), i2 = (UINT32)((INT)idxs[2] + bv);
+                    if ((UINT64)(i0 + 1) * stride <= cl->cur_vbs[0].SizeInBytes)
+                    {
+                        memcpy(&c0, vb + (UINT64)i0 * stride, 4);
+                        if (stride >= 8) memcpy(&c1, vb + (UINT64)i0 * stride + 4, 4);
+                        if (pos_off + 8 <= stride) memcpy(p0, vb + (UINT64)i0 * stride + pos_off, 8);
+                    }
+                    if ((UINT64)(i1 + 1) * stride <= cl->cur_vbs[0].SizeInBytes && pos_off + 8 <= stride)
+                        memcpy(p1, vb + (UINT64)i1 * stride + pos_off, 8);
+                    if ((UINT64)(i2 + 1) * stride <= cl->cur_vbs[0].SizeInBytes && pos_off + 8 <= stride)
+                        memcpy(p2, vb + (UINT64)i2 * stride + pos_off, 8);
+                    WARN("  FDUMP VERTS: idx=[%u,%u,%u] stride=%u pos_off=%u fmt=%u v0=(%.2f,%.2f) v1=(%.2f,%.2f) v2=(%.2f,%.2f) w0=%#x w1=%#x ud=[%u,%u,%u,%u]\n",
+                            idxs[0], idxs[1], idxs[2], stride, pos_off, pos_fmt,
+                            p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], c0, c1,
+                            cl->gfx_user_data[0], cl->gfx_user_data[1], cl->gfx_user_data[2], cl->gfx_user_data[3]);
+                    if (cl->cur_ib_xbox_va && p->vs.size != 1612 && p->vs.size != 1460)
+                    {
+                        float pminx = 1e9f, pmaxx = -1e9f, pminy = 1e9f, pmaxy = -1e9f;
+                        UINT32 kk;
+                        for (kk = 0; kk < ic; ++kk)
+                        {
+                            UINT32 ix = (cl->cur_ib_fmt == DXGI_FORMAT_R16_UINT)
+                                    ? ((const UINT16 *)(uintptr_t)cl->cur_ib_xbox_va)[si + kk]
+                                    : ((const UINT32 *)(uintptr_t)cl->cur_ib_xbox_va)[si + kk];
+                            UINT32 vi = (UINT32)((INT)ix + bv);
+                            if ((UINT64)(vi + 1) * stride <= cl->cur_vbs[0].SizeInBytes && pos_off + 8 <= stride)
+                            {
+                                float pp[2];
+                                memcpy(pp, vb + (UINT64)vi * stride + pos_off, 8);
+                                if (pp[0] < pminx) pminx = pp[0];
+                                if (pp[0] > pmaxx) pmaxx = pp[0];
+                                if (pp[1] < pminy) pminy = pp[1];
+                                if (pp[1] > pmaxy) pmaxy = pp[1];
+                            }
+                        }
+                        WARN("  FDUMP POS_BOUNDS: x=[%.1f..%.1f] y=[%.1f..%.1f]\n", pminx, pmaxx, pminy, pmaxy);
+                    }
+                    if (p->vs.size == 1612 && cl->cur_ib_xbox_va)
+                    {
+                        UINT32 bmin[4] = {255,255,255,255}, bmax[4] = {0,0,0,0}, kk;
+                        UINT32 b2_uniq = 0, b2_mask = 0;
+                        static int s_il_dumped = 0;
+                        if (!s_il_dumped)
+                        {
+                            s_il_dumped = 1;
+                            for (ie = 0; ie < p->num_input_elems; ++ie)
+                                WARN("  FDUMP b45ce375 IL[%u]: sem=%s[%u] fmt=%u slot=%u off=%u\n",
+                                        ie, p->input_elems[ie].SemanticName ? p->input_elems[ie].SemanticName : "?",
+                                        p->input_elems[ie].SemanticIndex, (UINT)p->input_elems[ie].Format,
+                                        p->input_elems[ie].InputSlot, p->input_elems[ie].AlignedByteOffset);
+                        }
+                        for (kk = 0; kk < ic; ++kk)
+                        {
+                            UINT32 ix = (cl->cur_ib_fmt == DXGI_FORMAT_R16_UINT)
+                                    ? ((const UINT16 *)(uintptr_t)cl->cur_ib_xbox_va)[si + kk]
+                                    : ((const UINT32 *)(uintptr_t)cl->cur_ib_xbox_va)[si + kk];
+                            UINT32 vi = (UINT32)((INT)ix + bv);
+                            if ((UINT64)(vi + 1) * stride <= cl->cur_vbs[0].SizeInBytes && stride >= 8)
+                            {
+                                const BYTE *w1p = vb + (UINT64)vi * stride + 4;
+                                UINT bi;
+                                for (bi = 0; bi < 4; ++bi)
+                                {
+                                    if (w1p[bi] < bmin[bi]) bmin[bi] = w1p[bi];
+                                    if (w1p[bi] > bmax[bi]) bmax[bi] = w1p[bi];
+                                }
+                                if (w1p[2] < 32 && !(b2_mask & (1u << w1p[2])))
+                                {
+                                    b2_mask |= (1u << w1p[2]);
+                                    b2_uniq++;
+                                }
+                            }
+                        }
+                        WARN("  FDUMP b45ce375 W1_BYTES: b0=[%u..%u] b1=[%u..%u] b2=[%u..%u](uniq=%u mask=%#x) b3=[%u..%u]\n",
+                                bmin[0], bmax[0], bmin[1], bmax[1], bmin[2], bmax[2], b2_uniq, b2_mask, bmin[3], bmax[3]);
+                    }
+                }
+            }
+        }
+    }
+    dbg_record_op(cl, 'I', ic, inst, si);
     if (ensure_host_pso_bound(cl))
         ID3D12GraphicsCommandList6_DrawIndexedInstanced(cl->host_cl, ic, inst, si, bv, sinst);
 }
 
+static bool xs_cut_q2_op(struct xs_cmd_list *cl)
+{
+    static int s_cut = -2;
+    if (s_cut == -2)
+    {
+        const char *e = getenv("XS_CUT_Q2");
+        s_cut = (e && e[0]) ? atoi(e) : -1;
+    }
+    return s_cut >= 0 && cl && cl->m_Type == D3D12_COMMAND_LIST_TYPE_COMPUTE
+            && cl->dev->dbg_present_count >= 500 && cl->dbg_op_count >= (UINT32)s_cut;
+}
+
 static void WINAPI xs_cl_Dispatch(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
 {
+    if (xs_cut_q2_op(cl)) return;
+    dbg_record_op(cl, 'C', x, y, z);
+    if (cl->cur_pso && cl->cur_pso->is_compute && cl->cur_pso->cs.data && cl->cur_pso->cs.size >= 20 && cl->bound_srv_heap)
+    {
+        const BYTE *p0 = (const BYTE *)cl->cur_pso->cs.data;
+        UINT32 h0 = ((UINT32)p0[4] << 24) | ((UINT32)p0[5] << 16) | ((UINT32)p0[6] << 8) | p0[7];
+        if (h0 == 0xdd607f04u || h0 == 0xc0f4a23cu || h0 == 0x9b0f7621u || h0 == 0x6ac03a0du)
+        {
+            static LONG s_probe_dd = 0, s_probe_c0 = 0, s_probe_9b = 0, s_probe_6a = 0;
+            LONG cnt = (h0 == 0xdd607f04u) ? InterlockedIncrement(&s_probe_dd)
+                     : (h0 == 0xc0f4a23cu) ? InterlockedIncrement(&s_probe_c0)
+                     : (h0 == 0x9b0f7621u) ? InterlockedIncrement(&s_probe_9b)
+                                           : InterlockedIncrement(&s_probe_6a);
+            if (cnt <= 2)
+            {
+                struct xs_desc_heap *dh = cl->bound_srv_heap;
+                UINT32 slot_off = (h0 == 0xdd607f04u) ? 22u : 86u;
+                UINT32 base_x0 = cl->dbg_cmp_tbl_idx[0];
+                UINT32 base_x1 = cl->dbg_cmp_tbl_idx[1];
+                UINT32 xi0 = base_x0 + slot_off;
+                UINT32 xi1 = base_x1;
+                UINT32 check_slots[12] = {
+                    xi0, xi1,
+                    base_x0 + 9u, base_x0 + 16u, base_x0 + 25u, base_x0 + 89u, base_x0 + 185u,
+                    base_x1 + 1u, base_x1 + 2u, base_x1 + 3u, base_x1 + 4u, base_x1 + 5u
+                };
+                int ncheck = (h0 == 0xc0f4a23cu && cnt == 1) ? 12 : 2;
+                int k;
+                WARN("PROBE_%08x (%u,%u,%u) q=%u t0=%u(sync=%u) t1=%u(sync=%u) hnum=%u xnum=%u ud=[%u,%u,%u,%u]\n",
+                        h0, x, y, z, (UINT)cl->m_Type,
+                        base_x0, cl->dbg_cmp_tbl_sync[0], base_x1, cl->dbg_cmp_tbl_sync[1],
+                        dh->host_num_descs, dh->desc.NumDescriptors,
+                        cl->cmp_user_data[0], cl->cmp_user_data[1], cl->cmp_user_data[2], cl->cmp_user_data[3]);
+                for (k = 0; k < ncheck; ++k)
+                {
+                    UINT32 xi = check_slots[k];
+                    const struct xs_desc_entry *de = (xi < dh->desc.NumDescriptors) ? &dh->entries[xi] : NULL;
+                    const UINT32 *dw = (xi < dh->desc.NumDescriptors && dh->shadow_cpu)
+                            ? (const UINT32 *)(dh->shadow_cpu + (SIZE_T)xi * dh->xbox_inc) : NULL;
+                    UINT32 d0 = 0xdeadbeefu, d1 = 0xdeadbeefu, d2 = 0xdeadbeefu, d730 = 0xdeadbeefu;
+                    UINT64 probe_va = (de && de->gpu_va) ? de->gpu_va : ((de && de->res && de->res->cpu_ptr) ? (UINT64)(uintptr_t)de->res->cpu_ptr : 0);
+                    if (probe_va)
+                    {
+                        MEMORY_BASIC_INFORMATION mbi;
+                        if (VirtualQuery((LPCVOID)(uintptr_t)probe_va, &mbi, sizeof(mbi)) == sizeof(mbi)
+                                && mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+                        {
+                            SIZE_T avail = (SIZE_T)(((const BYTE *)mbi.BaseAddress + mbi.RegionSize) - (const BYTE *)(uintptr_t)probe_va);
+                            if (avail >= 12) { memcpy(&d0, (const void *)(uintptr_t)probe_va, 4); memcpy(&d1, (const BYTE *)(uintptr_t)probe_va + 4, 4); memcpy(&d2, (const BYTE *)(uintptr_t)probe_va + 8, 4); }
+                            if (avail >= 0x734) memcpy(&d730, (const BYTE *)(uintptr_t)probe_va + 0x730, 4);
+                        }
+                    }
+                    if (de)
+                        WARN("  SLOT[%d] xi=%u->hi=%u kind=%u res=%p(dim=%u w=%I64u placed=%u fl=%#x map=%u) bsrv=%u va=%#I64x sz=%u str=%u f=%u n=%u shdw=[%#x,%#x,%#x,%#x] mem=[%#x,%#x,%#x @730=%#x]\n",
+                                k, xi, xs_desc_host_index(dh, xi), (UINT)de->kind, de->res,
+                                de->res ? (UINT)de->res->desc.Dimension : 0u, de->res ? de->res->desc.Width : 0ull,
+                                de->res ? (UINT)de->res->is_placed_x : 0u, de->res ? (UINT)de->res->desc.Flags : 0u,
+                                (de->res && de->res->mapped_upload_ptr) ? 1u : 0u,
+                                (UINT)de->is_buf_srv, de->gpu_va, de->size_bytes, de->srv_stride,
+                                (UINT)de->srv_first_elem, de->srv_num_elems,
+                                dw ? dw[0] : 0u, dw ? dw[1] : 0u, dw ? dw[2] : 0u, dw ? dw[3] : 0u,
+                                d0, d1, d2, d730);
+                }
+            }
+        }
+    }
     if (ensure_host_pso_bound(cl))
         ID3D12GraphicsCommandList6_Dispatch(cl->host_cl, x, y, z);
 }
@@ -377,9 +633,19 @@ static void WINAPI xs_cl_CopyTextureRegion(struct xs_cmd_list *cl, const D3D12_T
         UINT x, UINT y, UINT z, const D3D12_TEXTURE_COPY_LOCATION *src, const D3D12_BOX *box)
 {
     D3D12_TEXTURE_COPY_LOCATION d, s;
+    static LONG s_ctr_log = 0;
     if (!cl->host_cl || !dst || !src) return;
     d = *dst;
     s = *src;
+    if (InterlockedIncrement(&s_ctr_log) <= 40)
+    {
+        struct xs_resource *dr = (struct xs_resource *)dst->pResource;
+        struct xs_resource *sr = (struct xs_resource *)src->pResource;
+        TRACE("CopyTextureRegion #%ld dst=%p(t=%u %llux%u fmt=%u) <- src=%p(t=%u %llux%u fmt=%u)\n",
+                (long)s_ctr_log, dr, d.Type, dr ? (unsigned long long)dr->desc.Width : 0ull, dr ? dr->desc.Height : 0u,
+                dr ? (UINT)dr->desc.Format : 0u, sr, s.Type, sr ? (unsigned long long)sr->desc.Width : 0ull,
+                sr ? sr->desc.Height : 0u, sr ? (UINT)sr->desc.Format : 0u);
+    }
     if (d.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
         d.PlacedFootprint.Footprint.Format = xs_sanitize_format(d.PlacedFootprint.Footprint.Format);
     if (s.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
@@ -431,11 +697,17 @@ static void WINAPI xs_cl_IASetPrimitiveTopology(struct xs_cmd_list *cl, D3D12_PR
 
 static void WINAPI xs_cl_RSSetViewports(struct xs_cmd_list *cl, UINT cnt, const D3D12_VIEWPORT *vp)
 {
+    if (xs_cl_should_dump(cl) && cnt && vp)
+        WARN("FDUMP[%I64u] RSSetViewports cnt=%u [0]=(%.1f,%.1f %.1fx%.1f z=%.2f..%.2f)\n",
+                cl->dev->dbg_present_count, cnt, vp[0].TopLeftX, vp[0].TopLeftY, vp[0].Width, vp[0].Height, vp[0].MinDepth, vp[0].MaxDepth);
     if (cl->host_cl && cnt && vp) ID3D12GraphicsCommandList6_RSSetViewports(cl->host_cl, cnt, vp);
 }
 
 static void WINAPI xs_cl_RSSetScissorRects(struct xs_cmd_list *cl, UINT cnt, const D3D12_RECT *r)
 {
+    if (xs_cl_should_dump(cl) && cnt && r)
+        WARN("FDUMP[%I64u] RSSetScissorRects cnt=%u [0]=(%ld,%ld..%ld,%ld)\n",
+                cl->dev->dbg_present_count, cnt, (long)r[0].left, (long)r[0].top, (long)r[0].right, (long)r[0].bottom);
     if (cl->host_cl && cnt && r) ID3D12GraphicsCommandList6_RSSetScissorRects(cl->host_cl, cnt, r);
 }
 
@@ -446,6 +718,8 @@ static void WINAPI xs_cl_OMSetBlendFactor(struct xs_cmd_list *cl, const FLOAT f[
 
 static void WINAPI xs_cl_OMSetStencilRef(struct xs_cmd_list *cl, UINT ref)
 {
+    if (xs_cl_should_dump(cl))
+        WARN("FDUMP[%I64u] OMSetStencilRef ref=%u\n", cl->dev->dbg_present_count, ref);
     if (cl->host_cl) ID3D12GraphicsCommandList6_OMSetStencilRef(cl->host_cl, ref);
 }
 
@@ -453,7 +727,9 @@ static void WINAPI xs_cl_SetPipelineState(struct xs_cmd_list *cl, struct xs_pso 
 {
     cl->cur_pso = pso;
     cl->pso_bound_on_host = false;
-    if (cl->host_cl && pso && pso->host_pso)
+    cl->rect_pso_bound_on_host = false;
+    if (cl->host_cl && pso && pso->host_pso
+            && !(cl->cur_topology == 17u && !pso->is_compute && !pso->is_mesh && !pso->has_rect_gs && !pso->gs.data))
     {
         ID3D12GraphicsCommandList6_SetPipelineState(cl->host_cl, pso->host_pso);
         cl->pso_bound_on_host = true;
@@ -572,8 +848,11 @@ static void WINAPI xs_cl_SetComputeRootDescriptorTable(struct xs_cmd_list *cl, U
     UINT32 desc_idx = 0;
     if (xs_desc_resolve_gpu(cl->dev, h, &dh, &desc_idx, &hh))
     {
-        if (dh) xs_desc_sync_range(cl->dev, dh, desc_idx, 32);
-        record_user_data_const(cl->cur_cmp_rs, cl->cmp_user_data, &cl->cmp_ud_dirty, idx, 0, 1, &desc_idx);
+        UINT32 host_desc_idx = dh ? xs_desc_host_index(dh, desc_idx) : desc_idx;
+        UINT32 sync_cnt = root_table_sync_count(cl->cur_cmp_rs, idx, 128);
+        if (idx < 8) { cl->dbg_cmp_tbl_idx[idx] = desc_idx; cl->dbg_cmp_tbl_sync[idx] = sync_cnt; }
+        if (dh) xs_desc_sync_range(cl->dev, dh, desc_idx, sync_cnt);
+        record_user_data_const(cl->cur_cmp_rs, cl->cmp_user_data, &cl->cmp_ud_dirty, idx, 0, 1, &host_desc_idx);
         if (cl->host_cl)
             ID3D12GraphicsCommandList6_SetComputeRootDescriptorTable(cl->host_cl, idx, hh);
     }
@@ -586,8 +865,126 @@ static void WINAPI xs_cl_SetGraphicsRootDescriptorTable(struct xs_cmd_list *cl, 
     UINT32 desc_idx = 0;
     if (xs_desc_resolve_gpu(cl->dev, h, &dh, &desc_idx, &hh))
     {
-        if (dh) xs_desc_sync_range(cl->dev, dh, desc_idx, 16);
-        record_user_data_const(cl->cur_gfx_rs, cl->gfx_user_data, &cl->gfx_ud_dirty, idx, 0, 1, &desc_idx);
+        UINT32 host_desc_idx = dh ? xs_desc_host_index(dh, desc_idx) : desc_idx;
+        if (dh) xs_desc_sync_range(cl->dev, dh, desc_idx, root_table_sync_count(cl->cur_gfx_rs, idx, 128));
+        if (dh && getenv("XS_RED_PROBE") && (desc_idx + 1) < dh->desc.NumDescriptors)
+        {
+            const struct xs_desc_entry *pe = &dh->entries[desc_idx + 1];
+            if (pe->kind == XS_DESC_CBV && pe->size_bytes == 2304 && pe->gpu_va)
+            {
+                D3D12_GPU_VIRTUAL_ADDRESS hva = xs_va_to_host_cbv(cl->dev, pe->gpu_va, 2304);
+                if (hva >= cl->dev->transient_gpu_va
+                        && hva + 2304 <= cl->dev->transient_gpu_va + cl->dev->transient_size)
+                {
+                    float *tf = (float *)(cl->dev->transient_ptr + (hva - cl->dev->transient_gpu_va));
+                    UINT bj;
+                    for (bj = 0; bj < 24; ++bj)
+                    {
+                        float ty = tf[(bj * 6 + 5) * 4 + 3];
+                        if (ty < 0.25f) { tf[(bj * 6) * 4 + 0] = 1.0f; tf[(bj * 6) * 4 + 1] = 0.05f; tf[(bj * 6) * 4 + 2] = 0.05f; }
+                        else            { tf[(bj * 6) * 4 + 0] = 0.05f; tf[(bj * 6) * 4 + 1] = 1.0f; tf[(bj * 6) * 4 + 2] = 0.05f; }
+                    }
+                }
+            }
+        }
+        record_user_data_const(cl->cur_gfx_rs, cl->gfx_user_data, &cl->gfx_ud_dirty, idx, 0, 1, &host_desc_idx);
+        if (xs_cl_should_dump(cl) && dh)
+        {
+            UINT32 k;
+            WARN("FDUMP[%I64u] SetGfxRootDescTable param=%u heap=%u type=%u idx=%u host_idx=%u\n",
+                    cl->dev->dbg_present_count, idx, dh->heap_id, (UINT)dh->desc.Type, desc_idx, host_desc_idx);
+            for (k = 0; k < 4 && (desc_idx + k) < dh->desc.NumDescriptors; ++k)
+            {
+                const struct xs_desc_entry *e = &dh->entries[desc_idx + k];
+                if (e->kind == XS_DESC_CBV)
+                {
+                    float fv[16] = {0};
+                    MEMORY_BASIC_INFORMATION mbi;
+                    if (e->gpu_va && VirtualQuery((LPCVOID)(uintptr_t)e->gpu_va, &mbi, sizeof(mbi)) == sizeof(mbi)
+                            && mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+                        memcpy(fv, (const void *)(uintptr_t)e->gpu_va, sizeof(fv));
+                    WARN("  FDUMP slot+%u: CBV va=%#I64x sz=%u res=%p f=[%.3g,%.3g,%.3g,%.3g | %.3g,%.3g,%.3g,%.3g] m=[%.4g,%.4g,%.4g,%.4g | %.4g,%.4g,%.4g,%.4g]\n",
+                            k, e->gpu_va, e->size_bytes, e->res,
+                            fv[0], fv[1], fv[2], fv[3], fv[4], fv[5], fv[6], fv[7],
+                            fv[8], fv[9], fv[10], fv[11], fv[12], fv[13], fv[14], fv[15]);
+                    if (e->size_bytes == 96 && e->gpu_va
+                            && VirtualQuery((LPCVOID)(uintptr_t)e->gpu_va, &mbi, sizeof(mbi)) == sizeof(mbi)
+                            && mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+                    {
+                        float fv2[8] = {0}, tv5[4] = {0};
+                        const UINT32 *dw = (const UINT32 *)(dh->shadow_cpu + (SIZE_T)(desc_idx + k) * dh->xbox_inc);
+                        D3D12_GPU_VIRTUAL_ADDRESS hva_cbv = xs_va_to_host_cbv(cl->dev, e->gpu_va, 256);
+                        memcpy(fv2, (const BYTE *)(uintptr_t)e->gpu_va + 64, 32);
+                        if (hva_cbv >= cl->dev->transient_gpu_va
+                                && hva_cbv + 96 <= cl->dev->transient_gpu_va + cl->dev->transient_size)
+                            memcpy(tv5, cl->dev->transient_ptr + (hva_cbv - cl->dev->transient_gpu_va) + 80, 16);
+                        WARN("  FDUMP CBV96 v4=(%.3g,%.3g,%.3g,%.4f) v5=(%.3g,%.3g,%.3g,%.4f) ring_v5=(%.3g,%.3g,%.3g,%.4f) hva=%#I64x tok=[%#x,%u,%u,%u | %#x,%#x,%u,%#x]\n",
+                                fv2[0], fv2[1], fv2[2], fv2[3], fv2[4], fv2[5], fv2[6], fv2[7],
+                                tv5[0], tv5[1], tv5[2], tv5[3], hva_cbv,
+                                dw[0], dw[1], dw[2], dw[3], dw[4], dw[5], dw[6], dw[7]);
+                    }
+                    if ((e->size_bytes == 2304 || e->size_bytes == 1536) && e->gpu_va
+                            && VirtualQuery((LPCVOID)(uintptr_t)e->gpu_va, &mbi, sizeof(mbi)) == sizeof(mbi)
+                            && mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+                    {
+                        const float *cf = (const float *)(uintptr_t)e->gpu_va;
+                        UINT stride_v4 = (e->size_bytes == 2304) ? 6u : 4u;
+                        UINT mat_off = (e->size_bytes == 2304) ? 4u : 2u;
+                        float min_ty = 999.0f, max_ty = -999.0f, max_sx = 0.0f, max_sy = 0.0f;
+                        UINT bi, big_k = 99;
+                        for (bi = 0; bi < 24; ++bi)
+                        {
+                            float sx = cf[(bi * stride_v4 + mat_off) * 4 + 0];
+                            float sy = cf[(bi * stride_v4 + mat_off + 1) * 4 + 1];
+                            float ty = cf[(bi * stride_v4 + mat_off + 1) * 4 + 3];
+                            if (ty < min_ty) min_ty = ty;
+                            if (ty > max_ty) max_ty = ty;
+                            if (fabsf(sx) > max_sx) { max_sx = fabsf(sx); big_k = bi; }
+                            if (fabsf(sy) > max_sy) { max_sy = fabsf(sy); big_k = bi; }
+                        }
+                        if (e->size_bytes == 2304)
+                        {
+                            D3D12_GPU_VIRTUAL_ADDRESS hva_cbv = xs_va_to_host_cbv(cl->dev, e->gpu_va, 2304);
+                            float tv5[4] = {0};
+                            if (hva_cbv >= cl->dev->transient_gpu_va
+                                    && hva_cbv + 2304 <= cl->dev->transient_gpu_va + cl->dev->transient_size)
+                            {
+                                const float *tf = (const float *)(cl->dev->transient_ptr + (hva_cbv - cl->dev->transient_gpu_va));
+                                memcpy(tv5, tf + 5*4, 16);
+                            }
+                            WARN("  FDUMP CBV2304 ty=[%.4f..%.4f] k0v4=(%.3g,%.3g,%.3g,%.4f) k0v5=(%.3g,%.3g,%.3g,%.4f) ring_v5=(%.3g,%.3g,%.3g,%.4f) hva=%#I64x\n",
+                                    min_ty, max_ty,
+                                    cf[4*4+0], cf[4*4+1], cf[4*4+2], cf[4*4+3],
+                                    cf[5*4+0], cf[5*4+1], cf[5*4+2], cf[5*4+3],
+                                    tv5[0], tv5[1], tv5[2], tv5[3], hva_cbv);
+                        }
+                        else if (max_sx * 32768.0f > 0.25f || max_sy * 32768.0f > 0.25f)
+                        {
+                            WARN("  FDUMP CBV1536 BIG k=%u sx=%.4g sy=%.4g tx=%.4f ty=%.4f\n",
+                                    big_k,
+                                    cf[(big_k*4+2)*4+0], cf[(big_k*4+3)*4+1],
+                                    cf[(big_k*4+2)*4+3], cf[(big_k*4+3)*4+3]);
+                        }
+                    }
+                }
+                else if (e->kind == XS_DESC_SRV)
+                {
+                    UINT32 nz = 0, first_nz = 0;
+                    if (e->res && e->res->cpu_ptr && !e->is_buf_srv)
+                    {
+                        const BYTE *bp = (const BYTE *)e->res->cpu_ptr;
+                        UINT64 lim = e->res->size_bytes < 262144 ? e->res->size_bytes : 262144;
+                        UINT64 bi;
+                        for (bi = 0; bi < lim; ++bi)
+                            if (bp[bi]) { if (!nz) first_nz = (UINT32)bi; nz++; }
+                    }
+                    WARN("  FDUMP slot+%u: SRV res=%p (%I64ux%u fmt=%u tiled=%u buf=%u map=%#x nz=%u@%u va=%#I64x sz=%u)\n",
+                            k, e->res, e->res ? e->res->desc.Width : 0ull, e->res ? e->res->desc.Height : 0u,
+                            (UINT)e->format, (e->res && e->res->is_tiled) ? 1u : 0u, e->is_buf_srv ? 1u : 0u,
+                            e->srv_comp_map, nz, first_nz, e->gpu_va, e->size_bytes);
+                }
+            }
+        }
         if (cl->host_cl)
             ID3D12GraphicsCommandList6_SetGraphicsRootDescriptorTable(cl->host_cl, idx, hh);
     }
@@ -621,14 +1018,14 @@ static void WINAPI xs_cl_SetGraphicsRoot32BitConstants(struct xs_cmd_list *cl, U
 
 static void WINAPI xs_cl_SetComputeRootCBV(struct xs_cmd_list *cl, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va)
 {
-    D3D12_GPU_VIRTUAL_ADDRESS hva = xs_va_to_host(cl->dev, va);
+    D3D12_GPU_VIRTUAL_ADDRESS hva = xs_va_to_host_cbv(cl->dev, va, 65536);
     record_user_data_u64(cl->cur_cmp_rs, cl->cmp_user_data, &cl->cmp_ud_dirty, idx, hva);
     if (cl->host_cl) ID3D12GraphicsCommandList6_SetComputeRootConstantBufferView(cl->host_cl, idx, hva);
 }
 
 static void WINAPI xs_cl_SetGraphicsRootCBV(struct xs_cmd_list *cl, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va)
 {
-    D3D12_GPU_VIRTUAL_ADDRESS hva = xs_va_to_host(cl->dev, va);
+    D3D12_GPU_VIRTUAL_ADDRESS hva = xs_va_to_host_cbv(cl->dev, va, 65536);
     record_user_data_u64(cl->cur_gfx_rs, cl->gfx_user_data, &cl->gfx_ud_dirty, idx, hva);
     if (cl->host_cl) ID3D12GraphicsCommandList6_SetGraphicsRootConstantBufferView(cl->host_cl, idx, hva);
 }
@@ -668,6 +1065,16 @@ static void WINAPI xs_cl_IASetIndexBuffer(struct xs_cmd_list *cl, const D3D12_IN
     {
         D3D12_INDEX_BUFFER_VIEW hv = *v;
         hv.BufferLocation = xs_va_to_host_sized(cl->dev, v->BufferLocation, v->SizeInBytes);
+        cl->cur_ib_xbox_va = v->BufferLocation;
+        cl->cur_ib_fmt = v->Format;
+        if (xs_cl_should_dump(cl))
+        {
+            UINT64 off = 0;
+            struct xs_resource *r = xs_va_lookup(cl->dev, v->BufferLocation, &off);
+            WARN("FDUMP[%I64u] IASetIndexBuffer va=%#I64x sz=%u fmt=%u -> hva=%#I64x (res=%p off=%#I64x mapped=%u rw=%#I64x)\n",
+                    cl->dev->dbg_present_count, v->BufferLocation, v->SizeInBytes, (UINT)v->Format,
+                    hv.BufferLocation, r, off, (r && r->mapped_upload_ptr) ? 1u : 0u, r ? r->desc.Width : 0ull);
+        }
         ID3D12GraphicsCommandList6_IASetIndexBuffer(cl->host_cl, &hv);
     }
     else
@@ -685,6 +1092,14 @@ static void WINAPI xs_cl_IASetVertexBuffers(struct xs_cmd_list *cl, UINT start, 
     {
         hv[i] = views[i];
         hv[i].BufferLocation = xs_va_to_host_sized(cl->dev, views[i].BufferLocation, views[i].SizeInBytes);
+        if (xs_cl_should_dump(cl))
+        {
+            UINT64 off = 0;
+            struct xs_resource *r = xs_va_lookup(cl->dev, views[i].BufferLocation, &off);
+            WARN("FDUMP[%I64u] IASetVertexBuffers[%u] va=%#I64x sz=%u stride=%u -> hva=%#I64x (res=%p off=%#I64x mapped=%u rw=%#I64x)\n",
+                    cl->dev->dbg_present_count, start + i, views[i].BufferLocation, views[i].SizeInBytes, views[i].StrideInBytes,
+                    hv[i].BufferLocation, r, off, (r && r->mapped_upload_ptr) ? 1u : 0u, r ? r->desc.Width : 0ull);
+        }
         if (start + i < 16)
         {
             cl->cur_vbs[start + i] = hv[i];
@@ -722,6 +1137,20 @@ static void WINAPI xs_cl_OMSetRenderTargets(struct xs_cmd_list *cl, UINT num_rt,
         }
     }
     if (dsv && xs_desc_resolve_cpu(cl->dev, *dsv, NULL, NULL, &host_dsv)) pdsv = &host_dsv;
+    if (xs_cl_should_dump(cl))
+    {
+        struct xs_desc_heap *rh = NULL, *dh = NULL;
+        UINT32 ri = 0, di = 0;
+        struct xs_resource *rr = NULL, *dr = NULL;
+        if (num_rt && rts && xs_desc_resolve_cpu(cl->dev, rts[0], &rh, &ri, NULL) && rh && ri < rh->desc.NumDescriptors)
+            rr = rh->entries[ri].res;
+        if (dsv && xs_desc_resolve_cpu(cl->dev, *dsv, &dh, &di, NULL) && dh && di < dh->desc.NumDescriptors)
+            dr = dh->entries[di].res;
+        WARN("FDUMP[%I64u] OMSetRenderTargets nrt=%u rt0=%p(%I64ux%u fmt=%u) dsv=%p(%I64ux%u fmt=%u)\n",
+                cl->dev->dbg_present_count, num_rt,
+                rr, rr ? rr->desc.Width : 0ull, rr ? rr->desc.Height : 0u, rr ? (UINT)rr->desc.Format : 0u,
+                dr, dr ? dr->desc.Width : 0ull, dr ? dr->desc.Height : 0u, dr ? (UINT)dr->desc.Format : 0u);
+    }
     ID3D12GraphicsCommandList6_OMSetRenderTargets(cl->host_cl, num_rt, num_rt ? host_rts : NULL, FALSE, pdsv);
 }
 
@@ -729,6 +1158,8 @@ static void WINAPI xs_cl_ClearDSV(struct xs_cmd_list *cl, D3D12_CPU_DESCRIPTOR_H
         FLOAT depth, UINT8 stencil, UINT nr, const D3D12_RECT *r)
 {
     D3D12_CPU_DESCRIPTOR_HANDLE hd;
+    if (xs_cl_should_dump(cl))
+        WARN("FDUMP[%I64u] ClearDSV fl=%#x depth=%.2f stencil=%u nr=%u\n", cl->dev->dbg_present_count, (UINT)fl, depth, (UINT)stencil, nr);
     if (cl->host_cl && xs_desc_resolve_cpu(cl->dev, dsv, NULL, NULL, &hd))
         ID3D12GraphicsCommandList6_ClearDepthStencilView(cl->host_cl, hd, fl, depth, stencil, nr, r);
 }
@@ -736,9 +1167,22 @@ static void WINAPI xs_cl_ClearDSV(struct xs_cmd_list *cl, D3D12_CPU_DESCRIPTOR_H
 static void WINAPI xs_cl_ClearRTV(struct xs_cmd_list *cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, const FLOAT rgba[4],
         UINT nr, const D3D12_RECT *r)
 {
+    struct xs_desc_heap *dh = NULL;
+    UINT32 idx = 0;
     D3D12_CPU_DESCRIPTOR_HANDLE hr;
-    if (cl->host_cl && xs_desc_resolve_cpu(cl->dev, rtv, NULL, NULL, &hr))
-        ID3D12GraphicsCommandList6_ClearRenderTargetView(cl->host_cl, hr, rgba, nr, r);
+    if (xs_cl_should_dump(cl))
+        WARN("FDUMP[%I64u] ClearRTV rgba=(%.2f,%.2f,%.2f,%.2f) nr=%u\n", cl->dev->dbg_present_count,
+                rgba ? rgba[0] : 0.f, rgba ? rgba[1] : 0.f, rgba ? rgba[2] : 0.f, rgba ? rgba[3] : 0.f, nr);
+    if (cl->host_cl && xs_desc_resolve_cpu(cl->dev, rtv, &dh, &idx, &hr))
+    {
+        if (rgba && dh && idx < dh->desc.NumDescriptors && dh->entries[idx].format == DXGI_FORMAT_A8_UNORM)
+        {
+            FLOAT a8_c[4] = { rgba[3], rgba[3], rgba[3], rgba[3] };
+            ID3D12GraphicsCommandList6_ClearRenderTargetView(cl->host_cl, hr, a8_c, nr, r);
+        }
+        else
+            ID3D12GraphicsCommandList6_ClearRenderTargetView(cl->host_cl, hr, rgba, nr, r);
+    }
 }
 
 static void WINAPI xs_cl_ClearUAVUint(struct xs_cmd_list *cl, D3D12_GPU_DESCRIPTOR_HANDLE g, D3D12_CPU_DESCRIPTOR_HANDLE c,
@@ -770,6 +1214,8 @@ static void WINAPI xs_cl_DiscardResource(struct xs_cmd_list *cl, struct xs_resou
 static void WINAPI xs_cl_ExecuteIndirect(struct xs_cmd_list *cl, struct xs_cmd_sig *sig, UINT max_cnt,
         struct xs_resource *arg, UINT64 aoff, struct xs_resource *cnt, UINT64 coff)
 {
+    if (xs_cut_q2_op(cl)) return;
+    dbg_record_op(cl, 'E', max_cnt, sig ? sig->desc.ByteStride : 0, cnt ? 1 : 0);
     if (ensure_host_pso_bound(cl) && sig && sig->host_sig && arg && arg->host_res)
         ID3D12GraphicsCommandList6_ExecuteIndirect(cl->host_cl, sig->host_sig, max_cnt, arg->host_res, aoff,
                 cnt ? cnt->host_res : NULL, coff);
@@ -804,6 +1250,8 @@ static void WINAPI xs_cl_CopyMemoryToMemoryX(struct xs_cmd_list *cl, D3D12_GPU_V
             && src_off + size_bytes <= src_r->size_bytes)
     {
         memcpy((BYTE *)dst_r->cpu_ptr + dst_off, (const BYTE *)src_r->cpu_ptr + src_off, (SIZE_T)size_bytes);
+        if (dst_r->uav_buf_shadow && dst_off + size_bytes <= dst_r->desc.Width)
+            memcpy(dst_r->uav_buf_shadow + dst_off, (const BYTE *)src_r->cpu_ptr + src_off, (SIZE_T)size_bytes);
         dst_r->cpu_dirty = true;
     }
 }
@@ -821,6 +1269,8 @@ static void WINAPI xs_cl_FillMemoryWith32BitValueX(struct xs_cmd_list *cl, D3D12
         for (i = 0; i < size_bytes / 4; ++i) p[i] = val;
         if (dst_r->mapped_upload_ptr && off + size_bytes <= dst_r->desc.Width)
             memcpy((BYTE *)dst_r->mapped_upload_ptr + off, p, (SIZE_T)size_bytes);
+        else
+            cl_sync_gpu_buf_write(cl, dst_r, off, p, size_bytes);
         dst_r->cpu_dirty = true;
     }
 }
@@ -838,6 +1288,8 @@ static void WINAPI xs_cl_FillMemoryWith64BitValueX(struct xs_cmd_list *cl, D3D12
         for (i = 0; i < size_bytes / 8; ++i) p[i] = val;
         if (dst_r->mapped_upload_ptr && off + size_bytes <= dst_r->desc.Width)
             memcpy((BYTE *)dst_r->mapped_upload_ptr + off, p, (SIZE_T)size_bytes);
+        else
+            cl_sync_gpu_buf_write(cl, dst_r, off, p, size_bytes);
         dst_r->cpu_dirty = true;
     }
 }
@@ -861,6 +1313,8 @@ static void WINAPI xs_cl_FillMemoryWith128BitValueX(struct xs_cmd_list *cl, D3D1
         }
         if (dst_r->mapped_upload_ptr && off + size_bytes <= dst_r->desc.Width)
             memcpy((BYTE *)dst_r->mapped_upload_ptr + off, p, (SIZE_T)size_bytes);
+        else
+            cl_sync_gpu_buf_write(cl, dst_r, off, p, size_bytes);
         dst_r->cpu_dirty = true;
     }
 }
@@ -873,43 +1327,43 @@ static void WINAPI xs_cl_OMSetDepthBoundsX(struct xs_cmd_list *cl, FLOAT min_z, 
 static void WINAPI xs_cl_Write32BitValueBOPX(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADDRESS dst,
         UINT val, UINT flush, UINT flags)
 {
-    write_cpu_va_u32(cl->dev, dst, val);
+    write_cpu_va_u32(cl, dst, val);
 }
 
 static void WINAPI xs_cl_Write64BitValueBOPX(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADDRESS dst,
         UINT64 val, UINT flush, UINT flags)
 {
-    write_cpu_va_u64(cl->dev, dst, val);
+    write_cpu_va_u64(cl, dst, val);
 }
 
 static void WINAPI xs_cl_Write32BitValueTOPX(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADDRESS dst,
         UINT val, UINT flags)
 {
-    write_cpu_va_u32(cl->dev, dst, val);
+    write_cpu_va_u32(cl, dst, val);
 }
 
 static void WINAPI xs_cl_Write64BitValueTOPX(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADDRESS dst,
         UINT64 val, UINT flags)
 {
-    write_cpu_va_u64(cl->dev, dst, val);
+    write_cpu_va_u64(cl, dst, val);
 }
 
 static void WINAPI xs_cl_Write32BitValueBOSX(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADDRESS dst,
         UINT val, UINT stage)
 {
-    write_cpu_va_u32(cl->dev, dst, val);
+    write_cpu_va_u32(cl, dst, val);
 }
 
 static void WINAPI xs_cl_Write32BitValueBOP2X(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADDRESS dst,
         UINT val, UINT sf, UINT cf, UINT wf)
 {
-    write_cpu_va_u32(cl->dev, dst, val);
+    write_cpu_va_u32(cl, dst, val);
 }
 
 static void WINAPI xs_cl_Write64BitValueBOP2X(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADDRESS dst,
         UINT64 val, UINT sf, UINT cf, UINT wf)
 {
-    write_cpu_va_u64(cl->dev, dst, val);
+    write_cpu_va_u64(cl, dst, val);
 }
 
 static void WINAPI xs_cl_DispatchX(struct xs_cmd_list *cl, UINT x, UINT y, UINT z, UINT fl)
@@ -944,6 +1398,9 @@ static void WINAPI xs_cl_CopyResourceX(struct xs_cmd_list *cl, struct xs_resourc
 
 static void WINAPI xs_cl_DispatchMeshX(struct xs_cmd_list *cl, UINT x, UINT64 fl, UINT64 ind, UINT64 pay)
 {
+    if (cl->dev && !cl->dev->in_3d_world)
+        InterlockedExchange(&cl->dev->in_3d_world, 1);
+    dbg_record_op(cl, 'X', x, 1, 1);
     if (ensure_host_pso_bound(cl))
         ID3D12GraphicsCommandList6_DispatchMesh(cl->host_cl, x, 1, 1);
 }
@@ -989,7 +1446,7 @@ static void WINAPI xs_cl_WriteBufferImmediate(struct xs_cmd_list *cl, UINT count
     UINT i;
     if (!params || !count) return;
     for (i = 0; i < count; ++i)
-        write_cpu_va_u32(cl->dev, params[i].Dest, params[i].Value);
+        write_cpu_va_u32(cl, params[i].Dest, params[i].Value);
 }
 
 static void WINAPI xs_cl_BeginRenderPass(struct xs_cmd_list *cl, UINT num_rt,
@@ -1025,6 +1482,8 @@ static void WINAPI xs_cl_EndRenderPass(struct xs_cmd_list *cl)
 static void WINAPI xs_cl_RSSetShadingRate(struct xs_cmd_list *cl, D3D12_SHADING_RATE rate,
         const D3D12_SHADING_RATE_COMBINER *comb)
 {
+    if (cl->dev && !cl->dev->in_3d_world)
+        InterlockedExchange(&cl->dev->in_3d_world, 1);
     if (cl->host_cl) ID3D12GraphicsCommandList6_RSSetShadingRate(cl->host_cl, rate, comb);
 }
 
@@ -1035,6 +1494,9 @@ static void WINAPI xs_cl_RSSetShadingRateImage(struct xs_cmd_list *cl, struct xs
 
 static void WINAPI xs_cl_DispatchMesh(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
 {
+    if (cl->dev && !cl->dev->in_3d_world)
+        InterlockedExchange(&cl->dev->in_3d_world, 1);
+    dbg_record_op(cl, 'M', x, y, z);
     if (ensure_host_pso_bound(cl))
         ID3D12GraphicsCommandList6_DispatchMesh(cl->host_cl, x, y, z);
 }
@@ -1112,6 +1574,8 @@ static void WINAPI xs_cl_Barrier(struct xs_cmd_list *cl, UINT32 num_groups, cons
 
 static void WINAPI xs_cl_OMSetFrontAndBackStencilRef(struct xs_cmd_list *cl, UINT front, UINT back)
 {
+    if (xs_cl_should_dump(cl))
+        WARN("FDUMP[%I64u] OMSetFrontAndBackStencilRef front=%u back=%u\n", cl->dev->dbg_present_count, front, back);
     if (cl->host_cl) ID3D12GraphicsCommandList6_OMSetStencilRef(cl->host_cl, front);
 }
 

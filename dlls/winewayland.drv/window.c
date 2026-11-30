@@ -775,6 +775,19 @@ LRESULT WAYLAND_SysCommand(HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT 
         button_serial = 0;
     pthread_mutex_unlock(&process_wayland.pointer.mutex);
 
+    if (command == SC_KEYMENU)
+    {
+        /* Mirror winex11.drv: prevent a simple ALT press+release (or Alt+Tab
+         * focus-loss keyup) from entering the blocking modal system-menu loop
+         * on a managed window with no real menu bar. */
+        if (!(WCHAR)lparam && !NtUserGetWindowLongPtrW(hwnd, GWLP_ID) &&
+            (NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_SYSMENU))
+        {
+            TRACE("ignoring SC_KEYMENU wp %lx lp %lx\n", (long)wparam, lparam);
+            return 0;
+        }
+    }
+
     if (command == SC_MOVE || command == SC_SIZE)
     {
         if ((data = wayland_win_data_get(hwnd)))

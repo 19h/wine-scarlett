@@ -847,16 +847,231 @@ static HRESULT WINAPI vt_XGameSaveGetRemainingQuotaResult( void *self, XAsyncBlo
                                        sizeof(*quota), quota, NULL );
 }
 
+static int64_t filetime_to_unix_secs( const FILETIME *ft )
+{
+    ULARGE_INTEGER uli;
+    uli.LowPart = ft->dwLowDateTime;
+    uli.HighPart = ft->dwHighDateTime;
+    if (uli.QuadPart < 116444736000000000ull) return 0;
+    return (int64_t)((uli.QuadPart - 116444736000000000ull) / 10000000ull);
+}
+
+static bool xgs_scan_container_dir( const char *dir, uint32_t *blob_count_out,
+                                    uint64_t *total_size_out, int64_t *last_mod_out )
+{
+    char pattern[MAX_PATH];
+    WIN32_FIND_DATAA fd;
+    HANDLE h;
+    uint32_t count = 0;
+    uint64_t total = 0;
+    int64_t mod = 0;
+
+    snprintf( pattern, sizeof(pattern), "%s\\*", dir );
+    h = FindFirstFileA( pattern, &fd );
+    if (h == INVALID_HANDLE_VALUE) return false;
+    do
+    {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        count++;
+        total += ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+        {
+            int64_t t = filetime_to_unix_secs( &fd.ftLastWriteTime );
+            if (t > mod) mod = t;
+        }
+    } while (FindNextFileA( h, &fd ));
+    FindClose( h );
+    if (blob_count_out) *blob_count_out = count;
+    if (total_size_out) *total_size_out = total;
+    if (last_mod_out) *last_mod_out = mod;
+    return count > 0;
+}
+
+static void xgs_delete_dir_files( const char *dir )
+{
+    char pattern[MAX_PATH], path[MAX_PATH];
+    WIN32_FIND_DATAA fd;
+    HANDLE h;
+    snprintf( pattern, sizeof(pattern), "%s\\*", dir );
+    h = FindFirstFileA( pattern, &fd );
+    if (h != INVALID_HANDLE_VALUE)
+    {
+        do
+        {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            snprintf( path, sizeof(path), "%s\\%s", dir, fd.cFileName );
+            DeleteFileA( path );
+        } while (FindNextFileA( h, &fd ));
+        FindClose( h );
+    }
+    RemoveDirectoryA( dir );
+}
+
+static HRESULT xgs_pack_blobs( const char *dir, const char **req_names, uint32_t req_count,
+                               BYTE **out_buf, size_t *out_size, uint32_t *out_count )
+{
+    char **names = NULL;
+    BYTE **datas = NULL;
+    uint32_t *sizes = NULL;
+    uint32_t n = 0, cap = 0, i;
+    size_t total_sz = 0, cursor;
+    BYTE *buf;
+    HRESULT hr = S_OK;
+
+    *out_buf = NULL;
+    *out_size = 0;
+    if (out_count) *out_count = 0;
+
+    if (req_names && req_count)
+    {
+        names = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, req_count * sizeof(*names) );
+        datas = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, req_count * sizeof(*datas) );
+        sizes = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, req_count * sizeof(*sizes) );
+        if (!names || !datas || !sizes) { hr = E_OUTOFMEMORY; goto done; }
+        for (i = 0; i < req_count; ++i)
+        {
+            char path[MAX_PATH];
+            HANDLE f;
+            LARGE_INTEGER fsz;
+            DWORD rd = 0;
+            if (!req_names[i] || !*req_names[i]) { hr = E_INVALIDARG; goto done; }
+            snprintf( path, sizeof(path), "%s\\%s", dir, req_names[i] );
+            f = CreateFileA( path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL );
+            if (f == INVALID_HANDLE_VALUE) { hr = E_GS_BLOB_NOT_FOUND; goto done; }
+            if (!GetFileSizeEx( f, &fsz ) || fsz.QuadPart > 64ll * 1024 * 1024)
+            {
+                CloseHandle( f );
+                hr = E_FAIL;
+                goto done;
+            }
+            names[n] = HeapAlloc( GetProcessHeap(), 0, strlen( req_names[i] ) + 1 );
+            datas[n] = fsz.QuadPart ? HeapAlloc( GetProcessHeap(), 0, (size_t)fsz.QuadPart ) : NULL;
+            if (!names[n] || (fsz.QuadPart && !datas[n])) { CloseHandle( f ); hr = E_OUTOFMEMORY; goto done; }
+            strcpy( names[n], req_names[i] );
+            sizes[n] = (uint32_t)fsz.QuadPart;
+            if (sizes[n] && (!ReadFile( f, datas[n], sizes[n], &rd, NULL ) || rd != sizes[n]))
+            {
+                CloseHandle( f );
+                hr = E_FAIL;
+                goto done;
+            }
+            CloseHandle( f );
+            n++;
+        }
+    }
+    else
+    {
+        char pattern[MAX_PATH];
+        WIN32_FIND_DATAA fd;
+        HANDLE h;
+        snprintf( pattern, sizeof(pattern), "%s\\*", dir );
+        h = FindFirstFileA( pattern, &fd );
+        if (h != INVALID_HANDLE_VALUE)
+        {
+            do
+            {
+                char path[MAX_PATH];
+                HANDLE f;
+                LARGE_INTEGER fsz;
+                DWORD rd = 0;
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                if (n == cap)
+                {
+                    uint32_t ncap = cap ? cap * 2 : 8;
+                    char **nn = names ? HeapReAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, names, ncap * sizeof(*nn) )
+                                      : HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, ncap * sizeof(*nn) );
+                    BYTE **nd = datas ? HeapReAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, datas, ncap * sizeof(*nd) )
+                                      : HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, ncap * sizeof(*nd) );
+                    uint32_t *ns = sizes ? HeapReAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, sizes, ncap * sizeof(*ns) )
+                                         : HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, ncap * sizeof(*ns) );
+                    if (!nn || !nd || !ns) { FindClose( h ); hr = E_OUTOFMEMORY; goto done; }
+                    names = nn; datas = nd; sizes = ns; cap = ncap;
+                }
+                snprintf( path, sizeof(path), "%s\\%s", dir, fd.cFileName );
+                f = CreateFileA( path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL );
+                if (f == INVALID_HANDLE_VALUE) continue;
+                if (!GetFileSizeEx( f, &fsz ) || fsz.QuadPart > 64ll * 1024 * 1024) { CloseHandle( f ); continue; }
+                names[n] = HeapAlloc( GetProcessHeap(), 0, strlen( fd.cFileName ) + 1 );
+                datas[n] = fsz.QuadPart ? HeapAlloc( GetProcessHeap(), 0, (size_t)fsz.QuadPart ) : NULL;
+                if (!names[n] || (fsz.QuadPart && !datas[n])) { CloseHandle( f ); FindClose( h ); hr = E_OUTOFMEMORY; goto done; }
+                strcpy( names[n], fd.cFileName );
+                sizes[n] = (uint32_t)fsz.QuadPart;
+                if (sizes[n]) ReadFile( f, datas[n], sizes[n], &rd, NULL );
+                CloseHandle( f );
+                n++;
+            } while (FindNextFileA( h, &fd ));
+            FindClose( h );
+        }
+    }
+
+    total_sz = (size_t)n * sizeof(struct xgs_blob);
+    for (i = 0; i < n; ++i)
+        total_sz += strlen( names[i] ) + 1 + sizes[i];
+
+    buf = total_sz ? HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, total_sz ) : NULL;
+    if (total_sz && !buf) { hr = E_OUTOFMEMORY; goto done; }
+
+    cursor = (size_t)n * sizeof(struct xgs_blob);
+    for (i = 0; i < n; ++i)
+    {
+        struct xgs_blob *b = (struct xgs_blob *)(buf + (size_t)i * sizeof(struct xgs_blob));
+        size_t nlen = strlen( names[i] ) + 1;
+        b->info.name = (const char *)(uintptr_t)cursor;
+        b->info.size = sizes[i];
+        memcpy( buf + cursor, names[i], nlen );
+        cursor += nlen;
+        b->data = (BYTE *)(uintptr_t)cursor;
+        if (sizes[i] && datas[i]) memcpy( buf + cursor, datas[i], sizes[i] );
+        cursor += sizes[i];
+    }
+
+    *out_buf = buf;
+    *out_size = total_sz;
+    if (out_count) *out_count = n;
+
+done:
+    for (i = 0; i < n; ++i)
+    {
+        if (names && names[i]) HeapFree( GetProcessHeap(), 0, names[i] );
+        if (datas && datas[i]) HeapFree( GetProcessHeap(), 0, datas[i] );
+    }
+    if (names) HeapFree( GetProcessHeap(), 0, names );
+    if (datas) HeapFree( GetProcessHeap(), 0, datas );
+    if (sizes) HeapFree( GetProcessHeap(), 0, sizes );
+    return hr;
+}
+
+static void xgs_fixup_blob_ptrs( BYTE *out, size_t used, uint32_t *count_out )
+{
+    uint32_t n = 0, i;
+    if (used >= sizeof(struct xgs_blob))
+    {
+        size_t first_off = (size_t)(uintptr_t)((struct xgs_blob *)out)->info.name;
+        n = (uint32_t)(first_off / sizeof(struct xgs_blob));
+        for (i = 0; i < n; ++i)
+        {
+            struct xgs_blob *b = (struct xgs_blob *)(out + (size_t)i * sizeof(struct xgs_blob));
+            b->info.name = (const char *)(out + (uintptr_t)b->info.name);
+            b->data = out + (uintptr_t)b->data;
+        }
+    }
+    if (count_out) *count_out = n;
+}
+
 static HRESULT WINAPI vt_XGameSaveDeleteContainer( void *self, struct xgs_provider *prov, const char *name )
 {
+    char dir[MAX_PATH];
+    if (!prov || !name) return E_INVALIDARG;
+    snprintf( dir, sizeof(dir), "%s\\%s", prov->root_dir, name );
+    xgs_delete_dir_files( dir );
     return S_OK;
 }
 
 static HRESULT WINAPI vt_XGameSaveDeleteContainerAsync( void *self, struct xgs_provider *prov,
                                                         const char *name, XAsyncBlock *async )
 {
+    HRESULT hr = vt_XGameSaveDeleteContainer( self, prov, name );
     return xasync_complete_immediate( async, (const void *)vt_XGameSaveDeleteContainerAsync,
-                                      "XGameSaveDeleteContainerAsync", S_OK, NULL, 0 );
+                                      "XGameSaveDeleteContainerAsync", hr, NULL, 0 );
 }
 
 static HRESULT WINAPI vt_XGameSaveDeleteContainerResult( void *self, XAsyncBlock *async )
@@ -864,24 +1079,70 @@ static HRESULT WINAPI vt_XGameSaveDeleteContainerResult( void *self, XAsyncBlock
     return xasync_get_status_internal( async, true );
 }
 
+static HRESULT xgs_enumerate_containers_impl( struct xgs_provider *prov, const char *exact_name,
+                                              const char *prefix, void *ctx,
+                                              bool (CALLBACK *cb)( const struct xgs_container_info *, void * ) )
+{
+    char pattern[MAX_PATH], dir[MAX_PATH];
+    WIN32_FIND_DATAA fd;
+    HANDLE h;
+    size_t plen = prefix ? strlen( prefix ) : 0;
+
+    if (!prov || !cb) return E_INVALIDARG;
+    if (exact_name)
+    {
+        uint32_t cnt = 0; uint64_t tsz = 0; int64_t mod = 0;
+        snprintf( dir, sizeof(dir), "%s\\%s", prov->root_dir, exact_name );
+        if (xgs_scan_container_dir( dir, &cnt, &tsz, &mod ))
+        {
+            struct xgs_container_info info = { exact_name, exact_name, cnt, tsz, mod, false };
+            cb( &info, ctx );
+        }
+        return S_OK;
+    }
+
+    snprintf( pattern, sizeof(pattern), "%s\\*", prov->root_dir );
+    h = FindFirstFileA( pattern, &fd );
+    if (h == INVALID_HANDLE_VALUE) return S_OK;
+    do
+    {
+        uint32_t cnt = 0; uint64_t tsz = 0; int64_t mod = 0;
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        if (fd.cFileName[0] == '.' && (fd.cFileName[1] == '\0' || (fd.cFileName[1] == '.' && fd.cFileName[2] == '\0')))
+            continue;
+        if (plen && strncmp( fd.cFileName, prefix, plen ) != 0) continue;
+        snprintf( dir, sizeof(dir), "%s\\%s", prov->root_dir, fd.cFileName );
+        if (xgs_scan_container_dir( dir, &cnt, &tsz, &mod ))
+        {
+            struct xgs_container_info info = { fd.cFileName, fd.cFileName, cnt, tsz, mod, false };
+            if (!cb( &info, ctx )) break;
+        }
+    } while (FindNextFileA( h, &fd ));
+    FindClose( h );
+    return S_OK;
+}
+
 static HRESULT WINAPI vt_XGameSaveGetContainerInfo( void *self, struct xgs_provider *prov,
                                                     const char *name, void *ctx,
                                                     bool (CALLBACK *cb)( const struct xgs_container_info *, void * ) )
 {
-    return S_OK;
+    TRACE( "(name=%s)\n", debugstr_a(name) );
+    return xgs_enumerate_containers_impl( prov, name, NULL, ctx, cb );
 }
 
 static HRESULT WINAPI vt_XGameSaveEnumerateContainerInfo( void *self, struct xgs_provider *prov, void *ctx,
                                                           bool (CALLBACK *cb)( const struct xgs_container_info *, void * ) )
 {
-    return S_OK;
+    TRACE( "()\n" );
+    return xgs_enumerate_containers_impl( prov, NULL, NULL, ctx, cb );
 }
 
 static HRESULT WINAPI vt_XGameSaveEnumerateContainerInfoByName( void *self, struct xgs_provider *prov,
                                                                 const char *prefix, void *ctx,
                                                                 bool (CALLBACK *cb)( const struct xgs_container_info *, void * ) )
 {
-    return S_OK;
+    TRACE( "(prefix=%s)\n", debugstr_a(prefix) );
+    return xgs_enumerate_containers_impl( prov, NULL, prefix, ctx, cb );
 }
 
 static HRESULT WINAPI vt_XGameSaveCreateContainer( void *self, struct xgs_provider *prov,
@@ -895,6 +1156,7 @@ static HRESULT WINAPI vt_XGameSaveCreateContainer( void *self, struct xgs_provid
     snprintf( c->dir, sizeof(c->dir), "%s\\%s", prov->root_dir, name );
     ensure_dir_a( c->dir );
     *out = c;
+    TRACE( "(name=%s) -> %p\n", debugstr_a(name), c );
     return S_OK;
 }
 
@@ -903,40 +1165,115 @@ static void WINAPI vt_XGameSaveCloseContainer( void *self, struct xgs_container 
     HeapFree( GetProcessHeap(), 0, c );
 }
 
+static HRESULT xgs_enumerate_blobs_impl( struct xgs_container *c, const char *prefix, void *ctx,
+                                         bool (CALLBACK *cb)( const struct xgs_blob_info *, void * ) )
+{
+    char pattern[MAX_PATH];
+    WIN32_FIND_DATAA fd;
+    HANDLE h;
+    size_t plen = prefix ? strlen( prefix ) : 0;
+
+    if (!c || !cb) return E_INVALIDARG;
+    snprintf( pattern, sizeof(pattern), "%s\\*", c->dir );
+    h = FindFirstFileA( pattern, &fd );
+    if (h == INVALID_HANDLE_VALUE) return S_OK;
+    do
+    {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (plen && strncmp( fd.cFileName, prefix, plen ) != 0) continue;
+        {
+            struct xgs_blob_info info = { fd.cFileName, fd.nFileSizeLow };
+            if (!cb( &info, ctx )) break;
+        }
+    } while (FindNextFileA( h, &fd ));
+    FindClose( h );
+    return S_OK;
+}
+
 static HRESULT WINAPI vt_XGameSaveEnumerateBlobInfo( void *self, struct xgs_container *c, void *ctx,
                                                      bool (CALLBACK *cb)( const struct xgs_blob_info *, void * ) )
 {
-    return S_OK;
+    TRACE( "(c=%s)\n", c ? debugstr_a(c->name) : "NULL" );
+    return xgs_enumerate_blobs_impl( c, NULL, ctx, cb );
 }
 
 static HRESULT WINAPI vt_XGameSaveEnumerateBlobInfoByName( void *self, struct xgs_container *c,
                                                            const char *prefix, void *ctx,
                                                            bool (CALLBACK *cb)( const struct xgs_blob_info *, void * ) )
 {
-    return S_OK;
+    TRACE( "(c=%s, prefix=%s)\n", c ? debugstr_a(c->name) : "NULL", debugstr_a(prefix) );
+    return xgs_enumerate_blobs_impl( c, prefix, ctx, cb );
 }
 
 static HRESULT WINAPI vt_XGameSaveReadBlobData( void *self, struct xgs_container *c,
                                                 const char **names, uint32_t *count,
                                                 size_t size, BYTE *out )
 {
-    if (count) *count = 0;
-    return E_GS_BLOB_NOT_FOUND;
+    BYTE *packed = NULL;
+    size_t packed_sz = 0;
+    uint32_t n = 0;
+    uint32_t wanted = count ? *count : 0;
+    HRESULT hr;
+
+    if (!c) return E_INVALIDARG;
+    hr = xgs_pack_blobs( c->dir, names, wanted, &packed, &packed_sz, &n );
+    if (FAILED( hr )) return hr;
+    if (packed_sz && (!out || size < packed_sz))
+    {
+        HeapFree( GetProcessHeap(), 0, packed );
+        return E_GS_BUFFER_TOO_SMALL;
+    }
+    if (packed_sz)
+    {
+        memcpy( out, packed, packed_sz );
+        xgs_fixup_blob_ptrs( out, packed_sz, count );
+    }
+    else if (count)
+        *count = 0;
+    HeapFree( GetProcessHeap(), 0, packed );
+    TRACE( "(c=%s) -> %u blobs (%Iu bytes)\n", debugstr_a(c->name), n, packed_sz );
+    return S_OK;
 }
 
 static HRESULT WINAPI vt_XGameSaveReadBlobDataAsync( void *self, struct xgs_container *c,
                                                      const char **names, uint32_t count,
                                                      XAsyncBlock *async )
 {
-    return xasync_complete_immediate( async, (const void *)vt_XGameSaveReadBlobDataAsync,
-                                      "XGameSaveReadBlobDataAsync", E_GS_BLOB_NOT_FOUND, NULL, 0 );
+    BYTE *packed = NULL;
+    size_t packed_sz = 0;
+    uint32_t n = 0;
+    HRESULT hr;
+
+    if (!c)
+        return xasync_complete_immediate( async, (const void *)vt_XGameSaveReadBlobDataAsync,
+                                          "XGameSaveReadBlobDataAsync", E_INVALIDARG, NULL, 0 );
+    hr = xgs_pack_blobs( c->dir, names, count, &packed, &packed_sz, &n );
+    TRACE( "(c=%s, req=%u) -> hr=%#x (%u blobs, %Iu bytes)\n",
+           debugstr_a(c->name), count, (unsigned)hr, n, packed_sz );
+    hr = xasync_complete_immediate( async, (const void *)vt_XGameSaveReadBlobDataAsync,
+                                    "XGameSaveReadBlobDataAsync", hr, packed, packed_sz );
+    if (packed) HeapFree( GetProcessHeap(), 0, packed );
+    return hr;
 }
 
 static HRESULT WINAPI vt_XGameSaveReadBlobDataResult( void *self, XAsyncBlock *async,
                                                       size_t size, BYTE *out, uint32_t *count )
 {
-    if (count) *count = 0;
-    return xasync_get_result_internal( async, (const void *)vt_XGameSaveReadBlobDataAsync, size, out, NULL );
+    size_t used = 0;
+    HRESULT hr = xasync_get_result_internal( async, (const void *)vt_XGameSaveReadBlobDataAsync,
+                                             size, out, &used );
+    if (hr == HRESULT_FROM_WIN32( ERROR_INSUFFICIENT_BUFFER ))
+        return E_GS_BUFFER_TOO_SMALL;
+    if (FAILED( hr ))
+    {
+        if (count) *count = 0;
+        return hr;
+    }
+    if (out && used)
+        xgs_fixup_blob_ptrs( out, used, count );
+    else if (count)
+        *count = 0;
+    return S_OK;
 }
 
 static HRESULT WINAPI vt_XGameSaveCreateUpdate( void *self, struct xgs_container *c,
@@ -969,11 +1306,16 @@ static HRESULT WINAPI vt_XGameSaveSubmitBlobWrite( void *self, struct xgs_update
     if (f == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32( GetLastError() );
     if (size && data) WriteFile( f, data, (DWORD)size, &written, NULL );
     CloseHandle( f );
+    TRACE( "(c=%s, blob=%s, size=%Iu)\n", debugstr_a(u->container->name), debugstr_a(blob_name), size );
     return S_OK;
 }
 
 static HRESULT WINAPI vt_XGameSaveSubmitBlobDelete( void *self, struct xgs_update *u, const char *blob_name )
 {
+    char path[MAX_PATH];
+    if (!u || !u->container || !blob_name) return E_INVALIDARG;
+    snprintf( path, sizeof(path), "%s\\%s", u->container->dir, blob_name );
+    DeleteFileA( path );
     return S_OK;
 }
 
@@ -1568,8 +1910,16 @@ static const void * const networking_vtable[] =
 xgri_iface g_iface_networking = { networking_vtable };
 
 /* ------------------------------------------------------------------
- * XStore (Valid offline license)
+ * XStore (Complete GDK vtable: offline full license, proper XAsync completions)
  * ------------------------------------------------------------------ */
+
+#define E_XSTORE_NETWORK_ERROR ((HRESULT)0x89245301u)
+#define E_XSTORE_ILLEGAL_CALL  ((HRESULT)0x8000000eu)
+
+static int g_xstore_ctx_sentinel;
+static int g_xstore_query_sentinel;
+static int g_xstore_valid_lic;
+static int g_xstore_invalid_lic;
 
 struct xstore_game_license
 {
@@ -1583,24 +1933,150 @@ struct xstore_game_license
     int64_t  expirationDate;
 };
 
+static HRESULT xstore_offline_fail( XAsyncBlock *async, const char *what )
+{
+    TRACE( "(%s) -> offline E_XSTORE_NETWORK_ERROR\n", what );
+    return xasync_complete_immediate( async, (const void *)xstore_offline_fail, what,
+                                      E_XSTORE_NETWORK_ERROR, NULL, 0 );
+}
+
+static HRESULT WINAPI vt_XStoreStatusOnly( void *self, XAsyncBlock *async )
+{
+    return xasync_get_status_internal( async, false );
+}
+
+static HRESULT WINAPI vt_XStoreOutStatus( void *self, XAsyncBlock *async, void *out )
+{
+    return xasync_get_status_internal( async, false );
+}
+
+static HRESULT WINAPI vt_XStoreSizeStatus( void *self, XAsyncBlock *async, size_t *out )
+{
+    if (out) *out = 0;
+    return xasync_get_status_internal( async, false );
+}
+
+static HRESULT WINAPI vt_XStoreStringStatus( void *self, XAsyncBlock *async, size_t sz, char *buf )
+{
+    return xasync_get_status_internal( async, false );
+}
+
+static HRESULT WINAPI vt_XStoreCountStatus( void *self, XAsyncBlock *async, uint32_t *out )
+{
+    if (out) *out = 0;
+    return xasync_get_status_internal( async, false );
+}
+
+static HRESULT WINAPI vt_XStoreArrayStatus( void *self, XAsyncBlock *async, uint32_t cnt, void *out )
+{
+    return xasync_get_status_internal( async, false );
+}
+
 static HRESULT WINAPI vt_XStoreCreateContext( void *self, void *user, void **out )
 {
     if (!out) return E_INVALIDARG;
-    *out = (void *)0x53545201;
+    *out = &g_xstore_ctx_sentinel;
     return S_OK;
 }
 
-static void WINAPI vt_XStoreCloseContextHandle( void *self, void *ctx )
+static void WINAPI vt_XStoreCloseHandle( void *self, void *h )
 {
+}
+
+static HRESULT WINAPI vt_XStoreQueryAssociatedProductsAsync( void *self, void *ctx, uint32_t kinds,
+                                                             uint32_t per_page, XAsyncBlock *async )
+{
+    return xstore_offline_fail( async, "XStoreQueryAssociatedProductsAsync" );
+}
+
+static HRESULT WINAPI vt_XStoreQueryProductsAsync( void *self, void *ctx, uint32_t kinds,
+                                                   const char **store_ids, size_t id_cnt,
+                                                   const char **filters, size_t filter_cnt,
+                                                   XAsyncBlock *async )
+{
+    return xstore_offline_fail( async, "XStoreQueryProductsAsync" );
+}
+
+static HRESULT WINAPI vt_XStoreQueryEntitledProductsAsync( void *self, void *ctx, uint32_t kinds,
+                                                           uint32_t per_page, XAsyncBlock *async )
+{
+    void *q = &g_xstore_query_sentinel;
+    TRACE( "(kinds=%#x) -> empty query\n", kinds );
+    return xasync_complete_immediate( async, (const void *)vt_XStoreQueryEntitledProductsAsync,
+                                      "XStoreQueryEntitledProductsAsync", S_OK, &q, sizeof(q) );
+}
+
+static HRESULT WINAPI vt_XStoreQueryProductForCurrentGameAsync( void *self, void *ctx, XAsyncBlock *async )
+{
+    return xstore_offline_fail( async, "XStoreQueryProductForCurrentGameAsync" );
+}
+
+static HRESULT WINAPI vt_XStoreQueryProductForPackageAsync( void *self, void *ctx, uint32_t kinds,
+                                                            const char *pkg_id, XAsyncBlock *async )
+{
+    return xstore_offline_fail( async, "XStoreQueryProductForPackageAsync" );
+}
+
+static HRESULT WINAPI vt_XStoreQueryResult( void *self, XAsyncBlock *async, void **out )
+{
+    HRESULT st = xasync_get_status_internal( async, false );
+    if (FAILED( st )) return st;
+    if (!out) return E_INVALIDARG;
+    return xasync_get_result_internal( async, NULL, sizeof(*out), out, NULL );
+}
+
+static HRESULT WINAPI vt_XStoreEnumerateProductsQuery( void *self, void *query, void *ctx, void *cb )
+{
+    return S_OK;
+}
+
+static bool WINAPI vt_XStoreProductsQueryHasMorePages( void *self, void *query )
+{
+    return false;
+}
+
+static HRESULT WINAPI vt_XStoreProductsQueryNextPageAsync( void *self, void *query, XAsyncBlock *async )
+{
+    return xasync_complete_immediate( async, (const void *)vt_XStoreProductsQueryNextPageAsync,
+                                      "XStoreProductsQueryNextPageAsync", E_XSTORE_ILLEGAL_CALL, NULL, 0 );
 }
 
 static bool WINAPI vt_XStoreIsLicenseValid( void *self, void *lic )
 {
-    return true;
+    return lic == &g_xstore_valid_lic;
 }
 
-static void WINAPI vt_XStoreCloseLicenseHandle( void *self, void *lic )
+static HRESULT WINAPI vt_XStoreAcquireLicenseForPackageAsync( void *self, void *ctx, const char *pkg_id,
+                                                              XAsyncBlock *async )
 {
+    char own_id[256];
+    void *lic;
+    get_package_identity_a( own_id, sizeof(own_id) );
+    lic = (pkg_id && !strcmp( pkg_id, own_id )) ? (void *)&g_xstore_valid_lic : (void *)&g_xstore_invalid_lic;
+    TRACE( "(pkg=%s) -> valid=%d\n", debugstr_a(pkg_id), lic == &g_xstore_valid_lic );
+    return xasync_complete_immediate( async, (const void *)vt_XStoreAcquireLicenseForPackageAsync,
+                                      "XStoreAcquireLicenseForPackageAsync", S_OK, &lic, sizeof(lic) );
+}
+
+static HRESULT WINAPI vt_XStoreAcquireLicenseForDurablesAsync( void *self, void *ctx, const char *store_id,
+                                                               XAsyncBlock *async )
+{
+    void *lic = &g_xstore_invalid_lic;
+    TRACE( "(store_id=%s) -> not owned\n", debugstr_a(store_id) );
+    return xasync_complete_immediate( async, (const void *)vt_XStoreAcquireLicenseForPackageAsync,
+                                      "XStoreAcquireLicenseForDurablesAsync", S_OK, &lic, sizeof(lic) );
+}
+
+static HRESULT WINAPI vt_XStoreAcquireLicenseResult( void *self, XAsyncBlock *async, void **lic )
+{
+    if (!lic) return E_INVALIDARG;
+    return xasync_get_result_internal( async, (const void *)vt_XStoreAcquireLicenseForPackageAsync,
+                                       sizeof(*lic), lic, NULL );
+}
+
+static HRESULT WINAPI vt_XStoreCanAcquireAsync( void *self, void *ctx, const char *id, XAsyncBlock *async )
+{
+    return xstore_offline_fail( async, "XStoreCanAcquireLicenseAsync" );
 }
 
 static HRESULT WINAPI vt_XStoreQueryGameLicenseAsync( void *self, void *ctx, XAsyncBlock *async )
@@ -1610,7 +2086,8 @@ static HRESULT WINAPI vt_XStoreQueryGameLicenseAsync( void *self, void *ctx, XAs
     lstrcpynA( lic.skuStoreId, "0001", sizeof(lic.skuStoreId) );
     lic.isActive = true;
     lic.isTrial = false;
-    lic.expirationDate = 0x7fffffffffffffffll;
+    lic.expirationDate = 0;
+    TRACE( "() -> active full license\n" );
     return xasync_complete_immediate( async, (const void *)vt_XStoreQueryGameLicenseAsync,
                                       "XStoreQueryGameLicenseAsync", S_OK, &lic, sizeof(lic) );
 }
@@ -1623,20 +2100,103 @@ static HRESULT WINAPI vt_XStoreQueryGameLicenseResult( void *self, XAsyncBlock *
                                        sizeof(*lic), lic, NULL );
 }
 
-static HRESULT WINAPI vt_XStoreAcquireLicenseForPackageAsync( void *self, void *ctx, const char *pkg_id,
-                                                              XAsyncBlock *async )
+static HRESULT WINAPI vt_XStoreQueryAddOnLicensesAsync( void *self, void *ctx, XAsyncBlock *async )
 {
-    void *lic = (void *)0x4C494301;
-    return xasync_complete_immediate( async, (const void *)vt_XStoreAcquireLicenseForPackageAsync,
-                                      "XStoreAcquireLicenseForPackageAsync", S_OK, &lic, sizeof(lic) );
+    TRACE( "() -> 0 add-ons\n" );
+    return xasync_complete_immediate( async, (const void *)vt_XStoreQueryAddOnLicensesAsync,
+                                      "XStoreQueryAddOnLicensesAsync", S_OK, NULL, 0 );
 }
 
-static HRESULT WINAPI vt_XStoreAcquireLicenseForPackageResult( void *self, XAsyncBlock *async, void **lic )
+static HRESULT WINAPI vt_XStoreQueryAddOnLicensesCount( void *self, XAsyncBlock *async, uint32_t *out )
 {
-    if (!lic) return E_INVALIDARG;
-    *lic = (void *)0x4C494301;
-    return xasync_get_result_internal( async, (const void *)vt_XStoreAcquireLicenseForPackageAsync,
-                                       sizeof(*lic), lic, NULL );
+    HRESULT hr = xasync_get_status_internal( async, false );
+    if (SUCCEEDED( hr ) && out) *out = 0;
+    return hr;
+}
+
+static HRESULT WINAPI vt_XStoreQueryAddOnLicensesResult( void *self, XAsyncBlock *async, uint32_t count, void *out )
+{
+    HRESULT hr = xasync_get_status_internal( async, false );
+    if (FAILED( hr )) return hr;
+    return (count == 0) ? S_OK : E_INVALIDARG;
+}
+
+static HRESULT WINAPI vt_XStoreConsumableBalanceAsync( void *self, void *ctx, const char *store_id, XAsyncBlock *async )
+{
+    return xstore_offline_fail( async, "XStoreQueryConsumableBalanceRemainingAsync" );
+}
+
+static HRESULT WINAPI vt_XStoreReportFulfillmentAsync( void *self, void *ctx, const char *store_id,
+                                                       uint32_t qty, const void *track_id, XAsyncBlock *async )
+{
+    return xstore_offline_fail( async, "XStoreReportConsumableFulfillmentAsync" );
+}
+
+static HRESULT WINAPI vt_XStoreUserIdAsync( void *self, void *ctx, const char *ticket,
+                                            const char *pub_uid, XAsyncBlock *async )
+{
+    return xstore_offline_fail( async, "XStoreGetUserIdAsync" );
+}
+
+static HRESULT WINAPI vt_XStoreLicenseTokenAsync( void *self, void *ctx, const char **pids,
+                                                  size_t cnt, const char *dev_str, XAsyncBlock *async )
+{
+    return xstore_offline_fail( async, "XStoreQueryLicenseTokenAsync" );
+}
+
+static HRESULT WINAPI vt_XStorePurchaseUiAsync( void *self, void *ctx, const char *store_id,
+                                                const char *name, const char *json, XAsyncBlock *async )
+{
+    return xstore_offline_fail( async, "XStoreShowPurchaseUIAsync" );
+}
+
+static HRESULT WINAPI vt_XStoreRateReviewUiAsync( void *self, void *ctx, XAsyncBlock *async )
+{
+    return xstore_offline_fail( async, "XStoreShowRateAndReviewUIAsync" );
+}
+
+static HRESULT WINAPI vt_XStoreRedeemUiAsync( void *self, void *ctx, const char *tok,
+                                              const char **allowed, size_t cnt, bool disallow_csv,
+                                              XAsyncBlock *async )
+{
+    return xstore_offline_fail( async, "XStoreShowRedeemTokenUIAsync" );
+}
+
+static HRESULT WINAPI vt_XStoreQueryUpdatesAsync( void *self, void *ctx, XAsyncBlock *async )
+{
+    return xstore_offline_fail( async, "XStoreQueryGameAndDlcPackageUpdatesAsync" );
+}
+
+static HRESULT WINAPI vt_XStoreInstallAsync( void *self, void *ctx, const char **ids, size_t cnt, XAsyncBlock *async )
+{
+    return xstore_offline_fail( async, "XStoreDownloadAndInstallPackagesAsync" );
+}
+
+static HRESULT WINAPI vt_XStoreGetPackageIdentifier( void *self, const char *store_id, size_t size, char *buf )
+{
+    return E_INVALIDARG;
+}
+
+static bool WINAPI vt_XStoreIsAvailabilityPurchasable( void *self, const void *avail )
+{
+    return false;
+}
+
+static HRESULT WINAPI vt_XStoreAssocUiAsync( void *self, void *ctx, const char *store_id,
+                                             uint32_t kinds, XAsyncBlock *async )
+{
+    return xstore_offline_fail( async, "XStoreShowAssociatedProductsUIAsync" );
+}
+
+static HRESULT WINAPI vt_XStoreProductPageUiAsync( void *self, void *ctx, const char *store_id, XAsyncBlock *async )
+{
+    return xstore_offline_fail( async, "XStoreShowProductPageUIAsync" );
+}
+
+static HRESULT WINAPI vt_XStoreAssocForStoreIdAsync( void *self, void *ctx, const char *store_id,
+                                                     uint32_t kinds, uint32_t per_page, XAsyncBlock *async )
+{
+    return xstore_offline_fail( async, "XStoreQueryAssociatedProductsForStoreIdAsync" );
 }
 
 static HRESULT WINAPI vt_XStoreRegisterLicenseEvent( void *self, void *ctx, XTaskQueueHandle q, void *user_ctx,
@@ -1654,32 +2214,90 @@ static bool WINAPI vt_XStoreUnregisterLicenseEvent( void *self, void *ctx, XTask
 
 static const void * const store_vtable[] =
 {
-    xgri_QueryInterface,                    /* +0x00 */
-    xgri_AddRef,                            /* +0x08 */
-    xgri_Release,                           /* +0x10 */
-    vt_XStoreCreateContext,                 /* +0x18 */
-    vt_XStoreCloseContextHandle,            /* +0x20 */
-    xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, /* +0x28..+0x48 */
-    xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, /* +0x50..+0x70 */
-    xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, /* +0x78..+0x98 */
-    vt_XStoreAcquireLicenseForPackageAsync, /* +0xA0 */
-    vt_XStoreAcquireLicenseForPackageResult,/* +0xA8 */
-    vt_XStoreIsLicenseValid,                /* +0xB0 */
-    vt_XStoreCloseLicenseHandle,            /* +0xB8 */
-    xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, xgri_stub_ok,               /* +0xC0..+0xD8 */
-    vt_XStoreQueryGameLicenseAsync,         /* +0xE0 */
-    vt_XStoreQueryGameLicenseResult,        /* +0xE8 */
-    xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, /* +0xF0..+0x118 */
-    xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, /* +0x120..+0x148 */
-    xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, /* +0x150..+0x178 */
-    xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, /* +0x180..+0x1A8 */
-    xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, /* +0x1B0..+0x1D8 */
-    xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, /* +0x1E0..+0x208 */
-    vt_XStoreRegisterLicenseEvent,          /* +0x210 */
-    vt_XStoreUnregisterLicenseEvent,        /* +0x218 */
-    vt_XStoreRegisterLicenseEvent,          /* +0x220 */
-    vt_XStoreUnregisterLicenseEvent,        /* +0x228 */
-    xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, xgri_stub_ok, /* +0x230..+0x258 */
+    xgri_QueryInterface,                        /* +0x00 */
+    xgri_AddRef,                                /* +0x08 */
+    xgri_Release,                               /* +0x10 */
+    vt_XStoreCreateContext,                     /* +0x18 */
+    vt_XStoreCloseHandle,                       /* +0x20 */
+    vt_XStoreQueryAssociatedProductsAsync,      /* +0x28 */
+    vt_XStoreQueryResult,                       /* +0x30 */
+    vt_XStoreQueryProductsAsync,                /* +0x38 */
+    vt_XStoreQueryResult,                       /* +0x40 */
+    vt_XStoreQueryEntitledProductsAsync,        /* +0x48 */
+    vt_XStoreQueryResult,                       /* +0x50 */
+    vt_XStoreQueryProductForCurrentGameAsync,   /* +0x58 */
+    vt_XStoreQueryResult,                       /* +0x60 */
+    vt_XStoreQueryProductForPackageAsync,       /* +0x68 */
+    vt_XStoreQueryResult,                       /* +0x70 */
+    vt_XStoreEnumerateProductsQuery,            /* +0x78 */
+    vt_XStoreProductsQueryHasMorePages,         /* +0x80 */
+    vt_XStoreProductsQueryNextPageAsync,        /* +0x88 */
+    vt_XStoreQueryResult,                       /* +0x90 */
+    vt_XStoreCloseHandle,                       /* +0x98 */
+    vt_XStoreAcquireLicenseForPackageAsync,     /* +0xA0 */
+    vt_XStoreAcquireLicenseResult,              /* +0xA8 */
+    vt_XStoreIsLicenseValid,                    /* +0xB0 */
+    vt_XStoreCloseHandle,                       /* +0xB8 */
+    vt_XStoreCanAcquireAsync,                   /* +0xC0 */
+    vt_XStoreOutStatus,                         /* +0xC8 */
+    vt_XStoreCanAcquireAsync,                   /* +0xD0 */
+    vt_XStoreOutStatus,                         /* +0xD8 */
+    vt_XStoreQueryGameLicenseAsync,             /* +0xE0 */
+    vt_XStoreQueryGameLicenseResult,            /* +0xE8 */
+    vt_XStoreQueryAddOnLicensesAsync,           /* +0xF0 */
+    vt_XStoreQueryAddOnLicensesCount,           /* +0xF8 */
+    vt_XStoreQueryAddOnLicensesResult,          /* +0x100 */
+    vt_XStoreConsumableBalanceAsync,            /* +0x108 */
+    vt_XStoreCountStatus,                       /* +0x110 */
+    vt_XStoreReportFulfillmentAsync,            /* +0x118 */
+    vt_XStoreCountStatus,                       /* +0x120 */
+    vt_XStoreUserIdAsync,                       /* +0x128 */
+    vt_XStoreSizeStatus,                        /* +0x130 */
+    vt_XStoreStringStatus,                      /* +0x138 */
+    vt_XStoreUserIdAsync,                       /* +0x140 */
+    vt_XStoreSizeStatus,                        /* +0x148 */
+    vt_XStoreStringStatus,                      /* +0x150 */
+    vt_XStoreLicenseTokenAsync,                 /* +0x158 */
+    vt_XStoreSizeStatus,                        /* +0x160 */
+    vt_XStoreStringStatus,                      /* +0x168 */
+    xgri_stub_ok,                               /* +0x170 */
+    xgri_stub_ok,                               /* +0x178 */
+    xgri_stub_ok,                               /* +0x180 */
+    vt_XStorePurchaseUiAsync,                   /* +0x188 */
+    vt_XStoreStatusOnly,                        /* +0x190 */
+    vt_XStoreRateReviewUiAsync,                 /* +0x198 */
+    vt_XStoreOutStatus,                         /* +0x1A0 */
+    vt_XStoreRedeemUiAsync,                     /* +0x1A8 */
+    vt_XStoreStatusOnly,                        /* +0x1B0 */
+    vt_XStoreQueryUpdatesAsync,                 /* +0x1B8 */
+    vt_XStoreCountStatus,                       /* +0x1C0 */
+    vt_XStoreArrayStatus,                       /* +0x1C8 */
+    vt_XStoreInstallAsync,                      /* +0x1D0 */
+    vt_XStoreStatusOnly,                        /* +0x1D8 */
+    vt_XStoreInstallAsync,                      /* +0x1E0 */
+    vt_XStoreStatusOnly,                        /* +0x1E8 */
+    vt_XStoreInstallAsync,                      /* +0x1F0 */
+    vt_XStoreCountStatus,                       /* +0x1F8 */
+    vt_XStoreArrayStatus,                       /* +0x200 */
+    vt_XStoreGetPackageIdentifier,              /* +0x208 */
+    vt_XStoreRegisterLicenseEvent,              /* +0x210 */
+    vt_XStoreUnregisterLicenseEvent,            /* +0x218 */
+    vt_XStoreRegisterLicenseEvent,              /* +0x220 */
+    vt_XStoreUnregisterLicenseEvent,            /* +0x228 */
+    vt_XStoreIsAvailabilityPurchasable,         /* +0x230 */
+    vt_XStoreAcquireLicenseForDurablesAsync,    /* +0x238 */
+    vt_XStoreAcquireLicenseResult,              /* +0x240 */
+    vt_XStoreAssocUiAsync,                      /* +0x248 */
+    vt_XStoreStatusOnly,                        /* +0x250 */
+    vt_XStoreProductPageUiAsync,                /* +0x258 */
+    vt_XStoreStatusOnly,                        /* +0x260 */
+    vt_XStoreAssocForStoreIdAsync,              /* +0x268 */
+    vt_XStoreOutStatus,                         /* +0x270 */
+    vt_XStoreInstallAsync,                      /* +0x278 */
+    vt_XStoreCountStatus,                       /* +0x280 */
+    vt_XStoreArrayStatus,                       /* +0x288 */
+    vt_XStorePurchaseUiAsync,                   /* +0x290 */
+    vt_XStoreStatusOnly,                        /* +0x298 */
 };
 xgri_iface g_iface_store = { store_vtable };
 

@@ -3950,6 +3950,39 @@ static HRESULT d3d12_command_list_allocate_transfer_buffer(struct d3d12_command_
     return S_OK;
 }
 
+static unsigned int vk_image_subresource_layers_for_plane_copy(VkImageSubresourceLayers *subresource,
+        const struct vkd3d_format *format, unsigned int sub_resource_idx,
+        const D3D12_RESOURCE_DESC1 *desc)
+{
+    const VkImageAspectFlags ds_mask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    unsigned int mips = desc->MipLevels ? desc->MipLevels : 1;
+
+    if ((format->vk_aspect_mask & ds_mask) == ds_mask)
+    {
+        unsigned int layers = d3d12_resource_desc_get_layer_count(desc);
+        unsigned int plane_stride = mips * (layers ? layers : 1);
+        unsigned int plane = plane_stride ? (sub_resource_idx / plane_stride) : 0;
+        unsigned int local_idx = plane_stride ? (sub_resource_idx % plane_stride) : sub_resource_idx;
+
+        subresource->mipLevel = local_idx % mips;
+        subresource->baseArrayLayer = local_idx / mips;
+        subresource->layerCount = 1;
+        if (plane == 0)
+        {
+            subresource->aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+            return (format->vk_format == VK_FORMAT_D16_UNORM_S8_UINT) ? 2u : 4u;
+        }
+        else
+        {
+            subresource->aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+            return 1u;
+        }
+    }
+
+    vk_image_subresource_layers_from_d3d12(subresource, format, sub_resource_idx, mips);
+    return format->byte_count;
+}
+
 /* In Vulkan, each depth/stencil format is only compatible with itself.
  * This means that we are not allowed to copy texture regions directly between
  * depth/stencil and color formats.
@@ -3958,20 +3991,22 @@ static HRESULT d3d12_command_list_allocate_transfer_buffer(struct d3d12_command_
  */
 static void d3d12_command_list_copy_incompatible_texture_region(struct d3d12_command_list *list,
         struct d3d12_resource *dst_resource, unsigned int dst_sub_resource_idx,
-        const struct vkd3d_format *dst_format, struct d3d12_resource *src_resource,
-        unsigned int src_sub_resource_idx, const struct vkd3d_format *src_format, unsigned int layer_count)
+        const struct vkd3d_format *dst_format, unsigned int dst_x, unsigned int dst_y, unsigned int dst_z,
+        struct d3d12_resource *src_resource, unsigned int src_sub_resource_idx,
+        const struct vkd3d_format *src_format, const D3D12_BOX *src_box, unsigned int layer_count)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
     const D3D12_RESOURCE_DESC1 *dst_desc = &dst_resource->desc;
     const D3D12_RESOURCE_DESC1 *src_desc = &src_resource->desc;
-    unsigned int dst_miplevel_idx, src_miplevel_idx;
+    VkImageSubresourceLayers src_sub, dst_sub;
+    unsigned int src_plane_bytes, dst_plane_bytes;
     struct vkd3d_buffer transfer_buffer;
     VkBufferImageCopy buffer_image_copy;
     VkBufferMemoryBarrier vk_barrier;
     VkDeviceSize buffer_size;
     HRESULT hr;
 
-    WARN("Copying incompatible texture formats %#x, %#x -> %#x, %#x.\n",
+    TRACE("Copying incompatible texture formats %#x, %#x -> %#x, %#x.\n",
             src_format->dxgi_format, src_format->vk_format,
             dst_format->dxgi_format, dst_format->vk_format);
 
@@ -3979,21 +4014,43 @@ static void d3d12_command_list_copy_incompatible_texture_region(struct d3d12_com
     VKD3D_ASSERT(d3d12_resource_is_texture(src_resource));
     VKD3D_ASSERT(!vkd3d_format_is_compressed(dst_format));
     VKD3D_ASSERT(!vkd3d_format_is_compressed(src_format));
-    VKD3D_ASSERT(dst_format->byte_count == src_format->byte_count);
+
+    src_plane_bytes = vk_image_subresource_layers_for_plane_copy(&src_sub,
+            src_format, src_sub_resource_idx, src_desc);
+    dst_plane_bytes = vk_image_subresource_layers_for_plane_copy(&dst_sub,
+            dst_format, dst_sub_resource_idx, dst_desc);
+    if (src_plane_bytes != dst_plane_bytes || !src_plane_bytes)
+    {
+        WARN("Incompatible plane byte counts %u -> %u (%#x sub %u -> %#x sub %u), skipping copy.\n",
+                src_plane_bytes, dst_plane_bytes,
+                src_format->dxgi_format, src_sub_resource_idx,
+                dst_format->dxgi_format, dst_sub_resource_idx);
+        return;
+    }
 
     buffer_image_copy.bufferOffset = 0;
     buffer_image_copy.bufferRowLength = 0;
     buffer_image_copy.bufferImageHeight = 0;
-    vk_image_subresource_layers_from_d3d12(&buffer_image_copy.imageSubresource,
-            src_format, src_sub_resource_idx, src_desc->MipLevels);
+    buffer_image_copy.imageSubresource = src_sub;
     buffer_image_copy.imageSubresource.layerCount = layer_count;
-    src_miplevel_idx = buffer_image_copy.imageSubresource.mipLevel;
-    buffer_image_copy.imageOffset.x = 0;
-    buffer_image_copy.imageOffset.y = 0;
-    buffer_image_copy.imageOffset.z = 0;
-    vk_extent_3d_from_d3d12_miplevel(&buffer_image_copy.imageExtent, src_desc, src_miplevel_idx);
+    if (src_box)
+    {
+        buffer_image_copy.imageOffset.x = src_box->left;
+        buffer_image_copy.imageOffset.y = src_box->top;
+        buffer_image_copy.imageOffset.z = src_box->front;
+        buffer_image_copy.imageExtent.width = src_box->right - src_box->left;
+        buffer_image_copy.imageExtent.height = src_box->bottom - src_box->top;
+        buffer_image_copy.imageExtent.depth = src_box->back - src_box->front;
+    }
+    else
+    {
+        buffer_image_copy.imageOffset.x = 0;
+        buffer_image_copy.imageOffset.y = 0;
+        buffer_image_copy.imageOffset.z = 0;
+        vk_extent_3d_from_d3d12_miplevel(&buffer_image_copy.imageExtent, src_desc, src_sub.mipLevel);
+    }
 
-    buffer_size = src_format->byte_count * buffer_image_copy.imageExtent.width *
+    buffer_size = (VkDeviceSize)src_plane_bytes * buffer_image_copy.imageExtent.width *
             buffer_image_copy.imageExtent.height * buffer_image_copy.imageExtent.depth * layer_count;
     if (FAILED(hr = d3d12_command_list_allocate_transfer_buffer(list, buffer_size, &transfer_buffer)))
     {
@@ -4018,17 +4075,11 @@ static void d3d12_command_list_copy_incompatible_texture_region(struct d3d12_com
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
             0, NULL, 1, &vk_barrier, 0, NULL));
 
-    vk_image_subresource_layers_from_d3d12(&buffer_image_copy.imageSubresource,
-            dst_format, dst_sub_resource_idx, dst_desc->MipLevels);
+    buffer_image_copy.imageSubresource = dst_sub;
     buffer_image_copy.imageSubresource.layerCount = layer_count;
-    dst_miplevel_idx = buffer_image_copy.imageSubresource.mipLevel;
-
-    VKD3D_ASSERT(d3d12_resource_desc_get_width(src_desc, src_miplevel_idx) ==
-            d3d12_resource_desc_get_width(dst_desc, dst_miplevel_idx));
-    VKD3D_ASSERT(d3d12_resource_desc_get_height(src_desc, src_miplevel_idx) ==
-            d3d12_resource_desc_get_height(dst_desc, dst_miplevel_idx));
-    VKD3D_ASSERT(d3d12_resource_desc_get_depth(src_desc, src_miplevel_idx) ==
-            d3d12_resource_desc_get_depth(dst_desc, dst_miplevel_idx));
+    buffer_image_copy.imageOffset.x = dst_x;
+    buffer_image_copy.imageOffset.y = dst_y;
+    buffer_image_copy.imageOffset.z = dst_z;
 
     VK_CALL(vkCmdCopyBufferToImage(list->vk_command_buffer,
             transfer_buffer.vk_buffer, dst_resource->u.vk_image,
@@ -4139,24 +4190,25 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTextureRegion(ID3D12Graphic
         dst_format = dst_resource->format;
         src_format = src_resource->format;
 
-        if ((dst_format->vk_aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT)
-                && (dst_format->vk_aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT))
-            FIXME("Depth-stencil format %#x not fully supported yet.\n", dst_format->dxgi_format);
-        if ((src_format->vk_aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT)
-                && (src_format->vk_aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT))
-            FIXME("Depth-stencil format %#x not fully supported yet.\n", src_format->dxgi_format);
-
         if (dst_format->vk_aspect_mask != src_format->vk_aspect_mask)
         {
             d3d12_command_list_copy_incompatible_texture_region(list,
-                    dst_resource, dst->u.SubresourceIndex, dst_format,
-                    src_resource, src->u.SubresourceIndex, src_format, 1);
+                    dst_resource, dst->u.SubresourceIndex, dst_format, dst_x, dst_y, dst_z,
+                    src_resource, src->u.SubresourceIndex, src_format, src_box, 1);
             return;
         }
 
         vk_image_copy_from_d3d12(&image_copy, src->u.SubresourceIndex, dst->u.SubresourceIndex,
                  &src_resource->desc, &dst_resource->desc, src_format, dst_format,
                  src_box, dst_x, dst_y, dst_z);
+        if ((src_format->vk_aspect_mask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+                == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+            vk_image_subresource_layers_for_plane_copy(&image_copy.srcSubresource,
+                    src_format, src->u.SubresourceIndex, &src_resource->desc);
+        if ((dst_format->vk_aspect_mask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+                == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+            vk_image_subresource_layers_for_plane_copy(&image_copy.dstSubresource,
+                    dst_format, dst->u.SubresourceIndex, &dst_resource->desc);
         VK_CALL(vkCmdCopyImage(list->vk_command_buffer, src_resource->u.vk_image,
                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_resource->u.vk_image,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &image_copy));
@@ -4223,8 +4275,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyResource(ID3D12GraphicsComm
             for (i = 0; i < dst_resource->desc.MipLevels; ++i)
             {
                 d3d12_command_list_copy_incompatible_texture_region(list,
-                        dst_resource, i, dst_format,
-                        src_resource, i, src_format, layer_count);
+                        dst_resource, i, dst_format, 0, 0, 0,
+                        src_resource, i, src_format, NULL, layer_count);
             }
             return;
         }
@@ -5125,11 +5177,13 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetVertexBuffers(ID3D12Graphi
     const struct vkd3d_null_resources *null_resources;
     struct vkd3d_gpu_va_allocator *gpu_va_allocator;
     VkDeviceSize offsets[ARRAY_SIZE(list->strides)];
+    VkDeviceSize vk_strides[ARRAY_SIZE(list->strides)];
     const struct vkd3d_vk_device_procs *vk_procs;
     VkBuffer buffers[ARRAY_SIZE(list->strides)];
     struct d3d12_device *device = list->device;
     unsigned int i, stride, max_view_count;
     struct d3d12_resource *resource;
+    bool use_dynamic_stride;
     bool invalidate = false;
 
     TRACE("iface %p, start_slot %u, view_count %u, views %p.\n", iface, start_slot, view_count, views);
@@ -5137,6 +5191,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetVertexBuffers(ID3D12Graphi
     vk_procs = &device->vk_procs;
     null_resources = &device->null_resources;
     gpu_va_allocator = &device->gpu_va_allocator;
+    use_dynamic_stride = device->vk_info.EXT_extended_dynamic_state && vk_procs->vkCmdBindVertexBuffers2EXT;
 
     if (!vkd3d_bound_range(start_slot, view_count, ARRAY_SIZE(list->strides)))
     {
@@ -5191,12 +5246,20 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetVertexBuffers(ID3D12Graphi
             stride = 0;
         }
 
-        invalidate |= list->strides[start_slot + i] != stride;
+        if (!use_dynamic_stride)
+            invalidate |= list->strides[start_slot + i] != stride;
         list->strides[start_slot + i] = stride;
+        vk_strides[i] = stride;
     }
 
     if (view_count)
-        VK_CALL(vkCmdBindVertexBuffers(list->vk_command_buffer, start_slot, view_count, buffers, offsets));
+    {
+        if (use_dynamic_stride)
+            VK_CALL(vkCmdBindVertexBuffers2EXT(list->vk_command_buffer, start_slot, view_count,
+                    buffers, offsets, NULL, vk_strides));
+        else
+            VK_CALL(vkCmdBindVertexBuffers(list->vk_command_buffer, start_slot, view_count, buffers, offsets));
+    }
 
     if (invalidate)
         d3d12_command_list_invalidate_current_pipeline(list);
@@ -6263,9 +6326,6 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(ID3D12GraphicsC
                 break;
 
             case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH:
-                if (max_command_count != 1)
-                    FIXME("Ignoring command count %u.\n", max_command_count);
-
                 if (count_buffer)
                 {
                     FIXME("Count buffers not supported for indirect dispatch.\n");
@@ -6279,8 +6339,32 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(ID3D12GraphicsC
                     return;
                 }
 
-                VK_CALL(vkCmdDispatchIndirect(list->vk_command_buffer,
-                        arg_impl->u.vk_buffer, arg_buffer_offset));
+                {
+                    UINT cmd_idx;
+                    for (cmd_idx = 0; cmd_idx < max_command_count; ++cmd_idx)
+                        VK_CALL(vkCmdDispatchIndirect(list->vk_command_buffer,
+                                arg_impl->u.vk_buffer, arg_buffer_offset + (UINT64)cmd_idx * signature_desc->ByteStride));
+                }
+                break;
+
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH:
+                if (!d3d12_command_list_begin_render_pass(list))
+                {
+                    WARN("Failed to begin render pass, ignoring indirect mesh dispatch.\n");
+                    break;
+                }
+
+                if (count_buffer && vk_procs->vkCmdDrawMeshTasksIndirectCountEXT)
+                {
+                    VK_CALL(vkCmdDrawMeshTasksIndirectCountEXT(list->vk_command_buffer, arg_impl->u.vk_buffer,
+                            arg_buffer_offset, count_impl->u.vk_buffer, count_buffer_offset,
+                            max_command_count, signature_desc->ByteStride));
+                }
+                else if (vk_procs->vkCmdDrawMeshTasksIndirectEXT)
+                {
+                    VK_CALL(vkCmdDrawMeshTasksIndirectEXT(list->vk_command_buffer, arg_impl->u.vk_buffer,
+                            arg_buffer_offset, max_command_count, signature_desc->ByteStride));
+                }
                 break;
 
             default:
@@ -8060,6 +8144,7 @@ HRESULT d3d12_command_signature_create(struct d3d12_device *device, const D3D12_
             case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW:
             case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED:
             case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH:
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH:
                 if (i != desc->NumArgumentDescs - 1)
                 {
                     WARN("Draw/dispatch must be the last element of a command signature.\n");

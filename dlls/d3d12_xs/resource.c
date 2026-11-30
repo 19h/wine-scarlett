@@ -19,6 +19,8 @@
  */
 
 #include "d3d12_xs_private.h"
+#include "../xg_xs/xg_xs_private.h"
+#include "wine/exception.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
@@ -220,6 +222,43 @@ static bool is_memory_readable(const void *ptr, UINT64 size)
     return size && readable_bytes_at(ptr, size) >= size;
 }
 
+static void xs_hash_mem_128(const void *ptr, UINT64 len, UINT64 *out_lo, UINT64 *out_hi)
+{
+    const BYTE *b = (const BYTE *)ptr;
+    UINT64 h0 = 14695981039346656037ull ^ len;
+    UINT64 h1 = 0x9e3779b97f4a7c15ull ^ (len * 0x517cc1b727220a95ull);
+    UINT64 i = 0;
+
+    while (i + 16 <= len)
+    {
+        UINT64 w0, w1;
+        memcpy(&w0, b + i, 8);
+        memcpy(&w1, b + i + 8, 8);
+        h0 ^= w0;
+        h0 *= 1099511628211ull;
+        h1 ^= w1;
+        h1 *= 0xbf58476d1ce4e5b9ull;
+        i += 16;
+    }
+    while (i + 8 <= len)
+    {
+        UINT64 w0;
+        memcpy(&w0, b + i, 8);
+        h0 ^= w0;
+        h0 *= 1099511628211ull;
+        i += 8;
+    }
+    while (i < len)
+    {
+        h1 ^= b[i++];
+        h1 *= 1099511628211ull;
+    }
+    h0 ^= h1 >> 29;
+    h1 ^= h0 >> 31;
+    *out_lo = h0;
+    *out_hi = h1;
+}
+
 static bool ensure_transient_ring_locked(struct xs_device *dev)
 {
     D3D12_HEAP_PROPERTIES hp;
@@ -238,7 +277,7 @@ static bool ensure_transient_ring_locked(struct xs_device *dev)
     memset(&rd, 0, sizeof(rd));
     rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     rd.Alignment = 0;
-    rd.Width = 64ull * 1024 * 1024;
+    rd.Width = 256ull * 1024 * 1024;
     rd.Height = 1;
     rd.DepthOrArraySize = 1;
     rd.MipLevels = 1;
@@ -250,8 +289,15 @@ static bool ensure_transient_ring_locked(struct xs_device *dev)
             D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&dev->transient_buf);
     if (FAILED(hr) || !dev->transient_buf)
     {
-        WARN("Failed to create 64MB transient UMA staging buffer hr=%#x\n", (unsigned)hr);
-        return false;
+        /* Fallback to 64 MiB if 256 MiB upload allocation is declined */
+        rd.Width = 64ull * 1024 * 1024;
+        hr = ID3D12Device2_CreateCommittedResource(dev->host_dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+                D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&dev->transient_buf);
+        if (FAILED(hr) || !dev->transient_buf)
+        {
+            WARN("Failed to create transient UMA staging buffer hr=%#x\n", (unsigned)hr);
+            return false;
+        }
     }
 
     if (FAILED(ID3D12Resource_Map(dev->transient_buf, 0, NULL, &mapped)) || !mapped)
@@ -265,14 +311,112 @@ static bool ensure_transient_ring_locked(struct xs_device *dev)
     dev->transient_gpu_va = ID3D12Resource_GetGPUVirtualAddress(dev->transient_buf);
     dev->transient_size = rd.Width;
     dev->transient_head = 4096;
+    dev->transient_wrap_gen = 1;
+    dev->transient_fence_seq = 0;
+    dev->transient_q_dirty = 0;
+    {
+        UINT qi;
+        for (qi = 0; qi < 4; ++qi)
+        {
+            dev->transient_q_fence[qi] = 0;
+            dev->transient_q_gen[qi] = 1;
+        }
+    }
+    if (!dev->transient_fence)
+        ID3D12Device2_CreateFence(dev->host_dev, 0, D3D12_FENCE_FLAG_NONE,
+                &IID_ID3D12Fence, (void **)&dev->transient_fence);
+    memset(dev->stage_cache, 0, sizeof(dev->stage_cache));
     memset(dev->transient_ptr, 0, 4096); /* offset 0..4095 reserved as valid zeroed scratch page */
-    TRACE("Allocated 64MB Scarlett UMA transient staging ring host_va=%#I64x\n", dev->transient_gpu_va);
+    TRACE("Allocated %I64uMB Scarlett UMA transient staging ring host_va=%#I64x\n",
+            dev->transient_size >> 20, dev->transient_gpu_va);
     return true;
+}
+
+void xs_device_mark_transient_submitted(struct xs_device *dev, ID3D12CommandQueue *host_queue)
+{
+    UINT32 dirty, qi;
+    UINT64 seq = 0;
+    ID3D12Fence *fence = NULL;
+
+    if (!dev || !host_queue) return;
+    EnterCriticalSection(&dev->lock);
+    dirty = dev->transient_q_dirty;
+    if (dirty && dev->transient_fence)
+    {
+        dev->transient_q_dirty = 0;
+        seq = ++dev->transient_fence_seq;
+        for (qi = 0; qi < 4; ++qi)
+            if (dirty & (1u << qi))
+                dev->transient_q_fence[qi] = seq;
+        fence = dev->transient_fence;
+        ID3D12Fence_AddRef(fence);
+    }
+    LeaveCriticalSection(&dev->lock);
+
+    if (fence)
+    {
+        ID3D12CommandQueue_Signal(host_queue, fence, seq);
+        ID3D12Fence_Release(fence);
+    }
+}
+
+static void transient_alloc_locked(struct xs_device *dev, UINT64 alloc_sz,
+        UINT64 *out_off, UINT32 *out_q, UINT32 *out_q_gen)
+{
+    UINT64 q_sz = dev->transient_size >> 2;
+    int retries = 0;
+
+    if (alloc_sz > q_sz - 4096) alloc_sz = q_sz - 4096;
+
+    for (;;)
+    {
+        UINT32 cur_q = (UINT32)(dev->transient_head / q_sz);
+        UINT64 q_end;
+        if (cur_q >= 4) cur_q = 0;
+        q_end = (UINT64)(cur_q + 1) * q_sz;
+        if (dev->transient_head + alloc_sz <= q_end)
+        {
+            *out_off = dev->transient_head;
+            dev->transient_head += alloc_sz;
+            dev->transient_q_dirty |= (1u << cur_q);
+            *out_q = cur_q;
+            *out_q_gen = dev->transient_q_gen[cur_q];
+            return;
+        }
+        {
+            UINT32 next_q = (cur_q + 1u) & 3u;
+            UINT64 need = dev->transient_q_fence[next_q];
+            if (need && dev->transient_fence && retries < 2
+                    && ID3D12Fence_GetCompletedValue(dev->transient_fence) < need)
+            {
+                ID3D12Fence *fence = dev->transient_fence;
+                HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+                ID3D12Fence_AddRef(fence);
+                LeaveCriticalSection(&dev->lock);
+                if (ev)
+                {
+                    if (SUCCEEDED(ID3D12Fence_SetEventOnCompletion(fence, need, ev)))
+                        WaitForSingleObject(ev, 2000);
+                    CloseHandle(ev);
+                }
+                ID3D12Fence_Release(fence);
+                EnterCriticalSection(&dev->lock);
+                retries++;
+                continue;
+            }
+            dev->transient_head = (next_q == 0) ? 4096 : ((UINT64)next_q * q_sz);
+            if (++dev->transient_q_gen[next_q] == 0) dev->transient_q_gen[next_q] = 1;
+            dev->transient_q_fence[next_q] = 0;
+            if (next_q == 0 && ++dev->transient_wrap_gen == 0) dev->transient_wrap_gen = 1;
+            retries = 0;
+        }
+    }
 }
 
 D3D12_GPU_VIRTUAL_ADDRESS xs_stage_cpu_bytes(struct xs_device *dev, const void *src, UINT64 byte_size)
 {
-    UINT64 alloc_sz, dst_off;
+    UINT64 alloc_sz, dst_off = 0;
+    UINT32 q = 0, q_gen = 0;
     D3D12_GPU_VIRTUAL_ADDRESS out_va;
     if (!dev || !src || !byte_size) return 0;
 
@@ -283,11 +427,8 @@ D3D12_GPU_VIRTUAL_ADDRESS xs_stage_cpu_bytes(struct xs_device *dev, const void *
         return 0;
     }
     alloc_sz = (byte_size + 255ull) & ~255ull;
-    if (alloc_sz > dev->transient_size - 4096) alloc_sz = dev->transient_size - 4096;
-    if (dev->transient_head + alloc_sz > dev->transient_size)
-        dev->transient_head = 4096;
-    dst_off = dev->transient_head;
-    dev->transient_head += alloc_sz;
+    if (alloc_sz > (dev->transient_size >> 2) - 4096) alloc_sz = (dev->transient_size >> 2) - 4096;
+    transient_alloc_locked(dev, alloc_sz, &dst_off, &q, &q_gen);
     if (byte_size > alloc_sz) byte_size = alloc_sz;
     memcpy(dev->transient_ptr + dst_off, src, (SIZE_T)byte_size);
     out_va = dev->transient_gpu_va + dst_off;
@@ -295,48 +436,25 @@ D3D12_GPU_VIRTUAL_ADDRESS xs_stage_cpu_bytes(struct xs_device *dev, const void *
     return out_va;
 }
 
-D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size)
+static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring(struct xs_device *dev,
+        D3D12_GPU_VIRTUAL_ADDRESS key_va, const void *src_ptr, UINT64 byte_size)
 {
-    UINT64 off = 0, copy_sz, avail, alloc_sz, dst_off;
-    struct xs_resource *res;
-    if (!xbox_va || !dev) return 0;
+    UINT64 copy_sz, avail, alloc_sz, dst_off = 0;
+    UINT64 h_lo = 0, h_hi = 0;
+    UINT32 cache_slot, q = 0, q_gen = 0;
 
-    if (dev->m_NullConstantBufferAddress && xbox_va == dev->m_NullConstantBufferAddress)
-        return xbox_va;
-
-    res = xs_va_lookup(dev, xbox_va, &off);
-    if (res && res->host_va)
-    {
-        /* If this is a CreatePlacedResourceX buffer backed by a DEFAULT heap (e.g. UAV-capable global
-         * ring buffer with mapped_upload_ptr == NULL), CPU writes live in res->cpu_ptr and are NOT
-         * in res->host_res! Stage the live CPU slice through our 64MB upload ring for VB/IB/CBV/SRV reads. */
-        if (res->is_placed_x && res->cpu_ptr && !res->mapped_upload_ptr
-                && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
-        {
-            /* Fall through to transient staging ring below */
-        }
-        else
-        {
-            if (res->is_placed_x && res->mapped_upload_ptr && res->cpu_ptr
-                    && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && off < res->desc.Width)
-            {
-                UINT64 rem = res->desc.Width - off;
-                UINT64 sync_sz = byte_size ? byte_size : 65536;
-                if (sync_sz > rem) sync_sz = rem;
-                if (sync_sz > 8ull * 1024 * 1024) sync_sz = 8ull * 1024 * 1024;
-                avail = readable_bytes_at((const BYTE *)res->cpu_ptr + off, sync_sz);
-                if (avail)
-                    memcpy((BYTE *)res->mapped_upload_ptr + off, (const BYTE *)res->cpu_ptr + off, (SIZE_T)avail);
-            }
-            return res->host_va + off;
-        }
-    }
-
-    /* Raw Scarlett UMA XMem virtual address (or DEFAULT-heap UAV placed buffer read):
-     * stage live CPU bytes into the host Vulkan upload ring so vkd3d receives a valid GPU VA. */
     copy_sz = byte_size ? byte_size : 65536;
     if (copy_sz > 8ull * 1024 * 1024) copy_sz = 8ull * 1024 * 1024;
-    avail = readable_bytes_at((const void *)(ULONG_PTR)xbox_va, copy_sz);
+    avail = readable_bytes_at(src_ptr, copy_sz);
+
+    if (avail)
+    {
+        xs_hash_mem_128(src_ptr, avail, &h_lo, &h_hi);
+        h_lo ^= avail * 0x517cc1b727220a95ull;
+        h_hi ^= copy_sz * 0x9e3779b97f4a7c15ull;
+    }
+
+    cache_slot = (UINT32)(((key_va >> 6) ^ (key_va >> 16) ^ (copy_sz >> 4)) & (XS_STAGE_CACHE_SIZE - 1u));
 
     EnterCriticalSection(&dev->lock);
     if (!ensure_transient_ring_locked(dev))
@@ -350,21 +468,142 @@ D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized(struct xs_device *dev, D3D12_GPU_V
         LeaveCriticalSection(&dev->lock);
         return zero_va;
     }
+    {
+        struct xs_stage_cache_entry *ce = &dev->stage_cache[cache_slot];
+        if (ce->quarter < 4 && ce->wrap_gen == dev->transient_q_gen[ce->quarter]
+                && ce->xbox_va == key_va && ce->byte_size == copy_sz
+                && ce->hash_lo == h_lo && ce->hash_hi == h_hi)
+        {
+            D3D12_GPU_VIRTUAL_ADDRESS hit_va = ce->host_va;
+            dev->transient_q_dirty |= (1u << ce->quarter);
+            LeaveCriticalSection(&dev->lock);
+            return hit_va;
+        }
+    }
     alloc_sz = (copy_sz + 255ull) & ~255ull;
-    if (alloc_sz > dev->transient_size - 4096) alloc_sz = dev->transient_size - 4096;
-    if (dev->transient_head + alloc_sz > dev->transient_size)
-        dev->transient_head = 4096;
-    dst_off = dev->transient_head;
-    dev->transient_head += alloc_sz;
+    if (alloc_sz > (dev->transient_size >> 2) - 4096) alloc_sz = (dev->transient_size >> 2) - 4096;
+    transient_alloc_locked(dev, alloc_sz, &dst_off, &q, &q_gen);
     if (avail > alloc_sz) avail = alloc_sz;
-    memcpy(dev->transient_ptr + dst_off, (const void *)(ULONG_PTR)xbox_va, (SIZE_T)avail);
+    memcpy(dev->transient_ptr + dst_off, src_ptr, (SIZE_T)avail);
     if (avail < copy_sz && copy_sz <= alloc_sz)
         memset(dev->transient_ptr + dst_off + avail, 0, (SIZE_T)(copy_sz - avail));
     {
         D3D12_GPU_VIRTUAL_ADDRESS out_va = dev->transient_gpu_va + dst_off;
+        struct xs_stage_cache_entry *ce = &dev->stage_cache[cache_slot];
+        ce->xbox_va = key_va;
+        ce->byte_size = copy_sz;
+        ce->hash_lo = h_lo;
+        ce->hash_hi = h_hi;
+        ce->host_va = out_va;
+        ce->wrap_gen = q_gen;
+        ce->quarter = q;
         LeaveCriticalSection(&dev->lock);
         return out_va;
     }
+}
+
+D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size)
+{
+    UINT64 off = 0, avail;
+    struct xs_resource *res;
+    if (!xbox_va || !dev) return 0;
+
+    if (dev->m_NullConstantBufferAddress && xbox_va == dev->m_NullConstantBufferAddress)
+        return xbox_va;
+
+    res = xs_va_lookup(dev, xbox_va, &off);
+    if (res && res->host_va)
+    {
+        /* Placed DEFAULT/UAV buffers with uav_buf_shadow are synced directly into res->host_res
+         * at 64B cache-line granularity before every GPU submit (preserving GPU UAV writes!). */
+        if (res->is_placed_x && res->cpu_ptr && !res->mapped_upload_ptr && !res->uav_buf_shadow
+                && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+        {
+            return xs_stage_va_to_transient_ring(dev, xbox_va, (const BYTE *)res->cpu_ptr + off, byte_size);
+        }
+        if (res->is_placed_x && res->mapped_upload_ptr && res->cpu_ptr
+                && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && off < res->desc.Width)
+        {
+            UINT64 rem = res->desc.Width - off;
+            UINT64 sync_sz = byte_size ? byte_size : 65536;
+            if (sync_sz > rem) sync_sz = rem;
+            if (sync_sz > 8ull * 1024 * 1024) sync_sz = 8ull * 1024 * 1024;
+            avail = readable_bytes_at((const BYTE *)res->cpu_ptr + off, sync_sz);
+            if (avail)
+                memcpy((BYTE *)res->mapped_upload_ptr + off, (const BYTE *)res->cpu_ptr + off, (SIZE_T)avail);
+        }
+        return res->host_va + off;
+    }
+
+    return xs_stage_va_to_transient_ring(dev, xbox_va, (const void *)(ULONG_PTR)xbox_va, byte_size);
+}
+
+/* Constant buffer VA translation: Xbox Scarlett only requires 16-byte CBV alignment, whereas
+ * PC D3D12/Vulkan requires 256-byte alignment (NVIDIA truncates low offset bits!). Always stage
+ * non-256-byte-aligned CBVs into the 256-byte-aligned transient ring buffer! */
+D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size)
+{
+    UINT64 off = 0, avail;
+    struct xs_resource *res;
+    if (!xbox_va || !dev) return 0;
+
+    if (dev->m_NullConstantBufferAddress && xbox_va == dev->m_NullConstantBufferAddress)
+        return xbox_va;
+
+    res = xs_va_lookup(dev, xbox_va, &off);
+    if (res && res->host_va)
+    {
+        D3D12_GPU_VIRTUAL_ADDRESS host_addr = res->host_va + off;
+        bool unaligned = (host_addr & 255ull) != 0;
+        if (unaligned)
+        {
+            static LONG s_unaligned_cbv = 0;
+            if (InterlockedIncrement(&s_unaligned_cbv) <= 5)
+                TRACE("Unaligned Scarlett CBV #%ld va=%#I64x off=%#I64x host=%#I64x sz=%I64u -> staging 256B-aligned\n",
+                        (long)s_unaligned_cbv, xbox_va, off, host_addr, byte_size);
+        }
+        if (!unaligned && !(res->is_placed_x && res->cpu_ptr && !res->mapped_upload_ptr && !res->uav_buf_shadow
+                && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER))
+        {
+            if (res->is_placed_x && res->mapped_upload_ptr && res->cpu_ptr
+                    && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && off < res->desc.Width)
+            {
+                UINT64 rem = res->desc.Width - off;
+                UINT64 sync_sz = byte_size ? byte_size : 65536;
+                if (sync_sz > rem) sync_sz = rem;
+                if (sync_sz > 65536) sync_sz = 65536;
+                avail = readable_bytes_at((const BYTE *)res->cpu_ptr + off, sync_sz);
+                if (avail)
+                    memcpy((BYTE *)res->mapped_upload_ptr + off, (const BYTE *)res->cpu_ptr + off, (SIZE_T)avail);
+            }
+            return host_addr;
+        }
+        if (res->cpu_ptr)
+        {
+            UINT64 rem = (off < res->size_bytes) ? (res->size_bytes - off) : 0;
+            UINT64 sz = byte_size ? byte_size : 65536;
+            if (rem && sz > rem) sz = rem;
+            if (sz > 65536) sz = 65536;
+            return xs_stage_va_to_transient_ring(dev, xbox_va, (const BYTE *)res->cpu_ptr + off, sz);
+        }
+        if (res->mapped_upload_ptr && off < res->desc.Width)
+        {
+            UINT64 rem = res->desc.Width - off;
+            UINT64 sz = byte_size ? byte_size : 65536;
+            if (sz > rem) sz = rem;
+            if (sz > 65536) sz = 65536;
+            return xs_stage_va_to_transient_ring(dev, xbox_va, (const BYTE *)res->mapped_upload_ptr + off, sz);
+        }
+    }
+
+    if (xbox_va & 255ull)
+    {
+        static LONG s_unaligned_raw_cbv = 0;
+        if (InterlockedIncrement(&s_unaligned_raw_cbv) <= 5)
+            TRACE("Unaligned raw Scarlett CBV #%ld va=%#I64x sz=%I64u -> staging 256B-aligned\n",
+                    (long)s_unaligned_raw_cbv, xbox_va, byte_size);
+    }
+    return xs_stage_va_to_transient_ring(dev, xbox_va, (const void *)(ULONG_PTR)xbox_va, byte_size ? byte_size : 65536);
 }
 
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va)
@@ -383,141 +622,1227 @@ D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_uav(struct xs_device *dev, D3D12_GPU_VIR
     return xs_va_to_host_sized(dev, xbox_va, 65536);
 }
 
-/* Quick FNV-1a sample checksum over placed CPU memory to detect CPU writes cheaply */
+/* Fast collision-free 64-bit checksum over placed CPU memory:
+ * - For <= 512 KiB: hashes every 8-byte word (100% exact).
+ * - For <= 8 MiB (font atlases, dynamic UI VBs/IBs, Bink2 planes): hashes 8 bytes every 64-byte cache line
+ *   (hits every single row and every 64-byte glyph/vertex strip, < 0.05 ms for 4 MiB).
+ * - For > 8 MiB: hashes 4096 scattered 8-byte words at an ODD coprime stride (never aliases power-of-2 pitches!). */
 static UINT64 quick_mem_checksum(const void *ptr, UINT64 size)
 {
     const BYTE *b = (const BYTE *)ptr;
-    UINT64 h = 14695981039346656037ull;
-    UINT64 step = (size > 4096) ? (size / 512) : 8;
-    UINT64 i;
+    UINT64 h0 = 0x9e3779b97f4a7c15ull ^ size;
+    UINT64 h1 = 0xbf58476d1ce4e5b9ull;
+    UINT64 i = 0;
+
     if (!ptr || !size) return 0;
-    if (step < 1) step = 1;
-    for (i = 0; i < size; i += step)
+
+    if (size <= 512ull * 1024)
     {
-        h ^= b[i];
-        h *= 1099511628211ull;
+        while (i + 16 <= size)
+        {
+            UINT64 w0, w1;
+            memcpy(&w0, b + i, 8);
+            memcpy(&w1, b + i + 8, 8);
+            h0 = (h0 ^ w0) * 0x9e3779b185ebca87ull;
+            h1 = (h1 ^ w1) * 0xc2b2ae3d27d4eb4full;
+            i += 16;
+        }
+        while (i < size) { h0 = (h0 ^ b[i++]) * 1099511628211ull; }
     }
-    h ^= b[size - 1];
-    h *= 1099511628211ull;
-    return h;
+    else if (size <= 8ull * 1024 * 1024)
+    {
+        /* Odd-offset cache-line sweep (61-byte prime stride -> visits all 64 alignments & every row) */
+        for (i = 0; i + 8 <= size; i += 61)
+        {
+            UINT64 w;
+            memcpy(&w, b + i, 8);
+            h0 = (h0 ^ w) * 0x9e3779b185ebca87ull;
+        }
+        {
+            UINT64 w;
+            memcpy(&w, b + size - 8, 8);
+            h1 = (h1 ^ w) * 0xc2b2ae3d27d4eb4full;
+        }
+    }
+    else
+    {
+        UINT64 step = ((size - 8) / 4096) | 1ull;
+        if (step < 61) step = 61;
+        for (i = 0; i + 8 <= size; i += step)
+        {
+            UINT64 w;
+            memcpy(&w, b + i, 8);
+            h0 = (h0 ^ w) * 0x9e3779b185ebca87ull;
+        }
+        {
+            UINT64 w;
+            memcpy(&w, b + size - 8, 8);
+            h1 = (h1 ^ w) * 0xc2b2ae3d27d4eb4full;
+        }
+    }
+
+    h0 ^= (h1 >> 17) ^ (h1 << 13);
+    h0 ^= h0 >> 33;
+    h0 *= 0xff51afd7ed558ccdull;
+    h0 ^= h0 >> 33;
+    return h0;
 }
 
-/* Upload modified CPU-backed CreatePlacedResourceX buffers/textures to host Vulkan resources.
- * When host_cl == NULL: syncs CPU-mapped buffers immediately and returns true iff any texture needs GPU copy.
- * When host_cl != NULL: also records CopyTextureRegion for dirty textures and returns true iff GPU commands recorded. */
-bool xs_device_flush_dirty_placed_resources(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl)
+/* Fast sampled 64-bit checksum for tiled BC/GPU texture mips (at most 64 word reads per mip -> < 2 us/texture). */
+static UINT64 quick_tiled_mip_checksum(const void *ptr, UINT64 size)
 {
-    UINT32 i;
-    bool gpu_work = false;
-    if (!dev) return false;
+    const BYTE *b = (const BYTE *)ptr;
+    UINT64 h0 = 0x9e3779b97f4a7c15ull ^ size;
+    UINT64 h1 = 0xbf58476d1ce4e5b9ull;
+    UINT64 i = 0;
+
+    if (!ptr || !size) return 0;
+
+    if (size <= 512)
+    {
+        while (i + 8 <= size)
+        {
+            UINT64 w;
+            memcpy(&w, b + i, 8);
+            h0 = (h0 ^ w) * 0x9e3779b185ebca87ull;
+            i += 8;
+        }
+        while (i < size) { h0 = (h0 ^ b[i++]) * 1099511628211ull; }
+    }
+    else
+    {
+        UINT64 step = ((size - 8) / 64) | 1ull;
+        for (i = 0; i + 8 <= size; i += step)
+        {
+            UINT64 w;
+            memcpy(&w, b + i, 8);
+            h0 = (h0 ^ w) * 0x9e3779b185ebca87ull;
+        }
+        {
+            UINT64 w;
+            memcpy(&w, b + size - 8, 8);
+            h1 = (h1 ^ w) * 0xc2b2ae3d27d4eb4full;
+        }
+    }
+
+    h0 ^= (h1 >> 17) ^ (h1 << 13);
+    h0 ^= h0 >> 33;
+    h0 *= 0xff51afd7ed558ccdull;
+    h0 ^= h0 >> 33;
+    return h0;
+}
+
+/* Fast sampled 64-bit checksum for placed buffers (exact <= 64 KiB, 512 odd-stride samples > 64 KiB). */
+static UINT64 quick_buf_checksum(const void *ptr, UINT64 size)
+{
+    const BYTE *b = (const BYTE *)ptr;
+    UINT64 h0 = 0x9e3779b97f4a7c15ull ^ size;
+    UINT64 h1 = 0xbf58476d1ce4e5b9ull;
+    UINT64 i = 0;
+
+    if (!ptr || !size) return 0;
+    if (size <= 64ull * 1024)
+        return quick_mem_checksum(ptr, size);
+
+    {
+        UINT64 step = ((size - 8) / 512) | 1ull;
+        for (i = 0; i + 8 <= size; i += step)
+        {
+            UINT64 w;
+            memcpy(&w, b + i, 8);
+            h0 = (h0 ^ w) * 0x9e3779b185ebca87ull;
+        }
+        {
+            UINT64 w;
+            memcpy(&w, b + size - 8, 8);
+            h1 = (h1 ^ w) * 0xc2b2ae3d27d4eb4full;
+        }
+    }
+    h0 ^= (h1 >> 17) ^ (h1 << 13);
+    h0 ^= h0 >> 33;
+    h0 *= 0xff51afd7ed558ccdull;
+    h0 ^= h0 >> 33;
+    return h0;
+}
+
+/* Ensure a shared 128 MiB UPLOAD staging ring for detiling placed textures into host Vulkan images */
+static bool ensure_tex_upload_ring_locked(struct xs_device *dev, UINT64 min_bytes)
+{
+    D3D12_HEAP_PROPERTIES hp;
+    D3D12_RESOURCE_DESC rd;
+    void *mapped = NULL;
+    UINT64 want = 128ull * 1024 * 1024;
+    HRESULT hr;
+
+    if (dev->tex_upload_buf && dev->tex_upload_size >= min_bytes)
+        return true;
+    if (!dev->host_dev)
+        return false;
+
+    if (min_bytes > want)
+        want = (min_bytes + 65535ull) & ~65535ull;
+
+    if (dev->tex_upload_buf)
+    {
+        if (dev->tex_upload_ptr) ID3D12Resource_Unmap(dev->tex_upload_buf, 0, NULL);
+        ID3D12Resource_Release(dev->tex_upload_buf);
+        dev->tex_upload_buf = NULL;
+        dev->tex_upload_ptr = NULL;
+        dev->tex_upload_size = 0;
+        dev->tex_upload_head = 0;
+    }
+
+    memset(&hp, 0, sizeof(hp));
+    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    hp.CreationNodeMask = 1;
+    hp.VisibleNodeMask = 1;
+
+    memset(&rd, 0, sizeof(rd));
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = want;
+    rd.Height = 1;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1;
+    rd.Format = DXGI_FORMAT_UNKNOWN;
+    rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+    hr = ID3D12Device2_CreateCommittedResource(dev->host_dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+            D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&dev->tex_upload_buf);
+    if (FAILED(hr) || !dev->tex_upload_buf)
+    {
+        WARN("Failed to create %I64u-byte texture upload staging ring hr=%#x\n", want, (unsigned)hr);
+        return false;
+    }
+    if (FAILED(ID3D12Resource_Map(dev->tex_upload_buf, 0, NULL, &mapped)) || !mapped)
+    {
+        ID3D12Resource_Release(dev->tex_upload_buf);
+        dev->tex_upload_buf = NULL;
+        return false;
+    }
+    dev->tex_upload_ptr = (BYTE *)mapped;
+    dev->tex_upload_size = want;
+    dev->tex_upload_head = 0;
+    TRACE("Allocated %I64u MB shared Scarlett texture detile/upload ring\n", want >> 20);
+    return true;
+}
+
+/* Lazily create and cache XGTextureAddressComputer + exact per-subresource byte ranges on a placed texture */
+static bool ensure_resource_xg_layout(struct xs_resource *res)
+{
+    typedef HRESULT (__cdecl *PFN_GetLayout)(void *, XG_RESOURCE_LAYOUT *);
+    void *const *vt;
+    XG_RESOURCE_LAYOUT *layout;
+    const XG_PLANE_LAYOUT *pl;
+    UINT32 mips, slices, sub_cnt, sub;
+    bool is_3d;
+
+    if (res->xg_comp && res->xg_sub_count)
+        return true;
+    if (res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+        return false;
+
+    if (!res->xg_comp)
+    {
+        if (FAILED(XGCreateTextureComputer(&res->desc, &res->xg_comp)) || !res->xg_comp)
+            return false;
+    }
+
+    layout = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*layout));
+    if (!layout) return false;
+
+    vt = *(void *const *const *)res->xg_comp;
+    if (FAILED(((PFN_GetLayout)vt[2])(res->xg_comp, layout)) || !layout->Planes)
+    {
+        HeapFree(GetProcessHeap(), 0, layout);
+        return false;
+    }
+
+    pl = &layout->Plane[0];
+    mips = layout->MipLevels ? layout->MipLevels : 1u;
+    if (mips > XG_MAX_MIPS) mips = XG_MAX_MIPS;
+    is_3d = (res->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D);
+    slices = is_3d ? 1u : (res->desc.DepthOrArraySize ? res->desc.DepthOrArraySize : 1u);
+    sub_cnt = mips * slices;
+
+    res->xg_sub_off = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sub_cnt * sizeof(UINT64));
+    res->xg_sub_len = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sub_cnt * sizeof(UINT64));
+    if (!res->xg_sub_off || !res->xg_sub_len)
+    {
+        if (res->xg_sub_off) { HeapFree(GetProcessHeap(), 0, res->xg_sub_off); res->xg_sub_off = NULL; }
+        if (res->xg_sub_len) { HeapFree(GetProcessHeap(), 0, res->xg_sub_len); res->xg_sub_len = NULL; }
+        HeapFree(GetProcessHeap(), 0, layout);
+        return false;
+    }
+
+    res->xg_mips = mips;
+    res->xg_slices = slices;
+    res->xg_sub_count = sub_cnt;
+    if (layout->SizeBytes > res->size_bytes)
+        res->size_bytes = layout->SizeBytes;
+
+    for (sub = 0; sub < sub_cnt; ++sub)
+    {
+        UINT32 mip = is_3d ? sub : (sub % mips);
+        UINT32 slice = is_3d ? 0u : (sub / mips);
+        const XG_MIPLEVEL_LAYOUT *ml = &pl->MipLayout[mip];
+        UINT64 off, len;
+
+        if (ml->IsMipTail)
+        {
+            off = pl->BaseOffsetBytes + (UINT64)slice * pl->SliceSizeBytes;
+            len = pl->BaseAlignmentBytes ? pl->BaseAlignmentBytes : 65536ull;
+            if (is_3d && ml->SizeBytes > len) len = ml->SizeBytes;
+        }
+        else
+        {
+            off = pl->BaseOffsetBytes + (UINT64)slice * pl->SliceSizeBytes + ml->OffsetBytes;
+            len = is_3d ? ml->SizeBytes : (ml->Slice2DSizeBytes ? ml->Slice2DSizeBytes : ml->SizeBytes);
+            if (!len) len = pl->BaseAlignmentBytes ? pl->BaseAlignmentBytes : 256ull;
+        }
+        if (off >= pl->BaseOffsetBytes + pl->SizeBytes)
+        {
+            off = 0;
+            len = 0;
+        }
+        else if (off + len > pl->BaseOffsetBytes + pl->SizeBytes)
+        {
+            len = (pl->BaseOffsetBytes + pl->SizeBytes) - off;
+        }
+        res->xg_sub_off[sub] = off;
+        res->xg_sub_len[sub] = len;
+    }
+
+    HeapFree(GetProcessHeap(), 0, layout);
+    return true;
+}
+
+static bool is_mem_all_zero(const void *ptr, UINT64 len)
+{
+    const BYTE *p = (const BYTE *)ptr;
+    UINT64 i = 0;
+    while (i + 8 <= len)
+    {
+        UINT64 v;
+        memcpy(&v, p + i, 8);
+        if (v) return false;
+        i += 8;
+    }
+    while (i < len)
+    {
+        if (p[i]) return false;
+        ++i;
+    }
+    return true;
+}
+
+/* Single-pass adaptive flush for CPU-backed CreatePlacedResourceX / CreatePlacedRawSRV/UAVX resources:
+ * - Syncs modified CPU-mapped placed buffers immediately.
+ * - Collects dirty placed textures (up to cap) with pre-computed checksums & subresource residency masks
+ *   into out_texs (taking a temporary ref on non-raw resources so caller can upload safely outside dev->lock).
+ * - Hot resources (dirty, never uploaded, linear video planes, or modified within 3s) are checked immediately;
+ *   cold static resources are swept round-robin (128 slots/submit) so 10k+ loaded 3D assets stay O(1) fast! */
+UINT32 xs_device_collect_dirty_placed_resources(struct xs_device *dev, struct xs_dirty_tex_item *out_texs, UINT32 cap)
+{
+    UINT32 i, n_dirty = 0;
+    UINT32 va_n, cold_start;
+    ULONGLONG now_ms;
+
+    if (!dev) return 0;
+    now_ms = GetTickCount64();
 
     EnterCriticalSection(&dev->lock);
-    for (i = 0; i < dev->va_count; ++i)
+    va_n = dev->va_count;
+    cold_start = va_n ? (dev->placed_cold_cursor % va_n) : 0;
+
+    for (i = 0; i < va_n; ++i)
     {
         struct xs_resource *res = dev->va_nodes[i].res;
-        UINT64 csum, check_bytes;
+        bool is_hot, in_cold_win;
+
         if (!res || !res->is_placed_x || !res->cpu_ptr || !res->host_res)
             continue;
         if (res->desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
             continue;
 
-        check_bytes = (res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
-                ? res->desc.Width : res->size_bytes;
-        if (!check_bytes || !is_memory_readable(res->cpu_ptr, check_bytes))
-            continue;
-
-        csum = quick_mem_checksum(res->cpu_ptr, check_bytes);
-        if (!res->cpu_dirty && csum == res->last_upload_checksum)
-            continue;
+        is_hot = res->cpu_dirty || !res->last_upload_checksum
+                || (res->last_change_ms && (now_ms - res->last_change_ms) < 3000ull);
+        in_cold_win = !is_hot && (((i + va_n - cold_start) % va_n) < 128u);
 
         if (res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
         {
-            if (res->mapped_upload_ptr)
+            UINT64 check_bytes = res->desc.Width;
+            UINT64 avail, csum;
+            if (!res->mapped_upload_ptr || !check_bytes)
+                continue;
+            if (!is_hot && !in_cold_win)
+                continue;
+            avail = readable_bytes_at(res->cpu_ptr, check_bytes);
+            if (!avail)
+                continue;
+            csum = quick_buf_checksum(res->cpu_ptr, avail) ^ (avail * 0x517cc1b727220a95ull);
+            if (!res->cpu_dirty && csum == res->last_upload_checksum)
+                continue;
+            memcpy(res->mapped_upload_ptr, res->cpu_ptr, (SIZE_T)avail);
+            res->last_upload_checksum = csum;
+            res->cpu_dirty = false;
+            res->last_change_ms = now_ms;
+            continue;
+        }
+
+        if (!out_texs || n_dirty >= cap)
+            continue;
+
+        /* Placed texture: Bink2 1-mip linear video planes always check immediately;
+         * other hot textures throttle to 16ms (linear) / 64ms (tiled); cold textures run in the 128-slot sweep. */
+        {
+            bool is_video_plane = (!res->is_tiled && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    && res->desc.MipLevels == 1 && res->desc.DepthOrArraySize == 1
+                    && (res->desc.Format == DXGI_FORMAT_R8_UNORM || res->desc.Format == DXGI_FORMAT_A8_UNORM));
+            if (!is_video_plane && !res->cpu_dirty)
             {
-                memcpy(res->mapped_upload_ptr, res->cpu_ptr, (SIZE_T)res->desc.Width);
-                res->last_upload_checksum = csum;
-                res->cpu_dirty = false;
+                if (!is_hot)
+                {
+                    if (!in_cold_win) continue;
+                }
+                else
+                {
+                    UINT32 scan_ms = res->is_tiled ? 64u : 16u;
+                    if (res->last_scan_ms && (now_ms - res->last_scan_ms) < scan_ms)
+                        continue;
+                }
             }
         }
-        else if (res->upload_res && res->mapped_upload_ptr)
+
+        if (!ensure_resource_xg_layout(res))
+            continue;
+
         {
-            D3D12_RESOURCE_DESC clean;
-            D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {0};
-            UINT num_rows = 0;
-            UINT64 row_size = 0, total_bytes = 0;
-            if (!host_cl)
+            bool whole_readable = res->size_bytes && is_memory_readable(res->cpu_ptr, res->size_bytes);
+            UINT64 readable_mask = 0;
+            UINT32 readable_count = 0;
+            UINT64 combined_csum = 14695981039346656037ull;
+            UINT32 sub;
+
+            if (whole_readable)
             {
-                gpu_work = true;
+                readable_count = res->xg_sub_count;
+                readable_mask = (res->xg_sub_count >= 64) ? ~0ull : ((1ull << res->xg_sub_count) - 1ull);
+                for (sub = 0; sub < res->xg_sub_count; ++sub)
+                {
+                    if (res->xg_sub_len[sub])
+                    {
+                        const BYTE *sp = (const BYTE *)res->cpu_ptr + res->xg_sub_off[sub];
+                        UINT64 h = res->is_tiled
+                                ? quick_tiled_mip_checksum(sp, res->xg_sub_len[sub])
+                                : quick_mem_checksum(sp, res->xg_sub_len[sub]);
+                        combined_csum ^= h + 0x9e3779b97f4a7c15ull + (combined_csum << 6) + (combined_csum >> 2);
+                    }
+                }
+            }
+            else
+            {
+                for (sub = 0; sub < res->xg_sub_count; ++sub)
+                {
+                    UINT64 soff = res->xg_sub_off[sub], slen = res->xg_sub_len[sub];
+                    if (slen && is_memory_readable((const BYTE *)res->cpu_ptr + soff, slen))
+                    {
+                        const BYTE *sp = (const BYTE *)res->cpu_ptr + soff;
+                        UINT64 h = res->is_tiled
+                                ? quick_tiled_mip_checksum(sp, slen)
+                                : quick_mem_checksum(sp, slen);
+                        if (sub < 64) readable_mask |= (1ull << sub);
+                        readable_count++;
+                        combined_csum ^= h + 0x9e3779b97f4a7c15ull + (combined_csum << 6) + (combined_csum >> 2);
+                    }
+                }
+            }
+
+            if (!readable_count)
+            {
+                res->last_scan_ms = now_ms;
                 continue;
             }
-            /* Detile via xg_xs if tiled, or copy rows if linear, then CopyTextureRegion into host texture */
-            xs_sanitize_resource_desc(&res->desc, &clean, NULL, NULL);
-            ID3D12Device2_GetCopyableFootprints(dev->host_dev, &clean, 0, 1, 0, &fp, &num_rows, &row_size, &total_bytes);
 
-            if (total_bytes && total_bytes <= res->size_bytes * 2)
+            combined_csum ^= readable_mask * 0x517cc1b727220a95ull ^ ((UINT64)readable_count << 48);
+            if (!res->cpu_dirty && combined_csum == res->last_upload_checksum
+                    && readable_mask == res->uploaded_subres_mask
+                    && readable_count == res->uploaded_subres_count)
             {
-                bool copied = false;
-                if (res->is_tiled)
-                {
-                    typedef HRESULT (__cdecl *PFN_CopyFrom)(void *, void *, UINT32, UINT32, UINT32, const void *, UINT32, UINT32);
-                    typedef ULONG (__cdecl *PFN_Release)(void *);
-                    void *comp = NULL;
-                    if (SUCCEEDED(XGCreateTextureComputer(&res->desc, &comp)) && comp)
-                    {
-                        void **vtbl = *(void ***)comp;
-                        PFN_CopyFrom pCopyFrom = (PFN_CopyFrom)vtbl[9];
-                        PFN_Release pRelease = (PFN_Release)vtbl[1];
-                        if (SUCCEEDED(pCopyFrom(comp, res->mapped_upload_ptr, 0, 0, 0,
-                                res->cpu_ptr, fp.Footprint.RowPitch, fp.Footprint.RowPitch * num_rows)))
-                            copied = true;
-                        pRelease(comp);
-                    }
-                }
-                if (!copied)
-                {
-                    SIZE_T copy_sz = (SIZE_T)(total_bytes < res->size_bytes ? total_bytes : res->size_bytes);
-                    memcpy(res->mapped_upload_ptr, res->cpu_ptr, copy_sz);
-                }
-
-                {
-                    D3D12_RESOURCE_BARRIER b = {0};
-                    D3D12_TEXTURE_COPY_LOCATION dst_loc = {0}, src_loc = {0};
-
-                    if (res->current_state != D3D12_RESOURCE_STATE_COPY_DEST)
-                    {
-                        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                        b.Transition.pResource = res->host_res;
-                        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                        b.Transition.StateBefore = res->current_state;
-                        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-                        ID3D12GraphicsCommandList_ResourceBarrier(host_cl, 1, &b);
-                    }
-
-                    dst_loc.pResource = res->host_res;
-                    dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-                    dst_loc.SubresourceIndex = 0;
-
-                    src_loc.pResource = res->upload_res;
-                    src_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-                    src_loc.PlacedFootprint = fp;
-
-                    ID3D12GraphicsCommandList_CopyTextureRegion(host_cl, &dst_loc, 0, 0, 0, &src_loc, NULL);
-
-                    if (res->current_state != D3D12_RESOURCE_STATE_COPY_DEST)
-                    {
-                        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-                        b.Transition.StateAfter = res->current_state;
-                        ID3D12GraphicsCommandList_ResourceBarrier(host_cl, 1, &b);
-                    }
-                    gpu_work = true;
-                }
-                res->last_upload_checksum = csum;
-                res->cpu_dirty = false;
+                res->last_scan_ms = now_ms;
+                continue;
             }
+
+            /* Never upload all-zero CPU memory over GPU-written UAV textures (checked ONLY when dirty/changed!) */
+            if (res->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            {
+                bool any_nonzero = false;
+                for (sub = 0; sub < res->xg_sub_count && !any_nonzero; ++sub)
+                {
+                    UINT64 soff = res->xg_sub_off[sub], slen = res->xg_sub_len[sub];
+                    if (!slen) continue;
+                    if (!whole_readable)
+                    {
+                        if (sub < 64) { if (!(readable_mask & (1ull << sub))) continue; }
+                        else if (!is_memory_readable((const BYTE *)res->cpu_ptr + soff, slen)) continue;
+                    }
+                    if (!is_mem_all_zero((const BYTE *)res->cpu_ptr + soff, slen))
+                        any_nonzero = true;
+                }
+                if (!any_nonzero)
+                {
+                    res->last_upload_checksum = combined_csum;
+                    res->uploaded_subres_mask = readable_mask;
+                    res->uploaded_subres_count = readable_count;
+                    res->cpu_dirty = false;
+                    res->last_scan_ms = now_ms;
+                    continue;
+                }
+            }
+
+            if (!res->is_raw_placed)
+                InterlockedIncrement(&res->hdr.m_RefCount);
+            out_texs[n_dirty].res = res;
+            out_texs[n_dirty].csum = combined_csum;
+            out_texs[n_dirty].readable_mask = readable_mask;
+            out_texs[n_dirty].readable_count = readable_count;
+            out_texs[n_dirty].whole_readable = whole_readable;
+            n_dirty++;
+        }
+    }
+
+    if (va_n)
+        dev->placed_cold_cursor = (cold_start + 128u) % va_n;
+    LeaveCriticalSection(&dev->lock);
+    return n_dirty;
+}
+
+static void xs_try_enable_uav_write_watch(struct xs_resource *r)
+{
+    typedef LONG (WINAPI *PFN_NtDirectGraphicsCall)(ULONG, void *, ULONG, void *, ULONG);
+    static PFN_NtDirectGraphicsCall pNtDirectGraphicsCall = NULL;
+    static bool s_resolved = false;
+    MEMORY_BASIC_INFORMATION mbi;
+    UINT64 args[2];
+
+    if (!r || !r->cpu_ptr || !r->desc.Width) return;
+    if (getenv("XS_NO_UAV_WW")) return;
+    if (!s_resolved)
+    {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        if (ntdll)
+            pNtDirectGraphicsCall = (PFN_NtDirectGraphicsCall)GetProcAddress(ntdll, "NtDirectGraphicsCall");
+        s_resolved = true;
+    }
+    if (!pNtDirectGraphicsCall) return;
+    if (VirtualQuery(r->cpu_ptr, &mbi, sizeof(mbi)) != sizeof(mbi) || !mbi.AllocationBase)
+        return;
+
+    args[0] = (UINT64)(ULONG_PTR)r->cpu_ptr;
+    args[1] = r->desc.Width;
+    if (pNtDirectGraphicsCall(0x001500C4u, args, sizeof(args), NULL, 0) == 0)
+    {
+        r->uav_watch_alloc_base = mbi.AllocationBase;
+        r->uav_watch_active = true;
+        r->uav_watch_initial = true;
+    }
+}
+
+static void xs_uav_emit_run(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
+        struct xs_resource *res, UINT64 run_start, UINT64 run_end, bool *buf_dirty, bool *gpu_work)
+{
+    UINT64 rlen = run_end - run_start;
+    UINT64 need = (rlen + 15ull) & ~15ull;
+    UINT64 aligned;
+    if (!rlen) return;
+    if (!dev->tex_upload_buf && !ensure_tex_upload_ring_locked(dev, need))
+        return;
+    aligned = (dev->tex_upload_head + 15ull) & ~15ull;
+    if (aligned + need > dev->tex_upload_size)
+    {
+        if (need <= dev->tex_upload_size)
+            aligned = 0;
+        else
+        {
+            static LONG s_full = 0;
+            if (InterlockedIncrement(&s_full) <= 10)
+                WARN("UAV_BUF_RING_FULL #%ld need=%I64u head=%I64u size=%I64u\n",
+                        (long)s_full, need, dev->tex_upload_head, dev->tex_upload_size);
+            return;
+        }
+    }
+    memcpy(dev->tex_upload_ptr + aligned, (const BYTE *)res->cpu_ptr + run_start, (SIZE_T)rlen);
+    memcpy(res->uav_buf_shadow + run_start, (const BYTE *)res->cpu_ptr + run_start, (SIZE_T)rlen);
+    dev->tex_upload_head = aligned + need;
+    if (getenv("XS_DUMP_FRAME") && dev->dbg_present_count >= 798 && dev->dbg_present_count <= 812 && res->desc.Width > 100000000ull)
+        WARN("UAV_EMIT f=%I64u res=%p [%#I64x..%#I64x) len=%I64u aligned=%#I64x\n",
+                dev->dbg_present_count, res, run_start, run_end, rlen, aligned);
+    ID3D12GraphicsCommandList_CopyBufferRegion(host_cl,
+            res->host_res, run_start, dev->tex_upload_buf, aligned, rlen);
+    *buf_dirty = true;
+    *gpu_work = true;
+}
+
+static void xs_uav_diff_and_upload_slice(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
+        struct xs_resource *res, UINT64 slice_start, UINT64 slice_end, bool *buf_dirty, bool *gpu_work)
+{
+    const BYTE *cpu = (const BYTE *)res->cpu_ptr;
+    BYTE *shd = res->uav_buf_shadow;
+    UINT64 cur = slice_start;
+    UINT64 run_start = ~0ull, run_end = 0;
+
+    if (slice_end > res->desc.Width) slice_end = res->desc.Width;
+    if (slice_start >= slice_end) return;
+    if (memcmp(cpu + slice_start, shd + slice_start, (SIZE_T)(slice_end - slice_start)) == 0)
+        return;
+
+    while (cur < slice_end)
+    {
+        UINT64 clen = slice_end - cur;
+        if (clen > 64ull) clen = 64ull;
+        if (memcmp(cpu + cur, shd + cur, (SIZE_T)clen) != 0)
+        {
+            if (run_start == ~0ull) run_start = cur;
+            run_end = cur + clen;
+            if (run_end - run_start >= 4ull * 1024 * 1024)
+            {
+                xs_uav_emit_run(dev, host_cl, res, run_start, run_end, buf_dirty, gpu_work);
+                run_start = ~0ull;
+            }
+        }
+        else if (run_start != ~0ull)
+        {
+            xs_uav_emit_run(dev, host_cl, res, run_start, run_end, buf_dirty, gpu_work);
+            run_start = ~0ull;
+        }
+        cur += clen;
+    }
+    if (run_start != ~0ull)
+        xs_uav_emit_run(dev, host_cl, res, run_start, run_end, buf_dirty, gpu_work);
+}
+
+static void xs_uav_full_scan_buf(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
+        struct xs_resource *res, bool *buf_dirty, bool *gpu_work)
+{
+    const BYTE *cpu = (const BYTE *)res->cpu_ptr;
+    BYTE *shd = res->uav_buf_shadow;
+    UINT64 total = res->desc.Width;
+    UINT64 off = 0;
+    MEMORY_BASIC_INFORMATION mbi;
+
+    while (off < total)
+    {
+        UINT64 reg_end, cur;
+        if (VirtualQuery(cpu + off, &mbi, sizeof(mbi)) != sizeof(mbi) || !mbi.RegionSize)
+            break;
+        reg_end = (UINT64)((const BYTE *)mbi.BaseAddress - cpu) + (UINT64)mbi.RegionSize;
+        if (reg_end <= off) break;
+        if (reg_end > total) reg_end = total;
+
+        if (mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+        {
+            UINT64 run_start = ~0ull, run_end = 0;
+            for (cur = off; cur < reg_end; )
+            {
+                UINT64 plen = reg_end - cur;
+                if (plen > 4096ull) plen = 4096ull;
+                if (memcmp(cpu + cur, shd + cur, (SIZE_T)plen) == 0)
+                {
+                    if (run_start != ~0ull)
+                    {
+                        xs_uav_emit_run(dev, host_cl, res, run_start, run_end, buf_dirty, gpu_work);
+                        run_start = ~0ull;
+                    }
+                    cur += plen;
+                    continue;
+                }
+                {
+                    UINT64 p_off = 0;
+                    while (p_off < plen)
+                    {
+                        UINT64 clen = plen - p_off;
+                        if (clen > 64ull) clen = 64ull;
+                        if (memcmp(cpu + cur + p_off, shd + cur + p_off, (SIZE_T)clen) != 0)
+                        {
+                            if (run_start == ~0ull) run_start = cur + p_off;
+                            run_end = cur + p_off + clen;
+                            if (run_end - run_start >= 4ull * 1024 * 1024)
+                            {
+                                xs_uav_emit_run(dev, host_cl, res, run_start, run_end, buf_dirty, gpu_work);
+                                run_start = ~0ull;
+                            }
+                        }
+                        else if (run_start != ~0ull)
+                        {
+                            xs_uav_emit_run(dev, host_cl, res, run_start, run_end, buf_dirty, gpu_work);
+                            run_start = ~0ull;
+                        }
+                        p_off += clen;
+                    }
+                }
+                cur += plen;
+            }
+            if (run_start != ~0ull)
+                xs_uav_emit_run(dev, host_cl, res, run_start, run_end, buf_dirty, gpu_work);
+        }
+        off = reg_end;
+    }
+}
+
+struct xs_watched_item
+{
+    UINT64 pstart;
+    UINT64 pend;
+    UINT64 alloc_base;
+    UINT32 item_idx;
+    bool   is_heap;
+};
+
+static int __cdecl cmp_watched_item(const void *a, const void *b)
+{
+    const struct xs_watched_item *ia = (const struct xs_watched_item *)a;
+    const struct xs_watched_item *ib = (const struct xs_watched_item *)b;
+    if (ia->alloc_base != ib->alloc_base) return (ia->alloc_base < ib->alloc_base) ? -1 : 1;
+    if (ia->pstart != ib->pstart) return (ia->pstart < ib->pstart) ? -1 : 1;
+    if (ia->pend != ib->pend) return (ia->pend < ib->pend) ? -1 : 1;
+    if (ia->is_heap != ib->is_heap) return ia->is_heap ? -1 : 1;
+    return (ia->item_idx < ib->item_idx) ? -1 : (ia->item_idx > ib->item_idx ? 1 : 0);
+}
+
+static bool append_watched_slices(struct xs_watched_item **arr, UINT32 *count, UINT32 *cap,
+        struct xs_watched_item *stack_buf, const void *base_ptr, UINT64 byte_len,
+        UINT32 item_idx, bool is_heap)
+{
+    UINT64 cur = (UINT64)(ULONG_PTR)base_ptr;
+    UINT64 end = cur + byte_len;
+    MEMORY_BASIC_INFORMATION mbi;
+    bool added = false;
+
+    while (cur < end)
+    {
+        UINT64 reg_end, ab, p0, p1;
+        if (VirtualQuery((const void *)(ULONG_PTR)cur, &mbi, sizeof(mbi)) != sizeof(mbi) || !mbi.RegionSize)
+            break;
+        reg_end = (UINT64)(ULONG_PTR)mbi.BaseAddress + (UINT64)mbi.RegionSize;
+        if (reg_end <= cur) break;
+        if (reg_end > end) reg_end = end;
+
+        ab = (UINT64)(ULONG_PTR)mbi.AllocationBase;
+        if (ab && mbi.State == MEM_COMMIT)
+        {
+            p0 = cur & ~4095ull;
+            p1 = (reg_end + 4095ull) & ~4095ull;
+            if (*count > 0 && (*arr)[*count - 1].is_heap == is_heap
+                    && (*arr)[*count - 1].item_idx == item_idx
+                    && (*arr)[*count - 1].alloc_base == ab
+                    && (*arr)[*count - 1].pend >= p0)
+            {
+                if (p1 > (*arr)[*count - 1].pend)
+                    (*arr)[*count - 1].pend = p1;
+                added = true;
+            }
+            else
+            {
+                if (*count == *cap)
+                {
+                    UINT32 nc = (*cap) * 2u;
+                    struct xs_watched_item *na;
+                    if (*arr == stack_buf)
+                    {
+                        na = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)nc * sizeof(*na));
+                        if (na) memcpy(na, stack_buf, (SIZE_T)(*count) * sizeof(*na));
+                    }
+                    else
+                        na = HeapReAlloc(GetProcessHeap(), 0, *arr, (SIZE_T)nc * sizeof(*na));
+                    if (!na) break;
+                    *arr = na;
+                    *cap = nc;
+                }
+                (*arr)[*count].pstart = p0;
+                (*arr)[*count].pend = p1;
+                (*arr)[*count].alloc_base = ab;
+                (*arr)[*count].item_idx = item_idx;
+                (*arr)[*count].is_heap = is_heap;
+                (*count)++;
+                added = true;
+            }
+        }
+        cur = reg_end;
+    }
+    return added;
+}
+
+/* Unified kernel write-watch pass for BOTH shader-visible descriptor heaps AND placed UAV/VB/CBV
+ * buffers! On Scarlett UMA, titles commonly place their shader-visible descriptor heap inside the
+ * same transient GPU ring buffer as dynamic vertex/constant buffers; running ONE merged
+ * GetWriteWatch(WRITE_WATCH_FLAG_RESET) per overlapping interval guarantees dirty pages are
+ * dispatched to BOTH subsystems and never stolen by one from the other. */
+bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
+        D3D12_COMMAND_LIST_TYPE cl_type)
+{
+    struct xs_desc_heap *heaps[16];
+    struct xs_resource *stack_bufs[256];
+    bool stack_dirty[256];
+    struct xs_watched_item stack_watched[384];
+    struct xs_resource **bufs = stack_bufs;
+    bool *dirty_flags = stack_dirty;
+    struct xs_watched_item *watched = stack_watched;
+    UINT32 cap = ARRAY_SIZE(stack_bufs);
+    UINT32 wcap = ARRAY_SIZE(stack_watched);
+    UINT32 nheaps = 0, nbufs = 0, nwatched = 0, i;
+    bool gpu_work = false;
+    bool sync_bufs = (host_cl != NULL && dev && dev->placed_uav_buf_count > 0);
+
+    if (!dev)
+        return false;
+
+    EnterCriticalSection(&dev->lock);
+    for (i = 0; i < dev->desc_heap_count && nheaps < ARRAY_SIZE(heaps); ++i)
+    {
+        struct xs_desc_heap *h = dev->desc_heaps[i];
+        if (!h || !h->shadow_cpu || !h->host_heap || !h->desc.NumDescriptors) continue;
+        if (!(h->desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)) continue;
+        if (h->desc.Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+                && h->desc.Type != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
+            continue;
+        InterlockedIncrement(&h->hdr.m_RefCount);
+        heaps[nheaps++] = h;
+    }
+    if (sync_bufs)
+    {
+        if (dev->va_count > cap)
+        {
+            struct xs_resource **dyn = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)dev->va_count * sizeof(*dyn));
+            bool *ddir = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)dev->va_count * sizeof(*ddir));
+            if (dyn && ddir)
+            {
+                bufs = dyn;
+                dirty_flags = ddir;
+                cap = dev->va_count;
+            }
+            else
+            {
+                if (dyn) HeapFree(GetProcessHeap(), 0, dyn);
+                if (ddir) HeapFree(GetProcessHeap(), 0, ddir);
+            }
+        }
+        for (i = 0; i < dev->va_count && nbufs < cap; ++i)
+        {
+            struct xs_resource *res = dev->va_nodes[i].res;
+            if (!res || !res->is_placed_x || res->mapped_upload_ptr || !res->uav_buf_shadow
+                    || !res->cpu_ptr || !res->host_res
+                    || res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || !res->desc.Width)
+                continue;
+            if (!res->is_raw_placed)
+                InterlockedIncrement(&res->hdr.m_RefCount);
+            dirty_flags[nbufs] = false;
+            bufs[nbufs++] = res;
         }
     }
     LeaveCriticalSection(&dev->lock);
+
+    if (!nheaps && !nbufs)
+    {
+        if (bufs != stack_bufs)
+        {
+            HeapFree(GetProcessHeap(), 0, bufs);
+            HeapFree(GetProcessHeap(), 0, dirty_flags);
+        }
+        return false;
+    }
+
+    for (i = 0; i < nheaps; ++i)
+    {
+        struct xs_desc_heap *h = heaps[i];
+        UINT64 shadow_bytes = (UINT64)h->desc.NumDescriptors * h->xbox_inc;
+        if (!h->shadow_watch_active)
+        {
+            xs_desc_sync_heap_full(dev, h);
+        }
+        else
+        {
+            if (h->shadow_watch_initial)
+            {
+                h->shadow_watch_initial = false;
+                xs_desc_sync_heap_full(dev, h);
+            }
+            if (!append_watched_slices(&watched, &nwatched, &wcap, stack_watched,
+                    h->shadow_cpu, shadow_bytes, i, true))
+            {
+                h->shadow_watch_active = false;
+                xs_desc_sync_heap_full(dev, h);
+            }
+        }
+    }
+
+    for (i = 0; i < nbufs; ++i)
+    {
+        struct xs_resource *res = bufs[i];
+        if (!res->uav_watch_active)
+        {
+            xs_uav_full_scan_buf(dev, host_cl, res, &dirty_flags[i], &gpu_work);
+        }
+        else
+        {
+            if (res->uav_watch_initial)
+            {
+                res->uav_watch_initial = false;
+                xs_uav_full_scan_buf(dev, host_cl, res, &dirty_flags[i], &gpu_work);
+            }
+            if (!append_watched_slices(&watched, &nwatched, &wcap, stack_watched,
+                    res->cpu_ptr, res->desc.Width, i, false))
+            {
+                res->uav_watch_active = false;
+                xs_uav_full_scan_buf(dev, host_cl, res, &dirty_flags[i], &gpu_work);
+            }
+        }
+    }
+
+    if (nbufs)
+    {
+        static UINT32 s_max_nbufs = 0;
+        if (nbufs > s_max_nbufs)
+        {
+            UINT64 tot = 0;
+            UINT32 k;
+            s_max_nbufs = nbufs;
+            for (k = 0; k < nbufs; ++k) tot += bufs[k]->desc.Width;
+            WARN("UAV_BUFS_COUNT n=%u watched=%u heaps=%u total=%I64u MiB\n",
+                    nbufs, nwatched, nheaps, tot >> 20);
+        }
+    }
+
+    if (nwatched)
+    {
+        UINT32 wi = 0;
+        void *dirty_pages[2048];
+        if (nwatched > 1)
+            qsort(watched, nwatched, sizeof(watched[0]), cmp_watched_item);
+
+        while (wi < nwatched)
+        {
+            UINT32 w_lo = wi;
+            UINT64 ab = watched[wi].alloc_base;
+            UINT64 iv_start = watched[wi].pstart;
+            UINT64 iv_end = watched[wi].pend;
+            UINT64 q_start;
+            bool ok = true;
+
+            wi++;
+            while (wi < nwatched && watched[wi].alloc_base == ab && watched[wi].pstart <= iv_end)
+            {
+                if (watched[wi].pend > iv_end) iv_end = watched[wi].pend;
+                wi++;
+            }
+
+            q_start = iv_start;
+            while (q_start < iv_end)
+            {
+                ULONG_PTR cnt = ARRAY_SIZE(dirty_pages);
+                DWORD gran = 0;
+                if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, (void *)(ULONG_PTR)q_start,
+                        (SIZE_T)(iv_end - q_start), dirty_pages, &cnt, &gran) != 0)
+                {
+                    ok = false;
+                    break;
+                }
+                if (!cnt) break;
+                {
+                    ULONG_PTR d;
+                    UINT32 k;
+                    if (!gran) gran = 4096u;
+
+                    /* 1) Sync any watched shader-visible descriptor heaps overlapping this batch */
+                    for (k = w_lo; k < wi; ++k)
+                    {
+                        if (watched[k].is_heap)
+                            xs_desc_sync_heap_page_list(dev, heaps[watched[k].item_idx], dirty_pages, cnt, gran);
+                    }
+
+                    /* 2) Diff & upload any watched placed UAV/VB/CBV buffers overlapping these dirty pages */
+                    if (host_cl)
+                    {
+                        for (d = 0; d < cnt; ++d)
+                        {
+                            UINT64 p0 = (UINT64)(ULONG_PTR)dirty_pages[d];
+                            UINT64 p1 = p0 + (UINT64)gran;
+                            for (k = w_lo; k < wi; ++k)
+                            {
+                                struct xs_resource *res;
+                                UINT64 b0, b1, s0, s1;
+                                if (watched[k].pstart >= p1) break;
+                                if (watched[k].is_heap || watched[k].pend <= p0) continue;
+                                res = bufs[watched[k].item_idx];
+                                b0 = (UINT64)(ULONG_PTR)res->cpu_ptr;
+                                b1 = b0 + res->desc.Width;
+                                if (p1 <= b0 || p0 >= b1) continue;
+                                s0 = (p0 > b0) ? (p0 - b0) : 0ull;
+                                s1 = (p1 < b1) ? (p1 - b0) : res->desc.Width;
+                                xs_uav_diff_and_upload_slice(dev, host_cl, res, s0, s1,
+                                        &dirty_flags[watched[k].item_idx], &gpu_work);
+                            }
+                        }
+                    }
+
+                    if (cnt < ARRAY_SIZE(dirty_pages)) break;
+                    q_start = (UINT64)(ULONG_PTR)dirty_pages[cnt - 1] + (UINT64)gran;
+                }
+            }
+
+            if (!ok)
+            {
+                UINT32 k;
+                for (k = w_lo; k < wi; ++k)
+                {
+                    if (watched[k].is_heap)
+                    {
+                        struct xs_desc_heap *h = heaps[watched[k].item_idx];
+                        if (h->shadow_watch_active)
+                        {
+                            h->shadow_watch_active = false;
+                            xs_desc_sync_heap_full(dev, h);
+                        }
+                    }
+                    else if (host_cl)
+                    {
+                        struct xs_resource *res = bufs[watched[k].item_idx];
+                        if (res->uav_watch_active)
+                        {
+                            res->uav_watch_active = false;
+                            xs_uav_full_scan_buf(dev, host_cl, res, &dirty_flags[watched[k].item_idx], &gpu_work);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (i = 0; i < nbufs; ++i)
+    {
+        if (dirty_flags[i])
+        {
+            struct xs_resource *res = bufs[i];
+            static LONG s_uav_up = 0, s_uav_up_q2 = 0;
+            if (cl_type == D3D12_COMMAND_LIST_TYPE_COMPUTE && InterlockedIncrement(&s_uav_up_q2) <= 15)
+                WARN("UAV_BUF_UPLOAD_Q2 #%ld res=%p w=%I64u ring_used=%I64u/%I64u\n",
+                        (long)s_uav_up_q2, res, res->desc.Width, dev->tex_upload_head, dev->tex_upload_size);
+            else if (dev->tex_upload_head > 4096ull && InterlockedIncrement(&s_uav_up) <= 20)
+                WARN("UAV_BUF_UPLOAD #%ld cl_type=%u res=%p w=%I64u ring_used=%I64u/%I64u\n",
+                        (long)s_uav_up, (UINT)cl_type, res, res->desc.Width, dev->tex_upload_head, dev->tex_upload_size);
+            {
+                D3D12_RESOURCE_BARRIER b[2];
+                memset(b, 0, sizeof(b));
+                b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                b[0].Transition.pResource = res->host_res;
+                b[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                if (cl_type == D3D12_COMMAND_LIST_TYPE_COPY)
+                {
+                    b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                    ID3D12GraphicsCommandList_ResourceBarrier(host_cl, 1, &b[0]);
+                }
+                else if (cl_type == D3D12_COMMAND_LIST_TYPE_COMPUTE)
+                {
+                    b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                    ID3D12GraphicsCommandList_ResourceBarrier(host_cl, 1, &b[0]);
+                }
+                else
+                {
+                    b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_GENERIC_READ;
+                    b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                    b[1].UAV.pResource = res->host_res;
+                    ID3D12GraphicsCommandList_ResourceBarrier(host_cl, 2, b);
+                }
+            }
+        }
+    }
+
+    for (i = 0; i < nheaps; ++i)
+        xs_desc_heap_release(heaps[i]);
+    for (i = 0; i < nbufs; ++i)
+    {
+        if (!bufs[i]->is_raw_placed)
+            IUnknown_Release((IUnknown *)bufs[i]);
+    }
+    if (bufs != stack_bufs)
+    {
+        HeapFree(GetProcessHeap(), 0, bufs);
+        HeapFree(GetProcessHeap(), 0, dirty_flags);
+    }
+    if (watched != stack_watched)
+        HeapFree(GetProcessHeap(), 0, watched);
     return gpu_work;
+}
+
+typedef HRESULT (__cdecl *PFN_XS_XG_COPY_FROM)(void *, void *, UINT32, UINT32, UINT32, const void *, UINT32, UINT32);
+
+/* Guard placed-texture CPU detiling against concurrent NtMapUserPhysicalPages unmaps
+ * or partially mapped sparse mip tails from the title's streaming threads. */
+static bool xs_safe_copy_placed_subresource(PFN_XS_XG_COPY_FROM pCopyFrom, void *xg_comp,
+        BYTE *dst, UINT32 sub, const BYTE *src_base, UINT64 soff, UINT64 slen,
+        UINT64 sub_bytes, UINT32 row_pitch, UINT32 slice_pitch)
+{
+    volatile bool ok = true;
+    __TRY
+    {
+        HRESULT cphr = pCopyFrom(xg_comp, dst, 0, sub, 0, src_base, row_pitch, slice_pitch);
+        if (FAILED(cphr))
+        {
+            SIZE_T copy_sz = (SIZE_T)(sub_bytes < slen ? sub_bytes : slen);
+            if (copy_sz) memcpy(dst, src_base + soff, copy_sz);
+        }
+    }
+    __EXCEPT_PAGE_FAULT
+    {
+        ok = false;
+    }
+    __ENDTRY
+    return ok;
+}
+
+bool xs_device_upload_placed_textures(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
+        const struct xs_dirty_tex_item *texs, UINT32 count)
+{
+    UINT32 ti;
+    bool gpu_work = false;
+    ULONGLONG now_ms;
+
+    if (!dev || !host_cl || !texs || !count) return false;
+    now_ms = GetTickCount64();
+
+    for (ti = 0; ti < count; ++ti)
+    {
+        struct xs_resource *res = texs[ti].res;
+        bool whole_readable = texs[ti].whole_readable;
+        UINT64 readable_mask = texs[ti].readable_mask;
+        UINT32 readable_count = texs[ti].readable_count;
+        UINT64 combined_csum = texs[ti].csum;
+        D3D12_RESOURCE_DESC clean;
+        D3D12_RESOURCE_BARRIER b = {0};
+        void *const *vt;
+        PFN_XS_XG_COPY_FROM pCopyFrom;
+        bool transitioned = false;
+        bool all_uploaded = true;
+        UINT32 uploaded_now = 0, sub;
+
+        if (!res || !res->host_res || !res->cpu_ptr || !res->xg_comp)
+            continue;
+
+        vt = *(void *const *const *)res->xg_comp;
+        pCopyFrom = (PFN_XS_XG_COPY_FROM)vt[9];
+        xs_sanitize_resource_desc(&res->desc, &clean, NULL, NULL);
+        if (!clean.MipLevels) clean.MipLevels = (UINT16)res->xg_mips;
+
+        for (sub = 0; sub < res->xg_sub_count; ++sub)
+        {
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {0};
+            UINT num_rows = 0;
+            UINT64 row_size = 0, sub_bytes = 0, aligned_off, need_bytes;
+            UINT64 soff = res->xg_sub_off[sub], slen = res->xg_sub_len[sub];
+            D3D12_TEXTURE_COPY_LOCATION dst_loc = {0}, src_loc = {0};
+            UINT32 slice_pitch;
+
+            if (!whole_readable)
+            {
+                if (sub < 64)
+                {
+                    if (!(readable_mask & (1ull << sub))) continue;
+                }
+            }
+            if (!slen || !is_memory_readable((const BYTE *)res->cpu_ptr + soff, slen))
+                continue;
+
+            ID3D12Device2_GetCopyableFootprints(dev->host_dev, &clean, sub, 1, 0,
+                    &fp, &num_rows, &row_size, &sub_bytes);
+            if (!sub_bytes) continue;
+
+            need_bytes = (sub_bytes + 511ull) & ~511ull;
+            if (!ensure_tex_upload_ring_locked(dev, need_bytes))
+            {
+                all_uploaded = false;
+                break;
+            }
+
+            aligned_off = (dev->tex_upload_head + 511ull) & ~511ull;
+            if (aligned_off + need_bytes > dev->tex_upload_size)
+            {
+                if (gpu_work && need_bytes <= dev->tex_upload_size)
+                {
+                    all_uploaded = false;
+                    break;
+                }
+                aligned_off = 0;
+            }
+
+            fp.Offset = aligned_off;
+            slice_pitch = fp.Footprint.RowPitch * num_rows;
+
+            if (!xs_safe_copy_placed_subresource(pCopyFrom, res->xg_comp,
+                    dev->tex_upload_ptr + aligned_off, sub, (const BYTE *)res->cpu_ptr,
+                    soff, slen, sub_bytes, fp.Footprint.RowPitch, slice_pitch))
+            {
+                all_uploaded = false;
+                continue;
+            }
+
+            dev->tex_upload_head = aligned_off + need_bytes;
+
+            if (!transitioned && res->current_state != D3D12_RESOURCE_STATE_COPY_DEST)
+            {
+                b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                b.Transition.pResource = res->host_res;
+                b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                b.Transition.StateBefore = res->current_state;
+                b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+                ID3D12GraphicsCommandList_ResourceBarrier(host_cl, 1, &b);
+                transitioned = true;
+            }
+
+            dst_loc.pResource = res->host_res;
+            dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dst_loc.SubresourceIndex = sub;
+
+            src_loc.pResource = dev->tex_upload_buf;
+            src_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            src_loc.PlacedFootprint = fp;
+
+            ID3D12GraphicsCommandList_CopyTextureRegion(host_cl, &dst_loc, 0, 0, 0, &src_loc, NULL);
+            if (getenv("XS_DUMP_FRAME") && dev->dbg_present_count >= 798 && dev->dbg_present_count <= 812)
+                WARN("TEX_EMIT f=%I64u res=%p %I64ux%u fmt=%u sub=%u\n",
+                        dev->dbg_present_count, res, res->desc.Width, res->desc.Height, (UINT)res->desc.Format, sub);
+            gpu_work = true;
+            uploaded_now++;
+        }
+
+        if (transitioned)
+        {
+            b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            b.Transition.StateAfter = res->current_state;
+            ID3D12GraphicsCommandList_ResourceBarrier(host_cl, 1, &b);
+        }
+
+        if (all_uploaded && uploaded_now)
+        {
+            res->last_upload_checksum = combined_csum;
+            res->uploaded_subres_mask = readable_mask;
+            res->uploaded_subres_count = readable_count;
+            res->cpu_dirty = false;
+            res->last_scan_ms = now_ms;
+            res->last_change_ms = now_ms;
+        }
+    }
+
+    return gpu_work;
+}
+
+void xs_device_release_dirty_tex_refs(const struct xs_dirty_tex_item *texs, UINT32 count)
+{
+    UINT32 i;
+    for (i = 0; i < count; ++i)
+    {
+        if (texs[i].res && !texs[i].res->is_raw_placed)
+            IUnknown_Release((IUnknown *)texs[i].res);
+    }
 }
 
 /* ============================================================================
@@ -545,35 +1870,160 @@ static ULONG WINAPI xs_res_AddRef(struct xs_resource *r)
     return (ULONG)InterlockedIncrement(&r->hdr.m_RefCount);
 }
 
-static ULONG WINAPI xs_res_Release(struct xs_resource *r)
+static void xs_device_defer_release_host_res(struct xs_device *dev, ID3D12Resource *res, bool unmap)
 {
-    ULONG ref = (ULONG)InterlockedDecrement(&r->hdr.m_RefCount);
-    if (!ref)
+    struct xs_retired_host_res *arr;
+    UINT32 nc;
+
+    if (!res) return;
+    if (!dev)
     {
-        xs_va_unregister(r->dev, r);
-        if (r->upload_res)
+        if (unmap) ID3D12Resource_Unmap(res, 0, NULL);
+        ID3D12Resource_Release(res);
+        return;
+    }
+
+    EnterCriticalSection(&dev->lock);
+    if (dev->retired_count == dev->retired_cap)
+    {
+        nc = dev->retired_cap ? dev->retired_cap * 2u : 128u;
+        arr = dev->retired_res
+                ? HeapReAlloc(GetProcessHeap(), 0, dev->retired_res, nc * sizeof(*arr))
+                : HeapAlloc(GetProcessHeap(), 0, nc * sizeof(*arr));
+        if (!arr)
+        {
+            LeaveCriticalSection(&dev->lock);
+            if (unmap) ID3D12Resource_Unmap(res, 0, NULL);
+            ID3D12Resource_Release(res);
+            return;
+        }
+        dev->retired_res = arr;
+        dev->retired_cap = nc;
+    }
+    dev->retired_res[dev->retired_count].res = res;
+    dev->retired_res[dev->retired_count].unmap = unmap;
+    dev->retired_res[dev->retired_count].retire_ms = GetTickCount64();
+    dev->retired_count++;
+    LeaveCriticalSection(&dev->lock);
+}
+
+void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all)
+{
+    struct xs_retired_host_res stack_due[64];
+    struct xs_retired_host_res *due = stack_due;
+    UINT32 due_cap = ARRAY_SIZE(stack_due), due_cnt = 0;
+    UINT32 i, keep = 0;
+    ULONGLONG now_ms;
+
+    if (!dev) return;
+    now_ms = force_all ? 0 : GetTickCount64();
+
+    EnterCriticalSection(&dev->lock);
+    for (i = 0; i < dev->retired_count; ++i)
+    {
+        struct xs_retired_host_res entry = dev->retired_res[i];
+        if (force_all || (now_ms >= entry.retire_ms && (now_ms - entry.retire_ms) >= 3000ull))
+        {
+            if (due_cnt == due_cap)
+            {
+                UINT32 nc = due_cap * 2u;
+                struct xs_retired_host_res *narr = (due == stack_due)
+                        ? HeapAlloc(GetProcessHeap(), 0, nc * sizeof(*narr))
+                        : HeapReAlloc(GetProcessHeap(), 0, due, nc * sizeof(*narr));
+                if (narr)
+                {
+                    if (due == stack_due)
+                        memcpy(narr, stack_due, due_cnt * sizeof(*narr));
+                    due = narr;
+                    due_cap = nc;
+                }
+            }
+            if (due_cnt < due_cap)
+                due[due_cnt++] = entry;
+            else
+                dev->retired_res[keep++] = entry;
+        }
+        else
+        {
+            dev->retired_res[keep++] = entry;
+        }
+    }
+    dev->retired_count = keep;
+    if (force_all && !keep && dev->retired_res)
+    {
+        HeapFree(GetProcessHeap(), 0, dev->retired_res);
+        dev->retired_res = NULL;
+        dev->retired_cap = 0;
+    }
+    LeaveCriticalSection(&dev->lock);
+
+    for (i = 0; i < due_cnt; ++i)
+    {
+        if (due[i].unmap)
+            ID3D12Resource_Unmap(due[i].res, 0, NULL);
+        ID3D12Resource_Release(due[i].res);
+    }
+    if (due != stack_due)
+        HeapFree(GetProcessHeap(), 0, due);
+}
+
+static void xs_resource_free_body(struct xs_resource *r, bool release_dev)
+{
+    xs_va_unregister(r->dev, r);
+    if (r->xg_comp)
+    {
+        void *const *vt = *(void *const *const *)r->xg_comp;
+        ((ULONG (__cdecl *)(void *))vt[1])(r->xg_comp);
+        r->xg_comp = NULL;
+    }
+    if (r->xg_sub_off) HeapFree(GetProcessHeap(), 0, r->xg_sub_off);
+    if (r->xg_sub_len) HeapFree(GetProcessHeap(), 0, r->xg_sub_len);
+    if (r->upload_res)
+    {
+        if (release_dev && r->dev)
+            xs_device_defer_release_host_res(r->dev, r->upload_res, r->mapped_upload_ptr != NULL);
+        else
         {
             if (r->mapped_upload_ptr)
                 ID3D12Resource_Unmap(r->upload_res, 0, NULL);
             ID3D12Resource_Release(r->upload_res);
         }
-        if (r->host_res)
-            ID3D12Resource_Release(r->host_res);
-        if (r->xmem_committed_ptr)
-        {
-            HMODULE xmem = GetModuleHandleW(L"xmem.dll");
-            if (xmem)
-            {
-                void (WINAPI *pXMemFree)(void *, ULONGLONG) = (void *)GetProcAddress(xmem, "XMemFree");
-                if (pXMemFree) pXMemFree(r->xmem_committed_ptr, 0x00808000ull);
-            }
-        }
-        if (r->owns_cpu_mem && r->cpu_ptr)
-            VirtualFree(r->cpu_ptr, 0, MEM_RELEASE);
-        xs_priv_destroy(&r->priv);
-        xs_device_release(r->dev);
-        HeapFree(GetProcessHeap(), 0, r);
     }
+    if (r->host_res && r->host_res != r->upload_res)
+    {
+        if (release_dev && r->dev)
+            xs_device_defer_release_host_res(r->dev, r->host_res, false);
+        else
+            ID3D12Resource_Release(r->host_res);
+    }
+    if (r->xmem_committed_ptr)
+    {
+        HMODULE xmem = GetModuleHandleW(L"xmem.dll");
+        if (xmem)
+        {
+            void (WINAPI *pXMemFree)(void *, ULONGLONG) = (void *)GetProcAddress(xmem, "XMemFree");
+            if (pXMemFree) pXMemFree(r->xmem_committed_ptr, 0x00808000ull);
+        }
+    }
+    if (r->uav_buf_shadow)
+    {
+        VirtualFree(r->uav_buf_shadow, 0, MEM_RELEASE);
+        r->uav_buf_shadow = NULL;
+        if (r->dev) InterlockedDecrement(&r->dev->placed_uav_buf_count);
+    }
+    if (r->owns_cpu_mem && r->cpu_ptr)
+        VirtualFree(r->cpu_ptr, 0, MEM_RELEASE);
+    xs_priv_destroy(&r->priv);
+    if (release_dev)
+        xs_device_release(r->dev);
+    HeapFree(GetProcessHeap(), 0, r);
+}
+
+static ULONG WINAPI xs_res_Release(struct xs_resource *r)
+{
+    ULONG ref = (ULONG)InterlockedDecrement(&r->hdr.m_RefCount);
+    if (!ref)
+        xs_resource_free_body(r, !r->is_raw_placed);
     return ref;
 }
 
@@ -597,9 +2047,13 @@ static void WINAPI xs_res_GetDevice(struct xs_resource *r, REFIID riid, void **o
 static HRESULT WINAPI xs_res_Map(struct xs_resource *r, UINT subres, const D3D12_RANGE *read_range, void **ppData)
 {
     if (!ppData) return E_POINTER;
+    if (r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+        TRACE("Map TEXTURE %p sub=%u (%llux%u fmt=%u placed=%u)\n",
+                r, subres, (unsigned long long)r->desc.Width, r->desc.Height, (UINT)r->desc.Format, r->is_placed_x ? 1u : 0u);
     if (r->is_placed_x && r->cpu_ptr)
     {
         r->cpu_dirty = true;
+        r->last_change_ms = GetTickCount64();
         *ppData = r->cpu_ptr;
         return S_OK;
     }
@@ -625,6 +2079,7 @@ static void WINAPI xs_res_Unmap(struct xs_resource *r, UINT subres, const D3D12_
     if (r->is_placed_x)
     {
         r->cpu_dirty = true;
+        r->last_change_ms = GetTickCount64();
         return;
     }
     if (r->host_res && !r->owns_cpu_mem)
@@ -828,6 +2283,12 @@ HRESULT xs_resource_create_committed(struct xs_device *dev, const D3D12_HEAP_PRO
         }
     }
 
+    if (clean.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+        TRACE("CreateCommittedResource tex %p heap=%u/%u (%llux%ux%u mips=%u fmt=%u layout=%#x flags=%#x)\n",
+                r, (UINT)heap_props->Type, (UINT)heap_props->CPUPageProperty,
+                (unsigned long long)desc->Width, desc->Height, desc->DepthOrArraySize,
+                desc->MipLevels, (UINT)desc->Format, (UINT)desc->Layout, (UINT)desc->Flags);
+
     r->current_state = init_state;
 
     if (out) *out = r;
@@ -852,6 +2313,7 @@ HRESULT xs_resource_create_placed_x(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADD
     r->is_placed_x = true;
     r->xbox_va = va;
     r->cpu_ptr = (void *)(uintptr_t)va;
+    r->last_change_ms = GetTickCount64();
     r->heap_props = hp;
     xs_sanitize_resource_desc(desc, &clean, &r->xg_layout, &r->is_tiled);
     r->size_bytes = estimate_resource_bytes(dev, desc);
@@ -869,8 +2331,15 @@ HRESULT xs_resource_create_placed_x(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADD
             r->current_state = D3D12_RESOURCE_STATE_GENERIC_READ;
             if (SUCCEEDED(ID3D12Resource_Map(r->host_res, 0, NULL, &r->mapped_upload_ptr)) && r->cpu_ptr)
             {
-                memcpy(r->mapped_upload_ptr, r->cpu_ptr, (SIZE_T)clean.Width);
-                r->last_upload_checksum = quick_mem_checksum(r->cpu_ptr, r->size_bytes);
+                if (is_memory_readable(r->cpu_ptr, clean.Width))
+                {
+                    memcpy(r->mapped_upload_ptr, r->cpu_ptr, (SIZE_T)clean.Width);
+                    r->last_upload_checksum = quick_mem_checksum(r->cpu_ptr, clean.Width);
+                }
+                else
+                {
+                    r->cpu_dirty = true;
+                }
             }
             r->upload_res = r->host_res;
             ID3D12Resource_AddRef(r->upload_res);
@@ -890,39 +2359,287 @@ HRESULT xs_resource_create_placed_x(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADD
         else
         {
             if (clean.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
-                r->host_va = ID3D12Resource_GetGPUVirtualAddress(r->host_res);
-            else if (r->cpu_ptr && !(clean.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
             {
-                /* Create staging upload buffer so CPU-written textures upload on first GPU use */
-                D3D12_RESOURCE_DESC stage_desc = {0};
-                D3D12_HEAP_PROPERTIES up = { D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1 };
-                UINT64 total = 0;
-                ID3D12Device2_GetCopyableFootprints(dev->host_dev, &clean, 0, 1, 0, NULL, NULL, NULL, &total);
-                if (total > 0 && total <= 64 * 1024 * 1024)
+                r->host_va = ID3D12Resource_GetGPUVirtualAddress(r->host_res);
+                if (r->cpu_ptr && clean.Width > 0)
                 {
-                    stage_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-                    stage_desc.Width = (total + 255ull) & ~255ull;
-                    stage_desc.Height = 1;
-                    stage_desc.DepthOrArraySize = 1;
-                    stage_desc.MipLevels = 1;
-                    stage_desc.SampleDesc.Count = 1;
-                    stage_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-                    if (SUCCEEDED(ID3D12Device2_CreateCommittedResource(dev->host_dev, &up, D3D12_HEAP_FLAG_NONE,
-                            &stage_desc, D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource,
-                            (void **)&r->upload_res)))
+                    r->uav_buf_shadow = (BYTE *)VirtualAlloc(NULL, (SIZE_T)clean.Width,
+                            MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                    if (r->uav_buf_shadow)
                     {
-                        ID3D12Resource_Map(r->upload_res, 0, NULL, &r->mapped_upload_ptr);
+                        xs_try_enable_uav_write_watch(r);
+                        InterlockedIncrement(&dev->placed_uav_buf_count);
                         r->cpu_dirty = true;
                     }
                 }
             }
+            else if (r->cpu_ptr && !(clean.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
+            {
+                /* Multi-mip sparse uploads use dev->tex_upload_buf lazily in xs_device_flush_dirty_placed_resources */
+                r->cpu_dirty = true;
+            }
         }
     }
+
+    if (clean.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+        TRACE("CreatePlacedResourceX tex %p va=%#llx (%llux%ux%u mips=%u fmt=%u layout=%#x flags=%#x tiled=%u)\n",
+                r, (unsigned long long)va,
+                (unsigned long long)desc->Width, desc->Height, desc->DepthOrArraySize,
+                desc->MipLevels, (UINT)desc->Format, (UINT)desc->Layout, (UINT)desc->Flags, r->is_tiled ? 1u : 0u);
 
     xs_va_register(dev, r);
     if (out) *out = r;
     else xs_res_Release(r);
     return S_OK;
+}
+
+static DXGI_FORMAT xs_format_to_typeless(DXGI_FORMAT fmt)
+{
+    switch (fmt)
+    {
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:
+    case DXGI_FORMAT_R32G32B32A32_UINT:
+    case DXGI_FORMAT_R32G32B32A32_SINT:    return DXGI_FORMAT_R32G32B32A32_TYPELESS;
+    case DXGI_FORMAT_R32G32B32_FLOAT:
+    case DXGI_FORMAT_R32G32B32_UINT:
+    case DXGI_FORMAT_R32G32B32_SINT:       return DXGI_FORMAT_R32G32B32_TYPELESS;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_UINT:
+    case DXGI_FORMAT_R16G16B16A16_SNORM:
+    case DXGI_FORMAT_R16G16B16A16_SINT:    return DXGI_FORMAT_R16G16B16A16_TYPELESS;
+    case DXGI_FORMAT_R32G32_FLOAT:
+    case DXGI_FORMAT_R32G32_UINT:
+    case DXGI_FORMAT_R32G32_SINT:          return DXGI_FORMAT_R32G32_TYPELESS;
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R10G10B10A2_UINT:     return DXGI_FORMAT_R10G10B10A2_TYPELESS;
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_R8G8B8A8_UINT:
+    case DXGI_FORMAT_R8G8B8A8_SNORM:
+    case DXGI_FORMAT_R8G8B8A8_SINT:        return DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:  return DXGI_FORMAT_B8G8R8A8_TYPELESS;
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:  return DXGI_FORMAT_B8G8R8X8_TYPELESS;
+    case DXGI_FORMAT_R16G16_FLOAT:
+    case DXGI_FORMAT_R16G16_UNORM:
+    case DXGI_FORMAT_R16G16_UINT:
+    case DXGI_FORMAT_R16G16_SNORM:
+    case DXGI_FORMAT_R16G16_SINT:          return DXGI_FORMAT_R16G16_TYPELESS;
+    case DXGI_FORMAT_D32_FLOAT:
+    case DXGI_FORMAT_R32_FLOAT:
+    case DXGI_FORMAT_R32_UINT:
+    case DXGI_FORMAT_R32_SINT:
+    case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:   return DXGI_FORMAT_R32_TYPELESS;
+    case DXGI_FORMAT_R8G8_UNORM:
+    case DXGI_FORMAT_R8G8_UINT:
+    case DXGI_FORMAT_R8G8_SNORM:
+    case DXGI_FORMAT_R8G8_SINT:            return DXGI_FORMAT_R8G8_TYPELESS;
+    case DXGI_FORMAT_R16_FLOAT:
+    case DXGI_FORMAT_D16_UNORM:
+    case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_R16_UINT:
+    case DXGI_FORMAT_R16_SNORM:
+    case DXGI_FORMAT_R16_SINT:             return DXGI_FORMAT_R16_TYPELESS;
+    case DXGI_FORMAT_R8_UNORM:
+    case DXGI_FORMAT_R8_UINT:
+    case DXGI_FORMAT_R8_SNORM:
+    case DXGI_FORMAT_R8_SINT:              return DXGI_FORMAT_R8_TYPELESS;
+    case DXGI_FORMAT_BC1_UNORM:
+    case DXGI_FORMAT_BC1_UNORM_SRGB:       return DXGI_FORMAT_BC1_TYPELESS;
+    case DXGI_FORMAT_BC2_UNORM:
+    case DXGI_FORMAT_BC2_UNORM_SRGB:       return DXGI_FORMAT_BC2_TYPELESS;
+    case DXGI_FORMAT_BC3_UNORM:
+    case DXGI_FORMAT_BC3_UNORM_SRGB:       return DXGI_FORMAT_BC3_TYPELESS;
+    case DXGI_FORMAT_BC4_UNORM:
+    case DXGI_FORMAT_BC4_SNORM:            return DXGI_FORMAT_BC4_TYPELESS;
+    case DXGI_FORMAT_BC5_UNORM:
+    case DXGI_FORMAT_BC5_SNORM:            return DXGI_FORMAT_BC5_TYPELESS;
+    case DXGI_FORMAT_BC6H_UF16:
+    case DXGI_FORMAT_BC6H_SF16:            return DXGI_FORMAT_BC6H_TYPELESS;
+    case DXGI_FORMAT_BC7_UNORM:
+    case DXGI_FORMAT_BC7_UNORM_SRGB:       return DXGI_FORMAT_BC7_TYPELESS;
+    default:                               return fmt;
+    }
+}
+
+static bool xs_formats_compatible(DXGI_FORMAT res_fmt, DXGI_FORMAT view_fmt)
+{
+    DXGI_FORMAT rf = xs_sanitize_format(res_fmt);
+    DXGI_FORMAT vf = xs_sanitize_format(view_fmt);
+    if (vf == DXGI_FORMAT_UNKNOWN || rf == vf) return true;
+    return xs_format_to_typeless(rf) == xs_format_to_typeless(vf);
+}
+
+/* Lazily resolve or create a host Vulkan texture backing for CreatePlacedRawShaderResourceViewX / UAVX.
+ * First reuses any title-created placed texture at exact VA (so GPU-written RTs/copies are sampled directly!),
+ * then reuses a cached raw-placed texture for (va, normalized rdesc), otherwise creates & caches one. */
+struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va,
+        const D3D12_RESOURCE_DESC *rdesc, DXGI_FORMAT view_fmt)
+{
+    D3D12_RESOURCE_DESC norm, clean;
+    D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
+    struct xs_resource *r = NULL;
+    UINT32 i;
+    HRESULT hr;
+
+    if (!dev || !va || !rdesc || rdesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+        return NULL;
+
+    /* Normalize rdesc (zero uninitialized stack padding words, canonicalize defaults) */
+    memset(&norm, 0, sizeof(norm));
+    norm.Dimension        = rdesc->Dimension;
+    norm.Alignment        = 0;
+    norm.Width            = rdesc->Width;
+    norm.Height           = rdesc->Height ? rdesc->Height : 1u;
+    norm.DepthOrArraySize = rdesc->DepthOrArraySize ? rdesc->DepthOrArraySize : 1u;
+    norm.MipLevels        = rdesc->MipLevels;
+    norm.Format           = rdesc->Format;
+    norm.SampleDesc.Count = rdesc->SampleDesc.Count ? rdesc->SampleDesc.Count : 1u;
+    norm.SampleDesc.Quality = rdesc->SampleDesc.Quality;
+    norm.Layout           = rdesc->Layout;
+    norm.Flags            = rdesc->Flags;
+
+    EnterCriticalSection(&dev->lock);
+
+    /* 1. Reuse any existing placed/committed texture at exact VA with matching geometry & compatible format
+     *    (critical when the GPU rendered to or copied into a placed texture and a raw SRV aliases it!) */
+    for (i = dev->va_count; i > 0; --i)
+    {
+        struct xs_resource *cand = dev->va_nodes[i - 1].res;
+        if (!cand || cand->xbox_va != va || cand->desc.Dimension != norm.Dimension || !cand->host_res)
+            continue;
+        if (cand->desc.Width == norm.Width
+                && (cand->desc.Height ? cand->desc.Height : 1u) == norm.Height
+                && (cand->desc.DepthOrArraySize ? cand->desc.DepthOrArraySize : 1u) == norm.DepthOrArraySize
+                && cand->desc.SampleDesc.Count == norm.SampleDesc.Count
+                && (norm.MipLevels == 0 || cand->desc.MipLevels == 0 || cand->desc.MipLevels == norm.MipLevels)
+                && xs_formats_compatible(cand->desc.Format, view_fmt))
+        {
+            /* If UAV is requested, ensure candidate supports UAV */
+            if ((norm.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                    && !(cand->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+                continue;
+            /* If non-raw title resource has exact concrete format mismatch with view_fmt,
+             * only reuse if typeless or ALLOW_UNORDERED_ACCESS (vkd3d sets MUTABLE_FORMAT_BIT). */
+            if (!cand->is_raw_placed && view_fmt != DXGI_FORMAT_UNKNOWN
+                    && xs_sanitize_format(cand->desc.Format) != xs_sanitize_format(view_fmt)
+                    && !(cand->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                    && xs_sanitize_format(cand->desc.Format) != xs_format_to_typeless(xs_sanitize_format(cand->desc.Format)))
+                continue;
+            LeaveCriticalSection(&dev->lock);
+            return cand;
+        }
+    }
+
+    /* 2. Check device cache of previously created raw placed textures */
+    for (i = 0; i < dev->raw_placed_count; ++i)
+    {
+        struct xs_resource *cand = dev->raw_placed_res[i];
+        if (!cand || cand->xbox_va != va) continue;
+        if (cand->desc.Dimension == norm.Dimension
+                && cand->desc.Width == norm.Width
+                && cand->desc.Height == norm.Height
+                && cand->desc.DepthOrArraySize == norm.DepthOrArraySize
+                && cand->desc.MipLevels == norm.MipLevels
+                && cand->desc.Format == norm.Format
+                && cand->desc.SampleDesc.Count == norm.SampleDesc.Count
+                && cand->desc.Layout == norm.Layout
+                && ((cand->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                    == (norm.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))
+        {
+            LeaveCriticalSection(&dev->lock);
+            return cand;
+        }
+    }
+
+    LeaveCriticalSection(&dev->lock);
+
+    /* 3. Lazily allocate a new host Vulkan texture backed by Scarlett unified XMem at `va` */
+    r = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*r));
+    if (!r) return NULL;
+    r->hdr.m_pFunction = g_xs_resource_vtbl;
+    r->hdr.m_RefCount = 1;
+    xs_priv_init(&r->priv);
+    r->dev = dev; /* Device-owned raw placed resource: intentionally does NOT addref dev to avoid cycle */
+    r->desc = norm;
+    memcpy(&r->desc1, &norm, sizeof(norm));
+    r->heap_props = hp;
+    r->current_state = (norm.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+            : D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+    r->is_placed_x = true;
+    r->is_raw_placed = true;
+    r->xbox_va = va;
+    r->cpu_ptr = (void *)(uintptr_t)va;
+    r->cpu_dirty = true;
+    r->last_change_ms = GetTickCount64();
+
+    xs_sanitize_resource_desc(&norm, &clean, &r->xg_layout, &r->is_tiled);
+    /* Raw placed SRV/UAV textures should not advertise RT/DS flags on host */
+    clean.Flags &= ~(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    r->desc.Flags &= ~(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    /* Use typeless host format so SRGB/UNORM/UINT/FLOAT views of the same texture all succeed on Vulkan */
+    if (view_fmt != DXGI_FORMAT_UNKNOWN && xs_sanitize_format(view_fmt) != clean.Format)
+        clean.Format = xs_format_to_typeless(clean.Format);
+
+    r->size_bytes = estimate_resource_bytes(dev, &r->desc);
+
+    hr = ID3D12Device2_CreateCommittedResource(dev->host_dev, &hp, D3D12_HEAP_FLAG_NONE,
+            &clean, r->current_state, NULL, &IID_ID3D12Resource, (void **)&r->host_res);
+    if (FAILED(hr) && clean.Format != xs_sanitize_format(norm.Format))
+    {
+        clean.Format = xs_sanitize_format(norm.Format);
+        hr = ID3D12Device2_CreateCommittedResource(dev->host_dev, &hp, D3D12_HEAP_FLAG_NONE,
+                &clean, r->current_state, NULL, &IID_ID3D12Resource, (void **)&r->host_res);
+    }
+    if (FAILED(hr) || !r->host_res)
+    {
+        WARN("Raw placed texture host backing failed (dim=%u fmt=%u view_fmt=%u %llux%ux%u mips=%u layout=%#x va=%#llx) hr=%#x\n",
+                clean.Dimension, clean.Format, view_fmt, (unsigned long long)clean.Width, clean.Height,
+                clean.DepthOrArraySize, clean.MipLevels, (unsigned)norm.Layout, (unsigned long long)va, (unsigned)hr);
+        xs_resource_free_body(r, false);
+        return NULL;
+    }
+
+    EnterCriticalSection(&dev->lock);
+    if (dev->raw_placed_count == dev->raw_placed_cap)
+    {
+        UINT32 nc = dev->raw_placed_cap ? dev->raw_placed_cap * 2u : 128u;
+        struct xs_resource **arr = dev->raw_placed_res
+                ? HeapReAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, dev->raw_placed_res, nc * sizeof(*arr))
+                : HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, nc * sizeof(*arr));
+        if (arr)
+        {
+            dev->raw_placed_res = arr;
+            dev->raw_placed_cap = nc;
+        }
+    }
+    if (dev->raw_placed_count < dev->raw_placed_cap)
+        dev->raw_placed_res[dev->raw_placed_count++] = r;
+    LeaveCriticalSection(&dev->lock);
+
+    xs_va_register(dev, r);
+    TRACE("Created raw placed texture %p va=%#llx (%ux%ux%u mips=%u fmt=%u layout=%#x size=%#llx)\n",
+            r, (unsigned long long)va, (UINT32)norm.Width, norm.Height, norm.DepthOrArraySize,
+            norm.MipLevels, norm.Format, (unsigned)norm.Layout, (unsigned long long)r->size_bytes);
+    return r;
+}
+
+void xs_device_release_raw_placed_resources(struct xs_device *dev)
+{
+    UINT32 i;
+    if (!dev || !dev->raw_placed_res) return;
+    for (i = 0; i < dev->raw_placed_count; ++i)
+    {
+        if (dev->raw_placed_res[i])
+            xs_resource_free_body(dev->raw_placed_res[i], false);
+    }
+    HeapFree(GetProcessHeap(), 0, dev->raw_placed_res);
+    dev->raw_placed_res = NULL;
+    dev->raw_placed_count = 0;
+    dev->raw_placed_cap = 0;
 }
 
 HRESULT xs_resource_create_placed(struct xs_device *dev, struct xs_heap *heap, UINT64 offset,

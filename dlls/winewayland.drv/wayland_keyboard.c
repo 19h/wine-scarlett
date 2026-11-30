@@ -843,8 +843,11 @@ static void keyboard_handle_leave(void *data, struct wl_keyboard *wl_keyboard,
     pthread_mutex_unlock(&keyboard->mutex);
 
     /* The spec for the leave event tells us to treat all keys as released,
-     * and for any key repetition to stop. */
+     * and for any key repetition to stop. Post WM_CANCELMODE as well so a
+     * synthesized Alt keyup on compositor Alt+Tab never leaves an unfocused
+     * window stuck inside DefWindowProc's modal SC_KEYMENU tracking loop. */
     release_all_keys(hwnd);
+    NtUserPostMessage(hwnd, WM_CANCELMODE, 0, 0);
 
     /* FIXME: update foreground window as well */
 }

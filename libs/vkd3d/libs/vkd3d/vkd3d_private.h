@@ -142,6 +142,7 @@ struct vkd3d_vulkan_info
     bool EXT_depth_clip_enable;
     bool EXT_depth_range_unrestricted;
     bool EXT_descriptor_indexing;
+    bool EXT_extended_dynamic_state;
     bool EXT_fragment_shader_interlock;
     bool EXT_mesh_shader;
     bool EXT_mutable_descriptor_type;
@@ -1622,6 +1623,13 @@ struct d3d12_device
     struct vkd3d_mutex pipeline_cache_mutex;
     struct vkd3d_render_pass_cache render_pass_cache;
     VkPipelineCache vk_pipeline_cache;
+    struct vkd3d_mutex pipeline_cache_save_mutex;
+    struct vkd3d_cond pipeline_cache_save_cond;
+    union vkd3d_thread_handle pipeline_cache_save_thread;
+    bool pipeline_cache_save_thread_started;
+    bool pipeline_cache_save_pending;
+    bool pipeline_cache_save_exit;
+    unsigned int pipeline_cache_dirty_count;
 
     VkPhysicalDeviceMemoryProperties memory_properties;
 
@@ -1739,6 +1747,7 @@ const struct vkd3d_format *vkd3d_find_uint_format(const struct d3d12_device *dev
 
 HRESULT vkd3d_init_format_info(struct d3d12_device *device);
 void vkd3d_cleanup_format_info(struct d3d12_device *device);
+void d3d12_device_mark_pipeline_cache_dirty(struct d3d12_device *device);
 
 static inline const struct vkd3d_format *vkd3d_format_from_d3d12_resource_desc(
         const struct d3d12_device *device, const D3D12_RESOURCE_DESC1 *desc, DXGI_FORMAT view_format)

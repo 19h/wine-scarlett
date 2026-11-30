@@ -7421,6 +7421,7 @@ NTSTATUS gameos_alloc_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PT
     sigset_t sigset;
     NTSTATUS status;
     ULONG_PTR requested, allocated = 0, idx, word, bit;
+    SIZE_T pfn_stride;
 
     if (!count || !pfns) return STATUS_INVALID_PARAMETER;
     requested = *count;
@@ -7430,6 +7431,8 @@ NTSTATUS gameos_alloc_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PT
     status = ensure_phys_pool_locked();
     if (!status)
     {
+        /* NT/GameOS user physical PFNs are always in 4 KiB hardware PFN units (64 KiB => stride 16) */
+        pfn_stride = phys_pool.frame_size / page_size;
         for (idx = phys_pool.next_hint; idx < phys_pool.total_pages && allocated < requested; idx++)
         {
             word = idx >> 6;
@@ -7437,7 +7440,7 @@ NTSTATUS gameos_alloc_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PT
             if (!(phys_pool.bitmap[word] & bit))
             {
                 phys_pool.bitmap[word] |= bit;
-                pfns[allocated++] = idx;
+                pfns[allocated++] = idx * pfn_stride;
                 phys_pool.allocated_pages++;
             }
         }
@@ -7450,12 +7453,12 @@ NTSTATUS gameos_alloc_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PT
                 if (!(phys_pool.bitmap[word] & bit))
                 {
                     phys_pool.bitmap[word] |= bit;
-                    pfns[allocated++] = idx;
+                    pfns[allocated++] = idx * pfn_stride;
                     phys_pool.allocated_pages++;
                 }
             }
         }
-        if (allocated) phys_pool.next_hint = (pfns[allocated - 1] + 1) % phys_pool.total_pages;
+        if (allocated) phys_pool.next_hint = ((pfns[allocated - 1] / pfn_stride) + 1) % phys_pool.total_pages;
         if (!phys_pool.next_hint) phys_pool.next_hint = 1;
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
@@ -7473,20 +7476,24 @@ NTSTATUS gameos_free_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PTR
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     if (phys_pool.fd != -1)
     {
+        SIZE_T pfn_stride = phys_pool.frame_size / page_size;
         for (i = 0; i < *count; i++)
         {
             ULONG_PTR pfn = pfns[i];
-            if (pfn > 0 && pfn < phys_pool.total_pages)
+            ULONG_PTR idx;
+            if (!pfn || (pfn % pfn_stride)) continue;
+            idx = pfn / pfn_stride;
+            if (idx > 0 && idx < phys_pool.total_pages)
             {
-                ULONG_PTR word = pfn >> 6;
-                UINT64 bit = 1ull << (pfn & 63);
+                ULONG_PTR word = idx >> 6;
+                UINT64 bit = 1ull << (idx & 63);
                 if (phys_pool.bitmap[word] & bit)
                 {
                     phys_pool.bitmap[word] &= ~bit;
                     if (phys_pool.allocated_pages) phys_pool.allocated_pages--;
 #if defined(__linux__) && defined(FALLOC_FL_PUNCH_HOLE) && defined(FALLOC_FL_KEEP_SIZE)
                     fallocate( phys_pool.fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-                               (off_t)pfn * phys_pool.frame_size, phys_pool.frame_size );
+                               (off_t)idx * phys_pool.frame_size, phys_pool.frame_size );
 #endif
                     freed++;
                 }
@@ -7571,28 +7578,54 @@ NTSTATUS WINAPI NtMapUserPhysicalPages( void *addr, ULONG_PTR count, ULONG_PTR *
         }
         else
         {
+            SIZE_T pfn_stride = frame_size / page_size;
             i = 0;
             while (i < count)
             {
-                ULONG_PTR run_start = pfns[i], run_len = 1;
+                ULONG_PTR pfn = pfns[i], run_len = 1;
                 char *va = (char *)addr + i * frame_size;
-                if (run_start == 0 || run_start >= phys_pool.total_pages)
+                if (pfn == 0)
+                {
+                    while (i + run_len < count && pfns[i + run_len] == 0)
+                        run_len++;
+                    if (mmap( va, run_len * frame_size, PROT_NONE,
+                              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0 ) == MAP_FAILED)
+                    {
+                        status = STATUS_NO_MEMORY;
+                        break;
+                    }
+                    set_page_vprot_bits( va, run_len * frame_size, 0,
+                                         VPROT_COMMITTED | VPROT_READ | VPROT_WRITE | VPROT_EXEC );
+                    i += run_len;
+                    continue;
+                }
+                if ((pfn % pfn_stride) != 0)
                 {
                     status = STATUS_INVALID_PARAMETER;
                     break;
                 }
-                while (i + run_len < count && pfns[i + run_len] == run_start + run_len &&
-                       run_start + run_len < phys_pool.total_pages)
-                    run_len++;
-                if (mmap( va, run_len * frame_size, PROT_READ | PROT_WRITE,
-                          MAP_SHARED | MAP_FIXED, phys_pool.fd,
-                          (off_t)run_start * frame_size ) == MAP_FAILED)
                 {
-                    status = STATUS_NO_MEMORY;
-                    break;
+                    ULONG_PTR run_start = pfn / pfn_stride;
+                    if (run_start == 0 || run_start >= phys_pool.total_pages)
+                    {
+                        status = STATUS_INVALID_PARAMETER;
+                        break;
+                    }
+                    while (i + run_len < count &&
+                           pfns[i + run_len] == (run_start + run_len) * pfn_stride &&
+                           run_start + run_len < phys_pool.total_pages)
+                        run_len++;
+                    if (mmap( va, run_len * frame_size, PROT_READ | PROT_WRITE,
+                              MAP_SHARED | MAP_FIXED, phys_pool.fd,
+                              (off_t)run_start * frame_size ) == MAP_FAILED)
+                    {
+                        status = STATUS_NO_MEMORY;
+                        break;
+                    }
+                    if (alloc_pages_vprot( va, run_len * frame_size ))
+                        set_page_vprot( va, run_len * frame_size, VPROT_COMMITTED | VPROT_READ | VPROT_WRITE );
+                    i += run_len;
                 }
-                set_page_vprot_bits( va, run_len * frame_size, VPROT_COMMITTED | VPROT_READ | VPROT_WRITE, 0 );
-                i += run_len;
             }
         }
     }
@@ -7605,17 +7638,22 @@ NTSTATUS WINAPI NtMapUserPhysicalPages( void *addr, ULONG_PTR count, ULONG_PTR *
  */
 NTSTATUS WINAPI NtMapUserPhysicalPagesScatter( void **addrs, ULONG_PTR count, ULONG_PTR *pfns )
 {
-    ULONG_PTR i;
+    ULONG_PTR i = 0;
+    SIZE_T frame_size = is_gameos_mode() ? GAMEOS_PHYS_PAGE_SIZE : page_size;
     NTSTATUS status = STATUS_SUCCESS;
 
     TRACE( "(%p, %lu, %p)\n", addrs, count, pfns );
     if (!addrs || !count) return STATUS_INVALID_PARAMETER;
 
-    for (i = 0; i < count; i++)
+    while (i < count)
     {
-        if (!addrs[i]) continue;
-        status = NtMapUserPhysicalPages( addrs[i], 1, pfns ? &pfns[i] : NULL );
+        ULONG_PTR run = 1;
+        if (!addrs[i]) { i++; continue; }
+        while (i + run < count && addrs[i + run] == (char *)addrs[i] + run * frame_size)
+            run++;
+        status = NtMapUserPhysicalPages( addrs[i], run, pfns ? &pfns[i] : NULL );
         if (status) break;
+        i += run;
     }
     return status;
 }

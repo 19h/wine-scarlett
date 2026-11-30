@@ -2292,6 +2292,42 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         rec.ExceptionCode = EXCEPTION_ARRAY_BOUNDS_EXCEEDED;
         break;
     case TRAP_x86_PRIVINFLT:   /* Invalid opcode exception */
+        {
+            BYTE insn[4];
+            if (CS_sig(sigcontext) == cs64_sel &&
+                virtual_uninterrupted_read_memory( (void *)RIP_sig(sigcontext), insn, sizeof(insn) ) >= 3)
+            {
+                unsigned int off = ((insn[0] & 0xf0) == 0x40) ? 1 : 0;
+                if (insn[off] == 0x0f && insn[off + 1] == 0x01 && insn[off + 2] == 0xfc) /* AMD Zen2 CLZERO */
+                {
+                    static const BYTE zeros[64];
+                    void *line = (void *)(RAX_sig(sigcontext) & ~(ULONG_PTR)63);
+                    if (!virtual_uninterrupted_write_memory( line, zeros, sizeof(zeros) ))
+                    {
+                        RIP_sig(sigcontext) += off + 3;
+                        leave_handler( data, sigcontext );
+                        return;
+                    }
+                }
+                else if (insn[off] == 0x0f && insn[off + 1] == 0x01 &&
+                         (insn[off + 2] == 0xfa || insn[off + 2] == 0xfb)) /* AMD MONITORX / MWAITX */
+                {
+                    RIP_sig(sigcontext) += off + 3;
+                    leave_handler( data, sigcontext );
+                    return;
+                }
+                else if (insn[off] == 0x0f && insn[off + 1] == 0x01 && insn[off + 2] == 0xfd) /* AMD RDPRU */
+                {
+                    unsigned int lo, hi;
+                    __asm__ __volatile__( "rdtsc" : "=a"(lo), "=d"(hi) );
+                    RAX_sig(sigcontext) = lo;
+                    RDX_sig(sigcontext) = hi;
+                    RIP_sig(sigcontext) += off + 3;
+                    leave_handler( data, sigcontext );
+                    return;
+                }
+            }
+        }
         rec.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
         break;
     case TRAP_x86_STKFLT:  /* Stack fault */

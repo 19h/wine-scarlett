@@ -217,6 +217,16 @@ static HRESULT WINAPI vt_XSystemGetConsoleId( void *self, size_t size, char *buf
     return S_OK;
 }
 
+static HRESULT WINAPI vt_XSystemGetXboxLiveSandboxId( void *self, size_t size, char *buf, size_t *used )
+{
+    static const char sandbox[] = "RETAIL";
+    size_t len = sizeof(sandbox);
+    if (used) *used = len;
+    if (!buf || size < len) return HRESULT_FROM_WIN32( ERROR_INSUFFICIENT_BUFFER );
+    memcpy( buf, sandbox, len );
+    return S_OK;
+}
+
 static HRESULT WINAPI vt_XSystemGetAppSpecificDeviceId( void *self, size_t size, char *buf, size_t *used )
 {
     static const char id[] = "WineGameOS-AppSpecificDeviceId-0001";
@@ -233,7 +243,7 @@ static const void * const sysid_vtable[] =
     xgri_AddRef,
     xgri_Release,
     vt_XSystemGetConsoleId,           /* +0x18 */
-    xgri_stub_ok,                     /* +0x20 */
+    vt_XSystemGetXboxLiveSandboxId,   /* +0x20 */
     vt_XSystemGetAppSpecificDeviceId, /* +0x28 */
     xgri_stub_ok,
 };

@@ -1,0 +1,627 @@
+/*
+ * Xbox Series X|S Scarlett Shader Container Parser
+ * Supports DXBC -> ISG1/OSG1/PSG1 -> DXIL/XDAT -> XBCH (zlib inflate) -> FSSM v6 & ACCC/FSPX
+ *
+ * Copyright 2026 Wine GameOS contributors
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+#include "shader_private.h"
+#include <zlib.h>
+
+WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
+
+#define FSSM_ABSENT 0xdeadbeefdeadbeefull
+#define MAX_INFLATED_FSSM (16u * 1024u * 1024u)
+
+static UINT16 rd_u16(const BYTE *p, SIZE_T off)
+{
+    UINT16 v;
+    memcpy(&v, p + off, sizeof(v));
+    return v;
+}
+
+static UINT32 rd_u32(const BYTE *p, SIZE_T off)
+{
+    UINT32 v;
+    memcpy(&v, p + off, sizeof(v));
+    return v;
+}
+
+static INT32 rd_i32(const BYTE *p, SIZE_T off)
+{
+    INT32 v;
+    memcpy(&v, p + off, sizeof(v));
+    return v;
+}
+
+static UINT64 rd_u64(const BYTE *p, SIZE_T off)
+{
+    UINT64 v;
+    memcpy(&v, p + off, sizeof(v));
+    return v;
+}
+
+static enum xs_hw_stage stage_from_dxil_kind(UINT32 kind)
+{
+    switch (kind)
+    {
+    case 0:  return XS_STAGE_PS;
+    case 1:  return XS_STAGE_VS;
+    case 2:  return XS_STAGE_GS;
+    case 3:  return XS_STAGE_HS;
+    case 4:  return XS_STAGE_DS;
+    case 5:  return XS_STAGE_CS;
+    case 13: return XS_STAGE_MS;
+    case 14: return XS_STAGE_AS;
+    default: return XS_STAGE_UNKNOWN;
+    }
+}
+
+static void parse_sig_chunk(const BYTE *pay, SIZE_T size, bool is_v1,
+        struct xs_sig_elem *elems, UINT32 *count_out)
+{
+    UINT32 count, tbl_off, row_sz, i, out_n = 0;
+    *count_out = 0;
+    if (size < 8) return;
+
+    count = rd_u32(pay, 0);
+    tbl_off = rd_u32(pay, 4);
+    row_sz = is_v1 ? 32u : 24u;
+    if (count > XS_MAX_SIG_ELEMS) count = XS_MAX_SIG_ELEMS;
+
+    for (i = 0; i < count; ++i)
+    {
+        SIZE_T row = (SIZE_T)tbl_off + (SIZE_T)i * row_sz;
+        UINT32 stream = 0, name_off, sem_idx, sv, ctype, reg;
+        UINT8 mask, rw;
+        struct xs_sig_elem *e;
+
+        if (row + row_sz > size) break;
+        if (is_v1)
+        {
+            stream   = rd_u32(pay, row + 0);
+            name_off = rd_u32(pay, row + 4);
+            sem_idx  = rd_u32(pay, row + 8);
+            sv       = rd_u32(pay, row + 12);
+            ctype    = rd_u32(pay, row + 16);
+            reg      = rd_u32(pay, row + 20);
+            mask     = pay[row + 24];
+            rw       = pay[row + 25];
+        }
+        else
+        {
+            name_off = rd_u32(pay, row + 0);
+            sem_idx  = rd_u32(pay, row + 4);
+            sv       = rd_u32(pay, row + 8);
+            ctype    = rd_u32(pay, row + 12);
+            reg      = rd_u32(pay, row + 16);
+            mask     = pay[row + 20];
+            rw       = pay[row + 21];
+        }
+
+        e = &elems[out_n++];
+        memset(e, 0, sizeof(*e));
+        e->stream = stream;
+        e->semantic_index = sem_idx;
+        e->system_value = sv;
+        e->comp_type = ctype;
+        e->reg = reg;
+        e->mask = mask;
+        e->rw_mask = rw;
+
+        if (name_off < size)
+        {
+            SIZE_T max_len = size - name_off;
+            SIZE_T k;
+            if (max_len > sizeof(e->semantic_name) - 1) max_len = sizeof(e->semantic_name) - 1;
+            for (k = 0; k < max_len && pay[name_off + k]; ++k)
+                e->semantic_name[k] = (char)pay[name_off + k];
+            e->semantic_name[k] = 0;
+        }
+    }
+    *count_out = out_n;
+}
+
+static voidpf xs_zalloc(voidpf opaque, uInt items, uInt size)
+{
+    return HeapAlloc(GetProcessHeap(), 0, (SIZE_T)items * size);
+}
+
+static void xs_zfree(voidpf opaque, voidpf addr)
+{
+    if (addr) HeapFree(GetProcessHeap(), 0, addr);
+}
+
+static bool inflate_xbch(const BYTE *src, SIZE_T src_size, BYTE **out_buf, SIZE_T *out_size)
+{
+    UINT64 packed_sz, unpacked_sz;
+    BYTE *dst;
+    z_stream zs;
+    int zr;
+
+    if (src_size < 0x18 || memcmp(src, "XBCH", 4) != 0)
+        return false;
+
+    packed_sz = rd_u64(src, 0x08);
+    unpacked_sz = rd_u64(src, 0x10);
+    if (!unpacked_sz || unpacked_sz > MAX_INFLATED_FSSM)
+        return false;
+    if (0x18 + packed_sz > src_size)
+        return false;
+
+    dst = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)unpacked_sz);
+    if (!dst) return false;
+
+    memset(&zs, 0, sizeof(zs));
+    zs.zalloc = xs_zalloc;
+    zs.zfree  = xs_zfree;
+    zs.next_in = (Bytef *)(src + 0x18);
+    zs.avail_in = (uInt)packed_sz;
+    zs.next_out = dst;
+    zs.avail_out = (uInt)unpacked_sz;
+
+    zr = inflateInit(&zs);
+    if (zr != Z_OK)
+    {
+        HeapFree(GetProcessHeap(), 0, dst);
+        return false;
+    }
+
+    zr = inflate(&zs, Z_FINISH);
+    inflateEnd(&zs);
+    if (zr != Z_STREAM_END && zr != Z_OK)
+    {
+        WARN("XBCH zlib inflate failed zr=%d (packed=%I64u unpacked=%I64u)\n", zr, packed_sz, unpacked_sz);
+        HeapFree(GetProcessHeap(), 0, dst);
+        return false;
+    }
+
+    *out_buf = dst;
+    *out_size = (SIZE_T)unpacked_sz;
+    return true;
+}
+
+static bool parse_fssm_blob(const BYTE *fssm, SIZE_T fssm_size, enum xs_hw_stage expected_stage,
+        struct xs_fssm_program *out)
+{
+    static const struct { enum xs_hw_stage stage; SIZE_T slot_off; } slot_map[] =
+    {
+        { XS_STAGE_VS, 0x28 },
+        { XS_STAGE_PS, 0x30 },
+        { XS_STAGE_MS, 0x48 },
+        { XS_STAGE_CS, 0x60 },
+        { XS_STAGE_GS, 0x20 },
+        { XS_STAGE_HS, 0x10 },
+        { XS_STAGE_DS, 0x08 }, /* LS/DS */
+    };
+    const BYTE *pay;
+    SIZE_T pay_size;
+    UINT64 rec_off = FSSM_ABSENT;
+    enum xs_hw_stage found_stage = XS_STAGE_UNKNOWN;
+    UINT64 code_off, code_size, rl_off, ur_off;
+    UINT32 flags, rl_cnt, ur_cnt, regs, i;
+    SIZE_T E;
+
+    if (fssm_size < 0x80 || memcmp(fssm, "FSSM", 4) != 0)
+        return false;
+
+    pay = fssm + 0x10;
+    pay_size = fssm_size - 0x10;
+
+    /* Pick the slot matching expected_stage first; otherwise first present slot */
+    for (i = 0; i < ARRAY_SIZE(slot_map); ++i)
+    {
+        UINT64 ro;
+        if (slot_map[i].slot_off + 8 > pay_size) continue;
+        ro = rd_u64(pay, slot_map[i].slot_off);
+        if (ro == FSSM_ABSENT || ro + 0x54 > pay_size) continue;
+
+        if (expected_stage != XS_STAGE_UNKNOWN && slot_map[i].stage == expected_stage)
+        {
+            rec_off = ro;
+            found_stage = slot_map[i].stage;
+            break;
+        }
+        if (rec_off == FSSM_ABSENT)
+        {
+            rec_off = ro;
+            found_stage = slot_map[i].stage;
+        }
+    }
+
+    if (rec_off == FSSM_ABSENT || found_stage == XS_STAGE_UNKNOWN)
+        return false;
+
+    code_off  = rd_u64(pay, (SIZE_T)rec_off + 0x00);
+    code_size = rd_u64(pay, (SIZE_T)rec_off + 0x08);
+    flags     = rd_u32(pay, (SIZE_T)rec_off + 0x14);
+    rl_off    = rd_u64(pay, (SIZE_T)rec_off + 0x28);
+    ur_off    = rd_u64(pay, (SIZE_T)rec_off + 0x30);
+    rl_cnt    = rd_u32(pay, (SIZE_T)rec_off + 0x38);
+    ur_cnt    = rd_u32(pay, (SIZE_T)rec_off + 0x3c);
+    out->lds_bytes = rd_u32(pay, (SIZE_T)rec_off + 0x4c);
+    regs      = rd_u32(pay, (SIZE_T)rec_off + 0x50);
+
+    if (code_off + code_size > pay_size || code_size < 4 || (code_size & 3))
+        return false;
+
+    out->stage = found_stage;
+    out->wave32 = !!(flags & (1u << 5));
+    out->num_vgprs = (regs & 0x3ffu);
+    out->num_sgprs = ((regs >> 20) & 0xffu);
+    if (out->num_vgprs < 16) out->num_vgprs = 16;
+    if (out->num_sgprs < 16) out->num_sgprs = 16;
+
+    out->code_dwords = (UINT32)(code_size / 4);
+    out->code = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)code_size);
+    if (!out->code) return false;
+    memcpy(out->code, pay + code_off, (SIZE_T)code_size);
+
+    /* Root layout table (20 B entries) */
+    if (rl_off != FSSM_ABSENT && rl_cnt)
+    {
+        if (rl_cnt > XS_MAX_ROOT_LAYOUT) rl_cnt = XS_MAX_ROOT_LAYOUT;
+        for (i = 0; i < rl_cnt && rl_off + (SIZE_T)(i + 1) * 20 <= pay_size; ++i)
+        {
+            SIZE_T at = (SIZE_T)rl_off + (SIZE_T)i * 20;
+            out->root_layout[i].root_type           = rd_u32(pay, at + 0);
+            out->root_layout[i].table_offset_dwords = rd_u32(pay, at + 4);
+            out->root_layout[i].num_sgprs           = rd_u32(pay, at + 8);
+            out->root_layout[i].base_reg            = rd_u32(pay, at + 12);
+            out->root_layout[i].first_user_data     = pay[at + 16];
+            out->root_layout[i].root_slot           = pay[at + 17];
+            out->root_layout_count++;
+        }
+    }
+
+    /* Used resource table (20 B entries) */
+    if (ur_off != FSSM_ABSENT && ur_cnt)
+    {
+        if (ur_cnt > XS_MAX_USED_RES) ur_cnt = XS_MAX_USED_RES;
+        for (i = 0; i < ur_cnt && ur_off + (SIZE_T)(i + 1) * 20 <= pay_size; ++i)
+        {
+            SIZE_T at = (SIZE_T)ur_off + (SIZE_T)i * 20;
+            out->used_res[i].res_type            = pay[at + 0];
+            out->used_res[i].root_type           = pay[at + 1];
+            out->used_res[i].table_offset_dwords = rd_u32(pay, at + 4);
+            out->used_res[i].lower_bound         = rd_u32(pay, at + 8);
+            out->used_res[i].stride              = rd_u32(pay, at + 12);
+            out->used_res[i].desc_dwords         = pay[at + 16];
+            out->used_res[i].first_user_data     = pay[at + 17];
+            out->used_res[i].root_slot           = pay[at + 18];
+            out->used_res_count++;
+        }
+    }
+
+    E = (SIZE_T)rec_off + 0x54;
+
+    if (found_stage == XS_STAGE_PS)
+    {
+        if (E + 0x14c <= pay_size)
+        {
+            UINT32 cnt = rd_u32(pay, E + 0x124);
+            UINT32 patch_dwords = rd_u32(pay, E + 0x148);
+            if (cnt > XS_MAX_SIG_ELEMS) cnt = XS_MAX_SIG_ELEMS;
+            out->ps_input_count = cnt;
+            for (i = 0; i < cnt; ++i)
+            {
+                SIZE_T at = E + 0x24 + i * 8;
+                out->ps_inputs[i].usage       = pay[at + 0];
+                out->ps_inputs[i].sig_row     = pay[at + 1];
+                out->ps_inputs[i].mask        = pay[at + 2];
+                out->ps_inputs[i].attr        = pay[at + 3];
+                out->ps_inputs[i].default_val = pay[at + 4];
+                out->ps_inputs[i].second_row  = pay[at + 5];
+                out->ps_inputs[i].param_slot  = pay[at + 6];
+                out->ps_inputs[i].flags       = pay[at + 7];
+            }
+            out->spi_ps_input_addr = rd_u32(pay, E + 0x134);
+            out->db_shader_control = rd_u32(pay, E + 0x138);
+
+            /* Patch all active MRT export sites with slot 9 (32_ABGR full 32-bit export) */
+            if (patch_dwords > 0 && patch_dwords <= 10)
+            {
+                for (i = 0; i < 8; ++i)
+                {
+                    SIZE_T patch_base = E + 0x14c + (SIZE_T)i * (4 + 10 * 10 * 4);
+                    INT32 code_dw_off;
+                    if (patch_base + 4 + 10 * 10 * 4 > pay_size) break;
+                    code_dw_off = rd_i32(pay, patch_base);
+                    if (code_dw_off >= 0 && (UINT32)code_dw_off + patch_dwords <= out->code_dwords)
+                    {
+                        SIZE_T slot9 = patch_base + 4 + 9 * 10 * 4;
+                        memcpy(&out->code[code_dw_off], pay + slot9, patch_dwords * 4);
+                    }
+                }
+            }
+        }
+    }
+    else if (found_stage == XS_STAGE_VS)
+    {
+        if (E + 0x18c <= pay_size)
+        {
+            UINT32 ic = rd_u32(pay, E + 0xc4);
+            UINT32 oc = rd_u32(pay, E + 0x188);
+            if (ic > XS_MAX_SIG_ELEMS) ic = XS_MAX_SIG_ELEMS;
+            if (oc > XS_MAX_SIG_ELEMS) oc = XS_MAX_SIG_ELEMS;
+            out->vs_input_count = ic;
+            out->vs_output_count = oc;
+            for (i = 0; i < ic; ++i)
+            {
+                SIZE_T at = E + 0x24 + i * 5;
+                out->vs_inputs[i].usage        = pay[at + 0];
+                out->vs_inputs[i].row          = pay[at + 1];
+                out->vs_inputs[i].mask         = pay[at + 2];
+                out->vs_inputs[i].vgpr0        = pay[at + 3];
+                out->vs_inputs[i].highest_chan = pay[at + 4];
+            }
+            for (i = 0; i < oc; ++i)
+            {
+                SIZE_T at = E + 0xc8 + i * 6;
+                out->vs_outputs[i].usage = pay[at + 0];
+                out->vs_outputs[i].row   = pay[at + 1];
+                out->vs_outputs[i].param = pay[at + 2];
+                out->vs_outputs[i].row2  = pay[at + 3];
+                out->vs_outputs[i].slot  = pay[at + 4];
+                out->vs_outputs[i].flags = pay[at + 5];
+            }
+        }
+    }
+    else if (found_stage == XS_STAGE_CS)
+    {
+        if (E + 0x34 <= pay_size)
+        {
+            out->cs_rsrc2      = rd_u32(pay, E + 0x24);
+            out->cs_threads[0] = rd_u32(pay, E + 0x28);
+            out->cs_threads[1] = rd_u32(pay, E + 0x2c);
+            out->cs_threads[2] = rd_u32(pay, E + 0x30);
+        }
+        if (!out->cs_threads[0]) out->cs_threads[0] = 64;
+        if (!out->cs_threads[1]) out->cs_threads[1] = 1;
+        if (!out->cs_threads[2]) out->cs_threads[2] = 1;
+    }
+    else if (found_stage == XS_STAGE_MS)
+    {
+        if (E + 0x450 <= pay_size)
+        {
+            UINT32 oc = rd_u32(pay, E + 0x188);
+            if (oc > XS_MAX_SIG_ELEMS) oc = XS_MAX_SIG_ELEMS;
+            out->vs_output_count = oc;
+            for (i = 0; i < oc; ++i)
+            {
+                SIZE_T at = E + 0xc8 + i * 6;
+                out->vs_outputs[i].usage = pay[at + 0];
+                out->vs_outputs[i].row   = pay[at + 1];
+                out->vs_outputs[i].param = pay[at + 2];
+                out->vs_outputs[i].row2  = pay[at + 3];
+                out->vs_outputs[i].slot  = pay[at + 4];
+                out->vs_outputs[i].flags = pay[at + 5];
+            }
+            out->ms_group_lanes  = rd_u16(pay, E + 0x448);
+            out->ms_max_verts    = rd_u16(pay, E + 0x44a);
+            out->ms_max_prims    = rd_u16(pay, E + 0x44c);
+            out->ms_user_sgprs   = pay[E + 0x44e];
+            out->ms_out_topology = pay[E + 0x44f];
+        }
+        if (!out->ms_group_lanes) out->ms_group_lanes = 64;
+        if (!out->ms_max_verts) out->ms_max_verts = 64;
+        if (!out->ms_max_prims) out->ms_max_prims = 64;
+    }
+
+    return true;
+}
+
+static bool parse_fspx_blob(const BYTE *part, SIZE_T part_size, struct xs_fssm_program *out)
+{
+    UINT32 count, i;
+    const BYTE *pkt = NULL, *code = NULL, *meta = NULL;
+    SIZE_T pkt_sz = 0, code_sz = 0, meta_sz = 0;
+
+    if (part_size < 0x10 || memcmp(part, "FSPX", 4) != 0 || rd_u32(part, 4) != 1)
+        return false;
+    count = rd_u32(part, 8);
+    if (count > 64) return false;
+
+    for (i = 0; i < count && 0x10 + (SIZE_T)(i + 1) * 16 <= part_size; ++i)
+    {
+        UINT32 kind = rd_u32(part, 0x10 + i * 16 + 0);
+        UINT32 off  = rd_u32(part, 0x10 + i * 16 + 4);
+        UINT32 sz   = rd_u32(part, 0x10 + i * 16 + 8);
+        if ((SIZE_T)off + sz > part_size) continue;
+        if (kind == 0) { pkt = part + off; pkt_sz = sz; }
+        else if (kind == 6) { code = part + off; code_sz = sz; }
+        else if (kind == 7) { meta = part + off; meta_sz = sz; }
+    }
+    if (!pkt || pkt_sz < 0x1c || !code || code_sz < 4 || (code_sz & 3))
+        return false;
+
+    out->stage = XS_STAGE_CS;
+    out->cs_threads[0] = rd_u16(pkt, 0x0c);
+    out->cs_threads[1] = rd_u16(pkt, 0x0e);
+    out->cs_threads[2] = rd_u16(pkt, 0x10);
+    if (!out->cs_threads[0]) out->cs_threads[0] = 64;
+    if (!out->cs_threads[1]) out->cs_threads[1] = 1;
+    if (!out->cs_threads[2]) out->cs_threads[2] = 1;
+    out->wave32 = !!(rd_u16(pkt, 0x12) & (1u << 4));
+    out->cs_rsrc2 = rd_u32(pkt, 0x18);
+    out->num_vgprs = 64;
+    out->num_sgprs = 64;
+
+    out->code_dwords = (UINT32)(code_sz / 4);
+    out->code = HeapAlloc(GetProcessHeap(), 0, code_sz);
+    if (!out->code) return false;
+    memcpy(out->code, code, code_sz);
+
+    if (meta && meta_sz >= 0x18)
+    {
+        SIZE_T pos = 0x18;
+        while (pos + 32 <= meta_sz)
+        {
+            UINT32 tag = rd_u32(meta, pos);
+            if (tag == 0x41 && out->used_res_count < XS_MAX_USED_RES)
+            {
+                struct xs_fssm_used_res *u = &out->used_res[out->used_res_count++];
+                u->res_type            = meta[pos + 4];
+                u->root_type           = meta[pos + 5];
+                u->table_offset_dwords = rd_u32(meta, pos + 8);
+                u->lower_bound         = rd_u32(meta, pos + 12);
+                u->view_dim            = rd_u32(meta, pos + 16);
+                u->desc_dwords         = meta[pos + 20];
+                u->first_user_data     = meta[pos + 21];
+                u->root_slot           = meta[pos + 22];
+            }
+            pos += 32;
+        }
+    }
+    return true;
+}
+
+bool xs_dxbc_parse_fssm(const void *blob, SIZE_T size, enum xs_hw_stage expected_stage,
+        struct xs_fssm_program *out)
+{
+    const BYTE *data = (const BYTE *)blob;
+    UINT32 total_size, part_count, i;
+    const BYTE *dxil_part = NULL, *accc_part = NULL;
+    SIZE_T dxil_size = 0, accc_size = 0;
+    bool has_shdr_shex = false;
+
+    if (!blob || size < 4 || !out) return false;
+    memset(out, 0, sizeof(*out));
+
+    /* Raw SPIR-V passthrough? */
+    if (size >= 20 && rd_u32(data, 0) == 0x07230203u)
+    {
+        out->is_raw_spirv = true;
+        out->stage = expected_stage;
+        return true;
+    }
+
+    /* Standalone raw FSSM or XBCH container? */
+    if (size >= 0x80 && memcmp(data, "FSSM", 4) == 0)
+        return parse_fssm_blob(data, size, expected_stage, out);
+    if (size >= 0x20 && memcmp(data, "XBCH", 4) == 0)
+    {
+        BYTE *fssm = NULL;
+        SIZE_T fssm_sz = 0;
+        if (inflate_xbch(data, size, &fssm, &fssm_sz))
+        {
+            bool ok = parse_fssm_blob(fssm, fssm_sz, expected_stage, out);
+            HeapFree(GetProcessHeap(), 0, fssm);
+            return ok;
+        }
+        return false;
+    }
+
+    if (size < 0x20 || memcmp(data, "DXBC", 4) != 0)
+        return false;
+
+    memcpy(out->hash, data + 4, 16);
+    total_size = rd_u32(data, 0x18);
+    part_count = rd_u32(data, 0x1c);
+    if (total_size > size || total_size < 0x20 || part_count > 64)
+        return false;
+    if (0x20 + (SIZE_T)part_count * 4 > total_size)
+        return false;
+
+    for (i = 0; i < part_count; ++i)
+    {
+        UINT32 off = rd_u32(data, 0x20 + i * 4);
+        UINT32 psize;
+        const BYTE *tag, *pay;
+        if (off + 8 > total_size) continue;
+        tag = data + off;
+        psize = rd_u32(data, off + 4);
+        if ((SIZE_T)off + 8 + psize > total_size) continue;
+        pay = data + off + 8;
+
+        if (memcmp(tag, "ISG1", 4) == 0) parse_sig_chunk(pay, psize, true, out->inputs, &out->input_count);
+        else if (memcmp(tag, "ISGN", 4) == 0 && !out->input_count) parse_sig_chunk(pay, psize, false, out->inputs, &out->input_count);
+        else if (memcmp(tag, "OSG1", 4) == 0) parse_sig_chunk(pay, psize, true, out->outputs, &out->output_count);
+        else if (memcmp(tag, "OSGN", 4) == 0 && !out->output_count) parse_sig_chunk(pay, psize, false, out->outputs, &out->output_count);
+        else if (memcmp(tag, "PSG1", 4) == 0) parse_sig_chunk(pay, psize, true, out->prim_outputs, &out->prim_output_count);
+        else if (memcmp(tag, "HASH", 4) == 0 && psize >= 20) memcpy(out->hash, pay + 4, 16);
+        else if (memcmp(tag, "DXIL", 4) == 0) { dxil_part = pay; dxil_size = psize; }
+        else if (memcmp(tag, "ACCC", 4) == 0) { accc_part = pay; accc_size = psize; }
+        else if (memcmp(tag, "SHDR", 4) == 0 || memcmp(tag, "SHEX", 4) == 0) has_shdr_shex = true;
+    }
+
+    if (accc_part && accc_size >= 16 && memcmp(accc_part, "FSPX", 4) == 0)
+        return parse_fspx_blob(accc_part, accc_size, out);
+
+    if (dxil_part && dxil_size >= 0x24)
+    {
+        enum xs_hw_stage hdr_stage = stage_from_dxil_kind(rd_u32(dxil_part, 0) >> 16);
+        if (expected_stage == XS_STAGE_UNKNOWN) expected_stage = hdr_stage;
+
+        if (memcmp(dxil_part + 0x18, "XDAT", 4) == 0)
+        {
+            UINT32 ecnt = rd_u32(dxil_part, 0x1c);
+            UINT32 eoff = rd_u32(dxil_part, 0x20);
+            if (ecnt > 64) ecnt = 64;
+
+            for (i = 0; i < ecnt && (SIZE_T)eoff + (SIZE_T)(i + 1) * 12 <= dxil_size; ++i)
+            {
+                UINT32 kind = rd_u32(dxil_part, eoff + i * 12 + 0);
+                UINT32 poff = rd_u32(dxil_part, eoff + i * 12 + 4);
+                UINT32 psz  = rd_u32(dxil_part, eoff + i * 12 + 8);
+                if ((SIZE_T)poff + psz > dxil_size) continue;
+
+                if (kind == 13) /* XBCH compressed FSSM */
+                {
+                    BYTE *fssm = NULL;
+                    SIZE_T fssm_sz = 0;
+                    if (inflate_xbch(dxil_part + poff, psz, &fssm, &fssm_sz))
+                    {
+                        bool ok = parse_fssm_blob(fssm, fssm_sz, expected_stage, out);
+                        HeapFree(GetProcessHeap(), 0, fssm);
+                        if (ok) return true;
+                    }
+                }
+                else if (kind == 12) /* raw uncompressed FSSM */
+                {
+                    if (parse_fssm_blob(dxil_part + poff, psz, expected_stage, out))
+                        return true;
+                }
+            }
+            return false;
+        }
+        else
+        {
+            /* Standard PC DXIL without XDAT -> let vkd3d compile it directly */
+            out->is_pc_dxbc = true;
+            out->stage = expected_stage;
+            return true;
+        }
+    }
+
+    if (has_shdr_shex)
+    {
+        out->is_pc_dxbc = true;
+        out->stage = expected_stage;
+        return true;
+    }
+
+    return false;
+}
+
+void xs_fssm_free(struct xs_fssm_program *prog)
+{
+    if (!prog) return;
+    if (prog->code) HeapFree(GetProcessHeap(), 0, prog->code);
+    prog->code = NULL;
+    prog->code_dwords = 0;
+}

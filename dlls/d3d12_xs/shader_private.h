@@ -1,0 +1,331 @@
+/*
+ * Xbox Series X|S Scarlett Shader Compiler (FSSM RDNA2 -> Vulkan SPIR-V 1.6)
+ * Internal definitions — 100% pure C, in-tree inside dlls/d3d12_xs
+ *
+ * Copyright 2026 Wine GameOS contributors
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+#ifndef __WINE_D3D12_XS_SHADER_PRIVATE_H
+#define __WINE_D3D12_XS_SHADER_PRIVATE_H
+
+#include "d3d12_xs_private.h"
+
+/* ============================================================================
+ * DXBC / FSSM Parsed Metadata
+ * ============================================================================ */
+
+enum xs_hw_stage
+{
+    XS_STAGE_UNKNOWN = 0,
+    XS_STAGE_VS,
+    XS_STAGE_PS,
+    XS_STAGE_CS,
+    XS_STAGE_GS,
+    XS_STAGE_HS,
+    XS_STAGE_DS,
+    XS_STAGE_MS,
+    XS_STAGE_AS,
+};
+
+enum xs_fssm_root_type
+{
+    XS_ROOT_CONSTANTS         = 0,
+    XS_ROOT_DESCRIPTOR        = 1,
+    XS_ROOT_TABLE             = 3,
+    XS_ROOT_IMMEDIATE_SAMPLER = 4,
+    XS_ROOT_RESOURCE_HEAP     = 5,
+    XS_ROOT_SAMPLER_HEAP      = 6,
+};
+
+enum xs_fssm_res_type
+{
+    XS_RES_SRV     = 0,
+    XS_RES_SAMPLER = 1,
+    XS_RES_CBV     = 2,
+    XS_RES_UAV     = 3,
+};
+
+enum xs_sig_comp_type
+{
+    XS_COMP_UNKNOWN = 0,
+    XS_COMP_UINT32  = 1,
+    XS_COMP_SINT32  = 2,
+    XS_COMP_FLOAT32 = 3,
+};
+
+#define XS_MAX_SIG_ELEMS   32
+#define XS_MAX_ROOT_LAYOUT 64
+#define XS_MAX_USED_RES    64
+
+struct xs_sig_elem
+{
+    char   semantic_name[48];
+    UINT32 semantic_index;
+    UINT32 system_value;
+    UINT32 comp_type;     /* xs_sig_comp_type */
+    UINT32 reg;
+    UINT8  mask;
+    UINT8  rw_mask;
+    UINT32 stream;
+};
+
+struct xs_fssm_root_layout
+{
+    UINT32 root_type;
+    UINT32 table_offset_dwords;
+    UINT32 num_sgprs;
+    UINT32 base_reg;
+    UINT8  first_user_data;
+    UINT8  root_slot;
+};
+
+struct xs_fssm_used_res
+{
+    UINT8  res_type;
+    UINT8  root_type;
+    UINT32 table_offset_dwords;
+    UINT32 lower_bound;
+    UINT32 stride;
+    UINT8  desc_dwords;
+    UINT8  first_user_data;
+    UINT8  root_slot;
+    UINT32 view_dim; /* 0=unknown/root, 1=buffer, 2=1D, 4=2D, 5=2DArray, 6=3D, 7=Cube */
+};
+
+struct xs_fssm_ps_input
+{
+    UINT8 usage;
+    UINT8 sig_row;
+    UINT8 mask;
+    UINT8 attr;
+    UINT8 default_val;
+    UINT8 second_row;
+    UINT8 param_slot;
+    UINT8 flags; /* bit0=flat, bit1=linear, bit3=fp16, bit4=fp16_packed */
+};
+
+struct xs_fssm_vs_input
+{
+    UINT8 usage;
+    UINT8 row;
+    UINT8 mask;
+    UINT8 vgpr0;
+    UINT8 highest_chan;
+};
+
+struct xs_fssm_vs_output
+{
+    UINT8 usage;
+    UINT8 row;
+    UINT8 param; /* bit7=primitive output in MS */
+    UINT8 row2;
+    UINT8 slot;
+    UINT8 flags;
+};
+
+struct xs_fssm_program
+{
+    enum xs_hw_stage           stage;
+    bool                       wave32;
+    UINT32                     num_vgprs;
+    UINT32                     num_sgprs;
+    UINT32                     lds_bytes;
+
+    /* Code buffer (owned, heap-allocated, with PS MRT 32_ABGR epilogs already patched) */
+    UINT32                    *code;
+    UINT32                     code_dwords;
+
+    /* Root & resource ABI from FSSM/FSPX */
+    struct xs_fssm_root_layout root_layout[XS_MAX_ROOT_LAYOUT];
+    UINT32                     root_layout_count;
+    struct xs_fssm_used_res    used_res[XS_MAX_USED_RES];
+    UINT32                     used_res_count;
+
+    /* Stage I/O metadata */
+    struct xs_sig_elem         inputs[XS_MAX_SIG_ELEMS];
+    UINT32                     input_count;
+    struct xs_sig_elem         outputs[XS_MAX_SIG_ELEMS];
+    UINT32                     output_count;
+    struct xs_sig_elem         prim_outputs[XS_MAX_SIG_ELEMS];
+    UINT32                     prim_output_count;
+
+    struct xs_fssm_ps_input    ps_inputs[XS_MAX_SIG_ELEMS];
+    UINT32                     ps_input_count;
+    UINT32                     spi_ps_input_addr;
+    UINT32                     db_shader_control;
+
+    struct xs_fssm_vs_input    vs_inputs[XS_MAX_SIG_ELEMS];
+    UINT32                     vs_input_count;
+    struct xs_fssm_vs_output   vs_outputs[XS_MAX_SIG_ELEMS];
+    UINT32                     vs_output_count;
+
+    UINT32                     cs_rsrc2;
+    UINT32                     cs_threads[3];
+
+    UINT16                     ms_group_lanes;
+    UINT16                     ms_max_verts;
+    UINT16                     ms_max_prims;
+    UINT8                      ms_user_sgprs;
+    UINT8                      ms_out_topology; /* 1=line, 2=triangle */
+
+    /* Container identity */
+    BYTE                       hash[16];
+    bool                       is_raw_spirv;
+    bool                       is_pc_dxbc;
+};
+
+/* Parse DXBC / XDAT / XBCH / FSSM / FSPX shader blob into xs_fssm_program */
+bool xs_dxbc_parse_fssm(const void *blob, SIZE_T size, enum xs_hw_stage expected_stage,
+        struct xs_fssm_program *out);
+void xs_fssm_free(struct xs_fssm_program *prog);
+
+/* ============================================================================
+ * RDNA2 (GFX10_A / GFX10.3) Decoded Instruction Representation
+ * ============================================================================ */
+
+enum xs_gfx10_enc
+{
+    GFX10_ENC_UNKNOWN = 0,
+    GFX10_ENC_SOP2,
+    GFX10_ENC_SOPK,
+    GFX10_ENC_SOP1,
+    GFX10_ENC_SOPC,
+    GFX10_ENC_SOPP,
+    GFX10_ENC_SMEM,
+    GFX10_ENC_VOP2,
+    GFX10_ENC_VOP1,
+    GFX10_ENC_VOPC,
+    GFX10_ENC_VINTRP,
+    GFX10_ENC_VOP3,
+    GFX10_ENC_VOP3P,
+    GFX10_ENC_DS,
+    GFX10_ENC_MUBUF,
+    GFX10_ENC_MTBUF,
+    GFX10_ENC_MIMG,
+    GFX10_ENC_FLAT,
+    GFX10_ENC_EXP,
+    GFX10_ENC_XBOX_NOP,
+};
+
+/* Standard RDNA2 9-bit operand encoding:
+ *   0..105   : SGPR s0..s105
+ *   106      : vcc_lo
+ *   107      : vcc_hi
+ *   124      : m0
+ *   126      : exec_lo
+ *   127      : exec_hi
+ *   128..192 : inline integer 0..64
+ *   193..208 : inline integer -1..-16
+ *   240..248 : inline float (0.5, -0.5, 1.0, -1.0, 2.0, -2.0, 4.0, -4.0, 1/(2*pi))
+ *   253      : scc
+ *   255      : 32-bit literal constant (in inst->literal)
+ *   256..511 : VGPR v0..v255
+ */
+#define GFX10_OP_VCC_LO   106u
+#define GFX10_OP_VCC_HI   107u
+#define GFX10_OP_NULL     125u
+#define GFX10_OP_M0       124u
+#define GFX10_OP_EXEC_LO  126u
+#define GFX10_OP_EXEC_HI  127u
+#define GFX10_OP_SCC      253u
+#define GFX10_OP_LITERAL  255u
+#define GFX10_OP_VGPR0    256u
+
+struct xs_gfx10_inst
+{
+    UINT32            pc_dword;    /* word index in code[] */
+    UINT8             size_dwords; /* 1, 2, or 3 */
+    enum xs_gfx10_enc enc;
+    UINT16            op;          /* encoding-specific opcode */
+
+    /* Common decoded fields */
+    UINT16            dst;         /* 0..127 SGPR/special or 256..511 VGPR */
+    UINT16            sdst;        /* VOP3 secondary scalar dst (carry/cmp) */
+    UINT16            src0;
+    UINT16            src1;
+    UINT16            src2;
+    UINT32            literal;
+    INT16             simm16;
+    UINT32            raw[5];
+    UINT8             mimg_vaddrs[16];
+    UINT8             mimg_nsa_count;
+
+    /* VOP3 / VOP3P modifiers */
+    UINT8             abs_mask;    /* bits 0..2 */
+    UINT8             neg_mask;    /* bits 0..2 */
+    UINT8             omod;        /* 0=none, 1=*2, 2=*4, 3=/2 */
+    bool              clamp;
+    UINT8             op_sel;      /* VOP3/VOP3P half select */
+    UINT8             op_sel_hi;
+
+    /* VINTRP */
+    UINT8             vintrp_attr;
+    UINT8             vintrp_chan;
+
+    /* EXP */
+    UINT8             exp_target;  /* 0..7 mrt, 8 mrtz, 9 null, 12..15 pos, 20 prim, 32..63 param */
+    UINT8             exp_en;
+    bool              exp_compr;
+    bool              exp_done;
+    bool              exp_vm;
+    UINT8             exp_vsrc[4];
+
+    /* Memory (SMEM / MUBUF / MTBUF / MIMG / DS / FLAT) */
+    UINT8             sbase;       /* SGPR index of descriptor/base */
+    UINT8             ssamp;       /* MIMG sampler SGPR index */
+    UINT8             vaddr;       /* VGPR address/coord start */
+    UINT8             vdata;       /* VGPR data start */
+    UINT8             vdata2;      /* DS second data VGPR */
+    UINT16            soffset;     /* MUBUF/MTBUF scalar offset operand */
+    INT32             offset;      /* immediate byte offset */
+    UINT8             offset0;     /* DS offset0 */
+    UINT8             offset1;     /* DS offset1 */
+    UINT8             dmask;       /* MIMG channel mask */
+    UINT8             dim;         /* MIMG dim (0=1D,1=2D,2=3D,3=Cube,4=1DArr,5=2DArr,6=2DMS,7=2DMSArr) */
+    UINT8             seg;         /* FLAT segment (0=flat, 1=scratch, 2=global) */
+    UINT8             tbuf_fmt;    /* MTBUF format */
+    bool              idxen;
+    bool              offen;
+    bool              glc;
+    bool              unrm;
+    bool              a16;
+    bool              d16;
+    bool              lwe;
+    bool              r128;
+};
+
+/* Decode a single instruction at code[pc] (returns number of dwords consumed, >= 1) */
+UINT32 xs_gfx10_decode(const UINT32 *code, UINT32 code_dwords, UINT32 pc, struct xs_gfx10_inst *out);
+
+/* ============================================================================
+ * SPIR-V 1.6 Emitter & Persistent Shader Cache
+ * ============================================================================ */
+
+struct xs_spirv_result
+{
+    UINT32 *words;
+    UINT32  word_count;
+};
+
+bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_root_sig *rs,
+        struct xs_spirv_result *out);
+
+/* High-level cached compiler entry point used by xs_pso_materialize() */
+bool xs_shader_compile_stage(const void *bytecode, SIZE_T size, enum xs_hw_stage stage,
+        const struct xs_root_sig *rs, void **spirv_out, SIZE_T *spirv_size_out);
+
+#endif /* __WINE_D3D12_XS_SHADER_PRIVATE_H */

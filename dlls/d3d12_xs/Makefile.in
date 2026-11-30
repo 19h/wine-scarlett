@@ -1,5 +1,6 @@
 MODULE    = d3d12_xs.dll
-IMPORTS   = dxgi xg_xs user32 kernel32 uuid
+IMPORTS   = dxgi xg_xs user32 kernel32 uuid $(ZLIB_PE_LIBS)
+EXTRAINCL = $(ZLIB_PE_CFLAGS) -I$(top_srcdir)/libs/vkd3d/include/vulkan
 
 SOURCES = \
 	command_list.c \
@@ -7,4 +8,8 @@ SOURCES = \
 	descriptor.c \
 	device.c \
 	queue.c \
-	resource.c
+	resource.c \
+	shader_cache.c \
+	shader_dxbc.c \
+	shader_gfx10.c \
+	shader_spirv.c

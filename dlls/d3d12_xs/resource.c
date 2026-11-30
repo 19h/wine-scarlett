@@ -277,7 +277,7 @@ static bool ensure_transient_ring_locked(struct xs_device *dev)
     memset(&rd, 0, sizeof(rd));
     rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     rd.Alignment = 0;
-    rd.Width = 256ull * 1024 * 1024;
+    rd.Width = 512ull * 1024 * 1024;
     rd.Height = 1;
     rd.DepthOrArraySize = 1;
     rd.MipLevels = 1;
@@ -289,7 +289,13 @@ static bool ensure_transient_ring_locked(struct xs_device *dev)
             D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&dev->transient_buf);
     if (FAILED(hr) || !dev->transient_buf)
     {
-        /* Fallback to 64 MiB if 256 MiB upload allocation is declined */
+        /* Fallback to 256 MiB then 64 MiB if 512 MiB upload allocation is declined */
+        rd.Width = 256ull * 1024 * 1024;
+        hr = ID3D12Device2_CreateCommittedResource(dev->host_dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+                D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&dev->transient_buf);
+    }
+    if (FAILED(hr) || !dev->transient_buf)
+    {
         rd.Width = 64ull * 1024 * 1024;
         hr = ID3D12Device2_CreateCommittedResource(dev->host_dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
                 D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&dev->transient_buf);
@@ -386,21 +392,25 @@ static void transient_alloc_locked(struct xs_device *dev, UINT64 alloc_sz,
         {
             UINT32 next_q = (cur_q + 1u) & 3u;
             UINT64 need = dev->transient_q_fence[next_q];
-            if (need && dev->transient_fence && retries < 2
+            if (need && dev->transient_fence && retries < 1
                     && ID3D12Fence_GetCompletedValue(dev->transient_fence) < need)
             {
                 ID3D12Fence *fence = dev->transient_fence;
                 HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+                DWORD wr = WAIT_OBJECT_0;
                 ID3D12Fence_AddRef(fence);
                 LeaveCriticalSection(&dev->lock);
                 if (ev)
                 {
                     if (SUCCEEDED(ID3D12Fence_SetEventOnCompletion(fence, need, ev)))
-                        WaitForSingleObject(ev, 2000);
+                        wr = WaitForSingleObject(ev, 100);
                     CloseHandle(ev);
                 }
                 ID3D12Fence_Release(fence);
                 EnterCriticalSection(&dev->lock);
+                if (wr != WAIT_OBJECT_0)
+                    WARN("TRANSIENT_WRAP_TIMEOUT q=%u need=%I64u done=%I64u\n",
+                            next_q, need, ID3D12Fence_GetCompletedValue(dev->transient_fence));
                 retries++;
                 continue;
             }
@@ -454,7 +464,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring(struct xs_device 
         h_hi ^= copy_sz * 0x9e3779b97f4a7c15ull;
     }
 
-    cache_slot = (UINT32)(((key_va >> 6) ^ (key_va >> 16) ^ (copy_sz >> 4)) & (XS_STAGE_CACHE_SIZE - 1u));
+    cache_slot = (UINT32)((((key_va >> 6) ^ (key_va >> 16) ^ (copy_sz >> 4)) & ((XS_STAGE_CACHE_SIZE / 4u) - 1u)) * 4u);
 
     EnterCriticalSection(&dev->lock);
     if (!ensure_transient_ring_locked(dev))
@@ -469,19 +479,31 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring(struct xs_device 
         return zero_va;
     }
     {
-        struct xs_stage_cache_entry *ce = &dev->stage_cache[cache_slot];
-        if (ce->quarter < 4 && ce->wrap_gen == dev->transient_q_gen[ce->quarter]
-                && ce->xbox_va == key_va && ce->byte_size == copy_sz
-                && ce->hash_lo == h_lo && ce->hash_hi == h_hi)
+        UINT32 w;
+        for (w = 0; w < 4u; ++w)
         {
-            D3D12_GPU_VIRTUAL_ADDRESS hit_va = ce->host_va;
-            dev->transient_q_dirty |= (1u << ce->quarter);
-            LeaveCriticalSection(&dev->lock);
-            return hit_va;
+            struct xs_stage_cache_entry *ce = &dev->stage_cache[cache_slot + w];
+            if (ce->quarter < 4 && ce->wrap_gen == dev->transient_q_gen[ce->quarter]
+                    && ce->xbox_va == key_va && ce->byte_size == copy_sz
+                    && ce->hash_lo == h_lo && ce->hash_hi == h_hi)
+            {
+                D3D12_GPU_VIRTUAL_ADDRESS hit_va = ce->host_va;
+                dev->transient_q_dirty |= (1u << ce->quarter);
+                LeaveCriticalSection(&dev->lock);
+                return hit_va;
+            }
         }
     }
     alloc_sz = (copy_sz + 255ull) & ~255ull;
     if (alloc_sz > (dev->transient_size >> 2) - 4096) alloc_sz = (dev->transient_size >> 2) - 4096;
+    if (alloc_sz >= 262144ull)
+    {
+        static LONG s_big_cnt = 0;
+        LONG n = InterlockedIncrement(&s_big_cnt);
+        if (n <= 20 || (n % 500 == 0))
+            WARN("TRANSIENT_BIG #%ld va=%#I64x sz=%I64u avail=%I64u head=%I64uMB\n",
+                    (long)n, key_va, alloc_sz, avail, dev->transient_head >> 20);
+    }
     transient_alloc_locked(dev, alloc_sz, &dst_off, &q, &q_gen);
     if (avail > alloc_sz) avail = alloc_sz;
     memcpy(dev->transient_ptr + dst_off, src_ptr, (SIZE_T)avail);
@@ -489,14 +511,30 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring(struct xs_device 
         memset(dev->transient_ptr + dst_off + avail, 0, (SIZE_T)(copy_sz - avail));
     {
         D3D12_GPU_VIRTUAL_ADDRESS out_va = dev->transient_gpu_va + dst_off;
-        struct xs_stage_cache_entry *ce = &dev->stage_cache[cache_slot];
-        ce->xbox_va = key_va;
-        ce->byte_size = copy_sz;
-        ce->hash_lo = h_lo;
-        ce->hash_hi = h_hi;
-        ce->host_va = out_va;
-        ce->wrap_gen = q_gen;
-        ce->quarter = q;
+        UINT32 w, victim = cache_slot;
+        for (w = 0; w < 4u; ++w)
+        {
+            struct xs_stage_cache_entry *cand = &dev->stage_cache[cache_slot + w];
+            if (!cand->xbox_va || cand->quarter >= 4
+                    || cand->wrap_gen != dev->transient_q_gen[cand->quarter]
+                    || (cand->xbox_va == key_va && cand->byte_size == copy_sz))
+            {
+                victim = cache_slot + w;
+                break;
+            }
+        }
+        if (w == 4u)
+            victim = cache_slot + ((UINT32)(dst_off >> 8) & 3u);
+        {
+            struct xs_stage_cache_entry *ce = &dev->stage_cache[victim];
+            ce->xbox_va = key_va;
+            ce->byte_size = copy_sz;
+            ce->hash_lo = h_lo;
+            ce->hash_hi = h_hi;
+            ce->host_va = out_va;
+            ce->wrap_gen = q_gen;
+            ce->quarter = q;
+        }
         LeaveCriticalSection(&dev->lock);
         return out_va;
     }
@@ -1377,6 +1415,121 @@ static bool append_watched_slices(struct xs_watched_item **arr, UINT32 *count, U
  * same transient GPU ring buffer as dynamic vertex/constant buffers; running ONE merged
  * GetWriteWatch(WRITE_WATCH_FLAG_RESET) per overlapping interval guarantees dirty pages are
  * dispatched to BOTH subsystems and never stolen by one from the other. */
+static void xs_enqueue_zero_buf(struct xs_device *dev, ID3D12Resource *host_res, UINT64 size)
+{
+    if (!dev || !host_res || !size) return;
+    EnterCriticalSection(&dev->lock);
+    if (dev->pending_zero_count >= dev->pending_zero_cap)
+    {
+        UINT32 nc = dev->pending_zero_cap ? dev->pending_zero_cap * 2u : 64u;
+        void *np = dev->pending_zero
+                ? HeapReAlloc(GetProcessHeap(), 0, dev->pending_zero, nc * sizeof(dev->pending_zero[0]))
+                : HeapAlloc(GetProcessHeap(), 0, nc * sizeof(dev->pending_zero[0]));
+        if (!np)
+        {
+            LeaveCriticalSection(&dev->lock);
+            return;
+        }
+        dev->pending_zero = np;
+        dev->pending_zero_cap = nc;
+    }
+    ID3D12Resource_AddRef(host_res);
+    dev->pending_zero[dev->pending_zero_count].host_res = host_res;
+    dev->pending_zero[dev->pending_zero_count].size = size;
+    dev->pending_zero_count++;
+    LeaveCriticalSection(&dev->lock);
+}
+
+static bool xs_drain_pending_zero_bufs(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl)
+{
+    static const UINT64 ZERO_CHUNK = 16ull * 1024 * 1024;
+    struct {
+        ID3D12Resource *host_res;
+        UINT64          size;
+    } *list = NULL;
+    UINT32 count = 0, i;
+
+    if (!dev || !host_cl) return false;
+    EnterCriticalSection(&dev->lock);
+    if (dev->pending_zero_count)
+    {
+        count = dev->pending_zero_count;
+        list = (void *)dev->pending_zero;
+        dev->pending_zero = NULL;
+        dev->pending_zero_count = 0;
+        dev->pending_zero_cap = 0;
+    }
+    LeaveCriticalSection(&dev->lock);
+
+    if (!count || !list) return false;
+
+    if (!dev->zero_gpu_buf)
+    {
+        D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1 };
+        D3D12_RESOURCE_DESC zd;
+        memset(&zd, 0, sizeof(zd));
+        zd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        zd.Width = ZERO_CHUNK;
+        zd.Height = 1;
+        zd.DepthOrArraySize = 1;
+        zd.MipLevels = 1;
+        zd.SampleDesc.Count = 1;
+        zd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (ensure_tex_upload_ring_locked(dev, ZERO_CHUNK)
+                && SUCCEEDED(ID3D12Device2_CreateCommittedResource(dev->host_dev, &hp, D3D12_HEAP_FLAG_NONE,
+                        &zd, D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void **)&dev->zero_gpu_buf))
+                && dev->zero_gpu_buf)
+        {
+            D3D12_RESOURCE_BARRIER zb;
+            UINT64 aligned = (dev->tex_upload_head + 15ull) & ~15ull;
+            if (aligned + ZERO_CHUNK > dev->tex_upload_size) aligned = 0;
+            memset(dev->tex_upload_ptr + aligned, 0, (SIZE_T)ZERO_CHUNK);
+            ID3D12GraphicsCommandList_CopyBufferRegion(host_cl,
+                    dev->zero_gpu_buf, 0, dev->tex_upload_buf, aligned, ZERO_CHUNK);
+            dev->tex_upload_head = aligned + ZERO_CHUNK;
+            memset(&zb, 0, sizeof(zb));
+            zb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            zb.Transition.pResource = dev->zero_gpu_buf;
+            zb.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            zb.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            zb.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            ID3D12GraphicsCommandList_ResourceBarrier(host_cl, 1, &zb);
+        }
+    }
+
+    if (dev->zero_gpu_buf)
+    {
+        for (i = 0; i < count; ++i)
+        {
+            UINT64 off;
+            D3D12_RESOURCE_BARRIER b;
+            for (off = 0; off < list[i].size; )
+            {
+                UINT64 chunk = list[i].size - off;
+                if (chunk > ZERO_CHUNK) chunk = ZERO_CHUNK;
+                ID3D12GraphicsCommandList_CopyBufferRegion(host_cl,
+                        list[i].host_res, off, dev->zero_gpu_buf, 0, chunk);
+                off += chunk;
+            }
+            memset(&b, 0, sizeof(b));
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition.pResource = list[i].host_res;
+            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+            ID3D12GraphicsCommandList_ResourceBarrier(host_cl, 1, &b);
+            ID3D12Resource_Release(list[i].host_res);
+        }
+        HeapFree(GetProcessHeap(), 0, list);
+        return true;
+    }
+
+    for (i = 0; i < count; ++i)
+        ID3D12Resource_Release(list[i].host_res);
+    HeapFree(GetProcessHeap(), 0, list);
+    return false;
+}
+
 bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
         D3D12_COMMAND_LIST_TYPE cl_type)
 {
@@ -1395,6 +1548,11 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
 
     if (!dev)
         return false;
+
+    /* Zero-initialize newly created DEFAULT GPU buffers on-device (matches Xbox zeroed UMA memory)
+     * BEFORE uploading non-zero CPU slices, so indirect arg buffers and counters never hold stale VRAM. */
+    if (host_cl && xs_drain_pending_zero_bufs(dev, host_cl))
+        gpu_work = true;
 
     EnterCriticalSection(&dev->lock);
     for (i = 0; i < dev->desc_heap_count && nheaps < ARRAY_SIZE(heaps); ++i)
@@ -1448,7 +1606,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
             HeapFree(GetProcessHeap(), 0, bufs);
             HeapFree(GetProcessHeap(), 0, dirty_flags);
         }
-        return false;
+        return gpu_work;
     }
 
     for (i = 0; i < nheaps; ++i)
@@ -1907,6 +2065,11 @@ static void xs_device_defer_release_host_res(struct xs_device *dev, ID3D12Resour
     LeaveCriticalSection(&dev->lock);
 }
 
+void xs_device_retire_host_res(struct xs_device *dev, ID3D12Resource *res)
+{
+    xs_device_defer_release_host_res(dev, res, false);
+}
+
 void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all)
 {
     struct xs_retired_host_res stack_due[64];
@@ -2259,6 +2422,8 @@ HRESULT xs_resource_create_committed(struct xs_device *dev, const D3D12_HEAP_PRO
         r->host_va = ID3D12Resource_GetGPUVirtualAddress(r->host_res);
         r->xbox_va = r->host_va;
         xs_va_register(dev, r);
+        if (hp.Type == D3D12_HEAP_TYPE_DEFAULT && clean.Width > 0)
+            xs_enqueue_zero_buf(dev, r->host_res, clean.Width);
     }
     /* Honor title __XMemAllocationHooks__ for Scarlett displayable committed resources (e.g. swapchain pools) */
     if ((heap_flags & D3D12_HEAP_FLAG_ALLOW_DISPLAY) && r->size_bytes)
@@ -2361,6 +2526,8 @@ HRESULT xs_resource_create_placed_x(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADD
             if (clean.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
             {
                 r->host_va = ID3D12Resource_GetGPUVirtualAddress(r->host_res);
+                if (clean.Width > 0)
+                    xs_enqueue_zero_buf(dev, r->host_res, clean.Width);
                 if (r->cpu_ptr && clean.Width > 0)
                 {
                     r->uav_buf_shadow = (BYTE *)VirtualAlloc(NULL, (SIZE_T)clean.Width,

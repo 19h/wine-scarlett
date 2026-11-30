@@ -300,7 +300,7 @@ struct xs_desc_entry
 #define XS_DESC_HEAP_HOST_MAX 999936u
 #define XS_DESC_STRIDE_SLOT   999935u
 
-#define XS_STAGE_CACHE_SIZE 512u
+#define XS_STAGE_CACHE_SIZE 16384u
 struct xs_stage_cache_entry
 {
     UINT64                    xbox_va;
@@ -399,6 +399,16 @@ struct xs_device
     /* Shared texture detile/upload staging ring buffer (used by xs_device_flush_dirty_placed_resources) */
     ID3D12Resource            *tex_upload_buf;
     ID3D12Resource            *null_uav_buf;
+    ID3D12Resource            *zero_gpu_buf;
+    ID3D12RootSignature       *indirect_clamp_rs;
+    ID3D12PipelineState       *indirect_clamp_pso;
+    bool                       indirect_clamp_attempted;
+    struct {
+        ID3D12Resource        *host_res;
+        UINT64                 size;
+    }                         *pending_zero;
+    UINT32                     pending_zero_count;
+    UINT32                     pending_zero_cap;
     BYTE                      *tex_upload_ptr;
     UINT64                     tex_upload_size;
     UINT64                     tex_upload_head;
@@ -653,6 +663,17 @@ struct xs_cmd_list
     struct xs_desc_heap         *bound_smp_heap;
     UINT32                       gfx_user_data[64];
     UINT32                       cmp_user_data[64];
+    UINT8                        gfx_root_kind[64]; /* 0=unset, 1=table, 2=consts, 3=cbv, 4=srv, 5=uav */
+    UINT64                       gfx_root_val[64];
+    UINT8                        cmp_root_kind[64]; /* 0=unset, 1=table, 2=consts, 3=cbv, 4=srv, 5=uav */
+    UINT64                       cmp_root_val[64];
+    bool                         gfx_roots_clobbered;
+    bool                         cmp_roots_clobbered;
+    ID3D12Resource              *indirect_scratch;
+    D3D12_GPU_VIRTUAL_ADDRESS    indirect_scratch_va;
+    UINT64                       indirect_scratch_size;
+    UINT64                       indirect_scratch_used;
+    D3D12_RESOURCE_STATES        indirect_scratch_state;
     bool                         gfx_ud_dirty;
     bool                         cmp_ud_dirty;
     D3D12_PRIMITIVE_TOPOLOGY     cur_topology;
@@ -668,6 +689,7 @@ struct xs_cmd_list
         UINT32 a, b, c;
         UINT32 h0, h1;
         UINT32 sz0, sz1;
+        char   name[48];
     } dbg_ops[512];
     UINT32                       dbg_op_count;
     UINT32                       dbg_cmp_tbl_idx[8];
@@ -731,6 +753,7 @@ struct xs_cmd_sig
     struct xs_priv_store          priv;
     struct xs_device             *dev;
     D3D12_COMMAND_SIGNATURE_DESC  desc;
+    UINT32                        first_arg_type;
     ID3D12CommandSignature       *host_sig;
 };
 
@@ -785,6 +808,7 @@ HRESULT xs_resource_create_placed(struct xs_device *dev, struct xs_heap *heap, U
 struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va,
         const D3D12_RESOURCE_DESC *rdesc, DXGI_FORMAT view_fmt);
 void xs_device_release_raw_placed_resources(struct xs_device *dev);
+void xs_device_retire_host_res(struct xs_device *dev, ID3D12Resource *res);
 void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all);
 HRESULT xs_heap_create(struct xs_device *dev, const D3D12_HEAP_DESC *desc, REFIID riid, void **out);
 struct xs_resource *xs_va_lookup(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va, UINT64 *offset_out);
@@ -849,6 +873,7 @@ HRESULT xs_pso_create_stream(struct xs_device *dev, const D3D12_PIPELINE_STATE_S
 ID3D12PipelineState *xs_pso_materialize(struct xs_pso *pso);
 ID3D12PipelineState *xs_pso_materialize_rect(struct xs_pso *pso);
 void xs_device_on_frame_present(struct xs_device *dev);
+bool xs_device_ensure_indirect_clamp(struct xs_device *dev);
 HRESULT xs_query_heap_create(struct xs_device *dev, const D3D12_QUERY_HEAP_DESC *desc, REFIID riid, void **out);
 HRESULT xs_cmd_sig_create(struct xs_device *dev, const D3D12_COMMAND_SIGNATURE_DESC *desc, struct xs_root_sig *rs, REFIID riid, void **out);
 HRESULT xs_state_obj_create(struct xs_device *dev, REFIID riid, void **out);

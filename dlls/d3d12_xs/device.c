@@ -537,8 +537,22 @@ HRESULT xs_root_sig_create(struct xs_device *dev, UINT node_mask, const void *bl
                         }
                         else if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
                         {
+                            UINT32 r, run_off = 0, nran = p->DescriptorTable.NumDescriptorRanges;
                             rs->params[i].num_dwords = 1;
                             rs->params[i].table_idx = tbl_idx++;
+                            if (nran > XS_MAX_TABLE_RANGES) nran = XS_MAX_TABLE_RANGES;
+                            rs->params[i].num_ranges = nran;
+                            for (r = 0; r < nran && p->DescriptorTable.pDescriptorRanges; ++r)
+                            {
+                                const D3D12_DESCRIPTOR_RANGE *dr = &p->DescriptorTable.pDescriptorRanges[r];
+                                if (dr->OffsetInDescriptorsFromTableStart != D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND)
+                                    run_off = dr->OffsetInDescriptorsFromTableStart;
+                                rs->params[i].ranges[r].range_type = dr->RangeType;
+                                rs->params[i].ranges[r].offset_in_descs = run_off;
+                                rs->params[i].ranges[r].num_descs = dr->NumDescriptors;
+                                if (dr->NumDescriptors != UINT_MAX)
+                                    run_off += dr->NumDescriptors;
+                            }
                         }
                         else
                         {
@@ -1240,6 +1254,11 @@ void xs_device_release(struct xs_device *dev)
     r = (ULONG)InterlockedDecrement(&dev->hdr.m_RefCount);
     if (!r)
     {
+        if (dev->transient_buf)
+        {
+            if (dev->transient_ptr) ID3D12Resource_Unmap(dev->transient_buf, 0, NULL);
+            ID3D12Resource_Release(dev->transient_buf);
+        }
         if (dev->direct_heap_rs) ID3D12RootSignature_Release(dev->direct_heap_rs);
         if (dev->null_cbv_res) ID3D12Resource_Release(dev->null_cbv_res);
         if (dev->host_dev) ID3D12Device2_Release(dev->host_dev);

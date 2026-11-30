@@ -1,4 +1,4 @@
-1 stdcall D3D12ZeroMemoryX(ptr long)
+1 stdcall D3D12ZeroMemoryX(long ptr ptr long)
 2 stdcall GetFrameBufferPreserveMemorySizeBytes()
 3 stdcall PixGetPixieEntryPoints(ptr)
 4 stdcall D3D10CreateBlob(long ptr)
@@ -11,7 +11,7 @@
 11 stdcall D3D12SerializeVersionedRootSignature(ptr ptr ptr)
 12 stdcall D3D12UploadCustomMicrocodeX(ptr long)
 13 stdcall D3D12XboxCreateDevice(ptr ptr ptr ptr)
-14 stdcall D3D12XboxEnableMemoryProfiling(long)
+14 stdcall D3D12XboxEnableMemoryProfiling(ptr int64 ptr)
 15 stdcall D3D12XboxGetProcessDebugFlags()
 16 stdcall D3D12XboxSetProcessDebugFlags(long)
 17 stdcall D3DFlushEntireCpuCache()
@@ -52,3 +52,7 @@
 52 extern IID_IGraphicsUnknown
 53 stdcall InternalDriverCallX(long ptr long ptr long)
 54 extern WKPDID_D3DDebugObjectNameW
+@ stdcall D3D12EnableExperimentalFeatures(long ptr ptr ptr)
+@ stdcall D3D12XboxUnloadDriverModule()
+@ stdcall ?D3D12ZeroMemoryX@@YAJIPEBUD3D12XBOX_ZERO_MEMORY_RANGE@@PEBUD3D12XBOX_ZERO_MEMORY_BUFFERS@@W4D3D12XBOX_ZERO_MEMORY_FLAGS@@@Z(long ptr ptr long) D3D12ZeroMemoryX
+@ stdcall ?PixGetPixieEntryPoints@@YAJPEAX@Z(ptr) PixGetPixieEntryPoints

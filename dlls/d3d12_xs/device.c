@@ -1,0 +1,2095 @@
+/*
+ * Xbox Series X|S Direct3D 12 Runtime - Monolithic 2.4 Device, RootSig, Lazy PSO & Core Objects
+ *
+ * Copyright 2026 Wine GameOS contributors
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+#include "d3d12_xs_private.h"
+
+WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
+
+/* ============================================================================
+ * Private Data Store
+ * ============================================================================ */
+
+void xs_priv_init(struct xs_priv_store *s)
+{
+    InitializeCriticalSection(&s->lock);
+    s->head = NULL;
+}
+
+void xs_priv_destroy(struct xs_priv_store *s)
+{
+    struct xs_priv_entry *e, *next;
+    EnterCriticalSection(&s->lock);
+    for (e = s->head; e; e = next)
+    {
+        next = e->next;
+        if (e->is_iface && e->data)
+            IUnknown_Release((IUnknown *)e->data);
+        else if (e->data)
+            HeapFree(GetProcessHeap(), 0, e->data);
+        HeapFree(GetProcessHeap(), 0, e);
+    }
+    s->head = NULL;
+    LeaveCriticalSection(&s->lock);
+    DeleteCriticalSection(&s->lock);
+}
+
+HRESULT xs_priv_get(struct xs_priv_store *s, REFGUID guid, UINT *size, void *data)
+{
+    struct xs_priv_entry *e;
+    if (!guid || !size) return E_INVALIDARG;
+    EnterCriticalSection(&s->lock);
+    for (e = s->head; e; e = e->next)
+    {
+        if (IsEqualGUID(&e->guid, guid))
+        {
+            if (!data)
+            {
+                *size = e->size;
+                LeaveCriticalSection(&s->lock);
+                return S_OK;
+            }
+            if (*size < e->size)
+            {
+                *size = e->size;
+                LeaveCriticalSection(&s->lock);
+                return DXGI_ERROR_MORE_DATA;
+            }
+            if (e->is_iface)
+            {
+                *(IUnknown **)data = (IUnknown *)e->data;
+                if (e->data) IUnknown_AddRef((IUnknown *)e->data);
+            }
+            else if (e->size)
+                memcpy(data, e->data, e->size);
+            *size = e->size;
+            LeaveCriticalSection(&s->lock);
+            return S_OK;
+        }
+    }
+    LeaveCriticalSection(&s->lock);
+    return DXGI_ERROR_NOT_FOUND;
+}
+
+static void priv_remove_locked(struct xs_priv_store *s, REFGUID guid)
+{
+    struct xs_priv_entry **pp = &s->head;
+    while (*pp)
+    {
+        if (IsEqualGUID(&(*pp)->guid, guid))
+        {
+            struct xs_priv_entry *e = *pp;
+            *pp = e->next;
+            if (e->is_iface && e->data) IUnknown_Release((IUnknown *)e->data);
+            else if (e->data) HeapFree(GetProcessHeap(), 0, e->data);
+            HeapFree(GetProcessHeap(), 0, e);
+            return;
+        }
+        pp = &(*pp)->next;
+    }
+}
+
+HRESULT xs_priv_set(struct xs_priv_store *s, REFGUID guid, UINT size, const void *data)
+{
+    struct xs_priv_entry *e;
+    if (!guid) return E_INVALIDARG;
+    EnterCriticalSection(&s->lock);
+    priv_remove_locked(s, guid);
+    if (size && data)
+    {
+        e = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*e));
+        if (!e) { LeaveCriticalSection(&s->lock); return E_OUTOFMEMORY; }
+        e->guid = *guid;
+        e->size = size;
+        e->data = HeapAlloc(GetProcessHeap(), 0, size);
+        if (!e->data) { HeapFree(GetProcessHeap(), 0, e); LeaveCriticalSection(&s->lock); return E_OUTOFMEMORY; }
+        memcpy(e->data, data, size);
+        e->next = s->head;
+        s->head = e;
+    }
+    LeaveCriticalSection(&s->lock);
+    return S_OK;
+}
+
+HRESULT xs_priv_set_iface(struct xs_priv_store *s, REFGUID guid, const IUnknown *iface)
+{
+    struct xs_priv_entry *e;
+    if (!guid) return E_INVALIDARG;
+    EnterCriticalSection(&s->lock);
+    priv_remove_locked(s, guid);
+    if (iface)
+    {
+        e = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*e));
+        if (!e) { LeaveCriticalSection(&s->lock); return E_OUTOFMEMORY; }
+        e->guid = *guid;
+        e->size = sizeof(void *);
+        e->is_iface = true;
+        e->data = (void *)iface;
+        IUnknown_AddRef((IUnknown *)iface);
+        e->next = s->head;
+        s->head = e;
+    }
+    LeaveCriticalSection(&s->lock);
+    return S_OK;
+}
+
+/* ============================================================================
+ * ID3D10Blob (5-slot Scarlett Monolithic Table)
+ * ============================================================================ */
+
+static HRESULT WINAPI xs_blob_QI(struct xs_blob *b, REFIID riid, void **out)
+{
+    if (!out) return E_POINTER;
+    InterlockedIncrement(&b->hdr.m_RefCount);
+    *out = b;
+    return S_OK;
+}
+static ULONG WINAPI xs_blob_AddRef(struct xs_blob *b) { return (ULONG)InterlockedIncrement(&b->hdr.m_RefCount); }
+static ULONG WINAPI xs_blob_Release(struct xs_blob *b)
+{
+    ULONG r = (ULONG)InterlockedDecrement(&b->hdr.m_RefCount);
+    if (!r)
+    {
+        if (b->data) HeapFree(GetProcessHeap(), 0, b->data);
+        HeapFree(GetProcessHeap(), 0, b);
+    }
+    return r;
+}
+static void * WINAPI xs_blob_GetBufferPointer(struct xs_blob *b) { return b->data; }
+static SIZE_T WINAPI xs_blob_GetBufferSize(struct xs_blob *b) { return b->size; }
+
+static const void * const g_xs_blob_vtbl[5] =
+{
+    xs_blob_QI,
+    xs_blob_AddRef,
+    xs_blob_Release,
+    xs_blob_GetBufferPointer,
+    xs_blob_GetBufferSize,
+};
+
+HRESULT xs_blob_create(SIZE_T size, const void *init_data, void **out)
+{
+    struct xs_blob *b;
+    if (!out) return E_POINTER;
+    b = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*b));
+    if (!b) return E_OUTOFMEMORY;
+    b->hdr.m_pFunction = g_xs_blob_vtbl;
+    b->hdr.m_RefCount = 1;
+    b->size = size;
+    if (size)
+    {
+        b->data = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, size);
+        if (!b->data) { HeapFree(GetProcessHeap(), 0, b); return E_OUTOFMEMORY; }
+        if (init_data) memcpy(b->data, init_data, size);
+    }
+    *out = b;
+    return S_OK;
+}
+
+/* ============================================================================
+ * ID3D12Fence1 (13-slot Scarlett Monolithic Table)
+ * ============================================================================ */
+
+static HRESULT WINAPI xs_fence_QI(struct xs_fence *f, REFIID riid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &XS_IID_IGraphicsUnknown)
+            || IsEqualGUID(riid, &IID_ID3D12Object) || IsEqualGUID(riid, &IID_ID3D12DeviceChild)
+            || IsEqualGUID(riid, &IID_ID3D12Pageable) || IsEqualGUID(riid, &IID_ID3D12Fence)
+            || IsEqualGUID(riid, &XS_IID_ID3D12Fence1))
+    {
+        InterlockedIncrement(&f->hdr.m_RefCount);
+        *out = f;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI xs_fence_AddRef(struct xs_fence *f) { return (ULONG)InterlockedIncrement(&f->hdr.m_RefCount); }
+static ULONG WINAPI xs_fence_Release(struct xs_fence *f)
+{
+    ULONG r = (ULONG)InterlockedDecrement(&f->hdr.m_RefCount);
+    if (!r)
+    {
+        if (f->host_fence) ID3D12Fence_Release(f->host_fence);
+        if (f->gpu_va_mem) VirtualFree(f->gpu_va_mem, 0, MEM_RELEASE);
+        xs_priv_destroy(&f->priv);
+        xs_device_release(f->dev);
+        HeapFree(GetProcessHeap(), 0, f);
+    }
+    return r;
+}
+static HRESULT WINAPI xs_fence_GetPrivateData(struct xs_fence *f, REFGUID g, UINT *sz, void *d) { return xs_priv_get(&f->priv, g, sz, d); }
+static HRESULT WINAPI xs_fence_SetPrivateData(struct xs_fence *f, REFGUID g, UINT sz, const void *d) { return xs_priv_set(&f->priv, g, sz, d); }
+static HRESULT WINAPI xs_fence_SetPrivateDataInterface(struct xs_fence *f, REFGUID g, const IUnknown *d) { return xs_priv_set_iface(&f->priv, g, d); }
+static HRESULT WINAPI xs_fence_SetName(struct xs_fence *f, LPCWSTR n) { if (f->host_fence && n) ID3D12Fence_SetName(f->host_fence, n); return S_OK; }
+static void WINAPI xs_fence_GetDevice(struct xs_fence *f, REFIID riid, void **out) { if (out) { xs_device_addref(f->dev); *out = f->dev; } }
+static UINT64 WINAPI xs_fence_GetCompletedValue(struct xs_fence *f)
+{
+    UINT64 v = f->host_fence ? ID3D12Fence_GetCompletedValue(f->host_fence) : f->shadow_val;
+    if (f->gpu_va_mem) *f->gpu_va_mem = v;
+    return v;
+}
+static HRESULT WINAPI xs_fence_SetEventOnCompletion(struct xs_fence *f, UINT64 val, HANDLE ev)
+{
+    if (f->host_fence) return ID3D12Fence_SetEventOnCompletion(f->host_fence, val, ev);
+    if (ev) SetEvent(ev);
+    return S_OK;
+}
+static HRESULT WINAPI xs_fence_Signal(struct xs_fence *f, UINT64 val)
+{
+    f->shadow_val = val;
+    if (f->gpu_va_mem) *f->gpu_va_mem = val;
+    return f->host_fence ? ID3D12Fence_Signal(f->host_fence, val) : S_OK;
+}
+static D3D12_FENCE_FLAGS WINAPI xs_fence_GetCreationFlags(struct xs_fence *f) { return f->flags; }
+static D3D12_GPU_VIRTUAL_ADDRESS WINAPI xs_fence_GetGpuAddressX(struct xs_fence *f) { return (UINT64)(uintptr_t)f->gpu_va_mem; }
+
+static const void * const g_xs_fence_vtbl[13] =
+{
+    xs_fence_QI, xs_fence_AddRef, xs_fence_Release,
+    xs_fence_GetPrivateData, xs_fence_SetPrivateData, xs_fence_SetPrivateDataInterface, xs_fence_SetName,
+    xs_fence_GetDevice,
+    xs_fence_GetCompletedValue, xs_fence_SetEventOnCompletion, xs_fence_Signal,
+    xs_fence_GetCreationFlags, xs_fence_GetGpuAddressX,
+};
+
+HRESULT xs_fence_create(struct xs_device *dev, UINT64 init_val, D3D12_FENCE_FLAGS flags, REFIID riid, void **out)
+{
+    struct xs_fence *f;
+    HRESULT hr;
+    if (!out) return E_POINTER;
+    f = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*f));
+    if (!f) return E_OUTOFMEMORY;
+    f->hdr.m_pFunction = g_xs_fence_vtbl;
+    f->hdr.m_RefCount = 1;
+    xs_priv_init(&f->priv);
+    f->dev = dev;
+    xs_device_addref(dev);
+    f->flags = flags;
+    f->shadow_val = init_val;
+    f->gpu_va_mem = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (f->gpu_va_mem) *f->gpu_va_mem = init_val;
+    hr = ID3D12Device2_CreateFence(dev->host_dev, init_val, flags & D3D12_FENCE_FLAG_SHARED,
+            &IID_ID3D12Fence, (void **)&f->host_fence);
+    if (FAILED(hr))
+    {
+        xs_fence_Release(f);
+        return hr;
+    }
+    *out = f;
+    return S_OK;
+}
+
+/* ============================================================================
+ * ID3D12CommandAllocator (10-slot Scarlett Monolithic Table)
+ * ============================================================================ */
+
+static HRESULT WINAPI xs_ca_QI(struct xs_cmd_alloc *a, REFIID riid, void **out)
+{
+    if (!out) return E_POINTER;
+    InterlockedIncrement(&a->hdr.m_RefCount);
+    *out = a;
+    return S_OK;
+}
+static ULONG WINAPI xs_ca_AddRef(struct xs_cmd_alloc *a) { return (ULONG)InterlockedIncrement(&a->hdr.m_RefCount); }
+static ULONG WINAPI xs_ca_Release(struct xs_cmd_alloc *a)
+{
+    ULONG r = (ULONG)InterlockedDecrement(&a->hdr.m_RefCount);
+    if (!r)
+    {
+        if (a->host_alloc) ID3D12CommandAllocator_Release(a->host_alloc);
+        if (a->scratch_pool) VirtualFree(a->scratch_pool, 0, MEM_RELEASE);
+        xs_priv_destroy(&a->priv);
+        xs_device_release(a->dev);
+        HeapFree(GetProcessHeap(), 0, a);
+    }
+    return r;
+}
+static HRESULT WINAPI xs_ca_GetPrivateData(struct xs_cmd_alloc *a, REFGUID g, UINT *sz, void *d) { return xs_priv_get(&a->priv, g, sz, d); }
+static HRESULT WINAPI xs_ca_SetPrivateData(struct xs_cmd_alloc *a, REFGUID g, UINT sz, const void *d) { return xs_priv_set(&a->priv, g, sz, d); }
+static HRESULT WINAPI xs_ca_SetPrivateDataInterface(struct xs_cmd_alloc *a, REFGUID g, const IUnknown *d) { return xs_priv_set_iface(&a->priv, g, d); }
+static HRESULT WINAPI xs_ca_SetName(struct xs_cmd_alloc *a, LPCWSTR n) { if (a->host_alloc && n) ID3D12CommandAllocator_SetName(a->host_alloc, n); return S_OK; }
+static void WINAPI xs_ca_GetDevice(struct xs_cmd_alloc *a, REFIID riid, void **out) { if (out) { xs_device_addref(a->dev); *out = a->dev; } }
+static HRESULT WINAPI xs_ca_Reset(struct xs_cmd_alloc *a)
+{
+    a->scratch_used = 0;
+    return a->host_alloc ? ID3D12CommandAllocator_Reset(a->host_alloc) : S_OK;
+}
+static void WINAPI xs_ca_SetAllocatorCallbackX(struct xs_cmd_alloc *a, void *cb, UINT64 ctx) {}
+
+static const void * const g_xs_cmd_alloc_vtbl[10] =
+{
+    xs_ca_QI, xs_ca_AddRef, xs_ca_Release,
+    xs_ca_GetPrivateData, xs_ca_SetPrivateData, xs_ca_SetPrivateDataInterface, xs_ca_SetName,
+    xs_ca_GetDevice,
+    xs_ca_Reset, xs_ca_SetAllocatorCallbackX,
+};
+
+HRESULT xs_cmd_alloc_create(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE type, REFIID riid, void **out)
+{
+    struct xs_cmd_alloc *a;
+    D3D12_COMMAND_LIST_TYPE host_type = type;
+    HRESULT hr;
+    if (!out) return E_POINTER;
+    if ((UINT)host_type >= 4) host_type = D3D12_COMMAND_LIST_TYPE_COPY; /* Xbox DMA -> COPY */
+    a = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*a));
+    if (!a) return E_OUTOFMEMORY;
+    a->hdr.m_pFunction = g_xs_cmd_alloc_vtbl;
+    a->hdr.m_RefCount = 1;
+    xs_priv_init(&a->priv);
+    a->dev = dev;
+    xs_device_addref(dev);
+    a->type = type;
+    hr = ID3D12Device2_CreateCommandAllocator(dev->host_dev, host_type,
+            &IID_ID3D12CommandAllocator, (void **)&a->host_alloc);
+    if (FAILED(hr))
+    {
+        xs_ca_Release(a);
+        return hr;
+    }
+    *out = a;
+    return S_OK;
+}
+
+/* ============================================================================
+ * ID3D12RootSignature (9-slot Scarlett Monolithic Table)
+ * ============================================================================ */
+
+static HRESULT WINAPI xs_rs_QI(struct xs_root_sig *rs, REFIID riid, void **out)
+{
+    if (!out) return E_POINTER;
+    InterlockedIncrement(&rs->hdr.m_RefCount);
+    *out = rs;
+    return S_OK;
+}
+static ULONG WINAPI xs_rs_AddRef(struct xs_root_sig *rs) { return (ULONG)InterlockedIncrement(&rs->hdr.m_RefCount); }
+static ULONG WINAPI xs_rs_Release(struct xs_root_sig *rs)
+{
+    ULONG r = (ULONG)InterlockedDecrement(&rs->hdr.m_RefCount);
+    if (!r)
+    {
+        if (rs->host_rs) ID3D12RootSignature_Release(rs->host_rs);
+        if (rs->params) HeapFree(GetProcessHeap(), 0, rs->params);
+        if (rs->orig_blob) HeapFree(GetProcessHeap(), 0, rs->orig_blob);
+        xs_priv_destroy(&rs->priv);
+        xs_device_release(rs->dev);
+        HeapFree(GetProcessHeap(), 0, rs);
+    }
+    return r;
+}
+static HRESULT WINAPI xs_rs_GetPrivateData(struct xs_root_sig *rs, REFGUID g, UINT *sz, void *d) { return xs_priv_get(&rs->priv, g, sz, d); }
+static HRESULT WINAPI xs_rs_SetPrivateData(struct xs_root_sig *rs, REFGUID g, UINT sz, const void *d) { return xs_priv_set(&rs->priv, g, sz, d); }
+static HRESULT WINAPI xs_rs_SetPrivateDataInterface(struct xs_root_sig *rs, REFGUID g, const IUnknown *d) { return xs_priv_set_iface(&rs->priv, g, d); }
+static HRESULT WINAPI xs_rs_SetName(struct xs_root_sig *rs, LPCWSTR n) { if (rs->host_rs && n) ID3D12RootSignature_SetName(rs->host_rs, n); return S_OK; }
+static void WINAPI xs_rs_GetDevice(struct xs_root_sig *rs, REFIID riid, void **out) { if (out) { xs_device_addref(rs->dev); *out = rs->dev; } }
+static HRESULT WINAPI xs_rs_GetComputeDescriptorX(struct xs_root_sig *rs, void *desc, UINT *size)
+{
+    if (size) *size = 0;
+    return S_OK;
+}
+
+static const void * const g_xs_rs_vtbl[9] =
+{
+    xs_rs_QI, xs_rs_AddRef, xs_rs_Release,
+    xs_rs_GetPrivateData, xs_rs_SetPrivateData, xs_rs_SetPrivateDataInterface, xs_rs_SetName,
+    xs_rs_GetDevice, xs_rs_GetComputeDescriptorX,
+};
+
+/* Patch Xbox high flag bits out of a DXBC RTS0 chunk in-place on a temporary copy */
+static void sanitize_rts0_blob(BYTE *buf, SIZE_T size, D3D12_ROOT_SIGNATURE_FLAGS *orig_flags_out)
+{
+    UINT32 num_chunks, i;
+    if (size < 32 || memcmp(buf, "DXBC", 4) != 0)
+        return;
+    num_chunks = *(const UINT32 *)(buf + 28);
+    if (32 + (SIZE_T)num_chunks * 4 > size)
+        return;
+    for (i = 0; i < num_chunks; ++i)
+    {
+        UINT32 off = *(const UINT32 *)(buf + 32 + i * 4);
+        if (off + 8 > size) continue;
+        if (memcmp(buf + off, "RTS0", 4) == 0)
+        {
+            UINT32 csize = *(const UINT32 *)(buf + off + 4);
+            BYTE *rts = buf + off + 8;
+            if (off + 8 + 24 <= size && csize >= 24)
+            {
+                /* RTS0 layout: +0 version, +4 num_params, +8 params_off, +12 num_samplers, +16 samplers_off, +20 flags */
+                UINT32 *pflags = (UINT32 *)(rts + 20);
+                if (orig_flags_out) *orig_flags_out = (D3D12_ROOT_SIGNATURE_FLAGS)*pflags;
+                *pflags &= ~XS_ROOT_SIG_XBOX_FLAG_MASK;
+            }
+            break;
+        }
+    }
+}
+
+static ID3D12RootSignature *create_direct_heap_fallback_rs(struct xs_device *dev)
+{
+    D3D12_ROOT_PARAMETER param = {0};
+    D3D12_ROOT_SIGNATURE_DESC desc = {0};
+    ID3DBlob *blob = NULL, *err = NULL;
+    ID3D12RootSignature *rs = NULL;
+
+    param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    param.Constants.ShaderRegister = 0;
+    param.Constants.RegisterSpace = 0;
+    param.Constants.Num32BitValues = 32;
+    param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    desc.NumParameters = 1;
+    desc.pParameters = &param;
+    desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+               | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+               | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+
+    if (SUCCEEDED(xs_host_D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &blob, &err)))
+    {
+        ID3D12Device2_CreateRootSignature(dev->host_dev, 0,
+                ID3D10Blob_GetBufferPointer(blob), ID3D10Blob_GetBufferSize(blob),
+                &IID_ID3D12RootSignature, (void **)&rs);
+        ID3D10Blob_Release(blob);
+    }
+    if (err) ID3D10Blob_Release(err);
+    return rs;
+}
+
+HRESULT xs_root_sig_create(struct xs_device *dev, UINT node_mask, const void *blob, SIZE_T size,
+        REFIID riid, void **out)
+{
+    struct xs_root_sig *rs;
+    BYTE *copy;
+    ID3D12VersionedRootSignatureDeserializer *deser = NULL;
+    HRESULT hr;
+
+    if (!blob || !size || !out) return E_INVALIDARG;
+
+    rs = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*rs));
+    if (!rs) return E_OUTOFMEMORY;
+    rs->hdr.m_pFunction = g_xs_rs_vtbl;
+    rs->hdr.m_RefCount = 1;
+    xs_priv_init(&rs->priv);
+    rs->dev = dev;
+    xs_device_addref(dev);
+
+    copy = HeapAlloc(GetProcessHeap(), 0, size);
+    if (!copy) { xs_rs_Release(rs); return E_OUTOFMEMORY; }
+    memcpy(copy, blob, size);
+    rs->orig_blob = copy;
+    rs->orig_blob_size = size;
+
+    /* Sanitize Xbox high flag bits out of RTS0 before deserializing / creating on host */
+    {
+        BYTE *sanitized = HeapAlloc(GetProcessHeap(), 0, size);
+        if (!sanitized) { xs_rs_Release(rs); return E_OUTOFMEMORY; }
+        memcpy(sanitized, blob, size);
+        sanitize_rts0_blob(sanitized, size, &rs->orig_flags);
+
+        /* Record Scarlett parameter layout for command-list user-data packing */
+        if (SUCCEEDED(xs_host_D3D12CreateVersionedRootSignatureDeserializer(sanitized, size,
+                &IID_ID3D12VersionedRootSignatureDeserializer, (void **)&deser)) && deser)
+        {
+            const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *vd = NULL;
+            if (SUCCEEDED(ID3D12VersionedRootSignatureDeserializer_GetRootSignatureDescAtVersion(
+                    deser, D3D_ROOT_SIGNATURE_VERSION_1_0, &vd)) && vd)
+            {
+                const D3D12_ROOT_SIGNATURE_DESC *d10 = &vd->Desc_1_0;
+                UINT32 i, ud_off = 0;
+                rs->num_params = d10->NumParameters;
+                rs->is_direct_indexed = !!(d10->Flags & (D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED));
+                if (rs->num_params)
+                {
+                    rs->params = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, rs->num_params * sizeof(*rs->params));
+                    for (i = 0; i < rs->num_params && rs->params; ++i)
+                    {
+                        const D3D12_ROOT_PARAMETER *p = &d10->pParameters[i];
+                        rs->params[i].type = p->ParameterType;
+                        rs->params[i].visibility = p->ShaderVisibility;
+                        rs->params[i].user_data_offset = ud_off;
+                        rs->params[i].host_param_index = i;
+                        if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS)
+                        {
+                            rs->params[i].shader_reg = p->Constants.ShaderRegister;
+                            rs->params[i].reg_space = p->Constants.RegisterSpace;
+                            rs->params[i].num_dwords = p->Constants.Num32BitValues;
+                        }
+                        else if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
+                        {
+                            rs->params[i].num_dwords = 1;
+                        }
+                        else
+                        {
+                            rs->params[i].shader_reg = p->Descriptor.ShaderRegister;
+                            rs->params[i].reg_space = p->Descriptor.RegisterSpace;
+                            rs->params[i].num_dwords = 2;
+                        }
+                        ud_off += rs->params[i].num_dwords;
+                    }
+                    rs->total_user_data_dwords = ud_off;
+                }
+            }
+            ID3D12VersionedRootSignatureDeserializer_Release(deser);
+        }
+
+        hr = ID3D12Device2_CreateRootSignature(dev->host_dev, node_mask, sanitized, size,
+                &IID_ID3D12RootSignature, (void **)&rs->host_rs);
+        HeapFree(GetProcessHeap(), 0, sanitized);
+
+        if (FAILED(hr))
+        {
+            WARN("host CreateRootSignature failed hr=%#x, falling back to direct-heap root signature\n", (unsigned)hr);
+            rs->host_rs = dev->direct_heap_rs;
+            if (rs->host_rs) ID3D12RootSignature_AddRef(rs->host_rs);
+        }
+    }
+
+    *out = rs;
+    return S_OK;
+}
+
+/* ============================================================================
+ * ID3D12PipelineState (14-slot Scarlett Monolithic Table, Lazy Materialization)
+ * ============================================================================ */
+
+static void copy_shader_blob(const D3D12_SHADER_BYTECODE *src, struct xs_shader_blob *dst)
+{
+    dst->data = NULL;
+    dst->size = 0;
+    if (src && src->pShaderBytecode && src->BytecodeLength)
+    {
+        dst->data = HeapAlloc(GetProcessHeap(), 0, src->BytecodeLength);
+        if (dst->data)
+        {
+            memcpy(dst->data, src->pShaderBytecode, src->BytecodeLength);
+            dst->size = src->BytecodeLength;
+        }
+    }
+}
+
+static void free_shader_blob(struct xs_shader_blob *b)
+{
+    if (b->data) HeapFree(GetProcessHeap(), 0, b->data);
+    b->data = NULL;
+    b->size = 0;
+}
+
+static HRESULT WINAPI xs_pso_QI(struct xs_pso *p, REFIID riid, void **out)
+{
+    if (!out) return E_POINTER;
+    InterlockedIncrement(&p->hdr.m_RefCount);
+    *out = p;
+    return S_OK;
+}
+static ULONG WINAPI xs_pso_AddRef(struct xs_pso *p) { return (ULONG)InterlockedIncrement(&p->hdr.m_RefCount); }
+static ULONG WINAPI xs_pso_Release(struct xs_pso *p)
+{
+    ULONG r = (ULONG)InterlockedDecrement(&p->hdr.m_RefCount);
+    if (!r)
+    {
+        UINT i;
+        if (p->host_pso) ID3D12PipelineState_Release(p->host_pso);
+        if (p->rs) xs_rs_Release(p->rs);
+        free_shader_blob(&p->vs); free_shader_blob(&p->ps);
+        free_shader_blob(&p->hs); free_shader_blob(&p->ds);
+        free_shader_blob(&p->gs); free_shader_blob(&p->cs);
+        free_shader_blob(&p->ms); free_shader_blob(&p->as);
+        if (p->semantic_names)
+        {
+            for (i = 0; i < p->num_input_elems; ++i)
+                if (p->semantic_names[i]) HeapFree(GetProcessHeap(), 0, p->semantic_names[i]);
+            HeapFree(GetProcessHeap(), 0, p->semantic_names);
+        }
+        if (p->input_elems) HeapFree(GetProcessHeap(), 0, p->input_elems);
+        xs_priv_destroy(&p->priv);
+        xs_device_release(p->dev);
+        HeapFree(GetProcessHeap(), 0, p);
+    }
+    return r;
+}
+static HRESULT WINAPI xs_pso_GetPrivateData(struct xs_pso *p, REFGUID g, UINT *sz, void *d) { return xs_priv_get(&p->priv, g, sz, d); }
+static HRESULT WINAPI xs_pso_SetPrivateData(struct xs_pso *p, REFGUID g, UINT sz, const void *d) { return xs_priv_set(&p->priv, g, sz, d); }
+static HRESULT WINAPI xs_pso_SetPrivateDataInterface(struct xs_pso *p, REFGUID g, const IUnknown *d) { return xs_priv_set_iface(&p->priv, g, d); }
+static HRESULT WINAPI xs_pso_SetName(struct xs_pso *p, LPCWSTR n) { return S_OK; }
+static void WINAPI xs_pso_GetDevice(struct xs_pso *p, REFIID riid, void **out) { if (out) { xs_device_addref(p->dev); *out = p->dev; } }
+static HRESULT WINAPI xs_pso_GetCachedBlob(struct xs_pso *p, void **blob) { return xs_blob_create(0, NULL, blob); }
+static HRESULT WINAPI xs_pso_GetGraphicsDesc(struct xs_pso *p, D3D12_GRAPHICS_PIPELINE_STATE_DESC *d, void *ext, UINT cnt, void *so, void *il)
+{
+    if (d) *d = p->gfx_desc;
+    return S_OK;
+}
+static HRESULT WINAPI xs_pso_GetComputeDesc(struct xs_pso *p, D3D12_COMPUTE_PIPELINE_STATE_DESC *d, void *ext, UINT cnt)
+{
+    if (d) *d = p->cmp_desc;
+    return S_OK;
+}
+static HRESULT WINAPI xs_pso_GetInformationX(struct xs_pso *p, UINT info, UINT64 opt, void **blob) { return xs_blob_create(0, NULL, blob); }
+static HRESULT WINAPI xs_pso_SetOptionX(struct xs_pso *p, UINT t, UINT64 f, UINT sz, const void *d) { return S_OK; }
+static HRESULT WINAPI xs_pso_PatchShadersX(struct xs_pso *p, const void *vs, const void *ps, const void *es,
+        const void *gs, const void *ls, const void *hs, const void *fs, const void *cs) { return S_OK; }
+
+static const void * const g_xs_pso_vtbl[14] =
+{
+    xs_pso_QI, xs_pso_AddRef, xs_pso_Release,
+    xs_pso_GetPrivateData, xs_pso_SetPrivateData, xs_pso_SetPrivateDataInterface, xs_pso_SetName,
+    xs_pso_GetDevice,
+    xs_pso_GetCachedBlob, xs_pso_GetGraphicsDesc, xs_pso_GetComputeDesc,
+    xs_pso_GetInformationX, xs_pso_SetOptionX, xs_pso_PatchShadersX,
+};
+
+static struct xs_pso *alloc_xs_pso(struct xs_device *dev, struct xs_root_sig *rs)
+{
+    struct xs_pso *p = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*p));
+    if (!p) return NULL;
+    p->hdr.m_pFunction = g_xs_pso_vtbl;
+    p->hdr.m_RefCount = 1;
+    xs_priv_init(&p->priv);
+    p->dev = dev;
+    xs_device_addref(dev);
+    p->rs = rs;
+    if (rs) xs_rs_AddRef(rs);
+    return p;
+}
+
+static void copy_input_layout(struct xs_pso *p, const D3D12_INPUT_LAYOUT_DESC *il)
+{
+    UINT i;
+    if (!il || !il->NumElements || !il->pInputElementDescs) return;
+    p->num_input_elems = il->NumElements;
+    p->input_elems = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, il->NumElements * sizeof(*p->input_elems));
+    p->semantic_names = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, il->NumElements * sizeof(*p->semantic_names));
+    if (!p->input_elems || !p->semantic_names) { p->num_input_elems = 0; return; }
+    for (i = 0; i < il->NumElements; ++i)
+    {
+        p->input_elems[i] = il->pInputElementDescs[i];
+        p->input_elems[i].Format = xs_sanitize_format(p->input_elems[i].Format);
+        if (il->pInputElementDescs[i].SemanticName)
+        {
+            SIZE_T len = strlen(il->pInputElementDescs[i].SemanticName) + 1;
+            p->semantic_names[i] = HeapAlloc(GetProcessHeap(), 0, len);
+            if (p->semantic_names[i]) memcpy(p->semantic_names[i], il->pInputElementDescs[i].SemanticName, len);
+            p->input_elems[i].SemanticName = p->semantic_names[i];
+        }
+    }
+}
+
+HRESULT xs_pso_create_graphics(struct xs_device *dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc,
+        REFIID riid, void **out)
+{
+    struct xs_pso *p;
+    UINT i;
+    if (!desc || !out) return E_INVALIDARG;
+    p = alloc_xs_pso(dev, (struct xs_root_sig *)desc->pRootSignature);
+    if (!p) return E_OUTOFMEMORY;
+    p->is_compute = false;
+    p->gfx_desc = *desc;
+    for (i = 0; i < 8; ++i) p->gfx_desc.RTVFormats[i] = xs_sanitize_format(desc->RTVFormats[i]);
+    p->gfx_desc.DSVFormat = xs_sanitize_format(desc->DSVFormat);
+    copy_input_layout(p, &desc->InputLayout);
+    copy_shader_blob(&desc->VS, &p->vs);
+    copy_shader_blob(&desc->PS, &p->ps);
+    copy_shader_blob(&desc->HS, &p->hs);
+    copy_shader_blob(&desc->DS, &p->ds);
+    copy_shader_blob(&desc->GS, &p->gs);
+    *out = p;
+    return S_OK;
+}
+
+HRESULT xs_pso_create_compute(struct xs_device *dev, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc,
+        REFIID riid, void **out)
+{
+    struct xs_pso *p;
+    if (!desc || !out) return E_INVALIDARG;
+    p = alloc_xs_pso(dev, (struct xs_root_sig *)desc->pRootSignature);
+    if (!p) return E_OUTOFMEMORY;
+    p->is_compute = true;
+    p->cmp_desc = *desc;
+    copy_shader_blob(&desc->CS, &p->cs);
+    *out = p;
+    return S_OK;
+}
+
+HRESULT xs_pso_create_stream(struct xs_device *dev, const D3D12_PIPELINE_STATE_STREAM_DESC *desc,
+        REFIID riid, void **out)
+{
+    struct xs_pso *p;
+    const BYTE *ptr;
+    SIZE_T off = 0;
+
+    if (!desc || !desc->pPipelineStateSubobjectStream || !desc->SizeInBytes || !out)
+        return E_INVALIDARG;
+
+    p = alloc_xs_pso(dev, NULL);
+    if (!p) return E_OUTOFMEMORY;
+
+    /* Set sensible D3D12 defaults for unspecified stream subobjects */
+    p->gfx_desc.SampleMask = 0xffffffffu;
+    p->gfx_desc.SampleDesc.Count = 1;
+    p->gfx_desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    p->gfx_desc.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
+    p->gfx_desc.RasterizerState.DepthClipEnable = TRUE;
+    p->gfx_desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    p->gfx_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+
+    ptr = (const BYTE *)desc->pPipelineStateSubobjectStream;
+    while (off + 4 <= desc->SizeInBytes)
+    {
+        UINT32 type = *(const UINT32 *)(ptr + off);
+        SIZE_T payload_off = off + 4;
+        SIZE_T payload_size = 0;
+
+        switch (type)
+        {
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE:
+            payload_off = (off + 4 + 7) & ~7ull;
+            payload_size = sizeof(void *);
+            if (payload_off + payload_size <= desc->SizeInBytes)
+            {
+                struct xs_root_sig *rs = *(struct xs_root_sig *const *)(ptr + payload_off);
+                if (p->rs) xs_rs_Release(p->rs);
+                p->rs = rs;
+                if (rs) xs_rs_AddRef(rs);
+            }
+            break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS:
+            payload_off = (off + 4 + 7) & ~7ull;
+            payload_size = sizeof(D3D12_SHADER_BYTECODE);
+            if (payload_off + payload_size <= desc->SizeInBytes)
+            {
+                const D3D12_SHADER_BYTECODE *bc = (const D3D12_SHADER_BYTECODE *)(ptr + payload_off);
+                if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS) copy_shader_blob(bc, &p->vs);
+                else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS) copy_shader_blob(bc, &p->ps);
+                else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS) copy_shader_blob(bc, &p->ds);
+                else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS) copy_shader_blob(bc, &p->hs);
+                else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS) copy_shader_blob(bc, &p->gs);
+                else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS) { copy_shader_blob(bc, &p->cs); p->is_compute = true; }
+                else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS) copy_shader_blob(bc, &p->as);
+                else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS) { copy_shader_blob(bc, &p->ms); p->is_mesh = true; }
+            }
+            break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND:
+            payload_size = sizeof(D3D12_BLEND_DESC);
+            if (payload_off + payload_size <= desc->SizeInBytes)
+                memcpy(&p->gfx_desc.BlendState, ptr + payload_off, payload_size);
+            break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK:
+            payload_size = sizeof(UINT);
+            if (payload_off + payload_size <= desc->SizeInBytes)
+                p->gfx_desc.SampleMask = *(const UINT *)(ptr + payload_off);
+            break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER:
+            payload_size = sizeof(D3D12_RASTERIZER_DESC);
+            if (payload_off + payload_size <= desc->SizeInBytes)
+                memcpy(&p->gfx_desc.RasterizerState, ptr + payload_off, payload_size);
+            break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL:
+            payload_size = sizeof(D3D12_DEPTH_STENCIL_DESC);
+            if (payload_off + payload_size <= desc->SizeInBytes)
+                memcpy(&p->gfx_desc.DepthStencilState, ptr + payload_off, payload_size);
+            break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1:
+            payload_size = sizeof(D3D12_DEPTH_STENCIL_DESC1);
+            if (payload_off + payload_size <= desc->SizeInBytes)
+                memcpy(&p->gfx_desc.DepthStencilState, ptr + payload_off, sizeof(D3D12_DEPTH_STENCIL_DESC));
+            break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT:
+            payload_off = (off + 4 + 7) & ~7ull;
+            payload_size = sizeof(D3D12_INPUT_LAYOUT_DESC);
+            if (payload_off + payload_size <= desc->SizeInBytes)
+                copy_input_layout(p, (const D3D12_INPUT_LAYOUT_DESC *)(ptr + payload_off));
+            break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE:
+            payload_size = sizeof(D3D12_INDEX_BUFFER_STRIP_CUT_VALUE);
+            if (payload_off + payload_size <= desc->SizeInBytes)
+                p->gfx_desc.IBStripCutValue = *(const D3D12_INDEX_BUFFER_STRIP_CUT_VALUE *)(ptr + payload_off);
+            break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY:
+            payload_size = sizeof(D3D12_PRIMITIVE_TOPOLOGY_TYPE);
+            if (payload_off + payload_size <= desc->SizeInBytes)
+                p->gfx_desc.PrimitiveTopologyType = *(const D3D12_PRIMITIVE_TOPOLOGY_TYPE *)(ptr + payload_off);
+            break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS:
+            payload_size = sizeof(struct D3D12_RT_FORMAT_ARRAY);
+            if (payload_off + payload_size <= desc->SizeInBytes)
+            {
+                const struct D3D12_RT_FORMAT_ARRAY *rt = (const struct D3D12_RT_FORMAT_ARRAY *)(ptr + payload_off);
+                UINT i;
+                p->gfx_desc.NumRenderTargets = rt->NumRenderTargets;
+                for (i = 0; i < 8; ++i) p->gfx_desc.RTVFormats[i] = xs_sanitize_format(rt->RTFormats[i]);
+            }
+            break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT:
+            payload_size = sizeof(DXGI_FORMAT);
+            if (payload_off + payload_size <= desc->SizeInBytes)
+                p->gfx_desc.DSVFormat = xs_sanitize_format(*(const DXGI_FORMAT *)(ptr + payload_off));
+            break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC:
+            payload_size = sizeof(DXGI_SAMPLE_DESC);
+            if (payload_off + payload_size <= desc->SizeInBytes)
+                p->gfx_desc.SampleDesc = *(const DXGI_SAMPLE_DESC *)(ptr + payload_off);
+            break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS:
+            payload_size = sizeof(UINT);
+            break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO:
+            payload_off = (off + 4 + 7) & ~7ull;
+            payload_size = sizeof(D3D12_CACHED_PIPELINE_STATE);
+            break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT:
+            payload_off = (off + 4 + 7) & ~7ull;
+            payload_size = sizeof(D3D12_STREAM_OUTPUT_DESC);
+            break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING:
+            payload_off = (off + 4 + 7) & ~7ull;
+            payload_size = sizeof(D3D12_VIEW_INSTANCING_DESC);
+            break;
+        default:
+            /* Stop cleanly on Xbox-extended stream subobjects; captured core shaders are preserved */
+            TRACE("Stopping stream parse at Xbox subobject type %#x\n", type);
+            off = desc->SizeInBytes;
+            continue;
+        }
+        off = (payload_off + payload_size + 7) & ~7ull;
+    }
+
+    *out = p;
+    return S_OK;
+}
+
+/* Lazy host PSO materialization (Milestone 3 handles raw SPIR-V / standard DXBC; Milestone 5 adds FSSM -> SPIR-V) */
+ID3D12PipelineState *xs_pso_materialize(struct xs_pso *p)
+{
+    HRESULT hr;
+    if (!p) return NULL;
+    if (p->host_pso) return p->host_pso;
+    if (p->compile_attempted) return NULL;
+    p->compile_attempted = true;
+
+    if (p->is_compute && p->cs.data && p->cs.size)
+    {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC cd = p->cmp_desc;
+        cd.pRootSignature = p->rs && p->rs->host_rs ? p->rs->host_rs : p->dev->direct_heap_rs;
+        cd.CS.pShaderBytecode = p->cs.data;
+        cd.CS.BytecodeLength = p->cs.size;
+        cd.CachedPSO.pCachedBlob = NULL;
+        cd.CachedPSO.CachedBlobSizeInBytes = 0;
+        hr = ID3D12Device2_CreateComputePipelineState(p->dev->host_dev, &cd,
+                &IID_ID3D12PipelineState, (void **)&p->host_pso);
+        if (FAILED(hr))
+        {
+            TRACE("Lazy compute PSO host compile deferred/failed hr=%#x\n", (unsigned)hr);
+            p->compile_failed = true;
+        }
+    }
+    else if (!p->is_compute && !p->is_mesh && p->vs.data && p->vs.size)
+    {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC gd = p->gfx_desc;
+        gd.pRootSignature = p->rs && p->rs->host_rs ? p->rs->host_rs : p->dev->direct_heap_rs;
+        gd.VS.pShaderBytecode = p->vs.data; gd.VS.BytecodeLength = p->vs.size;
+        gd.PS.pShaderBytecode = p->ps.data; gd.PS.BytecodeLength = p->ps.size;
+        gd.HS.pShaderBytecode = p->hs.data; gd.HS.BytecodeLength = p->hs.size;
+        gd.DS.pShaderBytecode = p->ds.data; gd.DS.BytecodeLength = p->ds.size;
+        gd.GS.pShaderBytecode = p->gs.data; gd.GS.BytecodeLength = p->gs.size;
+        gd.InputLayout.pInputElementDescs = p->input_elems;
+        gd.InputLayout.NumElements = p->num_input_elems;
+        gd.CachedPSO.pCachedBlob = NULL;
+        gd.CachedPSO.CachedBlobSizeInBytes = 0;
+        hr = ID3D12Device2_CreateGraphicsPipelineState(p->dev->host_dev, &gd,
+                &IID_ID3D12PipelineState, (void **)&p->host_pso);
+        if (FAILED(hr))
+        {
+            TRACE("Lazy graphics PSO host compile deferred/failed hr=%#x\n", (unsigned)hr);
+            p->compile_failed = true;
+        }
+    }
+    return p->host_pso;
+}
+
+/* ============================================================================
+ * QueryHeap (8 slots), CommandSignature (8 slots), StateObject (9 slots)
+ * ============================================================================ */
+
+static HRESULT WINAPI xs_qh_QI(struct xs_query_heap *q, REFIID riid, void **out) { if (!out) return E_POINTER; InterlockedIncrement(&q->hdr.m_RefCount); *out = q; return S_OK; }
+static ULONG WINAPI xs_qh_AddRef(struct xs_query_heap *q) { return (ULONG)InterlockedIncrement(&q->hdr.m_RefCount); }
+static ULONG WINAPI xs_qh_Release(struct xs_query_heap *q)
+{
+    ULONG r = (ULONG)InterlockedDecrement(&q->hdr.m_RefCount);
+    if (!r)
+    {
+        if (q->host_qh) ID3D12QueryHeap_Release(q->host_qh);
+        xs_priv_destroy(&q->priv);
+        xs_device_release(q->dev);
+        HeapFree(GetProcessHeap(), 0, q);
+    }
+    return r;
+}
+static HRESULT WINAPI xs_qh_GetPrivateData(struct xs_query_heap *q, REFGUID g, UINT *sz, void *d) { return xs_priv_get(&q->priv, g, sz, d); }
+static HRESULT WINAPI xs_qh_SetPrivateData(struct xs_query_heap *q, REFGUID g, UINT sz, const void *d) { return xs_priv_set(&q->priv, g, sz, d); }
+static HRESULT WINAPI xs_qh_SetPrivateDataInterface(struct xs_query_heap *q, REFGUID g, const IUnknown *d) { return xs_priv_set_iface(&q->priv, g, d); }
+static HRESULT WINAPI xs_qh_SetName(struct xs_query_heap *q, LPCWSTR n) { return S_OK; }
+static void WINAPI xs_qh_GetDevice(struct xs_query_heap *q, REFIID riid, void **out) { if (out) { xs_device_addref(q->dev); *out = q->dev; } }
+
+static const void * const g_xs_qh_vtbl[8] =
+{
+    xs_qh_QI, xs_qh_AddRef, xs_qh_Release,
+    xs_qh_GetPrivateData, xs_qh_SetPrivateData, xs_qh_SetPrivateDataInterface, xs_qh_SetName, xs_qh_GetDevice,
+};
+
+HRESULT xs_query_heap_create(struct xs_device *dev, const D3D12_QUERY_HEAP_DESC *desc, REFIID riid, void **out)
+{
+    struct xs_query_heap *q;
+    if (!desc) return E_INVALIDARG;
+    q = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*q));
+    if (!q) return E_OUTOFMEMORY;
+    q->hdr.m_pFunction = g_xs_qh_vtbl;
+    q->hdr.m_RefCount = 1;
+    xs_priv_init(&q->priv);
+    q->dev = dev;
+    xs_device_addref(dev);
+    q->desc = *desc;
+    ID3D12Device2_CreateQueryHeap(dev->host_dev, desc, &IID_ID3D12QueryHeap, (void **)&q->host_qh);
+    if (out) *out = q;
+    else xs_qh_Release(q);
+    return S_OK;
+}
+
+static HRESULT WINAPI xs_cs_QI(struct xs_cmd_sig *s, REFIID riid, void **out) { if (!out) return E_POINTER; InterlockedIncrement(&s->hdr.m_RefCount); *out = s; return S_OK; }
+static ULONG WINAPI xs_cs_AddRef(struct xs_cmd_sig *s) { return (ULONG)InterlockedIncrement(&s->hdr.m_RefCount); }
+static ULONG WINAPI xs_cs_Release(struct xs_cmd_sig *s)
+{
+    ULONG r = (ULONG)InterlockedDecrement(&s->hdr.m_RefCount);
+    if (!r)
+    {
+        if (s->host_sig) ID3D12CommandSignature_Release(s->host_sig);
+        xs_priv_destroy(&s->priv);
+        xs_device_release(s->dev);
+        HeapFree(GetProcessHeap(), 0, s);
+    }
+    return r;
+}
+static HRESULT WINAPI xs_cs_GetPrivateData(struct xs_cmd_sig *s, REFGUID g, UINT *sz, void *d) { return xs_priv_get(&s->priv, g, sz, d); }
+static HRESULT WINAPI xs_cs_SetPrivateData(struct xs_cmd_sig *s, REFGUID g, UINT sz, const void *d) { return xs_priv_set(&s->priv, g, sz, d); }
+static HRESULT WINAPI xs_cs_SetPrivateDataInterface(struct xs_cmd_sig *s, REFGUID g, const IUnknown *d) { return xs_priv_set_iface(&s->priv, g, d); }
+static HRESULT WINAPI xs_cs_SetName(struct xs_cmd_sig *s, LPCWSTR n) { return S_OK; }
+static void WINAPI xs_cs_GetDevice(struct xs_cmd_sig *s, REFIID riid, void **out) { if (out) { xs_device_addref(s->dev); *out = s->dev; } }
+
+static const void * const g_xs_cs_vtbl[8] =
+{
+    xs_cs_QI, xs_cs_AddRef, xs_cs_Release,
+    xs_cs_GetPrivateData, xs_cs_SetPrivateData, xs_cs_SetPrivateDataInterface, xs_cs_SetName, xs_cs_GetDevice,
+};
+
+HRESULT xs_cmd_sig_create(struct xs_device *dev, const D3D12_COMMAND_SIGNATURE_DESC *desc,
+        struct xs_root_sig *rs, REFIID riid, void **out)
+{
+    struct xs_cmd_sig *s;
+    if (!desc) return E_INVALIDARG;
+    s = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*s));
+    if (!s) return E_OUTOFMEMORY;
+    s->hdr.m_pFunction = g_xs_cs_vtbl;
+    s->hdr.m_RefCount = 1;
+    xs_priv_init(&s->priv);
+    s->dev = dev;
+    xs_device_addref(dev);
+    s->desc = *desc;
+    ID3D12Device2_CreateCommandSignature(dev->host_dev, desc, rs ? rs->host_rs : NULL,
+            &IID_ID3D12CommandSignature, (void **)&s->host_sig);
+    if (out) *out = s;
+    else xs_cs_Release(s);
+    return S_OK;
+}
+
+static HRESULT WINAPI xs_so_QI(struct xs_state_obj *s, REFIID riid, void **out);
+static ULONG WINAPI xs_so_AddRef(struct xs_state_obj *s) { return (ULONG)InterlockedIncrement(&s->hdr.m_RefCount); }
+static ULONG WINAPI xs_so_Release(struct xs_state_obj *s)
+{
+    ULONG r = (ULONG)InterlockedDecrement(&s->hdr.m_RefCount);
+    if (!r)
+    {
+        xs_priv_destroy(&s->priv);
+        xs_device_release(s->dev);
+        HeapFree(GetProcessHeap(), 0, s);
+    }
+    return r;
+}
+static HRESULT WINAPI xs_so_GetPrivateData(struct xs_state_obj *s, REFGUID g, UINT *sz, void *d) { return xs_priv_get(&s->priv, g, sz, d); }
+static HRESULT WINAPI xs_so_SetPrivateData(struct xs_state_obj *s, REFGUID g, UINT sz, const void *d) { return xs_priv_set(&s->priv, g, sz, d); }
+static HRESULT WINAPI xs_so_SetPrivateDataInterface(struct xs_state_obj *s, REFGUID g, const IUnknown *d) { return xs_priv_set_iface(&s->priv, g, d); }
+static HRESULT WINAPI xs_so_SetName(struct xs_state_obj *s, LPCWSTR n) { return S_OK; }
+static void WINAPI xs_so_GetDevice(struct xs_state_obj *s, REFIID riid, void **out) { if (out) { xs_device_addref(s->dev); *out = s->dev; } }
+static void WINAPI xs_so_GetPipelineStateX(struct xs_state_obj *s, void **out) { if (out) *out = NULL; }
+
+static const void * const g_xs_so_vtbl[9] =
+{
+    xs_so_QI, xs_so_AddRef, xs_so_Release,
+    xs_so_GetPrivateData, xs_so_SetPrivateData, xs_so_SetPrivateDataInterface, xs_so_SetName,
+    xs_so_GetDevice, xs_so_GetPipelineStateX,
+};
+
+static const void * WINAPI xs_sop_GetShaderIdentifier(struct xs_state_obj *s, LPCWSTR name) { return s->dummy_id; }
+static UINT64 WINAPI xs_sop_GetShaderStackSize(struct xs_state_obj *s, LPCWSTR name) { return 1024; }
+static UINT64 WINAPI xs_sop_GetPipelineStackSize(struct xs_state_obj *s) { return s->stack_size ? s->stack_size : 4096; }
+static void WINAPI xs_sop_SetPipelineStackSize(struct xs_state_obj *s, UINT64 sz) { s->stack_size = sz; }
+static void WINAPI xs_sop_GetInformationX(struct xs_state_obj *s, UINT64 f, void *out) { if (out) memset(out, 0, 64); }
+
+static const void * const g_xs_sop_vtbl[8] =
+{
+    xs_so_QI, xs_so_AddRef, xs_so_Release,
+    xs_sop_GetShaderIdentifier, xs_sop_GetShaderStackSize,
+    xs_sop_GetPipelineStackSize, xs_sop_SetPipelineStackSize, xs_sop_GetInformationX,
+};
+
+struct xs_state_obj_props_view
+{
+    struct xs_unknown_hdr hdr;
+    struct xs_state_obj  *owner;
+};
+
+static HRESULT WINAPI xs_so_QI(struct xs_state_obj *s, REFIID riid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualGUID(riid, &XS_IID_ID3D12StateObjectProperties))
+    {
+        /* Return a lightweight wrapper pointing to g_xs_sop_vtbl */
+        struct xs_state_obj *p = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*p));
+        if (!p) return E_OUTOFMEMORY;
+        p->hdr.m_pFunction = g_xs_sop_vtbl;
+        p->hdr.m_RefCount = 1;
+        xs_priv_init(&p->priv);
+        p->dev = s->dev;
+        xs_device_addref(s->dev);
+        p->stack_size = s->stack_size;
+        *out = p;
+        return S_OK;
+    }
+    InterlockedIncrement(&s->hdr.m_RefCount);
+    *out = s;
+    return S_OK;
+}
+
+HRESULT xs_state_obj_create(struct xs_device *dev, REFIID riid, void **out)
+{
+    struct xs_state_obj *s;
+    if (!out) return E_POINTER;
+    s = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*s));
+    if (!s) return E_OUTOFMEMORY;
+    s->hdr.m_pFunction = g_xs_so_vtbl;
+    s->hdr.m_RefCount = 1;
+    xs_priv_init(&s->priv);
+    s->dev = dev;
+    xs_device_addref(dev);
+    s->stack_size = 4096;
+    *out = s;
+    return S_OK;
+}
+
+/* ============================================================================
+ * ID3D12Device11 Function Table (139 slots, 0x458 bytes)
+ * ============================================================================ */
+
+void xs_device_addref(struct xs_device *dev)
+{
+    if (dev) InterlockedIncrement(&dev->hdr.m_RefCount);
+}
+
+void xs_device_release(struct xs_device *dev)
+{
+    ULONG r;
+    if (!dev) return;
+    r = (ULONG)InterlockedDecrement(&dev->hdr.m_RefCount);
+    if (!r)
+    {
+        if (dev->direct_heap_rs) ID3D12RootSignature_Release(dev->direct_heap_rs);
+        if (dev->null_cbv_res) ID3D12Resource_Release(dev->null_cbv_res);
+        if (dev->host_dev) ID3D12Device2_Release(dev->host_dev);
+        if (dev->host_dev0) ID3D12Device_Release(dev->host_dev0);
+        if (dev->va_nodes) HeapFree(GetProcessHeap(), 0, dev->va_nodes);
+        if (dev->desc_heaps) HeapFree(GetProcessHeap(), 0, dev->desc_heaps);
+        xs_priv_destroy(&dev->priv);
+        DeleteCriticalSection(&dev->lock);
+        HeapFree(GetProcessHeap(), 0, dev);
+    }
+}
+
+static HRESULT WINAPI xs_dev_QueryInterface(struct xs_device *dev, REFIID riid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &XS_IID_IGraphicsUnknown)
+            || IsEqualGUID(riid, &IID_ID3D12Object) || IsEqualGUID(riid, &IID_ID3D12Device)
+            || IsEqualGUID(riid, &IID_ID3D12Device1) || IsEqualGUID(riid, &IID_ID3D12Device2)
+            || IsEqualGUID(riid, &IID_ID3D12Device3) || IsEqualGUID(riid, &IID_ID3D12Device4)
+            || IsEqualGUID(riid, &IID_ID3D12Device5) || IsEqualGUID(riid, &IID_ID3D12Device6)
+            || IsEqualGUID(riid, &IID_ID3D12Device7) || IsEqualGUID(riid, &IID_ID3D12Device8)
+            || IsEqualGUID(riid, &IID_ID3D12Device9) || IsEqualGUID(riid, &XS_IID_ID3D12Device10)
+            || IsEqualGUID(riid, &XS_IID_ID3D12Device11))
+    {
+        xs_device_addref(dev);
+        *out = dev;
+        return S_OK;
+    }
+    WARN("Device QI unsupported IID %s\n", debugstr_guid(riid));
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI xs_dev_AddRef(struct xs_device *dev) { return (ULONG)InterlockedIncrement(&dev->hdr.m_RefCount); }
+static ULONG WINAPI xs_dev_Release(struct xs_device *dev)
+{
+    ULONG r = (ULONG)InterlockedDecrement(&dev->hdr.m_RefCount);
+    if (!r)
+    {
+        /* Restore refcount to 1 and call shared cleanup */
+        dev->hdr.m_RefCount = 1;
+        xs_device_release(dev);
+        return 0;
+    }
+    return r;
+}
+static HRESULT WINAPI xs_dev_GetPrivateData(struct xs_device *dev, REFGUID g, UINT *sz, void *d) { return xs_priv_get(&dev->priv, g, sz, d); }
+static HRESULT WINAPI xs_dev_SetPrivateData(struct xs_device *dev, REFGUID g, UINT sz, const void *d) { return xs_priv_set(&dev->priv, g, sz, d); }
+static HRESULT WINAPI xs_dev_SetPrivateDataInterface(struct xs_device *dev, REFGUID g, const IUnknown *d) { return xs_priv_set_iface(&dev->priv, g, d); }
+static HRESULT WINAPI xs_dev_SetName(struct xs_device *dev, LPCWSTR n) { return S_OK; }
+static UINT WINAPI xs_dev_GetNodeCount(struct xs_device *dev) { return 1; }
+
+static HRESULT WINAPI xs_dev_CreateCommandQueue(struct xs_device *dev, const D3D12_COMMAND_QUEUE_DESC *desc, REFIID riid, void **out)
+{
+    return xs_cmd_queue_create(dev, desc, riid, out);
+}
+static HRESULT WINAPI xs_dev_CreateCommandAllocator(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE type, REFIID riid, void **out)
+{
+    return xs_cmd_alloc_create(dev, type, riid, out);
+}
+static HRESULT WINAPI xs_dev_CreateGraphicsPipelineState(struct xs_device *dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, REFIID riid, void **out)
+{
+    return xs_pso_create_graphics(dev, desc, riid, out);
+}
+static HRESULT WINAPI xs_dev_CreateComputePipelineState(struct xs_device *dev, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc, REFIID riid, void **out)
+{
+    return xs_pso_create_compute(dev, desc, riid, out);
+}
+static HRESULT WINAPI xs_dev_CreateCommandList(struct xs_device *dev, UINT mask, D3D12_COMMAND_LIST_TYPE type,
+        struct xs_cmd_alloc *alloc, struct xs_pso *init_pso, REFIID riid, void **out)
+{
+    return xs_cmd_list_create(dev, mask, type, alloc, init_pso, riid, out);
+}
+
+static HRESULT WINAPI xs_dev_CheckFeatureSupport(struct xs_device *dev, D3D12_FEATURE feature, void *data, UINT size)
+{
+    if (!data || !size) return E_INVALIDARG;
+
+    switch (feature)
+    {
+    case D3D12_FEATURE_D3D12_OPTIONS:
+        if (size >= sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS))
+        {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS *o = data;
+            ID3D12Device2_CheckFeatureSupport(dev->host_dev, feature, data, size);
+            o->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_3;
+            o->ResourceHeapTier = D3D12_RESOURCE_HEAP_TIER_2;
+            o->TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_3;
+            o->TypedUAVLoadAdditionalFormats = TRUE;
+            o->ROVsSupported = TRUE;
+            o->ConservativeRasterizationTier = D3D12_CONSERVATIVE_RASTERIZATION_TIER_3;
+            o->StandardSwizzle64KBSupported = TRUE;
+            o->PSSpecifiedStencilRefSupported = TRUE;
+            o->VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation = TRUE;
+            return S_OK;
+        }
+        break;
+    case D3D12_FEATURE_ARCHITECTURE:
+    case D3D12_FEATURE_ARCHITECTURE1:
+        if (size >= sizeof(D3D12_FEATURE_DATA_ARCHITECTURE))
+        {
+            D3D12_FEATURE_DATA_ARCHITECTURE *a = data;
+            a->TileBasedRenderer = FALSE;
+            a->UMA = TRUE;
+            a->CacheCoherentUMA = TRUE;
+            return S_OK;
+        }
+        break;
+    case D3D12_FEATURE_SHADER_MODEL:
+        if (size >= sizeof(D3D12_FEATURE_DATA_SHADER_MODEL))
+        {
+            D3D12_FEATURE_DATA_SHADER_MODEL *sm = data;
+            if (sm->HighestShaderModel > 0x67) sm->HighestShaderModel = 0x67;
+            return S_OK;
+        }
+        break;
+    case D3D12_FEATURE_D3D12_OPTIONS1:
+        if (size >= sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS1))
+        {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS1 *o = data;
+            o->WaveOps = TRUE;
+            o->WaveLaneCountMin = 32;
+            o->WaveLaneCountMax = 64;
+            o->TotalLaneCount = 3328;
+            o->ExpandedComputeResourceStates = TRUE;
+            o->Int64ShaderOps = TRUE;
+            return S_OK;
+        }
+        break;
+    case D3D12_FEATURE_D3D12_OPTIONS5:
+        if (size >= sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS5))
+        {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS5 *o = data;
+            o->SRVOnlyTiledResourceTier3 = TRUE;
+            o->RenderPassesTier = D3D12_RENDER_PASS_TIER_2;
+            o->RaytracingTier = D3D12_RAYTRACING_TIER_1_1;
+            return S_OK;
+        }
+        break;
+    case D3D12_FEATURE_D3D12_OPTIONS6:
+        if (size >= sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS6))
+        {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS6 *o = data;
+            memset(o, 0, sizeof(*o));
+            o->VariableShadingRateTier = D3D12_VARIABLE_SHADING_RATE_TIER_2;
+            o->ShadingRateImageTileSize = 8;
+            return S_OK;
+        }
+        break;
+    case D3D12_FEATURE_D3D12_OPTIONS7:
+        if (size >= sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS7))
+        {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS7 *o = data;
+            o->MeshShaderTier = D3D12_MESH_SHADER_TIER_1;
+            o->SamplerFeedbackTier = D3D12_SAMPLER_FEEDBACK_TIER_1_0;
+            return S_OK;
+        }
+        break;
+    case D3D12_FEATURE_D3D12_OPTIONS12:
+        if (size >= sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS12))
+        {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS12 *o = data;
+            memset(o, 0, sizeof(*o));
+            o->EnhancedBarriersSupported = TRUE;
+            return S_OK;
+        }
+        break;
+    case D3D12_FEATURE_FORMAT_SUPPORT:
+        if (size >= sizeof(D3D12_FEATURE_DATA_FORMAT_SUPPORT))
+        {
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT *fs = data;
+            DXGI_FORMAT orig = fs->Format;
+            fs->Format = xs_sanitize_format(orig);
+            ID3D12Device2_CheckFeatureSupport(dev->host_dev, feature, data, size);
+            fs->Format = orig;
+            return S_OK;
+        }
+        break;
+    default:
+        break;
+    }
+
+    if (SUCCEEDED(ID3D12Device2_CheckFeatureSupport(dev->host_dev, feature, data, size)))
+        return S_OK;
+
+    memset(data, 0, size);
+    return S_OK;
+}
+
+static HRESULT WINAPI xs_dev_CreateDescriptorHeap(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_DESC *desc, REFIID riid, void **out)
+{
+    return xs_desc_heap_create(dev, desc, riid, out);
+}
+
+static UINT WINAPI xs_dev_GetDescriptorHandleIncrementSize(struct xs_device *dev, D3D12_DESCRIPTOR_HEAP_TYPE type)
+{
+    switch (type)
+    {
+    case D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV: return XS_DESC_INC_CBV_SRV_UAV;
+    case D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER:     return XS_DESC_INC_SAMPLER;
+    case D3D12_DESCRIPTOR_HEAP_TYPE_RTV:         return XS_DESC_INC_RTV;
+    case D3D12_DESCRIPTOR_HEAP_TYPE_DSV:         return XS_DESC_INC_DSV;
+    default:                                     return XS_DESC_INC_CBV_SRV_UAV;
+    }
+}
+
+static HRESULT WINAPI xs_dev_CreateRootSignature(struct xs_device *dev, UINT mask, const void *blob, SIZE_T len, REFIID riid, void **out)
+{
+    return xs_root_sig_create(dev, mask, blob, len, riid, out);
+}
+
+static void WINAPI xs_dev_CreateConstantBufferView(struct xs_device *dev, const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst)
+{
+    xs_desc_create_cbv(dev, desc, dst);
+}
+static void WINAPI xs_dev_CreateShaderResourceView(struct xs_device *dev, struct xs_resource *res, const D3D12_SHADER_RESOURCE_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst)
+{
+    xs_desc_create_srv(dev, res, desc, dst);
+}
+static void WINAPI xs_dev_CreateUnorderedAccessView(struct xs_device *dev, struct xs_resource *res, struct xs_resource *ctr, const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst)
+{
+    xs_desc_create_uav(dev, res, ctr, desc, dst);
+}
+static void WINAPI xs_dev_CreateRenderTargetView(struct xs_device *dev, struct xs_resource *res, const D3D12_RENDER_TARGET_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst)
+{
+    xs_desc_create_rtv(dev, res, desc, dst);
+}
+static void WINAPI xs_dev_CreateDepthStencilView(struct xs_device *dev, struct xs_resource *res, const D3D12_DEPTH_STENCIL_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst)
+{
+    xs_desc_create_dsv(dev, res, desc, dst);
+}
+static void WINAPI xs_dev_CreateSampler(struct xs_device *dev, const D3D12_SAMPLER_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst)
+{
+    xs_desc_create_sampler(dev, desc, dst);
+}
+static void WINAPI xs_dev_CopyDescriptors(struct xs_device *dev, UINT nd, const D3D12_CPU_DESCRIPTOR_HANDLE *ds, const UINT *dsz,
+        UINT ns, const D3D12_CPU_DESCRIPTOR_HANDLE *ss, const UINT *ssz, D3D12_DESCRIPTOR_HEAP_TYPE type)
+{
+    xs_desc_copy(dev, nd, ds, dsz, ns, ss, ssz, type);
+}
+static void WINAPI xs_dev_CopyDescriptorsSimple(struct xs_device *dev, UINT count, D3D12_CPU_DESCRIPTOR_HANDLE dst,
+        D3D12_CPU_DESCRIPTOR_HANDLE src, D3D12_DESCRIPTOR_HEAP_TYPE type)
+{
+    xs_desc_copy_simple(dev, count, dst, src, type);
+}
+
+/* Struct returns > 8B -> Xbox Monolithic C ABI (RCX = &ret, RDX = dev, R8 = arg1, R9 = arg2) */
+static D3D12_RESOURCE_ALLOCATION_INFO WINAPI xs_dev_GetResourceAllocationInfo(struct xs_device *dev,
+        UINT mask, UINT num, const D3D12_RESOURCE_DESC *descs)
+{
+    D3D12_RESOURCE_ALLOCATION_INFO info = { 65536, 65536 };
+    D3D12_RESOURCE_DESC *clean;
+    UINT i;
+    if (!num || !descs) return info;
+    clean = HeapAlloc(GetProcessHeap(), 0, num * sizeof(*clean));
+    if (!clean) return info;
+    for (i = 0; i < num; ++i) xs_sanitize_resource_desc(&descs[i], &clean[i], NULL, NULL);
+    info = ID3D12Device2_GetResourceAllocationInfo(dev->host_dev, mask, num, clean);
+    HeapFree(GetProcessHeap(), 0, clean);
+    if (!info.Alignment) info.Alignment = 65536;
+    if (!info.SizeInBytes) info.SizeInBytes = 65536;
+    return info;
+}
+
+static D3D12_HEAP_PROPERTIES WINAPI xs_dev_GetCustomHeapProperties(struct xs_device *dev,
+        UINT mask, D3D12_HEAP_TYPE type)
+{
+    D3D12_HEAP_PROPERTIES p;
+    p.Type = D3D12_HEAP_TYPE_CUSTOM;
+    p.CreationNodeMask = mask ? mask : 1;
+    p.VisibleNodeMask = mask ? mask : 1;
+    p.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+    if (type == D3D12_HEAP_TYPE_READBACK)
+        p.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+    else if (type == D3D12_HEAP_TYPE_UPLOAD)
+        p.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
+    else
+        p.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
+    return p;
+}
+
+static HRESULT WINAPI xs_dev_CreateCommittedResource(struct xs_device *dev, const D3D12_HEAP_PROPERTIES *hp,
+        D3D12_HEAP_FLAGS hf, const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES st,
+        const D3D12_CLEAR_VALUE *cv, REFIID riid, void **out)
+{
+    return xs_resource_create_committed(dev, hp, hf, desc, st, cv, riid, out);
+}
+static HRESULT WINAPI xs_dev_CreateHeap(struct xs_device *dev, const D3D12_HEAP_DESC *desc, REFIID riid, void **out)
+{
+    return xs_heap_create(dev, desc, riid, out);
+}
+static HRESULT WINAPI xs_dev_CreatePlacedResource(struct xs_device *dev, struct xs_heap *heap, UINT64 off,
+        const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES st, const D3D12_CLEAR_VALUE *cv, REFIID riid, void **out)
+{
+    return xs_resource_create_placed(dev, heap, off, desc, st, cv, riid, out);
+}
+static HRESULT WINAPI xs_dev_CreateReservedResource(struct xs_device *dev, const D3D12_RESOURCE_DESC *desc,
+        D3D12_RESOURCE_STATES st, const D3D12_CLEAR_VALUE *cv, REFIID riid, void **out)
+{
+    D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1 };
+    return xs_resource_create_committed(dev, &hp, D3D12_HEAP_FLAG_NONE, desc, st, cv, riid, out);
+}
+static HRESULT WINAPI xs_dev_CreateSharedHandle(struct xs_device *dev, void *obj, const SECURITY_ATTRIBUTES *sa, DWORD acc, LPCWSTR name, HANDLE *out) { if (out) *out = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI xs_dev_OpenSharedHandle(struct xs_device *dev, HANDLE h, REFIID riid, void **out) { if (out) *out = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI xs_dev_OpenSharedHandleByName(struct xs_device *dev, LPCWSTR name, DWORD acc, HANDLE *out) { if (out) *out = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI xs_dev_MakeResident(struct xs_device *dev, UINT n, void *const *objs) { return S_OK; }
+static HRESULT WINAPI xs_dev_Evict(struct xs_device *dev, UINT n, void *const *objs) { return S_OK; }
+static HRESULT WINAPI xs_dev_CreateFence(struct xs_device *dev, UINT64 val, D3D12_FENCE_FLAGS fl, REFIID riid, void **out)
+{
+    return xs_fence_create(dev, val, fl, riid, out);
+}
+static HRESULT WINAPI xs_dev_GetDeviceRemovedReason(struct xs_device *dev) { return S_OK; }
+static void WINAPI xs_dev_GetCopyableFootprints(struct xs_device *dev, const D3D12_RESOURCE_DESC *desc,
+        UINT first, UINT num, UINT64 base_off, D3D12_PLACED_SUBRESOURCE_FOOTPRINT *layouts,
+        UINT *num_rows, UINT64 *row_sizes, UINT64 *total_bytes)
+{
+    D3D12_RESOURCE_DESC clean;
+    if (!desc) return;
+    xs_sanitize_resource_desc(desc, &clean, NULL, NULL);
+    ID3D12Device2_GetCopyableFootprints(dev->host_dev, &clean, first, num, base_off, layouts, num_rows, row_sizes, total_bytes);
+}
+static HRESULT WINAPI xs_dev_CreateQueryHeap(struct xs_device *dev, const D3D12_QUERY_HEAP_DESC *desc, REFIID riid, void **out)
+{
+    return xs_query_heap_create(dev, desc, riid, out);
+}
+static HRESULT WINAPI xs_dev_SetStablePowerState(struct xs_device *dev, BOOL enable) { return S_OK; }
+static HRESULT WINAPI xs_dev_CreateCommandSignature(struct xs_device *dev, const D3D12_COMMAND_SIGNATURE_DESC *desc,
+        struct xs_root_sig *rs, REFIID riid, void **out)
+{
+    return xs_cmd_sig_create(dev, desc, rs, riid, out);
+}
+static void WINAPI xs_dev_GetResourceTiling(struct xs_device *dev, struct xs_resource *res, UINT *num_tiles,
+        D3D12_PACKED_MIP_INFO *packed, D3D12_TILE_SHAPE *shape, UINT *num_sub, UINT first_sub, D3D12_SUBRESOURCE_TILING *sub)
+{
+    if (res && res->host_res)
+        ID3D12Device2_GetResourceTiling(dev->host_dev, res->host_res, num_tiles, packed, shape, num_sub, first_sub, sub);
+    else
+    {
+        if (num_tiles) *num_tiles = 1;
+        if (num_sub) *num_sub = 0;
+    }
+}
+/* 8-byte struct return -> direct RAX in Xbox Monolithic C ABI */
+static LUID WINAPI xs_dev_GetAdapterLuid(struct xs_device *dev)
+{
+    return ID3D12Device2_GetAdapterLuid(dev->host_dev);
+}
+
+/* [44..82] Xbox-specific ID3D12Device methods */
+static HRESULT WINAPI xs_dev_CreatePlacedResourceX(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va,
+        const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES st, const D3D12_CLEAR_VALUE *cv, REFIID riid, void **out)
+{
+    return xs_resource_create_placed_x(dev, va, desc, st, cv, riid, out);
+}
+static HRESULT WINAPI xs_dev_CreateComponentPlacedResourceX(struct xs_device *dev, const UINT64 *addrs,
+        const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES st, const D3D12_CLEAR_VALUE *cv, REFIID riid, void **out)
+{
+    return xs_resource_create_placed_x(dev, addrs ? addrs[0] : 0, desc, st, cv, riid, out);
+}
+static void WINAPI xs_dev_CreatePlacedShaderResourceViewX(struct xs_device *dev, struct xs_resource *res,
+        const D3D12XBOX_SHADER_RESOURCE_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst)
+{
+    xs_desc_create_placed_srv_x(dev, res, desc, dst);
+}
+static void WINAPI xs_dev_CreatePlacedUnorderedAccessViewX(struct xs_device *dev, struct xs_resource *res,
+        const D3D12XBOX_UNORDERED_ACCESS_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst)
+{
+    xs_desc_create_placed_uav_x(dev, res, desc, dst);
+}
+static HRESULT WINAPI xs_dev_CreateCommandQueueX(struct xs_device *dev, const D3D12XBOX_COMMAND_QUEUE_DESC *xdesc,
+        REFIID riid, void **out)
+{
+    D3D12_COMMAND_QUEUE_DESC d = { D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0 };
+    if (xdesc)
+    {
+        d.Type = xdesc->Type;
+        d.Flags = xdesc->Flags;
+    }
+    return xs_cmd_queue_create(dev, &d, riid, out);
+}
+static UINT64 WINAPI xs_dev_SetDriverHintX(struct xs_device *dev, UINT64 feature, UINT64 val) { return 0; }
+static void WINAPI xs_dev_SetHangCallbacksX(struct xs_device *dev, void *a, void *b, void *c) {}
+static void WINAPI xs_dev_ReportGpuHangX(struct xs_device *dev, UINT flags) { WARN("ReportGpuHangX(%#x)\n", flags); }
+static void WINAPI xs_dev_SetDebugFlagsX(struct xs_device *dev, UINT flags) { dev->debug_flags = flags; }
+static UINT WINAPI xs_dev_GetDebugFlagsX(struct xs_device *dev) { return dev->debug_flags; }
+static void WINAPI xs_dev_SetDebugCallbackX(struct xs_device *dev, void *cb, void *ctx) {}
+static HRESULT WINAPI xs_dev_CreateDerivedGraphicsPipelineStateX(struct xs_device *dev, struct xs_pso *src,
+        UINT num, const void *descs, REFIID riid, void **out)
+{
+    if (!src) return E_INVALIDARG;
+    return xs_pso_create_graphics(dev, &src->gfx_desc, riid, out);
+}
+static HRESULT WINAPI xs_dev_SerializeGraphicsPipelineStateX(struct xs_device *dev, struct xs_pso *pso, UINT fl, void *out) { return E_NOTIMPL; }
+static HRESULT WINAPI xs_dev_DeserializeGraphicsPipelineStateX(struct xs_device *dev, const void *d, REFIID riid, void **out)
+{
+    if (out) *out = NULL;
+    return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
+}
+static void WINAPI xs_dev_EnableManualGraphicsTLBInvalidationX(struct xs_device *dev, BOOL en) {}
+static HRESULT WINAPI xs_dev_GetDefaultMSAAParametersX(struct xs_device *dev, const DXGI_SAMPLE_DESC *sd, void *loc, void *pri, void *par)
+{
+    if (loc) memset(loc, 0, 16);
+    if (pri) memset(pri, 0, 16);
+    if (par) memset(par, 0, 16);
+    return S_OK;
+}
+static HRESULT WINAPI xs_dev_CreateGraphicsPipelineStateX(struct xs_device *dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *base,
+        UINT num_ext, const void *ext, REFIID riid, void **out)
+{
+    return xs_pso_create_graphics(dev, base, riid, out);
+}
+static void WINAPI xs_dev_CreateSamplerX(struct xs_device *dev, const D3D12XBOX_SAMPLER_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst)
+{
+    xs_desc_create_sampler_x(dev, desc, dst);
+}
+static HRESULT WINAPI xs_dev_CreateComputePipelineStateX(struct xs_device *dev, const D3D12_COMPUTE_PIPELINE_STATE_DESC *base,
+        UINT num_ext, const void *ext, REFIID riid, void **out)
+{
+    return xs_pso_create_compute(dev, base, riid, out);
+}
+static HRESULT WINAPI xs_dev_CreateDerivedComputePipelineStateX(struct xs_device *dev, struct xs_pso *src,
+        UINT num, const void *descs, REFIID riid, void **out)
+{
+    if (!src) return E_INVALIDARG;
+    return xs_pso_create_compute(dev, &src->cmp_desc, riid, out);
+}
+static UINT32 WINAPI xs_dev_RegisterCustomFenceLocationX(struct xs_device *dev, UINT64 va, LPCWSTR name) { return 1; }
+static void WINAPI xs_dev_UnregisterCustomFenceLocationX(struct xs_device *dev, UINT32 handle) {}
+static HRESULT WINAPI xs_dev_SerializeComputePipelineStateX(struct xs_device *dev, struct xs_pso *pso, UINT fl, void *out) { return E_NOTIMPL; }
+static HRESULT WINAPI xs_dev_DeserializeComputePipelineStateX(struct xs_device *dev, const void *d, REFIID riid, void **out)
+{
+    if (out) *out = NULL;
+    return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
+}
+static void WINAPI xs_dev_GetGpuHardwareConfigurationX(struct xs_device *dev, D3D12XBOX_GPU_HARDWARE_CONFIGURATION *cfg)
+{
+    if (!cfg) return;
+    cfg->GpuFrequency = XS_GPU_FREQ_HZ;
+    cfg->HardwareVersion = XS_HW_VERSION_ANACONDA;
+    cfg->Pad = 0;
+}
+static HRESULT WINAPI xs_dev_SetDebugErrorFilterX(struct xs_device *dev, UINT id, UINT fl) { return S_OK; }
+static void WINAPI xs_dev_CreatePlacedRawShaderResourceViewX(struct xs_device *dev, const D3D12_RESOURCE_DESC *rdesc,
+        const D3D12XBOX_SHADER_RESOURCE_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst)
+{
+    xs_desc_create_placed_srv_x(dev, NULL, desc, dst);
+}
+static void WINAPI xs_dev_CreatePlacedRawUnorderedAccessViewX(struct xs_device *dev, const D3D12_RESOURCE_DESC *rdesc,
+        const D3D12XBOX_UNORDERED_ACCESS_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst)
+{
+    xs_desc_create_placed_uav_x(dev, NULL, desc, dst);
+}
+static HRESULT WINAPI xs_dev_SetGpuMemoryPriorityX(struct xs_device *dev, UINT pri) { return S_OK; }
+static HRESULT WINAPI xs_dev_CreateCommandListX(struct xs_device *dev, const D3D12XBOX_COMMAND_LIST_DESC *xdesc,
+        struct xs_cmd_alloc *alloc, struct xs_pso *init_pso, REFIID riid, void **out)
+{
+    return xs_cmd_list_create(dev, xdesc ? xdesc->NodeMask : 0,
+            xdesc ? xdesc->Type : D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, init_pso, riid, out);
+}
+static HRESULT WINAPI xs_dev_RegisterPagePoolX(struct xs_device *dev, UINT64 addr, UINT pages, HANDLE *out)
+{
+    if (out) *out = (HANDLE)(uintptr_t)(addr ? addr : 0x504f4f4cu);
+    return S_OK;
+}
+static HRESULT WINAPI xs_dev_UnregisterPagePoolX(struct xs_device *dev, HANDLE h) { return S_OK; }
+static HRESULT WINAPI xs_dev_CreateCommittedResourceX(struct xs_device *dev, const D3D12_HEAP_PROPERTIES *hp,
+        D3D12_HEAP_FLAGS hf, const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES st,
+        const D3D12_CLEAR_VALUE *cv, REFIID riid, void **out)
+{
+    return xs_resource_create_committed(dev, hp, hf, desc, st, cv, riid, out);
+}
+static HRESULT WINAPI xs_dev_CreateComponentPlacedResourceX1(struct xs_device *dev, const UINT64 *addrs,
+        const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES st, const D3D12_CLEAR_VALUE *cv, REFIID riid, void **out)
+{
+    return xs_resource_create_placed_x(dev, addrs ? addrs[0] : 0, desc, st, cv, riid, out);
+}
+
+/* [78..81] Frame Interval & Origin Pacing (60 Hz monotonic clock) */
+static HRESULT WINAPI xs_dev_SetFrameIntervalX(struct xs_device *dev, void *output, UINT length_us, UINT period, UINT flags)
+{
+    TRACE("SetFrameIntervalX(length_us=%u, period=%u, flags=%#x)\n", length_us, period, flags);
+    dev->frame_interval_us = length_us ? length_us : 16667u;
+    dev->frame_period = period ? period : 1u;
+    return S_OK;
+}
+static HRESULT WINAPI xs_dev_ScheduleFrameEventX(struct xs_device *dev, UINT type, UINT offset_us, void *list, UINT flags)
+{
+    return S_OK;
+}
+static HRESULT WINAPI xs_dev_WaitFrameEventX(struct xs_device *dev, UINT type, UINT timeout_ms, void *list, UINT flags, UINT64 *token)
+{
+    LARGE_INTEGER now;
+    UINT64 interval_us = (UINT64)(dev->frame_interval_us ? dev->frame_interval_us : 16667u)
+            * (dev->frame_period ? dev->frame_period : 1u);
+
+    QueryPerformanceCounter(&now);
+    if (dev->last_origin_qpc.QuadPart && dev->qpc_freq.QuadPart)
+    {
+        UINT64 elapsed_us = (UINT64)((now.QuadPart - dev->last_origin_qpc.QuadPart) * 1000000ull / dev->qpc_freq.QuadPart);
+        if (elapsed_us < interval_us)
+        {
+            DWORD wait_ms = (DWORD)((interval_us - elapsed_us) / 1000ull);
+            if (wait_ms > 0 && wait_ms <= 33)
+                Sleep(wait_ms);
+        }
+    }
+    QueryPerformanceCounter(&dev->last_origin_qpc);
+    if (token)
+        *token = (UINT64)InterlockedIncrement64((LONGLONG *)&dev->frame_token_counter);
+    return S_OK;
+}
+static HRESULT WINAPI xs_dev_GetFrameStatisticsX(struct xs_device *dev, UINT64 token, UINT types, UINT *count, void *stats)
+{
+    if (count) *count = 0;
+    return S_OK;
+}
+static HRESULT WINAPI xs_dev_CreateCounterSetX(struct xs_device *dev, const void *desc, REFIID riid, void **out)
+{
+    if (out) *out = NULL;
+    return E_NOTIMPL;
+}
+
+/* [83..138] ID3D12Device1..11 (shifted +39 vs PC!) */
+static HRESULT WINAPI xs_dev_CreatePipelineLibrary(struct xs_device *dev, const void *b, SIZE_T sz, REFIID riid, void **out) { if (out) *out = NULL; return D3D12_ERROR_DRIVER_VERSION_MISMATCH; }
+static HRESULT WINAPI xs_dev_SetEventOnMultipleFenceCompletion(struct xs_device *dev, struct xs_fence *const *fences,
+        const UINT64 *vals, UINT num, D3D12_MULTIPLE_FENCE_WAIT_FLAGS flags, HANDLE ev)
+{
+    if (num == 1 && fences && fences[0] && vals)
+        return xs_fence_SetEventOnCompletion(fences[0], vals[0], ev);
+    if (ev) SetEvent(ev);
+    return S_OK;
+}
+static HRESULT WINAPI xs_dev_SetResidencyPriority(struct xs_device *dev, UINT n, void *const *o, const UINT *p) { return S_OK; }
+static HRESULT WINAPI xs_dev_CreatePipelineState(struct xs_device *dev, const D3D12_PIPELINE_STATE_STREAM_DESC *desc, REFIID riid, void **out)
+{
+    return xs_pso_create_stream(dev, desc, riid, out);
+}
+static HRESULT WINAPI xs_dev_OpenExistingHeapFromAddress(struct xs_device *dev, const void *addr, REFIID riid, void **out)
+{
+    D3D12_HEAP_DESC hd = {0};
+    struct xs_heap *h = NULL;
+    HRESULT hr;
+    hd.Properties.Type = D3D12_HEAP_TYPE_CUSTOM;
+    hr = xs_heap_create(dev, &hd, riid, (void **)&h);
+    if (SUCCEEDED(hr) && h)
+    {
+        h->cpu_base = (void *)addr;
+        h->gpu_va = (UINT64)(uintptr_t)addr;
+        h->owns_cpu_mem = false;
+        if (out) *out = h;
+    }
+    return hr;
+}
+static HRESULT WINAPI xs_dev_OpenExistingHeapFromFileMapping(struct xs_device *dev, HANDLE fm, REFIID riid, void **out) { if (out) *out = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI xs_dev_EnqueueMakeResident(struct xs_device *dev, UINT fl, UINT n, void *const *o, struct xs_fence *f, UINT64 val)
+{
+    if (f) xs_fence_Signal(f, val);
+    return S_OK;
+}
+static HRESULT WINAPI xs_dev_CreateCommandList1(struct xs_device *dev, UINT mask, D3D12_COMMAND_LIST_TYPE type, UINT fl, REFIID riid, void **out)
+{
+    return xs_cmd_list_create(dev, mask, type, NULL, NULL, riid, out);
+}
+static HRESULT WINAPI xs_dev_CreateProtectedResourceSession(struct xs_device *dev, const void *d, REFIID riid, void **out) { if (out) *out = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI xs_dev_CreateCommittedResource1(struct xs_device *dev, const D3D12_HEAP_PROPERTIES *hp, D3D12_HEAP_FLAGS hf,
+        const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES st, const D3D12_CLEAR_VALUE *cv, void *ps, REFIID riid, void **out)
+{
+    return xs_resource_create_committed(dev, hp, hf, desc, st, cv, riid, out);
+}
+static HRESULT WINAPI xs_dev_CreateHeap1(struct xs_device *dev, const D3D12_HEAP_DESC *desc, void *ps, REFIID riid, void **out)
+{
+    return xs_heap_create(dev, desc, riid, out);
+}
+static HRESULT WINAPI xs_dev_CreateReservedResource1(struct xs_device *dev, const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES st,
+        const D3D12_CLEAR_VALUE *cv, void *ps, REFIID riid, void **out)
+{
+    return xs_dev_CreateReservedResource(dev, desc, st, cv, riid, out);
+}
+static D3D12_RESOURCE_ALLOCATION_INFO WINAPI xs_dev_GetResourceAllocationInfo1(struct xs_device *dev,
+        UINT mask, UINT num, const D3D12_RESOURCE_DESC *descs, D3D12_RESOURCE_ALLOCATION_INFO1 *info1)
+{
+    D3D12_RESOURCE_ALLOCATION_INFO total = { 0, 65536 };
+    UINT i;
+    for (i = 0; i < num && descs; ++i)
+    {
+        D3D12_RESOURCE_ALLOCATION_INFO one = xs_dev_GetResourceAllocationInfo(dev, mask, 1, &descs[i]);
+        UINT64 al = one.Alignment ? one.Alignment : 65536;
+        total.SizeInBytes = (total.SizeInBytes + al - 1) & ~(al - 1);
+        if (info1)
+        {
+            info1[i].Offset = total.SizeInBytes;
+            info1[i].Alignment = al;
+            info1[i].SizeInBytes = one.SizeInBytes;
+        }
+        total.SizeInBytes += one.SizeInBytes;
+        if (al > total.Alignment) total.Alignment = al;
+    }
+    return total;
+}
+static HRESULT WINAPI xs_dev_CreateLifetimeTracker(struct xs_device *dev, void *owner, REFIID riid, void **out) { if (out) *out = NULL; return E_NOTIMPL; }
+static void WINAPI xs_dev_RemoveDevice(struct xs_device *dev) {}
+static HRESULT WINAPI xs_dev_EnumerateMetaCommands(struct xs_device *dev, UINT *n, void *d) { if (n) *n = 0; return S_OK; }
+static HRESULT WINAPI xs_dev_EnumerateMetaCommandParameters(struct xs_device *dev, REFGUID id, UINT st, UINT *tot, UINT *cnt, void *d) { if (cnt) *cnt = 0; return S_OK; }
+static HRESULT WINAPI xs_dev_CreateMetaCommand(struct xs_device *dev, REFGUID id, UINT mask, const void *d, SIZE_T sz, REFIID riid, void **out) { if (out) *out = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI xs_dev_CreateStateObject(struct xs_device *dev, const void *desc, REFIID riid, void **out) { return xs_state_obj_create(dev, riid, out); }
+static void WINAPI xs_dev_GetRaytracingASPrebuildInfo(struct xs_device *dev, const void *desc, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO *info)
+{
+    if (info)
+    {
+        info->ResultDataMaxSizeInBytes = 65536;
+        info->ScratchDataSizeInBytes = 65536;
+        info->UpdateScratchDataSizeInBytes = 65536;
+    }
+}
+static UINT WINAPI xs_dev_CheckDriverMatchingIdentifier(struct xs_device *dev, UINT t, const void *id) { return 0; }
+static HRESULT WINAPI xs_dev_StoreDXRUnused(struct xs_device *dev, const void *a, void *b) { return S_OK; }
+static HRESULT WINAPI xs_dev_SetBackgroundProcessingMode(struct xs_device *dev, UINT m, UINT a, HANDLE e, BOOL *f) { if (f) *f = FALSE; return S_OK; }
+static HRESULT WINAPI xs_dev_AddToStateObject(struct xs_device *dev, const void *add, void *base, REFIID riid, void **out) { return xs_state_obj_create(dev, riid, out); }
+static HRESULT WINAPI xs_dev_CreateProtectedResourceSession1(struct xs_device *dev, const void *d, REFIID riid, void **out) { if (out) *out = NULL; return E_NOTIMPL; }
+
+static D3D12_RESOURCE_ALLOCATION_INFO WINAPI xs_dev_GetResourceAllocationInfo2(struct xs_device *dev,
+        UINT mask, UINT num, const D3D12_RESOURCE_DESC1 *descs, D3D12_RESOURCE_ALLOCATION_INFO1 *info1)
+{
+    D3D12_RESOURCE_ALLOCATION_INFO total = { 0, 65536 };
+    UINT i;
+    for (i = 0; i < num && descs; ++i)
+    {
+        D3D12_RESOURCE_DESC d0;
+        D3D12_RESOURCE_ALLOCATION_INFO one;
+        UINT64 al;
+        memcpy(&d0, &descs[i], sizeof(d0));
+        one = xs_dev_GetResourceAllocationInfo(dev, mask, 1, &d0);
+        al = one.Alignment ? one.Alignment : 65536;
+        total.SizeInBytes = (total.SizeInBytes + al - 1) & ~(al - 1);
+        if (info1)
+        {
+            info1[i].Offset = total.SizeInBytes;
+            info1[i].Alignment = al;
+            info1[i].SizeInBytes = one.SizeInBytes;
+        }
+        total.SizeInBytes += one.SizeInBytes;
+        if (al > total.Alignment) total.Alignment = al;
+    }
+    return total;
+}
+static HRESULT WINAPI xs_dev_CreateCommittedResource2(struct xs_device *dev, const D3D12_HEAP_PROPERTIES *hp, D3D12_HEAP_FLAGS hf,
+        const D3D12_RESOURCE_DESC1 *desc, D3D12_RESOURCE_STATES st, const D3D12_CLEAR_VALUE *cv, void *ps, REFIID riid, void **out)
+{
+    D3D12_RESOURCE_DESC d0;
+    if (!desc) return E_INVALIDARG;
+    memcpy(&d0, desc, sizeof(d0));
+    return xs_resource_create_committed(dev, hp, hf, &d0, st, cv, riid, out);
+}
+static HRESULT WINAPI xs_dev_CreatePlacedResource1(struct xs_device *dev, struct xs_heap *heap, UINT64 off,
+        const D3D12_RESOURCE_DESC1 *desc, D3D12_RESOURCE_STATES st, const D3D12_CLEAR_VALUE *cv, REFIID riid, void **out)
+{
+    D3D12_RESOURCE_DESC d0;
+    if (!desc) return E_INVALIDARG;
+    memcpy(&d0, desc, sizeof(d0));
+    return xs_resource_create_placed(dev, heap, off, &d0, st, cv, riid, out);
+}
+static void WINAPI xs_dev_CreateSamplerFeedbackUAV(struct xs_device *dev, void *a, void *b, const void *c, D3D12_CPU_DESCRIPTOR_HANDLE dst) {}
+static void WINAPI xs_dev_GetCopyableFootprints1(struct xs_device *dev, const D3D12_RESOURCE_DESC1 *desc,
+        UINT first, UINT num, UINT64 base_off, D3D12_PLACED_SUBRESOURCE_FOOTPRINT *layouts,
+        UINT *num_rows, UINT64 *row_sizes, UINT64 *total_bytes)
+{
+    D3D12_RESOURCE_DESC d0;
+    if (!desc) return;
+    memcpy(&d0, desc, sizeof(d0));
+    xs_dev_GetCopyableFootprints(dev, &d0, first, num, base_off, layouts, num_rows, row_sizes, total_bytes);
+}
+static void WINAPI xs_dev_CreateMinMipSRVX(struct xs_device *dev, struct xs_resource *t, const D3D12_RESOURCE_DESC *td,
+        struct xs_resource *mm, const D3D12_SHADER_RESOURCE_VIEW_DESC *d, D3D12_CPU_DESCRIPTOR_HANDLE dst)
+{
+    xs_desc_create_srv(dev, t, d, dst);
+}
+static HRESULT WINAPI xs_dev_SerializeStateObjectX(struct xs_device *dev, void *so, UINT fl, void **out) { return xs_blob_create(0, NULL, out); }
+static HRESULT WINAPI xs_dev_DeserializeStateObjectX(struct xs_device *dev, const void *d, UINT sz, void *rs, UINT fl, REFIID riid, void **out) { return xs_state_obj_create(dev, riid, out); }
+static void WINAPI xs_dev_GetRaytracingASPrebuildInfoX(struct xs_device *dev, const void *in, const void *opt, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO *info)
+{
+    xs_dev_GetRaytracingASPrebuildInfo(dev, in, info);
+}
+static UINT WINAPI xs_dev_GetSRVPRTLODIndexX(struct xs_device *dev, D3D12_CPU_DESCRIPTOR_HANDLE d) { return 0; }
+static void WINAPI xs_dev_SetSRVPRTLODIndexX(struct xs_device *dev, D3D12_CPU_DESCRIPTOR_HANDLE d, UINT idx) {}
+static HRESULT WINAPI xs_dev_AddBlobToGpuHangDumpX(struct xs_device *dev, UINT64 a, UINT sz, UINT64 m) { return S_OK; }
+static HRESULT WINAPI xs_dev_RegisterPagePool2X(struct xs_device *dev, UINT64 a, UINT p, UINT fl, HANDLE *out) { return xs_dev_RegisterPagePoolX(dev, a, p, out); }
+static void WINAPI xs_dev_SetShaderRecompileCallbackX(struct xs_device *dev, void *cb) {}
+static void WINAPI xs_dev_SetCompileTimeShaderPdbPathX(struct xs_device *dev, const WCHAR *p) {}
+static HRESULT WINAPI xs_dev_XboxReserved1(struct xs_device *dev, UINT64 a) { return S_OK; }
+static HRESULT WINAPI xs_dev_CreateCommandQueue1(struct xs_device *dev, const D3D12_COMMAND_QUEUE_DESC *d, REFIID cid, REFIID riid, void **out) { return xs_cmd_queue_create(dev, d, riid, out); }
+static HRESULT WINAPI xs_dev_CreateShaderCacheSession(struct xs_device *dev, const void *d, REFIID riid, void **out) { if (out) *out = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI xs_dev_ShaderCacheControl(struct xs_device *dev, UINT k, UINT c) { return S_OK; }
+
+static D3D12_RESOURCE_STATES barrier_layout_to_state(D3D12_BARRIER_LAYOUT lay)
+{
+    switch (lay)
+    {
+    case D3D12_BARRIER_LAYOUT_RENDER_TARGET: return D3D12_RESOURCE_STATE_RENDER_TARGET;
+    case D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE: return D3D12_RESOURCE_STATE_DEPTH_WRITE;
+    case D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ: return D3D12_RESOURCE_STATE_DEPTH_READ;
+    case D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS: return D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    case D3D12_BARRIER_LAYOUT_SHADER_RESOURCE: return D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+    case D3D12_BARRIER_LAYOUT_COPY_SOURCE: return D3D12_RESOURCE_STATE_COPY_SOURCE;
+    case D3D12_BARRIER_LAYOUT_COPY_DEST: return D3D12_RESOURCE_STATE_COPY_DEST;
+    default: return D3D12_RESOURCE_STATE_COMMON;
+    }
+}
+
+static HRESULT WINAPI xs_dev_CreateCommittedResource3(struct xs_device *dev, const D3D12_HEAP_PROPERTIES *hp, D3D12_HEAP_FLAGS hf,
+        const D3D12_RESOURCE_DESC1 *desc, D3D12_BARRIER_LAYOUT lay, const D3D12_CLEAR_VALUE *cv, void *ps,
+        UINT32 nc, DXGI_FORMAT *cf, REFIID riid, void **out)
+{
+    D3D12_RESOURCE_DESC d0;
+    if (!desc) return E_INVALIDARG;
+    memcpy(&d0, desc, sizeof(d0));
+    return xs_resource_create_committed(dev, hp, hf, &d0, barrier_layout_to_state(lay), cv, riid, out);
+}
+static HRESULT WINAPI xs_dev_CreatePlacedResource2(struct xs_device *dev, struct xs_heap *heap, UINT64 off,
+        const D3D12_RESOURCE_DESC1 *desc, D3D12_BARRIER_LAYOUT lay, const D3D12_CLEAR_VALUE *cv,
+        UINT32 nc, DXGI_FORMAT *cf, REFIID riid, void **out)
+{
+    D3D12_RESOURCE_DESC d0;
+    if (!desc) return E_INVALIDARG;
+    memcpy(&d0, desc, sizeof(d0));
+    return xs_resource_create_placed(dev, heap, off, &d0, barrier_layout_to_state(lay), cv, riid, out);
+}
+static HRESULT WINAPI xs_dev_CreateReservedResource2(struct xs_device *dev, const D3D12_RESOURCE_DESC *desc,
+        D3D12_BARRIER_LAYOUT lay, const D3D12_CLEAR_VALUE *cv, void *ps, UINT32 nc, DXGI_FORMAT *cf, REFIID riid, void **out)
+{
+    return xs_dev_CreateReservedResource(dev, desc, barrier_layout_to_state(lay), cv, riid, out);
+}
+static void WINAPI xs_dev_CreateSampler2(struct xs_device *dev, const D3D12_SAMPLER_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst)
+{
+    xs_desc_create_sampler(dev, desc, dst);
+}
+static HRESULT WINAPI xs_dev_EnableLiveDebuggingX(struct xs_device *dev, void *p) { return S_OK; }
+static void WINAPI xs_dev_ReportGpuHaltX(struct xs_device *dev, UINT f) {}
+static HRESULT WINAPI xs_dev_CreatePlacedResourceX1(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va,
+        const D3D12_RESOURCE_DESC1 *desc, D3D12_BARRIER_LAYOUT lay, const D3D12_CLEAR_VALUE *cv, REFIID riid, void **out)
+{
+    D3D12_RESOURCE_DESC d0;
+    if (!desc) return E_INVALIDARG;
+    memcpy(&d0, desc, sizeof(d0));
+    return xs_resource_create_placed_x(dev, va, &d0, barrier_layout_to_state(lay), cv, riid, out);
+}
+static HRESULT WINAPI xs_dev_CreateComponentPlacedResourceX2(struct xs_device *dev, const UINT64 *addrs,
+        const D3D12_RESOURCE_DESC1 *desc, D3D12_BARRIER_LAYOUT lay, const D3D12_CLEAR_VALUE *cv, REFIID riid, void **out)
+{
+    D3D12_RESOURCE_DESC d0;
+    if (!desc) return E_INVALIDARG;
+    memcpy(&d0, desc, sizeof(d0));
+    return xs_resource_create_placed_x(dev, addrs ? addrs[0] : 0, &d0, barrier_layout_to_state(lay), cv, riid, out);
+}
+static BOOL WINAPI xs_dev_IsLiveDebugServerActiveX(struct xs_device *dev) { return FALSE; }
+static HRESULT WINAPI xs_dev_RehydrateRaytracingASX(struct xs_device *dev, const void *d) { return S_OK; }
+static HRESULT WINAPI xs_dev_ValidateASBuildDescCrc32X(struct xs_device *dev, const void *d) { return S_OK; }
+static HRESULT WINAPI xs_dev_QueryBVHStatsCPUX(struct xs_device *dev, const void *a, void *out) { if (out) memset(out, 0, 64); return S_OK; }
+
+/* Exact 139-slot D3D12Device11_Function_Table */
+static const void * const g_xs_device_vtbl[139] =
+{
+    xs_dev_QueryInterface,                       /* [  0] +0x000 */
+    xs_dev_AddRef,                               /* [  1] +0x008 */
+    xs_dev_Release,                              /* [  2] +0x010 */
+    xs_dev_GetPrivateData,                       /* [  3] +0x018 */
+    xs_dev_SetPrivateData,                       /* [  4] +0x020 */
+    xs_dev_SetPrivateDataInterface,              /* [  5] +0x028 */
+    xs_dev_SetName,                              /* [  6] +0x030 */
+    xs_dev_GetNodeCount,                         /* [  7] +0x038 */
+    xs_dev_CreateCommandQueue,                   /* [  8] +0x040 */
+    xs_dev_CreateCommandAllocator,               /* [  9] +0x048 */
+    xs_dev_CreateGraphicsPipelineState,          /* [ 10] +0x050 */
+    xs_dev_CreateComputePipelineState,           /* [ 11] +0x058 */
+    xs_dev_CreateCommandList,                    /* [ 12] +0x060 */
+    xs_dev_CheckFeatureSupport,                  /* [ 13] +0x068 */
+    xs_dev_CreateDescriptorHeap,                 /* [ 14] +0x070 */
+    xs_dev_GetDescriptorHandleIncrementSize,     /* [ 15] +0x078 */
+    xs_dev_CreateRootSignature,                  /* [ 16] +0x080 */
+    xs_dev_CreateConstantBufferView,             /* [ 17] +0x088 */
+    xs_dev_CreateShaderResourceView,             /* [ 18] +0x090 */
+    xs_dev_CreateUnorderedAccessView,            /* [ 19] +0x098 */
+    xs_dev_CreateRenderTargetView,               /* [ 20] +0x0a0 */
+    xs_dev_CreateDepthStencilView,               /* [ 21] +0x0a8 */
+    xs_dev_CreateSampler,                        /* [ 22] +0x0b0 */
+    xs_dev_CopyDescriptors,                      /* [ 23] +0x0b8 */
+    xs_dev_CopyDescriptorsSimple,                /* [ 24] +0x0c0 */
+    xs_dev_GetResourceAllocationInfo,            /* [ 25] +0x0c8 */
+    xs_dev_GetCustomHeapProperties,              /* [ 26] +0x0d0 */
+    xs_dev_CreateCommittedResource,              /* [ 27] +0x0d8 */
+    xs_dev_CreateHeap,                           /* [ 28] +0x0e0 */
+    xs_dev_CreatePlacedResource,                 /* [ 29] +0x0e8 */
+    xs_dev_CreateReservedResource,               /* [ 30] +0x0f0 */
+    xs_dev_CreateSharedHandle,                   /* [ 31] +0x0f8 */
+    xs_dev_OpenSharedHandle,                     /* [ 32] +0x100 */
+    xs_dev_OpenSharedHandleByName,               /* [ 33] +0x108 */
+    xs_dev_MakeResident,                         /* [ 34] +0x110 */
+    xs_dev_Evict,                                /* [ 35] +0x118 */
+    xs_dev_CreateFence,                          /* [ 36] +0x120 */
+    xs_dev_GetDeviceRemovedReason,               /* [ 37] +0x128 */
+    xs_dev_GetCopyableFootprints,                /* [ 38] +0x130 */
+    xs_dev_CreateQueryHeap,                      /* [ 39] +0x138 */
+    xs_dev_SetStablePowerState,                  /* [ 40] +0x140 */
+    xs_dev_CreateCommandSignature,               /* [ 41] +0x148 */
+    xs_dev_GetResourceTiling,                    /* [ 42] +0x150 */
+    xs_dev_GetAdapterLuid,                       /* [ 43] +0x158 */
+    xs_dev_CreatePlacedResourceX,                /* [ 44] +0x160 */
+    xs_dev_CreateComponentPlacedResourceX,       /* [ 45] +0x168 */
+    xs_dev_CreatePlacedShaderResourceViewX,      /* [ 46] +0x170 */
+    xs_dev_CreatePlacedUnorderedAccessViewX,     /* [ 47] +0x178 */
+    xs_dev_CreateCommandQueueX,                  /* [ 48] +0x180 */
+    xs_dev_SetDriverHintX,                       /* [ 49] +0x188 */
+    xs_dev_SetHangCallbacksX,                    /* [ 50] +0x190 */
+    xs_dev_ReportGpuHangX,                       /* [ 51] +0x198 */
+    xs_dev_SetDebugFlagsX,                       /* [ 52] +0x1a0 */
+    xs_dev_GetDebugFlagsX,                       /* [ 53] +0x1a8 */
+    xs_dev_SetDebugCallbackX,                    /* [ 54] +0x1b0 */
+    xs_dev_CreateDerivedGraphicsPipelineStateX,  /* [ 55] +0x1b8 */
+    xs_dev_SerializeGraphicsPipelineStateX,      /* [ 56] +0x1c0 */
+    xs_dev_DeserializeGraphicsPipelineStateX,    /* [ 57] +0x1c8 */
+    xs_dev_EnableManualGraphicsTLBInvalidationX, /* [ 58] +0x1d0 */
+    xs_dev_GetDefaultMSAAParametersX,            /* [ 59] +0x1d8 */
+    xs_dev_CreateGraphicsPipelineStateX,         /* [ 60] +0x1e0 */
+    xs_dev_CreateSamplerX,                       /* [ 61] +0x1e8 */
+    xs_dev_CreateComputePipelineStateX,          /* [ 62] +0x1f0 */
+    xs_dev_CreateDerivedComputePipelineStateX,   /* [ 63] +0x1f8 */
+    xs_dev_RegisterCustomFenceLocationX,         /* [ 64] +0x200 */
+    xs_dev_UnregisterCustomFenceLocationX,       /* [ 65] +0x208 */
+    xs_dev_SerializeComputePipelineStateX,       /* [ 66] +0x210 */
+    xs_dev_DeserializeComputePipelineStateX,     /* [ 67] +0x218 */
+    xs_dev_GetGpuHardwareConfigurationX,         /* [ 68] +0x220 */
+    xs_dev_SetDebugErrorFilterX,                 /* [ 69] +0x228 */
+    xs_dev_CreatePlacedRawShaderResourceViewX,   /* [ 70] +0x230 */
+    xs_dev_CreatePlacedRawUnorderedAccessViewX,  /* [ 71] +0x238 */
+    xs_dev_SetGpuMemoryPriorityX,                /* [ 72] +0x240 */
+    xs_dev_CreateCommandListX,                   /* [ 73] +0x248 */
+    xs_dev_RegisterPagePoolX,                    /* [ 74] +0x250 */
+    xs_dev_UnregisterPagePoolX,                  /* [ 75] +0x258 */
+    xs_dev_CreateCommittedResourceX,             /* [ 76] +0x260 */
+    xs_dev_CreateComponentPlacedResourceX1,      /* [ 77] +0x268 */
+    xs_dev_SetFrameIntervalX,                    /* [ 78] +0x270 */
+    xs_dev_ScheduleFrameEventX,                  /* [ 79] +0x278 */
+    xs_dev_WaitFrameEventX,                      /* [ 80] +0x280 */
+    xs_dev_GetFrameStatisticsX,                  /* [ 81] +0x288 */
+    xs_dev_CreateCounterSetX,                    /* [ 82] +0x290 */
+    xs_dev_CreatePipelineLibrary,                /* [ 83] +0x298 */
+    xs_dev_SetEventOnMultipleFenceCompletion,    /* [ 84] +0x2a0 */
+    xs_dev_SetResidencyPriority,                 /* [ 85] +0x2a8 */
+    xs_dev_CreatePipelineState,                  /* [ 86] +0x2b0 */
+    xs_dev_OpenExistingHeapFromAddress,          /* [ 87] +0x2b8 */
+    xs_dev_OpenExistingHeapFromFileMapping,      /* [ 88] +0x2c0 */
+    xs_dev_EnqueueMakeResident,                  /* [ 89] +0x2c8 */
+    xs_dev_CreateCommandList1,                   /* [ 90] +0x2d0 */
+    xs_dev_CreateProtectedResourceSession,       /* [ 91] +0x2d8 */
+    xs_dev_CreateCommittedResource1,             /* [ 92] +0x2e0 */
+    xs_dev_CreateHeap1,                          /* [ 93] +0x2e8 */
+    xs_dev_CreateReservedResource1,              /* [ 94] +0x2f0 */
+    xs_dev_GetResourceAllocationInfo1,           /* [ 95] +0x2f8 */
+    xs_dev_CreateLifetimeTracker,                /* [ 96] +0x300 */
+    xs_dev_RemoveDevice,                         /* [ 97] +0x308 */
+    xs_dev_EnumerateMetaCommands,                /* [ 98] +0x310 */
+    xs_dev_EnumerateMetaCommandParameters,       /* [ 99] +0x318 */
+    xs_dev_CreateMetaCommand,                    /* [100] +0x320 */
+    xs_dev_CreateStateObject,                    /* [101] +0x328 */
+    xs_dev_GetRaytracingASPrebuildInfo,          /* [102] +0x330 */
+    xs_dev_CheckDriverMatchingIdentifier,        /* [103] +0x338 */
+    xs_dev_StoreDXRUnused,                       /* [104] +0x340 */
+    xs_dev_SetBackgroundProcessingMode,          /* [105] +0x348 */
+    xs_dev_AddToStateObject,                     /* [106] +0x350 */
+    xs_dev_CreateProtectedResourceSession1,      /* [107] +0x358 */
+    xs_dev_GetResourceAllocationInfo2,           /* [108] +0x360 */
+    xs_dev_CreateCommittedResource2,             /* [109] +0x368 */
+    xs_dev_CreatePlacedResource1,                /* [110] +0x370 */
+    xs_dev_CreateSamplerFeedbackUAV,             /* [111] +0x378 */
+    xs_dev_GetCopyableFootprints1,               /* [112] +0x380 */
+    xs_dev_CreateMinMipSRVX,                     /* [113] +0x388 */
+    xs_dev_SerializeStateObjectX,                /* [114] +0x390 */
+    xs_dev_DeserializeStateObjectX,              /* [115] +0x398 */
+    xs_dev_GetRaytracingASPrebuildInfoX,         /* [116] +0x3a0 */
+    xs_dev_GetSRVPRTLODIndexX,                   /* [117] +0x3a8 */
+    xs_dev_SetSRVPRTLODIndexX,                   /* [118] +0x3b0 */
+    xs_dev_AddBlobToGpuHangDumpX,                /* [119] +0x3b8 */
+    xs_dev_RegisterPagePool2X,                   /* [120] +0x3c0 */
+    xs_dev_SetShaderRecompileCallbackX,          /* [121] +0x3c8 */
+    xs_dev_SetCompileTimeShaderPdbPathX,         /* [122] +0x3d0 */
+    xs_dev_XboxReserved1,                        /* [123] +0x3d8 */
+    xs_dev_CreateCommandQueue1,                  /* [124] +0x3e0 */
+    xs_dev_CreateShaderCacheSession,             /* [125] +0x3e8 */
+    xs_dev_ShaderCacheControl,                   /* [126] +0x3f0 */
+    xs_dev_CreateCommittedResource3,             /* [127] +0x3f8 */
+    xs_dev_CreatePlacedResource2,                /* [128] +0x400 */
+    xs_dev_CreateReservedResource2,              /* [129] +0x408 */
+    xs_dev_CreateSampler2,                       /* [130] +0x410 */
+    xs_dev_EnableLiveDebuggingX,                 /* [131] +0x418 */
+    xs_dev_ReportGpuHaltX,                       /* [132] +0x420 */
+    xs_dev_CreatePlacedResourceX1,               /* [133] +0x428 */
+    xs_dev_CreateComponentPlacedResourceX2,      /* [134] +0x430 */
+    xs_dev_IsLiveDebugServerActiveX,             /* [135] +0x438 */
+    xs_dev_RehydrateRaytracingASX,               /* [136] +0x440 */
+    xs_dev_ValidateASBuildDescCrc32X,            /* [137] +0x448 */
+    xs_dev_QueryBVHStatsCPUX,                    /* [138] +0x450 */
+};
+
+HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFIID riid, void **out)
+{
+    struct xs_device *dev;
+    ID3D12Device2 *host_dev = NULL;
+    HRESULT hr;
+
+    if (!out) return E_POINTER;
+
+    hr = xs_host_D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_12_0, &IID_ID3D12Device2, (void **)&host_dev);
+    if (FAILED(hr))
+        hr = xs_host_D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device2, (void **)&host_dev);
+    if (FAILED(hr))
+    {
+        ERR("Host D3D12CreateDevice failed hr=%#x\n", (unsigned)hr);
+        return hr;
+    }
+
+    dev = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*dev));
+    if (!dev)
+    {
+        ID3D12Device2_Release(host_dev);
+        return E_OUTOFMEMORY;
+    }
+
+    dev->hdr.m_pFunction = g_xs_device_vtbl;
+    dev->hdr.m_RefCount = 1;
+    dev->m_OutOfLineFlags = 1; /* CRITICAL: forces inlined CreateCBV & CopyDescriptorsSimple out-of-line! */
+    xs_priv_init(&dev->priv);
+    InitializeCriticalSection(&dev->lock);
+    dev->host_dev = host_dev;
+    ID3D12Device2_QueryInterface(host_dev, &IID_ID3D12Device, (void **)&dev->host_dev0);
+    dev->frame_interval_us = 16667u;
+    dev->frame_period = 1u;
+    QueryPerformanceFrequency(&dev->qpc_freq);
+    QueryPerformanceCounter(&dev->last_origin_qpc);
+
+    /* Allocate a small 256-byte zeroed CBV buffer for m_NullConstantBufferAddress */
+    {
+        D3D12_HEAP_PROPERTIES up = { D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1 };
+        D3D12_RESOURCE_DESC bd = {0};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = 256;
+        bd.Height = 1;
+        bd.DepthOrArraySize = 1;
+        bd.MipLevels = 1;
+        bd.SampleDesc.Count = 1;
+        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (SUCCEEDED(ID3D12Device2_CreateCommittedResource(host_dev, &up, D3D12_HEAP_FLAG_NONE,
+                &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&dev->null_cbv_res)))
+        {
+            void *p = NULL;
+            if (SUCCEEDED(ID3D12Resource_Map(dev->null_cbv_res, 0, NULL, &p)) && p)
+            {
+                memset(p, 0, 256);
+                ID3D12Resource_Unmap(dev->null_cbv_res, 0, NULL);
+            }
+            dev->m_NullConstantBufferAddress = ID3D12Resource_GetGPUVirtualAddress(dev->null_cbv_res);
+        }
+    }
+
+    dev->direct_heap_rs = create_direct_heap_fallback_rs(dev);
+
+    TRACE("Created Scarlett ID3D12Device11 %p (host_dev=%p, Version=%#x, OutOfLine=%u)\n",
+            dev, host_dev, params ? params->Version : 0, dev->m_OutOfLineFlags);
+
+    *out = dev;
+    return S_OK;
+}

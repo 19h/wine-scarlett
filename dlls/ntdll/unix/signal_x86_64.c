@@ -2269,6 +2269,244 @@ static inline BOOL check_invalid_gsbase( struct thread_data *data, ucontext_t *u
 }
 
 
+static ULONG64 sigcontext_get_gpr( const ucontext_t *sigcontext, unsigned int reg )
+{
+    switch (reg & 15)
+    {
+    case 0:  return RAX_sig(sigcontext);
+    case 1:  return RCX_sig(sigcontext);
+    case 2:  return RDX_sig(sigcontext);
+    case 3:  return RBX_sig(sigcontext);
+    case 4:  return RSP_sig(sigcontext);
+    case 5:  return RBP_sig(sigcontext);
+    case 6:  return RSI_sig(sigcontext);
+    case 7:  return RDI_sig(sigcontext);
+    case 8:  return R8_sig(sigcontext);
+    case 9:  return R9_sig(sigcontext);
+    case 10: return R10_sig(sigcontext);
+    case 11: return R11_sig(sigcontext);
+    case 12: return R12_sig(sigcontext);
+    case 13: return R13_sig(sigcontext);
+    case 14: return R14_sig(sigcontext);
+    case 15: return R15_sig(sigcontext);
+    }
+    return 0;
+}
+
+static BOOL emulate_amd_instruction( ucontext_t *sigcontext )
+{
+    BYTE insn[15];
+    unsigned int pos = 0;
+    BYTE rep_prefix = 0, rex = 0;
+    BOOL op_size_prefix = FALSE;
+    SIZE_T read_len;
+
+    if (CS_sig(sigcontext) != cs64_sel) return FALSE;
+    read_len = virtual_uninterrupted_read_memory( (void *)RIP_sig(sigcontext), insn, sizeof(insn) );
+    if (read_len < 3) return FALSE;
+
+    /* Consume legacy prefixes (66 / F2 / F3 / segment) and optional REX */
+    while (pos < read_len)
+    {
+        BYTE b = insn[pos];
+        if (b == 0x66) { op_size_prefix = TRUE; pos++; }
+        else if (b == 0xf2 || b == 0xf3) { rep_prefix = b; pos++; }
+        else if (b == 0x2e || b == 0x3e || b == 0x26 || b == 0x36 || b == 0x64 || b == 0x65) { pos++; }
+        else break;
+    }
+    if (pos < read_len && (insn[pos] & 0xf0) == 0x40)
+        rex = insn[pos++];
+
+    if (pos + 2 > read_len || insn[pos] != 0x0f) return FALSE;
+
+    /* AMD Zen2 0F 01 xx instructions: CLZERO, MONITORX, MWAITX, RDPRU */
+    if (!rep_prefix && !op_size_prefix && pos + 3 <= read_len && insn[pos + 1] == 0x01)
+    {
+        BYTE op = insn[pos + 2];
+        if (op == 0xfc) /* CLZERO */
+        {
+            static const BYTE zeros[64];
+            void *line = (void *)(RAX_sig(sigcontext) & ~(ULONG_PTR)63);
+            if (!virtual_uninterrupted_write_memory( line, zeros, sizeof(zeros) ))
+            {
+                RIP_sig(sigcontext) += pos + 3;
+                return TRUE;
+            }
+            return FALSE;
+        }
+        if (op == 0xfa || op == 0xfb) /* MONITORX / MWAITX */
+        {
+            RIP_sig(sigcontext) += pos + 3;
+            return TRUE;
+        }
+        if (op == 0xfd) /* RDPRU */
+        {
+            unsigned int lo, hi;
+            __asm__ __volatile__( "rdtsc" : "=a"(lo), "=d"(hi) );
+            RAX_sig(sigcontext) = lo;
+            RDX_sig(sigcontext) = hi;
+            RIP_sig(sigcontext) += pos + 3;
+            return TRUE;
+        }
+    }
+
+    /* AMD SSE4a: INSERTQ (F2 0F 78 / 79) and EXTRQ (66 0F 78 / 79) */
+    if ((rep_prefix == 0xf2 || op_size_prefix) && pos + 3 <= read_len &&
+        (insn[pos + 1] == 0x78 || insn[pos + 1] == 0x79))
+    {
+        XMM_SAVE_AREA32 *fpu = FPU_sig(sigcontext);
+        XSAVE_AREA_HEADER *xs;
+        BYTE op2 = insn[pos + 1];
+        BYTE modrm = insn[pos + 2];
+        unsigned int mod = (modrm >> 6) & 3;
+        unsigned int reg = ((rex & 4) << 1) | ((modrm >> 3) & 7);
+        unsigned int rm  = ((rex & 1) << 3) | (modrm & 7);
+        unsigned int len, idx;
+        ULONG64 mask;
+
+        if (!fpu || mod != 3) return FALSE;
+        pos += 3;
+
+        if (rep_prefix == 0xf2) /* INSERTQ */
+        {
+            ULONG64 dst_lo = fpu->XmmRegisters[reg].Low;
+            ULONG64 src_lo = fpu->XmmRegisters[rm].Low;
+
+            if (op2 == 0x78)
+            {
+                if (pos + 2 > read_len) return FALSE;
+                len = insn[pos] & 0x3f;
+                idx = insn[pos + 1] & 0x3f;
+                pos += 2;
+            }
+            else /* 0x79: control in src[127:64] */
+            {
+                ULONG64 src_hi = (ULONG64)fpu->XmmRegisters[rm].High;
+                len = (unsigned int)(src_hi & 0x3f);
+                idx = (unsigned int)((src_hi >> 8) & 0x3f);
+            }
+
+            if (len == 0) len = 64;
+            mask = (len >= 64) ? ~0ull : ((1ull << len) - 1ull);
+            if (idx < 64)
+                dst_lo = (dst_lo & ~(mask << idx)) | ((src_lo & mask) << idx);
+            fpu->XmmRegisters[reg].Low = dst_lo;
+            if ((xs = XState_sig(fpu))) xs->Mask |= 2;
+            RIP_sig(sigcontext) += pos;
+            return TRUE;
+        }
+        else if (op_size_prefix) /* EXTRQ */
+        {
+            unsigned int dst;
+            ULONG64 dst_lo;
+
+            if (op2 == 0x78)
+            {
+                if (((modrm >> 3) & 7) != 0 || pos + 2 > read_len) return FALSE;
+                dst = rm;
+                len = insn[pos] & 0x3f;
+                idx = insn[pos + 1] & 0x3f;
+                pos += 2;
+            }
+            else /* 0x79: control in rm[63:0] */
+            {
+                ULONG64 ctrl = fpu->XmmRegisters[rm].Low;
+                dst = reg;
+                len = (unsigned int)(ctrl & 0x3f);
+                idx = (unsigned int)((ctrl >> 8) & 0x3f);
+            }
+
+            if (len == 0) len = 64;
+            mask = (len >= 64) ? ~0ull : ((1ull << len) - 1ull);
+            dst_lo = fpu->XmmRegisters[dst].Low;
+            fpu->XmmRegisters[dst].Low = (idx < 64) ? ((dst_lo >> idx) & mask) : 0ull;
+            if ((xs = XState_sig(fpu))) xs->Mask |= 2;
+            RIP_sig(sigcontext) += pos;
+            return TRUE;
+        }
+    }
+
+    /* AMD SSE4a: MOVNTSS (F3 0F 2B /r) and MOVNTSD (F2 0F 2B /r) */
+    if ((rep_prefix == 0xf2 || rep_prefix == 0xf3) && pos + 3 <= read_len && insn[pos + 1] == 0x2b)
+    {
+        XMM_SAVE_AREA32 *fpu = FPU_sig(sigcontext);
+        BYTE modrm = insn[pos + 2];
+        unsigned int mod = (modrm >> 6) & 3;
+        unsigned int reg = ((rex & 4) << 1) | ((modrm >> 3) & 7);
+        unsigned int rm_low = modrm & 7;
+        unsigned int rm = ((rex & 1) << 3) | rm_low;
+        ULONG64 addr = 0;
+        BOOL rip_rel = FALSE;
+        SIZE_T store_size = (rep_prefix == 0xf2) ? 8 : 4;
+
+        if (!fpu || mod == 3) return FALSE;
+        pos += 3;
+
+        if (rm_low == 4) /* SIB byte */
+        {
+            BYTE sib;
+            unsigned int scale, index, base_low, base;
+            if (pos >= read_len) return FALSE;
+            sib = insn[pos++];
+            scale = (sib >> 6) & 3;
+            index = ((rex & 2) << 2) | ((sib >> 3) & 7);
+            base_low = sib & 7;
+            base = ((rex & 1) << 3) | base_low;
+            if (!(mod == 0 && base_low == 5))
+                addr += sigcontext_get_gpr( sigcontext, base );
+            if (index != 4)
+                addr += sigcontext_get_gpr( sigcontext, index ) << scale;
+            if (mod == 0 && base_low == 5)
+            {
+                INT32 disp;
+                if (pos + 4 > read_len) return FALSE;
+                memcpy( &disp, insn + pos, 4 );
+                addr += (LONG64)disp;
+                pos += 4;
+            }
+        }
+        else if (mod == 0 && rm_low == 5) /* RIP-relative */
+        {
+            INT32 disp;
+            if (pos + 4 > read_len) return FALSE;
+            memcpy( &disp, insn + pos, 4 );
+            pos += 4;
+            addr = RIP_sig(sigcontext) + pos + (LONG64)disp;
+            rip_rel = TRUE;
+        }
+        else
+        {
+            addr = sigcontext_get_gpr( sigcontext, rm );
+        }
+
+        if (!rip_rel)
+        {
+            if (mod == 1)
+            {
+                if (pos + 1 > read_len) return FALSE;
+                addr += (LONG64)(signed char)insn[pos++];
+            }
+            else if (mod == 2)
+            {
+                INT32 disp;
+                if (pos + 4 > read_len) return FALSE;
+                memcpy( &disp, insn + pos, 4 );
+                addr += (LONG64)disp;
+                pos += 4;
+            }
+        }
+
+        if (!virtual_uninterrupted_write_memory( (void *)(ULONG_PTR)addr, &fpu->XmmRegisters[reg].Low, store_size ))
+        {
+            RIP_sig(sigcontext) += pos;
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
+
 /**********************************************************************
  *		segv_handler
  *
@@ -2292,41 +2530,10 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         rec.ExceptionCode = EXCEPTION_ARRAY_BOUNDS_EXCEEDED;
         break;
     case TRAP_x86_PRIVINFLT:   /* Invalid opcode exception */
+        if (emulate_amd_instruction( sigcontext ))
         {
-            BYTE insn[4];
-            if (CS_sig(sigcontext) == cs64_sel &&
-                virtual_uninterrupted_read_memory( (void *)RIP_sig(sigcontext), insn, sizeof(insn) ) >= 3)
-            {
-                unsigned int off = ((insn[0] & 0xf0) == 0x40) ? 1 : 0;
-                if (insn[off] == 0x0f && insn[off + 1] == 0x01 && insn[off + 2] == 0xfc) /* AMD Zen2 CLZERO */
-                {
-                    static const BYTE zeros[64];
-                    void *line = (void *)(RAX_sig(sigcontext) & ~(ULONG_PTR)63);
-                    if (!virtual_uninterrupted_write_memory( line, zeros, sizeof(zeros) ))
-                    {
-                        RIP_sig(sigcontext) += off + 3;
-                        leave_handler( data, sigcontext );
-                        return;
-                    }
-                }
-                else if (insn[off] == 0x0f && insn[off + 1] == 0x01 &&
-                         (insn[off + 2] == 0xfa || insn[off + 2] == 0xfb)) /* AMD MONITORX / MWAITX */
-                {
-                    RIP_sig(sigcontext) += off + 3;
-                    leave_handler( data, sigcontext );
-                    return;
-                }
-                else if (insn[off] == 0x0f && insn[off + 1] == 0x01 && insn[off + 2] == 0xfd) /* AMD RDPRU */
-                {
-                    unsigned int lo, hi;
-                    __asm__ __volatile__( "rdtsc" : "=a"(lo), "=d"(hi) );
-                    RAX_sig(sigcontext) = lo;
-                    RDX_sig(sigcontext) = hi;
-                    RIP_sig(sigcontext) += off + 3;
-                    leave_handler( data, sigcontext );
-                    return;
-                }
-            }
+            leave_handler( data, sigcontext );
+            return;
         }
         rec.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
         break;

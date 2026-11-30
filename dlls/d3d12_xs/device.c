@@ -1504,22 +1504,207 @@ static void WINAPI xs_dev_CopyDescriptorsSimple(struct xs_device *dev, UINT coun
     xs_desc_copy_simple(dev, count, dst, src, type);
 }
 
+C_ASSERT(sizeof(D3D12_RESOURCE_DESC) == 56);
+C_ASSERT(sizeof(D3D12_RESOURCE_DESC1) == 64);
+C_ASSERT(sizeof(D3D12_PACKED_MIP_INFO) == 12);
+C_ASSERT(sizeof(D3D12_TILE_SHAPE) == 12);
+C_ASSERT(sizeof(D3D12_SUBRESOURCE_TILING) == 12);
+
+static bool xs_format_element_info(UINT32 fmt, UINT64 *bpe_out, UINT64 *block_out)
+{
+    if (fmt >= 1 && fmt <= 4) { *bpe_out = 16; *block_out = 1; return true; }
+    if (fmt >= 5 && fmt <= 8) { *bpe_out = 12; *block_out = 1; return true; }
+    if (fmt >= 9 && fmt <= 22) { *bpe_out = 8; *block_out = 1; return true; }
+    if ((fmt >= 23 && fmt <= 47) || fmt == 67 || (fmt >= 87 && fmt <= 93)
+            || fmt == 116 || fmt == 117 || fmt == 189 || fmt == 191)
+    {
+        *bpe_out = 4; *block_out = 1; return true;
+    }
+    if (fmt >= 118 && fmt <= 120) { *bpe_out = 3; *block_out = 1; return true; }
+    if ((fmt >= 48 && fmt <= 59) || fmt == 68 || fmt == 69 || fmt == 85 || fmt == 86 || fmt == 115)
+    {
+        *bpe_out = 2; *block_out = 1; return true;
+    }
+    if ((fmt >= 60 && fmt <= 65) || fmt == 190) { *bpe_out = 1; *block_out = 1; return true; }
+    if ((fmt >= 70 && fmt <= 72) || (fmt >= 79 && fmt <= 81)) { *bpe_out = 8; *block_out = 4; return true; }
+    if ((fmt >= 73 && fmt <= 78) || (fmt >= 82 && fmt <= 84) || (fmt >= 94 && fmt <= 99))
+    {
+        *bpe_out = 16; *block_out = 4; return true;
+    }
+    return false;
+}
+
+static bool xs_checked_align_up_u64(UINT64 value, UINT64 align, UINT64 *out)
+{
+    UINT64 rem;
+    if (!align) return false;
+    rem = value % align;
+    if (!rem) { *out = value; return true; }
+    if (value > UINT64_MAX - (align - rem)) return false;
+    *out = value + (align - rem);
+    return true;
+}
+
+static bool xs_resource_footprint(const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_ALLOCATION_INFO *out)
+{
+    const UINT64 kib_64 = 65536ull;
+    const UINT64 mib_4 = 4ull << 20;
+    UINT64 bytes, minimum, align, aligned_size;
+
+    if (!desc) return false;
+
+    if (desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+    {
+        void *comp = NULL;
+        if (SUCCEEDED(XGCreateTextureComputer(desc, &comp)) && comp)
+        {
+            void *const *vt = *(void *const *const *)comp;
+            UINT64 lay_size = ((UINT64 (__cdecl *)(void *))vt[3])(comp);
+            UINT64 lay_align = ((UINT64 (__cdecl *)(void *))vt[4])(comp);
+            ((ULONG (__cdecl *)(void *))vt[1])(comp);
+
+            align = (desc->Alignment > lay_align) ? desc->Alignment : lay_align;
+            if (!align || (align & (align - 1)) != 0)
+                return false;
+            if (!xs_checked_align_up_u64(lay_size, align, &aligned_size))
+                return false;
+            out->SizeInBytes = aligned_size;
+            out->Alignment = align;
+            return true;
+        }
+    }
+
+    if (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+    {
+        bytes = desc->Width;
+    }
+    else
+    {
+        UINT64 bpe, block, depth, slices, height, samples, chain = 0;
+        UINT32 mips, m;
+
+        if (!xs_format_element_info((UINT32)desc->Format, &bpe, &block))
+            return false;
+
+        if (desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+        {
+            depth = desc->DepthOrArraySize;
+            slices = 1;
+        }
+        else
+        {
+            depth = 1;
+            slices = desc->DepthOrArraySize;
+        }
+        height = desc->Height;
+        samples = desc->SampleDesc.Count ? desc->SampleDesc.Count : 1u;
+
+        if (desc->MipLevels)
+        {
+            mips = desc->MipLevels;
+        }
+        else
+        {
+            UINT64 mx = desc->Width;
+            if (height > mx) mx = height;
+            if (depth > mx) mx = depth;
+            if (!mx) mx = 1;
+            mips = 1;
+            while (mx > 1 && mips < 64) { mx >>= 1; mips++; }
+        }
+        if (mips > 64) mips = 64;
+
+        for (m = 0; m < mips; ++m)
+        {
+            UINT64 w = (desc->Width >> m);
+            UINT64 h = (height >> m);
+            UINT64 d = (depth >> m);
+            UINT64 bw, bh, mip_bytes;
+            if (!w) w = 1;
+            if (!h) h = 1;
+            if (!d) d = 1;
+            bw = (w + block - 1) / block;
+            bh = (h + block - 1) / block;
+            if (bw > UINT64_MAX / bh) return false;
+            mip_bytes = bw * bh;
+            if (mip_bytes > UINT64_MAX / d) return false;
+            mip_bytes *= d;
+            if (mip_bytes > UINT64_MAX / bpe) return false;
+            mip_bytes *= bpe;
+            if (chain > UINT64_MAX - mip_bytes) return false;
+            chain += mip_bytes;
+        }
+        if (!slices || chain > UINT64_MAX / slices) return false;
+        chain *= slices;
+        if (chain > UINT64_MAX / samples) return false;
+        bytes = chain * samples;
+    }
+
+    if (!bytes) return false;
+
+    minimum = (desc->SampleDesc.Count > 1) ? mib_4 : kib_64;
+    align = (desc->Alignment > minimum) ? desc->Alignment : minimum;
+    if (!align || (align & (align - 1)) != 0)
+        return false;
+    if (!xs_checked_align_up_u64(bytes, kib_64, &aligned_size))
+        return false;
+
+    out->SizeInBytes = aligned_size;
+    out->Alignment = align;
+    return true;
+}
+
+static D3D12_RESOURCE_ALLOCATION_INFO xs_place_resource_descs(UINT num, const D3D12_RESOURCE_DESC *descs,
+        D3D12_RESOURCE_ALLOCATION_INFO1 *info1)
+{
+    D3D12_RESOURCE_ALLOCATION_INFO total = { 0, 65536 };
+    UINT i;
+
+    if (!num || !descs)
+        return total;
+
+    for (i = 0; i < num; ++i)
+    {
+        D3D12_RESOURCE_ALLOCATION_INFO one;
+        UINT64 offset;
+
+        if (!xs_resource_footprint(&descs[i], &one)
+                || !xs_checked_align_up_u64(total.SizeInBytes, one.Alignment, &offset)
+                || offset > UINT64_MAX - one.SizeInBytes)
+        {
+            WARN("No Scarlett footprint for desc[%u] dim=%u %I64ux%ux%u mips=%u fmt=%u layout=%#x align=%#I64x flags=%#x\n",
+                    i, descs[i].Dimension, descs[i].Width, descs[i].Height, descs[i].DepthOrArraySize,
+                    descs[i].MipLevels, descs[i].Format, descs[i].Layout, descs[i].Alignment, descs[i].Flags);
+            if (info1)
+            {
+                info1[i].Offset = UINT64_MAX;
+                info1[i].Alignment = 0;
+                info1[i].SizeInBytes = UINT64_MAX;
+            }
+            total.SizeInBytes = UINT64_MAX;
+            total.Alignment = 0;
+            return total;
+        }
+
+        if (info1)
+        {
+            info1[i].Offset = offset;
+            info1[i].Alignment = one.Alignment;
+            info1[i].SizeInBytes = one.SizeInBytes;
+        }
+        total.SizeInBytes = offset + one.SizeInBytes;
+        if (one.Alignment > total.Alignment)
+            total.Alignment = one.Alignment;
+    }
+
+    return total;
+}
+
 /* Struct returns > 8B -> Xbox Monolithic C ABI (RCX = &ret, RDX = dev, R8 = arg1, R9 = arg2) */
 static D3D12_RESOURCE_ALLOCATION_INFO WINAPI xs_dev_GetResourceAllocationInfo(struct xs_device *dev,
         UINT mask, UINT num, const D3D12_RESOURCE_DESC *descs)
 {
-    D3D12_RESOURCE_ALLOCATION_INFO info = { 65536, 65536 };
-    D3D12_RESOURCE_DESC *clean;
-    UINT i;
-    if (!num || !descs) return info;
-    clean = HeapAlloc(GetProcessHeap(), 0, num * sizeof(*clean));
-    if (!clean) return info;
-    for (i = 0; i < num; ++i) xs_sanitize_resource_desc(&descs[i], &clean[i], NULL, NULL);
-    info = ID3D12Device2_GetResourceAllocationInfo(dev->host_dev, mask, num, clean);
-    HeapFree(GetProcessHeap(), 0, clean);
-    if (!info.Alignment) info.Alignment = 65536;
-    if (!info.SizeInBytes) info.SizeInBytes = 65536;
-    return info;
+    return xs_place_resource_descs(num, descs, NULL);
 }
 
 static D3D12_HEAP_PROPERTIES WINAPI xs_dev_GetCustomHeapProperties(struct xs_device *dev,
@@ -1592,11 +1777,27 @@ static HRESULT WINAPI xs_dev_CreateCommandSignature(struct xs_device *dev, const
 static void WINAPI xs_dev_GetResourceTiling(struct xs_device *dev, struct xs_resource *res, UINT *num_tiles,
         D3D12_PACKED_MIP_INFO *packed, D3D12_TILE_SHAPE *shape, UINT *num_sub, UINT first_sub, D3D12_SUBRESOURCE_TILING *sub)
 {
+    if (res && res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+    {
+        void *comp = NULL;
+        if (SUCCEEDED(XGCreateTextureComputer(&res->desc, &comp)) && comp)
+        {
+            void *const *vt = *(void *const *const *)comp;
+            HRESULT hr = ((HRESULT (__cdecl *)(void *, UINT *, D3D12_PACKED_MIP_INFO *, D3D12_TILE_SHAPE *,
+                    UINT *, UINT, D3D12_SUBRESOURCE_TILING *))vt[10])(comp, num_tiles, packed, shape,
+                    num_sub, first_sub, sub);
+            ((ULONG (__cdecl *)(void *))vt[1])(comp);
+            if (SUCCEEDED(hr))
+                return;
+        }
+    }
     if (res && res->host_res)
         ID3D12Device2_GetResourceTiling(dev->host_dev, res->host_res, num_tiles, packed, shape, num_sub, first_sub, sub);
     else
     {
-        if (num_tiles) *num_tiles = 1;
+        if (num_tiles) *num_tiles = 0;
+        if (packed) memset(packed, 0, sizeof(*packed));
+        if (shape) memset(shape, 0, sizeof(*shape));
         if (num_sub) *num_sub = 0;
     }
 }
@@ -1839,23 +2040,7 @@ static HRESULT WINAPI xs_dev_CreateReservedResource1(struct xs_device *dev, cons
 static D3D12_RESOURCE_ALLOCATION_INFO WINAPI xs_dev_GetResourceAllocationInfo1(struct xs_device *dev,
         UINT mask, UINT num, const D3D12_RESOURCE_DESC *descs, D3D12_RESOURCE_ALLOCATION_INFO1 *info1)
 {
-    D3D12_RESOURCE_ALLOCATION_INFO total = { 0, 65536 };
-    UINT i;
-    for (i = 0; i < num && descs; ++i)
-    {
-        D3D12_RESOURCE_ALLOCATION_INFO one = xs_dev_GetResourceAllocationInfo(dev, mask, 1, &descs[i]);
-        UINT64 al = one.Alignment ? one.Alignment : 65536;
-        total.SizeInBytes = (total.SizeInBytes + al - 1) & ~(al - 1);
-        if (info1)
-        {
-            info1[i].Offset = total.SizeInBytes;
-            info1[i].Alignment = al;
-            info1[i].SizeInBytes = one.SizeInBytes;
-        }
-        total.SizeInBytes += one.SizeInBytes;
-        if (al > total.Alignment) total.Alignment = al;
-    }
-    return total;
+    return xs_place_resource_descs(num, descs, info1);
 }
 static HRESULT WINAPI xs_dev_CreateLifetimeTracker(struct xs_device *dev, void *owner, REFIID riid, void **out) { if (out) *out = NULL; return E_NOTIMPL; }
 static void WINAPI xs_dev_RemoveDevice(struct xs_device *dev) {}
@@ -1881,26 +2066,24 @@ static HRESULT WINAPI xs_dev_CreateProtectedResourceSession1(struct xs_device *d
 static D3D12_RESOURCE_ALLOCATION_INFO WINAPI xs_dev_GetResourceAllocationInfo2(struct xs_device *dev,
         UINT mask, UINT num, const D3D12_RESOURCE_DESC1 *descs, D3D12_RESOURCE_ALLOCATION_INFO1 *info1)
 {
+    D3D12_RESOURCE_DESC *plain;
     D3D12_RESOURCE_ALLOCATION_INFO total = { 0, 65536 };
     UINT i;
-    for (i = 0; i < num && descs; ++i)
+
+    if (!num || !descs)
+        return total;
+
+    plain = HeapAlloc(GetProcessHeap(), 0, num * sizeof(*plain));
+    if (!plain)
     {
-        D3D12_RESOURCE_DESC d0;
-        D3D12_RESOURCE_ALLOCATION_INFO one;
-        UINT64 al;
-        memcpy(&d0, &descs[i], sizeof(d0));
-        one = xs_dev_GetResourceAllocationInfo(dev, mask, 1, &d0);
-        al = one.Alignment ? one.Alignment : 65536;
-        total.SizeInBytes = (total.SizeInBytes + al - 1) & ~(al - 1);
-        if (info1)
-        {
-            info1[i].Offset = total.SizeInBytes;
-            info1[i].Alignment = al;
-            info1[i].SizeInBytes = one.SizeInBytes;
-        }
-        total.SizeInBytes += one.SizeInBytes;
-        if (al > total.Alignment) total.Alignment = al;
+        total.SizeInBytes = UINT64_MAX;
+        total.Alignment = 0;
+        return total;
     }
+    for (i = 0; i < num; ++i)
+        memcpy(&plain[i], &descs[i], sizeof(plain[i]));
+    total = xs_place_resource_descs(num, plain, info1);
+    HeapFree(GetProcessHeap(), 0, plain);
     return total;
 }
 static HRESULT WINAPI xs_dev_CreateCommittedResource2(struct xs_device *dev, const D3D12_HEAP_PROPERTIES *hp, D3D12_HEAP_FLAGS hf,

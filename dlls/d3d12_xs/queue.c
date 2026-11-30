@@ -436,9 +436,10 @@ static void WINAPI xs_cq_ExecuteCommandLists(struct xs_cmd_queue *q, UINT count,
             if (e && e[0]) { int v = atoi(e); s_sync_cl = (v > 0) ? v : 0; }
             else s_sync_cl = 0;
         }
-        if (s_sync_cl && ((s_sync_cl == 1 && q->dev->in_3d_world)
-                    || (s_sync_cl > 1 && q->dev->dbg_present_count >= (UINT64)s_sync_cl))
-                && (q->m_Type == D3D12_COMMAND_LIST_TYPE_DIRECT || q->m_Type == D3D12_COMMAND_LIST_TYPE_COMPUTE))
+        if (s_sync_cl && (((s_sync_cl == 1 || s_sync_cl == 2) && q->dev->in_3d_world)
+                    || (s_sync_cl > 2 && q->dev->dbg_present_count >= (UINT64)s_sync_cl))
+                && (q->m_Type == D3D12_COMMAND_LIST_TYPE_DIRECT
+                    || (s_sync_cl != 2 && q->m_Type == D3D12_COMMAND_LIST_TYPE_COMPUTE)))
         {
             if (!q->sync_fence)
             {
@@ -480,10 +481,10 @@ static void WINAPI xs_cq_ExecuteCommandLists(struct xs_cmd_queue *q, UINT count,
                                 (UINT)q->m_Type, q->dev->dbg_present_count, lists[i], (unsigned long)wr,
                                 (unsigned)rem, lists[i]->dbg_op_count);
                         for (k = 0; k < lists[i]->dbg_op_count; ++k)
-                            WARN("  OP[%u]: %c (%u,%u,%u) h0=%08x(%u) h1=%08x(%u)\n", k,
+                            WARN("  OP[%u]: %c (%u,%u,%u) h0=%08x(%u) h1=%08x(%u) %s\n", k,
                                     lists[i]->dbg_ops[k].kind, lists[i]->dbg_ops[k].a, lists[i]->dbg_ops[k].b,
                                     lists[i]->dbg_ops[k].c, lists[i]->dbg_ops[k].h0, lists[i]->dbg_ops[k].sz0,
-                                    lists[i]->dbg_ops[k].h1, lists[i]->dbg_ops[k].sz1);
+                                    lists[i]->dbg_ops[k].h1, lists[i]->dbg_ops[k].sz1, lists[i]->dbg_ops[k].name);
                     }
                 }
             }
@@ -491,6 +492,33 @@ static void WINAPI xs_cq_ExecuteCommandLists(struct xs_cmd_queue *q, UINT count,
         else
         {
             ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, n, host_cls);
+            if (q->dev->in_3d_world && getenv("XS_REC_OPS"))
+            {
+                static int s_dumped_devlost = 0;
+                if (!s_dumped_devlost && ID3D12Device2_GetDeviceRemovedReason(q->dev->host_dev) != S_OK)
+                {
+                    s_dumped_devlost = 1;
+                    WARN("DEVLOST_AT qtype=%u present=%I64u count=%u\n", (UINT)q->m_Type, q->dev->dbg_present_count, count);
+                }
+                if (!s_dumped_devlost && q->m_Type == D3D12_COMMAND_LIST_TYPE_DIRECT)
+                {
+                    for (i = 0; i < count && lists; ++i)
+                    {
+                        if (lists[i] && lists[i]->dbg_op_count >= 20)
+                        {
+                            UINT k;
+                            WARN("SUB_DIRECT_CL present=%I64u cl=%p ops=%u\n",
+                                    q->dev->dbg_present_count, lists[i], lists[i]->dbg_op_count);
+                            for (k = 0; k < lists[i]->dbg_op_count && k < 80; ++k)
+                                WARN("  OP[%u]: %c (%u,%u,%u) h0=%08x(%u) %s\n", k,
+                                        lists[i]->dbg_ops[k].kind, lists[i]->dbg_ops[k].a,
+                                        lists[i]->dbg_ops[k].b, lists[i]->dbg_ops[k].c,
+                                        lists[i]->dbg_ops[k].h0, lists[i]->dbg_ops[k].sz0,
+                                        lists[i]->dbg_ops[k].name);
+                        }
+                    }
+                }
+            }
         }
         xs_device_mark_transient_submitted(q->dev, q->host_queue);
     }

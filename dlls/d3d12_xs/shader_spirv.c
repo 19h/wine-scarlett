@@ -340,6 +340,7 @@ struct spv_ctx
     UINT32 lds_var;          /* Workgroup u32[] */
     UINT32 lds_dwords;
     UINT32 t_ptr_wg_u32;
+    UINT32 wg_loop_flag_var;
     UINT32 t_ptr_img_u32;    /* OpTypePointer Image %uint for OpImageTexelPointer */
     UINT32 desc_idx_var[MAX_SGPRS]; /* reused Function u32 var per SGPR for dynamic descriptor index */
     /* Per-basic-block SSA register cache (eliminates redundant OpLoad/OpStore, OpBitcast & descriptor reloads!) */
@@ -4662,7 +4663,8 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
              * only synchronizes console allocation requests and would deadlock host workgroups! */
             if (c->prog->stage == XS_STAGE_MS && (!c->lds_var || c->cur_block_skip_barrier))
                 break;
-            if (c->prog->stage == XS_STAGE_CS && c->cs_host_threads > 0u && c->cs_host_threads <= 32u)
+            if ((c->prog->stage == XS_STAGE_CS && c->cs_host_threads > 0u && c->cs_host_threads <= 32u)
+                    || (c->prog->stage == XS_STAGE_MS && c->ms_group_lanes > 0u && c->ms_group_lanes <= 32u))
             {
                 /* Single host warp (including all 64-thread Wave64-folded shaders): subgroup sync + LDS fence */
                 spv_op(&c->sec_body, SpvOpControlBarrier, 4);
@@ -4671,10 +4673,11 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 spv_put(&c->sec_body, const_u32(c, SpvMemorySemanticsWorkgroupMemoryMask | SpvMemorySemanticsAcquireReleaseMask));
                 break;
             }
-            if (c->is_multi_block && c->prog->stage == XS_STAGE_CS && !c->cur_block_guaranteed)
+            if (c->is_multi_block && (c->prog->stage == XS_STAGE_CS || c->prog->stage == XS_STAGE_MS)
+                    && !c->cur_block_guaranteed)
             {
-                /* Defer to after the CFG block's merge label so all warps (including early-exited ones)
-                 * unconditionally reach BAR.SYNC in lockstep and never deadlock NVIDIA SMs! */
+                /* Defer to after the CFG block's merge label (paired with pre-barrier before the guard)
+                 * so all warps (including early-exited ones) reach BAR.SYNC in lockstep and never deadlock! */
                 c->cur_block_deferred_barrier = true;
                 break;
             }
@@ -6362,11 +6365,11 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
         {
             static const UINT32 miss_bits[4] = { 0x7f800000u, 0x3f800000u, 0x00000000u, 0x00000000u };
             UINT32 ptr_lo = rd_v_u32(c, in->vaddr);
-            UINT32 pair = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, ptr_lo, const_u32(c, 6));
-            UINT32 is_box = emit_binop(c, SpvOpIEqual, c->t_bool, pair, const_u32(c, 4));
+            UINT32 node_kind = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, ptr_lo, const_u32(c, 7));
+            UINT32 is_non_tri = emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, node_kind, const_u32(c, 4));
             UINT32 k;
             for (k = 0; k < 4; ++k)
-                wr_v_u32(c, in->vdata + k, emit_triop(c, SpvOpSelect, c->t_u32, is_box,
+                wr_v_u32(c, in->vdata + k, emit_triop(c, SpvOpSelect, c->t_u32, is_non_tri,
                         const_u32(c, 0xffffffffu), const_u32(c, miss_bits[k])));
             break;
         }
@@ -8272,6 +8275,62 @@ static void emit_cfg_block(struct spv_ctx *c, const struct spv_cfg_ctx *cfg, UIN
     bb_cache_flush(c);
 }
 
+static void emit_wg_control_barrier(struct spv_ctx *c)
+{
+    spv_op(&c->sec_body, SpvOpControlBarrier, 4);
+    spv_put(&c->sec_body, const_u32(c, SpvScopeWorkgroup));
+    spv_put(&c->sec_body, const_u32(c, SpvScopeWorkgroup));
+    spv_put(&c->sec_body, const_u32(c, SpvMemorySemanticsWorkgroupMemoryMask | SpvMemorySemanticsAcquireReleaseMask));
+}
+
+static UINT32 get_wg_loop_flag_var(struct spv_ctx *c)
+{
+    if (!c->wg_loop_flag_var)
+    {
+        if (!c->t_ptr_wg_u32)
+        {
+            c->t_ptr_wg_u32 = alloc_id(c);
+            spv_op(&c->sec_types, SpvOpTypePointer, 4);
+            spv_put(&c->sec_types, c->t_ptr_wg_u32);
+            spv_put(&c->sec_types, SpvStorageClassWorkgroup);
+            spv_put(&c->sec_types, c->t_u32);
+        }
+        c->wg_loop_flag_var = add_global_var(c, c->t_ptr_wg_u32, SpvStorageClassWorkgroup);
+    }
+    return c->wg_loop_flag_var;
+}
+
+static bool stage_uses_multiwarp_wg_barrier(const struct spv_ctx *c)
+{
+    if (c->prog->stage == XS_STAGE_CS)
+        return (c->cs_host_threads == 0u || c->cs_host_threads > 32u);
+    if (c->prog->stage == XS_STAGE_MS)
+        return (c->lds_var != 0 && (c->ms_group_lanes == 0u || c->ms_group_lanes > 32u));
+    return false;
+}
+
+static bool cfg_block_has_wg_barrier(const struct spv_ctx *c, const struct spv_cfg_ctx *cfg, UINT32 b)
+{
+    UINT32 idx;
+    if (!stage_uses_multiwarp_wg_barrier(c)) return false;
+    for (idx = cfg->bb_first_inst[b]; idx < cfg->bb_end_inst[b]; ++idx)
+    {
+        if (cfg->insts[idx].enc == GFX10_ENC_SOPP && cfg->insts[idx].op == 0x0au)
+            return true;
+    }
+    return false;
+}
+
+static bool cfg_span_has_wg_barrier(const struct spv_ctx *c, const struct spv_cfg_ctx *cfg, UINT32 lo, UINT32 hi_incl)
+{
+    UINT32 b;
+    if (!stage_uses_multiwarp_wg_barrier(c)) return false;
+    for (b = lo; b <= hi_incl; ++b)
+        if (cfg_block_has_wg_barrier(c, cfg, b))
+            return true;
+    return false;
+}
+
 static void emit_cfg_guarded_block(struct spv_ctx *c, const struct spv_cfg_ctx *cfg, UINT32 b, bool guaranteed)
 {
     c->cur_block_guaranteed = guaranteed;
@@ -8282,9 +8341,13 @@ static void emit_cfg_guarded_block(struct spv_ctx *c, const struct spv_cfg_ctx *
     }
     else
     {
-        UINT32 cur_pc = emit_load(c, c->t_u32, c->pc_var);
-        UINT32 eq = emit_binop(c, SpvOpIEqual, c->t_bool, cur_pc, const_u32(c, b));
-        UINT32 lbl_then = alloc_id(c), lbl_end = alloc_id(c);
+        bool pre_bar = cfg_block_has_wg_barrier(c, cfg, b);
+        UINT32 cur_pc, eq, lbl_then, lbl_end;
+        if (pre_bar)
+            emit_wg_control_barrier(c);
+        cur_pc = emit_load(c, c->t_u32, c->pc_var);
+        eq = emit_binop(c, SpvOpIEqual, c->t_bool, cur_pc, const_u32(c, b));
+        lbl_then = alloc_id(c); lbl_end = alloc_id(c);
         spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
         spv_put(&c->sec_body, lbl_end); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
         spv_op(&c->sec_body, SpvOpBranchConditional, 4);
@@ -8295,10 +8358,7 @@ static void emit_cfg_guarded_block(struct spv_ctx *c, const struct spv_cfg_ctx *
         spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_end);
         if (c->cur_block_deferred_barrier)
         {
-            spv_op(&c->sec_body, SpvOpControlBarrier, 4);
-            spv_put(&c->sec_body, const_u32(c, SpvScopeWorkgroup));
-            spv_put(&c->sec_body, const_u32(c, SpvScopeWorkgroup));
-            spv_put(&c->sec_body, const_u32(c, SpvMemorySemanticsWorkgroupMemoryMask | SpvMemorySemanticsAcquireReleaseMask));
+            emit_wg_control_barrier(c);
             c->cur_block_deferred_barrier = false;
         }
     }
@@ -8371,6 +8431,7 @@ static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
             UINT32 loop_hdr = alloc_id(c), loop_body = alloc_id(c);
             UINT32 loop_cont = alloc_id(c), loop_merge = alloc_id(c);
             UINT32 cur_pc, cur_iter, in_loop;
+            bool wg_bar_loop = cfg_span_has_wg_barrier(c, cfg, L, R);
 
             if (!c->loop_budget_var)
                 c->loop_budget_var = alloc_fn_var(c, c->t_ptr_fn_u32, const_u32(c, 0));
@@ -8395,6 +8456,36 @@ static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
                 in_loop = emit_binop(c, SpvOpLogicalAnd, c->t_bool, in_loop,
                         emit_binop(c, SpvOpULessThan, c->t_bool, cur_iter, const_u32(c, s_loop_limit)));
             }
+            if (wg_bar_loop)
+            {
+                /* Keep all warps in the workgroup entering/exiting a barrier-containing loop in lockstep
+                 * so no warp exits early and deadlocks remaining warps at BAR.SYNC! */
+                UINT32 flag_var = get_wg_loop_flag_var(c);
+                UINT32 vote = emit_triop(c, SpvOpSelect, c->t_u32, in_loop, const_u32(c, 1), const_u32(c, 0));
+                UINT32 dummy_or = alloc_id(c), any_val = alloc_id(c);
+                emit_wg_control_barrier(c);
+                spv_op(&c->sec_body, SpvOpAtomicStore, 5);
+                spv_put(&c->sec_body, flag_var);
+                spv_put(&c->sec_body, const_u32(c, SpvScopeWorkgroup));
+                spv_put(&c->sec_body, const_u32(c, 0));
+                spv_put(&c->sec_body, const_u32(c, 0));
+                emit_wg_control_barrier(c);
+                spv_op(&c->sec_body, SpvOpAtomicOr, 7);
+                spv_put(&c->sec_body, c->t_u32);
+                spv_put(&c->sec_body, dummy_or);
+                spv_put(&c->sec_body, flag_var);
+                spv_put(&c->sec_body, const_u32(c, SpvScopeWorkgroup));
+                spv_put(&c->sec_body, const_u32(c, 0));
+                spv_put(&c->sec_body, vote);
+                emit_wg_control_barrier(c);
+                spv_op(&c->sec_body, SpvOpAtomicLoad, 6);
+                spv_put(&c->sec_body, c->t_u32);
+                spv_put(&c->sec_body, any_val);
+                spv_put(&c->sec_body, flag_var);
+                spv_put(&c->sec_body, const_u32(c, SpvScopeWorkgroup));
+                spv_put(&c->sec_body, const_u32(c, 0));
+                in_loop = emit_binop(c, SpvOpINotEqual, c->t_bool, any_val, const_u32(c, 0));
+            }
             spv_op(&c->sec_body, SpvOpLoopMerge, 4);
             spv_put(&c->sec_body, loop_merge); spv_put(&c->sec_body, loop_cont); spv_put(&c->sec_body, SpvLoopControlMaskNone);
             spv_op(&c->sec_body, SpvOpBranchConditional, 4);
@@ -8403,9 +8494,16 @@ static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
             spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, loop_body);
             if (L == R)
             {
-                c->cur_block_guaranteed = true;
-                c->cur_block_deferred_barrier = false;
-                emit_cfg_block(c, cfg, L);
+                if (wg_bar_loop)
+                {
+                    emit_cfg_guarded_block(c, cfg, L, false);
+                }
+                else
+                {
+                    c->cur_block_guaranteed = true;
+                    c->cur_block_deferred_barrier = false;
+                    emit_cfg_block(c, cfg, L);
+                }
             }
             else
                 emit_cfg_region(c, cfg, L, R + 1u, true, depth + 1u);
@@ -8717,6 +8815,7 @@ bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_r
         /* SPIR-V 1.4 requires all statically referenced global variables in OpEntryPoint */
         add_iface(c, c->var_pc);
         add_iface(c, c->lds_var);
+        add_iface(c, c->wg_loop_flag_var);
         add_iface(c, c->code_data_var);
         add_iface(c, c->var_heap_cbv);
         add_iface(c, c->var_heap_buf_srv);
@@ -9312,5 +9411,543 @@ bool xs_spirv_build_rectlist_gs(const struct xs_fssm_program *vs_prog,
     spv_buf_free(&g->sec_types);
     spv_buf_free(&g->sec_body);
     HeapFree(GetProcessHeap(), 0, g);
+    return out->words != NULL;
+}
+
+/* ============================================================================
+ * Pure-C SPIR-V Compute Shader: GPU Indirect Argument Clamper
+ *
+ * Root signature (matching libs/vkd3d PushConstant + DescriptorSet 0):
+ *   PushConstant[0..7]:
+ *     [0] kind          (0=DRAW, 1=DRAW_INDEXED, 2=DISPATCH, 3=DISPATCH_MESH)
+ *     [1] stride_dwords (ByteStride / 4)
+ *     [2] max_records   (MaxCommandCount)
+ *     [3] src_dw_off    ((arg_offset - arg_base_offset) / 4)
+ *     [4] dst_dw_off    ((dst_offset - dst_base_offset) / 4)
+ *     [5] has_count     (1 if count_buffer != NULL, else 0)
+ *     [6] cnt_dw_off    ((cnt_offset - cnt_base_offset) / 4)
+ *     [7] flags         (0)
+ *   Set 0, Binding 0: UniformTexelBuffer R32ui (src_args)
+ *   Set 0, Binding 1: StorageTexelBuffer R32ui (dst_args, Coherent)
+ *   Set 0, Binding 2: UniformTexelBuffer R32ui (count_buf)
+ * ============================================================================ */
+
+struct ic_builder
+{
+    struct spv_buf sec_caps;
+    struct spv_buf sec_entry;
+    struct spv_buf sec_decor;
+    struct spv_buf sec_types;
+    struct spv_buf sec_body;
+    UINT32         next_id;
+    UINT32         glsl_ext;
+    UINT32         t_void, t_fn, t_bool, t_u32, t_i32, t_v3u32, t_v4u32;
+    UINT32         t_ptr_pc_u32, t_ptr_fn_u32;
+    UINT32         c_u0;
+};
+
+static UINT32 ic_id(struct ic_builder *b) { return b->next_id++; }
+
+static UINT32 ic_const_u32(struct ic_builder *b, UINT32 val)
+{
+    UINT32 id = ic_id(b);
+    spv_op(&b->sec_types, SpvOpConstant, 4);
+    spv_put(&b->sec_types, b->t_u32);
+    spv_put(&b->sec_types, id);
+    spv_put(&b->sec_types, val);
+    return id;
+}
+
+static UINT32 ic_op2(struct ic_builder *b, SpvOp op, UINT32 res_t, UINT32 x, UINT32 y)
+{
+    UINT32 id = ic_id(b);
+    spv_op(&b->sec_body, op, 5);
+    spv_put(&b->sec_body, res_t);
+    spv_put(&b->sec_body, id);
+    spv_put(&b->sec_body, x);
+    spv_put(&b->sec_body, y);
+    return id;
+}
+
+static UINT32 ic_select(struct ic_builder *b, UINT32 cond, UINT32 tv, UINT32 fv)
+{
+    UINT32 id = ic_id(b);
+    spv_op(&b->sec_body, SpvOpSelect, 6);
+    spv_put(&b->sec_body, b->t_u32);
+    spv_put(&b->sec_body, id);
+    spv_put(&b->sec_body, cond);
+    spv_put(&b->sec_body, tv);
+    spv_put(&b->sec_body, fv);
+    return id;
+}
+
+static UINT32 ic_glsl2(struct ic_builder *b, UINT32 inst, UINT32 x, UINT32 y)
+{
+    UINT32 id = ic_id(b);
+    spv_op(&b->sec_body, SpvOpExtInst, 7);
+    spv_put(&b->sec_body, b->t_u32);
+    spv_put(&b->sec_body, id);
+    spv_put(&b->sec_body, b->glsl_ext);
+    spv_put(&b->sec_body, inst);
+    spv_put(&b->sec_body, x);
+    spv_put(&b->sec_body, y);
+    return id;
+}
+
+static UINT32 ic_load_var(struct ic_builder *b, UINT32 res_t, UINT32 ptr)
+{
+    UINT32 id = ic_id(b);
+    spv_op(&b->sec_body, SpvOpLoad, 4);
+    spv_put(&b->sec_body, res_t);
+    spv_put(&b->sec_body, id);
+    spv_put(&b->sec_body, ptr);
+    return id;
+}
+
+static void ic_store_var(struct ic_builder *b, UINT32 ptr, UINT32 val)
+{
+    spv_op(&b->sec_body, SpvOpStore, 3);
+    spv_put(&b->sec_body, ptr);
+    spv_put(&b->sec_body, val);
+}
+
+static UINT32 ic_load_pc(struct ic_builder *b, UINT32 var_pc, UINT32 idx_const)
+{
+    UINT32 ptr = ic_id(b);
+    spv_op(&b->sec_body, SpvOpAccessChain, 6);
+    spv_put(&b->sec_body, b->t_ptr_pc_u32);
+    spv_put(&b->sec_body, ptr);
+    spv_put(&b->sec_body, var_pc);
+    spv_put(&b->sec_body, b->c_u0);
+    spv_put(&b->sec_body, idx_const);
+    return ic_load_var(b, b->t_u32, ptr);
+}
+
+static UINT32 ic_fetch_u32(struct ic_builder *b, UINT32 img, UINT32 coord_u32)
+{
+    UINT32 coord_i32 = ic_id(b);
+    UINT32 v4 = ic_id(b);
+    UINT32 res = ic_id(b);
+    spv_op(&b->sec_body, SpvOpBitcast, 4);
+    spv_put(&b->sec_body, b->t_i32);
+    spv_put(&b->sec_body, coord_i32);
+    spv_put(&b->sec_body, coord_u32);
+    spv_op(&b->sec_body, SpvOpImageFetch, 5);
+    spv_put(&b->sec_body, b->t_v4u32);
+    spv_put(&b->sec_body, v4);
+    spv_put(&b->sec_body, img);
+    spv_put(&b->sec_body, coord_i32);
+    spv_op(&b->sec_body, SpvOpCompositeExtract, 5);
+    spv_put(&b->sec_body, b->t_u32);
+    spv_put(&b->sec_body, res);
+    spv_put(&b->sec_body, v4);
+    spv_put(&b->sec_body, 0u);
+    return res;
+}
+
+static void ic_write_u32(struct ic_builder *b, UINT32 img, UINT32 coord_u32, UINT32 val_u32)
+{
+    UINT32 coord_i32 = ic_id(b);
+    UINT32 v4 = ic_id(b);
+    spv_op(&b->sec_body, SpvOpBitcast, 4);
+    spv_put(&b->sec_body, b->t_i32);
+    spv_put(&b->sec_body, coord_i32);
+    spv_put(&b->sec_body, coord_u32);
+    spv_op(&b->sec_body, SpvOpCompositeConstruct, 7);
+    spv_put(&b->sec_body, b->t_v4u32);
+    spv_put(&b->sec_body, v4);
+    spv_put(&b->sec_body, val_u32);
+    spv_put(&b->sec_body, b->c_u0);
+    spv_put(&b->sec_body, b->c_u0);
+    spv_put(&b->sec_body, b->c_u0);
+    spv_op(&b->sec_body, SpvOpImageWrite, 4);
+    spv_put(&b->sec_body, img);
+    spv_put(&b->sec_body, coord_i32);
+    spv_put(&b->sec_body, v4);
+}
+
+static void ic_label(struct ic_builder *b, UINT32 lbl)
+{
+    spv_op(&b->sec_body, SpvOpLabel, 2);
+    spv_put(&b->sec_body, lbl);
+}
+
+static void ic_branch(struct ic_builder *b, UINT32 target)
+{
+    spv_op(&b->sec_body, SpvOpBranch, 2);
+    spv_put(&b->sec_body, target);
+}
+
+static void ic_sel_branch(struct ic_builder *b, UINT32 cond, UINT32 t_lbl, UINT32 f_lbl, UINT32 merge_lbl)
+{
+    spv_op(&b->sec_body, SpvOpSelectionMerge, 3);
+    spv_put(&b->sec_body, merge_lbl);
+    spv_put(&b->sec_body, SpvSelectionControlMaskNone);
+    spv_op(&b->sec_body, SpvOpBranchConditional, 4);
+    spv_put(&b->sec_body, cond);
+    spv_put(&b->sec_body, t_lbl);
+    spv_put(&b->sec_body, f_lbl);
+}
+
+bool xs_spirv_build_indirect_clamp_cs(struct xs_spirv_result *out)
+{
+    struct ic_builder *b;
+    UINT32 main_fn;
+    UINT32 c_u1, c_u2, c_u3, c_u4, c_u5, c_u6, c_u8;
+    UINT32 c_65535, c_1m, c_8m, c_64m;
+    UINT32 t_arr8_u32, t_pc_struct, t_ptr_pc_struct, t_ptr_in_v3u32;
+    UINT32 t_img_srv, t_img_uav, t_ptr_uc_srv, t_ptr_uc_uav;
+    UINT32 var_gid, var_pc, var_src, var_dst, var_cnt;
+    UINT32 v_eff_cnt, v_w0, v_w1, v_w2, v_tail_i;
+    UINT32 lbl_entry, lbl_load_cnt, lbl_after_cnt, lbl_active;
+    UINT32 lbl_draw, lbl_not_draw, lbl_disp, lbl_mesh, lbl_disp_write;
+    UINT32 lbl_tail_prep, lbl_loop_hdr, lbl_loop_cond, lbl_loop_body, lbl_loop_cont, lbl_loop_end, lbl_exit;
+    UINT32 gid_v3, gid, kind, stride_dw, max_rec, src_off, dst_off, has_cnt, cnt_off;
+    UINT32 src_at, dst_at, src_img, dst_img, ti;
+    UINT32 total_words, pos = 0, *words;
+
+    if (!out) return false;
+    out->words = NULL;
+    out->word_count = 0;
+
+    b = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*b));
+    if (!b) return false;
+    b->next_id = 1;
+    b->glsl_ext = ic_id(b);
+    main_fn = ic_id(b);
+
+    /* Capabilities */
+    spv_op(&b->sec_caps, SpvOpCapability, 2); spv_put(&b->sec_caps, SpvCapabilityShader);
+    spv_op(&b->sec_caps, SpvOpCapability, 2); spv_put(&b->sec_caps, SpvCapabilitySampledBuffer);
+    spv_op(&b->sec_caps, SpvOpCapability, 2); spv_put(&b->sec_caps, SpvCapabilityImageBuffer);
+
+    /* Scalar & vector types */
+    b->t_void = ic_id(b); spv_op(&b->sec_types, SpvOpTypeVoid, 2); spv_put(&b->sec_types, b->t_void);
+    b->t_fn   = ic_id(b); spv_op(&b->sec_types, SpvOpTypeFunction, 3); spv_put(&b->sec_types, b->t_fn); spv_put(&b->sec_types, b->t_void);
+    b->t_bool = ic_id(b); spv_op(&b->sec_types, SpvOpTypeBool, 2); spv_put(&b->sec_types, b->t_bool);
+    b->t_u32  = ic_id(b); spv_op(&b->sec_types, SpvOpTypeInt, 4); spv_put(&b->sec_types, b->t_u32); spv_put(&b->sec_types, 32); spv_put(&b->sec_types, 0);
+    b->t_i32  = ic_id(b); spv_op(&b->sec_types, SpvOpTypeInt, 4); spv_put(&b->sec_types, b->t_i32); spv_put(&b->sec_types, 32); spv_put(&b->sec_types, 1);
+    b->t_v3u32 = ic_id(b); spv_op(&b->sec_types, SpvOpTypeVector, 4); spv_put(&b->sec_types, b->t_v3u32); spv_put(&b->sec_types, b->t_u32); spv_put(&b->sec_types, 3);
+    b->t_v4u32 = ic_id(b); spv_op(&b->sec_types, SpvOpTypeVector, 4); spv_put(&b->sec_types, b->t_v4u32); spv_put(&b->sec_types, b->t_u32); spv_put(&b->sec_types, 4);
+
+    /* Constants */
+    b->c_u0  = ic_const_u32(b, 0u);
+    c_u1     = ic_const_u32(b, 1u);
+    c_u2     = ic_const_u32(b, 2u);
+    c_u3     = ic_const_u32(b, 3u);
+    c_u4     = ic_const_u32(b, 4u);
+    c_u5     = ic_const_u32(b, 5u);
+    c_u6     = ic_const_u32(b, 6u);
+    c_u8     = ic_const_u32(b, 8u);
+    c_65535  = ic_const_u32(b, 65535u);
+    c_1m     = ic_const_u32(b, 1u << 20);
+    c_8m     = ic_const_u32(b, 1u << 23);
+    c_64m    = ic_const_u32(b, 1u << 26);
+
+    /* PushConstant block { uint pc[8]; } */
+    t_arr8_u32 = ic_id(b);
+    spv_op(&b->sec_types, SpvOpTypeArray, 4);
+    spv_put(&b->sec_types, t_arr8_u32); spv_put(&b->sec_types, b->t_u32); spv_put(&b->sec_types, c_u8);
+    spv_op(&b->sec_decor, SpvOpDecorate, 4);
+    spv_put(&b->sec_decor, t_arr8_u32); spv_put(&b->sec_decor, SpvDecorationArrayStride); spv_put(&b->sec_decor, 4u);
+
+    t_pc_struct = ic_id(b);
+    spv_op(&b->sec_types, SpvOpTypeStruct, 3);
+    spv_put(&b->sec_types, t_pc_struct); spv_put(&b->sec_types, t_arr8_u32);
+    spv_op(&b->sec_decor, SpvOpDecorate, 3);
+    spv_put(&b->sec_decor, t_pc_struct); spv_put(&b->sec_decor, SpvDecorationBlock);
+    spv_op(&b->sec_decor, SpvOpMemberDecorate, 5);
+    spv_put(&b->sec_decor, t_pc_struct); spv_put(&b->sec_decor, 0u); spv_put(&b->sec_decor, SpvDecorationOffset); spv_put(&b->sec_decor, 0u);
+
+    t_ptr_pc_struct = ic_id(b);
+    spv_op(&b->sec_types, SpvOpTypePointer, 4);
+    spv_put(&b->sec_types, t_ptr_pc_struct); spv_put(&b->sec_types, SpvStorageClassPushConstant); spv_put(&b->sec_types, t_pc_struct);
+
+    b->t_ptr_pc_u32 = ic_id(b);
+    spv_op(&b->sec_types, SpvOpTypePointer, 4);
+    spv_put(&b->sec_types, b->t_ptr_pc_u32); spv_put(&b->sec_types, SpvStorageClassPushConstant); spv_put(&b->sec_types, b->t_u32);
+
+    t_ptr_in_v3u32 = ic_id(b);
+    spv_op(&b->sec_types, SpvOpTypePointer, 4);
+    spv_put(&b->sec_types, t_ptr_in_v3u32); spv_put(&b->sec_types, SpvStorageClassInput); spv_put(&b->sec_types, b->t_v3u32);
+
+    b->t_ptr_fn_u32 = ic_id(b);
+    spv_op(&b->sec_types, SpvOpTypePointer, 4);
+    spv_put(&b->sec_types, b->t_ptr_fn_u32); spv_put(&b->sec_types, SpvStorageClassFunction); spv_put(&b->sec_types, b->t_u32);
+
+    /* Texel buffer image types */
+    t_img_srv = ic_id(b);
+    spv_op(&b->sec_types, SpvOpTypeImage, 9);
+    spv_put(&b->sec_types, t_img_srv); spv_put(&b->sec_types, b->t_u32); spv_put(&b->sec_types, SpvDimBuffer);
+    spv_put(&b->sec_types, 0u); spv_put(&b->sec_types, 0u); spv_put(&b->sec_types, 0u);
+    spv_put(&b->sec_types, 1u); spv_put(&b->sec_types, SpvImageFormatUnknown);
+
+    t_img_uav = ic_id(b);
+    spv_op(&b->sec_types, SpvOpTypeImage, 9);
+    spv_put(&b->sec_types, t_img_uav); spv_put(&b->sec_types, b->t_u32); spv_put(&b->sec_types, SpvDimBuffer);
+    spv_put(&b->sec_types, 0u); spv_put(&b->sec_types, 0u); spv_put(&b->sec_types, 0u);
+    spv_put(&b->sec_types, 2u); spv_put(&b->sec_types, SpvImageFormatR32ui);
+
+    t_ptr_uc_srv = ic_id(b);
+    spv_op(&b->sec_types, SpvOpTypePointer, 4);
+    spv_put(&b->sec_types, t_ptr_uc_srv); spv_put(&b->sec_types, SpvStorageClassUniformConstant); spv_put(&b->sec_types, t_img_srv);
+
+    t_ptr_uc_uav = ic_id(b);
+    spv_op(&b->sec_types, SpvOpTypePointer, 4);
+    spv_put(&b->sec_types, t_ptr_uc_uav); spv_put(&b->sec_types, SpvStorageClassUniformConstant); spv_put(&b->sec_types, t_img_uav);
+
+    /* Global variables */
+    var_gid = ic_id(b);
+    spv_op(&b->sec_types, SpvOpVariable, 4);
+    spv_put(&b->sec_types, t_ptr_in_v3u32); spv_put(&b->sec_types, var_gid); spv_put(&b->sec_types, SpvStorageClassInput);
+    spv_op(&b->sec_decor, SpvOpDecorate, 4);
+    spv_put(&b->sec_decor, var_gid); spv_put(&b->sec_decor, SpvDecorationBuiltIn); spv_put(&b->sec_decor, SpvBuiltInGlobalInvocationId);
+
+    var_pc = ic_id(b);
+    spv_op(&b->sec_types, SpvOpVariable, 4);
+    spv_put(&b->sec_types, t_ptr_pc_struct); spv_put(&b->sec_types, var_pc); spv_put(&b->sec_types, SpvStorageClassPushConstant);
+
+    var_src = ic_id(b);
+    spv_op(&b->sec_types, SpvOpVariable, 4);
+    spv_put(&b->sec_types, t_ptr_uc_srv); spv_put(&b->sec_types, var_src); spv_put(&b->sec_types, SpvStorageClassUniformConstant);
+    spv_op(&b->sec_decor, SpvOpDecorate, 4); spv_put(&b->sec_decor, var_src); spv_put(&b->sec_decor, SpvDecorationDescriptorSet); spv_put(&b->sec_decor, 0u);
+    spv_op(&b->sec_decor, SpvOpDecorate, 4); spv_put(&b->sec_decor, var_src); spv_put(&b->sec_decor, SpvDecorationBinding); spv_put(&b->sec_decor, 0u);
+
+    var_dst = ic_id(b);
+    spv_op(&b->sec_types, SpvOpVariable, 4);
+    spv_put(&b->sec_types, t_ptr_uc_uav); spv_put(&b->sec_types, var_dst); spv_put(&b->sec_types, SpvStorageClassUniformConstant);
+    spv_op(&b->sec_decor, SpvOpDecorate, 4); spv_put(&b->sec_decor, var_dst); spv_put(&b->sec_decor, SpvDecorationDescriptorSet); spv_put(&b->sec_decor, 0u);
+    spv_op(&b->sec_decor, SpvOpDecorate, 4); spv_put(&b->sec_decor, var_dst); spv_put(&b->sec_decor, SpvDecorationBinding); spv_put(&b->sec_decor, 1u);
+    spv_op(&b->sec_decor, SpvOpDecorate, 3); spv_put(&b->sec_decor, var_dst); spv_put(&b->sec_decor, SpvDecorationCoherent);
+
+    var_cnt = ic_id(b);
+    spv_op(&b->sec_types, SpvOpVariable, 4);
+    spv_put(&b->sec_types, t_ptr_uc_srv); spv_put(&b->sec_types, var_cnt); spv_put(&b->sec_types, SpvStorageClassUniformConstant);
+    spv_op(&b->sec_decor, SpvOpDecorate, 4); spv_put(&b->sec_decor, var_cnt); spv_put(&b->sec_decor, SpvDecorationDescriptorSet); spv_put(&b->sec_decor, 0u);
+    spv_op(&b->sec_decor, SpvOpDecorate, 4); spv_put(&b->sec_decor, var_cnt); spv_put(&b->sec_decor, SpvDecorationBinding); spv_put(&b->sec_decor, 2u);
+
+    /* Labels */
+    lbl_entry      = ic_id(b);
+    lbl_load_cnt   = ic_id(b);
+    lbl_after_cnt  = ic_id(b);
+    lbl_active     = ic_id(b);
+    lbl_draw       = ic_id(b);
+    lbl_not_draw   = ic_id(b);
+    lbl_disp       = ic_id(b);
+    lbl_mesh       = ic_id(b);
+    lbl_disp_write = ic_id(b);
+    lbl_tail_prep  = ic_id(b);
+    lbl_loop_hdr   = ic_id(b);
+    lbl_loop_cond  = ic_id(b);
+    lbl_loop_body  = ic_id(b);
+    lbl_loop_cont  = ic_id(b);
+    lbl_loop_end   = ic_id(b);
+    lbl_exit       = ic_id(b);
+
+    /* Function begin */
+    spv_op(&b->sec_body, SpvOpFunction, 5);
+    spv_put(&b->sec_body, b->t_void); spv_put(&b->sec_body, main_fn);
+    spv_put(&b->sec_body, SpvFunctionControlMaskNone); spv_put(&b->sec_body, b->t_fn);
+    ic_label(b, lbl_entry);
+
+    /* Function-scope local variables */
+    v_eff_cnt = ic_id(b); spv_op(&b->sec_body, SpvOpVariable, 4); spv_put(&b->sec_body, b->t_ptr_fn_u32); spv_put(&b->sec_body, v_eff_cnt); spv_put(&b->sec_body, SpvStorageClassFunction);
+    v_w0      = ic_id(b); spv_op(&b->sec_body, SpvOpVariable, 4); spv_put(&b->sec_body, b->t_ptr_fn_u32); spv_put(&b->sec_body, v_w0);      spv_put(&b->sec_body, SpvStorageClassFunction);
+    v_w1      = ic_id(b); spv_op(&b->sec_body, SpvOpVariable, 4); spv_put(&b->sec_body, b->t_ptr_fn_u32); spv_put(&b->sec_body, v_w1);      spv_put(&b->sec_body, SpvStorageClassFunction);
+    v_w2      = ic_id(b); spv_op(&b->sec_body, SpvOpVariable, 4); spv_put(&b->sec_body, b->t_ptr_fn_u32); spv_put(&b->sec_body, v_w2);      spv_put(&b->sec_body, SpvStorageClassFunction);
+    v_tail_i  = ic_id(b); spv_op(&b->sec_body, SpvOpVariable, 4); spv_put(&b->sec_body, b->t_ptr_fn_u32); spv_put(&b->sec_body, v_tail_i);  spv_put(&b->sec_body, SpvStorageClassFunction);
+
+    /* Load GlobalInvocationId.x and push constants */
+    gid_v3 = ic_load_var(b, b->t_v3u32, var_gid);
+    gid = ic_id(b);
+    spv_op(&b->sec_body, SpvOpCompositeExtract, 5);
+    spv_put(&b->sec_body, b->t_u32); spv_put(&b->sec_body, gid); spv_put(&b->sec_body, gid_v3); spv_put(&b->sec_body, 0u);
+
+    kind      = ic_load_pc(b, var_pc, b->c_u0);
+    stride_dw = ic_load_pc(b, var_pc, c_u1);
+    max_rec   = ic_load_pc(b, var_pc, c_u2);
+    src_off   = ic_load_pc(b, var_pc, c_u3);
+    dst_off   = ic_load_pc(b, var_pc, c_u4);
+    has_cnt   = ic_load_pc(b, var_pc, c_u5);
+    cnt_off   = ic_load_pc(b, var_pc, c_u6);
+
+    ic_store_var(b, v_eff_cnt, max_rec);
+    ic_sel_branch(b, ic_op2(b, SpvOpINotEqual, b->t_bool, has_cnt, b->c_u0), lbl_load_cnt, lbl_after_cnt, lbl_after_cnt);
+
+    /* Optional count buffer bound */
+    ic_label(b, lbl_load_cnt);
+    {
+        UINT32 cnt_img = ic_load_var(b, t_img_srv, var_cnt);
+        UINT32 cnt_val = ic_fetch_u32(b, cnt_img, cnt_off);
+        ic_store_var(b, v_eff_cnt, ic_glsl2(b, GLSLstd450UMin, max_rec, cnt_val));
+    }
+    ic_branch(b, lbl_after_cnt);
+
+    /* Active record check */
+    ic_label(b, lbl_after_cnt);
+    {
+        UINT32 eff = ic_load_var(b, b->t_u32, v_eff_cnt);
+        ic_sel_branch(b, ic_op2(b, SpvOpULessThan, b->t_bool, gid, eff), lbl_active, lbl_exit, lbl_exit);
+    }
+
+    /* Active record clamping */
+    ic_label(b, lbl_active);
+    {
+        UINT32 rec_off = ic_op2(b, SpvOpIMul, b->t_u32, gid, stride_dw);
+        src_at  = ic_op2(b, SpvOpIAdd, b->t_u32, src_off, rec_off);
+        dst_at  = ic_op2(b, SpvOpIAdd, b->t_u32, dst_off, rec_off);
+        src_img = ic_load_var(b, t_img_srv, var_src);
+        dst_img = ic_load_var(b, t_img_uav, var_dst);
+        ic_sel_branch(b, ic_op2(b, SpvOpULessThanEqual, b->t_bool, kind, c_u1), lbl_draw, lbl_not_draw, lbl_tail_prep);
+    }
+
+    /* DRAW (0) / DRAW_INDEXED (1) */
+    ic_label(b, lbl_draw);
+    {
+        UINT32 vtx      = ic_fetch_u32(b, src_img, src_at);
+        UINT32 inst     = ic_fetch_u32(b, src_img, ic_op2(b, SpvOpIAdd, b->t_u32, src_at, c_u1));
+        UINT32 too_big  = ic_op2(b, SpvOpUGreaterThanEqual, b->t_bool, vtx, c_8m);
+        UINT32 vtx_c    = ic_select(b, too_big, b->c_u0, vtx);
+        UINT32 denom    = ic_glsl2(b, GLSLstd450UMax, vtx_c, c_u1);
+        UINT32 max_inst = ic_op2(b, SpvOpUDiv, b->t_u32, c_64m, denom);
+        UINT32 inst_m   = ic_glsl2(b, GLSLstd450UMin, inst, max_inst);
+        UINT32 inst_c   = ic_select(b, too_big, b->c_u0, inst_m);
+        ic_write_u32(b, dst_img, dst_at, vtx_c);
+        ic_write_u32(b, dst_img, ic_op2(b, SpvOpIAdd, b->t_u32, dst_at, c_u1), inst_c);
+        ic_store_var(b, v_tail_i, c_u2);
+    }
+    ic_branch(b, lbl_tail_prep);
+
+    /* DISPATCH (2) vs DISPATCH_MESH (3) */
+    ic_label(b, lbl_not_draw);
+    ic_sel_branch(b, ic_op2(b, SpvOpIEqual, b->t_bool, kind, c_u2), lbl_disp, lbl_mesh, lbl_disp_write);
+
+    /* DISPATCH (2) */
+    ic_label(b, lbl_disp);
+    {
+        UINT32 rx   = ic_fetch_u32(b, src_img, src_at);
+        UINT32 ry   = ic_fetch_u32(b, src_img, ic_op2(b, SpvOpIAdd, b->t_u32, src_at, c_u1));
+        UINT32 rz   = ic_fetch_u32(b, src_img, ic_op2(b, SpvOpIAdd, b->t_u32, src_at, c_u2));
+        UINT32 gx   = ic_select(b, ic_op2(b, SpvOpULessThanEqual, b->t_bool, rx, c_1m), rx, c_65535);
+        UINT32 gy   = ic_glsl2(b, GLSLstd450UMin, ry, c_65535);
+        UINT32 gz   = ic_glsl2(b, GLSLstd450UMin, rz, c_65535);
+        UINT32 dy   = ic_glsl2(b, GLSLstd450UMax, gy, c_u1);
+        UINT32 bad1 = ic_op2(b, SpvOpLogicalAnd, b->t_bool,
+                ic_op2(b, SpvOpINotEqual, b->t_bool, gy, b->c_u0),
+                ic_op2(b, SpvOpUGreaterThan, b->t_bool, gx, ic_op2(b, SpvOpUDiv, b->t_u32, c_1m, dy)));
+        UINT32 xy   = ic_op2(b, SpvOpIMul, b->t_u32, gx, gy);
+        UINT32 dz   = ic_glsl2(b, GLSLstd450UMax, gz, c_u1);
+        UINT32 bad2 = ic_op2(b, SpvOpLogicalAnd, b->t_bool,
+                ic_op2(b, SpvOpINotEqual, b->t_bool, gz, b->c_u0),
+                ic_op2(b, SpvOpUGreaterThan, b->t_bool, xy, ic_op2(b, SpvOpUDiv, b->t_u32, c_1m, dz)));
+        UINT32 bad  = ic_op2(b, SpvOpLogicalOr, b->t_bool, bad1, bad2);
+        ic_store_var(b, v_w0, ic_select(b, bad, b->c_u0, gx));
+        ic_store_var(b, v_w1, ic_select(b, bad, b->c_u0, gy));
+        ic_store_var(b, v_w2, ic_select(b, bad, b->c_u0, gz));
+    }
+    ic_branch(b, lbl_disp_write);
+
+    /* DISPATCH_MESH (3): console supplies only X (1D mesh dispatch); unfilled slots may have X > 65535 */
+    ic_label(b, lbl_mesh);
+    {
+        UINT32 rx = ic_fetch_u32(b, src_img, src_at);
+        UINT32 ok = ic_op2(b, SpvOpULessThanEqual, b->t_bool, rx, c_65535);
+        ic_store_var(b, v_w0, ic_select(b, ok, rx, b->c_u0));
+        ic_store_var(b, v_w1, ic_select(b, ok, c_u1, b->c_u0));
+        ic_store_var(b, v_w2, ic_select(b, ok, c_u1, b->c_u0));
+    }
+    ic_branch(b, lbl_disp_write);
+
+    /* Store clamped (x, y, z) for dispatch/mesh */
+    ic_label(b, lbl_disp_write);
+    ic_write_u32(b, dst_img, dst_at, ic_load_var(b, b->t_u32, v_w0));
+    ic_write_u32(b, dst_img, ic_op2(b, SpvOpIAdd, b->t_u32, dst_at, c_u1), ic_load_var(b, b->t_u32, v_w1));
+    ic_write_u32(b, dst_img, ic_op2(b, SpvOpIAdd, b->t_u32, dst_at, c_u2), ic_load_var(b, b->t_u32, v_w2));
+    ic_store_var(b, v_tail_i, c_u3);
+    ic_branch(b, lbl_tail_prep);
+
+    /* Tail copy loop for remaining dwords (start_vertex, base_vertex, start_instance, padding) */
+    ic_label(b, lbl_tail_prep);
+    ic_branch(b, lbl_loop_hdr);
+
+    ic_label(b, lbl_loop_hdr);
+    spv_op(&b->sec_body, SpvOpLoopMerge, 4);
+    spv_put(&b->sec_body, lbl_loop_end);
+    spv_put(&b->sec_body, lbl_loop_cont);
+    spv_put(&b->sec_body, SpvLoopControlMaskNone);
+    ic_branch(b, lbl_loop_cond);
+
+    ic_label(b, lbl_loop_cond);
+    ti = ic_load_var(b, b->t_u32, v_tail_i);
+    {
+        UINT32 more = ic_op2(b, SpvOpULessThan, b->t_bool, ti, stride_dw);
+        spv_op(&b->sec_body, SpvOpBranchConditional, 4);
+        spv_put(&b->sec_body, more);
+        spv_put(&b->sec_body, lbl_loop_body);
+        spv_put(&b->sec_body, lbl_loop_end);
+    }
+
+    ic_label(b, lbl_loop_body);
+    {
+        UINT32 tv = ic_fetch_u32(b, src_img, ic_op2(b, SpvOpIAdd, b->t_u32, src_at, ti));
+        ic_write_u32(b, dst_img, ic_op2(b, SpvOpIAdd, b->t_u32, dst_at, ti), tv);
+    }
+    ic_branch(b, lbl_loop_cont);
+
+    ic_label(b, lbl_loop_cont);
+    ic_store_var(b, v_tail_i, ic_op2(b, SpvOpIAdd, b->t_u32, ti, c_u1));
+    ic_branch(b, lbl_loop_hdr);
+
+    ic_label(b, lbl_loop_end);
+    ic_branch(b, lbl_exit);
+
+    ic_label(b, lbl_exit);
+    spv_op(&b->sec_body, SpvOpReturn, 1);
+    spv_op(&b->sec_body, SpvOpFunctionEnd, 1);
+
+    /* Entry section */
+    spv_op_str(&b->sec_entry, SpvOpExtInstImport, 1, &b->glsl_ext, "GLSL.std.450");
+    spv_op(&b->sec_entry, SpvOpMemoryModel, 3);
+    spv_put(&b->sec_entry, SpvAddressingModelLogical);
+    spv_put(&b->sec_entry, SpvMemoryModelGLSL450);
+
+    spv_op(&b->sec_entry, SpvOpEntryPoint, 6);
+    spv_put(&b->sec_entry, SpvExecutionModelGLCompute);
+    spv_put(&b->sec_entry, main_fn);
+    spv_put(&b->sec_entry, 0x6e69616du); /* "main" */
+    spv_put(&b->sec_entry, 0x00000000u);
+    spv_put(&b->sec_entry, var_gid);
+
+    spv_op(&b->sec_entry, SpvOpExecutionMode, 6);
+    spv_put(&b->sec_entry, main_fn);
+    spv_put(&b->sec_entry, SpvExecutionModeLocalSize);
+    spv_put(&b->sec_entry, 64u);
+    spv_put(&b->sec_entry, 1u);
+    spv_put(&b->sec_entry, 1u);
+
+    total_words = 5u + b->sec_caps.count + b->sec_entry.count + b->sec_decor.count + b->sec_types.count + b->sec_body.count;
+    words = HeapAlloc(GetProcessHeap(), 0, total_words * sizeof(UINT32));
+    if (words)
+    {
+        words[pos++] = 0x07230203u;
+        words[pos++] = 0x00010300u; /* SPIR-V 1.3 */
+        words[pos++] = 0x58534331u; /* "XSC1" */
+        words[pos++] = b->next_id;
+        words[pos++] = 0u;
+        if (b->sec_caps.count)  { memcpy(words + pos, b->sec_caps.data,  b->sec_caps.count * 4);  pos += b->sec_caps.count; }
+        if (b->sec_entry.count) { memcpy(words + pos, b->sec_entry.data, b->sec_entry.count * 4); pos += b->sec_entry.count; }
+        if (b->sec_decor.count) { memcpy(words + pos, b->sec_decor.data, b->sec_decor.count * 4); pos += b->sec_decor.count; }
+        if (b->sec_types.count) { memcpy(words + pos, b->sec_types.data, b->sec_types.count * 4); pos += b->sec_types.count; }
+        if (b->sec_body.count)  { memcpy(words + pos, b->sec_body.data,  b->sec_body.count * 4);  pos += b->sec_body.count; }
+        out->words = words;
+        out->word_count = pos;
+    }
+
+    spv_buf_free(&b->sec_caps);
+    spv_buf_free(&b->sec_entry);
+    spv_buf_free(&b->sec_decor);
+    spv_buf_free(&b->sec_types);
+    spv_buf_free(&b->sec_body);
+    HeapFree(GetProcessHeap(), 0, b);
     return out->words != NULL;
 }

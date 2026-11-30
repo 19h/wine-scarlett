@@ -243,7 +243,8 @@ bool xs_shader_compile_stage_ex(const void *bytecode, SIZE_T size, enum xs_hw_st
     {
         const BYTE *bb = (const BYTE *)bytecode;
         UINT32 tag = ((UINT32)bb[4] << 24) | ((UINT32)bb[5] << 16) | ((UINT32)bb[6] << 8) | bb[7];
-        if (tag == 0xdd607f04u)
+        UINT32 want = (UINT32)strtoul(getenv("XS_DUMP_H0"), NULL, 16);
+        if (tag == want)
         {
             WCHAR bp[MAX_PATH];
             HANDLE fh;

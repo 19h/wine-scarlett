@@ -186,6 +186,9 @@ static inline BOOL is_xbox_gamepad(WORD vid, WORD pid)
     if (pid == 0x0b05) return TRUE; /* Xbox Elite 2 Wireless */
     if (pid == 0x0b12) return TRUE; /* Xbox Series */
     if (pid == 0x0b13) return TRUE; /* Xbox Series Wireless */
+    if (pid == 0x0b20) return TRUE; /* Xbox Wireless Controller (BLE) */
+    if (pid == 0x0b21) return TRUE; /* Xbox Adaptive Controller (BLE) */
+    if (pid == 0x0b22) return TRUE; /* Xbox Elite 2 / Series Wireless (BLE) */
     if (pid == 0x0719) return TRUE; /* Xbox 360 Wireless Adapter */
     return FALSE;
 }

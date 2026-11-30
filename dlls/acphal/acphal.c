@@ -193,31 +193,197 @@ HRESULT WINAPI ApuHeapGetState( void *state, UINT32 flags )
     return S_OK;
 }
 
-/* IAcpHal stub COM object */
+/* IAcpHal exact GDK vtable (NOT IUnknown: slot 0=Connect, 1=Disconnect, 2=SubmitCommand,
+ * 3=PopMessage, 4=GetMessageCount, 5=Release!) */
+#define ACP_CMD_LOAD_FLOWGRAPH      1u
+#define ACP_CMD_REGISTER_MESSAGES   2u
+#define ACP_CMD_UNREGISTER_MESSAGES 3u
+
+#define ACP_MSG_FLOWGRAPH_COMPLETED 0x02u
+#define ACP_MSG_COMMAND_COMPLETED   0x10u
+#define ACP_MSG_DISCONNECTED        0x80u
+
+#define ACP_FRAMES_PER_SEC          375ull
+#define ACP_MSG_QUEUE_MAX           4096u
+
+#pragma pack(push, 1)
+struct acp_message
+{
+    UINT32 kind;
+    UINT32 dropped;
+    UINT32 usec;
+    BYTE   data[16];
+};
+#pragma pack(pop)
+
 struct acphal_obj
 {
-    const void *lpVtbl;
-    LONG        ref;
+    const void        *lpVtbl;
+    CRITICAL_SECTION   cs;
+    BOOL               connected;
+    UINT32             mask;
+    UINT32             capacity;
+    UINT32             dropped;
+    UINT32             head;
+    UINT32             count;
+    LARGE_INTEGER      start_qpc;
+    LARGE_INTEGER      qpc_freq;
+    struct acp_message msgs[ACP_MSG_QUEUE_MAX];
 };
 
-static HRESULT WINAPI acphal_ok( void *self ) { return S_OK; }
-static ULONG WINAPI acphal_AddRef( struct acphal_obj *o ) { return InterlockedIncrement( &o->ref ); }
-static ULONG WINAPI acphal_Release( struct acphal_obj *o )
+static UINT64 acp_elapsed_usec( const struct acphal_obj *o )
 {
-    ULONG r = InterlockedDecrement( &o->ref );
-    if (!r) HeapFree( GetProcessHeap(), 0, o );
-    return r;
+    LARGE_INTEGER now;
+    if (!o->qpc_freq.QuadPart) return 0;
+    QueryPerformanceCounter( &now );
+    return (UINT64)((now.QuadPart - o->start_qpc.QuadPart) * 1000000ll / o->qpc_freq.QuadPart);
 }
 
-static const void * const acphal_vtbl[32] =
+static void acp_post_locked( struct acphal_obj *o, UINT32 kind, const void *data, UINT32 len )
 {
-    acphal_ok, acphal_AddRef, acphal_Release,
-    acphal_ok, acphal_ok, acphal_ok, acphal_ok, acphal_ok,
-    acphal_ok, acphal_ok, acphal_ok, acphal_ok, acphal_ok,
-    acphal_ok, acphal_ok, acphal_ok, acphal_ok, acphal_ok,
-    acphal_ok, acphal_ok, acphal_ok, acphal_ok, acphal_ok,
-    acphal_ok, acphal_ok, acphal_ok, acphal_ok, acphal_ok,
-    acphal_ok, acphal_ok, acphal_ok, acphal_ok,
+    UINT32 slot, cap;
+    struct acp_message *m;
+
+    if (!(o->mask & kind)) return;
+    cap = o->capacity;
+    if (cap > ACP_MSG_QUEUE_MAX) cap = ACP_MSG_QUEUE_MAX;
+    if (!cap || o->count >= cap)
+    {
+        o->dropped++;
+        return;
+    }
+    slot = (o->head + o->count) % ACP_MSG_QUEUE_MAX;
+    m = &o->msgs[slot];
+    m->kind = kind;
+    m->dropped = o->dropped;
+    o->dropped = 0;
+    m->usec = (UINT32)acp_elapsed_usec( o );
+    memset( m->data, 0, sizeof(m->data) );
+    if (data && len)
+        memcpy( m->data, data, len > sizeof(m->data) ? sizeof(m->data) : len );
+    o->count++;
+}
+
+static HRESULT WINAPI acphal_Connect( struct acphal_obj *o, UINT32 commands, UINT32 messages )
+{
+    TRACE( "(%p, cmds=%u, msgs=%u)\n", o, commands, messages );
+    if (!o || !commands) return E_INVALIDARG;
+    EnterCriticalSection( &o->cs );
+    o->connected = TRUE;
+    o->capacity = messages ? messages : 256u;
+    LeaveCriticalSection( &o->cs );
+    return S_OK;
+}
+
+static HRESULT WINAPI acphal_Disconnect( struct acphal_obj *o )
+{
+    TRACE( "(%p)\n", o );
+    if (!o) return E_INVALIDARG;
+    EnterCriticalSection( &o->cs );
+    if (!o->connected)
+    {
+        LeaveCriticalSection( &o->cs );
+        return E_FAIL;
+    }
+    acp_post_locked( o, ACP_MSG_DISCONNECTED, NULL, 0 );
+    o->connected = FALSE;
+    LeaveCriticalSection( &o->cs );
+    return S_OK;
+}
+
+static HRESULT WINAPI acphal_SubmitCommand( struct acphal_obj *o, UINT32 command, UINT64 id,
+        UINT32 frame, const void *data, UINT32 notification )
+{
+    UINT32 w0 = 0, w1 = 0;
+    if (!o) return E_INVALIDARG;
+    if (data)
+    {
+        memcpy( &w0, (const BYTE *)data, sizeof(w0) );
+        if (command == ACP_CMD_LOAD_FLOWGRAPH)
+            memcpy( &w1, (const BYTE *)data + 4, sizeof(w1) );
+    }
+
+    EnterCriticalSection( &o->cs );
+    switch (command)
+    {
+    case ACP_CMD_REGISTER_MESSAGES:
+        o->mask |= w0;
+        break;
+    case ACP_CMD_UNREGISTER_MESSAGES:
+        o->mask &= ~w0;
+        break;
+    case ACP_CMD_LOAD_FLOWGRAPH:
+        acp_post_locked( o, ACP_MSG_FLOWGRAPH_COMPLETED, &w1, sizeof(w1) );
+        break;
+    default:
+        break;
+    }
+    if (id)
+    {
+        BYTE done[16];
+        UINT32 cur_frame = (UINT32)(acp_elapsed_usec( o ) * ACP_FRAMES_PER_SEC / 1000000ull);
+        memcpy( done + 0, &command, 4 );
+        memcpy( done + 4, &id, 8 );
+        memcpy( done + 12, &cur_frame, 4 );
+        acp_post_locked( o, ACP_MSG_COMMAND_COMPLETED, done, sizeof(done) );
+    }
+    LeaveCriticalSection( &o->cs );
+
+    if (notification)
+    {
+        void *va = ApuMapApuAddress( notification );
+        if (va) *(volatile UINT32 *)va = 1;
+    }
+    return S_OK;
+}
+
+static BOOL WINAPI acphal_PopMessage( struct acphal_obj *o, struct acp_message *out )
+{
+    BOOL ok = FALSE;
+    if (!o) return FALSE;
+    EnterCriticalSection( &o->cs );
+    if (o->count)
+    {
+        if (out) *out = o->msgs[o->head];
+        o->head = (o->head + 1u) % ACP_MSG_QUEUE_MAX;
+        o->count--;
+        ok = TRUE;
+    }
+    LeaveCriticalSection( &o->cs );
+    return ok;
+}
+
+static UINT32 WINAPI acphal_GetMessageCount( struct acphal_obj *o )
+{
+    UINT32 n;
+    if (!o) return 0;
+    EnterCriticalSection( &o->cs );
+    n = o->count;
+    LeaveCriticalSection( &o->cs );
+    return n;
+}
+
+static void WINAPI acphal_Release( struct acphal_obj *o )
+{
+    TRACE( "(%p)\n", o );
+    if (!o) return;
+    DeleteCriticalSection( &o->cs );
+    HeapFree( GetProcessHeap(), 0, o );
+}
+
+static HRESULT WINAPI acphal_unimpl( void *self ) { return E_NOTIMPL; }
+
+static const void * const acphal_vtbl[16] =
+{
+    acphal_Connect,         /* [0] +0x00 */
+    acphal_Disconnect,      /* [1] +0x08 */
+    acphal_SubmitCommand,   /* [2] +0x10 */
+    acphal_PopMessage,      /* [3] +0x18 */
+    acphal_GetMessageCount, /* [4] +0x20 */
+    acphal_Release,         /* [5] +0x28 */
+    acphal_unimpl, acphal_unimpl, acphal_unimpl, acphal_unimpl,
+    acphal_unimpl, acphal_unimpl, acphal_unimpl, acphal_unimpl,
+    acphal_unimpl, acphal_unimpl,
 };
 
 HRESULT WINAPI AcpHalCreate( void **out )
@@ -228,7 +394,9 @@ HRESULT WINAPI AcpHalCreate( void **out )
     o = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*o) );
     if (!o) return E_OUTOFMEMORY;
     o->lpVtbl = acphal_vtbl;
-    o->ref = 1;
+    InitializeCriticalSection( &o->cs );
+    QueryPerformanceFrequency( &o->qpc_freq );
+    QueryPerformanceCounter( &o->start_qpc );
     *out = o;
     return S_OK;
 }

@@ -68,8 +68,8 @@ enum xs_sig_comp_type
 };
 
 #define XS_MAX_SIG_ELEMS   32
-#define XS_MAX_ROOT_LAYOUT 64
-#define XS_MAX_USED_RES    64
+#define XS_MAX_ROOT_LAYOUT 4096
+#define XS_MAX_USED_RES    4096
 
 struct xs_sig_elem
 {
@@ -149,11 +149,11 @@ struct xs_fssm_program
     UINT32                    *code;
     UINT32                     code_dwords;
 
-    /* Root & resource ABI from FSSM/FSPX */
-    struct xs_fssm_root_layout root_layout[XS_MAX_ROOT_LAYOUT];
-    UINT32                     root_layout_count;
-    struct xs_fssm_used_res    used_res[XS_MAX_USED_RES];
-    UINT32                     used_res_count;
+    /* Root & resource ABI from FSSM/FSPX (heap-allocated so large bindless tables never truncate) */
+    struct xs_fssm_root_layout *root_layout;
+    UINT32                      root_layout_count;
+    struct xs_fssm_used_res    *used_res;
+    UINT32                      used_res_count;
 
     /* Stage I/O metadata */
     struct xs_sig_elem         inputs[XS_MAX_SIG_ELEMS];
@@ -191,6 +191,8 @@ struct xs_fssm_program
 /* Parse DXBC / XDAT / XBCH / FSSM / FSPX shader blob into xs_fssm_program */
 bool xs_dxbc_parse_fssm(const void *blob, SIZE_T size, enum xs_hw_stage expected_stage,
         struct xs_fssm_program *out);
+bool xs_dxbc_parse_input_sig(const void *blob, SIZE_T size,
+        struct xs_sig_elem *elems, UINT32 *count_out);
 void xs_fssm_free(struct xs_fssm_program *prog);
 
 /* ============================================================================
@@ -244,6 +246,7 @@ enum xs_gfx10_enc
 #define GFX10_OP_SCC      253u
 #define GFX10_OP_LITERAL  255u
 #define GFX10_OP_VGPR0    256u
+#define GFX10_OP_DPP_TEMP 0x200u
 
 struct xs_gfx10_inst
 {
@@ -265,12 +268,25 @@ struct xs_gfx10_inst
     UINT8             mimg_nsa_count;
 
     /* VOP3 / VOP3P modifiers */
-    UINT8             abs_mask;    /* bits 0..2 */
+    UINT8             abs_mask;    /* bits 0..2 (VOP3 abs / VOP3P neg_hi) */
     UINT8             neg_mask;    /* bits 0..2 */
     UINT8             omod;        /* 0=none, 1=*2, 2=*4, 3=/2 */
     bool              clamp;
     UINT8             op_sel;      /* VOP3/VOP3P half select */
     UINT8             op_sel_hi;
+
+    /* SDWA modifiers (for VOP1/VOP2/VOPC with src0 == 0xf9) */
+    bool              sdwa_valid;
+    UINT8             sdwa_dst_sel;    /* 0..3 BYTE0..3, 4..5 WORD0..1, 6 DWORD */
+    UINT8             sdwa_dst_unused; /* 0 PAD, 1 SEXT, 2 PRESERVE */
+    UINT8             sdwa_src0_sel;
+    UINT8             sdwa_src1_sel;
+    UINT8             sdwa_sext;       /* bit0=src0_sext, bit1=src1_sext */
+
+    /* DPP modifiers (for VOP1/VOP2/VOPC with src0 == 0xfa DPP16, 0xe9 DPP8, 0xea DPP8FI) */
+    UINT8             dpp_mode;        /* 0=none, 1=DPP16 (0xfa), 2=DPP8 (0xe9/0xea) */
+    UINT32            dpp_ext;         /* raw extension dword w1 */
+    bool              dpp_fi;          /* fetch inactive */
 
     /* VINTRP */
     UINT8             vintrp_attr;
@@ -322,10 +338,16 @@ struct xs_spirv_result
 };
 
 bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_root_sig *rs,
-        struct xs_spirv_result *out);
+        UINT32 a8_rt_mask, struct xs_spirv_result *out);
+bool xs_spirv_build_rectlist_gs(const struct xs_fssm_program *vs_prog,
+        const struct xs_fssm_program *ps_prog, struct xs_spirv_result *out);
 
-/* High-level cached compiler entry point used by xs_pso_materialize() */
+/* High-level cached compiler entry points used by xs_pso_materialize() */
 bool xs_shader_compile_stage(const void *bytecode, SIZE_T size, enum xs_hw_stage stage,
         const struct xs_root_sig *rs, void **spirv_out, SIZE_T *spirv_size_out);
+bool xs_shader_compile_stage_ex(const void *bytecode, SIZE_T size, enum xs_hw_stage stage,
+        const struct xs_root_sig *rs, UINT32 a8_rt_mask, void **spirv_out, SIZE_T *spirv_size_out);
+bool xs_shader_build_rectlist_gs(const void *vs_bytecode, SIZE_T vs_size,
+        const void *ps_bytecode, SIZE_T ps_size, void **gs_spirv_out, SIZE_T *gs_spirv_size_out);
 
 #endif /* __WINE_D3D12_XS_SHADER_PRIVATE_H */

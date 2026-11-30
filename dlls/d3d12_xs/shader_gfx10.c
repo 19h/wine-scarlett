@@ -34,6 +34,54 @@ static bool vop2_always_has_literal(UINT32 op)
     return op == 0x20u || op == 0x21u || op == 0x2cu || op == 0x2du || op == 0x37u || op == 0x38u;
 }
 
+static void decode_sdwa_ext(struct xs_gfx10_inst *inst, UINT32 ext, bool is_vopc)
+{
+    inst->sdwa_valid      = true;
+    inst->sdwa_src0_sel   = (UINT8)((ext >> 16) & 0x7u);
+    inst->sdwa_src1_sel   = (UINT8)((ext >> 24) & 0x7u);
+    inst->sdwa_sext       = (UINT8)(((ext >> 19) & 1u) | (((ext >> 27) & 1u) << 1));
+    inst->neg_mask        = (UINT8)(((ext >> 20) & 1u) | (((ext >> 28) & 1u) << 1));
+    inst->abs_mask        = (UINT8)(((ext >> 21) & 1u) | (((ext >> 29) & 1u) << 1));
+    inst->src0            = (UINT16)((ext & 0xffu) | ((ext & (1u << 23)) ? 0u : GFX10_OP_VGPR0));
+    if (ext & (1u << 31))
+    {
+        if (inst->src1 >= GFX10_OP_VGPR0)
+            inst->src1 = (UINT16)(inst->src1 - GFX10_OP_VGPR0);
+    }
+    if (is_vopc)
+    {
+        inst->sdwa_dst_sel    = 6;
+        inst->sdwa_dst_unused = 0;
+        if (ext & (1u << 15))
+            inst->dst = (UINT16)((ext >> 8) & 0x7fu);
+    }
+    else
+    {
+        inst->sdwa_dst_sel    = (UINT8)((ext >> 8) & 0x7u);
+        inst->sdwa_dst_unused = (UINT8)((ext >> 11) & 0x3u);
+        inst->clamp           = !!(ext & (1u << 13));
+        inst->omod            = (UINT8)((ext >> 14) & 0x3u);
+    }
+}
+
+static void decode_dpp_ext(struct xs_gfx10_inst *inst, UINT16 raw_src0, UINT32 ext)
+{
+    inst->dpp_ext = ext;
+    inst->src0    = (UINT16)(GFX10_OP_VGPR0 + (ext & 0xffu));
+    if (raw_src0 == 0xfau)
+    {
+        inst->dpp_mode = 1;
+        inst->dpp_fi   = !!(ext & (1u << 18));
+        inst->neg_mask = (UINT8)(((ext >> 20) & 1u) | ((ext >> 21) & 2u));
+        inst->abs_mask = (UINT8)(((ext >> 21) & 1u) | ((ext >> 22) & 2u));
+    }
+    else /* 0xe9 = DPP8, 0xea = DPP8FI */
+    {
+        inst->dpp_mode = 2;
+        inst->dpp_fi   = (raw_src0 == 0xeau);
+    }
+}
+
 UINT32 xs_gfx10_decode(const UINT32 *code, UINT32 code_dwords, UINT32 pc, struct xs_gfx10_inst *inst)
 {
     UINT32 w0, w1 = 0, sz = 1;
@@ -68,6 +116,10 @@ UINT32 xs_gfx10_decode(const UINT32 *code, UINT32 code_dwords, UINT32 pc, struct
                 sz = 2;
                 inst->raw[1] = w1;
                 inst->literal = w1;
+                if (inst->src0 == 0xf9u)
+                    decode_sdwa_ext(inst, w1, false);
+                else if (inst->src0 == 0xfau || inst->src0 == 0xe9u || inst->src0 == 0xeau)
+                    decode_dpp_ext(inst, inst->src0, w1);
             }
         }
         else if (top7 == 0x3eu) /* VOPC */
@@ -82,6 +134,10 @@ UINT32 xs_gfx10_decode(const UINT32 *code, UINT32 code_dwords, UINT32 pc, struct
                 sz = 2;
                 inst->raw[1] = w1;
                 inst->literal = w1;
+                if (inst->src0 == 0xf9u)
+                    decode_sdwa_ext(inst, w1, true);
+                else if (inst->src0 == 0xfau || inst->src0 == 0xe9u || inst->src0 == 0xeau)
+                    decode_dpp_ext(inst, inst->src0, w1);
             }
         }
         else /* VOP2 */
@@ -97,6 +153,10 @@ UINT32 xs_gfx10_decode(const UINT32 *code, UINT32 code_dwords, UINT32 pc, struct
                 sz = 2;
                 inst->raw[1] = w1;
                 inst->literal = w1;
+                if (inst->src0 == 0xf9u)
+                    decode_sdwa_ext(inst, w1, false);
+                else if (inst->src0 == 0xfau || inst->src0 == 0xe9u || inst->src0 == 0xeau)
+                    decode_dpp_ext(inst, inst->src0, w1);
             }
         }
         inst->size_dwords = (UINT8)sz;
@@ -194,6 +254,7 @@ UINT32 xs_gfx10_decode(const UINT32 *code, UINT32 code_dwords, UINT32 pc, struct
         inst->enc       = GFX10_ENC_VOP3P;
         inst->op        = (UINT16)((w0 >> 16) & 0x7fu);
         inst->dst       = (UINT16)(GFX10_OP_VGPR0 + (w0 & 0xffu));
+        inst->abs_mask  = (UINT8)((w0 >> 8) & 0x7u); /* neg_hi[2:0] (or abs[2:0] for v_fma_mix) */
         inst->op_sel    = (UINT8)((w0 >> 11) & 0x7u);
         inst->clamp     = !!(w0 & (1u << 15));
         inst->raw[1]    = w1;
@@ -336,7 +397,7 @@ UINT32 xs_gfx10_decode(const UINT32 *code, UINT32 code_dwords, UINT32 pc, struct
         inst->glc    = !!(w0 & (1u << 13));
         inst->r128   = !!(w0 & (1u << 15));
         inst->lwe    = !!(w0 & (1u << 17));
-        inst->a16    = !!(w0 & (1u << 16)); /* GFX10 a16/tfe */
+        inst->a16    = !!(w1 & (1u << 30)); /* GFX10 MIMG a16 is bit 30 of w1 (w0[16] is tfe) */
         inst->d16    = !!(w1 & (1u << 31));
         inst->raw[1] = w1;
         inst->vaddr  = (UINT8)(w1 & 0xffu);

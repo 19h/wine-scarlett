@@ -210,9 +210,13 @@ VK_DEVICE_EXT_PFN(vkCmdEndConditionalRenderingEXT)
 /* VK_EXT_debug_marker */
 VK_DEVICE_EXT_PFN(vkDebugMarkerSetObjectNameEXT)
 
+/* VK_EXT_extended_dynamic_state */
+VK_DEVICE_EXT_PFN(vkCmdBindVertexBuffers2EXT)
+
 /* VK_EXT_mesh_shader */
 VK_DEVICE_EXT_PFN(vkCmdDrawMeshTasksEXT)
 VK_DEVICE_EXT_PFN(vkCmdDrawMeshTasksIndirectEXT)
+VK_DEVICE_EXT_PFN(vkCmdDrawMeshTasksIndirectCountEXT)
 
 /* VK_EXT_transform_feedback */
 VK_DEVICE_EXT_PFN(vkCmdBeginQueryIndexedEXT)

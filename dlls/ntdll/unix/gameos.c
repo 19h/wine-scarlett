@@ -608,6 +608,15 @@ NTSTATUS WINAPI NtDirectGraphicsCall( ULONG code, void *in_buf, ULONG in_len,
         buf[1] = gameos_query_physical_page_count( (HANDLE)(ULONG_PTR)buf[0] );
         return STATUS_SUCCESS;
     }
+    case 0x001500C0: /* D3D12X CopyPageMappingsX / CopyPageMappingsBatchX / ClearPageMappingsX */
+        if (!in_buf || (in_len % 32) != 0) return STATUS_INVALID_PARAMETER;
+        return gameos_copy_page_mappings( in_buf, in_len / 32 );
+    case 0x001500C4: /* Wine GameOS internal: enable kernel UFFD write-watch on placed GPU memory */
+    {
+        UINT64 *args = in_buf;
+        if (!args || in_len < 16) return STATUS_INVALID_PARAMETER;
+        return gameos_enable_write_watch( (void *)(ULONG_PTR)args[0], (SIZE_T)args[1] );
+    }
     default:
         FIXME( "unhandled NtDirectGraphicsCall code %#x\n", code );
         return STATUS_NOT_SUPPORTED;

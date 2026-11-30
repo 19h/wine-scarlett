@@ -414,7 +414,11 @@ static void kernel_writewatch_init(void)
     if (uffd_fd == -1) return;
 
     uffdio_api.api = UFFD_API;
-    uffdio_api.features = UFFD_FEATURE_WP_ASYNC | UFFD_FEATURE_WP_UNPOPULATED;
+    uffdio_api.features = UFFD_FEATURE_WP_ASYNC | UFFD_FEATURE_WP_UNPOPULATED
+#ifdef UFFD_FEATURE_WP_HUGETLBFS_SHMEM
+                          | UFFD_FEATURE_WP_HUGETLBFS_SHMEM
+#endif
+                          ;
     if (ioctl( uffd_fd, UFFDIO_API, &uffdio_api ) || uffdio_api.api != UFFD_API)
     {
         close( uffd_fd );
@@ -1307,7 +1311,19 @@ static struct file_view *find_view( const void *addr, size_t size )
 static inline BOOL is_write_watch_range( const void *addr, size_t size )
 {
     struct file_view *view = find_view( addr, size );
-    return view && (view->protect & VPROT_WRITEWATCH);
+    if (view) return !!(view->protect & VPROT_WRITEWATCH);
+    if (use_kernel_writewatch && size)
+    {
+        const char *cur = addr, *end = cur + size;
+        while (cur < end)
+        {
+            view = find_view( cur, page_size );
+            if (!view || !(view->protect & VPROT_WRITEWATCH)) return FALSE;
+            cur = (const char *)view->base + view->size;
+        }
+        return TRUE;
+    }
+    return FALSE;
 }
 
 
@@ -7340,6 +7356,13 @@ NTSTATUS WINAPI NtWow64IsProcessorFeaturePresent( UINT feature )
 #define GAMEOS_PHYS_PAGE_SIZE   0x10000u  /* 64 KiB physical frames on Scarlett */
 #define GAMEOS_PHYS_MAX_PAGES   262144u   /* 16 GiB sparse backing */
 #define GAMEOS_PHYS_BITMAP_LEN  (GAMEOS_PHYS_MAX_PAGES / 64u)
+#define GAMEOS_VA_MAP_CAP       (1u << 21) /* 2M entries = 128 GiB VA->PFN map */
+
+struct phys_va_entry
+{
+    UINT64 key; /* (va >> page_shift), 0 = empty */
+    UINT64 pfn; /* 4 KiB PFN unit */
+};
 
 static struct
 {
@@ -7351,7 +7374,96 @@ static struct
     UINT64    bitmap[GAMEOS_PHYS_BITMAP_LEN];
     HANDLE    section_handles[16];
     ULONG     section_count;
+    struct phys_va_entry *va_map;
+    SIZE_T    va_map_count;
 } phys_pool = { -1 };
+
+static inline SIZE_T phys_va_hash( UINT64 key )
+{
+    key ^= key >> 27;
+    key *= 0x94d049bb133111ebull;
+    key ^= key >> 31;
+    return (SIZE_T)(key & (GAMEOS_VA_MAP_CAP - 1u));
+}
+
+static void phys_va_map_set_locked( const void *va, ULONG_PTR pfn )
+{
+    UINT64 key = (UINT64)(ULONG_PTR)va >> page_shift;
+    SIZE_T mask = GAMEOS_VA_MAP_CAP - 1u;
+    SIZE_T i, probes = 0;
+
+    if (!phys_pool.va_map || !key || !pfn) return;
+    i = phys_va_hash( key );
+    while (probes < GAMEOS_VA_MAP_CAP)
+    {
+        if (phys_pool.va_map[i].key == key)
+        {
+            phys_pool.va_map[i].pfn = pfn;
+            return;
+        }
+        if (phys_pool.va_map[i].key == 0)
+        {
+            phys_pool.va_map[i].key = key;
+            phys_pool.va_map[i].pfn = pfn;
+            phys_pool.va_map_count++;
+            return;
+        }
+        i = (i + 1u) & mask;
+        probes++;
+    }
+}
+
+static void phys_va_map_del_locked( const void *va )
+{
+    UINT64 key = (UINT64)(ULONG_PTR)va >> page_shift;
+    SIZE_T mask = GAMEOS_VA_MAP_CAP - 1u;
+    SIZE_T i, hole, probes = 0;
+
+    if (!phys_pool.va_map || !key) return;
+    i = phys_va_hash( key );
+    while (phys_pool.va_map[i].key != 0 && probes < GAMEOS_VA_MAP_CAP)
+    {
+        if (phys_pool.va_map[i].key == key)
+        {
+            hole = i;
+            i = (i + 1u) & mask;
+            while (phys_pool.va_map[i].key != 0)
+            {
+                SIZE_T ideal = phys_va_hash( phys_pool.va_map[i].key );
+                if (((hole - ideal) & mask) < ((i - ideal) & mask))
+                {
+                    phys_pool.va_map[hole] = phys_pool.va_map[i];
+                    hole = i;
+                }
+                i = (i + 1u) & mask;
+            }
+            phys_pool.va_map[hole].key = 0;
+            phys_pool.va_map[hole].pfn = 0;
+            if (phys_pool.va_map_count) phys_pool.va_map_count--;
+            return;
+        }
+        i = (i + 1u) & mask;
+        probes++;
+    }
+}
+
+static ULONG_PTR phys_va_map_get_locked( const void *va )
+{
+    UINT64 key = (UINT64)(ULONG_PTR)va >> page_shift;
+    SIZE_T mask = GAMEOS_VA_MAP_CAP - 1u;
+    SIZE_T i, probes = 0;
+
+    if (!phys_pool.va_map || !key) return 0;
+    i = phys_va_hash( key );
+    while (phys_pool.va_map[i].key != 0 && probes < GAMEOS_VA_MAP_CAP)
+    {
+        if (phys_pool.va_map[i].key == key)
+            return (ULONG_PTR)phys_pool.va_map[i].pfn;
+        i = (i + 1u) & mask;
+        probes++;
+    }
+    return 0;
+}
 
 static int create_phys_backing_fd( SIZE_T total_bytes )
 {
@@ -7384,6 +7496,15 @@ static NTSTATUS ensure_phys_pool_locked(void)
     phys_pool.bitmap[0] |= 1ull; /* reserve PFN 0 */
     phys_pool.fd = create_phys_backing_fd( (SIZE_T)phys_pool.total_pages * phys_pool.frame_size );
     if (phys_pool.fd == -1) return STATUS_NO_MEMORY;
+    if (!phys_pool.va_map)
+    {
+        void *m = anon_mmap_alloc( GAMEOS_VA_MAP_CAP * sizeof(struct phys_va_entry), PROT_READ | PROT_WRITE );
+        if (m != MAP_FAILED)
+        {
+            phys_pool.va_map = m;
+            phys_pool.va_map_count = 0;
+        }
+    }
     return STATUS_SUCCESS;
 }
 
@@ -7574,7 +7695,11 @@ NTSTATUS WINAPI NtMapUserPhysicalPages( void *addr, ULONG_PTR count, ULONG_PTR *
                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0 ) == MAP_FAILED)
                 status = STATUS_NO_MEMORY;
             else
+            {
                 set_page_vprot_bits( addr, total_bytes, 0, VPROT_COMMITTED | VPROT_READ | VPROT_WRITE | VPROT_EXEC );
+                for (i = 0; i < count; i++)
+                    phys_va_map_del_locked( (char *)addr + i * frame_size );
+            }
         }
         else
         {
@@ -7582,7 +7707,7 @@ NTSTATUS WINAPI NtMapUserPhysicalPages( void *addr, ULONG_PTR count, ULONG_PTR *
             i = 0;
             while (i < count)
             {
-                ULONG_PTR pfn = pfns[i], run_len = 1;
+                ULONG_PTR pfn = pfns[i], run_len = 1, k;
                 char *va = (char *)addr + i * frame_size;
                 if (pfn == 0)
                 {
@@ -7596,6 +7721,8 @@ NTSTATUS WINAPI NtMapUserPhysicalPages( void *addr, ULONG_PTR count, ULONG_PTR *
                     }
                     set_page_vprot_bits( va, run_len * frame_size, 0,
                                          VPROT_COMMITTED | VPROT_READ | VPROT_WRITE | VPROT_EXEC );
+                    for (k = 0; k < run_len; k++)
+                        phys_va_map_del_locked( va + k * frame_size );
                     i += run_len;
                     continue;
                 }
@@ -7624,12 +7751,193 @@ NTSTATUS WINAPI NtMapUserPhysicalPages( void *addr, ULONG_PTR count, ULONG_PTR *
                     }
                     if (alloc_pages_vprot( va, run_len * frame_size ))
                         set_page_vprot( va, run_len * frame_size, VPROT_COMMITTED | VPROT_READ | VPROT_WRITE );
+                    if (view->protect & VPROT_WRITEWATCH)
+                        kernel_writewatch_register_range( view, va, run_len * frame_size );
+                    for (k = 0; k < run_len; k++)
+                        phys_va_map_set_locked( va + k * frame_size, (run_start + k) * pfn_stride );
                     i += run_len;
                 }
             }
         }
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return status;
+}
+
+struct gameos_page_copy_op
+{
+    UINT64 dst_va;
+    UINT64 src_va;      /* 0 => unmap */
+    UINT64 page_count;
+    UINT64 flags;       /* bit 0 => repeat single page at src_va */
+};
+
+NTSTATUS gameos_copy_page_mappings( const void *ops_in, ULONG op_count )
+{
+    const struct gameos_page_copy_op *ops = ops_in;
+    sigset_t sigset;
+    NTSTATUS status;
+    ULONG op_i;
+
+    if (!ops || !op_count) return STATUS_SUCCESS;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    status = ensure_phys_pool_locked();
+    if (!status && phys_pool.va_map)
+    {
+        SIZE_T frame_size = phys_pool.frame_size;
+        SIZE_T pfn_stride = frame_size / page_size;
+
+        for (op_i = 0; op_i < op_count; op_i++)
+        {
+            char *dst = (char *)(ULONG_PTR)ops[op_i].dst_va;
+            const char *src = (const char *)(ULONG_PTR)ops[op_i].src_va;
+            ULONG_PTR count = (ULONG_PTR)ops[op_i].page_count;
+            UINT64 flags = ops[op_i].flags;
+            SIZE_T total_bytes;
+            ULONG_PTR i, k;
+            struct file_view *dst_view;
+
+            if (!dst || !count) continue;
+            if ((ULONG_PTR)dst & (frame_size - 1)) continue;
+            total_bytes = count * frame_size;
+            if (!(dst_view = find_view( dst, total_bytes ))) continue;
+
+            if (!src)
+            {
+                if (mmap( dst, total_bytes, PROT_NONE,
+                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0 ) != MAP_FAILED)
+                {
+                    set_page_vprot_bits( dst, total_bytes, 0,
+                                         VPROT_COMMITTED | VPROT_READ | VPROT_WRITE | VPROT_EXEC );
+                    for (i = 0; i < count; i++)
+                        phys_va_map_del_locked( dst + i * frame_size );
+                }
+            }
+            else if (flags & 1u)
+            {
+                ULONG_PTR pfn = phys_va_map_get_locked( src );
+                ULONG_PTR run_start = pfn / pfn_stride;
+                if (pfn && (pfn % pfn_stride) == 0 && run_start > 0 && run_start < phys_pool.total_pages)
+                {
+                    for (i = 0; i < count; i++)
+                    {
+                        char *va = dst + i * frame_size;
+                        if (mmap( va, frame_size, PROT_READ | PROT_WRITE,
+                                  MAP_SHARED | MAP_FIXED, phys_pool.fd,
+                                  (off_t)run_start * frame_size ) == MAP_FAILED)
+                            break;
+                        phys_va_map_set_locked( va, pfn );
+                    }
+                    if (i && alloc_pages_vprot( dst, i * frame_size ))
+                        set_page_vprot( dst, i * frame_size, VPROT_COMMITTED | VPROT_READ | VPROT_WRITE );
+                    if (i && (dst_view->protect & VPROT_WRITEWATCH))
+                        kernel_writewatch_register_range( dst_view, dst, i * frame_size );
+                }
+            }
+            else
+            {
+                ULONG_PTR stack_pfns[1024];
+                ULONG_PTR *pfns = stack_pfns;
+                SIZE_T alloc_bytes = 0;
+
+                if (count > ARRAY_SIZE(stack_pfns))
+                {
+                    alloc_bytes = (count * sizeof(ULONG_PTR) + page_mask) & ~page_mask;
+                    pfns = anon_mmap_alloc( alloc_bytes, PROT_READ | PROT_WRITE );
+                    if (pfns == MAP_FAILED) continue;
+                }
+
+                for (i = 0; i < count; i++)
+                    pfns[i] = phys_va_map_get_locked( src + i * frame_size );
+
+                i = 0;
+                while (i < count)
+                {
+                    ULONG_PTR pfn = pfns[i], run_len = 1;
+                    char *va = dst + i * frame_size;
+                    if (!pfn || (pfn % pfn_stride) != 0)
+                    {
+                        while (i + run_len < count && (!pfns[i + run_len] || (pfns[i + run_len] % pfn_stride) != 0))
+                            run_len++;
+                        if (mmap( va, run_len * frame_size, PROT_NONE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0 ) != MAP_FAILED)
+                        {
+                            set_page_vprot_bits( va, run_len * frame_size, 0,
+                                                 VPROT_COMMITTED | VPROT_READ | VPROT_WRITE | VPROT_EXEC );
+                            for (k = 0; k < run_len; k++)
+                                phys_va_map_del_locked( va + k * frame_size );
+                        }
+                        i += run_len;
+                        continue;
+                    }
+                    {
+                        ULONG_PTR run_start = pfn / pfn_stride;
+                        if (run_start == 0 || run_start >= phys_pool.total_pages)
+                        {
+                            i++;
+                            continue;
+                        }
+                        while (i + run_len < count &&
+                               pfns[i + run_len] == (run_start + run_len) * pfn_stride &&
+                               run_start + run_len < phys_pool.total_pages)
+                            run_len++;
+                        if (mmap( va, run_len * frame_size, PROT_READ | PROT_WRITE,
+                                  MAP_SHARED | MAP_FIXED, phys_pool.fd,
+                                  (off_t)run_start * frame_size ) != MAP_FAILED)
+                        {
+                            if (alloc_pages_vprot( va, run_len * frame_size ))
+                                set_page_vprot( va, run_len * frame_size, VPROT_COMMITTED | VPROT_READ | VPROT_WRITE );
+                            if (dst_view->protect & VPROT_WRITEWATCH)
+                                kernel_writewatch_register_range( dst_view, va, run_len * frame_size );
+                            for (k = 0; k < run_len; k++)
+                                phys_va_map_set_locked( va + k * frame_size, (run_start + k) * pfn_stride );
+                        }
+                        i += run_len;
+                    }
+                }
+
+                if (alloc_bytes)
+                    munmap( pfns, alloc_bytes );
+            }
+        }
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return status;
+}
+
+NTSTATUS gameos_enable_write_watch( void *base, SIZE_T size )
+{
+    NTSTATUS status = STATUS_NOT_SUPPORTED;
+#ifdef USE_UFFD_WRITEWATCH
+    sigset_t sigset;
+    struct file_view *view;
+    char *cur, *end;
+
+    if (!base || !size) return STATUS_INVALID_PARAMETER;
+    if (!use_kernel_writewatch) return STATUS_NOT_SUPPORTED;
+
+    size = ROUND_SIZE( base, size, page_mask );
+    base = ROUND_ADDR( base, page_mask );
+    cur = base;
+    end = cur + size;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    status = STATUS_SUCCESS;
+    while (cur < end)
+    {
+        view = find_view( cur, page_size );
+        if (!view) { status = STATUS_INVALID_PARAMETER; break; }
+        if (view->protect & SEC_IMAGE) { status = STATUS_NOT_SUPPORTED; break; }
+        if (!(view->protect & VPROT_WRITEWATCH))
+        {
+            view->protect |= VPROT_WRITEWATCH;
+            kernel_writewatch_register_range( view, view->base, view->size );
+        }
+        cur = (char *)view->base + view->size;
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+#endif
     return status;
 }
 

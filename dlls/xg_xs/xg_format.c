@@ -119,7 +119,7 @@ bool xg_get_format_info(UINT32 format, struct xg_format_info *out)
 
     /* 8-bit (1 BPE) */
     case 60: case 61: case 62: case 63: case 64: case 65:/* R8_*, A8 */
-    case 66: case 111: case 112: case 113: case 190:     /* R1, AI44, IA44, P8, R4G4 */
+    case 111: case 112: case 113: case 190:              /* AI44, IA44, P8, R4G4 */
         out->bpe[0] = 1;
         return true;
 

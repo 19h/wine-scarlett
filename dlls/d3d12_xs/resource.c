@@ -201,11 +201,14 @@ static UINT64 quick_mem_checksum(const void *ptr, UINT64 size)
     return h;
 }
 
-/* Upload modified CPU-backed CreatePlacedResourceX buffers/textures to host Vulkan resources */
-void xs_device_flush_dirty_placed_resources(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl)
+/* Upload modified CPU-backed CreatePlacedResourceX buffers/textures to host Vulkan resources.
+ * When host_cl == NULL: syncs CPU-mapped buffers immediately and returns true iff any texture needs GPU copy.
+ * When host_cl != NULL: also records CopyTextureRegion for dirty textures and returns true iff GPU commands recorded. */
+bool xs_device_flush_dirty_placed_resources(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl)
 {
     UINT32 i;
-    if (!dev || !host_cl) return;
+    bool gpu_work = false;
+    if (!dev) return false;
 
     EnterCriticalSection(&dev->lock);
     for (i = 0; i < dev->va_count; ++i)
@@ -232,11 +235,16 @@ void xs_device_flush_dirty_placed_resources(struct xs_device *dev, ID3D12Graphic
         }
         else if (res->upload_res && res->mapped_upload_ptr)
         {
-            /* Detile via xg_xs if tiled, or copy rows if linear, then CopyTextureRegion into host texture */
             D3D12_RESOURCE_DESC clean;
             D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {0};
             UINT num_rows = 0;
             UINT64 row_size = 0, total_bytes = 0;
+            if (!host_cl)
+            {
+                gpu_work = true;
+                continue;
+            }
+            /* Detile via xg_xs if tiled, or copy rows if linear, then CopyTextureRegion into host texture */
             xs_sanitize_resource_desc(&res->desc, &clean, NULL, NULL);
             ID3D12Device2_GetCopyableFootprints(dev->host_dev, &clean, 0, 1, 0, &fp, &num_rows, &row_size, &total_bytes);
 
@@ -295,6 +303,7 @@ void xs_device_flush_dirty_placed_resources(struct xs_device *dev, ID3D12Graphic
                         b.Transition.StateAfter = res->current_state;
                         ID3D12GraphicsCommandList_ResourceBarrier(host_cl, 1, &b);
                     }
+                    gpu_work = true;
                 }
                 res->last_upload_checksum = csum;
                 res->cpu_dirty = false;
@@ -302,6 +311,7 @@ void xs_device_flush_dirty_placed_resources(struct xs_device *dev, ID3D12Graphic
         }
     }
     LeaveCriticalSection(&dev->lock);
+    return gpu_work;
 }
 
 /* ============================================================================

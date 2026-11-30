@@ -210,10 +210,148 @@ static void WINAPI xs_cl_ClearState(struct xs_cmd_list *cl, struct xs_pso *pso)
         ID3D12GraphicsCommandList6_ClearState(cl->host_cl, pso ? pso->host_pso : NULL);
 }
 
+static bool try_draw_rectlist(struct xs_cmd_list *cl, UINT vc, UINT ic, UINT sv, UINT si)
+{
+    const D3D12_VERTEX_BUFFER_VIEW *vb = &cl->cur_vbs[0];
+    D3D12_GPU_VIRTUAL_ADDRESS src_va = cl->cur_vb_xbox_vas[0];
+    UINT stride = vb->StrideInBytes;
+    UINT nrects, out_bytes, r, e;
+    const BYTE *src_base;
+    BYTE *tmp;
+    D3D12_VERTEX_BUFFER_VIEW exp_vb;
+    D3D12_GPU_VIRTUAL_ADDRESS exp_va;
+    MEMORY_BASIC_INFORMATION mbi;
+
+    if (cl->cur_topology != 17u || vc < 3 || (vc % 3) != 0 || stride < 12 || stride > 256 || !src_va)
+        return false;
+    if ((UINT64)(sv + vc) * stride > vb->SizeInBytes)
+        return false;
+
+    src_base = (const BYTE *)(ULONG_PTR)src_va + (SIZE_T)sv * stride;
+    if (VirtualQuery(src_base, &mbi, sizeof(mbi)) != sizeof(mbi) || mbi.State != MEM_COMMIT)
+        return false;
+
+    nrects = vc / 3;
+    out_bytes = nrects * 6u * stride;
+    tmp = HeapAlloc(GetProcessHeap(), 0, out_bytes);
+    if (!tmp) return false;
+
+    for (r = 0; r < nrects; ++r)
+    {
+        const BYTE *v0 = src_base + (SIZE_T)(r * 3 + 0) * stride;
+        const BYTE *v1 = src_base + (SIZE_T)(r * 3 + 1) * stride;
+        const BYTE *v2 = src_base + (SIZE_T)(r * 3 + 2) * stride;
+        const BYTE *vc_ptr, *va_ptr, *vb_ptr;
+        BYTE v3[256];
+        BYTE *dst = tmp + (SIZE_T)(r * 6) * stride;
+        const float *p0 = (const float *)v0;
+        const float *p1 = (const float *)v1;
+        const float *p2 = (const float *)v2;
+        float d0 = (p1[0] - p0[0]) * (p2[0] - p0[0]) + (p1[1] - p0[1]) * (p2[1] - p0[1]);
+        float d1 = (p0[0] - p1[0]) * (p2[0] - p1[0]) + (p0[1] - p1[1]) * (p2[1] - p1[1]);
+        float d2 = (p0[0] - p2[0]) * (p1[0] - p2[0]) + (p0[1] - p2[1]) * (p1[1] - p2[1]);
+        const float *pc, *pa, *pb;
+        float cross;
+        if (d0 < 0.0f) d0 = -d0;
+        if (d1 < 0.0f) d1 = -d1;
+        if (d2 < 0.0f) d2 = -d2;
+
+        /* Identify the right-angle corner vc_ptr so diagonal endpoints are va_ptr, vb_ptr
+         * and missing 4th corner is v3 = va + vb - vc! */
+        if (d1 <= d0 && d1 <= d2)      { vc_ptr = v1; va_ptr = v0; vb_ptr = v2; }
+        else if (d2 <= d0 && d2 <= d1) { vc_ptr = v2; va_ptr = v0; vb_ptr = v1; }
+        else                           { vc_ptr = v0; va_ptr = v1; vb_ptr = v2; }
+
+        pc = (const float *)vc_ptr;
+        pa = (const float *)va_ptr;
+        pb = (const float *)vb_ptr;
+        cross = (pa[0] - pc[0]) * (pb[1] - pc[1]) - (pa[1] - pc[1]) * (pb[0] - pc[0]);
+
+        memcpy(v3, vc_ptr, stride);
+        /* Extrapolate all FLOAT attributes in the PSO input layout: v3 = va + vb - vc */
+        if (cl->cur_pso && cl->cur_pso->num_input_elems && cl->cur_pso->input_elems)
+        {
+            UINT run_off = 0;
+            for (e = 0; e < cl->cur_pso->num_input_elems; ++e)
+            {
+                const D3D12_INPUT_ELEMENT_DESC *ie = &cl->cur_pso->input_elems[e];
+                UINT off, nfloats = 0, elem_bytes = 0, k;
+                if (ie->InputSlot != 0) continue;
+                off = (ie->AlignedByteOffset == D3D12_APPEND_ALIGNED_ELEMENT) ? run_off : ie->AlignedByteOffset;
+                switch (ie->Format)
+                {
+                case DXGI_FORMAT_R32G32B32A32_FLOAT: nfloats = 4; elem_bytes = 16; break;
+                case DXGI_FORMAT_R32G32B32_FLOAT:    nfloats = 3; elem_bytes = 12; break;
+                case DXGI_FORMAT_R32G32_FLOAT:       nfloats = 2; elem_bytes = 8;  break;
+                case DXGI_FORMAT_R32_FLOAT:          nfloats = 1; elem_bytes = 4;  break;
+                case DXGI_FORMAT_R8G8B8A8_UNORM:
+                case DXGI_FORMAT_B8G8R8A8_UNORM:
+                case DXGI_FORMAT_R8G8B8A8_UINT:
+                case DXGI_FORMAT_R16G16_FLOAT:
+                case DXGI_FORMAT_R16G16_UNORM:       elem_bytes = 4; break;
+                case DXGI_FORMAT_R16G16B16A16_FLOAT:
+                case DXGI_FORMAT_R16G16B16A16_UNORM: elem_bytes = 8; break;
+                default:                             elem_bytes = 4; break;
+                }
+                for (k = 0; k < nfloats && off + (k + 1) * 4 <= stride; ++k)
+                {
+                    float fc = *(const float *)(vc_ptr + off + k * 4);
+                    float fa = *(const float *)(va_ptr + off + k * 4);
+                    float fb = *(const float *)(vb_ptr + off + k * 4);
+                    *(float *)(v3 + off + k * 4) = fa + fb - fc;
+                }
+                run_off = off + elem_bytes;
+            }
+        }
+        else
+        {
+            UINT k;
+            for (k = 0; k < 3; ++k)
+                *(float *)(v3 + k * 4) = pa[k] + pb[k] - pc[k];
+        }
+
+        /* Emit 2 clockwise triangles covering the full rectangle (vc, va, vb, v3) along diagonal (va, vb) */
+        if (cross > 0.0f)
+        {
+            memcpy(dst + 0 * stride, vc_ptr, stride);
+            memcpy(dst + 1 * stride, vb_ptr, stride);
+            memcpy(dst + 2 * stride, va_ptr, stride);
+            memcpy(dst + 3 * stride, va_ptr, stride);
+            memcpy(dst + 4 * stride, vb_ptr, stride);
+            memcpy(dst + 5 * stride, v3, stride);
+        }
+        else
+        {
+            memcpy(dst + 0 * stride, vc_ptr, stride);
+            memcpy(dst + 1 * stride, va_ptr, stride);
+            memcpy(dst + 2 * stride, vb_ptr, stride);
+            memcpy(dst + 3 * stride, va_ptr, stride);
+            memcpy(dst + 4 * stride, v3, stride);
+            memcpy(dst + 5 * stride, vb_ptr, stride);
+        }
+    }
+
+    exp_va = xs_stage_cpu_bytes(cl->dev, tmp, out_bytes);
+    HeapFree(GetProcessHeap(), 0, tmp);
+    if (!exp_va) return false;
+
+    exp_vb.BufferLocation = exp_va;
+    exp_vb.SizeInBytes = out_bytes;
+    exp_vb.StrideInBytes = stride;
+    ID3D12GraphicsCommandList6_IASetVertexBuffers(cl->host_cl, 0, 1, &exp_vb);
+    ID3D12GraphicsCommandList6_DrawInstanced(cl->host_cl, nrects * 6u, ic, 0, si);
+    ID3D12GraphicsCommandList6_IASetVertexBuffers(cl->host_cl, 0, 1, vb);
+    return true;
+}
+
 static void WINAPI xs_cl_DrawInstanced(struct xs_cmd_list *cl, UINT vc, UINT ic, UINT sv, UINT si)
 {
     if (ensure_host_pso_bound(cl))
+    {
+        if (cl->cur_topology == 17u && try_draw_rectlist(cl, vc, ic, sv, si))
+            return;
         ID3D12GraphicsCommandList6_DrawInstanced(cl->host_cl, vc, ic, sv, si);
+    }
 }
 
 static void WINAPI xs_cl_DrawIndexedInstanced(struct xs_cmd_list *cl, UINT ic, UINT inst, UINT si, INT bv, UINT sinst)
@@ -271,8 +409,23 @@ static void WINAPI xs_cl_ResolveSubresource(struct xs_cmd_list *cl, struct xs_re
 static void WINAPI xs_cl_IASetPrimitiveTopology(struct xs_cmd_list *cl, D3D12_PRIMITIVE_TOPOLOGY topo)
 {
     cl->cur_topology = topo;
-    /* Xbox console topology 19 = D3D_PRIMITIVE_TOPOLOGY_RECTLIST -> emulate as TRIANGLELIST */
-    if ((UINT)topo == 19u) topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+    /* Xbox Scarlett extended primitive topologies -> standard D3D12/Vulkan equivalents */
+    switch ((UINT)topo)
+    {
+        case 6u:  /* D3D_PRIMITIVE_TOPOLOGY_TRIANGLEFAN */
+        case 17u: /* D3D_PRIMITIVE_TOPOLOGY_RECTLIST */
+        case 19u: /* D3D_PRIMITIVE_TOPOLOGY_QUADLIST */
+            topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+            break;
+        case 18u: /* D3D_PRIMITIVE_TOPOLOGY_LINELOOP */
+            topo = D3D_PRIMITIVE_TOPOLOGY_LINESTRIP;
+            break;
+        case 20u: /* D3D_PRIMITIVE_TOPOLOGY_QUADSTRIP */
+            topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+            break;
+        default:
+            break;
+    }
     if (cl->host_cl) ID3D12GraphicsCommandList6_IASetPrimitiveTopology(cl->host_cl, topo);
 }
 
@@ -414,10 +567,12 @@ static void WINAPI xs_cl_SetGraphicsRootSignature(struct xs_cmd_list *cl, struct
 
 static void WINAPI xs_cl_SetComputeRootDescriptorTable(struct xs_cmd_list *cl, UINT idx, D3D12_GPU_DESCRIPTOR_HANDLE h)
 {
+    struct xs_desc_heap *dh = NULL;
     D3D12_GPU_DESCRIPTOR_HANDLE hh;
     UINT32 desc_idx = 0;
-    if (xs_desc_resolve_gpu(cl->dev, h, NULL, &desc_idx, &hh))
+    if (xs_desc_resolve_gpu(cl->dev, h, &dh, &desc_idx, &hh))
     {
+        if (dh) xs_desc_sync_range(cl->dev, dh, desc_idx, 32);
         record_user_data_const(cl->cur_cmp_rs, cl->cmp_user_data, &cl->cmp_ud_dirty, idx, 0, 1, &desc_idx);
         if (cl->host_cl)
             ID3D12GraphicsCommandList6_SetComputeRootDescriptorTable(cl->host_cl, idx, hh);
@@ -426,10 +581,12 @@ static void WINAPI xs_cl_SetComputeRootDescriptorTable(struct xs_cmd_list *cl, U
 
 static void WINAPI xs_cl_SetGraphicsRootDescriptorTable(struct xs_cmd_list *cl, UINT idx, D3D12_GPU_DESCRIPTOR_HANDLE h)
 {
+    struct xs_desc_heap *dh = NULL;
     D3D12_GPU_DESCRIPTOR_HANDLE hh;
     UINT32 desc_idx = 0;
-    if (xs_desc_resolve_gpu(cl->dev, h, NULL, &desc_idx, &hh))
+    if (xs_desc_resolve_gpu(cl->dev, h, &dh, &desc_idx, &hh))
     {
+        if (dh) xs_desc_sync_range(cl->dev, dh, desc_idx, 16);
         record_user_data_const(cl->cur_gfx_rs, cl->gfx_user_data, &cl->gfx_ud_dirty, idx, 0, 1, &desc_idx);
         if (cl->host_cl)
             ID3D12GraphicsCommandList6_SetGraphicsRootDescriptorTable(cl->host_cl, idx, hh);
@@ -492,14 +649,14 @@ static void WINAPI xs_cl_SetGraphicsRootSRV(struct xs_cmd_list *cl, UINT idx, D3
 
 static void WINAPI xs_cl_SetComputeRootUAV(struct xs_cmd_list *cl, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va)
 {
-    D3D12_GPU_VIRTUAL_ADDRESS hva = xs_va_to_host(cl->dev, va);
+    D3D12_GPU_VIRTUAL_ADDRESS hva = xs_va_to_host_uav(cl->dev, va);
     record_user_data_u64(cl->cur_cmp_rs, cl->cmp_user_data, &cl->cmp_ud_dirty, idx, hva);
     if (cl->host_cl) ID3D12GraphicsCommandList6_SetComputeRootUnorderedAccessView(cl->host_cl, idx, hva);
 }
 
 static void WINAPI xs_cl_SetGraphicsRootUAV(struct xs_cmd_list *cl, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va)
 {
-    D3D12_GPU_VIRTUAL_ADDRESS hva = xs_va_to_host(cl->dev, va);
+    D3D12_GPU_VIRTUAL_ADDRESS hva = xs_va_to_host_uav(cl->dev, va);
     record_user_data_u64(cl->cur_gfx_rs, cl->gfx_user_data, &cl->gfx_ud_dirty, idx, hva);
     if (cl->host_cl) ID3D12GraphicsCommandList6_SetGraphicsRootUnorderedAccessView(cl->host_cl, idx, hva);
 }
@@ -510,7 +667,7 @@ static void WINAPI xs_cl_IASetIndexBuffer(struct xs_cmd_list *cl, const D3D12_IN
     if (v)
     {
         D3D12_INDEX_BUFFER_VIEW hv = *v;
-        hv.BufferLocation = xs_va_to_host(cl->dev, v->BufferLocation);
+        hv.BufferLocation = xs_va_to_host_sized(cl->dev, v->BufferLocation, v->SizeInBytes);
         ID3D12GraphicsCommandList6_IASetIndexBuffer(cl->host_cl, &hv);
     }
     else
@@ -527,7 +684,12 @@ static void WINAPI xs_cl_IASetVertexBuffers(struct xs_cmd_list *cl, UINT start, 
     for (i = 0; i < num; ++i)
     {
         hv[i] = views[i];
-        hv[i].BufferLocation = xs_va_to_host(cl->dev, views[i].BufferLocation);
+        hv[i].BufferLocation = xs_va_to_host_sized(cl->dev, views[i].BufferLocation, views[i].SizeInBytes);
+        if (start + i < 16)
+        {
+            cl->cur_vbs[start + i] = hv[i];
+            cl->cur_vb_xbox_vas[start + i] = views[i].BufferLocation;
+        }
     }
     ID3D12GraphicsCommandList6_IASetVertexBuffers(cl->host_cl, start, num, hv);
 }
@@ -761,8 +923,8 @@ static void WINAPI xs_cl_DrawIndexedX(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_
     D3D12_INDEX_BUFFER_VIEW ibv;
     UINT stride = (fmt == DXGI_FORMAT_R32_UINT) ? 4u : 2u;
     if (!cl->host_cl) return;
-    ibv.BufferLocation = xs_va_to_host(cl->dev, ib_va);
     ibv.SizeInBytes = (idx_off + idx_cnt) * stride;
+    ibv.BufferLocation = xs_va_to_host_sized(cl->dev, ib_va, ibv.SizeInBytes);
     ibv.Format = fmt;
     ID3D12GraphicsCommandList6_IASetIndexBuffer(cl->host_cl, &ibv);
     xs_cl_DrawIndexedInstanced(cl, idx_cnt, 1, idx_off, 0, 0);

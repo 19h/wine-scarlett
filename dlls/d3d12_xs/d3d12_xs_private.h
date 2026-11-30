@@ -282,6 +282,25 @@ struct xs_desc_entry
     UINT64              gpu_va;
     UINT32              size_bytes;
     DXGI_FORMAT         format;
+    UINT32              gen;
+    UINT32              mirrored_src_heap_id;
+    UINT32              mirrored_src_idx;
+    UINT32              mirrored_src_gen;
+    bool                is_buf_srv;
+    UINT64              srv_first_elem;
+    UINT32              srv_num_elems;
+    UINT32              srv_stride;
+    UINT32              srv_buf_flags;
+    UINT32              srv_comp_map;
+};
+
+#define XS_DESC_TOKEN_MAGIC 0x58534443u /* "XSDC" */
+struct xs_desc_token
+{
+    UINT32 magic;
+    UINT32 heap_id;
+    UINT32 index;
+    UINT32 gen;
 };
 
 /* VA Registry node for unified Scarlett CPU/GPU memory */
@@ -330,7 +349,14 @@ struct xs_device
     UINT32                debug_flags;
 
     /* Default synthesized direct-indexed root signature (for shaders compiled with direct heaps) */
-    ID3D12RootSignature  *direct_heap_rs;
+    ID3D12RootSignature       *direct_heap_rs;
+
+    /* Dynamic UMA raw-VA staging ring buffer (for Scarlett raw XMem VB/IB/CBV/SRV/UAV bindings) */
+    ID3D12Resource            *transient_buf;
+    BYTE                      *transient_ptr;
+    D3D12_GPU_VIRTUAL_ADDRESS  transient_gpu_va;
+    UINT64                     transient_size;
+    UINT64                     transient_head;
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);
@@ -353,6 +379,7 @@ struct xs_resource
     ID3D12Resource           *host_res;
     ID3D12Resource           *upload_res;
     void                     *cpu_ptr;
+    void                     *xmem_committed_ptr;
     void                     *mapped_upload_ptr;
     bool                      is_placed_x;
     bool                      is_tiled;
@@ -380,27 +407,41 @@ struct xs_desc_heap
     struct xs_device           *dev;
     D3D12_DESCRIPTOR_HEAP_DESC  desc;
     ID3D12DescriptorHeap       *host_heap;
+    UINT32                      heap_id;
+    UINT32                      host_num_descs;
     UINT32                      xbox_inc;
     UINT32                      host_inc;
     BYTE                       *shadow_cpu;
+    bool                        shadow_from_xmem;
     struct xs_desc_entry       *entries;
     D3D12_CPU_DESCRIPTOR_HANDLE host_cpu_start;
     D3D12_GPU_DESCRIPTOR_HANDLE host_gpu_start;
     UINT32                      border_color_table[4];
 };
 
+struct xs_root_table_range
+{
+    D3D12_DESCRIPTOR_RANGE_TYPE range_type;
+    UINT32                      offset_in_descs;
+    UINT32                      num_descs;
+};
+
+#define XS_MAX_TABLE_RANGES 16
+
 struct xs_root_param
 {
-    D3D12_ROOT_PARAMETER_TYPE type;
-    D3D12_SHADER_VISIBILITY   visibility;
-    UINT32                    shader_reg;
-    UINT32                    reg_space;
-    UINT32                    num_dwords;
-    UINT32                    user_data_offset;
-    UINT32                    host_param_index;
-    UINT32                    vk_binding;   /* binding in root_desc_set for CBV/SRV/UAV */
-    UINT32                    pc_offset;    /* byte offset in PushConstant for 32BIT_CONSTANTS */
-    UINT32                    table_idx;    /* sequential descriptor table index (0, 1, ...) */
+    D3D12_ROOT_PARAMETER_TYPE  type;
+    D3D12_SHADER_VISIBILITY    visibility;
+    UINT32                     shader_reg;
+    UINT32                     reg_space;
+    UINT32                     num_dwords;
+    UINT32                     user_data_offset;
+    UINT32                     host_param_index;
+    UINT32                     vk_binding;   /* binding in root_desc_set for CBV/SRV/UAV */
+    UINT32                     pc_offset;    /* byte offset in PushConstant for 32BIT_CONSTANTS */
+    UINT32                     table_idx;    /* sequential descriptor table index (0, 1, ...) */
+    UINT32                     num_ranges;
+    struct xs_root_table_range ranges[XS_MAX_TABLE_RANGES];
 };
 
 struct xs_root_sig
@@ -498,6 +539,8 @@ struct xs_cmd_list
     bool                         gfx_ud_dirty;
     bool                         cmp_ud_dirty;
     D3D12_PRIMITIVE_TOPOLOGY     cur_topology;
+    D3D12_VERTEX_BUFFER_VIEW     cur_vbs[16];
+    D3D12_GPU_VIRTUAL_ADDRESS    cur_vb_xbox_vas[16];
     bool                         is_recording;
     bool                         pso_bound_on_host;
 };
@@ -606,7 +649,10 @@ HRESULT xs_resource_create_placed(struct xs_device *dev, struct xs_heap *heap, U
         const D3D12_CLEAR_VALUE *clear_val, REFIID riid, void **out);
 HRESULT xs_heap_create(struct xs_device *dev, const D3D12_HEAP_DESC *desc, REFIID riid, void **out);
 struct xs_resource *xs_va_lookup(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va, UINT64 *offset_out);
+D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size);
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va);
+D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_uav(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va);
+D3D12_GPU_VIRTUAL_ADDRESS xs_stage_cpu_bytes(struct xs_device *dev, const void *src, UINT64 byte_size);
 bool xs_device_flush_dirty_placed_resources(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl);
 
 HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_DESC *desc, REFIID riid, void **out);
@@ -614,6 +660,7 @@ bool xs_desc_resolve_cpu(struct xs_device *dev, D3D12_CPU_DESCRIPTOR_HANDLE h,
         struct xs_desc_heap **heap_out, UINT32 *idx_out, D3D12_CPU_DESCRIPTOR_HANDLE *host_out);
 bool xs_desc_resolve_gpu(struct xs_device *dev, D3D12_GPU_DESCRIPTOR_HANDLE h,
         struct xs_desc_heap **heap_out, UINT32 *idx_out, D3D12_GPU_DESCRIPTOR_HANDLE *host_out);
+void xs_desc_sync_range(struct xs_device *dev, struct xs_desc_heap *dst_heap, UINT32 start_idx, UINT32 count);
 void xs_desc_create_cbv(struct xs_device *dev, const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst);
 void xs_desc_create_srv(struct xs_device *dev, struct xs_resource *res, const D3D12_SHADER_RESOURCE_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst);
 void xs_desc_create_placed_srv_x(struct xs_device *dev, struct xs_resource *res, const D3D12XBOX_SHADER_RESOURCE_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst);

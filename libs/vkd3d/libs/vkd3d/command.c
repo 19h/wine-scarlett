@@ -3500,9 +3500,9 @@ static void d3d12_command_list_update_heap_descriptors(struct d3d12_command_list
         bindings->in_use = true;
     }
 
-    if (!cbv_srv_uav_heap && (rs->flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED))
+    if (!cbv_srv_uav_heap && list->bound_cbv_srv_uav_heap)
         cbv_srv_uav_heap = list->bound_cbv_srv_uav_heap;
-    if (!sampler_heap && (rs->flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED))
+    if (!sampler_heap && list->bound_sampler_heap)
         sampler_heap = list->bound_sampler_heap;
 
     d3d12_command_list_bind_descriptor_heap(list, bind_point, cbv_srv_uav_heap);
@@ -5109,6 +5109,11 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetIndexBuffer(ID3D12Graphics
     list->index_buffer_format = view->Format;
 
     resource = vkd3d_gpu_va_allocator_dereference(&list->device->gpu_va_allocator, view->BufferLocation);
+    if (!resource)
+    {
+        WARN("Invalid index buffer GPU VA %#"PRIx64".\n", view->BufferLocation);
+        return;
+    }
     VK_CALL(vkCmdBindIndexBuffer(list->vk_command_buffer, resource->u.vk_buffer,
             view->BufferLocation - resource->gpu_address, index_type));
 }
@@ -5165,9 +5170,19 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetVertexBuffers(ID3D12Graphi
         if (views && views[i].BufferLocation)
         {
             resource = vkd3d_gpu_va_allocator_dereference(gpu_va_allocator, views[i].BufferLocation);
-            buffers[i] = resource->u.vk_buffer;
-            offsets[i] = views[i].BufferLocation - resource->gpu_address;
-            stride = views[i].StrideInBytes;
+            if (resource)
+            {
+                buffers[i] = resource->u.vk_buffer;
+                offsets[i] = views[i].BufferLocation - resource->gpu_address;
+                stride = views[i].StrideInBytes;
+            }
+            else
+            {
+                WARN("Invalid vertex buffer GPU VA %#"PRIx64".\n", views[i].BufferLocation);
+                buffers[i] = null_resources->vk_buffer;
+                offsets[i] = 0;
+                stride = 0;
+            }
         }
         else
         {

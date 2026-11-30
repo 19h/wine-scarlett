@@ -24,7 +24,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x58534301u /* "XSC\x01" */
+#define SHADER_CACHE_VERSION 0x58534305u /* "XSC\x05" */
 #define MEM_CACHE_BUCKETS    1024u
 
 struct mem_cache_entry

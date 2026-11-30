@@ -1,0 +1,639 @@
+/*
+ * Xbox Series X|S Direct3D 12 Monolithic 2.4 Runtime (d3d12_xs.dll) - Internal Header
+ *
+ * Copyright 2026 Wine GameOS contributors
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+#ifndef __WINE_D3D12_XS_PRIVATE_H
+#define __WINE_D3D12_XS_PRIVATE_H
+
+#define COBJMACROS
+#define CINTERFACE
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "windef.h"
+#include "winbase.h"
+#include "winerror.h"
+#include "wingdi.h"
+#include "winuser.h"
+#include "objbase.h"
+#include "d3d12.h"
+#include "dxgi1_4.h"
+#include "wine/debug.h"
+
+/* Scarlett Monolithic 2.4 Descriptor Increments */
+#define XS_DESC_INC_CBV_SRV_UAV 32u
+#define XS_DESC_INC_SAMPLER     16u
+#define XS_DESC_INC_RTV         112u
+#define XS_DESC_INC_DSV         128u
+
+/* Scarlett Root Signature Xbox-only high flag bits (must be stripped for PC host) */
+#define XS_ROOT_SIG_XBOX_FLAG_MASK 0xff000000u
+
+/* Scarlett Resource Xbox-only flag bits (must be stripped for PC host) */
+#define XS_RESOURCE_XBOX_FLAG_MASK 0xfff00000u
+
+/* Scarlett Virtual Memory Range */
+#define XS_GPU_VA_MIN 0x0000000080000000ull
+#define XS_GPU_VA_MAX 0x0000010000000000ull
+
+/* Scarlett Hardware Version (Anaconda = Series X) */
+#define XS_HW_VERSION_ANACONDA 5u
+#define XS_GPU_FREQ_HZ         1825000000ull
+
+/* Common Scarlett Monolithic IGraphicsUnknown prefix (0x10 bytes) */
+struct xs_unknown_hdr
+{
+    const void *m_pFunction;
+    UINT32      m_Flags;
+    LONG        m_RefCount;
+};
+C_ASSERT(sizeof(struct xs_unknown_hdr) == 0x10);
+
+/* Private data entry */
+struct xs_priv_entry
+{
+    GUID                  guid;
+    UINT                  size;
+    void                 *data;
+    bool                  is_iface;
+    struct xs_priv_entry *next;
+};
+
+struct xs_priv_store
+{
+    CRITICAL_SECTION      lock;
+    struct xs_priv_entry *head;
+};
+
+void    xs_priv_init(struct xs_priv_store *s);
+void    xs_priv_destroy(struct xs_priv_store *s);
+HRESULT xs_priv_get(struct xs_priv_store *s, REFGUID guid, UINT *size, void *data);
+HRESULT xs_priv_set(struct xs_priv_store *s, REFGUID guid, UINT size, const void *data);
+HRESULT xs_priv_set_iface(struct xs_priv_store *s, REFGUID guid, const IUnknown *iface);
+
+/* Forward declarations */
+struct xs_device;
+struct xs_resource;
+struct xs_heap;
+struct xs_desc_heap;
+struct xs_root_sig;
+struct xs_pso;
+struct xs_fence;
+struct xs_cmd_alloc;
+struct xs_cmd_list;
+struct xs_cmd_queue;
+struct xs_query_heap;
+struct xs_cmd_sig;
+struct xs_state_obj;
+
+/* Xbox-specific ABI structs */
+typedef struct D3D12XBOX_VIRTUAL_MEMORY_CONFIGURATION
+{
+    UINT32 Flags;
+    UINT32 PageTableMemory4MBPageCount;
+    UINT32 FrameBufferPreserveMemorySizeBytes;
+    UINT32 Reserved;
+    UINT64 MinimumValidGraphicsAddress;
+    UINT64 MaximumValidGraphicsAddress;
+} D3D12XBOX_VIRTUAL_MEMORY_CONFIGURATION;
+C_ASSERT(sizeof(D3D12XBOX_VIRTUAL_MEMORY_CONFIGURATION) == 0x20);
+
+typedef struct D3D12XBOX_CREATE_DEVICE_PARAMETERS
+{
+    UINT32 Version;
+    UINT32 ProcessDebugFlags;
+    UINT32 GraphicsCommandQueueRingSizeBytes;
+    UINT32 Pad0;
+    UINT64 pOffchipTessellationBuffer;
+    UINT32 GraphicsScratchMemorySizeBytes;
+    UINT32 ComputeScratchMemorySizeBytes;
+    BOOL   DisableGeometryShaderAllocations;
+    BOOL   DisableTessellationShaderAllocations;
+    BOOL   DisableDXR;
+    BOOL   DisableAutomaticDPBBBreakBatchEvents;
+    UINT64 pDXRStackBuffer;
+    UINT32 DXRStackBufferOverrideSizeBytes;
+    UINT32 CreateDeviceFlags;
+    UINT32 AutoHDRPaperWhiteLevelNits;
+    BOOL   DisableAutomaticCommandSegmentChaining;
+    UINT32 AmplificationShaderIndirectArgsBufferSize;
+    UINT32 AmplificationShaderPayloadBufferSize;
+} D3D12XBOX_CREATE_DEVICE_PARAMETERS;
+
+typedef struct D3D12XBOX_ZERO_MEMORY_RANGE
+{
+    void  *pBaseAddress;
+    SIZE_T SizeBytes;
+} D3D12XBOX_ZERO_MEMORY_RANGE;
+
+typedef struct D3D12XBOX_COMMAND_QUEUE_DESC
+{
+    D3D12_COMMAND_LIST_TYPE   Type;
+    D3D12_COMMAND_QUEUE_FLAGS Flags;
+    UINT                      EngineOrPipeIndex;
+    UINT                      QueueIndex;
+} D3D12XBOX_COMMAND_QUEUE_DESC;
+
+typedef struct D3D12XBOX_COMMAND_LIST_DESC
+{
+    D3D12_COMMAND_LIST_TYPE Type;
+    UINT                    Flags;
+    UINT                    NodeMask;
+    UINT                    ResourceBarrierBatchSize;
+} D3D12XBOX_COMMAND_LIST_DESC;
+
+typedef struct D3D12XBOX_GPU_HARDWARE_CONFIGURATION
+{
+    UINT64 GpuFrequency;
+    UINT32 HardwareVersion;
+    UINT32 Pad;
+} D3D12XBOX_GPU_HARDWARE_CONFIGURATION;
+
+typedef struct D3D12XBOX_PRESENT_PLANE_PARAMETERS
+{
+    UINT64               Token;
+    UINT                 ResourceCount;
+    UINT                 Pad0;
+    struct xs_resource **ppResources;
+    D3D12_RECT          *pSrcViewRects;
+    void                *pDestPlacementBase;
+    DXGI_COLOR_SPACE_TYPE ColorSpace;
+    UINT                 ScaleFilter;
+    UINT                 ExtendedDescCount;
+    UINT                 Pad1;
+    void                *pExtendedDescs;
+    UINT                 Flags;
+    UINT                 Pad2;
+} D3D12XBOX_PRESENT_PLANE_PARAMETERS;
+
+typedef struct D3D12XBOX_PRESENT_PARAMETERS
+{
+    FLOAT ImmediateThresholdPercent;
+    UINT  ViewCount;
+    UINT  ExtendedDescCount;
+    UINT  Pad0;
+    void *pExtendedDescs;
+    UINT  Flags;
+    UINT  Pad1;
+} D3D12XBOX_PRESENT_PARAMETERS;
+
+typedef struct D3D12XBOX_SAMPLER_DESC
+{
+    UINT                       Flags;
+    UINT                       FilterMag;
+    UINT                       FilterMin;
+    UINT                       FilterMip;
+    UINT                       FilterZ;
+    UINT                       FilterMode;
+    D3D12_TEXTURE_ADDRESS_MODE AddressU;
+    D3D12_TEXTURE_ADDRESS_MODE AddressV;
+    D3D12_TEXTURE_ADDRESS_MODE AddressW;
+    FLOAT                      MinLOD;
+    FLOAT                      MaxLOD;
+    FLOAT                      MipLODBias;
+    FLOAT                      MipLODBiasSecondary;
+    UINT                       MaxAnisotropy;
+    FLOAT                      AnisotropyBias;
+    FLOAT                      AnisotropyThreshold;
+    D3D12_COMPARISON_FUNC      ComparisonFunc;
+    FLOAT                      BorderColor[4];
+    UINT                       PerformanceMip;
+    UINT                       PerformanceZ;
+} D3D12XBOX_SAMPLER_DESC;
+
+typedef struct D3D12XBOX_SHADER_RESOURCE_VIEW_DESC
+{
+    DXGI_FORMAT         Format;
+    D3D12_SRV_DIMENSION ViewDimension;
+    UINT                Shader4ComponentMapping;
+    union
+    {
+        D3D12_BUFFER_SRV         Buffer;
+        D3D12_TEX1D_SRV          Texture1D;
+        D3D12_TEX1D_ARRAY_SRV    Texture1DArray;
+        D3D12_TEX2D_SRV          Texture2D;
+        D3D12_TEX2D_ARRAY_SRV    Texture2DArray;
+        D3D12_TEX2DMS_SRV        Texture2DMS;
+        D3D12_TEX2DMS_ARRAY_SRV  Texture2DMSArray;
+        D3D12_TEX3D_SRV          Texture3D;
+        D3D12_TEXCUBE_SRV        TextureCube;
+        D3D12_TEXCUBE_ARRAY_SRV  TextureCubeArray;
+    };
+    D3D12_GPU_VIRTUAL_ADDRESS ResourceLocation;
+    UINT                      ImageFormat;
+    UINT                      MemoryType;
+    FLOAT                     TextureWarnLevelOfDetail;
+    INT                       TexturePerfModulation;
+} D3D12XBOX_SHADER_RESOURCE_VIEW_DESC;
+
+typedef struct D3D12XBOX_UNORDERED_ACCESS_VIEW_DESC
+{
+    DXGI_FORMAT         Format;
+    D3D12_UAV_DIMENSION ViewDimension;
+    union
+    {
+        D3D12_BUFFER_UAV         Buffer;
+        D3D12_TEX1D_UAV          Texture1D;
+        D3D12_TEX1D_ARRAY_UAV    Texture1DArray;
+        D3D12_TEX2D_UAV          Texture2D;
+        D3D12_TEX2D_ARRAY_UAV    Texture2DArray;
+        D3D12_TEX3D_UAV          Texture3D;
+    };
+    D3D12_GPU_VIRTUAL_ADDRESS ResourceLocation;
+    D3D12_GPU_VIRTUAL_ADDRESS CounterResourceLocation;
+    UINT                      MemoryType;
+} D3D12XBOX_UNORDERED_ACCESS_VIEW_DESC;
+
+/* Descriptor slot shadow metadata */
+enum xs_desc_kind
+{
+    XS_DESC_EMPTY = 0,
+    XS_DESC_CBV,
+    XS_DESC_SRV,
+    XS_DESC_UAV,
+    XS_DESC_RTV,
+    XS_DESC_DSV,
+    XS_DESC_SAMPLER,
+};
+
+struct xs_desc_entry
+{
+    enum xs_desc_kind   kind;
+    struct xs_resource *res;
+    UINT64              gpu_va;
+    UINT32              size_bytes;
+    DXGI_FORMAT         format;
+};
+
+/* VA Registry node for unified Scarlett CPU/GPU memory */
+struct xs_va_node
+{
+    UINT64              base;
+    UINT64              size;
+    struct xs_resource *res;
+};
+
+/* ============================================================================
+ * Monolithic 2.4 Core Object Structs (Exact ABI Header Offsets)
+ * ============================================================================ */
+
+struct xs_device
+{
+    struct xs_unknown_hdr hdr;                        /* +0x00 */
+    UINT64                m_NullConstantBufferAddress;/* +0x10 */
+    UINT8                 m_OutOfLineFlags;           /* +0x18 (MUST BE 1!) */
+    UINT8                 m_PadHeader[0x3f];          /* +0x19..+0x57 */
+
+    struct xs_priv_store  priv;
+    ID3D12Device2        *host_dev;
+    ID3D12Device         *host_dev0;
+    CRITICAL_SECTION      lock;
+
+    /* Placed / committed resource VA registry */
+    struct xs_va_node    *va_nodes;
+    UINT32                va_count;
+    UINT32                va_cap;
+
+    /* Active descriptor heaps registry (for handle -> heap/index lookup) */
+    struct xs_desc_heap **desc_heaps;
+    UINT32                desc_heap_count;
+    UINT32                desc_heap_cap;
+
+    /* Null CBV buffer for m_NullConstantBufferAddress */
+    ID3D12Resource       *null_cbv_res;
+
+    /* Frame pacing state (SetFrameIntervalX / WaitFrameEventX) */
+    UINT32                frame_interval_us;
+    UINT32                frame_period;
+    UINT64                frame_token_counter;
+    LARGE_INTEGER         qpc_freq;
+    LARGE_INTEGER         last_origin_qpc;
+    UINT32                debug_flags;
+
+    /* Default synthesized direct-indexed root signature (for shaders compiled with direct heaps) */
+    ID3D12RootSignature  *direct_heap_rs;
+};
+C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
+C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);
+
+struct xs_resource
+{
+    struct xs_unknown_hdr     hdr;
+    struct xs_priv_store      priv;
+    struct xs_device         *dev;
+    D3D12_RESOURCE_DESC       desc;
+    D3D12_RESOURCE_DESC1      desc1;
+    D3D12_HEAP_PROPERTIES     heap_props;
+    D3D12_HEAP_FLAGS          heap_flags;
+    D3D12_RESOURCE_STATES     current_state;
+    D3D12_GPU_VIRTUAL_ADDRESS xbox_va;
+    D3D12_GPU_VIRTUAL_ADDRESS host_va;
+    UINT64                    size_bytes;
+    UINT32                    xg_layout;
+    UINT32                    validation_flags;
+    ID3D12Resource           *host_res;
+    ID3D12Resource           *upload_res;
+    void                     *cpu_ptr;
+    void                     *mapped_upload_ptr;
+    bool                      is_placed_x;
+    bool                      is_tiled;
+    bool                      owns_cpu_mem;
+    bool                      cpu_dirty;
+    UINT64                    last_upload_checksum;
+};
+
+struct xs_heap
+{
+    struct xs_unknown_hdr     hdr;
+    struct xs_priv_store      priv;
+    struct xs_device         *dev;
+    D3D12_HEAP_DESC           desc;
+    ID3D12Heap               *host_heap;
+    D3D12_GPU_VIRTUAL_ADDRESS gpu_va;
+    void                     *cpu_base;
+    bool                      owns_cpu_mem;
+};
+
+struct xs_desc_heap
+{
+    struct xs_unknown_hdr       hdr;
+    struct xs_priv_store        priv;
+    struct xs_device           *dev;
+    D3D12_DESCRIPTOR_HEAP_DESC  desc;
+    ID3D12DescriptorHeap       *host_heap;
+    UINT32                      xbox_inc;
+    UINT32                      host_inc;
+    BYTE                       *shadow_cpu;
+    struct xs_desc_entry       *entries;
+    D3D12_CPU_DESCRIPTOR_HANDLE host_cpu_start;
+    D3D12_GPU_DESCRIPTOR_HANDLE host_gpu_start;
+    UINT32                      border_color_table[4];
+};
+
+struct xs_root_param
+{
+    D3D12_ROOT_PARAMETER_TYPE type;
+    D3D12_SHADER_VISIBILITY   visibility;
+    UINT32                    shader_reg;
+    UINT32                    reg_space;
+    UINT32                    num_dwords;
+    UINT32                    user_data_offset;
+    UINT32                    host_param_index;
+};
+
+struct xs_root_sig
+{
+    struct xs_unknown_hdr       hdr;
+    struct xs_priv_store        priv;
+    struct xs_device           *dev;
+    ID3D12RootSignature        *host_rs;
+    D3D12_ROOT_SIGNATURE_FLAGS  orig_flags;
+    UINT32                      num_params;
+    struct xs_root_param       *params;
+    UINT32                      total_user_data_dwords;
+    bool                        is_direct_indexed;
+    void                       *orig_blob;
+    SIZE_T                      orig_blob_size;
+};
+
+struct xs_shader_blob
+{
+    void  *data;
+    SIZE_T size;
+};
+
+struct xs_pso
+{
+    struct xs_unknown_hdr            hdr;            /* +0x00 */
+    UINT32                           m_Packet[8];    /* +0x10..+0x2F (read unconditionally by SetPipelineState!) */
+    struct xs_priv_store             priv;
+    struct xs_device                *dev;
+    bool                             is_compute;
+    bool                             is_mesh;
+    bool                             compile_attempted;
+    bool                             compile_failed;
+    struct xs_root_sig              *rs;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC gfx_desc;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC  cmp_desc;
+    D3D12_INPUT_ELEMENT_DESC        *input_elems;
+    char                           **semantic_names;
+    UINT                             num_input_elems;
+    struct xs_shader_blob            vs, ps, hs, ds, gs, cs, ms, as;
+    ID3D12PipelineState             *host_pso;
+};
+C_ASSERT(offsetof(struct xs_pso, m_Packet) == 0x10);
+
+struct xs_fence
+{
+    struct xs_unknown_hdr hdr;
+    struct xs_priv_store  priv;
+    struct xs_device     *dev;
+    ID3D12Fence          *host_fence;
+    D3D12_FENCE_FLAGS     flags;
+    volatile UINT64       shadow_val;
+    UINT64               *gpu_va_mem;
+};
+
+struct xs_cmd_alloc
+{
+    struct xs_unknown_hdr   hdr;
+    struct xs_priv_store    priv;
+    struct xs_device       *dev;
+    D3D12_COMMAND_LIST_TYPE type;
+    ID3D12CommandAllocator *host_alloc;
+    BYTE                   *scratch_pool;
+    UINT32                  scratch_used;
+    UINT32                  scratch_cap;
+};
+
+struct xs_cmd_list
+{
+    struct xs_unknown_hdr   hdr;                  /* +0x00 */
+    D3D12_COMMAND_LIST_TYPE m_Type;               /* +0x10 */
+    UINT32                  m_Pad14;              /* +0x14 */
+    BYTE                    m_InlineBlock[0x550]; /* +0x18..+0x567 (m_Putter NULL + m_GraphicsPSOShadow) */
+
+    struct xs_priv_store         priv;
+    struct xs_device            *dev;
+    ID3D12GraphicsCommandList6  *host_cl;
+    struct xs_cmd_alloc         *alloc;
+    struct xs_pso               *cur_pso;
+    struct xs_root_sig          *cur_gfx_rs;
+    struct xs_root_sig          *cur_cmp_rs;
+    struct xs_desc_heap         *bound_srv_heap;
+    struct xs_desc_heap         *bound_smp_heap;
+    UINT32                       gfx_user_data[64];
+    UINT32                       cmp_user_data[64];
+    bool                         gfx_ud_dirty;
+    bool                         cmp_ud_dirty;
+    D3D12_PRIMITIVE_TOPOLOGY     cur_topology;
+    bool                         is_recording;
+    bool                         pso_bound_on_host;
+};
+C_ASSERT(offsetof(struct xs_cmd_list, m_Type) == 0x10);
+C_ASSERT(offsetof(struct xs_cmd_list, m_InlineBlock) == 0x18);
+C_ASSERT(offsetof(struct xs_cmd_list, priv) >= 0x568);
+
+struct xs_cmd_queue
+{
+    struct xs_unknown_hdr    hdr;          /* +0x00 */
+    D3D12_COMMAND_LIST_TYPE  m_Type;       /* +0x10 */
+    UINT32                   m_Pad14;      /* +0x14 */
+    struct xs_priv_store     priv;
+    struct xs_device        *dev;
+    ID3D12CommandQueue      *host_queue;
+    D3D12_COMMAND_QUEUE_DESC desc;
+
+    /* PresentX swapchain state */
+    CRITICAL_SECTION         sc_lock;
+    HWND                     sc_hwnd;
+    IDXGISwapChain3         *swapchain;
+    UINT32                   sc_width;
+    UINT32                   sc_height;
+    DXGI_FORMAT              sc_format;
+    ID3D12Resource          *sc_buffers[3];
+    ID3D12CommandAllocator  *present_alloc;
+    ID3D12GraphicsCommandList *present_cl;
+    ID3D12Fence             *present_fence;
+    UINT64                   present_fence_val;
+    HANDLE                   present_event;
+    UINT64                   present_count;
+};
+C_ASSERT(offsetof(struct xs_cmd_queue, m_Type) == 0x10);
+
+struct xs_query_heap
+{
+    struct xs_unknown_hdr hdr;
+    struct xs_priv_store  priv;
+    struct xs_device     *dev;
+    D3D12_QUERY_HEAP_DESC desc;
+    ID3D12QueryHeap      *host_qh;
+};
+
+struct xs_cmd_sig
+{
+    struct xs_unknown_hdr         hdr;
+    struct xs_priv_store          priv;
+    struct xs_device             *dev;
+    D3D12_COMMAND_SIGNATURE_DESC  desc;
+    ID3D12CommandSignature       *host_sig;
+};
+
+struct xs_state_obj
+{
+    struct xs_unknown_hdr hdr;
+    struct xs_priv_store  priv;
+    struct xs_device     *dev;
+    UINT64                stack_size;
+    BYTE                  dummy_id[32];
+};
+
+struct xs_blob
+{
+    struct xs_unknown_hdr hdr;
+    void                 *data;
+    SIZE_T                size;
+};
+
+/* External Scarlett GUIDs */
+extern const GUID XS_IID_IGraphicsUnknown;
+extern const GUID XS_IID_ID3D12Device10;
+extern const GUID XS_IID_ID3D12Device11;
+extern const GUID XS_IID_ID3D12Resource1;
+extern const GUID XS_IID_ID3D12Resource2;
+extern const GUID XS_IID_ID3D12Heap1;
+extern const GUID XS_IID_ID3D12Fence1;
+extern const GUID XS_IID_ID3D12GraphicsCommandList7;
+extern const GUID XS_IID_ID3D12GraphicsCommandList8;
+extern const GUID XS_IID_ID3D12XboxDmaCommandList;
+extern const GUID XS_IID_ID3D12StateObject;
+extern const GUID XS_IID_ID3D12StateObjectProperties;
+
+/* Internal helpers across modules */
+DXGI_FORMAT xs_sanitize_format(DXGI_FORMAT fmt);
+void xs_sanitize_resource_desc(const D3D12_RESOURCE_DESC *src, D3D12_RESOURCE_DESC *dst, UINT32 *xg_layout_out, bool *is_tiled_out);
+
+HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFIID riid, void **out);
+void    xs_device_addref(struct xs_device *dev);
+void    xs_device_release(struct xs_device *dev);
+
+HRESULT xs_resource_create_committed(struct xs_device *dev, const D3D12_HEAP_PROPERTIES *heap_props,
+        D3D12_HEAP_FLAGS heap_flags, const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES init_state,
+        const D3D12_CLEAR_VALUE *clear_val, REFIID riid, void **out);
+HRESULT xs_resource_create_placed_x(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va,
+        const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES init_state,
+        const D3D12_CLEAR_VALUE *clear_val, REFIID riid, void **out);
+HRESULT xs_resource_create_placed(struct xs_device *dev, struct xs_heap *heap, UINT64 offset,
+        const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES init_state,
+        const D3D12_CLEAR_VALUE *clear_val, REFIID riid, void **out);
+HRESULT xs_heap_create(struct xs_device *dev, const D3D12_HEAP_DESC *desc, REFIID riid, void **out);
+struct xs_resource *xs_va_lookup(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va, UINT64 *offset_out);
+D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va);
+void xs_device_flush_dirty_placed_resources(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl);
+
+HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_DESC *desc, REFIID riid, void **out);
+bool xs_desc_resolve_cpu(struct xs_device *dev, D3D12_CPU_DESCRIPTOR_HANDLE h,
+        struct xs_desc_heap **heap_out, UINT32 *idx_out, D3D12_CPU_DESCRIPTOR_HANDLE *host_out);
+bool xs_desc_resolve_gpu(struct xs_device *dev, D3D12_GPU_DESCRIPTOR_HANDLE h,
+        struct xs_desc_heap **heap_out, UINT32 *idx_out, D3D12_GPU_DESCRIPTOR_HANDLE *host_out);
+void xs_desc_create_cbv(struct xs_device *dev, const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst);
+void xs_desc_create_srv(struct xs_device *dev, struct xs_resource *res, const D3D12_SHADER_RESOURCE_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst);
+void xs_desc_create_placed_srv_x(struct xs_device *dev, struct xs_resource *res, const D3D12XBOX_SHADER_RESOURCE_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst);
+void xs_desc_create_uav(struct xs_device *dev, struct xs_resource *res, struct xs_resource *counter, const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst);
+void xs_desc_create_placed_uav_x(struct xs_device *dev, struct xs_resource *res, const D3D12XBOX_UNORDERED_ACCESS_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst);
+void xs_desc_create_rtv(struct xs_device *dev, struct xs_resource *res, const D3D12_RENDER_TARGET_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst);
+void xs_desc_create_dsv(struct xs_device *dev, struct xs_resource *res, const D3D12_DEPTH_STENCIL_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst);
+void xs_desc_create_sampler(struct xs_device *dev, const D3D12_SAMPLER_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst);
+void xs_desc_create_sampler_x(struct xs_device *dev, const D3D12XBOX_SAMPLER_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst);
+void xs_desc_copy(struct xs_device *dev, UINT num_dst, const D3D12_CPU_DESCRIPTOR_HANDLE *dst_starts, const UINT *dst_sizes,
+        UINT num_src, const D3D12_CPU_DESCRIPTOR_HANDLE *src_starts, const UINT *src_sizes, D3D12_DESCRIPTOR_HEAP_TYPE type);
+void xs_desc_copy_simple(struct xs_device *dev, UINT count, D3D12_CPU_DESCRIPTOR_HANDLE dst, D3D12_CPU_DESCRIPTOR_HANDLE src, D3D12_DESCRIPTOR_HEAP_TYPE type);
+
+HRESULT xs_cmd_queue_create(struct xs_device *dev, const D3D12_COMMAND_QUEUE_DESC *desc, REFIID riid, void **out);
+HRESULT xs_cmd_alloc_create(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE type, REFIID riid, void **out);
+HRESULT xs_cmd_list_create(struct xs_device *dev, UINT node_mask, D3D12_COMMAND_LIST_TYPE type,
+        struct xs_cmd_alloc *alloc, struct xs_pso *init_pso, REFIID riid, void **out);
+HRESULT xs_fence_create(struct xs_device *dev, UINT64 init_val, D3D12_FENCE_FLAGS flags, REFIID riid, void **out);
+HRESULT xs_root_sig_create(struct xs_device *dev, UINT node_mask, const void *blob, SIZE_T size, REFIID riid, void **out);
+HRESULT xs_pso_create_graphics(struct xs_device *dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, REFIID riid, void **out);
+HRESULT xs_pso_create_compute(struct xs_device *dev, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc, REFIID riid, void **out);
+HRESULT xs_pso_create_stream(struct xs_device *dev, const D3D12_PIPELINE_STATE_STREAM_DESC *desc, REFIID riid, void **out);
+ID3D12PipelineState *xs_pso_materialize(struct xs_pso *pso);
+HRESULT xs_query_heap_create(struct xs_device *dev, const D3D12_QUERY_HEAP_DESC *desc, REFIID riid, void **out);
+HRESULT xs_cmd_sig_create(struct xs_device *dev, const D3D12_COMMAND_SIGNATURE_DESC *desc, struct xs_root_sig *rs, REFIID riid, void **out);
+HRESULT xs_state_obj_create(struct xs_device *dev, REFIID riid, void **out);
+HRESULT xs_blob_create(SIZE_T size, const void *init_data, void **out);
+
+/* Dynamic host d3d12.dll entrypoints (avoid symbol collision with d3d12_xs exports) */
+HRESULT xs_host_D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL level, REFIID riid, void **out);
+HRESULT xs_host_D3D12SerializeRootSignature(const D3D12_ROOT_SIGNATURE_DESC *desc,
+        D3D_ROOT_SIGNATURE_VERSION ver, ID3DBlob **blob, ID3DBlob **err);
+HRESULT xs_host_D3D12SerializeVersionedRootSignature(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *desc,
+        ID3DBlob **blob, ID3DBlob **err);
+HRESULT xs_host_D3D12CreateRootSignatureDeserializer(const void *src, SIZE_T size, REFIID riid, void **out);
+HRESULT xs_host_D3D12CreateVersionedRootSignatureDeserializer(const void *src, SIZE_T size, REFIID riid, void **out);
+HRESULT xs_host_D3D12GetDebugInterface(REFIID riid, void **out);
+
+/* xg_xs imports used for detiling placed textures */
+HRESULT CDECL XGCreateTextureComputer(const void *desc, void **out);
+
+#endif /* __WINE_D3D12_XS_PRIVATE_H */

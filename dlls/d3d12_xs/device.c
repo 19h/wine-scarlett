@@ -1816,7 +1816,7 @@ static HRESULT WINAPI xs_dev_CreateCommandQueue1(struct xs_device *dev, const D3
 static HRESULT WINAPI xs_dev_CreateShaderCacheSession(struct xs_device *dev, const void *d, REFIID riid, void **out) { if (out) *out = NULL; return E_NOTIMPL; }
 static HRESULT WINAPI xs_dev_ShaderCacheControl(struct xs_device *dev, UINT k, UINT c) { return S_OK; }
 
-static D3D12_RESOURCE_STATES barrier_layout_to_state(D3D12_BARRIER_LAYOUT lay)
+D3D12_RESOURCE_STATES xs_barrier_layout_to_state(D3D12_BARRIER_LAYOUT lay)
 {
     switch (lay)
     {
@@ -1838,7 +1838,7 @@ static HRESULT WINAPI xs_dev_CreateCommittedResource3(struct xs_device *dev, con
     D3D12_RESOURCE_DESC d0;
     if (!desc) return E_INVALIDARG;
     memcpy(&d0, desc, sizeof(d0));
-    return xs_resource_create_committed(dev, hp, hf, &d0, barrier_layout_to_state(lay), cv, riid, out);
+    return xs_resource_create_committed(dev, hp, hf, &d0, xs_barrier_layout_to_state(lay), cv, riid, out);
 }
 static HRESULT WINAPI xs_dev_CreatePlacedResource2(struct xs_device *dev, struct xs_heap *heap, UINT64 off,
         const D3D12_RESOURCE_DESC1 *desc, D3D12_BARRIER_LAYOUT lay, const D3D12_CLEAR_VALUE *cv,
@@ -1847,12 +1847,12 @@ static HRESULT WINAPI xs_dev_CreatePlacedResource2(struct xs_device *dev, struct
     D3D12_RESOURCE_DESC d0;
     if (!desc) return E_INVALIDARG;
     memcpy(&d0, desc, sizeof(d0));
-    return xs_resource_create_placed(dev, heap, off, &d0, barrier_layout_to_state(lay), cv, riid, out);
+    return xs_resource_create_placed(dev, heap, off, &d0, xs_barrier_layout_to_state(lay), cv, riid, out);
 }
 static HRESULT WINAPI xs_dev_CreateReservedResource2(struct xs_device *dev, const D3D12_RESOURCE_DESC *desc,
         D3D12_BARRIER_LAYOUT lay, const D3D12_CLEAR_VALUE *cv, void *ps, UINT32 nc, DXGI_FORMAT *cf, REFIID riid, void **out)
 {
-    return xs_dev_CreateReservedResource(dev, desc, barrier_layout_to_state(lay), cv, riid, out);
+    return xs_dev_CreateReservedResource(dev, desc, xs_barrier_layout_to_state(lay), cv, riid, out);
 }
 static void WINAPI xs_dev_CreateSampler2(struct xs_device *dev, const D3D12_SAMPLER_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst)
 {
@@ -1866,7 +1866,7 @@ static HRESULT WINAPI xs_dev_CreatePlacedResourceX1(struct xs_device *dev, D3D12
     D3D12_RESOURCE_DESC d0;
     if (!desc) return E_INVALIDARG;
     memcpy(&d0, desc, sizeof(d0));
-    return xs_resource_create_placed_x(dev, va, &d0, barrier_layout_to_state(lay), cv, riid, out);
+    return xs_resource_create_placed_x(dev, va, &d0, xs_barrier_layout_to_state(lay), cv, riid, out);
 }
 static HRESULT WINAPI xs_dev_CreateComponentPlacedResourceX2(struct xs_device *dev, const UINT64 *addrs,
         const D3D12_RESOURCE_DESC1 *desc, D3D12_BARRIER_LAYOUT lay, const D3D12_CLEAR_VALUE *cv, REFIID riid, void **out)
@@ -1874,7 +1874,7 @@ static HRESULT WINAPI xs_dev_CreateComponentPlacedResourceX2(struct xs_device *d
     D3D12_RESOURCE_DESC d0;
     if (!desc) return E_INVALIDARG;
     memcpy(&d0, desc, sizeof(d0));
-    return xs_resource_create_placed_x(dev, addrs ? addrs[0] : 0, &d0, barrier_layout_to_state(lay), cv, riid, out);
+    return xs_resource_create_placed_x(dev, addrs ? addrs[0] : 0, &d0, xs_barrier_layout_to_state(lay), cv, riid, out);
 }
 static BOOL WINAPI xs_dev_IsLiveDebugServerActiveX(struct xs_device *dev) { return FALSE; }
 static HRESULT WINAPI xs_dev_RehydrateRaytracingASX(struct xs_device *dev, const void *d) { return S_OK; }

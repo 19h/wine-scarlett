@@ -2657,13 +2657,14 @@ static HRESULT vkd3d_create_compute_pipeline(struct d3d12_device *device,
     pipeline_info.basePipelineIndex = -1;
 
     vr = VK_CALL(vkCreateComputePipelines(device->vk_device,
-            VK_NULL_HANDLE, 1, &pipeline_info, NULL, vk_pipeline));
+            device->vk_pipeline_cache, 1, &pipeline_info, NULL, vk_pipeline));
     VK_CALL(vkDestroyShaderModule(device->vk_device, pipeline_info.stage.module, NULL));
     if (vr < 0)
     {
         WARN("Failed to create Vulkan compute pipeline, hr %s.\n", debugstr_hresult(hr));
         return hresult_from_vk_result(vr);
     }
+    d3d12_device_mark_pipeline_cache_dirty(device);
 
     return S_OK;
 }
@@ -3983,6 +3984,42 @@ static HRESULT d3d12_pipeline_state_init_graphics(struct d3d12_pipeline_state *s
     state->vk_bind_point = VK_PIPELINE_BIND_POINT_GRAPHICS;
     d3d12_device_add_ref(state->device = device);
 
+    /* Pre-warm VkPipeline only on background precompile threads (below-normal priority)
+     * so on-demand PSO creation on render threads never compiles unused speculative variants. */
+    if (GetThreadPriority(GetCurrentThread()) < THREAD_PRIORITY_NORMAL
+            && (graphics->attribute_count == 0
+                || (device->vk_info.EXT_extended_dynamic_state && device->vk_procs.vkCmdBindVertexBuffers2EXT)))
+    {
+        D3D12_PRIMITIVE_TOPOLOGY pre_topo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+        VkFormat pre_dsv = VK_FORMAT_UNDEFINED;
+        if (graphics->is_mesh_pipeline)
+            pre_topo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+        else if (desc->primitive_topology_type == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE)
+            pre_topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+        else if (desc->primitive_topology_type == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE)
+            pre_topo = D3D_PRIMITIVE_TOPOLOGY_LINELIST;
+        else if (desc->primitive_topology_type == D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT)
+            pre_topo = D3D_PRIMITIVE_TOPOLOGY_POINTLIST;
+
+        if (graphics->is_mesh_pipeline || pre_topo != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
+        {
+            static const uint32_t zero_strides[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT] = { 0 };
+            VkRenderPass dummy_rp = VK_NULL_HANDLE;
+            if (!graphics->render_pass)
+            {
+                VkFormat dsv_pre = (graphics->ds_desc.depthTestEnable || graphics->ds_desc.stencilTestEnable)
+                        ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_UNDEFINED;
+                d3d12_pipeline_state_get_or_create_pipeline(state, pre_topo, zero_strides,
+                        dsv_pre, &dummy_rp);
+            }
+            else
+            {
+                d3d12_pipeline_state_get_or_create_pipeline(state, pre_topo, zero_strides,
+                        pre_dsv, &dummy_rp);
+            }
+        }
+    }
+
     return S_OK;
 
 fail:
@@ -4236,20 +4273,25 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
         VK_DYNAMIC_STATE_BLEND_CONSTANTS,
         VK_DYNAMIC_STATE_STENCIL_REFERENCE,
         VK_DYNAMIC_STATE_DEPTH_BOUNDS,
+        VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE_EXT,
     };
-    static const VkPipelineDynamicStateCreateInfo dynamic_desc =
-    {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-        .pNext = NULL,
-        .flags = 0,
-        .dynamicStateCount = ARRAY_SIZE(dynamic_states),
-        .pDynamicStates = dynamic_states,
-    };
+    VkPipelineDynamicStateCreateInfo dynamic_desc;
+    bool use_dynamic_stride;
 
     VKD3D_ASSERT(d3d12_pipeline_state_is_graphics(state));
 
+    use_dynamic_stride = device->vk_info.EXT_extended_dynamic_state
+            && device->vk_procs.vkCmdBindVertexBuffers2EXT
+            && !graphics->is_mesh_pipeline && graphics->attribute_count > 0;
+
+    dynamic_desc.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dynamic_desc.pNext = NULL;
+    dynamic_desc.flags = 0;
+    dynamic_desc.dynamicStateCount = use_dynamic_stride ? ARRAY_SIZE(dynamic_states) : (ARRAY_SIZE(dynamic_states) - 1);
+    dynamic_desc.pDynamicStates = dynamic_states;
+
     memset(&pipeline_key, 0, sizeof(pipeline_key));
-    pipeline_key.topology = topology;
+    pipeline_key.topology = graphics->is_mesh_pipeline ? D3D_PRIMITIVE_TOPOLOGY_UNDEFINED : topology;
 
     for (i = 0, mask = 0; i < graphics->attribute_count; ++i)
     {
@@ -4269,15 +4311,15 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
         mask |= 1u << binding;
         b = &bindings[binding_count];
         b->binding = binding;
-        b->stride = strides[binding];
+        b->stride = use_dynamic_stride ? 0 : strides[binding];
         b->inputRate = graphics->input_rates[binding];
 
-        pipeline_key.strides[binding_count] = strides[binding];
+        pipeline_key.strides[binding_count] = use_dynamic_stride ? 0 : strides[binding];
 
         ++binding_count;
     }
 
-    pipeline_key.dsv_format = dsv_format;
+    pipeline_key.dsv_format = graphics->render_pass ? VK_FORMAT_UNDEFINED : dsv_format;
 
     if ((vk_pipeline = d3d12_pipeline_state_find_compiled_pipeline(state, &pipeline_key, vk_render_pass)))
         return vk_pipeline;
@@ -4363,12 +4405,26 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
 
     *vk_render_pass = pipeline_desc.renderPass;
 
-    if ((vr = VK_CALL(vkCreateGraphicsPipelines(device->vk_device, device->vk_pipeline_cache,
-            1, &pipeline_desc, NULL, &vk_pipeline))) < 0)
+    {
+        ULONGLONG t0 = (GetThreadPriority(GetCurrentThread()) >= THREAD_PRIORITY_NORMAL) ? GetTickCount64() : 0;
+        vr = VK_CALL(vkCreateGraphicsPipelines(device->vk_device, device->vk_pipeline_cache,
+                1, &pipeline_desc, NULL, &vk_pipeline));
+        if (t0)
+        {
+            ULONGLONG dt = GetTickCount64() - t0;
+            if (dt >= 200)
+                FIXME("VK_GFX_MISS dt=%I64ums mesh=%u topo=%u dsv=%u has_rp=%u stages=%u\n",
+                        dt, (unsigned)graphics->is_mesh_pipeline, (unsigned)topology,
+                        (unsigned)dsv_format, (unsigned)(graphics->render_pass != VK_NULL_HANDLE),
+                        (unsigned)graphics->stage_count);
+        }
+    }
+    if (vr < 0)
     {
         WARN("Failed to create Vulkan graphics pipeline, vr %d.\n", vr);
         return VK_NULL_HANDLE;
     }
+    d3d12_device_mark_pipeline_cache_dirty(device);
 
     if (d3d12_pipeline_state_put_pipeline_to_cache(state, &pipeline_key, vk_pipeline, pipeline_desc.renderPass))
         return vk_pipeline;

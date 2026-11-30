@@ -3,4 +3,5 @@ IMPORTS   = kernel32 $(ZLIB_PE_LIBS)
 EXTRAINCL = $(ZLIB_PE_CFLAGS)
 
 SOURCES = \
+	bcpack.c \
 	xcrdapi.c

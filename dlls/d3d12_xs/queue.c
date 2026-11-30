@@ -91,7 +91,12 @@ static void wait_queue_fence(ID3D12Fence *fence, UINT64 val, HANDLE ev)
     if (!fence || !val) return;
     if (ID3D12Fence_GetCompletedValue(fence) >= val) return;
     if (ev && SUCCEEDED(ID3D12Fence_SetEventOnCompletion(fence, val, ev)))
-        WaitForSingleObject(ev, 5000);
+    {
+        DWORD wr = WaitForSingleObject(ev, 5000);
+        if (wr != WAIT_OBJECT_0)
+            WARN("wait_queue_fence timeout wr=%lu cur=%I64u want=%I64u\n",
+                    (unsigned long)wr, ID3D12Fence_GetCompletedValue(fence), val);
+    }
 }
 
 static void destroy_swapchain_locked(struct xs_cmd_queue *q)
@@ -216,41 +221,39 @@ static bool ensure_present_resources_locked(struct xs_cmd_queue *q, HWND hwnd,
     return true;
 }
 
-/* Flush dirty XMem placed resources prior to submitting command lists */
-static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q)
+/* Flush dirty XMem placed resources prior to submitting command lists.
+ * Uses per-queue 32-slot upload allocators + wrap-around 128 MiB ring buffer so
+ * DIRECT/COMPUTE/COPY queues NEVER wait on another queue's fence (zero cross-queue deadlocks!). */
+static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool *locked_out, UINT32 *slot_out)
 {
     D3D12_COMMAND_LIST_TYPE cl_type;
-    bool need_gpu_upload;
+    struct xs_dirty_tex_item dirty_texs[256];
+    UINT32 n_dirty, slot;
+    bool recorded = false;
+    bool has_uav_bufs = (q->dev->placed_uav_buf_count > 0);
 
-    /* First sync all CPU-mapped placed buffers immediately and see if any textures need GPU copies */
-    need_gpu_upload = xs_device_flush_dirty_placed_resources(q->dev, NULL);
-    if (!need_gpu_upload)
-        return NULL;
+    if (locked_out) *locked_out = false;
+    if (slot_out) *slot_out = 0;
 
     cl_type = ((UINT)q->m_Type >= 4) ? D3D12_COMMAND_LIST_TYPE_COPY : q->m_Type;
-    if (cl_type == D3D12_COMMAND_LIST_TYPE_BUNDLE)
+
+    /* Single-pass sync of CPU-mapped buffers + collect dirty textures (DIRECT queues only can transition SRVs) */
+    n_dirty = xs_device_collect_dirty_placed_resources(q->dev,
+            (cl_type == D3D12_COMMAND_LIST_TYPE_DIRECT) ? dirty_texs : NULL,
+            ARRAY_SIZE(dirty_texs));
+    if (!n_dirty && !has_uav_bufs && cl_type == D3D12_COMMAND_LIST_TYPE_COPY)
         return NULL;
 
-    EnterCriticalSection(&q->sc_lock);
-    if (!q->upload_alloc)
+    EnterCriticalSection(&q->dev->upload_lock);
+    has_uav_bufs = (q->dev->placed_uav_buf_count > 0);
+    if (!n_dirty && !has_uav_bufs)
     {
-        if (FAILED(ID3D12Device2_CreateCommandAllocator(q->dev->host_dev, cl_type,
-                &IID_ID3D12CommandAllocator, (void **)&q->upload_alloc)))
-        {
-            LeaveCriticalSection(&q->sc_lock);
-            return NULL;
-        }
+        xs_device_sync_watched_gpu_memory(q->dev, NULL, cl_type);
+        LeaveCriticalSection(&q->dev->upload_lock);
+        return NULL;
     }
-    if (!q->upload_cl)
-    {
-        if (FAILED(ID3D12Device2_CreateCommandList(q->dev->host_dev, 0, cl_type,
-                q->upload_alloc, NULL, &IID_ID3D12GraphicsCommandList, (void **)&q->upload_cl)))
-        {
-            LeaveCriticalSection(&q->sc_lock);
-            return NULL;
-        }
-        ID3D12GraphicsCommandList_Close(q->upload_cl);
-    }
+
+    slot = q->upload_slot % XS_UPLOAD_SLOTS;
     if (!q->upload_fence)
     {
         ID3D12Device2_CreateFence(q->dev->host_dev, 0, D3D12_FENCE_FLAG_NONE,
@@ -258,24 +261,59 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q)
     }
     if (!q->upload_event)
         q->upload_event = CreateEventW(NULL, FALSE, FALSE, NULL);
-
-    wait_queue_fence(q->upload_fence, q->upload_fence_val, q->upload_event);
-    if (FAILED(ID3D12CommandAllocator_Reset(q->upload_alloc))
-            || FAILED(ID3D12GraphicsCommandList_Reset(q->upload_cl, q->upload_alloc, NULL)))
+    if (!q->upload_alloc[slot])
     {
-        LeaveCriticalSection(&q->sc_lock);
+        if (FAILED(ID3D12Device2_CreateCommandAllocator(q->dev->host_dev, cl_type,
+                &IID_ID3D12CommandAllocator, (void **)&q->upload_alloc[slot])))
+        {
+            LeaveCriticalSection(&q->dev->upload_lock);
+            xs_device_release_dirty_tex_refs(dirty_texs, n_dirty);
+            return NULL;
+        }
+    }
+    if (!q->upload_cl[slot])
+    {
+        if (FAILED(ID3D12Device2_CreateCommandList(q->dev->host_dev, 0, cl_type,
+                q->upload_alloc[slot], NULL, &IID_ID3D12GraphicsCommandList, (void **)&q->upload_cl[slot])))
+        {
+            LeaveCriticalSection(&q->dev->upload_lock);
+            xs_device_release_dirty_tex_refs(dirty_texs, n_dirty);
+            return NULL;
+        }
+        ID3D12GraphicsCommandList_Close(q->upload_cl[slot]);
+    }
+
+    /* Wait ONLY for THIS queue's slot from 32 submits ago (never another queue!). */
+    if (q->upload_slot_fence_val[slot])
+        wait_queue_fence(q->upload_fence, q->upload_slot_fence_val[slot], q->upload_event);
+
+    /* Wrap the 128 MiB upload ring smoothly when > 3/4 full */
+    if (q->dev->tex_upload_size && q->dev->tex_upload_head > (q->dev->tex_upload_size * 3ull) / 4ull)
+        q->dev->tex_upload_head = 0;
+
+    if (FAILED(ID3D12CommandAllocator_Reset(q->upload_alloc[slot]))
+            || FAILED(ID3D12GraphicsCommandList_Reset(q->upload_cl[slot], q->upload_alloc[slot], NULL)))
+    {
+        LeaveCriticalSection(&q->dev->upload_lock);
+        xs_device_release_dirty_tex_refs(dirty_texs, n_dirty);
         return NULL;
     }
 
-    if (xs_device_flush_dirty_placed_resources(q->dev, q->upload_cl))
+    recorded |= xs_device_sync_watched_gpu_memory(q->dev, q->upload_cl[slot], cl_type);
+    if (n_dirty)
+        recorded |= xs_device_upload_placed_textures(q->dev, q->upload_cl[slot], dirty_texs, n_dirty);
+    xs_device_release_dirty_tex_refs(dirty_texs, n_dirty);
+
+    ID3D12GraphicsCommandList_Close(q->upload_cl[slot]);
+    if (recorded)
     {
-        ID3D12GraphicsCommandList_Close(q->upload_cl);
-        LeaveCriticalSection(&q->sc_lock);
-        return (ID3D12CommandList *)q->upload_cl;
+        q->upload_slot = (slot + 1u) % XS_UPLOAD_SLOTS;
+        if (locked_out) *locked_out = true;
+        if (slot_out) *slot_out = slot;
+        return (ID3D12CommandList *)q->upload_cl[slot];
     }
 
-    ID3D12GraphicsCommandList_Close(q->upload_cl);
-    LeaveCriticalSection(&q->sc_lock);
+    LeaveCriticalSection(&q->dev->upload_lock);
     return NULL;
 }
 
@@ -308,13 +346,17 @@ static ULONG WINAPI xs_cq_Release(struct xs_cmd_queue *q)
     ULONG r = (ULONG)InterlockedDecrement(&q->hdr.m_RefCount);
     if (!r)
     {
+        UINT i;
         EnterCriticalSection(&q->sc_lock);
         destroy_swapchain_locked(q);
         wait_queue_fence(q->upload_fence, q->upload_fence_val, q->upload_event);
         LeaveCriticalSection(&q->sc_lock);
 
-        if (q->upload_cl) ID3D12GraphicsCommandList_Release(q->upload_cl);
-        if (q->upload_alloc) ID3D12CommandAllocator_Release(q->upload_alloc);
+        for (i = 0; i < XS_UPLOAD_SLOTS; ++i)
+        {
+            if (q->upload_cl[i]) ID3D12GraphicsCommandList_Release(q->upload_cl[i]);
+            if (q->upload_alloc[i]) ID3D12CommandAllocator_Release(q->upload_alloc[i]);
+        }
         if (q->upload_fence) ID3D12Fence_Release(q->upload_fence);
         if (q->upload_event) CloseHandle(q->upload_event);
         if (q->present_cl) ID3D12GraphicsCommandList_Release(q->present_cl);
@@ -358,15 +400,21 @@ static void WINAPI xs_cq_ExecuteCommandLists(struct xs_cmd_queue *q, UINT count,
     ID3D12CommandList *stack_cls[33];
     ID3D12CommandList **host_cls = stack_cls;
     ID3D12CommandList *upload_cl;
+    bool upload_locked = false;
+    UINT32 upload_slot = 0;
     UINT i, n = 0;
 
     if (!q->host_queue) return;
 
-    upload_cl = record_pre_submit_uploads(q);
+    upload_cl = record_pre_submit_uploads(q, &upload_locked, &upload_slot);
     if (count + 1 > 33)
     {
         host_cls = HeapAlloc(GetProcessHeap(), 0, (count + 1) * sizeof(*host_cls));
-        if (!host_cls) return;
+        if (!host_cls)
+        {
+            if (upload_locked) LeaveCriticalSection(&q->dev->upload_lock);
+            return;
+        }
     }
 
     if (upload_cl)
@@ -377,9 +425,83 @@ static void WINAPI xs_cq_ExecuteCommandLists(struct xs_cmd_queue *q, UINT count,
             host_cls[n++] = (ID3D12CommandList *)lists[i]->host_cl;
     }
 
-    if (n) ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, n, host_cls);
+    if (n)
+    {
+        static int s_sync_cl = -1;
+        if (getenv("XS_DUMP_FRAME") && q->dev->dbg_present_count >= 798 && q->dev->dbg_present_count <= 812)
+            WARN("EXEC qtype=%u f=%I64u n=%u upload_cl=%p\n", (UINT)q->m_Type, q->dev->dbg_present_count, n, upload_cl);
+        if (s_sync_cl < 0)
+        {
+            const char *e = getenv("XS_SYNC_CL");
+            if (e && e[0]) { int v = atoi(e); s_sync_cl = (v > 0) ? v : 0; }
+            else s_sync_cl = 0;
+        }
+        if (s_sync_cl && ((s_sync_cl == 1 && q->dev->in_3d_world)
+                    || (s_sync_cl > 1 && q->dev->dbg_present_count >= (UINT64)s_sync_cl))
+                && (q->m_Type == D3D12_COMMAND_LIST_TYPE_DIRECT || q->m_Type == D3D12_COMMAND_LIST_TYPE_COMPUTE))
+        {
+            if (!q->sync_fence)
+            {
+                ID3D12Device2_CreateFence(q->dev->host_dev, 0, D3D12_FENCE_FLAG_NONE,
+                        &IID_ID3D12Fence, (void **)&q->sync_fence);
+                q->sync_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+            }
+            if (upload_cl)
+            {
+                ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, 1, &upload_cl);
+            }
+            for (i = 0; i < count && lists; ++i)
+            {
+                ID3D12CommandList *one;
+                HRESULT rem = S_OK;
+                DWORD wr = WAIT_OBJECT_0;
+                if (!lists[i] || !lists[i]->host_cl) continue;
+                one = (ID3D12CommandList *)lists[i]->host_cl;
+                ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, 1, &one);
+                if (q->sync_fence && q->sync_event)
+                {
+                    UINT64 v = ++q->sync_fence_val;
+                    ID3D12CommandQueue_Signal(q->host_queue, q->sync_fence, v);
+                    if (ID3D12Fence_GetCompletedValue(q->sync_fence) < v)
+                    {
+                        ID3D12Fence_SetEventOnCompletion(q->sync_fence, v, q->sync_event);
+                        wr = WaitForSingleObject(q->sync_event, 4000);
+                    }
+                }
+                rem = ID3D12Device2_GetDeviceRemovedReason(q->dev->host_dev);
+                if (wr != WAIT_OBJECT_0 || rem != S_OK)
+                {
+                    static int s_logged_hang = 0;
+                    if (!s_logged_hang)
+                    {
+                        UINT k;
+                        s_logged_hang = 1;
+                        WARN("HANG_CL qtype=%u present=%I64u cl=%p wr=%lu rem=%#x ops=%u\n",
+                                (UINT)q->m_Type, q->dev->dbg_present_count, lists[i], (unsigned long)wr,
+                                (unsigned)rem, lists[i]->dbg_op_count);
+                        for (k = 0; k < lists[i]->dbg_op_count; ++k)
+                            WARN("  OP[%u]: %c (%u,%u,%u) h0=%08x(%u) h1=%08x(%u)\n", k,
+                                    lists[i]->dbg_ops[k].kind, lists[i]->dbg_ops[k].a, lists[i]->dbg_ops[k].b,
+                                    lists[i]->dbg_ops[k].c, lists[i]->dbg_ops[k].h0, lists[i]->dbg_ops[k].sz0,
+                                    lists[i]->dbg_ops[k].h1, lists[i]->dbg_ops[k].sz1);
+                    }
+                }
+            }
+        }
+        else
+        {
+            ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, n, host_cls);
+        }
+        xs_device_mark_transient_submitted(q->dev, q->host_queue);
+    }
     if (upload_cl && q->upload_fence)
-        ID3D12CommandQueue_Signal(q->host_queue, q->upload_fence, ++q->upload_fence_val);
+    {
+        UINT64 fv = ++q->upload_fence_val;
+        q->upload_slot_fence_val[upload_slot] = fv;
+        ID3D12CommandQueue_Signal(q->host_queue, q->upload_fence, fv);
+    }
+    if (upload_locked)
+        LeaveCriticalSection(&q->dev->upload_lock);
 
     if (host_cls != stack_cls) HeapFree(GetProcessHeap(), 0, host_cls);
 }
@@ -442,9 +564,183 @@ static void WINAPI xs_cq_GetDesc(struct xs_cmd_queue *q, D3D12_COMMAND_QUEUE_DES
     if (desc) *desc = q->desc;
 }
 
-static HRESULT WINAPI xs_cq_CopyPageMappingsX(struct xs_cmd_queue *q, UINT64 d, UINT rc, const void *r, UINT64 sp, UINT spc, UINT fl) { return S_OK; }
-static HRESULT WINAPI xs_cq_ClearPageMappingsX(struct xs_cmd_queue *q, UINT64 d, UINT pc, UINT fl) { return S_OK; }
-static HRESULT WINAPI xs_cq_CopyPageMappingsBatchX(struct xs_cmd_queue *q, UINT bc, const void *b, UINT64 sp, UINT spc, UINT fl) { return S_OK; }
+struct xs_page_range
+{
+    UINT32 kind;  /* 0=pool[start..start+count), 1=repeat pool[start], 2=unmap, 3=skip */
+    UINT32 start;
+    UINT32 count;
+};
+
+struct xs_page_batch
+{
+    UINT64                      destination;
+    UINT32                      count;
+    const struct xs_page_range *ranges;
+};
+
+struct xs_nt_page_copy_op
+{
+    UINT64 dst_va;
+    UINT64 src_va;
+    UINT64 page_count;
+    UINT64 flags;
+};
+
+typedef LONG (WINAPI *PFN_NtDirectGraphicsCall)(ULONG, void *, ULONG, void *, ULONG);
+
+static PFN_NtDirectGraphicsCall get_nt_direct_graphics_call(void)
+{
+    static PFN_NtDirectGraphicsCall s_fn;
+    static LONG s_init;
+    if (!s_init)
+    {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        if (ntdll) s_fn = (PFN_NtDirectGraphicsCall)GetProcAddress(ntdll, "NtDirectGraphicsCall");
+        InterlockedExchange(&s_init, 1);
+    }
+    return s_fn;
+}
+
+static void mark_remapped_resources_dirty(struct xs_device *dev, UINT64 dst_va, UINT64 len_bytes)
+{
+    UINT32 i;
+    UINT64 dst_end;
+    ULONGLONG now_ms;
+    if (!dev || !dst_va || !len_bytes) return;
+    dst_end = dst_va + len_bytes;
+    now_ms = GetTickCount64();
+    EnterCriticalSection(&dev->lock);
+    for (i = 0; i < dev->va_count; ++i)
+    {
+        struct xs_resource *res = dev->va_nodes[i].res;
+        UINT64 rbase = dev->va_nodes[i].base;
+        UINT64 rend = rbase + dev->va_nodes[i].size;
+        if (res && rbase < dst_end && rend > dst_va)
+        {
+            res->cpu_dirty = true;
+            res->last_scan_ms = 0;
+            res->last_change_ms = now_ms;
+        }
+    }
+    LeaveCriticalSection(&dev->lock);
+}
+
+static HRESULT WINAPI xs_cq_CopyPageMappingsBatchX(struct xs_cmd_queue *q, UINT bc, const void *b_ptr,
+        UINT64 sp, UINT spc, UINT fl)
+{
+    const struct xs_page_batch *batches = (const struct xs_page_batch *)b_ptr;
+    PFN_NtDirectGraphicsCall pfn = get_nt_direct_graphics_call();
+    struct xs_nt_page_copy_op stack_ops[64];
+    struct xs_nt_page_copy_op *ops = stack_ops;
+    UINT32 op_cap = ARRAY_SIZE(stack_ops), op_cnt = 0;
+    UINT bi, ri;
+
+    if (!pfn || !batches || !bc) return S_OK;
+
+    for (bi = 0; bi < bc; ++bi)
+    {
+        const struct xs_page_batch *b = &batches[bi];
+        UINT64 at = b->destination;
+        UINT64 batch_len = 0;
+
+        if (!b->ranges || !b->count) continue;
+        for (ri = 0; ri < b->count; ++ri)
+        {
+            const struct xs_page_range *r = &b->ranges[ri];
+            UINT64 len = (UINT64)r->count * 0x10000ull;
+            struct xs_nt_page_copy_op op;
+            bool emit = false;
+
+            if (!r->count) continue;
+            if (r->kind == 0 && (UINT64)r->start + r->count <= spc)
+            {
+                op.dst_va = at;
+                op.src_va = sp + (UINT64)r->start * 0x10000ull;
+                op.page_count = r->count;
+                op.flags = 0;
+                emit = true;
+            }
+            else if (r->kind == 1 && (UINT64)r->start + 1u <= spc)
+            {
+                op.dst_va = at;
+                op.src_va = sp + (UINT64)r->start * 0x10000ull;
+                op.page_count = r->count;
+                op.flags = 1;
+                emit = true;
+            }
+            else if (r->kind == 2)
+            {
+                op.dst_va = at;
+                op.src_va = 0;
+                op.page_count = r->count;
+                op.flags = 0;
+                emit = true;
+            }
+
+            if (emit)
+            {
+                if (op_cnt == op_cap)
+                {
+                    UINT32 ncap = op_cap * 2u;
+                    struct xs_nt_page_copy_op *narr = (ops == stack_ops)
+                            ? HeapAlloc(GetProcessHeap(), 0, ncap * sizeof(*narr))
+                            : HeapReAlloc(GetProcessHeap(), 0, ops, ncap * sizeof(*narr));
+                    if (!narr) break;
+                    if (ops == stack_ops)
+                        memcpy(narr, stack_ops, op_cnt * sizeof(*narr));
+                    ops = narr;
+                    op_cap = ncap;
+                }
+                ops[op_cnt++] = op;
+            }
+            at += len;
+            batch_len += len;
+        }
+    }
+
+    if (op_cnt)
+    {
+        pfn(0x001500C0u, ops, (ULONG)(op_cnt * sizeof(ops[0])), NULL, 0);
+        for (bi = 0; bi < bc; ++bi)
+        {
+            const struct xs_page_batch *b = &batches[bi];
+            UINT64 batch_len = 0;
+            if (!b->ranges || !b->count) continue;
+            for (ri = 0; ri < b->count; ++ri)
+                batch_len += (UINT64)b->ranges[ri].count * 0x10000ull;
+            if (batch_len)
+                mark_remapped_resources_dirty(q->dev, b->destination, batch_len);
+        }
+    }
+
+    if (ops != stack_ops)
+        HeapFree(GetProcessHeap(), 0, ops);
+    return S_OK;
+}
+
+static HRESULT WINAPI xs_cq_CopyPageMappingsX(struct xs_cmd_queue *q, UINT64 d, UINT rc, const void *r,
+        UINT64 sp, UINT spc, UINT fl)
+{
+    struct xs_page_batch b;
+    b.destination = d;
+    b.count = rc;
+    b.ranges = (const struct xs_page_range *)r;
+    return xs_cq_CopyPageMappingsBatchX(q, 1, &b, sp, spc, fl);
+}
+
+static HRESULT WINAPI xs_cq_ClearPageMappingsX(struct xs_cmd_queue *q, UINT64 d, UINT pc, UINT fl)
+{
+    struct xs_page_range r;
+    struct xs_page_batch b;
+    if (!pc) return S_OK;
+    r.kind = 2;
+    r.start = 0;
+    r.count = pc;
+    b.destination = d;
+    b.count = 1;
+    b.ranges = &r;
+    return xs_cq_CopyPageMappingsBatchX(q, 1, &b, 0, 0, fl);
+}
 
 /* [32] PresentX: Bridges Scarlett display plane directly to live IDXGISwapChain3::Present */
 static HRESULT WINAPI xs_cq_PresentX(struct xs_cmd_queue *q, UINT plane_count,
@@ -461,6 +757,12 @@ static HRESULT WINAPI xs_cq_PresentX(struct xs_cmd_queue *q, UINT plane_count,
     HRESULT hr = S_OK;
 
     q->present_count++;
+    if (q->dev)
+    {
+        q->dev->dbg_present_count = q->present_count;
+        xs_device_on_frame_present(q->dev);
+    }
+    xs_device_drain_retired_resources(q->dev, false);
     if (!plane_count || !planes || !planes[0].ResourceCount || !planes[0].ppResources)
         return S_OK;
 
@@ -500,9 +802,6 @@ static HRESULT WINAPI xs_cq_PresentX(struct xs_cmd_queue *q, UINT plane_count,
             && SUCCEEDED(ID3D12GraphicsCommandList_Reset(q->present_cl, q->present_alloc, NULL)))
     {
         D3D12_RESOURCE_STATES orig_src_state = src->current_state;
-
-        /* Flush any dirty CPU-backed textures prior to blit */
-        xs_device_flush_dirty_placed_resources(q->dev, q->present_cl);
 
         memset(barriers, 0, sizeof(barriers));
         barriers[nb].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -564,8 +863,12 @@ static HRESULT WINAPI xs_cq_PresentX(struct xs_cmd_queue *q, UINT plane_count,
         if (SUCCEEDED(ID3D12GraphicsCommandList_Close(q->present_cl)))
         {
             ID3D12CommandList *cl_ptr = (ID3D12CommandList *)q->present_cl;
+            if (getenv("XS_DUMP_FRAME") && q->present_count >= 795 && q->present_count <= 820)
+                WARN("PRESENTX f=%I64u planes=%u rcnt=%u src=%p state=%#x bb=%u %ux%u fmt=%u\n",
+                        q->present_count, plane_count, planes[0].ResourceCount, src,
+                        (UINT)orig_src_state, bb_idx, w, h, (UINT)src->desc.Format);
             ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, 1, &cl_ptr);
-            hr = IDXGISwapChain3_Present(q->swapchain, 0, 0);
+            hr = IDXGISwapChain3_Present(q->swapchain, getenv("XS_PRESENT_SYNC") ? (UINT)atoi(getenv("XS_PRESENT_SYNC")) : 1u, 0);
             if (q->present_fence)
                 ID3D12CommandQueue_Signal(q->host_queue, q->present_fence, ++q->present_fence_val);
         }

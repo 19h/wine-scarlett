@@ -244,6 +244,7 @@ typedef struct D3D12XBOX_SHADER_RESOURCE_VIEW_DESC
     FLOAT                     TextureWarnLevelOfDetail;
     INT                       TexturePerfModulation;
 } D3D12XBOX_SHADER_RESOURCE_VIEW_DESC;
+C_ASSERT(offsetof(D3D12XBOX_SHADER_RESOURCE_VIEW_DESC, ResourceLocation) == 0x28);
 
 typedef struct D3D12XBOX_UNORDERED_ACCESS_VIEW_DESC
 {
@@ -262,6 +263,7 @@ typedef struct D3D12XBOX_UNORDERED_ACCESS_VIEW_DESC
     D3D12_GPU_VIRTUAL_ADDRESS CounterResourceLocation;
     UINT                      MemoryType;
 } D3D12XBOX_UNORDERED_ACCESS_VIEW_DESC;
+C_ASSERT(offsetof(D3D12XBOX_UNORDERED_ACCESS_VIEW_DESC, ResourceLocation) == 0x28);
 
 /* Descriptor slot shadow metadata */
 enum xs_desc_kind
@@ -290,17 +292,42 @@ struct xs_desc_entry
     UINT64              srv_first_elem;
     UINT32              srv_num_elems;
     UINT32              srv_stride;
+    UINT32              elem_stride;
     UINT32              srv_buf_flags;
     UINT32              srv_comp_map;
 };
 
+#define XS_DESC_HEAP_HOST_MAX 999936u
+#define XS_DESC_STRIDE_SLOT   999935u
+
+#define XS_STAGE_CACHE_SIZE 512u
+struct xs_stage_cache_entry
+{
+    UINT64                    xbox_va;
+    UINT64                    byte_size;
+    UINT64                    hash_lo;
+    UINT64                    hash_hi;
+    D3D12_GPU_VIRTUAL_ADDRESS host_va;
+    UINT32                    wrap_gen;
+    UINT32                    quarter;
+};
+
 #define XS_DESC_TOKEN_MAGIC 0x58534443u /* "XSDC" */
+#define XS_DESC_CBV_MAGIC   0x58534342u /* "XSCB" - 16-byte self-contained CBV token */
 struct xs_desc_token
 {
     UINT32 magic;
     UINT32 heap_id;
     UINT32 index;
     UINT32 gen;
+};
+
+/* Deferred host Vulkan resource release entry */
+struct xs_retired_host_res
+{
+    ID3D12Resource *res;
+    bool            unmap;
+    ULONGLONG       retire_ms;
 };
 
 /* VA Registry node for unified Scarlett CPU/GPU memory */
@@ -337,6 +364,9 @@ struct xs_device
     UINT32                desc_heap_count;
     UINT32                desc_heap_cap;
 
+    /* Internal non-shader-visible backing heaps for freestanding off-heap Scarlett CPU descriptors */
+    struct xs_desc_heap  *detached_heaps[4];
+
     /* Null CBV buffer for m_NullConstantBufferAddress */
     ID3D12Resource       *null_cbv_res;
 
@@ -357,6 +387,66 @@ struct xs_device
     D3D12_GPU_VIRTUAL_ADDRESS  transient_gpu_va;
     UINT64                     transient_size;
     UINT64                     transient_head;
+    UINT32                     transient_wrap_gen;
+    ID3D12Fence               *transient_fence;
+    HANDLE                     transient_event;
+    UINT64                     transient_fence_seq;
+    UINT64                     transient_q_fence[4];
+    UINT32                     transient_q_gen[4];
+    UINT32                     transient_q_dirty;
+    struct xs_stage_cache_entry stage_cache[XS_STAGE_CACHE_SIZE];
+
+    /* Shared texture detile/upload staging ring buffer (used by xs_device_flush_dirty_placed_resources) */
+    ID3D12Resource            *tex_upload_buf;
+    ID3D12Resource            *null_uav_buf;
+    BYTE                      *tex_upload_ptr;
+    UINT64                     tex_upload_size;
+    UINT64                     tex_upload_head;
+    ID3D12Fence               *tex_upload_fence;
+    UINT64                     tex_upload_fence_val;
+    HANDLE                     tex_upload_event;
+    CRITICAL_SECTION           upload_lock;
+    CRITICAL_SECTION           desc_lock;
+    CRITICAL_SECTION           pso_locks[64];
+
+    /* Async PSO compilation & background precompile pool (16 workers).
+     * Rings: [0]=URGENT_SCREEN, [1]=URGENT_WORLD, [2]=PRECOMPILE_MESH, [3]=PRECOMPILE_CS. */
+    CRITICAL_SECTION           precompile_lock;
+    CONDITION_VARIABLE         precompile_cv;
+    CRITICAL_SECTION           pso_ready_lock;
+    CONDITION_VARIABLE         pso_ready_cv;
+    struct {
+        struct xs_pso        **items;
+        UINT32                 head;
+        UINT32                 tail;
+        UINT32                 cap;
+    } precompile_rings[4];
+    struct {
+        struct xs_device      *dev;
+        UINT32                 role; /* 0=screen+urgent only, 1=mesh-first, 2=cs-first */
+    } precompile_args[16];
+    HANDLE                     precompile_threads[16];
+    UINT32                     precompile_thread_count;
+    volatile LONG              precompile_stop;
+    volatile LONG              in_3d_world;
+    volatile LONG              frame_world_wait_ms;
+    volatile LONG              frame_screen_wait_ms;
+    volatile LONG              frame_pso_drops;
+    volatile LONG              precompile_enq[4];
+    volatile LONG              precompile_done[4];
+
+    /* Device-owned cache of placed textures lazily created for CreatePlacedRawSRV/UAVX */
+    struct xs_resource       **raw_placed_res;
+    UINT32                     raw_placed_count;
+    UINT32                     raw_placed_cap;
+
+    /* Deferred host Vulkan resource release queue (prevents GPU MMU faults when title frees placed wrappers in-flight) */
+    struct xs_retired_host_res *retired_res;
+    UINT32                      retired_count;
+    UINT32                      retired_cap;
+    UINT32                      placed_cold_cursor;
+    LONG                        placed_uav_buf_count;
+    volatile UINT64             dbg_present_count;
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);
@@ -381,11 +471,26 @@ struct xs_resource
     void                     *cpu_ptr;
     void                     *xmem_committed_ptr;
     void                     *mapped_upload_ptr;
+    BYTE                     *uav_buf_shadow;
+    void                     *uav_watch_alloc_base;
+    bool                      uav_watch_active;
+    bool                      uav_watch_initial;
+    void                     *xg_comp;
+    UINT32                    xg_mips;
+    UINT32                    xg_slices;
+    UINT32                    xg_sub_count;
+    UINT64                   *xg_sub_off;
+    UINT64                   *xg_sub_len;
     bool                      is_placed_x;
+    bool                      is_raw_placed;
     bool                      is_tiled;
     bool                      owns_cpu_mem;
     bool                      cpu_dirty;
+    UINT64                    uploaded_subres_mask;
+    UINT32                    uploaded_subres_count;
     UINT64                    last_upload_checksum;
+    ULONGLONG                 last_scan_ms;
+    ULONGLONG                 last_change_ms;
 };
 
 struct xs_heap
@@ -413,9 +518,16 @@ struct xs_desc_heap
     UINT32                      host_inc;
     BYTE                       *shadow_cpu;
     bool                        shadow_from_xmem;
+    bool                        shadow_external;
+    bool                        shadow_watch_active;
+    bool                        shadow_watch_initial;
+    bool                        is_detached;
+    LONG                        next_detached_slot;
     struct xs_desc_entry       *entries;
     D3D12_CPU_DESCRIPTOR_HANDLE host_cpu_start;
     D3D12_GPU_DESCRIPTOR_HANDLE host_gpu_start;
+    ID3D12Resource             *stride_buf;
+    UINT32                     *stride_ptr;
     UINT32                      border_color_table[4];
 };
 
@@ -482,8 +594,11 @@ struct xs_pso
     struct xs_device                *dev;
     bool                             is_compute;
     bool                             is_mesh;
-    bool                             compile_attempted;
+    volatile LONG                    compile_done;
     bool                             compile_failed;
+    bool                             rect_compile_attempted;
+    bool                             has_rect_gs;
+    volatile LONG                    urgent_queued;
     struct xs_root_sig              *rs;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC gfx_desc;
     D3D12_COMPUTE_PIPELINE_STATE_DESC  cmp_desc;
@@ -492,6 +607,8 @@ struct xs_pso
     UINT                             num_input_elems;
     struct xs_shader_blob            vs, ps, hs, ds, gs, cs, ms, as;
     ID3D12PipelineState             *host_pso;
+    ID3D12PipelineState             *host_rect_pso;
+    CRITICAL_SECTION                 compile_lock;
 };
 C_ASSERT(offsetof(struct xs_pso, m_Packet) == 0x10);
 
@@ -541,8 +658,20 @@ struct xs_cmd_list
     D3D12_PRIMITIVE_TOPOLOGY     cur_topology;
     D3D12_VERTEX_BUFFER_VIEW     cur_vbs[16];
     D3D12_GPU_VIRTUAL_ADDRESS    cur_vb_xbox_vas[16];
+    D3D12_GPU_VIRTUAL_ADDRESS    cur_ib_xbox_va;
+    DXGI_FORMAT                  cur_ib_fmt;
     bool                         is_recording;
     bool                         pso_bound_on_host;
+    bool                         rect_pso_bound_on_host;
+    struct {
+        char   kind;
+        UINT32 a, b, c;
+        UINT32 h0, h1;
+        UINT32 sz0, sz1;
+    } dbg_ops[512];
+    UINT32                       dbg_op_count;
+    UINT32                       dbg_cmp_tbl_idx[8];
+    UINT32                       dbg_cmp_tbl_sync[8];
 };
 C_ASSERT(offsetof(struct xs_cmd_list, m_Type) == 0x10);
 C_ASSERT(offsetof(struct xs_cmd_list, m_InlineBlock) == 0x18);
@@ -572,12 +701,18 @@ struct xs_cmd_queue
     UINT64                   present_fence_val;
     HANDLE                   present_event;
     UINT64                   present_count;
-    /* Pre-submit XMem placed texture upload state */
-    ID3D12CommandAllocator    *upload_alloc;
-    ID3D12GraphicsCommandList *upload_cl;
+    /* Pre-submit XMem placed texture/buffer upload state (per-queue ring: zero cross-queue fence deadlocks!) */
+#define XS_UPLOAD_SLOTS 32
+    ID3D12CommandAllocator    *upload_alloc[XS_UPLOAD_SLOTS];
+    ID3D12GraphicsCommandList *upload_cl[XS_UPLOAD_SLOTS];
+    UINT64                     upload_slot_fence_val[XS_UPLOAD_SLOTS];
+    UINT32                     upload_slot;
     ID3D12Fence               *upload_fence;
     UINT64                     upload_fence_val;
     HANDLE                     upload_event;
+    ID3D12Fence               *sync_fence;
+    UINT64                     sync_fence_val;
+    HANDLE                     sync_event;
 };
 C_ASSERT(offsetof(struct xs_cmd_queue, m_Type) == 0x10);
 
@@ -647,25 +782,53 @@ HRESULT xs_resource_create_placed_x(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADD
 HRESULT xs_resource_create_placed(struct xs_device *dev, struct xs_heap *heap, UINT64 offset,
         const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES init_state,
         const D3D12_CLEAR_VALUE *clear_val, REFIID riid, void **out);
+struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va,
+        const D3D12_RESOURCE_DESC *rdesc, DXGI_FORMAT view_fmt);
+void xs_device_release_raw_placed_resources(struct xs_device *dev);
+void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all);
 HRESULT xs_heap_create(struct xs_device *dev, const D3D12_HEAP_DESC *desc, REFIID riid, void **out);
 struct xs_resource *xs_va_lookup(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va, UINT64 *offset_out);
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size);
+D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size);
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va);
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_uav(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va);
 D3D12_GPU_VIRTUAL_ADDRESS xs_stage_cpu_bytes(struct xs_device *dev, const void *src, UINT64 byte_size);
-bool xs_device_flush_dirty_placed_resources(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl);
+struct xs_dirty_tex_item
+{
+    struct xs_resource *res;
+    UINT64              csum;
+    UINT64              readable_mask;
+    UINT32              readable_count;
+    bool                whole_readable;
+};
+
+void xs_device_mark_transient_submitted(struct xs_device *dev, ID3D12CommandQueue *host_queue);
+UINT32 xs_device_collect_dirty_placed_resources(struct xs_device *dev, struct xs_dirty_tex_item *out_texs, UINT32 cap);
+bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
+        D3D12_COMMAND_LIST_TYPE cl_type);
+bool xs_device_upload_placed_textures(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
+        const struct xs_dirty_tex_item *texs, UINT32 count);
+void xs_device_release_dirty_tex_refs(const struct xs_dirty_tex_item *texs, UINT32 count);
 
 HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_DESC *desc, REFIID riid, void **out);
+void xs_desc_heap_release(struct xs_desc_heap *h);
+void xs_device_release_detached_heaps(struct xs_device *dev);
+UINT32 xs_desc_host_index(const struct xs_desc_heap *h, UINT32 xbox_idx);
 bool xs_desc_resolve_cpu(struct xs_device *dev, D3D12_CPU_DESCRIPTOR_HANDLE h,
         struct xs_desc_heap **heap_out, UINT32 *idx_out, D3D12_CPU_DESCRIPTOR_HANDLE *host_out);
 bool xs_desc_resolve_gpu(struct xs_device *dev, D3D12_GPU_DESCRIPTOR_HANDLE h,
         struct xs_desc_heap **heap_out, UINT32 *idx_out, D3D12_GPU_DESCRIPTOR_HANDLE *host_out);
 void xs_desc_sync_range(struct xs_device *dev, struct xs_desc_heap *dst_heap, UINT32 start_idx, UINT32 count);
+void xs_desc_sync_heap_full(struct xs_device *dev, struct xs_desc_heap *h);
+void xs_desc_sync_heap_page_list(struct xs_device *dev, struct xs_desc_heap *h,
+        void *const *pages, ULONG_PTR count, UINT64 gran);
 void xs_desc_create_cbv(struct xs_device *dev, const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst);
 void xs_desc_create_srv(struct xs_device *dev, struct xs_resource *res, const D3D12_SHADER_RESOURCE_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst);
 void xs_desc_create_placed_srv_x(struct xs_device *dev, struct xs_resource *res, const D3D12XBOX_SHADER_RESOURCE_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst);
+void xs_desc_create_placed_raw_srv_x(struct xs_device *dev, const D3D12_RESOURCE_DESC *rdesc, const D3D12XBOX_SHADER_RESOURCE_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst);
 void xs_desc_create_uav(struct xs_device *dev, struct xs_resource *res, struct xs_resource *counter, const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst);
 void xs_desc_create_placed_uav_x(struct xs_device *dev, struct xs_resource *res, const D3D12XBOX_UNORDERED_ACCESS_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst);
+void xs_desc_create_placed_raw_uav_x(struct xs_device *dev, const D3D12_RESOURCE_DESC *rdesc, const D3D12XBOX_UNORDERED_ACCESS_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst);
 void xs_desc_create_rtv(struct xs_device *dev, struct xs_resource *res, const D3D12_RENDER_TARGET_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst);
 void xs_desc_create_dsv(struct xs_device *dev, struct xs_resource *res, const D3D12_DEPTH_STENCIL_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst);
 void xs_desc_create_sampler(struct xs_device *dev, const D3D12_SAMPLER_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst);
@@ -684,6 +847,8 @@ HRESULT xs_pso_create_graphics(struct xs_device *dev, const D3D12_GRAPHICS_PIPEL
 HRESULT xs_pso_create_compute(struct xs_device *dev, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc, REFIID riid, void **out);
 HRESULT xs_pso_create_stream(struct xs_device *dev, const D3D12_PIPELINE_STATE_STREAM_DESC *desc, REFIID riid, void **out);
 ID3D12PipelineState *xs_pso_materialize(struct xs_pso *pso);
+ID3D12PipelineState *xs_pso_materialize_rect(struct xs_pso *pso);
+void xs_device_on_frame_present(struct xs_device *dev);
 HRESULT xs_query_heap_create(struct xs_device *dev, const D3D12_QUERY_HEAP_DESC *desc, REFIID riid, void **out);
 HRESULT xs_cmd_sig_create(struct xs_device *dev, const D3D12_COMMAND_SIGNATURE_DESC *desc, struct xs_root_sig *rs, REFIID riid, void **out);
 HRESULT xs_state_obj_create(struct xs_device *dev, REFIID riid, void **out);

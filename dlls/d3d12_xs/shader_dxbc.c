@@ -275,16 +275,20 @@ static bool parse_fssm_blob(const BYTE *fssm, SIZE_T fssm_size, enum xs_hw_stage
     if (rl_off != FSSM_ABSENT && rl_cnt)
     {
         if (rl_cnt > XS_MAX_ROOT_LAYOUT) rl_cnt = XS_MAX_ROOT_LAYOUT;
-        for (i = 0; i < rl_cnt && rl_off + (SIZE_T)(i + 1) * 20 <= pay_size; ++i)
+        out->root_layout = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, rl_cnt * sizeof(*out->root_layout));
+        if (out->root_layout)
         {
-            SIZE_T at = (SIZE_T)rl_off + (SIZE_T)i * 20;
-            out->root_layout[i].root_type           = rd_u32(pay, at + 0);
-            out->root_layout[i].table_offset_dwords = rd_u32(pay, at + 4);
-            out->root_layout[i].num_sgprs           = rd_u32(pay, at + 8);
-            out->root_layout[i].base_reg            = rd_u32(pay, at + 12);
-            out->root_layout[i].first_user_data     = pay[at + 16];
-            out->root_layout[i].root_slot           = pay[at + 17];
-            out->root_layout_count++;
+            for (i = 0; i < rl_cnt && rl_off + (SIZE_T)(i + 1) * 20 <= pay_size; ++i)
+            {
+                SIZE_T at = (SIZE_T)rl_off + (SIZE_T)i * 20;
+                out->root_layout[i].root_type           = rd_u32(pay, at + 0);
+                out->root_layout[i].table_offset_dwords = rd_u32(pay, at + 4);
+                out->root_layout[i].num_sgprs           = rd_u32(pay, at + 8);
+                out->root_layout[i].base_reg            = rd_u32(pay, at + 12);
+                out->root_layout[i].first_user_data     = pay[at + 16];
+                out->root_layout[i].root_slot           = pay[at + 17];
+                out->root_layout_count++;
+            }
         }
     }
 
@@ -292,18 +296,22 @@ static bool parse_fssm_blob(const BYTE *fssm, SIZE_T fssm_size, enum xs_hw_stage
     if (ur_off != FSSM_ABSENT && ur_cnt)
     {
         if (ur_cnt > XS_MAX_USED_RES) ur_cnt = XS_MAX_USED_RES;
-        for (i = 0; i < ur_cnt && ur_off + (SIZE_T)(i + 1) * 20 <= pay_size; ++i)
+        out->used_res = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, ur_cnt * sizeof(*out->used_res));
+        if (out->used_res)
         {
-            SIZE_T at = (SIZE_T)ur_off + (SIZE_T)i * 20;
-            out->used_res[i].res_type            = pay[at + 0];
-            out->used_res[i].root_type           = pay[at + 1];
-            out->used_res[i].table_offset_dwords = rd_u32(pay, at + 4);
-            out->used_res[i].lower_bound         = rd_u32(pay, at + 8);
-            out->used_res[i].stride              = rd_u32(pay, at + 12);
-            out->used_res[i].desc_dwords         = pay[at + 16];
-            out->used_res[i].first_user_data     = pay[at + 17];
-            out->used_res[i].root_slot           = pay[at + 18];
-            out->used_res_count++;
+            for (i = 0; i < ur_cnt && ur_off + (SIZE_T)(i + 1) * 20 <= pay_size; ++i)
+            {
+                SIZE_T at = (SIZE_T)ur_off + (SIZE_T)i * 20;
+                out->used_res[i].res_type            = pay[at + 0];
+                out->used_res[i].root_type           = pay[at + 1];
+                out->used_res[i].table_offset_dwords = rd_u32(pay, at + 4);
+                out->used_res[i].lower_bound         = rd_u32(pay, at + 8);
+                out->used_res[i].stride              = rd_u32(pay, at + 12);
+                out->used_res[i].desc_dwords         = pay[at + 16];
+                out->used_res[i].first_user_data     = pay[at + 17];
+                out->used_res[i].root_slot           = pay[at + 18];
+                out->used_res_count++;
+            }
         }
     }
 
@@ -390,6 +398,8 @@ static bool parse_fssm_blob(const BYTE *fssm, SIZE_T fssm_size, enum xs_hw_stage
             out->cs_threads[1] = rd_u32(pay, E + 0x2c);
             out->cs_threads[2] = rd_u32(pay, E + 0x30);
         }
+        if (!out->lds_bytes)
+            out->lds_bytes = ((out->cs_rsrc2 >> 15) & 0x1ffu) * 512u;
         if (!out->cs_threads[0]) out->cs_threads[0] = 64;
         if (!out->cs_threads[1]) out->cs_threads[1] = 1;
         if (!out->cs_threads[2]) out->cs_threads[2] = 1;
@@ -458,6 +468,7 @@ static bool parse_fspx_blob(const BYTE *part, SIZE_T part_size, struct xs_fssm_p
     if (!out->cs_threads[2]) out->cs_threads[2] = 1;
     out->wave32 = !!(rd_u16(pkt, 0x12) & (1u << 4));
     out->cs_rsrc2 = rd_u32(pkt, 0x18);
+    out->lds_bytes = ((out->cs_rsrc2 >> 15) & 0x1ffu) * 512u;
     out->num_vgprs = 64;
     out->num_sgprs = 64;
 
@@ -468,13 +479,22 @@ static bool parse_fspx_blob(const BYTE *part, SIZE_T part_size, struct xs_fssm_p
 
     if (meta && meta_sz >= 0x18)
     {
+        UINT32 max_entries = (UINT32)((meta_sz - 0x18) / 32u);
         SIZE_T pos = 0x18;
-        while (pos + 32 <= meta_sz)
+        if (max_entries > XS_MAX_USED_RES) max_entries = XS_MAX_USED_RES;
+        if (max_entries > 0)
+        {
+            out->used_res = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, max_entries * sizeof(*out->used_res));
+            out->root_layout = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, max_entries * sizeof(*out->root_layout));
+        }
+        while (pos + 32 <= meta_sz && out->used_res && out->root_layout)
         {
             UINT32 tag = rd_u32(meta, pos);
-            if (tag == 0x41 && out->used_res_count < XS_MAX_USED_RES)
+            if (tag == 0x43) break;
+            if (tag == 0x41 && out->used_res_count < max_entries)
             {
                 struct xs_fssm_used_res *u = &out->used_res[out->used_res_count++];
+                UINT32 sgprs = 0;
                 u->res_type            = meta[pos + 4];
                 u->root_type           = meta[pos + 5];
                 u->table_offset_dwords = rd_u32(meta, pos + 8);
@@ -483,6 +503,29 @@ static bool parse_fspx_blob(const BYTE *part, SIZE_T part_size, struct xs_fssm_p
                 u->desc_dwords         = meta[pos + 20];
                 u->first_user_data     = meta[pos + 21];
                 u->root_slot           = meta[pos + 22];
+
+                if (u->root_type == XS_ROOT_TABLE) sgprs = 1;
+                else if (u->root_type == XS_ROOT_DESCRIPTOR) sgprs = 2;
+                else if (u->root_type == XS_ROOT_CONSTANTS) sgprs = u->desc_dwords;
+                else if (u->root_type == XS_ROOT_RESOURCE_HEAP || u->root_type == XS_ROOT_SAMPLER_HEAP) sgprs = 1;
+
+                if (sgprs > 0 && out->root_layout_count < max_entries)
+                {
+                    UINT32 k;
+                    bool dup = false;
+                    for (k = 0; k < out->root_layout_count; ++k)
+                        if (out->root_layout[k].root_slot == u->root_slot) { dup = true; break; }
+                    if (!dup)
+                    {
+                        struct xs_fssm_root_layout *rl = &out->root_layout[out->root_layout_count++];
+                        rl->root_type = u->root_type;
+                        rl->table_offset_dwords = 0;
+                        rl->num_sgprs = sgprs;
+                        rl->base_reg = u->lower_bound;
+                        rl->first_user_data = u->first_user_data;
+                        rl->root_slot = u->root_slot;
+                    }
+                }
             }
             pos += 32;
         }
@@ -618,10 +661,58 @@ bool xs_dxbc_parse_fssm(const void *blob, SIZE_T size, enum xs_hw_stage expected
     return false;
 }
 
+bool xs_dxbc_parse_input_sig(const void *blob, SIZE_T size,
+        struct xs_sig_elem *elems, UINT32 *count_out)
+{
+    const BYTE *data = (const BYTE *)blob;
+    UINT32 total_size, part_count, i;
+
+    if (!elems || !count_out) return false;
+    *count_out = 0;
+    if (!data || size < 0x20 || memcmp(data, "DXBC", 4) != 0)
+        return false;
+
+    total_size = rd_u32(data, 0x18);
+    part_count = rd_u32(data, 0x1c);
+    if (total_size > size || total_size < 0x20 || part_count > 64)
+        return false;
+    if (0x20 + (SIZE_T)part_count * 4 > total_size)
+        return false;
+
+    for (i = 0; i < part_count; ++i)
+    {
+        UINT32 off = rd_u32(data, 0x20 + i * 4);
+        UINT32 psize;
+        const BYTE *tag, *pay;
+        if (off + 8 > total_size) continue;
+        tag = data + off;
+        psize = rd_u32(data, off + 4);
+        if ((SIZE_T)off + 8 + psize > total_size) continue;
+        pay = data + off + 8;
+
+        if (memcmp(tag, "ISG1", 4) == 0)
+        {
+            parse_sig_chunk(pay, psize, true, elems, count_out);
+            return *count_out > 0;
+        }
+        else if (memcmp(tag, "ISGN", 4) == 0 && !*count_out)
+        {
+            parse_sig_chunk(pay, psize, false, elems, count_out);
+        }
+    }
+    return *count_out > 0;
+}
+
 void xs_fssm_free(struct xs_fssm_program *prog)
 {
     if (!prog) return;
     if (prog->code) HeapFree(GetProcessHeap(), 0, prog->code);
+    if (prog->root_layout) HeapFree(GetProcessHeap(), 0, prog->root_layout);
+    if (prog->used_res) HeapFree(GetProcessHeap(), 0, prog->used_res);
     prog->code = NULL;
     prog->code_dwords = 0;
+    prog->root_layout = NULL;
+    prog->root_layout_count = 0;
+    prog->used_res = NULL;
+    prog->used_res_count = 0;
 }

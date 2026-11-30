@@ -639,6 +639,7 @@ static ULONG WINAPI xs_pso_Release(struct xs_pso *p)
     {
         UINT i;
         if (p->host_pso) ID3D12PipelineState_Release(p->host_pso);
+        if (p->host_rect_pso) ID3D12PipelineState_Release(p->host_rect_pso);
         if (p->rs) xs_rs_Release(p->rs);
         free_shader_blob(&p->vs); free_shader_blob(&p->ps);
         free_shader_blob(&p->hs); free_shader_blob(&p->ds);
@@ -652,6 +653,7 @@ static ULONG WINAPI xs_pso_Release(struct xs_pso *p)
         }
         if (p->input_elems) HeapFree(GetProcessHeap(), 0, p->input_elems);
         xs_priv_destroy(&p->priv);
+        DeleteCriticalSection(&p->compile_lock);
         xs_device_release(p->dev);
         HeapFree(GetProcessHeap(), 0, p);
     }
@@ -694,6 +696,7 @@ static struct xs_pso *alloc_xs_pso(struct xs_device *dev, struct xs_root_sig *rs
     p->hdr.m_pFunction = g_xs_pso_vtbl;
     p->hdr.m_RefCount = 1;
     xs_priv_init(&p->priv);
+    InitializeCriticalSection(&p->compile_lock);
     p->dev = dev;
     xs_device_addref(dev);
     p->rs = rs;
@@ -723,6 +726,8 @@ static void copy_input_layout(struct xs_pso *p, const D3D12_INPUT_LAYOUT_DESC *i
     }
 }
 
+static void xs_device_enqueue_precompile(struct xs_device *dev, struct xs_pso *p);
+
 HRESULT xs_pso_create_graphics(struct xs_device *dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc,
         REFIID riid, void **out)
 {
@@ -741,6 +746,7 @@ HRESULT xs_pso_create_graphics(struct xs_device *dev, const D3D12_GRAPHICS_PIPEL
     copy_shader_blob(&desc->HS, &p->hs);
     copy_shader_blob(&desc->DS, &p->ds);
     copy_shader_blob(&desc->GS, &p->gs);
+    xs_device_enqueue_precompile(dev, p);
     *out = p;
     return S_OK;
 }
@@ -755,6 +761,7 @@ HRESULT xs_pso_create_compute(struct xs_device *dev, const D3D12_COMPUTE_PIPELIN
     p->is_compute = true;
     p->cmp_desc = *desc;
     copy_shader_blob(&desc->CS, &p->cs);
+    xs_device_enqueue_precompile(dev, p);
     *out = p;
     return S_OK;
 }
@@ -772,13 +779,37 @@ HRESULT xs_pso_create_stream(struct xs_device *dev, const D3D12_PIPELINE_STATE_S
     p = alloc_xs_pso(dev, NULL);
     if (!p) return E_OUTOFMEMORY;
 
-    /* Set sensible D3D12 defaults for unspecified stream subobjects */
+    /* Set exact D3D12 defaults for unspecified stream subobjects */
     p->gfx_desc.SampleMask = 0xffffffffu;
     p->gfx_desc.SampleDesc.Count = 1;
     p->gfx_desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
     p->gfx_desc.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
     p->gfx_desc.RasterizerState.DepthClipEnable = TRUE;
-    p->gfx_desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    {
+        UINT rti;
+        for (rti = 0; rti < 8; ++rti)
+        {
+            p->gfx_desc.BlendState.RenderTarget[rti].SrcBlend = D3D12_BLEND_ONE;
+            p->gfx_desc.BlendState.RenderTarget[rti].DestBlend = D3D12_BLEND_ZERO;
+            p->gfx_desc.BlendState.RenderTarget[rti].BlendOp = D3D12_BLEND_OP_ADD;
+            p->gfx_desc.BlendState.RenderTarget[rti].SrcBlendAlpha = D3D12_BLEND_ONE;
+            p->gfx_desc.BlendState.RenderTarget[rti].DestBlendAlpha = D3D12_BLEND_ZERO;
+            p->gfx_desc.BlendState.RenderTarget[rti].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+            p->gfx_desc.BlendState.RenderTarget[rti].LogicOp = D3D12_LOGIC_OP_NOOP;
+            p->gfx_desc.BlendState.RenderTarget[rti].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        }
+    }
+    p->gfx_desc.DepthStencilState.DepthEnable = TRUE;
+    p->gfx_desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    p->gfx_desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+    p->gfx_desc.DepthStencilState.StencilEnable = FALSE;
+    p->gfx_desc.DepthStencilState.StencilReadMask = 0xff;
+    p->gfx_desc.DepthStencilState.StencilWriteMask = 0xff;
+    p->gfx_desc.DepthStencilState.FrontFace.StencilFailOp = D3D12_STENCIL_OP_KEEP;
+    p->gfx_desc.DepthStencilState.FrontFace.StencilDepthFailOp = D3D12_STENCIL_OP_KEEP;
+    p->gfx_desc.DepthStencilState.FrontFace.StencilPassOp = D3D12_STENCIL_OP_KEEP;
+    p->gfx_desc.DepthStencilState.FrontFace.StencilFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    p->gfx_desc.DepthStencilState.BackFace = p->gfx_desc.DepthStencilState.FrontFace;
     p->gfx_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
 
     ptr = (const BYTE *)desc->pPipelineStateSubobjectStream;
@@ -807,8 +838,8 @@ HRESULT xs_pso_create_stream(struct xs_device *dev, const D3D12_PIPELINE_STATE_S
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS:
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS:
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS:
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS:
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS:
+        case 23: /* Scarlett D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS */
+        case 24: /* Scarlett D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS */
             payload_off = (off + 4 + 7) & ~7ull;
             payload_size = sizeof(D3D12_SHADER_BYTECODE);
             if (payload_off + payload_size <= desc->SizeInBytes)
@@ -820,8 +851,8 @@ HRESULT xs_pso_create_stream(struct xs_device *dev, const D3D12_PIPELINE_STATE_S
                 else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS) copy_shader_blob(bc, &p->hs);
                 else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS) copy_shader_blob(bc, &p->gs);
                 else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS) { copy_shader_blob(bc, &p->cs); p->is_compute = true; }
-                else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS) copy_shader_blob(bc, &p->as);
-                else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS) { copy_shader_blob(bc, &p->ms); p->is_mesh = true; }
+                else if (type == 23) copy_shader_blob(bc, &p->as);
+                else if (type == 24) { copy_shader_blob(bc, &p->ms); p->is_mesh = true; }
             }
             break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND:
@@ -901,27 +932,421 @@ HRESULT xs_pso_create_stream(struct xs_device *dev, const D3D12_PIPELINE_STATE_S
             payload_off = (off + 4 + 7) & ~7ull;
             payload_size = sizeof(D3D12_VIEW_INSTANCING_DESC);
             break;
+        case 26: /* D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2 */
+            payload_size = sizeof(D3D12_DEPTH_STENCIL_DESC1) + 4;
+            if (payload_off + sizeof(D3D12_DEPTH_STENCIL_DESC) <= desc->SizeInBytes)
+                memcpy(&p->gfx_desc.DepthStencilState, ptr + payload_off, sizeof(D3D12_DEPTH_STENCIL_DESC));
+            break;
+        case 27: /* D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1 */
+            payload_size = sizeof(D3D12_RASTERIZER_DESC);
+            if (payload_off + payload_size <= desc->SizeInBytes)
+                memcpy(&p->gfx_desc.RasterizerState, ptr + payload_off, payload_size);
+            break;
+        case 28: /* D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2 */
+            payload_size = sizeof(D3D12_RASTERIZER_DESC);
+            if (payload_off + payload_size <= desc->SizeInBytes)
+                memcpy(&p->gfx_desc.RasterizerState, ptr + payload_off, payload_size);
+            break;
         default:
             /* Stop cleanly on Xbox-extended stream subobjects; captured core shaders are preserved */
-            TRACE("Stopping stream parse at Xbox subobject type %#x\n", type);
+            WARN("Stopping stream parse at Xbox subobject type %#x (off=%#Ix/%#Ix)\n", type, off, desc->SizeInBytes);
             off = desc->SizeInBytes;
             continue;
         }
         off = (payload_off + payload_size + 7) & ~7ull;
     }
 
+    xs_device_enqueue_precompile(dev, p);
     *out = p;
     return S_OK;
 }
 
-/* Lazy host PSO materialization: compiles Scarlett FSSM -> SPIR-V on first Draw/Dispatch/DispatchMesh */
-ID3D12PipelineState *xs_pso_materialize(struct xs_pso *p)
+static UINT xs_vertex_format_byte_size(DXGI_FORMAT fmt)
+{
+    switch ((UINT)fmt)
+    {
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:
+    case DXGI_FORMAT_R32G32B32A32_UINT:
+    case DXGI_FORMAT_R32G32B32A32_SINT:
+        return 16;
+    case DXGI_FORMAT_R32G32B32_TYPELESS:
+    case DXGI_FORMAT_R32G32B32_FLOAT:
+    case DXGI_FORMAT_R32G32B32_UINT:
+    case DXGI_FORMAT_R32G32B32_SINT:
+        return 12;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_UINT:
+    case DXGI_FORMAT_R16G16B16A16_SNORM:
+    case DXGI_FORMAT_R16G16B16A16_SINT:
+    case DXGI_FORMAT_R32G32_TYPELESS:
+    case DXGI_FORMAT_R32G32_FLOAT:
+    case DXGI_FORMAT_R32G32_UINT:
+    case DXGI_FORMAT_R32G32_SINT:
+        return 8;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R10G10B10A2_UINT:
+    case DXGI_FORMAT_R11G11B10_FLOAT:
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_R8G8B8A8_UINT:
+    case DXGI_FORMAT_R8G8B8A8_SNORM:
+    case DXGI_FORMAT_R8G8B8A8_SINT:
+    case DXGI_FORMAT_R16G16_TYPELESS:
+    case DXGI_FORMAT_R16G16_FLOAT:
+    case DXGI_FORMAT_R16G16_UNORM:
+    case DXGI_FORMAT_R16G16_UINT:
+    case DXGI_FORMAT_R16G16_SNORM:
+    case DXGI_FORMAT_R16G16_SINT:
+    case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT:
+    case DXGI_FORMAT_R32_FLOAT:
+    case DXGI_FORMAT_R32_UINT:
+    case DXGI_FORMAT_R32_SINT:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+    case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
+        return 4;
+    case DXGI_FORMAT_R8G8_TYPELESS:
+    case DXGI_FORMAT_R8G8_UNORM:
+    case DXGI_FORMAT_R8G8_UINT:
+    case DXGI_FORMAT_R8G8_SNORM:
+    case DXGI_FORMAT_R8G8_SINT:
+    case DXGI_FORMAT_R16_TYPELESS:
+    case DXGI_FORMAT_R16_FLOAT:
+    case DXGI_FORMAT_D16_UNORM:
+    case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_R16_UINT:
+    case DXGI_FORMAT_R16_SNORM:
+    case DXGI_FORMAT_R16_SINT:
+    case DXGI_FORMAT_B5G6R5_UNORM:
+    case DXGI_FORMAT_B5G5R5A1_UNORM:
+    case DXGI_FORMAT_B4G4R4A4_UNORM:
+        return 2;
+    case DXGI_FORMAT_R8_TYPELESS:
+    case DXGI_FORMAT_R8_UNORM:
+    case DXGI_FORMAT_R8_UINT:
+    case DXGI_FORMAT_R8_SNORM:
+    case DXGI_FORMAT_R8_SINT:
+    case DXGI_FORMAT_A8_UNORM:
+        return 1;
+    default:
+        return 4;
+    }
+}
+
+/* Remap D3D12_INPUT_ELEMENT_DESC array to match raw SPIR-V Location indices (= ISG1.reg),
+ * because vkd3d assigns location = element_index when VS is raw SPIR-V without DXBC ISGN. */
+static UINT remap_input_layout_for_spirv_vs(const void *vs_dxbc, SIZE_T vs_dxbc_sz,
+        const D3D12_INPUT_ELEMENT_DESC *in_elems, UINT in_count,
+        D3D12_INPUT_ELEMENT_DESC *out_elems, UINT out_cap)
+{
+    struct xs_sig_elem sig[XS_MAX_SIG_ELEMS];
+    UINT32 sig_count = 0;
+    UINT slot_off[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
+    UINT resolved_off[32];
+    bool have[32];
+    UINT i, s, max_reg = 0;
+    bool any = false, changed = false;
+
+    if (!vs_dxbc || !in_elems || !in_count || in_count > 32 || out_cap < 32)
+        return 0;
+    if (!xs_dxbc_parse_input_sig(vs_dxbc, vs_dxbc_sz, sig, &sig_count) || !sig_count)
+        return 0;
+
+    memset(slot_off, 0, sizeof(slot_off));
+    memset(have, 0, sizeof(have));
+    for (i = 0; i < in_count; ++i)
+    {
+        UINT slot = in_elems[i].InputSlot;
+        UINT sz = xs_vertex_format_byte_size(in_elems[i].Format);
+        UINT align_to = sz < 4u ? sz : 4u;
+        if (slot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) slot = 0;
+        if (in_elems[i].AlignedByteOffset != D3D12_APPEND_ALIGNED_ELEMENT)
+            resolved_off[i] = in_elems[i].AlignedByteOffset;
+        else
+            resolved_off[i] = (slot_off[slot] + align_to - 1u) & ~(align_to - 1u);
+        slot_off[slot] = resolved_off[i] + sz;
+    }
+
+    for (s = 0; s < sig_count; ++s)
+    {
+        UINT32 reg = sig[s].reg;
+        if (sig[s].system_value != 0 || reg >= 32)
+            continue;
+        for (i = 0; i < in_count; ++i)
+        {
+            if (in_elems[i].SemanticName
+                    && lstrcmpiA(in_elems[i].SemanticName, sig[s].semantic_name) == 0
+                    && in_elems[i].SemanticIndex == sig[s].semantic_index)
+            {
+                out_elems[reg] = in_elems[i];
+                out_elems[reg].AlignedByteOffset = resolved_off[i];
+                have[reg] = true;
+                if (reg > max_reg) max_reg = reg;
+                if (reg != i) changed = true;
+                any = true;
+                break;
+            }
+        }
+    }
+
+    if (!any) return 0;
+
+    for (i = 0; i <= max_reg; ++i)
+    {
+        if (!have[i])
+        {
+            out_elems[i] = in_elems[0];
+            out_elems[i].AlignedByteOffset = resolved_off[0];
+            changed = true;
+        }
+    }
+
+    if (changed || (max_reg + 1u) != in_count)
+    {
+        TRACE("Remapped VS InputLayout (%u -> %u elems) by ISG1 semantics:\n", in_count, max_reg + 1u);
+        for (i = 0; i <= max_reg; ++i)
+            TRACE("  loc %u <- %s%u fmt=%u slot=%u off=%u (matched=%u)\n",
+                    i, out_elems[i].SemanticName, out_elems[i].SemanticIndex,
+                    (UINT)out_elems[i].Format, out_elems[i].InputSlot,
+                    out_elems[i].AlignedByteOffset, have[i] ? 1u : 0u);
+    }
+    return max_reg + 1u;
+}
+
+static bool xs_is_integer_rt_format(DXGI_FORMAT fmt)
+{
+    switch ((UINT)fmt)
+    {
+    case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_SINT:
+    case DXGI_FORMAT_R32G32B32_UINT:    case DXGI_FORMAT_R32G32B32_SINT:
+    case DXGI_FORMAT_R16G16B16A16_UINT: case DXGI_FORMAT_R16G16B16A16_SINT:
+    case DXGI_FORMAT_R32G32_UINT:       case DXGI_FORMAT_R32G32_SINT:
+    case DXGI_FORMAT_R10G10B10A2_UINT:
+    case DXGI_FORMAT_R8G8B8A8_UINT:     case DXGI_FORMAT_R8G8B8A8_SINT:
+    case DXGI_FORMAT_R16G16_UINT:       case DXGI_FORMAT_R16G16_SINT:
+    case DXGI_FORMAT_R32_UINT:          case DXGI_FORMAT_R32_SINT:
+    case DXGI_FORMAT_R8G8_UINT:         case DXGI_FORMAT_R8G8_SINT:
+    case DXGI_FORMAT_R16_UINT:          case DXGI_FORMAT_R16_SINT:
+    case DXGI_FORMAT_R8_UINT:           case DXGI_FORMAT_R8_SINT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static D3D12_BLEND xs_remap_a8_blend_factor(D3D12_BLEND b)
+{
+    if (b == D3D12_BLEND_DEST_ALPHA) return D3D12_BLEND_DEST_COLOR;
+    if (b == D3D12_BLEND_INV_DEST_ALPHA) return D3D12_BLEND_INV_DEST_COLOR;
+    return b;
+}
+
+static UINT32 xs_fixup_host_blend_for_rt_formats(D3D12_BLEND_DESC *blend,
+        const DXGI_FORMAT rtv_formats[8], UINT num_rts)
+{
+    UINT32 a8_mask = 0;
+    bool need_indep = false;
+    UINT i, n = num_rts < 8 ? num_rts : 8;
+
+    for (i = 0; i < n; ++i)
+    {
+        if (rtv_formats[i] == DXGI_FORMAT_A8_UNORM)
+        {
+            a8_mask |= (1u << i);
+            if (n > 1) need_indep = true;
+        }
+        else if (xs_is_integer_rt_format(rtv_formats[i]))
+        {
+            const D3D12_RENDER_TARGET_BLEND_DESC *src = &blend->RenderTarget[blend->IndependentBlendEnable ? i : 0];
+            if (src->BlendEnable) need_indep = true;
+        }
+    }
+
+    if (need_indep && !blend->IndependentBlendEnable)
+    {
+        blend->IndependentBlendEnable = TRUE;
+        for (i = 1; i < 8; ++i)
+            blend->RenderTarget[i] = blend->RenderTarget[0];
+    }
+
+    for (i = 0; i < n; ++i)
+    {
+        D3D12_RENDER_TARGET_BLEND_DESC *rt = &blend->RenderTarget[blend->IndependentBlendEnable ? i : 0];
+        if (rtv_formats[i] == DXGI_FORMAT_A8_UNORM)
+        {
+            /* Vulkan backs DXGI_FORMAT_A8_UNORM with VK_FORMAT_R8_UNORM: map alpha blend/mask onto red */
+            rt->RenderTargetWriteMask = (rt->RenderTargetWriteMask & D3D12_COLOR_WRITE_ENABLE_ALPHA)
+                    ? D3D12_COLOR_WRITE_ENABLE_ALL : 0;
+            if (rt->BlendEnable)
+            {
+                rt->SrcBlend = xs_remap_a8_blend_factor(rt->SrcBlendAlpha);
+                rt->DestBlend = xs_remap_a8_blend_factor(rt->DestBlendAlpha);
+                rt->BlendOp = rt->BlendOpAlpha;
+            }
+        }
+        else if (xs_is_integer_rt_format(rtv_formats[i]))
+        {
+            rt->BlendEnable = FALSE;
+        }
+    }
+    return a8_mask;
+}
+
+static ID3D12PipelineState *materialize_graphics_pso(struct xs_pso *p, bool want_rect_gs, bool *built_rect_gs_out)
+{
+    void *vs_spv = NULL, *ps_spv = NULL, *gs_spv = NULL;
+    SIZE_T vs_sz = 0, ps_sz = 0, gs_sz = 0;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC gd = p->gfx_desc;
+    D3D12_INPUT_ELEMENT_DESC remapped_elems[32];
+    UINT remapped_cnt = 0;
+    UINT32 a8_rt_mask;
+    ID3D12PipelineState *out_pso = NULL;
+    HRESULT hr;
+
+    if (built_rect_gs_out) *built_rect_gs_out = false;
+    gd.pRootSignature = p->rs && p->rs->host_rs ? p->rs->host_rs : p->dev->direct_heap_rs;
+    a8_rt_mask = xs_fixup_host_blend_for_rt_formats(&gd.BlendState, gd.RTVFormats, gd.NumRenderTargets);
+
+    /* Map Xbox extended PrimitiveTopologyType (19=RECTANGLES, 32=QUADS) to host TRIANGLE */
+    if ((UINT)gd.PrimitiveTopologyType == 19u)
+    {
+        want_rect_gs = true;
+        gd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    }
+    else if ((UINT)gd.PrimitiveTopologyType == 32u)
+    {
+        gd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    }
+
+    if (xs_shader_compile_stage(p->vs.data, p->vs.size, XS_STAGE_VS, p->rs, &vs_spv, &vs_sz))
+    {
+        gd.VS.pShaderBytecode = vs_spv;
+        gd.VS.BytecodeLength = vs_sz;
+    }
+    else
+    {
+        gd.VS.pShaderBytecode = p->vs.data;
+        gd.VS.BytecodeLength = p->vs.size;
+    }
+
+    if (p->ps.data && p->ps.size && xs_shader_compile_stage_ex(p->ps.data, p->ps.size, XS_STAGE_PS, p->rs, a8_rt_mask, &ps_spv, &ps_sz))
+    {
+        gd.PS.pShaderBytecode = ps_spv;
+        gd.PS.BytecodeLength = ps_sz;
+    }
+    else
+    {
+        gd.PS.pShaderBytecode = p->ps.data;
+        gd.PS.BytecodeLength = p->ps.size;
+    }
+
+    gd.HS.pShaderBytecode = p->hs.data; gd.HS.BytecodeLength = p->hs.size;
+    gd.DS.pShaderBytecode = p->ds.data; gd.DS.BytecodeLength = p->ds.size;
+    gd.GS.pShaderBytecode = p->gs.data; gd.GS.BytecodeLength = p->gs.size;
+
+    if (want_rect_gs && !p->gs.data
+            && xs_shader_build_rectlist_gs(p->vs.data, p->vs.size, p->ps.data, p->ps.size, &gs_spv, &gs_sz))
+    {
+        gd.GS.pShaderBytecode = gs_spv;
+        gd.GS.BytecodeLength = gs_sz;
+        if (built_rect_gs_out) *built_rect_gs_out = true;
+    }
+
+    if (vs_spv && p->input_elems && p->num_input_elems)
+        remapped_cnt = remap_input_layout_for_spirv_vs(p->vs.data, p->vs.size,
+                p->input_elems, p->num_input_elems, remapped_elems, ARRAY_SIZE(remapped_elems));
+
+    if (remapped_cnt)
+    {
+        gd.InputLayout.pInputElementDescs = remapped_elems;
+        gd.InputLayout.NumElements = remapped_cnt;
+    }
+    else
+    {
+        gd.InputLayout.pInputElementDescs = p->input_elems;
+        gd.InputLayout.NumElements = p->num_input_elems;
+    }
+    gd.CachedPSO.pCachedBlob = NULL;
+    gd.CachedPSO.CachedBlobSizeInBytes = 0;
+
+    hr = ID3D12Device2_CreateGraphicsPipelineState(p->dev->host_dev, &gd,
+            &IID_ID3D12PipelineState, (void **)&out_pso);
+    if (FAILED(hr) && gs_spv)
+    {
+        WARN("Graphics PSO with synthesized RECTLIST GS failed hr=%#x, retrying without GS\n", (unsigned)hr);
+        gd.GS.pShaderBytecode = NULL;
+        gd.GS.BytecodeLength = 0;
+        if (built_rect_gs_out) *built_rect_gs_out = false;
+        hr = ID3D12Device2_CreateGraphicsPipelineState(p->dev->host_dev, &gd,
+                &IID_ID3D12PipelineState, (void **)&out_pso);
+    }
+    if (vs_spv) HeapFree(GetProcessHeap(), 0, vs_spv);
+    if (ps_spv) HeapFree(GetProcessHeap(), 0, ps_spv);
+    if (gs_spv) HeapFree(GetProcessHeap(), 0, gs_spv);
+    if (FAILED(hr))
+    {
+        WARN("Lazy graphics PSO host compile failed hr=%#x (rect_gs=%u)\n", (unsigned)hr, want_rect_gs ? 1u : 0u);
+        return NULL;
+    }
+    return out_pso;
+}
+
+static inline CRITICAL_SECTION *xs_pso_lock_for(struct xs_pso *p)
+{
+    return &p->compile_lock;
+}
+
+ID3D12PipelineState *xs_pso_materialize_rect(struct xs_pso *p)
+{
+    CRITICAL_SECTION *lk;
+    if (!p || p->is_compute || p->is_mesh || !p->vs.data || !p->vs.size)
+        return xs_pso_materialize(p);
+    if (p->host_pso && p->has_rect_gs)
+        return p->host_pso;
+    if (p->host_rect_pso)
+        return p->host_rect_pso;
+    lk = xs_pso_lock_for(p);
+    EnterCriticalSection(lk);
+    if (!p->host_rect_pso && !(p->has_rect_gs && p->host_pso) && !p->rect_compile_attempted)
+    {
+        bool built = false;
+        ID3D12PipelineState *rpso = materialize_graphics_pso(p, true, &built);
+        if (!built && rpso && !p->host_pso)
+            InterlockedExchangePointer((void * volatile *)&p->host_pso, rpso);
+        else
+            InterlockedExchangePointer((void * volatile *)&p->host_rect_pso, rpso);
+        p->rect_compile_attempted = true;
+    }
+    LeaveCriticalSection(lk);
+    return p->host_rect_pso ? p->host_rect_pso : xs_pso_materialize(p);
+}
+
+/* Core host PSO materialization (shared by demand Draw/Dispatch and background precompile pool) */
+static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p)
 {
     HRESULT hr;
+    CRITICAL_SECTION *lk;
+    ID3D12PipelineState *new_pso = NULL;
     if (!p) return NULL;
     if (p->host_pso) return p->host_pso;
-    if (p->compile_attempted) return NULL;
-    p->compile_attempted = true;
+    lk = xs_pso_lock_for(p);
+    EnterCriticalSection(lk);
+    if (p->host_pso || InterlockedCompareExchange(&p->compile_done, 0, 0))
+    {
+        ID3D12PipelineState *res = p->host_pso;
+        LeaveCriticalSection(lk);
+        return res;
+    }
 
     if (p->is_compute && p->cs.data && p->cs.size)
     {
@@ -942,122 +1367,392 @@ ID3D12PipelineState *xs_pso_materialize(struct xs_pso *p)
         cd.CachedPSO.pCachedBlob = NULL;
         cd.CachedPSO.CachedBlobSizeInBytes = 0;
         hr = ID3D12Device2_CreateComputePipelineState(p->dev->host_dev, &cd,
-                &IID_ID3D12PipelineState, (void **)&p->host_pso);
+                &IID_ID3D12PipelineState, (void **)&new_pso);
         if (cs_spv) HeapFree(GetProcessHeap(), 0, cs_spv);
         if (FAILED(hr))
         {
             WARN("Lazy compute PSO host compile failed hr=%#x\n", (unsigned)hr);
             p->compile_failed = true;
         }
+        else
+        {
+            InterlockedExchangePointer((void * volatile *)&p->host_pso, new_pso);
+        }
     }
     else if (p->is_mesh && p->ms.data && p->ms.size)
     {
         void *ms_spv = NULL, *ps_spv = NULL, *as_spv = NULL;
         SIZE_T ms_sz = 0, ps_sz = 0, as_sz = 0;
-        struct
-        {
-            UINT32 t_rs;  UINT32 pad0; ID3D12RootSignature *rs;
-            UINT32 t_ms;  UINT32 pad1; D3D12_SHADER_BYTECODE ms;
-            UINT32 t_ps;  UINT32 pad2; D3D12_SHADER_BYTECODE ps;
-            UINT32 t_rt;  struct D3D12_RT_FORMAT_ARRAY rtf;
-            UINT32 t_dsv; DXGI_FORMAT dsv;
-            UINT32 t_bl;  D3D12_BLEND_DESC blend;
-            UINT32 t_ras; D3D12_RASTERIZER_DESC rast;
-            UINT32 t_ds;  D3D12_DEPTH_STENCIL_DESC ds;
-            UINT32 t_sd;  DXGI_SAMPLE_DESC sd;
-        } stream;
+        BYTE stream_buf[1024];
+        SIZE_T pos = 0;
         D3D12_PIPELINE_STATE_STREAM_DESC sdesc;
+        D3D12_BLEND_DESC blend = p->gfx_desc.BlendState;
+        D3D12_RASTERIZER_DESC rast = p->gfx_desc.RasterizerState;
+        D3D12_DEPTH_STENCIL_DESC ds = p->gfx_desc.DepthStencilState;
+        DXGI_SAMPLE_DESC sd = p->gfx_desc.SampleDesc;
+        struct D3D12_RT_FORMAT_ARRAY rtf;
+        ID3D12RootSignature *host_rs;
+        D3D12_SHADER_BYTECODE bc;
+        UINT32 a8_rt_mask;
 
-        memset(&stream, 0, sizeof(stream));
+#define PUSH_SUBOBJ(type_enum, val_var, val_align) do { \
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE _t = (type_enum); \
+    SIZE_T _start = (sizeof(_t) + (val_align) - 1u) & ~((val_align) - 1u); \
+    SIZE_T _pkt = (_start + sizeof(val_var) + sizeof(void *) - 1u) & ~(sizeof(void *) - 1u); \
+    if (pos + _pkt <= sizeof(stream_buf)) { \
+        memcpy(stream_buf + pos, &_t, sizeof(_t)); \
+        memcpy(stream_buf + pos + _start, &(val_var), sizeof(val_var)); \
+        pos += _pkt; \
+    } \
+} while (0)
+
+        memset(stream_buf, 0, sizeof(stream_buf));
+        memset(&rtf, 0, sizeof(rtf));
+        if (p->gfx_desc.NumRenderTargets > 8) rtf.NumRenderTargets = 8;
+        else rtf.NumRenderTargets = p->gfx_desc.NumRenderTargets;
+        memcpy(rtf.RTFormats, p->gfx_desc.RTVFormats, sizeof(rtf.RTFormats));
+        if (!sd.Count) sd.Count = 1;
+        a8_rt_mask = xs_fixup_host_blend_for_rt_formats(&blend, rtf.RTFormats, rtf.NumRenderTargets);
+
         xs_shader_compile_stage(p->ms.data, p->ms.size, XS_STAGE_MS, p->rs, &ms_spv, &ms_sz);
         if (p->ps.data && p->ps.size)
-            xs_shader_compile_stage(p->ps.data, p->ps.size, XS_STAGE_PS, p->rs, &ps_spv, &ps_sz);
+            xs_shader_compile_stage_ex(p->ps.data, p->ps.size, XS_STAGE_PS, p->rs, a8_rt_mask, &ps_spv, &ps_sz);
         if (p->as.data && p->as.size)
             xs_shader_compile_stage(p->as.data, p->as.size, XS_STAGE_AS, p->rs, &as_spv, &as_sz);
 
-        stream.t_rs = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE;
-        stream.rs   = p->rs && p->rs->host_rs ? p->rs->host_rs : p->dev->direct_heap_rs;
-        stream.t_ms = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS;
-        stream.ms.pShaderBytecode = ms_spv ? ms_spv : p->ms.data;
-        stream.ms.BytecodeLength  = ms_spv ? ms_sz  : p->ms.size;
-        stream.t_ps = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS;
-        stream.ps.pShaderBytecode = ps_spv ? ps_spv : p->ps.data;
-        stream.ps.BytecodeLength  = ps_spv ? ps_sz  : p->ps.size;
-        stream.t_rt = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS;
-        stream.rtf.NumRenderTargets = p->gfx_desc.NumRenderTargets;
-        memcpy(stream.rtf.RTFormats, p->gfx_desc.RTVFormats, sizeof(stream.rtf.RTFormats));
-        stream.t_dsv = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT;
-        stream.dsv   = p->gfx_desc.DSVFormat;
-        stream.t_bl  = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND;
-        stream.blend = p->gfx_desc.BlendState;
-        stream.t_ras = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER;
-        stream.rast  = p->gfx_desc.RasterizerState;
-        stream.t_ds  = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL;
-        stream.ds    = p->gfx_desc.DepthStencilState;
-        stream.t_sd  = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC;
-        stream.sd    = p->gfx_desc.SampleDesc;
-        if (!stream.sd.Count) stream.sd.Count = 1;
+        host_rs = p->rs && p->rs->host_rs ? p->rs->host_rs : p->dev->direct_heap_rs;
+        PUSH_SUBOBJ(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, host_rs, __alignof__(host_rs));
 
-        sdesc.SizeInBytes = sizeof(stream);
-        sdesc.pPipelineStateSubobjectStream = &stream;
+        if (as_spv || (p->as.data && p->as.size))
+        {
+            bc.pShaderBytecode = as_spv ? as_spv : p->as.data;
+            bc.BytecodeLength  = as_spv ? as_sz  : p->as.size;
+            PUSH_SUBOBJ(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, bc, __alignof__(bc));
+        }
+
+        bc.pShaderBytecode = ms_spv ? ms_spv : p->ms.data;
+        bc.BytecodeLength  = ms_spv ? ms_sz  : p->ms.size;
+        PUSH_SUBOBJ(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, bc, __alignof__(bc));
+
+        if (ps_spv || (p->ps.data && p->ps.size))
+        {
+            bc.pShaderBytecode = ps_spv ? ps_spv : p->ps.data;
+            bc.BytecodeLength  = ps_spv ? ps_sz  : p->ps.size;
+            PUSH_SUBOBJ(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, bc, __alignof__(bc));
+        }
+
+        PUSH_SUBOBJ(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, rtf, __alignof__(rtf));
+        if (p->gfx_desc.DSVFormat != DXGI_FORMAT_UNKNOWN)
+        {
+            DXGI_FORMAT dsv = p->gfx_desc.DSVFormat;
+            PUSH_SUBOBJ(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, dsv, __alignof__(dsv));
+        }
+        PUSH_SUBOBJ(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend, __alignof__(blend));
+        PUSH_SUBOBJ(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, rast, __alignof__(rast));
+        PUSH_SUBOBJ(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, ds, __alignof__(ds));
+        PUSH_SUBOBJ(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, sd, __alignof__(sd));
+#undef PUSH_SUBOBJ
+
+        sdesc.SizeInBytes = pos;
+        sdesc.pPipelineStateSubobjectStream = stream_buf;
         hr = ID3D12Device2_CreatePipelineState(p->dev->host_dev, &sdesc,
-                &IID_ID3D12PipelineState, (void **)&p->host_pso);
+                &IID_ID3D12PipelineState, (void **)&new_pso);
         if (ms_spv) HeapFree(GetProcessHeap(), 0, ms_spv);
         if (ps_spv) HeapFree(GetProcessHeap(), 0, ps_spv);
         if (as_spv) HeapFree(GetProcessHeap(), 0, as_spv);
         if (FAILED(hr))
         {
-            WARN("Lazy mesh PSO host compile failed hr=%#x\n", (unsigned)hr);
+            WARN("Lazy mesh PSO host compile failed hr=%#x (ms_sz=%Iu ps_sz=%Iu as_sz=%Iu nrt=%u dsv=%u)\n",
+                    (unsigned)hr, ms_sz, ps_sz, as_sz, rtf.NumRenderTargets, (UINT)p->gfx_desc.DSVFormat);
             p->compile_failed = true;
+        }
+        else
+        {
+            InterlockedExchangePointer((void * volatile *)&p->host_pso, new_pso);
         }
     }
     else if (!p->is_compute && !p->is_mesh && p->vs.data && p->vs.size)
     {
-        void *vs_spv = NULL, *ps_spv = NULL;
-        SIZE_T vs_sz = 0, ps_sz = 0;
-        D3D12_GRAPHICS_PIPELINE_STATE_DESC gd = p->gfx_desc;
-        gd.pRootSignature = p->rs && p->rs->host_rs ? p->rs->host_rs : p->dev->direct_heap_rs;
+        bool built_rect_gs = false;
+        new_pso = materialize_graphics_pso(p, (UINT)p->gfx_desc.PrimitiveTopologyType == 19u, &built_rect_gs);
+        p->has_rect_gs = built_rect_gs;
+        if (!new_pso) p->compile_failed = true;
+        else InterlockedExchangePointer((void * volatile *)&p->host_pso, new_pso);
+    }
+    InterlockedExchange(&p->compile_done, 1);
+    LeaveCriticalSection(lk);
+    EnterCriticalSection(&p->dev->pso_ready_lock);
+    WakeAllConditionVariable(&p->dev->pso_ready_cv);
+    LeaveCriticalSection(&p->dev->pso_ready_lock);
+    return p->host_pso;
+}
 
-        if (xs_shader_compile_stage(p->vs.data, p->vs.size, XS_STAGE_VS, p->rs, &vs_spv, &vs_sz))
+static bool xs_pso_is_screen_pass(const struct xs_pso *p)
+{
+    return p && !p->is_compute && !p->is_mesh && p->num_input_elems == 0
+            && !p->gfx_desc.DepthStencilState.DepthEnable;
+}
+
+static void xs_device_enqueue_ring(struct xs_device *dev, struct xs_pso *p, UINT32 ring_idx, bool wake_all)
+{
+    UINT32 next_tail, max_cap;
+    if (!dev || !p || ring_idx >= 4u || InterlockedCompareExchange(&dev->precompile_stop, 0, 0))
+        return;
+
+    max_cap = (ring_idx >= 2u) ? 65536u : 32768u;
+
+    EnterCriticalSection(&dev->precompile_lock);
+    if (!dev->precompile_rings[ring_idx].cap)
+    {
+        UINT32 init_cap = (ring_idx >= 2u) ? 4096u : 2048u;
+        dev->precompile_rings[ring_idx].items = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                init_cap * sizeof(struct xs_pso *));
+        if (!dev->precompile_rings[ring_idx].items)
         {
-            gd.VS.pShaderBytecode = vs_spv;
-            gd.VS.BytecodeLength = vs_sz;
+            LeaveCriticalSection(&dev->precompile_lock);
+            return;
+        }
+        dev->precompile_rings[ring_idx].cap = init_cap;
+    }
+    next_tail = (dev->precompile_rings[ring_idx].tail + 1u) & (dev->precompile_rings[ring_idx].cap - 1u);
+    if (next_tail == dev->precompile_rings[ring_idx].head)
+    {
+        if (dev->precompile_rings[ring_idx].cap < max_cap)
+        {
+            UINT32 new_cap = dev->precompile_rings[ring_idx].cap * 2u;
+            struct xs_pso **nq = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, new_cap * sizeof(*nq));
+            if (nq)
+            {
+                UINT32 cnt = 0, idx = dev->precompile_rings[ring_idx].head;
+                while (idx != dev->precompile_rings[ring_idx].tail)
+                {
+                    nq[cnt++] = dev->precompile_rings[ring_idx].items[idx];
+                    idx = (idx + 1u) & (dev->precompile_rings[ring_idx].cap - 1u);
+                }
+                HeapFree(GetProcessHeap(), 0, dev->precompile_rings[ring_idx].items);
+                dev->precompile_rings[ring_idx].items = nq;
+                dev->precompile_rings[ring_idx].head = 0;
+                dev->precompile_rings[ring_idx].tail = cnt;
+                dev->precompile_rings[ring_idx].cap = new_cap;
+                next_tail = (dev->precompile_rings[ring_idx].tail + 1u) & (new_cap - 1u);
+            }
+            else
+            {
+                LeaveCriticalSection(&dev->precompile_lock);
+                return;
+            }
         }
         else
         {
-            gd.VS.pShaderBytecode = p->vs.data;
-            gd.VS.BytecodeLength = p->vs.size;
-        }
-
-        if (p->ps.data && p->ps.size && xs_shader_compile_stage(p->ps.data, p->ps.size, XS_STAGE_PS, p->rs, &ps_spv, &ps_sz))
-        {
-            gd.PS.pShaderBytecode = ps_spv;
-            gd.PS.BytecodeLength = ps_sz;
-        }
-        else
-        {
-            gd.PS.pShaderBytecode = p->ps.data;
-            gd.PS.BytecodeLength = p->ps.size;
-        }
-
-        gd.HS.pShaderBytecode = p->hs.data; gd.HS.BytecodeLength = p->hs.size;
-        gd.DS.pShaderBytecode = p->ds.data; gd.DS.BytecodeLength = p->ds.size;
-        gd.GS.pShaderBytecode = p->gs.data; gd.GS.BytecodeLength = p->gs.size;
-        gd.InputLayout.pInputElementDescs = p->input_elems;
-        gd.InputLayout.NumElements = p->num_input_elems;
-        gd.CachedPSO.pCachedBlob = NULL;
-        gd.CachedPSO.CachedBlobSizeInBytes = 0;
-        hr = ID3D12Device2_CreateGraphicsPipelineState(p->dev->host_dev, &gd,
-                &IID_ID3D12PipelineState, (void **)&p->host_pso);
-        if (vs_spv) HeapFree(GetProcessHeap(), 0, vs_spv);
-        if (ps_spv) HeapFree(GetProcessHeap(), 0, ps_spv);
-        if (FAILED(hr))
-        {
-            WARN("Lazy graphics PSO host compile failed hr=%#x\n", (unsigned)hr);
-            p->compile_failed = true;
+            LeaveCriticalSection(&dev->precompile_lock);
+            return;
         }
     }
-    return p->host_pso;
+    xs_pso_AddRef(p);
+    dev->precompile_rings[ring_idx].items[dev->precompile_rings[ring_idx].tail] = p;
+    dev->precompile_rings[ring_idx].tail = next_tail;
+    InterlockedIncrement(&dev->precompile_enq[ring_idx]);
+    if (wake_all)
+        WakeAllConditionVariable(&dev->precompile_cv);
+    else
+        WakeConditionVariable(&dev->precompile_cv);
+    LeaveCriticalSection(&dev->precompile_lock);
+}
+
+void xs_device_on_frame_present(struct xs_device *dev)
+{
+    LONG drops;
+    if (!dev) return;
+    InterlockedExchange(&dev->frame_world_wait_ms, 0);
+    InterlockedExchange(&dev->frame_screen_wait_ms, 0);
+    drops = InterlockedExchange(&dev->frame_pso_drops, 0);
+    if (drops > 0)
+    {
+        static UINT64 last_log_frame = 0;
+        if (dev->dbg_present_count - last_log_frame >= 5 || last_log_frame == 0)
+        {
+            last_log_frame = dev->dbg_present_count;
+            WARN("ASYNC_PSO frame=%I64u drops=%ld screen=%ld/%ld world=%ld/%ld\n",
+                    dev->dbg_present_count, drops,
+                    dev->precompile_done[0], dev->precompile_enq[0],
+                    dev->precompile_done[1], dev->precompile_enq[1]);
+        }
+    }
+}
+
+/* Async-backed PSO materialization:
+ * - Fast path: already compiled -> lockless pointer return (0ns).
+ * - Cold path: promote PSO to URGENT worker ring and wait within a per-frame budget
+ *   (generous for menus/UI/lighting-LUT screen passes, capped at ~400ms/frame for 3D
+ *   mesh/compute draws so RAGE's 5s render-thread watchdog is never tripped while
+ *   16 background workers finish compiling the active scene pipelines). */
+ID3D12PipelineState *xs_pso_materialize(struct xs_pso *p)
+{
+    struct xs_device *dev;
+    ID3D12PipelineState *hp;
+    bool is_screen, in_3d;
+    LONG used_ms, budget_ms, max_wait;
+    ULONGLONG t0, deadline;
+
+    if (!p) return NULL;
+    hp = InterlockedCompareExchangePointer((void * volatile *)&p->host_pso, NULL, NULL);
+    if (hp) return hp;
+    if (InterlockedCompareExchange(&p->compile_done, 0, 0))
+        return p->host_pso;
+
+    dev = p->dev;
+    is_screen = xs_pso_is_screen_pass(p);
+    in_3d = (InterlockedCompareExchange(&dev->in_3d_world, 0, 0) != 0);
+
+    if (InterlockedCompareExchange(&p->urgent_queued, 1, 0) == 0)
+        xs_device_enqueue_ring(dev, p, is_screen ? 0u : 1u, true);
+
+    if (!in_3d)
+    {
+        budget_ms = 2500;
+        used_ms = InterlockedCompareExchange(&dev->frame_screen_wait_ms, 0, 0);
+        max_wait = (used_ms < budget_ms) ? (budget_ms - used_ms) : 0;
+    }
+    else if (is_screen)
+    {
+        budget_ms = 2000;
+        used_ms = InterlockedCompareExchange(&dev->frame_screen_wait_ms, 0, 0);
+        max_wait = (used_ms < budget_ms) ? (budget_ms - used_ms) : 0;
+    }
+    else
+    {
+        budget_ms = 350;
+        used_ms = InterlockedCompareExchange(&dev->frame_world_wait_ms, 0, 0);
+        max_wait = (used_ms < budget_ms) ? (budget_ms - used_ms) : 0;
+        if (max_wait > 80) max_wait = 80;
+    }
+
+    if (max_wait > 0)
+    {
+        t0 = GetTickCount64();
+        deadline = t0 + (ULONGLONG)max_wait;
+        EnterCriticalSection(&dev->pso_ready_lock);
+        while (!p->host_pso && !InterlockedCompareExchange(&p->compile_done, 0, 0))
+        {
+            ULONGLONG now = GetTickCount64();
+            if (now >= deadline) break;
+            SleepConditionVariableCS(&dev->pso_ready_cv, &dev->pso_ready_lock, (DWORD)(deadline - now));
+        }
+        LeaveCriticalSection(&dev->pso_ready_lock);
+        {
+            LONG waited = (LONG)(GetTickCount64() - t0);
+            if (waited > 0)
+            {
+                if (!in_3d || is_screen)
+                    InterlockedExchangeAdd(&dev->frame_screen_wait_ms, waited);
+                else
+                    InterlockedExchangeAdd(&dev->frame_world_wait_ms, waited);
+            }
+        }
+    }
+
+    hp = InterlockedCompareExchangePointer((void * volatile *)&p->host_pso, NULL, NULL);
+    if (hp) return hp;
+    if (!InterlockedCompareExchange(&p->compile_done, 0, 0))
+        InterlockedIncrement(&dev->frame_pso_drops);
+    return NULL;
+}
+
+static struct xs_pso *xs_precompile_pop_ring(struct xs_device *dev, UINT32 ring_idx)
+{
+    UINT32 head = dev->precompile_rings[ring_idx].head;
+    if (head == dev->precompile_rings[ring_idx].tail)
+        return NULL;
+    {
+        struct xs_pso *p = dev->precompile_rings[ring_idx].items[head];
+        dev->precompile_rings[ring_idx].items[head] = NULL;
+        dev->precompile_rings[ring_idx].head = (head + 1u) & (dev->precompile_rings[ring_idx].cap - 1u);
+        return p;
+    }
+}
+
+static DWORD WINAPI xs_precompile_worker_proc(void *arg)
+{
+    struct xs_device *dev;
+    UINT32 role;
+    {
+        const struct { struct xs_device *dev; UINT32 role; } *wa = arg;
+        dev = wa->dev;
+        role = wa->role;
+    }
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    for (;;)
+    {
+        struct xs_pso *p = NULL;
+        UINT32 popped_ring = 0u;
+        bool in_3d;
+
+        EnterCriticalSection(&dev->precompile_lock);
+        for (;;)
+        {
+            if (InterlockedCompareExchange(&dev->precompile_stop, 0, 0))
+                break;
+            in_3d = (InterlockedCompareExchange(&dev->in_3d_world, 0, 0) != 0);
+
+            /* Urgent rings ALWAYS take top priority */
+            if ((p = xs_precompile_pop_ring(dev, 0u))) { popped_ring = 0u; break; }
+            if ((p = xs_precompile_pop_ring(dev, 1u))) { popped_ring = 1u; break; }
+
+            /* Speculative precompile runs ONLY during loading (!in_3d) and NEVER on dedicated urgent workers */
+            if (!in_3d && role != 0u)
+            {
+                UINT32 r_a = (role == 2u) ? 3u : 2u;
+                UINT32 r_b = (role == 2u) ? 2u : 3u;
+                if ((p = xs_precompile_pop_ring(dev, r_a))) { popped_ring = r_a; break; }
+                if ((p = xs_precompile_pop_ring(dev, r_b))) { popped_ring = r_b; break; }
+            }
+
+            SleepConditionVariableCS(&dev->precompile_cv, &dev->precompile_lock, INFINITE);
+        }
+        LeaveCriticalSection(&dev->precompile_lock);
+
+        if (InterlockedCompareExchange(&dev->precompile_stop, 0, 0) && !p)
+            break;
+
+        if (p)
+        {
+            if (p->hdr.m_RefCount > 1 && !p->host_pso && !InterlockedCompareExchange(&p->compile_done, 0, 0))
+            {
+                xs_pso_materialize_internal(p);
+                {
+                    LONG d = InterlockedIncrement(&dev->precompile_done[popped_ring]);
+                    if (popped_ring <= 1u && (d % 200 == 0 || d == dev->precompile_enq[popped_ring]))
+                    {
+                        WARN("URGENT_STAT screen=%ld/%ld world=%ld/%ld pre_mesh=%ld/%ld pre_cs=%ld/%ld\n",
+                                dev->precompile_done[0], dev->precompile_enq[0],
+                                dev->precompile_done[1], dev->precompile_enq[1],
+                                dev->precompile_done[2], dev->precompile_enq[2],
+                                dev->precompile_done[3], dev->precompile_enq[3]);
+                    }
+                    else if (popped_ring >= 2u && d % 1000 == 0)
+                    {
+                        WARN("PRECOMPILE_STAT pre_mesh=%ld/%ld pre_cs=%ld/%ld\n",
+                                dev->precompile_done[2], dev->precompile_enq[2],
+                                dev->precompile_done[3], dev->precompile_enq[3]);
+                    }
+                }
+            }
+            xs_pso_Release(p);
+        }
+    }
+    return 0;
+}
+
+static void xs_device_enqueue_precompile(struct xs_device *dev, struct xs_pso *p)
+{
+    if (!dev || !p || InterlockedCompareExchange(&dev->in_3d_world, 0, 0))
+        return;
+    /* Only speculatively warm mesh & compute PSOs during loading; regular graphics PSOs
+     * compile on first use in <20ms via URGENT rings without bloating the 84k queue. */
+    if (p->is_mesh)
+        xs_device_enqueue_ring(dev, p, 2u, false);
+    else if (p->is_compute)
+        xs_device_enqueue_ring(dev, p, 3u, false);
 }
 
 /* ============================================================================
@@ -1147,8 +1842,29 @@ HRESULT xs_cmd_sig_create(struct xs_device *dev, const D3D12_COMMAND_SIGNATURE_D
     s->dev = dev;
     xs_device_addref(dev);
     s->desc = *desc;
-    ID3D12Device2_CreateCommandSignature(dev->host_dev, desc, rs ? rs->host_rs : NULL,
-            &IID_ID3D12CommandSignature, (void **)&s->host_sig);
+    {
+        D3D12_COMMAND_SIGNATURE_DESC host_desc = *desc;
+        D3D12_INDIRECT_ARGUMENT_DESC *args_copy = NULL;
+        UINT i;
+        if (desc->NumArgumentDescs && desc->pArgumentDescs)
+        {
+            args_copy = HeapAlloc(GetProcessHeap(), 0, desc->NumArgumentDescs * sizeof(*args_copy));
+            if (args_copy)
+            {
+                memcpy(args_copy, desc->pArgumentDescs, desc->NumArgumentDescs * sizeof(*args_copy));
+                for (i = 0; i < desc->NumArgumentDescs; ++i)
+                {
+                    /* Scarlett indirect argument 0x69 (105): single-pass compute dispatch (stride 12: x, y, z) */
+                    if ((UINT)args_copy[i].Type == 105u)
+                        args_copy[i].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+                }
+                host_desc.pArgumentDescs = args_copy;
+            }
+        }
+        ID3D12Device2_CreateCommandSignature(dev->host_dev, &host_desc, rs ? rs->host_rs : NULL,
+                &IID_ID3D12CommandSignature, (void **)&s->host_sig);
+        HeapFree(GetProcessHeap(), 0, args_copy);
+    }
     if (out) *out = s;
     else xs_cs_Release(s);
     return S_OK;
@@ -1254,11 +1970,48 @@ void xs_device_release(struct xs_device *dev)
     r = (ULONG)InterlockedDecrement(&dev->hdr.m_RefCount);
     if (!r)
     {
+        InterlockedExchange(&dev->precompile_stop, 1);
+        EnterCriticalSection(&dev->precompile_lock);
+        WakeAllConditionVariable(&dev->precompile_cv);
+        LeaveCriticalSection(&dev->precompile_lock);
+        if (dev->precompile_thread_count)
+        {
+            UINT ti;
+            WaitForMultipleObjects(dev->precompile_thread_count, dev->precompile_threads, TRUE, 5000);
+            for (ti = 0; ti < dev->precompile_thread_count; ++ti)
+                if (dev->precompile_threads[ti]) CloseHandle(dev->precompile_threads[ti]);
+            dev->precompile_thread_count = 0;
+        }
+        {
+            UINT ri;
+            for (ri = 0; ri < 4; ++ri)
+            {
+                if (dev->precompile_rings[ri].items)
+                {
+                    HeapFree(GetProcessHeap(), 0, dev->precompile_rings[ri].items);
+                    dev->precompile_rings[ri].items = NULL;
+                }
+            }
+        }
+        DeleteCriticalSection(&dev->precompile_lock);
+        DeleteCriticalSection(&dev->pso_ready_lock);
+        xs_device_release_detached_heaps(dev);
+        xs_device_release_raw_placed_resources(dev);
+        xs_device_drain_retired_resources(dev, true);
+        if (dev->tex_upload_buf)
+        {
+            if (dev->tex_upload_ptr) ID3D12Resource_Unmap(dev->tex_upload_buf, 0, NULL);
+            ID3D12Resource_Release(dev->tex_upload_buf);
+        }
+        if (dev->null_uav_buf) ID3D12Resource_Release(dev->null_uav_buf);
+        if (dev->tex_upload_fence) ID3D12Fence_Release(dev->tex_upload_fence);
+        if (dev->tex_upload_event) CloseHandle(dev->tex_upload_event);
         if (dev->transient_buf)
         {
             if (dev->transient_ptr) ID3D12Resource_Unmap(dev->transient_buf, 0, NULL);
             ID3D12Resource_Release(dev->transient_buf);
         }
+        if (dev->transient_fence) ID3D12Fence_Release(dev->transient_fence);
         if (dev->direct_heap_rs) ID3D12RootSignature_Release(dev->direct_heap_rs);
         if (dev->null_cbv_res) ID3D12Resource_Release(dev->null_cbv_res);
         if (dev->host_dev) ID3D12Device2_Release(dev->host_dev);
@@ -1266,6 +2019,13 @@ void xs_device_release(struct xs_device *dev)
         if (dev->va_nodes) HeapFree(GetProcessHeap(), 0, dev->va_nodes);
         if (dev->desc_heaps) HeapFree(GetProcessHeap(), 0, dev->desc_heaps);
         xs_priv_destroy(&dev->priv);
+        {
+            UINT pi;
+            for (pi = 0; pi < ARRAY_SIZE(dev->pso_locks); ++pi)
+                DeleteCriticalSection(&dev->pso_locks[pi]);
+        }
+        DeleteCriticalSection(&dev->desc_lock);
+        DeleteCriticalSection(&dev->upload_lock);
         DeleteCriticalSection(&dev->lock);
         HeapFree(GetProcessHeap(), 0, dev);
     }
@@ -1904,12 +2664,12 @@ static HRESULT WINAPI xs_dev_SetDebugErrorFilterX(struct xs_device *dev, UINT id
 static void WINAPI xs_dev_CreatePlacedRawShaderResourceViewX(struct xs_device *dev, const D3D12_RESOURCE_DESC *rdesc,
         const D3D12XBOX_SHADER_RESOURCE_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst)
 {
-    xs_desc_create_placed_srv_x(dev, NULL, desc, dst);
+    xs_desc_create_placed_raw_srv_x(dev, rdesc, desc, dst);
 }
 static void WINAPI xs_dev_CreatePlacedRawUnorderedAccessViewX(struct xs_device *dev, const D3D12_RESOURCE_DESC *rdesc,
         const D3D12XBOX_UNORDERED_ACCESS_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst)
 {
-    xs_desc_create_placed_uav_x(dev, NULL, desc, dst);
+    xs_desc_create_placed_raw_uav_x(dev, rdesc, desc, dst);
 }
 static HRESULT WINAPI xs_dev_SetGpuMemoryPriorityX(struct xs_device *dev, UINT pri) { return S_OK; }
 static HRESULT WINAPI xs_dev_CreateCommandListX(struct xs_device *dev, const D3D12XBOX_COMMAND_LIST_DESC *xdesc,
@@ -2372,6 +3132,17 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     dev->m_OutOfLineFlags = 1; /* CRITICAL: forces inlined CreateCBV & CopyDescriptorsSimple out-of-line! */
     xs_priv_init(&dev->priv);
     InitializeCriticalSection(&dev->lock);
+    InitializeCriticalSection(&dev->upload_lock);
+    InitializeCriticalSection(&dev->desc_lock);
+    {
+        UINT pi;
+        for (pi = 0; pi < ARRAY_SIZE(dev->pso_locks); ++pi)
+            InitializeCriticalSection(&dev->pso_locks[pi]);
+    }
+    InitializeCriticalSection(&dev->precompile_lock);
+    InitializeConditionVariable(&dev->precompile_cv);
+    InitializeCriticalSection(&dev->pso_ready_lock);
+    InitializeConditionVariable(&dev->pso_ready_cv);
     dev->host_dev = host_dev;
     ID3D12Device2_QueryInterface(host_dev, &IID_ID3D12Device, (void **)&dev->host_dev0);
     dev->frame_interval_us = 16667u;
@@ -2404,6 +3175,19 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     }
 
     dev->direct_heap_rs = create_direct_heap_fallback_rs(dev);
+
+    {
+        UINT ti;
+        for (ti = 0; ti < ARRAY_SIZE(dev->precompile_threads); ++ti)
+        {
+            HANDLE h;
+            dev->precompile_args[ti].dev = dev;
+            /* 0..1: dedicated screen/urgent only; 2..11: urgent + mesh precompile; 12..15: urgent + cs precompile */
+            dev->precompile_args[ti].role = (ti < 2u) ? 0u : ((ti >= 12u) ? 2u : 1u);
+            h = CreateThread(NULL, 0, xs_precompile_worker_proc, &dev->precompile_args[ti], 0, NULL);
+            if (h) dev->precompile_threads[dev->precompile_thread_count++] = h;
+        }
+    }
 
     TRACE("Created Scarlett ID3D12Device11 %p (host_dev=%p, Version=%#x, OutOfLine=%u)\n",
             dev, host_dev, params ? params->Version : 0, dev->m_OutOfLineFlags);

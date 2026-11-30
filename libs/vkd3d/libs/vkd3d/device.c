@@ -108,6 +108,7 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
     VK_EXTENSION(EXT_DEPTH_CLIP_ENABLE, EXT_depth_clip_enable),
     VK_EXTENSION(EXT_DEPTH_RANGE_UNRESTRICTED, EXT_depth_range_unrestricted),
     VK_EXTENSION(EXT_DESCRIPTOR_INDEXING, EXT_descriptor_indexing),
+    VK_EXTENSION(EXT_EXTENDED_DYNAMIC_STATE, EXT_extended_dynamic_state),
     VK_EXTENSION(EXT_FRAGMENT_SHADER_INTERLOCK, EXT_fragment_shader_interlock),
     VK_EXTENSION(EXT_MESH_SHADER, EXT_mesh_shader),
     VK_EXTENSION(EXT_MUTABLE_DESCRIPTOR_TYPE, EXT_mutable_descriptor_type),
@@ -866,6 +867,7 @@ struct vkd3d_physical_device_info
     VkPhysicalDeviceBufferDeviceAddressFeaturesKHR buffer_device_address_features;
     VkPhysicalDeviceMeshShaderFeaturesEXT mesh_shader_features;
     VkPhysicalDeviceSubgroupSizeControlFeaturesEXT subgroup_size_control_features;
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT extended_dynamic_state_features;
 
     VkPhysicalDeviceFeatures2 features2;
 };
@@ -891,6 +893,8 @@ static void vkd3d_chain_physical_device_info_structures(struct vkd3d_physical_de
         vk_prepend_struct(&info->features2, &info->depth_clip_features);
     if (vulkan_info->EXT_descriptor_indexing)
         vk_prepend_struct(&info->features2, &info->descriptor_indexing_features);
+    if (vulkan_info->EXT_extended_dynamic_state)
+        vk_prepend_struct(&info->features2, &info->extended_dynamic_state_features);
     if (vulkan_info->EXT_fragment_shader_interlock)
         vk_prepend_struct(&info->features2, &info->fragment_shader_interlock_features);
     if (vulkan_info->EXT_mesh_shader)
@@ -955,6 +959,7 @@ static void vkd3d_physical_device_info_init(struct vkd3d_physical_device_info *i
     info->buffer_device_address_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR;
     info->mesh_shader_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
     info->subgroup_size_control_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT;
+    info->extended_dynamic_state_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT;
 
     info->properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
     info->descriptor_indexing_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES_EXT;
@@ -1932,6 +1937,8 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
 
     if (!physical_device_info->subgroup_size_control_features.subgroupSizeControl)
         vulkan_info->EXT_subgroup_size_control = false;
+    if (!physical_device_info->extended_dynamic_state_features.extendedDynamicState)
+        vulkan_info->EXT_extended_dynamic_state = false;
 
     physical_device_info->formats4444_features.formatA4B4G4R4 = VK_FALSE;
 
@@ -2441,25 +2448,160 @@ static HRESULT vkd3d_create_vk_device(struct d3d12_device *device,
     return hr;
 }
 
+static bool vkd3d_pipeline_cache_path(char *buf, size_t buf_sz)
+{
+    const char *base = getenv("LOCALAPPDATA");
+    if (!base || !base[0]) return false;
+    snprintf(buf, buf_sz, "%s\\WineGameOS\\vk_pipeline.cache", base);
+    return true;
+}
+
+static void d3d12_device_save_pipeline_cache(struct d3d12_device *device)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    char path[512], tmp_path[520];
+    size_t sz = 0;
+    void *data;
+    FILE *f;
+
+    if (!device->vk_pipeline_cache || !vkd3d_pipeline_cache_path(path, sizeof(path)))
+        return;
+    if (VK_CALL(vkGetPipelineCacheData(device->vk_device, device->vk_pipeline_cache, &sz, NULL)) != VK_SUCCESS
+            || sz == 0 || sz > (1024u * 1024u * 1024u))
+        return;
+    if (!(data = vkd3d_malloc(sz)))
+        return;
+    if (VK_CALL(vkGetPipelineCacheData(device->vk_device, device->vk_pipeline_cache, &sz, data)) == VK_SUCCESS && sz > 0)
+    {
+        snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+        if ((f = fopen(tmp_path, "wb")))
+        {
+            if (fwrite(data, 1, sz, f) == sz)
+            {
+                fclose(f);
+                remove(path);
+                rename(tmp_path, path);
+            }
+            else
+            {
+                fclose(f);
+                remove(tmp_path);
+            }
+        }
+    }
+    vkd3d_free(data);
+}
+
+static void *pipeline_cache_saver_main(void *arg)
+{
+    struct d3d12_device *device = arg;
+
+    vkd3d_mutex_lock(&device->pipeline_cache_save_mutex);
+    for (;;)
+    {
+        bool do_save;
+        while (!device->pipeline_cache_save_pending && !device->pipeline_cache_save_exit)
+            vkd3d_cond_wait(&device->pipeline_cache_save_cond, &device->pipeline_cache_save_mutex);
+        do_save = device->pipeline_cache_save_pending || (device->pipeline_cache_save_exit && device->pipeline_cache_dirty_count > 0);
+        device->pipeline_cache_save_pending = false;
+        device->pipeline_cache_dirty_count = 0;
+        if (!do_save && device->pipeline_cache_save_exit)
+            break;
+        vkd3d_mutex_unlock(&device->pipeline_cache_save_mutex);
+        if (do_save)
+            d3d12_device_save_pipeline_cache(device);
+        vkd3d_mutex_lock(&device->pipeline_cache_save_mutex);
+        if (device->pipeline_cache_save_exit && !device->pipeline_cache_save_pending && device->pipeline_cache_dirty_count == 0)
+            break;
+    }
+    vkd3d_mutex_unlock(&device->pipeline_cache_save_mutex);
+    return NULL;
+}
+
+void d3d12_device_mark_pipeline_cache_dirty(struct d3d12_device *device)
+{
+    static ULONGLONG last_save_ms = 0;
+    static bool first_saved = false;
+    vkd3d_mutex_lock(&device->pipeline_cache_save_mutex);
+    device->pipeline_cache_dirty_count++;
+    if (device->pipeline_cache_dirty_count >= 512)
+    {
+        ULONGLONG now = GetTickCount64();
+        if (!last_save_ms)
+            last_save_ms = now;
+        else if (now - last_save_ms >= (first_saved ? 60000 : 45000))
+        {
+            last_save_ms = now;
+            first_saved = true;
+            device->pipeline_cache_dirty_count = 0;
+            device->pipeline_cache_save_pending = true;
+            vkd3d_cond_signal(&device->pipeline_cache_save_cond);
+        }
+    }
+    vkd3d_mutex_unlock(&device->pipeline_cache_save_mutex);
+}
+
 static HRESULT d3d12_device_init_pipeline_cache(struct d3d12_device *device)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     VkPipelineCacheCreateInfo cache_info;
+    void *init_data = NULL;
+    size_t init_size = 0;
+    char path[512];
     VkResult vr;
 
     vkd3d_mutex_init(&device->pipeline_cache_mutex);
+    vkd3d_mutex_init(&device->pipeline_cache_save_mutex);
+    vkd3d_cond_init(&device->pipeline_cache_save_cond);
+    memset(&device->pipeline_cache_save_thread, 0, sizeof(device->pipeline_cache_save_thread));
+    device->pipeline_cache_save_thread_started = false;
+    device->pipeline_cache_save_pending = false;
+    device->pipeline_cache_save_exit = false;
+    device->pipeline_cache_dirty_count = 0;
+
+    if (vkd3d_pipeline_cache_path(path, sizeof(path)))
+    {
+        FILE *f = fopen(path, "rb");
+        if (f)
+        {
+            if (fseek(f, 0, SEEK_END) == 0)
+            {
+                long sz = ftell(f);
+                if (sz > 0 && sz <= (long)(1024u * 1024u * 1024u) && fseek(f, 0, SEEK_SET) == 0)
+                {
+                    if ((init_data = vkd3d_malloc((size_t)sz)))
+                    {
+                        if (fread(init_data, 1, (size_t)sz, f) == (size_t)sz)
+                            init_size = (size_t)sz;
+                        else
+                        {
+                            vkd3d_free(init_data);
+                            init_data = NULL;
+                        }
+                    }
+                }
+            }
+            fclose(f);
+        }
+    }
 
     cache_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
     cache_info.pNext = NULL;
     cache_info.flags = 0;
-    cache_info.initialDataSize = 0;
-    cache_info.pInitialData = NULL;
+    cache_info.initialDataSize = init_size;
+    cache_info.pInitialData = init_data;
     if ((vr = VK_CALL(vkCreatePipelineCache(device->vk_device, &cache_info, NULL,
             &device->vk_pipeline_cache))) < 0)
     {
         ERR("Failed to create Vulkan pipeline cache, vr %d.\n", vr);
         device->vk_pipeline_cache = VK_NULL_HANDLE;
     }
+    vkd3d_free(init_data);
+
+    if (device->vk_pipeline_cache
+            && SUCCEEDED(vkd3d_create_thread(device->vkd3d_instance, pipeline_cache_saver_main,
+                    device, &device->pipeline_cache_save_thread)))
+        device->pipeline_cache_save_thread_started = true;
 
     return S_OK;
 }
@@ -2468,9 +2610,25 @@ static void d3d12_device_destroy_pipeline_cache(struct d3d12_device *device)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
 
+    if (device->pipeline_cache_save_thread_started)
+    {
+        vkd3d_mutex_lock(&device->pipeline_cache_save_mutex);
+        device->pipeline_cache_save_exit = true;
+        vkd3d_cond_signal(&device->pipeline_cache_save_cond);
+        vkd3d_mutex_unlock(&device->pipeline_cache_save_mutex);
+        vkd3d_join_thread(device->vkd3d_instance, &device->pipeline_cache_save_thread);
+        device->pipeline_cache_save_thread_started = false;
+    }
+    else if (device->vk_pipeline_cache)
+    {
+        d3d12_device_save_pipeline_cache(device);
+    }
+
     if (device->vk_pipeline_cache)
         VK_CALL(vkDestroyPipelineCache(device->vk_device, device->vk_pipeline_cache, NULL));
 
+    vkd3d_cond_destroy(&device->pipeline_cache_save_cond);
+    vkd3d_mutex_destroy(&device->pipeline_cache_save_mutex);
     vkd3d_mutex_destroy(&device->pipeline_cache_mutex);
 }
 

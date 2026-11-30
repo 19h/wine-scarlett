@@ -32,8 +32,37 @@
 #include "zlib.h"
 #include "wine/debug.h"
 #include "wine/list.h"
+#include "bcpack.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(xcrdapi);
+
+typedef void *(WINAPI *PFN_XMEM_VALLOC)( void *base, SIZE_T size, DWORD alloc_type, ULONGLONG xmem_flags, DWORD protect );
+typedef void *(WINAPI *PFN_XMEM_MAP_PHYS)( void *addr, ULONG_PTR num_pages, ULONG_PTR *page_array );
+
+static PFN_XMEM_VALLOC   pfn_xmem_valloc;
+static PFN_XMEM_MAP_PHYS pfn_xmem_map_phys;
+static LONG              g_xmem_resolved;
+
+static bool resolve_xmem_phys( void )
+{
+    if (InterlockedCompareExchange( &g_xmem_resolved, 1, 0 ) == 0)
+    {
+        HMODULE hm = GetModuleHandleW( L"xmem.dll" );
+        if (!hm) hm = LoadLibraryW( L"xmem.dll" );
+        if (hm)
+        {
+            pfn_xmem_valloc   = (PFN_XMEM_VALLOC)GetProcAddress( hm, "XMemVirtualAlloc" );
+            pfn_xmem_map_phys = (PFN_XMEM_MAP_PHYS)GetProcAddress( hm, "XMemMapPhysicalPages" );
+        }
+        InterlockedExchange( &g_xmem_resolved, 2 );
+    }
+    else
+    {
+        while (InterlockedCompareExchange( &g_xmem_resolved, 2, 2 ) != 2)
+            SwitchToThread();
+    }
+    return pfn_xmem_valloc != NULL && pfn_xmem_map_phys != NULL;
+}
 
 /* Z_SOLO custom allocators for Wine's in-tree libs/zlib */
 static voidpf ds_zalloc( voidpf opaque, uInt items, uInt size )
@@ -240,6 +269,10 @@ static const void * const ds_status_vtbl[] =
 
 enum ds_item_kind { DS_ITEM_READ = 1, DS_ITEM_STATUS = 2, DS_ITEM_SIGNAL = 3, DS_ITEM_EVENT = 4 };
 
+#define DS_NUM_WORKERS       4u
+#define DS_PHYS_WIN_PAGES    512u /* 32 MiB reusable physical mapping window per worker */
+#define DS_PHYS_PAGE_SIZE    65536u
+
 struct ds_queue_item
 {
     struct list             entry;
@@ -250,7 +283,9 @@ struct ds_queue_item
     void                   *src_mem;
     UINT32                  src_size;
     void                   *dst;
+    UINT16                  dst_page_off;
     UINT32                  dst_size;
+    UINT32                  intermediate_size;
     UINT64                  cancel_tag;
     struct ds_status_array *status_arr;
     UINT32                  status_idx;
@@ -268,167 +303,481 @@ struct ds_queue
     CONDITION_VARIABLE       cv;
     struct list              pending;
     struct list              submitted;
+    UINT32                   pending_count;
+    UINT32                   in_flight_reads;
     LONG                     queued_count;
-    HANDLE                   worker;
+    HANDLE                   workers[DS_NUM_WORKERS];
     HANDLE                   error_event;
+    BOOL                     barrier_active;
     BOOL                     closing;
     HRESULT                  batch_hr;
 };
 
-static HRESULT execute_read_item( struct ds_queue_item *item )
+struct ds_worker_ctx
 {
-    bool is_mem = !!((item->options >> 22) & 1u);
-    bool is_zlib = !!(item->options & 1u);
-    BYTE *tmp_buf = NULL;
+    void  *phys_win;
+    SIZE_T phys_win_pages;
+    BYTE  *src_scratch;
+    SIZE_T src_scratch_cap;
+    BYTE  *mid_scratch;
+    SIZE_T mid_scratch_cap;
+    HANDLE io_event;
+};
+
+static BYTE *ensure_scratch( BYTE **buf, SIZE_T *cap, SIZE_T need )
+{
+    BYTE *p;
+    SIZE_T new_cap;
+    if (!need) need = 1;
+    if (*buf && *cap >= need) return *buf;
+    new_cap = need;
+    if (new_cap < 65536u) new_cap = 65536u;
+    if (*buf) HeapFree( GetProcessHeap(), 0, *buf );
+    p = HeapAlloc( GetProcessHeap(), 0, new_cap );
+    *buf = p;
+    *cap = p ? new_cap : 0;
+    return p;
+}
+
+static bool ds_zlib_inflate( const BYTE *src, UINT32 src_len, BYTE *dst, UINT32 dst_cap, UINT32 *out_written )
+{
+    z_stream zs;
+    int zr;
+
+    memset( &zs, 0, sizeof(zs) );
+    zs.zalloc = ds_zalloc;
+    zs.zfree  = ds_zfree;
+    zs.next_in = (Bytef *)src;
+    zs.avail_in = src_len;
+    zs.next_out = (Bytef *)dst;
+    zs.avail_out = dst_cap;
+    zr = inflateInit( &zs );
+    if (zr == Z_OK)
+    {
+        zr = inflate( &zs, Z_FINISH );
+        if (out_written) *out_written = (UINT32)zs.total_out;
+        inflateEnd( &zs );
+    }
+    if (zr != Z_STREAM_END && zr != Z_OK)
+    {
+        /* Retry raw deflate if RFC 1950 header absent */
+        memset( &zs, 0, sizeof(zs) );
+        zs.zalloc = ds_zalloc;
+        zs.zfree  = ds_zfree;
+        zs.next_in = (Bytef *)src;
+        zs.avail_in = src_len;
+        zs.next_out = (Bytef *)dst;
+        zs.avail_out = dst_cap;
+        zr = inflateInit2( &zs, -MAX_WBITS );
+        if (zr == Z_OK)
+        {
+            zr = inflate( &zs, Z_FINISH );
+            if (out_written) *out_written = (UINT32)zs.total_out;
+            inflateEnd( &zs );
+        }
+    }
+    if (zr != Z_STREAM_END && zr != Z_OK)
+    {
+        WARN( "DirectStorage zlib inflate failed zr=%d (src=%u dst_cap=%u)\n", zr, src_len, dst_cap );
+        return false;
+    }
+    return true;
+}
+
+#define DS_MEM_64K_PAGES 0x20000000u
+
+static bool ds_ptr_readable( const void *ptr, SIZE_T len )
+{
+    const BYTE *cur = (const BYTE *)ptr;
+    const BYTE *end = cur + len;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!ptr || !len) return false;
+    while (cur < end)
+    {
+        const BYTE *reg_end;
+        if (VirtualQuery( cur, &mbi, sizeof(mbi) ) != sizeof(mbi) || !mbi.RegionSize)
+            return false;
+        if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+            return false;
+        reg_end = (const BYTE *)mbi.BaseAddress + mbi.RegionSize;
+        if (reg_end <= cur) return false;
+        cur = reg_end;
+    }
+    return true;
+}
+
+static HRESULT ds_read_file_all( HANDLE fh, UINT64 offset, BYTE *dst, UINT32 len, HANDLE io_event )
+{
+    UINT32 done = 0;
+    while (done < len)
+    {
+        OVERLAPPED ov;
+        DWORD rd = 0;
+        UINT64 cur_off = offset + done;
+        memset( &ov, 0, sizeof(ov) );
+        ov.Offset = (DWORD)(cur_off & 0xffffffffu);
+        ov.OffsetHigh = (DWORD)(cur_off >> 32);
+        ov.hEvent = io_event;
+        if (io_event) ResetEvent( io_event );
+        if (!ReadFile( fh, dst + done, len - done, &rd, &ov ))
+        {
+            DWORD err = GetLastError();
+            if (err == ERROR_IO_PENDING)
+            {
+                if (!GetOverlappedResult( fh, &ov, &rd, TRUE ))
+                {
+                    err = GetLastError();
+                    if (err == ERROR_HANDLE_EOF) break;
+                    WARN( "GetOverlappedResult(off=%#I64x, sz=%u) failed err=%lu\n", cur_off, len - done, err );
+                    return HRESULT_FROM_WIN32( err );
+                }
+            }
+            else
+            {
+                if (err == ERROR_HANDLE_EOF) break;
+                WARN( "ReadFile(off=%#I64x, sz=%u) failed err=%lu\n", cur_off, len - done, err );
+                return HRESULT_FROM_WIN32( err );
+            }
+        }
+        if (!rd) break;
+        done += rd;
+    }
+    return S_OK;
+}
+
+static HRESULT execute_read_item( struct ds_queue_item *item, struct ds_worker_ctx *wctx )
+{
+    static LONG warned_opts = 0;
+    bool is_zlib     = !!(item->options & 1u);
+    uint8_t bc_mode  = (uint8_t)((item->options >> 1) & 0xfu);
+    bool is_page_dst = !!((item->options >> 21) & 1u);
+    bool is_mem      = !!((item->options >> 22) & 1u);
+    UINT64 known_mask = 1ull | (0xfull << 1) | (1ull << 21) | (1ull << 22);
     const BYTE *src_ptr = NULL;
     UINT32 src_len = item->src_size;
+    BYTE *out_ptr = NULL;
+    void *mapped_win = NULL;
+    bool temp_win = false;
+    ULONG_PTR stack_pages[64];
+    ULONG_PTR *pages_copy = NULL;
+    SIZE_T n_pages = 0;
+    BYTE *fallback_out = NULL;
     HRESULT hr = S_OK;
 
     if (!item->dst || !item->dst_size)
         return S_OK;
 
-    if (is_mem)
+    if ((item->options & ~known_mask) && InterlockedCompareExchange( &warned_opts, 1, 0 ) == 0)
+        WARN( "DirectStorage request has unhandled option bits: %#I64x\n", item->options );
+
+    /* Resolve destination: either direct VA or 64 KiB physical page array (bit 21) */
+    if (!is_page_dst)
     {
-        src_ptr = (const BYTE *)item->src_mem;
-        if (!src_ptr) return E_INVALIDARG;
+        out_ptr = (BYTE *)item->dst;
     }
     else
     {
-        OVERLAPPED ov;
-        DWORD rd = 0;
-        BYTE *read_dst;
-        if (!item->file || item->file->handle == INVALID_HANDLE_VALUE)
-            return E_HANDLE;
+        const ULONG_PTR *src_pages = (const ULONG_PTR *)item->dst;
+        SIZE_T i;
+        bool all_nonzero = true;
 
-        if (is_zlib)
+        if (!resolve_xmem_phys())
         {
-            tmp_buf = HeapAlloc( GetProcessHeap(), 0, src_len ? src_len : 1 );
-            if (!tmp_buf) return E_OUTOFMEMORY;
-            read_dst = tmp_buf;
+            WARN( "PAGE_DESTINATION requested but xmem physical mapping unavailable!\n" );
+            return E_FAIL;
+        }
+        n_pages = ((SIZE_T)item->dst_page_off + (SIZE_T)item->dst_size + DS_PHYS_PAGE_SIZE - 1u) / DS_PHYS_PAGE_SIZE;
+        if (!n_pages) return S_OK;
+        if (!ds_ptr_readable( src_pages, n_pages * sizeof(ULONG_PTR) ))
+        {
+            WARN( "PAGE_DESTINATION page list %p (%Iu pages) unreadable!\n", src_pages, n_pages );
+            return E_INVALIDARG;
+        }
+
+        pages_copy = (n_pages <= ARRAY_SIZE(stack_pages))
+                ? stack_pages
+                : HeapAlloc( GetProcessHeap(), 0, n_pages * sizeof(ULONG_PTR) );
+        if (!pages_copy) return E_OUTOFMEMORY;
+
+        {
+            UINT32 tries;
+            for (tries = 0; tries < 25u; ++tries)
+            {
+                all_nonzero = true;
+                for (i = 0; i < n_pages; ++i)
+                {
+                    pages_copy[i] = ((const volatile ULONG_PTR *)src_pages)[i];
+                    if (pages_copy[i] == 0) all_nonzero = false;
+                }
+                if (all_nonzero) break;
+                Sleep( 2 );
+            }
+        }
+
+        if (all_nonzero)
+        {
+            if (n_pages <= DS_PHYS_WIN_PAGES)
+            {
+                if (!wctx->phys_win)
+                {
+                    wctx->phys_win = pfn_xmem_valloc( NULL, (SIZE_T)DS_PHYS_WIN_PAGES * DS_PHYS_PAGE_SIZE,
+                            MEM_RESERVE | MEM_PHYSICAL | DS_MEM_64K_PAGES, 0, PAGE_READWRITE );
+                    if (wctx->phys_win) wctx->phys_win_pages = DS_PHYS_WIN_PAGES;
+                }
+                mapped_win = wctx->phys_win;
+            }
+            else
+            {
+                mapped_win = pfn_xmem_valloc( NULL, n_pages * DS_PHYS_PAGE_SIZE,
+                        MEM_RESERVE | MEM_PHYSICAL | DS_MEM_64K_PAGES, 0, PAGE_READWRITE );
+                temp_win = (mapped_win != NULL);
+            }
+
+            if (mapped_win && pfn_xmem_map_phys( mapped_win, n_pages, pages_copy ))
+            {
+                out_ptr = (BYTE *)mapped_win + item->dst_page_off;
+            }
+            else
+            {
+                if (temp_win && mapped_win) VirtualFree( mapped_win, 0, MEM_RELEASE );
+                mapped_win = NULL;
+                temp_win = false;
+                all_nonzero = false;
+            }
+        }
+
+        if (!out_ptr)
+        {
+            fallback_out = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, item->dst_size );
+            if (!fallback_out)
+            {
+                if (pages_copy != stack_pages) HeapFree( GetProcessHeap(), 0, pages_copy );
+                return E_OUTOFMEMORY;
+            }
+            out_ptr = fallback_out;
+        }
+    }
+
+    /* Read source (memory or file) */
+    if (is_mem)
+    {
+        src_ptr = (const BYTE *)item->src_mem;
+        if (!src_ptr) hr = E_INVALIDARG;
+    }
+    else
+    {
+        if (!item->file || item->file->handle == INVALID_HANDLE_VALUE)
+        {
+            hr = E_HANDLE;
+        }
+        else if (!is_zlib && !bc_mode)
+        {
+            UINT32 rd_len = src_len < item->dst_size ? src_len : item->dst_size;
+            hr = ds_read_file_all( item->file->handle, item->offset, out_ptr, rd_len, wctx->io_event );
+            src_ptr = out_ptr;
         }
         else
         {
-            read_dst = (BYTE *)item->dst;
-            if (src_len > item->dst_size) src_len = item->dst_size;
-        }
-
-        memset( &ov, 0, sizeof(ov) );
-        ov.Offset = (DWORD)(item->offset & 0xffffffffu);
-        ov.OffsetHigh = (DWORD)(item->offset >> 32);
-        if (!ReadFile( item->file->handle, read_dst, src_len, &rd, &ov ))
-        {
-            DWORD err = GetLastError();
-            if (err != ERROR_HANDLE_EOF)
+            BYTE *sbuf = ensure_scratch( &wctx->src_scratch, &wctx->src_scratch_cap, src_len );
+            if (!sbuf) hr = E_OUTOFMEMORY;
+            else
             {
-                WARN( "ReadFile(off=%#I64x, sz=%u) failed err=%lu\n", item->offset, src_len, err );
-                hr = HRESULT_FROM_WIN32( err );
+                hr = ds_read_file_all( item->file->handle, item->offset, sbuf, src_len, wctx->io_event );
+                src_ptr = sbuf;
             }
         }
-        src_ptr = read_dst;
     }
 
+    /* Decompress / copy payload into out_ptr */
     if (SUCCEEDED(hr))
     {
-        if (is_zlib)
+        if (is_zlib && bc_mode)
         {
-            z_stream zs;
-            int zr;
-            memset( &zs, 0, sizeof(zs) );
-            zs.zalloc = ds_zalloc;
-            zs.zfree  = ds_zfree;
-            zs.next_in = (Bytef *)src_ptr;
-            zs.avail_in = src_len;
-            zs.next_out = (Bytef *)item->dst;
-            zs.avail_out = item->dst_size;
-            zr = inflateInit( &zs );
-            if (zr == Z_OK)
+            UINT32 mid_cap = item->intermediate_size ? item->intermediate_size : item->dst_size;
+            UINT32 mid_written = 0;
+            BYTE *mid_buf;
+            if (mid_cap < item->src_size) mid_cap = item->dst_size > item->src_size ? item->dst_size : item->src_size;
+            mid_buf = ensure_scratch( &wctx->mid_scratch, &wctx->mid_scratch_cap, mid_cap );
+            if (!mid_buf)
+                hr = E_OUTOFMEMORY;
+            else if (!ds_zlib_inflate( src_ptr, src_len, mid_buf, mid_cap, &mid_written ))
+                hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+            else if (!bcpack_decode( bc_mode, mid_buf, mid_written, out_ptr, item->dst_size ))
             {
-                zr = inflate( &zs, Z_FINISH );
-                inflateEnd( &zs );
+                WARN( "DirectStorage Zlib+BCPack(BC%u) decode failed (mid=%u dst=%u)\n",
+                      bc_mode, mid_written, item->dst_size );
+                hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
             }
-            if (zr != Z_STREAM_END && zr != Z_OK)
+        }
+        else if (bc_mode)
+        {
+            if (!bcpack_decode( bc_mode, src_ptr, src_len, out_ptr, item->dst_size ))
             {
-                /* Retry raw deflate if RFC 1950 header absent */
-                memset( &zs, 0, sizeof(zs) );
-                zs.zalloc = ds_zalloc;
-                zs.zfree  = ds_zfree;
-                zs.next_in = (Bytef *)src_ptr;
-                zs.avail_in = src_len;
-                zs.next_out = (Bytef *)item->dst;
-                zs.avail_out = item->dst_size;
-                zr = inflateInit2( &zs, -MAX_WBITS );
-                if (zr == Z_OK)
-                {
-                    zr = inflate( &zs, Z_FINISH );
-                    inflateEnd( &zs );
-                }
+                WARN( "DirectStorage BCPack(BC%u) decode failed (src=%u dst=%u)\n",
+                      bc_mode, src_len, item->dst_size );
+                hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
             }
-            if (zr != Z_STREAM_END && zr != Z_OK)
-                WARN( "DirectStorage zlib inflate failed zr=%d (src=%u dst=%u)\n", zr, src_len, item->dst_size );
+        }
+        else if (is_zlib)
+        {
+            if (!ds_zlib_inflate( src_ptr, src_len, out_ptr, item->dst_size, NULL ))
+                hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
         }
         else if (is_mem)
         {
             UINT32 copy_sz = src_len < item->dst_size ? src_len : item->dst_size;
-            memcpy( item->dst, src_ptr, copy_sz );
+            memcpy( out_ptr, src_ptr, copy_sz );
         }
     }
 
-    if (tmp_buf) HeapFree( GetProcessHeap(), 0, tmp_buf );
+    /* Unmap or scatter-copy physical pages */
+    if (is_page_dst)
+    {
+        if (mapped_win)
+        {
+            pfn_xmem_map_phys( mapped_win, n_pages, NULL );
+            if (temp_win) VirtualFree( mapped_win, 0, MEM_RELEASE );
+        }
+        else if (fallback_out && SUCCEEDED(hr) && pages_copy)
+        {
+            void *one_page = wctx->phys_win;
+            if (!one_page)
+            {
+                wctx->phys_win = pfn_xmem_valloc( NULL, (SIZE_T)DS_PHYS_WIN_PAGES * DS_PHYS_PAGE_SIZE,
+                        MEM_RESERVE | MEM_PHYSICAL | DS_MEM_64K_PAGES, 0, PAGE_READWRITE );
+                if (wctx->phys_win) wctx->phys_win_pages = DS_PHYS_WIN_PAGES;
+                one_page = wctx->phys_win;
+            }
+            if (one_page)
+            {
+                SIZE_T i, rem = item->dst_size, src_off = 0, pg_off = item->dst_page_off;
+                for (i = 0; i < n_pages && rem > 0; ++i)
+                {
+                    SIZE_T chunk = DS_PHYS_PAGE_SIZE - pg_off;
+                    if (chunk > rem) chunk = rem;
+                    if (pages_copy[i] && pfn_xmem_map_phys( one_page, 1, &pages_copy[i] ))
+                    {
+                        memcpy( (BYTE *)one_page + pg_off, fallback_out + src_off, chunk );
+                        pfn_xmem_map_phys( one_page, 1, NULL );
+                    }
+                    src_off += chunk;
+                    rem -= chunk;
+                    pg_off = 0;
+                }
+            }
+        }
+        if (fallback_out) HeapFree( GetProcessHeap(), 0, fallback_out );
+        if (pages_copy && pages_copy != stack_pages) HeapFree( GetProcessHeap(), 0, pages_copy );
+    }
+
     return hr;
 }
 
 static DWORD WINAPI ds_queue_worker( void *param )
 {
     struct ds_queue *q = param;
+    struct ds_worker_ctx wctx;
+    memset( &wctx, 0, sizeof(wctx) );
+    wctx.io_event = CreateEventW( NULL, TRUE, FALSE, NULL );
+
     for (;;)
     {
         struct ds_queue_item *item = NULL;
+        bool is_read = false;
+        HRESULT barrier_hr = S_OK;
+
         EnterCriticalSection( &q->cs );
-        while (list_empty( &q->submitted ) && !q->closing)
-            SleepConditionVariableCS( &q->cv, &q->cs, 50 );
-        if (!list_empty( &q->submitted ))
+        for (;;)
         {
+            if (q->barrier_active)
+            {
+                SleepConditionVariableCS( &q->cv, &q->cs, 50 );
+                continue;
+            }
+            if (list_empty( &q->submitted ))
+            {
+                if (q->closing) break;
+                SleepConditionVariableCS( &q->cv, &q->cs, 50 );
+                continue;
+            }
             item = LIST_ENTRY( list_head( &q->submitted ), struct ds_queue_item, entry );
+            if (item->kind == DS_ITEM_READ)
+            {
+                list_remove( &item->entry );
+                q->in_flight_reads++;
+                InterlockedDecrement( &q->queued_count );
+                is_read = true;
+                break;
+            }
+            /* Barrier item (Status / Signal / Event): wait for all preceding reads to finish */
+            if (q->in_flight_reads > 0)
+            {
+                item = NULL;
+                SleepConditionVariableCS( &q->cv, &q->cs, 50 );
+                continue;
+            }
             list_remove( &item->entry );
             InterlockedDecrement( &q->queued_count );
-        }
-        else if (q->closing)
-        {
-            LeaveCriticalSection( &q->cs );
+            q->barrier_active = TRUE;
+            barrier_hr = q->batch_hr;
+            if (item->kind == DS_ITEM_STATUS) q->batch_hr = S_OK;
+            is_read = false;
             break;
         }
         LeaveCriticalSection( &q->cs );
 
-        if (!item) continue;
-        if (item->kind == DS_ITEM_READ)
+        if (!item) break;
+
+        if (is_read)
         {
-            HRESULT hr = execute_read_item( item );
-            if (FAILED(hr) && SUCCEEDED(q->batch_hr)) q->batch_hr = hr;
+            HRESULT hr = execute_read_item( item, &wctx );
             if (item->file) ds_file_Release( item->file );
+            HeapFree( GetProcessHeap(), 0, item );
+
+            EnterCriticalSection( &q->cs );
+            if (FAILED(hr) && SUCCEEDED(q->batch_hr)) q->batch_hr = hr;
+            q->in_flight_reads--;
+            if (q->in_flight_reads == 0)
+                WakeAllConditionVariable( &q->cv );
+            LeaveCriticalSection( &q->cs );
         }
-        else if (item->kind == DS_ITEM_STATUS && item->status_arr)
+        else
         {
-            if (item->status_idx < item->status_arr->capacity)
+            if (item->kind == DS_ITEM_STATUS && item->status_arr)
             {
-                item->status_arr->results[item->status_idx] = q->batch_hr;
-                InterlockedExchange( &item->status_arr->completed[item->status_idx], 1 );
+                if (item->status_idx < item->status_arr->capacity)
+                {
+                    item->status_arr->results[item->status_idx] = barrier_hr;
+                    InterlockedExchange( &item->status_arr->completed[item->status_idx], 1 );
+                }
+                ds_status_Release( item->status_arr );
             }
-            q->batch_hr = S_OK;
-            ds_status_Release( item->status_arr );
+            else if (item->kind == DS_ITEM_SIGNAL && item->fence)
+            {
+                /* ID3D12Fence::Signal is slot 10 (+0x50) and Release is slot 2 (+0x10) */
+                void *const *vt = *(void *const *const *)item->fence;
+                if (vt && vt[10])
+                    ((HRESULT (WINAPI *)(void *, UINT64))vt[10])( item->fence, item->fence_val );
+                if (vt && vt[2])
+                    ((ULONG (WINAPI *)(void *))vt[2])( item->fence );
+            }
+            else if (item->kind == DS_ITEM_EVENT && item->event)
+            {
+                SetEvent( item->event );
+            }
+            HeapFree( GetProcessHeap(), 0, item );
+
+            EnterCriticalSection( &q->cs );
+            q->barrier_active = FALSE;
+            WakeAllConditionVariable( &q->cv );
+            LeaveCriticalSection( &q->cs );
         }
-        else if (item->kind == DS_ITEM_SIGNAL && item->fence)
-        {
-            /* ID3D12Fence::Signal is slot 10 (+0x50) on both PC and Scarlett ID3D12Fence! */
-            void *const *vt = *(void *const *const *)item->fence;
-            if (vt && vt[10])
-                ((HRESULT (WINAPI *)(void *, UINT64))vt[10])( item->fence, item->fence_val );
-        }
-        else if (item->kind == DS_ITEM_EVENT && item->event)
-        {
-            SetEvent( item->event );
-        }
-        HeapFree( GetProcessHeap(), 0, item );
     }
+
+    if (wctx.io_event) CloseHandle( wctx.io_event );
+    if (wctx.phys_win) VirtualFree( wctx.phys_win, 0, MEM_RELEASE );
+    if (wctx.src_scratch) HeapFree( GetProcessHeap(), 0, wctx.src_scratch );
+    if (wctx.mid_scratch) HeapFree( GetProcessHeap(), 0, wctx.mid_scratch );
     return 0;
 }
 
@@ -447,15 +796,19 @@ static ULONG WINAPI ds_queue_AddRef( struct ds_queue *q )
 
 static void WINAPI ds_queue_Close( struct ds_queue *q )
 {
+    UINT32 i;
     EnterCriticalSection( &q->cs );
     q->closing = TRUE;
     WakeAllConditionVariable( &q->cv );
     LeaveCriticalSection( &q->cs );
-    if (q->worker)
+    for (i = 0; i < DS_NUM_WORKERS; ++i)
     {
-        WaitForSingleObject( q->worker, 2000 );
-        CloseHandle( q->worker );
-        q->worker = NULL;
+        if (q->workers[i])
+        {
+            WaitForSingleObject( q->workers[i], 2000 );
+            CloseHandle( q->workers[i] );
+            q->workers[i] = NULL;
+        }
     }
 }
 
@@ -484,8 +837,10 @@ static void WINAPI ds_queue_EnqueueRequest( struct ds_queue *q, const DSTORAGE_R
     item->kind = DS_ITEM_READ;
     item->options = req->Options;
     item->dst = req->Destination;
+    item->dst_page_off = req->DestinationPageOffset;
     item->dst_size = req->DestinationSize;
     item->src_size = req->SourceSize;
+    item->intermediate_size = req->IntermediateSize;
     item->cancel_tag = req->CancellationTag;
     if (is_mem)
     {
@@ -497,13 +852,24 @@ static void WINAPI ds_queue_EnqueueRequest( struct ds_queue *q, const DSTORAGE_R
         if (item->file) ds_file_AddRef( item->file );
         item->offset = req->FileOffset;
     }
-    TRACE( "(opt=%#I64x, file=%p, off=%#I64x, src_sz=%u, dst=%p, dst_sz=%u, name=%s)\n",
-           item->options, item->file, item->offset, item->src_size, item->dst, item->dst_size,
-           req->Name ? debugstr_a(req->Name) : "NULL" );
+    TRACE( "(opt=%#I64x, file=%p, off=%#I64x, src_sz=%u, dst=%p, pg_off=%u, dst_sz=%u, mid_sz=%u, name=%s)\n",
+           item->options, item->file, item->offset, item->src_size, item->dst, item->dst_page_off,
+           item->dst_size, item->intermediate_size, req->Name ? debugstr_a(req->Name) : "NULL" );
 
     EnterCriticalSection( &q->cs );
     list_add_tail( &q->pending, &item->entry );
+    q->pending_count++;
     InterlockedIncrement( &q->queued_count );
+    if (!(q->desc.Options & 1u)) /* AutoSubmit enabled unless bit 0 set */
+    {
+        UINT32 cap = q->desc.Capacity ? q->desc.Capacity : 0x800u;
+        if (q->pending_count >= (cap / 2u))
+        {
+            list_move_tail( &q->submitted, &q->pending );
+            q->pending_count = 0;
+            WakeAllConditionVariable( &q->cv );
+        }
+    }
     LeaveCriticalSection( &q->cs );
 }
 
@@ -535,6 +901,11 @@ static void WINAPI ds_queue_EnqueueSignal( struct ds_queue *q, void *fence, UINT
     item->kind = DS_ITEM_SIGNAL;
     item->fence = fence;
     item->fence_val = value;
+    {
+        void *const *vt = *(void *const *const *)fence;
+        if (vt && vt[1])
+            ((ULONG (WINAPI *)(void *))vt[1])( fence );
+    }
 
     EnterCriticalSection( &q->cs );
     list_add_tail( &q->pending, &item->entry );
@@ -558,7 +929,8 @@ static void WINAPI ds_queue_Submit( struct ds_queue *q )
 {
     EnterCriticalSection( &q->cs );
     list_move_tail( &q->submitted, &q->pending );
-    WakeConditionVariable( &q->cv );
+    q->pending_count = 0;
+    WakeAllConditionVariable( &q->cv );
     LeaveCriticalSection( &q->cs );
 }
 
@@ -656,6 +1028,7 @@ static ULONG WINAPI ds_factory_Release( struct ds_factory *f )
 static HRESULT create_queue_common( const DSTORAGE_QUEUE_DESC1_XS *desc1, REFIID riid, void **out )
 {
     struct ds_queue *q;
+    UINT32 i;
     if (!out) return E_POINTER;
     q = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*q) );
     if (!q) return E_OUTOFMEMORY;
@@ -669,7 +1042,8 @@ static HRESULT create_queue_common( const DSTORAGE_QUEUE_DESC1_XS *desc1, REFIID
     list_init( &q->pending );
     list_init( &q->submitted );
     q->error_event = CreateEventW( NULL, TRUE, FALSE, NULL );
-    q->worker = CreateThread( NULL, 0, ds_queue_worker, q, 0, NULL );
+    for (i = 0; i < DS_NUM_WORKERS; ++i)
+        q->workers[i] = CreateThread( NULL, 0, ds_queue_worker, q, 0, NULL );
     *out = q;
     return S_OK;
 }
@@ -698,7 +1072,7 @@ static HRESULT WINAPI ds_factory_OpenFile( struct ds_factory *f, const WCHAR *pa
     TRACE( "(path=%s, out=%p)\n", debugstr_w(path), out );
     if (!path || !out) return E_INVALIDARG;
     h = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                     NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL );
+                     NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, NULL );
     if (h == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32( GetLastError() );
 
     file = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*file) );

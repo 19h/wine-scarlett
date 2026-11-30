@@ -1,8 +1,10 @@
 MODULE     = gameinput.dll
+UNIXLIB    = gameinput.so
 IMPORTS    = kernel32 user32 uuid
 EXTRADEFS  = -D_GAMEINPUT_
 
 EXTRADLLFLAGS = -Wb,--prefer-native
 
 SOURCES = \
-	gameinput.c
+	gameinput.c \
+	unixlib.c

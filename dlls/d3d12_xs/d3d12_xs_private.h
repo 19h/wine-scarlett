@@ -517,6 +517,12 @@ struct xs_cmd_queue
     UINT64                   present_fence_val;
     HANDLE                   present_event;
     UINT64                   present_count;
+    /* Pre-submit XMem placed texture upload state */
+    ID3D12CommandAllocator    *upload_alloc;
+    ID3D12GraphicsCommandList *upload_cl;
+    ID3D12Fence               *upload_fence;
+    UINT64                     upload_fence_val;
+    HANDLE                     upload_event;
 };
 C_ASSERT(offsetof(struct xs_cmd_queue, m_Type) == 0x10);
 
@@ -571,6 +577,7 @@ extern const GUID XS_IID_ID3D12StateObjectProperties;
 /* Internal helpers across modules */
 DXGI_FORMAT xs_sanitize_format(DXGI_FORMAT fmt);
 void xs_sanitize_resource_desc(const D3D12_RESOURCE_DESC *src, D3D12_RESOURCE_DESC *dst, UINT32 *xg_layout_out, bool *is_tiled_out);
+D3D12_RESOURCE_STATES xs_barrier_layout_to_state(D3D12_BARRIER_LAYOUT lay);
 
 HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFIID riid, void **out);
 void    xs_device_addref(struct xs_device *dev);
@@ -588,7 +595,7 @@ HRESULT xs_resource_create_placed(struct xs_device *dev, struct xs_heap *heap, U
 HRESULT xs_heap_create(struct xs_device *dev, const D3D12_HEAP_DESC *desc, REFIID riid, void **out);
 struct xs_resource *xs_va_lookup(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va, UINT64 *offset_out);
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va);
-void xs_device_flush_dirty_placed_resources(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl);
+bool xs_device_flush_dirty_placed_resources(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl);
 
 HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_DESC *desc, REFIID riid, void **out);
 bool xs_desc_resolve_cpu(struct xs_device *dev, D3D12_CPU_DESCRIPTOR_HANDLE h,

@@ -233,15 +233,83 @@ HRESULT WINAPI AcpHalCreate( void **out )
     return S_OK;
 }
 
-HRESULT WINAPI AcpHalAllocateShapeContexts( const void *desc )
+typedef struct SHAPE_CONTEXTS_XS
 {
+    UINT32  numSrcContexts;
+    UINT32  numEqCompContexts;
+    UINT32  numFiltVolContexts;
+    UINT32  numDmaContexts;
+    UINT32  numXmaContexts;
+    UINT32  numPcmContexts;
+
+    void   *srcContextArray;
+    void   *eqCompContextArray;
+    void   *filtVolContextArray;
+    void   *dmaContextArray;
+    void   *xmaContextArray;
+    void   *pcmContextArray;
+
+    UINT32  apuSrcContextArray;
+    UINT32  apuEqCompContextArray;
+    UINT32  apuFiltVolContextArray;
+    UINT32  apuDmaContextArray;
+    UINT32  apuXmaContextArray;
+    UINT32  apuPcmContextArray;
+} SHAPE_CONTEXTS_XS;
+
+static void *shape_allocs[6];
+
+static HRESULT alloc_shape_array( UINT32 count, UINT32 elem_size, void **out_va, UINT32 *out_apu, int slot )
+{
+    void *va = NULL;
+    UINT32 apu = 0;
+    HRESULT hr;
+    if (shape_allocs[slot]) { ApuFree( shape_allocs[slot] ); shape_allocs[slot] = NULL; }
+    *out_va = NULL;
+    *out_apu = 0;
+    if (!count) return S_OK;
+    hr = ApuAlloc( &va, (void **)&apu, count * elem_size, 64, 0 );
+    if (FAILED( hr )) return hr;
+    memset( va, 0, count * elem_size );
+    shape_allocs[slot] = va;
+    *out_va = va;
+    *out_apu = apu;
+    return S_OK;
+}
+
+HRESULT WINAPI AcpHalAllocateShapeContexts( void *desc )
+{
+    SHAPE_CONTEXTS_XS *ctx = desc;
+    HRESULT hr;
+
     TRACE( "(%p)\n", desc );
+    if (!ctx) return E_INVALIDARG;
+
+    TRACE( "  src=%u eq=%u filt=%u dma=%u xma=%u pcm=%u\n",
+           ctx->numSrcContexts, ctx->numEqCompContexts, ctx->numFiltVolContexts,
+           ctx->numDmaContexts, ctx->numXmaContexts, ctx->numPcmContexts );
+
+    if (FAILED( hr = alloc_shape_array( ctx->numSrcContexts,     32, &ctx->srcContextArray,     &ctx->apuSrcContextArray,     0 ))) return hr;
+    if (FAILED( hr = alloc_shape_array( ctx->numEqCompContexts, 160, &ctx->eqCompContextArray,  &ctx->apuEqCompContextArray,  1 ))) return hr;
+    if (FAILED( hr = alloc_shape_array( ctx->numFiltVolContexts, 32, &ctx->filtVolContextArray, &ctx->apuFiltVolContextArray, 2 ))) return hr;
+    if (FAILED( hr = alloc_shape_array( ctx->numDmaContexts,     16, &ctx->dmaContextArray,     &ctx->apuDmaContextArray,     3 ))) return hr;
+    if (FAILED( hr = alloc_shape_array( ctx->numXmaContexts,     64, &ctx->xmaContextArray,     &ctx->apuXmaContextArray,     4 ))) return hr;
+    if (FAILED( hr = alloc_shape_array( ctx->numPcmContexts,     32, &ctx->pcmContextArray,     &ctx->apuPcmContextArray,     5 ))) return hr;
     return S_OK;
 }
 
 HRESULT WINAPI AcpHalReleaseShapeContexts(void)
 {
+    int i;
     TRACE( "()\n" );
+    for (i = 0; i < 6; i++)
+    {
+        if (shape_allocs[i])
+        {
+            ApuFree( shape_allocs[i] );
+            shape_allocs[i] = NULL;
+        }
+    }
     return S_OK;
 }
 

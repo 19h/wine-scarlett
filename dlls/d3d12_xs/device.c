@@ -19,6 +19,7 @@
  */
 
 #include "d3d12_xs_private.h"
+#include "shader_private.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
@@ -511,8 +512,9 @@ HRESULT xs_root_sig_create(struct xs_device *dev, UINT node_mask, const void *bl
                     deser, D3D_ROOT_SIGNATURE_VERSION_1_0, &vd)) && vd)
             {
                 const D3D12_ROOT_SIGNATURE_DESC *d10 = &vd->Desc_1_0;
-                UINT32 i, ud_off = 0;
+                UINT32 i, ud_off = 0, pc_off = 0, rd_bind = 0, tbl_idx = 0, next_set = 0;
                 rs->num_params = d10->NumParameters;
+                rs->num_static_samplers = d10->NumStaticSamplers;
                 rs->is_direct_indexed = !!(d10->Flags & (D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
                         | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED));
                 if (rs->num_params)
@@ -530,20 +532,37 @@ HRESULT xs_root_sig_create(struct xs_device *dev, UINT node_mask, const void *bl
                             rs->params[i].shader_reg = p->Constants.ShaderRegister;
                             rs->params[i].reg_space = p->Constants.RegisterSpace;
                             rs->params[i].num_dwords = p->Constants.Num32BitValues;
+                            rs->params[i].pc_offset = pc_off;
+                            pc_off += ((p->Constants.Num32BitValues + 3u) & ~3u) * 4u;
                         }
                         else if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
                         {
                             rs->params[i].num_dwords = 1;
+                            rs->params[i].table_idx = tbl_idx++;
                         }
                         else
                         {
                             rs->params[i].shader_reg = p->Descriptor.ShaderRegister;
                             rs->params[i].reg_space = p->Descriptor.RegisterSpace;
                             rs->params[i].num_dwords = 2;
+                            rs->params[i].vk_binding = rd_bind++;
+                            rs->has_root_descs = true;
                         }
                         ud_off += rs->params[i].num_dwords;
                     }
                     rs->total_user_data_dwords = ud_off;
+                }
+                rs->total_pc_const_bytes = pc_off;
+                rs->num_desc_tables = tbl_idx;
+                rs->desc_table_pc_offset = (pc_off + 15u) & ~15u;
+                if (rs->has_root_descs) rs->root_desc_set = next_set++;
+                if (rs->num_static_samplers) rs->static_samp_set = next_set++;
+                rs->vk_set_count = next_set;
+                {
+                    UINT64 h = 14695981039346656037ull;
+                    SIZE_T bi;
+                    for (bi = 0; bi < size; ++bi) { h ^= sanitized[bi]; h *= 1099511628211ull; }
+                    rs->blob_hash = h;
                 }
             }
             ID3D12VersionedRootSignatureDeserializer_Release(deser);
@@ -881,7 +900,7 @@ HRESULT xs_pso_create_stream(struct xs_device *dev, const D3D12_PIPELINE_STATE_S
     return S_OK;
 }
 
-/* Lazy host PSO materialization (Milestone 3 handles raw SPIR-V / standard DXBC; Milestone 5 adds FSSM -> SPIR-V) */
+/* Lazy host PSO materialization: compiles Scarlett FSSM -> SPIR-V on first Draw/Dispatch/DispatchMesh */
 ID3D12PipelineState *xs_pso_materialize(struct xs_pso *p)
 {
     HRESULT hr;
@@ -892,26 +911,121 @@ ID3D12PipelineState *xs_pso_materialize(struct xs_pso *p)
 
     if (p->is_compute && p->cs.data && p->cs.size)
     {
+        void *cs_spv = NULL;
+        SIZE_T cs_sz = 0;
         D3D12_COMPUTE_PIPELINE_STATE_DESC cd = p->cmp_desc;
         cd.pRootSignature = p->rs && p->rs->host_rs ? p->rs->host_rs : p->dev->direct_heap_rs;
-        cd.CS.pShaderBytecode = p->cs.data;
-        cd.CS.BytecodeLength = p->cs.size;
+        if (xs_shader_compile_stage(p->cs.data, p->cs.size, XS_STAGE_CS, p->rs, &cs_spv, &cs_sz))
+        {
+            cd.CS.pShaderBytecode = cs_spv;
+            cd.CS.BytecodeLength = cs_sz;
+        }
+        else
+        {
+            cd.CS.pShaderBytecode = p->cs.data;
+            cd.CS.BytecodeLength = p->cs.size;
+        }
         cd.CachedPSO.pCachedBlob = NULL;
         cd.CachedPSO.CachedBlobSizeInBytes = 0;
         hr = ID3D12Device2_CreateComputePipelineState(p->dev->host_dev, &cd,
                 &IID_ID3D12PipelineState, (void **)&p->host_pso);
+        if (cs_spv) HeapFree(GetProcessHeap(), 0, cs_spv);
         if (FAILED(hr))
         {
-            TRACE("Lazy compute PSO host compile deferred/failed hr=%#x\n", (unsigned)hr);
+            WARN("Lazy compute PSO host compile failed hr=%#x\n", (unsigned)hr);
+            p->compile_failed = true;
+        }
+    }
+    else if (p->is_mesh && p->ms.data && p->ms.size)
+    {
+        void *ms_spv = NULL, *ps_spv = NULL, *as_spv = NULL;
+        SIZE_T ms_sz = 0, ps_sz = 0, as_sz = 0;
+        struct
+        {
+            UINT32 t_rs;  UINT32 pad0; ID3D12RootSignature *rs;
+            UINT32 t_ms;  UINT32 pad1; D3D12_SHADER_BYTECODE ms;
+            UINT32 t_ps;  UINT32 pad2; D3D12_SHADER_BYTECODE ps;
+            UINT32 t_rt;  struct D3D12_RT_FORMAT_ARRAY rtf;
+            UINT32 t_dsv; DXGI_FORMAT dsv;
+            UINT32 t_bl;  D3D12_BLEND_DESC blend;
+            UINT32 t_ras; D3D12_RASTERIZER_DESC rast;
+            UINT32 t_ds;  D3D12_DEPTH_STENCIL_DESC ds;
+            UINT32 t_sd;  DXGI_SAMPLE_DESC sd;
+        } stream;
+        D3D12_PIPELINE_STATE_STREAM_DESC sdesc;
+
+        memset(&stream, 0, sizeof(stream));
+        xs_shader_compile_stage(p->ms.data, p->ms.size, XS_STAGE_MS, p->rs, &ms_spv, &ms_sz);
+        if (p->ps.data && p->ps.size)
+            xs_shader_compile_stage(p->ps.data, p->ps.size, XS_STAGE_PS, p->rs, &ps_spv, &ps_sz);
+        if (p->as.data && p->as.size)
+            xs_shader_compile_stage(p->as.data, p->as.size, XS_STAGE_AS, p->rs, &as_spv, &as_sz);
+
+        stream.t_rs = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE;
+        stream.rs   = p->rs && p->rs->host_rs ? p->rs->host_rs : p->dev->direct_heap_rs;
+        stream.t_ms = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS;
+        stream.ms.pShaderBytecode = ms_spv ? ms_spv : p->ms.data;
+        stream.ms.BytecodeLength  = ms_spv ? ms_sz  : p->ms.size;
+        stream.t_ps = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS;
+        stream.ps.pShaderBytecode = ps_spv ? ps_spv : p->ps.data;
+        stream.ps.BytecodeLength  = ps_spv ? ps_sz  : p->ps.size;
+        stream.t_rt = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS;
+        stream.rtf.NumRenderTargets = p->gfx_desc.NumRenderTargets;
+        memcpy(stream.rtf.RTFormats, p->gfx_desc.RTVFormats, sizeof(stream.rtf.RTFormats));
+        stream.t_dsv = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT;
+        stream.dsv   = p->gfx_desc.DSVFormat;
+        stream.t_bl  = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND;
+        stream.blend = p->gfx_desc.BlendState;
+        stream.t_ras = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER;
+        stream.rast  = p->gfx_desc.RasterizerState;
+        stream.t_ds  = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL;
+        stream.ds    = p->gfx_desc.DepthStencilState;
+        stream.t_sd  = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC;
+        stream.sd    = p->gfx_desc.SampleDesc;
+        if (!stream.sd.Count) stream.sd.Count = 1;
+
+        sdesc.SizeInBytes = sizeof(stream);
+        sdesc.pPipelineStateSubobjectStream = &stream;
+        hr = ID3D12Device2_CreatePipelineState(p->dev->host_dev, &sdesc,
+                &IID_ID3D12PipelineState, (void **)&p->host_pso);
+        if (ms_spv) HeapFree(GetProcessHeap(), 0, ms_spv);
+        if (ps_spv) HeapFree(GetProcessHeap(), 0, ps_spv);
+        if (as_spv) HeapFree(GetProcessHeap(), 0, as_spv);
+        if (FAILED(hr))
+        {
+            WARN("Lazy mesh PSO host compile failed hr=%#x\n", (unsigned)hr);
             p->compile_failed = true;
         }
     }
     else if (!p->is_compute && !p->is_mesh && p->vs.data && p->vs.size)
     {
+        void *vs_spv = NULL, *ps_spv = NULL;
+        SIZE_T vs_sz = 0, ps_sz = 0;
         D3D12_GRAPHICS_PIPELINE_STATE_DESC gd = p->gfx_desc;
         gd.pRootSignature = p->rs && p->rs->host_rs ? p->rs->host_rs : p->dev->direct_heap_rs;
-        gd.VS.pShaderBytecode = p->vs.data; gd.VS.BytecodeLength = p->vs.size;
-        gd.PS.pShaderBytecode = p->ps.data; gd.PS.BytecodeLength = p->ps.size;
+
+        if (xs_shader_compile_stage(p->vs.data, p->vs.size, XS_STAGE_VS, p->rs, &vs_spv, &vs_sz))
+        {
+            gd.VS.pShaderBytecode = vs_spv;
+            gd.VS.BytecodeLength = vs_sz;
+        }
+        else
+        {
+            gd.VS.pShaderBytecode = p->vs.data;
+            gd.VS.BytecodeLength = p->vs.size;
+        }
+
+        if (p->ps.data && p->ps.size && xs_shader_compile_stage(p->ps.data, p->ps.size, XS_STAGE_PS, p->rs, &ps_spv, &ps_sz))
+        {
+            gd.PS.pShaderBytecode = ps_spv;
+            gd.PS.BytecodeLength = ps_sz;
+        }
+        else
+        {
+            gd.PS.pShaderBytecode = p->ps.data;
+            gd.PS.BytecodeLength = p->ps.size;
+        }
+
         gd.HS.pShaderBytecode = p->hs.data; gd.HS.BytecodeLength = p->hs.size;
         gd.DS.pShaderBytecode = p->ds.data; gd.DS.BytecodeLength = p->ds.size;
         gd.GS.pShaderBytecode = p->gs.data; gd.GS.BytecodeLength = p->gs.size;
@@ -921,9 +1035,11 @@ ID3D12PipelineState *xs_pso_materialize(struct xs_pso *p)
         gd.CachedPSO.CachedBlobSizeInBytes = 0;
         hr = ID3D12Device2_CreateGraphicsPipelineState(p->dev->host_dev, &gd,
                 &IID_ID3D12PipelineState, (void **)&p->host_pso);
+        if (vs_spv) HeapFree(GetProcessHeap(), 0, vs_spv);
+        if (ps_spv) HeapFree(GetProcessHeap(), 0, ps_spv);
         if (FAILED(hr))
         {
-            TRACE("Lazy graphics PSO host compile deferred/failed hr=%#x\n", (unsigned)hr);
+            WARN("Lazy graphics PSO host compile failed hr=%#x\n", (unsigned)hr);
             p->compile_failed = true;
         }
     }

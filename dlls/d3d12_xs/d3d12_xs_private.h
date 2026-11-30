@@ -398,6 +398,9 @@ struct xs_root_param
     UINT32                    num_dwords;
     UINT32                    user_data_offset;
     UINT32                    host_param_index;
+    UINT32                    vk_binding;   /* binding in root_desc_set for CBV/SRV/UAV */
+    UINT32                    pc_offset;    /* byte offset in PushConstant for 32BIT_CONSTANTS */
+    UINT32                    table_idx;    /* sequential descriptor table index (0, 1, ...) */
 };
 
 struct xs_root_sig
@@ -410,7 +413,16 @@ struct xs_root_sig
     UINT32                      num_params;
     struct xs_root_param       *params;
     UINT32                      total_user_data_dwords;
+    UINT32                      num_static_samplers;
+    UINT32                      vk_set_count;
+    UINT32                      root_desc_set;
+    UINT32                      static_samp_set;
+    UINT32                      total_pc_const_bytes;
+    UINT32                      desc_table_pc_offset;
+    UINT32                      num_desc_tables;
+    bool                        has_root_descs;
     bool                        is_direct_indexed;
+    UINT64                      blob_hash;
     void                       *orig_blob;
     SIZE_T                      orig_blob_size;
 };

@@ -1559,6 +1559,106 @@ static void xs_device_enqueue_ring(struct xs_device *dev, struct xs_pso *p, UINT
     LeaveCriticalSection(&dev->precompile_lock);
 }
 
+bool xs_device_ensure_indirect_clamp(struct xs_device *dev)
+{
+    D3D12_ROOT_PARAMETER params[4];
+    D3D12_ROOT_SIGNATURE_DESC rs_desc;
+    ID3DBlob *rs_blob = NULL, *err_blob = NULL;
+    struct xs_spirv_result spv = {0};
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc;
+    HRESULT hr;
+
+    if (!dev || !dev->host_dev) return false;
+    if (dev->indirect_clamp_pso && dev->indirect_clamp_rs) return true;
+    if (dev->indirect_clamp_attempted) return false;
+
+    EnterCriticalSection(&dev->lock);
+    if (dev->indirect_clamp_pso && dev->indirect_clamp_rs)
+    {
+        LeaveCriticalSection(&dev->lock);
+        return true;
+    }
+    if (dev->indirect_clamp_attempted)
+    {
+        LeaveCriticalSection(&dev->lock);
+        return false;
+    }
+    dev->indirect_clamp_attempted = true;
+
+    memset(params, 0, sizeof(params));
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[0].Constants.ShaderRegister = 0;
+    params[0].Constants.RegisterSpace = 0;
+    params[0].Constants.Num32BitValues = 8;
+
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[1].Descriptor.ShaderRegister = 0;
+    params[1].Descriptor.RegisterSpace = 0;
+
+    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[2].Descriptor.ShaderRegister = 0;
+    params[2].Descriptor.RegisterSpace = 0;
+
+    params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[3].Descriptor.ShaderRegister = 1;
+    params[3].Descriptor.RegisterSpace = 0;
+
+    memset(&rs_desc, 0, sizeof(rs_desc));
+    rs_desc.NumParameters = ARRAY_SIZE(params);
+    rs_desc.pParameters = params;
+    rs_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+    hr = xs_host_D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &rs_blob, &err_blob);
+    if (err_blob) ID3D10Blob_Release(err_blob);
+    if (FAILED(hr) || !rs_blob)
+    {
+        WARN("Indirect clamp root signature serialization failed hr=%#x\n", (unsigned)hr);
+        if (rs_blob) ID3D10Blob_Release(rs_blob);
+        LeaveCriticalSection(&dev->lock);
+        return false;
+    }
+
+    hr = ID3D12Device2_CreateRootSignature(dev->host_dev, 0,
+            ID3D10Blob_GetBufferPointer(rs_blob), ID3D10Blob_GetBufferSize(rs_blob),
+            &IID_ID3D12RootSignature, (void **)&dev->indirect_clamp_rs);
+    ID3D10Blob_Release(rs_blob);
+    if (FAILED(hr) || !dev->indirect_clamp_rs)
+    {
+        WARN("Indirect clamp CreateRootSignature failed hr=%#x\n", (unsigned)hr);
+        LeaveCriticalSection(&dev->lock);
+        return false;
+    }
+
+    if (!xs_spirv_build_indirect_clamp_cs(&spv) || !spv.words)
+    {
+        WARN("Failed to emit indirect clamp SPIR-V compute shader\n");
+        LeaveCriticalSection(&dev->lock);
+        return false;
+    }
+
+    memset(&pso_desc, 0, sizeof(pso_desc));
+    pso_desc.pRootSignature = dev->indirect_clamp_rs;
+    pso_desc.CS.pShaderBytecode = spv.words;
+    pso_desc.CS.BytecodeLength = spv.word_count * sizeof(UINT32);
+    hr = ID3D12Device2_CreateComputePipelineState(dev->host_dev, &pso_desc,
+            &IID_ID3D12PipelineState, (void **)&dev->indirect_clamp_pso);
+    HeapFree(GetProcessHeap(), 0, spv.words);
+    if (FAILED(hr) || !dev->indirect_clamp_pso)
+    {
+        WARN("Indirect clamp CreateComputePipelineState failed hr=%#x\n", (unsigned)hr);
+        LeaveCriticalSection(&dev->lock);
+        return false;
+    }
+
+    TRACE("Initialized GPU indirect argument clamp compute pipeline (%p)\n", dev->indirect_clamp_pso);
+    LeaveCriticalSection(&dev->lock);
+    return true;
+}
+
 void xs_device_on_frame_present(struct xs_device *dev)
 {
     LONG drops;
@@ -1601,7 +1701,7 @@ ID3D12PipelineState *xs_pso_materialize(struct xs_pso *p)
         return p->host_pso;
 
     dev = p->dev;
-    is_screen = xs_pso_is_screen_pass(p);
+    is_screen = xs_pso_is_screen_pass(p) || p->is_compute;
     in_3d = (InterlockedCompareExchange(&dev->in_3d_world, 0, 0) != 0);
 
     if (InterlockedCompareExchange(&p->urgent_queued, 1, 0) == 0)
@@ -1615,7 +1715,7 @@ ID3D12PipelineState *xs_pso_materialize(struct xs_pso *p)
     }
     else if (is_screen)
     {
-        budget_ms = 2000;
+        budget_ms = 1800;
         used_ms = InterlockedCompareExchange(&dev->frame_screen_wait_ms, 0, 0);
         max_wait = (used_ms < budget_ms) ? (budget_ms - used_ms) : 0;
     }
@@ -1858,6 +1958,7 @@ HRESULT xs_cmd_sig_create(struct xs_device *dev, const D3D12_COMMAND_SIGNATURE_D
                     if ((UINT)args_copy[i].Type == 105u)
                         args_copy[i].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
                 }
+                s->first_arg_type = (UINT32)args_copy[0].Type;
                 host_desc.pArgumentDescs = args_copy;
             }
         }
@@ -2004,6 +2105,19 @@ void xs_device_release(struct xs_device *dev)
             ID3D12Resource_Release(dev->tex_upload_buf);
         }
         if (dev->null_uav_buf) ID3D12Resource_Release(dev->null_uav_buf);
+        if (dev->zero_gpu_buf) ID3D12Resource_Release(dev->zero_gpu_buf);
+        if (dev->indirect_clamp_pso) ID3D12PipelineState_Release(dev->indirect_clamp_pso);
+        if (dev->indirect_clamp_rs) ID3D12RootSignature_Release(dev->indirect_clamp_rs);
+        if (dev->pending_zero)
+        {
+            UINT32 pz;
+            for (pz = 0; pz < dev->pending_zero_count; ++pz)
+                if (dev->pending_zero[pz].host_res) ID3D12Resource_Release(dev->pending_zero[pz].host_res);
+            HeapFree(GetProcessHeap(), 0, dev->pending_zero);
+            dev->pending_zero = NULL;
+            dev->pending_zero_count = 0;
+            dev->pending_zero_cap = 0;
+        }
         if (dev->tex_upload_fence) ID3D12Fence_Release(dev->tex_upload_fence);
         if (dev->tex_upload_event) CloseHandle(dev->tex_upload_event);
         if (dev->transient_buf)

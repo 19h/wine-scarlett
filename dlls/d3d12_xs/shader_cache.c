@@ -20,11 +20,12 @@
  */
 
 #include "shader_private.h"
+#include "sha256.h"
 #include <stdio.h>
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x5853430eu /* "XSC\x0e" */
+#define SHADER_CACHE_VERSION 0x58534314u /* "XSC\x10": paged descriptor heap translation, far branches, s_cmp_u64 */
 #define MEM_CACHE_BUCKETS    1024u
 
 struct mem_cache_entry
@@ -213,8 +214,165 @@ static void cache_disk_store(UINT64 h0, UINT64 h1, const void *buf, SIZE_T size)
     }
 }
 
+bool xs_shader_report_mode(void)
+{
+    static int mode = -1;
+    if (mode < 0) { const char *e = getenv("XS_XLATE_REPORT"); mode = ((e && e[0]) || getenv("XS_DIAG_TAGS")) ? 1 : 0; }
+    return mode;
+}
+
+int xs_shader_strict_mode(void)
+{
+    static int mode = -1;
+    /* 1: skip shaders with UNHANDLED gaps; 2: also skip shaders with STUB gaps (e.g. s_setpc, BVH) */
+    if (mode < 0) { const char *e = getenv("XS_STRICT"); mode = (e && e[0]) ? atoi(e) : 0; if (mode < 0) mode = 0; }
+    return mode;
+}
+
+/* XS_XLATE_REPORT=<path>: append one JSON line per distinct translated shader, keyed by the
+ * container SHA-256 so it can be joined against external shader inventories. */
+static CRITICAL_SECTION report_cs;
+static CRITICAL_SECTION_DEBUG report_cs_debug =
+{
+    0, 0, &report_cs,
+    { &report_cs_debug.ProcessLocksList, &report_cs_debug.ProcessLocksList },
+      0, 0, { (DWORD_PTR)(__FILE__ ": report_cs") }
+};
+static CRITICAL_SECTION report_cs = { &report_cs_debug, -1, 0, 0, 0, 0 };
+
+static void xlate_report_write(const void *bytecode, SIZE_T size, enum xs_hw_stage stage,
+        UINT64 h0, UINT64 h1, const struct xs_spirv_result *res)
+{
+    static UINT64 *seen;
+    static UINT32 seen_cap;
+    static HANDLE file = INVALID_HANDLE_VALUE;
+    const BYTE *bb = bytecode;
+    char hex[65], line[4096];
+    UINT32 i, slot, tag = 0;
+    int len;
+    DWORD written;
+
+    EnterCriticalSection(&report_cs);
+    if (!seen)
+    {
+        seen_cap = 1u << 16;
+        seen = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, seen_cap * sizeof(*seen));
+    }
+    if (file == INVALID_HANDLE_VALUE)
+        file = CreateFileA(getenv("XS_XLATE_REPORT"), FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, 0, NULL);
+    if (!seen || file == INVALID_HANDLE_VALUE) goto done;
+    for (slot = (UINT32)(h0 ^ h1) & (seen_cap - 1); seen[slot]; slot = (slot + 1) & (seen_cap - 1))
+        if (seen[slot] == (h0 ^ h1)) goto done;
+    seen[slot] = h0 ^ h1;
+
+    if (size >= 8) tag = ((UINT32)bb[4] << 24) | ((UINT32)bb[5] << 16) | ((UINT32)bb[6] << 8) | bb[7];
+    xs_sha256_hex(bytecode, size, hex);
+    len = snprintf(line, sizeof(line),
+            "{\"sha256\":\"%s\",\"key\":\"%016I64x%016I64x\",\"tag\":\"%08x\",\"stage\":%u,"
+            "\"insts\":%u,\"loops\":%u,\"local_size\":%u,\"mesh_out_bytes\":%u,\"spirv_bytes\":%u,"
+            "\"unhandled\":%u,\"gaps\":[",
+            hex, h0, h1, tag, (UINT)stage, res->num_insts, res->num_loops, res->local_size,
+            res->mesh_out_bytes, res->word_count * 4u, res->unhandled_total);
+    for (i = 0; i < res->gap_count && len > 0 && len < (int)sizeof(line) - 64; ++i)
+    {
+        const struct xs_spirv_gap *g = &res->gaps[i];
+        len += snprintf(line + len, sizeof(line) - len, "%s[%u,%u,%u,%u,%u]", i ? "," : "",
+                g->kind, g->enc, g->op, g->first_pc, g->count);
+    }
+    if (len > 0 && len < (int)sizeof(line) - 4)
+    {
+        len += snprintf(line + len, sizeof(line) - len, "]}\n");
+        WriteFile(file, line, len, &written, NULL);
+    }
+done:
+    LeaveCriticalSection(&report_cs);
+}
+
+static void write_file_once(const char *path, const void *data, SIZE_T size)
+{
+    HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+    DWORD written;
+    if (f == INVALID_HANDLE_VALUE) return; /* already captured (or unwritable) */
+    WriteFile(f, data, (DWORD)size, &written, NULL);
+    CloseHandle(f);
+}
+
+/* XS_CORPUS_DIR=<dir>: capture every distinct (shader blob, stage, a8 mask, root signature) so the
+ * translator can be re-run offline: <dir>/blobs/<sha256>.bin, <dir>/rs/<blob_hash>.bin, <dir>/manifest.jsonl */
+static void corpus_capture(const void *bytecode, SIZE_T size, enum xs_hw_stage stage,
+        const struct xs_root_sig *rs, UINT32 a8_rt_mask, UINT64 h0, UINT64 h1)
+{
+    static UINT64 *seen;
+    static UINT32 seen_cap;
+    static int init = -1;
+    static char dir[MAX_PATH];
+    char hex[65], path[MAX_PATH + 96], line[512];
+    UINT32 slot;
+    int len;
+
+    if (init < 0)
+    {
+        const char *e = getenv("XS_CORPUS_DIR");
+        init = 0;
+        if (e && e[0] && strlen(e) < sizeof(dir) - 16)
+        {
+            strcpy(dir, e);
+            CreateDirectoryA(dir, NULL);
+            snprintf(path, sizeof(path), "%s\\blobs", dir); CreateDirectoryA(path, NULL);
+            snprintf(path, sizeof(path), "%s\\rs", dir); CreateDirectoryA(path, NULL);
+            init = 1;
+        }
+    }
+    if (!init) return;
+
+    EnterCriticalSection(&report_cs);
+    if (!seen)
+    {
+        seen_cap = 1u << 16;
+        seen = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, seen_cap * sizeof(*seen));
+    }
+    if (!seen) goto done;
+    for (slot = (UINT32)(h0 ^ h1) & (seen_cap - 1); seen[slot]; slot = (slot + 1) & (seen_cap - 1))
+        if (seen[slot] == (h0 ^ h1)) goto done;
+    seen[slot] = h0 ^ h1;
+
+    xs_sha256_hex(bytecode, size, hex);
+    snprintf(path, sizeof(path), "%s\\blobs\\%s.bin", dir, hex);
+    write_file_once(path, bytecode, size);
+    if (rs && rs->orig_blob && rs->orig_blob_size)
+    {
+        snprintf(path, sizeof(path), "%s\\rs\\%016I64x.bin", dir, rs->blob_hash);
+        write_file_once(path, rs->orig_blob, rs->orig_blob_size);
+    }
+    len = snprintf(line, sizeof(line),
+            "{\"sha256\":\"%s\",\"key\":\"%016I64x%016I64x\",\"stage\":%u,\"a8\":%u,\"rs\":\"%016I64x\",\"rs_bytes\":%Iu}\n",
+            hex, h0, h1, (UINT)stage, a8_rt_mask, rs ? rs->blob_hash : 0ull,
+            rs ? rs->orig_blob_size : (SIZE_T)0);
+    if (len > 0 && len < (int)sizeof(line))
+    {
+        HANDLE f;
+        DWORD written;
+        snprintf(path, sizeof(path), "%s\\manifest.jsonl", dir);
+        f = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, 0, NULL);
+        if (f != INVALID_HANDLE_VALUE)
+        {
+            WriteFile(f, line, len, &written, NULL);
+            CloseHandle(f);
+        }
+    }
+done:
+    LeaveCriticalSection(&report_cs);
+}
+
 bool xs_shader_compile_stage_ex(const void *bytecode, SIZE_T size, enum xs_hw_stage stage,
         const struct xs_root_sig *rs, UINT32 a8_rt_mask, void **spirv_out, SIZE_T *spirv_size_out)
+{
+    return xs_shader_compile_stage_info(bytecode, size, stage, rs, a8_rt_mask, spirv_out, spirv_size_out, NULL);
+}
+
+bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_stage stage,
+        const struct xs_root_sig *rs, UINT32 a8_rt_mask, void **spirv_out, SIZE_T *spirv_size_out,
+        struct xs_shader_info *info)
 {
     struct xs_fssm_program prog;
     struct xs_spirv_result res;
@@ -224,6 +382,7 @@ bool xs_shader_compile_stage_ex(const void *bytecode, SIZE_T size, enum xs_hw_st
         return false;
     *spirv_out = NULL;
     *spirv_size_out = 0;
+    if (info) memset(info, 0, sizeof(*info));
 
     /* Fast check: already raw SPIR-V -> pass straight through */
     if (size >= 20 && *(const UINT32 *)bytecode == 0x07230203u)
@@ -238,14 +397,23 @@ bool xs_shader_compile_stage_ex(const void *bytecode, SIZE_T size, enum xs_hw_st
 
     ensure_cache_init();
     compute_shader_key(bytecode, size, stage, rs, a8_rt_mask, &h0, &h1);
+    corpus_capture(bytecode, size, stage, rs, a8_rt_mask, h0, h1);
 
-    if (getenv("XS_DUMP_H0") && (stage == XS_STAGE_CS || stage == XS_STAGE_PS) && size >= 20)
+    if (getenv("XS_DUMP_H0") && (stage == XS_STAGE_CS || stage == XS_STAGE_PS || stage == XS_STAGE_MS) && size >= 20)
     {
         const BYTE *bb = (const BYTE *)bytecode;
         UINT32 tag = ((UINT32)bb[4] << 24) | ((UINT32)bb[5] << 16) | ((UINT32)bb[6] << 8) | bb[7];
         const char *env = getenv("XS_DUMP_H0");
-        UINT32 want = (UINT32)strtoul(env, NULL, 16);
-        bool match = (tag == want) || (env[0] == 'R' && tag >= 0xf0000000u && tag <= 0xf7ffffffu);
+        bool match = (env[0] == 'R' && tag >= 0xf0000000u && tag <= 0xf7ffffffu);
+        const char *e2 = env;
+        while (!match && *e2)
+        {
+            char *end;
+            UINT32 want = (UINT32)strtoul(e2, &end, 16);
+            if (end == e2) break;
+            if (want == tag) match = true;
+            e2 = (*end == ',') ? end + 1 : end;
+        }
         if (match)
         {
             WCHAR bp[MAX_PATH];
@@ -258,12 +426,49 @@ bool xs_shader_compile_stage_ex(const void *bytecode, SIZE_T size, enum xs_hw_st
         }
     }
 
-    if (cache_mem_lookup(h0, h1, spirv_out, spirv_size_out))
+    if (getenv("XS_SCAN_FLAT") && size >= 20) /* debug: list shaders using untranslated FLAT/GLOBAL/SCRATCH */
+    {
+        static UINT32 seen[8192];
+        static LONG nseen;
+        const BYTE *bb = (const BYTE *)bytecode;
+        UINT32 tag = ((UINT32)bb[4] << 24) | ((UINT32)bb[5] << 16) | ((UINT32)bb[6] << 8) | bb[7];
+        struct xs_fssm_program sp;
+        LONG k, n = nseen;
+        bool dup = false;
+        for (k = 0; k < n && k < (LONG)ARRAY_SIZE(seen); ++k) if (seen[k] == tag) { dup = true; break; }
+        if (!dup && n < (LONG)ARRAY_SIZE(seen) && xs_dxbc_parse_fssm(bytecode, size, stage, &sp))
+        {
+            UINT32 pc = 0, cnt[3][4] = {{0}}, total = 0;
+            struct xs_gfx10_inst in;
+            seen[InterlockedIncrement(&nseen) - 1] = tag;
+            while (sp.code && pc < sp.code_dwords)
+            {
+                UINT32 sz = xs_gfx10_decode(sp.code, sp.code_dwords, pc, &in);
+                if (in.enc == GFX10_ENC_FLAT && in.seg < 3)
+                {
+                    /* class: 0=load 1=store 2=atomic 3=other */
+                    UINT32 cls = (in.op >= 8 && in.op <= 15) || (in.op >= 32 && in.op <= 35) ? 0
+                            : (in.op >= 24 && in.op <= 31) ? 1 : (in.op >= 48) ? 2 : 3;
+                    cnt[in.seg][cls]++; total++;
+                }
+                pc += sz ? sz : 1;
+                if (in.enc == GFX10_ENC_SOPP && in.op == 1) break; /* s_endpgm */
+            }
+            if (total)
+                WARN("FLAT_SCAN tag=%08x stage=%u flat(l%u s%u a%u o%u) scratch(l%u s%u a%u o%u) global(l%u s%u a%u o%u)\n",
+                        tag, (UINT)stage, cnt[0][0], cnt[0][1], cnt[0][2], cnt[0][3], cnt[1][0], cnt[1][1], cnt[1][2],
+                        cnt[1][3], cnt[2][0], cnt[2][1], cnt[2][2], cnt[2][3]);
+            xs_fssm_free(&sp);
+        }
+    }
+
+    /* Report/strict modes need the translation outcome, so always retranslate (cache is still written) */
+    if (!xs_shader_report_mode() && !xs_shader_strict_mode() && cache_mem_lookup(h0, h1, spirv_out, spirv_size_out))
     {
         TRACE("Shader mem-cache HIT %016I64x%016I64x (%Iu B)\n", h0, h1, *spirv_size_out);
         return true;
     }
-    if (cache_disk_lookup(h0, h1, spirv_out, spirv_size_out))
+    if (!xs_shader_report_mode() && !xs_shader_strict_mode() && cache_disk_lookup(h0, h1, spirv_out, spirv_size_out))
     {
         TRACE("Shader disk-cache HIT %016I64x%016I64x (%Iu B)\n", h0, h1, *spirv_size_out);
         cache_mem_store(h0, h1, *spirv_out, *spirv_size_out);
@@ -288,6 +493,8 @@ bool xs_shader_compile_stage_ex(const void *bytecode, SIZE_T size, enum xs_hw_st
         return true;
     }
 
+    xs_cur_shader_tag = (size >= 8) ? (((UINT32)((const BYTE *)bytecode)[4] << 24) | ((UINT32)((const BYTE *)bytecode)[5] << 16)
+            | ((UINT32)((const BYTE *)bytecode)[6] << 8) | ((const BYTE *)bytecode)[7]) : 0;
     if (!xs_spirv_compile_fssm(&prog, rs, a8_rt_mask, &res))
     {
         WARN("FSSM -> SPIR-V compile failed (stage=%u)\n", prog.stage);
@@ -295,6 +502,24 @@ bool xs_shader_compile_stage_ex(const void *bytecode, SIZE_T size, enum xs_hw_st
         return false;
     }
     xs_fssm_free(&prog);
+
+    if (info)
+    {
+        info->translated = true;
+        info->unhandled_total = res.unhandled_total;
+        info->gap_count = res.gap_count;
+        memcpy(info->table_acc, res.table_acc, sizeof(info->table_acc));
+        info->table_acc_count = res.table_acc_count;
+        info->unsafe = res.unhandled_total != 0;
+        if (xs_shader_strict_mode() >= 2)
+        {
+            UINT32 g;
+            for (g = 0; g < res.gap_count; ++g)
+                if (res.gaps[g].kind == XS_GAP_STUB) info->unsafe = true;
+        }
+    }
+    if (xs_shader_report_mode())
+        xlate_report_write(bytecode, size, stage, h0, h1, &res);
 
     *spirv_out = res.words;
     *spirv_size_out = (SIZE_T)res.word_count * sizeof(UINT32);

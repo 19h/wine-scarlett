@@ -9,6 +9,8 @@ SOURCES = \
 	device.c \
 	queue.c \
 	resource.c \
+	rootsig.c \
+	sha256.c \
 	shader_cache.c \
 	shader_dxbc.c \
 	shader_gfx10.c \

@@ -158,7 +158,7 @@ static struct xs_desc_heap *find_heap_by_id(struct xs_device *dev, UINT32 heap_i
 {
     UINT32 i;
     struct xs_desc_heap *found = NULL;
-    EnterCriticalSection(&dev->lock);
+    xs_dev_lock_enter(&dev->lock);
     for (i = 0; i < dev->desc_heap_count; ++i)
     {
         if (dev->desc_heaps[i]->heap_id == heap_id)
@@ -247,7 +247,7 @@ static bool xs_create_staged_buf_srv(struct xs_device *dev, UINT64 src_va, UINT6
 
     if (byte_len > 4ull * 1024 * 1024) byte_len = 4ull * 1024 * 1024;
 
-    staged_va = xs_va_to_host_sized(dev, src_va, byte_len);
+    staged_va = xs_va_to_host_sized_mirror(dev, src_va, byte_len);
     if (!dev->transient_buf || !staged_va || staged_va < dev->transient_gpu_va
             || staged_va >= dev->transient_gpu_va + dev->transient_size)
         return false;
@@ -483,7 +483,7 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
             D3D12_CPU_DESCRIPTOR_HANDLE hdst;
             hdst.ptr = dst_heap->host_cpu_start.ptr + (SIZE_T)host_idx * dst_heap->host_inc;
             cbv.SizeInBytes = xs_cbv_host_size(dev, cbv_va, cbv_sz);
-            cbv.BufferLocation = xs_va_to_host_cbv(dev, cbv_va, cbv.SizeInBytes);
+            cbv.BufferLocation = xs_va_to_host_cbv_mirror(dev, cbv_va, cbv.SizeInBytes);
             ID3D12Device2_CreateConstantBufferView(dev->host_dev, &cbv, hdst);
             if (!same_cbv)
             {
@@ -519,7 +519,7 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
                 {
                     D3D12_CONSTANT_BUFFER_VIEW_DESC cbv;
                     cbv.SizeInBytes = xs_cbv_host_size(dev, de->gpu_va, de->size_bytes);
-                    cbv.BufferLocation = xs_va_to_host_cbv(dev, de->gpu_va, cbv.SizeInBytes);
+                    cbv.BufferLocation = xs_va_to_host_cbv_mirror(dev, de->gpu_va, cbv.SizeInBytes);
                     ID3D12Device2_CreateConstantBufferView(dev->host_dev, &cbv, hdst);
                 }
                 else if (de->kind == XS_DESC_SRV && de->is_buf_srv && de->gpu_va && de->size_bytes)
@@ -548,10 +548,10 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
                 hdst.ptr = dst_heap->host_cpu_start.ptr + (SIZE_T)host_idx * dst_heap->host_inc;
                 if (se->kind == XS_DESC_CBV && se->gpu_va && se->size_bytes)
                 {
-                    /* Re-stage live CPU CBV bytes (128-bit deduped in xs_va_to_host_sized) */
+                    /* Live CPU CBV bytes: the mirror slot of the range (see "Mirror slots" in resource.c) */
                     D3D12_CONSTANT_BUFFER_VIEW_DESC cbv;
                     cbv.SizeInBytes = xs_cbv_host_size(dev, se->gpu_va, se->size_bytes);
-                    cbv.BufferLocation = xs_va_to_host_cbv(dev, se->gpu_va, cbv.SizeInBytes);
+                    cbv.BufferLocation = xs_va_to_host_cbv_mirror(dev, se->gpu_va, cbv.SizeInBytes);
                     ID3D12Device2_CreateConstantBufferView(dev->host_dev, &cbv, hdst);
                 }
                 else if (se->kind == XS_DESC_SRV && se->is_buf_srv && se->gpu_va && se->size_bytes
@@ -607,7 +607,7 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
             {
                 D3D12_CONSTANT_BUFFER_VIEW_DESC cbv;
                 D3D12_CPU_DESCRIPTOR_HANDLE hdst;
-                cbv.BufferLocation = xs_va_to_host_cbv(dev, raw_va, aligned_sz);
+                cbv.BufferLocation = xs_va_to_host_cbv_mirror(dev, raw_va, aligned_sz);
                 cbv.SizeInBytes = aligned_sz;
                 hdst.ptr = dst_heap->host_cpu_start.ptr + (SIZE_T)host_idx * dst_heap->host_inc;
                 ID3D12Device2_CreateConstantBufferView(dev->host_dev, &cbv, hdst);
@@ -779,7 +779,7 @@ static UINT32 xbox_inc_for_type(D3D12_DESCRIPTOR_HEAP_TYPE type)
 
 static void desc_heap_register(struct xs_device *dev, struct xs_desc_heap *h)
 {
-    EnterCriticalSection(&dev->lock);
+    xs_dev_lock_enter(&dev->lock);
     if (dev->desc_heap_count == dev->desc_heap_cap)
     {
         UINT32 nc = dev->desc_heap_cap ? dev->desc_heap_cap * 2 : 32;
@@ -800,7 +800,7 @@ static void desc_heap_register(struct xs_device *dev, struct xs_desc_heap *h)
 static void desc_heap_unregister(struct xs_device *dev, struct xs_desc_heap *h)
 {
     UINT32 i;
-    EnterCriticalSection(&dev->lock);
+    xs_dev_lock_enter(&dev->lock);
     for (i = 0; i < dev->desc_heap_count; ++i)
     {
         if (dev->desc_heaps[i] == h)
@@ -844,7 +844,7 @@ static bool xs_desc_resolve_cpu_in_heap(struct xs_device *dev, D3D12_CPU_DESCRIP
 
     if (!dev || !ptr) return false;
 
-    EnterCriticalSection(&dev->lock);
+    xs_dev_lock_enter(&dev->lock);
     for (i = 0; i < dev->desc_heap_count; ++i)
     {
         struct xs_desc_heap *h = dev->desc_heaps[i];
@@ -907,7 +907,7 @@ bool xs_desc_resolve_gpu(struct xs_device *dev, D3D12_GPU_DESCRIPTOR_HANDLE hand
 
     if (!dev || !ptr) return false;
 
-    EnterCriticalSection(&dev->lock);
+    xs_dev_lock_enter(&dev->lock);
     for (i = 0; i < dev->desc_heap_count; ++i)
     {
         struct xs_desc_heap *h = dev->desc_heaps[i];
@@ -1404,7 +1404,7 @@ static struct xs_desc_heap *xs_desc_get_detached_heap(struct xs_device *dev, D3D
     if (!dev || (UINT)type >= 4u) return NULL;
     if (dev->detached_heaps[type]) return dev->detached_heaps[type];
 
-    EnterCriticalSection(&dev->lock);
+    xs_dev_lock_enter(&dev->lock);
     if (dev->detached_heaps[type])
     {
         h = dev->detached_heaps[type];
@@ -1540,7 +1540,7 @@ void xs_desc_create_cbv(struct xs_device *dev, const D3D12_CONSTANT_BUFFER_VIEW_
         struct xs_resource *r = xs_va_lookup(dev, desc->BufferLocation, &off);
         host_desc = *desc;
         host_desc.SizeInBytes = aligned_sz;
-        host_desc.BufferLocation = xs_va_to_host_cbv(dev, desc->BufferLocation, aligned_sz);
+        host_desc.BufferLocation = xs_va_to_host_cbv_mirror(dev, desc->BufferLocation, aligned_sz);
         ID3D12Device2_CreateConstantBufferView(dev->host_dev, &host_desc, host_dst);
         h->entries[idx].kind = XS_DESC_CBV;
         h->entries[idx].res = r;
@@ -2313,22 +2313,46 @@ void xs_desc_create_sampler(struct xs_device *dev, const D3D12_SAMPLER_DESC *des
 void xs_desc_create_sampler_x(struct xs_device *dev, const D3D12XBOX_SAMPLER_DESC *desc,
         D3D12_CPU_DESCRIPTOR_HANDLE dst)
 {
+    /* D3D12XBOX_SAMPLER_DESC (GDK d3d12_xs.h): FilterMag/FilterMin are POINT 0, BILINEAR 1, ANISO_POINT 2,
+     * ANISO_BILINEAR 3; FilterMip is NONE 0, POINT 1, LINEAR 2; FilterMode is LERP 0, MIN 1, MAX 2 (a reduction,
+     * not a comparison). The console compares when the sampling instruction asks for it, with ComparisonFunc. */
+    static LONG s_cls[6];
     D3D12_SAMPLER_DESC s;
+    UINT min_lin, mag_lin, mip_lin, red, aniso;
+    D3D12_TEXTURE_ADDRESS_MODE am[3];
+    UINT k;
     if (!desc) return;
     memset(&s, 0, sizeof(s));
-    if (desc->MaxAnisotropy > 1)
-        s.Filter = (desc->FilterMode == 1) ? D3D12_FILTER_COMPARISON_ANISOTROPIC : D3D12_FILTER_ANISOTROPIC;
-    else
-        s.Filter = (desc->FilterMode == 1) ? D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR : D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-    s.AddressU = desc->AddressU ? desc->AddressU : D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-    s.AddressV = desc->AddressV ? desc->AddressV : D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-    s.AddressW = desc->AddressW ? desc->AddressW : D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-    s.MipLODBias = desc->MipLODBias;
-    s.MaxAnisotropy = desc->MaxAnisotropy ? desc->MaxAnisotropy : 1;
-    s.ComparisonFunc = desc->ComparisonFunc ? desc->ComparisonFunc : D3D12_COMPARISON_FUNC_NEVER;
+    aniso = desc->FilterMag >= 2 || desc->FilterMin >= 2;
+    min_lin = desc->FilterMin & 1;
+    mag_lin = desc->FilterMag & 1;
+    mip_lin = desc->FilterMip == 2;
+    if (desc->FilterMode == 1) red = D3D12_FILTER_REDUCTION_TYPE_MINIMUM;
+    else if (desc->FilterMode == 2) red = D3D12_FILTER_REDUCTION_TYPE_MAXIMUM;
+    else if (desc->ComparisonFunc >= D3D12_COMPARISON_FUNC_LESS && desc->ComparisonFunc <= D3D12_COMPARISON_FUNC_GREATER_EQUAL)
+        red = D3D12_FILTER_REDUCTION_TYPE_COMPARISON;
+    else red = D3D12_FILTER_REDUCTION_TYPE_STANDARD;
+    s.Filter = aniso ? (D3D12_FILTER)(0x55u | (red << 7))
+            : (D3D12_FILTER)((min_lin << 4) | (mag_lin << 2) | mip_lin | (red << 7));
+    am[0] = desc->AddressU; am[1] = desc->AddressV; am[2] = desc->AddressW;
+    for (k = 0; k < 3; ++k)
+        if (am[k] < D3D12_TEXTURE_ADDRESS_MODE_WRAP || am[k] > D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE)
+            am[k] = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    s.AddressU = am[0]; s.AddressV = am[1]; s.AddressW = am[2];
+    s.MipLODBias = desc->MipLODBias == desc->MipLODBias ? desc->MipLODBias : 0.0f;   /* NaN -> 0 */
+    s.MaxAnisotropy = !aniso ? 1 : desc->MaxAnisotropy < 1 ? 1 : desc->MaxAnisotropy > 16 ? 16 : desc->MaxAnisotropy;
+    s.ComparisonFunc = red == D3D12_FILTER_REDUCTION_TYPE_COMPARISON ? desc->ComparisonFunc : D3D12_COMPARISON_FUNC_NEVER;
     memcpy(s.BorderColor, desc->BorderColor, sizeof(s.BorderColor));
-    s.MinLOD = desc->MinLOD;
-    s.MaxLOD = desc->MaxLOD;
+    s.MinLOD = desc->MinLOD == desc->MinLOD ? desc->MinLOD : 0.0f;
+    s.MaxLOD = desc->MaxLOD == desc->MaxLOD ? desc->MaxLOD : D3D12_FLOAT32_MAX;
+    if (desc->FilterMip == 0) s.MaxLOD = s.MinLOD;                                   /* no mip filter: one level */
+    k = aniso ? 0 : red == D3D12_FILTER_REDUCTION_TYPE_COMPARISON ? 1 : red >= D3D12_FILTER_REDUCTION_TYPE_MINIMUM ? 2
+            : (min_lin && mag_lin) ? 3 : (!min_lin && !mag_lin) ? 4 : 5;
+    if (InterlockedIncrement(&s_cls[k]) == 1)
+        WARN("CreateSamplerX: first %s sampler (mag=%u min=%u mip=%u mode=%u cmp=%u aniso=%u lod=[%g,%g])\n",
+                k == 0 ? "anisotropic" : k == 1 ? "comparison" : k == 2 ? "min/max" : k == 3 ? "linear" : k == 4 ? "point" : "mixed",
+                desc->FilterMag, desc->FilterMin, desc->FilterMip, desc->FilterMode, (UINT)desc->ComparisonFunc,
+                desc->MaxAnisotropy, desc->MinLOD, desc->MaxLOD);
     xs_desc_create_sampler(dev, &s, dst);
 }
 

@@ -2544,6 +2544,8 @@ void d3d12_device_mark_pipeline_cache_dirty(struct d3d12_device *device)
 {
     static ULONGLONG last_save_ms = 0;
     static bool first_saved = false;
+    if (!device->vk_pipeline_cache)
+        return;
     vkd3d_mutex_lock(&device->pipeline_cache_save_mutex);
     device->pipeline_cache_dirty_count++;
     if (device->pipeline_cache_dirty_count >= 64)
@@ -2580,6 +2582,19 @@ static HRESULT d3d12_device_init_pipeline_cache(struct d3d12_device *device)
     device->pipeline_cache_save_pending = false;
     device->pipeline_cache_save_exit = false;
     device->pipeline_cache_dirty_count = 0;
+
+    /* The monolithic application-side pipeline cache is opt-in (XS_VK_PIPELINE_CACHE=1). Translated Scarlett
+     * pipelines are large, so the blob passes 1 GiB within one session, is serialised as a whole on every
+     * save, is loaded as a whole at start-up and never drops entries of older translator versions. The
+     * driver's own on-disk shader cache (per-entry, lazily read) replaces it. */
+    {
+        const char *e = getenv("XS_VK_PIPELINE_CACHE");
+        if (!e || e[0] != '1')
+        {
+            device->vk_pipeline_cache = VK_NULL_HANDLE;
+            return S_OK;
+        }
+    }
 
     if (vkd3d_pipeline_cache_path(path, sizeof(path)))
     {

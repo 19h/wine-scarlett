@@ -346,7 +346,8 @@ struct spv_ctx
     UINT32 vcc_hi_var;       /* u32 bitmask (lanes 32..63 when w64_folded) */
     UINT32 m0_var;           /* u32 */
     UINT32 pc_var;           /* u32 (block index for multi-block switch) */
-    UINT32 loop_budget_var;  /* shared per-invocation total loop iteration counter (prevents nested-loop GPU hangs) */
+    UINT32 loop_iter_var[16]; /* u32 pass counter of the loop being run at each nesting depth (reset on loop entry) */
+    UINT32 ps_done_var;      /* bool: this invocation executed a 'done' export (multi-block PS that emitted one) */
     UINT32 lds_var;          /* Workgroup u32[] */
     UINT32 lds_dwords;
     UINT32 t_ptr_wg_u32;
@@ -380,6 +381,7 @@ struct spv_ctx
     UINT32 code_end_dw;
 
     struct sgpr_prov prov[MAX_SGPRS];
+    UINT64           v_code_pc[4]; /* VGPR bitmask: holds s_getpc_b64 code-pool byte offset */
     UINT32           s_rsrc1_bits[MAX_SGPRS]; /* tracked constant bits in SGPR (for RSRC1 stride bits 16..29) */
     UINT32           dbg_s_wr_info[MAX_SGPRS];
     struct
@@ -1038,10 +1040,30 @@ static void wr_lane_flag(struct spv_ctx *c, UINT16 sdst, UINT32 flag_bool)
     }
 }
 
+static inline bool v_code_pc_get(const UINT64 m[4], UINT32 v)
+{
+    return v < MAX_VGPRS && ((m[v >> 6] >> (v & 63u)) & 1ull);
+}
+
+static inline void v_code_pc_set(UINT64 m[4], UINT32 v, bool on)
+{
+    if (v >= MAX_VGPRS) return;
+    if (on) m[v >> 6] |= (1ull << (v & 63u));
+    else    m[v >> 6] &= ~(1ull << (v & 63u));
+}
+
+static inline bool op_is_code_pc(const struct sgpr_prov *prov, const UINT64 vmask[4], UINT16 op)
+{
+    if (op < MAX_SGPRS) return prov[op].kind == PROV_CODE_PC;
+    if (op >= GFX10_OP_VGPR0) return v_code_pc_get(vmask, (UINT32)(op - GFX10_OP_VGPR0));
+    return false;
+}
+
 static void wr_v_u32_unmasked(struct spv_ctx *c, UINT32 idx, UINT32 val)
 {
     UINT32 h = (c->w64_folded && c->w64_half) ? 1u : 0u;
     if (idx >= MAX_VGPRS) return;
+    v_code_pc_set(c->v_code_pc, idx, false);
     if (c->bb_cache_active)
     {
         c->bb_v_id[h][idx] = val;
@@ -1056,6 +1078,7 @@ static void wr_v_f32_unmasked(struct spv_ctx *c, UINT32 idx, UINT32 fval)
 {
     UINT32 h = (c->w64_folded && c->w64_half) ? 1u : 0u;
     if (idx >= MAX_VGPRS) return;
+    v_code_pc_set(c->v_code_pc, idx, false);
     if (c->bb_cache_active)
     {
         c->bb_v_f32[h][idx] = fval;
@@ -3099,6 +3122,8 @@ static void emit_vop2_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sd
     {
     case 0x01u: /* v_cndmask_b32 */
     {
+        bool is_pc = !sdwa && op_is_code_pc(c->prov, c->v_code_pc, src0)
+                && op_is_code_pc(c->prov, c->v_code_pc, src1);
         UINT32 cond = load_sgpr_mask_bit(c, src2, lit);
         a = rd_op_u32(c, src0, lit);
         b = rd_op_u32(c, src1, lit);
@@ -3110,6 +3135,7 @@ static void emit_vop2_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sd
         }
         else
             wr_v_u32(c, dst_v, emit_triop(c, SpvOpSelect, c->t_u32, cond, b, a));
+        if (is_pc) v_code_pc_set(c->v_code_pc, dst_v, true);
         break;
     }
     case 0x02u: /* v_dot2c_f32_f16: dst += src0.lo*src1.lo + src0.hi*src1.hi */
@@ -3258,11 +3284,16 @@ static void emit_vop2_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sd
         wr_v_f32(c, dst_v, emit_glsl3(c, GLSLstd450Fma, c->t_f32, fa, fb, const_f32_bits(c, lit)));
         break;
     case 0x25u: /* v_add_nc_u32 */
+    {
+        bool is_pc = !sdwa && (op_is_code_pc(c->prov, c->v_code_pc, src0)
+                || op_is_code_pc(c->prov, c->v_code_pc, src1));
         a = rd_op_u32(c, src0, lit); b = rd_op_u32(c, src1, lit);
         if (sdwa) { a = apply_sdwa_src(c, a, in->sdwa_src0_sel, !!(in->sdwa_sext & 1)); b = apply_sdwa_src(c, b, in->sdwa_src1_sel, !!(in->sdwa_sext & 2)); }
         r = emit_binop(c, SpvOpIAdd, c->t_u32, a, b);
         if (sdwa) wr_v_sdwa(c, dst_v, r, in->sdwa_dst_sel, in->sdwa_dst_unused); else wr_v_u32(c, dst_v, r);
+        if (is_pc) v_code_pc_set(c->v_code_pc, dst_v, true);
         break;
+    }
     case 0x26u: /* v_sub_nc_u32 */
         a = rd_op_u32(c, src0, lit); b = rd_op_u32(c, src1, lit);
         if (sdwa) { a = apply_sdwa_src(c, a, in->sdwa_src0_sel, !!(in->sdwa_sext & 1)); b = apply_sdwa_src(c, b, in->sdwa_src1_sel, !!(in->sdwa_sext & 2)); }
@@ -3414,6 +3445,9 @@ static void emit_vop1_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sr
     case 0x41u: /* v_clrexcp */
         break;
     case 0x01u: /* v_mov_b32 */
+    {
+        bool is_pc = (!sdwa && !abs_m && !neg_m && !omod && !clamp)
+                && op_is_code_pc(c->prov, c->v_code_pc, src0);
         if (sdwa)
         {
             a = apply_sdwa_src(c, rd_op_u32(c, src0, lit), in->sdwa_src0_sel, !!(in->sdwa_sext & 1));
@@ -3423,9 +3457,12 @@ static void emit_vop1_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sr
             wr_v_f32(c, dst_v, apply_f32_omod_clamp(c, rd_op_f32(c, src0, lit, !!(abs_m & 1), !!(neg_m & 1)), omod, clamp));
         else
             wr_v_u32(c, dst_v, rd_op_u32(c, src0, lit));
+        if (is_pc) v_code_pc_set(c->v_code_pc, dst_v, true);
         break;
+    }
     case 0x02u: /* v_readfirstlane_b32 (writes SGPR dst_v! Reads lowest active lane under EXEC!) */
     {
+        bool is_pc = op_is_code_pc(c->prov, c->v_code_pc, src0);
         UINT32 scope = const_u32(c, SpvScopeSubgroup);
         c->used_subgroup_ops = true;
         if (c->w64_folded)
@@ -3466,6 +3503,12 @@ static void emit_vop1_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sr
             spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, r);
             spv_put(&c->sec_body, scope); spv_put(&c->sec_body, sval); spv_put(&c->sec_body, fl_lo);
             wr_s_u32(c, dst_v, r);
+        }
+        if (is_pc && dst_v < MAX_SGPRS)
+        {
+            memset(&c->prov[dst_v], 0, sizeof(c->prov[dst_v]));
+            c->prov[dst_v].kind = PROV_CODE_PC;
+            c->prov[dst_v].has_addr_offset = true;
         }
         break;
     }
@@ -3825,6 +3868,24 @@ static UINT32 ensure_code_data_var(struct spv_ctx *c)
     return c->code_data_var;
 }
 
+static UINT32 emit_code_pool_load_u32(struct spv_ctx *c, UINT32 cvar, UINT32 byte_off_id)
+{
+    UINT32 dw, ptr;
+    if (!cvar) return const_u32(c, 0);
+    dw = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, byte_off_id, const_u32(c, 2));
+    if (c->code_data_start_dw)
+        dw = emit_binop(c, SpvOpISub, c->t_u32, dw, const_u32(c, c->code_data_start_dw));
+    dw = emit_glsl2(c, GLSLstd450UMin, c->t_u32, dw,
+            const_u32(c, c->code_data_len_dw ? (c->code_data_len_dw - 1u) : 0u));
+    ptr = alloc_id(c);
+    spv_op(&c->sec_body, SpvOpAccessChain, 5);
+    spv_put(&c->sec_body, c->t_ptr_priv_u32);
+    spv_put(&c->sec_body, ptr);
+    spv_put(&c->sec_body, cvar);
+    spv_put(&c->sec_body, dw);
+    return emit_load(c, c->t_u32, ptr);
+}
+
 static UINT32 lds_read_dw(struct spv_ctx *c, UINT32 byte_addr)
 {
     UINT32 dw = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, byte_addr, const_u32(c, 2));
@@ -3937,7 +3998,14 @@ static void propagate_addr_prov(struct spv_ctx *c, UINT16 dst, UINT16 src0, UINT
 {
     UINT32 imm = 0;
     if (dst >= MAX_SGPRS) return;
-    if (src0 < MAX_SGPRS && is_addr_base_prov(c->prov[src0].kind))
+    if (src1 < MAX_SGPRS && c->prov[src1].kind == PROV_CODE_PC)
+    {
+        c->prov[dst] = c->prov[src1];
+        c->prov[dst].has_addr_offset = true;
+        if (eval_imm_u32(src0, lit, &imm))
+            c->prov[dst].static_byte_off += (INT32)imm;
+    }
+    else if (src0 < MAX_SGPRS && is_addr_base_prov(c->prov[src0].kind))
     {
         c->prov[dst] = c->prov[src0];
         c->prov[dst].has_addr_offset = true;
@@ -4175,6 +4243,19 @@ static void mimg_write_f32_results(struct spv_ctx *c, const struct xs_gfx10_inst
             wr_v_u32(c, in->vdata + (j / 2), pack_f16x2(c, lo, hi));
         }
     }
+}
+
+/* Pixel stage: the invocation produces no pixel (colour, depth, coverage) unless keep_b holds. */
+static void emit_ps_kill_unless(struct spv_ctx *c, UINT32 keep_b)
+{
+    UINT32 lbl_kill = alloc_id(c), lbl_cont = alloc_id(c);
+    spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
+    spv_put(&c->sec_body, lbl_cont); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
+    spv_op(&c->sec_body, SpvOpBranchConditional, 4);
+    spv_put(&c->sec_body, keep_b); spv_put(&c->sec_body, lbl_cont); spv_put(&c->sec_body, lbl_kill);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_kill);
+    spv_op(&c->sec_body, SpvOpKill, 1);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_cont);
 }
 
 static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
@@ -5415,12 +5496,17 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 wr_v_u16_half(c, dv, emit_bitcast(c, c->t_u32, emit_glsl2(c, GLSLstd450SMin, c->t_i32, a, b)), !!(in->op_sel & 8));
                 break;
             case 0x30fu: /* v_add_co_u32 */
+            {
+                bool is_pc = op_is_code_pc(c->prov, c->v_code_pc, in->src0)
+                        || op_is_code_pc(c->prov, c->v_code_pc, in->src1);
                 a = rd_op_u32(c, in->src0, in->literal);
                 b = rd_op_u32(c, in->src1, in->literal);
                 r = emit_binop(c, SpvOpIAdd, c->t_u32, a, b);
                 wr_v_u32(c, dv, r);
                 wr_lane_flag(c, in->sdst, emit_binop(c, SpvOpULessThan, c->t_bool, r, a));
+                if (is_pc) v_code_pc_set(c->v_code_pc, dv, true);
                 break;
+            }
             case 0x310u: /* v_sub_co_u32 */
                 a = rd_op_u32(c, in->src0, in->literal);
                 b = rd_op_u32(c, in->src1, in->literal);
@@ -7429,17 +7515,24 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 UINT32 pw = ch[0];
                 UINT32 culled = emit_binop(c, SpvOpINotEqual, c->t_bool,
                         emit_binop(c, SpvOpBitwiseAnd, c->t_u32, pw, const_u32(c, 0x80000000u)), const_u32(c, 0));
-                UINT32 max_idx = const_u32(c, c->ms_max_verts ? (c->ms_max_verts - 1u) : 0u);
-                UINT32 i0 = emit_glsl2(c, GLSLstd450UMin, c->t_u32, emit_binop(c, SpvOpBitwiseAnd, c->t_u32, pw, const_u32(c, 0x1ffu)), max_idx);
-                UINT32 i1 = emit_glsl2(c, GLSLstd450UMin, c->t_u32, emit_binop(c, SpvOpBitwiseAnd, c->t_u32,
-                        emit_binop(c, SpvOpShiftRightLogical, c->t_u32, pw, const_u32(c, 10)), const_u32(c, 0x1ffu)), max_idx);
-                UINT32 i2 = emit_glsl2(c, GLSLstd450UMin, c->t_u32, emit_binop(c, SpvOpBitwiseAnd, c->t_u32,
-                        emit_binop(c, SpvOpShiftRightLogical, c->t_u32, pw, const_u32(c, 20)), const_u32(c, 0x1ffu)), max_idx);
+                /* ms_max_verts is min(declared maximum, lanes): no lane writes a vertex at or past it */
+                UINT32 vert_lim = const_u32(c, c->ms_max_verts);
+                UINT32 i0 = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, pw, const_u32(c, 0x1ffu));
+                UINT32 i1 = emit_binop(c, SpvOpBitwiseAnd, c->t_u32,
+                        emit_binop(c, SpvOpShiftRightLogical, c->t_u32, pw, const_u32(c, 10)), const_u32(c, 0x1ffu));
+                UINT32 i2 = emit_binop(c, SpvOpBitwiseAnd, c->t_u32,
+                        emit_binop(c, SpvOpShiftRightLogical, c->t_u32, pw, const_u32(c, 20)), const_u32(c, 0x1ffu));
+                UINT32 oob, do_wr, lbl_wr = alloc_id(c), lbl_end = alloc_id(c), v3, ptr;
+                /* A primitive that names a vertex nobody can have written is dropped like a null primitive.
+                 * Clamping the index instead drew it to an unrelated vertex: a long stray triangle. */
+                oob = emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, i0, vert_lim);
+                oob = emit_binop(c, SpvOpLogicalOr, c->t_bool, oob, emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, i1, vert_lim));
+                oob = emit_binop(c, SpvOpLogicalOr, c->t_bool, oob, emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, i2, vert_lim));
+                culled = emit_binop(c, SpvOpLogicalOr, c->t_bool, culled, oob);
                 /* Null primitive (bit 31): leave the slot at its degenerate (0,0,0) initialisation instead of
                  * writing it; NGG emits these in the dummy "1 vertex / 1 null prim" allocation path. */
-                UINT32 do_wr = emit_binop(c, SpvOpLogicalAnd, c->t_bool, emit_binop(c, SpvOpLogicalAnd, c->t_bool, ex, in_bounds),
+                do_wr = emit_binop(c, SpvOpLogicalAnd, c->t_bool, emit_binop(c, SpvOpLogicalAnd, c->t_bool, ex, in_bounds),
                         emit_unop(c, SpvOpLogicalNot, c->t_bool, culled));
-                UINT32 lbl_wr = alloc_id(c), lbl_end = alloc_id(c), v3, ptr;
                 i0 = emit_triop(c, SpvOpSelect, c->t_u32, culled, const_u32(c, 0), i0);
                 i1 = emit_triop(c, SpvOpSelect, c->t_u32, culled, const_u32(c, 0), i1);
                 i2 = emit_triop(c, SpvOpSelect, c->t_u32, culled, const_u32(c, 0), i2);
@@ -7519,20 +7612,91 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
         /* RDNA2 PS discard/clip clears EXEC and terminates at exp ... done -> emit OpKill! */
         if (c->prog->stage == XS_STAGE_PS && in->exp_done)
         {
-            UINT32 ex = emit_load(c, c->t_bool, c->exec_var);
-            UINT32 lbl_kill = alloc_id(c), lbl_cont = alloc_id(c);
-            spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
-            spv_put(&c->sec_body, lbl_cont); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
-            spv_op(&c->sec_body, SpvOpBranchConditional, 4);
-            spv_put(&c->sec_body, ex); spv_put(&c->sec_body, lbl_cont); spv_put(&c->sec_body, lbl_kill);
-            spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_kill);
-            spv_op(&c->sec_body, SpvOpKill, 1);
-            spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_cont);
+            emit_ps_kill_unless(c, emit_load(c, c->t_bool, c->exec_var));
+            /* The lane is still here, so it has made its final export. In a multi-block program the pc machine can
+             * leave without ever running this block (branch to a target that is no block): the program end then
+             * finds the flag clear and discards (xs_spirv_compile_fssm). A lane stopped by a loop cap does not get
+             * that far, it is discarded where the loop ends (emit_cfg_region). Straight-line programs always get
+             * here and need no flag. The variable exists only once a 'done' export has really been emitted, so a
+             * program without one never gets the end-of-program discard. */
+            if (c->is_multi_block)
+            {
+                if (!c->ps_done_var)
+                    c->ps_done_var = alloc_fn_var(c, c->t_ptr_fn_bool, c->c_false);
+                emit_store(c, c->ps_done_var, c->c_true);
+            }
         }
         break;
     }
 
-    default: /* e.g. GFX10_ENC_FLAT (flat_/global_/scratch_*): no translation at all */
+    case GFX10_ENC_FLAT:
+    {
+        UINT32 n = 0, k;
+        UINT32 vd = (UINT32)(in->dst - GFX10_OP_VGPR0);
+        bool is_code_pc = (in->seg == 2u) && ((in->sbase < MAX_SGPRS && c->prov[in->sbase].kind == PROV_CODE_PC)
+                || ((in->sbase == 0x7du || in->sbase == 0x7fu) && v_code_pc_get(c->v_code_pc, in->vaddr)));
+
+        switch (in->op)
+        {
+        case 8: case 9: case 10: case 11: case 12: n = 1; break;    /* load ubyte/sbyte/ushort/sshort/dword */
+        case 13: n = 2; break;                                      /* load dwordx2 */
+        case 14: n = 4; break;                                      /* load dwordx4 */
+        case 15: n = 3; break;                                      /* load dwordx3 */
+        case 24: case 26: case 28: case 29: case 30: case 31: break; /* stores: dropped */
+        default:
+            if (in->op >= 48 && in->op <= 64) n = in->glc ? 1 : 0;       /* 32-bit atomics return the old value */
+            else if (in->op >= 80 && in->op <= 96) n = in->glc ? 2 : 0;  /* 64-bit atomics */
+            else { note_gap(c, XS_GAP_UNHANDLED, in->enc, in->op); break; }
+            break;
+        }
+
+        if (is_code_pc && in->op >= 8u && in->op <= 15u)
+        {
+            /* PC-relative constant pool read embedded after s_endpgm (C1/C2/C3: ACES LUT, mesh/foliage/hair tables,
+             * volumetric scattering reconstruct, DoF, alpha blur, temporal resolve). */
+            UINT32 cvar = ensure_code_data_var(c);
+            UINT32 base_bo = (in->sbase < MAX_SGPRS)
+                    ? emit_binop(c, SpvOpIAdd, c->t_u32, rd_s_u32(c, in->sbase), rd_v_u32(c, in->vaddr))
+                    : rd_v_u32(c, in->vaddr);
+            if (in->offset)
+                base_bo = emit_binop(c, SpvOpIAdd, c->t_u32, base_bo, const_u32(c, (UINT32)in->offset));
+            if (in->op >= 12u)
+            {
+                UINT32 vals[4];
+                for (k = 0; k < n; ++k)
+                {
+                    UINT32 bo = k ? emit_binop(c, SpvOpIAdd, c->t_u32, base_bo, const_u32(c, k * 4u)) : base_bo;
+                    vals[k] = emit_code_pool_load_u32(c, cvar, bo);
+                }
+                for (k = 0; k < n; ++k)
+                    wr_v_u32(c, vd + k, vals[k]);
+            }
+            else
+            {
+                UINT32 w = emit_code_pool_load_u32(c, cvar, base_bo);
+                bool is_16 = (in->op == 10u || in->op == 11u);
+                bool is_signed = (in->op == 9u || in->op == 11u);
+                UINT32 byte_pos = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, base_bo, const_u32(c, is_16 ? 2u : 3u));
+                UINT32 bit_off = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, byte_pos, const_u32(c, 3));
+                UINT32 width = const_u32(c, is_16 ? 16u : 8u);
+                UINT32 val = is_signed
+                        ? emit_bitcast(c, c->t_u32, emit_triop(c, SpvOpBitFieldSExtract, c->t_i32,
+                                emit_bitcast(c, c->t_i32, w), bit_off, width))
+                        : emit_triop(c, SpvOpBitFieldUExtract, c->t_u32, w, bit_off, width);
+                wr_v_u32(c, vd, val);
+            }
+            break;
+        }
+
+        /* Non-code-pool flat_/global_/scratch_* (ray tracing BVH/instance traversal by raw 40-bit address):
+         * every such page counts as absent so a load reads zero, a store is dropped, an atomic returns zero. */
+        note_gap(c, XS_GAP_STUB, in->enc, in->op);
+        for (k = 0; k < n; ++k)
+            wr_v_u32(c, vd + k, const_u32(c, 0));
+        break;
+    }
+
+    default:
         note_gap(c, XS_GAP_UNHANDLED, in->enc, in->op);
         break;
     }
@@ -7673,6 +7837,7 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
         case GFX10_ENC_MUBUF:
         case GFX10_ENC_MTBUF:
         case GFX10_ENC_MIMG:
+        case GFX10_ENC_FLAT:
             run_twice = true;
             break;
         case GFX10_ENC_VOP3:
@@ -7687,7 +7852,10 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
         }
         if (run_twice)
         {
+            UINT64 saved_vcode[4];
+            memcpy(saved_vcode, c->v_code_pc, sizeof(saved_vcode));
             c->w64_half = 0; emit_inst_one(c, in);
+            memcpy(c->v_code_pc, saved_vcode, sizeof(saved_vcode));
             c->w64_half = 1; emit_inst_one(c, in);
             c->w64_half = 0;
             return;
@@ -8087,7 +8255,15 @@ static void seed_stage_and_abi(struct spv_ctx *c)
             if (addr & (1u << 8))  emit_store(c, get_v_var(c, vg++), emit_bitcast(c, c->t_u32, emit_extract(c, c->t_f32, fc, 0)));
             if (addr & (1u << 9))  emit_store(c, get_v_var(c, vg++), emit_bitcast(c, c->t_u32, emit_extract(c, c->t_f32, fc, 1)));
             if (addr & (1u << 10)) emit_store(c, get_v_var(c, vg++), emit_bitcast(c, c->t_u32, emit_extract(c, c->t_f32, fc, 2)));
-            if (addr & (1u << 11)) emit_store(c, get_v_var(c, vg++), emit_bitcast(c, c->t_u32, emit_extract(c, c->t_f32, fc, 3)));
+            if (addr & (1u << 11))
+            {
+                /* POS_W_FLOAT_ENA: the register holds w itself (what a D3D pixel shader reads as SV_Position.w),
+                 * while the host FragCoord.w is 1/w, so take the reciprocal here (same FDiv as v_rcp_f32).
+                 * x, y (pixel centres, +0.5) and z (window depth) above mean the same on both sides. */
+                UINT32 rhw = emit_extract(c, c->t_f32, fc, 3);
+                emit_store(c, get_v_var(c, vg++), emit_bitcast(c, c->t_u32,
+                        emit_binop(c, SpvOpFDiv, c->t_f32, const_f32_bits(c, 0x3f800000u), rhw)));
+            }
             if (addr & (1u << 12)) /* FRONT_FACE_ENA */
             {
                 UINT32 ff;
@@ -8245,21 +8421,39 @@ static void seed_stage_and_abi(struct spv_ctx *c)
     }
     else if (p->stage == XS_STAGE_MS)
     {
-        UINT32 lanes = p->ms_group_lanes ? ((p->ms_group_lanes + 31u) & ~31u) : 32u;
+        /* The console launches whole waves: a wave64 program runs with all 64 lanes on even when the stage
+         * record's (HLSL) thread count is 32, and its upper half has vertices and primitives of its own to
+         * export. So the host group is the thread count rounded up to the program's wave size. */
+        UINT32 wave_sz = c->ms_wave64 ? 64u : 32u;
+        UINT32 hlsl_threads = p->ms_hlsl_threads ? p->ms_hlsl_threads : (p->ms_group_lanes ? p->ms_group_lanes : 32u);
+        UINT32 lanes = ((p->ms_group_lanes ? p->ms_group_lanes : 32u) + wave_sz - 1u) & ~(wave_sz - 1u);
         UINT32 max_v = p->ms_max_verts ? p->ms_max_verts : 64u;
         UINT32 max_p = p->ms_max_prims ? p->ms_max_prims : 64u;
-        UINT32 stride, lid, tid, wgid, wgx, wave_shift, wave_id;
+        UINT32 stride, lid, tid, wgid, wgx, wave_shift, wave_id, c_max_v, c_max_p;
         UINT32 t_pv_st, t_pv_arr, t_ptr_pv_arr;
         UINT32 t_pi_arr, t_ptr_pi_arr;
         UINT32 t_v4_varr, t_ptr_v4_varr, t_v4_parr, t_ptr_v4_parr;
         UINT32 def_pos, def_tri, off;
 
-        if (lanes > 256u) lanes = 256u;
         if (max_v > 256u) max_v = 256u;
         if (max_p > 256u) max_p = 256u;
-        stride = lanes;
+        /* The v5 stride is in HLSL terms (numthreads product from the container's runtime info when it has
+         * one; the stage record holds the same count), not in launched lanes. */
+        stride = hlsl_threads;
         if (max_v > stride) stride = max_v;
         if (max_p > stride) stride = max_p;
+        /* A mesh group is at most 128 threads, on the console and on the host; more can only be a misread
+         * stage record. Keep the module creatable and mark the program instead of declaring a group no
+         * device accepts. */
+        if (lanes > 128u)
+        {
+            note_gap(c, XS_GAP_UNHANDLED, XS_GAP_ENC_TRANSLATOR, XS_GAP_OP_MESH_GROUP_LIMIT);
+            lanes = 128u;
+        }
+        /* Lane n exports only vertex n and primitive n, so outputs past the lane count are never written:
+         * declaring them only spends the host's mesh output memory (32 KiB on NVIDIA). */
+        if (max_v > lanes) max_v = lanes;
+        if (max_p > lanes) max_p = lanes;
         c->ms_group_lanes = lanes;
         c->ms_max_verts = max_v;
         c->ms_max_prims = max_p;
@@ -8289,6 +8483,12 @@ static void seed_stage_and_abi(struct spv_ctx *c)
             wr_s_u32(c, 3, emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, wave_id, const_u32(c, 24)));
         }
 
+        /* The array lengths have to exist before the type instructions naming them are begun: a constant
+         * first requested in the middle of one is emitted inside it (a module that does not parse). That
+         * happens as soon as a maximum is not also the stride, e.g. 20 vertices and 10 primitives. */
+        c_max_v = const_u32(c, max_v);
+        c_max_p = const_u32(c, max_p);
+
         /* gl_MeshPerVertexEXT[max_v] { BuiltIn Position } */
         t_pv_st = alloc_id(c);
         spv_op(&c->sec_types, SpvOpTypeStruct, 3);
@@ -8298,7 +8498,7 @@ static void seed_stage_and_abi(struct spv_ctx *c)
 
         t_pv_arr = alloc_id(c);
         spv_op(&c->sec_types, SpvOpTypeArray, 4);
-        spv_put(&c->sec_types, t_pv_arr); spv_put(&c->sec_types, t_pv_st); spv_put(&c->sec_types, const_u32(c, max_v));
+        spv_put(&c->sec_types, t_pv_arr); spv_put(&c->sec_types, t_pv_st); spv_put(&c->sec_types, c_max_v);
         t_ptr_pv_arr = alloc_id(c);
         spv_op(&c->sec_types, SpvOpTypePointer, 4);
         spv_put(&c->sec_types, t_ptr_pv_arr); spv_put(&c->sec_types, SpvStorageClassOutput); spv_put(&c->sec_types, t_pv_arr);
@@ -8307,7 +8507,7 @@ static void seed_stage_and_abi(struct spv_ctx *c)
         /* PrimitiveTriangleIndicesEXT[max_p] */
         t_pi_arr = alloc_id(c);
         spv_op(&c->sec_types, SpvOpTypeArray, 4);
-        spv_put(&c->sec_types, t_pi_arr); spv_put(&c->sec_types, c->t_v3u32); spv_put(&c->sec_types, const_u32(c, max_p));
+        spv_put(&c->sec_types, t_pi_arr); spv_put(&c->sec_types, c->t_v3u32); spv_put(&c->sec_types, c_max_p);
         t_ptr_pi_arr = alloc_id(c);
         spv_op(&c->sec_types, SpvOpTypePointer, 4);
         spv_put(&c->sec_types, t_ptr_pi_arr); spv_put(&c->sec_types, SpvStorageClassOutput); spv_put(&c->sec_types, t_pi_arr);
@@ -8338,7 +8538,7 @@ static void seed_stage_and_abi(struct spv_ctx *c)
                     {
                         t_v4_parr = alloc_id(c);
                         spv_op(&c->sec_types, SpvOpTypeArray, 4);
-                        spv_put(&c->sec_types, t_v4_parr); spv_put(&c->sec_types, c->t_v4f32); spv_put(&c->sec_types, const_u32(c, max_p));
+                        spv_put(&c->sec_types, t_v4_parr); spv_put(&c->sec_types, c->t_v4f32); spv_put(&c->sec_types, c_max_p);
                         t_ptr_v4_parr = alloc_id(c);
                         spv_op(&c->sec_types, SpvOpTypePointer, 4);
                         spv_put(&c->sec_types, t_ptr_v4_parr); spv_put(&c->sec_types, SpvStorageClassOutput); spv_put(&c->sec_types, t_v4_parr);
@@ -8351,7 +8551,7 @@ static void seed_stage_and_abi(struct spv_ctx *c)
                     {
                         t_v4_varr = alloc_id(c);
                         spv_op(&c->sec_types, SpvOpTypeArray, 4);
-                        spv_put(&c->sec_types, t_v4_varr); spv_put(&c->sec_types, c->t_v4f32); spv_put(&c->sec_types, const_u32(c, max_v));
+                        spv_put(&c->sec_types, t_v4_varr); spv_put(&c->sec_types, c->t_v4f32); spv_put(&c->sec_types, c_max_v);
                         t_ptr_v4_varr = alloc_id(c);
                         spv_op(&c->sec_types, SpvOpTypePointer, 4);
                         spv_put(&c->sec_types, t_ptr_v4_varr); spv_put(&c->sec_types, SpvStorageClassOutput); spv_put(&c->sec_types, t_v4_varr);
@@ -8446,6 +8646,7 @@ struct spv_cfg_ctx
     const UINT32               *be_dst;
     UINT32                      num_bes;
     struct sgpr_prov           *bb_in_prov;  /* [num_bbs * MAX_SGPRS] */
+    UINT64                     *bb_in_vcode; /* [num_bbs * 4]: VGPR code-pool bitmask */
     bool                       *bb_reached;  /* [num_bbs] */
 };
 
@@ -8530,12 +8731,14 @@ static void compute_cfg_provenance(struct spv_ctx *c, struct spv_cfg_ctx *cfg)
     UINT32 nb = cfg->num_bbs, iter, b;
     struct sgpr_prov entry_prov[MAX_SGPRS];
     struct sgpr_prov cur[MAX_SGPRS];
+    UINT64 vcur[4];
     bool changed = true;
 
     if (!nb || !cfg->bb_in_prov || !cfg->bb_reached) return;
 
     memcpy(entry_prov, c->prov, sizeof(entry_prov));
     memcpy(cfg->bb_in_prov, c->prov, MAX_SGPRS * sizeof(struct sgpr_prov));
+    if (cfg->bb_in_vcode) memset(cfg->bb_in_vcode, 0, (SIZE_T)nb * 4u * sizeof(UINT64));
     memset(cfg->bb_reached, 0, nb * sizeof(bool));
     cfg->bb_reached[0] = true;
 
@@ -8551,6 +8754,8 @@ static void compute_cfg_provenance(struct spv_ctx *c, struct spv_cfg_ctx *cfg)
 
             if (!cfg->bb_reached[b]) continue;
             memcpy(cur, cfg->bb_in_prov + (SIZE_T)b * MAX_SGPRS, sizeof(cur));
+            if (cfg->bb_in_vcode) memcpy(vcur, cfg->bb_in_vcode + (SIZE_T)b * 4u, sizeof(vcur));
+            else memset(vcur, 0, sizeof(vcur));
 
             for (i = i0; i < i1; ++i)
             {
@@ -8602,7 +8807,7 @@ static void compute_cfg_provenance(struct spv_ctx *c, struct spv_cfg_ctx *cfg)
                         cur[in->dst] = cur[in->src0];
                         if (cur[in->dst].dyn_idx_var) cur[in->dst].dyn_idx_var = 1u;
                     }
-                    else if (in->op == 0x1cu && in->dst < MAX_SGPRS)
+                    else if (in->op == 0x1fu && in->dst < MAX_SGPRS) /* s_getpc_b64 */
                     {
                         if (in->dst + 1 < MAX_SGPRS) memset(&cur[in->dst + 1], 0, sizeof(cur[0]));
                         memset(&cur[in->dst], 0, sizeof(cur[0]));
@@ -8615,7 +8820,14 @@ static void compute_cfg_provenance(struct spv_ctx *c, struct spv_cfg_ctx *cfg)
                     UINT32 imm = 0;
                     if (in->op == 0x00u || in->op == 0x02u || in->op == 0x04u)
                     {
-                        if (in->src0 < MAX_SGPRS && is_addr_base_prov(cur[in->src0].kind))
+                        if (in->src1 < MAX_SGPRS && cur[in->src1].kind == PROV_CODE_PC)
+                        {
+                            cur[in->dst] = cur[in->src1];
+                            cur[in->dst].has_addr_offset = true;
+                            if (eval_imm_u32(in->src0, in->literal, &imm))
+                                cur[in->dst].static_byte_off += (INT32)imm;
+                        }
+                        else if (in->src0 < MAX_SGPRS && is_addr_base_prov(cur[in->src0].kind))
                         {
                             cur[in->dst] = cur[in->src0];
                             cur[in->dst].has_addr_offset = true;
@@ -8714,6 +8926,80 @@ static void compute_cfg_provenance(struct spv_ctx *c, struct spv_cfg_ctx *cfg)
                         }
                     }
                 }
+                else if (in->enc == GFX10_ENC_VOP1)
+                {
+                    UINT32 dv = (in->dst >= GFX10_OP_VGPR0) ? (UINT32)(in->dst - GFX10_OP_VGPR0) : MAX_VGPRS;
+                    if (in->op == 0x01u) /* v_mov_b32 */
+                    {
+                        bool is_pc = (!in->sdwa_valid && !in->abs_mask && !in->neg_mask && !in->omod && !in->clamp)
+                                && op_is_code_pc(cur, vcur, in->src0);
+                        v_code_pc_set(vcur, dv, is_pc);
+                    }
+                    else if (in->op == 0x02u) /* v_readfirstlane_b32 (writes SGPR dv) */
+                    {
+                        if (dv < MAX_SGPRS && op_is_code_pc(cur, vcur, in->src0))
+                        {
+                            memset(&cur[dv], 0, sizeof(cur[0]));
+                            cur[dv].kind = PROV_CODE_PC;
+                            cur[dv].has_addr_offset = true;
+                        }
+                    }
+                    else
+                        v_code_pc_set(vcur, dv, false);
+                }
+                else if (in->enc == GFX10_ENC_VOP2)
+                {
+                    UINT32 dv = (in->dst >= GFX10_OP_VGPR0) ? (UINT32)(in->dst - GFX10_OP_VGPR0) : MAX_VGPRS;
+                    if (in->op == 0x01u) /* v_cndmask_b32 */
+                        v_code_pc_set(vcur, dv, !in->sdwa_valid
+                                && op_is_code_pc(cur, vcur, in->src0) && op_is_code_pc(cur, vcur, in->src1));
+                    else if (in->op == 0x25u) /* v_add_nc_u32 */
+                        v_code_pc_set(vcur, dv, !in->sdwa_valid
+                                && (op_is_code_pc(cur, vcur, in->src0) || op_is_code_pc(cur, vcur, in->src1)));
+                    else
+                        v_code_pc_set(vcur, dv, false);
+                }
+                else if (in->enc == GFX10_ENC_VOP3)
+                {
+                    UINT32 dv = (in->dst >= GFX10_OP_VGPR0) ? (UINT32)(in->dst - GFX10_OP_VGPR0) : MAX_VGPRS;
+                    if (in->op == 0x101u) /* v_cndmask_b32 */
+                        v_code_pc_set(vcur, dv, op_is_code_pc(cur, vcur, in->src0) && op_is_code_pc(cur, vcur, in->src1));
+                    else if (in->op == 0x125u || in->op == 0x30fu) /* v_add_nc_u32 / v_add_co_u32 */
+                        v_code_pc_set(vcur, dv, op_is_code_pc(cur, vcur, in->src0) || op_is_code_pc(cur, vcur, in->src1));
+                    else if (in->op == 0x181u) /* v_mov_b32 */
+                        v_code_pc_set(vcur, dv, (!in->abs_mask && !in->neg_mask && !in->omod && !in->clamp)
+                                && op_is_code_pc(cur, vcur, in->src0));
+                    else if (in->op == 0x182u) /* v_readfirstlane_b32 */
+                    {
+                        if (dv < MAX_SGPRS && op_is_code_pc(cur, vcur, in->src0))
+                        {
+                            memset(&cur[dv], 0, sizeof(cur[0]));
+                            cur[dv].kind = PROV_CODE_PC;
+                            cur[dv].has_addr_offset = true;
+                        }
+                    }
+                    else if (dv < MAX_VGPRS)
+                    {
+                        v_code_pc_set(vcur, dv, false);
+                        if (in->op == 0x2ffu || in->op == 0x300u || in->op == 0x301u
+                                || (in->op >= 0x164u && in->op <= 0x167u))
+                            v_code_pc_set(vcur, dv + 1u, false);
+                    }
+                }
+                else if (in->enc == GFX10_ENC_VOP3P || in->enc == GFX10_ENC_VINTRP)
+                {
+                    if (in->dst >= GFX10_OP_VGPR0)
+                        v_code_pc_set(vcur, (UINT32)(in->dst - GFX10_OP_VGPR0), false);
+                }
+                else if (in->enc == GFX10_ENC_DS || in->enc == GFX10_ENC_MUBUF || in->enc == GFX10_ENC_MTBUF
+                        || in->enc == GFX10_ENC_MIMG || in->enc == GFX10_ENC_FLAT)
+                {
+                    if (in->dst >= GFX10_OP_VGPR0)
+                    {
+                        UINT32 dv = (UINT32)(in->dst - GFX10_OP_VGPR0), k;
+                        for (k = 0; k < 4u; ++k) v_code_pc_set(vcur, dv + k, false);
+                    }
+                }
             }
 
             if (!terminated && b + 1 < nb)
@@ -8723,15 +9009,26 @@ static void compute_cfg_provenance(struct spv_ctx *c, struct spv_cfg_ctx *cfg)
             {
                 UINT32 sb = succ[si];
                 struct sgpr_prov *dst_arr = cfg->bb_in_prov + (SIZE_T)sb * MAX_SGPRS;
+                UINT64 *dst_v = cfg->bb_in_vcode ? (cfg->bb_in_vcode + (SIZE_T)sb * 4u) : NULL;
                 if (!cfg->bb_reached[sb])
                 {
                     memcpy(dst_arr, cur, sizeof(cur));
+                    if (dst_v) memcpy(dst_v, vcur, sizeof(vcur));
                     cfg->bb_reached[sb] = true;
                     changed = true;
                 }
                 else
                 {
                     UINT32 s;
+                    if (dst_v)
+                    {
+                        UINT32 j;
+                        for (j = 0; j < 4u; ++j)
+                        {
+                            UINT64 nv = dst_v[j] | vcur[j];
+                            if (nv != dst_v[j]) { dst_v[j] = nv; changed = true; }
+                        }
+                    }
                     for (s = 0; s < MAX_SGPRS; ++s)
                     {
                         if (dst_arr[s].kind == PROV_NONE && cur[s].kind != PROV_NONE)
@@ -8782,6 +9079,8 @@ static void emit_cfg_block(struct spv_ctx *c, const struct spv_cfg_ctx *cfg, UIN
     {
         UINT32 s;
         memcpy(c->prov, cfg->bb_in_prov + (SIZE_T)b * MAX_SGPRS, MAX_SGPRS * sizeof(struct sgpr_prov));
+        if (cfg->bb_in_vcode)
+            memcpy(c->v_code_pc, cfg->bb_in_vcode + (SIZE_T)b * 4u, sizeof(c->v_code_pc));
         for (s = 0; s < MAX_SGPRS; ++s)
             if (c->prov[s].dyn_idx_var)
                 c->prov[s].dyn_idx_var = get_desc_idx_var(c, s);
@@ -8985,6 +9284,449 @@ static void emit_cfg_guarded_block(struct spv_ctx *c, const struct spv_cfg_ctx *
     }
 }
 
+/* ---- Loop pass caps ----
+ * A translated loop has to be bounded: data the host does not hold yet can turn a loop count into four billion, and
+ * a loop that runs away in every lane loses the device. The bound is per loop and per entry (a counter that starts
+ * again whenever the loop is entered from outside), sized by stage: long enough for what programs of that stage
+ * really do, short enough that a pass full of runaway lanes still ends. A loop whose trip count the program itself
+ * fixes runs that count even above the stage cap: an integration loop cut short is a wrong table, not a slow frame. */
+#define XS_LOOP_CAP_PS        128u
+#define XS_LOOP_CAP_VS_MS     256u
+#define XS_LOOP_CAP_CS        4096u
+#define XS_LOOP_TRIP_CEILING  65536u /* largest constant trip count that is honoured */
+
+/* Successor blocks of b as the pc machine follows them (emit_cfg_block): the first branch or program end in the
+ * block ends it, a branch to something that is no block ends the program. Returns the index of the instruction
+ * that ends the block (the block's end index when it runs into the next block). */
+static UINT32 cfg_block_succs(const struct spv_cfg_ctx *cfg, UINT32 b, UINT32 succ[2], UINT32 *nsucc)
+{
+    UINT32 i, i1 = cfg->bb_end_inst[b];
+
+    *nsucc = 0;
+    for (i = cfg->bb_first_inst[b]; i < i1; ++i)
+    {
+        const struct xs_gfx10_inst *in = &cfg->insts[i];
+
+        if (in->enc != GFX10_ENC_SOPP) continue;
+        if (in->op == 0x01u || in->op == 0x1fu || in->op == 0x1bu || in->op == 0x1eu)
+            return i;
+        if (in->op == 0x02u || (in->op >= 0x04u && in->op <= 0x09u))
+        {
+            INT32 tgt = branch_target(in);
+            UINT32 lo = 0, hi = cfg->num_bbs;
+
+            while (tgt >= 0 && lo < hi) /* bb_pcs is sorted (add_block_pc) */
+            {
+                UINT32 mid = lo + (hi - lo) / 2u;
+                if (cfg->bb_pcs[mid] == (UINT32)tgt) { succ[(*nsucc)++] = mid; break; }
+                if (cfg->bb_pcs[mid] < (UINT32)tgt) lo = mid + 1u; else hi = mid;
+            }
+            if (in->op != 0x02u && b + 1 < cfg->num_bbs) succ[(*nsucc)++] = b + 1;
+            return i;
+        }
+    }
+    if (b + 1 < cfg->num_bbs) succ[(*nsucc)++] = b + 1;
+    return i1;
+}
+
+enum sgpr_wr_kind { SGPR_WR_NONE, SGPR_WR_SET, SGPR_WR_ADD, SGPR_WR_OTHER };
+
+/* What an instruction does to SGPR reg, as far as the loop counter analysis cares: nothing, reg = *imm,
+ * reg = SGPR *src + *imm (32-bit), or anything else. Whatever is not known to leave the register alone is
+ * "anything else". */
+static enum sgpr_wr_kind classify_sgpr_write(const struct xs_gfx10_inst *in, UINT32 reg, UINT32 *src, UINT32 *imm)
+{
+    UINT32 d = in->dst, v = 0;
+
+    switch (in->enc)
+    {
+    case GFX10_ENC_SOP2:
+        if (d == reg)
+        {
+            bool add = (in->op == 0x00u || in->op == 0x02u), sub = (in->op == 0x01u || in->op == 0x03u);
+            if ((add || sub) && in->src0 < MAX_SGPRS && eval_imm_u32(in->src1, in->literal, &v))
+            {
+                *src = in->src0;
+                *imm = add ? v : 0u - v;
+                return SGPR_WR_ADD;
+            }
+            if (add && in->src1 < MAX_SGPRS && eval_imm_u32(in->src0, in->literal, &v))
+            {
+                *src = in->src1;
+                *imm = v;
+                return SGPR_WR_ADD;
+            }
+            return SGPR_WR_OTHER;
+        }
+        if (d + 1u != reg) return SGPR_WR_NONE;
+        /* the 32-bit forms write one register: add/sub/min/max/cselect, the _b32 logic and shifts, mul, bfe_u32/i32,
+         * absdiff, lshlN_add, pack, mul_hi; every other opcode is taken to write the pair */
+        if (in->op <= 0x0au || (in->op >= 0x0eu && in->op <= 0x24u && !(in->op & 1u)) || in->op == 0x26u
+                || in->op == 0x27u || in->op == 0x28u || in->op == 0x2cu || (in->op >= 0x2eu && in->op <= 0x36u))
+            return SGPR_WR_NONE;
+        return SGPR_WR_OTHER;
+
+    case GFX10_ENC_SOP1:
+        if (in->op == 0x30u || in->op == 0x31u || in->op == 0x49u) /* s_movreld_*, s_movrelsd_2: register picked by M0 */
+            return SGPR_WR_OTHER;
+        if (d == reg)
+        {
+            if (in->op == 0x03u && eval_imm_u32(in->src0, in->literal, &v)) /* s_mov_b32 reg, constant */
+            {
+                *imm = v;
+                return SGPR_WR_SET;
+            }
+            if (in->op == 0x03u && in->src0 < MAX_SGPRS) /* s_mov_b32 reg, SGPR */
+            {
+                *src = in->src0;
+                *imm = 0;
+                return SGPR_WR_ADD;
+            }
+            return SGPR_WR_OTHER;
+        }
+        if (d + 1u != reg) return SGPR_WR_NONE;
+        /* 32-bit results: mov/cmov/not/wqm/brev _b32, the bit counts and scans, sext, bitset _b32, quadmask_b32,
+         * movrels_b32, abs, the _b32 saveexec/wrexec forms; every other opcode is taken to write the pair */
+        if (in->op == 0x03u || in->op == 0x05u || in->op == 0x07u || in->op == 0x09u || in->op == 0x0bu
+                || (in->op >= 0x0du && in->op <= 0x1bu) || in->op == 0x1du || in->op == 0x2cu || in->op == 0x2eu
+                || in->op == 0x34u || (in->op >= 0x3cu && in->op <= 0x47u))
+            return SGPR_WR_NONE;
+        return SGPR_WR_OTHER;
+
+    case GFX10_ENC_SOPK:
+        if (in->op == 0x01u || (in->op >= 0x03u && in->op <= 0x0eu) || in->op == 0x13u || in->op == 0x15u
+                || (in->op >= 0x17u && in->op <= 0x1au))
+            return SGPR_WR_NONE; /* s_version, s_cmpk_*, s_setreg_*, s_waitcnt_* */
+        if (d == reg && (in->op == 0x00u || in->op == 0x0fu)) /* s_movk_i32 / s_addk_i32 */
+        {
+            *src = reg;
+            *imm = (UINT32)(INT32)in->simm16;
+            return in->op == 0x00u ? SGPR_WR_SET : SGPR_WR_ADD;
+        }
+        if (d == reg) return SGPR_WR_OTHER;
+        /* s_movk/s_cmovk/s_addk/s_mulk_i32 and s_getreg_b32 write one register; s_call_b64 and unknown opcodes
+         * maybe two */
+        if (in->op == 0x00u || in->op == 0x02u || in->op == 0x0fu || in->op == 0x10u || in->op == 0x12u)
+            return SGPR_WR_NONE;
+        return (d + 1u == reg) ? SGPR_WR_OTHER : SGPR_WR_NONE;
+
+    case GFX10_ENC_SMEM: /* s_load_dword..x16, s_buffer_load_dword..x16; anything else is not relied on */
+    {
+        UINT32 n = 16u;
+        if (in->op <= 0x04u) n = 1u << in->op;
+        else if (in->op >= 0x08u && in->op <= 0x0cu) n = 1u << (in->op - 0x08u);
+        return (reg >= d && reg < d + n) ? SGPR_WR_OTHER : SGPR_WR_NONE;
+    }
+
+    case GFX10_ENC_VOPC: /* a mask result (one or two registers) */
+        return (d == reg || d + 1u == reg) ? SGPR_WR_OTHER : SGPR_WR_NONE;
+
+    case GFX10_ENC_VOP3:
+        if (in->op < 0x100u || in->op == 0x360u) /* compare to a mask register, v_readlane_b32 */
+            return (d == reg || d + 1u == reg) ? SGPR_WR_OTHER : SGPR_WR_NONE;
+        if (in->op == 0x128u || in->op == 0x129u || in->op == 0x12au || in->op == 0x30fu || in->op == 0x310u
+                || in->op == 0x319u || in->op == 0x16du || in->op == 0x16eu || in->op == 0x176u || in->op == 0x177u)
+            return (in->sdst == reg || in->sdst + 1u == reg) ? SGPR_WR_OTHER : SGPR_WR_NONE; /* carry / mask out */
+        return SGPR_WR_NONE;
+
+    case GFX10_ENC_VOP1:
+        if (in->op == 0x02u) /* v_readfirstlane_b32: the destination field names an SGPR */
+            return (d - GFX10_OP_VGPR0 == reg) ? SGPR_WR_OTHER : SGPR_WR_NONE;
+        return SGPR_WR_NONE;
+
+    case GFX10_ENC_UNKNOWN:
+        return SGPR_WR_OTHER;
+
+    default: /* SOPC, SOPP and everything that only writes vector registers, memory or outputs */
+        return SGPR_WR_NONE;
+    }
+}
+
+struct loop_counter
+{
+    UINT32 reg;        /* SGPR the latch compares */
+    UINT32 cmp;        /* eq lg gt ge lt le signed (0..5), then unsigned (6..11): the SOPC numbering */
+    UINT32 imm;        /* what it is compared with */
+    bool   reg_is_lhs; /* reg <cmp> imm, else imm <cmp> reg */
+    bool   back_scc;   /* the SCC value on which the latch branches back */
+    UINT32 cmp_idx;    /* instruction index of the compare */
+};
+
+enum { LOOP_VAL_NONE = 0, LOOP_VAL_CONST, LOOP_VAL_VARYING };
+struct loop_bb_val { UINT32 val; UINT32 kind; };
+
+static bool loop_cmp(UINT32 cmp, UINT32 a, UINT32 b)
+{
+    switch (cmp)
+    {
+    case 0: case 6: return a == b;
+    case 1: case 7: return a != b;
+    case 2:  return (INT32)a >  (INT32)b;
+    case 3:  return (INT32)a >= (INT32)b;
+    case 4:  return (INT32)a <  (INT32)b;
+    case 5:  return (INT32)a <= (INT32)b;
+    case 8:  return a >  b;
+    case 9:  return a >= b;
+    case 10: return a <  b;
+    default: return a <= b;
+    }
+}
+
+/* The latch of span [L, R] in its plain shape: block R ends in s_cbranch_scc0/1 back to L, and the SCC it tests was
+ * set by a 32-bit compare of one SGPR with an immediate, with nothing after it in the block that may write SCC. */
+static bool cfg_loop_find_latch(const struct spv_cfg_ctx *cfg, UINT32 L, UINT32 R, struct loop_counter *lc)
+{
+    UINT32 succ[2], nsucc, t, i;
+    const struct xs_gfx10_inst *br;
+
+    t = cfg_block_succs(cfg, R, succ, &nsucc);
+    if (t >= cfg->bb_end_inst[R]) return false;
+    br = &cfg->insts[t];
+    if (br->enc != GFX10_ENC_SOPP || (br->op != 0x04u && br->op != 0x05u) || !nsucc || succ[0] != L)
+        return false;
+    lc->back_scc = (br->op == 0x05u);
+
+    for (i = t; i-- > cfg->bb_first_inst[R];)
+    {
+        const struct xs_gfx10_inst *in = &cfg->insts[i];
+
+        switch (in->enc)
+        {
+        case GFX10_ENC_SOPC:
+            if (in->op > 0x0bu) return false; /* bit tests, 64-bit compares */
+            lc->cmp = in->op;
+            lc->cmp_idx = i;
+            if (in->src0 < MAX_SGPRS && eval_imm_u32(in->src1, in->literal, &lc->imm))
+            {
+                lc->reg = in->src0;
+                lc->reg_is_lhs = true;
+                return true;
+            }
+            if (in->src1 < MAX_SGPRS && eval_imm_u32(in->src0, in->literal, &lc->imm))
+            {
+                lc->reg = in->src1;
+                lc->reg_is_lhs = false;
+                return true;
+            }
+            return false;
+        case GFX10_ENC_SOPK:
+            if (in->op >= 0x03u && in->op <= 0x0eu) /* s_cmpk_*: the _i32 forms sign-extend the immediate */
+            {
+                if (in->dst >= MAX_SGPRS) return false;
+                lc->cmp = in->op - 0x03u;
+                lc->cmp_idx = i;
+                lc->imm = (in->op <= 0x08u) ? (UINT32)(INT32)in->simm16 : (UINT32)(UINT16)in->simm16;
+                lc->reg = in->dst;
+                lc->reg_is_lhs = true;
+                return true;
+            }
+            if (in->op != 0x00u) return false; /* s_movk_i32 leaves SCC alone; the rest is not relied on */
+            break;
+        case GFX10_ENC_SOP1:
+            if (in->op != 0x03u && in->op != 0x04u) return false; /* likewise only the plain moves */
+            break;
+        case GFX10_ENC_SOP2:
+        case GFX10_ENC_UNKNOWN:
+            return false;
+        default: /* SOPP that is no branch, SMEM loads, and everything on vector registers: no SCC */
+            break;
+        }
+    }
+    return false;
+}
+
+/* Sum of the constant additions to the counter from the top of block L to each block of the span. It has to be the
+ * same on every path (st[] holds it per block), or the count per pass is not fixed. False when the register is
+ * written in any other way inside the span, when there is a second branch back to L, or when some block can be
+ * reached with two different sums (an addition under a condition, or inside an inner loop). On success *pre is the
+ * sum at the latch compare and *step the sum over one whole pass. */
+static bool cfg_loop_counter_steps(const struct spv_cfg_ctx *cfg, UINT32 L, UINT32 R, const struct loop_counter *lc,
+        struct loop_bb_val *st, UINT32 *pre, UINT32 *step)
+{
+    UINT32 b, i, k, succ[2], nsucc, t;
+    bool have_pre = false, have_step = false;
+
+    for (b = L; b <= R; ++b) st[b].kind = LOOP_VAL_NONE;
+    st[L].kind = LOOP_VAL_CONST;
+    st[L].val = 0;
+    for (b = L; b <= R; ++b)
+    {
+        bool reached = (st[b].kind == LOOP_VAL_CONST);
+        UINT32 sum = st[b].val, imm = 0;
+
+        t = cfg_block_succs(cfg, b, succ, &nsucc);
+        for (i = cfg->bb_first_inst[b]; i < t; ++i)
+        {
+            UINT32 src = MAX_SGPRS;
+            if (b == R && i == lc->cmp_idx)
+            {
+                *pre = sum;
+                have_pre = reached;
+            }
+            switch (classify_sgpr_write(&cfg->insts[i], lc->reg, &src, &imm))
+            {
+            case SGPR_WR_NONE: break;
+            case SGPR_WR_ADD:
+                if (src != lc->reg) return false;
+                sum += imm;
+                break;
+            default:           return false;
+            }
+        }
+        /* A block no path from L gets to (every edge into a reached block is checked below, so "not reached" is
+         * final once its turn comes) only had its writes looked at. */
+        if (!reached) continue;
+        for (k = 0; k < nsucc; ++k)
+        {
+            UINT32 s = succ[k];
+
+            if (s < L || s > R) continue; /* leaves the loop */
+            if (s == L)
+            {
+                if (b != R || have_step) return false;
+                *step = sum;
+                have_step = true;
+            }
+            else if (st[s].kind == LOOP_VAL_NONE)
+            {
+                if (s <= b) return false; /* an inner loop entered below its top */
+                st[s].kind = LOOP_VAL_CONST;
+                st[s].val = sum;
+            }
+            else if (st[s].val != sum)
+                return false;
+        }
+    }
+    return have_pre && have_step;
+}
+
+/* The value the counter holds whenever span [L, R] is entered from outside: a forward constant propagation over
+ * the whole program in which only "reg = constant" makes a constant and every other write makes the value unknown.
+ * Whatever leaves the span is unknown too (the loop has changed the register an unknown number of times by then),
+ * and the loop's own branch back is not an entry. False when that value is not one constant, or when the span can
+ * be entered anywhere but at its top. */
+static bool cfg_loop_counter_entry(const struct spv_cfg_ctx *cfg, UINT32 L, UINT32 R, const struct loop_counter *lc,
+        struct loop_bb_val *st, UINT32 *entry)
+{
+    UINT32 b, i, k, round, succ[2], nsucc, t;
+    bool changed = true;
+
+    for (b = 0; b < cfg->num_bbs; ++b) st[b].kind = LOOP_VAL_NONE;
+    st[0].kind = LOOP_VAL_VARYING; /* registers at program start are inputs */
+    for (round = 0; changed; ++round)
+    {
+        if (round >= 64u) return false;
+        changed = false;
+        for (b = 0; b < cfg->num_bbs; ++b)
+        {
+            bool in_span = (b >= L && b <= R);
+            struct loop_bb_val out = st[b];
+            UINT32 imm = 0;
+
+            if (in_span) out.kind = LOOP_VAL_VARYING;
+            else if (out.kind == LOOP_VAL_NONE) continue; /* not reached (yet) */
+            t = cfg_block_succs(cfg, b, succ, &nsucc);
+            for (i = cfg->bb_first_inst[b]; !in_span && i < t; ++i)
+            {
+                UINT32 src = MAX_SGPRS;
+                switch (classify_sgpr_write(&cfg->insts[i], lc->reg, &src, &imm))
+                {
+                case SGPR_WR_NONE: break;
+                case SGPR_WR_SET:  out.kind = LOOP_VAL_CONST; out.val = imm; break;
+                default:           out.kind = LOOP_VAL_VARYING; break;
+                }
+            }
+            for (k = 0; k < nsucc; ++k)
+            {
+                bool to_span = (succ[k] >= L && succ[k] <= R);
+                struct loop_bb_val *dst = &st[succ[k]];
+
+                if (in_span && to_span) continue;
+                if (to_span && succ[k] != L) return false;
+                if (dst->kind == LOOP_VAL_NONE)
+                {
+                    *dst = out;
+                    changed = true;
+                }
+                else if (dst->kind == LOOP_VAL_CONST && (out.kind != LOOP_VAL_CONST || out.val != dst->val))
+                {
+                    dst->kind = LOOP_VAL_VARYING;
+                    changed = true;
+                }
+            }
+        }
+    }
+    if (st[L].kind != LOOP_VAL_CONST) return false;
+    *entry = st[L].val;
+    return true;
+}
+
+/* Number of passes the program itself fixes for span [L, R], or 0 when it does not, when that cannot be shown in
+ * the plain shape, or when the count is above XS_LOOP_TRIP_CEILING. The plain shape: the loop is entered at its top
+ * only, with a scalar counter that holds one constant there; every pass adds the same constant to it; and the one
+ * branch back, at the end of the span, tests a compare of the counter with an immediate. Other exits only make the
+ * loop shorter. One pass of the host loop is one arrival at that compare (inner loops are host loops of their own),
+ * so the count is found by running the counter. */
+static UINT32 cfg_loop_const_trips(const struct spv_cfg_ctx *cfg, UINT32 L, UINT32 R)
+{
+    struct loop_counter lc;
+    struct loop_bb_val *st;
+    UINT32 pre = 0, step = 0, v = 0, n, trips = 0;
+
+    if (!cfg_loop_find_latch(cfg, L, R, &lc)) return 0;
+    if (!(st = HeapAlloc(GetProcessHeap(), 0, cfg->num_bbs * sizeof(*st)))) return 0;
+    if (cfg_loop_counter_steps(cfg, L, R, &lc, st, &pre, &step) && step
+            && cfg_loop_counter_entry(cfg, L, R, &lc, st, &v))
+    {
+        /* pass n compares entry + pre + (n - 1) * step, 32-bit wrap-around included */
+        v += pre;
+        for (n = 1; n <= XS_LOOP_TRIP_CEILING; ++n, v += step)
+        {
+            bool scc = lc.reg_is_lhs ? loop_cmp(lc.cmp, v, lc.imm) : loop_cmp(lc.cmp, lc.imm, v);
+            if (scc != lc.back_scc)
+            {
+                trips = n;
+                break;
+            }
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, st);
+    return trips;
+}
+
+/* Pass cap of the loop over span [L, R] at nesting depth 'depth': the stage cap, or the loop's own constant trip
+ * count when that is larger. A loop that only has the stage cap is recorded as an approximation. */
+static UINT32 loop_pass_cap(struct spv_ctx *c, const struct spv_cfg_ctx *cfg, UINT32 L, UINT32 R, UINT32 depth)
+{
+    static UINT32 s_override;
+    static int s_init;
+    UINT32 cap, trips = 0;
+
+    if (!s_init)
+    {
+        /* XS_LOOP_LIMIT=<n> (diagnostic): this cap for every loop of every stage, whatever its trip count */
+        const char *e = getenv("XS_LOOP_LIMIT");
+        s_override = (e && atoi(e) > 0) ? (UINT32)atoi(e) : 0u;
+        s_init = 1;
+    }
+    if (c->prog->stage == XS_STAGE_PS) cap = XS_LOOP_CAP_PS;
+    else if (c->prog->stage == XS_STAGE_CS) cap = XS_LOOP_CAP_CS;
+    else cap = XS_LOOP_CAP_VS_MS;
+
+    /* At the last nesting depth that still gets host loops, inner back branches are passes of this loop
+     * (emit_cfg_region), so its passes are not the program's count. */
+    if (!s_override && depth + 1u < ARRAY_SIZE(c->loop_iter_var))
+        trips = cfg_loop_const_trips(cfg, L, R);
+    if (s_override) cap = s_override;
+    else if (trips > cap) cap = trips;
+    if (!trips)
+    {
+        c->cur_pc = cfg->bb_pcs[L];
+        note_gap(c, XS_GAP_APPROX, XS_GAP_ENC_TRANSLATOR, XS_GAP_OP_LOOP_CAP);
+    }
+    return cap;
+}
+
 /* Zero-OpSwitch recursive structured loop-tree CFG emitter:
  * Partitions [lo, hi) into forward-only guarded blocks and maximal nested loop intervals [L, R].
  * Eliminates the O(V * B^2) irreducible switch-loop clique in NVIDIA's SPIR-V compiler! */
@@ -8997,7 +9739,7 @@ static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
     UINT32 nspans = 0, i, j, cur;
     UINT32 min_d = is_loop_body ? (lo + 1u) : lo;
 
-    if (depth < 16u && min_d < hi)
+    if (depth < ARRAY_SIZE(c->loop_iter_var) && min_d < hi)
     {
         if (cfg->num_bes > spans_cap)
         {
@@ -9058,36 +9800,31 @@ static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
         {
             UINT32 loop_hdr = alloc_id(c), loop_body = alloc_id(c);
             UINT32 loop_cont = alloc_id(c), loop_merge = alloc_id(c);
-            UINT32 cur_pc, cur_iter, in_loop;
+            UINT32 cur_pc, cur_iter, in_loop, iter_var;
+            UINT32 pass_cap = loop_pass_cap(c, cfg, L, R, depth);
             bool wg_bar_loop = cfg_span_has_wg_barrier(c, cfg, L, R);
 
             c->num_loops++;
-            if (!c->loop_budget_var)
-            {
-                c->loop_budget_var = alloc_fn_var(c, c->t_ptr_fn_u32, const_u32(c, 0));
-                note_gap(c, XS_GAP_APPROX, XS_GAP_ENC_TRANSLATOR, XS_GAP_OP_SHARED_LOOP_BUDGET);
-            }
+            /* One pass counter per nesting depth is one per loop: loops of the same depth run one after the other,
+             * and each starts its count again here, where it is entered from outside (its passes come back to
+             * loop_hdr below). An inner loop therefore gets its full cap on every pass of the outer one. */
+            if (!c->loop_iter_var[depth])
+                c->loop_iter_var[depth] = alloc_fn_var(c, c->t_ptr_fn_u32, const_u32(c, 0));
+            iter_var = c->loop_iter_var[depth];
+            emit_store(c, iter_var, const_u32(c, 0));
 
             spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, loop_hdr);
             spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, loop_hdr);
             cur_pc = emit_load(c, c->t_u32, c->pc_var);
-            cur_iter = emit_load(c, c->t_u32, c->loop_budget_var);
+            cur_iter = emit_load(c, c->t_u32, iter_var);
             if (L == R)
                 in_loop = emit_binop(c, SpvOpIEqual, c->t_bool, cur_pc, const_u32(c, L));
             else
                 in_loop = emit_binop(c, SpvOpLogicalAnd, c->t_bool,
                         emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, cur_pc, const_u32(c, L)),
                         emit_binop(c, SpvOpULessThanEqual, c->t_bool, cur_pc, const_u32(c, R)));
-            {
-                static UINT32 s_loop_limit = 0;
-                if (!s_loop_limit)
-                {
-                    const char *e = getenv("XS_LOOP_LIMIT");
-                    s_loop_limit = (e && atoi(e) > 0) ? (UINT32)atoi(e) : 8192u; /* runaway loops (translation bugs) must not TDR */
-                }
-                in_loop = emit_binop(c, SpvOpLogicalAnd, c->t_bool, in_loop,
-                        emit_binop(c, SpvOpULessThan, c->t_bool, cur_iter, const_u32(c, s_loop_limit)));
-            }
+            in_loop = emit_binop(c, SpvOpLogicalAnd, c->t_bool, in_loop,
+                    emit_binop(c, SpvOpULessThan, c->t_bool, cur_iter, const_u32(c, pass_cap)));
             if (wg_bar_loop)
             {
                 /* Keep all warps in the workgroup entering/exiting a barrier-containing loop in lockstep
@@ -9142,29 +9879,49 @@ static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
             spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, loop_cont);
 
             spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, loop_cont);
-            emit_store(c, c->loop_budget_var, emit_binop(c, SpvOpIAdd, c->t_u32,
-                    emit_load(c, c->t_u32, c->loop_budget_var), const_u32(c, 1)));
+            emit_store(c, iter_var, emit_binop(c, SpvOpIAdd, c->t_u32, cur_iter, const_u32(c, 1)));
             spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, loop_hdr);
 
             spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, loop_merge);
-            if (c->diag_on && getenv("XS_DIAG_LOOPS"))
             {
-                /* diag: the span was left because the shared iteration budget ran out (pc still inside it) */
-                UINT32 pc2 = emit_load(c, c->t_u32, c->pc_var), it2 = emit_load(c, c->t_u32, c->loop_budget_var);
-                UINT32 inr = emit_binop(c, SpvOpLogicalAnd, c->t_bool,
-                        emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, pc2, const_u32(c, L)),
-                        emit_binop(c, SpvOpULessThanEqual, c->t_bool, pc2, const_u32(c, R)));
-                UINT32 lbl_t = alloc_id(c), lbl_m = alloc_id(c), saved = c->diag_tag;
+                /* Out of the loop with the pc still inside the span: the cap ended it, the program did not. What
+                 * the lane holds is half a result, so it leaves the program dead: pc at the end (no later block
+                 * runs for it, and an enclosing loop does not come back here until its own cap), EXEC clear, and a
+                 * pixel is discarded. Not an early return: lanes of a compute or mesh group may still wait for
+                 * this one at a barrier, which it now reaches with every block skipped. */
+                UINT32 pc2 = emit_load(c, c->t_u32, c->pc_var);
+                UINT32 capped = (L == R) ? emit_binop(c, SpvOpIEqual, c->t_bool, pc2, const_u32(c, L))
+                        : emit_binop(c, SpvOpLogicalAnd, c->t_bool,
+                                emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, pc2, const_u32(c, L)),
+                                emit_binop(c, SpvOpULessThanEqual, c->t_bool, pc2, const_u32(c, R)));
+                UINT32 lbl_t = alloc_id(c), lbl_m = alloc_id(c);
                 spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
                 spv_put(&c->sec_body, lbl_m); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
                 spv_op(&c->sec_body, SpvOpBranchConditional, 4);
-                spv_put(&c->sec_body, inr); spv_put(&c->sec_body, lbl_t); spv_put(&c->sec_body, lbl_m);
+                spv_put(&c->sec_body, capped); spv_put(&c->sec_body, lbl_t); spv_put(&c->sec_body, lbl_m);
                 spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_t);
-                c->diag_tag = 0x100F0000u | (saved & 0xffffu);
-                (void)it2;
-                emit_diag_record(c, const_u32(c, saved), const_u32(c, (R << 16) | (L & 0xffffu)));
-                c->diag_tag = saved;
-                spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_m);
+                if (c->diag_on && getenv("XS_DIAG_LOOPS"))
+                {
+                    /* diag: (0x100F0000 | tag low word, tag, last << 16 | first block of the span) */
+                    UINT32 saved = c->diag_tag;
+                    c->diag_tag = 0x100F0000u | (saved & 0xffffu);
+                    emit_diag_record(c, const_u32(c, saved), const_u32(c, (R << 16) | (L & 0xffffu)));
+                    c->diag_tag = saved;
+                }
+                emit_store(c, c->pc_var, const_u32(c, 0xffffffffu));
+                if (c->cs_mask_mode)
+                {
+                    emit_store(c, c->exec_lo_var, const_u32(c, 0));
+                    emit_store(c, c->exec_hi_var, const_u32(c, 0));
+                }
+                else
+                    emit_store(c, c->exec_var, c->c_false);
+                if (c->prog->stage == XS_STAGE_PS)
+                    spv_op(&c->sec_body, SpvOpKill, 1);
+                else
+                {
+                    spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_m);
+                }
                 spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_m);
             }
         }
@@ -9274,7 +10031,13 @@ bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_r
     c->cs_mask_mode = (prog->stage == XS_STAGE_CS);
     c->w64_folded = false;
 
-    /* Pre-scan VGPR usage mask (for v_movrel*), MeshEXT wave64, and whether a Wave64 CS
+    /* A mesh program's wave size is the stage record's wave32 flag, not whether it happens to contain
+     * v_mbcnt_hi: the flag agrees with the code of every captured shader (wave32 is never set together with
+     * 64-bit mask code), and a wave64 program that does not count the upper half still numbers its threads
+     * wave index * 64 + lane. */
+    c->ms_wave64 = (prog->stage == XS_STAGE_MS && !prog->wave32);
+
+    /* Pre-scan VGPR usage mask (for v_movrel*), and whether a Wave64 CS
      * actually uses cross-lane/64-bit wave semantics or barriers requiring 2-half folding. */
     for (i = 0; i < num_insts; ++i)
     {
@@ -9287,8 +10050,6 @@ bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_r
                 || (in->enc == GFX10_ENC_VOPC && (in->op & 0x10u) != 0)
                 || (in->enc == GFX10_ENC_VOP3 && in->op < 0x100u && (in->op & 0x10u) != 0))
             c->ever_modifies_exec = true;
-        if (in->enc == GFX10_ENC_VOP3 && in->op == 0x366u)
-            c->ms_wave64 = true;
         if (prog->stage == XS_STAGE_CS && !prog->wave32)
         {
             if (c->is_multi_block
@@ -9418,14 +10179,22 @@ bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_r
         cfg.be_dst = be_dst;
         cfg.num_bes = num_bes;
         cfg.bb_in_prov = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)num_bbs * MAX_SGPRS * sizeof(struct sgpr_prov));
+        cfg.bb_in_vcode = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)num_bbs * 4u * sizeof(UINT64));
         cfg.bb_reached = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)num_bbs * sizeof(bool));
         if (cfg.bb_in_prov && cfg.bb_reached)
             compute_cfg_provenance(c, &cfg);
 
         emit_cfg_region(c, &cfg, 0, num_bbs, false, 0);
+        /* A pixel lane that reaches the end without having executed the 'done' export its program has produced no
+         * pixel: discard it, instead of returning with colour outputs that were never written (and with depth).
+         * On the console such a lane has EXEC clear by then; here it is one that left the pc machine early. Programs
+         * in which no 'done' export was emitted have no flag and return as before. */
+        if (c->ps_done_var)
+            emit_ps_kill_unless(c, emit_load(c, c->t_bool, c->ps_done_var));
         spv_op(&c->sec_body, SpvOpReturn, 1);
 
         HeapFree(GetProcessHeap(), 0, cfg.bb_in_prov);
+        HeapFree(GetProcessHeap(), 0, cfg.bb_in_vcode);
         HeapFree(GetProcessHeap(), 0, cfg.bb_reached);
         HeapFree(GetProcessHeap(), 0, bb_first);
         HeapFree(GetProcessHeap(), 0, bb_end);

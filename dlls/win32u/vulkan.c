@@ -3223,6 +3223,11 @@ static void vulkan_init_once(void)
     VkResult res;
 
 #ifdef SONAME_LIBVULKAN
+    /* The NVIDIA driver caps its on-disk shader cache at 1 GiB and evicts beyond that. Pipelines translated
+     * from console shaders are large enough to overflow it within one session, which forces a full recompile
+     * on every start. Raise the limit unless the user configured it. */
+    setenv( "__GL_SHADER_DISK_CACHE_SIZE", "107374182400", 0 );
+    setenv( "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1", 0 );
     vulkan_handle = dlopen( SONAME_LIBVULKAN, RTLD_NOW );
     if (!vulkan_handle) ERR( "Failed to load %s\n", SONAME_LIBVULKAN );
 #else

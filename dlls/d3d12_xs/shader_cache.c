@@ -25,7 +25,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x58534314u /* "XSC\x10": paged descriptor heap translation, far branches, s_cmp_u64 */
+#define SHADER_CACHE_VERSION 0x5853431au /* cross-BB s_getpc_b64 PROV_CODE_PC fix, VGPR code-pool tracking, global_load code pools, w64 FLAT */
 #define MEM_CACHE_BUCKETS    1024u
 
 struct mem_cache_entry

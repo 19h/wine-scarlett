@@ -437,7 +437,8 @@ static void WINAPI xs_cq_ExecuteCommandLists(struct xs_cmd_queue *q, UINT count,
             else s_sync_cl = 0;
         }
         if (s_sync_cl && (((s_sync_cl == 1 || s_sync_cl == 2) && q->dev->in_3d_world)
-                    || (s_sync_cl > 2 && q->dev->dbg_present_count >= (UINT64)s_sync_cl))
+                    || (s_sync_cl == 3 && q->dev->in_3d_world >= 2)
+                    || (s_sync_cl > 3 && q->dev->dbg_present_count >= (UINT64)s_sync_cl))
                 && (q->m_Type == D3D12_COMMAND_LIST_TYPE_DIRECT
                     || (s_sync_cl != 2 && q->m_Type == D3D12_COMMAND_LIST_TYPE_COMPUTE)))
         {
@@ -465,8 +466,12 @@ static void WINAPI xs_cq_ExecuteCommandLists(struct xs_cmd_queue *q, UINT count,
                     ID3D12CommandQueue_Signal(q->host_queue, q->sync_fence, v);
                     if (ID3D12Fence_GetCompletedValue(q->sync_fence) < v)
                     {
+                        ULONGLONG t0 = GetTickCount64(), dt;
                         ID3D12Fence_SetEventOnCompletion(q->sync_fence, v, q->sync_event);
                         wr = WaitForSingleObject(q->sync_event, 4000);
+                        dt = GetTickCount64() - t0;
+                        if (q->dev->in_3d_world && lists[i]->dbg_op_count >= 12 && lists[i]->dbg_ops[11].h0 == 0xe006fc6eu)
+                            WARN("E0_CL_DONE wr=%lu dt=%I64ums ops=%u\n", (unsigned long)wr, dt, lists[i]->dbg_op_count);
                     }
                 }
                 rem = ID3D12Device2_GetDeviceRemovedReason(q->dev->host_dev);
@@ -631,26 +636,7 @@ static PFN_NtDirectGraphicsCall get_nt_direct_graphics_call(void)
 
 static void mark_remapped_resources_dirty(struct xs_device *dev, UINT64 dst_va, UINT64 len_bytes)
 {
-    UINT32 i;
-    UINT64 dst_end;
-    ULONGLONG now_ms;
-    if (!dev || !dst_va || !len_bytes) return;
-    dst_end = dst_va + len_bytes;
-    now_ms = GetTickCount64();
-    EnterCriticalSection(&dev->lock);
-    for (i = 0; i < dev->va_count; ++i)
-    {
-        struct xs_resource *res = dev->va_nodes[i].res;
-        UINT64 rbase = dev->va_nodes[i].base;
-        UINT64 rend = rbase + dev->va_nodes[i].size;
-        if (res && rbase < dst_end && rend > dst_va)
-        {
-            res->cpu_dirty = true;
-            res->last_scan_ms = 0;
-            res->last_change_ms = now_ms;
-        }
-    }
-    LeaveCriticalSection(&dev->lock);
+    xs_device_mark_va_range_dirty(dev, dst_va, len_bytes);
 }
 
 static HRESULT WINAPI xs_cq_CopyPageMappingsBatchX(struct xs_cmd_queue *q, UINT bc, const void *b_ptr,
@@ -808,6 +794,9 @@ static HRESULT WINAPI xs_cq_PresentX(struct xs_cmd_queue *q, UINT plane_count,
     w = (UINT32)(src->desc.Width ? src->desc.Width : 1280);
     h = src->desc.Height ? src->desc.Height : 720;
     sc_fmt = pick_swapchain_format(src->desc.Format);
+    if (q->dev->in_3d_world || (q->present_count % 100ull) == 0ull)
+        WARN("PRESENT_HB f=%I64u in3d=%ld (%ux%u fmt=%u)\n",
+                q->present_count, (long)q->dev->in_3d_world, w, h, (UINT)src->desc.Format);
 
     EnterCriticalSection(&q->sc_lock);
     if (!ensure_present_resources_locked(q, hwnd, w, h, sc_fmt))

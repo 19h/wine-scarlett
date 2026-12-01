@@ -194,8 +194,8 @@ struct sgpr_prov
 #define MAX_SPV_IFACE       64
 #define MAX_SGPRS      106
 #define MAX_VGPRS      256
-#define MAX_INSTS      16384
-#define MAX_BLOCKS     2048
+#define MAX_INSTS      131072
+#define MAX_BLOCKS     16384
 
 struct spv_const_entry
 {
@@ -3896,8 +3896,7 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 }
                 else
                 {
-                    if (!c->is_multi_block)
-                        memset(&c->prov[in->dst], 0, sizeof(c->prov[in->dst]));
+                    memset(&c->prov[in->dst], 0, sizeof(c->prov[in->dst]));
                     c->s_rsrc1_bits[in->dst] = eval_imm_u32(in->src0, in->literal, &imm_v) ? imm_v : 0u;
                 }
             }
@@ -3908,17 +3907,26 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 UINT32 lo = rd_op_u32(c, in->src0, in->literal);
                 UINT32 hi = rd_op_u32_hi(c, in->src0, in->literal);
                 wr_s_pair(c, in->dst, lo, hi);
-                if (in->dst < MAX_SGPRS && in->src0 < MAX_SGPRS)
+                if (in->dst < MAX_SGPRS)
                 {
-                    c->prov[in->dst] = c->prov[in->src0];
-                    c->s_rsrc1_bits[in->dst] = c->s_rsrc1_bits[in->src0];
-                    if (in->dst + 1 < MAX_SGPRS && in->src0 + 1 < MAX_SGPRS)
-                        c->s_rsrc1_bits[in->dst + 1] = c->s_rsrc1_bits[in->src0 + 1];
-                    if (c->prov[in->src0].dyn_idx_var && in->dst != in->src0)
+                    if (in->src0 < MAX_SGPRS)
                     {
-                        UINT32 dv = get_desc_idx_var(c, in->dst);
-                        store_desc_idx_var(c, dv, emit_load(c, c->t_u32, c->prov[in->src0].dyn_idx_var));
-                        c->prov[in->dst].dyn_idx_var = dv;
+                        c->prov[in->dst] = c->prov[in->src0];
+                        c->s_rsrc1_bits[in->dst] = c->s_rsrc1_bits[in->src0];
+                        if (in->dst + 1 < MAX_SGPRS && in->src0 + 1 < MAX_SGPRS)
+                            c->s_rsrc1_bits[in->dst + 1] = c->s_rsrc1_bits[in->src0 + 1];
+                        if (c->prov[in->src0].dyn_idx_var && in->dst != in->src0)
+                        {
+                            UINT32 dv = get_desc_idx_var(c, in->dst);
+                            store_desc_idx_var(c, dv, emit_load(c, c->t_u32, c->prov[in->src0].dyn_idx_var));
+                            c->prov[in->dst].dyn_idx_var = dv;
+                        }
+                    }
+                    else
+                    {
+                        memset(&c->prov[in->dst], 0, sizeof(c->prov[in->dst]));
+                        if (in->dst + 1 < MAX_SGPRS)
+                            memset(&c->prov[in->dst + 1], 0, sizeof(c->prov[in->dst + 1]));
                     }
                 }
             }
@@ -5888,6 +5896,11 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                         hidx = emit_triop(c, SpvOpSelect, c->t_u32, ge, folded_i, hidx);
                         hidx = emit_glsl2(c, GLSLstd450UMin, c->t_u32, hidx, const_u32(c, XS_DESC_STRIDE_SLOT - 1u));
                     }
+                    else
+                    {
+                        /* Clamp dynamic sampler heap indices to D3D12 max sampler heap size (2048) */
+                        hidx = emit_glsl2(c, GLSLstd450UMin, c->t_u32, hidx, const_u32(c, 2047u));
+                    }
                     idx_var = get_desc_idx_var(c, dst_s);
                     store_desc_idx_var(c, idx_var, hidx);
                     memset(&c->prov[dst_s], 0, sizeof(c->prov[dst_s]));
@@ -6412,20 +6425,15 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             img = emit_load(c, c->t_img_dim_srv[eff_dim], tptr);
             if (img_dyn) add_decor(c, img, SpvDecorationNonUniform);
 
-            if ((sp && sp->kind == PROV_STATIC_SAMPLER)
-                    || ((!sp || sp->kind == PROV_NONE) && c->rs && c->rs->num_static_samplers > 0))
-            {
-                UINT32 sbind = resolve_static_sampler_binding(c, sp);
-                smp = emit_load(c, c->t_sampler, ensure_static_sampler(c, sbind));
-            }
-            else
+            if (sp && sp->kind == PROV_HEAP_SAMPLER)
             {
                 UINT32 sarr = ensure_heap_array(c, &c->var_heap_sampler, c->t_sampler, c->sampler_heap_set);
                 UINT32 smp_idx;
                 UINT32 sptr = alloc_id(c);
-                smp_dyn = (sp && sp->dyn_idx_var != 0);
+                smp_dyn = (sp->dyn_idx_var != 0);
                 smp_idx = smp_dyn ? emit_load(c, c->t_u32, sp->dyn_idx_var)
-                                  : const_u32(c, sp ? sp->static_offset_descs : 0);
+                                  : const_u32(c, sp->static_offset_descs);
+                smp_idx = emit_glsl2(c, GLSLstd450UMin, c->t_u32, smp_idx, const_u32(c, 2047u));
                 if (smp_dyn) add_decor(c, smp_idx, SpvDecorationNonUniform);
                 spv_op(&c->sec_body, SpvOpAccessChain, 5);
                 spv_put(&c->sec_body, c->t_ptr_uc_sampler); spv_put(&c->sec_body, sptr);
@@ -6433,6 +6441,20 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 if (smp_dyn) add_decor(c, sptr, SpvDecorationNonUniform);
                 smp = emit_load(c, c->t_sampler, sptr);
                 if (smp_dyn) add_decor(c, smp, SpvDecorationNonUniform);
+            }
+            else if (c->rs && c->rs->num_static_samplers > 0)
+            {
+                UINT32 sbind = resolve_static_sampler_binding(c, sp);
+                smp = emit_load(c, c->t_sampler, ensure_static_sampler(c, sbind));
+            }
+            else
+            {
+                UINT32 sarr = ensure_heap_array(c, &c->var_heap_sampler, c->t_sampler, c->sampler_heap_set);
+                UINT32 sptr = alloc_id(c);
+                spv_op(&c->sec_body, SpvOpAccessChain, 5);
+                spv_put(&c->sec_body, c->t_ptr_uc_sampler); spv_put(&c->sec_body, sptr);
+                spv_put(&c->sec_body, sarr); spv_put(&c->sec_body, const_u32(c, 0));
+                smp = emit_load(c, c->t_sampler, sptr);
             }
 
             simg = emit_binop(c, SpvOpSampledImage, c->t_sampled_img_dim[eff_dim], img, smp);
@@ -6583,20 +6605,15 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             img = emit_load(c, c->t_img_dim_srv[eff_dim], tptr);
             if (img_dyn) add_decor(c, img, SpvDecorationNonUniform);
 
-            if ((sp && sp->kind == PROV_STATIC_SAMPLER)
-                    || ((!sp || sp->kind == PROV_NONE) && c->rs && c->rs->num_static_samplers > 0))
-            {
-                UINT32 sbind = resolve_static_sampler_binding(c, sp);
-                smp = emit_load(c, c->t_sampler, ensure_static_sampler(c, sbind));
-            }
-            else
+            if (sp && sp->kind == PROV_HEAP_SAMPLER)
             {
                 UINT32 sarr = ensure_heap_array(c, &c->var_heap_sampler, c->t_sampler, c->sampler_heap_set);
                 UINT32 smp_idx;
                 UINT32 sptr = alloc_id(c);
-                smp_dyn = (sp && sp->dyn_idx_var != 0);
+                smp_dyn = (sp->dyn_idx_var != 0);
                 smp_idx = smp_dyn ? emit_load(c, c->t_u32, sp->dyn_idx_var)
-                                  : const_u32(c, sp ? sp->static_offset_descs : 0);
+                                  : const_u32(c, sp->static_offset_descs);
+                smp_idx = emit_glsl2(c, GLSLstd450UMin, c->t_u32, smp_idx, const_u32(c, 2047u));
                 if (smp_dyn) add_decor(c, smp_idx, SpvDecorationNonUniform);
                 spv_op(&c->sec_body, SpvOpAccessChain, 5);
                 spv_put(&c->sec_body, c->t_ptr_uc_sampler); spv_put(&c->sec_body, sptr);
@@ -6604,6 +6621,20 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 if (smp_dyn) add_decor(c, sptr, SpvDecorationNonUniform);
                 smp = emit_load(c, c->t_sampler, sptr);
                 if (smp_dyn) add_decor(c, smp, SpvDecorationNonUniform);
+            }
+            else if (c->rs && c->rs->num_static_samplers > 0)
+            {
+                UINT32 sbind = resolve_static_sampler_binding(c, sp);
+                smp = emit_load(c, c->t_sampler, ensure_static_sampler(c, sbind));
+            }
+            else
+            {
+                UINT32 sarr = ensure_heap_array(c, &c->var_heap_sampler, c->t_sampler, c->sampler_heap_set);
+                UINT32 sptr = alloc_id(c);
+                spv_op(&c->sec_body, SpvOpAccessChain, 5);
+                spv_put(&c->sec_body, c->t_ptr_uc_sampler); spv_put(&c->sec_body, sptr);
+                spv_put(&c->sec_body, sarr); spv_put(&c->sec_body, const_u32(c, 0));
+                smp = emit_load(c, c->t_sampler, sptr);
             }
 
             simg = emit_binop(c, SpvOpSampledImage, c->t_sampled_img_dim[eff_dim], img, smp);
@@ -7969,11 +8000,19 @@ static void compute_cfg_provenance(struct spv_ctx *c, struct spv_cfg_ctx *cfg)
                 }
                 else if (in->enc == GFX10_ENC_SOP1)
                 {
-                    if ((in->op == 0x03u || in->op == 0x04u) && in->dst < MAX_SGPRS && in->src0 < MAX_SGPRS
-                            && cur[in->src0].kind != PROV_NONE)
+                    if ((in->op == 0x03u || in->op == 0x04u) && in->dst < MAX_SGPRS)
                     {
-                        cur[in->dst] = cur[in->src0];
-                        if (cur[in->dst].dyn_idx_var) cur[in->dst].dyn_idx_var = 1u;
+                        if (in->src0 < MAX_SGPRS && cur[in->src0].kind != PROV_NONE)
+                        {
+                            cur[in->dst] = cur[in->src0];
+                            if (cur[in->dst].dyn_idx_var) cur[in->dst].dyn_idx_var = 1u;
+                        }
+                        else if (in->src0 >= MAX_SGPRS)
+                        {
+                            memset(&cur[in->dst], 0, sizeof(cur[0]));
+                            if (in->op == 0x04u && in->dst + 1 < MAX_SGPRS)
+                                memset(&cur[in->dst + 1], 0, sizeof(cur[0]));
+                        }
                     }
                     else if ((in->op == 0x05u || in->op == 0x06u) && in->dst < MAX_SGPRS && in->src0 < MAX_SGPRS
                             && cur[in->src0].kind != PROV_NONE && cur[in->dst].kind == PROV_NONE)
@@ -8370,14 +8409,21 @@ static void emit_cfg_guarded_block(struct spv_ctx *c, const struct spv_cfg_ctx *
 static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
         UINT32 lo, UINT32 hi, bool is_loop_body, UINT32 depth)
 {
-    struct spv_loop_span spans[256];
+    struct spv_loop_span stack_spans[256];
+    struct spv_loop_span *spans = stack_spans;
+    UINT32 spans_cap = ARRAY_SIZE(stack_spans);
     UINT32 nspans = 0, i, j, cur;
     UINT32 min_d = is_loop_body ? (lo + 1u) : lo;
 
     if (depth < 16u && min_d < hi)
     {
+        if (cfg->num_bes > spans_cap)
+        {
+            struct spv_loop_span *dyn = HeapAlloc(GetProcessHeap(), 0, cfg->num_bes * sizeof(*dyn));
+            if (dyn) { spans = dyn; spans_cap = cfg->num_bes; }
+        }
         /* Gather all back-edges (s -> d) with min_d <= d <= s < hi */
-        for (i = 0; i < cfg->num_bes && nspans < ARRAY_SIZE(spans); ++i)
+        for (i = 0; i < cfg->num_bes && nspans < spans_cap; ++i)
         {
             UINT32 d = cfg->be_dst[i], s = cfg->be_src[i];
             if (d >= min_d && s < hi && d <= s)
@@ -8524,6 +8570,8 @@ static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
         emit_cfg_guarded_block(c, cfg, cur, (cur == 0 && !is_loop_body));
         cur++;
     }
+    if (spans != stack_spans)
+        HeapFree(GetProcessHeap(), 0, spans);
 }
 
 bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_root_sig *rs,

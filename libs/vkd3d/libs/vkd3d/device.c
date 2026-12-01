@@ -2524,12 +2524,12 @@ void d3d12_device_mark_pipeline_cache_dirty(struct d3d12_device *device)
     static bool first_saved = false;
     vkd3d_mutex_lock(&device->pipeline_cache_save_mutex);
     device->pipeline_cache_dirty_count++;
-    if (device->pipeline_cache_dirty_count >= 512)
+    if (device->pipeline_cache_dirty_count >= 64)
     {
         ULONGLONG now = GetTickCount64();
         if (!last_save_ms)
             last_save_ms = now;
-        else if (now - last_save_ms >= (first_saved ? 60000 : 45000))
+        else if (now - last_save_ms >= (first_saved ? 30000 : 12000))
         {
             last_save_ms = now;
             first_saved = true;

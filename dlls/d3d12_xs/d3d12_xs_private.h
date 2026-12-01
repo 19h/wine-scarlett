@@ -295,6 +295,7 @@ struct xs_desc_entry
     UINT32              elem_stride;
     UINT32              srv_buf_flags;
     UINT32              srv_comp_map;
+    UINT8               uav_twin_kind; /* 0=none, 1=depth twin, 2=stencil twin */
 };
 
 #define XS_DESC_HEAP_HOST_MAX 999936u
@@ -327,7 +328,39 @@ struct xs_retired_host_res
 {
     ID3D12Resource *res;
     bool            unmap;
+    bool            is_pooled;
+    UINT8           pool_idx;
+    UINT32          pool_block;
+    UINT64          pool_off;
+    UINT64          pool_size;
     ULONGLONG       retire_ms;
+};
+
+#define XS_MEM_POOL_COUNT 2u /* 0 = DEFAULT non-RT/DS textures, 1 = DEFAULT buffers */
+struct xs_pool_range
+{
+    UINT64 off;
+    UINT64 size;
+};
+
+struct xs_pool_block
+{
+    ID3D12Heap           *heap;
+    UINT64                size;
+    UINT64                used;
+    struct xs_pool_range *free_ranges;
+    UINT32                free_count;
+    UINT32                free_cap;
+};
+
+struct xs_mem_pool
+{
+    D3D12_HEAP_FLAGS      heap_flags;
+    struct xs_pool_block *blocks;
+    UINT32                block_count;
+    UINT32                block_cap;
+    UINT64                total_allocs;
+    UINT64                live_bytes;
 };
 
 /* VA Registry node for unified Scarlett CPU/GPU memory */
@@ -417,6 +450,8 @@ struct xs_device
     HANDLE                     tex_upload_event;
     CRITICAL_SECTION           upload_lock;
     CRITICAL_SECTION           desc_lock;
+    CRITICAL_SECTION           pool_lock;
+    struct xs_mem_pool         mem_pools[XS_MEM_POOL_COUNT];
     CRITICAL_SECTION           pso_locks[64];
 
     /* Async PSO compilation & background precompile pool (16 workers).
@@ -449,6 +484,13 @@ struct xs_device
     struct xs_resource       **raw_placed_res;
     UINT32                     raw_placed_count;
     UINT32                     raw_placed_cap;
+    struct xs_resource       **raw_va_buckets; /* XS_RAW_HASH_BUCKETS (65536) exact-VA hash table */
+    struct xs_resource       **raw_dirty_list;
+    UINT32                     raw_dirty_count;
+    UINT32                     raw_dirty_cap;
+    UINT32                     raw_cold_cursor;
+    UINT64                     raw_va_min;
+    UINT64                     raw_va_max;
 
     /* Deferred host Vulkan resource release queue (prevents GPU MMU faults when title frees placed wrappers in-flight) */
     struct xs_retired_host_res *retired_res;
@@ -478,6 +520,16 @@ struct xs_resource
     UINT32                    validation_flags;
     ID3D12Resource           *host_res;
     ID3D12Resource           *upload_res;
+    ID3D12Resource           *uav_depth_twin;
+    DXGI_FORMAT               uav_depth_twin_fmt;
+    ID3D12Resource           *uav_stencil_twin;
+    D3D12_RESOURCE_DESC       host_desc;
+    UINT32                    host_base_mip;
+    bool                      host_is_pooled;
+    UINT8                     host_pool_idx;
+    UINT32                    host_pool_block;
+    UINT64                    host_pool_off;
+    UINT64                    host_pool_size;
     void                     *cpu_ptr;
     void                     *xmem_committed_ptr;
     void                     *mapped_upload_ptr;
@@ -493,6 +545,8 @@ struct xs_resource
     UINT64                   *xg_sub_len;
     bool                      is_placed_x;
     bool                      is_raw_placed;
+    bool                      in_raw_dirty_list;
+    struct xs_resource       *raw_hash_next;
     bool                      is_tiled;
     bool                      owns_cpu_mem;
     bool                      cpu_dirty;
@@ -609,6 +663,8 @@ struct xs_pso
     bool                             rect_compile_attempted;
     bool                             has_rect_gs;
     volatile LONG                    urgent_queued;
+    volatile LONG                    rect_urgent_queued;
+    volatile LONG                    rect_compile_done;
     struct xs_root_sig              *rs;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC gfx_desc;
     D3D12_COMPUTE_PIPELINE_STATE_DESC  cmp_desc;
@@ -806,10 +862,12 @@ HRESULT xs_resource_create_placed(struct xs_device *dev, struct xs_heap *heap, U
         const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES init_state,
         const D3D12_CLEAR_VALUE *clear_val, REFIID riid, void **out);
 struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va,
-        const D3D12_RESOURCE_DESC *rdesc, DXGI_FORMAT view_fmt);
+        const D3D12_RESOURCE_DESC *rdesc, DXGI_FORMAT view_fmt, UINT32 req_base_mip);
 void xs_device_release_raw_placed_resources(struct xs_device *dev);
+void xs_device_mark_va_range_dirty(struct xs_device *dev, UINT64 dst_va, UINT64 len_bytes);
 void xs_device_retire_host_res(struct xs_device *dev, ID3D12Resource *res);
 void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all);
+void xs_device_destroy_mem_pools(struct xs_device *dev);
 HRESULT xs_heap_create(struct xs_device *dev, const D3D12_HEAP_DESC *desc, REFIID riid, void **out);
 struct xs_resource *xs_va_lookup(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va, UINT64 *offset_out);
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size);

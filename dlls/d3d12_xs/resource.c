@@ -21,6 +21,9 @@
 #include "d3d12_xs_private.h"
 #include "../xg_xs/xg_xs_private.h"
 #include "wine/exception.h"
+#ifdef __x86_64__
+#include <immintrin.h> /* AES rounds of xs_hash128 */
+#endif
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
@@ -147,12 +150,161 @@ void xs_dbg_alloc_dump(void)
     if (o) WARN("ALLOC_BYTES (cumulative):%s\n", buf);
 }
 
+/* ---- VA index (see struct xs_va_index) ---- */
+static inline UINT32 xs_vai_hash(UINT64 page, UINT32 bits)
+{
+    return (UINT32)((page * 0x9e3779b97f4a7c15ull) >> (64u - bits));
+}
+
+static bool xs_vai_ensure(struct xs_va_index *ix)
+{
+    if (ix->small_heads) return true;
+    ix->small_heads = VirtualAlloc(NULL, sizeof(UINT32) << XS_VAI_SMALL_BITS, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    ix->large_heads = VirtualAlloc(NULL, sizeof(UINT32) << XS_VAI_LARGE_BITS, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!ix->small_heads || !ix->large_heads)
+    {
+        if (ix->small_heads) VirtualFree(ix->small_heads, 0, MEM_RELEASE);
+        if (ix->large_heads) VirtualFree(ix->large_heads, 0, MEM_RELEASE);
+        ix->small_heads = ix->large_heads = NULL;
+        return false;
+    }
+    return true;
+}
+
+static UINT32 xs_vai_alloc_ent(struct xs_va_index *ix)
+{
+    UINT32 e;
+    if ((e = ix->free_head))
+    {
+        ix->free_head = ix->ents[e].next;
+        return e;
+    }
+    if (ix->ent_count + 1 >= ix->ent_cap)
+    {
+        UINT32 nc = ix->ent_cap ? ix->ent_cap * 2 : 65536;
+        struct xs_va_index_ent *n = ix->ents ? HeapReAlloc(GetProcessHeap(), 0, ix->ents, (SIZE_T)nc * sizeof(*n))
+                : HeapAlloc(GetProcessHeap(), 0, (SIZE_T)nc * sizeof(*n));
+        if (!n) return 0;
+        ix->ents = n;
+        ix->ent_cap = nc;
+        if (!ix->ent_count) ix->ent_count = 1; /* slot 0 is the chain terminator */
+    }
+    return ix->ent_count++;
+}
+
+/* Calls fn(head) for the head slot of every bucket the range [base, base + size) belongs to. */
+#define XS_VAI_FOR_BUCKETS(ix, base, size, HEAD) \
+    for (UINT64 _lvl = ((size) <= (8ull << 20)) ? 0 : ((size) <= (1ull << 30)) ? 1 : 2, \
+            _sh = _lvl ? 24 : 16, _p = (base) >> _sh, _pe = ((base) + (size) - 1) >> _sh, _once = 1; \
+            (_lvl == 2 ? _once : _p <= _pe) \
+            && ((HEAD) = _lvl == 2 ? &(ix)->huge_head : _lvl ? &(ix)->large_heads[xs_vai_hash(_p, XS_VAI_LARGE_BITS)] \
+                    : &(ix)->small_heads[xs_vai_hash(_p, XS_VAI_SMALL_BITS)], 1); \
+            ++_p, _once = 0)
+
+static void xs_vai_insert(struct xs_va_index *ix, UINT64 base, UINT64 size, struct xs_resource *res, UINT64 seq)
+{
+    UINT32 *head;
+    if (!size || !xs_vai_ensure(ix)) return;
+    XS_VAI_FOR_BUCKETS(ix, base, size, head)
+    {
+        UINT32 e = xs_vai_alloc_ent(ix);
+        if (!e) break;
+        ix->ents[e].base = base;
+        ix->ents[e].size = size;
+        ix->ents[e].res = res;
+        ix->ents[e].seq = seq;
+        ix->ents[e].next = *head;
+        *head = e;
+    }
+}
+
+static void xs_vai_remove(struct xs_va_index *ix, UINT64 base, UINT64 size, struct xs_resource *res, UINT64 seq)
+{
+    UINT32 *head;
+    if (!size || !ix->small_heads) return;
+    XS_VAI_FOR_BUCKETS(ix, base, size, head)
+    {
+        UINT32 *link = head, e;
+        while ((e = *link))
+        {
+            if (ix->ents[e].res == res && ix->ents[e].seq == seq)
+            {
+                *link = ix->ents[e].next;
+                ix->ents[e].next = ix->free_head;
+                ix->ents[e].res = NULL;
+                ix->free_head = e;
+                break;
+            }
+            link = &ix->ents[e].next;
+        }
+    }
+}
+
+/* Newest registered range containing va (shared lock only). */
+static struct xs_resource *xs_vai_find(struct xs_va_index *ix, UINT64 va, UINT64 *offset_out)
+{
+    const struct xs_va_index_ent *best = NULL;
+    struct xs_resource *res = NULL;
+    UINT32 heads[3], k, e;
+
+    AcquireSRWLockShared(&ix->lock);
+    if (ix->small_heads)
+    {
+        heads[0] = ix->small_heads[xs_vai_hash(va >> 16, XS_VAI_SMALL_BITS)];
+        heads[1] = ix->large_heads[xs_vai_hash(va >> 24, XS_VAI_LARGE_BITS)];
+        heads[2] = ix->huge_head;
+        for (k = 0; k < 3; ++k)
+            for (e = heads[k]; e; e = ix->ents[e].next)
+            {
+                const struct xs_va_index_ent *n = &ix->ents[e];
+                if (va - n->base < n->size && (!best || n->seq > best->seq)) best = n;
+            }
+        if (best)
+        {
+            res = best->res;
+            if (offset_out) *offset_out = va - best->base;
+        }
+    }
+    ReleaseSRWLockShared(&ix->lock);
+    return res;
+}
+
+/* All registered resources whose range starts exactly at va, newest first (shared lock only). */
+UINT32 xs_va_lookup_exact(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va, struct xs_resource **out, UINT32 cap)
+{
+    struct xs_va_index *ix = &dev->va_index;
+    UINT64 seqs[64];
+    UINT32 heads[3], k, e, n = 0, i;
+
+    if (cap > ARRAY_SIZE(seqs)) cap = ARRAY_SIZE(seqs);
+    AcquireSRWLockShared(&ix->lock);
+    if (ix->small_heads)
+    {
+        heads[0] = ix->small_heads[xs_vai_hash(va >> 16, XS_VAI_SMALL_BITS)];
+        heads[1] = ix->large_heads[xs_vai_hash(va >> 24, XS_VAI_LARGE_BITS)];
+        heads[2] = ix->huge_head;
+        for (k = 0; k < 3; ++k)
+            for (e = heads[k]; e; e = ix->ents[e].next)
+            {
+                const struct xs_va_index_ent *c = &ix->ents[e];
+                if (c->base != va) continue;
+                /* insertion sort by seq, descending; the oldest drop out when full */
+                for (i = n; i > 0 && seqs[i - 1] < c->seq; --i)
+                    if (i < cap) { seqs[i] = seqs[i - 1]; out[i] = out[i - 1]; }
+                if (i < cap) { seqs[i] = c->seq; out[i] = c->res; }
+                if (n < cap) n++;
+            }
+    }
+    ReleaseSRWLockShared(&ix->lock);
+    return n;
+}
+
 static void xs_va_register(struct xs_device *dev, struct xs_resource *res)
 {
     if (!dev || !res || !res->xbox_va || !res->size_bytes)
         return;
 
-    EnterCriticalSection(&dev->lock);
+    xs_dev_lock_enter(&dev->lock);
     if (dev->va_count == dev->va_cap)
     {
         UINT32 new_cap = dev->va_cap ? dev->va_cap * 2 : 256;
@@ -168,9 +320,15 @@ static void xs_va_register(struct xs_device *dev, struct xs_resource *res)
     }
     if (dev->va_count < dev->va_cap)
     {
+        UINT64 seq;
+        AcquireSRWLockExclusive(&dev->va_index.lock);
+        seq = ++dev->va_index.seq;
+        xs_vai_insert(&dev->va_index, res->xbox_va, res->size_bytes, res, seq);
+        ReleaseSRWLockExclusive(&dev->va_index.lock);
         dev->va_nodes[dev->va_count].base = res->xbox_va;
         dev->va_nodes[dev->va_count].size = res->size_bytes;
         dev->va_nodes[dev->va_count].res = res;
+        dev->va_nodes[dev->va_count].seq = seq;
         dev->va_count++;
     }
     LeaveCriticalSection(&dev->lock);
@@ -181,11 +339,14 @@ static void xs_va_unregister(struct xs_device *dev, struct xs_resource *res)
     UINT32 i;
     if (!dev || !res) return;
 
-    EnterCriticalSection(&dev->lock);
+    xs_dev_lock_enter(&dev->lock);
     for (i = 0; i < dev->va_count; ++i)
     {
         if (dev->va_nodes[i].res == res)
         {
+            AcquireSRWLockExclusive(&dev->va_index.lock);
+            xs_vai_remove(&dev->va_index, dev->va_nodes[i].base, dev->va_nodes[i].size, res, dev->va_nodes[i].seq);
+            ReleaseSRWLockExclusive(&dev->va_index.lock);
             dev->va_nodes[i] = dev->va_nodes[--dev->va_count];
             break;
         }
@@ -195,24 +356,9 @@ static void xs_va_unregister(struct xs_device *dev, struct xs_resource *res)
 
 struct xs_resource *xs_va_lookup(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va, UINT64 *offset_out)
 {
-    struct xs_resource *found = NULL;
-    UINT32 i;
     if (!dev || !va) return NULL;
-
-    EnterCriticalSection(&dev->lock);
-    /* Search newest-first so aliased placed resources resolve to the most recently created view */
-    for (i = dev->va_count; i > 0; --i)
-    {
-        const struct xs_va_node *n = &dev->va_nodes[i - 1];
-        if (va >= n->base && va < n->base + n->size)
-        {
-            found = n->res;
-            if (offset_out) *offset_out = va - n->base;
-            break;
-        }
-    }
-    LeaveCriticalSection(&dev->lock);
-    return found;
+    /* Newest registration wins, so aliased placed resources resolve to the most recently created view */
+    return xs_vai_find(&dev->va_index, va, offset_out);
 }
 
 /* Return number of contiguous committed CPU-readable bytes starting at ptr (up to max_bytes). */
@@ -254,42 +400,147 @@ static bool is_memory_readable(const void *ptr, UINT64 size)
     return size && readable_bytes_at(ptr, size) >= size;
 }
 
-static void xs_hash_mem_128(const void *ptr, UINT64 len, UINT64 *out_lo, UINT64 *out_hi)
-{
-    const BYTE *b = (const BYTE *)ptr;
-    UINT64 h0 = 14695981039346656037ull ^ len;
-    UINT64 h1 = 0x9e3779b97f4a7c15ull ^ (len * 0x517cc1b727220a95ull);
-    UINT64 i = 0;
+/* [stage-shared-begin] Content hash of staged title memory. The parts of this file between these marks are also
+ * compiled by the native test of the staging code (runtime/harvest/proto/stage/build.sh cuts them out by the marks
+ * and supplies stand-ins for what they call). */
 
-    while (i + 16 <= len)
+/* 128-bit content hash that can store the bytes it hashes. Four independent AES lanes, 64 bytes per step:
+ * lane = AESENC(lane ^ block, key). A step is a bijection of the lane for a fixed block and injective in the block,
+ * so a difference does not cancel the way it does in a xor-multiply hash, where the same bit flipped twice in one
+ * lane gives the old value again (a matrix with one column negated: sign bits 16 bytes apart). Six more rounds fold
+ * the lanes. The length is part of the start value, so the zero padding of the tail is unambiguous. Not meant to
+ * resist an attacker. */
+struct xs_h128 { UINT64 lo, hi; };
+
+static const UINT64 xs_hk[8][2] =
+{
+    { 0x243f6a8885a308d3ull, 0x13198a2e03707344ull }, { 0xa4093822299f31d0ull, 0x082efa98ec4e6c89ull },
+    { 0x452821e638d01377ull, 0xbe5466cf34e90c6cull }, { 0xc0ac29b7c97c50ddull, 0x3f84d5b5b5470917ull },
+    { 0x9216d5d98979fb1bull, 0xd1310ba698dfb5acull }, { 0x2ffd72dbd01adfb7ull, 0xb8e1afed6a267e96ull },
+    { 0xba7c9045f12c7f99ull, 0x24a19947b3916cf7ull }, { 0x0801f2e2858efc16ull, 0x636920d871574e69ull },
+};
+
+#ifdef __x86_64__
+__attribute__((target("aes,sse4.1")))
+static struct xs_h128 xs_hash128_aes(BYTE *dst, const BYTE *src, UINT64 len)
+{
+    __m128i s0 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)xs_hk[0]), _mm_set_epi64x(0, (long long)len));
+    __m128i s1 = _mm_loadu_si128((const __m128i *)xs_hk[1]);
+    __m128i s2 = _mm_loadu_si128((const __m128i *)xs_hk[2]);
+    __m128i s3 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)xs_hk[3]), _mm_set_epi64x((long long)len, 0));
+    const __m128i k0 = _mm_loadu_si128((const __m128i *)xs_hk[4]), k1 = _mm_loadu_si128((const __m128i *)xs_hk[5]);
+    const __m128i k2 = _mm_loadu_si128((const __m128i *)xs_hk[6]), k3 = _mm_loadu_si128((const __m128i *)xs_hk[7]);
+    struct xs_h128 r;
+    __m128i t0, t1;
+
+    while (len >= 64)
+    {
+        __m128i m0 = _mm_loadu_si128((const __m128i *)(src +  0)), m1 = _mm_loadu_si128((const __m128i *)(src + 16));
+        __m128i m2 = _mm_loadu_si128((const __m128i *)(src + 32)), m3 = _mm_loadu_si128((const __m128i *)(src + 48));
+        /* The source may be written by another thread during the call. What is stored and what is hashed must be
+         * the same bytes, so the values just loaded are pinned to registers: the compiler cannot load them again. */
+        __asm__ __volatile__("" : "+x"(m0), "+x"(m1), "+x"(m2), "+x"(m3));
+        if (dst)
+        {
+            _mm_storeu_si128((__m128i *)(dst +  0), m0); _mm_storeu_si128((__m128i *)(dst + 16), m1);
+            _mm_storeu_si128((__m128i *)(dst + 32), m2); _mm_storeu_si128((__m128i *)(dst + 48), m3);
+            dst += 64;
+        }
+        s0 = _mm_aesenc_si128(_mm_xor_si128(s0, m0), k0);
+        s1 = _mm_aesenc_si128(_mm_xor_si128(s1, m1), k1);
+        s2 = _mm_aesenc_si128(_mm_xor_si128(s2, m2), k2);
+        s3 = _mm_aesenc_si128(_mm_xor_si128(s3, m3), k3);
+        src += 64;
+        len -= 64;
+    }
+    if (len)
+    {
+        BYTE tail[64];
+        __m128i m0, m1, m2, m3;
+        memset(tail, 0, sizeof(tail));
+        memcpy(tail, src, (size_t)len);          /* the only read of the source tail */
+        __asm__ __volatile__("" : : "r"(tail) : "memory"); /* ... and the copy in tail is what gets used below */
+        if (dst) memcpy(dst, tail, (size_t)len);
+        m0 = _mm_loadu_si128((const __m128i *)(tail +  0)); m1 = _mm_loadu_si128((const __m128i *)(tail + 16));
+        m2 = _mm_loadu_si128((const __m128i *)(tail + 32)); m3 = _mm_loadu_si128((const __m128i *)(tail + 48));
+        s0 = _mm_aesenc_si128(_mm_xor_si128(s0, m0), k0);
+        s1 = _mm_aesenc_si128(_mm_xor_si128(s1, m1), k1);
+        s2 = _mm_aesenc_si128(_mm_xor_si128(s2, m2), k2);
+        s3 = _mm_aesenc_si128(_mm_xor_si128(s3, m3), k3);
+    }
+    t0 = _mm_aesenc_si128(s0, s1);
+    t1 = _mm_aesenc_si128(s2, s3);
+    t0 = _mm_aesenc_si128(t0, t1);
+    t0 = _mm_aesenc_si128(t0, k0);
+    t0 = _mm_aesenc_si128(t0, k1);
+    t0 = _mm_aesenc_si128(t0, k2);
+    _mm_storeu_si128((__m128i *)&r, t0);
+    return r;
+}
+#endif
+
+/* CPUs without AES instructions: two 64x64->128 multiply-fold lanes with independent secrets */
+static inline UINT64 xs_mum(UINT64 a, UINT64 b)
+{
+    unsigned __int128 p = (unsigned __int128)a * b;
+    return (UINT64)p ^ (UINT64)(p >> 64);
+}
+
+static struct xs_h128 xs_hash128_generic(BYTE *dst, const BYTE *src, UINT64 len)
+{
+    UINT64 h0 = xs_hk[0][0] ^ len, h1 = xs_hk[0][1] ^ (len * xs_hk[1][0]);
+    struct xs_h128 r;
+
+    while (len >= 16)
     {
         UINT64 w0, w1;
-        memcpy(&w0, b + i, 8);
-        memcpy(&w1, b + i + 8, 8);
-        h0 ^= w0;
-        h0 *= 1099511628211ull;
-        h1 ^= w1;
-        h1 *= 0xbf58476d1ce4e5b9ull;
-        i += 16;
+        memcpy(&w0, src, 8);
+        memcpy(&w1, src + 8, 8);
+        __asm__ __volatile__("" : "+r"(w0), "+r"(w1)); /* loaded once, see xs_hash128_aes */
+        if (dst) { memcpy(dst, &w0, 8); memcpy(dst + 8, &w1, 8); dst += 16; }
+        h0 = xs_mum(w0 ^ h0 ^ xs_hk[2][0], w1 ^ xs_hk[2][1]);
+        h1 = xs_mum(w1 ^ h1 ^ xs_hk[3][0], w0 ^ xs_hk[3][1]);
+        src += 16;
+        len -= 16;
     }
-    while (i + 8 <= len)
+    if (len)
     {
-        UINT64 w0;
-        memcpy(&w0, b + i, 8);
-        h0 ^= w0;
-        h0 *= 1099511628211ull;
-        i += 8;
+        BYTE tail[16];
+        UINT64 w0, w1;
+        memset(tail, 0, sizeof(tail));
+        memcpy(tail, src, (size_t)len);
+        __asm__ __volatile__("" : : "r"(tail) : "memory");
+        if (dst) memcpy(dst, tail, (size_t)len);
+        memcpy(&w0, tail, 8);
+        memcpy(&w1, tail + 8, 8);
+        h0 = xs_mum(w0 ^ h0 ^ xs_hk[2][0], w1 ^ xs_hk[2][1]);
+        h1 = xs_mum(w1 ^ h1 ^ xs_hk[3][0], w0 ^ xs_hk[3][1]);
     }
-    while (i < len)
-    {
-        h1 ^= b[i++];
-        h1 *= 1099511628211ull;
-    }
-    h0 ^= h1 >> 29;
-    h1 ^= h0 >> 31;
-    *out_lo = h0;
-    *out_hi = h1;
+    r.lo = xs_mum(h0 ^ xs_hk[4][0], h1 ^ xs_hk[4][1]) ^ h1;
+    r.hi = xs_mum(h1 ^ xs_hk[5][0], h0 ^ xs_hk[5][1]) ^ h0;
+    return r;
 }
+
+/* Hash len bytes at src. With dst != NULL the bytes that were hashed are also stored to dst: the result then
+ * describes the bytes at dst exactly, even when another thread writes to src during the call. */
+static struct xs_h128 xs_hash128(void *dst, const void *src, UINT64 len)
+{
+#ifdef __x86_64__
+    static int have_aes = -1;
+    int have = __atomic_load_n(&have_aes, __ATOMIC_RELAXED);
+    if (have < 0)
+    {
+        unsigned int a = 1, b, c = 0, d;
+        __asm__("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d)); /* leaf 1: ECX bit 25 = AES, bit 19 = SSE4.1 */
+        (void)b; (void)d;
+        have = ((c >> 25) & (c >> 19) & 1u) ? 1 : 0;
+        __atomic_store_n(&have_aes, have, __ATOMIC_RELAXED);
+    }
+    if (have) return xs_hash128_aes(dst, src, len);
+#endif
+    return xs_hash128_generic(dst, src, len);
+}
+/* [stage-shared-end] */
 
 static bool ensure_transient_ring_locked(struct xs_device *dev)
 {
@@ -377,7 +628,7 @@ void xs_device_mark_transient_submitted(struct xs_device *dev, ID3D12CommandQueu
     ID3D12Fence *fence = NULL;
 
     if (!dev || !host_queue) return;
-    EnterCriticalSection(&dev->lock);
+    xs_dev_lock_enter(&dev->lock);
     dirty = dev->transient_q_dirty;
     if (dirty && dev->transient_fence)
     {
@@ -398,6 +649,102 @@ void xs_device_mark_transient_submitted(struct xs_device *dev, ID3D12CommandQueu
     }
 }
 
+/* [stage-shared-begin] Table of the mirror slots (see "Mirror slots" below) and the ring allocator. */
+
+static inline UINT32 xs_stage_bucket(UINT64 key_va, UINT32 size)
+{
+    return (UINT32)(((key_va ^ ((UINT64)size << 40)) * 0x9e3779b97f4a7c15ull) >> (64u - XS_STAGE_HASH_BITS));
+}
+
+/* dev->lock held. Entries that can be found here are always live: xs_stage_drop_quarter_locked() unlinks them
+ * before their ring quarter is used again. */
+static UINT32 xs_stage_find_locked(struct xs_device *dev, UINT64 key_va, const BYTE *src, UINT32 size)
+{
+    UINT32 e;
+    if (!dev->stage_heads) return 0;
+    for (e = dev->stage_heads[xs_stage_bucket(key_va, size)]; e; e = dev->stage_ents[e].hash_next)
+    {
+        const struct xs_stage_ent *s = &dev->stage_ents[e];
+        if (s->key_va == key_va && s->size == size && s->src == src) return e;
+    }
+    return 0;
+}
+
+/* dev->lock held. Returns 0 when no entry can be had. */
+static UINT32 xs_stage_insert_locked(struct xs_device *dev, UINT64 key_va, const BYTE *src, UINT32 size,
+        UINT64 ring_off, UINT32 quarter, UINT32 q_gen)
+{
+    struct xs_stage_ent *s;
+    UINT32 e, b;
+
+    if (!dev->stage_ents)
+    {
+        UINT32 *heads = VirtualAlloc(NULL, sizeof(UINT32) << XS_STAGE_HASH_BITS, MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE);
+        struct xs_stage_ent *ents = VirtualAlloc(NULL, (SIZE_T)XS_STAGE_MAX_ENTS * sizeof(*ents), MEM_RESERVE,
+                PAGE_READWRITE);
+        if (!heads || !ents)
+        {
+            if (heads) VirtualFree(heads, 0, MEM_RELEASE);
+            if (ents) VirtualFree(ents, 0, MEM_RELEASE);
+            return 0;
+        }
+        dev->stage_heads = heads;
+        dev->stage_ents = ents;
+        dev->stage_ent_count = 1; /* index 0 ends the chains */
+        dev->stage_ent_commit = 0;
+        dev->stage_free = 0;
+    }
+    if ((e = dev->stage_free))
+        dev->stage_free = dev->stage_ents[e].hash_next;
+    else
+    {
+        if (dev->stage_ent_count >= XS_STAGE_MAX_ENTS) return 0;
+        if (dev->stage_ent_count >= dev->stage_ent_commit)
+        {
+            if (!VirtualAlloc(dev->stage_ents + dev->stage_ent_commit, 4096 * sizeof(*dev->stage_ents),
+                    MEM_COMMIT, PAGE_READWRITE))
+                return 0;
+            dev->stage_ent_commit += 4096;
+        }
+        e = dev->stage_ent_count++;
+    }
+    s = &dev->stage_ents[e];
+    memset(s, 0, sizeof(*s));
+    s->key_va = key_va;
+    s->src = src;
+    s->size = size;
+    s->ring_off = ring_off;
+    s->quarter = quarter;
+    s->q_gen = q_gen;
+    b = xs_stage_bucket(key_va, size);
+    s->hash_next = dev->stage_heads[b];
+    dev->stage_heads[b] = e;
+    s->q_next = dev->stage_q_head[quarter];
+    dev->stage_q_head[quarter] = e;
+    return e;
+}
+
+/* dev->lock held: the ring is about to use quarter q again; forget the mirror slots that lived in it. */
+static void xs_stage_drop_quarter_locked(struct xs_device *dev, UINT32 q)
+{
+    UINT32 e, next;
+
+    InterlockedIncrement(&dev->stage_n_recycle);
+    for (e = dev->stage_q_head[q]; e; e = next)
+    {
+        struct xs_stage_ent *s = &dev->stage_ents[e];
+        UINT32 *link = &dev->stage_heads[xs_stage_bucket(s->key_va, s->size)];
+        next = s->q_next;
+        while (*link && *link != e) link = &dev->stage_ents[*link].hash_next;
+        if (*link == e) *link = s->hash_next;
+        memset(s, 0, sizeof(*s)); /* q_gen 0 is never a live generation: notes in command lists see the entry gone */
+        s->hash_next = dev->stage_free;
+        dev->stage_free = e;
+    }
+    dev->stage_q_head[q] = 0;
+}
+
 static void transient_alloc_locked(struct xs_device *dev, UINT64 alloc_sz,
         UINT64 *out_off, UINT32 *out_q, UINT32 *out_q_gen)
 {
@@ -412,7 +759,10 @@ static void transient_alloc_locked(struct xs_device *dev, UINT64 alloc_sz,
         UINT64 q_end;
         if (cur_q >= 4) cur_q = 0;
         q_end = (UINT64)(cur_q + 1) * q_sz;
-        if (dev->transient_head + alloc_sz <= q_end)
+        /* '<', not '<=': the head must stay inside the quarter it was recycled for. An allocation ending exactly on
+         * the boundary would leave the head in the next quarter, and the next allocation would be made there with
+         * neither the wait for the GPU nor the new generation that tells cached slots their bytes are gone. */
+        if (dev->transient_head + alloc_sz < q_end)
         {
             *out_off = dev->transient_head;
             dev->transient_head += alloc_sz;
@@ -435,11 +785,15 @@ static void transient_alloc_locked(struct xs_device *dev, UINT64 alloc_sz,
                 if (ev)
                 {
                     if (SUCCEEDED(ID3D12Fence_SetEventOnCompletion(fence, need, ev)))
+                    {
+                        LONG64 ft0 = xs_ft_now();
                         wr = WaitForSingleObject(ev, 100);
+                        xs_ft_add(XS_FT_TRANSIENT_WAIT, ft0);
+                    }
                     CloseHandle(ev);
                 }
                 ID3D12Fence_Release(fence);
-                EnterCriticalSection(&dev->lock);
+                xs_dev_lock_enter(&dev->lock);
                 if (wr != WAIT_OBJECT_0)
                     WARN("TRANSIENT_WRAP_TIMEOUT q=%u need=%I64u done=%I64u\n",
                             next_q, need, ID3D12Fence_GetCompletedValue(dev->transient_fence));
@@ -447,13 +801,19 @@ static void transient_alloc_locked(struct xs_device *dev, UINT64 alloc_sz,
                 continue;
             }
             dev->transient_head = (next_q == 0) ? 4096 : ((UINT64)next_q * q_sz);
-            if (++dev->transient_q_gen[next_q] == 0) dev->transient_q_gen[next_q] = 1;
+            {
+                /* one atomic store: xs_stage_mirror() reads the generation without the lock */
+                UINT32 gen = dev->transient_q_gen[next_q] + 1u;
+                __atomic_store_n(&dev->transient_q_gen[next_q], gen ? gen : 1u, __ATOMIC_RELAXED);
+            }
+            xs_stage_drop_quarter_locked(dev, next_q);
             dev->transient_q_fence[next_q] = 0;
             if (next_q == 0 && ++dev->transient_wrap_gen == 0) dev->transient_wrap_gen = 1;
             retries = 0;
         }
     }
 }
+/* [stage-shared-end] */
 
 D3D12_GPU_VIRTUAL_ADDRESS xs_stage_cpu_bytes(struct xs_device *dev, const void *src, UINT64 byte_size)
 {
@@ -462,7 +822,7 @@ D3D12_GPU_VIRTUAL_ADDRESS xs_stage_cpu_bytes(struct xs_device *dev, const void *
     D3D12_GPU_VIRTUAL_ADDRESS out_va;
     if (!dev || !src || !byte_size) return 0;
 
-    EnterCriticalSection(&dev->lock);
+    xs_dev_lock_enter(&dev->lock);
     if (!ensure_transient_ring_locked(dev))
     {
         LeaveCriticalSection(&dev->lock);
@@ -529,7 +889,20 @@ void xs_queue_stage_check(struct xs_device *dev, struct xs_cmd_list *const *list
         WARN("STAGE_CHECK snapshots=%I64d changed_before_submit=%I64d (%I64d KiB)\n", n_total, n_diff, b_diff >> 10);
 }
 
+/* [stage-shared-begin] Staging of raw title memory: a snapshot per call (addresses that are baked into a host list),
+ * and the mirror slots (descriptor heap slots). */
+static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_device *dev,
+        D3D12_GPU_VIRTUAL_ADDRESS key_va, const void *src_ptr, UINT64 byte_size);
 static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring(struct xs_device *dev,
+        D3D12_GPU_VIRTUAL_ADDRESS key_va, const void *src_ptr, UINT64 byte_size)
+{
+    LONG64 ft0 = xs_ft_now();
+    D3D12_GPU_VIRTUAL_ADDRESS r = xs_stage_va_to_transient_ring_i(dev, key_va, src_ptr, byte_size);
+    xs_ft_add(XS_FT_STAGE, ft0);
+    return r;
+}
+
+static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_device *dev,
         D3D12_GPU_VIRTUAL_ADDRESS key_va, const void *src_ptr, UINT64 byte_size)
 {
     UINT64 copy_sz, avail, alloc_sz, dst_off = 0;
@@ -538,18 +911,48 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring(struct xs_device 
 
     copy_sz = byte_size ? byte_size : 65536;
     if (copy_sz > 8ull * 1024 * 1024) copy_sz = 8ull * 1024 * 1024;
+    cache_slot = (UINT32)((((key_va >> 6) ^ (key_va >> 16) ^ (copy_sz >> 4)) & ((XS_STAGE_CACHE_SIZE / 4u) - 1u)) * 4u);
+
+    /* XS_STAGE_FAST=1 (experiment, OFF by default): reuse the snapshot of a range that was already hashed since the
+     * last submission, skipping the VirtualQuery and the hash. NOT safe in general: a title may bind a buffer first
+     * and fill it afterwards (the console GPU reads the memory when the list executes), and the snapshot taken at the
+     * bind is then stale at the draw. scen382 ran with it: 98 % of binds were served from it, compute queues ran for
+     * 9 s, the frame showed garbage and the GPU faulted. Kept only to measure what an exact scheme could save. */
+    {
+        static int s_fast = -1;
+        LONG epoch = dev->stage_epoch;
+        UINT32 w;
+        if (s_fast < 0) s_fast = getenv("XS_STAGE_FAST") ? 1 : 0;
+        xs_dev_lock_enter(&dev->lock);
+        if (dev->transient_ptr && s_fast)
+        {
+            for (w = 0; w < 4u; ++w)
+            {
+                struct xs_stage_cache_entry *ce = &dev->stage_cache[cache_slot + w];
+                if (ce->epoch == epoch && ce->xbox_va == key_va && ce->byte_size == copy_sz
+                        && ce->quarter < 4 && ce->wrap_gen == dev->transient_q_gen[ce->quarter])
+                {
+                    D3D12_GPU_VIRTUAL_ADDRESS hit_va = ce->host_va;
+                    dev->transient_q_dirty |= (1u << ce->quarter);
+                    LeaveCriticalSection(&dev->lock);
+                    InterlockedIncrement(&dev->stage_hits_fast);
+                    return hit_va;
+                }
+            }
+        }
+        LeaveCriticalSection(&dev->lock);
+    }
+
     avail = readable_bytes_at(src_ptr, copy_sz);
 
     if (avail)
     {
-        xs_hash_mem_128(src_ptr, avail, &h_lo, &h_hi);
-        h_lo ^= avail * 0x517cc1b727220a95ull;
-        h_hi ^= copy_sz * 0x9e3779b97f4a7c15ull;
+        struct xs_h128 h = xs_hash128(NULL, src_ptr, avail);
+        h_lo = h.lo ^ (avail * 0x517cc1b727220a95ull);
+        h_hi = h.hi ^ (copy_sz * 0x9e3779b97f4a7c15ull);
     }
 
-    cache_slot = (UINT32)((((key_va >> 6) ^ (key_va >> 16) ^ (copy_sz >> 4)) & ((XS_STAGE_CACHE_SIZE / 4u) - 1u)) * 4u);
-
-    EnterCriticalSection(&dev->lock);
+    xs_dev_lock_enter(&dev->lock);
     if (!ensure_transient_ring_locked(dev))
     {
         LeaveCriticalSection(&dev->lock);
@@ -572,7 +975,9 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring(struct xs_device 
             {
                 D3D12_GPU_VIRTUAL_ADDRESS hit_va = ce->host_va;
                 dev->transient_q_dirty |= (1u << ce->quarter);
+                ce->epoch = dev->stage_epoch;
                 LeaveCriticalSection(&dev->lock);
+                InterlockedIncrement(&dev->stage_hits_hash);
                 xs_stage_note(hit_va - dev->transient_gpu_va, src_ptr, avail);
                 return hit_va;
             }
@@ -618,12 +1023,448 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring(struct xs_device 
             ce->host_va = out_va;
             ce->wrap_gen = q_gen;
             ce->quarter = q;
+            ce->epoch = dev->stage_epoch;
         }
         LeaveCriticalSection(&dev->lock);
+        InterlockedIncrement(&dev->stage_misses);
+        __atomic_fetch_add(&dev->stage_miss_bytes, (LONG64)alloc_sz, __ATOMIC_SEQ_CST);
         xs_stage_note(dst_off, src_ptr, avail);
         return out_va;
     }
 }
+
+/* ---- Mirror slots ------------------------------------------------------------------------------------------------
+ * A descriptor heap slot that points at title memory is staged again at every table bind that covers it, and nearly
+ * all of those binds find the bytes unchanged. Instead of a snapshot chosen by content at every bind, such a range
+ * gets one slot chosen by (address, size): its host address is stable, every list that binds the range gets the
+ * same one and notes it (struct xs_stage_ref), and a repeated bind inside one list is answered from that note
+ * without a lock and without a look at the memory. When lists are given to a queue, xs_stage_sync_lists() brings
+ * every slot they noted up to date in place, once per call however many lists and binds use it: compare by hash,
+ * copy when different. That is also what the console does: a bind stores the address, the GPU reads the memory when
+ * the list runs.
+ * Table entries are removed when their ring quarter is recycled, so a lookup never returns a slot that was used
+ * again. A note in a list outlives that, so it is checked against the quarter generation each time it is used.
+ * Title memory is read under a page fault guard (the title unmaps pages while their addresses are still bound), and
+ * the compare is done without the device lock.
+ * XS_STAGE_LEGACY=1 turns all of this off: descriptor heap slots get a snapshot per bind as before. */
+
+__thread struct xs_cmd_list *xs_stage_cl; /* list whose descriptor table bind runs on this thread, else NULL */
+
+static bool xs_stage_legacy(void)
+{
+    static int legacy = -1;
+    if (legacy < 0)
+    {
+        const char *e = getenv("XS_STAGE_LEGACY");
+        legacy = (e && e[0] && strcmp(e, "0")) ? 1 : 0;
+    }
+    return legacy != 0;
+}
+
+/* The notes of one command list, found by (address, source, size) through an open addressing table. Only the
+ * thread that records the list touches them until the list is given to a queue. */
+static inline UINT32 xs_sref_slot(UINT64 key_va, UINT32 size)
+{
+    return (UINT32)(((key_va ^ ((UINT64)size << 40)) * 0x9e3779b97f4a7c15ull) >> 32);
+}
+
+static struct xs_stage_ref *xs_cl_sref_find(const struct xs_cmd_list *cl, UINT64 key_va, const BYTE *src, UINT32 size)
+{
+    UINT32 mask, i, v;
+    if (!cl->sref_count) return NULL;
+    mask = cl->sref_idx_cap - 1u;
+    for (i = xs_sref_slot(key_va, size) & mask; (v = cl->sref_idx[i]); i = (i + 1u) & mask)
+    {
+        struct xs_stage_ref *r = &cl->sref[v - 1u];
+        if (r->key_va == key_va && r->size == size && r->src == src) return r;
+    }
+    return NULL;
+}
+
+/* Add a note for a range the list has none for yet. (A note that went dead is overwritten where it is, never added
+ * again: of two notes for one range the search would keep returning the older one.) */
+static bool xs_cl_sref_add(struct xs_cmd_list *cl, const struct xs_stage_ref *ref)
+{
+    UINT32 mask, i;
+
+    if (cl->sref_count == cl->sref_cap)
+    {
+        UINT32 nc = cl->sref_cap ? cl->sref_cap * 2u : 256u;
+        struct xs_stage_ref *n = cl->sref ? HeapReAlloc(GetProcessHeap(), 0, cl->sref, (SIZE_T)nc * sizeof(*n))
+                : HeapAlloc(GetProcessHeap(), 0, (SIZE_T)nc * sizeof(*n));
+        if (!n) return false;
+        cl->sref = n;
+        cl->sref_cap = nc;
+    }
+    if ((cl->sref_count + 1u) * 2u > cl->sref_idx_cap)
+    {
+        UINT32 nc = cl->sref_idx_cap ? cl->sref_idx_cap * 2u : 512u, k;
+        UINT32 *n = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)nc * sizeof(*n));
+        if (!n) return false;
+        for (k = 0; k < cl->sref_count; ++k)
+        {
+            for (i = xs_sref_slot(cl->sref[k].key_va, cl->sref[k].size) & (nc - 1u); n[i]; i = (i + 1u) & (nc - 1u)) ;
+            n[i] = k + 1u;
+        }
+        if (cl->sref_idx) HeapFree(GetProcessHeap(), 0, cl->sref_idx);
+        cl->sref_idx = n;
+        cl->sref_idx_cap = nc;
+    }
+    cl->sref[cl->sref_count] = *ref;
+    mask = cl->sref_idx_cap - 1u;
+    for (i = xs_sref_slot(ref->key_va, ref->size) & mask; cl->sref_idx[i]; i = (i + 1u) & mask) ;
+    cl->sref_idx[i] = ++cl->sref_count;
+    return true;
+}
+
+/* The list starts a new recording: it binds nothing yet. */
+void xs_cl_sref_reset(struct xs_cmd_list *cl)
+{
+    if (cl->sref_count && cl->sref_idx) memset(cl->sref_idx, 0, (SIZE_T)cl->sref_idx_cap * sizeof(*cl->sref_idx));
+    if (cl->sref_hits && cl->dev) InterlockedExchangeAdd(&cl->dev->stage_n_memo, (LONG)cl->sref_hits);
+    cl->sref_count = 0;
+    cl->sref_hits = 0;
+}
+
+/* A bundle is run inside cl: what the bundle bound is read when cl runs. */
+void xs_cl_sref_merge(struct xs_cmd_list *cl, const struct xs_cmd_list *bundle)
+{
+    UINT32 j;
+    for (j = 0; j < bundle->sref_count; ++j)
+        if (!xs_cl_sref_find(cl, bundle->sref[j].key_va, bundle->sref[j].src, bundle->sref[j].size))
+            xs_cl_sref_add(cl, &bundle->sref[j]);
+}
+
+static inline UINT32 xs_stage_size(UINT64 byte_size)
+{
+    if (!byte_size) return 65536u;
+    return byte_size > 8ull * 1024 * 1024 ? 8u * 1024 * 1024 : (UINT32)byte_size;
+}
+
+/* Hash (with dst: and copy) title memory that can go away during the read. False: it did, and *out is not set. */
+static bool xs_hash128_guarded(void *dst, const void *src, UINT64 len, struct xs_h128 *out)
+{
+    volatile bool ok = true;
+    __TRY
+    {
+        *out = xs_hash128(dst, src, len);
+    }
+    __EXCEPT_PAGE_FAULT
+    {
+        ok = false;
+    }
+    __ENDTRY
+    return ok;
+}
+
+/* dev->lock held. Copy the avail readable bytes at s->src into the slot of s and remember their hash.
+ * Kept here: while s->hashed, (h_lo, h_hi) is the hash of the first s->avail bytes of the slot and the rest of the
+ * slot is zero. fresh: the slot was just allocated and holds ring garbage; it leaves here fully written. */
+static void xs_stage_store_locked(struct xs_device *dev, struct xs_stage_ent *s, UINT64 avail, bool fresh)
+{
+    BYTE *dst = dev->transient_ptr + s->ring_off;
+    struct xs_h128 h;
+
+    if (avail > s->size) avail = s->size;
+    if (avail && xs_hash128_guarded(dst, s->src, avail, &h)) /* stores exactly the bytes it hashes */
+    {
+        if (avail < s->size && !(s->hashed && s->avail == (UINT32)avail))
+            memset(dst + avail, 0, (SIZE_T)(s->size - avail));
+        s->h_lo = h.lo;
+        s->h_hi = h.hi;
+        s->avail = (UINT32)avail;
+        s->hashed = 1;
+        if (!fresh) InterlockedIncrement(&dev->stage_n_copy);
+        __atomic_fetch_add(&dev->stage_copy_bytes, (LONG64)avail, __ATOMIC_SEQ_CST);
+        return;
+    }
+    if (avail)
+    {
+        /* the memory went away while it was copied: the slot is part new, part old, and no hash describes it */
+        s->hashed = 0;
+        InterlockedIncrement(&dev->stage_n_fault);
+    }
+    /* nothing readable: a slot that was filled before keeps what the GPU last saw, a fresh one reads as zero */
+    if (fresh)
+    {
+        memset(dst, 0, s->size);
+        s->avail = 0;
+    }
+}
+
+/* What the compare outside the device lock needs to know about an entry. */
+struct xs_stage_view
+{
+    UINT64      key_va;
+    const BYTE *src;
+    UINT64      ring_off, h_lo, h_hi, sync_epoch;
+    UINT32      size, avail, q_gen, ent, hashed;
+};
+
+static inline void xs_stage_view_locked(const struct xs_stage_ent *s, UINT32 e, struct xs_stage_view *v)
+{
+    v->key_va = s->key_va;
+    v->src = s->src;
+    v->ring_off = s->ring_off;
+    v->h_lo = s->h_lo;
+    v->h_hi = s->h_hi;
+    v->sync_epoch = s->sync_epoch;
+    v->size = s->size;
+    v->avail = s->avail;
+    v->q_gen = s->q_gen;
+    v->ent = e;
+    v->hashed = s->hashed;
+}
+
+/* dev->lock NOT held. Make the slot of the entry seen as v equal to title memory.
+ * The memory is probed and compared by hash without the device lock: that is the usual outcome, and it must neither
+ * hold up the recording threads nor be able to fault with the lock held. Only when the bytes differ is the lock
+ * taken again and, if the entry still owns its slot, the slot rewritten in place. Bytes the title did not change are
+ * stored with the value they had, so a list that still reads the slot sees those as before.
+ * safe_epoch: xs_device_gpu_safe_epoch() read by the caller, or NULL to read it when it is needed. */
+static void xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *v, const UINT64 *safe_epoch)
+{
+    UINT64 avail = readable_bytes_at(v->src, v->size);
+    struct xs_stage_ent *s;
+    struct xs_h128 h;
+    bool have_h = false, pending;
+
+    if (!avail) return; /* unmapped: the slot keeps what the GPU last saw */
+    if (v->hashed && avail == v->avail)
+    {
+        have_h = xs_hash128_guarded(NULL, v->src, avail, &h);
+        if (have_h && h.lo == v->h_lo && h.hi == v->h_hi)
+        {
+            InterlockedIncrement(&dev->stage_n_same);
+            return;
+        }
+    }
+    /* A list this slot was brought up to date for may not have run yet (its submit epoch is not below sync_epoch):
+     * it will read the new bytes. Counted, to tell whether addresses baked into host lists could share slots too. */
+    pending = v->sync_epoch && v->sync_epoch > (safe_epoch ? *safe_epoch : xs_device_gpu_safe_epoch(dev));
+    xs_dev_lock_enter(&dev->lock);
+    s = &dev->stage_ents[v->ent];
+    if (s->key_va == v->key_va && s->src == v->src && s->size == v->size && s->ring_off == v->ring_off
+            && s->q_gen == v->q_gen)
+    {
+        if (have_h && s->hashed && s->avail == (UINT32)avail && s->h_lo == h.lo && s->h_hi == h.hi)
+        {
+            /* another thread (a submission on another queue) stored these very bytes in the meantime */
+            InterlockedIncrement(&dev->stage_n_same);
+        }
+        else
+        {
+            if (pending) InterlockedIncrement(&dev->stage_n_pending);
+            xs_stage_store_locked(dev, s, avail, false);
+        }
+    }
+    LeaveCriticalSection(&dev->lock);
+}
+
+/* The part of xs_stage_mirror() that needs the device lock: find or make the slot of the range, note it in the list.
+ * dead: the list's note for this range whose slot was recycled, or NULL. */
+static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, struct xs_cmd_list *cl,
+        struct xs_stage_ref *dead, D3D12_GPU_VIRTUAL_ADDRESS key_va, const BYTE *src, UINT32 size)
+{
+    D3D12_GPU_VIRTUAL_ADDRESS out_va;
+    struct xs_stage_view v;
+    struct xs_stage_ent *s;
+    UINT64 avail = 0, dst_off = 0;
+    UINT32 e, q = 0, q_gen = 0;
+    bool created = false, noted = false;
+
+    xs_dev_lock_enter(&dev->lock);
+    if (!ensure_transient_ring_locked(dev))
+    {
+        LeaveCriticalSection(&dev->lock);
+        return dev->m_NullConstantBufferAddress ? dev->m_NullConstantBufferAddress : 0;
+    }
+    if ((UINT64)size + 4096u + 256u > (dev->transient_size >> 2))
+    {
+        /* a ring too small for a slot of this size: snapshot, clamped there */
+        LeaveCriticalSection(&dev->lock);
+        return xs_stage_va_to_transient_ring_i(dev, key_va, src, size);
+    }
+    if (!(e = xs_stage_find_locked(dev, key_va, src, size)))
+    {
+        /* First use of the range: it needs a slot. Probe the memory without the device lock. */
+        LeaveCriticalSection(&dev->lock);
+        avail = readable_bytes_at(src, size);
+        xs_dev_lock_enter(&dev->lock);
+        if (!avail)
+        {
+            out_va = dev->transient_gpu_va; /* zeroed scratch page, as for a snapshot */
+            LeaveCriticalSection(&dev->lock);
+            return out_va;
+        }
+        if (!(e = xs_stage_find_locked(dev, key_va, src, size)))
+        {
+            /* the allocation can drop the lock while it waits for the GPU, hence the second look */
+            transient_alloc_locked(dev, ((UINT64)size + 255ull) & ~255ull, &dst_off, &q, &q_gen);
+            if (!(e = xs_stage_find_locked(dev, key_va, src, size)))
+            {
+                if (!(e = xs_stage_insert_locked(dev, key_va, src, size, dst_off, q, q_gen)))
+                {
+                    /* no entry to be had: a copy of this moment that nobody shares or follows up */
+                    static LONG s_full;
+                    BYTE *dst = dev->transient_ptr + dst_off;
+                    struct xs_h128 h;
+                    LONG n = InterlockedIncrement(&s_full);
+                    if (n <= 8 || !(n & (n - 1)))
+                        WARN("STAGE_MIRROR_FULL #%ld va=%#I64x size=%u entries=%u\n", (long)n, key_va, size,
+                                dev->stage_ent_count);
+                    if (!xs_hash128_guarded(dst, src, avail, &h)) avail = 0;
+                    if (avail < size) memset(dst + avail, 0, (SIZE_T)(size - avail));
+                    out_va = dev->transient_gpu_va + dst_off;
+                    LeaveCriticalSection(&dev->lock);
+                    return out_va;
+                }
+                created = true;
+            }
+        }
+    }
+    s = &dev->stage_ents[e];
+    out_va = dev->transient_gpu_va + s->ring_off;
+    dev->transient_q_dirty |= 1u << s->quarter;
+    if (cl)
+    {
+        struct xs_stage_ref ref;
+        ref.key_va = key_va;
+        ref.src = src;
+        ref.ring_off = s->ring_off;
+        ref.size = size;
+        ref.ent = e;
+        ref.q_gen = s->q_gen;
+        ref.quarter = s->quarter;
+        if (dead)
+        {
+            *dead = ref;
+            noted = true;
+        }
+        else noted = xs_cl_sref_add(cl, &ref);
+    }
+    if (created)
+    {
+        /* filled before the lock is released: a slot never shows ring garbage to anyone */
+        xs_stage_store_locked(dev, s, avail, true);
+        InterlockedIncrement(&dev->stage_n_new);
+        LeaveCriticalSection(&dev->lock);
+        return out_va;
+    }
+    InterlockedIncrement(&dev->stage_n_shared);
+    if (noted)
+    {
+        /* the list brings the slot up to date when it is given to a queue (xs_stage_sync_lists) */
+        LeaveCriticalSection(&dev->lock);
+        return out_va;
+    }
+    /* No list follows this up (descriptor creation and copy, heap sync before a submission, a note that could not
+     * be stored): the bytes of this moment, like the snapshot this replaces. */
+    xs_stage_view_locked(s, e, &v);
+    LeaveCriticalSection(&dev->lock);
+    xs_stage_refresh(dev, &v, NULL);
+    return out_va;
+}
+
+/* Host address of the mirror slot of byte_size bytes of title memory at src_ptr, used through Xbox address key_va.
+ * Inside a descriptor table bind (xs_stage_cl set) the slot is only noted in the list; otherwise it is brought up
+ * to date before returning. */
+static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror(struct xs_device *dev,
+        D3D12_GPU_VIRTUAL_ADDRESS key_va, const void *src_ptr, UINT64 byte_size)
+{
+    struct xs_stage_ref *ref = NULL;
+    struct xs_cmd_list *cl;
+    D3D12_GPU_VIRTUAL_ADDRESS r;
+    UINT32 size;
+    LONG64 ft0;
+
+    if (xs_stage_legacy()) return xs_stage_va_to_transient_ring(dev, key_va, src_ptr, byte_size);
+    size = xs_stage_size(byte_size);
+    if ((cl = xs_stage_cl))
+    {
+        /* The list already noted the slot of this range: no lock, no look at the memory, no timer. The note is only
+         * good while the slot's ring quarter was not recycled; the generation changes under dev->lock only, and a
+         * late read here at worst takes the slow path, which replaces the dead note. */
+        ref = xs_cl_sref_find(cl, key_va, src_ptr, size);
+        if (ref && ref->q_gen == __atomic_load_n(&dev->transient_q_gen[ref->quarter], __ATOMIC_RELAXED))
+        {
+            cl->sref_hits++;
+            return dev->transient_gpu_va + ref->ring_off;
+        }
+    }
+    ft0 = xs_ft_now();
+    r = xs_stage_mirror_slow(dev, cl, ref, key_va, src_ptr, size);
+    xs_ft_add(XS_FT_STAGE, ft0);
+    return r;
+}
+
+/* Bring every mirror slot noted by these lists up to date with title memory. Called at the start of
+ * ExecuteCommandLists, when the title hands the lists over: from then on the console GPU could read the memory, so
+ * the title must have finished writing whatever these lists read. */
+void xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists, UINT count)
+{
+    UINT64 safe_epoch, pass_epoch;
+    LONG serial, hits = 0;
+    UINT32 j, n = 0;
+    LONG64 ft0;
+    UINT i;
+
+    if (!dev || !lists) return;
+    for (i = 0; i < count; ++i)
+    {
+        if (!lists[i]) continue;
+        n += lists[i]->sref_count;
+        hits += (LONG)lists[i]->sref_hits;
+        lists[i]->sref_hits = 0;
+    }
+    if (hits) InterlockedExchangeAdd(&dev->stage_n_memo, hits);
+    if (!n) return;
+
+    ft0 = xs_ft_now();
+    safe_epoch = xs_device_gpu_safe_epoch(dev);
+    /* the lists get a submit epoch above the current one when they reach the host queue */
+    pass_epoch = (UINT64)__atomic_load_n(&dev->submit_epoch, __ATOMIC_RELAXED) + 1u;
+    serial = InterlockedIncrement(&dev->stage_sync_serial);
+    if (!serial) serial = InterlockedIncrement(&dev->stage_sync_serial); /* 0 means never looked at */
+    for (i = 0; i < count; ++i)
+    {
+        const struct xs_cmd_list *cl = lists[i];
+        if (!cl) continue;
+        for (j = 0; j < cl->sref_count; ++j)
+        {
+            const struct xs_stage_ref *r = &cl->sref[j];
+            struct xs_stage_view v;
+            struct xs_stage_ent *s;
+            UINT32 e = r->ent;
+            bool look = false;
+
+            xs_dev_lock_enter(&dev->lock);
+            s = &dev->stage_ents[e];
+            if (s->key_va != r->key_va || s->src != r->src || s->size != r->size || s->ring_off != r->ring_off
+                    || s->q_gen != r->q_gen)
+            {
+                /* The slot was recycled after the list's last bind of the range (the ring wrapped under a list
+                 * that was not yet given to a queue). The descriptors may point at the range's current slot
+                 * through a later bind by another list: keep that one current. */
+                InterlockedIncrement(&dev->stage_n_stale);
+                e = xs_stage_find_locked(dev, r->key_va, r->src, r->size);
+                s = e ? &dev->stage_ents[e] : NULL;
+            }
+            if (s && s->sync_serial != serial) /* once per call, however many lists and notes share the slot */
+            {
+                s->sync_serial = serial;
+                dev->transient_q_dirty |= 1u << s->quarter;
+                xs_stage_view_locked(s, e, &v);
+                s->sync_epoch = pass_epoch;
+                look = true;
+            }
+            LeaveCriticalSection(&dev->lock);
+            if (look) xs_stage_refresh(dev, &v, &safe_epoch);
+        }
+    }
+    xs_ft_add(XS_FT_STAGE_SYNC, ft0);
+}
+/* [stage-shared-end] */
 
 
 /* Raw title memory used by GPU address without a resource object (root SRV/UAV straight at an XMem VA, as Scarlett
@@ -649,7 +1490,7 @@ void xs_raw_va_mirror(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va)
     if (base < (UINT64)(uintptr_t)mbi.BaseAddress) base = (UINT64)(uintptr_t)mbi.BaseAddress;
     end = (UINT64)(uintptr_t)mbi.BaseAddress + mbi.RegionSize;
     if (end > base + (16ull << 20)) end = base + (16ull << 20);
-    EnterCriticalSection(&dev->lock);
+    xs_dev_lock_enter(&dev->lock);
     for (i = 0; i < dev->va_count; ++i)
     {
         const struct xs_va_node *n = &dev->va_nodes[i];
@@ -678,7 +1519,31 @@ void xs_raw_va_mirror(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va)
     }
 }
 
+/* Title memory that no host buffer stands for: a snapshot of this moment, or (mirror: the buffers behind descriptor
+ * heap slots) the shared slot of the range, see "Mirror slots". */
+static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_title_bytes(struct xs_device *dev, bool mirror,
+        D3D12_GPU_VIRTUAL_ADDRESS key_va, const void *src_ptr, UINT64 byte_size)
+{
+    return mirror ? xs_stage_mirror(dev, key_va, src_ptr, byte_size)
+            : xs_stage_va_to_transient_ring(dev, key_va, src_ptr, byte_size);
+}
+
+static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized_i(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
+        UINT64 byte_size, bool mirror);
+
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size)
+{
+    return xs_va_to_host_sized_i(dev, xbox_va, byte_size, false);
+}
+
+D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized_mirror(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
+        UINT64 byte_size)
+{
+    return xs_va_to_host_sized_i(dev, xbox_va, byte_size, true);
+}
+
+static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized_i(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
+        UINT64 byte_size, bool mirror)
 {
     UINT64 off = 0, avail;
     struct xs_resource *res;
@@ -688,6 +1553,19 @@ D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized(struct xs_device *dev, D3D12_GPU_V
         return xbox_va;
 
     res = xs_va_lookup(dev, xbox_va, &off);
+    /* The host buffer stands for the first desc.Width bytes of the resource's address range only. An address past
+     * it has no host bytes: host_va + off would point outside the buffer (an index buffer bound that way made the
+     * driver compute a negative size: Xid 69, SET_INDEX_BUFFER_SIZE_A = 0xffffffff). The console reads the memory
+     * at the address, so do that. */
+    if (res && res->host_va && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && off >= res->desc.Width)
+    {
+        static LONG s_logs;
+        LONG n = InterlockedIncrement(&s_logs);
+        if (n <= 8 || !(n & (n - 1)))
+            WARN("VA_PAST_BUFFER #%ld va=%#I64x res=%p base=%#I64x width=%I64u range=%I64u off=%I64u size=%I64u placed=%u\n",
+                    (long)n, xbox_va, res, res->xbox_va, res->desc.Width, res->size_bytes, off, byte_size, (UINT)res->is_placed_x);
+        res = NULL;
+    }
     if (res && res->host_va)
     {
         /* Placed DEFAULT/UAV buffers with uav_buf_shadow are synced directly into res->host_res
@@ -695,7 +1573,7 @@ D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized(struct xs_device *dev, D3D12_GPU_V
         if (res->is_placed_x && res->cpu_ptr && !res->mapped_upload_ptr && !res->uav_buf_shadow
                 && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
         {
-            return xs_stage_va_to_transient_ring(dev, xbox_va, (const BYTE *)res->cpu_ptr + off, byte_size);
+            return xs_stage_title_bytes(dev, mirror, xbox_va, (const BYTE *)res->cpu_ptr + off, byte_size);
         }
         if (res->is_placed_x && res->mapped_upload_ptr && res->cpu_ptr
                 && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && off < res->desc.Width)
@@ -711,13 +1589,28 @@ D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized(struct xs_device *dev, D3D12_GPU_V
         return res->host_va + off;
     }
 
-    return xs_stage_va_to_transient_ring(dev, xbox_va, (const void *)(ULONG_PTR)xbox_va, byte_size);
+    return xs_stage_title_bytes(dev, mirror, xbox_va, (const void *)(ULONG_PTR)xbox_va, byte_size);
 }
 
 /* Constant buffer VA translation: Xbox Scarlett only requires 16-byte CBV alignment, whereas
  * PC D3D12/Vulkan requires 256-byte alignment (NVIDIA truncates low offset bits!). Always stage
  * non-256-byte-aligned CBVs into the 256-byte-aligned transient ring buffer! */
+static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_i(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
+        UINT64 byte_size, bool mirror);
+
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size)
+{
+    return xs_va_to_host_cbv_i(dev, xbox_va, byte_size, false);
+}
+
+D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_mirror(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
+        UINT64 byte_size)
+{
+    return xs_va_to_host_cbv_i(dev, xbox_va, byte_size, true);
+}
+
+static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_i(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
+        UINT64 byte_size, bool mirror)
 {
     UINT64 off = 0, avail;
     struct xs_resource *res;
@@ -727,6 +1620,9 @@ D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv(struct xs_device *dev, D3D12_GPU_VIR
         return xbox_va;
 
     res = xs_va_lookup(dev, xbox_va, &off);
+    /* past the host buffer: no host bytes there, read title memory at the address (see xs_va_to_host_sized) */
+    if (res && res->host_va && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && off >= res->desc.Width)
+        res = NULL;
     if (res && res->host_va)
     {
         D3D12_GPU_VIRTUAL_ADDRESS host_addr = res->host_va + off;
@@ -760,7 +1656,7 @@ D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv(struct xs_device *dev, D3D12_GPU_VIR
             UINT64 sz = byte_size ? byte_size : 65536;
             if (rem && sz > rem) sz = rem;
             if (sz > 65536) sz = 65536;
-            return xs_stage_va_to_transient_ring(dev, xbox_va, (const BYTE *)res->cpu_ptr + off, sz);
+            return xs_stage_title_bytes(dev, mirror, xbox_va, (const BYTE *)res->cpu_ptr + off, sz);
         }
         if (res->mapped_upload_ptr && off < res->desc.Width)
         {
@@ -768,7 +1664,7 @@ D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv(struct xs_device *dev, D3D12_GPU_VIR
             UINT64 sz = byte_size ? byte_size : 65536;
             if (sz > rem) sz = rem;
             if (sz > 65536) sz = 65536;
-            return xs_stage_va_to_transient_ring(dev, xbox_va, (const BYTE *)res->mapped_upload_ptr + off, sz);
+            return xs_stage_title_bytes(dev, mirror, xbox_va, (const BYTE *)res->mapped_upload_ptr + off, sz);
         }
     }
 
@@ -779,7 +1675,7 @@ D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv(struct xs_device *dev, D3D12_GPU_VIR
             TRACE("Unaligned raw Scarlett CBV #%ld va=%#I64x sz=%I64u -> staging 256B-aligned\n",
                     (long)s_unaligned_raw_cbv, xbox_va, byte_size);
     }
-    return xs_stage_va_to_transient_ring(dev, xbox_va, (const void *)(ULONG_PTR)xbox_va, byte_size ? byte_size : 65536);
+    return xs_stage_title_bytes(dev, mirror, xbox_va, (const void *)(ULONG_PTR)xbox_va, byte_size ? byte_size : 65536);
 }
 
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va)
@@ -793,7 +1689,8 @@ D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_uav(struct xs_device *dev, D3D12_GPU_VIR
     struct xs_resource *res;
     if (!xbox_va || !dev) return 0;
     res = xs_va_lookup(dev, xbox_va, &off);
-    if (res && res->host_va)
+    if (res && res->host_va
+            && (res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || off < res->desc.Width))
         return res->host_va + off;
     return xs_va_to_host_sized(dev, xbox_va, 65536);
 }
@@ -1149,7 +2046,7 @@ void xs_device_mark_va_range_dirty(struct xs_device *dev, UINT64 dst_va, UINT64 
     dst_end = dst_va + len_bytes;
     now_ms = GetTickCount64();
 
-    EnterCriticalSection(&dev->lock);
+    xs_dev_lock_enter(&dev->lock);
     for (i = 0; i < dev->va_count; ++i)
     {
         struct xs_resource *res = dev->va_nodes[i].res;
@@ -1298,8 +2195,8 @@ static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG 
         }
     }
 
-    if (!res->is_raw_placed)
-        InterlockedIncrement(&res->hdr.m_RefCount);
+    /* host copies of raw views too: the sweep (xs_device_sweep_host_copies) drops none that an upload holds */
+    InterlockedIncrement(&res->hdr.m_RefCount);
     out_texs[*n_dirty].res = res;
     out_texs[*n_dirty].csum = combined_csum;
     out_texs[*n_dirty].readable_mask = readable_mask;
@@ -1311,7 +2208,8 @@ static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG 
 /* Single-pass adaptive flush for CPU-backed CreatePlacedResourceX / CreatePlacedRawSRV/UAVX resources:
  * - Syncs modified CPU-mapped placed buffers immediately.
  * - Collects dirty placed textures (up to cap) with pre-computed checksums & subresource residency masks
- *   into out_texs (taking a temporary ref on non-raw resources so caller can upload safely outside dev->lock).
+ *   into out_texs (taking a temporary ref on each so caller can upload safely outside dev->lock; the caller
+ *   gives them back with xs_device_release_dirty_tex_refs once the submission carrying the upload has its epoch).
  * - Hot resources (dirty, never uploaded, linear video planes, or modified within 3s) are checked immediately;
  *   cold static resources are swept round-robin (128 slots/submit) so 40k+ loaded 3D assets stay O(1) fast! */
 UINT32 xs_device_collect_dirty_placed_resources(struct xs_device *dev, struct xs_dirty_tex_item *out_texs, UINT32 cap)
@@ -1323,7 +2221,7 @@ UINT32 xs_device_collect_dirty_placed_resources(struct xs_device *dev, struct xs
     if (!dev) return 0;
     now_ms = GetTickCount64();
 
-    EnterCriticalSection(&dev->lock);
+    xs_dev_lock_enter(&dev->lock);
     va_n = dev->va_count;
     cold_start = va_n ? (dev->placed_cold_cursor % va_n) : 0;
 
@@ -1425,15 +2323,30 @@ static void xs_try_enable_uav_write_watch(struct xs_resource *r)
     }
     if (!pNtDirectGraphicsCall) return;
     if (VirtualQuery(r->cpu_ptr, &mbi, sizeof(mbi)) != sizeof(mbi) || !mbi.AllocationBase)
+    {
+        static LONG s_logs;
+        if (InterlockedIncrement(&s_logs) <= 20)
+            WARN("UAV_WATCH_FAIL no allocation at %p (w=%I64u state=%#x)\n", r->cpu_ptr, r->desc.Width, (unsigned)mbi.State);
         return;
+    }
 
     args[0] = (UINT64)(ULONG_PTR)r->cpu_ptr;
     args[1] = r->desc.Width;
-    if (pNtDirectGraphicsCall(0x001500C4u, args, sizeof(args), NULL, 0) == 0)
     {
-        r->uav_watch_alloc_base = mbi.AllocationBase;
-        r->uav_watch_active = true;
-        r->uav_watch_initial = true;
+        LONG st = pNtDirectGraphicsCall(0x001500C4u, args, sizeof(args), NULL, 0);
+        if (st == 0)
+        {
+            r->uav_watch_alloc_base = mbi.AllocationBase;
+            r->uav_watch_active = true;
+            r->uav_watch_initial = true;
+        }
+        else
+        {
+            static LONG s_logs;
+            if (InterlockedIncrement(&s_logs) <= 20)
+                WARN("UAV_WATCH_FAIL status %#x at %p (w=%I64u alloc_base=%p type=%#x)\n", (unsigned)st, r->cpu_ptr,
+                        r->desc.Width, mbi.AllocationBase, (unsigned)mbi.Type);
+        }
     }
 }
 
@@ -1669,7 +2582,7 @@ static bool append_watched_slices(struct xs_watched_item **arr, UINT32 *count, U
 static void xs_enqueue_zero_buf(struct xs_device *dev, ID3D12Resource *host_res, UINT64 size)
 {
     if (!dev || !host_res || !size) return;
-    EnterCriticalSection(&dev->lock);
+    xs_dev_lock_enter(&dev->lock);
     if (dev->pending_zero_count >= dev->pending_zero_cap)
     {
         UINT32 nc = dev->pending_zero_cap ? dev->pending_zero_cap * 2u : 64u;
@@ -1701,7 +2614,7 @@ static bool xs_drain_pending_zero_bufs(struct xs_device *dev, ID3D12GraphicsComm
     UINT32 count = 0, i;
 
     if (!dev || !host_cl) return false;
-    EnterCriticalSection(&dev->lock);
+    xs_dev_lock_enter(&dev->lock);
     if (dev->pending_zero_count)
     {
         count = dev->pending_zero_count;
@@ -1796,6 +2709,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
     UINT32 nheaps = 0, nbufs = 0, nwatched = 0, i;
     bool gpu_work = false;
     bool sync_bufs = (host_cl != NULL && dev && dev->placed_uav_buf_count > 0);
+    LONG64 ft_sec;
 
     if (!dev)
         return false;
@@ -1805,7 +2719,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
     if (host_cl && xs_drain_pending_zero_bufs(dev, host_cl))
         gpu_work = true;
 
-    EnterCriticalSection(&dev->lock);
+    xs_dev_lock_enter(&dev->lock);
     for (i = 0; i < dev->desc_heap_count && nheaps < ARRAY_SIZE(heaps); ++i)
     {
         struct xs_desc_heap *h = dev->desc_heaps[i];
@@ -1860,6 +2774,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
         return gpu_work;
     }
 
+    ft_sec = xs_ft_now();
     for (i = 0; i < nheaps; ++i)
     {
         struct xs_desc_heap *h = heaps[i];
@@ -1885,12 +2800,24 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
         }
     }
 
+    if (nheaps) xs_ft_add(XS_FT_UP_HEAPS, ft_sec);
+    ft_sec = xs_ft_now();
     for (i = 0; i < nbufs; ++i)
     {
         struct xs_resource *res = bufs[i];
         if (!res->uav_watch_active)
         {
+            /* A buffer without a working write watch is compared in full against its shadow at every submission.
+             * The watch is lost when a page range was not mapped at the time or a query over a merged interval
+             * failed; that is rarely permanent (the title maps the pages later), so arm it again periodically
+             * (before the scan, so that nothing written in between is missed). */
+            if (++res->uav_watch_retry >= 32)
+            {
+                res->uav_watch_retry = 0;
+                xs_try_enable_uav_write_watch(res);
+            }
             xs_uav_full_scan_buf(dev, host_cl, res, &dirty_flags[i], &gpu_work);
+            if (res->uav_watch_active) res->uav_watch_initial = false; /* just scanned in full */
         }
         else
         {
@@ -1913,15 +2840,27 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
         static UINT32 s_max_nbufs = 0;
         if (nbufs > s_max_nbufs)
         {
-            UINT64 tot = 0;
-            UINT32 k;
+            UINT64 tot = 0, unw = 0, big_w = 0, big_va = 0;
+            UINT32 k, n_unw = 0;
             s_max_nbufs = nbufs;
-            for (k = 0; k < nbufs; ++k) tot += bufs[k]->desc.Width;
-            WARN("UAV_BUFS_COUNT n=%u watched=%u heaps=%u total=%I64u MiB\n",
-                    nbufs, nwatched, nheaps, tot >> 20);
+            for (k = 0; k < nbufs; ++k)
+            {
+                tot += bufs[k]->desc.Width;
+                if (!bufs[k]->uav_watch_active)
+                {
+                    /* these are compared in full against their shadow at every submission */
+                    n_unw++;
+                    unw += bufs[k]->desc.Width;
+                    if (bufs[k]->desc.Width > big_w) { big_w = bufs[k]->desc.Width; big_va = bufs[k]->xbox_va; }
+                }
+            }
+            WARN("UAV_BUFS_COUNT n=%u watched=%u heaps=%u total=%I64u MiB unwatched=%u (%I64u KiB, largest %I64u KiB at %#I64x)\n",
+                    nbufs, nwatched, nheaps, tot >> 20, n_unw, unw >> 10, big_w >> 10, big_va);
         }
     }
 
+    if (nbufs) xs_ft_add(XS_FT_UP_FULLSCAN, ft_sec);
+    ft_sec = xs_ft_now();
     if (nwatched)
     {
         UINT32 wi = 0;
@@ -2027,6 +2966,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
         }
     }
 
+    if (nwatched) xs_ft_add(XS_FT_UP_WW, ft_sec);
     for (i = 0; i < nbufs; ++i)
     {
         if (dirty_flags[i])
@@ -2249,7 +3189,7 @@ bool xs_device_upload_placed_textures(struct xs_device *dev, ID3D12GraphicsComma
         }
         else if (!all_uploaded && res->is_raw_placed)
         {
-            EnterCriticalSection(&dev->lock);
+            xs_dev_lock_enter(&dev->lock);
             xs_raw_enqueue_dirty_locked(dev, res);
             LeaveCriticalSection(&dev->lock);
         }
@@ -2263,7 +3203,7 @@ void xs_device_release_dirty_tex_refs(const struct xs_dirty_tex_item *texs, UINT
     UINT32 i;
     for (i = 0; i < count; ++i)
     {
-        if (texs[i].res && !texs[i].res->is_raw_placed)
+        if (texs[i].res)
             IUnknown_Release((IUnknown *)texs[i].res);
     }
 }
@@ -2314,7 +3254,7 @@ static void xs_va_overlap_stats(struct xs_device *dev)
     struct xs_va_node *copy;
     UINT32 n, i;
     UINT64 sum = 0, uni = 0, cur_end = 0, overl = 0, overl_n = 0;
-    EnterCriticalSection(&dev->lock);
+    xs_dev_lock_enter(&dev->lock);
     n = dev->va_count;
     copy = n ? HeapAlloc(GetProcessHeap(), 0, n * sizeof(*copy)) : NULL;
     if (copy) memcpy(copy, dev->va_nodes, n * sizeof(*copy));
@@ -2416,7 +3356,9 @@ static void xs_pool_free_slice(struct xs_device *dev, UINT8 pool_idx, UINT32 blk
         if (empty_cnt > 2u)
         {
             heap_to_release = blk->heap;
-            InterlockedAdd64(&dev->vram_placed_bytes, -(LONG64)XS_POOL_BLOCK_SIZE);
+            if (pool_idx != XS_MEM_POOL_UPLOAD && !blk->sysmem)
+                InterlockedAdd64(&dev->vram_placed_bytes, -(LONG64)XS_POOL_BLOCK_SIZE);
+            blk->sysmem = false;
             blk->heap = NULL;
             if (blk->free_ranges) HeapFree(GetProcessHeap(), 0, blk->free_ranges);
             blk->free_ranges = NULL;
@@ -2452,9 +3394,13 @@ void xs_device_destroy_mem_pools(struct xs_device *dev)
     LeaveCriticalSection(&dev->pool_lock);
 }
 
+static UINT64 xs_vram_budget(void);
+
+/* upload: allocate a buffer from the UPLOAD pool (CPU-mapped; every resource of a block shares the block's single
+ * host mapping, instead of one device-memory allocation and mapping per buffer). */
 static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r,
         const D3D12_RESOURCE_DESC *clean, D3D12_RESOURCE_STATES init_state,
-        const D3D12_CLEAR_VALUE *cv_ptr)
+        const D3D12_CLEAR_VALUE *cv_ptr, bool upload)
 {
     D3D12_RESOURCE_DESC placed_desc;
     D3D12_RESOURCE_ALLOCATION_INFO info;
@@ -2468,7 +3414,14 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
 
     if (!dev || !dev->host_dev || !r || !clean) return E_INVALIDARG;
 
-    if (clean->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+    if (upload)
+    {
+        if (clean->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) return E_NOINTERFACE;
+        pool_idx = XS_MEM_POOL_UPLOAD;
+        max_alloc = XS_POOL_MAX_BUF_ALLOC;
+        if (clean->Width > max_alloc) return E_NOINTERFACE;
+    }
+    else if (clean->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
     {
         pool_idx = 1u;
         max_alloc = XS_POOL_MAX_BUF_ALLOC;
@@ -2575,9 +3528,18 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
     {
         D3D12_HEAP_DESC hd;
         ID3D12Heap *new_heap = NULL;
+        /* Pool blocks count against the video-memory budget like every other title resource: past it a new
+         * block is created in system memory (lazily created textures of raw views all come through here and
+         * used to fill the card to the last byte). */
+        bool sysmem = !upload && (UINT64)dev->vram_placed_bytes + XS_POOL_BLOCK_SIZE > xs_vram_budget();
         memset(&hd, 0, sizeof(hd));
         hd.SizeInBytes = XS_POOL_BLOCK_SIZE;
-        hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+        hd.Properties.Type = upload ? D3D12_HEAP_TYPE_UPLOAD : sysmem ? D3D12_HEAP_TYPE_CUSTOM : D3D12_HEAP_TYPE_DEFAULT;
+        if (sysmem)
+        {
+            hd.Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
+            hd.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+        }
         hd.Properties.CreationNodeMask = 1;
         hd.Properties.VisibleNodeMask = 1;
         hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
@@ -2614,7 +3576,18 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
             struct xs_pool_block *blk = &pool->blocks[blk_idx];
             UINT32 live_blocks = 0;
             blk->heap = new_heap;
-            InterlockedAdd64(&dev->vram_placed_bytes, (LONG64)XS_POOL_BLOCK_SIZE); /* budget counts pool capacity */
+            blk->sysmem = sysmem;
+            /* budget counts pool capacity; upload blocks and system-memory blocks are not video memory */
+            if (pool_idx != XS_MEM_POOL_UPLOAD && !sysmem)
+                InterlockedAdd64(&dev->vram_placed_bytes, (LONG64)XS_POOL_BLOCK_SIZE);
+            else if (sysmem)
+            {
+                static LONG n_sys;
+                LONG n = InterlockedIncrement(&n_sys);
+                if (n <= 3 || !(n & (n - 1)))
+                    WARN("MEM_POOL[%u] block #%ld in system memory (video-memory budget %I64u MiB reached)\n",
+                            (UINT)pool_idx, (long)n, xs_vram_budget() >> 20);
+            }
             blk->size = XS_POOL_BLOCK_SIZE;
             blk->used = size;
             blk->free_ranges = HeapAlloc(GetProcessHeap(), 0, 16u * sizeof(*blk->free_ranges));
@@ -2678,7 +3651,7 @@ static void xs_device_defer_release_host_res_ex(struct xs_device *dev, ID3D12Res
         return;
     }
 
-    EnterCriticalSection(&dev->lock);
+    xs_dev_lock_enter(&dev->lock);
     if (dev->retired_count == dev->retired_cap)
     {
         nc = dev->retired_cap ? dev->retired_cap * 2u : 128u;
@@ -2739,12 +3712,16 @@ void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all)
     safe_epoch = xs_device_gpu_safe_epoch(dev);
     now_frame = dev->dbg_present_count;
 
-    EnterCriticalSection(&dev->lock);
+    xs_dev_lock_enter(&dev->lock);
     for (i = 0; i < dev->retired_count; ++i)
     {
         struct xs_retired_host_res entry = dev->retired_res[i];
+        /* The frame grace (stale descriptors keep reading old data for a while) is also bounded by time: at a low
+         * frame rate 240 presented frames are minutes, during which nothing the title released came back and
+         * video memory ran full. 15 s is longer than 240 frames at any frame rate worth playing. */
         if (force_all || (now_ms >= entry.retire_ms && (now_ms - entry.retire_ms) >= 3000ull
-                && entry.retire_epoch <= safe_epoch && now_frame >= entry.retire_frame + grace_frames))
+                && entry.retire_epoch <= safe_epoch
+                && (now_frame >= entry.retire_frame + grace_frames || (now_ms - entry.retire_ms) >= 15000ull)))
         {
             if (due_cnt == due_cap)
             {
@@ -2831,7 +3808,7 @@ static HRESULT xs_alloc_title_resource(struct xs_device *dev, struct xs_resource
         r->host_res = NULL;
     }
     if (try_pool && device_local)
-        hr = xs_pool_alloc_placed(dev, r, clean, state, cv);
+        hr = xs_pool_alloc_placed(dev, r, clean, state, cv, false);
     if (FAILED(hr) || !r->host_res)
         hr = xs_dbg_ccr(__LINE__, dev, hp, flags, clean, state, cv, &IID_ID3D12Resource, (void **)&r->host_res);
     if (SUCCEEDED(hr) && r->host_res && device_local && !r->host_is_pooled)
@@ -2845,7 +3822,7 @@ static HRESULT xs_alloc_title_resource(struct xs_device *dev, struct xs_resource
 static void xs_resource_free_body(struct xs_resource *r, bool release_dev)
 {
     if (r->vram_bytes && r->dev) { InterlockedAdd64(&r->dev->vram_placed_bytes, -(LONG64)r->vram_bytes); r->vram_bytes = 0; }
-    xs_va_unregister(r->dev, r);
+    if (!r->is_raw_placed) xs_va_unregister(r->dev, r);   /* host copies of raw views are never registered */
     if (r->xg_comp)
     {
         void *const *vt = *(void *const *const *)r->xg_comp;
@@ -2856,18 +3833,24 @@ static void xs_resource_free_body(struct xs_resource *r, bool release_dev)
     if (r->xg_sub_len) HeapFree(GetProcessHeap(), 0, r->xg_sub_len);
     if (r->upload_res)
     {
+        /* an upload-backed placed buffer (host_res == upload_res) may live in the upload pool */
+        bool pooled = r->host_is_pooled && r->host_res == r->upload_res;
         if (release_dev && r->dev)
-            xs_device_defer_release_host_res(r->dev, r->upload_res, r->mapped_upload_ptr != NULL);
+            xs_device_defer_release_host_res_ex(r->dev, r->upload_res, r->mapped_upload_ptr != NULL,
+                    pooled, r->host_pool_idx, r->host_pool_block, r->host_pool_off, r->host_pool_size);
         else
         {
             if (r->mapped_upload_ptr)
                 ID3D12Resource_Unmap(r->upload_res, 0, NULL);
             ID3D12Resource_Release(r->upload_res);
+            if (pooled && r->dev)
+                xs_pool_free_slice(r->dev, r->host_pool_idx, r->host_pool_block, r->host_pool_off, r->host_pool_size);
         }
     }
     if (r->host_res && r->host_res != r->upload_res)
     {
-        if (release_dev && r->dev)
+        /* also the image of a host copy the sweep dropped (xs_device_sweep_host_copies): work in flight may read it */
+        if ((release_dev || r->defer_host_release) && r->dev)
             xs_device_defer_release_host_res_ex(r->dev, r->host_res, false,
                     r->host_is_pooled, r->host_pool_idx, r->host_pool_block,
                     r->host_pool_off, r->host_pool_size);
@@ -2952,6 +3935,456 @@ static ULONG WINAPI xs_res_Release(struct xs_resource *r)
         xs_resource_free_body(r, !r->is_raw_placed);
     return ref;
 }
+
+/* ---- Host copies of raw title textures: when they go again -----------------------------------------------------
+ * CreatePlacedRawShaderResourceViewX / CreatePlacedRawUnorderedAccessViewX name title memory, not a resource. The
+ * host texture behind such a view (xs_resource_get_or_create_raw) belongs to the device, and the title never says
+ * when it is done with one: on the console there is nothing to free. Its streaming asks for new ones all the time
+ * (another address, a lower top mip, another description of the same memory), so without a rule the copies fill
+ * video memory and then system memory.
+ *
+ * The rule: a copy can only be sampled through a descriptor heap slot, and every slot has an entry that names what
+ * it shows (struct xs_desc_entry, written together with the host slot under dev->desc_lock). A copy that no entry
+ * names cannot be reached any more. xs_device_sweep_host_copies() reads all entries about once a second, at a
+ * present, and drops such copies.
+ *
+ * Who holds a reference on a copy (hdr.m_RefCount), each taken under dev->lock:
+ *   - the cache (raw_placed_res[] and the address hash): one, from creation until the sweep takes the copy out;
+ *   - a view being created: xs_resource_get_or_create_raw() returns the copy with a reference, which its caller
+ *     gives back after the descriptor entry is written;
+ *   - an upload: the dirty-texture batch of a submission, until that submission has its epoch (queue.c).
+ * A copy is dropped when the reference of the cache is the only one, two sweeps in a row found no entry that names
+ * it, nobody asked for it in between nor during the last XS_RAW_IDLE_MS and, if the GPU writes it, the title
+ * cannot address its memory any more. Dropping takes it out of the cache. Its host image is not destroyed then: it
+ * leaves through the retire queue (xs_device_drain_retired_resources), which waits until the GPU has finished all
+ * that was submitted before the drop, and for the grace time. Work in flight that sampled the copy through a slot
+ * that has been rewritten since is covered by that; work submitted later finds no slot that shows it.
+ * XS_RAW_SWEEP=0: nothing is dropped, as before. */
+
+/* A reference for somebody who found the resource in a table while its owner may be letting go of it: false when
+ * the last reference is already gone and the resource is on its way out. */
+static bool xs_res_try_addref(struct xs_resource *r)
+{
+    LONG c;
+    do
+    {
+        c = r->hdr.m_RefCount;
+        if (c <= 0) return false;
+    } while (InterlockedCompareExchange(&r->hdr.m_RefCount, c + 1, c) != c);
+    return true;
+}
+
+/* Can the title still read any byte of the range? What cannot be told counts as readable. */
+static bool xs_range_any_readable(const void *ptr, UINT64 size)
+{
+    const BYTE *cur = ptr, *end = cur + size;
+    MEMORY_BASIC_INFORMATION mbi;
+
+    if (!ptr || !size) return true;
+    while (cur < end)
+    {
+        const BYTE *next;
+        if (VirtualQuery(cur, &mbi, sizeof(mbi)) != sizeof(mbi) || !mbi.RegionSize) return true;
+        if (mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) return true;
+        next = (const BYTE *)mbi.BaseAddress + mbi.RegionSize;
+        if (next <= cur) return true;
+        cur = next;
+    }
+    return false;
+}
+
+/* Is the pool block that holds the host memory of r one of those in system memory? */
+static bool xs_pool_slice_in_sysmem(struct xs_device *dev, const struct xs_resource *r)
+{
+    const struct xs_mem_pool *pool;
+    bool sys = false;
+
+    if (!r->host_is_pooled || r->host_pool_idx >= XS_MEM_POOL_COUNT) return false;
+    pool = &dev->mem_pools[r->host_pool_idx];
+    EnterCriticalSection(&dev->pool_lock);
+    if (r->host_pool_block < pool->block_count) sys = pool->blocks[r->host_pool_block].sysmem;
+    LeaveCriticalSection(&dev->pool_lock);
+    return sys;
+}
+
+/* Does the copy hold what only the GPU wrote, so that it has to stay although no entry names it? dev->lock is held. */
+static bool xs_raw_copy_holds_gpu_data(struct xs_device *dev, const struct xs_resource *r)
+{
+    /* the depth/stencil twin code keeps pointers of its own to a resource that has twins */
+    if (r->uav_depth_twin || r->uav_stencil_twin) return true;
+    if (!(r->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) return false;
+    /* What the GPU wrote exists nowhere else: the copy stays while the title can address the memory behind it. And
+     * while a queue holds work it was given but has not sent ("Queue order" in queue.c): a list can write such a
+     * copy without a descriptor (xs_cl_ambient_stand_in), and the retire queue only waits for what was sent. */
+    return dev->sched_held || xs_range_any_readable(r->cpu_ptr, r->size_bytes);
+}
+
+/* [rawsweep-shared-begin] The table of a sweep, the scan of the descriptor entries, the rules and the sweep. The
+ * parts of this file between these marks are also compiled by the native test of this code
+ * (runtime/harvest/proto/rawtex/build.sh cuts them out by the marks and supplies stand-ins for what they call). */
+#define XS_RAW_SWEEP_MS 1000u   /* shortest time between two sweeps */
+#define XS_RAW_IDLE_MS  2000u   /* a copy that was made or asked for this recently stays */
+
+/* The note of a sweep on one copy. */
+struct xs_sweep_mark
+{
+    struct xs_resource *res;                 /* a copy of the cache (NULL = free slot) */
+    UINT32              n[XS_RAW_AT_COUNT];  /* descriptor entries that name it and can show it, by place */
+    UINT32              cand;                /* the sweep before this one found none */
+};
+
+/* Open addressing by the address of the copy; mask + 1 slots, at most half of them taken. Returns the slot of p,
+ * or the free slot where p would go. */
+static struct xs_sweep_mark *xs_sweep_slot(struct xs_sweep_mark *tab, UINT32 mask, const struct xs_resource *p)
+{
+    UINT32 i = (UINT32)((((UINT64)(uintptr_t)p >> 4) * 0x9e3779b97f4a7c15ull) >> 32) & mask;
+    while (tab[i].res && tab[i].res != p) i = (i + 1u) & mask;
+    return &tab[i];
+}
+
+struct xs_sweep_count
+{
+    UINT64 looked_up;                /* SRV / UAV entries that name a resource */
+    UINT64 named[XS_RAW_AT_COUNT];   /* ... a copy, and can show it, by place */
+    UINT64 ghosts, cleared;          /* ... a copy, in a ring page that is not mapped / of those, pointers cleared */
+};
+
+/* Count the entries of one heap that name a copy of the table. dev->desc_lock is held: no entry changes.
+ * Only SRV and UAV entries count. The copies are textures, which only the SRV and UAV create paths and copies of
+ * their entries store; entries of other kinds keep pointers of resources freed long ago, whose address a copy may
+ * have got since.
+ * ring_pt: the page table of a paged heap (Xbox page -> host page, 0 = not mapped), NULL for any other heap. A slot
+ * at or above XS_DESC_RING_BASE of a paged heap exists on the host only while its page is mapped, and a page is
+ * filled with null descriptors when it is mapped. So an entry of a page that is not mapped shows nothing: it does
+ * not count, and once the copy is up for dropping its pointer is cleared, so that no entry names a copy that is
+ * gone. (The page table is read without the heap's page lock. A page mapped meanwhile was just null-filled and is
+ * populated under dev->desc_lock, after this scan; a page unmapped meanwhile was counted, which only keeps a copy
+ * one sweep longer.) */
+static void xs_sweep_scan_heap(struct xs_sweep_mark *tab, UINT32 mask, struct xs_desc_entry *e, UINT32 count,
+        const UINT16 *ring_pt, bool detached, struct xs_sweep_count *c)
+{
+    UINT32 i;
+
+    for (i = 0; i < count; ++i)
+    {
+        struct xs_resource *p;
+        struct xs_sweep_mark *m;
+        enum xs_raw_at at;
+
+        if (e[i].kind != XS_DESC_SRV && e[i].kind != XS_DESC_UAV) continue;
+        if (!(p = e[i].res)) continue;
+        c->looked_up++;
+        m = xs_sweep_slot(tab, mask, p);
+        if (!m->res) continue;   /* not a copy; the pointer is never followed */
+        if (detached)
+            at = XS_RAW_AT_DETACHED;
+        else if (ring_pt && i >= XS_DESC_RING_BASE)
+        {
+            UINT32 page = i >> XS_DESC_PAGE_SHIFT;
+            if (page >= XS_DESC_MAX_XBOX_PAGES || !ring_pt[page])
+            {
+                c->ghosts++;
+                if (m->cand)
+                {
+                    e[i].res = NULL;
+                    c->cleared++;
+                }
+                continue;
+            }
+            at = XS_RAW_AT_RING;
+        }
+        else
+            at = XS_RAW_AT_STATIC;
+        m->n[at]++;
+        c->named[at]++;
+    }
+}
+
+enum xs_sweep_verdict
+{
+    XS_SWEEP_NAMED,    /* an entry names it */
+    XS_SWEEP_BUSY,     /* a view of it is being created, an upload holds it, or it was asked for during the sweep */
+    XS_SWEEP_FIRST,    /* no entry, for the first time: the next sweep confirms */
+    XS_SWEEP_RECENT,   /* confirmed, but made or asked for a moment ago */
+    XS_SWEEP_DROP,     /* confirmed: it can go */
+};
+
+/* What a sweep makes of one copy. m: its row of the table, with cand as noted before the scan. refs and
+ * *zero_sweeps: the reference count and raw_zero_sweeps of the copy now, under dev->lock. idle_ms: time since it
+ * was made or asked for.
+ * Asking for a copy (xs_raw_ref_locked) clears raw_zero_sweeps. So "noted before the scan and still set" says that
+ * nobody has asked since the sweep before, and with the single reference of the cache that no view of the copy is
+ * being created: every entry that names it was there for the scan to see. */
+static enum xs_sweep_verdict xs_sweep_judge(const struct xs_sweep_mark *m, LONG refs, UINT8 *zero_sweeps,
+        ULONGLONG idle_ms)
+{
+    if (m->n[XS_RAW_AT_STATIC] || m->n[XS_RAW_AT_RING] || m->n[XS_RAW_AT_DETACHED])
+    {
+        *zero_sweeps = 0;
+        return XS_SWEEP_NAMED;
+    }
+    if (refs != 1 || (m->cand && !*zero_sweeps))
+    {
+        *zero_sweeps = 0;
+        return XS_SWEEP_BUSY;
+    }
+    if (!m->cand)
+    {
+        *zero_sweeps = 1;
+        return XS_SWEEP_FIRST;
+    }
+    return idle_ms < XS_RAW_IDLE_MS ? XS_SWEEP_RECENT : XS_SWEEP_DROP;
+}
+
+/* Somebody asks for a copy of the cache: it gets a reference, and the sweep starts counting anew. dev->lock is
+ * held. */
+static void xs_raw_ref_locked(struct xs_resource *r, ULONGLONG now_ms)
+{
+    r->raw_touch_ms = now_ms;
+    r->raw_zero_sweeps = 0;
+    InterlockedIncrement(&r->hdr.m_RefCount);
+}
+
+/* Take a copy out of the cache: the address hash, the list, and the list of copies that wait for an upload.
+ * dev->lock is held. */
+static void xs_raw_unlink_locked(struct xs_device *dev, struct xs_resource *r)
+{
+    struct xs_resource **pp;
+    UINT32 i;
+
+    if (dev->raw_va_buckets)
+        for (pp = &dev->raw_va_buckets[xs_raw_va_hash(r->xbox_va)]; *pp; pp = &(*pp)->raw_hash_next)
+            if (*pp == r)
+            {
+                *pp = r->raw_hash_next;
+                break;
+            }
+    r->raw_hash_next = NULL;
+
+    i = r->raw_index;
+    if (i < dev->raw_placed_count && dev->raw_placed_res[i] == r)
+    {
+        /* the last one of the list takes the place */
+        struct xs_resource *last = dev->raw_placed_res[--dev->raw_placed_count];
+        dev->raw_placed_res[i] = last;
+        last->raw_index = i;
+        dev->raw_placed_res[dev->raw_placed_count] = NULL;
+        i = r->raw_host_sysmem ? 1u : 0u;
+        dev->raw_host_bytes[i] -= dev->raw_host_bytes[i] < r->raw_host_bytes ? dev->raw_host_bytes[i] : r->raw_host_bytes;
+    }
+    r->raw_index = ~0u;
+
+    if (r->in_raw_dirty_list)
+    {
+        for (i = 0; i < dev->raw_dirty_count; ++i)
+            if (dev->raw_dirty_list[i] == r)
+            {
+                memmove(&dev->raw_dirty_list[i], &dev->raw_dirty_list[i + 1],
+                        (dev->raw_dirty_count - i - 1u) * sizeof(dev->raw_dirty_list[0]));
+                dev->raw_dirty_count--;
+                break;
+            }
+        r->in_raw_dirty_list = false;
+    }
+}
+
+/* What one sweep found, for its RAW_SWEEP line. */
+struct xs_sweep_stat
+{
+    struct xs_sweep_count scan;
+    UINT32 heaps, copies;                   /* heaps read, copies in the table */
+    UINT32 named[XS_RAW_AT_COUNT];          /* copies an entry names; one with entries in several places counts once: */
+    UINT64 named_bytes[XS_RAW_AT_COUNT];    /* static before detached before ring */
+    UINT32 first, recent, busy, kept_gpu, dropped;
+    UINT64 dropped_bytes[2];                /* video, system memory */
+};
+/* [rawsweep-shared-end] */
+
+/* One RAW_SWEEP line per sweep for the first 64 sweeps, then for every 8th. The dropped totals run from the start;
+ * made / found / views by place run from one printed line to the next. */
+static void xs_raw_sweep_log(struct xs_device *dev, const struct xs_sweep_stat *st, LONG64 t0)
+{
+    const struct xs_desc_heap *det = dev->detached_heaps[D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV];
+    const UINT32 n = ++dev->raw_sweep_count;
+    UINT64 used[2] = {0, 0};
+    UINT32 blocks[2] = {0, 0}, i;
+    LARGE_INTEGER fq;
+
+    if (n > 64u && (n & 7u)) return;
+    /* pool 0 holds the copies (and the title's own sampled textures); its blocks past the video-memory budget are in
+     * system memory and not part of vram_placed_bytes */
+    EnterCriticalSection(&dev->pool_lock);
+    for (i = 0; i < dev->mem_pools[0].block_count; ++i)
+    {
+        const struct xs_pool_block *b = &dev->mem_pools[0].blocks[i];
+        if (!b->heap) continue;
+        blocks[b->sysmem ? 1 : 0]++;
+        used[b->sysmem ? 1 : 0] += b->used;
+    }
+    LeaveCriticalSection(&dev->pool_lock);
+    QueryPerformanceFrequency(&fq);
+    WARN("RAW_SWEEP #%u f=%I64u %.1fms: copies=%u (%I64u+%I64u MiB video+system) named static/detached/ring=%u/%u/%u"
+            " (%I64u/%I64u/%I64u MiB) first=%u recent=%u busy=%u kept_gpu=%u dropped=%u (%I64u+%I64u MiB)"
+            " dropped_total=%I64u (%I64u+%I64u MiB) | entries static/ring/detached=%I64u/%I64u/%I64u ghosts=%I64u"
+            " cleared=%I64u of %I64u in %u heaps | since last line: made=%ld found=%ld views static/ring/detached="
+            "%ld/%ld/%ld detached_next=%ld | texture pool video %I64u/%I64u MiB in %u blocks, system %I64u/%I64u MiB"
+            " in %u blocks, vram_placed=%I64u MiB, retired=%u\n",
+            n, dev->dbg_present_count, (double)(xs_ft_now() - t0) * 1000.0 / (double)fq.QuadPart,
+            st->copies - st->dropped, dev->raw_host_bytes[0] >> 20, dev->raw_host_bytes[1] >> 20,
+            st->named[XS_RAW_AT_STATIC], st->named[XS_RAW_AT_DETACHED], st->named[XS_RAW_AT_RING],
+            st->named_bytes[XS_RAW_AT_STATIC] >> 20, st->named_bytes[XS_RAW_AT_DETACHED] >> 20,
+            st->named_bytes[XS_RAW_AT_RING] >> 20, st->first, st->recent, st->busy, st->kept_gpu,
+            st->dropped, st->dropped_bytes[0] >> 20, st->dropped_bytes[1] >> 20,
+            dev->raw_dropped, dev->raw_dropped_bytes[0] >> 20, dev->raw_dropped_bytes[1] >> 20,
+            st->scan.named[XS_RAW_AT_STATIC], st->scan.named[XS_RAW_AT_RING], st->scan.named[XS_RAW_AT_DETACHED],
+            st->scan.ghosts, st->scan.cleared, st->scan.looked_up, st->heaps,
+            (long)InterlockedExchange(&dev->raw_stat_new, 0), (long)InterlockedExchange(&dev->raw_stat_hit, 0),
+            (long)InterlockedExchange(&dev->raw_stat_views[XS_RAW_AT_STATIC], 0),
+            (long)InterlockedExchange(&dev->raw_stat_views[XS_RAW_AT_RING], 0),
+            (long)InterlockedExchange(&dev->raw_stat_views[XS_RAW_AT_DETACHED], 0),
+            det ? (long)det->next_detached_slot : 0l,
+            used[0] >> 20, (UINT64)blocks[0] * (XS_POOL_BLOCK_SIZE >> 20), blocks[0],
+            used[1] >> 20, (UINT64)blocks[1] * (XS_POOL_BLOCK_SIZE >> 20), blocks[1],
+            (UINT64)dev->vram_placed_bytes >> 20, dev->retired_count);
+}
+
+/* [rawsweep-shared-begin] */
+/* Drop the host copies of raw title textures that no descriptor entry names (the rules are above). Called at a
+ * present, with no lock held. In three steps, so that dev->desc_lock, which every table bind of a recording thread
+ * takes, is held for the scan alone, and dev->lock, which the upload pass holds for long, is never waited for
+ * with the scan's lock held longer than it takes to copy the list of heaps. */
+void xs_device_sweep_host_copies(struct xs_device *dev)
+{
+    static int s_on = -1;
+    struct xs_sweep_mark *tab = NULL;
+    struct xs_desc_heap **heaps = NULL;
+    struct xs_resource **drop = NULL;
+    struct xs_sweep_stat st;
+    UINT32 n_raw, n_heaps, cap = 1024, mask, i, k, n_drop = 0;
+    bool complete = false;
+    ULONGLONG now;
+    LONG64 t0;
+
+    if (!dev) return;
+    if (s_on < 0)
+    {
+        const char *e = getenv("XS_RAW_SWEEP");
+        s_on = (e && e[0] == '0' && !e[1]) ? 0 : 1;
+    }
+    if (!s_on || !dev->raw_placed_count) return;
+    /* XS_DUMP_TARGETS (debug) keeps pointers of the textures of the frame it collects until that frame's present */
+    if (dev->dump_collect) return;
+    now = GetTickCount64();
+    if (now - dev->raw_sweep_ms < XS_RAW_SWEEP_MS) return;
+    if (InterlockedCompareExchange(&dev->raw_sweep_busy, 1, 0)) return;
+    dev->raw_sweep_ms = now;
+    t0 = xs_ft_now();
+    memset(&st, 0, sizeof(st));
+
+    /* 1. The copies go into a table, each with the note whether the sweep before found no entry for it. Copies made
+     * from here on wait for the next sweep. */
+    n_raw = dev->raw_placed_count;
+    while (cap < n_raw * 2u) cap <<= 1;
+    mask = cap - 1u;
+    tab = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)cap * sizeof(*tab));
+    drop = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)(n_raw ? n_raw : 1u) * sizeof(*drop));
+    if (!tab || !drop) goto done;
+    xs_dev_lock_enter(&dev->lock);
+    for (i = 0; i < dev->raw_placed_count && st.copies < n_raw; ++i)
+    {
+        struct xs_resource *r = dev->raw_placed_res[i];
+        struct xs_sweep_mark *m;
+        if (!r) continue;
+        m = xs_sweep_slot(tab, mask, r);
+        m->res = r;
+        m->cand = r->raw_zero_sweeps != 0;
+        st.copies++;
+    }
+    LeaveCriticalSection(&dev->lock);
+
+    /* 2. Every descriptor entry is read under dev->desc_lock: no entry changes meanwhile, and no heap goes away
+     * (xs_dh_Release takes the lock to leave the list of heaps). */
+    EnterCriticalSection(&dev->desc_lock);
+    xs_dev_lock_enter(&dev->lock);
+    n_heaps = dev->desc_heap_count;
+    heaps = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)(n_heaps ? n_heaps : 1u) * sizeof(*heaps));
+    if (heaps && n_heaps) memcpy(heaps, dev->desc_heaps, n_heaps * sizeof(*heaps));
+    LeaveCriticalSection(&dev->lock);
+    if (!heaps)
+    {
+        LeaveCriticalSection(&dev->desc_lock);
+        goto done;
+    }
+    for (k = 0; k < n_heaps; ++k)
+    {
+        struct xs_desc_heap *h = heaps[k];
+        if (h->entries)
+            xs_sweep_scan_heap(tab, mask, h->entries, h->desc.NumDescriptors, h->ring_pt, h->is_detached, &st.scan);
+    }
+    LeaveCriticalSection(&dev->desc_lock);
+    st.heaps = n_heaps;
+
+    /* 3. The verdicts, under dev->lock alone. An entry that names a copy and was written after the scan comes from
+     * a view being created, which holds a reference or has cleared raw_zero_sweeps when it asked for the copy, or
+     * is a copy of an entry the scan saw (which then counted, or was cleared). */
+    xs_dev_lock_enter(&dev->lock);
+    for (i = 0; i < cap; ++i)
+    {
+        struct xs_resource *r = tab[i].res;
+        enum xs_raw_at at;
+        if (!r) continue;
+        switch (xs_sweep_judge(&tab[i], r->hdr.m_RefCount, &r->raw_zero_sweeps,
+                now > r->raw_touch_ms ? now - r->raw_touch_ms : 0))
+        {
+        case XS_SWEEP_NAMED:
+            at = tab[i].n[XS_RAW_AT_STATIC] ? XS_RAW_AT_STATIC
+                    : tab[i].n[XS_RAW_AT_DETACHED] ? XS_RAW_AT_DETACHED : XS_RAW_AT_RING;
+            st.named[at]++;
+            st.named_bytes[at] += r->raw_host_bytes;
+            break;
+        case XS_SWEEP_BUSY:
+            st.busy++;
+            break;
+        case XS_SWEEP_FIRST:
+            st.first++;
+            break;
+        case XS_SWEEP_RECENT:
+            st.recent++;
+            break;
+        case XS_SWEEP_DROP:
+            if (xs_raw_copy_holds_gpu_data(dev, r))
+            {
+                st.kept_gpu++;
+                break;
+            }
+            xs_raw_unlink_locked(dev, r);
+            st.dropped_bytes[r->raw_host_sysmem ? 1 : 0] += r->raw_host_bytes;
+            drop[n_drop++] = r;
+            break;
+        }
+    }
+    st.dropped = n_drop;
+    dev->raw_dropped += n_drop;
+    dev->raw_dropped_bytes[0] += st.dropped_bytes[0];
+    dev->raw_dropped_bytes[1] += st.dropped_bytes[1];
+    LeaveCriticalSection(&dev->lock);
+    complete = true;
+
+done:
+    /* Nobody else can find the dropped copies any more, and the reference of the cache is their last. */
+    for (i = 0; i < n_drop; ++i)
+    {
+        drop[i]->defer_host_release = true;   /* the host image leaves through the retire queue */
+        xs_res_Release(drop[i]);
+    }
+    xs_ft_add(XS_FT_SWEEP, t0);
+    if (complete) xs_raw_sweep_log(dev, &st, t0);
+    if (tab) HeapFree(GetProcessHeap(), 0, tab);
+    if (drop) HeapFree(GetProcessHeap(), 0, drop);
+    if (heaps) HeapFree(GetProcessHeap(), 0, heaps);
+    InterlockedExchange(&dev->raw_sweep_busy, 0);
+}
+/* [rawsweep-shared-end] */
 
 static HRESULT WINAPI xs_res_GetPrivateData(struct xs_resource *r, REFGUID g, UINT *sz, void *d) { return xs_priv_get(&r->priv, g, sz, d); }
 static HRESULT WINAPI xs_res_SetPrivateData(struct xs_resource *r, REFGUID g, UINT sz, const void *d) { return xs_priv_set(&r->priv, g, sz, d); }
@@ -3250,8 +4683,12 @@ HRESULT xs_resource_create_placed_x(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADD
     if (clean.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && !(clean.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
     {
         D3D12_HEAP_PROPERTIES up = { D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1 };
-        hr = xs_dbg_ccr(__LINE__, dev, &up, D3D12_HEAP_FLAG_NONE,
-                &clean, D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&r->host_res);
+        /* Sub-allocate from shared upload blocks: one device-memory allocation and one host mapping per 64 MiB
+         * block instead of one per buffer (thousands of them otherwise). Large buffers stay committed. */
+        hr = xs_pool_alloc_placed(dev, r, &clean, D3D12_RESOURCE_STATE_GENERIC_READ, NULL, true);
+        if (FAILED(hr) || !r->host_res)
+            hr = xs_dbg_ccr(__LINE__, dev, &up, D3D12_HEAP_FLAG_NONE,
+                    &clean, D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&r->host_res);
         if (SUCCEEDED(hr) && r->host_res)
         {
             r->host_va = ID3D12Resource_GetGPUVirtualAddress(r->host_res);
@@ -3268,8 +4705,9 @@ HRESULT xs_resource_create_placed_x(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADD
                     r->cpu_dirty = true;
                 }
             }
+            /* alias of host_res, not a second reference: xs_resource_free_body() releases it once through the
+             * upload_res path and skips host_res when both are the same object */
             r->upload_res = r->host_res;
-            ID3D12Resource_AddRef(r->upload_res);
         }
     }
     else
@@ -3409,7 +4847,8 @@ struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_G
     D3D12_RESOURCE_DESC norm, clean;
     D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
     struct xs_resource *r = NULL;
-    UINT32 i;
+    struct xs_resource *exact[32];
+    UINT32 i, n_exact;
     HRESULT hr;
 
     if (!dev || !va || !rdesc || rdesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
@@ -3429,13 +4868,14 @@ struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_G
     norm.Layout           = rdesc->Layout;
     norm.Flags            = rdesc->Flags;
 
-    EnterCriticalSection(&dev->lock);
+    xs_dev_lock_enter(&dev->lock);
 
     /* 1. Reuse any existing placed/committed texture at exact VA with matching geometry & compatible format
      *    (critical when the GPU rendered to or copied into a placed texture and a raw SRV aliases it!) */
-    for (i = dev->va_count; i > 0; --i)
+    n_exact = xs_va_lookup_exact(dev, va, exact, ARRAY_SIZE(exact));
+    for (i = 0; i < n_exact; ++i)
     {
-        struct xs_resource *cand = dev->va_nodes[i - 1].res;
+        struct xs_resource *cand = exact[i];
         if (!cand || cand->xbox_va != va || cand->desc.Dimension != norm.Dimension || !cand->host_res)
             continue;
         if (cand->host_base_mip > req_base_mip)
@@ -3530,7 +4970,7 @@ struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_G
 
     r->size_bytes = estimate_resource_bytes(dev, &r->desc);
 
-    hr = xs_pool_alloc_placed(dev, r, &clean, r->current_state, NULL);
+    hr = xs_pool_alloc_placed(dev, r, &clean, r->current_state, NULL, false);
     if (FAILED(hr) || !r->host_res)
         hr = xs_dbg_ccr(__LINE__, dev, &hp, D3D12_HEAP_FLAG_NONE,
                 &clean, r->current_state, NULL, &IID_ID3D12Resource, (void **)&r->host_res);
@@ -3538,7 +4978,7 @@ struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_G
     {
         clean.Format = xs_sanitize_format(norm.Format);
         r->host_desc = clean;
-        hr = xs_pool_alloc_placed(dev, r, &clean, r->current_state, NULL);
+        hr = xs_pool_alloc_placed(dev, r, &clean, r->current_state, NULL, false);
         if (FAILED(hr) || !r->host_res)
             hr = xs_dbg_ccr(__LINE__, dev, &hp, D3D12_HEAP_FLAG_NONE,
                     &clean, r->current_state, NULL, &IID_ID3D12Resource, (void **)&r->host_res);
@@ -3552,7 +4992,7 @@ struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_G
         return NULL;
     }
 
-    EnterCriticalSection(&dev->lock);
+    xs_dev_lock_enter(&dev->lock);
     if (!dev->raw_va_buckets)
         dev->raw_va_buckets = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
                 XS_RAW_HASH_BUCKETS * sizeof(dev->raw_va_buckets[0]));

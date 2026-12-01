@@ -265,6 +265,9 @@ typedef struct D3D12XBOX_UNORDERED_ACCESS_VIEW_DESC
 } D3D12XBOX_UNORDERED_ACCESS_VIEW_DESC;
 C_ASSERT(offsetof(D3D12XBOX_UNORDERED_ACCESS_VIEW_DESC, ResourceLocation) == 0x28);
 
+/* [rawsweep-shared-begin] What the sweep of host copies of raw title textures reads of a descriptor heap (resource.c,
+ * xs_device_sweep_host_copies). The marked parts are also compiled by the native test of that code
+ * (runtime/harvest/proto/rawtex/build.sh cuts them out by these marks). */
 /* Descriptor slot shadow metadata */
 enum xs_desc_kind
 {
@@ -313,9 +316,64 @@ struct xs_desc_entry
 /* stride buffer: [0, STRIDE_SLOT) strides | page table (Xbox page -> host page) | reverse (host pool page -> Xbox page, +1 null) */
 #define XS_DESC_REV_BASE      (XS_DESC_STRIDE_SLOT + XS_DESC_MAX_XBOX_PAGES)
 #define XS_DESC_STRIDE_ELEMS  (XS_DESC_REV_BASE + XS_DESC_POOL_PAGES + 1u)
+
+/* Where a descriptor entry that names a host copy of a raw title texture lives: a slot the title addresses directly
+ * (below the ring base of a paged heap, or any slot of another heap of the title), a slot of the paged ring whose
+ * page is mapped, or a slot of the device's own heap behind descriptors the title keeps in its memory. */
+enum xs_raw_at { XS_RAW_AT_STATIC, XS_RAW_AT_RING, XS_RAW_AT_DETACHED, XS_RAW_AT_COUNT };
+/* [rawsweep-shared-end] */
+
+/* Frame budget accounting: wall-clock time spent inside d3d12_xs entry points, reported at PresentX as a
+ * FRAME_T line together with the GPU busy time per queue (see xs_frame_stat in queue.c). */
+enum xs_ft_kind
+{
+    XS_FT_EXEC,           /* ExecuteCommandLists, total */
+    XS_FT_UPLOADS,        /* record_pre_submit_uploads (dirty placed resources, watched GPU memory) */
+    XS_FT_FENCE_WAIT,     /* wait_queue_fence (present / upload slot reuse) */
+    XS_FT_TRANSIENT_WAIT, /* transient ring wrap wait */
+    XS_FT_PRESENT,        /* PresentX, total */
+    XS_FT_CLOSE,          /* command list Close */
+    XS_FT_DRAW,           /* draw / dispatch / indirect entry points */
+    XS_FT_SYNC_WAIT,      /* XS_SYNC_CL waits (debug) */
+    XS_FT_PSO_WAIT,       /* draws waiting for an asynchronously compiled pipeline (xs_pso_materialize*) */
+    XS_FT_PSO_COMPILE,    /* pipeline materialization on worker threads: translation + host create (summed over threads) */
+    XS_FT_PSO_HOST,       /* ... of which host (vkd3d + driver) pipeline creation */
+    XS_FT_UP_COLLECT,     /* uploads: xs_device_collect_dirty_placed_resources (checksum scan of placed resources) */
+    XS_FT_UP_LOCK,        /* uploads: waiting for the device upload lock */
+    XS_FT_UP_HEAPS,       /* uploads: descriptor heap shadow sync (non write-watch part) */
+    XS_FT_UP_FULLSCAN,    /* uploads: full diff of placed UAV buffers without write watch */
+    XS_FT_UP_WW,          /* uploads: GetWriteWatch + per-page diff/upload */
+    XS_FT_UP_TEX,         /* uploads: xs_device_upload_placed_textures */
+    XS_FT_DEVLOCK_WAIT,   /* contended waits for the device lock (all threads) */
+    XS_FT_STAGE,          /* staging raw title memory at a bind: snapshots (hash + copy per call) and the calls of
+                           * xs_stage_mirror that could not be answered from the list's own notes */
+    XS_FT_STAGE_SYNC,     /* xs_stage_sync_lists: mirror slots brought up to date when lists are given to a queue */
+    XS_FT_SWEEP,          /* xs_device_sweep_host_copies: host copies of raw title textures that no descriptor names */
+    XS_FT_COUNT
+};
+extern LONG64 xs_ft_ticks[XS_FT_COUNT];
+extern LONG   xs_ft_calls[XS_FT_COUNT];
+static inline LONG64 xs_ft_now(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
+static inline void xs_ft_add(enum xs_ft_kind k, LONG64 t0)
+{
+    __atomic_fetch_add(&xs_ft_ticks[k], xs_ft_now() - t0, __ATOMIC_SEQ_CST);
+    InterlockedIncrement(&xs_ft_calls[k]);
+}
+struct xs_gp_rec { UINT64 epoch; LONG64 t_submit; };
+static inline void xs_dev_lock_enter(CRITICAL_SECTION *cs)
+{
+    if (!TryEnterCriticalSection(cs))
+    {
+        LONG64 t0 = xs_ft_now();
+        EnterCriticalSection(cs);
+        xs_ft_add(XS_FT_DEVLOCK_WAIT, t0);
+    }
+}
 #define XS_DESC_DIAG_SLOT     (XS_DESC_STRIDE_SLOT - 1u) /* debug: R32_UINT UAV diagnostic ring (XS_DIAG_TAGS) */
 #define XS_DIAG_WORDS         (1u << 20)
 
+/* [stage-shared-begin] Types of the staging code in resource.c. The marked parts are also compiled by the native
+ * test of that code (runtime/harvest/proto/stage/build.sh cuts them out by these marks). */
 #define XS_STAGE_CACHE_SIZE 16384u
 struct xs_stage_cache_entry
 {
@@ -326,7 +384,35 @@ struct xs_stage_cache_entry
     D3D12_GPU_VIRTUAL_ADDRESS host_va;
     UINT32                    wrap_gen;
     UINT32                    quarter;
+    LONG                      epoch;      /* dev->stage_epoch when the bytes were last hashed (see xs_stage_va_to_transient_ring) */
 };
+
+/* Mirror slots of title memory in the transient ring: one slot per (address, size) that every binder shares. A slot
+ * keeps its host address until its ring quarter is recycled, and is brought up to date in place when the lists that
+ * bound it are given to a queue: the console GPU reads bound memory when a list runs, not when it is bound.
+ * Used for the buffers behind descriptor heap slots (xs_stage_mirror in resource.c); addresses that are baked into
+ * a host list (root descriptors, vertex and index buffers) still get a snapshot per bind. */
+#define XS_STAGE_HASH_BITS 16u
+#define XS_STAGE_MAX_ENTS  (1u << 20)
+struct xs_stage_ent
+{
+    UINT64      key_va;      /* Xbox VA of the mirrored range (0 = free entry) */
+    const BYTE *src;         /* CPU address the bytes are read from */
+    UINT64      ring_off;    /* slot offset in the transient ring */
+    UINT64      h_lo, h_hi;  /* xs_hash128 of the first avail bytes of the slot, while hashed is set */
+    UINT64      sync_epoch;  /* lowest submit epoch the lists it was last brought up to date for can get (0 = none) */
+    UINT32      size;        /* slot bytes (<= 8 MiB) */
+    UINT32      avail;       /* bytes that were readable at the last copy; the rest of the slot is zero */
+    UINT32      quarter;     /* ring quarter of the slot */
+    UINT32      q_gen;       /* dev->transient_q_gen[quarter] when allocated (0 = free entry) */
+    UINT32      hash_next;   /* bucket chain / free list (0 = end) */
+    UINT32      q_next;      /* entries of the same quarter (0 = end) */
+    LONG        sync_serial; /* last xs_stage_sync_lists pass that looked at it */
+    UINT32      hashed;      /* h_lo/h_hi describe the slot */
+};
+/* A command list's note of a mirror slot it bound since Reset; valid while the quarter generation still matches. */
+struct xs_stage_ref { UINT64 key_va; const BYTE *src; UINT64 ring_off; UINT32 size, ent, q_gen, quarter; };
+/* [stage-shared-end] */
 
 #define XS_DESC_TOKEN_MAGIC 0x58534443u /* "XSDC" */
 #define XS_DESC_CBV_MAGIC   0x58534342u /* "XSCB" - 16-byte self-contained CBV token */
@@ -352,7 +438,9 @@ struct xs_retired_host_res
     UINT64          retire_frame, retire_epoch;
 };
 
-#define XS_MEM_POOL_COUNT 2u /* 0 = DEFAULT non-RT/DS textures, 1 = DEFAULT buffers */
+/* 0 = DEFAULT non-RT/DS textures, 1 = DEFAULT buffers, 2 = UPLOAD buffers (one host mapping per block) */
+#define XS_MEM_POOL_COUNT 3u
+#define XS_MEM_POOL_UPLOAD 2u
 struct xs_pool_range
 {
     UINT64 off;
@@ -364,6 +452,7 @@ struct xs_pool_block
     ID3D12Heap           *heap;
     UINT64                size;
     UINT64                used;
+    bool                  sysmem;      /* created past the video-memory budget: lives in system memory */
     struct xs_pool_range *free_ranges;
     UINT32                free_count;
     UINT32                free_cap;
@@ -385,6 +474,31 @@ struct xs_va_node
     UINT64              base;
     UINT64              size;
     struct xs_resource *res;
+    UINT64              seq;     /* registration order (newest wins on aliasing) */
+};
+
+/* Page-bucketed index over the VA registry: stabbing queries in O(1) instead of a scan of every node.
+ * A range is entered into every bucket it overlaps: 64 KiB buckets up to 8 MiB, 16 MiB buckets up to 1 GiB,
+ * a plain list beyond. Readers take only the SRW lock (shared); writers hold dev->lock and the SRW lock. */
+struct xs_va_index_ent
+{
+    UINT64              base;
+    UINT64              size;
+    struct xs_resource *res;
+    UINT64              seq;
+    UINT32              next;    /* 1-based entry index, 0 = end of chain */
+};
+#define XS_VAI_SMALL_BITS 20u
+#define XS_VAI_LARGE_BITS 16u
+struct xs_va_index
+{
+    SRWLOCK                 lock;
+    UINT32                 *small_heads;   /* key va >> 16 */
+    UINT32                 *large_heads;   /* key va >> 24 */
+    UINT32                  huge_head;
+    struct xs_va_index_ent *ents;          /* ents[0] unused */
+    UINT32                  ent_count, ent_cap, free_head;
+    UINT64                  seq;
 };
 
 /* ============================================================================
@@ -407,6 +521,7 @@ struct xs_device
     struct xs_va_node    *va_nodes;
     UINT32                va_count;
     UINT32                va_cap;
+    struct xs_va_index    va_index;
 
     /* Active descriptor heaps registry (for handle -> heap/index lookup) */
     struct xs_desc_heap **desc_heaps;
@@ -451,6 +566,37 @@ struct xs_device
     UINT32                     transient_q_gen[4];
     UINT32                     transient_q_dirty;
     struct xs_stage_cache_entry stage_cache[XS_STAGE_CACHE_SIZE];
+    /* XS_DUMP_TARGETS (debug): textures used as targets during the frame being collected (queue.c xs_dump_targets) */
+    volatile LONG              dump_collect;
+    struct xs_resource        *dump_set[768];
+    char                       dump_kind[768];
+    UINT32                     dump_seq[768];
+    LONG                       dump_count, dump_seq_next;
+    /* Queue order (queue.c): one lock orders every submission, hold and release of all title queues */
+    CRITICAL_SECTION           sched_lock;
+    ID3D12CommandQueue        *shared_host_queue;    /* the one host queue all direct/compute title queues submit to */
+    HANDLE                     sched_thread, sched_event;
+    volatile LONG              sched_held;           /* held entries on all queues */
+    ID3D12GraphicsCommandList6 *cl_pool[3][64];      /* closed host lists for cut pieces, by host type */
+    UINT32                     cl_pool_count[3];
+    LONG                       ws_waits, ws_cuts, ws_held, ws_rel_value, ws_rel_flight, ws_rel_present, ws_rel_age,
+                               ws_signals_held;      /* per frame, printed by FRAME_T */
+    ID3D12Resource            *rb_buf;               /* read-back ring (READBACK heap, mapped): GPU copies into title memory */
+    BYTE                      *rb_ptr;
+    UINT32                     rb_size;
+    volatile LONG              rb_head;
+    volatile LONG              stage_epoch;          /* bumped at every ExecuteCommandLists */
+    volatile LONG              stage_hits_fast, stage_hits_hash, stage_misses;  /* per-frame statistics */
+    LONG64                     stage_miss_bytes;
+    /* Mirror slots (struct xs_stage_ent), all under dev->lock */
+    struct xs_stage_ent       *stage_ents;           /* XS_STAGE_MAX_ENTS reserved, committed in steps; [0] unused */
+    UINT32                     stage_ent_count, stage_ent_commit, stage_free;
+    UINT32                    *stage_heads;          /* 1 << XS_STAGE_HASH_BITS bucket heads */
+    UINT32                     stage_q_head[4];      /* per ring quarter: the entries whose slot lies in it */
+    volatile LONG              stage_sync_serial;
+    volatile LONG              stage_n_memo, stage_n_shared, stage_n_new, stage_n_same, stage_n_copy, stage_n_stale,
+                               stage_n_recycle, stage_n_pending, stage_n_fault;   /* per frame, printed by FRAME_T */
+    LONG64                     stage_copy_bytes;
 
     /* Shared texture detile/upload staging ring buffer (used by xs_device_flush_dirty_placed_resources) */
     ID3D12Resource            *tex_upload_buf;
@@ -509,6 +655,10 @@ struct xs_device
     volatile LONG              frame_world_wait_ms;
     volatile LONG              frame_screen_wait_ms;
     volatile LONG              frame_pso_drops;
+    LONG64                     frame_pso_deadline;   /* tick (ms) until which draws of this frame may wait for pipelines; 0 = unset */
+    volatile LONG              frame_compute_wait_ms; /* time dispatches of this frame already waited for their pipelines */
+    LONG64                     last_present_ms;      /* tick of the last present (pipeline waits stop when it is too old) */
+    volatile LONG              frame_left_out;       /* dispatches of left-out passes this frame (not drops) */
     volatile LONG              precompile_enq[4];
     volatile LONG              precompile_done[4];
 
@@ -523,6 +673,16 @@ struct xs_device
     UINT32                     raw_cold_cursor;
     UINT64                     raw_va_min;
     UINT64                     raw_va_max;
+    /* ... and of when they go again (resource.c, xs_device_sweep_host_copies) */
+    UINT64                     raw_host_bytes[2];   /* host memory of the listed copies: [0] video, [1] system (dev->lock) */
+    ULONGLONG                  raw_sweep_ms;        /* tick of the last sweep */
+    volatile LONG              raw_sweep_busy;      /* a sweep is running */
+    UINT32                     raw_sweep_count;     /* sweeps so far */
+    UINT64                     raw_dropped;         /* copies dropped so far, and their host memory as above */
+    UINT64                     raw_dropped_bytes[2];
+    volatile LONG              raw_stat_new, raw_stat_hit;       /* since the last RAW_SWEEP line: copies made, and
+                                                                  * requests answered by a copy that was there */
+    volatile LONG              raw_stat_views[XS_RAW_AT_COUNT];  /* ... views of copies created, by place of the slot */
 
     /* Deferred host Vulkan resource release queue (prevents GPU MMU faults when title frees placed wrappers in-flight) */
     struct xs_retired_host_res *retired_res;
@@ -574,6 +734,7 @@ struct xs_resource
     void                     *uav_watch_alloc_base;
     bool                      uav_watch_active;
     bool                      uav_watch_initial;
+    UINT8                     uav_watch_retry;     /* submissions since the last attempt to (re)arm the write watch */
     void                     *xg_comp;
     UINT32                    xg_mips;
     UINT32                    xg_slices;
@@ -584,6 +745,14 @@ struct xs_resource
     bool                      is_raw_placed;
     bool                      in_raw_dirty_list;
     struct xs_resource       *raw_hash_next;
+    /* host copy of a raw title texture (is_raw_placed), see xs_device_sweep_host_copies in resource.c */
+    UINT32                    raw_index;          /* slot in dev->raw_placed_res[], ~0u = not listed (dev->lock) */
+    UINT8                     raw_zero_sweeps;    /* the last sweep found no descriptor entry naming it and nobody
+                                                   * asked for it since (dev->lock) */
+    bool                      raw_host_sysmem;    /* its host memory is in a system-memory pool block */
+    bool                      defer_host_release; /* xs_resource_free_body: the host image leaves through the retire queue */
+    ULONGLONG                 raw_touch_ms;       /* when it was made or last asked for (dev->lock) */
+    UINT64                    raw_host_bytes;     /* host memory it takes */
     bool                      is_tiled;
     bool                      owns_cpu_mem;
     bool                      cpu_dirty;
@@ -704,15 +873,21 @@ struct xs_pso
     struct xs_device                *dev;
     bool                             is_compute;
     bool                             is_mesh;
+    bool                             is_bvh_builder;      /* a program of the title's XboxBvhBuilder.dll (see xs_pso_create_compute) */
+    UINT8                            pass_class;          /* XS_PASS_* (see xs_pso_classify) */
+    bool                             stream_has_depth_state; /* the creation stream carried a depth-stencil subobject */
+    bool                             depth_bounds_enable; /* DEPTH_STENCIL1.DepthBoundsTestEnable */
     volatile LONG                    compile_done;
     bool                             compile_failed;
     bool                             unsafe;          /* a stage has UNHANDLED translation gaps (XS_STRICT) */
+    UINT32                           cs_group_threads[3]; /* compute: threads per group and dimension (0 = not read yet) */
     UINT32                           table_acc[96];   /* static table accesses of all stages (XS_KIND_CHECK) */
     UINT32                           table_acc_count;
     bool                             rect_compile_attempted;
     bool                             has_rect_gs;
     volatile LONG                    urgent_queued;
     volatile LONG                    rect_urgent_queued;
+    volatile LONG                    wait_gave_up;        /* a draw already waited for this pipeline and timed out */
     volatile LONG                    rect_compile_done;
     struct xs_root_sig              *rs;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC gfx_desc;
@@ -750,12 +925,48 @@ struct xs_cmd_alloc
     UINT32                  scratch_cap;
 };
 
-struct xs_dwrite { UINT64 va; UINT64 val; UINT32 size; };
+/* kind: 0 = store val; 1 = store the GPU clock, 2 = store the system clock (D3D12XBOX_WRITE_VALUE_BOP_FLAG_*
+ * timestamps: the value is the time at which the GPU got there) */
+struct xs_dwrite { UINT64 va; UINT64 val; UINT32 size; UINT32 kind; };
+
+/* Wait32BitValueX / Wait64BitValueX: the queue runs a list up to here and then stands until the value at the
+ * address compares true: (memory & mask) FUNC ref, FUNC = D3D12_COMPARISON_FUNC. The title orders the work of its
+ * queues this way (its lighting compute lists wait for a value the depth pass writes at the bottom of the pipe). */
+struct xs_gpu_wait { UINT64 va; UINT64 ref; UINT64 mask; UINT8 func; UINT8 size; };
+
+/* An earlier piece of a list that was cut at a wait: its own host list, the waits standing before it and the end of
+ * the timeline writes / read-backs recorded in it. The piece being recorded is xs_cmd_list.host_cl. */
+struct xs_cl_part
+{
+    ID3D12GraphicsCommandList6 *host_cl;
+    UINT32 wait_begin, wait_count;
+    UINT32 dw_end, rb_end;
+};
+
+/* Work a title queue was given that cannot run yet (see queue.c "Queue order"). */
+struct xs_held;
+bool xs_waits_enabled(void);
+ID3D12GraphicsCommandList6 *xs_device_get_host_list(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE host_type,
+        ID3D12CommandAllocator *alloc);
+void xs_device_put_host_list(struct xs_device *dev, ID3D12GraphicsCommandList6 *list, D3D12_COMMAND_LIST_TYPE host_type);
+UINT64 xs_gpu_clock_now(struct xs_device *dev);
+void xs_dump_note_target(struct xs_device *dev, struct xs_resource *res, char kind);
 struct xs_stg_rec { UINT64 ring_off; const void *src; UINT32 size; };
 extern __thread struct xs_cmd_list *xs_rec_cl;
 bool xs_stage_check_mode(void);
 void xs_queue_stage_check(struct xs_device *dev, struct xs_cmd_list *const *lists, UINT count);
-struct xs_dwrite_batch { UINT64 fence_value; struct xs_dwrite *w; UINT32 n; };
+/* Mirror slots (resource.c). xs_stage_cl is the list whose descriptor table bind runs on this thread: staging done
+ * for descriptor heap slots in that scope is noted in the list and brought up to date by xs_stage_sync_lists when
+ * the list is given to a queue; with no list set, a mirror slot is brought up to date at once. */
+extern __thread struct xs_cmd_list *xs_stage_cl;
+void xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists, UINT count);
+void xs_cl_sref_reset(struct xs_cmd_list *cl);
+void xs_cl_sref_merge(struct xs_cmd_list *cl, const struct xs_cmd_list *bundle);
+/* A GPU copy into title memory (texture-to-buffer copy): the host copies into the device's read-back ring at rb_off,
+ * and the bytes are put at the title's address when the list has run (see xs_cl_note_readback). */
+struct xs_readback { UINT64 title_va; UINT32 rb_off; UINT32 bytes; };
+struct xs_dwrite_batch { UINT64 fence_value; struct xs_dwrite *w; UINT32 n; struct xs_readback *rb; UINT32 rb_n; };
+void xs_apply_readback(struct xs_device *dev, const struct xs_readback *r);
 void xs_apply_va_write(struct xs_device *dev, UINT64 va, UINT64 val, UINT32 size);
 void xs_queue_defer_writes(struct xs_cmd_queue *q, struct xs_cmd_list *const *lists, UINT count);
 
@@ -804,6 +1015,7 @@ struct xs_cmd_list
     D3D12_GPU_VIRTUAL_ADDRESS    cur_vb_xbox_vas[16];
     D3D12_GPU_VIRTUAL_ADDRESS    cur_ib_xbox_va;
     DXGI_FORMAT                  cur_ib_fmt;
+    bool                         host_ib_set;      /* the host list has a usable index buffer bound */
     bool                         is_recording;
     bool                         pso_bound_on_host;
     bool                         rect_pso_bound_on_host;
@@ -813,14 +1025,42 @@ struct xs_cmd_list
         UINT32 h0, h1;
         UINT32 sz0, sz1;
         char   name[48];
-    } dbg_ops[512];
+    } dbg_ops[2048];
     UINT32                       dbg_op_count;
     UINT32                       ckpt_serial;     /* XS_CHECKPOINTS: GPU checkpoint markers */
     UINT32                      ckpt_args[3];
     struct xs_stg_rec          *stg;         /* XS_STAGE_CHECK: transient stagings recorded by this list */
     UINT32                      stg_count, stg_cap;
+    struct xs_stage_ref        *sref;        /* mirror slots this list bound since Reset (see xs_stage_sync_lists) */
+    UINT32                      sref_count, sref_cap;
+    UINT32                     *sref_idx;    /* open addressing over sref, value = index + 1 */
+    UINT32                      sref_idx_cap, sref_hits;
     struct xs_dwrite           *dw;          /* GPU-timeline memory writes (Write*BitValue*X), applied after completion */
     UINT32                      dw_count, dw_cap;
+    struct xs_readback         *rb;          /* GPU copies into title memory, landed after completion */
+    UINT32                      rb_count, rb_cap;
+    struct xs_gpu_wait         *waits;       /* Wait32/64BitValueX of this recording */
+    UINT32                      wait_count, wait_cap;
+    UINT32                      cur_wait_begin; /* first wait standing before the piece being recorded */
+    struct xs_cl_part          *parts;       /* closed earlier pieces (the list was cut at a wait) */
+    UINT32                      part_count, part_cap;
+    bool                        part_work;   /* the piece being recorded has work in it (not only state) */
+    bool                        host_detached; /* host_cl went to the queue with a held piece; Reset takes a new one */
+    /* XS_DUMP_TARGETS: what the list draws into, and the last pass that was logged */
+    struct xs_resource         *dump_rt[8], *dump_ds;
+    UINT32                      dump_nrt, dump_rt_gen, dump_logged_rt_gen;
+    const struct xs_pso        *dump_logged_pso;
+    D3D12_COMMAND_LIST_TYPE     host_type;
+    /* state the title set that a new host list needs again after a cut */
+    D3D12_INDEX_BUFFER_VIEW     cur_ib_view;
+    bool                        cur_ib_valid;
+    UINT32                      cur_vb_mask;
+    FLOAT                       cur_blend_factor[4];
+    bool                        cur_blend_factor_set;
+    UINT                        cur_stencil_ref;
+    bool                        cur_stencil_ref_set;
+    FLOAT                       cur_depth_bounds[2];
+    bool                        cur_depth_bounds_set;
     UINT32                       ckpt_count;
     char                        *ckpt_log;
     SIZE_T                       ckpt_len, ckpt_cap;
@@ -862,12 +1102,23 @@ struct xs_cmd_queue
     ID3D12Fence             *epoch_fence;      /* signalled with the device submit epoch after every submission */
     UINT64                   epoch_last;
     SRWLOCK                     epoch_lock;  /* serialises epoch increment + Signal (timeline must not go backwards) */
+    struct xs_held             *held_head, *held_tail; /* work given to this queue that waits (dev->sched_lock) */
+    UINT32                      held_count;
+    bool                        shares_host_queue; /* host_queue is the device's one queue for all title queues */
     ID3D12Fence                *dw_fence;    /* deferred GPU-timeline writes: completion fence */
     UINT64                      dw_val;
     CRITICAL_SECTION            dw_lock;
     struct xs_dwrite_batch     *dw_batches;
     UINT32                      dw_batch_count, dw_batch_cap;
     HANDLE                      dw_thread, dw_work_event;
+    /* GPU busy-time accounting (XS_GPU_PROF): one record per submission, completed by a waiter thread */
+    struct xs_gp_rec           *gp_ring;
+    UINT32                      gp_head, gp_tail;   /* ring indices (mod XS_GP_RING) */
+    CRITICAL_SECTION            gp_lock;
+    HANDLE                      gp_thread, gp_event;
+    LONG64                      gp_busy_ticks, gp_last_done;
+    LONG                        gp_subs, gp_pending;
+#define XS_GP_RING 8192
     UINT64                   present_fence_val;
     HANDLE                   present_event;
     UINT64                   present_count;
@@ -956,12 +1207,20 @@ HRESULT xs_resource_create_placed(struct xs_device *dev, struct xs_heap *heap, U
 struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va,
         const D3D12_RESOURCE_DESC *rdesc, DXGI_FORMAT view_fmt, UINT32 req_base_mip);
 void xs_device_release_raw_placed_resources(struct xs_device *dev);
+void xs_device_sweep_host_copies(struct xs_device *dev);
 void xs_device_mark_va_range_dirty(struct xs_device *dev, UINT64 dst_va, UINT64 len_bytes);
 void xs_device_retire_host_res(struct xs_device *dev, ID3D12Resource *res);
 void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all);
 void xs_device_destroy_mem_pools(struct xs_device *dev);
 HRESULT xs_heap_create(struct xs_device *dev, const D3D12_HEAP_DESC *desc, REFIID riid, void **out);
 struct xs_resource *xs_va_lookup(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va, UINT64 *offset_out);
+UINT32 xs_va_lookup_exact(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va, struct xs_resource **out, UINT32 cap);
+bool xs_bvh_builder_enabled(void);
+/* Pass classes of compute programs, from the names inside their containers (xs_pso_classify in device.c). */
+#define XS_PASS_LEFT_OUT      0x01u  /* never built, never run while the title's ray tracing has no structures */
+#define XS_PASS_RAY_MISS      0x02u  /* CS_RayMiss_<hash>: dropped for the opaque and transparent layers */
+#define XS_PASS_PROBE_RESOLVE 0x04u  /* CS_ScreenProbes_TemporalResolve: the indirect-light stand-in follows it */
+bool xs_pso_left_out(const struct xs_pso *p);
 bool xs_single_queue_mode(void);
 bool xs_shader_report_mode(void);
 int xs_shader_strict_mode(void);
@@ -971,6 +1230,12 @@ D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized(struct xs_device *dev, D3D12_GPU_V
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size);
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va);
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_uav(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va);
+/* The same translations for the buffers behind descriptor heap slots: title memory that has to be staged goes to a
+ * shared mirror slot (xs_stage_mirror) instead of a snapshot per call. */
+D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized_mirror(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
+        UINT64 byte_size);
+D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_mirror(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
+        UINT64 byte_size);
 D3D12_GPU_VIRTUAL_ADDRESS xs_stage_cpu_bytes(struct xs_device *dev, const void *src, UINT64 byte_size);
 struct xs_dirty_tex_item
 {

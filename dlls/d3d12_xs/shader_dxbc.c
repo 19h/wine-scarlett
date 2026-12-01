@@ -136,6 +136,26 @@ static void parse_sig_chunk(const BYTE *pay, SIZE_T size, bool is_v1,
     *count_out = out_n;
 }
 
+/* PSV0 = dword size + pipeline state validation runtime info. From its version 2 (48 bytes) on it carries the
+ * HLSL numthreads at +36/+40/+44, with the shader kind at +24. The FSSM stage record has the same thread
+ * count for a mesh program, but only this one is defined by a public format. */
+static void parse_psv0_mesh_threads(const BYTE *pay, SIZE_T size, struct xs_fssm_program *out)
+{
+    UINT32 info_size, x, y, z;
+    UINT64 n;
+
+    if (size < 4) return;
+    info_size = rd_u32(pay, 0);
+    if (info_size < 48 || info_size > size - 4) return;
+    if (pay[4 + 24] != 13) return; /* not a mesh shader */
+    x = rd_u32(pay, 4 + 36);
+    y = rd_u32(pay, 4 + 40);
+    z = rd_u32(pay, 4 + 44);
+    if (x > 0xffffu || y > 0xffffu || z > 0xffffu) return;
+    n = (UINT64)x * y * z;
+    if (n && n <= 0xffffu) out->ms_hlsl_threads = (UINT16)n;
+}
+
 static voidpf xs_zalloc(voidpf opaque, uInt items, uInt size)
 {
     return HeapAlloc(GetProcessHeap(), 0, (SIZE_T)items * size);
@@ -596,6 +616,7 @@ bool xs_dxbc_parse_fssm(const void *blob, SIZE_T size, enum xs_hw_stage expected
         else if (memcmp(tag, "OSG1", 4) == 0) parse_sig_chunk(pay, psize, true, out->outputs, &out->output_count);
         else if (memcmp(tag, "OSGN", 4) == 0 && !out->output_count) parse_sig_chunk(pay, psize, false, out->outputs, &out->output_count);
         else if (memcmp(tag, "PSG1", 4) == 0) parse_sig_chunk(pay, psize, true, out->prim_outputs, &out->prim_output_count);
+        else if (memcmp(tag, "PSV0", 4) == 0) parse_psv0_mesh_threads(pay, psize, out);
         else if (memcmp(tag, "HASH", 4) == 0 && psize >= 20) memcpy(out->hash, pay + 4, 16);
         else if (memcmp(tag, "DXIL", 4) == 0) { dxil_part = pay; dxil_size = psize; }
         else if (memcmp(tag, "ACCC", 4) == 0) { accc_part = pay; accc_size = psize; }

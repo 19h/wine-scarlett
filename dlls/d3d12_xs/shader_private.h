@@ -186,6 +186,9 @@ struct xs_fssm_program
     BYTE                       hash[16];
     bool                       is_raw_spirv;
     bool                       is_pc_dxbc;
+
+    /* MS: HLSL numthreads product from the container's runtime info (PSV0); 0 = container has none */
+    UINT16                     ms_hlsl_threads;
 };
 
 /* Parse DXBC / XDAT / XBCH / FSSM / FSPX shader blob into xs_fssm_program */
@@ -342,11 +345,13 @@ enum xs_spirv_gap_kind
 
 /* Pseudo encoding for translator-level approximations not tied to one instruction */
 #define XS_GAP_ENC_TRANSLATOR          0xf0u
-#define XS_GAP_OP_SHARED_LOOP_BUDGET   1u
+#define XS_GAP_OP_LOOP_CAP             1u  /* loop bounded by its stage's iteration cap (no constant trip count proven);
+                                            * count = such loops. A lane that reaches the cap leaves the program dead */
 #define XS_GAP_OP_ZERO_BUF_READ        2u  /* buffer read, descriptor provenance unknown: returns 0 */
 #define XS_GAP_OP_ZERO_BUF_WRITE       3u  /* buffer write dropped */
 #define XS_GAP_OP_ZERO_BUF_ATOMIC      4u  /* buffer atomic dropped */
 #define XS_GAP_OP_UNKNOWN_IMAGE        5u  /* image descriptor provenance unknown: heap slot 0 used */
+#define XS_GAP_OP_MESH_GROUP_LIMIT     6u  /* mesh group over 128 threads: group cut to 128, threads past it never run */
 
 struct xs_spirv_gap
 {

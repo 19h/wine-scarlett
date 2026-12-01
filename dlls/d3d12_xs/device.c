@@ -18,6 +18,7 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include <ctype.h>
 #include "d3d12_xs_private.h"
 #include "shader_private.h"
 
@@ -648,6 +649,123 @@ HRESULT xs_pso_create_graphics(struct xs_device *dev, const D3D12_GRAPHICS_PIPEL
     return S_OK;
 }
 
+static bool xs_addr_in_module(const void *addr, const WCHAR *name)
+{
+    HMODULE m = GetModuleHandleW(name);
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)m;
+    const IMAGE_NT_HEADERS *nt;
+    if (!m || !addr || dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    nt = (const IMAGE_NT_HEADERS *)((const BYTE *)m + dos->e_lfanew);
+    return (const BYTE *)addr >= (const BYTE *)m && (const BYTE *)addr < (const BYTE *)m + nt->OptionalHeader.SizeOfImage;
+}
+
+/* The title's ray tracing is its own software: XboxBvhBuilder.dll (shipped beside the executable) creates about
+ * 50 compute programs that build and refit acceleration structures in title memory through raw addresses, and the
+ * title's trace programs walk them. Nothing of that is described to the graphics API. Until title memory by address
+ * and exact partial thread groups exist here, these programs can only write garbage into the title's structures,
+ * so they are recognised (their bytecode lives in that DLL's image) and left out unless XS_BVH_BUILDER=1. With no
+ * structures every ray of the trace programs misses (see GFX10_ENC_FLAT in shader_spirv.c). */
+bool xs_bvh_builder_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("XS_BVH_BUILDER") ? 1 : 0;
+    return on;
+}
+
+/* Position of an ASCII name inside a shader container, or NULL (containers keep their source name and path). */
+static const BYTE *xs_blob_find(const struct xs_shader_blob *b, const char *needle)
+{
+    const BYTE *d = b->data, *end;
+    SIZE_T n = strlen(needle);
+    if (!d || b->size < n) return NULL;
+    for (end = d + b->size - n; d <= end; ++d)
+        if (*d == (BYTE)needle[0] && !memcmp(d, needle, n)) return d;
+    return NULL;
+}
+
+/* Which compute programs belong to the title's ray tracing, by the names in their containers.
+ * With no acceleration structures (the builder is off, see xs_bvh_builder_enabled) every ray misses, and:
+ * - the hit-shading programs (CS_RaytracingResolve, about a thousand variants, each seconds to build) shade
+ *   nothing: never built, never run;
+ * - the miss programs of the opaque and transparent layers (CS_RayMiss_<hash>, first root constant 0 or 1) would
+ *   paint sky light on every unresolved ray: dropped at dispatch; the water's layer is kept;
+ * - CS_DefragHeap_ComputeRelocations costs GPU time for nothing here, and the water's tiled light
+ *   (CS_TransmissionVolumetrics_Tiled) is written for 64-lane waves;
+ * - everything else of the family runs with its rays missing (leaving out e.g. CS_ScreenProbes_ActivateRays
+ *   makes the probes keep stale values);
+ * - CS_ScreenProbes_TemporalResolve writes the per-pixel indirect light: the stand-in follows it. */
+static void xs_pso_classify(struct xs_pso *p)
+{
+    const BYTE *m;
+    if (!p->is_compute || !p->cs.data) return;
+    if (!p->is_bvh_builder && xs_blob_find(&p->cs, "\\XboxBvhBuilder\\"))
+        p->is_bvh_builder = true;
+    if (xs_blob_find(&p->cs, "CS_RaytracingResolve") || xs_blob_find(&p->cs, "CS_DefragHeap_ComputeRelocations")
+            || xs_blob_find(&p->cs, "CS_TransmissionVolumetrics_Tiled"))
+        p->pass_class |= XS_PASS_LEFT_OUT;
+    /* CS_ScreenProbes_Inject does not come back here (GPU context-switch timeouts in scen389, scen395 and
+     * scen397; the checkpoints of scen397 name its dispatch of 14,400 groups): it walks lists other programs of
+     * the family build through by-address memory, which reads zero for now. Its output feeds the probe filters,
+     * whose result the stand-in replaces anyway. XS_PROBE_INJECT=1 runs it. To go once by-address loads work. */
+    if (xs_blob_find(&p->cs, "CS_ScreenProbes_Inject"))
+    {
+        static int s_run = -1;
+        if (s_run < 0) s_run = getenv("XS_PROBE_INJECT") ? 1 : 0;
+        if (!s_run) p->pass_class |= XS_PASS_LEFT_OUT;
+    }
+    if ((m = xs_blob_find(&p->cs, "CS_RayMiss_")) && m + 11 + 9 <= (const BYTE *)p->cs.data + p->cs.size)
+    {
+        UINT k;
+        for (k = 0; k < 8 && isxdigit(m[11 + k]); ++k) {}
+        if (k == 8 && m[19] == '_') p->pass_class |= XS_PASS_RAY_MISS;
+    }
+    if (xs_blob_find(&p->cs, "CS_ScreenProbes_TemporalResolve"))
+        p->pass_class |= XS_PASS_PROBE_RESOLVE;
+    if (p->is_bvh_builder || p->pass_class)
+    {
+        static LONG n_cls[4];
+        UINT c = p->is_bvh_builder ? 0 : (p->pass_class & XS_PASS_LEFT_OUT) ? 1 : (p->pass_class & XS_PASS_RAY_MISS) ? 2 : 3;
+        LONG n = InterlockedIncrement(&n_cls[c]);
+        static const char *const names[4] = { "structure builder", "left out", "ray miss", "probe resolve" };
+        if (n <= 2 || !(n & (n - 1)))
+            WARN("PASS_CLASS %s #%ld (%Iu bytes)%s\n", names[c], (long)n, (SIZE_T)p->cs.size,
+                    xs_pso_left_out(p) ? ": never built, never run" : "");
+    }
+}
+
+bool xs_pso_left_out(const struct xs_pso *p)
+{
+    return p && (p->is_bvh_builder || (p->pass_class & XS_PASS_LEFT_OUT)) && !xs_bvh_builder_enabled();
+}
+
+/* The title crashes on purpose (a store to address 0 at image+0x2215c35) when its main loop's heartbeat has not
+ * moved for 30 one-second ticks. Stalls of that length are normal here (cold driver compiles of several seconds
+ * each, a debugger or a capture tool), so its quit flag (bit 0 of the byte at image+0x71b6340, read right behind
+ * the trap) is set once, and only when the bytes at the trap are the ones of this build. XS_TITLE_WATCHDOG=1
+ * leaves the watchdog armed. */
+static void xs_disarm_title_watchdog(void)
+{
+    static const BYTE trap[] = { 0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    static const BYTE flag_read[] = { 0x8a, 0x0d, 0xf6, 0x06, 0xfa, 0x04 }; /* mov cl, [image+0x71b6340] */
+    BYTE *base = (BYTE *)GetModuleHandleW(NULL);
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+    const IMAGE_NT_HEADERS *nt;
+    DWORD old;
+    if (getenv("XS_TITLE_WATCHDOG") || !base || dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    nt = (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    if (nt->OptionalHeader.SizeOfImage < 0x71b6341u) return;
+    if (memcmp(base + 0x2215c35u, trap, sizeof(trap)) || memcmp(base + 0x2215c44u, flag_read, sizeof(flag_read)))
+    {
+        WARN("title hang watchdog not found at the expected place; left as it is\n");
+        return;
+    }
+    if (VirtualProtect(base + 0x71b6340u, 1, PAGE_READWRITE, &old))
+    {
+        base[0x71b6340u] |= 1;
+        WARN("title hang watchdog disarmed (XS_TITLE_WATCHDOG=1 keeps it)\n");
+    }
+}
+
 HRESULT xs_pso_create_compute(struct xs_device *dev, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc,
         REFIID riid, void **out)
 {
@@ -657,7 +775,15 @@ HRESULT xs_pso_create_compute(struct xs_device *dev, const D3D12_COMPUTE_PIPELIN
     if (!p) return E_OUTOFMEMORY;
     p->is_compute = true;
     p->cmp_desc = *desc;
+    if (xs_addr_in_module(desc->CS.pShaderBytecode, L"XboxBvhBuilder.dll"))
+        p->is_bvh_builder = true;
     copy_shader_blob(&desc->CS, &p->cs);
+    xs_pso_classify(p);
+    if (xs_pso_left_out(p))
+    {
+        *out = p;
+        return S_OK;
+    }
     xs_device_enqueue_precompile(dev, p);
     *out = p;
     return S_OK;
@@ -770,12 +896,20 @@ HRESULT xs_pso_create_stream(struct xs_device *dev, const D3D12_PIPELINE_STATE_S
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL:
             payload_size = sizeof(D3D12_DEPTH_STENCIL_DESC);
             if (payload_off + payload_size <= desc->SizeInBytes)
+            {
                 memcpy(&p->gfx_desc.DepthStencilState, ptr + payload_off, payload_size);
+                p->stream_has_depth_state = true;
+            }
             break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1:
             payload_size = sizeof(D3D12_DEPTH_STENCIL_DESC1);
             if (payload_off + payload_size <= desc->SizeInBytes)
+            {
                 memcpy(&p->gfx_desc.DepthStencilState, ptr + payload_off, sizeof(D3D12_DEPTH_STENCIL_DESC));
+                /* the depth-bounds test lives only in this form of the state (bounds: OMSetDepthBounds/X) */
+                p->depth_bounds_enable = !!((const D3D12_DEPTH_STENCIL_DESC1 *)(ptr + payload_off))->DepthBoundsTestEnable;
+                p->stream_has_depth_state = true;
+            }
             break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT:
             payload_off = (off + 4 + 7) & ~7ull;
@@ -832,7 +966,10 @@ HRESULT xs_pso_create_stream(struct xs_device *dev, const D3D12_PIPELINE_STATE_S
         case 26: /* D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2 */
             payload_size = sizeof(D3D12_DEPTH_STENCIL_DESC1) + 4;
             if (payload_off + sizeof(D3D12_DEPTH_STENCIL_DESC) <= desc->SizeInBytes)
+            {
                 memcpy(&p->gfx_desc.DepthStencilState, ptr + payload_off, sizeof(D3D12_DEPTH_STENCIL_DESC));
+                p->stream_has_depth_state = true;
+            }
             break;
         case 27: /* D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1 */
             payload_size = sizeof(D3D12_RASTERIZER_DESC);
@@ -853,7 +990,29 @@ HRESULT xs_pso_create_stream(struct xs_device *dev, const D3D12_PIPELINE_STATE_S
         off = (payload_off + payload_size + 7) & ~7ull;
     }
 
-    xs_device_enqueue_precompile(dev, p);
+    /* A stream with neither depth-stencil state nor a depth format means depth off. The preset above (test LESS,
+     * write all) would otherwise make the host test and write whatever depth target happens to be bound while a
+     * full-screen or lighting pass draws: pixels rejected, scene depth overwritten. */
+    if (!p->stream_has_depth_state && p->gfx_desc.DSVFormat == DXGI_FORMAT_UNKNOWN)
+    {
+        p->gfx_desc.DepthStencilState.DepthEnable = FALSE;
+        p->gfx_desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        p->gfx_desc.DepthStencilState.StencilEnable = FALSE;
+    }
+    if (p->depth_bounds_enable)
+    {
+        static LONG n_db;
+        LONG n = InterlockedIncrement(&n_db);
+        if (n <= 2 || !(n & (n - 1)))
+            WARN("pipeline #%ld with depth-bounds test (%s)\n", (long)n, p->ms.data ? "mesh" : p->vs.data ? "vertex" : "?");
+    }
+    if (p->is_compute)
+    {
+        if (xs_addr_in_module(p->cmp_desc.CS.pShaderBytecode, L"XboxBvhBuilder.dll")) p->is_bvh_builder = true;
+        xs_pso_classify(p);
+    }
+    if (!xs_pso_left_out(p))
+        xs_device_enqueue_precompile(dev, p);
     *out = p;
     return S_OK;
 }
@@ -1135,6 +1294,74 @@ static bool xs_pso_compile_stage(struct xs_pso *p, const void *data, SIZE_T size
     return ok;
 }
 
+/* Host pipeline from a graphics description. The plain description has no place for the depth-bounds test, so a
+ * pipeline whose creation stream asked for it (DEPTH_STENCIL1.DepthBoundsTestEnable; the title's light and decal
+ * volumes) is created through the stream form. */
+static HRESULT xs_host_create_graphics(struct xs_pso *p, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *gd,
+        ID3D12PipelineState **out)
+{
+    BYTE stream_buf[1280];
+    SIZE_T pos = 0;
+    D3D12_PIPELINE_STATE_STREAM_DESC sdesc;
+    D3D12_DEPTH_STENCIL_DESC1 ds1;
+    struct D3D12_RT_FORMAT_ARRAY rtf;
+    D3D12_SHADER_BYTECODE bc;
+    D3D12_INPUT_LAYOUT_DESC il = gd->InputLayout;
+    D3D12_BLEND_DESC blend = gd->BlendState;
+    D3D12_RASTERIZER_DESC rast = gd->RasterizerState;
+    DXGI_SAMPLE_DESC sd = gd->SampleDesc;
+    ID3D12RootSignature *rs = gd->pRootSignature;
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE topo = gd->PrimitiveTopologyType;
+    D3D12_INDEX_BUFFER_STRIP_CUT_VALUE cut = gd->IBStripCutValue;
+    DXGI_FORMAT dsv = gd->DSVFormat;
+    UINT mask = gd->SampleMask;
+
+    if (!p->depth_bounds_enable)
+        return ID3D12Device2_CreateGraphicsPipelineState(p->dev->host_dev, gd, &IID_ID3D12PipelineState, (void **)out);
+
+#define PUSH_GFX(type_enum, val_var) do { \
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE _t = (type_enum); \
+    SIZE_T _start = (sizeof(_t) + __alignof__(val_var) - 1u) & ~(SIZE_T)(__alignof__(val_var) - 1u); \
+    SIZE_T _pkt = (_start + sizeof(val_var) + sizeof(void *) - 1u) & ~(sizeof(void *) - 1u); \
+    if (pos + _pkt <= sizeof(stream_buf)) { \
+        memcpy(stream_buf + pos, &_t, sizeof(_t)); \
+        memcpy(stream_buf + pos + _start, &(val_var), sizeof(val_var)); \
+        pos += _pkt; \
+    } \
+} while (0)
+
+    memset(stream_buf, 0, sizeof(stream_buf));
+    memset(&rtf, 0, sizeof(rtf));
+    rtf.NumRenderTargets = gd->NumRenderTargets > 8 ? 8 : gd->NumRenderTargets;
+    memcpy(rtf.RTFormats, gd->RTVFormats, sizeof(rtf.RTFormats));
+    memset(&ds1, 0, sizeof(ds1));
+    memcpy(&ds1, &gd->DepthStencilState, sizeof(gd->DepthStencilState));
+    ds1.DepthBoundsTestEnable = TRUE;
+    if (!sd.Count) sd.Count = 1;
+
+    PUSH_GFX(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, rs);
+    bc = gd->VS; if (bc.pShaderBytecode) PUSH_GFX(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, bc);
+    bc = gd->PS; if (bc.pShaderBytecode) PUSH_GFX(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, bc);
+    bc = gd->GS; if (bc.pShaderBytecode) PUSH_GFX(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, bc);
+    bc = gd->HS; if (bc.pShaderBytecode) PUSH_GFX(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS, bc);
+    bc = gd->DS; if (bc.pShaderBytecode) PUSH_GFX(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS, bc);
+    PUSH_GFX(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend);
+    PUSH_GFX(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, mask);
+    PUSH_GFX(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, rast);
+    PUSH_GFX(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, ds1);
+    PUSH_GFX(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, il);
+    PUSH_GFX(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE, cut);
+    PUSH_GFX(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, topo);
+    PUSH_GFX(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, rtf);
+    if (dsv != DXGI_FORMAT_UNKNOWN) PUSH_GFX(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, dsv);
+    PUSH_GFX(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, sd);
+#undef PUSH_GFX
+
+    sdesc.SizeInBytes = pos;
+    sdesc.pPipelineStateSubobjectStream = stream_buf;
+    return ID3D12Device2_CreatePipelineState(p->dev->host_dev, &sdesc, &IID_ID3D12PipelineState, (void **)out);
+}
+
 static ID3D12PipelineState *materialize_graphics_pso(struct xs_pso *p, bool want_rect_gs, bool *built_rect_gs_out)
 {
     void *vs_spv = NULL, *ps_spv = NULL, *gs_spv = NULL;
@@ -1212,14 +1439,21 @@ static ID3D12PipelineState *materialize_graphics_pso(struct xs_pso *p, bool want
     gd.CachedPSO.pCachedBlob = NULL;
     gd.CachedPSO.CachedBlobSizeInBytes = 0;
 
-    hr = ID3D12Device2_CreateGraphicsPipelineState(p->dev->host_dev, &gd,
-            &IID_ID3D12PipelineState, (void **)&out_pso);
+    hr = xs_host_create_graphics(p, &gd, &out_pso);
     if (FAILED(hr) && gs_spv)
     {
         WARN("Graphics PSO with synthesized RECTLIST GS failed hr=%#x, retrying without GS\n", (unsigned)hr);
         gd.GS.pShaderBytecode = NULL;
         gd.GS.BytecodeLength = 0;
         if (built_rect_gs_out) *built_rect_gs_out = false;
+        hr = xs_host_create_graphics(p, &gd, &out_pso);
+    }
+    if (FAILED(hr) && p->depth_bounds_enable)
+    {
+        /* the host refuses the test (or the stream): better the pipeline without it than no pipeline */
+        static LONG s_logs;
+        if (InterlockedIncrement(&s_logs) <= 8)
+            WARN("pipeline with depth-bounds test refused by the host (hr=%#x), built without the test\n", (unsigned)hr);
         hr = ID3D12Device2_CreateGraphicsPipelineState(p->dev->host_dev, &gd,
                 &IID_ID3D12PipelineState, (void **)&out_pso);
     }
@@ -1277,6 +1511,7 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p)
     HRESULT hr;
     CRITICAL_SECTION *lk;
     ID3D12PipelineState *new_pso = NULL;
+    LONG64 ft0, fth = 0, host_ticks = 0;
     if (!p) return NULL;
     if (p->host_pso) return p->host_pso;
     lk = xs_pso_lock_for(p);
@@ -1287,6 +1522,7 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p)
         LeaveCriticalSection(lk);
         return res;
     }
+    ft0 = xs_ft_now();
 
     if (p->is_compute && p->cs.data && p->cs.size)
     {
@@ -1306,8 +1542,10 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p)
         }
         cd.CachedPSO.pCachedBlob = NULL;
         cd.CachedPSO.CachedBlobSizeInBytes = 0;
+        fth = xs_ft_now();
         hr = ID3D12Device2_CreateComputePipelineState(p->dev->host_dev, &cd,
                 &IID_ID3D12PipelineState, (void **)&new_pso);
+        host_ticks = xs_ft_now() - fth;
         if (cs_spv) HeapFree(GetProcessHeap(), 0, cs_spv);
         if (FAILED(hr))
         {
@@ -1389,14 +1627,26 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p)
         }
         PUSH_SUBOBJ(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend, __alignof__(blend));
         PUSH_SUBOBJ(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, rast, __alignof__(rast));
-        PUSH_SUBOBJ(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, ds, __alignof__(ds));
+        if (p->depth_bounds_enable)
+        {
+            /* only the DEPTH_STENCIL1 form can ask for the depth-bounds test */
+            D3D12_DEPTH_STENCIL_DESC1 ds1;
+            memset(&ds1, 0, sizeof(ds1));
+            memcpy(&ds1, &ds, sizeof(ds));
+            ds1.DepthBoundsTestEnable = TRUE;
+            PUSH_SUBOBJ(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, ds1, __alignof__(ds1));
+        }
+        else
+            PUSH_SUBOBJ(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, ds, __alignof__(ds));
         PUSH_SUBOBJ(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, sd, __alignof__(sd));
 #undef PUSH_SUBOBJ
 
         sdesc.SizeInBytes = pos;
         sdesc.pPipelineStateSubobjectStream = stream_buf;
+        fth = xs_ft_now();
         hr = ID3D12Device2_CreatePipelineState(p->dev->host_dev, &sdesc,
                 &IID_ID3D12PipelineState, (void **)&new_pso);
+        host_ticks = xs_ft_now() - fth;
         if (ms_spv) HeapFree(GetProcessHeap(), 0, ms_spv);
         if (ps_spv) HeapFree(GetProcessHeap(), 0, ps_spv);
         if (as_spv) HeapFree(GetProcessHeap(), 0, as_spv);
@@ -1421,6 +1671,31 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p)
     }
     InterlockedExchange(&p->compile_done, 1);
     LeaveCriticalSection(lk);
+    {
+        LONG64 total = xs_ft_now() - ft0;
+        LARGE_INTEGER fq;
+        static LONG s_slow_logs;
+        __atomic_fetch_add(&xs_ft_ticks[XS_FT_PSO_COMPILE], total, __ATOMIC_SEQ_CST);
+        InterlockedIncrement(&xs_ft_calls[XS_FT_PSO_COMPILE]);
+        if (host_ticks)
+        {
+            __atomic_fetch_add(&xs_ft_ticks[XS_FT_PSO_HOST], host_ticks, __ATOMIC_SEQ_CST);
+            InterlockedIncrement(&xs_ft_calls[XS_FT_PSO_HOST]);
+        }
+        QueryPerformanceFrequency(&fq);
+        if (total * 1000 / fq.QuadPart >= 1500 && InterlockedIncrement(&s_slow_logs) <= 200)
+        {
+            const struct xs_shader_blob *b0 = p->is_compute ? &p->cs : p->is_mesh ? &p->ms : &p->vs;
+            const BYTE *d0 = b0->data, *d1 = p->ps.data;
+            WARN("PSO_SLOW total=%I64dms host=%I64dms kind=%s h0=%02x%02x%02x%02x(%Iu) ps=%02x%02x%02x%02x(%Iu) in3d=%ld\n",
+                    total * 1000 / fq.QuadPart, host_ticks * 1000 / fq.QuadPart,
+                    p->is_compute ? "cs" : p->is_mesh ? "mesh" : "gfx",
+                    d0 && b0->size >= 8 ? d0[4] : 0, d0 && b0->size >= 8 ? d0[5] : 0, d0 && b0->size >= 8 ? d0[6] : 0,
+                    d0 && b0->size >= 8 ? d0[7] : 0, b0->size,
+                    d1 && p->ps.size >= 8 ? d1[4] : 0, d1 && p->ps.size >= 8 ? d1[5] : 0, d1 && p->ps.size >= 8 ? d1[6] : 0,
+                    d1 && p->ps.size >= 8 ? d1[7] : 0, p->ps.size, (long)p->dev->in_3d_world);
+        }
+    }
     EnterCriticalSection(&p->dev->pso_ready_lock);
     WakeAllConditionVariable(&p->dev->pso_ready_cv);
     LeaveCriticalSection(&p->dev->pso_ready_lock);
@@ -1535,7 +1810,7 @@ bool xs_device_ensure_indirect_clamp(struct xs_device *dev)
     if (dev->indirect_clamp_pso && dev->indirect_clamp_rs) return true;
     if (dev->indirect_clamp_attempted) return false;
 
-    EnterCriticalSection(&dev->lock);
+    xs_dev_lock_enter(&dev->lock);
     if (dev->indirect_clamp_pso && dev->indirect_clamp_rs)
     {
         LeaveCriticalSection(&dev->lock);
@@ -1633,7 +1908,7 @@ ID3D12PipelineState *xs_device_get_depth_copy_pso(struct xs_device *dev, bool is
 
     if (!dev || !dev->host_dev) return NULL;
 
-    EnterCriticalSection(&dev->lock);
+    xs_dev_lock_enter(&dev->lock);
     for (i = 0; i < dev->depth_copy_pso_count; ++i)
     {
         if (dev->depth_copy_psos[i].is_u16 == is_u16 && dev->depth_copy_psos[i].dsv_fmt == dsv_fmt)
@@ -1752,40 +2027,103 @@ ID3D12PipelineState *xs_device_get_depth_copy_pso(struct xs_device *dev, bool is
 
 void xs_device_on_frame_present(struct xs_device *dev)
 {
-    LONG drops;
+    LONG drops, left_out;
     if (!dev) return;
     InterlockedExchange(&dev->frame_world_wait_ms, 0);
     InterlockedExchange(&dev->frame_screen_wait_ms, 0);
+    InterlockedExchange(&dev->frame_compute_wait_ms, 0);
+    __atomic_store_n(&dev->frame_pso_deadline, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&dev->last_present_ms, (LONG64)GetTickCount64(), __ATOMIC_SEQ_CST);
     drops = InterlockedExchange(&dev->frame_pso_drops, 0);
+    left_out = InterlockedExchange(&dev->frame_left_out, 0);
     if (drops > 0)
     {
         static UINT64 last_log_frame = 0;
         if (dev->dbg_present_count - last_log_frame >= 5 || last_log_frame == 0)
         {
             last_log_frame = dev->dbg_present_count;
-            WARN("ASYNC_PSO frame=%I64u drops=%ld screen=%ld/%ld world=%ld/%ld\n",
-                    dev->dbg_present_count, drops,
+            WARN("ASYNC_PSO frame=%I64u drops=%ld left_out=%ld screen=%ld/%ld world=%ld/%ld\n",
+                    dev->dbg_present_count, drops, left_out,
                     dev->precompile_done[0], dev->precompile_enq[0],
                     dev->precompile_done[1], dev->precompile_enq[1]);
         }
     }
 }
 
+/* Wait for an asynchronously compiled pipeline.
+ * The title runs many passes exactly once (lighting tables at the world's first frame, bakes, compute passes at
+ * scene changes); a pass dropped while its pipeline compiles is never repeated and the result stays wrong for the
+ * scene. So draws and dispatches WAIT:
+ * - a compute dispatch waits until its pipeline exists, up to 3 s of such waits per frame, then 500 ms each;
+ * - graphics draws share one deadline per frame, 10 s after the first waiter (all recording threads together);
+ * - nobody waits once 20 s have passed since the last present, so that a frame always ends.
+ * Only then is the work dropped (and counted). XS_PSO_WAIT_MS / XS_PSO_WAIT_COMPUTE_MS override the two budgets. */
+static bool xs_pso_wait_ready(struct xs_device *dev, struct xs_pso *p, void * volatile *host_slot,
+        volatile LONG *done_flag, bool in_3d)
+{
+    ULONGLONG now = GetTickCount64(), deadline, t0;
+    LONG64 dl, ft0, last_present;
+    static int s_budget_gfx = -1, s_budget_cmp = -1;
+
+    (void)in_3d;
+    if (s_budget_gfx < 0)
+    {
+        const char *e = getenv("XS_PSO_WAIT_MS"), *c = getenv("XS_PSO_WAIT_COMPUTE_MS");
+        s_budget_gfx = e ? atoi(e) : 10000;
+        s_budget_cmp = c ? atoi(c) : 3000;
+    }
+    if (p->is_compute)
+    {
+        LONG used = InterlockedCompareExchange(&dev->frame_compute_wait_ms, 0, 0);
+        deadline = now + (ULONGLONG)(used < s_budget_cmp ? s_budget_cmp - used : 500);
+    }
+    else
+    {
+        dl = __atomic_load_n(&dev->frame_pso_deadline, __ATOMIC_SEQ_CST);
+        if (!dl)
+        {
+            LONG64 want = (LONG64)now + s_budget_gfx, expect = 0;
+            if (__atomic_compare_exchange_n(&dev->frame_pso_deadline, &expect, want, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                dl = want;
+            else
+                dl = expect;
+        }
+        deadline = (ULONGLONG)dl;
+    }
+    last_present = __atomic_load_n(&dev->last_present_ms, __ATOMIC_SEQ_CST);
+    if (last_present && deadline > (ULONGLONG)last_present + 20000ull)
+        deadline = (ULONGLONG)last_present + 20000ull;
+    if (now < deadline)
+    {
+        ft0 = xs_ft_now();
+        t0 = now;
+        EnterCriticalSection(&dev->pso_ready_lock);
+        while (!*host_slot && !InterlockedCompareExchange(done_flag, 0, 0))
+        {
+            now = GetTickCount64();
+            if (now >= deadline) break;
+            SleepConditionVariableCS(&dev->pso_ready_cv, &dev->pso_ready_lock, (DWORD)(deadline - now));
+        }
+        LeaveCriticalSection(&dev->pso_ready_lock);
+        xs_ft_add(XS_FT_PSO_WAIT, ft0);
+        if (p->is_compute)
+            InterlockedExchangeAdd(&dev->frame_compute_wait_ms, (LONG)(GetTickCount64() - t0));
+    }
+    return *host_slot || InterlockedCompareExchange(done_flag, 0, 0);
+}
+
 /* Async-backed PSO materialization:
- * - Fast path: already compiled -> lockless pointer return (0ns).
- * - Cold path: promote PSO to URGENT worker ring and wait within a per-frame budget
- *   (generous for menus/UI/lighting-LUT screen passes, capped at ~400ms/frame for 3D
- *   mesh/compute draws so RAGE's 5s render-thread watchdog is never tripped while
- *   16 background workers finish compiling the active scene pipelines). */
+ * - Fast path: already compiled -> lockless pointer return.
+ * - Cold path: promote the PSO to the urgent worker ring and wait within the frame's shared budget
+ *   (see xs_pso_wait_ready); on timeout the draw is dropped and the compile continues in the background. */
 ID3D12PipelineState *xs_pso_materialize(struct xs_pso *p)
 {
     struct xs_device *dev;
     ID3D12PipelineState *hp;
     bool is_screen, in_3d;
-    LONG used_ms, budget_ms, max_wait;
-    ULONGLONG t0, deadline;
 
     if (!p) return NULL;
+    if (xs_pso_left_out(p)) return NULL; /* never built (callers return before reaching this; belt and braces) */
     hp = InterlockedCompareExchangePointer((void * volatile *)&p->host_pso, NULL, NULL);
     if (hp) return hp;
     if (InterlockedCompareExchange(&p->compile_done, 0, 0))
@@ -1798,49 +2136,7 @@ ID3D12PipelineState *xs_pso_materialize(struct xs_pso *p)
     if (InterlockedCompareExchange(&p->urgent_queued, 1, 0) == 0)
         xs_device_enqueue_ring(dev, p, is_screen ? 0u : 1u, true);
 
-    if (!in_3d)
-    {
-        budget_ms = 2500;
-        used_ms = InterlockedCompareExchange(&dev->frame_screen_wait_ms, 0, 0);
-        max_wait = (used_ms < budget_ms) ? (budget_ms - used_ms) : 0;
-    }
-    else if (is_screen)
-    {
-        budget_ms = 1800;
-        used_ms = InterlockedCompareExchange(&dev->frame_screen_wait_ms, 0, 0);
-        max_wait = (used_ms < budget_ms) ? (budget_ms - used_ms) : 0;
-    }
-    else
-    {
-        budget_ms = 350;
-        used_ms = InterlockedCompareExchange(&dev->frame_world_wait_ms, 0, 0);
-        max_wait = (used_ms < budget_ms) ? (budget_ms - used_ms) : 0;
-        if (max_wait > 80) max_wait = 80;
-    }
-
-    if (max_wait > 0)
-    {
-        t0 = GetTickCount64();
-        deadline = t0 + (ULONGLONG)max_wait;
-        EnterCriticalSection(&dev->pso_ready_lock);
-        while (!p->host_pso && !InterlockedCompareExchange(&p->compile_done, 0, 0))
-        {
-            ULONGLONG now = GetTickCount64();
-            if (now >= deadline) break;
-            SleepConditionVariableCS(&dev->pso_ready_cv, &dev->pso_ready_lock, (DWORD)(deadline - now));
-        }
-        LeaveCriticalSection(&dev->pso_ready_lock);
-        {
-            LONG waited = (LONG)(GetTickCount64() - t0);
-            if (waited > 0)
-            {
-                if (!in_3d || is_screen)
-                    InterlockedExchangeAdd(&dev->frame_screen_wait_ms, waited);
-                else
-                    InterlockedExchangeAdd(&dev->frame_world_wait_ms, waited);
-            }
-        }
-    }
+    xs_pso_wait_ready(dev, p, (void * volatile *)&p->host_pso, &p->compile_done, in_3d);
 
     hp = InterlockedCompareExchangePointer((void * volatile *)&p->host_pso, NULL, NULL);
     if (hp) return hp;
@@ -1854,8 +2150,6 @@ ID3D12PipelineState *xs_pso_materialize_rect(struct xs_pso *p)
     struct xs_device *dev;
     ID3D12PipelineState *hp;
     bool in_3d;
-    LONG used_ms, budget_ms, max_wait;
-    ULONGLONG t0, deadline;
 
     if (!p || p->is_compute || p->is_mesh || !p->vs.data || !p->vs.size)
         return xs_pso_materialize(p);
@@ -1871,28 +2165,7 @@ ID3D12PipelineState *xs_pso_materialize_rect(struct xs_pso *p)
     if (InterlockedCompareExchange(&p->rect_urgent_queued, 1, 0) == 0)
         xs_device_enqueue_ring(dev, p, 0u, true);
 
-    budget_ms = in_3d ? 1800 : 2500;
-    used_ms = InterlockedCompareExchange(&dev->frame_screen_wait_ms, 0, 0);
-    max_wait = (used_ms < budget_ms) ? (budget_ms - used_ms) : 0;
-
-    if (max_wait > 0)
-    {
-        t0 = GetTickCount64();
-        deadline = t0 + (ULONGLONG)max_wait;
-        EnterCriticalSection(&dev->pso_ready_lock);
-        while (!p->host_rect_pso && !InterlockedCompareExchange(&p->rect_compile_done, 0, 0))
-        {
-            ULONGLONG now = GetTickCount64();
-            if (now >= deadline) break;
-            SleepConditionVariableCS(&dev->pso_ready_cv, &dev->pso_ready_lock, (DWORD)(deadline - now));
-        }
-        LeaveCriticalSection(&dev->pso_ready_lock);
-        {
-            LONG waited = (LONG)(GetTickCount64() - t0);
-            if (waited > 0)
-                InterlockedExchangeAdd(&dev->frame_screen_wait_ms, waited);
-        }
-    }
+    xs_pso_wait_ready(dev, p, (void * volatile *)&p->host_rect_pso, &p->rect_compile_done, in_3d);
 
     hp = InterlockedCompareExchangePointer((void * volatile *)&p->host_rect_pso, NULL, NULL);
     if (hp) return hp;
@@ -1994,9 +2267,14 @@ static DWORD WINAPI xs_precompile_worker_proc(void *arg)
 
 static void xs_device_enqueue_precompile(struct xs_device *dev, struct xs_pso *p)
 {
-    static int off = -1;
-    if (off < 0) off = getenv("XS_NO_PRECOMPILE") ? 1 : 0;
-    if (off || !dev || !p || InterlockedCompareExchange(&dev->in_3d_world, 0, 0))
+    /* The title creates about 84,000 pipelines while loading and draws with 2,000-4,000 of them. Building the
+     * others ahead fills the driver's queue and cache with pipelines nobody asks for (and kept 16 cores busy
+     * through the whole loading phase), so pipelines are built when a draw first needs them, and the driver's
+     * disk cache makes that cheap from the second run on. XS_PRECOMPILE=1: build mesh and compute pipelines
+     * speculatively while loading, as before. */
+    static int on = -1;
+    if (on < 0) on = getenv("XS_PRECOMPILE") ? 1 : 0;
+    if (!on || !dev || !p || InterlockedCompareExchange(&dev->in_3d_world, 0, 0))
         return;
     /* Only speculatively warm mesh & compute PSOs during loading; regular graphics PSOs
      * compile on first use in <20ms via URGENT rings without bloating the 84k queue. */
@@ -2290,6 +2568,11 @@ void xs_device_release(struct xs_device *dev)
         if (dev->host_dev) ID3D12Device2_Release(dev->host_dev);
         if (dev->host_dev0) ID3D12Device_Release(dev->host_dev0);
         if (dev->va_nodes) HeapFree(GetProcessHeap(), 0, dev->va_nodes);
+        if (dev->va_index.ents) HeapFree(GetProcessHeap(), 0, dev->va_index.ents);
+        if (dev->va_index.small_heads) VirtualFree(dev->va_index.small_heads, 0, MEM_RELEASE);
+        if (dev->va_index.large_heads) VirtualFree(dev->va_index.large_heads, 0, MEM_RELEASE);
+        if (dev->stage_ents) VirtualFree(dev->stage_ents, 0, MEM_RELEASE);   /* mirror slots of title memory */
+        if (dev->stage_heads) VirtualFree(dev->stage_heads, 0, MEM_RELEASE);
         if (dev->desc_heaps) HeapFree(GetProcessHeap(), 0, dev->desc_heaps);
         xs_priv_destroy(&dev->priv);
         {
@@ -3407,10 +3690,12 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     xs_priv_init(&dev->priv);
     InitializeCriticalSection(&dev->lock);
     InitializeCriticalSection(&dev->upload_lock);
+    InitializeCriticalSection(&dev->sched_lock);
     InitializeCriticalSection(&dev->desc_lock);
     InitializeCriticalSection(&dev->pool_lock);
     dev->mem_pools[0].heap_flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
     dev->mem_pools[1].heap_flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+    dev->mem_pools[XS_MEM_POOL_UPLOAD].heap_flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
     {
         UINT pi;
         for (pi = 0; pi < ARRAY_SIZE(dev->pso_locks); ++pi)
@@ -3453,6 +3738,7 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     }
 
     dev->direct_heap_rs = create_direct_heap_fallback_rs(dev);
+    xs_disarm_title_watchdog();
 
     {
         UINT ti;
@@ -3462,7 +3748,10 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
             dev->precompile_args[ti].dev = dev;
             /* 0..1: dedicated screen/urgent only; 2..11: urgent + mesh precompile; 12..15: urgent + cs precompile */
             dev->precompile_args[ti].role = (ti < 2u) ? 0u : ((ti >= 12u) ? 2u : 1u);
-            h = CreateThread(NULL, 0, xs_precompile_worker_proc, &dev->precompile_args[ti], 0, NULL);
+            /* The driver's shader compiler recurses deeply on large translated shaders: give it far more than
+             * the title's 1 MiB default stack. */
+            h = CreateThread(NULL, 64u * 1024u * 1024u, xs_precompile_worker_proc, &dev->precompile_args[ti],
+                    STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
             if (h) dev->precompile_threads[dev->precompile_thread_count++] = h;
         }
         if (getenv("XS_CHECKPOINTS"))

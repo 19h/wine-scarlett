@@ -300,6 +300,21 @@ struct xs_desc_entry
 
 #define XS_DESC_HEAP_HOST_MAX 999936u
 #define XS_DESC_STRIDE_SLOT   999935u
+/* Scarlett heaps can be larger than the host Vulkan limit (NVIDIA: 2^20 per descriptor type). Slots below
+ * XS_DESC_RING_BASE are identity-mapped; above it, 256-slot pages are mapped on demand into the host pool
+ * [XS_DESC_RING_BASE, XS_DESC_NULL_PAGE * 256) through a page table stored in the stride buffer at element
+ * XS_DESC_STRIDE_SLOT + xbox_page. Unmapped pages resolve to XS_DESC_NULL_PAGE (null descriptors). */
+#define XS_DESC_PAGE_SHIFT    8u
+#define XS_DESC_RING_BASE     491520u
+#define XS_DESC_RING_PAGE0    (XS_DESC_RING_BASE >> XS_DESC_PAGE_SHIFT)            /* 1920 */
+#define XS_DESC_NULL_PAGE     ((XS_DESC_STRIDE_SLOT >> XS_DESC_PAGE_SHIFT) - 1u)    /* 3904 */
+#define XS_DESC_POOL_PAGES    (XS_DESC_NULL_PAGE - XS_DESC_RING_PAGE0)              /* 1984 */
+#define XS_DESC_MAX_XBOX_PAGES 8192u /* covers Xbox heaps up to 2M descriptors */
+/* stride buffer: [0, STRIDE_SLOT) strides | page table (Xbox page -> host page) | reverse (host pool page -> Xbox page, +1 null) */
+#define XS_DESC_REV_BASE      (XS_DESC_STRIDE_SLOT + XS_DESC_MAX_XBOX_PAGES)
+#define XS_DESC_STRIDE_ELEMS  (XS_DESC_REV_BASE + XS_DESC_POOL_PAGES + 1u)
+#define XS_DESC_DIAG_SLOT     (XS_DESC_STRIDE_SLOT - 1u) /* debug: R32_UINT UAV diagnostic ring (XS_DIAG_TAGS) */
+#define XS_DIAG_WORDS         (1u << 20)
 
 #define XS_STAGE_CACHE_SIZE 16384u
 struct xs_stage_cache_entry
@@ -334,6 +349,7 @@ struct xs_retired_host_res
     UINT64          pool_off;
     UINT64          pool_size;
     ULONGLONG       retire_ms;
+    UINT64          retire_frame, retire_epoch;
 };
 
 #define XS_MEM_POOL_COUNT 2u /* 0 = DEFAULT non-RT/DS textures, 1 = DEFAULT buffers */
@@ -394,6 +410,13 @@ struct xs_device
 
     /* Active descriptor heaps registry (for handle -> heap/index lookup) */
     struct xs_desc_heap **desc_heaps;
+    struct xs_cmd_queue  *epoch_queues[16];
+    LONG                  epoch_queue_count;
+    LONG64                submit_epoch;
+    LONG64                vram_placed_bytes; /* device-local bytes backing title resources (budgeted) */
+    ID3D12Resource       *diag_buf;          /* XS_DIAG_TAGS: CPU-readable R32_UINT ring */
+    UINT32               *diag_ptr;
+    UINT32                diag_read;
     UINT32                desc_heap_count;
     UINT32                desc_heap_cap;
 
@@ -436,6 +459,15 @@ struct xs_device
     ID3D12RootSignature       *indirect_clamp_rs;
     ID3D12PipelineState       *indirect_clamp_pso;
     bool                       indirect_clamp_attempted;
+    ID3D12RootSignature       *depth_copy_rs;
+    struct {
+        bool                   is_u16;
+        DXGI_FORMAT            dsv_fmt;
+        ID3D12PipelineState   *pso;
+    }                          depth_copy_psos[8];
+    UINT32                     depth_copy_pso_count;
+    struct xs_resource        *depth_twins[64];
+    UINT32                     depth_twin_count;
     struct {
         ID3D12Resource        *host_res;
         UINT64                 size;
@@ -523,9 +555,14 @@ struct xs_resource
     ID3D12Resource           *uav_depth_twin;
     DXGI_FORMAT               uav_depth_twin_fmt;
     ID3D12Resource           *uav_stencil_twin;
+    ID3D12DescriptorHeap     *uav_depth_twin_srv_heap;
+    ID3D12DescriptorHeap     *uav_depth_dsv_heap;
+    volatile LONG             uav_twin_dirty; /* bit 0: depth twin written, bit 1: stencil twin written */
     D3D12_RESOURCE_DESC       host_desc;
     UINT32                    host_base_mip;
     bool                      host_is_pooled;
+    UINT64                    vram_bytes;      /* device-local bytes charged to dev->vram_placed_bytes */
+    bool                      host_in_sysmem;  /* backed by system memory (VRAM budget exceeded) */
     UINT8                     host_pool_idx;
     UINT32                    host_pool_block;
     UINT64                    host_pool_off;
@@ -592,6 +629,15 @@ struct xs_desc_heap
     D3D12_GPU_DESCRIPTOR_HANDLE host_gpu_start;
     ID3D12Resource             *stride_buf;
     UINT32                     *stride_ptr;
+    UINT16                     *ring_pt;          /* xbox page -> host page (0 = unmapped), paged heaps only */
+    UINT16                     *pool_owner;       /* pool page -> xbox page + 1 (0 = free) */
+    UINT32                     *pool_touch;       /* pool page -> last frame touched */
+    UINT64                     *pool_touch_epoch; /* pool page -> device submit epoch when last touched */
+    UINT32                      pool_cursor;
+    SRWLOCK                     page_lock;        /* leaf lock: never take another lock while holding it */
+    UINT16                     *pending_pages;    /* newly (re)mapped xbox pages awaiting population */
+    UINT32                      pending_count;
+    ID3D12DescriptorHeap       *null_page_src;    /* 256 null CBVs used to initialise newly mapped pages */
     UINT32                      border_color_table[4];
 };
 
@@ -660,6 +706,9 @@ struct xs_pso
     bool                             is_mesh;
     volatile LONG                    compile_done;
     bool                             compile_failed;
+    bool                             unsafe;          /* a stage has UNHANDLED translation gaps (XS_STRICT) */
+    UINT32                           table_acc[96];   /* static table accesses of all stages (XS_KIND_CHECK) */
+    UINT32                           table_acc_count;
     bool                             rect_compile_attempted;
     bool                             has_rect_gs;
     volatile LONG                    urgent_queued;
@@ -701,6 +750,15 @@ struct xs_cmd_alloc
     UINT32                  scratch_cap;
 };
 
+struct xs_dwrite { UINT64 va; UINT64 val; UINT32 size; };
+struct xs_stg_rec { UINT64 ring_off; const void *src; UINT32 size; };
+extern __thread struct xs_cmd_list *xs_rec_cl;
+bool xs_stage_check_mode(void);
+void xs_queue_stage_check(struct xs_device *dev, struct xs_cmd_list *const *lists, UINT count);
+struct xs_dwrite_batch { UINT64 fence_value; struct xs_dwrite *w; UINT32 n; };
+void xs_apply_va_write(struct xs_device *dev, UINT64 va, UINT64 val, UINT32 size);
+void xs_queue_defer_writes(struct xs_cmd_queue *q, struct xs_cmd_list *const *lists, UINT count);
+
 struct xs_cmd_list
 {
     struct xs_unknown_hdr   hdr;                  /* +0x00 */
@@ -733,6 +791,15 @@ struct xs_cmd_list
     bool                         gfx_ud_dirty;
     bool                         cmp_ud_dirty;
     D3D12_PRIMITIVE_TOPOLOGY     cur_topology;
+    D3D12_VIEWPORT               cur_viewports[16];
+    UINT                         cur_viewport_count;
+    D3D12_RECT                   cur_scissors[16];
+    UINT                         cur_scissor_count;
+    D3D12_CPU_DESCRIPTOR_HANDLE  cur_host_rtvs[8];
+    UINT                         cur_host_rtv_count;
+    BOOL                         cur_host_rtv_single;
+    D3D12_CPU_DESCRIPTOR_HANDLE  cur_host_dsv;
+    bool                         cur_has_host_dsv;
     D3D12_VERTEX_BUFFER_VIEW     cur_vbs[16];
     D3D12_GPU_VIRTUAL_ADDRESS    cur_vb_xbox_vas[16];
     D3D12_GPU_VIRTUAL_ADDRESS    cur_ib_xbox_va;
@@ -748,7 +815,23 @@ struct xs_cmd_list
         char   name[48];
     } dbg_ops[512];
     UINT32                       dbg_op_count;
+    UINT32                       ckpt_serial;     /* XS_CHECKPOINTS: GPU checkpoint markers */
+    UINT32                      ckpt_args[3];
+    struct xs_stg_rec          *stg;         /* XS_STAGE_CHECK: transient stagings recorded by this list */
+    UINT32                      stg_count, stg_cap;
+    struct xs_dwrite           *dw;          /* GPU-timeline memory writes (Write*BitValue*X), applied after completion */
+    UINT32                      dw_count, dw_cap;
+    UINT32                       ckpt_count;
+    char                        *ckpt_log;
+    SIZE_T                       ckpt_len, ckpt_cap;
+    struct xs_resource          *twin_last_res;   /* last depth/stencil twin resource transitioned as a whole */
+    D3D12_RESOURCE_STATES        twin_last_state; /* host state twin_last_res was left in */
+    ID3D12QueryHeap             *dbg_ts_heap;   /* XS_OP_TIMING (debug) */
+    ID3D12Resource              *dbg_ts_buf;
+    UINT32                       dbg_ts_count;
+    ID3D12Resource              *dbg_bc_buf;    /* XS_BREADCRUMB (debug) readback marker */
     UINT32                       dbg_cmp_tbl_idx[8];
+    UINT32                       dbg_gfx_tbl_idx[8];
     UINT32                       dbg_cmp_tbl_sync[8];
 };
 C_ASSERT(offsetof(struct xs_cmd_list, m_Type) == 0x10);
@@ -776,6 +859,15 @@ struct xs_cmd_queue
     ID3D12CommandAllocator  *present_alloc;
     ID3D12GraphicsCommandList *present_cl;
     ID3D12Fence             *present_fence;
+    ID3D12Fence             *epoch_fence;      /* signalled with the device submit epoch after every submission */
+    UINT64                   epoch_last;
+    SRWLOCK                     epoch_lock;  /* serialises epoch increment + Signal (timeline must not go backwards) */
+    ID3D12Fence                *dw_fence;    /* deferred GPU-timeline writes: completion fence */
+    UINT64                      dw_val;
+    CRITICAL_SECTION            dw_lock;
+    struct xs_dwrite_batch     *dw_batches;
+    UINT32                      dw_batch_count, dw_batch_cap;
+    HANDLE                      dw_thread, dw_work_event;
     UINT64                   present_fence_val;
     HANDLE                   present_event;
     UINT64                   present_count;
@@ -870,6 +962,11 @@ void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all);
 void xs_device_destroy_mem_pools(struct xs_device *dev);
 HRESULT xs_heap_create(struct xs_device *dev, const D3D12_HEAP_DESC *desc, REFIID riid, void **out);
 struct xs_resource *xs_va_lookup(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va, UINT64 *offset_out);
+bool xs_single_queue_mode(void);
+bool xs_shader_report_mode(void);
+int xs_shader_strict_mode(void);
+UINT32 xs_cl_dbg_read_breadcrumb(struct xs_cmd_list *cl);
+void xs_cl_dbg_poison_breadcrumb(struct xs_cmd_list *cl);
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size);
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size);
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va);
@@ -932,6 +1029,8 @@ ID3D12PipelineState *xs_pso_materialize(struct xs_pso *pso);
 ID3D12PipelineState *xs_pso_materialize_rect(struct xs_pso *pso);
 void xs_device_on_frame_present(struct xs_device *dev);
 bool xs_device_ensure_indirect_clamp(struct xs_device *dev);
+ID3D12PipelineState *xs_device_get_depth_copy_pso(struct xs_device *dev, bool is_u16,
+        DXGI_FORMAT dsv_fmt, ID3D12RootSignature **rs_out);
 HRESULT xs_query_heap_create(struct xs_device *dev, const D3D12_QUERY_HEAP_DESC *desc, REFIID riid, void **out);
 HRESULT xs_cmd_sig_create(struct xs_device *dev, const D3D12_COMMAND_SIGNATURE_DESC *desc, struct xs_root_sig *rs, REFIID riid, void **out);
 HRESULT xs_state_obj_create(struct xs_device *dev, REFIID riid, void **out);
@@ -945,6 +1044,13 @@ HRESULT xs_host_D3D12SerializeVersionedRootSignature(const D3D12_VERSIONED_ROOT_
         ID3DBlob **blob, ID3DBlob **err);
 HRESULT xs_host_D3D12CreateRootSignatureDeserializer(const void *src, SIZE_T size, REFIID riid, void **out);
 HRESULT xs_host_D3D12CreateVersionedRootSignatureDeserializer(const void *src, SIZE_T size, REFIID riid, void **out);
+void xs_root_sig_sanitize(BYTE *buf, SIZE_T size, D3D12_ROOT_SIGNATURE_FLAGS *orig_flags_out);
+void xs_root_sig_parse(struct xs_root_sig *rs, const BYTE *sanitized, SIZE_T size);
+void xs_desc_flush_pending_pages(struct xs_device *dev, struct xs_desc_heap *h);
+UINT64 xs_device_gpu_safe_epoch(struct xs_device *dev);
+void xs_diag_dump(struct xs_device *dev);
+void xs_dbg_alloc_dump(void);
+void xs_raw_va_mirror(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va);
 HRESULT xs_host_D3D12GetDebugInterface(REFIID riid, void **out);
 
 /* xg_xs imports used for detiling placed textures */

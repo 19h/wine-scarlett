@@ -362,6 +362,7 @@ static ULONG WINAPI xs_cq_Release(struct xs_cmd_queue *q)
         if (q->present_cl) ID3D12GraphicsCommandList_Release(q->present_cl);
         if (q->present_alloc) ID3D12CommandAllocator_Release(q->present_alloc);
         if (q->present_fence) ID3D12Fence_Release(q->present_fence);
+        if (q->epoch_fence) ID3D12Fence_Release(q->epoch_fence);
         if (q->present_event) CloseHandle(q->present_event);
         if (q->host_queue) ID3D12CommandQueue_Release(q->host_queue);
         DeleteCriticalSection(&q->sc_lock);
@@ -394,6 +395,163 @@ static void WINAPI xs_cq_CopyTileMappings(struct xs_cmd_queue *q, struct xs_reso
         const D3D12_TILED_RESOURCE_COORDINATE *dc, struct xs_resource *sr,
         const D3D12_TILED_RESOURCE_COORDINATE *sc, const D3D12_TILE_REGION_SIZE *rs,
         D3D12_TILE_MAPPING_FLAGS fl) {}
+
+
+/* XS_OP_TIMING (debug): print the slowest ops of a synchronously executed command list. */
+/* XS_SINGLE_QUEUE=1 (diagnostic): run Xbox async-compute queues on the host DIRECT queue family, so all
+ * GPU work executes in one serial stream and a hang can be attributed unambiguously. */
+bool xs_single_queue_mode(void)
+{
+    static int mode = -1;
+    if (mode < 0) { const char *e = getenv("XS_SINGLE_QUEUE"); mode = (e && e[0] && e[0] != '0') ? 1 : 0; }
+    return mode;
+}
+
+static void xs_queue_dump_op_timing(struct xs_cmd_queue *q, struct xs_cmd_list *cl)
+{
+    static LONG s_logs = 0;
+    static int s_min_ms = -1;
+    UINT64 freq = 0, *ts = NULL, total;
+    D3D12_RANGE rr;
+    UINT32 n = cl->dbg_ts_count, k, j, top[16], ntop = 0;
+    double ms;
+
+    if (s_min_ms < 0) { const char *e = getenv("XS_OP_TIMING"); s_min_ms = (e && atoi(e) > 0) ? atoi(e) : 20; }
+    if (FAILED(ID3D12CommandQueue_GetTimestampFrequency(q->host_queue, &freq)) || !freq) return;
+    rr.Begin = 0; rr.End = (n + 1) * sizeof(UINT64);
+    if (FAILED(ID3D12Resource_Map(cl->dbg_ts_buf, 0, &rr, (void **)&ts)) || !ts) return;
+    total = (ts[n] > ts[0]) ? ts[n] - ts[0] : 0;
+    ms = (double)total * 1000.0 / (double)freq;
+    if (ms >= s_min_ms && InterlockedIncrement(&s_logs) <= 40)
+    {
+        for (k = 0; k < n; ++k)
+        {
+            UINT64 dk = ts[k + 1] > ts[k] ? ts[k + 1] - ts[k] : 0;
+            for (j = 0; j < ntop; ++j)
+            {
+                UINT64 dj = ts[top[j] + 1] > ts[top[j]] ? ts[top[j] + 1] - ts[top[j]] : 0;
+                if (dk > dj) break;
+            }
+            if (j >= ARRAY_SIZE(top)) continue;
+            if (ntop < ARRAY_SIZE(top)) ntop++;
+            memmove(&top[j + 1], &top[j], (ntop - 1 - j) * sizeof(top[0]));
+            top[j] = k;
+        }
+        WARN("OP_TIMING qtype=%u f=%I64u cl=%p ops=%u gpu=%.2fms\n", (UINT)q->m_Type,
+                q->dev->dbg_present_count, cl, cl->dbg_op_count, ms);
+        for (j = 0; j < ntop && j < 8; ++j)
+        {
+            k = top[j];
+            WARN("  OPT[%u] %.2fms: %c (%u,%u,%u) h0=%08x(%u) h1=%08x(%u) %s\n", k,
+                    (double)(ts[k + 1] - ts[k]) * 1000.0 / (double)freq,
+                    cl->dbg_ops[k].kind, cl->dbg_ops[k].a, cl->dbg_ops[k].b, cl->dbg_ops[k].c,
+                    cl->dbg_ops[k].h0, cl->dbg_ops[k].sz0, cl->dbg_ops[k].h1, cl->dbg_ops[k].sz1,
+                    cl->dbg_ops[k].name);
+        }
+    }
+    rr.End = 0;
+    ID3D12Resource_Unmap(cl->dbg_ts_buf, 0, &rr);
+}
+
+/* Highest device submit epoch E such that every submission with epoch <= E has completed on all queues
+ * (idle queues do not constrain). Used to recycle per-frame resources only after the GPU is done. */
+UINT64 xs_device_gpu_safe_epoch(struct xs_device *dev)
+{
+    UINT64 safe = (UINT64)dev->submit_epoch;
+    LONG i, n = dev->epoch_queue_count < (LONG)ARRAY_SIZE(dev->epoch_queues) ? dev->epoch_queue_count : (LONG)ARRAY_SIZE(dev->epoch_queues);
+    for (i = 0; i < n; ++i)
+    {
+        struct xs_cmd_queue *q = dev->epoch_queues[i];
+        UINT64 done;
+        if (!q || !q->epoch_fence || !q->epoch_last) continue;
+        done = ID3D12Fence_GetCompletedValue(q->epoch_fence);
+        if (done >= q->epoch_last) continue;
+        if (done < safe) safe = done;
+    }
+    return safe;
+}
+
+
+/* Deferred GPU-timeline writes (see record_va_write): applied in submission order once the queue's dw_fence passes. */
+static DWORD WINAPI xs_dw_worker_proc(void *arg)
+{
+    struct xs_cmd_queue *q = arg;
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    for (;;)
+    {
+        struct xs_dwrite_batch b;
+        UINT32 i;
+        EnterCriticalSection(&q->dw_lock);
+        if (!q->dw_batch_count)
+        {
+            LeaveCriticalSection(&q->dw_lock);
+            WaitForSingleObject(q->dw_work_event, INFINITE);
+            continue;
+        }
+        b = q->dw_batches[0];
+        LeaveCriticalSection(&q->dw_lock);
+        if (ID3D12Fence_GetCompletedValue(q->dw_fence) < b.fence_value)
+        {
+            if (ev && SUCCEEDED(ID3D12Fence_SetEventOnCompletion(q->dw_fence, b.fence_value, ev)))
+                WaitForSingleObject(ev, INFINITE);
+            else
+                while (ID3D12Fence_GetCompletedValue(q->dw_fence) < b.fence_value) Sleep(1);
+        }
+        for (i = 0; i < b.n; ++i)
+            xs_apply_va_write(q->dev, b.w[i].va, b.w[i].val, b.w[i].size);
+        HeapFree(GetProcessHeap(), 0, b.w);
+        EnterCriticalSection(&q->dw_lock);
+        memmove(&q->dw_batches[0], &q->dw_batches[1], (q->dw_batch_count - 1) * sizeof(q->dw_batches[0]));
+        q->dw_batch_count--;
+        LeaveCriticalSection(&q->dw_lock);
+    }
+    return 0;
+}
+
+void xs_queue_defer_writes(struct xs_cmd_queue *q, struct xs_cmd_list *const *lists, UINT count)
+{
+    UINT32 total = 0, k = 0, i;
+    struct xs_dwrite *w;
+    for (i = 0; i < count; ++i) if (lists[i]) total += lists[i]->dw_count;
+    if (!total) return;
+    if (!q->dw_fence || !(w = HeapAlloc(GetProcessHeap(), 0, total * sizeof(*w))))
+    {
+        /* no fence: fall back to immediate application after submission */
+        for (i = 0; i < count; ++i)
+            if (lists[i]) { UINT32 j; for (j = 0; j < lists[i]->dw_count; ++j)
+                xs_apply_va_write(q->dev, lists[i]->dw[j].va, lists[i]->dw[j].val, lists[i]->dw[j].size); }
+        return;
+    }
+    for (i = 0; i < count; ++i)
+        if (lists[i] && lists[i]->dw_count)
+        {
+            memcpy(w + k, lists[i]->dw, lists[i]->dw_count * sizeof(*w));
+            k += lists[i]->dw_count;
+        }
+    EnterCriticalSection(&q->dw_lock);
+    if (q->dw_batch_count == q->dw_batch_cap)
+    {
+        UINT32 nc = q->dw_batch_cap ? q->dw_batch_cap * 2 : 64;
+        struct xs_dwrite_batch *nb = q->dw_batches ? HeapReAlloc(GetProcessHeap(), 0, q->dw_batches, nc * sizeof(*nb))
+                : HeapAlloc(GetProcessHeap(), 0, nc * sizeof(*nb));
+        if (!nb)
+        {
+            LeaveCriticalSection(&q->dw_lock);
+            for (i = 0; i < total; ++i) xs_apply_va_write(q->dev, w[i].va, w[i].val, w[i].size);
+            HeapFree(GetProcessHeap(), 0, w);
+            return;
+        }
+        q->dw_batches = nb;
+        q->dw_batch_cap = nc;
+    }
+    q->dw_batches[q->dw_batch_count].fence_value = ++q->dw_val;
+    q->dw_batches[q->dw_batch_count].w = w;
+    q->dw_batches[q->dw_batch_count].n = total;
+    q->dw_batch_count++;
+    ID3D12CommandQueue_Signal(q->host_queue, q->dw_fence, q->dw_val);
+    LeaveCriticalSection(&q->dw_lock);
+    SetEvent(q->dw_work_event);
+}
 
 static void WINAPI xs_cq_ExecuteCommandLists(struct xs_cmd_queue *q, UINT count, struct xs_cmd_list *const *lists)
 {
@@ -439,7 +597,7 @@ static void WINAPI xs_cq_ExecuteCommandLists(struct xs_cmd_queue *q, UINT count,
         if (s_sync_cl && (((s_sync_cl == 1 || s_sync_cl == 2) && q->dev->in_3d_world)
                     || (s_sync_cl == 3 && q->dev->in_3d_world >= 2)
                     || (s_sync_cl > 3 && q->dev->dbg_present_count >= (UINT64)s_sync_cl))
-                && (q->m_Type == D3D12_COMMAND_LIST_TYPE_DIRECT
+                && ((q->m_Type == D3D12_COMMAND_LIST_TYPE_DIRECT && !getenv("XS_SYNC_COMPUTE_ONLY"))
                     || (s_sync_cl != 2 && q->m_Type == D3D12_COMMAND_LIST_TYPE_COMPUTE)))
         {
             if (!q->sync_fence)
@@ -448,6 +606,16 @@ static void WINAPI xs_cq_ExecuteCommandLists(struct xs_cmd_queue *q, UINT count,
                         &IID_ID3D12Fence, (void **)&q->sync_fence);
                 q->sync_event = CreateEventW(NULL, FALSE, FALSE, NULL);
             }
+            if (getenv("XS_SUBMIT_LOG"))
+            {
+                char buf[400]; int o = 0; UINT si;
+                for (si = 0; si < count && lists && o < 360; ++si)
+                    if (lists[si]) o += snprintf(buf + o, sizeof(buf) - o, " %#x(%u)", lists[si]->ckpt_serial, lists[si]->ckpt_count);
+                ERR("SYNC_SUBMIT q=%u f=%I64u upload=%u lists:%s\n", (UINT)q->m_Type, q->dev->dbg_present_count, upload_cl != NULL, buf);
+            }
+            static SRWLOCK s_serial_lock = SRWLOCK_INIT; /* XS_SERIAL_CL debug: one CL on the GPU at a time */
+            static int s_serial = -1;
+            if (s_serial < 0) s_serial = getenv("XS_SERIAL_CL") ? 1 : 0;
             if (upload_cl)
             {
                 ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, 1, &upload_cl);
@@ -458,6 +626,8 @@ static void WINAPI xs_cq_ExecuteCommandLists(struct xs_cmd_queue *q, UINT count,
                 HRESULT rem = S_OK;
                 DWORD wr = WAIT_OBJECT_0;
                 if (!lists[i] || !lists[i]->host_cl) continue;
+                if (s_serial) AcquireSRWLockExclusive(&s_serial_lock);
+                xs_cl_dbg_poison_breadcrumb(lists[i]);
                 one = (ID3D12CommandList *)lists[i]->host_cl;
                 ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, 1, &one);
                 if (q->sync_fence && q->sync_event)
@@ -470,8 +640,25 @@ static void WINAPI xs_cq_ExecuteCommandLists(struct xs_cmd_queue *q, UINT count,
                         ID3D12Fence_SetEventOnCompletion(q->sync_fence, v, q->sync_event);
                         wr = WaitForSingleObject(q->sync_event, 4000);
                         dt = GetTickCount64() - t0;
+                        if (wr == WAIT_OBJECT_0 && lists[i]->dbg_ts_count && lists[i]->dbg_ts_buf)
+                            xs_queue_dump_op_timing(q, lists[i]);
                         if (q->dev->in_3d_world && lists[i]->dbg_op_count >= 12 && lists[i]->dbg_ops[11].h0 == 0xe006fc6eu)
                             WARN("E0_CL_DONE wr=%lu dt=%I64ums ops=%u\n", (unsigned long)wr, dt, lists[i]->dbg_op_count);
+                        if (q->dev->in_3d_world && dt >= 150)
+                        {
+                            static LONG s_slow_cl_logs = 0;
+                            if (InterlockedIncrement(&s_slow_cl_logs) <= 8)
+                            {
+                                UINT k;
+                                WARN("SLOW_CL qtype=%u f=%I64u cl=%p dt=%I64ums ops=%u\n",
+                                        (UINT)q->m_Type, q->dev->dbg_present_count, lists[i], dt, lists[i]->dbg_op_count);
+                                for (k = 0; k < lists[i]->dbg_op_count && k < 80; ++k)
+                                    WARN("  SOP[%u]: %c (%u,%u,%u) h0=%08x(%u) h1=%08x(%u) %s\n", k,
+                                            lists[i]->dbg_ops[k].kind, lists[i]->dbg_ops[k].a, lists[i]->dbg_ops[k].b,
+                                            lists[i]->dbg_ops[k].c, lists[i]->dbg_ops[k].h0, lists[i]->dbg_ops[k].sz0,
+                                            lists[i]->dbg_ops[k].h1, lists[i]->dbg_ops[k].sz1, lists[i]->dbg_ops[k].name);
+                            }
+                        }
                     }
                 }
                 rem = ID3D12Device2_GetDeviceRemovedReason(q->dev->host_dev);
@@ -482,9 +669,9 @@ static void WINAPI xs_cq_ExecuteCommandLists(struct xs_cmd_queue *q, UINT count,
                     {
                         UINT k;
                         s_logged_hang = 1;
-                        WARN("HANG_CL qtype=%u present=%I64u cl=%p wr=%lu rem=%#x ops=%u\n",
+                        WARN("HANG_CL qtype=%u present=%I64u cl=%p wr=%lu rem=%#x ops=%u breadcrumb=%u\n",
                                 (UINT)q->m_Type, q->dev->dbg_present_count, lists[i], (unsigned long)wr,
-                                (unsigned)rem, lists[i]->dbg_op_count);
+                                (unsigned)rem, lists[i]->dbg_op_count, xs_cl_dbg_read_breadcrumb(lists[i]));
                         for (k = 0; k < lists[i]->dbg_op_count; ++k)
                             WARN("  OP[%u]: %c (%u,%u,%u) h0=%08x(%u) h1=%08x(%u) %s\n", k,
                                     lists[i]->dbg_ops[k].kind, lists[i]->dbg_ops[k].a, lists[i]->dbg_ops[k].b,
@@ -492,6 +679,7 @@ static void WINAPI xs_cq_ExecuteCommandLists(struct xs_cmd_queue *q, UINT count,
                                     lists[i]->dbg_ops[k].h1, lists[i]->dbg_ops[k].sz1, lists[i]->dbg_ops[k].name);
                     }
                 }
+                if (s_serial) ReleaseSRWLockExclusive(&s_serial_lock);
             }
         }
         else
@@ -526,7 +714,18 @@ static void WINAPI xs_cq_ExecuteCommandLists(struct xs_cmd_queue *q, UINT count,
             }
         }
         xs_device_mark_transient_submitted(q->dev, q->host_queue);
+        if (q->epoch_fence)
+        {
+            UINT64 e;
+            AcquireSRWLockExclusive(&q->epoch_lock);
+            e = (UINT64)InterlockedIncrement64(&q->dev->submit_epoch);
+            ID3D12CommandQueue_Signal(q->host_queue, q->epoch_fence, e);
+            q->epoch_last = e;
+            ReleaseSRWLockExclusive(&q->epoch_lock);
+        }
     }
+    if (lists) xs_queue_defer_writes(q, lists, count); /* GPU-timeline label writes, applied after completion */
+    if (lists) xs_queue_stage_check(q->dev, lists, count);
     if (upload_cl && q->upload_fence)
     {
         UINT64 fv = ++q->upload_fence_val;
@@ -771,6 +970,7 @@ static HRESULT WINAPI xs_cq_PresentX(struct xs_cmd_queue *q, UINT plane_count,
     HRESULT hr = S_OK;
 
     q->present_count++;
+    if (q->dev) xs_diag_dump(q->dev);
     if (q->dev)
     {
         q->dev->dbg_present_count = q->present_count;
@@ -797,6 +997,7 @@ static HRESULT WINAPI xs_cq_PresentX(struct xs_cmd_queue *q, UINT plane_count,
     if (q->dev->in_3d_world || (q->present_count % 100ull) == 0ull)
         WARN("PRESENT_HB f=%I64u in3d=%ld (%ux%u fmt=%u)\n",
                 q->present_count, (long)q->dev->in_3d_world, w, h, (UINT)src->desc.Format);
+    if ((q->present_count % 50ull) == 0ull) xs_dbg_alloc_dump();
 
     EnterCriticalSection(&q->sc_lock);
     if (!ensure_present_resources_locked(q, hwnd, w, h, sc_fmt))
@@ -973,6 +1174,8 @@ HRESULT xs_cmd_queue_create(struct xs_device *dev, const D3D12_COMMAND_QUEUE_DES
 
     host_desc = *desc;
     if ((UINT)host_desc.Type >= 4) host_desc.Type = D3D12_COMMAND_LIST_TYPE_COPY;
+    if (host_desc.Type == D3D12_COMMAND_LIST_TYPE_COMPUTE && xs_single_queue_mode())
+        host_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     host_desc.Flags &= D3D12_COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT;
     host_desc.NodeMask = 0;
 
@@ -982,6 +1185,25 @@ HRESULT xs_cmd_queue_create(struct xs_device *dev, const D3D12_COMMAND_QUEUE_DES
     {
         xs_cq_Release(q);
         return hr;
+    }
+    InitializeCriticalSection(&q->dw_lock);
+    if (SUCCEEDED(ID3D12Device2_CreateFence(dev->host_dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence,
+            (void **)&q->dw_fence)))
+    {
+        q->dw_work_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+        q->dw_thread = CreateThread(NULL, 0, xs_dw_worker_proc, q, 0, NULL);
+        if (!q->dw_work_event || !q->dw_thread)
+        {
+            ID3D12Fence_Release(q->dw_fence);
+            q->dw_fence = NULL;
+        }
+    }
+    if (SUCCEEDED(ID3D12Device2_CreateFence(dev->host_dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence,
+            (void **)&q->epoch_fence)))
+    {
+        LONG n = InterlockedIncrement(&dev->epoch_queue_count) - 1;
+        if (n < (LONG)ARRAY_SIZE(dev->epoch_queues)) dev->epoch_queues[n] = q;
+        else { ID3D12Fence_Release(q->epoch_fence); q->epoch_fence = NULL; }
     }
 
     *out = q;

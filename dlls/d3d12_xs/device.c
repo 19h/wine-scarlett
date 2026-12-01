@@ -350,6 +350,7 @@ HRESULT xs_cmd_alloc_create(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE type,
     HRESULT hr;
     if (!out) return E_POINTER;
     if ((UINT)host_type >= 4) host_type = D3D12_COMMAND_LIST_TYPE_COPY; /* Xbox DMA -> COPY */
+    if (host_type == D3D12_COMMAND_LIST_TYPE_COMPUTE && xs_single_queue_mode()) host_type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     a = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*a));
     if (!a) return E_OUTOFMEMORY;
     a->hdr.m_pFunction = g_xs_cmd_alloc_vtbl;
@@ -414,33 +415,6 @@ static const void * const g_xs_rs_vtbl[9] =
 };
 
 /* Patch Xbox high flag bits out of a DXBC RTS0 chunk in-place on a temporary copy */
-static void sanitize_rts0_blob(BYTE *buf, SIZE_T size, D3D12_ROOT_SIGNATURE_FLAGS *orig_flags_out)
-{
-    UINT32 num_chunks, i;
-    if (size < 32 || memcmp(buf, "DXBC", 4) != 0)
-        return;
-    num_chunks = *(const UINT32 *)(buf + 28);
-    if (32 + (SIZE_T)num_chunks * 4 > size)
-        return;
-    for (i = 0; i < num_chunks; ++i)
-    {
-        UINT32 off = *(const UINT32 *)(buf + 32 + i * 4);
-        if (off + 8 > size) continue;
-        if (memcmp(buf + off, "RTS0", 4) == 0)
-        {
-            UINT32 csize = *(const UINT32 *)(buf + off + 4);
-            BYTE *rts = buf + off + 8;
-            if (off + 8 + 24 <= size && csize >= 24)
-            {
-                /* RTS0 layout: +0 version, +4 num_params, +8 params_off, +12 num_samplers, +16 samplers_off, +20 flags */
-                UINT32 *pflags = (UINT32 *)(rts + 20);
-                if (orig_flags_out) *orig_flags_out = (D3D12_ROOT_SIGNATURE_FLAGS)*pflags;
-                *pflags &= ~XS_ROOT_SIG_XBOX_FLAG_MASK;
-            }
-            break;
-        }
-    }
-}
 
 static ID3D12RootSignature *create_direct_heap_fallback_rs(struct xs_device *dev)
 {
@@ -477,7 +451,6 @@ HRESULT xs_root_sig_create(struct xs_device *dev, UINT node_mask, const void *bl
 {
     struct xs_root_sig *rs;
     BYTE *copy;
-    ID3D12VersionedRootSignatureDeserializer *deser = NULL;
     HRESULT hr;
 
     if (!blob || !size || !out) return E_INVALIDARG;
@@ -501,86 +474,10 @@ HRESULT xs_root_sig_create(struct xs_device *dev, UINT node_mask, const void *bl
         BYTE *sanitized = HeapAlloc(GetProcessHeap(), 0, size);
         if (!sanitized) { xs_rs_Release(rs); return E_OUTOFMEMORY; }
         memcpy(sanitized, blob, size);
-        sanitize_rts0_blob(sanitized, size, &rs->orig_flags);
+        xs_root_sig_sanitize(sanitized, size, &rs->orig_flags);
 
         /* Record Scarlett parameter layout for command-list user-data packing */
-        if (SUCCEEDED(xs_host_D3D12CreateVersionedRootSignatureDeserializer(sanitized, size,
-                &IID_ID3D12VersionedRootSignatureDeserializer, (void **)&deser)) && deser)
-        {
-            const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *vd = NULL;
-            if (SUCCEEDED(ID3D12VersionedRootSignatureDeserializer_GetRootSignatureDescAtVersion(
-                    deser, D3D_ROOT_SIGNATURE_VERSION_1_0, &vd)) && vd)
-            {
-                const D3D12_ROOT_SIGNATURE_DESC *d10 = &vd->Desc_1_0;
-                UINT32 i, ud_off = 0, pc_off = 0, rd_bind = 0, tbl_idx = 0, next_set = 0;
-                rs->num_params = d10->NumParameters;
-                rs->num_static_samplers = d10->NumStaticSamplers;
-                rs->is_direct_indexed = !!(d10->Flags & (D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED));
-                if (rs->num_params)
-                {
-                    rs->params = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, rs->num_params * sizeof(*rs->params));
-                    for (i = 0; i < rs->num_params && rs->params; ++i)
-                    {
-                        const D3D12_ROOT_PARAMETER *p = &d10->pParameters[i];
-                        rs->params[i].type = p->ParameterType;
-                        rs->params[i].visibility = p->ShaderVisibility;
-                        rs->params[i].user_data_offset = ud_off;
-                        rs->params[i].host_param_index = i;
-                        if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS)
-                        {
-                            rs->params[i].shader_reg = p->Constants.ShaderRegister;
-                            rs->params[i].reg_space = p->Constants.RegisterSpace;
-                            rs->params[i].num_dwords = p->Constants.Num32BitValues;
-                            rs->params[i].pc_offset = pc_off;
-                            pc_off += ((p->Constants.Num32BitValues + 3u) & ~3u) * 4u;
-                        }
-                        else if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
-                        {
-                            UINT32 r, run_off = 0, nran = p->DescriptorTable.NumDescriptorRanges;
-                            rs->params[i].num_dwords = 1;
-                            rs->params[i].table_idx = tbl_idx++;
-                            if (nran > XS_MAX_TABLE_RANGES) nran = XS_MAX_TABLE_RANGES;
-                            rs->params[i].num_ranges = nran;
-                            for (r = 0; r < nran && p->DescriptorTable.pDescriptorRanges; ++r)
-                            {
-                                const D3D12_DESCRIPTOR_RANGE *dr = &p->DescriptorTable.pDescriptorRanges[r];
-                                if (dr->OffsetInDescriptorsFromTableStart != D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND)
-                                    run_off = dr->OffsetInDescriptorsFromTableStart;
-                                rs->params[i].ranges[r].range_type = dr->RangeType;
-                                rs->params[i].ranges[r].offset_in_descs = run_off;
-                                rs->params[i].ranges[r].num_descs = dr->NumDescriptors;
-                                if (dr->NumDescriptors != UINT_MAX)
-                                    run_off += dr->NumDescriptors;
-                            }
-                        }
-                        else
-                        {
-                            rs->params[i].shader_reg = p->Descriptor.ShaderRegister;
-                            rs->params[i].reg_space = p->Descriptor.RegisterSpace;
-                            rs->params[i].num_dwords = 2;
-                            rs->params[i].vk_binding = rd_bind++;
-                            rs->has_root_descs = true;
-                        }
-                        ud_off += rs->params[i].num_dwords;
-                    }
-                    rs->total_user_data_dwords = ud_off;
-                }
-                rs->total_pc_const_bytes = pc_off;
-                rs->num_desc_tables = tbl_idx;
-                rs->desc_table_pc_offset = (pc_off + 15u) & ~15u;
-                if (rs->has_root_descs) rs->root_desc_set = next_set++;
-                if (rs->num_static_samplers) rs->static_samp_set = next_set++;
-                rs->vk_set_count = next_set;
-                {
-                    UINT64 h = 14695981039346656037ull;
-                    SIZE_T bi;
-                    for (bi = 0; bi < size; ++bi) { h ^= sanitized[bi]; h *= 1099511628211ull; }
-                    rs->blob_hash = h;
-                }
-            }
-            ID3D12VersionedRootSignatureDeserializer_Release(deser);
-        }
+        xs_root_sig_parse(rs, sanitized, size);
 
         hr = ID3D12Device2_CreateRootSignature(dev->host_dev, node_mask, sanitized, size,
                 &IID_ID3D12RootSignature, (void **)&rs->host_rs);
@@ -1199,7 +1096,43 @@ static UINT32 xs_fixup_host_blend_for_rt_formats(D3D12_BLEND_DESC *blend,
             rt->BlendEnable = FALSE;
         }
     }
+    {
+        /* Dual-source blending (SRC1 factors on RT0): the PS must write its second colour to Location 0 Index 1.
+         * Flag it to the PS compile (bit 31 of the RT mask, part of the shader cache key). */
+        const D3D12_RENDER_TARGET_BLEND_DESC *rt0 = &blend->RenderTarget[0];
+#define XS_IS_SRC1(b) ((b) >= D3D12_BLEND_SRC1_COLOR && (b) <= D3D12_BLEND_INV_SRC1_ALPHA)
+        if (n >= 1 && rt0->BlendEnable && (XS_IS_SRC1(rt0->SrcBlend) || XS_IS_SRC1(rt0->DestBlend)
+                || XS_IS_SRC1(rt0->SrcBlendAlpha) || XS_IS_SRC1(rt0->DestBlendAlpha)))
+            a8_mask |= 0x80000000u;
+#undef XS_IS_SRC1
+    }
     return a8_mask;
+}
+
+
+/* Compile one PSO stage and remember whether its translation dropped instructions (XS_STRICT) */
+static bool xs_pso_compile_stage(struct xs_pso *p, const void *data, SIZE_T size, enum xs_hw_stage stage,
+        UINT32 a8_rt_mask, void **spirv_out, SIZE_T *spirv_size_out)
+{
+    struct xs_shader_info info;
+    bool ok = xs_shader_compile_stage_info(data, size, stage, p->rs, a8_rt_mask, spirv_out, spirv_size_out, &info);
+    {
+        UINT32 i, j;
+        for (i = 0; ok && i < info.table_acc_count; ++i)
+        {
+            for (j = 0; j < p->table_acc_count; ++j) if (p->table_acc[j] == info.table_acc[i]) break;
+            if (j == p->table_acc_count && p->table_acc_count < ARRAY_SIZE(p->table_acc))
+                p->table_acc[p->table_acc_count++] = info.table_acc[i];
+        }
+    }
+    if (ok && info.unsafe)
+    {
+        if (!p->unsafe && xs_shader_strict_mode())
+            WARN("XS_STRICT: PSO %p stage %u has %u untranslated instruction(s); its draws/dispatches will be skipped\n",
+                    p, (UINT)stage, info.unhandled_total);
+        p->unsafe = true;
+    }
+    return ok;
 }
 
 static ID3D12PipelineState *materialize_graphics_pso(struct xs_pso *p, bool want_rect_gs, bool *built_rect_gs_out)
@@ -1228,7 +1161,7 @@ static ID3D12PipelineState *materialize_graphics_pso(struct xs_pso *p, bool want
         gd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     }
 
-    if (xs_shader_compile_stage(p->vs.data, p->vs.size, XS_STAGE_VS, p->rs, &vs_spv, &vs_sz))
+    if (xs_pso_compile_stage(p, p->vs.data, p->vs.size, XS_STAGE_VS, 0, &vs_spv, &vs_sz))
     {
         gd.VS.pShaderBytecode = vs_spv;
         gd.VS.BytecodeLength = vs_sz;
@@ -1239,7 +1172,7 @@ static ID3D12PipelineState *materialize_graphics_pso(struct xs_pso *p, bool want
         gd.VS.BytecodeLength = p->vs.size;
     }
 
-    if (p->ps.data && p->ps.size && xs_shader_compile_stage_ex(p->ps.data, p->ps.size, XS_STAGE_PS, p->rs, a8_rt_mask, &ps_spv, &ps_sz))
+    if (p->ps.data && p->ps.size && xs_pso_compile_stage(p, p->ps.data, p->ps.size, XS_STAGE_PS, a8_rt_mask, &ps_spv, &ps_sz))
     {
         gd.PS.pShaderBytecode = ps_spv;
         gd.PS.BytecodeLength = ps_sz;
@@ -1361,7 +1294,7 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p)
         SIZE_T cs_sz = 0;
         D3D12_COMPUTE_PIPELINE_STATE_DESC cd = p->cmp_desc;
         cd.pRootSignature = p->rs && p->rs->host_rs ? p->rs->host_rs : p->dev->direct_heap_rs;
-        if (xs_shader_compile_stage(p->cs.data, p->cs.size, XS_STAGE_CS, p->rs, &cs_spv, &cs_sz))
+        if (xs_pso_compile_stage(p, p->cs.data, p->cs.size, XS_STAGE_CS, 0, &cs_spv, &cs_sz))
         {
             cd.CS.pShaderBytecode = cs_spv;
             cd.CS.BytecodeLength = cs_sz;
@@ -1421,11 +1354,11 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p)
         if (!sd.Count) sd.Count = 1;
         a8_rt_mask = xs_fixup_host_blend_for_rt_formats(&blend, rtf.RTFormats, rtf.NumRenderTargets);
 
-        xs_shader_compile_stage(p->ms.data, p->ms.size, XS_STAGE_MS, p->rs, &ms_spv, &ms_sz);
+        xs_pso_compile_stage(p, p->ms.data, p->ms.size, XS_STAGE_MS, 0, &ms_spv, &ms_sz);
         if (p->ps.data && p->ps.size)
-            xs_shader_compile_stage_ex(p->ps.data, p->ps.size, XS_STAGE_PS, p->rs, a8_rt_mask, &ps_spv, &ps_sz);
+            xs_pso_compile_stage(p, p->ps.data, p->ps.size, XS_STAGE_PS, a8_rt_mask, &ps_spv, &ps_sz);
         if (p->as.data && p->as.size)
-            xs_shader_compile_stage(p->as.data, p->as.size, XS_STAGE_AS, p->rs, &as_spv, &as_sz);
+            xs_pso_compile_stage(p, p->as.data, p->as.size, XS_STAGE_AS, 0, &as_spv, &as_sz);
 
         host_rs = p->rs && p->rs->host_rs ? p->rs->host_rs : p->dev->direct_heap_rs;
         PUSH_SUBOBJ(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, host_rs, __alignof__(host_rs));
@@ -1498,6 +1431,29 @@ static bool xs_pso_is_screen_pass(const struct xs_pso *p)
 {
     return p && !p->is_compute && !p->is_mesh && p->num_input_elems == 0
             && !p->gfx_desc.DepthStencilState.DepthEnable;
+}
+
+
+/* XS_CHECKPOINTS: if no frame is presented for 20 s once rendering has started, ask vkd3d (private GUID on the
+ * host device) to dump its GPU checkpoints: faults on one channel can stall without reporting device loss. */
+static DWORD WINAPI xs_stall_watchdog_proc(void *arg)
+{
+    static const GUID dump_guid = {0x5853434b, 0x5054, 0x4450, {0x4d, 0x55, 0x43, 0x4b, 0x50, 0x54, 0x30, 0x31}};
+    struct xs_device *dev = arg;
+    UINT64 last = 0;
+    DWORD still = 0;
+    for (;;)
+    {
+        Sleep(1000);
+        if (dev->dbg_present_count != last) { last = dev->dbg_present_count; still = 0; continue; }
+        if (last < 200) continue;
+        if (++still == 20)
+        {
+            ERR("STALL_WATCHDOG: no present for 20 s at f=%I64u; dumping GPU checkpoints\n", last);
+            ID3D12Device2_SetPrivateData(dev->host_dev, &dump_guid, 0, NULL);
+        }
+    }
+    return 0;
 }
 
 static void xs_device_enqueue_ring(struct xs_device *dev, struct xs_pso *p, UINT32 ring_idx, bool wake_all)
@@ -1664,6 +1620,134 @@ bool xs_device_ensure_indirect_clamp(struct xs_device *dev)
     TRACE("Initialized GPU indirect argument clamp compute pipeline (%p)\n", dev->indirect_clamp_pso);
     LeaveCriticalSection(&dev->lock);
     return true;
+}
+
+ID3D12PipelineState *xs_device_get_depth_copy_pso(struct xs_device *dev, bool is_u16,
+        DXGI_FORMAT dsv_fmt, ID3D12RootSignature **rs_out)
+{
+    UINT32 i;
+    ID3D12PipelineState *pso = NULL;
+    struct xs_spirv_result vs = {0}, ps = {0};
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc;
+    HRESULT hr;
+
+    if (!dev || !dev->host_dev) return NULL;
+
+    EnterCriticalSection(&dev->lock);
+    for (i = 0; i < dev->depth_copy_pso_count; ++i)
+    {
+        if (dev->depth_copy_psos[i].is_u16 == is_u16 && dev->depth_copy_psos[i].dsv_fmt == dsv_fmt)
+        {
+            pso = dev->depth_copy_psos[i].pso;
+            if (rs_out) *rs_out = dev->depth_copy_rs;
+            LeaveCriticalSection(&dev->lock);
+            return pso;
+        }
+    }
+
+    if (!dev->depth_copy_rs)
+    {
+        D3D12_ROOT_PARAMETER param;
+        D3D12_ROOT_SIGNATURE_DESC rs_desc;
+        ID3DBlob *rs_blob = NULL, *err_blob = NULL;
+
+        memset(&param, 0, sizeof(param));
+        param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        param.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        param.Constants.ShaderRegister = 0;
+        param.Constants.RegisterSpace = 0;
+        param.Constants.Num32BitValues = 1;
+
+        memset(&rs_desc, 0, sizeof(rs_desc));
+        rs_desc.NumParameters = 1;
+        rs_desc.pParameters = &param;
+        rs_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
+
+        hr = xs_host_D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &rs_blob, &err_blob);
+        if (err_blob) ID3D10Blob_Release(err_blob);
+        if (FAILED(hr) || !rs_blob)
+        {
+            WARN("Depth plane copy root signature serialization failed hr=%#x\n", (unsigned)hr);
+            if (rs_blob) ID3D10Blob_Release(rs_blob);
+            LeaveCriticalSection(&dev->lock);
+            return NULL;
+        }
+        hr = ID3D12Device2_CreateRootSignature(dev->host_dev, 0,
+                ID3D10Blob_GetBufferPointer(rs_blob), ID3D10Blob_GetBufferSize(rs_blob),
+                &IID_ID3D12RootSignature, (void **)&dev->depth_copy_rs);
+        ID3D10Blob_Release(rs_blob);
+        if (FAILED(hr) || !dev->depth_copy_rs)
+        {
+            WARN("Depth plane copy CreateRootSignature failed hr=%#x\n", (unsigned)hr);
+            LeaveCriticalSection(&dev->lock);
+            return NULL;
+        }
+    }
+
+    if (!xs_spirv_build_depth_plane_vs(&vs) || !xs_spirv_build_depth_plane_ps(is_u16, &ps))
+    {
+        WARN("Failed to build depth plane copy SPIR-V shaders (u16=%u)\n", is_u16 ? 1u : 0u);
+        if (vs.words) HeapFree(GetProcessHeap(), 0, vs.words);
+        if (ps.words) HeapFree(GetProcessHeap(), 0, ps.words);
+        LeaveCriticalSection(&dev->lock);
+        return NULL;
+    }
+
+    if (getenv("XS_DUMP_DEPTH_SPV")) /* debug: validate hand-assembled SPIR-V offline */
+    {
+        char path[MAX_PATH];
+        DWORD wr;
+        HANDLE f;
+        snprintf(path, sizeof(path), "Z:\\media\\null\\ares\\gta6\\runtime\\depth_plane_vs.spv");
+        if ((f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL)) != INVALID_HANDLE_VALUE)
+        { WriteFile(f, vs.words, vs.word_count * 4, &wr, NULL); CloseHandle(f); }
+        snprintf(path, sizeof(path), "Z:\\media\\null\\ares\\gta6\\runtime\\depth_plane_ps%s.spv", is_u16 ? "16" : "32");
+        if ((f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL)) != INVALID_HANDLE_VALUE)
+        { WriteFile(f, ps.words, ps.word_count * 4, &wr, NULL); CloseHandle(f); }
+    }
+
+    memset(&desc, 0, sizeof(desc));
+    desc.pRootSignature = dev->depth_copy_rs;
+    desc.VS.pShaderBytecode = vs.words;
+    desc.VS.BytecodeLength = vs.word_count * sizeof(UINT32);
+    desc.PS.pShaderBytecode = ps.words;
+    desc.PS.BytecodeLength = ps.word_count * sizeof(UINT32);
+    desc.SampleMask = 0xffffffffu;
+    desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    desc.RasterizerState.DepthClipEnable = TRUE;
+    desc.DepthStencilState.DepthEnable = TRUE;
+    desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    desc.DepthStencilState.StencilEnable = FALSE;
+    desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    desc.DSVFormat = dsv_fmt;
+    desc.SampleDesc.Count = 1;
+    desc.SampleDesc.Quality = 0;
+
+    hr = ID3D12Device2_CreateGraphicsPipelineState(dev->host_dev, &desc,
+            &IID_ID3D12PipelineState, (void **)&pso);
+    HeapFree(GetProcessHeap(), 0, vs.words);
+    HeapFree(GetProcessHeap(), 0, ps.words);
+    if (FAILED(hr) || !pso)
+    {
+        WARN("Depth plane copy CreateGraphicsPipelineState failed hr=%#x u16=%u fmt=%u\n",
+                (unsigned)hr, is_u16 ? 1u : 0u, (UINT)dsv_fmt);
+        LeaveCriticalSection(&dev->lock);
+        return NULL;
+    }
+
+    if (dev->depth_copy_pso_count < ARRAY_SIZE(dev->depth_copy_psos))
+    {
+        dev->depth_copy_psos[dev->depth_copy_pso_count].is_u16 = is_u16;
+        dev->depth_copy_psos[dev->depth_copy_pso_count].dsv_fmt = dsv_fmt;
+        dev->depth_copy_psos[dev->depth_copy_pso_count].pso = pso;
+        dev->depth_copy_pso_count++;
+    }
+    if (rs_out) *rs_out = dev->depth_copy_rs;
+    TRACE("Initialized depth plane copy PSO %p (u16=%u dsv_fmt=%u)\n", pso, is_u16 ? 1u : 0u, (UINT)dsv_fmt);
+    LeaveCriticalSection(&dev->lock);
+    return pso;
 }
 
 void xs_device_on_frame_present(struct xs_device *dev)
@@ -1910,7 +1994,9 @@ static DWORD WINAPI xs_precompile_worker_proc(void *arg)
 
 static void xs_device_enqueue_precompile(struct xs_device *dev, struct xs_pso *p)
 {
-    if (!dev || !p || InterlockedCompareExchange(&dev->in_3d_world, 0, 0))
+    static int off = -1;
+    if (off < 0) off = getenv("XS_NO_PRECOMPILE") ? 1 : 0;
+    if (off || !dev || !p || InterlockedCompareExchange(&dev->in_3d_world, 0, 0))
         return;
     /* Only speculatively warm mesh & compute PSOs during loading; regular graphics PSOs
      * compile on first use in <20ms via URGENT rings without bloating the 84k queue. */
@@ -2174,6 +2260,13 @@ void xs_device_release(struct xs_device *dev)
         if (dev->zero_gpu_buf) ID3D12Resource_Release(dev->zero_gpu_buf);
         if (dev->indirect_clamp_pso) ID3D12PipelineState_Release(dev->indirect_clamp_pso);
         if (dev->indirect_clamp_rs) ID3D12RootSignature_Release(dev->indirect_clamp_rs);
+        {
+            UINT32 dc;
+            for (dc = 0; dc < dev->depth_copy_pso_count; ++dc)
+                if (dev->depth_copy_psos[dc].pso) ID3D12PipelineState_Release(dev->depth_copy_psos[dc].pso);
+            dev->depth_copy_pso_count = 0;
+        }
+        if (dev->depth_copy_rs) ID3D12RootSignature_Release(dev->depth_copy_rs);
         if (dev->pending_zero)
         {
             UINT32 pz;
@@ -3334,12 +3427,13 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     QueryPerformanceFrequency(&dev->qpc_freq);
     QueryPerformanceCounter(&dev->last_origin_qpc);
 
-    /* Allocate a small 256-byte zeroed CBV buffer for m_NullConstantBufferAddress */
+    /* Zeroed buffer backing m_NullConstantBufferAddress and null CBVs: full 64 KiB (D3D12 max constant
+     * buffer size) so constant reads at any in-range offset of a "null" CBV stay inside the allocation. */
     {
         D3D12_HEAP_PROPERTIES up = { D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1 };
         D3D12_RESOURCE_DESC bd = {0};
         bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        bd.Width = 256;
+        bd.Width = 65536;
         bd.Height = 1;
         bd.DepthOrArraySize = 1;
         bd.MipLevels = 1;
@@ -3351,7 +3445,7 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
             void *p = NULL;
             if (SUCCEEDED(ID3D12Resource_Map(dev->null_cbv_res, 0, NULL, &p)) && p)
             {
-                memset(p, 0, 256);
+                memset(p, 0, 65536);
                 ID3D12Resource_Unmap(dev->null_cbv_res, 0, NULL);
             }
             dev->m_NullConstantBufferAddress = ID3D12Resource_GetGPUVirtualAddress(dev->null_cbv_res);
@@ -3370,6 +3464,11 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
             dev->precompile_args[ti].role = (ti < 2u) ? 0u : ((ti >= 12u) ? 2u : 1u);
             h = CreateThread(NULL, 0, xs_precompile_worker_proc, &dev->precompile_args[ti], 0, NULL);
             if (h) dev->precompile_threads[dev->precompile_thread_count++] = h;
+        }
+        if (getenv("XS_CHECKPOINTS"))
+        {
+            HANDLE wd = CreateThread(NULL, 0, xs_stall_watchdog_proc, dev, 0, NULL);
+            if (wd) CloseHandle(wd);
         }
     }
 

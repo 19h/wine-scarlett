@@ -43,6 +43,24 @@ static HRESULT vkd3d_select_memory_type(struct d3d12_device *device, uint32_t me
     VkMemoryPropertyFlags flags[3];
     unsigned int i, j, count = 0;
 
+    /* CUSTOM heap, MEMORY_POOL_L0 without CPU access on a discrete GPU: system memory that only the GPU uses.
+     * Pick a memory type outside device-local memory (NVIDIA exposes one usable for optimal images). */
+    if (heap_properties->Type == D3D12_HEAP_TYPE_CUSTOM
+            && heap_properties->MemoryPoolPreference == D3D12_MEMORY_POOL_L0
+            && heap_properties->CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE
+            && !d3d12_device_is_uma(device, NULL))
+    {
+        for (i = 0; i < memory_info->memoryTypeCount; ++i)
+        {
+            if (!(memory_type_mask & (1u << i)))
+                continue;
+            if (memory_info->memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+                continue;
+            *type_index = i;
+            return S_OK;
+        }
+    }
+
     switch (heap_properties->Type)
     {
         case D3D12_HEAP_TYPE_DEFAULT:
@@ -138,6 +156,18 @@ static HRESULT vkd3d_allocate_device_memory(struct d3d12_device *device,
     }
 
     TRACE("Allocating memory type %u.\n", allocate_info.memoryTypeIndex);
+
+    if (device->memory_properties.memoryTypes[allocate_info.memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+    {
+        /* Diagnostic: cumulative device-local allocation volume, logged per GiB with the triggering request. */
+        static uint64_t total;
+        uint64_t before = total;
+        total += allocate_info.allocationSize;
+        if ((before >> 30) != (total >> 30) || allocate_info.allocationSize >= (256u << 20))
+            ERR("VKD3D_VRAM cumulative %"PRIu64" MiB (+%"PRIu64" MiB type %u heap_type %u flags %#x dedicated %u)\n",
+                    total >> 20, allocate_info.allocationSize >> 20, allocate_info.memoryTypeIndex,
+                    heap_properties ? heap_properties->Type : 0, heap_flags, dedicated_allocate_info != NULL);
+    }
 
     if ((vr = VK_CALL(vkAllocateMemory(device->vk_device, &allocate_info, NULL, vk_memory))) < 0)
     {
@@ -731,15 +761,11 @@ HRESULT vkd3d_create_buffer(struct d3d12_device *device,
                 | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT;
     }
 
-    if (heap_type == D3D12_HEAP_TYPE_UPLOAD)
-        buffer_info.usage &= ~VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    else if (heap_type == D3D12_HEAP_TYPE_READBACK)
-        buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-
-    if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-        buffer_info.usage |= VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
-    if (!(desc->Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
-        buffer_info.usage |= VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT;
+    /* Scarlett memory is unified: any buffer may be a copy destination or written by shaders (root UAVs into
+     * upload memory, GPU copies into CPU-visible placed buffers). Keep every usage on every buffer so such views
+     * and copies stay valid (VUID-VkWriteDescriptorSet-descriptorType-08766, VUID-vkCmdCopyBuffer-dstBuffer-00120). */
+    buffer_info.usage |= VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT
+            | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
     /* Buffers always have properties of D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS. */
     if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)
@@ -2603,11 +2629,12 @@ static void d3d12_desc_write_vk_heap_null_descriptor(struct d3d12_descriptor_hea
                 VKD3D_ASSERT(false);
                 break;
         }
-        if (++i < ARRAY_SIZE(writes->vk_descriptor_writes) - 1)
-            continue;
-        VK_CALL(vkUpdateDescriptorSets(device->vk_device, i, writes->vk_descriptor_writes, 0, NULL));
-        descriptor_writes_free_object_refs(writes, device);
-        i = 0;
+        if (++i >= ARRAY_SIZE(writes->vk_descriptor_writes) - 1)
+        {
+            VK_CALL(vkUpdateDescriptorSets(device->vk_device, i, writes->vk_descriptor_writes, 0, NULL));
+            descriptor_writes_free_object_refs(writes, device);
+            i = 0;
+        }
         if (device->vk_info.EXT_mutable_descriptor_type)
             break;
     }
@@ -2733,7 +2760,12 @@ void d3d12_desc_flush_vk_heap_updates_locked(struct d3d12_descriptor_heap *descr
         u.object = d3d12_desc_get_object_ref(src, device);
 
         if (!u.object)
+        {
+            if (device->vk_info.EXT_robustness2)
+                d3d12_desc_write_vk_heap_null_descriptor(descriptor_heap, i, &writes, device,
+                        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
             continue;
+        }
 
         writes.held_refs[writes.held_ref_count++] = u.object;
         d3d12_desc_write_vk_heap(descriptor_heap, i, &writes, u.object, device);
@@ -2769,7 +2801,9 @@ static inline void descriptor_heap_write_atomic(struct d3d12_descriptor_heap *de
     void *object = src->s.u.object;
 
     d3d12_desc_replace(dst, object, device);
-    if (descriptor_heap->use_vk_heaps && object && !dst->next)
+    /* Also propagate clears (copies of empty descriptors): otherwise the Vulkan heap keeps the previous,
+     * possibly freed, descriptor that the GPU will still dereference. */
+    if (descriptor_heap->use_vk_heaps && !dst->next)
         d3d12_desc_mark_as_modified(dst, descriptor_heap);
 }
 
@@ -2916,8 +2950,19 @@ static bool vkd3d_create_buffer_view_for_resource(struct d3d12_device *device,
 
     VKD3D_ASSERT(d3d12_resource_is_buffer(resource));
 
-    return vkd3d_create_buffer_view(device, magic, resource->u.vk_buffer,
-            format, offset * element_size, size * element_size, view);
+    {
+        /* Clamp views that extend past the buffer (VUID-VkBufferViewCreateInfo-offset-00925/00931, range-00928);
+         * fully out-of-range views become null views (reads 0 with robustness2). */
+        VkDeviceSize byte_off = offset * element_size, byte_size = size * element_size, width = resource->desc.Width;
+        VkDeviceSize texel = format->byte_count ? format->byte_count : 4;
+        if (byte_off >= width)
+            return vkd3d_create_buffer_view(device, magic, VK_NULL_HANDLE, format, 0, 0, view);
+        if (byte_size > width - byte_off)
+            byte_size = (width - byte_off) / texel * texel;
+        if (!byte_size)
+            return vkd3d_create_buffer_view(device, magic, VK_NULL_HANDLE, format, 0, 0, view);
+        return vkd3d_create_buffer_view(device, magic, resource->u.vk_buffer, format, byte_off, byte_size, view);
+    }
 }
 
 static void vkd3d_set_view_swizzle_for_format(VkComponentMapping *components,
@@ -3215,22 +3260,22 @@ void d3d12_desc_create_cbv(struct d3d12_desc *descriptor,
     struct VkDescriptorBufferInfo *buffer_info;
     struct vkd3d_cbuffer_desc *cb_desc;
     struct d3d12_resource *resource;
+    static const D3D12_CONSTANT_BUFFER_VIEW_DESC null_desc;
 
+    /* A NULL desc creates a null CBV in D3D12; leaving the descriptor untouched keeps stale (possibly freed or
+     * differently typed) contents that the GPU then dereferences. */
     if (!desc)
+        desc = &null_desc;
+
+    if (desc->SizeInBytes & (D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1))
     {
-        WARN("Constant buffer desc is NULL.\n");
+        WARN("Size is not %u bytes aligned.\n", D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
         return;
     }
 
     if (!(cb_desc = vkd3d_cbuffer_desc_create(device)))
     {
         ERR("Failed to allocate descriptor object.\n");
-        return;
-    }
-
-    if (desc->SizeInBytes & (D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1))
-    {
-        WARN("Size is not %u bytes aligned.\n", D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
         return;
     }
 
@@ -3714,8 +3759,31 @@ bool vkd3d_create_raw_buffer_view(struct d3d12_device *device,
 
     resource = vkd3d_gpu_va_allocator_dereference(&device->gpu_va_allocator, gpu_address);
     VKD3D_ASSERT(d3d12_resource_is_buffer(resource));
-    return vkd3d_create_vk_buffer_view(device, resource->u.vk_buffer, format,
-            gpu_address - resource->gpu_address, VK_WHOLE_SIZE, vk_buffer_view);
+    {
+        /* VK_WHOLE_SIZE is only valid when the remaining size fits maxTexelBufferElements
+         * (VUID-VkBufferViewCreateInfo-range-04059); large buffers (e.g. Xbox placement heaps) exceed it. */
+        VkDeviceSize offset = gpu_address - resource->gpu_address;
+        VkDeviceSize remaining = resource->desc.Width > offset ? resource->desc.Width - offset : 0;
+        VkDeviceSize max_bytes = (VkDeviceSize)device->vk_info.device_limits.maxTexelBufferElements * 4;
+        VkDeviceSize range = VK_WHOLE_SIZE;
+        if (offset >= resource->desc.Width || remaining > max_bytes)
+        {
+            static unsigned int logged;
+            if (logged++ < 40)
+                ERR("ROOT_VIEW va %#"PRIx64" resource %p base %#"PRIx64" width %#"PRIx64" offset %#"PRIx64" remaining %#"PRIx64".\n",
+                        gpu_address, resource, resource->gpu_address, resource->desc.Width, offset, remaining);
+        }
+        if (remaining < 4 && device->vk_info.EXT_robustness2)
+        {
+            *vk_buffer_view = VK_NULL_HANDLE; /* entirely out of range: null descriptor */
+            return true;
+        }
+        if (remaining > max_bytes)
+            range = max_bytes;
+        else if ((remaining & 3) && remaining >= 4)
+            range = remaining & ~(VkDeviceSize)3;
+        return vkd3d_create_vk_buffer_view(device, resource->u.vk_buffer, format, offset, range, vk_buffer_view);
+    }
 }
 
 /* samplers */

@@ -263,6 +263,8 @@ struct xs_gfx10_inst
     UINT16            src2;
     UINT32            literal;
     INT16             simm16;
+    bool              has_abs_target; /* far branch (s_getpc/s_add/s_addc/s_setpc idiom) rewritten as s_branch */
+    UINT32            abs_target;     /* absolute target dword pc when has_abs_target */
     UINT32            raw[5];
     UINT8             mimg_vaddrs[16];
     UINT8             mimg_nsa_count;
@@ -331,23 +333,79 @@ UINT32 xs_gfx10_decode(const UINT32 *code, UINT32 code_dwords, UINT32 pc, struct
  * SPIR-V 1.6 Emitter & Persistent Shader Cache
  * ============================================================================ */
 
+enum xs_spirv_gap_kind
+{
+    XS_GAP_UNHANDLED = 1, /* instruction dropped: result registers keep stale values */
+    XS_GAP_STUB      = 2, /* placeholder semantics (e.g. BVH intersect, subroutine call) */
+    XS_GAP_APPROX    = 3, /* translated with known semantic differences (e.g. MAD as FMA) */
+};
+
+/* Pseudo encoding for translator-level approximations not tied to one instruction */
+#define XS_GAP_ENC_TRANSLATOR          0xf0u
+#define XS_GAP_OP_SHARED_LOOP_BUDGET   1u
+#define XS_GAP_OP_ZERO_BUF_READ        2u  /* buffer read, descriptor provenance unknown: returns 0 */
+#define XS_GAP_OP_ZERO_BUF_WRITE       3u  /* buffer write dropped */
+#define XS_GAP_OP_ZERO_BUF_ATOMIC      4u  /* buffer atomic dropped */
+#define XS_GAP_OP_UNKNOWN_IMAGE        5u  /* image descriptor provenance unknown: heap slot 0 used */
+
+struct xs_spirv_gap
+{
+    UINT8  kind;      /* enum xs_spirv_gap_kind */
+    UINT8  enc;       /* enum gfx10_enc or XS_GAP_ENC_TRANSLATOR */
+    UINT16 op;
+    UINT32 first_pc;  /* dword PC of the first occurrence */
+    UINT32 count;
+};
+
+#define XS_SPIRV_MAX_GAPS 32
+
 struct xs_spirv_result
 {
     UINT32 *words;
     UINT32  word_count;
+    /* Translation report */
+    struct xs_spirv_gap gaps[XS_SPIRV_MAX_GAPS];
+    UINT32  gap_count;
+    UINT32  unhandled_total;  /* number of UNHANDLED gap occurrences */
+    UINT32  num_insts;
+    UINT32  num_loops;
+    UINT32  local_size;       /* CS/MS workgroup invocations */
+    UINT32  mesh_out_bytes;   /* MS: per-vertex output bytes x max vertices */
+    /* static descriptor-table accesses: (root slot << 24) | (descriptor offset << 4) | prov kind */
+    UINT32  table_acc[64];
+    UINT32  table_acc_count;
 };
 
+extern __thread UINT32 xs_cur_shader_tag; /* container bytes 4..7 of the shader being translated */
 bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_root_sig *rs,
         UINT32 a8_rt_mask, struct xs_spirv_result *out);
 bool xs_spirv_build_rectlist_gs(const struct xs_fssm_program *vs_prog,
         const struct xs_fssm_program *ps_prog, struct xs_spirv_result *out);
 bool xs_spirv_build_indirect_clamp_cs(struct xs_spirv_result *out);
+bool xs_spirv_build_depth_plane_vs(struct xs_spirv_result *out);
+bool xs_spirv_build_depth_plane_ps(bool is_u16, struct xs_spirv_result *out);
 
 /* High-level cached compiler entry points used by xs_pso_materialize() */
 bool xs_shader_compile_stage(const void *bytecode, SIZE_T size, enum xs_hw_stage stage,
         const struct xs_root_sig *rs, void **spirv_out, SIZE_T *spirv_size_out);
 bool xs_shader_compile_stage_ex(const void *bytecode, SIZE_T size, enum xs_hw_stage stage,
         const struct xs_root_sig *rs, UINT32 a8_rt_mask, void **spirv_out, SIZE_T *spirv_size_out);
+
+/* Translation outcome for PSO bookkeeping (XS_STRICT) */
+struct xs_shader_info
+{
+    bool   translated;      /* went through the FSSM translator (not a cache hit / PC DXBC) */
+    bool   unsafe;          /* has UNHANDLED gaps */
+    UINT32 unhandled_total;
+    UINT32 gap_count;
+    UINT32 table_acc[64];
+    UINT32 table_acc_count;
+};
+
+bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_stage stage,
+        const struct xs_root_sig *rs, UINT32 a8_rt_mask, void **spirv_out, SIZE_T *spirv_size_out,
+        struct xs_shader_info *info);
+
 bool xs_shader_build_rectlist_gs(const void *vs_bytecode, SIZE_T vs_size,
         const void *ps_bytecode, SIZE_T ps_size, void **gs_spirv_out, SIZE_T *gs_spirv_size_out);
 

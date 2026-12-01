@@ -339,6 +339,8 @@ static HRESULT vkd3d_enqueue_gpu_fence(struct vkd3d_fence_worker *worker,
     return S_OK;
 }
 
+void vkd3d_device_dump_checkpoints(const struct d3d12_device *device);
+
 static void vkd3d_wait_for_gpu_timeline_semaphore(struct vkd3d_fence_worker *worker,
         const struct vkd3d_waiting_fence *waiting_fence)
 {
@@ -354,12 +356,30 @@ static void vkd3d_wait_for_gpu_timeline_semaphore(struct vkd3d_fence_worker *wor
     wait_info.pSemaphores = &waiting_fence->u.vk_semaphore;
     wait_info.pValues = &waiting_fence->value;
 
-    vr = VK_CALL(vkWaitSemaphoresKHR(device->vk_device, &wait_info, ~(uint64_t)0));
+    if (device->vk_info.NV_device_diagnostic_checkpoints)
+    {
+        /* Watchdog: a GPU fault on one channel may stall without ever reporting device loss; dump the
+         * checkpoints once if a wait exceeds ~15 s so the stuck command can be identified. */
+        static unsigned int dumped;
+        unsigned int n;
+        for (n = 0; (vr = VK_CALL(vkWaitSemaphoresKHR(device->vk_device, &wait_info, 5000000000ull))) == VK_TIMEOUT; ++n)
+        {
+            if (n == 2 && !vkd3d_atomic_exchange_u32(&dumped, 1))
+            {
+                ERR("GPU wait exceeded 15 s (value %#"PRIx64"); dumping checkpoints.\n", waiting_fence->value);
+                vkd3d_device_dump_checkpoints(device);
+            }
+        }
+    }
+    else
+        vr = VK_CALL(vkWaitSemaphoresKHR(device->vk_device, &wait_info, ~(uint64_t)0));
     if (vr == VK_TIMEOUT)
         return;
     if (vr != VK_SUCCESS)
     {
         ERR("Failed to wait for Vulkan timeline semaphore, vr %d.\n", vr);
+        if (vr == VK_ERROR_DEVICE_LOST)
+            vkd3d_device_dump_checkpoints(device);
         return;
     }
 
@@ -904,14 +924,19 @@ static uint64_t d3d12_fence_add_pending_timeline_signal(struct d3d12_fence *fenc
         return 0;
     }
 
-    semaphore = &fence->semaphores[fence->semaphore_count++];
-    semaphore->value = virtual_value;
-    semaphore->u.timeline_value = ++fence->pending_timeline_value;
-    semaphore->signalling_queue = signalling_queue;
+    {
+        uint64_t timeline_value;
 
-    vkd3d_mutex_unlock(&fence->mutex);
+        semaphore = &fence->semaphores[fence->semaphore_count++];
+        semaphore->value = virtual_value;
+        /* Capture under the lock: a concurrent signal may bump pending_timeline_value after we unlock. */
+        semaphore->u.timeline_value = timeline_value = ++fence->pending_timeline_value;
+        semaphore->signalling_queue = signalling_queue;
 
-    return fence->pending_timeline_value;
+        vkd3d_mutex_unlock(&fence->mutex);
+
+        return timeline_value;
+    }
 }
 
 static uint64_t d3d12_fence_get_timeline_wait_value_locked(struct d3d12_fence *fence, uint64_t virtual_value)
@@ -1433,7 +1458,10 @@ static HRESULT d3d12_command_list_begin_command_buffer(struct d3d12_command_list
 
     begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     begin_info.pNext = NULL;
-    begin_info.flags = 0;
+    /* D3D12 lets a closed command list be executed again (also several times in one ExecuteCommandLists, as
+     * Scarlett titles do) while a previous execution is still pending; Vulkan requires SIMULTANEOUS_USE for that
+     * (VUID-vkQueueSubmit-pCommandBuffers-00071), otherwise behaviour is undefined (GPU hangs on NVIDIA). */
+    begin_info.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
     begin_info.pInheritanceInfo = NULL;
 
     if ((vr = VK_CALL(vkBeginCommandBuffer(list->vk_command_buffer, &begin_info))) < 0)
@@ -2268,6 +2296,11 @@ static bool vk_barrier_parameters_from_d3d12_resource_state(unsigned int state, 
         if (device->vk_info.tessellation_shaders)
             queue_shader_stages |= VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT
                     | VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT;
+        /* Mesh/task shaders read and write descriptors like any other shader stage;
+         * without these bits barriers do not order mesh shader accesses at all. */
+        if (device->vk_info.EXT_mesh_shader)
+            queue_shader_stages |= VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT
+                    | VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT;
     }
     if (vk_queue_flags & VK_QUEUE_COMPUTE_BIT)
         queue_shader_stages |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
@@ -6231,7 +6264,52 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetPredication(ID3D12GraphicsCo
 static void STDMETHODCALLTYPE d3d12_command_list_SetMarker(ID3D12GraphicsCommandList6 *iface,
         UINT metadata, const void *data, UINT size)
 {
-    FIXME("iface %p, metadata %#x, data %p, size %u stub!\n", iface, metadata, data, size);
+    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList6(iface);
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    uint64_t marker = 0;
+
+    TRACE("iface %p, metadata %#x, data %p, size %u.\n", iface, metadata, data, size);
+
+    /* With VK_NV_device_diagnostic_checkpoints a marker becomes a GPU checkpoint whose last
+     * reached value per pipeline stage is reported after a device loss. */
+    if (!list->device->vk_info.NV_device_diagnostic_checkpoints || !data || !size)
+        return;
+    memcpy(&marker, data, min(size, sizeof(marker)));
+    VK_CALL(vkCmdSetCheckpointNV(list->vk_command_buffer, (const void *)(uintptr_t)marker));
+}
+
+/* After a device loss, report the last checkpoint each queue reached in each pipeline stage. */
+void vkd3d_device_dump_checkpoints(const struct d3d12_device *device)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    struct vkd3d_queue *queues[3];
+    static const char * const names[3] = {"direct", "compute", "copy"};
+    static uint32_t dumped;
+    unsigned int q, i;
+
+    if (!device->vk_info.NV_device_diagnostic_checkpoints || vkd3d_atomic_increment_u32(&dumped) != 1)
+        return;
+    queues[0] = device->direct_queue;
+    queues[1] = device->compute_queue;
+    queues[2] = device->copy_queue;
+    for (q = 0; q < 3; ++q)
+    {
+        VkCheckpointDataNV *data;
+        uint32_t count = 0;
+
+        if (!queues[q] || (q && queues[q] == queues[0]))
+            continue;
+        VK_CALL(vkGetQueueCheckpointDataNV(queues[q]->vk_queue, &count, NULL));
+        if (!count || !(data = vkd3d_calloc(count, sizeof(*data))))
+            continue;
+        for (i = 0; i < count; ++i)
+            data[i].sType = VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV;
+        VK_CALL(vkGetQueueCheckpointDataNV(queues[q]->vk_queue, &count, data));
+        for (i = 0; i < count; ++i)
+            ERR("CHECKPOINT queue=%s stage=%#x marker=%#"PRIx64"\n", names[q], data[i].stage,
+                    (uint64_t)(uintptr_t)data[i].pCheckpointMarker);
+        vkd3d_free(data);
+    }
 }
 
 static void STDMETHODCALLTYPE d3d12_command_list_BeginEvent(ID3D12GraphicsCommandList6 *iface,
@@ -7104,7 +7182,11 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
     submit_desc.pCommandBuffers = buffers;
 
     if ((vr = VK_CALL(vkQueueSubmit(vk_queue, 1, &submit_desc, VK_NULL_HANDLE))) < 0)
+    {
         ERR("Failed to submit queue(s), vr %d.\n", vr);
+        if (vr == VK_ERROR_DEVICE_LOST)
+            vkd3d_device_dump_checkpoints(command_queue->device);
+    }
 
     vkd3d_queue_release(vkd3d_queue);
 }
@@ -7277,18 +7359,7 @@ static HRESULT d3d12_command_queue_signal(struct d3d12_command_queue *command_qu
     vk_procs = &device->vk_procs;
     vkd3d_queue = command_queue->vkd3d_queue;
 
-    if (device->vk_info.KHR_timeline_semaphore)
-    {
-        if (!(timeline_value = d3d12_fence_add_pending_timeline_signal(fence, value, vkd3d_queue)))
-        {
-            ERR("Failed to add pending signal.\n");
-            return E_OUTOFMEMORY;
-        }
-
-        vk_semaphore = fence->timeline_semaphore;
-        VKD3D_ASSERT(vk_semaphore);
-    }
-    else
+    if (!device->vk_info.KHR_timeline_semaphore)
     {
         if ((vr = d3d12_fence_create_vk_fence(fence, &vk_fence)) < 0)
         {
@@ -7302,6 +7373,21 @@ static HRESULT d3d12_command_queue_signal(struct d3d12_command_queue *command_qu
         ERR("Failed to acquire queue %p.\n", vkd3d_queue);
         hr = E_FAIL;
         goto fail;
+    }
+
+    if (device->vk_info.KHR_timeline_semaphore)
+    {
+        /* Assign the physical timeline value while holding the queue, so signals submitted to one queue reach
+         * the timeline in increasing order (VUID-VkSubmitInfo-pSignalSemaphores-03242). */
+        if (!(timeline_value = d3d12_fence_add_pending_timeline_signal(fence, value, vkd3d_queue)))
+        {
+            ERR("Failed to add pending signal.\n");
+            vkd3d_queue_release(vkd3d_queue);
+            return E_OUTOFMEMORY;
+        }
+
+        vk_semaphore = fence->timeline_semaphore;
+        VKD3D_ASSERT(vk_semaphore);
     }
 
     if (!device->vk_info.KHR_timeline_semaphore && (vr = vkd3d_queue_create_vk_semaphore_locked(vkd3d_queue,

@@ -111,6 +111,7 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
     VK_EXTENSION(EXT_EXTENDED_DYNAMIC_STATE, EXT_extended_dynamic_state),
     VK_EXTENSION(EXT_FRAGMENT_SHADER_INTERLOCK, EXT_fragment_shader_interlock),
     VK_EXTENSION(EXT_MESH_SHADER, EXT_mesh_shader),
+    VK_EXTENSION(KHR_SPIRV_1_4, KHR_spirv_1_4),
     VK_EXTENSION(EXT_MUTABLE_DESCRIPTOR_TYPE, EXT_mutable_descriptor_type),
     VK_EXTENSION(EXT_ROBUSTNESS_2, EXT_robustness2),
     VK_EXTENSION(EXT_SAMPLER_FILTER_MINMAX, EXT_sampler_filter_minmax),
@@ -121,6 +122,9 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
     VK_EXTENSION(EXT_TEXEL_BUFFER_ALIGNMENT, EXT_texel_buffer_alignment),
     VK_EXTENSION(EXT_TRANSFORM_FEEDBACK, EXT_transform_feedback),
     VK_EXTENSION(EXT_VERTEX_ATTRIBUTE_DIVISOR, EXT_vertex_attribute_divisor),
+    /* NV extensions */
+    VK_EXTENSION(NV_DEVICE_DIAGNOSTIC_CHECKPOINTS, NV_device_diagnostic_checkpoints),
+    VK_EXTENSION(NV_DEVICE_DIAGNOSTICS_CONFIG, NV_device_diagnostics_config),
 };
 
 static HRESULT vkd3d_create_vk_descriptor_heap_layout(struct d3d12_device *device, unsigned int index)
@@ -1929,6 +1933,12 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
 
     if (!physical_device_info->mesh_shader_features.meshShader)
         vulkan_info->EXT_mesh_shader = false;
+
+    /* GPU hang diagnostics: only when explicitly requested, the driver tracks checkpoints at a cost. */
+    if (vulkan_info->NV_device_diagnostic_checkpoints && !getenv("XS_CHECKPOINTS"))
+        vulkan_info->NV_device_diagnostic_checkpoints = false;
+    if (vulkan_info->NV_device_diagnostics_config && !getenv("XS_NV_DIAG_CONFIG"))
+        vulkan_info->NV_device_diagnostics_config = false;
     else
     {
         physical_device_info->mesh_shader_features.multiviewMeshShader = VK_FALSE;
@@ -2400,6 +2410,18 @@ static HRESULT vkd3d_create_vk_device(struct d3d12_device *device,
     /* Create device */
     device_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     device_info.pNext = physical_device_info.features2.pNext;
+    {
+        /* XS_NV_DIAG_CONFIG=1: driver-side shader debug info, resource tracking, automatic checkpoints and
+         * shader error reporting for GPU hang analysis. */
+        static VkDeviceDiagnosticsConfigCreateInfoNV diag_config;
+        if (device->vk_info.NV_device_diagnostics_config)
+        {
+            diag_config.sType = VK_STRUCTURE_TYPE_DEVICE_DIAGNOSTICS_CONFIG_CREATE_INFO_NV;
+            diag_config.pNext = device_info.pNext;
+            diag_config.flags = 0xf;
+            device_info.pNext = &diag_config;
+        }
+    }
     device_info.flags = 0;
     device_info.queueCreateInfoCount = device_queue_info.vk_family_count;
     device_info.pQueueCreateInfos = device_queue_info.vk_queue_create_info;
@@ -3394,8 +3416,18 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_SetPrivateData(ID3D12Device9 *ifac
 {
     struct d3d12_device *device = impl_from_ID3D12Device9(iface);
 
+    /* {5853434b-5054-4450-4d55-434b50543031}: d3d12_xs stall watchdog asks for a checkpoint dump */
+    static const GUID xs_dump_checkpoints_guid =
+            {0x5853434b, 0x5054, 0x4450, {0x4d, 0x55, 0x43, 0x4b, 0x50, 0x54, 0x30, 0x31}};
+
     TRACE("iface %p, guid %s, data_size %u, data %p.\n",
             iface, debugstr_guid(guid), data_size, data);
+
+    if (guid && !memcmp(guid, &xs_dump_checkpoints_guid, sizeof(*guid)))
+    {
+        vkd3d_device_dump_checkpoints(device);
+        return S_OK;
+    }
 
     return vkd3d_set_private_data(&device->private_store, guid, data_size, data);
 }

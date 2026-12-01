@@ -145,6 +145,9 @@ struct vkd3d_vulkan_info
     bool EXT_extended_dynamic_state;
     bool EXT_fragment_shader_interlock;
     bool EXT_mesh_shader;
+    bool KHR_spirv_1_4;
+    bool NV_device_diagnostic_checkpoints;
+    bool NV_device_diagnostics_config;
     bool EXT_mutable_descriptor_type;
     bool EXT_robustness2;
     bool EXT_sampler_filter_minmax;
@@ -1591,6 +1594,8 @@ struct vkd3d_desc_object_cache
 };
 
 /* ID3D12Device */
+void vkd3d_device_dump_checkpoints(const struct d3d12_device *device);
+
 struct d3d12_device
 {
     ID3D12Device9 ID3D12Device9_iface;

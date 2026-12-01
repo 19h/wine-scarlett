@@ -1306,7 +1306,7 @@ static inline CRITICAL_SECTION *xs_pso_lock_for(struct xs_pso *p)
     return &p->compile_lock;
 }
 
-ID3D12PipelineState *xs_pso_materialize_rect(struct xs_pso *p)
+static ID3D12PipelineState *xs_pso_materialize_rect_internal(struct xs_pso *p)
 {
     CRITICAL_SECTION *lk;
     if (!p || p->is_compute || p->is_mesh || !p->vs.data || !p->vs.size)
@@ -1327,8 +1327,15 @@ ID3D12PipelineState *xs_pso_materialize_rect(struct xs_pso *p)
             InterlockedExchangePointer((void * volatile *)&p->host_rect_pso, rpso);
         p->rect_compile_attempted = true;
     }
+    InterlockedExchange(&p->rect_compile_done, 1);
     LeaveCriticalSection(lk);
-    return p->host_rect_pso ? p->host_rect_pso : xs_pso_materialize(p);
+    if (p->dev)
+    {
+        EnterCriticalSection(&p->dev->pso_ready_lock);
+        WakeAllConditionVariable(&p->dev->pso_ready_cv);
+        LeaveCriticalSection(&p->dev->pso_ready_lock);
+    }
+    return p->host_rect_pso ? p->host_rect_pso : p->host_pso;
 }
 
 /* Core host PSO materialization (shared by demand Draw/Dispatch and background precompile pool) */
@@ -1758,6 +1765,59 @@ ID3D12PipelineState *xs_pso_materialize(struct xs_pso *p)
     return NULL;
 }
 
+ID3D12PipelineState *xs_pso_materialize_rect(struct xs_pso *p)
+{
+    struct xs_device *dev;
+    ID3D12PipelineState *hp;
+    bool in_3d;
+    LONG used_ms, budget_ms, max_wait;
+    ULONGLONG t0, deadline;
+
+    if (!p || p->is_compute || p->is_mesh || !p->vs.data || !p->vs.size)
+        return xs_pso_materialize(p);
+    if (p->host_pso && p->has_rect_gs)
+        return p->host_pso;
+    hp = InterlockedCompareExchangePointer((void * volatile *)&p->host_rect_pso, NULL, NULL);
+    if (hp) return hp;
+    if (InterlockedCompareExchange(&p->rect_compile_done, 0, 0))
+        return p->host_rect_pso ? p->host_rect_pso : xs_pso_materialize(p);
+
+    dev = p->dev;
+    in_3d = (InterlockedCompareExchange(&dev->in_3d_world, 0, 0) != 0);
+    if (InterlockedCompareExchange(&p->rect_urgent_queued, 1, 0) == 0)
+        xs_device_enqueue_ring(dev, p, 0u, true);
+
+    budget_ms = in_3d ? 1800 : 2500;
+    used_ms = InterlockedCompareExchange(&dev->frame_screen_wait_ms, 0, 0);
+    max_wait = (used_ms < budget_ms) ? (budget_ms - used_ms) : 0;
+
+    if (max_wait > 0)
+    {
+        t0 = GetTickCount64();
+        deadline = t0 + (ULONGLONG)max_wait;
+        EnterCriticalSection(&dev->pso_ready_lock);
+        while (!p->host_rect_pso && !InterlockedCompareExchange(&p->rect_compile_done, 0, 0))
+        {
+            ULONGLONG now = GetTickCount64();
+            if (now >= deadline) break;
+            SleepConditionVariableCS(&dev->pso_ready_cv, &dev->pso_ready_lock, (DWORD)(deadline - now));
+        }
+        LeaveCriticalSection(&dev->pso_ready_lock);
+        {
+            LONG waited = (LONG)(GetTickCount64() - t0);
+            if (waited > 0)
+                InterlockedExchangeAdd(&dev->frame_screen_wait_ms, waited);
+        }
+    }
+
+    hp = InterlockedCompareExchangePointer((void * volatile *)&p->host_rect_pso, NULL, NULL);
+    if (hp) return hp;
+    if (InterlockedCompareExchange(&p->rect_compile_done, 0, 0))
+        return xs_pso_materialize(p);
+    InterlockedIncrement(&dev->frame_pso_drops);
+    return NULL;
+}
+
 static struct xs_pso *xs_precompile_pop_ring(struct xs_device *dev, UINT32 ring_idx)
 {
     UINT32 head = dev->precompile_rings[ring_idx].head;
@@ -1816,6 +1876,11 @@ static DWORD WINAPI xs_precompile_worker_proc(void *arg)
 
         if (p)
         {
+            if (p->hdr.m_RefCount > 1 && InterlockedCompareExchange(&p->rect_urgent_queued, 0, 0)
+                    && !p->host_rect_pso && !InterlockedCompareExchange(&p->rect_compile_done, 0, 0))
+            {
+                xs_pso_materialize_rect_internal(p);
+            }
             if (p->hdr.m_RefCount > 1 && !p->host_pso && !InterlockedCompareExchange(&p->compile_done, 0, 0))
             {
                 xs_pso_materialize_internal(p);
@@ -2099,6 +2164,7 @@ void xs_device_release(struct xs_device *dev)
         xs_device_release_detached_heaps(dev);
         xs_device_release_raw_placed_resources(dev);
         xs_device_drain_retired_resources(dev, true);
+        xs_device_destroy_mem_pools(dev);
         if (dev->tex_upload_buf)
         {
             if (dev->tex_upload_ptr) ID3D12Resource_Unmap(dev->tex_upload_buf, 0, NULL);
@@ -2138,6 +2204,7 @@ void xs_device_release(struct xs_device *dev)
             for (pi = 0; pi < ARRAY_SIZE(dev->pso_locks); ++pi)
                 DeleteCriticalSection(&dev->pso_locks[pi]);
         }
+        DeleteCriticalSection(&dev->pool_lock);
         DeleteCriticalSection(&dev->desc_lock);
         DeleteCriticalSection(&dev->upload_lock);
         DeleteCriticalSection(&dev->lock);
@@ -3248,6 +3315,9 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     InitializeCriticalSection(&dev->lock);
     InitializeCriticalSection(&dev->upload_lock);
     InitializeCriticalSection(&dev->desc_lock);
+    InitializeCriticalSection(&dev->pool_lock);
+    dev->mem_pools[0].heap_flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+    dev->mem_pools[1].heap_flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
     {
         UINT pi;
         for (pi = 0; pi < ARRAY_SIZE(dev->pso_locks); ++pi)

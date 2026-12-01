@@ -1344,6 +1344,43 @@ void xs_desc_create_placed_srv_x(struct xs_device *dev, struct xs_resource *res,
     xs_desc_create_srv_ex(dev, res, &std_desc, placed_va, dst);
 }
 
+static UINT32 xs_compute_raw_base_mip(const D3D12_RESOURCE_DESC *rdesc,
+        const D3D12_SHADER_RESOURCE_VIEW_DESC *srv)
+{
+    UINT32 base, mips, block = 1u;
+    DXGI_FORMAT fmt;
+    if (!rdesc || !srv) return 0;
+    if (rdesc->Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || rdesc->DepthOrArraySize > 1u
+            || rdesc->SampleDesc.Count > 1u
+            || rdesc->MipLevels <= 1u)
+        return 0;
+    if (srv->ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D)
+        return 0;
+    base = srv->Texture2D.MostDetailedMip;
+    if (srv->Texture2D.ResourceMinLODClamp >= 1.0f)
+    {
+        UINT32 clamp_mip = (UINT32)srv->Texture2D.ResourceMinLODClamp;
+        if (clamp_mip > base) base = clamp_mip;
+    }
+    if (!base) return 0;
+    mips = rdesc->MipLevels;
+    if (base >= mips) base = mips - 1u;
+    fmt = xs_sanitize_format(rdesc->Format);
+    if ((fmt >= DXGI_FORMAT_BC1_TYPELESS && fmt <= DXGI_FORMAT_BC5_SNORM)
+            || (fmt >= DXGI_FORMAT_BC6H_TYPELESS && fmt <= DXGI_FORMAT_BC7_UNORM_SRGB))
+        block = 4u;
+    while (base > 0)
+    {
+        UINT64 mw = rdesc->Width >> base;
+        UINT64 mh = (UINT64)rdesc->Height >> base;
+        if (mw >= block && mh >= block && (mw % block) == 0 && (mh % block) == 0)
+            break;
+        base--;
+    }
+    return base;
+}
+
 void xs_desc_create_placed_raw_srv_x(struct xs_device *dev, const D3D12_RESOURCE_DESC *rdesc,
         const D3D12XBOX_SHADER_RESOURCE_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst)
 {
@@ -1367,12 +1404,157 @@ void xs_desc_create_placed_raw_srv_x(struct xs_device *dev, const D3D12_RESOURCE
     if (placed_va)
     {
         if (rdesc && rdesc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
-            res = xs_resource_get_or_create_raw(dev, placed_va, rdesc, std_desc.Format);
+        {
+            UINT32 req_base = xs_compute_raw_base_mip(rdesc, &std_desc);
+            res = xs_resource_get_or_create_raw(dev, placed_va, rdesc, std_desc.Format, req_base);
+            if (res && res->host_base_mip > 0 && std_desc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D)
+            {
+                UINT32 base = res->host_base_mip;
+                UINT32 lost = (base > std_desc.Texture2D.MostDetailedMip)
+                        ? (base - std_desc.Texture2D.MostDetailedMip) : 0u;
+                std_desc.Texture2D.MostDetailedMip = (std_desc.Texture2D.MostDetailedMip > base)
+                        ? (std_desc.Texture2D.MostDetailedMip - base) : 0u;
+                if (std_desc.Texture2D.MipLevels != ~0u)
+                {
+                    std_desc.Texture2D.MipLevels = (std_desc.Texture2D.MipLevels > lost)
+                            ? (std_desc.Texture2D.MipLevels - lost) : 1u;
+                    if (!std_desc.Texture2D.MipLevels) std_desc.Texture2D.MipLevels = 1u;
+                }
+                if (std_desc.Texture2D.ResourceMinLODClamp > (FLOAT)base)
+                    std_desc.Texture2D.ResourceMinLODClamp -= (FLOAT)base;
+                else
+                    std_desc.Texture2D.ResourceMinLODClamp = 0.0f;
+            }
+        }
         else
             res = xs_va_lookup(dev, placed_va, NULL);
     }
 
     xs_desc_create_srv_ex(dev, res, &std_desc, placed_va, dst);
+}
+
+static bool xs_res_is_depth_stencil_tex(const struct xs_resource *res)
+{
+    DXGI_FORMAT fmt;
+    if (!res || res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+        return false;
+    if (res->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+        return true;
+    fmt = xs_sanitize_format(res->desc.Format);
+    switch (fmt)
+    {
+    case DXGI_FORMAT_D16_UNORM:
+    case DXGI_FORMAT_D32_FLOAT:
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+    case DXGI_FORMAT_R24G8_TYPELESS:
+    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool xs_is_stencil_uav_fmt(DXGI_FORMAT fmt)
+{
+    switch (fmt)
+    {
+    case DXGI_FORMAT_R8_TYPELESS:
+    case DXGI_FORMAT_R8_UNORM:
+    case DXGI_FORMAT_R8_UINT:
+    case DXGI_FORMAT_R8_SNORM:
+    case DXGI_FORMAT_R8_SINT:
+    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool xs_is_16bit_fmt(UINT32 fmt)
+{
+    switch (fmt)
+    {
+    case DXGI_FORMAT_R16_TYPELESS:
+    case DXGI_FORMAT_R16_FLOAT:
+    case DXGI_FORMAT_D16_UNORM:
+    case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_R16_UINT:
+    case DXGI_FORMAT_R16_SNORM:
+    case DXGI_FORMAT_R16_SINT:
+    case 118u: /* XG_FORMAT_D16_UNORM_S8_UINT */
+    case 119u: /* XG_FORMAT_R16_UNORM_X8_TYPELESS */
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* Lazily allocate a non-depth color UAV twin texture for Xbox Scarlett depth/stencil UAVs.
+ * Vulkan/NVIDIA does not support VK_IMAGE_USAGE_STORAGE_BIT on depth/stencil formats and
+ * hangs (Xid 109) on OpImageWrite to a depth VkImageView. */
+static ID3D12Resource *xs_ensure_depth_uav_twin_locked(struct xs_device *dev, struct xs_resource *res,
+        bool is_stencil, DXGI_FORMAT uav_fmt, DXGI_FORMAT *twin_fmt_out)
+{
+    ID3D12Resource **slot = is_stencil ? &res->uav_stencil_twin : &res->uav_depth_twin;
+    D3D12_HEAP_PROPERTIES hp;
+    D3D12_RESOURCE_DESC rd;
+    DXGI_FORMAT twin_fmt;
+    HRESULT hr;
+
+    if (*slot)
+    {
+        if (twin_fmt_out)
+            *twin_fmt_out = is_stencil ? DXGI_FORMAT_R8_TYPELESS : res->uav_depth_twin_fmt;
+        return *slot;
+    }
+    if (!dev || !dev->host_dev) return NULL;
+
+    if (is_stencil)
+        twin_fmt = DXGI_FORMAT_R8_TYPELESS;
+    else if (xs_is_16bit_fmt((UINT32)res->desc.Format) || xs_is_16bit_fmt((UINT32)uav_fmt))
+        twin_fmt = DXGI_FORMAT_R16_TYPELESS;
+    else
+        twin_fmt = DXGI_FORMAT_R32_TYPELESS;
+
+    memset(&hp, 0, sizeof(hp));
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    hp.CreationNodeMask = 1;
+    hp.VisibleNodeMask = 1;
+
+    memset(&rd, 0, sizeof(rd));
+    rd.Dimension        = res->desc.Dimension;
+    rd.Width            = res->desc.Width;
+    rd.Height           = res->desc.Height ? res->desc.Height : 1u;
+    rd.DepthOrArraySize = res->desc.DepthOrArraySize ? res->desc.DepthOrArraySize : 1u;
+    rd.MipLevels        = res->desc.MipLevels ? res->desc.MipLevels : 1u;
+    rd.Format           = twin_fmt;
+    rd.SampleDesc.Count = 1u;
+    rd.Layout           = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    rd.Flags            = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+    hr = ID3D12Device2_CreateCommittedResource(dev->host_dev, &hp, D3D12_HEAP_FLAG_NONE,
+            &rd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL, &IID_ID3D12Resource, (void **)slot);
+    if (FAILED(hr) || !*slot)
+    {
+        WARN("Failed to create depth/stencil UAV color twin (res=%p %I64ux%ux%u raw_fmt=%u twin_fmt=%u stencil=%u) hr=%#x\n",
+                res, rd.Width, rd.Height, rd.DepthOrArraySize, (UINT)res->desc.Format,
+                (UINT)twin_fmt, is_stencil ? 1u : 0u, (unsigned)hr);
+        return NULL;
+    }
+    if (!is_stencil)
+        res->uav_depth_twin_fmt = twin_fmt;
+    if (twin_fmt_out)
+        *twin_fmt_out = twin_fmt;
+    TRACE("Created depth/stencil UAV color twin %p for res=%p (%I64ux%ux%u mips=%u raw_fmt=%u -> twin_fmt=%u stencil=%u)\n",
+            *slot, res, rd.Width, rd.Height, rd.DepthOrArraySize, rd.MipLevels,
+            (UINT)res->desc.Format, (UINT)twin_fmt, is_stencil ? 1u : 0u);
+    return *slot;
 }
 
 static void xs_desc_create_uav_ex(struct xs_device *dev, struct xs_resource *res, struct xs_resource *counter,
@@ -1443,62 +1625,154 @@ static void xs_desc_create_uav_ex(struct xs_device *dev, struct xs_resource *res
     }
 
     EnterCriticalSection(&dev->desc_lock);
-    if (!res && pdesc)
-        WARN("NULL_UAV h=%u idx=%u dim=%u fmt=%u\n", h->heap_id, idx, (UINT)pdesc->ViewDimension, (UINT)pdesc->Format);
-    if ((!res || !res->host_res) && pdesc && (pdesc->ViewDimension == D3D12_UAV_DIMENSION_BUFFER
-            || pdesc->ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN))
     {
-        /* NVIDIA Vulkan hangs (Xid 109) on OpImageTexelPointer + OpAtomic* against a
-         * VK_EXT_robustness2 VK_NULL_HANDLE STORAGE_TEXEL_BUFFER! Back NULL buffer UAVs
-         * with a tiny real 256-byte scratch DEFAULT buffer (NumElements=1, RAW R32). */
-        if (!dev->null_uav_buf && dev->host_dev)
-        {
-            D3D12_HEAP_PROPERTIES hp;
-            D3D12_RESOURCE_DESC rd;
-            memset(&hp, 0, sizeof(hp));
-            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-            memset(&rd, 0, sizeof(rd));
-            rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-            rd.Width = 256;
-            rd.Height = 1;
-            rd.DepthOrArraySize = 1;
-            rd.MipLevels = 1;
-            rd.Format = DXGI_FORMAT_UNKNOWN;
-            rd.SampleDesc.Count = 1;
-            rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-            rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-            ID3D12Device2_CreateCommittedResource(dev->host_dev, &hp, D3D12_HEAP_FLAG_NONE,
-                    &rd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL,
-                    &IID_ID3D12Resource, (void **)&dev->null_uav_buf);
-        }
-        if (dev->null_uav_buf)
-        {
-            D3D12_UNORDERED_ACCESS_VIEW_DESC nd;
-            memset(&nd, 0, sizeof(nd));
-            nd.Format = DXGI_FORMAT_R32_TYPELESS;
-            nd.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-            nd.Buffer.FirstElement = 0;
-            nd.Buffer.NumElements = 1;
-            nd.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-            ID3D12Device2_CreateUnorderedAccessView(dev->host_dev, dev->null_uav_buf, NULL, &nd, host_dst);
-        }
-        else
-        {
-            ID3D12Device2_CreateUnorderedAccessView(dev->host_dev, NULL, NULL, pdesc, host_dst);
-        }
-    }
-    else if ((res && res->host_res) || pdesc)
-        ID3D12Device2_CreateUnorderedAccessView(dev->host_dev, res ? res->host_res : NULL,
-                counter ? counter->host_res : NULL, pdesc, host_dst);
+        UINT8 uav_twin_kind = 0;
+        DXGI_FORMAT stored_fmt = pdesc ? pdesc->Format : (res ? res->desc.Format : DXGI_FORMAT_UNKNOWN);
 
-    h->entries[idx].kind = XS_DESC_UAV;
-    h->entries[idx].res = res;
-    h->entries[idx].is_buf_srv = false;
-    h->entries[idx].elem_stride = uav_elem_stride;
-    h->entries[idx].gpu_va = placed_va ? placed_va : (res ? res->xbox_va : 0);
-    h->entries[idx].format = pdesc ? pdesc->Format : (res ? res->desc.Format : DXGI_FORMAT_UNKNOWN);
-    xs_desc_set_stride(h, xs_desc_host_index(h, idx), uav_elem_stride);
-    stamp_shadow_token_at(h, idx, detached_ptr, snap_h);
+        if (!res && pdesc)
+            WARN("NULL_UAV h=%u idx=%u dim=%u fmt=%u\n", h->heap_id, idx, (UINT)pdesc->ViewDimension, (UINT)pdesc->Format);
+        if ((!res || !res->host_res) && pdesc && (pdesc->ViewDimension == D3D12_UAV_DIMENSION_BUFFER
+                || pdesc->ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN))
+        {
+            /* NVIDIA Vulkan hangs (Xid 109) on OpImageTexelPointer + OpAtomic* against a
+             * VK_EXT_robustness2 VK_NULL_HANDLE STORAGE_TEXEL_BUFFER! Back NULL buffer UAVs
+             * with a tiny real 256-byte scratch DEFAULT buffer (NumElements=1, RAW R32). */
+            if (!dev->null_uav_buf && dev->host_dev)
+            {
+                D3D12_HEAP_PROPERTIES hp;
+                D3D12_RESOURCE_DESC rd;
+                memset(&hp, 0, sizeof(hp));
+                hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+                memset(&rd, 0, sizeof(rd));
+                rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                rd.Width = 256;
+                rd.Height = 1;
+                rd.DepthOrArraySize = 1;
+                rd.MipLevels = 1;
+                rd.Format = DXGI_FORMAT_UNKNOWN;
+                rd.SampleDesc.Count = 1;
+                rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                ID3D12Device2_CreateCommittedResource(dev->host_dev, &hp, D3D12_HEAP_FLAG_NONE,
+                        &rd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL,
+                        &IID_ID3D12Resource, (void **)&dev->null_uav_buf);
+            }
+            if (dev->null_uav_buf)
+            {
+                D3D12_UNORDERED_ACCESS_VIEW_DESC nd;
+                memset(&nd, 0, sizeof(nd));
+                nd.Format = DXGI_FORMAT_R32_TYPELESS;
+                nd.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                nd.Buffer.FirstElement = 0;
+                nd.Buffer.NumElements = 1;
+                nd.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+                ID3D12Device2_CreateUnorderedAccessView(dev->host_dev, dev->null_uav_buf, NULL, &nd, host_dst);
+            }
+            else
+            {
+                ID3D12Device2_CreateUnorderedAccessView(dev->host_dev, NULL, NULL, pdesc, host_dst);
+            }
+        }
+        else if (res && res->host_res && xs_res_is_depth_stencil_tex(res))
+        {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC td;
+            DXGI_FORMAT twin_fmt = DXGI_FORMAT_UNKNOWN;
+            UINT plane_slice = 0;
+            bool is_stencil;
+            ID3D12Resource *twin_res;
+
+            if (pdesc)
+            {
+                td = *pdesc;
+            }
+            else
+            {
+                memset(&td, 0, sizeof(td));
+                if (res->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
+                {
+                    if (res->desc.DepthOrArraySize > 1)
+                    {
+                        td.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1DARRAY;
+                        td.Texture1DArray.ArraySize = res->desc.DepthOrArraySize;
+                    }
+                    else
+                        td.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1D;
+                }
+                else if (res->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+                {
+                    td.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+                    td.Texture3D.WSize = res->desc.DepthOrArraySize ? res->desc.DepthOrArraySize : 1u;
+                }
+                else if (res->desc.DepthOrArraySize > 1)
+                {
+                    td.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+                    td.Texture2DArray.ArraySize = res->desc.DepthOrArraySize;
+                }
+                else
+                {
+                    td.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                }
+            }
+
+            if (td.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D)
+            {
+                plane_slice = td.Texture2D.PlaneSlice;
+                td.Texture2D.PlaneSlice = 0;
+            }
+            else if (td.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY)
+            {
+                plane_slice = td.Texture2DArray.PlaneSlice;
+                td.Texture2DArray.PlaneSlice = 0;
+            }
+
+            is_stencil = (plane_slice == 1u) || xs_is_stencil_uav_fmt(td.Format);
+            twin_res = xs_ensure_depth_uav_twin_locked(dev, res, is_stencil, td.Format, &twin_fmt);
+            if (is_stencil)
+            {
+                if (td.Format != DXGI_FORMAT_R8_UNORM && td.Format != DXGI_FORMAT_R8_UINT
+                        && td.Format != DXGI_FORMAT_R8_SNORM && td.Format != DXGI_FORMAT_R8_SINT)
+                    td.Format = DXGI_FORMAT_R8_UINT;
+            }
+            else if (twin_fmt == DXGI_FORMAT_R16_TYPELESS)
+            {
+                if (td.Format != DXGI_FORMAT_R16_FLOAT && td.Format != DXGI_FORMAT_R16_UNORM
+                        && td.Format != DXGI_FORMAT_R16_UINT && td.Format != DXGI_FORMAT_R16_SNORM
+                        && td.Format != DXGI_FORMAT_R16_SINT)
+                    td.Format = DXGI_FORMAT_R16_UNORM;
+            }
+            else
+            {
+                if (td.Format != DXGI_FORMAT_R32_FLOAT && td.Format != DXGI_FORMAT_R32_UINT
+                        && td.Format != DXGI_FORMAT_R32_SINT)
+                    td.Format = DXGI_FORMAT_R32_FLOAT;
+            }
+
+            if (twin_res)
+            {
+                ID3D12Device2_CreateUnorderedAccessView(dev->host_dev, twin_res,
+                        counter ? counter->host_res : NULL, &td, host_dst);
+                uav_twin_kind = is_stencil ? 2u : 1u;
+                stored_fmt = td.Format;
+            }
+            else
+            {
+                ID3D12Device2_CreateUnorderedAccessView(dev->host_dev, NULL, NULL, &td, host_dst);
+            }
+        }
+        else if ((res && res->host_res) || pdesc)
+            ID3D12Device2_CreateUnorderedAccessView(dev->host_dev, res ? res->host_res : NULL,
+                    counter ? counter->host_res : NULL, pdesc, host_dst);
+
+        h->entries[idx].kind = XS_DESC_UAV;
+        h->entries[idx].res = res;
+        h->entries[idx].is_buf_srv = false;
+        h->entries[idx].uav_twin_kind = uav_twin_kind;
+        h->entries[idx].elem_stride = uav_elem_stride;
+        h->entries[idx].gpu_va = placed_va ? placed_va : (res ? res->xbox_va : 0);
+        h->entries[idx].format = stored_fmt;
+        xs_desc_set_stride(h, xs_desc_host_index(h, idx), uav_elem_stride);
+        stamp_shadow_token_at(h, idx, detached_ptr, snap_h);
+    }
     LeaveCriticalSection(&dev->desc_lock);
 }
 
@@ -1552,7 +1826,7 @@ void xs_desc_create_placed_raw_uav_x(struct xs_device *dev, const D3D12_RESOURCE
         {
             D3D12_RESOURCE_DESC uav_rdesc = *rdesc;
             uav_rdesc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-            res = xs_resource_get_or_create_raw(dev, desc->ResourceLocation, &uav_rdesc, std_desc.Format);
+            res = xs_resource_get_or_create_raw(dev, desc->ResourceLocation, &uav_rdesc, std_desc.Format, 0);
         }
         else
             res = xs_va_lookup(dev, desc->ResourceLocation, NULL);

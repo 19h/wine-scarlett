@@ -508,6 +508,8 @@ static void dbg_record_op(struct xs_cmd_list *cl, char kind, UINT32 a, UINT32 b,
     }
 }
 
+static bool xs_cut_q2_op(struct xs_cmd_list *cl, bool is_indirect, UINT indirect_kind);
+
 static void WINAPI xs_cl_DrawInstanced(struct xs_cmd_list *cl, UINT vc, UINT ic, UINT sv, UINT si)
 {
     if (xs_cl_should_dump(cl))
@@ -559,6 +561,7 @@ static void WINAPI xs_cl_DrawInstanced(struct xs_cmd_list *cl, UINT vc, UINT ic,
 
 static void WINAPI xs_cl_DrawIndexedInstanced(struct xs_cmd_list *cl, UINT ic, UINT inst, UINT si, INT bv, UINT sinst)
 {
+    if (getenv("XS_CUT_DRAW") && xs_cut_q2_op(cl, false, 0)) return;
     if (xs_cl_should_dump(cl))
     {
         const struct xs_pso *p = cl->cur_pso;
@@ -702,7 +705,7 @@ static void WINAPI xs_cl_DrawIndexedInstanced(struct xs_cmd_list *cl, UINT ic, U
 static bool xs_cut_q2_op(struct xs_cmd_list *cl, bool is_indirect, UINT indirect_kind)
 {
     static int s_cut = -2, s_cut_dir = -2, s_skip_mask = 0;
-    static UINT32 s_skip_h0 = 0;
+    static UINT32 s_skip_h0 = 0, s_skip_cs_lo = 1u, s_skip_cs_hi = 0u;
     static const char *s_skip_name = NULL;
     if (s_cut == -2)
     {
@@ -711,11 +714,53 @@ static bool xs_cut_q2_op(struct xs_cmd_list *cl, bool is_indirect, UINT indirect
         const char *eh = getenv("XS_SKIP_H0");
         const char *em = getenv("XS_SKIP_MASK");
         const char *en = getenv("XS_SKIP_NAME");
+        const char *elo = getenv("XS_SKIP_CS_LO");
+        const char *ehi = getenv("XS_SKIP_CS_HI");
         s_cut = (e && e[0]) ? atoi(e) : -1;
         s_cut_dir = (ed && ed[0]) ? atoi(ed) : -1;
         s_skip_h0 = (eh && eh[0]) ? (UINT32)strtoul(eh, NULL, 16) : 0u;
         s_skip_mask = (em && em[0]) ? atoi(em) : 0;
         s_skip_name = (en && en[0]) ? en : NULL;
+        if (elo && elo[0] && ehi && ehi[0])
+        {
+            s_skip_cs_lo = (UINT32)strtoul(elo, NULL, 16);
+            s_skip_cs_hi = (UINT32)strtoul(ehi, NULL, 16);
+        }
+    }
+    if (!is_indirect && s_skip_cs_lo <= s_skip_cs_hi && cl && cl->dev && cl->dev->in_3d_world
+            && cl->cur_pso && cl->cur_pso->is_compute && cl->cur_pso->cs.data && cl->cur_pso->cs.size >= 8)
+    {
+        const BYTE *bb = (const BYTE *)cl->cur_pso->cs.data;
+        UINT32 tag = ((UINT32)bb[4] << 24) | ((UINT32)bb[5] << 16) | ((UINT32)bb[6] << 8) | bb[7];
+        if (tag >= s_skip_cs_lo && tag <= s_skip_cs_hi)
+        {
+            if (getenv("XS_LOG_SKIP_CS"))
+            {
+                static UINT32 s_seen[64];
+                static UINT32 s_seen_n = 0;
+                UINT32 si;
+                bool dup = false;
+                for (si = 0; si < s_seen_n; ++si) if (s_seen[si] == tag) { dup = true; break; }
+                if (!dup && s_seen_n < 64)
+                {
+                    char nm[64] = {0};
+                    SIZE_T lim = cl->cur_pso->cs.size < 2048 ? cl->cur_pso->cs.size : 2048, pos;
+                    s_seen[s_seen_n++] = tag;
+                    for (pos = 0; pos + 4 < lim; ++pos)
+                    {
+                        if (bb[pos] == 'C' && bb[pos + 1] == 'S' && bb[pos + 2] == '_')
+                        {
+                            UINT n = 0;
+                            while (n < 63 && pos + n < lim && bb[pos + n] >= 32 && bb[pos + n] < 127)
+                                { nm[n] = (char)bb[pos + n]; n++; }
+                            break;
+                        }
+                    }
+                    WARN("SKIP_CS q=%u tag=%08x sz=%Iu %s\n", (UINT)cl->m_Type, tag, cl->cur_pso->cs.size, nm);
+                }
+            }
+            return true;
+        }
     }
     if (s_skip_mask && cl && cl->dev && cl->dev->in_3d_world)
     {
@@ -871,7 +916,82 @@ static void WINAPI xs_cl_Dispatch(struct xs_cmd_list *cl, UINT x, UINT y, UINT z
     }
     xs_cl_prepare_compute_roots(cl);
     if (ensure_host_pso_bound(cl))
+    {
+        if (cl->dev && cl->dev->in_3d_world && cl->cur_pso && cl->cur_pso->cs.data && cl->cur_pso->cs.size >= 8 && getenv("XS_LOG_RUN_CS"))
+        {
+            const BYTE *bb = (const BYTE *)cl->cur_pso->cs.data;
+            UINT32 tag = ((UINT32)bb[4] << 24) | ((UINT32)bb[5] << 16) | ((UINT32)bb[6] << 8) | bb[7];
+            if (tag >= 0xf0000000u && tag <= 0xf7ffffffu)
+            {
+                static UINT32 s_run_seen[64];
+                static UINT32 s_run_n = 0;
+                UINT32 si;
+                bool dup = false;
+                for (si = 0; si < s_run_n; ++si) if (s_run_seen[si] == tag) { dup = true; break; }
+                if (!dup && s_run_n < 64)
+                {
+                    char nm[64] = {0};
+                    SIZE_T lim = cl->cur_pso->cs.size < 2048 ? cl->cur_pso->cs.size : 2048, pos;
+                    s_run_seen[s_run_n++] = tag;
+                    for (pos = 0; pos + 4 < lim; ++pos)
+                        if (bb[pos] == 'C' && bb[pos + 1] == 'S' && bb[pos + 2] == '_')
+                        {
+                            UINT n = 0;
+                            while (n < 63 && pos + n < lim && bb[pos + n] >= 32 && bb[pos + n] < 127)
+                                { nm[n] = (char)bb[pos + n]; n++; }
+                            break;
+                        }
+                    WARN("RUN_CS q=%u tag=%08x (%u,%u,%u) sz=%Iu %s\n", (UINT)cl->m_Type, tag, x, y, z, cl->cur_pso->cs.size, nm);
+                }
+            }
+        }
+        if (cl->cur_pso && cl->cur_pso->is_compute && cl->cur_pso->cs.data && cl->cur_pso->cs.size >= 8)
+        {
+            const BYTE *bb = (const BYTE *)cl->cur_pso->cs.data;
+            UINT32 tag = ((UINT32)bb[4] << 24) | ((UINT32)bb[5] << 16) | ((UINT32)bb[6] << 8) | bb[7];
+            if (tag == 0xe006fc6eu)
+            {
+                static LONG s_exec_e0 = 0;
+                if (cl->dev && cl->dev->in_3d_world < 2)
+                    InterlockedExchange(&cl->dev->in_3d_world, 2);
+                if (InterlockedIncrement(&s_exec_e0) == 1 && cl->bound_srv_heap)
+                {
+                    static const UINT32 t0_offs[] = {2,13,15,22,24,31,42,46,52,54,61,73,83,94,109,110,124,125,127,146,158,164,172,174,177,178};
+                    struct xs_desc_heap *dh = cl->bound_srv_heap;
+                    UINT32 base_x0 = cl->dbg_cmp_tbl_idx[0], base_x1 = cl->dbg_cmp_tbl_idx[1];
+                    const struct xs_root_sig *rs = cl->cur_cmp_rs;
+                    UINT k;
+                    WARN("EXEC_e006fc6e (%u,%u,%u) q=%u host_pso=%p t0=%u t1=%u rs_np=%u ss=%u/%u/%u dt_pc=%u pc_b=%u ud=[%u,%u,%u,%u] rk=[%u,%u,%u,%u]\n",
+                            x, y, z, (UINT)cl->m_Type, cl->cur_pso->host_pso, base_x0, base_x1,
+                            rs ? rs->num_params : 0u, rs ? rs->num_static_samplers : 0u,
+                            rs ? rs->static_samp_set : 99u, rs ? rs->vk_set_count : 99u,
+                            rs ? rs->desc_table_pc_offset : 99u, rs ? rs->total_pc_const_bytes : 99u,
+                            cl->cmp_user_data[0], cl->cmp_user_data[1], cl->cmp_user_data[2], cl->cmp_user_data[3],
+                            cl->cmp_root_kind[0], cl->cmp_root_kind[1], cl->cmp_root_kind[2], cl->cmp_root_kind[3]);
+                    if (rs)
+                        for (k = 0; k < rs->num_params; ++k)
+                            WARN("  RS_PARAM[%u] type=%u ndw=%u udoff=%u pcoff=%u tidx=%u\n", k,
+                                    (UINT)rs->params[k].type, rs->params[k].num_dwords,
+                                    rs->params[k].user_data_offset, rs->params[k].pc_offset, rs->params[k].table_idx);
+                    for (k = 0; k < ARRAY_SIZE(t0_offs) + 9; ++k)
+                    {
+                        UINT32 xi = (k < ARRAY_SIZE(t0_offs)) ? (base_x0 + t0_offs[k]) : (base_x1 + (k - ARRAY_SIZE(t0_offs)));
+                        const char *tbl = (k < ARRAY_SIZE(t0_offs)) ? "t0" : "t1";
+                        UINT32 rel = (k < ARRAY_SIZE(t0_offs)) ? t0_offs[k] : (k - ARRAY_SIZE(t0_offs));
+                        const struct xs_desc_entry *de = (xi < dh->desc.NumDescriptors) ? &dh->entries[xi] : NULL;
+                        if (de)
+                            WARN("  E0X[%s+%u] xi=%u->hi=%u kind=%u bsrv=%u fmt=%u res=%p(dim=%u %I64ux%u) va=%#I64x sz=%u\n",
+                                    tbl, rel, xi, xs_desc_host_index(dh, xi), (UINT)de->kind, (UINT)de->is_buf_srv,
+                                    (UINT)de->format, de->res, de->res ? (UINT)de->res->desc.Dimension : 0u,
+                                    de->res ? de->res->desc.Width : 0ull, de->res ? de->res->desc.Height : 0u,
+                                    de->gpu_va, de->size_bytes);
+                    }
+                }
+                if (getenv("XS_E0_1X1")) { x = 1; y = 2; z = 1; }
+            }
+        }
         ID3D12GraphicsCommandList6_Dispatch(cl->host_cl, x, y, z);
+    }
 }
 
 static void WINAPI xs_cl_CopyBufferRegion(struct xs_cmd_list *cl, struct xs_resource *dst, UINT64 doff,
@@ -1018,7 +1138,10 @@ static UINT32 WINAPI xs_cl_ResourceBarrier(struct xs_cmd_list *cl, UINT num, con
         else if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV)
         {
             struct xs_resource *xr = (struct xs_resource *)b.UAV.pResource;
-            b.UAV.pResource = xr ? xr->host_res : NULL;
+            if (xr && (xr->uav_depth_twin || xr->uav_stencil_twin))
+                b.UAV.pResource = NULL;
+            else
+                b.UAV.pResource = xr ? xr->host_res : NULL;
             hb[out_n++] = b;
         }
         else if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING)
@@ -1471,6 +1594,20 @@ static void WINAPI xs_cl_ClearRTV(struct xs_cmd_list *cl, D3D12_CPU_DESCRIPTOR_H
     }
 }
 
+static ID3D12Resource *xs_uav_clear_host_res(struct xs_resource *r, struct xs_desc_heap *cdh, UINT32 cidx,
+        struct xs_desc_heap *gdh, UINT32 gidx)
+{
+    UINT8 tk = 0;
+    if (!r) return NULL;
+    if (cdh && cidx < cdh->desc.NumDescriptors && cdh->entries[cidx].kind == XS_DESC_UAV)
+        tk = cdh->entries[cidx].uav_twin_kind;
+    else if (gdh && gidx < gdh->desc.NumDescriptors && gdh->entries[gidx].kind == XS_DESC_UAV)
+        tk = gdh->entries[gidx].uav_twin_kind;
+    if (tk == 1u && r->uav_depth_twin) return r->uav_depth_twin;
+    if (tk == 2u && r->uav_stencil_twin) return r->uav_stencil_twin;
+    return r->host_res;
+}
+
 static void WINAPI xs_cl_ClearUAVUint(struct xs_cmd_list *cl, D3D12_GPU_DESCRIPTOR_HANDLE g, D3D12_CPU_DESCRIPTOR_HANDLE c,
         struct xs_resource *r, const UINT v[4], UINT nr, const D3D12_RECT *rects)
 {
@@ -1483,9 +1620,12 @@ static void WINAPI xs_cl_ClearUAVUint(struct xs_cmd_list *cl, D3D12_GPU_DESCRIPT
         xs_desc_sync_range(cl->dev, gdh, gidx, 1);
     if (xs_desc_resolve_cpu(cl->dev, c, &cdh, &cidx, &hc))
     {
+        ID3D12Resource *hres;
         if (cdh && (cdh != gdh || cidx != gidx))
             xs_desc_sync_range(cl->dev, cdh, cidx, 1);
-        ID3D12GraphicsCommandList6_ClearUnorderedAccessViewUint(cl->host_cl, hg, hc, r->host_res, v, nr, rects);
+        hres = xs_uav_clear_host_res(r, cdh, cidx, gdh, gidx);
+        if (hres)
+            ID3D12GraphicsCommandList6_ClearUnorderedAccessViewUint(cl->host_cl, hg, hc, hres, v, nr, rects);
         if (cl->cur_gfx_rs) cl->gfx_roots_clobbered = true;
         if (cl->cur_cmp_rs) cl->cmp_roots_clobbered = true;
     }
@@ -1503,9 +1643,12 @@ static void WINAPI xs_cl_ClearUAVFloat(struct xs_cmd_list *cl, D3D12_GPU_DESCRIP
         xs_desc_sync_range(cl->dev, gdh, gidx, 1);
     if (xs_desc_resolve_cpu(cl->dev, c, &cdh, &cidx, &hc))
     {
+        ID3D12Resource *hres;
         if (cdh && (cdh != gdh || cidx != gidx))
             xs_desc_sync_range(cl->dev, cdh, cidx, 1);
-        ID3D12GraphicsCommandList6_ClearUnorderedAccessViewFloat(cl->host_cl, hg, hc, r->host_res, v, nr, rects);
+        hres = xs_uav_clear_host_res(r, cdh, cidx, gdh, gidx);
+        if (hres)
+            ID3D12GraphicsCommandList6_ClearUnorderedAccessViewFloat(cl->host_cl, hg, hc, hres, v, nr, rects);
         if (cl->cur_gfx_rs) cl->gfx_roots_clobbered = true;
         if (cl->cur_cmp_rs) cl->cmp_roots_clobbered = true;
     }
@@ -1566,6 +1709,8 @@ static void WINAPI xs_cl_ExecuteIndirect(struct xs_cmd_list *cl, struct xs_cmd_s
     UINT clamp_kind = 99u, min_stride = 0;
     UINT32 stride;
 
+    if (sig && sig->first_arg_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH && cl->dev && !cl->dev->in_3d_world)
+        InterlockedExchange(&cl->dev->in_3d_world, 1);
     if (xs_cut_q2_op(cl, true, sig ? sig->first_arg_type : 99u)) return;
     dbg_record_op(cl, 'E', max_cnt, sig ? sig->desc.ByteStride : 0, cnt ? 1 : 0);
     if (cl->dev && cl->dev->in_3d_world && arg)
@@ -1976,8 +2121,6 @@ static void WINAPI xs_cl_EndRenderPass(struct xs_cmd_list *cl)
 static void WINAPI xs_cl_RSSetShadingRate(struct xs_cmd_list *cl, D3D12_SHADING_RATE rate,
         const D3D12_SHADING_RATE_COMBINER *comb)
 {
-    if (cl->dev && !cl->dev->in_3d_world)
-        InterlockedExchange(&cl->dev->in_3d_world, 1);
     if (cl->host_cl) ID3D12GraphicsCommandList6_RSSetShadingRate(cl->host_cl, rate, comb);
 }
 

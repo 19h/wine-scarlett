@@ -141,9 +141,50 @@ static HRESULT vkd3d_allocate_device_memory(struct d3d12_device *device,
 
     if ((vr = VK_CALL(vkAllocateMemory(device->vk_device, &allocate_info, NULL, vk_memory))) < 0)
     {
-        WARN("Failed to allocate device memory, vr %d.\n", vr);
-        *vk_memory = VK_NULL_HANDLE;
-        return hresult_from_vk_result(vr);
+        const VkPhysicalDeviceMemoryProperties *mem_info = &device->memory_properties;
+        uint32_t orig_type = allocate_info.memoryTypeIndex;
+        VkMemoryPropertyFlags orig_flags = mem_info->memoryTypes[orig_type].propertyFlags;
+
+        /* WDDM-equivalent VRAM spill fallback: if DEVICE_LOCAL allocation fails under VRAM
+         * pressure, retry on a compatible non-DEVICE_LOCAL (system RAM) memory type. */
+        if (orig_flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+        {
+            VkMemoryPropertyFlags req_flags = orig_flags & ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+            uint32_t fi;
+            for (fi = 0; fi < mem_info->memoryTypeCount; ++fi)
+            {
+                VkMemoryPropertyFlags f = mem_info->memoryTypes[fi].propertyFlags;
+                if (fi == orig_type || !(memory_requirements->memoryTypeBits & (1u << fi)))
+                    continue;
+                if ((f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) || (f & req_flags) != req_flags)
+                    continue;
+                allocate_info.memoryTypeIndex = fi;
+                vr = VK_CALL(vkAllocateMemory(device->vk_device, &allocate_info, NULL, vk_memory));
+                if (vr < 0 && allocate_info.pNext)
+                {
+                    allocate_info.pNext = NULL;
+                    vr = VK_CALL(vkAllocateMemory(device->vk_device, &allocate_info, NULL, vk_memory));
+                }
+                if (vr >= 0)
+                {
+                    static bool s_warned_spill = false;
+                    if (!s_warned_spill)
+                    {
+                        s_warned_spill = true;
+                        WARN("VRAM full; spilling DEVICE_LOCAL allocations to system memory type %u (size %#"PRIx64").\n",
+                                fi, allocate_info.allocationSize);
+                    }
+                    break;
+                }
+            }
+        }
+        if (vr < 0)
+        {
+            WARN("Failed to allocate device memory (size %#"PRIx64", type %u), vr %d.\n",
+                    allocate_info.allocationSize, orig_type, vr);
+            *vk_memory = VK_NULL_HANDLE;
+            return hresult_from_vk_result(vr);
+        }
     }
 
     if (vk_memory_type)
@@ -881,7 +922,8 @@ static HRESULT vkd3d_create_image(struct d3d12_device *device,
         image_info.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
         image_info.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-    if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+    if ((desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            && !(format->vk_aspect_mask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)))
         image_info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     if (!(desc->Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
         image_info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -3568,6 +3610,15 @@ static void vkd3d_create_texture_uav(struct d3d12_desc *descriptor,
         return;
 
     vkd3d_desc.usage = VK_IMAGE_USAGE_STORAGE_BIT;
+
+    if ((resource->format && (resource->format->vk_aspect_mask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)))
+            || (vkd3d_desc.format->vk_aspect_mask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)))
+    {
+        WARN("UAVs cannot be created for depth/stencil format %#x (resource format %#x).\n",
+                vkd3d_desc.format->dxgi_format, resource->desc.Format);
+        vkd3d_create_null_uav(descriptor, device, desc);
+        return;
+    }
 
     if (vkd3d_format_is_compressed(vkd3d_desc.format))
     {

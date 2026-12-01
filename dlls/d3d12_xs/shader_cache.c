@@ -239,12 +239,14 @@ bool xs_shader_compile_stage_ex(const void *bytecode, SIZE_T size, enum xs_hw_st
     ensure_cache_init();
     compute_shader_key(bytecode, size, stage, rs, a8_rt_mask, &h0, &h1);
 
-    if (getenv("XS_DUMP_H0") && stage == XS_STAGE_CS && size >= 20)
+    if (getenv("XS_DUMP_H0") && (stage == XS_STAGE_CS || stage == XS_STAGE_PS) && size >= 20)
     {
         const BYTE *bb = (const BYTE *)bytecode;
         UINT32 tag = ((UINT32)bb[4] << 24) | ((UINT32)bb[5] << 16) | ((UINT32)bb[6] << 8) | bb[7];
-        UINT32 want = (UINT32)strtoul(getenv("XS_DUMP_H0"), NULL, 16);
-        if (tag == want)
+        const char *env = getenv("XS_DUMP_H0");
+        UINT32 want = (UINT32)strtoul(env, NULL, 16);
+        bool match = (tag == want) || (env[0] == 'R' && tag >= 0xf0000000u && tag <= 0xf7ffffffu);
+        if (match)
         {
             WCHAR bp[MAX_PATH];
             HANDLE fh;

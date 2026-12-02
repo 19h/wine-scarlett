@@ -1670,7 +1670,7 @@ static HRESULT WINAPI xs_cq_GetTimestampFrequency(struct xs_cmd_queue *q, UINT64
     if (!freq) return E_POINTER;
     if (q->host_queue && SUCCEEDED(ID3D12CommandQueue_GetTimestampFrequency(q->host_queue, freq)) && *freq)
         return S_OK;
-    *freq = XS_GPU_FREQ_HZ;
+    *freq = q->dev->hardware_config.GpuFrequency;
     return S_OK;
 }
 

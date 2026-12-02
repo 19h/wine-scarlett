@@ -24,19 +24,32 @@
  */
 
 #include "xg_xs_private.h"
+#include "winternl.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(xg_xs);
 
-static XG_HARDWARE_VERSION g_hw_version = XG_HARDWARE_VERSION_XBOX_SCARLETT_ANACONDA;
+static LONG g_hw_version = -1;
 
 bool xg_is_series_x_hardware(void)
 {
-    return g_hw_version != XG_HARDWARE_VERSION_XBOX_SCARLETT_LOCKHART;
+    LONG version = InterlockedCompareExchange(&g_hw_version, -1, -1);
+
+    if (version == -1)
+    {
+        ULONG mode;
+        LONG selected = wine_gameos_get_mode(&mode) && mode == WINE_GAMEOS_CONSOLE_LOCKHART
+                ? XG_HARDWARE_VERSION_XBOX_SCARLETT_LOCKHART : XG_HARDWARE_VERSION_XBOX_SCARLETT_ANACONDA;
+
+        version = InterlockedCompareExchange(&g_hw_version, selected, -1);
+        if (version == -1) version = selected;
+    }
+
+    return version != XG_HARDWARE_VERSION_XBOX_SCARLETT_LOCKHART;
 }
 
 void xg_set_hardware_version_internal(XG_HARDWARE_VERSION ver)
 {
-    g_hw_version = ver;
+    InterlockedExchange(&g_hw_version, ver);
 }
 
 static inline UINT32 div_ceil_u32(UINT32 a, UINT32 b)

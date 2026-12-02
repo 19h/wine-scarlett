@@ -1954,6 +1954,7 @@ static void xs_dump_targets(struct xs_cmd_queue *q)
         if (!res || !res->host_res) continue;
         hd = ID3D12Resource_GetDesc(res->host_res);
         if (hd.SampleDesc.Count > 1) continue;
+        if (getenv("XS_DUMP_MESH_IDS") && dev->dump_kind[i] != 'R') continue;
         if (res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
         {
             /* the title's buffer may be a slice of a pooled host buffer: host_va tells where */

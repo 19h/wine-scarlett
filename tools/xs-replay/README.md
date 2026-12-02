@@ -151,8 +151,14 @@ interface before substituting it.
 ## RenderDoc capture pairs
 
 The runner also accepts two consecutive Vulkan captures produced by RenderDoc.
-Use a RenderDoc 1.47 build with native Wayland support for the capture. Each RDC
-stores the GPU state at its original frame boundary.
+Use a [RenderDoc 1.47](https://github.com/baldurk/renderdoc/releases/tag/v1.47)
+build with native Wayland support for the capture. Each RDC stores the GPU
+state at its original frame boundary.
+
+For large Vulkan captures, apply `renderdoc-spill.diff` to that revision before
+building. It compresses the temporary initial-state files with LZ4. Choose a
+capture directory with space for those files and both finalized RDCs. To enable
+spill batches, pass `--opt-soft-memory-limit 768` to `renderdoccmd capture`.
 
 Build the headless replay helper against the same RenderDoc build. The RenderDoc
 source tree provides the replay headers.

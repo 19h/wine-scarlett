@@ -118,11 +118,13 @@ struct vkd3d_vulkan_info
 {
     /* KHR instance extensions */
     bool KHR_get_physical_device_properties2;
+    bool KHR_external_memory_capabilities;
     /* EXT instance extensions */
     bool EXT_debug_report;
 
     /* KHR device extensions */
     bool KHR_buffer_device_address;
+    bool KHR_external_memory;
     bool KHR_dedicated_allocation;
     bool KHR_draw_indirect_count;
     bool KHR_get_memory_requirements2;
@@ -138,6 +140,7 @@ struct vkd3d_vulkan_info
     bool EXT_4444_formats;
     bool EXT_calibrated_timestamps;
     bool EXT_conditional_rendering;
+    bool EXT_external_memory_host;
     bool EXT_debug_marker;
     bool EXT_depth_clip_enable;
     bool EXT_depth_range_unrestricted;
@@ -512,6 +515,7 @@ struct d3d12_resource
     const struct vkd3d_format *format;
 
     D3D12_GPU_VIRTUAL_ADDRESS gpu_address;
+    void *host_allocation;
     union
     {
         VkBuffer vk_buffer;

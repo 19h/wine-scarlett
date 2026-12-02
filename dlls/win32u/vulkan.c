@@ -745,6 +745,11 @@ static VkResult convert_device_create_info( struct vulkan_physical_device *physi
 
     /* For Direct3D VA support. */
     device->extensions.has_VK_EXT_external_memory_dma_buf = physical_device->extensions.has_VK_EXT_external_memory_dma_buf;
+    if (device->extensions.has_VK_EXT_external_memory_dma_buf)
+    {
+        device->extensions.has_VK_KHR_external_memory_fd = 1;
+        device->extensions.has_VK_KHR_external_memory = physical_device->extensions.has_VK_KHR_external_memory;
+    }
     device->extensions.has_VK_EXT_image_drm_format_modifier = physical_device->extensions.has_VK_EXT_image_drm_format_modifier;
     device->extensions.has_VK_KHR_image_format_list = physical_device->extensions.has_VK_KHR_image_format_list;
     device->extensions.has_VK_EXT_physical_device_drm = physical_device->extensions.has_VK_EXT_physical_device_drm;
@@ -1344,6 +1349,16 @@ static void win32u_vkUnmapMemory( VkDevice client_device, VkDeviceMemory client_
     win32u_vkUnmapMemory2KHR( client_device, &info );
 }
 
+static VkExternalMemoryHandleTypeFlags host_buffer_handle_types( VkExternalMemoryHandleTypeFlags types )
+{
+    if (types & EXTERNAL_MEMORY_WIN32_BITS)
+        return (types & ~EXTERNAL_MEMORY_WIN32_BITS) | get_host_external_memory_type();
+    if (types & ~(VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT |
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT))
+        FIXME( "Unsupported handle types %#x\n", types );
+    return types;
+}
+
 static VkResult win32u_vkCreateBuffer( VkDevice client_device, const VkBufferCreateInfo *create_info,
                                        const VkAllocationCallbacks *allocator, VkBuffer *buffer )
 {
@@ -1362,10 +1377,7 @@ static VkResult win32u_vkCreateBuffer( VkDevice client_device, const VkBufferCre
         case VK_STRUCTURE_TYPE_DEDICATED_ALLOCATION_BUFFER_CREATE_INFO_NV: break;
         case VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO:
             external_info = (VkExternalMemoryBufferCreateInfo *)*next;
-            if (!(external_info->handleTypes & EXTERNAL_MEMORY_WIN32_BITS))
-                FIXME( "Unsupported handle types %#x\n", external_info->handleTypes );
-            else
-                external_info->handleTypes = get_host_external_memory_type();
+            external_info->handleTypes = host_buffer_handle_types( external_info->handleTypes );
             break;
         case VK_STRUCTURE_TYPE_OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT: break;
         case VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR: break;
@@ -1403,10 +1415,7 @@ static void win32u_vkGetDeviceBufferMemoryRequirements( VkDevice client_device, 
         case VK_STRUCTURE_TYPE_DEDICATED_ALLOCATION_BUFFER_CREATE_INFO_NV: break;
         case VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO:
             external_info = (VkExternalMemoryBufferCreateInfo *)*next;
-            if (!(external_info->handleTypes & EXTERNAL_MEMORY_WIN32_BITS))
-                FIXME( "Unsupported handle types %#x\n", external_info->handleTypes );
-            else
-                external_info->handleTypes = get_host_external_memory_type();
+            external_info->handleTypes = host_buffer_handle_types( external_info->handleTypes );
             break;
         case VK_STRUCTURE_TYPE_OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT: break;
         case VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR: break;

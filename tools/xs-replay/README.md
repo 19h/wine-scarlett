@@ -51,8 +51,31 @@ LD_PRELOAD="$scene/trigger.so"
 For a known interval, use `GFXRECON_CAPTURE_FRAMES` with the original 1-based
 frame numbers. In the cube fixture, the Mesa screenshot layer numbered the
 same presents from zero. Keep the two matching live screenshots for comparison.
-For unassisted memory tracking, keep enough space for a full copy of mapped
-GPU memory at each submit.
+
+## Pack repeated uploads during capture
+
+Unassisted memory tracking records the mapped ranges at each submit. Use a
+named pipe in place of the capture file to pack that stream as it arrives.
+Create the pipe at the actual filename the layer opens, including its trim
+suffix. Start the packer before asking the layer to capture.
+
+```sh
+mkfifo "$scene/wine_trim_trigger.gfxr"
+python3 tools/xs-replay/pack-uploads.py pack \
+    "$scene/wine_trim_trigger.gfxr" "$scene/wine-packed.gfxr" \
+    --max-bytes "$capture_budget_bytes"
+```
+
+Keep `wine-packed.gfxr` and `wine-packed.uploads.gfxa` together with their
+original names. The main trace uses GFXReconstruct's existing asset references
+to replay each upload in order. The packer checks matching blocks byte for
+byte before reusing them. The limit covers both output files. Check the packed
+trace with the pinned `gfxrecon-info` before starting replay.
+
+The same pack command accepts an existing trace. For a trace with a truncated
+final block, `--allow-incomplete` preserves its tail for inspection. Use
+`pack-uploads.py expand "$scene/wine-packed.gfxr"` to recover the original
+byte stream on stdout.
 
 ## Inspect a trim snapshot
 

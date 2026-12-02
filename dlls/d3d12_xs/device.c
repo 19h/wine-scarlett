@@ -1316,8 +1316,22 @@ static HRESULT xs_host_create_graphics(struct xs_pso *p, const D3D12_GRAPHICS_PI
     DXGI_FORMAT dsv = gd->DSVFormat;
     UINT mask = gd->SampleMask;
 
+#define XS_PSO_HEAVY_SPV_BYTES  (1u * 1024u * 1024u)
+#define XS_PSO_GIANT_SPV_BYTES  (4u * 1024u * 1024u)
+
     if (!p->depth_bounds_enable)
-        return ID3D12Device2_CreateGraphicsPipelineState(p->dev->host_dev, gd, &IID_ID3D12PipelineState, (void **)out);
+    {
+        HRESULT hr;
+        SIZE_T spv_sz = gd->VS.BytecodeLength + gd->PS.BytecodeLength + gd->GS.BytecodeLength;
+        bool is_giant = (spv_sz >= XS_PSO_GIANT_SPV_BYTES);
+        bool is_heavy = (spv_sz >= XS_PSO_HEAVY_SPV_BYTES);
+        if (is_giant && p->dev) EnterCriticalSection(&p->dev->pso_giant_lock);
+        if (is_heavy && p->dev && p->dev->pso_host_sem) WaitForSingleObject(p->dev->pso_host_sem, INFINITE);
+        hr = ID3D12Device2_CreateGraphicsPipelineState(p->dev->host_dev, gd, &IID_ID3D12PipelineState, (void **)out);
+        if (is_heavy && p->dev && p->dev->pso_host_sem) ReleaseSemaphore(p->dev->pso_host_sem, 1, NULL);
+        if (is_giant && p->dev) LeaveCriticalSection(&p->dev->pso_giant_lock);
+        return hr;
+    }
 
 #define PUSH_GFX(type_enum, val_var) do { \
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE _t = (type_enum); \
@@ -1359,10 +1373,22 @@ static HRESULT xs_host_create_graphics(struct xs_pso *p, const D3D12_GRAPHICS_PI
 
     sdesc.SizeInBytes = pos;
     sdesc.pPipelineStateSubobjectStream = stream_buf;
-    return ID3D12Device2_CreatePipelineState(p->dev->host_dev, &sdesc, &IID_ID3D12PipelineState, (void **)out);
+    {
+        HRESULT hr;
+        SIZE_T spv_sz = gd->VS.BytecodeLength + gd->PS.BytecodeLength + gd->GS.BytecodeLength;
+        bool is_giant = (spv_sz >= XS_PSO_GIANT_SPV_BYTES);
+        bool is_heavy = (spv_sz >= XS_PSO_HEAVY_SPV_BYTES);
+        if (is_giant && p->dev) EnterCriticalSection(&p->dev->pso_giant_lock);
+        if (is_heavy && p->dev && p->dev->pso_host_sem) WaitForSingleObject(p->dev->pso_host_sem, INFINITE);
+        hr = ID3D12Device2_CreatePipelineState(p->dev->host_dev, &sdesc, &IID_ID3D12PipelineState, (void **)out);
+        if (is_heavy && p->dev && p->dev->pso_host_sem) ReleaseSemaphore(p->dev->pso_host_sem, 1, NULL);
+        if (is_giant && p->dev) LeaveCriticalSection(&p->dev->pso_giant_lock);
+        return hr;
+    }
 }
 
-static ID3D12PipelineState *materialize_graphics_pso(struct xs_pso *p, bool want_rect_gs, bool *built_rect_gs_out)
+static ID3D12PipelineState *materialize_graphics_pso(struct xs_pso *p, bool want_rect_gs,
+        bool *built_rect_gs_out, SIZE_T max_spv_bytes, UINT32 *defer_ring_out)
 {
     void *vs_spv = NULL, *ps_spv = NULL, *gs_spv = NULL;
     SIZE_T vs_sz = 0, ps_sz = 0, gs_sz = 0;
@@ -1374,6 +1400,7 @@ static ID3D12PipelineState *materialize_graphics_pso(struct xs_pso *p, bool want
     HRESULT hr;
 
     if (built_rect_gs_out) *built_rect_gs_out = false;
+    if (defer_ring_out) *defer_ring_out = 0u;
     gd.pRootSignature = p->rs && p->rs->host_rs ? p->rs->host_rs : p->dev->direct_heap_rs;
     a8_rt_mask = xs_fixup_host_blend_for_rt_formats(&gd.BlendState, gd.RTVFormats, gd.NumRenderTargets);
 
@@ -1439,6 +1466,16 @@ static ID3D12PipelineState *materialize_graphics_pso(struct xs_pso *p, bool want
     gd.CachedPSO.pCachedBlob = NULL;
     gd.CachedPSO.CachedBlobSizeInBytes = 0;
 
+    if (gd.VS.BytecodeLength + gd.PS.BytecodeLength + gd.GS.BytecodeLength >= max_spv_bytes)
+    {
+        SIZE_T spv_sz = gd.VS.BytecodeLength + gd.PS.BytecodeLength + gd.GS.BytecodeLength;
+        if (defer_ring_out) *defer_ring_out = (spv_sz >= XS_PSO_GIANT_SPV_BYTES) ? 5u : 4u;
+        if (vs_spv) HeapFree(GetProcessHeap(), 0, vs_spv);
+        if (ps_spv) HeapFree(GetProcessHeap(), 0, ps_spv);
+        if (gs_spv) HeapFree(GetProcessHeap(), 0, gs_spv);
+        return NULL;
+    }
+
     hr = xs_host_create_graphics(p, &gd, &out_pso);
     if (FAILED(hr) && gs_spv)
     {
@@ -1487,7 +1524,7 @@ static ID3D12PipelineState *xs_pso_materialize_rect_internal(struct xs_pso *p)
     if (!p->host_rect_pso && !(p->has_rect_gs && p->host_pso) && !p->rect_compile_attempted)
     {
         bool built = false;
-        ID3D12PipelineState *rpso = materialize_graphics_pso(p, true, &built);
+        ID3D12PipelineState *rpso = materialize_graphics_pso(p, true, &built, ~(SIZE_T)0, NULL);
         if (!built && rpso && !p->host_pso)
             InterlockedExchangePointer((void * volatile *)&p->host_pso, rpso);
         else
@@ -1506,12 +1543,13 @@ static ID3D12PipelineState *xs_pso_materialize_rect_internal(struct xs_pso *p)
 }
 
 /* Core host PSO materialization (shared by demand Draw/Dispatch and background precompile pool) */
-static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p)
+static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T max_spv_bytes, UINT32 *defer_ring_out)
 {
     HRESULT hr;
     CRITICAL_SECTION *lk;
     ID3D12PipelineState *new_pso = NULL;
     LONG64 ft0, fth = 0, host_ticks = 0;
+    if (defer_ring_out) *defer_ring_out = 0u;
     if (!p) return NULL;
     if (p->host_pso) return p->host_pso;
     lk = xs_pso_lock_for(p);
@@ -1543,8 +1581,25 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p)
         cd.CachedPSO.pCachedBlob = NULL;
         cd.CachedPSO.CachedBlobSizeInBytes = 0;
         fth = xs_ft_now();
-        hr = ID3D12Device2_CreateComputePipelineState(p->dev->host_dev, &cd,
-                &IID_ID3D12PipelineState, (void **)&new_pso);
+        {
+            SIZE_T spv_sz = cd.CS.BytecodeLength;
+            bool is_giant, is_heavy;
+            if (spv_sz >= max_spv_bytes)
+            {
+                if (defer_ring_out) *defer_ring_out = (spv_sz >= XS_PSO_GIANT_SPV_BYTES) ? 5u : 4u;
+                if (cs_spv) HeapFree(GetProcessHeap(), 0, cs_spv);
+                LeaveCriticalSection(lk);
+                return NULL;
+            }
+            is_giant = (spv_sz >= XS_PSO_GIANT_SPV_BYTES);
+            is_heavy = (spv_sz >= XS_PSO_HEAVY_SPV_BYTES);
+            if (is_giant && p->dev) EnterCriticalSection(&p->dev->pso_giant_lock);
+            if (is_heavy && p->dev && p->dev->pso_host_sem) WaitForSingleObject(p->dev->pso_host_sem, INFINITE);
+            hr = ID3D12Device2_CreateComputePipelineState(p->dev->host_dev, &cd,
+                    &IID_ID3D12PipelineState, (void **)&new_pso);
+            if (is_heavy && p->dev && p->dev->pso_host_sem) ReleaseSemaphore(p->dev->pso_host_sem, 1, NULL);
+            if (is_giant && p->dev) LeaveCriticalSection(&p->dev->pso_giant_lock);
+        }
         host_ticks = xs_ft_now() - fth;
         if (cs_spv) HeapFree(GetProcessHeap(), 0, cs_spv);
         if (FAILED(hr))
@@ -1644,8 +1699,27 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p)
         sdesc.SizeInBytes = pos;
         sdesc.pPipelineStateSubobjectStream = stream_buf;
         fth = xs_ft_now();
-        hr = ID3D12Device2_CreatePipelineState(p->dev->host_dev, &sdesc,
-                &IID_ID3D12PipelineState, (void **)&new_pso);
+        {
+            SIZE_T spv_sz = ms_sz + ps_sz + as_sz;
+            bool is_giant, is_heavy;
+            if (spv_sz >= max_spv_bytes)
+            {
+                if (defer_ring_out) *defer_ring_out = (spv_sz >= XS_PSO_GIANT_SPV_BYTES) ? 5u : 4u;
+                if (ms_spv) HeapFree(GetProcessHeap(), 0, ms_spv);
+                if (ps_spv) HeapFree(GetProcessHeap(), 0, ps_spv);
+                if (as_spv) HeapFree(GetProcessHeap(), 0, as_spv);
+                LeaveCriticalSection(lk);
+                return NULL;
+            }
+            is_giant = (spv_sz >= XS_PSO_GIANT_SPV_BYTES);
+            is_heavy = (spv_sz >= XS_PSO_HEAVY_SPV_BYTES);
+            if (is_giant && p->dev) EnterCriticalSection(&p->dev->pso_giant_lock);
+            if (is_heavy && p->dev && p->dev->pso_host_sem) WaitForSingleObject(p->dev->pso_host_sem, INFINITE);
+            hr = ID3D12Device2_CreatePipelineState(p->dev->host_dev, &sdesc,
+                    &IID_ID3D12PipelineState, (void **)&new_pso);
+            if (is_heavy && p->dev && p->dev->pso_host_sem) ReleaseSemaphore(p->dev->pso_host_sem, 1, NULL);
+            if (is_giant && p->dev) LeaveCriticalSection(&p->dev->pso_giant_lock);
+        }
         host_ticks = xs_ft_now() - fth;
         if (ms_spv) HeapFree(GetProcessHeap(), 0, ms_spv);
         if (ps_spv) HeapFree(GetProcessHeap(), 0, ps_spv);
@@ -1664,7 +1738,15 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p)
     else if (!p->is_compute && !p->is_mesh && p->vs.data && p->vs.size)
     {
         bool built_rect_gs = false;
-        new_pso = materialize_graphics_pso(p, (UINT)p->gfx_desc.PrimitiveTopologyType == 19u, &built_rect_gs);
+        UINT32 gfx_defer = 0u;
+        new_pso = materialize_graphics_pso(p, (UINT)p->gfx_desc.PrimitiveTopologyType == 19u,
+                &built_rect_gs, max_spv_bytes, &gfx_defer);
+        if (gfx_defer)
+        {
+            if (defer_ring_out) *defer_ring_out = gfx_defer;
+            LeaveCriticalSection(lk);
+            return NULL;
+        }
         p->has_rect_gs = built_rect_gs;
         if (!new_pso) p->compile_failed = true;
         else InterlockedExchangePointer((void * volatile *)&p->host_pso, new_pso);
@@ -1734,15 +1816,16 @@ static DWORD WINAPI xs_stall_watchdog_proc(void *arg)
 static void xs_device_enqueue_ring(struct xs_device *dev, struct xs_pso *p, UINT32 ring_idx, bool wake_all)
 {
     UINT32 next_tail, max_cap;
-    if (!dev || !p || ring_idx >= 4u || InterlockedCompareExchange(&dev->precompile_stop, 0, 0))
+    if (!dev || !p || ring_idx >= ARRAY_SIZE(dev->precompile_rings)
+            || InterlockedCompareExchange(&dev->precompile_stop, 0, 0))
         return;
 
-    max_cap = (ring_idx >= 2u) ? 65536u : 32768u;
+    max_cap = (ring_idx == 2u || ring_idx == 3u) ? 65536u : 32768u;
 
     EnterCriticalSection(&dev->precompile_lock);
     if (!dev->precompile_rings[ring_idx].cap)
     {
-        UINT32 init_cap = (ring_idx >= 2u) ? 4096u : 2048u;
+        UINT32 init_cap = (ring_idx == 2u || ring_idx == 3u) ? 4096u : 2048u;
         dev->precompile_rings[ring_idx].items = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
                 init_cap * sizeof(struct xs_pso *));
         if (!dev->precompile_rings[ring_idx].items)
@@ -2042,10 +2125,12 @@ void xs_device_on_frame_present(struct xs_device *dev)
         if (dev->dbg_present_count - last_log_frame >= 5 || last_log_frame == 0)
         {
             last_log_frame = dev->dbg_present_count;
-            WARN("ASYNC_PSO frame=%I64u drops=%ld left_out=%ld screen=%ld/%ld world=%ld/%ld\n",
+            WARN("ASYNC_PSO frame=%I64u drops=%ld left_out=%ld screen=%ld/%ld world=%ld/%ld heavy=%ld/%ld giant=%ld/%ld\n",
                     dev->dbg_present_count, drops, left_out,
                     dev->precompile_done[0], dev->precompile_enq[0],
-                    dev->precompile_done[1], dev->precompile_enq[1]);
+                    dev->precompile_done[1], dev->precompile_enq[1],
+                    dev->precompile_done[4], dev->precompile_enq[4],
+                    dev->precompile_done[5], dev->precompile_enq[5]);
         }
     }
 }
@@ -2192,11 +2277,15 @@ static DWORD WINAPI xs_precompile_worker_proc(void *arg)
 {
     struct xs_device *dev;
     UINT32 role;
+    SIZE_T max_spv;
     {
         const struct { struct xs_device *dev; UINT32 role; } *wa = arg;
         dev = wa->dev;
         role = wa->role;
     }
+    if (role == 4u) max_spv = ~(SIZE_T)0;
+    else if (role == 3u) max_spv = XS_PSO_GIANT_SPV_BYTES;
+    else max_spv = XS_PSO_HEAVY_SPV_BYTES;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     for (;;)
     {
@@ -2211,15 +2300,20 @@ static DWORD WINAPI xs_precompile_worker_proc(void *arg)
                 break;
             in_3d = (InterlockedCompareExchange(&dev->in_3d_world, 0, 0) != 0);
 
-            /* Urgent rings ALWAYS take top priority */
+            /* Giant worker prioritizes ring 5 (>=4M) -> ring 4 (1..4M); heavy workers prioritize ring 4.
+             * Fast workers NEVER pull from rings 4/5 and bounce heavy/giant PSOs there without blocking. */
+            if (role == 4u && (p = xs_precompile_pop_ring(dev, 5u))) { popped_ring = 5u; break; }
+            if (role >= 3u && (p = xs_precompile_pop_ring(dev, 4u))) { popped_ring = 4u; break; }
+
+            /* Urgent rings ALWAYS take top priority over speculative precompile */
             if ((p = xs_precompile_pop_ring(dev, 0u))) { popped_ring = 0u; break; }
             if ((p = xs_precompile_pop_ring(dev, 1u))) { popped_ring = 1u; break; }
 
             /* Speculative precompile runs ONLY during loading (!in_3d) and NEVER on dedicated urgent workers */
-            if (!in_3d && role != 0u)
+            if (!in_3d && role != 0u && role != 4u)
             {
-                UINT32 r_a = (role == 2u) ? 3u : 2u;
-                UINT32 r_b = (role == 2u) ? 2u : 3u;
+                UINT32 r_a = (role == 3u) ? 3u : 2u;
+                UINT32 r_b = (role == 3u) ? 2u : 3u;
                 if ((p = xs_precompile_pop_ring(dev, r_a))) { popped_ring = r_a; break; }
                 if ((p = xs_precompile_pop_ring(dev, r_b))) { popped_ring = r_b; break; }
             }
@@ -2233,6 +2327,8 @@ static DWORD WINAPI xs_precompile_worker_proc(void *arg)
 
         if (p)
         {
+            if (popped_ring <= 3u)
+                p->orig_ring = (UINT8)popped_ring;
             if (p->hdr.m_RefCount > 1 && InterlockedCompareExchange(&p->rect_urgent_queued, 0, 0)
                     && !p->host_rect_pso && !InterlockedCompareExchange(&p->rect_compile_done, 0, 0))
             {
@@ -2240,18 +2336,27 @@ static DWORD WINAPI xs_precompile_worker_proc(void *arg)
             }
             if (p->hdr.m_RefCount > 1 && !p->host_pso && !InterlockedCompareExchange(&p->compile_done, 0, 0))
             {
-                xs_pso_materialize_internal(p);
+                UINT32 defer_ring = 0u;
+                xs_pso_materialize_internal(p, max_spv, &defer_ring);
+                if (defer_ring)
                 {
-                    LONG d = InterlockedIncrement(&dev->precompile_done[popped_ring]);
-                    if (popped_ring <= 1u && (d % 200 == 0 || d == dev->precompile_enq[popped_ring]))
+                    xs_device_enqueue_ring(dev, p, defer_ring, true);
+                }
+                else
+                {
+                    UINT32 orig = p->orig_ring < 4u ? (UINT32)p->orig_ring : 0u;
+                    LONG d = InterlockedIncrement(&dev->precompile_done[orig]);
+                    if (popped_ring >= 4u)
+                        InterlockedIncrement(&dev->precompile_done[popped_ring]);
+                    if (orig <= 1u && (d % 200 == 0 || d == dev->precompile_enq[orig]))
                     {
-                        WARN("URGENT_STAT screen=%ld/%ld world=%ld/%ld pre_mesh=%ld/%ld pre_cs=%ld/%ld\n",
+                        WARN("URGENT_STAT screen=%ld/%ld world=%ld/%ld heavy=%ld/%ld giant=%ld/%ld\n",
                                 dev->precompile_done[0], dev->precompile_enq[0],
                                 dev->precompile_done[1], dev->precompile_enq[1],
-                                dev->precompile_done[2], dev->precompile_enq[2],
-                                dev->precompile_done[3], dev->precompile_enq[3]);
+                                dev->precompile_done[4], dev->precompile_enq[4],
+                                dev->precompile_done[5], dev->precompile_enq[5]);
                     }
-                    else if (popped_ring >= 2u && d % 1000 == 0)
+                    else if (orig >= 2u && d % 1000 == 0)
                     {
                         WARN("PRECOMPILE_STAT pre_mesh=%ld/%ld pre_cs=%ld/%ld\n",
                                 dev->precompile_done[2], dev->precompile_enq[2],
@@ -2514,7 +2619,7 @@ void xs_device_release(struct xs_device *dev)
         }
         {
             UINT ri;
-            for (ri = 0; ri < 4; ++ri)
+            for (ri = 0; ri < ARRAY_SIZE(dev->precompile_rings); ++ri)
             {
                 if (dev->precompile_rings[ri].items)
                 {
@@ -2525,6 +2630,8 @@ void xs_device_release(struct xs_device *dev)
         }
         DeleteCriticalSection(&dev->precompile_lock);
         DeleteCriticalSection(&dev->pso_ready_lock);
+        DeleteCriticalSection(&dev->pso_giant_lock);
+        if (dev->pso_host_sem) CloseHandle(dev->pso_host_sem);
         xs_device_release_detached_heaps(dev);
         xs_device_release_raw_placed_resources(dev);
         xs_device_drain_retired_resources(dev, true);
@@ -3705,6 +3812,8 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     InitializeConditionVariable(&dev->precompile_cv);
     InitializeCriticalSection(&dev->pso_ready_lock);
     InitializeConditionVariable(&dev->pso_ready_cv);
+    InitializeCriticalSection(&dev->pso_giant_lock);
+    dev->pso_host_sem = CreateSemaphoreW(NULL, 4, 4, NULL);
     dev->host_dev = host_dev;
     ID3D12Device2_QueryInterface(host_dev, &IID_ID3D12Device, (void **)&dev->host_dev0);
     dev->frame_interval_us = 16667u;
@@ -3746,8 +3855,12 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
         {
             HANDLE h;
             dev->precompile_args[ti].dev = dev;
-            /* 0..1: dedicated screen/urgent only; 2..11: urgent + mesh precompile; 12..15: urgent + cs precompile */
-            dev->precompile_args[ti].role = (ti < 2u) ? 0u : ((ti >= 12u) ? 2u : 1u);
+            /* 0..1: fast urgent-only (<1M); 2..10: fast urgent+precompile (<1M);
+             * 11..14: heavy (1..4M, 4 concurrent); 15: giant (>=4M, 1-at-a-time). */
+            if (ti == 15u) dev->precompile_args[ti].role = 4u;
+            else if (ti >= 11u) dev->precompile_args[ti].role = 3u;
+            else if (ti < 2u) dev->precompile_args[ti].role = 0u;
+            else dev->precompile_args[ti].role = 1u;
             /* The driver's shader compiler recurses deeply on large translated shaders: give it far more than
              * the title's 1 MiB default stack. */
             h = CreateThread(NULL, 64u * 1024u * 1024u, xs_precompile_worker_proc, &dev->precompile_args[ti],

@@ -21,8 +21,24 @@
 #include "config.h"
 
 #include <stdlib.h>
+#include <time.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 #include "vulkan_private.h"
+
+static void wine_vk_trim_if_slow(const struct timespec *t0)
+{
+#ifdef __GLIBC__
+    struct timespec t1;
+    long ms;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    ms = (t1.tv_sec - t0->tv_sec) * 1000L + (t1.tv_nsec - t0->tv_nsec) / 1000000L;
+    if (ms >= 500)
+        malloc_trim(0);
+#endif
+}
 
 WINE_DEFAULT_DEBUG_CHANNEL(vulkan);
 
@@ -61728,10 +61744,13 @@ static NTSTATUS thunk32_vkCreateCommandPool(void *args)
 static NTSTATUS thunk64_vkCreateComputePipelines(void *args)
 {
     struct vkCreateComputePipelines_params *params = args;
+    struct timespec t0;
 
     TRACE("%p, 0x%s, %u, %p, %p, %p\n", params->device, wine_dbgstr_longlong(params->pipelineCache), params->createInfoCount, params->pCreateInfos, params->pAllocator, params->pPipelines);
 
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     params->result = vulkan_device_from_handle(params->device)->p_vkCreateComputePipelines(vulkan_device_from_handle(params->device)->host.device, params->pipelineCache, params->createInfoCount, params->pCreateInfos, NULL, params->pPipelines);
+    wine_vk_trim_if_slow(&t0);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -62322,10 +62341,13 @@ static NTSTATUS thunk32_vkCreateGpaSessionAMD(void *args)
 static NTSTATUS thunk64_vkCreateGraphicsPipelines(void *args)
 {
     struct vkCreateGraphicsPipelines_params *params = args;
+    struct timespec t0;
 
     TRACE("%p, 0x%s, %u, %p, %p, %p\n", params->device, wine_dbgstr_longlong(params->pipelineCache), params->createInfoCount, params->pCreateInfos, params->pAllocator, params->pPipelines);
 
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     params->result = vulkan_device_from_handle(params->device)->p_vkCreateGraphicsPipelines(vulkan_device_from_handle(params->device)->host.device, params->pipelineCache, params->createInfoCount, params->pCreateInfos, NULL, params->pPipelines);
+    wine_vk_trim_if_slow(&t0);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */

@@ -50,6 +50,7 @@ VK_INSTANCE_PFN(vkGetPhysicalDeviceSparseImageFormatProperties)
 /* VK_KHR_get_physical_device_properties2 */
 VK_INSTANCE_EXT_PFN(vkGetPhysicalDeviceFeatures2KHR)
 VK_INSTANCE_EXT_PFN(vkGetPhysicalDeviceProperties2KHR)
+VK_INSTANCE_EXT_PFN(vkGetPhysicalDeviceExternalBufferProperties)
 
 /* VK_EXT_debug_report */
 VK_INSTANCE_EXT_PFN(vkCreateDebugReportCallbackEXT)
@@ -206,6 +207,9 @@ VK_DEVICE_EXT_PFN(vkGetCalibratedTimestampsEXT)
 /* VK_EXT_conditional_rendering */
 VK_DEVICE_EXT_PFN(vkCmdBeginConditionalRenderingEXT)
 VK_DEVICE_EXT_PFN(vkCmdEndConditionalRenderingEXT)
+
+/* VK_EXT_external_memory_host */
+VK_DEVICE_EXT_PFN(vkGetMemoryHostPointerPropertiesEXT)
 
 /* VK_EXT_debug_marker */
 VK_DEVICE_EXT_PFN(vkDebugMarkerSetObjectNameEXT)

@@ -66,6 +66,7 @@ static const struct vkd3d_optional_extension_info optional_instance_extensions[]
 {
     /* KHR extensions */
     VK_EXTENSION(KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2, KHR_get_physical_device_properties2),
+    VK_EXTENSION(KHR_EXTERNAL_MEMORY_CAPABILITIES, KHR_external_memory_capabilities),
     /* EXT extensions */
     VK_DEBUG_EXTENSION(EXT_DEBUG_REPORT, EXT_debug_report),
 };
@@ -89,6 +90,7 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
 {
     /* KHR extensions */
     VK_EXTENSION(KHR_BUFFER_DEVICE_ADDRESS, KHR_buffer_device_address),
+    VK_EXTENSION(KHR_EXTERNAL_MEMORY, KHR_external_memory),
     VK_EXTENSION(KHR_DEDICATED_ALLOCATION, KHR_dedicated_allocation),
     VK_EXTENSION(KHR_DRAW_INDIRECT_COUNT, KHR_draw_indirect_count),
     VK_EXTENSION(KHR_GET_MEMORY_REQUIREMENTS_2, KHR_get_memory_requirements2),
@@ -108,6 +110,7 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
     VK_EXTENSION(EXT_DEPTH_CLIP_ENABLE, EXT_depth_clip_enable),
     VK_EXTENSION(EXT_DEPTH_RANGE_UNRESTRICTED, EXT_depth_range_unrestricted),
     VK_EXTENSION(EXT_DESCRIPTOR_INDEXING, EXT_descriptor_indexing),
+    VK_EXTENSION(EXT_EXTERNAL_MEMORY_HOST, EXT_external_memory_host),
     VK_EXTENSION(EXT_EXTENDED_DYNAMIC_STATE, EXT_extended_dynamic_state),
     VK_EXTENSION(EXT_FRAGMENT_SHADER_INTERLOCK, EXT_fragment_shader_interlock),
     VK_EXTENSION(EXT_MESH_SHADER, EXT_mesh_shader),
@@ -1933,17 +1936,14 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
 
     if (!physical_device_info->mesh_shader_features.meshShader)
         vulkan_info->EXT_mesh_shader = false;
+    physical_device_info->mesh_shader_features.multiviewMeshShader = VK_FALSE;
+    physical_device_info->mesh_shader_features.primitiveFragmentShadingRateMeshShader = VK_FALSE;
 
     /* GPU hang diagnostics: only when explicitly requested, the driver tracks checkpoints at a cost. */
     if (vulkan_info->NV_device_diagnostic_checkpoints && !getenv("XS_CHECKPOINTS"))
         vulkan_info->NV_device_diagnostic_checkpoints = false;
     if (vulkan_info->NV_device_diagnostics_config && !getenv("XS_NV_DIAG_CONFIG"))
         vulkan_info->NV_device_diagnostics_config = false;
-    else
-    {
-        physical_device_info->mesh_shader_features.multiviewMeshShader = VK_FALSE;
-        physical_device_info->mesh_shader_features.primitiveFragmentShadingRateMeshShader = VK_FALSE;
-    }
 
     if (!physical_device_info->subgroup_size_control_features.subgroupSizeControl)
         vulkan_info->EXT_subgroup_size_control = false;

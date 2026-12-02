@@ -550,6 +550,43 @@ static VkMemoryPropertyFlags d3d12_heap_get_memory_property_flags(const struct d
     return heap->device->memory_properties.memoryTypes[heap->vk_memory_type].propertyFlags;
 }
 
+static HRESULT vkd3d_import_host_buffer(struct d3d12_device *device,
+        const struct d3d12_resource *resource, struct d3d12_heap *heap)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    VkMemoryHostPointerPropertiesEXT properties = {VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+    VkImportMemoryHostPointerInfoEXT import = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+    VkMemoryAllocateInfo alloc = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &import};
+    VkMemoryPropertyFlags coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    VkMemoryRequirements requirements;
+    uint32_t i;
+    VkResult vr;
+
+    import.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    import.pHostPointer = resource->host_allocation;
+    if ((vr = VK_CALL(vkGetMemoryHostPointerPropertiesEXT(device->vk_device,
+            import.handleType, import.pHostPointer, &properties))) < 0)
+        return hresult_from_vk_result(vr);
+    VK_CALL(vkGetBufferMemoryRequirements(device->vk_device, resource->u.vk_buffer, &requirements));
+    if (requirements.size > resource->desc.Width) return E_INVALIDARG;
+    for (i = 0; i < device->memory_properties.memoryTypeCount; ++i)
+        if ((requirements.memoryTypeBits & properties.memoryTypeBits & (1u << i))
+                && (device->memory_properties.memoryTypes[i].propertyFlags & coherent) == coherent)
+            break;
+    if (i == device->memory_properties.memoryTypeCount) return DXGI_ERROR_UNSUPPORTED;
+    alloc.allocationSize = resource->desc.Width;
+    alloc.memoryTypeIndex = i;
+    if ((vr = VK_CALL(vkAllocateMemory(device->vk_device, &alloc, NULL, &heap->vk_memory))) < 0)
+        return hresult_from_vk_result(vr);
+    if ((vr = VK_CALL(vkBindBufferMemory(device->vk_device, resource->u.vk_buffer, heap->vk_memory, 0))) < 0)
+    {
+        VK_CALL(vkFreeMemory(device->vk_device, heap->vk_memory, NULL));
+        return hresult_from_vk_result(vr);
+    }
+    heap->vk_memory_type = i;
+    return S_OK;
+}
+
 static HRESULT d3d12_heap_init(struct d3d12_heap *heap,
         struct d3d12_device *device, const D3D12_HEAP_DESC *desc, const struct d3d12_resource *resource)
 {
@@ -592,7 +629,12 @@ static HRESULT d3d12_heap_init(struct d3d12_heap *heap,
         return hr;
     }
 
-    if (resource)
+    if (resource && resource->host_allocation)
+    {
+        hr = vkd3d_import_host_buffer(device, resource, heap);
+        heap->desc.SizeInBytes = resource->desc.Width;
+    }
+    else if (resource)
     {
         if (d3d12_resource_is_buffer(resource))
         {
@@ -637,8 +679,11 @@ static HRESULT d3d12_heap_init(struct d3d12_heap *heap,
         {
             heap->map_ptr = NULL;
             ERR("Failed to map memory, vr %d.\n", vr);
-            d3d12_heap_destroy(heap);
-            return hresult_from_vk_result(hr);
+            VK_CALL(vkFreeMemory(device->vk_device, heap->vk_memory, NULL));
+            vkd3d_private_store_destroy(&heap->private_store);
+            vkd3d_mutex_destroy(&heap->mutex);
+            if (!heap->is_private) d3d12_device_release(device);
+            return hresult_from_vk_result(vr);
         }
     }
 
@@ -721,13 +766,14 @@ VkSampleCountFlagBits vk_samples_from_dxgi_sample_desc(const DXGI_SAMPLE_DESC *d
     return VK_SAMPLE_COUNT_1_BIT;
 }
 
-HRESULT vkd3d_create_buffer(struct d3d12_device *device,
+static HRESULT vkd3d_create_buffer_ex(struct d3d12_device *device,
         const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
-        const D3D12_RESOURCE_DESC1 *desc, VkBuffer *vk_buffer)
+        const D3D12_RESOURCE_DESC1 *desc, bool import_host, VkBuffer *vk_buffer)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     const bool sparse_resource = !heap_properties;
     VkBufferCreateInfo buffer_info;
+    VkExternalMemoryBufferCreateInfo external = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
     D3D12_HEAP_TYPE heap_type;
     VkResult vr;
 
@@ -790,6 +836,22 @@ HRESULT vkd3d_create_buffer(struct d3d12_device *device,
     if (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
         FIXME("Unsupported resource flags %#x.\n", desc->Flags);
 
+    if (import_host)
+    {
+        VkPhysicalDeviceExternalBufferInfo info = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO};
+        VkExternalBufferProperties properties = {VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+        VkExternalMemoryFeatureFlags features;
+        info.handleType = external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+        info.flags = buffer_info.flags;
+        info.usage = buffer_info.usage;
+        device->vkd3d_instance->vk_procs.vkGetPhysicalDeviceExternalBufferProperties(
+                device->vk_physical_device, &info, &properties);
+        features = properties.externalMemoryProperties.externalMemoryFeatures;
+        if (!(features & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)
+                || (features & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT))
+            return DXGI_ERROR_UNSUPPORTED;
+        buffer_info.pNext = &external;
+    }
     if ((vr = VK_CALL(vkCreateBuffer(device->vk_device, &buffer_info, NULL, vk_buffer))) < 0)
     {
         WARN("Failed to create Vulkan buffer, vr %d.\n", vr);
@@ -797,6 +859,13 @@ HRESULT vkd3d_create_buffer(struct d3d12_device *device,
     }
 
     return hresult_from_vk_result(vr);
+}
+
+HRESULT vkd3d_create_buffer(struct d3d12_device *device,
+        const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
+        const D3D12_RESOURCE_DESC1 *desc, VkBuffer *buffer)
+{
+    return vkd3d_create_buffer_ex(device, heap_properties, heap_flags, desc, false, buffer);
 }
 
 static unsigned int max_miplevel_count(const D3D12_RESOURCE_DESC1 *desc)
@@ -2090,8 +2159,8 @@ static HRESULT d3d12_resource_init(struct d3d12_resource *resource, struct d3d12
     switch (desc->Dimension)
     {
         case D3D12_RESOURCE_DIMENSION_BUFFER:
-            if (FAILED(hr = vkd3d_create_buffer(device, heap_properties, heap_flags,
-                    &resource->desc, &resource->u.vk_buffer)))
+            if (FAILED(hr = vkd3d_create_buffer_ex(device, heap_properties, heap_flags,
+                    &resource->desc, !!resource->host_allocation, &resource->u.vk_buffer)))
                 return hr;
             if (!(resource->gpu_address = vkd3d_gpu_va_allocator_allocate(&device->gpu_va_allocator,
                     desc->Alignment ? desc->Alignment : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
@@ -2142,14 +2211,15 @@ static HRESULT d3d12_resource_init(struct d3d12_resource *resource, struct d3d12
 static HRESULT d3d12_resource_create(struct d3d12_device *device,
         const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
         const D3D12_RESOURCE_DESC1 *desc, D3D12_RESOURCE_STATES initial_state,
-        const D3D12_CLEAR_VALUE *optimized_clear_value, struct d3d12_resource **resource)
+        const D3D12_CLEAR_VALUE *optimized_clear_value, void *host_allocation, struct d3d12_resource **resource)
 {
     struct d3d12_resource *object;
     HRESULT hr;
 
-    if (!(object = vkd3d_malloc(sizeof(*object))))
+    if (!(object = vkd3d_calloc(1, sizeof(*object))))
         return E_OUTOFMEMORY;
 
+    object->host_allocation = host_allocation;
     if (FAILED(hr = d3d12_resource_init(object, device, heap_properties, heap_flags,
             desc, initial_state, optimized_clear_value)))
     {
@@ -2197,7 +2267,7 @@ HRESULT d3d12_committed_resource_create(struct d3d12_device *device,
         FIXME("Protected session is not supported.\n");
 
     if (FAILED(hr = d3d12_resource_create(device, heap_properties, heap_flags,
-            desc, initial_state, optimized_clear_value, &object)))
+            desc, initial_state, optimized_clear_value, NULL, &object)))
         return hr;
 
     if (FAILED(hr = vkd3d_allocate_resource_memory(device, object, heap_properties, heap_flags)))
@@ -2290,7 +2360,7 @@ HRESULT d3d12_placed_resource_create(struct d3d12_device *device, struct d3d12_h
     HRESULT hr;
 
     if (FAILED(hr = d3d12_resource_create(device, &heap->desc.Properties, heap->desc.Flags,
-            desc, initial_state, optimized_clear_value, &object)))
+            desc, initial_state, optimized_clear_value, NULL, &object)))
         return hr;
 
     if (FAILED(hr = vkd3d_bind_heap_memory(device, object, heap, heap_offset)))
@@ -2314,7 +2384,7 @@ HRESULT d3d12_reserved_resource_create(struct d3d12_device *device,
     HRESULT hr;
 
     if (FAILED(hr = d3d12_resource_create(device, NULL, 0,
-            desc, initial_state, optimized_clear_value, &object)))
+            desc, initial_state, optimized_clear_value, NULL, &object)))
         return hr;
 
     if (!d3d12_resource_init_tiles(object, device))
@@ -2327,6 +2397,44 @@ HRESULT d3d12_reserved_resource_create(struct d3d12_device *device,
 
     *resource = object;
 
+    return S_OK;
+}
+
+HRESULT vkd3d_create_host_buffer(ID3D12Device *iface, void *address, uint64_t size, ID3D12Resource **out)
+{
+    VkPhysicalDeviceExternalMemoryHostPropertiesEXT host = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+    VkPhysicalDeviceProperties2 properties = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &host};
+    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L0, 1, 1};
+    D3D12_RESOURCE_DESC1 desc = {0};
+    struct d3d12_resource *resource;
+    struct d3d12_device *device;
+    HRESULT hr;
+
+    if (!out) return E_INVALIDARG;
+    *out = NULL;
+    if (!iface || !address || !size) return E_INVALIDARG;
+    device = unsafe_impl_from_ID3D12Device9((ID3D12Device9 *)iface);
+    if (!device->vk_info.EXT_external_memory_host || !device->vk_procs.vkGetMemoryHostPointerPropertiesEXT
+            || !device->vkd3d_instance->vk_procs.vkGetPhysicalDeviceExternalBufferProperties
+            || !device->vkd3d_instance->vk_procs.vkGetPhysicalDeviceProperties2KHR)
+        return DXGI_ERROR_UNSUPPORTED;
+    device->vkd3d_instance->vk_procs.vkGetPhysicalDeviceProperties2KHR(device->vk_physical_device, &properties);
+    if (!host.minImportedHostPointerAlignment || size % host.minImportedHostPointerAlignment
+            || (uintptr_t)address % host.minImportedHostPointerAlignment) return E_INVALIDARG;
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = size;
+    desc.Height = desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if (FAILED(hr = d3d12_resource_create(device, &heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_COMMON, NULL, address, &resource)))
+        return hr;
+    if (FAILED(hr = vkd3d_allocate_resource_memory(device, resource, &heap, D3D12_HEAP_FLAG_NONE)))
+    {
+        d3d12_resource_Release(&resource->ID3D12Resource2_iface);
+        return hr;
+    }
+    *out = (ID3D12Resource *)&resource->ID3D12Resource2_iface;
     return S_OK;
 }
 

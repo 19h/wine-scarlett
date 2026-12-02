@@ -11288,6 +11288,7 @@ struct spv_cfg_ctx
     struct sgpr_prov           *bb_in_prov;  /* [num_bbs * MAX_SGPRS] */
     UINT64                     *bb_in_vcode; /* [num_bbs * 4]: VGPR code-pool bitmask */
     bool                       *bb_reached;  /* [num_bbs] */
+    bool                       *bb_guaranteed; /* [num_bbs]: every path from entry visits the block */
 };
 
 struct spv_loop_span { UINT32 lo, hi; };
@@ -11971,6 +11972,49 @@ static UINT32 cfg_block_succs(const struct spv_cfg_ctx *cfg, UINT32 b, UINT32 su
     return i1;
 }
 
+static bool *cfg_find_acyclic_joins(const struct spv_cfg_ctx *cfg)
+{
+    UINT32 b, exit = cfg->num_bbs;
+    UINT32 *postdom = HeapAlloc(GetProcessHeap(), 0, exit * sizeof(*postdom));
+    bool *guaranteed = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, exit * sizeof(*guaranteed));
+
+    if (!postdom || !guaranteed)
+    {
+        HeapFree(GetProcessHeap(), 0, postdom);
+        HeapFree(GetProcessHeap(), 0, guaranteed);
+        return NULL;
+    }
+
+    /* Each successor has a higher block index. Intersect their postdominator
+     * chains, with a virtual exit for program ends and invalid targets. */
+    for (b = exit; b-- > 0;)
+    {
+        UINT32 successors[2], count, end = cfg_block_succs(cfg, b, successors, &count);
+        UINT32 first = count ? successors[0] : exit;
+        UINT32 second = count == 2 ? successors[1] : first;
+
+        if (count == 1 && end < cfg->bb_end_inst[b])
+        {
+            const struct xs_gfx10_inst *in = &cfg->insts[end];
+            if (in->enc == GFX10_ENC_SOPP && in->op >= 0x04u && in->op <= 0x09u)
+                second = exit;
+        }
+        while (first != second)
+        {
+            if (first < second)
+                first = postdom[first];
+            else
+                second = postdom[second];
+        }
+        postdom[b] = first;
+    }
+
+    for (b = postdom[0]; b != exit; b = postdom[b])
+        guaranteed[b] = true;
+    HeapFree(GetProcessHeap(), 0, postdom);
+    return guaranteed;
+}
+
 enum sgpr_wr_kind { SGPR_WR_NONE, SGPR_WR_SET, SGPR_WR_ADD, SGPR_WR_OTHER };
 
 /* What an instruction does to SGPR reg, as far as the loop counter analysis cares: nothing, reg = *imm,
@@ -12636,7 +12680,8 @@ static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
 
     while (cur < hi)
     {
-        emit_cfg_guarded_block(c, cfg, cur, (cur == 0 && !is_loop_body));
+        emit_cfg_guarded_block(c, cfg, cur,
+                (cur == 0 && !is_loop_body) || (cfg->bb_guaranteed && cfg->bb_guaranteed[cur]));
         cur++;
     }
     if (spans != stack_spans)
@@ -13012,6 +13057,9 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
         cfg.bb_in_prov = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)num_bbs * MAX_SGPRS * sizeof(struct sgpr_prov));
         cfg.bb_in_vcode = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)num_bbs * 4u * sizeof(UINT64));
         cfg.bb_reached = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)num_bbs * sizeof(bool));
+        /* Mesh export paths that every invocation reaches should remain at the
+         * top level instead of sitting inside redundant dynamic PC guards. */
+        cfg.bb_guaranteed = !num_bes && prog->stage == XS_STAGE_MS && !c->lds_var ? cfg_find_acyclic_joins(&cfg) : NULL;
         if (cfg.bb_in_prov && cfg.bb_reached)
             compute_cfg_provenance(c, &cfg);
 
@@ -13027,6 +13075,7 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
         HeapFree(GetProcessHeap(), 0, cfg.bb_in_prov);
         HeapFree(GetProcessHeap(), 0, cfg.bb_in_vcode);
         HeapFree(GetProcessHeap(), 0, cfg.bb_reached);
+        HeapFree(GetProcessHeap(), 0, cfg.bb_guaranteed);
         HeapFree(GetProcessHeap(), 0, bb_first);
         HeapFree(GetProcessHeap(), 0, bb_end);
         HeapFree(GetProcessHeap(), 0, be_src);

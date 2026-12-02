@@ -575,6 +575,7 @@ struct xs_device
     struct xs_desc_heap  *detached_heaps[4];
     struct xs_texture_view_page *texture_view_pages;
     struct xs_texture_view *free_texture_views;
+    struct xs_texture_view *null_texture_views;
 
     /* Non-shader-visible CPU descriptor ring holding native hardware typed VkBufferViews */
     ID3D12DescriptorHeap       *typed_src_heap;

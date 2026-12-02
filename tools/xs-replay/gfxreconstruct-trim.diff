@@ -1,3 +1,19 @@
+diff --git a/framework/util/page_guard_manager.h b/framework/util/page_guard_manager.h
+--- a/framework/util/page_guard_manager.h
++++ b/framework/util/page_guard_manager.h
+@@ -46,8 +46,10 @@
++#if defined(GFXRECON_ENABLE_USERFAULTFD) && defined(__linux__)
++#include <linux/userfaultfd.h>
++#endif
++
+ #if defined(GFXRECON_ENABLE_USERFAULTFD) && defined(UFFD_USER_MODE_ONLY) && defined(UFFDIO_WRITEPROTECT) && \
+     defined(UFFDIO_WRITEPROTECT_MODE_WP)
+-// Older kernels might not support all features we need from userfaultfd. Check what is available.
+-#include <linux/userfaultfd.h>
+ #define USERFAULTFD_SUPPORTED 1
+ #else
+ #define USERFAULTFD_SUPPORTED 0
+ #endif
 diff --git a/framework/encode/vulkan_capture_manager.cpp b/framework/encode/vulkan_capture_manager.cpp
 index ae94ddc..d1c6b51 100644
 --- a/framework/encode/vulkan_capture_manager.cpp

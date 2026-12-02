@@ -310,7 +310,8 @@ struct xs_desc_entry
 };
 
 /* Per-slot metadata word stored in XS_DESC_STRIDE_SLOT[host_idx]:
- *   bits  0..13 : elem_stride (1..16383; 0 -> fallback 4)
+ *   bits  0..13 : elem_stride (1..16383; 0 -> fallback 4). Typed views use
+ *                 bits 0..10 for stride and bits 11..13 for twin_off[14..16].
  *   bits 14..15 : sub_off     (byte_off & 3 for unaligned raw/MTBUF FirstElement)
  *   bits 16..29 : twin_off    (when tclass != 0: 1..XS_DESC_TYPED_SLOTS -> host slot XS_DESC_TYPED_BASE + twin_off - 1;
  *                              zero uses the primary typed view; when tclass == 0: bit 16 = is_cbv)
@@ -328,6 +329,7 @@ struct xs_desc_entry
 #define XS_SLOT_META_TYPED(stride, sub_off, twin_off, tclass) \
     (((UINT32)((stride) ? (stride) : 4u) & 0x3fffu) \
      | (((UINT32)(sub_off) & 3u) << 14) \
+     | (((UINT32)(twin_off) & 0x1c000u) >> 3) \
      | (((UINT32)(twin_off) & 0x3fffu) << 16) \
      | (((UINT32)(tclass) & 3u) << 30))
 
@@ -336,9 +338,9 @@ struct xs_desc_entry
 /* Hardware typed-buffer twin pool in large shader-visible heaps:
  * [XS_DESC_TYPED_BASE, XS_DESC_TYPED_BASE + XS_DESC_TYPED_SLOTS) holds native typed VkBufferViews paired with
  * raw R32_TYPELESS primary slots so SMEM/raw loads and MUBUF typed format loads/stores both run natively in HW. */
-#define XS_DESC_TYPED_BASE       983040u /* page 3840 * 256 */
-#define XS_DESC_TYPED_SLOTS      16383u  /* 14-bit 1-based offset 1..16383 -> [983040..999422] */
-#define XS_DESC_TYPED_STATIC_MAX 8192u   /* 1..8192 reserved for static slots (< XS_DESC_RING_BASE) */
+#define XS_DESC_TYPED_BASE       868352u
+#define XS_DESC_TYPED_SLOTS      131071u
+#define XS_DESC_TYPED_STATIC_MAX 114688u
 #define XS_TYPED_SRC_CAP         131072u /* device-wide CPU-only typed VkBufferView source ring */
 /* Scarlett heaps can be larger than the host Vulkan limit (NVIDIA: 2^20 per descriptor type). Slots below
  * XS_DESC_RING_BASE are identity-mapped; above it, 256-slot pages are mapped on demand into the host pool
@@ -347,8 +349,8 @@ struct xs_desc_entry
 #define XS_DESC_PAGE_SHIFT    8u
 #define XS_DESC_RING_BASE     491520u
 #define XS_DESC_RING_PAGE0    (XS_DESC_RING_BASE >> XS_DESC_PAGE_SHIFT)            /* 1920 */
-#define XS_DESC_NULL_PAGE     ((XS_DESC_TYPED_BASE >> XS_DESC_PAGE_SHIFT) - 1u)    /* 3839 */
-#define XS_DESC_POOL_PAGES    (XS_DESC_NULL_PAGE - XS_DESC_RING_PAGE0)              /* 1919 */
+#define XS_DESC_NULL_PAGE     ((XS_DESC_TYPED_BASE >> XS_DESC_PAGE_SHIFT) - 1u)
+#define XS_DESC_POOL_PAGES    (XS_DESC_NULL_PAGE - XS_DESC_RING_PAGE0)
 #define XS_DESC_MAX_XBOX_PAGES 8192u /* covers Xbox heaps up to 2M descriptors */
 /* stride buffer: [0, STRIDE_SLOT) strides | page table (Xbox page -> host page) | reverse (host pool page -> Xbox page, +1 null) */
 #define XS_DESC_REV_BASE      (XS_DESC_STRIDE_SLOT + XS_DESC_MAX_XBOX_PAGES)
@@ -859,7 +861,7 @@ struct xs_desc_heap
     UINT16                     *pending_pages;    /* newly (re)mapped xbox pages awaiting population */
     UINT32                      pending_count;
     ID3D12DescriptorHeap       *null_page_src;    /* 256 null CBVs used to initialise newly mapped pages */
-    UINT16                     *static_twin_slot; /* static xbox slot (< XS_DESC_RING_BASE) -> 1-based typed twin offset */
+    UINT32                     *static_twin_slot; /* static xbox slot (< XS_DESC_RING_BASE) -> 1-based typed twin offset */
     UINT32                      next_static_twin; /* allocated count in [1..XS_DESC_TYPED_STATIC_MAX] */
     UINT32                      next_ring_twin;   /* round-robin cursor in ring typed twin pool */
     UINT32                      border_color_table[4];

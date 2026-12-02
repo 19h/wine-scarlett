@@ -423,7 +423,7 @@ static UINT32 xs_desc_install_twin_locked(struct xs_device *dev, struct xs_desc_
             if (dst_heap->next_static_twin < XS_DESC_TYPED_STATIC_MAX)
             {
                 twin_off = ++dst_heap->next_static_twin;
-                dst_heap->static_twin_slot[xbox_idx] = (UINT16)twin_off;
+                dst_heap->static_twin_slot[xbox_idx] = twin_off;
             }
             else
             {

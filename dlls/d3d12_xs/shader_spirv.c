@@ -3087,8 +3087,12 @@ static UINT32 emit_typed_buffer_slot(struct spv_ctx *c, UINT32 primary, UINT32 m
 {
     UINT32 off = emit_binop(c, SpvOpBitwiseAnd, c->t_u32,
             emit_binop(c, SpvOpShiftRightLogical, c->t_u32, meta, const_u32(c, 16)), const_u32(c, 0x3fffu));
-    UINT32 use_primary = emit_binop(c, SpvOpIEqual, c->t_bool, off, const_u32(c, 0));
-    UINT32 twin = emit_binop(c, SpvOpIAdd, c->t_u32, const_u32(c, XS_DESC_TYPED_BASE - 1u), off);
+    UINT32 high = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, meta, const_u32(c, 0x3800u));
+    UINT32 use_primary, twin;
+    off = emit_binop(c, SpvOpBitwiseOr, c->t_u32, off,
+            emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, high, const_u32(c, 3)));
+    use_primary = emit_binop(c, SpvOpIEqual, c->t_bool, off, const_u32(c, 0));
+    twin = emit_binop(c, SpvOpIAdd, c->t_u32, const_u32(c, XS_DESC_TYPED_BASE - 1u), off);
     return emit_triop(c, SpvOpSelect, c->t_u32, use_primary, primary, twin);
 }
 
@@ -4634,9 +4638,11 @@ static UINT32 emit_heap_slot_meta(struct spv_ctx *c, UINT32 sbase)
 
 static UINT32 emit_stride_from_meta(struct spv_ctx *c, UINT32 meta)
 {
-    UINT32 st, ok;
+    UINT32 st, ok, typed, mask;
     if (!meta) return const_u32(c, 4);
-    st = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, meta, const_u32(c, 0x3fffu));
+    typed = emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, meta, const_u32(c, 1u << 30));
+    mask = emit_triop(c, SpvOpSelect, c->t_u32, typed, const_u32(c, 0x7ffu), const_u32(c, 0x3fffu));
+    st = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, meta, mask);
     ok = emit_binop(c, SpvOpINotEqual, c->t_bool, st, const_u32(c, 0));
     return emit_triop(c, SpvOpSelect, c->t_u32, ok, st, const_u32(c, 4));
 }
@@ -10141,6 +10147,39 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                     UINT32 off = rd_s_u32(c, spec % 128u);
                     if (second) off = emit_binop(c, SpvOpIAdd, c->t_u32, off, const_u32(c, 4));
                     vals[k] = emit_buffer_read_u32(c, spec / 128u, off);
+                }
+                else if (p_regs[k] == 1500u || p_regs[k] == 1501u)
+                {
+                    /* Compare an R16_UINT load via the primary and typed views at the same element. */
+                    vals[k] = const_u32(c, ~0u);
+                    if (in->enc == GFX10_ENC_MUBUF && !in->op && in->idxen && !in->offen && !in->offset
+                            && (in->soffset == GFX10_OP_NULL || in->soffset == 128u) && in->sbase < MAX_SGPRS
+                            && !c->prov[in->sbase].has_addr_offset)
+                    {
+                        enum prov_kind kind;
+                        UINT32 slot = emit_heap_desc_idx(c, in->sbase, &kind);
+                        UINT32 meta = emit_heap_slot_meta(c, in->sbase);
+                        if (slot && meta && kind == PROV_HEAP_SRV)
+                        {
+                            UINT32 idx = rd_v_u32(c, in->vaddr);
+                            UINT32 bo = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, idx, const_u32(c, 1));
+                            if (p_regs[k] == 1500u)
+                            {
+                                UINT32 sub = emit_triop(c, SpvOpBitFieldUExtract, c->t_u32, meta,
+                                        const_u32(c, 14), const_u32(c, 2));
+                                UINT32 off = emit_binop(c, SpvOpIAdd, c->t_u32, bo, sub);
+                                UINT32 shift = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32,
+                                        emit_binop(c, SpvOpBitwiseAnd, c->t_u32, off, const_u32(c, 2)), const_u32(c, 3));
+                                vals[k] = emit_triop(c, SpvOpBitFieldUExtract, c->t_u32,
+                                        emit_buffer_read_u32(c, in->sbase, off), shift, const_u32(c, 16));
+                            }
+                            else
+                            {
+                                UINT32 args[4] = {slot, idx, bo, meta};
+                                vals[k] = emit_fn_call_n(c, c->t_u32, ensure_fn_buf_load1(c, false), 4, args);
+                            }
+                        }
+                    }
                 }
                 else if (p_regs[k] >= 10000u && p_regs[k] < 10000u + 128u * 128u) /* (s_a << 16) | (s_b & 0xffff) */
                     vals[k] = emit_binop(c, SpvOpBitwiseOr, c->t_u32,

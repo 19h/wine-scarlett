@@ -25,7 +25,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x58534337u /* Normalize packed components at their declared width. */
+#define SHADER_CACHE_VERSION 0x58534338u /* Extended typed view indices. */
 #define MEM_CACHE_BUCKETS    1024u
 
 struct mem_cache_entry

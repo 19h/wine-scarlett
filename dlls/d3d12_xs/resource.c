@@ -2373,8 +2373,10 @@ static void xs_uav_emit_run(struct xs_device *dev, ID3D12GraphicsCommandList *ho
             return;
         }
     }
-    memcpy(dev->tex_upload_ptr + aligned, (const BYTE *)res->cpu_ptr + run_start, (SIZE_T)rlen);
+    /* A title writer may change the range between copies. Stage exactly the snapshot
+     * that the next comparison uses as its baseline. */
     memcpy(res->uav_buf_shadow + run_start, (const BYTE *)res->cpu_ptr + run_start, (SIZE_T)rlen);
+    memcpy(dev->tex_upload_ptr + aligned, res->uav_buf_shadow + run_start, (SIZE_T)rlen);
     dev->tex_upload_head = aligned + need;
     if (getenv("XS_DUMP_FRAME") && dev->dbg_present_count >= 798 && dev->dbg_present_count <= 812 && res->desc.Width > 100000000ull)
         WARN("UAV_EMIT f=%I64u res=%p [%#I64x..%#I64x) len=%I64u aligned=%#I64x\n",

@@ -1754,31 +1754,35 @@ static void xs_cl_ambient_stand_in(struct xs_cmd_list *cl)
     xs_cl_ClearUAVUint(cl, g, c, de->res, v, 0, NULL);
 }
 
+static bool xs_cl_skip_sky_miss(const struct xs_cmd_list *cl)
+{
+    const struct xs_root_sig *rs = cl->cur_cmp_rs;
+    UINT k, offset;
+
+    if (!(cl->cur_pso->pass_class & XS_PASS_RAY_MISS) || xs_bvh_builder_enabled() || !rs) return false;
+
+    /* Without acceleration structures every reflection ray misses. Adding sky
+     * light in the opaque and transparent layers washes out indoor reflections. */
+    for (k = 0; k < rs->num_params; ++k)
+    {
+        if (rs->params[k].type != D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) continue;
+        offset = rs->params[k].user_data_offset;
+        if (offset >= ARRAY_SIZE(cl->cmp_user_data)) break;
+        return cl->cmp_user_data[offset] <= 1u;
+    }
+    return false;
+}
+
 static void xs_cl_Dispatch_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
 {
     xs_rec_cl = cl;
     if (cl->cur_pso && cl->cur_pso->is_compute)
     {
         /* passes left out on purpose return before any binding, descriptor or memory work */
-        if (xs_pso_left_out(cl->cur_pso))
+        if (xs_pso_left_out(cl->cur_pso) || xs_cl_skip_sky_miss(cl))
         {
             if (cl->dev) InterlockedIncrement(&cl->dev->frame_left_out);
             return;
-        }
-        if ((cl->cur_pso->pass_class & XS_PASS_RAY_MISS) && !xs_bvh_builder_enabled() && cl->cur_cmp_rs)
-        {
-            /* CS_RayMiss: the first root constant names the layer; opaque (0) and transparent (1) are dropped
-             * (they would paint sky light on every ray, since every ray misses), the water's is kept */
-            const struct xs_root_sig *rs = cl->cur_cmp_rs;
-            UINT k;
-            for (k = 0; k < rs->num_params; ++k)
-                if (rs->params[k].type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) break;
-            if (k < rs->num_params && rs->params[k].user_data_offset < ARRAY_SIZE(cl->cmp_user_data)
-                    && cl->cmp_user_data[rs->params[k].user_data_offset] <= 1u)
-            {
-                if (cl->dev) InterlockedIncrement(&cl->dev->frame_left_out);
-                return;
-            }
         }
     }
     if (xs_cut_q2_op(cl, false, 0)) return;
@@ -3536,7 +3540,10 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
     UINT clamp_kind = 99u, min_stride = 0;
     UINT32 stride;
     xs_rec_cl = cl;
-    if (cl->cur_pso && xs_pso_left_out(cl->cur_pso))
+    if (cl->cur_pso && (xs_pso_left_out(cl->cur_pso)
+            || (sig && sig->desc.NumArgumentDescs == 1
+                && (sig->first_arg_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH || sig->first_arg_type == 105u)
+                && xs_cl_skip_sky_miss(cl))))
     {
         if (cl->dev) InterlockedIncrement(&cl->dev->frame_left_out);
         return;

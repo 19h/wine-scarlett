@@ -5076,67 +5076,38 @@ HRESULT xs_resource_create_placed_x(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADD
     xs_sanitize_resource_desc(desc, &clean, &r->xg_layout, &r->is_tiled);
     r->size_bytes = estimate_resource_bytes(dev, desc);
 
-    /* For buffers placed on CPU/XMem unified memory without UAV flag, back directly on UPLOAD heap
-     * so CPU writes sync cleanly; if UAV is needed, back on DEFAULT + shadow upload staging. */
-    if (clean.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && !(clean.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+    /* A placed buffer can be written by a GPU copy even without ALLOW_UNORDERED_ACCESS.
+     * Use the CPU shadow to upload only changed title bytes and keep shader bindings on the
+     * same backing that the copy writes. Refreshing a mapped upload during a bind can race
+     * the copy and put old title bytes over the GPU's result. */
+    cv_ptr = sanitize_clear_value(&clean, clear_val, &cv_tmp);
+    hr = xs_alloc_title_resource(dev, r, &hp, D3D12_HEAP_FLAG_NONE, &clean, init_state, cv_ptr, true);
+    if (FAILED(hr))
     {
-        D3D12_HEAP_PROPERTIES up = { D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1 };
-        /* Sub-allocate from shared upload blocks: one device-memory allocation and one host mapping per 64 MiB
-         * block instead of one per buffer (thousands of them otherwise). Large buffers stay committed. */
-        hr = xs_pool_alloc_placed(dev, r, &clean, D3D12_RESOURCE_STATE_GENERIC_READ, NULL, true);
-        if (FAILED(hr) || !r->host_res)
-            hr = xs_dbg_ccr(__LINE__, dev, &up, D3D12_HEAP_FLAG_NONE,
-                    &clean, D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&r->host_res);
-        if (SUCCEEDED(hr) && r->host_res)
-        {
-            r->host_va = ID3D12Resource_GetGPUVirtualAddress(r->host_res);
-            r->current_state = D3D12_RESOURCE_STATE_GENERIC_READ;
-            if (SUCCEEDED(ID3D12Resource_Map(r->host_res, 0, NULL, &r->mapped_upload_ptr)) && r->cpu_ptr)
-            {
-                if (!is_memory_readable(r->cpu_ptr, clean.Width) ||
-                        !xs_linear_checksum(r->mapped_upload_ptr, r->cpu_ptr, clean.Width, &r->last_upload_checksum))
-                    r->cpu_dirty = true;
-            }
-            /* alias of host_res, not a second reference: xs_resource_free_body() releases it once through the
-             * upload_res path and skips host_res when both are the same object */
-            r->upload_res = r->host_res;
-        }
+        WARN("CreatePlacedResourceX host backing failed (dim=%u, fmt=%u, w=%llu, h=%u, va=%#llx) hr=%#x\n",
+                clean.Dimension, clean.Format, (unsigned long long)clean.Width, clean.Height,
+                (unsigned long long)va, (unsigned)hr);
     }
-    else
+    else if (clean.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
     {
-        cv_ptr = sanitize_clear_value(&clean, clear_val, &cv_tmp);
-        hr = xs_alloc_title_resource(dev, r, &hp, D3D12_HEAP_FLAG_NONE, &clean, init_state, cv_ptr, true);
-        if (FAILED(hr))
+        r->host_va = ID3D12Resource_GetGPUVirtualAddress(r->host_res);
+        if (clean.Width)
+            xs_enqueue_zero_buf(dev, r->host_res, clean.Width);
+        if (r->cpu_ptr && clean.Width)
         {
-            WARN("CreatePlacedResourceX host backing failed (dim=%u, fmt=%u, w=%llu, h=%u, va=%#llx) hr=%#x\n",
-                    clean.Dimension, clean.Format, (unsigned long long)clean.Width, clean.Height,
-                    (unsigned long long)va, (unsigned)hr);
-        }
-        else
-        {
-            if (clean.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+            r->uav_buf_shadow = VirtualAlloc(NULL, (SIZE_T)clean.Width, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (r->uav_buf_shadow)
             {
-                r->host_va = ID3D12Resource_GetGPUVirtualAddress(r->host_res);
-                if (clean.Width > 0)
-                    xs_enqueue_zero_buf(dev, r->host_res, clean.Width);
-                if (r->cpu_ptr && clean.Width > 0)
-                {
-                    r->uav_buf_shadow = (BYTE *)VirtualAlloc(NULL, (SIZE_T)clean.Width,
-                            MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-                    if (r->uav_buf_shadow)
-                    {
-                        xs_try_enable_uav_write_watch(r);
-                        InterlockedIncrement(&dev->placed_uav_buf_count);
-                        r->cpu_dirty = true;
-                    }
-                }
-            }
-            else if (r->cpu_ptr && !(clean.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
-            {
-                /* The pre-submit pass stages each resident mip. */
+                xs_try_enable_uav_write_watch(r);
+                InterlockedIncrement(&dev->placed_uav_buf_count);
                 r->cpu_dirty = true;
             }
         }
+    }
+    else if (r->cpu_ptr && !(clean.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
+    {
+        /* The pre-submit pass stages each resident mip. */
+        r->cpu_dirty = true;
     }
 
     if (clean.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)

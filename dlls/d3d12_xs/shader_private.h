@@ -382,6 +382,7 @@ struct xs_spirv_result
 };
 
 extern __thread UINT32 xs_cur_shader_tag; /* container bytes 4..7 of the shader being translated */
+bool xs_shader_diag_enabled(UINT32 tag);
 bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_root_sig *rs,
         UINT32 a8_rt_mask, struct xs_spirv_result *out);
 bool xs_spirv_build_rectlist_gs(const struct xs_fssm_program *vs_prog,

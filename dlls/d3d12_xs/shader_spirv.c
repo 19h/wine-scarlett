@@ -7795,25 +7795,50 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 UINT32 lo = rd_op_u32(c, in->src1, in->literal);
                 UINT32 sel = rd_op_u32(c, in->src2, in->literal);
                 UINT32 acc = const_u32(c, 0);
-                UINT32 lane;
+                UINT32 lane, selectors;
+                if (find_const_u32(c, sel, &selectors))
+                {
+                    for (lane = 0; lane < 4; ++lane)
+                    {
+                        UINT32 s = (selectors >> (lane * 8)) & 0xffu, byte;
+                        if (s < 8)
+                            byte = emit_triop(c, SpvOpBitFieldUExtract, c->t_u32, s < 4 ? lo : hi,
+                                    const_u32(c, (s & 3) * 8), const_u32(c, 8));
+                        else if (s < 12)
+                        {
+                            UINT32 sign = emit_triop(c, SpvOpBitFieldUExtract, c->t_u32, s < 10 ? lo : hi,
+                                    const_u32(c, (s & 1) * 16 + 15), const_u32(c, 1));
+                            byte = emit_binop(c, SpvOpIMul, c->t_u32, sign, const_u32(c, 0xff));
+                        }
+                        else if (s == 12) continue;
+                        else byte = const_u32(c, 0xff);
+                        if (lane) byte = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, byte, const_u32(c, lane * 8));
+                        acc = emit_binop(c, SpvOpBitwiseOr, c->t_u32, acc, byte);
+                    }
+                    wr_v_u32(c, dv, acc);
+                    break;
+                }
                 for (lane = 0; lane < 4; ++lane)
                 {
                     UINT32 s = emit_triop(c, SpvOpBitFieldUExtract, c->t_u32, sel, const_u32(c, lane * 8u), const_u32(c, 8));
                     UINT32 is_const0 = emit_binop(c, SpvOpIEqual, c->t_bool, s, const_u32(c, 0x0cu));
                     UINT32 is_constff = emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, s, const_u32(c, 0x0du));
-                    UINT32 is_hi = emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, s, const_u32(c, 4));
-                    UINT32 bidx = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, s, const_u32(c, 3));
+                    /* Selectors 8..11 sign-extend bytes 1,3,5,7 of the concatenated operands. */
+                    UINT32 special = emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, s, const_u32(c, 8));
+                    UINT32 pick = emit_triop(c, SpvOpSelect, c->t_u32, special,
+                            emit_binop(c, SpvOpIAdd, c->t_u32,
+                                    emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, s, const_u32(c, 1)), const_u32(c, 1)), s);
+                    UINT32 is_hi = emit_binop(c, SpvOpINotEqual, c->t_bool,
+                            emit_binop(c, SpvOpBitwiseAnd, c->t_u32, pick, const_u32(c, 4)), const_u32(c, 0));
+                    UINT32 bidx = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, pick, const_u32(c, 3));
                     UINT32 bsh = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, bidx, const_u32(c, 3));
                     UINT32 srcw = emit_triop(c, SpvOpSelect, c->t_u32, is_hi, hi, lo);
                     UINT32 bv = emit_binop(c, SpvOpBitwiseAnd, c->t_u32,
                             emit_binop(c, SpvOpShiftRightLogical, c->t_u32, srcw, bsh), const_u32(c, 0xffu));
                     /* Sign-extension selectors 8..11 */
-                    UINT32 is_sext = emit_binop(c, SpvOpLogicalAnd, c->t_bool,
-                            emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, s, const_u32(c, 8)),
-                            emit_binop(c, SpvOpULessThan, c->t_bool, s, const_u32(c, 12)));
                     UINT32 sbit = emit_binop(c, SpvOpINotEqual, c->t_bool,
                             emit_binop(c, SpvOpBitwiseAnd, c->t_u32, bv, const_u32(c, 0x80u)), const_u32(c, 0));
-                    bv = emit_triop(c, SpvOpSelect, c->t_u32, is_sext,
+                    bv = emit_triop(c, SpvOpSelect, c->t_u32, special,
                             emit_triop(c, SpvOpSelect, c->t_u32, sbit, const_u32(c, 0xffu), const_u32(c, 0)), bv);
                     bv = emit_triop(c, SpvOpSelect, c->t_u32, is_const0, const_u32(c, 0), bv);
                     bv = emit_triop(c, SpvOpSelect, c->t_u32, is_constff, const_u32(c, 0xffu), bv);

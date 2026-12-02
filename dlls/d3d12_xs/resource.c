@@ -2333,6 +2333,26 @@ static void xs_uav_emit_run(struct xs_device *dev, ID3D12GraphicsCommandList *ho
     *gpu_work = true;
 }
 
+/* Shadow comparison needs only equality. Check four vectors per branch without reading past the range. */
+static inline bool xs_shadow_equal(const BYTE *a, const BYTE *b, SIZE_T size)
+{
+#if defined(__x86_64__) && !defined(__arm64ec__)
+    while (size >= 64)
+    {
+        __m128i m0 = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)a), _mm_loadu_si128((const __m128i *)b));
+        __m128i m1 = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(a + 16)), _mm_loadu_si128((const __m128i *)(b + 16)));
+        __m128i m2 = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(a + 32)), _mm_loadu_si128((const __m128i *)(b + 32)));
+        __m128i m3 = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(a + 48)), _mm_loadu_si128((const __m128i *)(b + 48)));
+        if (_mm_movemask_epi8(_mm_and_si128(_mm_and_si128(m0, m1), _mm_and_si128(m2, m3))) != 0xffff)
+            return false;
+        a += 64;
+        b += 64;
+        size -= 64;
+    }
+#endif
+    return !size || !memcmp(a, b, size);
+}
+
 static void xs_uav_diff_and_upload_slice(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
         struct xs_resource *res, UINT64 slice_start, UINT64 slice_end, bool *buf_dirty, bool *gpu_work)
 {
@@ -2343,14 +2363,14 @@ static void xs_uav_diff_and_upload_slice(struct xs_device *dev, ID3D12GraphicsCo
 
     if (slice_end > res->desc.Width) slice_end = res->desc.Width;
     if (slice_start >= slice_end) return;
-    if (memcmp(cpu + slice_start, shd + slice_start, (SIZE_T)(slice_end - slice_start)) == 0)
+    if (xs_shadow_equal(cpu + slice_start, shd + slice_start, (SIZE_T)(slice_end - slice_start)))
         return;
 
     while (cur < slice_end)
     {
         UINT64 clen = slice_end - cur;
         if (clen > 64ull) clen = 64ull;
-        if (memcmp(cpu + cur, shd + cur, (SIZE_T)clen) != 0)
+        if (!xs_shadow_equal(cpu + cur, shd + cur, (SIZE_T)clen))
         {
             if (run_start == ~0ull) run_start = cur;
             run_end = cur + clen;
@@ -2396,7 +2416,7 @@ static void xs_uav_full_scan_buf(struct xs_device *dev, ID3D12GraphicsCommandLis
             {
                 UINT64 plen = reg_end - cur;
                 if (plen > 4096ull) plen = 4096ull;
-                if (memcmp(cpu + cur, shd + cur, (SIZE_T)plen) == 0)
+                if (xs_shadow_equal(cpu + cur, shd + cur, (SIZE_T)plen))
                 {
                     if (run_start != ~0ull)
                     {
@@ -2412,7 +2432,7 @@ static void xs_uav_full_scan_buf(struct xs_device *dev, ID3D12GraphicsCommandLis
                     {
                         UINT64 clen = plen - p_off;
                         if (clen > 64ull) clen = 64ull;
-                        if (memcmp(cpu + cur + p_off, shd + cur + p_off, (SIZE_T)clen) != 0)
+                        if (!xs_shadow_equal(cpu + cur + p_off, shd + cur + p_off, (SIZE_T)clen))
                         {
                             if (run_start == ~0ull) run_start = cur + p_off;
                             run_end = cur + p_off + clen;

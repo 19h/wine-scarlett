@@ -471,6 +471,7 @@ static bool xs_create_staged_buf_srv(struct xs_device *dev, UINT64 src_va, UINT6
         UINT64 prev_va, UINT32 prev_sz, bool *out_unchanged,
         UINT64 *out_staged_va, UINT32 *out_staged_sz)
 {
+    UINT64 stage_bytes = min(byte_len, 4ull * 1024 * 1024);
     UINT64 staged_off;
     UINT32 sub_off;
     D3D12_GPU_VIRTUAL_ADDRESS staged_va;
@@ -487,16 +488,15 @@ static bool xs_create_staged_buf_srv(struct xs_device *dev, UINT64 src_va, UINT6
     if (!dev || !src_va || !byte_len)
         return false;
 
-    if (byte_len > 4ull * 1024 * 1024) byte_len = 4ull * 1024 * 1024;
-
-    staged_va = xs_va_to_host_sized_mirror(dev, src_va, byte_len);
+    /* A transient mirror can only back the staged bytes. A native buffer can back the full view. */
+    staged_va = xs_va_to_host_sized_mirror(dev, src_va, stage_bytes);
     if (!staged_va) return false;
     if (dev->transient_buf && staged_va >= dev->transient_gpu_va
             && staged_va - dev->transient_gpu_va < dev->transient_size)
     {
         backing = dev->transient_buf;
         staged_off = staged_va - dev->transient_gpu_va;
-        byte_len = min(byte_len, dev->transient_size - staged_off);
+        byte_len = min(stage_bytes, dev->transient_size - staged_off);
     }
     else
     {

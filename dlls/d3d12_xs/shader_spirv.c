@@ -13216,6 +13216,14 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
                 spv_put(&c->sec_entry, c->main_fn_id);
                 spv_put(&c->sec_entry, SpvExecutionModeDepthReplacing);
             }
+            /* DB_SHADER_CONTROL requests early depth and stencil in bit 12.
+             * Depth, stencil reference and coverage exports require late tests. */
+            else if ((prog->db_shader_control & (1u << 12)) && !(prog->db_shader_control & 0x107u))
+            {
+                spv_op(&c->sec_entry, SpvOpExecutionMode, 3);
+                spv_put(&c->sec_entry, c->main_fn_id);
+                spv_put(&c->sec_entry, SpvExecutionModeEarlyFragmentTests);
+            }
         }
         else if (prog->stage == XS_STAGE_CS)
         {

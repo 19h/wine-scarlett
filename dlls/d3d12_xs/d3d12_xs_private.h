@@ -342,7 +342,6 @@ struct xs_desc_entry
  * raw R32_TYPELESS primary slots so SMEM/raw loads and MUBUF typed format loads/stores both run natively in HW. */
 #define XS_DESC_TYPED_BASE       868352u
 #define XS_DESC_TYPED_SLOTS      131071u
-#define XS_DESC_TYPED_STATIC_MAX 114688u
 #define XS_TYPED_SRC_CAP         131072u /* device-wide CPU-only typed VkBufferView source ring */
 /* Scarlett heaps can be larger than the host Vulkan limit (NVIDIA: 2^20 per descriptor type). Slots below
  * XS_DESC_RING_BASE are identity-mapped; above it, 256-slot pages are mapped on demand into the host pool
@@ -871,9 +870,10 @@ struct xs_desc_heap
     UINT16                     *pending_pages;    /* newly (re)mapped xbox pages awaiting population */
     UINT32                      pending_count;
     ID3D12DescriptorHeap       *null_page_src;    /* 256 null CBVs used to initialise newly mapped pages */
-    UINT32                     *static_twin_slot; /* static xbox slot (< XS_DESC_RING_BASE) -> 1-based typed twin offset */
-    UINT32                      next_static_twin; /* allocated count in [1..XS_DESC_TYPED_STATIC_MAX] */
-    UINT32                      next_ring_twin;   /* round-robin cursor in ring typed twin pool */
+    UINT32                     *typed_twin_slot; /* primary host slot -> 1-based typed twin offset */
+    UINT32                     *free_typed_twins;
+    UINT32                      free_typed_twin_count;
+    UINT32                      allocated_typed_twins;
     UINT32                      border_color_table[4];
 };
 

@@ -2334,8 +2334,8 @@ static void xs_uav_emit_run(struct xs_device *dev, ID3D12GraphicsCommandList *ho
     }
     /* A title writer may change the range between copies. Stage exactly the snapshot
      * that the next comparison uses as its baseline. */
-    memcpy(res->uav_buf_shadow + run_start, (const BYTE *)res->cpu_ptr + run_start, (SIZE_T)rlen);
-    memcpy(chunk->ptr + aligned, res->uav_buf_shadow + run_start, (SIZE_T)rlen);
+    memcpy(chunk->ptr + aligned, (const BYTE *)res->cpu_ptr + run_start, (SIZE_T)rlen);
+    memcpy(res->uav_buf_shadow + run_start, chunk->ptr + aligned, (SIZE_T)rlen);
     if (getenv("XS_DUMP_FRAME") && dev->dbg_present_count >= 798 && dev->dbg_present_count <= 812 && res->desc.Width > 100000000ull)
         WARN("UAV_EMIT f=%I64u res=%p [%#I64x..%#I64x) len=%I64u aligned=%#I64x\n",
                 dev->dbg_present_count, res, run_start, run_end, rlen, aligned);
@@ -2365,7 +2365,7 @@ static inline bool xs_shadow_equal(const BYTE *a, const BYTE *b, SIZE_T size)
     return !size || !memcmp(a, b, size);
 }
 
-static void xs_uav_diff_and_upload_slice(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
+static void xs_uav_compare_slice(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
         struct xs_resource *res, UINT64 slice_start, UINT64 slice_end, bool *buf_dirty, bool *gpu_work)
 {
     const BYTE *cpu = (const BYTE *)res->cpu_ptr;
@@ -2375,46 +2375,81 @@ static void xs_uav_diff_and_upload_slice(struct xs_device *dev, ID3D12GraphicsCo
 
     if (slice_end > res->desc.Width) slice_end = res->desc.Width;
     if (slice_start >= slice_end) return;
-    if (xs_shadow_equal(cpu + slice_start, shd + slice_start, (SIZE_T)(slice_end - slice_start)))
-        return;
-
     while (cur < slice_end)
     {
-        UINT64 clen = slice_end - cur;
-        if (clen > 64ull) clen = 64ull;
-        if (!xs_shadow_equal(cpu + cur, shd + cur, (SIZE_T)clen))
+        UINT64 page_end = cur + min(4096, slice_end - cur);
+        if (xs_shadow_equal(cpu + cur, shd + cur, page_end - cur))
         {
-            if (run_start == ~0ull) run_start = cur;
-            run_end = cur + clen;
-            if (run_end - run_start >= 4ull * 1024 * 1024)
+            if (run_start != ~0ull)
             {
                 xs_uav_emit_run(dev, host_cl, res, run_start, run_end, buf_dirty, gpu_work);
                 run_start = ~0ull;
             }
+            cur = page_end;
+            continue;
         }
-        else if (run_start != ~0ull)
+        while (cur < page_end)
         {
-            xs_uav_emit_run(dev, host_cl, res, run_start, run_end, buf_dirty, gpu_work);
-            run_start = ~0ull;
+            UINT64 clen = min(64, page_end - cur);
+            if (!xs_shadow_equal(cpu + cur, shd + cur, clen))
+            {
+                if (run_start == ~0ull) run_start = cur;
+                run_end = cur + clen;
+                if (run_end - run_start >= 4ull * 1024 * 1024)
+                {
+                    xs_uav_emit_run(dev, host_cl, res, run_start, run_end, buf_dirty, gpu_work);
+                    run_start = ~0ull;
+                }
+            }
+            else if (run_start != ~0ull)
+            {
+                xs_uav_emit_run(dev, host_cl, res, run_start, run_end, buf_dirty, gpu_work);
+                run_start = ~0ull;
+            }
+            cur += clen;
         }
-        cur += clen;
     }
     if (run_start != ~0ull)
         xs_uav_emit_run(dev, host_cl, res, run_start, run_end, buf_dirty, gpu_work);
+}
+
+static LONG xs_guest_read_fault(EXCEPTION_POINTERS *ep, void *ctx)
+{
+    const struct xs_resource *res = ctx;
+    const EXCEPTION_RECORD *er = ep->ExceptionRecord;
+    return er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2
+            && er->ExceptionInformation[0] == 0
+            && er->ExceptionInformation[1] - (UINT_PTR)res->cpu_ptr < res->desc.Width
+            ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void xs_uav_diff_and_upload_slice(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
+        struct xs_resource *res, UINT64 start, UINT64 end, bool *buf_dirty, bool *gpu_work)
+{
+    __TRY
+    {
+        xs_uav_compare_slice(dev, host_cl, res, start, end, buf_dirty, gpu_work);
+    }
+    __EXCEPT_CTX(xs_guest_read_fault, res)
+    {
+        /* Physical pages can disappear after VirtualQuery or GetWriteWatch.
+         * Retry after the mapping changes, including pages whose watch was reset. */
+        res->uav_watch_initial = true;
+    }
+    __ENDTRY
 }
 
 static void xs_uav_full_scan_buf(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
         struct xs_resource *res, bool *buf_dirty, bool *gpu_work)
 {
     const BYTE *cpu = (const BYTE *)res->cpu_ptr;
-    BYTE *shd = res->uav_buf_shadow;
     UINT64 total = res->desc.Width;
     UINT64 off = 0;
     MEMORY_BASIC_INFORMATION mbi;
 
     while (off < total)
     {
-        UINT64 reg_end, cur;
+        UINT64 reg_end;
         if (VirtualQuery(cpu + off, &mbi, sizeof(mbi)) != sizeof(mbi) || !mbi.RegionSize)
             break;
         reg_end = (UINT64)((const BYTE *)mbi.BaseAddress - cpu) + (UINT64)mbi.RegionSize;
@@ -2423,49 +2458,7 @@ static void xs_uav_full_scan_buf(struct xs_device *dev, ID3D12GraphicsCommandLis
 
         if (mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
         {
-            UINT64 run_start = ~0ull, run_end = 0;
-            for (cur = off; cur < reg_end; )
-            {
-                UINT64 plen = reg_end - cur;
-                if (plen > 4096ull) plen = 4096ull;
-                if (xs_shadow_equal(cpu + cur, shd + cur, (SIZE_T)plen))
-                {
-                    if (run_start != ~0ull)
-                    {
-                        xs_uav_emit_run(dev, host_cl, res, run_start, run_end, buf_dirty, gpu_work);
-                        run_start = ~0ull;
-                    }
-                    cur += plen;
-                    continue;
-                }
-                {
-                    UINT64 p_off = 0;
-                    while (p_off < plen)
-                    {
-                        UINT64 clen = plen - p_off;
-                        if (clen > 64ull) clen = 64ull;
-                        if (!xs_shadow_equal(cpu + cur + p_off, shd + cur + p_off, (SIZE_T)clen))
-                        {
-                            if (run_start == ~0ull) run_start = cur + p_off;
-                            run_end = cur + p_off + clen;
-                            if (run_end - run_start >= 4ull * 1024 * 1024)
-                            {
-                                xs_uav_emit_run(dev, host_cl, res, run_start, run_end, buf_dirty, gpu_work);
-                                run_start = ~0ull;
-                            }
-                        }
-                        else if (run_start != ~0ull)
-                        {
-                            xs_uav_emit_run(dev, host_cl, res, run_start, run_end, buf_dirty, gpu_work);
-                            run_start = ~0ull;
-                        }
-                        p_off += clen;
-                    }
-                }
-                cur += plen;
-            }
-            if (run_start != ~0ull)
-                xs_uav_emit_run(dev, host_cl, res, run_start, run_end, buf_dirty, gpu_work);
+            xs_uav_diff_and_upload_slice(dev, host_cl, res, off, reg_end, buf_dirty, gpu_work);
         }
         off = reg_end;
     }

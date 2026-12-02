@@ -195,7 +195,8 @@ The report records original frame numbers, image checksums, and pixel
 comparisons. The runner requires consecutive frame numbers and matching pixels
 across replays. Use `--spirv-replacement original.spv replacement.spv` to
 validate and apply a Wine shader change to the same captures. The helper matches
-the recorded shader by its original bytes.
+the recorded shader by its original bytes and saves both images from one open
+capture. Additional baseline runs still open the capture independently.
 
 Use the helper's texture inventory to locate the writes to the G-buffer, depth
 and HDR textures. Export a texture at its producer event as raw bytes, PNG or EXR.

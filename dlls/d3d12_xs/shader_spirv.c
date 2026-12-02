@@ -13977,7 +13977,8 @@ bool xs_spirv_build_indirect_clamp_cs(struct xs_spirv_result *out)
     ic_store_var(b, v_tail_i, c_u3);
     ic_branch(b, lbl_tail_prep);
 
-    /* Tail copy loop for remaining dwords (start_vertex, base_vertex, start_instance, padding) */
+    /* Copy the remaining draw fields. ByteStride is the distance to the next
+     * record; padding after the last command can lie outside the source. */
     ic_label(b, lbl_tail_prep);
     ic_branch(b, lbl_loop_hdr);
 
@@ -13991,7 +13992,9 @@ bool xs_spirv_build_indirect_clamp_cs(struct xs_spirv_result *out)
     ic_label(b, lbl_loop_cond);
     ti = ic_load_var(b, b->t_u32, v_tail_i);
     {
-        UINT32 more = ic_op2(b, SpvOpULessThan, b->t_bool, ti, stride_dw);
+        UINT32 draw_words = ic_op2(b, SpvOpIAdd, b->t_u32, c_u4, kind);
+        UINT32 words = ic_select(b, ic_op2(b, SpvOpULessThanEqual, b->t_bool, kind, c_u1), draw_words, c_u3);
+        UINT32 more = ic_op2(b, SpvOpULessThan, b->t_bool, ti, words);
         spv_op(&b->sec_body, SpvOpBranchConditional, 4);
         spv_put(&b->sec_body, more);
         spv_put(&b->sec_body, lbl_loop_body);

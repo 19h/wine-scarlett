@@ -999,6 +999,7 @@ static void reset_page_vprot( const void *addr, size_t size )
     size_t idx = (size_t)addr >> page_shift;
     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
 
+    vprot_gen++;
 #ifdef _WIN64
     while (idx >> pages_vprot_shift != end >> pages_vprot_shift)
     {

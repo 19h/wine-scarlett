@@ -1898,9 +1898,9 @@ static bool xs_dump_frame_wanted(struct xs_device *dev, UINT64 frame)
 void xs_dump_note_target(struct xs_device *dev, struct xs_resource *res, char kind)
 {
     LONG i;
-    /* buffers only as 'A' (indirect arguments): their first megabyte is written as buf_<frame>_<order>_<va>_<bytes>.raw */
+    /* A = indirect arguments, B = small buffers from the requested descriptor tables. */
     if (!dev || !res || !dev->dump_collect || !res->host_res
-            || (res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && kind != 'A')) return;
+            || (res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && kind != 'A' && kind != 'B')) return;
     AcquireSRWLockExclusive(&dev->dump_set_lock);
     if (!dev->dump_collect)
     {

@@ -448,8 +448,12 @@ static void xs_dump_pass_slots(struct xs_cmd_list *cl, LONG seq)
                         e->res->desc.Width, e->res->desc.Height, (UINT)e->res->desc.DepthOrArraySize,
                         e->res->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? ",3d" : "");
             else
+            {
                 o += snprintf(buf + o, sizeof(buf) - o, " +%u:%c%u:%p@%I64x/%u", j, c, (UINT)e->format, e->res,
                         e->gpu_va, e->size_bytes);
+                if (e->res && e->res->desc.Width <= 64)
+                    xs_dump_note_target(cl->dev, e->res, 'B');
+            }
             if (o > (int)sizeof(buf) - 80)
             {
                 WARN("DUMP_SLOTS n=%ld t%u=%u%s\n", (long)seq, i, tbl[i], buf);

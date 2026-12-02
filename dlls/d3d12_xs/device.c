@@ -2669,11 +2669,7 @@ void xs_device_release(struct xs_device *dev)
         xs_device_release_raw_placed_resources(dev);
         xs_device_drain_retired_resources(dev, true);
         xs_device_destroy_mem_pools(dev);
-        if (dev->tex_upload_buf)
-        {
-            if (dev->tex_upload_ptr) ID3D12Resource_Unmap(dev->tex_upload_buf, 0, NULL);
-            ID3D12Resource_Release(dev->tex_upload_buf);
-        }
+        xs_device_destroy_uploads(dev);
         if (dev->null_uav_buf) ID3D12Resource_Release(dev->null_uav_buf);
         if (dev->zero_gpu_buf) ID3D12Resource_Release(dev->zero_gpu_buf);
         if (dev->indirect_clamp_pso) ID3D12PipelineState_Release(dev->indirect_clamp_pso);
@@ -2695,8 +2691,6 @@ void xs_device_release(struct xs_device *dev)
             dev->pending_zero_count = 0;
             dev->pending_zero_cap = 0;
         }
-        if (dev->tex_upload_fence) ID3D12Fence_Release(dev->tex_upload_fence);
-        if (dev->tex_upload_event) CloseHandle(dev->tex_upload_event);
         if (dev->transient_buf)
         {
             if (dev->transient_ptr) ID3D12Resource_Unmap(dev->transient_buf, 0, NULL);

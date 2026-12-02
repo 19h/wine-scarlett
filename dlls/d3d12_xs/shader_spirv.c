@@ -2633,18 +2633,16 @@ static void ensure_img_buf_uav_type(struct spv_ctx *c);
  * at heap slot XS_DESC_DIAG_SLOT (word 0 = counter). */
 __thread UINT32 xs_cur_shader_tag;
 
-static bool diag_enabled(struct spv_ctx *c)
+bool xs_shader_diag_enabled(UINT32 tag)
 {
     const char *e = getenv("XS_DIAG_TAGS");
-    const BYTE *h = c->prog ? c->prog->hash : NULL;
-    (void)h;
-    if (e && !strcmp(e, "*")) return c->prog != NULL; /* every translated shader */
+    if (e && !strcmp(e, "*")) return true;
     while (e && *e)
     {
         char *end;
         UINT32 t = (UINT32)strtoul(e, &end, 16);
         if (end == e) break;
-        if (c->prog && t == c->diag_tag) return true;
+        if (t == tag) return true;
         e = (*end == ',') ? end + 1 : end;
     }
     return false;
@@ -12409,7 +12407,7 @@ bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_r
     /* Initialize SPIR-V builder */
     c->prog = prog;
     c->diag_tag = xs_cur_shader_tag;
-    c->diag_on = getenv("XS_DIAG_TAGS") && diag_enabled(c);
+    c->diag_on = xs_shader_diag_enabled(c->diag_tag);
     c->rs = rs;
     c->code_end_dw = pc;
     c->next_id = 1;

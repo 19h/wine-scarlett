@@ -217,7 +217,7 @@ static void cache_disk_store(UINT64 h0, UINT64 h1, const void *buf, SIZE_T size)
 bool xs_shader_report_mode(void)
 {
     static int mode = -1;
-    if (mode < 0) { const char *e = getenv("XS_XLATE_REPORT"); mode = ((e && e[0]) || getenv("XS_DIAG_TAGS")) ? 1 : 0; }
+    if (mode < 0) { const char *e = getenv("XS_XLATE_REPORT"); mode = e && e[0]; }
     return mode;
 }
 
@@ -377,6 +377,7 @@ bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_
     struct xs_fssm_program prog;
     struct xs_spirv_result res;
     UINT64 h0, h1;
+    bool diagnostic, reuse;
 
     if (!bytecode || !size || !spirv_out || !spirv_size_out)
         return false;
@@ -462,13 +463,16 @@ bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_
         }
     }
 
-    /* Report/strict modes need the translation outcome, so always retranslate (cache is still written) */
-    if (!xs_shader_report_mode() && !xs_shader_strict_mode() && cache_mem_lookup(h0, h1, spirv_out, spirv_size_out))
+    xs_cur_shader_tag = (size >= 8) ? (((UINT32)((const BYTE *)bytecode)[4] << 24) | ((UINT32)((const BYTE *)bytecode)[5] << 16)
+            | ((UINT32)((const BYTE *)bytecode)[6] << 8) | ((const BYTE *)bytecode)[7]) : 0;
+    diagnostic = xs_shader_diag_enabled(xs_cur_shader_tag);
+    reuse = !diagnostic && !xs_shader_report_mode() && !xs_shader_strict_mode();
+    if (reuse && cache_mem_lookup(h0, h1, spirv_out, spirv_size_out))
     {
         TRACE("Shader mem-cache HIT %016I64x%016I64x (%Iu B)\n", h0, h1, *spirv_size_out);
         return true;
     }
-    if (!xs_shader_report_mode() && !xs_shader_strict_mode() && cache_disk_lookup(h0, h1, spirv_out, spirv_size_out))
+    if (reuse && cache_disk_lookup(h0, h1, spirv_out, spirv_size_out))
     {
         TRACE("Shader disk-cache HIT %016I64x%016I64x (%Iu B)\n", h0, h1, *spirv_size_out);
         cache_mem_store(h0, h1, *spirv_out, *spirv_size_out);
@@ -493,8 +497,6 @@ bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_
         return true;
     }
 
-    xs_cur_shader_tag = (size >= 8) ? (((UINT32)((const BYTE *)bytecode)[4] << 24) | ((UINT32)((const BYTE *)bytecode)[5] << 16)
-            | ((UINT32)((const BYTE *)bytecode)[6] << 8) | ((const BYTE *)bytecode)[7]) : 0;
     if (!xs_spirv_compile_fssm(&prog, rs, a8_rt_mask, &res))
     {
         WARN("FSSM -> SPIR-V compile failed (stage=%u)\n", prog.stage);
@@ -523,8 +525,11 @@ bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_
 
     *spirv_out = res.words;
     *spirv_size_out = (SIZE_T)res.word_count * sizeof(UINT32);
-    cache_mem_store(h0, h1, *spirv_out, *spirv_size_out);
-    cache_disk_store(h0, h1, *spirv_out, *spirv_size_out);
+    if (!diagnostic)
+    {
+        cache_mem_store(h0, h1, *spirv_out, *spirv_size_out);
+        cache_disk_store(h0, h1, *spirv_out, *spirv_size_out);
+    }
     return true;
 }
 

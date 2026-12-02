@@ -755,6 +755,8 @@ extern NTSTATUS gameos_free_physical_pages( HANDLE section, ULONG_PTR *count, UL
 extern ULONG_PTR gameos_query_physical_page_count( HANDLE section );
 extern NTSTATUS gameos_copy_page_mappings( const void *ops, ULONG op_count );
 extern NTSTATUS gameos_enable_write_watch( void *base, SIZE_T size );
+struct gameos_watch_range;
+extern NTSTATUS gameos_query_watch_allocations( struct gameos_watch_range *ranges, ULONG count );
 extern NTSTATUS gameos_try_open_device( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
                                         IO_STATUS_BLOCK *io, ULONG disposition, ULONG options );
 extern NTSTATUS gameos_device_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_context,

@@ -41,6 +41,7 @@
 #include "winternl.h"
 #include "unix_private.h"
 #include "wine/debug.h"
+#include "wine/gameos_memory.h"
 #include "wine/server.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(gameos);
@@ -611,6 +612,9 @@ NTSTATUS WINAPI NtDirectGraphicsCall( ULONG code, void *in_buf, ULONG in_len,
     case 0x001500C0: /* D3D12X CopyPageMappingsX / CopyPageMappingsBatchX / ClearPageMappingsX */
         if (!in_buf || (in_len % 32) != 0) return STATUS_INVALID_PARAMETER;
         return gameos_copy_page_mappings( in_buf, in_len / 32 );
+    case GAMEOS_QUERY_WATCH_ALLOCATIONS:
+        if (!in_buf || in_len % sizeof(struct gameos_watch_range)) return STATUS_INVALID_PARAMETER;
+        return gameos_query_watch_allocations( in_buf, in_len / sizeof(struct gameos_watch_range) );
     case 0x001500C4: /* Wine GameOS internal: enable kernel UFFD write-watch on placed GPU memory */
     {
         UINT64 *args = in_buf;

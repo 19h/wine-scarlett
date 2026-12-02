@@ -610,6 +610,8 @@ struct xs_device
     struct xs_stage_cache_entry stage_cache[XS_STAGE_CACHE_SIZE];
     /* XS_DUMP_TARGETS (debug): textures used as targets during the frame being collected (queue.c xs_dump_targets) */
     volatile LONG              dump_collect;
+    SRWLOCK                    dump_present_lock, dump_set_lock;
+    struct xs_cmd_queue       *dump_owner;
     struct xs_resource        *dump_set[768];
     char                       dump_kind[768];
     UINT32                     dump_seq[768];

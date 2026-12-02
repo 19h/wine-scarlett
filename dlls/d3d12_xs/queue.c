@@ -361,12 +361,35 @@ static ULONG WINAPI xs_cq_AddRef(struct xs_cmd_queue *q)
     return (ULONG)InterlockedIncrement(&q->hdr.m_RefCount);
 }
 
+static void xs_dump_end_collection(struct xs_device *dev)
+{
+    AcquireSRWLockExclusive(&dev->dump_set_lock);
+    dev->dump_collect = 0;
+    ReleaseSRWLockExclusive(&dev->dump_set_lock);
+}
+
+static void xs_dump_release_targets(struct xs_device *dev)
+{
+    LONG i;
+    for (i = 0; i < dev->dump_count; ++i)
+        IUnknown_Release((IUnknown *)dev->dump_set[i]);
+    dev->dump_owner = NULL;
+    dev->dump_count = dev->dump_seq_next = 0;
+}
+
 static ULONG WINAPI xs_cq_Release(struct xs_cmd_queue *q)
 {
     ULONG r = (ULONG)InterlockedDecrement(&q->hdr.m_RefCount);
     if (!r)
     {
         UINT i;
+        AcquireSRWLockExclusive(&q->dev->dump_present_lock);
+        if (q->dev->dump_owner == q)
+        {
+            xs_dump_end_collection(q->dev);
+            xs_dump_release_targets(q->dev);
+        }
+        ReleaseSRWLockExclusive(&q->dev->dump_present_lock);
         EnterCriticalSection(&q->sc_lock);
         destroy_swapchain_locked(q);
         wait_queue_fence(q->upload_fence, q->upload_fence_val, q->upload_event);
@@ -1886,21 +1909,26 @@ static bool xs_dump_frame_wanted(struct xs_device *dev, UINT64 frame)
 
 void xs_dump_note_target(struct xs_device *dev, struct xs_resource *res, char kind)
 {
-    static SRWLOCK lock = SRWLOCK_INIT;
     LONG i;
     /* buffers only as 'A' (indirect arguments): their first megabyte is written as buf_<frame>_<order>_<va>_<bytes>.raw */
     if (!dev || !res || !dev->dump_collect || !res->host_res
             || (res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && kind != 'A')) return;
-    AcquireSRWLockExclusive(&lock);
+    AcquireSRWLockExclusive(&dev->dump_set_lock);
+    if (!dev->dump_collect)
+    {
+        ReleaseSRWLockExclusive(&dev->dump_set_lock);
+        return;
+    }
     for (i = 0; i < dev->dump_count; ++i) if (dev->dump_set[i] == res) break;
     if (i == dev->dump_count && i < (LONG)ARRAY_SIZE(dev->dump_set))
     {
+        IUnknown_AddRef((IUnknown *)res);
         dev->dump_set[i] = res;
         dev->dump_kind[i] = kind;
         dev->dump_seq[i] = (UINT32)InterlockedIncrement(&dev->dump_seq_next);
         dev->dump_count++;
     }
-    ReleaseSRWLockExclusive(&lock);
+    ReleaseSRWLockExclusive(&dev->dump_set_lock);
 }
 
 static void xs_dump_targets(struct xs_cmd_queue *q)
@@ -1923,6 +1951,9 @@ static void xs_dump_targets(struct xs_cmd_queue *q)
             &IID_ID3D12GraphicsCommandList, (void **)&cl))
             || FAILED(ID3D12Device2_CreateFence(dev->host_dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&fence)))
         goto done;
+    /* Queue all readbacks before a subsequent submission can clear or reuse the
+     * targets. Release the scheduler before waiting for the GPU or writing files. */
+    EnterCriticalSection(&dev->sched_lock);
     for (i = 0; i < n; ++i)
     {
         struct xs_resource *res = dev->dump_set[i];
@@ -1991,6 +2022,7 @@ static void xs_dump_targets(struct xs_cmd_queue *q)
         ID3D12CommandList *one = (ID3D12CommandList *)cl;
         ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, 1, &one);
         ID3D12CommandQueue_Signal(q->host_queue, fence, 1);
+        LeaveCriticalSection(&dev->sched_lock);
         if ((ev = CreateEventW(NULL, FALSE, FALSE, NULL)))
         {
             if (SUCCEEDED(ID3D12Fence_SetEventOnCompletion(fence, 1, ev))) WaitForSingleObject(ev, 180000);
@@ -2036,6 +2068,7 @@ static void xs_dump_targets(struct xs_cmd_queue *q)
             ID3D12Resource_Unmap(t->buf, 0, NULL);
         }
     }
+    else LeaveCriticalSection(&dev->sched_lock);
     WARN("DUMP_TARGETS f=%I64u: %ld of %ld textures written to %s\n", q->present_count, (long)written, (long)n, dir ? dir : ".");
 done:
     for (i = 0; i < k; ++i) if (it[i].buf) ID3D12Resource_Release(it[i].buf);
@@ -2074,20 +2107,23 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
     }
     if (q->dev && (q->dev->dump_collect || getenv("XS_DUMP_TARGETS")))
     {
-        if (q->dev->dump_collect)
+        AcquireSRWLockExclusive(&q->dev->dump_present_lock);
+        if (q->dev->dump_owner == q)
         {
             if (plane_count && planes && planes[0].ResourceCount && planes[0].ppResources)
                 xs_dump_note_target(q->dev, planes[0].ppResources[0], 'P');
-            /* everything the frame was given has to be on the host queue first */
-            EnterCriticalSection(&q->dev->sched_lock);
-            xs_sched_pump_locked(q->dev, 1, NULL);
-            LeaveCriticalSection(&q->dev->sched_lock);
+            xs_dump_end_collection(q->dev);
             xs_dump_targets(q);
-            q->dev->dump_collect = 0;
+            xs_dump_release_targets(q->dev);
         }
-        q->dev->dump_count = 0;
-        q->dev->dump_seq_next = 0;
-        if (xs_dump_frame_wanted(q->dev, q->present_count + 1)) q->dev->dump_collect = 1;
+        if (!q->dev->dump_owner && xs_dump_frame_wanted(q->dev, q->present_count + 1))
+        {
+            q->dev->dump_owner = q;
+            AcquireSRWLockExclusive(&q->dev->dump_set_lock);
+            q->dev->dump_collect = 1;
+            ReleaseSRWLockExclusive(&q->dev->dump_set_lock);
+        }
+        ReleaseSRWLockExclusive(&q->dev->dump_present_lock);
     }
     xs_device_sweep_host_copies(q->dev);
     xs_device_drain_retired_resources(q->dev, false);

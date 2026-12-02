@@ -1652,13 +1652,21 @@ void xs_diag_dump(struct xs_device *dev)
     if (getenv("XS_DIAG_TAIL"))
     {
         /* raw newest records (no dedupe): shows how far the most recent (possibly hung) draw got */
-        UINT32 tl = (UINT32)atoi(getenv("XS_DIAG_TAIL")), j0, j;
+        const char *tail_spec = getenv("XS_DIAG_TAIL");
+        UINT32 tl = (UINT32)atoi(tail_spec), first_frame, last_frame, j0, j;
         const char *view = getenv("XS_DIAG_VIEW");
         const char *view_pc = getenv("XS_DIAG_VIEW_PC");
         UINT32 pc = view_pc ? strtoul(view_pc, NULL, 0) : ~0u;
         UINT32 view_reg, offset, keys[128], used = 0;
         bool inspect = view && sscanf(view, "%u+%u", &view_reg, &offset) == 2;
         if (tl < 20) tl = 60;
+        if (sscanf(tail_spec, "%*u@%u-%u", &first_frame, &last_frame) == 2)
+        {
+            if (dev->dbg_present_count < first_frame || dev->dbg_present_count > last_frame)
+                tl = 0;
+            else tl = min(tl, n - dev->diag_read);
+        }
+        tl = min(tl, cap);
         j0 = n > tl ? n - tl : 0;
         for (j = j0; j < n; j += 20)
         {

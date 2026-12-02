@@ -274,6 +274,7 @@ int main(int argc, char **argv)
     const bool list = mode == "--inventory";
     const bool extract = mode == "--texture";
     const bool shader = mode == "--shader";
+    const bool compare = mode == "--compare";
     uint32_t event = 0;
     const auto stage = shader && argc == 6 ? parse_stage(argv[4]) : nullptr;
     std::vector<TextureRequest> textures;
@@ -287,15 +288,17 @@ int main(int argc, char **argv)
             textures.push_back(request);
         }
     }
-    if ((!list && !extract && !shader && argc != 3 && argc != 5)
+    if ((!list && !extract && !shader && !compare && argc != 3 && argc != 5)
             || (list && argc != 3)
             || (extract && (textures.empty() || textures.size() != static_cast<size_t>(argc - 3) / 3))
-            || (shader && (!stage || !parse_number(argv[3], event))))
+            || (shader && (!stage || !parse_number(argv[3], event)))
+            || (compare && (argc != 7 || !std::strcmp(argv[3], argv[6]))))
     {
         std::fprintf(stderr, "usage: replay-headless capture.rdc output.png [original.spv replacement.spv]\n"
                 "       replay-headless capture.rdc --inventory\n"
                 "       replay-headless capture.rdc --texture event index output.{raw,png,exr} [...]\n"
-                "       replay-headless capture.rdc --shader event stage output.spv\n");
+                "       replay-headless capture.rdc --shader event stage output.spv\n"
+                "       replay-headless capture.rdc --compare baseline.png original.spv replacement.spv edited.png\n");
         return 2;
     }
     RENDERDOC_InitialiseReplay(GlobalEnvironment(), {});
@@ -321,6 +324,9 @@ int main(int argc, char **argv)
         }
         else if (shader)
             ok = extract_shader(controller, event, stage, argv[5]);
+        else if (compare)
+            ok = save_present(controller, argv[3], nullptr, nullptr)
+                    && save_present(controller, argv[6], argv[4], argv[5]);
         else
             ok = save_present(controller, argv[2], argc == 5 ? argv[3] : nullptr, argc == 5 ? argv[4] : nullptr);
         controller->Shutdown();

@@ -376,11 +376,13 @@ static bool xs_dump_targets_wanted(void)
  *       depth bounds, blending of target 0), at most 600 lines a run;
  *   DUMP_SLOTS: every filled slot of the bound descriptor tables with its place in the table (the console listings
  *       address a descriptor as table + slot * 32 bytes) - "+slot:<C|S|U><view format>:<resource>(dims)" for
- *       textures, "+slot:..:<resource>@<title address>/<bytes>" for buffers; first two passes of each tag only. */
+ *       textures, "+slot:..:<resource>@<title address>/<bytes>" for buffers; first two passes of each tag only.
+ * XS_DUMP_SLOT_RESOURCE=t0+132 also reads back that table entry's backing resource. */
 static void xs_dump_pass_slots(struct xs_cmd_list *cl, LONG seq)
 {
     static UINT32 tags[16];
     static LONG n_tags = -1, listed[16], n_state;
+    static UINT32 input_table = UINT_MAX, input_slot = UINT_MAX;
     const struct xs_pso *p = cl->cur_pso;
     const struct xs_desc_heap *h = cl->bound_srv_heap;
     const UINT8 *kind = p->is_compute ? cl->cmp_root_kind : cl->gfx_root_kind;
@@ -393,6 +395,8 @@ static void xs_dump_pass_slots(struct xs_cmd_list *cl, LONG seq)
     if (n < 0)
     {
         const char *e = getenv("XS_DUMP_SLOTS");
+        const char *selected = getenv("XS_DUMP_SLOT_RESOURCE");
+        if (selected) sscanf(selected, "t%u+%u", &input_table, &input_slot);
         n = 0;
         while (e && *e && n < (LONG)ARRAY_SIZE(tags))
         {
@@ -443,6 +447,26 @@ static void xs_dump_pass_slots(struct xs_cmd_list *cl, LONG seq)
             const struct xs_desc_entry *e = &h->entries[tbl[i] + j];
             char c = e->kind == XS_DESC_CBV ? 'C' : e->kind == XS_DESC_SRV ? 'S' : e->kind == XS_DESC_UAV ? 'U' : 0;
             if (!c) continue;
+            if (i == input_table && j == input_slot && e->res)
+            {
+                struct xs_resource *r = e->res;
+                xs_dump_note_target(cl->dev, r, r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? 'B' : 'S');
+                WARN("DUMP_INPUT n=%ld t%u+%u res=%p va=%#I64x cpu=%p size=%I64u tiled=%u layout=%#x"
+                        " uploaded=%u/%u base_mip=%u checksum=%#I64x dirty=%u\n",
+                        (long)seq, i, j, r, r->xbox_va, r->cpu_ptr, r->size_bytes, r->is_tiled, r->xg_layout,
+                        r->uploaded_subres_count, r->xg_sub_count, r->host_base_mip, r->last_upload_checksum, r->cpu_dirty);
+                if (r->cpu_ptr && r->size_bytes && r->size_bytes <= (1u << 20))
+                {
+                    SIZE_T bytes = 0, pos, nonzero = 0;
+                    BYTE *copy = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)r->size_bytes);
+                    if (copy && ReadProcessMemory(GetCurrentProcess(), r->cpu_ptr, copy, r->size_bytes, &bytes))
+                    {
+                        for (pos = 0; pos < bytes; ++pos) if (copy[pos]) ++nonzero;
+                        WARN("DUMP_INPUT_CPU n=%ld res=%p nonzero=%Iu/%Iu bytes\n", (long)seq, r, nonzero, bytes);
+                    }
+                    if (copy) HeapFree(GetProcessHeap(), 0, copy);
+                }
+            }
             if (e->res && e->res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
                 o += snprintf(buf + o, sizeof(buf) - o, " +%u:%c%u:%p(%I64ux%ux%u%s)", j, c, (UINT)e->format, e->res,
                         e->res->desc.Width, e->res->desc.Height, (UINT)e->res->desc.DepthOrArraySize,

@@ -33,6 +33,10 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(xmem);
 
+#define XMEM_GRAPHICS_FLAG         0x02
+#define XMEM_32BIT_ADDRESS_FLAG    0x04
+#define XMEM_2MB_ALIGN             0x40
+
 typedef void *(WINAPI *PFN_XMEM_ALLOC)( SIZE_T size, ULONGLONG attributes );
 typedef void  (WINAPI *PFN_XMEM_FREE)( void *addr, ULONGLONG attributes );
 
@@ -183,21 +187,57 @@ void * WINAPI XMemVirtualAlloc( void *base, SIZE_T size, DWORD alloc_type,
     SIZE_T region_size = size;
     DWORD clean_type = sanitize_alloc_type( alloc_type );
     DWORD clean_prot = sanitize_protect( protect );
-    MEM_EXTENDED_PARAMETER params[2];
+    MEM_ADDRESS_REQUIREMENTS requirements = {0};
+    MEM_EXTENDED_PARAMETER params[2] = {0};
     ULONG param_count = 0;
     NTSTATUS status;
 
     TRACE( "(%p, %#Ix, %#lx, %#I64x, %#lx)\n", base, size, alloc_type, xmem_flags, protect );
+
+    if (!base)
+    {
+        if (sizeof(void *) == 8)
+        {
+            unsigned int width_code = (xmem_flags >> 12) & 7;
+
+            if ((xmem_flags & XMEM_GRAPHICS_FLAG) && (xmem_flags & XMEM_32BIT_ADDRESS_FLAG))
+            {
+                requirements.LowestStartingAddress = (void *)(ULONG_PTR)(1ull << 31);
+                requirements.HighestEndingAddress = (void *)(ULONG_PTR)((1ull << 32) - 1);
+            }
+            else if (xmem_flags & XMEM_GRAPHICS_FLAG)
+            {
+                requirements.LowestStartingAddress = (void *)(ULONG_PTR)(1ull << 32);
+                requirements.HighestEndingAddress = (void *)(ULONG_PTR)((1ull << 40) - 1);
+            }
+            else if (width_code)
+            {
+                unsigned int width = 47 - width_code;
+
+                requirements.LowestStartingAddress = (void *)(ULONG_PTR)(1ull << (width == 40 ? 32 : 40));
+                requirements.HighestEndingAddress = (void *)(ULONG_PTR)((1ull << width) - 1);
+            }
+        }
+        /* On Scarlett the shared large-page bit requests 64 KiB with MEM_PHYSICAL,
+         * and 2 MiB otherwise. */
+        if ((xmem_flags & XMEM_2MB_ALIGN) || (clean_type & MEM_RESERVE_PLACEHOLDER)
+                || (alloc_type & (MEM_LARGE_PAGES | MEM_PHYSICAL)) == MEM_LARGE_PAGES)
+            requirements.Alignment = 1u << 21;
+
+        if (requirements.HighestEndingAddress || requirements.Alignment)
+        {
+            params[param_count].Type = MemExtendedParameterAddressRequirements;
+            params[param_count++].Pointer = &requirements;
+        }
+    }
 
     if (clean_type & MEM_PHYSICAL)
     {
         HANDLE sec = get_phys_section();
         if (sec)
         {
-            memset( &params[param_count], 0, sizeof(params[0]) );
             params[param_count].Type = MemExtendedParameterUserPhysicalHandle;
-            params[param_count].Handle = sec;
-            param_count++;
+            params[param_count++].Handle = sec;
         }
     }
 
@@ -219,6 +259,7 @@ void * WINAPI XMemVirtualAlloc( void *base, SIZE_T size, DWORD alloc_type,
         SetLastError( RtlNtStatusToDosError( status ) );
         return NULL;
     }
+    TRACE( "allocated %p, size %#Ix, flags %#I64x\n", addr, region_size, xmem_flags );
     return addr;
 }
 

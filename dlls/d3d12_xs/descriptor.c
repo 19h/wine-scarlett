@@ -796,7 +796,13 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
         D3D12_CPU_DESCRIPTOR_HANDLE dst = {dst_heap->host_cpu_start.ptr + (SIZE_T)host_idx * dst_heap->host_inc};
         bool unchanged = false;
         bool persistent;
-        if (stable_raw < 0) stable_raw = !!getenv("XS_STABLE_RAW_SRV");
+        /* Bindless slots can remain in use without a table bind that refreshes their
+         * descriptors. Give these views backing that survives transient ring reuse. */
+        if (stable_raw < 0)
+        {
+            const char *e = getenv("XS_STABLE_RAW_SRV");
+            stable_raw = !e || strcmp(e, "0");
+        }
         persistent = stable_raw && dst_heap->ring_pt && idx < XS_DESC_RING_BASE && size && !(size & 3);
         if (same && !restage_live && !persistent) return;
         if (persistent && !xs_va_lookup(dev, va, NULL))

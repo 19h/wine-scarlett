@@ -762,6 +762,7 @@ static UINT32 xs_cbv_host_size(struct xs_device *dev, UINT64 xbox_va, UINT32 siz
 
 static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap *dst_heap, UINT32 idx, bool restage_live)
 {
+    static int stable_raw = -1;
     UINT32 host_idx = xs_desc_host_index(dst_heap, idx);
     UINT32 cur_pool_gen = xs_desc_host_pool_gen(dst_heap, host_idx);
     bool folded = (host_idx != idx);
@@ -780,11 +781,42 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
                 && de->gpu_va == va && de->size_bytes == size && de->srv_stride == stride
                 && de->staged_host_idx == host_idx && de->staged_pool_gen == cur_pool_gen && cur_pool_gen;
         UINT64 staged = 0;
+        struct xs_resource *stable = NULL;
         UINT32 staged_size = 0, sub = 0, gen = de->gen;
         D3D12_CPU_DESCRIPTOR_HANDLE dst = {dst_heap->host_cpu_start.ptr + (SIZE_T)host_idx * dst_heap->host_inc};
         bool unchanged = false;
-        if (same && !restage_live) return;
-        if (!xs_create_staged_buf_srv(dev, va, size, fmt, stride, flags, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        bool persistent;
+        if (stable_raw < 0) stable_raw = !!getenv("XS_STABLE_RAW_SRV");
+        persistent = stable_raw && dst_heap->ring_pt && idx < XS_DESC_RING_BASE && size && !(size & 3);
+        if (same && !restage_live && !persistent) return;
+        if (persistent && !xs_va_lookup(dev, va, NULL))
+        {
+            D3D12_RESOURCE_DESC rd = {0};
+            /* A cached copy named by a static slot survives the raw-view sweep. */
+            if (same && de->res && de->persistent_raw_srv)
+                return;
+            rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            rd.Width = size;
+            rd.Height = rd.DepthOrArraySize = rd.MipLevels = rd.SampleDesc.Count = 1;
+            rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            stable = xs_resource_get_or_create_raw(dev, va, &rd, DXGI_FORMAT_UNKNOWN, 0);
+        }
+        if (stable)
+        {
+            D3D12_SHADER_RESOURCE_VIEW_DESC view = {0};
+            view.Format = DXGI_FORMAT_R32_TYPELESS;
+            view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            view.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+            view.Buffer.NumElements = size / 4;
+            if (stable->host_pool_idx == XS_MEM_POOL_RAW_SRV)
+                view.Buffer.FirstElement = stable->host_pool_off / 4;
+            if (!same || de->res != stable)
+                ID3D12Device2_CreateShaderResourceView(dev->host_dev, stable->host_res, &view, dst);
+            staged = stable->host_va;
+            staged_size = size;
+        }
+        else if (!xs_create_staged_buf_srv(dev, va, size, fmt, stride, flags, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                 dst, &sub, 0, NULL, NULL, same ? de->staged_host_va : 0, de->staged_host_sz,
                 &unchanged, &staged, &staged_size))
         {
@@ -801,6 +833,8 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
         de->gen = gen;
         de->kind = XS_DESC_SRV;
         de->is_buf_srv = true;
+        de->res = stable;
+        de->persistent_raw_srv = stable && stable->is_raw_placed;
         de->gpu_va = va;
         de->size_bytes = size;
         de->srv_stride = stride;
@@ -815,6 +849,7 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
         de->staged_host_idx = host_idx;
         de->staged_pool_gen = cur_pool_gen;
         xs_desc_set_stride(dst_heap, host_idx, de->slot_meta);
+        if (stable) IUnknown_Release((IUnknown *)stable);
         return;
     }
     if (dst_heap->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && xs_is_cbv(dw))
@@ -1020,6 +1055,7 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
                     return;
                 }
                 de->kind = se->kind;
+                de->persistent_raw_srv = false;
                 de->res = se->res;
                 de->gpu_va = se->gpu_va;
                 de->size_bytes = se->size_bytes;
@@ -2259,6 +2295,7 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
     EnterCriticalSection(&dev->desc_lock);
     prev_typed_src = (!snap_h && !h->is_detached) ? h->entries[idx].typed_src_slot : 0u;
     h->entries[idx].is_buf_srv = false;
+    h->entries[idx].persistent_raw_srv = false;
     h->entries[idx].gpu_va = 0;
     h->entries[idx].size_bytes = 0;
     h->entries[idx].elem_stride = 4u;

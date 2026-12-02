@@ -292,6 +292,7 @@ struct xs_desc_entry
     UINT32              mirrored_src_idx;
     UINT32              mirrored_src_gen;
     bool                is_buf_srv;
+    bool                persistent_raw_srv;
     UINT64              srv_first_elem;
     UINT32              srv_num_elems;
     UINT32              srv_stride;
@@ -475,8 +476,9 @@ struct xs_retired_host_res
 };
 
 /* 0 = DEFAULT non-RT/DS textures, 1 = DEFAULT buffers, 2 = UPLOAD buffers (one host mapping per block) */
-#define XS_MEM_POOL_COUNT 3u
+#define XS_MEM_POOL_COUNT 4u
 #define XS_MEM_POOL_UPLOAD 2u
+#define XS_MEM_POOL_RAW_SRV 3u
 struct xs_pool_range
 {
     UINT64 off;
@@ -486,6 +488,7 @@ struct xs_pool_range
 struct xs_pool_block
 {
     ID3D12Heap           *heap;
+    ID3D12Resource       *srv_buffer;
     UINT64                size;
     UINT64                used;
     bool                  sysmem;      /* created past the video-memory budget: lives in system memory */
@@ -558,6 +561,8 @@ struct xs_device
     UINT32                va_count;
     UINT32                va_cap;
     struct xs_va_index    va_index;
+    struct xs_va_index    raw_range_index; /* protected by dev->lock */
+    bool                  raw_range_incomplete;
 
     /* Active descriptor heaps registry (for handle -> heap/index lookup) */
     struct xs_desc_heap **desc_heaps;

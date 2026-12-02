@@ -3894,6 +3894,7 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     dev->mem_pools[0].heap_flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
     dev->mem_pools[1].heap_flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
     dev->mem_pools[XS_MEM_POOL_UPLOAD].heap_flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+    dev->mem_pools[XS_MEM_POOL_RAW_SRV].heap_flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
     {
         UINT pi;
         for (pi = 0; pi < ARRAY_SIZE(dev->pso_locks); ++pi)

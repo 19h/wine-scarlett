@@ -400,10 +400,10 @@ static UINT32 xs_typed_src_alloc_locked(struct xs_device *dev, UINT32 reuse_slot
  * shader-visible twin pool [XS_DESC_TYPED_BASE, XS_DESC_TYPED_BASE + XS_DESC_TYPED_SLOTS) and return the
  * packed XS_SLOT_META_* word for XS_DESC_STRIDE_SLOT. */
 static UINT32 xs_desc_install_twin_locked(struct xs_device *dev, struct xs_desc_heap *dst_heap,
-        UINT32 xbox_idx, UINT32 elem_stride, UINT32 sub_off, UINT32 typed_src_slot, UINT8 typed_tclass)
+        UINT32 host_idx, UINT32 elem_stride, UINT32 sub_off, UINT32 typed_src_slot, UINT8 typed_tclass)
 {
-    UINT32 twin_off;
     D3D12_CPU_DESCRIPTOR_HANDLE hsrc, hdst;
+    UINT32 twin_off;
 
     if (!dst_heap || !dst_heap->stride_buf || !typed_src_slot || !typed_tclass
             || !dev || !dev->typed_src_heap || typed_src_slot > XS_TYPED_SRC_CAP)
@@ -415,36 +415,35 @@ static UINT32 xs_desc_install_twin_locked(struct xs_device *dev, struct xs_desc_
         return meta;
     }
 
-    if (xbox_idx < XS_DESC_RING_BASE && dst_heap->static_twin_slot)
+    if (host_idx >= (XS_DESC_NULL_PAGE << XS_DESC_PAGE_SHIFT))
+        return XS_SLOT_META_RAW(elem_stride, sub_off, false);
+
+    /* A mapped page can be referenced by later submissions as well as work
+     * already on the GPU. Keep a twin with its primary until the page is reused. */
+    AcquireSRWLockExclusive(&dst_heap->page_lock);
+    twin_off = dst_heap->typed_twin_slot[host_idx];
+    if (!twin_off)
     {
-        twin_off = dst_heap->static_twin_slot[xbox_idx];
-        if (!twin_off)
-        {
-            if (dst_heap->next_static_twin < XS_DESC_TYPED_STATIC_MAX)
-            {
-                twin_off = ++dst_heap->next_static_twin;
-                dst_heap->static_twin_slot[xbox_idx] = twin_off;
-            }
-            else
-            {
-                static LONG s_static_full = 0;
-                if (InterlockedIncrement(&s_static_full) <= 4)
-                    WARN("Static typed-buffer twin pool full (%u), spilling xbox_idx=%u to ring twin pool\n",
-                            XS_DESC_TYPED_STATIC_MAX, xbox_idx);
-                twin_off = XS_DESC_TYPED_STATIC_MAX + 1u
-                        + (dst_heap->next_ring_twin++ % (XS_DESC_TYPED_SLOTS - XS_DESC_TYPED_STATIC_MAX));
-            }
-        }
+        if (dst_heap->free_typed_twin_count)
+            twin_off = dst_heap->free_typed_twins[--dst_heap->free_typed_twin_count];
+        else if (dst_heap->allocated_typed_twins < XS_DESC_TYPED_SLOTS)
+            twin_off = ++dst_heap->allocated_typed_twins;
+        dst_heap->typed_twin_slot[host_idx] = twin_off;
     }
-    else
+
+    if (!twin_off)
     {
-        twin_off = XS_DESC_TYPED_STATIC_MAX + 1u
-                + (dst_heap->next_ring_twin++ % (XS_DESC_TYPED_SLOTS - XS_DESC_TYPED_STATIC_MAX));
+        static LONG warned;
+        ReleaseSRWLockExclusive(&dst_heap->page_lock);
+        if (InterlockedIncrement(&warned) <= 4)
+            ERR("Typed buffer descriptor pool exhausted on heap %u at host index %u\n", dst_heap->heap_id, host_idx);
+        return XS_SLOT_META_RAW(elem_stride, sub_off, false);
     }
 
     hsrc.ptr = dev->typed_src_cpu_start.ptr + (SIZE_T)(typed_src_slot - 1u) * dev->typed_src_inc;
     hdst.ptr = dst_heap->host_cpu_start.ptr + (SIZE_T)(XS_DESC_TYPED_BASE + twin_off - 1u) * dst_heap->host_inc;
     ID3D12Device2_CopyDescriptorsSimple(dev->host_dev, 1, hdst, hsrc, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    ReleaseSRWLockExclusive(&dst_heap->page_lock);
     return XS_SLOT_META_TYPED(elem_stride, sub_off, twin_off, typed_tclass);
 }
 
@@ -650,7 +649,15 @@ static UINT32 xs_desc_map_page(struct xs_desc_heap *h, UINT32 xpage)
     {
         UINT32 k, base = pp << XS_DESC_PAGE_SHIFT;
         for (k = 0; k < (1u << XS_DESC_PAGE_SHIFT); ++k)
+        {
+            UINT32 *twin_off = &h->typed_twin_slot[base + k];
+            if (*twin_off)
+            {
+                h->free_typed_twins[h->free_typed_twin_count++] = *twin_off;
+                *twin_off = 0;
+            }
             h->stride_ptr[base + k] = 4u;
+        }
     }
     h->stride_ptr[XS_DESC_STRIDE_SLOT + xpage] = pp;
     h->stride_ptr[XS_DESC_REV_BASE + best] = xpage;
@@ -976,7 +983,7 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
                         de->staged_pool_gen = cur_pool_gen;
                         de->typed_src_slot = tslot;
                         de->typed_tclass = tclass;
-                        de->slot_meta = xs_desc_install_twin_locked(dev, dst_heap, idx,
+                        de->slot_meta = xs_desc_install_twin_locked(dev, dst_heap, host_idx,
                                 de->elem_stride, sub_off, tslot, tclass);
                         xs_desc_set_stride(dst_heap, host_idx, de->slot_meta);
                     }
@@ -1088,7 +1095,7 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
                 else
                 {
                     UINT32 sub_off = did_restage ? restaged_sub_off : ((se->slot_meta >> 14) & 3u);
-                    de->slot_meta = xs_desc_install_twin_locked(dev, dst_heap, idx,
+                    de->slot_meta = xs_desc_install_twin_locked(dev, dst_heap, host_idx,
                             de->elem_stride, sub_off, de->typed_src_slot, de->typed_tclass);
                 }
                 de->srv_buf_flags = se->srv_buf_flags;
@@ -1509,7 +1516,8 @@ static ULONG WINAPI xs_dh_Release(struct xs_desc_heap *h)
         if (h->null_page_src) ID3D12DescriptorHeap_Release(h->null_page_src);
         if (h->pool_touch_epoch) HeapFree(GetProcessHeap(), 0, h->pool_touch_epoch);
         if (h->pool_gen) HeapFree(GetProcessHeap(), 0, h->pool_gen);
-        if (h->static_twin_slot) HeapFree(GetProcessHeap(), 0, h->static_twin_slot);
+        if (h->typed_twin_slot) HeapFree(GetProcessHeap(), 0, h->typed_twin_slot);
+        if (h->free_typed_twins) HeapFree(GetProcessHeap(), 0, h->free_typed_twins);
         xs_priv_destroy(&h->priv);
         xs_device_release(h->dev);
         HeapFree(GetProcessHeap(), 0, h);
@@ -1958,7 +1966,14 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
             h->pool_touch_epoch = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, XS_DESC_POOL_PAGES * sizeof(*h->pool_touch_epoch));
             h->pool_gen = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, XS_DESC_POOL_PAGES * sizeof(*h->pool_gen));
             h->pending_pages = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, XS_DESC_MAX_XBOX_PAGES * sizeof(*h->pending_pages));
-            h->static_twin_slot = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, XS_DESC_RING_BASE * sizeof(*h->static_twin_slot));
+            h->typed_twin_slot = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                    (XS_DESC_NULL_PAGE << XS_DESC_PAGE_SHIFT) * sizeof(*h->typed_twin_slot));
+            h->free_typed_twins = HeapAlloc(GetProcessHeap(), 0, XS_DESC_TYPED_SLOTS * sizeof(*h->free_typed_twins));
+            if (!h->typed_twin_slot || !h->free_typed_twins)
+            {
+                xs_dh_Release(h);
+                return E_OUTOFMEMORY;
+            }
             {
                 D3D12_DESCRIPTOR_HEAP_DESC nd;
                 memset(&nd, 0, sizeof(nd));
@@ -2286,7 +2301,7 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
         const D3D12_SHADER_RESOURCE_VIEW_DESC *desc, UINT64 placed_va, D3D12_CPU_DESCRIPTOR_HANDLE dst)
 {
     struct xs_desc_heap *h = NULL, *snap_h = NULL;
-    UINT32 idx = 0;
+    UINT32 idx = 0, host_idx;
     D3D12_CPU_DESCRIPTOR_HANDLE host_dst = {0};
     D3D12_SHADER_RESOURCE_VIEW_DESC clean;
     const D3D12_SHADER_RESOURCE_VIEW_DESC *pdesc = NULL;
@@ -2316,6 +2331,7 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
     if (!xs_desc_resolve_or_alloc_cpu(dev, dst, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             &h, &idx, &host_dst, &detached_ptr))
         return;
+    host_idx = (host_dst.ptr - h->host_cpu_start.ptr) / h->host_inc;
     if (!h->is_detached && !(h->desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))
         snap_h = xs_desc_get_detached_heap(dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
@@ -2447,8 +2463,8 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
                 h->entries[idx].persistent_raw_srv = stable->is_raw_placed;
                 h->entries[idx].staged_host_va = stable->host_va;
                 h->entries[idx].staged_host_sz = byte_len;
-                h->entries[idx].staged_host_idx = xs_desc_host_index(h, idx);
-                h->entries[idx].staged_pool_gen = xs_desc_host_pool_gen(h, h->entries[idx].staged_host_idx);
+                h->entries[idx].staged_host_idx = host_idx;
+                h->entries[idx].staged_pool_gen = xs_desc_host_pool_gen(h, host_idx);
             }
             staged = true;
         }
@@ -2475,7 +2491,6 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
                     0, 0, NULL, &staged_va, &staged_sz);
             if (staged && staged_va)
             {
-                UINT32 host_idx = xs_desc_host_index(h, idx);
                 h->entries[idx].staged_host_va = staged_va;
                 h->entries[idx].staged_host_sz = staged_sz;
                 h->entries[idx].staged_host_idx = host_idx;
@@ -2530,7 +2545,7 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
     h->entries[idx].format = desc ? orig_srv_fmt : (res ? res->desc.Format : DXGI_FORMAT_UNKNOWN);
     h->entries[idx].typed_src_slot = srv_typed_src;
     h->entries[idx].typed_tclass = srv_tclass;
-    h->entries[idx].slot_meta = xs_desc_install_twin_locked(dev, h, idx,
+    h->entries[idx].slot_meta = xs_desc_install_twin_locked(dev, h, host_idx,
             h->entries[idx].elem_stride, srv_sub_off, srv_typed_src, srv_tclass);
     if (res && res->is_raw_placed)
     {
@@ -2538,7 +2553,7 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
                 : (h->ring_pt && idx >= XS_DESC_RING_BASE) ? XS_RAW_AT_RING : XS_RAW_AT_STATIC;
         InterlockedIncrement(&dev->raw_stat_views[at]);
     }
-    xs_desc_set_stride(h, xs_desc_host_index(h, idx), h->entries[idx].slot_meta);
+    xs_desc_set_stride(h, host_idx, h->entries[idx].slot_meta);
     if ((res && !res->is_raw_placed && res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
             || (!res && pdesc && pdesc->ViewDimension >= D3D12_SRV_DIMENSION_TEXTURE1D
                 && pdesc->ViewDimension <= D3D12_SRV_DIMENSION_TEXTURECUBEARRAY))
@@ -2816,7 +2831,7 @@ static void xs_desc_create_uav_ex(struct xs_device *dev, struct xs_resource *res
         D3D12_CPU_DESCRIPTOR_HANDLE dst)
 {
     struct xs_desc_heap *h = NULL, *snap_h = NULL;
-    UINT32 idx = 0;
+    UINT32 idx = 0, host_idx;
     D3D12_CPU_DESCRIPTOR_HANDLE host_dst = {0};
     D3D12_UNORDERED_ACCESS_VIEW_DESC clean;
     const D3D12_UNORDERED_ACCESS_VIEW_DESC *pdesc = NULL;
@@ -2830,6 +2845,7 @@ static void xs_desc_create_uav_ex(struct xs_device *dev, struct xs_resource *res
     if (!xs_desc_resolve_or_alloc_cpu(dev, dst, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             &h, &idx, &host_dst, &detached_ptr))
         return;
+    host_idx = (host_dst.ptr - h->host_cpu_start.ptr) / h->host_inc;
     if (!h->is_detached && !(h->desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))
         snap_h = xs_desc_get_detached_heap(dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
@@ -3097,11 +3113,11 @@ static void xs_desc_create_uav_ex(struct xs_device *dev, struct xs_resource *res
         h->entries[idx].elem_stride = uav_elem_stride;
         h->entries[idx].typed_src_slot = uav_typed_src;
         h->entries[idx].typed_tclass = uav_tclass;
-        h->entries[idx].slot_meta = xs_desc_install_twin_locked(dev, h, idx,
+        h->entries[idx].slot_meta = xs_desc_install_twin_locked(dev, h, host_idx,
                 uav_elem_stride, uav_sub_off, uav_typed_src, uav_tclass);
         h->entries[idx].gpu_va = placed_va ? placed_va : (res ? res->xbox_va : 0);
         h->entries[idx].format = stored_fmt;
-        xs_desc_set_stride(h, xs_desc_host_index(h, idx), h->entries[idx].slot_meta);
+        xs_desc_set_stride(h, host_idx, h->entries[idx].slot_meta);
         stamp_shadow_token_at(h, idx, detached_ptr, snap_h, NULL);
     }
     LeaveCriticalSection(&dev->desc_lock);
@@ -3354,6 +3370,7 @@ void xs_desc_copy_simple(struct xs_device *dev, UINT count,
         {
             const UINT32 *dw = (const UINT32 *)(dh->shadow_cpu + (SIZE_T)(di + k) * dh->xbox_inc);
             struct xs_desc_entry *de = &dh->entries[di + k];
+            UINT32 host_idx = xs_desc_host_index(dh, di + k);
             if (de->kind == XS_DESC_CBV)
             {
                 UINT32 st = de->elem_stride ? de->elem_stride : 16u;
@@ -3364,17 +3381,14 @@ void xs_desc_copy_simple(struct xs_device *dev, UINT count,
             else
             {
                 UINT32 sub_off = (de->slot_meta >> 14) & 3u;
-                de->slot_meta = xs_desc_install_twin_locked(dev, dh, di + k,
+                de->slot_meta = xs_desc_install_twin_locked(dev, dh, host_idx,
                         de->elem_stride, sub_off, de->typed_src_slot, de->typed_tclass);
             }
+            xs_desc_set_stride(dh, host_idx, de->slot_meta);
+            if (de->staged_host_va)
             {
-                UINT32 dh_hi = xs_desc_host_index(dh, di + k);
-                xs_desc_set_stride(dh, dh_hi, de->slot_meta);
-                if (de->staged_host_va)
-                {
-                    de->staged_host_idx = dh_hi;
-                    de->staged_pool_gen = xs_desc_host_pool_gen(dh, dh_hi);
-                }
+                de->staged_host_idx = host_idx;
+                de->staged_pool_gen = xs_desc_host_pool_gen(dh, host_idx);
             }
             if (dh->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && (xs_is_cbv(dw) || xs_is_buffer_srv(dw)))
             {
@@ -3450,6 +3464,7 @@ void xs_desc_copy_simple(struct xs_device *dev, UINT count,
 
             if (xs_desc_resolve_cpu_in_heap(dev, dk, &dkh, &dki, &hd))
             {
+                UINT32 host_idx = (hd.ptr - dkh->host_cpu_start.ptr) / dkh->host_inc;
                 EnterCriticalSection(&dev->desc_lock);
                 ID3D12Device2_CopyDescriptorsSimple(dev->host_dev, 1, hd, hs, type);
                 dkh->entries[dki] = skh->entries[ski];
@@ -3466,18 +3481,15 @@ void xs_desc_copy_simple(struct xs_device *dev, UINT count,
                 else
                 {
                     UINT32 sub_off = (dkh->entries[dki].slot_meta >> 14) & 3u;
-                    dkh->entries[dki].slot_meta = xs_desc_install_twin_locked(dev, dkh, dki,
+                    dkh->entries[dki].slot_meta = xs_desc_install_twin_locked(dev, dkh, host_idx,
                             dkh->entries[dki].elem_stride, sub_off,
                             dkh->entries[dki].typed_src_slot, dkh->entries[dki].typed_tclass);
                 }
+                xs_desc_set_stride(dkh, host_idx, dkh->entries[dki].slot_meta);
+                if (dkh->entries[dki].staged_host_va)
                 {
-                    UINT32 dkh_hi = xs_desc_host_index(dkh, dki);
-                    xs_desc_set_stride(dkh, dkh_hi, dkh->entries[dki].slot_meta);
-                    if (dkh->entries[dki].staged_host_va)
-                    {
-                        dkh->entries[dki].staged_host_idx = dkh_hi;
-                        dkh->entries[dki].staged_pool_gen = xs_desc_host_pool_gen(dkh, dkh_hi);
-                    }
+                    dkh->entries[dki].staged_host_idx = host_idx;
+                    dkh->entries[dki].staged_pool_gen = xs_desc_host_pool_gen(dkh, host_idx);
                 }
                 memcpy(dkh->shadow_cpu + (SIZE_T)dki * dkh->xbox_inc,
                        skh->shadow_cpu + (SIZE_T)ski * skh->xbox_inc,

@@ -3165,7 +3165,13 @@ static void WINAPI xs_cl_IASetIndexBuffer(struct xs_cmd_list *cl, const D3D12_IN
         ID3D12GraphicsCommandList6_IASetIndexBuffer(cl->host_cl, &hv);
     }
     else
+    {
+        cl->cur_ib_valid = false;
+        cl->host_ib_set = false;
+        cl->cur_ib_xbox_va = 0;
+        cl->cur_ib_fmt = DXGI_FORMAT_UNKNOWN;
         ID3D12GraphicsCommandList6_IASetIndexBuffer(cl->host_cl, NULL);
+    }
 }
 
 static void WINAPI xs_cl_IASetVertexBuffers(struct xs_cmd_list *cl, UINT start, UINT num, const D3D12_VERTEX_BUFFER_VIEW *views)
@@ -3514,6 +3520,17 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                     cl->dev->dbg_present_count + 1, sig->first_arg_type, arg->xbox_va, aoff, max_cnt, sig->desc.ByteStride,
                     cnt ? cnt->xbox_va : 0ull, coff,
                     p ? xs_blob_tag(p->is_compute ? &p->cs : p->is_mesh ? &p->ms : &p->vs) : 0u, p ? xs_blob_tag(&p->ps) : 0u);
+    }
+    if (sig && sig->desc.NumArgumentDescs == 1
+            && sig->first_arg_type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED && !cl->host_ib_set)
+    {
+        static LONG dropped;
+        LONG n = InterlockedIncrement(&dropped);
+        if (!(n & (n - 1)))
+            WARN("Skipped indirect indexed draw #%ld with no bound index buffer, vs=%08x ps=%08x\n",
+                    n, cl->cur_pso ? xs_blob_tag(&cl->cur_pso->vs) : 0,
+                    cl->cur_pso ? xs_blob_tag(&cl->cur_pso->ps) : 0);
+        return;
     }
     if (!ensure_host_pso_bound(cl) || !sig || !sig->host_sig || !arg || !arg->host_res)
         return;
@@ -3942,12 +3959,13 @@ static void WINAPI xs_cl_DrawIndexedX(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_
 {
     D3D12_INDEX_BUFFER_VIEW ibv;
     UINT stride = (fmt == DXGI_FORMAT_R32_UINT) ? 4u : 2u;
+    UINT64 size = ((UINT64)idx_off + idx_cnt) * stride;
     if (!cl->host_cl) return;
-    ibv.SizeInBytes = (idx_off + idx_cnt) * stride;
-    ibv.BufferLocation = xs_va_to_host_sized(cl->dev, ib_va, ibv.SizeInBytes);
+    if (size > UINT_MAX) return;
+    ibv.SizeInBytes = size;
+    ibv.BufferLocation = ib_va;
     ibv.Format = fmt;
-    cl->host_ib_set = ibv.BufferLocation && (fmt == DXGI_FORMAT_R16_UINT || fmt == DXGI_FORMAT_R32_UINT);
-    ID3D12GraphicsCommandList6_IASetIndexBuffer(cl->host_cl, &ibv);
+    xs_cl_IASetIndexBuffer(cl, &ibv);
     xs_cl_DrawIndexedInstanced(cl, idx_cnt, 1, idx_off, 0, 0);
 }
 

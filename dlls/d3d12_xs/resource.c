@@ -1864,6 +1864,7 @@ void xs_device_destroy_uploads(struct xs_device *dev)
         ID3D12Resource_Release(chunk->buf);
         free(chunk);
     }
+    if (dev->uav_upload_snapshot) VirtualFree(dev->uav_upload_snapshot, 0, MEM_RELEASE);
 }
 
 /* Lazily create and cache XGTextureAddressComputer + exact per-subresource byte ranges on a placed texture */
@@ -2438,23 +2439,40 @@ static void xs_try_enable_uav_write_watch(struct xs_resource *r)
 /* Watched buffers are processed under the device's upload lock. */
 static __thread bool xs_watch_count_traffic;
 
+#define XS_UAV_UPLOAD_RUN_MAX (4u * 1024 * 1024)
+
 static void xs_uav_emit_run(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
         struct xs_resource *res, UINT64 run_start, UINT64 run_end, bool *buf_dirty, bool *gpu_work)
 {
     UINT64 rlen = run_end - run_start;
     struct xs_upload_chunk *chunk;
     UINT64 aligned;
+    static int cpu_snapshot = -1;
+    BYTE *snapshot;
+
     if (!rlen) return;
     if (!(chunk = xs_reserve_upload(dev, rlen, 16, &aligned)))
     {
         res->uav_watch_initial = true;
         return;
     }
-    /* A title writer may change the range between copies. Stage exactly the snapshot
-     * that the next comparison uses as its baseline. */
-    memcpy(chunk->ptr + aligned, (const BYTE *)res->cpu_ptr + run_start, (SIZE_T)rlen);
-    memcpy(res->uav_buf_shadow + run_start, chunk->ptr + aligned, (SIZE_T)rlen);
-    if (getenv("XS_DUMP_FRAME") && dev->dbg_present_count >= 798 && dev->dbg_present_count <= 812 && res->desc.Width > 100000000ull)
+    if (cpu_snapshot < 0) cpu_snapshot = getenv("XS_UPLOAD_CPU_SNAPSHOT") != NULL;
+    snapshot = chunk->ptr + aligned;
+    if (cpu_snapshot && rlen <= XS_UAV_UPLOAD_RUN_MAX)
+    {
+        if (!dev->uav_upload_snapshot)
+            dev->uav_upload_snapshot = VirtualAlloc(NULL, XS_UAV_UPLOAD_RUN_MAX, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (dev->uav_upload_snapshot) snapshot = dev->uav_upload_snapshot;
+    }
+
+    /* Finish the potentially faulting guest read before changing the comparison
+     * baseline. Both destinations receive that same snapshot. */
+    memcpy(snapshot, (const BYTE *)res->cpu_ptr + run_start, (SIZE_T)rlen);
+    if (snapshot != chunk->ptr + aligned)
+        memcpy(chunk->ptr + aligned, snapshot, (SIZE_T)rlen);
+    memcpy(res->uav_buf_shadow + run_start, snapshot, (SIZE_T)rlen);
+    if (dev->dbg_present_count >= 798 && dev->dbg_present_count <= 812 && res->desc.Width > 100000000ull
+            && getenv("XS_DUMP_FRAME"))
         WARN("UAV_EMIT f=%I64u res=%p [%#I64x..%#I64x) len=%I64u aligned=%#I64x\n",
                 dev->dbg_present_count, res, run_start, run_end, rlen, aligned);
     ID3D12GraphicsCommandList_CopyBufferRegion(host_cl,
@@ -2519,7 +2537,7 @@ static void xs_uav_compare_slice(struct xs_device *dev, ID3D12GraphicsCommandLis
             {
                 if (run_start == ~0ull) run_start = cur;
                 run_end = cur + clen;
-                if (run_end - run_start >= 4ull * 1024 * 1024)
+                if (run_end - run_start >= XS_UAV_UPLOAD_RUN_MAX)
                 {
                     xs_uav_emit_run(dev, host_cl, res, run_start, run_end, buf_dirty, gpu_work);
                     run_start = ~0ull;

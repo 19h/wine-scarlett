@@ -16,6 +16,8 @@ FILL_MEMORY = (1 << 16) | 2
 EXECUTE_BLOCKS = (1 << 16) | 34
 REFERENCE = struct.Struct('<IQIqI')
 FILL_TAG = struct.pack('<I', FILL_MEMORY)
+THREAD_ID = struct.Struct('<Q')
+UPLOAD_PREFIX_SIZE = BLOCK_HEADER.size + len(FILL_TAG)
 CHUNK_SIZE = 1024 * 1024
 MIN_UPLOAD_SIZE = 16 * 1024
 MAX_UPLOAD_SIZE = 512 * CHUNK_SIZE
@@ -98,6 +100,9 @@ def pack(source, trace, assets, asset_name, max_bytes):
             complete = False
             break
 
+        # Vulkan replay ignores the upload thread. Keep it in the reference for expansion.
+        thread_id, = THREAD_ID.unpack_from(payload)
+        THREAD_ID.pack_into(payload, 0, 0)
         digest = hashlib.sha256(block).digest()
         offset = offsets.get(digest)
         reference_size = BLOCK_HEADER.size + REFERENCE.size + len(asset_name)
@@ -110,7 +115,6 @@ def pack(source, trace, assets, asset_name, max_bytes):
             assets.write(block)
             offsets[digest] = offset
 
-        thread_id, = struct.unpack_from('<Q', payload)
         trace.write(BLOCK_HEADER.pack(REFERENCE.size + len(asset_name), METADATA))
         trace.write(REFERENCE.pack(EXECUTE_BLOCKS, thread_id, 1, offset, len(asset_name)))
         trace.write(asset_name)
@@ -134,18 +138,19 @@ def expand(source, assets, target, asset_name):
         if kind == METADATA and size == REFERENCE.size + len(asset_name):
             data = source.read(size)
             if len(data) == size:
-                tag, _, count, offset, length = REFERENCE.unpack_from(data)
+                tag, thread_id, count, offset, length = REFERENCE.unpack_from(data)
                 if (tag, count, length, data[REFERENCE.size:]) == (EXECUTE_BLOCKS, 1, len(asset_name), asset_name):
                     assets.seek(offset)
-                    upload = assets.read(BLOCK_HEADER.size + 4)
-                    if len(upload) != BLOCK_HEADER.size + 4:
+                    upload = assets.read(UPLOAD_PREFIX_SIZE + THREAD_ID.size)
+                    if len(upload) != UPLOAD_PREFIX_SIZE + THREAD_ID.size:
                         raise ValueError('Incomplete upload in asset file')
                     upload_size, upload_kind = BLOCK_HEADER.unpack_from(upload)
                     upload_tag, = struct.unpack_from('<I', upload, BLOCK_HEADER.size)
                     if upload_kind & ~COMPRESSED != METADATA or upload_tag != FILL_MEMORY or upload_size < 36:
                         raise ValueError('Invalid upload in asset file')
-                    target.write(upload)
-                    if not copy_bytes(assets, target, upload_size - 4):
+                    target.write(upload[:UPLOAD_PREFIX_SIZE])
+                    target.write(THREAD_ID.pack(thread_id))
+                    if not copy_bytes(assets, target, upload_size - len(FILL_TAG) - THREAD_ID.size):
                         raise ValueError('Incomplete upload in asset file')
                     continue
             target.write(raw + data)

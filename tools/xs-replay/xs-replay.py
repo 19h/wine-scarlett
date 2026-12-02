@@ -48,6 +48,29 @@ def image_pixels(path, timeout):
     return subprocess.check_output(["magick", path, "-alpha", "off", "-depth", "8", "ppm:-"], timeout=timeout)
 
 
+def compare_thumbnail(image, thumbnail, timeout):
+    def dimensions(path):
+        size = subprocess.check_output(["magick", "identify", "-ping", "-format", "%w %h", path],
+                                       timeout=timeout)
+        width, height = (int(value) for value in size.split())
+        if width <= 0 or height <= 0:
+            raise ValueError(f"Invalid image dimensions: {path}")
+        return width, height
+
+    width, height = dimensions(image)
+    thumb_width, thumb_height = dimensions(thumbnail)
+    if (thumb_width > width or thumb_height > height
+            or abs(width * thumb_height - height * thumb_width) > max(width, height)):
+        raise ValueError(f"Live thumbnail dimensions are incompatible with {image}: {thumbnail}")
+    difference = subprocess.check_output([
+        "magick", image, "-alpha", "off", "-colorspace", "sRGB",
+        "-filter", "Box", "-resize", f"{thumb_width}x{thumb_height}!",
+        "(", thumbnail, "-alpha", "off", "-colorspace", "sRGB", ")",
+        "-compose", "difference", "-composite", "-format", "%[fx:mean*255]", "info:"
+    ], timeout=timeout)
+    return float(difference)
+
+
 def translate(build, compiler, prefix, corpus, keys, out, timeout):
     if not (prefix / "system.reg").is_file():
         raise ValueError("An initialized offline Wine prefix is required")
@@ -114,6 +137,12 @@ def replay_renderdoc(scene, config, args):
     live = [from_scene(scene, filename) for filename in config.get("live", [])]
     if "live" in config and len(live) != len(captures):
         raise ValueError("The live screenshot count differs from the capture's present count")
+    thumbnails = [from_scene(scene, filename) for filename in config.get("live_thumbnails", [])]
+    if "live_thumbnails" in config and len(thumbnails) != len(captures):
+        raise ValueError("The live thumbnail count differs from the capture's present count")
+    thumbnail_limit = config.get("thumbnail_mean_rgb_limit", 5)
+    if thumbnails and (type(thumbnail_limit) not in (int, float) or not 0 <= thumbnail_limit <= 255):
+        raise ValueError("The thumbnail mean RGB limit must be between 0 and 255")
     output = args.output.resolve()
     output.mkdir(parents=True)
     env = offline_environment()
@@ -150,6 +179,10 @@ def replay_renderdoc(scene, config, args):
         row = {"frame": frame, "file": image.name, "sha256": sha256(image), "repeats": []}
         if live:
             row["matches_live"] = image_pixels(image, args.timeout) == image_pixels(live[index], args.timeout)
+        if thumbnails:
+            difference = compare_thumbnail(image, thumbnails[index], args.timeout)
+            row["live_thumbnail"] = {"mean_rgb_difference": difference, "limit": thumbnail_limit,
+                                     "matches": difference <= thumbnail_limit}
         for repeat in range(2, args.repeat + 1):
             repeated_frame, repeated, _ = present(capture, f"{stem}-run-{repeat}")
             digest = sha256(repeated)
@@ -166,6 +199,7 @@ def replay_renderdoc(scene, config, args):
     report = output / "presents.json"
     report.write_text(json.dumps(results, indent=2) + "\n")
     if any(not row.get("matches_live", True)
+           or not row.get("live_thumbnail", {}).get("matches", True)
            or any(not repeat["matches_baseline"] for repeat in row["repeats"]) for row in results):
         raise ValueError(f"Baseline differs from another replay or the corresponding live image. See {report}")
 

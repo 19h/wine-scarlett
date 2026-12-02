@@ -1700,70 +1700,14 @@ D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_uav(struct xs_device *dev, D3D12_GPU_VIR
     return xs_va_to_host_sized(dev, xbox_va, 65536);
 }
 
-/* Fast collision-free 64-bit checksum over placed CPU memory:
- * - For <= 512 KiB: hashes every 8-byte word (100% exact).
- * - For <= 8 MiB (font atlases, dynamic UI VBs/IBs, Bink2 planes): hashes 8 bytes every 64-byte cache line
- *   (hits every single row and every 64-byte glyph/vertex strip, < 0.05 ms for 4 MiB).
- * - For > 8 MiB: hashes 4096 scattered 8-byte words at an ODD coprime stride (never aliases power-of-2 pitches!). */
-static UINT64 quick_mem_checksum(const void *ptr, UINT64 size)
+/* Sampled checksums miss isolated writes in vertex and index data. Hash every
+ * byte, including the length; when copying, hash the snapshot actually stored. */
+static bool xs_linear_checksum(void *dst, const void *src, UINT64 size, UINT64 *checksum)
 {
-    const BYTE *b = (const BYTE *)ptr;
-    UINT64 h0 = 0x9e3779b97f4a7c15ull ^ size;
-    UINT64 h1 = 0xbf58476d1ce4e5b9ull;
-    UINT64 i = 0;
-
-    if (!ptr || !size) return 0;
-
-    if (size <= 512ull * 1024)
-    {
-        while (i + 16 <= size)
-        {
-            UINT64 w0, w1;
-            memcpy(&w0, b + i, 8);
-            memcpy(&w1, b + i + 8, 8);
-            h0 = (h0 ^ w0) * 0x9e3779b185ebca87ull;
-            h1 = (h1 ^ w1) * 0xc2b2ae3d27d4eb4full;
-            i += 16;
-        }
-        while (i < size) { h0 = (h0 ^ b[i++]) * 1099511628211ull; }
-    }
-    else if (size <= 8ull * 1024 * 1024)
-    {
-        /* Odd-offset cache-line sweep (61-byte prime stride -> visits all 64 alignments & every row) */
-        for (i = 0; i + 8 <= size; i += 61)
-        {
-            UINT64 w;
-            memcpy(&w, b + i, 8);
-            h0 = (h0 ^ w) * 0x9e3779b185ebca87ull;
-        }
-        {
-            UINT64 w;
-            memcpy(&w, b + size - 8, 8);
-            h1 = (h1 ^ w) * 0xc2b2ae3d27d4eb4full;
-        }
-    }
-    else
-    {
-        UINT64 step = ((size - 8) / 4096) | 1ull;
-        if (step < 61) step = 61;
-        for (i = 0; i + 8 <= size; i += step)
-        {
-            UINT64 w;
-            memcpy(&w, b + i, 8);
-            h0 = (h0 ^ w) * 0x9e3779b185ebca87ull;
-        }
-        {
-            UINT64 w;
-            memcpy(&w, b + size - 8, 8);
-            h1 = (h1 ^ w) * 0xc2b2ae3d27d4eb4full;
-        }
-    }
-
-    h0 ^= (h1 >> 17) ^ (h1 << 13);
-    h0 ^= h0 >> 33;
-    h0 *= 0xff51afd7ed558ccdull;
-    h0 ^= h0 >> 33;
-    return h0;
+    struct xs_h128 h;
+    if (!xs_hash128_guarded(dst, src, size, &h)) return false;
+    *checksum = h.lo ^ h.hi;
+    return true;
 }
 
 /* Fast sampled 64-bit checksum for tiled BC/GPU texture mips (at most 64 word reads per mip -> < 2 us/texture). */
@@ -1803,39 +1747,6 @@ static UINT64 quick_tiled_mip_checksum(const void *ptr, UINT64 size)
         }
     }
 
-    h0 ^= (h1 >> 17) ^ (h1 << 13);
-    h0 ^= h0 >> 33;
-    h0 *= 0xff51afd7ed558ccdull;
-    h0 ^= h0 >> 33;
-    return h0;
-}
-
-/* Fast sampled 64-bit checksum for placed buffers (exact <= 64 KiB, 512 odd-stride samples > 64 KiB). */
-static UINT64 quick_buf_checksum(const void *ptr, UINT64 size)
-{
-    const BYTE *b = (const BYTE *)ptr;
-    UINT64 h0 = 0x9e3779b97f4a7c15ull ^ size;
-    UINT64 h1 = 0xbf58476d1ce4e5b9ull;
-    UINT64 i = 0;
-
-    if (!ptr || !size) return 0;
-    if (size <= 64ull * 1024)
-        return quick_mem_checksum(ptr, size);
-
-    {
-        UINT64 step = ((size - 8) / 512) | 1ull;
-        for (i = 0; i + 8 <= size; i += step)
-        {
-            UINT64 w;
-            memcpy(&w, b + i, 8);
-            h0 = (h0 ^ w) * 0x9e3779b185ebca87ull;
-        }
-        {
-            UINT64 w;
-            memcpy(&w, b + size - 8, 8);
-            h1 = (h1 ^ w) * 0xc2b2ae3d27d4eb4full;
-        }
-    }
     h0 ^= (h1 >> 17) ^ (h1 << 13);
     h0 ^= h0 >> 33;
     h0 *= 0xff51afd7ed558ccdull;
@@ -2168,9 +2079,9 @@ static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG 
             if (res->xg_sub_len[sub])
             {
                 const BYTE *sp = (const BYTE *)res->cpu_ptr + res->xg_sub_off[sub];
-                UINT64 h = res->is_tiled
-                        ? quick_tiled_mip_checksum(sp, res->xg_sub_len[sub])
-                        : quick_mem_checksum(sp, res->xg_sub_len[sub]);
+                UINT64 h;
+                if (res->is_tiled) h = quick_tiled_mip_checksum(sp, res->xg_sub_len[sub]);
+                else if (!xs_linear_checksum(NULL, sp, res->xg_sub_len[sub], &h)) return;
                 combined_csum ^= h + 0x9e3779b97f4a7c15ull + (combined_csum << 6) + (combined_csum >> 2);
             }
         }
@@ -2183,9 +2094,9 @@ static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG 
             if (slen && is_memory_readable((const BYTE *)res->cpu_ptr + soff, slen))
             {
                 const BYTE *sp = (const BYTE *)res->cpu_ptr + soff;
-                UINT64 h = res->is_tiled
-                        ? quick_tiled_mip_checksum(sp, slen)
-                        : quick_mem_checksum(sp, slen);
+                UINT64 h;
+                if (res->is_tiled) h = quick_tiled_mip_checksum(sp, slen);
+                else if (!xs_linear_checksum(NULL, sp, slen, &h)) return;
                 if (sub < 64) readable_mask |= (1ull << sub);
                 readable_count++;
                 combined_csum ^= h + 0x9e3779b97f4a7c15ull + (combined_csum << 6) + (combined_csum >> 2);
@@ -2290,11 +2201,14 @@ UINT32 xs_device_collect_dirty_placed_resources(struct xs_device *dev, struct xs
             avail = readable_bytes_at(res->cpu_ptr, check_bytes);
             if (!avail)
                 continue;
-            csum = quick_buf_checksum(res->cpu_ptr, avail) ^ (avail * 0x517cc1b727220a95ull);
-            if (!res->cpu_dirty && csum == res->last_upload_checksum)
+            if (!res->cpu_dirty && xs_linear_checksum(NULL, res->cpu_ptr, avail, &csum)
+                    && csum == res->last_upload_checksum)
                 continue;
-            memcpy(res->mapped_upload_ptr, res->cpu_ptr, (SIZE_T)avail);
-            res->last_upload_checksum = csum;
+            if (!xs_linear_checksum(res->mapped_upload_ptr, res->cpu_ptr, avail, &res->last_upload_checksum))
+            {
+                res->cpu_dirty = true;
+                continue;
+            }
             res->cpu_dirty = false;
             res->last_change_ms = now_ms;
             continue;
@@ -4791,15 +4705,9 @@ HRESULT xs_resource_create_placed_x(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADD
             r->current_state = D3D12_RESOURCE_STATE_GENERIC_READ;
             if (SUCCEEDED(ID3D12Resource_Map(r->host_res, 0, NULL, &r->mapped_upload_ptr)) && r->cpu_ptr)
             {
-                if (is_memory_readable(r->cpu_ptr, clean.Width))
-                {
-                    memcpy(r->mapped_upload_ptr, r->cpu_ptr, (SIZE_T)clean.Width);
-                    r->last_upload_checksum = quick_mem_checksum(r->cpu_ptr, clean.Width);
-                }
-                else
-                {
+                if (!is_memory_readable(r->cpu_ptr, clean.Width) ||
+                        !xs_linear_checksum(r->mapped_upload_ptr, r->cpu_ptr, clean.Width, &r->last_upload_checksum))
                     r->cpu_dirty = true;
-                }
             }
             /* alias of host_res, not a second reference: xs_resource_free_body() releases it once through the
              * upload_res path and skips host_res when both are the same object */

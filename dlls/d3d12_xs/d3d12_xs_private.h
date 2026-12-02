@@ -792,6 +792,7 @@ struct xs_resource
     UINT8                     uav_watch_retry;     /* submissions since the last attempt to (re)arm the write watch */
     UINT64                    dbg_watch_compared, dbg_watch_uploaded;
     UINT32                    dbg_watch_copies;
+    UINT64                    dbg_meter_copy; /* texture-copy byte offset and count, for XS_EXPOSURE_TRACE */
     void                     *xg_comp;
     UINT32                    xg_mips;
     UINT32                    xg_slices;

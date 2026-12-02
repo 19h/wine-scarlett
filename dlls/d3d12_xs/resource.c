@@ -2459,6 +2459,19 @@ static int __cdecl cmp_watched_item(const void *a, const void *b)
     return (ia->item_idx < ib->item_idx) ? -1 : (ia->item_idx > ib->item_idx ? 1 : 0);
 }
 
+static UINT32 xs_watch_interval_end(const struct xs_watched_item *items, UINT32 count,
+        UINT32 first, UINT64 *end)
+{
+    UINT32 i = first + 1;
+    *end = items[first].pend;
+    while (i < count && items[i].alloc_base == items[first].alloc_base && items[i].pstart <= *end)
+    {
+        *end = max(*end, items[i].pend);
+        ++i;
+    }
+    return i;
+}
+
 /* Sample CPU shadows before resetting write watch. Querying the PTE after the
  * comparison also catches writes during the comparison. Never reset it here. */
 static void xs_audit_watched_pages(const struct xs_watched_item *items, UINT32 count,
@@ -2891,36 +2904,87 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
     if (nwatched)
     {
         static int audit = -1;
+        static int profile = -1;
         UINT32 wi = 0;
-        void *dirty_pages[2048];
+        struct gameos_watch_batch batch;
+        UINT32 batch_index = 0;
+        static int batching = -1;
+        bool use_batch;
+        UINT32 calls = 0, pages = 0, failed = 0;
+        LONG64 query_ticks = 0, sorted;
+        void *local_pages[2048];
         if (audit == -1) audit = getenv("XS_AUDIT_WATCH") != NULL;
+        if (profile == -1) profile = getenv("XS_WATCH_TIMING") != NULL;
+        if (batching == -1) batching = getenv("XS_BATCH_WATCH") != NULL;
+        use_batch = batching && query_ranges && sizeof(void *) == sizeof(UINT64);
+        batch.completed = 0;
         if (audit && nbufs) xs_audit_watched_pages(watched, nwatched, bufs);
         if (nwatched > 1)
             qsort(watched, nwatched, sizeof(watched[0]), cmp_watched_item);
-
+        sorted = profile ? xs_ft_now() : 0;
         while (wi < nwatched)
         {
             UINT32 w_lo = wi;
-            UINT64 ab = watched[wi].alloc_base;
             UINT64 iv_start = watched[wi].pstart;
             UINT64 iv_end = watched[wi].pend;
             UINT64 q_start;
             bool ok = true;
+            const struct gameos_watch_interval *cached = NULL;
 
-            wi++;
-            while (wi < nwatched && watched[wi].alloc_base == ab && watched[wi].pstart <= iv_end)
+            if (use_batch && batch_index == batch.completed)
             {
-                if (watched[wi].pend > iv_end) iv_end = watched[wi].pend;
-                wi++;
+                UINT32 next = wi;
+                LONG64 start = profile ? xs_ft_now() : 0;
+                batch_index = batch.requested = 0;
+                while (next < nwatched && batch.requested < ARRAY_SIZE(batch.intervals))
+                {
+                    struct gameos_watch_interval *iv = &batch.intervals[batch.requested++];
+                    iv->start = watched[next].pstart;
+                    next = xs_watch_interval_end(watched, nwatched, next, &iv->end);
+                }
+                if (query_ranges(GAMEOS_COLLECT_WRITE_WATCH, &batch, sizeof(batch), NULL, 0) || !batch.completed)
+                    use_batch = false;
+                if (profile)
+                {
+                    query_ticks += xs_ft_now() - start;
+                    ++calls;
+                }
             }
-
+            if (use_batch) cached = &batch.intervals[batch_index++];
+            wi = xs_watch_interval_end(watched, nwatched, wi, &iv_end);
             q_start = iv_start;
             while (q_start < iv_end)
             {
-                ULONG_PTR cnt = ARRAY_SIZE(dirty_pages);
-                DWORD gran = 0;
-                if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, (void *)(ULONG_PTR)q_start,
-                        (SIZE_T)(iv_end - q_start), dirty_pages, &cnt, &gran) != 0)
+                ULONG_PTR capacity = ARRAY_SIZE(local_pages), cnt;
+                DWORD gran = 4096;
+                void **dirty_pages = local_pages;
+                UINT status;
+                if (cached)
+                {
+                    dirty_pages = (void **)&batch.pages[cached->first];
+                    capacity = ARRAY_SIZE(batch.pages) - cached->first;
+                    cnt = cached->count;
+                    status = cnt == ~0u;
+                    cached = NULL;
+                }
+                else
+                {
+                    LONG64 start = profile ? xs_ft_now() : 0;
+                    cnt = capacity;
+                    status = GetWriteWatch(WRITE_WATCH_FLAG_RESET, (void *)(ULONG_PTR)q_start,
+                            (SIZE_T)(iv_end - q_start), dirty_pages, &cnt, &gran);
+                    if (profile)
+                    {
+                        query_ticks += xs_ft_now() - start;
+                        ++calls;
+                    }
+                }
+                if (profile)
+                {
+                    if (status) ++failed;
+                    else pages += cnt;
+                }
+                if (status)
                 {
                     ok = false;
                     break;
@@ -2963,7 +3027,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
                         }
                     }
 
-                    if (cnt < ARRAY_SIZE(dirty_pages)) break;
+                    if (cnt < capacity) break;
                     q_start = (UINT64)(ULONG_PTR)dirty_pages[cnt - 1] + (UINT64)gran;
                 }
             }
@@ -2993,6 +3057,16 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
                     }
                 }
             }
+        }
+        if (profile && dev->in_3d_world >= 2 && !(dev->dbg_present_count % 50))
+        {
+            LARGE_INTEGER freq;
+            LONG64 end = xs_ft_now();
+            QueryPerformanceFrequency(&freq);
+            WARN("WATCH_TIMING f=%I64u slices=%u queries=%u failed=%u dirty_pages=%u sort_ms=%.3f query_ms=%.3f dispatch_ms=%.3f\n",
+                    dev->dbg_present_count, nwatched, calls, failed, pages,
+                    (sorted - ft_sec) * 1000.0 / freq.QuadPart, query_ticks * 1000.0 / freq.QuadPart,
+                    (end - sorted - query_ticks) * 1000.0 / freq.QuadPart);
         }
     }
 

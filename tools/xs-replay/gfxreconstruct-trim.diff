@@ -1,0 +1,70 @@
+diff --git a/framework/encode/vulkan_capture_manager.cpp b/framework/encode/vulkan_capture_manager.cpp
+index ae94ddc..d1c6b51 100644
+--- a/framework/encode/vulkan_capture_manager.cpp
++++ b/framework/encode/vulkan_capture_manager.cpp
+@@ -3327,0 +3328,5 @@ void VulkanCaptureManager::QueueSubmitWriteFillMemoryCmd()
++        if (!IsCaptureModeWrite())
++        {
++            return;
++        }
++
+@@ -3328,0 +3334 @@ void VulkanCaptureManager::QueueSubmitWriteFillMemoryCmd()
++        std::vector<uint8_t> snapshot;
+@@ -3341 +3347,6 @@ void VulkanCaptureManager::QueueSubmitWriteFillMemoryCmd()
+-            WriteFillMemoryCmd(wrapper->handle_id, 0, size, wrapper->mapped_data);
++            // GPU-visible mappings can be uncached. Read each byte once before the compressor scans it.
++            GFXRECON_CHECK_CONVERSION_DATA_LOSS(size_t, size);
++            const auto mapped_size = static_cast<size_t>(size);
++            snapshot.resize(mapped_size);
++            util::platform::MemoryCopy(snapshot.data(), mapped_size, wrapper->mapped_data, mapped_size);
++            WriteFillMemoryCmd(wrapper->handle_id, 0, size, snapshot.data());
+diff --git a/framework/generated/generated_vulkan_api_call_encoders.cpp b/framework/generated/generated_vulkan_api_call_encoders.cpp
+index 5587b60..5b63b8b 100644
+--- a/framework/generated/generated_vulkan_api_call_encoders.cpp
++++ b/framework/generated/generated_vulkan_api_call_encoders.cpp
+@@ -55,0 +56,20 @@ GFXRECON_BEGIN_NAMESPACE(encode)
++template <typename Wait>
++static VkResult WaitOutsideApiCallLock(CommonCaptureManager::ApiSharedLockT& shared,
++                                      CommonCaptureManager::ApiExclusiveLockT& exclusive,
++                                      Wait wait)
++{
++    const bool held_shared = shared.owns_lock();
++    const bool held_exclusive = exclusive.owns_lock();
++    // Completing a wait may require another thread to submit after a trim boundary.
++    if (held_shared)
++        shared.unlock();
++    if (held_exclusive)
++        exclusive.unlock();
++    const VkResult result = wait();
++    if (held_exclusive)
++        exclusive.lock();
++    if (held_shared)
++        shared.lock();
++    return result;
++}
++
+@@ -1401 +1421,3 @@ VKAPI_ATTR VkResult VKAPI_CALL vkWaitForFences(
+-    VkResult result = vulkan_wrappers::GetDeviceTable(device)->WaitForFences(device, fenceCount, pFences, waitAll, timeout);
++    VkResult result = WaitOutsideApiCallLock(shared_api_call_lock, exclusive_api_call_lock, [&] {
++        return vulkan_wrappers::GetDeviceTable(device)->WaitForFences(device, fenceCount, pFences, waitAll, timeout);
++    });
+@@ -6587 +6609,3 @@ VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphores(
+-    VkResult result = vulkan_wrappers::GetDeviceTable(device)->WaitSemaphores(device, pWaitInfo_unwrapped, timeout);
++    VkResult result = WaitOutsideApiCallLock(shared_api_call_lock, exclusive_api_call_lock, [&] {
++        return vulkan_wrappers::GetDeviceTable(device)->WaitSemaphores(device, pWaitInfo_unwrapped, timeout);
++    });
+@@ -13652 +13676,3 @@ VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphoresKHR(
+-    VkResult result = vulkan_wrappers::GetDeviceTable(device)->WaitSemaphoresKHR(device, pWaitInfo_unwrapped, timeout);
++    VkResult result = WaitOutsideApiCallLock(shared_api_call_lock, exclusive_api_call_lock, [&] {
++        return vulkan_wrappers::GetDeviceTable(device)->WaitSemaphoresKHR(device, pWaitInfo_unwrapped, timeout);
++    });
+@@ -13887 +13913,3 @@ VKAPI_ATTR VkResult VKAPI_CALL vkWaitForPresentKHR(
+-    VkResult result = vulkan_wrappers::GetDeviceTable(device)->WaitForPresentKHR(device, swapchain, presentId, timeout);
++    VkResult result = WaitOutsideApiCallLock(shared_api_call_lock, exclusive_api_call_lock, [&] {
++        return vulkan_wrappers::GetDeviceTable(device)->WaitForPresentKHR(device, swapchain, presentId, timeout);
++    });
+@@ -16258 +16286,3 @@ VKAPI_ATTR VkResult VKAPI_CALL vkWaitForPresent2KHR(
+-    VkResult result = vulkan_wrappers::GetDeviceTable(device)->WaitForPresent2KHR(device, swapchain, pPresentWait2Info_unwrapped);
++    VkResult result = WaitOutsideApiCallLock(shared_api_call_lock, exclusive_api_call_lock, [&] {
++        return vulkan_wrappers::GetDeviceTable(device)->WaitForPresent2KHR(device, swapchain, pPresentWait2Info_unwrapped);
++    });

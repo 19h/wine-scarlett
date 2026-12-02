@@ -25,7 +25,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x5853431eu /* Hardware typed buffer twins + BB-cached slot_meta + static_stride fast path */
+#define SHADER_CACHE_VERSION 0x5853431fu /* Wave32 vopc fix + RDNA2 T# GetDimensions synth + inline S# matching */
 #define MEM_CACHE_BUCKETS    1024u
 
 struct mem_cache_entry

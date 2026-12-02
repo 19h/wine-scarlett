@@ -879,6 +879,16 @@ struct xs_root_param
     struct xs_root_table_range ranges[XS_MAX_TABLE_RANGES];
 };
 
+struct xs_static_sampler_info
+{
+    UINT32 filter;
+    UINT32 addr_u;
+    UINT32 addr_v;
+    UINT32 addr_w;
+    UINT32 cmp_func;
+    UINT32 border_color;
+};
+
 struct xs_root_sig
 {
     struct xs_unknown_hdr       hdr;
@@ -890,6 +900,7 @@ struct xs_root_sig
     struct xs_root_param       *params;
     UINT32                      total_user_data_dwords;
     UINT32                      num_static_samplers;
+    struct xs_static_sampler_info static_samplers[64];
     UINT32                      vk_set_count;
     UINT32                      root_desc_set;
     UINT32                      static_samp_set;
@@ -933,6 +944,7 @@ struct xs_pso
     volatile LONG                    urgent_queued;
     volatile LONG                    rect_urgent_queued;
     volatile LONG                    wait_gave_up;        /* a draw already waited for this pipeline and timed out */
+    volatile LONG                    is_giant;            /* >= 4 MiB SPIR-V deferred to ring 5; do not stall frames */
     volatile LONG                    rect_compile_done;
     struct xs_root_sig              *rs;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC gfx_desc;

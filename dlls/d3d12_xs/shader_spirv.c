@@ -10253,6 +10253,8 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                         const_u32(c, getenv("XS_PROBE_ALLWAVES") ? 31u : 0xffffffffu));
                 else lid0 = rd_v_u32(c, 0);
                 cond = getenv("XS_PROBE_ALLLANES") ? load_exec_bool(c) : emit_binop(c, SpvOpIEqual, c->t_bool, lid0, const_u32(c, 0));
+                if (!getenv("XS_PROBE_ALLLANES") && getenv("XS_PROBE_ACTIVE"))
+                    cond = emit_binop(c, SpvOpLogicalAnd, c->t_bool, cond, load_exec_bool(c));
             }
             spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
             spv_put(&c->sec_body, lbl_m); spv_put(&c->sec_body, SpvSelectionControlMaskNone);

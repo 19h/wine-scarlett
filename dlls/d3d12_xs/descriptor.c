@@ -1555,6 +1555,33 @@ static void xs_desc_diag_attach(struct xs_device *dev, struct xs_desc_heap *h)
     ID3D12Device2_CreateUnorderedAccessView(dev->host_dev, dev->diag_buf, NULL, &uav, dst);
 }
 
+/* Inspect the guest buffer named by a probed descriptor index at present time. */
+static void xs_diag_view(struct xs_desc_heap *h, UINT32 index, UINT32 offset)
+{
+    struct xs_desc_entry entry;
+    UINT32 descriptor[4], data[8] = {0}, mirror[8] = {0};
+    UINT64 ring;
+    SIZE_T length = 0;
+    if (index >= h->desc.NumDescriptors || !h->entries || !h->shadow_cpu) return;
+    EnterCriticalSection(&h->dev->desc_lock);
+    entry = h->entries[index];
+    memcpy(descriptor, h->shadow_cpu + (SIZE_T)index * h->xbox_inc, sizeof(descriptor));
+    LeaveCriticalSection(&h->dev->desc_lock);
+    if (entry.gpu_va && offset <= entry.size_bytes && sizeof(data) <= entry.size_bytes - offset)
+        ReadProcessMemory(GetCurrentProcess(), (void *)(UINT_PTR)(entry.gpu_va + offset), data, sizeof(data), &length);
+    ring = entry.staged_host_va - h->dev->transient_gpu_va;
+    if (ring < h->dev->transient_size && offset <= h->dev->transient_size - ring
+            && sizeof(mirror) <= h->dev->transient_size - ring - offset)
+        memcpy(mirror, h->dev->transient_ptr + ring + offset, sizeof(mirror));
+    ERR("DIAG_VIEW f=%I64u index=%u gen=%u va=%#I64x size=%u res=%p staged=%#I64x/%u"
+            " desc=[%x %x %x %x] at=%u bytes=%Iu data=[%x %x %x %x %x %x %x %x] mirror=[%x %x %x %x %x %x %x %x]\n",
+            h->dev->dbg_present_count, index, entry.gen, entry.gpu_va, entry.size_bytes,
+            entry.res, entry.staged_host_va, entry.staged_host_sz, descriptor[0], descriptor[1],
+            descriptor[2], descriptor[3], offset, length, data[0], data[1], data[2], data[3],
+            data[4], data[5], data[6], data[7], mirror[0], mirror[1], mirror[2], mirror[3],
+            mirror[4], mirror[5], mirror[6], mirror[7]);
+}
+
 /* Print new diagnostic records: GPU-computed host index vs. the CPU mapping for the same Xbox index */
 void xs_diag_dump(struct xs_device *dev)
 {
@@ -1569,10 +1596,32 @@ void xs_diag_dump(struct xs_device *dev)
         if (dev->desc_heaps[i]->ring_pt) { h = dev->desc_heaps[i]; break; }
     n = *(volatile UINT32 *)dev->diag_ptr;
     if (n == dev->diag_read || !h) return;
+    if (getenv("XS_DIAG_VIEW") && !(dev->dbg_present_count % 100))
+    {
+        UINT64 bytes = 0, large_bytes = 0;
+        UINT32 count = 0, large_count = 0;
+        EnterCriticalSection(&dev->desc_lock);
+        for (i = 0; i < min(XS_DESC_RING_BASE, h->desc.NumDescriptors); ++i)
+        {
+            const struct xs_desc_entry *e = &h->entries[i];
+            if (e->kind != XS_DESC_SRV || !e->staged_host_va || !e->is_buf_srv) continue;
+            ++count;
+            bytes += e->size_bytes;
+            if (e->size_bytes >= 4096) { ++large_count; large_bytes += e->size_bytes; }
+        }
+        LeaveCriticalSection(&dev->desc_lock);
+        ERR("DIAG_STATIC_SRV f=%I64u staged=%u/%I64u large=%u/%I64u\n",
+                dev->dbg_present_count, count, bytes, large_count, large_bytes);
+    }
     if (getenv("XS_DIAG_TAIL"))
     {
         /* raw newest records (no dedupe): shows how far the most recent (possibly hung) draw got */
         UINT32 tl = (UINT32)atoi(getenv("XS_DIAG_TAIL")), j0, j;
+        const char *view = getenv("XS_DIAG_VIEW");
+        const char *view_pc = getenv("XS_DIAG_VIEW_PC");
+        UINT32 pc = view_pc ? strtoul(view_pc, NULL, 0) : ~0u;
+        UINT32 view_reg, offset, keys[128], used = 0;
+        bool inspect = view && sscanf(view, "%u+%u", &view_reg, &offset) == 2;
         if (tl < 20) tl = 60;
         j0 = n > tl ? n - tl : 0;
         for (j = j0; j < n; j += 20)
@@ -1581,6 +1630,17 @@ void xs_diag_dump(struct xs_device *dev)
             for (i = j; i < n && i < j + 20; ++i)
             {
                 const volatile UINT32 *r = dev->diag_ptr + 1 + (i % cap) * 3;
+                if (inspect && r[0] == (0xd1a90000u | view_reg) && (!view_pc || r[2] == pc)
+                        && used < ARRAY_SIZE(keys))
+                {
+                    UINT32 k, x = r[1];
+                    for (k = 0; k < used && keys[k] != x; ++k) {}
+                    if (k == used)
+                    {
+                        keys[used++] = x;
+                        xs_diag_view(h, x, offset);
+                    }
+                }
                 o += snprintf(line + o, sizeof(line) - o, " %x:%u=%x", r[0] & 0xffffu, r[2], r[1]);
                 if (o >= (int)sizeof(line) - 1) break;
             }

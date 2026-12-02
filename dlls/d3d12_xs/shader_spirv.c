@@ -10163,19 +10163,31 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
          * at that offset, invocation 0 (MS/CS: local id 0) records (0xD1A9xxxx | sgpr, value, pc) into the diag ring.
          * VGPRs are given as 256+n. 2000+s and 2200+s select the host heap index and
          * slot metadata of the descriptor in SGPR s. XS_PROBE_PIXEL=x,y selects a PS pixel. */
-        static __thread UINT32 p_tag, p_offs[32], n_offs, p_regs[16], n_regs, pixel_x, pixel_y;
+        static __thread UINT32 p_tag, parsed_tag, p_offs[32], n_offs, p_regs[16], n_regs, pixel_x, pixel_y;
+        static __thread UINT32 filter_vgpr, filter_mask;
         static __thread bool pixel_selected, p_init;
         UINT32 oi, p_off;
-        if (!p_init)
+        if (!p_init || parsed_tag != xs_cur_shader_tag)
         {
             const char *e = getenv("XS_PROBE");
             const char *pixel = getenv("XS_PROBE_PIXEL");
             char *end;
+            parsed_tag = xs_cur_shader_tag;
+            p_tag = n_offs = n_regs = 0;
+            filter_mask = 0;
             if (pixel) pixel_selected = sscanf(pixel, "%u,%u", &pixel_x, &pixel_y) == 2;
-            if (e && strchr(e, ':'))
+            /* Semicolon-separated stage specifications share one diagnostic ring. */
+            while (e && *e)
             {
-                const char *q = strchr(e, ':') + 1;
-                p_tag = (UINT32)strtoul(e, NULL, 16);
+                const char *q;
+                UINT32 tag = strtoul(e, &end, 16);
+                if (end == e || *end != ':' || tag != xs_cur_shader_tag)
+                {
+                    if ((e = strchr(e, ';'))) ++e;
+                    continue;
+                }
+                p_tag = tag;
+                q = end + 1;
                 for (;;)
                 {
                     p_offs[n_offs] = (UINT32)strtoul(q, &end, 0);
@@ -10193,6 +10205,14 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                     if (end == q) { n_regs--; break; }
                     q = end;
                 }
+                /* %VGPR/mask selects active lanes whose guest VGPR has the masked bits clear. */
+                if (*q == '%')
+                {
+                    filter_vgpr = strtoul(q + 1, &end, 0);
+                    if (end != q + 1 && *end == '/' && filter_vgpr < MAX_VGPRS)
+                        filter_mask = strtoul(end + 1, NULL, 0);
+                }
+                break;
             }
             p_init = 1;
         }
@@ -10231,7 +10251,13 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 else
                     vals[k] = p_regs[k] >= 256u ? rd_v_u32(c, p_regs[k] - 256u) : rd_s_u32(c, p_regs[k]);
             }
-            if (pixel_selected && c->prog->stage == XS_STAGE_PS)
+            if (filter_mask)
+            {
+                UINT32 bits = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, rd_v_u32(c, filter_vgpr), const_u32(c, filter_mask));
+                cond = emit_binop(c, SpvOpLogicalAnd, c->t_bool, load_exec_bool(c),
+                        emit_binop(c, SpvOpIEqual, c->t_bool, bits, const_u32(c, 0)));
+            }
+            else if (pixel_selected && c->prog->stage == XS_STAGE_PS)
             {
                 UINT32 fc, x, y;
                 if (!c->var_frag_coord)

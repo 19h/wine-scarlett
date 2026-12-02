@@ -445,6 +445,10 @@ VKD3D_API void vkd3d_release_vk_queue(ID3D12CommandQueue *queue);
 
 VKD3D_API HRESULT vkd3d_create_image_resource(ID3D12Device *device,
         const struct vkd3d_image_resource_create_info *create_info, ID3D12Resource **resource);
+/* The caller owns the host allocation and keeps its mapping stable until GPU work
+ * completes and the resource is released. Size covers the full allocation. */
+VKD3D_API HRESULT vkd3d_create_host_buffer(ID3D12Device *device, void *address, uint64_t size,
+        ID3D12Resource **resource);
 VKD3D_API ULONG vkd3d_resource_decref(ID3D12Resource *resource);
 VKD3D_API ULONG vkd3d_resource_incref(ID3D12Resource *resource);
 

@@ -25,7 +25,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x58534332u /* Cube directions, cube gradients and pixel shader LOD queries */
+#define SHADER_CACHE_VERSION 0x58534333u /* Counted loops with temporary scalar registers */
 #define MEM_CACHE_BUCKETS    1024u
 
 struct mem_cache_entry

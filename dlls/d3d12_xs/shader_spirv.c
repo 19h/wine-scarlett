@@ -11919,7 +11919,15 @@ struct loop_counter
 };
 
 enum { LOOP_VAL_NONE = 0, LOOP_VAL_CONST, LOOP_VAL_VARYING };
-struct loop_bb_val { UINT32 val; UINT32 kind; };
+struct loop_bb_val
+{
+    UINT32 val;
+    union
+    {
+        UINT32 kind;  /* forward analysis: constant, varying or unreached */
+        UINT32 reg;   /* backward analysis: register required at block entry, or MAX_SGPRS */
+    };
+};
 
 static bool loop_cmp(UINT32 cmp, UINT32 a, UINT32 b)
 {
@@ -12066,6 +12074,61 @@ static bool cfg_loop_counter_steps(const struct spv_cfg_ctx *cfg, UINT32 L, UINT
     return have_pre && have_step;
 }
 
+/* Unrolled loops can carry the counter through several temporaries. Work backwards
+ * from the latch, substituting reg = src + imm. At a branch both paths to the
+ * latch must need the same register plus the same offset. A path that exits
+ * early cannot increase the trip count. Only handle forward edges inside the body. */
+static bool cfg_loop_counter_chain(const struct spv_cfg_ctx *cfg, UINT32 L, UINT32 R,
+        const struct loop_counter *lc, struct loop_bb_val *st, UINT32 *pre, UINT32 *step)
+{
+    UINT32 b, i, k, succ[2], nsucc, t, reg, sum, src, imm;
+
+    for (b = R + 1; b-- > L;)
+    {
+        t = cfg_block_succs(cfg, b, succ, &nsucc);
+        reg = MAX_SGPRS;
+        sum = 0;
+        if (b == R)
+        {
+            reg = lc->reg;
+            /* The same counter value must reach both the compare and the back edge. */
+            for (i = lc->cmp_idx + 1; i < t; ++i)
+                if (classify_sgpr_write(&cfg->insts[i], reg, &src, &imm) != SGPR_WR_NONE) return false;
+            t = lc->cmp_idx;
+        }
+        else
+        {
+            for (k = 0; k < nsucc; ++k)
+            {
+                UINT32 s = succ[k];
+                if (s < L || s > R) continue;
+                if (s <= b) return false;
+                if (st[s].reg == MAX_SGPRS) continue;
+                if (reg != MAX_SGPRS && (reg != st[s].reg || sum != st[s].val)) return false;
+                reg = st[s].reg;
+                sum = st[s].val;
+            }
+        }
+        if (reg != MAX_SGPRS)
+        {
+            for (i = t; i-- > cfg->bb_first_inst[b];)
+            {
+                switch (classify_sgpr_write(&cfg->insts[i], reg, &src, &imm))
+                {
+                case SGPR_WR_NONE: break;
+                case SGPR_WR_ADD:  reg = src; sum += imm; break;
+                default:           return false;
+                }
+            }
+        }
+        st[b].reg = reg;
+        st[b].val = sum;
+    }
+    if (st[L].reg != lc->reg) return false;
+    *pre = *step = st[L].val;
+    return true;
+}
+
 /* The value the counter holds whenever span [L, R] is entered from outside: a forward constant propagation over
  * the whole program in which only "reg = constant" makes a constant and every other write makes the value unknown.
  * Whatever leaves the span is unknown too (the loop has changed the register an unknown number of times by then),
@@ -12141,7 +12204,8 @@ static UINT32 cfg_loop_const_trips(const struct spv_cfg_ctx *cfg, UINT32 L, UINT
 
     if (!cfg_loop_find_latch(cfg, L, R, &lc)) return 0;
     if (!(st = HeapAlloc(GetProcessHeap(), 0, cfg->num_bbs * sizeof(*st)))) return 0;
-    if (cfg_loop_counter_steps(cfg, L, R, &lc, st, &pre, &step) && step
+    if ((cfg_loop_counter_steps(cfg, L, R, &lc, st, &pre, &step)
+            || cfg_loop_counter_chain(cfg, L, R, &lc, st, &pre, &step)) && step
             && cfg_loop_counter_entry(cfg, L, R, &lc, st, &v))
     {
         /* pass n compares entry + pre + (n - 1) * step, 32-bit wrap-around included */

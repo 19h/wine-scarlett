@@ -52,6 +52,12 @@ For a known interval, use `GFXRECON_CAPTURE_FRAMES` with the original 1-based
 frame numbers. In the cube fixture, the Mesa screenshot layer numbered the
 same presents from zero. Keep the two matching live screenshots for comparison.
 
+On Linux, build with `GFXRECON_ENABLE_USERFAULTFD=ON` to try
+`GFXRECON_MEMORY_TRACKING_MODE=userfaultfd`. The patch includes the kernel
+header before checking for its feature macros. The layer can then record
+changed pages from its shadow mapping. Check the capture log for a fallback
+to `mprotect` and compare the replay to its live screenshots.
+
 ## Pack repeated uploads during capture
 
 Unassisted memory tracking records the mapped ranges at each submit. Use a

@@ -25,8 +25,9 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x58534338u /* Extended typed view indices. */
+#define SHADER_CACHE_VERSION 0x5853433au /* Scalar condition codes, LDS shuffles, division fixups and HDR exports. */
 #define MEM_CACHE_BUCKETS    1024u
+#define CACHE_DIR_CHARS (MAX_PATH - (ARRAY_SIZE(L"\\00000000000000000000000000000000.spv") - 1))
 
 struct mem_cache_entry
 {
@@ -47,17 +48,31 @@ static void ensure_cache_init(void)
 {
     if (InterlockedCompareExchange(&g_cache_init, 1, 0) == 0)
     {
-        WCHAR base[MAX_PATH];
+        DWORD length, attributes;
+
         InitializeCriticalSection(&g_cache_lock);
-        if (GetEnvironmentVariableW(L"LOCALAPPDATA", base, ARRAY_SIZE(base) - 32))
+        length = GetEnvironmentVariableW(L"XS_SHADER_CACHE_DIR", g_cache_dir, CACHE_DIR_CHARS);
+        if (!length)
         {
-            WCHAR parent[MAX_PATH];
-            swprintf(parent, ARRAY_SIZE(parent), L"%ls\\WineGameOS", base);
-            CreateDirectoryW(parent, NULL);
-            swprintf(g_cache_dir, ARRAY_SIZE(g_cache_dir), L"%ls\\ShaderCache", parent);
-            if (CreateDirectoryW(g_cache_dir, NULL) || GetLastError() == ERROR_ALREADY_EXISTS)
-                g_cache_dir_ready = true;
+            WCHAR base[CACHE_DIR_CHARS - (ARRAY_SIZE(L"\\WineGameOS\\ShaderCache") - 1)], parent[MAX_PATH];
+
+            length = GetEnvironmentVariableW(L"LOCALAPPDATA", base, ARRAY_SIZE(base));
+            if (length && length < ARRAY_SIZE(base))
+            {
+                swprintf(parent, ARRAY_SIZE(parent), L"%ls\\WineGameOS", base);
+                CreateDirectoryW(parent, NULL);
+                length = swprintf(g_cache_dir, ARRAY_SIZE(g_cache_dir), L"%ls\\ShaderCache", parent);
+            }
+            else length = 0;
         }
+        if (length && length < CACHE_DIR_CHARS)
+        {
+            if (CreateDirectoryW(g_cache_dir, NULL)) g_cache_dir_ready = true;
+            else if ((attributes = GetFileAttributesW(g_cache_dir)) != INVALID_FILE_ATTRIBUTES)
+                g_cache_dir_ready = !!(attributes & FILE_ATTRIBUTE_DIRECTORY);
+        }
+        if (!g_cache_dir_ready && getenv("XS_SHADER_CACHE_DIR"))
+            WARN("Cannot use XS_SHADER_CACHE_DIR, caching shaders in memory only.\n");
         InterlockedExchange(&g_cache_init, 2);
     }
     else
@@ -195,23 +210,19 @@ static void cache_disk_store(UINT64 h0, UINT64 h1, const void *buf, SIZE_T size)
     WCHAR path[MAX_PATH], tmp[MAX_PATH];
     HANDLE fh;
     DWORD wr = 0;
+    bool written = false;
 
-    if (!g_cache_dir_ready || !buf || size < 20) return;
+    if (!g_cache_dir_ready || !buf || size < 20 || size > 16u * 1024u * 1024u) return;
     format_cache_path(h0, h1, path);
-    swprintf(tmp, MAX_PATH, L"%ls.tmp.%lu", path, (unsigned long)GetCurrentThreadId());
+    if (!GetTempFileNameW(g_cache_dir, L"xs", 0, tmp)) return;
 
-    fh = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (fh == INVALID_HANDLE_VALUE) return;
-    if (WriteFile(fh, buf, (DWORD)size, &wr, NULL) && wr == (DWORD)size)
+    fh = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (fh != INVALID_HANDLE_VALUE)
     {
+        written = WriteFile(fh, buf, (DWORD)size, &wr, NULL) && wr == (DWORD)size;
         CloseHandle(fh);
-        MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING);
     }
-    else
-    {
-        CloseHandle(fh);
-        DeleteFileW(tmp);
-    }
+    if (!written || !MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING)) DeleteFileW(tmp);
 }
 
 bool xs_shader_report_mode(void)

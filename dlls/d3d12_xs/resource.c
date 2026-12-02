@@ -405,6 +405,17 @@ static bool is_memory_readable(const void *ptr, UINT64 size)
     return size && readable_bytes_at(ptr, size) >= size;
 }
 
+typedef LONG (WINAPI *xs_direct_graphics_call)(ULONG, void *, ULONG, void *, ULONG);
+static xs_direct_graphics_call xs_watch_graphics_call(void);
+
+static void xs_query_read_ranges(struct gameos_read_range *ranges, UINT32 count)
+{
+    xs_direct_graphics_call call = xs_watch_graphics_call();
+    UINT32 i;
+    if (call && !call(GAMEOS_QUERY_READABLE_RANGES, ranges, count * sizeof(*ranges), NULL, 0)) return;
+    for (i = 0; i < count; ++i) ranges[i].readable = ~0ull;
+}
+
 /* [stage-shared-begin] Content hash of staged title memory. The parts of this file between these marks are also
  * compiled by the native test of the staging code (runtime/harvest/proto/stage/build.sh cuts them out by the marks
  * and supplies stand-ins for what they call). */
@@ -1227,13 +1238,13 @@ static inline void xs_stage_view_locked(const struct xs_stage_ent *s, UINT32 e, 
  * taken again and, if the entry still owns its slot, the slot rewritten in place. Bytes the title did not change are
  * stored with the value they had, so a list that still reads the slot sees those as before.
  * safe_epoch: xs_device_gpu_safe_epoch() read by the caller, or NULL to read it when it is needed. */
-static void xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *v, const UINT64 *safe_epoch)
+static void xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *v, const UINT64 *safe_epoch, UINT64 avail)
 {
-    UINT64 avail = readable_bytes_at(v->src, v->size);
     struct xs_stage_ent *s;
     struct xs_h128 h;
     bool have_h = false, pending;
 
+    if (avail == ~0ull) avail = readable_bytes_at(v->src, v->size);
     if (!avail) return; /* unmapped: the slot keeps what the GPU last saw */
     if (v->hashed && avail == v->avail)
     {
@@ -1367,7 +1378,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
      * be stored): the bytes of this moment, like the snapshot this replaces. */
     xs_stage_view_locked(s, e, &v);
     LeaveCriticalSection(&dev->lock);
-    xs_stage_refresh(dev, &v, NULL);
+    xs_stage_refresh(dev, &v, NULL, ~0ull);
     return out_va;
 }
 
@@ -1435,36 +1446,39 @@ void xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists
     {
         const struct xs_cmd_list *cl = lists[i];
         if (!cl) continue;
-        for (j = 0; j < cl->sref_count; ++j)
+        for (j = 0; j < cl->sref_count; )
         {
-            const struct xs_stage_ref *r = &cl->sref[j];
-            struct xs_stage_view v;
-            struct xs_stage_ent *s;
-            UINT32 e = r->ent;
-            bool look = false;
+            struct xs_stage_view views[64];
+            struct gameos_read_range ranges[64];
+            UINT32 end = j + min(cl->sref_count - j, (UINT32)ARRAY_SIZE(views)), used = 0, k;
 
             xs_dev_lock_enter(&dev->lock);
-            s = &dev->stage_ents[e];
-            if (s->key_va != r->key_va || s->src != r->src || s->size != r->size || s->ring_off != r->ring_off
-                    || s->q_gen != r->q_gen)
+            for (; j < end; ++j)
             {
-                /* The slot was recycled after the list's last bind of the range (the ring wrapped under a list
-                 * that was not yet given to a queue). The descriptors may point at the range's current slot
-                 * through a later bind by another list: keep that one current. */
-                InterlockedIncrement(&dev->stage_n_stale);
-                e = xs_stage_find_locked(dev, r->key_va, r->src, r->size);
-                s = e ? &dev->stage_ents[e] : NULL;
-            }
-            if (s && s->sync_serial != serial) /* once per call, however many lists and notes share the slot */
-            {
+                const struct xs_stage_ref *r = &cl->sref[j];
+                UINT32 e = r->ent;
+                struct xs_stage_ent *s = &dev->stage_ents[e];
+                if (s->key_va != r->key_va || s->src != r->src || s->size != r->size
+                        || s->ring_off != r->ring_off || s->q_gen != r->q_gen)
+                {
+                    /* A recycled slot can still be named through a later bind in another list. */
+                    InterlockedIncrement(&dev->stage_n_stale);
+                    e = xs_stage_find_locked(dev, r->key_va, r->src, r->size);
+                    s = e ? &dev->stage_ents[e] : NULL;
+                }
+                if (!s || s->sync_serial == serial) continue;
                 s->sync_serial = serial;
                 dev->transient_q_dirty |= 1u << s->quarter;
-                xs_stage_view_locked(s, e, &v);
+                xs_stage_view_locked(s, e, &views[used]);
+                ranges[used].address = (UINT64)(UINT_PTR)s->src;
+                ranges[used++].size = s->size;
                 s->sync_epoch = pass_epoch;
-                look = true;
             }
             LeaveCriticalSection(&dev->lock);
-            if (look) xs_stage_refresh(dev, &v, &safe_epoch);
+            if (!used) continue;
+            xs_query_read_ranges(ranges, used);
+            for (k = 0; k < used; ++k)
+                xs_stage_refresh(dev, &views[k], &safe_epoch, ranges[k].readable);
         }
     }
     xs_ft_add(XS_FT_STAGE_SYNC, ft0);
@@ -2257,8 +2271,6 @@ UINT32 xs_device_collect_dirty_placed_resources(struct xs_device *dev, struct xs
     LeaveCriticalSection(&dev->lock);
     return n_dirty;
 }
-
-typedef LONG (WINAPI *xs_direct_graphics_call)(ULONG, void *, ULONG, void *, ULONG);
 
 static xs_direct_graphics_call xs_watch_graphics_call(void)
 {

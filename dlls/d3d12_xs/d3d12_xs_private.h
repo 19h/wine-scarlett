@@ -296,13 +296,45 @@ struct xs_desc_entry
     UINT32              srv_num_elems;
     UINT32              srv_stride;
     UINT32              elem_stride;
+    UINT32              slot_meta; /* packed XS_SLOT_META_RAW / XS_SLOT_META_TYPED */
+    UINT32              typed_src_slot; /* 1-based slot in dev->typed_src_heap (0 = not typed) */
+    UINT8               typed_tclass;   /* XS_TCLASS_* (0=raw, 1=float/norm/srgb, 2=uint, 3=sint) */
     UINT32              srv_buf_flags;
     UINT32              srv_comp_map;
     UINT8               uav_twin_kind; /* 0=none, 1=depth twin, 2=stencil twin */
 };
 
+/* Per-slot metadata word stored in XS_DESC_STRIDE_SLOT[host_idx]:
+ *   bits  0..13 : elem_stride (1..16383; 0 -> fallback 4)
+ *   bits 14..15 : sub_off     (byte_off & 3 for unaligned raw/MTBUF FirstElement)
+ *   bits 16..29 : twin_off    (when tclass != 0: 1..XS_DESC_TYPED_SLOTS -> host slot XS_DESC_TYPED_BASE + twin_off - 1;
+ *                              when tclass == 0: bit 16 = is_cbv)
+ *   bits 30..31 : tclass      (0=raw/structured, 1=FLOAT/UNORM/SNORM/SRGB, 2=UINT, 3=SINT) */
+#define XS_TCLASS_RAW         0u
+#define XS_TCLASS_FLOAT       1u
+#define XS_TCLASS_UINT        2u
+#define XS_TCLASS_SINT        3u
+
+#define XS_SLOT_META_RAW(stride, sub_off, is_cbv) \
+    (((UINT32)((stride) ? (stride) : 4u) & 0x3fffu) \
+     | (((UINT32)(sub_off) & 3u) << 14) \
+     | ((is_cbv) ? (1u << 16) : 0u))
+
+#define XS_SLOT_META_TYPED(stride, sub_off, twin_off, tclass) \
+    (((UINT32)((stride) ? (stride) : 4u) & 0x3fffu) \
+     | (((UINT32)(sub_off) & 3u) << 14) \
+     | (((UINT32)(twin_off) & 0x3fffu) << 16) \
+     | (((UINT32)(tclass) & 3u) << 30))
+
 #define XS_DESC_HEAP_HOST_MAX 999936u
 #define XS_DESC_STRIDE_SLOT   999935u
+/* Hardware typed-buffer twin pool in large shader-visible heaps:
+ * [XS_DESC_TYPED_BASE, XS_DESC_TYPED_BASE + XS_DESC_TYPED_SLOTS) holds native typed VkBufferViews paired with
+ * raw R32_TYPELESS primary slots so SMEM/raw loads and MUBUF typed format loads/stores both run natively in HW. */
+#define XS_DESC_TYPED_BASE       983040u /* page 3840 * 256 */
+#define XS_DESC_TYPED_SLOTS      16383u  /* 14-bit 1-based offset 1..16383 -> [983040..999422] */
+#define XS_DESC_TYPED_STATIC_MAX 8192u   /* 1..8192 reserved for static slots (< XS_DESC_RING_BASE) */
+#define XS_TYPED_SRC_CAP         131072u /* device-wide CPU-only typed VkBufferView source ring */
 /* Scarlett heaps can be larger than the host Vulkan limit (NVIDIA: 2^20 per descriptor type). Slots below
  * XS_DESC_RING_BASE are identity-mapped; above it, 256-slot pages are mapped on demand into the host pool
  * [XS_DESC_RING_BASE, XS_DESC_NULL_PAGE * 256) through a page table stored in the stride buffer at element
@@ -310,8 +342,8 @@ struct xs_desc_entry
 #define XS_DESC_PAGE_SHIFT    8u
 #define XS_DESC_RING_BASE     491520u
 #define XS_DESC_RING_PAGE0    (XS_DESC_RING_BASE >> XS_DESC_PAGE_SHIFT)            /* 1920 */
-#define XS_DESC_NULL_PAGE     ((XS_DESC_STRIDE_SLOT >> XS_DESC_PAGE_SHIFT) - 1u)    /* 3904 */
-#define XS_DESC_POOL_PAGES    (XS_DESC_NULL_PAGE - XS_DESC_RING_PAGE0)              /* 1984 */
+#define XS_DESC_NULL_PAGE     ((XS_DESC_TYPED_BASE >> XS_DESC_PAGE_SHIFT) - 1u)    /* 3839 */
+#define XS_DESC_POOL_PAGES    (XS_DESC_NULL_PAGE - XS_DESC_RING_PAGE0)              /* 1919 */
 #define XS_DESC_MAX_XBOX_PAGES 8192u /* covers Xbox heaps up to 2M descriptors */
 /* stride buffer: [0, STRIDE_SLOT) strides | page table (Xbox page -> host page) | reverse (host pool page -> Xbox page, +1 null) */
 #define XS_DESC_REV_BASE      (XS_DESC_STRIDE_SLOT + XS_DESC_MAX_XBOX_PAGES)
@@ -538,6 +570,12 @@ struct xs_device
     /* Internal non-shader-visible backing heaps for freestanding off-heap Scarlett CPU descriptors */
     struct xs_desc_heap  *detached_heaps[4];
 
+    /* Non-shader-visible CPU descriptor ring holding native hardware typed VkBufferViews */
+    ID3D12DescriptorHeap       *typed_src_heap;
+    D3D12_CPU_DESCRIPTOR_HANDLE typed_src_cpu_start;
+    UINT32                      typed_src_inc;
+    LONG                        typed_src_next;
+
     /* Null CBV buffer for m_NullConstantBufferAddress */
     ID3D12Resource       *null_cbv_res;
 
@@ -633,7 +671,8 @@ struct xs_device
     CRITICAL_SECTION           pso_locks[64];
 
     /* Async PSO compilation & background precompile pool (16 workers).
-     * Rings: [0]=URGENT_SCREEN, [1]=URGENT_WORLD, [2]=PRECOMPILE_MESH, [3]=PRECOMPILE_CS. */
+     * Rings: [0]=URGENT_SCREEN, [1]=URGENT_WORLD, [2]=PRECOMPILE_MESH, [3]=PRECOMPILE_CS,
+     *        [4]=HEAVY (1..4 MiB SPV, 4 workers), [5]=GIANT (>= 4 MiB SPV, 1 worker). */
     CRITICAL_SECTION           precompile_lock;
     CONDITION_VARIABLE         precompile_cv;
     CRITICAL_SECTION           pso_ready_lock;
@@ -643,13 +682,15 @@ struct xs_device
         UINT32                 head;
         UINT32                 tail;
         UINT32                 cap;
-    } precompile_rings[4];
+    } precompile_rings[6];
     struct {
         struct xs_device      *dev;
-        UINT32                 role; /* 0=screen+urgent only, 1=mesh-first, 2=cs-first */
+        UINT32                 role; /* 0=fast-urgent, 1=fast+precompile, 3=heavy(1..4M), 4=giant(>=4M) */
     } precompile_args[16];
     HANDLE                     precompile_threads[16];
     UINT32                     precompile_thread_count;
+    HANDLE                     pso_host_sem;   /* caps concurrent heavy (1..4 MiB SPV) compiles to bound peak RSS */
+    CRITICAL_SECTION           pso_giant_lock; /* serializes giant (>= 4 MiB SPV) megakernel compiles */
     volatile LONG              precompile_stop;
     volatile LONG              in_3d_world;
     volatile LONG              frame_world_wait_ms;
@@ -659,8 +700,8 @@ struct xs_device
     volatile LONG              frame_compute_wait_ms; /* time dispatches of this frame already waited for their pipelines */
     LONG64                     last_present_ms;      /* tick of the last present (pipeline waits stop when it is too old) */
     volatile LONG              frame_left_out;       /* dispatches of left-out passes this frame (not drops) */
-    volatile LONG              precompile_enq[4];
-    volatile LONG              precompile_done[4];
+    volatile LONG              precompile_enq[6];
+    volatile LONG              precompile_done[6];
 
     /* Device-owned cache of placed textures lazily created for CreatePlacedRawSRV/UAVX */
     struct xs_resource       **raw_placed_res;
@@ -807,6 +848,9 @@ struct xs_desc_heap
     UINT16                     *pending_pages;    /* newly (re)mapped xbox pages awaiting population */
     UINT32                      pending_count;
     ID3D12DescriptorHeap       *null_page_src;    /* 256 null CBVs used to initialise newly mapped pages */
+    UINT16                     *static_twin_slot; /* static xbox slot (< XS_DESC_RING_BASE) -> 1-based typed twin offset */
+    UINT32                      next_static_twin; /* allocated count in [1..XS_DESC_TYPED_STATIC_MAX] */
+    UINT32                      next_ring_twin;   /* round-robin cursor in ring typed twin pool */
     UINT32                      border_color_table[4];
 };
 
@@ -875,6 +919,7 @@ struct xs_pso
     bool                             is_mesh;
     bool                             is_bvh_builder;      /* a program of the title's XboxBvhBuilder.dll (see xs_pso_create_compute) */
     UINT8                            pass_class;          /* XS_PASS_* (see xs_pso_classify) */
+    UINT8                            orig_ring;           /* original ring (0..3) before any heavy/giant deferral */
     bool                             stream_has_depth_state; /* the creation stream carried a depth-stencil subobject */
     bool                             depth_bounds_enable; /* DEPTH_STENCIL1.DepthBoundsTestEnable */
     volatile LONG                    compile_done;

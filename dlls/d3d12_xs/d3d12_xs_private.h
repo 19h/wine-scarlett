@@ -55,8 +55,10 @@
 #define XS_GPU_VA_MIN 0x0000000080000000ull
 #define XS_GPU_VA_MAX 0x0000010000000000ull
 
-/* Scarlett Hardware Version (Anaconda = Series X) */
+/* Scarlett hardware configurations */
+#define XS_HW_VERSION_LOCKHART 4u
 #define XS_HW_VERSION_ANACONDA 5u
+#define XS_GPU_FREQ_LOCKHART_HZ 1565000000ull
 #define XS_GPU_FREQ_HZ         1825000000ull
 
 /* Common Scarlett Monolithic IGraphicsUnknown prefix (0x10 bytes) */
@@ -556,6 +558,7 @@ struct xs_device
     struct xs_priv_store  priv;
     ID3D12Device2        *host_dev;
     ID3D12Device         *host_dev0;
+    D3D12XBOX_GPU_HARDWARE_CONFIGURATION hardware_config;
     CRITICAL_SECTION      lock;
 
     /* Placed / committed resource VA registry */

@@ -10175,6 +10175,7 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
 
 static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
 {
+    if (c->diag_on)
     {
         /* XS_PROBE=<hex tag>:<byte off>:<sgpr>[,<sgpr>..] (diagnostic, needs XS_DIAG_TAGS): before the instruction
          * at that offset, invocation 0 (MS/CS: local id 0) records (0xD1A9xxxx | sgpr, value, pc) into the diag ring.
@@ -10182,69 +10183,81 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
          * slot metadata of the descriptor in SGPR s. XS_PROBE_PIXEL=x,y selects a PS pixel.
          * XS_PROBE_GROUP=x selects every invocation in a mesh workgroup, including inactive lanes.
          * Register 1001 records whether the current lane is active. */
-        static __thread UINT32 p_tag, parsed_tag, p_offs[32], n_offs, p_regs[16], n_regs, pixel_x, pixel_y;
-        static __thread UINT32 filter_vgpr, filter_mask, filter_value;
-        static __thread UINT32 group_x;
+        static __thread struct
+        {
+            UINT32 registers[16], count;
+            UINT32 filter_vgpr, filter_mask, filter_value;
+        } probes[32];
+        static __thread UINT32 parsed_tag, p_offs[32], p_probe[32], n_offs, pixel_x, pixel_y, group_x;
         static __thread bool pixel_selected, group_selected, p_init;
-        UINT32 oi, p_off;
+        UINT32 oi, p_off = in->pc_dword * 4u;
         if (!p_init || parsed_tag != xs_cur_shader_tag)
         {
             const char *e = getenv("XS_PROBE");
             const char *pixel = getenv("XS_PROBE_PIXEL");
             const char *group = getenv("XS_PROBE_GROUP");
+            UINT32 probe_count = 0;
             char *end;
             parsed_tag = xs_cur_shader_tag;
-            p_tag = n_offs = n_regs = 0;
-            filter_mask = filter_value = 0;
-            if (pixel) pixel_selected = sscanf(pixel, "%u,%u", &pixel_x, &pixel_y) == 2;
+            n_offs = 0;
+            pixel_selected = pixel && sscanf(pixel, "%u,%u", &pixel_x, &pixel_y) == 2;
             group_selected = group && sscanf(group, "%u", &group_x) == 1;
-            /* Semicolon-separated stage specifications share one diagnostic ring. */
-            while (e && *e)
+            /* A shader may use different register lists and filters at separate checkpoints. */
+            while (e && *e && n_offs < ARRAY_SIZE(p_offs))
             {
-                const char *q;
+                const char *q, *next = strchr(e, ';');
+                UINT32 first = n_offs, count = 0;
                 UINT32 tag = strtoul(e, &end, 16);
                 if (end == e || *end != ':' || tag != xs_cur_shader_tag)
                 {
-                    if ((e = strchr(e, ';'))) ++e;
+                    e = next ? next + 1 : NULL;
                     continue;
                 }
-                p_tag = tag;
                 q = end + 1;
                 for (;;)
                 {
                     p_offs[n_offs] = (UINT32)strtoul(q, &end, 0);
                     if (end == q) break;
-                    n_offs++;
+                    p_probe[n_offs++] = probe_count;
                     q = end;
-                    if (*q != '/' || n_offs >= 32) break;
+                    if (*q != '/' || n_offs == ARRAY_SIZE(p_offs)) break;
                     ++q;
                 }
-                while (*q == ':' || *q == ',')
+                while ((*q == ':' || *q == ',') && count < ARRAY_SIZE(probes[0].registers))
                 {
                     ++q;
-                    if (n_regs >= 16) break;
-                    p_regs[n_regs++] = (UINT32)strtoul(q, &end, 0);
-                    if (end == q) { n_regs--; break; }
+                    probes[probe_count].registers[count] = (UINT32)strtoul(q, &end, 0);
+                    if (end == q) break;
+                    ++count;
                     q = end;
                 }
-                /* %VGPR/mask[=value] matches a guest value in active lanes. */
-                if (*q == '%')
+                if (count && first < n_offs)
                 {
-                    filter_vgpr = strtoul(q + 1, &end, 0);
-                    if (end != q + 1 && *end == '/' && filter_vgpr < MAX_VGPRS)
+                    probes[probe_count].count = count;
+                    probes[probe_count].filter_mask = probes[probe_count].filter_value = 0;
+                    /* %VGPR/mask[=value] matches a guest value in active lanes. */
+                    if (*q == '%')
                     {
-                        filter_mask = strtoul(end + 1, &end, 0);
-                        if (*end == '=') filter_value = strtoul(end + 1, NULL, 0);
+                        UINT32 vgpr = strtoul(q + 1, &end, 0);
+                        if (end != q + 1 && *end == '/' && vgpr < MAX_VGPRS)
+                        {
+                            probes[probe_count].filter_vgpr = vgpr;
+                            probes[probe_count].filter_mask = strtoul(end + 1, &end, 0);
+                            if (*end == '=') probes[probe_count].filter_value = strtoul(end + 1, NULL, 0);
+                        }
                     }
+                    ++probe_count;
                 }
-                break;
+                else n_offs = first;
+                e = next ? next + 1 : NULL;
             }
             p_init = 1;
         }
-        p_off = ~0u;
-        for (oi = 0; oi < n_offs; ++oi) if (p_offs[oi] == in->pc_dword * 4u) p_off = p_offs[oi];
-        if (p_tag && p_tag == xs_cur_shader_tag && c->diag_on && p_off != ~0u)
+        for (oi = 0; oi < n_offs && p_offs[oi] != p_off; ++oi) {}
+        if (oi < n_offs)
         {
+            UINT32 probe = p_probe[oi], n_regs = probes[probe].count;
+            const UINT32 *p_regs = probes[probe].registers;
             UINT32 k, cond, lbl_t = alloc_id(c), lbl_m = alloc_id(c), lid0, vals[16], tags[16];
             for (k = 0; k < n_regs; ++k) /* read before branching: register reads may be cached as SSA ids */
             {
@@ -10327,11 +10340,12 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 UINT32 x = emit_extract(c, c->t_u32, emit_load(c, c->t_v3u32, c->var_workgroup_id), 0);
                 cond = emit_binop(c, SpvOpIEqual, c->t_bool, x, const_u32(c, group_x));
             }
-            else if (filter_mask)
+            else if (probes[probe].filter_mask)
             {
-                UINT32 bits = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, rd_v_u32(c, filter_vgpr), const_u32(c, filter_mask));
+                UINT32 bits = emit_binop(c, SpvOpBitwiseAnd, c->t_u32,
+                        rd_v_u32(c, probes[probe].filter_vgpr), const_u32(c, probes[probe].filter_mask));
                 cond = emit_binop(c, SpvOpLogicalAnd, c->t_bool, load_exec_bool(c),
-                        emit_binop(c, SpvOpIEqual, c->t_bool, bits, const_u32(c, filter_value)));
+                        emit_binop(c, SpvOpIEqual, c->t_bool, bits, const_u32(c, probes[probe].filter_value)));
             }
             else if (pixel_selected && c->prog->stage == XS_STAGE_PS)
             {

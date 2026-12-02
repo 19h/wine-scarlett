@@ -2545,6 +2545,57 @@ static int __cdecl cmp_watched_item(const void *a, const void *b)
     return (ia->item_idx < ib->item_idx) ? -1 : (ia->item_idx > ib->item_idx ? 1 : 0);
 }
 
+/* Sample CPU shadows before resetting write watch. Querying the PTE after the
+ * comparison also catches writes during the comparison. Never reset it here. */
+static void xs_audit_watched_pages(const struct xs_watched_item *items, UINT32 count,
+        struct xs_resource **bufs)
+{
+    static LONG pass, total_missed, total_checked, total_changed;
+    UINT32 seq = InterlockedIncrement(&pass), seed = seq * 2654435761u;
+    unsigned int i, checked = 0, changed = 0, missed = 0;
+    for (i = 0; i < 128; ++i)
+    {
+        const struct xs_watched_item *item;
+        const struct xs_resource *res;
+        UINT64 page, base, lo, hi;
+        ULONG_PTR found = 1;
+        DWORD gran;
+        void *dirty;
+        volatile int differs = 0;
+
+        seed = seed * 1664525u + 1013904223u;
+        item = &items[((UINT64)seed * count) >> 32];
+        if (item->is_heap) continue;
+        res = bufs[item->item_idx];
+        seed = seed * 1664525u + 1013904223u;
+        page = item->pstart + ((((UINT64)seed * ((item->pend - item->pstart) >> 12)) >> 32) << 12);
+        base = (UINT_PTR)res->cpu_ptr;
+        lo = max(page, base);
+        hi = min(page + 4096, base + res->desc.Width);
+        __TRY
+        {
+            differs = memcmp((const void *)(UINT_PTR)lo, res->uav_buf_shadow + (lo - base), hi - lo);
+        }
+        __EXCEPT_PAGE_FAULT
+        {
+            differs = 0;
+        }
+        __ENDTRY
+        ++checked;
+        if (!differs) continue;
+        ++changed;
+        if (GetWriteWatch(0, (void *)(UINT_PTR)page, 4096, &dirty, &found, &gran) || found) continue;
+        if (!missed++ && (seq < 128 || !(seq % 128)))
+            WARN("WATCH_MISS va=%#I64x offset=%#I64x width=%I64u\n", res->xbox_va, lo - base, res->desc.Width);
+    }
+    InterlockedExchangeAdd(&total_checked, checked);
+    InterlockedExchangeAdd(&total_changed, changed);
+    InterlockedExchangeAdd(&total_missed, missed);
+    if (!(seq % 128))
+        WARN("WATCH_AUDIT pass=%u total_checked=%ld total_changed=%ld total_missed=%ld\n",
+                seq, total_checked, total_changed, total_missed);
+}
+
 static bool append_watched_slices(struct xs_watched_item **arr, UINT32 *count, UINT32 *cap,
         struct xs_watched_item *stack_buf, const void *base_ptr, UINT64 byte_len,
         UINT32 item_idx, bool is_heap, UINT64 known_alloc)
@@ -2751,10 +2802,16 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
     UINT32 nheaps = 0, nbufs = 0, nwatched = 0, i;
     bool gpu_work = false;
     bool sync_bufs = (host_cl != NULL && dev && dev->placed_uav_buf_count > 0);
+    static int verify = -1;
+    bool verify_frame;
     LONG64 ft_sec;
 
     if (!dev)
         return false;
+    if (verify == -1) verify = getenv("XS_VERIFY_UPLOAD_SHADOW") != NULL;
+    verify_frame = verify && sync_bufs && dev->in_3d_world >= 2
+            && dev->last_shadow_verify_frame != dev->dbg_present_count;
+    if (verify_frame) dev->last_shadow_verify_frame = dev->dbg_present_count;
 
     /* Zero-initialize newly created DEFAULT GPU buffers on-device (matches Xbox zeroed UMA memory)
      * BEFORE uploading non-zero CPU slices, so indirect arg buffers and counters never hold stale VRAM. */
@@ -2877,7 +2934,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
         }
         else
         {
-            if (res->uav_watch_initial)
+            if (res->uav_watch_initial || verify_frame)
             {
                 res->uav_watch_initial = false;
                 xs_uav_full_scan_buf(dev, host_cl, res, &dirty_flags[i], &gpu_work);
@@ -2919,8 +2976,11 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
     ft_sec = xs_ft_now();
     if (nwatched)
     {
+        static int audit = -1;
         UINT32 wi = 0;
         void *dirty_pages[2048];
+        if (audit == -1) audit = getenv("XS_AUDIT_WATCH") != NULL;
+        if (audit && nbufs) xs_audit_watched_pages(watched, nwatched, bufs);
         if (nwatched > 1)
             qsort(watched, nwatched, sizeof(watched[0]), cmp_watched_item);
 

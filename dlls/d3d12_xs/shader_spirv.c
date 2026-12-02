@@ -6304,6 +6304,39 @@ static UINT32 mimg_rd_u16(struct spv_ctx *c, const struct xs_gfx10_inst *in, UIN
     return res;
 }
 
+/* Cube instructions supply two face coordinates biased by 1.5 and a face id.
+ * Vulkan samples a direction. Its explicit gradients are changes of that same
+ * direction, with zero component along the selected face normal. */
+static void mimg_cube_direction(struct spv_ctx *c, UINT32 values[3], UINT32 face,
+        bool gradient)
+{
+    UINT32 two = const_f32_val(c, 2.0f);
+    UINT32 u = emit_binop(c, SpvOpFMul, c->t_f32, values[0], two);
+    UINT32 v = emit_binop(c, SpvOpFMul, c->t_f32, values[1], two);
+    UINT32 xface = emit_binop(c, SpvOpULessThan, c->t_bool, face, const_u32(c, 2));
+    UINT32 yface = emit_binop(c, SpvOpULessThan, c->t_bool, face, const_u32(c, 4));
+    UINT32 neg = emit_binop(c, SpvOpINotEqual, c->t_bool, const_u32(c, 0),
+            emit_binop(c, SpvOpBitwiseAnd, c->t_u32, face, const_u32(c, 1)));
+    UINT32 normal, signed_u, signed_v, minus_v;
+
+    if (!gradient)
+    {
+        u = emit_binop(c, SpvOpFSub, c->t_f32, u, const_f32_val(c, 3.0f));
+        v = emit_binop(c, SpvOpFSub, c->t_f32, v, const_f32_val(c, 3.0f));
+    }
+    normal = gradient ? const_f32_bits(c, 0) : emit_triop(c, SpvOpSelect, c->t_f32, neg,
+            const_f32_val(c, -1.0f), const_f32_val(c, 1.0f));
+    minus_v = emit_unop(c, SpvOpFNegate, c->t_f32, v);
+    signed_v = emit_triop(c, SpvOpSelect, c->t_f32, neg, minus_v, v);
+    signed_u = emit_triop(c, SpvOpSelect, c->t_f32, neg, emit_unop(c, SpvOpFNegate, c->t_f32, u), u);
+    values[0] = emit_triop(c, SpvOpSelect, c->t_f32, xface, normal,
+            emit_triop(c, SpvOpSelect, c->t_f32, yface, u, signed_u));
+    values[1] = emit_triop(c, SpvOpSelect, c->t_f32, xface, minus_v,
+            emit_triop(c, SpvOpSelect, c->t_f32, yface, normal, minus_v));
+    values[2] = emit_triop(c, SpvOpSelect, c->t_f32, xface, emit_unop(c, SpvOpFNegate, c->t_f32, signed_u),
+            emit_triop(c, SpvOpSelect, c->t_f32, yface, signed_v, normal));
+}
+
 static UINT32 mimg_pack_f32(struct spv_ctx *c, const UINT32 *vals, UINT32 n)
 {
     UINT32 id;
@@ -9106,7 +9139,8 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             break;
         }
 
-        if ((in->op >= 0x20u && in->op <= 0x3fu) || (in->op >= 0x68u && in->op <= 0x6fu)
+        if ((in->op == 0x60u && c->prog->stage == XS_STAGE_PS && in->dim < 6u)
+                || (in->op >= 0x20u && in->op <= 0x3fu) || (in->op >= 0x68u && in->op <= 0x6fu)
                 || (in->op >= 0xa2u && in->op <= 0xbbu)) /* image_sample* */
         {
             UINT8 eff_dim = in->dim & 7u;
@@ -9185,6 +9219,7 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             if (has_c) zref = mimg_rd_f32(c, in, &slot);
             if (has_d)
             {
+                if (eff_dim == 3u) grad_dim = 2;
                 if (in->a16 || is_g16)
                 {
                     for (k = 0; k < grad_dim; ++k) dx[k] = mimg_rd_f16(c, in, &slot, &half);
@@ -9201,6 +9236,20 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 coords[k] = in->a16 ? mimg_rd_f16(c, in, &slot, &half) : mimg_rd_f32(c, in, &slot);
             if (has_l)  lod = in->a16 ? mimg_rd_f16(c, in, &slot, &half) : mimg_rd_f32(c, in, &slot);
             if (has_cl) (void)(in->a16 ? mimg_rd_f16(c, in, &slot, &half) : mimg_rd_f32(c, in, &slot));
+
+            if (eff_dim == 3u)
+            {
+                UINT32 face = emit_binop(c, SpvOpBitwiseAnd, c->t_u32,
+                        emit_unop(c, SpvOpConvertFToU, c->t_u32, coords[2]), const_u32(c, 7));
+                face = emit_glsl2(c, GLSLstd450UMin, c->t_u32, face, const_u32(c, 5));
+                mimg_cube_direction(c, coords, face, false);
+                if (has_d)
+                {
+                    mimg_cube_direction(c, dx, face, true);
+                    mimg_cube_direction(c, dy, face, true);
+                    grad_dim = 3;
+                }
+            }
 
             /* Unnormalized texel coordinates -> normalize to [0..1] via ImageQuerySizeLod */
             if (in->unrm && spatial_cnt > 0)
@@ -9220,6 +9269,18 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 }
             }
 
+            if (in->op == 0x60u)
+            {
+                /* LOD derivatives use only the spatial coordinates, excluding the array layer. */
+                coord_vec = mimg_pack_f32(c, coords, grad_dim);
+                c->used_image_query = true;
+                res = emit_binop(c, SpvOpImageQueryLod, c->t_v2f32, simg, coord_vec);
+                for (k = 0; k < 4; ++k)
+                    if (in->dmask & (1u << k))
+                        vals[ncomp++] = k < 2 ? emit_extract(c, c->t_f32, res, k) : const_f32_bits(c, 0);
+                mimg_write_f32_results(c, in, vals, ncomp);
+                break;
+            }
             coord_vec = mimg_pack_f32(c, coords, coord_cnt);
             res = alloc_id(c);
             if (has_d)

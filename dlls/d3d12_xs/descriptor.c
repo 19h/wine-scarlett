@@ -381,8 +381,7 @@ static UINT32 xs_desc_install_twin_locked(struct xs_device *dev, struct xs_desc_
             || !dev || !dev->typed_src_heap || typed_src_slot > XS_TYPED_SRC_CAP)
     {
         UINT32 meta = XS_SLOT_META_RAW(elem_stride, sub_off, false);
-        /* Texture SRV/UAVs have no typed-buffer twin (typed_src_slot == 0) but encode
-         * XS_TCLASS_UINT / XS_TCLASS_SINT in bits 30..31 for typed SPIR-V OpTypeImage dispatch. */
+        /* Textures and R32_UINT buffers use the primary descriptor for typed operations. */
         if (!typed_src_slot && typed_tclass != XS_TCLASS_RAW)
             meta |= ((UINT32)(typed_tclass & 3u) << 30);
         return meta;
@@ -497,7 +496,9 @@ static bool xs_create_staged_buf_srv(struct xs_device *dev, UINT64 src_va, UINT6
 
     /* Hardware typed twin for typed buffer formats (when staged_off satisfies Vulkan 16-byte texel buffer alignment). */
     tclass = (!stride && !(buf_flags & D3D12_BUFFER_SRV_FLAG_RAW)) ? xs_dxgi_to_tclass(fmt, false) : XS_TCLASS_RAW;
-    if (tclass != XS_TCLASS_RAW && out_typed_src && out_tclass)
+    if (fmt == DXGI_FORMAT_R32_UINT && tclass == XS_TCLASS_UINT && !sub_off && !(byte_len & 3) && out_tclass)
+        *out_tclass = XS_TCLASS_UINT;
+    else if (tclass != XS_TCLASS_RAW && out_typed_src && out_tclass)
     {
         UINT32 elem_bytes = xs_dxgi_format_bytes(fmt);
         if (elem_bytes && (staged_off % 16ull) == 0 && (staged_off % elem_bytes) == 0 && byte_len >= elem_bytes)
@@ -2035,7 +2036,10 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
             if (!host_sdesc.Buffer.NumElements) host_sdesc.Buffer.NumElements = 1;
             ID3D12Device2_CreateShaderResourceView(dev->host_dev, res->host_res, &host_sdesc, host_dst);
 
-            if (req_tclass != XS_TCLASS_RAW && (byte_off % 16ull) == 0 && (byte_off % elem_bytes) == 0
+            if (orig_srv_fmt == DXGI_FORMAT_R32_UINT && req_tclass == XS_TCLASS_UINT
+                    && !srv_sub_off && byte_len && !(byte_len & 3))
+                srv_tclass = XS_TCLASS_UINT;
+            else if (req_tclass != XS_TCLASS_RAW && (byte_off % 16ull) == 0 && (byte_off % elem_bytes) == 0
                     && byte_len >= elem_bytes)
             {
                 D3D12_CPU_DESCRIPTOR_HANDLE tdst;
@@ -2639,7 +2643,12 @@ static void xs_desc_create_uav_ex(struct xs_device *dev, struct xs_resource *res
         {
             ID3D12Device2_CreateUnorderedAccessView(dev->host_dev, res ? res->host_res : NULL,
                     counter ? counter->host_res : NULL, pdesc, host_dst);
-            if (uav_has_buf_range && req_uav_tclass != XS_TCLASS_RAW && res && res->host_res
+            /* An aligned R32_UINT view is already installed in the primary slot. Keep its
+             * typed semantics (one texel per formatted access) without a second descriptor. */
+            if (uav_has_buf_range && orig_uav_fmt == DXGI_FORMAT_R32_UINT && req_uav_tclass == XS_TCLASS_UINT
+                    && !uav_sub_off && uav_byte_len && !(uav_byte_len & 3))
+                uav_tclass = XS_TCLASS_UINT;
+            else if (uav_has_buf_range && req_uav_tclass != XS_TCLASS_RAW && res && res->host_res
                     && (uav_byte_off % 16ull) == 0 && (uav_byte_off % uav_elem_stride) == 0
                     && uav_byte_len >= uav_elem_stride)
             {

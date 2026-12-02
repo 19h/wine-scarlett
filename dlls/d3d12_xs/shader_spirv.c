@@ -2648,9 +2648,10 @@ bool xs_shader_diag_enabled(UINT32 tag)
     return false;
 }
 
-static void emit_diag_record(struct spv_ctx *c, UINT32 xbox_idx, UINT32 host_idx)
+static void emit_diag_records(struct spv_ctx *c, UINT32 count, const UINT32 *tags,
+        const UINT32 *values, UINT32 detail)
 {
-    UINT32 arr, ptr, img, tptr, slot, base, ok, lbl_t, lbl_m, k, vals[3];
+    UINT32 arr, ptr, img, tptr, first, i, k;
 
     ensure_img_buf_uav_type(c);
     if (!c->t_ptr_img_u32)
@@ -2675,39 +2676,38 @@ static void emit_diag_record(struct spv_ctx *c, UINT32 xbox_idx, UINT32 host_idx
         spv_put(&c->sec_body, zero_u);
     }
     {
-        UINT32 scope = const_u32(c, SpvScopeDevice), sem = const_u32(c, 0), one = const_u32(c, 1);
-        slot = alloc_id(c);
+        UINT32 scope = const_u32(c, SpvScopeDevice), sem = const_u32(c, 0);
+        first = alloc_id(c);
         spv_op(&c->sec_body, SpvOpAtomicIAdd, 7);
-        spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, slot); spv_put(&c->sec_body, tptr);
+        spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, first); spv_put(&c->sec_body, tptr);
         spv_put(&c->sec_body, scope); spv_put(&c->sec_body, sem);
-        spv_put(&c->sec_body, one);
+        spv_put(&c->sec_body, const_u32(c, count));
     }
-    /* circular ring: keep the newest records */
-    slot = emit_binop(c, SpvOpUMod, c->t_u32, slot, const_u32(c, (XS_DIAG_WORDS - 4u) / 3u));
-    ok = c->c_true;
-    lbl_t = alloc_id(c); lbl_m = alloc_id(c);
-    spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
-    spv_put(&c->sec_body, lbl_m); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
-    spv_op(&c->sec_body, SpvOpBranchConditional, 4);
-    spv_put(&c->sec_body, ok); spv_put(&c->sec_body, lbl_t); spv_put(&c->sec_body, lbl_m);
-    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_t);
     img = emit_load(c, c->t_img_buf_uav, ptr);
-    base = emit_binop(c, SpvOpIAdd, c->t_u32, emit_binop(c, SpvOpIMul, c->t_u32, slot, const_u32(c, 3)), const_u32(c, 1));
-    vals[0] = const_u32(c, c->diag_tag); vals[1] = xbox_idx; vals[2] = host_idx;
-    for (k = 0; k < 3; ++k)
+    for (i = 0; i < count; ++i)
     {
-        UINT32 coord = emit_bitcast(c, c->t_i32, emit_binop(c, SpvOpIAdd, c->t_u32, base, const_u32(c, k)));
-        UINT32 v4 = alloc_id(c);
-        spv_op(&c->sec_body, SpvOpCompositeConstruct, 7);
-        spv_put(&c->sec_body, c->t_v4u32); spv_put(&c->sec_body, v4);
-        spv_put(&c->sec_body, vals[k]); spv_put(&c->sec_body, vals[k]); spv_put(&c->sec_body, vals[k]); spv_put(&c->sec_body, vals[k]);
-        spv_op(&c->sec_body, SpvOpImageWrite, 4);
-        spv_put(&c->sec_body, img);
-        spv_put(&c->sec_body, coord);
-        spv_put(&c->sec_body, v4);
+        UINT32 slot = i ? emit_binop(c, SpvOpIAdd, c->t_u32, first, const_u32(c, i)) : first;
+        UINT32 base, vals[3] = {const_u32(c, tags[i]), values[i], detail};
+        slot = emit_binop(c, SpvOpUMod, c->t_u32, slot, const_u32(c, (XS_DIAG_WORDS - 4u) / 3u));
+        base = emit_binop(c, SpvOpIAdd, c->t_u32, emit_binop(c, SpvOpIMul, c->t_u32, slot, const_u32(c, 3)), const_u32(c, 1));
+        for (k = 0; k < 3; ++k)
+        {
+            UINT32 coord = emit_bitcast(c, c->t_i32, emit_binop(c, SpvOpIAdd, c->t_u32, base, const_u32(c, k)));
+            UINT32 v4 = alloc_id(c);
+            spv_op(&c->sec_body, SpvOpCompositeConstruct, 7);
+            spv_put(&c->sec_body, c->t_v4u32); spv_put(&c->sec_body, v4);
+            spv_put(&c->sec_body, vals[k]); spv_put(&c->sec_body, vals[k]); spv_put(&c->sec_body, vals[k]); spv_put(&c->sec_body, vals[k]);
+            spv_op(&c->sec_body, SpvOpImageWrite, 4);
+            spv_put(&c->sec_body, img);
+            spv_put(&c->sec_body, coord);
+            spv_put(&c->sec_body, v4);
+        }
     }
-    spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_m);
-    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_m);
+}
+
+static void emit_diag_record(struct spv_ctx *c, UINT32 xbox_idx, UINT32 host_idx)
+{
+    emit_diag_records(c, 1, &c->diag_tag, &xbox_idx, host_idx);
 }
 
 static UINT32 translate_heap_idx_impl(struct spv_ctx *c, UINT32 x);
@@ -10161,7 +10161,8 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
     {
         /* XS_PROBE=<hex tag>:<byte off>:<sgpr>[,<sgpr>..] (diagnostic, needs XS_DIAG_TAGS): before the instruction
          * at that offset, invocation 0 (MS/CS: local id 0) records (0xD1A9xxxx | sgpr, value, pc) into the diag ring.
-         * VGPRs are given as 256+n. XS_PROBE_PIXEL=x,y selects a render-target pixel for PS probes. */
+         * VGPRs are given as 256+n. 2000+s and 2200+s select the host heap index and
+         * slot metadata of the descriptor in SGPR s. XS_PROBE_PIXEL=x,y selects a PS pixel. */
         static __thread UINT32 p_tag, p_offs[32], n_offs, p_regs[16], n_regs, pixel_x, pixel_y;
         static __thread bool pixel_selected, p_init;
         UINT32 oi, p_off;
@@ -10199,13 +10200,23 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
         for (oi = 0; oi < n_offs; ++oi) if (p_offs[oi] == in->pc_dword * 4u) p_off = p_offs[oi];
         if (p_tag && p_tag == xs_cur_shader_tag && c->diag_on && p_off != ~0u)
         {
-            UINT32 k, cond, lbl_t = alloc_id(c), lbl_m = alloc_id(c), lid0, vals[16];
+            UINT32 k, cond, lbl_t = alloc_id(c), lbl_m = alloc_id(c), lid0, vals[16], tags[16];
             for (k = 0; k < n_regs; ++k) /* read before branching: register reads may be cached as SSA ids */
             {
                 if (p_regs[k] >= 10000u && p_regs[k] < 10000u + 128u * 128u) /* (s_a << 16) | (s_b & 0xffff) */
                     vals[k] = emit_binop(c, SpvOpBitwiseOr, c->t_u32,
                             emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, rd_s_u32(c, (p_regs[k] - 10000u) / 128u), const_u32(c, 16)),
                             emit_binop(c, SpvOpBitwiseAnd, c->t_u32, rd_s_u32(c, (p_regs[k] - 10000u) % 128u), const_u32(c, 0xffffu)));
+                else if (p_regs[k] >= 2000u && p_regs[k] < 2000u + MAX_SGPRS)
+                {
+                    vals[k] = emit_heap_desc_idx(c, p_regs[k] - 2000u, NULL);
+                    if (!vals[k]) vals[k] = const_u32(c, ~0u);
+                }
+                else if (p_regs[k] >= 2200u && p_regs[k] < 2200u + MAX_SGPRS)
+                {
+                    vals[k] = emit_heap_slot_meta(c, p_regs[k] - 2200u);
+                    if (!vals[k]) vals[k] = const_u32(c, ~0u);
+                }
                 else if (p_regs[k] >= 1100u && p_regs[k] < 1200u && c->ms_tid_var && c->var_workgroup_id)
                     /* (s<n> & 0xffff) << 16 | WorkgroupId.x << 8 | local id: identifies the draw by a per-draw SGPR */
                     vals[k] = emit_binop(c, SpvOpBitwiseOr, c->t_u32,
@@ -10250,13 +10261,9 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_t);
             for (k = 0; k < n_regs; ++k)
             {
-                UINT32 saved = c->diag_tag;
-                UINT32 val = vals[k];
-                UINT32 pcv = const_u32(c, p_off);
-                c->diag_tag = 0xD1A90000u | p_regs[k];
-                emit_diag_record(c, val, pcv);
-                c->diag_tag = saved;
+                tags[k] = 0xD1A90000u | p_regs[k];
             }
+            emit_diag_records(c, n_regs, tags, vals, const_u32(c, p_off));
             spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_m);
             spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_m);
         }

@@ -251,9 +251,9 @@ struct spv_ctx
     UINT32 main_fn_id;
 
     /* Cached helper function types & IDs (emitted lazily into sec_funcs) */
-    UINT32 t_fn_f32_2, t_fn_f32_3, t_fn_norm_f32, t_fn_buf_load1, t_fn_buf_load4, t_fn_buf_store;
+    UINT32 t_fn_f32_2, t_fn_f32_3, t_fn_buf_load1, t_fn_buf_load4, t_fn_buf_store;
     UINT32 t_fn_img_load, t_fn_img_store;
-    UINT32 fn_mul_legacy, fn_min_f32, fn_max_f32, fn_med3_f32, fn_norm_f32;
+    UINT32 fn_mul_legacy, fn_min_f32, fn_max_f32, fn_med3_f32;
     UINT32 fn_buf_load1[2], fn_buf_load4[2], fn_buf_store[2]; /* [0]=SRV/normal, [1]=UAV/d16 */
     UINT32 fn_img_load[2][8], fn_img_store[2][8]; /* [is_uav][eff_dim], [is_d16][eff_dim] */
 
@@ -3039,153 +3039,33 @@ static UINT32 const_f32_val(struct spv_ctx *c, float v)
     return const_f32_bits(c, b);
 }
 
-/* Branchless (1 basic block, 0 switches) exact correctly-rounded IEEE-754 f32 quotient code / (2^w - 1)
- * for w in {2, 7, 8, 10, 15, 16}. Pure 32-bit repeating-binary-fraction arithmetic: 0 ULP error for all inputs,
- * 0 -> +0.0, code >= (2^w - 1) -> +/-1.0. Marked DontInline so huge shaders do not multiply CFG/IR size. */
-static UINT32 ensure_fn_norm_f32(struct spv_ctx *c)
+/* A UNORM magnitude n / (2^width - 1) has a repeating width-bit fraction.
+ * Normalize n, then take 24 significand bits and the first discarded bit.
+ * A nonintegral fraction with odd denominator cannot be exactly halfway. */
+static UINT32 emit_normalized_magnitude(struct spv_ctx *c, UINT32 n, UINT32 width)
 {
-    if (!c->fn_norm_f32)
-    {
-        struct spv_buf saved;
-        UINT32 fn, p_code, p_w, p_neg, lbl_entry;
-        UINT32 h2, h7, l7, h8, h10, l10, h15, l15, h16;
-        UINT32 is2, is7, is10, is15, is16;
-        UINT32 hi, lo, mx, hi_is_z, safe_hi, msb, lz, rsh, msb31, norm, mant24, exp, res, one;
-        if (!c->t_fn_norm_f32)
-        {
-            c->t_fn_norm_f32 = alloc_id(c);
-            spv_op(&c->sec_types, SpvOpTypeFunction, 6);
-            spv_put(&c->sec_types, c->t_fn_norm_f32);
-            spv_put(&c->sec_types, c->t_u32);
-            spv_put(&c->sec_types, c->t_u32);
-            spv_put(&c->sec_types, c->t_u32);
-            spv_put(&c->sec_types, c->t_u32);
-        }
-        saved = c->sec_body;
-        c->sec_body = c->sec_funcs;
+    UINT32 tail = 25 % width, mask = (1u << width) - 1;
+    UINT32 repeats = ((1u << (25 - tail)) - 1) / mask;
+    UINT32 msb, shift, normalized, top, mantissa, exponent, result;
 
-        fn = alloc_id(c); p_code = alloc_id(c); p_w = alloc_id(c); p_neg = alloc_id(c);
-        lbl_entry = alloc_id(c);
-
-        spv_op(&c->sec_body, SpvOpFunction, 5);
-        spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, fn);
-        spv_put(&c->sec_body, SpvFunctionControlDontInlineMask); spv_put(&c->sec_body, c->t_fn_norm_f32);
-        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, p_code);
-        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, p_w);
-        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, p_neg);
-        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_entry);
-
-        h2 = emit_binop(c, SpvOpIMul, c->t_u32, p_code, const_u32(c, 0x55555555u));
-        h7 = emit_binop(c, SpvOpBitwiseOr, c->t_u32,
-                emit_binop(c, SpvOpBitwiseOr, c->t_u32,
-                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 25)),
-                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 18))),
-                emit_binop(c, SpvOpBitwiseOr, c->t_u32,
-                        emit_binop(c, SpvOpBitwiseOr, c->t_u32,
-                                emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 11)),
-                                emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 4))),
-                        emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_code, const_u32(c, 3))));
-        l7 = emit_binop(c, SpvOpBitwiseOr, c->t_u32,
-                emit_binop(c, SpvOpBitwiseOr, c->t_u32,
-                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 29)),
-                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 22))),
-                emit_binop(c, SpvOpBitwiseOr, c->t_u32,
-                        emit_binop(c, SpvOpBitwiseOr, c->t_u32,
-                                emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 15)),
-                                emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 8))),
-                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 1))));
-        h8 = emit_binop(c, SpvOpIMul, c->t_u32, p_code, const_u32(c, 0x01010101u));
-        h10 = emit_binop(c, SpvOpBitwiseOr, c->t_u32,
-                emit_binop(c, SpvOpBitwiseOr, c->t_u32,
-                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 22)),
-                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 12))),
-                emit_binop(c, SpvOpBitwiseOr, c->t_u32,
-                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 2)),
-                        emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_code, const_u32(c, 8))));
-        l10 = emit_binop(c, SpvOpBitwiseOr, c->t_u32,
-                emit_binop(c, SpvOpBitwiseOr, c->t_u32,
-                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 24)),
-                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 14))),
-                emit_binop(c, SpvOpBitwiseOr, c->t_u32,
-                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 4)),
-                        emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_code, const_u32(c, 6))));
-        h15 = emit_binop(c, SpvOpBitwiseOr, c->t_u32,
-                emit_binop(c, SpvOpBitwiseOr, c->t_u32,
-                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 17)),
-                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 2))),
-                emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_code, const_u32(c, 13)));
-        l15 = emit_binop(c, SpvOpBitwiseOr, c->t_u32,
-                emit_binop(c, SpvOpBitwiseOr, c->t_u32,
-                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 19)),
-                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 4))),
-                emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_code, const_u32(c, 11)));
-        h16 = emit_binop(c, SpvOpBitwiseOr, c->t_u32,
-                emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 16)), p_code);
-
-        is2  = emit_binop(c, SpvOpIEqual, c->t_bool, p_w, const_u32(c, 2));
-        is7  = emit_binop(c, SpvOpIEqual, c->t_bool, p_w, const_u32(c, 7));
-        is10 = emit_binop(c, SpvOpIEqual, c->t_bool, p_w, const_u32(c, 10));
-        is15 = emit_binop(c, SpvOpIEqual, c->t_bool, p_w, const_u32(c, 15));
-        is16 = emit_binop(c, SpvOpIEqual, c->t_bool, p_w, const_u32(c, 16));
-
-        hi = h8;  hi = emit_triop(c, SpvOpSelect, c->t_u32, is2, h2, hi);
-        hi = emit_triop(c, SpvOpSelect, c->t_u32, is7, h7, hi);
-        hi = emit_triop(c, SpvOpSelect, c->t_u32, is10, h10, hi);
-        hi = emit_triop(c, SpvOpSelect, c->t_u32, is15, h15, hi);
-        hi = emit_triop(c, SpvOpSelect, c->t_u32, is16, h16, hi);
-
-        lo = h8;  lo = emit_triop(c, SpvOpSelect, c->t_u32, is2, h2, lo);
-        lo = emit_triop(c, SpvOpSelect, c->t_u32, is7, l7, lo);
-        lo = emit_triop(c, SpvOpSelect, c->t_u32, is10, l10, lo);
-        lo = emit_triop(c, SpvOpSelect, c->t_u32, is15, l15, lo);
-        lo = emit_triop(c, SpvOpSelect, c->t_u32, is16, h16, lo);
-
-        mx = const_u32(c, 255);
-        mx = emit_triop(c, SpvOpSelect, c->t_u32, is2,  const_u32(c, 3),     mx);
-        mx = emit_triop(c, SpvOpSelect, c->t_u32, is7,  const_u32(c, 127),   mx);
-        mx = emit_triop(c, SpvOpSelect, c->t_u32, is10, const_u32(c, 1023),  mx);
-        mx = emit_triop(c, SpvOpSelect, c->t_u32, is15, const_u32(c, 32767), mx);
-        mx = emit_triop(c, SpvOpSelect, c->t_u32, is16, const_u32(c, 65535), mx);
-
-        hi_is_z = emit_binop(c, SpvOpIEqual, c->t_bool, hi, const_u32(c, 0));
-        safe_hi = emit_triop(c, SpvOpSelect, c->t_u32, hi_is_z, const_u32(c, 1), hi);
-        msb = emit_glsl1(c, GLSLstd450FindUMsb, c->t_u32, safe_hi);
-        lz  = emit_binop(c, SpvOpISub, c->t_u32, const_u32(c, 31), msb);
-        rsh = emit_binop(c, SpvOpBitwiseAnd, c->t_u32,
-                emit_binop(c, SpvOpIAdd, c->t_u32, msb, const_u32(c, 1)), const_u32(c, 31));
-        msb31 = emit_binop(c, SpvOpIEqual, c->t_bool, msb, const_u32(c, 31));
-        norm = emit_triop(c, SpvOpSelect, c->t_u32, msb31, safe_hi,
-                emit_binop(c, SpvOpBitwiseOr, c->t_u32,
-                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, safe_hi, lz),
-                        emit_binop(c, SpvOpShiftRightLogical, c->t_u32, lo, rsh)));
-        mant24 = emit_binop(c, SpvOpIAdd, c->t_u32,
-                emit_binop(c, SpvOpShiftRightLogical, c->t_u32, norm, const_u32(c, 8)),
-                emit_binop(c, SpvOpBitwiseAnd, c->t_u32,
-                        emit_binop(c, SpvOpShiftRightLogical, c->t_u32, norm, const_u32(c, 7)), const_u32(c, 1)));
-        exp = emit_binop(c, SpvOpIAdd, c->t_u32,
-                emit_binop(c, SpvOpISub, c->t_u32, const_u32(c, 126), lz),
-                emit_binop(c, SpvOpShiftRightLogical, c->t_u32, mant24, const_u32(c, 24)));
-        res = emit_binop(c, SpvOpBitwiseOr, c->t_u32,
-                emit_binop(c, SpvOpShiftLeftLogical, c->t_u32,
-                        emit_binop(c, SpvOpBitwiseAnd, c->t_u32, p_neg, const_u32(c, 1)), const_u32(c, 31)),
-                emit_binop(c, SpvOpBitwiseOr, c->t_u32,
-                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, exp, const_u32(c, 23)),
-                        emit_binop(c, SpvOpBitwiseAnd, c->t_u32, mant24, const_u32(c, 0x7fffffu))));
-        one = emit_triop(c, SpvOpSelect, c->t_u32,
-                emit_binop(c, SpvOpINotEqual, c->t_bool, p_neg, const_u32(c, 0)),
-                const_u32(c, 0xbf800000u), const_u32(c, 0x3f800000u));
-        res = emit_triop(c, SpvOpSelect, c->t_u32,
-                emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, p_code, mx), one, res);
-        res = emit_triop(c, SpvOpSelect, c->t_u32,
-                emit_binop(c, SpvOpIEqual, c->t_bool, p_code, const_u32(c, 0)), const_u32(c, 0), res);
-        spv_op(&c->sec_body, SpvOpReturnValue, 2); spv_put(&c->sec_body, res);
-        spv_op(&c->sec_body, SpvOpFunctionEnd, 1);
-
-        c->sec_funcs = c->sec_body;
-        c->sec_body = saved;
-        c->fn_norm_f32 = fn;
-    }
-    return c->fn_norm_f32;
+    /* FindUMsb must also yield a valid shift for zero. */
+    msb = emit_glsl1(c, GLSLstd450FindUMsb, c->t_u32,
+            emit_binop(c, SpvOpBitwiseOr, c->t_u32, n, const_u32(c, 1)));
+    shift = emit_binop(c, SpvOpISub, c->t_u32, const_u32(c, width - 1), msb);
+    normalized = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, n, shift);
+    top = repeats == 1 ? normalized : emit_binop(c, SpvOpIMul, c->t_u32, normalized, const_u32(c, repeats));
+    if (tail)
+        top = emit_binop(c, SpvOpBitwiseOr, c->t_u32,
+                emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, top, const_u32(c, tail)),
+                emit_binop(c, SpvOpShiftRightLogical, c->t_u32, normalized, const_u32(c, width - tail)));
+    mantissa = emit_binop(c, SpvOpShiftRightLogical, c->t_u32,
+            emit_binop(c, SpvOpIAdd, c->t_u32, top, const_u32(c, 1)), const_u32(c, 1));
+    exponent = emit_binop(c, SpvOpIAdd, c->t_u32, msb, const_u32(c, 126 - width));
+    /* Adding the implicit bit also carries the rounded upper endpoint into 1.0. */
+    result = emit_binop(c, SpvOpIAdd, c->t_u32, mantissa,
+            emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, exponent, const_u32(c, 23)));
+    return emit_triop(c, SpvOpSelect, c->t_u32,
+            emit_binop(c, SpvOpIEqual, c->t_bool, n, const_u32(c, 0)), const_u32(c, 0), result);
 }
 
 /* Load an image descriptor handle from a mutable heap runtime array with NonUniform indexing. */
@@ -4163,22 +4043,17 @@ static void emit_typed_buffer_load(struct spv_ctx *c, UINT8 sbase, UINT32 byte_o
             switch (bf.type)
             {
             case 0: /* UNORM: exact rounded quotient */
-            {
-                UINT32 args[3];
-                args[0] = raw; args[1] = const_u32(c, b); args[2] = const_u32(c, 0);
-                r = emit_fn_call_n(c, c->t_u32, ensure_fn_norm_f32(c), 3, args);
+                r = emit_normalized_magnitude(c, raw, b);
                 break;
-            }
             case 1: /* SNORM: exact rounded quotient with lowest two codes -> -1.0 */
             {
                 UINT32 sx = emit_bitcast(c, c->t_i32, raw);
                 UINT32 is_n = emit_binop(c, SpvOpSLessThan, c->t_bool, sx, const_i32(c, 0));
                 UINT32 mag = emit_bitcast(c, c->t_u32,
                         emit_triop(c, SpvOpSelect, c->t_i32, is_n, emit_unop(c, SpvOpSNegate, c->t_i32, sx), sx));
-                UINT32 neg = emit_triop(c, SpvOpSelect, c->t_u32, is_n, const_u32(c, 1), const_u32(c, 0));
-                UINT32 args[3];
-                args[0] = mag; args[1] = const_u32(c, b - 1u); args[2] = neg;
-                r = emit_fn_call_n(c, c->t_u32, ensure_fn_norm_f32(c), 3, args);
+                UINT32 sign = emit_triop(c, SpvOpSelect, c->t_u32, is_n, const_u32(c, 0x80000000u), const_u32(c, 0));
+                mag = emit_glsl2(c, GLSLstd450UMin, c->t_u32, mag, const_u32(c, (1u << (b - 1)) - 1));
+                r = emit_binop(c, SpvOpBitwiseOr, c->t_u32, sign, emit_normalized_magnitude(c, mag, b - 1));
                 break;
             }
             case 2: r = emit_bitcast(c, c->t_u32, emit_unop(c, SpvOpConvertUToF, c->t_f32, raw)); break;

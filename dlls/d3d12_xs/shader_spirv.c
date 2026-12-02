@@ -10162,20 +10162,25 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
         /* XS_PROBE=<hex tag>:<byte off>:<sgpr>[,<sgpr>..] (diagnostic, needs XS_DIAG_TAGS): before the instruction
          * at that offset, invocation 0 (MS/CS: local id 0) records (0xD1A9xxxx | sgpr, value, pc) into the diag ring.
          * VGPRs are given as 256+n. 2000+s and 2200+s select the host heap index and
-         * slot metadata of the descriptor in SGPR s. XS_PROBE_PIXEL=x,y selects a PS pixel. */
+         * slot metadata of the descriptor in SGPR s. XS_PROBE_PIXEL=x,y selects a PS pixel.
+         * XS_PROBE_GROUP=x selects every invocation in a mesh workgroup, including inactive lanes.
+         * Register 1001 records whether the current lane is active. */
         static __thread UINT32 p_tag, parsed_tag, p_offs[32], n_offs, p_regs[16], n_regs, pixel_x, pixel_y;
         static __thread UINT32 filter_vgpr, filter_mask;
-        static __thread bool pixel_selected, p_init;
+        static __thread UINT32 group_x;
+        static __thread bool pixel_selected, group_selected, p_init;
         UINT32 oi, p_off;
         if (!p_init || parsed_tag != xs_cur_shader_tag)
         {
             const char *e = getenv("XS_PROBE");
             const char *pixel = getenv("XS_PROBE_PIXEL");
+            const char *group = getenv("XS_PROBE_GROUP");
             char *end;
             parsed_tag = xs_cur_shader_tag;
             p_tag = n_offs = n_regs = 0;
             filter_mask = 0;
             if (pixel) pixel_selected = sscanf(pixel, "%u,%u", &pixel_x, &pixel_y) == 2;
+            group_selected = group && sscanf(group, "%u", &group_x) == 1;
             /* Semicolon-separated stage specifications share one diagnostic ring. */
             while (e && *e)
             {
@@ -10223,7 +10228,18 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             UINT32 k, cond, lbl_t = alloc_id(c), lbl_m = alloc_id(c), lid0, vals[16], tags[16];
             for (k = 0; k < n_regs; ++k) /* read before branching: register reads may be cached as SSA ids */
             {
-                if (p_regs[k] >= 10000u && p_regs[k] < 10000u + 128u * 128u) /* (s_a << 16) | (s_b & 0xffff) */
+                if ((p_regs[k] >= 30000u && p_regs[k] < 30000u + 128u * 128u)
+                        || (p_regs[k] >= 47000u && p_regs[k] < 47000u + 128u * 128u))
+                {
+                    /* Read a dword through the descriptor in S[base:base+3] at byte offset S[addr].
+                     * The second range reads the following dword, e.g. a buffer header's signature. */
+                    bool second = p_regs[k] >= 47000u;
+                    UINT32 spec = p_regs[k] - (second ? 47000u : 30000u);
+                    UINT32 off = rd_s_u32(c, spec % 128u);
+                    if (second) off = emit_binop(c, SpvOpIAdd, c->t_u32, off, const_u32(c, 4));
+                    vals[k] = emit_buffer_read_u32(c, spec / 128u, off);
+                }
+                else if (p_regs[k] >= 10000u && p_regs[k] < 10000u + 128u * 128u) /* (s_a << 16) | (s_b & 0xffff) */
                     vals[k] = emit_binop(c, SpvOpBitwiseOr, c->t_u32,
                             emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, rd_s_u32(c, (p_regs[k] - 10000u) / 128u), const_u32(c, 16)),
                             emit_binop(c, SpvOpBitwiseAnd, c->t_u32, rd_s_u32(c, (p_regs[k] - 10000u) % 128u), const_u32(c, 0xffffu)));
@@ -10248,10 +10264,17 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                     vals[k] = emit_binop(c, SpvOpBitwiseOr, c->t_u32, emit_load(c, c->t_u32, c->ms_tid_var),
                             emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, emit_extract(c, c->t_u32,
                                     emit_load(c, c->t_v3u32, c->var_workgroup_id), 0), const_u32(c, 16)));
+                else if (p_regs[k] == 1001u)
+                    vals[k] = emit_triop(c, SpvOpSelect, c->t_u32, load_exec_bool(c), const_u32(c, 1), const_u32(c, 0));
                 else
                     vals[k] = p_regs[k] >= 256u ? rd_v_u32(c, p_regs[k] - 256u) : rd_s_u32(c, p_regs[k]);
             }
-            if (filter_mask)
+            if (group_selected && c->ms_tid_var && c->var_workgroup_id)
+            {
+                UINT32 x = emit_extract(c, c->t_u32, emit_load(c, c->t_v3u32, c->var_workgroup_id), 0);
+                cond = emit_binop(c, SpvOpIEqual, c->t_bool, x, const_u32(c, group_x));
+            }
+            else if (filter_mask)
             {
                 UINT32 bits = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, rd_v_u32(c, filter_vgpr), const_u32(c, filter_mask));
                 cond = emit_binop(c, SpvOpLogicalAnd, c->t_bool, load_exec_bool(c),

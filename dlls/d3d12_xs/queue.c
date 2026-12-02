@@ -1900,7 +1900,7 @@ void xs_dump_note_target(struct xs_device *dev, struct xs_resource *res, char ki
     LONG i;
     /* A = indirect arguments, B = small buffers from the requested descriptor tables. */
     if (!dev || !res || !dev->dump_collect || !res->host_res
-            || (res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && kind != 'A' && kind != 'B')) return;
+            || (res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && kind != 'A' && kind != 'B' && kind != 'I')) return;
     AcquireSRWLockExclusive(&dev->dump_set_lock);
     if (!dev->dump_collect)
     {
@@ -1908,6 +1908,7 @@ void xs_dump_note_target(struct xs_device *dev, struct xs_resource *res, char ki
         return;
     }
     for (i = 0; i < dev->dump_count; ++i) if (dev->dump_set[i] == res) break;
+    if (i < dev->dump_count && kind == 'I') dev->dump_kind[i] = kind;
     if (i == dev->dump_count && i < (LONG)ARRAY_SIZE(dev->dump_set))
     {
         IUnknown_AddRef((IUnknown *)res);
@@ -1959,8 +1960,12 @@ static void xs_dump_targets(struct xs_cmd_queue *q)
         {
             /* the title's buffer may be a slice of a pooled host buffer: host_va tells where */
             D3D12_GPU_VIRTUAL_ADDRESS base = ID3D12Resource_GetGPUVirtualAddress(res->host_res);
+            UINT64 limit = 1ull << 20;
+            const char *input_mb = getenv("XS_DUMP_INPUT_MB");
             t->buf_off = (res->host_va && base && res->host_va >= base) ? res->host_va - base : 0;
-            t->total = res->desc.Width < (1ull << 20) ? res->desc.Width : (1ull << 20);
+            if (dev->dump_kind[i] == 'I' && input_mb)
+                limit = min(strtoull(input_mb, NULL, 0), 512ull) << 20;
+            t->total = min(res->desc.Width, limit);
             if (t->buf_off + t->total > hd.Width) continue;
             t->is_buf = true;
         }

@@ -3203,6 +3203,15 @@ static UINT32 emit_heap_img_load_nu(struct spv_ctx *c, UINT32 arr, UINT32 ptr_t,
     return img;
 }
 
+static UINT32 emit_typed_buffer_slot(struct spv_ctx *c, UINT32 primary, UINT32 meta)
+{
+    UINT32 off = emit_binop(c, SpvOpBitwiseAnd, c->t_u32,
+            emit_binop(c, SpvOpShiftRightLogical, c->t_u32, meta, const_u32(c, 16)), const_u32(c, 0x3fffu));
+    UINT32 use_primary = emit_binop(c, SpvOpIEqual, c->t_bool, off, const_u32(c, 0));
+    UINT32 twin = emit_binop(c, SpvOpIAdd, c->t_u32, const_u32(c, XS_DESC_TYPED_BASE - 1u), off);
+    return emit_triop(c, SpvOpSelect, c->t_u32, use_primary, primary, twin);
+}
+
 /* Hardware typed-buffer twin 1-channel load helper for MUBUF buffer_load_format_x / d16_x:
  *   signature: (heap_idx, elem_idx, byte_off, slot_meta) -> u32
  *   tclass = slot_meta >> 30: 0=raw (host_idx at byte_off>>2), 1=FLOAT/UNORM/SNORM/SRGB, 2=UINT, 3=SINT (twin at elem_idx). */
@@ -3213,7 +3222,7 @@ static UINT32 ensure_fn_buf_load1(struct spv_ctx *c, bool is_uav)
     {
         struct spv_buf saved;
         UINT32 fn, p_heap, p_elem, p_bo, p_meta, lbl_entry, lbl_m;
-        UINT32 tclass, twin_off, twin_slot, elem_i32, raw_i32, res;
+        UINT32 tclass, twin_slot, elem_i32, raw_i32, res;
         UINT32 arr_u32, arr_f32, arr_i32, arr_raw;
 
         if (!c->t_fn_buf_load1)
@@ -3266,9 +3275,7 @@ static UINT32 ensure_fn_buf_load1(struct spv_ctx *c, bool is_uav)
         spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_entry);
 
         tclass = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_meta, const_u32(c, 30));
-        twin_off = emit_binop(c, SpvOpBitwiseAnd, c->t_u32,
-                emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_meta, const_u32(c, 16)), const_u32(c, 0x3fffu));
-        twin_slot = emit_binop(c, SpvOpIAdd, c->t_u32, const_u32(c, XS_DESC_TYPED_BASE - 1u), twin_off);
+        twin_slot = emit_typed_buffer_slot(c, p_heap, p_meta);
         add_decor(c, p_heap, SpvDecorationNonUniform);
         add_decor(c, twin_slot, SpvDecorationNonUniform);
         elem_i32 = emit_bitcast(c, c->t_i32, p_elem);
@@ -3384,7 +3391,7 @@ static UINT32 ensure_fn_buf_load4(struct spv_ctx *c, bool is_uav)
     {
         struct spv_buf saved;
         UINT32 fn, p_heap, p_elem, p_bo, p_meta, p_nreq, lbl_entry, lbl_r, lbl_f, lbl_u, lbl_i, lbl_m;
-        UINT32 tclass, twin_off, twin_slot, elem_i32, base_dw, last_k, img, d[4], r_r, r_f, r_u, r_i, res, k;
+        UINT32 tclass, twin_slot, elem_i32, base_dw, last_k, img, d[4], r_r, r_f, r_u, r_i, res, k;
         UINT32 arr_raw, arr_f32, arr_u32, arr_i32;
         UINT32 op_read = is_uav ? SpvOpImageRead : SpvOpImageFetch;
 
@@ -3436,9 +3443,7 @@ static UINT32 ensure_fn_buf_load4(struct spv_ctx *c, bool is_uav)
         spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_entry);
 
         tclass = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_meta, const_u32(c, 30));
-        twin_off = emit_binop(c, SpvOpBitwiseAnd, c->t_u32,
-                emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_meta, const_u32(c, 16)), const_u32(c, 0x3fffu));
-        twin_slot = emit_binop(c, SpvOpIAdd, c->t_u32, const_u32(c, XS_DESC_TYPED_BASE - 1u), twin_off);
+        twin_slot = emit_typed_buffer_slot(c, p_heap, p_meta);
         add_decor(c, p_heap, SpvDecorationNonUniform);
         add_decor(c, twin_slot, SpvDecorationNonUniform);
         elem_i32 = emit_bitcast(c, c->t_i32, p_elem);
@@ -3520,7 +3525,7 @@ static UINT32 ensure_fn_buf_store(struct spv_ctx *c, bool is_d16)
         struct spv_buf saved;
         UINT32 fn, p_heap, p_elem, p_bo, p_meta, p_v[4], p_sw;
         UINT32 lbl_entry, lbl_r, lbl_f, lbl_u, lbl_i, lbl_m;
-        UINT32 tclass, twin_off, twin_slot, elem_i32, img, k;
+        UINT32 tclass, twin_slot, elem_i32, img, k;
         UINT32 arr_raw, arr_f32, arr_u32, arr_i32;
 
         if (!c->t_fn_buf_store)
@@ -3574,9 +3579,7 @@ static UINT32 ensure_fn_buf_store(struct spv_ctx *c, bool is_d16)
         spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_entry);
 
         tclass = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_meta, const_u32(c, 30));
-        twin_off = emit_binop(c, SpvOpBitwiseAnd, c->t_u32,
-                emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_meta, const_u32(c, 16)), const_u32(c, 0x3fffu));
-        twin_slot = emit_binop(c, SpvOpIAdd, c->t_u32, const_u32(c, XS_DESC_TYPED_BASE - 1u), twin_off);
+        twin_slot = emit_typed_buffer_slot(c, p_heap, p_meta);
         add_decor(c, p_heap, SpvDecorationNonUniform);
         add_decor(c, twin_slot, SpvDecorationNonUniform);
         elem_i32 = emit_bitcast(c, c->t_i32, p_elem);

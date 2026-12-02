@@ -2042,6 +2042,19 @@ void xs_device_mark_va_range_dirty(struct xs_device *dev, UINT64 dst_va, UINT64 
     LeaveCriticalSection(&dev->lock);
 }
 
+/* Table membership protects the allocation under the device lock. The last
+ * Release may already have started destruction and be waiting to unregister. */
+static bool xs_try_addref_locked(struct xs_unknown_hdr *hdr)
+{
+    LONG refs;
+    do
+    {
+        refs = hdr->m_RefCount;
+        if (refs <= 0) return false;
+    } while (InterlockedCompareExchange(&hdr->m_RefCount, refs + 1, refs) != refs);
+    return true;
+}
+
 static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG now_ms,
         bool is_hot, bool in_cold_win, struct xs_dirty_tex_item *out_texs, UINT32 *n_dirty, UINT32 cap)
 {
@@ -2161,7 +2174,7 @@ static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG 
     }
 
     /* host copies of raw views too: the sweep (xs_device_sweep_host_copies) drops none that an upload holds */
-    InterlockedIncrement(&res->hdr.m_RefCount);
+    if (!xs_try_addref_locked(&res->hdr)) return;
     out_texs[*n_dirty].res = res;
     out_texs[*n_dirty].csum = combined_csum;
     out_texs[*n_dirty].readable_mask = readable_mask;
@@ -2779,7 +2792,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
         if (h->desc.Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
                 && h->desc.Type != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
             continue;
-        InterlockedIncrement(&h->hdr.m_RefCount);
+        if (!xs_try_addref_locked(&h->hdr)) continue;
         heaps[nheaps++] = h;
     }
     if (sync_bufs)
@@ -2807,8 +2820,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
                     || !res->cpu_ptr || !res->host_res
                     || res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || !res->desc.Width)
                 continue;
-            if (!res->is_raw_placed)
-                InterlockedIncrement(&res->hdr.m_RefCount);
+            if (!res->is_raw_placed && !xs_try_addref_locked(&res->hdr)) continue;
             dirty_flags[nbufs] = false;
             bufs[nbufs++] = res;
         }
@@ -4071,19 +4083,6 @@ static ULONG WINAPI xs_res_Release(struct xs_resource *r)
  * that has been rewritten since is covered by that; work submitted later finds no slot that shows it.
  * XS_RAW_SWEEP=0: nothing is dropped, as before. */
 
-/* A reference for somebody who found the resource in a table while its owner may be letting go of it: false when
- * the last reference is already gone and the resource is on its way out. */
-static bool xs_res_try_addref(struct xs_resource *r)
-{
-    LONG c;
-    do
-    {
-        c = r->hdr.m_RefCount;
-        if (c <= 0) return false;
-    } while (InterlockedCompareExchange(&r->hdr.m_RefCount, c + 1, c) != c);
-    return true;
-}
-
 /* Can the title still read any byte of the range? What cannot be told counts as readable. */
 static bool xs_range_any_readable(const void *ptr, UINT64 size)
 {
@@ -5009,7 +5008,7 @@ struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_G
             }
             else
             {
-                if (!xs_res_try_addref(cand)) continue;
+                if (!xs_try_addref_locked(&cand->hdr)) continue;
             }
             LeaveCriticalSection(&dev->lock);
             return cand;

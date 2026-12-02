@@ -11274,11 +11274,12 @@ static void seed_stage_and_abi(struct spv_ctx *c)
     }
 }
 
-struct spv_cfg_acyclic_block
+struct spv_cfg_forward_block
 {
     UINT32 postdom;
     UINT32 region_end;
     UINT32 first_pred;
+    UINT32 last_pred;
 };
 
 struct spv_cfg_ctx
@@ -11295,7 +11296,7 @@ struct spv_cfg_ctx
     struct sgpr_prov           *bb_in_prov;  /* [num_bbs * MAX_SGPRS] */
     UINT64                     *bb_in_vcode; /* [num_bbs * 4]: VGPR code-pool bitmask */
     bool                       *bb_reached;  /* [num_bbs] */
-    struct spv_cfg_acyclic_block *acyclic;
+    struct spv_cfg_forward_block *forward;
 };
 
 struct spv_loop_span { UINT32 lo, hi; };
@@ -11991,27 +11992,34 @@ static UINT32 cfg_block_succs(const struct spv_cfg_ctx *cfg, UINT32 b, UINT32 su
     return i1;
 }
 
-static struct spv_cfg_acyclic_block *cfg_find_acyclic_regions(const struct spv_cfg_ctx *cfg)
+static struct spv_cfg_forward_block *cfg_find_forward_regions(const struct spv_cfg_ctx *cfg)
 {
     UINT32 b, exit = cfg->num_bbs;
-    struct spv_cfg_acyclic_block *blocks = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, exit * sizeof(*blocks));
+    struct spv_cfg_forward_block *blocks = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, exit * sizeof(*blocks));
 
     if (!blocks) return NULL;
     for (b = 0; b < exit; ++b)
         blocks[b].first_pred = exit;
 
-    /* Each successor has a higher block index. Intersect their postdominator
-     * chains, with a virtual exit for program ends and invalid targets. */
+    /* Intersect the forward successors' postdominator chains. A back edge
+     * exits the current forward pass and starts another pass through the loop. */
     for (b = exit; b-- > 0;)
     {
         UINT32 successors[2], count, end = cfg_block_succs(cfg, b, successors, &count);
-        UINT32 first = count ? successors[0] : exit;
-        UINT32 second = count == 2 ? successors[1] : first;
+        UINT32 first = count && successors[0] > b ? successors[0] : exit;
+        UINT32 second = first;
         UINT32 i;
 
         for (i = 0; i < count; ++i)
+        {
+            /* Processing blocks in reverse order leaves the earliest incoming edge here. */
             blocks[successors[i]].first_pred = b;
-        if (count == 1 && end < cfg->bb_end_inst[b])
+            if (blocks[successors[i]].last_pred < b)
+                blocks[successors[i]].last_pred = b;
+        }
+        if (count == 2)
+            second = successors[1] > b ? successors[1] : exit;
+        else if (count == 1 && end < cfg->bb_end_inst[b])
         {
             const struct xs_gfx10_inst *in = &cfg->insts[end];
             if (in->enc == GFX10_ENC_SOPP && in->op >= 0x04u && in->op <= 0x09u)
@@ -12037,7 +12045,7 @@ static struct spv_cfg_acyclic_block *cfg_find_acyclic_regions(const struct spv_c
         UINT32 i, end = blocks[b].region_end;
         for (i = b + 1; i < end; ++i)
         {
-            if (blocks[i].first_pred < b)
+            if (blocks[i].first_pred < b || blocks[i].last_pred >= end)
             {
                 blocks[b].region_end = 0;
                 break;
@@ -12048,26 +12056,25 @@ static struct spv_cfg_acyclic_block *cfg_find_acyclic_regions(const struct spv_c
     return blocks;
 }
 
-static void emit_cfg_acyclic_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
-        UINT32 lo, UINT32 hi, UINT32 depth)
+static void emit_cfg_forward_blocks(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
+        UINT32 lo, UINT32 hi, UINT32 depth, bool entry_guaranteed)
 {
-    UINT32 b = lo, next_join = lo;
+    UINT32 b = lo, next_join = entry_guaranteed ? lo : hi;
 
     while (b < hi)
     {
-        const struct spv_cfg_acyclic_block *block = &cfg->acyclic[b];
         bool guaranteed = b == next_join;
-        UINT32 end = block->region_end;
+        UINT32 end = cfg->forward ? cfg->forward[b].region_end : 0;
 
         emit_cfg_guarded_block(c, cfg, b, guaranteed);
         if (guaranteed)
-            next_join = block->postdom;
+            next_join = cfg->forward ? cfg->forward[b].postdom : hi;
 
         ++b;
         if (end > b && end <= hi && depth < 16)
         {
             UINT32 guard_end = emit_cfg_pc_guard(c, b);
-            emit_cfg_acyclic_region(c, cfg, b, end, depth + 1);
+            emit_cfg_forward_blocks(c, cfg, b, end, depth + 1, true);
             emit_cfg_end_guard(c, guard_end);
             b = end;
         }
@@ -12601,11 +12608,7 @@ static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
     for (i = 0; i < nspans; ++i)
     {
         UINT32 L = spans[i].lo, R = spans[i].hi;
-        while (cur < L)
-        {
-            emit_cfg_guarded_block(c, cfg, cur, (cur == 0 && !is_loop_body));
-            cur++;
-        }
+        emit_cfg_forward_blocks(c, cfg, cur, L, 0, cur == 0 && !is_loop_body);
         {
             UINT32 loop_hdr = alloc_id(c), loop_body = alloc_id(c);
             UINT32 loop_cont = alloc_id(c), loop_merge = alloc_id(c);
@@ -12737,11 +12740,7 @@ static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
         cur = R + 1u;
     }
 
-    while (cur < hi)
-    {
-        emit_cfg_guarded_block(c, cfg, cur, cur == 0 && !is_loop_body);
-        cur++;
-    }
+    emit_cfg_forward_blocks(c, cfg, cur, hi, 0, cur == 0 && !is_loop_body);
     if (spans != stack_spans)
         HeapFree(GetProcessHeap(), 0, spans);
 }
@@ -13115,14 +13114,12 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
         cfg.bb_in_prov = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)num_bbs * MAX_SGPRS * sizeof(struct sgpr_prov));
         cfg.bb_in_vcode = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)num_bbs * 4u * sizeof(UINT64));
         cfg.bb_reached = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)num_bbs * sizeof(bool));
-        cfg.acyclic = !num_bes && prog->stage == XS_STAGE_MS && !c->lds_var ? cfg_find_acyclic_regions(&cfg) : NULL;
+        cfg.forward = (prog->stage == XS_STAGE_PS || (!num_bes && prog->stage == XS_STAGE_MS && !c->lds_var))
+                ? cfg_find_forward_regions(&cfg) : NULL;
         if (cfg.bb_in_prov && cfg.bb_reached)
             compute_cfg_provenance(c, &cfg);
 
-        if (cfg.acyclic)
-            emit_cfg_acyclic_region(c, &cfg, 0, num_bbs, 0);
-        else
-            emit_cfg_region(c, &cfg, 0, num_bbs, false, 0);
+        emit_cfg_region(c, &cfg, 0, num_bbs, false, 0);
         /* A pixel lane that reaches the end without having executed the 'done' export its program has produced no
          * pixel: discard it, instead of returning with colour outputs that were never written (and with depth).
          * On the console such a lane has EXEC clear by then; here it is one that left the pc machine early. Programs
@@ -13134,7 +13131,7 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
         HeapFree(GetProcessHeap(), 0, cfg.bb_in_prov);
         HeapFree(GetProcessHeap(), 0, cfg.bb_in_vcode);
         HeapFree(GetProcessHeap(), 0, cfg.bb_reached);
-        HeapFree(GetProcessHeap(), 0, cfg.acyclic);
+        HeapFree(GetProcessHeap(), 0, cfg.forward);
         HeapFree(GetProcessHeap(), 0, bb_first);
         HeapFree(GetProcessHeap(), 0, bb_end);
         HeapFree(GetProcessHeap(), 0, be_src);

@@ -281,6 +281,8 @@ static bool parse_fssm_blob(const BYTE *fssm, SIZE_T fssm_size, enum xs_hw_stage
 
     out->stage = found_stage;
     out->wave32 = !!(flags & (1u << 5));
+    out->scratch_per_wave_kib = ((UINT64)rd_u32(pay, (SIZE_T)rec_off + 0x48) * (out->wave32 ? 32 : 64) + 1023) / 1024;
+    out->scratch_size_known = true;
     out->num_vgprs = (regs & 0x3ffu);
     out->num_sgprs = ((regs >> 20) & 0xffu);
     if (out->num_vgprs < 16) out->num_vgprs = 16;
@@ -488,6 +490,7 @@ static bool parse_fspx_blob(const BYTE *part, SIZE_T part_size, struct xs_fssm_p
     if (!out->cs_threads[2]) out->cs_threads[2] = 1;
     out->wave32 = !!(rd_u16(pkt, 0x12) & (1u << 4));
     out->cs_rsrc2 = rd_u32(pkt, 0x18);
+    out->scratch_size_known = !(out->cs_rsrc2 & 1u);
     out->lds_bytes = ((out->cs_rsrc2 >> 15) & 0x1ffu) * 512u;
     out->num_vgprs = 64;
     out->num_sgprs = 64;

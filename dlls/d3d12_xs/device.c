@@ -575,7 +575,23 @@ static HRESULT WINAPI xs_pso_GetComputeDesc(struct xs_pso *p, D3D12_COMPUTE_PIPE
     if (d) *d = p->cmp_desc;
     return S_OK;
 }
-static HRESULT WINAPI xs_pso_GetInformationX(struct xs_pso *p, UINT info, UINT64 opt, void **blob) { return xs_blob_create(0, NULL, blob); }
+static HRESULT WINAPI xs_pso_GetInformationX(struct xs_pso *p, UINT info, UINT64 opt, void **blob)
+{
+    struct xs_fssm_program shader;
+    HRESULT hr = E_NOTIMPL;
+
+    if (!blob) return E_POINTER;
+    *blob = NULL;
+    if (info > 1 || (info == 1 && !p->is_compute)) return E_INVALIDARG;
+    if (info || !p->is_compute) return E_NOTIMPL;
+
+    /* Scratch per wave in units of 256 dwords. The caller reads one UINT even when scratch is disabled. */
+    if (!xs_dxbc_parse_fssm(p->cs.data, p->cs.size, XS_STAGE_CS, &shader)) return E_NOTIMPL;
+    if (shader.stage == XS_STAGE_CS && shader.scratch_size_known)
+        hr = xs_blob_create(sizeof(shader.scratch_per_wave_kib), &shader.scratch_per_wave_kib, blob);
+    xs_fssm_free(&shader);
+    return hr;
+}
 static HRESULT WINAPI xs_pso_SetOptionX(struct xs_pso *p, UINT t, UINT64 f, UINT sz, const void *d) { return S_OK; }
 static HRESULT WINAPI xs_pso_PatchShadersX(struct xs_pso *p, const void *vs, const void *ps, const void *es,
         const void *gs, const void *ls, const void *hs, const void *fs, const void *cs) { return S_OK; }

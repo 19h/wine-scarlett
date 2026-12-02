@@ -21,6 +21,7 @@
 #include <ctype.h>
 #include "d3d12_xs_private.h"
 #include "shader_private.h"
+#include "spirv.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
@@ -1545,6 +1546,67 @@ static ID3D12PipelineState *xs_pso_materialize_rect_internal(struct xs_pso *p)
     return p->host_rect_pso ? p->host_rect_pso : p->host_pso;
 }
 
+/* Pixel attribution diagnostic. Change stores to G-buffer target 1 in the private
+ * PSO copy, after shader-cache lookup. Keep depth, discard and other exports. */
+static void xs_mark_mesh_pixels(const struct xs_shader_blob *ms, void **code, SIZE_T *size)
+{
+    UINT32 *words = *code, *out, *p, ids[8], nids = 0, target = 0, ptr = 0, vec = 0, f32 = 0;
+    UINT32 i, n, at = 0, bound;
+    SIZE_T count = *size / 4;
+    const BYTE *bytes = ms->data;
+    if (!words || count < 5 || words[0] != SpvMagicNumber || ms->size < 8) return;
+    for (i = 5; i < count; i += n)
+    {
+        UINT32 op = words[i] & 0xffff;
+        n = words[i] >> 16;
+        if (!n || n > count - i) return;
+        if (op == SpvOpDecorate && n == 4 && words[i + 2] == SpvDecorationLocation
+                && words[i + 3] == 1 && nids < ARRAY_SIZE(ids))
+            ids[nids++] = words[i + 1];
+        if (op == SpvOpTypeFloat && n == 3 && words[i + 2] == 32)
+            f32 = words[i + 1];
+        if (op == SpvOpTypeVector && n == 4 && words[i + 2] == f32 && words[i + 3] == 4)
+            vec = words[i + 1];
+        if (op == SpvOpTypePointer && n == 4 && words[i + 2] == SpvStorageClassOutput && words[i + 3] == vec)
+            ptr = words[i + 1];
+        if (op == SpvOpVariable && n >= 4 && words[i + 1] == ptr && words[i + 3] == SpvStorageClassOutput)
+        {
+            UINT32 k;
+            for (k = 0; k < nids; ++k)
+                if (words[i + 2] == ids[k]) target = ids[k];
+        }
+        if (op == SpvOpFunction) { at = i; break; }
+    }
+    if (!target || !at || !(out = HeapAlloc(GetProcessHeap(), 0, *size + 23 * sizeof(*out)))) return;
+    memcpy(out, words, at * sizeof(*out));
+    bound = out[3];
+    out[3] += 5;
+    p = out + at;
+    for (i = 0; i < 4; ++i)
+    {
+        float channel = bytes[7 - i] / 255.0f;
+        *p++ = (4u << 16) | SpvOpConstant;
+        *p++ = f32;
+        *p++ = bound + i;
+        memcpy(p++, &channel, sizeof(channel));
+    }
+    *p++ = (7u << 16) | SpvOpConstantComposite;
+    *p++ = vec;
+    *p++ = bound + 4;
+    for (i = 0; i < 4; ++i) *p++ = bound + i;
+    memcpy(p, words + at, (count - at) * sizeof(*p));
+    for (i = at + 23; i < count + 23; i += n)
+    {
+        n = out[i] >> 16;
+        if (!n || n > count + 23 - i) { HeapFree(GetProcessHeap(), 0, out); return; }
+        if ((out[i] & 0xffff) == SpvOpStore && n >= 3 && out[i + 1] == target)
+            out[i + 2] = bound + 4;
+    }
+    HeapFree(GetProcessHeap(), 0, words);
+    *code = out;
+    *size += 23 * sizeof(*out);
+}
+
 /* Core host PSO materialization (shared by demand Draw/Dispatch and background precompile pool) */
 static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T max_spv_bytes, UINT32 *defer_ring_out)
 {
@@ -1663,6 +1725,8 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
         xs_pso_compile_stage(p, p->ms.data, p->ms.size, XS_STAGE_MS, 0, &ms_spv, &ms_sz);
         if (p->ps.data && p->ps.size)
             xs_pso_compile_stage(p, p->ps.data, p->ps.size, XS_STAGE_PS, a8_rt_mask, &ps_spv, &ps_sz);
+        if (getenv("XS_DUMP_MESH_IDS") && rtf.NumRenderTargets >= 3 && rtf.RTFormats[1] == DXGI_FORMAT_R8G8B8A8_UNORM)
+            xs_mark_mesh_pixels(&p->ms, &ps_spv, &ps_sz);
         if (p->as.data && p->as.size)
             xs_pso_compile_stage(p, p->as.data, p->as.size, XS_STAGE_AS, 0, &as_spv, &as_sz);
 

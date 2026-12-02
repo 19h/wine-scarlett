@@ -343,6 +343,24 @@ struct xs_desc_entry
 #define XS_DESC_TYPED_BASE       868352u
 #define XS_DESC_TYPED_SLOTS      131071u
 #define XS_TYPED_SRC_CAP         131072u /* device-wide CPU-only typed VkBufferView source ring */
+
+struct xs_typed_view
+{
+    ID3D12Resource *resource;
+    UINT64 first_element;
+    UINT32 count;
+    DXGI_FORMAT format;
+    UINT32 component_mapping; /* UINT_MAX for a UAV */
+};
+
+struct xs_typed_twin
+{
+    struct xs_typed_view view;
+    UINT32 references;
+    UINT32 next; /* hash chain or retired list */
+    UINT64 retire_epoch;
+};
+
 /* Scarlett heaps can be larger than the host Vulkan limit (NVIDIA: 2^20 per descriptor type). Slots below
  * XS_DESC_RING_BASE are identity-mapped; above it, 256-slot pages are mapped on demand into the host pool
  * [XS_DESC_RING_BASE, XS_DESC_NULL_PAGE * 256) through a page table stored in the stride buffer at element
@@ -592,6 +610,7 @@ struct xs_device
     D3D12_CPU_DESCRIPTOR_HANDLE typed_src_cpu_start;
     UINT32                      typed_src_inc;
     LONG                        typed_src_next;
+    struct xs_typed_view       *typed_src_views;
 
     /* Null CBV buffer for m_NullConstantBufferAddress */
     ID3D12Resource       *null_cbv_res;
@@ -871,9 +890,12 @@ struct xs_desc_heap
     UINT32                      pending_count;
     ID3D12DescriptorHeap       *null_page_src;    /* 256 null CBVs used to initialise newly mapped pages */
     UINT32                     *typed_twin_slot; /* primary host slot -> 1-based typed twin offset */
-    UINT32                     *free_typed_twins;
-    UINT32                      free_typed_twin_count;
+    struct xs_typed_twin       *typed_twins;
+    UINT32                     *typed_twin_buckets;
+    UINT32                      retired_twin_head;
+    UINT32                      retired_twin_tail;
     UINT32                      allocated_typed_twins;
+    UINT64                      typed_twin_safe_epoch;
     UINT32                      border_color_table[4];
 };
 

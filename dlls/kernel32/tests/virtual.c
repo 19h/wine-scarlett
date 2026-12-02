@@ -474,6 +474,10 @@ static void test_VirtualAlloc(void)
     ok( VirtualFree( (char *)addr1 + 0x2000, 0x2000, MEM_DECOMMIT ),
         "decommit failed %lu\n", GetLastError() );
 
+    ok(VirtualQuery((char *)addr1 + 0x3000, &info, sizeof(info)) == sizeof(info),
+       "VirtualQuery failed\n");
+    ok(info.State == MEM_RESERVE, "Unexpected state %#lx after decommit\n", info.State);
+
     ok(VirtualQuery((char *)addr1 + 0x1000, &info, sizeof(info)) == sizeof(info),
         "VirtualQuery failed\n");
     ok(info.RegionSize == 0xf000, "%Ix != 0xf000\n", info.RegionSize);

@@ -4898,6 +4898,15 @@ struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_G
                     && !(cand->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
                     && xs_sanitize_format(cand->desc.Format) != xs_format_to_typeless(xs_sanitize_format(cand->desc.Format)))
                 continue;
+            if (cand->is_raw_placed)
+            {
+                xs_raw_ref_locked(cand, GetTickCount64());
+                InterlockedIncrement(&dev->raw_stat_hit);
+            }
+            else
+            {
+                if (!xs_res_try_addref(cand)) continue;
+            }
             LeaveCriticalSection(&dev->lock);
             return cand;
         }
@@ -4922,6 +4931,8 @@ struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_G
                     && ((cand->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
                         == (norm.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))
             {
+                xs_raw_ref_locked(cand, GetTickCount64());
+                InterlockedIncrement(&dev->raw_stat_hit);
                 LeaveCriticalSection(&dev->lock);
                 return cand;
             }
@@ -4935,6 +4946,7 @@ struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_G
     if (!r) return NULL;
     r->hdr.m_pFunction = g_xs_resource_vtbl;
     r->hdr.m_RefCount = 1;
+    r->raw_index = ~0u;
     xs_priv_init(&r->priv);
     r->dev = dev; /* Device-owned raw placed resource: intentionally does NOT addref dev to avoid cycle */
     r->desc = norm;
@@ -4992,6 +5004,9 @@ struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_G
         return NULL;
     }
 
+    r->raw_host_bytes = r->host_is_pooled ? r->host_pool_size : estimate_resource_bytes(dev, &r->host_desc);
+    r->raw_host_sysmem = r->host_is_pooled ? xs_pool_slice_in_sysmem(dev, r) : r->host_in_sysmem;
+
     xs_dev_lock_enter(&dev->lock);
     if (!dev->raw_va_buckets)
         dev->raw_va_buckets = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
@@ -5009,7 +5024,11 @@ struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_G
         }
     }
     if (dev->raw_placed_count < dev->raw_placed_cap)
+    {
+        r->raw_index = dev->raw_placed_count;
         dev->raw_placed_res[dev->raw_placed_count++] = r;
+        dev->raw_host_bytes[r->raw_host_sysmem ? 1u : 0u] += r->raw_host_bytes;
+    }
     if (dev->raw_va_buckets)
     {
         UINT32 h = xs_raw_va_hash(va);
@@ -5019,6 +5038,8 @@ struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_G
     if (!dev->raw_va_min || va < dev->raw_va_min) dev->raw_va_min = va;
     if (va + r->size_bytes > dev->raw_va_max) dev->raw_va_max = va + r->size_bytes;
     xs_raw_enqueue_dirty_locked(dev, r);
+    xs_raw_ref_locked(r, GetTickCount64());
+    InterlockedIncrement(&dev->raw_stat_new);
     LeaveCriticalSection(&dev->lock);
 
     TRACE("Created raw placed texture %p va=%#llx (%ux%ux%u mips=%u fmt=%u layout=%#x size=%#llx)\n",

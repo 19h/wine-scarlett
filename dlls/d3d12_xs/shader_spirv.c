@@ -86,6 +86,27 @@ WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 #ifndef SpvCapabilityStorageTexelBufferArrayNonUniformIndexing
 #define SpvCapabilityStorageTexelBufferArrayNonUniformIndexing 5312u
 #endif
+#ifndef SpvCapabilityStorageImageReadWithoutFormat
+#define SpvCapabilityStorageImageReadWithoutFormat 55u
+#endif
+#ifndef SpvCapabilityStorageImageWriteWithoutFormat
+#define SpvCapabilityStorageImageWriteWithoutFormat 56u
+#endif
+#ifndef SpvCapabilitySignedZeroInfNanPreserve
+#define SpvCapabilitySignedZeroInfNanPreserve 4466u
+#endif
+#ifndef SpvExecutionModeSignedZeroInfNanPreserve
+#define SpvExecutionModeSignedZeroInfNanPreserve 4461u
+#endif
+#ifndef SpvDecorationNoContraction
+#define SpvDecorationNoContraction 42u
+#endif
+#ifndef GLSLstd450NMin
+#define GLSLstd450NMin 79u
+#endif
+#ifndef GLSLstd450NMax
+#define GLSLstd450NMax 80u
+#endif
 
 /* ============================================================================
  * Dynamic SPIR-V Word Buffer
@@ -222,11 +243,17 @@ struct spv_ctx
     struct spv_buf sec_entry;
     struct spv_buf sec_decor;
     struct spv_buf sec_types;
+    struct spv_buf sec_funcs;
     struct spv_buf sec_locals;
     struct spv_buf sec_body;
 
     UINT32 glsl_ext_id;
     UINT32 main_fn_id;
+
+    /* Cached helper function types & IDs (emitted lazily into sec_funcs) */
+    UINT32 t_fn_f32_2, t_fn_f32_3, t_fn_norm_f32, t_fn_buf_load1, t_fn_buf_load4, t_fn_buf_store;
+    UINT32 fn_mul_legacy, fn_min_f32, fn_max_f32, fn_med3_f32, fn_norm_f32;
+    UINT32 fn_buf_load1[2], fn_buf_load4[2], fn_buf_store[2]; /* [0]=SRV/normal, [1]=UAV/d16 */
 
     /* Core cached types */
     UINT32 t_void, t_fn_void, t_bool, t_u32, t_i32, t_f32, t_f64;
@@ -238,24 +265,36 @@ struct spv_ctx
 
     /* Image / sampler / buffer types (allocated lazily on demand) */
     UINT32 t_img_buf_srv, t_ptr_uc_img_buf_srv;
+    UINT32 t_img_buf_srv_f32, t_ptr_uc_img_buf_srv_f32;
+    UINT32 t_img_buf_srv_i32, t_ptr_uc_img_buf_srv_i32;
     UINT32 t_img_buf_uav, t_ptr_uc_img_buf_uav;
+    UINT32 t_img_buf_uav_f32, t_ptr_uc_img_buf_uav_f32;
+    UINT32 t_img_buf_uav_u32, t_ptr_uc_img_buf_uav_u32;
+    UINT32 t_img_buf_uav_i32, t_ptr_uc_img_buf_uav_i32;
     UINT32 t_img_2d_srv, t_ptr_uc_img_2d_srv, t_sampled_img_2d;
     UINT32 t_img_2d_uav, t_ptr_uc_img_2d_uav;
     UINT32 t_img_dim_srv[8], t_ptr_uc_img_dim_srv[8], t_sampled_img_dim[8];
     UINT32 t_img_dim_uav[8], t_ptr_uc_img_dim_uav[8];
     UINT32 t_img_dim_uav_u32[8], t_ptr_uc_img_dim_uav_u32[8];
+    UINT32 t_img_dim_uav_u32_unk[8], t_ptr_uc_img_dim_uav_u32_unk[8];
     UINT32 t_sampler, t_ptr_uc_sampler;
     UINT32 t_cbv_struct, t_ptr_unif_cbv, t_ptr_unif_u32;
 
     /* Runtime descriptor arrays (mutable heap + sampler heap, created lazily) */
     UINT32 var_heap_cbv;
     UINT32 var_heap_buf_srv;
+    UINT32 var_heap_buf_srv_f32;
+    UINT32 var_heap_buf_srv_i32;
     UINT32 var_heap_buf_uav;
+    UINT32 var_heap_buf_uav_f32;
+    UINT32 var_heap_buf_uav_u32;
+    UINT32 var_heap_buf_uav_i32;
     UINT32 var_heap_tex2d_srv;
     UINT32 var_heap_tex2d_uav;
     UINT32 var_heap_tex_dim_srv[8];
     UINT32 var_heap_tex_dim_uav[8];
     UINT32 var_heap_tex_dim_uav_u32[8];
+    UINT32 var_heap_tex_dim_uav_u32_unk[8];
     UINT32 var_heap_sampler;
     UINT32 var_static_samplers[64];
     bool   used_descriptor_indexing;
@@ -265,7 +304,10 @@ struct spv_ctx
     bool   used_image_1d;
     bool   used_image_query;
     bool   used_storage_ms;
+    bool   used_storage_img_read_nofmt;
+    bool   used_storage_img_write_nofmt;
     bool   used_float64;
+    bool   has_image_atomics;
 
     /* Translation gap tracker: every instruction the translator drops (UNHANDLED), stubs out (STUB)
      * or lowers with known semantic differences (APPROX) is recorded with its first PC. */
@@ -372,7 +414,7 @@ struct spv_ctx
         UINT32 dyn_idx_var;
         UINT32 static_off;
         UINT32 res_id;
-    } bb_buf_cache[8];
+    } bb_buf_cache[16];
     UINT32 bb_buf_cache_cnt;
     UINT32 code_data_var;    /* Private constant u32[] for s_getpc_b64 constant pools */
     UINT32 t_ptr_priv_u32;
@@ -382,6 +424,9 @@ struct spv_ctx
 
     struct sgpr_prov prov[MAX_SGPRS];
     UINT64           v_code_pc[4]; /* VGPR bitmask: holds s_getpc_b64 code-pool byte offset */
+    UINT64           v_int_packed[4]; /* VGPR bitmask: holds bit-assembled integer word for R32_UINT image_store */
+    UINT32           v_val_id[MAX_VGPRS]; /* Monotonic value-origin ID to detect splatted packed words */
+    UINT32           next_val_id;
     UINT32           s_rsrc1_bits[MAX_SGPRS]; /* tracked constant bits in SGPR (for RSRC1 stride bits 16..29) */
     UINT32           dbg_s_wr_info[MAX_SGPRS];
     struct
@@ -498,6 +543,11 @@ static UINT32 const_insert(struct spv_ctx *c, UINT32 tid, UINT32 val)
 static UINT32 const_u32(struct spv_ctx *c, UINT32 val)
 {
     return const_insert(c, c->t_u32, val);
+}
+
+static UINT32 const_i32(struct spv_ctx *c, INT32 val)
+{
+    return const_insert(c, c->t_i32, (UINT32)val);
 }
 
 static UINT32 const_f32_bits(struct spv_ctx *c, UINT32 bits)
@@ -1064,6 +1114,8 @@ static void wr_v_u32_unmasked(struct spv_ctx *c, UINT32 idx, UINT32 val)
     UINT32 h = (c->w64_folded && c->w64_half) ? 1u : 0u;
     if (idx >= MAX_VGPRS) return;
     v_code_pc_set(c->v_code_pc, idx, false);
+    v_code_pc_set(c->v_int_packed, idx, false);
+    c->v_val_id[idx] = ++c->next_val_id;
     if (c->bb_cache_active)
     {
         c->bb_v_id[h][idx] = val;
@@ -1079,6 +1131,8 @@ static void wr_v_f32_unmasked(struct spv_ctx *c, UINT32 idx, UINT32 fval)
     UINT32 h = (c->w64_folded && c->w64_half) ? 1u : 0u;
     if (idx >= MAX_VGPRS) return;
     v_code_pc_set(c->v_code_pc, idx, false);
+    v_code_pc_set(c->v_int_packed, idx, false);
+    c->v_val_id[idx] = ++c->next_val_id;
     if (c->bb_cache_active)
     {
         c->bb_v_f32[h][idx] = fval;
@@ -1277,12 +1331,239 @@ static void wr_v_f64(struct spv_ctx *c, UINT16 dst_v, UINT32 f64_val)
     wr_v_u32(c, dst_v + 1, emit_extract(c, c->t_u32, v2, 1));
 }
 
+/* Emit an OpFunctionCall with n arguments */
+static UINT32 emit_fn_call_n(struct spv_ctx *c, UINT32 ret_type, UINT32 fn_id, UINT32 n, const UINT32 *args)
+{
+    UINT32 id = alloc_id(c), i;
+    spv_op(&c->sec_body, SpvOpFunctionCall, 4u + n);
+    spv_put(&c->sec_body, ret_type);
+    spv_put(&c->sec_body, id);
+    spv_put(&c->sec_body, fn_id);
+    for (i = 0; i < n; ++i)
+        spv_put(&c->sec_body, args[i]);
+    return id;
+}
+
+/* Bitwise IEEE-754 f32 NaN / zero checks so NVIDIA fast-math cannot fold them away */
+static UINT32 emit_f32_is_nan(struct spv_ctx *c, UINT32 f)
+{
+    UINT32 bits = emit_bitcast(c, c->t_u32, f);
+    UINT32 mag = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, bits, const_u32(c, 0x7fffffffu));
+    return emit_binop(c, SpvOpUGreaterThan, c->t_bool, mag, const_u32(c, 0x7f800000u));
+}
+
+static UINT32 emit_f32_is_zero(struct spv_ctx *c, UINT32 f)
+{
+    UINT32 bits = emit_bitcast(c, c->t_u32, f);
+    UINT32 mag = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, bits, const_u32(c, 0x7fffffffu));
+    return emit_binop(c, SpvOpIEqual, c->t_bool, mag, const_u32(c, 0));
+}
+
+static UINT32 ensure_t_fn_f32_2(struct spv_ctx *c)
+{
+    if (!c->t_fn_f32_2)
+    {
+        c->t_fn_f32_2 = alloc_id(c);
+        spv_op(&c->sec_types, SpvOpTypeFunction, 5);
+        spv_put(&c->sec_types, c->t_fn_f32_2);
+        spv_put(&c->sec_types, c->t_f32);
+        spv_put(&c->sec_types, c->t_f32);
+        spv_put(&c->sec_types, c->t_f32);
+    }
+    return c->t_fn_f32_2;
+}
+
+static UINT32 ensure_fn_mul_legacy(struct spv_ctx *c)
+{
+    if (!c->fn_mul_legacy)
+    {
+        UINT32 ft = ensure_t_fn_f32_2(c);
+        struct spv_buf saved = c->sec_body;
+        UINT32 fn = alloc_id(c), pa = alloc_id(c), pb = alloc_id(c), lbl = alloc_id(c);
+        UINT32 z, prod, res;
+        c->sec_body = c->sec_funcs;
+        spv_op(&c->sec_body, SpvOpFunction, 5);
+        spv_put(&c->sec_body, c->t_f32); spv_put(&c->sec_body, fn);
+        spv_put(&c->sec_body, SpvFunctionControlMaskNone); spv_put(&c->sec_body, ft);
+        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_f32); spv_put(&c->sec_body, pa);
+        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_f32); spv_put(&c->sec_body, pb);
+        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl);
+        z = emit_binop(c, SpvOpLogicalOr, c->t_bool, emit_f32_is_zero(c, pa), emit_f32_is_zero(c, pb));
+        prod = emit_binop(c, SpvOpFMul, c->t_f32, pa, pb);
+        add_decor(c, prod, SpvDecorationNoContraction);
+        res = emit_triop(c, SpvOpSelect, c->t_f32, z, const_f32_bits(c, 0u), prod);
+        spv_op(&c->sec_body, SpvOpReturnValue, 2); spv_put(&c->sec_body, res);
+        spv_op(&c->sec_body, SpvOpFunctionEnd, 1);
+        c->sec_funcs = c->sec_body;
+        c->sec_body = saved;
+        c->fn_mul_legacy = fn;
+    }
+    return c->fn_mul_legacy;
+}
+
+static UINT32 ensure_fn_min_f32(struct spv_ctx *c)
+{
+    if (!c->fn_min_f32)
+    {
+        UINT32 ft = ensure_t_fn_f32_2(c);
+        struct spv_buf saved = c->sec_body;
+        UINT32 fn = alloc_id(c), pa = alloc_id(c), pb = alloc_id(c), lbl = alloc_id(c);
+        UINT32 ba, bb, ma, mb, na, nb, bz, zres, r;
+        c->sec_body = c->sec_funcs;
+        spv_op(&c->sec_body, SpvOpFunction, 5);
+        spv_put(&c->sec_body, c->t_f32); spv_put(&c->sec_body, fn);
+        spv_put(&c->sec_body, SpvFunctionControlMaskNone); spv_put(&c->sec_body, ft);
+        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_f32); spv_put(&c->sec_body, pa);
+        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_f32); spv_put(&c->sec_body, pb);
+        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl);
+        ba = emit_bitcast(c, c->t_u32, pa);
+        bb = emit_bitcast(c, c->t_u32, pb);
+        ma = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, ba, const_u32(c, 0x7fffffffu));
+        mb = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, bb, const_u32(c, 0x7fffffffu));
+        na = emit_binop(c, SpvOpUGreaterThan, c->t_bool, ma, const_u32(c, 0x7f800000u));
+        nb = emit_binop(c, SpvOpUGreaterThan, c->t_bool, mb, const_u32(c, 0x7f800000u));
+        bz = emit_binop(c, SpvOpIEqual, c->t_bool, emit_binop(c, SpvOpBitwiseOr, c->t_u32, ma, mb), const_u32(c, 0));
+        zres = emit_bitcast(c, c->t_f32, emit_binop(c, SpvOpBitwiseOr, c->t_u32, ba, bb));
+        r = emit_glsl2(c, GLSLstd450NMin, c->t_f32, pa, pb);
+        r = emit_triop(c, SpvOpSelect, c->t_f32, bz, zres, r);
+        r = emit_triop(c, SpvOpSelect, c->t_f32, nb, pa, r);
+        r = emit_triop(c, SpvOpSelect, c->t_f32, na, pb, r);
+        spv_op(&c->sec_body, SpvOpReturnValue, 2); spv_put(&c->sec_body, r);
+        spv_op(&c->sec_body, SpvOpFunctionEnd, 1);
+        c->sec_funcs = c->sec_body;
+        c->sec_body = saved;
+        c->fn_min_f32 = fn;
+    }
+    return c->fn_min_f32;
+}
+
+static UINT32 ensure_fn_max_f32(struct spv_ctx *c)
+{
+    if (!c->fn_max_f32)
+    {
+        UINT32 ft = ensure_t_fn_f32_2(c);
+        struct spv_buf saved = c->sec_body;
+        UINT32 fn = alloc_id(c), pa = alloc_id(c), pb = alloc_id(c), lbl = alloc_id(c);
+        UINT32 ba, bb, ma, mb, na, nb, bz, zres, r;
+        c->sec_body = c->sec_funcs;
+        spv_op(&c->sec_body, SpvOpFunction, 5);
+        spv_put(&c->sec_body, c->t_f32); spv_put(&c->sec_body, fn);
+        spv_put(&c->sec_body, SpvFunctionControlMaskNone); spv_put(&c->sec_body, ft);
+        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_f32); spv_put(&c->sec_body, pa);
+        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_f32); spv_put(&c->sec_body, pb);
+        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl);
+        ba = emit_bitcast(c, c->t_u32, pa);
+        bb = emit_bitcast(c, c->t_u32, pb);
+        ma = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, ba, const_u32(c, 0x7fffffffu));
+        mb = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, bb, const_u32(c, 0x7fffffffu));
+        na = emit_binop(c, SpvOpUGreaterThan, c->t_bool, ma, const_u32(c, 0x7f800000u));
+        nb = emit_binop(c, SpvOpUGreaterThan, c->t_bool, mb, const_u32(c, 0x7f800000u));
+        bz = emit_binop(c, SpvOpIEqual, c->t_bool, emit_binop(c, SpvOpBitwiseOr, c->t_u32, ma, mb), const_u32(c, 0));
+        zres = emit_bitcast(c, c->t_f32, emit_binop(c, SpvOpBitwiseAnd, c->t_u32, ba, bb));
+        r = emit_glsl2(c, GLSLstd450NMax, c->t_f32, pa, pb);
+        r = emit_triop(c, SpvOpSelect, c->t_f32, bz, zres, r);
+        r = emit_triop(c, SpvOpSelect, c->t_f32, nb, pa, r);
+        r = emit_triop(c, SpvOpSelect, c->t_f32, na, pb, r);
+        spv_op(&c->sec_body, SpvOpReturnValue, 2); spv_put(&c->sec_body, r);
+        spv_op(&c->sec_body, SpvOpFunctionEnd, 1);
+        c->sec_funcs = c->sec_body;
+        c->sec_body = saved;
+        c->fn_max_f32 = fn;
+    }
+    return c->fn_max_f32;
+}
+
+/* RDNA2 legacy multiply: 0 * anything (including Inf and NaN) == +0.0 */
+static UINT32 emit_f32_mul_legacy(struct spv_ctx *c, UINT32 a, UINT32 b)
+{
+    UINT32 args[2];
+    args[0] = a; args[1] = b;
+    return emit_fn_call_n(c, c->t_f32, ensure_fn_mul_legacy(c), 2, args);
+}
+
+/* RDNA2 v_min_f32 / v_max_f32: returns the non-NaN operand if one is NaN, and orders -0.0 < +0.0 */
+static UINT32 emit_f32_min(struct spv_ctx *c, UINT32 a, UINT32 b)
+{
+    UINT32 args[2];
+    args[0] = a; args[1] = b;
+    return emit_fn_call_n(c, c->t_f32, ensure_fn_min_f32(c), 2, args);
+}
+
+static UINT32 emit_f32_max(struct spv_ctx *c, UINT32 a, UINT32 b)
+{
+    UINT32 args[2];
+    args[0] = a; args[1] = b;
+    return emit_fn_call_n(c, c->t_f32, ensure_fn_max_f32(c), 2, args);
+}
+
+static UINT32 ensure_fn_med3_f32(struct spv_ctx *c)
+{
+    if (!c->fn_med3_f32)
+    {
+        UINT32 fn_mn = ensure_fn_min_f32(c);
+        UINT32 fn_mx = ensure_fn_max_f32(c);
+        struct spv_buf saved;
+        UINT32 fn, pa, pb, pd, lbl, any_nan, mn_ab, mx_ab, mn3, mxd, med, res, args[2];
+        if (!c->t_fn_f32_3)
+        {
+            c->t_fn_f32_3 = alloc_id(c);
+            spv_op(&c->sec_types, SpvOpTypeFunction, 6);
+            spv_put(&c->sec_types, c->t_fn_f32_3);
+            spv_put(&c->sec_types, c->t_f32);
+            spv_put(&c->sec_types, c->t_f32);
+            spv_put(&c->sec_types, c->t_f32);
+            spv_put(&c->sec_types, c->t_f32);
+        }
+        saved = c->sec_body;
+        fn = alloc_id(c); pa = alloc_id(c); pb = alloc_id(c); pd = alloc_id(c); lbl = alloc_id(c);
+        c->sec_body = c->sec_funcs;
+        spv_op(&c->sec_body, SpvOpFunction, 5);
+        spv_put(&c->sec_body, c->t_f32); spv_put(&c->sec_body, fn);
+        spv_put(&c->sec_body, SpvFunctionControlMaskNone); spv_put(&c->sec_body, c->t_fn_f32_3);
+        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_f32); spv_put(&c->sec_body, pa);
+        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_f32); spv_put(&c->sec_body, pb);
+        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_f32); spv_put(&c->sec_body, pd);
+        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl);
+        any_nan = emit_binop(c, SpvOpLogicalOr, c->t_bool,
+                emit_binop(c, SpvOpLogicalOr, c->t_bool, emit_f32_is_nan(c, pa), emit_f32_is_nan(c, pb)),
+                emit_f32_is_nan(c, pd));
+        args[0] = pa; args[1] = pb; mn_ab = emit_fn_call_n(c, c->t_f32, fn_mn, 2, args);
+        args[0] = pa; args[1] = pb; mx_ab = emit_fn_call_n(c, c->t_f32, fn_mx, 2, args);
+        args[0] = mn_ab; args[1] = pd; mn3 = emit_fn_call_n(c, c->t_f32, fn_mn, 2, args);
+        args[0] = mx_ab; args[1] = pd; mxd = emit_fn_call_n(c, c->t_f32, fn_mn, 2, args);
+        args[0] = mn_ab; args[1] = mxd; med = emit_fn_call_n(c, c->t_f32, fn_mx, 2, args);
+        res = emit_triop(c, SpvOpSelect, c->t_f32, any_nan, mn3, med);
+        spv_op(&c->sec_body, SpvOpReturnValue, 2); spv_put(&c->sec_body, res);
+        spv_op(&c->sec_body, SpvOpFunctionEnd, 1);
+        c->sec_funcs = c->sec_body;
+        c->sec_body = saved;
+        c->fn_med3_f32 = fn;
+    }
+    return c->fn_med3_f32;
+}
+
+/* RDNA2 v_med3_f32: if any operand is NaN, returns NaN-skipping min of the three */
+static UINT32 emit_f32_med3(struct spv_ctx *c, UINT32 a, UINT32 b, UINT32 d)
+{
+    UINT32 args[3];
+    args[0] = a; args[1] = b; args[2] = d;
+    return emit_fn_call_n(c, c->t_f32, ensure_fn_med3_f32(c), 3, args);
+}
+
+/* Clamp float pixel exports to [-65024, +65024] and turn NaN into +0.0 */
+static UINT32 emit_f32_hdr_clamp(struct spv_ctx *c, UINT32 f)
+{
+    UINT32 is_nan = emit_f32_is_nan(c, f);
+    UINT32 cl = emit_f32_min(c, emit_f32_max(c, f, const_f32_bits(c, 0xc77e0000u)), const_f32_bits(c, 0x477e0000u));
+    return emit_triop(c, SpvOpSelect, c->t_f32, is_nan, const_f32_bits(c, 0u), cl);
+}
+
 static UINT32 apply_f32_omod_clamp(struct spv_ctx *c, UINT32 f, UINT8 omod, bool clamp)
 {
     if (omod == 1) f = emit_binop(c, SpvOpFMul, c->t_f32, f, const_f32_bits(c, 0x40000000u));
     else if (omod == 2) f = emit_binop(c, SpvOpFMul, c->t_f32, f, const_f32_bits(c, 0x40800000u));
     else if (omod == 3) f = emit_binop(c, SpvOpFMul, c->t_f32, f, const_f32_bits(c, 0x3f000000u));
-    if (clamp) f = emit_glsl3(c, GLSLstd450FClamp, c->t_f32, f, const_f32_bits(c, 0), const_f32_bits(c, 0x3f800000u));
+    if (clamp) f = emit_f32_min(c, emit_f32_max(c, f, const_f32_bits(c, 0u)), const_f32_bits(c, 0x3f800000u));
     return f;
 }
 
@@ -1528,13 +1809,47 @@ static void ensure_img_dim_uav(struct spv_ctx *c, UINT8 dim)
     spv_put(&c->sec_types, spv_arr[d]);
     spv_put(&c->sec_types, spv_ms[d]);
     spv_put(&c->sec_types, 2);
-    spv_put(&c->sec_types, SpvImageFormatRgba32f);
+    spv_put(&c->sec_types, SpvImageFormatUnknown);
 
     c->t_ptr_uc_img_dim_uav[d] = alloc_id(c);
     spv_op(&c->sec_types, SpvOpTypePointer, 4);
     spv_put(&c->sec_types, c->t_ptr_uc_img_dim_uav[d]);
     spv_put(&c->sec_types, SpvStorageClassUniformConstant);
     spv_put(&c->sec_types, c->t_img_dim_uav[d]);
+}
+
+/* Ensure lazy SPIR-V formatless u32 UAV storage image types for integer/packed image_store */
+static void ensure_img_dim_uav_u32_unk(struct spv_ctx *c, UINT8 dim)
+{
+    static const UINT32 spv_dims[8] = {
+        SpvDim1D, SpvDim2D, SpvDim3D, SpvDim2D, /* Cube UAV -> 2DArray */
+        SpvDim1D, SpvDim2D, SpvDim2D, SpvDim2D
+    };
+    static const UINT32 spv_arr[8]  = { 0, 0, 0, 1, 1, 1, 0, 1 };
+    static const UINT32 spv_ms[8]   = { 0, 0, 0, 0, 0, 0, 1, 1 };
+    UINT8 d = dim & 7u;
+
+    if (c->t_img_dim_uav_u32_unk[d]) return;
+
+    if (d == 0u || d == 4u) c->used_image_1d = true;
+    if (d == 6u || d == 7u) c->used_storage_ms = true;
+
+    c->t_img_dim_uav_u32_unk[d] = alloc_id(c);
+    spv_op(&c->sec_types, SpvOpTypeImage, 9);
+    spv_put(&c->sec_types, c->t_img_dim_uav_u32_unk[d]);
+    spv_put(&c->sec_types, c->t_u32);
+    spv_put(&c->sec_types, spv_dims[d]);
+    spv_put(&c->sec_types, 0);
+    spv_put(&c->sec_types, spv_arr[d]);
+    spv_put(&c->sec_types, spv_ms[d]);
+    spv_put(&c->sec_types, 2);
+    spv_put(&c->sec_types, SpvImageFormatUnknown);
+
+    c->t_ptr_uc_img_dim_uav_u32_unk[d] = alloc_id(c);
+    spv_op(&c->sec_types, SpvOpTypePointer, 4);
+    spv_put(&c->sec_types, c->t_ptr_uc_img_dim_uav_u32_unk[d]);
+    spv_put(&c->sec_types, SpvStorageClassUniformConstant);
+    spv_put(&c->sec_types, c->t_img_dim_uav_u32_unk[d]);
 }
 
 /* Ensure lazy SPIR-V R32ui UAV storage image types for GFX10 MIMG image_atomic_* */
@@ -1619,6 +1934,101 @@ static void ensure_img_buf_uav_type(struct spv_ctx *c)
     spv_put(&c->sec_types, c->t_img_buf_uav);
 }
 
+static void ensure_img_buf_srv_f32_type(struct spv_ctx *c)
+{
+    if (c->t_img_buf_srv_f32) return;
+    c->used_image_buffer = true;
+    c->t_img_buf_srv_f32 = alloc_id(c);
+    spv_op(&c->sec_types, SpvOpTypeImage, 9);
+    spv_put(&c->sec_types, c->t_img_buf_srv_f32);
+    spv_put(&c->sec_types, c->t_f32);
+    spv_put(&c->sec_types, SpvDimBuffer);
+    spv_put(&c->sec_types, 0); spv_put(&c->sec_types, 0); spv_put(&c->sec_types, 0);
+    spv_put(&c->sec_types, 1); /* Sampled=1 (UniformTexelBuffer) */
+    spv_put(&c->sec_types, SpvImageFormatUnknown);
+    c->t_ptr_uc_img_buf_srv_f32 = alloc_id(c);
+    spv_op(&c->sec_types, SpvOpTypePointer, 4);
+    spv_put(&c->sec_types, c->t_ptr_uc_img_buf_srv_f32);
+    spv_put(&c->sec_types, SpvStorageClassUniformConstant);
+    spv_put(&c->sec_types, c->t_img_buf_srv_f32);
+}
+
+static void ensure_img_buf_srv_i32_type(struct spv_ctx *c)
+{
+    if (c->t_img_buf_srv_i32) return;
+    c->used_image_buffer = true;
+    c->t_img_buf_srv_i32 = alloc_id(c);
+    spv_op(&c->sec_types, SpvOpTypeImage, 9);
+    spv_put(&c->sec_types, c->t_img_buf_srv_i32);
+    spv_put(&c->sec_types, c->t_i32);
+    spv_put(&c->sec_types, SpvDimBuffer);
+    spv_put(&c->sec_types, 0); spv_put(&c->sec_types, 0); spv_put(&c->sec_types, 0);
+    spv_put(&c->sec_types, 1); /* Sampled=1 (UniformTexelBuffer) */
+    spv_put(&c->sec_types, SpvImageFormatUnknown);
+    c->t_ptr_uc_img_buf_srv_i32 = alloc_id(c);
+    spv_op(&c->sec_types, SpvOpTypePointer, 4);
+    spv_put(&c->sec_types, c->t_ptr_uc_img_buf_srv_i32);
+    spv_put(&c->sec_types, SpvStorageClassUniformConstant);
+    spv_put(&c->sec_types, c->t_img_buf_srv_i32);
+}
+
+static void ensure_img_buf_uav_f32_type(struct spv_ctx *c)
+{
+    if (c->t_img_buf_uav_f32) return;
+    c->used_image_buffer = true;
+    c->t_img_buf_uav_f32 = alloc_id(c);
+    spv_op(&c->sec_types, SpvOpTypeImage, 9);
+    spv_put(&c->sec_types, c->t_img_buf_uav_f32);
+    spv_put(&c->sec_types, c->t_f32);
+    spv_put(&c->sec_types, SpvDimBuffer);
+    spv_put(&c->sec_types, 0); spv_put(&c->sec_types, 0); spv_put(&c->sec_types, 0);
+    spv_put(&c->sec_types, 2); /* Sampled=2 (StorageTexelBuffer) */
+    spv_put(&c->sec_types, SpvImageFormatUnknown);
+    c->t_ptr_uc_img_buf_uav_f32 = alloc_id(c);
+    spv_op(&c->sec_types, SpvOpTypePointer, 4);
+    spv_put(&c->sec_types, c->t_ptr_uc_img_buf_uav_f32);
+    spv_put(&c->sec_types, SpvStorageClassUniformConstant);
+    spv_put(&c->sec_types, c->t_img_buf_uav_f32);
+}
+
+static void ensure_img_buf_uav_u32_type(struct spv_ctx *c)
+{
+    if (c->t_img_buf_uav_u32) return;
+    c->used_image_buffer = true;
+    c->t_img_buf_uav_u32 = alloc_id(c);
+    spv_op(&c->sec_types, SpvOpTypeImage, 9);
+    spv_put(&c->sec_types, c->t_img_buf_uav_u32);
+    spv_put(&c->sec_types, c->t_u32);
+    spv_put(&c->sec_types, SpvDimBuffer);
+    spv_put(&c->sec_types, 0); spv_put(&c->sec_types, 0); spv_put(&c->sec_types, 0);
+    spv_put(&c->sec_types, 2); /* Sampled=2 (StorageTexelBuffer) */
+    spv_put(&c->sec_types, SpvImageFormatUnknown);
+    c->t_ptr_uc_img_buf_uav_u32 = alloc_id(c);
+    spv_op(&c->sec_types, SpvOpTypePointer, 4);
+    spv_put(&c->sec_types, c->t_ptr_uc_img_buf_uav_u32);
+    spv_put(&c->sec_types, SpvStorageClassUniformConstant);
+    spv_put(&c->sec_types, c->t_img_buf_uav_u32);
+}
+
+static void ensure_img_buf_uav_i32_type(struct spv_ctx *c)
+{
+    if (c->t_img_buf_uav_i32) return;
+    c->used_image_buffer = true;
+    c->t_img_buf_uav_i32 = alloc_id(c);
+    spv_op(&c->sec_types, SpvOpTypeImage, 9);
+    spv_put(&c->sec_types, c->t_img_buf_uav_i32);
+    spv_put(&c->sec_types, c->t_i32);
+    spv_put(&c->sec_types, SpvDimBuffer);
+    spv_put(&c->sec_types, 0); spv_put(&c->sec_types, 0); spv_put(&c->sec_types, 0);
+    spv_put(&c->sec_types, 2); /* Sampled=2 (StorageTexelBuffer) */
+    spv_put(&c->sec_types, SpvImageFormatUnknown);
+    c->t_ptr_uc_img_buf_uav_i32 = alloc_id(c);
+    spv_op(&c->sec_types, SpvOpTypePointer, 4);
+    spv_put(&c->sec_types, c->t_ptr_uc_img_buf_uav_i32);
+    spv_put(&c->sec_types, SpvStorageClassUniformConstant);
+    spv_put(&c->sec_types, c->t_img_buf_uav_i32);
+}
+
 static void ensure_img_2d_types(struct spv_ctx *c)
 {
     if (c->t_img_2d_srv) return;
@@ -1663,7 +2073,7 @@ static void ensure_img_2d_types(struct spv_ctx *c)
     spv_put(&c->sec_types, 0);
     spv_put(&c->sec_types, 0);
     spv_put(&c->sec_types, 2);
-    spv_put(&c->sec_types, SpvImageFormatRgba32f);
+    spv_put(&c->sec_types, SpvImageFormatUnknown);
 
     c->t_ptr_uc_img_2d_uav = alloc_id(c);
     spv_op(&c->sec_types, SpvOpTypePointer, 4);
@@ -2187,7 +2597,8 @@ static UINT32 ensure_heap_array(struct spv_ctx *c, UINT32 *var_slot, UINT32 elem
     add_decor1(c, *var_slot, SpvDecorationBinding, 0);
     if (var_slot == &c->var_heap_buf_uav || var_slot == &c->var_heap_tex2d_uav
             || (var_slot >= &c->var_heap_tex_dim_uav[0] && var_slot < &c->var_heap_tex_dim_uav[8])
-            || (var_slot >= &c->var_heap_tex_dim_uav_u32[0] && var_slot < &c->var_heap_tex_dim_uav_u32[8]))
+            || (var_slot >= &c->var_heap_tex_dim_uav_u32[0] && var_slot < &c->var_heap_tex_dim_uav_u32[8])
+            || (var_slot >= &c->var_heap_tex_dim_uav_u32_unk[0] && var_slot < &c->var_heap_tex_dim_uav_u32_unk[8]))
         add_decor(c, *var_slot, SpvDecorationCoherent);
     return *var_slot;
 }
@@ -2422,19 +2833,775 @@ static UINT32 const_f32_val(struct spv_ctx *c, float v)
     return const_f32_bits(c, b);
 }
 
-/* Typed buffer load (tbuffer_load_format_*): fetch the element at byte_off and convert each requested component
- * like the texture unit does; missing components read as (0, 0, 0, 1). Writes nreq VGPRs starting at vdata. */
-static void emit_typed_buffer_load(struct spv_ctx *c, UINT8 sbase, UINT32 byte_off, UINT32 fmt, UINT32 nreq, UINT32 vdata)
+/* Branchless (1 basic block, 0 switches) exact correctly-rounded IEEE-754 f32 quotient code / (2^w - 1)
+ * for w in {2, 7, 8, 10, 15, 16}. Pure 32-bit repeating-binary-fraction arithmetic: 0 ULP error for all inputs,
+ * 0 -> +0.0, code >= (2^w - 1) -> +/-1.0. Marked DontInline so huge shaders do not multiply CFG/IR size. */
+static UINT32 ensure_fn_norm_f32(struct spv_ctx *c)
+{
+    if (!c->fn_norm_f32)
+    {
+        struct spv_buf saved;
+        UINT32 fn, p_code, p_w, p_neg, lbl_entry;
+        UINT32 h2, h7, l7, h8, h10, l10, h15, l15, h16;
+        UINT32 is2, is7, is10, is15, is16;
+        UINT32 hi, lo, mx, hi_is_z, safe_hi, msb, lz, rsh, msb31, norm, mant24, exp, res, one;
+        if (!c->t_fn_norm_f32)
+        {
+            c->t_fn_norm_f32 = alloc_id(c);
+            spv_op(&c->sec_types, SpvOpTypeFunction, 6);
+            spv_put(&c->sec_types, c->t_fn_norm_f32);
+            spv_put(&c->sec_types, c->t_u32);
+            spv_put(&c->sec_types, c->t_u32);
+            spv_put(&c->sec_types, c->t_u32);
+            spv_put(&c->sec_types, c->t_u32);
+        }
+        saved = c->sec_body;
+        c->sec_body = c->sec_funcs;
+
+        fn = alloc_id(c); p_code = alloc_id(c); p_w = alloc_id(c); p_neg = alloc_id(c);
+        lbl_entry = alloc_id(c);
+
+        spv_op(&c->sec_body, SpvOpFunction, 5);
+        spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, fn);
+        spv_put(&c->sec_body, SpvFunctionControlDontInlineMask); spv_put(&c->sec_body, c->t_fn_norm_f32);
+        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, p_code);
+        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, p_w);
+        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, p_neg);
+        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_entry);
+
+        h2 = emit_binop(c, SpvOpIMul, c->t_u32, p_code, const_u32(c, 0x55555555u));
+        h7 = emit_binop(c, SpvOpBitwiseOr, c->t_u32,
+                emit_binop(c, SpvOpBitwiseOr, c->t_u32,
+                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 25)),
+                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 18))),
+                emit_binop(c, SpvOpBitwiseOr, c->t_u32,
+                        emit_binop(c, SpvOpBitwiseOr, c->t_u32,
+                                emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 11)),
+                                emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 4))),
+                        emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_code, const_u32(c, 3))));
+        l7 = emit_binop(c, SpvOpBitwiseOr, c->t_u32,
+                emit_binop(c, SpvOpBitwiseOr, c->t_u32,
+                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 29)),
+                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 22))),
+                emit_binop(c, SpvOpBitwiseOr, c->t_u32,
+                        emit_binop(c, SpvOpBitwiseOr, c->t_u32,
+                                emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 15)),
+                                emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 8))),
+                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 1))));
+        h8 = emit_binop(c, SpvOpIMul, c->t_u32, p_code, const_u32(c, 0x01010101u));
+        h10 = emit_binop(c, SpvOpBitwiseOr, c->t_u32,
+                emit_binop(c, SpvOpBitwiseOr, c->t_u32,
+                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 22)),
+                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 12))),
+                emit_binop(c, SpvOpBitwiseOr, c->t_u32,
+                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 2)),
+                        emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_code, const_u32(c, 8))));
+        l10 = emit_binop(c, SpvOpBitwiseOr, c->t_u32,
+                emit_binop(c, SpvOpBitwiseOr, c->t_u32,
+                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 24)),
+                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 14))),
+                emit_binop(c, SpvOpBitwiseOr, c->t_u32,
+                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 4)),
+                        emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_code, const_u32(c, 6))));
+        h15 = emit_binop(c, SpvOpBitwiseOr, c->t_u32,
+                emit_binop(c, SpvOpBitwiseOr, c->t_u32,
+                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 17)),
+                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 2))),
+                emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_code, const_u32(c, 13)));
+        l15 = emit_binop(c, SpvOpBitwiseOr, c->t_u32,
+                emit_binop(c, SpvOpBitwiseOr, c->t_u32,
+                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 19)),
+                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 4))),
+                emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_code, const_u32(c, 11)));
+        h16 = emit_binop(c, SpvOpBitwiseOr, c->t_u32,
+                emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, p_code, const_u32(c, 16)), p_code);
+
+        is2  = emit_binop(c, SpvOpIEqual, c->t_bool, p_w, const_u32(c, 2));
+        is7  = emit_binop(c, SpvOpIEqual, c->t_bool, p_w, const_u32(c, 7));
+        is10 = emit_binop(c, SpvOpIEqual, c->t_bool, p_w, const_u32(c, 10));
+        is15 = emit_binop(c, SpvOpIEqual, c->t_bool, p_w, const_u32(c, 15));
+        is16 = emit_binop(c, SpvOpIEqual, c->t_bool, p_w, const_u32(c, 16));
+
+        hi = h8;  hi = emit_triop(c, SpvOpSelect, c->t_u32, is2, h2, hi);
+        hi = emit_triop(c, SpvOpSelect, c->t_u32, is7, h7, hi);
+        hi = emit_triop(c, SpvOpSelect, c->t_u32, is10, h10, hi);
+        hi = emit_triop(c, SpvOpSelect, c->t_u32, is15, h15, hi);
+        hi = emit_triop(c, SpvOpSelect, c->t_u32, is16, h16, hi);
+
+        lo = h8;  lo = emit_triop(c, SpvOpSelect, c->t_u32, is2, h2, lo);
+        lo = emit_triop(c, SpvOpSelect, c->t_u32, is7, l7, lo);
+        lo = emit_triop(c, SpvOpSelect, c->t_u32, is10, l10, lo);
+        lo = emit_triop(c, SpvOpSelect, c->t_u32, is15, l15, lo);
+        lo = emit_triop(c, SpvOpSelect, c->t_u32, is16, h16, lo);
+
+        mx = const_u32(c, 255);
+        mx = emit_triop(c, SpvOpSelect, c->t_u32, is2,  const_u32(c, 3),     mx);
+        mx = emit_triop(c, SpvOpSelect, c->t_u32, is7,  const_u32(c, 127),   mx);
+        mx = emit_triop(c, SpvOpSelect, c->t_u32, is10, const_u32(c, 1023),  mx);
+        mx = emit_triop(c, SpvOpSelect, c->t_u32, is15, const_u32(c, 32767), mx);
+        mx = emit_triop(c, SpvOpSelect, c->t_u32, is16, const_u32(c, 65535), mx);
+
+        hi_is_z = emit_binop(c, SpvOpIEqual, c->t_bool, hi, const_u32(c, 0));
+        safe_hi = emit_triop(c, SpvOpSelect, c->t_u32, hi_is_z, const_u32(c, 1), hi);
+        msb = emit_glsl1(c, GLSLstd450FindUMsb, c->t_u32, safe_hi);
+        lz  = emit_binop(c, SpvOpISub, c->t_u32, const_u32(c, 31), msb);
+        rsh = emit_binop(c, SpvOpBitwiseAnd, c->t_u32,
+                emit_binop(c, SpvOpIAdd, c->t_u32, msb, const_u32(c, 1)), const_u32(c, 31));
+        msb31 = emit_binop(c, SpvOpIEqual, c->t_bool, msb, const_u32(c, 31));
+        norm = emit_triop(c, SpvOpSelect, c->t_u32, msb31, safe_hi,
+                emit_binop(c, SpvOpBitwiseOr, c->t_u32,
+                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, safe_hi, lz),
+                        emit_binop(c, SpvOpShiftRightLogical, c->t_u32, lo, rsh)));
+        mant24 = emit_binop(c, SpvOpIAdd, c->t_u32,
+                emit_binop(c, SpvOpShiftRightLogical, c->t_u32, norm, const_u32(c, 8)),
+                emit_binop(c, SpvOpBitwiseAnd, c->t_u32,
+                        emit_binop(c, SpvOpShiftRightLogical, c->t_u32, norm, const_u32(c, 7)), const_u32(c, 1)));
+        exp = emit_binop(c, SpvOpIAdd, c->t_u32,
+                emit_binop(c, SpvOpISub, c->t_u32, const_u32(c, 126), lz),
+                emit_binop(c, SpvOpShiftRightLogical, c->t_u32, mant24, const_u32(c, 24)));
+        res = emit_binop(c, SpvOpBitwiseOr, c->t_u32,
+                emit_binop(c, SpvOpShiftLeftLogical, c->t_u32,
+                        emit_binop(c, SpvOpBitwiseAnd, c->t_u32, p_neg, const_u32(c, 1)), const_u32(c, 31)),
+                emit_binop(c, SpvOpBitwiseOr, c->t_u32,
+                        emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, exp, const_u32(c, 23)),
+                        emit_binop(c, SpvOpBitwiseAnd, c->t_u32, mant24, const_u32(c, 0x7fffffu))));
+        one = emit_triop(c, SpvOpSelect, c->t_u32,
+                emit_binop(c, SpvOpINotEqual, c->t_bool, p_neg, const_u32(c, 0)),
+                const_u32(c, 0xbf800000u), const_u32(c, 0x3f800000u));
+        res = emit_triop(c, SpvOpSelect, c->t_u32,
+                emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, p_code, mx), one, res);
+        res = emit_triop(c, SpvOpSelect, c->t_u32,
+                emit_binop(c, SpvOpIEqual, c->t_bool, p_code, const_u32(c, 0)), const_u32(c, 0), res);
+        spv_op(&c->sec_body, SpvOpReturnValue, 2); spv_put(&c->sec_body, res);
+        spv_op(&c->sec_body, SpvOpFunctionEnd, 1);
+
+        c->sec_funcs = c->sec_body;
+        c->sec_body = saved;
+        c->fn_norm_f32 = fn;
+    }
+    return c->fn_norm_f32;
+}
+
+/* Load an image descriptor handle from a mutable heap runtime array with NonUniform indexing. */
+static UINT32 emit_heap_img_load_nu(struct spv_ctx *c, UINT32 arr, UINT32 ptr_t, UINT32 img_t, UINT32 idx)
+{
+    UINT32 ptr = alloc_id(c), img;
+    spv_op(&c->sec_body, SpvOpAccessChain, 5);
+    spv_put(&c->sec_body, ptr_t);
+    spv_put(&c->sec_body, ptr);
+    spv_put(&c->sec_body, arr);
+    spv_put(&c->sec_body, idx);
+    add_decor(c, ptr, SpvDecorationNonUniform);
+    img = emit_load(c, img_t, ptr);
+    add_decor(c, img, SpvDecorationNonUniform);
+    return img;
+}
+
+/* Hardware typed-buffer twin 1-channel load helper for MUBUF buffer_load_format_x / d16_x:
+ *   signature: (heap_idx, elem_idx, byte_off, slot_meta) -> u32
+ *   tclass = slot_meta >> 30: 0=raw (host_idx at byte_off>>2), 1=FLOAT/UNORM/SNORM/SRGB, 2=UINT, 3=SINT (twin at elem_idx). */
+static UINT32 ensure_fn_buf_load1(struct spv_ctx *c, bool is_uav)
+{
+    UINT32 idx = is_uav ? 1u : 0u;
+    if (!c->fn_buf_load1[idx])
+    {
+        struct spv_buf saved;
+        UINT32 fn, p_heap, p_elem, p_bo, p_meta, lbl_entry, lbl_m;
+        UINT32 tclass, twin_off, twin_slot, elem_i32, raw_i32, res;
+        UINT32 arr_u32, arr_f32, arr_i32, arr_raw;
+
+        if (!c->t_fn_buf_load1)
+        {
+            c->t_fn_buf_load1 = alloc_id(c);
+            spv_op(&c->sec_types, SpvOpTypeFunction, 7);
+            spv_put(&c->sec_types, c->t_fn_buf_load1);
+            spv_put(&c->sec_types, c->t_u32);
+            spv_put(&c->sec_types, c->t_u32);
+            spv_put(&c->sec_types, c->t_u32);
+            spv_put(&c->sec_types, c->t_u32);
+            spv_put(&c->sec_types, c->t_u32);
+        }
+
+        if (is_uav)
+        {
+            c->used_storage_img_read_nofmt = true;
+            ensure_img_buf_uav_type(c);
+            ensure_img_buf_uav_f32_type(c);
+            ensure_img_buf_uav_u32_type(c);
+            ensure_img_buf_uav_i32_type(c);
+            arr_raw = ensure_heap_array(c, &c->var_heap_buf_uav,     c->t_img_buf_uav,     c->mutable_heap_set);
+            arr_f32 = ensure_heap_array(c, &c->var_heap_buf_uav_f32, c->t_img_buf_uav_f32, c->mutable_heap_set);
+            arr_u32 = ensure_heap_array(c, &c->var_heap_buf_uav_u32, c->t_img_buf_uav_u32, c->mutable_heap_set);
+            arr_i32 = ensure_heap_array(c, &c->var_heap_buf_uav_i32, c->t_img_buf_uav_i32, c->mutable_heap_set);
+        }
+        else
+        {
+            ensure_img_buf_srv_type(c);
+            ensure_img_buf_srv_f32_type(c);
+            ensure_img_buf_srv_i32_type(c);
+            arr_raw = arr_u32 = ensure_heap_array(c, &c->var_heap_buf_srv,     c->t_img_buf_srv,     c->mutable_heap_set);
+            arr_f32           = ensure_heap_array(c, &c->var_heap_buf_srv_f32, c->t_img_buf_srv_f32, c->mutable_heap_set);
+            arr_i32           = ensure_heap_array(c, &c->var_heap_buf_srv_i32, c->t_img_buf_srv_i32, c->mutable_heap_set);
+        }
+
+        saved = c->sec_body;
+        c->sec_body = c->sec_funcs;
+
+        fn = alloc_id(c); p_heap = alloc_id(c); p_elem = alloc_id(c); p_bo = alloc_id(c); p_meta = alloc_id(c);
+        lbl_entry = alloc_id(c); lbl_m = alloc_id(c);
+
+        spv_op(&c->sec_body, SpvOpFunction, 5);
+        spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, fn);
+        spv_put(&c->sec_body, SpvFunctionControlDontInlineMask); spv_put(&c->sec_body, c->t_fn_buf_load1);
+        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, p_heap);
+        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, p_elem);
+        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, p_bo);
+        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, p_meta);
+        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_entry);
+
+        tclass = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_meta, const_u32(c, 30));
+        twin_off = emit_binop(c, SpvOpBitwiseAnd, c->t_u32,
+                emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_meta, const_u32(c, 16)), const_u32(c, 0x3fffu));
+        twin_slot = emit_binop(c, SpvOpIAdd, c->t_u32, const_u32(c, XS_DESC_TYPED_BASE - 1u), twin_off);
+        add_decor(c, p_heap, SpvDecorationNonUniform);
+        add_decor(c, twin_slot, SpvDecorationNonUniform);
+        elem_i32 = emit_bitcast(c, c->t_i32, p_elem);
+        raw_i32  = emit_bitcast(c, c->t_i32, emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_bo, const_u32(c, 2)));
+
+        if (!is_uav)
+        {
+            /* SRV: merge tclass==0 (raw R32_UINT) and tclass==2 (typed UINT) into one u32 fetch block */
+            UINT32 lbl_u = alloc_id(c), lbl_f = alloc_id(c), lbl_i = alloc_id(c);
+            UINT32 is_t2, slot, coord, img, v4, r_u, r_f, r_i;
+
+            spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
+            spv_put(&c->sec_body, lbl_m); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
+            spv_op(&c->sec_body, SpvOpSwitch, 7);
+            spv_put(&c->sec_body, tclass); spv_put(&c->sec_body, lbl_u);
+            spv_put(&c->sec_body, XS_TCLASS_FLOAT); spv_put(&c->sec_body, lbl_f);
+            spv_put(&c->sec_body, XS_TCLASS_SINT);  spv_put(&c->sec_body, lbl_i);
+
+            spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_u);
+            is_t2 = emit_binop(c, SpvOpIEqual, c->t_bool, tclass, const_u32(c, XS_TCLASS_UINT));
+            slot  = emit_triop(c, SpvOpSelect, c->t_u32, is_t2, twin_slot, p_heap);
+            add_decor(c, slot, SpvDecorationNonUniform);
+            coord = emit_triop(c, SpvOpSelect, c->t_i32, is_t2, elem_i32, raw_i32);
+            img   = emit_heap_img_load_nu(c, arr_u32, c->t_ptr_uc_img_buf_srv, c->t_img_buf_srv, slot);
+            v4    = emit_binop(c, SpvOpImageFetch, c->t_v4u32, img, coord);
+            r_u   = emit_extract(c, c->t_u32, v4, 0);
+            spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_m);
+
+            spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_f);
+            img   = emit_heap_img_load_nu(c, arr_f32, c->t_ptr_uc_img_buf_srv_f32, c->t_img_buf_srv_f32, twin_slot);
+            v4    = emit_binop(c, SpvOpImageFetch, c->t_v4f32, img, elem_i32);
+            r_f   = emit_bitcast(c, c->t_u32, emit_extract(c, c->t_f32, v4, 0));
+            spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_m);
+
+            spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_i);
+            img   = emit_heap_img_load_nu(c, arr_i32, c->t_ptr_uc_img_buf_srv_i32, c->t_img_buf_srv_i32, twin_slot);
+            v4    = emit_binop(c, SpvOpImageFetch, c->t_v4i32, img, elem_i32);
+            r_i   = emit_bitcast(c, c->t_u32, emit_extract(c, c->t_i32, v4, 0));
+            spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_m);
+
+            spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_m);
+            res = alloc_id(c);
+            spv_op(&c->sec_body, SpvOpPhi, 9);
+            spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, res);
+            spv_put(&c->sec_body, r_u); spv_put(&c->sec_body, lbl_u);
+            spv_put(&c->sec_body, r_f); spv_put(&c->sec_body, lbl_f);
+            spv_put(&c->sec_body, r_i); spv_put(&c->sec_body, lbl_i);
+        }
+        else
+        {
+            /* UAV: separate R32ui raw view (tclass==0) from Unknown typed views (tclass==1,2,3) */
+            UINT32 lbl_r = alloc_id(c), lbl_f = alloc_id(c), lbl_u = alloc_id(c), lbl_i = alloc_id(c);
+            UINT32 img, v4, r_r, r_f, r_u, r_i;
+
+            spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
+            spv_put(&c->sec_body, lbl_m); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
+            spv_op(&c->sec_body, SpvOpSwitch, 9);
+            spv_put(&c->sec_body, tclass); spv_put(&c->sec_body, lbl_r);
+            spv_put(&c->sec_body, XS_TCLASS_FLOAT); spv_put(&c->sec_body, lbl_f);
+            spv_put(&c->sec_body, XS_TCLASS_UINT);  spv_put(&c->sec_body, lbl_u);
+            spv_put(&c->sec_body, XS_TCLASS_SINT);  spv_put(&c->sec_body, lbl_i);
+
+            spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_r);
+            img = emit_heap_img_load_nu(c, arr_raw, c->t_ptr_uc_img_buf_uav, c->t_img_buf_uav, p_heap);
+            v4  = emit_binop(c, SpvOpImageRead, c->t_v4u32, img, raw_i32);
+            r_r = emit_extract(c, c->t_u32, v4, 0);
+            spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_m);
+
+            spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_f);
+            img = emit_heap_img_load_nu(c, arr_f32, c->t_ptr_uc_img_buf_uav_f32, c->t_img_buf_uav_f32, twin_slot);
+            v4  = emit_binop(c, SpvOpImageRead, c->t_v4f32, img, elem_i32);
+            r_f = emit_bitcast(c, c->t_u32, emit_extract(c, c->t_f32, v4, 0));
+            spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_m);
+
+            spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_u);
+            img = emit_heap_img_load_nu(c, arr_u32, c->t_ptr_uc_img_buf_uav_u32, c->t_img_buf_uav_u32, twin_slot);
+            v4  = emit_binop(c, SpvOpImageRead, c->t_v4u32, img, elem_i32);
+            r_u = emit_extract(c, c->t_u32, v4, 0);
+            spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_m);
+
+            spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_i);
+            img = emit_heap_img_load_nu(c, arr_i32, c->t_ptr_uc_img_buf_uav_i32, c->t_img_buf_uav_i32, twin_slot);
+            v4  = emit_binop(c, SpvOpImageRead, c->t_v4i32, img, elem_i32);
+            r_i = emit_bitcast(c, c->t_u32, emit_extract(c, c->t_i32, v4, 0));
+            spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_m);
+
+            spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_m);
+            res = alloc_id(c);
+            spv_op(&c->sec_body, SpvOpPhi, 11);
+            spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, res);
+            spv_put(&c->sec_body, r_r); spv_put(&c->sec_body, lbl_r);
+            spv_put(&c->sec_body, r_f); spv_put(&c->sec_body, lbl_f);
+            spv_put(&c->sec_body, r_u); spv_put(&c->sec_body, lbl_u);
+            spv_put(&c->sec_body, r_i); spv_put(&c->sec_body, lbl_i);
+        }
+
+        spv_op(&c->sec_body, SpvOpReturnValue, 2); spv_put(&c->sec_body, res);
+        spv_op(&c->sec_body, SpvOpFunctionEnd, 1);
+
+        c->sec_funcs = c->sec_body;
+        c->sec_body = saved;
+        c->fn_buf_load1[idx] = fn;
+    }
+    return c->fn_buf_load1[idx];
+}
+
+/* Hardware typed-buffer twin 4-channel load helper for MUBUF buffer_load_format_{xy,xyz,xyzw} / d16_*:
+ *   signature: (heap_idx, elem_idx, byte_off, slot_meta, nreq) -> v4u32 */
+static UINT32 ensure_fn_buf_load4(struct spv_ctx *c, bool is_uav)
+{
+    UINT32 idx = is_uav ? 1u : 0u;
+    if (!c->fn_buf_load4[idx])
+    {
+        struct spv_buf saved;
+        UINT32 fn, p_heap, p_elem, p_bo, p_meta, p_nreq, lbl_entry, lbl_r, lbl_f, lbl_u, lbl_i, lbl_m;
+        UINT32 tclass, twin_off, twin_slot, elem_i32, base_dw, last_k, img, d[4], r_r, r_f, r_u, r_i, res, k;
+        UINT32 arr_raw, arr_f32, arr_u32, arr_i32;
+        UINT32 op_read = is_uav ? SpvOpImageRead : SpvOpImageFetch;
+
+        if (!c->t_fn_buf_load4)
+        {
+            c->t_fn_buf_load4 = alloc_id(c);
+            spv_op(&c->sec_types, SpvOpTypeFunction, 8);
+            spv_put(&c->sec_types, c->t_fn_buf_load4);
+            spv_put(&c->sec_types, c->t_v4u32);
+            for (k = 0; k < 5; ++k) spv_put(&c->sec_types, c->t_u32);
+        }
+
+        if (is_uav)
+        {
+            c->used_storage_img_read_nofmt = true;
+            ensure_img_buf_uav_type(c);
+            ensure_img_buf_uav_f32_type(c);
+            ensure_img_buf_uav_u32_type(c);
+            ensure_img_buf_uav_i32_type(c);
+            arr_raw = ensure_heap_array(c, &c->var_heap_buf_uav,     c->t_img_buf_uav,     c->mutable_heap_set);
+            arr_f32 = ensure_heap_array(c, &c->var_heap_buf_uav_f32, c->t_img_buf_uav_f32, c->mutable_heap_set);
+            arr_u32 = ensure_heap_array(c, &c->var_heap_buf_uav_u32, c->t_img_buf_uav_u32, c->mutable_heap_set);
+            arr_i32 = ensure_heap_array(c, &c->var_heap_buf_uav_i32, c->t_img_buf_uav_i32, c->mutable_heap_set);
+        }
+        else
+        {
+            ensure_img_buf_srv_type(c);
+            ensure_img_buf_srv_f32_type(c);
+            ensure_img_buf_srv_i32_type(c);
+            arr_raw = arr_u32 = ensure_heap_array(c, &c->var_heap_buf_srv,     c->t_img_buf_srv,     c->mutable_heap_set);
+            arr_f32           = ensure_heap_array(c, &c->var_heap_buf_srv_f32, c->t_img_buf_srv_f32, c->mutable_heap_set);
+            arr_i32           = ensure_heap_array(c, &c->var_heap_buf_srv_i32, c->t_img_buf_srv_i32, c->mutable_heap_set);
+        }
+
+        saved = c->sec_body;
+        c->sec_body = c->sec_funcs;
+
+        fn = alloc_id(c); p_heap = alloc_id(c); p_elem = alloc_id(c); p_bo = alloc_id(c); p_meta = alloc_id(c); p_nreq = alloc_id(c);
+        lbl_entry = alloc_id(c); lbl_r = alloc_id(c); lbl_f = alloc_id(c); lbl_u = alloc_id(c); lbl_i = alloc_id(c); lbl_m = alloc_id(c);
+
+        spv_op(&c->sec_body, SpvOpFunction, 5);
+        spv_put(&c->sec_body, c->t_v4u32); spv_put(&c->sec_body, fn);
+        spv_put(&c->sec_body, SpvFunctionControlDontInlineMask); spv_put(&c->sec_body, c->t_fn_buf_load4);
+        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, p_heap);
+        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, p_elem);
+        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, p_bo);
+        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, p_meta);
+        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, p_nreq);
+        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_entry);
+
+        tclass = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_meta, const_u32(c, 30));
+        twin_off = emit_binop(c, SpvOpBitwiseAnd, c->t_u32,
+                emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_meta, const_u32(c, 16)), const_u32(c, 0x3fffu));
+        twin_slot = emit_binop(c, SpvOpIAdd, c->t_u32, const_u32(c, XS_DESC_TYPED_BASE - 1u), twin_off);
+        add_decor(c, p_heap, SpvDecorationNonUniform);
+        add_decor(c, twin_slot, SpvDecorationNonUniform);
+        elem_i32 = emit_bitcast(c, c->t_i32, p_elem);
+
+        spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
+        spv_put(&c->sec_body, lbl_m); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
+        spv_op(&c->sec_body, SpvOpSwitch, 9);
+        spv_put(&c->sec_body, tclass); spv_put(&c->sec_body, lbl_r);
+        spv_put(&c->sec_body, XS_TCLASS_FLOAT); spv_put(&c->sec_body, lbl_f);
+        spv_put(&c->sec_body, XS_TCLASS_UINT);  spv_put(&c->sec_body, lbl_u);
+        spv_put(&c->sec_body, XS_TCLASS_SINT);  spv_put(&c->sec_body, lbl_i);
+
+        /* Raw/structured (tclass == 0): read consecutive dwords clamped to [0, nreq-1] */
+        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_r);
+        img = emit_heap_img_load_nu(c, arr_raw, is_uav ? c->t_ptr_uc_img_buf_uav : c->t_ptr_uc_img_buf_srv,
+                is_uav ? c->t_img_buf_uav : c->t_img_buf_srv, p_heap);
+        base_dw = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_bo, const_u32(c, 2));
+        last_k = emit_binop(c, SpvOpISub, c->t_u32, p_nreq, const_u32(c, 1));
+        for (k = 0; k < 4; ++k)
+        {
+            UINT32 dk = k ? emit_glsl2(c, GLSLstd450UMin, c->t_u32, const_u32(c, k), last_k) : const_u32(c, 0);
+            UINT32 ci = emit_bitcast(c, c->t_i32, k ? emit_binop(c, SpvOpIAdd, c->t_u32, base_dw, dk) : base_dw);
+            UINT32 v4 = emit_binop(c, op_read, c->t_v4u32, img, ci);
+            d[k] = emit_extract(c, c->t_u32, v4, 0);
+        }
+        r_r = alloc_id(c);
+        spv_op(&c->sec_body, SpvOpCompositeConstruct, 7);
+        spv_put(&c->sec_body, c->t_v4u32); spv_put(&c->sec_body, r_r);
+        for (k = 0; k < 4; ++k) spv_put(&c->sec_body, d[k]);
+        spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_m);
+
+        /* Hardware typed FLOAT / UNORM / SNORM / SRGB (1 instruction) */
+        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_f);
+        img = emit_heap_img_load_nu(c, arr_f32, is_uav ? c->t_ptr_uc_img_buf_uav_f32 : c->t_ptr_uc_img_buf_srv_f32,
+                is_uav ? c->t_img_buf_uav_f32 : c->t_img_buf_srv_f32, twin_slot);
+        r_f = emit_bitcast(c, c->t_v4u32, emit_binop(c, op_read, c->t_v4f32, img, elem_i32));
+        spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_m);
+
+        /* Hardware typed UINT (1 instruction) */
+        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_u);
+        img = emit_heap_img_load_nu(c, arr_u32, is_uav ? c->t_ptr_uc_img_buf_uav_u32 : c->t_ptr_uc_img_buf_srv,
+                is_uav ? c->t_img_buf_uav_u32 : c->t_img_buf_srv, twin_slot);
+        r_u = emit_binop(c, op_read, c->t_v4u32, img, elem_i32);
+        spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_m);
+
+        /* Hardware typed SINT (1 instruction) */
+        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_i);
+        img = emit_heap_img_load_nu(c, arr_i32, is_uav ? c->t_ptr_uc_img_buf_uav_i32 : c->t_ptr_uc_img_buf_srv_i32,
+                is_uav ? c->t_img_buf_uav_i32 : c->t_img_buf_srv_i32, twin_slot);
+        r_i = emit_bitcast(c, c->t_v4u32, emit_binop(c, op_read, c->t_v4i32, img, elem_i32));
+        spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_m);
+
+        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_m);
+        res = alloc_id(c);
+        spv_op(&c->sec_body, SpvOpPhi, 11);
+        spv_put(&c->sec_body, c->t_v4u32); spv_put(&c->sec_body, res);
+        spv_put(&c->sec_body, r_r); spv_put(&c->sec_body, lbl_r);
+        spv_put(&c->sec_body, r_f); spv_put(&c->sec_body, lbl_f);
+        spv_put(&c->sec_body, r_u); spv_put(&c->sec_body, lbl_u);
+        spv_put(&c->sec_body, r_i); spv_put(&c->sec_body, lbl_i);
+        spv_op(&c->sec_body, SpvOpReturnValue, 2); spv_put(&c->sec_body, res);
+        spv_op(&c->sec_body, SpvOpFunctionEnd, 1);
+
+        c->sec_funcs = c->sec_body;
+        c->sec_body = saved;
+        c->fn_buf_load4[idx] = fn;
+    }
+    return c->fn_buf_load4[idx];
+}
+
+/* Hardware typed-buffer twin store helper for MUBUF buffer_store_format_* (is_d16=false) and _d16_* (is_d16=true).
+ * Caller MUST guard the call with EXEC when exec != true!
+ *   signature: (heap_idx, elem_idx, byte_off, slot_meta, v0, v1, v2, v3, sw) -> void */
+static UINT32 ensure_fn_buf_store(struct spv_ctx *c, bool is_d16)
+{
+    UINT32 idx = is_d16 ? 1u : 0u;
+    if (!c->fn_buf_store[idx])
+    {
+        struct spv_buf saved;
+        UINT32 fn, p_heap, p_elem, p_bo, p_meta, p_v[4], p_sw;
+        UINT32 lbl_entry, lbl_r, lbl_f, lbl_u, lbl_i, lbl_m;
+        UINT32 tclass, twin_off, twin_slot, elem_i32, img, k;
+        UINT32 arr_raw, arr_f32, arr_u32, arr_i32;
+
+        if (!c->t_fn_buf_store)
+        {
+            c->t_fn_buf_store = alloc_id(c);
+            spv_op(&c->sec_types, SpvOpTypeFunction, 12);
+            spv_put(&c->sec_types, c->t_fn_buf_store);
+            spv_put(&c->sec_types, c->t_void);
+            for (k = 0; k < 9; ++k) spv_put(&c->sec_types, c->t_u32);
+        }
+
+        c->used_storage_img_write_nofmt = true;
+        ensure_img_buf_uav_type(c);
+        ensure_img_buf_uav_f32_type(c);
+        ensure_img_buf_uav_u32_type(c);
+        ensure_img_buf_uav_i32_type(c);
+        arr_raw = ensure_heap_array(c, &c->var_heap_buf_uav,     c->t_img_buf_uav,     c->mutable_heap_set);
+        arr_f32 = ensure_heap_array(c, &c->var_heap_buf_uav_f32, c->t_img_buf_uav_f32, c->mutable_heap_set);
+        arr_u32 = ensure_heap_array(c, &c->var_heap_buf_uav_u32, c->t_img_buf_uav_u32, c->mutable_heap_set);
+        arr_i32 = ensure_heap_array(c, &c->var_heap_buf_uav_i32, c->t_img_buf_uav_i32, c->mutable_heap_set);
+        if (is_d16 && !c->t_ptr_img_u32)
+        {
+            c->t_ptr_img_u32 = alloc_id(c);
+            spv_op(&c->sec_types, SpvOpTypePointer, 4);
+            spv_put(&c->sec_types, c->t_ptr_img_u32);
+            spv_put(&c->sec_types, SpvStorageClassImage);
+            spv_put(&c->sec_types, c->t_u32);
+        }
+
+        saved = c->sec_body;
+        c->sec_body = c->sec_funcs;
+
+        fn = alloc_id(c); p_heap = alloc_id(c); p_elem = alloc_id(c); p_bo = alloc_id(c); p_meta = alloc_id(c);
+        for (k = 0; k < 4; ++k) p_v[k] = alloc_id(c);
+        p_sw = alloc_id(c);
+        lbl_entry = alloc_id(c); lbl_r = alloc_id(c); lbl_f = alloc_id(c); lbl_u = alloc_id(c); lbl_i = alloc_id(c); lbl_m = alloc_id(c);
+
+        spv_op(&c->sec_body, SpvOpFunction, 5);
+        spv_put(&c->sec_body, c->t_void); spv_put(&c->sec_body, fn);
+        spv_put(&c->sec_body, SpvFunctionControlDontInlineMask); spv_put(&c->sec_body, c->t_fn_buf_store);
+        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, p_heap);
+        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, p_elem);
+        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, p_bo);
+        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, p_meta);
+        for (k = 0; k < 4; ++k)
+        {
+            spv_op(&c->sec_body, SpvOpFunctionParameter, 3);
+            spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, p_v[k]);
+        }
+        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, p_sw);
+        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_entry);
+
+        tclass = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_meta, const_u32(c, 30));
+        twin_off = emit_binop(c, SpvOpBitwiseAnd, c->t_u32,
+                emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_meta, const_u32(c, 16)), const_u32(c, 0x3fffu));
+        twin_slot = emit_binop(c, SpvOpIAdd, c->t_u32, const_u32(c, XS_DESC_TYPED_BASE - 1u), twin_off);
+        add_decor(c, p_heap, SpvDecorationNonUniform);
+        add_decor(c, twin_slot, SpvDecorationNonUniform);
+        elem_i32 = emit_bitcast(c, c->t_i32, p_elem);
+
+        spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
+        spv_put(&c->sec_body, lbl_m); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
+        spv_op(&c->sec_body, SpvOpSwitch, 9);
+        spv_put(&c->sec_body, tclass); spv_put(&c->sec_body, lbl_r);
+        spv_put(&c->sec_body, XS_TCLASS_FLOAT); spv_put(&c->sec_body, lbl_f);
+        spv_put(&c->sec_body, XS_TCLASS_UINT);  spv_put(&c->sec_body, lbl_u);
+        spv_put(&c->sec_body, XS_TCLASS_SINT);  spv_put(&c->sec_body, lbl_i);
+
+        /* Raw / structured (tclass == 0) */
+        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_r);
+        {
+            UINT32 base_dw = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_bo, const_u32(c, 2));
+            UINT32 ptr_raw = alloc_id(c);
+            spv_op(&c->sec_body, SpvOpAccessChain, 5);
+            spv_put(&c->sec_body, c->t_ptr_uc_img_buf_uav); spv_put(&c->sec_body, ptr_raw);
+            spv_put(&c->sec_body, arr_raw); spv_put(&c->sec_body, p_heap);
+            add_decor(c, ptr_raw, SpvDecorationNonUniform);
+            img = emit_load(c, c->t_img_buf_uav, ptr_raw);
+            add_decor(c, img, SpvDecorationNonUniform);
+            if (!is_d16)
+            {
+                for (k = 0; k < 4; ++k)
+                {
+                    UINT32 ci = emit_bitcast(c, c->t_i32, k ? emit_binop(c, SpvOpIAdd, c->t_u32, base_dw, const_u32(c, k)) : base_dw);
+                    UINT32 v4 = alloc_id(c);
+                    spv_op(&c->sec_body, SpvOpCompositeConstruct, 7);
+                    spv_put(&c->sec_body, c->t_v4u32); spv_put(&c->sec_body, v4);
+                    spv_put(&c->sec_body, p_v[k]); spv_put(&c->sec_body, const_u32(c, 0));
+                    spv_put(&c->sec_body, const_u32(c, 0)); spv_put(&c->sec_body, const_u32(c, 0));
+                    if (k == 0)
+                    {
+                        spv_op(&c->sec_body, SpvOpImageWrite, 4);
+                        spv_put(&c->sec_body, img); spv_put(&c->sec_body, ci); spv_put(&c->sec_body, v4);
+                    }
+                    else
+                    {
+                        UINT32 cond = emit_binop(c, SpvOpUGreaterThan, c->t_bool, p_sw, const_u32(c, k));
+                        UINT32 lt = alloc_id(c), le = alloc_id(c);
+                        spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
+                        spv_put(&c->sec_body, le); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
+                        spv_op(&c->sec_body, SpvOpBranchConditional, 4);
+                        spv_put(&c->sec_body, cond); spv_put(&c->sec_body, lt); spv_put(&c->sec_body, le);
+                        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lt);
+                        spv_op(&c->sec_body, SpvOpImageWrite, 4);
+                        spv_put(&c->sec_body, img); spv_put(&c->sec_body, ci); spv_put(&c->sec_body, v4);
+                        spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, le);
+                        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, le);
+                    }
+                }
+            }
+            else
+            {
+                /* Raw d16 store: 1 or 2 registers (2 shorts per register); odd trailing halfword uses atomic RMW */
+                for (k = 0; k < 2; ++k)
+                {
+                    UINT32 bo_k = k ? emit_binop(c, SpvOpIAdd, c->t_u32, p_bo, const_u32(c, 4)) : p_bo;
+                    UINT32 dw_k = emit_bitcast(c, c->t_i32, emit_binop(c, SpvOpShiftRightLogical, c->t_u32, bo_k, const_u32(c, 2)));
+                    UINT32 need = emit_binop(c, SpvOpUGreaterThan, c->t_bool, p_sw, const_u32(c, k * 2u));
+                    UINT32 full = emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, p_sw, const_u32(c, k * 2u + 2u));
+                    UINT32 l_do = alloc_id(c), l_full = alloc_id(c), l_half = alloc_id(c), l_end = alloc_id(c);
+                    spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
+                    spv_put(&c->sec_body, l_end); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
+                    spv_op(&c->sec_body, SpvOpBranchConditional, 4);
+                    spv_put(&c->sec_body, need); spv_put(&c->sec_body, l_do); spv_put(&c->sec_body, l_end);
+
+                    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, l_do);
+                    {
+                        UINT32 l_dm = alloc_id(c);
+                        spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
+                        spv_put(&c->sec_body, l_dm); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
+                        spv_op(&c->sec_body, SpvOpBranchConditional, 4);
+                        spv_put(&c->sec_body, full); spv_put(&c->sec_body, l_full); spv_put(&c->sec_body, l_half);
+
+                        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, l_full);
+                        {
+                            UINT32 v4 = alloc_id(c);
+                            spv_op(&c->sec_body, SpvOpCompositeConstruct, 7);
+                            spv_put(&c->sec_body, c->t_v4u32); spv_put(&c->sec_body, v4);
+                            spv_put(&c->sec_body, p_v[k]); spv_put(&c->sec_body, const_u32(c, 0));
+                            spv_put(&c->sec_body, const_u32(c, 0)); spv_put(&c->sec_body, const_u32(c, 0));
+                            spv_op(&c->sec_body, SpvOpImageWrite, 4);
+                            spv_put(&c->sec_body, img); spv_put(&c->sec_body, dw_k); spv_put(&c->sec_body, v4);
+                        }
+                        spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, l_dm);
+
+                        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, l_half);
+                        {
+                            UINT32 sh = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32,
+                                    emit_binop(c, SpvOpBitwiseAnd, c->t_u32, bo_k, const_u32(c, 2u)), const_u32(c, 3));
+                            UINT32 clr = emit_unop(c, SpvOpNot, c->t_u32,
+                                    emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, const_u32(c, 0xffffu), sh));
+                            UINT32 ins = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32,
+                                    emit_binop(c, SpvOpBitwiseAnd, c->t_u32, p_v[k], const_u32(c, 0xffffu)), sh);
+                            UINT32 tptr = alloc_id(c), a1 = alloc_id(c), a2 = alloc_id(c);
+                            spv_op(&c->sec_body, SpvOpImageTexelPointer, 6);
+                            spv_put(&c->sec_body, c->t_ptr_img_u32); spv_put(&c->sec_body, tptr);
+                            spv_put(&c->sec_body, ptr_raw); spv_put(&c->sec_body, dw_k); spv_put(&c->sec_body, const_u32(c, 0));
+                            spv_op(&c->sec_body, SpvOpAtomicAnd, 7);
+                            spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, a1); spv_put(&c->sec_body, tptr);
+                            spv_put(&c->sec_body, const_u32(c, SpvScopeDevice)); spv_put(&c->sec_body, const_u32(c, 0)); spv_put(&c->sec_body, clr);
+                            spv_op(&c->sec_body, SpvOpAtomicOr, 7);
+                            spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, a2); spv_put(&c->sec_body, tptr);
+                            spv_put(&c->sec_body, const_u32(c, SpvScopeDevice)); spv_put(&c->sec_body, const_u32(c, 0)); spv_put(&c->sec_body, ins);
+                        }
+                        spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, l_dm);
+
+                        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, l_dm);
+                    }
+                    spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, l_end);
+                    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, l_end);
+                }
+            }
+        }
+        spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_m);
+
+        /* Hardware typed FLOAT / UNORM / SNORM (1 OpImageWrite) */
+        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_f);
+        {
+            UINT32 v4f;
+            img = emit_heap_img_load_nu(c, arr_f32, c->t_ptr_uc_img_buf_uav_f32, c->t_img_buf_uav_f32, twin_slot);
+            if (!is_d16)
+            {
+                UINT32 v4u = alloc_id(c);
+                spv_op(&c->sec_body, SpvOpCompositeConstruct, 7);
+                spv_put(&c->sec_body, c->t_v4u32); spv_put(&c->sec_body, v4u);
+                for (k = 0; k < 4; ++k) spv_put(&c->sec_body, p_v[k]);
+                v4f = emit_bitcast(c, c->t_v4f32, v4u);
+            }
+            else
+            {
+                UINT32 h01 = emit_glsl1(c, GLSLstd450UnpackHalf2x16, c->t_v2f32, p_v[0]);
+                UINT32 h23 = emit_glsl1(c, GLSLstd450UnpackHalf2x16, c->t_v2f32, p_v[1]);
+                UINT32 c0 = emit_extract(c, c->t_f32, h01, 0), c1 = emit_extract(c, c->t_f32, h01, 1);
+                UINT32 c2 = emit_extract(c, c->t_f32, h23, 0), c3 = emit_extract(c, c->t_f32, h23, 1);
+                v4f = alloc_id(c);
+                spv_op(&c->sec_body, SpvOpCompositeConstruct, 7);
+                spv_put(&c->sec_body, c->t_v4f32); spv_put(&c->sec_body, v4f);
+                spv_put(&c->sec_body, c0); spv_put(&c->sec_body, c1); spv_put(&c->sec_body, c2); spv_put(&c->sec_body, c3);
+            }
+            spv_op(&c->sec_body, SpvOpImageWrite, 4);
+            spv_put(&c->sec_body, img); spv_put(&c->sec_body, elem_i32); spv_put(&c->sec_body, v4f);
+        }
+        spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_m);
+
+        /* Hardware typed UINT (1 OpImageWrite) */
+        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_u);
+        {
+            UINT32 v4u = alloc_id(c);
+            img = emit_heap_img_load_nu(c, arr_u32, c->t_ptr_uc_img_buf_uav_u32, c->t_img_buf_uav_u32, twin_slot);
+            if (!is_d16)
+            {
+                spv_op(&c->sec_body, SpvOpCompositeConstruct, 7);
+                spv_put(&c->sec_body, c->t_v4u32); spv_put(&c->sec_body, v4u);
+                for (k = 0; k < 4; ++k) spv_put(&c->sec_body, p_v[k]);
+            }
+            else
+            {
+                UINT32 c0 = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, p_v[0], const_u32(c, 0xffffu));
+                UINT32 c1 = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_v[0], const_u32(c, 16));
+                UINT32 c2 = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, p_v[1], const_u32(c, 0xffffu));
+                UINT32 c3 = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_v[1], const_u32(c, 16));
+                spv_op(&c->sec_body, SpvOpCompositeConstruct, 7);
+                spv_put(&c->sec_body, c->t_v4u32); spv_put(&c->sec_body, v4u);
+                spv_put(&c->sec_body, c0); spv_put(&c->sec_body, c1); spv_put(&c->sec_body, c2); spv_put(&c->sec_body, c3);
+            }
+            spv_op(&c->sec_body, SpvOpImageWrite, 4);
+            spv_put(&c->sec_body, img); spv_put(&c->sec_body, elem_i32); spv_put(&c->sec_body, v4u);
+        }
+        spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_m);
+
+        /* Hardware typed SINT (1 OpImageWrite) */
+        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_i);
+        {
+            UINT32 v4i;
+            img = emit_heap_img_load_nu(c, arr_i32, c->t_ptr_uc_img_buf_uav_i32, c->t_img_buf_uav_i32, twin_slot);
+            if (!is_d16)
+            {
+                UINT32 v4u = alloc_id(c);
+                spv_op(&c->sec_body, SpvOpCompositeConstruct, 7);
+                spv_put(&c->sec_body, c->t_v4u32); spv_put(&c->sec_body, v4u);
+                for (k = 0; k < 4; ++k) spv_put(&c->sec_body, p_v[k]);
+                v4i = emit_bitcast(c, c->t_v4i32, v4u);
+            }
+            else
+            {
+                UINT32 s0 = emit_bitcast(c, c->t_i32, p_v[0]), s1 = emit_bitcast(c, c->t_i32, p_v[1]);
+                UINT32 c0 = emit_triop(c, SpvOpBitFieldSExtract, c->t_i32, s0, const_u32(c, 0),  const_u32(c, 16));
+                UINT32 c1 = emit_triop(c, SpvOpBitFieldSExtract, c->t_i32, s0, const_u32(c, 16), const_u32(c, 16));
+                UINT32 c2 = emit_triop(c, SpvOpBitFieldSExtract, c->t_i32, s1, const_u32(c, 0),  const_u32(c, 16));
+                UINT32 c3 = emit_triop(c, SpvOpBitFieldSExtract, c->t_i32, s1, const_u32(c, 16), const_u32(c, 16));
+                v4i = alloc_id(c);
+                spv_op(&c->sec_body, SpvOpCompositeConstruct, 7);
+                spv_put(&c->sec_body, c->t_v4i32); spv_put(&c->sec_body, v4i);
+                spv_put(&c->sec_body, c0); spv_put(&c->sec_body, c1); spv_put(&c->sec_body, c2); spv_put(&c->sec_body, c3);
+            }
+            spv_op(&c->sec_body, SpvOpImageWrite, 4);
+            spv_put(&c->sec_body, img); spv_put(&c->sec_body, elem_i32); spv_put(&c->sec_body, v4i);
+        }
+        spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_m);
+
+        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_m);
+        spv_op(&c->sec_body, SpvOpReturn, 1);
+        spv_op(&c->sec_body, SpvOpFunctionEnd, 1);
+
+        c->sec_funcs = c->sec_body;
+        c->sec_body = saved;
+        c->fn_buf_store[idx] = fn;
+    }
+    return c->fn_buf_store[idx];
+}
+
+/* Typed buffer load (tbuffer_load_format_* / tbuffer_load_format_d16_*): fetch the element at byte_off
+ * and convert each requested component with exact rounded UNORM/SNORM quotients and 10/11-bit float widening. */
+static void emit_typed_buffer_load(struct spv_ctx *c, UINT8 sbase, UINT32 byte_off, UINT32 fmt, UINT32 nreq, UINT32 vdata, bool is_d16)
 {
     struct xs_buf_fmt bf;
-    UINT32 k, total = 0, dw[4] = {0}, ndw, shift_id = 0;
+    UINT32 k, total = 0, dw[4] = {0}, ch[4] = {0}, ndw, shift_id = 0;
+    BOOL is_int;
     if (!xs_buf_fmt_info(fmt, &bf))
     {
+        UINT32 regs = is_d16 ? ((nreq + 1u) / 2u) : nreq;
         note_gap(c, XS_GAP_APPROX, GFX10_ENC_MTBUF, 0x100u | fmt);
-        for (k = 0; k < nreq; ++k)
+        for (k = 0; k < regs; ++k)
             wr_v_u32(c, vdata + k, emit_buffer_read_u32(c, sbase, k ? emit_binop(c, SpvOpIAdd, c->t_u32, byte_off, const_u32(c, k * 4u)) : byte_off));
         return;
     }
+    is_int = (bf.type == 4 || bf.type == 5);
     for (k = 0; k < bf.n; ++k) total += bf.bits[k];
     ndw = (total + 31u) / 32u;
     for (k = 0; k < ndw; ++k)
@@ -2450,7 +3617,6 @@ static void emit_typed_buffer_load(struct spv_ctx *c, UINT8 sbase, UINT32 byte_o
         UINT32 r;
         if (k >= bf.n)
         {
-            BOOL is_int = (bf.type == 4 || bf.type == 5);
             r = const_u32(c, k == 3 ? (is_int ? 1u : 0x3f800000u) : 0u);
         }
         else
@@ -2468,15 +3634,25 @@ static void emit_typed_buffer_load(struct spv_ctx *c, UINT8 sbase, UINT32 byte_o
                 raw = emit_triop(c, SpvOpBitFieldUExtract, c->t_u32, dw[word], const_u32(c, lo), const_u32(c, b));
             switch (bf.type)
             {
-            case 0: /* UNORM */
-                r = emit_bitcast(c, c->t_u32, emit_binop(c, SpvOpFMul, c->t_f32, emit_unop(c, SpvOpConvertUToF, c->t_f32, raw),
-                        const_f32_val(c, 1.0f / (float)((1u << b) - 1u))));
+            case 0: /* UNORM: exact rounded quotient */
+            {
+                UINT32 args[3];
+                args[0] = raw; args[1] = const_u32(c, b); args[2] = const_u32(c, 0);
+                r = emit_fn_call_n(c, c->t_u32, ensure_fn_norm_f32(c), 3, args);
                 break;
-            case 1: /* SNORM: clamp(-1) per D3D/GCN */
-                r = emit_bitcast(c, c->t_u32, emit_glsl2(c, GLSLstd450FMax, c->t_f32,
-                        emit_binop(c, SpvOpFMul, c->t_f32, emit_unop(c, SpvOpConvertSToF, c->t_f32, emit_bitcast(c, c->t_i32, raw)),
-                                const_f32_val(c, 1.0f / (float)((1u << (b - 1u)) - 1u))), const_f32_val(c, -1.0f)));
+            }
+            case 1: /* SNORM: exact rounded quotient with lowest two codes -> -1.0 */
+            {
+                UINT32 sx = emit_bitcast(c, c->t_i32, raw);
+                UINT32 is_n = emit_binop(c, SpvOpSLessThan, c->t_bool, sx, const_i32(c, 0));
+                UINT32 mag = emit_bitcast(c, c->t_u32,
+                        emit_triop(c, SpvOpSelect, c->t_i32, is_n, emit_unop(c, SpvOpSNegate, c->t_i32, sx), sx));
+                UINT32 neg = emit_triop(c, SpvOpSelect, c->t_u32, is_n, const_u32(c, 1), const_u32(c, 0));
+                UINT32 args[3];
+                args[0] = mag; args[1] = const_u32(c, b - 1u); args[2] = neg;
+                r = emit_fn_call_n(c, c->t_u32, ensure_fn_norm_f32(c), 3, args);
                 break;
+            }
             case 2: r = emit_bitcast(c, c->t_u32, emit_unop(c, SpvOpConvertUToF, c->t_f32, raw)); break;
             case 3: r = emit_bitcast(c, c->t_u32, emit_unop(c, SpvOpConvertSToF, c->t_f32, emit_bitcast(c, c->t_i32, raw))); break;
             case 4: case 5: r = raw; break;
@@ -2484,22 +3660,64 @@ static void emit_typed_buffer_load(struct spv_ctx *c, UINT8 sbase, UINT32 byte_o
                 if (b == 32u) r = raw;
                 else if (b == 16u)
                     r = emit_bitcast(c, c->t_u32, emit_extract(c, c->t_f32, emit_glsl1(c, GLSLstd450UnpackHalf2x16, c->t_v2f32, raw), 0));
+                else if (b == 11u || b == 10u)
+                {
+                    UINT32 h = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, raw, const_u32(c, b == 11u ? 4u : 5u));
+                    r = emit_bitcast(c, c->t_u32, emit_extract(c, c->t_f32, emit_glsl1(c, GLSLstd450UnpackHalf2x16, c->t_v2f32, h), 0));
+                }
                 else
                 {
-                    note_gap(c, XS_GAP_APPROX, GFX10_ENC_MTBUF, 0x100u | fmt); /* 10/11-bit floats */
+                    note_gap(c, XS_GAP_APPROX, GFX10_ENC_MTBUF, 0x100u | fmt);
                     r = raw;
                 }
                 break;
             }
         }
-        wr_v_u32(c, vdata + k, r);
+        ch[k] = r;
+    }
+    if (!is_d16)
+    {
+        for (k = 0; k < nreq; ++k) wr_v_u32(c, vdata + k, ch[k]);
+    }
+    else
+    {
+        UINT32 regs = (nreq + 1u) / 2u;
+        for (k = 0; k < regs; ++k)
+        {
+            UINT32 c0 = ch[k * 2u];
+            UINT32 c1 = (k * 2u + 1u < nreq) ? ch[k * 2u + 1u] : const_u32(c, 0);
+            UINT32 pk;
+            if (is_int)
+            {
+                pk = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, c0, const_u32(c, 0xffffu));
+                if (k * 2u + 1u < nreq)
+                    pk = emit_binop(c, SpvOpBitwiseOr, c->t_u32, pk,
+                            emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, c1, const_u32(c, 16)));
+            }
+            else
+            {
+                UINT32 f0 = emit_bitcast(c, c->t_f32, c0);
+                UINT32 f1 = emit_bitcast(c, c->t_f32, c1);
+                UINT32 v2 = alloc_id(c);
+                spv_op(&c->sec_body, SpvOpCompositeConstruct, 5);
+                spv_put(&c->sec_body, c->t_v2f32); spv_put(&c->sec_body, v2);
+                spv_put(&c->sec_body, f0);
+                spv_put(&c->sec_body, f1);
+                pk = emit_glsl1(c, GLSLstd450PackHalf2x16, c->t_u32, v2);
+                if (k * 2u + 1u >= nreq)
+                    pk = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, pk, const_u32(c, 0xffffu));
+            }
+            wr_v_u32(c, vdata + k, pk);
+        }
     }
 }
 
-static void emit_buffer_write_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_off_id, UINT32 val_u32)
+static void emit_buffer_write_u32_cond(struct spv_ctx *c, UINT8 sbase, UINT32 byte_off_id, UINT32 val_u32, UINT32 extra_cond)
 {
     const struct sgpr_prov *p = (sbase < MAX_SGPRS) ? &c->prov[sbase] : NULL;
     UINT32 ex = load_exec_bool(c);
+    UINT32 guard = (extra_cond == c->c_true) ? ex
+            : ((ex == c->c_true) ? extra_cond : emit_binop(c, SpvOpLogicalAnd, c->t_bool, ex, extra_cond));
     UINT32 texel_idx, idx_i32, v4, img = 0;
 
     if (p && (p->kind == PROV_HEAP_UAV || p->kind == PROV_HEAP_SRV || p->kind == PROV_DESC_TABLE))
@@ -2584,7 +3802,7 @@ static void emit_buffer_write_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_of
     spv_put(&c->sec_body, const_u32(c, 0));
     spv_put(&c->sec_body, const_u32(c, 0));
 
-    if (ex == c->c_true)
+    if (guard == c->c_true)
     {
         spv_op(&c->sec_body, SpvOpImageWrite, 4);
         spv_put(&c->sec_body, img);
@@ -2598,7 +3816,7 @@ static void emit_buffer_write_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_of
         spv_put(&c->sec_body, lbl_end);
         spv_put(&c->sec_body, SpvSelectionControlMaskNone);
         spv_op(&c->sec_body, SpvOpBranchConditional, 4);
-        spv_put(&c->sec_body, ex);
+        spv_put(&c->sec_body, guard);
         spv_put(&c->sec_body, lbl_then);
         spv_put(&c->sec_body, lbl_end);
 
@@ -2614,6 +3832,11 @@ static void emit_buffer_write_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_of
         spv_op(&c->sec_body, SpvOpLabel, 2);
         spv_put(&c->sec_body, lbl_end);
     }
+}
+
+static void emit_buffer_write_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_off_id, UINT32 val_u32)
+{
+    emit_buffer_write_u32_cond(c, sbase, byte_off_id, val_u32, c->c_true);
 }
 
 /* Atomic 32-bit operation on a UAV R32_UINT texel buffer (guarded by EXEC!) */
@@ -2742,9 +3965,9 @@ static UINT32 emit_f32_cmp(struct spv_ctx *c, UINT32 cmp, UINT32 a, UINT32 b)
     case 5:  return emit_binop(c, SpvOpFOrdNotEqual, c->t_bool, a, b);
     case 6:  return emit_binop(c, SpvOpFOrdGreaterThanEqual, c->t_bool, a, b);
     case 7:  return emit_unop(c, SpvOpLogicalNot, c->t_bool, emit_binop(c, SpvOpLogicalOr, c->t_bool,
-                     emit_unop(c, SpvOpIsNan, c->t_bool, a), emit_unop(c, SpvOpIsNan, c->t_bool, b)));
+                     emit_f32_is_nan(c, a), emit_f32_is_nan(c, b)));
     case 8:  return emit_binop(c, SpvOpLogicalOr, c->t_bool,
-                     emit_unop(c, SpvOpIsNan, c->t_bool, a), emit_unop(c, SpvOpIsNan, c->t_bool, b));
+                     emit_f32_is_nan(c, a), emit_f32_is_nan(c, b));
     case 9:  return emit_binop(c, SpvOpFUnordLessThan, c->t_bool, a, b);
     case 10: return emit_binop(c, SpvOpFUnordEqual, c->t_bool, a, b);
     case 11: return emit_binop(c, SpvOpFUnordLessThanEqual, c->t_bool, a, b);
@@ -2758,13 +3981,13 @@ static UINT32 emit_f32_cmp(struct spv_ctx *c, UINT32 cmp, UINT32 a, UINT32 b)
 static UINT32 emit_f32_class(struct spv_ctx *c, UINT32 f, UINT32 mask_u32)
 {
     /* IEEE class bitmask: 0=sNaN,1=qNaN,2=-inf,3=-norm,4=-sub,5=-0,6=+0,7=+sub,8=+norm,9=+inf */
-    UINT32 is_nan = emit_unop(c, SpvOpIsNan, c->t_bool, f);
-    UINT32 is_inf = emit_unop(c, SpvOpIsInf, c->t_bool, f);
     UINT32 bits = emit_bitcast(c, c->t_u32, f);
+    UINT32 mag = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, bits, const_u32(c, 0x7fffffffu));
+    UINT32 is_nan = emit_binop(c, SpvOpUGreaterThan, c->t_bool, mag, const_u32(c, 0x7f800000u));
+    UINT32 is_inf = emit_binop(c, SpvOpIEqual, c->t_bool, mag, const_u32(c, 0x7f800000u));
     UINT32 is_neg = emit_binop(c, SpvOpINotEqual, c->t_bool,
             emit_binop(c, SpvOpBitwiseAnd, c->t_u32, bits, const_u32(c, 0x80000000u)), const_u32(c, 0));
-    UINT32 is_zero = emit_binop(c, SpvOpIEqual, c->t_bool,
-            emit_binop(c, SpvOpBitwiseAnd, c->t_u32, bits, const_u32(c, 0x7fffffffu)), const_u32(c, 0));
+    UINT32 is_zero = emit_binop(c, SpvOpIEqual, c->t_bool, mag, const_u32(c, 0));
     UINT32 cls = const_u32(c, 0);
     /* Build matching class bit for f */
     cls = emit_triop(c, SpvOpSelect, c->t_u32, is_nan, const_u32(c, 0x3u), cls);
@@ -2898,29 +4121,287 @@ static UINT32 eval_vopc_bool(struct spv_ctx *c, UINT16 op, UINT16 src0, UINT16 s
     return emit_binop(c, SpvOpLogicalAnd, c->t_bool, load_exec_bool(c), res);
 }
 
-static UINT32 emit_heap_stride_lookup(struct spv_ctx *c, UINT32 sbase)
+/* Resolve host descriptor heap index (and effective SRV/UAV kind) for a heap or descriptor-table sbase.
+ * Returns 0 if sbase is not backed by the mutable descriptor heap (e.g. root SRV/UAV/CBV). */
+static UINT32 emit_heap_desc_idx(struct spv_ctx *c, UINT32 sbase, enum prov_kind *eff_kind_out)
 {
     const struct sgpr_prov *p = (sbase < MAX_SGPRS) ? &c->prov[sbase] : NULL;
-    if (p && (p->kind == PROV_HEAP_SRV || p->kind == PROV_HEAP_UAV) && p->dyn_idx_var)
+    enum prov_kind eff_kind;
+    bool is_dyn, can_cache;
+    UINT32 cache_off, ci, desc_idx;
+
+    if (!p || (p->kind != PROV_HEAP_SRV && p->kind != PROV_HEAP_UAV && p->kind != PROV_DESC_TABLE))
+        return 0;
+
+    eff_kind = p->kind;
+    is_dyn = (p->dyn_idx_var != 0);
+    can_cache = (c->bb_cache_active && p->kind != PROV_DESC_TABLE);
+    cache_off = is_dyn ? 0u : p->static_offset_descs;
+
+    if (p->kind == PROV_DESC_TABLE)
+        eff_kind = resolve_table_desc_kind(c, p->root_slot, p->static_offset_descs, true);
+    if (eff_kind_out)
+        *eff_kind_out = eff_kind;
+
+    if (can_cache)
     {
-        UINT32 desc_idx = emit_load(c, c->t_u32, p->dyn_idx_var);
-        UINT32 idx_i32  = emit_bitcast(c, c->t_i32, desc_idx);
-        UINT32 arr, ptr, img, v4, st, ok;
-        ensure_img_buf_srv_type(c);
-        arr = ensure_heap_array(c, &c->var_heap_buf_srv, c->t_img_buf_srv, c->mutable_heap_set);
-        ptr = alloc_id(c);
-        spv_op(&c->sec_body, SpvOpAccessChain, 5);
-        spv_put(&c->sec_body, c->t_ptr_uc_img_buf_srv);
-        spv_put(&c->sec_body, ptr);
-        spv_put(&c->sec_body, arr);
-        spv_put(&c->sec_body, const_u32(c, XS_DESC_STRIDE_SLOT));
-        img = emit_load(c, c->t_img_buf_srv, ptr);
-        v4  = emit_binop(c, SpvOpImageFetch, c->t_v4u32, img, idx_i32);
-        st  = emit_extract(c, c->t_u32, v4, 0);
-        ok  = emit_binop(c, SpvOpINotEqual, c->t_bool, st, const_u32(c, 0));
-        return emit_triop(c, SpvOpSelect, c->t_u32, ok, st, const_u32(c, 4));
+        for (ci = 0; ci < c->bb_buf_cache_cnt; ++ci)
+        {
+            if (c->bb_buf_cache[ci].eff_kind == 0x101u
+                    && c->bb_buf_cache[ci].dyn_idx_var == p->dyn_idx_var
+                    && c->bb_buf_cache[ci].static_off == cache_off)
+                return c->bb_buf_cache[ci].res_id;
+        }
     }
-    return const_u32(c, 4);
+
+    if (p->kind == PROV_HEAP_SRV || p->kind == PROV_HEAP_UAV)
+        desc_idx = is_dyn ? emit_load(c, c->t_u32, p->dyn_idx_var) : heap_idx_const(c, p->static_offset_descs);
+    else
+    {
+        UINT32 base = table_base_to_xbox(c, load_pc_u32(c, c->desc_table_pc_word_off + p->pc_table_idx));
+        desc_idx = translate_heap_idx(c, emit_binop(c, SpvOpIAdd, c->t_u32, base, const_u32(c, p->static_offset_descs)));
+    }
+
+    if (can_cache && c->bb_buf_cache_cnt < ARRAY_SIZE(c->bb_buf_cache))
+    {
+        ci = c->bb_buf_cache_cnt++;
+        c->bb_buf_cache[ci].eff_kind = 0x101u;
+        c->bb_buf_cache[ci].dyn_idx_var = p->dyn_idx_var;
+        c->bb_buf_cache[ci].static_off = cache_off;
+        c->bb_buf_cache[ci].res_id = desc_idx;
+    }
+    return desc_idx;
+}
+
+/* Fetch the packed per-slot metadata word from XS_DESC_STRIDE_SLOT[host_idx] (BB-cached!):
+ *   bits  0..13 : elem_stride (1..16383; 0 -> fallback 4)
+ *   bits 14..15 : sub_off     (byte_off & 3 for unaligned raw/MTBUF FirstElement)
+ *   bits 16..29 : twin_off    (when tclass != 0: 1..16383 -> host slot XS_DESC_TYPED_BASE + twin_off - 1)
+ *   bits 30..31 : tclass      (0=raw/structured, 1=FLOAT/UNORM/SNORM/SRGB, 2=UINT, 3=SINT) */
+static UINT32 emit_heap_slot_meta(struct spv_ctx *c, UINT32 sbase)
+{
+    const struct sgpr_prov *p = (sbase < MAX_SGPRS) ? &c->prov[sbase] : NULL;
+    bool is_dyn, can_cache;
+    UINT32 cache_off, ci, desc_idx, idx_i32, arr, ptr, img, v4, meta;
+
+    if (!p || (p->kind != PROV_HEAP_SRV && p->kind != PROV_HEAP_UAV && p->kind != PROV_DESC_TABLE))
+        return 0;
+
+    is_dyn = (p->dyn_idx_var != 0);
+    can_cache = (c->bb_cache_active && p->kind != PROV_DESC_TABLE);
+    cache_off = is_dyn ? 0u : p->static_offset_descs;
+
+    if (can_cache)
+    {
+        for (ci = 0; ci < c->bb_buf_cache_cnt; ++ci)
+        {
+            if (c->bb_buf_cache[ci].eff_kind == 0x100u
+                    && c->bb_buf_cache[ci].dyn_idx_var == p->dyn_idx_var
+                    && c->bb_buf_cache[ci].static_off == cache_off)
+                return c->bb_buf_cache[ci].res_id;
+        }
+    }
+
+    desc_idx = emit_heap_desc_idx(c, sbase, NULL);
+    if (!desc_idx) return 0;
+
+    idx_i32 = emit_bitcast(c, c->t_i32, desc_idx);
+    ensure_img_buf_srv_type(c);
+    arr = ensure_heap_array(c, &c->var_heap_buf_srv, c->t_img_buf_srv, c->mutable_heap_set);
+    ptr = alloc_id(c);
+    spv_op(&c->sec_body, SpvOpAccessChain, 5);
+    spv_put(&c->sec_body, c->t_ptr_uc_img_buf_srv);
+    spv_put(&c->sec_body, ptr);
+    spv_put(&c->sec_body, arr);
+    spv_put(&c->sec_body, const_u32(c, XS_DESC_STRIDE_SLOT));
+    img = emit_load(c, c->t_img_buf_srv, ptr);
+    v4  = emit_binop(c, SpvOpImageFetch, c->t_v4u32, img, idx_i32);
+    meta = emit_extract(c, c->t_u32, v4, 0);
+
+    if (can_cache && c->bb_buf_cache_cnt < ARRAY_SIZE(c->bb_buf_cache))
+    {
+        ci = c->bb_buf_cache_cnt++;
+        c->bb_buf_cache[ci].eff_kind = 0x100u;
+        c->bb_buf_cache[ci].dyn_idx_var = p->dyn_idx_var;
+        c->bb_buf_cache[ci].static_off = cache_off;
+        c->bb_buf_cache[ci].res_id = meta;
+    }
+    return meta;
+}
+
+static UINT32 emit_stride_from_meta(struct spv_ctx *c, UINT32 meta)
+{
+    UINT32 st, ok;
+    if (!meta) return const_u32(c, 4);
+    st = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, meta, const_u32(c, 0x3fffu));
+    ok = emit_binop(c, SpvOpINotEqual, c->t_bool, st, const_u32(c, 0));
+    return emit_triop(c, SpvOpSelect, c->t_u32, ok, st, const_u32(c, 4));
+}
+
+/* MUBUF buffer_load_format_{x,xy,xyz,xyzw} and buffer_load_format_d16_{x,xy,xyz,xyzw} */
+static void emit_mubuf_format_load(struct spv_ctx *c, UINT8 sbase, UINT32 elem_idx, UINT32 byte_off,
+        UINT32 slot_meta, UINT32 nreq, UINT32 vdata, bool is_d16)
+{
+    enum prov_kind eff_kind = PROV_NONE;
+    UINT32 heap_idx = slot_meta ? emit_heap_desc_idx(c, sbase, &eff_kind) : 0u;
+    UINT32 k;
+
+    if (!slot_meta || !heap_idx)
+    {
+        UINT32 regs = is_d16 ? ((nreq + 1u) / 2u) : nreq;
+        for (k = 0; k < regs; ++k)
+        {
+            UINT32 bo = k ? emit_binop(c, SpvOpIAdd, c->t_u32, byte_off, const_u32(c, k * 4u)) : byte_off;
+            UINT32 dw = emit_buffer_read_u32(c, sbase, bo);
+            if (is_d16 && k * 2u + 1u >= nreq)
+                dw = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, dw, const_u32(c, 0xffffu));
+            wr_v_u32(c, vdata + k, dw);
+        }
+        return;
+    }
+
+    if (nreq == 1u)
+    {
+        UINT32 args[4], r0;
+        args[0] = heap_idx; args[1] = elem_idx; args[2] = byte_off; args[3] = slot_meta;
+        r0 = emit_fn_call_n(c, c->t_u32, ensure_fn_buf_load1(c, eff_kind == PROV_HEAP_UAV), 4, args);
+        if (!is_d16)
+        {
+            wr_v_u32(c, vdata, r0);
+        }
+        else
+        {
+            UINT32 tclass = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, slot_meta, const_u32(c, 30));
+            UINT32 is_flt = emit_binop(c, SpvOpIEqual, c->t_bool, tclass, const_u32(c, XS_TCLASS_FLOAT));
+            UINT32 f0 = emit_bitcast(c, c->t_f32, r0);
+            UINT32 v2 = alloc_id(c), pk_f, pk_u;
+            spv_op(&c->sec_body, SpvOpCompositeConstruct, 5);
+            spv_put(&c->sec_body, c->t_v2f32); spv_put(&c->sec_body, v2);
+            spv_put(&c->sec_body, f0); spv_put(&c->sec_body, const_f32_bits(c, 0u));
+            pk_f = emit_binop(c, SpvOpBitwiseAnd, c->t_u32,
+                    emit_glsl1(c, GLSLstd450PackHalf2x16, c->t_u32, v2), const_u32(c, 0xffffu));
+            pk_u = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, r0, const_u32(c, 0xffffu));
+            wr_v_u32(c, vdata, emit_triop(c, SpvOpSelect, c->t_u32, is_flt, pk_f, pk_u));
+        }
+        return;
+    }
+
+    {
+        UINT32 args[5], res;
+        args[0] = heap_idx; args[1] = elem_idx; args[2] = byte_off; args[3] = slot_meta; args[4] = const_u32(c, nreq);
+        res = emit_fn_call_n(c, c->t_v4u32, ensure_fn_buf_load4(c, eff_kind == PROV_HEAP_UAV), 5, args);
+
+        if (!is_d16)
+        {
+            for (k = 0; k < nreq; ++k)
+                wr_v_u32(c, vdata + k, emit_extract(c, c->t_u32, res, k));
+        }
+        else
+        {
+            UINT32 tclass = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, slot_meta, const_u32(c, 30));
+            UINT32 is_raw = emit_binop(c, SpvOpIEqual, c->t_bool, tclass, const_u32(c, XS_TCLASS_RAW));
+            UINT32 is_flt = emit_binop(c, SpvOpIEqual, c->t_bool, tclass, const_u32(c, XS_TCLASS_FLOAT));
+            UINT32 regs = (nreq + 1u) / 2u;
+            for (k = 0; k < regs; ++k)
+            {
+                UINT32 raw_dw = emit_extract(c, c->t_u32, res, k);
+                UINT32 c0 = emit_extract(c, c->t_u32, res, k * 2u);
+                UINT32 c1 = (k * 2u + 1u < nreq) ? emit_extract(c, c->t_u32, res, k * 2u + 1u) : const_u32(c, 0);
+                UINT32 pk_i = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, c0, const_u32(c, 0xffffu));
+                UINT32 f0 = emit_bitcast(c, c->t_f32, c0);
+                UINT32 f1 = emit_bitcast(c, c->t_f32, c1);
+                UINT32 v2 = alloc_id(c), pk_f, pk;
+                if (k * 2u + 1u < nreq)
+                    pk_i = emit_binop(c, SpvOpBitwiseOr, c->t_u32, pk_i,
+                            emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, c1, const_u32(c, 16)));
+                else
+                    raw_dw = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, raw_dw, const_u32(c, 0xffffu));
+                spv_op(&c->sec_body, SpvOpCompositeConstruct, 5);
+                spv_put(&c->sec_body, c->t_v2f32); spv_put(&c->sec_body, v2);
+                spv_put(&c->sec_body, f0); spv_put(&c->sec_body, f1);
+                pk_f = emit_glsl1(c, GLSLstd450PackHalf2x16, c->t_u32, v2);
+                if (k * 2u + 1u >= nreq)
+                    pk_f = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, pk_f, const_u32(c, 0xffffu));
+                pk = emit_triop(c, SpvOpSelect, c->t_u32, is_raw, raw_dw,
+                        emit_triop(c, SpvOpSelect, c->t_u32, is_flt, pk_f, pk_i));
+                wr_v_u32(c, vdata + k, pk);
+            }
+        }
+    }
+}
+
+/* MUBUF buffer_store_format_{x,xy,xyz,xyzw} and buffer_store_format_d16_{x,xy,xyz,xyzw} */
+static void emit_mubuf_format_store(struct spv_ctx *c, UINT8 sbase, UINT32 elem_idx, UINT32 byte_off,
+        UINT32 slot_meta, UINT32 sw, UINT32 vdata, bool is_d16)
+{
+    UINT32 heap_idx = slot_meta ? emit_heap_desc_idx(c, sbase, NULL) : 0u;
+    UINT32 k;
+
+    if (!slot_meta || !heap_idx)
+    {
+        if (!is_d16)
+        {
+            for (k = 0; k < sw; ++k)
+            {
+                UINT32 bo = k ? emit_binop(c, SpvOpIAdd, c->t_u32, byte_off, const_u32(c, k * 4u)) : byte_off;
+                emit_buffer_write_u32(c, sbase, bo, rd_v_u32(c, vdata + k));
+            }
+        }
+        else
+        {
+            UINT32 regs = (sw + 1u) / 2u;
+            for (k = 0; k < regs; ++k)
+            {
+                UINT32 bo = k ? emit_binop(c, SpvOpIAdd, c->t_u32, byte_off, const_u32(c, k * 4u)) : byte_off;
+                if (k * 2u + 1u >= sw)
+                {
+                    UINT32 sh = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32,
+                            emit_binop(c, SpvOpBitwiseAnd, c->t_u32, bo, const_u32(c, 2u)), const_u32(c, 3));
+                    UINT32 m0 = const_u32(c, 0xffffu);
+                    UINT32 clr = emit_unop(c, SpvOpNot, c->t_u32, emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, m0, sh));
+                    UINT32 ins = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32,
+                            emit_binop(c, SpvOpBitwiseAnd, c->t_u32, rd_v_u32(c, vdata + k), m0), sh);
+                    emit_buffer_atomic_u32(c, sbase, bo, SpvOpAtomicAnd, clr, false, 0, false, 0);
+                    emit_buffer_atomic_u32(c, sbase, bo, SpvOpAtomicOr,  ins, false, 0, false, 0);
+                }
+                else
+                {
+                    emit_buffer_write_u32(c, sbase, bo, rd_v_u32(c, vdata + k));
+                }
+            }
+        }
+        return;
+    }
+
+    {
+        UINT32 args[9], ex = load_exec_bool(c), fn_id;
+        UINT32 nregs = is_d16 ? ((sw + 1u) / 2u) : sw;
+        args[0] = heap_idx;
+        args[1] = elem_idx;
+        args[2] = byte_off;
+        args[3] = slot_meta;
+        for (k = 0; k < 4; ++k)
+            args[4 + k] = (k < nregs) ? rd_v_u32(c, vdata + k) : const_u32(c, 0);
+        args[8] = const_u32(c, sw);
+        fn_id = ensure_fn_buf_store(c, is_d16);
+
+        if (ex == c->c_true)
+        {
+            emit_fn_call_n(c, c->t_void, fn_id, 9, args);
+        }
+        else
+        {
+            UINT32 lbl_t = alloc_id(c), lbl_e = alloc_id(c);
+            spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
+            spv_put(&c->sec_body, lbl_e); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
+            spv_op(&c->sec_body, SpvOpBranchConditional, 4);
+            spv_put(&c->sec_body, ex); spv_put(&c->sec_body, lbl_t); spv_put(&c->sec_body, lbl_e);
+            spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_t);
+            emit_fn_call_n(c, c->t_void, fn_id, 9, args);
+            spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_e);
+            spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_e);
+        }
+    }
 }
 
 static void prepare_dpp_src0(struct spv_ctx *c, const struct xs_gfx10_inst *in)
@@ -3166,6 +4647,10 @@ static void emit_vop2_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sd
         wr_v_f32(c, dst_v, apply_f32_omod_clamp(c, emit_binop(c, SpvOpFSub, c->t_f32, fb, fa), omod, clamp));
         break;
     case 0x07u: /* v_mul_legacy_f32 */
+        fa = rd_op_f32(c, src0, lit, !!(abs_m & 1), !!(neg_m & 1));
+        fb = rd_op_f32(c, src1, lit, !!(abs_m & 2), !!(neg_m & 2));
+        wr_v_f32(c, dst_v, apply_f32_omod_clamp(c, emit_f32_mul_legacy(c, fa, fb), omod, clamp));
+        break;
     case 0x08u: /* v_mul_f32 */
         fa = rd_op_f32(c, src0, lit, !!(abs_m & 1), !!(neg_m & 1));
         fb = rd_op_f32(c, src1, lit, !!(abs_m & 2), !!(neg_m & 2));
@@ -3186,12 +4671,12 @@ static void emit_vop2_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sd
     case 0x0fu: /* v_min_f32 */
         fa = rd_op_f32(c, src0, lit, !!(abs_m & 1), !!(neg_m & 1));
         fb = rd_op_f32(c, src1, lit, !!(abs_m & 2), !!(neg_m & 2));
-        wr_v_f32(c, dst_v, apply_f32_omod_clamp(c, emit_glsl2(c, GLSLstd450FMin, c->t_f32, fa, fb), omod, clamp));
+        wr_v_f32(c, dst_v, apply_f32_omod_clamp(c, emit_f32_min(c, fa, fb), omod, clamp));
         break;
     case 0x10u: /* v_max_f32 */
         fa = rd_op_f32(c, src0, lit, !!(abs_m & 1), !!(neg_m & 1));
         fb = rd_op_f32(c, src1, lit, !!(abs_m & 2), !!(neg_m & 2));
-        wr_v_f32(c, dst_v, apply_f32_omod_clamp(c, emit_glsl2(c, GLSLstd450FMax, c->t_f32, fa, fb), omod, clamp));
+        wr_v_f32(c, dst_v, apply_f32_omod_clamp(c, emit_f32_max(c, fa, fb), omod, clamp));
         break;
     case 0x11u: /* v_min_i32 */
         a = rd_op_u32(c, src0, lit); b = rd_op_u32(c, src1, lit);
@@ -3247,6 +4732,7 @@ static void emit_vop2_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sd
         if (sdwa) { a = apply_sdwa_src(c, a, in->sdwa_src0_sel, !!(in->sdwa_sext & 1)); b = apply_sdwa_src(c, b, in->sdwa_src1_sel, !!(in->sdwa_sext & 2)); }
         r = emit_binop(c, SpvOpBitwiseOr, c->t_u32, a, b);
         if (sdwa) wr_v_sdwa(c, dst_v, r, in->sdwa_dst_sel, in->sdwa_dst_unused); else wr_v_u32(c, dst_v, r);
+        v_code_pc_set(c->v_int_packed, dst_v, true);
         break;
     case 0x1du: /* v_xor_b32 */
         a = rd_op_u32(c, src0, lit); b = rd_op_u32(c, src1, lit);
@@ -3263,21 +4749,52 @@ static void emit_vop2_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sd
     case 0x06u: /* v_mac_legacy_f32 */
     case 0x1fu: /* v_mac_f32 */
     case 0x2bu: /* v_fmac_f32 */
-        if (op != 0x2bu) note_gap(c, XS_GAP_APPROX, GFX10_ENC_VOP2, op); /* lowered as fused FMA */
+    {
+        UINT32 res_f;
         fa = rd_op_f32(c, src0, lit, !!(abs_m & 1), !!(neg_m & 1));
         fb = rd_op_f32(c, src1, lit, !!(abs_m & 2), !!(neg_m & 2));
-        fr = emit_bitcast(c, c->t_f32, rd_v_u32(c, dst_v));
-        wr_v_f32(c, dst_v, apply_f32_omod_clamp(c, emit_glsl3(c, GLSLstd450Fma, c->t_f32, fa, fb, fr), omod, clamp));
+        fr = rd_op_f32(c, (UINT16)(GFX10_OP_VGPR0 + dst_v), 0, !!(abs_m & 4), !!(neg_m & 4));
+        if (op == 0x2bu)
+            res_f = emit_glsl3(c, GLSLstd450Fma, c->t_f32, fa, fb, fr);
+        else
+        {
+            UINT32 prod = (op == 0x06u) ? emit_f32_mul_legacy(c, fa, fb) : emit_binop(c, SpvOpFMul, c->t_f32, fa, fb);
+            if (op == 0x1fu) add_decor(c, prod, SpvDecorationNoContraction);
+            res_f = emit_binop(c, SpvOpFAdd, c->t_f32, prod, fr);
+            add_decor(c, res_f, SpvDecorationNoContraction);
+        }
+        wr_v_f32(c, dst_v, apply_f32_omod_clamp(c, res_f, omod, clamp));
         break;
-    case 0x20u: /* v_madmk_f32 */
-        if (op == 0x20u) note_gap(c, XS_GAP_APPROX, GFX10_ENC_VOP2, op); /* lowered as fused FMA */
+    }
+    case 0x20u: /* v_madmk_f32: unfused src0 * lit + src1 */
+    {
+        UINT32 prod, sum;
+        fa = rd_op_f32(c, src0, lit, false, false);
+        fb = rd_op_f32(c, src1, lit, false, false);
+        prod = emit_binop(c, SpvOpFMul, c->t_f32, fa, const_f32_bits(c, lit));
+        add_decor(c, prod, SpvDecorationNoContraction);
+        sum = emit_binop(c, SpvOpFAdd, c->t_f32, prod, fb);
+        add_decor(c, sum, SpvDecorationNoContraction);
+        wr_v_f32(c, dst_v, sum);
+        break;
+    }
     case 0x2cu: /* v_fmamk_f32: dst = src0 * lit + src1 */
         fa = rd_op_f32(c, src0, lit, false, false);
         fb = rd_op_f32(c, src1, lit, false, false);
         wr_v_f32(c, dst_v, emit_glsl3(c, GLSLstd450Fma, c->t_f32, fa, const_f32_bits(c, lit), fb));
         break;
-    case 0x21u: /* v_madak_f32 */
-        if (op == 0x21u) note_gap(c, XS_GAP_APPROX, GFX10_ENC_VOP2, op); /* lowered as fused FMA */
+    case 0x21u: /* v_madak_f32: unfused src0 * src1 + lit */
+    {
+        UINT32 prod, sum;
+        fa = rd_op_f32(c, src0, lit, false, false);
+        fb = rd_op_f32(c, src1, lit, false, false);
+        prod = emit_binop(c, SpvOpFMul, c->t_f32, fa, fb);
+        add_decor(c, prod, SpvDecorationNoContraction);
+        sum = emit_binop(c, SpvOpFAdd, c->t_f32, prod, const_f32_bits(c, lit));
+        add_decor(c, sum, SpvDecorationNoContraction);
+        wr_v_f32(c, dst_v, sum);
+        break;
+    }
     case 0x2du: /* v_fmaak_f32: dst = src0 * src1 + lit */
         fa = rd_op_f32(c, src0, lit, false, false);
         fb = rd_op_f32(c, src1, lit, false, false);
@@ -3401,12 +4918,12 @@ static void emit_vop2_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sd
     case 0x39u: /* v_max_f16 */
         fa = rd_op_f16(c, src0, lit, !!(op_sel & 1), !!(abs_m & 1), !!(neg_m & 1));
         fb = rd_op_f16(c, src1, lit, !!(op_sel & 2), !!(abs_m & 2), !!(neg_m & 2));
-        wr_v_f16_half(c, dst_v, apply_f32_omod_clamp(c, emit_glsl2(c, GLSLstd450FMax, c->t_f32, fa, fb), omod, clamp), !!(op_sel & 8));
+        wr_v_f16_half(c, dst_v, apply_f32_omod_clamp(c, emit_f32_max(c, fa, fb), omod, clamp), !!(op_sel & 8));
         break;
     case 0x3au: /* v_min_f16 */
         fa = rd_op_f16(c, src0, lit, !!(op_sel & 1), !!(abs_m & 1), !!(neg_m & 1));
         fb = rd_op_f16(c, src1, lit, !!(op_sel & 2), !!(abs_m & 2), !!(neg_m & 2));
-        wr_v_f16_half(c, dst_v, apply_f32_omod_clamp(c, emit_glsl2(c, GLSLstd450FMin, c->t_f32, fa, fb), omod, clamp), !!(op_sel & 8));
+        wr_v_f16_half(c, dst_v, apply_f32_omod_clamp(c, emit_f32_min(c, fa, fb), omod, clamp), !!(op_sel & 8));
         break;
     case 0x3bu: /* v_ldexp_f16 */
         fa = rd_op_f16(c, src0, lit, !!(op_sel & 1), !!(abs_m & 1), !!(neg_m & 1));
@@ -3446,8 +4963,12 @@ static void emit_vop1_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sr
         break;
     case 0x01u: /* v_mov_b32 */
     {
-        bool is_pc = (!sdwa && !abs_m && !neg_m && !omod && !clamp)
-                && op_is_code_pc(c->prov, c->v_code_pc, src0);
+        bool plain = (!sdwa && !abs_m && !neg_m && !omod && !clamp);
+        bool is_pc = plain && op_is_code_pc(c->prov, c->v_code_pc, src0);
+        bool src_is_vgpr = (plain && src0 >= GFX10_OP_VGPR0 && src0 < GFX10_OP_VGPR0 + MAX_VGPRS);
+        UINT32 src_v = src_is_vgpr ? (UINT32)(src0 - GFX10_OP_VGPR0) : 0;
+        bool src_packed = src_is_vgpr && v_code_pc_get(c->v_int_packed, src_v);
+        UINT32 src_vid = src_is_vgpr ? c->v_val_id[src_v] : 0;
         if (sdwa)
         {
             a = apply_sdwa_src(c, rd_op_u32(c, src0, lit), in->sdwa_src0_sel, !!(in->sdwa_sext & 1));
@@ -3458,6 +4979,11 @@ static void emit_vop1_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sr
         else
             wr_v_u32(c, dst_v, rd_op_u32(c, src0, lit));
         if (is_pc) v_code_pc_set(c->v_code_pc, dst_v, true);
+        if (src_is_vgpr && dst_v < MAX_VGPRS)
+        {
+            if (src_packed) v_code_pc_set(c->v_int_packed, dst_v, true);
+            if (src_vid) c->v_val_id[dst_v] = src_vid;
+        }
         break;
     }
     case 0x02u: /* v_readfirstlane_b32 (writes SGPR dst_v! Reads lowest active lane under EXEC!) */
@@ -3530,20 +5056,51 @@ static void emit_vop1_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sr
         if (sdwa) a = apply_sdwa_src(c, a, in->sdwa_src0_sel, !!(in->sdwa_sext & 1));
         wr_v_f32(c, dst_v, apply_f32_omod_clamp(c, emit_unop(c, SpvOpConvertUToF, c->t_f32, a), omod, clamp));
         break;
-    case 0x07u: /* v_cvt_u32_f32 */
+    case 0x07u: /* v_cvt_u32_f32 (RDNA2 saturates [0, 0xffffffff] and maps NaN -> 0) */
+    {
+        UINT32 is_nan, lo_oob, hi_oob, safe_f;
         fa = rd_op_f32(c, src0, lit, !!(abs_m & 1), !!(neg_m & 1));
-        r = emit_unop(c, SpvOpConvertFToU, c->t_u32, fa);
+        is_nan = emit_f32_is_nan(c, fa);
+        lo_oob = emit_binop(c, SpvOpLogicalOr, c->t_bool, is_nan,
+                emit_binop(c, SpvOpFOrdLessThanEqual, c->t_bool, fa, const_f32_bits(c, 0u)));
+        hi_oob = emit_binop(c, SpvOpFOrdGreaterThanEqual, c->t_bool, fa, const_f32_bits(c, 0x4f800000u));
+        safe_f = emit_triop(c, SpvOpSelect, c->t_f32,
+                emit_binop(c, SpvOpLogicalOr, c->t_bool, lo_oob, hi_oob), const_f32_bits(c, 0u), fa);
+        r = emit_unop(c, SpvOpConvertFToU, c->t_u32, safe_f);
+        r = emit_triop(c, SpvOpSelect, c->t_u32, hi_oob, const_u32(c, 0xffffffffu), r);
+        r = emit_triop(c, SpvOpSelect, c->t_u32, lo_oob, const_u32(c, 0u), r);
         if (sdwa) wr_v_sdwa(c, dst_v, r, in->sdwa_dst_sel, in->sdwa_dst_unused); else wr_v_u32(c, dst_v, r);
         break;
+    }
     case 0x08u: /* v_cvt_i32_f32 */
     case 0x0cu: /* v_cvt_rpi_i32_f32 */
     case 0x0du: /* v_cvt_flr_i32_f32 */
+    {
+        UINT32 is_nan, lo_oob, hi_oob, safe_f;
         fa = rd_op_f32(c, src0, lit, !!(abs_m & 1), !!(neg_m & 1));
-        if (op == 0x0du) fa = emit_glsl1(c, GLSLstd450Floor, c->t_f32, fa);
-        else if (op == 0x0cu) fa = emit_glsl1(c, GLSLstd450RoundEven, c->t_f32, fa);
-        r = emit_bitcast(c, c->t_u32, emit_unop(c, SpvOpConvertFToS, c->t_i32, fa));
+        if (op == 0x0du)
+            fa = emit_glsl1(c, GLSLstd450Floor, c->t_f32, fa);
+        else if (op == 0x0cu)
+        {
+            /* Exact floor(x + 0.5) ties-up without intermediate f32 rounding */
+            UINT32 fl = emit_glsl1(c, GLSLstd450Floor, c->t_f32, fa);
+            UINT32 fr = emit_binop(c, SpvOpFSub, c->t_f32, fa, fl);
+            UINT32 up = emit_binop(c, SpvOpFOrdGreaterThanEqual, c->t_bool, fr, const_f32_bits(c, 0x3f000000u));
+            fa = emit_triop(c, SpvOpSelect, c->t_f32, up, emit_binop(c, SpvOpFAdd, c->t_f32, fl, const_f32_bits(c, 0x3f800000u)), fl);
+        }
+        is_nan = emit_f32_is_nan(c, fa);
+        lo_oob = emit_binop(c, SpvOpFOrdLessThanEqual, c->t_bool, fa, const_f32_bits(c, 0xcf000000u));
+        hi_oob = emit_binop(c, SpvOpFOrdGreaterThanEqual, c->t_bool, fa, const_f32_bits(c, 0x4f000000u));
+        safe_f = emit_triop(c, SpvOpSelect, c->t_f32,
+                emit_binop(c, SpvOpLogicalOr, c->t_bool, is_nan, emit_binop(c, SpvOpLogicalOr, c->t_bool, lo_oob, hi_oob)),
+                const_f32_bits(c, 0u), fa);
+        r = emit_bitcast(c, c->t_u32, emit_unop(c, SpvOpConvertFToS, c->t_i32, safe_f));
+        r = emit_triop(c, SpvOpSelect, c->t_u32, hi_oob, const_u32(c, 0x7fffffffu), r);
+        r = emit_triop(c, SpvOpSelect, c->t_u32, lo_oob, const_u32(c, 0x80000000u), r);
+        r = emit_triop(c, SpvOpSelect, c->t_u32, is_nan, const_u32(c, 0u), r);
         if (sdwa) wr_v_sdwa(c, dst_v, r, in->sdwa_dst_sel, in->sdwa_dst_unused); else wr_v_u32(c, dst_v, r);
         break;
+    }
     case 0x0au: /* v_cvt_f16_f32 */
         fa = rd_op_f32(c, src0, lit, !!(abs_m & 1), !!(neg_m & 1));
         fa = apply_f32_omod_clamp(c, fa, omod, clamp);
@@ -5168,12 +6725,23 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             switch (in->op)
             {
             case 0x140u: case 0x141u: case 0x14bu: /* v_mad_legacy_f32 / v_mad_f32 / v_fma_f32 */
-                if (in->op != 0x14bu) note_gap(c, XS_GAP_APPROX, GFX10_ENC_VOP3, in->op); /* lowered as fused FMA */
+            {
+                UINT32 res_f;
                 fa = rd_op_f32(c, in->src0, in->literal, !!(in->abs_mask & 1), !!(in->neg_mask & 1));
                 fb = rd_op_f32(c, in->src1, in->literal, !!(in->abs_mask & 2), !!(in->neg_mask & 2));
                 fc = rd_op_f32(c, in->src2, in->literal, !!(in->abs_mask & 4), !!(in->neg_mask & 4));
-                wr_v_f32(c, dv, apply_f32_omod_clamp(c, emit_glsl3(c, GLSLstd450Fma, c->t_f32, fa, fb, fc), in->omod, in->clamp));
+                if (in->op == 0x14bu)
+                    res_f = emit_glsl3(c, GLSLstd450Fma, c->t_f32, fa, fb, fc);
+                else
+                {
+                    UINT32 prod = (in->op == 0x140u) ? emit_f32_mul_legacy(c, fa, fb) : emit_binop(c, SpvOpFMul, c->t_f32, fa, fb);
+                    if (in->op == 0x141u) add_decor(c, prod, SpvDecorationNoContraction);
+                    res_f = emit_binop(c, SpvOpFAdd, c->t_f32, prod, fc);
+                    add_decor(c, res_f, SpvDecorationNoContraction);
+                }
+                wr_v_f32(c, dv, apply_f32_omod_clamp(c, res_f, in->omod, in->clamp));
                 break;
+            }
             case 0x142u: /* v_mad_i32_i24 */
                 a = emit_bitcast(c, c->t_u32, emit_triop(c, SpvOpBitFieldSExtract, c->t_i32,
                         emit_bitcast(c, c->t_i32, rd_op_u32(c, in->src0, in->literal)), const_u32(c, 0), const_u32(c, 24)));
@@ -5257,6 +6825,7 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 wr_v_u32(c, dv, emit_binop(c, SpvOpBitwiseOr, c->t_u32,
                         emit_binop(c, SpvOpBitwiseAnd, c->t_u32, a, b),
                         emit_binop(c, SpvOpBitwiseAnd, c->t_u32, emit_unop(c, SpvOpNot, c->t_u32, a), d)));
+                v_code_pc_set(c->v_int_packed, dv, true);
                 break;
             case 0x14eu: /* v_alignbit_b32: ((src0:src1) >> (src2 & 31)) */
             {
@@ -5290,8 +6859,7 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 fa = rd_op_f32(c, in->src0, in->literal, !!(in->abs_mask & 1), !!(in->neg_mask & 1));
                 fb = rd_op_f32(c, in->src1, in->literal, !!(in->abs_mask & 2), !!(in->neg_mask & 2));
                 fc = rd_op_f32(c, in->src2, in->literal, !!(in->abs_mask & 4), !!(in->neg_mask & 4));
-                wr_v_f32(c, dv, apply_f32_omod_clamp(c, emit_glsl2(c, GLSLstd450FMin, c->t_f32,
-                        emit_glsl2(c, GLSLstd450FMin, c->t_f32, fa, fb), fc), in->omod, in->clamp));
+                wr_v_f32(c, dv, apply_f32_omod_clamp(c, emit_f32_min(c, emit_f32_min(c, fa, fb), fc), in->omod, in->clamp));
                 break;
             case 0x152u: /* v_min3_i32 */
                 a = emit_bitcast(c, c->t_i32, rd_op_u32(c, in->src0, in->literal));
@@ -5309,8 +6877,7 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 fa = rd_op_f32(c, in->src0, in->literal, !!(in->abs_mask & 1), !!(in->neg_mask & 1));
                 fb = rd_op_f32(c, in->src1, in->literal, !!(in->abs_mask & 2), !!(in->neg_mask & 2));
                 fc = rd_op_f32(c, in->src2, in->literal, !!(in->abs_mask & 4), !!(in->neg_mask & 4));
-                wr_v_f32(c, dv, apply_f32_omod_clamp(c, emit_glsl2(c, GLSLstd450FMax, c->t_f32,
-                        emit_glsl2(c, GLSLstd450FMax, c->t_f32, fa, fb), fc), in->omod, in->clamp));
+                wr_v_f32(c, dv, apply_f32_omod_clamp(c, emit_f32_max(c, emit_f32_max(c, fa, fb), fc), in->omod, in->clamp));
                 break;
             case 0x155u: /* v_max3_i32 */
                 a = emit_bitcast(c, c->t_i32, rd_op_u32(c, in->src0, in->literal));
@@ -5328,10 +6895,7 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 fa = rd_op_f32(c, in->src0, in->literal, !!(in->abs_mask & 1), !!(in->neg_mask & 1));
                 fb = rd_op_f32(c, in->src1, in->literal, !!(in->abs_mask & 2), !!(in->neg_mask & 2));
                 fc = rd_op_f32(c, in->src2, in->literal, !!(in->abs_mask & 4), !!(in->neg_mask & 4));
-                wr_v_f32(c, dv, apply_f32_omod_clamp(c, emit_glsl2(c, GLSLstd450FMax, c->t_f32,
-                        emit_glsl2(c, GLSLstd450FMin, c->t_f32, fa, fb),
-                        emit_glsl2(c, GLSLstd450FMin, c->t_f32, emit_glsl2(c, GLSLstd450FMax, c->t_f32, fa, fb), fc)),
-                        in->omod, in->clamp));
+                wr_v_f32(c, dv, apply_f32_omod_clamp(c, emit_f32_med3(c, fa, fb, fc), in->omod, in->clamp));
                 break;
             case 0x158u: /* v_med3_i32 */
                 a = emit_bitcast(c, c->t_i32, rd_op_u32(c, in->src0, in->literal));
@@ -5349,11 +6913,11 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                         emit_glsl2(c, GLSLstd450UMin, c->t_u32, a, b),
                         emit_glsl2(c, GLSLstd450UMin, c->t_u32, emit_glsl2(c, GLSLstd450UMax, c->t_u32, a, b), d)));
                 break;
-            case 0x15eu: /* v_cvt_pk_u8_f32: pack byte floor(clamp(src0,0,255)) into byte lane src1 of src2 */
+            case 0x15eu: /* v_cvt_pk_u8_f32: round-to-nearest-even then saturate 0..255 into byte lane src1 of src2 */
             {
-                UINT32 cl = emit_glsl3(c, GLSLstd450FClamp, c->t_f32,
-                        rd_op_f32(c, in->src0, in->literal, !!(in->abs_mask & 1), !!(in->neg_mask & 1)),
-                        const_f32_bits(c, 0), const_f32_bits(c, 0x437f0000u));
+                UINT32 raw = rd_op_f32(c, in->src0, in->literal, !!(in->abs_mask & 1), !!(in->neg_mask & 1));
+                UINT32 rnd = emit_glsl1(c, GLSLstd450RoundEven, c->t_f32, raw);
+                UINT32 cl = emit_f32_min(c, emit_f32_max(c, rnd, const_f32_bits(c, 0u)), const_f32_bits(c, 0x437f0000u));
                 UINT32 u8v = emit_unop(c, SpvOpConvertFToU, c->t_u32, cl);
                 UINT32 sh = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32,
                         emit_binop(c, SpvOpBitwiseAnd, c->t_u32, rd_op_u32(c, in->src1, in->literal), const_u32(c, 3)),
@@ -5362,6 +6926,7 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 UINT32 base = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, rd_op_u32(c, in->src2, in->literal), mask);
                 wr_v_u32(c, dv, emit_binop(c, SpvOpBitwiseOr, c->t_u32, base,
                         emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, u8v, sh)));
+                v_code_pc_set(c->v_int_packed, dv, true);
                 break;
             }
             case 0x15fu: /* v_div_fixup_f32 (approx: return src0 = quotient) */
@@ -5621,24 +7186,19 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 fa = rd_op_f16(c, in->src0, in->literal, !!(in->op_sel & 1), !!(in->abs_mask & 1), !!(in->neg_mask & 1));
                 fb = rd_op_f16(c, in->src1, in->literal, !!(in->op_sel & 2), !!(in->abs_mask & 2), !!(in->neg_mask & 2));
                 fc = rd_op_f16(c, in->src2, in->literal, !!(in->op_sel & 4), !!(in->abs_mask & 4), !!(in->neg_mask & 4));
-                wr_v_f16_half(c, dv, apply_f32_omod_clamp(c, emit_glsl2(c, GLSLstd450FMin, c->t_f32,
-                        emit_glsl2(c, GLSLstd450FMin, c->t_f32, fa, fb), fc), in->omod, in->clamp), !!(in->op_sel & 8));
+                wr_v_f16_half(c, dv, apply_f32_omod_clamp(c, emit_f32_min(c, emit_f32_min(c, fa, fb), fc), in->omod, in->clamp), !!(in->op_sel & 8));
                 break;
             case 0x354u: /* v_max3_f16 */
                 fa = rd_op_f16(c, in->src0, in->literal, !!(in->op_sel & 1), !!(in->abs_mask & 1), !!(in->neg_mask & 1));
                 fb = rd_op_f16(c, in->src1, in->literal, !!(in->op_sel & 2), !!(in->abs_mask & 2), !!(in->neg_mask & 2));
                 fc = rd_op_f16(c, in->src2, in->literal, !!(in->op_sel & 4), !!(in->abs_mask & 4), !!(in->neg_mask & 4));
-                wr_v_f16_half(c, dv, apply_f32_omod_clamp(c, emit_glsl2(c, GLSLstd450FMax, c->t_f32,
-                        emit_glsl2(c, GLSLstd450FMax, c->t_f32, fa, fb), fc), in->omod, in->clamp), !!(in->op_sel & 8));
+                wr_v_f16_half(c, dv, apply_f32_omod_clamp(c, emit_f32_max(c, emit_f32_max(c, fa, fb), fc), in->omod, in->clamp), !!(in->op_sel & 8));
                 break;
             case 0x357u: /* v_med3_f16 */
                 fa = rd_op_f16(c, in->src0, in->literal, !!(in->op_sel & 1), !!(in->abs_mask & 1), !!(in->neg_mask & 1));
                 fb = rd_op_f16(c, in->src1, in->literal, !!(in->op_sel & 2), !!(in->abs_mask & 2), !!(in->neg_mask & 2));
                 fc = rd_op_f16(c, in->src2, in->literal, !!(in->op_sel & 4), !!(in->abs_mask & 4), !!(in->neg_mask & 4));
-                wr_v_f16_half(c, dv, apply_f32_omod_clamp(c, emit_glsl2(c, GLSLstd450FMax, c->t_f32,
-                        emit_glsl2(c, GLSLstd450FMin, c->t_f32, fa, fb),
-                        emit_glsl2(c, GLSLstd450FMin, c->t_f32, emit_glsl2(c, GLSLstd450FMax, c->t_f32, fa, fb), fc)),
-                        in->omod, in->clamp), !!(in->op_sel & 8));
+                wr_v_f16_half(c, dv, apply_f32_omod_clamp(c, emit_f32_med3(c, fa, fb, fc), in->omod, in->clamp), !!(in->op_sel & 8));
                 break;
             case 0x35au: /* v_interp_p2_f16 */
             {
@@ -5980,6 +7540,7 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 a = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, rd_op_u32(c, in->src0, in->literal), const_u32(c, 0xffffu));
                 b = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, rd_op_u32(c, in->src1, in->literal), const_u32(c, 16));
                 wr_v_u32(c, dv, emit_binop(c, SpvOpBitwiseOr, c->t_u32, a, b));
+                v_code_pc_set(c->v_int_packed, dv, true);
                 break;
             case 0x36du: /* v_add3_u32 */
                 wr_v_u32(c, dv, emit_binop(c, SpvOpIAdd, c->t_u32,
@@ -5990,15 +7551,18 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 a = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, rd_op_u32(c, in->src0, in->literal),
                         emit_binop(c, SpvOpBitwiseAnd, c->t_u32, rd_op_u32(c, in->src1, in->literal), const_u32(c, 31)));
                 wr_v_u32(c, dv, emit_binop(c, SpvOpBitwiseOr, c->t_u32, a, rd_op_u32(c, in->src2, in->literal)));
+                v_code_pc_set(c->v_int_packed, dv, true);
                 break;
             case 0x371u: /* v_and_or_b32 */
                 a = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, rd_op_u32(c, in->src0, in->literal), rd_op_u32(c, in->src1, in->literal));
                 wr_v_u32(c, dv, emit_binop(c, SpvOpBitwiseOr, c->t_u32, a, rd_op_u32(c, in->src2, in->literal)));
+                v_code_pc_set(c->v_int_packed, dv, true);
                 break;
             case 0x372u: /* v_or3_b32 */
                 wr_v_u32(c, dv, emit_binop(c, SpvOpBitwiseOr, c->t_u32,
                         emit_binop(c, SpvOpBitwiseOr, c->t_u32, rd_op_u32(c, in->src0, in->literal), rd_op_u32(c, in->src1, in->literal)),
                         rd_op_u32(c, in->src2, in->literal)));
+                v_code_pc_set(c->v_int_packed, dv, true);
                 break;
             case 0x373u: case 0x375u: /* v_mad_u32_u16 / v_mad_i32_i16 */
                 a = rd_op_u16(c, in->src0, in->literal, !!(in->op_sel & 1), in->op == 0x375u);
@@ -6142,8 +7706,8 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             UINT32 r0, r1;
             if (in->op == 0x0fu)      { r0 = emit_binop(c, SpvOpFAdd, c->t_f32, a0, b0); r1 = emit_binop(c, SpvOpFAdd, c->t_f32, a1, b1); }
             else if (in->op == 0x10u) { r0 = emit_binop(c, SpvOpFMul, c->t_f32, a0, b0); r1 = emit_binop(c, SpvOpFMul, c->t_f32, a1, b1); }
-            else if (in->op == 0x11u) { r0 = emit_glsl2(c, GLSLstd450FMin, c->t_f32, a0, b0); r1 = emit_glsl2(c, GLSLstd450FMin, c->t_f32, a1, b1); }
-            else                      { r0 = emit_glsl2(c, GLSLstd450FMax, c->t_f32, a0, b0); r1 = emit_glsl2(c, GLSLstd450FMax, c->t_f32, a1, b1); }
+            else if (in->op == 0x11u) { r0 = emit_f32_min(c, a0, b0); r1 = emit_f32_min(c, a1, b1); }
+            else                      { r0 = emit_f32_max(c, a0, b0); r1 = emit_f32_max(c, a1, b1); }
             r0 = apply_f32_omod_clamp(c, r0, 0, in->clamp);
             r1 = apply_f32_omod_clamp(c, r1, 0, in->clamp);
             wr_v_u32(c, dv, pack_f16x2(c, r0, r1));
@@ -6357,64 +7921,105 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
     case GFX10_ENC_MUBUF:
     case GFX10_ENC_MTBUF:
     {
-        UINT32 byte_off = const_u32(c, (UINT32)in->offset);
-        if (in->sbase < MAX_SGPRS && c->prov[in->sbase].has_addr_offset)
-            byte_off = emit_binop(c, SpvOpIAdd, c->t_u32, byte_off, rd_s_u32(c, in->sbase));
-        if (in->soffset != GFX10_OP_NULL)
-            byte_off = emit_binop(c, SpvOpIAdd, c->t_u32, byte_off, rd_op_u32(c, in->soffset, 0));
-        if (in->idxen && in->offen)
+        const struct sgpr_prov *bp = (in->sbase < MAX_SGPRS) ? &c->prov[in->sbase] : NULL;
+        UINT32 rsrc1_stride = (in->sbase + 1 < MAX_SGPRS)
+                ? ((c->s_rsrc1_bits[in->sbase + 1] >> 16) & 0x3fffu) : 0u;
+        UINT32 static_stride = rsrc1_stride ? rsrc1_stride
+                : ((bp && bp->stride_bytes) ? bp->stride_bytes : 0u);
+        bool is_cbv_prov = (bp && (bp->kind == PROV_HEAP_CBV || bp->kind == PROV_ROOT_CBV));
+        bool is_mubuf_fmt_load  = (in->enc == GFX10_ENC_MUBUF && (in->op <= 3u || (in->op >= 0x80u && in->op <= 0x83u)));
+        bool is_mubuf_fmt_store = (in->enc == GFX10_ENC_MUBUF && ((in->op >= 4u && in->op <= 7u) || (in->op >= 0x84u && in->op <= 0x87u)));
+        /* Typed buffers have element size <= 16 bytes and live in the descriptor heap; large StructuredBuffers
+         * (e.g. rsrc1_stride=192 in CS_ScreenProbes_ActivateProbes), CBVs, and root descriptors skip typed twins. */
+        bool can_be_typed = (bp && (bp->kind == PROV_HEAP_SRV || bp->kind == PROV_HEAP_UAV || bp->kind == PROV_DESC_TABLE))
+                && (static_stride == 0 || static_stride <= 16u);
+        UINT32 slot_meta = 0, stride_id = 0, raw_idx = 0, extra_bo = const_u32(c, (UINT32)in->offset);
+        bool has_extra = (in->offset != 0);
+        UINT32 byte_off, elem_idx = 0;
+
+        if ((in->idxen && !static_stride && !is_cbv_prov)
+                || ((is_mubuf_fmt_load || is_mubuf_fmt_store) && can_be_typed)
+                || in->enc == GFX10_ENC_MTBUF)
+            slot_meta = emit_heap_slot_meta(c, in->sbase);
+
+        if (bp && bp->has_addr_offset)
         {
-            UINT32 rsrc1_stride = (in->sbase + 1 < MAX_SGPRS)
-                    ? ((c->s_rsrc1_bits[in->sbase + 1] >> 16) & 0x3fffu) : 0u;
-            UINT32 static_stride = rsrc1_stride ? rsrc1_stride
-                    : ((in->sbase < MAX_SGPRS && c->prov[in->sbase].stride_bytes)
-                            ? c->prov[in->sbase].stride_bytes : 0u);
-            UINT32 stride_id;
-            if (static_stride)
-                stride_id = const_u32(c, static_stride);
-            else if (in->sbase < MAX_SGPRS
-                    && (c->prov[in->sbase].kind == PROV_HEAP_CBV || c->prov[in->sbase].kind == PROV_ROOT_CBV))
-                stride_id = const_u32(c, 16u);
-            else if (in->sbase < MAX_SGPRS
-                    && (c->prov[in->sbase].kind == PROV_HEAP_SRV || c->prov[in->sbase].kind == PROV_HEAP_UAV)
-                    && c->prov[in->sbase].dyn_idx_var)
-                stride_id = emit_heap_stride_lookup(c, in->sbase);
-            else
-                stride_id = const_u32(c, 4u);
-            {
-                UINT32 idx_b = emit_binop(c, SpvOpIMul, c->t_u32, rd_v_u32(c, in->vaddr), stride_id);
-                byte_off = emit_binop(c, SpvOpIAdd, c->t_u32, byte_off,
-                        emit_binop(c, SpvOpIAdd, c->t_u32, idx_b, rd_v_u32(c, in->vaddr + 1)));
-            }
+            UINT32 sa = rd_s_u32(c, in->sbase);
+            extra_bo = has_extra ? emit_binop(c, SpvOpIAdd, c->t_u32, extra_bo, sa) : sa;
+            has_extra = true;
         }
-        else if (in->idxen)
+        if (in->soffset != GFX10_OP_NULL && in->soffset != 128u) /* 128 = inline constant 0 */
         {
-            UINT32 rsrc1_stride = (in->sbase + 1 < MAX_SGPRS)
-                    ? ((c->s_rsrc1_bits[in->sbase + 1] >> 16) & 0x3fffu) : 0u;
-            UINT32 static_stride = rsrc1_stride ? rsrc1_stride
-                    : ((in->sbase < MAX_SGPRS && c->prov[in->sbase].stride_bytes)
-                            ? c->prov[in->sbase].stride_bytes : 0u);
-            UINT32 stride_id;
-            if (static_stride)
-                stride_id = const_u32(c, static_stride);
-            else if (in->sbase < MAX_SGPRS
-                    && (c->prov[in->sbase].kind == PROV_HEAP_CBV || c->prov[in->sbase].kind == PROV_ROOT_CBV))
-                stride_id = const_u32(c, 16u);
-            else if (in->sbase < MAX_SGPRS
-                    && (c->prov[in->sbase].kind == PROV_HEAP_SRV || c->prov[in->sbase].kind == PROV_HEAP_UAV)
-                    && c->prov[in->sbase].dyn_idx_var)
-                stride_id = emit_heap_stride_lookup(c, in->sbase);
-            else
-                stride_id = const_u32(c, 4u);
-            byte_off = emit_binop(c, SpvOpIAdd, c->t_u32, byte_off,
-                    emit_binop(c, SpvOpIMul, c->t_u32, rd_v_u32(c, in->vaddr), stride_id));
+            UINT32 so = rd_op_u32(c, in->soffset, 0);
+            extra_bo = has_extra ? emit_binop(c, SpvOpIAdd, c->t_u32, extra_bo, so) : so;
+            has_extra = true;
         }
-        else if (in->offen)
+        if (in->offen)
         {
-            byte_off = emit_binop(c, SpvOpIAdd, c->t_u32, byte_off, rd_v_u32(c, in->vaddr));
+            UINT32 vo = rd_v_u32(c, in->idxen ? (in->vaddr + 1) : in->vaddr);
+            extra_bo = has_extra ? emit_binop(c, SpvOpIAdd, c->t_u32, extra_bo, vo) : vo;
+            has_extra = true;
         }
 
-        if (in->enc == GFX10_ENC_MUBUF && in->op >= 0x08u && in->op <= 0x0bu)
+        if (in->idxen || ((is_mubuf_fmt_load || is_mubuf_fmt_store) && can_be_typed && has_extra))
+        {
+            if (static_stride)
+                stride_id = const_u32(c, static_stride);
+            else if (is_cbv_prov)
+                stride_id = const_u32(c, 16u);
+            else if (slot_meta)
+                stride_id = emit_stride_from_meta(c, slot_meta);
+            else
+                stride_id = const_u32(c, 4u);
+        }
+
+        if (in->idxen)
+        {
+            UINT32 idx_b;
+            raw_idx = rd_v_u32(c, in->vaddr);
+            idx_b = emit_binop(c, SpvOpIMul, c->t_u32, raw_idx, stride_id);
+            byte_off = has_extra ? emit_binop(c, SpvOpIAdd, c->t_u32, extra_bo, idx_b) : idx_b;
+        }
+        else
+        {
+            raw_idx = const_u32(c, 0);
+            byte_off = extra_bo;
+        }
+
+        if ((is_mubuf_fmt_load || is_mubuf_fmt_store) && can_be_typed)
+        {
+            if (has_extra)
+            {
+                UINT32 extra_el = emit_binop(c, SpvOpUDiv, c->t_u32, extra_bo, stride_id);
+                elem_idx = in->idxen ? emit_binop(c, SpvOpIAdd, c->t_u32, raw_idx, extra_el) : extra_el;
+            }
+            else
+            {
+                elem_idx = raw_idx;
+            }
+        }
+
+        /* Add sub-dword view start offset (only nonzero for unaligned FirstElement on raw/MTBUF R8/R16 views) */
+        if (slot_meta)
+        {
+            UINT32 sub_off = emit_binop(c, SpvOpBitwiseAnd, c->t_u32,
+                    emit_binop(c, SpvOpShiftRightLogical, c->t_u32, slot_meta, const_u32(c, 14)), const_u32(c, 3));
+            byte_off = emit_binop(c, SpvOpIAdd, c->t_u32, byte_off, sub_off);
+        }
+
+        if (is_mubuf_fmt_load)
+        {
+            bool is_d16 = (in->op >= 0x80u);
+            UINT32 n = is_d16 ? ((in->op - 0x80u) + 1u) : (in->op + 1u);
+            emit_mubuf_format_load(c, in->sbase, elem_idx, byte_off, can_be_typed ? slot_meta : 0u, n, in->vdata, is_d16);
+        }
+        else if (is_mubuf_fmt_store)
+        {
+            bool is_d16 = (in->op >= 0x84u);
+            UINT32 sw = is_d16 ? ((in->op - 0x84u) + 1u) : ((in->op - 4u) + 1u);
+            emit_mubuf_format_store(c, in->sbase, elem_idx, byte_off, can_be_typed ? slot_meta : 0u, sw, in->vdata, is_d16);
+        }
+        else if (in->enc == GFX10_ENC_MUBUF && in->op >= 0x08u && in->op <= 0x0bu)
         {
             /* buffer_load_ubyte / sbyte / ushort / sshort */
             UINT32 dw = emit_buffer_read_u32(c, in->sbase, byte_off);
@@ -6429,13 +8034,13 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 r = emit_triop(c, SpvOpBitFieldUExtract, c->t_u32, dw, sh, wid);
             wr_v_u32(c, in->vdata, r);
         }
-        else if (in->enc == GFX10_ENC_MTBUF || in->op <= 0x0fu)
+        else if (in->enc == GFX10_ENC_MTBUF)
         {
-            UINT32 n = 1;
-            if (in->op == 0x01u || in->op == 0x0du) n = 2;
-            else if (in->op == 0x02u || in->op == 0x0fu) n = 3;
-            else if (in->op == 0x03u || in->op == 0x0eu) n = 4;
-            if (in->enc == GFX10_ENC_MTBUF && in->op >= 4 && in->op <= 7)
+            if (in->op <= 3u)
+                emit_typed_buffer_load(c, in->sbase, byte_off, in->tbuf_fmt, in->op + 1u, in->vdata, false);
+            else if (in->op >= 8u && in->op <= 11u)
+                emit_typed_buffer_load(c, in->sbase, byte_off, in->tbuf_fmt, (in->op - 8u) + 1u, in->vdata, true);
+            else if (in->op >= 4u && in->op <= 7u)
             {
                 UINT32 k, sw = (in->op - 4u) + 1u;
                 for (k = 0; k < sw; ++k)
@@ -6444,30 +8049,21 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                     emit_buffer_write_u32(c, in->sbase, bo, rd_v_u32(c, in->vdata + k));
                 }
             }
-            else if (in->op >= 0x04u && in->op <= 0x07u)
-            {
-                UINT32 k, sw = (in->op - 0x04u) + 1u;
-                for (k = 0; k < sw; ++k)
-                {
-                    UINT32 bo = k ? emit_binop(c, SpvOpIAdd, c->t_u32, byte_off, const_u32(c, k * 4u)) : byte_off;
-                    emit_buffer_write_u32(c, in->sbase, bo, rd_v_u32(c, in->vdata + k));
-                }
-            }
-            else if (in->enc == GFX10_ENC_MTBUF && in->op <= 3u)
-            {
-                /* tbuffer_load_format_{x,xy,xyz,xyzw}: format from the instruction */
-                emit_typed_buffer_load(c, in->sbase, byte_off, in->tbuf_fmt, n, in->vdata);
-            }
             else
             {
-                UINT32 k;
-                if (in->enc == GFX10_ENC_MTBUF && in->op >= 8u)
-                    note_gap(c, XS_GAP_APPROX, GFX10_ENC_MTBUF, in->op); /* d16 variants still raw */
-                for (k = 0; k < n; ++k)
-                {
-                    UINT32 bo = k ? emit_binop(c, SpvOpIAdd, c->t_u32, byte_off, const_u32(c, k * 4u)) : byte_off;
-                    wr_v_u32(c, in->vdata + k, emit_buffer_read_u32(c, in->sbase, bo));
-                }
+                note_gap(c, XS_GAP_APPROX, GFX10_ENC_MTBUF, in->op);
+            }
+        }
+        else if (in->op >= 0x0cu && in->op <= 0x0fu)
+        {
+            UINT32 k, n = 1;
+            if (in->op == 0x0du) n = 2;
+            else if (in->op == 0x0fu) n = 3;
+            else if (in->op == 0x0eu) n = 4;
+            for (k = 0; k < n; ++k)
+            {
+                UINT32 bo = k ? emit_binop(c, SpvOpIAdd, c->t_u32, byte_off, const_u32(c, k * 4u)) : byte_off;
+                wr_v_u32(c, in->vdata + k, emit_buffer_read_u32(c, in->sbase, bo));
             }
         }
         else if (in->op == 0x18u || in->op == 0x1au) /* buffer_store_byte / short */
@@ -6516,47 +8112,6 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
         else if (in->op == 0x71u || in->op == 0x72u) /* buffer_gl0_inv / buffer_gl1_inv (cache invalidate nop) */
         {
             break;
-        }
-        else if (in->enc == GFX10_ENC_MUBUF && in->op >= 0x80u && in->op <= 0x83u)
-        {
-            /* buffer_load_format_d16_{x,xy,xyz,xyzw}: load 1..4 16-bit components packed 2 per VGPR */
-            UINT32 n = (in->op - 0x80u) + 1u;
-            UINT32 regs = (n + 1u) / 2u;
-            UINT32 k;
-            for (k = 0; k < regs; ++k)
-            {
-                UINT32 bo = k ? emit_binop(c, SpvOpIAdd, c->t_u32, byte_off, const_u32(c, k * 4u)) : byte_off;
-                UINT32 dw = emit_buffer_read_u32(c, in->sbase, bo);
-                if (k * 2u + 1u >= n)
-                    dw = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, dw, const_u32(c, 0xffffu));
-                wr_v_u32(c, in->vdata + k, dw);
-            }
-        }
-        else if (in->enc == GFX10_ENC_MUBUF && in->op >= 0x84u && in->op <= 0x87u)
-        {
-            /* buffer_store_format_d16_{x,xy,xyz,xyzw}: store 1..4 packed 16-bit components */
-            UINT32 n = (in->op - 0x84u) + 1u;
-            UINT32 regs = (n + 1u) / 2u;
-            UINT32 k;
-            for (k = 0; k < regs; ++k)
-            {
-                UINT32 bo = k ? emit_binop(c, SpvOpIAdd, c->t_u32, byte_off, const_u32(c, k * 4u)) : byte_off;
-                if (k * 2u + 1u >= n)
-                {
-                    UINT32 sh = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32,
-                            emit_binop(c, SpvOpBitwiseAnd, c->t_u32, bo, const_u32(c, 2u)), const_u32(c, 3));
-                    UINT32 m0 = const_u32(c, 0xffffu);
-                    UINT32 clr = emit_unop(c, SpvOpNot, c->t_u32, emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, m0, sh));
-                    UINT32 ins = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32,
-                            emit_binop(c, SpvOpBitwiseAnd, c->t_u32, rd_v_u32(c, in->vdata + k), m0), sh);
-                    emit_buffer_atomic_u32(c, in->sbase, bo, SpvOpAtomicAnd, clr, false, 0, false, 0);
-                    emit_buffer_atomic_u32(c, in->sbase, bo, SpvOpAtomicOr,  ins, false, 0, false, 0);
-                }
-                else
-                {
-                    emit_buffer_write_u32(c, in->sbase, bo, rd_v_u32(c, in->vdata + k));
-                }
-            }
         }
         else
         {
@@ -7127,7 +8682,7 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
         else if (in->op <= 0x05u || in->op == 0x80u) /* image_load* / image_msaa_load */
         {
             UINT8 eff_dim = in->dim & 7u;
-            bool is_ms, has_mip;
+            bool is_ms, has_mip, is_uav = (ip && ip->kind == PROV_HEAP_UAV);
             UINT32 coord_cnt, coords[3] = {0}, sample_id = 0, lod = 0;
             UINT32 tarr, tptr, img, coord_vec, res_v4, k, vals[4], ncomp = 0;
 
@@ -7137,15 +8692,31 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             has_mip = !is_ms && (in->op == 0x01u || in->op == 0x04u || in->op == 0x05u);
             coord_cnt = (eff_dim == 0u) ? 1u : (eff_dim == 1u || eff_dim == 4u || eff_dim == 6u) ? 2u : 3u;
 
-            ensure_img_dim_srv(c, eff_dim);
-            tarr = ensure_heap_array(c, &c->var_heap_tex_dim_srv[eff_dim], c->t_img_dim_srv[eff_dim], c->mutable_heap_set);
-            tptr = alloc_id(c);
-            spv_op(&c->sec_body, SpvOpAccessChain, 5);
-            spv_put(&c->sec_body, c->t_ptr_uc_img_dim_srv[eff_dim]); spv_put(&c->sec_body, tptr);
-            spv_put(&c->sec_body, tarr); spv_put(&c->sec_body, heap_idx);
-            if (img_dyn) add_decor(c, tptr, SpvDecorationNonUniform);
-            img = emit_load(c, c->t_img_dim_srv[eff_dim], tptr);
-            if (img_dyn) add_decor(c, img, SpvDecorationNonUniform);
+            if (is_uav)
+            {
+                ensure_img_dim_uav(c, eff_dim);
+                c->used_storage_img_read_nofmt = true;
+                tarr = ensure_heap_array(c, &c->var_heap_tex_dim_uav[eff_dim], c->t_img_dim_uav[eff_dim], c->mutable_heap_set);
+                tptr = alloc_id(c);
+                spv_op(&c->sec_body, SpvOpAccessChain, 5);
+                spv_put(&c->sec_body, c->t_ptr_uc_img_dim_uav[eff_dim]); spv_put(&c->sec_body, tptr);
+                spv_put(&c->sec_body, tarr); spv_put(&c->sec_body, heap_idx);
+                if (img_dyn) add_decor(c, tptr, SpvDecorationNonUniform);
+                img = emit_load(c, c->t_img_dim_uav[eff_dim], tptr);
+                if (img_dyn) add_decor(c, img, SpvDecorationNonUniform);
+            }
+            else
+            {
+                ensure_img_dim_srv(c, eff_dim);
+                tarr = ensure_heap_array(c, &c->var_heap_tex_dim_srv[eff_dim], c->t_img_dim_srv[eff_dim], c->mutable_heap_set);
+                tptr = alloc_id(c);
+                spv_op(&c->sec_body, SpvOpAccessChain, 5);
+                spv_put(&c->sec_body, c->t_ptr_uc_img_dim_srv[eff_dim]); spv_put(&c->sec_body, tptr);
+                spv_put(&c->sec_body, tarr); spv_put(&c->sec_body, heap_idx);
+                if (img_dyn) add_decor(c, tptr, SpvDecorationNonUniform);
+                img = emit_load(c, c->t_img_dim_srv[eff_dim], tptr);
+                if (img_dyn) add_decor(c, img, SpvDecorationNonUniform);
+            }
 
             for (k = 0; k < coord_cnt; ++k)
                 coords[k] = in->a16 ? mimg_rd_u16(c, in, &slot, &half) : mimg_rd_u32(c, in, &slot);
@@ -7158,11 +8729,30 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
 
             coord_vec = mimg_pack_u32(c, coords, coord_cnt);
             res_v4 = alloc_id(c);
-            spv_op(&c->sec_body, SpvOpImageFetch, 7);
-            spv_put(&c->sec_body, c->t_v4f32); spv_put(&c->sec_body, res_v4);
-            spv_put(&c->sec_body, img); spv_put(&c->sec_body, coord_vec);
-            spv_put(&c->sec_body, is_ms ? SpvImageOperandsSampleMask : SpvImageOperandsLodMask);
-            spv_put(&c->sec_body, is_ms ? sample_id : lod);
+            if (is_uav)
+            {
+                if (is_ms)
+                {
+                    spv_op(&c->sec_body, SpvOpImageRead, 7);
+                    spv_put(&c->sec_body, c->t_v4f32); spv_put(&c->sec_body, res_v4);
+                    spv_put(&c->sec_body, img); spv_put(&c->sec_body, coord_vec);
+                    spv_put(&c->sec_body, SpvImageOperandsSampleMask); spv_put(&c->sec_body, sample_id);
+                }
+                else
+                {
+                    spv_op(&c->sec_body, SpvOpImageRead, 5);
+                    spv_put(&c->sec_body, c->t_v4f32); spv_put(&c->sec_body, res_v4);
+                    spv_put(&c->sec_body, img); spv_put(&c->sec_body, coord_vec);
+                }
+            }
+            else
+            {
+                spv_op(&c->sec_body, SpvOpImageFetch, 7);
+                spv_put(&c->sec_body, c->t_v4f32); spv_put(&c->sec_body, res_v4);
+                spv_put(&c->sec_body, img); spv_put(&c->sec_body, coord_vec);
+                spv_put(&c->sec_body, is_ms ? SpvImageOperandsSampleMask : SpvImageOperandsLodMask);
+                spv_put(&c->sec_body, is_ms ? sample_id : lod);
+            }
 
             for (k = 0; k < 4; ++k)
                 if (in->dmask & (1u << k))
@@ -7172,7 +8762,7 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
         else if (in->op >= 0x08u && in->op <= 0x0bu) /* image_store* */
         {
             UINT8 eff_dim = in->dim & 7u;
-            bool is_ms;
+            bool is_ms, is_int_store = false;
             UINT32 coord_cnt, coords[3] = {0}, sample_id = 0, ch[4], k, j = 0;
             UINT32 uarr, uptr, img, coord_vec, val;
             UINT32 ex = load_exec_bool(c);
@@ -7182,49 +8772,92 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             is_ms = (eff_dim == 6u || eff_dim == 7u);
             coord_cnt = (eff_dim == 0u) ? 1u : (eff_dim == 1u || eff_dim == 4u || eff_dim == 6u) ? 2u : 3u;
 
+            if (!in->d16)
+            {
+                if (in->dmask == 0xfu && (UINT32)in->vdata + 3u < MAX_VGPRS
+                        && v_code_pc_get(c->v_int_packed, in->vdata)
+                        && c->v_val_id[in->vdata] != 0u
+                        && c->v_val_id[in->vdata + 1u] == c->v_val_id[in->vdata]
+                        && c->v_val_id[in->vdata + 2u] == c->v_val_id[in->vdata]
+                        && c->v_val_id[in->vdata + 3u] == c->v_val_id[in->vdata])
+                    is_int_store = true;
+                else if (in->dmask == 0x1u && c->has_image_atomics)
+                    is_int_store = true;
+            }
+
             for (k = 0; k < coord_cnt; ++k)
                 coords[k] = in->a16 ? mimg_rd_u16(c, in, &slot, &half) : mimg_rd_u32(c, in, &slot);
             if (is_ms)
                 sample_id = in->a16 ? mimg_rd_u16(c, in, &slot, &half) : mimg_rd_u32(c, in, &slot);
             coord_vec = mimg_pack_u32(c, coords, coord_cnt);
 
-            for (k = 0; k < 4; ++k)
+            if (is_int_store)
             {
-                if (in->dmask & (1u << k))
+                for (k = 0; k < 4; ++k)
                 {
-                    if (in->d16)
+                    if (in->dmask & (1u << k))
+                        ch[k] = rd_v_u32(c, in->vdata + (j++));
+                    else
+                        ch[k] = const_u32(c, 0);
+                }
+                val = mimg_pack_u32(c, ch, 4);
+            }
+            else
+            {
+                for (k = 0; k < 4; ++k)
+                {
+                    if (in->dmask & (1u << k))
                     {
-                        UINT32 v2 = emit_glsl1(c, GLSLstd450UnpackHalf2x16, c->t_v2f32, rd_v_u32(c, in->vdata + (j / 2)));
-                        ch[k] = emit_extract(c, c->t_f32, v2, j & 1u);
+                        if (in->d16)
+                        {
+                            UINT32 v2 = emit_glsl1(c, GLSLstd450UnpackHalf2x16, c->t_v2f32, rd_v_u32(c, in->vdata + (j / 2)));
+                            ch[k] = emit_extract(c, c->t_f32, v2, j & 1u);
+                        }
+                        else
+                        {
+                            ch[k] = emit_bitcast(c, c->t_f32, rd_v_u32(c, in->vdata + j));
+                        }
+                        j++;
                     }
                     else
                     {
-                        ch[k] = emit_bitcast(c, c->t_f32, rd_v_u32(c, in->vdata + j));
+                        ch[k] = const_f32_bits(c, 0);
                     }
-                    j++;
                 }
-                else
-                {
-                    ch[k] = const_f32_bits(c, 0);
-                }
+                val = mimg_pack_f32(c, ch, 4);
             }
-            val = mimg_pack_f32(c, ch, 4);
 
+            c->used_storage_img_write_nofmt = true;
             spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
             spv_put(&c->sec_body, lbl_end); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
             spv_op(&c->sec_body, SpvOpBranchConditional, 4);
             spv_put(&c->sec_body, ex); spv_put(&c->sec_body, lbl_then); spv_put(&c->sec_body, lbl_end);
             spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_then);
 
-            ensure_img_dim_uav(c, eff_dim);
-            uarr = ensure_heap_array(c, &c->var_heap_tex_dim_uav[eff_dim], c->t_img_dim_uav[eff_dim], c->mutable_heap_set);
-            uptr = alloc_id(c);
-            spv_op(&c->sec_body, SpvOpAccessChain, 5);
-            spv_put(&c->sec_body, c->t_ptr_uc_img_dim_uav[eff_dim]); spv_put(&c->sec_body, uptr);
-            spv_put(&c->sec_body, uarr); spv_put(&c->sec_body, heap_idx);
-            if (img_dyn) add_decor(c, uptr, SpvDecorationNonUniform);
-            img = emit_load(c, c->t_img_dim_uav[eff_dim], uptr);
-            if (img_dyn) add_decor(c, img, SpvDecorationNonUniform);
+            if (is_int_store)
+            {
+                ensure_img_dim_uav_u32_unk(c, eff_dim);
+                uarr = ensure_heap_array(c, &c->var_heap_tex_dim_uav_u32_unk[eff_dim], c->t_img_dim_uav_u32_unk[eff_dim], c->mutable_heap_set);
+                uptr = alloc_id(c);
+                spv_op(&c->sec_body, SpvOpAccessChain, 5);
+                spv_put(&c->sec_body, c->t_ptr_uc_img_dim_uav_u32_unk[eff_dim]); spv_put(&c->sec_body, uptr);
+                spv_put(&c->sec_body, uarr); spv_put(&c->sec_body, heap_idx);
+                if (img_dyn) add_decor(c, uptr, SpvDecorationNonUniform);
+                img = emit_load(c, c->t_img_dim_uav_u32_unk[eff_dim], uptr);
+                if (img_dyn) add_decor(c, img, SpvDecorationNonUniform);
+            }
+            else
+            {
+                ensure_img_dim_uav(c, eff_dim);
+                uarr = ensure_heap_array(c, &c->var_heap_tex_dim_uav[eff_dim], c->t_img_dim_uav[eff_dim], c->mutable_heap_set);
+                uptr = alloc_id(c);
+                spv_op(&c->sec_body, SpvOpAccessChain, 5);
+                spv_put(&c->sec_body, c->t_ptr_uc_img_dim_uav[eff_dim]); spv_put(&c->sec_body, uptr);
+                spv_put(&c->sec_body, uarr); spv_put(&c->sec_body, heap_idx);
+                if (img_dyn) add_decor(c, uptr, SpvDecorationNonUniform);
+                img = emit_load(c, c->t_img_dim_uav[eff_dim], uptr);
+                if (img_dyn) add_decor(c, img, SpvDecorationNonUniform);
+            }
 
             if (is_ms)
             {
@@ -7244,25 +8877,44 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
         else if (in->op == 0x0eu) /* image_get_resinfo */
         {
             UINT8 eff_dim = in->dim & 7u;
+            bool is_uav = (ip && ip->kind == PROV_HEAP_UAV);
             bool is_ms = (eff_dim == 6u || eff_dim == 7u);
-            UINT32 qcnt = (eff_dim == 0u) ? 1u : (eff_dim == 2u || eff_dim == 5u || eff_dim == 7u) ? 3u : 2u;
-            UINT32 qtype = (qcnt == 1u) ? c->t_u32 : (qcnt == 2u) ? c->t_v2u32 : c->t_v3u32;
+            UINT32 qcnt, qtype;
             UINT32 mip = in->a16 ? mimg_rd_u16(c, in, &slot, &half) : mimg_rd_u32(c, in, &slot);
             UINT32 tarr, tptr, img, qsz, lvls, info[4], k, dst_v = in->vdata;
 
+            if (is_uav && eff_dim == 3u) eff_dim = 5u;
+            qcnt = (eff_dim == 0u) ? 1u : (eff_dim == 2u || eff_dim == 5u || eff_dim == 7u) ? 3u : 2u;
+            qtype = (qcnt == 1u) ? c->t_u32 : (qcnt == 2u) ? c->t_v2u32 : c->t_v3u32;
+
             c->used_image_query = true;
-            ensure_img_dim_srv(c, eff_dim);
-            tarr = ensure_heap_array(c, &c->var_heap_tex_dim_srv[eff_dim], c->t_img_dim_srv[eff_dim], c->mutable_heap_set);
-            tptr = alloc_id(c);
-            spv_op(&c->sec_body, SpvOpAccessChain, 5);
-            spv_put(&c->sec_body, c->t_ptr_uc_img_dim_srv[eff_dim]); spv_put(&c->sec_body, tptr);
-            spv_put(&c->sec_body, tarr); spv_put(&c->sec_body, heap_idx);
-            if (img_dyn) add_decor(c, tptr, SpvDecorationNonUniform);
-            img = emit_load(c, c->t_img_dim_srv[eff_dim], tptr);
-            if (img_dyn) add_decor(c, img, SpvDecorationNonUniform);
+            if (is_uav)
+            {
+                ensure_img_dim_uav(c, eff_dim);
+                tarr = ensure_heap_array(c, &c->var_heap_tex_dim_uav[eff_dim], c->t_img_dim_uav[eff_dim], c->mutable_heap_set);
+                tptr = alloc_id(c);
+                spv_op(&c->sec_body, SpvOpAccessChain, 5);
+                spv_put(&c->sec_body, c->t_ptr_uc_img_dim_uav[eff_dim]); spv_put(&c->sec_body, tptr);
+                spv_put(&c->sec_body, tarr); spv_put(&c->sec_body, heap_idx);
+                if (img_dyn) add_decor(c, tptr, SpvDecorationNonUniform);
+                img = emit_load(c, c->t_img_dim_uav[eff_dim], tptr);
+                if (img_dyn) add_decor(c, img, SpvDecorationNonUniform);
+            }
+            else
+            {
+                ensure_img_dim_srv(c, eff_dim);
+                tarr = ensure_heap_array(c, &c->var_heap_tex_dim_srv[eff_dim], c->t_img_dim_srv[eff_dim], c->mutable_heap_set);
+                tptr = alloc_id(c);
+                spv_op(&c->sec_body, SpvOpAccessChain, 5);
+                spv_put(&c->sec_body, c->t_ptr_uc_img_dim_srv[eff_dim]); spv_put(&c->sec_body, tptr);
+                spv_put(&c->sec_body, tarr); spv_put(&c->sec_body, heap_idx);
+                if (img_dyn) add_decor(c, tptr, SpvDecorationNonUniform);
+                img = emit_load(c, c->t_img_dim_srv[eff_dim], tptr);
+                if (img_dyn) add_decor(c, img, SpvDecorationNonUniform);
+            }
 
             qsz = alloc_id(c);
-            if (is_ms)
+            if (is_ms || is_uav)
             {
                 spv_op(&c->sec_body, SpvOpImageQuerySize, 4);
                 spv_put(&c->sec_body, qtype); spv_put(&c->sec_body, qsz); spv_put(&c->sec_body, img);
@@ -7587,7 +9239,7 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             {
                 if (ctype == XS_COMP_UINT32) fch[k] = ch[k];
                 else if (ctype == XS_COMP_SINT32) fch[k] = emit_bitcast(c, c->t_i32, ch[k]);
-                else fch[k] = emit_bitcast(c, c->t_f32, ch[k]);
+                else fch[k] = emit_f32_hdr_clamp(c, emit_bitcast(c, c->t_f32, ch[k]));
             }
             if (c->a8_rt_mask & (1u << m))
             {
@@ -7852,10 +9504,12 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
         }
         if (run_twice)
         {
-            UINT64 saved_vcode[4];
+            UINT64 saved_vcode[4], saved_vint[4];
             memcpy(saved_vcode, c->v_code_pc, sizeof(saved_vcode));
+            memcpy(saved_vint, c->v_int_packed, sizeof(saved_vint));
             c->w64_half = 0; emit_inst_one(c, in);
             memcpy(c->v_code_pc, saved_vcode, sizeof(saved_vcode));
+            memcpy(c->v_int_packed, saved_vint, sizeof(saved_vint));
             c->w64_half = 1; emit_inst_one(c, in);
             c->w64_half = 0;
             return;
@@ -9976,6 +11630,8 @@ bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_r
             UINT32 sz = xs_gfx10_decode(prog->code, prog->code_dwords, pc, in);
             rewrite_far_branch(insts, num_insts, prog->code_dwords);
             num_insts++;
+            if (in->enc == GFX10_ENC_MIMG && in->op >= 0x0fu && in->op <= 0x1au && in->op != 0x13u)
+                c->has_image_atomics = true;
             if (in->enc == GFX10_ENC_SOPP && (in->op == 0x02u || (in->op >= 0x04u && in->op <= 0x09u)))
             {
                 INT32 tgt = branch_target(in);
@@ -10217,8 +11873,13 @@ bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_r
         add_cap(c, SpvCapabilityImageQuery);
     if (c->used_storage_ms)
         add_cap(c, SpvCapabilityStorageImageMultisample);
+    if (c->used_storage_img_read_nofmt)
+        add_cap(c, SpvCapabilityStorageImageReadWithoutFormat);
+    if (c->used_storage_img_write_nofmt)
+        add_cap(c, SpvCapabilityStorageImageWriteWithoutFormat);
     if (c->used_float64)
         add_cap(c, SpvCapabilityFloat64);
+    add_cap(c, SpvCapabilitySignedZeroInfNanPreserve);
     if (c->used_subgroup_ops)
     {
         add_cap(c, SpvCapabilityGroupNonUniform);
@@ -10244,6 +11905,7 @@ bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_r
     if (prog->stage == XS_STAGE_MS)
         add_cap(c, SpvCapabilityMeshShadingEXT);
 
+    add_ext(c, "SPV_KHR_float_controls");
     if (c->used_descriptor_indexing)
         add_ext(c, "SPV_EXT_descriptor_indexing");
     if (prog->stage == XS_STAGE_MS)
@@ -10256,7 +11918,12 @@ bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_r
         add_iface(c, c->code_data_var);
         add_iface(c, c->var_heap_cbv);
         add_iface(c, c->var_heap_buf_srv);
+        add_iface(c, c->var_heap_buf_srv_f32);
+        add_iface(c, c->var_heap_buf_srv_i32);
         add_iface(c, c->var_heap_buf_uav);
+        add_iface(c, c->var_heap_buf_uav_f32);
+        add_iface(c, c->var_heap_buf_uav_u32);
+        add_iface(c, c->var_heap_buf_uav_i32);
         add_iface(c, c->var_heap_tex2d_srv);
         add_iface(c, c->var_heap_tex2d_uav);
         for (i = 0; i < 8; ++i)
@@ -10264,6 +11931,7 @@ bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_r
             if (c->var_heap_tex_dim_srv[i]) add_iface(c, c->var_heap_tex_dim_srv[i]);
             if (c->var_heap_tex_dim_uav[i]) add_iface(c, c->var_heap_tex_dim_uav[i]);
             if (c->var_heap_tex_dim_uav_u32[i]) add_iface(c, c->var_heap_tex_dim_uav_u32[i]);
+            if (c->var_heap_tex_dim_uav_u32_unk[i]) add_iface(c, c->var_heap_tex_dim_uav_u32_unk[i]);
         }
         add_iface(c, c->var_heap_sampler);
         for (i = 0; i < 16; ++i)
@@ -10295,6 +11963,18 @@ bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_r
         spv_put(&c->sec_entry, 0x00000000u); /* NUL */
         for (i = 0; i < c->iface_count; ++i)
             spv_put(&c->sec_entry, c->iface_vars[i]);
+
+        spv_op(&c->sec_entry, SpvOpExecutionMode, 4);
+        spv_put(&c->sec_entry, c->main_fn_id);
+        spv_put(&c->sec_entry, SpvExecutionModeSignedZeroInfNanPreserve);
+        spv_put(&c->sec_entry, 32u);
+        if (c->used_float64)
+        {
+            spv_op(&c->sec_entry, SpvOpExecutionMode, 4);
+            spv_put(&c->sec_entry, c->main_fn_id);
+            spv_put(&c->sec_entry, SpvExecutionModeSignedZeroInfNanPreserve);
+            spv_put(&c->sec_entry, 64u);
+        }
 
         if (prog->stage == XS_STAGE_PS)
         {
@@ -10368,7 +12048,7 @@ bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_r
     /* Final assembly */
     spv_ver = (prog->stage == XS_STAGE_MS) ? 0x00010400u : 0x00010300u;
     total_words = 5u + c->sec_caps.count + c->sec_entry.count + c->sec_decor.count
-            + c->sec_types.count + fn_hdr.count + c->sec_locals.count + c->sec_body.count + 1u;
+            + c->sec_types.count + c->sec_funcs.count + fn_hdr.count + c->sec_locals.count + c->sec_body.count + 1u;
 
     words = HeapAlloc(GetProcessHeap(), 0, total_words * sizeof(UINT32));
     if (words)
@@ -10383,6 +12063,7 @@ bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_r
         if (c->sec_entry.count)  { memcpy(words + pos, c->sec_entry.data,  c->sec_entry.count * 4);  pos += c->sec_entry.count; }
         if (c->sec_decor.count)  { memcpy(words + pos, c->sec_decor.data,  c->sec_decor.count * 4);  pos += c->sec_decor.count; }
         if (c->sec_types.count)  { memcpy(words + pos, c->sec_types.data,  c->sec_types.count * 4);  pos += c->sec_types.count; }
+        if (c->sec_funcs.count)  { memcpy(words + pos, c->sec_funcs.data,  c->sec_funcs.count * 4);  pos += c->sec_funcs.count; }
         if (fn_hdr.count)        { memcpy(words + pos, fn_hdr.data,        fn_hdr.count * 4);        pos += fn_hdr.count; }
         if (c->sec_locals.count) { memcpy(words + pos, c->sec_locals.data, c->sec_locals.count * 4); pos += c->sec_locals.count; }
         if (c->sec_body.count)   { memcpy(words + pos, c->sec_body.data,   c->sec_body.count * 4);   pos += c->sec_body.count; }
@@ -10414,6 +12095,7 @@ bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_r
     spv_buf_free(&c->sec_entry);
     spv_buf_free(&c->sec_decor);
     spv_buf_free(&c->sec_types);
+    spv_buf_free(&c->sec_funcs);
     spv_buf_free(&c->sec_locals);
     spv_buf_free(&c->sec_body);
     HeapFree(GetProcessHeap(), 0, bb_lbls);

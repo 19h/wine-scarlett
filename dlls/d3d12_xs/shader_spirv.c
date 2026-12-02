@@ -11274,6 +11274,13 @@ static void seed_stage_and_abi(struct spv_ctx *c)
     }
 }
 
+struct spv_cfg_acyclic_block
+{
+    UINT32 postdom;
+    UINT32 region_end;
+    UINT32 first_pred;
+};
+
 struct spv_cfg_ctx
 {
     const struct xs_gfx10_inst *insts;
@@ -11288,7 +11295,7 @@ struct spv_cfg_ctx
     struct sgpr_prov           *bb_in_prov;  /* [num_bbs * MAX_SGPRS] */
     UINT64                     *bb_in_vcode; /* [num_bbs * 4]: VGPR code-pool bitmask */
     bool                       *bb_reached;  /* [num_bbs] */
-    bool                       *bb_guaranteed; /* [num_bbs]: every path from entry visits the block */
+    struct spv_cfg_acyclic_block *acyclic;
 };
 
 struct spv_loop_span { UINT32 lo, hi; };
@@ -11894,6 +11901,26 @@ static bool cfg_span_has_wg_barrier(const struct spv_ctx *c, const struct spv_cf
     return false;
 }
 
+static UINT32 emit_cfg_pc_guard(struct spv_ctx *c, UINT32 b)
+{
+    UINT32 pc = emit_load(c, c->t_u32, c->pc_var);
+    UINT32 eq = emit_binop(c, SpvOpIEqual, c->t_bool, pc, const_u32(c, b));
+    UINT32 lbl_then = alloc_id(c), lbl_end = alloc_id(c);
+
+    spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
+    spv_put(&c->sec_body, lbl_end); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
+    spv_op(&c->sec_body, SpvOpBranchConditional, 4);
+    spv_put(&c->sec_body, eq); spv_put(&c->sec_body, lbl_then); spv_put(&c->sec_body, lbl_end);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_then);
+    return lbl_end;
+}
+
+static void emit_cfg_end_guard(struct spv_ctx *c, UINT32 lbl_end)
+{
+    spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_end);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_end);
+}
+
 static void emit_cfg_guarded_block(struct spv_ctx *c, const struct spv_cfg_ctx *cfg, UINT32 b, bool guaranteed)
 {
     c->cur_block_guaranteed = guaranteed;
@@ -11905,20 +11932,12 @@ static void emit_cfg_guarded_block(struct spv_ctx *c, const struct spv_cfg_ctx *
     else
     {
         bool pre_bar = cfg_block_has_wg_barrier(c, cfg, b);
-        UINT32 cur_pc, eq, lbl_then, lbl_end;
+        UINT32 lbl_end;
         if (pre_bar)
             emit_wg_control_barrier(c);
-        cur_pc = emit_load(c, c->t_u32, c->pc_var);
-        eq = emit_binop(c, SpvOpIEqual, c->t_bool, cur_pc, const_u32(c, b));
-        lbl_then = alloc_id(c); lbl_end = alloc_id(c);
-        spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
-        spv_put(&c->sec_body, lbl_end); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
-        spv_op(&c->sec_body, SpvOpBranchConditional, 4);
-        spv_put(&c->sec_body, eq); spv_put(&c->sec_body, lbl_then); spv_put(&c->sec_body, lbl_end);
-        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_then);
+        lbl_end = emit_cfg_pc_guard(c, b);
         emit_cfg_block(c, cfg, b);
-        spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_end);
-        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_end);
+        emit_cfg_end_guard(c, lbl_end);
         if (c->cur_block_deferred_barrier)
         {
             emit_wg_control_barrier(c);
@@ -11972,18 +11991,14 @@ static UINT32 cfg_block_succs(const struct spv_cfg_ctx *cfg, UINT32 b, UINT32 su
     return i1;
 }
 
-static bool *cfg_find_acyclic_joins(const struct spv_cfg_ctx *cfg)
+static struct spv_cfg_acyclic_block *cfg_find_acyclic_regions(const struct spv_cfg_ctx *cfg)
 {
     UINT32 b, exit = cfg->num_bbs;
-    UINT32 *postdom = HeapAlloc(GetProcessHeap(), 0, exit * sizeof(*postdom));
-    bool *guaranteed = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, exit * sizeof(*guaranteed));
+    struct spv_cfg_acyclic_block *blocks = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, exit * sizeof(*blocks));
 
-    if (!postdom || !guaranteed)
-    {
-        HeapFree(GetProcessHeap(), 0, postdom);
-        HeapFree(GetProcessHeap(), 0, guaranteed);
-        return NULL;
-    }
+    if (!blocks) return NULL;
+    for (b = 0; b < exit; ++b)
+        blocks[b].first_pred = exit;
 
     /* Each successor has a higher block index. Intersect their postdominator
      * chains, with a virtual exit for program ends and invalid targets. */
@@ -11992,7 +12007,10 @@ static bool *cfg_find_acyclic_joins(const struct spv_cfg_ctx *cfg)
         UINT32 successors[2], count, end = cfg_block_succs(cfg, b, successors, &count);
         UINT32 first = count ? successors[0] : exit;
         UINT32 second = count == 2 ? successors[1] : first;
+        UINT32 i;
 
+        for (i = 0; i < count; ++i)
+            blocks[successors[i]].first_pred = b;
         if (count == 1 && end < cfg->bb_end_inst[b])
         {
             const struct xs_gfx10_inst *in = &cfg->insts[end];
@@ -12002,17 +12020,58 @@ static bool *cfg_find_acyclic_joins(const struct spv_cfg_ctx *cfg)
         while (first != second)
         {
             if (first < second)
-                first = postdom[first];
+                first = blocks[first].postdom;
             else
-                second = postdom[second];
+                second = blocks[second].postdom;
         }
-        postdom[b] = first;
+        blocks[b].postdom = first;
+        if (count == 2 && successors[0] == first && successors[1] == b + 1 && first > b + 1)
+            blocks[b].region_end = first;
     }
 
-    for (b = postdom[0]; b != exit; b = postdom[b])
-        guaranteed[b] = true;
-    HeapFree(GetProcessHeap(), 0, postdom);
-    return guaranteed;
+    /* A forward branch over a region can guard the whole fallthrough path
+     * when no edge from outside reaches its interior. All paths within the
+     * region reach its end because that block postdominates the branch. */
+    for (b = 0; b < exit; ++b)
+    {
+        UINT32 i, end = blocks[b].region_end;
+        for (i = b + 1; i < end; ++i)
+        {
+            if (blocks[i].first_pred < b)
+            {
+                blocks[b].region_end = 0;
+                break;
+            }
+        }
+    }
+
+    return blocks;
+}
+
+static void emit_cfg_acyclic_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
+        UINT32 lo, UINT32 hi, UINT32 depth)
+{
+    UINT32 b = lo, next_join = lo;
+
+    while (b < hi)
+    {
+        const struct spv_cfg_acyclic_block *block = &cfg->acyclic[b];
+        bool guaranteed = b == next_join;
+        UINT32 end = block->region_end;
+
+        emit_cfg_guarded_block(c, cfg, b, guaranteed);
+        if (guaranteed)
+            next_join = block->postdom;
+
+        ++b;
+        if (end > b && end <= hi && depth < 16)
+        {
+            UINT32 guard_end = emit_cfg_pc_guard(c, b);
+            emit_cfg_acyclic_region(c, cfg, b, end, depth + 1);
+            emit_cfg_end_guard(c, guard_end);
+            b = end;
+        }
+    }
 }
 
 enum sgpr_wr_kind { SGPR_WR_NONE, SGPR_WR_SET, SGPR_WR_ADD, SGPR_WR_OTHER };
@@ -12680,8 +12739,7 @@ static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
 
     while (cur < hi)
     {
-        emit_cfg_guarded_block(c, cfg, cur,
-                (cur == 0 && !is_loop_body) || (cfg->bb_guaranteed && cfg->bb_guaranteed[cur]));
+        emit_cfg_guarded_block(c, cfg, cur, cur == 0 && !is_loop_body);
         cur++;
     }
     if (spans != stack_spans)
@@ -13057,13 +13115,14 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
         cfg.bb_in_prov = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)num_bbs * MAX_SGPRS * sizeof(struct sgpr_prov));
         cfg.bb_in_vcode = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)num_bbs * 4u * sizeof(UINT64));
         cfg.bb_reached = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)num_bbs * sizeof(bool));
-        /* Mesh export paths that every invocation reaches should remain at the
-         * top level instead of sitting inside redundant dynamic PC guards. */
-        cfg.bb_guaranteed = !num_bes && prog->stage == XS_STAGE_MS && !c->lds_var ? cfg_find_acyclic_joins(&cfg) : NULL;
+        cfg.acyclic = !num_bes && prog->stage == XS_STAGE_MS && !c->lds_var ? cfg_find_acyclic_regions(&cfg) : NULL;
         if (cfg.bb_in_prov && cfg.bb_reached)
             compute_cfg_provenance(c, &cfg);
 
-        emit_cfg_region(c, &cfg, 0, num_bbs, false, 0);
+        if (cfg.acyclic)
+            emit_cfg_acyclic_region(c, &cfg, 0, num_bbs, 0);
+        else
+            emit_cfg_region(c, &cfg, 0, num_bbs, false, 0);
         /* A pixel lane that reaches the end without having executed the 'done' export its program has produced no
          * pixel: discard it, instead of returning with colour outputs that were never written (and with depth).
          * On the console such a lane has EXEC clear by then; here it is one that left the pc machine early. Programs
@@ -13075,7 +13134,7 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
         HeapFree(GetProcessHeap(), 0, cfg.bb_in_prov);
         HeapFree(GetProcessHeap(), 0, cfg.bb_in_vcode);
         HeapFree(GetProcessHeap(), 0, cfg.bb_reached);
-        HeapFree(GetProcessHeap(), 0, cfg.bb_guaranteed);
+        HeapFree(GetProcessHeap(), 0, cfg.acyclic);
         HeapFree(GetProcessHeap(), 0, bb_first);
         HeapFree(GetProcessHeap(), 0, bb_end);
         HeapFree(GetProcessHeap(), 0, be_src);

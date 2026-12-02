@@ -7,6 +7,21 @@
 #define GAMEOS_QUERY_WATCH_ALLOCATIONS 0x001500c8u
 #define GAMEOS_NOTIFY_STORAGE_WRITE    0x001500ccu
 #define GAMEOS_COLLECT_WRITE_WATCH     0x58530002u
+#define GAMEOS_ACQUIRE_PHYSICAL_ALIAS  0x58530003u
+#define GAMEOS_RELEASE_PHYSICAL_ALIAS  0x58530004u
+#define GAMEOS_CHECK_PHYSICAL_ALIAS    0x58530005u
+
+/* The alias maps the original physical frames independently of subsequent VA changes.
+ * The host buffer must be destroyed before its owner releases the cookie. */
+struct gameos_physical_alias
+{
+    UINT64 address;
+    UINT64 size;
+    UINT64 base;
+    UINT64 mapped_size;
+    UINT64 offset;
+    UINT64 cookie;
+};
 
 struct gameos_watch_interval
 {

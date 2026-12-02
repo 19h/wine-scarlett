@@ -7417,6 +7417,16 @@ struct phys_va_entry
     UINT32 valid_pages; /* a 64 KiB frame may be partially decommitted */
 };
 
+struct phys_alias
+{
+    struct phys_alias *next;
+    UINT64 cookie;
+    UINT_PTR address;
+    SIZE_T size, count;
+    char *base;
+    UINT32 frames[];
+};
+
 static struct
 {
     int       fd;
@@ -7430,6 +7440,9 @@ static struct
     struct phys_va_entry *va_map;
     UINT64 alias_heads[GAMEOS_PHYS_MAX_PAGES];
     SIZE_T    va_map_count;
+    struct phys_alias *aliases;
+    UINT64 next_cookie;
+    UINT32 pins[GAMEOS_PHYS_MAX_PAGES];
 } phys_pool = { -1 };
 
 static inline SIZE_T phys_va_hash( UINT64 key )
@@ -7521,6 +7534,103 @@ static ULONG_PTR phys_va_map_get_locked( const void *va )
     entry = phys_va_slot_locked( key );
     return entry && entry->key && entry->valid_pages == (1u << (phys_pool.frame_size / page_size)) - 1
             ? entry->pfn : 0;
+}
+
+static BOOL phys_alias_frames_locked( struct phys_alias *alias, BOOL check )
+{
+    SIZE_T frame_size = phys_pool.frame_size, i;
+    UINT_PTR frame = alias->address & ~(frame_size - 1), end = alias->address + alias->size;
+    for (i = 0; i < alias->count; ++i, frame += frame_size)
+    {
+        struct phys_va_entry *entry = phys_va_slot_locked( frame >> page_shift );
+        unsigned int lo = (max( frame, alias->address ) - frame) >> page_shift;
+        unsigned int hi = (min( end - frame, frame_size ) + page_mask) >> page_shift;
+        unsigned int mask = (1u << hi) - (1u << lo);
+        ULONG_PTR idx;
+        if (!entry || !entry->key || (entry->valid_pages & mask) != mask) return FALSE;
+        idx = entry->pfn / (frame_size / page_size);
+        if (!idx || idx >= phys_pool.total_pages || !(phys_pool.bitmap[idx / 64] & (1ull << (idx % 64))))
+            return FALSE;
+        if (check && alias->frames[i] != idx) return FALSE;
+        alias->frames[i] = idx;
+    }
+    return TRUE;
+}
+
+NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args )
+{
+    struct phys_alias *alias, **p;
+    SIZE_T frame_size, count, size, i;
+    UINT_PTR address = args->address;
+    sigset_t sigset;
+    NTSTATUS status = STATUS_INVALID_PARAMETER;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if (!phys_pool.va_map) goto done;
+    frame_size = phys_pool.frame_size;
+    if (op != GAMEOS_ACQUIRE_PHYSICAL_ALIAS)
+    {
+        for (p = &phys_pool.aliases; *p && (*p)->cookie != args->cookie; p = &(*p)->next) ;
+        if (!(alias = *p)) goto done;
+        if (op == GAMEOS_CHECK_PHYSICAL_ALIAS)
+            status = phys_alias_frames_locked( alias, TRUE ) ? STATUS_SUCCESS : STATUS_NOT_MAPPED_VIEW;
+        else
+        {
+            *p = alias->next;
+            munmap( alias->base, alias->count * frame_size );
+            for (i = 0; i < alias->count; ++i) --phys_pool.pins[alias->frames[i]];
+            free( alias );
+            status = STATUS_SUCCESS;
+        }
+        goto done;
+    }
+    args->base = args->mapped_size = args->offset = args->cookie = 0;
+    if (!address || address != args->address || !args->size || args->size > ~(UINT_PTR)0 - address
+            || args->size > (UINT64)phys_pool.total_pages * frame_size) goto done;
+    count = 1 + (((address & (frame_size - 1)) + args->size - 1) / frame_size);
+    if (count > phys_pool.total_pages || count > ~(SIZE_T)0 / frame_size) goto done;
+    size = count * frame_size;
+    status = STATUS_NO_MEMORY;
+    if (!(alias = malloc( sizeof(*alias) + count * sizeof(*alias->frames) ))) goto done;
+    alias->address = address;
+    alias->size = args->size;
+    alias->count = count;
+    if (!phys_alias_frames_locked( alias, FALSE ))
+    {
+        free( alias );
+        status = STATUS_NOT_MAPPED_VIEW;
+        goto done;
+    }
+    if ((alias->base = mmap( NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0 )) == MAP_FAILED)
+    {
+        free( alias );
+        goto done;
+    }
+    for (i = 0; i < count; )
+    {
+        SIZE_T n = 1;
+        while (i + n < count && alias->frames[i + n] == alias->frames[i] + n) ++n;
+        if (mmap( alias->base + i * frame_size, n * frame_size, PROT_READ | PROT_WRITE,
+                MAP_SHARED | MAP_FIXED, phys_pool.fd, (off_t)alias->frames[i] * frame_size ) == MAP_FAILED)
+        {
+            munmap( alias->base, size );
+            free( alias );
+            goto done;
+        }
+        i += n;
+    }
+    for (i = 0; i < count; ++i) ++phys_pool.pins[alias->frames[i]];
+    if (!(alias->cookie = ++phys_pool.next_cookie)) alias->cookie = ++phys_pool.next_cookie;
+    alias->next = phys_pool.aliases;
+    phys_pool.aliases = alias;
+    args->base = (UINT_PTR)alias->base;
+    args->mapped_size = size;
+    args->offset = address & (frame_size - 1);
+    args->cookie = alias->cookie;
+    status = STATUS_SUCCESS;
+done:
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return status;
 }
 
 static void phys_va_forget_range_locked( const void *base, SIZE_T size )
@@ -7683,12 +7793,22 @@ NTSTATUS gameos_free_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PTR
                 UINT64 bit = 1ull << (idx & 63);
                 if (phys_pool.bitmap[word] & bit)
                 {
+                    if (phys_pool.pins[idx])
+                    {
+                        /* Punching a hole substitutes new pages underneath an imported GPU buffer. */
+                        void *base = mmap( NULL, phys_pool.frame_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                                phys_pool.fd, (off_t)idx * phys_pool.frame_size );
+                        if (base == MAP_FAILED) continue;
+                        memset( base, 0, phys_pool.frame_size );
+                        munmap( base, phys_pool.frame_size );
+                    }
+#if defined(__linux__) && defined(FALLOC_FL_PUNCH_HOLE) && defined(FALLOC_FL_KEEP_SIZE)
+                    else
+                        fallocate( phys_pool.fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                                (off_t)idx * phys_pool.frame_size, phys_pool.frame_size );
+#endif
                     phys_pool.bitmap[word] &= ~bit;
                     if (phys_pool.allocated_pages) phys_pool.allocated_pages--;
-#if defined(__linux__) && defined(FALLOC_FL_PUNCH_HOLE) && defined(FALLOC_FL_KEEP_SIZE)
-                    fallocate( phys_pool.fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-                               (off_t)idx * phys_pool.frame_size, phys_pool.frame_size );
-#endif
                     freed++;
                 }
             }

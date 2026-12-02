@@ -312,7 +312,7 @@ struct xs_desc_entry
  *   bits  0..13 : elem_stride (1..16383; 0 -> fallback 4)
  *   bits 14..15 : sub_off     (byte_off & 3 for unaligned raw/MTBUF FirstElement)
  *   bits 16..29 : twin_off    (when tclass != 0: 1..XS_DESC_TYPED_SLOTS -> host slot XS_DESC_TYPED_BASE + twin_off - 1;
- *                              when tclass == 0: bit 16 = is_cbv)
+ *                              zero uses the primary typed view; when tclass == 0: bit 16 = is_cbv)
  *   bits 30..31 : tclass      (0=raw/structured, 1=FLOAT/UNORM/SNORM/SRGB, 2=UINT, 3=SINT) */
 #define XS_TCLASS_RAW         0u
 #define XS_TCLASS_FLOAT       1u

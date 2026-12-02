@@ -302,6 +302,10 @@ struct xs_desc_entry
     UINT32              srv_buf_flags;
     UINT32              srv_comp_map;
     UINT8               uav_twin_kind; /* 0=none, 1=depth twin, 2=stencil twin */
+    UINT64              staged_host_va;  /* transient_buf VA currently installed in host descriptor */
+    UINT32              staged_host_sz;  /* byte size currently installed in host descriptor */
+    UINT32              staged_host_idx; /* host_idx where staged_host_va was written */
+    UINT32              staged_pool_gen; /* pool_gen (or 1 for static slots) when written */
 };
 
 /* Per-slot metadata word stored in XS_DESC_STRIDE_SLOT[host_idx]:
@@ -843,6 +847,7 @@ struct xs_desc_heap
     UINT16                     *pool_owner;       /* pool page -> xbox page + 1 (0 = free) */
     UINT32                     *pool_touch;       /* pool page -> last frame touched */
     UINT64                     *pool_touch_epoch; /* pool page -> device submit epoch when last touched */
+    UINT32                     *pool_gen;         /* pool page -> generation incremented on every (re)map */
     UINT32                      pool_cursor;
     SRWLOCK                     page_lock;        /* leaf lock: never take another lock while holding it */
     UINT16                     *pending_pages;    /* newly (re)mapped xbox pages awaiting population */

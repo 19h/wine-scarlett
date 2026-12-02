@@ -25,7 +25,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x5853433au /* Scalar condition codes, LDS shuffles, division fixups and HDR exports. */
+#define SHADER_CACHE_VERSION 0x5853433bu /* Scalar loads of buffer descriptor record counts. */
 #define MEM_CACHE_BUCKETS    1024u
 #define CACHE_DIR_CHARS (MAX_PATH - (ARRAY_SIZE(L"\\00000000000000000000000000000000.spv") - 1))
 

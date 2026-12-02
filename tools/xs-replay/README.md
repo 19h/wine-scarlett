@@ -69,6 +69,7 @@ python3 tools/xs-replay/snapshot-images.py "$trace" \
 
 Snapshot inspection uses NumPy, Pillow and the `zstd` CLI. Color and depth
 previews are for inspection. Use the raw attachments for numeric comparisons.
+For `VK_FORMAT_D32_SFLOAT_S8_UINT`, the raw output contains the depth aspect.
 
 ## Replay and substitute modules
 

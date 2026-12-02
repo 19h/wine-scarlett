@@ -48,6 +48,13 @@ def image_pixels(path, timeout):
     return subprocess.check_output(["magick", path, "-alpha", "off", "-depth", "8", "ppm:-"], timeout=timeout)
 
 
+def save_opaque_present(path, timeout):
+    opaque = path.with_suffix(".rgb.png")
+    subprocess.run(["magick", path, "-alpha", "off", "-define", "png:color-type=2", opaque],
+                   check=True, timeout=timeout)
+    opaque.replace(path)
+
+
 def compare_thumbnail(image, thumbnail, timeout):
     def dimensions(path):
         size = subprocess.check_output(["magick", "identify", "-ping", "-format", "%w %h", path],
@@ -168,6 +175,9 @@ def replay_renderdoc(scene, config, args):
         expected = 2 if changed else 1
         if len(frames) != expected or len(set(frames)) != 1 or int(frames[0]) in {0, 0xffffffff}:
             raise ValueError(f"Could not identify the original frame number in {log}")
+        save_opaque_present(image, args.timeout)
+        if changed:
+            save_opaque_present(changed, args.timeout)
         return int(frames[0]), image, changed
 
     results = []

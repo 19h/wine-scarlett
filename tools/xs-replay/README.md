@@ -204,7 +204,8 @@ python3 tools/xs-replay/xs-replay.py "$scene" --baseline wine \
 
 The report records original frame numbers, image checksums, and pixel
 comparisons. The runner requires consecutive frame numbers and matching pixels
-across replays. Use `--spirv-replacement original.spv replacement.spv` to
+across replays. It saves the presentation PNGs as opaque RGB, matching the
+display of the title swapchain. Use `--spirv-replacement original.spv replacement.spv` to
 validate and apply a Wine shader change to the same captures. The helper matches
 the recorded shader by its original bytes and saves both images from one open
 capture. Additional baseline runs still open the capture independently.

@@ -448,6 +448,8 @@ struct spv_ctx
         bool   is_uav;
     } t_synth[64];
     UINT32 t_synth_count;
+    UINT32 v_records[64];
+    UINT32 v_records_count;
     struct
     {
         UINT8            vgpr;
@@ -4643,16 +4645,29 @@ static UINT32 emit_heap_desc_idx(struct spv_ctx *c, UINT32 sbase, enum prov_kind
     return desc_idx;
 }
 
-/* Fetch the packed per-slot metadata word from XS_DESC_STRIDE_SLOT[host_idx] (BB-cached!):
- *   bits  0..13 : elem_stride (1..16383; 0 -> fallback 4)
- *   bits 14..15 : sub_off     (byte_off & 3 for unaligned raw/MTBUF FirstElement)
- *   bits 16..29 : twin_off    (when tclass != 0: 1..16383 -> host slot XS_DESC_TYPED_BASE + twin_off - 1)
- *   bits 30..31 : tclass      (0=raw/structured, 1=FLOAT/UNORM/SNORM/SRGB, 2=UINT, 3=SINT) */
+static UINT32 emit_heap_metadata(struct spv_ctx *c, UINT32 index)
+{
+    UINT32 arr, ptr, img, value, idx_i32 = emit_bitcast(c, c->t_i32, index);
+
+    ensure_img_buf_srv_type(c);
+    arr = ensure_heap_array(c, &c->var_heap_buf_srv, c->t_img_buf_srv, c->mutable_heap_set);
+    ptr = alloc_id(c);
+    spv_op(&c->sec_body, SpvOpAccessChain, 5);
+    spv_put(&c->sec_body, c->t_ptr_uc_img_buf_srv);
+    spv_put(&c->sec_body, ptr);
+    spv_put(&c->sec_body, arr);
+    spv_put(&c->sec_body, const_u32(c, XS_DESC_STRIDE_SLOT));
+    img = emit_load(c, c->t_img_buf_srv, ptr);
+    value = emit_binop(c, SpvOpImageFetch, c->t_v4u32, img, idx_i32);
+    return emit_extract(c, c->t_u32, value, 0);
+}
+
+/* Fetch the packed XS_SLOT_META_* word for the bound descriptor, cached within this block. */
 static UINT32 emit_heap_slot_meta(struct spv_ctx *c, UINT32 sbase)
 {
     const struct sgpr_prov *p = (sbase < MAX_SGPRS) ? &c->prov[sbase] : NULL;
     bool is_dyn, can_cache;
-    UINT32 cache_off, ci, desc_idx, idx_i32, arr, ptr, img, v4, meta;
+    UINT32 cache_off, ci, desc_idx, meta;
 
     if (!p || (p->kind != PROV_HEAP_SRV && p->kind != PROV_HEAP_UAV && p->kind != PROV_DESC_TABLE))
         return 0;
@@ -4675,18 +4690,7 @@ static UINT32 emit_heap_slot_meta(struct spv_ctx *c, UINT32 sbase)
     desc_idx = emit_heap_desc_idx(c, sbase, NULL);
     if (!desc_idx) return 0;
 
-    idx_i32 = emit_bitcast(c, c->t_i32, desc_idx);
-    ensure_img_buf_srv_type(c);
-    arr = ensure_heap_array(c, &c->var_heap_buf_srv, c->t_img_buf_srv, c->mutable_heap_set);
-    ptr = alloc_id(c);
-    spv_op(&c->sec_body, SpvOpAccessChain, 5);
-    spv_put(&c->sec_body, c->t_ptr_uc_img_buf_srv);
-    spv_put(&c->sec_body, ptr);
-    spv_put(&c->sec_body, arr);
-    spv_put(&c->sec_body, const_u32(c, XS_DESC_STRIDE_SLOT));
-    img = emit_load(c, c->t_img_buf_srv, ptr);
-    v4  = emit_binop(c, SpvOpImageFetch, c->t_v4u32, img, idx_i32);
-    meta = emit_extract(c, c->t_u32, v4, 0);
+    meta = emit_heap_metadata(c, desc_idx);
 
     if (can_cache && c->bb_buf_cache_cnt < ARRAY_SIZE(c->bb_buf_cache))
     {
@@ -8614,6 +8618,18 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                     c->prov[dst_s].root_slot = base.root_slot;
                     c->prov[dst_s].dyn_idx_var = idx_var;
                     c->prov[dst_s].stride_bytes = (dst_kind == PROV_HEAP_CBV || dst_kind == PROV_ROOT_CBV) ? 16u : 0u;
+                    if (!is_smp && nwords == 4 && dst_s + 2u < MAX_SGPRS)
+                    {
+                        for (k = 0; k < c->v_records_count; ++k)
+                        {
+                            UINT32 index;
+                            if (c->v_records[k] != in->pc_dword) continue;
+                            index = emit_glsl2(c, GLSLstd450UMin, c->t_u32, hidx, const_u32(c, XS_DESC_TYPED_BASE - 1u));
+                            index = emit_binop(c, SpvOpIAdd, c->t_u32, index, const_u32(c, XS_DESC_RECORDS_BASE));
+                            wr_s_u32(c, dst_s + 2u, emit_heap_metadata(c, index));
+                            break;
+                        }
+                    }
                     if (!is_smp && dst_kind != PROV_HEAP_CBV && dst_kind != PROV_ROOT_CBV && c->t_synth_count > 0)
                     {
                         UINT32 ti;
@@ -12777,22 +12793,27 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
         }
     }
 
-    /* Pre-scan SMEM s_load_dwordx8/x16 loads whose T# words (dst+1..dst+4) are read as scalars (GetDimensions). */
-    for (i = 0; i < num_insts && c->t_synth_count < ARRAY_SIZE(c->t_synth); ++i)
+    /* Find descriptor fields read as scalar values, such as V# NUM_RECORDS and T# dimensions. */
+    for (i = 0; i < num_insts; ++i)
     {
         const struct xs_gfx10_inst *in = &insts[i];
-        UINT32 nd, dk;
-        if (in->enc != GFX10_ENC_SMEM || (in->op != 0x03u && in->op != 0x04u))
+        UINT32 nd, dk, last_word;
+        bool is_buffer = in->op == 0x02u;
+
+        if (in->enc != GFX10_ENC_SMEM || in->op < 0x02u || in->op > 0x04u)
             continue;
+        if (is_buffer ? c->v_records_count == ARRAY_SIZE(c->v_records) : c->t_synth_count == ARRAY_SIZE(c->t_synth))
+            continue;
+        last_word = is_buffer ? 3u : 7u;
         nd = (in->op == 0x04u) ? 2u : 1u;
-        for (dk = 0; dk < nd && c->t_synth_count < ARRAY_SIZE(c->t_synth); ++dk)
+        for (dk = 0; dk < nd; ++dk)
         {
             UINT32 dst = in->dst + dk * 8u;
-            UINT8 alive_mask = 0xfeu, read_mask = 0u;
+            UINT8 alive_mask = is_buffer ? 0x04u : 0xfeu, read_mask = 0u;
             int mimg_dim = -1;
             bool mimg_uav = false;
             UINT32 j;
-            if (dst + 7u >= MAX_SGPRS) continue;
+            if (dst + last_word >= MAX_SGPRS) continue;
             for (j = i + 1u; j < num_insts; ++j)
             {
                 const struct xs_gfx10_inst *inj = &insts[j];
@@ -12823,7 +12844,7 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
                     }
                     for (rk = 0; rk < nr; ++rk)
                     {
-                        if (rops[rk] > dst && rops[rk] <= dst + 7u)
+                        if (rops[rk] > dst && rops[rk] <= dst + last_word)
                         {
                             UINT8 bit = (UINT8)(1u << (rops[rk] - dst));
                             if (alive_mask & bit) read_mask |= bit;
@@ -12872,8 +12893,14 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
                     if (rd > dst && rd <= dst + 7u)
                         alive_mask &= (UINT8)~(1u << (rd - dst));
                 }
+                if (is_buffer && !alive_mask) break;
             }
-            if (read_mask & 0x1eu)
+            if (is_buffer)
+            {
+                if ((read_mask & 0x04u) && mimg_dim < 0)
+                    c->v_records[c->v_records_count++] = in->pc_dword;
+            }
+            else if ((read_mask & 0x1eu) && c->t_synth_count < ARRAY_SIZE(c->t_synth))
             {
                 UINT32 ti = c->t_synth_count++;
                 c->t_synth[ti].pc_dword = in->pc_dword;

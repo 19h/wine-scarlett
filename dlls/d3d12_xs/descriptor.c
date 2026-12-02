@@ -760,6 +760,16 @@ static UINT32 xs_cbv_host_size(struct xs_device *dev, UINT64 xbox_va, UINT32 siz
     return sz;
 }
 
+static struct xs_resource *xs_persistent_buffer_view(struct xs_device *dev, UINT64 va, UINT32 size)
+{
+    D3D12_RESOURCE_DESC rd = {0};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = size;
+    rd.Height = rd.DepthOrArraySize = rd.MipLevels = rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    return xs_resource_get_or_create_raw(dev, va, &rd, DXGI_FORMAT_UNKNOWN, 0);
+}
+
 static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap *dst_heap, UINT32 idx, bool restage_live)
 {
     static int stable_raw = -1;
@@ -791,15 +801,10 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
         if (same && !restage_live && !persistent) return;
         if (persistent && !xs_va_lookup(dev, va, NULL))
         {
-            D3D12_RESOURCE_DESC rd = {0};
             /* A cached copy named by a static slot survives the raw-view sweep. */
             if (same && de->res && de->persistent_raw_srv)
                 return;
-            rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-            rd.Width = size;
-            rd.Height = rd.DepthOrArraySize = rd.MipLevels = rd.SampleDesc.Count = 1;
-            rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-            stable = xs_resource_get_or_create_raw(dev, va, &rd, DXGI_FORMAT_UNKNOWN, 0);
+            stable = xs_persistent_buffer_view(dev, va, size);
         }
         if (stable)
         {
@@ -1602,6 +1607,14 @@ static void xs_diag_view(struct xs_desc_heap *h, UINT32 index, UINT32 offset)
     EnterCriticalSection(&h->dev->desc_lock);
     entry = h->entries[index];
     memcpy(descriptor, h->shadow_cpu + (SIZE_T)index * h->xbox_inc, sizeof(descriptor));
+    if (!offset && entry.persistent_raw_srv && entry.res)
+        xs_diag_typed_upload(entry.res, index);
+    if (entry.persistent_raw_srv && entry.res && entry.res->mapped_upload_ptr
+            && entry.gpu_va >= entry.res->xbox_va && entry.gpu_va - entry.res->xbox_va <= entry.res->desc.Width
+            && offset <= entry.res->desc.Width - (entry.gpu_va - entry.res->xbox_va)
+            && sizeof(mirror) <= entry.res->desc.Width - (entry.gpu_va - entry.res->xbox_va) - offset)
+        memcpy(mirror, (BYTE *)entry.res->mapped_upload_ptr + (entry.gpu_va - entry.res->xbox_va) + offset,
+                sizeof(mirror));
     LeaveCriticalSection(&h->dev->desc_lock);
     if (entry.gpu_va && offset <= entry.size_bytes && sizeof(data) <= entry.size_bytes - offset)
         ReadProcessMemory(GetCurrentProcess(), (void *)(UINT_PTR)(entry.gpu_va + offset), data, sizeof(data), &length);
@@ -2273,6 +2286,7 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
     DXGI_FORMAT orig_srv_fmt = DXGI_FORMAT_UNKNOWN;
     BYTE *detached_ptr = NULL;
     const struct xs_desc_token *immutable = NULL;
+    struct xs_resource *stable = NULL;
 
     if (!res && placed_va && desc && desc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER
             && desc->Buffer.NumElements != UINT_MAX
@@ -2326,6 +2340,37 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
         if (!pdesc->Buffer.StructureByteStride && !(pdesc->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW))
             req_tclass = xs_dxgi_to_tclass(pdesc->Format, false);
 
+        if (!res && placed_va && h->ring_pt && idx < XS_DESC_RING_BASE && orig_srv_fmt == DXGI_FORMAT_R16_UINT
+                && !pdesc->Buffer.Flags && !pdesc->Buffer.StructureByteStride && pdesc->Buffer.NumElements
+                && pdesc->Buffer.NumElements <= (4u << 20) / elem_bytes)
+        {
+            static int enabled = -1;
+            if (enabled < 0) enabled = !!getenv("XS_STABLE_TYPED_SRV");
+            if (enabled)
+            {
+                UINT64 va = placed_va + pdesc->Buffer.FirstElement * (UINT64)elem_bytes;
+                stable = xs_persistent_buffer_view(dev, va, pdesc->Buffer.NumElements * elem_bytes);
+                if (stable)
+                {
+                    if (stable->is_raw_placed)
+                    {
+                        xs_dev_lock_enter(&dev->lock);
+                        if (!stable->typed_upload_prev)
+                        {
+                            stable->typed_upload_next = dev->typed_upload_views;
+                            if (stable->typed_upload_next) stable->typed_upload_next->typed_upload_prev = &stable->typed_upload_next;
+                            dev->typed_upload_views = stable;
+                            stable->typed_upload_prev = &dev->typed_upload_views;
+                        }
+                        LeaveCriticalSection(&dev->lock);
+                    }
+                    res = stable;
+                    placed_va = va;
+                    clean.Buffer.FirstElement = 0;
+                }
+            }
+        }
+
         if (pdesc->Buffer.NumElements && res && res->host_res && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
                 && (!placed_va || (res->xbox_va && placed_va >= res->xbox_va && placed_va < res->xbox_va + res->desc.Width)))
         {
@@ -2345,6 +2390,8 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
             {
                 byte_len = res->desc.Width - byte_off;
             }
+            if (res->host_pool_idx == XS_MEM_POOL_RAW_SRV)
+                byte_off += res->host_pool_off;
             srv_sub_off = (UINT32)(byte_off & 3ull);
             host_sdesc.Format = DXGI_FORMAT_R32_TYPELESS;
             host_sdesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
@@ -2379,11 +2426,19 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
 
             h->entries[idx].gpu_va = (placed_va ? placed_va : res->xbox_va) + pdesc->Buffer.FirstElement * (UINT64)elem_bytes;
             h->entries[idx].size_bytes = (byte_len > 0xffffffffull) ? 0xffffffffu : (UINT32)byte_len;
-            h->entries[idx].srv_first_elem = pdesc->Buffer.FirstElement;
+            h->entries[idx].srv_first_elem = desc->Buffer.FirstElement;
             h->entries[idx].srv_num_elems = pdesc->Buffer.NumElements;
             h->entries[idx].srv_stride = pdesc->Buffer.StructureByteStride;
             h->entries[idx].srv_buf_flags = pdesc->Buffer.Flags;
             h->entries[idx].srv_comp_map = pdesc->Shader4ComponentMapping;
+            if (stable)
+            {
+                h->entries[idx].persistent_raw_srv = stable->is_raw_placed;
+                h->entries[idx].staged_host_va = stable->host_va;
+                h->entries[idx].staged_host_sz = byte_len;
+                h->entries[idx].staged_host_idx = xs_desc_host_index(h, idx);
+                h->entries[idx].staged_pool_gen = xs_desc_host_pool_gen(h, h->entries[idx].staged_host_idx);
+            }
             staged = true;
         }
         else if (pdesc->Buffer.NumElements && placed_va)
@@ -2482,6 +2537,7 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
             immutable = (const struct xs_desc_token *)(v->heap->shadow_cpu + (SIZE_T)v->index * v->heap->xbox_inc);
     }
     stamp_shadow_token_at(h, idx, detached_ptr, snap_h, immutable);
+    if (stable) IUnknown_Release((IUnknown *)stable);
     LeaveCriticalSection(&dev->desc_lock);
 }
 

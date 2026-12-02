@@ -1,0 +1,123 @@
+--- a/renderdoc/core/resource_manager.h
++++ b/renderdoc/core/resource_manager.h
+@@ -35,6 +35,7 @@
+ #include "common/threading.h"
+ #include "core/core.h"
+ #include "os/os_specific.h"
++#include "serialise/lz4io.h"
+ #include "serialise/serialiser.h"
+
+ // In what way (read, write, etc) was a resource referenced in a frame -
+@@ -606,7 +607,8 @@
+   InitialContentData GetInitialContents(ResourceId id);
+   void SetInitialContents(ResourceId id, InitialContentData contents);
+   void SetInitialChunk(ResourceId id, Chunk *chunk);
+-  void SetInitialFileStore(ResourceId id, const rdcstr &filename, uint64_t start, uint64_t end);
++  void SetInitialFileStore(ResourceId id, const rdcstr &filename, uint64_t start, uint64_t end,
++                           uint64_t uncompressedSize);
+
+   // generate chunks for initial contents and insert.
+   void InsertInitialContentsChunks(WriteSerialiser &ser);
+@@ -721,7 +723,7 @@
+     Chunk *chunk = NULL;
+     InitialContentData data;
+     rdcstr filename;
+-    uint64_t fileStart = 0, fileEnd = 0;
++    uint64_t fileStart = 0, fileEnd = 0, fileUncompressedSize = 0;
+
+     void Free(ResourceManager *mgr)
+     {
+@@ -998,7 +1000,8 @@
+
+ template <typename Configuration>
+ void ResourceManager<Configuration>::SetInitialFileStore(ResourceId id, const rdcstr &filename,
+-                                                         uint64_t start, uint64_t end)
++                                                         uint64_t start, uint64_t end,
++                                                         uint64_t uncompressedSize)
+ {
+   SCOPED_LOCK_OPTIONAL(m_Lock, m_Capturing);
+
+@@ -1011,6 +1014,7 @@
+   data.filename = filename;
+   data.fileStart = start;
+   data.fileEnd = end;
++  data.fileUncompressedSize = uncompressedSize;
+ }
+
+ template <typename Configuration>
+@@ -1608,9 +1612,13 @@
+     {
+       FILE *f = FileIO::fopen(data.filename, FileIO::ReadBinary);
+       FileIO::fseek64(f, data.fileStart, SEEK_SET);
+-      StreamReader reader(f, data.fileEnd - data.fileStart, Ownership::Stream);
++      auto *compressed = new StreamReader(f, data.fileEnd - data.fileStart, Ownership::Stream);
++      StreamReader reader(new LZ4Decompressor(compressed, Ownership::Stream),
++                          data.fileUncompressedSize, Ownership::Stream);
+
+       StreamTransfer(ser.GetWriter(), &reader, NULL);
++      if(reader.IsErrored())
++        ser.GetWriter()->SetError(reader.GetError());
+     }
+     else
+     {
+--- a/renderdoc/driver/vulkan/vk_initstate.cpp
++++ b/renderdoc/driver/vulkan/vk_initstate.cpp
+@@ -116,15 +116,18 @@
+         Timing::GetTick(), Threading::GetCurrentID());
+     FileIO::CreateParentDirectory(tempFile);
+     m_InitTempFiles.push_back(tempFile);
+-    WriteSerialiser ser(
+-        new StreamWriter(FileIO::fopen(tempFile, FileIO::WriteBinary), Ownership::Stream),
+-        Ownership::Stream);
++    StreamWriter fileWriter(FileIO::fopen(tempFile, FileIO::WriteBinary), Ownership::Stream);
++    RDResult spillError;
++    uint64_t uncompressedBytes = 0;
+
+     for(ResourceId flushId : m_PreparedNotSerialisedInitStates)
+     {
+       VkInitialContents initData = GetResourceManager()->GetInitialContents(flushId);
+
+-      uint64_t start = ser.GetWriter()->GetOffset();
++      uint64_t start = fileWriter.GetOffset();
++      WriteSerialiser ser(new StreamWriter(new LZ4Compressor(&fileWriter, Ownership::Nothing),
++                                          Ownership::Stream),
++                          Ownership::Stream);
+       {
+         uint64_t size = GetSize_InitialState(flushId, initData);
+
+@@ -138,22 +141,29 @@
+         clearedContents.type = initData.type;
+         GetResourceManager()->SetInitialContents(flushId, clearedContents);
+       }
+-      uint64_t end = ser.GetWriter()->GetOffset();
+-
+-      if(ser.IsErrored())
++      if(ser.IsErrored() || !ser.GetWriter()->Finish())
++      {
++        spillError = ser.GetError();
++        if(spillError == ResultCode::Succeeded)
++          SET_ERROR_RESULT(spillError, ResultCode::FileIOFailed, "Failed to store initial contents");
+         break;
++      }
+
+-      GetResourceManager()->SetInitialFileStore(flushId, tempFile, start, end);
++      GetResourceManager()->SetInitialFileStore(flushId, tempFile, start, fileWriter.GetOffset(),
++                                               ser.GetWriter()->GetOffset());
++      uncompressedBytes += ser.GetWriter()->GetOffset();
+     }
+
+     m_PreparedNotSerialisedInitStates.clear();
+
+-    if(ser.IsErrored())
++    if(spillError != ResultCode::Succeeded || !fileWriter.Finish())
+     {
+       m_CaptureFailure = true;
+-      m_LastCaptureError = ser.GetError();
++      m_LastCaptureError = spillError != ResultCode::Succeeded ? spillError : fileWriter.GetError();
+       return false;
+     }
++    RDCLOG("Stored %llu bytes of initial contents in %llu bytes on disk", uncompressedBytes,
++           fileWriter.GetOffset());
+   }
+
+   if(type == eResDescriptorSet)

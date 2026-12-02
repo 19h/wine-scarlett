@@ -98,7 +98,7 @@ static D3D12_CONSTANT_BUFFER_VIEW_DESC xs_decode_cbv(const UINT32 *dw)
 }
 
 static void stamp_shadow_token_at(struct xs_desc_heap *h, UINT32 idx, BYTE *detached_cpu_ptr,
-        struct xs_desc_heap *snapshot_heap)
+        struct xs_desc_heap *snapshot_heap, const struct xs_desc_token *immutable)
 {
     struct xs_desc_token tok;
     UINT32 zeros[4] = {0, 0, 0, 0};
@@ -108,11 +108,30 @@ static void stamp_shadow_token_at(struct xs_desc_heap *h, UINT32 idx, BYTE *deta
     gen = ++h->entries[idx].gen;
     if (!gen) gen = ++h->entries[idx].gen;
     slot_ptr = h->shadow_cpu + (SIZE_T)idx * h->xbox_inc;
+    {
+        static UINT32 watched = ~0u;
+        if (watched == ~0u)
+        {
+            const char *e = getenv("XS_TRACE_VIEW");
+            watched = e ? (UINT32)strtoul(e, NULL, 0) : ~1u;
+        }
+        if (idx == watched && !h->is_detached)
+        {
+            const struct xs_desc_entry *v = &h->entries[idx];
+            const struct xs_resource *r = v->res;
+            WARN("VIEW_VERSION f=%I64u heap=%u idx=%u gen=%u kind=%u format=%u va=%#I64x size=%u resource=%p base=%#I64x dim=%u width=%I64u height=%u\n",
+                    h->dev->dbg_present_count, h->heap_id, idx, gen, (UINT)v->kind, (UINT)v->format,
+                    v->gpu_va, v->size_bytes, r, r ? r->xbox_va : 0, r ? (UINT)r->desc.Dimension : 0,
+                    r ? r->desc.Width : 0, r ? r->desc.Height : 0);
+        }
+    }
 
     /* For non-shader-visible CPU scratch heaps (SRV/UAV/Sampler), snapshot the host descriptor
      * into an immutable detached ring slot so memcpy'd tokens stay valid even if the title reuses
      * the same CPU heap slot before SetGraphicsRootDescriptorTable syncs it. */
-    if (snapshot_heap && snapshot_heap->host_heap && !h->is_detached
+    if (immutable)
+        tok = *immutable;
+    else if (snapshot_heap && snapshot_heap->host_heap && !h->is_detached
             && !(h->desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
             && h->desc.Type == snapshot_heap->desc.Type)
     {
@@ -862,6 +881,19 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
                 if (se->gen != src_gen)
                 {
                     static LONG s_stale_gen = 0;
+                    if (sh->immutable_views)
+                    {
+                        UINT32 gen = de->gen;
+                        hdst.ptr = dst_heap->host_cpu_start.ptr + (SIZE_T)host_idx * dst_heap->host_inc;
+                        ID3D12Device2_CreateConstantBufferView(dev->host_dev, NULL, hdst);
+                        memset(de, 0, sizeof(*de));
+                        de->gen = gen;
+                        de->mirrored_src_heap_id = src_hid;
+                        de->mirrored_src_idx = src_idx;
+                        de->mirrored_src_gen = src_gen;
+                        xs_desc_set_stride(dst_heap, host_idx, 0);
+                        return;
+                    }
                     if (InterlockedIncrement(&s_stale_gen) <= 20)
                         WARN("STALE_SRC_GEN #%ld dst=%u[%u] src=%u[%u] tok_gen=%u cur_gen=%u kind=%u\n",
                                 (long)s_stale_gen, dst_heap->heap_id, idx, src_hid, src_idx,
@@ -1779,35 +1811,19 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
  * Internal Detached CPU Descriptor Heaps (for off-heap Scarlett descriptors)
  * ============================================================================ */
 
-static struct xs_desc_heap *xs_desc_get_detached_heap(struct xs_device *dev, D3D12_DESCRIPTOR_HEAP_TYPE type)
+static struct xs_desc_heap *xs_alloc_detached_heap(struct xs_device *dev, D3D12_DESCRIPTOR_HEAP_TYPE type, UINT capacity)
 {
-    static const UINT32 capacities[4] = { 131072u, 2048u, 4096u, 1024u };
     struct xs_desc_heap *h;
     D3D12_DESCRIPTOR_HEAP_DESC hd;
     SIZE_T shadow_bytes;
     HRESULT hr;
 
-    if (!dev || (UINT)type >= 4u) return NULL;
-    if (dev->detached_heaps[type]) return dev->detached_heaps[type];
-
-    xs_dev_lock_enter(&dev->lock);
-    if (dev->detached_heaps[type])
-    {
-        h = dev->detached_heaps[type];
-        LeaveCriticalSection(&dev->lock);
-        return h;
-    }
-
     h = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*h));
-    if (!h)
-    {
-        LeaveCriticalSection(&dev->lock);
-        return NULL;
-    }
+    if (!h) return NULL;
 
     memset(&hd, 0, sizeof(hd));
     hd.Type = type;
-    hd.NumDescriptors = capacities[type];
+    hd.NumDescriptors = capacity;
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
 
     h->hdr.m_pFunction = g_xs_desc_heap_vtbl;
@@ -1827,7 +1843,6 @@ static struct xs_desc_heap *xs_desc_get_detached_heap(struct xs_device *dev, D3D
         WARN("Failed to create detached host heap type=%u count=%u hr=%#x\n", type, hd.NumDescriptors, (unsigned)hr);
         xs_priv_destroy(&h->priv);
         HeapFree(GetProcessHeap(), 0, h);
-        LeaveCriticalSection(&dev->lock);
         return NULL;
     }
 
@@ -1842,27 +1857,140 @@ static struct xs_desc_heap *xs_desc_get_detached_heap(struct xs_device *dev, D3D
         ID3D12DescriptorHeap_Release(h->host_heap);
         xs_priv_destroy(&h->priv);
         HeapFree(GetProcessHeap(), 0, h);
-        LeaveCriticalSection(&dev->lock);
         return NULL;
     }
-
-    dev->detached_heaps[type] = h;
-    LeaveCriticalSection(&dev->lock);
 
     desc_heap_register(dev, h);
     TRACE("Created detached CPU descriptor heap type=%u id=%u count=%u\n", type, h->heap_id, hd.NumDescriptors);
     return h;
 }
 
+static struct xs_desc_heap *xs_desc_get_detached_heap(struct xs_device *dev, D3D12_DESCRIPTOR_HEAP_TYPE type)
+{
+    static const UINT32 capacities[] = {131072, 2048, 4096, 1024};
+    struct xs_desc_heap *h;
+    if (!dev || (UINT)type >= ARRAY_SIZE(capacities)) return NULL;
+    if ((h = dev->detached_heaps[type])) return h;
+    xs_dev_lock_enter(&dev->lock);
+    if (!(h = dev->detached_heaps[type]))
+        dev->detached_heaps[type] = h = xs_alloc_detached_heap(dev, type, capacities[type]);
+    LeaveCriticalSection(&dev->lock);
+    return h;
+}
+
+struct xs_texture_view
+{
+    struct xs_texture_view *next;
+    struct xs_desc_heap *heap;
+    UINT32 index;
+    D3D12_SHADER_RESOURCE_VIEW_DESC desc;
+    bool default_view;
+};
+
+struct xs_texture_view_page
+{
+    struct xs_texture_view_page *next;
+    struct xs_desc_heap *heap;
+    struct xs_texture_view views[256];
+};
+
+/* A byte copy of a descriptor can outlive the CPU slot in which the title made it.
+ * The host view and token for an explicitly owned texture live until that texture
+ * is released. Repeated creation of the same view shares the immutable slot. */
+static struct xs_texture_view *xs_texture_view_locked(struct xs_resource *res,
+        const D3D12_SHADER_RESOURCE_VIEW_DESC *desc, struct xs_desc_heap *src, UINT32 idx)
+{
+    struct xs_device *dev = res->dev;
+    struct xs_texture_view *v;
+    struct xs_texture_view_page *p;
+    struct xs_desc_entry *entry;
+    struct xs_desc_token tok;
+    D3D12_CPU_DESCRIPTOR_HANDLE dst, from;
+    UINT32 i, gen;
+    for (v = res->texture_views; v; v = v->next)
+        if (v->default_view == !desc && (!desc || !memcmp(desc, &v->desc, sizeof(*desc))))
+            return v;
+    if (!dev->free_texture_views)
+    {
+        p = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*p));
+        if (!p) return NULL;
+        if (!(p->heap = xs_alloc_detached_heap(dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, ARRAY_SIZE(p->views))))
+        {
+            HeapFree(GetProcessHeap(), 0, p);
+            return NULL;
+        }
+        p->heap->immutable_views = true;
+        p->next = dev->texture_view_pages;
+        dev->texture_view_pages = p;
+        for (i = 0; i < ARRAY_SIZE(p->views); ++i)
+        {
+            p->views[i].heap = p->heap;
+            p->views[i].index = i;
+            p->views[i].next = dev->free_texture_views;
+            dev->free_texture_views = &p->views[i];
+        }
+    }
+    v = dev->free_texture_views;
+    dev->free_texture_views = v->next;
+    v->next = res->texture_views;
+    res->texture_views = v;
+    v->default_view = !desc;
+    if (desc) v->desc = *desc;
+    entry = &v->heap->entries[v->index];
+    gen = entry->gen + 1;
+    *entry = src->entries[idx];
+    entry->gen = gen ? gen : 1;
+    dst.ptr = v->heap->host_cpu_start.ptr + (SIZE_T)v->index * v->heap->host_inc;
+    from.ptr = src->host_cpu_start.ptr + (SIZE_T)xs_desc_host_index(src, idx) * src->host_inc;
+    ID3D12Device2_CopyDescriptorsSimple(dev->host_dev, 1, dst, from, src->desc.Type);
+    tok.magic = XS_DESC_TOKEN_MAGIC;
+    tok.heap_id = entry->mirrored_src_heap_id = v->heap->heap_id;
+    tok.index = entry->mirrored_src_idx = v->index;
+    tok.gen = entry->mirrored_src_gen = entry->gen;
+    memcpy(v->heap->shadow_cpu + (SIZE_T)v->index * v->heap->xbox_inc, &tok, sizeof(tok));
+    return v;
+}
+
+void xs_release_texture_views(struct xs_resource *res)
+{
+    struct xs_device *dev = res->dev;
+    struct xs_texture_view *v;
+    EnterCriticalSection(&dev->desc_lock);
+    while ((v = res->texture_views))
+    {
+        struct xs_desc_entry *entry = &v->heap->entries[v->index];
+        D3D12_CPU_DESCRIPTOR_HANDLE dst = {v->heap->host_cpu_start.ptr + (SIZE_T)v->index * v->heap->host_inc};
+        UINT32 gen = entry->gen;
+        ID3D12Device2_CreateConstantBufferView(dev->host_dev, NULL, dst);
+        memset(entry, 0, sizeof(*entry));
+        entry->gen = gen + 1;
+        res->texture_views = v->next;
+        v->next = dev->free_texture_views;
+        dev->free_texture_views = v;
+    }
+    LeaveCriticalSection(&dev->desc_lock);
+}
+
 void xs_device_release_detached_heaps(struct xs_device *dev)
 {
     UINT t;
     if (!dev) return;
-    for (t = 0; t < 4u; ++t)
+    for (t = 0; t < 4u || dev->texture_view_pages; ++t)
     {
-        struct xs_desc_heap *h = dev->detached_heaps[t];
+        struct xs_desc_heap *h;
+        if (t < 4u)
+        {
+            h = dev->detached_heaps[t];
+            dev->detached_heaps[t] = NULL;
+        }
+        else
+        {
+            struct xs_texture_view_page *p = dev->texture_view_pages;
+            dev->texture_view_pages = p->next;
+            h = p->heap;
+            HeapFree(GetProcessHeap(), 0, p);
+        }
         if (!h) continue;
-        dev->detached_heaps[t] = NULL;
         desc_heap_unregister(dev, h);
         if (h->host_heap) ID3D12DescriptorHeap_Release(h->host_heap);
         if (h->shadow_cpu) VirtualFree(h->shadow_cpu, 0, MEM_RELEASE);
@@ -1954,6 +2082,7 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
     UINT8 srv_tclass = XS_TCLASS_RAW;
     DXGI_FORMAT orig_srv_fmt = DXGI_FORMAT_UNKNOWN;
     BYTE *detached_ptr = NULL;
+    const struct xs_desc_token *immutable = NULL;
 
     if (!xs_desc_resolve_or_alloc_cpu(dev, dst, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             &h, &idx, &host_dst, &detached_ptr))
@@ -2139,7 +2268,13 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
         InterlockedIncrement(&dev->raw_stat_views[at]);
     }
     xs_desc_set_stride(h, xs_desc_host_index(h, idx), h->entries[idx].slot_meta);
-    stamp_shadow_token_at(h, idx, detached_ptr, snap_h);
+    if (res && !res->is_raw_placed && res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+    {
+        struct xs_texture_view *v = xs_texture_view_locked(res, pdesc, h, idx);
+        if (v)
+            immutable = (const struct xs_desc_token *)(v->heap->shadow_cpu + (SIZE_T)v->index * v->heap->xbox_inc);
+    }
+    stamp_shadow_token_at(h, idx, detached_ptr, snap_h, immutable);
     LeaveCriticalSection(&dev->desc_lock);
 }
 
@@ -2693,7 +2828,7 @@ static void xs_desc_create_uav_ex(struct xs_device *dev, struct xs_resource *res
         h->entries[idx].gpu_va = placed_va ? placed_va : (res ? res->xbox_va : 0);
         h->entries[idx].format = stored_fmt;
         xs_desc_set_stride(h, xs_desc_host_index(h, idx), h->entries[idx].slot_meta);
-        stamp_shadow_token_at(h, idx, detached_ptr, snap_h);
+        stamp_shadow_token_at(h, idx, detached_ptr, snap_h, NULL);
     }
     LeaveCriticalSection(&dev->desc_lock);
 }
@@ -2790,7 +2925,7 @@ void xs_desc_create_rtv(struct xs_device *dev, struct xs_resource *res,
     h->entries[idx].kind = XS_DESC_RTV;
     h->entries[idx].res = res;
     h->entries[idx].format = pdesc ? pdesc->Format : (res ? res->desc.Format : DXGI_FORMAT_UNKNOWN);
-    stamp_shadow_token_at(h, idx, detached_ptr, NULL);
+    stamp_shadow_token_at(h, idx, detached_ptr, NULL, NULL);
     LeaveCriticalSection(&dev->desc_lock);
 }
 
@@ -2822,7 +2957,7 @@ void xs_desc_create_dsv(struct xs_device *dev, struct xs_resource *res,
     h->entries[idx].kind = XS_DESC_DSV;
     h->entries[idx].res = res;
     h->entries[idx].format = pdesc ? pdesc->Format : (res ? res->desc.Format : DXGI_FORMAT_UNKNOWN);
-    stamp_shadow_token_at(h, idx, detached_ptr, NULL);
+    stamp_shadow_token_at(h, idx, detached_ptr, NULL, NULL);
     LeaveCriticalSection(&dev->desc_lock);
 }
 
@@ -2844,7 +2979,7 @@ void xs_desc_create_sampler(struct xs_device *dev, const D3D12_SAMPLER_DESC *des
     ID3D12Device2_CreateSampler(dev->host_dev, desc, host_dst);
     h->entries[idx].kind = XS_DESC_SAMPLER;
     h->entries[idx].is_buf_srv = false;
-    stamp_shadow_token_at(h, idx, detached_ptr, snap_h);
+    stamp_shadow_token_at(h, idx, detached_ptr, snap_h, NULL);
     LeaveCriticalSection(&dev->desc_lock);
 }
 

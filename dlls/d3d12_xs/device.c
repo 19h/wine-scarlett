@@ -20,6 +20,7 @@
 
 #include <ctype.h>
 #include "d3d12_xs_private.h"
+#include "winternl.h"
 #include "shader_private.h"
 #include "spirv.h"
 
@@ -3436,10 +3437,7 @@ static HRESULT WINAPI xs_dev_DeserializeComputePipelineStateX(struct xs_device *
 }
 static void WINAPI xs_dev_GetGpuHardwareConfigurationX(struct xs_device *dev, D3D12XBOX_GPU_HARDWARE_CONFIGURATION *cfg)
 {
-    if (!cfg) return;
-    cfg->GpuFrequency = XS_GPU_FREQ_HZ;
-    cfg->HardwareVersion = XS_HW_VERSION_ANACONDA;
-    cfg->Pad = 0;
+    if (cfg) *cfg = dev->hardware_config;
 }
 static HRESULT WINAPI xs_dev_SetDebugErrorFilterX(struct xs_device *dev, UINT id, UINT fl) { return S_OK; }
 static void WINAPI xs_dev_CreatePlacedRawShaderResourceViewX(struct xs_device *dev, const D3D12_RESOURCE_DESC *rdesc,
@@ -3888,6 +3886,8 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
 {
     struct xs_device *dev;
     ID3D12Device2 *host_dev = NULL;
+    ULONG mode;
+    bool lockhart;
     HRESULT hr;
 
     if (!out) return E_POINTER;
@@ -3911,6 +3911,9 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     dev->hdr.m_pFunction = g_xs_device_vtbl;
     dev->hdr.m_RefCount = 1;
     dev->m_OutOfLineFlags = 1; /* CRITICAL: forces inlined CreateCBV & CopyDescriptorsSimple out-of-line! */
+    lockhart = wine_gameos_get_mode(&mode) && mode == WINE_GAMEOS_CONSOLE_LOCKHART;
+    dev->hardware_config.HardwareVersion = lockhart ? XS_HW_VERSION_LOCKHART : XS_HW_VERSION_ANACONDA;
+    dev->hardware_config.GpuFrequency = lockhart ? XS_GPU_FREQ_LOCKHART_HZ : XS_GPU_FREQ_HZ;
     xs_priv_init(&dev->priv);
     InitializeCriticalSection(&dev->lock);
     InitializeCriticalSection(&dev->upload_lock);

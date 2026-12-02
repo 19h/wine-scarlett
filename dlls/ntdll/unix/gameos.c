@@ -47,7 +47,7 @@
 WINE_DEFAULT_DEBUG_CHANNEL(gameos);
 
 static BOOL gameos_mode_enabled;
-static ULONG gameos_console_mode_val = 0x64; /* XboxSystemAnaconda (Series X) */
+static ULONG gameos_console_mode_val = WINE_GAMEOS_CONSOLE_ANACONDA;
 
 static size_t wlen16( const WCHAR *s )
 {
@@ -188,23 +188,25 @@ static NTSTATUS create_reg_key_ascii( const char *path, HANDLE *out_key )
     return NtCreateKey( out_key, KEY_ALL_ACCESS, &attr, 0, NULL, 0, &disp );
 }
 
-static void ensure_reg_dword( const char *key_path, const char *val_name, DWORD val, BOOL overwrite )
+static DWORD ensure_reg_dword( const char *key_path, const char *val_name, DWORD val, BOOL overwrite )
 {
     HANDLE key;
     WCHAR vbuf[128];
     UNICODE_STRING vname;
     BYTE info_buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 16];
+    KEY_VALUE_PARTIAL_INFORMATION *info = (KEY_VALUE_PARTIAL_INFORMATION *)info_buf;
     ULONG retlen;
 
-    if (create_reg_key_ascii( key_path, &key ) != STATUS_SUCCESS) return;
+    if (create_reg_key_ascii( key_path, &key ) != STATUS_SUCCESS) return val;
     init_ustr_ascii( &vname, vbuf, ARRAY_SIZE(vbuf), val_name );
 
-    if (overwrite || NtQueryValueKey( key, &vname, KeyValuePartialInformation, info_buf,
-                                      sizeof(info_buf), &retlen ) != STATUS_SUCCESS)
-    {
+    if (!overwrite && NtQueryValueKey( key, &vname, KeyValuePartialInformation, info_buf,
+            sizeof(info_buf), &retlen ) == STATUS_SUCCESS && info->Type == REG_DWORD && info->DataLength == sizeof(val))
+        memcpy( &val, info->Data, sizeof(val) );
+    else
         NtSetValueKey( key, &vname, 0, REG_DWORD, &val, sizeof(val) );
-    }
     NtClose( key );
+    return val;
 }
 
 static void set_reg_sz_w( const char *key_path, const char *val_name, const WCHAR *str )
@@ -357,12 +359,17 @@ void gameos_init(void)
     const char *cm_env = getenv( "WINE_GAMEOS_CONSOLE_MODE" );
     WCHAR *config_nt_path = NULL;
     char *game_unix_dir = NULL;
-    BOOL has_gameconfig = FALSE;
+    BOOL has_gameconfig = FALSE, mode_override = FALSE;
 
     if (cm_env && *cm_env)
     {
-        unsigned long parsed = strtoul( cm_env, NULL, 0 );
-        if (parsed) gameos_console_mode_val = (ULONG)parsed;
+        char *end;
+        unsigned long long parsed = strtoull( cm_env, &end, 0 );
+        if (parsed && !*end && parsed <= ~(ULONG)0)
+        {
+            gameos_console_mode_val = (ULONG)parsed;
+            mode_override = TRUE;
+        }
     }
 
     if (env && !strcmp( env, "0" ))
@@ -427,14 +434,15 @@ void gameos_init(void)
 
     if ((env && strcmp( env, "0" ) != 0) || has_gameconfig)
     {
+        gameos_console_mode_val = ensure_reg_dword(
+                "\\Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\OEM",
+                "ConsoleMode", gameos_console_mode_val, mode_override );
         gameos_mode_enabled = TRUE;
         TRACE( "GameOS mode enabled (env=%s, has_gameconfig=%d, ConsoleMode=%#x)\n",
                debugstr_a(env), has_gameconfig, gameos_console_mode_val );
         ensure_gameos_drives( game_unix_dir );
         if (has_gameconfig && config_nt_path)
             mount_gameconfig_and_launch_info( config_nt_path );
-        ensure_reg_dword( "\\Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\OEM",
-                          "ConsoleMode", gameos_console_mode_val, FALSE );
         ensure_reg_dword( "\\Registry\\Machine\\Software\\Wine\\LicenseInformation",
                           "Kernel-ProductInfo", PRODUCT_XBOX_GAMEOS, TRUE );
     }
@@ -485,7 +493,7 @@ static void get_partition_mem_stats( ULONG_PTR *total_pages, ULONG_PTR *avail_pa
 #endif
     if (is_gameos_mode())
     {
-        ULONGLONG cap = (gameos_console_mode_val == 0x60) ? (10ull << 30) : (16ull << 30);
+        ULONGLONG cap = (gameos_console_mode_val == WINE_GAMEOS_CONSOLE_LOCKHART) ? (10ull << 30) : (16ull << 30);
         if (total_bytes > cap) total_bytes = cap;
         if (avail_bytes > total_bytes) avail_bytes = total_bytes;
     }

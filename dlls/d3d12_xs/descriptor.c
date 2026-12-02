@@ -3150,6 +3150,9 @@ void xs_desc_copy_simple(struct xs_device *dev, UINT count,
         if (si + count > sh->desc.NumDescriptors) count = sh->desc.NumDescriptors - si;
 
         EnterCriticalSection(&dev->desc_lock);
+        /* A CPU memcpy can update the guest slot just before CopyDescriptorsSimple.
+         * Resolve those bytes before copying the host handle and its cached metadata. */
+        xs_desc_scan_slot_range_locked(dev, sh, si, si + count);
         {
             /* Host slots are only contiguous below XS_DESC_RING_BASE in paged heaps */
             UINT32 d_usable = dh->ring_pt ? XS_DESC_RING_BASE : dh->stride_buf ? XS_DESC_STRIDE_SLOT : dh->host_num_descs;

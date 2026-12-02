@@ -202,14 +202,14 @@ static UINT32 xs_vai_alloc_ent(struct xs_va_index *ix)
                     : &(ix)->small_heads[xs_vai_hash(_p, XS_VAI_SMALL_BITS)], 1); \
             ++_p, _once = 0)
 
-static void xs_vai_insert(struct xs_va_index *ix, UINT64 base, UINT64 size, struct xs_resource *res, UINT64 seq)
+static bool xs_vai_insert(struct xs_va_index *ix, UINT64 base, UINT64 size, struct xs_resource *res, UINT64 seq)
 {
     UINT32 *head;
-    if (!size || !xs_vai_ensure(ix)) return;
+    if (!size || !xs_vai_ensure(ix)) return false;
     XS_VAI_FOR_BUCKETS(ix, base, size, head)
     {
         UINT32 e = xs_vai_alloc_ent(ix);
-        if (!e) break;
+        if (!e) return false;
         ix->ents[e].base = base;
         ix->ents[e].size = size;
         ix->ents[e].res = res;
@@ -217,6 +217,7 @@ static void xs_vai_insert(struct xs_va_index *ix, UINT64 base, UINT64 size, stru
         ix->ents[e].next = *head;
         *head = e;
     }
+    return true;
 }
 
 static void xs_vai_remove(struct xs_va_index *ix, UINT64 base, UINT64 size, struct xs_resource *res, UINT64 seq)
@@ -2001,6 +2002,25 @@ static void xs_raw_enqueue_dirty_locked(struct xs_device *dev, struct xs_resourc
     res->in_raw_dirty_list = true;
 }
 
+static void xs_mark_raw_dirty(struct xs_device *dev, struct xs_resource *res, ULONGLONG now_ms)
+{
+    res->cpu_dirty = true;
+    res->last_scan_ms = 0;
+    res->last_change_ms = now_ms;
+    xs_raw_enqueue_dirty_locked(dev, res);
+}
+
+static void xs_mark_raw_bucket(struct xs_device *dev, UINT32 head, UINT64 start, UINT64 end, ULONGLONG now_ms)
+{
+    while (head)
+    {
+        const struct xs_va_index_ent *entry = &dev->raw_range_index.ents[head];
+        if (entry->base < end && entry->base + entry->size > start)
+            xs_mark_raw_dirty(dev, entry->res, now_ms);
+        head = entry->next;
+    }
+}
+
 void xs_device_mark_va_range_dirty(struct xs_device *dev, UINT64 dst_va, UINT64 len_bytes)
 {
     UINT32 i;
@@ -2026,16 +2046,23 @@ void xs_device_mark_va_range_dirty(struct xs_device *dev, UINT64 dst_va, UINT64 
     }
     if (dev->raw_placed_count && dst_end > dev->raw_va_min && dst_va < dev->raw_va_max)
     {
-        for (i = 0; i < dev->raw_placed_count; ++i)
+        struct xs_va_index *ix = &dev->raw_range_index;
+        if (!dev->raw_range_incomplete && ix->small_heads && len_bytes <= (8ull << 20))
         {
-            struct xs_resource *res = dev->raw_placed_res[i];
-            if (!res) continue;
-            if (res->xbox_va < dst_end && res->xbox_va + res->size_bytes > dst_va)
+            UINT64 page;
+            for (page = dst_va >> 16; page <= (dst_end - 1) >> 16; ++page)
+                xs_mark_raw_bucket(dev, ix->small_heads[xs_vai_hash(page, XS_VAI_SMALL_BITS)], dst_va, dst_end, now_ms);
+            for (page = dst_va >> 24; page <= (dst_end - 1) >> 24; ++page)
+                xs_mark_raw_bucket(dev, ix->large_heads[xs_vai_hash(page, XS_VAI_LARGE_BITS)], dst_va, dst_end, now_ms);
+            xs_mark_raw_bucket(dev, ix->huge_head, dst_va, dst_end, now_ms);
+        }
+        else
+        {
+            for (i = 0; i < dev->raw_placed_count; ++i)
             {
-                res->cpu_dirty = true;
-                res->last_scan_ms = 0;
-                res->last_change_ms = now_ms;
-                xs_raw_enqueue_dirty_locked(dev, res);
+                struct xs_resource *res = dev->raw_placed_res[i];
+                if (res && res->xbox_va < dst_end && res->xbox_va + res->size_bytes > dst_va)
+                    xs_mark_raw_dirty(dev, res, now_ms);
             }
         }
     }
@@ -2066,6 +2093,22 @@ static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG 
     UINT32 sub;
 
     if (!res || !res->is_placed_x || !res->cpu_ptr || !res->host_res) return;
+    if (res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+    {
+        UINT64 available, checksum;
+        if (!res->mapped_upload_ptr || (!is_hot && !in_cold_win)) return;
+        available = readable_bytes_at(res->cpu_ptr, res->desc.Width);
+        if (!available) return;
+        if (!res->cpu_dirty && xs_linear_checksum(NULL, res->cpu_ptr, available, &checksum)
+                && checksum == res->last_upload_checksum) return;
+        if (xs_linear_checksum(res->mapped_upload_ptr, res->cpu_ptr, available, &res->last_upload_checksum))
+        {
+            res->cpu_dirty = false;
+            res->last_change_ms = now_ms;
+        }
+        else res->cpu_dirty = true;
+        return;
+    }
     if (res->desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
         return;
     if (!out_texs || *n_dirty >= cap) return;
@@ -2216,30 +2259,6 @@ UINT32 xs_device_collect_dirty_placed_resources(struct xs_device *dev, struct xs
         is_hot = res->cpu_dirty || !res->last_upload_checksum
                 || (res->last_change_ms && (now_ms - res->last_change_ms) < 3000ull);
         in_cold_win = !is_hot && (((i + va_n - cold_start) % va_n) < 128u);
-
-        if (res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
-        {
-            UINT64 check_bytes = res->desc.Width;
-            UINT64 avail, csum;
-            if (!res->mapped_upload_ptr || !check_bytes)
-                continue;
-            if (!is_hot && !in_cold_win)
-                continue;
-            avail = readable_bytes_at(res->cpu_ptr, check_bytes);
-            if (!avail)
-                continue;
-            if (!res->cpu_dirty && xs_linear_checksum(NULL, res->cpu_ptr, avail, &csum)
-                    && csum == res->last_upload_checksum)
-                continue;
-            if (!xs_linear_checksum(res->mapped_upload_ptr, res->cpu_ptr, avail, &res->last_upload_checksum))
-            {
-                res->cpu_dirty = true;
-                continue;
-            }
-            res->cpu_dirty = false;
-            res->last_change_ms = now_ms;
-            continue;
-        }
 
         xs_check_dirty_placed_tex_locked(res, now_ms, is_hot, in_cold_win, out_texs, &n_dirty, cap);
     }
@@ -3405,6 +3424,7 @@ static void xs_pool_free_slice(struct xs_device *dev, UINT8 pool_idx, UINT32 blk
     struct xs_mem_pool *pool;
     struct xs_pool_block *blk;
     ID3D12Heap *heap_to_release = NULL;
+    ID3D12Resource *buffer_to_release = NULL;
     UINT32 i;
 
     if (!dev || pool_idx >= XS_MEM_POOL_COUNT || !size) return;
@@ -3477,7 +3497,9 @@ static void xs_pool_free_slice(struct xs_device *dev, UINT8 pool_idx, UINT32 blk
         if (empty_cnt > 2u)
         {
             heap_to_release = blk->heap;
-            if (pool_idx != XS_MEM_POOL_UPLOAD && !blk->sysmem)
+            buffer_to_release = blk->srv_buffer;
+            blk->srv_buffer = NULL;
+            if (pool_idx < XS_MEM_POOL_UPLOAD && !blk->sysmem)
                 InterlockedAdd64(&dev->vram_placed_bytes, -(LONG64)XS_POOL_BLOCK_SIZE);
             blk->sysmem = false;
             blk->heap = NULL;
@@ -3489,6 +3511,7 @@ static void xs_pool_free_slice(struct xs_device *dev, UINT8 pool_idx, UINT32 blk
     }
     LeaveCriticalSection(&dev->pool_lock);
 
+    if (buffer_to_release) ID3D12Resource_Release(buffer_to_release);
     if (heap_to_release)
         ID3D12Heap_Release(heap_to_release);
 }
@@ -3503,6 +3526,7 @@ void xs_device_destroy_mem_pools(struct xs_device *dev)
         struct xs_mem_pool *pool = &dev->mem_pools[pi];
         for (bi = 0; bi < pool->block_count; ++bi)
         {
+            if (pool->blocks[bi].srv_buffer) ID3D12Resource_Release(pool->blocks[bi].srv_buffer);
             if (pool->blocks[bi].heap) ID3D12Heap_Release(pool->blocks[bi].heap);
             if (pool->blocks[bi].free_ranges) HeapFree(GetProcessHeap(), 0, pool->blocks[bi].free_ranges);
         }
@@ -3538,7 +3562,7 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
     if (upload)
     {
         if (clean->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) return E_NOINTERFACE;
-        pool_idx = XS_MEM_POOL_UPLOAD;
+        pool_idx = r->is_raw_placed ? XS_MEM_POOL_RAW_SRV : XS_MEM_POOL_UPLOAD;
         max_alloc = XS_POOL_MAX_BUF_ALLOC;
         if (clean->Width > max_alloc) return E_NOINTERFACE;
     }
@@ -3559,7 +3583,13 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
     }
 
     placed_desc = *clean;
-    if (pool_idx == 0u && placed_desc.SampleDesc.Count <= 1u
+    if (pool_idx == XS_MEM_POOL_RAW_SRV)
+    {
+        info.Alignment = 256;
+        info.SizeInBytes = (clean->Width + 255) & ~255ull;
+        placed_desc.Width = XS_POOL_BLOCK_SIZE;
+    }
+    else if (pool_idx == 0u && placed_desc.SampleDesc.Count <= 1u
             && placed_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
             && placed_desc.Width <= 256u && placed_desc.Height <= 256u)
     {
@@ -3699,7 +3729,7 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
             blk->heap = new_heap;
             blk->sysmem = sysmem;
             /* budget counts pool capacity; upload blocks and system-memory blocks are not video memory */
-            if (pool_idx != XS_MEM_POOL_UPLOAD && !sysmem)
+            if (!upload && !sysmem)
                 InterlockedAdd64(&dev->vram_placed_bytes, (LONG64)XS_POOL_BLOCK_SIZE);
             else if (sysmem)
             {
@@ -3741,7 +3771,23 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
         if (stats_due) xs_va_overlap_stats(dev);
     }
 
-    hr = ID3D12Device2_CreatePlacedResource(dev->host_dev, heap, aligned_off, &placed_desc,
+    if (pool_idx == XS_MEM_POOL_RAW_SRV)
+    {
+        struct xs_pool_block *blk;
+        EnterCriticalSection(&dev->pool_lock);
+        blk = &pool->blocks[blk_idx];
+        hr = S_OK;
+        if (!blk->srv_buffer)
+            hr = ID3D12Device2_CreatePlacedResource(dev->host_dev, heap, 0, &placed_desc,
+                    init_state, NULL, &IID_ID3D12Resource, (void **)&blk->srv_buffer);
+        if (SUCCEEDED(hr))
+        {
+            r->host_res = blk->srv_buffer;
+            ID3D12Resource_AddRef(r->host_res);
+        }
+        LeaveCriticalSection(&dev->pool_lock);
+    }
+    else hr = ID3D12Device2_CreatePlacedResource(dev->host_dev, heap, aligned_off, &placed_desc,
             init_state, cv_ptr, &IID_ID3D12Resource, (void **)&r->host_res);
     ID3D12Heap_Release(heap);
     if (FAILED(hr) || !r->host_res)
@@ -3957,7 +4003,7 @@ static void xs_resource_free_body(struct xs_resource *r, bool release_dev)
     {
         /* an upload-backed placed buffer (host_res == upload_res) may live in the upload pool */
         bool pooled = r->host_is_pooled && r->host_res == r->upload_res;
-        if (release_dev && r->dev)
+        if ((release_dev || r->defer_host_release) && r->dev)
             xs_device_defer_release_host_res_ex(r->dev, r->upload_res, r->mapped_upload_ptr != NULL,
                     pooled, r->host_pool_idx, r->host_pool_block, r->host_pool_off, r->host_pool_size);
         else
@@ -4269,6 +4315,7 @@ static void xs_raw_unlink_locked(struct xs_device *dev, struct xs_resource *r)
                 break;
             }
     r->raw_hash_next = NULL;
+    xs_vai_remove(&dev->raw_range_index, r->xbox_va, r->size_bytes, r, 0);
 
     i = r->raw_index;
     if (i < dev->raw_placed_count && dev->raw_placed_res[i] == r)
@@ -4954,7 +5001,7 @@ struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_G
     UINT32 i, n_exact;
     HRESULT hr;
 
-    if (!dev || !va || !rdesc || rdesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+    if (!dev || !va || !rdesc)
         return NULL;
 
     /* Normalize rdesc (zero uninitialized stack padding words, canonicalize defaults) */
@@ -5083,9 +5130,44 @@ struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_G
         clean.Format = xs_format_to_typeless(clean.Format);
     r->host_desc = clean;
 
-    r->size_bytes = estimate_resource_bytes(dev, &r->desc);
+    r->size_bytes = clean.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? norm.Width
+            : estimate_resource_bytes(dev, &r->desc);
 
-    hr = xs_pool_alloc_placed(dev, r, &clean, r->current_state, NULL, false);
+    if (clean.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+    {
+        UINT64 available = readable_bytes_at(r->cpu_ptr, norm.Width);
+        if (available < norm.Width)
+        {
+            xs_resource_free_body(r, false);
+            return NULL;
+        }
+        hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+        r->heap_props = hp;
+        r->current_state = D3D12_RESOURCE_STATE_GENERIC_READ;
+        hr = xs_pool_alloc_placed(dev, r, &clean, r->current_state, NULL, true);
+        if (FAILED(hr))
+            hr = xs_dbg_ccr(__LINE__, dev, &hp, D3D12_HEAP_FLAG_NONE, &clean, r->current_state,
+                    NULL, &IID_ID3D12Resource, (void **)&r->host_res);
+        if (SUCCEEDED(hr))
+        {
+            r->upload_res = r->host_res;
+            r->host_va = ID3D12Resource_GetGPUVirtualAddress(r->host_res);
+            hr = ID3D12Resource_Map(r->host_res, 0, NULL, &r->mapped_upload_ptr);
+            if (SUCCEEDED(hr) && r->host_pool_idx == XS_MEM_POOL_RAW_SRV)
+            {
+                r->host_va += r->host_pool_off;
+                r->mapped_upload_ptr = (BYTE *)r->mapped_upload_ptr + r->host_pool_off;
+            }
+        }
+        if (SUCCEEDED(hr))
+        {
+            if (!xs_linear_checksum(r->mapped_upload_ptr, r->cpu_ptr, available, &r->last_upload_checksum))
+                hr = E_FAIL;
+            else r->cpu_dirty = false;
+        }
+        if (FAILED(hr)) { xs_resource_free_body(r, false); return NULL; }
+    }
+    else hr = xs_pool_alloc_placed(dev, r, &clean, r->current_state, NULL, false);
     if (FAILED(hr) || !r->host_res)
         hr = xs_dbg_ccr(__LINE__, dev, &hp, D3D12_HEAP_FLAG_NONE,
                 &clean, r->current_state, NULL, &IID_ID3D12Resource, (void **)&r->host_res);
@@ -5108,7 +5190,8 @@ struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_G
     }
 
     r->raw_host_bytes = r->host_is_pooled ? r->host_pool_size : estimate_resource_bytes(dev, &r->host_desc);
-    r->raw_host_sysmem = r->host_is_pooled ? xs_pool_slice_in_sysmem(dev, r) : r->host_in_sysmem;
+    r->raw_host_sysmem = clean.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+            || (r->host_is_pooled ? xs_pool_slice_in_sysmem(dev, r) : r->host_in_sysmem);
 
     xs_dev_lock_enter(&dev->lock);
     if (!dev->raw_va_buckets)
@@ -5126,12 +5209,17 @@ struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_G
             dev->raw_placed_cap = nc;
         }
     }
-    if (dev->raw_placed_count < dev->raw_placed_cap)
+    if (dev->raw_placed_count == dev->raw_placed_cap)
     {
-        r->raw_index = dev->raw_placed_count;
-        dev->raw_placed_res[dev->raw_placed_count++] = r;
-        dev->raw_host_bytes[r->raw_host_sysmem ? 1u : 0u] += r->raw_host_bytes;
+        LeaveCriticalSection(&dev->lock);
+        xs_resource_free_body(r, false);
+        return NULL;
     }
+    r->raw_index = dev->raw_placed_count;
+    dev->raw_placed_res[dev->raw_placed_count++] = r;
+    if (!xs_vai_insert(&dev->raw_range_index, va, r->size_bytes, r, 0))
+        dev->raw_range_incomplete = true;
+    dev->raw_host_bytes[r->raw_host_sysmem ? 1u : 0u] += r->raw_host_bytes;
     if (dev->raw_va_buckets)
     {
         UINT32 h = xs_raw_va_hash(va);
@@ -5176,6 +5264,11 @@ void xs_device_release_raw_placed_resources(struct xs_device *dev)
         dev->raw_dirty_list = NULL;
     }
     dev->raw_placed_count = 0;
+    if (dev->raw_range_index.ents) HeapFree(GetProcessHeap(), 0, dev->raw_range_index.ents);
+    if (dev->raw_range_index.small_heads) VirtualFree(dev->raw_range_index.small_heads, 0, MEM_RELEASE);
+    if (dev->raw_range_index.large_heads) VirtualFree(dev->raw_range_index.large_heads, 0, MEM_RELEASE);
+    memset(&dev->raw_range_index, 0, sizeof(dev->raw_range_index));
+    dev->raw_range_incomplete = false;
     dev->raw_placed_cap = 0;
     dev->raw_dirty_count = 0;
     dev->raw_dirty_cap = 0;

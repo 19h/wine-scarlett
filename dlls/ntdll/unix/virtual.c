@@ -452,7 +452,7 @@ static void kernel_writewatch_reset( void *start, SIZE_T len )
         ERR( "ioctl(PAGEMAP_SCAN) failed, err %s.\n", strerror(errno) );
 }
 
-static void kernel_writewatch_register_range( struct file_view *view, void *base, size_t size )
+static void kernel_writewatch_register_range( struct file_view *view, void *base, size_t size, BOOL initially_clean )
 {
     struct uffdio_register uffdio_register;
     struct uffdio_writeprotect wp;
@@ -479,6 +479,9 @@ static void kernel_writewatch_register_range( struct file_view *view, void *base
         ERR( "uffdio_register.ioctls %s.\n", wine_dbgstr_longlong(uffdio_register.ioctls) );
         return;
     }
+    /* A physical remap replaces the contents even if the title never writes this VA.
+     * Leave it unprotected so the next scan reports it and rearms the watch. */
+    if (!initially_clean) return;
     wp.range.start = (UINT_PTR)base;
     wp.range.len = size;
     wp.mode = UFFDIO_WRITEPROTECT_MODE_WP;
@@ -554,7 +557,7 @@ static void kernel_writewatch_reset( void *start, SIZE_T len )
 {
 }
 
-static void kernel_writewatch_register_range( struct file_view *view, void *base, size_t size )
+static void kernel_writewatch_register_range( struct file_view *view, void *base, size_t size, BOOL initially_clean )
 {
 }
 
@@ -1703,7 +1706,7 @@ static NTSTATUS create_view( struct file_view **view_ret, void *base, size_t siz
     }
 
     register_view( view );
-    kernel_writewatch_register_range( view, view->base, view->size );
+    kernel_writewatch_register_range( view, view->base, view->size, TRUE );
 
     *view_ret = view;
     return STATUS_SUCCESS;
@@ -2165,7 +2168,7 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
         view->protect = vprot | VPROT_PLACEHOLDER;
         if (vprot & VPROT_WRITEWATCH)
         {
-            kernel_writewatch_register_range( view, base, size );
+            kernel_writewatch_register_range( view, base, size, TRUE );
             reset_write_watches( base, size );
         }
         *view_ret = view;
@@ -2360,7 +2363,7 @@ static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size 
 
     if (host_start < host_end) anon_mmap_fixed( host_start, host_end - host_start, PROT_NONE, 0 );
     reset_page_vprot( base, size );
-    if (host_start < host_end) kernel_writewatch_register_range( view, host_start, host_end - host_start );
+    if (host_start < host_end) kernel_writewatch_register_range( view, host_start, host_end - host_start, TRUE );
     return STATUS_SUCCESS;
 }
 
@@ -7752,7 +7755,7 @@ NTSTATUS WINAPI NtMapUserPhysicalPages( void *addr, ULONG_PTR count, ULONG_PTR *
                     if (alloc_pages_vprot( va, run_len * frame_size ))
                         set_page_vprot( va, run_len * frame_size, VPROT_COMMITTED | VPROT_READ | VPROT_WRITE );
                     if (view->protect & VPROT_WRITEWATCH)
-                        kernel_writewatch_register_range( view, va, run_len * frame_size );
+                        kernel_writewatch_register_range( view, va, run_len * frame_size, FALSE );
                     for (k = 0; k < run_len; k++)
                         phys_va_map_set_locked( va + k * frame_size, (run_start + k) * pfn_stride );
                     i += run_len;
@@ -7832,7 +7835,7 @@ NTSTATUS gameos_copy_page_mappings( const void *ops_in, ULONG op_count )
                     if (i && alloc_pages_vprot( dst, i * frame_size ))
                         set_page_vprot( dst, i * frame_size, VPROT_COMMITTED | VPROT_READ | VPROT_WRITE );
                     if (i && (dst_view->protect & VPROT_WRITEWATCH))
-                        kernel_writewatch_register_range( dst_view, dst, i * frame_size );
+                        kernel_writewatch_register_range( dst_view, dst, i * frame_size, FALSE );
                 }
             }
             else
@@ -7889,7 +7892,7 @@ NTSTATUS gameos_copy_page_mappings( const void *ops_in, ULONG op_count )
                             if (alloc_pages_vprot( va, run_len * frame_size ))
                                 set_page_vprot( va, run_len * frame_size, VPROT_COMMITTED | VPROT_READ | VPROT_WRITE );
                             if (dst_view->protect & VPROT_WRITEWATCH)
-                                kernel_writewatch_register_range( dst_view, va, run_len * frame_size );
+                                kernel_writewatch_register_range( dst_view, va, run_len * frame_size, FALSE );
                             for (k = 0; k < run_len; k++)
                                 phys_va_map_set_locked( va + k * frame_size, (run_start + k) * pfn_stride );
                         }
@@ -7932,7 +7935,7 @@ NTSTATUS gameos_enable_write_watch( void *base, SIZE_T size )
         if (!(view->protect & VPROT_WRITEWATCH))
         {
             view->protect |= VPROT_WRITEWATCH;
-            kernel_writewatch_register_range( view, view->base, view->size );
+            kernel_writewatch_register_range( view, view->base, view->size, TRUE );
         }
         cur = (char *)view->base + view->size;
     }

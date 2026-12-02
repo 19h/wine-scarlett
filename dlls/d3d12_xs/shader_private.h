@@ -144,6 +144,8 @@ struct xs_fssm_program
     UINT32                     num_vgprs;
     UINT32                     num_sgprs;
     UINT32                     lds_bytes;
+    UINT32                     scratch_per_wave_kib;
+    bool                       scratch_size_known;
 
     /* Code buffer (owned, heap-allocated, with PS MRT 32_ABGR epilogs already patched) */
     UINT32                    *code;

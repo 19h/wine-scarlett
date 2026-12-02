@@ -730,6 +730,7 @@ struct xs_device
     UINT32                      retired_cap;
     UINT32                      placed_cold_cursor;
     LONG                        placed_uav_buf_count;
+    UINT64                      last_shadow_verify_frame;
     volatile UINT64             dbg_present_count;
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);

@@ -125,9 +125,8 @@ static bool has_extension(std::string_view path, std::string_view extension)
 }
 
 static ResultDetails save_texture(IReplayController *controller, ResourceId resource,
-        const char *path, uint32_t event)
+        const char *path)
 {
-    controller->SetFrameEvent(event, true);
     TextureSave config;
     config.resourceId = resource;
     config.destType = has_extension(path, ".exr") ? FileType::EXR : FileType::PNG;
@@ -166,16 +165,16 @@ static bool extract_texture(IReplayController *controller, const TextureRequest 
         return false;
     }
     const auto &tex = textures[index];
+    controller->SetFrameEvent(event, true);
     if (has_extension(path, ".raw"))
     {
-        controller->SetFrameEvent(event, true);
         const auto bytes = controller->GetTextureData(tex.resourceId, Subresource());
         if (!write_bytes(path, bytes))
             return false;
     }
     else
     {
-        const auto status = save_texture(controller, tex.resourceId, path, event);
+        const auto status = save_texture(controller, tex.resourceId, path);
         if (!status.OK())
         {
             report("SaveTexture", status);
@@ -240,7 +239,10 @@ static bool save_present(IReplayController *controller, const char *path,
         return false;
     }
     const auto event = present->eventId;
-    const auto status = save_texture(controller, present->copyDestination, path, event);
+    /* Opening a capture already renders the frame. Seek only for a shader replacement. */
+    if (before)
+        controller->SetFrameEvent(event, true);
+    const auto status = save_texture(controller, present->copyDestination, path);
     if (!status.OK())
         report("SaveTexture", status);
     else

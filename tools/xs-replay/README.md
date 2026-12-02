@@ -54,6 +54,22 @@ same presents from zero. Keep the two matching live screenshots for comparison.
 For unassisted memory tracking, keep enough space for a full copy of mapped
 GPU memory at each submit.
 
+## Inspect a trim snapshot
+
+GFXReconstruct saves initialized Vulkan images at the trim boundary. If the
+recorder stops before presenting, those images can still supply an offline
+reference for the frame. The tool below makes a contact sheet from the
+snapshot. Pass `--ids` with image handles from the sheet to save the raw
+mip-zero bytes and PNG previews for those images.
+
+```sh
+python3 tools/xs-replay/snapshot-images.py "$trace" \
+    "$gfxrecon_build/tools/convert/gfxrecon-convert" "$scene/snapshot"
+```
+
+Snapshot inspection uses NumPy, Pillow and the `zstd` CLI. Color and depth
+previews are for inspection. Use the raw attachments for numeric comparisons.
+
 ## Replay and substitute modules
 
 Put `scene.json` in the same private directory as the captured files.

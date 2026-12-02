@@ -7859,10 +7859,7 @@ NTSTATUS WINAPI NtFreeUserPhysicalPages( HANDLE process, ULONG_PTR *count, ULONG
     return gameos_free_physical_pages( NULL, count, pfns );
 }
 
-/***********************************************************************
- *             NtMapUserPhysicalPages   (NTDLL.@)
- */
-NTSTATUS WINAPI NtMapUserPhysicalPages( void *addr, ULONG_PTR count, ULONG_PTR *pfns )
+static NTSTATUS map_user_physical_pages( void *addr, ULONG_PTR count, ULONG_PTR *pfns, ULONG_PTR *mapped )
 {
     sigset_t sigset;
     NTSTATUS status = STATUS_SUCCESS;
@@ -7870,7 +7867,6 @@ NTSTATUS WINAPI NtMapUserPhysicalPages( void *addr, ULONG_PTR count, ULONG_PTR *
     SIZE_T frame_size, total_bytes;
     ULONG_PTR i;
 
-    TRACE( "(%p, %lu, %p)\n", addr, count, pfns );
     if (!addr || !count) return STATUS_INVALID_PARAMETER;
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
@@ -7878,12 +7874,26 @@ NTSTATUS WINAPI NtMapUserPhysicalPages( void *addr, ULONG_PTR count, ULONG_PTR *
     if (!status)
     {
         frame_size = phys_pool.frame_size;
-        total_bytes = count * frame_size;
-        if (((ULONG_PTR)addr & (frame_size - 1)) || !(view = find_view( addr, total_bytes )))
+        if (count > ~(SIZE_T)0 / frame_size)
         {
             status = STATUS_INVALID_PARAMETER;
+            goto done;
         }
-        else if (!pfns)
+        total_bytes = count * frame_size;
+        /* Adjacent scatter addresses can belong to distinct reservations. Only
+         * coalesce whole frames contained in the first view. */
+        if (((ULONG_PTR)addr & (frame_size - 1)) || !(view = find_view( addr, mapped ? frame_size : total_bytes )))
+        {
+            status = STATUS_INVALID_PARAMETER;
+            goto done;
+        }
+        if (mapped)
+        {
+            count = min( count, ((char *)view->base + view->size - (char *)addr) / frame_size );
+            total_bytes = count * frame_size;
+            *mapped = count;
+        }
+        if (!pfns)
         {
             if (mmap( addr, total_bytes, PROT_NONE,
                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0 ) == MAP_FAILED)
@@ -7955,8 +7965,18 @@ NTSTATUS WINAPI NtMapUserPhysicalPages( void *addr, ULONG_PTR count, ULONG_PTR *
             }
         }
     }
+done:
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return status;
+}
+
+/***********************************************************************
+ *             NtMapUserPhysicalPages   (NTDLL.@)
+ */
+NTSTATUS WINAPI NtMapUserPhysicalPages( void *addr, ULONG_PTR count, ULONG_PTR *pfns )
+{
+    TRACE( "(%p, %lu, %p)\n", addr, count, pfns );
+    return map_user_physical_pages( addr, count, pfns, NULL );
 }
 
 struct gameos_page_copy_op
@@ -8314,13 +8334,17 @@ NTSTATUS WINAPI NtMapUserPhysicalPagesScatter( void **addrs, ULONG_PTR count, UL
 
     while (i < count)
     {
-        ULONG_PTR run = 1;
+        ULONG_PTR end = i + 1;
         if (!addrs[i]) { i++; continue; }
-        while (i + run < count && addrs[i + run] == (char *)addrs[i] + run * frame_size)
-            run++;
-        status = NtMapUserPhysicalPages( addrs[i], run, pfns ? &pfns[i] : NULL );
-        if (status) break;
-        i += run;
+        while (end < count && addrs[end] == (char *)addrs[i] + (end - i) * frame_size)
+            end++;
+        do
+        {
+            ULONG_PTR mapped;
+            status = map_user_physical_pages( addrs[i], end - i, pfns ? &pfns[i] : NULL, &mapped );
+            if (status) return status;
+            i += mapped;
+        } while (i < end);
     }
     return status;
 }

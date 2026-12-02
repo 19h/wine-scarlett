@@ -2226,6 +2226,63 @@ static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG 
     (*n_dirty)++;
 }
 
+void xs_diag_typed_upload(struct xs_resource *r, UINT32 index)
+{
+    UINT64 guest = 0, upload = 0;
+    xs_dev_lock_enter(&r->dev->lock);
+    if (r->mapped_upload_ptr && r->cpu_ptr)
+    {
+        bool readable = xs_linear_checksum(NULL, r->cpu_ptr, r->desc.Width, &guest)
+                && xs_linear_checksum(NULL, r->mapped_upload_ptr, r->desc.Width, &upload);
+        ERR("DIAG_BACKING f=%I64u index=%u va=%#I64x host=%#I64x tracked=%u width=%I64u"
+                " readable=%u checksum=%#I64x guest_hash=%#I64x upload_hash=%#I64x\n",
+                r->dev->dbg_present_count, index, r->xbox_va, r->host_va, !!r->typed_upload_prev,
+                r->desc.Width, readable, r->last_upload_checksum, guest, upload);
+    }
+    LeaveCriticalSection(&r->dev->lock);
+}
+
+/* Bindless typed views can be populated after the descriptor is created, and
+ * their consumer need never bind the individual slot on a command list. */
+static void xs_sync_typed_upload_views(struct xs_device *dev)
+{
+    struct xs_resource *r = dev->typed_upload_views;
+    struct xs_resource *views[128];
+    struct gameos_read_range ranges[ARRAY_SIZE(views)];
+    UINT32 count, i, total = 0, changed = 0;
+    UINT64 bytes = 0;
+    while (r)
+    {
+        for (count = 0; count < ARRAY_SIZE(views) && r; ++count, r = r->typed_upload_next)
+        {
+            views[count] = r;
+            ranges[count].address = (UINT_PTR)r->cpu_ptr;
+            ranges[count].size = r->desc.Width;
+        }
+        xs_query_read_ranges(ranges, count);
+        for (i = 0; i < count; ++i)
+        {
+            UINT64 checksum, size = ranges[i].readable;
+            struct xs_resource *view = views[i];
+            if (size == ~0ull) size = readable_bytes_at(view->cpu_ptr, view->desc.Width);
+            if (!size) continue;
+            bytes += size;
+            /* The upload heap may be write-combined BAR memory. Compare in
+             * ordinary CPU memory and only write the upload on a change. */
+            if (view->cpu_dirty || !xs_linear_checksum(NULL, view->cpu_ptr, size, &checksum)
+                    || checksum != view->last_upload_checksum)
+            {
+                view->cpu_dirty = !xs_linear_checksum(view->mapped_upload_ptr, view->cpu_ptr, size,
+                        &view->last_upload_checksum);
+                if (!view->cpu_dirty) ++changed;
+            }
+        }
+        total += count;
+    }
+    if (total && !(dev->dbg_present_count % 100) && getenv("XS_WATCH_TIMING"))
+        WARN("TYPED_UPLOAD f=%I64u views=%u bytes=%I64u changed=%u\n", dev->dbg_present_count, total, bytes, changed);
+}
+
 /* Single-pass adaptive flush for CPU-backed CreatePlacedResourceX / CreatePlacedRawSRV/UAVX resources:
  * - Syncs modified CPU-mapped placed buffers immediately.
  * - Collects dirty placed textures (up to cap) with pre-computed checksums & subresource residency masks
@@ -2243,6 +2300,7 @@ UINT32 xs_device_collect_dirty_placed_resources(struct xs_device *dev, struct xs
     now_ms = GetTickCount64();
 
     xs_dev_lock_enter(&dev->lock);
+    if (dev->typed_upload_views) xs_sync_typed_upload_views(dev);
     va_n = dev->va_count;
     cold_start = va_n ? (dev->placed_cold_cursor % va_n) : 0;
 
@@ -4328,6 +4386,13 @@ static void xs_raw_unlink_locked(struct xs_device *dev, struct xs_resource *r)
                 break;
             }
     r->raw_hash_next = NULL;
+    if (r->typed_upload_prev)
+    {
+        *r->typed_upload_prev = r->typed_upload_next;
+        if (r->typed_upload_next) r->typed_upload_next->typed_upload_prev = r->typed_upload_prev;
+        r->typed_upload_prev = NULL;
+        r->typed_upload_next = NULL;
+    }
     xs_vai_remove(&dev->raw_range_index, r->xbox_va, r->size_bytes, r, 0);
 
     i = r->raw_index;
@@ -5277,6 +5342,7 @@ void xs_device_release_raw_placed_resources(struct xs_device *dev)
         dev->raw_dirty_list = NULL;
     }
     dev->raw_placed_count = 0;
+    dev->typed_upload_views = NULL;
     if (dev->raw_range_index.ents) HeapFree(GetProcessHeap(), 0, dev->raw_range_index.ents);
     if (dev->raw_range_index.small_heads) VirtualFree(dev->raw_range_index.small_heads, 0, MEM_RELEASE);
     if (dev->raw_range_index.large_heads) VirtualFree(dev->raw_range_index.large_heads, 0, MEM_RELEASE);

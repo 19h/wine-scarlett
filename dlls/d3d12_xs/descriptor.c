@@ -69,6 +69,34 @@ static LONG g_next_heap_id = 0;
 
 static struct xs_desc_heap *xs_desc_get_detached_heap(struct xs_device *dev, D3D12_DESCRIPTOR_HEAP_TYPE type);
 
+/* A Scarlett constant-buffer view is four dwords. The title can copy them or
+ * inspect the address and record count before putting the view into a table. */
+static bool xs_is_native_cbv(const UINT32 *dw)
+{
+    return dw[3] == 0x2403cu && (dw[1] >> 16) == 16u;
+}
+
+static bool xs_is_cbv(const UINT32 *dw)
+{
+    return xs_is_native_cbv(dw) || dw[0] == XS_DESC_CBV_MAGIC;
+}
+
+static D3D12_CONSTANT_BUFFER_VIEW_DESC xs_decode_cbv(const UINT32 *dw)
+{
+    D3D12_CONSTANT_BUFFER_VIEW_DESC view;
+    if (xs_is_native_cbv(dw))
+    {
+        view.BufferLocation = dw[0] | ((UINT64)(dw[1] & 0xffffu) << 32);
+        view.SizeInBytes = min((UINT64)dw[2] * 16u, UINT_MAX);
+    }
+    else
+    {
+        view.BufferLocation = dw[1] | ((UINT64)dw[2] << 32);
+        view.SizeInBytes = dw[3];
+    }
+    return view;
+}
+
 static void stamp_shadow_token_at(struct xs_desc_heap *h, UINT32 idx, BYTE *detached_cpu_ptr,
         struct xs_desc_heap *snapshot_heap)
 {
@@ -80,34 +108,6 @@ static void stamp_shadow_token_at(struct xs_desc_heap *h, UINT32 idx, BYTE *deta
     gen = ++h->entries[idx].gen;
     if (!gen) gen = ++h->entries[idx].gen;
     slot_ptr = h->shadow_cpu + (SIZE_T)idx * h->xbox_inc;
-
-    /* 16-byte self-contained CBV token: fits inside a single 4-dword RDNA2 V# so even 16-byte
-     * CPU memcpy from a reused scratch CPU descriptor slot is 100% immune to clobbering. */
-    if (h->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
-            && h->entries[idx].kind == XS_DESC_CBV
-            && h->entries[idx].gpu_va && h->entries[idx].size_bytes)
-    {
-        UINT64 va = h->entries[idx].gpu_va;
-        UINT32 cbv_tok[4] = {
-            XS_DESC_CBV_MAGIC,
-            (UINT32)(va & 0xffffffffu),
-            (UINT32)(va >> 32),
-            h->entries[idx].size_bytes,
-        };
-        memcpy(slot_ptr, cbv_tok, sizeof(cbv_tok));
-        if (h->xbox_inc >= 32u)
-            memcpy(slot_ptr + sizeof(cbv_tok), zeros, sizeof(zeros));
-        if (detached_cpu_ptr)
-        {
-            memcpy(detached_cpu_ptr, cbv_tok, sizeof(cbv_tok));
-            if (h->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
-                memcpy(detached_cpu_ptr + sizeof(cbv_tok), zeros, sizeof(zeros));
-        }
-        h->entries[idx].mirrored_src_heap_id = 0;
-        h->entries[idx].mirrored_src_idx = 0;
-        h->entries[idx].mirrored_src_gen = 0;
-        return;
-    }
 
     /* For non-shader-visible CPU scratch heaps (SRV/UAV/Sampler), snapshot the host descriptor
      * into an immutable detached ring slot so memcpy'd tokens stay valid even if the title reuses
@@ -641,7 +641,7 @@ void xs_desc_flush_pending_pages(struct xs_device *dev, struct xs_desc_heap *h)
             {
                 const UINT32 *dw = (const UINT32 *)(h->shadow_cpu + (SIZE_T)(first + k) * h->xbox_inc);
                 /* Only slots the shadow knows; others may hold descriptors written directly to the host */
-                if (h->entries[first + k].kind == XS_DESC_EMPTY && dw[0] != XS_DESC_CBV_MAGIC && dw[0] != XS_DESC_TOKEN_MAGIC)
+                if (h->entries[first + k].kind == XS_DESC_EMPTY && !xs_is_cbv(dw) && dw[0] != XS_DESC_TOKEN_MAGIC)
                     continue;
                 xs_desc_sync_slot_locked(dev, h, first + k, true);
             }
@@ -725,10 +725,11 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
     const UINT32 *dw = (const UINT32 *)(dst_heap->shadow_cpu + (SIZE_T)idx * dst_heap->xbox_inc);
 
     xs_dbg_alias_check(dev, dst_heap, idx, host_idx);
-    if (dw[0] == XS_DESC_CBV_MAGIC && dst_heap->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+    if (dst_heap->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && xs_is_cbv(dw))
     {
-        UINT64 cbv_va = (UINT64)dw[1] | ((UINT64)dw[2] << 32);
-        UINT32 cbv_sz = dw[3];
+        D3D12_CONSTANT_BUFFER_VIEW_DESC view = xs_decode_cbv(dw);
+        UINT64 cbv_va = view.BufferLocation;
+        UINT32 cbv_sz = view.SizeInBytes;
         struct xs_desc_entry *de = &dst_heap->entries[idx];
         bool same_cbv = (!folded && de->kind == XS_DESC_CBV && de->gpu_va == cbv_va && de->size_bytes == cbv_sz);
         if (same_cbv && !restage_live)
@@ -770,6 +771,20 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
             de->staged_host_idx = host_idx;
             de->staged_pool_gen = cur_pool_gen;
             xs_desc_set_stride(dst_heap, host_idx, de->slot_meta ? de->slot_meta : XS_SLOT_META_RAW(16u, 0u, true));
+        }
+        else
+        {
+            D3D12_CPU_DESCRIPTOR_HANDLE dst = { dst_heap->host_cpu_start.ptr + (SIZE_T)host_idx * dst_heap->host_inc };
+            UINT32 gen = de->gen;
+            ID3D12Device2_CreateConstantBufferView(dev->host_dev, NULL, dst);
+            memset(de, 0, sizeof(*de));
+            de->gen = gen;
+            de->kind = XS_DESC_CBV;
+            de->gpu_va = cbv_va;
+            de->size_bytes = cbv_sz;
+            de->elem_stride = 16;
+            de->slot_meta = XS_SLOT_META_RAW(16u, 0u, true);
+            xs_desc_set_stride(dst_heap, host_idx, de->slot_meta);
         }
         return;
     }
@@ -1045,11 +1060,11 @@ static void xs_desc_scan_slot_range_locked(struct xs_device *dev, struct xs_desc
     for (; idx < end_idx; ++idx)
     {
         const UINT32 *dw = (const UINT32 *)(base + (SIZE_T)idx * inc);
-        if (dw[0] == XS_DESC_CBV_MAGIC && h->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        if (h->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && xs_is_cbv(dw))
         {
             const struct xs_desc_entry *de = &h->entries[idx];
-            UINT64 cbv_va = (UINT64)dw[1] | ((UINT64)dw[2] << 32);
-            if (de->kind != XS_DESC_CBV || de->gpu_va != cbv_va || de->size_bytes != dw[3])
+            D3D12_CONSTANT_BUFFER_VIEW_DESC view = xs_decode_cbv(dw);
+            if (de->kind != XS_DESC_CBV || de->gpu_va != view.BufferLocation || de->size_bytes != view.SizeInBytes)
                 xs_desc_sync_slot_locked(dev, h, idx, false);
         }
         else if (dw[0] == XS_DESC_TOKEN_MAGIC)
@@ -1898,61 +1913,30 @@ static bool xs_desc_resolve_or_alloc_cpu(struct xs_device *dev, D3D12_CPU_DESCRI
 void xs_desc_create_cbv(struct xs_device *dev, const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc,
         D3D12_CPU_DESCRIPTOR_HANDLE dst)
 {
-    struct xs_desc_heap *h = NULL;
-    UINT32 idx = 0;
-    D3D12_CPU_DESCRIPTOR_HANDLE host_dst = {0};
-    D3D12_CONSTANT_BUFFER_VIEW_DESC host_desc;
-    BYTE *detached_ptr = NULL;
+    struct xs_desc_heap *h;
+    UINT64 va, words[2];
+    UINT32 idx;
 
-    if (!xs_desc_resolve_or_alloc_cpu(dev, dst, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            &h, &idx, &host_dst, &detached_ptr))
+    if (!dev || !dst.ptr) return;
+    va = desc ? desc->BufferLocation : dev->m_NullConstantBufferAddress;
+    words[0] = va + (16ull << 48);
+    words[1] = (0x2403cull << 32) + (desc ? ((UINT64)desc->SizeInBytes + 15u) / 16u : 1u);
+    if (!xs_desc_resolve_cpu_in_heap(dev, dst, &h, &idx, NULL))
+    {
+        if (xs_ptr_is_writable((void *)dst.ptr, sizeof(words)))
+            memcpy((void *)dst.ptr, words, sizeof(words));
         return;
-
+    }
+    if (h->desc.Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) return;
+    if ((UINT_PTR)dst.ptr - (UINT_PTR)(h->shadow_cpu + (SIZE_T)idx * h->xbox_inc) > h->xbox_inc - sizeof(words))
+        return;
     EnterCriticalSection(&dev->desc_lock);
-    if (desc && desc->BufferLocation)
+    memcpy((void *)dst.ptr, words, sizeof(words));
+    if (dst.ptr == (UINT_PTR)(h->shadow_cpu + (SIZE_T)idx * h->xbox_inc))
     {
-        UINT64 off = 0;
-        UINT32 aligned_sz = desc->SizeInBytes ? ((desc->SizeInBytes + 255u) & ~255u) : 256u;
-        UINT32 host_idx = xs_desc_host_index(h, idx);
-        struct xs_resource *r = xs_va_lookup(dev, desc->BufferLocation, &off);
-        host_desc = *desc;
-        host_desc.SizeInBytes = aligned_sz;
-        host_desc.BufferLocation = xs_va_to_host_cbv_mirror(dev, desc->BufferLocation, aligned_sz);
-        ID3D12Device2_CreateConstantBufferView(dev->host_dev, &host_desc, host_dst);
-        h->entries[idx].kind = XS_DESC_CBV;
-        h->entries[idx].res = r;
-        h->entries[idx].gpu_va = desc->BufferLocation;
-        h->entries[idx].size_bytes = desc->SizeInBytes;
-        h->entries[idx].elem_stride = 16u;
-        h->entries[idx].typed_src_slot = 0u;
-        h->entries[idx].typed_tclass = XS_TCLASS_RAW;
-        h->entries[idx].slot_meta = XS_SLOT_META_RAW(16u, 0u, true);
-        h->entries[idx].is_buf_srv = false;
-        h->entries[idx].staged_host_va = host_desc.BufferLocation;
-        h->entries[idx].staged_host_sz = aligned_sz;
-        h->entries[idx].staged_host_idx = host_idx;
-        h->entries[idx].staged_pool_gen = xs_desc_host_pool_gen(h, host_idx);
-        xs_desc_set_stride(h, host_idx, h->entries[idx].slot_meta);
+        if (!++h->entries[idx].gen) ++h->entries[idx].gen;
+        xs_desc_sync_slot_locked(dev, h, idx, true);
     }
-    else
-    {
-        ID3D12Device2_CreateConstantBufferView(dev->host_dev, NULL, host_dst);
-        h->entries[idx].kind = XS_DESC_CBV;
-        h->entries[idx].res = NULL;
-        h->entries[idx].gpu_va = 0;
-        h->entries[idx].size_bytes = 0;
-        h->entries[idx].elem_stride = 16u;
-        h->entries[idx].typed_src_slot = 0u;
-        h->entries[idx].typed_tclass = XS_TCLASS_RAW;
-        h->entries[idx].slot_meta = XS_SLOT_META_RAW(16u, 0u, true);
-        h->entries[idx].is_buf_srv = false;
-        h->entries[idx].staged_host_va = 0;
-        h->entries[idx].staged_host_sz = 0;
-        h->entries[idx].staged_host_idx = 0;
-        h->entries[idx].staged_pool_gen = 0;
-        xs_desc_set_stride(h, xs_desc_host_index(h, idx), h->entries[idx].slot_meta);
-    }
-    stamp_shadow_token_at(h, idx, detached_ptr, NULL);
     LeaveCriticalSection(&dev->desc_lock);
 }
 
@@ -2979,8 +2963,10 @@ void xs_desc_copy_simple(struct xs_device *dev, UINT count,
                     de->staged_pool_gen = xs_desc_host_pool_gen(dh, dh_hi);
                 }
             }
-            if (dw[0] == XS_DESC_CBV_MAGIC)
+            if (dh->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && xs_is_cbv(dw))
             {
+                /* The title may have written these four words directly into the source heap. */
+                xs_desc_sync_slot_locked(dev, dh, di + k, false);
                 de->mirrored_src_heap_id = 0;
                 de->mirrored_src_idx = 0;
                 de->mirrored_src_gen = 0;
@@ -3019,21 +3005,22 @@ void xs_desc_copy_simple(struct xs_device *dev, UINT count,
             {
                 UINT32 sd[4];
                 memcpy(sd, (const void *)(uintptr_t)sk.ptr, sizeof(sd));
-                if (sd[0] == XS_DESC_CBV_MAGIC)
+                if (xs_is_cbv(sd))
                 {
+                    SIZE_T bytes = xs_ptr_is_readable((const void *)sk.ptr, inc) ? inc : sizeof(sd);
                     if (xs_desc_resolve_cpu_in_heap(dev, dk, &dkh, &dki, &hd))
                     {
                         EnterCriticalSection(&dev->desc_lock);
-                        memcpy(dkh->shadow_cpu + (SIZE_T)dki * dkh->xbox_inc, sd, sizeof(sd));
-                        if (dkh->xbox_inc >= 32u)
-                            memset(dkh->shadow_cpu + (SIZE_T)dki * dkh->xbox_inc + 16u, 0, 16u);
+                        memmove(dkh->shadow_cpu + (SIZE_T)dki * dkh->xbox_inc, (const void *)sk.ptr, bytes);
                         xs_desc_sync_slot_locked(dev, dkh, dki, true);
                         LeaveCriticalSection(&dev->desc_lock);
                     }
-                    else if (xs_ptr_is_writable((void *)(uintptr_t)dk.ptr, 16u))
+                    else if (xs_ptr_is_writable((void *)dk.ptr, bytes))
                     {
-                        memcpy((void *)(uintptr_t)dk.ptr, sd, sizeof(sd));
+                        memmove((void *)dk.ptr, (const void *)sk.ptr, bytes);
                     }
+                    else if (bytes > sizeof(sd) && xs_ptr_is_writable((void *)dk.ptr, sizeof(sd)))
+                        memcpy((void *)dk.ptr, sd, sizeof(sd));
                     continue;
                 }
             }

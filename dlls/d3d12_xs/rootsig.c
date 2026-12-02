@@ -65,6 +65,16 @@ void xs_root_sig_parse(struct xs_root_sig *rs, const BYTE *sanitized, SIZE_T siz
             UINT32 i, ud_off = 0, pc_off = 0, rd_bind = 0, tbl_idx = 0, next_set = 0;
             rs->num_params = d10->NumParameters;
             rs->num_static_samplers = d10->NumStaticSamplers;
+            for (i = 0; i < d10->NumStaticSamplers && i < ARRAY_SIZE(rs->static_samplers) && d10->pStaticSamplers; ++i)
+            {
+                const D3D12_STATIC_SAMPLER_DESC *ss = &d10->pStaticSamplers[i];
+                rs->static_samplers[i].filter = (UINT32)ss->Filter;
+                rs->static_samplers[i].addr_u = (UINT32)ss->AddressU;
+                rs->static_samplers[i].addr_v = (UINT32)ss->AddressV;
+                rs->static_samplers[i].addr_w = (UINT32)ss->AddressW;
+                rs->static_samplers[i].cmp_func = (UINT32)ss->ComparisonFunc;
+                rs->static_samplers[i].border_color = (UINT32)ss->BorderColor;
+            }
             rs->is_direct_indexed = !!(d10->Flags & (D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
                     | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED));
             if (rs->num_params)

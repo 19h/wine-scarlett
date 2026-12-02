@@ -307,6 +307,7 @@ struct spv_ctx
     UINT32 var_static_samplers[64];
     bool   used_descriptor_indexing;
     bool   used_subgroup_ops;
+    bool   used_quad_ops;
     bool   used_image_buffer;
     bool   used_sampled_1d;
     bool   used_image_1d;
@@ -886,6 +887,12 @@ static UINT32 emit_ds_shuffle(struct spv_ctx *c, UINT32 value, UINT32 lane)
     spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, result);
     spv_put(&c->sec_body, scope); spv_put(&c->sec_body, value); spv_put(&c->sec_body, lane);
     return emit_triop(c, SpvOpSelect, c->t_u32, active, result, const_u32(c, 0));
+}
+
+static UINT32 emit_quad_op(struct spv_ctx *c, UINT32 op, UINT32 type, UINT32 value, UINT32 index)
+{
+    c->used_quad_ops = true;
+    return emit_triop(c, op, type, const_u32(c, SpvScopeSubgroup), value, const_u32(c, index));
 }
 
 static void set_exec_bool_var(struct spv_ctx *c, UINT32 val_b)
@@ -4883,13 +4890,35 @@ static void emit_mubuf_format_store(struct spv_ctx *c, UINT8 sbase, UINT32 elem_
 static void prepare_dpp_src0(struct spv_ctx *c, const struct xs_gfx10_inst *in)
 {
     UINT32 scope = const_u32(c, SpvScopeSubgroup);
-    UINT32 lane = load_subgroup_lane_id(c);
-    UINT32 raw_x = rd_op_u32(c, in->src0, in->literal);
-    UINT32 src_lane = lane, in_bounds = 0, src_active = 0, valid = 0;
+    UINT32 lane, raw_x, src_lane, in_bounds = 0, src_active = 0, valid = 0;
     UINT32 safe_src, shuf, lane_mask = 0;
     bool zero_invalid = false;
     UINT8 row_mask = 0xfu, bank_mask = 0xfu;
 
+    /* With FI set, these full-mask permutations read the neighboring quad
+     * lane even if its guest EXEC bit is clear. A fragment quad operation
+     * also makes Vulkan provide helper invocations at primitive edges. */
+    if (c->prog->stage == XS_STAGE_PS && in->dpp_mode == 1 && in->dpp_fi && (in->dpp_ext >> 24) == 0xffu)
+    {
+        UINT32 ctrl = (in->dpp_ext >> 8) & 0x1ffu, direction;
+        switch (ctrl)
+        {
+            case 0xb1u: direction = 0; break; /* 1, 0, 3, 2 */
+            case 0x4eu: direction = 1; break; /* 2, 3, 0, 1 */
+            case 0x1bu: direction = 2; break; /* 3, 2, 1, 0 */
+            default: direction = 3; break;
+        }
+        if (direction < 3)
+        {
+            c->dpp_src0_val = emit_quad_op(c, SpvOpGroupNonUniformQuadSwap, c->t_u32,
+                    rd_op_u32(c, in->src0, in->literal), direction);
+            c->dpp_lane_mask = 0;
+            return;
+        }
+    }
+
+    lane = src_lane = load_subgroup_lane_id(c);
+    raw_x = rd_op_u32(c, in->src0, in->literal);
     c->used_subgroup_ops = true;
 
     if (in->dpp_mode == 2) /* DPP8 (0xe9 / 0xea) */
@@ -8949,10 +8978,26 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
         UINT32 dv = (in->dst >= GFX10_OP_VGPR0) ? (in->dst - GFX10_OP_VGPR0) : 0u;
         if (in->op == 0x35u) /* ds_swizzle_b32 (cross-lane shuffle, no LDS needed) */
         {
-            UINT32 my_lane = load_subgroup_lane_id(c);
-            UINT32 x = rd_v_u32(c, in->vaddr);
             UINT32 off = (UINT32)in->offset & 0xffffu;
-            UINT32 src_lane;
+            UINT32 quad_index = off & 3u;
+            UINT32 my_lane, x, src_lane;
+
+            if (c->prog->stage == XS_STAGE_PS && (off & 0x8000u) && (off & 0xffu) == quad_index * 0x55u)
+            {
+                UINT32 exec = load_exec_bool(c);
+                UINT32 value = emit_quad_op(c, SpvOpGroupNonUniformQuadBroadcast, c->t_u32,
+                        rd_v_u32(c, in->vaddr), quad_index);
+                if (exec != c->c_true)
+                {
+                    UINT32 active = emit_quad_op(c, SpvOpGroupNonUniformQuadBroadcast, c->t_bool, exec, quad_index);
+                    value = emit_triop(c, SpvOpSelect, c->t_u32, active, value, const_u32(c, 0));
+                }
+                wr_v_u32(c, dv, value);
+                break;
+            }
+
+            my_lane = load_subgroup_lane_id(c);
+            x = rd_v_u32(c, in->vaddr);
             if (off & 0x8000u)
             {
                 UINT32 sel = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, my_lane, const_u32(c, 3));
@@ -13167,6 +13212,8 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
         add_cap(c, SpvCapabilityGroupNonUniformBallot);
         add_cap(c, SpvCapabilityGroupNonUniformShuffle);
     }
+    if (c->used_quad_ops)
+        add_cap(c, SpvCapabilityGroupNonUniformQuad);
     if (c->used_descriptor_indexing)
     {
         add_cap(c, SpvCapabilityUniformBufferArrayDynamicIndexing);

@@ -68,8 +68,10 @@ python3 tools/xs-replay/pack-uploads.py pack \
 
 Keep `wine-packed.gfxr` and `wine-packed.uploads.gfxa` together with their
 original names. The main trace uses GFXReconstruct's existing asset references
-to replay each upload in order. The packer checks matching blocks byte for
-byte before reusing them. The limit covers both output files. Check the packed
+to replay each upload in order. The packer keeps each recording thread ID in
+its reference, where expansion can restore it. Vulkan replay ignores that ID,
+so the packer compares the remaining bytes before sharing an upload across
+threads. The limit covers both output files. Check the packed
 trace with the pinned `gfxrecon-info` before starting replay.
 
 The same pack command accepts an existing trace. For a trace with a truncated

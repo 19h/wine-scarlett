@@ -7,8 +7,12 @@ Vulkan work that Wine submitted, so testing changes to uploads, descriptors,
 or command recording requires capturing those changes through Wine.
 
 The capture and replay tools were exercised with GFXReconstruct
-`4401228c791b11fb7ea15b93795cbd1e938307c0` on native Wayland. Build the Vulkan
-layer, its JSON manifest, and the `gfxrecon-replay`, `gfxrecon-info`,
+`4401228c791b11fb7ea15b93795cbd1e938307c0` on native Wayland. Apply
+`gfxreconstruct-trim.diff` to that revision before building the Vulkan layer.
+It lets the layer take a trim snapshot while a concurrent Vulkan wait is
+pending. It also copies mapped memory into system RAM before passing it to
+the compressor, which reduces repeated reads from uncached GPU memory.
+Build the Vulkan layer, its JSON manifest, and the `gfxrecon-replay`, `gfxrecon-info`,
 `gfxrecon-extract`, and `gfxrecon-convert` targets. The runner uses Python
 3.11 or later, ImageMagick for live screenshot comparison, and SPIRV-Tools
 for replacement validation. Keep traces, screenshots, and shader corpora in
@@ -27,11 +31,13 @@ Set these variables for the title process. Create the request file once the
 desired shot is visible. The trigger consumes it, and GFXReconstruct starts
 at the next presentation boundary. Use `gfxrecon-info` to check the original
 frame numbers and verify the number of captured presents. The trace writer
-appends `_trim_trigger` to the file name.
+appends `_trim_trigger` to the file name. Keep the loaded layer file at a
+stable path for the entire capture. The trigger must resolve the loaded copy.
 
 ```sh
 VK_LAYER_PATH="$gfxrecon_build/layer"
 VK_INSTANCE_LAYERS=VK_LAYER_LUNARG_gfxreconstruct
+GFXRECON_MEMORY_TRACKING_MODE=unassisted
 GFXRECON_CAPTURE_TRIGGER=F10
 GFXRECON_CAPTURE_TRIGGER_FRAMES=2
 GFXRECON_CAPTURE_COMPRESSION_TYPE=ZSTD

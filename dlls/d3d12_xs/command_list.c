@@ -450,7 +450,7 @@ static void xs_dump_pass_slots(struct xs_cmd_list *cl, LONG seq)
             if (i == input_table && j == input_slot && e->res)
             {
                 struct xs_resource *r = e->res;
-                xs_dump_note_target(cl->dev, r, r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? 'B' : 'S');
+                xs_dump_note_target(cl->dev, r, r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? 'I' : 'S');
                 WARN("DUMP_INPUT n=%ld t%u+%u res=%p va=%#I64x cpu=%p size=%I64u tiled=%u layout=%#x"
                         " uploaded=%u/%u base_mip=%u checksum=%#I64x dirty=%u\n",
                         (long)seq, i, j, r, r->xbox_va, r->cpu_ptr, r->size_bytes, r->is_tiled, r->xg_layout,

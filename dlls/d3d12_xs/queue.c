@@ -1895,11 +1895,12 @@ static bool xs_dump_frame_wanted(struct xs_device *dev, UINT64 frame)
     return false;
 }
 
-void xs_dump_note_target(struct xs_device *dev, struct xs_resource *res, char kind)
+void xs_dump_note_target(struct xs_device *dev, struct xs_resource *res, char kind, bool selected)
 {
     LONG i;
     /* A = indirect arguments, B = small buffers from the requested descriptor tables. */
     if (!dev || !res || !dev->dump_collect || !res->host_res
+            || (!selected && getenv("XS_DUMP_PASSES"))
             || (res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && kind != 'A' && kind != 'B' && kind != 'I')) return;
     AcquireSRWLockExclusive(&dev->dump_set_lock);
     if (!dev->dump_collect)
@@ -2105,7 +2106,7 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
         if (q->dev->dump_owner == q)
         {
             if (plane_count && planes && planes[0].ResourceCount && planes[0].ppResources)
-                xs_dump_note_target(q->dev, planes[0].ppResources[0], 'P');
+                xs_dump_note_target(q->dev, planes[0].ppResources[0], 'P', true);
             xs_dump_end_collection(q->dev);
             xs_dump_targets(q);
             xs_dump_release_targets(q->dev);

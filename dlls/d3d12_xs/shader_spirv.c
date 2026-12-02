@@ -715,6 +715,10 @@ static UINT32 emit_binop(struct spv_ctx *c, UINT32 op, UINT32 tid, UINT32 a, UIN
     spv_put(&c->sec_body, id);
     spv_put(&c->sec_body, a);
     spv_put(&c->sec_body, b);
+    /* Each native arithmetic instruction rounds before its result can be reused.
+     * The fused guest opcodes use GLSLstd450Fma explicitly. */
+    if (op == SpvOpFAdd || op == SpvOpFSub || op == SpvOpFMul || op == SpvOpFDiv)
+        add_decor(c, id, SpvDecorationNoContraction);
     return id;
 }
 
@@ -1440,7 +1444,6 @@ static UINT32 ensure_fn_mul_legacy(struct spv_ctx *c)
         spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl);
         z = emit_binop(c, SpvOpLogicalOr, c->t_bool, emit_f32_is_zero(c, pa), emit_f32_is_zero(c, pb));
         prod = emit_binop(c, SpvOpFMul, c->t_f32, pa, pb);
-        add_decor(c, prod, SpvDecorationNoContraction);
         res = emit_triop(c, SpvOpSelect, c->t_f32, z, const_f32_bits(c, 0u), prod);
         spv_op(&c->sec_body, SpvOpReturnValue, 2); spv_put(&c->sec_body, res);
         spv_op(&c->sec_body, SpvOpFunctionEnd, 1);
@@ -5285,9 +5288,7 @@ static void emit_vop2_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sd
         else
         {
             UINT32 prod = (op == 0x06u) ? emit_f32_mul_legacy(c, fa, fb) : emit_binop(c, SpvOpFMul, c->t_f32, fa, fb);
-            if (op == 0x1fu) add_decor(c, prod, SpvDecorationNoContraction);
             res_f = emit_binop(c, SpvOpFAdd, c->t_f32, prod, fr);
-            add_decor(c, res_f, SpvDecorationNoContraction);
         }
         wr_v_f32(c, dst_v, apply_f32_omod_clamp(c, res_f, omod, clamp));
         break;
@@ -5298,9 +5299,7 @@ static void emit_vop2_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sd
         fa = rd_op_f32(c, src0, lit, false, false);
         fb = rd_op_f32(c, src1, lit, false, false);
         prod = emit_binop(c, SpvOpFMul, c->t_f32, fa, const_f32_bits(c, lit));
-        add_decor(c, prod, SpvDecorationNoContraction);
         sum = emit_binop(c, SpvOpFAdd, c->t_f32, prod, fb);
-        add_decor(c, sum, SpvDecorationNoContraction);
         wr_v_f32(c, dst_v, sum);
         break;
     }
@@ -5315,9 +5314,7 @@ static void emit_vop2_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sd
         fa = rd_op_f32(c, src0, lit, false, false);
         fb = rd_op_f32(c, src1, lit, false, false);
         prod = emit_binop(c, SpvOpFMul, c->t_f32, fa, fb);
-        add_decor(c, prod, SpvDecorationNoContraction);
         sum = emit_binop(c, SpvOpFAdd, c->t_f32, prod, const_f32_bits(c, lit));
-        add_decor(c, sum, SpvDecorationNoContraction);
         wr_v_f32(c, dst_v, sum);
         break;
     }
@@ -7468,9 +7465,7 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 else
                 {
                     UINT32 prod = (in->op == 0x140u) ? emit_f32_mul_legacy(c, fa, fb) : emit_binop(c, SpvOpFMul, c->t_f32, fa, fb);
-                    if (in->op == 0x141u) add_decor(c, prod, SpvDecorationNoContraction);
                     res_f = emit_binop(c, SpvOpFAdd, c->t_f32, prod, fc);
-                    add_decor(c, res_f, SpvDecorationNoContraction);
                 }
                 wr_v_f32(c, dv, apply_f32_omod_clamp(c, res_f, in->omod, in->clamp));
                 break;

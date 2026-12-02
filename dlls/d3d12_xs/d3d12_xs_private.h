@@ -300,6 +300,7 @@ struct xs_desc_entry
     UINT32              srv_stride;
     UINT32              elem_stride;
     UINT32              slot_meta; /* packed XS_SLOT_META_RAW / XS_SLOT_META_TYPED */
+    UINT32              buffer_records; /* Scarlett V# NUM_RECORDS, in bytes for raw views */
     UINT32              typed_src_slot; /* 1-based slot in dev->typed_src_heap (0 = not typed) */
     UINT8               typed_tclass;   /* XS_TCLASS_* (0=raw, 1=float/norm/srgb, 2=uint, 3=sint) */
     UINT32              srv_buf_flags;
@@ -371,9 +372,10 @@ struct xs_typed_twin
 #define XS_DESC_NULL_PAGE     ((XS_DESC_TYPED_BASE >> XS_DESC_PAGE_SHIFT) - 1u)
 #define XS_DESC_POOL_PAGES    (XS_DESC_NULL_PAGE - XS_DESC_RING_PAGE0)
 #define XS_DESC_MAX_XBOX_PAGES 8192u /* covers Xbox heaps up to 2M descriptors */
-/* stride buffer: [0, STRIDE_SLOT) strides | page table (Xbox page -> host page) | reverse (host pool page -> Xbox page, +1 null) */
+/* Slot metadata, forward and reverse page tables, then NUM_RECORDS for the primary slots. */
 #define XS_DESC_REV_BASE      (XS_DESC_STRIDE_SLOT + XS_DESC_MAX_XBOX_PAGES)
-#define XS_DESC_STRIDE_ELEMS  (XS_DESC_REV_BASE + XS_DESC_POOL_PAGES + 1u)
+#define XS_DESC_RECORDS_BASE  (XS_DESC_REV_BASE + XS_DESC_POOL_PAGES + 1u)
+#define XS_DESC_STRIDE_ELEMS  (XS_DESC_RECORDS_BASE + XS_DESC_TYPED_BASE)
 
 /* Where a descriptor entry that names a host copy of a raw title texture lives: a slot the title addresses directly
  * (below the ring base of a paged heap, or any slot of another heap of the title), a slot of the paged ring whose

@@ -2038,8 +2038,8 @@ static void WINAPI xs_cl_CopyTextureRegion(struct xs_cmd_list *cl, const D3D12_T
         UINT x, UINT y, UINT z, const D3D12_TEXTURE_COPY_LOCATION *src, const D3D12_BOX *box)
 {
     D3D12_TEXTURE_COPY_LOCATION d, s;
+    static LONG s_ctr_log;
     xs_cl_cmd_mark(cl, "CopyTextureRegion");
-    static LONG s_ctr_log = 0;
     dbg_bc_site(cl, 6);
     if (!cl->host_cl || !dst || !src) return;
     d = *dst;
@@ -2065,8 +2065,30 @@ static void WINAPI xs_cl_CopyTextureRegion(struct xs_cmd_list *cl, const D3D12_T
         /* texture -> title-memory buffer: the title reads the result at its own address (XS_NO_READBACK=1: as before) */
         struct xs_resource *dr = (struct xs_resource *)dst->pResource, *sr = (struct xs_resource *)src->pResource;
         static int s_off = -1;
+        static int meter_trace = -1;
         static LONG s_tb_logs;
         if (s_off < 0) s_off = getenv("XS_NO_READBACK") ? 1 : 0;
+        if (meter_trace < 0) meter_trace = getenv("XS_EXPOSURE_TRACE") != NULL;
+        if (meter_trace && d.pResource && s.pResource && dr && sr
+                && d.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT
+                && s.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX
+                && dr->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+                && sr->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && sr->desc.Height == 1 && (sr->desc.Width == 1 || sr->desc.Width == 5)
+                && d.PlacedFootprint.Footprint.Format == DXGI_FORMAT_R32G32B32A32_FLOAT
+                && !box && !y && !z)
+        {
+            UINT bytes = sr->desc.Width * 16;
+            UINT64 offset = d.PlacedFootprint.Offset + (UINT64)x * 16;
+            if (offset >= d.PlacedFootprint.Offset && offset < (1ull << 55) && offset <= dr->desc.Width
+                    && bytes <= dr->desc.Width - offset)
+            {
+                __atomic_store_n(&dr->dbg_meter_copy, (offset << 8) | bytes, __ATOMIC_RELAXED);
+                WARN("METER_COPY f=%I64u va=%#I64x src=%p offset=%I64u bytes=%u type=%u page=%u\n",
+                        cl->dev->dbg_present_count, dr->xbox_va, sr, offset, bytes,
+                        dr->heap_props.Type, dr->heap_props.CPUPageProperty);
+            }
+        }
         if (dr && sr && dr->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
                 && sr->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && InterlockedIncrement(&s_tb_logs) <= 12)
             WARN("texture to buffer copy: dst %p (va=%#I64x cpu=%p width=%I64u placed=%u) type=%u <- src %p (%I64ux%u fmt=%u) type=%u host=%p/%p\n",

@@ -4800,6 +4800,23 @@ static HRESULT WINAPI xs_res_Map(struct xs_resource *r, UINT subres, const D3D12
     if (r->host_res)
     {
         HRESULT hr = ID3D12Resource_Map(r->host_res, subres, read_range, ppData);
+        UINT64 info = __atomic_load_n(&r->dbg_meter_copy, __ATOMIC_RELAXED);
+        if (info)
+        {
+            UINT64 offset = info >> 8;
+            UINT bytes = info & 0xff;
+            UINT32 data[20] = {0};
+            bool sampled = SUCCEEDED(hr) && *ppData && !subres && bytes <= sizeof(data)
+                    && (!read_range || (read_range->Begin <= offset && read_range->End >= offset + bytes));
+            if (sampled) memcpy(data, (const BYTE *)*ppData + offset, bytes);
+            WARN("METER_MAP f=%I64u va=%#I64x sub=%u hr=%#x offset=%I64u bytes=%u sampled=%u"
+                    " words=[%08x %08x %08x %08x | %08x %08x %08x %08x | %08x %08x %08x %08x"
+                    " | %08x %08x %08x %08x | %08x %08x %08x %08x]\n",
+                    r->dev->dbg_present_count, r->xbox_va, subres, (unsigned)hr, offset, bytes, sampled,
+                    data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
+                    data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15],
+                    data[16], data[17], data[18], data[19]);
+        }
         if (SUCCEEDED(hr)) return hr;
     }
     if (!r->cpu_ptr)

@@ -583,6 +583,7 @@ static void xs_dump_pass(struct xs_cmd_list *cl)
 static bool ensure_host_pso_bound(struct xs_cmd_list *cl)
 {
     ID3D12PipelineState *hp;
+    UINT32 quad_mask = 0xf;
     bool want_rect;
     if (!cl->host_cl || !cl->cur_pso) return false;
     if (cl->dev && cl->dev->dump_collect) xs_dump_pass(cl);
@@ -631,13 +632,21 @@ static bool ensure_host_pso_bound(struct xs_cmd_list *cl)
     }
     want_rect = (cl->cur_topology == 17u && !cl->cur_pso->is_compute
             && !cl->cur_pso->is_mesh && !cl->cur_pso->has_rect_gs && !cl->cur_pso->gs.data);
-    hp = want_rect ? xs_pso_materialize_rect(cl->cur_pso) : xs_pso_materialize(cl->cur_pso);
+    if (cl->disabled_quad_samples && !cl->cur_pso->is_compute && cl->cur_pso->gfx_desc.SampleDesc.Count <= 1)
+    {
+        UINT64 mask = ~cl->disabled_quad_samples;
+        /* Each 2x2 pixel contributes 16 bits. Single-sample draws use bit zero of each group. */
+        quad_mask = ((mask >> 0) & 1u) | ((mask >> 15) & 2u) | ((mask >> 30) & 4u) | ((mask >> 45) & 8u);
+        if (!quad_mask) return false;
+    }
+
+    hp = quad_mask < 0xf ? xs_pso_materialize_quad(cl->cur_pso, want_rect, quad_mask) : NULL;
+    if (!hp) hp = want_rect ? xs_pso_materialize_rect(cl->cur_pso) : xs_pso_materialize(cl->cur_pso);
     if (!hp) return false;
-    if (!cl->pso_bound_on_host || cl->rect_pso_bound_on_host != want_rect)
+    if (cl->bound_host_pso != hp)
     {
         ID3D12GraphicsCommandList6_SetPipelineState(cl->host_cl, hp);
-        cl->pso_bound_on_host = true;
-        cl->rect_pso_bound_on_host = want_rect;
+        cl->bound_host_pso = hp;
     }
     xs_dbg_gfx_probe(cl);
     xs_dbg_page_validate(cl);
@@ -895,8 +904,8 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
     cl->bound_smp_heap = NULL;
     cl->gfx_ud_dirty = false;
     cl->cmp_ud_dirty = false;
-    cl->pso_bound_on_host = false;
-    cl->rect_pso_bound_on_host = false;
+    cl->bound_host_pso = NULL;
+    cl->disabled_quad_samples = 0;
     cl->cur_topology = 0;
     cl->cur_viewport_count = 0;
     cl->cur_scissor_count = 0;
@@ -946,8 +955,7 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
     if (init_pso && init_pso->host_pso)
     {
         host_pso = init_pso->host_pso;
-        cl->pso_bound_on_host = true;
-        cl->rect_pso_bound_on_host = false;
+        cl->bound_host_pso = init_pso->host_pso;
     }
     if (!cl->host_cl && cl->host_detached)
     {
@@ -977,8 +985,8 @@ static void WINAPI xs_cl_ClearState(struct xs_cmd_list *cl, struct xs_pso *pso)
     cl->cur_cmp_rs = NULL;
     cl->bound_srv_heap = NULL;
     cl->bound_smp_heap = NULL;
-    cl->pso_bound_on_host = false;
-    cl->rect_pso_bound_on_host = false;
+    cl->bound_host_pso = NULL;
+    cl->disabled_quad_samples = 0;
     cl->cur_topology = 0;
     cl->gfx_roots_clobbered = false;
     cl->cmp_roots_clobbered = false;
@@ -2225,13 +2233,12 @@ static void WINAPI xs_cl_OMSetStencilRef(struct xs_cmd_list *cl, UINT ref)
 static void WINAPI xs_cl_SetPipelineState(struct xs_cmd_list *cl, struct xs_pso *pso)
 {
     cl->cur_pso = pso;
-    cl->pso_bound_on_host = false;
-    cl->rect_pso_bound_on_host = false;
+    cl->bound_host_pso = NULL;
     if (cl->host_cl && pso && pso->host_pso
             && !(cl->cur_topology == 17u && !pso->is_compute && !pso->is_mesh && !pso->has_rect_gs && !pso->gs.data))
     {
         ID3D12GraphicsCommandList6_SetPipelineState(cl->host_cl, pso->host_pso);
-        cl->pso_bound_on_host = true;
+        cl->bound_host_pso = pso->host_pso;
     }
 }
 
@@ -2266,8 +2273,7 @@ static void xs_cl_restore_after_twin_pass(struct xs_cmd_list *cl)
         ID3D12GraphicsCommandList6_SetGraphicsRootSignature(cl->host_cl, cl->cur_gfx_rs->host_rs);
     if (cl->cur_gfx_rs) cl->gfx_roots_clobbered = true;
     if (cl->cur_cmp_rs) cl->cmp_roots_clobbered = true;
-    cl->pso_bound_on_host = false;
-    cl->rect_pso_bound_on_host = false;
+    cl->bound_host_pso = NULL;
 
     if (cl->cur_host_rtv_count || cl->cur_has_host_dsv)
         ID3D12GraphicsCommandList6_OMSetRenderTargets(cl->host_cl, cl->cur_host_rtv_count,
@@ -3706,7 +3712,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                     xs_cl_prepare_compute_roots(cl);
                 else
                     xs_cl_prepare_graphics_roots(cl);
-                cl->pso_bound_on_host = false;
+                cl->bound_host_pso = NULL;
                 if (!ensure_host_pso_bound(cl))
                     return;
 
@@ -4284,6 +4290,11 @@ static HRESULT WINAPI xs_dma_LZDecompressMemoryX(struct xs_cmd_list *cl, D3D12_G
     return S_OK;
 }
 
+static void WINAPI xs_cl_OMSetSampleMaskX(struct xs_cmd_list *cl, UINT64 mask)
+{
+    cl->disabled_quad_samples = ~mask;
+}
+
 static void WINAPI xs_cl_nop_void(struct xs_cmd_list *cl) {}
 
 /* SyncTopOfPipeX / SyncBottomOfPipeX(SyncFlags, ControlFlags, BaseAddress, SizeInBytes) (GDK d3d12_xs.h): wait for
@@ -4318,8 +4329,7 @@ static void xs_cl_replay_state(struct xs_cmd_list *cl)
     if (cl->bound_srv_heap && cl->bound_srv_heap->host_heap) heaps[n++] = cl->bound_srv_heap->host_heap;
     if (cl->bound_smp_heap && cl->bound_smp_heap->host_heap) heaps[n++] = cl->bound_smp_heap->host_heap;
     if (n) ID3D12GraphicsCommandList6_SetDescriptorHeaps(cl->host_cl, n, heaps);
-    cl->pso_bound_on_host = false;
-    cl->rect_pso_bound_on_host = false;
+    cl->bound_host_pso = NULL;
     /* the signatures now (a root argument the title sets next goes straight to the host list), the arguments at
      * the next draw / dispatch */
     if (cl->cur_cmp_rs && cl->cur_cmp_rs->host_rs)
@@ -4600,7 +4610,7 @@ static const void * const g_xs_gfx_cl_vtbl[150] =
     xs_cl_ResetX,                          /* [139] +0x458 */
     xs_cl_ResourceBarrierX,                /* [140] +0x460 */
     xs_cl_nop_void,                        /* [141] SetShaderScratchSpaceX */
-    xs_cl_nop_void,                        /* [142] OMSetSampleMaskX */
+    xs_cl_OMSetSampleMaskX,                /* [142] OMSetSampleMaskX */
     xs_cl_nop_void,                        /* [143] WritePRTLODStatisticsX */
     xs_cl_nop_hr,                          /* [144] EnableLiveDebuggingX */
     xs_cl_nop_void,                        /* [145] SetComputeShaderLaunchParametersX */

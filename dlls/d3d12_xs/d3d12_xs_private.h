@@ -967,6 +967,10 @@ struct xs_shader_blob
     SIZE_T size;
 };
 
+/* Shader translation options carried alongside the A8 render-target mask. */
+#define XS_SHADER_QUAD_MASK_SHIFT 8
+#define XS_SHADER_QUAD_MASK_FLAGS (0xfu << XS_SHADER_QUAD_MASK_SHIFT)
+
 static inline UINT32 xs_blob_tag(const struct xs_shader_blob *b)
 {
     const BYTE *p = b ? (const BYTE *)b->data : NULL;
@@ -1009,6 +1013,9 @@ struct xs_pso
     struct xs_shader_blob            vs, ps, hs, ds, gs, cs, ms, as;
     ID3D12PipelineState             *host_pso;
     ID3D12PipelineState             *host_rect_pso;
+    UINT8                            quad_pixel_mask;
+    SRWLOCK                          quad_variant_lock;
+    struct xs_pso                   *quad_variants[14];
     CRITICAL_SECTION                 compile_lock;
 };
 C_ASSERT(offsetof(struct xs_pso, m_Packet) == 0x10);
@@ -1128,8 +1135,8 @@ struct xs_cmd_list
     DXGI_FORMAT                  cur_ib_fmt;
     bool                         host_ib_set;      /* the host list has a usable index buffer bound */
     bool                         is_recording;
-    bool                         pso_bound_on_host;
-    bool                         rect_pso_bound_on_host;
+    ID3D12PipelineState          *bound_host_pso;
+    UINT64                       disabled_quad_samples;
     struct {
         char   kind;
         UINT32 a, b, c;
@@ -1407,6 +1414,7 @@ HRESULT xs_pso_create_compute(struct xs_device *dev, const D3D12_COMPUTE_PIPELIN
 HRESULT xs_pso_create_stream(struct xs_device *dev, const D3D12_PIPELINE_STATE_STREAM_DESC *desc, REFIID riid, void **out);
 ID3D12PipelineState *xs_pso_materialize(struct xs_pso *pso);
 ID3D12PipelineState *xs_pso_materialize_rect(struct xs_pso *pso);
+ID3D12PipelineState *xs_pso_materialize_quad(struct xs_pso *pso, bool rect, UINT32 quad_mask);
 void xs_device_on_frame_present(struct xs_device *dev);
 bool xs_device_ensure_indirect_clamp(struct xs_device *dev);
 ID3D12PipelineState *xs_device_get_depth_copy_pso(struct xs_device *dev, bool is_u16,

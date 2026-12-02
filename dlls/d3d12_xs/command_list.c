@@ -444,9 +444,10 @@ static void xs_dump_pass_slots(struct xs_cmd_list *cl, LONG seq)
             {
                 struct xs_resource *r = e->res;
                 xs_dump_note_target(cl->dev, r, r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? 'I' : 'S', true);
-                WARN("DUMP_INPUT n=%ld t%u+%u res=%p va=%#I64x cpu=%p size=%I64u tiled=%u layout=%#x"
+                WARN("DUMP_INPUT n=%ld t%u+%u res=%p va=%#I64x cpu=%p size=%I64u view=%u staged=%u tiled=%u layout=%#x"
                         " uploaded=%u/%u base_mip=%u checksum=%#I64x dirty=%u\n",
-                        (long)seq, i, j, r, r->xbox_va, r->cpu_ptr, r->size_bytes, r->is_tiled, r->xg_layout,
+                        (long)seq, i, j, r, r->xbox_va, r->cpu_ptr, r->size_bytes, e->size_bytes,
+                        e->staged_host_sz, r->is_tiled, r->xg_layout,
                         r->uploaded_subres_count, r->xg_sub_count, r->host_base_mip, r->last_upload_checksum, r->cpu_dirty);
                 if (r->cpu_ptr && r->size_bytes && r->size_bytes <= (1u << 20))
                 {

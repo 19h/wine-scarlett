@@ -22,6 +22,7 @@
 #include "../xg_xs/xg_xs_private.h"
 #include "wine/exception.h"
 #include "wine/gameos_memory.h"
+#include "wine/vulkan.h"
 #ifdef __x86_64__
 #include <immintrin.h> /* AES rounds of xs_hash128 */
 #endif
@@ -2439,6 +2440,73 @@ static void xs_try_enable_uav_write_watch(struct xs_resource *r)
 /* Watched buffers are processed under the device's upload lock. */
 static __thread bool xs_watch_count_traffic;
 
+typedef HRESULT (CDECL *xs_copy_regions_fn)(ID3D12GraphicsCommandList *, ID3D12Resource *,
+        ID3D12Resource *, unsigned int, const VkBufferCopy *);
+
+struct xs_watch_copy_batch
+{
+    xs_copy_regions_fn copy_regions;
+    ID3D12GraphicsCommandList *list;
+    ID3D12Resource *dst, *src;
+    UINT32 count, commands, regions_recorded;
+    VkBufferCopy regions[128];
+};
+
+static __thread struct xs_watch_copy_batch *xs_watch_copies;
+
+static xs_copy_regions_fn xs_watch_copy_regions_fn(void)
+{
+    static int enabled = -1;
+    static xs_copy_regions_fn fn;
+    if (enabled < 0)
+    {
+        HMODULE module = getenv("XS_UPLOAD_BATCH") ? GetModuleHandleW(L"wined3d.dll") : NULL;
+        if (module) fn = (xs_copy_regions_fn)GetProcAddress(module, "vkd3d_copy_buffer_regions");
+        enabled = fn != NULL;
+    }
+    return fn;
+}
+
+static void xs_flush_watch_copies(struct xs_watch_copy_batch *batch)
+{
+    UINT32 i;
+    if (!batch->count) return;
+    if (batch->count == 1 || FAILED(batch->copy_regions(batch->list,
+            batch->dst, batch->src, batch->count, batch->regions)))
+    {
+        for (i = 0; i < batch->count; ++i)
+        {
+            const VkBufferCopy *region = &batch->regions[i];
+            ID3D12GraphicsCommandList_CopyBufferRegion(batch->list, batch->dst, region->dstOffset,
+                    batch->src, region->srcOffset, region->size);
+        }
+        batch->commands += batch->count;
+    }
+    else ++batch->commands;
+    batch->regions_recorded += batch->count;
+    batch->count = 0;
+}
+
+static void xs_record_watch_copy(ID3D12GraphicsCommandList *list, ID3D12Resource *dst, UINT64 dst_offset,
+        ID3D12Resource *src, UINT64 src_offset, UINT64 size)
+{
+    struct xs_watch_copy_batch *batch = xs_watch_copies;
+    if (batch)
+    {
+        if (batch->count)
+        {
+            const VkBufferCopy *last = &batch->regions[batch->count - 1];
+            if (batch->dst != dst || batch->src != src || batch->count == ARRAY_SIZE(batch->regions)
+                    || last->dstOffset + last->size > dst_offset)
+                xs_flush_watch_copies(batch);
+        }
+        batch->dst = dst;
+        batch->src = src;
+        batch->regions[batch->count++] = (VkBufferCopy){src_offset, dst_offset, size};
+    }
+    else ID3D12GraphicsCommandList_CopyBufferRegion(list, dst, dst_offset, src, src_offset, size);
+}
+
 #define XS_UAV_UPLOAD_RUN_MAX (4u * 1024 * 1024)
 
 static void xs_uav_emit_run(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
@@ -2475,7 +2543,7 @@ static void xs_uav_emit_run(struct xs_device *dev, ID3D12GraphicsCommandList *ho
             && getenv("XS_DUMP_FRAME"))
         WARN("UAV_EMIT f=%I64u res=%p [%#I64x..%#I64x) len=%I64u aligned=%#I64x\n",
                 dev->dbg_present_count, res, run_start, run_end, rlen, aligned);
-    ID3D12GraphicsCommandList_CopyBufferRegion(host_cl,
+    xs_record_watch_copy(host_cl,
             res->host_res, run_start, chunk->buf, aligned, rlen);
     if (xs_watch_count_traffic)
     {
@@ -2887,6 +2955,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
     bool stack_dirty[256];
     struct xs_watched_item stack_watched[384];
     struct gameos_watch_range ranges[128];
+    struct xs_watch_copy_batch copies;
     xs_direct_graphics_call query_ranges = xs_watch_graphics_call();
     ULONG watch_query = GAMEOS_QUERY_WATCH_EXTENTS;
     struct xs_resource **bufs = stack_bufs;
@@ -2970,6 +3039,11 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
     }
 
     xs_watch_count_traffic = traffic && nbufs && dev->in_3d_world >= 2 && !(dev->dbg_present_count % 50);
+    copies.count = 0;
+    copies.commands = copies.regions_recorded = 0;
+    copies.list = host_cl;
+    copies.copy_regions = nbufs ? xs_watch_copy_regions_fn() : NULL;
+    if (copies.copy_regions) xs_watch_copies = &copies;
     ft_sec = xs_ft_now();
     for (i = 0; i < nheaps; ++i)
     {
@@ -3256,7 +3330,12 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
         }
     }
 
+    xs_flush_watch_copies(&copies);
+    xs_watch_copies = NULL;
     if (nwatched) xs_ft_add(XS_FT_UP_WW, ft_sec);
+    if (xs_watch_count_traffic && copies.regions_recorded)
+        WARN("WATCH_COPY_BATCH f=%I64u qtype=%u regions=%u commands=%u\n", dev->dbg_present_count,
+                cl_type, copies.regions_recorded, copies.commands);
     for (i = 0; i < nbufs; ++i)
     {
         if (dirty_flags[i])

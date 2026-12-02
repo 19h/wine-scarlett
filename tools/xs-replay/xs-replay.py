@@ -128,33 +128,36 @@ def replay_renderdoc(scene, config, args):
     def present(capture, stem, modules=()):
         image = output / (stem + ".png")
         log = output / (stem + ".log")
-        run([args.replayer, capture, image, *modules], log, args.timeout, env)
+        changed = None
+        command = [args.replayer, capture, image]
+        if modules:
+            changed = output / (stem + "-replacement.png")
+            command = [args.replayer, capture, "--compare", image, *modules, changed]
+        run(command, log, args.timeout, env)
         frames = re.findall(r"^Saved frame (\d+) presentation at event \d+$",
                             log.read_text(errors="replace"), re.MULTILINE)
-        if len(frames) != 1 or int(frames[0]) in {0, 0xffffffff}:
+        expected = 2 if changed else 1
+        if len(frames) != expected or len(set(frames)) != 1 or int(frames[0]) in {0, 0xffffffff}:
             raise ValueError(f"Could not identify the original frame number in {log}")
-        return int(frames[0]), image
+        return int(frames[0]), image, changed
 
     results = []
     for index, capture in enumerate(captures):
         stem = f"present-{index + 1}"
-        frame, image = present(capture, stem)
+        frame, image, changed = present(capture, stem, replacements)
         if results and frame != results[-1]["frame"] + 1:
             raise ValueError(f"The captures have original frame numbers {results[-1]['frame']} and {frame}")
         row = {"frame": frame, "file": image.name, "sha256": sha256(image), "repeats": []}
         if live:
             row["matches_live"] = image_pixels(image, args.timeout) == image_pixels(live[index], args.timeout)
         for repeat in range(2, args.repeat + 1):
-            repeated_frame, repeated = present(capture, f"{stem}-run-{repeat}")
+            repeated_frame, repeated, _ = present(capture, f"{stem}-run-{repeat}")
             digest = sha256(repeated)
             matches = repeated_frame == frame and (
                 digest == row["sha256"] or image_pixels(image, args.timeout) == image_pixels(repeated, args.timeout)
             )
             row["repeats"].append({"file": repeated.name, "sha256": digest, "matches_baseline": matches})
-        if replacements:
-            changed_frame, changed = present(capture, f"{stem}-replacement", replacements)
-            if changed_frame != frame:
-                raise ValueError(f"The shader replacement returned frame {changed_frame}, expected {frame}")
+        if changed:
             changed_pixels = image_pixels(image, args.timeout) != image_pixels(changed, args.timeout)
             row["replacement"] = {"file": changed.name, "sha256": sha256(changed),
                                   "changes_pixels": changed_pixels}

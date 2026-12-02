@@ -147,3 +147,56 @@ To recompile and substitute a module, add `--wine-build`, `--shaderc`,
 compiler prefix. Repeat `--shader` for several handles, or omit it to rebuild
 all mapped modules. The runner checks each changed module's SPIR-V and shader
 interface before substituting it.
+
+## RenderDoc capture pairs
+
+The runner also accepts two consecutive Vulkan captures produced by RenderDoc.
+Use a RenderDoc 1.47 build with native Wayland support for the capture. Each RDC
+stores the GPU state at its original frame boundary.
+
+Build the headless replay helper against the same RenderDoc build. The RenderDoc
+source tree provides the replay headers.
+
+```sh
+for tool in renderdoc-capture renderdoc-replay; do
+    g++ -DRENDERDOC_PLATFORM_LINUX -std=c++17 -Wall -Wextra -Werror \
+        -isystem "$renderdoc_source/renderdoc/api/replay" \
+        "tools/xs-replay/$tool.cpp" -L "$renderdoc_build/lib" \
+        -Wl,-rpath,"$renderdoc_build/lib" \
+        -Wl,--export-dynamic-symbol=renderdoc__replay__marker \
+        -lrenderdoc -o "$scene/$tool"
+done
+```
+
+Start the application under `renderdoccmd capture`. For a Wine launch wrapper,
+enable child hooks and expose the layer manifest via
+`VK_ADD_IMPLICIT_LAYER_PATH`. Run `renderdoc-capture` to list the local capture
+targets and their process IDs. Run it again with the target ID for the title
+process at the desired shot. It requests two frames and prints the finalized
+paths and original frame numbers.
+
+In the scene manifest, set the capture entry's `rdc` array to the two filenames
+in frame order and set `presents` to 2. Add the two same-present screenshots to
+`live` when available. Run three independent offline replays of each frame.
+
+```sh
+python3 tools/xs-replay/xs-replay.py "$scene" --baseline wine \
+    --replayer "$scene/renderdoc-replay" --repeat 3 \
+    --output "$scene/replay-rdc"
+```
+
+The report records original frame numbers, image checksums, and pixel
+comparisons. The runner requires consecutive frame numbers and matching pixels
+across replays. Use `--spirv-replacement original.spv replacement.spv` to
+validate and apply a Wine shader change to the same captures. The helper matches
+the recorded shader by its original bytes.
+
+Use the helper's texture inventory to locate the writes to the G-buffer, depth
+and HDR textures. Export a texture at its producer event as raw bytes, PNG or EXR.
+The inventory indices identify textures within each capture.
+
+```sh
+"$scene/renderdoc-replay" "$scene/wine_frame193.rdc" --inventory
+"$scene/renderdoc-replay" "$scene/wine_frame193.rdc" --texture 11 4 "$scene/depth.raw"
+"$scene/renderdoc-replay" "$scene/wine_frame193.rdc" --shader 11 fragment "$scene/original.spv"
+```

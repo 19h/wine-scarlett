@@ -39,7 +39,7 @@ def windows(path):
 
 def offline_environment():
     return {name: value for name, value in os.environ.items()
-            if name not in {"DISPLAY", "VK_INSTANCE_LAYERS", "VK_LAYER_PATH"}
+            if name not in {"DISPLAY", "VK_INSTANCE_LAYERS", "VK_LAYER_PATH", "VK_ADD_IMPLICIT_LAYER_PATH"}
             and not name.startswith(("GFXRECON_", "XS_"))}
 
 
@@ -102,12 +102,81 @@ def replace_modules(scene, config, args, output):
     return replacements
 
 
+def replay_renderdoc(scene, config, args):
+    if args.wine_build:
+        raise ValueError("Use --spirv-replacement with the captured and rebuilt modules for RenderDoc")
+    if args.spirv_replacement and args.baseline != "wine":
+        raise ValueError("Wine modules can only replace modules from a Wine capture")
+    filenames = config["rdc"]
+    if not isinstance(filenames, list) or len(filenames) != 2 or config["presents"] != 2:
+        raise ValueError("The RenderDoc scene needs two consecutive capture files")
+    captures = [from_scene(scene, filename) for filename in filenames]
+    live = [from_scene(scene, filename) for filename in config.get("live", [])]
+    if "live" in config and len(live) != len(captures):
+        raise ValueError("The live screenshot count differs from the capture's present count")
+    output = args.output.resolve()
+    output.mkdir(parents=True)
+    env = offline_environment()
+    env.pop("WAYLAND_DISPLAY", None)
+    replacements = [path.resolve() for path in args.spirv_replacement or []]
+    if replacements:
+        run(["spirv-val", "--target-env", "vulkan1.3", replacements[1]], output / "replacement.val.log",
+            args.timeout)
+        run([sys.executable, Path(__file__).with_name("spirv_interface.py"), *replacements],
+            output / "replacement.abi.log", args.timeout)
+
+    def present(capture, stem, modules=()):
+        image = output / (stem + ".png")
+        log = output / (stem + ".log")
+        run([args.replayer, capture, image, *modules], log, args.timeout, env)
+        frames = re.findall(r"^Saved frame (\d+) presentation at event \d+$",
+                            log.read_text(errors="replace"), re.MULTILINE)
+        if len(frames) != 1 or int(frames[0]) in {0, 0xffffffff}:
+            raise ValueError(f"Could not identify the original frame number in {log}")
+        return int(frames[0]), image
+
+    results = []
+    for index, capture in enumerate(captures):
+        stem = f"present-{index + 1}"
+        frame, image = present(capture, stem)
+        if results and frame != results[-1]["frame"] + 1:
+            raise ValueError(f"The captures have original frame numbers {results[-1]['frame']} and {frame}")
+        row = {"frame": frame, "file": image.name, "sha256": sha256(image), "repeats": []}
+        if live:
+            row["matches_live"] = image_pixels(image, args.timeout) == image_pixels(live[index], args.timeout)
+        for repeat in range(2, args.repeat + 1):
+            repeated_frame, repeated = present(capture, f"{stem}-run-{repeat}")
+            digest = sha256(repeated)
+            matches = repeated_frame == frame and (
+                digest == row["sha256"] or image_pixels(image, args.timeout) == image_pixels(repeated, args.timeout)
+            )
+            row["repeats"].append({"file": repeated.name, "sha256": digest, "matches_baseline": matches})
+        if replacements:
+            changed_frame, changed = present(capture, f"{stem}-replacement", replacements)
+            if changed_frame != frame:
+                raise ValueError(f"The shader replacement returned frame {changed_frame}, expected {frame}")
+            changed_pixels = image_pixels(image, args.timeout) != image_pixels(changed, args.timeout)
+            row["replacement"] = {"file": changed.name, "sha256": sha256(changed),
+                                  "changes_pixels": changed_pixels}
+        results.append(row)
+
+    report = output / "presents.json"
+    report.write_text(json.dumps(results, indent=2) + "\n")
+    if any(not row.get("matches_live", True)
+           or any(not repeat["matches_baseline"] for repeat in row["repeats"]) for row in results):
+        raise ValueError(f"Baseline differs from another replay or the corresponding live image. See {report}")
+
+
 def replay(args):
     scene = args.scene.resolve()
     manifest = json.loads((scene / "scene.json").read_text())
     if manifest["version"] != 1:
         raise ValueError("Unsupported scene manifest version")
     config = manifest["captures"][args.baseline]
+    if "rdc" in config:
+        return replay_renderdoc(scene, config, args)
+    if args.spirv_replacement or args.repeat != 1:
+        raise ValueError("--spirv-replacement and --repeat require a RenderDoc capture")
     capture = from_scene(scene, config["trace"])
     if args.wine_build and args.baseline != "wine":
         raise ValueError("Wine modules can only replace modules from a Wine capture")
@@ -148,9 +217,14 @@ def main():
     parser.add_argument("--shaderc", type=Path)
     parser.add_argument("--prefix", type=Path, help="dedicated offline compiler prefix")
     parser.add_argument("--shader", action="append", default=[], help="restrict replacement to one or more sh IDs")
+    parser.add_argument("--repeat", type=int, default=1, help="number of baseline replays per RenderDoc frame")
+    parser.add_argument("--spirv-replacement", type=Path, nargs=2, metavar=("ORIGINAL", "REPLACEMENT"),
+                        help="replace the exact captured SPIR-V in a Wine RenderDoc capture")
     args = parser.parse_args()
     if args.shader and not args.wine_build:
         parser.error("--shader requires --wine-build")
+    if args.repeat < 1:
+        parser.error("--repeat must be positive")
     try:
         replay(args)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:

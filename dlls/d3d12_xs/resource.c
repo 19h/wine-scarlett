@@ -301,8 +301,12 @@ UINT32 xs_va_lookup_exact(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va, s
 
 static void xs_va_register(struct xs_device *dev, struct xs_resource *res)
 {
-    if (!dev || !res || !res->xbox_va || !res->size_bytes)
-        return;
+    UINT64 size;
+    if (!dev || !res || !res->xbox_va) return;
+    /* A title can pack several 16-byte buffers inside the allocation alignment.
+     * Only the bytes exposed by the resource name its host copy. */
+    size = res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? res->desc.Width : res->size_bytes;
+    if (!size) return;
 
     xs_dev_lock_enter(&dev->lock);
     if (dev->va_count == dev->va_cap)
@@ -323,10 +327,10 @@ static void xs_va_register(struct xs_device *dev, struct xs_resource *res)
         UINT64 seq;
         AcquireSRWLockExclusive(&dev->va_index.lock);
         seq = ++dev->va_index.seq;
-        xs_vai_insert(&dev->va_index, res->xbox_va, res->size_bytes, res, seq);
+        xs_vai_insert(&dev->va_index, res->xbox_va, size, res, seq);
         ReleaseSRWLockExclusive(&dev->va_index.lock);
         dev->va_nodes[dev->va_count].base = res->xbox_va;
-        dev->va_nodes[dev->va_count].size = res->size_bytes;
+        dev->va_nodes[dev->va_count].size = size;
         dev->va_nodes[dev->va_count].res = res;
         dev->va_nodes[dev->va_count].seq = seq;
         dev->va_count++;
@@ -1495,11 +1499,11 @@ void xs_raw_va_mirror(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va)
     {
         const struct xs_va_node *n = &dev->va_nodes[i];
         if (n->base > va && n->base < next) next = n->base;
-        if (n->base <= base && n->base + n->size > base) base = n->base + n->size; /* do not shadow lower resources */
+        if (n->base <= va && n->base + n->size > base) base = n->base + n->size;
     }
     LeaveCriticalSection(&dev->lock);
     if (end > next) end = next;
-    if (base > va || end <= va || end - base < 256) return;
+    if (base > va || end <= va) return;
     memset(&rd, 0, sizeof(rd));
     rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     rd.Width = end - base;

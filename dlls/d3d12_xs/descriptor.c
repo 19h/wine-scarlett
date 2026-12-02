@@ -1657,8 +1657,8 @@ void xs_diag_dump(struct xs_device *dev)
         const char *view = getenv("XS_DIAG_VIEW");
         const char *view_pc = getenv("XS_DIAG_VIEW_PC");
         UINT32 pc = view_pc ? strtoul(view_pc, NULL, 0) : ~0u;
-        UINT32 view_reg, offset, keys[128], used = 0;
-        bool inspect = view && sscanf(view, "%u+%u", &view_reg, &offset) == 2;
+        UINT32 view_reg, offset, keys[128], used = 0, blocks = 1;
+        bool inspect = view && sscanf(view, "%u+%u/%u", &view_reg, &offset, &blocks) >= 2;
         if (tl < 20) tl = 60;
         if (sscanf(tail_spec, "%*u@%u-%u", &first_frame, &last_frame) == 2)
         {
@@ -1681,8 +1681,10 @@ void xs_diag_dump(struct xs_device *dev)
                     for (k = 0; k < used && keys[k] != x; ++k) {}
                     if (k == used)
                     {
+                        UINT32 b;
                         keys[used++] = x;
-                        xs_diag_view(h, x, offset);
+                        for (b = 0; b < min(blocks, 256) && b <= (UINT_MAX - offset) / 32; ++b)
+                            xs_diag_view(h, x, offset + 32 * b);
                     }
                 }
                 o += snprintf(line + o, sizeof(line) - o, " %x:%u=%x", r[0] & 0xffffu, r[2], r[1]);

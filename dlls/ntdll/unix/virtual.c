@@ -7430,6 +7430,7 @@ struct phys_alias
 static struct
 {
     int       fd;
+    BOOL      file_backed;
     SIZE_T    frame_size;
     ULONG_PTR total_pages;
     ULONG_PTR allocated_pages;
@@ -7585,6 +7586,12 @@ NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args )
         goto done;
     }
     args->base = args->mapped_size = args->offset = args->cookie = 0;
+    if (phys_pool.file_backed)
+    {
+        /* File-backed pages use the normal snapshot/upload path. */
+        status = STATUS_NOT_SUPPORTED;
+        goto done;
+    }
     if (!address || address != args->address || !args->size || args->size > ~(UINT_PTR)0 - address
             || args->size > (UINT64)phys_pool.total_pages * frame_size) goto done;
     count = 1 + (((address & (frame_size - 1)) + args->size - 1) / frame_size);
@@ -7668,8 +7675,34 @@ static int create_phys_backing_fd( SIZE_T total_bytes )
     return fd;
 }
 
+static NTSTATUS create_phys_backing_file( const char *dir, SIZE_T total_bytes )
+{
+#if defined(O_TMPFILE) && defined(HAVE_POSIX_FALLOCATE)
+    NTSTATUS status;
+    int fd;
+
+    if (dir[0] != '/') return STATUS_INVALID_PARAMETER;
+    if ((fd = open( dir, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600 )) == -1) return errno_to_status( errno );
+    if (ftruncate( fd, total_bytes ) == -1)
+    {
+        status = errno_to_status( errno );
+        close( fd );
+        return status;
+    }
+    phys_pool.fd = fd;
+    phys_pool.file_backed = TRUE;
+    return STATUS_SUCCESS;
+#else
+    return STATUS_NOT_SUPPORTED;
+#endif
+}
+
 static NTSTATUS ensure_phys_pool_locked(void)
 {
+    const char *dir;
+    SIZE_T size;
+    NTSTATUS status;
+
     if (phys_pool.fd != -1) return STATUS_SUCCESS;
     phys_pool.frame_size = is_gameos_mode() ? GAMEOS_PHYS_PAGE_SIZE : page_size;
     phys_pool.total_pages = GAMEOS_PHYS_MAX_PAGES;
@@ -7677,8 +7710,17 @@ static NTSTATUS ensure_phys_pool_locked(void)
     phys_pool.next_hint = 1; /* keep PFN 0 unused as sentinel */
     memset( phys_pool.bitmap, 0, sizeof(phys_pool.bitmap) );
     phys_pool.bitmap[0] |= 1ull; /* reserve PFN 0 */
-    phys_pool.fd = create_phys_backing_fd( (SIZE_T)phys_pool.total_pages * phys_pool.frame_size );
-    if (phys_pool.fd == -1) return STATUS_NO_MEMORY;
+    size = (SIZE_T)phys_pool.total_pages * phys_pool.frame_size;
+    dir = is_gameos_mode() ? getenv( "WINE_GAMEOS_PHYSICAL_BACKING_DIR" ) : NULL;
+    if (dir && *dir)
+    {
+        if ((status = create_phys_backing_file( dir, size )))
+        {
+            WARN( "Cannot create GameOS physical backing file, status %#x\n", (unsigned int)status );
+            return status;
+        }
+    }
+    else if ((phys_pool.fd = create_phys_backing_fd( size )) == -1) return STATUS_NO_MEMORY;
     if (!phys_pool.va_map)
     {
         void *m = anon_mmap_alloc( GAMEOS_VA_MAP_CAP * sizeof(struct phys_va_entry), PROT_READ | PROT_WRITE );
@@ -7689,6 +7731,42 @@ static NTSTATUS ensure_phys_pool_locked(void)
         }
     }
     return STATUS_SUCCESS;
+}
+
+/* Reserve space before exposing writable file-backed mappings. A sparse
+ * mapping can otherwise raise SIGBUS when the filesystem fills. */
+static NTSTATUS reserve_phys_backing( const ULONG_PTR *pfns, SIZE_T stride, ULONG_PTR *count )
+{
+#ifdef HAVE_POSIX_FALLOCATE
+    ULONG_PTR i = 0;
+    int error = 0;
+
+    while (i < *count)
+    {
+        ULONG_PTR end = i + 1;
+
+        while (end < *count && pfns[end] == pfns[end - 1] + stride) ++end;
+        error = posix_fallocate( phys_pool.fd, (off_t)pfns[i] * page_size, (end - i) * phys_pool.frame_size );
+        if (error) break;
+        i = end;
+    }
+    if (error)
+    {
+        ULONG_PTR j;
+
+        for (j = i; j < *count; ++j)
+        {
+            ULONG_PTR frame = pfns[j] / stride;
+            phys_pool.bitmap[frame / 64] &= ~(1ull << (frame % 64));
+        }
+        phys_pool.allocated_pages -= *count - i;
+        *count = i;
+        if (!i) return errno_to_status( error );
+    }
+    return STATUS_SUCCESS;
+#else
+    return STATUS_NOT_SUPPORTED;
+#endif
 }
 
 NTSTATUS gameos_create_physical_section( HANDLE *handle, ACCESS_MASK access,
@@ -7762,6 +7840,7 @@ NTSTATUS gameos_alloc_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PT
                 }
             }
         }
+        if (phys_pool.file_backed && allocated) status = reserve_phys_backing( pfns, pfn_stride, &allocated );
         if (allocated) phys_pool.next_hint = ((pfns[allocated - 1] / pfn_stride) + 1) % phys_pool.total_pages;
         if (!phys_pool.next_hint) phys_pool.next_hint = 1;
     }
@@ -7793,9 +7872,9 @@ NTSTATUS gameos_free_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PTR
                 UINT64 bit = 1ull << (idx & 63);
                 if (phys_pool.bitmap[word] & bit)
                 {
-                    if (phys_pool.pins[idx])
+                    if (phys_pool.file_backed || phys_pool.pins[idx])
                     {
-                        /* Punching a hole substitutes new pages underneath an imported GPU buffer. */
+                        /* Keep disk blocks reserved and preserve pages pinned by an imported GPU buffer. */
                         void *base = mmap( NULL, phys_pool.frame_size, PROT_READ | PROT_WRITE, MAP_SHARED,
                                 phys_pool.fd, (off_t)idx * phys_pool.frame_size );
                         if (base == MAP_FAILED) continue;
@@ -7808,6 +7887,7 @@ NTSTATUS gameos_free_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PTR
                                 (off_t)idx * phys_pool.frame_size, phys_pool.frame_size );
 #endif
                     phys_pool.bitmap[word] &= ~bit;
+                    if (phys_pool.file_backed) phys_pool.next_hint = min( phys_pool.next_hint, idx );
                     if (phys_pool.allocated_pages) phys_pool.allocated_pages--;
                     freed++;
                 }
@@ -7945,6 +8025,16 @@ static NTSTATUS map_user_physical_pages( void *addr, ULONG_PTR count, ULONG_PTR 
                            pfns[i + run_len] == (run_start + run_len) * pfn_stride &&
                            run_start + run_len < phys_pool.total_pages)
                         run_len++;
+                    if (phys_pool.file_backed)
+                    {
+                        for (k = run_start; k < run_start + run_len; ++k)
+                            if (!(phys_pool.bitmap[k / 64] & (1ull << (k % 64)))) break;
+                        if (k != run_start + run_len)
+                        {
+                            status = STATUS_INVALID_PARAMETER;
+                            break;
+                        }
+                    }
                     if (mmap( va, run_len * frame_size, PROT_READ | PROT_WRITE,
                               MAP_SHARED | MAP_FIXED, phys_pool.fd,
                               (off_t)run_start * frame_size ) == MAP_FAILED)

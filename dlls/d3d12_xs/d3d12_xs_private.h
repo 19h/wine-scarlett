@@ -1027,7 +1027,7 @@ ID3D12GraphicsCommandList6 *xs_device_get_host_list(struct xs_device *dev, D3D12
         ID3D12CommandAllocator *alloc);
 void xs_device_put_host_list(struct xs_device *dev, ID3D12GraphicsCommandList6 *list, D3D12_COMMAND_LIST_TYPE host_type);
 UINT64 xs_gpu_clock_now(struct xs_device *dev);
-void xs_dump_note_target(struct xs_device *dev, struct xs_resource *res, char kind);
+void xs_dump_note_target(struct xs_device *dev, struct xs_resource *res, char kind, bool selected);
 struct xs_stg_rec { UINT64 ring_off; const void *src; UINT32 size; };
 extern __thread struct xs_cmd_list *xs_rec_cl;
 bool xs_stage_check_mode(void);

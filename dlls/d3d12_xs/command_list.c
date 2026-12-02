@@ -450,7 +450,7 @@ static void xs_dump_pass_slots(struct xs_cmd_list *cl, LONG seq)
             if (i == input_table && j == input_slot && e->res)
             {
                 struct xs_resource *r = e->res;
-                xs_dump_note_target(cl->dev, r, r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? 'I' : 'S');
+                xs_dump_note_target(cl->dev, r, r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? 'I' : 'S', true);
                 WARN("DUMP_INPUT n=%ld t%u+%u res=%p va=%#I64x cpu=%p size=%I64u tiled=%u layout=%#x"
                         " uploaded=%u/%u base_mip=%u checksum=%#I64x dirty=%u\n",
                         (long)seq, i, j, r, r->xbox_va, r->cpu_ptr, r->size_bytes, r->is_tiled, r->xg_layout,
@@ -476,7 +476,7 @@ static void xs_dump_pass_slots(struct xs_cmd_list *cl, LONG seq)
                 o += snprintf(buf + o, sizeof(buf) - o, " +%u:%c%u:%p@%I64x/%u", j, c, (UINT)e->format, e->res,
                         e->gpu_va, e->size_bytes);
                 if (e->res && e->res->desc.Width <= 64)
-                    xs_dump_note_target(cl->dev, e->res, 'B');
+                    xs_dump_note_target(cl->dev, e->res, 'B', true);
             }
             if (o > (int)sizeof(buf) - 80)
             {
@@ -488,9 +488,24 @@ static void xs_dump_pass_slots(struct xs_cmd_list *cl, LONG seq)
     }
 }
 
+static bool xs_dump_pass_matches(const char *filter, UINT32 primary, UINT32 fragment)
+{
+    while (*filter)
+    {
+        char *end;
+        UINT32 tag = strtoul(filter, &end, 16);
+        if (end == filter || (*end && *end != ',')) break;
+        if (tag == primary || (fragment && tag == fragment)) return true;
+        if (!*end) break;
+        filter = end + 1;
+    }
+    return false;
+}
+
 /* XS_DUMP_TARGETS: one line per pass of the collected frame (a run of draws or dispatches with one pipeline and one
  * set of targets): the shaders, the targets, and the textures its bound descriptor tables show as writable (U) and
- * readable (S). Over-inclusive for the tables (the first 48 slots of each bound table, not what the shader uses). */
+ * readable (S). The scan checks the first 48 slots of each bound table.
+ * XS_DUMP_PASSES=<tag>[,<tag>...] restricts collection to matching shaders and includes their named inputs. */
 static void xs_dump_pass(struct xs_cmd_list *cl)
 {
     static LONG s_seq;
@@ -500,6 +515,8 @@ static void xs_dump_pass(struct xs_cmd_list *cl)
     const UINT32 *tbl = p->is_compute ? cl->dbg_cmp_tbl_idx : cl->dbg_gfx_tbl_idx;
     struct xs_resource *u[16], *s[24];
     UINT nu = 0, ns = 0, i, j, k;
+    UINT32 primary, fragment;
+    const char *filter;
     char buf[1400];
     int o;
     LONG seq;
@@ -507,12 +524,17 @@ static void xs_dump_pass(struct xs_cmd_list *cl)
     if (cl->dump_logged_pso == p && cl->dump_logged_rt_gen == cl->dump_rt_gen) return;
     cl->dump_logged_pso = p;
     cl->dump_logged_rt_gen = cl->dump_rt_gen;
+    primary = xs_blob_tag(p->is_compute ? &p->cs : p->is_mesh ? &p->ms : &p->vs);
+    fragment = xs_blob_tag(&p->ps);
+    filter = getenv("XS_DUMP_PASSES");
+    if (filter && !xs_dump_pass_matches(filter, primary, fragment)) return;
     if ((seq = InterlockedIncrement(&s_seq)) > 40000) return;
     if (!p->is_compute)
     {
         /* the targets may have been set before the collection began */
-        for (i = 0; i < cl->dump_nrt; ++i) if (cl->dump_rt[i]) xs_dump_note_target(cl->dev, cl->dump_rt[i], 'R');
-        if (cl->dump_ds) xs_dump_note_target(cl->dev, cl->dump_ds, 'D');
+        for (i = 0; i < cl->dump_nrt; ++i)
+            if (cl->dump_rt[i]) xs_dump_note_target(cl->dev, cl->dump_rt[i], 'R', true);
+        if (cl->dump_ds) xs_dump_note_target(cl->dev, cl->dump_ds, 'D', true);
     }
     for (i = 0; h && h->entries && i < 8; ++i)
     {
@@ -524,19 +546,26 @@ static void xs_dump_pass(struct xs_cmd_list *cl)
             if (e->kind == XS_DESC_UAV)
             {
                 for (k = 0; k < nu; ++k) if (u[k] == e->res) break;
-                if (k == nu && nu < ARRAY_SIZE(u)) { u[nu++] = e->res; xs_dump_note_target(cl->dev, e->res, 'U'); }
+                if (k == nu && nu < ARRAY_SIZE(u))
+                {
+                    u[nu++] = e->res;
+                    xs_dump_note_target(cl->dev, e->res, 'U', true);
+                }
             }
             else if (e->kind == XS_DESC_SRV)
             {
                 for (k = 0; k < ns; ++k) if (s[k] == e->res) break;
-                /* inputs are only named: a sampled texture is in the dump if some pass of the frame writes it */
-                if (k == ns && ns < ARRAY_SIZE(s)) s[ns++] = e->res;
+                if (k == ns && ns < ARRAY_SIZE(s))
+                {
+                    s[ns++] = e->res;
+                    if (filter) xs_dump_note_target(cl->dev, e->res, 'S', true);
+                }
             }
         }
     }
     o = snprintf(buf, sizeof(buf), "DUMP_PASS f=%I64u n=%ld cl=%#x q=%u k=%c sh=%08x/%08x", cl->dev->dbg_present_count + 1,
             (long)seq, cl->ckpt_serial, (UINT)cl->m_Type, p->is_compute ? 'C' : p->is_mesh ? 'M' : 'G',
-            xs_blob_tag(p->is_compute ? &p->cs : p->is_mesh ? &p->ms : &p->vs), xs_blob_tag(&p->ps));
+            primary, fragment);
     if (!p->is_compute)
     {
         o += snprintf(buf + o, sizeof(buf) - o, " rt=");
@@ -2668,7 +2697,7 @@ static UINT32 WINAPI xs_cl_ResourceBarrier(struct xs_cmd_list *cl, UINT num, con
                     continue;
             }
             if (cl->dev->dump_collect && ((b.Transition.StateBefore | b.Transition.StateAfter) & D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
-                xs_dump_note_target(cl->dev, xr, 'U');
+                xs_dump_note_target(cl->dev, xr, 'U', false);
             xr->current_state = b.Transition.StateAfter;
             hb[out_n++] = b;
         }
@@ -3270,7 +3299,7 @@ static void WINAPI xs_cl_OMSetRenderTargets(struct xs_cmd_list *cl, UINT num_rt,
         struct xs_desc_heap *rh = NULL;
         UINT32 ri = 0;
         D3D12_CPU_DESCRIPTOR_HANDLE tmp;
-        if (dr) xs_dump_note_target(cl->dev, dr, 'D');
+        if (dr) xs_dump_note_target(cl->dev, dr, 'D', false);
         cl->dump_ds = dr;
         cl->dump_nrt = 0;
         cl->dump_rt_gen++;
@@ -3284,7 +3313,7 @@ static void WINAPI xs_cl_OMSetRenderTargets(struct xs_cmd_list *cl, UINT num_rt,
             }
             else if (xs_desc_resolve_cpu(cl->dev, rts[i], &rh, &ri, &tmp) && rh && ri < rh->desc.NumDescriptors)
                 rr = rh->entries[ri].res;
-            if (rr) xs_dump_note_target(cl->dev, rr, 'R');
+            if (rr) xs_dump_note_target(cl->dev, rr, 'R', false);
             if (cl->dump_nrt < 8) cl->dump_rt[cl->dump_nrt++] = rr;
         }
     }
@@ -3536,7 +3565,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
         /* XS_DUMP_TARGETS: which record of which buffer each indirect execution of the frame reads, and with what */
         static LONG s_logs;
         const struct xs_pso *p = cl->cur_pso;
-        xs_dump_note_target(cl->dev, arg, 'A');
+        xs_dump_note_target(cl->dev, arg, 'A', false);
         if (InterlockedIncrement(&s_logs) <= 20000)
             WARN("DUMP_EI f=%I64u kind=%u arg=%#I64x+%#I64x max=%u stride=%u cnt=%#I64x+%#I64x sh=%08x/%08x\n",
                     cl->dev->dbg_present_count + 1, sig->first_arg_type, arg->xbox_va, aoff, max_cnt, sig->desc.ByteStride,
@@ -4200,7 +4229,7 @@ static void WINAPI xs_cl_Barrier(struct xs_cmd_list *cl, UINT32 num_groups, cons
                         b.Transition.StateBefore = sb;
                         b.Transition.StateAfter = sa;
                         if (cl->dev->dump_collect && ((sb | sa) & D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
-                            xs_dump_note_target(cl->dev, xr, 'U');
+                            xs_dump_note_target(cl->dev, xr, 'U', false);
                         xr->current_state = sa;
                         ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, 1, &b);
                     }

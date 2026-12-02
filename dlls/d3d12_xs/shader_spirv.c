@@ -10150,14 +10150,16 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
     {
         /* XS_PROBE=<hex tag>:<byte off>:<sgpr>[,<sgpr>..] (diagnostic, needs XS_DIAG_TAGS): before the instruction
          * at that offset, invocation 0 (MS/CS: local id 0) records (0xD1A9xxxx | sgpr, value, pc) into the diag ring.
-         * VGPRs are given as 256+n (value of invocation 0). */
-        static UINT32 p_tag, p_offs[32], n_offs, p_off, p_regs[16], n_regs;
-        static int p_init;
-        UINT32 oi;
+         * VGPRs are given as 256+n. XS_PROBE_PIXEL=x,y selects a render-target pixel for PS probes. */
+        static __thread UINT32 p_tag, p_offs[32], n_offs, p_regs[16], n_regs, pixel_x, pixel_y;
+        static __thread bool pixel_selected, p_init;
+        UINT32 oi, p_off;
         if (!p_init)
         {
             const char *e = getenv("XS_PROBE");
+            const char *pixel = getenv("XS_PROBE_PIXEL");
             char *end;
+            if (pixel) pixel_selected = sscanf(pixel, "%u,%u", &pixel_x, &pixel_y) == 2;
             if (e && strchr(e, ':'))
             {
                 const char *q = strchr(e, ':') + 1;
@@ -10207,10 +10209,29 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 else
                     vals[k] = p_regs[k] >= 256u ? rd_v_u32(c, p_regs[k] - 256u) : rd_s_u32(c, p_regs[k]);
             }
-            if (c->ms_tid_var) lid0 = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, emit_load(c, c->t_u32, c->ms_tid_var),
-                    const_u32(c, getenv("XS_PROBE_ALLWAVES") ? 31u : 0xffffffffu));
-            else lid0 = rd_v_u32(c, 0);
-            cond = getenv("XS_PROBE_ALLLANES") ? load_exec_bool(c) : emit_binop(c, SpvOpIEqual, c->t_bool, lid0, const_u32(c, 0));
+            if (pixel_selected && c->prog->stage == XS_STAGE_PS)
+            {
+                UINT32 fc, x, y;
+                if (!c->var_frag_coord)
+                {
+                    c->var_frag_coord = add_global_var(c, c->t_ptr_in_v4f32, SpvStorageClassInput);
+                    add_decor1(c, c->var_frag_coord, SpvDecorationBuiltIn, SpvBuiltInFragCoord);
+                }
+                fc = emit_load(c, c->t_v4f32, c->var_frag_coord);
+                x = emit_unop(c, SpvOpConvertFToU, c->t_u32, emit_extract(c, c->t_f32, fc, 0));
+                y = emit_unop(c, SpvOpConvertFToU, c->t_u32, emit_extract(c, c->t_f32, fc, 1));
+                cond = emit_binop(c, SpvOpLogicalAnd, c->t_bool,
+                        emit_binop(c, SpvOpIEqual, c->t_bool, x, const_u32(c, pixel_x)),
+                        emit_binop(c, SpvOpIEqual, c->t_bool, y, const_u32(c, pixel_y)));
+                cond = emit_binop(c, SpvOpLogicalAnd, c->t_bool, cond, load_exec_bool(c));
+            }
+            else
+            {
+                if (c->ms_tid_var) lid0 = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, emit_load(c, c->t_u32, c->ms_tid_var),
+                        const_u32(c, getenv("XS_PROBE_ALLWAVES") ? 31u : 0xffffffffu));
+                else lid0 = rd_v_u32(c, 0);
+                cond = getenv("XS_PROBE_ALLLANES") ? load_exec_bool(c) : emit_binop(c, SpvOpIEqual, c->t_bool, lid0, const_u32(c, 0));
+            }
             spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
             spv_put(&c->sec_body, lbl_m); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
             spv_op(&c->sec_body, SpvOpBranchConditional, 4);

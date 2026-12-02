@@ -351,6 +351,8 @@ struct spv_ctx
     UINT32 var_helper_invoc;
     UINT32 var_mesh_verts;
     UINT32 var_mesh_prim_indices;
+    UINT32 var_primitive_probe, t_ptr_primitive_probe;
+    const struct xs_primitive_probe *primitive_probe;
     UINT32 var_mesh_out[XS_MAX_SIG_ELEMS];
     bool   mesh_out_per_prim[XS_MAX_SIG_ELEMS];
     UINT32 ms_group_lanes;
@@ -6317,6 +6319,40 @@ static void emit_ps_kill_unless(struct spv_ctx *c, UINT32 keep_b)
     spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_cont);
 }
 
+static void emit_mesh_primitive_probe(struct spv_ctx *c, UINT32 tid, UINT32 base, UINT32 draw)
+{
+    UINT32 wg = emit_load(c, c->t_v3u32, c->var_workgroup_id);
+    UINT32 x = emit_extract(c, c->t_u32, wg, 0), y = emit_extract(c, c->t_u32, wg, 1);
+    UINT32 z = emit_extract(c, c->t_u32, wg, 2);
+    UINT32 fits, id, ptr;
+
+    /* RGBA stores a little-endian word: marker:1, base in dwords:10, draw:6, group X:8, primitive:7. */
+    id = emit_binop(c, SpvOpBitwiseOr, c->t_u32, tid, const_u32(c, 0x80000000u));
+    id = emit_binop(c, SpvOpBitwiseOr, c->t_u32, id,
+            emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, x, const_u32(c, 7)));
+    id = emit_binop(c, SpvOpBitwiseOr, c->t_u32, id,
+            emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, draw, const_u32(c, 15)));
+    id = emit_binop(c, SpvOpBitwiseOr, c->t_u32, id,
+            emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, base, const_u32(c, 19)));
+    fits = emit_binop(c, SpvOpIEqual, c->t_bool,
+            emit_binop(c, SpvOpBitwiseOr, c->t_u32, y, z), const_u32(c, 0));
+    fits = emit_binop(c, SpvOpLogicalAnd, c->t_bool, fits,
+            emit_binop(c, SpvOpULessThan, c->t_bool, x, const_u32(c, 256)));
+    fits = emit_binop(c, SpvOpLogicalAnd, c->t_bool, fits,
+            emit_binop(c, SpvOpULessThan, c->t_bool, draw, const_u32(c, 64)));
+    fits = emit_binop(c, SpvOpLogicalAnd, c->t_bool, fits,
+            emit_binop(c, SpvOpULessThan, c->t_bool, tid, const_u32(c, 128)));
+    fits = emit_binop(c, SpvOpLogicalAnd, c->t_bool, fits,
+            emit_binop(c, SpvOpIEqual, c->t_bool,
+                    emit_binop(c, SpvOpBitwiseAnd, c->t_u32, base, const_u32(c, ~4092u)), const_u32(c, 0)));
+    id = emit_triop(c, SpvOpSelect, c->t_u32, fits, id, const_u32(c, ~0u));
+    ptr = alloc_id(c);
+    spv_op(&c->sec_body, SpvOpAccessChain, 5);
+    spv_put(&c->sec_body, c->t_ptr_primitive_probe); spv_put(&c->sec_body, ptr);
+    spv_put(&c->sec_body, c->var_primitive_probe); spv_put(&c->sec_body, tid);
+    emit_store(c, ptr, id);
+}
+
 static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
 {
     UINT32 a, b, d, r, fa, fb, fc;
@@ -9883,6 +9919,12 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 UINT32 i2 = emit_binop(c, SpvOpBitwiseAnd, c->t_u32,
                         emit_binop(c, SpvOpShiftRightLogical, c->t_u32, pw, const_u32(c, 20)), const_u32(c, 0x1ffu));
                 UINT32 oob, do_wr, lbl_wr = alloc_id(c), lbl_end = alloc_id(c), v3, ptr;
+                UINT32 probe_base = 0, probe_draw = 0;
+                if (c->var_primitive_probe)
+                {
+                    probe_base = rd_s_u32(c, c->primitive_probe->base_sgpr);
+                    probe_draw = rd_s_u32(c, c->primitive_probe->draw_sgpr);
+                }
                 /* A primitive that names a vertex nobody can have written is dropped like a null primitive.
                  * Clamping the index instead drew it to an unrelated vertex: a long stray triangle. */
                 oob = emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, i0, vert_lim);
@@ -9910,6 +9952,7 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 spv_put(&c->sec_body, c->t_ptr_out_v3u32); spv_put(&c->sec_body, ptr);
                 spv_put(&c->sec_body, c->var_mesh_prim_indices); spv_put(&c->sec_body, tid);
                 emit_store(c, ptr, v3);
+                if (c->var_primitive_probe) emit_mesh_primitive_probe(c, tid, probe_base, probe_draw);
                 spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_end);
                 spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_end);
             }
@@ -9962,6 +10005,9 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             spv_put(&c->sec_body, c->ps_out_type_id[m]);
             spv_put(&c->sec_body, v4);
             for (k = 0; k < 4; ++k) spv_put(&c->sec_body, fch[k]);
+            if (m == 1 && c->var_primitive_probe)
+                v4 = emit_glsl1(c, GLSLstd450UnpackUnorm4x8, c->t_v4f32,
+                        emit_load(c, c->t_u32, c->var_primitive_probe));
             emit_store(c, c->var_ps_out[m], v4);
         }
         else if (in->exp_target == 8 && c->var_frag_depth) /* exp mrtz */
@@ -10805,6 +10851,13 @@ static void seed_stage_and_abi(struct spv_ctx *c)
             c->ps_out_comp_type[0] = XS_COMP_FLOAT32;
             c->ps_out_type_id[0] = c->t_v4f32;
         }
+        if (c->primitive_probe && c->var_ps_out[1] && c->ps_out_type_id[1] == c->t_v4f32
+                && !(c->a8_rt_mask & 0x80000002u))
+        {
+            c->var_primitive_probe = add_global_var(c, c->t_ptr_in_u32, SpvStorageClassInput);
+            add_decor1(c, c->var_primitive_probe, SpvDecorationBuiltIn, SpvBuiltInPrimitiveId);
+            add_decor(c, c->var_primitive_probe, SpvDecorationFlat);
+        }
     }
     else if (p->stage == XS_STAGE_CS)
     {
@@ -10990,6 +11043,21 @@ static void seed_stage_and_abi(struct spv_ctx *c)
         spv_put(&c->sec_types, t_ptr_pi_arr); spv_put(&c->sec_types, SpvStorageClassOutput); spv_put(&c->sec_types, t_pi_arr);
         c->var_mesh_prim_indices = add_global_var(c, t_ptr_pi_arr, SpvStorageClassOutput);
         add_decor1(c, c->var_mesh_prim_indices, SpvDecorationBuiltIn, SpvBuiltInPrimitiveTriangleIndicesEXT);
+        if (c->primitive_probe)
+        {
+            UINT32 arr = alloc_id(c), ptr = alloc_id(c);
+            c->t_ptr_primitive_probe = alloc_id(c);
+            spv_op(&c->sec_types, SpvOpTypeArray, 4);
+            spv_put(&c->sec_types, arr); spv_put(&c->sec_types, c->t_u32); spv_put(&c->sec_types, c_max_p);
+            spv_op(&c->sec_types, SpvOpTypePointer, 4);
+            spv_put(&c->sec_types, ptr); spv_put(&c->sec_types, SpvStorageClassOutput); spv_put(&c->sec_types, arr);
+            spv_op(&c->sec_types, SpvOpTypePointer, 4);
+            spv_put(&c->sec_types, c->t_ptr_primitive_probe);
+            spv_put(&c->sec_types, SpvStorageClassOutput); spv_put(&c->sec_types, c->t_u32);
+            c->var_primitive_probe = add_global_var(c, ptr, SpvStorageClassOutput);
+            add_decor1(c, c->var_primitive_probe, SpvDecorationBuiltIn, SpvBuiltInPrimitiveId);
+            add_decor(c, c->var_primitive_probe, SpvDecorationPerPrimitiveEXT);
+        }
 
         /* Per-vertex and per-primitive attribute output arrays */
         t_v4_varr = 0; t_ptr_v4_varr = 0;
@@ -12480,8 +12548,8 @@ static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
         HeapFree(GetProcessHeap(), 0, spans);
 }
 
-bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_root_sig *rs,
-        UINT32 a8_rt_mask, struct xs_spirv_result *out)
+bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struct xs_root_sig *rs,
+        UINT32 a8_rt_mask, const struct xs_primitive_probe *probe, struct xs_spirv_result *out)
 {
     struct spv_ctx *c;
     struct xs_gfx10_inst *insts = NULL;
@@ -12495,6 +12563,9 @@ bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_r
     if (!prog || !prog->code || !prog->code_dwords || !out)
         return false;
     memset(out, 0, sizeof(*out));
+    if (probe && ((prog->stage != XS_STAGE_MS && prog->stage != XS_STAGE_PS)
+            || probe->base_sgpr >= MAX_SGPRS || probe->draw_sgpr >= MAX_SGPRS))
+        return false;
 
     c = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*c));
     if (c) c->a8_rt_mask = a8_rt_mask;
@@ -12565,6 +12636,7 @@ bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_r
 
     /* Initialize SPIR-V builder */
     c->prog = prog;
+    c->primitive_probe = probe;
     c->diag_tag = xs_cur_shader_tag;
     c->diag_on = xs_shader_diag_enabled(c->diag_tag);
     c->rs = rs;
@@ -12743,6 +12815,7 @@ bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_r
 
     init_core_types(c);
     seed_stage_and_abi(c);
+    if (probe && !c->var_primitive_probe) goto done;
 
     if (!c->is_multi_block)
     {
@@ -12900,6 +12973,8 @@ bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_r
     }
     if (prog->stage == XS_STAGE_MS)
         add_cap(c, SpvCapabilityMeshShadingEXT);
+    if (prog->stage == XS_STAGE_PS && c->var_primitive_probe)
+        add_cap(c, SpvCapabilityGeometry);
 
     add_ext(c, "SPV_KHR_float_controls");
     if (c->used_descriptor_indexing)
@@ -13089,6 +13164,7 @@ bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_r
                 prog->stage, num_insts, num_bbs, pos * 4u);
     }
 
+done:
     spv_buf_free(&fn_hdr);
     spv_buf_free(&c->sec_caps);
     spv_buf_free(&c->sec_entry);
@@ -13102,6 +13178,12 @@ bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_r
     HeapFree(GetProcessHeap(), 0, insts);
     HeapFree(GetProcessHeap(), 0, c);
     return out->words != NULL;
+}
+
+bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_root_sig *rs,
+        UINT32 a8_rt_mask, struct xs_spirv_result *out)
+{
+    return xs_spirv_compile_fssm_probe(prog, rs, a8_rt_mask, NULL, out);
 }
 
 /* ============================================================================

@@ -383,8 +383,16 @@ struct xs_spirv_result
 
 extern __thread UINT32 xs_cur_shader_tag; /* container bytes 4..7 of the shader being translated */
 bool xs_shader_diag_enabled(UINT32 tag);
+struct xs_primitive_probe
+{
+    UINT32 base_sgpr;
+    UINT32 draw_sgpr;
+};
+
 bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_root_sig *rs,
         UINT32 a8_rt_mask, struct xs_spirv_result *out);
+bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struct xs_root_sig *rs,
+        UINT32 a8_rt_mask, const struct xs_primitive_probe *probe, struct xs_spirv_result *out);
 bool xs_spirv_build_rectlist_gs(const struct xs_fssm_program *vs_prog,
         const struct xs_fssm_program *ps_prog, struct xs_spirv_result *out);
 bool xs_spirv_build_indirect_clamp_cs(struct xs_spirv_result *out);
@@ -409,7 +417,8 @@ struct xs_shader_info
 };
 
 bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_stage stage,
-        const struct xs_root_sig *rs, UINT32 a8_rt_mask, void **spirv_out, SIZE_T *spirv_size_out,
+        const struct xs_root_sig *rs, UINT32 a8_rt_mask, const struct xs_primitive_probe *probe,
+        void **spirv_out, SIZE_T *spirv_size_out,
         struct xs_shader_info *info);
 
 bool xs_shader_build_rectlist_gs(const void *vs_bytecode, SIZE_T vs_size,

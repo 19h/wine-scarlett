@@ -940,6 +940,13 @@ struct xs_shader_blob
     SIZE_T size;
 };
 
+static inline UINT32 xs_blob_tag(const struct xs_shader_blob *b)
+{
+    const BYTE *p = b ? (const BYTE *)b->data : NULL;
+    if (!p || b->size < 8) return 0;
+    return ((UINT32)p[4] << 24) | ((UINT32)p[5] << 16) | ((UINT32)p[6] << 8) | p[7];
+}
+
 struct xs_pso
 {
     struct xs_unknown_hdr            hdr;            /* +0x00 */

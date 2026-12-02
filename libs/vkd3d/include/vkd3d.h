@@ -449,6 +449,9 @@ VKD3D_API HRESULT vkd3d_create_image_resource(ID3D12Device *device,
  * completes and the resource is released. Size covers the full allocation. */
 VKD3D_API HRESULT vkd3d_create_host_buffer(ID3D12Device *device, void *address, uint64_t size,
         ID3D12Resource **resource);
+/* Record a batch from separate backing allocations with disjoint destinations. */
+VKD3D_API HRESULT vkd3d_copy_buffer_regions(ID3D12GraphicsCommandList *list, ID3D12Resource *dst,
+        ID3D12Resource *src, unsigned int count, const VkBufferCopy *regions);
 VKD3D_API ULONG vkd3d_resource_decref(ID3D12Resource *resource);
 VKD3D_API ULONG vkd3d_resource_incref(ID3D12Resource *resource);
 

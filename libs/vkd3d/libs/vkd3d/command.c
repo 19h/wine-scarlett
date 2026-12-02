@@ -6750,6 +6750,32 @@ static struct d3d12_command_list *unsafe_impl_from_ID3D12CommandList(ID3D12Comma
     return CONTAINING_RECORD(iface, struct d3d12_command_list, ID3D12GraphicsCommandList6_iface);
 }
 
+HRESULT vkd3d_copy_buffer_regions(ID3D12GraphicsCommandList *iface, ID3D12Resource *dst,
+        ID3D12Resource *src, unsigned int count, const VkBufferCopy *regions)
+{
+    const struct vkd3d_vk_device_procs *vk_procs;
+    struct d3d12_resource *dst_resource, *src_resource;
+    struct d3d12_command_list *list;
+
+    if (!iface || iface->lpVtbl != (const ID3D12GraphicsCommandListVtbl *)&d3d12_command_list_vtbl)
+        return E_NOINTERFACE;
+    list = unsafe_impl_from_ID3D12CommandList((ID3D12CommandList *)iface);
+    if (!list->is_recording || !count || !regions || !dst || !src || dst == src)
+        return E_INVALIDARG;
+    dst_resource = unsafe_impl_from_ID3D12Resource(dst);
+    src_resource = unsafe_impl_from_ID3D12Resource(src);
+    if (!d3d12_resource_is_buffer(dst_resource) || !d3d12_resource_is_buffer(src_resource)
+            || dst_resource->heap == src_resource->heap)
+        return E_INVALIDARG;
+
+    d3d12_command_list_track_resource_usage(list, dst_resource);
+    d3d12_command_list_track_resource_usage(list, src_resource);
+    d3d12_command_list_end_current_render_pass(list);
+    vk_procs = &list->device->vk_procs;
+    VK_CALL(vkCmdCopyBuffer(list->vk_command_buffer, src_resource->u.vk_buffer, dst_resource->u.vk_buffer, count, regions));
+    return S_OK;
+}
+
 static HRESULT d3d12_command_list_init(struct d3d12_command_list *list,
         struct d3d12_device *device, D3D12_COMMAND_LIST_TYPE type)
 {

@@ -3905,6 +3905,7 @@ static HRESULT xs_alloc_title_resource(struct xs_device *dev, struct xs_resource
 
 static void xs_resource_free_body(struct xs_resource *r, bool release_dev)
 {
+    if (r->texture_views) xs_release_texture_views(r);
     if (r->vram_bytes && r->dev) { InterlockedAdd64(&r->dev->vram_placed_bytes, -(LONG64)r->vram_bytes); r->vram_bytes = 0; }
     if (!r->is_raw_placed) xs_va_unregister(r->dev, r);   /* host copies of raw views are never registered */
     if (r->xg_comp)

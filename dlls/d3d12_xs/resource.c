@@ -21,6 +21,7 @@
 #include "d3d12_xs_private.h"
 #include "../xg_xs/xg_xs_private.h"
 #include "wine/exception.h"
+#include "wine/gameos_memory.h"
 #ifdef __x86_64__
 #include <immintrin.h> /* AES rounds of xs_hash128 */
 #endif
@@ -2343,24 +2344,28 @@ UINT32 xs_device_collect_dirty_placed_resources(struct xs_device *dev, struct xs
     return n_dirty;
 }
 
-static void xs_try_enable_uav_write_watch(struct xs_resource *r)
-{
-    typedef LONG (WINAPI *PFN_NtDirectGraphicsCall)(ULONG, void *, ULONG, void *, ULONG);
-    static PFN_NtDirectGraphicsCall pNtDirectGraphicsCall = NULL;
-    static bool s_resolved = false;
-    MEMORY_BASIC_INFORMATION mbi;
-    UINT64 args[2];
+typedef LONG (WINAPI *xs_direct_graphics_call)(ULONG, void *, ULONG, void *, ULONG);
 
-    if (!r || !r->cpu_ptr || !r->desc.Width) return;
-    if (getenv("XS_NO_UAV_WW")) return;
-    if (!s_resolved)
+static xs_direct_graphics_call xs_watch_graphics_call(void)
+{
+    static xs_direct_graphics_call call;
+
+    if (!call)
     {
         HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
         if (ntdll)
-            pNtDirectGraphicsCall = (PFN_NtDirectGraphicsCall)GetProcAddress(ntdll, "NtDirectGraphicsCall");
-        s_resolved = true;
+            call = (xs_direct_graphics_call)GetProcAddress(ntdll, "NtDirectGraphicsCall");
     }
-    if (!pNtDirectGraphicsCall) return;
+    return call;
+}
+
+static void xs_try_enable_uav_write_watch(struct xs_resource *r)
+{
+    xs_direct_graphics_call call = xs_watch_graphics_call();
+    MEMORY_BASIC_INFORMATION mbi;
+    UINT64 args[2];
+
+    if (!call || !r || !r->cpu_ptr || !r->desc.Width || getenv("XS_NO_UAV_WW")) return;
     if (VirtualQuery(r->cpu_ptr, &mbi, sizeof(mbi)) != sizeof(mbi) || !mbi.AllocationBase)
     {
         static LONG s_logs;
@@ -2372,7 +2377,7 @@ static void xs_try_enable_uav_write_watch(struct xs_resource *r)
     args[0] = (UINT64)(ULONG_PTR)r->cpu_ptr;
     args[1] = r->desc.Width;
     {
-        LONG st = pNtDirectGraphicsCall(0x001500C4u, args, sizeof(args), NULL, 0);
+        LONG st = call(0x001500C4u, args, sizeof(args), NULL, 0);
         if (st == 0)
         {
             r->uav_watch_alloc_base = mbi.AllocationBase;
@@ -2542,7 +2547,7 @@ static int __cdecl cmp_watched_item(const void *a, const void *b)
 
 static bool append_watched_slices(struct xs_watched_item **arr, UINT32 *count, UINT32 *cap,
         struct xs_watched_item *stack_buf, const void *base_ptr, UINT64 byte_len,
-        UINT32 item_idx, bool is_heap)
+        UINT32 item_idx, bool is_heap, UINT64 known_alloc)
 {
     UINT64 cur = (UINT64)(ULONG_PTR)base_ptr;
     UINT64 end = cur + byte_len;
@@ -2552,14 +2557,21 @@ static bool append_watched_slices(struct xs_watched_item **arr, UINT32 *count, U
     while (cur < end)
     {
         UINT64 reg_end, ab, p0, p1;
-        if (VirtualQuery((const void *)(ULONG_PTR)cur, &mbi, sizeof(mbi)) != sizeof(mbi) || !mbi.RegionSize)
-            break;
-        reg_end = (UINT64)(ULONG_PTR)mbi.BaseAddress + (UINT64)mbi.RegionSize;
-        if (reg_end <= cur) break;
-        if (reg_end > end) reg_end = end;
-
-        ab = (UINT64)(ULONG_PTR)mbi.AllocationBase;
-        if (ab && mbi.State == MEM_COMMIT)
+        if (known_alloc)
+        {
+            reg_end = end;
+            ab = known_alloc;
+        }
+        else
+        {
+            if (VirtualQuery((const void *)(ULONG_PTR)cur, &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
+            reg_end = (UINT64)(ULONG_PTR)mbi.BaseAddress + mbi.RegionSize;
+            if (reg_end <= cur) return false;
+            if (reg_end > end) reg_end = end;
+            ab = mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))
+                    ? (UINT64)(ULONG_PTR)mbi.AllocationBase : 0;
+        }
+        if (ab)
         {
             p0 = cur & ~4095ull;
             p1 = (reg_end + 4095ull) & ~4095ull;
@@ -2585,7 +2597,7 @@ static bool append_watched_slices(struct xs_watched_item **arr, UINT32 *count, U
                     }
                     else
                         na = HeapReAlloc(GetProcessHeap(), 0, *arr, (SIZE_T)nc * sizeof(*na));
-                    if (!na) break;
+                    if (!na) return false;
                     *arr = na;
                     *cap = nc;
                 }
@@ -2729,6 +2741,8 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
     struct xs_resource *stack_bufs[256];
     bool stack_dirty[256];
     struct xs_watched_item stack_watched[384];
+    struct gameos_watch_range ranges[128];
+    xs_direct_graphics_call query_ranges = xs_watch_graphics_call();
     struct xs_resource **bufs = stack_bufs;
     bool *dirty_flags = stack_dirty;
     struct xs_watched_item *watched = stack_watched;
@@ -2820,7 +2834,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
                 xs_desc_sync_heap_full(dev, h);
             }
             if (!append_watched_slices(&watched, &nwatched, &wcap, stack_watched,
-                    h->shadow_cpu, shadow_bytes, i, true))
+                    h->shadow_cpu, shadow_bytes, i, true, 0))
             {
                 h->shadow_watch_active = false;
                 xs_desc_sync_heap_full(dev, h);
@@ -2833,6 +2847,20 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
     for (i = 0; i < nbufs; ++i)
     {
         struct xs_resource *res = bufs[i];
+        UINT32 index = i % ARRAY_SIZE(ranges);
+        if (!index)
+        {
+            UINT32 j, count = min(nbufs - i, ARRAY_SIZE(ranges));
+            for (j = 0; j < count; ++j)
+            {
+                ranges[j].address = (UINT_PTR)bufs[i + j]->cpu_ptr;
+                ranges[j].size = bufs[i + j]->desc.Width;
+                ranges[j].allocation_base = 0;
+            }
+            if (query_ranges && query_ranges(GAMEOS_QUERY_WATCH_ALLOCATIONS, ranges,
+                    count * sizeof(*ranges), NULL, 0))
+                query_ranges = NULL;
+        }
         if (!res->uav_watch_active)
         {
             /* A buffer without a working write watch is compared in full against its shadow at every submission.
@@ -2855,7 +2883,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
                 xs_uav_full_scan_buf(dev, host_cl, res, &dirty_flags[i], &gpu_work);
             }
             if (!append_watched_slices(&watched, &nwatched, &wcap, stack_watched,
-                    res->cpu_ptr, res->desc.Width, i, false))
+                    res->cpu_ptr, res->desc.Width, i, false, query_ranges ? ranges[index].allocation_base : 0))
             {
                 res->uav_watch_active = false;
                 xs_uav_full_scan_buf(dev, host_cl, res, &dirty_flags[i], &gpu_work);

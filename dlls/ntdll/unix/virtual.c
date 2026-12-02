@@ -87,6 +87,7 @@
 #include "winternl.h"
 #include "ddk/wdm.h"
 #include "wine/list.h"
+#include "wine/gameos_memory.h"
 #include "wine/rbtree.h"
 #include "unix_private.h"
 #include "wine/debug.h"
@@ -452,12 +453,12 @@ static void kernel_writewatch_reset( void *start, SIZE_T len )
         ERR( "ioctl(PAGEMAP_SCAN) failed, err %s.\n", strerror(errno) );
 }
 
-static void kernel_writewatch_register_range( struct file_view *view, void *base, size_t size, BOOL initially_clean )
+static BOOL kernel_writewatch_register_range( struct file_view *view, void *base, size_t size, BOOL initially_clean )
 {
     struct uffdio_register uffdio_register;
     struct uffdio_writeprotect wp;
 
-    if (!(view->protect & VPROT_WRITEWATCH) || !use_kernel_writewatch) return;
+    if (!(view->protect & VPROT_WRITEWATCH) || !use_kernel_writewatch) return FALSE;
 
     size = ROUND_SIZE( base, size, host_page_mask );
     base = (char *)ROUND_ADDR( base, host_page_mask );
@@ -471,26 +472,55 @@ static void kernel_writewatch_register_range( struct file_view *view, void *base
     if (ioctl( uffd_fd, UFFDIO_REGISTER, &uffdio_register ) == -1)
     {
         ERR( "ioctl( UFFDIO_REGISTER ) failed, %s.\n", strerror(errno) );
-        return;
+        return FALSE;
     }
 
-    if (!(uffdio_register.ioctls & UFFDIO_WRITEPROTECT))
+    if (!(uffdio_register.ioctls & (1ull << _UFFDIO_WRITEPROTECT)))
     {
         ERR( "uffdio_register.ioctls %s.\n", wine_dbgstr_longlong(uffdio_register.ioctls) );
-        return;
+        ioctl( uffd_fd, UFFDIO_UNREGISTER, &uffdio_register.range );
+        return FALSE;
     }
     /* A physical remap replaces the contents even if the title never writes this VA.
      * Leave it unprotected so the next scan reports it and rearms the watch. */
-    if (!initially_clean) return;
+    if (!initially_clean) return TRUE;
     wp.range.start = (UINT_PTR)base;
     wp.range.len = size;
     wp.mode = UFFDIO_WRITEPROTECT_MODE_WP;
 
     if (ioctl( uffd_fd, UFFDIO_WRITEPROTECT, &wp ) == -1)
+    {
         ERR( "ioctl( UFFDIO_WRITEPROTECT ) failed, %s.\n", strerror(errno) );
+        return FALSE;
+    }
+    return TRUE;
 }
 
-static void kernel_get_write_watches( void *base, SIZE_T size, void **buffer, ULONG_PTR *count, BOOL reset )
+/* A host remap may replace a subset of a watched view. Register only missing
+ * intervals, leaving existing dirty information intact for overlapping mirrors. */
+static BOOL gameos_repair_write_watch( struct file_view *view, const void *base, const void *end )
+{
+    struct page_region regions[16];
+    struct pm_scan_arg arg = { .size = sizeof(arg), .vec = (UINT_PTR)regions, .vec_len = ARRAY_SIZE(regions),
+        .category_mask = PAGE_IS_WPALLOWED, .category_inverted = PAGE_IS_WPALLOWED,
+        .return_mask = PAGE_IS_WPALLOWED };
+    int i, count;
+
+    arg.start = (UINT_PTR)base;
+    arg.end = (UINT_PTR)end;
+    while (arg.start < arg.end)
+    {
+        if ((count = ioctl( pagemap_fd, PAGEMAP_SCAN, &arg )) < 0) return FALSE;
+        for (i = 0; i < count; ++i)
+            if (!kernel_writewatch_register_range( view, (void *)(UINT_PTR)regions[i].start,
+                    regions[i].end - regions[i].start, FALSE )) return FALSE;
+        if (arg.walk_end <= arg.start) return FALSE;
+        arg.start = arg.walk_end;
+    }
+    return TRUE;
+}
+
+static NTSTATUS kernel_get_write_watches( void *base, SIZE_T size, void **buffer, ULONG_PTR *count, BOOL reset )
 {
     struct pm_scan_arg arg = { 0 };
     struct page_region rgns[256];
@@ -509,6 +539,7 @@ static void kernel_get_write_watches( void *base, SIZE_T size, void **buffer, UL
     arg.vec = (ULONG_PTR)rgns;
     arg.vec_len = ARRAY_SIZE(rgns);
     if (reset) arg.flags |= PM_SCAN_WP_MATCHING;
+    arg.flags |= PM_SCAN_CHECK_WPASYNC;
     arg.category_mask = PAGE_IS_WRITTEN;
     arg.return_mask = PAGE_IS_WRITTEN;
 
@@ -521,8 +552,9 @@ static void kernel_get_write_watches( void *base, SIZE_T size, void **buffer, UL
 
         if ((rgn_count = ioctl( pagemap_fd, PAGEMAP_SCAN, &arg )) < 0)
         {
-            ERR( "ioctl( PAGEMAP_SCAN ) failed, error %s.\n", strerror(errno) );
-            return;
+            WARN( "ioctl( PAGEMAP_SCAN ) failed for %p-%p, error %s.\n", addr, (void *)(UINT_PTR)arg.end,
+                  strerror(errno) );
+            return STATUS_UNSUCCESSFUL;
         }
         if (!rgn_count) break;
 
@@ -547,6 +579,7 @@ static void kernel_get_write_watches( void *base, SIZE_T size, void **buffer, UL
         if (!(size -= next_addr - addr)) break;
         addr = next_addr;
     }
+    return STATUS_SUCCESS;
 }
 #else
 static void kernel_writewatch_init(void)
@@ -561,9 +594,10 @@ static void kernel_writewatch_register_range( struct file_view *view, void *base
 {
 }
 
-static void kernel_get_write_watches( void *base, SIZE_T size, void **buffer, ULONG_PTR *count, BOOL reset )
+static NTSTATUS kernel_get_write_watches( void *base, SIZE_T size, void **buffer, ULONG_PTR *count, BOOL reset )
 {
     assert( 0 );
+    return STATUS_NOT_SUPPORTED;
 }
 #endif
 
@@ -6814,7 +6848,7 @@ NTSTATUS WINAPI NtGetWriteWatch( HANDLE process, ULONG flags, PVOID base, SIZE_T
         char *end = addr + size;
 
         if (use_kernel_writewatch)
-            kernel_get_write_watches( base, size, addresses, count, flags & WRITE_WATCH_FLAG_RESET );
+            status = kernel_get_write_watches( base, size, addresses, count, flags & WRITE_WATCH_FLAG_RESET );
         else
         {
             while (pos < *count && addr < end)
@@ -7910,6 +7944,36 @@ NTSTATUS gameos_copy_page_mappings( const void *ops_in, ULONG op_count )
     return status;
 }
 
+/* Most GPU buffers occupy one committed extent. Check a batch under one
+ * virtual_mutex acquisition. Mixed views and protections use the ordinary
+ * VirtualQuery path in the caller, including server-owned SEC_RESERVE ranges. */
+NTSTATUS gameos_query_watch_allocations( struct gameos_watch_range *ranges, ULONG count )
+{
+    sigset_t sigset;
+    ULONG i;
+
+    if (!use_kernel_writewatch) return STATUS_NOT_SUPPORTED;
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    for (i = 0; i < count; ++i)
+    {
+        struct file_view *view;
+        BYTE vprot;
+        char *base = (char *)(UINT_PTR)ranges[i].address;
+        SIZE_T size = ROUND_SIZE( base, ranges[i].size, page_mask );
+
+        ranges[i].allocation_base = 0;
+        base = ROUND_ADDR( base, page_mask );
+        if (!size || !(view = find_view( base, size ))) continue;
+        if (!(view->protect & VPROT_WRITEWATCH) || (view->protect & SEC_RESERVE)) continue;
+        if (get_vprot_range_size( base, size, ~VPROT_WRITEWATCH, &vprot ) == size
+                && (vprot & VPROT_COMMITTED) && !(vprot & VPROT_GUARD)
+                && (vprot & (VPROT_READ | VPROT_WRITE | VPROT_WRITECOPY)))
+            ranges[i].allocation_base = (UINT_PTR)view->base;
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS gameos_enable_write_watch( void *base, SIZE_T size )
 {
     NTSTATUS status = STATUS_NOT_SUPPORTED;
@@ -7936,7 +8000,17 @@ NTSTATUS gameos_enable_write_watch( void *base, SIZE_T size )
         if (!(view->protect & VPROT_WRITEWATCH))
         {
             view->protect |= VPROT_WRITEWATCH;
-            kernel_writewatch_register_range( view, view->base, view->size, TRUE );
+            if (!kernel_writewatch_register_range( view, view->base, view->size, FALSE ))
+            {
+                view->protect &= ~VPROT_WRITEWATCH;
+                status = STATUS_NOT_SUPPORTED;
+                break;
+            }
+        }
+        else if (!gameos_repair_write_watch( view, cur, min(end, (char *)view->base + view->size) ))
+        {
+            status = STATUS_NOT_SUPPORTED;
+            break;
         }
         cur = (char *)view->base + view->size;
     }

@@ -8522,22 +8522,31 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                     && (nwords == 4 || nwords == 8 || nwords == 16))
             {
                 /* Descriptor load from table/heap -> propagate exact CBV/SRV/UAV/SAMPLER provenance! */
-                bool is_smp = (bp->kind == PROV_SMP_HEAP_BASE);
+                struct sgpr_prov base = *bp;
+                bool is_smp = (base.kind == PROV_SMP_HEAP_BASE);
                 UINT32 stride_shift, sgpr_stride, n_descs, rel_idx, heap_idx0, dk;
-                UINT32 static_desc_off0 = 0;
-                if (bp->kind == PROV_DESC_TABLE)
-                    is_smp = is_desc_table_sampler(c, bp->root_slot);
+                UINT32 static_desc_off0 = 0, k;
+                if (base.kind == PROV_DESC_TABLE)
+                    is_smp = is_desc_table_sampler(c, base.root_slot);
                 stride_shift = is_smp ? 4u : 5u; /* 16B sampler / 32B view */
                 sgpr_stride  = is_smp ? 4u : 8u; /* 4 SGPRs sampler / 8 SGPRs view */
                 n_descs      = (nwords <= sgpr_stride) ? 1u : (nwords / sgpr_stride);
                 rel_idx = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, off_id, const_u32(c, stride_shift));
                 heap_idx0 = rel_idx;
-                if (bp->kind == PROV_DESC_TABLE)
+                if (base.kind == PROV_DESC_TABLE)
                 {
-                    UINT32 tbase = table_base_to_xbox(c, load_pc_u32(c, c->desc_table_pc_word_off + bp->pc_table_idx));
-                    static_desc_off0 = bp->static_offset_descs + ((UINT32)in->offset >> stride_shift);
+                    UINT32 tbase = table_base_to_xbox(c, load_pc_u32(c, c->desc_table_pc_word_off + base.pc_table_idx));
+                    static_desc_off0 = base.static_offset_descs + ((UINT32)in->offset >> stride_shift);
                     heap_idx0 = emit_binop(c, SpvOpIAdd, c->t_u32, tbase,
-                            emit_binop(c, SpvOpIAdd, c->t_u32, const_u32(c, bp->static_offset_descs), rel_idx));
+                            emit_binop(c, SpvOpIAdd, c->t_u32, const_u32(c, base.static_offset_descs), rel_idx));
+                }
+                /* The load replaces every destination SGPR, including a previous V# stride.
+                 * The address pair itself can lie inside the destination. */
+                for (k = 0; k < nwords && in->dst + k < MAX_SGPRS; ++k)
+                {
+                    memset(&c->prov[in->dst + k], 0, sizeof(c->prov[0]));
+                    c->s_rsrc1_bits[in->dst + k] = 0;
+                    c->s_const_valid[in->dst + k] = false;
                 }
                 for (dk = 0; dk < n_descs; ++dk)
                 {
@@ -8546,8 +8555,8 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                     UINT32 hidx = dk ? emit_binop(c, SpvOpIAdd, c->t_u32, heap_idx0, const_u32(c, dk)) : heap_idx0;
                     UINT32 idx_var;
                     if (dst_s >= MAX_SGPRS) break;
-                    if (bp->kind == PROV_DESC_TABLE)
-                        dst_kind = resolve_table_desc_kind(c, bp->root_slot, static_desc_off0 + dk, nwords == 4);
+                    if (base.kind == PROV_DESC_TABLE)
+                        dst_kind = resolve_table_desc_kind(c, base.root_slot, static_desc_off0 + dk, nwords == 4);
                     if (!is_smp)
                     {
                         /* Translate the Xbox heap index to the host heap exactly like xs_desc_host_index() */
@@ -8560,9 +8569,8 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                     }
                     idx_var = get_desc_idx_var(c, dst_s);
                     store_desc_idx_var(c, idx_var, hidx);
-                    memset(&c->prov[dst_s], 0, sizeof(c->prov[dst_s]));
                     c->prov[dst_s].kind = dst_kind;
-                    c->prov[dst_s].root_slot = bp->root_slot;
+                    c->prov[dst_s].root_slot = base.root_slot;
                     c->prov[dst_s].dyn_idx_var = idx_var;
                     c->prov[dst_s].stride_bytes = (dst_kind == PROV_HEAP_CBV || dst_kind == PROV_ROOT_CBV) ? 16u : 0u;
                     if (!is_smp && dst_kind != PROV_HEAP_CBV && dst_kind != PROV_ROOT_CBV && c->t_synth_count > 0)
@@ -11380,6 +11388,8 @@ static void compute_cfg_provenance(struct spv_ctx *c, struct spv_cfg_ctx *cfg)
                         n_descs      = (nwords <= sgpr_stride) ? 1u : (nwords / sgpr_stride);
                         if (base_copy.kind == PROV_DESC_TABLE)
                             static_desc_off0 = base_copy.static_offset_descs + ((UINT32)in->offset >> stride_shift);
+                        if (in->dst < MAX_SGPRS)
+                            memset(cur + in->dst, 0, min(nwords, MAX_SGPRS - (UINT32)in->dst) * sizeof(cur[0]));
                         for (dk = 0; dk < n_descs; ++dk)
                         {
                             UINT32 dst_s = in->dst + dk * sgpr_stride;

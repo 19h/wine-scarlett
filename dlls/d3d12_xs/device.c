@@ -1272,10 +1272,10 @@ static UINT32 xs_fixup_host_blend_for_rt_formats(D3D12_BLEND_DESC *blend,
 
 /* Compile one PSO stage and remember whether its translation dropped instructions (XS_STRICT) */
 static bool xs_pso_compile_stage(struct xs_pso *p, const void *data, SIZE_T size, enum xs_hw_stage stage,
-        UINT32 a8_rt_mask, void **spirv_out, SIZE_T *spirv_size_out)
+        UINT32 a8_rt_mask, void **spirv_out, SIZE_T *spirv_size_out, const struct xs_primitive_probe *probe)
 {
     struct xs_shader_info info;
-    bool ok = xs_shader_compile_stage_info(data, size, stage, p->rs, a8_rt_mask, spirv_out, spirv_size_out, &info);
+    bool ok = xs_shader_compile_stage_info(data, size, stage, p->rs, a8_rt_mask, probe, spirv_out, spirv_size_out, &info);
     {
         UINT32 i, j;
         for (i = 0; ok && i < info.table_acc_count; ++i)
@@ -1419,7 +1419,7 @@ static ID3D12PipelineState *materialize_graphics_pso(struct xs_pso *p, bool want
     if (want_rect_gs)
         gd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
 
-    if (xs_pso_compile_stage(p, p->vs.data, p->vs.size, XS_STAGE_VS, 0, &vs_spv, &vs_sz))
+    if (xs_pso_compile_stage(p, p->vs.data, p->vs.size, XS_STAGE_VS, 0, &vs_spv, &vs_sz, NULL))
     {
         gd.VS.pShaderBytecode = vs_spv;
         gd.VS.BytecodeLength = vs_sz;
@@ -1430,7 +1430,7 @@ static ID3D12PipelineState *materialize_graphics_pso(struct xs_pso *p, bool want
         gd.VS.BytecodeLength = p->vs.size;
     }
 
-    if (p->ps.data && p->ps.size && xs_pso_compile_stage(p, p->ps.data, p->ps.size, XS_STAGE_PS, a8_rt_mask, &ps_spv, &ps_sz))
+    if (p->ps.data && p->ps.size && xs_pso_compile_stage(p, p->ps.data, p->ps.size, XS_STAGE_PS, a8_rt_mask, &ps_spv, &ps_sz, NULL))
     {
         gd.PS.pShaderBytecode = ps_spv;
         gd.PS.BytecodeLength = ps_sz;
@@ -1633,7 +1633,7 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
         SIZE_T cs_sz = 0;
         D3D12_COMPUTE_PIPELINE_STATE_DESC cd = p->cmp_desc;
         cd.pRootSignature = p->rs && p->rs->host_rs ? p->rs->host_rs : p->dev->direct_heap_rs;
-        if (xs_pso_compile_stage(p, p->cs.data, p->cs.size, XS_STAGE_CS, 0, &cs_spv, &cs_sz))
+        if (xs_pso_compile_stage(p, p->cs.data, p->cs.size, XS_STAGE_CS, 0, &cs_spv, &cs_sz, NULL))
         {
             cd.CS.pShaderBytecode = cs_spv;
             cd.CS.BytecodeLength = cs_sz;
@@ -1702,6 +1702,11 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
         ID3D12RootSignature *host_rs;
         D3D12_SHADER_BYTECODE bc;
         UINT32 a8_rt_mask;
+        const char *probe_spec = getenv("XS_DUMP_MESH_PRIMS");
+        struct xs_primitive_probe probe;
+        UINT32 mesh_tag, pixel_tag;
+        char trailing;
+        bool probed = false;
 
 #define PUSH_SUBOBJ(type_enum, val_var, val_align) do { \
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE _t = (type_enum); \
@@ -1722,13 +1727,32 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
         if (!sd.Count) sd.Count = 1;
         a8_rt_mask = xs_fixup_host_blend_for_rt_formats(&blend, rtf.RTFormats, rtf.NumRenderTargets);
 
-        xs_pso_compile_stage(p, p->ms.data, p->ms.size, XS_STAGE_MS, 0, &ms_spv, &ms_sz);
-        if (p->ps.data && p->ps.size)
-            xs_pso_compile_stage(p, p->ps.data, p->ps.size, XS_STAGE_PS, a8_rt_mask, &ps_spv, &ps_sz);
-        if (getenv("XS_DUMP_MESH_IDS") && rtf.NumRenderTargets >= 3 && rtf.RTFormats[1] == DXGI_FORMAT_R8G8B8A8_UNORM)
-            xs_mark_mesh_pixels(&p->ms, &ps_spv, &ps_sz);
+        /* XS_DUMP_MESH_PRIMS=mesh_tag/pixel_tag:base_sgpr,draw_sgpr writes a primitive payload into MRT 1. */
+        if (probe_spec && sscanf(probe_spec, "%x/%x:%u,%u%c", &mesh_tag, &pixel_tag,
+                &probe.base_sgpr, &probe.draw_sgpr, &trailing) == 4 && mesh_tag && pixel_tag
+                && mesh_tag == xs_blob_tag(&p->ms) && pixel_tag == xs_blob_tag(&p->ps)
+                && rtf.NumRenderTargets >= 3 && rtf.RTFormats[1] == DXGI_FORMAT_R8G8B8A8_UNORM)
+        {
+            probed = xs_pso_compile_stage(p, p->ms.data, p->ms.size, XS_STAGE_MS, 0, &ms_spv, &ms_sz, &probe)
+                    && xs_pso_compile_stage(p, p->ps.data, p->ps.size, XS_STAGE_PS, a8_rt_mask, &ps_spv, &ps_sz, &probe);
+            if (!probed)
+            {
+                HeapFree(GetProcessHeap(), 0, ms_spv);
+                HeapFree(GetProcessHeap(), 0, ps_spv);
+                ms_spv = ps_spv = NULL;
+                ms_sz = ps_sz = 0;
+            }
+        }
+        if (!probed)
+        {
+            xs_pso_compile_stage(p, p->ms.data, p->ms.size, XS_STAGE_MS, 0, &ms_spv, &ms_sz, NULL);
+            if (p->ps.data && p->ps.size)
+                xs_pso_compile_stage(p, p->ps.data, p->ps.size, XS_STAGE_PS, a8_rt_mask, &ps_spv, &ps_sz, NULL);
+            if (getenv("XS_DUMP_MESH_IDS") && rtf.NumRenderTargets >= 3 && rtf.RTFormats[1] == DXGI_FORMAT_R8G8B8A8_UNORM)
+                xs_mark_mesh_pixels(&p->ms, &ps_spv, &ps_sz);
+        }
         if (p->as.data && p->as.size)
-            xs_pso_compile_stage(p, p->as.data, p->as.size, XS_STAGE_AS, 0, &as_spv, &as_sz);
+            xs_pso_compile_stage(p, p->as.data, p->as.size, XS_STAGE_AS, 0, &as_spv, &as_sz, NULL);
 
         host_rs = p->rs && p->rs->host_rs ? p->rs->host_rs : p->dev->direct_heap_rs;
         PUSH_SUBOBJ(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, host_rs, __alignof__(host_rs));
@@ -1819,6 +1843,8 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
         }
         else
         {
+            if (probed) WARN("DUMP_MESH_PRIMS sh=%08x/%08x base=s%u draw=s%u\n",
+                    mesh_tag, pixel_tag, probe.base_sgpr, probe.draw_sgpr);
             InterlockedExchangePointer((void * volatile *)&p->host_pso, new_pso);
         }
     }

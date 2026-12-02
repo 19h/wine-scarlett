@@ -173,13 +173,6 @@ static const char *xs_checkpoints_path(void)
     return path;
 }
 
-static UINT32 xs_blob_tag(const struct xs_shader_blob *b)
-{
-    const BYTE *p = b ? (const BYTE *)b->data : NULL;
-    if (!p || b->size < 8) return 0;
-    return ((UINT32)p[4] << 24) | ((UINT32)p[5] << 16) | ((UINT32)p[6] << 8) | p[7];
-}
-
 static void xs_cl_checkpoint(struct xs_cmd_list *cl)
 {
     const struct xs_pso *p = cl->cur_pso;
@@ -576,6 +569,12 @@ static void xs_dump_pass(struct xs_cmd_list *cl)
     for (i = 0; i < nu && o < (int)sizeof(buf) - 40; ++i) o += snprintf(buf + o, sizeof(buf) - o, "%s%p", i ? "," : "", u[i]);
     o += snprintf(buf + o, sizeof(buf) - o, " S=");
     for (i = 0; i < ns && o < (int)sizeof(buf) - 40; ++i) o += snprintf(buf + o, sizeof(buf) - o, "%s%p", i ? "," : "", s[i]);
+    if (filter && !p->is_compute && cl->cur_viewport_count == 1 && o < (int)sizeof(buf))
+    {
+        const D3D12_VIEWPORT *vp = &cl->cur_viewports[0];
+        snprintf(buf + o, sizeof(buf) - o, " vp=%g,%g,%g,%g",
+                vp->TopLeftX, vp->TopLeftY, vp->Width, vp->Height);
+    }
     WARN("%s\n", buf);
     xs_dump_pass_slots(cl, seq);
 }

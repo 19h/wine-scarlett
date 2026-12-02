@@ -367,11 +367,12 @@ done:
 bool xs_shader_compile_stage_ex(const void *bytecode, SIZE_T size, enum xs_hw_stage stage,
         const struct xs_root_sig *rs, UINT32 a8_rt_mask, void **spirv_out, SIZE_T *spirv_size_out)
 {
-    return xs_shader_compile_stage_info(bytecode, size, stage, rs, a8_rt_mask, spirv_out, spirv_size_out, NULL);
+    return xs_shader_compile_stage_info(bytecode, size, stage, rs, a8_rt_mask, NULL, spirv_out, spirv_size_out, NULL);
 }
 
 bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_stage stage,
-        const struct xs_root_sig *rs, UINT32 a8_rt_mask, void **spirv_out, SIZE_T *spirv_size_out,
+        const struct xs_root_sig *rs, UINT32 a8_rt_mask, const struct xs_primitive_probe *probe,
+        void **spirv_out, SIZE_T *spirv_size_out,
         struct xs_shader_info *info)
 {
     struct xs_fssm_program prog;
@@ -388,7 +389,9 @@ bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_
     /* Fast check: already raw SPIR-V -> pass straight through */
     if (size >= 20 && *(const UINT32 *)bytecode == 0x07230203u)
     {
-        void *copy = HeapAlloc(GetProcessHeap(), 0, size);
+        void *copy;
+        if (probe) return false;
+        copy = HeapAlloc(GetProcessHeap(), 0, size);
         if (!copy) return false;
         memcpy(copy, bytecode, size);
         *spirv_out = copy;
@@ -465,7 +468,7 @@ bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_
 
     xs_cur_shader_tag = (size >= 8) ? (((UINT32)((const BYTE *)bytecode)[4] << 24) | ((UINT32)((const BYTE *)bytecode)[5] << 16)
             | ((UINT32)((const BYTE *)bytecode)[6] << 8) | ((const BYTE *)bytecode)[7]) : 0;
-    diagnostic = xs_shader_diag_enabled(xs_cur_shader_tag);
+    diagnostic = probe || xs_shader_diag_enabled(xs_cur_shader_tag);
     reuse = !diagnostic && !xs_shader_report_mode() && !xs_shader_strict_mode();
     if (reuse && cache_mem_lookup(h0, h1, spirv_out, spirv_size_out))
     {
@@ -488,7 +491,7 @@ bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_
     /* Standard PC DXBC/DXIL without XDAT -> return copy unchanged for vkd3d native compiler */
     if (prog.is_pc_dxbc)
     {
-        void *copy = HeapAlloc(GetProcessHeap(), 0, size);
+        void *copy = probe ? NULL : HeapAlloc(GetProcessHeap(), 0, size);
         xs_fssm_free(&prog);
         if (!copy) return false;
         memcpy(copy, bytecode, size);
@@ -497,7 +500,7 @@ bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_
         return true;
     }
 
-    if (!xs_spirv_compile_fssm(&prog, rs, a8_rt_mask, &res))
+    if (!xs_spirv_compile_fssm_probe(&prog, rs, a8_rt_mask, probe, &res))
     {
         WARN("FSSM -> SPIR-V compile failed (stage=%u)\n", prog.stage);
         xs_fssm_free(&prog);

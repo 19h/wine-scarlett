@@ -10066,7 +10066,7 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
          * XS_PROBE_GROUP=x selects every invocation in a mesh workgroup, including inactive lanes.
          * Register 1001 records whether the current lane is active. */
         static __thread UINT32 p_tag, parsed_tag, p_offs[32], n_offs, p_regs[16], n_regs, pixel_x, pixel_y;
-        static __thread UINT32 filter_vgpr, filter_mask;
+        static __thread UINT32 filter_vgpr, filter_mask, filter_value;
         static __thread UINT32 group_x;
         static __thread bool pixel_selected, group_selected, p_init;
         UINT32 oi, p_off;
@@ -10078,7 +10078,7 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             char *end;
             parsed_tag = xs_cur_shader_tag;
             p_tag = n_offs = n_regs = 0;
-            filter_mask = 0;
+            filter_mask = filter_value = 0;
             if (pixel) pixel_selected = sscanf(pixel, "%u,%u", &pixel_x, &pixel_y) == 2;
             group_selected = group && sscanf(group, "%u", &group_x) == 1;
             /* Semicolon-separated stage specifications share one diagnostic ring. */
@@ -10110,12 +10110,15 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                     if (end == q) { n_regs--; break; }
                     q = end;
                 }
-                /* %VGPR/mask selects active lanes whose guest VGPR has the masked bits clear. */
+                /* %VGPR/mask[=value] matches a guest value in active lanes. */
                 if (*q == '%')
                 {
                     filter_vgpr = strtoul(q + 1, &end, 0);
                     if (end != q + 1 && *end == '/' && filter_vgpr < MAX_VGPRS)
-                        filter_mask = strtoul(end + 1, NULL, 0);
+                    {
+                        filter_mask = strtoul(end + 1, &end, 0);
+                        if (*end == '=') filter_value = strtoul(end + 1, NULL, 0);
+                    }
                 }
                 break;
             }
@@ -10178,7 +10181,7 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             {
                 UINT32 bits = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, rd_v_u32(c, filter_vgpr), const_u32(c, filter_mask));
                 cond = emit_binop(c, SpvOpLogicalAnd, c->t_bool, load_exec_bool(c),
-                        emit_binop(c, SpvOpIEqual, c->t_bool, bits, const_u32(c, 0)));
+                        emit_binop(c, SpvOpIEqual, c->t_bool, bits, const_u32(c, filter_value)));
             }
             else if (pixel_selected && c->prog->stage == XS_STAGE_PS)
             {

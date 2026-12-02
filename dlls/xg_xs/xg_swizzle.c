@@ -829,7 +829,19 @@ HRESULT xg_compute_plane_layout(XG_RESOURCE_DIMENSION dim, UINT32 width, UINT32 
             swiz->is_xor = swizzle_is_xor(swizzle);
             if (swiz->is_xor)
             {
+                UINT32 bit, x;
                 swiz->xor_family = swizzle_xor_family(swizzle, thick);
+                if (swiz->xor_family >= 0)
+                {
+                    const UINT16 (*pat)[3] = g_xor_patterns[is_series_x][swiz->xor_family][bpe_log2];
+                    swiz->pat_x[0] = 0;
+                    for (bit = 1; bit < bw; bit <<= 1)
+                    {
+                        UINT32 mask = eval_xor_offset(pat, block_log2, bit, 0, 0);
+                        for (x = 0; x < bit; ++x)
+                            swiz->pat_x[bit + x] = swiz->pat_x[x] ^ mask;
+                    }
+                }
             }
             else if (samples == 1)
             {
@@ -1204,6 +1216,18 @@ HRESULT xg_offset_to_coord(const XG_PLANE_LAYOUT *plane, const struct xg_plane_s
     return E_INVALIDARG;
 }
 
+static inline void copy_tile_span(BYTE *linear, BYTE *tile, const UINT32 *offsets,
+        UINT32 term, UINT32 count, UINT32 bpe, bool detile)
+{
+    UINT32 i;
+    for (i = 0; i < count; ++i, linear += bpe)
+    {
+        BYTE *element = tile + (term ^ offsets[i]);
+        if (detile) memcpy(linear, element, bpe);
+        else memcpy(element, linear, bpe);
+    }
+}
+
 HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_swizzle *swiz,
         void *tiled_base, UINT32 subresource, void *linear_data,
         UINT32 row_pitch, UINT32 slice_pitch, bool detile)
@@ -1258,7 +1282,8 @@ HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_
         return S_OK;
     }
 
-    /* Fast path for tiled layouts: detect contiguous horizontal micro-tile runs */
+    /* Each output bit is a parity. The low X contribution can be combined
+     * with the row, slice and high X contribution once per tile span. */
     {
         UINT32 tx = swiz->mip_tail_x[mip];
         UINT32 ty = swiz->mip_tail_y[mip];
@@ -1287,20 +1312,27 @@ HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_
                 UINT32 y_pat = xor_pat ? 0u : (swiz->pat_y[sy % bh] | swiz->pat_z[z_in]);
                 BYTE *lin_row = lin_slice + (UINT64)y * row_pitch;
 
-                for (x = 0; x < ml->WidthElements; ++x)
+                for (x = 0; x < ml->WidthElements;)
                 {
                     UINT32 sx = x + tx;
                     UINT32 bx = sx / bw;
-                    UINT64 t_off = row_block_base + ((UINT64)bx << swiz->block_log2);
-                    if (xor_pat)
-                        t_off += eval_xor_offset(xor_pat, swiz->block_log2, sx, sy, cur_z);
-                    else
-                        t_off += (y_pat | swiz->pat_x[sx % bw]);
-
-                    if (detile)
-                        memcpy(lin_row + (UINT64)x * bpe, tiled + t_off, bpe);
-                    else
-                        memcpy(tiled + t_off, lin_row + (UINT64)x * bpe, bpe);
+                    UINT32 first = sx % bw;
+                    UINT32 count = min(bw - first, ml->WidthElements - x);
+                    UINT32 term = xor_pat ? eval_xor_offset(xor_pat, swiz->block_log2,
+                            sx - first, sy, cur_z) : y_pat;
+                    BYTE *tile = tiled + row_block_base + ((UINT64)bx << swiz->block_log2);
+                    BYTE *linear = lin_row + (UINT64)x * bpe;
+                    const UINT32 *offsets = swiz->pat_x + first;
+                    switch (bpe)
+                    {
+                        case 1: copy_tile_span(linear, tile, offsets, term, count, 1, detile); break;
+                        case 2: copy_tile_span(linear, tile, offsets, term, count, 2, detile); break;
+                        case 4: copy_tile_span(linear, tile, offsets, term, count, 4, detile); break;
+                        case 8: copy_tile_span(linear, tile, offsets, term, count, 8, detile); break;
+                        case 16: copy_tile_span(linear, tile, offsets, term, count, 16, detile); break;
+                        default: copy_tile_span(linear, tile, offsets, term, count, bpe, detile); break;
+                    }
+                    x += count;
                 }
             }
         }

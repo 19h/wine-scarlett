@@ -575,6 +575,7 @@ struct xs_device
     ID3D12Resource       *diag_buf;          /* XS_DIAG_TAGS: CPU-readable R32_UINT ring */
     UINT32               *diag_ptr;
     UINT32                diag_read;
+    UINT64                diag_world_frame;
     UINT32                desc_heap_count;
     UINT32                desc_heap_cap;
 

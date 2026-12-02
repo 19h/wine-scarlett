@@ -1641,6 +1641,8 @@ void xs_diag_dump(struct xs_device *dev)
     UINT32 n, i, printed = 0, start;
     struct xs_desc_heap *h = NULL;
     if (!dev->diag_ptr) return;
+    if (!dev->diag_world_frame && dev->in_3d_world >= 2)
+        dev->diag_world_frame = dev->dbg_present_count + 1;
     for (i = 0; i < dev->desc_heap_count; ++i)
         if (dev->desc_heaps[i]->ring_pt) { h = dev->desc_heaps[i]; break; }
     n = *(volatile UINT32 *)dev->diag_ptr;
@@ -1667,6 +1669,7 @@ void xs_diag_dump(struct xs_device *dev)
         /* raw newest records (no dedupe): shows how far the most recent (possibly hung) draw got */
         const char *tail_spec = getenv("XS_DIAG_TAIL");
         UINT32 tl = (UINT32)atoi(tail_spec), first_frame, last_frame, j0, j;
+        UINT64 frame = dev->dbg_present_count;
         const char *view = getenv("XS_DIAG_VIEW");
         const char *view_pc = getenv("XS_DIAG_VIEW_PC");
         UINT32 pc = view_pc ? strtoul(view_pc, NULL, 0) : ~0u;
@@ -1675,7 +1678,9 @@ void xs_diag_dump(struct xs_device *dev)
         if (tl < 20) tl = 60;
         if (sscanf(tail_spec, "%*u@%u-%u", &first_frame, &last_frame) == 2)
         {
-            if (dev->dbg_present_count < first_frame || dev->dbg_present_count > last_frame)
+            if (strstr(tail_spec, "@+"))
+                frame = dev->diag_world_frame ? frame + 1 - dev->diag_world_frame : ~0ull;
+            if (frame < first_frame || frame > last_frame)
                 tl = 0;
             else tl = min(tl, n - dev->diag_read);
         }

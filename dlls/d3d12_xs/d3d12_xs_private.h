@@ -654,6 +654,7 @@ struct xs_device
     LONG64                     stage_copy_bytes;
 
     struct xs_upload_chunk    *upload_recording, *upload_pool;
+    BYTE                      *uav_upload_snapshot;
     ID3D12Resource            *null_uav_buf;
     ID3D12Resource            *zero_gpu_buf;
     ID3D12RootSignature       *indirect_clamp_rs;

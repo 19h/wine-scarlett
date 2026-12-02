@@ -183,7 +183,12 @@ paths and original frame numbers.
 
 In the scene manifest, set the capture entry's `rdc` array to the two filenames
 in frame order and set `presents` to 2. Add the two same-present screenshots to
-`live` when available. Run three independent offline replays of each frame.
+`live` when available to check for exact RGB equality. The two live RenderDoc
+thumbnails can also go in `live_thumbnails`. The runner downsamples each replay
+to its thumbnail dimensions and checks the mean absolute RGB difference on an
+8-bit scale. It allows five levels by default for thumbnail resizing and
+compression. Set `thumbnail_mean_rgb_limit` to override that tolerance.
+Run three independent offline replays of each frame.
 
 ```sh
 python3 tools/xs-replay/xs-replay.py "$scene" --baseline wine \

@@ -401,7 +401,7 @@ bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_
     if (size >= 20 && *(const UINT32 *)bytecode == 0x07230203u)
     {
         void *copy;
-        if (probe) return false;
+        if (probe || (a8_rt_mask & XS_SHADER_QUAD_MASK_FLAGS)) return false;
         copy = HeapAlloc(GetProcessHeap(), 0, size);
         if (!copy) return false;
         memcpy(copy, bytecode, size);
@@ -502,7 +502,7 @@ bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_
     /* Standard PC DXBC/DXIL without XDAT -> return copy unchanged for vkd3d native compiler */
     if (prog.is_pc_dxbc)
     {
-        void *copy = probe ? NULL : HeapAlloc(GetProcessHeap(), 0, size);
+        void *copy = probe || (a8_rt_mask & XS_SHADER_QUAD_MASK_FLAGS) ? NULL : HeapAlloc(GetProcessHeap(), 0, size);
         xs_fssm_free(&prog);
         if (!copy) return false;
         memcpy(copy, bytecode, size);

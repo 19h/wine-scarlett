@@ -6425,6 +6425,31 @@ static void emit_ps_kill_unless(struct spv_ctx *c, UINT32 keep_b)
     spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_cont);
 }
 
+static void emit_ps_quad_mask(struct spv_ctx *c)
+{
+    UINT32 mask = (c->a8_rt_mask & XS_SHADER_QUAD_MASK_FLAGS) >> XS_SHADER_QUAD_MASK_SHIFT;
+    UINT32 coord, x, y, pixel, coverage;
+
+    if (c->prog->stage != XS_STAGE_PS || !mask) return;
+    if (!c->var_frag_coord)
+    {
+        c->var_frag_coord = add_global_var(c, c->t_ptr_in_v4f32, SpvStorageClassInput);
+        add_decor1(c, c->var_frag_coord, SpvDecorationBuiltIn, SpvBuiltInFragCoord);
+    }
+
+    /* Test parity after shader execution so uncovered pixels can provide derivatives to their quad. */
+    coord = emit_load(c, c->t_v4f32, c->var_frag_coord);
+    x = emit_unop(c, SpvOpConvertFToU, c->t_u32, emit_extract(c, c->t_f32, coord, 0));
+    y = emit_unop(c, SpvOpConvertFToU, c->t_u32, emit_extract(c, c->t_f32, coord, 1));
+    x = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, x, const_u32(c, 1));
+    y = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, y, const_u32(c, 1));
+    pixel = emit_binop(c, SpvOpIAdd, c->t_u32, x,
+            emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, y, const_u32(c, 1)));
+    coverage = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, const_u32(c, mask), pixel);
+    coverage = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, coverage, const_u32(c, 1));
+    emit_ps_kill_unless(c, emit_binop(c, SpvOpINotEqual, c->t_bool, coverage, const_u32(c, 0)));
+}
+
 static void emit_mesh_primitive_probe(struct spv_ctx *c, UINT32 tid, UINT32 base, UINT32 draw)
 {
     UINT32 wg = emit_load(c, c->t_v3u32, c->var_workgroup_id);
@@ -13082,6 +13107,7 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
         for (i = 0; i < num_insts; ++i)
             emit_inst(c, &insts[i]);
         c->bb_cache_active = false;
+        emit_ps_quad_mask(c);
         spv_op(&c->sec_body, SpvOpReturn, 1);
     }
     else
@@ -13171,6 +13197,7 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
          * in which no 'done' export was emitted have no flag and return as before. */
         if (c->ps_done_var)
             emit_ps_kill_unless(c, emit_load(c, c->t_bool, c->ps_done_var));
+        emit_ps_quad_mask(c);
         spv_op(&c->sec_body, SpvOpReturn, 1);
 
         HeapFree(GetProcessHeap(), 0, cfg.bb_in_prov);
@@ -13321,7 +13348,8 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
             }
             /* DB_SHADER_CONTROL requests early depth and stencil in bit 12.
              * Depth, stencil reference and coverage exports require late tests. */
-            else if ((prog->db_shader_control & (1u << 12)) && !(prog->db_shader_control & 0x107u))
+            else if (!(a8_rt_mask & XS_SHADER_QUAD_MASK_FLAGS)
+                    && (prog->db_shader_control & (1u << 12)) && !(prog->db_shader_control & 0x107u))
             {
                 spv_op(&c->sec_entry, SpvOpExecutionMode, 3);
                 spv_put(&c->sec_entry, c->main_fn_id);

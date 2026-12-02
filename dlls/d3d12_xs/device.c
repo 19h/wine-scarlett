@@ -540,6 +540,8 @@ static ULONG WINAPI xs_pso_Release(struct xs_pso *p)
         UINT i;
         if (p->host_pso) ID3D12PipelineState_Release(p->host_pso);
         if (p->host_rect_pso) ID3D12PipelineState_Release(p->host_rect_pso);
+        for (i = 0; i < ARRAY_SIZE(p->quad_variants); ++i)
+            if (p->quad_variants[i]) xs_pso_Release(p->quad_variants[i]);
         if (p->rs) xs_rs_Release(p->rs);
         free_shader_blob(&p->vs); free_shader_blob(&p->ps);
         free_shader_blob(&p->hs); free_shader_blob(&p->ds);
@@ -643,6 +645,44 @@ static void copy_input_layout(struct xs_pso *p, const D3D12_INPUT_LAYOUT_DESC *i
 }
 
 static void xs_device_enqueue_precompile(struct xs_device *dev, struct xs_pso *p);
+
+/* A coverage variant goes through the same workers as an ordinary pipeline. Own its inputs
+ * so a worker can finish after the game releases the unmasked pipeline. */
+static struct xs_pso *xs_pso_create_quad_variant(struct xs_pso *p, UINT32 mask)
+{
+    const struct xs_shader_blob *src[] = {&p->vs, &p->ps, &p->hs, &p->ds, &p->gs, &p->ms, &p->as};
+    struct xs_pso *v = alloc_xs_pso(p->dev, p->rs);
+    UINT i;
+
+    if (!v) return NULL;
+    v->is_mesh = p->is_mesh;
+    v->depth_bounds_enable = p->depth_bounds_enable;
+    v->gfx_desc = p->gfx_desc;
+    v->quad_pixel_mask = mask;
+    if (p->num_input_elems)
+    {
+        D3D12_INPUT_LAYOUT_DESC layout = {p->input_elems, p->num_input_elems};
+        copy_input_layout(v, &layout);
+        if (v->num_input_elems != p->num_input_elems) goto failed;
+        for (i = 0; i < p->num_input_elems; ++i)
+            if (p->input_elems[i].SemanticName && !v->input_elems[i].SemanticName) goto failed;
+    }
+
+    {
+        struct xs_shader_blob *dst[] = {&v->vs, &v->ps, &v->hs, &v->ds, &v->gs, &v->ms, &v->as};
+        for (i = 0; i < ARRAY_SIZE(src); ++i)
+        {
+            D3D12_SHADER_BYTECODE code = {src[i]->data, src[i]->size};
+            copy_shader_blob(&code, dst[i]);
+            if (dst[i]->size != src[i]->size) goto failed;
+        }
+    }
+    return v;
+
+failed:
+    xs_pso_Release(v);
+    return NULL;
+}
 
 HRESULT xs_pso_create_graphics(struct xs_device *dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc,
         REFIID riid, void **out)
@@ -1415,12 +1455,13 @@ static ID3D12PipelineState *materialize_graphics_pso(struct xs_pso *p, bool want
     UINT remapped_cnt = 0;
     UINT32 a8_rt_mask;
     ID3D12PipelineState *out_pso = NULL;
-    HRESULT hr;
+    HRESULT hr = E_INVALIDARG;
 
     if (built_rect_gs_out) *built_rect_gs_out = false;
     if (defer_ring_out) *defer_ring_out = 0u;
     gd.pRootSignature = p->rs && p->rs->host_rs ? p->rs->host_rs : p->dev->direct_heap_rs;
     a8_rt_mask = xs_fixup_host_blend_for_rt_formats(&gd.BlendState, gd.RTVFormats, gd.NumRenderTargets);
+    a8_rt_mask |= (UINT32)p->quad_pixel_mask << XS_SHADER_QUAD_MASK_SHIFT;
 
     /* Map Xbox extended PrimitiveTopologyType (19=RECTANGLES, 32=QUADS) to host TRIANGLE */
     if ((UINT)gd.PrimitiveTopologyType == 19u)
@@ -1454,6 +1495,7 @@ static ID3D12PipelineState *materialize_graphics_pso(struct xs_pso *p, bool want
     }
     else
     {
+        if (p->quad_pixel_mask) goto done;
         gd.PS.pShaderBytecode = p->ps.data;
         gd.PS.BytecodeLength = p->ps.size;
     }
@@ -1515,15 +1557,13 @@ static ID3D12PipelineState *materialize_graphics_pso(struct xs_pso *p, bool want
         hr = ID3D12Device2_CreateGraphicsPipelineState(p->dev->host_dev, &gd,
                 &IID_ID3D12PipelineState, (void **)&out_pso);
     }
+done:
+    if (FAILED(hr) && (!p->quad_pixel_mask || ps_spv))
+        WARN("Lazy graphics PSO host compile failed hr=%#x (rect_gs=%u)\n", (unsigned)hr, want_rect_gs ? 1u : 0u);
     if (vs_spv) HeapFree(GetProcessHeap(), 0, vs_spv);
     if (ps_spv) HeapFree(GetProcessHeap(), 0, ps_spv);
     if (gs_spv) HeapFree(GetProcessHeap(), 0, gs_spv);
-    if (FAILED(hr))
-    {
-        WARN("Lazy graphics PSO host compile failed hr=%#x (rect_gs=%u)\n", (unsigned)hr, want_rect_gs ? 1u : 0u);
-        return NULL;
-    }
-    return out_pso;
+    return SUCCEEDED(hr) ? out_pso : NULL;
 }
 
 static inline CRITICAL_SECTION *xs_pso_lock_for(struct xs_pso *p)
@@ -1743,6 +1783,7 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
         memcpy(rtf.RTFormats, p->gfx_desc.RTVFormats, sizeof(rtf.RTFormats));
         if (!sd.Count) sd.Count = 1;
         a8_rt_mask = xs_fixup_host_blend_for_rt_formats(&blend, rtf.RTFormats, rtf.NumRenderTargets);
+        a8_rt_mask |= (UINT32)p->quad_pixel_mask << XS_SHADER_QUAD_MASK_SHIFT;
 
         /* XS_DUMP_MESH_PRIMS=mesh_tag/pixel_tag:base_sgpr,draw_sgpr writes a primitive payload into MRT 1. */
         if (probe_spec && sscanf(probe_spec, "%x/%x:%u,%u%c", &mesh_tag, &pixel_tag,
@@ -1767,6 +1808,11 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
                 xs_pso_compile_stage(p, p->ps.data, p->ps.size, XS_STAGE_PS, a8_rt_mask, &ps_spv, &ps_sz, NULL);
             if (getenv("XS_DUMP_MESH_IDS") && rtf.NumRenderTargets >= 3 && rtf.RTFormats[1] == DXGI_FORMAT_R8G8B8A8_UNORM)
                 xs_mark_mesh_pixels(&p->ms, &ps_spv, &ps_sz);
+        }
+        if (p->quad_pixel_mask && !ps_spv)
+        {
+            if (ms_spv) HeapFree(GetProcessHeap(), 0, ms_spv);
+            goto built;
         }
         if (p->as.data && p->as.size)
             xs_pso_compile_stage(p, p->as.data, p->as.size, XS_STAGE_AS, 0, &as_spv, &as_sz, NULL);
@@ -1799,6 +1845,7 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
             PUSH_SUBOBJ(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, dsv, __alignof__(dsv));
         }
         PUSH_SUBOBJ(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend, __alignof__(blend));
+        PUSH_SUBOBJ(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, p->gfx_desc.SampleMask, __alignof__(UINT));
         PUSH_SUBOBJ(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, rast, __alignof__(rast));
         if (p->depth_bounds_enable)
         {
@@ -1881,6 +1928,7 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
         if (!new_pso) p->compile_failed = true;
         else InterlockedExchangePointer((void * volatile *)&p->host_pso, new_pso);
     }
+built:
     InterlockedExchange(&p->compile_done, 1);
     LeaveCriticalSection(lk);
     {
@@ -2391,6 +2439,48 @@ ID3D12PipelineState *xs_pso_materialize_rect(struct xs_pso *p)
         return xs_pso_materialize(p);
     InterlockedIncrement(&dev->frame_pso_drops);
     return NULL;
+}
+
+ID3D12PipelineState *xs_pso_materialize_quad(struct xs_pso *p, bool rect, UINT32 quad_mask)
+{
+    struct xs_pso *variant;
+    ID3D12PipelineState *hp;
+    struct xs_pso **slot;
+
+    if (!p->ps.data || !quad_mask || quad_mask > ARRAY_SIZE(p->quad_variants)) return NULL;
+    slot = &p->quad_variants[quad_mask - 1];
+    variant = InterlockedCompareExchangePointer((void * volatile *)slot, NULL, NULL);
+    if (!variant)
+    {
+        AcquireSRWLockExclusive(&p->quad_variant_lock);
+        variant = *slot;
+        if (!variant && (variant = xs_pso_create_quad_variant(p, quad_mask)))
+            InterlockedExchangePointer((void * volatile *)slot, variant);
+        ReleaseSRWLockExclusive(&p->quad_variant_lock);
+        if (!variant) return NULL;
+    }
+
+    /* A mask can change on each draw during a fade. Keep recording with the ordinary
+     * pipeline while the workers build the masked pipeline for its first use. */
+    if (rect)
+    {
+        hp = InterlockedCompareExchangePointer((void * volatile *)&variant->host_rect_pso, NULL, NULL);
+        if (!hp)
+        {
+            if (InterlockedCompareExchange(&variant->rect_compile_done, 0, 0))
+                hp = InterlockedCompareExchangePointer((void * volatile *)&variant->host_pso, NULL, NULL);
+            else if (!InterlockedCompareExchange(&variant->rect_urgent_queued, 1, 0))
+                xs_device_enqueue_ring(variant->dev, variant, 0u, true);
+        }
+    }
+    else
+    {
+        hp = InterlockedCompareExchangePointer((void * volatile *)&variant->host_pso, NULL, NULL);
+        if (!hp && !InterlockedCompareExchange(&variant->compile_done, 0, 0)
+                && !InterlockedCompareExchange(&variant->urgent_queued, 1, 0))
+            xs_device_enqueue_ring(variant->dev, variant, xs_pso_is_screen_pass(variant) ? 0u : 1u, true);
+    }
+    return hp && variant->unsafe && xs_shader_strict_mode() ? NULL : hp;
 }
 
 static struct xs_pso *xs_precompile_pop_ring(struct xs_device *dev, UINT32 ring_idx)

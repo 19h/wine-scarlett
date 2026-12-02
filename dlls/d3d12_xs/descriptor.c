@@ -1900,14 +1900,15 @@ struct xs_texture_view_page
 static struct xs_texture_view *xs_texture_view_locked(struct xs_resource *res,
         const D3D12_SHADER_RESOURCE_VIEW_DESC *desc, struct xs_desc_heap *src, UINT32 idx)
 {
-    struct xs_device *dev = res->dev;
+    struct xs_device *dev = src->dev;
+    struct xs_texture_view **views = res ? &res->texture_views : &dev->null_texture_views;
     struct xs_texture_view *v;
     struct xs_texture_view_page *p;
     struct xs_desc_entry *entry;
     struct xs_desc_token tok;
     D3D12_CPU_DESCRIPTOR_HANDLE dst, from;
     UINT32 i, gen;
-    for (v = res->texture_views; v; v = v->next)
+    for (v = *views; v; v = v->next)
         if (v->default_view == !desc && (!desc || !memcmp(desc, &v->desc, sizeof(*desc))))
             return v;
     if (!dev->free_texture_views)
@@ -1932,8 +1933,8 @@ static struct xs_texture_view *xs_texture_view_locked(struct xs_resource *res,
     }
     v = dev->free_texture_views;
     dev->free_texture_views = v->next;
-    v->next = res->texture_views;
-    res->texture_views = v;
+    v->next = *views;
+    *views = v;
     v->default_view = !desc;
     if (desc) v->desc = *desc;
     entry = &v->heap->entries[v->index];
@@ -2268,7 +2269,9 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
         InterlockedIncrement(&dev->raw_stat_views[at]);
     }
     xs_desc_set_stride(h, xs_desc_host_index(h, idx), h->entries[idx].slot_meta);
-    if (res && !res->is_raw_placed && res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+    if ((res && !res->is_raw_placed && res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+            || (!res && pdesc && pdesc->ViewDimension >= D3D12_SRV_DIMENSION_TEXTURE1D
+                && pdesc->ViewDimension <= D3D12_SRV_DIMENSION_TEXTURECUBEARRAY))
     {
         struct xs_texture_view *v = xs_texture_view_locked(res, pdesc, h, idx);
         if (v)

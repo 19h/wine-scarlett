@@ -2293,7 +2293,38 @@ static ULONG64 sigcontext_get_gpr( const ucontext_t *sigcontext, unsigned int re
     return 0;
 }
 
-static BOOL emulate_amd_instruction( ucontext_t *sigcontext )
+/* Coalesce a scalar cache-line clear loop within one writable page. Resume
+ * after its last CMP/JB with the flags a native CMP would have produced. */
+static BOOL emulate_clzero_loop( ucontext_t *ctx, const BYTE *insn, SIZE_T len )
+{
+    static const BYTE zeros[4096];
+    ULONG64 addr = RAX_sig(ctx), line = addr & ~63ull, ip = RIP_sig(ctx);
+    ULONG64 limit, lines, next, diff, flags;
+    unsigned int reg;
+
+    /* clzero; add rax,64; cmp rax,r64; jb clzero */
+    if (len < 12 || (ip & 4095) > 4096 - 12 || memcmp( insn + 3, "\x48\x83\xc0\x40", 4 )
+            || (insn[7] != 0x48 && insn[7] != 0x4c) || insn[8] != 0x39
+            || (insn[9] & 0xc7) != 0xc0 || insn[10] != 0x72 || insn[11] != 0xf4) return FALSE;
+    reg = ((insn[9] >> 3) & 7) | ((insn[7] & 4) << 1);
+    if (!reg) return FALSE;
+    limit = sigcontext_get_gpr( ctx, reg );
+    if (limit <= addr) return FALSE;
+    lines = min( 1 + (limit - addr - 1) / 64, (4096 - (line & 4095)) / 64 );
+    if (lines < 2 || line > ~(ULONG64)0 - 4096 || (ip < line + lines * 64 && ip + 12 > line)) return FALSE;
+    if (virtual_uninterrupted_write_memory( (void *)(ULONG_PTR)line, zeros, lines * 64 )) return FALSE;
+
+    next = addr + lines * 64;
+    diff = next - limit;
+    flags = (next < limit) | ((!__builtin_parity( (BYTE)diff )) << 2) | ((next ^ limit ^ diff) & 0x10)
+            | ((!diff) << 6) | ((diff >> 63) << 7) | ((((next ^ limit) & (next ^ diff)) >> 63) << 11);
+    EFL_sig(ctx) = (EFL_sig(ctx) & ~0x108d5) | flags;  /* RF clears after the first instruction */
+    RAX_sig(ctx) = next;
+    RIP_sig(ctx) = next < limit ? ip : ip + 12;
+    return TRUE;
+}
+
+static BOOL emulate_amd_instruction( ucontext_t *sigcontext, BOOL debug_step )
 {
     BYTE insn[15];
     unsigned int pos = 0;
@@ -2327,6 +2358,7 @@ static BOOL emulate_amd_instruction( ucontext_t *sigcontext )
         {
             static const BYTE zeros[64];
             void *line = (void *)(RAX_sig(sigcontext) & ~(ULONG_PTR)63);
+            if (!pos && !debug_step && emulate_clzero_loop( sigcontext, insn, read_len )) return TRUE;
             if (!virtual_uninterrupted_write_memory( line, zeros, sizeof(zeros) ))
             {
                 RIP_sig(sigcontext) += pos + 3;
@@ -2530,7 +2562,7 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         rec.ExceptionCode = EXCEPTION_ARRAY_BOUNDS_EXCEEDED;
         break;
     case TRAP_x86_PRIVINFLT:   /* Invalid opcode exception */
-        if (emulate_amd_instruction( sigcontext ))
+        if (emulate_amd_instruction( sigcontext, (context.c.EFlags & 0x100) || (context.c.Dr7 & 0xff) ))
         {
             leave_handler( data, sigcontext );
             return;

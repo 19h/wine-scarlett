@@ -1414,6 +1414,9 @@ static ID3D12PipelineState *materialize_graphics_pso(struct xs_pso *p, bool want
     {
         gd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     }
+    /* Xbox Scarlett PT_RECTLIST ignores face culling (rectangles may be CW or CCW, e.g. VS_TiledLighting). */
+    if (want_rect_gs)
+        gd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
 
     if (xs_pso_compile_stage(p, p->vs.data, p->vs.size, XS_STAGE_VS, 0, &vs_spv, &vs_sz))
     {
@@ -1593,6 +1596,16 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
             }
             is_giant = (spv_sz >= XS_PSO_GIANT_SPV_BYTES);
             is_heavy = (spv_sz >= XS_PSO_HEAVY_SPV_BYTES);
+            if (is_giant)
+            {
+                InterlockedExchange(&p->is_giant, 1);
+                if (p->dev)
+                {
+                    EnterCriticalSection(&p->dev->pso_ready_lock);
+                    WakeAllConditionVariable(&p->dev->pso_ready_cv);
+                    LeaveCriticalSection(&p->dev->pso_ready_lock);
+                }
+            }
             if (is_giant && p->dev) EnterCriticalSection(&p->dev->pso_giant_lock);
             if (is_heavy && p->dev && p->dev->pso_host_sem) WaitForSingleObject(p->dev->pso_host_sem, INFINITE);
             hr = ID3D12Device2_CreateComputePipelineState(p->dev->host_dev, &cd,
@@ -1713,6 +1726,16 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
             }
             is_giant = (spv_sz >= XS_PSO_GIANT_SPV_BYTES);
             is_heavy = (spv_sz >= XS_PSO_HEAVY_SPV_BYTES);
+            if (is_giant)
+            {
+                InterlockedExchange(&p->is_giant, 1);
+                if (p->dev)
+                {
+                    EnterCriticalSection(&p->dev->pso_ready_lock);
+                    WakeAllConditionVariable(&p->dev->pso_ready_cv);
+                    LeaveCriticalSection(&p->dev->pso_ready_lock);
+                }
+            }
             if (is_giant && p->dev) EnterCriticalSection(&p->dev->pso_giant_lock);
             if (is_heavy && p->dev && p->dev->pso_host_sem) WaitForSingleObject(p->dev->pso_host_sem, INFINITE);
             hr = ID3D12Device2_CreatePipelineState(p->dev->host_dev, &sdesc,
@@ -2151,6 +2174,8 @@ static bool xs_pso_wait_ready(struct xs_device *dev, struct xs_pso *p, void * vo
     static int s_budget_gfx = -1, s_budget_cmp = -1;
 
     (void)in_3d;
+    if (InterlockedCompareExchange(&p->is_giant, 0, 0))
+        return false;
     if (s_budget_gfx < 0)
     {
         const char *e = getenv("XS_PSO_WAIT_MS"), *c = getenv("XS_PSO_WAIT_COMPUTE_MS");
@@ -2183,7 +2208,8 @@ static bool xs_pso_wait_ready(struct xs_device *dev, struct xs_pso *p, void * vo
         ft0 = xs_ft_now();
         t0 = now;
         EnterCriticalSection(&dev->pso_ready_lock);
-        while (!*host_slot && !InterlockedCompareExchange(done_flag, 0, 0))
+        while (!*host_slot && !InterlockedCompareExchange(done_flag, 0, 0)
+                && !InterlockedCompareExchange(&p->is_giant, 0, 0))
         {
             now = GetTickCount64();
             if (now >= deadline) break;
@@ -2340,6 +2366,13 @@ static DWORD WINAPI xs_precompile_worker_proc(void *arg)
                 xs_pso_materialize_internal(p, max_spv, &defer_ring);
                 if (defer_ring)
                 {
+                    if (defer_ring == 5u)
+                    {
+                        InterlockedExchange(&p->is_giant, 1);
+                        EnterCriticalSection(&dev->pso_ready_lock);
+                        WakeAllConditionVariable(&dev->pso_ready_cv);
+                        LeaveCriticalSection(&dev->pso_ready_lock);
+                    }
                     xs_device_enqueue_ring(dev, p, defer_ring, true);
                 }
                 else

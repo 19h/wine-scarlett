@@ -642,8 +642,7 @@ struct xs_device
                                stage_n_recycle, stage_n_pending, stage_n_fault;   /* per frame, printed by FRAME_T */
     LONG64                     stage_copy_bytes;
 
-    /* Shared texture detile/upload staging ring buffer (used by xs_device_flush_dirty_placed_resources) */
-    ID3D12Resource            *tex_upload_buf;
+    struct xs_upload_chunk    *upload_recording, *upload_pool;
     ID3D12Resource            *null_uav_buf;
     ID3D12Resource            *zero_gpu_buf;
     ID3D12RootSignature       *indirect_clamp_rs;
@@ -664,12 +663,6 @@ struct xs_device
     }                         *pending_zero;
     UINT32                     pending_zero_count;
     UINT32                     pending_zero_cap;
-    BYTE                      *tex_upload_ptr;
-    UINT64                     tex_upload_size;
-    UINT64                     tex_upload_head;
-    ID3D12Fence               *tex_upload_fence;
-    UINT64                     tex_upload_fence_val;
-    HANDLE                     tex_upload_event;
     CRITICAL_SECTION           upload_lock;
     CRITICAL_SECTION           desc_lock;
     CRITICAL_SECTION           pool_lock;
@@ -1314,6 +1307,8 @@ void xs_device_mark_transient_submitted(struct xs_device *dev, ID3D12CommandQueu
 UINT32 xs_device_collect_dirty_placed_resources(struct xs_device *dev, struct xs_dirty_tex_item *out_texs, UINT32 cap);
 bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
         D3D12_COMMAND_LIST_TYPE cl_type);
+void xs_device_retire_uploads(struct xs_device *dev, ID3D12Fence *fence, UINT64 value);
+void xs_device_destroy_uploads(struct xs_device *dev);
 bool xs_device_upload_placed_textures(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
         const struct xs_dirty_tex_item *texs, UINT32 count);
 void xs_device_release_dirty_tex_refs(const struct xs_dirty_tex_item *texs, UINT32 count);

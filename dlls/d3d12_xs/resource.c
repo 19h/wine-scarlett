@@ -1839,65 +1839,100 @@ static UINT64 quick_buf_checksum(const void *ptr, UINT64 size)
 }
 
 /* Ensure a shared 128 MiB UPLOAD staging ring for detiling placed textures into host Vulkan images */
-static bool ensure_tex_upload_ring_locked(struct xs_device *dev, UINT64 min_bytes)
+/* upload_lock serializes reservations through submission. Each chunk belongs to a
+ * single batch until its queue signals completion, including chunks filled before
+ * the end of the command list. */
+struct xs_upload_chunk
 {
-    D3D12_HEAP_PROPERTIES hp;
-    D3D12_RESOURCE_DESC rd;
-    void *mapped = NULL;
-    UINT64 want = 128ull * 1024 * 1024;
-    HRESULT hr;
+    struct xs_upload_chunk *next;
+    ID3D12Resource *buf;
+    BYTE *ptr;
+    UINT64 size, used;
+    ID3D12Fence *fence;
+    UINT64 value;
+};
 
-    if (dev->tex_upload_buf && dev->tex_upload_size >= min_bytes)
-        return true;
-    if (!dev->host_dev)
-        return false;
+static struct xs_upload_chunk *xs_create_upload_chunk(struct xs_device *dev, UINT64 size)
+{
+    D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1 };
+    D3D12_RESOURCE_DESC rd = {0};
+    struct xs_upload_chunk *chunk;
+    void *ptr;
 
-    if (min_bytes > want)
-        want = (min_bytes + 65535ull) & ~65535ull;
-
-    if (dev->tex_upload_buf)
-    {
-        if (dev->tex_upload_ptr) ID3D12Resource_Unmap(dev->tex_upload_buf, 0, NULL);
-        ID3D12Resource_Release(dev->tex_upload_buf);
-        dev->tex_upload_buf = NULL;
-        dev->tex_upload_ptr = NULL;
-        dev->tex_upload_size = 0;
-        dev->tex_upload_head = 0;
-    }
-
-    memset(&hp, 0, sizeof(hp));
-    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
-    hp.CreationNodeMask = 1;
-    hp.VisibleNodeMask = 1;
-
-    memset(&rd, 0, sizeof(rd));
+    if (!(chunk = calloc(1, sizeof(*chunk)))) return NULL;
     rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    rd.Width = want;
-    rd.Height = 1;
-    rd.DepthOrArraySize = 1;
-    rd.MipLevels = 1;
-    rd.Format = DXGI_FORMAT_UNKNOWN;
-    rd.SampleDesc.Count = 1;
+    rd.Width = size;
+    rd.Height = rd.DepthOrArraySize = rd.MipLevels = rd.SampleDesc.Count = 1;
     rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (FAILED(xs_dbg_ccr(__LINE__, dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+            D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&chunk->buf))
+            || FAILED(ID3D12Resource_Map(chunk->buf, 0, NULL, &ptr)) || !ptr)
+    {
+        if (chunk->buf) ID3D12Resource_Release(chunk->buf);
+        free(chunk);
+        return NULL;
+    }
+    chunk->ptr = ptr;
+    chunk->size = size;
+    return chunk;
+}
 
-    hr = xs_dbg_ccr(__LINE__, dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
-            D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&dev->tex_upload_buf);
-    if (FAILED(hr) || !dev->tex_upload_buf)
+static struct xs_upload_chunk *xs_reserve_upload(struct xs_device *dev, UINT64 size, UINT64 alignment,
+        UINT64 *offset)
+{
+    struct xs_upload_chunk *chunk = dev->upload_recording, **link;
+    UINT64 start = chunk ? (chunk->used + alignment - 1) & ~(alignment - 1) : 0;
+
+    if (!chunk || start > chunk->size || size > chunk->size - start)
     {
-        WARN("Failed to create %I64u-byte texture upload staging ring hr=%#x\n", want, (unsigned)hr);
-        return false;
+        /* Most submissions stage small buffer changes. Large detiled subresources
+         * get dedicated, 64 KiB-aligned chunks. */
+        UINT64 want = max(4ull << 20, (size + 65535) & ~65535ull);
+        for (link = &dev->upload_pool; (chunk = *link); link = &chunk->next)
+        {
+            if (chunk->size < want || (chunk->fence
+                    && ID3D12Fence_GetCompletedValue(chunk->fence) < chunk->value)) continue;
+            *link = chunk->next;
+            if (chunk->fence) ID3D12Fence_Release(chunk->fence);
+            chunk->fence = NULL;
+            break;
+        }
+        if (!chunk && !(chunk = xs_create_upload_chunk(dev, want))) return NULL;
+        chunk->next = dev->upload_recording;
+        dev->upload_recording = chunk;
+        start = 0;
     }
-    if (FAILED(ID3D12Resource_Map(dev->tex_upload_buf, 0, NULL, &mapped)) || !mapped)
+    *offset = start;
+    chunk->used = start + size;
+    return chunk;
+}
+
+void xs_device_retire_uploads(struct xs_device *dev, ID3D12Fence *fence, UINT64 value)
+{
+    struct xs_upload_chunk *chunk;
+    while ((chunk = dev->upload_recording))
     {
-        ID3D12Resource_Release(dev->tex_upload_buf);
-        dev->tex_upload_buf = NULL;
-        return false;
+        dev->upload_recording = chunk->next;
+        chunk->next = dev->upload_pool;
+        dev->upload_pool = chunk;
+        if (fence) ID3D12Fence_AddRef(fence);
+        chunk->fence = fence;
+        chunk->value = value;
     }
-    dev->tex_upload_ptr = (BYTE *)mapped;
-    dev->tex_upload_size = want;
-    dev->tex_upload_head = 0;
-    TRACE("Allocated %I64u MB shared Scarlett texture detile/upload ring\n", want >> 20);
-    return true;
+}
+
+void xs_device_destroy_uploads(struct xs_device *dev)
+{
+    struct xs_upload_chunk *chunk;
+    xs_device_retire_uploads(dev, NULL, 0);
+    while ((chunk = dev->upload_pool))
+    {
+        dev->upload_pool = chunk->next;
+        if (chunk->fence) ID3D12Fence_Release(chunk->fence);
+        ID3D12Resource_Unmap(chunk->buf, 0, NULL);
+        ID3D12Resource_Release(chunk->buf);
+        free(chunk);
+    }
 }
 
 /* Lazily create and cache XGTextureAddressComputer + exact per-subresource byte ranges on a placed texture */
@@ -2354,35 +2389,23 @@ static void xs_uav_emit_run(struct xs_device *dev, ID3D12GraphicsCommandList *ho
         struct xs_resource *res, UINT64 run_start, UINT64 run_end, bool *buf_dirty, bool *gpu_work)
 {
     UINT64 rlen = run_end - run_start;
-    UINT64 need = (rlen + 15ull) & ~15ull;
+    struct xs_upload_chunk *chunk;
     UINT64 aligned;
     if (!rlen) return;
-    if (!dev->tex_upload_buf && !ensure_tex_upload_ring_locked(dev, need))
-        return;
-    aligned = (dev->tex_upload_head + 15ull) & ~15ull;
-    if (aligned + need > dev->tex_upload_size)
+    if (!(chunk = xs_reserve_upload(dev, rlen, 16, &aligned)))
     {
-        if (need <= dev->tex_upload_size)
-            aligned = 0;
-        else
-        {
-            static LONG s_full = 0;
-            if (InterlockedIncrement(&s_full) <= 10)
-                WARN("UAV_BUF_RING_FULL #%ld need=%I64u head=%I64u size=%I64u\n",
-                        (long)s_full, need, dev->tex_upload_head, dev->tex_upload_size);
-            return;
-        }
+        res->uav_watch_initial = true;
+        return;
     }
     /* A title writer may change the range between copies. Stage exactly the snapshot
      * that the next comparison uses as its baseline. */
     memcpy(res->uav_buf_shadow + run_start, (const BYTE *)res->cpu_ptr + run_start, (SIZE_T)rlen);
-    memcpy(dev->tex_upload_ptr + aligned, res->uav_buf_shadow + run_start, (SIZE_T)rlen);
-    dev->tex_upload_head = aligned + need;
+    memcpy(chunk->ptr + aligned, res->uav_buf_shadow + run_start, (SIZE_T)rlen);
     if (getenv("XS_DUMP_FRAME") && dev->dbg_present_count >= 798 && dev->dbg_present_count <= 812 && res->desc.Width > 100000000ull)
         WARN("UAV_EMIT f=%I64u res=%p [%#I64x..%#I64x) len=%I64u aligned=%#I64x\n",
                 dev->dbg_present_count, res, run_start, run_end, rlen, aligned);
     ID3D12GraphicsCommandList_CopyBufferRegion(host_cl,
-            res->host_res, run_start, dev->tex_upload_buf, aligned, rlen);
+            res->host_res, run_start, chunk->buf, aligned, rlen);
     *buf_dirty = true;
     *gpu_work = true;
 }
@@ -2633,6 +2656,8 @@ static bool xs_drain_pending_zero_bufs(struct xs_device *dev, ID3D12GraphicsComm
     {
         D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1 };
         D3D12_RESOURCE_DESC zd;
+        struct xs_upload_chunk *chunk;
+        UINT64 aligned;
         memset(&zd, 0, sizeof(zd));
         zd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
         zd.Width = ZERO_CHUNK;
@@ -2641,18 +2666,15 @@ static bool xs_drain_pending_zero_bufs(struct xs_device *dev, ID3D12GraphicsComm
         zd.MipLevels = 1;
         zd.SampleDesc.Count = 1;
         zd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        if (ensure_tex_upload_ring_locked(dev, ZERO_CHUNK)
+        if ((chunk = xs_reserve_upload(dev, ZERO_CHUNK, 16, &aligned))
                 && SUCCEEDED(xs_dbg_ccr(__LINE__, dev, &hp, D3D12_HEAP_FLAG_NONE,
                         &zd, D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void **)&dev->zero_gpu_buf))
                 && dev->zero_gpu_buf)
         {
             D3D12_RESOURCE_BARRIER zb;
-            UINT64 aligned = (dev->tex_upload_head + 15ull) & ~15ull;
-            if (aligned + ZERO_CHUNK > dev->tex_upload_size) aligned = 0;
-            memset(dev->tex_upload_ptr + aligned, 0, (SIZE_T)ZERO_CHUNK);
+            memset(chunk->ptr + aligned, 0, (SIZE_T)ZERO_CHUNK);
             ID3D12GraphicsCommandList_CopyBufferRegion(host_cl,
-                    dev->zero_gpu_buf, 0, dev->tex_upload_buf, aligned, ZERO_CHUNK);
-            dev->tex_upload_head = aligned + ZERO_CHUNK;
+                    dev->zero_gpu_buf, 0, chunk->buf, aligned, ZERO_CHUNK);
             memset(&zb, 0, sizeof(zb));
             zb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             zb.Transition.pResource = dev->zero_gpu_buf;
@@ -2818,8 +2840,8 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
                 res->uav_watch_retry = 0;
                 xs_try_enable_uav_write_watch(res);
             }
+            res->uav_watch_initial = false;
             xs_uav_full_scan_buf(dev, host_cl, res, &dirty_flags[i], &gpu_work);
-            if (res->uav_watch_active) res->uav_watch_initial = false; /* just scanned in full */
         }
         else
         {
@@ -2974,13 +2996,6 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
         if (dirty_flags[i])
         {
             struct xs_resource *res = bufs[i];
-            static LONG s_uav_up = 0, s_uav_up_q2 = 0;
-            if (cl_type == D3D12_COMMAND_LIST_TYPE_COMPUTE && InterlockedIncrement(&s_uav_up_q2) <= 15)
-                WARN("UAV_BUF_UPLOAD_Q2 #%ld res=%p w=%I64u ring_used=%I64u/%I64u\n",
-                        (long)s_uav_up_q2, res, res->desc.Width, dev->tex_upload_head, dev->tex_upload_size);
-            else if (dev->tex_upload_head > 4096ull && InterlockedIncrement(&s_uav_up) <= 20)
-                WARN("UAV_BUF_UPLOAD #%ld cl_type=%u res=%p w=%I64u ring_used=%I64u/%I64u\n",
-                        (long)s_uav_up, (UINT)cl_type, res, res->desc.Width, dev->tex_upload_head, dev->tex_upload_size);
             {
                 D3D12_RESOURCE_BARRIER b[2];
                 memset(b, 0, sizeof(b));
@@ -3096,7 +3111,8 @@ bool xs_device_upload_placed_textures(struct xs_device *dev, ID3D12GraphicsComma
         {
             D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {0};
             UINT num_rows = 0;
-            UINT64 row_size = 0, sub_bytes = 0, aligned_off, need_bytes;
+            struct xs_upload_chunk *chunk;
+            UINT64 row_size = 0, sub_bytes = 0, aligned_off;
             UINT64 soff = res->xg_sub_off[sub], slen = res->xg_sub_len[sub];
             D3D12_TEXTURE_COPY_LOCATION dst_loc = {0}, src_loc = {0};
             UINT32 slice_pitch, host_sub = sub - res->host_base_mip;
@@ -3115,36 +3131,22 @@ bool xs_device_upload_placed_textures(struct xs_device *dev, ID3D12GraphicsComma
                     &fp, &num_rows, &row_size, &sub_bytes);
             if (!sub_bytes) continue;
 
-            need_bytes = (sub_bytes + 511ull) & ~511ull;
-            if (!ensure_tex_upload_ring_locked(dev, need_bytes))
+            if (!(chunk = xs_reserve_upload(dev, sub_bytes, 512, &aligned_off)))
             {
                 all_uploaded = false;
                 break;
-            }
-
-            aligned_off = (dev->tex_upload_head + 511ull) & ~511ull;
-            if (aligned_off + need_bytes > dev->tex_upload_size)
-            {
-                if (gpu_work && need_bytes <= dev->tex_upload_size)
-                {
-                    all_uploaded = false;
-                    break;
-                }
-                aligned_off = 0;
             }
 
             fp.Offset = aligned_off;
             slice_pitch = fp.Footprint.RowPitch * num_rows;
 
             if (!xs_safe_copy_placed_subresource(pCopyFrom, res->xg_comp,
-                    dev->tex_upload_ptr + aligned_off, sub, (const BYTE *)res->cpu_ptr,
+                    chunk->ptr + aligned_off, sub, (const BYTE *)res->cpu_ptr,
                     soff, slen, sub_bytes, fp.Footprint.RowPitch, slice_pitch))
             {
                 all_uploaded = false;
                 continue;
             }
-
-            dev->tex_upload_head = aligned_off + need_bytes;
 
             if (!transitioned && res->current_state != D3D12_RESOURCE_STATE_COPY_DEST)
             {
@@ -3161,7 +3163,7 @@ bool xs_device_upload_placed_textures(struct xs_device *dev, ID3D12GraphicsComma
             dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
             dst_loc.SubresourceIndex = host_sub;
 
-            src_loc.pResource = dev->tex_upload_buf;
+            src_loc.pResource = chunk->buf;
             src_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
             src_loc.PlacedFootprint = fp;
 
@@ -4743,7 +4745,7 @@ HRESULT xs_resource_create_placed_x(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADD
             }
             else if (r->cpu_ptr && !(clean.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
             {
-                /* Multi-mip sparse uploads use dev->tex_upload_buf lazily in xs_device_flush_dirty_placed_resources */
+                /* The pre-submit pass stages each resident mip. */
                 r->cpu_dirty = true;
             }
         }

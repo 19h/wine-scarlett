@@ -3519,10 +3519,11 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
         return;
 
     stride = sig->desc.ByteStride;
-    if (sig->desc.NumArgumentDescs == 1 && max_cnt > 0
-            && cl->m_Type != D3D12_COMMAND_LIST_TYPE_COPY && (UINT)cl->m_Type < 4u
-            && (stride & 3u) == 0 && (aoff & 3ull) == 0 && (!cnt || (coff & 3ull) == 0)
-            && aoff < arg->desc.Width)
+    if (!max_cnt || !stride || (stride & 3) || (aoff & 3) || aoff >= arg->desc.Width)
+        return;
+    if (cnt && (!cnt->host_res || (coff & 3) || coff > cnt->desc.Width || cnt->desc.Width - coff < 4))
+        return;
+    if (sig->desc.NumArgumentDescs == 1)
     {
         switch (sig->first_arg_type)
         {
@@ -3535,7 +3536,17 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
         }
     }
 
-    if (clamp_kind <= 3u && stride >= min_stride && xs_device_ensure_indirect_clamp(cl->dev))
+    if (min_stride)
+    {
+        UINT64 remaining = arg->desc.Width - aoff;
+        UINT64 records;
+        if (stride < min_stride || remaining < min_stride) return;
+        records = 1 + (remaining - min_stride) / stride;
+        if (max_cnt > records) max_cnt = records;
+    }
+
+    if (clamp_kind <= 3u && cl->m_Type != D3D12_COMMAND_LIST_TYPE_COPY && (UINT)cl->m_Type < 4u
+            && xs_device_ensure_indirect_clamp(cl->dev))
     {
         UINT eff_max = max_cnt;
         UINT64 cap_max = (16ull * 1024 * 1024) / stride;

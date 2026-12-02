@@ -127,6 +127,7 @@ struct file_view
     char              *query_run_end;    /* end of that run, NULL when the cache is empty */
     unsigned long long query_run_gen;    /* value of vprot_gen when the run was computed */
     BYTE               query_run_vprot;  /* protection byte shared by every page in the run */
+    BOOL               has_phys_frames;
 };
 
 #define SYMBOLIC_LINK_QUERY 0x0001
@@ -1640,6 +1641,7 @@ static struct file_view *alloc_view(void)
      * still carries the previous occupant's cached run. Clear it here rather than in
      * create_view(), which remove_pages_from_view() bypasses. */
     ret->query_run_start = ret->query_run_end = NULL;
+    ret->has_phys_frames = FALSE;
     return ret;
 }
 
@@ -1673,8 +1675,11 @@ static void unregister_view( struct file_view *view )
  *
  * Deletes a view. virtual_mutex must be held by caller.
  */
+static void phys_va_forget_range_locked( const void *base, SIZE_T size );
+
 static void delete_view( struct file_view *view ) /* [in] View */
 {
+    if (view->has_phys_frames) phys_va_forget_range_locked( view->base, view->size );
     if (!(view->protect & VPROT_SYSTEM)) unmap_area( view->base, view->size );
     reset_page_vprot( view->base, view->size );
     if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( view->base, view->size );
@@ -2396,7 +2401,11 @@ static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size 
     }
     else host_end = ROUND_ADDR( base + size, host_page_mask );
 
-    if (host_start < host_end) anon_mmap_fixed( host_start, host_end - host_start, PROT_NONE, 0 );
+    if (host_start < host_end)
+    {
+        if (view->has_phys_frames) phys_va_forget_range_locked( host_start, host_end - host_start );
+        anon_mmap_fixed( host_start, host_end - host_start, PROT_NONE, 0 );
+    }
     reset_page_vprot( base, size );
     if (host_start < host_end) kernel_writewatch_register_range( view, host_start, host_end - host_start, TRUE );
     return STATUS_SUCCESS;
@@ -2429,6 +2438,7 @@ static NTSTATUS remove_pages_from_view( struct file_view *view, char *base, size
         new_view->base    = base + size;
         new_view->size    = (char *)view->base + view->size - (char *)new_view->base;
         new_view->protect = view->protect;
+        new_view->has_phys_frames = view->has_phys_frames;
 
         unregister_view( view );
         view->size = base - (char *)view->base;
@@ -2451,6 +2461,7 @@ static NTSTATUS remove_pages_from_view( struct file_view *view, char *base, size
         register_view( view );
         VIRTUAL_DEBUG_DUMP_VIEW( view );
     }
+    if (view->has_phys_frames) phys_va_forget_range_locked( base, size );
     return STATUS_SUCCESS;
 }
 
@@ -2485,6 +2496,7 @@ static NTSTATUS free_pages_preserve_placeholder( struct file_view *view, char *b
         if (status) return status;
     }
 
+    if (view->has_phys_frames) phys_va_forget_range_locked( view->base, view->size );
     view->protect = VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER;
     reset_page_vprot( view->base, view->size );
     anon_mmap_fixed( view->base, ROUND_SIZE( 0, view->size, host_page_mask ), PROT_NONE, 0 );
@@ -7400,6 +7412,9 @@ struct phys_va_entry
 {
     UINT64 key; /* (va >> page_shift), 0 = empty */
     UINT64 pfn; /* 4 KiB PFN unit */
+    UINT64 next_alias; /* VA key, stable when the hash table compacts */
+    UINT64 prev_alias;
+    UINT32 valid_pages; /* a 64 KiB frame may be partially decommitted */
 };
 
 static struct
@@ -7413,6 +7428,7 @@ static struct
     HANDLE    section_handles[16];
     ULONG     section_count;
     struct phys_va_entry *va_map;
+    UINT64 alias_heads[GAMEOS_PHYS_MAX_PAGES];
     SIZE_T    va_map_count;
 } phys_pool = { -1 };
 
@@ -7424,31 +7440,41 @@ static inline SIZE_T phys_va_hash( UINT64 key )
     return (SIZE_T)(key & (GAMEOS_VA_MAP_CAP - 1u));
 }
 
+static struct phys_va_entry *phys_va_slot_locked( UINT64 key )
+{
+    SIZE_T i = phys_va_hash( key ), probes;
+    for (probes = 0; probes < GAMEOS_VA_MAP_CAP; ++probes)
+    {
+        if (!phys_pool.va_map[i].key || phys_pool.va_map[i].key == key)
+            return &phys_pool.va_map[i];
+        i = (i + 1) & (GAMEOS_VA_MAP_CAP - 1);
+    }
+    return NULL;
+}
+
+static void phys_va_unlink_alias_locked( const struct phys_va_entry *entry )
+{
+    if (entry->prev_alias) phys_va_slot_locked( entry->prev_alias )->next_alias = entry->next_alias;
+    else phys_pool.alias_heads[entry->pfn / (phys_pool.frame_size / page_size)] = entry->next_alias;
+    if (entry->next_alias) phys_va_slot_locked( entry->next_alias )->prev_alias = entry->prev_alias;
+}
+
 static void phys_va_map_set_locked( const void *va, ULONG_PTR pfn )
 {
-    UINT64 key = (UINT64)(ULONG_PTR)va >> page_shift;
-    SIZE_T mask = GAMEOS_VA_MAP_CAP - 1u;
-    SIZE_T i, probes = 0;
-
-    if (!phys_pool.va_map || !key || !pfn) return;
-    i = phys_va_hash( key );
-    while (probes < GAMEOS_VA_MAP_CAP)
-    {
-        if (phys_pool.va_map[i].key == key)
-        {
-            phys_pool.va_map[i].pfn = pfn;
-            return;
-        }
-        if (phys_pool.va_map[i].key == 0)
-        {
-            phys_pool.va_map[i].key = key;
-            phys_pool.va_map[i].pfn = pfn;
-            phys_pool.va_map_count++;
-            return;
-        }
-        i = (i + 1u) & mask;
-        probes++;
-    }
+    UINT64 key = (ULONG_PTR)va >> page_shift, *head;
+    struct phys_va_entry *entry;
+    if (!phys_pool.va_map || !key || !pfn || !(entry = phys_va_slot_locked( key ))) return;
+    entry->valid_pages = (1u << (phys_pool.frame_size / page_size)) - 1;
+    if (entry->key && entry->pfn == pfn) return;
+    if (entry->key) phys_va_unlink_alias_locked( entry );
+    else ++phys_pool.va_map_count;
+    head = &phys_pool.alias_heads[pfn / (phys_pool.frame_size / page_size)];
+    entry->key = key;
+    entry->pfn = pfn;
+    entry->prev_alias = 0;
+    entry->next_alias = *head;
+    if (*head) phys_va_slot_locked( *head )->prev_alias = key;
+    *head = key;
 }
 
 static void phys_va_map_del_locked( const void *va )
@@ -7463,6 +7489,7 @@ static void phys_va_map_del_locked( const void *va )
     {
         if (phys_pool.va_map[i].key == key)
         {
+            phys_va_unlink_alias_locked( &phys_pool.va_map[i] );
             hole = i;
             i = (i + 1u) & mask;
             while (phys_pool.va_map[i].key != 0)
@@ -7488,19 +7515,27 @@ static void phys_va_map_del_locked( const void *va )
 static ULONG_PTR phys_va_map_get_locked( const void *va )
 {
     UINT64 key = (UINT64)(ULONG_PTR)va >> page_shift;
-    SIZE_T mask = GAMEOS_VA_MAP_CAP - 1u;
-    SIZE_T i, probes = 0;
+    struct phys_va_entry *entry;
 
     if (!phys_pool.va_map || !key) return 0;
-    i = phys_va_hash( key );
-    while (phys_pool.va_map[i].key != 0 && probes < GAMEOS_VA_MAP_CAP)
+    entry = phys_va_slot_locked( key );
+    return entry && entry->key && entry->valid_pages == (1u << (phys_pool.frame_size / page_size)) - 1
+            ? entry->pfn : 0;
+}
+
+static void phys_va_forget_range_locked( const void *base, SIZE_T size )
+{
+    UINT_PTR start = (UINT_PTR)base, end = start + size, frame;
+    if (!phys_pool.va_map) return;
+    for (frame = start & ~(phys_pool.frame_size - 1); frame < end; frame += phys_pool.frame_size)
     {
-        if (phys_pool.va_map[i].key == key)
-            return (ULONG_PTR)phys_pool.va_map[i].pfn;
-        i = (i + 1u) & mask;
-        probes++;
+        struct phys_va_entry *entry = phys_va_slot_locked( frame >> page_shift );
+        unsigned int lo = (max( start, frame ) - frame) >> page_shift;
+        unsigned int hi = (min( end - frame, phys_pool.frame_size ) + page_mask) >> page_shift;
+        if (!entry || !entry->key) continue;
+        entry->valid_pages &= ~((1u << hi) - (1u << lo));
+        if (!entry->valid_pages) phys_va_map_del_locked( (void *)frame );
     }
-    return 0;
 }
 
 static int create_phys_backing_fd( SIZE_T total_bytes )
@@ -7791,6 +7826,7 @@ NTSTATUS WINAPI NtMapUserPhysicalPages( void *addr, ULONG_PTR count, ULONG_PTR *
                         set_page_vprot( va, run_len * frame_size, VPROT_COMMITTED | VPROT_READ | VPROT_WRITE );
                     if (view->protect & VPROT_WRITEWATCH)
                         kernel_writewatch_register_range( view, va, run_len * frame_size, FALSE );
+                    view->has_phys_frames = TRUE;
                     for (k = 0; k < run_len; k++)
                         phys_va_map_set_locked( va + k * frame_size, (run_start + k) * pfn_stride );
                     i += run_len;
@@ -7840,6 +7876,7 @@ NTSTATUS gameos_copy_page_mappings( const void *ops_in, ULONG op_count )
             if ((ULONG_PTR)dst & (frame_size - 1)) continue;
             total_bytes = count * frame_size;
             if (!(dst_view = find_view( dst, total_bytes ))) continue;
+            if (src) dst_view->has_phys_frames = TRUE;
 
             if (!src)
             {
@@ -7942,6 +7979,61 @@ NTSTATUS gameos_copy_page_mappings( const void *ops_in, ULONG op_count )
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return status;
+}
+
+/* A storage worker may write through a temporary mapping of a physical frame.
+ * The kernel tracks writes per PTE. Expose changed pages through each watched
+ * mapping before the worker signals completion. */
+NTSTATUS gameos_notify_storage_write( UINT_PTR address, SIZE_T size )
+{
+#ifdef USE_UFFD_WRITEWATCH
+    UINT_PTR end = address + size, frame, mask;
+    sigset_t sigset;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (!size || end < address) return STATUS_INVALID_PARAMETER;
+    if (!use_kernel_writewatch) return STATUS_NOT_SUPPORTED;
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if (!phys_pool.va_map) goto done;
+    mask = phys_pool.frame_size - 1;
+    for (frame = address & ~mask; frame < end; )
+    {
+        struct phys_va_entry *source = phys_va_slot_locked( frame >> page_shift );
+        unsigned int lo = (max( frame, address ) - frame) >> page_shift;
+        unsigned int hi = (min( end - frame, phys_pool.frame_size ) + page_mask) >> page_shift;
+        unsigned int pages = (1u << hi) - (1u << lo);
+        UINT64 key = source && source->key ? phys_pool.alias_heads[source->pfn / (phys_pool.frame_size / page_size)] : 0;
+        while (key)
+        {
+            struct phys_va_entry *entry = phys_va_slot_locked( key );
+            UINT_PTR alias = (UINT_PTR)key << page_shift;
+            unsigned int bits = pages & source->valid_pages & entry->valid_pages;
+            while (alias != frame && bits)
+            {
+                unsigned int first = __builtin_ctz( bits ), n = __builtin_ctz( ~(bits >> first) );
+                UINT_PTR begin = alias + first * page_size;
+                SIZE_T len = n * page_size;
+                struct file_view *view = find_view( (void *)begin, len );
+                if (view && (view->protect & VPROT_WRITEWATCH))
+                {
+                    struct uffdio_writeprotect wp = { .range = { begin & ~host_page_mask,
+                            ROUND_SIZE( begin, len, host_page_mask ) } };
+                    if (ioctl( uffd_fd, UFFDIO_WRITEPROTECT, &wp ) < 0)
+                        status = STATUS_UNSUCCESSFUL;
+                }
+                bits &= ~(((1u << n) - 1) << first);
+            }
+            key = entry->next_alias;
+        }
+        if (end - frame <= phys_pool.frame_size) break;
+        frame += phys_pool.frame_size;
+    }
+done:
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return status;
+#else
+    return STATUS_NOT_SUPPORTED;
+#endif
 }
 
 /* Most GPU buffers occupy one committed extent. Check a batch under one

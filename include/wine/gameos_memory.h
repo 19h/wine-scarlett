@@ -5,6 +5,7 @@
 #include "windef.h"
 
 #define GAMEOS_QUERY_WATCH_ALLOCATIONS 0x001500c8u
+#define GAMEOS_NOTIFY_STORAGE_WRITE    0x001500ccu
 
 struct gameos_watch_range
 {

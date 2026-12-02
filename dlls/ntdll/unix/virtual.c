@@ -8192,7 +8192,7 @@ NTSTATUS gameos_query_readable_ranges( struct gameos_read_range *ranges, ULONG c
 /* Most GPU buffers occupy one committed extent. Check a batch under one
  * virtual_mutex acquisition. Mixed views and protections use the ordinary
  * VirtualQuery path in the caller, including server-owned SEC_RESERVE ranges. */
-NTSTATUS gameos_query_watch_allocations( struct gameos_watch_range *ranges, ULONG count )
+NTSTATUS gameos_query_watch_allocations( struct gameos_watch_range *ranges, ULONG count, BOOL classify )
 {
     sigset_t sigset;
     ULONG i;
@@ -8209,10 +8209,13 @@ NTSTATUS gameos_query_watch_allocations( struct gameos_watch_range *ranges, ULON
         ranges[i].allocation_base = 0;
         base = ROUND_ADDR( base, page_mask );
         if (!size || !(view = find_view( base, size ))) continue;
-        if (!(view->protect & VPROT_WRITEWATCH) || (view->protect & SEC_RESERVE)) continue;
-        if (get_vprot_range_size( base, size, ~VPROT_WRITEWATCH, &vprot ) == size
-                && (vprot & VPROT_COMMITTED) && !(vprot & VPROT_GUARD)
-                && (vprot & (VPROT_READ | VPROT_WRITE | VPROT_WRITECOPY)))
+        if ((view->protect & SEC_RESERVE) || (!classify && !(view->protect & VPROT_WRITEWATCH))) continue;
+        if (get_vprot_range_size( base, size, ~VPROT_WRITEWATCH, &vprot ) != size) continue;
+        if (classify && (!(vprot & VPROT_COMMITTED) || (vprot & VPROT_GUARD)
+                || !(vprot & (VPROT_READ | VPROT_WRITE | VPROT_WRITECOPY | VPROT_EXEC))))
+            ranges[i].allocation_base = GAMEOS_WATCH_INACCESSIBLE;
+        else if ((view->protect & VPROT_WRITEWATCH) && (vprot & VPROT_COMMITTED)
+                && !(vprot & VPROT_GUARD) && (vprot & (VPROT_READ | VPROT_WRITE | VPROT_WRITECOPY)))
             ranges[i].allocation_base = (UINT_PTR)view->base;
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );

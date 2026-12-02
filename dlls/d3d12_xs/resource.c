@@ -2778,12 +2778,13 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
     struct xs_watched_item stack_watched[384];
     struct gameos_watch_range ranges[128];
     xs_direct_graphics_call query_ranges = xs_watch_graphics_call();
+    ULONG watch_query = GAMEOS_QUERY_WATCH_EXTENTS;
     struct xs_resource **bufs = stack_bufs;
     bool *dirty_flags = stack_dirty;
     struct xs_watched_item *watched = stack_watched;
     UINT32 cap = ARRAY_SIZE(stack_bufs);
     UINT32 wcap = ARRAY_SIZE(stack_watched);
-    UINT32 nheaps = 0, nbufs = 0, nwatched = 0, i;
+    UINT32 nheaps = 0, nbufs = 0, nwatched = 0, inaccessible = 0, i;
     bool gpu_work = false;
     bool sync_bufs = (host_cl != NULL && dev && dev->placed_uav_buf_count > 0);
     static int verify = -1;
@@ -2897,9 +2898,21 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
                 ranges[j].size = bufs[i + j]->desc.Width;
                 ranges[j].allocation_base = 0;
             }
-            if (query_ranges && query_ranges(GAMEOS_QUERY_WATCH_ALLOCATIONS, ranges,
-                    count * sizeof(*ranges), NULL, 0))
-                query_ranges = NULL;
+            if (query_ranges && query_ranges(watch_query, ranges, count * sizeof(*ranges), NULL, 0))
+            {
+                if (watch_query == GAMEOS_QUERY_WATCH_ALLOCATIONS || query_ranges(GAMEOS_QUERY_WATCH_ALLOCATIONS,
+                        ranges, count * sizeof(*ranges), NULL, 0))
+                    query_ranges = NULL;
+                watch_query = GAMEOS_QUERY_WATCH_ALLOCATIONS;
+            }
+        }
+        /* Reservations can acquire physical pages between submissions. Recheck
+         * the entire extent next time and compare its initial contents on return. */
+        if (query_ranges && ranges[index].allocation_base == GAMEOS_WATCH_INACCESSIBLE)
+        {
+            ++inaccessible;
+            res->uav_watch_initial = true;
+            continue;
         }
         if (!res->uav_watch_active)
         {
@@ -3119,8 +3132,8 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
             LARGE_INTEGER freq;
             LONG64 end = xs_ft_now();
             QueryPerformanceFrequency(&freq);
-            WARN("WATCH_TIMING f=%I64u slices=%u queries=%u failed=%u dirty_pages=%u sort_ms=%.3f query_ms=%.3f dispatch_ms=%.3f\n",
-                    dev->dbg_present_count, nwatched, calls, failed, pages,
+            WARN("WATCH_TIMING f=%I64u slices=%u queries=%u failed=%u dirty_pages=%u inaccessible=%u sort_ms=%.3f query_ms=%.3f dispatch_ms=%.3f\n",
+                    dev->dbg_present_count, nwatched, calls, failed, pages, inaccessible,
                     (sorted - ft_sec) * 1000.0 / freq.QuadPart, query_ticks * 1000.0 / freq.QuadPart,
                     (end - sorted - query_ticks) * 1000.0 / freq.QuadPart);
         }

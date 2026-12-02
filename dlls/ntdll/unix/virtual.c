@@ -8156,6 +8156,39 @@ done:
 #endif
 }
 
+/* Bound the protection walk to the bytes the GPU consumer will actually read.
+ * The ordinary memory query handles server-managed sections and ranges spanning views. */
+NTSTATUS gameos_query_readable_ranges( struct gameos_read_range *ranges, ULONG count )
+{
+    sigset_t sigset;
+    ULONG i;
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    for (i = 0; i < count; ++i)
+    {
+        UINT_PTR address = ranges[i].address, end, page;
+        struct file_view *view;
+        ranges[i].readable = ~(UINT64)0;
+        if (address != ranges[i].address || address > ~(UINT_PTR)0 - page_mask
+                || ranges[i].size > ~(UINT_PTR)0 - address - page_mask) continue;
+        if (!ranges[i].size) { ranges[i].readable = 0; continue; }
+        end = address + ranges[i].size;
+        page = address & ~page_mask;
+        if (!(view = find_view( (void *)address, ranges[i].size )) || (view->protect & SEC_RESERVE)) continue;
+        while (page < end)
+        {
+            BYTE vprot;
+            SIZE_T run = get_vprot_range_size( (char *)page, (end + page_mask - page) & ~page_mask,
+                    VPROT_COMMITTED | VPROT_GUARD | VPROT_READ | VPROT_WRITE | VPROT_WRITECOPY, &vprot );
+            if (!(vprot & VPROT_COMMITTED) || (vprot & VPROT_GUARD)
+                    || !(vprot & (VPROT_READ | VPROT_WRITE | VPROT_WRITECOPY))) break;
+            page += run;
+        }
+        ranges[i].readable = page <= address ? 0 : min( page, end ) - address;
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return STATUS_SUCCESS;
+}
+
 /* Most GPU buffers occupy one committed extent. Check a batch under one
  * virtual_mutex acquisition. Mixed views and protections use the ordinary
  * VirtualQuery path in the caller, including server-owned SEC_RESERVE ranges. */

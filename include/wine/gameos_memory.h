@@ -10,6 +10,14 @@
 #define GAMEOS_ACQUIRE_PHYSICAL_ALIAS  0x58530003u
 #define GAMEOS_RELEASE_PHYSICAL_ALIAS  0x58530004u
 #define GAMEOS_CHECK_PHYSICAL_ALIAS    0x58530005u
+#define GAMEOS_QUERY_READABLE_RANGES   0x58530006u
+
+struct gameos_read_range
+{
+    UINT64 address;
+    UINT64 size;
+    UINT64 readable; /* ~0 when regular VirtualQuery is required */
+};
 
 /* The alias maps the original physical frames independently of subsequent VA changes.
  * The host buffer must be destroyed before its owner releases the cookie. */

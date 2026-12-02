@@ -1,5 +1,5 @@
 MODULE    = xcrdapi.dll
-IMPORTS   = kernel32 $(ZLIB_PE_LIBS)
+IMPORTS   = kernel32 ntdll $(ZLIB_PE_LIBS)
 EXTRAINCL = $(ZLIB_PE_CFLAGS)
 
 SOURCES = \

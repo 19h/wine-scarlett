@@ -27,11 +27,13 @@
 
 #include "windef.h"
 #include "winbase.h"
+#include "winternl.h"
 #include "winerror.h"
 #include "guiddef.h"
 #include "zlib.h"
 #include "wine/debug.h"
 #include "wine/list.h"
+#include "wine/gameos_memory.h"
 #include "bcpack.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(xcrdapi);
@@ -445,6 +447,12 @@ static HRESULT ds_read_file_all( HANDLE fh, UINT64 offset, BYTE *dst, UINT32 len
     return S_OK;
 }
 
+static void notify_storage_write( const BYTE *ptr, SIZE_T size )
+{
+    UINT64 args[2] = { (UINT_PTR)ptr, size };
+    NtDirectGraphicsCall( GAMEOS_NOTIFY_STORAGE_WRITE, args, sizeof(args), NULL, 0 );
+}
+
 static HRESULT execute_read_item( struct ds_queue_item *item, struct ds_worker_ctx *wctx )
 {
     static LONG warned_opts = 0;
@@ -630,6 +638,9 @@ static HRESULT execute_read_item( struct ds_queue_item *item, struct ds_worker_c
         }
     }
 
+    if (!fallback_out)
+        notify_storage_write( out_ptr, !is_zlib && !bc_mode ? min( src_len, item->dst_size ) : item->dst_size );
+
     /* Unmap or scatter-copy physical pages */
     if (is_page_dst)
     {
@@ -658,6 +669,7 @@ static HRESULT execute_read_item( struct ds_queue_item *item, struct ds_worker_c
                     if (pages_copy[i] && pfn_xmem_map_phys( one_page, 1, &pages_copy[i] ))
                     {
                         memcpy( (BYTE *)one_page + pg_off, fallback_out + src_off, chunk );
+                        notify_storage_write( (BYTE *)one_page + pg_off, chunk );
                         pfn_xmem_map_phys( one_page, 1, NULL );
                     }
                     src_off += chunk;

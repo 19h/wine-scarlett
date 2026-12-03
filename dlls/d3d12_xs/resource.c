@@ -2492,7 +2492,8 @@ static xs_copy_regions_fn xs_watch_copy_regions_fn(void)
     static xs_copy_regions_fn fn;
     if (enabled < 0)
     {
-        HMODULE module = getenv("XS_UPLOAD_BATCH") ? GetModuleHandleW(L"wined3d.dll") : NULL;
+        const char *option = getenv("XS_UPLOAD_BATCH");
+        HMODULE module = (!option || strcmp(option, "0")) ? GetModuleHandleW(L"wined3d.dll") : NULL;
         if (module) fn = (xs_copy_regions_fn)GetProcAddress(module, "vkd3d_copy_buffer_regions");
         enabled = fn != NULL;
     }
@@ -2556,7 +2557,11 @@ static void xs_uav_emit_run(struct xs_device *dev, ID3D12GraphicsCommandList *ho
         res->uav_watch_initial = true;
         return;
     }
-    if (cpu_snapshot < 0) cpu_snapshot = getenv("XS_UPLOAD_CPU_SNAPSHOT") != NULL;
+    if (cpu_snapshot < 0)
+    {
+        const char *option = getenv("XS_UPLOAD_CPU_SNAPSHOT");
+        cpu_snapshot = !option || strcmp(option, "0");
+    }
     snapshot = chunk->ptr + aligned;
     if (cpu_snapshot && rlen <= XS_UAV_UPLOAD_RUN_MAX)
     {

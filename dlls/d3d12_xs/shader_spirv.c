@@ -9919,7 +9919,14 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             for (k = 0; k < 4; ++k)
                 if (in->dmask & (1u << k))
                     vals[ncomp++] = has_c ? ((k == 0) ? res : const_f32_bits(c, 0)) : emit_extract(c, c->t_f32, res, k);
-            mimg_write_f32_results(c, in, vals, ncomp);
+            if (has_l && !has_c && !in->d16)
+            {
+                /* Carry sampled bits across the guest EXEC merge. */
+                for (k = 0; k < ncomp; ++k)
+                    wr_v_u32(c, in->vdata + k, emit_bitcast(c, c->t_u32, vals[k]));
+            }
+            else
+                mimg_write_f32_results(c, in, vals, ncomp);
         }
         else if (in->op >= 0x40u && in->op <= 0x5fu) /* image_gather4* */
         {

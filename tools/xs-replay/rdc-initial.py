@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract initial Vulkan image or memory bytes from a RenderDoc 1.47 capture."""
+"""Inspect initial contents and buffer copies in a RenderDoc 1.47 Vulkan capture."""
 
 import argparse
 import ctypes
@@ -13,6 +13,8 @@ INITIAL_CONTENTS = 3
 CAPTURE_SCOPE = 5
 DEVICE_MEMORY = 5
 IMAGE = 8
+COPY_BUFFER = 1064
+COPY_BUFFER_2 = 1153
 
 
 def read_exact(source, size):
@@ -139,12 +141,65 @@ def extract(capture, requests):
         raise ValueError("No initial contents for resource IDs " + ", ".join(map(str, pending)))
 
 
+def read_buffer_copy(frame, end, kind, resources, offset):
+    copy2 = kind == COPY_BUFFER_2
+    header_size = 41 if copy2 else 36
+    region_size = 29 if copy2 else 24
+    if end - frame.position < header_size:
+        raise ValueError(f"Truncated buffer copy at capture offset {offset}")
+    header = frame.take(header_size)
+    if copy2 and header[12]:
+        raise ValueError(f"Extended VkCopyBufferInfo2 at capture offset {offset}")
+    command, = struct.unpack_from("<Q", header)
+    source, destination, count, array_size = struct.unpack_from("<QQIQ", header, 13 if copy2 else 8)
+    if count != array_size or count * region_size > end - frame.position:
+        raise ValueError(f"Invalid buffer copy regions at capture offset {offset}")
+    if source not in resources and destination not in resources:
+        return
+    for _ in range(count):
+        data = frame.take(region_size)
+        if copy2 and data[4]:
+            raise ValueError(f"Extended VkBufferCopy2 at capture offset {offset}")
+        source_offset, destination_offset, size = struct.unpack_from("<QQQ", data, 5 if copy2 else 0)
+        yield offset, command, source, destination, source_offset, destination_offset, size
+
+
+def buffer_copies(capture, resources):
+    with capture.open("rb") as source:
+        frame = FrameSection(source)
+        start = None
+        while frame.position < frame.size:
+            offset = frame.position
+            kind, end = frame.next_chunk()
+            if start is not None and kind in (COPY_BUFFER, COPY_BUFFER_2):
+                yield from read_buffer_copy(frame, end, kind, resources, offset - start)
+            frame.seek_forward(end)
+            frame.align()
+            if kind == CAPTURE_SCOPE:
+                start = frame.position
+    if start is None:
+        raise ValueError("No frame scope in capture")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("capture", type=Path)
-    parser.add_argument("--extract", nargs=2, action="append", required=True,
-                        metavar=("ID[:OFFSET:SIZE]", "OUTPUT"))
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--extract", nargs=2, action="append", metavar=("ID[:OFFSET:SIZE]", "OUTPUT"))
+    modes.add_argument("--buffer-copies", nargs="+", type=int, metavar="ID")
     args = parser.parse_args()
+    if args.buffer_copies:
+        resources = set(args.buffer_copies)
+        if any(not 0 < resource < 1 << 64 for resource in resources):
+            parser.error("Expected positive Vulkan resource IDs")
+        try:
+            print("offset\tcommand\tsource\tdestination\tsource_offset\tdestination_offset\tsize")
+            for record in buffer_copies(args.capture, resources):
+                print(*record, sep="\t")
+        except (OSError, ValueError) as error:
+            parser.exit(1, f"{error}\n")
+        return
+
     requests = {}
     outputs = set()
     for spec, output in args.extract:

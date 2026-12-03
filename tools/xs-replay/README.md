@@ -204,7 +204,9 @@ process at the desired shot. It requests two frames and prints the finalized
 paths and original frame numbers.
 
 In the scene manifest, set the capture entry's `rdc` array to the two filenames
-in frame order and set `presents` to 2. Add the two same-present screenshots to
+in frame order and set `presents` to 2. Use `--baseline` with the entry name to
+select a capture pair. Set `"implementation": "wine"` on additional Wine entries
+to enable shader replacement. Add the two same-present screenshots to
 `live` when available to check for exact RGB equality. The two live RenderDoc
 thumbnails can also go in `live_thumbnails`. The runner downsamples each replay
 to its thumbnail dimensions and checks the mean absolute RGB difference on an

@@ -2296,27 +2296,41 @@ void xs_resource_track_static_upload(struct xs_resource *r)
         if (r->static_upload_next) r->static_upload_next->static_upload_prev = &r->static_upload_next;
         dev->static_upload_views = r;
         r->static_upload_prev = &dev->static_upload_views;
+        dev->static_upload_bytes += r->desc.Width;
     }
     LeaveCriticalSection(&dev->lock);
 }
 
 /* Bindless structured and typed views can be populated after descriptor creation, and
  * their consumer need never bind the individual slot on a command list. */
-static void xs_sync_static_upload_views(struct xs_device *dev)
+struct xs_static_upload_scan
 {
-    struct xs_resource *r = dev->static_upload_views;
+    SRWLOCK lock;
+    struct xs_resource *next;
+    UINT32 total, changed;
+    UINT64 bytes;
+};
+
+static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
+{
+    struct xs_static_upload_scan *scan = context;
     struct xs_resource *views[128];
     struct gameos_read_range ranges[ARRAY_SIZE(views)];
     UINT32 count, i, total = 0, changed = 0;
     UINT64 bytes = 0;
-    while (r)
+    for (;;)
     {
-        for (count = 0; count < ARRAY_SIZE(views) && r; ++count, r = r->static_upload_next)
+        struct xs_resource *r;
+        AcquireSRWLockExclusive(&scan->lock);
+        for (count = 0; count < ARRAY_SIZE(views) && (r = scan->next); ++count)
         {
+            scan->next = r->static_upload_next;
             views[count] = r;
             ranges[count].address = (UINT_PTR)r->cpu_ptr;
             ranges[count].size = r->desc.Width;
         }
+        ReleaseSRWLockExclusive(&scan->lock);
+        if (!count) break;
         xs_query_read_ranges(ranges, count);
         for (i = 0; i < count; ++i)
         {
@@ -2338,8 +2352,32 @@ static void xs_sync_static_upload_views(struct xs_device *dev)
         }
         total += count;
     }
-    if (total && !(dev->dbg_present_count % 100) && getenv("XS_WATCH_TIMING"))
-        WARN("STATIC_VIEW_UPLOAD f=%I64u views=%u bytes=%I64u changed=%u\n", dev->dbg_present_count, total, bytes, changed);
+    AcquireSRWLockExclusive(&scan->lock);
+    scan->total += total;
+    scan->bytes += bytes;
+    scan->changed += changed;
+    ReleaseSRWLockExclusive(&scan->lock);
+}
+
+static void xs_sync_static_upload_views(struct xs_device *dev)
+{
+    struct xs_static_upload_scan scan = { SRWLOCK_INIT, dev->static_upload_views };
+    PTP_WORK work = NULL;
+
+    /* dev->lock pins the views until both readers finish. The submitting thread
+     * drains the same list, including when a pool thread is unavailable. */
+    if (dev->static_upload_bytes >= 4 * 1024 * 1024)
+        work = CreateThreadpoolWork(xs_scan_static_upload_views, &scan, NULL);
+    if (work) SubmitThreadpoolWork(work);
+    xs_scan_static_upload_views(NULL, &scan, NULL);
+    if (work)
+    {
+        WaitForThreadpoolWorkCallbacks(work, TRUE);
+        CloseThreadpoolWork(work);
+    }
+    if (scan.total && !(dev->dbg_present_count % 100) && getenv("XS_WATCH_TIMING"))
+        WARN("STATIC_VIEW_UPLOAD f=%I64u views=%u bytes=%I64u changed=%u\n",
+                dev->dbg_present_count, scan.total, scan.bytes, scan.changed);
 }
 
 /* Single-pass adaptive flush for CPU-backed CreatePlacedResourceX / CreatePlacedRawSRV/UAVX resources:
@@ -4576,6 +4614,7 @@ static void xs_raw_unlink_locked(struct xs_device *dev, struct xs_resource *r)
         if (r->static_upload_next) r->static_upload_next->static_upload_prev = r->static_upload_prev;
         r->static_upload_prev = NULL;
         r->static_upload_next = NULL;
+        dev->static_upload_bytes -= r->desc.Width;
     }
     xs_vai_remove(&dev->raw_range_index, r->xbox_va, r->size_bytes, r, 0);
 
@@ -5519,6 +5558,7 @@ void xs_device_release_raw_placed_resources(struct xs_device *dev)
     }
     dev->raw_placed_count = 0;
     dev->static_upload_views = NULL;
+    dev->static_upload_bytes = 0;
     if (dev->raw_range_index.ents) HeapFree(GetProcessHeap(), 0, dev->raw_range_index.ents);
     if (dev->raw_range_index.small_heads) VirtualFree(dev->raw_range_index.small_heads, 0, MEM_RELEASE);
     if (dev->raw_range_index.large_heads) VirtualFree(dev->raw_range_index.large_heads, 0, MEM_RELEASE);

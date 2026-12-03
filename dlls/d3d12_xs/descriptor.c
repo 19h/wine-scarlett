@@ -482,6 +482,9 @@ static UINT32 xs_desc_install_twin_locked(struct xs_device *dev, struct xs_desc_
     struct xs_typed_twin *twin;
     UINT32 bucket, twin_off;
 
+    if (typed_tclass == XS_TCLASS_PACKED_B5)
+        return XS_SLOT_META_PACKED_B5;
+
     if (!dst_heap || !dst_heap->stride_buf || !typed_src_slot || !typed_tclass
             || !dev || !dev->typed_src_heap || typed_src_slot > XS_TYPED_SRC_CAP)
     {
@@ -3247,6 +3250,13 @@ static void xs_desc_create_uav_ex(struct xs_device *dev, struct xs_resource *res
                         ? stored_fmt
                         : (res ? xs_sanitize_format(res->desc.Format) : DXGI_FORMAT_UNKNOWN);
                 uav_tclass = xs_dxgi_tex_tclass(eff_fmt);
+                if (dev->packed_b5_uav && eff_fmt == DXGI_FORMAT_B5G5R5A1_UNORM && res && res->host_res)
+                {
+                    D3D12_RESOURCE_DESC host_desc = ID3D12Resource_GetDesc(res->host_res);
+                    if (host_desc.Format == DXGI_FORMAT_B5G5R5A1_UNORM
+                            && (host_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+                        uav_tclass = XS_TCLASS_PACKED_B5;
+                }
             }
         }
 

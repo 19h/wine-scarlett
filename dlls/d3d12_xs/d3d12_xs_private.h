@@ -302,7 +302,7 @@ struct xs_desc_entry
     UINT32              slot_meta; /* packed XS_SLOT_META_RAW / XS_SLOT_META_TYPED */
     UINT32              buffer_records; /* Scarlett V# NUM_RECORDS, in bytes for raw views */
     UINT32              typed_src_slot; /* 1-based slot in dev->typed_src_heap (0 = not typed) */
-    UINT8               typed_tclass;   /* XS_TCLASS_* (0=raw, 1=float/norm/srgb, 2=uint, 3=sint) */
+    UINT8               typed_tclass;   /* XS_TCLASS_* */
     UINT32              srv_buf_flags;
     UINT32              srv_comp_map;
     UINT8               uav_twin_kind; /* 0=none, 1=depth twin, 2=stencil twin */
@@ -323,6 +323,10 @@ struct xs_desc_entry
 #define XS_TCLASS_FLOAT       1u
 #define XS_TCLASS_UINT        2u
 #define XS_TCLASS_SINT        3u
+#define XS_TCLASS_PACKED_B5   4u
+
+/* Raw slot metadata reserves bit 17. Use it to identify packed B5 image UAVs. */
+#define XS_SLOT_META_PACKED_B5 ((1u << 17) | 4u)
 
 #define XS_SLOT_META_RAW(stride, sub_off, is_cbv) \
     (((UINT32)((stride) ? (stride) : 4u) & 0x3fffu) \
@@ -578,6 +582,7 @@ struct xs_device
     ID3D12Device2        *host_dev;
     ID3D12Device         *host_dev0;
     BOOL                  fragment_shader_barycentric;
+    BOOL                  packed_b5_uav;
     D3D12XBOX_GPU_HARDWARE_CONFIGURATION hardware_config;
     CRITICAL_SECTION      lock;
 
@@ -971,6 +976,7 @@ struct xs_shader_blob
 /* Shader translation options carried alongside the A8 render-target mask. */
 #define XS_SHADER_QUAD_MASK_SHIFT 8
 #define XS_SHADER_QUAD_MASK_FLAGS (0xfu << XS_SHADER_QUAD_MASK_SHIFT)
+#define XS_SHADER_PACKED_B5_UAV (1u << 29)
 #define XS_SHADER_FRAGMENT_BARYCENTRIC (1u << 30)
 
 static inline UINT32 xs_blob_tag(const struct xs_shader_blob *b)

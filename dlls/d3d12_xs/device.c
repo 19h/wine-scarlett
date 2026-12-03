@@ -1338,6 +1338,8 @@ static bool xs_pso_compile_stage(struct xs_pso *p, const void *data, SIZE_T size
     if (stage == XS_STAGE_PS && p->dev->fragment_shader_barycentric
             && p->gfx_desc.RasterizerState.FillMode == D3D12_FILL_MODE_SOLID)
         a8_rt_mask |= XS_SHADER_FRAGMENT_BARYCENTRIC;
+    if (p->dev->packed_b5_uav)
+        a8_rt_mask |= XS_SHADER_PACKED_B5_UAV;
     ok = xs_shader_compile_stage_info(data, size, stage, p->rs, a8_rt_mask, probe, spirv_out, spirv_size_out, &info);
     {
         UINT32 i, j;
@@ -4051,6 +4053,8 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     ID3D12Device2_QueryInterface(host_dev, &IID_ID3D12Device, (void **)&dev->host_dev0);
     ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_FRAGMENT_SHADER_BARYCENTRIC,
             &dev->fragment_shader_barycentric, sizeof(dev->fragment_shader_barycentric));
+    ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_PACKED_B5_UAV,
+            &dev->packed_b5_uav, sizeof(dev->packed_b5_uav));
     dev->frame_interval_us = 16667u;
     dev->frame_period = 1u;
     QueryPerformanceFrequency(&dev->qpc_freq);

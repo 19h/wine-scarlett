@@ -305,6 +305,39 @@ static bool compare_loaded_presentations(const char *capture, const char *baseli
     return ok;
 }
 
+static bool compare_shader_map(const char *capture, const char *baseline, const char *map, const char *edited)
+{
+    using SetShaderMap = uint32_t (*)(const char *);
+    const auto set = reinterpret_cast<SetShaderMap>(
+            dlsym(RTLD_DEFAULT, "RENDERDOC_SetVulkanReplayShaderSubstitutionMap"));
+    if (!set)
+    {
+        std::fprintf(stderr, "Shader map substitution requires the RenderDoc load-time shader patch\n");
+        return false;
+    }
+    auto *controller = open_capture(capture);
+    if (!controller)
+        return false;
+    const bool saved = save_present(controller, baseline, nullptr, nullptr);
+    controller->Shutdown();
+    if (!saved)
+        return false;
+
+    if (!set(map))
+    {
+        std::fprintf(stderr, "Could not load a non-empty shader map from %s\n", map);
+        return false;
+    }
+    controller = open_capture(capture);
+    const uint32_t matches = set(nullptr);
+    if (!controller)
+        return false;
+    std::printf("Replaced %u matching shader resources during capture load\n", matches);
+    const bool ok = matches && save_present(controller, edited, nullptr, nullptr);
+    controller->Shutdown();
+    return ok;
+}
+
 template<typename T>
 static bool parse_number(std::string_view value, T &number)
 {
@@ -384,6 +417,7 @@ int main(int argc, char **argv)
     const int texture_arg_count = extract ? 3 : 2;
     const bool shader = mode == "--shader";
     const bool compare = mode == "--compare";
+    const bool compare_map = mode == "--compare-map";
     const bool events = mode == "--events";
     const bool inspect = list || texture_mode || shader || events;
     uint32_t event = 0;
@@ -415,13 +449,14 @@ int main(int argc, char **argv)
             textures.push_back(request);
         }
     }
-    if ((!inspect && !compare && argc != 3 && argc != 5)
+    if ((!inspect && !compare && !compare_map && argc != 3 && argc != 5)
             || (list && argc != 3)
             || (events && offsets.empty())
             || (texture_mode && (textures.empty()
                     || textures.size() != static_cast<size_t>((argc - first_texture) / texture_arg_count)))
             || (shader && (!stage || !parse_number(argv[3], event)))
-            || (compare && (argc != 7 || !std::strcmp(argv[3], argv[6]))))
+            || (compare && (argc != 7 || !std::strcmp(argv[3], argv[6])))
+            || (compare_map && (argc != 6 || !std::strcmp(argv[3], argv[5]))))
     {
         std::fprintf(stderr, "usage: replay-headless capture.rdc output.png [original.spv replacement.spv]\n"
                 "       replay-headless capture.rdc --inventory\n"
@@ -431,7 +466,8 @@ int main(int argc, char **argv)
                 "       replay-headless capture.rdc --loaded-texture [--replace original.spv replacement.spv]"
                 " index output.{raw,png,exr} [...]\n"
                 "       replay-headless capture.rdc --shader event stage output.spv\n"
-                "       replay-headless capture.rdc --compare baseline.png original.spv replacement.spv edited.png\n");
+                "       replay-headless capture.rdc --compare baseline.png original.spv replacement.spv edited.png\n"
+                "       replay-headless capture.rdc --compare-map baseline.png shader-map.tsv edited.png\n");
         return 2;
     }
     RENDERDOC_InitialiseReplay(GlobalEnvironment(), {});
@@ -439,7 +475,9 @@ int main(int argc, char **argv)
     const bool replace = replace_textures || compare || (!inspect && argc == 5);
     const auto set = replace ? reinterpret_cast<SetVulkanReplayShaderSubstitution>(
             dlsym(RTLD_DEFAULT, "RENDERDOC_SetVulkanReplayShaderSubstitution")) : nullptr;
-    if (set)
+    if (compare_map)
+        ok = compare_shader_map(argv[1], argv[3], argv[4], argv[5]);
+    else if (set)
     {
         const int before = replace_textures || compare ? 4 : 3;
         bytebuf original, candidate;

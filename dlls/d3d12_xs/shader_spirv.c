@@ -2520,23 +2520,23 @@ const struct xs_inline_sampler xs_inline_samplers[] =
 };
 C_ASSERT(ARRAY_SIZE(xs_inline_samplers) == WINE_D3D12_SCARLETT_INLINE_SAMPLER_COUNT);
 
-static UINT32 resolve_inline_sampler_slot(const struct spv_ctx *c, UINT32 sgpr, bool compare)
+static const struct xs_inline_sampler *find_literal_sampler(const struct spv_ctx *c, UINT32 sgpr, bool compare)
 {
     UINT32 i, word0, word2, word3;
 
-    if (!c->rs || !c->rs->has_inline_sampler_slots || sgpr + 3u >= MAX_SGPRS) return 0;
+    if (sgpr + 3u >= MAX_SGPRS) return NULL;
     for (i = 0; i < 4; ++i)
-        if (!c->s_const_valid[sgpr + i]) return 0;
-    if (c->s_rsrc1_bits[sgpr + 1u] != 0x00c00000u) return 0;
+        if (!c->s_const_valid[sgpr + i]) return NULL;
+    if (c->s_rsrc1_bits[sgpr + 1u] != 0x00c00000u) return NULL;
     word0 = c->s_rsrc1_bits[sgpr];
     word2 = c->s_rsrc1_bits[sgpr + 2u];
     word3 = c->s_rsrc1_bits[sgpr + 3u];
-    if (!!((word0 >> 12) & 7u) != compare) return 0;
+    if (!!((word0 >> 12) & 7u) != compare) return NULL;
     for (i = 0; i < ARRAY_SIZE(xs_inline_samplers); ++i)
         if (xs_inline_samplers[i].word0 == word0 && xs_inline_samplers[i].word2 == word2
                 && xs_inline_samplers[i].word3 == word3)
-            return WINE_D3D12_SCARLETT_INLINE_SAMPLER_BASE + i;
-    return 0;
+            return &xs_inline_samplers[i];
+    return NULL;
 }
 
 static UINT32 ensure_heap_array(struct spv_ctx *c, UINT32 *var_slot, UINT32 elem_t, UINT32 set);
@@ -2557,7 +2557,11 @@ static UINT32 emit_image_sampler(struct spv_ctx *c, const struct sgpr_prov *sp, 
     }
     else
     {
-        slot = (sp && sp->kind == PROV_STATIC_SAMPLER) ? 0u : resolve_inline_sampler_slot(c, sgpr, compare);
+        const struct xs_inline_sampler *literal = NULL;
+
+        if (c->rs && c->rs->has_inline_sampler_slots && (!sp || sp->kind != PROV_STATIC_SAMPLER))
+            literal = find_literal_sampler(c, sgpr, compare);
+        slot = literal ? WINE_D3D12_SCARLETT_INLINE_SAMPLER_BASE + (UINT32)(literal - xs_inline_samplers) : 0u;
         if (!slot && c->rs && c->rs->num_static_samplers)
             return emit_load(c, c->t_sampler, ensure_static_sampler(c, resolve_static_sampler_binding(c, sp, sgpr, compare)));
         array = ensure_heap_array(c, &c->var_heap_sampler, c->t_sampler, c->sampler_heap_set);
@@ -6558,6 +6562,93 @@ static UINT32 mimg_pack_u32(struct spv_ctx *c, const UINT32 *vals, UINT32 n)
     return id;
 }
 
+/* GFX10's explicit-level gather reads the four texels around the sample at
+ * the chosen mip. Vulkan's regular gather cannot take a Lod operand. Use
+ * fetches for the literal zero-border sampler used by the depth pyramid. */
+static UINT32 mimg_gather_lod_2d(struct spv_ctx *c, UINT32 img, UINT32 vector_type, UINT32 scalar_type,
+        const UINT32 coords[2], UINT32 component, UINT32 lod, UINT32 offset, bool unnormalized)
+{
+    static const unsigned int tap_offsets[4][2] = {{0, 1}, {1, 1}, {1, 0}, {0, 0}};
+    UINT32 levels = alloc_id(c), size = alloc_id(c), texel_coords[2][2], border[2][2], values[4];
+    UINT32 result = alloc_id(c), zero = const_i32(c, 0), one = const_i32(c, 1);
+    unsigned int tap, axis, neighbor;
+
+    c->used_image_query = true;
+    spv_op(&c->sec_body, SpvOpImageQueryLevels, 4);
+    spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, levels); spv_put(&c->sec_body, img);
+    levels = emit_glsl2(c, GLSLstd450UMax, c->t_u32, levels, const_u32(c, 1));
+    levels = emit_binop(c, SpvOpISub, c->t_u32, levels, const_u32(c, 1));
+    lod = emit_glsl3(c, GLSLstd450NClamp, c->t_f32, lod, const_f32_bits(c, 0), const_f32_val(c, 12.0f));
+    lod = emit_glsl1(c, GLSLstd450RoundEven, c->t_f32, lod);
+    lod = emit_unop(c, SpvOpConvertFToU, c->t_u32, lod);
+    lod = emit_glsl2(c, GLSLstd450UMin, c->t_u32, lod, levels);
+
+    spv_op(&c->sec_body, SpvOpImageQuerySizeLod, 5);
+    spv_put(&c->sec_body, c->t_v2u32); spv_put(&c->sec_body, size);
+    spv_put(&c->sec_body, img); spv_put(&c->sec_body, lod);
+    for (axis = 0; axis < 2; ++axis)
+    {
+        UINT32 extent = emit_bitcast(c, c->t_i32, emit_extract(c, c->t_u32, size, axis));
+        UINT32 extent_f = emit_unop(c, SpvOpConvertSToF, c->t_f32, extent);
+        UINT32 last = emit_glsl2(c, GLSLstd450SMax, c->t_i32, zero,
+                emit_binop(c, SpvOpISub, c->t_i32, extent, one));
+        UINT32 position = coords[axis];
+        UINT32 base;
+
+        if (!unnormalized) position = emit_binop(c, SpvOpFMul, c->t_f32, position, extent_f);
+        position = emit_binop(c, SpvOpFSub, c->t_f32, position, const_f32_val(c, 0.5f));
+        /* Bound the float before converting it. Large out-of-range values
+         * still select the border after the signed six-bit offset. */
+        position = emit_glsl3(c, GLSLstd450NClamp, c->t_f32, position, const_f32_val(c, -64.0f),
+                emit_binop(c, SpvOpFAdd, c->t_f32, extent_f, const_f32_val(c, 64.0f)));
+        position = emit_glsl1(c, GLSLstd450Floor, c->t_f32, position);
+        base = emit_unop(c, SpvOpConvertFToS, c->t_i32, position);
+        if (offset)
+        {
+            UINT32 delta = emit_triop(c, SpvOpBitFieldSExtract, c->t_i32, emit_bitcast(c, c->t_i32, offset),
+                    const_u32(c, axis * 8), const_u32(c, 6));
+            base = emit_binop(c, SpvOpIAdd, c->t_i32, base, delta);
+        }
+        for (neighbor = 0; neighbor < 2; ++neighbor)
+        {
+            UINT32 point = neighbor ? emit_binop(c, SpvOpIAdd, c->t_i32, base, one) : base;
+            UINT32 clamped = emit_glsl3(c, GLSLstd450SClamp, c->t_i32, point, zero, last);
+
+            border[axis][neighbor] = emit_binop(c, SpvOpINotEqual, c->t_bool, point, clamped);
+            texel_coords[axis][neighbor] = emit_bitcast(c, c->t_u32, clamped);
+        }
+    }
+
+    for (tap = 0; tap < ARRAY_SIZE(tap_offsets); ++tap)
+    {
+        unsigned int x = tap_offsets[tap][0], y = tap_offsets[tap][1];
+        UINT32 position[] = {texel_coords[0][x], texel_coords[1][y]};
+        UINT32 is_border = emit_binop(c, SpvOpLogicalOr, c->t_bool, border[0][x], border[1][y]);
+        UINT32 texel = emit_img_op_read(c, false, false, vector_type, img, mimg_pack_u32(c, position, 2), lod);
+
+        values[tap] = emit_triop(c, SpvOpSelect, scalar_type, is_border,
+                emit_bitcast(c, scalar_type, const_u32(c, 0)), emit_extract(c, scalar_type, texel, component));
+    }
+
+    spv_op(&c->sec_body, SpvOpCompositeConstruct, 7);
+    spv_put(&c->sec_body, vector_type); spv_put(&c->sec_body, result);
+    for (tap = 0; tap < ARRAY_SIZE(values); ++tap) spv_put(&c->sec_body, values[tap]);
+    return result;
+}
+
+static UINT32 mimg_gather(struct spv_ctx *c, UINT32 img, UINT32 smp, UINT32 sampled_type,
+        UINT32 vector_type, UINT32 coord_vec, UINT32 component, bool non_uniform)
+{
+    UINT32 sampled = emit_binop(c, SpvOpSampledImage, sampled_type, img, smp);
+    UINT32 result = alloc_id(c);
+
+    if (non_uniform) add_decor(c, sampled, SpvDecorationNonUniform);
+    spv_op(&c->sec_body, SpvOpImageGather, 6);
+    spv_put(&c->sec_body, vector_type); spv_put(&c->sec_body, result);
+    spv_put(&c->sec_body, sampled); spv_put(&c->sec_body, coord_vec); spv_put(&c->sec_body, const_u32(c, component));
+    return result;
+}
+
 static void mimg_write_f32_results(struct spv_ctx *c, const struct xs_gfx10_inst *in,
         const UINT32 *vals, UINT32 ncomp)
 {
@@ -9645,9 +9736,14 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             bool has_b = (sub == 5u || sub == 6u);
             bool has_l = (sub == 4u);
             bool has_cl = (sub == 1u || sub == 6u);
-            UINT32 zref = 0, coords[3] = {0}, vals[4];
-            UINT32 tarr, tptr, img = 0, smp, simg, coord_vec, res, k, comp = 0;
+            UINT32 zref = 0, lod = 0, offset = 0, coords[3] = {0}, vals[4];
+            UINT32 tarr, tptr, img = 0, smp = 0, simg, coord_vec = 0, res, k, comp = 0;
             UINT32 slot_meta = (!has_c) ? emit_heap_slot_meta(c, in->sbase) : 0u;
+            const struct xs_inline_sampler *literal = has_l && !has_c && eff_dim == 1u
+                    ? find_literal_sampler(c, in->ssamp, false) : NULL;
+            bool fetch_lod = literal && !(literal->word2 & 0x3fffu) && !literal->word3
+                    && xs_gfx10_sampler_address_mode(literal->word0) == D3D12_TEXTURE_ADDRESS_MODE_BORDER
+                    && xs_gfx10_sampler_address_mode(literal->word0 >> 3) == D3D12_TEXTURE_ADDRESS_MODE_BORDER;
             bool smp_dyn = false;
 
             if (eff_dim != 1u && eff_dim != 3u && eff_dim != 5u) eff_dim = 1u;
@@ -9655,7 +9751,7 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             spatial_cnt = (eff_dim == 1u || eff_dim == 5u) ? 2u : 0u;
 
             ensure_img_2d_types(c); /* initializes c->t_sampler / c->t_ptr_uc_sampler */
-            if (has_c || !slot_meta || (in->unrm && spatial_cnt > 0))
+            if (has_c || !slot_meta || (in->unrm && spatial_cnt > 0 && !fetch_lod))
             {
                 ensure_img_dim_srv(c, eff_dim);
                 tarr = ensure_heap_array(c, &c->var_heap_tex_dim_srv[eff_dim], c->t_img_dim_srv[eff_dim], c->mutable_heap_set);
@@ -9668,17 +9764,17 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 if (img_dyn) add_decor(c, img, SpvDecorationNonUniform);
             }
 
-            smp = emit_image_sampler(c, sp, in->ssamp, has_c, &smp_dyn);
+            if (!fetch_lod) smp = emit_image_sampler(c, sp, in->ssamp, has_c, &smp_dyn);
 
-            if (has_o) (void)mimg_rd_u32(c, in, &slot);
+            if (has_o) offset = mimg_rd_u32(c, in, &slot);
             if (has_b) (void)mimg_rd_f32(c, in, &slot);
             if (has_c) zref = mimg_rd_f32(c, in, &slot);
             for (k = 0; k < coord_cnt; ++k)
                 coords[k] = in->a16 ? mimg_rd_f16(c, in, &slot, &half) : mimg_rd_f32(c, in, &slot);
-            if (has_l)  (void)(in->a16 ? mimg_rd_f16(c, in, &slot, &half) : mimg_rd_f32(c, in, &slot));
+            if (has_l) lod = in->a16 ? mimg_rd_f16(c, in, &slot, &half) : mimg_rd_f32(c, in, &slot);
             if (has_cl) (void)(in->a16 ? mimg_rd_f16(c, in, &slot, &half) : mimg_rd_f32(c, in, &slot));
 
-            if (in->unrm && spatial_cnt > 0)
+            if (!fetch_lod && in->unrm && spatial_cnt > 0)
             {
                 UINT32 qtype = (coord_cnt == 2u) ? c->t_v2u32 : c->t_v3u32;
                 UINT32 qsz = alloc_id(c);
@@ -9696,7 +9792,7 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             }
 
             for (k = 0; k < 4; ++k) if (in->dmask & (1u << k)) { comp = k; break; }
-            coord_vec = mimg_pack_f32(c, coords, coord_cnt);
+            if (!fetch_lod) coord_vec = mimg_pack_f32(c, coords, coord_cnt);
             if (has_c)
             {
                 simg = emit_binop(c, SpvOpSampledImage, c->t_sampled_img_dim[eff_dim], img, smp);
@@ -9712,7 +9808,7 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             {
                 UINT32 tclass = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, slot_meta, const_u32(c, 30));
                 UINT32 lbl_f = alloc_id(c), lbl_u = alloc_id(c), lbl_i = alloc_id(c), lbl_m = alloc_id(c);
-                UINT32 r_f, r_u, r_i, g_img, g_simg, g_res;
+                UINT32 r_f, r_u, r_i, g_img, g_res;
 
                 ensure_img_dim_srv(c, eff_dim);
                 ensure_img_dim_srv_u32(c, eff_dim);
@@ -9738,12 +9834,8 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                     if (img_dyn) add_decor(c, g_img, SpvDecorationNonUniform);
                 }
                 else g_img = img;
-                g_simg = emit_binop(c, SpvOpSampledImage, c->t_sampled_img_dim[eff_dim], g_img, smp);
-                if (img_dyn || smp_dyn) add_decor(c, g_simg, SpvDecorationNonUniform);
-                g_res = alloc_id(c);
-                spv_op(&c->sec_body, SpvOpImageGather, 6);
-                spv_put(&c->sec_body, c->t_v4f32); spv_put(&c->sec_body, g_res);
-                spv_put(&c->sec_body, g_simg); spv_put(&c->sec_body, coord_vec); spv_put(&c->sec_body, const_u32(c, comp));
+                g_res = fetch_lod ? mimg_gather_lod_2d(c, g_img, c->t_v4f32, c->t_f32, coords, comp, lod, offset, in->unrm)
+                        : mimg_gather(c, g_img, smp, c->t_sampled_img_dim[eff_dim], c->t_v4f32, coord_vec, comp, img_dyn || smp_dyn);
                 r_f = emit_bitcast(c, c->t_v4u32, g_res);
                 spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_m);
 
@@ -9756,12 +9848,8 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 if (img_dyn) add_decor(c, tptr, SpvDecorationNonUniform);
                 g_img = emit_load(c, c->t_img_dim_srv_u32[eff_dim], tptr);
                 if (img_dyn) add_decor(c, g_img, SpvDecorationNonUniform);
-                g_simg = emit_binop(c, SpvOpSampledImage, c->t_sampled_img_dim_u32[eff_dim], g_img, smp);
-                if (img_dyn || smp_dyn) add_decor(c, g_simg, SpvDecorationNonUniform);
-                r_u = alloc_id(c);
-                spv_op(&c->sec_body, SpvOpImageGather, 6);
-                spv_put(&c->sec_body, c->t_v4u32); spv_put(&c->sec_body, r_u);
-                spv_put(&c->sec_body, g_simg); spv_put(&c->sec_body, coord_vec); spv_put(&c->sec_body, const_u32(c, comp));
+                r_u = fetch_lod ? mimg_gather_lod_2d(c, g_img, c->t_v4u32, c->t_u32, coords, comp, lod, offset, in->unrm)
+                        : mimg_gather(c, g_img, smp, c->t_sampled_img_dim_u32[eff_dim], c->t_v4u32, coord_vec, comp, img_dyn || smp_dyn);
                 spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_m);
 
                 spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_i);
@@ -9773,12 +9861,8 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 if (img_dyn) add_decor(c, tptr, SpvDecorationNonUniform);
                 g_img = emit_load(c, c->t_img_dim_srv_i32[eff_dim], tptr);
                 if (img_dyn) add_decor(c, g_img, SpvDecorationNonUniform);
-                g_simg = emit_binop(c, SpvOpSampledImage, c->t_sampled_img_dim_i32[eff_dim], g_img, smp);
-                if (img_dyn || smp_dyn) add_decor(c, g_simg, SpvDecorationNonUniform);
-                g_res = alloc_id(c);
-                spv_op(&c->sec_body, SpvOpImageGather, 6);
-                spv_put(&c->sec_body, c->t_v4i32); spv_put(&c->sec_body, g_res);
-                spv_put(&c->sec_body, g_simg); spv_put(&c->sec_body, coord_vec); spv_put(&c->sec_body, const_u32(c, comp));
+                g_res = fetch_lod ? mimg_gather_lod_2d(c, g_img, c->t_v4i32, c->t_i32, coords, comp, lod, offset, in->unrm)
+                        : mimg_gather(c, g_img, smp, c->t_sampled_img_dim_i32[eff_dim], c->t_v4i32, coord_vec, comp, img_dyn || smp_dyn);
                 r_i = emit_bitcast(c, c->t_v4u32, g_res);
                 spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_m);
 
@@ -9794,12 +9878,8 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             }
             else
             {
-                simg = emit_binop(c, SpvOpSampledImage, c->t_sampled_img_dim[eff_dim], img, smp);
-                if (img_dyn || smp_dyn) add_decor(c, simg, SpvDecorationNonUniform);
-                res = alloc_id(c);
-                spv_op(&c->sec_body, SpvOpImageGather, 6);
-                spv_put(&c->sec_body, c->t_v4f32); spv_put(&c->sec_body, res);
-                spv_put(&c->sec_body, simg); spv_put(&c->sec_body, coord_vec); spv_put(&c->sec_body, const_u32(c, comp));
+                res = fetch_lod ? mimg_gather_lod_2d(c, img, c->t_v4f32, c->t_f32, coords, comp, lod, offset, in->unrm)
+                        : mimg_gather(c, img, smp, c->t_sampled_img_dim[eff_dim], c->t_v4f32, coord_vec, comp, img_dyn || smp_dyn);
                 for (k = 0; k < 4; ++k) vals[k] = emit_extract(c, c->t_f32, res, k);
                 mimg_write_f32_results(c, in, vals, 4);
             }

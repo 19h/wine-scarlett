@@ -127,6 +127,7 @@ struct vkd3d_vulkan_info
     bool KHR_external_memory;
     bool KHR_dedicated_allocation;
     bool KHR_draw_indirect_count;
+    bool KHR_fragment_shader_barycentric;
     bool KHR_get_memory_requirements2;
     bool KHR_image_format_list;
     bool KHR_maintenance3;

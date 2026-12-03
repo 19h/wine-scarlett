@@ -154,9 +154,10 @@ compiler prefix. Repeat `--shader` for several handles, or omit it to rebuild
 all mapped modules. The runner checks each changed module's SPIR-V and shader
 interface before substituting it.
 
-## RenderDoc capture pairs
+## RenderDoc frame captures
 
-The runner also accepts two consecutive Vulkan captures produced by RenderDoc.
+The runner also accepts a single RenderDoc Vulkan capture or two consecutive
+captures.
 Use a [RenderDoc 1.47](https://github.com/baldurk/renderdoc/releases/tag/v1.47)
 build with native Wayland support for the capture. Each RDC stores the GPU
 state at its original frame boundary.
@@ -298,12 +299,12 @@ targets and their process IDs. Run it again with the target ID for the title
 process at the desired shot. It requests two frames and prints the finalized
 paths and original frame numbers.
 
-In the scene manifest, set the capture entry's `rdc` array to the two filenames
-in frame order and set `presents` to 2. Use `--baseline` with the entry name to
-select a capture pair. Set `"implementation": "wine"` on additional Wine entries
-to enable shader replacement. Add the two same-present screenshots to
-`live` when available to check for exact RGB equality. The two live RenderDoc
-thumbnails can also go in `live_thumbnails`. The runner downsamples each replay
+In the scene manifest, list the captured filenames in `rdc` in frame order and
+set `presents` to the number of capture files. Use `--baseline` with the entry
+name to select a capture. Set `"implementation": "wine"` on additional Wine
+entries to enable shader replacement. Add the matching screenshots to `live`
+when available to check for exact RGB equality. Add corresponding RenderDoc
+thumbnails to `live_thumbnails`. The runner downsamples each replay
 to its thumbnail dimensions and checks the mean absolute RGB difference on an
 8-bit scale. It allows five levels by default for thumbnail resizing and
 compression. Set `thumbnail_mean_rgb_limit` to override that tolerance.
@@ -316,9 +317,9 @@ python3 tools/xs-replay/xs-replay.py "$scene" --baseline wine \
 ```
 
 The report records original frame numbers, image checksums, and pixel
-comparisons. The runner requires consecutive frame numbers and matching pixels
-across replays. The helper saves the baseline presentation produced when
-RenderDoc opens and replays the capture. The runner writes opaque RGB PNGs,
+comparisons. The runner requires consecutive frame numbers for a pair and
+matching pixels across repeats. The helper saves the baseline presentation
+produced when RenderDoc opens and replays the capture. The runner writes opaque RGB PNGs,
 matching the display of the title swapchain. Use
 `--spirv-replacement original.spv replacement.spv` to
 validate and apply a Wine shader change to the same captures. The helper matches

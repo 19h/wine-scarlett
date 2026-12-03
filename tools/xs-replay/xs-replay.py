@@ -171,8 +171,10 @@ def replay_renderdoc(scene, config, args):
     if (args.spirv_replacement or args.spirv_replacement_map) and config.get("implementation", args.baseline) != "wine":
         raise ValueError("Wine modules can only replace modules from a Wine capture")
     filenames = config["rdc"]
-    if not isinstance(filenames, list) or len(filenames) != 2 or config["presents"] != 2:
-        raise ValueError("The RenderDoc scene needs two consecutive capture files")
+    if not isinstance(filenames, list) or len(filenames) not in (1, 2):
+        raise ValueError("The RenderDoc scene needs one capture file or two consecutive capture files")
+    if config["presents"] != len(filenames):
+        raise ValueError("The RenderDoc capture count must match presents")
     captures = [from_scene(scene, filename) for filename in filenames]
     live = [from_scene(scene, filename) for filename in config.get("live", [])]
     if "live" in config and len(live) != len(captures):

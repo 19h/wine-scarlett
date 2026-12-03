@@ -903,14 +903,14 @@ static UINT32 load_exec_bool(struct spv_ctx *c)
     return res;
 }
 
-static UINT32 emit_ds_shuffle(struct spv_ctx *c, UINT32 value, UINT32 lane)
+static UINT32 emit_exec_shuffle(struct spv_ctx *c, UINT32 value, UINT32 lane, UINT32 inactive)
 {
     UINT32 scope = const_u32(c, SpvScopeSubgroup);
     UINT32 exec = load_exec_bool(c);
     UINT32 ballot = alloc_id(c), active = alloc_id(c), result = alloc_id(c);
 
-    /* A console lane with EXEC off contributes zero. Check the ballot as well
-     * as the value, since SPIR-V shuffles from an inactive invocation are undefined. */
+    /* Check both guest EXEC and subgroup participation. The shuffle result
+     * from an inactive host invocation is undefined. */
     c->used_subgroup_ops = true;
     spv_op(&c->sec_body, SpvOpGroupNonUniformBallot, 5);
     spv_put(&c->sec_body, c->t_v4u32); spv_put(&c->sec_body, ballot);
@@ -921,7 +921,7 @@ static UINT32 emit_ds_shuffle(struct spv_ctx *c, UINT32 value, UINT32 lane)
     spv_op(&c->sec_body, SpvOpGroupNonUniformShuffle, 6);
     spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, result);
     spv_put(&c->sec_body, scope); spv_put(&c->sec_body, value); spv_put(&c->sec_body, lane);
-    return emit_triop(c, SpvOpSelect, c->t_u32, active, result, const_u32(c, 0));
+    return emit_triop(c, SpvOpSelect, c->t_u32, active, result, inactive);
 }
 
 static UINT32 emit_quad_op(struct spv_ctx *c, UINT32 op, UINT32 type, UINT32 value, UINT32 index)
@@ -8580,13 +8580,12 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 if (in->op == 0x378u)
                     row = emit_binop(c, SpvOpBitwiseXor, c->t_u32, row, const_u32(c, 16));
                 src_lane = emit_binop(c, SpvOpBitwiseOr, c->t_u32, row, pick);
-                r = alloc_id(c);
-                spv_op(&c->sec_body, SpvOpGroupNonUniformShuffle, 6);
-                spv_put(&c->sec_body, c->t_u32);
-                spv_put(&c->sec_body, r);
-                spv_put(&c->sec_body, scope);
-                spv_put(&c->sec_body, x);
-                spv_put(&c->sec_body, src_lane);
+                /* OP_SEL carries fetch-inactive and bound control for these opcodes. */
+                if (in->op_sel & 1)
+                    r = emit_triop(c, SpvOpGroupNonUniformShuffle, c->t_u32, scope, x, src_lane);
+                else
+                    r = emit_exec_shuffle(c, x, src_lane,
+                            (in->op_sel & 2) ? const_u32(c, 0) : rd_v_u32(c, dv));
                 wr_v_u32(c, dv, r);
                 break;
             }
@@ -9413,7 +9412,7 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 src_lane = emit_binop(c, SpvOpBitwiseOr, c->t_u32, src_lane,
                         emit_binop(c, SpvOpBitwiseAnd, c->t_u32, my_lane, const_u32(c, ~31u)));
             }
-            wr_v_u32(c, dv, emit_ds_shuffle(c, x, src_lane));
+            wr_v_u32(c, dv, emit_exec_shuffle(c, x, src_lane, const_u32(c, 0)));
             break;
         }
         if (in->op == 0xb3u) /* ds_bpermute_b32: gather vdata from lane ((vaddr + offset) >> 2) */
@@ -9425,7 +9424,7 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
 
             /* Wave64 executes this instruction independently in each half. */
             src_lane = emit_binop(c, SpvOpBitwiseOr, c->t_u32, half_base, src_lane);
-            wr_v_u32(c, dv, emit_ds_shuffle(c, rd_v_u32(c, in->vdata), src_lane));
+            wr_v_u32(c, dv, emit_exec_shuffle(c, rd_v_u32(c, in->vdata), src_lane, const_u32(c, 0)));
             break;
         }
         if (in->op == 0x14u) /* ds_nop */

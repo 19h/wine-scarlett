@@ -5879,6 +5879,12 @@ static void d3d12_command_list_clear_uav(struct d3d12_command_list *list,
     }
 }
 
+static uint32_t vkd3d_pack_b5_colour(const uint32_t channels[4])
+{
+    return (channels[2] & 0x1f) | ((channels[1] & 0x1f) << 5)
+            | ((channels[0] & 0x1f) << 10) | ((channels[3] & 0x1) << 15);
+}
+
 static const struct vkd3d_format *vkd3d_fixup_clear_uav_uint_colour(struct d3d12_device *device,
         DXGI_FORMAT dxgi_format, VkClearColorValue *colour)
 {
@@ -5897,10 +5903,7 @@ static const struct vkd3d_format *vkd3d_fixup_clear_uav_uint_colour(struct d3d12
             return vkd3d_get_format(device, DXGI_FORMAT_R16_UINT, false);
 
         case DXGI_FORMAT_B5G5R5A1_UNORM:
-            colour->uint32[0] = (colour->uint32[2] & 0x1f)
-                    | ((colour->uint32[1] & 0x1f) << 5)
-                    | ((colour->uint32[0] & 0x1f) << 10)
-                    | ((colour->uint32[3] & 0x1) << 15);
+            colour->uint32[0] = vkd3d_pack_b5_colour(colour->uint32);
             return vkd3d_get_format(device, DXGI_FORMAT_R16_UINT, false);
 
         case DXGI_FORMAT_B4G4R4A4_UNORM:
@@ -5981,6 +5984,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_ClearUnorderedAccessViewUint(ID
     view = &descriptor->v;
     memcpy(colour.uint32, values, sizeof(colour.uint32));
 
+    if (view->type == VKD3D_VIEW_TYPE_IMAGE && view->info.texture.packed_b5)
+        colour.uint32[0] = vkd3d_pack_b5_colour(values);
+
     if (view->format->type != VKD3D_FORMAT_TYPE_UINT
             && !(descriptor = uint_view = create_uint_view(device, view, resource_impl, &colour)))
     {
@@ -6013,6 +6019,21 @@ static void STDMETHODCALLTYPE d3d12_command_list_ClearUnorderedAccessViewFloat(I
         return;
     view = &descriptor->v;
     memcpy(colour.float32, values, sizeof(colour.float32));
+
+    if (view->type == VKD3D_VIEW_TYPE_IMAGE && view->info.texture.packed_b5)
+    {
+        uint32_t channels[4];
+        unsigned int i;
+
+        for (i = 0; i < ARRAY_SIZE(channels); ++i)
+        {
+            float scaled = fminf(fmaxf(values[i], 0.0f), 1.0f) * (i == 3 ? 1.0f : 31.0f);
+            uint32_t whole = (uint32_t)scaled;
+            float fraction = scaled - whole;
+            channels[i] = whole + (fraction > 0.5f || (fraction == 0.5f && (whole & 1)));
+        }
+        colour.uint32[0] = vkd3d_pack_b5_colour(channels);
+    }
 
     if (view->format->type == VKD3D_FORMAT_TYPE_SINT
             && !(descriptor = uint_view = create_uint_view(device, view, resource_impl, &colour)))

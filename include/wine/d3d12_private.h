@@ -21,5 +21,6 @@
 
 /* BOOL result for the Vulkan feature used by externally translated SPIR-V. */
 #define WINE_D3D12_FEATURE_FRAGMENT_SHADER_BARYCENTRIC ((D3D12_FEATURE)0x58530001)
+#define WINE_D3D12_FEATURE_PACKED_B5_UAV ((D3D12_FEATURE)0x58530002)
 
 #endif

@@ -212,6 +212,8 @@ Use `warm-compute.c` to compile captured guest compute shaders through a built
 Wine XS device. It takes one captured root-signature blob followed by any number
 of captured shader blobs that use it. It reports how long each pipeline takes
 to become ready and flushes the Vulkan pipeline cache on exit.
+The default wait is 180,000 ms per shader. Set `XS_WARM_COMPUTE_TIMEOUT_MS` to
+allow a longer cold compile or use `0` to wait until the worker finishes.
 
 ```sh
 x86_64-w64-mingw32-gcc -D_UCRT -D__WINESRC__ -D__WINE_PE_BUILD \

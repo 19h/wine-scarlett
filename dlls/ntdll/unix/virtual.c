@@ -8333,16 +8333,27 @@ NTSTATUS gameos_query_watch_allocations( struct gameos_watch_range *ranges, ULON
 }
 
 /* Consume exactly the requested ranges, preserving all write watches in the gaps.
- * A full result resumes after its last page. Later intervals remain untouched. */
+ * A full result resumes after its last page. Later intervals remain untouched.
+ * The ranges are validated under virtual_mutex; the kernel scans run outside it,
+ * so that several threads can collect disjoint batches at once. A view changed
+ * in between can only make its scan fail or report pages the caller rereads. */
 NTSTATUS gameos_collect_write_watch( struct gameos_watch_batch *batch )
 {
     ULONG i, used = 0, requested = batch->requested;
+    BOOL valid[ARRAY_SIZE(batch->intervals)];
     sigset_t sigset;
     batch->completed = 0;
     if (!use_kernel_writewatch || enable_write_exceptions || sizeof(void *) != sizeof(UINT64)
             || host_page_size != 4096) return STATUS_NOT_SUPPORTED;
     if (requested > ARRAY_SIZE(batch->intervals)) return STATUS_INVALID_PARAMETER;
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    for (i = 0; i < requested; ++i)
+    {
+        const struct gameos_watch_interval *iv = &batch->intervals[i];
+        valid[i] = iv->end > iv->start && !((iv->start | iv->end) & page_mask)
+                && is_write_watch_range( (void *)(UINT_PTR)iv->start, iv->end - iv->start );
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     for (i = 0; i < requested && used < ARRAY_SIZE(batch->pages); ++i)
     {
         struct gameos_watch_interval *iv = &batch->intervals[i];
@@ -8350,8 +8361,7 @@ NTSTATUS gameos_collect_write_watch( struct gameos_watch_batch *batch )
         SIZE_T size = iv->end - iv->start;
         ULONG_PTR count = ARRAY_SIZE(batch->pages) - used;
         iv->first = used;
-        if (iv->end <= iv->start || ((iv->start | iv->end) & page_mask) || !is_write_watch_range( base, size )
-                || kernel_get_write_watches( base, size, (void **)&batch->pages[used], &count, TRUE ))
+        if (!valid[i] || kernel_get_write_watches( base, size, (void **)&batch->pages[used], &count, TRUE ))
             iv->count = ~0u;
         else
         {
@@ -8360,7 +8370,6 @@ NTSTATUS gameos_collect_write_watch( struct gameos_watch_batch *batch )
         }
     }
     batch->completed = i;
-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return STATUS_SUCCESS;
 }
 

@@ -1119,6 +1119,7 @@ SOURCES = \
 	wine/asm.h \
 	wine/atsvc.idl \
 	wine/condrv.h \
+	wine/d3d12_private.h \
 	wine/dcetypes.idl \
 	wine/debug.h \
 	wine/gameos_memory.h \

@@ -180,6 +180,14 @@ python3 tools/xs-replay/rdc-initial.py "$second_capture" \
 The extractor supports LZ4-compressed Vulkan captures from RenderDoc 1.47 and
 uses the local `liblz4.so.1`. Its working memory is independent of capture size.
 
+Use `--buffer-bindings` to find the device-memory ID and binding offset for a
+captured buffer. Add the desired offset within that buffer before passing the
+result to `--extract`.
+
+```sh
+python3 tools/xs-replay/rdc-initial.py "$capture" --buffer-bindings "$buffer_id"
+```
+
 Use `--buffer-copies` to list recorded Vulkan buffer copy regions that read or
 write the selected buffer IDs. The first column is the capture offset. Pass
 it to the headless helper's `--events` mode to find the copy's position in

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Inspect initial contents and buffer copies in a RenderDoc 1.47 Vulkan capture."""
+"""Inspect initial contents and buffer memory in a RenderDoc 1.47 Vulkan capture."""
 
 import argparse
 import ctypes
@@ -13,6 +13,8 @@ INITIAL_CONTENTS = 3
 CAPTURE_SCOPE = 5
 DEVICE_MEMORY = 5
 IMAGE = 8
+BIND_BUFFER_MEMORY = 1042
+BIND_BUFFER_MEMORY_2 = 1102
 COPY_BUFFER = 1064
 COPY_BUFFER_2 = 1153
 
@@ -181,20 +183,63 @@ def buffer_copies(capture, resources):
         raise ValueError("No frame scope in capture")
 
 
+def read_buffer_bindings(frame, end, kind):
+    if kind == BIND_BUFFER_MEMORY:
+        if end - frame.position < 32:
+            raise ValueError("Truncated buffer memory binding")
+        _, buffer, memory, offset = struct.unpack("<4Q", frame.take(32))
+        yield buffer, memory, offset
+        return
+
+    if end - frame.position < 20:
+        raise ValueError("Truncated buffer memory binding header")
+    _, count, array_size = struct.unpack("<QIQ", frame.take(20))
+    if count != array_size or count * 29 > end - frame.position:
+        raise ValueError("Invalid buffer memory binding array")
+    for _ in range(count):
+        record = frame.take(29)
+        if record[4]:
+            raise ValueError("Extended VkBindBufferMemoryInfo")
+        yield struct.unpack_from("<3Q", record, 5)
+
+
+def buffer_bindings(capture, resources):
+    with capture.open("rb") as source:
+        frame = FrameSection(source)
+        while frame.position < frame.size:
+            kind, end = frame.next_chunk()
+            if kind == CAPTURE_SCOPE:
+                return
+            if kind in (BIND_BUFFER_MEMORY, BIND_BUFFER_MEMORY_2):
+                for buffer, memory, offset in read_buffer_bindings(frame, end, kind):
+                    if buffer in resources:
+                        yield buffer, memory, offset
+            frame.seek_forward(end)
+            frame.align()
+    raise ValueError("No frame scope in capture")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("capture", type=Path)
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--extract", nargs=2, action="append", metavar=("ID[:OFFSET:SIZE]", "OUTPUT"))
     modes.add_argument("--buffer-copies", nargs="+", type=int, metavar="ID")
+    modes.add_argument("--buffer-bindings", nargs="+", type=int, metavar="ID")
     args = parser.parse_args()
-    if args.buffer_copies:
-        resources = set(args.buffer_copies)
+    if args.buffer_copies or args.buffer_bindings:
+        resources = set(args.buffer_copies or args.buffer_bindings)
         if any(not 0 < resource < 1 << 64 for resource in resources):
             parser.error("Expected positive Vulkan resource IDs")
+        if args.buffer_copies:
+            header = "offset\tcommand\tsource\tdestination\tsource_offset\tdestination_offset\tsize"
+            records = buffer_copies(args.capture, resources)
+        else:
+            header = "buffer\tmemory\tmemory_offset"
+            records = buffer_bindings(args.capture, resources)
         try:
-            print("offset\tcommand\tsource\tdestination\tsource_offset\tdestination_offset\tsize")
-            for record in buffer_copies(args.capture, resources):
+            print(header)
+            for record in records:
                 print(*record, sep="\t")
         except (OSError, ValueError) as error:
             parser.exit(1, f"{error}\n")

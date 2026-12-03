@@ -657,17 +657,26 @@ static UINT32 xs_desc_evict_age(void)
     return (UINT32)age;
 }
 
+static void xs_desc_touch_page_locked(struct xs_desc_heap *h, UINT32 page)
+{
+    UINT32 index = page - XS_DESC_RING_PAGE0;
+    h->pool_touch[index] = (UINT32)h->dev->dbg_present_count;
+    h->pool_touch_epoch[index] = (UINT64)h->dev->submit_epoch;
+}
+
 static UINT32 xs_desc_map_page(struct xs_desc_heap *h, UINT32 xpage)
 {
-    UINT32 frame = (UINT32)h->dev->dbg_present_count, i, best = ~0u, best_age = 0, pp;
+    UINT32 frame, i, best = ~0u, best_age = 0, pp;
     UINT64 safe_epoch = xs_device_gpu_safe_epoch(h->dev);
 
     AcquireSRWLockExclusive(&h->page_lock);
     if ((pp = h->ring_pt[xpage]))
     {
+        xs_desc_touch_page_locked(h, pp);
         ReleaseSRWLockExclusive(&h->page_lock);
         return pp;
     }
+    frame = (UINT32)h->dev->dbg_present_count;
     for (i = 0; i < XS_DESC_POOL_PAGES; ++i)
     {
         UINT32 c = (h->pool_cursor + i) % XS_DESC_POOL_PAGES;
@@ -697,8 +706,7 @@ static UINT32 xs_desc_map_page(struct xs_desc_heap *h, UINT32 xpage)
     }
     pp = XS_DESC_RING_PAGE0 + best;
     h->pool_owner[best] = (UINT16)(xpage + 1u);
-    h->pool_touch[best] = frame;
-    h->pool_touch_epoch[best] = (UINT64)h->dev->submit_epoch;
+    xs_desc_touch_page_locked(h, pp);
     if (h->pool_gen && ++h->pool_gen[best] == 0) h->pool_gen[best] = 1u;
     h->pool_cursor = (best + 1u) % XS_DESC_POOL_PAGES;
     h->ring_pt[xpage] = (UINT16)pp;
@@ -765,7 +773,7 @@ void xs_desc_flush_pending_pages(struct xs_device *dev, struct xs_desc_heap *h)
 }
 
 /* Map an Xbox descriptor index into the bounded host Vulkan descriptor heap (see XS_DESC_RING_BASE). */
-UINT32 xs_desc_host_index(const struct xs_desc_heap *h, UINT32 xbox_idx)
+UINT32 xs_desc_host_index(struct xs_desc_heap *h, UINT32 xbox_idx)
 {
     UINT32 usable, xpage, pp;
     if (!h || !h->host_num_descs) return 0;
@@ -774,10 +782,12 @@ UINT32 xs_desc_host_index(const struct xs_desc_heap *h, UINT32 xbox_idx)
         if (xbox_idx < XS_DESC_RING_BASE) return xbox_idx;
         xpage = xbox_idx >> XS_DESC_PAGE_SHIFT;
         if (xpage >= XS_DESC_MAX_XBOX_PAGES) return XS_DESC_NULL_PAGE << XS_DESC_PAGE_SHIFT;
+        /* Reserve this mapping while its owner is still protected from eviction. */
+        AcquireSRWLockExclusive(&h->page_lock);
         pp = h->ring_pt[xpage];
-        if (!pp) pp = xs_desc_map_page((struct xs_desc_heap *)h, xpage);
-        ((struct xs_desc_heap *)h)->pool_touch[pp - XS_DESC_RING_PAGE0] = (UINT32)h->dev->dbg_present_count;
-        ((struct xs_desc_heap *)h)->pool_touch_epoch[pp - XS_DESC_RING_PAGE0] = (UINT64)h->dev->submit_epoch;
+        if (pp) xs_desc_touch_page_locked(h, pp);
+        ReleaseSRWLockExclusive(&h->page_lock);
+        if (!pp) pp = xs_desc_map_page(h, xpage);
         return (pp << XS_DESC_PAGE_SHIFT) | (xbox_idx & ((1u << XS_DESC_PAGE_SHIFT) - 1u));
     }
     usable = h->stride_buf ? XS_DESC_STRIDE_SLOT : h->host_num_descs;

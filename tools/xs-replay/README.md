@@ -192,6 +192,35 @@ For repeated runs, apply `renderdoc-replay-pipeline-cache.diff` and set
 `RDOC_XS_REPLAY_PIPELINE_CACHE` to a writable file in the scene directory. The
 replay can reuse driver-compiled graphics and compute pipelines from that file.
 
+### Prepare a Wine pipeline cache offline
+
+Use `warm-compute.c` to compile captured guest compute shaders through a built
+Wine XS device. It takes one captured root-signature blob followed by any number
+of captured shader blobs that use it. It reports how long each pipeline takes
+to become ready and flushes the Vulkan pipeline cache on exit.
+
+```sh
+x86_64-w64-mingw32-gcc -D_UCRT -D__WINESRC__ -D__WINE_PE_BUILD \
+    -mlong-double-64 -mcx16 -I"$wine_build/include" -I"$wine_src/include" \
+    -I"$wine_src/include/msvcrt" -I"$wine_src/dlls/d3d12_xs" \
+    "$wine_src/tools/xs-replay/warm-compute.c" -lucrtbase -o "$scene/warm-compute.exe"
+
+wine_path() { printf 'Z:%s' "${1//\//\\}"; }
+cache_path=$(wine_path "$scene/wine-pipelines.cache")
+XS_PRECOMPILE=1 XS_VK_PIPELINE_CACHE=1 XS_VK_PIPELINE_CACHE_PATH="$cache_path" \
+    "$wine_build/wine" "$scene/warm-compute.exe" \
+    "$(wine_path "$root_blob")" "$(wine_path "$compute_blob")"
+```
+
+Use absolute paths and select the root signature and shader blobs from the
+same capture. Use the same Wine build, GPU and driver as the application. In
+the application launch environment set `XS_VK_PIPELINE_CACHE=1` and
+`XS_VK_PIPELINE_CACHE_PATH` to the same Windows path. Set
+`XS_VK_PIPELINE_CACHE_READ_ONLY=1` there to load the prepared file without
+writing back pipelines compiled during the application run.
+
+### Replay captured frames
+
 For captures made with the legacy 2,053-entry host sampler layout and the
 19-state XS shader compiler, apply `renderdoc-replay-inline-samplers.diff`.
 It expands the selected layout and set to 2,067 entries and restores slots

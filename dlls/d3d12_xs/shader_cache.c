@@ -25,7 +25,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x58534344u /* Vertex clip and cull distance exports. */
+#define SHADER_CACHE_VERSION 0x58534345u /* Literal sampler descriptors. */
 #define MEM_CACHE_BUCKETS    1024u
 #define CACHE_DIR_CHARS (MAX_PATH - (ARRAY_SIZE(L"\\00000000000000000000000000000000.spv") - 1))
 
@@ -91,6 +91,7 @@ static void compute_shader_key(const void *bytecode, SIZE_T size, enum xs_hw_sta
     UINT64 h1 = 0x9e3779b97f4a7c15ull ^ (rs ? rs->blob_hash : 0ull) ^ (UINT64)size;
     SIZE_T i;
 
+    if (rs && rs->has_inline_sampler_slots) h1 ^= 0x3c2393aba97aa12bull;
     if (a8_rt_mask)
     {
         h0 ^= ((UINT64)a8_rt_mask << 48) ^ 0xa8a8a8a8ull;

@@ -37,6 +37,7 @@
 #include "objbase.h"
 #include "d3d12.h"
 #include "dxgi1_4.h"
+#include "wine/d3d12_private.h"
 #include "wine/debug.h"
 
 /* Scarlett Monolithic 2.4 Descriptor Increments */
@@ -44,6 +45,21 @@
 #define XS_DESC_INC_SAMPLER     16u
 #define XS_DESC_INC_RTV         112u
 #define XS_DESC_INC_DSV         128u
+
+static inline bool xs_host_has_inline_sampler_slots(ID3D12Device2 *device)
+{
+    BOOL supported = FALSE;
+    return SUCCEEDED(ID3D12Device2_CheckFeatureSupport(device, WINE_D3D12_FEATURE_SCARLETT_INLINE_SAMPLERS,
+            &supported, sizeof(supported))) && supported;
+}
+
+struct xs_inline_sampler
+{
+    UINT32 word0, word2, word3;
+};
+
+extern const struct xs_inline_sampler xs_inline_samplers[];
+D3D12_TEXTURE_ADDRESS_MODE xs_gfx10_sampler_address_mode(UINT32 clamp_bits);
 
 /* Scarlett Root Signature Xbox-only high flag bits (must be stripped for PC host) */
 #define XS_ROOT_SIG_XBOX_FLAG_MASK 0xff000000u
@@ -962,6 +978,7 @@ struct xs_root_sig
     UINT32                      num_desc_tables;
     bool                        has_root_descs;
     bool                        is_direct_indexed;
+    bool                        has_inline_sampler_slots;
     UINT64                      blob_hash;
     void                       *orig_blob;
     SIZE_T                      orig_blob_size;

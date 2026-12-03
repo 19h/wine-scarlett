@@ -193,6 +193,14 @@ static bool extract_texture(IReplayController *controller, const TextureRequest 
     return true;
 }
 
+static bool extract_textures(IReplayController *controller, const std::vector<TextureRequest> &requests)
+{
+    for (const auto &request : requests)
+        if (!extract_texture(controller, request))
+            return false;
+    return true;
+}
+
 using VulkanShaderStage = VKPipe::Shader VKPipe::State::*;
 
 static bool extract_shader(IReplayController *controller, uint32_t event, VulkanShaderStage stage,
@@ -260,15 +268,24 @@ static bool save_present(IReplayController *controller, const char *path,
 
 using SetVulkanReplayShaderSubstitution = uint32_t (*)(const void *, size_t, const void *, size_t);
 
-static bool compare_loaded_presentations(const char *capture, const char *baseline,
-        const char *edited, const char *before, const char *after, SetVulkanReplayShaderSubstitution set)
+static IReplayController *open_replaced_capture(const char *capture, const bytebuf &original,
+        const bytebuf &candidate, SetVulkanReplayShaderSubstitution set)
 {
-    bytebuf original, candidate;
-    if (!read_module(before, original) || !read_module(after, candidate))
-    {
-        std::fprintf(stderr, "Could not read the shader modules\n");
-        return false;
-    }
+    set(original.data(), original.size(), candidate.data(), candidate.size());
+    auto *controller = open_capture(capture);
+    const unsigned int matches = set(nullptr, 0, nullptr, 0);
+    if (!controller)
+        return nullptr;
+    std::printf("Replaced %u matching shader resources during capture load\n", matches);
+    if (matches)
+        return controller;
+    controller->Shutdown();
+    return nullptr;
+}
+
+static bool compare_loaded_presentations(const char *capture, const char *baseline,
+        const char *edited, const bytebuf &original, const bytebuf &candidate, SetVulkanReplayShaderSubstitution set)
+{
     if (baseline)
     {
         auto *controller = open_capture(capture);
@@ -280,13 +297,10 @@ static bool compare_loaded_presentations(const char *capture, const char *baseli
             return false;
     }
 
-    set(original.data(), original.size(), candidate.data(), candidate.size());
-    auto *controller = open_capture(capture);
-    const unsigned int matches = set(nullptr, 0, nullptr, 0);
+    auto *controller = open_replaced_capture(capture, original, candidate, set);
     if (!controller)
         return false;
-    std::printf("Replaced %u matching shader resources during capture load\n", matches);
-    const bool ok = matches && save_present(controller, edited, nullptr, nullptr);
+    const bool ok = save_present(controller, edited, nullptr, nullptr);
     controller->Shutdown();
     return ok;
 }
@@ -316,6 +330,8 @@ int main(int argc, char **argv)
     const bool list = mode == "--inventory";
     const bool extract = mode == "--texture";
     const bool loaded_textures = mode == "--loaded-texture";
+    const bool replace_textures = loaded_textures && argc > 3 && std::string_view(argv[3]) == "--replace";
+    const int first_loaded_texture = replace_textures ? 6 : 3;
     const bool shader = mode == "--shader";
     const bool compare = mode == "--compare";
     const bool inspect = list || extract || loaded_textures || shader;
@@ -332,9 +348,9 @@ int main(int argc, char **argv)
             textures.push_back(request);
         }
     }
-    if (loaded_textures && argc % 2 == 1)
+    if (loaded_textures && argc >= first_loaded_texture && (argc - first_loaded_texture) % 2 == 0)
     {
-        for (int i = 3; i < argc; i += 2)
+        for (int i = first_loaded_texture; i < argc; i += 2)
         {
             TextureRequest request = {0, 0, argv[i + 1]};
             if (!parse_number(argv[i], request.index))
@@ -345,28 +361,42 @@ int main(int argc, char **argv)
     if ((!inspect && !compare && argc != 3 && argc != 5)
             || (list && argc != 3)
             || (extract && (textures.empty() || textures.size() != static_cast<size_t>(argc - 3) / 3))
-            || (loaded_textures && (textures.empty() || textures.size() != static_cast<size_t>(argc - 3) / 2))
+            || (loaded_textures && (textures.empty()
+                    || textures.size() != static_cast<size_t>(argc - first_loaded_texture) / 2))
             || (shader && (!stage || !parse_number(argv[3], event)))
             || (compare && (argc != 7 || !std::strcmp(argv[3], argv[6]))))
     {
         std::fprintf(stderr, "usage: replay-headless capture.rdc output.png [original.spv replacement.spv]\n"
                 "       replay-headless capture.rdc --inventory\n"
                 "       replay-headless capture.rdc --texture event index output.{raw,png,exr} [...]\n"
-                "       replay-headless capture.rdc --loaded-texture index output.{raw,png,exr} [...]\n"
+                "       replay-headless capture.rdc --loaded-texture [--replace original.spv replacement.spv]"
+                " index output.{raw,png,exr} [...]\n"
                 "       replay-headless capture.rdc --shader event stage output.spv\n"
                 "       replay-headless capture.rdc --compare baseline.png original.spv replacement.spv edited.png\n");
         return 2;
     }
     RENDERDOC_InitialiseReplay(GlobalEnvironment(), {});
     bool ok = false;
-    const bool replace = compare || (!inspect && argc == 5);
+    const bool replace = replace_textures || compare || (!inspect && argc == 5);
     const auto set = replace ? reinterpret_cast<SetVulkanReplayShaderSubstitution>(
             dlsym(RTLD_DEFAULT, "RENDERDOC_SetVulkanReplayShaderSubstitution")) : nullptr;
     if (set)
     {
-        ok = compare_loaded_presentations(argv[1], compare ? argv[3] : nullptr,
-                argv[compare ? 6 : 2], argv[compare ? 4 : 3], argv[compare ? 5 : 4], set);
+        const int before = replace_textures || compare ? 4 : 3;
+        bytebuf original, candidate;
+        if (!read_module(argv[before], original) || !read_module(argv[before + 1], candidate))
+            std::fprintf(stderr, "Could not read the shader modules\n");
+        else if (!replace_textures)
+            ok = compare_loaded_presentations(argv[1], compare ? argv[3] : nullptr,
+                    argv[compare ? 6 : 2], original, candidate, set);
+        else if (auto *controller = open_replaced_capture(argv[1], original, candidate, set))
+        {
+            ok = extract_textures(controller, textures);
+            controller->Shutdown();
+        }
     }
+    else if (replace_textures)
+        std::fprintf(stderr, "Texture substitution requires the RenderDoc load-time shader patch\n");
     else if (auto *controller = open_capture(argv[1]))
     {
         if (list)
@@ -375,17 +405,7 @@ int main(int argc, char **argv)
             ok = !std::ferror(stdout);
         }
         else if (extract || loaded_textures)
-        {
-            ok = true;
-            for (const auto &request : textures)
-            {
-                if (!extract_texture(controller, request))
-                {
-                    ok = false;
-                    break;
-                }
-            }
-        }
+            ok = extract_textures(controller, textures);
         else if (shader)
             ok = extract_shader(controller, event, stage, argv[5]);
         else if (compare)

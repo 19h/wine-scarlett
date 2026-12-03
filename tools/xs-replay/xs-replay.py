@@ -150,7 +150,7 @@ def replace_modules(scene, config, args, output):
 def replay_renderdoc(scene, config, args):
     if args.wine_build:
         raise ValueError("Use --spirv-replacement with the captured and rebuilt modules for RenderDoc")
-    if args.spirv_replacement and args.baseline != "wine":
+    if args.spirv_replacement and config.get("implementation", args.baseline) != "wine":
         raise ValueError("Wine modules can only replace modules from a Wine capture")
     filenames = config["rdc"]
     if not isinstance(filenames, list) or len(filenames) != 2 or config["presents"] != 2:
@@ -236,13 +236,16 @@ def replay(args):
     manifest = json.loads((scene / "scene.json").read_text())
     if manifest["version"] != 1:
         raise ValueError("Unsupported scene manifest version")
+    if args.baseline not in manifest["captures"]:
+        raise ValueError(f"Unknown capture {args.baseline!r}. Available captures: "
+                         + ", ".join(manifest["captures"]))
     config = manifest["captures"][args.baseline]
     if "rdc" in config:
         return replay_renderdoc(scene, config, args)
     if args.spirv_replacement or args.repeat != 1:
         raise ValueError("--spirv-replacement and --repeat require a RenderDoc capture")
     capture = from_scene(scene, config["trace"])
-    if args.wine_build and args.baseline != "wine":
+    if args.wine_build and config.get("implementation", args.baseline) != "wine":
         raise ValueError("Wine modules can only replace modules from a Wine capture")
     live = [from_scene(scene, filename) for filename in config.get("live", [])]
     if "live" in config and len(live) != config["presents"]:
@@ -273,7 +276,7 @@ def replay(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scene", type=Path, help="directory containing scene.json")
-    parser.add_argument("--baseline", choices=("wine", "victory"), default="wine")
+    parser.add_argument("--baseline", default="wine", help="capture name in scene.json")
     parser.add_argument("--replayer", default="gfxrecon-replay")
     parser.add_argument("--output", type=Path, required=True, help="new output directory")
     parser.add_argument("--timeout", type=int, default=600, help="seconds per tool invocation")

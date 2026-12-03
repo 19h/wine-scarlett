@@ -5633,6 +5633,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ClearRenderTargetView(ID3D12Gra
     struct VkAttachmentDescription attachment_desc;
     struct VkAttachmentReference color_reference;
     VkClearValue clear_value;
+    unsigned int i;
 
     TRACE("iface %p, rtv %s, color %p, rect_count %u, rects %p.\n",
             iface, debug_cpu_handle(rtv), color, rect_count, rects);
@@ -5654,10 +5655,14 @@ static void STDMETHODCALLTYPE d3d12_command_list_ClearRenderTargetView(ID3D12Gra
 
     if (rtv_desc->format->type == VKD3D_FORMAT_TYPE_UINT)
     {
-        clear_value.color.uint32[0] = max(0, color[0]);
-        clear_value.color.uint32[1] = max(0, color[1]);
-        clear_value.color.uint32[2] = max(0, color[2]);
-        clear_value.color.uint32[3] = max(0, color[3]);
+        for (i = 0; i < ARRAY_SIZE(clear_value.color.uint32); ++i)
+        {
+            /* UINT32_MAX rounds up to 2^32 as a float. Clamp before the cast. */
+            if (color[i] >= 4294967296.0f)
+                clear_value.color.uint32[i] = UINT32_MAX;
+            else
+                clear_value.color.uint32[i] = color[i] > 0.0f ? (uint32_t)color[i] : 0;
+        }
     }
     else if (rtv_desc->format->type == VKD3D_FORMAT_TYPE_SINT)
     {

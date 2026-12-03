@@ -25,7 +25,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x5853434bu /* Descriptor indices saved in VGPR lanes. */
+#define SHADER_CACHE_VERSION 0x5853434cu /* Paired-word image atomics. */
 #define MEM_CACHE_BUCKETS    1024u
 #define CACHE_DIR_CHARS (MAX_PATH - (ARRAY_SIZE(L"\\00000000000000000000000000000000.spv") - 1))
 
@@ -410,6 +410,9 @@ bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_
         *spirv_size_out = size;
         return true;
     }
+
+    if (rs && rs->dev && xs_host_has_image_atomic64(rs->dev->host_dev))
+        a8_rt_mask |= XS_SHADER_IMAGE_ATOMIC64;
 
     ensure_cache_init();
     compute_shader_key(bytecode, size, stage, rs, a8_rt_mask, &h0, &h1);

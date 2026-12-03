@@ -53,6 +53,13 @@ static inline bool xs_host_has_inline_sampler_slots(ID3D12Device2 *device)
             &supported, sizeof(supported))) && supported;
 }
 
+static inline bool xs_host_has_image_atomic64(ID3D12Device2 *device)
+{
+    BOOL supported = FALSE;
+    return device && SUCCEEDED(ID3D12Device2_CheckFeatureSupport(device, WINE_D3D12_FEATURE_IMAGE_ATOMIC_INT64,
+            &supported, sizeof(supported))) && supported;
+}
+
 struct xs_inline_sampler
 {
     UINT32 word0, word2, word3;
@@ -358,17 +365,16 @@ struct xs_desc_entry
 
 #define XS_DESC_HEAP_HOST_MAX 999936u
 #define XS_DESC_STRIDE_SLOT   999935u
-/* Hardware typed-buffer twin pool in large shader-visible heaps:
- * [XS_DESC_TYPED_BASE, XS_DESC_TYPED_BASE + XS_DESC_TYPED_SLOTS) holds native typed VkBufferViews paired with
- * raw R32_TYPELESS primary slots so SMEM/raw loads and MUBUF typed format loads/stores both run natively in HW. */
+/* Alternate hardware views in large shader-visible heaps. This pool holds typed VkBufferViews
+ * for raw buffer slots and R64_UINT storage views for paired-word image atomics. */
 #define XS_DESC_TYPED_BASE       868352u
 #define XS_DESC_TYPED_SLOTS      131071u
-#define XS_TYPED_SRC_CAP         131072u /* device-wide CPU-only typed VkBufferView source ring */
+#define XS_TYPED_SRC_CAP         131072u /* device-wide CPU-only alternate view source ring */
 
 struct xs_typed_view
 {
     ID3D12Resource *resource;
-    UINT64 first_element;
+    UINT64 first_element; /* mip index for an R64_UINT image alias */
     UINT32 count;
     DXGI_FORMAT format;
     UINT32 component_mapping; /* UINT_MAX for a UAV */
@@ -993,6 +999,7 @@ struct xs_shader_blob
 /* Shader translation options carried alongside the A8 render-target mask. */
 #define XS_SHADER_QUAD_MASK_SHIFT 8
 #define XS_SHADER_QUAD_MASK_FLAGS (0xfu << XS_SHADER_QUAD_MASK_SHIFT)
+#define XS_SHADER_IMAGE_ATOMIC64 (1u << 28)
 #define XS_SHADER_PACKED_B5_UAV (1u << 29)
 #define XS_SHADER_FRAGMENT_BARYCENTRIC (1u << 30)
 

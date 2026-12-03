@@ -258,7 +258,7 @@ struct spv_ctx
     UINT32 fn_img_load[2][8], fn_img_store[2][8]; /* [is_uav][eff_dim], [is_d16][eff_dim] */
 
     /* Core cached types */
-    UINT32 t_void, t_fn_void, t_bool, t_u32, t_i32, t_f32, t_f64;
+    UINT32 t_void, t_fn_void, t_bool, t_u32, t_i32, t_f32, t_f64, t_u64;
     UINT32 t_v2f32, t_v3f32, t_v4f32, t_v2u32, t_v3u32, t_v4u32, t_v4i32;
     UINT32 t_st_u32x2, t_st_i32x2;
     UINT32 t_ptr_fn_u32, t_ptr_fn_bool;
@@ -275,6 +275,7 @@ struct spv_ctx
     UINT32 t_img_buf_uav_i32, t_ptr_uc_img_buf_uav_i32;
     UINT32 t_img_2d_srv, t_ptr_uc_img_2d_srv, t_sampled_img_2d;
     UINT32 t_img_2d_uav, t_ptr_uc_img_2d_uav;
+    UINT32 t_img_2d_uav_u64, t_ptr_uc_img_2d_uav_u64, t_ptr_img_u64;
     UINT32 t_img_dim_srv[8], t_ptr_uc_img_dim_srv[8], t_sampled_img_dim[8];
     UINT32 t_img_dim_srv_u32[8], t_ptr_uc_img_dim_srv_u32[8], t_sampled_img_dim_u32[8];
     UINT32 t_img_dim_srv_i32[8], t_ptr_uc_img_dim_srv_i32[8], t_sampled_img_dim_i32[8];
@@ -296,6 +297,7 @@ struct spv_ctx
     UINT32 var_heap_buf_uav_i32;
     UINT32 var_heap_tex2d_srv;
     UINT32 var_heap_tex2d_uav;
+    UINT32 var_heap_tex2d_uav_u64;
     UINT32 var_heap_tex_dim_srv[8];
     UINT32 var_heap_tex_dim_srv_u32[8];
     UINT32 var_heap_tex_dim_srv_i32[8];
@@ -316,6 +318,7 @@ struct spv_ctx
     bool   used_storage_img_read_nofmt;
     bool   used_storage_img_write_nofmt;
     bool   packed_b5_uav;
+    bool   image_atomic64;
     bool   used_float64;
     bool   has_image_atomics;
 
@@ -6627,6 +6630,114 @@ static UINT32 mimg_pack_u32(struct spv_ctx *c, const UINT32 *vals, UINT32 n)
     return id;
 }
 
+static void emit_image_atomic_umax64(struct spv_ctx *c, const struct xs_gfx10_inst *in,
+        UINT32 heap_idx, UINT32 coord_vec)
+{
+    UINT32 meta = emit_heap_metadata(c, heap_idx);
+    UINT32 alias = emit_typed_buffer_slot(c, heap_idx, meta);
+    UINT32 has_alias = emit_binop(c, SpvOpINotEqual, c->t_bool, alias, heap_idx);
+    UINT32 typed = emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, meta, const_u32(c, 1u << 30));
+    UINT32 active = emit_binop(c, SpvOpLogicalAnd, c->t_bool, load_exec_bool(c),
+            emit_binop(c, SpvOpLogicalAnd, c->t_bool, typed, has_alias));
+    UINT32 body = alloc_id(c), end = alloc_id(c), array, view, texel, value, old, words[2];
+    UINT32 returned[2] = {0};
+    unsigned int i;
+
+    if (!c->t_u64)
+    {
+        c->t_u64 = alloc_id(c);
+        spv_op(&c->sec_types, SpvOpTypeInt, 4);
+        spv_put(&c->sec_types, c->t_u64);
+        spv_put(&c->sec_types, 64);
+        spv_put(&c->sec_types, 0);
+
+        c->t_img_2d_uav_u64 = alloc_id(c);
+        spv_op(&c->sec_types, SpvOpTypeImage, 9);
+        spv_put(&c->sec_types, c->t_img_2d_uav_u64);
+        spv_put(&c->sec_types, c->t_u64);
+        spv_put(&c->sec_types, SpvDim2D);
+        spv_put(&c->sec_types, 0);
+        spv_put(&c->sec_types, 0);
+        spv_put(&c->sec_types, 0);
+        spv_put(&c->sec_types, 2);
+        spv_put(&c->sec_types, SpvImageFormatR64ui);
+
+        c->t_ptr_uc_img_2d_uav_u64 = alloc_id(c);
+        spv_op(&c->sec_types, SpvOpTypePointer, 4);
+        spv_put(&c->sec_types, c->t_ptr_uc_img_2d_uav_u64);
+        spv_put(&c->sec_types, SpvStorageClassUniformConstant);
+        spv_put(&c->sec_types, c->t_img_2d_uav_u64);
+
+        c->t_ptr_img_u64 = alloc_id(c);
+        spv_op(&c->sec_types, SpvOpTypePointer, 4);
+        spv_put(&c->sec_types, c->t_ptr_img_u64);
+        spv_put(&c->sec_types, SpvStorageClassImage);
+        spv_put(&c->sec_types, c->t_u64);
+    }
+
+    if (in->glc)
+        for (i = 0; i < ARRAY_SIZE(returned); ++i)
+        {
+            returned[i] = alloc_fn_var(c, c->t_ptr_fn_u32, const_u32(c, 0));
+            emit_store(c, returned[i], const_u32(c, 0));
+        }
+
+    words[0] = rd_v_u32(c, in->vdata);
+    words[1] = rd_v_u32(c, in->vdata + 1);
+    value = emit_bitcast(c, c->t_u64, mimg_pack_u32(c, words, 2));
+
+    spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
+    spv_put(&c->sec_body, end);
+    spv_put(&c->sec_body, SpvSelectionControlMaskNone);
+    spv_op(&c->sec_body, SpvOpBranchConditional, 4);
+    spv_put(&c->sec_body, active);
+    spv_put(&c->sec_body, body);
+    spv_put(&c->sec_body, end);
+    spv_op(&c->sec_body, SpvOpLabel, 2);
+    spv_put(&c->sec_body, body);
+
+    array = ensure_heap_array(c, &c->var_heap_tex2d_uav_u64, c->t_img_2d_uav_u64, c->mutable_heap_set);
+    view = alloc_id(c);
+    spv_op(&c->sec_body, SpvOpAccessChain, 5);
+    spv_put(&c->sec_body, c->t_ptr_uc_img_2d_uav_u64);
+    spv_put(&c->sec_body, view);
+    spv_put(&c->sec_body, array);
+    spv_put(&c->sec_body, alias);
+
+    texel = alloc_id(c);
+    spv_op(&c->sec_body, SpvOpImageTexelPointer, 6);
+    spv_put(&c->sec_body, c->t_ptr_img_u64);
+    spv_put(&c->sec_body, texel);
+    spv_put(&c->sec_body, view);
+    spv_put(&c->sec_body, coord_vec);
+    spv_put(&c->sec_body, const_u32(c, 0));
+    add_decor(c, view, SpvDecorationNonUniform);
+    add_decor(c, texel, SpvDecorationNonUniform);
+
+    old = alloc_id(c);
+    spv_op(&c->sec_body, SpvOpAtomicUMax, 7);
+    spv_put(&c->sec_body, c->t_u64);
+    spv_put(&c->sec_body, old);
+    spv_put(&c->sec_body, texel);
+    spv_put(&c->sec_body, const_u32(c, SpvScopeDevice));
+    spv_put(&c->sec_body, const_u32(c, SpvMemorySemanticsAcquireReleaseMask | SpvMemorySemanticsImageMemoryMask));
+    spv_put(&c->sec_body, value);
+
+    if (in->glc)
+    {
+        UINT32 pair = emit_bitcast(c, c->t_v2u32, old);
+        for (i = 0; i < ARRAY_SIZE(returned); ++i)
+            emit_store(c, returned[i], emit_extract(c, c->t_u32, pair, i));
+    }
+    spv_op(&c->sec_body, SpvOpBranch, 2);
+    spv_put(&c->sec_body, end);
+    spv_op(&c->sec_body, SpvOpLabel, 2);
+    spv_put(&c->sec_body, end);
+    if (in->glc)
+        for (i = 0; i < ARRAY_SIZE(returned); ++i)
+            wr_v_u32(c, in->vdata + i, emit_load(c, c->t_u32, returned[i]));
+}
+
 /* GFX10's explicit-level gather reads the four texels around the sample at
  * the chosen mip. Vulkan's regular gather cannot take a Lod operand. Use
  * fetches for the literal zero-border sampler used by the depth pyramid. */
@@ -10139,7 +10250,7 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 if (in->dmask & (1u << k))
                     wr_v_u32(c, dst_v++, info[k]);
         }
-        else if (in->op >= 0x0fu && in->op <= 0x1au && in->op != 0x13u) /* image_atomic_* (32-bit R32ui) */
+        else if (in->op >= 0x0fu && in->op <= 0x1au && in->op != 0x13u) /* image_atomic_* */
         {
             UINT8 eff_dim = in->dim & 7u;
             bool is_ms, is_cas = (in->op == 0x10u), return_old = in->glc;
@@ -10172,6 +10283,15 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             if (is_ms)
                 sample_id = in->a16 ? mimg_rd_u16(c, in, &slot, &half) : mimg_rd_u32(c, in, &slot);
             coord_vec = mimg_pack_u32(c, coords, coord_cnt);
+
+            if (in->dmask == (is_cas ? 0xfu : 0x3u))
+            {
+                if (c->image_atomic64 && in->op == 0x17u && eff_dim == 1u)
+                    emit_image_atomic_umax64(c, in, heap_idx, coord_vec);
+                else
+                    note_gap(c, XS_GAP_STUB, GFX10_ENC_MIMG, in->op);
+                break;
+            }
 
             val_u32 = rd_v_u32(c, in->vdata);
             if (is_cas) cmp_u32 = rd_v_u32(c, in->vdata + 1);
@@ -13346,6 +13466,7 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
     c->w64_folded = false;
     c->vgpr_limit = prog->num_vgprs && prog->num_vgprs < MAX_VGPRS ? prog->num_vgprs : MAX_VGPRS;
     c->packed_b5_uav = (a8_rt_mask & XS_SHADER_PACKED_B5_UAV) != 0;
+    c->image_atomic64 = (a8_rt_mask & XS_SHADER_IMAGE_ATOMIC64) != 0;
     if (prog->stage == XS_STAGE_PS && (a8_rt_mask & XS_SHADER_FRAGMENT_BARYCENTRIC))
         select_packed_ps_inputs(c, insts, num_insts);
 
@@ -13686,6 +13807,13 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
     if (prog->stage == XS_STAGE_PS && c->var_primitive_probe)
         add_cap(c, SpvCapabilityGeometry);
 
+    if (c->t_u64)
+    {
+        add_cap(c, SpvCapabilityInt64);
+        add_cap(c, SpvCapabilityInt64Atomics);
+        add_cap(c, SpvCapabilityInt64ImageEXT);
+        add_ext(c, "SPV_EXT_shader_image_int64");
+    }
     add_ext(c, "SPV_KHR_float_controls");
     if (c->var_barycentric)
         add_ext(c, "SPV_KHR_fragment_shader_barycentric");
@@ -13709,6 +13837,7 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
         add_iface(c, c->var_heap_buf_uav_i32);
         add_iface(c, c->var_heap_tex2d_srv);
         add_iface(c, c->var_heap_tex2d_uav);
+        add_iface(c, c->var_heap_tex2d_uav_u64);
         for (i = 0; i < 8; ++i)
         {
             if (c->var_heap_tex_dim_srv[i]) add_iface(c, c->var_heap_tex_dim_srv[i]);

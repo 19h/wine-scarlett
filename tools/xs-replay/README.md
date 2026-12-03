@@ -224,7 +224,9 @@ capture. Additional baseline runs open the capture independently.
 
 Use the helper's texture inventory to locate the writes to the G-buffer, depth
 and HDR textures. Export a texture at its producer event as raw bytes, PNG or EXR.
-The inventory indices identify textures within each capture.
+The inventory indices identify textures within each capture. Use
+`--loaded-texture` to export attachments from the completed full-frame replay
+directly after opening the capture.
 
 ```sh
 "$scene/renderdoc-replay" "$scene/wine_frame193.rdc" --inventory

@@ -1,6 +1,6 @@
 --- a/renderdoc/driver/vulkan/wrappers/vk_shader_funcs.cpp
 +++ b/renderdoc/driver/vulkan/wrappers/vk_shader_funcs.cpp
-@@ -373,6 +373,26 @@
+@@ -373,6 +373,104 @@
    return ret;
  }
 
@@ -24,10 +24,88 @@
 +  return matches;
 +}
 +
++struct VulkanReplayShaderModulePair
++{
++  rdcarray<uint32_t> original;
++  rdcarray<uint32_t> replacement;
++};
++
++static rdcarray<VulkanReplayShaderModulePair> replayShaderModulePairs;
++static uint32_t replayShaderModuleMatches = 0;
++
++static bool ReadReplayShaderModule(const char *path, rdcarray<uint32_t> &module)
++{
++  FILE *file = FileIO::fopen(path, FileIO::ReadBinary);
++  if(file == NULL)
++    return false;
++
++  FileIO::fseek64(file, 0, SEEK_END);
++  const uint64_t size = FileIO::ftell64(file);
++  FileIO::fseek64(file, 0, SEEK_SET);
++  if(size < 20 || size > 128 * 1024 * 1024 || size % sizeof(uint32_t))
++  {
++    FileIO::fclose(file);
++    return false;
++  }
++  module.resize(size / sizeof(uint32_t));
++  const bool read = FileIO::fread(module.data(), 1, size, file) == size && module[0] == 0x07230203;
++  FileIO::fclose(file);
++  return read;
++}
++
++extern "C" RENDERDOC_API uint32_t RENDERDOC_CC RENDERDOC_SetVulkanReplayShaderSubstitutionMap(
++    const char *mapPath)
++{
++  const uint32_t matches = replayShaderModuleMatches;
++  replayShaderModulePairs.clear();
++  replayShaderModuleMatches = 0;
++  if(mapPath == NULL)
++    return matches;
++
++  FILE *map = FileIO::fopen(mapPath, FileIO::ReadBinary);
++  if(map == NULL)
++    return 0;
++
++  rdcarray<VulkanReplayShaderModulePair> pairs;
++  bool valid = true;
++  char line[8192];
++  while(fgets(line, sizeof(line), map))
++  {
++    const size_t length = strlen(line);
++    if(length == sizeof(line) - 1 && line[length - 1] != '\n')
++    {
++      valid = false;
++      break;
++    }
++    if(char *end = strpbrk(line, "\r\n"))
++      *end = 0;
++    char *replacement = strchr(line, '\t');
++    if(replacement == NULL || replacement == line || !replacement[1] || strchr(replacement + 1, '\t'))
++    {
++      valid = false;
++      break;
++    }
++    *replacement++ = 0;
++    VulkanReplayShaderModulePair pair;
++    if(!ReadReplayShaderModule(line, pair.original) || !ReadReplayShaderModule(replacement, pair.replacement))
++    {
++      valid = false;
++      break;
++    }
++    pairs.push_back(std::move(pair));
++  }
++  valid = valid && !ferror(map) && !pairs.empty();
++  FileIO::fclose(map);
++  if(!valid)
++    return 0;
++  replayShaderModulePairs.swap(pairs);
++  return (uint32_t)replayShaderModulePairs.size();
++}
++
  template <typename SerialiserType>
  bool WrappedVulkan::Serialise_vkCreateShaderModule(SerialiserType &ser, VkDevice device,
                                                     const VkShaderModuleCreateInfo *pCreateInfo,
-@@ -390,10 +410,20 @@
+@@ -390,10 +488,30 @@
    {
      VkShaderModule sh = VK_NULL_HANDLE;
 
@@ -42,6 +120,16 @@
 +      replayInfo.codeSize = substitution.replacementSize;
 +      substitution.matches++;
 +    }
++    else
++      for(const VulkanReplayShaderModulePair &pair : replayShaderModulePairs)
++        if(CreateInfo.codeSize == pair.original.byteSize() &&
++           memcmp(CreateInfo.pCode, pair.original.data(), CreateInfo.codeSize) == 0)
++        {
++          replayInfo.pCode = pair.replacement.data();
++          replayInfo.codeSize = pair.replacement.byteSize();
++          replayShaderModuleMatches++;
++          break;
++        }
 
 -    NVAftermath_Shader(ShaderEncoding::SPIRV, CreateInfo.pCode, CreateInfo.codeSize);
 +    NVAftermath_Shader(ShaderEncoding::SPIRV, replayInfo.pCode, replayInfo.codeSize);
@@ -50,7 +138,7 @@
      byte *tempMem = GetTempMemory(GetNextPatchSize(patched.pNext));
 
      UnwrapNextChain(m_State, "VkShaderModuleCreateInfo", tempMem, (VkBaseInStructure *)&patched);
-@@ -415,6 +445,6 @@
+@@ -415,6 +533,6 @@
        {
          live = GetResourceManager()->WrapResource(ShaderModule, Unwrap(device), sh);
 

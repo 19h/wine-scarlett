@@ -188,6 +188,18 @@ Apply `renderdoc-replay-shader.diff` before building to substitute Vulkan shader
 modules as RenderDoc opens the capture. The baseline and replacement then both
 use the full capture replay with its original command buffers and temporal state.
 
+Use `--spirv-replacement-map shader-map.tsv` with `xs-replay.py` to test multiple
+shader replacements in both Wine captures. Each line contains the absolute path
+to the captured module, a tab, and the absolute path to the replacement. The
+runner validates the modules and their interfaces, saves both presentations, and
+records how many shader resources matched in each frame.
+
+For a single capture, the headless helper accepts the same map.
+
+```sh
+"$scene/renderdoc-replay" "$capture" --compare-map baseline.png shader-map.tsv edited.png
+```
+
 For repeated runs, apply `renderdoc-replay-pipeline-cache.diff` and set
 `RDOC_XS_REPLAY_PIPELINE_CACHE` to a writable file in the scene directory. The
 replay can reuse driver-compiled graphics and compute pipelines from that file.

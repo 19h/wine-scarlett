@@ -1,0 +1,120 @@
+--- a/renderdoc/driver/vulkan/vk_shader_cache.cpp
++++ b/renderdoc/driver/vulkan/vk_shader_cache.cpp
+@@ -253,6 +253,8 @@
+   byte uuid[VK_UUID_SIZE];
+ };
+
++static constexpr size_t ReplayPipelineCacheLimit = 512 * 1024 * 1024;
++
+ VulkanShaderCache::VulkanShaderCache(WrappedVulkan *driver)
+ {
+   // Load shader cache, if present
+@@ -401,7 +403,18 @@
+   {
+     VkPipelineCacheCreateInfo createInfo = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+
+-    GetPipeCacheBlob();
++    const rdcstr replayCache = IsReplayMode(m_pDriver->GetState())
++                                  ? Process::GetEnvVariable("RDOC_XS_REPLAY_PIPELINE_CACHE")
++                                  : rdcstr();
++    if(replayCache.empty())
++      GetPipeCacheBlob();
++    else
++    {
++      const uint64_t size = FileIO::GetFileSize(replayCache);
++      if(size >= sizeof(VkPipeCacheHeader) && size <= ReplayPipelineCacheLimit &&
++         !FileIO::ReadAll(replayCache, m_PipeCacheBlob))
++        m_PipeCacheBlob.clear();
++    }
+
+     if(!m_PipeCacheBlob.empty())
+     {
+@@ -475,12 +488,37 @@
+ {
+   if(m_PipelineCache != VK_NULL_HANDLE)
+   {
+-    bytebuf blob;
++    const rdcstr replayCache = IsReplayMode(m_pDriver->GetState())
++                                  ? Process::GetEnvVariable("RDOC_XS_REPLAY_PIPELINE_CACHE")
++                                  : rdcstr();
+     size_t size = 0;
+-    ObjDisp(m_Device)->GetPipelineCacheData(Unwrap(m_Device), Unwrap(m_PipelineCache), &size, NULL);
+-    blob.resize(size);
+-    ObjDisp(m_Device)->GetPipelineCacheData(Unwrap(m_Device), Unwrap(m_PipelineCache), &size,
+-                                            blob.data());
+-    SetPipeCacheBlob(blob);
++    const VkResult sizeResult =
++        ObjDisp(m_Device)->GetPipelineCacheData(Unwrap(m_Device), Unwrap(m_PipelineCache), &size, NULL);
++    if(replayCache.empty() || (sizeResult == VK_SUCCESS && size >= sizeof(VkPipeCacheHeader) &&
++                               size <= ReplayPipelineCacheLimit))
++    {
++      bytebuf blob;
++      blob.resize(size);
++      const VkResult dataResult = ObjDisp(m_Device)->GetPipelineCacheData(
++          Unwrap(m_Device), Unwrap(m_PipelineCache), &size, blob.data());
++      if(replayCache.empty())
++        SetPipeCacheBlob(blob);
++      else if(dataResult == VK_SUCCESS)
++      {
++        blob.resize(size);
++        if(blob != m_PipeCacheBlob)
++        {
++          const rdcstr temporary = StringFormat::Fmt("%s.%u.tmp", replayCache.c_str(),
++                                                      Process::GetCurrentPID());
++          if(!FileIO::WriteAll(temporary, blob) || !FileIO::Move(temporary, replayCache, true))
++          {
++            FileIO::Delete(temporary);
++            RDCWARN("Could not save Vulkan replay pipeline cache to %s", replayCache.c_str());
++          }
++          else
++            RDCLOG("Saved %zu bytes of Vulkan replay pipeline cache", size);
++        }
++      }
++    }
+     m_pDriver->vkDestroyPipelineCache(m_Device, m_PipelineCache, NULL);
+   }
+--- a/renderdoc/driver/vulkan/wrappers/vk_shader_funcs.cpp
++++ b/renderdoc/driver/vulkan/wrappers/vk_shader_funcs.cpp
+@@ -24,9 +24,11 @@
+
+ #include "../vk_core.h"
+ #include "../vk_replay.h"
++#include "../vk_shader_cache.h"
+ #include "core/settings.h"
+ #include "driver/ihv/nv/nv_aftermath.h"
+ #include "driver/shaders/spirv/spirv_reflect.h"
++#include "os/os_specific.h"
+
+ RDOC_EXTERN_CONFIG(bool, Replay_Debug_SingleThreadedCompilation);
+
+@@ -741,10 +743,14 @@
+   {
+     VkPipeline pipe = VK_NULL_HANDLE;
+
++    const bool useReplayCache = !Process::GetEnvVariable("RDOC_XS_REPLAY_PIPELINE_CACHE").empty();
++    if(useReplayCache)
++      pipelineCache = GetShaderCache()->GetPipeCache();
++
+     VkRenderPass origRP = CreateInfo.renderPass;
+     uint64_t createFlags = GetPipelineCreateFlags(&CreateInfo);
+     // if we have pipeline executable properties, capture the data
+-    if(GetExtensions(NULL).ext_KHR_pipeline_executable_properties)
++    if(!useReplayCache && GetExtensions(NULL).ext_KHR_pipeline_executable_properties)
+     {
+       createFlags |= (VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR |
+                       VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR);
+@@ -1111,9 +1117,13 @@
+   if(IsReplayingAndReading())
+   {
+     VkPipeline pipe = VK_NULL_HANDLE;
++    const bool useReplayCache = !Process::GetEnvVariable("RDOC_XS_REPLAY_PIPELINE_CACHE").empty();
++    if(useReplayCache)
++      pipelineCache = GetShaderCache()->GetPipeCache();
++
+     uint64_t createFlags = GetPipelineCreateFlags(&CreateInfo);
+     // if we have pipeline executable properties, capture the data
+-    if(GetExtensions(NULL).ext_KHR_pipeline_executable_properties)
++    if(!useReplayCache && GetExtensions(NULL).ext_KHR_pipeline_executable_properties)
+     {
+       createFlags |= (VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR |
+                       VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR);

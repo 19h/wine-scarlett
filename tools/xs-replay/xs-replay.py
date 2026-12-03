@@ -165,6 +165,15 @@ def replay_renderdoc(scene, config, args):
     thumbnail_limit = config.get("thumbnail_mean_rgb_limit", 5)
     if thumbnails and (type(thumbnail_limit) not in (int, float) or not 0 <= thumbnail_limit <= 255):
         raise ValueError("The thumbnail mean RGB limit must be between 0 and 255")
+    sampler_repairs = config.get("legacy_inline_sampler_sets", [None] * len(captures))
+    if not isinstance(sampler_repairs, list) or len(sampler_repairs) != len(captures):
+        raise ValueError("The inline sampler repair list must have one entry per capture")
+    for repair in sampler_repairs:
+        if repair is None:
+            continue
+        if (not isinstance(repair, dict) or set(repair) != {"layout", "set"}
+                or any(type(value) is not int or not 0 < value < 2**64 for value in repair.values())):
+            raise ValueError("An inline sampler repair needs positive Vulkan layout and set resource IDs")
     output = args.output.resolve()
     output.mkdir(parents=True)
     env = offline_environment()
@@ -176,7 +185,7 @@ def replay_renderdoc(scene, config, args):
         run([sys.executable, Path(__file__).with_name("spirv_interface.py"), *replacements],
             output / "replacement.abi.log", args.timeout)
 
-    def present(capture, stem, modules=()):
+    def present(capture, stem, repair, modules=()):
         image = output / (stem + ".png")
         log = output / (stem + ".log")
         changed = None
@@ -184,7 +193,10 @@ def replay_renderdoc(scene, config, args):
         if modules:
             changed = output / (stem + "-replacement.png")
             command = [args.replayer, capture, "--compare", image, *modules, changed]
-        run(command, log, args.timeout, env)
+        capture_env = env.copy()
+        if repair:
+            capture_env["RDOC_XS_REPLAY_INLINE_SAMPLERS"] = f"{repair['layout']}:{repair['set']}"
+        run(command, log, args.timeout, capture_env)
         frames = re.findall(r"^Saved frame (\d+) presentation at event \d+$",
                             log.read_text(errors="replace"), re.MULTILINE)
         expected = 2 if changed else 1
@@ -198,10 +210,13 @@ def replay_renderdoc(scene, config, args):
     results = []
     for index, capture in enumerate(captures):
         stem = f"present-{index + 1}"
-        frame, image, changed = present(capture, stem, replacements)
+        repair = sampler_repairs[index]
+        frame, image, changed = present(capture, stem, repair, replacements)
         if results and frame != results[-1]["frame"] + 1:
             raise ValueError(f"The captures have original frame numbers {results[-1]['frame']} and {frame}")
         row = {"frame": frame, "file": image.name, "sha256": sha256(image), "repeats": []}
+        if repair:
+            row["legacy_inline_sampler_set"] = repair
         if live:
             row["matches_live"] = image_pixels(image, args.timeout) == image_pixels(live[index], args.timeout)
         if thumbnails:
@@ -209,7 +224,7 @@ def replay_renderdoc(scene, config, args):
             row["live_thumbnail"] = {"mean_rgb_difference": difference, "limit": thumbnail_limit,
                                      "matches": difference <= thumbnail_limit}
         for repeat in range(2, args.repeat + 1):
-            repeated_frame, repeated, _ = present(capture, f"{stem}-run-{repeat}")
+            repeated_frame, repeated, _ = present(capture, f"{stem}-run-{repeat}", repair)
             digest = sha256(repeated)
             difference = ({"mean_rgb_difference": 0.0, "max_rgb_difference": 0, "changed_pixels": 0}
                           if digest == row["sha256"] else compare_presentations(image, repeated, args.timeout))

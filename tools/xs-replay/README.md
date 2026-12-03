@@ -192,6 +192,15 @@ For repeated runs, apply `renderdoc-replay-pipeline-cache.diff` and set
 `RDOC_XS_REPLAY_PIPELINE_CACHE` to a writable file in the scene directory. The
 replay can reuse driver-compiled graphics and compute pipelines from that file.
 
+For captures made with the legacy 2,053-entry host sampler layout and the
+19-state XS shader compiler, apply `renderdoc-replay-inline-samplers.diff`.
+It expands the selected layout and set to 2,067 entries and restores slots
+2048 through 2066 during replay. Add `legacy_inline_sampler_sets` to the capture
+entry in `scene.json`, with one object per RDC in frame order. Each object has
+the numeric Vulkan resource IDs `layout` and `set`. Use `null` for a frame
+without this repair. A direct replay can set
+`RDOC_XS_REPLAY_INLINE_SAMPLERS=<layout-id>:<set-id>`.
+
 Build the headless replay helper against the same RenderDoc build. The RenderDoc
 source tree provides the replay headers.
 

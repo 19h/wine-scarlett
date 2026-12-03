@@ -1,0 +1,234 @@
+--- a/renderdoc/driver/vulkan/wrappers/vk_descriptor_funcs.cpp
++++ b/renderdoc/driver/vulkan/wrappers/vk_descriptor_funcs.cpp
+@@ -25,6 +25,7 @@
+ #include "../vk_core.h"
+ #include "../vk_replay.h"
+ #include "core/settings.h"
++#include <cstdlib>
+
+ RDOC_DEBUG_CONFIG(bool, Vulkan_Debug_AllowDescriptorSetReuse, true,
+                   "Allow the re-use of descriptor sets via vkResetDescriptorPool.");
+@@ -1728,6 +1729,78 @@
+   return ret;
+ }
+
++// These XS captures paired a 19-state shader compiler with a five-state host layout.
++// Recreate the reserved samplers for one explicitly identified layout and set.
++static constexpr uint32_t XSInlineSamplerBase = 2048;
++static constexpr uint32_t XSLegacySamplerCount = XSInlineSamplerBase + 5;
++static constexpr uint32_t XSInlineSamplerWords[][3] = {
++    {0x0000, 0x18500000, 0},          {0x0092, 0x14500000, 0},
++    {0x0092, 0x14000000, 0},          {0x01b6, 0x14000000, 0},
++    {0x3092, 0x18500000, 0},          {0x0092, 0x18500000, 0},
++    {0x0000, 0x14000000, 0},          {0x01b6, 0x18500000, 0},
++    {0x0000, 0x14500000, 0},          {0x30b6, 0x18500000, 0x80000000},
++    {0x00b6, 0x18500000, 0x80000000}, {0x0180, 0x14500000, 0},
++    {0x0400, 0x18f00000, 0},          {0x01b6, 0x14500000, 0},
++    {0x0000, 0x18503f80, 0},          {0x0692, 0x18f00000, 0},
++    {0x0492, 0x18f00000, 0},          {0x0032, 0x18500000, 0},
++    {0x0036, 0x14000000, 0},
++};
++static constexpr uint32_t XSInlineSamplerCount = ARRAY_COUNT(XSInlineSamplerWords);
++static constexpr uint32_t XSSamplerCount = XSInlineSamplerBase + XSInlineSamplerCount;
++
++static void XSReplaySamplerResources(unsigned long long &layout, unsigned long long &set)
++{
++  const char *option = std::getenv("RDOC_XS_REPLAY_INLINE_SAMPLERS");
++  char trailing;
++  if(!option || sscanf(option, "%llu:%llu%c", &layout, &set, &trailing) != 2 || !layout || !set)
++    layout = set = 0;
++}
++
++static unsigned long long XSResourceNumber(ResourceId id)
++{
++  unsigned long long number;
++  static_assert(sizeof(number) == sizeof(id), "Resource ID size");
++  memcpy(&number, &id, sizeof(number));
++  return number;
++}
++
++static VkSamplerAddressMode XSInlineAddressMode(uint32_t bits)
++{
++  switch(bits & 7u)
++  {
++    case 2: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
++    case 6: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
++    default: return VK_SAMPLER_ADDRESS_MODE_REPEAT;
++  }
++}
++
++static VkSamplerCreateInfo XSInlineSamplerInfo(const uint32_t (&words)[3])
++{
++  const uint32_t word0 = words[0], word2 = words[1];
++  const uint32_t minFilter = (word2 >> 22) & 3u, magFilter = (word2 >> 20) & 3u;
++  int32_t bias = word2 & 0x3fffu;
++  if(bias & 0x2000)
++    bias -= 0x4000;
++
++  VkSamplerCreateInfo info = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
++  info.minFilter = minFilter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
++  info.magFilter = magFilter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
++  info.mipmapMode = ((word2 >> 26) & 3u) == 2 ? VK_SAMPLER_MIPMAP_MODE_LINEAR
++                                              : VK_SAMPLER_MIPMAP_MODE_NEAREST;
++  info.addressModeU = XSInlineAddressMode(word0);
++  info.addressModeV = XSInlineAddressMode(word0 >> 3);
++  info.addressModeW = XSInlineAddressMode(word0 >> 6);
++  info.mipLodBias = bias / 256.0f;
++  info.anisotropyEnable = minFilter == 3u && magFilter == 3u;
++  info.maxAnisotropy = float(1u << ((word0 >> 9) & 7u));
++  info.compareOp = VkCompareOp((word0 >> 12) & 7u);
++  info.compareEnable = info.compareOp != VK_COMPARE_OP_NEVER;
++  info.maxLod = 12.0f;
++  info.borderColor = words[2] ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE
++                              : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
++  return info;
++}
++
+ template <typename SerialiserType>
+ bool WrappedVulkan::Serialise_vkCreateDescriptorSetLayout(
+     SerialiserType &ser, VkDevice device, const VkDescriptorSetLayoutCreateInfo *pCreateInfo,
+@@ -1746,6 +1819,30 @@
+
+     VkDescriptorSetLayoutCreateInfo unwrapped = UnwrapInfo(&CreateInfo);
+
++    unsigned long long samplerLayout, samplerSet;
++    XSReplaySamplerResources(samplerLayout, samplerSet);
++    VkDescriptorSetLayoutBinding expandedSamplerBinding;
++    const bool expandSamplers = samplerLayout && XSResourceNumber(SetLayout) == samplerLayout;
++    if(expandSamplers)
++    {
++      const auto *flags = reinterpret_cast<const VkDescriptorSetLayoutBindingFlagsCreateInfo *>(
++          FindNextStruct(&CreateInfo, VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO));
++      if(CreateInfo.bindingCount != 1 || CreateInfo.pBindings[0].binding != 0 ||
++         CreateInfo.pBindings[0].descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER ||
++         CreateInfo.pBindings[0].descriptorCount != XSLegacySamplerCount ||
++         CreateInfo.pBindings[0].pImmutableSamplers || !flags || flags->bindingCount != 1 ||
++         !(flags->pBindingFlags[0] & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT))
++      {
++        SET_ERROR_RESULT(m_FailedReplayResult, ResultCode::APIReplayFailed,
++                         "The requested XS sampler layout has an unexpected declaration");
++        return false;
++      }
++
++      expandedSamplerBinding = unwrapped.pBindings[0];
++      expandedSamplerBinding.descriptorCount = XSSamplerCount;
++      unwrapped.pBindings = &expandedSamplerBinding;
++    }
++
+     // on replay we add compute access to any vertex descriptors, so that we can access them for
+     // mesh output. This is only needed if we are using buffer device address and update-after-bind
+     // descriptors, because non update-after-bind descriptors we can duplicate and patch. However to
+@@ -1789,8 +1886,10 @@
+       {
+         live = GetResourceManager()->WrapResource(SetLayout, Unwrap(device), layout);
+
+-        m_CreationInfo.m_DescSetLayout[live].Init(GetResourceManager(), m_CreationInfo, live,
+-                                                  &CreateInfo);
++        VkDescriptorSetLayoutCreateInfo tracked = CreateInfo;
++        if(expandSamplers)
++          tracked.pBindings = &expandedSamplerBinding;
++        m_CreationInfo.m_DescSetLayout[live].Init(GetResourceManager(), m_CreationInfo, live, &tracked);
+
+         if((CreateInfo.flags & (VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT |
+                                 VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT)) ==
+@@ -1919,10 +2018,58 @@
+     VkDescriptorSet descset = VK_NULL_HANDLE;
+
+     VkDescriptorSetAllocateInfo unwrapped = UnwrapInfo(&AllocateInfo);
++    ResourceId layoutId = GetResID(AllocateInfo.pSetLayouts[0]);
++    unsigned long long samplerLayout, samplerSet;
++    XSReplaySamplerResources(samplerLayout, samplerSet);
++    const bool repairSamplers = samplerSet && XSResourceNumber(DescriptorSet) == samplerSet;
++    VkDescriptorSetVariableDescriptorCountAllocateInfo expanded;
++    const uint32_t expandedCount = XSSamplerCount;
++    VkDescriptorPool samplerPool = VK_NULL_HANDLE;
++    if(repairSamplers)
++    {
++      const auto &layout = m_CreationInfo.m_DescSetLayout[layoutId];
++      const auto *variable = static_cast<const VkDescriptorSetVariableDescriptorCountAllocateInfo *>(
++          unwrapped.pNext);
++      if(XSResourceNumber(layoutId) != samplerLayout || layout.bindings.size() != 1 ||
++         layout.bindings[0].descriptorCount != XSSamplerCount || !variable ||
++         variable->sType != VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO ||
++         variable->descriptorSetCount != 1 || variable->pDescriptorCounts[0] != XSLegacySamplerCount)
++      {
++        SET_ERROR_RESULT(m_FailedReplayResult, ResultCode::APIReplayFailed,
++                         "The requested XS sampler set does not match the legacy layout");
++        return false;
++      }
++
++      const VkDescriptorPoolSize size = {VK_DESCRIPTOR_TYPE_SAMPLER, expandedCount};
++      VkDescriptorPoolCreateInfo pool = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
++      if(layout.flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT)
++        pool.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
++      pool.maxSets = 1;
++      pool.poolSizeCount = 1;
++      pool.pPoolSizes = &size;
++      if(vkCreateDescriptorPool(device, &pool, NULL, &samplerPool) != VK_SUCCESS)
++      {
++        SET_ERROR_RESULT(m_FailedReplayResult, ResultCode::APIReplayFailed,
++                         "Failed to create a pool for extra XS replay samplers");
++        return false;
++      }
++      expanded = *variable;
++      expanded.pDescriptorCounts = &expandedCount;
++      unwrapped.pNext = &expanded;
++      unwrapped.descriptorPool = Unwrap(samplerPool);
++    }
++
+     VkResult ret = ObjDisp(device)->AllocateDescriptorSets(Unwrap(device), &unwrapped, &descset);
+
+     if(ret != VK_SUCCESS)
+     {
++      if(repairSamplers)
++      {
++        SET_ERROR_RESULT(m_FailedReplayResult, ResultCode::APIReplayFailed,
++                         "Failed to allocate the expanded XS replay sampler set: %s", ToStr(ret).c_str());
++        return false;
++      }
++
+       RDCWARN(
+           "Failed to allocate descriptor set %s from pool %s on replay. Assuming pool was "
+           "reset and re-used mid-capture, so overflowing.",
+@@ -1967,8 +2114,6 @@
+     // if we got here we must have succeeded
+     RDCASSERTEQUAL(ret, VK_SUCCESS);
+
+-    ResourceId layoutId = GetResID(AllocateInfo.pSetLayouts[0]);
+-
+     {
+       ResourceId live = GetResourceManager()->WrapResource(DescriptorSet, Unwrap(device), descset);
+
+@@ -1999,6 +2144,32 @@
+                                                                    variableDescriptorAlloc);
+     }
+
++    if(repairSamplers)
++    {
++      // Initial-state deserialisation still uses the recorded descriptor count.
++      // The captured reserved elements are unwritten and the synthetic entries
++      // in the actual set remain in place when that state is applied.
++      VkDescriptorImageInfo images[XSInlineSamplerCount] = {};
++      for(uint32_t index = 0; index < XSInlineSamplerCount; ++index)
++      {
++        VkSamplerCreateInfo info = XSInlineSamplerInfo(XSInlineSamplerWords[index]);
++        if(vkCreateSampler(device, &info, NULL, &images[index].sampler) != VK_SUCCESS)
++        {
++          SET_ERROR_RESULT(m_FailedReplayResult, ResultCode::APIReplayFailed,
++                           "Failed to recreate XS replay inline sampler %u", index);
++          return false;
++        }
++      }
++      VkWriteDescriptorSet write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
++      write.dstSet = descset;
++      write.dstArrayElement = XSInlineSamplerBase;
++      write.descriptorCount = XSInlineSamplerCount;
++      write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
++      write.pImageInfo = images;
++      vkUpdateDescriptorSets(device, 1, &write, 0, NULL);
++      RDCLOG("Restored %u XS inline samplers in descriptor set %llu", XSInlineSamplerCount, samplerSet);
++    }
++
+     AddResource(DescriptorSet, ResourceType::DescriptorStore, "Descriptor Set");
+     DerivedResource(device, DescriptorSet);
+     DerivedResource(AllocateInfo.pSetLayouts[0], DescriptorSet);

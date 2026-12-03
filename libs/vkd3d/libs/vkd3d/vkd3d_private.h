@@ -141,6 +141,7 @@ struct vkd3d_vulkan_info
     bool EXT_4444_formats;
     bool EXT_calibrated_timestamps;
     bool EXT_conditional_rendering;
+    bool EXT_conservative_rasterization;
     bool EXT_external_memory_host;
     bool EXT_debug_marker;
     bool EXT_depth_clip_enable;
@@ -1075,6 +1076,7 @@ struct d3d12_graphics_pipeline_state
     VkPipelineDepthStencilStateCreateInfo ds_desc;
 
     VkSampleMask sample_mask[2];
+    VkPipelineRasterizationConservativeStateCreateInfoEXT rs_conservative_info;
     VkPipelineRasterizationDepthClipStateCreateInfoEXT rs_depth_clip_info;
     VkPipelineRasterizationStateStreamCreateInfoEXT rs_stream_info;
 

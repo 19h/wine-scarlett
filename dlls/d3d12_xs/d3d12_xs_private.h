@@ -764,6 +764,7 @@ struct xs_device
     struct xs_resource       **raw_va_buckets; /* XS_RAW_HASH_BUCKETS (65536) exact-VA hash table */
     struct xs_resource       **raw_dirty_list;
     struct xs_resource        *static_upload_views;
+    UINT64                     static_upload_bytes;
     UINT32                     raw_dirty_count;
     UINT32                     raw_dirty_cap;
     UINT32                     raw_cold_cursor;

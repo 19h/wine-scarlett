@@ -750,8 +750,7 @@ static const BYTE *xs_blob_find(const struct xs_shader_blob *b, const char *need
  *   paint sky light on every unresolved ray: dropped at dispatch; the water's layer is kept;
  * - CS_DefragHeap_ComputeRelocations costs GPU time for nothing here, and the water's tiled light
  *   (CS_TransmissionVolumetrics_Tiled) is written for 64-lane waves;
- * - everything else of the family runs with its rays missing (leaving out e.g. CS_ScreenProbes_ActivateRays
- *   makes the probes keep stale values);
+ * - the probe passes still run with their rays missing, so they can build and update their lighting history;
  * - CS_ScreenProbes_TemporalResolve writes the per-pixel indirect light: the stand-in follows it. */
 static void xs_pso_classify(struct xs_pso *p)
 {
@@ -762,14 +761,15 @@ static void xs_pso_classify(struct xs_pso *p)
     if (xs_blob_find(&p->cs, "CS_RaytracingResolve") || xs_blob_find(&p->cs, "CS_DefragHeap_ComputeRelocations")
             || xs_blob_find(&p->cs, "CS_TransmissionVolumetrics_Tiled"))
         p->pass_class |= XS_PASS_LEFT_OUT;
-    /* CS_ScreenProbes_Inject does not come back here (GPU context-switch timeouts in scen389, scen395 and
-     * scen397; the checkpoints of scen397 name its dispatch of 14,400 groups): it walks lists other programs of
-     * the family build through by-address memory, which reads zero for now. Its output feeds the probe filters,
-     * whose result the stand-in replaces anyway. XS_PROBE_INJECT=1 runs it. To go once by-address loads work. */
+    /* XS_PROBE_INJECT=0 disables probe injection for diagnostics. */
     if (xs_blob_find(&p->cs, "CS_ScreenProbes_Inject"))
     {
         static int s_run = -1;
-        if (s_run < 0) s_run = getenv("XS_PROBE_INJECT") ? 1 : 0;
+        if (s_run < 0)
+        {
+            const char *value = getenv("XS_PROBE_INJECT");
+            s_run = !value || strcmp(value, "0");
+        }
         if (!s_run) p->pass_class |= XS_PASS_LEFT_OUT;
     }
     if ((m = xs_blob_find(&p->cs, "CS_RayMiss_")) && m + 11 + 9 <= (const BYTE *)p->cs.data + p->cs.size)

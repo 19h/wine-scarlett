@@ -1582,7 +1582,8 @@ static void vkd3d_device_vk_heaps_descriptor_limits_init(struct vkd3d_device_des
     limits->max_sampler_descriptor_count = min(min(properties->maxDescriptorSetUpdateAfterBindSamplers,
             properties->maxPerStageDescriptorUpdateAfterBindSamplers - root_provision),
             VKD3D_MAX_DESCRIPTOR_SET_CBVS_SRVS_UAVS);
-    limits->max_sampler_descriptor_count = min(limits->max_sampler_descriptor_count, VKD3D_MAX_DESCRIPTOR_SET_SAMPLERS);
+    limits->max_sampler_descriptor_count = min(limits->max_sampler_descriptor_count,
+            WINE_D3D12_SCARLETT_SAMPLER_HEAP_SIZE);
 }
 
 static bool d3d12_device_supports_typed_uav_load_additional_formats(const struct d3d12_device *device)
@@ -3711,6 +3712,14 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CheckFeatureSupport(ID3D12Device9 
         if (!feature_data || feature_data_size != sizeof(BOOL))
             return E_INVALIDARG;
         *(BOOL *)feature_data = device->vk_info.packed_b5_uav;
+        return S_OK;
+    }
+    if (feature == WINE_D3D12_FEATURE_SCARLETT_INLINE_SAMPLERS)
+    {
+        if (!feature_data || feature_data_size != sizeof(BOOL))
+            return E_INVALIDARG;
+        *(BOOL *)feature_data = device->use_vk_heaps && device->vk_info.descriptor_limits.max_sampler_descriptor_count
+                >= WINE_D3D12_SCARLETT_SAMPLER_HEAP_SIZE;
         return S_OK;
     }
 

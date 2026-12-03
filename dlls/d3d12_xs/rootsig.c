@@ -49,7 +49,7 @@ void xs_root_sig_sanitize(BYTE *buf, SIZE_T size, D3D12_ROOT_SIGNATURE_FLAGS *or
 
 
 /* Record the Scarlett root parameter layout (user-data packing, push-constant and descriptor-set
- * assignment) from a sanitized serialized root signature. Does not touch the device. */
+ * assignment) from a sanitized serialized root signature. */
 void xs_root_sig_parse(struct xs_root_sig *rs, const BYTE *sanitized, SIZE_T size)
 {
     ID3D12VersionedRootSignatureDeserializer *deser = NULL;
@@ -77,6 +77,9 @@ void xs_root_sig_parse(struct xs_root_sig *rs, const BYTE *sanitized, SIZE_T siz
             }
             rs->is_direct_indexed = !!(d10->Flags & (D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
                     | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED));
+            /* Root signatures with static samplers can be used without a bound sampler heap. */
+            rs->has_inline_sampler_slots = !d10->NumStaticSamplers
+                    && (!rs->dev || xs_host_has_inline_sampler_slots(rs->dev->host_dev));
             if (rs->num_params)
             {
                 rs->params = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, rs->num_params * sizeof(*rs->params));

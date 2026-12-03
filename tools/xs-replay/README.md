@@ -259,8 +259,10 @@ XS_PRECOMPILE=1 XS_VK_PIPELINE_CACHE=1 XS_VK_PIPELINE_CACHE_PATH="$cache_path" \
 ```
 
 Use absolute paths and select the root signature and shader blobs from the
-same capture. Use the same Wine build, GPU and driver as the application. In
-the application launch environment set `XS_VK_PIPELINE_CACHE=1` and
+same capture. Build the helper against the source for the `d3d12_xs.dll` it
+will load, because it reads the DLL's internal pipeline state. Rebuild the
+helper when updating Wine. Use the same GPU and driver as the application.
+In the application launch environment set `XS_VK_PIPELINE_CACHE=1` and
 `XS_VK_PIPELINE_CACHE_PATH` to the same Windows path. Set
 `XS_VK_PIPELINE_CACHE_READ_ONLY=1` there to load the prepared file without
 writing back pipelines compiled during the application run.

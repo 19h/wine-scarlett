@@ -1,0 +1,92 @@
+--- a/renderdoc/driver/vulkan/wrappers/vk_queue_funcs.cpp
++++ b/renderdoc/driver/vulkan/wrappers/vk_queue_funcs.cpp
+@@ -1347,9 +1347,6 @@
+           continue;
+         }
+
+-        size_t diffStart = 0, diffEnd = 0;
+-        bool found = true;
+-
+         // this causes vkFlushMappedMemoryRanges call to allocate and copy to refData
+         // from serialised buffer. We want to copy *precisely* the serialised data,
+         // otherwise there is a gap in time between serialising out a snapshot of
+@@ -1452,44 +1449,47 @@
+           state.cpuReadPtr = state.mappedPtr;
+         }
+
+-        // if we have a previous set of data, compare.
+-        // otherwise just serialise it all
+-        if(state.refData)
+-          found = FindDiffRange(((byte *)state.cpuReadPtr) + state.mapOffset, state.refData,
+-                                (size_t)state.mapSize, diffStart, diffEnd);
+-        else
+-          diffEnd = (size_t)state.mapSize;
++        // Establish the initial reference in one write. Later, compare large mappings in windows
++        // so sparse changes don't keep hundreds of megabytes of unchanged bytes in capture chunks.
++        const size_t mapSize = (size_t)state.mapSize;
++        const size_t compareWindow = state.refData ? 1024 * 1024 : mapSize;
++        byte *readPtr = (byte *)state.cpuReadPtr + state.mapOffset;
++        for(size_t window = 0; window < mapSize;)
++        {
++          const size_t windowSize = RDCMIN(compareWindow, mapSize - window);
++          size_t diffStart = 0, diffEnd = windowSize;
++          bool found = true;
+
+-        // sanitise diff start/end. Since the mapped pointer might be written on another thread
+-        // (or even the GPU) this could cause a difference to appear and disappear transiently. In
+-        // this case FindDiffRange could find the difference when locating the start but not find
+-        // it when locating the end. In this case we don't need to write the difference (the
+-        // application is responsible for ensuring it's not writing to memory the GPU might need)
+-        if(diffEnd <= diffStart)
+-          found = false;
++          if(state.refData)
++          {
++            byte *current = readPtr + window;
++            byte *previous = state.refData + window;
++            found = memcmp(current, previous, windowSize) != 0 &&
++                    FindDiffRange(current, previous, windowSize, diffStart, diffEnd);
++          }
++
++          const size_t mapStart = window + diffStart;
++          const size_t mapEnd = window + diffEnd;
++          window += windowSize;
++
++          // A concurrent write can disappear between the two diff scans.
++          if(!found || mapEnd <= mapStart)
++            continue;
+
+-        if(found)
+-        {
+           // MULTIDEVICE should find the device for this queue.
+           // MULTIDEVICE only want to flush maps associated with this queue
+           VkDevice dev = GetDev();
+
+-          {
+-            RDCLOG("Persistent map flush forced for %s (%llu -> %llu)",
+-                   ToStr(record->GetResourceID()).c_str(), (uint64_t)diffStart, (uint64_t)diffEnd);
+-            VkMappedMemoryRange range = {
+-                VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+-                NULL,
+-                (VkDeviceMemory)(uint64_t)record->Resource,
+-                state.mapOffset + diffStart,
+-                diffEnd - diffStart,
+-            };
+-            InternalFlushMemoryRange(dev, range, true, capframe);
+-          }
+-        }
+-        else
+-        {
+-          RDCDEBUG("Persistent map flush not needed for %s", ToStr(record->GetResourceID()).c_str());
++          RDCLOG("Persistent map flush forced for %s (%llu -> %llu)",
++                 ToStr(record->GetResourceID()).c_str(), (uint64_t)mapStart, (uint64_t)mapEnd);
++          VkMappedMemoryRange range = {
++              VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
++              NULL,
++              (VkDeviceMemory)(uint64_t)record->Resource,
++              state.mapOffset + mapStart,
++              mapEnd - mapStart,
++          };
++          InternalFlushMemoryRange(dev, range, true, capframe);
+         }
+
+         // restore this just in case

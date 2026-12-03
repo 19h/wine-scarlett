@@ -2493,10 +2493,16 @@ static HRESULT vkd3d_create_vk_device(struct d3d12_device *device,
 
 static bool vkd3d_pipeline_cache_path(char *buf, size_t buf_sz)
 {
-    const char *base = getenv("LOCALAPPDATA");
-    if (!base || !base[0]) return false;
-    snprintf(buf, buf_sz, "%s\\WineGameOS\\vk_pipeline.cache", base);
-    return true;
+    const char *path = getenv("XS_VK_PIPELINE_CACHE_PATH"), *base = getenv("LOCALAPPDATA");
+    int len;
+
+    if (path && *path)
+        len = snprintf(buf, buf_sz, "%s", path);
+    else if (base && *base)
+        len = snprintf(buf, buf_sz, "%s\\WineGameOS\\vk_pipeline.cache", base);
+    else
+        return false;
+    return len >= 0 && (size_t)len < buf_sz;
 }
 
 static void d3d12_device_save_pipeline_cache(struct d3d12_device *device)
@@ -2507,7 +2513,8 @@ static void d3d12_device_save_pipeline_cache(struct d3d12_device *device)
     void *data;
     FILE *f;
 
-    if (!device->vk_pipeline_cache || !vkd3d_pipeline_cache_path(path, sizeof(path)))
+    if (!device->vk_pipeline_cache || device->pipeline_cache_read_only
+            || !vkd3d_pipeline_cache_path(path, sizeof(path)))
         return;
     if (VK_CALL(vkGetPipelineCacheData(device->vk_device, device->vk_pipeline_cache, &sz, NULL)) != VK_SUCCESS
             || sz == 0 || sz > (1024u * 1024u * 1024u))
@@ -2565,7 +2572,7 @@ void d3d12_device_mark_pipeline_cache_dirty(struct d3d12_device *device)
 {
     static ULONGLONG last_save_ms = 0;
     static bool first_saved = false;
-    if (!device->vk_pipeline_cache)
+    if (!device->vk_pipeline_cache || device->pipeline_cache_read_only)
         return;
     vkd3d_mutex_lock(&device->pipeline_cache_save_mutex);
     device->pipeline_cache_dirty_count++;
@@ -2603,6 +2610,7 @@ static HRESULT d3d12_device_init_pipeline_cache(struct d3d12_device *device)
     device->pipeline_cache_save_pending = false;
     device->pipeline_cache_save_exit = false;
     device->pipeline_cache_dirty_count = 0;
+    device->pipeline_cache_read_only = false;
 
     /* The monolithic application-side pipeline cache is opt-in (XS_VK_PIPELINE_CACHE=1). Translated Scarlett
      * pipelines are large, so the blob passes 1 GiB within one session, is serialised as a whole on every
@@ -2615,6 +2623,8 @@ static HRESULT d3d12_device_init_pipeline_cache(struct d3d12_device *device)
             device->vk_pipeline_cache = VK_NULL_HANDLE;
             return S_OK;
         }
+        e = getenv("XS_VK_PIPELINE_CACHE_READ_ONLY");
+        device->pipeline_cache_read_only = e && !strcmp(e, "1");
     }
 
     if (vkd3d_pipeline_cache_path(path, sizeof(path)))
@@ -2656,7 +2666,7 @@ static HRESULT d3d12_device_init_pipeline_cache(struct d3d12_device *device)
     }
     vkd3d_free(init_data);
 
-    if (device->vk_pipeline_cache
+    if (device->vk_pipeline_cache && !device->pipeline_cache_read_only
             && SUCCEEDED(vkd3d_create_thread(device->vkd3d_instance, pipeline_cache_saver_main,
                     device, &device->pipeline_cache_save_thread)))
         device->pipeline_cache_save_thread_started = true;

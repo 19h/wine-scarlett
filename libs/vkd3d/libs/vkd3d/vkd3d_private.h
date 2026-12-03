@@ -1639,6 +1639,7 @@ struct d3d12_device
     struct vkd3d_cond pipeline_cache_save_cond;
     union vkd3d_thread_handle pipeline_cache_save_thread;
     bool pipeline_cache_save_thread_started;
+    bool pipeline_cache_read_only;
     bool pipeline_cache_save_pending;
     bool pipeline_cache_save_exit;
     unsigned int pipeline_cache_dirty_count;

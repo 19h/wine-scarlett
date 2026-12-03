@@ -929,6 +929,7 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
         if (stable)
         {
             D3D12_SHADER_RESOURCE_VIEW_DESC view = {0};
+            if (stride) xs_resource_track_static_upload(stable);
             view.Format = DXGI_FORMAT_R32_TYPELESS;
             view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
             view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
@@ -2577,18 +2578,7 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
                 stable = xs_persistent_buffer_view(dev, va, pdesc->Buffer.NumElements * elem_bytes);
                 if (stable)
                 {
-                    if (stable->is_raw_placed)
-                    {
-                        xs_dev_lock_enter(&dev->lock);
-                        if (!stable->typed_upload_prev)
-                        {
-                            stable->typed_upload_next = dev->typed_upload_views;
-                            if (stable->typed_upload_next) stable->typed_upload_next->typed_upload_prev = &stable->typed_upload_next;
-                            dev->typed_upload_views = stable;
-                            stable->typed_upload_prev = &dev->typed_upload_views;
-                        }
-                        LeaveCriticalSection(&dev->lock);
-                    }
+                    xs_resource_track_static_upload(stable);
                     res = stable;
                     placed_va = va;
                     clean.Buffer.FirstElement = 0;

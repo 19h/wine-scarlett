@@ -2114,7 +2114,7 @@ static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG 
     if (res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
     {
         UINT64 available, checksum;
-        if (!res->mapped_upload_ptr || (!is_hot && !in_cold_win)) return;
+        if (res->static_upload_prev || !res->mapped_upload_ptr || (!is_hot && !in_cold_win)) return;
         available = readable_bytes_at(res->cpu_ptr, res->desc.Width);
         if (!available) return;
         if (!res->cpu_dirty && xs_linear_checksum(NULL, res->cpu_ptr, available, &checksum)
@@ -2254,7 +2254,7 @@ void xs_diag_typed_upload(struct xs_resource *r, UINT32 index)
                 && xs_linear_checksum(NULL, r->mapped_upload_ptr, r->desc.Width, &upload);
         ERR("DIAG_BACKING f=%I64u index=%u va=%#I64x host=%#I64x tracked=%u width=%I64u"
                 " readable=%u checksum=%#I64x guest_hash=%#I64x upload_hash=%#I64x\n",
-                r->dev->dbg_present_count, index, r->xbox_va, r->host_va, !!r->typed_upload_prev,
+                r->dev->dbg_present_count, index, r->xbox_va, r->host_va, !!r->static_upload_prev,
                 r->desc.Width, readable, r->last_upload_checksum, guest, upload);
     }
     LeaveCriticalSection(&r->dev->lock);
@@ -2284,18 +2284,34 @@ static void xs_audit_typed_upload(const struct xs_resource *r, const char *point
     }
 }
 
-/* Bindless typed views can be populated after the descriptor is created, and
- * their consumer need never bind the individual slot on a command list. */
-static void xs_sync_typed_upload_views(struct xs_device *dev)
+void xs_resource_track_static_upload(struct xs_resource *r)
 {
-    struct xs_resource *r = dev->typed_upload_views;
+    struct xs_device *dev = r->dev;
+
+    if (!r->is_raw_placed || !r->mapped_upload_ptr) return;
+    xs_dev_lock_enter(&dev->lock);
+    if (!r->static_upload_prev)
+    {
+        r->static_upload_next = dev->static_upload_views;
+        if (r->static_upload_next) r->static_upload_next->static_upload_prev = &r->static_upload_next;
+        dev->static_upload_views = r;
+        r->static_upload_prev = &dev->static_upload_views;
+    }
+    LeaveCriticalSection(&dev->lock);
+}
+
+/* Bindless structured and typed views can be populated after descriptor creation, and
+ * their consumer need never bind the individual slot on a command list. */
+static void xs_sync_static_upload_views(struct xs_device *dev)
+{
+    struct xs_resource *r = dev->static_upload_views;
     struct xs_resource *views[128];
     struct gameos_read_range ranges[ARRAY_SIZE(views)];
     UINT32 count, i, total = 0, changed = 0;
     UINT64 bytes = 0;
     while (r)
     {
-        for (count = 0; count < ARRAY_SIZE(views) && r; ++count, r = r->typed_upload_next)
+        for (count = 0; count < ARRAY_SIZE(views) && r; ++count, r = r->static_upload_next)
         {
             views[count] = r;
             ranges[count].address = (UINT_PTR)r->cpu_ptr;
@@ -2323,7 +2339,7 @@ static void xs_sync_typed_upload_views(struct xs_device *dev)
         total += count;
     }
     if (total && !(dev->dbg_present_count % 100) && getenv("XS_WATCH_TIMING"))
-        WARN("TYPED_UPLOAD f=%I64u views=%u bytes=%I64u changed=%u\n", dev->dbg_present_count, total, bytes, changed);
+        WARN("STATIC_VIEW_UPLOAD f=%I64u views=%u bytes=%I64u changed=%u\n", dev->dbg_present_count, total, bytes, changed);
 }
 
 /* Single-pass adaptive flush for CPU-backed CreatePlacedResourceX / CreatePlacedRawSRV/UAVX resources:
@@ -2343,7 +2359,7 @@ UINT32 xs_device_collect_dirty_placed_resources(struct xs_device *dev, struct xs
     now_ms = GetTickCount64();
 
     xs_dev_lock_enter(&dev->lock);
-    if (dev->typed_upload_views) xs_sync_typed_upload_views(dev);
+    if (dev->static_upload_views) xs_sync_static_upload_views(dev);
     va_n = dev->va_count;
     cold_start = va_n ? (dev->placed_cold_cursor % va_n) : 0;
 
@@ -4549,12 +4565,12 @@ static void xs_raw_unlink_locked(struct xs_device *dev, struct xs_resource *r)
                 break;
             }
     r->raw_hash_next = NULL;
-    if (r->typed_upload_prev)
+    if (r->static_upload_prev)
     {
-        *r->typed_upload_prev = r->typed_upload_next;
-        if (r->typed_upload_next) r->typed_upload_next->typed_upload_prev = r->typed_upload_prev;
-        r->typed_upload_prev = NULL;
-        r->typed_upload_next = NULL;
+        *r->static_upload_prev = r->static_upload_next;
+        if (r->static_upload_next) r->static_upload_next->static_upload_prev = r->static_upload_prev;
+        r->static_upload_prev = NULL;
+        r->static_upload_next = NULL;
     }
     xs_vai_remove(&dev->raw_range_index, r->xbox_va, r->size_bytes, r, 0);
 
@@ -5497,7 +5513,7 @@ void xs_device_release_raw_placed_resources(struct xs_device *dev)
         dev->raw_dirty_list = NULL;
     }
     dev->raw_placed_count = 0;
-    dev->typed_upload_views = NULL;
+    dev->static_upload_views = NULL;
     if (dev->raw_range_index.ents) HeapFree(GetProcessHeap(), 0, dev->raw_range_index.ents);
     if (dev->raw_range_index.small_heads) VirtualFree(dev->raw_range_index.small_heads, 0, MEM_RELEASE);
     if (dev->raw_range_index.large_heads) VirtualFree(dev->raw_range_index.large_heads, 0, MEM_RELEASE);

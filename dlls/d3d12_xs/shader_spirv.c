@@ -394,7 +394,7 @@ struct spv_ctx
     UINT32 s_var[MAX_SGPRS]; /* u32 per SGPR */
     UINT32 v_var[MAX_VGPRS]; /* u32 per VGPR (half 0) */
     UINT32 v_var_hi[MAX_VGPRS]; /* u32 per VGPR (half 1 when w64_folded) */
-    UINT64 vgpr_used_mask[4]; /* pre-scanned bitmask of VGPRs referenced in shader (for v_movrel*) */
+    UINT32 vgpr_limit; /* Allocated register count for M0-relative accesses. */
     UINT32 scc_var;          /* bool */
     UINT32 vcc_var;          /* bool (per-lane VCC when !cs_mask_mode) */
     UINT32 exec_var;         /* bool (per-lane EXEC when !cs_mask_mode) */
@@ -5676,6 +5676,30 @@ static void emit_vop2_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sd
     }
 }
 
+static UINT32 read_relative_vgpr(struct spv_ctx *c, UINT32 base, UINT32 offset)
+{
+    UINT32 value = rd_v_u32(c, base), reg;
+
+    for (reg = base + 1; reg < c->vgpr_limit; ++reg)
+    {
+        UINT32 matches = emit_binop(c, SpvOpIEqual, c->t_bool, offset, const_u32(c, reg - base));
+        value = emit_triop(c, SpvOpSelect, c->t_u32, matches, rd_v_u32(c, reg), value);
+    }
+    return value;
+}
+
+static void write_relative_vgpr(struct spv_ctx *c, UINT32 base, UINT32 offset, UINT32 value)
+{
+    UINT32 reg;
+
+    /* A register reached only through M0 can still carry a live value between blocks. */
+    for (reg = base; reg < c->vgpr_limit; ++reg)
+    {
+        UINT32 matches = emit_binop(c, SpvOpIEqual, c->t_bool, offset, const_u32(c, reg - base));
+        wr_v_u32(c, reg, emit_triop(c, SpvOpSelect, c->t_u32, matches, value, rd_v_u32(c, reg)));
+    }
+}
+
 static void emit_vop1_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 src0,
         UINT32 lit, UINT8 abs_m, UINT8 neg_m, UINT8 omod, bool clamp, UINT8 op_sel,
         const struct xs_gfx10_inst *in)
@@ -5934,41 +5958,14 @@ static void emit_vop1_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sr
     case 0x42u: /* v_movreld_b32: v[dst_v + (m0 & 0xff)] = src0 */
     {
         UINT32 m0 = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, emit_load(c, c->t_u32, c->m0_var), const_u32(c, 0xffu));
-        UINT32 val = rd_op_u32(c, src0, lit);
-        UINT32 *varr = (c->w64_folded && c->w64_half) ? c->v_var_hi : c->v_var;
-        UINT32 h = (c->w64_folded && c->w64_half) ? 1u : 0u;
-        UINT32 k;
-        for (k = 0; dst_v + k < MAX_VGPRS && k < 64u; ++k)
-        {
-            UINT32 vi = dst_v + k;
-            if (k == 0 || varr[vi] || c->bb_v_id[h][vi] || c->bb_v_f32[h][vi] || (c->vgpr_used_mask[vi >> 6] & (1ull << (vi & 63))))
-            {
-                UINT32 eq = emit_binop(c, SpvOpIEqual, c->t_bool, m0, const_u32(c, k));
-                UINT32 cur = rd_v_u32(c, vi);
-                wr_v_u32(c, vi, emit_triop(c, SpvOpSelect, c->t_u32, eq, val, cur));
-            }
-        }
+        write_relative_vgpr(c, dst_v, m0, rd_op_u32(c, src0, lit));
         break;
     }
     case 0x43u: /* v_movrels_b32: v[dst_v] = v[src_base + (m0 & 0xff)] */
         if (src0 >= GFX10_OP_VGPR0)
         {
-            UINT32 src_base = src0 - GFX10_OP_VGPR0;
             UINT32 m0 = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, emit_load(c, c->t_u32, c->m0_var), const_u32(c, 0xffu));
-            UINT32 res = rd_v_u32(c, src_base);
-            UINT32 *varr = (c->w64_folded && c->w64_half) ? c->v_var_hi : c->v_var;
-            UINT32 h = (c->w64_folded && c->w64_half) ? 1u : 0u;
-            UINT32 k;
-            for (k = 1; src_base + k < MAX_VGPRS && k < 64u; ++k)
-            {
-                UINT32 vi = src_base + k;
-                if (varr[vi] || c->bb_v_id[h][vi] || c->bb_v_f32[h][vi] || (c->vgpr_used_mask[vi >> 6] & (1ull << (vi & 63))))
-                {
-                    UINT32 eq = emit_binop(c, SpvOpIEqual, c->t_bool, m0, const_u32(c, k));
-                    res = emit_triop(c, SpvOpSelect, c->t_u32, eq, rd_v_u32(c, vi), res);
-                }
-            }
-            wr_v_u32(c, dst_v, res);
+            wr_v_u32(c, dst_v, read_relative_vgpr(c, src0 - GFX10_OP_VGPR0, m0));
         }
         else
             wr_v_u32(c, dst_v, rd_op_u32(c, src0, lit));
@@ -5977,31 +5974,8 @@ static void emit_vop1_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sr
     case 0x48u: /* v_movrelsd_2_b32: v[dst_v + (m0 & 0xff)] = v[src_base + (m0 & 0xff)] */
         if (src0 >= GFX10_OP_VGPR0)
         {
-            UINT32 src_base = src0 - GFX10_OP_VGPR0;
             UINT32 m0 = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, emit_load(c, c->t_u32, c->m0_var), const_u32(c, 0xffu));
-            UINT32 val = rd_v_u32(c, src_base);
-            UINT32 *varr = (c->w64_folded && c->w64_half) ? c->v_var_hi : c->v_var;
-            UINT32 h = (c->w64_folded && c->w64_half) ? 1u : 0u;
-            UINT32 k;
-            for (k = 1; src_base + k < MAX_VGPRS && k < 64u; ++k)
-            {
-                UINT32 vi = src_base + k;
-                if (varr[vi] || c->bb_v_id[h][vi] || c->bb_v_f32[h][vi] || (c->vgpr_used_mask[vi >> 6] & (1ull << (vi & 63))))
-                {
-                    UINT32 eq = emit_binop(c, SpvOpIEqual, c->t_bool, m0, const_u32(c, k));
-                    val = emit_triop(c, SpvOpSelect, c->t_u32, eq, rd_v_u32(c, vi), val);
-                }
-            }
-            for (k = 0; dst_v + k < MAX_VGPRS && k < 64u; ++k)
-            {
-                UINT32 vi = dst_v + k;
-                if (k == 0 || varr[vi] || c->bb_v_id[h][vi] || c->bb_v_f32[h][vi] || (c->vgpr_used_mask[vi >> 6] & (1ull << (vi & 63))))
-                {
-                    UINT32 eq = emit_binop(c, SpvOpIEqual, c->t_bool, m0, const_u32(c, k));
-                    UINT32 cur = rd_v_u32(c, vi);
-                    wr_v_u32(c, vi, emit_triop(c, SpvOpSelect, c->t_u32, eq, val, cur));
-                }
-            }
+            write_relative_vgpr(c, dst_v, m0, read_relative_vgpr(c, src0 - GFX10_OP_VGPR0, m0));
         }
         break;
     case 0x50u: /* v_cvt_f16_u16 */
@@ -13205,6 +13179,7 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
     c->is_multi_block = (num_bbs > 1);
     c->cs_mask_mode = (prog->stage == XS_STAGE_CS);
     c->w64_folded = false;
+    c->vgpr_limit = prog->num_vgprs && prog->num_vgprs < MAX_VGPRS ? prog->num_vgprs : MAX_VGPRS;
     c->packed_b5_uav = (a8_rt_mask & XS_SHADER_PACKED_B5_UAV) != 0;
     if (prog->stage == XS_STAGE_PS && (a8_rt_mask & XS_SHADER_FRAGMENT_BARYCENTRIC))
         select_packed_ps_inputs(c, insts, num_insts);
@@ -13215,13 +13190,10 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
      * wave index * 64 + lane. */
     c->ms_wave64 = (prog->stage == XS_STAGE_MS && !prog->wave32);
 
-    /* Pre-scan VGPR usage mask (for v_movrel*), and whether a Wave64 CS
-     * actually uses cross-lane/64-bit wave semantics or barriers requiring 2-half folding. */
+    /* Check whether a Wave64 CS uses cross-lane or 64-bit wave semantics that require folding. */
     for (i = 0; i < num_insts; ++i)
     {
         const struct xs_gfx10_inst *in = &insts[i];
-        UINT16 ops[4] = { in->dst, in->src0, in->src1, in->src2 };
-        UINT32 oi;
         if (in->dst == GFX10_OP_EXEC_LO || in->dst == GFX10_OP_EXEC_HI
                 || in->sdst == GFX10_OP_EXEC_LO || in->sdst == GFX10_OP_EXEC_HI
                 || (in->enc == GFX10_ENC_SOP1 && in->op >= 0x1cu && in->op <= 0x3fu)
@@ -13244,18 +13216,6 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
                             || in->op == 0x1du || in->op == 0x1fu || in->op == 0x21u))
                     || (in->enc == GFX10_ENC_SOPC && (in->op == 0x0eu || in->op == 0x0fu)))
                 c->w64_folded = true;
-        }
-        for (oi = 0; oi < 4; ++oi)
-        {
-            if (ops[oi] >= GFX10_OP_VGPR0 && ops[oi] < GFX10_OP_VGPR0 + MAX_VGPRS)
-            {
-                UINT32 vg = ops[oi] - GFX10_OP_VGPR0;
-                UINT32 span = (oi == 0 && (in->enc == GFX10_ENC_MUBUF || in->enc == GFX10_ENC_MTBUF
-                        || in->enc == GFX10_ENC_MIMG || in->enc == GFX10_ENC_DS || in->enc == GFX10_ENC_FLAT)) ? 4u : 1u;
-                UINT32 s;
-                for (s = 0; s < span && vg + s < MAX_VGPRS; ++s)
-                    c->vgpr_used_mask[(vg + s) >> 6] |= 1ull << ((vg + s) & 63);
-            }
         }
     }
 

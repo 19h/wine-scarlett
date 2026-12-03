@@ -212,6 +212,11 @@ replay can reuse driver-compiled graphics and compute pipelines from that file.
 It retains up to 1 GiB of pipeline data and logs the required size if the driver
 produces a larger cache.
 
+Set `RDOC_XS_REPLAY_SERIAL_PIPELINES=1` when concurrent driver pipeline
+compilation exceeds the replay's memory budget. The headless helper enables
+RenderDoc's single-threaded pipeline compilation for the current process.
+Keep RenderDoc's job workers available for the rest of the replay.
+
 ### Prepare a Wine pipeline cache offline
 
 Use `warm-compute.c` to compile captured guest compute shaders through a built

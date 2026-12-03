@@ -305,11 +305,59 @@ static bool compare_loaded_presentations(const char *capture, const char *baseli
     return ok;
 }
 
-static bool parse_number(std::string_view value, uint32_t &number)
+template<typename T>
+static bool parse_number(std::string_view value, T &number)
 {
     const auto end = value.data() + value.size();
     const auto parsed = std::from_chars(value.data(), end, number);
     return parsed.ec == std::errc() && parsed.ptr == end;
+}
+
+struct CapturedEvent
+{
+    APIEvent event;
+    uint32_t action;
+};
+
+static void collect_events(const rdcarray<ActionDescription> &actions, std::map<uint64_t, bool> &offsets,
+        std::map<uint32_t, CapturedEvent> &matches)
+{
+    for (const auto &action : actions)
+    {
+        for (const auto &event : action.events)
+        {
+            const auto offset = offsets.find(event.fileOffset);
+            if (offset == offsets.end())
+                continue;
+            offset->second = true;
+            matches.emplace(event.eventId, CapturedEvent{event, action.eventId});
+        }
+        collect_events(action.children, offsets, matches);
+    }
+}
+
+static bool print_events(IReplayController *controller, std::map<uint64_t, bool> &offsets)
+{
+    std::map<uint32_t, CapturedEvent> matches;
+    collect_events(controller->GetRootActions(), offsets, matches);
+    std::puts("event\taction\tchunk\toffset\tcommand");
+    const auto &chunks = controller->GetStructuredFile().chunks;
+    for (const auto &[id, match] : matches)
+    {
+        const auto &[event, action] = match;
+        const char *name = event.chunkIndex < chunks.size() ? chunks[event.chunkIndex]->name.c_str() : "";
+        std::printf("%u\t%u\t%u\t%llu\t%s\n", id, action, event.chunkIndex,
+                static_cast<unsigned long long>(event.fileOffset), name);
+    }
+    bool ok = !std::ferror(stdout);
+    for (const auto &[offset, found] : offsets)
+    {
+        if (found)
+            continue;
+        std::fprintf(stderr, "No event at capture offset %llu\n", static_cast<unsigned long long>(offset));
+        ok = false;
+    }
+    return ok;
 }
 
 static VulkanShaderStage parse_stage(std::string_view value)
@@ -336,10 +384,25 @@ int main(int argc, char **argv)
     const int texture_arg_count = extract ? 3 : 2;
     const bool shader = mode == "--shader";
     const bool compare = mode == "--compare";
-    const bool inspect = list || texture_mode || shader;
+    const bool events = mode == "--events";
+    const bool inspect = list || texture_mode || shader || events;
     uint32_t event = 0;
     const auto stage = shader && argc == 6 ? parse_stage(argv[4]) : nullptr;
     std::vector<TextureRequest> textures;
+    std::map<uint64_t, bool> offsets;
+    if (events)
+    {
+        for (int i = 3; i < argc; ++i)
+        {
+            uint64_t offset;
+            if (!parse_number(argv[i], offset))
+            {
+                std::fprintf(stderr, "Invalid capture offset %s\n", argv[i]);
+                return 2;
+            }
+            offsets.emplace(offset, false);
+        }
+    }
     if (texture_mode && argc >= first_texture && (argc - first_texture) % texture_arg_count == 0)
     {
         for (int i = first_texture; i < argc; i += texture_arg_count)
@@ -354,6 +417,7 @@ int main(int argc, char **argv)
     }
     if ((!inspect && !compare && argc != 3 && argc != 5)
             || (list && argc != 3)
+            || (events && offsets.empty())
             || (texture_mode && (textures.empty()
                     || textures.size() != static_cast<size_t>((argc - first_texture) / texture_arg_count)))
             || (shader && (!stage || !parse_number(argv[3], event)))
@@ -361,6 +425,7 @@ int main(int argc, char **argv)
     {
         std::fprintf(stderr, "usage: replay-headless capture.rdc output.png [original.spv replacement.spv]\n"
                 "       replay-headless capture.rdc --inventory\n"
+                "       replay-headless capture.rdc --events offset [...]\n"
                 "       replay-headless capture.rdc --texture [--replace original.spv replacement.spv]"
                 " event index output.{raw,png,exr} [...]\n"
                 "       replay-headless capture.rdc --loaded-texture [--replace original.spv replacement.spv]"
@@ -400,6 +465,8 @@ int main(int argc, char **argv)
         }
         else if (texture_mode)
             ok = extract_textures(controller, textures);
+        else if (events)
+            ok = print_events(controller, offsets);
         else if (shader)
             ok = extract_shader(controller, event, stage, argv[5]);
         else if (compare)

@@ -244,6 +244,18 @@ for tool in renderdoc-capture renderdoc-replay; do
 done
 ```
 
+Use `--events` to map command offsets from the uncompressed frame stream to
+RenderDoc events. The rows follow replay event order. Command buffers can be
+recorded in a different order from their submission, and one recorded command
+can appear in more than one replay event when a command buffer is reused.
+
+```sh
+"$scene/renderdoc-replay" "$capture" --events "$first_offset" "$second_offset"
+```
+
+The TSV includes the containing action event for API events such as barriers.
+The command fails if any requested offset has no replay event.
+
 Start the application under `renderdoccmd capture`. For a Wine launch wrapper,
 enable child hooks and expose the layer manifest via
 `VK_ADD_IMPLICIT_LAYER_PATH`. Set `XS_HOLD_MAX_MS=180000` in the Wine launch

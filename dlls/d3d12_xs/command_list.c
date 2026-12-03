@@ -1709,13 +1709,10 @@ static UINT32 xs_pack_rgb9e5(float r, float g, float b)
     return ((UINT32)e << 27) | ((UINT32)bm << 18) | ((UINT32)gm << 9) | (UINT32)rm;
 }
 
-/* Stand-in for the title's ray-traced indirect light.
- * The title's per-pixel diffuse indirect light is one 2D R32_UINT image (RGB9E5) written by
- * CS_ScreenProbes_TemporalResolve through the UAV at descriptor 22 of the table at root parameter 1. Its rays walk
- * acceleration structures the title builds itself; without them (the builder is off) every ray misses and that
- * program leaves sky light outdoors, nothing indoors and stale blocks: a black or dim, flat picture. Until the
- * title's ray tracing works here, the image is filled right after that program with one neutral level
- * (XS_AMBIENT=<level>, default 0.3, 0 = leave the title's own result). */
+/* XS_AMBIENT=<level> optionally fills the title's diffuse indirect light with a
+ * neutral value for diagnostics. CS_ScreenProbes_TemporalResolve writes the
+ * RGB9E5 image through the UAV at root table 1, descriptor 22. By default the
+ * title's result is preserved, including the contrast between inside and outside. */
 static void xs_cl_ambient_stand_in(struct xs_cmd_list *cl)
 {
     static int s_init;
@@ -1731,7 +1728,7 @@ static void xs_cl_ambient_stand_in(struct xs_cmd_list *cl)
     if (!s_init)
     {
         const char *e = getenv("XS_AMBIENT");
-        float level = e ? (float)atof(e) : 0.3f;
+        float level = e ? (float)atof(e) : 0.0f;
         s_packed = level > 0.0f ? xs_pack_rgb9e5(1.0f * level, 0.98f * level, 0.94f * level) : 0;
         s_init = 1;
     }
@@ -1938,7 +1935,7 @@ static void xs_cl_Dispatch_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
         }
         ID3D12GraphicsCommandList6_Dispatch(cl->host_cl, x, y, z);
     }
-    /* also when the title's own program could not run: the image must not keep stale light */
+    /* An explicit diagnostic fill can also run when the title's pipeline is pending. */
     if (cl->cur_pso && (cl->cur_pso->pass_class & XS_PASS_PROBE_RESOLVE) && x && y && z)
         xs_cl_ambient_stand_in(cl);
 }

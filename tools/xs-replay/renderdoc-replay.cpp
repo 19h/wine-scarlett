@@ -2,6 +2,7 @@
 
 #include <charconv>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <fstream>
@@ -471,6 +472,18 @@ int main(int argc, char **argv)
         return 2;
     }
     RENDERDOC_InitialiseReplay(GlobalEnvironment(), {});
+    if (const char *serial = std::getenv("RDOC_XS_REPLAY_SERIAL_PIPELINES");
+            serial && !std::strcmp(serial, "1"))
+    {
+        auto *setting = RENDERDOC_SetConfigSetting("Replay.Debug.SingleThreadedCompilation");
+        if (!setting || setting->type.basetype != SDBasic::Boolean)
+        {
+            std::fprintf(stderr, "RenderDoc does not expose single-threaded pipeline compilation\n");
+            RENDERDOC_ShutdownReplay();
+            return 1;
+        }
+        setting->data.basic.b = true;
+    }
     bool ok = false;
     const bool replace = replace_textures || compare || (!inspect && argc == 5);
     const auto set = replace ? reinterpret_cast<SetVulkanReplayShaderSubstitution>(

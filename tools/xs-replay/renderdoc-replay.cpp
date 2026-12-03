@@ -330,45 +330,39 @@ int main(int argc, char **argv)
     const bool list = mode == "--inventory";
     const bool extract = mode == "--texture";
     const bool loaded_textures = mode == "--loaded-texture";
-    const bool replace_textures = loaded_textures && argc > 3 && std::string_view(argv[3]) == "--replace";
-    const int first_loaded_texture = replace_textures ? 6 : 3;
+    const bool texture_mode = extract || loaded_textures;
+    const bool replace_textures = texture_mode && argc > 3 && std::string_view(argv[3]) == "--replace";
+    const int first_texture = replace_textures ? 6 : 3;
+    const int texture_arg_count = extract ? 3 : 2;
     const bool shader = mode == "--shader";
     const bool compare = mode == "--compare";
-    const bool inspect = list || extract || loaded_textures || shader;
+    const bool inspect = list || texture_mode || shader;
     uint32_t event = 0;
     const auto stage = shader && argc == 6 ? parse_stage(argv[4]) : nullptr;
     std::vector<TextureRequest> textures;
-    if (extract && argc % 3 == 0)
+    if (texture_mode && argc >= first_texture && (argc - first_texture) % texture_arg_count == 0)
     {
-        for (int i = 3; i < argc; i += 3)
+        for (int i = first_texture; i < argc; i += texture_arg_count)
         {
-            TextureRequest request = {0, 0, argv[i + 2]};
-            if (!parse_number(argv[i], request.event) || !request.event || !parse_number(argv[i + 1], request.index))
+            TextureRequest request = {0, 0, argv[i + texture_arg_count - 1]};
+            if (extract && (!parse_number(argv[i], request.event) || !request.event))
                 break;
-            textures.push_back(request);
-        }
-    }
-    if (loaded_textures && argc >= first_loaded_texture && (argc - first_loaded_texture) % 2 == 0)
-    {
-        for (int i = first_loaded_texture; i < argc; i += 2)
-        {
-            TextureRequest request = {0, 0, argv[i + 1]};
-            if (!parse_number(argv[i], request.index))
+            if (!parse_number(argv[i + texture_arg_count - 2], request.index))
                 break;
             textures.push_back(request);
         }
     }
     if ((!inspect && !compare && argc != 3 && argc != 5)
             || (list && argc != 3)
-            || (extract && (textures.empty() || textures.size() != static_cast<size_t>(argc - 3) / 3))
-            || (loaded_textures && (textures.empty()
-                    || textures.size() != static_cast<size_t>(argc - first_loaded_texture) / 2))
+            || (texture_mode && (textures.empty()
+                    || textures.size() != static_cast<size_t>((argc - first_texture) / texture_arg_count)))
             || (shader && (!stage || !parse_number(argv[3], event)))
             || (compare && (argc != 7 || !std::strcmp(argv[3], argv[6]))))
     {
         std::fprintf(stderr, "usage: replay-headless capture.rdc output.png [original.spv replacement.spv]\n"
                 "       replay-headless capture.rdc --inventory\n"
-                "       replay-headless capture.rdc --texture event index output.{raw,png,exr} [...]\n"
+                "       replay-headless capture.rdc --texture [--replace original.spv replacement.spv]"
+                " event index output.{raw,png,exr} [...]\n"
                 "       replay-headless capture.rdc --loaded-texture [--replace original.spv replacement.spv]"
                 " index output.{raw,png,exr} [...]\n"
                 "       replay-headless capture.rdc --shader event stage output.spv\n"
@@ -404,7 +398,7 @@ int main(int argc, char **argv)
             inventory(controller);
             ok = !std::ferror(stdout);
         }
-        else if (extract || loaded_textures)
+        else if (texture_mode)
             ok = extract_textures(controller, textures);
         else if (shader)
             ok = extract_shader(controller, event, stage, argv[5]);

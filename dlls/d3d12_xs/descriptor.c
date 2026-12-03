@@ -83,6 +83,7 @@ static bool xs_is_cbv(const UINT32 *dw)
 
 #define XS_BUFFER_SRV_RAW_WORD 0x31014204u
 #define XS_BUFFER_SRV_STRUCTURED_WORD 0x11014facu
+#define XS_BUFFER_SRV_STAGE_LIMIT (4u * 1024 * 1024)
 
 static bool xs_is_buffer_srv(const UINT32 *dw)
 {
@@ -559,7 +560,7 @@ static bool xs_create_staged_buf_srv(struct xs_device *dev, UINT64 src_va, UINT6
         UINT64 prev_va, UINT32 prev_sz, bool *out_unchanged,
         UINT64 *out_staged_va, UINT32 *out_staged_sz)
 {
-    UINT64 stage_bytes = min(byte_len, 4ull * 1024 * 1024);
+    UINT64 stage_bytes = min(byte_len, XS_BUFFER_SRV_STAGE_LIMIT);
     UINT64 staged_off;
     UINT32 sub_off;
     D3D12_GPU_VIRTUAL_ADDRESS staged_va;
@@ -897,7 +898,7 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
                 && de->gpu_va == va && de->size_bytes == size && de->srv_stride == stride
                 && de->staged_host_idx == host_idx && de->staged_pool_gen == cur_pool_gen && cur_pool_gen;
         UINT64 staged = 0;
-        struct xs_resource *stable = NULL;
+        struct xs_resource *stable = NULL, *registered;
         UINT32 staged_size = 0, sub = 0, gen = de->gen;
         D3D12_CPU_DESCRIPTOR_HANDLE dst = {dst_heap->host_cpu_start.ptr + (SIZE_T)host_idx * dst_heap->host_inc};
         bool unchanged = false;
@@ -911,12 +912,16 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
         }
         persistent = stable_raw && dst_heap->ring_pt && idx < XS_DESC_RING_BASE && size && !(size & 3);
         if (same && !restage_live && !persistent) return;
-        if (persistent && !xs_va_lookup(dev, va, NULL))
+        if (persistent)
         {
-            /* A cached copy named by a static slot survives the raw-view sweep. */
-            if (same && de->res && de->persistent_raw_srv)
-                return;
-            stable = xs_persistent_buffer_view(dev, va, size);
+            registered = xs_va_lookup(dev, va, NULL);
+            if (!registered || (size <= XS_BUFFER_SRV_STAGE_LIMIT && xs_placed_buffer_needs_mirror(registered, va, size)))
+            {
+                /* A cached copy named by a static slot survives the raw-view sweep. */
+                if (same && de->res && de->persistent_raw_srv)
+                    return;
+                stable = xs_persistent_buffer_view(dev, va, size);
+            }
         }
         if (stable)
         {
@@ -2449,18 +2454,23 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
     const struct xs_desc_token *immutable = NULL;
     struct xs_resource *stable = NULL;
 
-    if (!res && placed_va && desc && desc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER
+    if (placed_va && desc && desc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER
             && desc->Buffer.NumElements != UINT_MAX
             && (desc->Buffer.Flags == D3D12_BUFFER_SRV_FLAG_RAW
                 || (!desc->Buffer.Flags && desc->Buffer.StructureByteStride && desc->Buffer.StructureByteStride <= 0x3fffu)))
     {
         bool raw = desc->Buffer.Flags == D3D12_BUFFER_SRV_FLAG_RAW;
         UINT32 stride = raw ? 0u : desc->Buffer.StructureByteStride;
-        UINT64 va = placed_va + desc->Buffer.FirstElement * (raw ? 4u : stride);
-        UINT32 words[4] = {(UINT32)va, ((va >> 32) & 0xffffu) | (stride << 16),
-                desc->Buffer.NumElements * (raw ? 4u : 1u), raw ? XS_BUFFER_SRV_RAW_WORD : XS_BUFFER_SRV_STRUCTURED_WORD};
-        xs_write_buffer_view(dev, dst, words);
-        return;
+        UINT32 element_bytes = raw ? 4u : stride;
+        UINT64 va = placed_va + desc->Buffer.FirstElement * element_bytes;
+        UINT64 size = (UINT64)desc->Buffer.NumElements * element_bytes;
+        if (!res || (size <= XS_BUFFER_SRV_STAGE_LIMIT && xs_placed_buffer_needs_mirror(res, va, size)))
+        {
+            UINT32 words[4] = {(UINT32)va, ((va >> 32) & 0xffffu) | (stride << 16),
+                    desc->Buffer.NumElements * (raw ? 4u : 1u), raw ? XS_BUFFER_SRV_RAW_WORD : XS_BUFFER_SRV_STRUCTURED_WORD};
+            xs_write_buffer_view(dev, dst, words);
+            return;
+        }
     }
 
     if (!xs_desc_resolve_or_alloc_cpu(dev, dst, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,

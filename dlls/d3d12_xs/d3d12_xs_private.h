@@ -1348,6 +1348,8 @@ D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized(struct xs_device *dev, D3D12_GPU_V
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size);
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va);
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_uav(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va);
+bool xs_placed_buffer_needs_mirror(const struct xs_resource *res,
+        D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size);
 /* The same translations for the buffers behind descriptor heap slots: title memory that has to be staged goes to a
  * shared mirror slot (xs_stage_mirror) instead of a snapshot per call. */
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized_mirror(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,

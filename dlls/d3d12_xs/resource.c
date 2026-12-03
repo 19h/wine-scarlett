@@ -2789,6 +2789,152 @@ static UINT32 xs_watch_interval_end(const struct xs_watched_item *items, UINT32 
     return i;
 }
 
+/* Write-watch results for every interval of one pass. Each PAGEMAP_SCAN costs
+ * microseconds even for a clean range, and a pass covers thousands of separate
+ * allocations, so threads collect disjoint chunks of intervals at once. */
+struct xs_ww_collect
+{
+    xs_direct_graphics_call call;
+    struct gameos_watch_interval *iv; /* start/end in; first/count out, count ~0u on failure */
+    UINT32 n;
+    LONG next;
+    SRWLOCK lock;
+    UINT64 *pages;
+    UINT32 npages, cap;
+};
+
+#define XS_WW_CHUNK 32u
+
+static bool xs_ww_reserve(UINT64 **pages, UINT32 *cap, UINT32 need)
+{
+    UINT64 *grown;
+    UINT32 n;
+    if (need <= *cap) return true;
+    n = max(need, max(*cap * 2u, 4096u));
+    grown = *pages ? HeapReAlloc(GetProcessHeap(), 0, *pages, (SIZE_T)n * sizeof(**pages))
+            : HeapAlloc(GetProcessHeap(), 0, (SIZE_T)n * sizeof(**pages));
+    if (!grown) return false;
+    *pages = grown;
+    *cap = n;
+    return true;
+}
+
+static void CALLBACK xs_ww_collect_proc(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
+{
+    struct xs_ww_collect *c = context;
+    struct gameos_watch_batch batch;
+    UINT64 *local = NULL;
+    UINT32 nlocal, cap_local = 0;
+
+    for (;;)
+    {
+        UINT32 lo = ((UINT32)InterlockedIncrement(&c->next) - 1u) * XS_WW_CHUNK, hi, i, r;
+        UINT64 cur;
+        if (lo >= c->n) break;
+        hi = min(c->n, lo + XS_WW_CHUNK);
+        nlocal = 0;
+        for (i = lo; i < hi; ++i) c->iv[i].first = c->iv[i].count = 0;
+        i = lo;
+        cur = c->iv[lo].start;
+        while (i < hi)
+        {
+            bool resumed = false;
+            batch.requested = 0;
+            for (r = i; r < hi; ++r, ++batch.requested)
+            {
+                batch.intervals[batch.requested].start = r == i ? cur : c->iv[r].start;
+                batch.intervals[batch.requested].end = c->iv[r].end;
+            }
+            if (c->call(GAMEOS_COLLECT_WRITE_WATCH, &batch, sizeof(batch), NULL, 0) || !batch.completed)
+            {
+                for (; i < hi; ++i) c->iv[i].count = ~0u;
+                break;
+            }
+            for (r = 0; r < batch.completed; ++r)
+            {
+                const struct gameos_watch_interval *out = &batch.intervals[r];
+                struct gameos_watch_interval *dst = &c->iv[i + r];
+                if (dst->count == ~0u) continue;
+                if (out->count == ~0u || !xs_ww_reserve(&local, &cap_local, nlocal + out->count))
+                {
+                    dst->count = ~0u;
+                    continue;
+                }
+                if (!dst->count) dst->first = nlocal;
+                memcpy(local + nlocal, &batch.pages[out->first], (SIZE_T)out->count * sizeof(*local));
+                nlocal += out->count;
+                dst->count += out->count;
+                if (out->count && out->first + out->count == ARRAY_SIZE(batch.pages))
+                {
+                    /* The page buffer filled up: resume this interval after its last page. */
+                    cur = batch.pages[out->first + out->count - 1] + 4096u;
+                    i += r;
+                    if (cur >= c->iv[i].end && ++i < hi) cur = c->iv[i].start;
+                    resumed = true;
+                    break;
+                }
+            }
+            if (!resumed && (i += batch.completed) < hi) cur = c->iv[i].start;
+        }
+
+        AcquireSRWLockExclusive(&c->lock);
+        if (!xs_ww_reserve(&c->pages, &c->cap, c->npages + nlocal))
+        {
+            for (i = lo; i < hi; ++i) c->iv[i].count = ~0u;
+        }
+        else
+        {
+            if (nlocal) memcpy(c->pages + c->npages, local, (SIZE_T)nlocal * sizeof(*local));
+            for (i = lo; i < hi; ++i)
+                if (c->iv[i].count != ~0u) c->iv[i].first += c->npages;
+            c->npages += nlocal;
+        }
+        ReleaseSRWLockExclusive(&c->lock);
+    }
+    if (local) HeapFree(GetProcessHeap(), 0, local);
+}
+
+/* False: collect the intervals serially. */
+static bool xs_ww_collect_all(struct xs_ww_collect *c, xs_direct_graphics_call call,
+        const struct xs_watched_item *watched, UINT32 nwatched)
+{
+    UINT32 wi, n = 0, chunks, helpers, i;
+    PTP_WORK work = NULL;
+
+    memset(c, 0, sizeof(*c));
+    InitializeSRWLock(&c->lock);
+    c->call = call;
+    for (wi = 0; wi < nwatched; ++n)
+    {
+        UINT64 end;
+        wi = xs_watch_interval_end(watched, nwatched, wi, &end);
+    }
+    if (!(c->iv = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)n * sizeof(*c->iv)))) return false;
+    for (wi = 0, i = 0; wi < nwatched; ++i)
+    {
+        c->iv[i].start = watched[wi].pstart;
+        wi = xs_watch_interval_end(watched, nwatched, wi, &c->iv[i].end);
+    }
+    c->n = n;
+    chunks = (n + XS_WW_CHUNK - 1) / XS_WW_CHUNK;
+    helpers = min(chunks, 8u) - 1u;
+    if (helpers && (work = CreateThreadpoolWork(xs_ww_collect_proc, c, NULL)))
+        for (i = 0; i < helpers; ++i) SubmitThreadpoolWork(work);
+    xs_ww_collect_proc(NULL, c, NULL);
+    if (work)
+    {
+        WaitForThreadpoolWorkCallbacks(work, FALSE);
+        CloseThreadpoolWork(work);
+    }
+    return true;
+}
+
+static void xs_ww_collect_free(struct xs_ww_collect *c)
+{
+    if (c->iv) HeapFree(GetProcessHeap(), 0, c->iv);
+    if (c->pages) HeapFree(GetProcessHeap(), 0, c->pages);
+}
+
 /* Sample CPU shadows before resetting write watch. Querying the PTE after the
  * comparison also catches writes during the comparison. Never reset it here. */
 static void xs_audit_watched_pages(const struct xs_watched_item *items, UINT32 count,
@@ -3247,19 +3393,40 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
         struct gameos_watch_batch batch;
         UINT32 batch_index = 0;
         static int batching = -1;
-        bool use_batch;
-        UINT32 calls = 0, pages = 0, failed = 0;
+        static int parallel = -1;
+        struct xs_ww_collect pre;
+        bool use_batch, use_pre = false;
+        UINT32 calls = 0, pages = 0, failed = 0, iv_index = 0;
         LONG64 query_ticks = 0, desc_ticks = 0, sorted;
         void *local_pages[2048];
         if (audit == -1) audit = getenv("XS_AUDIT_WATCH") != NULL;
         if (profile == -1) profile = getenv("XS_WATCH_TIMING") != NULL;
         if (batching == -1) batching = getenv("XS_BATCH_WATCH") != NULL;
+        if (parallel == -1)
+        {
+            const char *option = getenv("XS_WATCH_PARALLEL");
+            parallel = !option || strcmp(option, "0");
+        }
         use_batch = batching && query_ranges && sizeof(void *) == sizeof(UINT64);
         batch.completed = 0;
         if (audit && nbufs) xs_audit_watched_pages(watched, nwatched, bufs);
         if (nwatched > 1)
-            qsort(watched, nwatched, sizeof(watched[0]), cmp_watched_item);
+        {
+            UINT32 k;
+            for (k = 1; k < nwatched && cmp_watched_item(&watched[k - 1], &watched[k]) <= 0; ++k) ;
+            if (k < nwatched) qsort(watched, nwatched, sizeof(watched[0]), cmp_watched_item);
+        }
         sorted = profile ? xs_ft_now() : 0;
+        if (parallel && !use_batch && query_ranges && sizeof(void *) == sizeof(UINT64))
+        {
+            LONG64 start = profile ? xs_ft_now() : 0;
+            use_pre = xs_ww_collect_all(&pre, query_ranges, watched, nwatched);
+            if (profile)
+            {
+                query_ticks += xs_ft_now() - start;
+                calls += use_pre ? pre.n : 0;
+            }
+        }
         while (wi < nwatched)
         {
             UINT32 w_lo = wi;
@@ -3268,6 +3435,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
             UINT64 q_start;
             bool ok = true;
             const struct gameos_watch_interval *cached = NULL;
+            const struct gameos_watch_interval *collected = use_pre ? &pre.iv[iv_index++] : NULL;
 
             if (use_batch && batch_index == batch.completed)
             {
@@ -3297,7 +3465,16 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
                 DWORD gran = 4096;
                 void **dirty_pages = local_pages;
                 UINT status;
-                if (cached)
+                if (collected)
+                {
+                    /* complete for the whole interval */
+                    cnt = collected->count;
+                    status = cnt == ~0u;
+                    dirty_pages = status || !cnt ? local_pages : (void **)&pre.pages[collected->first];
+                    capacity = (ULONG_PTR)cnt + 1;
+                    collected = NULL;
+                }
+                else if (cached)
                 {
                     dirty_pages = (void **)&batch.pages[cached->first];
                     capacity = ARRAY_SIZE(batch.pages) - cached->first;
@@ -3400,6 +3577,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
                 }
             }
         }
+        if (use_pre) xs_ww_collect_free(&pre);
         if (profile && dev->in_3d_world >= 2 && !(dev->dbg_present_count % 50))
         {
             LARGE_INTEGER freq;

@@ -2880,15 +2880,21 @@ static void xs_cl_null_root_descs(struct xs_cmd_list *cl, bool compute)
 
 static void WINAPI xs_cl_SetComputeRootSignature(struct xs_cmd_list *cl, struct xs_root_sig *rs)
 {
-    bool same = (cl->cur_cmp_rs == rs);
+    if (cl->cur_cmp_rs == rs)
+    {
+        if (cl->cmp_roots_clobbered)
+        {
+            xs_cl_restore_compute_root_state(cl);
+            cl->cmp_roots_clobbered = false;
+        }
+        return;
+    }
     cl->cur_cmp_rs = rs;
     memset(cl->cmp_root_kind, 0, sizeof(cl->cmp_root_kind));
     memset(cl->cmp_root_val, 0, sizeof(cl->cmp_root_val));
     memset(cl->cmp_user_data, 0, sizeof(cl->cmp_user_data));
     if (cl->host_cl && rs && rs->host_rs)
     {
-        if (same && cl->cmp_roots_clobbered && cl->dev->indirect_clamp_rs)
-            ID3D12GraphicsCommandList6_SetComputeRootSignature(cl->host_cl, cl->dev->indirect_clamp_rs);
         ID3D12GraphicsCommandList6_SetComputeRootSignature(cl->host_cl, rs->host_rs);
         xs_cl_null_root_descs(cl, true);
     }
@@ -2897,15 +2903,21 @@ static void WINAPI xs_cl_SetComputeRootSignature(struct xs_cmd_list *cl, struct 
 
 static void WINAPI xs_cl_SetGraphicsRootSignature(struct xs_cmd_list *cl, struct xs_root_sig *rs)
 {
-    bool same = (cl->cur_gfx_rs == rs);
+    if (cl->cur_gfx_rs == rs)
+    {
+        if (cl->gfx_roots_clobbered)
+        {
+            xs_cl_restore_graphics_root_state(cl);
+            cl->gfx_roots_clobbered = false;
+        }
+        return;
+    }
     cl->cur_gfx_rs = rs;
     memset(cl->gfx_root_kind, 0, sizeof(cl->gfx_root_kind));
     memset(cl->gfx_root_val, 0, sizeof(cl->gfx_root_val));
     memset(cl->gfx_user_data, 0, sizeof(cl->gfx_user_data));
     if (cl->host_cl && rs && rs->host_rs)
     {
-        if (same && cl->gfx_roots_clobbered && cl->dev->indirect_clamp_rs)
-            ID3D12GraphicsCommandList6_SetGraphicsRootSignature(cl->host_cl, cl->dev->indirect_clamp_rs);
         ID3D12GraphicsCommandList6_SetGraphicsRootSignature(cl->host_cl, rs->host_rs);
         xs_cl_null_root_descs(cl, false);
     }

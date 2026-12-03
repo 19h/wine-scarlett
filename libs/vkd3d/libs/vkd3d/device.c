@@ -1839,6 +1839,17 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
     vulkan_info->rasterization_stream = physical_device_info->xfb_properties.transformFeedbackRasterizationStreamSelect;
     vulkan_info->transform_feedback_queries = physical_device_info->xfb_properties.transformFeedbackQueries;
     vulkan_info->uav_read_without_format = features->shaderStorageImageReadWithoutFormat;
+    if (device->environment >= VKD3D_SHADER_SPIRV_ENVIRONMENT_VULKAN_1_1
+            && physical_device_info->properties2.properties.apiVersion >= VK_API_VERSION_1_1
+            && features->shaderStorageImageReadWithoutFormat && features->shaderStorageImageWriteWithoutFormat)
+    {
+        VkFormatProperties b5, r16;
+
+        VK_CALL(vkGetPhysicalDeviceFormatProperties(physical_device, VK_FORMAT_A1R5G5B5_UNORM_PACK16, &b5));
+        VK_CALL(vkGetPhysicalDeviceFormatProperties(physical_device, VK_FORMAT_R16_UINT, &r16));
+        vulkan_info->packed_b5_uav = !(b5.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)
+                && (r16.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
+    }
     vulkan_info->max_vertex_attrib_divisor = max(physical_device_info->vertex_divisor_properties.maxVertexAttribDivisor, 1);
 
     device->feature_options.DoublePrecisionFloatShaderOps = features->shaderFloat64;
@@ -3693,6 +3704,13 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CheckFeatureSupport(ID3D12Device9 
         if (!feature_data || feature_data_size != sizeof(BOOL))
             return E_INVALIDARG;
         *(BOOL *)feature_data = device->vk_info.KHR_fragment_shader_barycentric;
+        return S_OK;
+    }
+    if (feature == WINE_D3D12_FEATURE_PACKED_B5_UAV)
+    {
+        if (!feature_data || feature_data_size != sizeof(BOOL))
+            return E_INVALIDARG;
+        *(BOOL *)feature_data = device->vk_info.packed_b5_uav;
         return S_OK;
     }
 

@@ -940,6 +940,8 @@ static HRESULT vkd3d_create_image(struct d3d12_device *device,
     {
         /* Format compatibility rules are more relaxed for UAVs (including R32_UINT <-> R9G9B9E5_SHAREDEXP). */
         image_info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        if (device->vk_info.packed_b5_uav && format->vk_format == VK_FORMAT_A1R5G5B5_UNORM_PACK16)
+            image_info.flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
     }
     else if (!(desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && format->type == VKD3D_FORMAT_TYPE_TYPELESS)
     {
@@ -3358,6 +3360,7 @@ bool vkd3d_create_texture_view(struct d3d12_device *device, uint32_t magic, VkIm
     object->v.info.texture.miplevel_idx = desc->miplevel_idx;
     object->v.info.texture.layer_idx = desc->layer_idx;
     object->v.info.texture.layer_count = desc->layer_count;
+    object->v.info.texture.packed_b5 = false;
     *view = object;
     return true;
 }
@@ -3758,6 +3761,7 @@ static void vkd3d_create_texture_uav(struct d3d12_desc *descriptor,
         const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc)
 {
     struct vkd3d_texture_view_desc vkd3d_desc;
+    bool packed_b5;
 
     if (!init_default_texture_view_desc(&vkd3d_desc, resource, desc ? desc->Format : 0))
         return;
@@ -3816,8 +3820,16 @@ static void vkd3d_create_texture_uav(struct d3d12_desc *descriptor,
         }
     }
 
-    vkd3d_create_texture_view(device, VKD3D_DESCRIPTOR_MAGIC_UAV, resource->u.vk_image, &vkd3d_desc,
-            &descriptor->s.u.view);
+    packed_b5 = device->vk_info.packed_b5_uav
+            && (resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            && resource->format->vk_format == VK_FORMAT_A1R5G5B5_UNORM_PACK16
+            && vkd3d_desc.format->vk_format == VK_FORMAT_A1R5G5B5_UNORM_PACK16;
+    if (packed_b5)
+        vkd3d_desc.format = vkd3d_get_format(device, DXGI_FORMAT_R16_UINT, false);
+
+    if (vkd3d_create_texture_view(device, VKD3D_DESCRIPTOR_MAGIC_UAV, resource->u.vk_image, &vkd3d_desc,
+            &descriptor->s.u.view))
+        descriptor->s.u.view->v.info.texture.packed_b5 = packed_b5;
 }
 
 void d3d12_desc_create_uav(struct d3d12_desc *descriptor, struct d3d12_device *device,

@@ -169,6 +169,7 @@ struct vkd3d_vulkan_info
     bool tessellation_shaders;
 
     bool uav_read_without_format;
+    bool packed_b5_uav;
 
     bool vertex_attrib_zero_divisor;
     unsigned int max_vertex_attrib_divisor;
@@ -634,6 +635,7 @@ struct vkd3d_resource_view
             unsigned int miplevel_idx;
             unsigned int layer_idx;
             unsigned int layer_count;
+            bool packed_b5;
         } texture;
     } info;
 };

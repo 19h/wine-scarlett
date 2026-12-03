@@ -191,6 +191,8 @@ use the full capture replay with its original command buffers and temporal state
 For repeated runs, apply `renderdoc-replay-pipeline-cache.diff` and set
 `RDOC_XS_REPLAY_PIPELINE_CACHE` to a writable file in the scene directory. The
 replay can reuse driver-compiled graphics and compute pipelines from that file.
+It retains up to 1 GiB of pipeline data and logs the required size if the driver
+produces a larger cache.
 
 ### Prepare a Wine pipeline cache offline
 

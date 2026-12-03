@@ -305,6 +305,15 @@ enum xs_desc_kind
     XS_DESC_SAMPLER,
 };
 
+struct xs_typed_view
+{
+    ID3D12Resource *resource;
+    UINT64 first_element; /* mip index for an R64_UINT image alias */
+    UINT32 count;
+    DXGI_FORMAT format;
+    UINT32 component_mapping; /* UINT_MAX for a UAV */
+};
+
 struct xs_desc_entry
 {
     enum xs_desc_kind   kind;
@@ -324,7 +333,7 @@ struct xs_desc_entry
     UINT32              elem_stride;
     UINT32              slot_meta; /* packed XS_SLOT_META_RAW / XS_SLOT_META_TYPED */
     UINT32              buffer_records; /* Scarlett V# NUM_RECORDS, in bytes for raw views */
-    UINT32              typed_src_slot; /* 1-based slot in dev->typed_src_heap (0 = not typed) */
+    struct xs_typed_view typed_view;    /* copied with the primary descriptor */
     UINT8               typed_tclass;   /* XS_TCLASS_* */
     UINT32              srv_buf_flags;
     UINT32              srv_comp_map;
@@ -369,16 +378,6 @@ struct xs_desc_entry
  * for raw buffer slots and R64_UINT storage views for paired-word image atomics. */
 #define XS_DESC_TYPED_BASE       868352u
 #define XS_DESC_TYPED_SLOTS      131071u
-#define XS_TYPED_SRC_CAP         131072u /* device-wide CPU-only alternate view source ring */
-
-struct xs_typed_view
-{
-    ID3D12Resource *resource;
-    UINT64 first_element; /* mip index for an R64_UINT image alias */
-    UINT32 count;
-    DXGI_FORMAT format;
-    UINT32 component_mapping; /* UINT_MAX for a UAV */
-};
 
 struct xs_typed_twin
 {
@@ -634,13 +633,6 @@ struct xs_device
     struct xs_texture_view_page *texture_view_pages;
     struct xs_texture_view *free_texture_views;
     struct xs_texture_view *null_texture_views;
-
-    /* Non-shader-visible CPU descriptor ring holding native hardware typed VkBufferViews */
-    ID3D12DescriptorHeap       *typed_src_heap;
-    D3D12_CPU_DESCRIPTOR_HANDLE typed_src_cpu_start;
-    UINT32                      typed_src_inc;
-    LONG                        typed_src_next;
-    struct xs_typed_view       *typed_src_views;
 
     /* Null CBV buffer for m_NullConstantBufferAddress */
     ID3D12Resource       *null_cbv_res;

@@ -365,46 +365,6 @@ static UINT8 xs_dxgi_tex_tclass(DXGI_FORMAT fmt)
     }
 }
 
-static bool xs_ensure_typed_src_heap_locked(struct xs_device *dev)
-{
-    D3D12_DESCRIPTOR_HEAP_DESC hd;
-    if (!dev || !dev->host_dev) return false;
-    if (dev->typed_src_heap) return true;
-    memset(&hd, 0, sizeof(hd));
-    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = XS_TYPED_SRC_CAP;
-    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
-    if (FAILED(ID3D12Device2_CreateDescriptorHeap(dev->host_dev, &hd, &IID_ID3D12DescriptorHeap,
-            (void **)&dev->typed_src_heap)) || !dev->typed_src_heap)
-        return false;
-    dev->typed_src_views = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
-            XS_TYPED_SRC_CAP * sizeof(*dev->typed_src_views));
-    if (!dev->typed_src_views)
-    {
-        ID3D12DescriptorHeap_Release(dev->typed_src_heap);
-        dev->typed_src_heap = NULL;
-        return false;
-    }
-    dev->typed_src_cpu_start = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(dev->typed_src_heap);
-    dev->typed_src_inc = ID3D12Device2_GetDescriptorHandleIncrementSize(dev->host_dev,
-            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    return true;
-}
-
-/* Allocate (or reuse) a 1-based slot in dev->typed_src_heap under dev->desc_lock. Returns 0 on failure. */
-static UINT32 xs_typed_src_alloc_locked(struct xs_device *dev, UINT32 reuse_slot,
-        D3D12_CPU_DESCRIPTOR_HANDLE *dst_out)
-{
-    UINT32 slot;
-    if (!xs_ensure_typed_src_heap_locked(dev)) return 0u;
-    if (reuse_slot >= 1u && reuse_slot <= XS_TYPED_SRC_CAP)
-        slot = reuse_slot;
-    else
-        slot = (((UINT32)InterlockedIncrement(&dev->typed_src_next) - 1u) % XS_TYPED_SRC_CAP) + 1u;
-    dst_out->ptr = dev->typed_src_cpu_start.ptr + (SIZE_T)(slot - 1u) * dev->typed_src_inc;
-    return slot;
-}
-
 enum { XS_TYPED_TWIN_BUCKETS = 1u << 17 };
 
 static UINT32 xs_typed_view_hash(const struct xs_typed_view *view)
@@ -471,26 +431,22 @@ static UINT32 xs_desc_allocate_twin(struct xs_desc_heap *h)
     return 0;
 }
 
-/* Install an alternate hardware view from dev->typed_src_heap[typed_src_slot-1] into dst_heap's
- * shader-visible twin pool [XS_DESC_TYPED_BASE, XS_DESC_TYPED_BASE + XS_DESC_TYPED_SLOTS) and return the
- * packed XS_SLOT_META_* word for XS_DESC_STRIDE_SLOT. */
+/* A byte copy of a guest descriptor can outlive its original slot. Keep the alternate view
+ * with the copied descriptor and install it only when a shader-visible slot needs it. */
 static UINT32 xs_desc_install_twin_locked(struct xs_device *dev, struct xs_desc_heap *dst_heap,
-        UINT32 host_idx, UINT32 elem_stride, UINT32 sub_off, UINT32 typed_src_slot, UINT8 typed_tclass)
+        UINT32 host_idx, UINT32 elem_stride, UINT32 sub_off, const struct xs_typed_view *view, UINT8 typed_tclass)
 {
-    D3D12_CPU_DESCRIPTOR_HANDLE hsrc, hdst;
-    const struct xs_typed_view *view;
     struct xs_typed_twin *twin;
     UINT32 bucket, twin_off;
 
     if (typed_tclass == XS_TCLASS_PACKED_B5)
         return XS_SLOT_META_PACKED_B5;
 
-    if (!dst_heap || !dst_heap->stride_buf || !typed_src_slot || !typed_tclass
-            || !dev || !dev->typed_src_heap || typed_src_slot > XS_TYPED_SRC_CAP)
+    if (!dst_heap->stride_buf || !view->resource || !typed_tclass)
     {
         UINT32 meta = XS_SLOT_META_RAW(elem_stride, sub_off, false);
         /* Textures and R32_UINT buffers use the primary descriptor for typed operations. */
-        if (!typed_src_slot && typed_tclass != XS_TCLASS_RAW)
+        if (!view->resource)
             meta |= ((UINT32)(typed_tclass & 3u) << 30);
         return meta;
     }
@@ -498,9 +454,6 @@ static UINT32 xs_desc_install_twin_locked(struct xs_device *dev, struct xs_desc_
     if (host_idx >= (XS_DESC_NULL_PAGE << XS_DESC_PAGE_SHIFT))
         return XS_SLOT_META_RAW(elem_stride, sub_off, false);
 
-    view = &dev->typed_src_views[typed_src_slot - 1u];
-    if (!view->resource)
-        return XS_SLOT_META_RAW(elem_stride, sub_off, false);
     bucket = xs_typed_view_hash(view);
 
     /* A shared twin is immutable until no primary names it and the GPU has finished with it. */
@@ -511,6 +464,7 @@ static UINT32 xs_desc_install_twin_locked(struct xs_device *dev, struct xs_desc_
 
     if (!twin_off)
     {
+        D3D12_CPU_DESCRIPTOR_HANDLE dst;
         ID3D12Resource_AddRef(view->resource);
         twin_off = xs_desc_allocate_twin(dst_heap);
         if (!twin_off)
@@ -526,9 +480,34 @@ static UINT32 xs_desc_install_twin_locked(struct xs_device *dev, struct xs_desc_
         twin->view = *view;
         twin->next = dst_heap->typed_twin_buckets[bucket];
         dst_heap->typed_twin_buckets[bucket] = twin_off;
-        hsrc.ptr = dev->typed_src_cpu_start.ptr + (SIZE_T)(typed_src_slot - 1u) * dev->typed_src_inc;
-        hdst.ptr = dst_heap->host_cpu_start.ptr + (SIZE_T)(XS_DESC_TYPED_BASE + twin_off - 1u) * dst_heap->host_inc;
-        ID3D12Device2_CopyDescriptorsSimple(dev->host_dev, 1, hdst, hsrc, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        dst.ptr = dst_heap->host_cpu_start.ptr + (SIZE_T)(XS_DESC_TYPED_BASE + twin_off - 1u) * dst_heap->host_inc;
+        if (view->component_mapping == UINT_MAX)
+        {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC desc = {0};
+            desc.Format = view->format;
+            if (view->format == WINE_DXGI_FORMAT_R64_UINT_UAV)
+            {
+                desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                desc.Texture2D.MipSlice = (UINT)view->first_element;
+            }
+            else
+            {
+                desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                desc.Buffer.FirstElement = view->first_element;
+                desc.Buffer.NumElements = view->count;
+            }
+            ID3D12Device2_CreateUnorderedAccessView(dev->host_dev, view->resource, NULL, &desc, dst);
+        }
+        else
+        {
+            D3D12_SHADER_RESOURCE_VIEW_DESC desc = {0};
+            desc.Format = view->format;
+            desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            desc.Shader4ComponentMapping = view->component_mapping;
+            desc.Buffer.FirstElement = view->first_element;
+            desc.Buffer.NumElements = view->count;
+            ID3D12Device2_CreateShaderResourceView(dev->host_dev, view->resource, &desc, dst);
+        }
     }
     if (dst_heap->typed_twin_slot[host_idx] != twin_off)
     {
@@ -540,9 +519,6 @@ static UINT32 xs_desc_install_twin_locked(struct xs_device *dev, struct xs_desc_
     return XS_SLOT_META_TYPED(elem_stride, sub_off, twin_off, typed_tclass);
 }
 
-/* Stage live CPU bytes of an unmapped CreatePlacedResourceX / CreatePlacedShaderResourceViewX
- * buffer SRV at exact Scarlett VA `src_va` into the 256MB host UMA transient ring and bind a raw R32_UINT VkBufferView,
- * plus an optional hardware typed VkBufferView in dev->typed_src_heap for typed formats. */
 static inline UINT32 xs_desc_host_pool_gen(const struct xs_desc_heap *h, UINT32 host_idx)
 {
     if (!h) return 0u;
@@ -559,7 +535,7 @@ static inline UINT32 xs_desc_host_pool_gen(const struct xs_desc_heap *h, UINT32 
 static bool xs_create_staged_buf_srv(struct xs_device *dev, UINT64 src_va, UINT64 byte_len,
         DXGI_FORMAT fmt, UINT32 stride, UINT32 buf_flags,
         UINT32 comp_map, D3D12_CPU_DESCRIPTOR_HANDLE host_dst, UINT32 *out_sub_off,
-        UINT32 reuse_typed_src, UINT32 *out_typed_src, UINT8 *out_tclass,
+        struct xs_typed_view *out_view, UINT8 *out_tclass,
         UINT64 prev_va, UINT32 prev_sz, bool *out_unchanged,
         UINT64 *out_staged_va, UINT32 *out_staged_sz)
 {
@@ -572,7 +548,7 @@ static bool xs_create_staged_buf_srv(struct xs_device *dev, UINT64 src_va, UINT6
     UINT8 tclass;
 
     if (out_sub_off) *out_sub_off = 0;
-    if (out_typed_src) *out_typed_src = 0;
+    if (out_view) *out_view = (struct xs_typed_view){0};
     if (out_tclass) *out_tclass = XS_TCLASS_RAW;
     if (out_unchanged) *out_unchanged = false;
     if (out_staged_va) *out_staged_va = 0;
@@ -632,29 +608,14 @@ static bool xs_create_staged_buf_srv(struct xs_device *dev, UINT64 src_va, UINT6
     tclass = (!stride && !(buf_flags & D3D12_BUFFER_SRV_FLAG_RAW)) ? xs_dxgi_to_tclass(fmt, false) : XS_TCLASS_RAW;
     if (fmt == DXGI_FORMAT_R32_UINT && tclass == XS_TCLASS_UINT && !sub_off && !(byte_len & 3) && out_tclass)
         *out_tclass = XS_TCLASS_UINT;
-    else if (tclass != XS_TCLASS_RAW && out_typed_src && out_tclass)
+    else if (tclass != XS_TCLASS_RAW && out_view && out_tclass)
     {
         UINT32 elem_bytes = xs_dxgi_format_bytes(fmt);
         if (elem_bytes && (staged_off % 16ull) == 0 && (staged_off % elem_bytes) == 0 && byte_len >= elem_bytes)
         {
-            D3D12_CPU_DESCRIPTOR_HANDLE tdst;
-            UINT32 tslot = xs_typed_src_alloc_locked(dev, reuse_typed_src, &tdst);
-            if (tslot)
-            {
-                D3D12_SHADER_RESOURCE_VIEW_DESC tdesc;
-                memset(&tdesc, 0, sizeof(tdesc));
-                tdesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-                tdesc.Shader4ComponentMapping = comp_map ? comp_map : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                tdesc.Format = fmt;
-                tdesc.Buffer.FirstElement = staged_off / elem_bytes;
-                tdesc.Buffer.NumElements = (UINT)(byte_len / elem_bytes);
-                if (!tdesc.Buffer.NumElements) tdesc.Buffer.NumElements = 1;
-                ID3D12Device2_CreateShaderResourceView(dev->host_dev, backing, &tdesc, tdst);
-                dev->typed_src_views[tslot - 1u] = (struct xs_typed_view){backing, tdesc.Buffer.FirstElement,
-                        tdesc.Buffer.NumElements, tdesc.Format, tdesc.Shader4ComponentMapping};
-                *out_typed_src = tslot;
-                *out_tclass = tclass;
-            }
+            *out_view = (struct xs_typed_view){backing, staged_off / elem_bytes,
+                    (UINT)(byte_len / elem_bytes), fmt, sdesc.Shader4ComponentMapping};
+            *out_tclass = tclass;
         }
     }
     return true;
@@ -943,7 +904,7 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
             staged_size = size;
         }
         else if (!xs_create_staged_buf_srv(dev, va, size, fmt, stride, flags, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                dst, &sub, 0, NULL, NULL, same ? de->staged_host_va : 0, de->staged_host_sz,
+                dst, &sub, NULL, NULL, same ? de->staged_host_va : 0, de->staged_host_sz,
                 &unchanged, &staged, &staged_size))
         {
             D3D12_SHADER_RESOURCE_VIEW_DESC null_view = {0};
@@ -1012,7 +973,7 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
                 de->gpu_va = cbv_va;
                 de->size_bytes = cbv_sz;
                 de->elem_stride = 16u;
-                de->typed_src_slot = 0u;
+                de->typed_view = (struct xs_typed_view){0};
                 de->typed_tclass = XS_TCLASS_RAW;
                 de->slot_meta = XS_SLOT_META_RAW(16u, 0u, true);
                 de->is_buf_srv = false;
@@ -1075,7 +1036,8 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
                 }
                 else if (de->kind == XS_DESC_SRV && de->is_buf_srv && de->gpu_va && de->size_bytes)
                 {
-                    UINT32 sub_off = 0, tslot = 0, new_sz = 0;
+                    UINT32 sub_off = 0, new_sz = 0;
+                    struct xs_typed_view view;
                     UINT64 new_va = 0;
                     UINT64 prev_va = (cur_pool_gen != 0 && de->staged_host_idx == host_idx
                             && de->staged_pool_gen == cur_pool_gen) ? de->staged_host_va : 0;
@@ -1083,7 +1045,7 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
                     bool unchanged = false;
                     if (xs_create_staged_buf_srv(dev, de->gpu_va, de->size_bytes, de->format,
                             de->srv_stride, de->srv_buf_flags, de->srv_comp_map, hdst, &sub_off,
-                            de->typed_src_slot, &tslot, &tclass, prev_va, de->staged_host_sz,
+                            &view, &tclass, prev_va, de->staged_host_sz,
                             &unchanged, &new_va, &new_sz))
                     {
                         if (unchanged)
@@ -1092,10 +1054,10 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
                         de->staged_host_sz = new_sz;
                         de->staged_host_idx = host_idx;
                         de->staged_pool_gen = cur_pool_gen;
-                        de->typed_src_slot = tslot;
+                        de->typed_view = view;
                         de->typed_tclass = tclass;
                         de->slot_meta = xs_desc_install_twin_locked(dev, dst_heap, host_idx,
-                                de->elem_stride, sub_off, tslot, tclass);
+                                de->elem_stride, sub_off, &de->typed_view, tclass);
                         xs_desc_set_slot_meta(dst_heap, host_idx, de->slot_meta, de->buffer_records);
                     }
                 }
@@ -1109,7 +1071,8 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
             {
                 const struct xs_desc_entry *se = &sh->entries[src_idx];
                 D3D12_CPU_DESCRIPTOR_HANDLE hdst, hsrc;
-                UINT32 restaged_sub_off = 0, restaged_tslot = 0, new_staged_sz = 0;
+                UINT32 restaged_sub_off = 0, new_staged_sz = 0;
+                struct xs_typed_view restaged_view;
                 UINT64 new_staged_va = 0;
                 UINT8 restaged_tclass = XS_TCLASS_RAW;
                 bool did_restage = false, unchanged = false;
@@ -1156,7 +1119,7 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
                             && de->srv_buf_flags == se->srv_buf_flags && de->srv_comp_map == se->srv_comp_map);
                     if (xs_create_staged_buf_srv(dev, se->gpu_va, se->size_bytes, se->format,
                             se->srv_stride, se->srv_buf_flags, se->srv_comp_map, hdst, &restaged_sub_off,
-                            can_reuse_srv ? de->typed_src_slot : 0u, &restaged_tslot, &restaged_tclass,
+                            &restaged_view, &restaged_tclass,
                             can_reuse_srv ? de->staged_host_va : 0, de->staged_host_sz,
                             &unchanged, &new_staged_va, &new_staged_sz))
                     {
@@ -1195,12 +1158,12 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
                 de->buffer_records = se->buffer_records;
                 de->srv_stride = se->srv_stride;
                 de->elem_stride = se->elem_stride;
-                de->typed_src_slot = did_restage ? restaged_tslot : se->typed_src_slot;
+                de->typed_view = did_restage ? restaged_view : se->typed_view;
                 de->typed_tclass   = did_restage ? restaged_tclass : se->typed_tclass;
                 if (se->kind == XS_DESC_CBV)
                 {
                     UINT32 st = de->elem_stride ? de->elem_stride : 16u;
-                    de->typed_src_slot = 0u;
+                    de->typed_view = (struct xs_typed_view){0};
                     de->typed_tclass = XS_TCLASS_RAW;
                     de->slot_meta = XS_SLOT_META_RAW(st, 0u, true);
                 }
@@ -1208,7 +1171,7 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
                 {
                     UINT32 sub_off = did_restage ? restaged_sub_off : ((se->slot_meta >> 14) & 3u);
                     de->slot_meta = xs_desc_install_twin_locked(dev, dst_heap, host_idx,
-                            de->elem_stride, sub_off, de->typed_src_slot, de->typed_tclass);
+                            de->elem_stride, sub_off, &de->typed_view, de->typed_tclass);
                 }
                 de->srv_buf_flags = se->srv_buf_flags;
                 de->srv_comp_map = se->srv_comp_map;
@@ -1259,7 +1222,7 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
                 de->gpu_va = raw_va;
                 de->size_bytes = aligned_sz;
                 de->elem_stride = stride ? stride : 16u;
-                de->typed_src_slot = 0u;
+                de->typed_view = (struct xs_typed_view){0};
                 de->typed_tclass = XS_TCLASS_RAW;
                 de->slot_meta = XS_SLOT_META_RAW(de->elem_stride, 0u, true);
                 de->staged_host_va = cbv.BufferLocation;
@@ -2401,16 +2364,6 @@ void xs_device_release_detached_heaps(struct xs_device *dev)
         xs_priv_destroy(&h->priv);
         HeapFree(GetProcessHeap(), 0, h);
     }
-    if (dev->typed_src_heap)
-    {
-        ID3D12DescriptorHeap_Release(dev->typed_src_heap);
-        dev->typed_src_heap = NULL;
-    }
-    if (dev->typed_src_views)
-    {
-        HeapFree(GetProcessHeap(), 0, dev->typed_src_views);
-        dev->typed_src_views = NULL;
-    }
 }
 
 static bool xs_desc_resolve_or_alloc_cpu(struct xs_device *dev, D3D12_CPU_DESCRIPTOR_HANDLE dst,
@@ -2494,7 +2447,8 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
     const D3D12_SHADER_RESOURCE_VIEW_DESC *pdesc = NULL;
     bool staged = false;
     UINT64 buf_src_va = 0, buf_byte_len = 0;
-    UINT32 srv_sub_off = 0u, srv_typed_src = 0u, prev_typed_src = 0u;
+    UINT32 srv_sub_off = 0;
+    struct xs_typed_view typed_view = {0};
     UINT8 srv_tclass = XS_TCLASS_RAW;
     DXGI_FORMAT orig_srv_fmt = DXGI_FORMAT_UNKNOWN;
     BYTE *detached_ptr = NULL;
@@ -2536,14 +2490,13 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
     }
 
     EnterCriticalSection(&dev->desc_lock);
-    prev_typed_src = (!snap_h && !h->is_detached) ? h->entries[idx].typed_src_slot : 0u;
     h->entries[idx].is_buf_srv = false;
     h->entries[idx].persistent_raw_srv = false;
     h->entries[idx].gpu_va = 0;
     h->entries[idx].size_bytes = 0;
     h->entries[idx].buffer_records = 0;
     h->entries[idx].elem_stride = 4u;
-    h->entries[idx].typed_src_slot = 0u;
+    h->entries[idx].typed_view = (struct xs_typed_view){0};
     h->entries[idx].typed_tclass = XS_TCLASS_RAW;
     h->entries[idx].staged_host_va = 0;
     h->entries[idx].staged_host_sz = 0;
@@ -2589,8 +2542,7 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
         if (pdesc->Buffer.NumElements && res && res->host_res && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
                 && (!placed_va || (res->xbox_va && placed_va >= res->xbox_va && placed_va < res->xbox_va + res->desc.Width)))
         {
-            /* Primary view: raw R32_TYPELESS (VK_FORMAT_R32_UINT) for SMEM / untyped MUBUF / MTBUF loads.
-             * For typed buffer formats, also create a native hardware typed VkBufferView twin in dev->typed_src_heap. */
+            /* SMEM and untyped buffer loads use the raw R32_TYPELESS primary view. */
             UINT64 va_off = (placed_va && res->xbox_va) ? (placed_va - res->xbox_va) : 0;
             UINT64 byte_off = va_off + pdesc->Buffer.FirstElement * (UINT64)elem_bytes;
             UINT64 byte_len = (UINT64)pdesc->Buffer.NumElements * (UINT64)elem_bytes;
@@ -2622,23 +2574,9 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
             else if (req_tclass != XS_TCLASS_RAW && (byte_off % 16ull) == 0 && (byte_off % elem_bytes) == 0
                     && byte_len >= elem_bytes)
             {
-                D3D12_CPU_DESCRIPTOR_HANDLE tdst;
-                UINT32 tslot = xs_typed_src_alloc_locked(dev, prev_typed_src, &tdst);
-                if (tslot)
-                {
-                    D3D12_SHADER_RESOURCE_VIEW_DESC tdesc = *pdesc;
-                    tdesc.Format = orig_srv_fmt;
-                    tdesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
-                    tdesc.Buffer.StructureByteStride = 0;
-                    tdesc.Buffer.FirstElement = byte_off / elem_bytes;
-                    tdesc.Buffer.NumElements = (UINT)(byte_len / elem_bytes);
-                    if (!tdesc.Buffer.NumElements) tdesc.Buffer.NumElements = 1;
-                    ID3D12Device2_CreateShaderResourceView(dev->host_dev, res->host_res, &tdesc, tdst);
-                    dev->typed_src_views[tslot - 1u] = (struct xs_typed_view){res->host_res, tdesc.Buffer.FirstElement,
-                            tdesc.Buffer.NumElements, tdesc.Format, tdesc.Shader4ComponentMapping};
-                    srv_typed_src = tslot;
-                    srv_tclass = req_tclass;
-                }
+                typed_view = (struct xs_typed_view){res->host_res, byte_off / elem_bytes,
+                        (UINT)(byte_len / elem_bytes), orig_srv_fmt, pdesc->Shader4ComponentMapping};
+                srv_tclass = req_tclass;
             }
 
             h->entries[idx].gpu_va = (placed_va ? placed_va : res->xbox_va) + pdesc->Buffer.FirstElement * (UINT64)elem_bytes;
@@ -2681,7 +2619,7 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
             staged = xs_create_staged_buf_srv(dev, buf_src_va, buf_byte_len, pdesc->Format,
                     pdesc->Buffer.StructureByteStride, pdesc->Buffer.Flags,
                     pdesc->Shader4ComponentMapping, host_dst, &srv_sub_off,
-                    prev_typed_src, &srv_typed_src, &srv_tclass,
+                    &typed_view, &srv_tclass,
                     0, 0, NULL, &staged_va, &staged_sz);
             if (staged && staged_va)
             {
@@ -2719,7 +2657,7 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
         ID3D12Device2_CreateConstantBufferView(dev->host_dev, NULL, host_dst);
     }
 
-    if (!srv_typed_src && srv_tclass == XS_TCLASS_RAW)
+    if (srv_tclass == XS_TCLASS_RAW)
     {
         bool is_tex_srv = (pdesc && pdesc->ViewDimension != D3D12_SRV_DIMENSION_UNKNOWN
                 && pdesc->ViewDimension != D3D12_SRV_DIMENSION_BUFFER)
@@ -2737,10 +2675,10 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
     h->entries[idx].kind = XS_DESC_SRV;
     h->entries[idx].res = res;
     h->entries[idx].format = desc ? orig_srv_fmt : (res ? res->desc.Format : DXGI_FORMAT_UNKNOWN);
-    h->entries[idx].typed_src_slot = srv_typed_src;
+    h->entries[idx].typed_view = typed_view;
     h->entries[idx].typed_tclass = srv_tclass;
     h->entries[idx].slot_meta = xs_desc_install_twin_locked(dev, h, host_idx,
-            h->entries[idx].elem_stride, srv_sub_off, srv_typed_src, srv_tclass);
+            h->entries[idx].elem_stride, srv_sub_off, &typed_view, srv_tclass);
     if (res && res->is_raw_placed)
     {
         enum xs_raw_at at = h->is_detached ? XS_RAW_AT_DETACHED
@@ -3020,19 +2958,17 @@ static ID3D12Resource *xs_ensure_depth_uav_twin_locked(struct xs_device *dev, st
     return *slot;
 }
 
-static UINT32 xs_desc_create_atomic64_alias(struct xs_device *dev, struct xs_resource *res,
-        const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc, UINT32 reuse_slot)
+static void xs_desc_get_atomic64_alias(struct xs_device *dev, struct xs_resource *res,
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc, struct xs_typed_view *view)
 {
-    D3D12_UNORDERED_ACCESS_VIEW_DESC alias = {0};
-    D3D12_CPU_DESCRIPTOR_HANDLE dst;
     D3D12_RESOURCE_DESC host_desc;
-    UINT32 slot;
+    UINT mip = 0;
 
     if (!res || !res->host_res || !xs_host_has_image_atomic64(dev->host_dev))
-        return 0;
+        return;
     if (desc && desc->ViewDimension != D3D12_UAV_DIMENSION_UNKNOWN
             && (desc->ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2D || desc->Texture2D.PlaneSlice))
-        return 0;
+        return;
 
     host_desc = ID3D12Resource_GetDesc(res->host_res);
     if (host_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -3041,19 +2977,11 @@ static UINT32 xs_desc_create_atomic64_alias(struct xs_device *dev, struct xs_res
             || !(host_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
             || (host_desc.Format != DXGI_FORMAT_R32G32_TYPELESS && host_desc.Format != DXGI_FORMAT_R32G32_UINT
                 && host_desc.Format != DXGI_FORMAT_R32G32_SINT && host_desc.Format != DXGI_FORMAT_R32G32_FLOAT))
-        return 0;
+        return;
 
-    if (!(slot = xs_typed_src_alloc_locked(dev, reuse_slot, &dst)))
-        return 0;
-
-    alias.Format = WINE_DXGI_FORMAT_R64_UINT_UAV;
-    alias.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     if (desc && desc->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D)
-        alias.Texture2D.MipSlice = desc->Texture2D.MipSlice;
-    ID3D12Device2_CreateUnorderedAccessView(dev->host_dev, res->host_res, NULL, &alias, dst);
-    dev->typed_src_views[slot - 1] = (struct xs_typed_view){res->host_res, alias.Texture2D.MipSlice,
-            1, alias.Format, UINT_MAX};
-    return slot;
+        mip = desc->Texture2D.MipSlice;
+    *view = (struct xs_typed_view){res->host_res, mip, 1, WINE_DXGI_FORMAT_R64_UINT_UAV, UINT_MAX};
 }
 
 static void xs_desc_create_uav_ex(struct xs_device *dev, struct xs_resource *res, struct xs_resource *counter,
@@ -3144,8 +3072,8 @@ static void xs_desc_create_uav_ex(struct xs_device *dev, struct xs_resource *res
     EnterCriticalSection(&dev->desc_lock);
     {
         UINT8 uav_twin_kind = 0, uav_tclass = XS_TCLASS_RAW;
-        UINT32 uav_typed_src = 0u, records = 0u;
-        UINT32 prev_typed_src = (!snap_h && !h->is_detached) ? h->entries[idx].typed_src_slot : 0u;
+        UINT32 records = 0u;
+        struct xs_typed_view typed_view = {0};
         DXGI_FORMAT stored_fmt = desc ? orig_uav_fmt : (res ? res->desc.Format : DXGI_FORMAT_UNKNOWN);
 
         if (!res && pdesc)
@@ -3291,29 +3219,15 @@ static void xs_desc_create_uav_ex(struct xs_device *dev, struct xs_resource *res
                     && (uav_byte_off % 16ull) == 0 && (uav_byte_off % uav_elem_stride) == 0
                     && uav_byte_len >= uav_elem_stride)
             {
-                D3D12_CPU_DESCRIPTOR_HANDLE tdst;
-                UINT32 tslot = xs_typed_src_alloc_locked(dev, prev_typed_src, &tdst);
-                if (tslot)
-                {
-                    D3D12_UNORDERED_ACCESS_VIEW_DESC tdesc;
-                    memset(&tdesc, 0, sizeof(tdesc));
-                    tdesc.Format = orig_uav_fmt;
-                    tdesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-                    tdesc.Buffer.FirstElement = uav_byte_off / uav_elem_stride;
-                    tdesc.Buffer.NumElements = (UINT)(uav_byte_len / uav_elem_stride);
-                    if (!tdesc.Buffer.NumElements) tdesc.Buffer.NumElements = 1;
-                    ID3D12Device2_CreateUnorderedAccessView(dev->host_dev, res->host_res, NULL, &tdesc, tdst);
-                    dev->typed_src_views[tslot - 1u] = (struct xs_typed_view){res->host_res, tdesc.Buffer.FirstElement,
-                            tdesc.Buffer.NumElements, tdesc.Format, UINT_MAX};
-                    uav_typed_src = tslot;
-                    uav_tclass = req_uav_tclass;
-                }
+                typed_view = (struct xs_typed_view){res->host_res, uav_byte_off / uav_elem_stride,
+                        (UINT)(uav_byte_len / uav_elem_stride), orig_uav_fmt, UINT_MAX};
+                uav_tclass = req_uav_tclass;
             }
         }
         else
             ID3D12Device2_CreateConstantBufferView(dev->host_dev, NULL, host_dst);
 
-        if (!uav_typed_src && uav_tclass == XS_TCLASS_RAW)
+        if (uav_tclass == XS_TCLASS_RAW)
         {
             bool is_tex_uav = (pdesc && pdesc->ViewDimension != D3D12_UAV_DIMENSION_UNKNOWN
                     && pdesc->ViewDimension != D3D12_UAV_DIMENSION_BUFFER)
@@ -3328,8 +3242,8 @@ static void xs_desc_create_uav_ex(struct xs_device *dev, struct xs_resource *res
                 if (eff_fmt == DXGI_FORMAT_R32G32_UINT || eff_fmt == DXGI_FORMAT_R32G32_SINT
                         || eff_fmt == DXGI_FORMAT_R32G32_FLOAT)
                 {
-                    uav_typed_src = xs_desc_create_atomic64_alias(dev, res, pdesc, prev_typed_src);
-                    if (uav_typed_src && eff_fmt == DXGI_FORMAT_R32G32_FLOAT)
+                    xs_desc_get_atomic64_alias(dev, res, pdesc, &typed_view);
+                    if (typed_view.resource && eff_fmt == DXGI_FORMAT_R32G32_FLOAT)
                         uav_tclass = XS_TCLASS_FLOAT;
                 }
                 if (dev->packed_b5_uav && eff_fmt == DXGI_FORMAT_B5G5R5A1_UNORM && res && res->host_res)
@@ -3361,10 +3275,10 @@ static void xs_desc_create_uav_ex(struct xs_device *dev, struct xs_resource *res
             records = (desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW)
                     ? min((UINT64)desc->Buffer.NumElements * 4u, UINT_MAX) : desc->Buffer.NumElements;
         h->entries[idx].buffer_records = records;
-        h->entries[idx].typed_src_slot = uav_typed_src;
+        h->entries[idx].typed_view = typed_view;
         h->entries[idx].typed_tclass = uav_tclass;
         h->entries[idx].slot_meta = xs_desc_install_twin_locked(dev, h, host_idx,
-                uav_elem_stride, uav_sub_off, uav_typed_src, uav_tclass);
+                uav_elem_stride, uav_sub_off, &typed_view, uav_tclass);
         h->entries[idx].gpu_va = placed_va ? placed_va : (res ? res->xbox_va : 0);
         h->entries[idx].format = stored_fmt;
         xs_desc_set_slot_meta(h, host_idx, h->entries[idx].slot_meta, h->entries[idx].buffer_records);
@@ -3624,7 +3538,7 @@ void xs_desc_copy_simple(struct xs_device *dev, UINT count,
             if (de->kind == XS_DESC_CBV)
             {
                 UINT32 st = de->elem_stride ? de->elem_stride : 16u;
-                de->typed_src_slot = 0u;
+                de->typed_view = (struct xs_typed_view){0};
                 de->typed_tclass = XS_TCLASS_RAW;
                 de->slot_meta = XS_SLOT_META_RAW(st, 0u, true);
             }
@@ -3632,7 +3546,7 @@ void xs_desc_copy_simple(struct xs_device *dev, UINT count,
             {
                 UINT32 sub_off = (de->slot_meta >> 14) & 3u;
                 de->slot_meta = xs_desc_install_twin_locked(dev, dh, host_idx,
-                        de->elem_stride, sub_off, de->typed_src_slot, de->typed_tclass);
+                        de->elem_stride, sub_off, &de->typed_view, de->typed_tclass);
             }
             xs_desc_set_slot_meta(dh, host_idx, de->slot_meta, de->buffer_records);
             if (de->staged_host_va)
@@ -3724,7 +3638,7 @@ void xs_desc_copy_simple(struct xs_device *dev, UINT count,
                 if (dkh->entries[dki].kind == XS_DESC_CBV)
                 {
                     UINT32 st = dkh->entries[dki].elem_stride ? dkh->entries[dki].elem_stride : 16u;
-                    dkh->entries[dki].typed_src_slot = 0u;
+                    dkh->entries[dki].typed_view = (struct xs_typed_view){0};
                     dkh->entries[dki].typed_tclass = XS_TCLASS_RAW;
                     dkh->entries[dki].slot_meta = XS_SLOT_META_RAW(st, 0u, true);
                 }
@@ -3733,7 +3647,7 @@ void xs_desc_copy_simple(struct xs_device *dev, UINT count,
                     UINT32 sub_off = (dkh->entries[dki].slot_meta >> 14) & 3u;
                     dkh->entries[dki].slot_meta = xs_desc_install_twin_locked(dev, dkh, host_idx,
                             dkh->entries[dki].elem_stride, sub_off,
-                            dkh->entries[dki].typed_src_slot, dkh->entries[dki].typed_tclass);
+                            &dkh->entries[dki].typed_view, dkh->entries[dki].typed_tclass);
                 }
                 xs_desc_set_slot_meta(dkh, host_idx, dkh->entries[dki].slot_meta, dkh->entries[dki].buffer_records);
                 if (dkh->entries[dki].staged_host_va)

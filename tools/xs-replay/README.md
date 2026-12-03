@@ -161,6 +161,24 @@ Use a [RenderDoc 1.47](https://github.com/baldurk/renderdoc/releases/tag/v1.47)
 build with native Wayland support for the capture. Each RDC stores the GPU
 state at its original frame boundary.
 
+Use `rdc-initial.py` to read image bytes or a device-memory range from that
+boundary without starting Wine or opening a Vulkan device. Given two
+consecutive captures, bytes preserved at the start of the second capture can
+serve as a checkpoint for the first frame's GPU writes. Check that the resource
+survives the present and that the second capture records its initial contents.
+Resource IDs are the captured Vulkan IDs. For a placed buffer, use its bound
+device-memory ID and the binding offset plus the desired offset within the buffer.
+Images are saved in RenderDoc's raw subresource order.
+
+```sh
+python3 tools/xs-replay/rdc-initial.py "$second_capture" \
+    --extract "$image_id" "$scene/saved-image.raw" \
+    --extract "$memory_id:$offset:$size" "$scene/saved-buffer.raw"
+```
+
+The extractor supports LZ4-compressed Vulkan captures from RenderDoc 1.47 and
+uses the local `liblz4.so.1`. Its working memory is independent of capture size.
+
 For large Vulkan captures, apply `renderdoc-spill.diff` to that revision before
 building. It compresses the temporary initial-state files with LZ4. Choose a
 capture directory with space for those files and both finalized RDCs. To enable

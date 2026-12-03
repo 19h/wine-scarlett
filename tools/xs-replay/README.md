@@ -226,10 +226,14 @@ Use the helper's texture inventory to locate the writes to the G-buffer, depth
 and HDR textures. Export a texture at its producer event as raw bytes, PNG or EXR.
 The inventory indices identify textures within each capture. Use
 `--loaded-texture` to export attachments from the completed full-frame replay
-directly after opening the capture.
+directly after opening the capture. With the load-time shader patch, add
+`--replace original.spv replacement.spv` before the texture indices to
+export the same attachments after substituting one captured shader.
 
 ```sh
 "$scene/renderdoc-replay" "$scene/wine_frame193.rdc" --inventory
 "$scene/renderdoc-replay" "$scene/wine_frame193.rdc" --texture 11 4 "$scene/depth.raw"
 "$scene/renderdoc-replay" "$scene/wine_frame193.rdc" --shader 11 fragment "$scene/original.spv"
+"$scene/renderdoc-replay" "$scene/wine_frame193.rdc" --loaded-texture \
+    --replace "$scene/original.spv" "$scene/replacement.spv" 4 "$scene/edited-depth.raw"
 ```

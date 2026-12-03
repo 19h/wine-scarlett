@@ -106,6 +106,9 @@ struct xs_fssm_used_res
     UINT32 view_dim; /* 0=unknown/root, 1=buffer, 2=1D, 4=2D, 5=2DArray, 6=3D, 7=Cube */
 };
 
+#define XS_FSSM_PS_INPUT_FLAT        0x01u
+#define XS_FSSM_PS_INPUT_PACKED_F16  0x10u
+
 struct xs_fssm_ps_input
 {
     UINT8 usage;

@@ -461,6 +461,7 @@ struct spv_ctx
         UINT8            vgpr;
         UINT8            lane;
         UINT32           rsrc1_bits;
+        UINT32           desc_idx_var;
         struct sgpr_prov prov;
     } v_spills[256];
     UINT32 v_spill_count;
@@ -8399,6 +8400,12 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                         {
                             c->prov[in->dst] = c->v_spills[k].prov;
                             c->s_rsrc1_bits[in->dst] = c->v_spills[k].rsrc1_bits;
+                            if (c->prov[in->dst].dyn_idx_var)
+                            {
+                                UINT32 idx_var = get_desc_idx_var(c, in->dst);
+                                store_desc_idx_var(c, idx_var, emit_load(c, c->t_u32, c->v_spills[k].desc_idx_var));
+                                c->prov[in->dst].dyn_idx_var = idx_var;
+                            }
                             break;
                         }
                     }
@@ -8434,24 +8441,25 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 {
                     UINT8 ln = (UINT8)(in->src1 - 128u);
                     UINT32 k;
-                    bool found = false;
                     for (k = 0; k < c->v_spill_count; ++k)
-                    {
                         if (c->v_spills[k].vgpr == (UINT8)dv && c->v_spills[k].lane == ln)
-                        {
-                            c->v_spills[k].prov = c->prov[in->src0];
-                            c->v_spills[k].rsrc1_bits = c->s_rsrc1_bits[in->src0];
-                            found = true;
                             break;
-                        }
-                    }
-                    if (!found && c->v_spill_count < ARRAY_SIZE(c->v_spills))
+                    if (k < ARRAY_SIZE(c->v_spills))
                     {
-                        c->v_spills[c->v_spill_count].vgpr = (UINT8)dv;
-                        c->v_spills[c->v_spill_count].lane = ln;
-                        c->v_spills[c->v_spill_count].prov = c->prov[in->src0];
-                        c->v_spills[c->v_spill_count].rsrc1_bits = c->s_rsrc1_bits[in->src0];
-                        c->v_spill_count++;
+                        UINT32 src_idx_var = c->prov[in->src0].dyn_idx_var;
+                        c->v_spills[k].vgpr = (UINT8)dv;
+                        c->v_spills[k].lane = ln;
+                        c->v_spills[k].prov = c->prov[in->src0];
+                        c->v_spills[k].rsrc1_bits = c->s_rsrc1_bits[in->src0];
+                        if (k == c->v_spill_count)
+                            ++c->v_spill_count;
+                        if (src_idx_var)
+                        {
+                            /* The SGPR can hold a different descriptor by the time the lane is read. */
+                            if (!c->v_spills[k].desc_idx_var)
+                                c->v_spills[k].desc_idx_var = alloc_fn_var(c, c->t_ptr_fn_u32, const_u32(c, 0));
+                            emit_store(c, c->v_spills[k].desc_idx_var, emit_load(c, c->t_u32, src_idx_var));
+                        }
                     }
                 }
                 break;

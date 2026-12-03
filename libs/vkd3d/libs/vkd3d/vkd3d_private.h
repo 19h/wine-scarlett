@@ -156,6 +156,7 @@ struct vkd3d_vulkan_info
     bool EXT_robustness2;
     bool EXT_sampler_filter_minmax;
     bool EXT_shader_demote_to_helper_invocation;
+    bool EXT_shader_image_atomic_int64;
     bool EXT_shader_stencil_export;
     bool EXT_shader_viewport_index_layer;
     bool EXT_subgroup_size_control;

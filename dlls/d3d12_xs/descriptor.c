@@ -471,7 +471,7 @@ static UINT32 xs_desc_allocate_twin(struct xs_desc_heap *h)
     return 0;
 }
 
-/* Install a hardware typed VkBufferView twin from dev->typed_src_heap[typed_src_slot-1] into dst_heap's
+/* Install an alternate hardware view from dev->typed_src_heap[typed_src_slot-1] into dst_heap's
  * shader-visible twin pool [XS_DESC_TYPED_BASE, XS_DESC_TYPED_BASE + XS_DESC_TYPED_SLOTS) and return the
  * packed XS_SLOT_META_* word for XS_DESC_STRIDE_SLOT. */
 static UINT32 xs_desc_install_twin_locked(struct xs_device *dev, struct xs_desc_heap *dst_heap,
@@ -519,7 +519,7 @@ static UINT32 xs_desc_install_twin_locked(struct xs_device *dev, struct xs_desc_
             ID3D12Resource_Release(view->resource);
             ReleaseSRWLockExclusive(&dst_heap->page_lock);
             if (InterlockedIncrement(&warned) <= 4)
-                ERR("Typed buffer descriptor pool exhausted on heap %u at host index %u\n", dst_heap->heap_id, host_idx);
+                ERR("Typed descriptor pool exhausted on heap %u at host index %u\n", dst_heap->heap_id, host_idx);
             return XS_SLOT_META_RAW(elem_stride, sub_off, false);
         }
         twin = &dst_heap->typed_twins[twin_off];
@@ -3024,6 +3024,42 @@ static ID3D12Resource *xs_ensure_depth_uav_twin_locked(struct xs_device *dev, st
     return *slot;
 }
 
+static UINT32 xs_desc_create_atomic64_alias(struct xs_device *dev, struct xs_resource *res,
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc, UINT32 reuse_slot)
+{
+    D3D12_UNORDERED_ACCESS_VIEW_DESC alias = {0};
+    D3D12_CPU_DESCRIPTOR_HANDLE dst;
+    D3D12_RESOURCE_DESC host_desc;
+    UINT32 slot;
+
+    if (!res || !res->host_res || !xs_host_has_image_atomic64(dev->host_dev))
+        return 0;
+    if (desc && desc->ViewDimension != D3D12_UAV_DIMENSION_UNKNOWN
+            && (desc->ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2D || desc->Texture2D.PlaneSlice))
+        return 0;
+
+    host_desc = ID3D12Resource_GetDesc(res->host_res);
+    if (host_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || host_desc.DepthOrArraySize != 1 || host_desc.SampleDesc.Count != 1
+            || host_desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN
+            || !(host_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            || (host_desc.Format != DXGI_FORMAT_R32G32_TYPELESS && host_desc.Format != DXGI_FORMAT_R32G32_UINT
+                && host_desc.Format != DXGI_FORMAT_R32G32_SINT && host_desc.Format != DXGI_FORMAT_R32G32_FLOAT))
+        return 0;
+
+    if (!(slot = xs_typed_src_alloc_locked(dev, reuse_slot, &dst)))
+        return 0;
+
+    alias.Format = WINE_DXGI_FORMAT_R64_UINT_UAV;
+    alias.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    if (desc && desc->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D)
+        alias.Texture2D.MipSlice = desc->Texture2D.MipSlice;
+    ID3D12Device2_CreateUnorderedAccessView(dev->host_dev, res->host_res, NULL, &alias, dst);
+    dev->typed_src_views[slot - 1] = (struct xs_typed_view){res->host_res, alias.Texture2D.MipSlice,
+            1, alias.Format, UINT_MAX};
+    return slot;
+}
+
 static void xs_desc_create_uav_ex(struct xs_device *dev, struct xs_resource *res, struct xs_resource *counter,
         const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc, UINT64 placed_va, UINT64 counter_va,
         D3D12_CPU_DESCRIPTOR_HANDLE dst)
@@ -3293,6 +3329,13 @@ static void xs_desc_create_uav_ex(struct xs_device *dev, struct xs_resource *res
                         ? stored_fmt
                         : (res ? xs_sanitize_format(res->desc.Format) : DXGI_FORMAT_UNKNOWN);
                 uav_tclass = xs_dxgi_tex_tclass(eff_fmt);
+                if (eff_fmt == DXGI_FORMAT_R32G32_UINT || eff_fmt == DXGI_FORMAT_R32G32_SINT
+                        || eff_fmt == DXGI_FORMAT_R32G32_FLOAT)
+                {
+                    uav_typed_src = xs_desc_create_atomic64_alias(dev, res, pdesc, prev_typed_src);
+                    if (uav_typed_src && eff_fmt == DXGI_FORMAT_R32G32_FLOAT)
+                        uav_tclass = XS_TCLASS_FLOAT;
+                }
                 if (dev->packed_b5_uav && eff_fmt == DXGI_FORMAT_B5G5R5A1_UNORM && res && res->host_res)
                 {
                     D3D12_RESOURCE_DESC host_desc = ID3D12Resource_GetDesc(res->host_res);

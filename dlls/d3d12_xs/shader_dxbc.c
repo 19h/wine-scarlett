@@ -494,7 +494,8 @@ static bool parse_fspx_blob(const BYTE *part, SIZE_T part_size, struct xs_fssm_p
     out->cs_rsrc2 = rd_u32(pkt, 0x18);
     out->scratch_size_known = !(out->cs_rsrc2 & 1u);
     out->lds_bytes = ((out->cs_rsrc2 >> 15) & 0x1ffu) * 512u;
-    out->num_vgprs = 64;
+    /* The FSPX packet does not supply a VGPR count. */
+    out->num_vgprs = 0;
     out->num_sgprs = 64;
 
     out->code_dwords = (UINT32)(code_sz / 4);

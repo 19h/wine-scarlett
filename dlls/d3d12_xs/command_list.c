@@ -1649,7 +1649,7 @@ static void xs_dbg_gfx_probe(struct xs_cmd_list *cl)
 {
     static UINT32 want = 0xffffffffu;
     static LONG n_done;
-    const struct xs_desc_heap *h = cl->bound_srv_heap;
+    struct xs_desc_heap *h = cl->bound_srv_heap;
     UINT32 p, k;
     if (want == 0xffffffffu) { const char *e = getenv("XS_GFX_PROBE_TAG"); want = e ? (UINT32)strtoul(e, NULL, 16) : 0; }
     if (!want || !cl->cur_pso || cl->cur_pso->is_compute || !cl->cur_gfx_rs || !h) return;
@@ -2929,9 +2929,7 @@ static void WINAPI xs_cl_SetComputeRootDescriptorTable(struct xs_cmd_list *cl, U
     xs_rec_cl = cl;
     if (xs_desc_resolve_gpu(cl->dev, h, &dh, &desc_idx, &hh))
     {
-        UINT32 host_desc_idx = dh ? xs_desc_host_index(dh, desc_idx) : desc_idx; /* maps + touches the page */
         UINT32 sync_cnt = root_table_sync_count(cl->cur_cmp_rs, idx, 128);
-        (void)host_desc_idx;
         if (idx < 8) { cl->dbg_cmp_tbl_idx[idx] = desc_idx; cl->dbg_cmp_tbl_sync[idx] = sync_cnt; }
         if (dh)
         {
@@ -2956,7 +2954,6 @@ static void WINAPI xs_cl_SetGraphicsRootDescriptorTable(struct xs_cmd_list *cl, 
     xs_rec_cl = cl;
     if (xs_desc_resolve_gpu(cl->dev, h, &dh, &desc_idx, &hh))
     {
-        UINT32 host_desc_idx = dh ? xs_desc_host_index(dh, desc_idx) : desc_idx;
         if (dh)
         {
             xs_stage_cl = cl; /* see xs_cl_SetComputeRootDescriptorTable */
@@ -2987,6 +2984,7 @@ static void WINAPI xs_cl_SetGraphicsRootDescriptorTable(struct xs_cmd_list *cl, 
         record_user_data_const(cl->cur_gfx_rs, cl->gfx_user_data, &cl->gfx_ud_dirty, idx, 0, 1, &desc_idx /* Xbox index: shaders translate paged heaps */);
         if (xs_cl_should_dump(cl) && dh)
         {
+            UINT32 host_desc_idx = (UINT32)((hh.ptr - dh->host_gpu_start.ptr) / dh->host_inc);
             UINT32 k;
             WARN("FDUMP[%I64u] SetGfxRootDescTable param=%u heap=%u type=%u idx=%u host_idx=%u\n",
                     cl->dev->dbg_present_count, idx, dh->heap_id, (UINT)dh->desc.Type, desc_idx, host_desc_idx);

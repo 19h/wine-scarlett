@@ -660,8 +660,8 @@ static UINT32 xs_desc_evict_age(void)
 static void xs_desc_touch_page_locked(struct xs_desc_heap *h, UINT32 page)
 {
     UINT32 index = page - XS_DESC_RING_PAGE0;
-    h->pool_touch[index] = (UINT32)h->dev->dbg_present_count;
-    h->pool_touch_epoch[index] = (UINT64)h->dev->submit_epoch;
+    __atomic_store_n(&h->pool_touch[index], (UINT32)h->dev->dbg_present_count, __ATOMIC_RELEASE);
+    __atomic_store_n(&h->pool_touch_epoch[index], (UINT64)h->dev->submit_epoch, __ATOMIC_RELEASE);
 }
 
 static UINT32 xs_desc_map_page(struct xs_desc_heap *h, UINT32 xpage)
@@ -701,7 +701,7 @@ static UINT32 xs_desc_map_page(struct xs_desc_heap *h, UINT32 xpage)
         if (old >= 1920u && old < 1940u)
             ERR("PAGE_TRACE evict xpage=%u from pool %u at f=%u epoch=%I64u safe=%I64u touch_f=%u touch_e=%I64u\n", old, best,
                     frame, (UINT64)h->dev->submit_epoch, safe_epoch, h->pool_touch[best], h->pool_touch_epoch[best]);
-        h->ring_pt[old] = 0;
+        __atomic_store_n(&h->ring_pt[old], 0, __ATOMIC_RELEASE);
         h->stride_ptr[XS_DESC_STRIDE_SLOT + old] = XS_DESC_NULL_PAGE;
     }
     pp = XS_DESC_RING_PAGE0 + best;
@@ -709,7 +709,6 @@ static UINT32 xs_desc_map_page(struct xs_desc_heap *h, UINT32 xpage)
     xs_desc_touch_page_locked(h, pp);
     if (h->pool_gen && ++h->pool_gen[best] == 0) h->pool_gen[best] = 1u;
     h->pool_cursor = (best + 1u) % XS_DESC_POOL_PAGES;
-    h->ring_pt[xpage] = (UINT16)pp;
     if (xpage >= 1920u && xpage < 1940u)
         ERR("PAGE_TRACE map xpage=%u -> host page %u at f=%u epoch=%I64u\n", xpage, pp, frame, (UINT64)h->dev->submit_epoch);
     /* Clear the host page now (before the caller writes into it): descriptors of the previous owner must
@@ -735,6 +734,7 @@ static UINT32 xs_desc_map_page(struct xs_desc_heap *h, UINT32 xpage)
     h->stride_ptr[XS_DESC_REV_BASE + best] = xpage;
     if (h->pending_pages && h->pending_count < XS_DESC_MAX_XBOX_PAGES)
         h->pending_pages[h->pending_count++] = (UINT16)xpage;
+    __atomic_store_n(&h->ring_pt[xpage], (UINT16)pp, __ATOMIC_RELEASE);
     ReleaseSRWLockExclusive(&h->page_lock);
     return pp;
 }
@@ -782,6 +782,16 @@ UINT32 xs_desc_host_index(struct xs_desc_heap *h, UINT32 xbox_idx)
         if (xbox_idx < XS_DESC_RING_BASE) return xbox_idx;
         xpage = xbox_idx >> XS_DESC_PAGE_SHIFT;
         if (xpage >= XS_DESC_MAX_XBOX_PAGES) return XS_DESC_NULL_PAGE << XS_DESC_PAGE_SHIFT;
+        /* A hit already touched in this frame and submission has nothing to
+         * update. Recheck ownership after reading the physical page's stamps:
+         * eviction can transfer that page, and its stamps, to another owner. */
+        pp = __atomic_load_n(&h->ring_pt[xpage], __ATOMIC_ACQUIRE);
+        if (pp && __atomic_load_n(&h->pool_touch[pp - XS_DESC_RING_PAGE0], __ATOMIC_ACQUIRE)
+                    == (UINT32)h->dev->dbg_present_count
+                && __atomic_load_n(&h->pool_touch_epoch[pp - XS_DESC_RING_PAGE0], __ATOMIC_ACQUIRE)
+                    == (UINT64)h->dev->submit_epoch
+                && pp == __atomic_load_n(&h->ring_pt[xpage], __ATOMIC_ACQUIRE))
+            return (pp << XS_DESC_PAGE_SHIFT) | (xbox_idx & ((1u << XS_DESC_PAGE_SHIFT) - 1u));
         /* Reserve this mapping while its owner is still protected from eviction. */
         AcquireSRWLockExclusive(&h->page_lock);
         pp = h->ring_pt[xpage];

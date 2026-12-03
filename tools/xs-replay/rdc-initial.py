@@ -204,6 +204,7 @@ def read_buffer_bindings(frame, end, kind):
 
 
 def buffer_bindings(capture, resources):
+    remaining = set(resources)
     with capture.open("rb") as source:
         frame = FrameSection(source)
         while frame.position < frame.size:
@@ -212,8 +213,11 @@ def buffer_bindings(capture, resources):
                 return
             if kind in (BIND_BUFFER_MEMORY, BIND_BUFFER_MEMORY_2):
                 for buffer, memory, offset in read_buffer_bindings(frame, end, kind):
-                    if buffer in resources:
+                    if buffer in remaining:
+                        remaining.remove(buffer)
                         yield buffer, memory, offset
+                if not remaining:
+                    return
             frame.seek_forward(end)
             frame.align()
     raise ValueError("No frame scope in capture")

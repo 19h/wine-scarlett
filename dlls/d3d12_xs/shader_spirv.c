@@ -9424,14 +9424,9 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
         const struct sgpr_prov *ip = (in->sbase < MAX_SGPRS) ? &c->prov[in->sbase] : NULL;
         const struct sgpr_prov *sp = (in->ssamp < MAX_SGPRS) ? &c->prov[in->ssamp] : NULL;
         bool img_dyn = (ip && ip->dyn_idx_var != 0);
-        UINT32 heap_idx = img_dyn ? emit_load(c, c->t_u32, ip->dyn_idx_var)
-                                  : (ip ? heap_idx_const(c, ip->static_offset_descs) : const_u32(c, 0));
-        UINT32 slot = 0, half = 0;
+        UINT32 heap_idx, slot = 0, half = 0;
 
-        if (img_dyn) add_decor(c, heap_idx, SpvDecorationNonUniform);
-        if (!ip || (ip->kind != PROV_HEAP_SRV && ip->kind != PROV_HEAP_UAV && !img_dyn))
-            note_zero_fallback(c, XS_GAP_OP_UNKNOWN_IMAGE);
-
+        /* The register-only BVH fallback has no image descriptor to resolve. */
         if (in->op == 0xe6u || in->op == 0xe7u) /* image_bvh_intersect_ray / image_bvh64_intersect_ray */
         {
             static const UINT32 miss_bits[4] = { 0x7f800000u, 0x3f800000u, 0x00000000u, 0x00000000u };
@@ -9445,6 +9440,12 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                         const_u32(c, 0xffffffffu), const_u32(c, miss_bits[k])));
             break;
         }
+
+        heap_idx = img_dyn ? emit_load(c, c->t_u32, ip->dyn_idx_var)
+                           : (ip ? heap_idx_const(c, ip->static_offset_descs) : const_u32(c, 0));
+        if (img_dyn) add_decor(c, heap_idx, SpvDecorationNonUniform);
+        if (!ip || (ip->kind != PROV_HEAP_SRV && ip->kind != PROV_HEAP_UAV && !img_dyn))
+            note_zero_fallback(c, XS_GAP_OP_UNKNOWN_IMAGE);
 
         if ((in->op == 0x60u && c->prog->stage == XS_STAGE_PS && in->dim < 6u)
                 || (in->op >= 0x20u && in->op <= 0x3fu) || (in->op >= 0x68u && in->op <= 0x6fu)

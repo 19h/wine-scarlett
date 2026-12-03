@@ -1,6 +1,7 @@
 /* Build captured Scarlett compute pipelines through Wine's XS device without the title. */
 #define COBJMACROS
 #include <initguid.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -28,12 +29,13 @@ static void *read_blob(const char *path, size_t *size)
     return data;
 }
 
-static BOOL warm_pipeline(ID3D12Device *device, ID3D12RootSignature *signature, const char *path)
+static BOOL warm_pipeline(ID3D12Device *device, ID3D12RootSignature *signature, const char *path,
+        ULONGLONG timeout)
 {
     D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {0};
     struct xs_device *xs = (struct xs_device *)device;
     struct xs_pso *pipeline;
-    ULONGLONG start;
+    ULONGLONG start, last_report, elapsed;
     void *data;
     size_t size;
     BOOL ready;
@@ -61,14 +63,23 @@ static BOOL warm_pipeline(ID3D12Device *device, ID3D12RootSignature *signature, 
     EnterCriticalSection(&xs->precompile_lock);
     WakeAllConditionVariable(&xs->precompile_cv);
     LeaveCriticalSection(&xs->precompile_lock);
-    do
+    last_report = 0;
+    for (;;)
     {
         /* Let the worker release its reference before destroying the device
          * so destruction can flush the Vulkan pipeline cache. */
         ready = InterlockedCompareExchange(&pipeline->compile_done, 0, 0)
                 && InterlockedCompareExchange(&pipeline->hdr.m_RefCount, 0, 0) == 1;
-        if (!ready) Sleep(5);
-    } while (!ready && GetTickCount64() - start < 180000);
+        elapsed = GetTickCount64() - start;
+        if (ready || (timeout && elapsed >= timeout))
+            break;
+        if (elapsed - last_report >= 30000)
+        {
+            fprintf(stderr, "%s still compiling after %llu ms\n", path, elapsed);
+            last_report = elapsed;
+        }
+        Sleep(25);
+    }
 
     ready = ready && pipeline->host_pso != NULL;
     printf("%s %llu ms %s\n", path, GetTickCount64() - start, ready ? "ready" : "failed");
@@ -78,6 +89,8 @@ static BOOL warm_pipeline(ID3D12Device *device, ID3D12RootSignature *signature, 
 
 int main(int argc, char **argv)
 {
+    const char *timeout_value = getenv("XS_WARM_COMPUTE_TIMEOUT_MS");
+    ULONGLONG timeout = 180000;
     ID3D12RootSignature *signature;
     create_device_fn create_device;
     ID3D12Device *device;
@@ -92,6 +105,18 @@ int main(int argc, char **argv)
     {
         fprintf(stderr, "Usage: XS_PRECOMPILE=1 %s ROOT_SIGNATURE COMPUTE_SHADER...\n", argv[0]);
         return 2;
+    }
+    if (timeout_value)
+    {
+        char *end;
+
+        errno = 0;
+        timeout = strtoull(timeout_value, &end, 10);
+        if (*timeout_value < '0' || *timeout_value > '9' || *end || errno == ERANGE)
+        {
+            fprintf(stderr, "XS_WARM_COMPUTE_TIMEOUT_MS must be an unsigned integer\n");
+            return 2;
+        }
     }
     setvbuf(stdout, NULL, _IONBF, 0);
     if (!(module = LoadLibraryW(L"d3d12_xs.dll"))
@@ -122,7 +147,7 @@ int main(int argc, char **argv)
     }
     for (i = 2; i < argc; ++i)
     {
-        if (warm_pipeline(device, signature, argv[i])) continue;
+        if (warm_pipeline(device, signature, argv[i], timeout)) continue;
         status = 1;
         break;
     }

@@ -2559,12 +2559,18 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
         if (!pdesc->Buffer.StructureByteStride && !(pdesc->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW))
             req_tclass = xs_dxgi_to_tclass(pdesc->Format, false);
 
-        if (!res && placed_va && h->ring_pt && idx < XS_DESC_RING_BASE && orig_srv_fmt == DXGI_FORMAT_R16_UINT
+        /* Static bindless views may never be rebound after the transient ring wraps.
+         * Keep CPU-only sources stable too, since the title can copy them into static slots. */
+        if (!res && placed_va && (!h->ring_pt || idx < XS_DESC_RING_BASE) && orig_srv_fmt == DXGI_FORMAT_R16_UINT
                 && !pdesc->Buffer.Flags && !pdesc->Buffer.StructureByteStride && pdesc->Buffer.NumElements
                 && pdesc->Buffer.NumElements <= (4u << 20) / elem_bytes)
         {
             static int enabled = -1;
-            if (enabled < 0) enabled = !!getenv("XS_STABLE_TYPED_SRV");
+            if (enabled < 0)
+            {
+                const char *value = getenv("XS_STABLE_TYPED_SRV");
+                enabled = !value || strcmp(value, "0");
+            }
             if (enabled)
             {
                 UINT64 va = placed_va + pdesc->Buffer.FirstElement * (UINT64)elem_bytes;

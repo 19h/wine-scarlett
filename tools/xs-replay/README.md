@@ -190,7 +190,15 @@ done
 
 Start the application under `renderdoccmd capture`. For a Wine launch wrapper,
 enable child hooks and expose the layer manifest via
-`VK_ADD_IMPLICIT_LAYER_PATH`. Run `renderdoc-capture` to list the local capture
+`VK_ADD_IMPLICIT_LAYER_PATH`. Set `XS_HOLD_MAX_MS=180000` in the Wine launch
+environment for captures with large initial states. RenderDoc can take several
+seconds between submissions while it saves those states. Wine's normal queue
+wait timeout can then release compute work before the graphics pass it needs.
+Check the Wine log for `HELD_TOO_LONG` and nonzero `present` or `age` values
+in `rel_value/flight/present/age` during the recorded frames before using them
+as a rendering baseline.
+
+Run `renderdoc-capture` to list the local capture
 targets and their process IDs. Run it again with the target ID for the title
 process at the desired shot. It requests two frames and prints the finalized
 paths and original frame numbers.

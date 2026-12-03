@@ -4,7 +4,7 @@
    byte uuid[VK_UUID_SIZE];
  };
 
-+static constexpr size_t ReplayPipelineCacheLimit = 512 * 1024 * 1024;
++static constexpr size_t ReplayPipelineCacheLimit = 1024 * 1024 * 1024;
 +
  VulkanShaderCache::VulkanShaderCache(WrappedVulkan *driver)
  {
@@ -29,7 +29,7 @@
 
      if(!m_PipeCacheBlob.empty())
      {
-@@ -475,12 +488,37 @@
+@@ -475,12 +488,40 @@
  {
    if(m_PipelineCache != VK_NULL_HANDLE)
    {
@@ -71,6 +71,9 @@
 +        }
 +      }
 +    }
++    else if(sizeResult == VK_SUCCESS && size > ReplayPipelineCacheLimit)
++      RDCWARN("Vulkan replay pipeline cache is %zu bytes and exceeds the %zu-byte limit", size,
++              ReplayPipelineCacheLimit);
      m_pDriver->vkDestroyPipelineCache(m_Device, m_PipelineCache, NULL);
    }
 --- a/renderdoc/driver/vulkan/wrappers/vk_shader_funcs.cpp

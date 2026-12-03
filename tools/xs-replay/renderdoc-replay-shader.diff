@@ -1,0 +1,60 @@
+--- a/renderdoc/driver/vulkan/wrappers/vk_shader_funcs.cpp
++++ b/renderdoc/driver/vulkan/wrappers/vk_shader_funcs.cpp
+@@ -373,6 +373,26 @@
+   return ret;
+ }
+
++struct VulkanReplayShaderSubstitution
++{
++  const void *original = NULL;
++  size_t originalSize = 0;
++  const uint32_t *replacement = NULL;
++  size_t replacementSize = 0;
++  uint32_t matches = 0;
++};
++
++static VulkanReplayShaderSubstitution replayShaderSubstitution;
++
++extern "C" RENDERDOC_API uint32_t RENDERDOC_CC RENDERDOC_SetVulkanReplayShaderSubstitution(
++    const void *original, size_t originalSize, const void *replacement, size_t replacementSize)
++{
++  const uint32_t matches = replayShaderSubstitution.matches;
++  replayShaderSubstitution = {original, originalSize, static_cast<const uint32_t *>(replacement),
++                              replacementSize, 0};
++  return matches;
++}
++
+ template <typename SerialiserType>
+ bool WrappedVulkan::Serialise_vkCreateShaderModule(SerialiserType &ser, VkDevice device,
+                                                    const VkShaderModuleCreateInfo *pCreateInfo,
+@@ -390,10 +410,20 @@
+   {
+     VkShaderModule sh = VK_NULL_HANDLE;
+
+-    VkShaderModuleCreateInfo patched = CreateInfo;
++    VkShaderModuleCreateInfo replayInfo = CreateInfo;
++    auto &substitution = replayShaderSubstitution;
++    if(substitution.original && substitution.replacement &&
++       substitution.originalSize == CreateInfo.codeSize &&
++       memcmp(CreateInfo.pCode, substitution.original, CreateInfo.codeSize) == 0)
++    {
++      replayInfo.pCode = substitution.replacement;
++      replayInfo.codeSize = substitution.replacementSize;
++      substitution.matches++;
++    }
+
+-    NVAftermath_Shader(ShaderEncoding::SPIRV, CreateInfo.pCode, CreateInfo.codeSize);
++    NVAftermath_Shader(ShaderEncoding::SPIRV, replayInfo.pCode, replayInfo.codeSize);
+
++    VkShaderModuleCreateInfo patched = replayInfo;
+     byte *tempMem = GetTempMemory(GetNextPatchSize(patched.pNext));
+
+     UnwrapNextChain(m_State, "VkShaderModuleCreateInfo", tempMem, (VkBaseInStructure *)&patched);
+@@ -415,6 +445,6 @@
+       {
+         live = GetResourceManager()->WrapResource(ShaderModule, Unwrap(device), sh);
+
+-        m_CreationInfo.m_ShaderModule[live].Init(GetResourceManager(), m_CreationInfo, &CreateInfo);
++        m_CreationInfo.m_ShaderModule[live].Init(GetResourceManager(), m_CreationInfo, &replayInfo);
+       }
+     }

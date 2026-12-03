@@ -166,6 +166,10 @@ building. It compresses the temporary initial-state files with LZ4. Choose a
 capture directory with space for those files and both finalized RDCs. To enable
 spill batches, pass `--opt-soft-memory-limit 768` to `renderdoccmd capture`.
 
+Apply `renderdoc-replay-shader.diff` before building to substitute Vulkan shader
+modules as RenderDoc opens the capture. The baseline and replacement then both
+use the full capture replay with its original command buffers and temporal state.
+
 Build the headless replay helper against the same RenderDoc build. The RenderDoc
 source tree provides the replay headers.
 
@@ -176,7 +180,7 @@ for tool in renderdoc-capture renderdoc-replay; do
         "tools/xs-replay/$tool.cpp" -L "$renderdoc_build/lib" \
         -Wl,-rpath,"$renderdoc_build/lib" \
         -Wl,--export-dynamic-symbol=renderdoc__replay__marker \
-        -lrenderdoc -o "$scene/$tool"
+        -lrenderdoc -ldl -o "$scene/$tool"
 done
 ```
 
@@ -209,8 +213,10 @@ RenderDoc opens and replays the capture. The runner writes opaque RGB PNGs,
 matching the display of the title swapchain. Use
 `--spirv-replacement original.spv replacement.spv` to
 validate and apply a Wine shader change to the same captures. The helper matches
-the recorded shader by its original bytes and saves both images from one open
-capture. Additional baseline runs still open the capture independently.
+the recorded shader by its original bytes. With the shader patch it opens the
+same capture again with the replacement, preserving the full-frame replay path.
+With a stock library it uses RenderDoc's shader replacement API on the open
+capture. Additional baseline runs open the capture independently.
 
 Use the helper's texture inventory to locate the writes to the G-buffer, depth
 and HDR textures. Export a texture at its producer event as raw bytes, PNG or EXR.

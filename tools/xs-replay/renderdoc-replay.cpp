@@ -3,6 +3,7 @@
 #include <charconv>
 #include <cstdio>
 #include <cstring>
+#include <dlfcn.h>
 #include <fstream>
 #include <map>
 #include <string_view>
@@ -34,10 +35,11 @@ static bool read_module(const char *path, bytebuf &bytes)
 {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     const auto size = file.tellg();
-    if (size < 20 || size > 128 * 1024 * 1024)
+    if (size < 20 || size > 128 * 1024 * 1024 || static_cast<size_t>(size) % sizeof(uint32_t))
         return false;
     bytes.resize(static_cast<size_t>(size));
-    return bool(file.seekg(0).read(reinterpret_cast<char *>(bytes.data()), size));
+    return bool(file.seekg(0).read(reinterpret_cast<char *>(bytes.data()), size))
+            && !std::memcmp(bytes.data(), "\x03\x02\x23\x07", 4);
 }
 
 static bool replace_module(IReplayController *controller, const char *before, const char *after)
@@ -251,6 +253,39 @@ static bool save_present(IReplayController *controller, const char *path,
     return status.OK();
 }
 
+using SetVulkanReplayShaderSubstitution = uint32_t (*)(const void *, size_t, const void *, size_t);
+
+static bool compare_loaded_presentations(const char *capture, const char *baseline,
+        const char *edited, const char *before, const char *after, SetVulkanReplayShaderSubstitution set)
+{
+    bytebuf original, candidate;
+    if (!read_module(before, original) || !read_module(after, candidate))
+    {
+        std::fprintf(stderr, "Could not read the shader modules\n");
+        return false;
+    }
+    if (baseline)
+    {
+        auto *controller = open_capture(capture);
+        if (!controller)
+            return false;
+        const bool ok = save_present(controller, baseline, nullptr, nullptr);
+        controller->Shutdown();
+        if (!ok)
+            return false;
+    }
+
+    set(original.data(), original.size(), candidate.data(), candidate.size());
+    auto *controller = open_capture(capture);
+    const unsigned int matches = set(nullptr, 0, nullptr, 0);
+    if (!controller)
+        return false;
+    std::printf("Replaced %u matching shader resources during capture load\n", matches);
+    const bool ok = matches && save_present(controller, edited, nullptr, nullptr);
+    controller->Shutdown();
+    return ok;
+}
+
 static bool parse_number(std::string_view value, uint32_t &number)
 {
     const auto end = value.data() + value.size();
@@ -305,7 +340,15 @@ int main(int argc, char **argv)
     }
     RENDERDOC_InitialiseReplay(GlobalEnvironment(), {});
     bool ok = false;
-    if (auto *controller = open_capture(argv[1]))
+    const bool replace = compare || (!list && !extract && !shader && argc == 5);
+    const auto set = replace ? reinterpret_cast<SetVulkanReplayShaderSubstitution>(
+            dlsym(RTLD_DEFAULT, "RENDERDOC_SetVulkanReplayShaderSubstitution")) : nullptr;
+    if (set)
+    {
+        ok = compare_loaded_presentations(argv[1], compare ? argv[3] : nullptr,
+                argv[compare ? 6 : 2], argv[compare ? 4 : 3], argv[compare ? 5 : 4], set);
+    }
+    else if (auto *controller = open_capture(argv[1]))
     {
         if (list)
         {

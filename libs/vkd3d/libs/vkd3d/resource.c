@@ -18,6 +18,7 @@
  */
 
 #include "vkd3d_private.h"
+#include "wine/d3d12_private.h"
 
 #define VKD3D_NULL_BUFFER_SIZE 16
 #define VKD3D_NULL_VIEW_FORMAT DXGI_FORMAT_R8G8B8A8_UNORM
@@ -3760,10 +3761,30 @@ static void vkd3d_create_texture_uav(struct d3d12_desc *descriptor,
         struct d3d12_device *device, struct d3d12_resource *resource,
         const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc)
 {
+    static const struct vkd3d_format atomic64_format =
+    {
+        WINE_DXGI_FORMAT_R64_UINT_UAV, VK_FORMAT_R64_UINT, 8, 1, 1, 1,
+        VK_IMAGE_ASPECT_COLOR_BIT, 1, VKD3D_FORMAT_TYPE_UINT,
+    };
+    const bool atomic64 = desc && desc->Format == WINE_DXGI_FORMAT_R64_UINT_UAV;
     struct vkd3d_texture_view_desc vkd3d_desc;
     bool packed_b5;
 
-    if (!init_default_texture_view_desc(&vkd3d_desc, resource, desc ? desc->Format : 0))
+    if (atomic64 && (!device->vk_info.EXT_shader_image_atomic_int64
+            || !resource->heap || (resource->flags & VKD3D_RESOURCE_EXTERNAL)
+            || !(resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            || resource->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || resource->desc.DepthOrArraySize != 1 || resource->desc.SampleDesc.Count != 1
+            || resource->desc.Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR || !resource->format
+            || desc->ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2D
+            || desc->u.Texture2D.PlaneSlice
+            || (resource->format->vk_format != VK_FORMAT_R32G32_UINT
+                && resource->format->vk_format != VK_FORMAT_R32G32_SFLOAT
+                && resource->format->vk_format != VK_FORMAT_R32G32_SINT)))
+        return;
+
+    if (!init_default_texture_view_desc(&vkd3d_desc, resource,
+            atomic64 ? DXGI_FORMAT_R32G32_UINT : desc ? desc->Format : 0))
         return;
 
     vkd3d_desc.usage = VK_IMAGE_USAGE_STORAGE_BIT;
@@ -3826,6 +3847,8 @@ static void vkd3d_create_texture_uav(struct d3d12_desc *descriptor,
             && vkd3d_desc.format->vk_format == VK_FORMAT_A1R5G5B5_UNORM_PACK16;
     if (packed_b5)
         vkd3d_desc.format = vkd3d_get_format(device, DXGI_FORMAT_R16_UINT, false);
+    if (atomic64)
+        vkd3d_desc.format = &atomic64_format;
 
     if (vkd3d_create_texture_view(device, VKD3D_DESCRIPTOR_MAGIC_UAV, resource->u.vk_image, &vkd3d_desc,
             &descriptor->s.u.view))

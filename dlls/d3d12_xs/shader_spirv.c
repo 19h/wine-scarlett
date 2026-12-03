@@ -341,6 +341,8 @@ struct spv_ctx
 
     /* Built-in & stage I/O variables */
     UINT32 var_gl_position;
+    UINT32 var_clip_distance, var_cull_distance;
+    UINT32 vs_ccdist_target[2];
     UINT32 var_vertex_id;
     UINT32 var_instance_id;
     UINT32 var_frag_coord;
@@ -793,6 +795,31 @@ static void emit_store(struct spv_ctx *c, UINT32 ptr, UINT32 val)
     spv_op(&c->sec_body, SpvOpStore, 3);
     spv_put(&c->sec_body, ptr);
     spv_put(&c->sec_body, val);
+}
+
+static void emit_distance_export(struct spv_ctx *c, UINT32 var, UINT32 mask,
+        UINT32 base, UINT32 channels, const UINT32 values[4])
+{
+    UINT32 i, index = 0;
+
+    if (!var) return;
+    for (i = 0; i < 8; ++i)
+    {
+        if (!(mask & (1u << i))) continue;
+        if (i >= base && i < base + 4 && (channels & (1u << (i - base))))
+        {
+            UINT32 ptr = alloc_id(c);
+            UINT32 element = const_u32(c, index);
+
+            spv_op(&c->sec_body, SpvOpAccessChain, 5);
+            spv_put(&c->sec_body, c->t_ptr_out_f32);
+            spv_put(&c->sec_body, ptr);
+            spv_put(&c->sec_body, var);
+            spv_put(&c->sec_body, element);
+            emit_store(c, ptr, emit_unop(c, SpvOpBitcast, c->t_f32, values[i - base]));
+        }
+        ++index;
+    }
 }
 
 static UINT32 emit_extract(struct spv_ctx *c, UINT32 tid, UINT32 comp, UINT32 idx)
@@ -10066,15 +10093,20 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
     case GFX10_ENC_EXP:
     {
         UINT32 ch[4], fch[4];
+        UINT32 target = in->exp_target;
+        bool low_distance = c->vs_ccdist_target[0] == target && target >= 13;
+        bool high_distance = c->vs_ccdist_target[1] == target && target >= 13;
         UINT32 k;
         {
-            UINT32 t = in->exp_target;
             bool ps = (c->prog->stage == XS_STAGE_PS);
-            if (t >= 13u && t <= 15u) /* pos1..pos3: clip/cull distances, viewport/layer */
-                note_gap(c, XS_GAP_APPROX, GFX10_ENC_EXP, t);
-            else if (!(t == 9u || t == 12u || (t >= 32u && t < 64u) || (t == 20u && c->prog->stage == XS_STAGE_MS)
-                    || (ps && t <= 8u)))
-                note_gap(c, XS_GAP_UNHANDLED, GFX10_ENC_EXP, t);
+            if (target >= 13u && target <= 15u)
+            {
+                if (!low_distance && !high_distance)
+                    note_gap(c, XS_GAP_APPROX, GFX10_ENC_EXP, target);
+            }
+            else if (!(target == 9u || target == 12u || (target >= 32u && target < 64u)
+                    || (target == 20u && c->prog->stage == XS_STAGE_MS) || (ps && target <= 8u)))
+                note_gap(c, XS_GAP_UNHANDLED, GFX10_ENC_EXP, target);
         }
         if (in->exp_compr)
         {
@@ -10240,6 +10272,14 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             spv_put(&c->sec_body, c->t_v4f32); spv_put(&c->sec_body, v4);
             for (k = 0; k < 4; ++k) spv_put(&c->sec_body, fch[k]);
             emit_store(c, c->var_gl_position, v4);
+        }
+        else if (low_distance || high_distance)
+        {
+            UINT32 out_cntl = c->prog->pa_cl_vs_out_cntl;
+            UINT32 base = high_distance ? 4 : 0;
+
+            emit_distance_export(c, c->var_clip_distance, out_cntl & 0xffu, base, in->exp_en, ch);
+            emit_distance_export(c, c->var_cull_distance, (out_cntl >> 8) & 0xffu, base, in->exp_en, ch);
         }
         else if (in->exp_target >= 32 && in->exp_target < 64) /* exp param<n> */
         {
@@ -10849,6 +10889,44 @@ static UINT32 add_global_var(struct spv_ctx *c, UINT32 ptr_tid, UINT32 sc)
     return id;
 }
 
+static UINT32 declare_distance_output(struct spv_ctx *c, UINT32 mask, SpvBuiltIn builtin)
+{
+    UINT32 count = 0, length, array, pointer, var;
+
+    if (!mask) return 0;
+    for (; mask; mask &= mask - 1) ++count;
+    length = const_u32(c, count);
+    array = alloc_id(c);
+    spv_op(&c->sec_types, SpvOpTypeArray, 4);
+    spv_put(&c->sec_types, array);
+    spv_put(&c->sec_types, c->t_f32);
+    spv_put(&c->sec_types, length);
+    pointer = alloc_id(c);
+    spv_op(&c->sec_types, SpvOpTypePointer, 4);
+    spv_put(&c->sec_types, pointer);
+    spv_put(&c->sec_types, SpvStorageClassOutput);
+    spv_put(&c->sec_types, array);
+    var = add_global_var(c, pointer, SpvStorageClassOutput);
+    add_decor1(c, var, SpvDecorationBuiltIn, builtin);
+    return var;
+}
+
+static void declare_vs_distance_outputs(struct spv_ctx *c)
+{
+    UINT32 out_cntl = c->prog->pa_cl_vs_out_cntl;
+    UINT32 target = 13;
+
+    /* Position exports after POS0 are packed in hardware order: misc, then two distance vectors. */
+    if (out_cntl & (1u << 21)) ++target; /* VS_OUT_MISC_VEC_ENA */
+    if (out_cntl & (1u << 22)) c->vs_ccdist_target[0] = target++; /* VS_OUT_CCDIST0_VEC_ENA */
+    if (out_cntl & (1u << 23)) c->vs_ccdist_target[1] = target; /* VS_OUT_CCDIST1_VEC_ENA */
+    if (c->vs_ccdist_target[0] || c->vs_ccdist_target[1])
+    {
+        c->var_clip_distance = declare_distance_output(c, out_cntl & 0xffu, SpvBuiltInClipDistance);
+        c->var_cull_distance = declare_distance_output(c, (out_cntl >> 8) & 0xffu, SpvBuiltInCullDistance);
+    }
+}
+
 static void seed_stage_and_abi(struct spv_ctx *c)
 {
     const struct xs_fssm_program *p = c->prog;
@@ -10957,6 +11035,7 @@ static void seed_stage_and_abi(struct spv_ctx *c)
     {
         c->var_gl_position = add_global_var(c, c->t_ptr_out_v4f32, SpvStorageClassOutput);
         add_decor1(c, c->var_gl_position, SpvDecorationBuiltIn, SpvBuiltInPosition);
+        declare_vs_distance_outputs(c);
 
         /* VertexIndex -> v0, InstanceIndex -> v3 */
         c->var_vertex_id = add_global_var(c, c->t_ptr_in_u32, SpvStorageClassInput);
@@ -13427,6 +13506,10 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
         add_cap(c, SpvCapabilityStorageImageWriteWithoutFormat);
     if (c->used_float64)
         add_cap(c, SpvCapabilityFloat64);
+    if (c->var_clip_distance)
+        add_cap(c, SpvCapabilityClipDistance);
+    if (c->var_cull_distance)
+        add_cap(c, SpvCapabilityCullDistance);
     add_cap(c, SpvCapabilitySignedZeroInfNanPreserve);
     if (c->used_subgroup_ops)
     {

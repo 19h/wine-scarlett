@@ -23,6 +23,7 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include "dxgiformat.h"
 #include "xg_xs_private.h"
 #include "winternl.h"
 
@@ -933,7 +934,7 @@ HRESULT xg_compute_resource_layout(const XG_RESOURCE_DESC *desc, UINT32 pitch_ov
 {
     struct xg_format_info fi;
     XG_SWIZZLE_MODE sw;
-    UINT32 mips, samples, p;
+    UINT32 format, mips, samples, p;
     UINT64 total_size = 0, max_align = 256;
     bool depth_usage;
 
@@ -983,7 +984,14 @@ HRESULT xg_compute_resource_layout(const XG_RESOURCE_DESC *desc, UINT32 pitch_ov
             && desc->Dimension != XG_RESOURCE_DIMENSION_TEXTURE3D)
         return E_INVALIDARG;
 
-    if (!xg_get_format_info(desc->Format, &fi))
+    format = desc->Format;
+    /* A formatless one-element 1D placeholder still needs an address layout. */
+    if (format == DXGI_FORMAT_UNKNOWN && desc->Dimension == XG_RESOURCE_DIMENSION_TEXTURE1D
+            && desc->Width == 1 && desc->Height <= 1 && desc->DepthOrArraySize <= 1
+            && desc->MipLevels <= 1 && desc->SampleDesc.Count <= 1)
+        format = DXGI_FORMAT_R8_UINT;
+
+    if (!xg_get_format_info(format, &fi))
     {
         WARN("Unsupported XG_FORMAT %u\n", desc->Format);
         return E_INVALIDARG;

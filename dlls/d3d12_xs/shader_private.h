@@ -177,6 +177,7 @@ struct xs_fssm_program
     UINT32                     vs_input_count;
     struct xs_fssm_vs_output   vs_outputs[XS_MAX_SIG_ELEMS];
     UINT32                     vs_output_count;
+    UINT32                     pa_cl_vs_out_cntl;
 
     UINT32                     cs_rsrc2;
     UINT32                     cs_threads[3];

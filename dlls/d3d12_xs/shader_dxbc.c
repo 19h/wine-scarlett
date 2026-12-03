@@ -410,6 +410,8 @@ static bool parse_fssm_blob(const BYTE *fssm, SIZE_T fssm_size, enum xs_hw_stage
                 out->vs_outputs[i].flags = pay[at + 5];
             }
         }
+        if (E + 0x1a4 <= pay_size)
+            out->pa_cl_vs_out_cntl = rd_u32(pay, E + 0x1a0);
     }
     else if (found_stage == XS_STAGE_CS)
     {

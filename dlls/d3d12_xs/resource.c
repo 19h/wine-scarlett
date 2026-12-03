@@ -2363,12 +2363,19 @@ static void xs_sync_static_upload_views(struct xs_device *dev)
 {
     struct xs_static_upload_scan scan = { SRWLOCK_INIT, dev->static_upload_views };
     PTP_WORK work = NULL;
+    UINT32 helpers = 0, i;
 
-    /* dev->lock pins the views until both readers finish. The submitting thread
-     * drains the same list, including when a pool thread is unavailable. */
+    /* dev->lock pins the views until every reader finishes. The submitting thread
+     * drains the same list, including when no pool thread is available. Each
+     * submission rehashes the whole set while recording threads wait for
+     * dev->lock, so spread it over one helper per 8 MiB. */
     if (dev->static_upload_bytes >= 4 * 1024 * 1024)
+    {
+        helpers = (UINT32)min(dev->static_upload_bytes / (8 * 1024 * 1024) + 1, 11);
         work = CreateThreadpoolWork(xs_scan_static_upload_views, &scan, NULL);
-    if (work) SubmitThreadpoolWork(work);
+    }
+    if (work)
+        for (i = 0; i < helpers; ++i) SubmitThreadpoolWork(work);
     xs_scan_static_upload_views(NULL, &scan, NULL);
     if (work)
     {

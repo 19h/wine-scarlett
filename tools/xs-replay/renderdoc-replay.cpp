@@ -161,13 +161,14 @@ static bool extract_texture(IReplayController *controller, const TextureRequest 
 {
     const auto [event, index, path] = request;
     const auto &textures = controller->GetTextures();
-    if (index >= textures.size() || !has_event(controller->GetRootActions(), event))
+    if (index >= textures.size() || (event && !has_event(controller->GetRootActions(), event)))
     {
         std::fprintf(stderr, "Unknown texture %u or action event %u\n", index, event);
         return false;
     }
     const auto &tex = textures[index];
-    controller->SetFrameEvent(event, true);
+    if (event)
+        controller->SetFrameEvent(event, true);
     if (has_extension(path, ".raw"))
     {
         const auto bytes = controller->GetTextureData(tex.resourceId, Subresource());
@@ -183,8 +184,12 @@ static bool extract_texture(IReplayController *controller, const TextureRequest 
             return false;
         }
     }
-    std::printf("Saved texture %u at event %u (%u x %u, %s)\n", index, event,
-            tex.width, tex.height, tex.format.Name().c_str());
+    std::printf("Saved texture %u ", index);
+    if (event)
+        std::printf("at event %u", event);
+    else
+        std::printf("after full-frame replay");
+    std::printf(" (%u x %u, %s)\n", tex.width, tex.height, tex.format.Name().c_str());
     return true;
 }
 
@@ -310,8 +315,10 @@ int main(int argc, char **argv)
     const std::string_view mode = argc > 2 ? argv[2] : "";
     const bool list = mode == "--inventory";
     const bool extract = mode == "--texture";
+    const bool loaded_textures = mode == "--loaded-texture";
     const bool shader = mode == "--shader";
     const bool compare = mode == "--compare";
+    const bool inspect = list || extract || loaded_textures || shader;
     uint32_t event = 0;
     const auto stage = shader && argc == 6 ? parse_stage(argv[4]) : nullptr;
     std::vector<TextureRequest> textures;
@@ -320,27 +327,39 @@ int main(int argc, char **argv)
         for (int i = 3; i < argc; i += 3)
         {
             TextureRequest request = {0, 0, argv[i + 2]};
-            if (!parse_number(argv[i], request.event) || !parse_number(argv[i + 1], request.index))
+            if (!parse_number(argv[i], request.event) || !request.event || !parse_number(argv[i + 1], request.index))
                 break;
             textures.push_back(request);
         }
     }
-    if ((!list && !extract && !shader && !compare && argc != 3 && argc != 5)
+    if (loaded_textures && argc % 2 == 1)
+    {
+        for (int i = 3; i < argc; i += 2)
+        {
+            TextureRequest request = {0, 0, argv[i + 1]};
+            if (!parse_number(argv[i], request.index))
+                break;
+            textures.push_back(request);
+        }
+    }
+    if ((!inspect && !compare && argc != 3 && argc != 5)
             || (list && argc != 3)
             || (extract && (textures.empty() || textures.size() != static_cast<size_t>(argc - 3) / 3))
+            || (loaded_textures && (textures.empty() || textures.size() != static_cast<size_t>(argc - 3) / 2))
             || (shader && (!stage || !parse_number(argv[3], event)))
             || (compare && (argc != 7 || !std::strcmp(argv[3], argv[6]))))
     {
         std::fprintf(stderr, "usage: replay-headless capture.rdc output.png [original.spv replacement.spv]\n"
                 "       replay-headless capture.rdc --inventory\n"
                 "       replay-headless capture.rdc --texture event index output.{raw,png,exr} [...]\n"
+                "       replay-headless capture.rdc --loaded-texture index output.{raw,png,exr} [...]\n"
                 "       replay-headless capture.rdc --shader event stage output.spv\n"
                 "       replay-headless capture.rdc --compare baseline.png original.spv replacement.spv edited.png\n");
         return 2;
     }
     RENDERDOC_InitialiseReplay(GlobalEnvironment(), {});
     bool ok = false;
-    const bool replace = compare || (!list && !extract && !shader && argc == 5);
+    const bool replace = compare || (!inspect && argc == 5);
     const auto set = replace ? reinterpret_cast<SetVulkanReplayShaderSubstitution>(
             dlsym(RTLD_DEFAULT, "RENDERDOC_SetVulkanReplayShaderSubstitution")) : nullptr;
     if (set)
@@ -355,7 +374,7 @@ int main(int argc, char **argv)
             inventory(controller);
             ok = !std::ferror(stdout);
         }
-        else if (extract)
+        else if (extract || loaded_textures)
         {
             ok = true;
             for (const auto &request : textures)

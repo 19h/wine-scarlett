@@ -170,6 +170,10 @@ Apply `renderdoc-replay-shader.diff` before building to substitute Vulkan shader
 modules as RenderDoc opens the capture. The baseline and replacement then both
 use the full capture replay with its original command buffers and temporal state.
 
+For repeated runs, apply `renderdoc-replay-pipeline-cache.diff` and set
+`RDOC_XS_REPLAY_PIPELINE_CACHE` to a writable file in the scene directory. The
+replay can reuse driver-compiled graphics and compute pipelines from that file.
+
 Build the headless replay helper against the same RenderDoc build. The RenderDoc
 source tree provides the replay headers.
 

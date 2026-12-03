@@ -1563,6 +1563,18 @@ D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized_mirror(struct xs_device *dev, D3D1
     return xs_va_to_host_sized_i(dev, xbox_va, byte_size, true);
 }
 
+bool xs_placed_buffer_needs_mirror(const struct xs_resource *res,
+        D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size)
+{
+    UINT64 offset;
+
+    if (!res || !res->is_placed_x || !res->cpu_ptr || res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+        return false;
+    offset = xbox_va - res->xbox_va;
+    return offset < res->desc.Width && byte_size > res->desc.Width - offset
+            && is_memory_readable((const BYTE *)res->cpu_ptr + offset, byte_size);
+}
+
 static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized_i(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
         UINT64 byte_size, bool mirror)
 {
@@ -1589,6 +1601,10 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized_i(struct xs_device *dev, D3
     }
     if (res && res->host_va)
     {
+        /* An address-based SRV can extend across the end of an overlapping placed buffer.
+         * Mirror its complete readable XMem range when the host buffer cannot contain it. */
+        if (mirror && xs_placed_buffer_needs_mirror(res, xbox_va, byte_size))
+            return xs_stage_title_bytes(dev, true, xbox_va, (const BYTE *)res->cpu_ptr + off, byte_size);
         /* Placed DEFAULT/UAV buffers with uav_buf_shadow are synced directly into res->host_res
          * at 64B cache-line granularity before every GPU submit (preserving GPU UAV writes!). */
         if (res->is_placed_x && res->cpu_ptr && !res->mapped_upload_ptr && !res->uav_buf_shadow

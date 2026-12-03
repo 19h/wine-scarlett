@@ -23,6 +23,7 @@
 #include "winternl.h"
 #include "shader_private.h"
 #include "spirv.h"
+#include "wine/d3d12_private.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
@@ -1332,7 +1333,12 @@ static bool xs_pso_compile_stage(struct xs_pso *p, const void *data, SIZE_T size
         UINT32 a8_rt_mask, void **spirv_out, SIZE_T *spirv_size_out, const struct xs_primitive_probe *probe)
 {
     struct xs_shader_info info;
-    bool ok = xs_shader_compile_stage_info(data, size, stage, p->rs, a8_rt_mask, probe, spirv_out, spirv_size_out, &info);
+    bool ok;
+
+    if (stage == XS_STAGE_PS && p->dev->fragment_shader_barycentric
+            && p->gfx_desc.RasterizerState.FillMode == D3D12_FILL_MODE_SOLID)
+        a8_rt_mask |= XS_SHADER_FRAGMENT_BARYCENTRIC;
+    ok = xs_shader_compile_stage_info(data, size, stage, p->rs, a8_rt_mask, probe, spirv_out, spirv_size_out, &info);
     {
         UINT32 i, j;
         for (i = 0; ok && i < info.table_acc_count; ++i)
@@ -4043,6 +4049,8 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     dev->pso_host_sem = CreateSemaphoreW(NULL, 4, 4, NULL);
     dev->host_dev = host_dev;
     ID3D12Device2_QueryInterface(host_dev, &IID_ID3D12Device, (void **)&dev->host_dev0);
+    ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_FRAGMENT_SHADER_BARYCENTRIC,
+            &dev->fragment_shader_barycentric, sizeof(dev->fragment_shader_barycentric));
     dev->frame_interval_us = 16667u;
     dev->frame_period = 1u;
     QueryPerformanceFrequency(&dev->qpc_freq);

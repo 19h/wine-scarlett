@@ -577,6 +577,7 @@ struct xs_device
     struct xs_priv_store  priv;
     ID3D12Device2        *host_dev;
     ID3D12Device         *host_dev0;
+    BOOL                  fragment_shader_barycentric;
     D3D12XBOX_GPU_HARDWARE_CONFIGURATION hardware_config;
     CRITICAL_SECTION      lock;
 
@@ -970,6 +971,7 @@ struct xs_shader_blob
 /* Shader translation options carried alongside the A8 render-target mask. */
 #define XS_SHADER_QUAD_MASK_SHIFT 8
 #define XS_SHADER_QUAD_MASK_FLAGS (0xfu << XS_SHADER_QUAD_MASK_SHIFT)
+#define XS_SHADER_FRAGMENT_BARYCENTRIC (1u << 30)
 
 static inline UINT32 xs_blob_tag(const struct xs_shader_blob *b)
 {

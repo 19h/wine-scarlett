@@ -373,6 +373,8 @@ struct spv_ctx
     UINT32 var_vs_in[XS_MAX_SIG_ELEMS];
     UINT32 var_vs_out[XS_MAX_SIG_ELEMS];
     UINT32 var_ps_in[XS_MAX_SIG_ELEMS];
+    bool   ps_in_packed[XS_MAX_SIG_ELEMS];
+    UINT32 var_barycentric;
     UINT32 var_ps_out[8];
     UINT32 ps_out_comp_type[8]; /* XS_COMP_* */
     UINT32 ps_out_type_id[8];
@@ -6238,6 +6240,36 @@ static void set_scc_any_nz(struct spv_ctx *c, UINT32 val_u32)
     set_scc_any_bool(c, emit_binop(c, SpvOpINotEqual, c->t_bool, val_u32, const_u32(c, 0)));
 }
 
+static UINT32 emit_interp_packed_f16(struct spv_ctx *c, UINT32 var, UINT32 chan, bool high)
+{
+    UINT32 bary = emit_load(c, c->t_v3f32, c->var_barycentric);
+    UINT32 vertex, result = 0;
+
+    /* Each vertex carries two half-floats in the bits of a single interface component. */
+    for (vertex = 0; vertex < 3; ++vertex)
+    {
+        UINT32 vertex_index = const_u32(c, vertex);
+        UINT32 component = const_u32(c, chan);
+        UINT32 ptr = alloc_id(c);
+        UINT32 bits, halves, value, weight;
+
+        spv_op(&c->sec_body, SpvOpAccessChain, 6);
+        spv_put(&c->sec_body, c->t_ptr_in_f32);
+        spv_put(&c->sec_body, ptr);
+        spv_put(&c->sec_body, var);
+        spv_put(&c->sec_body, vertex_index);
+        spv_put(&c->sec_body, component);
+        bits = emit_bitcast(c, c->t_u32, emit_load(c, c->t_f32, ptr));
+        halves = emit_glsl1(c, GLSLstd450UnpackHalf2x16, c->t_v2f32, bits);
+        value = emit_extract(c, c->t_f32, halves, high);
+        weight = emit_extract(c, c->t_f32, bary, vertex);
+        result = vertex ? emit_glsl3(c, GLSLstd450Fma, c->t_f32, value, weight, result)
+                : emit_binop(c, SpvOpFMul, c->t_f32, value, weight);
+    }
+
+    return result;
+}
+
 static void set_scc_signed_overflow(struct spv_ctx *c, UINT32 a, UINT32 b, UINT32 result, bool subtract)
 {
     UINT32 input_signs = emit_binop(c, SpvOpBitwiseXor, c->t_u32, a, b);
@@ -7963,8 +7995,8 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 UINT32 var = (attr < XS_MAX_SIG_ELEMS) ? c->var_ps_in[attr] : 0;
                 if (var)
                 {
-                    UINT32 v4 = emit_load(c, c->t_v4f32, var);
-                    UINT32 ch = emit_extract(c, c->t_f32, v4, chan);
+                    UINT32 ch = c->ps_in_packed[attr] ? emit_interp_packed_f16(c, var, chan, !!(in->src0 & 0x100u))
+                            : emit_extract(c, c->t_f32, emit_load(c, c->t_v4f32, var), chan);
                     wr_v_f16_half(c, dv, apply_f32_omod_clamp(c, ch, in->omod, in->clamp), !!(in->op_sel & 8));
                 }
                 break;
@@ -10903,15 +10935,46 @@ static void seed_stage_and_abi(struct spv_ctx *c)
     }
     else if (p->stage == XS_STAGE_PS)
     {
+        UINT32 packed_ptr = 0;
+
         for (i = 0; i < p->ps_input_count; ++i)
         {
             UINT32 attr = p->ps_inputs[i].attr;
             UINT32 loc = p->ps_inputs[i].sig_row;
             if (attr < XS_MAX_SIG_ELEMS && !c->var_ps_in[attr])
             {
-                UINT32 ivar = add_global_var(c, c->t_ptr_in_v4f32, SpvStorageClassInput);
+                bool packed = c->ps_in_packed[attr];
+                UINT32 ivar;
+
+                if (packed && !packed_ptr)
+                {
+                    UINT32 length = const_u32(c, 3);
+                    UINT32 array_type = alloc_id(c);
+                    UINT32 bary_ptr = alloc_id(c);
+
+                    spv_op(&c->sec_types, SpvOpTypeArray, 4);
+                    spv_put(&c->sec_types, array_type);
+                    spv_put(&c->sec_types, c->t_v4f32);
+                    spv_put(&c->sec_types, length);
+                    packed_ptr = alloc_id(c);
+                    spv_op(&c->sec_types, SpvOpTypePointer, 4);
+                    spv_put(&c->sec_types, packed_ptr);
+                    spv_put(&c->sec_types, SpvStorageClassInput);
+                    spv_put(&c->sec_types, array_type);
+                    spv_op(&c->sec_types, SpvOpTypePointer, 4);
+                    spv_put(&c->sec_types, bary_ptr);
+                    spv_put(&c->sec_types, SpvStorageClassInput);
+                    spv_put(&c->sec_types, c->t_v3f32);
+                    c->var_barycentric = add_global_var(c, bary_ptr, SpvStorageClassInput);
+                    add_decor1(c, c->var_barycentric, SpvDecorationBuiltIn, SpvBuiltInBaryCoordKHR);
+                }
+
+                ivar = add_global_var(c, packed ? packed_ptr : c->t_ptr_in_v4f32, SpvStorageClassInput);
                 add_decor1(c, ivar, SpvDecorationLocation, loc);
-                if (p->ps_inputs[i].flags & 1u) add_decor(c, ivar, SpvDecorationFlat);
+                if (packed)
+                    add_decor(c, ivar, SpvDecorationPerVertexKHR);
+                else if (p->ps_inputs[i].flags & XS_FSSM_PS_INPUT_FLAT)
+                    add_decor(c, ivar, SpvDecorationFlat);
                 c->var_ps_in[attr] = ivar;
             }
         }
@@ -12810,6 +12873,45 @@ static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
         HeapFree(GetProcessHeap(), 0, spans);
 }
 
+static void select_packed_ps_inputs(struct spv_ctx *c, const struct xs_gfx10_inst *insts, UINT32 count)
+{
+    const struct xs_fssm_program *p = c->prog;
+    UINT32 center_i = GFX10_OP_VGPR0 + (p->spi_ps_input_addr & 1u ? 2 : 0);
+    bool used[XS_MAX_SIG_ELEMS] = {0}, unsupported[XS_MAX_SIG_ELEMS] = {0};
+    UINT32 i;
+
+    /* SPI puts the perspective center pair after the optional perspective sample pair. */
+    if (!(p->spi_ps_input_addr & 2u))
+        return;
+
+    for (i = 0; i < count; ++i)
+    {
+        const struct xs_gfx10_inst *in = &insts[i];
+        UINT32 attr = in->src0 & 0x3fu;
+
+        if (in->enc == GFX10_ENC_VINTRP && in->vintrp_attr < XS_MAX_SIG_ELEMS)
+            unsupported[in->vintrp_attr] = true;
+        if (in->enc != GFX10_ENC_VOP3 || attr >= XS_MAX_SIG_ELEMS)
+            continue;
+        if (in->op == 0x35au) /* v_interp_p2_f16 */
+        {
+            used[attr] = true;
+            unsupported[attr] |= in->src1 != center_i + 1;
+        }
+        if ((in->op == 0x342u && in->src1 != center_i) || in->op == 0x343u)
+            unsupported[attr] = true; /* Different I coordinate or a VGPR-supplied P0. */
+    }
+
+    for (i = 0; i < p->ps_input_count; ++i)
+    {
+        const struct xs_fssm_ps_input *input = &p->ps_inputs[i];
+        UINT32 attr = input->attr;
+        if (attr < XS_MAX_SIG_ELEMS && (input->flags & XS_FSSM_PS_INPUT_PACKED_F16)
+                && !(input->flags & XS_FSSM_PS_INPUT_FLAT))
+            c->ps_in_packed[attr] = used[attr] && !unsupported[attr];
+    }
+}
+
 bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struct xs_root_sig *rs,
         UINT32 a8_rt_mask, const struct xs_primitive_probe *probe, struct xs_spirv_result *out)
 {
@@ -12909,6 +13011,8 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
     c->is_multi_block = (num_bbs > 1);
     c->cs_mask_mode = (prog->stage == XS_STAGE_CS);
     c->w64_folded = false;
+    if (prog->stage == XS_STAGE_PS && (a8_rt_mask & XS_SHADER_FRAGMENT_BARYCENTRIC))
+        select_packed_ps_inputs(c, insts, num_insts);
 
     /* A mesh program's wave size is the stage record's wave32 flag, not whether it happens to contain
      * v_mbcnt_hi: the flag agrees with the code of every captured shader (wave32 is never set together with
@@ -13253,10 +13357,14 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
     }
     if (prog->stage == XS_STAGE_MS)
         add_cap(c, SpvCapabilityMeshShadingEXT);
+    if (c->var_barycentric)
+        add_cap(c, SpvCapabilityFragmentBarycentricKHR);
     if (prog->stage == XS_STAGE_PS && c->var_primitive_probe)
         add_cap(c, SpvCapabilityGeometry);
 
     add_ext(c, "SPV_KHR_float_controls");
+    if (c->var_barycentric)
+        add_ext(c, "SPV_KHR_fragment_shader_barycentric");
     if (c->used_descriptor_indexing)
         add_ext(c, "SPV_EXT_descriptor_indexing");
     if (prog->stage == XS_STAGE_MS)

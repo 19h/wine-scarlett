@@ -18,6 +18,7 @@
 
 #include "vkd3d_private.h"
 #include "vkd3d_version.h"
+#include "wine/d3d12_private.h"
 
 #define VKD3D_MAX_UAV_CLEAR_DESCRIPTORS_PER_TYPE 256u
 
@@ -93,6 +94,7 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
     VK_EXTENSION(KHR_EXTERNAL_MEMORY, KHR_external_memory),
     VK_EXTENSION(KHR_DEDICATED_ALLOCATION, KHR_dedicated_allocation),
     VK_EXTENSION(KHR_DRAW_INDIRECT_COUNT, KHR_draw_indirect_count),
+    VK_EXTENSION(KHR_FRAGMENT_SHADER_BARYCENTRIC, KHR_fragment_shader_barycentric),
     VK_EXTENSION(KHR_GET_MEMORY_REQUIREMENTS_2, KHR_get_memory_requirements2),
     VK_EXTENSION(KHR_IMAGE_FORMAT_LIST, KHR_image_format_list),
     VK_EXTENSION(KHR_MAINTENANCE3, KHR_maintenance3),
@@ -862,6 +864,7 @@ struct vkd3d_physical_device_info
     VkPhysicalDeviceDepthClipEnableFeaturesEXT depth_clip_features;
     VkPhysicalDeviceDescriptorIndexingFeaturesEXT descriptor_indexing_features;
     VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT fragment_shader_interlock_features;
+    VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR fragment_shader_barycentric_features;
     VkPhysicalDeviceRobustness2FeaturesEXT robustness2_features;
     VkPhysicalDeviceShaderDemoteToHelperInvocationFeaturesEXT demote_features;
     VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT texel_buffer_alignment_features;
@@ -904,6 +907,8 @@ static void vkd3d_chain_physical_device_info_structures(struct vkd3d_physical_de
         vk_prepend_struct(&info->features2, &info->extended_dynamic_state_features);
     if (vulkan_info->EXT_fragment_shader_interlock)
         vk_prepend_struct(&info->features2, &info->fragment_shader_interlock_features);
+    if (vulkan_info->KHR_fragment_shader_barycentric)
+        vk_prepend_struct(&info->features2, &info->fragment_shader_barycentric_features);
     if (vulkan_info->EXT_mesh_shader)
         vk_prepend_struct(&info->features2, &info->mesh_shader_features);
     if (vulkan_info->EXT_mutable_descriptor_type)
@@ -954,6 +959,7 @@ static void vkd3d_physical_device_info_init(struct vkd3d_physical_device_info *i
     info->depth_clip_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT;
     info->descriptor_indexing_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES_EXT;
     info->fragment_shader_interlock_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT;
+    info->fragment_shader_barycentric_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR;
     info->robustness2_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT;
     info->demote_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES_EXT;
     info->texel_buffer_alignment_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT;
@@ -1933,6 +1939,9 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
         physical_device_info->buffer_device_address_features.bufferDeviceAddressCaptureReplay = VK_FALSE;
         physical_device_info->buffer_device_address_features.bufferDeviceAddressMultiDevice = VK_FALSE;
     }
+
+    if (!physical_device_info->fragment_shader_barycentric_features.fragmentShaderBarycentric)
+        vulkan_info->KHR_fragment_shader_barycentric = false;
 
     if (!physical_device_info->mesh_shader_features.meshShader)
         vulkan_info->EXT_mesh_shader = false;
@@ -3678,6 +3687,14 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CheckFeatureSupport(ID3D12Device9 
         D3D12_FEATURE feature, void *feature_data, UINT feature_data_size)
 {
     struct d3d12_device *device = impl_from_ID3D12Device9(iface);
+
+    if (feature == WINE_D3D12_FEATURE_FRAGMENT_SHADER_BARYCENTRIC)
+    {
+        if (!feature_data || feature_data_size != sizeof(BOOL))
+            return E_INVALIDARG;
+        *(BOOL *)feature_data = device->vk_info.KHR_fragment_shader_barycentric;
+        return S_OK;
+    }
 
     TRACE("iface %p, feature %s, feature_data %p, feature_data_size %u.\n",
             iface, debug_d3d12_feature(feature), feature_data, feature_data_size);

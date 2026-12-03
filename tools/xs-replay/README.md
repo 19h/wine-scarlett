@@ -221,6 +221,9 @@ the recorded shader by its original bytes. With the shader patch it opens the
 same capture again with the replacement, preserving the full-frame replay path.
 With a stock library it uses RenderDoc's shader replacement API on the open
 capture. Additional baseline runs open the capture independently.
+The report includes the mean and maximum absolute RGB differences and the
+number of changed pixels for each repeat and replacement. Independent
+baseline replays still require exact RGB matches.
 
 Use the helper's texture inventory to locate the writes to the G-buffer, depth
 and HDR textures. Export a texture at its producer event as raw bytes, PNG or EXR.

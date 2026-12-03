@@ -5397,7 +5397,7 @@ static void emit_vop2_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sd
     {
     case 0x01u: /* v_cndmask_b32 */
     {
-        bool is_pc = !sdwa && op_is_code_pc(c->prov, c->v_code_pc, src0)
+        bool is_pc = !sdwa && !abs_m && !neg_m && op_is_code_pc(c->prov, c->v_code_pc, src0)
                 && op_is_code_pc(c->prov, c->v_code_pc, src1);
         UINT32 cond = load_sgpr_mask_bit(c, src2, lit);
         a = rd_op_u32(c, src0, lit);
@@ -5406,10 +5406,17 @@ static void emit_vop2_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sd
         {
             a = apply_sdwa_src(c, a, in->sdwa_src0_sel, !!(in->sdwa_sext & 1));
             b = apply_sdwa_src(c, b, in->sdwa_src1_sel, !!(in->sdwa_sext & 2));
-            wr_v_sdwa(c, dst_v, emit_triop(c, SpvOpSelect, c->t_u32, cond, b, a), in->sdwa_dst_sel, in->sdwa_dst_unused);
         }
+        /* These modifiers act on the sign bit of each selected source, including zero and NaN. */
+        if (abs_m & 1) a = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, a, const_u32(c, 0x7fffffffu));
+        if (abs_m & 2) b = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, b, const_u32(c, 0x7fffffffu));
+        if (neg_m & 1) a = emit_binop(c, SpvOpBitwiseXor, c->t_u32, a, const_u32(c, 0x80000000u));
+        if (neg_m & 2) b = emit_binop(c, SpvOpBitwiseXor, c->t_u32, b, const_u32(c, 0x80000000u));
+        r = emit_triop(c, SpvOpSelect, c->t_u32, cond, b, a);
+        if (sdwa)
+            wr_v_sdwa(c, dst_v, r, in->sdwa_dst_sel, in->sdwa_dst_unused);
         else
-            wr_v_u32(c, dst_v, emit_triop(c, SpvOpSelect, c->t_u32, cond, b, a));
+            wr_v_u32(c, dst_v, r);
         if (is_pc) v_code_pc_set(c->v_code_pc, dst_v, true);
         break;
     }
@@ -12048,7 +12055,7 @@ static void compute_cfg_provenance(struct spv_ctx *c, struct spv_cfg_ctx *cfg)
                 {
                     UINT32 dv = (in->dst >= GFX10_OP_VGPR0) ? (UINT32)(in->dst - GFX10_OP_VGPR0) : MAX_VGPRS;
                     if (in->op == 0x01u) /* v_cndmask_b32 */
-                        v_code_pc_set(vcur, dv, !in->sdwa_valid
+                        v_code_pc_set(vcur, dv, !in->sdwa_valid && !in->abs_mask && !in->neg_mask
                                 && op_is_code_pc(cur, vcur, in->src0) && op_is_code_pc(cur, vcur, in->src1));
                     else if (in->op == 0x25u) /* v_add_nc_u32 */
                         v_code_pc_set(vcur, dv, !in->sdwa_valid
@@ -12060,7 +12067,8 @@ static void compute_cfg_provenance(struct spv_ctx *c, struct spv_cfg_ctx *cfg)
                 {
                     UINT32 dv = (in->dst >= GFX10_OP_VGPR0) ? (UINT32)(in->dst - GFX10_OP_VGPR0) : MAX_VGPRS;
                     if (in->op == 0x101u) /* v_cndmask_b32 */
-                        v_code_pc_set(vcur, dv, op_is_code_pc(cur, vcur, in->src0) && op_is_code_pc(cur, vcur, in->src1));
+                        v_code_pc_set(vcur, dv, !in->abs_mask && !in->neg_mask
+                                && op_is_code_pc(cur, vcur, in->src0) && op_is_code_pc(cur, vcur, in->src1));
                     else if (in->op == 0x125u || in->op == 0x30fu) /* v_add_nc_u32 / v_add_co_u32 */
                         v_code_pc_set(vcur, dv, op_is_code_pc(cur, vcur, in->src0) || op_is_code_pc(cur, vcur, in->src1));
                     else if (in->op == 0x181u) /* v_mov_b32 */

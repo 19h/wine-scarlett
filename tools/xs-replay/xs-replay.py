@@ -55,17 +55,32 @@ def save_opaque_present(path, timeout):
     opaque.replace(path)
 
 
-def compare_thumbnail(image, thumbnail, timeout):
-    def dimensions(path):
-        size = subprocess.check_output(["magick", "identify", "-ping", "-format", "%w %h", path],
-                                       timeout=timeout)
-        width, height = (int(value) for value in size.split())
-        if width <= 0 or height <= 0:
-            raise ValueError(f"Invalid image dimensions: {path}")
-        return width, height
+def image_dimensions(path, timeout):
+    size = subprocess.check_output(["magick", "identify", "-ping", "-format", "%w %h", path],
+                                   timeout=timeout)
+    width, height = (int(value) for value in size.split())
+    if width <= 0 or height <= 0:
+        raise ValueError(f"Invalid image dimensions: {path}")
+    return width, height
 
-    width, height = dimensions(image)
-    thumb_width, thumb_height = dimensions(thumbnail)
+
+def compare_presentations(image, other, timeout):
+    if image_dimensions(image, timeout) != image_dimensions(other, timeout):
+        return None
+    result = subprocess.check_output([
+        "magick", image, other, "-alpha", "off", "-compose", "difference", "-composite",
+        "-precision", "12", "-format", "%[fx:mean*255] %[fx:maxima*255]\n", "-write", "info:",
+        "-separate", "-evaluate-sequence", "max", "-threshold", "0",
+        "-format", "%[fx:round(mean*w*h)]", "info:"
+    ], timeout=timeout)
+    mean, maximum, changed = result.split()
+    return {"mean_rgb_difference": float(mean), "max_rgb_difference": round(float(maximum)),
+            "changed_pixels": int(changed)}
+
+
+def compare_thumbnail(image, thumbnail, timeout):
+    width, height = image_dimensions(image, timeout)
+    thumb_width, thumb_height = image_dimensions(thumbnail, timeout)
     if (thumb_width > width or thumb_height > height
             or abs(width * thumb_height - height * thumb_width) > max(width, height)):
         raise ValueError(f"Live thumbnail dimensions are incompatible with {image}: {thumbnail}")
@@ -196,14 +211,16 @@ def replay_renderdoc(scene, config, args):
         for repeat in range(2, args.repeat + 1):
             repeated_frame, repeated, _ = present(capture, f"{stem}-run-{repeat}")
             digest = sha256(repeated)
-            matches = repeated_frame == frame and (
-                digest == row["sha256"] or image_pixels(image, args.timeout) == image_pixels(repeated, args.timeout)
-            )
-            row["repeats"].append({"file": repeated.name, "sha256": digest, "matches_baseline": matches})
+            difference = ({"mean_rgb_difference": 0.0, "max_rgb_difference": 0, "changed_pixels": 0}
+                          if digest == row["sha256"] else compare_presentations(image, repeated, args.timeout))
+            matches = repeated_frame == frame and difference is not None and not difference["changed_pixels"]
+            row["repeats"].append({"file": repeated.name, "sha256": digest, "matches_baseline": matches,
+                                   "pixel_difference": difference})
         if changed:
-            changed_pixels = image_pixels(image, args.timeout) != image_pixels(changed, args.timeout)
+            difference = compare_presentations(image, changed, args.timeout)
+            changed_pixels = difference is None or bool(difference["changed_pixels"])
             row["replacement"] = {"file": changed.name, "sha256": sha256(changed),
-                                  "changes_pixels": changed_pixels}
+                                  "changes_pixels": changed_pixels, "pixel_difference": difference}
         results.append(row)
 
     report = output / "presents.json"

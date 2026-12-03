@@ -1953,11 +1953,47 @@ static void xs_desc_heap_null_fill(struct xs_device *dev, struct xs_desc_heap *h
     TRACE("null-filled %u descriptors in %I64u ms\n", total, GetTickCount64() - t0);
 }
 
+static void xs_desc_create_inline_samplers(struct xs_desc_heap *heap)
+{
+    unsigned int i;
+
+    for (i = 0; i < WINE_D3D12_SCARLETT_INLINE_SAMPLER_COUNT; ++i)
+    {
+        const struct xs_inline_sampler *state = &xs_inline_samplers[i];
+        D3D12_CPU_DESCRIPTOR_HANDLE dst = {heap->host_cpu_start.ptr
+                + (SIZE_T)(WINE_D3D12_SCARLETT_INLINE_SAMPLER_BASE + i) * heap->host_inc};
+        const unsigned int compare = (state->word0 >> 12) & 7u;
+        const unsigned int min_filter = (state->word2 >> 22) & 3u;
+        const unsigned int mag_filter = (state->word2 >> 20) & 3u;
+        const unsigned int mip_filter = (state->word2 >> 26) & 3u;
+        const D3D12_FILTER_REDUCTION_TYPE reduction = compare
+                ? D3D12_FILTER_REDUCTION_TYPE_COMPARISON : D3D12_FILTER_REDUCTION_TYPE_STANDARD;
+        int lod_bias = state->word2 & 0x3fffu;
+        D3D12_SAMPLER_DESC desc = {0};
+        unsigned int j;
+
+        desc.Filter = min_filter == 3u && mag_filter == 3u ? D3D12_FILTER_ANISOTROPIC
+                : D3D12_ENCODE_BASIC_FILTER(min_filter, mag_filter, mip_filter == 2u, reduction);
+        desc.AddressU = xs_gfx10_sampler_address_mode(state->word0);
+        desc.AddressV = xs_gfx10_sampler_address_mode(state->word0 >> 3);
+        desc.AddressW = xs_gfx10_sampler_address_mode(state->word0 >> 6);
+        if (lod_bias & 0x2000) lod_bias -= 0x4000;
+        desc.MipLODBias = lod_bias / 256.0f;
+        desc.MaxAnisotropy = 1u << ((state->word0 >> 9) & 7u);
+        desc.ComparisonFunc = compare + D3D12_COMPARISON_FUNC_NEVER;
+        for (j = 0; j < ARRAY_SIZE(desc.BorderColor); ++j)
+            desc.BorderColor[j] = state->word3 ? 1.0f : 0.0f;
+        desc.MaxLOD = 12.0f;
+        ID3D12Device2_CreateSampler(heap->dev->host_dev, &desc, dst);
+    }
+}
+
 HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_DESC *desc,
         REFIID riid, void **out)
 {
     struct xs_desc_heap *h;
     D3D12_DESCRIPTOR_HEAP_DESC host_desc;
+    bool inline_sampler_slots;
     SIZE_T shadow_bytes;
     HRESULT hr;
 
@@ -1980,8 +2016,9 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
     if (host_desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || host_desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV)
         host_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
     /* Clamp huge Scarlett heap sizes safely to host Vulkan descriptor set limits */
-    if (host_desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && host_desc.NumDescriptors > 2048)
-        host_desc.NumDescriptors = 2048;
+    if (host_desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
+            && host_desc.NumDescriptors > WINE_D3D12_SCARLETT_INLINE_SAMPLER_BASE)
+        host_desc.NumDescriptors = WINE_D3D12_SCARLETT_INLINE_SAMPLER_BASE;
     if (host_desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
             && (host_desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
             && host_desc.NumDescriptors > XS_DESC_HEAP_HOST_MAX)
@@ -1989,6 +2026,11 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
     if (host_desc.NumDescriptors == 0)
         host_desc.NumDescriptors = 1;
     h->host_num_descs = host_desc.NumDescriptors;
+    inline_sampler_slots = host_desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
+            && (host_desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
+            && xs_host_has_inline_sampler_slots(dev->host_dev);
+    /* The guest sees its original heap size and indices. Literal samplers use host-only descriptors. */
+    if (inline_sampler_slots) host_desc.NumDescriptors = WINE_D3D12_SCARLETT_SAMPLER_HEAP_SIZE;
 
     hr = ID3D12Device2_CreateDescriptorHeap(dev->host_dev, &host_desc, &IID_ID3D12DescriptorHeap, (void **)&h->host_heap);
     if (host_desc.NumDescriptors >= 4096)
@@ -2060,6 +2102,7 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
         def_s.MaxLOD = 3.402823466e+38f;
         ID3D12Device2_CreateSampler(dev->host_dev, &def_s, h->host_cpu_start);
     }
+    if (inline_sampler_slots) xs_desc_create_inline_samplers(h);
 
     /* For large shader-visible CBV/SRV/UAV heaps, reserve the final slot (XS_DESC_STRIDE_SLOT)
      * as an R32_UINT SRV lookup table holding the exact byte stride of every host slot so dynamic

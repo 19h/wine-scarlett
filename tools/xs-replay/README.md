@@ -184,6 +184,12 @@ building. It compresses the temporary initial-state files with LZ4. Choose a
 capture directory with space for those files and both finalized RDCs. To enable
 spill batches, pass `--opt-soft-memory-limit 768` to `renderdoccmd capture`.
 
+Apply `renderdoc-coherent-maps.diff` to bound the upload ranges kept in memory
+during capture. RenderDoc still records each persistent mapping in full at its
+first use. Later submissions compare 1 MiB windows independently. A large
+unchanged span between two writes then consumes capture memory only up to the
+edges of those windows. The resulting capture uses standard RenderDoc chunks.
+
 Apply `renderdoc-replay-shader.diff` before building to substitute Vulkan shader
 modules as RenderDoc opens the capture. The baseline and replacement then both
 use the full capture replay with its original command buffers and temporal state.

@@ -1,0 +1,269 @@
+/* Exercise GPU-written Scarlett constants through root and table CBVs. */
+#include "d3d12_xs_private.h"
+#include "d3dcompiler.h"
+
+#include <stdio.h>
+
+DECLSPEC_IMPORT BOOL WINAPI AllocateUserPhysicalPages(HANDLE process, ULONG_PTR *count, ULONG_PTR *pages);
+DECLSPEC_IMPORT BOOL WINAPI FreeUserPhysicalPages(HANDLE process, ULONG_PTR *count, ULONG_PTR *pages);
+
+#define METHOD(object, slot, type) ((type)(*(void ***)(object))[slot])
+#define GUID_EXPORT(name) ((const GUID *)GetProcAddress(dll, #name))
+#define CHECK(call) do { HRESULT hr = (call); if (FAILED(hr)) { \
+    fprintf(stderr, "%s returned %#lx\n", #call, (unsigned long)hr); return 1; } } while (0)
+#define EXPECT(expr) do { if (!(expr)) { fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return 2; } } while (0)
+
+typedef HRESULT (WINAPI *device_fn)(void *, void *, REFIID, void **);
+typedef HRESULT (WINAPI *queue_fn)(void *, const D3D12_COMMAND_QUEUE_DESC *, REFIID, void **);
+typedef HRESULT (WINAPI *allocator_fn)(void *, D3D12_COMMAND_LIST_TYPE, REFIID, void **);
+typedef HRESULT (WINAPI *list_fn)(void *, UINT, D3D12_COMMAND_LIST_TYPE, void *, void *, REFIID, void **);
+typedef HRESULT (WINAPI *heap_fn)(void *, const D3D12_DESCRIPTOR_HEAP_DESC *, REFIID, void **);
+typedef HRESULT (WINAPI *placed_fn)(void *, UINT64, const D3D12_RESOURCE_DESC *,
+        D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE *, REFIID, void **);
+typedef HRESULT (WINAPI *root_fn)(void *, UINT, const void *, SIZE_T, REFIID, void **);
+typedef HRESULT (WINAPI *close_fn)(void *);
+typedef void (WINAPI *submit_fn)(void *, UINT, void **);
+typedef HRESULT (WINAPI *fence_fn)(void *, UINT64, D3D12_FENCE_FLAGS, REFIID, void **);
+typedef HRESULT (WINAPI *signal_fn)(void *, void *, UINT64);
+typedef void (WINAPI *set_heaps_fn)(void *, UINT, void *const *);
+typedef void (WINAPI *set_root_fn)(void *, void *);
+typedef void (WINAPI *set_table_fn)(void *, UINT, D3D12_GPU_DESCRIPTOR_HANDLE);
+typedef void (WINAPI *set_cbv_fn)(void *, UINT, D3D12_GPU_VIRTUAL_ADDRESS);
+typedef HRESULT (CDECL *serialize_fn)(const D3D12_ROOT_SIGNATURE_DESC *, D3D_ROOT_SIGNATURE_VERSION,
+        ID3DBlob **, ID3DBlob **);
+
+enum { PAGE = 65536, WIDTH = PAGE, PREFIX = 512, ROOT_OFFSET = 64, TABLE_OFFSET = 128, SLOTS = 12, BINDS = 16000 };
+
+static const char code[] =
+        "cbuffer A : register(b0) { uint a; };\n"
+        "cbuffer B : register(b1) { uint b; };\n"
+        "cbuffer C : register(b2) { uint c; };\n"
+        "RWByteAddressBuffer dst : register(u0);\n"
+        "[numthreads(1,1,1)] void main() { dst.Store(0,a); dst.Store(4,b); dst.Store(8,c); }\n";
+
+static void write_cbv(struct xs_desc_heap *heap, unsigned int slot, UINT64 va)
+{
+    UINT32 view[] = {(UINT32)va, ((va >> 32) & 0xffffu) | (16u << 16), 1, 0x2403c};
+
+    memcpy(heap->shadow_cpu + (SIZE_T)slot * heap->xbox_inc, view, sizeof(view));
+}
+
+static void transition(ID3D12GraphicsCommandList6 *list, ID3D12Resource *resource,
+        D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+{
+    D3D12_RESOURCE_BARRIER barrier = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            .Transition = {resource, 0, before, after}};
+
+    ID3D12GraphicsCommandList6_ResourceBarrier(list, 1, &barrier);
+}
+
+int main(int argc, char **argv)
+{
+    const bool timing = argc == 2 && !strcmp(argv[1], "--timing");
+    const bool legacy = argc == 2 && !strcmp(argv[1], "--legacy");
+    HMODULE dll = LoadLibraryA("d3d12_xs.dll"), compiler = LoadLibraryA("d3dcompiler_47.dll");
+    const D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_CBV, SLOTS, 1, 0, 0};
+    const D3D12_ROOT_PARAMETER params[] = {
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV, .Descriptor = {0, 0}},
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {1, &range}},
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV, .Descriptor = {0, 0}},
+    };
+    const D3D12_ROOT_SIGNATURE_DESC root_desc = {ARRAYSIZE(params), params};
+    const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SLOTS,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
+    const D3D12_HEAP_PROPERTIES up = {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1};
+    const D3D12_HEAP_PROPERTIES gpu = {D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1};
+    const D3D12_HEAP_PROPERTIES rb = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
+    D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = WIDTH,
+            .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+            .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc = {0};
+    ID3D12Resource *upload, *readback, *result;
+    ID3D12PipelineState *pso;
+    ID3D12Fence *fence;
+    struct xs_root_sig *root;
+    struct xs_device *device;
+    struct xs_cmd_queue *queue;
+    struct xs_cmd_list *list;
+    struct xs_desc_heap *heap;
+    struct xs_resource *placed, *replacement;
+    ID3D12GraphicsCommandList6 *host;
+    D3D12_GPU_DESCRIPTOR_HANDLE table;
+    LARGE_INTEGER before, after, frequency;
+    void *allocator;
+    ID3DBlob *blob, *shader;
+    HANDLE finished;
+    BYTE *guest, *data;
+    ULONG_PTR count = 2, frames[2];
+    UINT32 *values;
+    UINT64 va;
+    UINT32 generation;
+    unsigned int i;
+    serialize_fn serialize;
+    pD3DCompile compile;
+    set_table_fn set_table;
+
+    EXPECT((argc == 1 || timing || legacy) && dll && compiler);
+    CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
+            NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
+    CHECK(METHOD(device, 9, allocator_fn)(device, 0, GUID_EXPORT(IID_ID3D12CommandAllocator), &allocator));
+    CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL,
+            GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&list));
+    CHECK(METHOD(device, 14, heap_fn)(device, &heap_desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&heap));
+    EXPECT((serialize = (serialize_fn)GetProcAddress(GetModuleHandleA("wined3d.dll"), "vkd3d_serialize_root_signature")));
+    CHECK(serialize(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, NULL));
+    CHECK(METHOD(device, 16, root_fn)(device, 0, ID3D10Blob_GetBufferPointer(blob), ID3D10Blob_GetBufferSize(blob),
+            GUID_EXPORT(IID_ID3D12RootSignature), (void **)&root));
+    ID3D10Blob_Release(blob);
+    if (device->sparse)
+    {
+        EXPECT(AllocateUserPhysicalPages(GetCurrentProcess(), &count, frames) && count == 2);
+        EXPECT((guest = VirtualAlloc(NULL, count * PAGE, MEM_RESERVE | MEM_PHYSICAL, PAGE_READWRITE)));
+        EXPECT(MapUserPhysicalPages(guest, count, frames));
+        data = guest + PREFIX;
+        memset(data, 0, WIDTH);
+    }
+    else
+    {
+        EXPECT((guest = VirtualAlloc(NULL, WIDTH + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+        data = guest;
+    }
+    va = (UINT_PTR)data;
+    CHECK(METHOD(device, 44, placed_fn)(device, va, &desc, D3D12_RESOURCE_STATE_COMMON,
+            NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&placed));
+    EXPECT(placed->host_va && !placed->mapped_upload_ptr && (device->sparse ? !!placed->sparse : !!placed->uav_buf_shadow));
+    host = list->host_cl;
+    METHOD(list, 32, set_heaps_fn)(list, 1, (void *const *)&heap);
+    METHOD(list, 33, set_root_fn)(list, root);
+    set_table = METHOD(list, 35, set_table_fn);
+    table.ptr = (UINT_PTR)heap->shadow_cpu;
+
+    if (timing)
+    {
+        for (i = 0; i < SLOTS; ++i) write_cbv(heap, i, va + 256 * i);
+        set_table(list, 1, table);
+        EXPECT(list->dbg_cmp_tbl_sync[1] >= SLOTS);
+        for (i = 0; i < SLOTS; ++i) EXPECT(heap->entries[i].staged_host_va == placed->host_va + 256 * i);
+        EXPECT(QueryPerformanceFrequency(&frequency));
+        QueryPerformanceCounter(&before);
+        for (i = 0; i < BINDS; ++i) set_table(list, 1, table);
+        QueryPerformanceCounter(&after);
+        printf("%u table binds of %u CBVs, %.3f ms total\n", BINDS, SLOTS,
+                1000.0 * (after.QuadPart - before.QuadPart) / frequency.QuadPart);
+    }
+    else
+    {
+        EXPECT((finished = CreateEventW(NULL, FALSE, FALSE, NULL)));
+        EXPECT((compile = (pD3DCompile)GetProcAddress(compiler, "D3DCompile")));
+        CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
+        CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
+        CHECK(compile(code, sizeof(code) - 1, NULL, NULL, NULL, "main", "cs_5_0", 0, 0, &shader, NULL));
+        pso_desc.pRootSignature = root->host_rs;
+        pso_desc.CS = (D3D12_SHADER_BYTECODE){ID3D10Blob_GetBufferPointer(shader), ID3D10Blob_GetBufferSize(shader)};
+        CHECK(ID3D12Device2_CreateComputePipelineState(device->host_dev, &pso_desc,
+                GUID_EXPORT(IID_ID3D12PipelineState), (void **)&pso));
+        ID3D10Blob_Release(shader);
+
+        desc.Width = 2 * sizeof(*values);
+        CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &up, 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
+                NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&upload));
+        CHECK(ID3D12Resource_Map(upload, 0, NULL, (void **)&values));
+        values[0] = 0x10203040;
+        values[1] = 0x50607080;
+        ID3D12Resource_Unmap(upload, 0, NULL);
+        desc.Width = 3 * sizeof(*values);
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &gpu, 0, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&result));
+        desc.Flags = 0;
+        CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &rb, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+                NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&readback));
+        CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&values));
+
+        transition(host, placed->host_res, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        ID3D12GraphicsCommandList6_CopyBufferRegion(host, placed->host_res, ROOT_OFFSET, upload, 0, sizeof(*values));
+        ID3D12GraphicsCommandList6_CopyBufferRegion(host, placed->host_res, TABLE_OFFSET,
+                upload, sizeof(*values), sizeof(*values));
+        transition(host, placed->host_res, D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        ID3D12GraphicsCommandList6_SetPipelineState(host, pso);
+        METHOD(list, 41, set_cbv_fn)(list, 0, va + ROOT_OFFSET);
+        write_cbv(heap, 0, va + TABLE_OFFSET);
+        /* The guest value fits, but the host CBV's padded size crosses the resource end. */
+        *(UINT32 *)(data + WIDTH - ROOT_OFFSET) = 0x90a0b0c0;
+        write_cbv(heap, 1, va + WIDTH - ROOT_OFFSET);
+        set_table(list, 1, table);
+        if (legacy)
+        {
+            EXPECT(list->cmp_root_val[0] != placed->host_va + ROOT_OFFSET);
+            EXPECT(heap->entries[0].staged_host_va != placed->host_va + TABLE_OFFSET);
+        }
+        else
+        {
+            EXPECT(device->host_uniform_buffer_limits.offset_alignment <= ROOT_OFFSET);
+            EXPECT(list->cmp_root_val[0] == placed->host_va + ROOT_OFFSET);
+            EXPECT(heap->entries[0].staged_host_va == placed->host_va + TABLE_OFFSET);
+            EXPECT(heap->entries[0].native_buffer_va_generation && !heap->entries[1].native_buffer_va_generation);
+        }
+        EXPECT(heap->entries[1].staged_host_va != placed->host_va + WIDTH - ROOT_OFFSET);
+
+        ID3D12GraphicsCommandList6_SetComputeRootUnorderedAccessView(host, 2, ID3D12Resource_GetGPUVirtualAddress(result));
+        ID3D12GraphicsCommandList6_Dispatch(host, 1, 1, 1);
+        transition(host, result, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        ID3D12GraphicsCommandList6_CopyBufferRegion(host, readback, 0, result, 0, desc.Width);
+        CHECK(METHOD(list, 9, close_fn)(list));
+        METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
+        CHECK(METHOD(queue, 16, signal_fn)(queue, fence, 1));
+        CHECK(ID3D12Fence_SetEventOnCompletion(fence, 1, finished));
+        EXPECT(WaitForSingleObject(finished, 5000) == WAIT_OBJECT_0);
+        printf("root, table, crossing tail: %08x %08x %08x\n", values[0], values[1], values[2]);
+        EXPECT(values[0] == (legacy ? 0 : 0x10203040) && values[1] == (legacy ? 0 : 0x50607080));
+        EXPECT(values[2] == 0x90a0b0c0);
+        EXPECT(!*(UINT32 *)(data + ROOT_OFFSET) && !*(UINT32 *)(data + TABLE_OFFSET));
+
+        if (!legacy)
+        {
+            IUnknown_Release((IUnknown *)list);
+            CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL,
+                    GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&list));
+            METHOD(list, 32, set_heaps_fn)(list, 1, (void *const *)&heap);
+            METHOD(list, 33, set_root_fn)(list, root);
+            generation = heap->entries[0].native_buffer_va_generation;
+            desc.Width = WIDTH;
+            CHECK(METHOD(device, 44, placed_fn)(device, va, &desc, D3D12_RESOURCE_STATE_COMMON,
+                    NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&replacement));
+            set_table(list, 1, table);
+            EXPECT(replacement->host_va != placed->host_va && heap->entries[0].res == replacement);
+            EXPECT(heap->entries[0].staged_host_va == replacement->host_va + TABLE_OFFSET);
+            EXPECT(heap->entries[0].native_buffer_va_generation != generation);
+            IUnknown_Release((IUnknown *)replacement);
+            set_table(list, 1, table);
+            EXPECT(heap->entries[0].res == placed && heap->entries[0].staged_host_va == placed->host_va + TABLE_OFFSET);
+            puts("native table followed replacement at the same guest VA");
+        }
+
+        ID3D12Resource_Unmap(readback, 0, NULL);
+        ID3D12Resource_Release(readback);
+        ID3D12Resource_Release(result);
+        ID3D12Resource_Release(upload);
+        ID3D12PipelineState_Release(pso);
+        IUnknown_Release((IUnknown *)fence);
+        IUnknown_Release((IUnknown *)queue);
+        CloseHandle(finished);
+    }
+
+    IUnknown_Release((IUnknown *)list);
+    IUnknown_Release((IUnknown *)root);
+    IUnknown_Release((IUnknown *)allocator);
+    IUnknown_Release((IUnknown *)heap);
+    IUnknown_Release((IUnknown *)placed);
+    if (device->sparse)
+    {
+        EXPECT(MapUserPhysicalPages(guest, count, NULL));
+        EXPECT(FreeUserPhysicalPages(GetCurrentProcess(), &count, frames) && count == 2);
+    }
+    IUnknown_Release((IUnknown *)device);
+    VirtualFree(guest, 0, MEM_RELEASE);
+    return 0;
+}

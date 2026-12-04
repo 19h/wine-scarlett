@@ -781,7 +781,9 @@ struct xs_device
     HANDLE                     precompile_threads[16];
     UINT32                     precompile_thread_count;
     HANDLE                     pso_host_sem;   /* caps concurrent heavy (1..4 MiB SPV) compiles to bound peak RSS */
-    CRITICAL_SECTION           pso_giant_lock; /* serializes giant (>= 4 MiB SPV) megakernel compiles */
+    CRITICAL_SECTION           pso_giant_lock; /* unused: kept for its Initialize/Delete pairing */
+    HANDLE                     pso_giant_sem;  /* caps concurrent giant (>= 4 MiB SPV) compiles (XS_GIANT_PARALLEL) */
+    LONG                       giant_workers;  /* precompile workers that take giant PSOs, = the cap */
     volatile LONG              precompile_stop;
     volatile LONG              in_3d_world;
     volatile LONG              frame_world_wait_ms;

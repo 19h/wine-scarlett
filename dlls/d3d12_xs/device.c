@@ -1414,11 +1414,11 @@ static HRESULT xs_host_create_graphics(struct xs_pso *p, const D3D12_GRAPHICS_PI
         SIZE_T spv_sz = gd->VS.BytecodeLength + gd->PS.BytecodeLength + gd->GS.BytecodeLength;
         bool is_giant = (spv_sz >= XS_PSO_GIANT_SPV_BYTES);
         bool is_heavy = (spv_sz >= XS_PSO_HEAVY_SPV_BYTES);
-        if (is_giant && p->dev) EnterCriticalSection(&p->dev->pso_giant_lock);
+        if (is_giant && p->dev) WaitForSingleObject(p->dev->pso_giant_sem, INFINITE);
         if (is_heavy && p->dev && p->dev->pso_host_sem) WaitForSingleObject(p->dev->pso_host_sem, INFINITE);
         hr = ID3D12Device2_CreateGraphicsPipelineState(p->dev->host_dev, gd, &IID_ID3D12PipelineState, (void **)out);
         if (is_heavy && p->dev && p->dev->pso_host_sem) ReleaseSemaphore(p->dev->pso_host_sem, 1, NULL);
-        if (is_giant && p->dev) LeaveCriticalSection(&p->dev->pso_giant_lock);
+        if (is_giant && p->dev) ReleaseSemaphore(p->dev->pso_giant_sem, 1, NULL);
         return hr;
     }
 
@@ -1467,11 +1467,11 @@ static HRESULT xs_host_create_graphics(struct xs_pso *p, const D3D12_GRAPHICS_PI
         SIZE_T spv_sz = gd->VS.BytecodeLength + gd->PS.BytecodeLength + gd->GS.BytecodeLength;
         bool is_giant = (spv_sz >= XS_PSO_GIANT_SPV_BYTES);
         bool is_heavy = (spv_sz >= XS_PSO_HEAVY_SPV_BYTES);
-        if (is_giant && p->dev) EnterCriticalSection(&p->dev->pso_giant_lock);
+        if (is_giant && p->dev) WaitForSingleObject(p->dev->pso_giant_sem, INFINITE);
         if (is_heavy && p->dev && p->dev->pso_host_sem) WaitForSingleObject(p->dev->pso_host_sem, INFINITE);
         hr = ID3D12Device2_CreatePipelineState(p->dev->host_dev, &sdesc, &IID_ID3D12PipelineState, (void **)out);
         if (is_heavy && p->dev && p->dev->pso_host_sem) ReleaseSemaphore(p->dev->pso_host_sem, 1, NULL);
-        if (is_giant && p->dev) LeaveCriticalSection(&p->dev->pso_giant_lock);
+        if (is_giant && p->dev) ReleaseSemaphore(p->dev->pso_giant_sem, 1, NULL);
         return hr;
     }
 }
@@ -1756,12 +1756,12 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
                     LeaveCriticalSection(&p->dev->pso_ready_lock);
                 }
             }
-            if (is_giant && p->dev) EnterCriticalSection(&p->dev->pso_giant_lock);
+            if (is_giant && p->dev) WaitForSingleObject(p->dev->pso_giant_sem, INFINITE);
             if (is_heavy && p->dev && p->dev->pso_host_sem) WaitForSingleObject(p->dev->pso_host_sem, INFINITE);
             hr = ID3D12Device2_CreateComputePipelineState(p->dev->host_dev, &cd,
                     &IID_ID3D12PipelineState, (void **)&new_pso);
             if (is_heavy && p->dev && p->dev->pso_host_sem) ReleaseSemaphore(p->dev->pso_host_sem, 1, NULL);
-            if (is_giant && p->dev) LeaveCriticalSection(&p->dev->pso_giant_lock);
+            if (is_giant && p->dev) ReleaseSemaphore(p->dev->pso_giant_sem, 1, NULL);
         }
         host_ticks = xs_ft_now() - fth;
         if (cs_spv) HeapFree(GetProcessHeap(), 0, cs_spv);
@@ -1919,12 +1919,12 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
                     LeaveCriticalSection(&p->dev->pso_ready_lock);
                 }
             }
-            if (is_giant && p->dev) EnterCriticalSection(&p->dev->pso_giant_lock);
+            if (is_giant && p->dev) WaitForSingleObject(p->dev->pso_giant_sem, INFINITE);
             if (is_heavy && p->dev && p->dev->pso_host_sem) WaitForSingleObject(p->dev->pso_host_sem, INFINITE);
             hr = ID3D12Device2_CreatePipelineState(p->dev->host_dev, &sdesc,
                     &IID_ID3D12PipelineState, (void **)&new_pso);
             if (is_heavy && p->dev && p->dev->pso_host_sem) ReleaseSemaphore(p->dev->pso_host_sem, 1, NULL);
-            if (is_giant && p->dev) LeaveCriticalSection(&p->dev->pso_giant_lock);
+            if (is_giant && p->dev) ReleaseSemaphore(p->dev->pso_giant_sem, 1, NULL);
         }
         host_ticks = xs_ft_now() - fth;
         if (ms_spv) HeapFree(GetProcessHeap(), 0, ms_spv);
@@ -2959,6 +2959,7 @@ void xs_device_release(struct xs_device *dev)
         DeleteCriticalSection(&dev->pso_ready_lock);
         DeleteCriticalSection(&dev->pso_giant_lock);
         if (dev->pso_host_sem) CloseHandle(dev->pso_host_sem);
+        if (dev->pso_giant_sem) CloseHandle(dev->pso_giant_sem);
         xs_device_stop_host_sweep(dev);
         xs_device_release_detached_heaps(dev);
         xs_device_release_raw_placed_resources(dev);
@@ -4141,6 +4142,15 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     InitializeConditionVariable(&dev->pso_ready_cv);
     InitializeCriticalSection(&dev->pso_giant_lock);
     dev->pso_host_sem = CreateSemaphoreW(NULL, 4, 4, NULL);
+    {
+        /* Giant compiles run one at a time: a cold-cache host OOM (7ac43c50200), and two at once took the game to
+         * 54 GB RSS with no host memory left on a 61 GB machine (2026-12-04). XS_GIANT_PARALLEL=n allows n. */
+        const char *e = XS_GETENV("XS_GIANT_PARALLEL");
+        LONG n = e ? atoi(e) : 1;
+        if (n < 1) n = 1;
+        dev->pso_giant_sem = CreateSemaphoreW(NULL, n, n, NULL);
+        dev->giant_workers = n;
+    }
     dev->host_dev = host_dev;
     ID3D12Device2_QueryInterface(host_dev, &IID_ID3D12Device, (void **)&dev->host_dev0);
     ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_FRAGMENT_SHADER_BARYCENTRIC,
@@ -4202,8 +4212,8 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
             HANDLE h;
             dev->precompile_args[ti].dev = dev;
             /* 0..1: fast urgent-only (<1M); 2..10: fast urgent+precompile (<1M);
-             * 11..14: heavy (1..4M, 4 concurrent); 15: giant (>=4M, 1-at-a-time). */
-            if (ti == 15u) dev->precompile_args[ti].role = 4u;
+             * 11..14: heavy (1..4M, 4 concurrent); 15 (and 14.. for XS_GIANT_PARALLEL > 1): giant (>=4M). */
+            if (ti >= 16u - (UINT)min(max(dev->giant_workers, 1), 4)) dev->precompile_args[ti].role = 4u;
             else if (ti >= 11u) dev->precompile_args[ti].role = 3u;
             else if (ti < 2u) dev->precompile_args[ti].role = 0u;
             else dev->precompile_args[ti].role = 1u;

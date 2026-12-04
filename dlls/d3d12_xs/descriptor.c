@@ -183,20 +183,25 @@ static void stamp_shadow_token_at(struct xs_desc_heap *h, UINT32 idx, BYTE *deta
     h->entries[idx].mirrored_src_gen = tok.gen;
 }
 
+static struct xs_desc_heap *const *desc_heap_list(struct xs_device *dev, UINT32 *count, bool *locked);
+
 static struct xs_desc_heap *find_heap_by_id(struct xs_device *dev, UINT32 heap_id)
 {
-    UINT32 i;
+    struct xs_desc_heap *const *heaps;
     struct xs_desc_heap *found = NULL;
-    xs_dev_lock_enter(&dev->lock);
-    for (i = 0; i < dev->desc_heap_count; ++i)
+    UINT32 i, n;
+    bool locked;
+
+    heaps = desc_heap_list(dev, &n, &locked);
+    for (i = 0; i < n; ++i)
     {
-        if (dev->desc_heaps[i]->heap_id == heap_id)
+        if (heaps[i]->heap_id == heap_id)
         {
-            found = dev->desc_heaps[i];
+            found = heaps[i];
             break;
         }
     }
-    LeaveCriticalSection(&dev->lock);
+    if (locked) LeaveCriticalSection(&dev->lock);
     return found;
 }
 
@@ -1429,6 +1434,52 @@ static UINT32 xbox_inc_for_type(D3D12_DESCRIPTOR_HEAP_TYPE type)
     }
 }
 
+/* Every bind, copy and view creation resolves a descriptor handle to its heap, from all recording threads at once,
+ * while heaps come and go rarely. The registry is therefore also published as an immutable array: lookups read the
+ * current one without dev->lock. Replaced arrays are kept (they are small and few), so a lookup that still reads one
+ * never touches freed memory; the heaps themselves follow the same rules as before, when a lookup used the heap it
+ * found after dropping the lock. */
+struct xs_desc_heap_snap
+{
+    struct xs_desc_heap_snap *retired;
+    UINT32 count;
+    struct xs_desc_heap *heaps[1];
+};
+
+/* dev->lock held */
+static void desc_heap_publish_locked(struct xs_device *dev)
+{
+    struct xs_desc_heap_snap *s = HeapAlloc(GetProcessHeap(), 0, offsetof(struct xs_desc_heap_snap, heaps[0])
+            + (SIZE_T)max(dev->desc_heap_count, 1) * sizeof(s->heaps[0]));
+    if (!s)
+    {
+        /* no array: lookups take the locked list (the old array is left to readers still on it) */
+        __atomic_store_n(&dev->desc_heap_snap, NULL, __ATOMIC_RELEASE);
+        return;
+    }
+    s->count = dev->desc_heap_count;
+    if (s->count) memcpy(s->heaps, dev->desc_heaps, s->count * sizeof(s->heaps[0]));
+    s->retired = dev->desc_heap_snap;
+    __atomic_store_n(&dev->desc_heap_snap, s, __ATOMIC_RELEASE);
+}
+
+/* The heaps to look through: the published array, or (none published) the live list with dev->lock taken, which
+ * *locked tells the caller to release. */
+static struct xs_desc_heap *const *desc_heap_list(struct xs_device *dev, UINT32 *count, bool *locked)
+{
+    const struct xs_desc_heap_snap *s = __atomic_load_n(&dev->desc_heap_snap, __ATOMIC_ACQUIRE);
+    if (s)
+    {
+        *locked = false;
+        *count = s->count;
+        return s->heaps;
+    }
+    xs_dev_lock_enter(&dev->lock);
+    *locked = true;
+    *count = dev->desc_heap_count;
+    return dev->desc_heaps;
+}
+
 static void desc_heap_register(struct xs_device *dev, struct xs_desc_heap *h)
 {
     xs_dev_lock_enter(&dev->lock);
@@ -1446,6 +1497,7 @@ static void desc_heap_register(struct xs_device *dev, struct xs_desc_heap *h)
     }
     if (dev->desc_heap_count < dev->desc_heap_cap)
         dev->desc_heaps[dev->desc_heap_count++] = h;
+    desc_heap_publish_locked(dev);
     LeaveCriticalSection(&dev->lock);
 }
 
@@ -1461,6 +1513,7 @@ static void desc_heap_unregister(struct xs_device *dev, struct xs_desc_heap *h)
             break;
         }
     }
+    desc_heap_publish_locked(dev);
     LeaveCriticalSection(&dev->lock);
 }
 
@@ -1491,15 +1544,16 @@ static bool xs_desc_resolve_cpu_in_heap(struct xs_device *dev, D3D12_CPU_DESCRIP
         struct xs_desc_heap **heap_out, UINT32 *idx_out, D3D12_CPU_DESCRIPTOR_HANDLE *host_out)
 {
     UINT64 ptr = (UINT64)handle.ptr;
-    UINT32 i;
-    bool found = false;
+    struct xs_desc_heap *const *heaps;
+    UINT32 i, n;
+    bool found = false, locked;
 
     if (!dev || !ptr) return false;
 
-    xs_dev_lock_enter(&dev->lock);
-    for (i = 0; i < dev->desc_heap_count; ++i)
+    heaps = desc_heap_list(dev, &n, &locked);
+    for (i = 0; i < n; ++i)
     {
-        struct xs_desc_heap *h = dev->desc_heaps[i];
+        struct xs_desc_heap *h = heaps[i];
         UINT64 base, len;
         if (h->is_detached) continue;
         base = (UINT64)(uintptr_t)h->shadow_cpu;
@@ -1516,7 +1570,7 @@ static bool xs_desc_resolve_cpu_in_heap(struct xs_device *dev, D3D12_CPU_DESCRIP
             break;
         }
     }
-    LeaveCriticalSection(&dev->lock);
+    if (locked) LeaveCriticalSection(&dev->lock);
     return found;
 }
 
@@ -1554,15 +1608,16 @@ bool xs_desc_resolve_gpu(struct xs_device *dev, D3D12_GPU_DESCRIPTOR_HANDLE hand
         struct xs_desc_heap **heap_out, UINT32 *idx_out, D3D12_GPU_DESCRIPTOR_HANDLE *host_out)
 {
     UINT64 ptr = handle.ptr;
-    UINT32 i;
-    bool found = false;
+    struct xs_desc_heap *const *heaps;
+    UINT32 i, n;
+    bool found = false, locked;
 
     if (!dev || !ptr) return false;
 
-    xs_dev_lock_enter(&dev->lock);
-    for (i = 0; i < dev->desc_heap_count; ++i)
+    heaps = desc_heap_list(dev, &n, &locked);
+    for (i = 0; i < n; ++i)
     {
-        struct xs_desc_heap *h = dev->desc_heaps[i];
+        struct xs_desc_heap *h = heaps[i];
         UINT64 base, len;
         if (h->is_detached) continue;
         base = (UINT64)(uintptr_t)h->shadow_cpu;
@@ -1579,7 +1634,7 @@ bool xs_desc_resolve_gpu(struct xs_device *dev, D3D12_GPU_DESCRIPTOR_HANDLE hand
             break;
         }
     }
-    LeaveCriticalSection(&dev->lock);
+    if (locked) LeaveCriticalSection(&dev->lock);
     return found;
 }
 

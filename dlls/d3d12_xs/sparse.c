@@ -95,7 +95,7 @@ struct xs_sparse_state
     struct gameos_physical_mappings *watch_mappings;
     struct gameos_physical_mapping *last_mappings;
     struct gameos_physical_writes *writes;
-    struct gameos_watch_range *watch_ranges;
+    struct gameos_watch_interval *watch_ranges;
     UINT32 mapping_capacity, last_mapping_count, range_count;
     LONG failed;
     BYTE snapshot[XS_SPARSE_TILE];
@@ -655,7 +655,7 @@ static bool xs_sparse_build_watch_plan(struct xs_sparse_state *state, struct gam
 {
     UINT32 i, j, count = maps->mapping_count;
     struct gameos_physical_mapping *previous;
-    struct gameos_watch_range *ranges;
+    struct gameos_watch_interval *ranges;
     UINT64 address, size;
 
     if (state->watch_plan_valid && count == state->last_mapping_count
@@ -696,7 +696,7 @@ static bool xs_sparse_build_watch_plan(struct xs_sparse_state *state, struct gam
         size = (UINT64)(j - i) * XS_SPARSE_TILE;
         if (xs_sparse_enable_watch(state, address, size))
         {
-            state->watch_ranges[state->range_count++] = (struct gameos_watch_range){address, size};
+            state->watch_ranges[state->range_count++] = (struct gameos_watch_interval){address, address + size};
             continue;
         }
         if (j == i + 1)
@@ -709,7 +709,8 @@ static bool xs_sparse_build_watch_plan(struct xs_sparse_state *state, struct gam
         {
             m = &maps->mappings[i];
             if (xs_sparse_enable_watch(state, m->address, XS_SPARSE_TILE))
-                state->watch_ranges[state->range_count++] = (struct gameos_watch_range){m->address, XS_SPARSE_TILE};
+                state->watch_ranges[state->range_count++] = (struct gameos_watch_interval){m->address,
+                        m->address + XS_SPARSE_TILE};
             else
                 xs_sparse_mark_unwatched(state, m);
         }
@@ -754,37 +755,6 @@ static bool xs_sparse_refresh_watch_plan(struct xs_sparse_state *state, ULONG qu
     return true;
 }
 
-static bool xs_sparse_collect_watches(struct xs_sparse_state *state)
-{
-    struct gameos_watch_batch batch;
-    UINT64 resume = 0;
-    UINT32 next = 0, i;
-
-    while (next < state->range_count)
-    {
-        batch.requested = min(state->range_count - next, ARRAY_SIZE(batch.intervals));
-        for (i = 0; i < batch.requested; ++i)
-        {
-            const struct gameos_watch_range *range = &state->watch_ranges[next + i];
-            batch.intervals[i].start = !i && resume ? resume : range->address;
-            batch.intervals[i].end = range->address + range->size;
-        }
-        if (state->gameos(GAMEOS_COLLECT_WRITE_WATCH, &batch, sizeof(batch), NULL, 0) || !batch.completed)
-            return false;
-        for (i = 0; i < batch.completed; ++i)
-        {
-            const struct gameos_watch_interval *iv = &batch.intervals[i];
-            if (iv->count == ~0u) return false;
-            if (iv->first + iv->count == ARRAY_SIZE(batch.pages)
-                    && (resume = batch.pages[ARRAY_SIZE(batch.pages) - 1] + XS_SPARSE_CPU_PAGE) < iv->end)
-                break;
-            ++next;
-            resume = 0;
-        }
-    }
-    return true;
-}
-
 static bool xs_sparse_query_writes(struct xs_sparse_state *state, ULONG bytes)
 {
     UINT32 i;
@@ -817,7 +787,7 @@ static bool xs_sparse_select_dirty(struct xs_sparse_state *state)
         if (!xs_sparse_query_writes(state, write_bytes)) return false;
     }
     if (!xs_sparse_watch_plan_is_current(state) && !xs_sparse_refresh_watch_plan(state, query_bytes)) return false;
-    if (!xs_sparse_collect_watches(state))
+    if (!xs_collect_physical_watches(state->watch_ranges, state->range_count))
     {
         state->watch_query->generation = 0;
         state->watch_plan_valid = false;

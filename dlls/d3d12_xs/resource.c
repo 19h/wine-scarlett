@@ -5436,9 +5436,17 @@ struct xs_raw_sweep
     struct xs_sweep_mark *tab;
     struct xs_resource **drop;
     struct xs_sweep_stat st;
-    UINT32 cap;
+    UINT32 count;
     ULONGLONG now;
 };
+
+static enum xs_raw_at xs_sweep_named_at(const struct xs_sweep_mark *mark)
+{
+    if (mark->n[XS_RAW_AT_STATIC]) return XS_RAW_AT_STATIC;
+    if (mark->n[XS_RAW_AT_DETACHED]) return XS_RAW_AT_DETACHED;
+    if (mark->n[XS_RAW_AT_RING]) return XS_RAW_AT_RING;
+    return XS_RAW_AT_COUNT;
+}
 
 static void xs_free_raw_sweep(struct xs_raw_sweep *sweep)
 {
@@ -5454,19 +5462,18 @@ static struct xs_raw_sweep *xs_collect_raw_sweep(struct xs_device *dev)
 {
     struct xs_desc_heap **heaps;
     struct xs_raw_sweep *sweep;
-    UINT32 n_raw, n_heaps, mask, i;
+    UINT32 n_raw, n_heaps, cap = 1024, mask, i;
     LONG64 scan_start = xs_ft_now(), wait_start;
 
     if (!(sweep = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*sweep)))) return NULL;
-    sweep->cap = 1024;
     sweep->now = GetTickCount64();
     xs_dev_lock_enter(&dev->lock);
     n_raw = dev->raw_placed_count;
     LeaveCriticalSection(&dev->lock);
     if (!n_raw || n_raw > UINT32_MAX / 4u) goto fail;
-    while (sweep->cap / 2 < n_raw) sweep->cap <<= 1;
-    mask = sweep->cap - 1u;
-    sweep->tab = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)sweep->cap * sizeof(*sweep->tab));
+    while (cap / 2 < n_raw) cap <<= 1;
+    mask = cap - 1u;
+    sweep->tab = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)cap * sizeof(*sweep->tab));
     sweep->drop = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)n_raw * sizeof(*sweep->drop));
     if (!sweep->tab || !sweep->drop) goto fail;
     xs_dev_lock_enter(&dev->lock);
@@ -5508,6 +5515,25 @@ static struct xs_raw_sweep *xs_collect_raw_sweep(struct xs_device *dev)
     }
     LeaveCriticalSection(&dev->desc_lock);
     HeapFree(GetProcessHeap(), 0, heaps);
+
+    /* A named copy that was not a candidate already has zero_sweeps clear.
+     * Compact the list to the copies whose retirement state needs a verdict. */
+    for (i = 0; i < cap; ++i)
+    {
+        const struct xs_sweep_mark *mark = &sweep->tab[i];
+        enum xs_raw_at at;
+
+        if (!mark->res) continue;
+        at = xs_sweep_named_at(mark);
+        if (mark->cand || at == XS_RAW_AT_COUNT)
+            sweep->tab[sweep->count++] = *mark;
+        else
+        {
+            sweep->st.named[at]++;
+            sweep->st.named_bytes[at] += mark->res->raw_host_bytes;
+        }
+    }
+
     sweep->st.heaps = n_heaps;
     sweep->st.scan_ticks = xs_ft_now() - scan_start;
     xs_ft_add(XS_FT_SWEEP_SCAN, scan_start);
@@ -5534,11 +5560,10 @@ static void xs_apply_raw_sweep(struct xs_device *dev, struct xs_raw_sweep *sweep
     st->desc_wait_ticks += xs_ft_now() - wait_start;
     xs_ft_add(XS_FT_SWEEP_DESC_WAIT, wait_start);
     xs_dev_lock_enter(&dev->lock);
-    for (i = 0; i < sweep->cap; ++i)
+    for (i = 0; i < sweep->count; ++i)
     {
         struct xs_resource *r = tab[i].res;
         enum xs_raw_at at;
-        if (!r) continue;
         if (r->raw_index >= dev->raw_placed_count || dev->raw_placed_res[r->raw_index] != r
                 || r->raw_use_generation != tab[i].use_generation)
         {
@@ -5549,8 +5574,7 @@ static void xs_apply_raw_sweep(struct xs_device *dev, struct xs_raw_sweep *sweep
                 now > r->raw_touch_ms ? now - r->raw_touch_ms : 0))
         {
         case XS_SWEEP_NAMED:
-            at = tab[i].n[XS_RAW_AT_STATIC] ? XS_RAW_AT_STATIC
-                    : tab[i].n[XS_RAW_AT_DETACHED] ? XS_RAW_AT_DETACHED : XS_RAW_AT_RING;
+            at = xs_sweep_named_at(&tab[i]);
             st->named[at]++;
             st->named_bytes[at] += r->raw_host_bytes;
             break;
@@ -5619,7 +5643,7 @@ void xs_device_sweep_host_copies(struct xs_device *dev)
         InterlockedExchange(&dev->raw_sweep_busy, 0);
     }
 
-    if (InterlockedCompareExchange(&dev->raw_sweep_busy, 1, 0)) return;
+    if (!dev->raw_placed_count || InterlockedCompareExchange(&dev->raw_sweep_busy, 1, 0)) return;
     now = GetTickCount64();
     if (now - dev->raw_sweep_ms < XS_RAW_SWEEP_MS)
         goto done;

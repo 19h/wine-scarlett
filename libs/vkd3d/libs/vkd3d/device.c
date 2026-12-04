@@ -3774,6 +3774,15 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CheckFeatureSupport(ID3D12Device9 
         *(BOOL *)feature_data = device->vk_info.EXT_shader_image_atomic_int64;
         return S_OK;
     }
+    if (feature == WINE_D3D12_FEATURE_UNIFORM_BUFFER_LIMITS)
+    {
+        struct wine_d3d12_uniform_buffer_limits *limits = feature_data;
+
+        if (!limits || feature_data_size != sizeof(*limits)) return E_INVALIDARG;
+        limits->offset_alignment = device->vk_info.device_limits.minUniformBufferOffsetAlignment;
+        limits->max_range = device->vk_info.device_limits.maxUniformBufferRange;
+        return S_OK;
+    }
 
     TRACE("iface %p, feature %s, feature_data %p, feature_data_size %u.\n",
             iface, debug_d3d12_feature(feature), feature_data, feature_data_size);

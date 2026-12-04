@@ -1768,33 +1768,41 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized_i(struct xs_device *dev, D3
     return xs_stage_title_bytes(dev, mirror, xbox_va, (const void *)(ULONG_PTR)xbox_va, byte_size);
 }
 
-/* Constant buffer VA translation: Xbox Scarlett only requires 16-byte CBV alignment, whereas
- * PC D3D12/Vulkan requires 256-byte alignment (NVIDIA truncates low offset bits!). Always stage
- * non-256-byte-aligned CBVs into the 256-byte-aligned transient ring buffer! */
+/* A Scarlett CBV is 16-byte aligned. Use a host buffer at its supported
+ * Vulkan offset when it already holds all the bytes of the requested view. */
 static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_i(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
-        UINT64 byte_size, bool mirror);
+        UINT64 byte_size, bool mirror, UINT32 *out_va_generation);
 
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size)
 {
-    return xs_va_to_host_cbv_i(dev, xbox_va, byte_size, false);
+    return xs_va_to_host_cbv_i(dev, xbox_va, byte_size, false, NULL);
 }
 
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_mirror(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
         UINT64 byte_size)
 {
-    return xs_va_to_host_cbv_i(dev, xbox_va, byte_size, true);
+    return xs_va_to_host_cbv_i(dev, xbox_va, byte_size, true, NULL);
+}
+
+D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_descriptor(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
+        UINT64 byte_size, UINT32 *out_va_generation)
+{
+    return xs_va_to_host_cbv_i(dev, xbox_va, byte_size, true, out_va_generation);
 }
 
 static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_i(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
-        UINT64 byte_size, bool mirror)
+        UINT64 byte_size, bool mirror, UINT32 *out_va_generation)
 {
-    UINT64 off = 0, avail;
+    UINT64 off = 0, avail, generation;
     struct xs_resource *res;
+
+    if (out_va_generation) *out_va_generation = 0;
     if (!xbox_va || !dev) return 0;
 
     if (dev->m_NullConstantBufferAddress && xbox_va == dev->m_NullConstantBufferAddress)
         return xbox_va;
 
+    generation = out_va_generation ? ReadAcquire64(&dev->va_index.change) : 0;
     res = xs_va_lookup(dev, xbox_va, &off);
     /* past the host buffer: no host bytes there, read title memory at the address (see xs_va_to_host_sized) */
     if (res && res->host_va && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && off >= res->desc.Width)
@@ -1803,6 +1811,20 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_i(struct xs_device *dev, D3D1
     {
         D3D12_GPU_VIRTUAL_ADDRESS host_addr = res->host_va + off;
         bool unaligned = (host_addr & 255ull) != 0;
+        bool device_backed = xs_buffer_has_current_host_backing(res);
+
+        if (unaligned && device_backed && dev->host_uniform_buffer_limits.offset_alignment)
+        {
+            UINT32 alignment = max(16u, dev->host_uniform_buffer_limits.offset_alignment);
+            UINT64 size = byte_size ? byte_size : 65536;
+
+            if (!mirror && off < res->size_bytes) size = min(size, res->size_bytes - off);
+            /* A sparse buffer's prefix was checked against the same host
+             * alignment when its Vulkan buffer was created. */
+            if (alignment < 256 && !(alignment & (alignment - 1)) && !((host_addr | off) & (alignment - 1))
+                    && size <= res->desc.Width - off && size <= dev->host_uniform_buffer_limits.max_range)
+                unaligned = false;
+        }
         if (unaligned)
         {
             static LONG s_unaligned_cbv = 0;
@@ -1825,6 +1847,8 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_i(struct xs_device *dev, D3D1
                 if (avail)
                     memcpy((BYTE *)res->mapped_upload_ptr + off, (const BYTE *)res->cpu_ptr + off, (SIZE_T)avail);
             }
+            else if (generation && device_backed && byte_size <= res->desc.Width - off)
+                *out_va_generation = xs_native_buffer_va_generation(dev, generation);
             return host_addr;
         }
         if (res->cpu_ptr)

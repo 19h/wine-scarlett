@@ -592,12 +592,8 @@ static bool xs_create_staged_buf_srv(struct xs_device *dev, UINT64 src_va, UINT6
         backing = res->host_res;
         /* Record the generation only if future visits have no CPU bytes to
          * restage and no tail whose guest readability can change. */
-        if (va_generation && va_generation <= UINT_MAX && !(va_generation & 1)
-                && byte_len <= res->desc.Width - staged_off
-                && (!res->is_placed_x || !res->cpu_ptr
-                    || (!res->mapped_upload_ptr && (res->uav_buf_shadow || res->sparse)))
-                && va_generation == ReadAcquire64(&dev->va_index.change))
-            *out_va_generation = va_generation;
+        if (va_generation && byte_len <= res->desc.Width - staged_off && xs_buffer_has_current_host_backing(res))
+            *out_va_generation = xs_native_buffer_va_generation(dev, va_generation);
         byte_len = min(byte_len, res->desc.Width - staged_off);
     }
 
@@ -933,9 +929,9 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
         persistent = stable_raw && dst_heap->ring_pt && idx < XS_DESC_RING_BASE && size && !(size & 3);
         if (same)
         {
-            if (de->native_srv_va_generation)
+            if (de->native_buffer_va_generation)
             {
-                if (de->native_srv_va_generation == ReadAcquire64(&dev->va_index.change)) return;
+                if (de->native_buffer_va_generation == ReadAcquire64(&dev->va_index.change)) return;
             }
             else if (!restage_live && !persistent) return;
             if (de->res && de->res->sparse) return;
@@ -987,7 +983,7 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
         }
         if (unchanged)
         {
-            de->native_srv_va_generation = native_va_generation;
+            de->native_buffer_va_generation = native_va_generation;
             return;
         }
         memset(de, 0, sizeof(*de));
@@ -1010,7 +1006,7 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
         de->staged_host_sz = staged_size;
         de->staged_host_idx = host_idx;
         de->staged_pool_gen = cur_pool_gen;
-        de->native_srv_va_generation = native_va_generation;
+        de->native_buffer_va_generation = native_va_generation;
         xs_desc_set_slot_meta(dst_heap, host_idx, de->slot_meta, de->buffer_records);
         if (stable) IUnknown_Release((IUnknown *)stable);
         return;
@@ -1021,16 +1017,26 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
         UINT64 cbv_va = view.BufferLocation;
         UINT32 cbv_sz = view.SizeInBytes;
         struct xs_desc_entry *de = &dst_heap->entries[idx];
-        bool same_cbv = (!folded && de->kind == XS_DESC_CBV && de->gpu_va == cbv_va && de->size_bytes == cbv_sz);
-        if (same_cbv && !restage_live)
+        bool same = de->kind == XS_DESC_CBV && !de->mirrored_src_heap_id && de->gpu_va == cbv_va
+                && de->size_bytes == cbv_sz && de->buffer_records == dw[2];
+        bool same_cbv = !folded && same;
+
+        if (same && de->native_buffer_va_generation && de->staged_host_idx == host_idx
+                && cur_pool_gen && de->staged_pool_gen == cur_pool_gen
+                && de->native_buffer_va_generation == ReadAcquire64(&dev->va_index.change)) return;
+        if (same_cbv && !restage_live && !de->native_buffer_va_generation)
             return;
         if (cbv_va && cbv_sz)
         {
+            UINT64 generation = ReadAcquire64(&dev->va_index.change);
+            UINT32 native_va_generation;
             D3D12_CONSTANT_BUFFER_VIEW_DESC cbv;
             D3D12_CPU_DESCRIPTOR_HANDLE hdst;
             bool same_host;
+
             cbv.SizeInBytes = xs_cbv_host_size(dev, cbv_va, cbv_sz);
-            cbv.BufferLocation = xs_va_to_host_cbv_mirror(dev, cbv_va, cbv.SizeInBytes);
+            cbv.BufferLocation = xs_va_to_host_cbv_descriptor(dev, cbv_va, cbv.SizeInBytes, &native_va_generation);
+            de->native_buffer_va_generation = native_va_generation == generation ? native_va_generation : 0;
             same_host = (cur_pool_gen != 0 && de->kind == XS_DESC_CBV
                     && de->staged_host_va == cbv.BufferLocation && de->staged_host_sz == cbv.SizeInBytes
                     && de->staged_host_idx == host_idx && de->staged_pool_gen == cur_pool_gen);
@@ -1041,10 +1047,10 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
                 hdst.ptr = dst_heap->host_cpu_start.ptr + (SIZE_T)host_idx * dst_heap->host_inc;
                 ID3D12Device2_CreateConstantBufferView(dev->host_dev, &cbv, hdst);
             }
+            de->res = xs_va_lookup(dev, cbv_va, NULL);
             if (!same_cbv)
             {
                 de->kind = XS_DESC_CBV;
-                de->res = xs_va_lookup(dev, cbv_va, NULL);
                 de->gpu_va = cbv_va;
                 de->size_bytes = cbv_sz;
                 de->elem_stride = 16u;
@@ -1223,7 +1229,7 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
                 }
                 de->kind = se->kind;
                 de->persistent_raw_srv = false;
-                de->native_srv_va_generation = 0;
+                de->native_buffer_va_generation = 0;
                 de->res = se->res;
                 de->gpu_va = se->gpu_va;
                 de->size_bytes = se->size_bytes;
@@ -1301,6 +1307,7 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
                 de->typed_view = (struct xs_typed_view){0};
                 de->typed_tclass = XS_TCLASS_RAW;
                 de->slot_meta = XS_SLOT_META_RAW(de->elem_stride, 0u, true);
+                de->native_buffer_va_generation = 0;
                 de->staged_host_va = cbv.BufferLocation;
                 de->staged_host_sz = aligned_sz;
                 de->staged_host_idx = host_idx;
@@ -1393,7 +1400,10 @@ static void xs_desc_scan_slot_range_locked(struct xs_device *dev, struct xs_desc
         {
             const struct xs_desc_entry *de = &h->entries[idx];
             D3D12_CONSTANT_BUFFER_VIEW_DESC view = xs_decode_cbv(dw);
-            if (de->kind != XS_DESC_CBV || de->gpu_va != view.BufferLocation || de->size_bytes != view.SizeInBytes)
+            if (de->kind != XS_DESC_CBV || de->gpu_va != view.BufferLocation || de->size_bytes != view.SizeInBytes
+                    || de->buffer_records != dw[2]
+                    || (de->native_buffer_va_generation
+                        && de->native_buffer_va_generation != ReadAcquire64(&dev->va_index.change)))
                 xs_desc_sync_slot_locked(dev, h, idx, false);
         }
         else if (dw[0] == XS_DESC_TOKEN_MAGIC)
@@ -2632,7 +2642,7 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
     h->entries[idx].staged_host_sz = 0;
     h->entries[idx].staged_host_idx = 0;
     h->entries[idx].staged_pool_gen = 0;
-    h->entries[idx].native_srv_va_generation = 0;
+    h->entries[idx].native_buffer_va_generation = 0;
     if (pdesc && pdesc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER)
     {
         UINT32 elem_bytes = pdesc->Buffer.StructureByteStride;

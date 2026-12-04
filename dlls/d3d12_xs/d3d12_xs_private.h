@@ -340,7 +340,7 @@ struct xs_desc_entry
     UINT32              mirrored_src_gen;
     bool                is_buf_srv;
     bool                persistent_raw_srv;
-    UINT32              native_srv_va_generation; /* zero unless the full inline SRV uses a registered host buffer */
+    UINT32              native_buffer_va_generation; /* zero unless the full inline view uses a registered host buffer */
     UINT64              srv_first_elem;
     UINT32              srv_num_elems;
     UINT32              srv_stride;
@@ -832,6 +832,7 @@ struct xs_device
     UINT64                      last_shadow_verify_frame;
     volatile UINT64             dbg_present_count;
     struct xs_sparse_state     *sparse;
+    struct wine_d3d12_uniform_buffer_limits host_uniform_buffer_limits;
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);
@@ -913,6 +914,19 @@ struct xs_resource
     UINT32                    collect_gen;    /* collection that last took it as a candidate */
     struct xs_sparse_view    *sparse;
 };
+
+static inline bool xs_buffer_has_current_host_backing(const struct xs_resource *res)
+{
+    return res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+            && (!res->is_placed_x || !res->cpu_ptr
+                || (!res->mapped_upload_ptr && (res->uav_buf_shadow || res->sparse)));
+}
+
+static inline UINT32 xs_native_buffer_va_generation(const struct xs_device *dev, UINT64 generation)
+{
+    return generation <= UINT_MAX && !(generation & 1)
+            && generation == ReadAcquire64(&dev->va_index.change) ? (UINT32)generation : 0;
+}
 
 struct xs_heap
 {
@@ -1450,6 +1464,8 @@ D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized_mirror(struct xs_device *dev, D3D1
         UINT64 byte_size);
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_mirror(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
         UINT64 byte_size);
+D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_descriptor(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
+        UINT64 byte_size, UINT32 *va_generation);
 D3D12_GPU_VIRTUAL_ADDRESS xs_stage_cpu_bytes(struct xs_device *dev, const void *src, UINT64 byte_size);
 struct xs_dirty_tex_item
 {

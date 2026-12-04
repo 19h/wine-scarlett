@@ -4176,6 +4176,10 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     }
     dev->host_dev = host_dev;
     ID3D12Device2_QueryInterface(host_dev, &IID_ID3D12Device, (void **)&dev->host_dev0);
+    dev->host_uniform_buffer_limits = (struct wine_d3d12_uniform_buffer_limits){
+            D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16u};
+    ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_UNIFORM_BUFFER_LIMITS,
+            &dev->host_uniform_buffer_limits, sizeof(dev->host_uniform_buffer_limits));
     xs_sparse_init(dev);
     ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_FRAGMENT_SHADER_BARYCENTRIC,
             &dev->fragment_shader_barycentric, sizeof(dev->fragment_shader_barycentric));

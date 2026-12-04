@@ -2145,7 +2145,7 @@ static UINT32 xs_raw_va_hash(UINT64 va)
 
 static void xs_raw_enqueue_dirty_locked(struct xs_device *dev, struct xs_resource *res)
 {
-    if (!dev || !res || !res->is_raw_placed || res->in_raw_dirty_list) return;
+    if (!dev || !res || !res->is_raw_placed || res->sparse || res->in_raw_dirty_list) return;
     if (dev->raw_dirty_count == dev->raw_dirty_cap)
     {
         UINT32 nc = dev->raw_dirty_cap ? dev->raw_dirty_cap * 2u : 256u;
@@ -2162,6 +2162,7 @@ static void xs_raw_enqueue_dirty_locked(struct xs_device *dev, struct xs_resourc
 
 static void xs_mark_raw_dirty(struct xs_device *dev, struct xs_resource *res, ULONGLONG now_ms)
 {
+    if (res->sparse) return;
     res->cpu_dirty = true;
     res->last_scan_ms = 0;
     res->last_change_ms = now_ms;
@@ -2767,7 +2768,7 @@ static UINT32 xs_device_collect_dirty_placed_resources_inner(struct xs_device *d
         for (i = 0; i < rsweep && n_dirty < cap; ++i)
         {
             struct xs_resource *res = dev->raw_placed_res[(rstart + i) % rn];
-            if (!res || res->collect_gen == gen) continue;
+            if (!res || res->sparse || res->collect_gen == gen) continue;
             if (!xs_collect_add_locked(&check, &n_cand, cand_cap, res, false, gen))
                 xs_check_dirty_placed_tex_locked(res, now_ms, false, true, out_texs, &n_dirty, cap);
         }
@@ -6298,8 +6299,8 @@ static bool xs_formats_compatible(DXGI_FORMAT res_fmt, DXGI_FORMAT view_fmt)
 /* Lazily resolve or create a host Vulkan texture backing for CreatePlacedRawShaderResourceViewX / UAVX.
  * First reuses any title-created placed texture at exact VA (so GPU-written RTs/copies are sampled directly!),
  * then reuses a cached raw-placed texture for (va, normalized rdesc), otherwise creates & caches one. */
-struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va,
-        const D3D12_RESOURCE_DESC *rdesc, DXGI_FORMAT view_fmt, UINT32 req_base_mip)
+static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va,
+        const D3D12_RESOURCE_DESC *rdesc, DXGI_FORMAT view_fmt, UINT32 req_base_mip, bool sparse_srv)
 {
     D3D12_RESOURCE_DESC norm, clean;
     D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
@@ -6329,7 +6330,7 @@ struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_G
 
     /* 1. Reuse any existing placed/committed texture at exact VA with matching geometry & compatible format
      *    (critical when the GPU rendered to or copied into a placed texture and a raw SRV aliases it!) */
-    n_exact = xs_va_lookup_exact(dev, va, exact, ARRAY_SIZE(exact));
+    n_exact = sparse_srv ? 0 : xs_va_lookup_exact(dev, va, exact, ARRAY_SIZE(exact));
     for (i = 0; i < n_exact; ++i)
     {
         struct xs_resource *cand = exact[i];
@@ -6375,7 +6376,7 @@ struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_G
         struct xs_resource *cand;
         for (cand = dev->raw_va_buckets[xs_raw_va_hash(va)]; cand; cand = cand->raw_hash_next)
         {
-            if (cand->xbox_va != va) continue;
+            if (cand->xbox_va != va || !!cand->sparse != sparse_srv) continue;
             if (cand->host_base_mip > req_base_mip) continue;
             if (cand->desc.Dimension == norm.Dimension
                     && cand->desc.Width == norm.Width
@@ -6398,7 +6399,7 @@ struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_G
 
     LeaveCriticalSection(&dev->lock);
 
-    /* 3. Lazily allocate a new host Vulkan texture backed by Scarlett unified XMem at `va` */
+    /* 3. Lazily create a host resource for the guest address. */
     r = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*r));
     if (!r) return NULL;
     r->hdr.m_pFunction = g_xs_resource_vtbl;
@@ -6440,7 +6441,19 @@ struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_G
     r->size_bytes = clean.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? norm.Width
             : estimate_resource_bytes(dev, &r->desc);
 
-    if (clean.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+    if (sparse_srv)
+    {
+        if (!xs_sparse_create_buffer(r, &clean))
+        {
+            xs_resource_free_body(r, false);
+            return NULL;
+        }
+        r->current_state = D3D12_RESOURCE_STATE_COMMON;
+        r->host_va = ID3D12Resource_GetGPUVirtualAddress(r->host_res);
+        r->cpu_dirty = false;
+        hr = S_OK;
+    }
+    else if (clean.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
     {
         UINT64 available = readable_bytes_at(r->cpu_ptr, norm.Width);
         if (available < norm.Width)
@@ -6500,9 +6513,13 @@ struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_G
         return NULL;
     }
 
-    r->raw_host_bytes = r->host_is_pooled ? r->host_pool_size : estimate_resource_bytes(dev, &r->host_desc);
-    r->raw_host_sysmem = r->host_is_pooled ? xs_pool_slice_in_sysmem(dev, r)
-            : clean.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || r->host_in_sysmem;
+    /* Physical banks account for sparse backing independently of the number of views. */
+    if (!r->sparse)
+    {
+        r->raw_host_bytes = r->host_is_pooled ? r->host_pool_size : estimate_resource_bytes(dev, &r->host_desc);
+        r->raw_host_sysmem = r->host_is_pooled ? xs_pool_slice_in_sysmem(dev, r)
+                : clean.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || r->host_in_sysmem;
+    }
 
     xs_dev_lock_enter(&dev->lock);
     if (!dev->raw_va_buckets)
@@ -6544,10 +6561,48 @@ struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_G
     InterlockedIncrement(&dev->raw_stat_new);
     LeaveCriticalSection(&dev->lock);
 
-    TRACE("Created raw placed texture %p va=%#llx (%ux%ux%u mips=%u fmt=%u layout=%#x size=%#llx)\n",
+    TRACE("Created raw placed resource %p va=%#llx (%ux%ux%u mips=%u fmt=%u layout=%#x size=%#llx)\n",
             r, (unsigned long long)va, (UINT32)norm.Width, norm.Height, norm.DepthOrArraySize,
             norm.MipLevels, norm.Format, (unsigned)norm.Layout, (unsigned long long)r->size_bytes);
     return r;
+}
+
+struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va,
+        const D3D12_RESOURCE_DESC *rdesc, DXGI_FORMAT view_fmt, UINT32 req_base_mip)
+{
+    return xs_resource_get_or_create_raw_view(dev, va, rdesc, view_fmt, req_base_mip, false);
+}
+
+struct xs_resource *xs_resource_get_or_create_sparse_srv(struct xs_device *dev, UINT64 va, UINT64 size)
+{
+    const UINT64 prefix = va % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+    D3D12_RESOURCE_DESC desc = {0};
+    UINT32 i;
+
+    if (size > UINT64_MAX - va || !xs_sparse_supports_srv_range(dev, prefix, size)) return NULL;
+
+    /* A placed buffer with its own backing can hold GPU writes outside the physical bank. */
+    xs_dev_lock_enter(&dev->lock);
+    for (i = 0; i < dev->va_count; ++i)
+    {
+        const struct xs_resource *res = dev->va_nodes[i].res;
+
+        if (res && !res->sparse && res->is_placed_x && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+                && va < res->xbox_va + res->desc.Width && res->xbox_va < va + size)
+            break;
+    }
+    if (i != dev->va_count)
+    {
+        LeaveCriticalSection(&dev->lock);
+        return NULL;
+    }
+    LeaveCriticalSection(&dev->lock);
+
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = prefix + size;
+    desc.Height = desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    return xs_resource_get_or_create_raw_view(dev, va - prefix, &desc, DXGI_FORMAT_UNKNOWN, 0, true);
 }
 
 void xs_device_release_raw_placed_resources(struct xs_device *dev)

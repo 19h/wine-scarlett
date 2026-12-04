@@ -875,6 +875,15 @@ static struct xs_resource *xs_persistent_buffer_view(struct xs_device *dev, UINT
     return xs_resource_get_or_create_raw(dev, va, &rd, DXGI_FORMAT_UNKNOWN, 0);
 }
 
+static bool xs_sparse_srv_crosses_buffer(const struct xs_resource *res, UINT64 va, UINT64 size)
+{
+    UINT64 offset;
+
+    if (!res || !res->sparse) return false;
+    offset = va - res->xbox_va;
+    return offset < res->desc.Width && size > res->desc.Width - offset;
+}
+
 static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap *dst_heap, UINT32 idx, bool restage_live)
 {
     static int stable_raw = -1;
@@ -910,9 +919,12 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
         }
         persistent = stable_raw && dst_heap->ring_pt && idx < XS_DESC_RING_BASE && size && !(size & 3);
         if (same && !restage_live && !persistent) return;
-        if (persistent)
+        if (same && de->res && de->res->sparse) return;
+        registered = (dev->sparse || persistent) ? xs_va_lookup(dev, va, NULL) : NULL;
+        if (xs_sparse_srv_crosses_buffer(registered, va, size))
+            stable = xs_resource_get_or_create_sparse_srv(dev, va, size);
+        if (!stable && persistent)
         {
-            registered = xs_va_lookup(dev, va, NULL);
             if (!registered || (size <= XS_BUFFER_SRV_STAGE_LIMIT && xs_placed_buffer_needs_mirror(registered, va, size)))
             {
                 /* A cached copy named by a static slot survives the raw-view sweep. */
@@ -924,17 +936,21 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
         if (stable)
         {
             D3D12_SHADER_RESOURCE_VIEW_DESC view = {0};
+            UINT64 offset = 0;
             if (stride) xs_resource_track_static_upload(stable);
             view.Format = DXGI_FORMAT_R32_TYPELESS;
             view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
             view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             view.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
             view.Buffer.NumElements = size / 4;
-            if (stable->host_pool_idx == XS_MEM_POOL_RAW_SRV)
-                view.Buffer.FirstElement = stable->host_pool_off / 4;
+            if (stable->sparse)
+                offset = va - stable->xbox_va;
+            else if (stable->host_pool_idx == XS_MEM_POOL_RAW_SRV)
+                offset = stable->host_pool_off;
+            view.Buffer.FirstElement = offset / 4;
             if (!same || de->res != stable)
                 ID3D12Device2_CreateShaderResourceView(dev->host_dev, stable->host_res, &view, dst);
-            staged = stable->host_va;
+            staged = stable->host_va + (stable->sparse ? offset : 0);
             staged_size = size;
         }
         else if (!xs_create_staged_buf_srv(dev, va, size, fmt, stride, flags, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
@@ -2552,7 +2568,8 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
         UINT32 element_bytes = raw ? 4u : stride;
         UINT64 va = placed_va + desc->Buffer.FirstElement * element_bytes;
         UINT64 size = (UINT64)desc->Buffer.NumElements * element_bytes;
-        if (!res || (size <= XS_BUFFER_SRV_STAGE_LIMIT && xs_placed_buffer_needs_mirror(res, va, size)))
+        if (!res || xs_sparse_srv_crosses_buffer(res, va, size)
+                || (size <= XS_BUFFER_SRV_STAGE_LIMIT && xs_placed_buffer_needs_mirror(res, va, size)))
         {
             UINT32 words[4] = {(UINT32)va, ((va >> 32) & 0xffffu) | (stride << 16),
                     desc->Buffer.NumElements * (raw ? 4u : 1u), raw ? XS_BUFFER_SRV_RAW_WORD : XS_BUFFER_SRV_STRUCTURED_WORD};

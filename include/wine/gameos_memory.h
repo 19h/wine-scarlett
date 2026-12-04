@@ -33,6 +33,16 @@ struct gameos_read_range
     UINT64 readable; /* ~0 when regular VirtualQuery is required */
 };
 
+/* Optional proof for one readable-range query. The two process-local
+ * sequence counters stay valid for the lifetime of Unix NTDLL. A cached
+ * result is current while the maximum of the counters matches sequence. */
+struct gameos_read_epoch
+{
+    UINT64 region_address;
+    UINT64 global_address;
+    UINT64 sequence;
+};
+
 /* The alias retains the original physical frames through VA changes and guest
  * free. The host buffer must be destroyed before its owner releases the cookie. */
 struct gameos_physical_alias

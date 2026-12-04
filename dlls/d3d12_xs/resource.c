@@ -466,27 +466,12 @@ struct xs_resource *xs_va_lookup(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRES
 typedef LONG (WINAPI *xs_direct_graphics_call)(ULONG, void *, ULONG, void *, ULONG);
 static xs_direct_graphics_call xs_watch_graphics_call(void);
 
-/* Return number of contiguous committed CPU-readable bytes starting at ptr (up to max_bytes).
- * VirtualQuery measures the protection run from ptr to the end of its region, which in title heaps of gigabytes is a
- * page table walk of up to a million entries per call (Wine's per-view cache is reset by any protection change in
- * the process, and the title changes some constantly). The GameOS query walks only [ptr, ptr + max_bytes). */
-static UINT64 readable_bytes_at(const void *ptr, UINT64 max_bytes)
+static UINT64 xs_virtual_readable_bytes_at(const void *ptr, UINT64 max_bytes)
 {
     const BYTE *cur = (const BYTE *)ptr;
     UINT64 total = 0;
     MEMORY_BASIC_INFORMATION mbi;
-    xs_direct_graphics_call call;
 
-    if (!ptr || !max_bytes) return 0;
-    if ((call = xs_watch_graphics_call()))
-    {
-        struct gameos_read_range range;
-        range.address = (UINT64)(ULONG_PTR)ptr;
-        range.size = max_bytes;
-        range.readable = ~0ull;
-        if (!call(GAMEOS_QUERY_READABLE_RANGES, &range, sizeof(range), NULL, 0) && range.readable != ~0ull)
-            return min(range.readable, max_bytes);
-    }
     while (total < max_bytes)
     {
         SIZE_T q = VirtualQuery(cur, &mbi, sizeof(mbi));
@@ -510,12 +495,70 @@ static UINT64 readable_bytes_at(const void *ptr, UINT64 max_bytes)
     return total;
 }
 
+/* Bound the query to the requested bytes. VirtualQuery can walk the entire
+ * protection run, which can span gigabytes in a title allocation. */
+static UINT64 readable_bytes_at(const void *ptr, UINT64 max_bytes)
+{
+    xs_direct_graphics_call call;
+
+    if (!ptr || !max_bytes) return 0;
+    if ((call = xs_watch_graphics_call()))
+    {
+        struct gameos_read_range range = {(UINT_PTR)ptr, max_bytes, ~0ull};
+
+        if (!call(GAMEOS_QUERY_READABLE_RANGES, &range, sizeof(range), NULL, 0) && range.readable != ~0ull)
+            return min(range.readable, max_bytes);
+    }
+    return xs_virtual_readable_bytes_at(ptr, max_bytes);
+}
+
 /* Verify every page of [ptr, ptr + size) is currently committed & CPU-readable
  * (Scarlett TileHeap frequently unmaps physical tiles via XMemMapPhysicalPagesScatter
  * while placed ID3D12Resource wrappers remain alive). */
 static bool is_memory_readable(const void *ptr, UINT64 size)
 {
     return size && readable_bytes_at(ptr, size) >= size;
+}
+
+static bool xs_read_epoch_current(const struct gameos_read_epoch *epoch)
+{
+    UINT64 region, global;
+
+    if (!epoch->sequence) return false;
+    region = __atomic_load_n((const UINT64 *)(UINT_PTR)epoch->region_address, __ATOMIC_ACQUIRE);
+    global = __atomic_load_n((const UINT64 *)(UINT_PTR)epoch->global_address, __ATOMIC_ACQUIRE);
+    return max(region, global) == epoch->sequence;
+}
+
+/* Cache layout only. Guest data is still read at the ordinary staging and
+ * submission points, under their existing fault handling. */
+static UINT64 xs_mirror_readable_bytes_at(const void *ptr, UINT64 size)
+{
+    static __thread struct xs_readable_entry
+    {
+        struct gameos_read_range range;
+        struct gameos_read_epoch epoch;
+    } cache[64];
+    UINT64 address = (UINT_PTR)ptr, first = address & ~4095ull, end;
+    xs_direct_graphics_call call = xs_watch_graphics_call();
+    struct xs_readable_entry *entry;
+    UINT64 limit;
+
+    if (!call || !ptr || !size || address > UINT64_MAX - 4095u || size > UINT64_MAX - address - 4095u)
+        return readable_bytes_at(ptr, size);
+
+    end = (address + size + 4095u) & ~4095ull;
+    entry = &cache[(first >> 12 ^ end >> 16) % ARRAY_SIZE(cache)];
+    if (entry->range.address != first || entry->range.size != end - first || !xs_read_epoch_current(&entry->epoch))
+    {
+        entry->range = (struct gameos_read_range){first, end - first, ~0ull};
+        entry->epoch = (struct gameos_read_epoch){0};
+        if (call(GAMEOS_QUERY_READABLE_RANGES, &entry->range, sizeof(entry->range), &entry->epoch, sizeof(entry->epoch))
+                || entry->range.readable == ~0ull)
+            return readable_bytes_at(ptr, size);
+    }
+    limit = first + entry->range.readable;
+    return limit > address ? min(limit - address, size) : 0;
 }
 
 static void xs_query_read_ranges(struct gameos_read_range *ranges, UINT32 count)
@@ -1446,7 +1489,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
     {
         /* First use of the range: it needs a slot. Probe the memory without the lock. */
         xs_stage_unlock(dev);
-        avail = readable_bytes_at(src, size);
+        avail = xs_mirror_readable_bytes_at(src, size);
         xs_stage_lock(dev);
         if (!avail)
         {
@@ -1711,7 +1754,7 @@ bool xs_placed_buffer_needs_mirror(const struct xs_resource *res,
         return false;
     offset = xbox_va - res->xbox_va;
     return offset < res->desc.Width && byte_size > res->desc.Width - offset
-            && is_memory_readable((const BYTE *)res->cpu_ptr + offset, byte_size);
+            && xs_mirror_readable_bytes_at((const BYTE *)res->cpu_ptr + offset, byte_size) == byte_size;
 }
 
 static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized_i(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,

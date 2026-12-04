@@ -85,13 +85,13 @@ int main(int argc, char **argv)
     struct xs_root_sig *root;
     struct xs_device *device;
     struct xs_cmd_queue *queue;
-    struct xs_cmd_list *list;
+    struct xs_cmd_list *list, *warmup;
     struct xs_desc_heap *heap;
     struct xs_resource *placed, *replacement;
     ID3D12GraphicsCommandList6 *host;
     D3D12_GPU_DESCRIPTOR_HANDLE table;
     LARGE_INTEGER before, after, frequency;
-    void *allocator;
+    void *allocator, *warmup_allocator;
     ID3DBlob *blob, *shader;
     HANDLE finished;
     BYTE *guest, *data;
@@ -193,6 +193,17 @@ int main(int argc, char **argv)
         /* The guest value fits, but the host CBV's padded size crosses the resource end. */
         *(UINT32 *)(data + WIDTH - ROOT_OFFSET) = 0x90a0b0c0;
         write_cbv(heap, 1, va + WIDTH - ROOT_OFFSET);
+        /* Warm an identical mixed table on another list. The submitted list
+         * still needs its own reference to the live CBV's staging slot. */
+        CHECK(METHOD(device, 9, allocator_fn)(device, 0, GUID_EXPORT(IID_ID3D12CommandAllocator), &warmup_allocator));
+        CHECK(METHOD(device, 12, list_fn)(device, 0, 0, warmup_allocator, NULL,
+                GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&warmup));
+        METHOD(warmup, 32, set_heaps_fn)(warmup, 1, (void *const *)&heap);
+        METHOD(warmup, 33, set_root_fn)(warmup, root);
+        set_table(warmup, 1, table);
+        CHECK(METHOD(warmup, 9, close_fn)(warmup));
+        IUnknown_Release((IUnknown *)warmup);
+        IUnknown_Release((IUnknown *)warmup_allocator);
         set_table(list, 1, table);
         if (legacy)
         {
@@ -213,13 +224,14 @@ int main(int argc, char **argv)
         transition(host, result, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
         ID3D12GraphicsCommandList6_CopyBufferRegion(host, readback, 0, result, 0, desc.Width);
         CHECK(METHOD(list, 9, close_fn)(list));
+        *(UINT32 *)(data + WIDTH - ROOT_OFFSET) = 0xa1b2c3d4;
         METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
         CHECK(METHOD(queue, 16, signal_fn)(queue, fence, 1));
         CHECK(ID3D12Fence_SetEventOnCompletion(fence, 1, finished));
         EXPECT(WaitForSingleObject(finished, 5000) == WAIT_OBJECT_0);
         printf("root, table, crossing tail: %08x %08x %08x\n", values[0], values[1], values[2]);
         EXPECT(values[0] == (legacy ? 0 : 0x10203040) && values[1] == (legacy ? 0 : 0x50607080));
-        EXPECT(values[2] == 0x90a0b0c0);
+        EXPECT(values[2] == 0xa1b2c3d4);
         EXPECT(!*(UINT32 *)(data + ROOT_OFFSET) && !*(UINT32 *)(data + TABLE_OFFSET));
 
         if (!legacy)

@@ -4,6 +4,7 @@
 #define WIDL_C_INLINE_WRAPPERS
 #include <windows.h>
 #include <d3d12.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include "wine/gameos_memory.h"
@@ -129,8 +130,18 @@ int main(int argc, char **argv)
     struct gameos_physical_frame_map *bank_map = (void *)bank_frames.map;
     struct gameos_physical_frame_map *before_map = (void *)before_frames.map;
     struct gameos_physical_frame_map *after_map = (void *)after_frames.map;
+    struct
+    {
+        UINT64 epoch;
+        UINT32 frame_count;
+        struct gameos_physical_write frames[1];
+    } cpu_write = {.frame_count = 1};
+    const ULONG cpu_write_size = offsetof(struct gameos_physical_writes, frames) + sizeof(*cpu_write.frames);
     ULONG_PTR pfns[3], frame_count = 3;
-    BYTE *data, *guest_bank, *guest_alias;
+    ULONG_PTR dirty_count = 1;
+    void *dirty;
+    DWORD granularity;
+    BYTE *data, *guest_bank, *guest_alias, *writer;
     unsigned int i, pass;
     BOOL cross = argc == 2 && !strcmp(argv[1], "--cross-queue");
     HRESULT hr;
@@ -206,12 +217,17 @@ int main(int argc, char **argv)
     CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &frame_count, pfns) && frame_count == 3);
     CHECK((guest_bank = VirtualAlloc(NULL, 3 * PAGE, MEM_RESERVE, PAGE_READWRITE)));
     CHECK((guest_alias = VirtualAlloc(NULL, 2 * PAGE, MEM_RESERVE, PAGE_READWRITE)));
+    CHECK((writer = VirtualAlloc(NULL, PAGE, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE)));
     CHECK(MapUserPhysicalPages(guest_bank, 3, pfns) && MapUserPhysicalPages(guest_alias, 2, pfns));
+    CHECK(MapUserPhysicalPages(writer, 1, pfns) && !ResetWriteWatch(writer, PAGE));
     for (i = 0; i < 3; ++i) memset(guest_bank + i * PAGE, 0x11 * (1 + i), PAGE);
     CHECK(!acquire_snapshot(gameos, guest_bank, 3 * PAGE, &bank_frames));
     CHECK(!acquire_snapshot(gameos, guest_alias + PREFIX, WINDOW, &before_frames));
     CHECK(bank_map->frame_size == PAGE && bank_map->frame_count == 3);
     CHECK(before_map->frame_size == PAGE && before_map->frame_count == 2 && before_frames.lease.offset == PREFIX);
+    cpu_write.frames[0].frame = bank_map->frames[0];
+    CHECK(!gameos(GAMEOS_QUERY_PHYSICAL_WRITES, &cpu_write, cpu_write_size, NULL, 0)
+            && cpu_write.frames[0].pages == 0xffff);
 
     pages[0] = (VkSparseMemoryBind){.size = 3 * PAGE, .memory = memory};
     for (i = 0; i < 2; ++i)
@@ -278,7 +294,11 @@ int main(int argc, char **argv)
     CHECK(ID3D12Fence_GetCompletedValue(fence) == 0);
     CHECK(SUCCEEDED(ID3D12Fence_SetEventOnCompletion(fence, 1, event)));
     CHECK(WaitForSingleObject(event, 0) == WAIT_TIMEOUT);
-    memset(guest_alias + PAGE - 8, 0x4e, 4);
+    memset(writer + PAGE - 8, 0x4e, 4);
+    CHECK(!GetWriteWatch(WRITE_WATCH_FLAG_RESET, writer, PAGE, &dirty, &dirty_count, &granularity));
+    CHECK(dirty_count == 1 && dirty == writer + PAGE - 4096 && granularity == 4096);
+    CHECK(!gameos(GAMEOS_QUERY_PHYSICAL_WRITES, &cpu_write, cpu_write_size, NULL, 0)
+            && cpu_write.frames[0].pages == (1 << 15));
     CHECK(SUCCEEDED(ID3D12Resource_Map(upload, 0, NULL, (void **)&data)));
     memcpy(data + 3 * PAGE + 4, (const BYTE *)(UINT_PTR)after_frames.lease.base + PAGE - 8, 4);
     ID3D12Resource_Unmap(upload, 0, NULL);
@@ -319,6 +339,7 @@ int main(int argc, char **argv)
     CHECK(!gameos(GAMEOS_RELEASE_PHYSICAL_ALIAS, &before_frames.lease, sizeof(before_frames.lease), NULL, 0));
     CHECK(!gameos(GAMEOS_RELEASE_PHYSICAL_ALIAS, &after_frames.lease, sizeof(after_frames.lease), NULL, 0));
     CHECK(!gameos(GAMEOS_RELEASE_PHYSICAL_ALIAS, &bank_frames.lease, sizeof(bank_frames.lease), NULL, 0));
+    CHECK(MapUserPhysicalPages(writer, 1, NULL) && VirtualFree(writer, 0, MEM_RELEASE));
     CHECK(MapUserPhysicalPages(guest_alias, 2, NULL) && MapUserPhysicalPages(guest_bank, 3, NULL));
     CHECK(FreeUserPhysicalPages(GetCurrentProcess(), &frame_count, pfns) && frame_count == 3);
     CHECK(VirtualFree(guest_alias, 0, MEM_RELEASE) && VirtualFree(guest_bank, 0, MEM_RELEASE));

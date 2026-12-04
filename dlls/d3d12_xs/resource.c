@@ -4073,7 +4073,7 @@ static bool xs_record_gpu_detile(struct xs_cmd_queue *q, ID3D12GraphicsCommandLi
     HMODULE xg;
     volatile bool copied = true;
 
-    if (!option || strcmp(option, "1") || q->m_Type != D3D12_COMMAND_LIST_TYPE_DIRECT
+    if (!option || strcmp(option, "1") || q->detile_failed_recording || q->m_Type != D3D12_COMMAND_LIST_TYPE_DIRECT
             || !res->is_tiled || fp->Footprint.Depth != 1
             || footprint_size > XS_GPU_DETILE_SCRATCH || footprint_size < 65536)
         return false;
@@ -4196,8 +4196,13 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
                     if (!(readable_mask & (1ull << sub))) continue;
                 }
             }
-            if (!slen || !is_memory_readable((const BYTE *)res->cpu_ptr + soff, slen))
+            if (!slen) continue;
+            if (!is_memory_readable((const BYTE *)res->cpu_ptr + soff, slen))
+            {
+                if (whole_readable || (sub < 64 && (readable_mask & (1ull << sub))))
+                    all_uploaded = false;
                 continue;
+            }
 
             ID3D12Device2_GetCopyableFootprints(dev->host_dev, &clean, host_sub, 1, 0,
                     &fp, &num_rows, &row_size, &sub_bytes);
@@ -4283,15 +4288,27 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
             res->last_scan_ms = now_ms;
             res->last_change_ms = now_ms;
         }
-        else if (!all_uploaded && res->is_raw_placed)
-        {
-            xs_dev_lock_enter(&dev->lock);
-            xs_raw_enqueue_dirty_locked(dev, res);
-            LeaveCriticalSection(&dev->lock);
-        }
+        else if (!all_uploaded)
+            xs_device_retry_placed_textures(dev, &texs[ti], 1);
     }
 
     return gpu_work;
+}
+
+void xs_device_retry_placed_textures(struct xs_device *dev, const struct xs_dirty_tex_item *texs, UINT32 count)
+{
+    UINT32 i;
+
+    if (!count) return;
+    xs_dev_lock_enter(&dev->lock);
+    for (i = 0; i < count; ++i)
+    {
+        struct xs_resource *res = texs[i].res;
+        if (!res) continue;
+        res->cpu_dirty = true;
+        if (res->is_raw_placed) xs_raw_enqueue_dirty_locked(dev, res);
+    }
+    LeaveCriticalSection(&dev->lock);
 }
 
 void xs_device_release_dirty_tex_refs(const struct xs_dirty_tex_item *texs, UINT32 count)
@@ -5183,6 +5200,7 @@ struct xs_sweep_mark
     struct xs_resource *res;                 /* a copy of the cache (NULL = free slot) */
     UINT32              n[XS_RAW_AT_COUNT];  /* descriptor entries that name it and can show it, by place */
     UINT32              cand;                /* the sweep before this one found none */
+    UINT64              use_generation;      /* most recent cache use when this snapshot started */
 };
 
 /* Open addressing by the address of the copy; mask + 1 slots, at most half of them taken. Returns the slot of p,
@@ -5293,6 +5311,7 @@ static enum xs_sweep_verdict xs_sweep_judge(const struct xs_sweep_mark *m, LONG 
 static void xs_raw_ref_locked(struct xs_resource *r, ULONGLONG now_ms)
 {
     r->raw_touch_ms = now_ms;
+    r->raw_use_generation++;
     r->raw_zero_sweeps = 0;
     InterlockedIncrement(&r->hdr.m_RefCount);
 }
@@ -5358,6 +5377,7 @@ struct xs_sweep_stat
     UINT64 named_bytes[XS_RAW_AT_COUNT];    /* static before detached before ring */
     UINT32 first, recent, busy, kept_gpu, dropped;
     UINT64 dropped_bytes[2];                /* video, system memory */
+    LONG64 scan_ticks, desc_wait_ticks;
 };
 /* [rawsweep-shared-end] */
 
@@ -5384,13 +5404,15 @@ static void xs_raw_sweep_log(struct xs_device *dev, const struct xs_sweep_stat *
     }
     LeaveCriticalSection(&dev->pool_lock);
     QueryPerformanceFrequency(&fq);
-    WARN("RAW_SWEEP #%u f=%I64u %.1fms: copies=%u (%I64u+%I64u MiB video+system) named static/detached/ring=%u/%u/%u"
+    WARN("RAW_SWEEP #%u f=%I64u apply=%.3fms scan=%.3fms desc_wait=%.3fms: copies=%u (%I64u+%I64u MiB video+system) named static/detached/ring=%u/%u/%u"
             " (%I64u/%I64u/%I64u MiB) first=%u recent=%u busy=%u kept_gpu=%u dropped=%u (%I64u+%I64u MiB)"
             " dropped_total=%I64u (%I64u+%I64u MiB) | entries static/ring/detached=%I64u/%I64u/%I64u ghosts=%I64u"
             " cleared=%I64u of %I64u in %u heaps | since last line: made=%ld found=%ld views static/ring/detached="
             "%ld/%ld/%ld detached_next=%ld | texture pool video %I64u/%I64u MiB in %u blocks, system %I64u/%I64u MiB"
             " in %u blocks, vram_placed=%I64u MiB, retired=%u\n",
             n, dev->dbg_present_count, (double)(xs_ft_now() - t0) * 1000.0 / (double)fq.QuadPart,
+            (double)st->scan_ticks * 1000.0 / (double)fq.QuadPart,
+            (double)st->desc_wait_ticks * 1000.0 / (double)fq.QuadPart,
             st->copies - st->dropped, dev->raw_host_bytes[0] >> 20, dev->raw_host_bytes[1] >> 20,
             st->named[XS_RAW_AT_STATIC], st->named[XS_RAW_AT_DETACHED], st->named[XS_RAW_AT_RING],
             st->named_bytes[XS_RAW_AT_STATIC] >> 20, st->named_bytes[XS_RAW_AT_DETACHED] >> 20,
@@ -5433,6 +5455,7 @@ static struct xs_raw_sweep *xs_collect_raw_sweep(struct xs_device *dev)
     struct xs_desc_heap **heaps;
     struct xs_raw_sweep *sweep;
     UINT32 n_raw, n_heaps, mask, i;
+    LONG64 scan_start = xs_ft_now(), wait_start;
 
     if (!(sweep = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*sweep)))) return NULL;
     sweep->cap = 1024;
@@ -5455,13 +5478,17 @@ static struct xs_raw_sweep *xs_collect_raw_sweep(struct xs_device *dev)
         m = xs_sweep_slot(sweep->tab, mask, r);
         m->res = r;
         m->cand = r->raw_zero_sweeps != 0;
+        m->use_generation = r->raw_use_generation;
         sweep->st.copies++;
     }
     LeaveCriticalSection(&dev->lock);
 
     /* 2. Every descriptor entry is read under dev->desc_lock: no entry changes meanwhile, and no heap goes away
      * (xs_dh_Release takes the lock to leave the list of heaps). */
+    wait_start = xs_ft_now();
     EnterCriticalSection(&dev->desc_lock);
+    sweep->st.desc_wait_ticks = xs_ft_now() - wait_start;
+    xs_ft_add(XS_FT_SWEEP_DESC_WAIT, wait_start);
     xs_dev_lock_enter(&dev->lock);
     n_heaps = dev->desc_heap_count;
     heaps = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)(n_heaps ? n_heaps : 1u) * sizeof(*heaps));
@@ -5482,6 +5509,8 @@ static struct xs_raw_sweep *xs_collect_raw_sweep(struct xs_device *dev)
     LeaveCriticalSection(&dev->desc_lock);
     HeapFree(GetProcessHeap(), 0, heaps);
     sweep->st.heaps = n_heaps;
+    sweep->st.scan_ticks = xs_ft_now() - scan_start;
+    xs_ft_add(XS_FT_SWEEP_SCAN, scan_start);
     return sweep;
 
 fail:
@@ -5495,16 +5524,27 @@ static void xs_apply_raw_sweep(struct xs_device *dev, struct xs_raw_sweep *sweep
     struct xs_sweep_mark *tab = sweep->tab;
     ULONGLONG now = sweep->now;
     UINT32 i, n_drop = 0;
+    LONG64 wait_start;
 
     /* Revalidate under dev->lock. An entry that names a copy and was written after the scan comes from
      * a view being created, which holds a reference or has cleared raw_zero_sweeps when it asked for the copy, or
      * is a copy of an entry the scan saw (which then counted, or was cleared). */
+    wait_start = xs_ft_now();
+    EnterCriticalSection(&dev->desc_lock);
+    st->desc_wait_ticks += xs_ft_now() - wait_start;
+    xs_ft_add(XS_FT_SWEEP_DESC_WAIT, wait_start);
     xs_dev_lock_enter(&dev->lock);
     for (i = 0; i < sweep->cap; ++i)
     {
         struct xs_resource *r = tab[i].res;
         enum xs_raw_at at;
         if (!r) continue;
+        if (r->raw_index >= dev->raw_placed_count || dev->raw_placed_res[r->raw_index] != r
+                || r->raw_use_generation != tab[i].use_generation)
+        {
+            st->busy++;
+            continue;
+        }
         switch (xs_sweep_judge(&tab[i], r->hdr.m_RefCount, &r->raw_zero_sweeps,
                 now > r->raw_touch_ms ? now - r->raw_touch_ms : 0))
         {
@@ -5540,6 +5580,7 @@ static void xs_apply_raw_sweep(struct xs_device *dev, struct xs_raw_sweep *sweep
     dev->raw_dropped_bytes[0] += st->dropped_bytes[0];
     dev->raw_dropped_bytes[1] += st->dropped_bytes[1];
     LeaveCriticalSection(&dev->lock);
+    LeaveCriticalSection(&dev->desc_lock);
 
     /* Nobody else can find the dropped copies any more, and the reference of the cache is their last. */
     for (i = 0; i < n_drop; ++i)
@@ -5554,11 +5595,8 @@ static void xs_apply_raw_sweep(struct xs_device *dev, struct xs_raw_sweep *sweep
 static void CALLBACK xs_collect_raw_sweep_worker(TP_CALLBACK_INSTANCE *instance, void *context, TP_WORK *work)
 {
     struct xs_device *dev = context;
-    struct xs_raw_sweep *sweep;
-    LONG64 t0 = xs_ft_now();
+    struct xs_raw_sweep *sweep = xs_collect_raw_sweep(dev);
 
-    sweep = xs_collect_raw_sweep(dev);
-    xs_ft_add(XS_FT_SWEEP_SCAN, t0);
     if (sweep)
         InterlockedExchangePointer((void **)&dev->raw_sweep_result, sweep);
     else
@@ -5596,9 +5634,9 @@ void xs_device_sweep_host_copies(struct xs_device *dev)
             return;
         }
     }
-    t0 = xs_ft_now();
     if ((sweep = xs_collect_raw_sweep(dev)))
     {
+        t0 = xs_ft_now();
         xs_apply_raw_sweep(dev, sweep, t0);
         xs_free_raw_sweep(sweep);
     }

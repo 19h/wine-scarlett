@@ -560,16 +560,34 @@ static bool parse_fspx_blob(const BYTE *part, SIZE_T part_size, struct xs_fssm_p
     return true;
 }
 
-/* Guest containers for the two paired water-light programs. Check the entire
- * blob before selecting the instruction offsets of their reduction trees. */
+struct xs_known_shader
+{
+    SIZE_T size;
+    BYTE hash[16];
+    BYTE sha256[32];
+};
+
+static UINT32 match_known_shader(const char *enabled, const struct xs_known_shader *shaders,
+        UINT32 count, const void *blob, SIZE_T size)
+{
+    const BYTE *data = blob;
+    BYTE digest[32];
+    UINT32 i;
+
+    if (!enabled || strcmp(enabled, "1") || !data || size < 20 || memcmp(data, "DXBC", 4)) return 0;
+    for (i = 0; i < count; ++i)
+    {
+        if (size != shaders[i].size || memcmp(data + 4, shaders[i].hash, sizeof(shaders[i].hash))) continue;
+        xs_sha256(blob, size, digest);
+        if (!memcmp(digest, shaders[i].sha256, sizeof(digest))) return i + 1;
+    }
+    return 0;
+}
+
+/* Match the complete guest containers before selecting reduction trees. */
 UINT32 xs_water_light_variant(const void *blob, SIZE_T size)
 {
-    static const struct
-    {
-        SIZE_T size;
-        BYTE hash[16];
-        BYTE sha256[32];
-    } shaders[] =
+    static const struct xs_known_shader shaders[] =
     {
         {12216, {0x24,0x12,0x6c,0x14,0xdc,0x76,0x19,0xb0,0x82,0xef,0x57,0x12,0x96,0x03,0x88,0x90},
          {0x4e,0xfd,0x01,0x5d,0xf7,0x6c,0xcc,0xb2,0x12,0x21,0x97,0x13,0x3b,0x7d,0xc5,0x04,
@@ -578,19 +596,22 @@ UINT32 xs_water_light_variant(const void *blob, SIZE_T size)
          {0x0a,0x92,0x71,0x42,0x8c,0x6a,0x5a,0x62,0x2e,0xcc,0xf3,0x35,0x22,0x3f,0x1b,0x5c,
           0x20,0x7e,0xce,0x81,0xfa,0x23,0x1a,0x4f,0x3f,0xaf,0xf0,0x3a,0xdf,0xb6,0x4c,0x03}},
     };
-    const char *enabled = XS_GETENV("XS_WATER_LIGHT");
-    const BYTE *data = blob;
-    BYTE digest[32];
-    UINT32 i;
+    return match_known_shader(XS_GETENV("XS_WATER_WAVE_EXACT"), shaders, ARRAY_SIZE(shaders), blob, size);
+}
 
-    if (!enabled || strcmp(enabled, "1") || !data || size < 20 || memcmp(data, "DXBC", 4)) return 0;
-    for (i = 0; i < ARRAY_SIZE(shaders); ++i)
+UINT32 xs_irradiance_variant(const void *blob, SIZE_T size)
+{
+    /* CS_Shade and CS_ShadeSecondary. */
+    static const struct xs_known_shader shaders[] =
     {
-        if (size != shaders[i].size || memcmp(data + 4, shaders[i].hash, sizeof(shaders[i].hash))) continue;
-        xs_sha256(blob, size, digest);
-        if (!memcmp(digest, shaders[i].sha256, sizeof(digest))) return i + 1;
-    }
-    return 0;
+        {58880, {0xf2,0xdd,0x09,0xfc,0x9e,0xe8,0x19,0xe1,0x77,0xe8,0x43,0xfd,0x98,0x16,0xcd,0x0e},
+         {0x8d,0x74,0x6d,0x01,0x9f,0x5c,0xe5,0xd4,0xad,0x4d,0xf5,0xb3,0x59,0x88,0xf7,0xd9,
+          0x92,0x67,0x59,0x51,0x68,0xba,0xc3,0x36,0x12,0x3b,0x96,0x45,0xc4,0x5f,0xa9,0xda}},
+        {53736, {0x89,0xa7,0xc0,0xc9,0x80,0x1f,0x34,0x10,0x3a,0xde,0x39,0xdf,0xec,0x00,0x47,0x36},
+         {0xc5,0xaf,0xcb,0x5c,0xe9,0x69,0x8f,0x7e,0xce,0xc0,0x9a,0x02,0x5d,0x8f,0x55,0x07,
+          0x5f,0x2c,0xc6,0x57,0xfd,0xbd,0x6b,0x56,0x4d,0xcf,0x34,0xf1,0x9a,0xec,0x1b,0x44}},
+    };
+    return match_known_shader(XS_GETENV("XS_IRRADIANCE_EXACT"), shaders, ARRAY_SIZE(shaders), blob, size);
 }
 
 bool xs_dxbc_parse_fssm(const void *blob, SIZE_T size, enum xs_hw_stage expected_stage,
@@ -633,7 +654,11 @@ bool xs_dxbc_parse_fssm(const void *blob, SIZE_T size, enum xs_hw_stage expected
         return false;
 
     memcpy(out->hash, data + 4, 16);
-    if (expected_stage == XS_STAGE_CS) out->water_light_variant = xs_water_light_variant(blob, size);
+    if (expected_stage == XS_STAGE_CS)
+    {
+        out->water_light_variant = xs_water_light_variant(blob, size);
+        out->irradiance_variant = xs_irradiance_variant(blob, size);
+    }
     total_size = rd_u32(data, 0x18);
     part_count = rd_u32(data, 0x1c);
     if (total_size > size || total_size < 0x20 || part_count > 64)

@@ -163,7 +163,6 @@ int main(int argc, char **argv)
     {
         if (warm_pipeline(device, signature, argv[i], node_mask, flags, timeout)) continue;
         status = 1;
-        break;
     }
     if (signature) ID3D12RootSignature_Release(signature);
     ID3D12Device_Release(device);

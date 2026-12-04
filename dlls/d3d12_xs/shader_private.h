@@ -191,6 +191,7 @@ struct xs_fssm_program
     /* Container identity */
     BYTE                       hash[16];
     UINT32                     water_light_variant;
+    UINT32                     irradiance_variant;
     bool                       is_raw_spirv;
     bool                       is_pc_dxbc;
 
@@ -199,6 +200,7 @@ struct xs_fssm_program
 };
 
 UINT32 xs_water_light_variant(const void *blob, SIZE_T size);
+UINT32 xs_irradiance_variant(const void *blob, SIZE_T size);
 
 /* Parse DXBC / XDAT / XBCH / FSSM / FSPX shader blob into xs_fssm_program */
 bool xs_dxbc_parse_fssm(const void *blob, SIZE_T size, enum xs_hw_stage expected_stage,

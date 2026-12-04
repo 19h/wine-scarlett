@@ -36,6 +36,17 @@ struct gameos_physical_alias
     UINT64 cookie;
 };
 
+/* Optional ACQUIRE_PHYSICAL_ALIAS output. Each entry identifies one backing
+ * frame in virtual window order. The physical ID stays reserved for the
+ * lease, and its byte offset in the physical pool is ID * frame_size.
+ * A header-only output reports the required frame count without a lease. */
+struct gameos_physical_frame_map
+{
+    UINT32 frame_size;
+    UINT32 frame_count;
+    UINT32 frames[];
+};
+
 struct gameos_watch_interval
 {
     UINT64 start;

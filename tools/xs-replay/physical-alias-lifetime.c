@@ -1,5 +1,8 @@
 /* Check that an unaligned GameOS memory lease retains its physical frames. */
+#define WIN32_NO_STATUS
 #include <windows.h>
+#undef WIN32_NO_STATUS
+#include <ntstatus.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include "wine/gameos_memory.h"
@@ -19,7 +22,9 @@ int main(void)
 {
     graphics_call call = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
     ULONG_PTR pfns[3], *fill, count, reused;
-    struct gameos_physical_alias lease, second;
+    struct gameos_physical_alias lease, second, probe;
+    UINT32 map_words[5] = {0, 0, 0, 0, 0x7e02c358};
+    struct gameos_physical_frame_map *map = (void *)map_words;
     BYTE *mapping, *old, *other;
 
     CHECK(call);
@@ -35,7 +40,11 @@ int main(void)
 
     lease = (struct gameos_physical_alias){.address = (UINT_PTR)(mapping + FRAME_BYTES - 64), .size = 128};
     second = lease;
-    CHECK(!alias_call(call, GAMEOS_ACQUIRE_PHYSICAL_ALIAS, &lease));
+    CHECK(call(GAMEOS_ACQUIRE_PHYSICAL_ALIAS, &lease, sizeof(lease), map, sizeof(*map)) == STATUS_BUFFER_TOO_SMALL);
+    CHECK(map->frame_size == FRAME_BYTES && map->frame_count == 2 && !lease.base && !lease.cookie);
+    CHECK(!call(GAMEOS_ACQUIRE_PHYSICAL_ALIAS, &lease, sizeof(lease), map, sizeof(map_words) - sizeof(UINT32)));
+    CHECK(map->frame_size == FRAME_BYTES && map->frame_count == 2);
+    CHECK(map->frames[0] == pfns[0] / 16 && map->frames[1] == pfns[1] / 16 && map_words[4] == 0x7e02c358);
     CHECK(!alias_call(call, GAMEOS_ACQUIRE_PHYSICAL_ALIAS, &second));
     CHECK(lease.cookie && lease.cookie != second.cookie && lease.mapped_size == 2 * FRAME_BYTES);
     CHECK(lease.offset == FRAME_BYTES - 64 && second.offset == lease.offset);
@@ -43,10 +52,20 @@ int main(void)
     CHECK(old[0] == 0xa5 && old[127] == 0x5a);
     CHECK(!alias_call(call, GAMEOS_CHECK_PHYSICAL_ALIAS, &lease));
 
+    probe = (struct gameos_physical_alias){.address = (UINT_PTR)(other + FRAME_BYTES - 64), .size = 64};
+    CHECK(!call(GAMEOS_ACQUIRE_PHYSICAL_ALIAS, &probe, sizeof(probe), map, sizeof(*map) + sizeof(UINT32)));
+    CHECK(map->frame_size == FRAME_BYTES && map->frame_count == 1 && map->frames[0] == pfns[0] / 16);
+    CHECK(!alias_call(call, GAMEOS_RELEASE_PHYSICAL_ALIAS, &probe));
+
     CHECK(MapUserPhysicalPages(mapping, 1, &pfns[2]));
     CHECK(MapUserPhysicalPages(other, 1, NULL));
     CHECK(alias_call(call, GAMEOS_CHECK_PHYSICAL_ALIAS, &lease));
     CHECK(old[0] == 0xa5 && old[127] == 0x5a);
+    probe = (struct gameos_physical_alias){.address = lease.address, .size = lease.size};
+    CHECK(!call(GAMEOS_ACQUIRE_PHYSICAL_ALIAS, &probe, sizeof(probe), map, sizeof(map_words) - sizeof(UINT32)));
+    CHECK(map->frame_size == FRAME_BYTES && map->frame_count == 2);
+    CHECK(map->frames[0] == pfns[2] / 16 && map->frames[1] == pfns[1] / 16 && map_words[4] == 0x7e02c358);
+    CHECK(!alias_call(call, GAMEOS_RELEASE_PHYSICAL_ALIAS, &probe));
 
     /* Exhaust the memfd allocator's frame IDs without mapping or touching their bytes. */
     count = POOL_FRAMES - 1 - 3;
@@ -69,6 +88,6 @@ int main(void)
     CHECK(!other[FRAME_BYTES - 64]);
     CHECK(mapping[FRAME_BYTES + 63] == 0x5a);
     free(fill);
-    puts("Unaligned cross-frame aliases survived remap and deferred PFN reuse until both releases");
+    puts("Pinned frame maps matched across aliases and remaps, and PFN reuse waited for both leases");
     return 0;
 }

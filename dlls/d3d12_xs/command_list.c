@@ -2062,6 +2062,11 @@ void xs_apply_readback(struct xs_device *dev, const struct xs_readback *r)
     res = xs_va_lookup(dev, r->title_va, &off);
     if (!res || !res->cpu_ptr || off + r->bytes > res->size_bytes) return;
     if (IsBadWritePtr((BYTE *)res->cpu_ptr + off, r->bytes)) return; /* the title may have unmapped the pages */
+    if (res->sparse)
+    {
+        xs_sparse_accept_readback(res, off, dev->rb_ptr + r->rb_off, r->bytes);
+        return;
+    }
     memcpy((BYTE *)res->cpu_ptr + off, dev->rb_ptr + r->rb_off, r->bytes);
     /* keep our own copies in step, so that the next CPU-to-GPU sync finds nothing to push */
     if (res->mapped_upload_ptr && off + r->bytes <= res->desc.Width)
@@ -4851,7 +4856,8 @@ HRESULT xs_cmd_list_create(struct xs_device *dev, UINT node_mask, D3D12_COMMAND_
     HRESULT hr;
 
     if (!out) return E_POINTER;
-    if ((UINT)host_type >= 4) host_type = D3D12_COMMAND_LIST_TYPE_COPY;
+    if (dev->sparse) host_type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    else if ((UINT)host_type >= 4) host_type = D3D12_COMMAND_LIST_TYPE_COPY;
     if (host_type == D3D12_COMMAND_LIST_TYPE_COMPUTE && xs_single_queue_mode()) host_type = D3D12_COMMAND_LIST_TYPE_DIRECT;
 
     cl = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*cl));

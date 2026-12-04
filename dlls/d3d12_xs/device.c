@@ -23,6 +23,7 @@
 #include "winternl.h"
 #include "shader_private.h"
 #include "spirv.h"
+#include "vkd3d.h"
 #include "wine/d3d12_private.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
@@ -2988,7 +2989,7 @@ void xs_device_release(struct xs_device *dev)
         {
             UINT32 pz;
             for (pz = 0; pz < dev->pending_zero_count; ++pz)
-                if (dev->pending_zero[pz].host_res) ID3D12Resource_Release(dev->pending_zero[pz].host_res);
+                ID3D12Resource_Release(dev->pending_zero[pz].resource);
             HeapFree(GetProcessHeap(), 0, dev->pending_zero);
             dev->pending_zero = NULL;
             dev->pending_zero_count = 0;

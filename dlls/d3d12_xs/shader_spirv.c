@@ -393,6 +393,9 @@ struct spv_ctx
     /* Function-scope register file (SSA-promoted by NVIDIA PTX compiler) */
     bool   cs_mask_mode;     /* CS: EXEC/VCC/masks are real 32-bit/64-bit subgroup ballot masks */
     bool   w64_folded;       /* Wave64 CS on Wave32 GPU: 2 console lanes per host lane */
+    UINT32 water_light_variant;
+    UINT32 irradiance_branch_count;
+    UINT32 irradiance_branch_pcs[8];
     UINT32 w64_half;         /* 0 = lanes 0..31 (v_var), 1 = lanes 32..63 (v_var_hi) */
     UINT32 s_var[MAX_SGPRS]; /* u32 per SGPR */
     UINT32 v_var[MAX_VGPRS]; /* u32 per VGPR (half 0) */
@@ -5392,7 +5395,7 @@ static void emit_vopc(struct spv_ctx *c, UINT16 op, UINT16 dst_sgpr, UINT16 src0
 
 /* Byte offsets of the full-EXEC FP32 sum trees in the two water-light shaders.
  * Each tree spans 0x50 bytes, from saving EXEC through its final lane read. */
-static bool is_water_light_sum(const struct spv_ctx *c)
+static int water_light_tree(UINT32 variant, UINT32 pc_dword)
 {
     static const UINT16 tiled[] = {0x0570, 0x06a0, 0x2ac4, 0x2b18, 0x2b6c, 0x2c98, 0x2cec,
             0x2d40, 0x2ed8, 0x2f2c, 0x2f80, 0x30b4, 0x3108, 0x315c, 0x335c, 0x33b0,
@@ -5403,13 +5406,40 @@ static bool is_water_light_sum(const struct spv_ctx *c)
     const UINT16 *starts;
     UINT32 i, count, pc;
 
-    if (!c->prog->water_light_variant || !c->w64_folded) return false;
-    starts = c->prog->water_light_variant == 1 ? tiled : local_lights;
-    count = c->prog->water_light_variant == 1 ? ARRAY_SIZE(tiled) : ARRAY_SIZE(local_lights);
-    pc = c->cur_pc * sizeof(UINT32);
+    starts = variant == 1 ? tiled : local_lights;
+    count = variant == 1 ? ARRAY_SIZE(tiled) : ARRAY_SIZE(local_lights);
+    pc = pc_dword * sizeof(UINT32);
     for (i = 0; i < count; ++i)
-        if (pc > starts[i] && pc < starts[i] + 0x50u) return true;
-    return false;
+        if (pc > starts[i] && pc < starts[i] + 0x50u) return i;
+    return -1;
+}
+
+static bool verify_water_light_trees(const struct spv_ctx *c, const struct xs_gfx10_inst *insts, UINT32 count)
+{
+    UINT8 adds[20] = {0};
+    UINT32 i;
+
+    if (!c->w64_folded) return false;
+    for (i = 0; i < count; ++i)
+    {
+        const struct xs_gfx10_inst *in = &insts[i];
+        int tree = water_light_tree(c->prog->water_light_variant, in->pc_dword);
+
+        /* This immediate writes only the FP64/FP16 rounding field. Other
+         * hardware MODE writes and indirect calls make the FP32 mode unknown. */
+        if ((in->enc == GFX10_ENC_SOPK && (in->op == 0x13u
+                || (in->op == 0x15u && ((UINT16)in->simm16 != 0x0881u || in->literal))))
+                || (in->enc == GFX10_ENC_SOP1 && in->op == 0x21u)
+                || (in->enc == GFX10_ENC_SOPP && (in->op == 0x24u || in->op == 0x25u)))
+            return false;
+        if (tree < 0) continue;
+        if ((in->enc == GFX10_ENC_VOP2 && in->op == 0x03u)
+                || (in->enc == GFX10_ENC_VOP3 && in->op == 0x103u))
+            adds[tree]++;
+    }
+    for (i = 0; i < ARRAY_SIZE(adds); ++i)
+        if (adds[i] != 6) return false;
+    return true;
 }
 
 static UINT32 emit_fp32_flush_subnormal(struct spv_ctx *c, UINT32 bits)
@@ -5506,7 +5536,8 @@ static void emit_vop2_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sd
     case 0x03u: /* v_add_f32 */
         fa = rd_op_f32(c, src0, lit, !!(abs_m & 1), !!(neg_m & 1));
         fb = rd_op_f32(c, src1, lit, !!(abs_m & 2), !!(neg_m & 2));
-        fr = is_water_light_sum(c) ? emit_water_light_add(c, fa, fb)
+        fr = c->water_light_variant && water_light_tree(c->water_light_variant, c->cur_pc) >= 0
+                ? emit_water_light_add(c, fa, fb)
                 : emit_binop(c, SpvOpFAdd, c->t_f32, fa, fb);
         wr_v_f32(c, dst_v, apply_f32_omod_clamp(c, fr, omod, clamp));
         break;
@@ -12549,6 +12580,25 @@ static void emit_cfg_block(struct spv_ctx *c, const struct spv_cfg_ctx *cfg, UIN
                     v = emit_binop(c, SpvOpBitwiseOr, c->t_u32, v,
                             emit_load(c, c->t_u32, is_exec ? c->exec_hi_var : c->vcc_hi_var));
                 cond = emit_binop(c, is_z ? SpvOpIEqual : SpvOpINotEqual, c->t_bool, v, const_u32(c, 0));
+                if (in->op == 0x07u && c->irradiance_branch_count)
+                {
+                    UINT32 j;
+                    for (j = 0; j < c->irradiance_branch_count; ++j)
+                    {
+                        UINT32 scope, vote;
+                        if (c->irradiance_branch_pcs[j] != in->pc_dword) continue;
+                        scope = const_u32(c, SpvScopeSubgroup);
+                        vote = alloc_id(c);
+                        c->used_subgroup_ops = true;
+                        spv_op(&c->sec_body, SpvOpGroupNonUniformAny, 5);
+                        spv_put(&c->sec_body, c->t_bool);
+                        spv_put(&c->sec_body, vote);
+                        spv_put(&c->sec_body, scope);
+                        spv_put(&c->sec_body, cond);
+                        cond = vote;
+                        break;
+                    }
+                }
             }
             else if (in->op == 0x06u) /* vccz */
             {
@@ -13507,6 +13557,47 @@ static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
         HeapFree(GetProcessHeap(), 0, spans);
 }
 
+/* VIctory v2.1's widened VCC branches, in guest bytes. One physical subgroup
+ * runs both halves in Wine, so vote over the combined VCC without adding
+ * cross-subgroup meetings or moving any LDS instructions or barriers. */
+static bool select_irradiance_branches(struct spv_ctx *c, const struct xs_gfx10_inst *insts, UINT32 count)
+{
+    static const UINT32 shade[] = {0x9f4, 0xc188, 0xf948, 0x10d10, 0x10d68, 0x133ec, 0x14764, 0x147ac};
+    static const UINT32 secondary[] = {0xa734, 0xdedc, 0xf178, 0xf1d0, 0x11844, 0x12b0c, 0x12b54};
+    const UINT32 *offsets = c->prog->irradiance_variant == 1 ? shade : secondary;
+    const UINT32 expected = c->prog->irradiance_variant == 1 ? ARRAY_SIZE(shade) : ARRAY_SIZE(secondary);
+    UINT32 i, j, seen = 0;
+
+    if (!c->w64_folded || c->cs_host_threads != 32 || !c->is_multi_block) return false;
+    for (j = 0; j < expected; ++j)
+        c->irradiance_branch_pcs[j] = offsets[j] / sizeof(UINT32);
+
+    for (i = 0; i < count; ++i)
+    {
+        const struct xs_gfx10_inst *in = &insts[i];
+        INT32 target;
+        if (in->enc != GFX10_ENC_SOPP || (in->op != 0x02u && (in->op < 0x04u || in->op > 0x09u)))
+            continue;
+        target = branch_target(in);
+        for (j = 0; j < expected; ++j)
+        {
+            UINT32 pc = c->irradiance_branch_pcs[j];
+
+            /* The verified branch sites lie outside every enclosing loop in
+             * these containers. Reject a site covered by any back edge. */
+            if (target >= 0 && (UINT32)target <= pc && pc <= in->pc_dword)
+                return false;
+            if (pc != in->pc_dword) continue;
+            if (in->op != 0x07u || target <= (INT32)pc || (UINT32)target >= c->code_end_dw)
+                return false;
+            ++seen;
+        }
+    }
+    if (seen != expected) return false;
+    c->irradiance_branch_count = expected;
+    return true;
+}
+
 static void select_packed_ps_inputs(struct spv_ctx *c, const struct xs_gfx10_inst *insts, UINT32 count)
 {
     const struct xs_fssm_program *p = c->prog;
@@ -13686,6 +13777,15 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
         }
     }
 
+    if (prog->water_light_variant && (a8_rt_mask & XS_SHADER_WATER_WAVE_EXACT))
+    {
+        if (verify_water_light_trees(c, insts, num_insts))
+            c->water_light_variant = prog->water_light_variant;
+        else
+            WARN("Using the existing water-light translation for shader %08x (unverified instruction pattern or MODE write).\n",
+                    c->diag_tag);
+    }
+
     /* Find descriptor fields read as scalar values, such as V# NUM_RECORDS and T# dimensions. */
     for (i = 0; i < num_insts; ++i)
     {
@@ -13811,6 +13911,10 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
         UINT32 tz = prog->cs_threads[2] ? prog->cs_threads[2] : 1u;
         c->cs_host_threads = c->w64_folded ? (((tx * ty * tz + 63u) / 64u) * 32u) : (tx * ty * tz);
     }
+    if (prog->irradiance_variant && (a8_rt_mask & XS_SHADER_IRRADIANCE_EXACT)
+            && !select_irradiance_branches(c, insts, num_insts))
+        WARN("Using the existing irradiance translation for shader %08x (unverified forward branch layout).\n",
+                c->diag_tag);
 
     init_core_types(c);
     seed_stage_and_abi(c);

@@ -92,7 +92,6 @@ static void compute_shader_key(const void *bytecode, SIZE_T size, enum xs_hw_sta
     SIZE_T i;
 
     if (rs && rs->has_inline_sampler_slots) h1 ^= 0x3c2393aba97aa12bull;
-    if (stage == XS_STAGE_CS && xs_water_light_variant(bytecode, size)) h1 ^= 0xd895bcb825e49cf1ull;
     if (a8_rt_mask)
     {
         h0 ^= ((UINT64)a8_rt_mask << 48) ^ 0xa8a8a8a8ull;
@@ -312,7 +311,6 @@ static void write_file_once(const char *path, const void *data, SIZE_T size)
 
 void xs_capture_used_compute(struct xs_pso *p)
 {
-    const char *capture = XS_GETENV("XS_CAPTURE_USED_COMPUTE");
     const struct xs_root_sig *rs = p->rs;
     char hex[65], path[MAX_PATH], line[256];
     const char *dir;
@@ -320,7 +318,7 @@ void xs_capture_used_compute(struct xs_pso *p)
     HANDLE f;
     int len;
 
-    if (!capture || capture[0] != '1' || capture[1]) return;
+    if (!p->dev->capture_used_compute || InterlockedCompareExchange(&p->used_compute_captured, 0, 0)) return;
     dir = XS_GETENV("XS_CORPUS_DIR");
     if (!dir || !*dir || strlen(dir) + 77 >= sizeof(path)
             || !p->cs.data || !p->cs.size || InterlockedCompareExchange(&p->used_compute_captured, 1, 0))

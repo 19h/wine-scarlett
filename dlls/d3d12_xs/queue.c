@@ -337,35 +337,20 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
     slot = q->upload_slot % XS_UPLOAD_SLOTS;
     if (!q->upload_fence && FAILED(ID3D12Device2_CreateFence(q->dev->host_dev, 0,
             D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&q->upload_fence)))
-    {
-        XS_AC_JOIN();
-        LeaveCriticalSection(&q->dev->upload_lock);
-        xs_device_release_dirty_tex_refs(held_texs, n_dirty);
-        return NULL;
-    }
+        goto failed;
     if (!q->upload_event)
         q->upload_event = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (!q->upload_alloc[slot])
     {
         if (FAILED(ID3D12Device2_CreateCommandAllocator(q->dev->host_dev, cl_type,
                 &IID_ID3D12CommandAllocator, (void **)&q->upload_alloc[slot])))
-        {
-            XS_AC_JOIN();
-            LeaveCriticalSection(&q->dev->upload_lock);
-            xs_device_release_dirty_tex_refs(held_texs, n_dirty);
-            return NULL;
-        }
+            goto failed;
     }
     if (!q->upload_cl[slot])
     {
         if (FAILED(ID3D12Device2_CreateCommandList(q->dev->host_dev, 0, cl_type,
                 q->upload_alloc[slot], NULL, &IID_ID3D12GraphicsCommandList, (void **)&q->upload_cl[slot])))
-        {
-            XS_AC_JOIN();
-            LeaveCriticalSection(&q->dev->upload_lock);
-            xs_device_release_dirty_tex_refs(held_texs, n_dirty);
-            return NULL;
-        }
+            goto failed;
         ID3D12GraphicsCommandList_Close(q->upload_cl[slot]);
     }
 
@@ -375,16 +360,10 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
 
     if (FAILED(ID3D12CommandAllocator_Reset(q->upload_alloc[slot]))
             || FAILED(ID3D12GraphicsCommandList_Reset(q->upload_cl[slot], q->upload_alloc[slot], NULL)))
-    {
-        XS_AC_JOIN();
-        LeaveCriticalSection(&q->dev->upload_lock);
-        xs_device_release_dirty_tex_refs(held_texs, n_dirty);
-        return NULL;
-    }
+        goto failed;
 
     recorded |= xs_device_sync_watched_gpu_memory(q->dev, q->upload_cl[slot], cl_type);
     XS_AC_JOIN();
-#undef XS_AC_JOIN
     if (n_dirty)
     {
         LONG64 ft0 = xs_ft_now();
@@ -392,7 +371,15 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
         xs_ft_add(XS_FT_UP_TEX, ft0);
     }
 
-    ID3D12GraphicsCommandList_Close(q->upload_cl[slot]);
+    if (FAILED(ID3D12GraphicsCommandList_Close(q->upload_cl[slot])))
+    {
+        WARN("Could not close the texture upload list, retrying texture uploads.\n");
+        if (q->detile_scratch) q->detile_failed_recording = true;
+        ID3D12GraphicsCommandList_Release(q->upload_cl[slot]);
+        q->upload_cl[slot] = NULL;
+        xs_device_retire_uploads(q->dev, NULL, 0);
+        goto failed;
+    }
     if (recorded)
     {
         q->upload_slot = (slot + 1u) % XS_UPLOAD_SLOTS;
@@ -403,6 +390,14 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
     }
 
     xs_device_retire_uploads(q->dev, NULL, 0);
+    LeaveCriticalSection(&q->dev->upload_lock);
+    xs_device_release_dirty_tex_refs(held_texs, n_dirty);
+    return NULL;
+
+failed:
+    XS_AC_JOIN();
+#undef XS_AC_JOIN
+    xs_device_retry_placed_textures(q->dev, held_texs, n_dirty);
     LeaveCriticalSection(&q->dev->upload_lock);
     xs_device_release_dirty_tex_refs(held_texs, n_dirty);
     return NULL;
@@ -673,7 +668,7 @@ static void xs_frame_stat(struct xs_cmd_queue *pq)
 {
     static const char *const names[XS_FT_COUNT] = { "exec", "uploads", "fence_wait", "transient_wait", "present", "close", "draw", "sync_wait", "pso_wait", "pso_compile", "pso_host",
             "up_collect", "up_lock", "up_heaps", "up_fullscan", "up_ww", "up_tex", "devlock_wait", "stage", "stage_sync",
-            "sweep", "sweep_scan", "gfx_root_skip", "up_tex_gpu" };
+            "sweep", "sweep_scan", "sweep_desc_wait", "gfx_root_skip", "up_tex_gpu" };
     static LONG64 s_last;
     static UINT64 s_last_frame;
     struct xs_device *dev = pq->dev;

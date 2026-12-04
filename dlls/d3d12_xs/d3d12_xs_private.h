@@ -448,6 +448,7 @@ enum xs_ft_kind
     XS_FT_STAGE_SYNC,     /* xs_stage_sync_lists: mirror slots brought up to date when lists are given to a queue */
     XS_FT_SWEEP,          /* xs_device_sweep_host_copies: host copies of raw title textures that no descriptor names */
     XS_FT_SWEEP_SCAN,     /* raw texture descriptor scan on the worker */
+    XS_FT_SWEEP_DESC_WAIT, /* descriptor lock acquisition during raw texture sweep */
     XS_FT_GFX_ROOT_SKIP,  /* redundant graphics root writes skipped */
     XS_FT_UP_TEX_GPU,     /* GPU detile dispatch recording */
     XS_FT_COUNT
@@ -621,6 +622,9 @@ struct xs_device
     ID3D12Device         *host_dev0;
     BOOL                  fragment_shader_barycentric;
     BOOL                  packed_b5_uav;
+    bool                  shader_subgroup_32;
+    bool                  shader_float64;
+    bool                  capture_used_compute;
     D3D12XBOX_GPU_HARDWARE_CONFIGURATION hardware_config;
     CRITICAL_SECTION      lock;
 
@@ -892,6 +896,7 @@ struct xs_resource
     bool                      raw_host_sysmem;    /* its host memory is in a system-memory pool block */
     bool                      defer_host_release; /* xs_resource_free_body: the host image leaves through the retire queue */
     ULONGLONG                 raw_touch_ms;       /* when it was made or last asked for (dev->lock) */
+    UINT64                    raw_use_generation; /* changes when a caller obtains the cached copy (dev->lock) */
     UINT64                    raw_host_bytes;     /* host memory it takes */
     bool                      is_tiled;
     bool                      owns_cpu_mem;
@@ -1030,6 +1035,8 @@ struct xs_shader_blob
 /* Shader translation options carried alongside the A8 render-target mask. */
 #define XS_SHADER_QUAD_MASK_SHIFT 8
 #define XS_SHADER_QUAD_MASK_FLAGS (0xfu << XS_SHADER_QUAD_MASK_SHIFT)
+#define XS_SHADER_IRRADIANCE_EXACT (1u << 26)
+#define XS_SHADER_WATER_WAVE_EXACT (1u << 27)
 #define XS_SHADER_IMAGE_ATOMIC64 (1u << 28)
 #define XS_SHADER_PACKED_B5_UAV (1u << 29)
 #define XS_SHADER_FRAGMENT_BARYCENTRIC (1u << 30)
@@ -1324,6 +1331,7 @@ struct xs_cmd_queue
     ID3D12Fence               *upload_fence;
     UINT64                     upload_fence_val;
     ID3D12Resource            *detile_scratch;
+    bool                       detile_failed_recording;
     HANDLE                     upload_event;
     ID3D12Fence               *sync_fence;
     UINT64                     sync_fence_val;
@@ -1347,6 +1355,7 @@ struct xs_cmd_sig
     struct xs_device             *dev;
     D3D12_COMMAND_SIGNATURE_DESC  desc;
     UINT32                        first_arg_type;
+    bool                          dispatches_compute;
     ID3D12CommandSignature       *host_sig;
 };
 
@@ -1417,7 +1426,6 @@ bool xs_bvh_builder_enabled(void);
 #define XS_PASS_LEFT_OUT      0x01u  /* never built, never run while the title's ray tracing has no structures */
 #define XS_PASS_RAY_MISS      0x02u  /* CS_RayMiss_<hash>: dropped for the opaque and transparent layers */
 #define XS_PASS_PROBE_RESOLVE 0x04u  /* CS_ScreenProbes_TemporalResolve: the indirect-light stand-in follows it */
-#define XS_PASS_SKIP_PROBE_ACTIVATE 0x08u /* CS_ScreenProbes_ActivateRays disabled for comparison */
 bool xs_pso_left_out(const struct xs_pso *p);
 bool xs_single_queue_mode(void);
 bool xs_shader_report_mode(void);
@@ -1456,6 +1464,7 @@ void xs_device_retire_uploads(struct xs_device *dev, ID3D12Fence *fence, UINT64 
 void xs_device_destroy_uploads(struct xs_device *dev);
 bool xs_device_upload_placed_textures(struct xs_cmd_queue *queue, ID3D12GraphicsCommandList *host_cl,
         const struct xs_dirty_tex_item *texs, UINT32 count);
+void xs_device_retry_placed_textures(struct xs_device *dev, const struct xs_dirty_tex_item *texs, UINT32 count);
 void xs_device_release_dirty_tex_refs(const struct xs_dirty_tex_item *texs, UINT32 count);
 
 HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_DESC *desc, REFIID riid, void **out);

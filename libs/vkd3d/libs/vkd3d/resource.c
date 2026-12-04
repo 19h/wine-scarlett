@@ -2609,6 +2609,8 @@ static struct vkd3d_view *vkd3d_view_create(uint32_t magic, VkDescriptorType vk_
 
 static bool vkd3d_buffer_view_cache_put(struct d3d12_device *device, const struct vkd3d_view *view);
 
+__thread const struct d3d12_desc *vkd3d_view_dest;
+
 static void vkd3d_view_destroy(struct vkd3d_view *view, struct d3d12_device *device)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
@@ -3174,7 +3176,34 @@ static bool vkd3d_create_buffer_view_for_resource(struct d3d12_device *device,
         if (!byte_size)
             return vkd3d_create_buffer_view(device, magic, VK_NULL_HANDLE, format, 0, 0, view);
         resource->flags |= VKD3D_RESOURCE_BUFFER_VIEWS;
-        return vkd3d_create_buffer_view(device, magic, resource->u.vk_buffer, format, byte_off, byte_size, view);
+        if (!resource->view_serial)
+        {
+            static uint64_t next_serial;
+            uint64_t expected = 0;
+            __atomic_compare_exchange_n(&resource->view_serial, &expected,
+                    __atomic_add_fetch(&next_serial, 1, __ATOMIC_RELAXED), false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+        }
+        /* The descriptor being written already holds this very view (the same descriptor written again):
+         * keep it. The serial tells this resource's buffer from a later one with the same handle. */
+        if (vkd3d_view_dest)
+        {
+            void *object = d3d12_desc_get_object_ref(vkd3d_view_dest, device);
+            struct vkd3d_view *cur = object;
+            if (cur && cur->h.magic == magic && cur->v.type == VKD3D_VIEW_TYPE_BUFFER && cur->v.format == format
+                    && cur->v.info.buffer.vk_buffer == resource->u.vk_buffer
+                    && cur->v.info.buffer.offset == byte_off && cur->v.info.buffer.size == byte_size
+                    && cur->v.info.buffer.serial == resource->view_serial && !cur->v.vk_counter_view)
+            {
+                *view = cur;
+                return true;
+            }
+            if (object)
+                vkd3d_view_decref(object, device);
+        }
+        if (!vkd3d_create_buffer_view(device, magic, resource->u.vk_buffer, format, byte_off, byte_size, view))
+            return false;
+        (*view)->v.info.buffer.serial = resource->view_serial;
+        return true;
     }
 }
 

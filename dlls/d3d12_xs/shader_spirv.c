@@ -5390,6 +5390,73 @@ static void emit_vopc(struct spv_ctx *c, UINT16 op, UINT16 dst_sgpr, UINT16 src0
     }
 }
 
+/* Byte offsets of the full-EXEC FP32 sum trees in the two water-light shaders.
+ * Each tree spans 0x50 bytes, from saving EXEC through its final lane read. */
+static bool is_water_light_sum(const struct spv_ctx *c)
+{
+    static const UINT16 tiled[] = {0x0570, 0x06a0, 0x2ac4, 0x2b18, 0x2b6c, 0x2c98, 0x2cec,
+            0x2d40, 0x2ed8, 0x2f2c, 0x2f80, 0x30b4, 0x3108, 0x315c, 0x335c, 0x33b0,
+            0x3404, 0x3538, 0x358c, 0x35e0};
+    static const UINT16 local_lights[] = {0x0580, 0x06b0, 0x4a40, 0x4a94, 0x4ae8, 0x4c24,
+            0x4c78, 0x4ccc, 0x4e50, 0x4ea4, 0x4ef8, 0x502c, 0x5080, 0x50d4, 0x52d0,
+            0x5324, 0x5378, 0x54ac, 0x5500, 0x5554};
+    const UINT16 *starts;
+    UINT32 i, count, pc;
+
+    if (!c->prog->water_light_variant || !c->w64_folded) return false;
+    starts = c->prog->water_light_variant == 1 ? tiled : local_lights;
+    count = c->prog->water_light_variant == 1 ? ARRAY_SIZE(tiled) : ARRAY_SIZE(local_lights);
+    pc = c->cur_pc * sizeof(UINT32);
+    for (i = 0; i < count; ++i)
+        if (pc > starts[i] && pc < starts[i] + 0x50u) return true;
+    return false;
+}
+
+static UINT32 emit_fp32_flush_subnormal(struct spv_ctx *c, UINT32 bits)
+{
+    UINT32 exponent = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, bits, const_u32(c, 0x7f800000u));
+    UINT32 tiny = emit_binop(c, SpvOpIEqual, c->t_bool, exponent, const_u32(c, 0));
+    UINT32 sign = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, bits, const_u32(c, 0x80000000u));
+    return emit_triop(c, SpvOpSelect, c->t_u32, tiny, sign, bits);
+}
+
+/* The water trees use ordered, non-IEEE FP32 addition with round-to-nearest
+ * and signed flush-to-zero. The guest DPP and lane reads already execute in
+ * program order through the folded wave. */
+static UINT32 emit_water_light_add(struct spv_ctx *c, UINT32 fa, UINT32 fb)
+{
+    UINT32 a = emit_fp32_flush_subnormal(c, emit_bitcast(c, c->t_u32, fa));
+    UINT32 b = emit_fp32_flush_subnormal(c, emit_bitcast(c, c->t_u32, fb));
+    UINT32 abs = const_u32(c, 0x7fffffffu), inf = const_u32(c, 0x7f800000u);
+    UINT32 am = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, a, abs);
+    UINT32 bm = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, b, abs);
+    UINT32 more_a = emit_binop(c, SpvOpUGreaterThan, c->t_bool, am, bm);
+    UINT32 more_b = emit_binop(c, SpvOpUGreaterThan, c->t_bool, bm, am);
+    UINT32 winner = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, a, b);
+    UINT32 r, zero, opposite, a_inf, b_inf, a_nan, b_nan, invalid;
+
+    winner = emit_triop(c, SpvOpSelect, c->t_u32, more_b, b, winner);
+    winner = emit_triop(c, SpvOpSelect, c->t_u32, more_a, a, winner);
+    winner = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, winner, const_u32(c, 0x80000000u));
+
+    r = emit_binop(c, SpvOpFAdd, c->t_f32, emit_bitcast(c, c->t_f32, a), emit_bitcast(c, c->t_f32, b));
+    r = emit_fp32_flush_subnormal(c, emit_bitcast(c, c->t_u32, r));
+    zero = emit_binop(c, SpvOpIEqual, c->t_bool, emit_binop(c, SpvOpBitwiseAnd, c->t_u32, r, abs), const_u32(c, 0));
+    r = emit_triop(c, SpvOpSelect, c->t_u32, zero, winner, r);
+
+    a_inf = emit_binop(c, SpvOpIEqual, c->t_bool, am, inf);
+    b_inf = emit_binop(c, SpvOpIEqual, c->t_bool, bm, inf);
+    opposite = emit_binop(c, SpvOpINotEqual, c->t_bool, a, b);
+    invalid = emit_binop(c, SpvOpLogicalAnd, c->t_bool, emit_binop(c, SpvOpLogicalAnd, c->t_bool, a_inf, b_inf), opposite);
+    r = emit_triop(c, SpvOpSelect, c->t_u32, invalid, const_u32(c, 0xffc00000u), r);
+
+    a_nan = emit_binop(c, SpvOpUGreaterThan, c->t_bool, am, inf);
+    b_nan = emit_binop(c, SpvOpUGreaterThan, c->t_bool, bm, inf);
+    r = emit_triop(c, SpvOpSelect, c->t_u32, b_nan, b, r);
+    r = emit_triop(c, SpvOpSelect, c->t_u32, a_nan, a, r);
+    return emit_bitcast(c, c->t_f32, r);
+}
+
 static void emit_vop2_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sdst, UINT16 src0, UINT16 src1,
         UINT16 src2, UINT32 lit, UINT8 abs_m, UINT8 neg_m, UINT8 omod, bool clamp, UINT8 op_sel,
         const struct xs_gfx10_inst *in)
@@ -5439,7 +5506,9 @@ static void emit_vop2_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sd
     case 0x03u: /* v_add_f32 */
         fa = rd_op_f32(c, src0, lit, !!(abs_m & 1), !!(neg_m & 1));
         fb = rd_op_f32(c, src1, lit, !!(abs_m & 2), !!(neg_m & 2));
-        wr_v_f32(c, dst_v, apply_f32_omod_clamp(c, emit_binop(c, SpvOpFAdd, c->t_f32, fa, fb), omod, clamp));
+        fr = is_water_light_sum(c) ? emit_water_light_add(c, fa, fb)
+                : emit_binop(c, SpvOpFAdd, c->t_f32, fa, fb);
+        wr_v_f32(c, dst_v, apply_f32_omod_clamp(c, fr, omod, clamp));
         break;
     case 0x04u: /* v_sub_f32 */
         fa = rd_op_f32(c, src0, lit, !!(abs_m & 1), !!(neg_m & 1));

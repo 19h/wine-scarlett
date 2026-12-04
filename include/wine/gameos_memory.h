@@ -21,6 +21,7 @@
 #define GAMEOS_QUERY_PHYSICAL_ALLOCATIONS 0x5853000du
 #define GAMEOS_CHECK_PHYSICAL_ALIASES  0x5853000eu
 #define GAMEOS_QUERY_WATCH_SLICES      0x5853000fu
+#define GAMEOS_QUERY_PHYSICAL_WRITE_DELTA 0x58530010u
 /* Distinct from an aligned allocation base or zero (mixed/unknown). */
 #define GAMEOS_WATCH_INACCESSIBLE      1u
 
@@ -143,7 +144,10 @@ struct gameos_physical_write
  * unwatchable aliases separately. This query preserves the recorded writes
  * for other consumers. Pass zero for an initial snapshot and advance epoch
  * only after staging the reported pages. STATUS_RETRY means a batch is
- * still collecting write-watch results. */
+ * still collecting write-watch results.
+ * WRITE_DELTA takes a sorted array of distinct leased frame IDs separately
+ * and writes only nonzero masks. The caller must provide room for every
+ * input frame. Only epoch is read from the output. */
 struct gameos_physical_writes
 {
     UINT64 epoch;

@@ -8006,18 +8006,24 @@ done:
     return status;
 }
 
-NTSTATUS gameos_query_physical_writes( struct gameos_physical_writes *writes, ULONG size )
+NTSTATUS gameos_query_physical_writes( struct gameos_physical_writes *writes, ULONG size,
+        const UINT32 *frames, ULONG frame_count )
 {
     const SIZE_T header = offsetof( struct gameos_physical_writes, frames );
     NTSTATUS status = STATUS_INVALID_PARAMETER;
-    UINT32 i, count, page_count, previous = 0;
+    UINT32 i, count, page_count, previous = 0, out = 0;
     sigset_t sigset;
     UINT64 epoch;
 
     if (!writes || size < header || (size - header) % sizeof(*writes->frames))
         return STATUS_INVALID_PARAMETER;
     count = (size - header) / sizeof(*writes->frames);
-    if (count != writes->frame_count) return STATUS_INVALID_PARAMETER;
+    if (frames)
+    {
+        if (count < frame_count) return STATUS_BUFFER_TOO_SMALL;
+        count = frame_count;
+    }
+    else if (count != writes->frame_count) return STATUS_INVALID_PARAMETER;
     epoch = writes->epoch;
     if (!use_kernel_writewatch || enable_write_exceptions || host_page_size != 4096 || page_size != 4096)
         return STATUS_NOT_SUPPORTED;
@@ -8050,7 +8056,7 @@ NTSTATUS gameos_query_physical_writes( struct gameos_physical_writes *writes, UL
     page_count = phys_pool.frame_size / page_size;
     for (i = 0; i < count; ++i)
     {
-        UINT32 frame = writes->frames[i].frame, pages = 0, j;
+        UINT32 frame = frames ? frames[i] : writes->frames[i].frame, pages = 0, j;
         if (frame <= previous || frame >= phys_pool.total_pages || !phys_pool.pins[frame]) goto done;
         previous = frame;
         if (!epoch)
@@ -8058,8 +8064,10 @@ NTSTATUS gameos_query_physical_writes( struct gameos_physical_writes *writes, UL
         else if (phys_pool.last_frame_write[frame] > epoch)
             for (j = 0; j < page_count; ++j)
                 if (phys_pool.writes[frame].pages[j] > epoch) pages |= 1u << j;
-        writes->frames[i].pages = pages;
+        if (!frames) writes->frames[out++].pages = pages;
+        else if (pages) writes->frames[out++] = (struct gameos_physical_write){frame, pages};
     }
+    writes->frame_count = out;
     writes->epoch = phys_pool.write_epoch;
     status = STATUS_SUCCESS;
 done:

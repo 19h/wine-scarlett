@@ -7705,6 +7705,58 @@ static BOOL phys_alias_frames_locked( struct phys_alias *alias, BOOL check )
     return TRUE;
 }
 
+static NTSTATUS check_phys_alias_locked( struct phys_alias *alias )
+{
+    if ((alias->mapping_generation != phys_pool.mapping_generation
+            || (alias->has_holes && alias->protection_generation != vprot_gen))
+            && !phys_alias_frames_locked( alias, TRUE )) return STATUS_NOT_MAPPED_VIEW;
+    alias->mapping_generation = phys_pool.mapping_generation;
+    alias->protection_generation = vprot_gen;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS gameos_check_physical_aliases( struct gameos_physical_alias_batch *batch, ULONG size )
+{
+    const SIZE_T header = offsetof( struct gameos_physical_alias_batch, checks );
+    NTSTATUS status = STATUS_INVALID_PARAMETER;
+    BOOL all_current = TRUE;
+    sigset_t sigset;
+    UINT32 count, i;
+
+    if (!batch || size < header || (size - header) % sizeof(*batch->checks)) return STATUS_INVALID_PARAMETER;
+    count = (size - header) / sizeof(*batch->checks);
+    if (count != batch->count) return STATUS_INVALID_PARAMETER;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if (!phys_pool.va_map) goto done;
+    if (batch->mapping_generation == phys_pool.mapping_generation
+            && (!(batch->flags & GAMEOS_PHYSICAL_ALIASES_TRACK_HOLES)
+                || batch->protection_generation == vprot_gen))
+    {
+        batch->flags |= GAMEOS_PHYSICAL_ALIASES_UNCHANGED;
+    }
+    else
+    {
+        batch->flags = 0;
+        for (i = 0; i < count; ++i)
+        {
+            struct gameos_physical_alias_check *check = &batch->checks[i];
+            struct wine_rb_entry *entry = wine_rb_get( &phys_pool.aliases, &check->cookie );
+            struct phys_alias *alias = entry ? WINE_RB_ENTRY_VALUE( entry, struct phys_alias, entry ) : NULL;
+
+            check->status = alias ? check_phys_alias_locked( alias ) : STATUS_INVALID_PARAMETER;
+            if (check->status) all_current = FALSE;
+            if (alias && alias->has_holes) batch->flags |= GAMEOS_PHYSICAL_ALIASES_TRACK_HOLES;
+        }
+        batch->mapping_generation = all_current ? phys_pool.mapping_generation : 0;
+    }
+    batch->protection_generation = vprot_gen;
+    status = STATUS_SUCCESS;
+done:
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return status;
+}
+
 static void release_phys_alias_locked( struct phys_alias *alias )
 {
     SIZE_T i, frame_size = phys_pool.frame_size;
@@ -7762,18 +7814,7 @@ NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args, vo
         if (!entry) goto done;
         alias = WINE_RB_ENTRY_VALUE( entry, struct phys_alias, entry );
         if (op == GAMEOS_CHECK_PHYSICAL_ALIAS)
-        {
-            if ((alias->mapping_generation != phys_pool.mapping_generation
-                    || (alias->has_holes && alias->protection_generation != vprot_gen))
-                    && !phys_alias_frames_locked( alias, TRUE ))
-                status = STATUS_NOT_MAPPED_VIEW;
-            else
-            {
-                alias->mapping_generation = phys_pool.mapping_generation;
-                alias->protection_generation = vprot_gen;
-                status = STATUS_SUCCESS;
-            }
-        }
+            status = check_phys_alias_locked( alias );
         else
         {
             wine_rb_remove( &phys_pool.aliases, &alias->entry );

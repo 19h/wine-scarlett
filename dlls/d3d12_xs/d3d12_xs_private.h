@@ -596,9 +596,10 @@ struct xs_va_index
     UINT32                 *small_heads;   /* key va >> 16 */
     UINT32                 *large_heads;   /* key va >> 24 */
     UINT32                  huge_head;
-    struct xs_va_index_ent *ents;          /* ents[0] unused */
+    struct xs_va_index_ent *ents;          /* ents[0] unused; a grown array keeps the old one (lockless readers) */
     UINT32                  ent_count, ent_cap, free_head;
     UINT64                  seq;
+    volatile LONG64         change;        /* odd while a writer changes the chains (seqlock for xs_vai_find) */
 };
 
 /* ============================================================================

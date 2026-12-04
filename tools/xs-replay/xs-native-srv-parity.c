@@ -55,9 +55,12 @@ static void write_srv(struct xs_desc_heap *heap, UINT32 slot, UINT64 va, UINT32 
 int main(int argc, char **argv)
 {
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
+    const bool live_contended = argc == 2 && !strcmp(argv[1], "--contended-live");
+    const bool dense_live = argc == 2 && !strcmp(argv[1], "--dense-live-timing");
     const bool live = argc == 2 && !strcmp(argv[1], "--live-timing");
-    const bool benchmark = live || (argc == 2 && !strcmp(argv[1], "--timing"));
-    const bool contended = argc == 2 && !strcmp(argv[1], "--contended");
+    const bool adjacent = argc == 2 && !strcmp(argv[1], "--adjacent-live-timing");
+    const bool benchmark = live || dense_live || adjacent || (argc == 2 && !strcmp(argv[1], "--timing"));
+    const bool contended = live_contended || (argc == 2 && !strcmp(argv[1], "--contended"));
     const bool paged = argc == 2 && !strcmp(argv[1], "--paged");
     const UINT32 base = paged ? XS_DESC_RING_BASE + (1u << XS_DESC_PAGE_SHIFT) - SLOTS / 2 : 0;
     const UINT32 slots = paged ? XS_DESC_MAX_SYNC_SLOTS : SLOTS;
@@ -66,7 +69,7 @@ int main(int argc, char **argv)
             .DescriptorTable = {1, &range}};
     const D3D12_ROOT_SIGNATURE_DESC root_desc = {1, &param};
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            paged ? XS_DESC_HEAP_HOST_MAX + 1 : SLOTS,
+            paged ? XS_DESC_HEAP_HOST_MAX + 1 : adjacent ? 2 * SLOTS : SLOTS,
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = WIDTH,
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
@@ -76,7 +79,7 @@ int main(int argc, char **argv)
     struct xs_desc_entry *entries;
     struct xs_resource *first, *second;
     struct xs_cmd_list *list;
-    D3D12_GPU_DESCRIPTOR_HANDLE table;
+    D3D12_GPU_DESCRIPTOR_HANDLE table, next_table;
     LARGE_INTEGER before, after, frequency;
     void *allocator, *root;
     ID3DBlob *blob;
@@ -107,6 +110,7 @@ int main(int argc, char **argv)
     METHOD(list, 33, set_root_fn)(list, root);
     set_table = METHOD(list, 35, set_table_fn);
     table.ptr = (UINT_PTR)(heap->shadow_cpu + (SIZE_T)base * heap->xbox_inc);
+    next_table.ptr = table.ptr + slots * heap->xbox_inc;
 
     EXPECT((data = VirtualAlloc(NULL, WIDTH + PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
     va = (UINT_PTR)data;
@@ -124,18 +128,30 @@ int main(int argc, char **argv)
             return 2;
         }
 
+    if (adjacent)
+    {
+        /* These ranges are adjacent in a single host descriptor page. */
+        for (i = 0; i < slots; ++i) write_srv(heap, base + slots + i, va + 64 * i, RECORD);
+        write_srv(heap, base + slots, va + WIDTH - RECORD, 2 * RECORD);
+        set_table(list, 0, next_table);
+    }
+    if (live || live_contended || dense_live || adjacent)
+    {
+        UINT32 live_slots = dense_live ? 3 * slots / 4 : 1;
+
+        for (i = 0; i < live_slots; ++i) write_srv(heap, base + i, va + WIDTH - RECORD, 2 * RECORD);
+        set_table(list, 0, table);
+        EXPECT(!entries[0].native_buffer_va_generation && entries[0].staged_host_sz == 2 * RECORD);
+    }
     if (benchmark)
     {
-        if (live)
-        {
-            write_srv(heap, base, va + WIDTH - RECORD, 2 * RECORD);
-            set_table(list, 0, table);
-            EXPECT(!entries[0].native_buffer_va_generation && entries[0].staged_host_sz == 2 * RECORD);
-        }
+        const char *description = dense_live ? " with dense live tails" : adjacent ? " from adjacent mixed tables"
+                : live ? " with a live tail" : "";
+
         QueryPerformanceCounter(&before);
-        for (i = 0; i < PASSES; ++i) set_table(list, 0, table);
+        for (i = 0; i < PASSES; ++i) set_table(list, 0, adjacent && (i & 1) ? next_table : table);
         QueryPerformanceCounter(&after);
-        printf("%u table binds of %u SRVs%s, %.3f ms total\n", PASSES, SLOTS, live ? " with a live tail" : "",
+        printf("%u table binds of %u SRVs%s, %.3f ms total\n", PASSES, SLOTS, description,
                 1000.0 * (after.QuadPart - before.QuadPart) / frequency.QuadPart);
     }
     else if (contended)
@@ -160,8 +176,9 @@ int main(int argc, char **argv)
         EXPECT(SetEvent(start));
         EXPECT(WaitForMultipleObjects(THREADS, threads, TRUE, 10000) == WAIT_OBJECT_0);
         QueryPerformanceCounter(&after);
-        printf("%u table binds of %u native SRVs across %u threads, %.3f ms total\n", PASSES * THREADS, SLOTS,
-                THREADS, 1000.0 * (after.QuadPart - before.QuadPart) / frequency.QuadPart);
+        printf("%u table binds of %u SRVs%s across %u threads, %.3f ms total\n", PASSES * THREADS, SLOTS,
+                live_contended ? " with a live tail" : "", THREADS,
+                1000.0 * (after.QuadPart - before.QuadPart) / frequency.QuadPart);
         for (i = 0; i < THREADS; ++i)
         {
             DWORD status;

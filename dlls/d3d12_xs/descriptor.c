@@ -83,11 +83,12 @@ struct xs_desc_table_page
 struct xs_desc_table_binding
 {
     SRWLOCK lock;
-    UINT32 first, count;
-    bool reusable;
+    UINT32 first, count, live_count;
+    bool certified;
     LONG stage_epoch;
     UINT64 va_generation;
     struct xs_desc_table_page pages[(XS_DESC_MAX_SYNC_SLOTS >> XS_DESC_PAGE_SHIFT) + 1];
+    UINT64 live_slots[(XS_DESC_MAX_SYNC_SLOTS + 63) / 64];
     BYTE *records;
 };
 
@@ -619,13 +620,14 @@ static inline UINT32 xs_desc_host_pool_gen(const struct xs_desc_heap *h, UINT32 
     return 1u;
 }
 
-static bool xs_create_staged_buf_srv(struct xs_device *dev, UINT64 src_va, UINT64 byte_len,
+static bool xs_create_staged_buf_srv(struct xs_desc_heap *heap, UINT32 idx, UINT64 src_va, UINT64 byte_len,
         DXGI_FORMAT fmt, UINT32 stride, UINT32 buf_flags,
         UINT32 comp_map, D3D12_CPU_DESCRIPTOR_HANDLE host_dst, UINT32 *out_sub_off,
         struct xs_typed_view *out_view, UINT8 *out_tclass,
         UINT64 prev_va, UINT32 prev_sz, bool *out_unchanged,
         UINT64 *out_staged_va, UINT32 *out_staged_sz, UINT32 *out_va_generation)
 {
+    struct xs_device *dev = heap->dev;
     UINT64 stage_bytes = min(byte_len, XS_BUFFER_SRV_STAGE_LIMIT);
     UINT64 staged_off;
     UINT32 sub_off;
@@ -694,6 +696,7 @@ static bool xs_create_staged_buf_srv(struct xs_device *dev, UINT64 src_va, UINT6
     sdesc.Buffer.FirstElement = staged_off / 4;
     sdesc.Buffer.NumElements = (UINT)((sub_off + byte_len + 3) / 4);
     if (!sdesc.Buffer.NumElements) sdesc.Buffer.NumElements = 1;
+    xs_desc_invalidate_table_slot(heap, idx);
     ID3D12Device2_CreateShaderResourceView(dev->host_dev, backing, &sdesc, host_dst);
     if (out_staged_va) *out_staged_va = staged_va;
     if (out_staged_sz) *out_staged_sz = (UINT32)byte_len;
@@ -1011,7 +1014,6 @@ static void xs_desc_sync_slot_data_locked(struct xs_device *dev, struct xs_desc_
             else if (!restage_live && !persistent) return;
             if (de->res && de->res->sparse) return;
         }
-        xs_desc_invalidate_table_slot(dst_heap, idx);
         registered = (dev->sparse || persistent) ? xs_va_lookup(dev, va, NULL) : NULL;
         if (xs_sparse_srv_crosses_buffer(registered, va, size))
             stable = xs_resource_get_or_create_sparse_srv(dev, va, size);
@@ -1040,13 +1042,20 @@ static void xs_desc_sync_slot_data_locked(struct xs_device *dev, struct xs_desc_
             else if (stable->host_pool_idx == XS_MEM_POOL_RAW_SRV)
                 offset = stable->host_pool_off;
             view.Buffer.FirstElement = offset / 4;
+            /* With the same backing, there is no publication for another
+             * table sharing this descriptor page to observe. */
             if (!same || de->res != stable)
+            {
+                xs_desc_invalidate_table_slot(dst_heap, idx);
                 ID3D12Device2_CreateShaderResourceView(dev->host_dev, stable->host_res, &view, dst);
+            }
+            else if (de->native_buffer_va_generation)
+                xs_desc_invalidate_table_slot(dst_heap, idx);
             staged = stable->host_va + (stable->sparse ? offset : 0);
             staged_size = size;
         }
-        else if (!xs_create_staged_buf_srv(dev, va, size, fmt, stride, flags, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                dst, &sub, NULL, NULL, same ? de->staged_host_va : 0, de->staged_host_sz,
+        else if (!xs_create_staged_buf_srv(dst_heap, idx, va, size, fmt, stride, flags,
+                D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, dst, &sub, NULL, NULL, same ? de->staged_host_va : 0, de->staged_host_sz,
                 &unchanged, &staged, &staged_size, &native_va_generation))
         {
             D3D12_SHADER_RESOURCE_VIEW_DESC null_view = {0};
@@ -1055,12 +1064,16 @@ static void xs_desc_sync_slot_data_locked(struct xs_device *dev, struct xs_desc_
             null_view.Format = DXGI_FORMAT_R32_TYPELESS;
             null_view.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
             null_view.Buffer.NumElements = 1;
+            xs_desc_invalidate_table_slot(dst_heap, idx);
             ID3D12Device2_CreateShaderResourceView(dev->host_dev, NULL, &null_view, dst);
         }
         if (unchanged)
         {
             if (de->native_buffer_va_generation != native_va_generation)
+            {
+                xs_desc_invalidate_table_slot(dst_heap, idx);
                 xs_desc_invalidate_watch_slot(dst_heap, idx);
+            }
             de->native_buffer_va_generation = native_va_generation;
             return;
         }
@@ -1116,7 +1129,10 @@ static void xs_desc_sync_slot_data_locked(struct xs_device *dev, struct xs_desc_
             cbv.BufferLocation = xs_va_to_host_cbv_descriptor(dev, cbv_va, cbv.SizeInBytes, &native_va_generation);
             if (native_va_generation != generation) native_va_generation = 0;
             if (de->native_buffer_va_generation != native_va_generation)
+            {
+                xs_desc_invalidate_table_slot(dst_heap, idx);
                 xs_desc_invalidate_watch_slot(dst_heap, idx);
+            }
             de->native_buffer_va_generation = native_va_generation;
             same_host = (cur_pool_gen != 0 && de->kind == XS_DESC_CBV
                     && de->staged_host_va == cbv.BufferLocation && de->staged_host_sz == cbv.SizeInBytes
@@ -1180,7 +1196,6 @@ static void xs_desc_sync_slot_data_locked(struct xs_device *dev, struct xs_desc_
         {
             if (!restage_live || (de->kind != XS_DESC_CBV && !de->is_buf_srv))
                 return;
-            xs_desc_invalidate_table_slot(dst_heap, idx);
             {
                 D3D12_CPU_DESCRIPTOR_HANDLE hdst;
                 hdst.ptr = dst_heap->host_cpu_start.ptr + (SIZE_T)host_idx * dst_heap->host_inc;
@@ -1193,6 +1208,7 @@ static void xs_desc_sync_slot_data_locked(struct xs_device *dev, struct xs_desc_
                             && de->staged_host_sz == cbv.SizeInBytes
                             && de->staged_host_idx == host_idx && de->staged_pool_gen == cur_pool_gen)
                         return;
+                    xs_desc_invalidate_table_slot(dst_heap, idx);
                     ID3D12Device2_CreateConstantBufferView(dev->host_dev, &cbv, hdst);
                     de->staged_host_va = cbv.BufferLocation;
                     de->staged_host_sz = cbv.SizeInBytes;
@@ -1208,7 +1224,7 @@ static void xs_desc_sync_slot_data_locked(struct xs_device *dev, struct xs_desc_
                             && de->staged_pool_gen == cur_pool_gen) ? de->staged_host_va : 0;
                     UINT8 tclass = XS_TCLASS_RAW;
                     bool unchanged = false;
-                    if (xs_create_staged_buf_srv(dev, de->gpu_va, de->size_bytes, de->format,
+                    if (xs_create_staged_buf_srv(dst_heap, idx, de->gpu_va, de->size_bytes, de->format,
                             de->srv_stride, de->srv_buf_flags, de->srv_comp_map, hdst, &sub_off,
                             &view, &tclass, prev_va, de->staged_host_sz,
                             &unchanged, &new_va, &new_sz, NULL))
@@ -1283,7 +1299,7 @@ static void xs_desc_sync_slot_data_locked(struct xs_device *dev, struct xs_desc_
                     bool can_reuse_srv = (slot_host_valid && de->kind == XS_DESC_SRV && de->is_buf_srv
                             && de->format == se->format && de->srv_stride == se->srv_stride
                             && de->srv_buf_flags == se->srv_buf_flags && de->srv_comp_map == se->srv_comp_map);
-                    if (xs_create_staged_buf_srv(dev, se->gpu_va, se->size_bytes, se->format,
+                    if (xs_create_staged_buf_srv(dst_heap, idx, se->gpu_va, se->size_bytes, se->format,
                             se->srv_stride, se->srv_buf_flags, se->srv_comp_map, hdst, &restaged_sub_off,
                             &restaged_view, &restaged_tclass,
                             can_reuse_srv ? de->staged_host_va : 0, de->staged_host_sz,
@@ -1431,6 +1447,7 @@ enum xs_desc_table_result
 {
     XS_DESC_TABLE_MISS,
     XS_DESC_TABLE_REUSE,
+    XS_DESC_TABLE_REFRESH,
     XS_DESC_TABLE_LIVE,
 };
 
@@ -1450,45 +1467,58 @@ static bool xs_desc_table_records_equal(const BYTE *shadow, const BYTE *records,
     return equal;
 }
 
-static enum xs_desc_table_result xs_desc_table_reuse(struct xs_desc_heap *h, struct xs_desc_table_binding *binding,
-        UINT32 first, UINT32 count)
+static bool xs_desc_table_pages_match(struct xs_desc_heap *h, const struct xs_desc_table_page *pages,
+        UINT32 first_page, UINT32 last_page)
 {
-    UINT32 first_page = first >> XS_DESC_PAGE_SHIFT, last_page = (first + count - 1) >> XS_DESC_PAGE_SHIFT, page;
-    enum xs_desc_table_result result = XS_DESC_TABLE_MISS;
+    UINT32 page;
 
-    if (!TryAcquireSRWLockShared(&binding->lock)) return result;
-    if (binding->first != first || binding->count != count) goto done;
-    if (!binding->reusable)
+    if (!h->ring_pt) return true;
+    for (page = max(first_page, XS_DESC_RING_PAGE0); page <= last_page; ++page)
     {
-        if (binding->stage_epoch == ReadAcquire(&h->dev->stage_epoch)) result = XS_DESC_TABLE_LIVE;
-        goto done;
-    }
-    for (page = first_page; page <= last_page; ++page)
-        if (binding->pages[page - first_page].epoch != ReadAcquire64(&h->table_cache->epochs[page])) goto done;
-    if (binding->va_generation && binding->va_generation != ReadAcquire64(&h->dev->va_index.change)) goto done;
-    if (!xs_desc_table_records_equal(h->shadow_cpu + (SIZE_T)first * h->xbox_inc, binding->records,
-            count * h->xbox_inc)) goto done;
-    for (page = first_page; page <= last_page; ++page)
-    {
-        const struct xs_desc_table_page *sample = &binding->pages[page - first_page];
+        const struct xs_desc_table_page *sample = &pages[page - first_page];
+        UINT32 host_index = xs_desc_host_index(h, page << XS_DESC_PAGE_SHIFT);
 
-        if (h->ring_pt && page >= XS_DESC_RING_PAGE0)
-        {
-            UINT32 host_index = xs_desc_host_index(h, page << XS_DESC_PAGE_SHIFT);
-
-            if (host_index != sample->host_index || xs_desc_host_pool_gen(h, host_index) != sample->pool_generation)
-                goto done;
-        }
+        if (host_index != sample->host_index || xs_desc_host_pool_gen(h, host_index) != sample->pool_generation)
+            return false;
     }
+    return true;
+}
+
+static bool xs_desc_table_matches(struct xs_desc_heap *h, const struct xs_desc_table_binding *binding,
+        UINT32 first_page, UINT32 last_page)
+{
+    UINT32 page;
+
+    for (page = first_page; page <= last_page; ++page)
+        if (binding->pages[page - first_page].epoch != ReadAcquire64(&h->table_cache->epochs[page])) return false;
+    if (binding->va_generation && binding->va_generation != ReadAcquire64(&h->dev->va_index.change)) return false;
+    if (!xs_desc_table_records_equal(h->shadow_cpu + (SIZE_T)binding->first * h->xbox_inc, binding->records,
+            binding->count * h->xbox_inc)) return false;
+    if (!xs_desc_table_pages_match(h, binding->pages, first_page, last_page)) return false;
     /* A publisher that ran during the comparison ends its old page epoch
      * before changing the host view. Validate after reading the guest data. */
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     for (page = first_page; page <= last_page; ++page)
-        if (binding->pages[page - first_page].epoch != ReadAcquire64(&h->table_cache->epochs[page])) goto done;
-    if (!binding->va_generation || binding->va_generation == ReadAcquire64(&h->dev->va_index.change))
-        result = XS_DESC_TABLE_REUSE;
+        if (binding->pages[page - first_page].epoch != ReadAcquire64(&h->table_cache->epochs[page])) return false;
+    return !binding->va_generation || binding->va_generation == ReadAcquire64(&h->dev->va_index.change);
+}
 
-done:
+static enum xs_desc_table_result xs_desc_table_reuse(struct xs_desc_heap *h, struct xs_desc_table_binding *binding,
+        UINT32 first, UINT32 count)
+{
+    enum xs_desc_table_result result = XS_DESC_TABLE_MISS;
+
+    if (!TryAcquireSRWLockShared(&binding->lock)) return result;
+    if (binding->first == first && binding->count == count)
+    {
+        if (!binding->certified)
+        {
+            if (binding->stage_epoch == ReadAcquire(&h->dev->stage_epoch)) result = XS_DESC_TABLE_LIVE;
+        }
+        else if (binding->live_count) result = XS_DESC_TABLE_REFRESH;
+        else if (xs_desc_table_matches(h, binding, first >> XS_DESC_PAGE_SHIFT, (first + count - 1) >> XS_DESC_PAGE_SHIFT))
+            result = XS_DESC_TABLE_REUSE;
+    }
     ReleaseSRWLockShared(&binding->lock);
     return result;
 }
@@ -1525,6 +1555,72 @@ static bool xs_desc_table_slot_reusable(const struct xs_desc_entry *entry, const
             && entry->mirrored_src_heap_id == dw[1] && entry->mirrored_src_idx == dw[2] && entry->mirrored_src_gen == dw[3];
 }
 
+/* desc_lock held. Writers invalidate the old epochs even if they only
+ * refresh a live slot next to a reusable one. */
+static void xs_desc_table_capture_epochs(struct xs_desc_heap *h, struct xs_desc_table_page *pages,
+        UINT32 first_page, UINT32 last_page)
+{
+    UINT32 page;
+
+    for (page = first_page; page <= last_page; ++page)
+    {
+        LONG64 *epoch = &h->table_cache->epochs[page], current = ReadAcquire64(epoch);
+
+        pages[page - first_page].epoch = (current & 1) ? current : InterlockedIncrement64(epoch);
+    }
+}
+
+/* desc_lock held. The snapshot still matches the guest table. Revisit only
+ * the live views so their list-specific staging notes are recorded again. */
+static bool xs_desc_refresh_table_locked(struct xs_desc_heap *h, struct xs_desc_table_binding *binding,
+        UINT32 first, UINT32 count, bool restage)
+{
+    UINT32 first_page = first >> XS_DESC_PAGE_SHIFT, last_page = (first + count - 1) >> XS_DESC_PAGE_SHIFT, word;
+    UINT64 generation;
+    bool uses_va, refreshed = false;
+
+    if (!TryAcquireSRWLockExclusive(&binding->lock)) return false;
+    generation = ReadAcquire64(&h->dev->va_index.change);
+    if (!binding->certified || binding->first != first || binding->count != count
+            || !xs_desc_table_matches(h, binding, first_page, last_page)) goto done;
+
+    uses_va = !!binding->va_generation;
+    for (word = 0; word <= (count - 1) / 64 && binding->live_count; ++word)
+    {
+        UINT64 mask = binding->live_slots[word];
+
+        while (mask)
+        {
+            UINT32 bit = __builtin_ctzll(mask), k = word * 64 + bit, idx = first + k;
+            const struct xs_desc_table_page *sample = &binding->pages[(idx >> XS_DESC_PAGE_SHIFT) - first_page];
+            const UINT32 *dw = (const UINT32 *)(binding->records + (SIZE_T)k * h->xbox_inc);
+
+            xs_desc_sync_slot_data_locked(h->dev, h, idx, dw, restage);
+            if (xs_desc_table_slot_reusable(&h->entries[idx], dw, idx,
+                    sample->host_index + (idx & ((1u << XS_DESC_PAGE_SHIFT) - 1)), sample->pool_generation,
+                    generation, &uses_va))
+            {
+                binding->live_slots[word] &= ~(1ull << bit);
+                --binding->live_count;
+            }
+            mask &= mask - 1;
+        }
+    }
+    if ((uses_va && generation != ReadAcquire64(&h->dev->va_index.change))
+            || !xs_desc_table_pages_match(h, binding->pages, first_page, last_page))
+    {
+        binding->count = 0;
+        goto done;
+    }
+    binding->va_generation = uses_va ? generation : 0;
+    xs_desc_table_capture_epochs(h, binding->pages, first_page, last_page);
+    refreshed = true;
+
+done:
+    ReleaseSRWLockExclusive(&binding->lock);
+    return refreshed;
+}
+
 /* desc_lock held. Use the same records for publication and for the table
  * certificate, even if a guest write races this snapshot. */
 static bool xs_desc_sync_table_locked(struct xs_desc_heap *h, struct xs_desc_table_binding *binding,
@@ -1532,9 +1628,11 @@ static bool xs_desc_sync_table_locked(struct xs_desc_heap *h, struct xs_desc_tab
 {
     UINT32 records[XS_DESC_MAX_SYNC_SLOTS][XS_DESC_INC_CBV_SRV_UAV / sizeof(UINT32)];
     struct xs_desc_table_page pages[ARRAY_SIZE(binding->pages)];
+    UINT64 live_slots[ARRAY_SIZE(binding->live_slots)] = {0};
     UINT32 first_page = first >> XS_DESC_PAGE_SHIFT, last_page = (first + count - 1) >> XS_DESC_PAGE_SHIFT, page, k;
     UINT64 generation = ReadAcquire64(&h->dev->va_index.change);
-    bool uses_va = false, reusable = true;
+    UINT32 live_count = 0;
+    bool uses_va = false;
     SIZE_T size = count * h->xbox_inc;
 
     if (!xs_desc_read_records(records, h->shadow_cpu + (SIZE_T)first * h->xbox_inc, size)) return false;
@@ -1551,12 +1649,15 @@ static bool xs_desc_sync_table_locked(struct xs_desc_heap *h, struct xs_desc_tab
         const struct xs_desc_table_page *sample = &pages[(idx >> XS_DESC_PAGE_SHIFT) - first_page];
 
         xs_desc_sync_slot_data_locked(h->dev, h, idx, records[k], restage);
-        if (reusable)
-            reusable = xs_desc_table_slot_reusable(&h->entries[idx], records[k], idx,
+        if (!xs_desc_table_slot_reusable(&h->entries[idx], records[k], idx,
                     sample->host_index + (idx & ((1u << XS_DESC_PAGE_SHIFT) - 1)), sample->pool_generation,
-                    generation, &uses_va);
+                    generation, &uses_va))
+        {
+            live_slots[k / 64] |= 1ull << (k % 64);
+            ++live_count;
+        }
     }
-    if (!reusable)
+    if (live_count && (live_count > count / 2 || count - live_count < 8))
     {
         /* Repeated live tables should only pay for their normal staging.
          * Reconsider them after the next submission. */
@@ -1564,35 +1665,24 @@ static bool xs_desc_sync_table_locked(struct xs_desc_heap *h, struct xs_desc_tab
         {
             binding->first = first;
             binding->count = count;
-            binding->reusable = false;
+            binding->certified = false;
             binding->stage_epoch = ReadAcquire(&h->dev->stage_epoch);
             ReleaseSRWLockExclusive(&binding->lock);
         }
         return true;
     }
     if (uses_va && generation != ReadAcquire64(&h->dev->va_index.change)) return true;
-    for (page = first_page; page <= last_page; ++page)
-    {
-        const struct xs_desc_table_page *sample = &pages[page - first_page];
-        UINT32 host_index = xs_desc_host_index(h, page << XS_DESC_PAGE_SHIFT);
-
-        if (host_index != sample->host_index || xs_desc_host_pool_gen(h, host_index) != sample->pool_generation)
-            return true;
-    }
+    if (!xs_desc_table_pages_match(h, pages, first_page, last_page)) return true;
     if (TryAcquireSRWLockExclusive(&binding->lock))
     {
-        for (page = first_page; page <= last_page; ++page)
-        {
-            LONG64 *epoch = &h->table_cache->epochs[page];
-            LONG64 current = ReadAcquire64(epoch);
-
-            pages[page - first_page].epoch = (current & 1) ? current : InterlockedIncrement64(epoch);
-        }
+        xs_desc_table_capture_epochs(h, pages, first_page, last_page);
         memcpy(binding->records, records, size);
         memcpy(binding->pages, pages, (last_page - first_page + 1) * sizeof(*pages));
+        memcpy(binding->live_slots, live_slots, sizeof(live_slots));
         binding->first = first;
         binding->count = count;
-        binding->reusable = true;
+        binding->live_count = live_count;
+        binding->certified = true;
         binding->va_generation = uses_va ? generation : 0;
         ReleaseSRWLockExclusive(&binding->lock);
     }
@@ -1605,6 +1695,7 @@ void xs_desc_sync_range(struct xs_device *dev, struct xs_desc_heap *dst_heap, UI
 {
     static int restage = -1;
     struct xs_desc_table_binding *binding = NULL;
+    enum xs_desc_table_result result = XS_DESC_TABLE_MISS;
     UINT32 k;
     if (!dev || !dst_heap || !dst_heap->shadow_cpu || !dst_heap->host_heap) return;
     if (start_idx >= dst_heap->desc.NumDescriptors) return;
@@ -1614,8 +1705,6 @@ void xs_desc_sync_range(struct xs_device *dev, struct xs_desc_heap *dst_heap, UI
                 : dst_heap->stride_buf ? XS_DESC_STRIDE_SLOT : dst_heap->host_num_descs))
     {
         UINT32 hash = start_idx * 0x9e3779b9u;
-        enum xs_desc_table_result result;
-
         binding = &dst_heap->table_cache->entries[hash >> (32 - XS_DESC_TABLE_CACHE_BITS)];
         result = xs_desc_table_reuse(dst_heap, binding, start_idx, count);
         if (result == XS_DESC_TABLE_REUSE)
@@ -1634,7 +1723,8 @@ void xs_desc_sync_range(struct xs_device *dev, struct xs_desc_heap *dst_heap, UI
         SetCriticalSectionSpinCount(&dev->desc_lock, 4000);
     }
     EnterCriticalSection(&dev->desc_lock);
-    if (!binding || !xs_desc_sync_table_locked(dst_heap, binding, start_idx, count, restage != 0))
+    if ((result != XS_DESC_TABLE_REFRESH || !xs_desc_refresh_table_locked(dst_heap, binding, start_idx, count, restage != 0))
+            && (!binding || !xs_desc_sync_table_locked(dst_heap, binding, start_idx, count, restage != 0)))
         for (k = 0; k < count; ++k)
             xs_desc_sync_slot_locked(dev, dst_heap, start_idx + k, restage != 0);
     LeaveCriticalSection(&dev->desc_lock);
@@ -3229,7 +3319,7 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
             h->entries[idx].srv_stride = pdesc->Buffer.StructureByteStride;
             h->entries[idx].srv_buf_flags = pdesc->Buffer.Flags;
             h->entries[idx].srv_comp_map = pdesc->Shader4ComponentMapping;
-            staged = xs_create_staged_buf_srv(dev, buf_src_va, buf_byte_len, pdesc->Format,
+            staged = xs_create_staged_buf_srv(h, idx, buf_src_va, buf_byte_len, pdesc->Format,
                     pdesc->Buffer.StructureByteStride, pdesc->Buffer.Flags,
                     pdesc->Shader4ComponentMapping, host_dst, &srv_sub_off,
                     &typed_view, &srv_tclass,

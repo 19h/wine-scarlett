@@ -450,7 +450,7 @@ bool xs_single_queue_mode(void)
     static int mode = -1;
     if (mode < 0)
     {
-        const char *e = getenv("XS_MULTI_QUEUE"), *s = getenv("XS_SINGLE_QUEUE");
+        const char *e = XS_GETENV("XS_MULTI_QUEUE"), *s = XS_GETENV("XS_SINGLE_QUEUE");
         mode = (e && e[0] && e[0] != '0') ? 0 : 1;
         if (s && s[0] == '0') mode = 0;
     }
@@ -506,7 +506,7 @@ static void xs_opt_frame_dump(struct xs_device *dev)
     UINT32 i, j, top[40], ntop = 0;
     double f;
     if (!s_opt_cls) return;
-    if (s_max < 0) { const char *e = getenv("XS_OPT_FRAMES"); s_max = (e && atoi(e) > 0) ? atoi(e) : 30; }
+    if (s_max < 0) { const char *e = XS_GETENV("XS_OPT_FRAMES"); s_max = (e && atoi(e) > 0) ? atoi(e) : 30; }
     AcquireSRWLockExclusive(&s_opt_lock);
     f = s_opt_freq ? 1000.0 / (double)s_opt_freq : 0.0;
     if (InterlockedIncrement(&s_dumps) <= s_max)
@@ -541,7 +541,7 @@ static void xs_opt_frame_dump(struct xs_device *dev)
 static int xs_gpu_prof_enabled(void)
 {
     static int s = -1;
-    if (s < 0) { const char *e = getenv("XS_GPU_PROF"); s = (e && e[0] && e[0] != '0') ? 1 : 0; }
+    if (s < 0) { const char *e = XS_GETENV("XS_GPU_PROF"); s = (e && e[0] && e[0] != '0') ? 1 : 0; }
     return s;
 }
 
@@ -682,7 +682,7 @@ static void xs_queue_dump_op_timing(struct xs_cmd_queue *q, struct xs_cmd_list *
     UINT32 n = cl->dbg_ts_count, k, j, top[16], ntop = 0;
     double ms;
 
-    if (s_min_ms < 0) { const char *e = getenv("XS_OP_TIMING"); s_min_ms = (e && atoi(e) > 0) ? atoi(e) : 20; }
+    if (s_min_ms < 0) { const char *e = XS_GETENV("XS_OP_TIMING"); s_min_ms = (e && atoi(e) > 0) ? atoi(e) : 20; }
     if (FAILED(ID3D12CommandQueue_GetTimestampFrequency(q->host_queue, &freq)) || !freq) return;
     rr.Begin = 0; rr.End = (n + 1) * sizeof(UINT64);
     if (FAILED(ID3D12Resource_Map(cl->dbg_ts_buf, 0, &rr, (void **)&ts)) || !ts) return;
@@ -918,8 +918,8 @@ bool xs_waits_enabled(void)
 {
     static int on = -1;
     if (on < 0)
-        on = (xs_single_queue_mode() && !getenv("XS_NO_WAITS") && !getenv("XS_SYNC_CL") && !getenv("XS_OP_TIMING")
-                && !getenv("XS_BREADCRUMB") && !getenv("XS_SERIAL_CL") && !getenv("XS_REC_OPS")) ? 1 : 0;
+        on = (xs_single_queue_mode() && !XS_GETENV("XS_NO_WAITS") && !XS_GETENV("XS_SYNC_CL") && !XS_GETENV("XS_OP_TIMING")
+                && !XS_GETENV("XS_BREADCRUMB") && !XS_GETENV("XS_SERIAL_CL") && !XS_GETENV("XS_REC_OPS")) ? 1 : 0;
     return on;
 }
 
@@ -1191,7 +1191,7 @@ static bool xs_cq_hold_fence(struct xs_cmd_queue *q, UINT8 kind, struct xs_fence
 static ULONGLONG xs_hold_max_ms(void)
 {
     static LONG ms = -1;
-    if (ms < 0) { const char *e = getenv("XS_HOLD_MAX_MS"); ms = (e && atoi(e) > 0) ? atoi(e) : 1000; }
+    if (ms < 0) { const char *e = XS_GETENV("XS_HOLD_MAX_MS"); ms = (e && atoi(e) > 0) ? atoi(e) : 1000; }
     return (ULONGLONG)ms;
 }
 
@@ -1206,7 +1206,7 @@ static ULONGLONG xs_coalesce_ms(void)
     static LONG ms = -1;
     if (ms < 0)
     {
-        const char *e = getenv("XS_COALESCE_MS");
+        const char *e = XS_GETENV("XS_COALESCE_MS");
         ms = e ? atoi(e) : 4;
         if (ms < 0) ms = 0;
     }
@@ -1383,18 +1383,18 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
     if (n)
     {
         static int s_sync_cl = -1;
-        if (getenv("XS_DUMP_FRAME") && q->dev->dbg_present_count >= 798 && q->dev->dbg_present_count <= 812)
+        if (XS_GETENV("XS_DUMP_FRAME") && q->dev->dbg_present_count >= 798 && q->dev->dbg_present_count <= 812)
             WARN("EXEC qtype=%u f=%I64u n=%u upload_cl=%p\n", (UINT)q->m_Type, q->dev->dbg_present_count, n, upload_cl);
         if (s_sync_cl < 0)
         {
-            const char *e = getenv("XS_SYNC_CL");
+            const char *e = XS_GETENV("XS_SYNC_CL");
             if (e && e[0]) { int v = atoi(e); s_sync_cl = (v > 0) ? v : 0; }
             else s_sync_cl = 0;
         }
         if (s_sync_cl && (((s_sync_cl == 1 || s_sync_cl == 2) && q->dev->in_3d_world)
                     || (s_sync_cl == 3 && q->dev->in_3d_world >= 2)
                     || (s_sync_cl > 3 && q->dev->dbg_present_count >= (UINT64)s_sync_cl))
-                && ((q->m_Type == D3D12_COMMAND_LIST_TYPE_DIRECT && !getenv("XS_SYNC_COMPUTE_ONLY"))
+                && ((q->m_Type == D3D12_COMMAND_LIST_TYPE_DIRECT && !XS_GETENV("XS_SYNC_COMPUTE_ONLY"))
                     || (s_sync_cl != 2 && q->m_Type == D3D12_COMMAND_LIST_TYPE_COMPUTE)))
         {
             if (!q->sync_fence)
@@ -1403,7 +1403,7 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
                         &IID_ID3D12Fence, (void **)&q->sync_fence);
                 q->sync_event = CreateEventW(NULL, FALSE, FALSE, NULL);
             }
-            if (getenv("XS_SUBMIT_LOG"))
+            if (XS_GETENV("XS_SUBMIT_LOG"))
             {
                 char buf[400]; int o = 0; UINT si;
                 for (si = 0; si < count && lists && o < 360; ++si)
@@ -1412,7 +1412,7 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
             }
             static SRWLOCK s_serial_lock = SRWLOCK_INIT; /* XS_SERIAL_CL debug: one CL on the GPU at a time */
             static int s_serial = -1;
-            if (s_serial < 0) s_serial = getenv("XS_SERIAL_CL") ? 1 : 0;
+            if (s_serial < 0) s_serial = XS_GETENV("XS_SERIAL_CL") ? 1 : 0;
             if (upload_cl)
             {
                 ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, 1, &upload_cl);
@@ -1484,7 +1484,7 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
         else
         {
             ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, n, host_cls);
-            if (q->dev->in_3d_world && getenv("XS_REC_OPS"))
+            if (q->dev->in_3d_world && XS_GETENV("XS_REC_OPS"))
             {
                 static int s_dumped_devlost = 0;
                 if (!s_dumped_devlost && ID3D12Device2_GetDeviceRemovedReason(q->dev->host_dev) != S_OK)
@@ -1939,7 +1939,7 @@ static bool xs_dump_frame_wanted(struct xs_device *dev, UINT64 frame)
     int i;
     if (n < 0)
     {
-        const char *e = getenv("XS_DUMP_TARGETS");
+        const char *e = XS_GETENV("XS_DUMP_TARGETS");
         n = 0;
         while (e && *e && n < 32)
         {
@@ -1963,7 +1963,7 @@ void xs_dump_note_target(struct xs_device *dev, struct xs_resource *res, char ki
     LONG i;
     /* A = indirect arguments, B = small buffers from the requested descriptor tables. */
     if (!dev || !res || !dev->dump_collect || !res->host_res
-            || (!selected && getenv("XS_DUMP_PASSES"))
+            || (!selected && XS_GETENV("XS_DUMP_PASSES"))
             || (res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && kind != 'A' && kind != 'B' && kind != 'I')) return;
     AcquireSRWLockExclusive(&dev->dump_set_lock);
     if (!dev->dump_collect)
@@ -1993,7 +1993,7 @@ static void xs_dump_targets(struct xs_cmd_queue *q)
     ID3D12GraphicsCommandList *cl = NULL;
     ID3D12Fence *fence = NULL;
     HANDLE ev;
-    const char *dir = getenv("XS_DUMP_DIR");
+    const char *dir = XS_GETENV("XS_DUMP_DIR");
     LONG i, n = dev->dump_count, k = 0, written = 0;
 
     if (n <= 0 || !q->host_queue) return;
@@ -2019,13 +2019,13 @@ static void xs_dump_targets(struct xs_cmd_queue *q)
         if (!res || !res->host_res) continue;
         hd = ID3D12Resource_GetDesc(res->host_res);
         if (hd.SampleDesc.Count > 1) continue;
-        if (getenv("XS_DUMP_MESH_IDS") && dev->dump_kind[i] != 'R') continue;
+        if (XS_GETENV("XS_DUMP_MESH_IDS") && dev->dump_kind[i] != 'R') continue;
         if (res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
         {
             /* the title's buffer may be a slice of a pooled host buffer: host_va tells where */
             D3D12_GPU_VIRTUAL_ADDRESS base = ID3D12Resource_GetGPUVirtualAddress(res->host_res);
             UINT64 limit = 1ull << 20;
-            const char *input_mb = getenv("XS_DUMP_INPUT_MB");
+            const char *input_mb = XS_GETENV("XS_DUMP_INPUT_MB");
             t->buf_off = (res->host_va && base && res->host_va >= base) ? res->host_va - base : 0;
             if (dev->dump_kind[i] == 'I' && input_mb)
                 limit = min(strtoull(input_mb, NULL, 0), 512ull) << 20;
@@ -2166,7 +2166,7 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
         xs_sched_pump_locked(q->dev, 0, q);
         LeaveCriticalSection(&q->dev->sched_lock);
     }
-    if (q->dev && (q->dev->dump_collect || getenv("XS_DUMP_TARGETS")))
+    if (q->dev && (q->dev->dump_collect || XS_GETENV("XS_DUMP_TARGETS")))
     {
         AcquireSRWLockExclusive(&q->dev->dump_present_lock);
         if (q->dev->dump_owner == q)
@@ -2292,12 +2292,12 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
         if (SUCCEEDED(ID3D12GraphicsCommandList_Close(q->present_cl)))
         {
             ID3D12CommandList *cl_ptr = (ID3D12CommandList *)q->present_cl;
-            if (getenv("XS_DUMP_FRAME") && q->present_count >= 795 && q->present_count <= 820)
+            if (XS_GETENV("XS_DUMP_FRAME") && q->present_count >= 795 && q->present_count <= 820)
                 WARN("PRESENTX f=%I64u planes=%u rcnt=%u src=%p state=%#x bb=%u %ux%u fmt=%u\n",
                         q->present_count, plane_count, planes[0].ResourceCount, src,
                         (UINT)orig_src_state, bb_idx, w, h, (UINT)src->desc.Format);
             ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, 1, &cl_ptr);
-            hr = IDXGISwapChain3_Present(q->swapchain, getenv("XS_PRESENT_SYNC") ? (UINT)atoi(getenv("XS_PRESENT_SYNC")) : 1u, 0);
+            hr = IDXGISwapChain3_Present(q->swapchain, XS_GETENV("XS_PRESENT_SYNC") ? (UINT)atoi(XS_GETENV("XS_PRESENT_SYNC")) : 1u, 0);
             if (q->present_fence)
                 ID3D12CommandQueue_Signal(q->host_queue, q->present_fence, ++q->present_fence_val);
         }
@@ -2330,7 +2330,7 @@ static HRESULT WINAPI xs_cq_PresentX(struct xs_cmd_queue *q, UINT plane_count,
         int k;
         if (s_npoke < 0)
         {
-            const char *e = getenv("XS_POKE");
+            const char *e = XS_GETENV("XS_POKE");
             s_npoke = 0;
             while (e && *e && base && s_npoke < 8)
             {
@@ -2351,15 +2351,15 @@ static HRESULT WINAPI xs_cq_PresentX(struct xs_cmd_queue *q, UINT plane_count,
         }
         for (k = 0; k < s_npoke && base; ++k)
             base[s_poke_rva[k]] = s_poke_val[k];
-        if (s_pause < 0) { const char *e = getenv("XS_PRESENT_PAUSE_MS"); s_pause = e ? atoi(e) : 0; }
+        if (s_pause < 0) { const char *e = XS_GETENV("XS_PRESENT_PAUSE_MS"); s_pause = e ? atoi(e) : 0; }
         if (s_pause > 0 && q->dev && q->dev->in_3d_world >= 2)
         {
             /* XS_PRESENT_PAUSE_FROM=<frame>: only pause from this present on;
              * XS_PRESENT_PAUSE_AFTER_3D=<n>: only pause from the n-th present of the 3D world on */
             static int s_from = -1, s_after3d = -1;
             static UINT64 s_first3d;
-            if (s_from < 0) { const char *e = getenv("XS_PRESENT_PAUSE_FROM"); s_from = e ? atoi(e) : 0; }
-            if (s_after3d < 0) { const char *e = getenv("XS_PRESENT_PAUSE_AFTER_3D"); s_after3d = e ? atoi(e) : 0; }
+            if (s_from < 0) { const char *e = XS_GETENV("XS_PRESENT_PAUSE_FROM"); s_from = e ? atoi(e) : 0; }
+            if (s_after3d < 0) { const char *e = XS_GETENV("XS_PRESENT_PAUSE_AFTER_3D"); s_after3d = e ? atoi(e) : 0; }
             if (!s_first3d) s_first3d = q->present_count;
             if (q->present_count >= (UINT64)s_from && q->present_count - s_first3d >= (UINT64)s_after3d)
             {

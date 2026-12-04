@@ -109,7 +109,7 @@ static void record_va_write_kind(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADDRE
     static int immediate = -1;
     if (!va || !dev) return;
     cl->part_work = true; /* another queue may wait for this value: a wait after it cuts the list */
-    if (immediate < 0) immediate = getenv("XS_IMMEDIATE_LABELS") ? 1 : 0;
+    if (immediate < 0) immediate = XS_GETENV("XS_IMMEDIATE_LABELS") ? 1 : 0;
     if (immediate) { xs_apply_va_write(dev, va, val, size); return; }
     res = xs_va_lookup(dev, va, &off);
     if (res && res->cpu_ptr && off + size <= res->size_bytes && !(res->mapped_upload_ptr && off + size <= res->desc.Width))
@@ -167,7 +167,7 @@ static const char *xs_checkpoints_path(void)
     static const char *path = (const char *)1;
     if (path == (const char *)1)
     {
-        const char *e = getenv("XS_CHECKPOINTS");
+        const char *e = XS_GETENV("XS_CHECKPOINTS");
         path = (e && e[0]) ? e : NULL;
     }
     return path;
@@ -281,7 +281,7 @@ static void xs_dbg_page_validate(struct xs_cmd_list *cl)
     const UINT32 *tbl;
     struct xs_desc_heap *h = cl->bound_srv_heap;
     UINT32 p, k;
-    if (on < 0) on = getenv("XS_PAGE_VALIDATE") ? 1 : 0;
+    if (on < 0) on = XS_GETENV("XS_PAGE_VALIDATE") ? 1 : 0;
     if (!on || !cl->cur_pso || !h || !h->ring_pt) return;
     rs = cl->cur_pso->is_compute ? cl->cur_cmp_rs : cl->cur_gfx_rs;
     tbl = cl->cur_pso->is_compute ? cl->dbg_cmp_tbl_idx : cl->dbg_gfx_tbl_idx;
@@ -324,7 +324,7 @@ static void xs_dbg_kind_check(struct xs_cmd_list *cl)
     const UINT32 *tbl;
     struct xs_desc_heap *h = cl->bound_srv_heap;
     UINT32 a;
-    if (on < 0) on = getenv("XS_KIND_CHECK") ? 1 : 0;
+    if (on < 0) on = XS_GETENV("XS_KIND_CHECK") ? 1 : 0;
     if (!on || !cl->cur_pso || !h) return;
     {
         static LONG n_info;
@@ -359,7 +359,7 @@ static void xs_dbg_kind_check(struct xs_cmd_list *cl)
 static bool xs_dump_targets_wanted(void)
 {
     static int on = -1;
-    if (on < 0) on = getenv("XS_DUMP_TARGETS") ? 1 : 0;
+    if (on < 0) on = XS_GETENV("XS_DUMP_TARGETS") ? 1 : 0;
     return on;
 }
 
@@ -387,8 +387,8 @@ static void xs_dump_pass_slots(struct xs_cmd_list *cl, LONG seq)
 
     if (n < 0)
     {
-        const char *e = getenv("XS_DUMP_SLOTS");
-        const char *selected = getenv("XS_DUMP_SLOT_RESOURCE");
+        const char *e = XS_GETENV("XS_DUMP_SLOTS");
+        const char *selected = XS_GETENV("XS_DUMP_SLOT_RESOURCE");
         if (selected) sscanf(selected, "t%u+%u", &input_table, &input_slot);
         n = 0;
         while (e && *e && n < (LONG)ARRAY_SIZE(tags))
@@ -520,7 +520,7 @@ static void xs_dump_pass(struct xs_cmd_list *cl)
     cl->dump_logged_rt_gen = cl->dump_rt_gen;
     primary = xs_blob_tag(p->is_compute ? &p->cs : p->is_mesh ? &p->ms : &p->vs);
     fragment = xs_blob_tag(&p->ps);
-    filter = getenv("XS_DUMP_PASSES");
+    filter = XS_GETENV("XS_DUMP_PASSES");
     if (filter && !xs_dump_pass_matches(filter, primary, fragment)) return;
     if ((seq = InterlockedIncrement(&s_seq)) > 40000) return;
     if (!p->is_compute)
@@ -610,7 +610,7 @@ static bool ensure_host_pso_bound(struct xs_cmd_list *cl)
         int k;
         if (n_skip < 0)
         {
-            const char *e = getenv("XS_SKIP_TAGS");
+            const char *e = XS_GETENV("XS_SKIP_TAGS");
             n_skip = 0;
             while (e && *e && n_skip < 128)
             {
@@ -1031,7 +1031,7 @@ static bool xs_cl_should_dump(const struct xs_cmd_list *cl)
     if (!cl || !cl->dev) return false;
     if (!s_init)
     {
-        const char *env = getenv("XS_DUMP_FRAME");
+        const char *env = XS_GETENV("XS_DUMP_FRAME");
         if (env && *env)
         {
             const char *p = env;
@@ -1072,7 +1072,7 @@ static void dbg_bc_mark(struct xs_cmd_list *cl, UINT32 idx)
     D3D12_RESOURCE_DESC rd;
     D3D12_RESOURCE_BARRIER b;
 
-    if (s_bc < 0) s_bc = getenv("XS_BREADCRUMB") ? 1 : 0;
+    if (s_bc < 0) s_bc = XS_GETENV("XS_BREADCRUMB") ? 1 : 0;
     if (!s_bc || !cl->host_cl || !cl->dev->host_dev || cl->m_Type == D3D12_COMMAND_LIST_TYPE_COPY) return;
     memset(&rd, 0, sizeof(rd));
     rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -1145,7 +1145,7 @@ UINT32 xs_cl_dbg_read_breadcrumb(struct xs_cmd_list *cl)
 static void dbg_ts_mark(struct xs_cmd_list *cl, UINT32 idx)
 {
     static int s_ts = -1;
-        if (s_ts < 0) s_ts = getenv("XS_OP_TIMING") ? 1 : 0;
+        if (s_ts < 0) s_ts = XS_GETENV("XS_OP_TIMING") ? 1 : 0;
         if (s_ts && cl->host_cl && cl->dev->host_dev && cl->m_Type != D3D12_COMMAND_LIST_TYPE_COPY
                 && idx == cl->dbg_ts_count)
         {
@@ -1184,7 +1184,7 @@ static void dbg_record_op(struct xs_cmd_list *cl, char kind, UINT32 a, UINT32 b,
 {
     static int s_sync = -1;
     if (cl) { cl->ckpt_args[0] = a; cl->ckpt_args[1] = b; cl->ckpt_args[2] = c_arg; cl->part_work = true; }
-    if (s_sync < 0) s_sync = (getenv("XS_SYNC_CL") || getenv("XS_CUT_DIRECT") || getenv("XS_REC_OPS")) ? 1 : 0;
+    if (s_sync < 0) s_sync = (XS_GETENV("XS_SYNC_CL") || XS_GETENV("XS_CUT_DIRECT") || XS_GETENV("XS_REC_OPS")) ? 1 : 0;
     if (!s_sync || !cl || cl->dbg_op_count >= ARRAY_SIZE(cl->dbg_ops)) return;
     {
         UINT32 idx = cl->dbg_op_count++;
@@ -1303,7 +1303,7 @@ static void WINAPI xs_cl_DrawInstanced(struct xs_cmd_list *cl, UINT vc, UINT ic,
 static void xs_cl_DrawIndexedInstanced_i(struct xs_cmd_list *cl, UINT ic, UINT inst, UINT si, INT bv, UINT sinst)
 {
     xs_rec_cl = cl;
-    if (getenv("XS_CUT_DRAW") && xs_cut_q2_op(cl, false, 0)) return;
+    if (XS_GETENV("XS_CUT_DRAW") && xs_cut_q2_op(cl, false, 0)) return;
     if (xs_cl_should_dump(cl))
     {
         const struct xs_pso *p = cl->cur_pso;
@@ -1468,13 +1468,13 @@ static bool xs_cut_q2_op(struct xs_cmd_list *cl, bool is_indirect, UINT indirect
     static const char *s_skip_name = NULL;
     if (s_cut == -2)
     {
-        const char *e = getenv("XS_CUT_Q2");
-        const char *ed = getenv("XS_CUT_DIRECT");
-        const char *eh = getenv("XS_SKIP_H0");
-        const char *em = getenv("XS_SKIP_MASK");
-        const char *en = getenv("XS_SKIP_NAME");
-        const char *elo = getenv("XS_SKIP_CS_LO");
-        const char *ehi = getenv("XS_SKIP_CS_HI");
+        const char *e = XS_GETENV("XS_CUT_Q2");
+        const char *ed = XS_GETENV("XS_CUT_DIRECT");
+        const char *eh = XS_GETENV("XS_SKIP_H0");
+        const char *em = XS_GETENV("XS_SKIP_MASK");
+        const char *en = XS_GETENV("XS_SKIP_NAME");
+        const char *elo = XS_GETENV("XS_SKIP_CS_LO");
+        const char *ehi = XS_GETENV("XS_SKIP_CS_HI");
         s_cut = (e && e[0]) ? atoi(e) : -1;
         s_cut_dir = (ed && ed[0]) ? atoi(ed) : -1;
         s_skip_h0 = (eh && eh[0]) ? (UINT32)strtoul(eh, NULL, 16) : 0u;
@@ -1493,7 +1493,7 @@ static bool xs_cut_q2_op(struct xs_cmd_list *cl, bool is_indirect, UINT indirect
         UINT32 tag = ((UINT32)bb[4] << 24) | ((UINT32)bb[5] << 16) | ((UINT32)bb[6] << 8) | bb[7];
         if (tag >= s_skip_cs_lo && tag <= s_skip_cs_hi)
         {
-            if (getenv("XS_LOG_SKIP_CS"))
+            if (XS_GETENV("XS_LOG_SKIP_CS"))
             {
                 static UINT32 s_seen[64];
                 static UINT32 s_seen_n = 0;
@@ -1555,7 +1555,7 @@ static bool xs_cut_q2_op(struct xs_cmd_list *cl, bool is_indirect, UINT indirect
                 static int s_dumped = 0;
                 if (!s_dumped)
                 {
-                    const char *la = getenv("LOCALAPPDATA");
+                    const char *la = XS_GETENV("LOCALAPPDATA");
                     s_dumped = 1;
                     WARN("SKIP_AND_DUMP_H0 tag=%08x sz=%Iu\n", tag, b0->size);
                     if (la && la[0])
@@ -1615,7 +1615,7 @@ static void xs_dbg_desc_probe(struct xs_cmd_list *cl)
     const struct xs_desc_heap *h = cl->bound_srv_heap;
     UINT32 p, k;
 
-    if (want == 0xffffffffu) { const char *e = getenv("XS_DESC_PROBE_TAG"); want = e ? (UINT32)strtoul(e, NULL, 16) : 0; }
+    if (want == 0xffffffffu) { const char *e = XS_GETENV("XS_DESC_PROBE_TAG"); want = e ? (UINT32)strtoul(e, NULL, 16) : 0; }
     static char last_map[8][129];
     static UINT32 last_base[8];
     if (!want || !cl->cur_pso || !cl->cur_pso->is_compute || xs_blob_tag(&cl->cur_pso->cs) != want || !rs || !h) return;
@@ -1651,12 +1651,12 @@ static void xs_dbg_gfx_probe(struct xs_cmd_list *cl)
     static LONG n_done;
     struct xs_desc_heap *h = cl->bound_srv_heap;
     UINT32 p, k;
-    if (want == 0xffffffffu) { const char *e = getenv("XS_GFX_PROBE_TAG"); want = e ? (UINT32)strtoul(e, NULL, 16) : 0; }
+    if (want == 0xffffffffu) { const char *e = XS_GETENV("XS_GFX_PROBE_TAG"); want = e ? (UINT32)strtoul(e, NULL, 16) : 0; }
     if (!want || !cl->cur_pso || cl->cur_pso->is_compute || !cl->cur_gfx_rs || !h) return;
     if (xs_blob_tag(cl->cur_pso->is_mesh ? &cl->cur_pso->ms : &cl->cur_pso->vs) != want) return;
     {
         static UINT64 start = ~0ull;
-        if (start == ~0ull) { const char *e = getenv("XS_GFX_PROBE_FROM"); start = e ? strtoull(e, NULL, 10) : 0; }
+        if (start == ~0ull) { const char *e = XS_GETENV("XS_GFX_PROBE_FROM"); start = e ? strtoull(e, NULL, 10) : 0; }
         if (cl->dev->dbg_present_count < start) return;
     }
     if (InterlockedIncrement(&n_done) > 400) return;
@@ -1727,7 +1727,7 @@ static void xs_cl_ambient_stand_in(struct xs_cmd_list *cl)
 
     if (!s_init)
     {
-        const char *e = getenv("XS_AMBIENT");
+        const char *e = XS_GETENV("XS_AMBIENT");
         float level = e ? (float)atof(e) : 0.0f;
         s_packed = level > 0.0f ? xs_pack_rgb9e5(1.0f * level, 0.98f * level, 0.94f * level) : 0;
         s_init = 1;
@@ -1860,7 +1860,7 @@ static void xs_cl_Dispatch_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
     xs_cl_prepare_compute_roots(cl);
     if (ensure_host_pso_bound(cl))
     {
-        if (cl->dev && cl->dev->in_3d_world && cl->cur_pso && cl->cur_pso->cs.data && cl->cur_pso->cs.size >= 8 && getenv("XS_LOG_RUN_CS"))
+        if (cl->dev && cl->dev->in_3d_world && cl->cur_pso && cl->cur_pso->cs.data && cl->cur_pso->cs.size >= 8 && XS_GETENV("XS_LOG_RUN_CS"))
         {
             const BYTE *bb = (const BYTE *)cl->cur_pso->cs.data;
             UINT32 tag = ((UINT32)bb[4] << 24) | ((UINT32)bb[5] << 16) | ((UINT32)bb[6] << 8) | bb[7];
@@ -1930,7 +1930,7 @@ static void xs_cl_Dispatch_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
                                     de->gpu_va, de->size_bytes);
                     }
                 }
-                if (getenv("XS_E0_1X1")) { x = 1; y = 2; z = 1; }
+                if (XS_GETENV("XS_E0_1X1")) { x = 1; y = 2; z = 1; }
             }
         }
         ID3D12GraphicsCommandList6_Dispatch(cl->host_cl, x, y, z);
@@ -2105,8 +2105,8 @@ static void WINAPI xs_cl_CopyTextureRegion(struct xs_cmd_list *cl, const D3D12_T
         static int s_off = -1;
         static int meter_trace = -1;
         static LONG s_tb_logs;
-        if (s_off < 0) s_off = getenv("XS_NO_READBACK") ? 1 : 0;
-        if (meter_trace < 0) meter_trace = getenv("XS_EXPOSURE_TRACE") != NULL;
+        if (s_off < 0) s_off = XS_GETENV("XS_NO_READBACK") ? 1 : 0;
+        if (meter_trace < 0) meter_trace = XS_GETENV("XS_EXPOSURE_TRACE") != NULL;
         if (meter_trace && d.pResource && s.pResource && dr && sr
                 && d.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT
                 && s.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX
@@ -2748,7 +2748,7 @@ static void WINAPI xs_cl_ExecuteBundle(struct xs_cmd_list *cl, struct xs_cmd_lis
 static bool xs_host_queries(void)
 {
     static int on = -1;
-    if (on < 0) on = getenv("XS_QUERIES") ? 1 : 0;
+    if (on < 0) on = XS_GETENV("XS_QUERIES") ? 1 : 0;
     return on;
 }
 
@@ -2960,7 +2960,7 @@ static void WINAPI xs_cl_SetGraphicsRootDescriptorTable(struct xs_cmd_list *cl, 
             xs_desc_sync_range(cl->dev, dh, desc_idx, root_table_sync_count(cl->cur_gfx_rs, idx, 128));
             xs_stage_cl = NULL;
         }
-        if (dh && getenv("XS_RED_PROBE") && (desc_idx + 1) < dh->desc.NumDescriptors)
+        if (dh && XS_GETENV("XS_RED_PROBE") && (desc_idx + 1) < dh->desc.NumDescriptors)
         {
             const struct xs_desc_entry *pe = &dh->entries[desc_idx + 1];
             if (pe->kind == XS_DESC_CBV && pe->size_bytes == 2304 && pe->gpu_va)
@@ -3159,7 +3159,7 @@ static void WINAPI xs_cl_SetGraphicsRootSRV(struct xs_cmd_list *cl, UINT idx, D3
     xs_raw_va_mirror(cl->dev, va);
     hva = xs_va_to_host(cl->dev, va);
     xs_cl_cmd_mark(cl, "SetGraphicsRootSRV");
-    if (getenv("XS_ROOTSRV_LOG"))
+    if (XS_GETENV("XS_ROOTSRV_LOG"))
     {
         static LONG n;
         UINT64 off = 0;
@@ -3690,7 +3690,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                 pc[6] = cnt_va ? (UINT32)((coff - cnt_base) / 4u) : 0u;
                 {
                     static UINT32 mesh_lim;
-                    if (!mesh_lim) { const char *e = getenv("XS_MESH_EI_MAX"); mesh_lim = (e && *e) ? (UINT32)strtoul(e, NULL, 0) : 65535u; }
+                    if (!mesh_lim) { const char *e = XS_GETENV("XS_MESH_EI_MAX"); mesh_lim = (e && *e) ? (UINT32)strtoul(e, NULL, 0) : 65535u; }
                     pc[7] = mesh_lim; /* DISPATCH_MESH: records with X above this are dropped */
                 }
 
@@ -4002,7 +4002,7 @@ static bool xs_pso_cs_group_threads(struct xs_pso *p, UINT32 out[3])
 static void WINAPI xs_cl_DispatchX(struct xs_cmd_list *cl, UINT x, UINT y, UINT z, UINT fl)
 {
     static int s_off = -1;
-    if (s_off < 0) s_off = getenv("XS_NO_THREAD_DIMS") ? 1 : 0;
+    if (s_off < 0) s_off = XS_GETENV("XS_NO_THREAD_DIMS") ? 1 : 0;
     if ((fl & XS_DISPATCH_FLAG_USE_THREAD_DIMENSIONS) && !s_off)
     {
         UINT32 g[3];

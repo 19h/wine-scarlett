@@ -299,6 +299,11 @@ Screen-probe comparisons can use `XS_ACTIVATE_RAYS=0` to omit the ray activation
 pass. The pass runs by default. Keep `XS_PROBE_INJECT` and `XS_AMBIENT` fixed
 across runs to preserve the same injection and neutral-light settings.
 
+For water-light comparisons, `XS_WATER_LIGHT=1` runs the two known tiled-light
+shaders with their original wave64 reduction order and non-IEEE FP32 addition.
+Compare open water, shoreline and boat wakes with the switch unset and with it
+set. Capture the volume output and GPU time of both passes.
+
 ### Replay captured frames
 
 For captures made with the legacy 2,053-entry host sampler layout and the

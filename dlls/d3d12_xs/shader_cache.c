@@ -92,6 +92,7 @@ static void compute_shader_key(const void *bytecode, SIZE_T size, enum xs_hw_sta
     SIZE_T i;
 
     if (rs && rs->has_inline_sampler_slots) h1 ^= 0x3c2393aba97aa12bull;
+    if (stage == XS_STAGE_CS && xs_water_light_variant(bytecode, size)) h1 ^= 0xd895bcb825e49cf1ull;
     if (a8_rt_mask)
     {
         h0 ^= ((UINT64)a8_rt_mask << 48) ^ 0xa8a8a8a8ull;

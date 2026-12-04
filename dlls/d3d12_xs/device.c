@@ -759,7 +759,8 @@ static void xs_pso_classify(struct xs_pso *p)
     if (!p->is_bvh_builder && xs_blob_find(&p->cs, "\\XboxBvhBuilder\\"))
         p->is_bvh_builder = true;
     if (xs_blob_find(&p->cs, "CS_RaytracingResolve") || xs_blob_find(&p->cs, "CS_DefragHeap_ComputeRelocations")
-            || xs_blob_find(&p->cs, "CS_TransmissionVolumetrics_Tiled"))
+            || (xs_blob_find(&p->cs, "CS_TransmissionVolumetrics_Tiled")
+                    && !xs_water_light_variant(p->cs.data, p->cs.size)))
         p->pass_class |= XS_PASS_LEFT_OUT;
     /* XS_PROBE_INJECT=0 disables probe injection for diagnostics. */
     if (xs_blob_find(&p->cs, "CS_ScreenProbes_Inject"))

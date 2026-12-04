@@ -190,12 +190,15 @@ struct xs_fssm_program
 
     /* Container identity */
     BYTE                       hash[16];
+    UINT32                     water_light_variant;
     bool                       is_raw_spirv;
     bool                       is_pc_dxbc;
 
     /* MS: HLSL numthreads product from the container's runtime info (PSV0); 0 = container has none */
     UINT16                     ms_hlsl_threads;
 };
+
+UINT32 xs_water_light_variant(const void *blob, SIZE_T size);
 
 /* Parse DXBC / XDAT / XBCH / FSSM / FSPX shader blob into xs_fssm_program */
 bool xs_dxbc_parse_fssm(const void *blob, SIZE_T size, enum xs_hw_stage expected_stage,

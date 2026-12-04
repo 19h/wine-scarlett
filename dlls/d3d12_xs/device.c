@@ -353,7 +353,8 @@ HRESULT xs_cmd_alloc_create(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE type,
     D3D12_COMMAND_LIST_TYPE host_type = type;
     HRESULT hr;
     if (!out) return E_POINTER;
-    if ((UINT)host_type >= 4) host_type = D3D12_COMMAND_LIST_TYPE_COPY; /* Xbox DMA -> COPY */
+    if (dev->sparse) host_type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    else if ((UINT)host_type >= 4) host_type = D3D12_COMMAND_LIST_TYPE_COPY; /* Xbox DMA -> COPY */
     if (host_type == D3D12_COMMAND_LIST_TYPE_COMPUTE && xs_single_queue_mode()) host_type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     a = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*a));
     if (!a) return E_OUTOFMEMORY;
@@ -2963,9 +2964,13 @@ void xs_device_release(struct xs_device *dev)
         xs_device_stop_host_sweep(dev);
         xs_device_release_detached_heaps(dev);
         xs_device_release_raw_placed_resources(dev);
-        xs_device_drain_retired_resources(dev, true);
-        xs_device_destroy_mem_pools(dev);
-        xs_device_destroy_uploads(dev);
+        if (xs_sparse_finish(dev))
+        {
+            xs_device_drain_retired_resources(dev, true);
+            xs_sparse_destroy(dev);
+            xs_device_destroy_mem_pools(dev);
+            xs_device_destroy_uploads(dev);
+        }
         if (dev->null_uav_buf) ID3D12Resource_Release(dev->null_uav_buf);
         if (dev->zero_gpu_buf) ID3D12Resource_Release(dev->zero_gpu_buf);
         if (dev->indirect_clamp_pso) ID3D12PipelineState_Release(dev->indirect_clamp_pso);
@@ -4170,6 +4175,7 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     }
     dev->host_dev = host_dev;
     ID3D12Device2_QueryInterface(host_dev, &IID_ID3D12Device, (void **)&dev->host_dev0);
+    xs_sparse_init(dev);
     ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_FRAGMENT_SHADER_BARYCENTRIC,
             &dev->fragment_shader_barycentric, sizeof(dev->fragment_shader_barycentric));
     ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_PACKED_B5_UAV,

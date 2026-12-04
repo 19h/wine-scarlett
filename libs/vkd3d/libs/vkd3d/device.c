@@ -5707,7 +5707,8 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CreateLifetimeTracker(ID3D12Device
 
 static void STDMETHODCALLTYPE d3d12_device_RemoveDevice(ID3D12Device9 *iface)
 {
-    FIXME("iface %p stub!\n", iface);
+    d3d12_device_mark_as_removed(impl_from_ID3D12Device9(iface), DXGI_ERROR_DEVICE_REMOVED,
+            "The application removed the device.");
 }
 
 static HRESULT STDMETHODCALLTYPE d3d12_device_EnumerateMetaCommands(ID3D12Device9 *iface,

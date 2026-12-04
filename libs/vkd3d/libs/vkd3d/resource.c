@@ -2587,9 +2587,26 @@ HRESULT vkd3d_create_sparse_buffer_window(ID3D12Device *iface, uint64_t size, ui
     }
     sparse->buffer = resource->u.vk_buffer;
     sparse->requirements = requirements;
-    if (offset || size % tile_size)
-        resource->flags |= VKD3D_RESOURCE_SPARSE_WINDOW;
+    resource->flags |= VKD3D_RESOURCE_SPARSE_BUFFER;
     *out = (ID3D12Resource *)&resource->ID3D12Resource2_iface;
+    return S_OK;
+}
+
+HRESULT vkd3d_get_sparse_buffer_memory(ID3D12Resource *iface, uint32_t memory_type_bits, VkDeviceMemory *memory)
+{
+    const struct d3d12_resource *resource;
+    const struct d3d12_heap *heap;
+
+    if (!iface || iface->lpVtbl != (const ID3D12ResourceVtbl *)&d3d12_resource_vtbl || !memory) return E_INVALIDARG;
+    *memory = VK_NULL_HANDLE;
+    resource = impl_from_ID3D12Resource(iface);
+    heap = resource->heap;
+    if (!d3d12_resource_is_buffer(resource) || !heap || resource->heap_offset
+            || heap->is_private || heap->desc.Properties.Type != D3D12_HEAP_TYPE_DEFAULT
+            || !(memory_type_bits & (1u << heap->vk_memory_type))
+            || !(d3d12_heap_get_memory_property_flags(heap) & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+        return DXGI_ERROR_UNSUPPORTED;
+    *memory = heap->vk_memory;
     return S_OK;
 }
 
@@ -4175,7 +4192,7 @@ bool vkd3d_create_raw_buffer_view(struct d3d12_device *device,
                 ERR("ROOT_VIEW va %#"PRIx64" resource %p base %#"PRIx64" width %#"PRIx64" offset %#"PRIx64" remaining %#"PRIx64".\n",
                         gpu_address, resource, resource->gpu_address, resource->desc.Width, offset, remaining);
         }
-        if (remaining < 4 && (resource->flags & VKD3D_RESOURCE_SPARSE_WINDOW) && !device->vk_info.EXT_robustness2)
+        if (remaining < 4 && (resource->flags & VKD3D_RESOURCE_SPARSE_BUFFER) && !device->vk_info.EXT_robustness2)
             return vkd3d_create_vk_buffer_view(device, parameter_type == D3D12_ROOT_PARAMETER_TYPE_UAV
                     ? device->null_resources.vk_storage_buffer : device->null_resources.vk_buffer,
                     format, 0, VK_WHOLE_SIZE, vk_buffer_view);
@@ -4186,7 +4203,7 @@ bool vkd3d_create_raw_buffer_view(struct d3d12_device *device,
         }
         if (remaining > max_bytes)
             range = max_bytes;
-        else if (remaining >= 4 && ((remaining & 3) || (resource->flags & VKD3D_RESOURCE_SPARSE_WINDOW)))
+        else if (remaining >= 4 && ((remaining & 3) || (resource->flags & VKD3D_RESOURCE_SPARSE_BUFFER)))
             range = remaining & ~(VkDeviceSize)3;
         return vkd3d_create_vk_buffer_view(device, resource->u.vk_buffer, format,
                 resource->buffer_offset + offset, range, vk_buffer_view);

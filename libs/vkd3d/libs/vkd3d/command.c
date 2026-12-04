@@ -3822,19 +3822,53 @@ static void STDMETHODCALLTYPE d3d12_command_list_Dispatch(ID3D12GraphicsCommandL
     VK_CALL(vkCmdDispatch(list->vk_command_buffer, x, y, z));
 }
 
+static HRESULT d3d12_command_list_allocate_transfer_buffer(struct d3d12_command_list *list,
+        VkDeviceSize size, struct vkd3d_buffer *buffer);
+
+static void d3d12_command_list_copy_buffer(struct d3d12_command_list *list,
+        struct d3d12_resource *dst, struct d3d12_resource *src, const VkBufferCopy *copy)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+
+    if (dst->flags & src->flags & VKD3D_RESOURCE_SPARSE_BUFFER)
+    {
+        const VkMemoryBarrier barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+                VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
+        const VkBufferCopy first = {copy->srcOffset, 0, copy->size}, second = {0, copy->dstOffset, copy->size};
+        struct vkd3d_buffer scratch;
+        HRESULT hr;
+
+        /* Bindings can change after the list is recorded. Snapshot the source
+         * before touching a destination that can share its physical memory. */
+        if (FAILED(hr = d3d12_command_list_allocate_transfer_buffer(list, copy->size, &scratch)))
+        {
+            d3d12_device_mark_as_removed(list->device, hr, "Failed to stage aliased buffer copy.");
+            return;
+        }
+        VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL));
+        VK_CALL(vkCmdCopyBuffer(list->vk_command_buffer, src->u.vk_buffer, scratch.vk_buffer, 1, &first));
+        VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL));
+        VK_CALL(vkCmdCopyBuffer(list->vk_command_buffer, scratch.vk_buffer, dst->u.vk_buffer, 1, &second));
+    }
+    else
+    {
+        VK_CALL(vkCmdCopyBuffer(list->vk_command_buffer, src->u.vk_buffer, dst->u.vk_buffer, 1, copy));
+    }
+}
+
 static void STDMETHODCALLTYPE d3d12_command_list_CopyBufferRegion(ID3D12GraphicsCommandList6 *iface,
         ID3D12Resource *dst, UINT64 dst_offset, ID3D12Resource *src, UINT64 src_offset, UINT64 byte_count)
 {
     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList6(iface);
     struct d3d12_resource *dst_resource, *src_resource;
-    const struct vkd3d_vk_device_procs *vk_procs;
     VkBufferCopy buffer_copy;
 
     TRACE("iface %p, dst_resource %p, dst_offset %#"PRIx64", src_resource %p, "
             "src_offset %#"PRIx64", byte_count %#"PRIx64".\n",
             iface, dst, dst_offset, src, src_offset, byte_count);
-
-    vk_procs = &list->device->vk_procs;
 
     dst_resource = unsafe_impl_from_ID3D12Resource(dst);
     VKD3D_ASSERT(d3d12_resource_is_buffer(dst_resource));
@@ -3850,8 +3884,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyBufferRegion(ID3D12Graphics
     buffer_copy.dstOffset = dst_resource->buffer_offset + dst_offset;
     buffer_copy.size = byte_count;
 
-    VK_CALL(vkCmdCopyBuffer(list->vk_command_buffer,
-            src_resource->u.vk_buffer, dst_resource->u.vk_buffer, 1, &buffer_copy));
+    d3d12_command_list_copy_buffer(list, dst_resource, src_resource, &buffer_copy);
 }
 
 static void vk_image_subresource_layers_from_d3d12(VkImageSubresourceLayers *subresource,
@@ -4349,8 +4382,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyResource(ID3D12GraphicsComm
         vk_buffer_copy.srcOffset = src_resource->buffer_offset;
         vk_buffer_copy.dstOffset = dst_resource->buffer_offset;
         vk_buffer_copy.size = dst_resource->desc.Width;
-        VK_CALL(vkCmdCopyBuffer(list->vk_command_buffer,
-                src_resource->u.vk_buffer, dst_resource->u.vk_buffer, 1, &vk_buffer_copy));
+        d3d12_command_list_copy_buffer(list, dst_resource, src_resource, &vk_buffer_copy);
     }
     else
     {
@@ -4804,7 +4836,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(ID3D12GraphicsC
         if (resource)
             d3d12_command_list_track_resource_usage(list, resource);
 
-        if (!resource)
+        if (!resource || (resource->flags & VKD3D_RESOURCE_SPARSE_BUFFER))
         {
             VkMemoryBarrier vk_barrier;
 
@@ -8340,6 +8372,16 @@ done:
     return hr;
 }
 
+BOOL vkd3d_queue_supports_sparse_buffers(ID3D12CommandQueue *iface)
+{
+    struct d3d12_command_queue *queue;
+
+    if (!iface || iface->lpVtbl != &d3d12_command_queue_vtbl) return FALSE;
+    queue = impl_from_ID3D12CommandQueue(iface);
+    return queue->supports_sparse_binding && queue->device->vk_info.sparse_buffer_aliasing
+            && queue->device->vk_info.KHR_timeline_semaphore && queue->device->vk_procs.vkQueueBindSparse;
+}
+
 HRESULT vkd3d_queue_bind_sparse_buffers(ID3D12CommandQueue *iface, unsigned int count,
         const VkSparseBufferMemoryBindInfo *buffers)
 {
@@ -8350,10 +8392,8 @@ HRESULT vkd3d_queue_bind_sparse_buffers(ID3D12CommandQueue *iface, unsigned int 
     unsigned int i;
 
     if (!iface || !count || !buffers) return E_INVALIDARG;
+    if (!vkd3d_queue_supports_sparse_buffers(iface)) return DXGI_ERROR_UNSUPPORTED;
     queue = impl_from_ID3D12CommandQueue(iface);
-    if (!queue->supports_sparse_binding || !queue->device->vk_info.sparse_buffer_aliasing
-            || !queue->device->vk_info.KHR_timeline_semaphore || !queue->device->vk_procs.vkQueueBindSparse)
-        return DXGI_ERROR_UNSUPPORTED;
 
     for (i = 0; i < count; ++i)
     {

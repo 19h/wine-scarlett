@@ -297,13 +297,14 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
     D3D12_COMMAND_LIST_TYPE cl_type;
     UINT32 n_dirty = 0, slot;
     bool recorded = false, async = false;
-    bool has_uav_bufs = (q->dev->placed_uav_buf_count > 0);
+    bool has_uav_bufs = (q->dev->placed_uav_buf_count > 0 || q->dev->sparse);
 
     if (locked_out) *locked_out = false;
     if (slot_out) *slot_out = 0;
     if (n_held_out) *n_held_out = 0;
 
-    cl_type = ((UINT)q->m_Type >= 4) ? D3D12_COMMAND_LIST_TYPE_COPY : q->m_Type;
+    cl_type = q->dev->sparse ? D3D12_COMMAND_LIST_TYPE_DIRECT
+            : ((UINT)q->m_Type >= 4) ? D3D12_COMMAND_LIST_TYPE_COPY : q->m_Type;
 
     /* Single-pass sync of CPU-mapped buffers + collect dirty textures (DIRECT queues only can transition SRVs) */
     if (cl_type == D3D12_COMMAND_LIST_TYPE_DIRECT && has_uav_bufs)
@@ -325,7 +326,7 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
         EnterCriticalSection(&q->dev->upload_lock);
         xs_ft_add(XS_FT_UP_LOCK, ft0);
     }
-    has_uav_bufs = (q->dev->placed_uav_buf_count > 0);
+    has_uav_bufs = (q->dev->placed_uav_buf_count > 0 || q->dev->sparse);
     if (!has_uav_bufs) XS_AC_JOIN();
     if (!n_dirty && !has_uav_bufs)
     {
@@ -370,6 +371,13 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
         recorded |= xs_device_upload_placed_textures(q, q->upload_cl[slot], held_texs, n_dirty);
         xs_ft_add(XS_FT_UP_TEX, ft0);
     }
+    if (q->dev->sparse && !xs_record_sparse_uploads(q, q->upload_cl[slot], &recorded))
+    {
+        ID3D12GraphicsCommandList_Release(q->upload_cl[slot]);
+        q->upload_cl[slot] = NULL;
+        xs_device_retire_uploads(q->dev, NULL, 0);
+        goto failed;
+    }
 
     if (FAILED(ID3D12GraphicsCommandList_Close(q->upload_cl[slot])))
     {
@@ -397,6 +405,7 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
 failed:
     XS_AC_JOIN();
 #undef XS_AC_JOIN
+    xs_sparse_fail(q->dev);
     xs_device_refresh_private_uploads(q->dev);
     xs_device_retry_placed_textures(q->dev, held_texs, n_dirty);
     LeaveCriticalSection(&q->dev->upload_lock);
@@ -473,7 +482,17 @@ static ULONG WINAPI xs_cq_Release(struct xs_cmd_queue *q)
         if (q->present_cl) ID3D12GraphicsCommandList_Release(q->present_cl);
         if (q->present_alloc) ID3D12CommandAllocator_Release(q->present_alloc);
         if (q->present_fence) ID3D12Fence_Release(q->present_fence);
-        if (q->epoch_fence) ID3D12Fence_Release(q->epoch_fence);
+        if (q->epoch_fence)
+        {
+            if (q->dev->sparse)
+            {
+                EnterCriticalSection(&q->dev->sched_lock);
+                for (i = 0; i < ARRAY_SIZE(q->dev->epoch_queues); ++i)
+                    if (q->dev->epoch_queues[i] == q) q->dev->epoch_queues[i] = NULL;
+                LeaveCriticalSection(&q->dev->sched_lock);
+            }
+            ID3D12Fence_Release(q->epoch_fence);
+        }
         if (q->present_event) CloseHandle(q->present_event);
         if (q->host_queue) ID3D12CommandQueue_Release(q->host_queue);
         DeleteCriticalSection(&q->sc_lock);
@@ -1150,8 +1169,13 @@ static void xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
     if (!q->host_queue || !n) return;
     if (n >= ARRAY_SIZE(stack_cls) && !(host_cls = HeapAlloc(GetProcessHeap(), 0, ((SIZE_T)n + 1) * sizeof(*host_cls))))
         return;
-    upload_cl = sync ? record_pre_submit_uploads(q, &upload_locked, &upload_slot, held_texs, ARRAY_SIZE(held_texs),
+    upload_cl = (sync || q->dev->sparse) ? record_pre_submit_uploads(q, &upload_locked, &upload_slot, held_texs, ARRAY_SIZE(held_texs),
             &n_held) : NULL;
+    if (xs_sparse_failed(q->dev))
+    {
+        if (host_cls != stack_cls) HeapFree(GetProcessHeap(), 0, host_cls);
+        return;
+    }
     if (sync) xs_ft_add(XS_FT_UPLOADS, ft0);
     gp_t0 = xs_ft_now();
     if (upload_cl) host_cls[k++] = upload_cl;
@@ -1459,6 +1483,11 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
         LONG64 ft0 = xs_ft_now();
         upload_cl = record_pre_submit_uploads(q, &upload_locked, &upload_slot, held_texs, ARRAY_SIZE(held_texs), &n_held);
         xs_ft_add(XS_FT_UPLOADS, ft0);
+    }
+    if (xs_sparse_failed(q->dev))
+    {
+        if (host_cls != stack_cls) HeapFree(GetProcessHeap(), 0, host_cls);
+        return;
     }
     gp_t0 = xs_ft_now(); /* GPU busy accounting starts at the host submission, not at the CPU-side staging */
 
@@ -2538,7 +2567,8 @@ HRESULT xs_cmd_queue_create(struct xs_device *dev, const D3D12_COMMAND_QUEUE_DES
     q->desc = *desc;
 
     host_desc = *desc;
-    if ((UINT)host_desc.Type >= 4) host_desc.Type = D3D12_COMMAND_LIST_TYPE_COPY;
+    if (dev->sparse) host_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    else if ((UINT)host_desc.Type >= 4) host_desc.Type = D3D12_COMMAND_LIST_TYPE_COPY;
     if (host_desc.Type == D3D12_COMMAND_LIST_TYPE_COMPUTE && xs_single_queue_mode())
         host_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     host_desc.Flags &= D3D12_COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT;

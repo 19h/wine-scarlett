@@ -1,0 +1,796 @@
+/*
+ * Device-local backing for GameOS physical buffer mappings
+ *
+ * Copyright 2026 Wine GameOS contributors
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ */
+
+#include "d3d12_xs_private.h"
+#include "ntstatus.h"
+#include "winternl.h"
+#include "wine/gameos_memory.h"
+#include "vkd3d.h"
+
+WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
+
+#define XS_SPARSE_TILE 65536u
+#define XS_SPARSE_BANK_TILES 1024u
+#define XS_SPARSE_BANK_SIZE (XS_SPARSE_BANK_TILES * XS_SPARSE_TILE)
+#define XS_SPARSE_FRAME_COUNT 262144u
+#define XS_SPARSE_CPU_PAGE 4096u
+#define XS_SPARSE_ALL_PAGES 0xffffu
+#define XS_SPARSE_QUERY_HEADER offsetof(struct gameos_physical_mapping_query, frames)
+#define XS_SPARSE_MAPPINGS_HEADER offsetof(struct gameos_physical_mappings, mappings)
+#define XS_SPARSE_WRITES_HEADER offsetof(struct gameos_physical_writes, frames)
+
+struct xs_sparse_bank;
+
+struct xs_sparse_slot
+{
+    struct xs_sparse_bank *bank;
+    struct xs_sparse_slot *next_free;
+    const BYTE *source;
+    UINT32 frame, offset, refs, unwatched, dirty;
+    UINT64 visit;
+    bool initialized;
+};
+
+struct xs_sparse_bank
+{
+    struct xs_sparse_bank *next;
+    ID3D12Heap *heap;
+    ID3D12Resource *buffer;
+    VkDeviceMemory memory;
+    BYTE *shadow;
+    struct xs_sparse_slot *free;
+    UINT32 used;
+    struct xs_sparse_slot slots[XS_SPARSE_BANK_TILES];
+};
+
+struct xs_sparse_mapping
+{
+    struct xs_sparse_mapping *next;
+    struct gameos_physical_alias lease;
+    UINT64 retire_epoch;
+    UINT32 count;
+    struct xs_sparse_slot *slots[];
+};
+
+struct xs_sparse_view
+{
+    struct xs_sparse_view *next, **prev;
+    struct xs_sparse_mapping *mapping;
+    ID3D12Resource *host;
+    struct vkd3d_sparse_buffer buffer;
+    bool bound;
+};
+
+struct xs_sparse_state
+{
+    CRITICAL_SECTION lock;
+    struct xs_sparse_view *views, *detached;
+    struct xs_sparse_mapping *retired;
+    struct xs_sparse_bank *banks;
+    struct xs_sparse_slot **frames;
+    UINT32 view_count, frame_count;
+    UINT64 visit, upload_epoch;
+    bool frames_changed, watch_plan_valid;
+    struct gameos_physical_mapping_query *watch_query;
+    struct gameos_physical_mappings *watch_mappings;
+    struct gameos_physical_mapping *last_mappings;
+    struct gameos_physical_writes *writes;
+    struct gameos_watch_range *watch_ranges;
+    UINT32 mapping_capacity, last_mapping_count, range_count;
+    LONG failed;
+    BYTE snapshot[XS_SPARSE_TILE];
+    HRESULT (CDECL *create)(ID3D12Device *, uint64_t, uint64_t, struct vkd3d_sparse_buffer *, ID3D12Resource **);
+    HRESULT (CDECL *bind)(ID3D12CommandQueue *, unsigned int, const VkSparseBufferMemoryBindInfo *);
+    HRESULT (CDECL *buffer_memory)(ID3D12Resource *, uint32_t, VkDeviceMemory *);
+    LONG (WINAPI *gameos)(ULONG, void *, ULONG, void *, ULONG);
+};
+
+void xs_sparse_init(struct xs_device *dev)
+{
+    const char *option = XS_GETENV("XS_SPARSE_BUFFERS");
+    const D3D12_COMMAND_QUEUE_DESC desc = { D3D12_COMMAND_LIST_TYPE_DIRECT };
+    BOOL (CDECL *supports)(ID3D12CommandQueue *);
+    struct xs_sparse_state *state;
+    ID3D12CommandQueue *queue = NULL;
+    HMODULE backend, ntdll;
+
+    if (!option || strcmp(option, "1") || !xs_waits_enabled()) return;
+    if (!(backend = GetModuleHandleW(L"wined3d.dll")) || !(ntdll = GetModuleHandleW(L"ntdll.dll"))) return;
+    if (!(state = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*state)))) return;
+    state->create = (void *)GetProcAddress(backend, "vkd3d_create_sparse_buffer_window");
+    state->bind = (void *)GetProcAddress(backend, "vkd3d_queue_bind_sparse_buffers");
+    state->buffer_memory = (void *)GetProcAddress(backend, "vkd3d_get_sparse_buffer_memory");
+    state->gameos = (void *)GetProcAddress(ntdll, "NtDirectGraphicsCall");
+    supports = (void *)GetProcAddress(backend, "vkd3d_queue_supports_sparse_buffers");
+    if (!state->create || !state->bind || !state->buffer_memory || !state->gameos || !supports
+            || FAILED(ID3D12Device2_CreateCommandQueue(dev->host_dev, &desc, &IID_ID3D12CommandQueue, (void **)&queue))
+            || !supports(queue)
+            || !(state->frames = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                    XS_SPARSE_FRAME_COUNT * sizeof(*state->frames))))
+    {
+        if (queue) ID3D12CommandQueue_Release(queue);
+        HeapFree(GetProcessHeap(), 0, state);
+        WARN("Sparse buffers are unavailable on the host queue.\n");
+        return;
+    }
+
+    InitializeCriticalSection(&state->lock);
+    dev->shared_host_queue = queue;
+    dev->sparse = state;
+}
+
+bool xs_sparse_failed(struct xs_device *dev)
+{
+    return dev->sparse && InterlockedCompareExchange(&dev->sparse->failed, 0, 0);
+}
+
+void xs_sparse_fail(struct xs_device *dev)
+{
+    ID3D12Device5 *host;
+
+    if (!dev->sparse || InterlockedExchange(&dev->sparse->failed, 1)) return;
+    ERR("Cannot prepare placed sparse buffers for submission.\n");
+    if (SUCCEEDED(ID3D12Device2_QueryInterface(dev->host_dev, &IID_ID3D12Device5, (void **)&host)))
+    {
+        ID3D12Device5_RemoveDevice(host);
+        ID3D12Device5_Release(host);
+    }
+}
+
+static void xs_sparse_put_slot(struct xs_sparse_state *state, struct xs_sparse_slot *slot)
+{
+    if (!slot || --slot->refs) return;
+    state->frames[slot->frame] = NULL;
+    --state->frame_count;
+    state->frames_changed = true;
+    slot->next_free = slot->bank->free;
+    slot->bank->free = slot;
+}
+
+static void xs_sparse_drop_mapping(struct xs_sparse_state *state, struct xs_sparse_mapping *map)
+{
+    UINT32 i;
+
+    for (i = 0; i < map->count; ++i) xs_sparse_put_slot(state, map->slots[i]);
+    if (map->lease.cookie)
+        state->gameos(GAMEOS_RELEASE_PHYSICAL_ALIAS, &map->lease, sizeof(map->lease), NULL, 0);
+    HeapFree(GetProcessHeap(), 0, map);
+}
+
+static struct xs_sparse_bank *xs_sparse_create_bank(struct xs_device *dev, UINT32 memory_type_bits)
+{
+    const D3D12_HEAP_DESC heap_desc = {XS_SPARSE_BANK_SIZE, {D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1},
+            D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS};
+    const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = XS_SPARSE_BANK_SIZE,
+            .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0},
+            .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    struct xs_sparse_state *state = dev->sparse;
+    struct xs_sparse_bank *bank;
+
+    if ((UINT64)dev->vram_placed_bytes + XS_SPARSE_BANK_SIZE > xs_vram_budget()) return NULL;
+    if (!(bank = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*bank)))) return NULL;
+    if (FAILED(ID3D12Device2_CreateHeap(dev->host_dev, &heap_desc, &IID_ID3D12Heap, (void **)&bank->heap))
+            || FAILED(ID3D12Device2_CreatePlacedResource(dev->host_dev, bank->heap, 0, &desc,
+                    D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource, (void **)&bank->buffer))
+            || FAILED(state->buffer_memory(bank->buffer, memory_type_bits, &bank->memory))
+            || !(bank->shadow = VirtualAlloc(NULL, XS_SPARSE_BANK_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)))
+    {
+        if (bank->buffer) ID3D12Resource_Release(bank->buffer);
+        if (bank->heap) ID3D12Heap_Release(bank->heap);
+        HeapFree(GetProcessHeap(), 0, bank);
+        return NULL;
+    }
+    bank->next = state->banks;
+    state->banks = bank;
+    InterlockedAdd64(&dev->vram_placed_bytes, XS_SPARSE_BANK_SIZE);
+    return bank;
+}
+
+static struct xs_sparse_slot *xs_sparse_get_slot(struct xs_device *dev, UINT32 frame, UINT32 memory_type_bits)
+{
+    struct xs_sparse_state *state = dev->sparse;
+    struct xs_sparse_slot *slot = state->frames[frame];
+    struct xs_sparse_bank *bank;
+    VkDeviceMemory memory;
+
+    if (slot)
+    {
+        if (FAILED(state->buffer_memory(slot->bank->buffer, memory_type_bits, &memory))) return NULL;
+        ++slot->refs;
+        return slot;
+    }
+
+    for (bank = state->banks; bank; bank = bank->next)
+        if ((bank->free || bank->used < XS_SPARSE_BANK_TILES)
+                && SUCCEEDED(state->buffer_memory(bank->buffer, memory_type_bits, &memory))) break;
+    if (!bank && !(bank = xs_sparse_create_bank(dev, memory_type_bits))) return NULL;
+    if (bank->free)
+    {
+        slot = bank->free;
+        bank->free = slot->next_free;
+    }
+    else
+    {
+        slot = &bank->slots[bank->used];
+        slot->bank = bank;
+        slot->offset = bank->used++ * XS_SPARSE_TILE;
+    }
+    slot->frame = frame;
+    slot->refs = 1;
+    slot->initialized = false;
+    slot->visit = 0;
+    state->frames[frame] = slot;
+    ++state->frame_count;
+    state->frames_changed = true;
+    return slot;
+}
+
+/* The returned snapshot pins every frame in the buffer, including the bytes
+ * before its logical start. Keep the frame identities beside its fenced lease. */
+static struct xs_sparse_mapping *xs_sparse_acquire(struct xs_sparse_state *state, UINT64 address, UINT64 size)
+{
+    struct gameos_physical_frame_map *frames;
+    struct xs_sparse_mapping *map;
+    SIZE_T bytes;
+    UINT32 count, i, *ids;
+
+    if (!address || !size || size > (UINT64)XS_SPARSE_TILE * (XS_SPARSE_FRAME_COUNT - 1)) return NULL;
+    count = 1 + ((address & (XS_SPARSE_TILE - 1)) + size - 1) / XS_SPARSE_TILE;
+    bytes = offsetof(struct gameos_physical_frame_map, frames) + (SIZE_T)count * sizeof(*frames->frames);
+    if (!(map = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+            sizeof(*map) + count * sizeof(*map->slots) + bytes))) return NULL;
+    frames = (void *)(map->slots + count);
+    map->lease.address = address;
+    map->lease.size = size;
+    map->count = count;
+    if (state->gameos(GAMEOS_ACQUIRE_PHYSICAL_ALIAS, &map->lease, sizeof(map->lease), frames, bytes)
+            || frames->frame_size != XS_SPARSE_TILE || frames->frame_count != count)
+    {
+        xs_sparse_drop_mapping(state, map);
+        return NULL;
+    }
+    ids = frames->frames;
+    for (i = 0; i < count; ++i)
+        if (!ids[i] || ids[i] >= XS_SPARSE_FRAME_COUNT)
+        {
+            xs_sparse_drop_mapping(state, map);
+            return NULL;
+        }
+    return map;
+}
+
+bool xs_sparse_create_buffer(struct xs_resource *res, const D3D12_RESOURCE_DESC *desc)
+{
+    struct xs_sparse_state *state = res->dev->sparse;
+    struct xs_sparse_view *view;
+
+    if (!state || desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || (res->xbox_va & 511)
+            || !(view = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*view)))) return false;
+    if (!(view->mapping = xs_sparse_acquire(state, res->xbox_va, desc->Width))
+            || FAILED(state->create(res->dev->host_dev0, desc->Width, view->mapping->lease.offset,
+                    &view->buffer, &view->host)))
+    {
+        if (view->mapping) xs_sparse_drop_mapping(state, view->mapping);
+        HeapFree(GetProcessHeap(), 0, view);
+        return false;
+    }
+
+    EnterCriticalSection(&state->lock);
+    view->prev = &state->views;
+    if ((view->next = state->views)) view->next->prev = &view->next;
+    state->views = view;
+    ++state->view_count;
+    LeaveCriticalSection(&state->lock);
+    res->host_res = view->host;
+    res->sparse = view;
+    TRACE("Sparse buffer %p at %#I64x width %#I64x.\n", res, res->xbox_va, desc->Width);
+    return true;
+}
+
+void xs_sparse_detach(struct xs_device *dev, struct xs_sparse_view *view)
+{
+    struct xs_sparse_state *state = dev->sparse;
+
+    EnterCriticalSection(&state->lock);
+    *view->prev = view->next;
+    if (view->next) view->next->prev = view->prev;
+    --state->view_count;
+    view->prev = &state->detached;
+    if ((view->next = state->detached)) view->next->prev = &view->next;
+    state->detached = view;
+    LeaveCriticalSection(&state->lock);
+}
+
+void xs_sparse_release(struct xs_device *dev, struct xs_sparse_view *view)
+{
+    struct xs_sparse_state *state = dev->sparse;
+
+    EnterCriticalSection(&state->lock);
+    *view->prev = view->next;
+    if (view->next) view->next->prev = view->prev;
+    xs_sparse_drop_mapping(state, view->mapping);
+    LeaveCriticalSection(&state->lock);
+    HeapFree(GetProcessHeap(), 0, view);
+}
+
+static bool xs_sparse_bind_view(struct xs_device *dev, struct xs_sparse_view *view,
+        VkSparseBufferMemoryBindInfo *info)
+{
+    struct xs_sparse_mapping *map = view->mapping;
+    struct gameos_physical_frame_map *frames = (void *)(map->slots + map->count);
+    VkSparseMemoryBind *binds;
+    UINT32 i, n = 0;
+
+    if (!(binds = HeapAlloc(GetProcessHeap(), 0, map->count * sizeof(*binds)))) return false;
+    for (i = 0; i < map->count; ++i)
+    {
+        struct xs_sparse_slot *slot = xs_sparse_get_slot(dev, frames->frames[i], view->buffer.requirements.memoryTypeBits);
+        if (!slot)
+        {
+            HeapFree(GetProcessHeap(), 0, binds);
+            return false;
+        }
+        map->slots[i] = slot;
+        if (n && binds[n - 1].memory == slot->bank->memory
+                && binds[n - 1].memoryOffset + binds[n - 1].size == slot->offset)
+            binds[n - 1].size += XS_SPARSE_TILE;
+        else
+            binds[n++] = (VkSparseMemoryBind){(UINT64)i * XS_SPARSE_TILE, XS_SPARSE_TILE,
+                    slot->bank->memory, slot->offset};
+    }
+    *info = (VkSparseBufferMemoryBindInfo){view->buffer.buffer, n, binds};
+    return true;
+}
+
+static bool xs_sparse_update_bindings(struct xs_cmd_queue *q)
+{
+    struct xs_device *dev = q->dev;
+    struct xs_sparse_state *state = dev->sparse;
+    VkSparseBufferMemoryBindInfo *infos = NULL;
+    struct xs_sparse_mapping *old;
+    struct xs_sparse_view *view;
+    UINT32 count = 0;
+    bool success = false;
+
+    for (view = state->views; view; view = view->next)
+    {
+        old = view->mapping;
+        if (state->gameos(GAMEOS_CHECK_PHYSICAL_ALIAS, &old->lease, sizeof(old->lease), NULL, 0))
+        {
+            if (!(view->mapping = xs_sparse_acquire(state, old->lease.address, old->lease.size)))
+            {
+                view->mapping = old;
+                goto done;
+            }
+            old->retire_epoch = dev->submit_epoch;
+            old->next = state->retired;
+            state->retired = old;
+            view->bound = false;
+        }
+        if (view->bound) continue;
+        if (!infos && !(infos = HeapAlloc(GetProcessHeap(), 0, state->view_count * sizeof(*infos)))) goto done;
+        if (!xs_sparse_bind_view(dev, view, &infos[count])) goto done;
+        ++count;
+        view->bound = true;
+    }
+    success = !count || (SUCCEEDED(state->bind(q->host_queue, count, infos))
+            && SUCCEEDED(ID3D12Device2_GetDeviceRemovedReason(dev->host_dev)));
+done:
+    while (count) HeapFree(GetProcessHeap(), 0, (void *)infos[--count].pBinds);
+    if (infos) HeapFree(GetProcessHeap(), 0, infos);
+    return success;
+}
+
+static bool xs_sparse_refresh_frame_list(struct xs_sparse_state *state)
+{
+    UINT32 i, n, count = state->frame_count;
+    struct gameos_physical_mapping_query *query;
+    struct gameos_physical_writes *writes;
+
+    if (!state->frames_changed) return true;
+    query = malloc(XS_SPARSE_QUERY_HEADER + count * sizeof(*query->frames));
+    writes = malloc(XS_SPARSE_WRITES_HEADER + count * sizeof(*writes->frames));
+    if (!query || !writes)
+    {
+        free(query);
+        free(writes);
+        return false;
+    }
+
+    query->generation = 0;
+    query->frame_count = writes->frame_count = count;
+    for (i = 1, n = 0; i < XS_SPARSE_FRAME_COUNT; ++i)
+        if (state->frames[i])
+        {
+            writes->frames[n].frame = i;
+            query->frames[n++] = i;
+        }
+    free(state->watch_query);
+    free(state->writes);
+    state->watch_query = query;
+    state->writes = writes;
+    state->frames_changed = false;
+    return true;
+}
+
+static int __cdecl xs_sparse_compare_mapping(const void *pa, const void *pb)
+{
+    const struct gameos_physical_mapping *a = pa, *b = pb;
+    return (a->address > b->address) - (a->address < b->address);
+}
+
+static bool xs_sparse_enable_watch(struct xs_sparse_state *state, UINT64 address, UINT64 size)
+{
+    UINT64 args[2] = {address, size};
+    return !state->gameos(GAMEOS_ENABLE_WRITE_WATCH, args, sizeof(args), NULL, 0);
+}
+
+static bool xs_sparse_build_watch_plan(struct xs_sparse_state *state, struct gameos_physical_mappings *maps)
+{
+    UINT32 i, j, count = maps->mapping_count;
+    struct gameos_physical_mapping *previous;
+    struct gameos_watch_range *ranges;
+    UINT64 address, size;
+
+    if (state->watch_plan_valid && count == state->last_mapping_count
+            && (!count || !memcmp(state->last_mappings, maps->mappings, count * sizeof(*previous))))
+        return true;
+    state->watch_plan_valid = false;
+    if (count)
+    {
+        if (!(previous = realloc(state->last_mappings, count * sizeof(*previous)))) return false;
+        state->last_mappings = previous;
+        if (!(ranges = realloc(state->watch_ranges, count * sizeof(*ranges)))) return false;
+        state->watch_ranges = ranges;
+        memcpy(previous, maps->mappings, count * sizeof(*previous));
+        qsort(maps->mappings, count, sizeof(*previous), xs_sparse_compare_mapping);
+    }
+
+    state->range_count = 0;
+    for (i = 0; i < state->watch_query->frame_count; ++i)
+        state->frames[state->watch_query->frames[i]]->unwatched = 0;
+    for (i = 0; i < count; i = j)
+    {
+        const struct gameos_physical_mapping *m = &maps->mappings[i];
+
+        j = i + 1;
+        if (m->pages != XS_SPARSE_ALL_PAGES)
+        {
+            state->frames[m->frame]->unwatched |= m->pages;
+            continue;
+        }
+        address = m->address;
+        while (j < count && maps->mappings[j].pages == XS_SPARSE_ALL_PAGES
+                && maps->mappings[j].address == address + (UINT64)(j - i) * XS_SPARSE_TILE) ++j;
+        size = (UINT64)(j - i) * XS_SPARSE_TILE;
+        if (xs_sparse_enable_watch(state, address, size))
+        {
+            state->watch_ranges[state->range_count++] = (struct gameos_watch_range){address, size};
+            continue;
+        }
+        if (j == i + 1)
+        {
+            state->frames[m->frame]->unwatched |= m->pages;
+            continue;
+        }
+        /* A group may cross a reservation where watch cannot be enabled. */
+        for (; i < j; ++i)
+        {
+            m = &maps->mappings[i];
+            if (xs_sparse_enable_watch(state, m->address, XS_SPARSE_TILE))
+                state->watch_ranges[state->range_count++] = (struct gameos_watch_range){m->address, XS_SPARSE_TILE};
+            else
+                state->frames[m->frame]->unwatched |= m->pages;
+        }
+    }
+    state->last_mapping_count = count;
+    state->watch_plan_valid = true;
+    return true;
+}
+
+static bool xs_sparse_refresh_watch_plan(struct xs_sparse_state *state, ULONG query_bytes)
+{
+    struct gameos_physical_mappings *maps = state->watch_mappings;
+    ULONG bytes = XS_SPARSE_MAPPINGS_HEADER + state->mapping_capacity * sizeof(*maps->mappings);
+    LONG status;
+
+    if (!maps && !(state->watch_mappings = maps = malloc(bytes))) return false;
+    while ((status = state->gameos(GAMEOS_QUERY_PHYSICAL_MAPPINGS, state->watch_query, query_bytes, maps, bytes))
+            == STATUS_BUFFER_TOO_SMALL)
+    {
+        UINT32 capacity = maps->mapping_count;
+        bytes = XS_SPARSE_MAPPINGS_HEADER + capacity * sizeof(*maps->mappings);
+        if (!(maps = realloc(maps, bytes))) return false;
+        state->watch_mappings = maps;
+        state->mapping_capacity = capacity;
+    }
+    if (status || maps->page_size != XS_SPARSE_CPU_PAGE) return false;
+    if (state->watch_query->generation == maps->generation) return true;
+    if (!xs_sparse_build_watch_plan(state, maps)) return false;
+    state->watch_query->generation = maps->generation;
+    return true;
+}
+
+static bool xs_sparse_collect_watches(struct xs_sparse_state *state)
+{
+    struct gameos_watch_batch batch;
+    UINT64 resume = 0;
+    UINT32 next = 0, i;
+
+    while (next < state->range_count)
+    {
+        batch.requested = min(state->range_count - next, ARRAY_SIZE(batch.intervals));
+        for (i = 0; i < batch.requested; ++i)
+        {
+            const struct gameos_watch_range *range = &state->watch_ranges[next + i];
+            batch.intervals[i].start = !i && resume ? resume : range->address;
+            batch.intervals[i].end = range->address + range->size;
+        }
+        if (state->gameos(GAMEOS_COLLECT_WRITE_WATCH, &batch, sizeof(batch), NULL, 0) || !batch.completed)
+            return false;
+        for (i = 0; i < batch.completed; ++i)
+        {
+            const struct gameos_watch_interval *iv = &batch.intervals[i];
+            if (iv->count == ~0u) return false;
+            if (iv->first + iv->count == ARRAY_SIZE(batch.pages)
+                    && (resume = batch.pages[ARRAY_SIZE(batch.pages) - 1] + XS_SPARSE_CPU_PAGE) < iv->end)
+                break;
+            ++next;
+            resume = 0;
+        }
+    }
+    return true;
+}
+
+static bool xs_sparse_select_dirty(struct xs_sparse_state *state)
+{
+    struct gameos_physical_mappings generation;
+    ULONG query_bytes, write_bytes;
+    UINT32 i;
+
+    if (!xs_sparse_refresh_frame_list(state)) return false;
+    query_bytes = XS_SPARSE_QUERY_HEADER + state->frame_count * sizeof(*state->watch_query->frames);
+    write_bytes = XS_SPARSE_WRITES_HEADER + state->frame_count * sizeof(*state->writes->frames);
+    if (!state->upload_epoch)
+    {
+        state->writes->epoch = 0;
+        if (state->gameos(GAMEOS_QUERY_PHYSICAL_WRITES, state->writes, write_bytes, NULL, 0)) return false;
+    }
+    if (!xs_sparse_refresh_watch_plan(state, query_bytes)) return false;
+    if (!xs_sparse_collect_watches(state))
+    {
+        state->watch_query->generation = 0;
+        state->watch_plan_valid = false;
+        return false;
+    }
+    if (state->gameos(GAMEOS_QUERY_PHYSICAL_MAPPINGS, state->watch_query, query_bytes, &generation, sizeof(generation))
+            || generation.generation != state->watch_query->generation) return false;
+    state->writes->epoch = state->upload_epoch;
+    if (state->gameos(GAMEOS_QUERY_PHYSICAL_WRITES, state->writes, write_bytes, NULL, 0)) return false;
+
+    for (i = 0; i < state->frame_count; ++i)
+    {
+        const struct gameos_physical_write *write = &state->writes->frames[i];
+        struct xs_sparse_slot *slot = state->frames[write->frame];
+        slot->dirty = write->pages | slot->unwatched;
+    }
+    return true;
+}
+
+static void xs_sparse_barrier(ID3D12GraphicsCommandList *list, ID3D12Resource *bank, ID3D12Resource *view)
+{
+    D3D12_RESOURCE_BARRIER barrier = {.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING};
+
+    barrier.Aliasing.pResourceBefore = bank;
+    barrier.Aliasing.pResourceAfter = view;
+    ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &barrier);
+}
+
+static bool xs_sparse_upload_range(struct xs_device *dev, ID3D12GraphicsCommandList *list,
+        struct xs_sparse_slot *slot, ID3D12Resource *view, const BYTE *source,
+        UINT32 offset, UINT32 size, UINT64 *uploaded)
+{
+    struct xs_sparse_state *state = dev->sparse;
+    BYTE *shadow = slot->bank->shadow + slot->offset + offset, *snapshot = state->snapshot;
+    SIZE_T start, end = 0;
+
+    if (slot->initialized && !memcmp(shadow, source + offset, size)) return true;
+    memcpy(snapshot, source + offset, size);
+    if (!*uploaded) xs_sparse_barrier(list, slot->bank->buffer, view);
+    do
+    {
+        start = end;
+        if (slot->initialized)
+        {
+            while (start < size && snapshot[start] == shadow[start]) ++start;
+            if (start == size) break;
+            end = start + 1;
+            while (end < size && snapshot[end] != shadow[end]) ++end;
+        }
+        else end = size;
+
+        if (!xs_stage_sparse_upload(dev, list, slot->bank->buffer, slot->offset + offset + start,
+                snapshot + start, end - start))
+            return false;
+        memcpy(shadow + start, snapshot + start, end - start);
+        *uploaded += end - start;
+    } while (end < size);
+    slot->initialized = true;
+    return true;
+}
+
+bool xs_sparse_prepare(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, bool *recorded)
+{
+    struct xs_device *dev = q->dev;
+    struct xs_sparse_state *state = dev->sparse;
+    struct xs_sparse_mapping **entry, *map;
+    struct xs_sparse_view *view;
+    struct xs_sparse_bank *bank;
+    bool success = false, selected;
+    UINT32 i;
+    UINT64 safe_epoch, compared = 0, uploaded = 0;
+
+    if (!state) return true;
+    if (xs_sparse_failed(dev) || !q->epoch_fence) return false;
+    safe_epoch = xs_device_gpu_safe_epoch(dev);
+    EnterCriticalSection(&state->lock);
+    for (entry = &state->retired; (map = *entry); )
+    {
+        if (map->retire_epoch > safe_epoch)
+            entry = &map->next;
+        else
+        {
+            *entry = map->next;
+            xs_sparse_drop_mapping(state, map);
+        }
+    }
+    if (!xs_sparse_update_bindings(q)) goto done;
+
+    selected = state->views && xs_sparse_select_dirty(state);
+    ++state->visit;
+    for (view = state->views; view; view = view->next)
+    {
+        map = view->mapping;
+        for (i = 0; i < map->count; ++i)
+        {
+            struct xs_sparse_slot *slot = map->slots[i];
+
+            if (slot->visit == state->visit) continue;
+            slot->visit = state->visit;
+            slot->source = (const BYTE *)(UINT_PTR)map->lease.base + (SIZE_T)i * XS_SPARSE_TILE;
+        }
+    }
+
+    /* Walk each bank in offset order so the upload ring can batch the copies. */
+    for (bank = state->banks; bank; bank = bank->next)
+        for (i = 0; i < bank->used; ++i)
+        {
+            struct xs_sparse_slot *slot = &bank->slots[i];
+            UINT32 pages;
+
+            if (slot->visit != state->visit) continue;
+            pages = selected && slot->initialized ? slot->dirty : XS_SPARSE_ALL_PAGES;
+            while (pages)
+            {
+                UINT32 first = __builtin_ctz(pages), count = __builtin_ctz(~(pages >> first));
+                UINT32 offset = first * XS_SPARSE_CPU_PAGE, size = count * XS_SPARSE_CPU_PAGE;
+                compared += size;
+                if (!xs_sparse_upload_range(dev, list, slot, state->views->host, slot->source,
+                        offset, size, &uploaded)) goto done;
+                pages &= ~(((1u << count) - 1) << first);
+            }
+        }
+    if (uploaded)
+    {
+        xs_flush_sparse_uploads();
+        xs_sparse_barrier(list, state->banks->buffer, state->views->host);
+        *recorded = true;
+    }
+    if (selected) state->upload_epoch = state->writes->epoch;
+    TRACE("Sparse upload compared %I64u bytes and transferred %I64u (journal %u).\n", compared, uploaded, selected);
+    success = true;
+done:
+    LeaveCriticalSection(&state->lock);
+    return success;
+}
+
+void xs_sparse_accept_readback(struct xs_resource *res, UINT64 offset, const void *data, SIZE_T size)
+{
+    struct xs_sparse_state *state = res->dev->sparse;
+    const BYTE *src = data;
+    struct xs_sparse_mapping *map;
+
+    if (!res->sparse || offset > res->desc.Width || size > res->desc.Width - offset) return;
+    EnterCriticalSection(&state->lock);
+    memcpy((BYTE *)res->cpu_ptr + offset, data, size);
+    map = res->sparse->mapping;
+    if (res->sparse->bound && !state->gameos(GAMEOS_CHECK_PHYSICAL_ALIAS, &map->lease, sizeof(map->lease), NULL, 0))
+    {
+        offset += map->lease.offset;
+        while (size)
+        {
+            struct xs_sparse_slot *slot = map->slots[offset / XS_SPARSE_TILE];
+            UINT32 in_tile = offset % XS_SPARSE_TILE;
+            SIZE_T length = min(size, XS_SPARSE_TILE - in_tile);
+            if (slot->initialized) memcpy(slot->bank->shadow + slot->offset + in_tile, src, length);
+            offset += length;
+            size -= length;
+            src += length;
+        }
+    }
+    LeaveCriticalSection(&state->lock);
+}
+
+void xs_sparse_destroy(struct xs_device *dev)
+{
+    struct xs_sparse_state *state = dev->sparse;
+    struct xs_sparse_mapping *map;
+    struct xs_sparse_bank *bank;
+
+    if (!state) return;
+    while (state->detached)
+    {
+        struct xs_sparse_view *view = state->detached;
+        ID3D12Resource_Release(view->host);
+        xs_sparse_release(dev, view);
+    }
+    while ((map = state->retired))
+    {
+        state->retired = map->next;
+        xs_sparse_drop_mapping(state, map);
+    }
+    while ((bank = state->banks))
+    {
+        state->banks = bank->next;
+        ID3D12Resource_Release(bank->buffer);
+        ID3D12Heap_Release(bank->heap);
+        VirtualFree(bank->shadow, 0, MEM_RELEASE);
+        HeapFree(GetProcessHeap(), 0, bank);
+    }
+    DeleteCriticalSection(&state->lock);
+    free(state->watch_query);
+    free(state->watch_mappings);
+    free(state->last_mappings);
+    free(state->watch_ranges);
+    free(state->writes);
+    HeapFree(GetProcessHeap(), 0, state->frames);
+    HeapFree(GetProcessHeap(), 0, state);
+    dev->sparse = NULL;
+    ID3D12CommandQueue_Release(dev->shared_host_queue);
+    dev->shared_host_queue = NULL;
+}
+
+bool xs_sparse_finish(struct xs_device *dev)
+{
+    ID3D12Fence *fence;
+    HANDLE event;
+    bool complete = false, registered;
+
+    if (!dev->sparse || !dev->sparse->banks) return true;
+    if (SUCCEEDED(ID3D12Device2_CreateFence(dev->host_dev, 0, 0, &IID_ID3D12Fence, (void **)&fence)))
+    {
+        if ((event = CreateEventW(NULL, FALSE, FALSE, NULL)))
+        {
+            registered = SUCCEEDED(ID3D12CommandQueue_Signal(dev->shared_host_queue, fence, 1))
+                    && SUCCEEDED(ID3D12Fence_SetEventOnCompletion(fence, 1, event));
+            complete = registered && WaitForSingleObject(event, 3000) == WAIT_OBJECT_0;
+            if (!registered || complete) CloseHandle(event);
+        }
+        ID3D12Fence_Release(fence);
+    }
+    if (!complete) WARN("Retaining sparse backing after the queue failed to retire.\n");
+    return complete;
+}

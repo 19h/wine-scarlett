@@ -7563,6 +7563,27 @@ static BOOL phys_alias_frames_locked( struct phys_alias *alias, BOOL check )
     return TRUE;
 }
 
+static void release_phys_alias_locked( struct phys_alias *alias )
+{
+    SIZE_T i, frame_size = phys_pool.frame_size;
+
+    for (i = 0; i < alias->count; ++i)
+    {
+        UINT32 idx = alias->frames[i];
+
+        if (--phys_pool.pins[idx] || (phys_pool.bitmap[idx / 64] & (1ull << (idx % 64)))) continue;
+        /* The guest freed this frame while it was leased. Reclaim it only
+         * once no GPU backing can still read the old contents. */
+#if defined(__linux__) && defined(FALLOC_FL_PUNCH_HOLE) && defined(FALLOC_FL_KEEP_SIZE)
+        if (!fallocate( phys_pool.fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                        (off_t)idx * frame_size, frame_size )) continue;
+#endif
+        memset( alias->base + i * frame_size, 0, frame_size );
+    }
+    munmap( alias->base, alias->count * frame_size );
+    free( alias );
+}
+
 NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args )
 {
     struct phys_alias *alias, **p;
@@ -7583,9 +7604,7 @@ NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args )
         else
         {
             *p = alias->next;
-            munmap( alias->base, alias->count * frame_size );
-            for (i = 0; i < alias->count; ++i) --phys_pool.pins[alias->frames[i]];
-            free( alias );
+            release_phys_alias_locked( alias );
             status = STATUS_SUCCESS;
         }
         goto done;
@@ -7824,7 +7843,7 @@ NTSTATUS gameos_alloc_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PT
         {
             word = idx >> 6;
             bit = 1ull << (idx & 63);
-            if (!(phys_pool.bitmap[word] & bit))
+            if (!(phys_pool.bitmap[word] & bit) && !phys_pool.pins[idx])
             {
                 phys_pool.bitmap[word] |= bit;
                 pfns[allocated++] = idx * pfn_stride;
@@ -7837,7 +7856,7 @@ NTSTATUS gameos_alloc_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PT
             {
                 word = idx >> 6;
                 bit = 1ull << (idx & 63);
-                if (!(phys_pool.bitmap[word] & bit))
+                if (!(phys_pool.bitmap[word] & bit) && !phys_pool.pins[idx])
                 {
                     phys_pool.bitmap[word] |= bit;
                     pfns[allocated++] = idx * pfn_stride;
@@ -7877,9 +7896,9 @@ NTSTATUS gameos_free_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PTR
                 UINT64 bit = 1ull << (idx & 63);
                 if (phys_pool.bitmap[word] & bit)
                 {
-                    if (phys_pool.file_backed || phys_pool.pins[idx])
+                    if (phys_pool.file_backed)
                     {
-                        /* Keep disk blocks reserved and preserve pages pinned by an imported GPU buffer. */
+                        /* Keep the file's disk blocks reserved. */
                         void *base = mmap( NULL, phys_pool.frame_size, PROT_READ | PROT_WRITE, MAP_SHARED,
                                 phys_pool.fd, (off_t)idx * phys_pool.frame_size );
                         if (base == MAP_FAILED) continue;
@@ -7887,10 +7906,12 @@ NTSTATUS gameos_free_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PTR
                         munmap( base, phys_pool.frame_size );
                     }
 #if defined(__linux__) && defined(FALLOC_FL_PUNCH_HOLE) && defined(FALLOC_FL_KEEP_SIZE)
-                    else
+                    else if (!phys_pool.pins[idx])
                         fallocate( phys_pool.fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
                                 (off_t)idx * phys_pool.frame_size, phys_pool.frame_size );
 #endif
+                    /* Mark the guest allocation freed. Reclaim any pinned
+                     * backing when the last alias releases it. */
                     phys_pool.bitmap[word] &= ~bit;
                     if (phys_pool.file_backed) phys_pool.next_hint = min( phys_pool.next_hint, idx );
                     if (phys_pool.allocated_pages) phys_pool.allocated_pages--;

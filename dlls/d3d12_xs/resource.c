@@ -262,9 +262,28 @@ static void xs_vai_remove(struct xs_va_index *ix, UINT64 base, UINT64 size, stru
 /* Newest registered range containing va, without the lock: a seqlock read. A walk that raced a writer may follow
  * stale links, so every index is bounded and the walk length is capped; such a walk is retried, and after a few
  * the lock is taken. ents is never freed while the index lives (see xs_vai_alloc_ent). */
+/* Per thread: the answers for recently looked-up addresses, valid while the index has not changed since (its
+ * change count). Only the exact address: another address in the same range can have a newer range of its own. */
+struct xs_vai_cache_ent
+{
+    const struct xs_va_index *ix;
+    LONG64 change;
+    UINT64 va, offset;
+    struct xs_resource *res;
+};
+static __thread struct xs_vai_cache_ent xs_vai_cache[64];
+
 static bool xs_vai_find_lockless(struct xs_va_index *ix, UINT64 va, UINT64 *offset_out, struct xs_resource **out)
 {
+    struct xs_vai_cache_ent *ce = &xs_vai_cache[(UINT32)((va * 0x9e3779b97f4a7c15ull) >> 58)];
     UINT32 attempt;
+
+    if (ce->ix == ix && ce->va == va && ce->change == ReadAcquire64(&ix->change))
+    {
+        if (ce->res && offset_out) *offset_out = ce->offset;
+        *out = ce->res;
+        return true;
+    }
 
     for (attempt = 0; attempt < 4; ++attempt)
     {
@@ -306,6 +325,11 @@ static bool xs_vai_find_lockless(struct xs_va_index *ix, UINT64 va, UINT64 *offs
         if (torn || ReadAcquire64(&ix->change) != before) continue;
         if (best && offset_out) *offset_out = best_off;
         *out = res;
+        ce->ix = ix;
+        ce->change = before;
+        ce->va = va;
+        ce->offset = best_off;
+        ce->res = best ? res : NULL;
         return true;
     }
     return false;

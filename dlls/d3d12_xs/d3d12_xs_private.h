@@ -1178,6 +1178,7 @@ struct xs_cmd_list
     UINT32                       gfx_host_constants[64];
     UINT8                        gfx_host_view_kind[64];
     UINT64                       gfx_host_view[64];
+    bool                         gfx_root_dedup;
     bool                         gfx_roots_clobbered;
     bool                         cmp_roots_clobbered;
     ID3D12Resource              *indirect_scratch;

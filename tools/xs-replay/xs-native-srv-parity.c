@@ -103,29 +103,29 @@ int main(int argc, char **argv)
     }
     else
     {
-        generation = heap->entries[0].native_srv_va_generation;
-        EXPECT(generation && heap->entries[SLOTS - 1].native_srv_va_generation == generation);
+        generation = heap->entries[0].native_buffer_va_generation;
+        EXPECT(generation && heap->entries[SLOTS - 1].native_buffer_va_generation == generation);
         CHECK(METHOD(device, 44, placed_fn)(device, va, &desc, D3D12_RESOURCE_STATE_COMMON,
                 NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&second));
         EXPECT(second->host_va && second->host_va != first->host_va);
         set_table(list, 0, table);
         EXPECT(heap->entries[0].staged_host_va == second->host_va
-                && heap->entries[0].native_srv_va_generation != generation);
+                && heap->entries[0].native_buffer_va_generation != generation);
         IUnknown_Release((IUnknown *)second);
         set_table(list, 0, table);
-        EXPECT(heap->entries[0].staged_host_va == first->host_va && heap->entries[0].native_srv_va_generation);
+        EXPECT(heap->entries[0].staged_host_va == first->host_va && heap->entries[0].native_buffer_va_generation);
 
         write_srv(heap, 0, va + WIDTH - RECORD, 2 * RECORD);
         set_table(list, 0, table);
-        EXPECT(!heap->entries[0].native_srv_va_generation && heap->entries[0].staged_host_sz == 2 * RECORD);
+        EXPECT(!heap->entries[0].native_buffer_va_generation && heap->entries[0].staged_host_sz == 2 * RECORD);
         EXPECT(heap->entries[0].staged_host_va - device->transient_gpu_va < device->transient_size);
         EXPECT(VirtualProtect(data + WIDTH, PAGE, PAGE_NOACCESS, &old_protection));
         set_table(list, 0, table);
-        EXPECT(!heap->entries[0].native_srv_va_generation && heap->entries[0].staged_host_sz == RECORD);
+        EXPECT(!heap->entries[0].native_buffer_va_generation && heap->entries[0].staged_host_sz == RECORD);
         EXPECT(heap->entries[0].staged_host_va == first->host_va + WIDTH - RECORD);
         EXPECT(VirtualProtect(data + WIDTH, PAGE, old_protection, &old_protection));
         set_table(list, 0, table);
-        EXPECT(!heap->entries[0].native_srv_va_generation && heap->entries[0].staged_host_sz == 2 * RECORD);
+        EXPECT(!heap->entries[0].native_buffer_va_generation && heap->entries[0].staged_host_sz == 2 * RECORD);
         printf("Native SRVs followed resource replacement and readable-tail changes\n");
     }
 

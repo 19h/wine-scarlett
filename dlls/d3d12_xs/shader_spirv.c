@@ -5772,6 +5772,31 @@ static void write_relative_vgpr(struct spv_ctx *c, UINT32 base, UINT32 offset, U
     }
 }
 
+static UINT32 emit_nonfinite_result(struct spv_ctx *c, UINT32 source, UINT32 result)
+{
+    UINT32 bits = emit_bitcast(c, c->t_u32, source);
+    UINT32 magnitude = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, bits, const_u32(c, 0x7fffffffu));
+    UINT32 nonfinite = emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, magnitude, const_u32(c, 0x7f800000u));
+    UINT32 nan = emit_binop(c, SpvOpBitwiseOr, c->t_u32, bits, const_u32(c, 0x00400000u));
+    return emit_triop(c, SpvOpSelect, c->t_f32, nonfinite, emit_bitcast(c, c->t_f32, nan), result);
+}
+
+static UINT32 emit_guest_fract(struct spv_ctx *c, UINT32 source, bool half)
+{
+    UINT32 result = emit_glsl1(c, GLSLstd450Fract, c->t_f32, source);
+    UINT32 bits = emit_bitcast(c, c->t_u32, result);
+    UINT32 threshold = const_u32(c, half ? 0x3f7ff000u : 0x3f800000u);
+    UINT32 below_one = const_f32_bits(c, half ? 0x3f7fe000u : 0x3f7fffffu);
+    UINT32 reaches_one = emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, bits, threshold);
+    UINT32 in_range = emit_binop(c, SpvOpULessThanEqual, c->t_bool, bits, const_u32(c, 0x3f800000u));
+
+    /* In the half case, cap at the midpoint that rounds to 1.0 when packed.
+     * Test the bits so a driver cannot turn the select into a NaN-skipping min. */
+    reaches_one = emit_binop(c, SpvOpLogicalAnd, c->t_bool, reaches_one, in_range);
+    result = emit_triop(c, SpvOpSelect, c->t_f32, reaches_one, below_one, result);
+    return emit_nonfinite_result(c, source, result);
+}
+
 static void emit_vop1_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 src0,
         UINT32 lit, UINT8 abs_m, UINT8 neg_m, UINT8 omod, bool clamp, UINT8 op_sel,
         const struct xs_gfx10_inst *in)
@@ -5960,7 +5985,7 @@ static void emit_vop1_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sr
         wr_v_f64(c, dst_v, emit_unop(c, SpvOpConvertUToF, ensure_f64_type(c), rd_op_u32(c, src0, lit)));
         break;
     case 0x20u: /* v_fract_f32 */
-        wr_v_f32(c, dst_v, apply_f32_omod_clamp(c, emit_glsl1(c, GLSLstd450Fract, c->t_f32, rd_op_f32(c, src0, lit, !!(abs_m & 1), !!(neg_m & 1))), omod, clamp));
+        wr_v_f32(c, dst_v, apply_f32_omod_clamp(c, emit_guest_fract(c, rd_op_f32(c, src0, lit, !!(abs_m & 1), !!(neg_m & 1)), false), omod, clamp));
         break;
     case 0x21u: /* v_trunc_f32 */
         wr_v_f32(c, dst_v, apply_f32_omod_clamp(c, emit_glsl1(c, GLSLstd450Trunc, c->t_f32, rd_op_f32(c, src0, lit, !!(abs_m & 1), !!(neg_m & 1))), omod, clamp));
@@ -6104,7 +6129,7 @@ static void emit_vop1_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sr
         break;
     case 0x5fu: /* v_fract_f16 */
         fa = rd_op_f16(c, src0, lit, !!(op_sel & 1), !!(abs_m & 1), !!(neg_m & 1));
-        wr_v_f16_half(c, dst_v, apply_f32_omod_clamp(c, emit_glsl1(c, GLSLstd450Fract, c->t_f32, fa), omod, clamp), !!(op_sel & 8));
+        wr_v_f16_half(c, dst_v, apply_f32_omod_clamp(c, emit_guest_fract(c, fa, true), omod, clamp), !!(op_sel & 8));
         break;
     case 0x60u: /* v_sin_f16 */
         fa = emit_binop(c, SpvOpFMul, c->t_f32, rd_op_f16(c, src0, lit, !!(op_sel & 1), !!(abs_m & 1), !!(neg_m & 1)), const_f32_bits(c, 0x40c90fdbu));

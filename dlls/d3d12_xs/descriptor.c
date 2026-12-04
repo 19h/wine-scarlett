@@ -459,6 +459,15 @@ static UINT32 xs_desc_install_twin_locked(struct xs_device *dev, struct xs_desc_
     if (host_idx >= (XS_DESC_NULL_PAGE << XS_DESC_PAGE_SHIFT))
         return XS_SLOT_META_RAW(elem_stride, sub_off, false);
 
+    /* The slot already names a twin of this view (the usual case: the same descriptor written again). A twin is
+     * immutable while a slot names it, and only a write of this slot changes what it names, so no lock is
+     * needed to see that nothing changes. */
+    {
+        UINT32 cur = __atomic_load_n(&dst_heap->typed_twin_slot[host_idx], __ATOMIC_ACQUIRE);
+        if (cur && xs_typed_view_equal(view, &dst_heap->typed_twins[cur].view))
+            return XS_SLOT_META_TYPED(elem_stride, sub_off, cur, typed_tclass);
+    }
+
     bucket = xs_typed_view_hash(view);
 
     /* A shared twin is immutable until no primary names it and the GPU has finished with it. */

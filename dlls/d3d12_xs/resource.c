@@ -2306,7 +2306,8 @@ void xs_resource_track_static_upload(struct xs_resource *r)
 struct xs_static_upload_scan
 {
     SRWLOCK lock;
-    struct xs_resource *next;
+    struct xs_resource **list; /* each holds a reference for the scan */
+    UINT32 count, next;
     UINT32 total, changed;
     UINT64 bytes;
 };
@@ -2322,9 +2323,9 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
     {
         struct xs_resource *r;
         AcquireSRWLockExclusive(&scan->lock);
-        for (count = 0; count < ARRAY_SIZE(views) && (r = scan->next); ++count)
+        for (count = 0; count < ARRAY_SIZE(views) && scan->next < scan->count; ++count)
         {
-            scan->next = r->static_upload_next;
+            r = scan->list[scan->next++];
             views[count] = r;
             ranges[count].address = (UINT_PTR)r->cpu_ptr;
             ranges[count].size = r->desc.Width;
@@ -2359,19 +2360,36 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
     ReleaseSRWLockExclusive(&scan->lock);
 }
 
-static void xs_sync_static_upload_views(struct xs_device *dev)
+/* dev->lock held: a referenced copy of the list, so that the scan runs without the lock. Only the scan writes a
+ * view's checksum and its upload from title memory (binds copy the same bytes), and a view keeps its title
+ * address and upload mapping for its lifetime. */
+static UINT32 xs_static_upload_snapshot_locked(struct xs_device *dev, struct xs_resource ***out, UINT64 *bytes)
 {
-    struct xs_static_upload_scan scan = { SRWLOCK_INIT, dev->static_upload_views };
+    struct xs_resource *r, **list;
+    UINT32 n = 0;
+
+    *out = NULL;
+    *bytes = dev->static_upload_bytes;
+    for (r = dev->static_upload_views; r; r = r->static_upload_next) ++n;
+    if (!n || !(list = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)n * sizeof(*list)))) return 0;
+    n = 0;
+    for (r = dev->static_upload_views; r; r = r->static_upload_next)
+        if (xs_try_addref_locked(&r->hdr)) list[n++] = r;
+    *out = list;
+    return n;
+}
+
+static void xs_sync_static_upload_views(struct xs_device *dev, struct xs_resource **list, UINT32 n, UINT64 total_bytes)
+{
+    struct xs_static_upload_scan scan = { SRWLOCK_INIT, list, n };
     PTP_WORK work = NULL;
     UINT32 helpers = 0, i;
 
-    /* dev->lock pins the views until every reader finishes. The submitting thread
-     * drains the same list, including when no pool thread is available. Each
-     * submission rehashes the whole set while recording threads wait for
-     * dev->lock, so spread it over one helper per 8 MiB. */
-    if (dev->static_upload_bytes >= 4 * 1024 * 1024)
+    /* The submitting thread drains the same list, including when no pool thread
+     * is available. Spread the rehash over one helper per 8 MiB. */
+    if (total_bytes >= 4 * 1024 * 1024)
     {
-        helpers = (UINT32)min(dev->static_upload_bytes / (8 * 1024 * 1024) + 1, 11);
+        helpers = (UINT32)min(total_bytes / (8 * 1024 * 1024) + 1, 11);
         work = CreateThreadpoolWork(xs_scan_static_upload_views, &scan, NULL);
     }
     if (work)
@@ -2385,6 +2403,7 @@ static void xs_sync_static_upload_views(struct xs_device *dev)
     if (scan.total && !(dev->dbg_present_count % 100) && XS_GETENV("XS_WATCH_TIMING"))
         WARN("STATIC_VIEW_UPLOAD f=%I64u views=%u bytes=%I64u changed=%u\n",
                 dev->dbg_present_count, scan.total, scan.bytes, scan.changed);
+    for (i = 0; i < n; ++i) IUnknown_Release((IUnknown *)list[i]);
 }
 
 /* Single-pass adaptive flush for CPU-backed CreatePlacedResourceX / CreatePlacedRawSRV/UAVX resources:
@@ -2403,8 +2422,21 @@ UINT32 xs_device_collect_dirty_placed_resources(struct xs_device *dev, struct xs
     if (!dev) return 0;
     now_ms = GetTickCount64();
 
+    /* Static views are rehashed in full at every sync: outside dev->lock, which every
+     * recording thread needs. */
+    if (dev->static_upload_views)
+    {
+        struct xs_resource **list;
+        UINT64 bytes;
+        UINT32 n;
+        xs_dev_lock_enter(&dev->lock);
+        n = xs_static_upload_snapshot_locked(dev, &list, &bytes);
+        LeaveCriticalSection(&dev->lock);
+        if (n) xs_sync_static_upload_views(dev, list, n, bytes);
+        if (list) HeapFree(GetProcessHeap(), 0, list);
+    }
+
     xs_dev_lock_enter(&dev->lock);
-    if (dev->static_upload_views) xs_sync_static_upload_views(dev);
     va_n = dev->va_count;
     cold_start = va_n ? (dev->placed_cold_cursor % va_n) : 0;
 

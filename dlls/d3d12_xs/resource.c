@@ -2413,14 +2413,90 @@ static void xs_sync_static_upload_views(struct xs_device *dev, struct xs_resourc
  *   gives them back with xs_device_release_dirty_tex_refs once the submission carrying the upload has its epoch).
  * - Hot resources (dirty, never uploaded, linear video planes, or modified within 3s) are checked immediately;
  *   cold static resources are swept round-robin (128 slots/submit) so 40k+ loaded 3D assets stay O(1) fast! */
+/* Whether xs_check_dirty_placed_tex_locked would look at the contents of this texture now: the same rules, minus
+ * the work. */
+static bool xs_texture_check_due(const struct xs_resource *res, ULONGLONG now_ms, bool is_hot, bool in_cold_win)
+{
+    if (res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return false;
+    if (!res->is_tiled && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && res->desc.MipLevels == 1
+            && res->desc.DepthOrArraySize == 1
+            && (res->desc.Format == DXGI_FORMAT_R8_UNORM || res->desc.Format == DXGI_FORMAT_A8_UNORM))
+        return true;
+    if (res->cpu_dirty) return true;
+    if (!is_hot) return in_cold_win;
+    return !res->last_scan_ms || now_ms - res->last_scan_ms >= (res->is_tiled ? 64u : 16u);
+}
+
+/* Texture contents are hashed outside dev->lock, on several threads: each candidate holds a reference, and only
+ * the collect (serialized by xs_collect_lock) writes the scan state of a placed texture. */
+struct xs_texture_check
+{
+    SRWLOCK lock;
+    struct xs_resource **cand;
+    bool *hot;
+    UINT32 count, next;
+    ULONGLONG now_ms;
+    struct xs_dirty_tex_item *out;
+    UINT32 n_dirty, cap;
+};
+
+static void CALLBACK xs_texture_check_proc(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
+{
+    struct xs_texture_check *c = context;
+    for (;;)
+    {
+        struct xs_dirty_tex_item item;
+        struct xs_resource *res;
+        UINT32 n = 0;
+        bool hot;
+        AcquireSRWLockExclusive(&c->lock);
+        if (c->next >= c->count)
+        {
+            ReleaseSRWLockExclusive(&c->lock);
+            break;
+        }
+        res = c->cand[c->next];
+        hot = c->hot[c->next++];
+        ReleaseSRWLockExclusive(&c->lock);
+        xs_check_dirty_placed_tex_locked(res, c->now_ms, hot, !hot, &item, &n, 1);
+        if (!n) continue;
+        AcquireSRWLockExclusive(&c->lock);
+        if (c->n_dirty < c->cap)
+        {
+            c->out[c->n_dirty++] = item;
+            n = 0;
+        }
+        ReleaseSRWLockExclusive(&c->lock);
+        /* no room this time: it is still dirty at the next sync */
+        if (n) IUnknown_Release((IUnknown *)item.res);
+    }
+}
+
+static SRWLOCK xs_collect_lock = SRWLOCK_INIT;
+
+static UINT32 xs_device_collect_dirty_placed_resources_inner(struct xs_device *dev,
+        struct xs_dirty_tex_item *out_texs, UINT32 cap);
+
 UINT32 xs_device_collect_dirty_placed_resources(struct xs_device *dev, struct xs_dirty_tex_item *out_texs, UINT32 cap)
 {
-    UINT32 i, n_dirty = 0;
+    UINT32 n;
+    AcquireSRWLockExclusive(&xs_collect_lock);
+    n = xs_device_collect_dirty_placed_resources_inner(dev, out_texs, cap);
+    ReleaseSRWLockExclusive(&xs_collect_lock);
+    return n;
+}
+
+static UINT32 xs_device_collect_dirty_placed_resources_inner(struct xs_device *dev,
+        struct xs_dirty_tex_item *out_texs, UINT32 cap)
+{
+    struct xs_texture_check check;
+    UINT32 i, n_dirty = 0, n_cand = 0, cand_cap = 0;
     UINT32 va_n, cold_start;
     ULONGLONG now_ms;
 
     if (!dev) return 0;
     now_ms = GetTickCount64();
+    memset(&check, 0, sizeof(check));
 
     /* Static views are rehashed in full at every sync: outside dev->lock, which every
      * recording thread needs. */
@@ -2439,6 +2515,11 @@ UINT32 xs_device_collect_dirty_placed_resources(struct xs_device *dev, struct xs
     xs_dev_lock_enter(&dev->lock);
     va_n = dev->va_count;
     cold_start = va_n ? (dev->placed_cold_cursor % va_n) : 0;
+    if (out_texs && va_n && (check.cand = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)va_n * (sizeof(*check.cand) + 1))))
+    {
+        check.hot = (bool *)(check.cand + va_n);
+        cand_cap = va_n;
+    }
 
     for (i = 0; i < va_n; ++i)
     {
@@ -2454,6 +2535,16 @@ UINT32 xs_device_collect_dirty_placed_resources(struct xs_device *dev, struct xs
                 || (res->last_change_ms && (now_ms - res->last_change_ms) < 3000ull);
         in_cold_win = !is_hot && (((i + va_n - cold_start) % va_n) < 128u);
 
+        /* textures due for a look are hashed below, without the lock */
+        if (n_cand < cand_cap && xs_texture_check_due(res, now_ms, is_hot, in_cold_win))
+        {
+            if (xs_try_addref_locked(&res->hdr))
+            {
+                check.cand[n_cand] = res;
+                check.hot[n_cand++] = is_hot;
+            }
+            continue;
+        }
         xs_check_dirty_placed_tex_locked(res, now_ms, is_hot, in_cold_win, out_texs, &n_dirty, cap);
     }
 
@@ -2495,6 +2586,29 @@ UINT32 xs_device_collect_dirty_placed_resources(struct xs_device *dev, struct xs
     }
 
     LeaveCriticalSection(&dev->lock);
+
+    if (n_cand)
+    {
+        PTP_WORK work = NULL;
+        UINT32 helpers = min(n_cand / 32, 7);
+        InitializeSRWLock(&check.lock);
+        check.count = n_cand;
+        check.now_ms = now_ms;
+        check.out = out_texs;
+        check.n_dirty = n_dirty;
+        check.cap = cap;
+        if (helpers && (work = CreateThreadpoolWork(xs_texture_check_proc, &check, NULL)))
+            for (i = 0; i < helpers; ++i) SubmitThreadpoolWork(work);
+        xs_texture_check_proc(NULL, &check, NULL);
+        if (work)
+        {
+            WaitForThreadpoolWorkCallbacks(work, FALSE);
+            CloseThreadpoolWork(work);
+        }
+        n_dirty = check.n_dirty;
+        for (i = 0; i < n_cand; ++i) IUnknown_Release((IUnknown *)check.cand[i]);
+    }
+    if (check.cand) HeapFree(GetProcessHeap(), 0, check.cand);
     return n_dirty;
 }
 

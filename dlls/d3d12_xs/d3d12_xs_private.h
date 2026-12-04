@@ -1418,6 +1418,7 @@ HRESULT xs_resource_create_placed(struct xs_device *dev, struct xs_heap *heap, U
         const D3D12_CLEAR_VALUE *clear_val, REFIID riid, void **out);
 struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va,
         const D3D12_RESOURCE_DESC *rdesc, DXGI_FORMAT view_fmt, UINT32 req_base_mip);
+struct xs_resource *xs_resource_get_or_create_sparse_srv(struct xs_device *dev, UINT64 va, UINT64 size);
 void xs_device_release_raw_placed_resources(struct xs_device *dev);
 void xs_device_sweep_host_copies(struct xs_device *dev);
 void xs_device_stop_host_sweep(struct xs_device *dev);
@@ -1542,6 +1543,7 @@ void xs_sparse_init(struct xs_device *dev);
 bool xs_sparse_finish(struct xs_device *dev);
 void xs_sparse_destroy(struct xs_device *dev);
 bool xs_sparse_create_buffer(struct xs_resource *res, const D3D12_RESOURCE_DESC *desc);
+bool xs_sparse_supports_srv_range(struct xs_device *dev, UINT64 offset, UINT64 size);
 void xs_sparse_detach(struct xs_device *dev, struct xs_sparse_view *view);
 void xs_sparse_release(struct xs_device *dev, struct xs_sparse_view *view);
 bool xs_sparse_prepare(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, bool *recorded);

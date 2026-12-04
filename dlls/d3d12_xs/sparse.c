@@ -93,6 +93,7 @@ struct xs_sparse_state
     LONG failed;
     BYTE snapshot[XS_SPARSE_TILE];
     HRESULT (CDECL *create)(ID3D12Device *, uint64_t, uint64_t, struct vkd3d_sparse_buffer *, ID3D12Resource **);
+    BOOL (CDECL *supports_srv_range)(ID3D12Device *, uint64_t, uint64_t);
     HRESULT (CDECL *bind)(ID3D12CommandQueue *, unsigned int, const VkSparseBufferMemoryBindInfo *);
     HRESULT (CDECL *buffer_memory)(ID3D12Resource *, uint32_t, VkDeviceMemory *);
     LONG (WINAPI *gameos)(ULONG, void *, ULONG, void *, ULONG);
@@ -111,6 +112,7 @@ void xs_sparse_init(struct xs_device *dev)
     if (!(backend = GetModuleHandleW(L"wined3d.dll")) || !(ntdll = GetModuleHandleW(L"ntdll.dll"))) return;
     if (!(state = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*state)))) return;
     state->create = (void *)GetProcAddress(backend, "vkd3d_create_sparse_buffer_window");
+    state->supports_srv_range = (void *)GetProcAddress(backend, "vkd3d_supports_raw_buffer_srv_range");
     state->bind = (void *)GetProcAddress(backend, "vkd3d_queue_bind_sparse_buffers");
     state->buffer_memory = (void *)GetProcAddress(backend, "vkd3d_get_sparse_buffer_memory");
     state->gameos = (void *)GetProcAddress(ntdll, "NtDirectGraphicsCall");
@@ -353,12 +355,20 @@ static struct xs_sparse_mapping *xs_sparse_acquire(struct xs_sparse_state *state
     return map;
 }
 
+bool xs_sparse_supports_srv_range(struct xs_device *dev, UINT64 offset, UINT64 size)
+{
+    struct xs_sparse_state *state = dev->sparse;
+
+    return state && state->supports_srv_range && state->supports_srv_range(dev->host_dev0, offset, size);
+}
+
 bool xs_sparse_create_buffer(struct xs_resource *res, const D3D12_RESOURCE_DESC *desc)
 {
     struct xs_sparse_state *state = res->dev->sparse;
     struct xs_sparse_view *view;
 
-    if (!state || desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || (res->xbox_va & 511)
+    if (!state || desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+            || (res->xbox_va % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)
             || !(view = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*view)))) return false;
     if (!(view->mapping = xs_sparse_acquire(state, res->xbox_va, desc->Width, true))
             || FAILED(state->create(res->dev->host_dev0, desc->Width, view->mapping->lease.offset,

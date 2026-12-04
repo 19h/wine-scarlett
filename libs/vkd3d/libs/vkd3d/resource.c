@@ -3094,6 +3094,16 @@ static VkDeviceSize vkd3d_get_required_texel_buffer_alignment(const struct d3d12
     return vk_info->device_limits.minTexelBufferOffsetAlignment;
 }
 
+BOOL vkd3d_supports_raw_buffer_srv_range(ID3D12Device *iface, uint64_t offset, uint64_t size)
+{
+    const struct d3d12_device *device = unsafe_impl_from_ID3D12Device9((ID3D12Device9 *)iface);
+    const struct vkd3d_format *format = vkd3d_get_format(device, DXGI_FORMAT_R32_UINT, false);
+
+    return format && !(offset % vkd3d_get_required_texel_buffer_alignment(device, format))
+            && size && !(size % format->byte_count)
+            && size / format->byte_count <= device->vk_info.device_limits.maxTexelBufferElements;
+}
+
 /* Buffer views: descriptors of the same buffer range are written over and over (a guest descriptor heap is
  * mirrored slot by slot), and creating and destroying a VkBufferView costs the driver an allocation each time.
  * A view whose last descriptor goes away is kept here for an identical view; a collision destroys the older one.

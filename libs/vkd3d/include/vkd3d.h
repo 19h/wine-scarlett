@@ -462,6 +462,7 @@ VKD3D_API HRESULT vkd3d_create_sparse_buffer(ID3D12Device *device, uint64_t size
  * Bind offsets are relative to the sparse buffer, including the prefix. */
 VKD3D_API HRESULT vkd3d_create_sparse_buffer_window(ID3D12Device *device, uint64_t size,
         uint64_t offset, struct vkd3d_sparse_buffer *sparse, ID3D12Resource **resource);
+VKD3D_API BOOL vkd3d_supports_raw_buffer_srv_range(ID3D12Device *device, uint64_t offset, uint64_t size);
 /* Query the actual backing of a placed buffer at the start of a device-local
  * heap. The caller retains the placed buffer while aliases use that memory. */
 VKD3D_API HRESULT vkd3d_get_sparse_buffer_memory(ID3D12Resource *buffer, uint32_t memory_type_bits,

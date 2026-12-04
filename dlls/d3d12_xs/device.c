@@ -2008,12 +2008,12 @@ static DWORD WINAPI xs_stall_watchdog_proc(void *arg)
     return 0;
 }
 
-static void xs_device_enqueue_ring(struct xs_device *dev, struct xs_pso *p, UINT32 ring_idx, bool wake_all)
+static bool xs_device_enqueue_ring(struct xs_device *dev, struct xs_pso *p, UINT32 ring_idx, bool wake_all)
 {
     UINT32 next_tail, max_cap;
     if (!dev || !p || ring_idx >= ARRAY_SIZE(dev->precompile_rings)
             || InterlockedCompareExchange(&dev->precompile_stop, 0, 0))
-        return;
+        return false;
 
     max_cap = (ring_idx == 2u || ring_idx == 3u) ? 65536u : 32768u;
 
@@ -2026,7 +2026,7 @@ static void xs_device_enqueue_ring(struct xs_device *dev, struct xs_pso *p, UINT
         if (!dev->precompile_rings[ring_idx].items)
         {
             LeaveCriticalSection(&dev->precompile_lock);
-            return;
+            return false;
         }
         dev->precompile_rings[ring_idx].cap = init_cap;
     }
@@ -2055,13 +2055,13 @@ static void xs_device_enqueue_ring(struct xs_device *dev, struct xs_pso *p, UINT
             else
             {
                 LeaveCriticalSection(&dev->precompile_lock);
-                return;
+                return false;
             }
         }
         else
         {
             LeaveCriticalSection(&dev->precompile_lock);
-            return;
+            return false;
         }
     }
     xs_pso_AddRef(p);
@@ -2073,6 +2073,7 @@ static void xs_device_enqueue_ring(struct xs_device *dev, struct xs_pso *p, UINT
     else
         WakeConditionVariable(&dev->precompile_cv);
     LeaveCriticalSection(&dev->precompile_lock);
+    return true;
 }
 
 bool xs_device_ensure_indirect_clamp(struct xs_device *dev)
@@ -2674,8 +2675,23 @@ static void xs_device_enqueue_precompile(struct xs_device *dev, struct xs_pso *p
      * disk cache makes that cheap from the second run on. XS_PRECOMPILE=1: build mesh and compute pipelines
      * speculatively while loading, as before. */
     static int on = -1;
+
+    if (!dev || !p) return;
+
+    /* A scene builds its head blend-shape mapping once. Start that pipeline at
+     * creation so it has a chance to finish before the first dispatch. */
+    if (p->is_compute && xs_blob_find(&p->cs, "CS_ComputeBlendshapeMappings_"))
+    {
+        if (xs_device_enqueue_ring(dev, p, 0u, false))
+        {
+            InterlockedExchange(&p->urgent_queued, 1);
+            TRACE("Queued head blend-shape mapping pipeline %p at creation.\n", p);
+        }
+        return;
+    }
+
     if (on < 0) on = getenv("XS_PRECOMPILE") ? 1 : 0;
-    if (!on || !dev || !p || InterlockedCompareExchange(&dev->in_3d_world, 0, 0))
+    if (!on || InterlockedCompareExchange(&dev->in_3d_world, 0, 0))
         return;
     /* Only speculatively warm mesh & compute PSOs during loading; regular graphics PSOs
      * compile on first use in <20ms via URGENT rings without bloating the 84k queue. */

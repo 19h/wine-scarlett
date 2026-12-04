@@ -855,6 +855,15 @@ HRESULT xg_compute_plane_layout(XG_RESOURCE_DIMENSION dim, UINT32 width, UINT32 
                         for (x = 0; x < bit; ++x)
                             swiz->pat_x[bit + x] = swiz->pat_x[x] ^ mask;
                     }
+                    /* Each output bit is linear in the input bits. For a step
+                     * from n to n+1, the changed input bits extend through
+                     * the lowest set bit of n+1. The equations use 16 bits. */
+                    for (bit = 0; bit < ARRAY_SIZE(swiz->xor_y_step); ++bit)
+                    {
+                        UINT32 changed = (2u << bit) - 1;
+                        swiz->xor_tile_x_step[bit] = eval_xor_offset(pat, block_log2, changed * bw, 0, 0);
+                        swiz->xor_y_step[bit] = eval_xor_offset(pat, block_log2, 0, changed, 0);
+                    }
                 }
             }
             else if (samples == 1)
@@ -1315,6 +1324,8 @@ HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_
         UINT32 console = swiz->is_series_x ? 1u : 0u;
         const UINT16 (*xor_pat)[3] = (swiz->is_xor && swiz->xor_family >= 0)
                 ? g_xor_patterns[console][swiz->xor_family][bpe_log2] : NULL;
+        UINT32 first_x = xor_pat && tx >= bw
+                ? eval_xor_offset(xor_pat, swiz->block_log2, tx - tx % bw, 0, 0) : 0;
 
         for (z = 0; z < depth; ++z)
         {
@@ -1324,6 +1335,7 @@ HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_
             UINT64 mip_off = ml->IsMipTail ? 0ull : ml->OffsetBytes;
             UINT64 slice_base = swiz->base_offset + (UINT64)slice_idx * swiz->slice_size + mip_off;
             BYTE *lin_slice = lin + (UINT64)z * slice_pitch;
+            UINT32 row_xor = xor_pat ? eval_xor_offset(xor_pat, swiz->block_log2, 0, ty, cur_z) : 0;
 
             for (y = 0; y < ml->HeightElements; ++y)
             {
@@ -1332,6 +1344,7 @@ HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_
                 UINT64 row_block_base = slice_base + (((UINT64)by * pitch_blocks) << swiz->block_log2);
                 UINT32 y_pat = xor_pat ? 0u : (swiz->pat_y[sy % bh] | swiz->pat_z[z_in]);
                 BYTE *lin_row = lin_slice + (UINT64)y * row_pitch;
+                UINT32 column_xor = first_x;
 
                 for (x = 0; x < ml->WidthElements;)
                 {
@@ -1339,8 +1352,7 @@ HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_
                     UINT32 bx = sx / bw;
                     UINT32 first = sx % bw;
                     UINT32 count = min(bw - first, ml->WidthElements - x);
-                    UINT32 term = xor_pat ? eval_xor_offset(xor_pat, swiz->block_log2,
-                            sx - first, sy, cur_z) : y_pat;
+                    UINT32 term = xor_pat ? row_xor ^ column_xor : y_pat;
                     BYTE *tile = tiled + row_block_base + ((UINT64)bx << swiz->block_log2);
                     BYTE *linear = lin_row + (UINT64)x * bpe;
                     const UINT32 *offsets = swiz->pat_x + first;
@@ -1353,8 +1365,10 @@ HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_
                         case 16: copy_tile_span(linear, tile, offsets, term, count, 16, detile); break;
                         default: copy_tile_span(linear, tile, offsets, term, count, bpe, detile); break;
                     }
+                    if (xor_pat) column_xor ^= swiz->xor_tile_x_step[ctz_u32((bx + 1) | 0x8000u)];
                     x += count;
                 }
+                if (xor_pat) row_xor ^= swiz->xor_y_step[ctz_u32((sy + 1) | 0x8000u)];
             }
         }
     }

@@ -37,6 +37,13 @@ static inline bool is_cpu_accessible_heap(const D3D12_HEAP_PROPERTIES *propertie
     return true;
 }
 
+static inline bool is_gpu_upload_heap(const D3D12_HEAP_PROPERTIES *properties)
+{
+    return properties->Type == D3D12_HEAP_TYPE_CUSTOM
+            && properties->MemoryPoolPreference == D3D12_MEMORY_POOL_L1
+            && properties->CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
+}
+
 static HRESULT vkd3d_select_memory_type(struct d3d12_device *device, uint32_t memory_type_mask,
         const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags, unsigned int *type_index)
 {
@@ -79,6 +86,12 @@ static HRESULT vkd3d_select_memory_type(struct d3d12_device *device, uint32_t me
             break;
 
         case D3D12_HEAP_TYPE_CUSTOM:
+            if (is_gpu_upload_heap(heap_properties) && !d3d12_device_is_uma(device, NULL))
+            {
+                flags[count++] = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                        | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+                break;
+            }
             if (heap_properties->MemoryPoolPreference == D3D12_MEMORY_POOL_UNKNOWN
                     || (heap_properties->MemoryPoolPreference == D3D12_MEMORY_POOL_L1
                     && (is_cpu_accessible_heap(heap_properties) || d3d12_device_is_uma(device, NULL))))
@@ -178,7 +191,7 @@ static HRESULT vkd3d_allocate_device_memory(struct d3d12_device *device,
 
         /* WDDM-equivalent VRAM spill fallback: if DEVICE_LOCAL allocation fails under VRAM
          * pressure, retry on a compatible non-DEVICE_LOCAL (system RAM) memory type. */
-        if (orig_flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+        if ((orig_flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && !is_gpu_upload_heap(heap_properties))
         {
             VkMemoryPropertyFlags req_flags = orig_flags & ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
             uint32_t fi;
@@ -540,6 +553,13 @@ static HRESULT validate_heap_desc(const D3D12_HEAP_DESC *desc, const struct d3d1
     if (!resource && desc->Flags & D3D12_HEAP_FLAG_ALLOW_DISPLAY)
     {
         WARN("D3D12_HEAP_FLAG_ALLOW_DISPLAY is only for committed resources.\n");
+        return E_INVALIDARG;
+    }
+
+    if (is_gpu_upload_heap(&desc->Properties) && (desc->Flags & (D3D12_HEAP_FLAG_SHARED
+            | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER | D3D12_HEAP_FLAG_ALLOW_DISPLAY)))
+    {
+        WARN("Unsupported flags %#x for a write-combined L1 heap.\n", desc->Flags);
         return E_INVALIDARG;
     }
 
@@ -2083,8 +2103,9 @@ HRESULT d3d12_resource_validate_desc(const D3D12_RESOURCE_DESC1 *desc, struct d3
 static bool d3d12_resource_validate_heap_properties(const struct d3d12_resource *resource,
         const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_RESOURCE_STATES initial_state)
 {
-    if (heap_properties->Type == D3D12_HEAP_TYPE_UPLOAD
-            || heap_properties->Type == D3D12_HEAP_TYPE_READBACK)
+    bool upload = heap_properties->Type == D3D12_HEAP_TYPE_UPLOAD || is_gpu_upload_heap(heap_properties);
+
+    if (upload || heap_properties->Type == D3D12_HEAP_TYPE_READBACK)
     {
         if (d3d12_resource_is_texture(resource))
         {
@@ -2099,9 +2120,9 @@ static bool d3d12_resource_validate_heap_properties(const struct d3d12_resource 
         }
     }
 
-    if (heap_properties->Type == D3D12_HEAP_TYPE_UPLOAD && initial_state != D3D12_RESOURCE_STATE_GENERIC_READ)
+    if (upload && initial_state != D3D12_RESOURCE_STATE_GENERIC_READ)
     {
-        WARN("For D3D12_HEAP_TYPE_UPLOAD the state must be D3D12_RESOURCE_STATE_GENERIC_READ.\n");
+        WARN("Upload buffers must start in D3D12_RESOURCE_STATE_GENERIC_READ.\n");
         return false;
     }
     if (heap_properties->Type == D3D12_HEAP_TYPE_READBACK && initial_state != D3D12_RESOURCE_STATE_COPY_DEST)

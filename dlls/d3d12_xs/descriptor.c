@@ -2165,12 +2165,11 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
             && (desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
             && h->host_num_descs == XS_DESC_HEAP_HOST_MAX)
     {
-        D3D12_HEAP_PROPERTIES hp;
-        D3D12_RESOURCE_DESC rd;
-        D3D12_RANGE rr = {0, 0};
-        memset(&hp, 0, sizeof(hp));
-        hp.Type = D3D12_HEAP_TYPE_UPLOAD;
-        memset(&rd, 0, sizeof(rd));
+        const char *option = XS_GETENV("XS_LOCAL_DESC_METADATA");
+        bool try_local = option && !strcmp(option, "1");
+        bool local;
+        D3D12_RESOURCE_DESC rd = {0};
+        void *mapped;
         rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
         rd.Width = (UINT64)XS_DESC_STRIDE_ELEMS * 4ull;
         rd.Height = 1;
@@ -2178,13 +2177,17 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
         rd.MipLevels = 1;
         rd.SampleDesc.Count = 1;
         rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        if (SUCCEEDED(ID3D12Device2_CreateCommittedResource(dev->host_dev, &hp, D3D12_HEAP_FLAG_NONE,
-                &rd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&h->stride_buf))
-                && SUCCEEDED(ID3D12Resource_Map(h->stride_buf, 0, &rr, (void **)&h->stride_ptr)))
+        /* Lookup results feed subsequent shader resource loads. Keep this table
+         * near the GPU while retaining in-place publication by the CPU. */
+        local = try_local && xs_create_shader_upload(dev, &rd, true, &h->stride_buf, &mapped);
+        if (local || xs_create_shader_upload(dev, &rd, false, &h->stride_buf, &mapped))
         {
             D3D12_SHADER_RESOURCE_VIEW_DESC ssrv;
             D3D12_CPU_DESCRIPTOR_HANDLE shdst;
             UINT32 si;
+            h->stride_ptr = mapped;
+            if (try_local)
+                WARN("Shader descriptor metadata uses %s memory.\n", local ? "CPU-mapped device-local" : "system");
             for (si = 0; si < XS_DESC_STRIDE_SLOT; ++si)
                 h->stride_ptr[si] = 4u;
             for (si = 0; si < XS_DESC_MAX_XBOX_PAGES; ++si)
@@ -2238,12 +2241,6 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
             ssrv.Buffer.NumElements = XS_DESC_STRIDE_ELEMS;
             shdst.ptr = h->host_cpu_start.ptr + (SIZE_T)XS_DESC_STRIDE_SLOT * h->host_inc;
             ID3D12Device2_CreateShaderResourceView(dev->host_dev, h->stride_buf, &ssrv, shdst);
-        }
-        else if (h->stride_buf)
-        {
-            ID3D12Resource_Release(h->stride_buf);
-            h->stride_buf = NULL;
-            h->stride_ptr = NULL;
         }
     }
 

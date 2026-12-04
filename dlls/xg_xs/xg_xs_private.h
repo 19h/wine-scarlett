@@ -339,6 +339,8 @@ struct xg_plane_swizzle
     UINT32                pat_x[256];
     UINT32                pat_y[256];
     UINT32                pat_z[64];
+    UINT16                xor_tile_x_step[16]; /* XOR deltas for advancing to the next tile column */
+    UINT16                xor_y_step[16];     /* XOR deltas for advancing to the next element row */
     UINT32                pat_mask_x;
     UINT32                pat_mask_y;
     UINT32                pat_mask_z;

@@ -666,25 +666,43 @@ static struct xs_h128 xs_hash128(void *dst, const void *src, UINT64 len)
 }
 /* [stage-shared-end] */
 
+bool xs_create_shader_upload(struct xs_device *dev, const D3D12_RESOURCE_DESC *desc, bool device_local,
+        ID3D12Resource **buffer, void **mapped)
+{
+    static const D3D12_HEAP_PROPERTIES system = {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1};
+    static const D3D12_HEAP_PROPERTIES local = {D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
+            D3D12_MEMORY_POOL_L1, 1, 1};
+    ID3D12Resource *resource = NULL;
+    void *ptr = NULL;
+    HRESULT hr = xs_dbg_ccr(__LINE__, dev, device_local ? &local : &system, D3D12_HEAP_FLAG_NONE, desc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&resource);
+
+    if (FAILED(hr)) return false;
+    if (FAILED(ID3D12Resource_Map(resource, 0, NULL, &ptr)) || !ptr)
+    {
+        ID3D12Resource_Release(resource);
+        return false;
+    }
+    *buffer = resource;
+    *mapped = ptr;
+    return true;
+}
+
 static bool ensure_transient_ring_locked(struct xs_device *dev)
 {
-    D3D12_HEAP_PROPERTIES hp;
-    D3D12_RESOURCE_DESC rd;
+    static const UINT sizes_mib[] = {512, 256, 64};
+    D3D12_RESOURCE_DESC rd = {0};
     void *mapped = NULL;
-    HRESULT hr;
+    const char *local_ring;
+    bool device_local = false;
+    UINT i;
 
     if (dev->transient_buf) return true;
     if (!dev->host_dev) return false;
 
-    memset(&hp, 0, sizeof(hp));
-    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
-    hp.CreationNodeMask = 1;
-    hp.VisibleNodeMask = 1;
-
-    memset(&rd, 0, sizeof(rd));
+    local_ring = XS_GETENV("XS_LOCAL_SHADER_RING");
     rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    rd.Alignment = 0;
-    rd.Width = 512ull * 1024 * 1024;
+    rd.Width = (UINT64)sizes_mib[0] << 20;
     rd.Height = 1;
     rd.DepthOrArraySize = 1;
     rd.MipLevels = 1;
@@ -692,33 +710,29 @@ static bool ensure_transient_ring_locked(struct xs_device *dev)
     rd.SampleDesc.Count = 1;
     rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 
-    hr = xs_dbg_ccr(__LINE__, dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
-            D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&dev->transient_buf);
-    if (FAILED(hr) || !dev->transient_buf)
+    /* Root buffers backed by the ring can be read on the card after one CPU
+     * write through ReBAR. Guest memory and the existing queue epochs still
+     * control when each slot is filled and when it can be reused. */
+    if (local_ring && !strcmp(local_ring, "1"))
     {
-        /* Fallback to 256 MiB then 64 MiB if 512 MiB upload allocation is declined */
-        rd.Width = 256ull * 1024 * 1024;
-        hr = xs_dbg_ccr(__LINE__, dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
-                D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&dev->transient_buf);
+        device_local = xs_create_shader_upload(dev, &rd, true, &dev->transient_buf, &mapped);
     }
-    if (FAILED(hr) || !dev->transient_buf)
+    if (!device_local)
     {
-        rd.Width = 64ull * 1024 * 1024;
-        hr = xs_dbg_ccr(__LINE__, dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
-                D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&dev->transient_buf);
-        if (FAILED(hr) || !dev->transient_buf)
+        for (i = 0; i < ARRAY_SIZE(sizes_mib); ++i)
         {
-            WARN("Failed to create transient UMA staging buffer hr=%#x\n", (unsigned)hr);
+            rd.Width = (UINT64)sizes_mib[i] << 20;
+            if (xs_create_shader_upload(dev, &rd, false, &dev->transient_buf, &mapped)) break;
+        }
+        if (i == ARRAY_SIZE(sizes_mib))
+        {
+            WARN("Failed to create transient shader ring.\n");
             return false;
         }
     }
 
-    if (FAILED(ID3D12Resource_Map(dev->transient_buf, 0, NULL, &mapped)) || !mapped)
-    {
-        ID3D12Resource_Release(dev->transient_buf);
-        dev->transient_buf = NULL;
-        return false;
-    }
+    if (local_ring && !strcmp(local_ring, "1"))
+        WARN("Transient shader ring uses %s memory.\n", device_local ? "CPU-mapped device-local" : "system");
 
     dev->transient_ptr = (BYTE *)mapped;
     dev->transient_gpu_va = ID3D12Resource_GetGPUVirtualAddress(dev->transient_buf);
@@ -4441,8 +4455,11 @@ static void xs_pool_free_slice(struct xs_device *dev, UINT8 pool_idx, UINT32 blk
             heap_to_release = blk->heap;
             buffer_to_release = blk->srv_buffer;
             blk->srv_buffer = NULL;
-            if (pool_idx < XS_MEM_POOL_UPLOAD && !blk->sysmem)
-                InterlockedAdd64(&dev->vram_placed_bytes, -(LONG64)XS_POOL_BLOCK_SIZE);
+            if (!blk->sysmem)
+            {
+                if (pool_idx == XS_MEM_POOL_RAW_SRV) dev->local_raw_pool_bytes -= blk->size;
+                else InterlockedAdd64(&dev->vram_placed_bytes, -(LONG64)blk->size);
+            }
             blk->sysmem = false;
             blk->heap = NULL;
             if (blk->free_ranges) HeapFree(GetProcessHeap(), 0, blk->free_ranges);
@@ -4628,11 +4645,12 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
         /* Pool blocks count against the video-memory budget like every other title resource: past it a new
          * block is created in system memory (lazily created textures of raw views all come through here and
          * used to fill the card to the last byte). */
-        bool sysmem = !upload && (UINT64)dev->vram_placed_bytes + XS_POOL_BLOCK_SIZE > xs_vram_budget();
+        bool spill = !upload && (UINT64)dev->vram_placed_bytes + XS_POOL_BLOCK_SIZE > xs_vram_budget();
+        bool local_raw = false;
         memset(&hd, 0, sizeof(hd));
         hd.SizeInBytes = XS_POOL_BLOCK_SIZE;
-        hd.Properties.Type = upload ? D3D12_HEAP_TYPE_UPLOAD : sysmem ? D3D12_HEAP_TYPE_CUSTOM : D3D12_HEAP_TYPE_DEFAULT;
-        if (sysmem)
+        hd.Properties.Type = upload ? D3D12_HEAP_TYPE_UPLOAD : spill ? D3D12_HEAP_TYPE_CUSTOM : D3D12_HEAP_TYPE_DEFAULT;
+        if (spill)
         {
             hd.Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
             hd.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
@@ -4642,7 +4660,36 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
         hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
         hd.Flags = pool->heap_flags;
 
-        hr = xs_dbg_ch(__LINE__, dev, &hd, &IID_ID3D12Heap, (void **)&new_heap);
+        if (pool_idx == XS_MEM_POOL_RAW_SRV)
+        {
+            const char *option = XS_GETENV("XS_LOCAL_RAW_SRV_MB");
+            UINT64 limit = option ? (UINT64)min(strtoul(option, NULL, 10), 4096u) << 20 : 0;
+            if (limit >= XS_POOL_BLOCK_SIZE)
+            {
+                D3D12_HEAP_DESC local = hd;
+                EnterCriticalSection(&dev->pool_lock);
+                if (dev->local_raw_pool_bytes + XS_POOL_BLOCK_SIZE <= limit)
+                {
+                    dev->local_raw_pool_bytes += XS_POOL_BLOCK_SIZE;
+                    local_raw = true;
+                }
+                LeaveCriticalSection(&dev->pool_lock);
+                if (local_raw)
+                {
+                    local.Properties.Type = D3D12_HEAP_TYPE_CUSTOM;
+                    local.Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
+                    local.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_L1;
+                    if (FAILED(xs_dbg_ch(__LINE__, dev, &local, &IID_ID3D12Heap, (void **)&new_heap)))
+                    {
+                        EnterCriticalSection(&dev->pool_lock);
+                        dev->local_raw_pool_bytes -= XS_POOL_BLOCK_SIZE;
+                        LeaveCriticalSection(&dev->pool_lock);
+                        local_raw = false;
+                    }
+                }
+            }
+        }
+        hr = local_raw ? S_OK : xs_dbg_ch(__LINE__, dev, &hd, &IID_ID3D12Heap, (void **)&new_heap);
         if (FAILED(hr) || !new_heap)
             return hr;
 
@@ -4660,6 +4707,7 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
                         : HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, nc * sizeof(*nb));
                 if (!nb)
                 {
+                    if (local_raw) dev->local_raw_pool_bytes -= XS_POOL_BLOCK_SIZE;
                     LeaveCriticalSection(&dev->pool_lock);
                     ID3D12Heap_Release(new_heap);
                     return E_OUTOFMEMORY;
@@ -4673,11 +4721,11 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
             struct xs_pool_block *blk = &pool->blocks[blk_idx];
             UINT32 live_blocks = 0;
             blk->heap = new_heap;
-            blk->sysmem = sysmem;
+            blk->sysmem = spill || (upload && !local_raw);
             /* budget counts pool capacity; upload blocks and system-memory blocks are not video memory */
-            if (!upload && !sysmem)
+            if (!upload && !spill)
                 InterlockedAdd64(&dev->vram_placed_bytes, (LONG64)XS_POOL_BLOCK_SIZE);
-            else if (sysmem)
+            else if (spill)
             {
                 static LONG n_sys;
                 LONG n = InterlockedIncrement(&n_sys);
@@ -4711,6 +4759,9 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
                 WARN("MEM_POOL[%u] blocks=%u (%I64u MiB cap, %I64u MiB live) allocs=%I64u\n",
                         (UINT)pool_idx, live_blocks, (UINT64)live_blocks * 64ull,
                         pool->live_bytes >> 20, pool->total_allocs);
+            if (local_raw)
+                WARN("Raw shader resource pool has %I64u MiB of CPU-mapped device-local memory.\n",
+                        dev->local_raw_pool_bytes >> 20);
             if ((live_blocks % 32u) == 0u) stats_due = true;
         }
         LeaveCriticalSection(&dev->pool_lock);
@@ -6203,8 +6254,8 @@ struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_G
     }
 
     r->raw_host_bytes = r->host_is_pooled ? r->host_pool_size : estimate_resource_bytes(dev, &r->host_desc);
-    r->raw_host_sysmem = clean.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
-            || (r->host_is_pooled ? xs_pool_slice_in_sysmem(dev, r) : r->host_in_sysmem);
+    r->raw_host_sysmem = r->host_is_pooled ? xs_pool_slice_in_sysmem(dev, r)
+            : clean.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || r->host_in_sysmem;
 
     xs_dev_lock_enter(&dev->lock);
     if (!dev->raw_va_buckets)

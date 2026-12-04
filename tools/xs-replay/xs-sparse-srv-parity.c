@@ -74,7 +74,7 @@ int main(void)
     struct xs_cmd_queue *queue;
     struct xs_cmd_list *list;
     struct xs_desc_heap *heap;
-    struct xs_resource *placed, *view, *ordinary;
+    struct xs_resource *placed, *view, *ordinary, *late = NULL;
     void *allocator;
     D3D12_CPU_DESCRIPTOR_HANDLE slots[SLOTS];
     ID3DBlob *blob, *shader;
@@ -147,15 +147,31 @@ int main(void)
     for (pass = 0; pass < PASSES; ++pass)
     {
         ID3D12GraphicsCommandList6 *host;
+        struct xs_resource *dst = placed;
+        UINT64 dst_offset = PLACED - 4;
 
+        if (pass == 1)
+        {
+            D3D12_RESOURCE_DESC late_desc = desc;
+
+            /* Attach a view after the initial binding set has been cached. */
+            late_desc.Width = 512;
+            CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)(guest + PAGE), &late_desc,
+                    D3D12_RESOURCE_STATE_COMMON, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&late));
+            EXPECT(late->sparse);
+            dst = late;
+            dst_offset = 0;
+        }
+        else if (pass == 2)
+            IUnknown_Release((IUnknown *)late);
         CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL,
                 GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&list));
         host = list->host_cl;
-        if (!pass)
+        if (pass < 2)
         {
-            ID3D12GraphicsCommandList6_CopyBufferRegion(host, placed->host_res, PLACED - 4, upload, 0, 4);
+            ID3D12GraphicsCommandList6_CopyBufferRegion(host, dst->host_res, dst_offset, upload, 0, 4);
             barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
-            barrier.Aliasing = (D3D12_RESOURCE_ALIASING_BARRIER){placed->host_res, view->host_res};
+            barrier.Aliasing = (D3D12_RESOURCE_ALIASING_BARRIER){dst->host_res, view->host_res};
             ID3D12GraphicsCommandList6_ResourceBarrier(host, 1, &barrier);
         }
         ID3D12GraphicsCommandList6_SetPipelineState(host, pso);
@@ -186,7 +202,8 @@ int main(void)
         EXPECT(WaitForSingleObject(finished, 5000) == WAIT_OBJECT_0);
         printf("submit %u: %08x %08x %08x %08x %08x\n", pass, data[0], data[1], data[2], data[3], data[4]);
         EXPECT(data[0] == 0x11111111 && data[1] == (pass ? 0x1111118e : 0x11111111) && data[2] == 0xdeadbeef);
-        EXPECT(data[3] == (pass == 2 ? 0x33333333 : 0x22222222) && data[4] == data[3]);
+        EXPECT(data[4] == (pass == 2 ? 0x33333333 : 0x22222222));
+        EXPECT(data[3] == (pass == 1 ? 0xdeadbeef : data[4]));
         EXPECT(*(UINT32 *)(writer + PAGE - 4) == 0x11111111);
         IUnknown_Release((IUnknown *)list);
     }

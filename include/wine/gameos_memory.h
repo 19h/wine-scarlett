@@ -19,6 +19,7 @@
 #define GAMEOS_QUERY_PHYSICAL_WRITES   0x5853000bu
 #define GAMEOS_ACQUIRE_PHYSICAL_TILES  0x5853000cu
 #define GAMEOS_QUERY_PHYSICAL_ALLOCATIONS 0x5853000du
+#define GAMEOS_CHECK_PHYSICAL_ALIASES  0x5853000eu
 /* Distinct from an aligned allocation base or zero (mixed/unknown). */
 #define GAMEOS_WATCH_INACCESSIBLE      1u
 
@@ -39,6 +40,28 @@ struct gameos_physical_alias
     UINT64 mapped_size;
     UINT64 offset;
     UINT64 cookie;
+};
+
+struct gameos_physical_alias_check
+{
+    UINT64 cookie;
+    LONG status;
+    UINT32 reserved;
+};
+
+#define GAMEOS_PHYSICAL_ALIASES_TRACK_HOLES 0x1u
+#define GAMEOS_PHYSICAL_ALIASES_UNCHANGED   0x2u
+
+/* Start with zero generations and flags. Reuse the returned header only for
+ * the same set of still-live cookies. UNCHANGED leaves per-cookie status
+ * intact. TRACK_HOLES tells the check to also validate reservation changes. */
+struct gameos_physical_alias_batch
+{
+    UINT64 mapping_generation;
+    UINT64 protection_generation;
+    UINT32 count;
+    UINT32 flags;
+    struct gameos_physical_alias_check checks[];
 };
 
 /* Optional ACQUIRE_PHYSICAL_ALIAS output. Each entry identifies one backing

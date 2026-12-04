@@ -84,7 +84,7 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
         DWORD previous;
         UINT64 classified = probe->classified_generation;
 
-        /* An unrelated protection change forces the layout to be rebuilt. */
+        /* Change the protection of a page outside the submitted buffers. */
         if (churn) EXPECT(VirtualProtect(data + BUFFERS * PAGE, PAGE, i % 2 ? PAGE_READWRITE : PAGE_NOACCESS, &previous));
         data[(BUFFERS - 1) * PAGE] = i;
         QueryPerformanceCounter(&before);
@@ -105,12 +105,73 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     return 0;
 }
 
+static int overlap_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue, struct xs_cmd_list *list,
+        ID3D12Fence *fence, HANDLE done)
+{
+    struct
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC desc;
+        UINT64 address, size;
+    } placed_heap = {{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, PAGE_SLOTS, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0}, 0, PAGE};
+    const D3D12_HEAP_PROPERTIES rb = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
+    D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = PAGE,
+            .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+            .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    struct xs_resource *resources[3];
+    struct xs_desc_heap *heap;
+    ID3D12Resource *result;
+    ID3D12GraphicsCommandList6 *host = list->host_cl;
+    UINT32 *values;
+    DWORD previous;
+    BYTE *data;
+    unsigned int pass;
+
+    EXPECT((data = VirtualAlloc(NULL, 3 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)));
+    EXPECT(VirtualProtect(data + 2 * PAGE, PAGE, PAGE_NOACCESS, &previous));
+    placed_heap.address = (UINT_PTR)data;
+    CHECK(METHOD(device, 14, heap_fn)(device, &placed_heap.desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&heap));
+    EXPECT(heap->shadow_watch_active && heap->shadow_cpu == data);
+    for (pass = 0; pass < ARRAYSIZE(resources); ++pass)
+        CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)(data + pass * PAGE), &desc, D3D12_RESOURCE_STATE_COMMON,
+                NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&resources[pass]));
+    desc.Width = 5 * sizeof(*values);
+    CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &rb, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+            NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&result));
+    CHECK(ID3D12Resource_Map(result, 0, NULL, (void **)&values));
+    ID3D12GraphicsCommandList6_CopyBufferRegion(host, result, 0, resources[0]->host_res, 0, 16);
+    ID3D12GraphicsCommandList6_CopyBufferRegion(host, result, 16, resources[2]->host_res, 0, 4);
+    CHECK(METHOD(list, 9, close_fn)(list));
+
+    for (pass = 1; pass <= 6; ++pass)
+    {
+        if (pass >= 4) write_view(heap, 0, resources[1]->xbox_va + 16 * pass, false);
+        if (pass == 5) EXPECT(VirtualProtect(data + 2 * PAGE, PAGE, PAGE_READWRITE, &previous));
+        if (pass >= 5) *(UINT32 *)(data + 2 * PAGE) = 0xa5a50000 + pass;
+        if (submit(queue, list, fence, done, pass)) return 2;
+        if (pass >= 4)
+        {
+            /* The same dirty page feeds both the heap and the buffer. */
+            EXPECT(heap->entries[0].staged_host_va == resources[1]->host_va + 16 * pass);
+            EXPECT(!memcmp(values, data, 16));
+        }
+        EXPECT(values[4] == (pass >= 5 ? 0xa5a50000 + pass : 0));
+    }
+    puts("placed buffer and overlapping heap consumed the same dirty page, then the pending buffer became readable");
+    ID3D12Resource_Unmap(result, 0, NULL);
+    ID3D12Resource_Release(result);
+    IUnknown_Release((IUnknown *)heap);
+    for (pass = 0; pass < ARRAYSIZE(resources); ++pass) IUnknown_Release((IUnknown *)resources[pass]);
+    EXPECT(VirtualFree(data, 0, MEM_RELEASE));
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const bool rewrite = argc == 2 && !strcmp(argv[1], "--rewrite");
     const bool timing = rewrite || (argc == 2 && !strcmp(argv[1], "--timing"));
     const bool churn = argc == 2 && !strcmp(argv[1], "--placed-churn");
     const bool placed = churn || (argc == 2 && !strcmp(argv[1], "--placed-timing"));
+    const bool overlap = argc == 2 && !strcmp(argv[1], "--overlap");
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
     HANDLE done = CreateEventW(NULL, FALSE, FALSE, NULL);
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
@@ -133,7 +194,7 @@ int main(int argc, char **argv)
     UINT64 va;
     unsigned int pass, slot;
 
-    EXPECT((argc == 1 || timing || placed) && dll && done);
+    EXPECT((argc == 1 || timing || placed || overlap) && dll && done);
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
     CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
@@ -141,9 +202,10 @@ int main(int argc, char **argv)
     CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL,
             GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&list));
     CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
-    if (placed)
+    if (placed || overlap)
     {
-        int status = placed_timing(dll, device, queue, list, fence, done, churn);
+        int status = placed ? placed_timing(dll, device, queue, list, fence, done, churn)
+                : overlap_parity(dll, device, queue, list, fence, done);
 
         IUnknown_Release((IUnknown *)fence);
         IUnknown_Release((IUnknown *)list);

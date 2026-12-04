@@ -406,6 +406,7 @@ struct xs_typed_twin
  * [XS_DESC_RING_BASE, XS_DESC_NULL_PAGE * 256) through a page table stored in the stride buffer at element
  * XS_DESC_STRIDE_SLOT + xbox_page. Unmapped pages resolve to XS_DESC_NULL_PAGE (null descriptors). */
 #define XS_DESC_PAGE_SHIFT    8u
+#define XS_DESC_MAX_SYNC_SLOTS 512u
 #define XS_DESC_RING_BASE     491520u
 #define XS_DESC_RING_PAGE0    (XS_DESC_RING_BASE >> XS_DESC_PAGE_SHIFT)            /* 1920 */
 #define XS_DESC_NULL_PAGE     ((XS_DESC_TYPED_BASE >> XS_DESC_PAGE_SHIFT) - 1u)
@@ -984,6 +985,7 @@ struct xs_desc_heap
     UINT32                      border_color_table[4];
     struct xs_desc_watch_page  *watch_pages;
     UINT32                      watch_page_count;
+    struct xs_desc_table_cache *table_cache;
 };
 
 struct xs_root_table_range

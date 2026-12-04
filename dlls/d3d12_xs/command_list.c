@@ -1107,7 +1107,7 @@ static UINT32 root_table_sync_count(const struct xs_root_sig *rs, UINT param_idx
             }
         }
     }
-    if (max_end > 512u) max_end = 512u;
+    if (max_end > XS_DESC_MAX_SYNC_SLOTS) max_end = XS_DESC_MAX_SYNC_SLOTS;
     return max_end;
 }
 

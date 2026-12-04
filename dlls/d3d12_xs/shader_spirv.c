@@ -6040,6 +6040,17 @@ static void emit_vop1_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sr
         wr_v_f32(c, dst_v, apply_f32_omod_clamp(c, fa, omod, clamp));
         break;
     }
+    case 0x0eu: /* v_cvt_off_f32_i4 */
+        a = rd_op_u32(c, src0, lit);
+        if (sdwa) a = apply_sdwa_src(c, a, in->sdwa_src0_sel, !!(in->sdwa_sext & 1));
+        a = emit_bitcast(c, c->t_i32, a);
+        a = emit_triop(c, SpvOpBitFieldSExtract, c->t_i32, a, const_u32(c, 0), const_u32(c, 4));
+        fa = emit_unop(c, SpvOpConvertSToF, c->t_f32, a);
+        fa = emit_binop(c, SpvOpFMul, c->t_f32, fa, const_f32_bits(c, 0x3d800000u));
+        fa = apply_f32_omod_clamp(c, fa, omod, clamp);
+        if (sdwa) wr_v_sdwa(c, dst_v, emit_bitcast(c, c->t_u32, fa), in->sdwa_dst_sel, in->sdwa_dst_unused);
+        else wr_v_f32(c, dst_v, fa);
+        break;
     case 0x0fu: /* v_cvt_f32_f64 */
         fa = emit_unop(c, SpvOpFConvert, c->t_f32, rd_op_f64(c, src0, lit, !!(abs_m & 1), !!(neg_m & 1)));
         wr_v_f32(c, dst_v, apply_f32_omod_clamp(c, fa, omod, clamp));

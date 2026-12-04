@@ -461,14 +461,30 @@ struct xs_resource *xs_va_lookup(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRES
     return xs_vai_find(&dev->va_index, va, offset_out);
 }
 
-/* Return number of contiguous committed CPU-readable bytes starting at ptr (up to max_bytes). */
+typedef LONG (WINAPI *xs_direct_graphics_call)(ULONG, void *, ULONG, void *, ULONG);
+static xs_direct_graphics_call xs_watch_graphics_call(void);
+
+/* Return number of contiguous committed CPU-readable bytes starting at ptr (up to max_bytes).
+ * VirtualQuery measures the protection run from ptr to the end of its region, which in title heaps of gigabytes is a
+ * page table walk of up to a million entries per call (Wine's per-view cache is reset by any protection change in
+ * the process, and the title changes some constantly). The GameOS query walks only [ptr, ptr + max_bytes). */
 static UINT64 readable_bytes_at(const void *ptr, UINT64 max_bytes)
 {
     const BYTE *cur = (const BYTE *)ptr;
     UINT64 total = 0;
     MEMORY_BASIC_INFORMATION mbi;
+    xs_direct_graphics_call call;
 
     if (!ptr || !max_bytes) return 0;
+    if ((call = xs_watch_graphics_call()))
+    {
+        struct gameos_read_range range;
+        range.address = (UINT64)(ULONG_PTR)ptr;
+        range.size = max_bytes;
+        range.readable = ~0ull;
+        if (!call(GAMEOS_QUERY_READABLE_RANGES, &range, sizeof(range), NULL, 0) && range.readable != ~0ull)
+            return min(range.readable, max_bytes);
+    }
     while (total < max_bytes)
     {
         SIZE_T q = VirtualQuery(cur, &mbi, sizeof(mbi));
@@ -499,9 +515,6 @@ static bool is_memory_readable(const void *ptr, UINT64 size)
 {
     return size && readable_bytes_at(ptr, size) >= size;
 }
-
-typedef LONG (WINAPI *xs_direct_graphics_call)(ULONG, void *, ULONG, void *, ULONG);
-static xs_direct_graphics_call xs_watch_graphics_call(void);
 
 static void xs_query_read_ranges(struct gameos_read_range *ranges, UINT32 count)
 {
@@ -3518,16 +3531,49 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
                 if (ddir) HeapFree(GetProcessHeap(), 0, ddir);
             }
         }
-        for (i = 0; i < dev->va_count && nbufs < cap; ++i)
+        if (dev->wbuf_cache && dev->wbuf_change == dev->va_index.change && dev->wbuf_count <= cap)
         {
-            struct xs_resource *res = dev->va_nodes[i].res;
-            if (!res || !res->is_placed_x || res->mapped_upload_ptr || !res->uav_buf_shadow
-                    || !res->cpu_ptr || !res->host_res
-                    || res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || !res->desc.Width)
-                continue;
-            if (!res->is_raw_placed && !xs_try_addref_locked(&res->hdr)) continue;
-            dirty_flags[nbufs] = false;
-            bufs[nbufs++] = res;
+            /* No resource was registered or released since the last pass: the same buffers */
+            for (i = 0; i < dev->wbuf_count; ++i)
+            {
+                struct xs_resource *res = dev->wbuf_cache[i];
+                if (!res->is_raw_placed && !xs_try_addref_locked(&res->hdr)) continue;
+                dirty_flags[nbufs] = false;
+                bufs[nbufs++] = res;
+            }
+        }
+        else
+        {
+            for (i = 0; i < dev->va_count && nbufs < cap; ++i)
+            {
+                struct xs_resource *res = dev->va_nodes[i].res;
+                if (!res || !res->is_placed_x || res->mapped_upload_ptr || !res->uav_buf_shadow
+                        || !res->cpu_ptr || !res->host_res
+                        || res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || !res->desc.Width)
+                    continue;
+                if (!res->is_raw_placed && !xs_try_addref_locked(&res->hdr)) continue;
+                dirty_flags[nbufs] = false;
+                bufs[nbufs++] = res;
+            }
+            if (nbufs > dev->wbuf_cap)
+            {
+                struct xs_resource **n = dev->wbuf_cache ? HeapReAlloc(GetProcessHeap(), 0, dev->wbuf_cache,
+                        (SIZE_T)nbufs * 2 * sizeof(*n)) : HeapAlloc(GetProcessHeap(), 0, (SIZE_T)nbufs * 2 * sizeof(*n));
+                if (n)
+                {
+                    dev->wbuf_cache = n;
+                    dev->wbuf_cap = nbufs * 2;
+                }
+            }
+            /* A scan stopped by cap is not remembered. (A buffer skipped because it is being released leaves the
+             * index soon, which changes va_index.change.) */
+            if (nbufs <= dev->wbuf_cap && i == dev->va_count)
+            {
+                memcpy(dev->wbuf_cache, bufs, (SIZE_T)nbufs * sizeof(*bufs));
+                dev->wbuf_count = nbufs;
+                dev->wbuf_change = dev->va_index.change;
+            }
+            else dev->wbuf_change = -1;
         }
     }
     LeaveCriticalSection(&dev->lock);
@@ -4322,6 +4368,10 @@ void xs_device_destroy_mem_pools(struct xs_device *dev)
         pool->live_bytes = 0;
     }
     LeaveCriticalSection(&dev->pool_lock);
+    /* device teardown: the sync pass's list of watched buffers goes with the resources */
+    if (dev->wbuf_cache) HeapFree(GetProcessHeap(), 0, dev->wbuf_cache);
+    dev->wbuf_cache = NULL;
+    dev->wbuf_count = dev->wbuf_cap = 0;
 }
 
 static UINT64 xs_vram_budget(void);

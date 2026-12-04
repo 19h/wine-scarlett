@@ -295,6 +295,8 @@ configuration as the game.
 
 Use independent runs with each switch toggled and a shared warmed cache to
 compare upload and present time, frame-time percentiles and captured output.
+The [backport validation record](victory-backport-validation.md) lists the
+verified coverage and outstanding rollout gates.
 
 The detile parity fixture stages a guest-swizzled texture through the ordinary
 upload queue and compares each payload byte of the GPU readback with the

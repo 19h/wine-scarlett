@@ -676,10 +676,66 @@ static bool ensure_host_pso_bound(struct xs_cmd_list *cl)
 
 static void xs_cl_null_root_descs(struct xs_cmd_list *cl, bool compute);
 
+static void xs_cl_invalidate_gfx_root_args(struct xs_cmd_list *cl)
+{
+    cl->gfx_host_constants_valid = 0;
+    memset(cl->gfx_host_view_kind, 0, sizeof(cl->gfx_host_view_kind));
+}
+
+static bool xs_cl_gfx_root_dedup(const struct xs_cmd_list *cl)
+{
+    const char *option = XS_GETENV("XS_GFX_ROOT_DEDUP");
+    return option && option[0] == '1' && !option[1] && !cl->gfx_roots_clobbered
+            && cl->cur_gfx_rs && cl->cur_gfx_rs->host_rs;
+}
+
+static bool xs_cl_same_gfx_view(struct xs_cmd_list *cl, UINT idx, UINT8 kind, UINT64 value)
+{
+    if (!xs_cl_gfx_root_dedup(cl) || idx >= ARRAY_SIZE(cl->gfx_host_view) || idx >= cl->cur_gfx_rs->num_params)
+        return false;
+    if (cl->gfx_host_view_kind[idx] == kind && cl->gfx_host_view[idx] == value)
+    {
+        cl->gfx_host_writes_skipped++;
+        return true;
+    }
+    cl->gfx_host_view_kind[idx] = kind;
+    cl->gfx_host_view[idx] = value;
+    return false;
+}
+
+static bool xs_cl_same_gfx_constants(struct xs_cmd_list *cl, UINT idx, UINT off, UINT n, const UINT32 *values)
+{
+    const struct xs_root_param *param;
+    UINT64 mask;
+    UINT offset;
+
+    if (!n || !xs_cl_gfx_root_dedup(cl) || !cl->cur_gfx_rs->params || idx >= cl->cur_gfx_rs->num_params)
+        return false;
+    param = &cl->cur_gfx_rs->params[idx];
+    if (param->type != D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS || off >= param->num_dwords
+            || n > param->num_dwords - off || param->user_data_offset >= ARRAY_SIZE(cl->gfx_host_constants)
+            || off >= ARRAY_SIZE(cl->gfx_host_constants) - param->user_data_offset)
+        return false;
+    offset = param->user_data_offset + off;
+    if (n > ARRAY_SIZE(cl->gfx_host_constants) - offset)
+        return false;
+    mask = (UINT64_MAX >> (64 - n)) << offset;
+    if ((cl->gfx_host_constants_valid & mask) == mask
+            && !memcmp(&cl->gfx_host_constants[offset], values, n * sizeof(*values)))
+    {
+        cl->gfx_host_writes_skipped++;
+        return true;
+    }
+    memcpy(&cl->gfx_host_constants[offset], values, n * sizeof(*values));
+    cl->gfx_host_constants_valid |= mask;
+    return false;
+}
+
 static void xs_cl_restore_graphics_root_state(struct xs_cmd_list *cl)
 {
     struct xs_root_sig *rs = cl->cur_gfx_rs;
     UINT32 i, lim;
+    xs_cl_invalidate_gfx_root_args(cl);
     if (!cl->host_cl || !rs || !rs->host_rs) return;
     if (xs_device_ensure_indirect_clamp(cl->dev) && cl->dev->indirect_clamp_rs)
         ID3D12GraphicsCommandList6_SetGraphicsRootSignature(cl->host_cl, cl->dev->indirect_clamp_rs);
@@ -908,6 +964,11 @@ static HRESULT WINAPI xs_cl_Close(struct xs_cmd_list *cl)
     LONG64 ft0 = xs_ft_now();
     HRESULT r = xs_cl_Close_i(cl);
     xs_ft_add(XS_FT_CLOSE, ft0);
+    if (cl->gfx_host_writes_skipped)
+    {
+        InterlockedExchangeAdd(&xs_ft_calls[XS_FT_GFX_ROOT_SKIP], cl->gfx_host_writes_skipped);
+        cl->gfx_host_writes_skipped = 0;
+    }
     return r;
 }
 
@@ -964,6 +1025,7 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
         cl->ckpt_len = 0;
     }
     cl->indirect_scratch_used = 0;
+    xs_cl_invalidate_gfx_root_args(cl);
     cl->gfx_roots_clobbered = false;
     cl->cmp_roots_clobbered = false;
     memset(cl->gfx_user_data, 0, sizeof(cl->gfx_user_data));
@@ -1009,6 +1071,7 @@ static void WINAPI xs_cl_ClearState(struct xs_cmd_list *cl, struct xs_pso *pso)
     cl->bound_host_pso = NULL;
     cl->disabled_quad_samples = 0;
     cl->cur_topology = 0;
+    xs_cl_invalidate_gfx_root_args(cl);
     cl->gfx_roots_clobbered = false;
     cl->cmp_roots_clobbered = false;
     memset(cl->gfx_root_kind, 0, sizeof(cl->gfx_root_kind));
@@ -2765,7 +2828,10 @@ static void WINAPI xs_cl_ExecuteBundle(struct xs_cmd_list *cl, struct xs_cmd_lis
     xs_cl_cmd_mark(cl, "ExecuteBundle");
     if (b) xs_cl_sref_merge(cl, b); /* the bundle's table binds are read when cl runs */
     if (cl->host_cl && b && b->host_cl)
+    {
+        xs_cl_invalidate_gfx_root_args(cl);
         ID3D12GraphicsCommandList6_ExecuteBundle(cl->host_cl, (ID3D12GraphicsCommandList *)b->host_cl);
+    }
 }
 
 /* Queries are not run on the host (XS_QUERIES=1: run them, results stay in the host buffer as before).
@@ -2868,7 +2934,11 @@ static void WINAPI xs_cl_SetDescriptorHeaps(struct xs_cmd_list *cl, UINT num, st
         else if (heaps[i]->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) cl->bound_smp_heap = heaps[i];
         host_heaps[n++] = heaps[i]->host_heap;
     }
-    if (n) ID3D12GraphicsCommandList6_SetDescriptorHeaps(cl->host_cl, n, host_heaps);
+    if (n)
+    {
+        xs_cl_invalidate_gfx_root_args(cl);
+        ID3D12GraphicsCommandList6_SetDescriptorHeaps(cl->host_cl, n, host_heaps);
+    }
 }
 
 
@@ -2939,6 +3009,7 @@ static void WINAPI xs_cl_SetGraphicsRootSignature(struct xs_cmd_list *cl, struct
         return;
     }
     cl->cur_gfx_rs = rs;
+    xs_cl_invalidate_gfx_root_args(cl);
     memset(cl->gfx_root_kind, 0, sizeof(cl->gfx_root_kind));
     memset(cl->gfx_root_val, 0, sizeof(cl->gfx_root_val));
     memset(cl->gfx_user_data, 0, sizeof(cl->gfx_user_data));
@@ -3110,7 +3181,7 @@ static void WINAPI xs_cl_SetGraphicsRootDescriptorTable(struct xs_cmd_list *cl, 
             }
         }
         if (idx < 64) { cl->gfx_root_kind[idx] = 1; cl->gfx_root_val[idx] = hh.ptr; }
-        if (cl->host_cl)
+        if (cl->host_cl && !xs_cl_same_gfx_view(cl, idx, 1, hh.ptr))
             ID3D12GraphicsCommandList6_SetGraphicsRootDescriptorTable(cl->host_cl, idx, hh);
     }
 }
@@ -3128,7 +3199,8 @@ static void WINAPI xs_cl_SetGraphicsRoot32BitConstant(struct xs_cmd_list *cl, UI
     record_user_data_const(cl->cur_gfx_rs, cl->gfx_user_data, &cl->gfx_ud_dirty, idx, off, 1, &data);
     if (idx < 64) cl->gfx_root_kind[idx] = 2;
     if (cl->cur_cmp_rs) cl->cmp_roots_clobbered = true;
-    if (cl->host_cl) ID3D12GraphicsCommandList6_SetGraphicsRoot32BitConstant(cl->host_cl, idx, data, off);
+    if (cl->host_cl && !xs_cl_same_gfx_constants(cl, idx, off, 1, &data))
+        ID3D12GraphicsCommandList6_SetGraphicsRoot32BitConstant(cl->host_cl, idx, data, off);
 }
 
 static void WINAPI xs_cl_SetComputeRoot32BitConstants(struct xs_cmd_list *cl, UINT idx, UINT n, const void *d, UINT off)
@@ -3146,7 +3218,8 @@ static void WINAPI xs_cl_SetGraphicsRoot32BitConstants(struct xs_cmd_list *cl, U
     record_user_data_const(cl->cur_gfx_rs, cl->gfx_user_data, &cl->gfx_ud_dirty, idx, off, n, (const UINT32 *)d);
     if (idx < 64) cl->gfx_root_kind[idx] = 2;
     if (cl->cur_cmp_rs) cl->cmp_roots_clobbered = true;
-    if (cl->host_cl) ID3D12GraphicsCommandList6_SetGraphicsRoot32BitConstants(cl->host_cl, idx, n, d, off);
+    if (cl->host_cl && !xs_cl_same_gfx_constants(cl, idx, off, n, d))
+        ID3D12GraphicsCommandList6_SetGraphicsRoot32BitConstants(cl->host_cl, idx, n, d, off);
 }
 
 static void WINAPI xs_cl_SetComputeRootCBV(struct xs_cmd_list *cl, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va)
@@ -3164,7 +3237,8 @@ static void WINAPI xs_cl_SetGraphicsRootCBV(struct xs_cmd_list *cl, UINT idx, D3
     xs_rec_cl = cl;
     record_user_data_u64(cl->cur_gfx_rs, cl->gfx_user_data, &cl->gfx_ud_dirty, idx, hva);
     if (idx < 64) { cl->gfx_root_kind[idx] = 3; cl->gfx_root_val[idx] = hva; }
-    if (cl->host_cl) ID3D12GraphicsCommandList6_SetGraphicsRootConstantBufferView(cl->host_cl, idx, hva);
+    if (cl->host_cl && !xs_cl_same_gfx_view(cl, idx, 3, hva))
+        ID3D12GraphicsCommandList6_SetGraphicsRootConstantBufferView(cl->host_cl, idx, hva);
 }
 
 static bool xs_cl_left_out_builder_bound(const struct xs_cmd_list *cl);
@@ -3202,7 +3276,8 @@ static void WINAPI xs_cl_SetGraphicsRootSRV(struct xs_cmd_list *cl, UINT idx, D3
     }
     record_user_data_u64(cl->cur_gfx_rs, cl->gfx_user_data, &cl->gfx_ud_dirty, idx, hva);
     if (idx < 64) { cl->gfx_root_kind[idx] = 4; cl->gfx_root_val[idx] = hva; }
-    if (cl->host_cl) ID3D12GraphicsCommandList6_SetGraphicsRootShaderResourceView(cl->host_cl, idx, hva);
+    if (cl->host_cl && !xs_cl_same_gfx_view(cl, idx, 4, hva))
+        ID3D12GraphicsCommandList6_SetGraphicsRootShaderResourceView(cl->host_cl, idx, hva);
 }
 
 /* The structure builder names its buffers by raw address through root views. While its programs are left out
@@ -3234,7 +3309,8 @@ static void WINAPI xs_cl_SetGraphicsRootUAV(struct xs_cmd_list *cl, UINT idx, D3
     xs_rec_cl = cl;
     record_user_data_u64(cl->cur_gfx_rs, cl->gfx_user_data, &cl->gfx_ud_dirty, idx, hva);
     if (idx < 64) { cl->gfx_root_kind[idx] = 5; cl->gfx_root_val[idx] = hva; }
-    if (cl->host_cl) ID3D12GraphicsCommandList6_SetGraphicsRootUnorderedAccessView(cl->host_cl, idx, hva);
+    if (cl->host_cl && !xs_cl_same_gfx_view(cl, idx, 5, hva))
+        ID3D12GraphicsCommandList6_SetGraphicsRootUnorderedAccessView(cl->host_cl, idx, hva);
 }
 
 static void WINAPI xs_cl_IASetIndexBuffer(struct xs_cmd_list *cl, const D3D12_INDEX_BUFFER_VIEW *v)
@@ -3843,6 +3919,7 @@ static void WINAPI xs_cl_ExecuteIndirect(struct xs_cmd_list *cl, struct xs_cmd_s
 {
     LONG64 ft0 = xs_ft_now();
     xs_cl_ExecuteIndirect_i(cl, sig, max_cnt, arg, aoff, cnt, coff);
+    xs_cl_invalidate_gfx_root_args(cl);
     xs_ft_add(XS_FT_DRAW, ft0);
 }
 
@@ -4424,6 +4501,7 @@ static void xs_cl_replay_state(struct xs_cmd_list *cl)
     ID3D12DescriptorHeap *heaps[2];
     UINT n = 0, i;
     if (!cl->host_cl) return;
+    xs_cl_invalidate_gfx_root_args(cl);
     if (cl->bound_srv_heap && cl->bound_srv_heap->host_heap) heaps[n++] = cl->bound_srv_heap->host_heap;
     if (cl->bound_smp_heap && cl->bound_smp_heap->host_heap) heaps[n++] = cl->bound_smp_heap->host_heap;
     if (n) ID3D12GraphicsCommandList6_SetDescriptorHeaps(cl->host_cl, n, heaps);

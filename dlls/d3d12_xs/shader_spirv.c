@@ -14756,7 +14756,67 @@ static void ic_sel_branch(struct ic_builder *b, UINT32 cond, UINT32 t_lbl, UINT3
     spv_put(&b->sec_body, f_lbl);
 }
 
-bool xs_spirv_build_indirect_clamp_cs(struct xs_spirv_result *out)
+static UINT32 ic_extract(struct ic_builder *b, UINT32 type, UINT32 vector, UINT32 element)
+{
+    UINT32 id = ic_id(b);
+    spv_op(&b->sec_body, SpvOpCompositeExtract, 5);
+    spv_put(&b->sec_body, type); spv_put(&b->sec_body, id);
+    spv_put(&b->sec_body, vector); spv_put(&b->sec_body, element);
+    return id;
+}
+
+/* Gather the tiled source's DWORDs into the host row layout. The first 512
+ * source DWORDs hold two XG offset tables. Offsets in those tables are in
+ * DWORDs, and correspond exactly to the CPU address computer's X and Y terms. */
+static void ic_emit_detile(struct ic_builder *b, UINT32 var_gid, UINT32 var_pc,
+        UINT32 var_src, UINT32 var_dst, UINT32 t_img_srv, UINT32 t_img_uav)
+{
+    UINT32 entry = ic_id(b), active = ic_id(b), exit = ic_id(b);
+    UINT32 coord, word, y, x, bx, by, in_x, in_y, word_in_element;
+    UINT32 row_words, height, pitch, elem_shift, tile_x_shift, tile_y_shift, tile_shift, pitch_tiles;
+    UINT32 inside_x, inside_y, src, dst, tile_index, tile_base, x_offset, y_offset, tiled, linear;
+
+    ic_label(b, entry);
+    coord = ic_load_var(b, b->t_v3u32, var_gid);
+    word = ic_extract(b, b->t_u32, coord, 0);
+    y = ic_extract(b, b->t_u32, coord, 1);
+    row_words = ic_load_pc(b, var_pc, ic_const_u32(b, 0));
+    height = ic_load_pc(b, var_pc, ic_const_u32(b, 1));
+    pitch = ic_load_pc(b, var_pc, ic_const_u32(b, 2));
+    elem_shift = ic_load_pc(b, var_pc, ic_const_u32(b, 3));
+    tile_x_shift = ic_load_pc(b, var_pc, ic_const_u32(b, 4));
+    tile_y_shift = ic_load_pc(b, var_pc, ic_const_u32(b, 5));
+    tile_shift = ic_load_pc(b, var_pc, ic_const_u32(b, 6));
+    pitch_tiles = ic_load_pc(b, var_pc, ic_const_u32(b, 7));
+    inside_x = ic_op2(b, SpvOpULessThan, b->t_bool, word, row_words);
+    inside_y = ic_op2(b, SpvOpULessThan, b->t_bool, y, height);
+    ic_sel_branch(b, ic_op2(b, SpvOpLogicalAnd, b->t_bool, inside_x, inside_y), active, exit, exit);
+
+    ic_label(b, active);
+    src = ic_load_var(b, t_img_srv, var_src);
+    dst = ic_load_var(b, t_img_uav, var_dst);
+    x = ic_op2(b, SpvOpShiftRightLogical, b->t_u32, word, elem_shift);
+    word_in_element = ic_op2(b, SpvOpISub, b->t_u32, word,
+            ic_op2(b, SpvOpShiftLeftLogical, b->t_u32, x, elem_shift));
+    bx = ic_op2(b, SpvOpShiftRightLogical, b->t_u32, x, tile_x_shift);
+    by = ic_op2(b, SpvOpShiftRightLogical, b->t_u32, y, tile_y_shift);
+    in_x = ic_op2(b, SpvOpISub, b->t_u32, x, ic_op2(b, SpvOpShiftLeftLogical, b->t_u32, bx, tile_x_shift));
+    in_y = ic_op2(b, SpvOpISub, b->t_u32, y, ic_op2(b, SpvOpShiftLeftLogical, b->t_u32, by, tile_y_shift));
+    tile_index = ic_op2(b, SpvOpIAdd, b->t_u32, bx, ic_op2(b, SpvOpIMul, b->t_u32, by, pitch_tiles));
+    tile_base = ic_op2(b, SpvOpShiftLeftLogical, b->t_u32, tile_index, tile_shift);
+    x_offset = ic_fetch_u32(b, src, in_x);
+    y_offset = ic_fetch_u32(b, src, ic_op2(b, SpvOpIAdd, b->t_u32, in_y, ic_const_u32(b, 256)));
+    tiled = ic_op2(b, SpvOpBitwiseOr, b->t_u32, x_offset, y_offset);
+    tiled = ic_op2(b, SpvOpIAdd, b->t_u32, tiled, word_in_element);
+    tiled = ic_op2(b, SpvOpIAdd, b->t_u32, tiled, tile_base);
+    tiled = ic_op2(b, SpvOpIAdd, b->t_u32, tiled, ic_const_u32(b, 512));
+    linear = ic_op2(b, SpvOpIAdd, b->t_u32, word, ic_op2(b, SpvOpIMul, b->t_u32, y, pitch));
+    ic_write_u32(b, dst, linear, ic_fetch_u32(b, src, tiled));
+    ic_branch(b, exit);
+    ic_label(b, exit);
+}
+
+static bool ic_build_cs(struct xs_spirv_result *out, bool detile)
 {
     struct ic_builder *b;
     UINT32 main_fn;
@@ -14915,6 +14975,11 @@ bool xs_spirv_build_indirect_clamp_cs(struct xs_spirv_result *out)
     spv_op(&b->sec_body, SpvOpFunction, 5);
     spv_put(&b->sec_body, b->t_void); spv_put(&b->sec_body, main_fn);
     spv_put(&b->sec_body, SpvFunctionControlMaskNone); spv_put(&b->sec_body, b->t_fn);
+    if (detile)
+    {
+        ic_emit_detile(b, var_gid, var_pc, var_src, var_dst, t_img_srv, t_img_uav);
+        goto function_end;
+    }
     ic_label(b, lbl_entry);
 
     /* Function-scope local variables */
@@ -15073,6 +15138,7 @@ bool xs_spirv_build_indirect_clamp_cs(struct xs_spirv_result *out)
     ic_branch(b, lbl_exit);
 
     ic_label(b, lbl_exit);
+function_end:
     spv_op(&b->sec_body, SpvOpReturn, 1);
     spv_op(&b->sec_body, SpvOpFunctionEnd, 1);
 
@@ -15092,8 +15158,8 @@ bool xs_spirv_build_indirect_clamp_cs(struct xs_spirv_result *out)
     spv_op(&b->sec_entry, SpvOpExecutionMode, 6);
     spv_put(&b->sec_entry, main_fn);
     spv_put(&b->sec_entry, SpvExecutionModeLocalSize);
-    spv_put(&b->sec_entry, 64u);
-    spv_put(&b->sec_entry, 1u);
+    spv_put(&b->sec_entry, detile ? 16u : 64u);
+    spv_put(&b->sec_entry, detile ? 4u : 1u);
     spv_put(&b->sec_entry, 1u);
 
     total_words = 5u + b->sec_caps.count + b->sec_entry.count + b->sec_decor.count + b->sec_types.count + b->sec_body.count;
@@ -15121,6 +15187,16 @@ bool xs_spirv_build_indirect_clamp_cs(struct xs_spirv_result *out)
     spv_buf_free(&b->sec_body);
     HeapFree(GetProcessHeap(), 0, b);
     return out->words != NULL;
+}
+
+bool xs_spirv_build_indirect_clamp_cs(struct xs_spirv_result *out)
+{
+    return ic_build_cs(out, false);
+}
+
+bool xs_spirv_build_detile_cs(struct xs_spirv_result *out)
+{
+    return ic_build_cs(out, true);
 }
 
 /* ============================================================================

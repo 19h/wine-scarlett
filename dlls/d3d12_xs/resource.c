@@ -639,6 +639,23 @@ static bool ensure_transient_ring_locked(struct xs_device *dev)
     return true;
 }
 
+/* The transient ring and its mirror slots have their own lock: every recording thread stages title memory at
+ * nearly every bind, and dev->lock serialized that with all other device work. Order: dev->lock, then this. */
+static inline void xs_stage_lock(struct xs_device *dev)
+{
+    if (!TryAcquireSRWLockExclusive(&dev->stage_lock))
+    {
+        LONG64 t0 = xs_ft_now();
+        AcquireSRWLockExclusive(&dev->stage_lock);
+        xs_ft_add(XS_FT_DEVLOCK_WAIT, t0);
+    }
+}
+
+static inline void xs_stage_unlock(struct xs_device *dev)
+{
+    ReleaseSRWLockExclusive(&dev->stage_lock);
+}
+
 void xs_device_mark_transient_submitted(struct xs_device *dev, ID3D12CommandQueue *host_queue)
 {
     UINT32 dirty, qi;
@@ -646,7 +663,7 @@ void xs_device_mark_transient_submitted(struct xs_device *dev, ID3D12CommandQueu
     ID3D12Fence *fence = NULL;
 
     if (!dev || !host_queue) return;
-    xs_dev_lock_enter(&dev->lock);
+    xs_stage_lock(dev);
     dirty = dev->transient_q_dirty;
     if (dirty && dev->transient_fence)
     {
@@ -658,7 +675,7 @@ void xs_device_mark_transient_submitted(struct xs_device *dev, ID3D12CommandQueu
         fence = dev->transient_fence;
         ID3D12Fence_AddRef(fence);
     }
-    LeaveCriticalSection(&dev->lock);
+    xs_stage_unlock(dev);
 
     if (fence)
     {
@@ -674,7 +691,7 @@ static inline UINT32 xs_stage_bucket(UINT64 key_va, UINT32 size)
     return (UINT32)(((key_va ^ ((UINT64)size << 40)) * 0x9e3779b97f4a7c15ull) >> (64u - XS_STAGE_HASH_BITS));
 }
 
-/* dev->lock held. Entries that can be found here are always live: xs_stage_drop_quarter_locked() unlinks them
+/* dev->stage_lock held. Entries that can be found here are always live: xs_stage_drop_quarter_locked() unlinks them
  * before their ring quarter is used again. */
 static UINT32 xs_stage_find_locked(struct xs_device *dev, UINT64 key_va, const BYTE *src, UINT32 size)
 {
@@ -688,7 +705,7 @@ static UINT32 xs_stage_find_locked(struct xs_device *dev, UINT64 key_va, const B
     return 0;
 }
 
-/* dev->lock held. Returns 0 when no entry can be had. */
+/* dev->stage_lock held. Returns 0 when no entry can be had. */
 static UINT32 xs_stage_insert_locked(struct xs_device *dev, UINT64 key_va, const BYTE *src, UINT32 size,
         UINT64 ring_off, UINT32 quarter, UINT32 q_gen)
 {
@@ -743,7 +760,7 @@ static UINT32 xs_stage_insert_locked(struct xs_device *dev, UINT64 key_va, const
     return e;
 }
 
-/* dev->lock held: the ring is about to use quarter q again; forget the mirror slots that lived in it. */
+/* dev->stage_lock held: the ring is about to use quarter q again; forget the mirror slots that lived in it. */
 static void xs_stage_drop_quarter_locked(struct xs_device *dev, UINT32 q)
 {
     UINT32 e, next;
@@ -799,7 +816,7 @@ static void transient_alloc_locked(struct xs_device *dev, UINT64 alloc_sz,
                 HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
                 DWORD wr = WAIT_OBJECT_0;
                 ID3D12Fence_AddRef(fence);
-                LeaveCriticalSection(&dev->lock);
+                xs_stage_unlock(dev);
                 if (ev)
                 {
                     if (SUCCEEDED(ID3D12Fence_SetEventOnCompletion(fence, need, ev)))
@@ -811,7 +828,7 @@ static void transient_alloc_locked(struct xs_device *dev, UINT64 alloc_sz,
                     CloseHandle(ev);
                 }
                 ID3D12Fence_Release(fence);
-                xs_dev_lock_enter(&dev->lock);
+                xs_stage_lock(dev);
                 if (wr != WAIT_OBJECT_0)
                     WARN("TRANSIENT_WRAP_TIMEOUT q=%u need=%I64u done=%I64u\n",
                             next_q, need, ID3D12Fence_GetCompletedValue(dev->transient_fence));
@@ -840,10 +857,10 @@ D3D12_GPU_VIRTUAL_ADDRESS xs_stage_cpu_bytes(struct xs_device *dev, const void *
     D3D12_GPU_VIRTUAL_ADDRESS out_va;
     if (!dev || !src || !byte_size) return 0;
 
-    xs_dev_lock_enter(&dev->lock);
+    xs_stage_lock(dev);
     if (!ensure_transient_ring_locked(dev))
     {
-        LeaveCriticalSection(&dev->lock);
+        xs_stage_unlock(dev);
         return 0;
     }
     alloc_sz = (byte_size + 255ull) & ~255ull;
@@ -852,7 +869,7 @@ D3D12_GPU_VIRTUAL_ADDRESS xs_stage_cpu_bytes(struct xs_device *dev, const void *
     if (byte_size > alloc_sz) byte_size = alloc_sz;
     memcpy(dev->transient_ptr + dst_off, src, (SIZE_T)byte_size);
     out_va = dev->transient_gpu_va + dst_off;
-    LeaveCriticalSection(&dev->lock);
+    xs_stage_unlock(dev);
     return out_va;
 }
 
@@ -941,10 +958,10 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_devic
         LONG epoch = dev->stage_epoch;
         UINT32 w;
         if (s_fast < 0) s_fast = XS_GETENV("XS_STAGE_FAST") ? 1 : 0;
-        xs_dev_lock_enter(&dev->lock);
-        if (dev->transient_ptr && s_fast)
+        if (s_fast)
         {
-            for (w = 0; w < 4u; ++w)
+            xs_stage_lock(dev);
+            for (w = 0; dev->transient_ptr && w < 4u; ++w)
             {
                 struct xs_stage_cache_entry *ce = &dev->stage_cache[cache_slot + w];
                 if (ce->epoch == epoch && ce->xbox_va == key_va && ce->byte_size == copy_sz
@@ -952,13 +969,13 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_devic
                 {
                     D3D12_GPU_VIRTUAL_ADDRESS hit_va = ce->host_va;
                     dev->transient_q_dirty |= (1u << ce->quarter);
-                    LeaveCriticalSection(&dev->lock);
+                    xs_stage_unlock(dev);
                     InterlockedIncrement(&dev->stage_hits_fast);
                     return hit_va;
                 }
             }
+            xs_stage_unlock(dev);
         }
-        LeaveCriticalSection(&dev->lock);
     }
 
     avail = readable_bytes_at(src_ptr, copy_sz);
@@ -970,16 +987,16 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_devic
         h_hi = h.hi ^ (copy_sz * 0x9e3779b97f4a7c15ull);
     }
 
-    xs_dev_lock_enter(&dev->lock);
+    xs_stage_lock(dev);
     if (!ensure_transient_ring_locked(dev))
     {
-        LeaveCriticalSection(&dev->lock);
+        xs_stage_unlock(dev);
         return dev->m_NullConstantBufferAddress ? dev->m_NullConstantBufferAddress : 0;
     }
     if (!avail)
     {
         D3D12_GPU_VIRTUAL_ADDRESS zero_va = dev->transient_gpu_va;
-        LeaveCriticalSection(&dev->lock);
+        xs_stage_unlock(dev);
         return zero_va;
     }
     {
@@ -994,7 +1011,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_devic
                 D3D12_GPU_VIRTUAL_ADDRESS hit_va = ce->host_va;
                 dev->transient_q_dirty |= (1u << ce->quarter);
                 ce->epoch = dev->stage_epoch;
-                LeaveCriticalSection(&dev->lock);
+                xs_stage_unlock(dev);
                 InterlockedIncrement(&dev->stage_hits_hash);
                 xs_stage_note(hit_va - dev->transient_gpu_va, src_ptr, avail);
                 return hit_va;
@@ -1043,7 +1060,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_devic
             ce->quarter = q;
             ce->epoch = dev->stage_epoch;
         }
-        LeaveCriticalSection(&dev->lock);
+        xs_stage_unlock(dev);
         InterlockedIncrement(&dev->stage_misses);
         __atomic_fetch_add(&dev->stage_miss_bytes, (LONG64)alloc_sz, __ATOMIC_SEQ_CST);
         xs_stage_note(dst_off, src_ptr, avail);
@@ -1175,7 +1192,7 @@ static bool xs_hash128_guarded(void *dst, const void *src, UINT64 len, struct xs
     return ok;
 }
 
-/* dev->lock held. Copy the avail readable bytes at s->src into the slot of s and remember their hash.
+/* dev->stage_lock held. Copy the avail readable bytes at s->src into the slot of s and remember their hash.
  * Kept here: while s->hashed, (h_lo, h_hi) is the hash of the first s->avail bytes of the slot and the rest of the
  * slot is zero. fresh: the slot was just allocated and holds ring garbage; it leaves here fully written. */
 static void xs_stage_store_locked(struct xs_device *dev, struct xs_stage_ent *s, UINT64 avail, bool fresh)
@@ -1260,7 +1277,7 @@ static void xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *
     /* A list this slot was brought up to date for may not have run yet (its submit epoch is not below sync_epoch):
      * it will read the new bytes. Counted, to tell whether addresses baked into host lists could share slots too. */
     pending = v->sync_epoch && v->sync_epoch > (safe_epoch ? *safe_epoch : xs_device_gpu_safe_epoch(dev));
-    xs_dev_lock_enter(&dev->lock);
+    xs_stage_lock(dev);
     s = &dev->stage_ents[v->ent];
     if (s->key_va == v->key_va && s->src == v->src && s->size == v->size && s->ring_off == v->ring_off
             && s->q_gen == v->q_gen)
@@ -1276,7 +1293,7 @@ static void xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *
             xs_stage_store_locked(dev, s, avail, false);
         }
     }
-    LeaveCriticalSection(&dev->lock);
+    xs_stage_unlock(dev);
 }
 
 /* The part of xs_stage_mirror() that needs the device lock: find or make the slot of the range, note it in the list.
@@ -1291,28 +1308,28 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
     UINT32 e, q = 0, q_gen = 0;
     bool created = false, noted = false;
 
-    xs_dev_lock_enter(&dev->lock);
+    xs_stage_lock(dev);
     if (!ensure_transient_ring_locked(dev))
     {
-        LeaveCriticalSection(&dev->lock);
+        xs_stage_unlock(dev);
         return dev->m_NullConstantBufferAddress ? dev->m_NullConstantBufferAddress : 0;
     }
     if ((UINT64)size + 4096u + 256u > (dev->transient_size >> 2))
     {
         /* a ring too small for a slot of this size: snapshot, clamped there */
-        LeaveCriticalSection(&dev->lock);
+        xs_stage_unlock(dev);
         return xs_stage_va_to_transient_ring_i(dev, key_va, src, size);
     }
     if (!(e = xs_stage_find_locked(dev, key_va, src, size)))
     {
-        /* First use of the range: it needs a slot. Probe the memory without the device lock. */
-        LeaveCriticalSection(&dev->lock);
+        /* First use of the range: it needs a slot. Probe the memory without the lock. */
+        xs_stage_unlock(dev);
         avail = readable_bytes_at(src, size);
-        xs_dev_lock_enter(&dev->lock);
+        xs_stage_lock(dev);
         if (!avail)
         {
             out_va = dev->transient_gpu_va; /* zeroed scratch page, as for a snapshot */
-            LeaveCriticalSection(&dev->lock);
+            xs_stage_unlock(dev);
             return out_va;
         }
         if (!(e = xs_stage_find_locked(dev, key_va, src, size)))
@@ -1334,7 +1351,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
                     if (!xs_hash128_guarded(dst, src, avail, &h)) avail = 0;
                     if (avail < size) memset(dst + avail, 0, (SIZE_T)(size - avail));
                     out_va = dev->transient_gpu_va + dst_off;
-                    LeaveCriticalSection(&dev->lock);
+                    xs_stage_unlock(dev);
                     return out_va;
                 }
                 created = true;
@@ -1366,20 +1383,20 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
         /* filled before the lock is released: a slot never shows ring garbage to anyone */
         xs_stage_store_locked(dev, s, avail, true);
         InterlockedIncrement(&dev->stage_n_new);
-        LeaveCriticalSection(&dev->lock);
+        xs_stage_unlock(dev);
         return out_va;
     }
     InterlockedIncrement(&dev->stage_n_shared);
     if (noted)
     {
         /* the list brings the slot up to date when it is given to a queue (xs_stage_sync_lists) */
-        LeaveCriticalSection(&dev->lock);
+        xs_stage_unlock(dev);
         return out_va;
     }
     /* No list follows this up (descriptor creation and copy, heap sync before a submission, a note that could not
      * be stored): the bytes of this moment, like the snapshot this replaces. */
     xs_stage_view_locked(s, e, &v);
-    LeaveCriticalSection(&dev->lock);
+    xs_stage_unlock(dev);
     xs_stage_refresh(dev, &v, NULL, ~0ull);
     return out_va;
 }
@@ -1401,7 +1418,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror(struct xs_device *dev,
     if ((cl = xs_stage_cl))
     {
         /* The list already noted the slot of this range: no lock, no look at the memory, no timer. The note is only
-         * good while the slot's ring quarter was not recycled; the generation changes under dev->lock only, and a
+         * good while the slot's ring quarter was not recycled; the generation changes under dev->stage_lock only, and a
          * late read here at worst takes the slow path, which replaces the dead note. */
         ref = xs_cl_sref_find(cl, key_va, src_ptr, size);
         if (ref && ref->q_gen == __atomic_load_n(&dev->transient_q_gen[ref->quarter], __ATOMIC_RELAXED))
@@ -1454,7 +1471,7 @@ void xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists
             struct gameos_read_range ranges[64];
             UINT32 end = j + min(cl->sref_count - j, (UINT32)ARRAY_SIZE(views)), used = 0, k;
 
-            xs_dev_lock_enter(&dev->lock);
+            xs_stage_lock(dev);
             for (; j < end; ++j)
             {
                 const struct xs_stage_ref *r = &cl->sref[j];
@@ -1476,7 +1493,7 @@ void xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists
                 ranges[used++].size = s->size;
                 s->sync_epoch = pass_epoch;
             }
-            LeaveCriticalSection(&dev->lock);
+            xs_stage_unlock(dev);
             if (!used) continue;
             xs_query_read_ranges(ranges, used);
             for (k = 0; k < used; ++k)

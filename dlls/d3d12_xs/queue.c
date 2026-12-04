@@ -397,6 +397,7 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
 failed:
     XS_AC_JOIN();
 #undef XS_AC_JOIN
+    xs_device_refresh_private_uploads(q->dev);
     xs_device_retry_placed_textures(q->dev, held_texs, n_dirty);
     LeaveCriticalSection(&q->dev->upload_lock);
     xs_device_release_dirty_tex_refs(held_texs, n_dirty);

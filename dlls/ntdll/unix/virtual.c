@@ -128,6 +128,7 @@ struct file_view
     unsigned long long query_run_gen;    /* value of vprot_gen when the run was computed */
     BYTE               query_run_vprot;  /* protection byte shared by every page in the run */
     BOOL               has_phys_frames;
+    BOOL               gameos_write_watch;
 };
 
 #define SYMBOLIC_LINK_QUERY 0x0001
@@ -1642,6 +1643,7 @@ static struct file_view *alloc_view(void)
      * create_view(), which remove_pages_from_view() bypasses. */
     ret->query_run_start = ret->query_run_end = NULL;
     ret->has_phys_frames = FALSE;
+    ret->gameos_write_watch = FALSE;
     return ret;
 }
 
@@ -2206,6 +2208,7 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
             set_vprot( view, base, size, vprot );
         }
         view->protect = vprot | VPROT_PLACEHOLDER;
+        view->gameos_write_watch = FALSE;
         if (vprot & VPROT_WRITEWATCH)
         {
             kernel_writewatch_register_range( view, base, size, TRUE );
@@ -2439,6 +2442,7 @@ static NTSTATUS remove_pages_from_view( struct file_view *view, char *base, size
         new_view->size    = (char *)view->base + view->size - (char *)new_view->base;
         new_view->protect = view->protect;
         new_view->has_phys_frames = view->has_phys_frames;
+        new_view->gameos_write_watch = view->gameos_write_watch;
 
         unregister_view( view );
         view->size = base - (char *)view->base;
@@ -2498,6 +2502,7 @@ static NTSTATUS free_pages_preserve_placeholder( struct file_view *view, char *b
 
     if (view->has_phys_frames) phys_va_forget_range_locked( view->base, view->size );
     view->protect = VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER;
+    view->gameos_write_watch = FALSE;
     reset_page_vprot( view->base, view->size );
     anon_mmap_fixed( view->base, ROUND_SIZE( 0, view->size, host_page_mask ), PROT_NONE, 0 );
     return STATUS_SUCCESS;
@@ -8299,11 +8304,20 @@ NTSTATUS gameos_query_readable_ranges( struct gameos_read_range *ranges, ULONG c
     return STATUS_SUCCESS;
 }
 
+/* Async write watch follows the underlying PTE. A Windows private view
+ * whose pages have never been replaced by GameOS physical mappings has no
+ * other writable VA for those pages. Section views can be mapped elsewhere. */
+static BOOL gameos_private_watch_view( const struct file_view *view )
+{
+    return is_view_valloc( view ) && !(view->protect & VPROT_SYSTEM) && !view->has_phys_frames;
+}
+
 /* Most GPU buffers occupy one committed extent. Check a batch under one
  * virtual_mutex acquisition. Mixed views and protections use the ordinary
  * VirtualQuery path in the caller, including server-owned SEC_RESERVE ranges. */
-NTSTATUS gameos_query_watch_allocations( struct gameos_watch_range *ranges, ULONG count, BOOL classify )
+NTSTATUS gameos_query_watch_allocations( struct gameos_watch_range *ranges, ULONG count, ULONG query )
 {
+    BOOL classify = query != GAMEOS_QUERY_WATCH_ALLOCATIONS;
     sigset_t sigset;
     ULONG i;
 
@@ -8319,6 +8333,8 @@ NTSTATUS gameos_query_watch_allocations( struct gameos_watch_range *ranges, ULON
         ranges[i].allocation_base = 0;
         base = ROUND_ADDR( base, page_mask );
         if (!size || !(view = find_view( base, size ))) continue;
+        if (query == GAMEOS_QUERY_PRIVATE_WATCH
+                && (!gameos_private_watch_view( view ) || !view->gameos_write_watch)) continue;
         if ((view->protect & SEC_RESERVE) || (!classify && !(view->protect & VPROT_WRITEWATCH))) continue;
         if (get_vprot_range_size( base, size, ~VPROT_WRITEWATCH, &vprot ) != size) continue;
         if (classify && (!(vprot & VPROT_COMMITTED) || (vprot & VPROT_GUARD)
@@ -8373,7 +8389,7 @@ NTSTATUS gameos_collect_write_watch( struct gameos_watch_batch *batch )
     return STATUS_SUCCESS;
 }
 
-NTSTATUS gameos_enable_write_watch( void *base, SIZE_T size )
+NTSTATUS gameos_enable_write_watch( void *base, SIZE_T size, BOOL private_only )
 {
     NTSTATUS status = STATUS_NOT_SUPPORTED;
 #ifdef USE_UFFD_WRITEWATCH
@@ -8381,7 +8397,8 @@ NTSTATUS gameos_enable_write_watch( void *base, SIZE_T size )
     struct file_view *view;
     char *cur, *end;
 
-    if (!base || !size) return STATUS_INVALID_PARAMETER;
+    if (!base || !size || (UINT_PTR)base > ~(UINT_PTR)0 - page_mask
+            || size > ~(UINT_PTR)0 - (UINT_PTR)base - page_mask) return STATUS_INVALID_PARAMETER;
     if (!use_kernel_writewatch) return STATUS_NOT_SUPPORTED;
 
     size = ROUND_SIZE( base, size, page_mask );
@@ -8396,6 +8413,12 @@ NTSTATUS gameos_enable_write_watch( void *base, SIZE_T size )
         view = find_view( cur, page_size );
         if (!view) { status = STATUS_INVALID_PARAMETER; break; }
         if (view->protect & SEC_IMAGE) { status = STATUS_NOT_SUPPORTED; break; }
+        if (private_only && (!gameos_private_watch_view( view ) || (char *)view->base + view->size < end
+                || ((view->protect & VPROT_WRITEWATCH) && !view->gameos_write_watch)))
+        {
+            status = STATUS_NOT_SUPPORTED;
+            break;
+        }
         if (!(view->protect & VPROT_WRITEWATCH))
         {
             view->protect |= VPROT_WRITEWATCH;
@@ -8405,6 +8428,7 @@ NTSTATUS gameos_enable_write_watch( void *base, SIZE_T size )
                 status = STATUS_NOT_SUPPORTED;
                 break;
             }
+            view->gameos_write_watch = TRUE;
         }
         else if (!gameos_repair_write_watch( view, cur, min(end, (char *)view->base + view->size) ))
         {

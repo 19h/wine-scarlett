@@ -2431,11 +2431,22 @@ void xs_resource_track_static_upload(struct xs_resource *r)
     xs_dev_lock_enter(&dev->lock);
     if (!r->static_upload_prev)
     {
+        const char *watch = XS_GETENV("XS_STATIC_PRIVATE_WATCH");
+        xs_direct_graphics_call call = xs_watch_graphics_call();
+        UINT64 range[2] = {(UINT_PTR)r->cpu_ptr, r->desc.Width};
+
+        if (watch && !strcmp(watch, "1") && call
+                && !call(GAMEOS_ENABLE_PRIVATE_WATCH, range, sizeof(range), NULL, 0))
+        {
+            r->static_upload_watch = true;
+            r->static_upload_initial = true;
+            ++dev->static_upload_watch_count;
+        }
+        else dev->static_upload_bytes += r->desc.Width;
         r->static_upload_next = dev->static_upload_views;
         if (r->static_upload_next) r->static_upload_next->static_upload_prev = &r->static_upload_next;
         dev->static_upload_views = r;
         r->static_upload_prev = &dev->static_upload_views;
-        dev->static_upload_bytes += r->desc.Width;
     }
     LeaveCriticalSection(&dev->lock);
 }
@@ -2450,6 +2461,36 @@ struct xs_static_upload_scan
     UINT32 total, changed;
     UINT64 bytes;
 };
+
+static bool xs_sync_static_upload_view(struct xs_resource *view, UINT64 size)
+{
+    UINT64 checksum;
+
+    if (size == ~0ull) size = readable_bytes_at(view->cpu_ptr, view->desc.Width);
+    if (!size) return false;
+    xs_audit_typed_upload(view, "submit", false);
+    /* The upload heap may be write-combined BAR memory. Compare in ordinary
+     * CPU memory and only write the upload on a change. */
+    if (!view->cpu_dirty && xs_linear_checksum(NULL, view->cpu_ptr, size, &checksum)
+            && checksum == view->last_upload_checksum) return false;
+    view->cpu_dirty = !xs_linear_checksum(view->mapped_upload_ptr, view->cpu_ptr, size,
+            &view->last_upload_checksum);
+    return !view->cpu_dirty;
+}
+
+/* The upload list could not be recorded. CPU-visible mirrors can still be
+ * refreshed before executing the title lists, without consuming dirty pages
+ * that a placed GPU buffer needs on the next successful upload. */
+void xs_device_refresh_private_uploads(struct xs_device *dev)
+{
+    struct xs_resource *res;
+
+    xs_dev_lock_enter(&dev->lock);
+    if (dev->static_upload_watch_count)
+        for (res = dev->static_upload_views; res; res = res->static_upload_next)
+            if (res->static_upload_watch) xs_sync_static_upload_view(res, ~0ull);
+    LeaveCriticalSection(&dev->lock);
+}
 
 static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
 {
@@ -2474,21 +2515,11 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
         xs_query_read_ranges(ranges, count);
         for (i = 0; i < count; ++i)
         {
-            UINT64 checksum, size = ranges[i].readable;
+            UINT64 size = ranges[i].readable;
             struct xs_resource *view = views[i];
             if (size == ~0ull) size = readable_bytes_at(view->cpu_ptr, view->desc.Width);
-            if (!size) continue;
             bytes += size;
-            xs_audit_typed_upload(view, "submit", false);
-            /* The upload heap may be write-combined BAR memory. Compare in
-             * ordinary CPU memory and only write the upload on a change. */
-            if (view->cpu_dirty || !xs_linear_checksum(NULL, view->cpu_ptr, size, &checksum)
-                    || checksum != view->last_upload_checksum)
-            {
-                view->cpu_dirty = !xs_linear_checksum(view->mapped_upload_ptr, view->cpu_ptr, size,
-                        &view->last_upload_checksum);
-                if (!view->cpu_dirty) ++changed;
-            }
+            if (xs_sync_static_upload_view(view, size)) ++changed;
         }
         total += count;
     }
@@ -2509,11 +2540,12 @@ static UINT32 xs_static_upload_snapshot_locked(struct xs_device *dev, struct xs_
 
     *out = NULL;
     *bytes = dev->static_upload_bytes;
-    for (r = dev->static_upload_views; r; r = r->static_upload_next) ++n;
+    for (r = dev->static_upload_views; r; r = r->static_upload_next)
+        if (!r->static_upload_watch) ++n;
     if (!n || !(list = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)n * sizeof(*list)))) return 0;
     n = 0;
     for (r = dev->static_upload_views; r; r = r->static_upload_next)
-        if (xs_try_addref_locked(&r->hdr)) list[n++] = r;
+        if (!r->static_upload_watch && xs_try_addref_locked(&r->hdr)) list[n++] = r;
     *out = list;
     return n;
 }
@@ -3240,7 +3272,7 @@ static void xs_ww_collect_free(struct xs_ww_collect *c)
 /* Sample CPU shadows before resetting write watch. Querying the PTE after the
  * comparison also catches writes during the comparison. Never reset it here. */
 static void xs_audit_watched_pages(const struct xs_watched_item *items, UINT32 count,
-        struct xs_resource **bufs)
+        struct xs_resource **bufs, UINT32 nplaced)
 {
     static LONG pass, total_missed, total_checked, total_changed;
     UINT32 seq = InterlockedIncrement(&pass), seed = seq * 2654435761u;
@@ -3257,7 +3289,7 @@ static void xs_audit_watched_pages(const struct xs_watched_item *items, UINT32 c
 
         seed = seed * 1664525u + 1013904223u;
         item = &items[((UINT64)seed * count) >> 32];
-        if (item->is_heap) continue;
+        if (item->is_heap || item->item_idx >= nplaced) continue;
         res = bufs[item->item_idx];
         seed = seed * 1664525u + 1013904223u;
         page = item->pstart + ((((UINT64)seed * ((item->pend - item->pstart) >> 12)) >> 32) << 12);
@@ -3494,17 +3526,24 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
     struct xs_watched_item *watched = stack_watched;
     UINT32 cap = ARRAY_SIZE(stack_bufs);
     UINT32 wcap = ARRAY_SIZE(stack_watched);
-    UINT32 nheaps = 0, nbufs = 0, nwatched = 0, inaccessible = 0, i;
+    UINT32 nheaps = 0, nbufs = 0, nplaced, nwatched = 0, inaccessible = 0, i;
+    UINT32 slot_count;
     bool gpu_work = false;
     bool sync_bufs = (host_cl != NULL && dev && dev->placed_uav_buf_count > 0);
     static int verify = -1;
     static int traffic = -1;
+    static int profile = -1;
+    static int audit_static = -1;
+    bool profile_scan;
     bool verify_frame;
     LONG64 ft_sec;
 
     if (!dev)
         return false;
     if (traffic < 0) traffic = XS_GETENV("XS_WATCH_TRAFFIC") != NULL;
+    if (profile < 0) profile = XS_GETENV("XS_WATCH_TIMING") != NULL;
+    if (audit_static < 0) audit_static = XS_GETENV("XS_AUDIT_STATIC_PRIVATE_WATCH") != NULL;
+    profile_scan = profile && dev->in_3d_world >= 2 && !(dev->dbg_present_count % 50);
     if (verify == -1) verify = XS_GETENV("XS_VERIFY_UPLOAD_SHADOW") != NULL;
     verify_frame = verify && sync_bufs && dev->in_3d_world >= 2
             && dev->last_shadow_verify_frame != dev->dbg_present_count;
@@ -3527,24 +3566,25 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
         if (!xs_try_addref_locked(&h->hdr)) continue;
         heaps[nheaps++] = h;
     }
+    slot_count = (sync_bufs ? dev->va_count : 0) + dev->static_upload_watch_count;
+    if (slot_count > cap)
+    {
+        struct xs_resource **dyn = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)slot_count * sizeof(*dyn));
+        bool *ddir = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)slot_count * sizeof(*ddir));
+        if (dyn && ddir)
+        {
+            bufs = dyn;
+            dirty_flags = ddir;
+            cap = slot_count;
+        }
+        else
+        {
+            if (dyn) HeapFree(GetProcessHeap(), 0, dyn);
+            if (ddir) HeapFree(GetProcessHeap(), 0, ddir);
+        }
+    }
     if (sync_bufs)
     {
-        if (dev->va_count > cap)
-        {
-            struct xs_resource **dyn = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)dev->va_count * sizeof(*dyn));
-            bool *ddir = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)dev->va_count * sizeof(*ddir));
-            if (dyn && ddir)
-            {
-                bufs = dyn;
-                dirty_flags = ddir;
-                cap = dev->va_count;
-            }
-            else
-            {
-                if (dyn) HeapFree(GetProcessHeap(), 0, dyn);
-                if (ddir) HeapFree(GetProcessHeap(), 0, ddir);
-            }
-        }
         if (dev->wbuf_cache && dev->wbuf_change == dev->va_index.change && dev->wbuf_count <= cap)
         {
             /* No resource was registered or released since the last pass: the same buffers */
@@ -3588,6 +3628,26 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
                 dev->wbuf_change = dev->va_index.change;
             }
             else dev->wbuf_change = -1;
+        }
+    }
+    nplaced = nbufs;
+    if (dev->static_upload_watch_count)
+    {
+        struct xs_resource *res;
+        for (res = dev->static_upload_views; res; res = res->static_upload_next)
+        {
+            if (!res->static_upload_watch) continue;
+            if (nbufs == cap)
+            {
+                /* Another watch user may consume these pages this pass.
+                 * Refresh views that could not be included in the union. */
+                xs_sync_static_upload_view(res, ~0ull);
+                res->static_upload_initial = true;
+                continue;
+            }
+            if (!xs_try_addref_locked(&res->hdr)) continue;
+            dirty_flags[nbufs] = false;
+            bufs[nbufs++] = res;
         }
     }
     LeaveCriticalSection(&dev->lock);
@@ -3639,23 +3699,53 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
     for (i = 0; i < nbufs; ++i)
     {
         struct xs_resource *res = bufs[i];
-        UINT32 index = i % ARRAY_SIZE(ranges);
+        bool static_view = i >= nplaced;
+        UINT32 index = (static_view ? i - nplaced : i) % ARRAY_SIZE(ranges);
         if (!index)
         {
-            UINT32 j, count = min(nbufs - i, ARRAY_SIZE(ranges));
+            UINT32 j, count = min((static_view ? nbufs : nplaced) - i, ARRAY_SIZE(ranges));
             for (j = 0; j < count; ++j)
             {
                 ranges[j].address = (UINT_PTR)bufs[i + j]->cpu_ptr;
                 ranges[j].size = bufs[i + j]->desc.Width;
                 ranges[j].allocation_base = 0;
             }
-            if (query_ranges && query_ranges(watch_query, ranges, count * sizeof(*ranges), NULL, 0))
+            if (static_view)
+            {
+                xs_direct_graphics_call call = xs_watch_graphics_call();
+                if (!call || call(GAMEOS_QUERY_PRIVATE_WATCH, ranges, count * sizeof(*ranges), NULL, 0))
+                    for (j = 0; j < count; ++j) ranges[j].allocation_base = 0;
+            }
+            else if (query_ranges && query_ranges(watch_query, ranges, count * sizeof(*ranges), NULL, 0))
             {
                 if (watch_query == GAMEOS_QUERY_WATCH_ALLOCATIONS || query_ranges(GAMEOS_QUERY_WATCH_ALLOCATIONS,
                         ranges, count * sizeof(*ranges), NULL, 0))
                     query_ranges = NULL;
                 watch_query = GAMEOS_QUERY_WATCH_ALLOCATIONS;
             }
+        }
+        if (static_view)
+        {
+            UINT64 base = ranges[index].allocation_base;
+
+            if (base == GAMEOS_WATCH_INACCESSIBLE)
+            {
+                res->static_upload_initial = true;
+                continue;
+            }
+            if (!base || !append_watched_slices(&watched, &nwatched, &wcap, stack_watched,
+                    res->cpu_ptr, res->desc.Width, i, false, base))
+            {
+                res->static_upload_initial = true;
+                dirty_flags[i] = true;
+                continue;
+            }
+            if (res->static_upload_initial || res->cpu_dirty)
+            {
+                res->static_upload_initial = false;
+                dirty_flags[i] = true;
+            }
+            continue;
         }
         /* Reservations can acquire physical pages between submissions. Recheck
          * the entire extent next time and compare its initial contents on return. */
@@ -3697,15 +3787,15 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
         }
     }
 
-    if (nbufs)
+    if (nplaced)
     {
         static UINT32 s_max_nbufs = 0;
-        if (nbufs > s_max_nbufs)
+        if (nplaced > s_max_nbufs)
         {
             UINT64 tot = 0, unw = 0, big_w = 0, big_va = 0;
             UINT32 k, n_unw = 0;
-            s_max_nbufs = nbufs;
-            for (k = 0; k < nbufs; ++k)
+            s_max_nbufs = nplaced;
+            for (k = 0; k < nplaced; ++k)
             {
                 tot += bufs[k]->desc.Width;
                 if (!bufs[k]->uav_watch_active)
@@ -3717,7 +3807,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
                 }
             }
             WARN("UAV_BUFS_COUNT n=%u watched=%u heaps=%u total=%I64u MiB unwatched=%u (%I64u KiB, largest %I64u KiB at %#I64x)\n",
-                    nbufs, nwatched, nheaps, tot >> 20, n_unw, unw >> 10, big_w >> 10, big_va);
+                    nplaced, nwatched, nheaps, tot >> 20, n_unw, unw >> 10, big_w >> 10, big_va);
         }
     }
 
@@ -3726,7 +3816,6 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
     if (nwatched)
     {
         static int audit = -1;
-        static int profile = -1;
         UINT32 wi = 0;
         struct gameos_watch_batch batch;
         UINT32 batch_index = 0;
@@ -3738,7 +3827,6 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
         LONG64 query_ticks = 0, desc_ticks = 0, sorted;
         void *local_pages[2048];
         if (audit == -1) audit = XS_GETENV("XS_AUDIT_WATCH") != NULL;
-        if (profile == -1) profile = XS_GETENV("XS_WATCH_TIMING") != NULL;
         if (batching == -1) batching = XS_GETENV("XS_BATCH_WATCH") != NULL;
         if (parallel == -1)
         {
@@ -3747,7 +3835,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
         }
         use_batch = batching && query_ranges && sizeof(void *) == sizeof(UINT64);
         batch.completed = 0;
-        if (audit && nbufs) xs_audit_watched_pages(watched, nwatched, bufs);
+        if (audit && nplaced) xs_audit_watched_pages(watched, nwatched, bufs, nplaced);
         if (nwatched > 1)
         {
             UINT32 k;
@@ -3875,7 +3963,6 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
                 }
                 if (!cnt) break;
                 {
-                    ULONG_PTR d;
                     UINT32 k;
                     if (!gran) gran = 4096u;
 
@@ -3884,33 +3971,49 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
                     {
                         if (watched[k].is_heap)
                         {
-                            LONG64 start = xs_watch_count_traffic ? xs_ft_now() : 0;
+                            LONG64 start = profile_scan ? xs_ft_now() : 0;
                             xs_desc_sync_heap_page_list(dev, heaps[watched[k].item_idx], dirty_pages, cnt, gran);
                             if (start) desc_ticks += xs_ft_now() - start;
                         }
                     }
 
                     /* 2) Diff & upload any watched placed UAV/VB/CBV buffers overlapping these dirty pages */
-                    if (host_cl)
+                    if (nbufs)
                     {
-                        for (d = 0; d < cnt; ++d)
+                        ULONG_PTR first = 0;
+
+                        /* Both lists are sorted by VA. Walk to each buffer's first
+                         * dirty page once. Keep the per-page slices so an upload
+                         * cannot broaden a write into neighboring GPU-owned bytes. */
+                        for (k = w_lo; k < wi && first < cnt; ++k)
                         {
-                            UINT64 p0 = (UINT64)(ULONG_PTR)dirty_pages[d];
-                            UINT64 p1 = p0 + (UINT64)gran;
-                            for (k = w_lo; k < wi; ++k)
+                            const struct xs_watched_item *item = &watched[k];
+                            struct xs_resource *res;
+                            UINT64 b0, b1;
+                            ULONG_PTR d;
+
+                            if (item->is_heap) continue;
+                            while (first < cnt && (UINT_PTR)dirty_pages[first] + (UINT64)gran <= item->pstart)
+                                ++first;
+                            if (first == cnt) break;
+                            if ((UINT_PTR)dirty_pages[first] >= item->pend) continue;
+
+                            res = bufs[item->item_idx];
+                            if (item->item_idx >= nplaced)
                             {
-                                struct xs_resource *res;
-                                UINT64 b0, b1, s0, s1;
-                                if (watched[k].pstart >= p1) break;
-                                if (watched[k].is_heap || watched[k].pend <= p0) continue;
-                                res = bufs[watched[k].item_idx];
-                                b0 = (UINT64)(ULONG_PTR)res->cpu_ptr;
-                                b1 = b0 + res->desc.Width;
-                                if (p1 <= b0 || p0 >= b1) continue;
-                                s0 = (p0 > b0) ? (p0 - b0) : 0ull;
-                                s1 = (p1 < b1) ? (p1 - b0) : res->desc.Width;
-                                xs_uav_diff_and_upload_slice(dev, host_cl, res, s0, s1,
-                                        &dirty_flags[watched[k].item_idx], &gpu_work);
+                                dirty_flags[item->item_idx] = true;
+                                continue;
+                            }
+                            b0 = (UINT_PTR)res->cpu_ptr;
+                            b1 = b0 + res->desc.Width;
+                            for (d = first; d < cnt; ++d)
+                            {
+                                UINT64 p0 = (UINT_PTR)dirty_pages[d], p1 = p0 + gran;
+                                if (p0 >= item->pend || p0 >= b1) break;
+                                if (p1 <= b0) continue;
+                                xs_uav_diff_and_upload_slice(dev, host_cl, res,
+                                        max(p0, b0) - b0, min(p1, b1) - b0,
+                                        &dirty_flags[item->item_idx], &gpu_work);
                             }
                         }
                     }
@@ -3933,6 +4036,12 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
                             h->shadow_watch_active = false;
                             xs_desc_sync_heap_full(dev, h);
                         }
+                    }
+                    else if (watched[k].item_idx >= nplaced)
+                    {
+                        struct xs_resource *res = bufs[watched[k].item_idx];
+                        dirty_flags[watched[k].item_idx] = true;
+                        res->static_upload_initial = true;
                     }
                     else if (host_cl)
                     {
@@ -3961,11 +4070,47 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
 
     xs_flush_watch_copies(&copies);
     xs_watch_copies = NULL;
+    {
+        UINT32 checked = 0, missed = 0, raced = 0, refreshed = 0;
+        bool audit = audit_static && dev->in_3d_world >= 2 && !(dev->dbg_present_count % 50);
+
+        for (i = nplaced; i < nbufs; ++i)
+        {
+            struct xs_resource *res = bufs[i];
+            if (audit && !dirty_flags[i] && !res->static_upload_initial)
+            {
+                UINT64 sum;
+                ++checked;
+                if (xs_linear_checksum(NULL, res->cpu_ptr, res->desc.Width, &sum)
+                        && res->last_upload_checksum != sum)
+                {
+                    ULONG_PTR count = 1;
+                    void *page;
+                    DWORD granularity;
+                    if (!GetWriteWatch(0, res->cpu_ptr, res->desc.Width, &page, &count, &granularity) && count)
+                        ++raced;
+                    else
+                    {
+                        if (++missed <= 4)
+                            WARN("STATIC_PRIVATE_MISS f=%I64u va=%p width=%I64u\n",
+                                    dev->dbg_present_count, res->cpu_ptr, res->desc.Width);
+                    }
+                    dirty_flags[i] = true;
+                }
+            }
+            if (!dirty_flags[i]) continue;
+            xs_sync_static_upload_view(res, ~0ull);
+            ++refreshed;
+        }
+        if ((profile_scan || audit) && nbufs != nplaced)
+            WARN("STATIC_PRIVATE_WATCH f=%I64u watched=%u refresh=%u checked=%u missed=%u raced=%u\n",
+                    dev->dbg_present_count, nbufs - nplaced, refreshed, checked, missed, raced);
+    }
     if (nwatched) xs_ft_add(XS_FT_UP_WW, ft_sec);
     if (xs_watch_count_traffic && copies.regions_recorded)
         WARN("WATCH_COPY_BATCH f=%I64u qtype=%u regions=%u commands=%u\n", dev->dbg_present_count,
                 cl_type, copies.regions_recorded, copies.commands);
-    for (i = 0; i < nbufs; ++i)
+    for (i = 0; i < nplaced; ++i)
     {
         if (dirty_flags[i])
         {
@@ -4010,7 +4155,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
                     res->dbg_watch_compared, res->dbg_watch_uploaded, res->dbg_watch_copies);
             res->dbg_watch_compared = res->dbg_watch_uploaded = res->dbg_watch_copies = 0;
         }
-        if (!res->is_raw_placed)
+        if (i >= nplaced || !res->is_raw_placed)
             IUnknown_Release((IUnknown *)res);
     }
     xs_watch_count_traffic = false;
@@ -5337,7 +5482,8 @@ static void xs_raw_unlink_locked(struct xs_device *dev, struct xs_resource *r)
         if (r->static_upload_next) r->static_upload_next->static_upload_prev = r->static_upload_prev;
         r->static_upload_prev = NULL;
         r->static_upload_next = NULL;
-        dev->static_upload_bytes -= r->desc.Width;
+        if (r->static_upload_watch) --dev->static_upload_watch_count;
+        else dev->static_upload_bytes -= r->desc.Width;
     }
     xs_vai_remove(&dev->raw_range_index, r->xbox_va, r->size_bytes, r, 0);
 
@@ -6395,6 +6541,7 @@ void xs_device_release_raw_placed_resources(struct xs_device *dev)
     dev->raw_placed_count = 0;
     dev->static_upload_views = NULL;
     dev->static_upload_bytes = 0;
+    dev->static_upload_watch_count = 0;
     if (dev->raw_range_index.ents) HeapFree(GetProcessHeap(), 0, dev->raw_range_index.ents);
     if (dev->raw_range_index.small_heads) VirtualFree(dev->raw_range_index.small_heads, 0, MEM_RELEASE);
     if (dev->raw_range_index.large_heads) VirtualFree(dev->raw_range_index.large_heads, 0, MEM_RELEASE);

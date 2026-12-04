@@ -7435,10 +7435,12 @@ struct phys_alias
     struct wine_rb_entry entry;
     UINT64 cookie;
     UINT64 mapping_generation;
+    UINT64 protection_generation;
     UINT_PTR address;
     SIZE_T size, count;
     char *base;
-    UINT32 frames[];
+    BOOL mixed, has_holes;
+    struct gameos_physical_tile tiles[];
 };
 
 struct phys_frame_writes
@@ -7465,6 +7467,8 @@ static struct
     struct wine_rb_tree aliases;
     UINT64 next_cookie;
     UINT32 pins[GAMEOS_PHYS_MAX_PAGES];
+    UINT64 allocations[GAMEOS_PHYS_MAX_PAGES];
+    UINT64 allocation_generation;
     struct phys_frame_writes *writes;
     UINT64 write_epoch;
     UINT64 last_frame_write[GAMEOS_PHYS_MAX_PAGES];
@@ -7648,24 +7652,56 @@ static ULONG_PTR phys_va_map_get_locked( const void *va )
             ? entry->pfn : 0;
 }
 
+static UINT64 phys_frame_allocation_locked( UINT32 frame )
+{
+    if (!frame || frame >= phys_pool.total_pages || !(phys_pool.bitmap[frame / 64] & (1ull << (frame % 64))))
+        return 0;
+    return phys_pool.allocations[frame];
+}
+
 static BOOL phys_alias_frames_locked( struct phys_alias *alias, BOOL check )
 {
     SIZE_T frame_size = phys_pool.frame_size, i;
     UINT_PTR frame = alias->address & ~(frame_size - 1), end = alias->address + alias->size;
+    BOOL has_holes = FALSE;
+
     for (i = 0; i < alias->count; ++i, frame += frame_size)
     {
         struct phys_va_entry *entry = phys_va_slot_locked( frame >> page_shift );
         unsigned int lo = (max( frame, alias->address ) - frame) >> page_shift;
         unsigned int hi = (min( end - frame, frame_size ) + page_mask) >> page_shift;
         unsigned int mask = (1u << hi) - (1u << lo);
-        ULONG_PTR idx;
-        if (!entry || !entry->key || (entry->valid_pages & mask) != mask) return FALSE;
-        idx = entry->pfn / (frame_size / page_size);
-        if (!idx || idx >= phys_pool.total_pages || !(phys_pool.bitmap[idx / 64] & (1ull << (idx % 64))))
-            return FALSE;
-        if (check && alias->frames[i] != idx) return FALSE;
-        alias->frames[i] = idx;
+        struct gameos_physical_tile tile = {0};
+        unsigned int pages = entry && entry->key ? entry->valid_pages & mask : 0;
+        unsigned int missing = mask & ~pages;
+
+        if (missing)
+        {
+            if (!alias->mixed) return FALSE;
+            has_holes = TRUE;
+            /* An ordinary committed page needs the private-memory path.
+             * Only genuinely uncommitted pages can become sparse holes. */
+            while (missing)
+            {
+                unsigned int page = __builtin_ctz( missing );
+                if (get_page_vprot( (void *)(frame + page * page_size) ) & VPROT_COMMITTED) return FALSE;
+                missing &= missing - 1;
+            }
+        }
+        if (pages)
+        {
+            tile.frame = entry->pfn / (frame_size / page_size);
+            tile.pages = entry->valid_pages;
+            if (!(tile.allocation = phys_frame_allocation_locked( tile.frame ))) return FALSE;
+        }
+        if (check)
+        {
+            if (alias->tiles[i].frame != tile.frame || alias->tiles[i].allocation != tile.allocation
+                    || (alias->mixed && alias->tiles[i].pages != tile.pages)) return FALSE;
+        }
+        else alias->tiles[i] = tile;
     }
+    alias->has_holes = has_holes;
     return TRUE;
 }
 
@@ -7675,9 +7711,9 @@ static void release_phys_alias_locked( struct phys_alias *alias )
 
     for (i = 0; i < alias->count; ++i)
     {
-        UINT32 idx = alias->frames[i];
+        UINT32 idx = alias->tiles[i].frame;
 
-        if (--phys_pool.pins[idx] || (phys_pool.bitmap[idx / 64] & (1ull << (idx % 64)))) continue;
+        if (!idx || --phys_pool.pins[idx] || phys_frame_allocation_locked( idx )) continue;
         /* The guest freed this frame while it was leased. Reclaim it only
          * once no GPU backing can still read the old contents. */
 #if defined(__linux__) && defined(FALLOC_FL_PUNCH_HOLE) && defined(FALLOC_FL_KEEP_SIZE)
@@ -7690,10 +7726,16 @@ static void release_phys_alias_locked( struct phys_alias *alias )
     free( alias );
 }
 
-NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args,
-                              struct gameos_physical_frame_map *map, ULONG map_size )
+static NTSTATUS ensure_phys_pool_locked(void);
+
+NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args, void *map, ULONG map_size )
 {
-    const SIZE_T header_size = offsetof( struct gameos_physical_frame_map, frames );
+    BOOL mixed = op == GAMEOS_ACQUIRE_PHYSICAL_TILES;
+    const SIZE_T header_size = mixed ? offsetof( struct gameos_physical_tiles, tiles )
+            : offsetof( struct gameos_physical_frame_map, frames );
+    struct gameos_physical_frame_map *frames = mixed ? NULL : map;
+    struct gameos_physical_tiles *tiles = mixed ? map : NULL;
+    SIZE_T entry_size = mixed ? sizeof(*tiles->tiles) : sizeof(*frames->frames);
     struct phys_alias *alias;
     SIZE_T frame_size, count, size, i;
     UINT_PTR address = args->address;
@@ -7701,20 +7743,34 @@ NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args,
     NTSTATUS status = STATUS_INVALID_PARAMETER;
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if (!phys_pool.va_map && mixed && address && address == args->address && args->size
+            && args->size <= ~(UINT_PTR)0 - address)
+    {
+        const struct file_view *view = find_view( (void *)address, args->size );
+        if (view && (view->protect & VPROT_PHYSICAL))
+        {
+            if ((status = ensure_phys_pool_locked())) goto done;
+            status = STATUS_NO_MEMORY;
+        }
+    }
     if (!phys_pool.va_map) goto done;
+    status = STATUS_INVALID_PARAMETER;
     frame_size = phys_pool.frame_size;
-    if (op != GAMEOS_ACQUIRE_PHYSICAL_ALIAS)
+    if (op != GAMEOS_ACQUIRE_PHYSICAL_ALIAS && !mixed)
     {
         struct wine_rb_entry *entry = wine_rb_get( &phys_pool.aliases, &args->cookie );
         if (!entry) goto done;
         alias = WINE_RB_ENTRY_VALUE( entry, struct phys_alias, entry );
         if (op == GAMEOS_CHECK_PHYSICAL_ALIAS)
         {
-            if (alias->mapping_generation != phys_pool.mapping_generation && !phys_alias_frames_locked( alias, TRUE ))
+            if ((alias->mapping_generation != phys_pool.mapping_generation
+                    || (alias->has_holes && alias->protection_generation != vprot_gen))
+                    && !phys_alias_frames_locked( alias, TRUE ))
                 status = STATUS_NOT_MAPPED_VIEW;
             else
             {
                 alias->mapping_generation = phys_pool.mapping_generation;
+                alias->protection_generation = vprot_gen;
                 status = STATUS_SUCCESS;
             }
         }
@@ -7727,7 +7783,7 @@ NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args,
         goto done;
     }
     args->base = args->mapped_size = args->offset = args->cookie = 0;
-    if (map_size && !map) goto done;
+    if ((map_size || mixed) && !map) goto done;
     if (map)
     {
         if (map_size < header_size)
@@ -7735,7 +7791,8 @@ NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args,
             status = STATUS_BUFFER_TOO_SMALL;
             goto done;
         }
-        map->frame_size = map->frame_count = 0;
+        if (tiles) tiles->frame_size = tiles->frame_count = tiles->flags = tiles->reserved = 0;
+        else frames->frame_size = frames->frame_count = 0;
     }
     if (phys_pool.file_backed)
     {
@@ -7747,19 +7804,28 @@ NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args,
             || args->size > (UINT64)phys_pool.total_pages * frame_size) goto done;
     count = 1 + (((address & (frame_size - 1)) + args->size - 1) / frame_size);
     if (count > phys_pool.total_pages || count > ~(SIZE_T)0 / frame_size) goto done;
-    if (map && count > (map_size - header_size) / sizeof(*map->frames))
+    if (map && count > (map_size - header_size) / entry_size)
     {
-        map->frame_size = frame_size;
-        map->frame_count = count;
+        if (tiles)
+        {
+            tiles->frame_size = frame_size;
+            tiles->frame_count = count;
+        }
+        else
+        {
+            frames->frame_size = frame_size;
+            frames->frame_count = count;
+        }
         status = STATUS_BUFFER_TOO_SMALL;
         goto done;
     }
     size = count * frame_size;
     status = STATUS_NO_MEMORY;
-    if (!(alias = malloc( sizeof(*alias) + count * sizeof(*alias->frames) ))) goto done;
+    if (!(alias = malloc( sizeof(*alias) + count * sizeof(*alias->tiles) ))) goto done;
     alias->address = address;
     alias->size = args->size;
     alias->count = count;
+    alias->mixed = mixed;
     if (!phys_alias_frames_locked( alias, FALSE ))
     {
         free( alias );
@@ -7773,10 +7839,16 @@ NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args,
     }
     for (i = 0; i < count; )
     {
+        UINT32 frame = alias->tiles[i].frame;
         SIZE_T n = 1;
-        while (i + n < count && alias->frames[i + n] == alias->frames[i] + n) ++n;
+        if (!frame)
+        {
+            ++i;
+            continue;
+        }
+        while (i + n < count && alias->tiles[i + n].frame == frame + n) ++n;
         if (mmap( alias->base + i * frame_size, n * frame_size, PROT_READ | PROT_WRITE,
-                MAP_SHARED | MAP_FIXED, phys_pool.fd, (off_t)alias->frames[i] * frame_size ) == MAP_FAILED)
+                MAP_SHARED | MAP_FIXED, phys_pool.fd, (off_t)frame * frame_size ) == MAP_FAILED)
         {
             munmap( alias->base, size );
             free( alias );
@@ -7786,11 +7858,12 @@ NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args,
     }
     for (i = 0; i < count; ++i)
     {
-        UINT32 frame = alias->frames[i];
-        if (!phys_pool.pins[frame]++)
+        UINT32 frame = alias->tiles[i].frame;
+        if (frame && !phys_pool.pins[frame]++)
             phys_note_frame_writes_locked( frame, (1u << (frame_size / page_size)) - 1 );
     }
     alias->mapping_generation = phys_pool.mapping_generation;
+    alias->protection_generation = vprot_gen;
     do
         alias->cookie = ++phys_pool.next_cookie;
     while (!alias->cookie || wine_rb_put( &phys_pool.aliases, &alias->cookie, &alias->entry ));
@@ -7798,16 +7871,36 @@ NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args,
     args->mapped_size = size;
     args->offset = address & (frame_size - 1);
     args->cookie = alias->cookie;
-    if (map)
+    if (tiles)
     {
-        map->frame_size = frame_size;
-        map->frame_count = count;
-        memcpy( map->frames, alias->frames, count * sizeof(*map->frames) );
+        const struct file_view *view = find_view( (void *)address, args->size );
+        tiles->frame_size = frame_size;
+        tiles->frame_count = count;
+        if (view && (view->protect & VPROT_PHYSICAL)) tiles->flags = GAMEOS_PHYSICAL_TILES_RESERVED;
+        memcpy( tiles->tiles, alias->tiles, count * sizeof(*tiles->tiles) );
+    }
+    else if (frames)
+    {
+        frames->frame_size = frame_size;
+        frames->frame_count = count;
+        for (i = 0; i < count; ++i) frames->frames[i] = alias->tiles[i].frame;
     }
     status = STATUS_SUCCESS;
 done:
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return status;
+}
+
+NTSTATUS gameos_query_physical_allocations( struct gameos_physical_allocation *allocations, ULONG count )
+{
+    sigset_t sigset;
+    ULONG i;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    for (i = 0; i < count; ++i)
+        allocations[i].allocation = phys_frame_allocation_locked( allocations[i].frame );
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS gameos_query_physical_mappings( const struct gameos_physical_mapping_query *query,
@@ -8114,6 +8207,7 @@ NTSTATUS gameos_alloc_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PT
     status = ensure_phys_pool_locked();
     if (!status)
     {
+        UINT64 generation = ++phys_pool.allocation_generation;
         /* NT/GameOS user physical PFNs are always in 4 KiB hardware PFN units (64 KiB => stride 16) */
         pfn_stride = phys_pool.frame_size / page_size;
         for (idx = phys_pool.next_hint; idx < phys_pool.total_pages && allocated < requested; idx++)
@@ -8123,6 +8217,7 @@ NTSTATUS gameos_alloc_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PT
             if (!(phys_pool.bitmap[word] & bit) && !phys_pool.pins[idx])
             {
                 phys_pool.bitmap[word] |= bit;
+                phys_pool.allocations[idx] = generation;
                 pfns[allocated++] = idx * pfn_stride;
                 phys_pool.allocated_pages++;
             }
@@ -8136,6 +8231,7 @@ NTSTATUS gameos_alloc_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PT
                 if (!(phys_pool.bitmap[word] & bit) && !phys_pool.pins[idx])
                 {
                     phys_pool.bitmap[word] |= bit;
+                    phys_pool.allocations[idx] = generation;
                     pfns[allocated++] = idx * pfn_stride;
                     phys_pool.allocated_pages++;
                 }

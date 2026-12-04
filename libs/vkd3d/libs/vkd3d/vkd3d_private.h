@@ -183,6 +183,7 @@ struct vkd3d_vulkan_info
 
     VkPhysicalDeviceSparseProperties sparse_properties;
     bool sparse_binding;
+    bool sparse_buffer_aliasing;
     bool sparse_residency_3d;
 
     VkPhysicalDeviceTexelBufferAlignmentPropertiesEXT texel_buffer_alignment_properties;
@@ -1399,6 +1400,9 @@ struct vkd3d_queue
     struct vkd3d_mutex mutex;
 
     VkQueue vk_queue;
+    VkSemaphore sparse_timeline;
+    uint64_t sparse_timeline_value;
+    bool sparse_failed;
 
     uint64_t completed_sequence_number;
     uint64_t submitted_sequence_number;
@@ -1432,6 +1436,7 @@ enum vkd3d_cs_op
     VKD3D_CS_OP_EXECUTE,
     VKD3D_CS_OP_UPDATE_MAPPINGS,
     VKD3D_CS_OP_COPY_MAPPINGS,
+    VKD3D_CS_OP_BIND_SPARSE_BUFFERS,
 };
 
 struct vkd3d_cs_wait
@@ -1476,6 +1481,13 @@ struct vkd3d_cs_copy_mappings
     D3D12_TILE_MAPPING_FLAGS flags;
 };
 
+struct vkd3d_cs_bind_sparse_buffers
+{
+    unsigned int count;
+    VkSparseBufferMemoryBindInfo *buffers;
+    VkSparseMemoryBind *binds;
+};
+
 struct vkd3d_cs_op_data
 {
     enum vkd3d_cs_op opcode;
@@ -1486,6 +1498,7 @@ struct vkd3d_cs_op_data
         struct vkd3d_cs_execute execute;
         struct vkd3d_cs_update_mappings update_mappings;
         struct vkd3d_cs_copy_mappings copy_mappings;
+        struct vkd3d_cs_bind_sparse_buffers bind_sparse_buffers;
     } u;
 };
 

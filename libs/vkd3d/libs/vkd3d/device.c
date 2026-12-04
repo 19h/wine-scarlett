@@ -1846,6 +1846,8 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
     vulkan_info->geometry_shaders = physical_device_info->features2.features.geometryShader;
     vulkan_info->tessellation_shaders = physical_device_info->features2.features.tessellationShader;
     vulkan_info->sparse_binding = features->sparseBinding;
+    vulkan_info->sparse_buffer_aliasing = features->sparseBinding && features->sparseResidencyBuffer
+            && features->sparseResidencyAliased;
     vulkan_info->sparse_residency_3d = features->sparseResidencyImage3D;
     vulkan_info->rasterization_stream = physical_device_info->xfb_properties.transformFeedbackRasterizationStreamSelect;
     vulkan_info->transform_feedback_queries = physical_device_info->xfb_properties.transformFeedbackQueries;

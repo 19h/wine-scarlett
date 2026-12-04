@@ -261,6 +261,9 @@ enum xs_gfx10_enc
 #define GFX10_OP_LITERAL  255u
 #define GFX10_OP_VGPR0    256u
 #define GFX10_OP_DPP_TEMP 0x200u
+/* VOP1/VOP2 SDWA sources after byte/word selection (emit_vop_sdwa in shader_spirv.c) */
+#define GFX10_OP_SDWA_TEMP0 0x201u
+#define GFX10_OP_SDWA_TEMP1 0x202u
 
 struct xs_gfx10_inst
 {

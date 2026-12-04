@@ -1293,7 +1293,13 @@ void xs_desc_sync_range(struct xs_device *dev, struct xs_desc_heap *dst_heap, UI
     if (start_idx + count > dst_heap->desc.NumDescriptors)
         count = dst_heap->desc.NumDescriptors - start_idx;
 
-    if (restage < 0) restage = XS_GETENV("XS_NO_RESTAGE") ? 0 : 1;
+    if (restage < 0)
+    {
+        restage = XS_GETENV("XS_NO_RESTAGE") ? 0 : 1;
+        /* Table binds of all recording threads take desc_lock for ~2 us each, ~10k times a frame, and most find it
+         * taken: spinning a little beats a sleep and a wake-up through the kernel. */
+        SetCriticalSectionSpinCount(&dev->desc_lock, 4000);
+    }
     EnterCriticalSection(&dev->desc_lock);
     for (k = 0; k < count; ++k)
         xs_desc_sync_slot_locked(dev, dst_heap, start_idx + k, restage != 0);

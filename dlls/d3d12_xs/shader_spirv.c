@@ -375,6 +375,7 @@ struct spv_ctx
     UINT32 cs_host_threads;
     UINT32 dpp_src0_val;
     UINT32 dpp_lane_mask;
+    UINT32 sdwa_src_val[2];
 
     UINT32 var_vs_in[XS_MAX_SIG_ELEMS];
     UINT32 var_vs_out[XS_MAX_SIG_ELEMS];
@@ -1280,6 +1281,8 @@ static void wr_v_f32(struct spv_ctx *c, UINT32 idx, UINT32 fval)
 static UINT32 rd_op_u32(struct spv_ctx *c, UINT16 op, UINT32 lit)
 {
     if (op == GFX10_OP_DPP_TEMP) return c->dpp_src0_val;
+    if (op == GFX10_OP_SDWA_TEMP0) return c->sdwa_src_val[0];
+    if (op == GFX10_OP_SDWA_TEMP1) return c->sdwa_src_val[1];
     if (op < MAX_SGPRS) return rd_s_u32(c, op);
     if (c->cs_mask_mode)
     {
@@ -5573,6 +5576,41 @@ static void emit_vop2_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sd
         b = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, rd_op_u32(c, src1, lit), const_u32(c, 0xffffffu));
         wr_v_u32(c, dst_v, emit_binop(c, SpvOpIMul, c->t_u32, a, b));
         break;
+    case 0x0au: /* v_mul_hi_i32_i24: bits 63:32 of the 48-bit product of two signed 24-bit values */
+    {
+        UINT32 ext;
+        a = emit_triop(c, SpvOpBitFieldSExtract, c->t_i32,
+                emit_bitcast(c, c->t_i32, rd_op_u32(c, src0, lit)), const_u32(c, 0), const_u32(c, 24));
+        b = emit_triop(c, SpvOpBitFieldSExtract, c->t_i32,
+                emit_bitcast(c, c->t_i32, rd_op_u32(c, src1, lit)), const_u32(c, 0), const_u32(c, 24));
+        ext = emit_binop(c, SpvOpSMulExtended, c->t_st_i32x2, a, b);
+        wr_v_u32(c, dst_v, emit_bitcast(c, c->t_u32, emit_extract(c, c->t_i32, ext, 1)));
+        break;
+    }
+    case 0x0cu: /* v_mul_hi_u32_u24: bits 63:32 of the 48-bit product of two unsigned 24-bit values */
+    {
+        UINT32 ext;
+        a = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, rd_op_u32(c, src0, lit), const_u32(c, 0xffffffu));
+        b = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, rd_op_u32(c, src1, lit), const_u32(c, 0xffffffu));
+        ext = emit_binop(c, SpvOpUMulExtended, c->t_st_u32x2, a, b);
+        wr_v_u32(c, dst_v, emit_extract(c, c->t_u32, ext, 1));
+        break;
+    }
+    case 0x0du: /* v_dot4c_i32_i8: D += the sum of the four products of the signed bytes of src0 and src1 */
+    {
+        UINT32 k, sum = rd_v_u32(c, dst_v);
+        a = emit_bitcast(c, c->t_i32, rd_op_u32(c, src0, lit));
+        b = emit_bitcast(c, c->t_i32, rd_op_u32(c, src1, lit));
+        for (k = 0; k < 4; ++k)
+        {
+            UINT32 ab = emit_triop(c, SpvOpBitFieldSExtract, c->t_i32, a, const_u32(c, k * 8u), const_u32(c, 8));
+            UINT32 bb = emit_triop(c, SpvOpBitFieldSExtract, c->t_i32, b, const_u32(c, k * 8u), const_u32(c, 8));
+            sum = emit_binop(c, SpvOpIAdd, c->t_u32, sum,
+                    emit_bitcast(c, c->t_u32, emit_binop(c, SpvOpIMul, c->t_i32, ab, bb)));
+        }
+        wr_v_u32(c, dst_v, sum);
+        break;
+    }
     case 0x0fu: /* v_min_f32 */
         fa = rd_op_f32(c, src0, lit, !!(abs_m & 1), !!(neg_m & 1));
         fb = rd_op_f32(c, src1, lit, !!(abs_m & 2), !!(neg_m & 2));
@@ -7161,6 +7199,61 @@ static void emit_mesh_primitive_probe(struct spv_ctx *c, UINT32 tid, UINT32 base
     emit_store(c, ptr, id);
 }
 
+/* Whether a VOP1 (vop2 false) or VOP2 opcode writes a 16-bit result. With SDWA dst_sel DWORD such a result
+ * fills bits 15:0 and dst_unused decides bits 31:16, as for dst_sel WORD_0. */
+static bool sdwa_16bit_result(bool vop2, UINT16 op)
+{
+    if (vop2) return op >= 0x32u && op <= 0x3bu; /* v_add_f16 .. v_ldexp_f16 */
+    return op == 0x0au /* v_cvt_f16_f32 */ || (op >= 0x50u && op <= 0x61u); /* v_cvt_f16_u16 .. v_cos_f16 */
+}
+
+/* VOP1/VOP2 with SDWA, for every opcode: the sources are selected (byte/word, zero or sign extended) before the
+ * operation and handed to it as pseudo operands, the operation runs as without SDWA, and its result is put into
+ * dst_sel with dst_unused deciding the other bits. Opcode handlers that knew SDWA themselves see it cleared. */
+static void emit_vop_sdwa(struct spv_ctx *c, const struct xs_gfx10_inst *in, bool vop2)
+{
+    struct xs_gfx10_inst plain = *in;
+    UINT16 dst = in->dst - GFX10_OP_VGPR0;
+    UINT32 old, res, off, mask, field, merged;
+    UINT8 sel = in->sdwa_dst_sel;
+
+    plain.sdwa_valid = false;
+    c->sdwa_src_val[0] = apply_sdwa_src(c, rd_op_u32(c, in->src0, in->literal), in->sdwa_src0_sel,
+            !!(in->sdwa_sext & 1));
+    if (vop2)
+        c->sdwa_src_val[1] = apply_sdwa_src(c, rd_op_u32(c, in->src1, in->literal), in->sdwa_src1_sel,
+                !!(in->sdwa_sext & 2));
+    old = rd_v_u32(c, dst);
+    if (vop2)
+        emit_vop2_core(c, in->op, dst, GFX10_OP_VCC_LO, GFX10_OP_SDWA_TEMP0, GFX10_OP_SDWA_TEMP1,
+                GFX10_OP_VCC_LO, in->literal, in->abs_mask, in->neg_mask, in->omod, in->clamp, 0, &plain);
+    else
+        emit_vop1_core(c, in->op, dst, GFX10_OP_SDWA_TEMP0,
+                in->literal, in->abs_mask, in->neg_mask, in->omod, in->clamp, 0, &plain);
+    res = rd_v_u32(c, dst);
+    if (sel == 6u && sdwa_16bit_result(vop2, in->op)) sel = 4u;
+    if (sel != 6u)
+    {
+        if (sel < 4u) { off = sel * 8u; mask = 0xffu; }
+        else          { off = (sel - 4u) * 16u; mask = 0xffffu; }
+        field = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32,
+                emit_binop(c, SpvOpBitwiseAnd, c->t_u32, res, const_u32(c, mask)), const_u32(c, off));
+        if (in->sdwa_dst_unused == 2u) /* PRESERVE: the bits outside the field keep the old value */
+            merged = emit_binop(c, SpvOpBitwiseOr, c->t_u32, field,
+                    emit_binop(c, SpvOpBitwiseAnd, c->t_u32, old, const_u32(c, ~(mask << off))));
+        else if (in->sdwa_dst_unused == 1u) /* SEXT: the field's sign above it, zeros below */
+        {
+            merged = emit_bitcast(c, c->t_u32, emit_triop(c, SpvOpBitFieldSExtract, c->t_i32,
+                    emit_bitcast(c, c->t_i32, res), const_u32(c, 0), const_u32(c, mask == 0xffu ? 8u : 16u)));
+            if (off) merged = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, merged, const_u32(c, off));
+        }
+        else /* PAD */
+            merged = field;
+        /* the operation wrote only the lanes in EXEC; the others still hold old, and so does merged's source */
+        wr_v_u32(c, dst, merged);
+    }
+}
+
 static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
 {
     UINT32 a, b, d, r, fa, fb, fc;
@@ -7845,6 +7938,29 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             wr_s_u32(c, in->dst, r);
             emit_store(c, c->scc_var, emit_binop(c, SpvOpINotEqual, c->t_bool, r, const_u32(c, 0)));
             break;
+        case 0x23u: /* s_ashr_i64 */
+        {
+            UINT32 hi = rd_op_u32_hi(c, in->src0, in->literal);
+            UINT32 sh = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, b, const_u32(c, 63));
+            UINT32 sh32 = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, sh, const_u32(c, 31));
+            UINT32 is_big = emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, sh, const_u32(c, 32));
+            UINT32 is_zero = emit_binop(c, SpvOpIEqual, c->t_bool, sh32, const_u32(c, 0));
+            UINT32 inv = emit_binop(c, SpvOpISub, c->t_u32, const_u32(c, 32), sh32);
+            UINT32 hi_s = emit_bitcast(c, c->t_u32, emit_binop(c, SpvOpShiftRightArithmetic, c->t_i32,
+                    emit_bitcast(c, c->t_i32, hi), sh32));
+            UINT32 sign = emit_bitcast(c, c->t_u32, emit_binop(c, SpvOpShiftRightArithmetic, c->t_i32,
+                    emit_bitcast(c, c->t_i32, hi), const_u32(c, 31)));
+            UINT32 lo_s = emit_triop(c, SpvOpSelect, c->t_u32, is_zero, a,
+                    emit_binop(c, SpvOpBitwiseOr, c->t_u32,
+                            emit_binop(c, SpvOpShiftRightLogical, c->t_u32, a, sh32),
+                            emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, hi, inv)));
+            UINT32 lo_r = emit_triop(c, SpvOpSelect, c->t_u32, is_big, hi_s, lo_s);
+            UINT32 hi_r = emit_triop(c, SpvOpSelect, c->t_u32, is_big, sign, hi_s);
+            wr_s_pair(c, in->dst, lo_r, hi_r);
+            emit_store(c, c->scc_var, emit_binop(c, SpvOpINotEqual, c->t_bool,
+                    emit_binop(c, SpvOpBitwiseOr, c->t_u32, lo_r, hi_r), const_u32(c, 0)));
+            break;
+        }
         case 0x24u: /* s_bfm_b32: ((1 << (src0 & 31)) - 1) << (src1 & 31) */
         {
             UINT32 cnt = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, a, const_u32(c, 31));
@@ -8105,6 +8221,11 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
     case GFX10_ENC_VOP1:
     {
         UINT16 s0 = in->src0;
+        if (in->sdwa_valid && !in->dpp_mode)
+        {
+            emit_vop_sdwa(c, in, false);
+            break;
+        }
         if (in->dpp_mode) { prepare_dpp_src0(c, in); s0 = GFX10_OP_DPP_TEMP; }
         emit_vop1_core(c, in->op, in->dst - GFX10_OP_VGPR0, s0,
                 in->literal, in->abs_mask, in->neg_mask, in->omod, in->clamp, 0, in);
@@ -8115,6 +8236,11 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
     case GFX10_ENC_VOP2:
     {
         UINT16 s0 = in->src0;
+        if (in->sdwa_valid && !in->dpp_mode)
+        {
+            emit_vop_sdwa(c, in, true);
+            break;
+        }
         if (in->dpp_mode) { prepare_dpp_src0(c, in); s0 = GFX10_OP_DPP_TEMP; }
         emit_vop2_core(c, in->op, in->dst - GFX10_OP_VGPR0, GFX10_OP_VCC_LO, s0, in->src1,
                 GFX10_OP_VCC_LO, in->literal, in->abs_mask, in->neg_mask, in->omod, in->clamp, 0, in);

@@ -366,6 +366,8 @@ struct spv_ctx
     UINT32 ms_max_verts;
     UINT32 ms_max_prims;
     UINT32 ms_tid_var;
+    /* wave64 mesh: whole-wave votes shared by the two host subgroups of a console wave (emit_w64_pair_vote) */
+    UINT32 w64_vote_var, w64_vote_seq_var, w64_vote_pv_var, w64_vote_it_var;
     char dbg_tagbuf[16];
     bool ngg_dummy_pending; /* last MS export was an all-off pos0 (NGG dummy allocation path) */
     bool   ms_wave64;
@@ -7199,6 +7201,107 @@ static void emit_mesh_primitive_probe(struct spv_ctx *c, UINT32 tid, UINT32 base
     emit_store(c, ptr, id);
 }
 
+static void emit_wg_control_barrier(struct spv_ctx *c);
+
+/* XS_MS_W64_VOTE=1 turns the wave64 mesh pair votes on (work in progress: off, each host subgroup decides on
+ * its own). */
+static bool w64_pair_votes_enabled(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv("XS_MS_W64_VOTE");
+        on = e && strcmp(e, "0");
+    }
+    return on != 0;
+}
+
+/* A wave64 mesh program runs each console wave as two host subgroups of 32 lanes (unfolded). A whole-wave
+ * decision (s_cbranch_execz/execnz/vccz/vccnz) taken per subgroup can differ between the halves: a half whose
+ * own lanes are all off jumps over scalar code the console wave runs, and its lanes later compute with what it
+ * skipped (the head mesh program lost the positions of its lower half that way). So each half publishes its
+ * subgroup vote, tagged with a per-lane sequence number of votes, in workgroup memory and waits for the other
+ * half's vote of the same number; the result is the console's: all (both) or any (either). Slots alternate by
+ * sequence parity, so a half that runs ahead cannot overwrite a vote the other has not read. Host warps are
+ * scheduled independently, so the wait ends; it is bounded anyway, falling back to the half's own vote. */
+static UINT32 emit_w64_pair_vote(struct spv_ctx *c, UINT32 local, bool all)
+{
+    UINT32 tid, seq, wave, half, slot, partner, val, ptr_me, ptr_pa, pv, it, done, other, res;
+    UINT32 hdr = alloc_id(c), body = alloc_id(c), cont = alloc_id(c), merge = alloc_id(c);
+
+    tid = emit_load(c, c->t_u32, c->ms_tid_var);
+    seq = emit_binop(c, SpvOpIAdd, c->t_u32, emit_load(c, c->t_u32, c->w64_vote_seq_var), const_u32(c, 1));
+    emit_store(c, c->w64_vote_seq_var, seq);
+    wave = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, tid, const_u32(c, 6));
+    half = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, emit_binop(c, SpvOpShiftRightLogical, c->t_u32, tid,
+            const_u32(c, 5)), const_u32(c, 1));
+    slot = emit_binop(c, SpvOpIAdd, c->t_u32, emit_binop(c, SpvOpShiftLeftLogical, c->t_u32,
+            emit_binop(c, SpvOpIAdd, c->t_u32, emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, wave, const_u32(c, 1)),
+                    emit_binop(c, SpvOpBitwiseAnd, c->t_u32, seq, const_u32(c, 1))), const_u32(c, 1)), half);
+    partner = emit_binop(c, SpvOpBitwiseXor, c->t_u32, slot, const_u32(c, 1));
+    val = emit_binop(c, SpvOpBitwiseOr, c->t_u32, emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, seq, const_u32(c, 1)),
+            emit_triop(c, SpvOpSelect, c->t_u32, local, const_u32(c, 1), const_u32(c, 0)));
+
+    ptr_me = alloc_id(c);
+    spv_op(&c->sec_body, SpvOpAccessChain, 5);
+    spv_put(&c->sec_body, c->t_ptr_wg_u32); spv_put(&c->sec_body, ptr_me); spv_put(&c->sec_body, c->w64_vote_var);
+    spv_put(&c->sec_body, slot);
+    spv_op(&c->sec_body, SpvOpAtomicStore, 5);
+    spv_put(&c->sec_body, ptr_me); spv_put(&c->sec_body, const_u32(c, SpvScopeWorkgroup));
+    spv_put(&c->sec_body, const_u32(c, 0)); spv_put(&c->sec_body, val);
+    ptr_pa = alloc_id(c);
+    spv_op(&c->sec_body, SpvOpAccessChain, 5);
+    spv_put(&c->sec_body, c->t_ptr_wg_u32); spv_put(&c->sec_body, ptr_pa); spv_put(&c->sec_body, c->w64_vote_var);
+    spv_put(&c->sec_body, partner);
+    emit_store(c, c->w64_vote_it_var, const_u32(c, 0));
+    emit_store(c, c->w64_vote_pv_var, const_u32(c, 0));
+
+    spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, hdr);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, hdr);
+    spv_op(&c->sec_body, SpvOpLoopMerge, 4);
+    spv_put(&c->sec_body, merge); spv_put(&c->sec_body, cont); spv_put(&c->sec_body, SpvLoopControlMaskNone);
+    spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, body);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, body);
+    pv = alloc_id(c);
+    spv_op(&c->sec_body, SpvOpAtomicLoad, 6);
+    spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, pv); spv_put(&c->sec_body, ptr_pa);
+    spv_put(&c->sec_body, const_u32(c, SpvScopeWorkgroup)); spv_put(&c->sec_body, const_u32(c, 0));
+    emit_store(c, c->w64_vote_pv_var, pv);
+    it = emit_binop(c, SpvOpIAdd, c->t_u32, emit_load(c, c->t_u32, c->w64_vote_it_var), const_u32(c, 1));
+    emit_store(c, c->w64_vote_it_var, it);
+    done = emit_binop(c, SpvOpLogicalOr, c->t_bool,
+            emit_binop(c, SpvOpIEqual, c->t_bool, emit_binop(c, SpvOpShiftRightLogical, c->t_u32, pv, const_u32(c, 1)),
+                    seq),
+            emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, it, const_u32(c, 1u << 20)));
+    spv_op(&c->sec_body, SpvOpBranchConditional, 4);
+    spv_put(&c->sec_body, done); spv_put(&c->sec_body, merge); spv_put(&c->sec_body, cont);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, cont);
+    spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, hdr);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, merge);
+
+    pv = emit_load(c, c->t_u32, c->w64_vote_pv_var);
+    /* the partner's vote when it arrived, otherwise (bounded wait ran out) this half's own */
+    other = emit_triop(c, SpvOpSelect, c->t_bool,
+            emit_binop(c, SpvOpIEqual, c->t_bool, emit_binop(c, SpvOpShiftRightLogical, c->t_u32, pv, const_u32(c, 1)), seq),
+            emit_binop(c, SpvOpINotEqual, c->t_bool, emit_binop(c, SpvOpBitwiseAnd, c->t_u32, pv, const_u32(c, 1)),
+                    const_u32(c, 0)),
+            local);
+    res = emit_binop(c, all ? SpvOpLogicalAnd : SpvOpLogicalOr, c->t_bool, local, other);
+    return res;
+}
+
+/* XS_SDWA_GENERIC=0: SDWA only where an opcode handler applies it itself (before d75cbece833) */
+static bool sdwa_generic(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv("XS_SDWA_GENERIC");
+        on = !e || strcmp(e, "0");
+    }
+    return on != 0;
+}
+
 /* Whether a VOP1 (vop2 false) or VOP2 opcode writes a 16-bit result. With SDWA dst_sel DWORD such a result
  * fills bits 15:0 and dst_unused decides bits 31:16, as for dst_sel WORD_0. */
 static bool sdwa_16bit_result(bool vop2, UINT16 op)
@@ -8221,7 +8324,7 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
     case GFX10_ENC_VOP1:
     {
         UINT16 s0 = in->src0;
-        if (in->sdwa_valid && !in->dpp_mode)
+        if (in->sdwa_valid && !in->dpp_mode && sdwa_generic())
         {
             emit_vop_sdwa(c, in, false);
             break;
@@ -8236,7 +8339,7 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
     case GFX10_ENC_VOP2:
     {
         UINT16 s0 = in->src0;
-        if (in->sdwa_valid && !in->dpp_mode)
+        if (in->sdwa_valid && !in->dpp_mode && sdwa_generic())
         {
             emit_vop_sdwa(c, in, true);
             break;
@@ -12009,6 +12112,41 @@ static void seed_stage_and_abi(struct spv_ctx *c)
         emit_store(c, c->ms_tid_var, tid);
         emit_store(c, get_v_var(c, 0), tid);
 
+        if (c->ms_wave64 && !c->w64_folded && w64_pair_votes_enabled())
+        {
+            /* Per console wave of the group: two parities x two halves, each word (sequence << 1) | vote */
+            UINT32 n = (lanes / 64u) * 4u, c_n = const_u32(c, n ? n : 4u), t_arr, t_ptr;
+            if (!c->t_ptr_wg_u32)
+            {
+                c->t_ptr_wg_u32 = alloc_id(c);
+                spv_op(&c->sec_types, SpvOpTypePointer, 4);
+                spv_put(&c->sec_types, c->t_ptr_wg_u32); spv_put(&c->sec_types, SpvStorageClassWorkgroup);
+                spv_put(&c->sec_types, c->t_u32);
+            }
+            t_arr = alloc_id(c);
+            spv_op(&c->sec_types, SpvOpTypeArray, 4);
+            spv_put(&c->sec_types, t_arr); spv_put(&c->sec_types, c->t_u32); spv_put(&c->sec_types, c_n);
+            t_ptr = alloc_id(c);
+            spv_op(&c->sec_types, SpvOpTypePointer, 4);
+            spv_put(&c->sec_types, t_ptr); spv_put(&c->sec_types, SpvStorageClassWorkgroup); spv_put(&c->sec_types, t_arr);
+            c->w64_vote_var = add_global_var(c, t_ptr, SpvStorageClassWorkgroup);
+            c->w64_vote_seq_var = alloc_fn_var(c, c->t_ptr_fn_u32, const_u32(c, 0));
+            c->w64_vote_pv_var = alloc_fn_var(c, c->t_ptr_fn_u32, const_u32(c, 0));
+            c->w64_vote_it_var = alloc_fn_var(c, c->t_ptr_fn_u32, const_u32(c, 0));
+            /* Workgroup memory starts undefined: clear every word (sequence 0 is never voted) before any lane
+             * can vote. Entry is straight-line code for the whole group, so the barrier is uniform. */
+            {
+                UINT32 ptr = alloc_id(c);
+                spv_op(&c->sec_body, SpvOpAccessChain, 5);
+                spv_put(&c->sec_body, c->t_ptr_wg_u32); spv_put(&c->sec_body, ptr); spv_put(&c->sec_body, c->w64_vote_var);
+                spv_put(&c->sec_body, emit_binop(c, SpvOpUMod, c->t_u32, tid, c_n));
+                spv_op(&c->sec_body, SpvOpAtomicStore, 5);
+                spv_put(&c->sec_body, ptr); spv_put(&c->sec_body, const_u32(c, SpvScopeWorkgroup));
+                spv_put(&c->sec_body, const_u32(c, 0)); spv_put(&c->sec_body, const_u32(c, 0));
+                emit_wg_control_barrier(c);
+            }
+        }
+
         /* v5 = WorkgroupId.x * mesh_stride (Scarlett NGG MeshGroup ABI) */
         c->var_workgroup_id = add_global_var(c, c->t_ptr_in_v3u32, SpvStorageClassInput);
         add_decor1(c, c->var_workgroup_id, SpvDecorationBuiltIn, SpvBuiltInWorkgroupId);
@@ -12767,6 +12905,9 @@ static void emit_cfg_block(struct spv_ctx *c, const struct spv_cfg_ctx *cfg, UIN
                 spv_put(&c->sec_body, scope); spv_put(&c->sec_body, pred);
             }
 
+            /* wave64 mesh: execz/vccz (all) and execnz/vccnz (any) are decided for the whole console wave */
+            if (c->w64_vote_var && in->op >= 0x06u && in->op <= 0x09u)
+                cond = emit_w64_pair_vote(c, cond, in->op == 0x06u || in->op == 0x08u);
             emit_store(c, c->pc_var, emit_triop(c, SpvOpSelect, c->t_u32, cond,
                     const_u32(c, take_b), const_u32(c, fall_b)));
             terminated = true;

@@ -24,6 +24,7 @@ typedef HRESULT (WINAPI *fence_fn)(void *, UINT64, D3D12_FENCE_FLAGS, REFIID, vo
 typedef HRESULT (WINAPI *signal_fn)(void *, void *, UINT64);
 
 enum { PAGE = 65536, WINDOW = 1024, PREFIX = PAGE - WINDOW / 2, PASSES = 10, POOL_FRAMES = 262144, BANK_TILES = 1024 };
+enum { CPU_PAGE = 4096, FALLBACK_BYTES = 8, RESULT_STRIDE = WINDOW + FALLBACK_BYTES };
 
 int main(int argc, char **argv)
 {
@@ -69,7 +70,7 @@ int main(int argc, char **argv)
 
     CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &up, 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&upload));
-    desc.Width = PASSES * WINDOW;
+    desc.Width = PASSES * RESULT_STRIDE;
     CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &rb, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&readback));
     CHECK(ID3D12Resource_Map(upload, 0, NULL, (void **)&data));
@@ -80,7 +81,7 @@ int main(int argc, char **argv)
     EXPECT((guest = VirtualAlloc(NULL, physical_count * PAGE, MEM_RESERVE, PAGE_READWRITE)));
     EXPECT((alias_va = VirtualAlloc(NULL, 2 * PAGE, MEM_RESERVE | MEM_PHYSICAL, PAGE_READWRITE)));
     EXPECT((writer = VirtualAlloc(NULL, PAGE, MEM_RESERVE, PAGE_READWRITE)));
-    EXPECT((fallback_va = VirtualAlloc(NULL, PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    EXPECT((fallback_va = VirtualAlloc(NULL, 3 * CPU_PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
     EXPECT(MapUserPhysicalPages(guest, physical_count, pfns) && MapUserPhysicalPages(writer, 1, pfns + first));
     for (i = 0; i < 3; ++i) memset(guest + (first + i) * PAGE, 0x11 * (1 + i), PAGE);
 
@@ -91,7 +92,7 @@ int main(int argc, char **argv)
     desc.Width = (physical_count - 1) * PAGE;
     CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)guest, &desc, D3D12_RESOURCE_STATE_COMMON,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&source));
-    desc.Width = WINDOW;
+    desc.Width = 3 * CPU_PAGE;
     CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)fallback_va, &desc, D3D12_RESOURCE_STATE_COMMON,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&fallback));
     EXPECT(source->sparse && alias->sparse && !fallback->sparse && fallback->host_res);
@@ -114,9 +115,19 @@ int main(int argc, char **argv)
             barrier.Aliasing = (D3D12_RESOURCE_ALIASING_BARRIER){alias->host_res, source->host_res};
             ID3D12GraphicsCommandList6_ResourceBarrier(list->host_cl, 1, &barrier);
         }
-        ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, pass * WINDOW,
+        ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, pass * RESULT_STRIDE,
                 alias->host_res, 0, resident[pass] ? WINDOW : WINDOW / 2);
+        ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, pass * RESULT_STRIDE + WINDOW,
+                fallback->host_res, 0, 4);
+        ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, pass * RESULT_STRIDE + WINDOW + 4,
+                fallback->host_res, 2 * CPU_PAGE, 4);
         CHECK(METHOD(list, 9, close_fn)(list));
+        if (pass == 1) EXPECT(VirtualFree(fallback_va + CPU_PAGE, CPU_PAGE, MEM_DECOMMIT));
+        if (pass)
+        {
+            fallback_va[0] = 0x80 + pass;
+            fallback_va[2 * CPU_PAGE] = 0xa0 + pass;
+        }
         if (!pass) EXPECT(MapUserPhysicalPages(alias_va, 1, pfns + first));
         if (pass == 1)
         {
@@ -156,6 +167,10 @@ int main(int argc, char **argv)
 
     CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&data));
     for (pass = 0; pass < PASSES; ++pass)
+    {
+        const BYTE *sample = data + pass * RESULT_STRIDE;
+
+        EXPECT(sample[WINDOW] == (pass ? 0x80 + pass : 0) && sample[WINDOW + 4] == (pass ? 0xa0 + pass : 0));
         for (i = 0; i < (resident[pass] ? WINDOW : WINDOW / 2); ++i)
         {
             BYTE expected = i < WINDOW / 2 ? 0x11 : pass == 9 ? 0x66 : 0x33;
@@ -164,8 +179,9 @@ int main(int argc, char **argv)
             if (pass >= 3 && i == WINDOW / 2 - 7) expected = 0x63;
             if ((pass == 3 || pass == 6) && i == WINDOW / 2) expected = 0xa5;
             if (pass == 6 && i == WINDOW / 2 + 13) expected = 0xd2;
-            EXPECT(data[pass * WINDOW + i] == expected);
+            EXPECT(sample[i] == expected);
         }
+    }
     ID3D12Resource_Unmap(readback, 0, NULL);
     ID3D12Resource_Release(readback);
     ID3D12Resource_Release(upload);
@@ -187,5 +203,6 @@ int main(int argc, char **argv)
             && VirtualFree(writer, 0, MEM_RELEASE) && VirtualFree(fallback_va, 0, MEM_RELEASE));
     CloseHandle(finished);
     puts("7,680 XS placed-buffer bytes matched across shared backing, holes, dormant GPU writes and PFN reuse");
+    puts("Legacy watched buffer matched writes on both sides of a decommitted page");
     return 0;
 }

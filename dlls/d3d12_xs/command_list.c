@@ -1001,9 +1001,15 @@ static void WINAPI xs_cl_ClearState(struct xs_cmd_list *cl, struct xs_pso *pso)
 static UINT32 root_table_sync_count(const struct xs_root_sig *rs, UINT param_idx, UINT32 def_cnt)
 {
     UINT32 r, max_end = def_cnt;
+    static int floor_cnt = -1;
+    if (floor_cnt < 0) floor_cnt = XS_GETENV("XS_TABLE_SYNC_FLOOR") ? 1 : 0;
     if (rs && param_idx < rs->num_params && rs->params[param_idx].type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
     {
         const struct xs_root_param *rp = &rs->params[param_idx];
+        /* The declared ranges are what the table's shaders can address: sync those, not a fixed minimum
+         * (every table bind synced at least 128 slots under desc_lock, ~1.3M slots a frame).
+         * XS_TABLE_SYNC_FLOOR=1: keep the minimum. */
+        if (!floor_cnt && rp->num_ranges) max_end = 0;
         for (r = 0; r < rp->num_ranges; ++r)
         {
             if (rp->ranges[r].num_descs != UINT_MAX)

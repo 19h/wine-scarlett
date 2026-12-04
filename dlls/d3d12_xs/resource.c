@@ -3156,6 +3156,67 @@ struct xs_watched_item
     bool   is_heap;
 };
 
+/* The watch plan describes readable page runs. Dirty pages are collected
+ * independently every submit. upload_lock protects the saved plan. */
+struct xs_watch_plan
+{
+    UINT32 count, capacity;
+    struct gameos_watch_plan *query;
+    struct gameos_watch_slice *slices;
+};
+
+static struct xs_watch_plan *xs_query_watch_plan(struct xs_device *dev, xs_direct_graphics_call call,
+        struct xs_resource **bufs, UINT32 count)
+{
+    static LONG unsupported;
+    struct xs_watch_plan *plan = dev->watch_plan;
+    bool changed;
+    LONG status;
+    UINT32 i;
+
+    if (!call || !count || ReadAcquire(&unsupported)) return NULL;
+    if (!plan || plan->capacity < count)
+    {
+        SIZE_T capacity = max(count, 128u), query_size, slice_size;
+
+        if (count > UINT_MAX / (6 * sizeof(*plan->slices))) return NULL;
+        if (plan) capacity = max(capacity, (SIZE_T)plan->capacity * 2);
+        query_size = offsetof(struct gameos_watch_plan, ranges) + capacity * sizeof(plan->query->ranges[0]);
+        slice_size = 3 * capacity * sizeof(*plan->slices);
+        if (slice_size > UINT_MAX) return NULL;
+        if (!(plan = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*plan) + query_size + slice_size)))
+            return NULL;
+        plan->capacity = capacity;
+        plan->query = (struct gameos_watch_plan *)(plan + 1);
+        plan->slices = (struct gameos_watch_slice *)((BYTE *)plan->query + query_size);
+        if (dev->watch_plan) HeapFree(GetProcessHeap(), 0, dev->watch_plan);
+        dev->watch_plan = plan;
+    }
+
+    changed = plan->count != count;
+    for (i = 0; i < count; ++i)
+    {
+        struct gameos_watch_sliced_range *range = &plan->query->ranges[i];
+        UINT64 addr = (UINT_PTR)bufs[i]->cpu_ptr, size = bufs[i]->desc.Width;
+
+        if (range->address == addr && range->size == size) continue;
+        range->address = addr;
+        range->size = size;
+        changed = true;
+    }
+    if (changed) plan->query->validated_generation = 0;
+    plan->count = count;
+    status = call(GAMEOS_QUERY_WATCH_PLAN, plan->query,
+            offsetof(struct gameos_watch_plan, ranges) + count * sizeof(plan->query->ranges[0]),
+            plan->slices, 3 * plan->capacity * sizeof(*plan->slices));
+    if (!status) return plan;
+
+    if (status == STATUS_NOT_SUPPORTED || status == STATUS_NOT_IMPLEMENTED)
+        InterlockedExchange(&unsupported, 1);
+    plan->query->validated_generation = 0;
+    return NULL;
+}
+
 static int __cdecl cmp_watched_item(const void *a, const void *b)
 {
     const struct xs_watched_item *ia = (const struct xs_watched_item *)a;
@@ -3613,6 +3674,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
     struct gameos_watch_range ranges[128];
     struct gameos_watch_sliced_range sliced_ranges[ARRAY_SIZE(ranges)];
     struct gameos_watch_slice slices[3 * ARRAY_SIZE(ranges)];
+    const struct xs_watch_plan *watch_plan;
     struct xs_watch_copy_batch copies;
     xs_direct_graphics_call query_ranges = xs_watch_graphics_call();
     ULONG watch_query = GAMEOS_QUERY_WATCH_EXTENTS;
@@ -3793,12 +3855,15 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
 
     if (nheaps) xs_ft_add(XS_FT_UP_HEAPS, ft_sec);
     ft_sec = xs_ft_now();
+    watch_plan = xs_query_watch_plan(dev, query_ranges, bufs, nplaced);
     for (i = 0; i < nbufs; ++i)
     {
         struct xs_resource *res = bufs[i];
         bool static_view = i >= nplaced;
         UINT32 index = (static_view ? i - nplaced : i) % ARRAY_SIZE(ranges);
-        if (!index)
+        const struct gameos_watch_sliced_range *layout_range;
+
+        if (!index && (static_view || !watch_plan))
         {
             UINT32 j, count = min((static_view ? nbufs : nplaced) - i, ARRAY_SIZE(ranges));
 
@@ -3858,7 +3923,8 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
         }
         /* Reservations can acquire physical pages between submissions. Recheck
          * the entire extent next time and compare its initial contents on return. */
-        if (queried_slices ? !sliced_ranges[index].count
+        layout_range = watch_plan ? &watch_plan->query->ranges[i] : queried_slices ? &sliced_ranges[index] : NULL;
+        if (layout_range ? !layout_range->count
                 : query_ranges && ranges[index].allocation_base == GAMEOS_WATCH_INACCESSIBLE)
         {
             ++inaccessible;
@@ -3890,24 +3956,24 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
                 res->uav_watch_initial = false;
                 xs_uav_full_scan_buf(dev, host_cl, res, &dirty_flags[i], &gpu_work);
             }
-            if (queried_slices && sliced_ranges[index].count != ~0u)
+            if (layout_range && layout_range->count != ~0u)
             {
-                const struct gameos_watch_sliced_range *range = &sliced_ranges[index];
+                const struct gameos_watch_slice *layout_slices = watch_plan ? watch_plan->slices : slices;
                 UINT32 j;
 
-                for (j = 0; j < range->count; ++j)
+                for (j = 0; j < layout_range->count; ++j)
                 {
-                    const struct gameos_watch_slice *slice = &slices[range->first + j];
+                    const struct gameos_watch_slice *slice = &layout_slices[layout_range->first + j];
 
                     if (!append_watched_slice(&watched, &nwatched, &wcap, stack_watched,
                             slice->start, slice->end, slice->allocation_base, i, false)) break;
                 }
-                added = j == range->count;
+                added = j == layout_range->count;
             }
             else
                 added = append_watched_slices(&watched, &nwatched, &wcap, stack_watched,
                         res->cpu_ptr, res->desc.Width, i, false,
-                        !queried_slices && query_ranges ? ranges[index].allocation_base : 0);
+                        !layout_range && query_ranges ? ranges[index].allocation_base : 0);
             if (!added)
             {
                 res->uav_watch_active = false;
@@ -4790,6 +4856,8 @@ void xs_device_destroy_mem_pools(struct xs_device *dev)
     /* device teardown: the sync pass's list of watched buffers goes with the resources */
     if (dev->wbuf_cache) HeapFree(GetProcessHeap(), 0, dev->wbuf_cache);
     dev->wbuf_cache = NULL;
+    if (dev->watch_plan) HeapFree(GetProcessHeap(), 0, dev->watch_plan);
+    dev->watch_plan = NULL;
     dev->wbuf_count = dev->wbuf_cap = 0;
 }
 

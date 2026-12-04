@@ -2,6 +2,7 @@
  * Run with XS_COALESCE_MS=0 to resubmit the same completed command list.
  * XS_WATCH_TIMING=1 enables per-submit timing for --timing and --rewrite. */
 #include "d3d12_xs_private.h"
+#include "wine/gameos_memory.h"
 
 #include <stdio.h>
 
@@ -25,6 +26,7 @@ typedef HRESULT (WINAPI *signal_fn)(void *, void *, UINT64);
 typedef void (WINAPI *srv_fn)(void *, void *, const D3D12_SHADER_RESOURCE_VIEW_DESC *, D3D12_CPU_DESCRIPTOR_HANDLE);
 typedef void (WINAPI *copy_fn)(void *, UINT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE,
         D3D12_DESCRIPTOR_HEAP_TYPE);
+typedef LONG (WINAPI *graphics_call)(ULONG, void *, ULONG, void *, ULONG);
 
 enum { PAGE = 4096, WIDTH = 16 * PAGE, PAGE_SLOTS = PAGE / XS_DESC_INC_CBV_SRV_UAV, PAGES = 256,
         ACTIVE = 96, WARMUP = 4, PASSES = 24 };
@@ -52,10 +54,63 @@ static int submit(struct xs_cmd_queue *queue, struct xs_cmd_list *list, ID3D12Fe
     return 0;
 }
 
+static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue, struct xs_cmd_list *list,
+        ID3D12Fence *fence, HANDLE done, bool churn)
+{
+    enum { BUFFERS = 2048, MEASURED = 64, FIRST = 8 };
+    const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = PAGE,
+            .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+            .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    struct xs_resource *resources[BUFFERS];
+    graphics_call call = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
+    struct gameos_watch_plan *probe;
+    struct gameos_watch_slice slice;
+    LARGE_INTEGER before, after, frequency;
+    unsigned int i, unchanged = 0;
+    UINT64 ticks = 0;
+    BYTE *data;
+
+    EXPECT(QueryPerformanceFrequency(&frequency));
+    EXPECT((data = VirtualAlloc(NULL, (BUFFERS + 1) * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)));
+    EXPECT(call && (probe = calloc(1, sizeof(*probe) + sizeof(probe->ranges[0]))));
+    probe->ranges[0] = (struct gameos_watch_sliced_range){(UINT_PTR)data, BUFFERS * PAGE};
+    for (i = 0; i < BUFFERS; ++i)
+        CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)(data + i * PAGE), &desc, D3D12_RESOURCE_STATE_COMMON,
+                NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&resources[i]));
+    CHECK(METHOD(list, 9, close_fn)(list));
+
+    for (i = 0; i < FIRST + MEASURED; ++i)
+    {
+        DWORD previous;
+        UINT64 classified = probe->classified_generation;
+
+        /* An unrelated protection change forces the layout to be rebuilt. */
+        if (churn) EXPECT(VirtualProtect(data + BUFFERS * PAGE, PAGE, i % 2 ? PAGE_READWRITE : PAGE_NOACCESS, &previous));
+        data[(BUFFERS - 1) * PAGE] = i;
+        QueryPerformanceCounter(&before);
+        METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
+        QueryPerformanceCounter(&after);
+        if (i >= FIRST) ticks += after.QuadPart - before.QuadPart;
+        CHECK(METHOD(queue, 16, signal_fn)(queue, fence, i + 1));
+        CHECK(ID3D12Fence_SetEventOnCompletion(fence, i + 1, done));
+        EXPECT(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
+        EXPECT(!call(GAMEOS_QUERY_WATCH_PLAN, probe, sizeof(*probe) + sizeof(probe->ranges[0]), &slice, sizeof(slice)));
+        if (i >= FIRST && probe->classified_generation == classified) ++unchanged;
+    }
+    printf("%u placed buffers, %.3f ms/submit%s, %u of %u layouts unchanged\n", BUFFERS,
+            1000.0 * ticks / frequency.QuadPart / MEASURED, churn ? " with protection churn" : "", unchanged, MEASURED);
+    for (i = 0; i < BUFFERS; ++i) IUnknown_Release((IUnknown *)resources[i]);
+    EXPECT(VirtualFree(data, 0, MEM_RELEASE));
+    free(probe);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const bool rewrite = argc == 2 && !strcmp(argv[1], "--rewrite");
     const bool timing = rewrite || (argc == 2 && !strcmp(argv[1], "--timing"));
+    const bool churn = argc == 2 && !strcmp(argv[1], "--placed-churn");
+    const bool placed = churn || (argc == 2 && !strcmp(argv[1], "--placed-timing"));
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
     HANDLE done = CreateEventW(NULL, FALSE, FALSE, NULL);
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
@@ -78,15 +133,27 @@ int main(int argc, char **argv)
     UINT64 va;
     unsigned int pass, slot;
 
-    EXPECT((argc == 1 || timing) && dll && done);
+    EXPECT((argc == 1 || timing || placed) && dll && done);
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
     CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
     CHECK(METHOD(device, 9, allocator_fn)(device, 0, GUID_EXPORT(IID_ID3D12CommandAllocator), &allocator));
     CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL,
             GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&list));
-    CHECK(METHOD(device, 14, heap_fn)(device, &heap_desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&heap));
     CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
+    if (placed)
+    {
+        int status = placed_timing(dll, device, queue, list, fence, done, churn);
+
+        IUnknown_Release((IUnknown *)fence);
+        IUnknown_Release((IUnknown *)list);
+        IUnknown_Release((IUnknown *)allocator);
+        IUnknown_Release((IUnknown *)queue);
+        IUnknown_Release((IUnknown *)device);
+        CloseHandle(done);
+        return status;
+    }
+    CHECK(METHOD(device, 14, heap_fn)(device, &heap_desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&heap));
     EXPECT(heap->shadow_watch_active);
     device->in_3d_world = 2;
     EXPECT((data = VirtualAlloc(NULL, WIDTH, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));

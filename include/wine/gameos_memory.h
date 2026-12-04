@@ -22,6 +22,7 @@
 #define GAMEOS_CHECK_PHYSICAL_ALIASES  0x5853000eu
 #define GAMEOS_QUERY_WATCH_SLICES      0x5853000fu
 #define GAMEOS_QUERY_PHYSICAL_WRITE_DELTA 0x58530010u
+#define GAMEOS_QUERY_WATCH_PLAN        0x58530011u
 /* Distinct from an aligned allocation base or zero (mixed/unknown). */
 #define GAMEOS_WATCH_INACCESSIBLE      1u
 
@@ -194,6 +195,16 @@ struct gameos_watch_slice
     UINT64 start;
     UINT64 end;
     UINT64 allocation_base;
+};
+
+/* A caller reusing the plan keeps the same ordered addresses, sizes and
+ * output array. Clear validated_generation to request fresh classification. */
+struct gameos_watch_plan
+{
+    UINT64 validated_generation;
+    UINT64 classified_generation;
+    UINT64 first_page, end_page;
+    struct gameos_watch_sliced_range ranges[];
 };
 
 #endif

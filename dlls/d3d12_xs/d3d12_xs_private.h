@@ -834,6 +834,7 @@ struct xs_device
     volatile UINT64             dbg_present_count;
     struct xs_sparse_state     *sparse;
     struct wine_d3d12_uniform_buffer_limits host_uniform_buffer_limits;
+    struct xs_watch_plan       *watch_plan;
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);

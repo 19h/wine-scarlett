@@ -802,6 +802,7 @@ struct xs_device
     UINT32                      retired_count;
     UINT32                      retired_cap;
     UINT32                      placed_cold_cursor;
+    UINT32                      collect_gen;    /* stamp of the current dirty-placed collection */
     LONG                        placed_uav_buf_count;
     UINT64                      last_shadow_verify_frame;
     volatile UINT64             dbg_present_count;
@@ -880,6 +881,7 @@ struct xs_resource
     UINT64                    last_upload_checksum;
     ULONGLONG                 last_scan_ms;
     ULONGLONG                 last_change_ms;
+    UINT32                    collect_gen;    /* collection that last took it as a candidate */
 };
 
 struct xs_heap

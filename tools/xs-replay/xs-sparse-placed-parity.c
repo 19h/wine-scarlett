@@ -23,12 +23,17 @@ typedef void (WINAPI *submit_fn)(void *, UINT, void **);
 typedef HRESULT (WINAPI *fence_fn)(void *, UINT64, D3D12_FENCE_FLAGS, REFIID, void **);
 typedef HRESULT (WINAPI *signal_fn)(void *, void *, UINT64);
 
-enum { PAGE = 65536, WINDOW = 1024, PREFIX = PAGE - WINDOW / 2 };
+enum { PAGE = 65536, WINDOW = 1024, PREFIX = PAGE - WINDOW / 2, PASSES = 10, POOL_FRAMES = 262144, BANK_TILES = 1024 };
 
-int main(void)
+int main(int argc, char **argv)
 {
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
     HANDLE finished = CreateEventW(NULL, FALSE, FALSE, NULL);
+    const bool wide = argc == 2 && !strcmp(argv[1], "--bank-boundary");
+    const UINT32 first = wide ? BANK_TILES - 1 : 0;
+    const UINT64 boundary = (UINT64)(first + 1) * PAGE;
+    const ULONG_PTR physical_count = first + 3;
+    const ULONG_PTR spare_count = POOL_FRAMES - 1 - physical_count;
     const D3D12_HEAP_PROPERTIES up = {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1};
     const D3D12_HEAP_PROPERTIES rb = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
     D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
@@ -36,6 +41,7 @@ int main(void)
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
             .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     D3D12_RESOURCE_BARRIER barrier = {.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING};
+    const bool resident[PASSES] = {false, true, true, true, false, false, true, false, false, true};
     struct xs_device *device;
     struct xs_cmd_queue *queue[2];
     struct xs_resource *source, *alias, *fallback;
@@ -43,11 +49,12 @@ int main(void)
     ID3D12Resource *upload, *readback;
     ID3D12Fence *fence;
     void *allocator[2];
-    ULONG_PTR pfns[3], count = 3;
+    ULONG_PTR *pfns, count = physical_count, *fill, reused;
     BYTE *data, *guest, *alias_va, *writer, *fallback_va;
     unsigned int pass, i;
 
-    EXPECT(dll && finished);
+    EXPECT((argc == 1 || wide) && dll && finished);
+    EXPECT((pfns = malloc(physical_count * sizeof(*pfns))));
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
     EXPECT(device->sparse);
@@ -62,59 +69,83 @@ int main(void)
 
     CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &up, 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&upload));
-    desc.Width = 4 * WINDOW;
+    desc.Width = PASSES * WINDOW;
     CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &rb, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&readback));
     CHECK(ID3D12Resource_Map(upload, 0, NULL, (void **)&data));
     memset(data, 0xa5, 4);
     ID3D12Resource_Unmap(upload, 0, NULL);
 
-    EXPECT(AllocateUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == 3);
-    EXPECT((guest = VirtualAlloc(NULL, 3 * PAGE, MEM_RESERVE, PAGE_READWRITE)));
-    EXPECT((alias_va = VirtualAlloc(NULL, 2 * PAGE, MEM_RESERVE, PAGE_READWRITE)));
+    EXPECT(AllocateUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == physical_count);
+    EXPECT((guest = VirtualAlloc(NULL, physical_count * PAGE, MEM_RESERVE, PAGE_READWRITE)));
+    EXPECT((alias_va = VirtualAlloc(NULL, 2 * PAGE, MEM_RESERVE | MEM_PHYSICAL, PAGE_READWRITE)));
     EXPECT((writer = VirtualAlloc(NULL, PAGE, MEM_RESERVE, PAGE_READWRITE)));
     EXPECT((fallback_va = VirtualAlloc(NULL, PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
-    EXPECT(MapUserPhysicalPages(guest, 3, pfns) && MapUserPhysicalPages(alias_va, 2, pfns)
-            && MapUserPhysicalPages(writer, 1, pfns));
-    for (i = 0; i < 3; ++i) memset(guest + i * PAGE, 0x11 * (1 + i), PAGE);
+    EXPECT(MapUserPhysicalPages(guest, physical_count, pfns) && MapUserPhysicalPages(writer, 1, pfns + first));
+    for (i = 0; i < 3; ++i) memset(guest + (first + i) * PAGE, 0x11 * (1 + i), PAGE);
 
-    desc.Width = 2 * PAGE;
+    desc.Width = WINDOW;
     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)(alias_va + PREFIX), &desc, D3D12_RESOURCE_STATE_COMMON,
+            NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&alias));
+    desc.Width = (physical_count - 1) * PAGE;
     CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)guest, &desc, D3D12_RESOURCE_STATE_COMMON,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&source));
     desc.Width = WINDOW;
-    CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)(alias_va + PREFIX), &desc, D3D12_RESOURCE_STATE_COMMON,
-            NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&alias));
     CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)fallback_va, &desc, D3D12_RESOURCE_STATE_COMMON,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&fallback));
     EXPECT(source->sparse && alias->sparse && !fallback->sparse && fallback->host_res);
 
-    for (pass = 0; pass < 4; ++pass)
+    for (pass = 0; pass < PASSES; ++pass)
     {
         i = pass % 2;
         CHECK(METHOD(device, 12, list_fn)(device, 0, queue[i]->m_Type, allocator[i],
                 NULL, GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&list));
         if (!pass)
         {
-            ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, source->host_res, PAGE - 4, upload, 0, 4);
+            ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, source->host_res, boundary - 4, upload, 0, 4);
             barrier.Aliasing = (D3D12_RESOURCE_ALIASING_BARRIER){source->host_res, alias->host_res};
             ID3D12GraphicsCommandList6_ResourceBarrier(list->host_cl, 1, &barrier);
         }
         if (pass == 3)
         {
             ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, alias->host_res,
-                    WINDOW / 2 - 3, source->host_res, PAGE - 4, 4);
+                    WINDOW / 2 - 3, source->host_res, boundary - 4, 4);
             barrier.Aliasing = (D3D12_RESOURCE_ALIASING_BARRIER){alias->host_res, source->host_res};
             ID3D12GraphicsCommandList6_ResourceBarrier(list->host_cl, 1, &barrier);
         }
-        ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, pass * WINDOW, alias->host_res, 0, WINDOW);
+        ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, pass * WINDOW,
+                alias->host_res, 0, resident[pass] ? WINDOW : WINDOW / 2);
         CHECK(METHOD(list, 9, close_fn)(list));
+        if (!pass) EXPECT(MapUserPhysicalPages(alias_va, 1, pfns + first));
         if (pass == 1)
         {
-            EXPECT(MapUserPhysicalPages(alias_va + PAGE, 1, &pfns[2]));
+            EXPECT(MapUserPhysicalPages(alias_va + PAGE, 1, &pfns[first + 2]));
             writer[PAGE - 5] = 0x4e;
         }
         if (pass == 3) writer[PAGE - 7] = 0x63;
+        if (pass == 4 || pass == 7) EXPECT(MapUserPhysicalPages(alias_va + PAGE, 1, NULL));
+        if (pass == 5) guest[boundary + PAGE + 13] = 0xd2;
+        if (pass == 6) EXPECT(MapUserPhysicalPages(alias_va + PAGE, 1, &pfns[first + 2]));
+        if (pass == 9)
+        {
+            /* The old PFN was unbound for two fenced submissions. Reuse its
+             * number while leaving its former GPU slot in the dormant cache. */
+            count = spare_count;
+            EXPECT((fill = malloc(count * sizeof(*fill))));
+            EXPECT(AllocateUserPhysicalPages(GetCurrentProcess(), &count, fill) && count == spare_count);
+            EXPECT(MapUserPhysicalPages(guest + boundary + PAGE, 1, NULL));
+            count = 1;
+            EXPECT(FreeUserPhysicalPages(GetCurrentProcess(), &count, &pfns[first + 2]) && count == 1);
+            EXPECT(AllocateUserPhysicalPages(GetCurrentProcess(), &count, &reused) && count == 1 && reused == pfns[first + 2]);
+            EXPECT(MapUserPhysicalPages(guest + boundary + PAGE, 1, &reused));
+            EXPECT(MapUserPhysicalPages(alias_va + PAGE, 1, &reused));
+            memset(guest + boundary + PAGE, 0x66, PAGE);
+            count = spare_count;
+            EXPECT(FreeUserPhysicalPages(GetCurrentProcess(), &count, fill) && count == spare_count);
+            free(fill);
+            count = physical_count;
+        }
         METHOD(queue[i], 10, submit_fn)(queue[i], 1, (void **)&list);
         CHECK(ID3D12Device2_GetDeviceRemovedReason(device->host_dev));
         CHECK(METHOD(queue[i], 16, signal_fn)(queue[i], fence, pass + 1));
@@ -124,14 +155,15 @@ int main(void)
     }
 
     CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&data));
-    for (pass = 0; pass < 4; ++pass)
-        for (i = 0; i < WINDOW; ++i)
+    for (pass = 0; pass < PASSES; ++pass)
+        for (i = 0; i < (resident[pass] ? WINDOW : WINDOW / 2); ++i)
         {
-            BYTE expected = i < WINDOW / 2 ? 0x11 : pass ? 0x33 : 0x22;
+            BYTE expected = i < WINDOW / 2 ? 0x11 : pass == 9 ? 0x66 : 0x33;
             if (i >= WINDOW / 2 - 4 && i < WINDOW / 2) expected = 0xa5;
             if (pass && i == WINDOW / 2 - 5) expected = 0x4e;
-            if (pass == 3 && i == WINDOW / 2 - 7) expected = 0x63;
-            if (pass == 3 && i == WINDOW / 2) expected = 0xa5;
+            if (pass >= 3 && i == WINDOW / 2 - 7) expected = 0x63;
+            if ((pass == 3 || pass == 6) && i == WINDOW / 2) expected = 0xa5;
+            if (pass == 6 && i == WINDOW / 2 + 13) expected = 0xd2;
             EXPECT(data[pass * WINDOW + i] == expected);
         }
     ID3D12Resource_Unmap(readback, 0, NULL);
@@ -147,12 +179,13 @@ int main(void)
         IUnknown_Release((IUnknown *)queue[i]);
     }
     IUnknown_Release((IUnknown *)device);
-    EXPECT(MapUserPhysicalPages(guest, 3, NULL) && MapUserPhysicalPages(alias_va, 2, NULL)
+    EXPECT(MapUserPhysicalPages(guest, physical_count, NULL) && MapUserPhysicalPages(alias_va, 2, NULL)
             && MapUserPhysicalPages(writer, 1, NULL));
-    EXPECT(FreeUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == 3);
+    EXPECT(FreeUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == physical_count);
+    free(pfns);
     EXPECT(VirtualFree(guest, 0, MEM_RELEASE) && VirtualFree(alias_va, 0, MEM_RELEASE)
             && VirtualFree(writer, 0, MEM_RELEASE) && VirtualFree(fallback_va, 0, MEM_RELEASE));
     CloseHandle(finished);
-    puts("4,096 XS placed-buffer bytes matched across shared backing, remap, a clean submission and byte uploads");
+    puts("7,680 XS placed-buffer bytes matched across shared backing, holes, dormant GPU writes and PFN reuse");
     return 0;
 }

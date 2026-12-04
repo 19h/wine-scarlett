@@ -17,6 +17,8 @@
 #define GAMEOS_QUERY_PRIVATE_WATCH     0x58530009u
 #define GAMEOS_QUERY_PHYSICAL_MAPPINGS 0x5853000au
 #define GAMEOS_QUERY_PHYSICAL_WRITES   0x5853000bu
+#define GAMEOS_ACQUIRE_PHYSICAL_TILES  0x5853000cu
+#define GAMEOS_QUERY_PHYSICAL_ALLOCATIONS 0x5853000du
 /* Distinct from an aligned allocation base or zero (mixed/unknown). */
 #define GAMEOS_WATCH_INACCESSIBLE      1u
 
@@ -48,6 +50,35 @@ struct gameos_physical_frame_map
     UINT32 frame_size;
     UINT32 frame_count;
     UINT32 frames[];
+};
+
+/* A tile with frame zero covers a hole in the guest window. Its lease has no
+ * readable CPU backing at that offset. A nonzero frame retains its physical
+ * identity until the lease is released. allocation distinguishes PFN reuse. */
+struct gameos_physical_tile
+{
+    UINT32 frame;
+    UINT32 pages;
+    UINT64 allocation;
+};
+
+#define GAMEOS_PHYSICAL_TILES_RESERVED 1u
+struct gameos_physical_tiles
+{
+    UINT32 frame_size;
+    UINT32 frame_count;
+    UINT32 flags; /* The entire range is an explicit user-physical reservation. */
+    UINT32 reserved;
+    struct gameos_physical_tile tiles[];
+};
+
+/* QUERY_PHYSICAL_ALLOCATIONS overwrites allocation with the current guest
+ * allocation identity, or zero when the frame has been freed. */
+struct gameos_physical_allocation
+{
+    UINT32 frame;
+    UINT32 reserved;
+    UINT64 allocation;
 };
 
 /* Query the guest VA mappings for a sorted set of distinct, leased frames.

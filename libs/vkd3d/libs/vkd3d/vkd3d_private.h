@@ -483,6 +483,7 @@ struct d3d12_heap *unsafe_impl_from_ID3D12Heap(ID3D12Heap *iface);
 #define VKD3D_RESOURCE_EXTERNAL       0x00000004
 #define VKD3D_RESOURCE_DEDICATED_HEAP 0x00000008
 #define VKD3D_RESOURCE_LINEAR_TILING  0x00000010
+#define VKD3D_RESOURCE_BUFFER_VIEWS   0x00000020 /* has had buffer views: purge the view cache on destruction */
 
 struct vkd3d_tiled_region_extent
 {
@@ -630,6 +631,7 @@ struct vkd3d_resource_view
         {
             VkDeviceSize offset;
             VkDeviceSize size;
+            VkBuffer vk_buffer;   /* for the buffer view cache */
         } buffer;
         struct
         {
@@ -670,6 +672,17 @@ struct vkd3d_view
     struct vkd3d_resource_view v;
 };
 
+struct vkd3d_buffer_view_cache_entry
+{
+    VkBuffer buffer;
+    VkFormat format;
+    VkDeviceSize offset, range;
+    VkBufferView view;
+};
+#define VKD3D_BUFFER_VIEW_CACHE_SIZE 16384u
+
+void vkd3d_buffer_view_cache_purge(struct d3d12_device *device, VkBuffer buffer);
+void vkd3d_buffer_view_cache_cleanup(struct d3d12_device *device);
 bool vkd3d_create_buffer_view(struct d3d12_device *device, uint32_t magic, VkBuffer vk_buffer,
         const struct vkd3d_format *format, VkDeviceSize offset, VkDeviceSize size, struct vkd3d_view **view);
 bool vkd3d_create_texture_view(struct d3d12_device *device, uint32_t magic, VkImage vk_image,
@@ -1665,6 +1678,10 @@ struct d3d12_device
     uint32_t queue_family_indices[VKD3D_MAX_QUEUE_FAMILY_COUNT];
     unsigned int queue_family_count;
     VkTimeDomainEXT vk_host_time_domain;
+
+    /* Buffer views whose last descriptor went away, kept for an identical view (resource.c). */
+    struct vkd3d_mutex buffer_view_cache_mutex;
+    struct vkd3d_buffer_view_cache_entry *buffer_view_cache;
 
     /* Transfer buffers of reset command allocators, kept for reuse (command.c). */
     struct vkd3d_mutex transfer_pool_mutex;

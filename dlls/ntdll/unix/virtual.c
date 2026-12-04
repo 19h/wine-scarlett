@@ -1000,6 +1000,25 @@ static SIZE_T get_vprot_range_size( char *base, SIZE_T size, BYTE mask, BYTE *vp
  * Guarded by virtual_mutex along with the page table itself. */
 static unsigned long long vprot_gen = 1;
 
+/* Watch slice boundaries depend on view topology, enrollment and page
+ * protections. Remember the address ranges changed since a plan was used.
+ * Protected by virtual_mutex and enabled on the first plan query. */
+static UINT64 watch_layout_gen;
+static struct
+{
+    UINT_PTR start, end;
+} watch_layout_changes[256];
+
+static inline void watch_layout_changed( UINT_PTR start, UINT_PTR end )
+{
+    unsigned int slot;
+
+    if (!watch_layout_gen) return;
+    slot = ++watch_layout_gen % ARRAY_SIZE(watch_layout_changes);
+    watch_layout_changes[slot].start = start;
+    watch_layout_changes[slot].end = end;
+}
+
 /***********************************************************************
  *           set_page_vprot
  *
@@ -1011,6 +1030,7 @@ static void set_page_vprot( const void *addr, size_t size, BYTE vprot )
     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
 
     vprot_gen++;
+    watch_layout_changed( idx << page_shift, end << page_shift );
 #ifdef _WIN64
     while (idx >> pages_vprot_shift != end >> pages_vprot_shift)
     {
@@ -1036,6 +1056,7 @@ static void reset_page_vprot( const void *addr, size_t size )
     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
 
     vprot_gen++;
+    watch_layout_changed( idx << page_shift, end << page_shift );
 #ifdef _WIN64
     while (idx >> pages_vprot_shift != end >> pages_vprot_shift)
     {
@@ -1064,7 +1085,11 @@ static void set_page_vprot_bits( const void *addr, size_t size, BYTE set, BYTE c
 
     /* Software write watch toggles VPROT_WRITEWATCH constantly. Leaving the generation
      * alone for it keeps those updates from flushing the query cache. */
-    if ((set | clear) & ~VPROT_WRITEWATCH) vprot_gen++;
+    if ((set | clear) & ~VPROT_WRITEWATCH)
+    {
+        vprot_gen++;
+        watch_layout_changed( idx << page_shift, end << page_shift );
+    }
 
 #ifdef _WIN64
     for ( ; idx < end; idx++)
@@ -1667,6 +1692,7 @@ static void free_view( struct file_view *view )
  */
 static void unregister_view( struct file_view *view )
 {
+    watch_layout_changed( (UINT_PTR)view->base, (UINT_PTR)view->base + view->size );
     mem_area_remove_view( view );
     wine_rb_remove( &views_tree, &view->entry );
 }
@@ -1700,6 +1726,7 @@ static void delete_view( struct file_view *view ) /* [in] View */
  */
 static void register_view( struct file_view *view )
 {
+    watch_layout_changed( (UINT_PTR)view->base, (UINT_PTR)view->base + view->size );
     wine_rb_put( &views_tree, view->base, &view->entry );
     mem_area_add_view( view );
 }
@@ -8793,8 +8820,37 @@ NTSTATUS gameos_query_watch_allocations( struct gameos_watch_range *ranges, ULON
     return STATUS_SUCCESS;
 }
 
+static BOOL watch_plan_current( const struct gameos_watch_plan *plan, ULONG count )
+{
+    UINT64 gen = plan->validated_generation;
+    unsigned int overlapping_changes = 0;
+
+    if (!gen || gen > watch_layout_gen || watch_layout_gen - gen > ARRAY_SIZE(watch_layout_changes)) return FALSE;
+    while (gen != watch_layout_gen)
+    {
+        unsigned int slot = ++gen % ARRAY_SIZE(watch_layout_changes);
+        UINT_PTR start = watch_layout_changes[slot].start, end = watch_layout_changes[slot].end;
+        ULONG i;
+
+        if (start >= plan->end_page || end <= plan->first_page) continue;
+        /* Bound the cost of checking disjoint spans within the envelope. */
+        if (++overlapping_changes > 4) return FALSE;
+        for (i = 0; i < count; ++i)
+        {
+            const struct gameos_watch_sliced_range *range = &plan->ranges[i];
+            UINT_PTR address = range->address;
+
+            if (!range->size || address != range->address || address > ~(UINT_PTR)0 - page_mask
+                    || range->size > ~(UINT_PTR)0 - address - page_mask) continue;
+            if ((address & ~page_mask) < end && ((address + range->size + page_mask) & ~page_mask) > start)
+                return FALSE;
+        }
+    }
+    return TRUE;
+}
+
 NTSTATUS gameos_query_watch_slices( struct gameos_watch_sliced_range *ranges, ULONG count,
-        struct gameos_watch_slice *slices, ULONG capacity )
+        struct gameos_watch_slice *slices, ULONG capacity, struct gameos_watch_plan *plan )
 {
     const BYTE access = VPROT_READ | VPROT_WRITE | VPROT_WRITECOPY | VPROT_EXEC;
     const BYTE mask = VPROT_COMMITTED | VPROT_GUARD | access;
@@ -8803,6 +8859,18 @@ NTSTATUS gameos_query_watch_slices( struct gameos_watch_sliced_range *ranges, UL
 
     if (!use_kernel_writewatch) return STATUS_NOT_SUPPORTED;
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if (plan)
+    {
+        if (!watch_layout_gen) watch_layout_gen = 1;
+        if (watch_plan_current( plan, count ))
+        {
+            plan->validated_generation = watch_layout_gen;
+            server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+            return STATUS_SUCCESS;
+        }
+        plan->first_page = ~(UINT64)0;
+        plan->end_page = 0;
+    }
     for (i = 0; i < count; ++i)
     {
         struct gameos_watch_sliced_range *range = &ranges[i];
@@ -8815,6 +8883,11 @@ NTSTATUS gameos_query_watch_slices( struct gameos_watch_sliced_range *ranges, UL
                 || range->size > ~(UINT_PTR)0 - address - page_mask) continue;
         cur = address & ~page_mask;
         end = (address + range->size + page_mask) & ~page_mask;
+        if (plan)
+        {
+            plan->first_page = min(plan->first_page, cur);
+            plan->end_page = max(plan->end_page, end);
+        }
         while (cur < end)
         {
             const struct file_view *view = find_view( (void *)cur, page_size );
@@ -8846,6 +8919,10 @@ NTSTATUS gameos_query_watch_slices( struct gameos_watch_sliced_range *ranges, UL
         }
 incomplete:
         used = first;
+    }
+    if (plan)
+    {
+        plan->validated_generation = plan->classified_generation = watch_layout_gen;
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return STATUS_SUCCESS;
@@ -8945,6 +9022,7 @@ NTSTATUS gameos_enable_write_watch( void *base, SIZE_T size, BOOL private_only )
                 break;
             }
             view->gameos_write_watch = TRUE;
+            watch_layout_changed( (UINT_PTR)view->base, (UINT_PTR)view->base + view->size );
         }
         else if (!gameos_repair_write_watch( view, cur, min(end, (char *)view->base + view->size) ))
         {

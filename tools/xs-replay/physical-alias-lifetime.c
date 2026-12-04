@@ -18,6 +18,63 @@ static LONG alias_call(graphics_call call, ULONG operation, struct gameos_physic
     return call(operation, alias, sizeof(*alias), NULL, 0);
 }
 
+static int test_writer_mappings(graphics_call call, BYTE *mapping, BYTE *other, ULONG_PTR *pfn)
+{
+    struct
+    {
+        UINT64 generation;
+        UINT32 frame_count;
+        UINT32 frames[2];
+    } input = {0, 1, {*pfn / 16}};
+    struct
+    {
+        UINT64 generation;
+        UINT32 mapping_count;
+        UINT32 page_size;
+        struct gameos_physical_mapping mappings[3];
+    } output = {0};
+    const ULONG input_size = offsetof(struct gameos_physical_mapping_query, frames) + sizeof(UINT32);
+    const ULONG header_size = offsetof(struct gameos_physical_mappings, mappings);
+    const ULONG output_size = header_size + 2 * sizeof(*output.mappings);
+    unsigned int other_index;
+    UINT64 generation;
+
+    output.mappings[2].address = 0x1234;
+    CHECK(call(GAMEOS_QUERY_PHYSICAL_MAPPINGS, &input, input_size, &output, header_size) == STATUS_BUFFER_TOO_SMALL);
+    CHECK(!output.generation && output.mapping_count == 2 && output.page_size == 4096);
+    CHECK(!call(GAMEOS_QUERY_PHYSICAL_MAPPINGS, &input, input_size, &output, output_size));
+    CHECK(output.generation && output.mapping_count == 2 && output.mappings[2].address == 0x1234);
+    other_index = output.mappings[1].address == (UINT_PTR)other;
+    CHECK(output.mappings[1 - other_index].address == (UINT_PTR)mapping);
+    CHECK(output.mappings[other_index].address == (UINT_PTR)other);
+    CHECK(output.mappings[0].frame == input.frames[0] && output.mappings[1].frame == input.frames[0]);
+    CHECK(output.mappings[0].pages == 0xffff && output.mappings[1].pages == 0xffff);
+    input.generation = output.generation;
+    CHECK(!call(GAMEOS_QUERY_PHYSICAL_MAPPINGS, &input, input_size, &output, header_size));
+    CHECK(output.generation == input.generation && !output.mapping_count);
+
+    CHECK(VirtualFree(other + 4096, 4096, MEM_DECOMMIT));
+    CHECK(!call(GAMEOS_QUERY_PHYSICAL_MAPPINGS, &input, input_size, &output, output_size));
+    CHECK(output.generation != input.generation && output.mapping_count == 2);
+    CHECK(output.mappings[other_index].pages == 0xfffd && output.mappings[1 - other_index].pages == 0xffff);
+    generation = output.generation;
+    CHECK(MapUserPhysicalPages(other, 1, pfn));
+    CHECK(!call(GAMEOS_QUERY_PHYSICAL_MAPPINGS, &input, input_size, &output, output_size));
+    CHECK(output.generation != generation && output.mapping_count == 2 && output.mappings[other_index].pages == 0xffff);
+
+    input.generation = output.generation;
+    CHECK(MapUserPhysicalPages(other, 1, NULL));
+    CHECK(!call(GAMEOS_QUERY_PHYSICAL_MAPPINGS, &input, input_size, &output, output_size));
+    CHECK(output.generation != input.generation && output.mapping_count == 1
+            && output.mappings[0].address == (UINT_PTR)mapping);
+    CHECK(MapUserPhysicalPages(other, 1, pfn));
+    input.frame_count = 2;
+    input.frames[1] = input.frames[0];
+    CHECK(call(GAMEOS_QUERY_PHYSICAL_MAPPINGS, &input, input_size + sizeof(UINT32), &output, output_size)
+            == STATUS_INVALID_PARAMETER);
+    return 0;
+}
+
 int main(void)
 {
     graphics_call call = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
@@ -51,6 +108,7 @@ int main(void)
     old = (BYTE *)(UINT_PTR)(lease.base + lease.offset);
     CHECK(old[0] == 0xa5 && old[127] == 0x5a);
     CHECK(!alias_call(call, GAMEOS_CHECK_PHYSICAL_ALIAS, &lease));
+    CHECK(!test_writer_mappings(call, mapping, other, pfns));
 
     probe = (struct gameos_physical_alias){.address = (UINT_PTR)(other + FRAME_BYTES - 64), .size = 64};
     CHECK(!call(GAMEOS_ACQUIRE_PHYSICAL_ALIAS, &probe, sizeof(probe), map, sizeof(*map) + sizeof(UINT32)));
@@ -87,7 +145,14 @@ int main(void)
     CHECK(MapUserPhysicalPages(other, 1, &reused));
     CHECK(!other[FRAME_BYTES - 64]);
     CHECK(mapping[FRAME_BYTES + 63] == 0x5a);
+    probe = (struct gameos_physical_alias){.address = (UINT_PTR)other, .size = 1};
+    CHECK(!alias_call(call, GAMEOS_ACQUIRE_PHYSICAL_ALIAS, &probe));
+    CHECK(!alias_call(call, GAMEOS_CHECK_PHYSICAL_ALIAS, &probe));
+    CHECK(FreeUserPhysicalPages(GetCurrentProcess(), &count, &reused) && count == 1);
+    CHECK(alias_call(call, GAMEOS_CHECK_PHYSICAL_ALIAS, &probe) == STATUS_NOT_MAPPED_VIEW);
+    CHECK(MapUserPhysicalPages(other, 1, NULL));
+    CHECK(!alias_call(call, GAMEOS_RELEASE_PHYSICAL_ALIAS, &probe));
     free(fill);
-    puts("Pinned frame maps matched across aliases and remaps, and PFN reuse waited for both leases");
+    puts("Pinned frame maps and writer aliases matched across remaps, decommit, free and PFN reuse");
     return 0;
 }

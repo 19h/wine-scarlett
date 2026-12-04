@@ -14,6 +14,7 @@
 #define GAMEOS_QUERY_WATCH_EXTENTS     0x58530007u
 #define GAMEOS_ENABLE_PRIVATE_WATCH    0x58530008u
 #define GAMEOS_QUERY_PRIVATE_WATCH     0x58530009u
+#define GAMEOS_QUERY_PHYSICAL_MAPPINGS 0x5853000au
 /* Distinct from an aligned allocation base or zero (mixed/unknown). */
 #define GAMEOS_WATCH_INACCESSIBLE      1u
 
@@ -45,6 +46,34 @@ struct gameos_physical_frame_map
     UINT32 frame_size;
     UINT32 frame_count;
     UINT32 frames[];
+};
+
+/* Query the guest VA mappings for a sorted set of distinct, leased frames.
+ * The caller may reuse a complete result while keeping the same frames
+ * leased and passing its generation with the same frame set. If unchanged,
+ * the call returns the same generation and a zero mapping count. */
+struct gameos_physical_mapping_query
+{
+    UINT64 generation;
+    UINT32 frame_count;
+    UINT32 frames[];
+};
+
+struct gameos_physical_mapping
+{
+    UINT64 address;
+    UINT32 frame;
+    UINT32 pages; /* bit 0 represents the first guest page of the frame */
+};
+
+/* A short output reports the required mapping_count without a result the
+ * caller can cache. Only guest VAs are returned, excluding host leases. */
+struct gameos_physical_mappings
+{
+    UINT64 generation;
+    UINT32 mapping_count;
+    UINT32 page_size;
+    struct gameos_physical_mapping mappings[];
 };
 
 struct gameos_watch_interval

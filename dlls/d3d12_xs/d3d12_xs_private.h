@@ -713,6 +713,11 @@ struct xs_device
                                stage_n_recycle, stage_n_pending, stage_n_fault;   /* per frame, printed by FRAME_T */
     LONG64                     stage_copy_bytes;
     LONG64                     upload_bytes; /* reserved in upload chunks (host -> GPU copies) */
+    /* Write-watched placed buffers found by the last sync pass's scan of va_nodes, valid while va_index.change is
+     * wbuf_change (dev->lock; their fields that decide membership are set before registration) */
+    struct xs_resource       **wbuf_cache;
+    UINT32                     wbuf_count, wbuf_cap;
+    LONG64                     wbuf_change;
     LONG                       ei_clamped[4], ei_windowed; /* indirect executes clamped by a dispatch, by kind; ones
                                                               served from a clamp window instead */
 

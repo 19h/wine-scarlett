@@ -982,6 +982,8 @@ struct xs_desc_heap
     UINT32                      allocated_typed_twins;
     UINT64                      typed_twin_safe_epoch;
     UINT32                      border_color_table[4];
+    struct xs_desc_watch_page  *watch_pages;
+    UINT32                      watch_page_count;
 };
 
 struct xs_root_table_range

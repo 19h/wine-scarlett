@@ -3439,8 +3439,17 @@ static ULONG STDMETHODCALLTYPE d3d12_device_Release(ID3D12Device9 *iface)
     if (!refcount)
     {
         const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+        size_t i;
 
         vkd3d_mutex_destroy(&device->blocked_queues_mutex);
+
+        for (i = 0; i < device->transfer_pool_count; ++i)
+        {
+            VK_CALL(vkFreeMemory(device->vk_device, device->transfer_pool[i].vk_memory, NULL));
+            VK_CALL(vkDestroyBuffer(device->vk_device, device->transfer_pool[i].vk_buffer, NULL));
+        }
+        vkd3d_free(device->transfer_pool);
+        vkd3d_mutex_destroy(&device->transfer_pool_mutex);
 
         vkd3d_private_store_destroy(&device->private_store);
 
@@ -6138,6 +6147,12 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
 
     device->blocked_queue_count = 0;
     vkd3d_mutex_init(&device->blocked_queues_mutex);
+
+    device->transfer_pool = NULL;
+    device->transfer_pool_size = 0;
+    device->transfer_pool_count = 0;
+    device->transfer_pool_bytes = 0;
+    vkd3d_mutex_init(&device->transfer_pool_mutex);
 
     vkd3d_desc_object_cache_init(&device->view_desc_cache, sizeof(struct vkd3d_view));
     vkd3d_desc_object_cache_init(&device->cbuffer_desc_cache, sizeof(struct vkd3d_cbuffer_desc));

@@ -630,6 +630,8 @@ NTSTATUS WINAPI NtDirectGraphicsCall( ULONG code, void *in_buf, ULONG in_len,
         return gameos_physical_alias( code, in_buf, out_buf, out_len );
     case GAMEOS_QUERY_PHYSICAL_MAPPINGS:
         return gameos_query_physical_mappings( in_buf, in_len, out_buf, out_len );
+    case GAMEOS_QUERY_PHYSICAL_WRITES:
+        return gameos_query_physical_writes( in_buf, in_len );
     case GAMEOS_QUERY_WATCH_ALLOCATIONS:
     case GAMEOS_QUERY_WATCH_EXTENTS:
     case GAMEOS_QUERY_PRIVATE_WATCH:

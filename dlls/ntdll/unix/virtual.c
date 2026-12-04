@@ -1678,6 +1678,9 @@ static void unregister_view( struct file_view *view )
  * Deletes a view. virtual_mutex must be held by caller.
  */
 static void phys_va_forget_range_locked( const void *base, SIZE_T size );
+static void phys_note_write_range_locked( const void *base, SIZE_T size );
+static void phys_note_watch_results_locked( const void *base, SIZE_T size,
+        void *const *addresses, ULONG_PTR count, BOOL failed );
 
 static void delete_view( struct file_view *view ) /* [in] View */
 {
@@ -1958,6 +1961,7 @@ static void reset_write_watches( void *base, SIZE_T size )
 {
     if (use_kernel_writewatch)
     {
+        phys_note_write_range_locked( base, size );
         kernel_writewatch_reset( base, size );
         if (!enable_write_exceptions) return;
         if (!set_page_vprot_exec_write_protect( base, size )) return;
@@ -6865,7 +6869,11 @@ NTSTATUS WINAPI NtGetWriteWatch( HANDLE process, ULONG flags, PVOID base, SIZE_T
         char *end = addr + size;
 
         if (use_kernel_writewatch)
+        {
             status = kernel_get_write_watches( base, size, addresses, count, flags & WRITE_WATCH_FLAG_RESET );
+            if (flags & WRITE_WATCH_FLAG_RESET)
+                phys_note_watch_results_locked( base, size, addresses, *count, status != STATUS_SUCCESS );
+        }
         else
         {
             while (pos < *count && addr < end)
@@ -7433,6 +7441,11 @@ struct phys_alias
     UINT32 frames[];
 };
 
+struct phys_frame_writes
+{
+    UINT64 pages[GAMEOS_PHYS_PAGE_SIZE / 4096];
+};
+
 static struct
 {
     int       fd;
@@ -7452,7 +7465,14 @@ static struct
     struct wine_rb_tree aliases;
     UINT64 next_cookie;
     UINT32 pins[GAMEOS_PHYS_MAX_PAGES];
+    struct phys_frame_writes *writes;
+    UINT64 write_epoch;
+    UINT64 last_frame_write[GAMEOS_PHYS_MAX_PAGES];
 } phys_pool = { .fd = -1, .mapping_generation = 1 };
+
+/* Asynchronous GameOS batches drop virtual_mutex while the kernel collects
+ * writes. A physical reader must see their published results before sampling. */
+static UINT32 phys_watch_batches;
 
 static int phys_alias_compare( const void *key, const struct wine_rb_entry *entry )
 {
@@ -7482,6 +7502,68 @@ static struct phys_va_entry *phys_va_slot_locked( UINT64 key )
     return NULL;
 }
 
+static void phys_note_frame_writes_locked( UINT32 frame, UINT32 pages )
+{
+    UINT64 epoch;
+
+    if (!phys_pool.writes || !pages || !phys_pool.pins[frame]) return;
+    epoch = ++phys_pool.write_epoch;
+    phys_pool.last_frame_write[frame] = epoch;
+    while (pages)
+    {
+        phys_pool.writes[frame].pages[__builtin_ctz( pages )] = epoch;
+        pages &= pages - 1;
+    }
+}
+
+static void phys_note_mapping_writes_locked( const struct phys_va_entry *entry, UINT32 pages )
+{
+    if (phys_pool.writes && entry->key)
+        phys_note_frame_writes_locked( entry->pfn / (phys_pool.frame_size / page_size),
+                entry->valid_pages & pages );
+}
+
+static void phys_note_write_range_locked( const void *base, SIZE_T size )
+{
+    UINT_PTR start = (UINT_PTR)base, end = start + size, frame;
+    SIZE_T frame_size = phys_pool.frame_size;
+    struct file_view *view;
+
+    if (!phys_pool.writes || end <= start) return;
+    if ((view = find_view( base, size )) && !view->has_phys_frames) return;
+    for (frame = start & ~(frame_size - 1); frame < end; frame += frame_size)
+    {
+        struct phys_va_entry *entry = phys_va_slot_locked( frame >> page_shift );
+        unsigned int lo = (max( start, frame ) - frame) >> page_shift;
+        unsigned int hi = (min( end - frame, frame_size ) + page_mask) >> page_shift;
+        if (entry) phys_note_mapping_writes_locked( entry, (1u << hi) - (1u << lo) );
+        if (end - frame <= frame_size) break;
+    }
+}
+
+static void phys_note_watch_results_locked( const void *base, SIZE_T size,
+        void *const *addresses, ULONG_PTR count, BOOL failed )
+{
+    struct file_view *view;
+    ULONG_PTR i;
+    SIZE_T frame_size = phys_pool.frame_size;
+
+    if (!phys_pool.writes || (!failed && !count)) return;
+    if (failed)
+    {
+        /* An error may follow a partial reset. Preserve all possible writes. */
+        phys_note_write_range_locked( base, size );
+        return;
+    }
+    if ((view = find_view( base, size )) && !view->has_phys_frames) return;
+    for (i = 0; i < count; ++i)
+    {
+        UINT_PTR address = (UINT_PTR)addresses[i];
+        struct phys_va_entry *entry = phys_va_slot_locked( (address & ~(frame_size - 1)) >> page_shift );
+        if (entry) phys_note_mapping_writes_locked( entry, 1u << ((address & (frame_size - 1)) >> page_shift) );
+    }
+}
+
 static void phys_va_unlink_alias_locked( const struct phys_va_entry *entry )
 {
     if (entry->prev_alias) phys_va_slot_locked( entry->prev_alias )->next_alias = entry->next_alias;
@@ -7501,6 +7583,8 @@ static void phys_va_map_set_locked( const void *va, ULONG_PTR pfn )
         phys_pool.va_map_overflow = TRUE;
         return;
     }
+    /* MAP_FIXED replaces the old PTE write-watch state even for the same PFN. */
+    phys_note_mapping_writes_locked( entry, ~0u );
     if (entry->key && entry->pfn == pfn && entry->valid_pages == pages) return;
     ++phys_pool.mapping_generation;
     entry->valid_pages = pages;
@@ -7528,6 +7612,7 @@ static void phys_va_map_del_locked( const void *va )
     {
         if (phys_pool.va_map[i].key == key)
         {
+            phys_note_mapping_writes_locked( &phys_pool.va_map[i], ~0u );
             ++phys_pool.mapping_generation;
             phys_va_unlink_alias_locked( &phys_pool.va_map[i] );
             hole = i;
@@ -7699,7 +7784,12 @@ NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args,
         }
         i += n;
     }
-    for (i = 0; i < count; ++i) ++phys_pool.pins[alias->frames[i]];
+    for (i = 0; i < count; ++i)
+    {
+        UINT32 frame = alias->frames[i];
+        if (!phys_pool.pins[frame]++)
+            phys_note_frame_writes_locked( frame, (1u << (frame_size / page_size)) - 1 );
+    }
     alias->mapping_generation = phys_pool.mapping_generation;
     do
         alias->cookie = ++phys_pool.next_cookie;
@@ -7782,6 +7872,67 @@ done:
     return status;
 }
 
+NTSTATUS gameos_query_physical_writes( struct gameos_physical_writes *writes, ULONG size )
+{
+    const SIZE_T header = offsetof( struct gameos_physical_writes, frames );
+    NTSTATUS status = STATUS_INVALID_PARAMETER;
+    UINT32 i, count, page_count, previous = 0;
+    sigset_t sigset;
+    UINT64 epoch;
+
+    if (!writes || size < header || (size - header) % sizeof(*writes->frames))
+        return STATUS_INVALID_PARAMETER;
+    count = (size - header) / sizeof(*writes->frames);
+    if (count != writes->frame_count) return STATUS_INVALID_PARAMETER;
+    epoch = writes->epoch;
+    if (!use_kernel_writewatch || enable_write_exceptions || host_page_size != 4096 || page_size != 4096)
+        return STATUS_NOT_SUPPORTED;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if (!phys_pool.va_map || phys_pool.file_backed || phys_pool.va_map_overflow)
+    {
+        status = STATUS_NOT_SUPPORTED;
+        goto done;
+    }
+    if (__atomic_load_n( &phys_watch_batches, __ATOMIC_ACQUIRE ))
+    {
+        status = STATUS_RETRY;
+        goto done;
+    }
+    if (epoch > phys_pool.write_epoch) goto done;
+    if (!phys_pool.writes)
+    {
+        struct phys_frame_writes *pool = anon_mmap_alloc( phys_pool.total_pages * sizeof(*pool),
+                PROT_READ | PROT_WRITE );
+        if (pool == MAP_FAILED)
+        {
+            status = STATUS_NO_MEMORY;
+            goto done;
+        }
+        phys_pool.write_epoch = 1;
+        __atomic_store_n( &phys_pool.writes, pool, __ATOMIC_RELEASE );
+    }
+
+    page_count = phys_pool.frame_size / page_size;
+    for (i = 0; i < count; ++i)
+    {
+        UINT32 frame = writes->frames[i].frame, pages = 0, j;
+        if (frame <= previous || frame >= phys_pool.total_pages || !phys_pool.pins[frame]) goto done;
+        previous = frame;
+        if (!epoch)
+            pages = (1u << page_count) - 1;
+        else if (phys_pool.last_frame_write[frame] > epoch)
+            for (j = 0; j < page_count; ++j)
+                if (phys_pool.writes[frame].pages[j] > epoch) pages |= 1u << j;
+        writes->frames[i].pages = pages;
+    }
+    writes->epoch = phys_pool.write_epoch;
+    status = STATUS_SUCCESS;
+done:
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return status;
+}
+
 static void phys_va_forget_range_locked( const void *base, SIZE_T size )
 {
     UINT_PTR start = (UINT_PTR)base, end = start + size, frame;
@@ -7792,11 +7943,15 @@ static void phys_va_forget_range_locked( const void *base, SIZE_T size )
         unsigned int lo = (max( start, frame ) - frame) >> page_shift;
         unsigned int hi = (min( end - frame, phys_pool.frame_size ) + page_mask) >> page_shift;
         unsigned int mask = (1u << hi) - (1u << lo);
-        if (!entry || !entry->key) continue;
-        if (!(entry->valid_pages & mask)) continue;
-        entry->valid_pages &= ~mask;
-        if (!entry->valid_pages) phys_va_map_del_locked( (void *)frame );
-        else ++phys_pool.mapping_generation;
+        if (!entry || !entry->key || !(entry->valid_pages & mask)) continue;
+        if (!(entry->valid_pages & ~mask))
+            phys_va_map_del_locked( (void *)frame );
+        else
+        {
+            phys_note_mapping_writes_locked( entry, mask );
+            entry->valid_pages &= ~mask;
+            ++phys_pool.mapping_generation;
+        }
     }
 }
 
@@ -8382,6 +8537,7 @@ NTSTATUS gameos_notify_storage_write( UINT_PTR address, SIZE_T size )
         unsigned int hi = (min( end - frame, phys_pool.frame_size ) + page_mask) >> page_shift;
         unsigned int pages = (1u << hi) - (1u << lo);
         UINT64 key = source && source->key ? phys_pool.alias_heads[source->pfn / (phys_pool.frame_size / page_size)] : 0;
+        if (source) phys_note_mapping_writes_locked( source, pages );
         while (key)
         {
             struct phys_va_entry *entry = phys_va_slot_locked( key );
@@ -8507,6 +8663,7 @@ NTSTATUS gameos_collect_write_watch( struct gameos_watch_batch *batch )
             || host_page_size != 4096) return STATUS_NOT_SUPPORTED;
     if (requested > ARRAY_SIZE(batch->intervals)) return STATUS_INVALID_PARAMETER;
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    __atomic_add_fetch( &phys_watch_batches, 1, __ATOMIC_RELAXED );
     for (i = 0; i < requested; ++i)
     {
         const struct gameos_watch_interval *iv = &batch->intervals[i];
@@ -8530,6 +8687,18 @@ NTSTATUS gameos_collect_write_watch( struct gameos_watch_batch *batch )
         }
     }
     batch->completed = i;
+    if (__atomic_load_n( &phys_pool.writes, __ATOMIC_ACQUIRE ))
+    {
+        server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+        for (i = 0; i < batch->completed; ++i)
+        {
+            const struct gameos_watch_interval *iv = &batch->intervals[i];
+            if (valid[i]) phys_note_watch_results_locked( (void *)(UINT_PTR)iv->start, iv->end - iv->start,
+                    (void *const *)&batch->pages[iv->first], iv->count, iv->count == ~0u );
+        }
+        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    }
+    __atomic_sub_fetch( &phys_watch_batches, 1, __ATOMIC_RELEASE );
     return STATUS_SUCCESS;
 }
 

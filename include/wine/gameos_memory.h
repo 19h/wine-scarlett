@@ -15,6 +15,7 @@
 #define GAMEOS_ENABLE_PRIVATE_WATCH    0x58530008u
 #define GAMEOS_QUERY_PRIVATE_WATCH     0x58530009u
 #define GAMEOS_QUERY_PHYSICAL_MAPPINGS 0x5853000au
+#define GAMEOS_QUERY_PHYSICAL_WRITES   0x5853000bu
 /* Distinct from an aligned allocation base or zero (mixed/unknown). */
 #define GAMEOS_WATCH_INACCESSIBLE      1u
 
@@ -74,6 +75,24 @@ struct gameos_physical_mappings
     UINT32 mapping_count;
     UINT32 page_size;
     struct gameos_physical_mapping mappings[];
+};
+
+struct gameos_physical_write
+{
+    UINT32 frame;
+    UINT32 pages; /* output mask of guest pages to compare against the upload shadow */
+};
+
+/* Collect write-watch results from all guest aliases before querying. Compare
+ * unwatchable aliases separately. This query preserves the recorded writes
+ * for other consumers. Pass zero for an initial snapshot and advance epoch
+ * only after staging the reported pages. STATUS_RETRY means a batch is
+ * still collecting write-watch results. */
+struct gameos_physical_writes
+{
+    UINT64 epoch;
+    UINT32 frame_count;
+    struct gameos_physical_write frames[];
 };
 
 struct gameos_watch_interval

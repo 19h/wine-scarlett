@@ -1487,6 +1487,8 @@ UINT32 xs_device_collect_dirty_placed_resources(struct xs_device *dev, struct xs
 void xs_diag_typed_upload(struct xs_resource *res, UINT32 index);
 bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
         D3D12_COMMAND_LIST_TYPE cl_type);
+struct gameos_watch_interval;
+bool xs_collect_physical_watches(struct gameos_watch_interval *intervals, UINT32 count);
 void xs_device_refresh_private_uploads(struct xs_device *dev);
 void xs_device_retire_uploads(struct xs_device *dev, ID3D12Fence *fence, UINT64 value);
 void xs_device_destroy_uploads(struct xs_device *dev);

@@ -1,6 +1,7 @@
 /* Exercise inline native SRVs through the XS root table path.
  * The --paged case requires the host root-signature deserializer. */
 #include "d3d12_xs_private.h"
+#include "wine/gameos_memory.h"
 
 #include <stdio.h>
 
@@ -24,6 +25,7 @@ typedef void (WINAPI *copy_fn)(void *, UINT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_
         D3D12_DESCRIPTOR_HEAP_TYPE);
 typedef HRESULT (CDECL *serialize_fn)(const D3D12_ROOT_SIGNATURE_DESC *, D3D_ROOT_SIGNATURE_VERSION,
         ID3DBlob **, ID3DBlob **);
+typedef LONG (WINAPI *graphics_call)(ULONG, void *, ULONG, void *, ULONG);
 
 enum { PAGE = 4096, WIDTH = 16 * PAGE, SLOTS = 128, PASSES = 16000, RECORD = 16, THREADS = 4 };
 
@@ -52,6 +54,53 @@ static void write_srv(struct xs_desc_heap *heap, UINT32 slot, UINT64 va, UINT32 
     memcpy(heap->shadow_cpu + (SIZE_T)slot * heap->xbox_inc, view, sizeof(view));
 }
 
+static UINT64 read_epoch(const struct gameos_read_epoch *epoch)
+{
+    UINT64 region = __atomic_load_n((const UINT64 *)(UINT_PTR)epoch->region_address, __ATOMIC_ACQUIRE);
+    UINT64 global = __atomic_load_n((const UINT64 *)(UINT_PTR)epoch->global_address, __ATOMIC_ACQUIRE);
+
+    return max(region, global);
+}
+
+static int read_layout(void)
+{
+    enum { REGION = 2 * 1024 * 1024, WIDTH = 40 * 1024 * 1024 };
+    graphics_call call = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
+    struct gameos_read_epoch epoch;
+    struct gameos_read_range range;
+    BYTE *data, *aligned;
+    DWORD old;
+
+    EXPECT(call && (data = VirtualAlloc(NULL, WIDTH + REGION, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    aligned = (BYTE *)(((UINT_PTR)data + REGION - 1) & ~((UINT_PTR)REGION - 1));
+    range = (struct gameos_read_range){(UINT_PTR)aligned, 2 * PAGE};
+    EXPECT(!call(GAMEOS_QUERY_READABLE_RANGES, &range, sizeof(range), &epoch, sizeof(epoch)));
+    EXPECT(range.readable == 2 * PAGE && epoch.sequence && read_epoch(&epoch) == epoch.sequence);
+    EXPECT(VirtualProtect(aligned + REGION, PAGE, PAGE_NOACCESS, &old));
+    EXPECT(read_epoch(&epoch) == epoch.sequence);
+    EXPECT(VirtualProtect(aligned + PAGE, PAGE, PAGE_READWRITE | PAGE_GUARD, &old));
+    EXPECT(read_epoch(&epoch) != epoch.sequence);
+    EXPECT(!call(GAMEOS_QUERY_READABLE_RANGES, &range, sizeof(range), &epoch, sizeof(epoch)));
+    EXPECT(range.readable == PAGE && read_epoch(&epoch) == epoch.sequence);
+    EXPECT(VirtualFree(aligned + PAGE, PAGE, MEM_DECOMMIT));
+    EXPECT(read_epoch(&epoch) != epoch.sequence);
+    EXPECT(VirtualAlloc(aligned + PAGE, PAGE, MEM_COMMIT, PAGE_READWRITE) == aligned + PAGE);
+    EXPECT(!call(GAMEOS_QUERY_READABLE_RANGES, &range, sizeof(range), &epoch, sizeof(epoch)));
+    EXPECT(range.readable == 2 * PAGE && read_epoch(&epoch) == epoch.sequence);
+    EXPECT(VirtualProtect(aligned, WIDTH, PAGE_NOACCESS, &old));
+    EXPECT(read_epoch(&epoch) != epoch.sequence);
+    EXPECT(!call(GAMEOS_QUERY_READABLE_RANGES, &range, sizeof(range), &epoch, sizeof(epoch)));
+    EXPECT(!range.readable && read_epoch(&epoch) == epoch.sequence);
+    EXPECT(VirtualFree(data, 0, MEM_RELEASE));
+    EXPECT(read_epoch(&epoch) != epoch.sequence);
+    EXPECT(VirtualAlloc(data, WIDTH + REGION, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == data);
+    EXPECT(!call(GAMEOS_QUERY_READABLE_RANGES, &range, sizeof(range), &epoch, sizeof(epoch)));
+    EXPECT(range.readable == 2 * PAGE && read_epoch(&epoch) == epoch.sequence);
+    EXPECT(VirtualFree(data, 0, MEM_RELEASE));
+    puts("read layout follows guard, recommit, wide protection, release and address reuse");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
@@ -59,7 +108,8 @@ int main(int argc, char **argv)
     const bool dense_live = argc == 2 && !strcmp(argv[1], "--dense-live-timing");
     const bool live = argc == 2 && !strcmp(argv[1], "--live-timing");
     const bool adjacent = argc == 2 && !strcmp(argv[1], "--adjacent-live-timing");
-    const bool benchmark = live || dense_live || adjacent || (argc == 2 && !strcmp(argv[1], "--timing"));
+    const bool layout = argc == 2 && !strcmp(argv[1], "--layout-timing");
+    const bool benchmark = live || dense_live || adjacent || layout || (argc == 2 && !strcmp(argv[1], "--timing"));
     const bool contended = live_contended || (argc == 2 && !strcmp(argv[1], "--contended"));
     const bool paged = argc == 2 && !strcmp(argv[1], "--paged");
     const UINT32 base = paged ? XS_DESC_RING_BASE + (1u << XS_DESC_PAGE_SHIFT) - SLOTS / 2 : 0;
@@ -91,6 +141,7 @@ int main(int argc, char **argv)
     serialize_fn serialize;
     set_table_fn set_table;
 
+    if (argc == 2 && !strcmp(argv[1], "--read-layout")) return read_layout();
     EXPECT((argc == 1 || benchmark || contended || paged) && dll && QueryPerformanceFrequency(&frequency));
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
@@ -143,10 +194,18 @@ int main(int argc, char **argv)
         set_table(list, 0, table);
         EXPECT(!entries[0].native_buffer_va_generation && entries[0].staged_host_sz == 2 * RECORD);
     }
+    if (layout)
+    {
+        /* Distinct views cross the same boundary and touch the same page pair. */
+        for (i = 0; i < 3 * slots / 4; ++i)
+            write_srv(heap, base + i, va + WIDTH - (i + 1) * RECORD, (i + 2) * RECORD);
+        set_table(list, 0, table);
+        EXPECT(!entries[0].native_buffer_va_generation && entries[0].staged_host_sz == 2 * RECORD);
+    }
     if (benchmark)
     {
         const char *description = dense_live ? " with dense live tails" : adjacent ? " from adjacent mixed tables"
-                : live ? " with a live tail" : "";
+                : live ? " with a live tail" : layout ? " with distinct views across the same page pair" : "";
 
         QueryPerformanceCounter(&before);
         for (i = 0; i < PASSES; ++i) set_table(list, 0, adjacent && (i & 1) ? next_table : table);

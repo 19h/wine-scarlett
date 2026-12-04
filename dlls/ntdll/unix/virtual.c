@@ -1009,6 +1009,11 @@ static struct
     UINT_PTR start, end;
 } watch_layout_changes[256];
 
+/* Short GPU views usually fit within one region. Hash collisions invalidate
+ * additional results, and wide changes can invalidate all regions at once. */
+#define READ_LAYOUT_REGION_SHIFT 21u
+static UINT64 read_layout_global, read_layout_regions[4096];
+
 static inline void watch_layout_changed( UINT_PTR start, UINT_PTR end )
 {
     unsigned int slot;
@@ -1017,6 +1022,15 @@ static inline void watch_layout_changed( UINT_PTR start, UINT_PTR end )
     slot = ++watch_layout_gen % ARRAY_SIZE(watch_layout_changes);
     watch_layout_changes[slot].start = start;
     watch_layout_changes[slot].end = end;
+    if (read_layout_global && end > start)
+    {
+        UINT_PTR first = start >> READ_LAYOUT_REGION_SHIFT, last = (end - 1) >> READ_LAYOUT_REGION_SHIFT;
+
+        if (last - first >= 16) __atomic_store_n( &read_layout_global, watch_layout_gen, __ATOMIC_RELEASE );
+        else for (; first <= last; ++first)
+            __atomic_store_n( &read_layout_regions[first % ARRAY_SIZE(read_layout_regions)], watch_layout_gen,
+                    __ATOMIC_RELEASE );
+    }
 }
 
 /***********************************************************************
@@ -8745,11 +8759,12 @@ done:
 
 /* Bound the protection walk to the bytes the GPU consumer will actually read.
  * The ordinary memory query handles server-managed sections and ranges spanning views. */
-NTSTATUS gameos_query_readable_ranges( struct gameos_read_range *ranges, ULONG count )
+NTSTATUS gameos_query_readable_ranges( struct gameos_read_range *ranges, ULONG count, struct gameos_read_epoch *epoch )
 {
     sigset_t sigset;
     ULONG i;
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if (epoch) memset( epoch, 0, sizeof(*epoch) );
     for (i = 0; i < count; ++i)
     {
         UINT_PTR address = ranges[i].address, end, page;
@@ -8771,6 +8786,16 @@ NTSTATUS gameos_query_readable_ranges( struct gameos_read_range *ranges, ULONG c
             page += run;
         }
         ranges[i].readable = page <= address ? 0 : min( page, end ) - address;
+        if (epoch && (address >> READ_LAYOUT_REGION_SHIFT) == ((end - 1) >> READ_LAYOUT_REGION_SHIFT))
+        {
+            UINT64 *region = &read_layout_regions[(address >> READ_LAYOUT_REGION_SHIFT) % ARRAY_SIZE(read_layout_regions)];
+
+            if (!watch_layout_gen) watch_layout_gen = 1;
+            if (!read_layout_global) __atomic_store_n( &read_layout_global, watch_layout_gen, __ATOMIC_RELEASE );
+            epoch->region_address = (UINT_PTR)region;
+            epoch->global_address = (UINT_PTR)&read_layout_global;
+            epoch->sequence = max( *region, read_layout_global );
+        }
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return STATUS_SUCCESS;

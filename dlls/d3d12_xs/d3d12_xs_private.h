@@ -555,7 +555,7 @@ struct xs_pool_block
     ID3D12Resource       *srv_buffer;
     UINT64                size;
     UINT64                used;
-    bool                  sysmem;      /* created past the video-memory budget: lives in system memory */
+    bool                  sysmem;
     struct xs_pool_range *free_ranges;
     UINT32                free_count;
     UINT32                free_cap;
@@ -641,6 +641,7 @@ struct xs_device
     LONG                  epoch_queue_count;
     LONG64                submit_epoch;
     LONG64                vram_placed_bytes; /* device-local bytes backing title resources (budgeted) */
+    UINT64                local_raw_pool_bytes; /* CPU-mapped VRAM reserved by the raw SRV pool, under pool_lock */
     ID3D12Resource       *diag_buf;          /* XS_DIAG_TAGS: CPU-readable R32_UINT ring */
     UINT32               *diag_ptr;
     UINT32                diag_read;
@@ -1388,6 +1389,8 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
 void    xs_device_addref(struct xs_device *dev);
 void    xs_device_release(struct xs_device *dev);
 
+bool xs_create_shader_upload(struct xs_device *dev, const D3D12_RESOURCE_DESC *desc, bool device_local,
+        ID3D12Resource **buffer, void **mapped);
 HRESULT xs_resource_create_committed(struct xs_device *dev, const D3D12_HEAP_PROPERTIES *heap_props,
         D3D12_HEAP_FLAGS heap_flags, const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES init_state,
         const D3D12_CLEAR_VALUE *clear_val, REFIID riid, void **out);

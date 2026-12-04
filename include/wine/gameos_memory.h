@@ -24,8 +24,8 @@ struct gameos_read_range
     UINT64 readable; /* ~0 when regular VirtualQuery is required */
 };
 
-/* The alias maps the original physical frames independently of subsequent VA changes.
- * The host buffer must be destroyed before its owner releases the cookie. */
+/* The alias retains the original physical frames through VA changes and guest
+ * free. The host buffer must be destroyed before its owner releases the cookie. */
 struct gameos_physical_alias
 {
     UINT64 address;

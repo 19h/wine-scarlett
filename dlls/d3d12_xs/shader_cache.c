@@ -309,6 +309,53 @@ static void write_file_once(const char *path, const void *data, SIZE_T size)
     CloseHandle(f);
 }
 
+void xs_capture_used_compute(struct xs_pso *p)
+{
+    const char *capture = XS_GETENV("XS_CAPTURE_USED_COMPUTE");
+    const struct xs_root_sig *rs = p->rs;
+    char hex[65], path[MAX_PATH], line[256];
+    const char *dir;
+    DWORD written;
+    HANDLE f;
+    int len;
+
+    if (!capture || capture[0] != '1' || capture[1]) return;
+    dir = XS_GETENV("XS_CORPUS_DIR");
+    if (!dir || !*dir || strlen(dir) + 77 >= sizeof(path)
+            || !p->cs.data || !p->cs.size || InterlockedCompareExchange(&p->used_compute_captured, 1, 0))
+        return;
+
+    xs_sha256_hex(p->cs.data, p->cs.size, hex);
+    len = snprintf(line, sizeof(line),
+            "{\"sha256\":\"%s\",\"rs\":\"%016I64x\",\"node_mask\":%u,\"flags\":%u,\"has_root\":%s}\n",
+            hex, rs ? rs->blob_hash : 0ull, p->cmp_desc.NodeMask, (UINT)p->cmp_desc.Flags, rs ? "true" : "false");
+    if (len <= 0 || len >= sizeof(line)) return;
+
+    EnterCriticalSection(&report_cs);
+    CreateDirectoryA(dir, NULL);
+    snprintf(path, sizeof(path), "%s\\blobs", dir);
+    CreateDirectoryA(path, NULL);
+    snprintf(path, sizeof(path), "%s\\blobs\\%s.bin", dir, hex);
+    write_file_once(path, p->cs.data, p->cs.size);
+    if (rs && rs->orig_blob && rs->orig_blob_size)
+    {
+        snprintf(path, sizeof(path), "%s\\rs", dir);
+        CreateDirectoryA(path, NULL);
+        snprintf(path, sizeof(path), "%s\\rs\\%016I64x.bin", dir, rs->blob_hash);
+        write_file_once(path, rs->orig_blob, rs->orig_blob_size);
+    }
+    snprintf(path, sizeof(path), "%s\\used-compute.jsonl", dir);
+    f = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, 0, NULL);
+    if (f != INVALID_HANDLE_VALUE)
+    {
+        if (!WriteFile(f, line, len, &written, NULL) || written != len)
+            WARN("Could not write used-compute record to %s.\n", debugstr_a(path));
+        CloseHandle(f);
+    }
+    else WARN("Could not open used-compute manifest %s.\n", debugstr_a(path));
+    LeaveCriticalSection(&report_cs);
+}
+
 /* XS_CORPUS_DIR=<dir>: capture every distinct (shader blob, stage, a8 mask, root signature) so the
  * translator can be re-run offline: <dir>/blobs/<sha256>.bin, <dir>/rs/<blob_hash>.bin, <dir>/manifest.jsonl */
 static void corpus_capture(const void *bytecode, SIZE_T size, enum xs_hw_stage stage,

@@ -388,7 +388,7 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
     if (n_dirty)
     {
         LONG64 ft0 = xs_ft_now();
-        recorded |= xs_device_upload_placed_textures(q->dev, q->upload_cl[slot], held_texs, n_dirty);
+        recorded |= xs_device_upload_placed_textures(q, q->upload_cl[slot], held_texs, n_dirty);
         xs_ft_add(XS_FT_UP_TEX, ft0);
     }
 
@@ -471,6 +471,7 @@ static ULONG WINAPI xs_cq_Release(struct xs_cmd_queue *q)
             if (q->upload_cl[i]) ID3D12GraphicsCommandList_Release(q->upload_cl[i]);
             if (q->upload_alloc[i]) ID3D12CommandAllocator_Release(q->upload_alloc[i]);
         }
+        if (q->detile_scratch) ID3D12Resource_Release(q->detile_scratch);
         if (q->upload_fence) ID3D12Fence_Release(q->upload_fence);
         if (q->upload_event) CloseHandle(q->upload_event);
         if (q->present_cl) ID3D12GraphicsCommandList_Release(q->present_cl);
@@ -671,7 +672,8 @@ static void xs_gp_submitted(struct xs_cmd_queue *q, UINT64 epoch, LONG64 t_submi
 static void xs_frame_stat(struct xs_cmd_queue *pq)
 {
     static const char *const names[XS_FT_COUNT] = { "exec", "uploads", "fence_wait", "transient_wait", "present", "close", "draw", "sync_wait", "pso_wait", "pso_compile", "pso_host",
-            "up_collect", "up_lock", "up_heaps", "up_fullscan", "up_ww", "up_tex", "devlock_wait", "stage", "stage_sync", "sweep" };
+            "up_collect", "up_lock", "up_heaps", "up_fullscan", "up_ww", "up_tex", "devlock_wait", "stage", "stage_sync",
+            "sweep", "sweep_scan", "gfx_root_skip", "up_tex_gpu" };
     static LONG64 s_last;
     static UINT64 s_last_frame;
     struct xs_device *dev = pq->dev;

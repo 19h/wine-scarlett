@@ -780,10 +780,17 @@ static void xs_pso_classify(struct xs_pso *p)
     }
     if (xs_blob_find(&p->cs, "CS_ScreenProbes_TemporalResolve"))
         p->pass_class |= XS_PASS_PROBE_RESOLVE;
+    if (xs_blob_find(&p->cs, "CS_ScreenProbes_ActivateRays"))
+    {
+        const char *activate = XS_GETENV("XS_ACTIVATE_RAYS");
+        if (activate && !strcmp(activate, "0"))
+            p->pass_class |= XS_PASS_SKIP_PROBE_ACTIVATE;
+    }
     if (p->is_bvh_builder || p->pass_class)
     {
         static LONG n_cls[4];
-        UINT c = p->is_bvh_builder ? 0 : (p->pass_class & XS_PASS_LEFT_OUT) ? 1 : (p->pass_class & XS_PASS_RAY_MISS) ? 2 : 3;
+        UINT c = p->is_bvh_builder ? 0 : (p->pass_class & (XS_PASS_LEFT_OUT | XS_PASS_SKIP_PROBE_ACTIVATE)) ? 1
+                : (p->pass_class & XS_PASS_RAY_MISS) ? 2 : 3;
         LONG n = InterlockedIncrement(&n_cls[c]);
         static const char *const names[4] = { "structure builder", "left out", "ray miss", "probe resolve" };
         if (n <= 2 || !(n & (n - 1)))
@@ -794,7 +801,8 @@ static void xs_pso_classify(struct xs_pso *p)
 
 bool xs_pso_left_out(const struct xs_pso *p)
 {
-    return p && (p->is_bvh_builder || (p->pass_class & XS_PASS_LEFT_OUT)) && !xs_bvh_builder_enabled();
+    return p && ((p->pass_class & XS_PASS_SKIP_PROBE_ACTIVATE)
+            || ((p->is_bvh_builder || (p->pass_class & XS_PASS_LEFT_OUT)) && !xs_bvh_builder_enabled()));
 }
 
 /* The title crashes on purpose (a store to address 0 at image+0x2215c35) when its main loop's heartbeat has not
@@ -2166,6 +2174,54 @@ bool xs_device_ensure_indirect_clamp(struct xs_device *dev)
     return true;
 }
 
+/* Called under upload_lock, which serializes creation with all detile users. */
+bool xs_device_ensure_detile(struct xs_device *dev)
+{
+    D3D12_ROOT_PARAMETER params[3] = {0};
+    D3D12_ROOT_SIGNATURE_DESC root_desc = {0};
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc = {0};
+    struct xs_spirv_result spv = {0};
+    ID3D12RootSignature *root = NULL;
+    ID3DBlob *blob = NULL;
+    HRESULT hr;
+
+    if (dev->detile_attempted) return !!dev->detile_pso;
+    dev->detile_attempted = true;
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[0].Constants.Num32BitValues = 8;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    root_desc.NumParameters = ARRAY_SIZE(params);
+    root_desc.pParameters = params;
+    hr = xs_host_D3D12SerializeRootSignature(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &blob, NULL);
+    if (FAILED(hr)) goto done;
+    hr = ID3D12Device2_CreateRootSignature(dev->host_dev, 0,
+            ID3D10Blob_GetBufferPointer(blob), ID3D10Blob_GetBufferSize(blob),
+            &IID_ID3D12RootSignature, (void **)&root);
+    if (FAILED(hr)) goto done;
+    if (!xs_spirv_build_detile_cs(&spv))
+    {
+        hr = E_OUTOFMEMORY;
+        goto done;
+    }
+    pso_desc.pRootSignature = root;
+    pso_desc.CS.pShaderBytecode = spv.words;
+    pso_desc.CS.BytecodeLength = spv.word_count * sizeof(UINT32);
+    hr = ID3D12Device2_CreateComputePipelineState(dev->host_dev, &pso_desc,
+            &IID_ID3D12PipelineState, (void **)&dev->detile_pso);
+    if (SUCCEEDED(hr))
+    {
+        dev->detile_rs = root;
+        root = NULL;
+    }
+done:
+    if (blob) ID3D10Blob_Release(blob);
+    if (root) ID3D12RootSignature_Release(root);
+    if (spv.words) HeapFree(GetProcessHeap(), 0, spv.words);
+    if (FAILED(hr)) WARN("Could not initialize GPU detiling, hr=%#x.\n", (unsigned)hr);
+    return !!dev->detile_pso;
+}
+
 ID3D12PipelineState *xs_device_get_depth_copy_pso(struct xs_device *dev, bool is_u16,
         DXGI_FORMAT dsv_fmt, ID3D12RootSignature **rs_out)
 {
@@ -2398,6 +2454,7 @@ ID3D12PipelineState *xs_pso_materialize(struct xs_pso *p)
 
     if (!p) return NULL;
     if (xs_pso_left_out(p)) return NULL; /* never built (callers return before reaching this; belt and braces) */
+    if (p->is_compute) xs_capture_used_compute(p);
     hp = InterlockedCompareExchangePointer((void * volatile *)&p->host_pso, NULL, NULL);
     if (hp) return hp;
     if (InterlockedCompareExchange(&p->compile_done, 0, 0))
@@ -2870,6 +2927,7 @@ void xs_device_release(struct xs_device *dev)
         DeleteCriticalSection(&dev->pso_ready_lock);
         DeleteCriticalSection(&dev->pso_giant_lock);
         if (dev->pso_host_sem) CloseHandle(dev->pso_host_sem);
+        xs_device_stop_host_sweep(dev);
         xs_device_release_detached_heaps(dev);
         xs_device_release_raw_placed_resources(dev);
         xs_device_drain_retired_resources(dev, true);
@@ -2879,6 +2937,8 @@ void xs_device_release(struct xs_device *dev)
         if (dev->zero_gpu_buf) ID3D12Resource_Release(dev->zero_gpu_buf);
         if (dev->indirect_clamp_pso) ID3D12PipelineState_Release(dev->indirect_clamp_pso);
         if (dev->indirect_clamp_rs) ID3D12RootSignature_Release(dev->indirect_clamp_rs);
+        if (dev->detile_pso) ID3D12PipelineState_Release(dev->detile_pso);
+        if (dev->detile_rs) ID3D12RootSignature_Release(dev->detile_rs);
         {
             UINT32 dc;
             for (dc = 0; dc < dev->depth_copy_pso_count; ++dc)

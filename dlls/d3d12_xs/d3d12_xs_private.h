@@ -447,6 +447,9 @@ enum xs_ft_kind
                            * xs_stage_mirror that could not be answered from the list's own notes */
     XS_FT_STAGE_SYNC,     /* xs_stage_sync_lists: mirror slots brought up to date when lists are given to a queue */
     XS_FT_SWEEP,          /* xs_device_sweep_host_copies: host copies of raw title textures that no descriptor names */
+    XS_FT_SWEEP_SCAN,     /* raw texture descriptor scan on the worker */
+    XS_FT_GFX_ROOT_SKIP,  /* redundant graphics root writes skipped */
+    XS_FT_UP_TEX_GPU,     /* GPU detile dispatch recording */
     XS_FT_COUNT
 };
 extern LONG64 xs_ft_ticks[XS_FT_COUNT];
@@ -729,6 +732,9 @@ struct xs_device
     ID3D12RootSignature       *indirect_clamp_rs;
     ID3D12PipelineState       *indirect_clamp_pso;
     bool                       indirect_clamp_attempted;
+    ID3D12RootSignature       *detile_rs;
+    ID3D12PipelineState       *detile_pso;
+    bool                       detile_attempted;
     ID3D12RootSignature       *depth_copy_rs;
     struct {
         bool                   is_u16;
@@ -800,6 +806,8 @@ struct xs_device
     UINT64                     raw_host_bytes[2];   /* host memory of the listed copies: [0] video, [1] system (dev->lock) */
     ULONGLONG                  raw_sweep_ms;        /* tick of the last sweep */
     volatile LONG              raw_sweep_busy;      /* a sweep is running */
+    PTP_WORK                   raw_sweep_work;
+    struct xs_raw_sweep       *raw_sweep_result;
     UINT32                     raw_sweep_count;     /* sweeps so far */
     UINT64                     raw_dropped;         /* copies dropped so far, and their host memory as above */
     UINT64                     raw_dropped_bytes[2];
@@ -1046,6 +1054,7 @@ struct xs_pso
     bool                             stream_has_depth_state; /* the creation stream carried a depth-stencil subobject */
     bool                             depth_bounds_enable; /* DEPTH_STENCIL1.DepthBoundsTestEnable */
     volatile LONG                    compile_done;
+    volatile LONG                    used_compute_captured;
     bool                             compile_failed;
     bool                             unsafe;          /* a stage has UNHANDLED translation gaps (XS_STRICT) */
     UINT32                           cs_group_threads[3]; /* compute: threads per group and dimension (0 = not read yet) */
@@ -1164,6 +1173,11 @@ struct xs_cmd_list
     UINT64                       gfx_root_val[64];
     UINT8                        cmp_root_kind[64]; /* 0=unset, 1=table, 2=consts, 3=cbv, 4=srv, 5=uav */
     UINT64                       cmp_root_val[64];
+    UINT64                       gfx_host_constants_valid;
+    UINT32                       gfx_host_writes_skipped;
+    UINT32                       gfx_host_constants[64];
+    UINT8                        gfx_host_view_kind[64];
+    UINT64                       gfx_host_view[64];
     bool                         gfx_roots_clobbered;
     bool                         cmp_roots_clobbered;
     ID3D12Resource              *indirect_scratch;
@@ -1307,6 +1321,7 @@ struct xs_cmd_queue
     UINT32                     upload_slot;
     ID3D12Fence               *upload_fence;
     UINT64                     upload_fence_val;
+    ID3D12Resource            *detile_scratch;
     HANDLE                     upload_event;
     ID3D12Fence               *sync_fence;
     UINT64                     sync_fence_val;
@@ -1385,6 +1400,7 @@ struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_G
         const D3D12_RESOURCE_DESC *rdesc, DXGI_FORMAT view_fmt, UINT32 req_base_mip);
 void xs_device_release_raw_placed_resources(struct xs_device *dev);
 void xs_device_sweep_host_copies(struct xs_device *dev);
+void xs_device_stop_host_sweep(struct xs_device *dev);
 void xs_device_mark_va_range_dirty(struct xs_device *dev, UINT64 dst_va, UINT64 len_bytes);
 void xs_device_retire_host_res(struct xs_device *dev, ID3D12Resource *res);
 void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all);
@@ -1397,6 +1413,7 @@ bool xs_bvh_builder_enabled(void);
 #define XS_PASS_LEFT_OUT      0x01u  /* never built, never run while the title's ray tracing has no structures */
 #define XS_PASS_RAY_MISS      0x02u  /* CS_RayMiss_<hash>: dropped for the opaque and transparent layers */
 #define XS_PASS_PROBE_RESOLVE 0x04u  /* CS_ScreenProbes_TemporalResolve: the indirect-light stand-in follows it */
+#define XS_PASS_SKIP_PROBE_ACTIVATE 0x08u /* CS_ScreenProbes_ActivateRays disabled for comparison */
 bool xs_pso_left_out(const struct xs_pso *p);
 bool xs_single_queue_mode(void);
 bool xs_shader_report_mode(void);
@@ -1433,7 +1450,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
         D3D12_COMMAND_LIST_TYPE cl_type);
 void xs_device_retire_uploads(struct xs_device *dev, ID3D12Fence *fence, UINT64 value);
 void xs_device_destroy_uploads(struct xs_device *dev);
-bool xs_device_upload_placed_textures(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
+bool xs_device_upload_placed_textures(struct xs_cmd_queue *queue, ID3D12GraphicsCommandList *host_cl,
         const struct xs_dirty_tex_item *texs, UINT32 count);
 void xs_device_release_dirty_tex_refs(const struct xs_dirty_tex_item *texs, UINT32 count);
 
@@ -1479,6 +1496,7 @@ ID3D12PipelineState *xs_pso_materialize_rect(struct xs_pso *pso);
 ID3D12PipelineState *xs_pso_materialize_quad(struct xs_pso *pso, bool rect, UINT32 quad_mask);
 void xs_device_on_frame_present(struct xs_device *dev);
 bool xs_device_ensure_indirect_clamp(struct xs_device *dev);
+bool xs_device_ensure_detile(struct xs_device *dev);
 ID3D12PipelineState *xs_device_get_depth_copy_pso(struct xs_device *dev, bool is_u16,
         DXGI_FORMAT dsv_fmt, ID3D12RootSignature **rs_out);
 HRESULT xs_query_heap_create(struct xs_device *dev, const D3D12_QUERY_HEAP_DESC *desc, REFIID riid, void **out);

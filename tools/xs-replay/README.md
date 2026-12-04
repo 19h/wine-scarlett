@@ -267,6 +267,38 @@ In the application launch environment set `XS_VK_PIPELINE_CACHE=1` and
 `XS_VK_PIPELINE_CACHE_READ_ONLY=1` there to load the prepared file without
 writing back pipelines compiled during the application run.
 
+To select compute PSOs that the title actually requests, run it once with
+`XS_CAPTURE_USED_COMPUTE=1` and `XS_CORPUS_DIR` set to a Windows path. The
+capture writes `used-compute.jsonl` alongside the root signature and shader
+blobs. It records the first demand for each PSO, including requests that time
+out while shader compilation continues. Speculative precompilation does
+not add records. Keep capture off when measuring frame times.
+
+```sh
+python3 tools/xs-replay/prewarm-used-compute.py \
+    --wine "$wine_build/wine" --warmer "$scene/warm-compute.exe" \
+    --cache "$scene/wine-pipelines.cache" "$scene/used-compute-corpus"
+```
+
+The script de-duplicates the recorded compute PSOs and replays their node
+mask and flags. Run it on the target GPU and driver with the same Wine
+configuration as the game.
+
+### Rendering performance trials
+
+| Environment | Scope | Frame log counter |
+| --- | --- | --- |
+| `XS_RAW_SWEEP_ASYNC=1` | Scan raw texture descriptors on a worker and retire eligible copies at present. The scan still takes the descriptor lock. | `sweep_scan`, `sweep` |
+| `XS_GFX_ROOT_DEDUP=1` | Skip duplicate host graphics root writes after resolving and recording the guest root arguments. | `gfx_root_skip` |
+| `XS_GPU_DETILE=1` | Detile fully readable mip zero on the direct queue for eligible single-slice 2D textures with non-XOR layouts and 4-, 8- or 16-byte elements. Other uploads use the CPU. | `up_tex_gpu`, `up_tex` |
+
+Use independent runs with each switch toggled and a shared warmed cache to
+compare upload and present time, frame-time percentiles and captured output.
+
+Screen-probe comparisons can use `XS_ACTIVATE_RAYS=0` to omit the ray activation
+pass. The pass runs by default. Keep `XS_PROBE_INJECT` and `XS_AMBIENT` fixed
+across runs to preserve the same injection and neutral-light settings.
+
 ### Replay captured frames
 
 For captures made with the legacy 2,053-entry host sampler layout and the

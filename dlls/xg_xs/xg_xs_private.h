@@ -347,6 +347,15 @@ struct xg_plane_swizzle
     UINT32                mip_tail_byte_offset[XG_MAX_MIPS];
 };
 
+struct xg_detile_params
+{
+    UINT64 offset, bytes;
+    UINT32 width, height, bpe, tile_w, tile_h, tile_log2, pitch_tiles;
+    UINT32 offsets[512]; /* Two 256-entry tables in DWORDs. */
+};
+
+BOOL __cdecl XGWineGetDetileParams(void *computer, struct xg_detile_params *params);
+
 bool xg_get_format_info(UINT32 format, struct xg_format_info *out);
 bool xg_is_series_x_hardware(void);
 void xg_set_hardware_version_internal(XG_HARDWARE_VERSION ver);

@@ -45,7 +45,19 @@ includes the same work in `cf3f24ac3ee`.
   signature. The sweep fixture retained the original texture when a descriptor
   was rewritten after publication, then retired both textures after two
   unreachable scans. It also released the device with a new raw copy and
-  sweep work outstanding. The full page-eviction stress run is outstanding.
+  sweep work outstanding.
+- The windowless [raw sweep parity fixture](raw-sweep-parity.c) filled the
+  1,471-page descriptor ring and evicted its oldest page after a completed
+  submission. With async on and off, it kept the reachable texture, matched
+  all 16 KiB of its GPU readback before and after eviction, and retired the
+  unreachable copy at the current submission epoch. With `XS_TEST_UAV=1`,
+  it verified that the async sweep retains a cached UAV with readable guest
+  backing and retires it once that backing becomes inaccessible.
+- On the RTX 4090, the async parity fixture logged 0.63–0.85 ms for the
+  worker scan and 0.001–0.011 ms for present-side application. Total
+  descriptor-lock wait was at most 0.001 ms in these runs.
+  `RAW_SWEEP` reports the lock wait for scanning and applying separately.
+  Full title stress and paired frame-time runs are outstanding.
 - The [detile parity fixture](detile-parity.c) matched every payload byte for
   the sampled RGBA8, BC3, RGBA16 and RGBA32 textures. The same fixture verified
   CPU output for an XOR layout, for a queue marked to retry on the CPU, and

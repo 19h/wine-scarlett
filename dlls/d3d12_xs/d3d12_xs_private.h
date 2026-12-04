@@ -712,6 +712,9 @@ struct xs_device
     volatile LONG              stage_n_memo, stage_n_shared, stage_n_new, stage_n_same, stage_n_copy, stage_n_stale,
                                stage_n_recycle, stage_n_pending, stage_n_fault;   /* per frame, printed by FRAME_T */
     LONG64                     stage_copy_bytes;
+    LONG64                     upload_bytes; /* reserved in upload chunks (host -> GPU copies) */
+    LONG                       ei_clamped[4], ei_windowed; /* indirect executes clamped by a dispatch, by kind; ones
+                                                              served from a clamp window instead */
 
     struct xs_upload_chunk    *upload_recording, *upload_pool;
     BYTE                      *uav_upload_snapshot;
@@ -864,6 +867,7 @@ struct xs_resource
     bool                      is_placed_x;
     bool                      is_raw_placed;
     bool                      in_raw_dirty_list;
+    UINT32                    ei_spacing; /* learned distance between single-record indirect executes reading it */
     struct xs_resource       *raw_hash_next;
     struct xs_resource       *static_upload_next, **static_upload_prev;
     /* host copy of a raw title texture (is_raw_placed), see xs_device_sweep_host_copies in resource.c */
@@ -1161,6 +1165,11 @@ struct xs_cmd_list
     UINT64                       indirect_scratch_size;
     UINT64                       indirect_scratch_used;
     D3D12_RESOURCE_STATES        indirect_scratch_state;
+    /* Clamp window (command_list.c, "Indirect clamp windows"): records [eiw_base, eiw_end) of eiw_res at eiw_spacing,
+     * clamped as kind eiw_kind into the scratch at eiw_dst; eil_*: the last single-record execute, to learn spacing. */
+    struct xs_resource          *eiw_res, *eil_res;
+    UINT64                       eiw_base, eiw_end, eiw_dst, eil_aoff;
+    UINT32                       eiw_spacing, eiw_kind, eiw_stride;
     bool                         gfx_ud_dirty;
     bool                         cmp_ud_dirty;
     D3D12_PRIMITIVE_TOPOLOGY     cur_topology;

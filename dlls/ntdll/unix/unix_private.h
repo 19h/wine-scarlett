@@ -772,8 +772,12 @@ extern NTSTATUS gameos_copy_page_mappings( const void *ops, ULONG op_count );
 extern NTSTATUS gameos_enable_write_watch( void *base, SIZE_T size, BOOL private_only );
 struct gameos_watch_range;
 struct gameos_watch_batch;
+struct gameos_watch_sliced_range;
+struct gameos_watch_slice;
 extern NTSTATUS gameos_collect_write_watch( struct gameos_watch_batch *batch );
 extern NTSTATUS gameos_query_watch_allocations( struct gameos_watch_range *ranges, ULONG count, ULONG query );
+extern NTSTATUS gameos_query_watch_slices( struct gameos_watch_sliced_range *ranges, ULONG count,
+        struct gameos_watch_slice *slices, ULONG capacity );
 extern NTSTATUS gameos_notify_storage_write( UINT_PTR address, SIZE_T size );
 extern NTSTATUS gameos_try_open_device( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
                                         IO_STATUS_BLOCK *io, ULONG disposition, ULONG options );

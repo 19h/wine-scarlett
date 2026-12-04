@@ -20,6 +20,7 @@
 #define GAMEOS_ACQUIRE_PHYSICAL_TILES  0x5853000cu
 #define GAMEOS_QUERY_PHYSICAL_ALLOCATIONS 0x5853000du
 #define GAMEOS_CHECK_PHYSICAL_ALIASES  0x5853000eu
+#define GAMEOS_QUERY_WATCH_SLICES      0x5853000fu
 /* Distinct from an aligned allocation base or zero (mixed/unknown). */
 #define GAMEOS_WATCH_INACCESSIBLE      1u
 
@@ -170,6 +171,24 @@ struct gameos_watch_range
 {
     UINT64 address;
     UINT64 size;
+    UINT64 allocation_base;
+};
+
+/* A result of zero slices describes an inaccessible range. ~0u means the
+ * range needs the caller's ordinary query path, including when the output
+ * array cannot hold all its slices. Slices never span allocation boundaries. */
+struct gameos_watch_sliced_range
+{
+    UINT64 address;
+    UINT64 size;
+    UINT32 first;
+    UINT32 count;
+};
+
+struct gameos_watch_slice
+{
+    UINT64 start;
+    UINT64 end;
     UINT64 allocation_base;
 };
 

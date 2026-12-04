@@ -22,6 +22,40 @@ static LONG query(graphics_call call, struct write_sample *sample)
             + sample->frame_count * sizeof(*sample->frames), NULL, 0);
 }
 
+static int test_watch_slices(graphics_call call)
+{
+    struct gameos_watch_sliced_range ranges[5];
+    struct gameos_watch_slice slices[3];
+    DWORD old_protection;
+    BYTE *watched, *ordinary;
+
+    CHECK((watched = VirtualAlloc(NULL, 4 * PAGE, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE)));
+    CHECK(VirtualAlloc(watched, PAGE, MEM_COMMIT, PAGE_READWRITE) == watched);
+    CHECK(VirtualAlloc(watched + 2 * PAGE, 2 * PAGE, MEM_COMMIT, PAGE_READWRITE) == watched + 2 * PAGE);
+    CHECK(VirtualProtect(watched + 3 * PAGE, PAGE, PAGE_READWRITE | PAGE_GUARD, &old_protection));
+    CHECK((ordinary = VirtualAlloc(NULL, PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)));
+
+    ranges[0] = (struct gameos_watch_sliced_range){(UINT_PTR)watched + 3, 4 * PAGE - 6};
+    ranges[1] = (struct gameos_watch_sliced_range){(UINT_PTR)watched + PAGE, PAGE};
+    ranges[2] = (struct gameos_watch_sliced_range){(UINT_PTR)ordinary, PAGE};
+    ranges[3] = ranges[0];
+    ranges[4] = (struct gameos_watch_sliced_range){(UINT_PTR)watched + 25, 16};
+    CHECK(!call(GAMEOS_QUERY_WATCH_SLICES, ranges, sizeof(ranges), slices, sizeof(slices)));
+    CHECK(!ranges[0].first && ranges[0].count == 2 && !ranges[1].count);
+    CHECK(ranges[2].count == ~0u && ranges[3].count == ~0u && ranges[4].first == 2 && ranges[4].count == 1);
+    CHECK(slices[0].start == (UINT_PTR)watched && slices[0].end == (UINT_PTR)watched + PAGE);
+    CHECK(slices[1].start == (UINT_PTR)watched + 2 * PAGE && slices[1].end == (UINT_PTR)watched + 3 * PAGE);
+    CHECK(slices[0].allocation_base == (UINT_PTR)watched && slices[1].allocation_base == (UINT_PTR)watched);
+    CHECK(slices[2].start == slices[0].start && slices[2].end == slices[0].end);
+
+    CHECK(VirtualAlloc(watched + PAGE, PAGE, MEM_COMMIT, PAGE_READWRITE) == watched + PAGE);
+    CHECK(VirtualProtect(watched + 3 * PAGE, PAGE, PAGE_READONLY, &old_protection));
+    CHECK(!call(GAMEOS_QUERY_WATCH_SLICES, ranges, sizeof(ranges[0]), slices, sizeof(slices)));
+    CHECK(ranges[0].count == 1 && slices[0].end == (UINT_PTR)watched + 4 * PAGE);
+    CHECK(VirtualFree(watched, 0, MEM_RELEASE) && VirtualFree(ordinary, 0, MEM_RELEASE));
+    return 0;
+}
+
 int main(void)
 {
     graphics_call call = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
@@ -35,6 +69,7 @@ int main(void)
     DWORD granularity;
 
     CHECK(call && AllocateUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == 2);
+    CHECK(!test_watch_slices(call));
     CHECK((guest = VirtualAlloc(NULL, 2 * FRAME, MEM_RESERVE, PAGE_READWRITE)));
     CHECK((writer = VirtualAlloc(NULL, 2 * FRAME, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE)));
     CHECK((second = VirtualAlloc(NULL, FRAME, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE)));

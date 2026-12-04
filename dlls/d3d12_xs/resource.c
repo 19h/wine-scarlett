@@ -3657,10 +3657,12 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
              * The watch is lost when a page range was not mapped at the time or a query over a merged interval
              * failed; that is rarely permanent (the title maps the pages later), so arm it again periodically
              * (before the scan, so that nothing written in between is missed). */
-            if (++res->uav_watch_retry >= 32)
+            if (!res->uav_watch_retry || ++res->uav_watch_retry >= 32)
             {
-                res->uav_watch_retry = 0;
+                /* Arming practically always succeeds, and every pass without a watch compares the whole buffer
+                 * (up to 90 MB a frame): arm at once, and back off only after a failed attempt. */
                 xs_try_enable_uav_write_watch(res);
+                res->uav_watch_retry = res->uav_watch_active ? 0 : 1;
             }
             res->uav_watch_initial = false;
             xs_uav_full_scan_buf(dev, host_cl, res, &dirty_flags[i], &gpu_work);

@@ -630,9 +630,9 @@ NTSTATUS WINAPI NtDirectGraphicsCall( ULONG code, void *in_buf, ULONG in_len,
         return gameos_physical_alias( code, in_buf );
     case GAMEOS_QUERY_WATCH_ALLOCATIONS:
     case GAMEOS_QUERY_WATCH_EXTENTS:
+    case GAMEOS_QUERY_PRIVATE_WATCH:
         if (!in_buf || in_len % sizeof(struct gameos_watch_range)) return STATUS_INVALID_PARAMETER;
-        return gameos_query_watch_allocations( in_buf, in_len / sizeof(struct gameos_watch_range),
-                code == GAMEOS_QUERY_WATCH_EXTENTS );
+        return gameos_query_watch_allocations( in_buf, in_len / sizeof(struct gameos_watch_range), code );
     case GAMEOS_QUERY_READABLE_RANGES:
         if (!in_buf || in_len % sizeof(struct gameos_read_range)) return STATUS_INVALID_PARAMETER;
         return gameos_query_readable_ranges( in_buf, in_len / sizeof(struct gameos_read_range) );
@@ -643,10 +643,12 @@ NTSTATUS WINAPI NtDirectGraphicsCall( ULONG code, void *in_buf, ULONG in_len,
         return gameos_notify_storage_write( args[0], args[1] );
     }
     case 0x001500C4: /* Wine GameOS internal: enable kernel UFFD write-watch on placed GPU memory */
+    case GAMEOS_ENABLE_PRIVATE_WATCH:
     {
         UINT64 *args = in_buf;
         if (!args || in_len < 16) return STATUS_INVALID_PARAMETER;
-        return gameos_enable_write_watch( (void *)(ULONG_PTR)args[0], (SIZE_T)args[1] );
+        return gameos_enable_write_watch( (void *)(ULONG_PTR)args[0], (SIZE_T)args[1],
+                code == GAMEOS_ENABLE_PRIVATE_WATCH );
     }
     default:
         FIXME( "unhandled NtDirectGraphicsCall code %#x\n", code );

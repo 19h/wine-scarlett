@@ -12,6 +12,8 @@
 #define GAMEOS_CHECK_PHYSICAL_ALIAS    0x58530005u
 #define GAMEOS_QUERY_READABLE_RANGES   0x58530006u
 #define GAMEOS_QUERY_WATCH_EXTENTS     0x58530007u
+#define GAMEOS_ENABLE_PRIVATE_WATCH    0x58530008u
+#define GAMEOS_QUERY_PRIVATE_WATCH     0x58530009u
 /* Distinct from an aligned allocation base or zero (mixed/unknown). */
 #define GAMEOS_WATCH_INACCESSIBLE      1u
 

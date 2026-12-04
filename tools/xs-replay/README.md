@@ -292,11 +292,42 @@ configuration as the game.
 | `XS_RAW_SWEEP_ASYNC=1` | Scan raw texture descriptors on a worker and retire eligible copies at present. | `sweep_scan`, `sweep`, `sweep_desc_wait` |
 | `XS_GFX_ROOT_DEDUP=1` | Skip duplicate host graphics root writes after resolving and recording the guest root arguments. | `gfx_root_skip` |
 | `XS_GPU_DETILE=1` | Detile fully readable mip zero on the direct queue for eligible single-slice 2D textures with non-XOR layouts and 4-, 8- or 16-byte elements. Other uploads use the CPU. | `up_tex_gpu`, `up_tex` |
+| `XS_STATIC_PRIVATE_WATCH=1` | Update eligible private, typed and structured bindless buffer mirrors through the same dirty-page pass as placed GPU buffers. Shared and unwatchable mappings use the full comparison. | `STATIC_PRIVATE_WATCH`, `STATIC_VIEW_UPLOAD` with `XS_WATCH_TIMING=1` |
 
 Use independent runs with each switch toggled and a shared warmed cache to
 compare upload and present time, frame-time percentiles and captured output.
 The [backport validation record](victory-backport-validation.md) lists the
 verified coverage and outstanding rollout gates.
+
+The private watch trial needs Linux asynchronous write watch in the matching
+Unix NTDLL. `XS_AUDIT_STATIC_PRIVATE_WATCH=1` also compares views that the dirty
+pass skipped every 50th world frame. `raced` counts changed views whose
+write-watch bit was set by the time of the audit. `missed` counts changes with
+no such bit. Keep this audit off when measuring throughput.
+
+Build the private watch fixture from the Wine source directory. Use an isolated
+test prefix with the same Wine build as the title run.
+
+```sh
+x86_64-w64-mingw32-gcc -O2 -Wall -idirafter include \
+    -o "$scene/private-watch-parity.exe" tools/xs-replay/private-watch-parity.c
+env -u DISPLAY WINE_GAMEOS=1 WINEPREFIX="$test_prefix" \
+    "$wine_build/wine" "$scene/private-watch-parity.exe"
+```
+
+The GPU fixture records copies from two overlapping typed views, then changes
+the guest bytes before submitting. It reads both views back after the queue
+fence. Run it with both watch modes using the matching `d3d12_xs.dll`.
+
+```sh
+x86_64-w64-mingw32-gcc -O2 -Wall -I dlls/d3d12_xs -I "$wine_build/include" \
+    -I include -I libs/vkd3d/include/vulkan \
+    -o "$scene/static-upload-gpu-parity.exe" tools/xs-replay/static-upload-gpu-parity.c
+for watch in 0 1; do
+    env -u DISPLAY WINE_GAMEOS=1 WINEPREFIX="$test_prefix" XS_STATIC_PRIVATE_WATCH="$watch" \
+        "$wine_build/wine" "$scene/static-upload-gpu-parity.exe"
+done
+```
 
 The detile parity fixture stages a guest-swizzled texture through the ordinary
 upload queue and compares each payload byte of the GPU readback with the

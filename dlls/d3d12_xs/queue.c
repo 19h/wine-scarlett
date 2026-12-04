@@ -1293,6 +1293,16 @@ static ULONGLONG xs_coalesce_ms(void)
     return (ULONGLONG)ms;
 }
 
+/* A queue signal remains ordered behind its lists. When the scheduler can
+ * poll the queues, keep signals and label writes in the same batching
+ * window as other lists. Present still drains the frame explicitly. */
+static bool xs_coalesce_order_points(const struct xs_device *dev)
+{
+    const char *option = XS_GETENV("XS_COALESCE_ORDER_POINTS");
+
+    return dev->sched_thread && option && !strcmp(option, "1");
+}
+
 /* Send what can go. presenting: the queue that presents now (its line and everything held for a whole frame is
  * sent whatever its waits say), NULL otherwise. force_all: empty every line. dev->sched_lock is held. */
 static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs_cmd_queue *presenting)
@@ -1721,9 +1731,9 @@ static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd
             units[i].cl->host_detached = true;
         }
     }
-    /* Lists that write labels or read back are ordering points too: the CPU polls those values to learn what
-     * the GPU is done with. */
-    if (defer)
+    /* The CPU can poll labels and readbacks. Flush before returning unless
+     * the scheduler owns the bounded submission window. */
+    if (defer && !xs_coalesce_order_points(dev))
         for (i = 0; i < n; ++i)
             if (units[i].dw_count || units[i].rb_count)
             {
@@ -1775,8 +1785,11 @@ static HRESULT WINAPI xs_cq_Signal(struct xs_cmd_queue *q, struct xs_fence *f, U
         }
         else
             hr = ID3D12CommandQueue_Signal(q->host_queue, f->host_fence, val);
-        /* an ordering point: deferred lists go now, the signal behind them */
-        if (xs_coalesce_ms()) xs_sched_flush_locked(q->dev);
+        if (xs_coalesce_ms())
+        {
+            if (xs_coalesce_order_points(q->dev)) xs_sched_kick_locked(q->dev);
+            else xs_sched_flush_locked(q->dev);
+        }
         LeaveCriticalSection(&q->dev->sched_lock);
         return hr;
     }

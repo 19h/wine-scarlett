@@ -27,8 +27,10 @@ includes the same work in `cf3f24ac3ee`.
 - The exact irradiance modules validated with eight subgroup votes in Shade
   and seven in ShadeSecondary. Replacing the primary Shade module in the same
   frame 1582 capture changed the final image by 0.00163 mean 8-bit RGB levels.
-  Two runs with the switch off differed by 0.00231 levels. Both kernels still
-  need an at-use dispatch output comparison.
+  Two runs with the switch off differed by 0.00231 levels. The primary Shade
+  dispatches are at capture offsets 33,127,360 and 33,234,880. The at-use
+  binding audit was stopped after its resident memory reached 43 GB.
+  Both kernels still need an at-use dispatch output comparison.
 - The two packet banks in captures 1802 and 1803 each started with 3,529
   populated slots and the same 6,291,456 bytes. Both captures preserved all
   packet bytes from the first GatherVBuffer through GatherCopy to Shade.
@@ -53,9 +55,18 @@ includes the same work in `cf3f24ac3ee`.
   the offline warmer built ScreenProbes GenerateRayBins and GenerateShadowMasks
   Checkerboard NoHair in 50 ms and 2,741 ms. A fresh process opened the generated
   application cache read-only and loaded the shadow pipeline in 18 ms with
-  the NVIDIA disk shader cache disabled. A separate cache built ScreenProbes
-  ActivateRays in 275.323 s. Title startup comparisons and complete pipeline-cache
-  regeneration remain outstanding.
+  the NVIDIA disk shader cache disabled. The larger probe and two cascade
+  shadow pipelines were warmed in a separate application cache.
+
+  | Compute pipeline | Empty application cache | Fresh process with prepared cache |
+  | --- | ---: | ---: |
+  | ScreenProbes ActivateRays | 275,323 ms | 265 ms |
+  | ShadowRenderTiledCascadesPPPC | 12,742 ms | 67 ms |
+  | ShadowRenderTiledCascadesAlphaPPPC | 16,325 ms | 72 ms |
+
+  The fresh-process runs opened the application cache read-only with the
+  NVIDIA disk shader cache disabled. Title startup comparisons and complete
+  pipeline-cache regeneration remain outstanding.
 
 ## Performance and rollout
 

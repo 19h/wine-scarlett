@@ -8785,6 +8785,64 @@ NTSTATUS gameos_query_watch_allocations( struct gameos_watch_range *ranges, ULON
     return STATUS_SUCCESS;
 }
 
+NTSTATUS gameos_query_watch_slices( struct gameos_watch_sliced_range *ranges, ULONG count,
+        struct gameos_watch_slice *slices, ULONG capacity )
+{
+    const BYTE access = VPROT_READ | VPROT_WRITE | VPROT_WRITECOPY | VPROT_EXEC;
+    const BYTE mask = VPROT_COMMITTED | VPROT_GUARD | access;
+    ULONG i, used = 0;
+    sigset_t sigset;
+
+    if (!use_kernel_writewatch) return STATUS_NOT_SUPPORTED;
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    for (i = 0; i < count; ++i)
+    {
+        struct gameos_watch_sliced_range *range = &ranges[i];
+        UINT_PTR address = range->address, cur, end;
+        const ULONG first = used;
+
+        range->first = first;
+        range->count = ~0u;
+        if (!range->size || address != range->address || address > ~(UINT_PTR)0 - page_mask
+                || range->size > ~(UINT_PTR)0 - address - page_mask) continue;
+        cur = address & ~page_mask;
+        end = (address + range->size + page_mask) & ~page_mask;
+        while (cur < end)
+        {
+            const struct file_view *view = find_view( (void *)cur, page_size );
+            UINT_PTR view_end, next;
+
+            if (!view || (view->protect & SEC_RESERVE)) break;
+            view_end = min( (UINT_PTR)view->base + view->size, end );
+            for (; cur < view_end; cur = next)
+            {
+                BYTE vprot;
+
+                next = cur + get_vprot_range_size( (char *)cur, view_end - cur, mask, &vprot );
+                if (!(vprot & VPROT_COMMITTED) || (vprot & VPROT_GUARD) || !(vprot & access)) continue;
+                if (!(view->protect & VPROT_WRITEWATCH)) goto incomplete;
+
+                if (used != first && slices[used - 1].end == cur
+                        && slices[used - 1].allocation_base == (UINT_PTR)view->base)
+                    slices[used - 1].end = next;
+                else if (used < capacity)
+                    slices[used++] = (struct gameos_watch_slice){cur, next, (UINT_PTR)view->base};
+                else
+                    goto incomplete;
+            }
+        }
+        if (cur == end)
+        {
+            range->count = used - first;
+            continue;
+        }
+incomplete:
+        used = first;
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return STATUS_SUCCESS;
+}
+
 /* Consume exactly the requested ranges, preserving all write watches in the gaps.
  * A full result resumes after its last page. Later intervals remain untouched.
  * The ranges are validated under virtual_mutex; the kernel scans run outside it,

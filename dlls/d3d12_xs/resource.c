@@ -20,6 +20,7 @@
 
 #include "d3d12_xs_private.h"
 #include "../xg_xs/xg_xs_private.h"
+#include "ntstatus.h"
 #include "wine/exception.h"
 #include "wine/gameos_memory.h"
 #include "wine/vulkan.h"
@@ -3351,6 +3352,46 @@ static void xs_audit_watched_pages(const struct xs_watched_item *items, UINT32 c
                 seq, total_checked, total_changed, total_missed);
 }
 
+static bool append_watched_slice(struct xs_watched_item **arr, UINT32 *count, UINT32 *cap,
+        struct xs_watched_item *stack_buf, UINT64 start, UINT64 end, UINT64 allocation_base,
+        UINT32 item_idx, bool is_heap)
+{
+    UINT64 p0 = start & ~4095ull, p1 = (end + 4095ull) & ~4095ull;
+    struct xs_watched_item *item;
+
+    if (*count && (*arr)[*count - 1].is_heap == is_heap && (*arr)[*count - 1].item_idx == item_idx
+            && (*arr)[*count - 1].alloc_base == allocation_base && (*arr)[*count - 1].pend >= p0)
+    {
+        item = &(*arr)[*count - 1];
+        item->pend = max(item->pend, p1);
+        return true;
+    }
+    if (*count == *cap)
+    {
+        UINT32 nc = *cap * 2u;
+        struct xs_watched_item *na;
+
+        if (*arr == stack_buf)
+        {
+            na = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)nc * sizeof(*na));
+            if (na) memcpy(na, stack_buf, (SIZE_T)*count * sizeof(*na));
+        }
+        else
+            na = HeapReAlloc(GetProcessHeap(), 0, *arr, (SIZE_T)nc * sizeof(*na));
+        if (!na) return false;
+        *arr = na;
+        *cap = nc;
+    }
+    item = &(*arr)[(*count)++];
+    memset(item, 0, sizeof(*item)); /* padding too: passes compare these */
+    item->pstart = p0;
+    item->pend = p1;
+    item->alloc_base = allocation_base;
+    item->item_idx = item_idx;
+    item->is_heap = is_heap;
+    return true;
+}
+
 static bool append_watched_slices(struct xs_watched_item **arr, UINT32 *count, UINT32 *cap,
         struct xs_watched_item *stack_buf, const void *base_ptr, UINT64 byte_len,
         UINT32 item_idx, bool is_heap, UINT64 known_alloc)
@@ -3362,7 +3403,7 @@ static bool append_watched_slices(struct xs_watched_item **arr, UINT32 *count, U
 
     while (cur < end)
     {
-        UINT64 reg_end, ab, p0, p1;
+        UINT64 reg_end, ab;
         if (known_alloc)
         {
             reg_end = end;
@@ -3379,43 +3420,9 @@ static bool append_watched_slices(struct xs_watched_item **arr, UINT32 *count, U
         }
         if (ab)
         {
-            p0 = cur & ~4095ull;
-            p1 = (reg_end + 4095ull) & ~4095ull;
-            if (*count > 0 && (*arr)[*count - 1].is_heap == is_heap
-                    && (*arr)[*count - 1].item_idx == item_idx
-                    && (*arr)[*count - 1].alloc_base == ab
-                    && (*arr)[*count - 1].pend >= p0)
-            {
-                if (p1 > (*arr)[*count - 1].pend)
-                    (*arr)[*count - 1].pend = p1;
-                added = true;
-            }
-            else
-            {
-                if (*count == *cap)
-                {
-                    UINT32 nc = (*cap) * 2u;
-                    struct xs_watched_item *na;
-                    if (*arr == stack_buf)
-                    {
-                        na = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)nc * sizeof(*na));
-                        if (na) memcpy(na, stack_buf, (SIZE_T)(*count) * sizeof(*na));
-                    }
-                    else
-                        na = HeapReAlloc(GetProcessHeap(), 0, *arr, (SIZE_T)nc * sizeof(*na));
-                    if (!na) return false;
-                    *arr = na;
-                    *cap = nc;
-                }
-                memset(&(*arr)[*count], 0, sizeof((*arr)[*count])); /* padding too: passes compare these */
-                (*arr)[*count].pstart = p0;
-                (*arr)[*count].pend = p1;
-                (*arr)[*count].alloc_base = ab;
-                (*arr)[*count].item_idx = item_idx;
-                (*arr)[*count].is_heap = is_heap;
-                (*count)++;
-                added = true;
-            }
+            if (!append_watched_slice(arr, count, cap, stack_buf, cur, reg_end, ab, item_idx, is_heap))
+                return false;
+            added = true;
         }
         cur = reg_end;
     }
@@ -3549,6 +3556,8 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
     bool stack_dirty[256];
     struct xs_watched_item stack_watched[384];
     struct gameos_watch_range ranges[128];
+    struct gameos_watch_sliced_range sliced_ranges[ARRAY_SIZE(ranges)];
+    struct gameos_watch_slice slices[3 * ARRAY_SIZE(ranges)];
     struct xs_watch_copy_batch copies;
     xs_direct_graphics_call query_ranges = xs_watch_graphics_call();
     ULONG watch_query = GAMEOS_QUERY_WATCH_EXTENTS;
@@ -3565,6 +3574,8 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
     static int traffic = -1;
     static int profile = -1;
     static int audit_static = -1;
+    static LONG watch_slices_unsupported;
+    bool queried_slices = false;
     bool profile_scan;
     bool verify_frame;
     LONG64 ft_sec;
@@ -3735,19 +3746,31 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
         if (!index)
         {
             UINT32 j, count = min((static_view ? nbufs : nplaced) - i, ARRAY_SIZE(ranges));
-            for (j = 0; j < count; ++j)
+
+            queried_slices = false;
+            if (!static_view && query_ranges && !InterlockedCompareExchange(&watch_slices_unsupported, 0, 0))
             {
-                ranges[j].address = (UINT_PTR)bufs[i + j]->cpu_ptr;
-                ranges[j].size = bufs[i + j]->desc.Width;
-                ranges[j].allocation_base = 0;
+                LONG status;
+
+                for (j = 0; j < count; ++j)
+                    sliced_ranges[j] = (struct gameos_watch_sliced_range){(UINT_PTR)bufs[i + j]->cpu_ptr,
+                            bufs[i + j]->desc.Width};
+                status = query_ranges(GAMEOS_QUERY_WATCH_SLICES, sliced_ranges, count * sizeof(*sliced_ranges),
+                        slices, sizeof(slices));
+                if (status == STATUS_NOT_SUPPORTED) InterlockedExchange(&watch_slices_unsupported, 1);
+                queried_slices = !status;
             }
+            if (!queried_slices)
+                for (j = 0; j < count; ++j)
+                    ranges[j] = (struct gameos_watch_range){(UINT_PTR)bufs[i + j]->cpu_ptr,
+                            bufs[i + j]->desc.Width};
             if (static_view)
             {
                 xs_direct_graphics_call call = xs_watch_graphics_call();
                 if (!call || call(GAMEOS_QUERY_PRIVATE_WATCH, ranges, count * sizeof(*ranges), NULL, 0))
                     for (j = 0; j < count; ++j) ranges[j].allocation_base = 0;
             }
-            else if (query_ranges && query_ranges(watch_query, ranges, count * sizeof(*ranges), NULL, 0))
+            else if (!queried_slices && query_ranges && query_ranges(watch_query, ranges, count * sizeof(*ranges), NULL, 0))
             {
                 if (watch_query == GAMEOS_QUERY_WATCH_ALLOCATIONS || query_ranges(GAMEOS_QUERY_WATCH_ALLOCATIONS,
                         ranges, count * sizeof(*ranges), NULL, 0))
@@ -3780,7 +3803,8 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
         }
         /* Reservations can acquire physical pages between submissions. Recheck
          * the entire extent next time and compare its initial contents on return. */
-        if (query_ranges && ranges[index].allocation_base == GAMEOS_WATCH_INACCESSIBLE)
+        if (queried_slices ? !sliced_ranges[index].count
+                : query_ranges && ranges[index].allocation_base == GAMEOS_WATCH_INACCESSIBLE)
         {
             ++inaccessible;
             res->uav_watch_initial = true;
@@ -3804,13 +3828,32 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
         }
         else
         {
+            bool added;
+
             if (res->uav_watch_initial || verify_frame)
             {
                 res->uav_watch_initial = false;
                 xs_uav_full_scan_buf(dev, host_cl, res, &dirty_flags[i], &gpu_work);
             }
-            if (!append_watched_slices(&watched, &nwatched, &wcap, stack_watched,
-                    res->cpu_ptr, res->desc.Width, i, false, query_ranges ? ranges[index].allocation_base : 0))
+            if (queried_slices && sliced_ranges[index].count != ~0u)
+            {
+                const struct gameos_watch_sliced_range *range = &sliced_ranges[index];
+                UINT32 j;
+
+                for (j = 0; j < range->count; ++j)
+                {
+                    const struct gameos_watch_slice *slice = &slices[range->first + j];
+
+                    if (!append_watched_slice(&watched, &nwatched, &wcap, stack_watched,
+                            slice->start, slice->end, slice->allocation_base, i, false)) break;
+                }
+                added = j == range->count;
+            }
+            else
+                added = append_watched_slices(&watched, &nwatched, &wcap, stack_watched,
+                        res->cpu_ptr, res->desc.Width, i, false,
+                        !queried_slices && query_ranges ? ranges[index].allocation_base : 0);
+            if (!added)
             {
                 res->uav_watch_active = false;
                 xs_uav_full_scan_buf(dev, host_cl, res, &dirty_flags[i], &gpu_work);

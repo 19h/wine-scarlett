@@ -5127,8 +5127,8 @@ static ULONG WINAPI xs_res_Release(struct xs_resource *r)
  *
  * The rule: a copy can only be sampled through a descriptor heap slot, and every slot has an entry that names what
  * it shows (struct xs_desc_entry, written together with the host slot under dev->desc_lock). A copy that no entry
- * names cannot be reached any more. xs_device_sweep_host_copies() reads all entries about once a second, at a
- * present, and drops such copies.
+ * names cannot be reached any more. A present starts a scan about once a second. XS_RAW_SWEEP_ASYNC=1 runs the
+ * scan on the device's worker and lets a later present apply its findings.
  *
  * Who holds a reference on a copy (hdr.m_RefCount), each taken under dev->lock:
  *   - the cache (raw_placed_res[] and the address hash): one, from creation until the sweep takes the copy out;
@@ -5251,7 +5251,7 @@ static void xs_sweep_scan_heap(struct xs_sweep_mark *tab, UINT32 mask, struct xs
         else if (ring_pt && i >= XS_DESC_RING_BASE)
         {
             UINT32 page = i >> XS_DESC_PAGE_SHIFT;
-            if (page >= XS_DESC_MAX_XBOX_PAGES || !ring_pt[page])
+            if (page >= XS_DESC_MAX_XBOX_PAGES || !__atomic_load_n(&ring_pt[page], __ATOMIC_ACQUIRE))
             {
                 c->ghosts++;
                 if (m->cand)
@@ -5377,7 +5377,7 @@ struct xs_sweep_stat
     UINT64 named_bytes[XS_RAW_AT_COUNT];    /* static before detached before ring */
     UINT32 first, recent, busy, kept_gpu, dropped;
     UINT64 dropped_bytes[2];                /* video, system memory */
-    LONG64 scan_ticks, desc_wait_ticks;
+    LONG64 scan_ticks, scan_desc_wait_ticks, apply_desc_wait_ticks;
 };
 /* [rawsweep-shared-end] */
 
@@ -5404,7 +5404,8 @@ static void xs_raw_sweep_log(struct xs_device *dev, const struct xs_sweep_stat *
     }
     LeaveCriticalSection(&dev->pool_lock);
     QueryPerformanceFrequency(&fq);
-    WARN("RAW_SWEEP #%u f=%I64u apply=%.3fms scan=%.3fms desc_wait=%.3fms: copies=%u (%I64u+%I64u MiB video+system) named static/detached/ring=%u/%u/%u"
+    WARN("RAW_SWEEP #%u f=%I64u apply=%.3fms scan=%.3fms desc_wait=%.3fms (scan=%.3fms apply=%.3fms):"
+            " copies=%u (%I64u+%I64u MiB video+system) named static/detached/ring=%u/%u/%u"
             " (%I64u/%I64u/%I64u MiB) first=%u recent=%u busy=%u kept_gpu=%u dropped=%u (%I64u+%I64u MiB)"
             " dropped_total=%I64u (%I64u+%I64u MiB) | entries static/ring/detached=%I64u/%I64u/%I64u ghosts=%I64u"
             " cleared=%I64u of %I64u in %u heaps | since last line: made=%ld found=%ld views static/ring/detached="
@@ -5412,7 +5413,9 @@ static void xs_raw_sweep_log(struct xs_device *dev, const struct xs_sweep_stat *
             " in %u blocks, vram_placed=%I64u MiB, retired=%u\n",
             n, dev->dbg_present_count, (double)(xs_ft_now() - t0) * 1000.0 / (double)fq.QuadPart,
             (double)st->scan_ticks * 1000.0 / (double)fq.QuadPart,
-            (double)st->desc_wait_ticks * 1000.0 / (double)fq.QuadPart,
+            (double)(st->scan_desc_wait_ticks + st->apply_desc_wait_ticks) * 1000.0 / (double)fq.QuadPart,
+            (double)st->scan_desc_wait_ticks * 1000.0 / (double)fq.QuadPart,
+            (double)st->apply_desc_wait_ticks * 1000.0 / (double)fq.QuadPart,
             st->copies - st->dropped, dev->raw_host_bytes[0] >> 20, dev->raw_host_bytes[1] >> 20,
             st->named[XS_RAW_AT_STATIC], st->named[XS_RAW_AT_DETACHED], st->named[XS_RAW_AT_RING],
             st->named_bytes[XS_RAW_AT_STATIC] >> 20, st->named_bytes[XS_RAW_AT_DETACHED] >> 20,
@@ -5494,7 +5497,7 @@ static struct xs_raw_sweep *xs_collect_raw_sweep(struct xs_device *dev)
      * (xs_dh_Release takes the lock to leave the list of heaps). */
     wait_start = xs_ft_now();
     EnterCriticalSection(&dev->desc_lock);
-    sweep->st.desc_wait_ticks = xs_ft_now() - wait_start;
+    sweep->st.scan_desc_wait_ticks = xs_ft_now() - wait_start;
     xs_ft_add(XS_FT_SWEEP_DESC_WAIT, wait_start);
     xs_dev_lock_enter(&dev->lock);
     n_heaps = dev->desc_heap_count;
@@ -5557,7 +5560,7 @@ static void xs_apply_raw_sweep(struct xs_device *dev, struct xs_raw_sweep *sweep
      * is a copy of an entry the scan saw (which then counted, or was cleared). */
     wait_start = xs_ft_now();
     EnterCriticalSection(&dev->desc_lock);
-    st->desc_wait_ticks += xs_ft_now() - wait_start;
+    st->apply_desc_wait_ticks = xs_ft_now() - wait_start;
     xs_ft_add(XS_FT_SWEEP_DESC_WAIT, wait_start);
     xs_dev_lock_enter(&dev->lock);
     for (i = 0; i < sweep->count; ++i)

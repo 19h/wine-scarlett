@@ -663,11 +663,11 @@ struct xs_device
     ID3D12Resource       *null_cbv_res;
 
     /* Frame pacing state (SetFrameIntervalX / WaitFrameEventX) */
+    SRWLOCK               frame_lock;
     UINT32                frame_interval_us;
-    UINT32                frame_period;
     UINT64                frame_token_counter;
     LARGE_INTEGER         qpc_freq;
-    LARGE_INTEGER         last_origin_qpc;
+    LONGLONG              frame_event_qpc[3];
     UINT32                debug_flags;
 
     /* Default synthesized direct-indexed root signature (for shaders compiled with direct heaps) */

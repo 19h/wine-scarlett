@@ -804,6 +804,7 @@ struct xs_device
     struct xs_resource       **raw_dirty_list;
     struct xs_resource        *static_upload_views;
     UINT64                     static_upload_bytes;
+    UINT32                     static_upload_watch_count;
     UINT32                     raw_dirty_count;
     UINT32                     raw_dirty_cap;
     UINT32                     raw_cold_cursor;
@@ -891,6 +892,7 @@ struct xs_resource
     UINT32                    ei_spacing; /* learned distance between single-record indirect executes reading it */
     struct xs_resource       *raw_hash_next;
     struct xs_resource       *static_upload_next, **static_upload_prev;
+    bool                      static_upload_watch, static_upload_initial;
     /* host copy of a raw title texture (is_raw_placed), see xs_device_sweep_host_copies in resource.c */
     UINT32                    raw_index;          /* slot in dev->raw_placed_res[], ~0u = not listed (dev->lock) */
     UINT8                     raw_zero_sweeps;    /* the last sweep found no descriptor entry naming it and nobody
@@ -1462,6 +1464,7 @@ UINT32 xs_device_collect_dirty_placed_resources(struct xs_device *dev, struct xs
 void xs_diag_typed_upload(struct xs_resource *res, UINT32 index);
 bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
         D3D12_COMMAND_LIST_TYPE cl_type);
+void xs_device_refresh_private_uploads(struct xs_device *dev);
 void xs_device_retire_uploads(struct xs_device *dev, ID3D12Fence *fence, UINT64 value);
 void xs_device_destroy_uploads(struct xs_device *dev);
 bool xs_device_upload_placed_textures(struct xs_cmd_queue *queue, ID3D12GraphicsCommandList *host_cl,

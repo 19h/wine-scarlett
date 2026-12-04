@@ -1,0 +1,110 @@
+#include "d3d12_xs_private.h"
+
+#include <stdio.h>
+
+#define METHOD(object, slot, type) ((type)(*(void ***)(object))[slot])
+#define GUID_EXPORT(name) ((const GUID *)GetProcAddress(dll, #name))
+#define CHECK(call) do { HRESULT hr = (call); if (FAILED(hr)) { \
+    fprintf(stderr, "%s failed with %#lx\n", #call, (unsigned long)hr); return 1; } } while (0)
+#define EXPECT(expr) do { if (!(expr)) { fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return 2; } } while (0)
+
+typedef HRESULT (WINAPI *device_fn)(void *, void *, REFIID, void **);
+typedef HRESULT (WINAPI *queue_fn)(void *, const D3D12_COMMAND_QUEUE_DESC *, REFIID, void **);
+typedef HRESULT (WINAPI *allocator_fn)(void *, D3D12_COMMAND_LIST_TYPE, REFIID, void **);
+typedef HRESULT (WINAPI *list_fn)(void *, UINT, D3D12_COMMAND_LIST_TYPE, void *, void *, REFIID, void **);
+typedef HRESULT (WINAPI *heap_fn)(void *, const D3D12_DESCRIPTOR_HEAP_DESC *, REFIID, void **);
+typedef void (WINAPI *srv_fn)(void *, const D3D12_RESOURCE_DESC *, const D3D12XBOX_SHADER_RESOURCE_VIEW_DESC *,
+        D3D12_CPU_DESCRIPTOR_HANDLE);
+typedef HRESULT (WINAPI *close_fn)(void *);
+typedef void (WINAPI *submit_fn)(void *, UINT, void **);
+typedef HRESULT (WINAPI *fence_fn)(void *, UINT64, D3D12_FENCE_FLAGS, REFIID, void **);
+typedef HRESULT (WINAPI *signal_fn)(void *, void *, UINT64);
+
+enum { PAGE = 4096 };
+
+int main(void)
+{
+    HMODULE dll = LoadLibraryA("d3d12_xs.dll");
+    HANDLE finished = CreateEventW(NULL, FALSE, FALSE, NULL);
+    const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
+    const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    const D3D12_HEAP_PROPERTIES read_heap = { D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1 };
+    const D3D12_RESOURCE_DESC read_desc = { .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = 3 * PAGE,
+            .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+            .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR };
+    D3D12XBOX_SHADER_RESOURCE_VIEW_DESC srv = {0};
+    D3D12_CPU_DESCRIPTOR_HANDLE handle;
+    struct xs_device *device;
+    struct xs_cmd_queue *queue;
+    struct xs_desc_heap *heap;
+    struct xs_resource *views[2];
+    struct xs_cmd_list *list;
+    ID3D12Resource *readback;
+    ID3D12Fence *fence;
+    BYTE *data = VirtualAlloc(NULL, 3 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    BYTE *read;
+    void *allocator;
+    const char *watch = getenv("XS_STATIC_PRIVATE_WATCH");
+    unsigned int pass;
+
+    EXPECT(dll && finished && data);
+    CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
+            NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
+    CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
+    CHECK(METHOD(device, 9, allocator_fn)(device, 0, GUID_EXPORT(IID_ID3D12CommandAllocator), &allocator));
+    CHECK(METHOD(device, 14, heap_fn)(device, &heap_desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&heap));
+    CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
+    CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &read_heap, 0, &read_desc,
+            D3D12_RESOURCE_STATE_COPY_DEST, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&readback));
+    CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&read));
+
+    srv.Format = DXGI_FORMAT_R16_UINT;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Buffer.NumElements = PAGE;
+    srv.ResourceLocation = (UINT_PTR)data;
+    handle.ptr = (UINT_PTR)heap->shadow_cpu;
+    METHOD(device, 46, srv_fn)(device, NULL, &srv, handle);
+    views[0] = heap->entries[0].res;
+    srv.ResourceLocation += PAGE;
+    srv.Buffer.NumElements = PAGE / 2;
+    handle.ptr += heap->xbox_inc;
+    METHOD(device, 46, srv_fn)(device, NULL, &srv, handle);
+    views[1] = heap->entries[1].res;
+    EXPECT(views[0] && views[1] && views[0] != views[1]);
+    EXPECT(views[0]->static_upload_watch == (watch && !strcmp(watch, "1")));
+    EXPECT(views[1]->static_upload_watch == views[0]->static_upload_watch);
+
+    for (pass = 1; pass <= 6; ++pass)
+    {
+        CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL, GUID_EXPORT(IID_ID3D12GraphicsCommandList),
+                (void **)&list));
+        ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, 0, views[0]->host_res,
+                views[0]->host_pool_idx == XS_MEM_POOL_RAW_SRV ? views[0]->host_pool_off : 0, 2 * PAGE);
+        ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, 2 * PAGE, views[1]->host_res,
+                views[1]->host_pool_idx == XS_MEM_POOL_RAW_SRV ? views[1]->host_pool_off : 0, PAGE);
+        CHECK(METHOD(list, 9, close_fn)(list));
+        if (pass != 4) data[PAGE + 13] = pass * 17;
+        if (pass & 1) data[27] = pass * 13;
+        METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
+        CHECK(METHOD(queue, 16, signal_fn)(queue, fence, pass));
+        CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass, finished));
+        EXPECT(WaitForSingleObject(finished, 15000) == WAIT_OBJECT_0);
+        EXPECT(!memcmp(read, data, 2 * PAGE));
+        EXPECT(!memcmp(read + 2 * PAGE, data + PAGE, PAGE));
+        IUnknown_Release((IUnknown *)list);
+    }
+
+    ID3D12Resource_Unmap(readback, 0, NULL);
+    ID3D12Resource_Release(readback);
+    IUnknown_Release((IUnknown *)fence);
+    IUnknown_Release((IUnknown *)heap);
+    IUnknown_Release((IUnknown *)allocator);
+    IUnknown_Release((IUnknown *)queue);
+    IUnknown_Release((IUnknown *)device);
+    CloseHandle(finished);
+    VirtualFree(data, 0, MEM_RELEASE);
+    puts("Fenced GPU readback matched both overlapping typed views on all six submissions");
+    return 0;
+}

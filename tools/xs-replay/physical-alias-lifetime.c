@@ -82,7 +82,13 @@ static int test_mixed_tiles(graphics_call call, ULONG_PTR *pfn)
         UINT32 frame_size, frame_count, flags, reserved;
         struct gameos_physical_tile tiles[2];
     } snapshot = {0};
-    struct gameos_physical_alias lease = {0}, legacy;
+    struct
+    {
+        UINT64 mapping_generation, protection_generation;
+        UINT32 count, flags;
+        struct gameos_physical_alias_check checks[2];
+    } batch = {.count = 2};
+    struct gameos_physical_alias lease = {0}, legacy, full;
     struct gameos_physical_allocation allocation = {.frame = *pfn / 16};
     BYTE *view;
 
@@ -106,14 +112,34 @@ static int test_mixed_tiles(graphics_call call, ULONG_PTR *pfn)
     CHECK(!snapshot.tiles[1].frame && !snapshot.tiles[1].pages && !snapshot.tiles[1].allocation);
     CHECK(!call(GAMEOS_QUERY_PHYSICAL_ALLOCATIONS, &allocation, sizeof(allocation), NULL, 0)
             && allocation.allocation == snapshot.tiles[0].allocation);
+    full = (struct gameos_physical_alias){.address = (UINT_PTR)view, .size = 64};
+    CHECK(!alias_call(call, GAMEOS_ACQUIRE_PHYSICAL_ALIAS, &full));
+    batch.checks[0].cookie = lease.cookie;
+    batch.checks[1].cookie = full.cookie;
+    CHECK(call(GAMEOS_CHECK_PHYSICAL_ALIASES, &batch, sizeof(batch) - 1, NULL, 0) == STATUS_INVALID_PARAMETER);
+    CHECK(!call(GAMEOS_CHECK_PHYSICAL_ALIASES, &batch, sizeof(batch), NULL, 0));
+    CHECK(batch.mapping_generation && batch.flags == GAMEOS_PHYSICAL_ALIASES_TRACK_HOLES);
+    CHECK(!batch.checks[0].status && !batch.checks[1].status);
+    CHECK(!call(GAMEOS_CHECK_PHYSICAL_ALIASES, &batch, sizeof(batch), NULL, 0));
+    CHECK(batch.flags == (GAMEOS_PHYSICAL_ALIASES_TRACK_HOLES | GAMEOS_PHYSICAL_ALIASES_UNCHANGED));
+
     CHECK(!alias_call(call, GAMEOS_CHECK_PHYSICAL_ALIAS, &lease));
     CHECK(VirtualAlloc(view + FRAME_BYTES, 4096, MEM_COMMIT, PAGE_READWRITE) == view + FRAME_BYTES);
+    CHECK(!call(GAMEOS_CHECK_PHYSICAL_ALIASES, &batch, sizeof(batch), NULL, 0));
+    CHECK(!(batch.flags & GAMEOS_PHYSICAL_ALIASES_UNCHANGED) && !batch.mapping_generation);
+    CHECK(batch.checks[0].status == STATUS_NOT_MAPPED_VIEW && !batch.checks[1].status);
     CHECK(alias_call(call, GAMEOS_CHECK_PHYSICAL_ALIAS, &lease) == STATUS_NOT_MAPPED_VIEW);
     CHECK(VirtualFree(view + FRAME_BYTES, 4096, MEM_DECOMMIT));
+    CHECK(!call(GAMEOS_CHECK_PHYSICAL_ALIASES, &batch, sizeof(batch), NULL, 0));
+    CHECK(batch.mapping_generation && !batch.checks[0].status && !batch.checks[1].status);
     CHECK(!alias_call(call, GAMEOS_CHECK_PHYSICAL_ALIAS, &lease));
     CHECK(MapUserPhysicalPages(view + FRAME_BYTES, 1, pfn + 1));
+    CHECK(!call(GAMEOS_CHECK_PHYSICAL_ALIASES, &batch, sizeof(batch), NULL, 0));
+    CHECK(!(batch.flags & GAMEOS_PHYSICAL_ALIASES_UNCHANGED));
+    CHECK(batch.checks[0].status == STATUS_NOT_MAPPED_VIEW && !batch.checks[1].status);
     CHECK(alias_call(call, GAMEOS_CHECK_PHYSICAL_ALIAS, &lease) == STATUS_NOT_MAPPED_VIEW);
     CHECK(!alias_call(call, GAMEOS_RELEASE_PHYSICAL_ALIAS, &lease));
+    CHECK(!alias_call(call, GAMEOS_RELEASE_PHYSICAL_ALIAS, &full));
     CHECK(VirtualFree(view + FRAME_BYTES - 4096, 4096, MEM_DECOMMIT));
     lease = (struct gameos_physical_alias){.address = (UINT_PTR)(view + FRAME_BYTES - 8192), .size = 8256};
     CHECK(!call(GAMEOS_ACQUIRE_PHYSICAL_TILES, &lease, sizeof(lease), &snapshot, sizeof(snapshot)));

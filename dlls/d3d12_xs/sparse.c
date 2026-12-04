@@ -83,6 +83,9 @@ struct xs_sparse_state
     struct xs_sparse_slot **frames;
     UINT32 view_count, frame_count;
     UINT64 visit, upload_epoch;
+    struct gameos_physical_alias_batch *alias_batch;
+    UINT32 alias_capacity;
+    bool alias_batch_valid, alias_batch_unavailable;
     bool frames_changed, watch_plan_valid;
     struct gameos_physical_mapping_query *watch_query;
     struct gameos_physical_mappings *watch_mappings;
@@ -384,6 +387,7 @@ bool xs_sparse_create_buffer(struct xs_resource *res, const D3D12_RESOURCE_DESC 
     if ((view->next = state->views)) view->next->prev = &view->next;
     state->views = view;
     ++state->view_count;
+    state->alias_batch_valid = false;
     LeaveCriticalSection(&state->lock);
     res->host_res = view->host;
     res->sparse = view;
@@ -399,6 +403,7 @@ void xs_sparse_detach(struct xs_device *dev, struct xs_sparse_view *view)
     *view->prev = view->next;
     if (view->next) view->next->prev = view->prev;
     --state->view_count;
+    state->alias_batch_valid = false;
     view->prev = &state->detached;
     if ((view->next = state->detached)) view->next->prev = &view->next;
     state->detached = view;
@@ -463,6 +468,38 @@ static bool xs_sparse_bind_view(struct xs_device *dev, struct xs_sparse_view *vi
     return true;
 }
 
+static bool xs_sparse_check_aliases(struct xs_sparse_state *state)
+{
+    const SIZE_T header = offsetof(struct gameos_physical_alias_batch, checks);
+    struct gameos_physical_alias_batch *batch = state->alias_batch;
+    struct xs_sparse_view *view;
+    UINT32 i;
+    LONG status;
+
+    if (state->alias_batch_unavailable) return false;
+    if (!state->alias_batch_valid)
+    {
+        if (state->alias_capacity < state->view_count)
+        {
+            UINT32 capacity = max(state->view_count, 2 * state->alias_capacity);
+
+            if (!(batch = realloc(batch, header + capacity * sizeof(*batch->checks)))) return false;
+            state->alias_batch = batch;
+            state->alias_capacity = capacity;
+        }
+        batch->mapping_generation = batch->protection_generation = 0;
+        batch->flags = 0;
+        batch->count = state->view_count;
+        for (i = 0, view = state->views; view; view = view->next, ++i)
+            batch->checks[i] = (struct gameos_physical_alias_check){.cookie = view->mapping->lease.cookie};
+        state->alias_batch_valid = true;
+    }
+    status = state->gameos(GAMEOS_CHECK_PHYSICAL_ALIASES, batch,
+            header + batch->count * sizeof(*batch->checks), NULL, 0);
+    if (status == STATUS_NOT_SUPPORTED) state->alias_batch_unavailable = true;
+    return !status;
+}
+
 static bool xs_sparse_update_bindings(struct xs_cmd_queue *q)
 {
     struct xs_device *dev = q->dev;
@@ -470,14 +507,18 @@ static bool xs_sparse_update_bindings(struct xs_cmd_queue *q)
     VkSparseBufferMemoryBindInfo *infos = NULL;
     struct xs_sparse_mapping *old, *previous;
     struct xs_sparse_view *view;
-    UINT32 count = 0;
-    bool success = false;
+    UINT32 count = 0, i;
+    bool success = false, batch;
 
-    for (view = state->views; view; view = view->next)
+    if (!state->views) return true;
+    batch = xs_sparse_check_aliases(state);
+    if (batch && (state->alias_batch->flags & GAMEOS_PHYSICAL_ALIASES_UNCHANGED)) return true;
+    for (i = 0, view = state->views; view; view = view->next, ++i)
     {
         previous = NULL;
         old = view->mapping;
-        if (state->gameos(GAMEOS_CHECK_PHYSICAL_ALIAS, &old->lease, sizeof(old->lease), NULL, 0))
+        if (batch ? state->alias_batch->checks[i].status
+                : state->gameos(GAMEOS_CHECK_PHYSICAL_ALIAS, &old->lease, sizeof(old->lease), NULL, 0))
         {
             if (!(view->mapping = xs_sparse_acquire(state, old->lease.address, old->lease.size, false)))
             {
@@ -487,6 +528,7 @@ static bool xs_sparse_update_bindings(struct xs_cmd_queue *q)
             old->retire_epoch = dev->submit_epoch;
             old->next = state->retired;
             state->retired = old;
+            state->alias_batch_valid = false;
             if (view->bound) previous = old;
             view->bound = false;
         }
@@ -872,6 +914,7 @@ void xs_sparse_destroy(struct xs_device *dev)
         HeapFree(GetProcessHeap(), 0, bank);
     }
     DeleteCriticalSection(&state->lock);
+    free(state->alias_batch);
     free(state->watch_query);
     free(state->watch_mappings);
     free(state->last_mappings);

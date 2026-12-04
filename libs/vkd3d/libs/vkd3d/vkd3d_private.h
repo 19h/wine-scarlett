@@ -527,6 +527,7 @@ struct d3d12_resource
         VkImage vk_image;
     } u;
     unsigned int flags;
+    uint64_t view_serial;   /* unique, from its first buffer view on (vkd3d_create_buffer_view_for_resource) */
 
     unsigned int map_count;
 
@@ -632,6 +633,7 @@ struct vkd3d_resource_view
             VkDeviceSize offset;
             VkDeviceSize size;
             VkBuffer vk_buffer;   /* for the buffer view cache */
+            uint64_t serial;      /* view_serial of the resource it was made for; 0: none */
         } buffer;
         struct
         {
@@ -681,6 +683,8 @@ struct vkd3d_buffer_view_cache_entry
 };
 #define VKD3D_BUFFER_VIEW_CACHE_SIZE 16384u
 
+/* The descriptor a Create*View() call writes, while it runs: an identical buffer view there is kept. */
+extern __thread const struct d3d12_desc *vkd3d_view_dest;
 void vkd3d_buffer_view_cache_purge(struct d3d12_device *device, VkBuffer buffer);
 void vkd3d_buffer_view_cache_cleanup(struct d3d12_device *device);
 bool vkd3d_create_buffer_view(struct d3d12_device *device, uint32_t magic, VkBuffer vk_buffer,

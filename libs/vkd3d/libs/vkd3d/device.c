@@ -4711,7 +4711,9 @@ static void STDMETHODCALLTYPE d3d12_device_CreateShaderResourceView(ID3D12Device
     TRACE("iface %p, resource %p, desc %p, descriptor %s.\n",
             iface, resource, desc, debug_cpu_handle(descriptor));
 
+    vkd3d_view_dest = d3d12_desc_from_cpu_handle(descriptor);
     d3d12_desc_create_srv(&tmp, device, unsafe_impl_from_ID3D12Resource(resource), desc);
+    vkd3d_view_dest = NULL;
     d3d12_desc_write_atomic(d3d12_desc_from_cpu_handle(descriptor), &tmp, device);
 }
 
@@ -4725,8 +4727,12 @@ static void STDMETHODCALLTYPE d3d12_device_CreateUnorderedAccessView(ID3D12Devic
     TRACE("iface %p, resource %p, counter_resource %p, desc %p, descriptor %s.\n",
             iface, resource, counter_resource, desc, debug_cpu_handle(descriptor));
 
+    /* a counter view would be attached to a kept view: only without one */
+    if (!counter_resource)
+        vkd3d_view_dest = d3d12_desc_from_cpu_handle(descriptor);
     d3d12_desc_create_uav(&tmp, device, unsafe_impl_from_ID3D12Resource(resource),
             unsafe_impl_from_ID3D12Resource(counter_resource), desc);
+    vkd3d_view_dest = NULL;
     d3d12_desc_write_atomic(d3d12_desc_from_cpu_handle(descriptor), &tmp, device);
 }
 

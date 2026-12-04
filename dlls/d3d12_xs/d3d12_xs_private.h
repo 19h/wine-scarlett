@@ -631,6 +631,8 @@ struct xs_device
     /* Active descriptor heaps registry (for handle -> heap/index lookup) */
     struct xs_desc_heap **desc_heaps;
     struct xs_desc_heap_snap *desc_heap_snap; /* the same set, immutable, for lookups without dev->lock */
+    /* the transient ring and the mirror slots in it (resource.c, staging): taken after dev->lock, never before */
+    SRWLOCK                   stage_lock;
     struct xs_cmd_queue  *epoch_queues[16];
     LONG                  epoch_queue_count;
     LONG64                submit_epoch;

@@ -1,4 +1,5 @@
-/* Exercise inline native SRVs through the XS root table path. */
+/* Exercise inline native SRVs through the XS root table path.
+ * The --paged case requires the host root-signature deserializer. */
 #include "d3d12_xs_private.h"
 
 #include <stdio.h>
@@ -19,10 +20,30 @@ typedef HRESULT (WINAPI *root_fn)(void *, UINT, const void *, SIZE_T, REFIID, vo
 typedef void (WINAPI *set_heaps_fn)(void *, UINT, void *const *);
 typedef void (WINAPI *set_root_fn)(void *, void *);
 typedef void (WINAPI *set_table_fn)(void *, UINT, D3D12_GPU_DESCRIPTOR_HANDLE);
+typedef void (WINAPI *copy_fn)(void *, UINT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE,
+        D3D12_DESCRIPTOR_HEAP_TYPE);
 typedef HRESULT (CDECL *serialize_fn)(const D3D12_ROOT_SIGNATURE_DESC *, D3D_ROOT_SIGNATURE_VERSION,
         ID3DBlob **, ID3DBlob **);
 
-enum { PAGE = 4096, WIDTH = 16 * PAGE, SLOTS = 128, PASSES = 16000, RECORD = 16 };
+enum { PAGE = 4096, WIDTH = 16 * PAGE, SLOTS = 128, PASSES = 16000, RECORD = 16, THREADS = 4 };
+
+struct table_worker
+{
+    struct xs_cmd_list *list;
+    D3D12_GPU_DESCRIPTOR_HANDLE table;
+    HANDLE start;
+};
+
+static DWORD WINAPI bind_tables(void *arg)
+{
+    struct table_worker *worker = arg;
+    set_table_fn set_table = METHOD(worker->list, 35, set_table_fn);
+    unsigned int i;
+
+    if (WaitForSingleObject(worker->start, 5000) != WAIT_OBJECT_0) return 1;
+    for (i = 0; i < PASSES; ++i) set_table(worker->list, 0, worker->table);
+    return 0;
+}
 
 static void write_srv(struct xs_desc_heap *heap, UINT32 slot, UINT64 va, UINT32 size)
 {
@@ -34,18 +55,25 @@ static void write_srv(struct xs_desc_heap *heap, UINT32 slot, UINT64 va, UINT32 
 int main(int argc, char **argv)
 {
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
-    const bool benchmark = argc == 2 && !strcmp(argv[1], "--timing");
-    const D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, SLOTS, 0, 0, 0};
+    const bool live = argc == 2 && !strcmp(argv[1], "--live-timing");
+    const bool benchmark = live || (argc == 2 && !strcmp(argv[1], "--timing"));
+    const bool contended = argc == 2 && !strcmp(argv[1], "--contended");
+    const bool paged = argc == 2 && !strcmp(argv[1], "--paged");
+    const UINT32 base = paged ? XS_DESC_RING_BASE + (1u << XS_DESC_PAGE_SHIFT) - SLOTS / 2 : 0;
+    const UINT32 slots = paged ? XS_DESC_MAX_SYNC_SLOTS : SLOTS;
+    const D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, slots, 0, 0, 0};
     const D3D12_ROOT_PARAMETER param = {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
             .DescriptorTable = {1, &range}};
     const D3D12_ROOT_SIGNATURE_DESC root_desc = {1, &param};
-    const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SLOTS,
+    const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            paged ? XS_DESC_HEAP_HOST_MAX + 1 : SLOTS,
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = WIDTH,
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
             .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     struct xs_device *device;
     struct xs_desc_heap *heap;
+    struct xs_desc_entry *entries;
     struct xs_resource *first, *second;
     struct xs_cmd_list *list;
     D3D12_GPU_DESCRIPTOR_HANDLE table;
@@ -60,7 +88,7 @@ int main(int argc, char **argv)
     serialize_fn serialize;
     set_table_fn set_table;
 
-    EXPECT((argc == 1 || benchmark) && dll && QueryPerformanceFrequency(&frequency));
+    EXPECT((argc == 1 || benchmark || contended || paged) && dll && QueryPerformanceFrequency(&frequency));
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
     EXPECT(!device->sparse);
@@ -68,6 +96,8 @@ int main(int argc, char **argv)
     CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL,
             GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&list));
     CHECK(METHOD(device, 14, heap_fn)(device, &heap_desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&heap));
+    EXPECT(!paged || heap->ring_pt);
+    entries = heap->entries + base;
     EXPECT((serialize = (serialize_fn)GetProcAddress(GetModuleHandleA("wined3d.dll"), "vkd3d_serialize_root_signature")));
     CHECK(serialize(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, NULL));
     CHECK(METHOD(device, 16, root_fn)(device, 0, ID3D10Blob_GetBufferPointer(blob), ID3D10Blob_GetBufferSize(blob),
@@ -76,57 +106,141 @@ int main(int argc, char **argv)
     METHOD(list, 32, set_heaps_fn)(list, 1, (void *const *)&heap);
     METHOD(list, 33, set_root_fn)(list, root);
     set_table = METHOD(list, 35, set_table_fn);
-    table.ptr = (UINT_PTR)heap->shadow_cpu;
+    table.ptr = (UINT_PTR)(heap->shadow_cpu + (SIZE_T)base * heap->xbox_inc);
 
     EXPECT((data = VirtualAlloc(NULL, WIDTH + PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
     va = (UINT_PTR)data;
     CHECK(METHOD(device, 44, placed_fn)(device, va, &desc, D3D12_RESOURCE_STATE_COMMON,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&first));
-    for (i = 0; i < SLOTS; ++i) write_srv(heap, i, va + 64 * i, RECORD);
+    for (i = 0; i < slots; ++i) write_srv(heap, base + i, va + 64 * i, RECORD);
     set_table(list, 0, table);
-    for (i = 0; i < SLOTS; ++i)
-        if (heap->entries[i].staged_host_va != first->host_va + 64 * i || heap->entries[i].staged_host_sz != RECORD)
+    EXPECT(list->dbg_cmp_tbl_sync[0] == slots);
+    for (i = 0; i < slots; ++i)
+        if (entries[i].staged_host_va != first->host_va + 64 * i || entries[i].staged_host_sz != RECORD)
         {
             fprintf(stderr, "slot %u of %u requested has VA %#llx, size %u, expected VA %#llx, size %u\n",
-                    i, list->dbg_cmp_tbl_sync[0], (unsigned long long)heap->entries[i].staged_host_va,
-                    heap->entries[i].staged_host_sz, (unsigned long long)(first->host_va + 64 * i), RECORD);
+                    i, list->dbg_cmp_tbl_sync[0], (unsigned long long)entries[i].staged_host_va,
+                    entries[i].staged_host_sz, (unsigned long long)(first->host_va + 64 * i), RECORD);
             return 2;
         }
 
     if (benchmark)
     {
+        if (live)
+        {
+            write_srv(heap, base, va + WIDTH - RECORD, 2 * RECORD);
+            set_table(list, 0, table);
+            EXPECT(!entries[0].native_buffer_va_generation && entries[0].staged_host_sz == 2 * RECORD);
+        }
         QueryPerformanceCounter(&before);
         for (i = 0; i < PASSES; ++i) set_table(list, 0, table);
         QueryPerformanceCounter(&after);
-        printf("%u table binds of %u native SRVs, %.3f ms total\n", PASSES, SLOTS,
+        printf("%u table binds of %u SRVs%s, %.3f ms total\n", PASSES, SLOTS, live ? " with a live tail" : "",
                 1000.0 * (after.QuadPart - before.QuadPart) / frequency.QuadPart);
+    }
+    else if (contended)
+    {
+        HANDLE threads[THREADS], start = CreateEventW(NULL, TRUE, FALSE, NULL);
+        struct table_worker workers[THREADS];
+        void *allocators[THREADS];
+
+        EXPECT(start);
+        for (i = 0; i < THREADS; ++i)
+        {
+            CHECK(METHOD(device, 9, allocator_fn)(device, 0, GUID_EXPORT(IID_ID3D12CommandAllocator), &allocators[i]));
+            CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocators[i], NULL,
+                    GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&workers[i].list));
+            METHOD(workers[i].list, 32, set_heaps_fn)(workers[i].list, 1, (void *const *)&heap);
+            METHOD(workers[i].list, 33, set_root_fn)(workers[i].list, root);
+            workers[i].table = table;
+            workers[i].start = start;
+            EXPECT((threads[i] = CreateThread(NULL, 0, bind_tables, &workers[i], 0, NULL)));
+        }
+        QueryPerformanceCounter(&before);
+        EXPECT(SetEvent(start));
+        EXPECT(WaitForMultipleObjects(THREADS, threads, TRUE, 10000) == WAIT_OBJECT_0);
+        QueryPerformanceCounter(&after);
+        printf("%u table binds of %u native SRVs across %u threads, %.3f ms total\n", PASSES * THREADS, SLOTS,
+                THREADS, 1000.0 * (after.QuadPart - before.QuadPart) / frequency.QuadPart);
+        for (i = 0; i < THREADS; ++i)
+        {
+            DWORD status;
+
+            EXPECT(GetExitCodeThread(threads[i], &status) && !status);
+            CloseHandle(threads[i]);
+            IUnknown_Release((IUnknown *)workers[i].list);
+            IUnknown_Release((IUnknown *)allocators[i]);
+        }
+        CloseHandle(start);
     }
     else
     {
-        generation = heap->entries[0].native_buffer_va_generation;
-        EXPECT(generation && heap->entries[SLOTS - 1].native_buffer_va_generation == generation);
+        D3D12_CPU_DESCRIPTOR_HANDLE dst = {table.ptr + (slots - 1) * heap->xbox_inc}, src = {table.ptr};
+
+        /* Warm the table, replace a view through the API, and restore the old guest words. */
+        set_table(list, 0, table);
+        if (paged)
+        {
+            D3D12_CPU_DESCRIPTOR_HANDLE null_src = {(UINT_PTR)heap->shadow_cpu};
+            D3D12_CPU_DESCRIPTOR_HANDLE fill;
+            UINT32 first_page = base >> XS_DESC_PAGE_SHIFT;
+            UINT32 last_page = (base + slots - 1) >> XS_DESC_PAGE_SHIFT;
+            UINT32 old_page = heap->ring_pt[first_page];
+
+            /* No GPU work is in flight. Age the table pages, then fill
+             * the available pool pages using the normal descriptor API. */
+            device->dbg_present_count = 64;
+            device->submit_epoch = 1;
+            for (i = last_page + 1; i <= first_page + XS_DESC_POOL_PAGES; ++i)
+            {
+                fill.ptr = null_src.ptr + ((SIZE_T)i << XS_DESC_PAGE_SHIFT) * heap->xbox_inc;
+                METHOD(device, 24, copy_fn)(device, 1, fill, null_src, heap_desc.Type);
+            }
+            EXPECT(old_page && !heap->ring_pt[first_page]);
+
+            device->dbg_present_count = 128;
+            device->submit_epoch = 2;
+            METHOD(device, 24, copy_fn)(device, 1, fill, null_src, heap_desc.Type);
+            set_table(list, 0, table);
+            EXPECT(heap->ring_pt[first_page] && heap->ring_pt[first_page] != old_page);
+            for (i = 0; i < slots; ++i)
+            {
+                UINT32 idx = base + i;
+                UINT32 host_page = heap->ring_pt[idx >> XS_DESC_PAGE_SHIFT];
+
+                EXPECT(entries[i].staged_host_idx == (host_page << XS_DESC_PAGE_SHIFT) + (idx & ((1u << XS_DESC_PAGE_SHIFT) - 1)));
+            }
+            puts("paged table republished after host page reuse");
+        }
+        METHOD(device, 24, copy_fn)(device, 1, dst, src, heap_desc.Type);
+        EXPECT(entries[slots - 1].staged_host_va == first->host_va);
+        write_srv(heap, base + slots - 1, va + 64 * (slots - 1), RECORD);
+        set_table(list, 0, table);
+        EXPECT(entries[slots - 1].staged_host_va == first->host_va + 64 * (slots - 1));
+
+        generation = entries[0].native_buffer_va_generation;
+        EXPECT(generation && entries[slots - 1].native_buffer_va_generation == generation);
         CHECK(METHOD(device, 44, placed_fn)(device, va, &desc, D3D12_RESOURCE_STATE_COMMON,
                 NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&second));
         EXPECT(second->host_va && second->host_va != first->host_va);
         set_table(list, 0, table);
-        EXPECT(heap->entries[0].staged_host_va == second->host_va
-                && heap->entries[0].native_buffer_va_generation != generation);
+        EXPECT(entries[0].staged_host_va == second->host_va && entries[0].native_buffer_va_generation != generation);
         IUnknown_Release((IUnknown *)second);
         set_table(list, 0, table);
-        EXPECT(heap->entries[0].staged_host_va == first->host_va && heap->entries[0].native_buffer_va_generation);
+        EXPECT(entries[0].staged_host_va == first->host_va && entries[0].native_buffer_va_generation);
 
-        write_srv(heap, 0, va + WIDTH - RECORD, 2 * RECORD);
+        write_srv(heap, base, va + WIDTH - RECORD, 2 * RECORD);
         set_table(list, 0, table);
-        EXPECT(!heap->entries[0].native_buffer_va_generation && heap->entries[0].staged_host_sz == 2 * RECORD);
-        EXPECT(heap->entries[0].staged_host_va - device->transient_gpu_va < device->transient_size);
+        EXPECT(!entries[0].native_buffer_va_generation && entries[0].staged_host_sz == 2 * RECORD);
+        EXPECT(entries[0].staged_host_va - device->transient_gpu_va < device->transient_size);
         EXPECT(VirtualProtect(data + WIDTH, PAGE, PAGE_NOACCESS, &old_protection));
         set_table(list, 0, table);
-        EXPECT(!heap->entries[0].native_buffer_va_generation && heap->entries[0].staged_host_sz == RECORD);
-        EXPECT(heap->entries[0].staged_host_va == first->host_va + WIDTH - RECORD);
+        EXPECT(!entries[0].native_buffer_va_generation && entries[0].staged_host_sz == RECORD);
+        EXPECT(entries[0].staged_host_va == first->host_va + WIDTH - RECORD);
         EXPECT(VirtualProtect(data + WIDTH, PAGE, old_protection, &old_protection));
         set_table(list, 0, table);
-        EXPECT(!heap->entries[0].native_buffer_va_generation && heap->entries[0].staged_host_sz == 2 * RECORD);
-        printf("Native SRVs followed resource replacement and readable-tail changes\n");
+        EXPECT(!entries[0].native_buffer_va_generation && entries[0].staged_host_sz == 2 * RECORD);
+        printf("Native SRVs followed descriptor restoration, resource replacement and readable-tail changes\n");
     }
 
     IUnknown_Release((IUnknown *)list);

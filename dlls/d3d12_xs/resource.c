@@ -4103,6 +4103,7 @@ bool xs_device_upload_placed_textures(struct xs_device *dev, ID3D12GraphicsComma
                 all_uploaded = false;
                 break;
             }
+            __atomic_fetch_add(&dev->upload_tex_bytes, (LONG64)sub_bytes, __ATOMIC_RELAXED);
 
             fp.Offset = aligned_off;
             slice_pitch = fp.Footprint.RowPitch * num_rows;

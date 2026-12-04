@@ -889,6 +889,7 @@ struct xs_held
 {
     struct xs_held             *next;
     UINT8                       kind;
+    bool                        deferred;    /* coalesced: waits for the next ordering point (xs_sched_flush_locked) */
     D3D12_COMMAND_LIST_TYPE     host_type;
     ID3D12GraphicsCommandList6 *host_cl;     /* owned; goes back to the device's pool once sent */
     UINT32                      wait_count, dw_count, rb_count;
@@ -1053,9 +1054,10 @@ static int xs_waits_met(struct xs_device *dev, const struct xs_gpu_wait *w, UINT
 static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool *locked_out, UINT32 *slot_out,
         struct xs_dirty_tex_item *held_texs, UINT32 held_cap, UINT32 *n_held_out);
 
-/* Send host lists to the host queue: the sync of title memory that must be in front of them, the lists, the epoch,
- * and the completion record that lands what they write. dev->sched_lock is held. */
-static void xs_cq_submit_units(struct xs_cmd_queue *q, const struct xs_unit *u, UINT n)
+/* Send host lists to the host queue: the sync of title memory that must be in front of them (unless !sync: one
+ * made for the same batch of lists precedes them already), the lists, the epoch, and the completion record that
+ * lands what they write. dev->sched_lock is held. */
+static void xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *u, UINT n, bool sync)
 {
     ID3D12CommandList *stack_cls[40], **host_cls = stack_cls;
     ID3D12CommandList *upload_cl;
@@ -1068,8 +1070,9 @@ static void xs_cq_submit_units(struct xs_cmd_queue *q, const struct xs_unit *u, 
     if (!q->host_queue || !n) return;
     if (n >= ARRAY_SIZE(stack_cls) && !(host_cls = HeapAlloc(GetProcessHeap(), 0, ((SIZE_T)n + 1) * sizeof(*host_cls))))
         return;
-    upload_cl = record_pre_submit_uploads(q, &upload_locked, &upload_slot, held_texs, ARRAY_SIZE(held_texs), &n_held);
-    xs_ft_add(XS_FT_UPLOADS, ft0);
+    upload_cl = sync ? record_pre_submit_uploads(q, &upload_locked, &upload_slot, held_texs, ARRAY_SIZE(held_texs),
+            &n_held) : NULL;
+    if (sync) xs_ft_add(XS_FT_UPLOADS, ft0);
     gp_t0 = xs_ft_now();
     if (upload_cl) host_cls[k++] = upload_cl;
     for (i = 0; i < n; ++i)
@@ -1121,6 +1124,11 @@ static void xs_cq_submit_units(struct xs_cmd_queue *q, const struct xs_unit *u, 
     if (host_cls != stack_cls) HeapFree(GetProcessHeap(), 0, host_cls);
 }
 
+static void xs_cq_submit_units(struct xs_cmd_queue *q, const struct xs_unit *u, UINT n)
+{
+    xs_cq_submit_units_ex(q, u, n, true);
+}
+
 static void xs_cq_held_append(struct xs_cmd_queue *q, struct xs_held *h)
 {
     h->since_ms = GetTickCount64();
@@ -1145,12 +1153,13 @@ static void xs_cq_held_pop(struct xs_cmd_queue *q)
     HeapFree(GetProcessHeap(), 0, h);
 }
 
-static bool xs_cq_hold_unit(struct xs_cmd_queue *q, const struct xs_unit *u)
+static bool xs_cq_hold_unit(struct xs_cmd_queue *q, const struct xs_unit *u, bool deferred)
 {
     struct xs_held *h = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*h) + u->wait_count * sizeof(*h->waits)
             + u->dw_count * sizeof(*h->dw) + u->rb_count * sizeof(*h->rb));
     if (!h) return false;
     h->kind = XS_HELD_PART;
+    h->deferred = deferred;
     h->host_cl = u->host_cl;
     h->host_type = u->host_type;
     h->waits = (struct xs_gpu_wait *)(h + 1);
@@ -1186,13 +1195,34 @@ static ULONGLONG xs_hold_max_ms(void)
     return (ULONGLONG)ms;
 }
 
+/* Submission coalescing (XS_COALESCE_MS, 0 = off). Every host submission is preceded by a sync of title memory
+ * whose cost does not depend on how much changed. The console GPU reads title memory when a list runs, not when it
+ * is given to a queue, so lists given in a row can share one sync. ExecuteCommandLists only adds them to the
+ * queue's line, deferred; the next ordering point sends everything deferred on all queues (xs_sched_flush_locked):
+ * a fence signal (the CPU or another queue can observe progress from there) and a present. Lists that wait longer
+ * than the limit in ms are sent anyway, so that labels the title polls in memory still land. */
+static ULONGLONG xs_coalesce_ms(void)
+{
+    static LONG ms = -1;
+    if (ms < 0)
+    {
+        const char *e = getenv("XS_COALESCE_MS");
+        ms = e ? atoi(e) : 4;
+        if (ms < 0) ms = 0;
+    }
+    return (ULONGLONG)ms;
+}
+
 /* Send what can go. presenting: the queue that presents now (its line and everything held for a whole frame is
  * sent whatever its waits say), NULL otherwise. force_all: empty every line. dev->sched_lock is held. */
 static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs_cmd_queue *presenting)
 {
     LONG qi, nq = dev->epoch_queue_count < (LONG)ARRAY_SIZE(dev->epoch_queues) ? dev->epoch_queue_count
             : (LONG)ARRAY_SIZE(dev->epoch_queues);
-    ULONGLONG now = GetTickCount64(), max_ms = xs_hold_max_ms();
+    ULONGLONG now = GetTickCount64(), max_ms = xs_hold_max_ms(), coalesce_ms = xs_coalesce_ms();
+    /* Everything sent here was given before this call, so one sync of title memory serves it all: 1 = made,
+     * 2 = made on a direct queue (only that one uploads textures). Without coalescing, each batch syncs. */
+    UINT synced = 0;
     bool progress;
     do
     {
@@ -1204,8 +1234,9 @@ static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs
             while (q->held_head)
             {
                 struct xs_held *h = q->held_head, *e;
-                struct xs_unit run[16];
+                struct xs_unit run[64];
                 UINT n = 0, i;
+                bool direct = q->m_Type == D3D12_COMMAND_LIST_TYPE_DIRECT, sync;
                 bool forced_present = force_all || (presenting && (q == presenting
                         || h->since_frame + 1 < dev->dbg_present_count));
                 bool forced_age = !forced_present && now - h->since_ms >= max_ms;
@@ -1229,7 +1260,10 @@ static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs
                 }
                 for (e = h; e && e->kind == XS_HELD_PART && n < ARRAY_SIZE(run); e = e->next)
                 {
-                    int met = xs_waits_met(dev, e->waits, e->wait_count);
+                    int met;
+                    /* deferred lists wait for an ordering point, or until they are old */
+                    if (e->deferred && !force_all && !presenting && now - e->since_ms < coalesce_ms) break;
+                    met = xs_waits_met(dev, e->waits, e->wait_count);
                     if (!met)
                     {
                         /* only the head of a line is forced: what follows it is then looked at afresh */
@@ -1263,7 +1297,9 @@ static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs
                     ++n;
                 }
                 if (!n) break;
-                xs_cq_submit_units(q, run, n);
+                sync = !coalesce_ms || (!(synced & 2) && !(synced && !direct));
+                xs_cq_submit_units_ex(q, run, n, sync);
+                if (sync) synced |= direct ? 3 : 1;
                 for (i = 0; i < n; ++i)
                 {
                     xs_device_put_host_list(dev, run[i].host_cl, run[i].host_type);
@@ -1273,6 +1309,21 @@ static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs
             }
         }
     } while (progress);
+}
+
+/* An ordering point: whatever ExecuteCommandLists deferred on any queue may go now, in one sync where it can.
+ * dev->sched_lock is held. */
+static void xs_sched_flush_locked(struct xs_device *dev)
+{
+    LONG qi, nq = dev->epoch_queue_count < (LONG)ARRAY_SIZE(dev->epoch_queues) ? dev->epoch_queue_count
+            : (LONG)ARRAY_SIZE(dev->epoch_queues);
+    struct xs_held *h;
+
+    if (!dev->sched_held) return;
+    for (qi = 0; qi < nq; ++qi)
+        if (dev->epoch_queues[qi])
+            for (h = dev->epoch_queues[qi]->held_head; h; h = h->next) h->deferred = false;
+    xs_sched_pump_locked(dev, 0, NULL);
 }
 
 static DWORD WINAPI xs_sched_thread_proc(void *arg)
@@ -1495,7 +1546,7 @@ static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd
     struct xs_device *dev = q->dev;
     struct xs_unit stack_units[64], *units = stack_units;
     UINT i, n = 0, total = 0, k = 0;
-    bool plain;
+    bool plain, defer = xs_coalesce_ms() != 0;
 
     if (!dev || !lists || !q->shares_host_queue || !xs_waits_enabled())
     {
@@ -1503,7 +1554,7 @@ static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd
         return;
     }
     EnterCriticalSection(&dev->sched_lock);
-    plain = !q->held_head;
+    plain = !q->held_head && !defer;
     for (i = 0; i < count; ++i)
     {
         if (!lists[i]) continue;
@@ -1558,8 +1609,9 @@ static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd
         /* the pieces now belong to this submission */
         l->part_count = 0;
     }
-    /* what can go at once: everything up to the first piece whose waits do not hold */
-    if (!q->held_head)
+    /* what can go at once: everything up to the first piece whose waits do not hold (coalescing: nothing, the
+     * next ordering point sends it) */
+    if (!q->held_head && !defer)
     {
         while (k < n)
         {
@@ -1575,7 +1627,7 @@ static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd
     for (i = k; i < n; ++i)
     {
         if (!units[i].host_cl) continue;
-        if (!xs_cq_hold_unit(q, &units[i]))
+        if (!xs_cq_hold_unit(q, &units[i], defer))
         {
             /* cannot keep it: send it now rather than lose it */
             xs_cq_submit_units(q, &units[i], 1);
@@ -1589,6 +1641,15 @@ static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd
             units[i].cl->host_detached = true;
         }
     }
+    /* Lists that write labels or read back are ordering points too: the CPU polls those values to learn what
+     * the GPU is done with. */
+    if (defer)
+        for (i = 0; i < n; ++i)
+            if (units[i].dw_count || units[i].rb_count)
+            {
+                xs_sched_flush_locked(dev);
+                break;
+            }
     /* the pieces just sent may carry the values held pieces stand at (of this queue or of others) */
     xs_sched_pump_locked(dev, 0, NULL);
     xs_sched_kick_locked(dev);
@@ -1634,6 +1695,8 @@ static HRESULT WINAPI xs_cq_Signal(struct xs_cmd_queue *q, struct xs_fence *f, U
         }
         else
             hr = ID3D12CommandQueue_Signal(q->host_queue, f->host_fence, val);
+        /* an ordering point: deferred lists go now, the signal behind them */
+        if (xs_coalesce_ms()) xs_sched_flush_locked(q->dev);
         LeaveCriticalSection(&q->dev->sched_lock);
         return hr;
     }
@@ -2097,6 +2160,9 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
     {
         /* the frame is over: what this queue still holds belongs to it, and so does what has waited a whole frame */
         EnterCriticalSection(&q->dev->sched_lock);
+        /* other queues' deferred lists first, in one sync: a forced fence wait of this queue must not overtake
+         * the work it waits for */
+        if (xs_coalesce_ms()) xs_sched_flush_locked(q->dev);
         xs_sched_pump_locked(q->dev, 0, q);
         LeaveCriticalSection(&q->dev->sched_lock);
     }

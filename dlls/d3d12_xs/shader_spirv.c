@@ -5797,6 +5797,24 @@ static UINT32 emit_guest_fract(struct spv_ctx *c, UINT32 source, bool half)
     return emit_nonfinite_result(c, source, result);
 }
 
+/* Reduce in turns while the fractional part is still exact. */
+static UINT32 emit_guest_trig(struct spv_ctx *c, UINT32 source, bool cosine)
+{
+    UINT32 whole = emit_glsl1(c, GLSLstd450RoundEven, c->t_f32, source);
+    UINT32 part = emit_binop(c, SpvOpFSub, c->t_f32, source, whole);
+    UINT32 angle = emit_binop(c, SpvOpFMul, c->t_f32, part, const_f32_bits(c, 0x40c90fdbu));
+    UINT32 result = emit_glsl1(c, cosine ? GLSLstd450Cos : GLSLstd450Sin, c->t_f32, angle);
+    UINT32 magnitude = emit_glsl1(c, GLSLstd450FAbs, c->t_f32, part);
+    UINT32 zero_at = const_f32_bits(c, cosine ? 0x3e800000u : 0x3f000000u);
+    UINT32 exact_zero = emit_binop(c, SpvOpFOrdEqual, c->t_bool, magnitude, zero_at);
+    UINT32 zero = const_f32_bits(c, 0);
+
+    result = emit_triop(c, SpvOpSelect, c->t_f32, exact_zero, zero, result);
+    if (!cosine)
+        result = emit_triop(c, SpvOpSelect, c->t_f32, emit_f32_is_zero(c, source), source, result);
+    return emit_nonfinite_result(c, source, result);
+}
+
 static void emit_vop1_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 src0,
         UINT32 lit, UINT8 abs_m, UINT8 neg_m, UINT8 omod, bool clamp, UINT8 op_sel,
         const struct xs_gfx10_inst *in)
@@ -6016,12 +6034,12 @@ static void emit_vop1_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sr
         wr_v_f32(c, dst_v, apply_f32_omod_clamp(c, emit_glsl1(c, GLSLstd450Sqrt, c->t_f32, rd_op_f32(c, src0, lit, !!(abs_m & 1), !!(neg_m & 1))), omod, clamp));
         break;
     case 0x35u: /* v_sin_f32 (RDNA2 input is in cycles: sin(2*pi*x)) */
-        fa = emit_binop(c, SpvOpFMul, c->t_f32, rd_op_f32(c, src0, lit, !!(abs_m & 1), !!(neg_m & 1)), const_f32_bits(c, 0x40c90fdbu));
-        wr_v_f32(c, dst_v, apply_f32_omod_clamp(c, emit_glsl1(c, GLSLstd450Sin, c->t_f32, fa), omod, clamp));
+        fa = rd_op_f32(c, src0, lit, !!(abs_m & 1), !!(neg_m & 1));
+        wr_v_f32(c, dst_v, apply_f32_omod_clamp(c, emit_guest_trig(c, fa, false), omod, clamp));
         break;
     case 0x36u: /* v_cos_f32 */
-        fa = emit_binop(c, SpvOpFMul, c->t_f32, rd_op_f32(c, src0, lit, !!(abs_m & 1), !!(neg_m & 1)), const_f32_bits(c, 0x40c90fdbu));
-        wr_v_f32(c, dst_v, apply_f32_omod_clamp(c, emit_glsl1(c, GLSLstd450Cos, c->t_f32, fa), omod, clamp));
+        fa = rd_op_f32(c, src0, lit, !!(abs_m & 1), !!(neg_m & 1));
+        wr_v_f32(c, dst_v, apply_f32_omod_clamp(c, emit_guest_trig(c, fa, true), omod, clamp));
         break;
     case 0x37u: /* v_not_b32 */
         a = rd_op_u32(c, src0, lit);
@@ -6132,12 +6150,12 @@ static void emit_vop1_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sr
         wr_v_f16_half(c, dst_v, apply_f32_omod_clamp(c, emit_guest_fract(c, fa, true), omod, clamp), !!(op_sel & 8));
         break;
     case 0x60u: /* v_sin_f16 */
-        fa = emit_binop(c, SpvOpFMul, c->t_f32, rd_op_f16(c, src0, lit, !!(op_sel & 1), !!(abs_m & 1), !!(neg_m & 1)), const_f32_bits(c, 0x40c90fdbu));
-        wr_v_f16_half(c, dst_v, apply_f32_omod_clamp(c, emit_glsl1(c, GLSLstd450Sin, c->t_f32, fa), omod, clamp), !!(op_sel & 8));
+        fa = rd_op_f16(c, src0, lit, !!(op_sel & 1), !!(abs_m & 1), !!(neg_m & 1));
+        wr_v_f16_half(c, dst_v, apply_f32_omod_clamp(c, emit_guest_trig(c, fa, false), omod, clamp), !!(op_sel & 8));
         break;
     case 0x61u: /* v_cos_f16 */
-        fa = emit_binop(c, SpvOpFMul, c->t_f32, rd_op_f16(c, src0, lit, !!(op_sel & 1), !!(abs_m & 1), !!(neg_m & 1)), const_f32_bits(c, 0x40c90fdbu));
-        wr_v_f16_half(c, dst_v, apply_f32_omod_clamp(c, emit_glsl1(c, GLSLstd450Cos, c->t_f32, fa), omod, clamp), !!(op_sel & 8));
+        fa = rd_op_f16(c, src0, lit, !!(op_sel & 1), !!(abs_m & 1), !!(neg_m & 1));
+        wr_v_f16_half(c, dst_v, apply_f32_omod_clamp(c, emit_guest_trig(c, fa, true), omod, clamp), !!(op_sel & 8));
         break;
     case 0x63u: /* v_cvt_norm_i16_f16 */
         fa = emit_glsl3(c, GLSLstd450FClamp, c->t_f32, rd_op_f16(c, src0, lit, !!(op_sel & 1), !!(abs_m & 1), !!(neg_m & 1)),

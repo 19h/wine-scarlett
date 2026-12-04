@@ -2611,6 +2611,10 @@ static bool vkd3d_buffer_view_cache_put(struct d3d12_device *device, const struc
 
 __thread const struct d3d12_desc *vkd3d_view_dest;
 
+/* Recently created buffer views by key (a view's memory is recycled, never freed while the device lives, so a
+ * stale entry is only checked after a successful incref; see vkd3d_create_buffer_view_for_resource). */
+static struct vkd3d_view *vkd3d_live_buffer_views[VKD3D_BUFFER_VIEW_CACHE_SIZE];
+
 static void vkd3d_view_destroy(struct vkd3d_view *view, struct d3d12_device *device)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
@@ -3199,6 +3203,32 @@ static bool vkd3d_create_buffer_view_for_resource(struct d3d12_device *device,
             }
             if (object)
                 vkd3d_view_decref(object, device);
+        }
+        /* An identical view alive in any other descriptor is shared: descriptors of one buffer range are
+         * written over and over into ever-changing slots (rings), each creation a driver allocation. Only while
+         * a destination is set (no counter view gets attached to the result). */
+        if (vkd3d_view_dest)
+        {
+            unsigned int slot = vkd3d_buffer_view_cache_slot((VkBuffer)resource->view_serial, format->vk_format,
+                    byte_off, byte_size) ^ (magic & 1);
+            struct vkd3d_view *cur = __atomic_load_n(&vkd3d_live_buffer_views[slot], __ATOMIC_ACQUIRE);
+            if (cur && vkd3d_view_incref(cur))
+            {
+                if (cur->h.magic == magic && cur->v.type == VKD3D_VIEW_TYPE_BUFFER && cur->v.format == format
+                        && cur->v.info.buffer.vk_buffer == resource->u.vk_buffer
+                        && cur->v.info.buffer.offset == byte_off && cur->v.info.buffer.size == byte_size
+                        && cur->v.info.buffer.serial == resource->view_serial && !cur->v.vk_counter_view)
+                {
+                    *view = cur;
+                    return true;
+                }
+                vkd3d_view_decref(cur, device);
+            }
+            if (!vkd3d_create_buffer_view(device, magic, resource->u.vk_buffer, format, byte_off, byte_size, view))
+                return false;
+            (*view)->v.info.buffer.serial = resource->view_serial;
+            __atomic_store_n(&vkd3d_live_buffer_views[slot], *view, __ATOMIC_RELEASE);
+            return true;
         }
         if (!vkd3d_create_buffer_view(device, magic, resource->u.vk_buffer, format, byte_off, byte_size, view))
             return false;

@@ -25,3 +25,4 @@
 25 cdecl XGTerminateLibrary()
 26 cdecl XGValidateDepthStencilSwizzleMode(long long long)
 27 cdecl XGValidateDescriptor(long ptr long)
+@  cdecl XGWineGetDetileParams(ptr ptr)

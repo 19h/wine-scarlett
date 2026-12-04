@@ -4036,9 +4036,96 @@ static bool xs_safe_copy_placed_subresource(PFN_XS_XG_COPY_FROM pCopyFrom, void 
     return ok;
 }
 
-bool xs_device_upload_placed_textures(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
+/* A queue reuses its own scratch in submission order. In between dispatches
+ * the buffer is always left in UAV state, including across command lists. */
+#define XS_GPU_DETILE_SCRATCH (8u * 1024u * 1024u)
+
+static bool xs_record_gpu_detile(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *cl,
+        const struct xs_resource *res, UINT64 offset, UINT64 length, UINT64 row_size,
+        UINT64 footprint_size, UINT rows, D3D12_PLACED_SUBRESOURCE_FOOTPRINT *fp,
+        ID3D12Resource **linear)
+{
+    typedef BOOL (__cdecl *get_params_fn)(void *, struct xg_detile_params *);
+    D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1 };
+    D3D12_RESOURCE_DESC desc = {0};
+    struct xg_detile_params layout;
+    struct xs_upload_chunk *input;
+    struct xs_device *dev = q->dev;
+    const char *option = XS_GETENV("XS_GPU_DETILE");
+    get_params_fn get_params;
+    UINT32 constants[8];
+    UINT64 input_offset, input_bytes;
+    LONG64 t0;
+    HMODULE xg;
+    volatile bool copied = true;
+
+    if (!option || strcmp(option, "1") || q->m_Type != D3D12_COMMAND_LIST_TYPE_DIRECT
+            || !res->is_tiled || fp->Footprint.Depth != 1
+            || footprint_size > XS_GPU_DETILE_SCRATCH || footprint_size < 65536)
+        return false;
+
+    xg = GetModuleHandleA("xg_xs.dll");
+    if (!xg || !(get_params = (void *)GetProcAddress(xg, "XGWineGetDetileParams"))
+            || !get_params(res->xg_comp, &layout) || layout.offset != offset || layout.bytes > length
+            || layout.bytes > XS_GPU_DETILE_SCRATCH || layout.height != rows
+            || (UINT64)layout.width * layout.bpe != row_size || row_size > fp->Footprint.RowPitch)
+        return false;
+
+    t0 = xs_ft_now();
+    if (!xs_device_ensure_detile(dev)) return false;
+    if (!q->detile_scratch)
+    {
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = XS_GPU_DETILE_SCRATCH;
+        desc.Height = desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        if (FAILED(xs_dbg_ccr(__LINE__, dev, &heap, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL, &IID_ID3D12Resource, (void **)&q->detile_scratch)))
+            return false;
+    }
+
+    input_bytes = sizeof(layout.offsets) + layout.bytes;
+    if (!(input = xs_reserve_upload(dev, input_bytes, 512, &input_offset))) return false;
+    memcpy(input->ptr + input_offset, layout.offsets, sizeof(layout.offsets));
+    __TRY
+    {
+        memcpy(input->ptr + input_offset + sizeof(layout.offsets), (const BYTE *)res->cpu_ptr + offset, layout.bytes);
+    }
+    __EXCEPT_PAGE_FAULT
+    {
+        copied = false;
+    }
+    __ENDTRY
+    if (!copied) return false;
+
+    constants[0] = row_size / 4;
+    constants[1] = rows;
+    constants[2] = fp->Footprint.RowPitch / 4;
+    constants[3] = __builtin_ctz(layout.bpe / 4);
+    constants[4] = __builtin_ctz(layout.tile_w);
+    constants[5] = __builtin_ctz(layout.tile_h);
+    constants[6] = layout.tile_log2 - 2;
+    constants[7] = layout.pitch_tiles;
+    ID3D12GraphicsCommandList_SetComputeRootSignature(cl, dev->detile_rs);
+    ID3D12GraphicsCommandList_SetPipelineState(cl, dev->detile_pso);
+    ID3D12GraphicsCommandList_SetComputeRoot32BitConstants(cl, 0, ARRAY_SIZE(constants), constants, 0);
+    ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(cl, 1,
+            ID3D12Resource_GetGPUVirtualAddress(input->buf) + input_offset);
+    ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(cl, 2,
+            ID3D12Resource_GetGPUVirtualAddress(q->detile_scratch));
+    ID3D12GraphicsCommandList_Dispatch(cl, (constants[0] + 15) / 16, (rows + 3) / 4, 1);
+    fp->Offset = 0;
+    *linear = q->detile_scratch;
+    __atomic_fetch_add(&dev->upload_tex_bytes, (LONG64)input_bytes, __ATOMIC_RELAXED);
+    xs_ft_add(XS_FT_UP_TEX_GPU, t0);
+    return true;
+}
+
+bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *host_cl,
         const struct xs_dirty_tex_item *texs, UINT32 count)
 {
+    struct xs_device *dev = q->dev;
     UINT32 ti;
     bool gpu_work = false;
     ULONGLONG now_ms;
@@ -4084,7 +4171,9 @@ bool xs_device_upload_placed_textures(struct xs_device *dev, ID3D12GraphicsComma
             UINT64 row_size = 0, sub_bytes = 0, aligned_off;
             UINT64 soff = res->xg_sub_off[sub], slen = res->xg_sub_len[sub];
             D3D12_TEXTURE_COPY_LOCATION dst_loc = {0}, src_loc = {0};
+            D3D12_RESOURCE_BARRIER scratch = {0};
             UINT32 slice_pitch, host_sub = sub - res->host_base_mip;
+            bool gpu_detile;
 
             if (!whole_readable)
             {
@@ -4100,22 +4189,36 @@ bool xs_device_upload_placed_textures(struct xs_device *dev, ID3D12GraphicsComma
                     &fp, &num_rows, &row_size, &sub_bytes);
             if (!sub_bytes) continue;
 
-            if (!(chunk = xs_reserve_upload(dev, sub_bytes, 512, &aligned_off)))
+            gpu_detile = !sub && !res->host_base_mip && whole_readable
+                    && xs_record_gpu_detile(q, host_cl, res, soff, slen, row_size, sub_bytes, num_rows,
+                            &fp, &src_loc.pResource);
+            if (gpu_detile)
             {
-                all_uploaded = false;
-                break;
+                scratch.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                scratch.Transition.pResource = src_loc.pResource;
+                scratch.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                scratch.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                scratch.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                ID3D12GraphicsCommandList_ResourceBarrier(host_cl, 1, &scratch);
             }
-            __atomic_fetch_add(&dev->upload_tex_bytes, (LONG64)sub_bytes, __ATOMIC_RELAXED);
-
-            fp.Offset = aligned_off;
-            slice_pitch = fp.Footprint.RowPitch * num_rows;
-
-            if (!xs_safe_copy_placed_subresource(pCopyFrom, res->xg_comp,
-                    chunk->ptr + aligned_off, sub, (const BYTE *)res->cpu_ptr,
-                    soff, slen, sub_bytes, fp.Footprint.RowPitch, slice_pitch))
+            else
             {
-                all_uploaded = false;
-                continue;
+                if (!(chunk = xs_reserve_upload(dev, sub_bytes, 512, &aligned_off)))
+                {
+                    all_uploaded = false;
+                    break;
+                }
+                __atomic_fetch_add(&dev->upload_tex_bytes, (LONG64)sub_bytes, __ATOMIC_RELAXED);
+                fp.Offset = aligned_off;
+                slice_pitch = fp.Footprint.RowPitch * num_rows;
+                if (!xs_safe_copy_placed_subresource(pCopyFrom, res->xg_comp,
+                        chunk->ptr + aligned_off, sub, (const BYTE *)res->cpu_ptr,
+                        soff, slen, sub_bytes, fp.Footprint.RowPitch, slice_pitch))
+                {
+                    all_uploaded = false;
+                    continue;
+                }
+                src_loc.pResource = chunk->buf;
             }
 
             if (!transitioned && res->current_state != D3D12_RESOURCE_STATE_COPY_DEST)
@@ -4133,11 +4236,16 @@ bool xs_device_upload_placed_textures(struct xs_device *dev, ID3D12GraphicsComma
             dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
             dst_loc.SubresourceIndex = host_sub;
 
-            src_loc.pResource = chunk->buf;
             src_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
             src_loc.PlacedFootprint = fp;
 
             ID3D12GraphicsCommandList_CopyTextureRegion(host_cl, &dst_loc, 0, 0, 0, &src_loc, NULL);
+            if (gpu_detile)
+            {
+                scratch.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                scratch.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                ID3D12GraphicsCommandList_ResourceBarrier(host_cl, 1, &scratch);
+            }
             if (XS_GETENV("XS_DUMP_FRAME") && dev->dbg_present_count >= 798 && dev->dbg_present_count <= 812)
                 WARN("TEX_EMIT f=%I64u res=%p %I64ux%u fmt=%u sub=%u\n",
                         dev->dbg_present_count, res, res->desc.Width, res->desc.Height, (UINT)res->desc.Format, sub);
@@ -5250,57 +5358,53 @@ static void xs_raw_sweep_log(struct xs_device *dev, const struct xs_sweep_stat *
             (UINT64)dev->vram_placed_bytes >> 20, dev->retired_count);
 }
 
-/* [rawsweep-shared-begin] */
-/* Drop the host copies of raw title textures that no descriptor entry names (the rules are above). Called at a
- * present, with no lock held. In three steps, so that dev->desc_lock, which every table bind of a recording thread
- * takes, is held for the scan alone, and dev->lock, which the upload pass holds for long, is never waited for
- * with the scan's lock held longer than it takes to copy the list of heaps. */
-void xs_device_sweep_host_copies(struct xs_device *dev)
+struct xs_raw_sweep
 {
-    static int s_on = -1;
-    struct xs_sweep_mark *tab = NULL;
-    struct xs_desc_heap **heaps = NULL;
-    struct xs_resource **drop = NULL;
+    struct xs_sweep_mark *tab;
+    struct xs_resource **drop;
     struct xs_sweep_stat st;
-    UINT32 n_raw, n_heaps, cap = 1024, mask, i, k, n_drop = 0;
-    bool complete = false;
+    UINT32 cap;
     ULONGLONG now;
-    LONG64 t0;
+};
 
-    if (!dev) return;
-    if (s_on < 0)
-    {
-        const char *e = XS_GETENV("XS_RAW_SWEEP");
-        s_on = (e && e[0] == '0' && !e[1]) ? 0 : 1;
-    }
-    if (!s_on || !dev->raw_placed_count) return;
-    /* XS_DUMP_TARGETS (debug) keeps pointers of the textures of the frame it collects until that frame's present */
-    if (dev->dump_collect) return;
-    now = GetTickCount64();
-    if (now - dev->raw_sweep_ms < XS_RAW_SWEEP_MS) return;
-    if (InterlockedCompareExchange(&dev->raw_sweep_busy, 1, 0)) return;
-    dev->raw_sweep_ms = now;
-    t0 = xs_ft_now();
-    memset(&st, 0, sizeof(st));
+static void xs_free_raw_sweep(struct xs_raw_sweep *sweep)
+{
+    if (!sweep) return;
+    if (sweep->tab) HeapFree(GetProcessHeap(), 0, sweep->tab);
+    if (sweep->drop) HeapFree(GetProcessHeap(), 0, sweep->drop);
+    HeapFree(GetProcessHeap(), 0, sweep);
+}
 
-    /* 1. The copies go into a table, each with the note whether the sweep before found no entry for it. Copies made
-     * from here on wait for the next sweep. */
-    n_raw = dev->raw_placed_count;
-    while (cap < n_raw * 2u) cap <<= 1;
-    mask = cap - 1u;
-    tab = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)cap * sizeof(*tab));
-    drop = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)(n_raw ? n_raw : 1u) * sizeof(*drop));
-    if (!tab || !drop) goto done;
+/* raw_sweep_busy serializes collection and application. Only application unlinks raw copies, and device
+ * destruction joins the worker before freeing them, so the snapshot keeps valid identities across presents. */
+static struct xs_raw_sweep *xs_collect_raw_sweep(struct xs_device *dev)
+{
+    struct xs_desc_heap **heaps;
+    struct xs_raw_sweep *sweep;
+    UINT32 n_raw, n_heaps, mask, i;
+
+    if (!(sweep = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*sweep)))) return NULL;
+    sweep->cap = 1024;
+    sweep->now = GetTickCount64();
     xs_dev_lock_enter(&dev->lock);
-    for (i = 0; i < dev->raw_placed_count && st.copies < n_raw; ++i)
+    n_raw = dev->raw_placed_count;
+    LeaveCriticalSection(&dev->lock);
+    if (!n_raw || n_raw > UINT32_MAX / 4u) goto fail;
+    while (sweep->cap / 2 < n_raw) sweep->cap <<= 1;
+    mask = sweep->cap - 1u;
+    sweep->tab = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)sweep->cap * sizeof(*sweep->tab));
+    sweep->drop = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)n_raw * sizeof(*sweep->drop));
+    if (!sweep->tab || !sweep->drop) goto fail;
+    xs_dev_lock_enter(&dev->lock);
+    for (i = 0; i < dev->raw_placed_count && sweep->st.copies < n_raw; ++i)
     {
         struct xs_resource *r = dev->raw_placed_res[i];
         struct xs_sweep_mark *m;
         if (!r) continue;
-        m = xs_sweep_slot(tab, mask, r);
+        m = xs_sweep_slot(sweep->tab, mask, r);
         m->res = r;
         m->cand = r->raw_zero_sweeps != 0;
-        st.copies++;
+        sweep->st.copies++;
     }
     LeaveCriticalSection(&dev->lock);
 
@@ -5315,22 +5419,37 @@ void xs_device_sweep_host_copies(struct xs_device *dev)
     if (!heaps)
     {
         LeaveCriticalSection(&dev->desc_lock);
-        goto done;
+        goto fail;
     }
-    for (k = 0; k < n_heaps; ++k)
+    for (i = 0; i < n_heaps; ++i)
     {
-        struct xs_desc_heap *h = heaps[k];
+        struct xs_desc_heap *h = heaps[i];
         if (h->entries)
-            xs_sweep_scan_heap(tab, mask, h->entries, h->desc.NumDescriptors, h->ring_pt, h->is_detached, &st.scan);
+            xs_sweep_scan_heap(sweep->tab, mask, h->entries, h->desc.NumDescriptors,
+                    h->ring_pt, h->is_detached, &sweep->st.scan);
     }
     LeaveCriticalSection(&dev->desc_lock);
-    st.heaps = n_heaps;
+    HeapFree(GetProcessHeap(), 0, heaps);
+    sweep->st.heaps = n_heaps;
+    return sweep;
 
-    /* 3. The verdicts, under dev->lock alone. An entry that names a copy and was written after the scan comes from
+fail:
+    xs_free_raw_sweep(sweep);
+    return NULL;
+}
+
+static void xs_apply_raw_sweep(struct xs_device *dev, struct xs_raw_sweep *sweep, LONG64 t0)
+{
+    struct xs_sweep_stat *st = &sweep->st;
+    struct xs_sweep_mark *tab = sweep->tab;
+    ULONGLONG now = sweep->now;
+    UINT32 i, n_drop = 0;
+
+    /* Revalidate under dev->lock. An entry that names a copy and was written after the scan comes from
      * a view being created, which holds a reference or has cleared raw_zero_sweeps when it asked for the copy, or
      * is a copy of an entry the scan saw (which then counted, or was cleared). */
     xs_dev_lock_enter(&dev->lock);
-    for (i = 0; i < cap; ++i)
+    for (i = 0; i < sweep->cap; ++i)
     {
         struct xs_resource *r = tab[i].res;
         enum xs_raw_at at;
@@ -5341,52 +5460,108 @@ void xs_device_sweep_host_copies(struct xs_device *dev)
         case XS_SWEEP_NAMED:
             at = tab[i].n[XS_RAW_AT_STATIC] ? XS_RAW_AT_STATIC
                     : tab[i].n[XS_RAW_AT_DETACHED] ? XS_RAW_AT_DETACHED : XS_RAW_AT_RING;
-            st.named[at]++;
-            st.named_bytes[at] += r->raw_host_bytes;
+            st->named[at]++;
+            st->named_bytes[at] += r->raw_host_bytes;
             break;
         case XS_SWEEP_BUSY:
-            st.busy++;
+            st->busy++;
             break;
         case XS_SWEEP_FIRST:
-            st.first++;
+            st->first++;
             break;
         case XS_SWEEP_RECENT:
-            st.recent++;
+            st->recent++;
             break;
         case XS_SWEEP_DROP:
             if (xs_raw_copy_holds_gpu_data(dev, r))
             {
-                st.kept_gpu++;
+                st->kept_gpu++;
                 break;
             }
             xs_raw_unlink_locked(dev, r);
-            st.dropped_bytes[r->raw_host_sysmem ? 1 : 0] += r->raw_host_bytes;
-            drop[n_drop++] = r;
+            st->dropped_bytes[r->raw_host_sysmem ? 1 : 0] += r->raw_host_bytes;
+            sweep->drop[n_drop++] = r;
             break;
         }
     }
-    st.dropped = n_drop;
+    st->dropped = n_drop;
     dev->raw_dropped += n_drop;
-    dev->raw_dropped_bytes[0] += st.dropped_bytes[0];
-    dev->raw_dropped_bytes[1] += st.dropped_bytes[1];
+    dev->raw_dropped_bytes[0] += st->dropped_bytes[0];
+    dev->raw_dropped_bytes[1] += st->dropped_bytes[1];
     LeaveCriticalSection(&dev->lock);
-    complete = true;
 
-done:
     /* Nobody else can find the dropped copies any more, and the reference of the cache is their last. */
     for (i = 0; i < n_drop; ++i)
     {
-        drop[i]->defer_host_release = true;   /* the host image leaves through the retire queue */
-        xs_res_Release(drop[i]);
+        sweep->drop[i]->defer_host_release = true;   /* the host image leaves through the retire queue */
+        xs_res_Release(sweep->drop[i]);
     }
     xs_ft_add(XS_FT_SWEEP, t0);
-    if (complete) xs_raw_sweep_log(dev, &st, t0);
-    if (tab) HeapFree(GetProcessHeap(), 0, tab);
-    if (drop) HeapFree(GetProcessHeap(), 0, drop);
-    if (heaps) HeapFree(GetProcessHeap(), 0, heaps);
+    xs_raw_sweep_log(dev, st, t0);
+}
+
+static void CALLBACK xs_collect_raw_sweep_worker(TP_CALLBACK_INSTANCE *instance, void *context, TP_WORK *work)
+{
+    struct xs_device *dev = context;
+    struct xs_raw_sweep *sweep;
+    LONG64 t0 = xs_ft_now();
+
+    sweep = xs_collect_raw_sweep(dev);
+    xs_ft_add(XS_FT_SWEEP_SCAN, t0);
+    if (sweep)
+        InterlockedExchangePointer((void **)&dev->raw_sweep_result, sweep);
+    else
+        InterlockedExchange(&dev->raw_sweep_busy, 0);
+}
+
+void xs_device_sweep_host_copies(struct xs_device *dev)
+{
+    const char *on = XS_GETENV("XS_RAW_SWEEP");
+    const char *async = XS_GETENV("XS_RAW_SWEEP_ASYNC");
+    struct xs_raw_sweep *sweep;
+    ULONGLONG now;
+    LONG64 t0;
+
+    if (!dev || (on && !strcmp(on, "0")) || dev->dump_collect) return;
+    if ((sweep = InterlockedExchangePointer((void **)&dev->raw_sweep_result, NULL)))
+    {
+        xs_apply_raw_sweep(dev, sweep, xs_ft_now());
+        xs_free_raw_sweep(sweep);
+        InterlockedExchange(&dev->raw_sweep_busy, 0);
+    }
+
+    if (InterlockedCompareExchange(&dev->raw_sweep_busy, 1, 0)) return;
+    now = GetTickCount64();
+    if (now - dev->raw_sweep_ms < XS_RAW_SWEEP_MS)
+        goto done;
+    dev->raw_sweep_ms = now;
+    if (async && !strcmp(async, "1"))
+    {
+        if (!dev->raw_sweep_work)
+            dev->raw_sweep_work = CreateThreadpoolWork(xs_collect_raw_sweep_worker, dev, NULL);
+        if (dev->raw_sweep_work)
+        {
+            SubmitThreadpoolWork(dev->raw_sweep_work);
+            return;
+        }
+    }
+    t0 = xs_ft_now();
+    if ((sweep = xs_collect_raw_sweep(dev)))
+    {
+        xs_apply_raw_sweep(dev, sweep, t0);
+        xs_free_raw_sweep(sweep);
+    }
+done:
     InterlockedExchange(&dev->raw_sweep_busy, 0);
 }
-/* [rawsweep-shared-end] */
+
+void xs_device_stop_host_sweep(struct xs_device *dev)
+{
+    if (!dev->raw_sweep_work) return;
+    WaitForThreadpoolWorkCallbacks(dev->raw_sweep_work, TRUE);
+    CloseThreadpoolWork(dev->raw_sweep_work);
+    xs_free_raw_sweep(dev->raw_sweep_result);
+}
 
 static HRESULT WINAPI xs_res_GetPrivateData(struct xs_resource *r, REFGUID g, UINT *sz, void *d) { return xs_priv_get(&r->priv, g, sz, d); }
 static HRESULT WINAPI xs_res_SetPrivateData(struct xs_resource *r, REFGUID g, UINT sz, const void *d) { return xs_priv_set(&r->priv, g, sz, d); }

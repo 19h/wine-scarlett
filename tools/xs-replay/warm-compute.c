@@ -30,7 +30,7 @@ static void *read_blob(const char *path, size_t *size)
 }
 
 static BOOL warm_pipeline(ID3D12Device *device, ID3D12RootSignature *signature, const char *path,
-        ULONGLONG timeout)
+        UINT node_mask, UINT flags, ULONGLONG timeout)
 {
     D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {0};
     struct xs_device *xs = (struct xs_device *)device;
@@ -49,6 +49,8 @@ static BOOL warm_pipeline(ID3D12Device *device, ID3D12RootSignature *signature, 
     desc.pRootSignature = signature;
     desc.CS.pShaderBytecode = data;
     desc.CS.BytecodeLength = size;
+    desc.NodeMask = node_mask;
+    desc.Flags = flags;
     start = GetTickCount64();
     hr = ID3D12Device_CreateComputePipelineState(device, &desc, &IID_ID3D12PipelineState, (void **)&pipeline);
     free(data);
@@ -87,11 +89,28 @@ static BOOL warm_pipeline(ID3D12Device *device, ID3D12RootSignature *signature, 
     return ready;
 }
 
+static BOOL read_option(const char *name, ULONGLONG max, ULONGLONG *value)
+{
+    const char *arg = getenv(name);
+    char *end;
+    ULONGLONG parsed;
+
+    if (!arg) return TRUE;
+    errno = 0;
+    parsed = strtoull(arg, &end, 10);
+    if (*arg < '0' || *arg > '9' || *end || errno == ERANGE || parsed > max)
+    {
+        fprintf(stderr, "%s must be an unsigned integer in range\n", name);
+        return FALSE;
+    }
+    *value = parsed;
+    return TRUE;
+}
+
 int main(int argc, char **argv)
 {
-    const char *timeout_value = getenv("XS_WARM_COMPUTE_TIMEOUT_MS");
-    ULONGLONG timeout = 180000;
-    ID3D12RootSignature *signature;
+    ULONGLONG timeout = 180000, node_mask = 0, flags = 0;
+    ID3D12RootSignature *signature = NULL;
     create_device_fn create_device;
     ID3D12Device *device;
     HMODULE module;
@@ -106,18 +125,10 @@ int main(int argc, char **argv)
         fprintf(stderr, "Usage: XS_PRECOMPILE=1 %s ROOT_SIGNATURE COMPUTE_SHADER...\n", argv[0]);
         return 2;
     }
-    if (timeout_value)
-    {
-        char *end;
-
-        errno = 0;
-        timeout = strtoull(timeout_value, &end, 10);
-        if (*timeout_value < '0' || *timeout_value > '9' || *end || errno == ERANGE)
-        {
-            fprintf(stderr, "XS_WARM_COMPUTE_TIMEOUT_MS must be an unsigned integer\n");
-            return 2;
-        }
-    }
+    if (!read_option("XS_WARM_COMPUTE_TIMEOUT_MS", UINT64_MAX, &timeout)
+            || !read_option("XS_WARM_COMPUTE_NODE_MASK", UINT32_MAX, &node_mask)
+            || !read_option("XS_WARM_COMPUTE_FLAGS", UINT32_MAX, &flags))
+        return 2;
     setvbuf(stdout, NULL, _IONBF, 0);
     if (!(module = LoadLibraryW(L"d3d12_xs.dll"))
             || !(create_device = (void *)GetProcAddress(module, "D3D12CreateDevice")))
@@ -131,27 +142,30 @@ int main(int argc, char **argv)
         fprintf(stderr, "XS device creation returned %#lx\n", (unsigned long)hr);
         return 1;
     }
-    if (!(blob = read_blob(argv[1], &size)))
+    if (strcmp(argv[1], "-"))
     {
-        fprintf(stderr, "Could not read root signature %s\n", argv[1]);
-        ID3D12Device_Release(device);
-        return 1;
-    }
-    hr = ID3D12Device_CreateRootSignature(device, 0, blob, size, &IID_ID3D12RootSignature, (void **)&signature);
-    free(blob);
-    if (FAILED(hr))
-    {
-        fprintf(stderr, "XS root signature creation returned %#lx\n", (unsigned long)hr);
-        ID3D12Device_Release(device);
-        return 1;
+        if (!(blob = read_blob(argv[1], &size)))
+        {
+            fprintf(stderr, "Could not read root signature %s\n", argv[1]);
+            ID3D12Device_Release(device);
+            return 1;
+        }
+        hr = ID3D12Device_CreateRootSignature(device, 0, blob, size, &IID_ID3D12RootSignature, (void **)&signature);
+        free(blob);
+        if (FAILED(hr))
+        {
+            fprintf(stderr, "XS root signature creation returned %#lx\n", (unsigned long)hr);
+            ID3D12Device_Release(device);
+            return 1;
+        }
     }
     for (i = 2; i < argc; ++i)
     {
-        if (warm_pipeline(device, signature, argv[i], timeout)) continue;
+        if (warm_pipeline(device, signature, argv[i], node_mask, flags, timeout)) continue;
         status = 1;
         break;
     }
-    ID3D12RootSignature_Release(signature);
+    if (signature) ID3D12RootSignature_Release(signature);
     ID3D12Device_Release(device);
     return status;
 }

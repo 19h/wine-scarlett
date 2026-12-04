@@ -1585,6 +1585,8 @@ static bool d3d12_command_allocator_add_buffer_view(struct d3d12_command_allocat
     return true;
 }
 
+#define VKD3D_TRANSFER_POOL_MAX_BYTES (256ull << 20)
+
 static bool d3d12_command_allocator_add_transfer_buffer(struct d3d12_command_allocator *allocator,
         const struct vkd3d_buffer *buffer)
 {
@@ -1814,10 +1816,25 @@ static void d3d12_command_allocator_free_resources(struct d3d12_command_allocato
         }
     }
 
+    /* The GPU is done with a reset allocator's lists: its transfer buffers can serve other lists. */
+    vkd3d_mutex_lock(&device->transfer_pool_mutex);
     for (i = 0; i < allocator->transfer_buffer_count; ++i)
     {
-        vkd3d_buffer_destroy(&allocator->transfer_buffers[i], device);
+        struct vkd3d_buffer *buffer = &allocator->transfer_buffers[i];
+
+        if (buffer->size && device->transfer_pool_bytes + buffer->size <= VKD3D_TRANSFER_POOL_MAX_BYTES
+                && vkd3d_array_reserve((void **)&device->transfer_pool, &device->transfer_pool_size,
+                device->transfer_pool_count + 1, sizeof(*device->transfer_pool)))
+        {
+            device->transfer_pool[device->transfer_pool_count++] = *buffer;
+            device->transfer_pool_bytes += buffer->size;
+        }
+        else
+        {
+            vkd3d_buffer_destroy(buffer, device);
+        }
     }
+    vkd3d_mutex_unlock(&device->transfer_pool_mutex);
     allocator->transfer_buffer_count = 0;
 
     for (i = 0; i < allocator->buffer_view_count; ++i)
@@ -3946,7 +3963,36 @@ static HRESULT d3d12_command_list_allocate_transfer_buffer(struct d3d12_command_
     struct d3d12_device *device = list->device;
     D3D12_HEAP_PROPERTIES heap_properties;
     D3D12_RESOURCE_DESC1 buffer_desc;
+    size_t i;
     HRESULT hr;
+
+    /* Sizes round up to powers of two from 64 KiB, so that buffers of reset allocators can be reused instead of
+     * allocating device memory for every incompatible copy. */
+    size = max(size, 65536);
+    if (size & (size - 1))
+    {
+        VkDeviceSize pow2 = 65536;
+        while (pow2 < size) pow2 <<= 1;
+        size = pow2;
+    }
+    vkd3d_mutex_lock(&device->transfer_pool_mutex);
+    for (i = 0; i < device->transfer_pool_count; ++i)
+    {
+        if (device->transfer_pool[i].size != size)
+            continue;
+        *buffer = device->transfer_pool[i];
+        device->transfer_pool[i] = device->transfer_pool[--device->transfer_pool_count];
+        device->transfer_pool_bytes -= size;
+        vkd3d_mutex_unlock(&device->transfer_pool_mutex);
+        if (!d3d12_command_allocator_add_transfer_buffer(list->allocator, buffer))
+        {
+            ERR("Failed to add transfer buffer.\n");
+            vkd3d_buffer_destroy(buffer, device);
+            return E_OUTOFMEMORY;
+        }
+        return S_OK;
+    }
+    vkd3d_mutex_unlock(&device->transfer_pool_mutex);
 
     memset(&heap_properties, 0, sizeof(heap_properties));
     heap_properties.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -3972,6 +4018,7 @@ static HRESULT d3d12_command_list_allocate_transfer_buffer(struct d3d12_command_
         VK_CALL(vkDestroyBuffer(device->vk_device, buffer->vk_buffer, NULL));
         return hr;
     }
+    buffer->size = size;
 
     if (!d3d12_command_allocator_add_transfer_buffer(list->allocator, buffer))
     {

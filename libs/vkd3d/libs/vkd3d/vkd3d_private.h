@@ -1193,6 +1193,7 @@ struct vkd3d_buffer
 {
     VkBuffer vk_buffer;
     VkDeviceMemory vk_memory;
+    VkDeviceSize size;
 };
 
 struct vkd3d_vk_descriptor_pool
@@ -1664,6 +1665,13 @@ struct d3d12_device
     uint32_t queue_family_indices[VKD3D_MAX_QUEUE_FAMILY_COUNT];
     unsigned int queue_family_count;
     VkTimeDomainEXT vk_host_time_domain;
+
+    /* Transfer buffers of reset command allocators, kept for reuse (command.c). */
+    struct vkd3d_mutex transfer_pool_mutex;
+    struct vkd3d_buffer *transfer_pool;
+    size_t transfer_pool_size;
+    size_t transfer_pool_count;
+    VkDeviceSize transfer_pool_bytes;
 
     struct vkd3d_mutex blocked_queues_mutex;
     struct d3d12_command_queue *blocked_queues[VKD3D_MAX_DEVICE_BLOCKED_QUEUES];

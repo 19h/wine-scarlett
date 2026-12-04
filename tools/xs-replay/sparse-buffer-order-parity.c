@@ -1,6 +1,7 @@
 /* Exercise sparse creation and fence-ordered remapping through the Wine D3D12 backend. */
 #define COBJMACROS
 #define INITGUID
+#define WIDL_C_INLINE_WRAPPERS
 #include <windows.h>
 #include <d3d12.h>
 #include <stdio.h>
@@ -9,10 +10,14 @@
 #include "vkd3d.h"
 
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
-enum { PAGE = 65536, WINDOW = 128 };
+enum { PAGE = 65536, WINDOW = 1024, PREFIX = PAGE - WINDOW / 2 };
 
 typedef HRESULT (CDECL *create_sparse_buffer)(ID3D12Device *, uint64_t, struct vkd3d_sparse_buffer *, ID3D12Resource **);
+typedef HRESULT (CDECL *create_sparse_window)(ID3D12Device *, uint64_t, uint64_t,
+        struct vkd3d_sparse_buffer *, ID3D12Resource **);
 typedef HRESULT (CDECL *queue_bind_sparse_buffers)(ID3D12CommandQueue *, unsigned int, const VkSparseBufferMemoryBindInfo *);
+typedef HRESULT (CDECL *copy_buffer_regions)(ID3D12GraphicsCommandList *, ID3D12Resource *,
+        ID3D12Resource *, unsigned int, const VkBufferCopy *);
 typedef LONG (WINAPI *graphics_call)(ULONG, void *, ULONG, void *, ULONG);
 
 struct frame_snapshot
@@ -74,6 +79,11 @@ int main(int argc, char **argv)
 {
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {D3D12_COMMAND_LIST_TYPE_DIRECT};
     const D3D12_RANGE read_range = {0, 2 * WINDOW};
+    const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1};
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC view_desc = {.Format = DXGI_FORMAT_R32_UINT,
+            .ViewDimension = D3D12_UAV_DIMENSION_BUFFER, .Buffer = {WINDOW / 8 + 1, 1}};
+    const UINT clear_value[4] = {0x77777777};
+    const VkBufferCopy patch = {3 * PAGE, WINDOW / 2 - 4, 4};
     const struct vkd3d_application_info app = {.type = VKD3D_STRUCTURE_TYPE_APPLICATION_INFO,
             .api_version = VKD3D_API_VERSION_1_2};
     struct vkd3d_instance_create_info instance_info = {.type = VKD3D_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -101,13 +111,19 @@ int main(int argc, char **argv)
     ID3D12CommandQueue *queue, *consumer;
     ID3D12CommandAllocator *allocator;
     ID3D12GraphicsCommandList *list, *after;
-    ID3D12Resource *source, *alias, *upload, *readback;
+    ID3D12Resource *source, *alias, *upload, *readback, *whole;
     D3D12_RESOURCE_BARRIER aliasing = {.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING};
+    ID3D12DescriptorHeap *heap;
+    D3D12_RESOURCE_DESC desc;
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu;
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu = {0};
     ID3D12Fence *fence, *gate, *mapped = NULL;
     HANDLE event;
     HMODULE backend, vulkan;
     create_sparse_buffer create;
+    create_sparse_window create_window;
     queue_bind_sparse_buffers bind_sparse;
+    copy_buffer_regions batch_copy;
     graphics_call gameos;
     struct frame_snapshot bank_frames, before_frames, after_frames;
     struct gameos_physical_frame_map *bank_map = (void *)bank_frames.map;
@@ -129,13 +145,16 @@ int main(int argc, char **argv)
     if (FAILED(hr)) fprintf(stderr, "Windowless D3D12 device creation returned %#lx\n", (unsigned long)hr);
     CHECK(SUCCEEDED(hr));
     create = (void *)GetProcAddress(backend, "vkd3d_create_sparse_buffer");
+    create_window = (void *)GetProcAddress(backend, "vkd3d_create_sparse_buffer_window");
     bind_sparse = (void *)GetProcAddress(backend, "vkd3d_queue_bind_sparse_buffers");
+    batch_copy = (void *)GetProcAddress(backend, "vkd3d_copy_buffer_regions");
     get_device = (void *)GetProcAddress(backend, "vkd3d_get_vk_device");
     get_physical = (void *)GetProcAddress(backend, "vkd3d_get_vk_physical_device");
     device_proc = (void *)GetProcAddress(vulkan, "vkGetDeviceProcAddr");
     get_memory_properties = (void *)GetProcAddress(vulkan, "vkGetPhysicalDeviceMemoryProperties");
     get_properties = (void *)GetProcAddress(vulkan, "vkGetPhysicalDeviceProperties");
-    CHECK(create && bind_sparse && get_device && get_physical && device_proc && get_memory_properties && get_properties);
+    CHECK(create && create_window && bind_sparse && batch_copy
+            && get_device && get_physical && device_proc && get_memory_properties && get_properties);
     vk_device = get_device(device);
     physical = get_physical(device);
     get_properties(physical, &properties);
@@ -146,10 +165,14 @@ int main(int argc, char **argv)
     CHECK(allocate_memory && free_memory);
 
     CHECK(create(device, PAGE + 1, &view, &alias) == E_INVALIDARG && !alias && !view.buffer);
+    CHECK(create_window(device, UINT64_MAX, PREFIX, &view, &alias) == E_INVALIDARG && !alias && !view.buffer);
+    CHECK(create_window(device, WINDOW, PREFIX + 1, &view, &alias) == DXGI_ERROR_UNSUPPORTED && !alias && !view.buffer);
     hr = create(device, 3 * PAGE, &canonical, &source);
     if (FAILED(hr)) fprintf(stderr, "Sparse resource creation returned %#lx\n", (unsigned long)hr);
     CHECK(SUCCEEDED(hr));
-    CHECK(SUCCEEDED(create(device, 2 * PAGE, &view, &alias)));
+    CHECK(SUCCEEDED(create_window(device, WINDOW, PREFIX, &view, &alias)));
+    desc = ID3D12Resource_GetDesc(alias);
+    CHECK(desc.Width == WINDOW && view.requirements.size == 2 * PAGE);
     CHECK(canonical.buffer != view.buffer && ID3D12Resource_GetGPUVirtualAddress(source)
             && ID3D12Resource_GetGPUVirtualAddress(source) != ID3D12Resource_GetGPUVirtualAddress(alias));
     CHECK(SUCCEEDED(ID3D12Device_CreateCommandQueue(device, &queue_desc, &IID_ID3D12CommandQueue, (void **)&queue)));
@@ -165,6 +188,9 @@ int main(int argc, char **argv)
             &IID_ID3D12GraphicsCommandList, (void **)&list)));
     CHECK(SUCCEEDED(ID3D12Device_CreateFence(device, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&fence)));
     CHECK(SUCCEEDED(ID3D12Device_CreateFence(device, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&gate)));
+    CHECK(SUCCEEDED(ID3D12Device_CreateDescriptorHeap(device, &heap_desc, &IID_ID3D12DescriptorHeap, (void **)&heap)));
+    cpu = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(heap);
+    ID3D12Device_CreateUnorderedAccessView(device, alias, NULL, &view_desc, cpu);
     CHECK((event = CreateEventA(NULL, FALSE, FALSE, NULL)));
     get_memory_properties(physical, &memory_properties);
     for (i = 0; i < memory_properties.memoryTypeCount; ++i)
@@ -183,9 +209,9 @@ int main(int argc, char **argv)
     CHECK(MapUserPhysicalPages(guest_bank, 3, pfns) && MapUserPhysicalPages(guest_alias, 2, pfns));
     for (i = 0; i < 3; ++i) memset(guest_bank + i * PAGE, 0x11 * (1 + i), PAGE);
     CHECK(!acquire_snapshot(gameos, guest_bank, 3 * PAGE, &bank_frames));
-    CHECK(!acquire_snapshot(gameos, guest_alias + PAGE - WINDOW / 2, WINDOW, &before_frames));
+    CHECK(!acquire_snapshot(gameos, guest_alias + PREFIX, WINDOW, &before_frames));
     CHECK(bank_map->frame_size == PAGE && bank_map->frame_count == 3);
-    CHECK(before_map->frame_size == PAGE && before_map->frame_count == 2 && before_frames.lease.offset == PAGE - WINDOW / 2);
+    CHECK(before_map->frame_size == PAGE && before_map->frame_count == 2 && before_frames.lease.offset == PREFIX);
 
     pages[0] = (VkSparseMemoryBind){.size = 3 * PAGE, .memory = memory};
     for (i = 0; i < 2; ++i)
@@ -199,6 +225,7 @@ int main(int argc, char **argv)
     buffers[1] = (VkSparseBufferMemoryBindInfo){view.buffer, 2, pages + 1};
     CHECK(SUCCEEDED(create_cpu_buffer(device, D3D12_HEAP_TYPE_UPLOAD, 3 * PAGE + 8, &upload)));
     CHECK(SUCCEEDED(create_cpu_buffer(device, D3D12_HEAP_TYPE_READBACK, 2 * WINDOW, &readback)));
+    CHECK(SUCCEEDED(create_cpu_buffer(device, D3D12_HEAP_TYPE_READBACK, WINDOW, &whole)));
     CHECK(SUCCEEDED(ID3D12Resource_Map(upload, 0, NULL, (void **)&data)));
     memcpy(data, (const void *)(UINT_PTR)bank_frames.lease.base, 3 * PAGE);
     memset(data + 3 * PAGE, 0xa5, 4);
@@ -208,9 +235,11 @@ int main(int argc, char **argv)
     aliasing.Aliasing = (D3D12_RESOURCE_ALIASING_BARRIER){source, alias};
     ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &aliasing);
     transition(list, alias, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-    ID3D12GraphicsCommandList_CopyBufferRegion(list, alias, PAGE - 4, upload, 3 * PAGE, 4);
-    transition(list, alias, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    ID3D12GraphicsCommandList_CopyBufferRegion(list, readback, 0, alias, PAGE - WINDOW / 2, WINDOW);
+    CHECK(SUCCEEDED(batch_copy(list, alias, upload, 1, &patch)));
+    transition(list, alias, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12GraphicsCommandList_ClearUnorderedAccessViewUint(list, gpu, cpu, alias, clear_value, 0, NULL);
+    transition(list, alias, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    ID3D12GraphicsCommandList_CopyBufferRegion(list, readback, 0, alias, 0, WINDOW);
     CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Close(list)));
     CHECK(SUCCEEDED(ID3D12Device_CreateCommandList(device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, NULL,
             &IID_ID3D12GraphicsCommandList, (void **)&after)));
@@ -219,7 +248,8 @@ int main(int argc, char **argv)
     ID3D12GraphicsCommandList_CopyBufferRegion(after, source, PAGE - 8, upload, 3 * PAGE + 4, 4);
     aliasing.Aliasing = (D3D12_RESOURCE_ALIASING_BARRIER){source, alias};
     ID3D12GraphicsCommandList_ResourceBarrier(after, 1, &aliasing);
-    ID3D12GraphicsCommandList_CopyBufferRegion(after, readback, WINDOW, alias, PAGE - WINDOW / 2, WINDOW);
+    ID3D12GraphicsCommandList_CopyBufferRegion(after, readback, WINDOW, alias, 0, WINDOW);
+    ID3D12GraphicsCommandList_CopyResource(after, whole, alias);
     CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Close(after)));
 
     CHECK(bind_sparse(queue, 1, NULL) == E_INVALIDARG);
@@ -228,7 +258,7 @@ int main(int argc, char **argv)
     execute(queue, list);
     CHECK(MapUserPhysicalPages(guest_alias + PAGE, 1, pfns + 2));
     CHECK(gameos(GAMEOS_CHECK_PHYSICAL_ALIAS, &before_frames.lease, sizeof(before_frames.lease), NULL, 0));
-    CHECK(!acquire_snapshot(gameos, guest_alias + PAGE - WINDOW / 2, WINDOW, &after_frames));
+    CHECK(!acquire_snapshot(gameos, guest_alias + PREFIX, WINDOW, &after_frames));
     CHECK(after_map->frame_count == 2 && after_map->frames[0] == before_map->frames[0]);
     CHECK(after_map->frames[1] != before_map->frames[1]);
     pages[1] = (VkSparseMemoryBind){.resourceOffset = PAGE, .size = PAGE, .memory = memory,
@@ -264,12 +294,23 @@ int main(int argc, char **argv)
 
             if (i >= WINDOW / 2 - 4 && i < WINDOW / 2) expected = 0xa5;
             if (pass && i >= WINDOW / 2 - 8 && i < WINDOW / 2 - 4) expected = 0x4e;
+            if (!pass && i >= WINDOW / 2 + 4 && i < WINDOW / 2 + 8) expected = 0x77;
             CHECK(data[pass * WINDOW + i] == expected);
         }
-    ID3D12Resource_Unmap(readback, 0, NULL);
-    printf("256 D3D12 bytes matched across the GameOS remap and partial upload using %s\n",
-            cross ? "a second command queue" : "one command queue");
+    {
+        const D3D12_RANGE range = {0, WINDOW};
+        BYTE *whole_data;
 
+        CHECK(SUCCEEDED(ID3D12Resource_Map(whole, 0, &range, (void **)&whole_data)));
+        CHECK(!memcmp(whole_data, data + WINDOW, WINDOW));
+        ID3D12Resource_Unmap(whole, 0, NULL);
+    }
+    ID3D12Resource_Unmap(readback, 0, NULL);
+    printf("%u D3D12 bytes matched across the sparse window remap, typed clear and partial upload using %s\n",
+            3 * WINDOW, cross ? "a second command queue" : "one command queue");
+
+    ID3D12DescriptorHeap_Release(heap);
+    ID3D12Resource_Release(whole);
     ID3D12Resource_Release(readback);
     ID3D12Resource_Release(upload);
     ID3D12Resource_Release(alias);

@@ -3846,8 +3846,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyBufferRegion(ID3D12Graphics
 
     d3d12_command_list_end_current_render_pass(list);
 
-    buffer_copy.srcOffset = src_offset;
-    buffer_copy.dstOffset = dst_offset;
+    buffer_copy.srcOffset = src_resource->buffer_offset + src_offset;
+    buffer_copy.dstOffset = dst_resource->buffer_offset + dst_offset;
     buffer_copy.size = byte_count;
 
     VK_CALL(vkCmdCopyBuffer(list->vk_command_buffer,
@@ -4243,6 +4243,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTextureRegion(ID3D12Graphic
 
         vk_image_buffer_copy_from_d3d12(&buffer_image_copy, &dst->u.PlacedFootprint,
                 src->u.SubresourceIndex, &src_resource->desc, dst_format, src_box, dst_x, dst_y, dst_z);
+        buffer_image_copy.bufferOffset += dst_resource->buffer_offset;
         VK_CALL(vkCmdCopyImageToBuffer(list->vk_command_buffer,
                 src_resource->u.vk_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 dst_resource->u.vk_buffer, 1, &buffer_image_copy));
@@ -4272,6 +4273,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTextureRegion(ID3D12Graphic
 
         vk_buffer_image_copy_from_d3d12(&buffer_image_copy, &src->u.PlacedFootprint,
                 dst->u.SubresourceIndex, &dst_resource->desc, src_format, src_box, dst_x, dst_y, dst_z);
+        buffer_image_copy.bufferOffset += src_resource->buffer_offset;
         VK_CALL(vkCmdCopyBufferToImage(list->vk_command_buffer,
                 src_resource->u.vk_buffer, dst_resource->u.vk_image,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &buffer_image_copy));
@@ -4344,8 +4346,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyResource(ID3D12GraphicsComm
         VKD3D_ASSERT(d3d12_resource_is_buffer(src_resource));
         VKD3D_ASSERT(src_resource->desc.Width == dst_resource->desc.Width);
 
-        vk_buffer_copy.srcOffset = 0;
-        vk_buffer_copy.dstOffset = 0;
+        vk_buffer_copy.srcOffset = src_resource->buffer_offset;
+        vk_buffer_copy.dstOffset = dst_resource->buffer_offset;
         vk_buffer_copy.size = dst_resource->desc.Width;
         VK_CALL(vkCmdCopyBuffer(list->vk_command_buffer,
                 src_resource->u.vk_buffer, dst_resource->u.vk_buffer, 1, &vk_buffer_copy));
@@ -5086,6 +5088,7 @@ static void d3d12_command_list_set_root_cbv(struct d3d12_command_list *list,
         buffer_info.offset = gpu_address - resource->gpu_address;
         buffer_info.range = resource->desc.Width - buffer_info.offset;
         buffer_info.range = min(buffer_info.range, vk_info->device_limits.maxUniformBufferRange);
+        buffer_info.offset += resource->buffer_offset;
     }
     else
     {
@@ -5279,7 +5282,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetIndexBuffer(ID3D12Graphics
         return;
     }
     VK_CALL(vkCmdBindIndexBuffer(list->vk_command_buffer, resource->u.vk_buffer,
-            view->BufferLocation - resource->gpu_address, index_type));
+            resource->buffer_offset + view->BufferLocation - resource->gpu_address, index_type));
 }
 
 static void STDMETHODCALLTYPE d3d12_command_list_IASetVertexBuffers(ID3D12GraphicsCommandList6 *iface,
@@ -5340,7 +5343,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetVertexBuffers(ID3D12Graphi
             if (resource)
             {
                 buffers[i] = resource->u.vk_buffer;
-                offsets[i] = views[i].BufferLocation - resource->gpu_address;
+                offsets[i] = resource->buffer_offset + views[i].BufferLocation - resource->gpu_address;
                 stride = views[i].StrideInBytes;
             }
             else
@@ -5416,12 +5419,13 @@ static void STDMETHODCALLTYPE d3d12_command_list_SOSetTargets(ID3D12GraphicsComm
         {
             resource = vkd3d_gpu_va_allocator_dereference(gpu_va_allocator, views[i].BufferLocation);
             buffers[count] = resource->u.vk_buffer;
-            offsets[count] = views[i].BufferLocation - resource->gpu_address;
+            offsets[count] = resource->buffer_offset + views[i].BufferLocation - resource->gpu_address;
             sizes[count] = views[i].SizeInBytes;
 
             resource = vkd3d_gpu_va_allocator_dereference(gpu_va_allocator, views[i].BufferFilledSizeLocation);
             list->so_counter_buffers[start_slot + i] = resource->u.vk_buffer;
-            list->so_counter_buffer_offsets[start_slot + i] = views[i].BufferFilledSizeLocation - resource->gpu_address;
+            list->so_counter_buffer_offsets[start_slot + i] = resource->buffer_offset
+                    + views[i].BufferFilledSizeLocation - resource->gpu_address;
             ++count;
         }
         else
@@ -6251,6 +6255,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResolveQueryData(ID3D12Graphics
     d3d12_command_list_end_current_render_pass(list);
 
     stride = get_query_stride(type);
+    aligned_dst_buffer_offset += buffer->buffer_offset;
 
     count = 0;
     first = start_index;
@@ -6339,7 +6344,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetPredication(ID3D12GraphicsCo
         cond_info.sType = VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT;
         cond_info.pNext = NULL;
         cond_info.buffer = resource->u.vk_buffer;
-        cond_info.offset = aligned_buffer_offset;
+        cond_info.offset = resource->buffer_offset + aligned_buffer_offset;
         switch (operation)
         {
             case D3D12_PREDICATION_OP_EQUAL_ZERO:
@@ -6460,6 +6465,10 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(ID3D12GraphicsC
 
     d3d12_command_signature_incref(sig_impl);
 
+    if (arg_impl)
+        arg_buffer_offset += arg_impl->buffer_offset;
+    if (count_impl)
+        count_buffer_offset += count_impl->buffer_offset;
     signature_desc = &sig_impl->desc;
     for (i = 0; i < signature_desc->NumArgumentDescs; ++i)
     {
@@ -6862,6 +6871,8 @@ HRESULT vkd3d_copy_buffer_regions(ID3D12GraphicsCommandList *iface, ID3D12Resour
     const struct vkd3d_vk_device_procs *vk_procs;
     struct d3d12_resource *dst_resource, *src_resource;
     struct d3d12_command_list *list;
+    VkBufferCopy *adjusted = NULL;
+    unsigned int i;
 
     if (!iface || iface->lpVtbl != (const ID3D12GraphicsCommandListVtbl *)&d3d12_command_list_vtbl)
         return E_NOINTERFACE;
@@ -6874,11 +6885,26 @@ HRESULT vkd3d_copy_buffer_regions(ID3D12GraphicsCommandList *iface, ID3D12Resour
             || dst_resource->heap == src_resource->heap)
         return E_INVALIDARG;
 
+    if (dst_resource->buffer_offset || src_resource->buffer_offset)
+    {
+        if (!(adjusted = vkd3d_calloc(count, sizeof(*adjusted))))
+            return E_OUTOFMEMORY;
+        for (i = 0; i < count; ++i)
+        {
+            adjusted[i] = regions[i];
+            adjusted[i].srcOffset += src_resource->buffer_offset;
+            adjusted[i].dstOffset += dst_resource->buffer_offset;
+        }
+        regions = adjusted;
+    }
+
     d3d12_command_list_track_resource_usage(list, dst_resource);
     d3d12_command_list_track_resource_usage(list, src_resource);
     d3d12_command_list_end_current_render_pass(list);
     vk_procs = &list->device->vk_procs;
     VK_CALL(vkCmdCopyBuffer(list->vk_command_buffer, src_resource->u.vk_buffer, dst_resource->u.vk_buffer, count, regions));
+    if (adjusted)
+        vkd3d_free(adjusted);
     return S_OK;
 }
 

@@ -458,6 +458,10 @@ struct vkd3d_sparse_buffer
 };
 VKD3D_API HRESULT vkd3d_create_sparse_buffer(ID3D12Device *device, uint64_t size,
         struct vkd3d_sparse_buffer *sparse, ID3D12Resource **resource);
+/* The resource exposes size bytes starting at offset in the sparse buffer.
+ * Bind offsets are relative to the sparse buffer, including the prefix. */
+VKD3D_API HRESULT vkd3d_create_sparse_buffer_window(ID3D12Device *device, uint64_t size,
+        uint64_t offset, struct vkd3d_sparse_buffer *sparse, ID3D12Resource **resource);
 /* Queue an ordered batch of non-overlapping sparse binds. The arrays can be
  * reused on return. The caller retains every buffer and backing allocation
  * through the bind and its last GPU use, as for a recorded command list.

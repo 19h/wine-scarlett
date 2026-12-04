@@ -41,7 +41,7 @@ struct xs_sparse_slot
     const BYTE *source;
     UINT32 frame, offset, refs, unwatched, dirty;
     UINT64 visit, allocation;
-    bool initialized, needs_scan;
+    bool initialized, needs_scan, shadow_has_data;
 };
 
 struct xs_sparse_bank
@@ -751,9 +751,69 @@ static void xs_sparse_barrier(ID3D12GraphicsCommandList *list, ID3D12Resource *b
     ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &barrier);
 }
 
+static const BYTE xs_sparse_zero_tile[XS_SPARSE_TILE];
+
+struct xs_sparse_upload_batch
+{
+    UINT64 uploaded, zeroed;
+    UINT32 zero_count;
+    struct vkd3d_buffer_zero_range zeros[64];
+};
+
+static bool xs_sparse_flush_zero_ranges(struct xs_device *dev, ID3D12GraphicsCommandList *list,
+        struct xs_sparse_upload_batch *batch)
+{
+    UINT32 i;
+
+    if (!batch->zero_count) return true;
+    xs_flush_sparse_uploads();
+    if (xs_record_zero_buffer_ranges(dev, list, batch->zero_count, batch->zeros))
+    {
+        for (i = 0; i < batch->zero_count; ++i) batch->zeroed += batch->zeros[i].size;
+    }
+    else
+    {
+        for (i = 0; i < batch->zero_count; ++i)
+        {
+            const struct vkd3d_buffer_zero_range *range = &batch->zeros[i];
+            UINT64 offset;
+
+            for (offset = 0; offset < range->size; )
+            {
+                SIZE_T size = min(range->size - offset, sizeof(xs_sparse_zero_tile));
+
+                if (!xs_stage_sparse_upload(dev, list, range->resource, range->offset + offset,
+                        xs_sparse_zero_tile, size)) return false;
+                batch->uploaded += size;
+                offset += size;
+            }
+        }
+    }
+    batch->zero_count = 0;
+    return true;
+}
+
+static bool xs_sparse_zero_range(struct xs_device *dev, ID3D12GraphicsCommandList *list,
+        struct xs_sparse_upload_batch *batch, ID3D12Resource *buffer, UINT64 offset, UINT32 size)
+{
+    if (batch->zero_count)
+    {
+        struct vkd3d_buffer_zero_range *last = &batch->zeros[batch->zero_count - 1];
+
+        if (last->resource == buffer && last->offset + last->size == offset)
+        {
+            last->size += size;
+            return true;
+        }
+    }
+    if (batch->zero_count == ARRAY_SIZE(batch->zeros) && !xs_sparse_flush_zero_ranges(dev, list, batch)) return false;
+    batch->zeros[batch->zero_count++] = (struct vkd3d_buffer_zero_range){buffer, offset, size};
+    return true;
+}
+
 static bool xs_sparse_upload_range(struct xs_device *dev, ID3D12GraphicsCommandList *list,
         struct xs_sparse_slot *slot, ID3D12Resource *view, const BYTE *source,
-        UINT32 offset, UINT32 size, UINT64 *uploaded)
+        UINT32 offset, UINT32 size, struct xs_sparse_upload_batch *batch)
 {
     struct xs_sparse_state *state = dev->sparse;
     BYTE *shadow = slot->bank->shadow + slot->offset + offset, *snapshot = state->snapshot;
@@ -761,7 +821,17 @@ static bool xs_sparse_upload_range(struct xs_device *dev, ID3D12GraphicsCommandL
 
     if (slot->initialized && !memcmp(shadow, source + offset, size)) return true;
     memcpy(snapshot, source + offset, size);
-    if (!*uploaded) xs_sparse_barrier(list, slot->bank->buffer, view);
+    if (!batch->uploaded && !batch->zeroed && !batch->zero_count) xs_sparse_barrier(list, slot->bank->buffer, view);
+    if (!slot->initialized && !memcmp(snapshot, xs_sparse_zero_tile, size))
+    {
+        if (!xs_sparse_zero_range(dev, list, batch, slot->bank->buffer, slot->offset + offset, size)) return false;
+        /* A fresh bank's shadow is already zero. A reused slot may still
+         * contain the previous allocation's CPU snapshot. */
+        if (slot->shadow_has_data) memset(shadow, 0, size);
+        slot->shadow_has_data = false;
+        slot->initialized = true;
+        return true;
+    }
     do
     {
         start = end;
@@ -778,7 +848,8 @@ static bool xs_sparse_upload_range(struct xs_device *dev, ID3D12GraphicsCommandL
                 snapshot + start, end - start))
             return false;
         memcpy(shadow + start, snapshot + start, end - start);
-        *uploaded += end - start;
+        slot->shadow_has_data = true;
+        batch->uploaded += end - start;
     } while (end < size);
     slot->initialized = true;
     return true;
@@ -791,9 +862,10 @@ bool xs_sparse_prepare(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, 
     struct xs_sparse_mapping **entry, *map;
     struct xs_sparse_view *view;
     struct xs_sparse_bank *bank;
+    struct xs_sparse_upload_batch batch = {0};
     bool success = false, selected;
     UINT32 i;
-    UINT64 safe_epoch, compared = 0, uploaded = 0;
+    UINT64 safe_epoch, compared = 0;
 
     if (!state) return true;
     if (xs_sparse_failed(dev) || !q->epoch_fence) return false;
@@ -841,19 +913,21 @@ bool xs_sparse_prepare(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, 
                 UINT32 offset = first * XS_SPARSE_CPU_PAGE, size = count * XS_SPARSE_CPU_PAGE;
                 compared += size;
                 if (!xs_sparse_upload_range(dev, list, slot, state->views->host, slot->source,
-                        offset, size, &uploaded)) goto done;
+                        offset, size, &batch)) goto done;
                 pages &= ~(((1u << count) - 1) << first);
             }
             slot->needs_scan = false;
         }
-    if (uploaded)
+    if (!xs_sparse_flush_zero_ranges(dev, list, &batch)) goto done;
+    if (batch.uploaded || batch.zeroed)
     {
         xs_flush_sparse_uploads();
         xs_sparse_barrier(list, state->banks->buffer, state->views->host);
         *recorded = true;
     }
     if (selected) state->upload_epoch = state->writes->epoch;
-    TRACE("Sparse upload compared %I64u bytes and transferred %I64u (journal %u).\n", compared, uploaded, selected);
+    TRACE("Sparse upload compared %I64u bytes and transferred %I64u, zeroed %I64u on device (journal %u).\n",
+            compared, batch.uploaded, batch.zeroed, selected);
     success = true;
 done:
     LeaveCriticalSection(&state->lock);
@@ -878,7 +952,11 @@ void xs_sparse_accept_readback(struct xs_resource *res, UINT64 offset, const voi
             struct xs_sparse_slot *slot = map->slots[offset / XS_SPARSE_TILE];
             UINT32 in_tile = offset % XS_SPARSE_TILE;
             SIZE_T length = min(size, XS_SPARSE_TILE - in_tile);
-            if (slot && slot->initialized) memcpy(slot->bank->shadow + slot->offset + in_tile, src, length);
+            if (slot && slot->initialized)
+            {
+                memcpy(slot->bank->shadow + slot->offset + in_tile, src, length);
+                slot->shadow_has_data = true;
+            }
             offset += length;
             size -= length;
             src += length;

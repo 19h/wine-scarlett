@@ -750,10 +750,7 @@ struct xs_device
     UINT32                     depth_copy_pso_count;
     struct xs_resource        *depth_twins[64];
     UINT32                     depth_twin_count;
-    struct {
-        ID3D12Resource        *host_res;
-        UINT64                 size;
-    }                         *pending_zero;
+    struct vkd3d_buffer_zero_range *pending_zero;
     UINT32                     pending_zero_count;
     UINT32                     pending_zero_cap;
     CRITICAL_SECTION           upload_lock;
@@ -1548,6 +1545,8 @@ void xs_sparse_detach(struct xs_device *dev, struct xs_sparse_view *view);
 void xs_sparse_release(struct xs_device *dev, struct xs_sparse_view *view);
 bool xs_sparse_prepare(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, bool *recorded);
 bool xs_record_sparse_uploads(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, bool *recorded);
+bool xs_record_zero_buffer_ranges(struct xs_device *dev, ID3D12GraphicsCommandList *list,
+        UINT32 count, const struct vkd3d_buffer_zero_range *ranges);
 void xs_flush_sparse_uploads(void);
 bool xs_sparse_failed(struct xs_device *dev);
 void xs_sparse_fail(struct xs_device *dev);

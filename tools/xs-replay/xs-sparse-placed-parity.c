@@ -24,7 +24,7 @@ typedef HRESULT (WINAPI *fence_fn)(void *, UINT64, D3D12_FENCE_FLAGS, REFIID, vo
 typedef HRESULT (WINAPI *signal_fn)(void *, void *, UINT64);
 
 enum { PAGE = 65536, WINDOW = 1024, PREFIX = PAGE - WINDOW / 2, PASSES = 10, POOL_FRAMES = 262144, BANK_TILES = 1024 };
-enum { CPU_PAGE = 4096, FALLBACK_BYTES = 8, RESULT_STRIDE = WINDOW + FALLBACK_BYTES };
+enum { CPU_PAGE = 4096, FALLBACK_WIDTH = 3 * CPU_PAGE + 3, RESULT_STRIDE = WINDOW + 16 };
 
 int main(int argc, char **argv)
 {
@@ -81,7 +81,7 @@ int main(int argc, char **argv)
     EXPECT((guest = VirtualAlloc(NULL, physical_count * PAGE, MEM_RESERVE, PAGE_READWRITE)));
     EXPECT((alias_va = VirtualAlloc(NULL, 2 * PAGE, MEM_RESERVE | MEM_PHYSICAL, PAGE_READWRITE)));
     EXPECT((writer = VirtualAlloc(NULL, PAGE, MEM_RESERVE, PAGE_READWRITE)));
-    EXPECT((fallback_va = VirtualAlloc(NULL, 3 * CPU_PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    EXPECT((fallback_va = VirtualAlloc(NULL, FALLBACK_WIDTH, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
     EXPECT(MapUserPhysicalPages(guest, physical_count, pfns) && MapUserPhysicalPages(writer, 1, pfns + first));
     for (i = 0; i < 3; ++i) memset(guest + (first + i) * PAGE, 0x11 * (1 + i), PAGE);
 
@@ -92,7 +92,7 @@ int main(int argc, char **argv)
     desc.Width = (physical_count - 1) * PAGE;
     CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)guest, &desc, D3D12_RESOURCE_STATE_COMMON,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&source));
-    desc.Width = 3 * CPU_PAGE;
+    desc.Width = FALLBACK_WIDTH;
     CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)fallback_va, &desc, D3D12_RESOURCE_STATE_COMMON,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&fallback));
     EXPECT(source->sparse && alias->sparse && !fallback->sparse && fallback->host_res);
@@ -121,13 +121,15 @@ int main(int argc, char **argv)
                 fallback->host_res, 0, 4);
         ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, pass * RESULT_STRIDE + WINDOW + 4,
                 fallback->host_res, 2 * CPU_PAGE, 4);
+        ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, pass * RESULT_STRIDE + WINDOW + 8,
+                fallback->host_res, FALLBACK_WIDTH - 3, 3);
+        ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, pass * RESULT_STRIDE + WINDOW + 12,
+                source->host_res, 0, 4);
         CHECK(METHOD(list, 9, close_fn)(list));
         if (pass == 1) EXPECT(VirtualFree(fallback_va + CPU_PAGE, CPU_PAGE, MEM_DECOMMIT));
-        if (pass)
-        {
-            fallback_va[0] = 0x80 + pass;
-            fallback_va[2 * CPU_PAGE] = 0xa0 + pass;
-        }
+        fallback_va[0] = 0x80 + pass;
+        fallback_va[2 * CPU_PAGE] = 0xa0 + pass;
+        if (pass == 1) fallback_va[FALLBACK_WIDTH - 1] = 0x7d;
         if (!pass) EXPECT(MapUserPhysicalPages(alias_va, 1, pfns + first));
         if (pass == 1)
         {
@@ -151,7 +153,6 @@ int main(int argc, char **argv)
             EXPECT(AllocateUserPhysicalPages(GetCurrentProcess(), &count, &reused) && count == 1 && reused == pfns[first + 2]);
             EXPECT(MapUserPhysicalPages(guest + boundary + PAGE, 1, &reused));
             EXPECT(MapUserPhysicalPages(alias_va + PAGE, 1, &reused));
-            memset(guest + boundary + PAGE, 0x66, PAGE);
             count = spare_count;
             EXPECT(FreeUserPhysicalPages(GetCurrentProcess(), &count, fill) && count == spare_count);
             free(fill);
@@ -170,10 +171,12 @@ int main(int argc, char **argv)
     {
         const BYTE *sample = data + pass * RESULT_STRIDE;
 
-        EXPECT(sample[WINDOW] == (pass ? 0x80 + pass : 0) && sample[WINDOW + 4] == (pass ? 0xa0 + pass : 0));
+        EXPECT(sample[WINDOW] == 0x80 + pass && sample[WINDOW + 4] == 0xa0 + pass);
+        EXPECT(!sample[WINDOW + 8] && !sample[WINDOW + 9] && sample[WINDOW + 10] == (pass ? 0x7d : 0));
+        EXPECT(sample[WINDOW + 12] == (wide ? 0 : 0x11));
         for (i = 0; i < (resident[pass] ? WINDOW : WINDOW / 2); ++i)
         {
-            BYTE expected = i < WINDOW / 2 ? 0x11 : pass == 9 ? 0x66 : 0x33;
+            BYTE expected = i < WINDOW / 2 ? 0x11 : pass == 9 ? 0 : 0x33;
             if (i >= WINDOW / 2 - 4 && i < WINDOW / 2) expected = 0xa5;
             if (pass && i == WINDOW / 2 - 5) expected = 0x4e;
             if (pass >= 3 && i == WINDOW / 2 - 7) expected = 0x63;
@@ -204,5 +207,6 @@ int main(int argc, char **argv)
     CloseHandle(finished);
     puts("7,680 XS placed-buffer bytes matched across shared backing, holes, dormant GPU writes and PFN reuse");
     puts("Legacy watched buffer matched writes on both sides of a decommitted page");
+    puts("First-use zero fill and CPU uploads matched through the three-byte buffer tail");
     return 0;
 }

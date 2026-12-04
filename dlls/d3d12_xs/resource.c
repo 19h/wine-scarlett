@@ -3205,6 +3205,7 @@ static bool append_watched_slices(struct xs_watched_item **arr, UINT32 *count, U
                     *arr = na;
                     *cap = nc;
                 }
+                memset(&(*arr)[*count], 0, sizeof((*arr)[*count])); /* padding too: passes compare these */
                 (*arr)[*count].pstart = p0;
                 (*arr)[*count].pend = p1;
                 (*arr)[*count].alloc_base = ab;
@@ -3577,7 +3578,38 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
         {
             UINT32 k;
             for (k = 1; k < nwatched && cmp_watched_item(&watched[k - 1], &watched[k]) <= 0; ++k) ;
-            if (k < nwatched) qsort(watched, nwatched, sizeof(watched[0]), cmp_watched_item);
+            if (k < nwatched)
+            {
+                /* The set rarely changes between passes: reuse the last order when the input is the same.
+                 * upload_lock serializes this pass. */
+                static struct xs_watched_item *last_in, *last_out;
+                static UINT32 last_n, last_cap;
+                SIZE_T bytes = (SIZE_T)nwatched * sizeof(watched[0]);
+                if (last_n == nwatched && last_in && !memcmp(last_in, watched, bytes))
+                    memcpy(watched, last_out, bytes);
+                else
+                {
+                    if (nwatched > last_cap)
+                    {
+                        struct xs_watched_item *in = HeapAlloc(GetProcessHeap(), 0, bytes * 2);
+                        if (in)
+                        {
+                            if (last_in) HeapFree(GetProcessHeap(), 0, last_in);
+                            last_in = in;
+                            last_out = in + nwatched;
+                            last_cap = nwatched;
+                        }
+                    }
+                    if (nwatched <= last_cap) memcpy(last_in, watched, bytes);
+                    qsort(watched, nwatched, sizeof(watched[0]), cmp_watched_item);
+                    if (nwatched <= last_cap)
+                    {
+                        memcpy(last_out, watched, bytes);
+                        last_n = nwatched;
+                    }
+                    else last_n = 0;
+                }
+            }
         }
         sorted = profile ? xs_ft_now() : 0;
         if (parallel && !use_batch && query_ranges && sizeof(void *) == sizeof(UINT64))

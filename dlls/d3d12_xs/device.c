@@ -3682,12 +3682,19 @@ static HRESULT WINAPI xs_dev_CreateComponentPlacedResourceX1(struct xs_device *d
     return xs_resource_create_placed_x(dev, addrs ? addrs[0] : 0, desc, st, cv, riid, out);
 }
 
-/* [78..81] Frame Interval & Origin Pacing (60 Hz monotonic clock) */
+/* [78..81] Frame event pacing. PeriodInIntervals describes the queued frame
+ * pipeline. The presentation interval is already given in microseconds. */
 static HRESULT WINAPI xs_dev_SetFrameIntervalX(struct xs_device *dev, void *output, UINT length_us, UINT period, UINT flags)
 {
     TRACE("SetFrameIntervalX(length_us=%u, period=%u, flags=%#x)\n", length_us, period, flags);
-    dev->frame_interval_us = length_us ? length_us : 16667u;
-    dev->frame_period = period ? period : 1u;
+    if (!length_us) length_us = 16667;
+    AcquireSRWLockExclusive(&dev->frame_lock);
+    if (dev->frame_interval_us != length_us)
+    {
+        dev->frame_interval_us = length_us;
+        memset(dev->frame_event_qpc, 0, sizeof(dev->frame_event_qpc));
+    }
+    ReleaseSRWLockExclusive(&dev->frame_lock);
     return S_OK;
 }
 static HRESULT WINAPI xs_dev_ScheduleFrameEventX(struct xs_device *dev, UINT type, UINT offset_us, void *list, UINT flags)
@@ -3696,25 +3703,35 @@ static HRESULT WINAPI xs_dev_ScheduleFrameEventX(struct xs_device *dev, UINT typ
 }
 static HRESULT WINAPI xs_dev_WaitFrameEventX(struct xs_device *dev, UINT type, UINT timeout_ms, void *list, UINT flags, UINT64 *token)
 {
+    const UINT origin = 0, process_token_on_timeout = 2;
+    UINT64 wait_ms = 0, frame_token = 0;
+    LONGLONG event, interval;
     LARGE_INTEGER now;
-    UINT64 interval_us = (UINT64)(dev->frame_interval_us ? dev->frame_interval_us : 16667u)
-            * (dev->frame_period ? dev->frame_period : 1u);
+    HRESULT hr = S_OK;
 
-    QueryPerformanceCounter(&now);
-    if (dev->last_origin_qpc.QuadPart && dev->qpc_freq.QuadPart)
+    if (type >= ARRAY_SIZE(dev->frame_event_qpc)) return E_INVALIDARG;
+    AcquireSRWLockExclusive(&dev->frame_lock);
+    if (dev->qpc_freq.QuadPart && QueryPerformanceCounter(&now))
     {
-        UINT64 elapsed_us = (UINT64)((now.QuadPart - dev->last_origin_qpc.QuadPart) * 1000000ull / dev->qpc_freq.QuadPart);
-        if (elapsed_us < interval_us)
+        interval = dev->frame_interval_us * dev->qpc_freq.QuadPart / 1000000;
+        /* A late wait can consume the event immediately. Keep deadlines per
+         * event so polling origin does not restart the display-flip interval. */
+        event = max(now.QuadPart, dev->frame_event_qpc[type] + interval);
+        wait_ms = ((event - now.QuadPart) * 1000 + dev->qpc_freq.QuadPart - 1) / dev->qpc_freq.QuadPart;
+        if (timeout_ms != INFINITE && wait_ms > timeout_ms)
         {
-            DWORD wait_ms = (DWORD)((interval_us - elapsed_us) / 1000ull);
-            if (wait_ms > 0 && wait_ms <= 33)
-                Sleep(wait_ms);
+            hr = S_FALSE;
+            wait_ms = timeout_ms;
         }
+        else dev->frame_event_qpc[type] = event;
     }
-    QueryPerformanceCounter(&dev->last_origin_qpc);
-    if (token)
-        *token = (UINT64)InterlockedIncrement64((LONGLONG *)&dev->frame_token_counter);
-    return S_OK;
+    if (type == origin && (hr == S_OK || (flags & process_token_on_timeout)))
+        frame_token = ++dev->frame_token_counter;
+    ReleaseSRWLockExclusive(&dev->frame_lock);
+
+    if (wait_ms) Sleep(min(wait_ms, (UINT64)INFINITE - 1));
+    if (token && frame_token) *token = frame_token;
+    return hr;
 }
 static HRESULT WINAPI xs_dev_GetFrameStatisticsX(struct xs_device *dev, UINT64 token, UINT types, UINT *count, void *stats)
 {
@@ -4172,10 +4189,9 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
                 && SUCCEEDED(ID3D12Device2_CheckFeatureSupport(host_dev, D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options))))
             dev->shader_float64 = options.DoublePrecisionFloatShaderOps;
     }
+    InitializeSRWLock(&dev->frame_lock);
     dev->frame_interval_us = 16667u;
-    dev->frame_period = 1u;
     QueryPerformanceFrequency(&dev->qpc_freq);
-    QueryPerformanceCounter(&dev->last_origin_qpc);
 
     /* Zeroed buffer backing m_NullConstantBufferAddress and null CBVs: full 64 KiB (D3D12 max constant
      * buffer size) so constant reads at any in-range offset of a "null" CBV stay inside the allocation. */

@@ -345,6 +345,16 @@ XS_GPU_DETILE=1 XS_TEST_DETILE_RETRY=1 \
     "$wine_build/wine" "$scene/detile-parity.exe" 28 0x105 0
 ```
 
+The frame event fixture checks the requested display cadence at pipeline
+depth three, independent event deadlines, timeouts, origin tokens, and
+changing the interval. Use the same native XS DLL as the title run.
+
+```sh
+x86_64-w64-mingw32-gcc -O2 -Wall -o "$scene/frame-event-parity.exe" tools/xs-replay/frame-event-parity.c
+env -u DISPLAY WINE_GAMEOS=1 WINEPREFIX="$test_prefix" \
+    "$wine_build/wine" "$scene/frame-event-parity.exe"
+```
+
 `XS_IRRADIANCE_EXACT=1` adds a subgroup vote at the verified forward VCC
 branches of the captured `CS_Shade` and `CS_ShadeSecondary` shaders on 32-lane
 hosts. The vote uses both halves of Wine's folded wave. Match the packet banks,

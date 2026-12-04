@@ -7424,8 +7424,9 @@ struct phys_va_entry
 
 struct phys_alias
 {
-    struct phys_alias *next;
+    struct wine_rb_entry entry;
     UINT64 cookie;
+    UINT64 mapping_generation;
     UINT_PTR address;
     SIZE_T size, count;
     char *base;
@@ -7446,10 +7447,20 @@ static struct
     struct phys_va_entry *va_map;
     UINT64 alias_heads[GAMEOS_PHYS_MAX_PAGES];
     SIZE_T    va_map_count;
-    struct phys_alias *aliases;
+    BOOL      va_map_overflow;
+    UINT64    mapping_generation;
+    struct wine_rb_tree aliases;
     UINT64 next_cookie;
     UINT32 pins[GAMEOS_PHYS_MAX_PAGES];
-} phys_pool = { -1 };
+} phys_pool = { .fd = -1, .mapping_generation = 1 };
+
+static int phys_alias_compare( const void *key, const struct wine_rb_entry *entry )
+{
+    const struct phys_alias *alias = WINE_RB_ENTRY_VALUE( entry, struct phys_alias, entry );
+    UINT64 cookie = *(const UINT64 *)key;
+
+    return (cookie > alias->cookie) - (cookie < alias->cookie);
+}
 
 static inline SIZE_T phys_va_hash( UINT64 key )
 {
@@ -7481,9 +7492,18 @@ static void phys_va_unlink_alias_locked( const struct phys_va_entry *entry )
 static void phys_va_map_set_locked( const void *va, ULONG_PTR pfn )
 {
     UINT64 key = (ULONG_PTR)va >> page_shift, *head;
+    UINT32 pages = (1u << (phys_pool.frame_size / page_size)) - 1;
     struct phys_va_entry *entry;
-    if (!phys_pool.va_map || !key || !pfn || !(entry = phys_va_slot_locked( key ))) return;
-    entry->valid_pages = (1u << (phys_pool.frame_size / page_size)) - 1;
+    if (!phys_pool.va_map || !key || !pfn) return;
+    if (!(entry = phys_va_slot_locked( key )))
+    {
+        /* An alias missing from the index makes a complete census impossible. */
+        phys_pool.va_map_overflow = TRUE;
+        return;
+    }
+    if (entry->key && entry->pfn == pfn && entry->valid_pages == pages) return;
+    ++phys_pool.mapping_generation;
+    entry->valid_pages = pages;
     if (entry->key && entry->pfn == pfn) return;
     if (entry->key) phys_va_unlink_alias_locked( entry );
     else ++phys_pool.va_map_count;
@@ -7508,6 +7528,7 @@ static void phys_va_map_del_locked( const void *va )
     {
         if (phys_pool.va_map[i].key == key)
         {
+            ++phys_pool.mapping_generation;
             phys_va_unlink_alias_locked( &phys_pool.va_map[i] );
             hole = i;
             i = (i + 1u) & mask;
@@ -7588,7 +7609,7 @@ NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args,
                               struct gameos_physical_frame_map *map, ULONG map_size )
 {
     const SIZE_T header_size = offsetof( struct gameos_physical_frame_map, frames );
-    struct phys_alias *alias, **p;
+    struct phys_alias *alias;
     SIZE_T frame_size, count, size, i;
     UINT_PTR address = args->address;
     sigset_t sigset;
@@ -7599,13 +7620,22 @@ NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args,
     frame_size = phys_pool.frame_size;
     if (op != GAMEOS_ACQUIRE_PHYSICAL_ALIAS)
     {
-        for (p = &phys_pool.aliases; *p && (*p)->cookie != args->cookie; p = &(*p)->next) ;
-        if (!(alias = *p)) goto done;
+        struct wine_rb_entry *entry = wine_rb_get( &phys_pool.aliases, &args->cookie );
+        if (!entry) goto done;
+        alias = WINE_RB_ENTRY_VALUE( entry, struct phys_alias, entry );
         if (op == GAMEOS_CHECK_PHYSICAL_ALIAS)
-            status = phys_alias_frames_locked( alias, TRUE ) ? STATUS_SUCCESS : STATUS_NOT_MAPPED_VIEW;
+        {
+            if (alias->mapping_generation != phys_pool.mapping_generation && !phys_alias_frames_locked( alias, TRUE ))
+                status = STATUS_NOT_MAPPED_VIEW;
+            else
+            {
+                alias->mapping_generation = phys_pool.mapping_generation;
+                status = STATUS_SUCCESS;
+            }
+        }
         else
         {
-            *p = alias->next;
+            wine_rb_remove( &phys_pool.aliases, &alias->entry );
             release_phys_alias_locked( alias );
             status = STATUS_SUCCESS;
         }
@@ -7670,9 +7700,10 @@ NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args,
         i += n;
     }
     for (i = 0; i < count; ++i) ++phys_pool.pins[alias->frames[i]];
-    if (!(alias->cookie = ++phys_pool.next_cookie)) alias->cookie = ++phys_pool.next_cookie;
-    alias->next = phys_pool.aliases;
-    phys_pool.aliases = alias;
+    alias->mapping_generation = phys_pool.mapping_generation;
+    do
+        alias->cookie = ++phys_pool.next_cookie;
+    while (!alias->cookie || wine_rb_put( &phys_pool.aliases, &alias->cookie, &alias->entry ));
     args->base = (UINT_PTR)alias->base;
     args->mapped_size = size;
     args->offset = address & (frame_size - 1);
@@ -7689,6 +7720,68 @@ done:
     return status;
 }
 
+NTSTATUS gameos_query_physical_mappings( const struct gameos_physical_mapping_query *query,
+        ULONG query_size, struct gameos_physical_mappings *mappings, ULONG mappings_size )
+{
+    const SIZE_T query_header = offsetof( struct gameos_physical_mapping_query, frames );
+    const SIZE_T mappings_header = offsetof( struct gameos_physical_mappings, mappings );
+    NTSTATUS status = STATUS_INVALID_PARAMETER;
+    UINT32 i, frame_count, capacity, count = 0, previous = 0;
+    BOOL changed;
+    sigset_t sigset;
+    UINT64 generation, key;
+
+    if (!query || query_size < query_header || (query_size - query_header) % sizeof(*query->frames))
+        return STATUS_INVALID_PARAMETER;
+    frame_count = (query_size - query_header) / sizeof(*query->frames);
+    if (frame_count != query->frame_count) return STATUS_INVALID_PARAMETER;
+    generation = query->generation;
+    if (!mappings || mappings_size < mappings_header) return STATUS_BUFFER_TOO_SMALL;
+    capacity = (mappings_size - mappings_header) / sizeof(*mappings->mappings);
+    mappings->generation = 0;
+    mappings->mapping_count = 0;
+    mappings->page_size = page_size;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if (!phys_pool.va_map || phys_pool.file_backed || phys_pool.va_map_overflow)
+    {
+        status = STATUS_NOT_SUPPORTED;
+        goto done;
+    }
+
+    changed = generation != phys_pool.mapping_generation;
+    for (i = 0; i < frame_count; ++i)
+    {
+        UINT32 frame = query->frames[i];
+        if (frame <= previous || frame >= phys_pool.total_pages || !phys_pool.pins[frame]) goto done;
+        previous = frame;
+        if (!changed) continue;
+        for (key = phys_pool.alias_heads[frame]; key; )
+        {
+            const struct phys_va_entry *entry = phys_va_slot_locked( key );
+            if (count < capacity)
+            {
+                mappings->mappings[count].address = key << page_shift;
+                mappings->mappings[count].frame = frame;
+                mappings->mappings[count].pages = entry->valid_pages;
+            }
+            ++count;
+            key = entry->next_alias;
+        }
+    }
+    mappings->mapping_count = count;
+    if (count > capacity)
+        status = STATUS_BUFFER_TOO_SMALL;
+    else
+    {
+        mappings->generation = phys_pool.mapping_generation;
+        status = STATUS_SUCCESS;
+    }
+done:
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return status;
+}
+
 static void phys_va_forget_range_locked( const void *base, SIZE_T size )
 {
     UINT_PTR start = (UINT_PTR)base, end = start + size, frame;
@@ -7698,9 +7791,12 @@ static void phys_va_forget_range_locked( const void *base, SIZE_T size )
         struct phys_va_entry *entry = phys_va_slot_locked( frame >> page_shift );
         unsigned int lo = (max( start, frame ) - frame) >> page_shift;
         unsigned int hi = (min( end - frame, phys_pool.frame_size ) + page_mask) >> page_shift;
+        unsigned int mask = (1u << hi) - (1u << lo);
         if (!entry || !entry->key) continue;
-        entry->valid_pages &= ~((1u << hi) - (1u << lo));
+        if (!(entry->valid_pages & mask)) continue;
+        entry->valid_pages &= ~mask;
         if (!entry->valid_pages) phys_va_map_del_locked( (void *)frame );
+        else ++phys_pool.mapping_generation;
     }
 }
 
@@ -7770,6 +7866,7 @@ static NTSTATUS ensure_phys_pool_locked(void)
         }
     }
     else if ((phys_pool.fd = create_phys_backing_fd( size )) == -1) return STATUS_NO_MEMORY;
+    wine_rb_init( &phys_pool.aliases, phys_alias_compare );
     if (!phys_pool.va_map)
     {
         void *m = anon_mmap_alloc( GAMEOS_VA_MAP_CAP * sizeof(struct phys_va_entry), PROT_READ | PROT_WRITE );
@@ -7938,6 +8035,7 @@ NTSTATUS gameos_free_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PTR
                     /* Mark the guest allocation freed. Reclaim any pinned
                      * backing when the last alias releases it. */
                     phys_pool.bitmap[word] &= ~bit;
+                    if (phys_pool.pins[idx]) ++phys_pool.mapping_generation;
                     if (phys_pool.file_backed) phys_pool.next_hint = min( phys_pool.next_hint, idx );
                     if (phys_pool.allocated_pages) phys_pool.allocated_pages--;
                     freed++;

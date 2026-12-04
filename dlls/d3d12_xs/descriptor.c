@@ -551,7 +551,7 @@ static bool xs_create_staged_buf_srv(struct xs_device *dev, UINT64 src_va, UINT6
         UINT32 comp_map, D3D12_CPU_DESCRIPTOR_HANDLE host_dst, UINT32 *out_sub_off,
         struct xs_typed_view *out_view, UINT8 *out_tclass,
         UINT64 prev_va, UINT32 prev_sz, bool *out_unchanged,
-        UINT64 *out_staged_va, UINT32 *out_staged_sz)
+        UINT64 *out_staged_va, UINT32 *out_staged_sz, UINT32 *out_va_generation)
 {
     UINT64 stage_bytes = min(byte_len, XS_BUFFER_SRV_STAGE_LIMIT);
     UINT64 staged_off;
@@ -560,6 +560,7 @@ static bool xs_create_staged_buf_srv(struct xs_device *dev, UINT64 src_va, UINT6
     ID3D12Resource *backing;
     D3D12_SHADER_RESOURCE_VIEW_DESC sdesc;
     UINT8 tclass;
+    UINT64 va_generation;
 
     if (out_sub_off) *out_sub_off = 0;
     if (out_view) *out_view = (struct xs_typed_view){0};
@@ -567,10 +568,12 @@ static bool xs_create_staged_buf_srv(struct xs_device *dev, UINT64 src_va, UINT6
     if (out_unchanged) *out_unchanged = false;
     if (out_staged_va) *out_staged_va = 0;
     if (out_staged_sz) *out_staged_sz = 0;
+    if (out_va_generation) *out_va_generation = 0;
     if (!dev || !src_va || !byte_len)
         return false;
 
     /* A transient mirror can only back the staged bytes. A native buffer can back the full view. */
+    va_generation = out_va_generation ? ReadAcquire64(&dev->va_index.change) : 0;
     staged_va = xs_va_to_host_sized_mirror(dev, src_va, stage_bytes);
     if (!staged_va) return false;
     if (dev->transient_buf && staged_va >= dev->transient_gpu_va
@@ -587,6 +590,14 @@ static bool xs_create_staged_buf_srv(struct xs_device *dev, UINT64 src_va, UINT6
                 || staged_off >= res->desc.Width || res->host_va + staged_off != staged_va)
             return false;
         backing = res->host_res;
+        /* Record the generation only if future visits have no CPU bytes to
+         * restage and no tail whose guest readability can change. */
+        if (va_generation && va_generation <= UINT_MAX && !(va_generation & 1)
+                && byte_len <= res->desc.Width - staged_off
+                && (!res->is_placed_x || !res->cpu_ptr
+                    || (!res->mapped_upload_ptr && (res->uav_buf_shadow || res->sparse)))
+                && va_generation == ReadAcquire64(&dev->va_index.change))
+            *out_va_generation = va_generation;
         byte_len = min(byte_len, res->desc.Width - staged_off);
     }
 
@@ -903,10 +914,12 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
         UINT32 flags = stride ? 0u : D3D12_BUFFER_SRV_FLAG_RAW;
         bool same = de->kind == XS_DESC_SRV && de->is_buf_srv && !de->mirrored_src_heap_id
                 && de->gpu_va == va && de->size_bytes == size && de->srv_stride == stride
+                && de->buffer_records == dw[2] && de->format == fmt && de->srv_buf_flags == flags
+                && de->srv_comp_map == D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
                 && de->staged_host_idx == host_idx && de->staged_pool_gen == cur_pool_gen && cur_pool_gen;
         UINT64 staged = 0;
         struct xs_resource *stable = NULL, *registered;
-        UINT32 staged_size = 0, sub = 0, gen = de->gen;
+        UINT32 staged_size = 0, native_va_generation = 0, sub = 0, gen = de->gen;
         D3D12_CPU_DESCRIPTOR_HANDLE dst = {dst_heap->host_cpu_start.ptr + (SIZE_T)host_idx * dst_heap->host_inc};
         bool unchanged = false;
         bool persistent;
@@ -918,8 +931,15 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
             stable_raw = !e || strcmp(e, "0");
         }
         persistent = stable_raw && dst_heap->ring_pt && idx < XS_DESC_RING_BASE && size && !(size & 3);
-        if (same && !restage_live && !persistent) return;
-        if (same && de->res && de->res->sparse) return;
+        if (same)
+        {
+            if (de->native_srv_va_generation)
+            {
+                if (de->native_srv_va_generation == ReadAcquire64(&dev->va_index.change)) return;
+            }
+            else if (!restage_live && !persistent) return;
+            if (de->res && de->res->sparse) return;
+        }
         registered = (dev->sparse || persistent) ? xs_va_lookup(dev, va, NULL) : NULL;
         if (xs_sparse_srv_crosses_buffer(registered, va, size))
             stable = xs_resource_get_or_create_sparse_srv(dev, va, size);
@@ -955,7 +975,7 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
         }
         else if (!xs_create_staged_buf_srv(dev, va, size, fmt, stride, flags, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                 dst, &sub, NULL, NULL, same ? de->staged_host_va : 0, de->staged_host_sz,
-                &unchanged, &staged, &staged_size))
+                &unchanged, &staged, &staged_size, &native_va_generation))
         {
             D3D12_SHADER_RESOURCE_VIEW_DESC null_view = {0};
             null_view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
@@ -965,7 +985,11 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
             null_view.Buffer.NumElements = 1;
             ID3D12Device2_CreateShaderResourceView(dev->host_dev, NULL, &null_view, dst);
         }
-        if (unchanged) return;
+        if (unchanged)
+        {
+            de->native_srv_va_generation = native_va_generation;
+            return;
+        }
         memset(de, 0, sizeof(*de));
         de->gen = gen;
         de->kind = XS_DESC_SRV;
@@ -986,6 +1010,7 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
         de->staged_host_sz = staged_size;
         de->staged_host_idx = host_idx;
         de->staged_pool_gen = cur_pool_gen;
+        de->native_srv_va_generation = native_va_generation;
         xs_desc_set_slot_meta(dst_heap, host_idx, de->slot_meta, de->buffer_records);
         if (stable) IUnknown_Release((IUnknown *)stable);
         return;
@@ -1096,7 +1121,7 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
                     if (xs_create_staged_buf_srv(dev, de->gpu_va, de->size_bytes, de->format,
                             de->srv_stride, de->srv_buf_flags, de->srv_comp_map, hdst, &sub_off,
                             &view, &tclass, prev_va, de->staged_host_sz,
-                            &unchanged, &new_va, &new_sz))
+                            &unchanged, &new_va, &new_sz, NULL))
                     {
                         if (unchanged)
                             return;
@@ -1171,7 +1196,7 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
                             se->srv_stride, se->srv_buf_flags, se->srv_comp_map, hdst, &restaged_sub_off,
                             &restaged_view, &restaged_tclass,
                             can_reuse_srv ? de->staged_host_va : 0, de->staged_host_sz,
-                            &unchanged, &new_staged_va, &new_staged_sz))
+                            &unchanged, &new_staged_va, &new_staged_sz, NULL))
                     {
                         /* Live CPU bytes of placed buffer SRV freshly staged (or unchanged in-place) */
                         did_restage = !unchanged;
@@ -1198,6 +1223,7 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
                 }
                 de->kind = se->kind;
                 de->persistent_raw_srv = false;
+                de->native_srv_va_generation = 0;
                 de->res = se->res;
                 de->gpu_va = se->gpu_va;
                 de->size_bytes = se->size_bytes;
@@ -2606,6 +2632,7 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
     h->entries[idx].staged_host_sz = 0;
     h->entries[idx].staged_host_idx = 0;
     h->entries[idx].staged_pool_gen = 0;
+    h->entries[idx].native_srv_va_generation = 0;
     if (pdesc && pdesc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER)
     {
         UINT32 elem_bytes = pdesc->Buffer.StructureByteStride;
@@ -2724,7 +2751,7 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
                     pdesc->Buffer.StructureByteStride, pdesc->Buffer.Flags,
                     pdesc->Shader4ComponentMapping, host_dst, &srv_sub_off,
                     &typed_view, &srv_tclass,
-                    0, 0, NULL, &staged_va, &staged_sz);
+                    0, 0, NULL, &staged_va, &staged_sz, NULL);
             if (staged && staged_va)
             {
                 h->entries[idx].staged_host_va = staged_va;

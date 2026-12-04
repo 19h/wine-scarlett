@@ -340,6 +340,7 @@ struct xs_desc_entry
     UINT32              mirrored_src_gen;
     bool                is_buf_srv;
     bool                persistent_raw_srv;
+    UINT32              native_srv_va_generation; /* zero unless the full inline SRV uses a registered host buffer */
     UINT64              srv_first_elem;
     UINT32              srv_num_elems;
     UINT32              srv_stride;

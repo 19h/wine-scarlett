@@ -5815,6 +5815,65 @@ static UINT32 emit_guest_trig(struct spv_ctx *c, UINT32 source, bool cosine)
     return emit_nonfinite_result(c, source, result);
 }
 
+static UINT32 emit_guest_norm16(struct spv_ctx *c, UINT16 op, UINT32 literal,
+        bool high, bool absolute, bool negate, bool signed_result)
+{
+    static const UINT16 inline_float[] = {0x3800, 0xb800, 0x3c00, 0xbc00,
+            0x4000, 0xc000, 0x4400, 0xc400, 0x3118};
+    UINT32 zero = const_u32(c, 0), one = const_u32(c, 1);
+    UINT32 scale = const_u32(c, signed_result ? 32767 : 65535);
+    UINT32 bits, negative, magnitude, exponent, fraction, subnormal;
+    UINT32 mantissa, shift, product, quotient, remainder, halfway, odd, round_up, clamp;
+
+    if (op >= 240 && op < 240 + ARRAY_SIZE(inline_float))
+        bits = const_u32(c, inline_float[op - 240]);
+    else
+    {
+        bits = rd_op_u32(c, op, literal);
+        if (high)
+            bits = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, bits, const_u32(c, 16));
+        bits = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, bits, const_u32(c, 0xffffu));
+    }
+    if (absolute)
+        bits = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, bits, const_u32(c, 0x7fffu));
+    if (negate)
+        bits = emit_binop(c, SpvOpBitwiseXor, c->t_u32, bits, const_u32(c, 0x8000u));
+
+    negative = emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, bits, const_u32(c, 0x8000u));
+    magnitude = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, bits, const_u32(c, 0x7fffu));
+    exponent = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, magnitude, const_u32(c, 10));
+    fraction = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, magnitude, const_u32(c, 0x3ffu));
+    subnormal = emit_binop(c, SpvOpIEqual, c->t_bool, exponent, zero);
+    mantissa = emit_binop(c, SpvOpBitwiseOr, c->t_u32, fraction, const_u32(c, 0x400u));
+    mantissa = emit_triop(c, SpvOpSelect, c->t_u32, subnormal, fraction, mantissa);
+
+    /* For |x| < 1, |x| = mantissa / 2^shift. Bound the shift for
+     * saturated inputs too, since SPIR-V still evaluates their product. */
+    exponent = emit_glsl2(c, GLSLstd450UMax, c->t_u32, exponent, one);
+    exponent = emit_glsl2(c, GLSLstd450UMin, c->t_u32, exponent, const_u32(c, 14));
+    shift = emit_binop(c, SpvOpISub, c->t_u32, const_u32(c, 25), exponent);
+    product = emit_binop(c, SpvOpIMul, c->t_u32, mantissa, scale);
+    quotient = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, product, shift);
+    remainder = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, quotient, shift);
+    remainder = emit_binop(c, SpvOpISub, c->t_u32, product, remainder);
+    halfway = emit_binop(c, SpvOpISub, c->t_u32, shift, one);
+    halfway = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, one, halfway);
+    /* With an odd quotient, moving the tie threshold down by one
+     * includes equality in the round-up case. */
+    odd = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, quotient, one);
+    halfway = emit_binop(c, SpvOpISub, c->t_u32, halfway, odd);
+    round_up = emit_binop(c, SpvOpUGreaterThan, c->t_bool, remainder, halfway);
+    quotient = emit_binop(c, SpvOpIAdd, c->t_u32, quotient,
+            emit_triop(c, SpvOpSelect, c->t_u32, round_up, one, zero));
+
+    clamp = emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, magnitude, const_u32(c, 0x3c00u));
+    quotient = emit_triop(c, SpvOpSelect, c->t_u32, clamp, scale, quotient);
+    clamp = emit_binop(c, SpvOpUGreaterThan, c->t_bool, magnitude, const_u32(c, 0x7c00u));
+    quotient = emit_triop(c, SpvOpSelect, c->t_u32, clamp, zero, quotient);
+    return emit_triop(c, SpvOpSelect, c->t_u32, negative,
+            signed_result ? emit_binop(c, SpvOpISub, c->t_u32, zero, quotient) : zero, quotient);
+}
+
 static void emit_vop1_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 src0,
         UINT32 lit, UINT8 abs_m, UINT8 neg_m, UINT8 omod, bool clamp, UINT8 op_sel,
         const struct xs_gfx10_inst *in)
@@ -6157,17 +6216,9 @@ static void emit_vop1_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sr
         fa = rd_op_f16(c, src0, lit, !!(op_sel & 1), !!(abs_m & 1), !!(neg_m & 1));
         wr_v_f16_half(c, dst_v, apply_f32_omod_clamp(c, emit_guest_trig(c, fa, true), omod, clamp), !!(op_sel & 8));
         break;
-    case 0x63u: /* v_cvt_norm_i16_f16 */
-        fa = emit_glsl3(c, GLSLstd450FClamp, c->t_f32, rd_op_f16(c, src0, lit, !!(op_sel & 1), !!(abs_m & 1), !!(neg_m & 1)),
-                const_f32_bits(c, 0xbf800000u), const_f32_bits(c, 0x3f800000u));
-        fa = emit_glsl1(c, GLSLstd450RoundEven, c->t_f32, emit_binop(c, SpvOpFMul, c->t_f32, fa, const_f32_bits(c, 0x46fffe00u))); /* * 32767.0f */
-        wr_v_u16_half(c, dst_v, emit_bitcast(c, c->t_u32, emit_unop(c, SpvOpConvertFToS, c->t_i32, fa)), !!(op_sel & 8));
-        break;
-    case 0x64u: /* v_cvt_norm_u16_f16 */
-        fa = emit_glsl3(c, GLSLstd450FClamp, c->t_f32, rd_op_f16(c, src0, lit, !!(op_sel & 1), !!(abs_m & 1), !!(neg_m & 1)),
-                const_f32_bits(c, 0x00000000u), const_f32_bits(c, 0x3f800000u));
-        fa = emit_glsl1(c, GLSLstd450RoundEven, c->t_f32, emit_binop(c, SpvOpFMul, c->t_f32, fa, const_f32_bits(c, 0x477fff00u))); /* * 65535.0f */
-        wr_v_u16_half(c, dst_v, emit_unop(c, SpvOpConvertFToU, c->t_u32, fa), !!(op_sel & 8));
+    case 0x63u: case 0x64u: /* v_cvt_norm_i16_f16 / v_cvt_norm_u16_f16 */
+        r = emit_guest_norm16(c, src0, lit, !!(op_sel & 1), !!(abs_m & 1), !!(neg_m & 1), op == 0x63u);
+        wr_v_u16_half(c, dst_v, r, !!(op_sel & 8));
         break;
     case 0x65u: /* v_swap_b32 */
         if (src0 >= GFX10_OP_VGPR0)

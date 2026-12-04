@@ -2139,6 +2139,7 @@ static HRESULT d3d12_resource_init(struct d3d12_resource *resource, struct d3d12
         const D3D12_RESOURCE_DESC1 *desc, D3D12_RESOURCE_STATES initial_state,
         const D3D12_CLEAR_VALUE *optimized_clear_value, VkBufferCreateFlags buffer_flags)
 {
+    D3D12_RESOURCE_DESC1 buffer_desc;
     HRESULT hr;
 
     resource->ID3D12Resource2_iface.lpVtbl = &d3d12_resource_vtbl;
@@ -2187,8 +2188,12 @@ static HRESULT d3d12_resource_init(struct d3d12_resource *resource, struct d3d12
     switch (desc->Dimension)
     {
         case D3D12_RESOURCE_DIMENSION_BUFFER:
+            buffer_desc = resource->desc;
+            if (buffer_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT)
+                buffer_desc.Width = align(resource->buffer_offset + desc->Width,
+                        D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES);
             if (FAILED(hr = vkd3d_create_buffer_ex(device, heap_properties, heap_flags,
-                    &resource->desc, !!resource->host_allocation, buffer_flags, &resource->u.vk_buffer)))
+                    &buffer_desc, !!resource->host_allocation, buffer_flags, &resource->u.vk_buffer)))
                 return hr;
             if (!(resource->gpu_address = vkd3d_gpu_va_allocator_allocate(&device->gpu_va_allocator,
                     desc->Alignment ? desc->Alignment : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
@@ -2240,7 +2245,7 @@ static HRESULT d3d12_resource_create(struct d3d12_device *device,
         const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
         const D3D12_RESOURCE_DESC1 *desc, D3D12_RESOURCE_STATES initial_state,
         const D3D12_CLEAR_VALUE *optimized_clear_value, void *host_allocation,
-        VkBufferCreateFlags buffer_flags, struct d3d12_resource **resource)
+        VkBufferCreateFlags buffer_flags, uint64_t buffer_offset, struct d3d12_resource **resource)
 {
     struct d3d12_resource *object;
     HRESULT hr;
@@ -2249,6 +2254,7 @@ static HRESULT d3d12_resource_create(struct d3d12_device *device,
         return E_OUTOFMEMORY;
 
     object->host_allocation = host_allocation;
+    object->buffer_offset = buffer_offset;
     if (FAILED(hr = d3d12_resource_init(object, device, heap_properties, heap_flags,
             desc, initial_state, optimized_clear_value, buffer_flags)))
     {
@@ -2296,7 +2302,7 @@ HRESULT d3d12_committed_resource_create(struct d3d12_device *device,
         FIXME("Protected session is not supported.\n");
 
     if (FAILED(hr = d3d12_resource_create(device, heap_properties, heap_flags,
-            desc, initial_state, optimized_clear_value, NULL, 0, &object)))
+            desc, initial_state, optimized_clear_value, NULL, 0, 0, &object)))
         return hr;
 
     if (FAILED(hr = vkd3d_allocate_resource_memory(device, object, heap_properties, heap_flags)))
@@ -2389,7 +2395,7 @@ HRESULT d3d12_placed_resource_create(struct d3d12_device *device, struct d3d12_h
     HRESULT hr;
 
     if (FAILED(hr = d3d12_resource_create(device, &heap->desc.Properties, heap->desc.Flags,
-            desc, initial_state, optimized_clear_value, NULL, 0, &object)))
+            desc, initial_state, optimized_clear_value, NULL, 0, 0, &object)))
         return hr;
 
     if (FAILED(hr = vkd3d_bind_heap_memory(device, object, heap, heap_offset)))
@@ -2413,7 +2419,7 @@ HRESULT d3d12_reserved_resource_create(struct d3d12_device *device,
     HRESULT hr;
 
     if (FAILED(hr = d3d12_resource_create(device, NULL, 0,
-            desc, initial_state, optimized_clear_value, NULL, 0, &object)))
+            desc, initial_state, optimized_clear_value, NULL, 0, 0, &object)))
         return hr;
 
     if (!d3d12_resource_init_tiles(object, device))
@@ -2456,7 +2462,7 @@ HRESULT vkd3d_create_host_buffer(ID3D12Device *iface, void *address, uint64_t si
     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     if (FAILED(hr = d3d12_resource_create(device, &heap, D3D12_HEAP_FLAG_NONE, &desc,
-            D3D12_RESOURCE_STATE_COMMON, NULL, address, 0, &resource)))
+            D3D12_RESOURCE_STATE_COMMON, NULL, address, 0, 0, &resource)))
         return hr;
     if (FAILED(hr = vkd3d_allocate_resource_memory(device, resource, &heap, D3D12_HEAP_FLAG_NONE)))
     {
@@ -2523,8 +2529,25 @@ HRESULT vkd3d_create_image_resource(ID3D12Device *device,
 HRESULT vkd3d_create_sparse_buffer(ID3D12Device *iface, uint64_t size,
         struct vkd3d_sparse_buffer *sparse, ID3D12Resource **out)
 {
+    if (size % D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES)
+    {
+        if (out && sparse)
+        {
+            *out = NULL;
+            memset(sparse, 0, sizeof(*sparse));
+        }
+        return E_INVALIDARG;
+    }
+    return vkd3d_create_sparse_buffer_window(iface, size, 0, sparse, out);
+}
+
+HRESULT vkd3d_create_sparse_buffer_window(ID3D12Device *iface, uint64_t size, uint64_t offset,
+        struct vkd3d_sparse_buffer *sparse, ID3D12Resource **out)
+{
     const VkBufferCreateFlags flags = VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT | VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
+    const uint64_t tile_size = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
     const struct vkd3d_vk_device_procs *vk_procs;
+    const VkPhysicalDeviceLimits *limits;
     D3D12_RESOURCE_DESC1 desc = {0};
     VkMemoryRequirements requirements;
     struct d3d12_resource *resource;
@@ -2534,11 +2557,17 @@ HRESULT vkd3d_create_sparse_buffer(ID3D12Device *iface, uint64_t size,
     if (!out || !sparse) return E_INVALIDARG;
     *out = NULL;
     memset(sparse, 0, sizeof(*sparse));
-    if (!iface || !size || size % D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES) return E_INVALIDARG;
+    if (!iface || !size || offset >= tile_size || size > UINT64_MAX - offset - (tile_size - 1))
+        return E_INVALIDARG;
 
     device = unsafe_impl_from_ID3D12Device9((ID3D12Device9 *)iface);
     vk_procs = &device->vk_procs;
     if (!device->vk_info.sparse_buffer_aliasing || !vk_procs->vkQueueBindSparse)
+        return DXGI_ERROR_UNSUPPORTED;
+    limits = &device->vk_info.device_limits;
+    if (offset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT
+            || offset % limits->minUniformBufferOffsetAlignment
+            || offset % limits->minTexelBufferOffsetAlignment)
         return DXGI_ERROR_UNSUPPORTED;
 
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -2547,17 +2576,19 @@ HRESULT vkd3d_create_sparse_buffer(ID3D12Device *iface, uint64_t size,
     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     if (FAILED(hr = d3d12_resource_create(device, NULL, D3D12_HEAP_FLAG_NONE, &desc,
-            D3D12_RESOURCE_STATE_COMMON, NULL, NULL, flags, &resource)))
+            D3D12_RESOURCE_STATE_COMMON, NULL, NULL, flags, offset, &resource)))
         return hr;
 
     VK_CALL(vkGetBufferMemoryRequirements(device->vk_device, resource->u.vk_buffer, &requirements));
-    if (D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES % requirements.alignment)
+    if (tile_size % requirements.alignment)
     {
         d3d12_resource_Release(&resource->ID3D12Resource2_iface);
         return DXGI_ERROR_UNSUPPORTED;
     }
     sparse->buffer = resource->u.vk_buffer;
     sparse->requirements = requirements;
+    if (offset || size % tile_size)
+        resource->flags |= VKD3D_RESOURCE_SPARSE_WINDOW;
     *out = (ID3D12Resource *)&resource->ID3D12Resource2_iface;
     return S_OK;
 }
@@ -3243,6 +3274,7 @@ static bool vkd3d_create_buffer_view_for_resource(struct d3d12_device *device,
             byte_size = (width - byte_off) / texel * texel;
         if (!byte_size)
             return vkd3d_create_buffer_view(device, magic, VK_NULL_HANDLE, format, 0, 0, view);
+        byte_off += resource->buffer_offset;
         resource->flags |= VKD3D_RESOURCE_BUFFER_VIEWS;
         if (!resource->view_serial)
         {
@@ -3623,6 +3655,7 @@ void d3d12_desc_create_cbv(struct d3d12_desc *descriptor,
         buffer_info->buffer = resource->u.vk_buffer;
         buffer_info->offset = desc->BufferLocation - resource->gpu_address;
         buffer_info->range = min(desc->SizeInBytes, resource->desc.Width - buffer_info->offset);
+        buffer_info->offset += resource->buffer_offset;
     }
     else
     {
@@ -3970,7 +4003,8 @@ static void vkd3d_create_buffer_uav(struct d3d12_desc *descriptor, struct d3d12_
 
         format = vkd3d_get_format(device, DXGI_FORMAT_R32_UINT, false);
         if (!vkd3d_create_vk_buffer_view(device, counter_resource->u.vk_buffer, format,
-                desc->u.Buffer.CounterOffsetInBytes, sizeof(uint32_t), &view->v.vk_counter_view))
+                counter_resource->buffer_offset + desc->u.Buffer.CounterOffsetInBytes,
+                sizeof(uint32_t), &view->v.vk_counter_view))
         {
             WARN("Failed to create counter buffer view.\n");
             view->v.vk_counter_view = VK_NULL_HANDLE;
@@ -4141,6 +4175,10 @@ bool vkd3d_create_raw_buffer_view(struct d3d12_device *device,
                 ERR("ROOT_VIEW va %#"PRIx64" resource %p base %#"PRIx64" width %#"PRIx64" offset %#"PRIx64" remaining %#"PRIx64".\n",
                         gpu_address, resource, resource->gpu_address, resource->desc.Width, offset, remaining);
         }
+        if (remaining < 4 && (resource->flags & VKD3D_RESOURCE_SPARSE_WINDOW) && !device->vk_info.EXT_robustness2)
+            return vkd3d_create_vk_buffer_view(device, parameter_type == D3D12_ROOT_PARAMETER_TYPE_UAV
+                    ? device->null_resources.vk_storage_buffer : device->null_resources.vk_buffer,
+                    format, 0, VK_WHOLE_SIZE, vk_buffer_view);
         if (remaining < 4 && device->vk_info.EXT_robustness2)
         {
             *vk_buffer_view = VK_NULL_HANDLE; /* entirely out of range: null descriptor */
@@ -4148,9 +4186,10 @@ bool vkd3d_create_raw_buffer_view(struct d3d12_device *device,
         }
         if (remaining > max_bytes)
             range = max_bytes;
-        else if ((remaining & 3) && remaining >= 4)
+        else if (remaining >= 4 && ((remaining & 3) || (resource->flags & VKD3D_RESOURCE_SPARSE_WINDOW)))
             range = remaining & ~(VkDeviceSize)3;
-        return vkd3d_create_vk_buffer_view(device, resource->u.vk_buffer, format, offset, range, vk_buffer_view);
+        return vkd3d_create_vk_buffer_view(device, resource->u.vk_buffer, format,
+                resource->buffer_offset + offset, range, vk_buffer_view);
     }
 }
 

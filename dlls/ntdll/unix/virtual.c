@@ -7584,8 +7584,10 @@ static void release_phys_alias_locked( struct phys_alias *alias )
     free( alias );
 }
 
-NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args )
+NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args,
+                              struct gameos_physical_frame_map *map, ULONG map_size )
 {
+    const SIZE_T header_size = offsetof( struct gameos_physical_frame_map, frames );
     struct phys_alias *alias, **p;
     SIZE_T frame_size, count, size, i;
     UINT_PTR address = args->address;
@@ -7610,6 +7612,16 @@ NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args )
         goto done;
     }
     args->base = args->mapped_size = args->offset = args->cookie = 0;
+    if (map_size && !map) goto done;
+    if (map)
+    {
+        if (map_size < header_size)
+        {
+            status = STATUS_BUFFER_TOO_SMALL;
+            goto done;
+        }
+        map->frame_size = map->frame_count = 0;
+    }
     if (phys_pool.file_backed)
     {
         /* File-backed pages use the normal snapshot/upload path. */
@@ -7620,6 +7632,13 @@ NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args )
             || args->size > (UINT64)phys_pool.total_pages * frame_size) goto done;
     count = 1 + (((address & (frame_size - 1)) + args->size - 1) / frame_size);
     if (count > phys_pool.total_pages || count > ~(SIZE_T)0 / frame_size) goto done;
+    if (map && count > (map_size - header_size) / sizeof(*map->frames))
+    {
+        map->frame_size = frame_size;
+        map->frame_count = count;
+        status = STATUS_BUFFER_TOO_SMALL;
+        goto done;
+    }
     size = count * frame_size;
     status = STATUS_NO_MEMORY;
     if (!(alias = malloc( sizeof(*alias) + count * sizeof(*alias->frames) ))) goto done;
@@ -7658,6 +7677,12 @@ NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args )
     args->mapped_size = size;
     args->offset = address & (frame_size - 1);
     args->cookie = alias->cookie;
+    if (map)
+    {
+        map->frame_size = frame_size;
+        map->frame_count = count;
+        memcpy( map->frames, alias->frames, count * sizeof(*map->frames) );
+    }
     status = STATUS_SUCCESS;
 done:
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );

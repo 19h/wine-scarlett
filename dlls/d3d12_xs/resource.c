@@ -184,10 +184,17 @@ static UINT32 xs_vai_alloc_ent(struct xs_va_index *ix)
     if (ix->ent_count + 1 >= ix->ent_cap)
     {
         UINT32 nc = ix->ent_cap ? ix->ent_cap * 2 : 65536;
-        struct xs_va_index_ent *n = ix->ents ? HeapReAlloc(GetProcessHeap(), 0, ix->ents, (SIZE_T)nc * sizeof(*n))
-                : HeapAlloc(GetProcessHeap(), 0, (SIZE_T)nc * sizeof(*n));
+        struct xs_va_index_ent *n = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)nc * sizeof(*n));
         if (!n) return 0;
+        /* The old array stays allocated: a lockless reader may still be walking it. The growth doubles, so
+         * what is kept is less than the live array. */
+        if (ix->ents) memcpy(n, ix->ents, (SIZE_T)ix->ent_count * sizeof(*n));
+        /* readers that see the new array must also see its contents */
+        MemoryBarrier();
+        ix->ent_cap = 0;
+        MemoryBarrier();
         ix->ents = n;
+        MemoryBarrier();
         ix->ent_cap = nc;
         if (!ix->ent_count) ix->ent_count = 1; /* slot 0 is the chain terminator */
     }
@@ -206,11 +213,17 @@ static UINT32 xs_vai_alloc_ent(struct xs_va_index *ix)
 static bool xs_vai_insert(struct xs_va_index *ix, UINT64 base, UINT64 size, struct xs_resource *res, UINT64 seq)
 {
     UINT32 *head;
+    bool ok = true;
     if (!size || !xs_vai_ensure(ix)) return false;
+    InterlockedIncrement64(&ix->change);
     XS_VAI_FOR_BUCKETS(ix, base, size, head)
     {
         UINT32 e = xs_vai_alloc_ent(ix);
-        if (!e) return false;
+        if (!e)
+        {
+            ok = false;
+            break;
+        }
         ix->ents[e].base = base;
         ix->ents[e].size = size;
         ix->ents[e].res = res;
@@ -218,13 +231,15 @@ static bool xs_vai_insert(struct xs_va_index *ix, UINT64 base, UINT64 size, stru
         ix->ents[e].next = *head;
         *head = e;
     }
-    return true;
+    InterlockedIncrement64(&ix->change);
+    return ok;
 }
 
 static void xs_vai_remove(struct xs_va_index *ix, UINT64 base, UINT64 size, struct xs_resource *res, UINT64 seq)
 {
     UINT32 *head;
     if (!size || !ix->small_heads) return;
+    InterlockedIncrement64(&ix->change);
     XS_VAI_FOR_BUCKETS(ix, base, size, head)
     {
         UINT32 *link = head, e;
@@ -241,6 +256,59 @@ static void xs_vai_remove(struct xs_va_index *ix, UINT64 base, UINT64 size, stru
             link = &ix->ents[e].next;
         }
     }
+    InterlockedIncrement64(&ix->change);
+}
+
+/* Newest registered range containing va, without the lock: a seqlock read. A walk that raced a writer may follow
+ * stale links, so every index is bounded and the walk length is capped; such a walk is retried, and after a few
+ * the lock is taken. ents is never freed while the index lives (see xs_vai_alloc_ent). */
+static bool xs_vai_find_lockless(struct xs_va_index *ix, UINT64 va, UINT64 *offset_out, struct xs_resource **out)
+{
+    UINT32 attempt;
+
+    for (attempt = 0; attempt < 4; ++attempt)
+    {
+        const struct xs_va_index_ent *ents, *best = NULL;
+        UINT32 heads[3], k, e, cap, steps = 0;
+        UINT64 best_off = 0;
+        struct xs_resource *res = NULL;
+        LONG64 before = ReadAcquire64(&ix->change);
+        bool torn = false;
+
+        if (before & 1) { YieldProcessor(); continue; }
+        if (!ix->small_heads) return false;
+        /* the capacity first: a grown array is published before its capacity (xs_vai_alloc_ent) */
+        cap = *(volatile const UINT32 *)&ix->ent_cap;
+        MemoryBarrier();
+        ents = *(struct xs_va_index_ent *const volatile *)&ix->ents;
+        if (!cap || !ents) continue;
+        heads[0] = ReadNoFence((const LONG *)&ix->small_heads[xs_vai_hash(va >> 16, XS_VAI_SMALL_BITS)]);
+        heads[1] = ReadNoFence((const LONG *)&ix->large_heads[xs_vai_hash(va >> 24, XS_VAI_LARGE_BITS)]);
+        heads[2] = ReadNoFence((const LONG *)&ix->huge_head);
+        for (k = 0; k < 3 && !torn; ++k)
+            for (e = heads[k]; e; e = ((volatile const struct xs_va_index_ent *)ents)[e].next)
+            {
+                const volatile struct xs_va_index_ent *n;
+                UINT64 base, size, seq;
+                if (e >= cap || ++steps > 65536) { torn = true; break; }
+                n = (const volatile struct xs_va_index_ent *)&ents[e];
+                base = n->base;
+                size = n->size;
+                seq = n->seq;
+                if (va - base < size && (!best || seq > best->seq))
+                {
+                    best = (const struct xs_va_index_ent *)n;
+                    res = n->res;
+                    best_off = va - base;
+                }
+            }
+        MemoryBarrier();
+        if (torn || ReadAcquire64(&ix->change) != before) continue;
+        if (best && offset_out) *offset_out = best_off;
+        *out = res;
+        return true;
+    }
+    return false;
 }
 
 /* Newest registered range containing va (shared lock only). */
@@ -250,6 +318,7 @@ static struct xs_resource *xs_vai_find(struct xs_va_index *ix, UINT64 va, UINT64
     struct xs_resource *res = NULL;
     UINT32 heads[3], k, e;
 
+    if (xs_vai_find_lockless(ix, va, offset_out, &res)) return res;
     AcquireSRWLockShared(&ix->lock);
     if (ix->small_heads)
     {

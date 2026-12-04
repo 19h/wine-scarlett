@@ -24,6 +24,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
 #define XS_SPARSE_TILE 65536u
 #define XS_SPARSE_BANK_TILES 1024u
+#define XS_SPARSE_BANK_WORDS (XS_SPARSE_BANK_TILES / 64)
 #define XS_SPARSE_BANK_SIZE (XS_SPARSE_BANK_TILES * XS_SPARSE_TILE)
 #define XS_SPARSE_FRAME_COUNT 262144u
 #define XS_SPARSE_CPU_PAGE 4096u
@@ -53,6 +54,9 @@ struct xs_sparse_bank
     BYTE *shadow;
     struct xs_sparse_slot *free;
     UINT32 used;
+    UINT64 active[XS_SPARSE_BANK_WORDS];
+    UINT64 scan[XS_SPARSE_BANK_WORDS];
+    UINT64 dirty[XS_SPARSE_BANK_WORDS];
     struct xs_sparse_slot slots[XS_SPARSE_BANK_TILES];
 };
 
@@ -86,7 +90,7 @@ struct xs_sparse_state
     struct gameos_physical_alias_batch *alias_batch;
     UINT32 alias_capacity;
     bool alias_batch_valid, alias_batch_unavailable;
-    bool frames_changed, watch_plan_valid;
+    bool frames_changed, sources_changed, watch_plan_valid, write_delta_unavailable;
     struct gameos_physical_mapping_query *watch_query;
     struct gameos_physical_mappings *watch_mappings;
     struct gameos_physical_mapping *last_mappings;
@@ -306,6 +310,7 @@ static struct xs_sparse_slot *xs_sparse_get_slot(struct xs_device *dev,
     slot->frame = frame;
     slot->allocation = tile->allocation;
     slot->refs = 1;
+    slot->unwatched = 0;
     slot->initialized = false;
     slot->needs_scan = true;
     slot->visit = 0;
@@ -388,6 +393,7 @@ bool xs_sparse_create_buffer(struct xs_resource *res, const D3D12_RESOURCE_DESC 
     state->views = view;
     ++state->view_count;
     state->alias_batch_valid = false;
+    state->sources_changed = true;
     LeaveCriticalSection(&state->lock);
     res->host_res = view->host;
     res->sparse = view;
@@ -404,6 +410,7 @@ void xs_sparse_detach(struct xs_device *dev, struct xs_sparse_view *view)
     if (view->next) view->next->prev = view->prev;
     --state->view_count;
     state->alias_batch_valid = false;
+    state->sources_changed = true;
     view->prev = &state->detached;
     if ((view->next = state->detached)) view->next->prev = &view->next;
     state->detached = view;
@@ -529,6 +536,7 @@ static bool xs_sparse_update_bindings(struct xs_cmd_queue *q)
             old->next = state->retired;
             state->retired = old;
             state->alias_batch_valid = false;
+            state->sources_changed = true;
             if (view->bound) previous = old;
             view->bound = false;
         }
@@ -544,6 +552,50 @@ done:
     while (count) HeapFree(GetProcessHeap(), 0, (void *)infos[--count].pBinds);
     if (infos) HeapFree(GetProcessHeap(), 0, infos);
     return success;
+}
+
+static void xs_sparse_update_scan_mask(struct xs_sparse_slot *slot)
+{
+    UINT32 i = slot->offset / XS_SPARSE_TILE;
+    UINT64 bit = 1ull << (i % 64);
+
+    if (slot->unwatched || slot->needs_scan || !slot->initialized) slot->bank->scan[i / 64] |= bit;
+    else slot->bank->scan[i / 64] &= ~bit;
+}
+
+static void xs_sparse_refresh_sources(struct xs_sparse_state *state)
+{
+    UINT64 previous = state->visit++;
+    struct xs_sparse_view *view;
+    struct xs_sparse_bank *bank;
+    UINT32 i, index;
+
+    for (bank = state->banks; bank; bank = bank->next)
+    {
+        memset(bank->active, 0, sizeof(bank->active));
+        memset(bank->scan, 0, sizeof(bank->scan));
+    }
+    /* A source is owned by a live view's pinned mapping. Keep it until
+     * a binding or the live view list changes. Retired mappings cannot
+     * supply bytes for a newly active view. */
+    for (view = state->views; view; view = view->next)
+    {
+        const struct xs_sparse_mapping *map = view->mapping;
+
+        for (i = 0; i < map->count; ++i)
+        {
+            struct xs_sparse_slot *slot = map->slots[i];
+
+            if (!slot || slot->visit == state->visit) continue;
+            if (slot->visit != previous) slot->needs_scan = true;
+            slot->visit = state->visit;
+            slot->source = (const BYTE *)(UINT_PTR)map->lease.base + (SIZE_T)i * XS_SPARSE_TILE;
+            index = slot->offset / XS_SPARSE_TILE;
+            slot->bank->active[index / 64] |= 1ull << (index % 64);
+            xs_sparse_update_scan_mask(slot);
+        }
+    }
+    state->sources_changed = false;
 }
 
 static bool xs_sparse_refresh_frame_list(struct xs_sparse_state *state)
@@ -575,6 +627,7 @@ static bool xs_sparse_refresh_frame_list(struct xs_sparse_state *state)
     state->watch_query = query;
     state->writes = writes;
     state->frames_changed = false;
+    state->watch_plan_valid = false;
     return true;
 }
 
@@ -588,6 +641,14 @@ static bool xs_sparse_enable_watch(struct xs_sparse_state *state, UINT64 address
 {
     UINT64 args[2] = {address, size};
     return !state->gameos(GAMEOS_ENABLE_WRITE_WATCH, args, sizeof(args), NULL, 0);
+}
+
+static void xs_sparse_mark_unwatched(struct xs_sparse_state *state, const struct gameos_physical_mapping *mapping)
+{
+    struct xs_sparse_slot *slot = state->frames[mapping->frame];
+
+    slot->unwatched |= mapping->pages;
+    if (slot->visit == state->visit) xs_sparse_update_scan_mask(slot);
 }
 
 static bool xs_sparse_build_watch_plan(struct xs_sparse_state *state, struct gameos_physical_mappings *maps)
@@ -613,7 +674,12 @@ static bool xs_sparse_build_watch_plan(struct xs_sparse_state *state, struct gam
 
     state->range_count = 0;
     for (i = 0; i < state->watch_query->frame_count; ++i)
-        state->frames[state->watch_query->frames[i]]->unwatched = 0;
+    {
+        struct xs_sparse_slot *slot = state->frames[state->watch_query->frames[i]];
+
+        slot->unwatched = 0;
+        if (slot->visit == state->visit) xs_sparse_update_scan_mask(slot);
+    }
     for (i = 0; i < count; i = j)
     {
         const struct gameos_physical_mapping *m = &maps->mappings[i];
@@ -621,7 +687,7 @@ static bool xs_sparse_build_watch_plan(struct xs_sparse_state *state, struct gam
         j = i + 1;
         if (m->pages != XS_SPARSE_ALL_PAGES)
         {
-            state->frames[m->frame]->unwatched |= m->pages;
+            xs_sparse_mark_unwatched(state, m);
             continue;
         }
         address = m->address;
@@ -635,7 +701,7 @@ static bool xs_sparse_build_watch_plan(struct xs_sparse_state *state, struct gam
         }
         if (j == i + 1)
         {
-            state->frames[m->frame]->unwatched |= m->pages;
+            xs_sparse_mark_unwatched(state, m);
             continue;
         }
         /* A group may cross a reservation where watch cannot be enabled. */
@@ -645,12 +711,24 @@ static bool xs_sparse_build_watch_plan(struct xs_sparse_state *state, struct gam
             if (xs_sparse_enable_watch(state, m->address, XS_SPARSE_TILE))
                 state->watch_ranges[state->range_count++] = (struct gameos_watch_range){m->address, XS_SPARSE_TILE};
             else
-                state->frames[m->frame]->unwatched |= m->pages;
+                xs_sparse_mark_unwatched(state, m);
         }
     }
     state->last_mapping_count = count;
     state->watch_plan_valid = true;
     return true;
+}
+
+static bool xs_sparse_watch_plan_is_current(struct xs_sparse_state *state)
+{
+    struct gameos_physical_mapping_query query = {0};
+    struct gameos_physical_mappings result;
+
+    /* The complete plan already owns its frame leases. Only the VM
+     * generation needs checking while that frame set stays unchanged. */
+    return state->watch_plan_valid && !state->gameos(GAMEOS_QUERY_PHYSICAL_MAPPINGS,
+            &query, XS_SPARSE_QUERY_HEADER, &result, sizeof(result))
+            && result.generation == state->watch_query->generation;
 }
 
 static bool xs_sparse_refresh_watch_plan(struct xs_sparse_state *state, ULONG query_bytes)
@@ -707,11 +785,28 @@ static bool xs_sparse_collect_watches(struct xs_sparse_state *state)
     return true;
 }
 
+static bool xs_sparse_query_writes(struct xs_sparse_state *state, ULONG bytes)
+{
+    UINT32 i;
+    LONG status;
+
+    if (!state->write_delta_unavailable)
+    {
+        status = state->gameos(GAMEOS_QUERY_PHYSICAL_WRITE_DELTA, state->watch_query->frames,
+                state->frame_count * sizeof(*state->watch_query->frames), state->writes, bytes);
+        if (status != STATUS_NOT_SUPPORTED) return !status;
+        state->write_delta_unavailable = true;
+        for (i = 0; i < state->frame_count; ++i) state->writes->frames[i].frame = state->watch_query->frames[i];
+    }
+    state->writes->frame_count = state->frame_count;
+    return !state->gameos(GAMEOS_QUERY_PHYSICAL_WRITES, state->writes, bytes, NULL, 0);
+}
+
 static bool xs_sparse_select_dirty(struct xs_sparse_state *state)
 {
-    struct gameos_physical_mappings generation;
+    struct xs_sparse_bank *bank;
     ULONG query_bytes, write_bytes;
-    UINT32 i;
+    UINT32 i, index;
 
     if (!xs_sparse_refresh_frame_list(state)) return false;
     query_bytes = XS_SPARSE_QUERY_HEADER + state->frame_count * sizeof(*state->watch_query->frames);
@@ -719,25 +814,28 @@ static bool xs_sparse_select_dirty(struct xs_sparse_state *state)
     if (!state->upload_epoch)
     {
         state->writes->epoch = 0;
-        if (state->gameos(GAMEOS_QUERY_PHYSICAL_WRITES, state->writes, write_bytes, NULL, 0)) return false;
+        if (!xs_sparse_query_writes(state, write_bytes)) return false;
     }
-    if (!xs_sparse_refresh_watch_plan(state, query_bytes)) return false;
+    if (!xs_sparse_watch_plan_is_current(state) && !xs_sparse_refresh_watch_plan(state, query_bytes)) return false;
     if (!xs_sparse_collect_watches(state))
     {
         state->watch_query->generation = 0;
         state->watch_plan_valid = false;
         return false;
     }
-    if (state->gameos(GAMEOS_QUERY_PHYSICAL_MAPPINGS, state->watch_query, query_bytes, &generation, sizeof(generation))
-            || generation.generation != state->watch_query->generation) return false;
+    if (!xs_sparse_watch_plan_is_current(state)) return false;
     state->writes->epoch = state->upload_epoch;
-    if (state->gameos(GAMEOS_QUERY_PHYSICAL_WRITES, state->writes, write_bytes, NULL, 0)) return false;
+    if (!xs_sparse_query_writes(state, write_bytes)) return false;
 
-    for (i = 0; i < state->frame_count; ++i)
+    for (bank = state->banks; bank; bank = bank->next) memset(bank->dirty, 0, sizeof(bank->dirty));
+    for (i = 0; i < state->writes->frame_count; ++i)
     {
         const struct gameos_physical_write *write = &state->writes->frames[i];
         struct xs_sparse_slot *slot = state->frames[write->frame];
-        slot->dirty = write->pages | slot->unwatched;
+        if (!write->pages || slot->visit != state->visit) continue;
+        slot->dirty = write->pages;
+        index = slot->offset / XS_SPARSE_TILE;
+        slot->bank->dirty[index / 64] |= 1ull << (index % 64);
     }
     return true;
 }
@@ -855,16 +953,33 @@ static bool xs_sparse_upload_range(struct xs_device *dev, ID3D12GraphicsCommandL
     return true;
 }
 
+static bool xs_sparse_upload_pages(struct xs_device *dev, ID3D12GraphicsCommandList *list,
+        struct xs_sparse_slot *slot, ID3D12Resource *view, UINT32 pages,
+        struct xs_sparse_upload_batch *batch, UINT64 *compared)
+{
+    while (pages)
+    {
+        UINT32 first = __builtin_ctz(pages), count = __builtin_ctz(~(pages >> first));
+        UINT32 offset = first * XS_SPARSE_CPU_PAGE, size = count * XS_SPARSE_CPU_PAGE;
+
+        *compared += size;
+        if (!xs_sparse_upload_range(dev, list, slot, view, slot->source, offset, size, batch)) return false;
+        pages &= ~(((1u << count) - 1) << first);
+    }
+    slot->needs_scan = false;
+    xs_sparse_update_scan_mask(slot);
+    return true;
+}
+
 bool xs_sparse_prepare(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, bool *recorded)
 {
     struct xs_device *dev = q->dev;
     struct xs_sparse_state *state = dev->sparse;
     struct xs_sparse_mapping **entry, *map;
-    struct xs_sparse_view *view;
     struct xs_sparse_bank *bank;
     struct xs_sparse_upload_batch batch = {0};
-    bool success = false, selected;
-    UINT32 i;
+    bool success = false, rebuild, selected;
+    UINT32 i, scanned = 0;
     UINT64 safe_epoch, compared = 0;
 
     if (!state) return true;
@@ -883,40 +998,29 @@ bool xs_sparse_prepare(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, 
     }
     if (!xs_sparse_update_bindings(q)) goto done;
 
+    if ((rebuild = state->sources_changed)) xs_sparse_refresh_sources(state);
     selected = state->views && xs_sparse_select_dirty(state);
-    ++state->visit;
-    for (view = state->views; view; view = view->next)
-    {
-        map = view->mapping;
-        for (i = 0; i < map->count; ++i)
-        {
-            struct xs_sparse_slot *slot = map->slots[i];
 
-            if (!slot || slot->visit == state->visit) continue;
-            slot->visit = state->visit;
-            slot->source = (const BYTE *)(UINT_PTR)map->lease.base + (SIZE_T)i * XS_SPARSE_TILE;
-        }
-    }
-
-    /* Walk each bank in offset order so the upload ring can batch the copies. */
+    /* Visit only selected tiles, in bank offset order to batch copies. */
     for (bank = state->banks; bank; bank = bank->next)
-        for (i = 0; i < bank->used; ++i)
+        for (i = 0; i < XS_SPARSE_BANK_WORDS; ++i)
         {
-            struct xs_sparse_slot *slot = &bank->slots[i];
-            UINT32 pages;
+            UINT64 dirty = bank->dirty[i], tiles = selected ? bank->scan[i] | dirty : bank->active[i];
 
-            if (slot->visit != state->visit) continue;
-            pages = selected && slot->initialized && !slot->needs_scan ? slot->dirty : XS_SPARSE_ALL_PAGES;
-            while (pages)
+            while (tiles)
             {
-                UINT32 first = __builtin_ctz(pages), count = __builtin_ctz(~(pages >> first));
-                UINT32 offset = first * XS_SPARSE_CPU_PAGE, size = count * XS_SPARSE_CPU_PAGE;
-                compared += size;
-                if (!xs_sparse_upload_range(dev, list, slot, state->views->host, slot->source,
-                        offset, size, &batch)) goto done;
-                pages &= ~(((1u << count) - 1) << first);
+                UINT32 bit = __builtin_ctzll(tiles), pages = XS_SPARSE_ALL_PAGES;
+                struct xs_sparse_slot *slot = &bank->slots[i * 64 + bit];
+
+                if (selected && slot->initialized && !slot->needs_scan)
+                {
+                    pages = slot->unwatched;
+                    if (dirty & (1ull << bit)) pages |= slot->dirty;
+                }
+                if (!xs_sparse_upload_pages(dev, list, slot, state->views->host, pages, &batch, &compared)) goto done;
+                ++scanned;
+                tiles &= tiles - 1;
             }
-            slot->needs_scan = false;
         }
     if (!xs_sparse_flush_zero_ranges(dev, list, &batch)) goto done;
     if (batch.uploaded || batch.zeroed)
@@ -926,8 +1030,9 @@ bool xs_sparse_prepare(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, 
         *recorded = true;
     }
     if (selected) state->upload_epoch = state->writes->epoch;
-    TRACE("Sparse upload compared %I64u bytes and transferred %I64u, zeroed %I64u on device (journal %u).\n",
-            compared, batch.uploaded, batch.zeroed, selected);
+    TRACE("Sparse upload compared %I64u bytes and transferred %I64u, zeroed %I64u on device"
+            " (journal %u, %u tiles, rebuilt sources %u).\n",
+            compared, batch.uploaded, batch.zeroed, selected, scanned, rebuild);
     success = true;
 done:
     LeaveCriticalSection(&state->lock);

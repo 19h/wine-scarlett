@@ -708,6 +708,14 @@ static void xs_frame_stat(struct xs_cmd_queue *pq)
             if (s || b) o += snprintf(buf + o, sizeof(buf) - o, " gpu_q%ld[t%u]=%.1f(%ld,pend %ld)", (long)i, (UINT)q->m_Type,
                     (double)b * ms, (long)s, (long)q->gp_pending);
         }
+        /* Bytes staged for host -> GPU copies; indirect executes clamped by their own dispatch (draw, indexed,
+         * dispatch, mesh) / served from a clamp window (command_list.c, "Indirect clamp windows") */
+        if (o < (int)sizeof(buf) - 64)
+            o += snprintf(buf + o, sizeof(buf) - o, " upload=%.1fMiB ei_clamp=%ld/%ld/%ld/%ld ei_window=%ld",
+                    (double)__atomic_exchange_n(&dev->upload_bytes, 0, __ATOMIC_SEQ_CST) / 1048576.0,
+                    (long)InterlockedExchange(&dev->ei_clamped[0], 0), (long)InterlockedExchange(&dev->ei_clamped[1], 0),
+                    (long)InterlockedExchange(&dev->ei_clamped[2], 0), (long)InterlockedExchange(&dev->ei_clamped[3], 0),
+                    (long)InterlockedExchange(&dev->ei_windowed, 0));
         if (o < (int)sizeof(buf) - 96)
             o += snprintf(buf + o, sizeof(buf) - o, " stage_fast/hash/miss=%ld/%ld/%ld(%.1fMiB)",
                     (long)InterlockedExchange(&dev->stage_hits_fast, 0), (long)InterlockedExchange(&dev->stage_hits_hash, 0),

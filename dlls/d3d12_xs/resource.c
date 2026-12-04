@@ -2489,6 +2489,19 @@ static void CALLBACK xs_texture_check_proc(PTP_CALLBACK_INSTANCE instance, void 
     }
 }
 
+/* Takes res as a candidate hashed outside dev->lock. False when the list is full: the caller checks it itself. */
+static bool xs_collect_add_locked(struct xs_texture_check *c, UINT32 *n, UINT32 cap, struct xs_resource *res,
+        bool hot, UINT32 gen)
+{
+    if (res->collect_gen == gen) return true;    /* already a candidate of this collection */
+    if (*n >= cap) return false;
+    if (!xs_try_addref_locked(&res->hdr)) return true;    /* being destroyed */
+    res->collect_gen = gen;
+    c->cand[*n] = res;
+    c->hot[(*n)++] = hot;
+    return true;
+}
+
 static SRWLOCK xs_collect_lock = SRWLOCK_INIT;
 
 static UINT32 xs_device_collect_dirty_placed_resources_inner(struct xs_device *dev,
@@ -2508,7 +2521,7 @@ static UINT32 xs_device_collect_dirty_placed_resources_inner(struct xs_device *d
 {
     struct xs_texture_check check;
     UINT32 i, n_dirty = 0, n_cand = 0, cand_cap = 0;
-    UINT32 va_n, cold_start;
+    UINT32 va_n, cold_start, gen;
     ULONGLONG now_ms;
 
     if (!dev) return 0;
@@ -2530,18 +2543,23 @@ static UINT32 xs_device_collect_dirty_placed_resources_inner(struct xs_device *d
     }
 
     xs_dev_lock_enter(&dev->lock);
+    gen = ++dev->collect_gen;
     va_n = dev->va_count;
     cold_start = va_n ? (dev->placed_cold_cursor % va_n) : 0;
-    if (out_texs && va_n && (check.cand = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)va_n * (sizeof(*check.cand) + 1))))
+    if (out_texs)
     {
-        check.hot = (bool *)(check.cand + va_n);
-        cand_cap = va_n;
+        UINT32 want = va_n + 512u + 256u;
+        if ((check.cand = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)want * (sizeof(*check.cand) + 1))))
+        {
+            check.hot = (bool *)(check.cand + want);
+            cand_cap = want;
+        }
     }
 
     for (i = 0; i < va_n; ++i)
     {
         struct xs_resource *res = dev->va_nodes[i].res;
-        bool is_hot, in_cold_win;
+        bool is_hot, in_cold_win, due;
 
         if (!res || !res->is_placed_x || !res->cpu_ptr || !res->host_res)
             continue;
@@ -2552,16 +2570,12 @@ static UINT32 xs_device_collect_dirty_placed_resources_inner(struct xs_device *d
                 || (res->last_change_ms && (now_ms - res->last_change_ms) < 3000ull);
         in_cold_win = !is_hot && (((i + va_n - cold_start) % va_n) < 128u);
 
-        /* textures due for a look are hashed below, without the lock */
-        if (n_cand < cand_cap && xs_texture_check_due(res, now_ms, is_hot, in_cold_win))
-        {
-            if (xs_try_addref_locked(&res->hdr))
-            {
-                check.cand[n_cand] = res;
-                check.hot[n_cand++] = is_hot;
-            }
-            continue;
-        }
+        /* buffers and textures due for a look are hashed below, without the lock */
+        if (res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+            due = !res->static_upload_prev && res->mapped_upload_ptr && (is_hot || in_cold_win);
+        else
+            due = xs_texture_check_due(res, now_ms, is_hot, in_cold_win);
+        if (due && xs_collect_add_locked(&check, &n_cand, cand_cap, res, is_hot, gen)) continue;
         xs_check_dirty_placed_tex_locked(res, now_ms, is_hot, in_cold_win, out_texs, &n_dirty, cap);
     }
 
@@ -2579,7 +2593,9 @@ static UINT32 xs_device_collect_dirty_placed_resources_inner(struct xs_device *d
             consumed = i + 1u;
             if (!res) continue;
             res->in_raw_dirty_list = false;
-            xs_check_dirty_placed_tex_locked(res, now_ms, true, true, out_texs, &n_dirty, cap);
+            if (res->collect_gen == gen) continue;
+            if (!xs_collect_add_locked(&check, &n_cand, cand_cap, res, true, gen))
+                xs_check_dirty_placed_tex_locked(res, now_ms, true, true, out_texs, &n_dirty, cap);
         }
         if (consumed < dev->raw_dirty_count)
             memmove(&dev->raw_dirty_list[0], &dev->raw_dirty_list[consumed],
@@ -2596,8 +2612,9 @@ static UINT32 xs_device_collect_dirty_placed_resources_inner(struct xs_device *d
         for (i = 0; i < rsweep && n_dirty < cap; ++i)
         {
             struct xs_resource *res = dev->raw_placed_res[(rstart + i) % rn];
-            if (!res) continue;
-            xs_check_dirty_placed_tex_locked(res, now_ms, false, true, out_texs, &n_dirty, cap);
+            if (!res || res->collect_gen == gen) continue;
+            if (!xs_collect_add_locked(&check, &n_cand, cand_cap, res, false, gen))
+                xs_check_dirty_placed_tex_locked(res, now_ms, false, true, out_texs, &n_dirty, cap);
         }
         dev->raw_cold_cursor = (rstart + rsweep) % rn;
     }

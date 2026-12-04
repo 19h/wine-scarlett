@@ -40,6 +40,19 @@
 #include "wine/d3d12_private.h"
 #include "wine/debug.h"
 
+/* The environment does not change while the title runs, and getenv() compares every variable of the block on
+ * each call, which draws, binds and submissions paid for every debug switch they test. Each call site reads it
+ * once. */
+#define XS_GETENV(name) __extension__ ({ \
+        static const char *xs_env_value_; \
+        static LONG xs_env_read_; \
+        if (!__atomic_load_n(&xs_env_read_, __ATOMIC_ACQUIRE)) \
+        { \
+            xs_env_value_ = getenv(name); \
+            __atomic_store_n(&xs_env_read_, 1, __ATOMIC_RELEASE); \
+        } \
+        xs_env_value_; })
+
 /* Scarlett Monolithic 2.4 Descriptor Increments */
 #define XS_DESC_INC_CBV_SRV_UAV 32u
 #define XS_DESC_INC_SAMPLER     16u

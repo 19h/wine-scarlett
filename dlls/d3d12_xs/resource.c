@@ -861,7 +861,7 @@ __thread struct xs_cmd_list *xs_rec_cl;
 bool xs_stage_check_mode(void)
 {
     static int on = -1;
-    if (on < 0) on = getenv("XS_STAGE_CHECK") ? 1 : 0;
+    if (on < 0) on = XS_GETENV("XS_STAGE_CHECK") ? 1 : 0;
     return on;
 }
 static void xs_stage_note(UINT64 ring_off, const void *src, UINT64 size)
@@ -940,7 +940,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_devic
         static int s_fast = -1;
         LONG epoch = dev->stage_epoch;
         UINT32 w;
-        if (s_fast < 0) s_fast = getenv("XS_STAGE_FAST") ? 1 : 0;
+        if (s_fast < 0) s_fast = XS_GETENV("XS_STAGE_FAST") ? 1 : 0;
         xs_dev_lock_enter(&dev->lock);
         if (dev->transient_ptr && s_fast)
         {
@@ -1073,7 +1073,7 @@ static bool xs_stage_legacy(void)
     static int legacy = -1;
     if (legacy < 0)
     {
-        const char *e = getenv("XS_STAGE_LEGACY");
+        const char *e = XS_GETENV("XS_STAGE_LEGACY");
         legacy = (e && e[0] && strcmp(e, "0")) ? 1 : 0;
     }
     return legacy != 0;
@@ -1501,7 +1501,7 @@ void xs_raw_va_mirror(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va)
     struct xs_resource *r = NULL;
     UINT32 i;
     static int off = -1;
-    if (off < 0) off = getenv("XS_NO_RAW_MIRROR") ? 1 : 0;
+    if (off < 0) off = XS_GETENV("XS_NO_RAW_MIRROR") ? 1 : 0;
     if (off || !dev || va < 0x10000ull || va >= 0x0000800000000000ull) return;
     if (xs_va_lookup(dev, va, NULL)) return;
     if (VirtualQuery((LPCVOID)(uintptr_t)va, &mbi, sizeof(mbi)) != sizeof(mbi) || mbi.State != MEM_COMMIT
@@ -2268,7 +2268,7 @@ static void xs_audit_typed_upload(const struct xs_resource *r, const char *point
     UINT64 checksum;
     if (enabled < 0)
     {
-        const char *value = getenv("XS_AUDIT_TYPED_UPLOAD");
+        const char *value = XS_GETENV("XS_AUDIT_TYPED_UPLOAD");
         target = value ? strtoull(value, NULL, 16) : 0;
         enabled = target != 0;
     }
@@ -2382,7 +2382,7 @@ static void xs_sync_static_upload_views(struct xs_device *dev)
         WaitForThreadpoolWorkCallbacks(work, TRUE);
         CloseThreadpoolWork(work);
     }
-    if (scan.total && !(dev->dbg_present_count % 100) && getenv("XS_WATCH_TIMING"))
+    if (scan.total && !(dev->dbg_present_count % 100) && XS_GETENV("XS_WATCH_TIMING"))
         WARN("STATIC_VIEW_UPLOAD f=%I64u views=%u bytes=%I64u changed=%u\n",
                 dev->dbg_present_count, scan.total, scan.bytes, scan.changed);
 }
@@ -2485,7 +2485,7 @@ static void xs_try_enable_uav_write_watch(struct xs_resource *r)
     MEMORY_BASIC_INFORMATION mbi;
     UINT64 args[2];
 
-    if (!call || !r || !r->cpu_ptr || !r->desc.Width || getenv("XS_NO_UAV_WW")) return;
+    if (!call || !r || !r->cpu_ptr || !r->desc.Width || XS_GETENV("XS_NO_UAV_WW")) return;
     if (VirtualQuery(r->cpu_ptr, &mbi, sizeof(mbi)) != sizeof(mbi) || !mbi.AllocationBase)
     {
         static LONG s_logs;
@@ -2537,7 +2537,7 @@ static xs_copy_regions_fn xs_watch_copy_regions_fn(void)
     static xs_copy_regions_fn fn;
     if (enabled < 0)
     {
-        const char *option = getenv("XS_UPLOAD_BATCH");
+        const char *option = XS_GETENV("XS_UPLOAD_BATCH");
         HMODULE module = (!option || strcmp(option, "0")) ? GetModuleHandleW(L"wined3d.dll") : NULL;
         if (module) fn = (xs_copy_regions_fn)GetProcAddress(module, "vkd3d_copy_buffer_regions");
         enabled = fn != NULL;
@@ -2604,7 +2604,7 @@ static void xs_uav_emit_run(struct xs_device *dev, ID3D12GraphicsCommandList *ho
     }
     if (cpu_snapshot < 0)
     {
-        const char *option = getenv("XS_UPLOAD_CPU_SNAPSHOT");
+        const char *option = XS_GETENV("XS_UPLOAD_CPU_SNAPSHOT");
         cpu_snapshot = !option || strcmp(option, "0");
     }
     snapshot = chunk->ptr + aligned;
@@ -2622,7 +2622,7 @@ static void xs_uav_emit_run(struct xs_device *dev, ID3D12GraphicsCommandList *ho
         memcpy(chunk->ptr + aligned, snapshot, (SIZE_T)rlen);
     memcpy(res->uav_buf_shadow + run_start, snapshot, (SIZE_T)rlen);
     if (dev->dbg_present_count >= 798 && dev->dbg_present_count <= 812 && res->desc.Width > 100000000ull
-            && getenv("XS_DUMP_FRAME"))
+            && XS_GETENV("XS_DUMP_FRAME"))
         WARN("UAV_EMIT f=%I64u res=%p [%#I64x..%#I64x) len=%I64u aligned=%#I64x\n",
                 dev->dbg_present_count, res, run_start, run_end, rlen, aligned);
     xs_record_watch_copy(host_cl,
@@ -3201,8 +3201,8 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
 
     if (!dev)
         return false;
-    if (traffic < 0) traffic = getenv("XS_WATCH_TRAFFIC") != NULL;
-    if (verify == -1) verify = getenv("XS_VERIFY_UPLOAD_SHADOW") != NULL;
+    if (traffic < 0) traffic = XS_GETENV("XS_WATCH_TRAFFIC") != NULL;
+    if (verify == -1) verify = XS_GETENV("XS_VERIFY_UPLOAD_SHADOW") != NULL;
     verify_frame = verify && sync_bufs && dev->in_3d_world >= 2
             && dev->last_shadow_verify_frame != dev->dbg_present_count;
     if (verify_frame) dev->last_shadow_verify_frame = dev->dbg_present_count;
@@ -3399,12 +3399,12 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
         UINT32 calls = 0, pages = 0, failed = 0, iv_index = 0;
         LONG64 query_ticks = 0, desc_ticks = 0, sorted;
         void *local_pages[2048];
-        if (audit == -1) audit = getenv("XS_AUDIT_WATCH") != NULL;
-        if (profile == -1) profile = getenv("XS_WATCH_TIMING") != NULL;
-        if (batching == -1) batching = getenv("XS_BATCH_WATCH") != NULL;
+        if (audit == -1) audit = XS_GETENV("XS_AUDIT_WATCH") != NULL;
+        if (profile == -1) profile = XS_GETENV("XS_WATCH_TIMING") != NULL;
+        if (batching == -1) batching = XS_GETENV("XS_BATCH_WATCH") != NULL;
         if (parallel == -1)
         {
-            const char *option = getenv("XS_WATCH_PARALLEL");
+            const char *option = XS_GETENV("XS_WATCH_PARALLEL");
             parallel = !option || strcmp(option, "0");
         }
         use_batch = batching && query_ranges && sizeof(void *) == sizeof(UINT64);
@@ -3782,7 +3782,7 @@ bool xs_device_upload_placed_textures(struct xs_device *dev, ID3D12GraphicsComma
             src_loc.PlacedFootprint = fp;
 
             ID3D12GraphicsCommandList_CopyTextureRegion(host_cl, &dst_loc, 0, 0, 0, &src_loc, NULL);
-            if (getenv("XS_DUMP_FRAME") && dev->dbg_present_count >= 798 && dev->dbg_present_count <= 812)
+            if (XS_GETENV("XS_DUMP_FRAME") && dev->dbg_present_count >= 798 && dev->dbg_present_count <= 812)
                 WARN("TEX_EMIT f=%I64u res=%p %I64ux%u fmt=%u sub=%u\n",
                         dev->dbg_present_count, res, res->desc.Width, res->desc.Height, (UINT)res->desc.Format, sub);
             gpu_work = true;
@@ -4353,7 +4353,7 @@ void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all)
     /* Free host memory only after the GPU has completed everything submitted before the title released the
      * resource AND a grace period: Scarlett keeps freed memory mapped, so stale descriptors left in heaps merely
      * read old data there, whereas a destroyed VkBuffer/VkImage faults the GPU (MMU / Xid 31). */
-    if (grace_frames == ~0ull) { const char *e = getenv("XS_RELEASE_FRAMES"); grace_frames = (e && *e) ? strtoull(e, NULL, 0) : 240; }
+    if (grace_frames == ~0ull) { const char *e = XS_GETENV("XS_RELEASE_FRAMES"); grace_frames = (e && *e) ? strtoull(e, NULL, 0) : 240; }
     safe_epoch = xs_device_gpu_safe_epoch(dev);
     now_frame = dev->dbg_present_count;
 
@@ -4423,7 +4423,7 @@ static UINT64 xs_vram_budget(void)
     static UINT64 budget;
     if (!budget)
     {
-        const char *e = getenv("XS_VRAM_BUDGET_MB");
+        const char *e = XS_GETENV("XS_VRAM_BUDGET_MB");
         budget = ((e && atoi(e) > 0) ? (UINT64)atoi(e) : 11000ull) << 20;
     }
     return budget;
@@ -4910,7 +4910,7 @@ void xs_device_sweep_host_copies(struct xs_device *dev)
     if (!dev) return;
     if (s_on < 0)
     {
-        const char *e = getenv("XS_RAW_SWEEP");
+        const char *e = XS_GETENV("XS_RAW_SWEEP");
         s_on = (e && e[0] == '0' && !e[1]) ? 0 : 1;
     }
     if (!s_on || !dev->raw_placed_count) return;

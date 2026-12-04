@@ -122,7 +122,7 @@ static void stamp_shadow_token_at(struct xs_desc_heap *h, UINT32 idx, BYTE *deta
         static UINT32 watched = ~0u;
         if (watched == ~0u)
         {
-            const char *e = getenv("XS_TRACE_VIEW");
+            const char *e = XS_GETENV("XS_TRACE_VIEW");
             watched = e ? (UINT32)strtoul(e, NULL, 0) : ~1u;
         }
         if (idx == watched && !h->is_detached)
@@ -653,7 +653,7 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
 static UINT32 xs_desc_evict_age(void)
 {
     static int age = -1;
-    if (age < 0) { const char *e = getenv("XS_DESC_EVICT_AGE"); age = (e && atoi(e) > 0) ? atoi(e) : 3; }
+    if (age < 0) { const char *e = XS_GETENV("XS_DESC_EVICT_AGE"); age = (e && atoi(e) > 0) ? atoi(e) : 3; }
     return (UINT32)age;
 }
 
@@ -839,7 +839,7 @@ static UINT32 xs_cbv_host_size(struct xs_device *dev, UINT64 xbox_va, UINT32 siz
 {
     static int full = -1;
     UINT32 sz = (size_bytes + 255u) & ~255u;
-    if (full < 0) full = getenv("XS_CBV_FULL") ? 1 : 0;
+    if (full < 0) full = XS_GETENV("XS_CBV_FULL") ? 1 : 0;
     if (full)
     {
         UINT64 off = 0;
@@ -891,7 +891,7 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
          * descriptors. Give these views backing that survives transient ring reuse. */
         if (stable_raw < 0)
         {
-            const char *e = getenv("XS_STABLE_RAW_SRV");
+            const char *e = XS_GETENV("XS_STABLE_RAW_SRV");
             stable_raw = !e || strcmp(e, "0");
         }
         persistent = stable_raw && dst_heap->ring_pt && idx < XS_DESC_RING_BASE && size && !(size & 3);
@@ -1279,7 +1279,7 @@ void xs_desc_sync_range(struct xs_device *dev, struct xs_desc_heap *dst_heap, UI
     if (start_idx + count > dst_heap->desc.NumDescriptors)
         count = dst_heap->desc.NumDescriptors - start_idx;
 
-    if (restage < 0) restage = getenv("XS_NO_RESTAGE") ? 0 : 1;
+    if (restage < 0) restage = XS_GETENV("XS_NO_RESTAGE") ? 0 : 1;
     EnterCriticalSection(&dev->desc_lock);
     for (k = 0; k < count; ++k)
         xs_desc_sync_slot_locked(dev, dst_heap, start_idx + k, restage != 0);
@@ -1779,7 +1779,7 @@ void xs_diag_dump(struct xs_device *dev)
         if (dev->desc_heaps[i]->ring_pt) { h = dev->desc_heaps[i]; break; }
     n = *(volatile UINT32 *)dev->diag_ptr;
     if (n == dev->diag_read || !h) return;
-    if (getenv("XS_DIAG_VIEW") && !(dev->dbg_present_count % 100))
+    if (XS_GETENV("XS_DIAG_VIEW") && !(dev->dbg_present_count % 100))
     {
         UINT64 bytes = 0, large_bytes = 0;
         UINT32 count = 0, large_count = 0;
@@ -1796,14 +1796,14 @@ void xs_diag_dump(struct xs_device *dev)
         ERR("DIAG_STATIC_SRV f=%I64u staged=%u/%I64u large=%u/%I64u\n",
                 dev->dbg_present_count, count, bytes, large_count, large_bytes);
     }
-    if (getenv("XS_DIAG_TAIL"))
+    if (XS_GETENV("XS_DIAG_TAIL"))
     {
         /* raw newest records (no dedupe): shows how far the most recent (possibly hung) draw got */
-        const char *tail_spec = getenv("XS_DIAG_TAIL");
+        const char *tail_spec = XS_GETENV("XS_DIAG_TAIL");
         UINT32 tl = (UINT32)atoi(tail_spec), first_frame, last_frame, j0, j;
         UINT64 frame = dev->dbg_present_count;
-        const char *view = getenv("XS_DIAG_VIEW");
-        const char *view_pc = getenv("XS_DIAG_VIEW_PC");
+        const char *view = XS_GETENV("XS_DIAG_VIEW");
+        const char *view_pc = XS_GETENV("XS_DIAG_VIEW_PC");
         UINT32 pc = view_pc ? strtoul(view_pc, NULL, 0) : ~0u;
         UINT32 view_reg, offset, keys[128], used = 0, blocks = 1;
         bool inspect = view && sscanf(view, "%u+%u/%u", &view_reg, &offset, &blocks) >= 2;
@@ -1876,7 +1876,7 @@ void xs_diag_dump(struct xs_device *dev)
         if (!tag || x >= h->desc.NumDescriptors) continue; /* in flight or garbage */
         page = x >> XS_DESC_PAGE_SHIFT;
         ch = x < XS_DESC_RING_BASE ? x : h->ring_pt[page] ? ((UINT32)h->ring_pt[page] << XS_DESC_PAGE_SHIFT) | (x & 255u) : ~1u;
-        if (gh == ch && !getenv("XS_DIAG_ALL")) continue;
+        if (gh == ch && !XS_GETENV("XS_DIAG_ALL")) continue;
         key = ((UINT64)tag << 32) ^ ((UINT64)x << 8) ^ gh;
         for (k = 0; k < nseen; ++k) if (seen[k] == key) break;
         if (k < nseen) continue;
@@ -2183,7 +2183,7 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
     if (h->host_heap && h->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
             && (h->desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) && h->host_num_descs)
         xs_desc_heap_null_fill(dev, h);
-    if (h->ring_pt && getenv("XS_DIAG_TAGS"))
+    if (h->ring_pt && XS_GETENV("XS_DIAG_TAGS"))
         xs_desc_diag_attach(dev, h);
 
     xs_try_enable_heap_write_watch(h, shadow_bytes);
@@ -2542,7 +2542,7 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
             static int enabled = -1;
             if (enabled < 0)
             {
-                const char *value = getenv("XS_STABLE_TYPED_SRV");
+                const char *value = XS_GETENV("XS_STABLE_TYPED_SRV");
                 enabled = !value || strcmp(value, "0");
             }
             if (enabled)
@@ -2769,7 +2769,7 @@ static UINT32 xs_compute_raw_base_mip(const D3D12_RESOURCE_DESC *rdesc,
     {
         /* Debug: XS_MIP_BIAS=N drops N extra top mips of large streamed textures (VRAM pressure test) */
         static int s_bias = -1;
-        if (s_bias < 0) { const char *e = getenv("XS_MIP_BIAS"); s_bias = e ? atoi(e) : 0; if (s_bias < 0) s_bias = 0; }
+        if (s_bias < 0) { const char *e = XS_GETENV("XS_MIP_BIAS"); s_bias = e ? atoi(e) : 0; if (s_bias < 0) s_bias = 0; }
         if (s_bias && rdesc->Width >= 512u && (rdesc->Width >> (base + s_bias)) >= 128u)
             base += s_bias;
     }

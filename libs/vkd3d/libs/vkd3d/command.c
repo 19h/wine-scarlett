@@ -6940,6 +6940,71 @@ HRESULT vkd3d_copy_buffer_regions(ID3D12GraphicsCommandList *iface, ID3D12Resour
     return S_OK;
 }
 
+HRESULT vkd3d_zero_buffer_ranges(ID3D12GraphicsCommandList *iface, unsigned int count,
+        const struct vkd3d_buffer_zero_range *ranges, ID3D12Resource *zero_source, uint64_t source_offset)
+{
+    const VkMemoryBarrier barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+    const struct vkd3d_vk_device_procs *vk_procs;
+    struct d3d12_resource *resource, *source;
+    struct d3d12_command_list *list;
+    unsigned int i;
+
+    if (!iface || iface->lpVtbl != (const ID3D12GraphicsCommandListVtbl *)&d3d12_command_list_vtbl)
+        return E_NOINTERFACE;
+    list = unsafe_impl_from_ID3D12CommandList((ID3D12CommandList *)iface);
+    if (!list->is_recording || !count || !ranges) return E_INVALIDARG;
+    if (!(list->vk_queue_flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)))
+    {
+        const struct vkd3d_instance *instance = list->device->vkd3d_instance;
+        VkPhysicalDeviceProperties properties;
+
+        instance->vk_procs.vkGetPhysicalDeviceProperties(list->device->vk_physical_device, &properties);
+        if (min(instance->vk_api_version, properties.apiVersion) < VK_API_VERSION_1_1)
+            return DXGI_ERROR_UNSUPPORTED;
+    }
+
+    source = unsafe_impl_from_ID3D12Resource(zero_source);
+    if (source && (!d3d12_resource_is_buffer(source) || source->device != list->device
+            || source_offset > source->desc.Width || source->desc.Width - source_offset < 4)) return E_INVALIDARG;
+    for (i = 0; i < count; ++i)
+    {
+        const struct vkd3d_buffer_zero_range *range = &ranges[i];
+
+        resource = unsafe_impl_from_ID3D12Resource(range->resource);
+        if (!resource || resource->device != list->device || !d3d12_resource_is_buffer(resource)
+                || !range->size || range->offset > resource->desc.Width || range->size > resource->desc.Width - range->offset
+                || ((resource->buffer_offset | range->offset) & 3)
+                || ((range->size & 3) && (!source || resource->heap == source->heap)))
+            return E_INVALIDARG;
+    }
+
+    d3d12_command_list_end_current_render_pass(list);
+    vk_procs = &list->device->vk_procs;
+    if (source) d3d12_command_list_track_resource_usage(list, source);
+    for (i = 0; i < count; ++i)
+    {
+        const struct vkd3d_buffer_zero_range *range = &ranges[i];
+        const VkDeviceSize tail = range->size & 3, size = range->size - tail;
+        VkDeviceSize offset;
+
+        resource = unsafe_impl_from_ID3D12Resource(range->resource);
+        offset = resource->buffer_offset + range->offset;
+        d3d12_command_list_track_resource_usage(list, resource);
+        if (size) VK_CALL(vkCmdFillBuffer(list->vk_command_buffer, resource->u.vk_buffer, offset, size, 0));
+        if (tail)
+        {
+            const VkBufferCopy copy = {source->buffer_offset + source_offset, offset + size, tail};
+
+            VK_CALL(vkCmdCopyBuffer(list->vk_command_buffer, source->u.vk_buffer, resource->u.vk_buffer, 1, &copy));
+        }
+    }
+    /* A guest upload can overwrite part of the zeroed range immediately. */
+    VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, NULL, 0, NULL));
+    return S_OK;
+}
+
 static HRESULT d3d12_command_list_init(struct d3d12_command_list *list,
         struct d3d12_device *device, D3D12_COMMAND_LIST_TYPE type)
 {

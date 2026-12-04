@@ -21,6 +21,7 @@
 #include "d3d12_xs_private.h"
 #include "../xg_xs/xg_xs_private.h"
 #include "ntstatus.h"
+#include "vkd3d.h"
 #include "wine/exception.h"
 #include "wine/gameos_memory.h"
 #include "wine/vulkan.h"
@@ -3453,20 +3454,50 @@ static void xs_enqueue_zero_buf(struct xs_device *dev, ID3D12Resource *host_res,
         dev->pending_zero_cap = nc;
     }
     ID3D12Resource_AddRef(host_res);
-    dev->pending_zero[dev->pending_zero_count].host_res = host_res;
-    dev->pending_zero[dev->pending_zero_count].size = size;
-    dev->pending_zero_count++;
+    dev->pending_zero[dev->pending_zero_count] = (struct vkd3d_buffer_zero_range){host_res, 0, size};
+    ++dev->pending_zero_count;
     LeaveCriticalSection(&dev->lock);
+}
+
+bool xs_record_zero_buffer_ranges(struct xs_device *dev, ID3D12GraphicsCommandList *list,
+        UINT32 count, const struct vkd3d_buffer_zero_range *ranges)
+{
+    static HRESULT (CDECL *zero_ranges)(ID3D12GraphicsCommandList *, unsigned int,
+            const struct vkd3d_buffer_zero_range *, ID3D12Resource *, uint64_t);
+    static INIT_ONCE init = INIT_ONCE_STATIC_INIT;
+    ID3D12Resource *source = NULL;
+    UINT64 offset = 0;
+    BOOL pending;
+    UINT32 i;
+
+    if (!InitOnceBeginInitialize(&init, 0, &pending, NULL)) return false;
+    if (pending)
+    {
+        zero_ranges = (void *)GetProcAddress(GetModuleHandleW(L"wined3d.dll"), "vkd3d_zero_buffer_ranges");
+        InitOnceComplete(&init, 0, NULL);
+    }
+    if (!zero_ranges) return false;
+    for (i = 0; i < count; ++i)
+        if (ranges[i].size & 3)
+        {
+            struct xs_upload_chunk *chunk;
+
+            if (!(chunk = xs_reserve_upload(dev, 4, 4, &offset))) return false;
+            memset(chunk->ptr + offset, 0, 4);
+            source = chunk->buf;
+            break;
+        }
+    if (FAILED(zero_ranges(list, count, ranges, source, offset))) return false;
+    TRACE("Zeroed %u GPU buffer ranges with %u staging bytes.\n", count, source ? 4 : 0);
+    return true;
 }
 
 static bool xs_drain_pending_zero_bufs(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl)
 {
     static const UINT64 ZERO_CHUNK = 16ull * 1024 * 1024;
-    struct {
-        ID3D12Resource *host_res;
-        UINT64          size;
-    } *list = NULL;
+    struct vkd3d_buffer_zero_range *list = NULL;
     UINT32 count = 0, i;
+    bool recorded;
 
     if (!dev || !host_cl) return false;
     xs_dev_lock_enter(&dev->lock);
@@ -3481,6 +3512,7 @@ static bool xs_drain_pending_zero_bufs(struct xs_device *dev, ID3D12GraphicsComm
     LeaveCriticalSection(&dev->lock);
 
     if (!count || !list) return false;
+    if ((recorded = xs_record_zero_buffer_ranges(dev, host_cl, count, list))) goto done;
 
     if (!dev->zero_gpu_buf)
     {
@@ -3526,26 +3558,25 @@ static bool xs_drain_pending_zero_bufs(struct xs_device *dev, ID3D12GraphicsComm
                 UINT64 chunk = list[i].size - off;
                 if (chunk > ZERO_CHUNK) chunk = ZERO_CHUNK;
                 ID3D12GraphicsCommandList_CopyBufferRegion(host_cl,
-                        list[i].host_res, off, dev->zero_gpu_buf, 0, chunk);
+                        list[i].resource, off, dev->zero_gpu_buf, 0, chunk);
                 off += chunk;
             }
             memset(&b, 0, sizeof(b));
             b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            b.Transition.pResource = list[i].host_res;
+            b.Transition.pResource = list[i].resource;
             b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
             b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
             b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
             ID3D12GraphicsCommandList_ResourceBarrier(host_cl, 1, &b);
-            ID3D12Resource_Release(list[i].host_res);
         }
-        HeapFree(GetProcessHeap(), 0, list);
-        return true;
+        recorded = true;
     }
 
+done:
     for (i = 0; i < count; ++i)
-        ID3D12Resource_Release(list[i].host_res);
+        ID3D12Resource_Release(list[i].resource);
     HeapFree(GetProcessHeap(), 0, list);
-    return false;
+    return recorded;
 }
 
 bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,

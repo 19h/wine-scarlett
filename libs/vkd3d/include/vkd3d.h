@@ -477,6 +477,16 @@ VKD3D_API HRESULT vkd3d_queue_bind_sparse_buffers(ID3D12CommandQueue *queue, uns
 /* Record a batch from separate backing allocations with disjoint destinations. */
 VKD3D_API HRESULT vkd3d_copy_buffer_regions(ID3D12GraphicsCommandList *list, ID3D12Resource *dst,
         ID3D12Resource *src, unsigned int count, const VkBufferCopy *regions);
+struct vkd3d_buffer_zero_range
+{
+    ID3D12Resource *resource;
+    uint64_t offset;
+    uint64_t size;
+};
+/* Zero disjoint buffer ranges and make the writes visible to later commands.
+ * If a range ends with a partial dword, zero_source supplies its last bytes. */
+VKD3D_API HRESULT vkd3d_zero_buffer_ranges(ID3D12GraphicsCommandList *list, unsigned int count,
+        const struct vkd3d_buffer_zero_range *ranges, ID3D12Resource *zero_source, uint64_t source_offset);
 VKD3D_API ULONG vkd3d_resource_decref(ID3D12Resource *resource);
 VKD3D_API ULONG vkd3d_resource_incref(ID3D12Resource *resource);
 

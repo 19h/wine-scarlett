@@ -678,14 +678,14 @@ static void xs_cl_null_root_descs(struct xs_cmd_list *cl, bool compute);
 
 static void xs_cl_invalidate_gfx_root_args(struct xs_cmd_list *cl)
 {
+    if (!cl->gfx_root_dedup) return;
     cl->gfx_host_constants_valid = 0;
     memset(cl->gfx_host_view_kind, 0, sizeof(cl->gfx_host_view_kind));
 }
 
 static bool xs_cl_gfx_root_dedup(const struct xs_cmd_list *cl)
 {
-    const char *option = XS_GETENV("XS_GFX_ROOT_DEDUP");
-    return option && option[0] == '1' && !option[1] && !cl->gfx_roots_clobbered
+    return cl->gfx_root_dedup && !cl->gfx_roots_clobbered
             && cl->cur_gfx_rs && cl->cur_gfx_rs->host_rs;
 }
 
@@ -4842,6 +4842,7 @@ HRESULT xs_cmd_list_create(struct xs_device *dev, UINT node_mask, D3D12_COMMAND_
     struct xs_cmd_list *cl;
     D3D12_COMMAND_LIST_TYPE host_type = type;
     bool is_dma = ((UINT)type >= 4) || (riid && IsEqualGUID(riid, &XS_IID_ID3D12XboxDmaCommandList));
+    const char *dedup = XS_GETENV("XS_GFX_ROOT_DEDUP");
     HRESULT hr;
 
     if (!out) return E_POINTER;
@@ -4861,6 +4862,7 @@ HRESULT xs_cmd_list_create(struct xs_device *dev, UINT node_mask, D3D12_COMMAND_
     cl->alloc = alloc;
     cl->cur_pso = init_pso;
     cl->host_type = host_type;
+    cl->gfx_root_dedup = dedup && !strcmp(dedup, "1");
 
     if (alloc && alloc->host_alloc)
     {

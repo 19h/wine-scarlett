@@ -138,8 +138,17 @@ int main(int argc, char **argv)
         }
         if (pass == 3) writer[PAGE - 7] = 0x63;
         if (pass == 4 || pass == 7) EXPECT(MapUserPhysicalPages(alias_va + PAGE, 1, NULL));
-        if (pass == 5) guest[boundary + PAGE + 13] = 0xd2;
-        if (pass == 6) EXPECT(MapUserPhysicalPages(alias_va + PAGE, 1, &pfns[first + 2]));
+        if (pass == 4) EXPECT(VirtualFree(writer + CPU_PAGE, CPU_PAGE, MEM_DECOMMIT));
+        if (pass == 5)
+        {
+            guest[boundary + PAGE + 13] = 0xd2;
+            writer[PAGE - 8] = 0x57; /* This partially decommitted alias cannot be watched as a whole tile. */
+        }
+        if (pass == 6)
+        {
+            EXPECT(MapUserPhysicalPages(alias_va + PAGE, 1, &pfns[first + 2]));
+            EXPECT(MapUserPhysicalPages(writer, 1, pfns + first));
+        }
         if (pass == 9)
         {
             /* The old PFN was unbound for two fenced submissions. Reuse its
@@ -180,6 +189,7 @@ int main(int argc, char **argv)
             if (i >= WINDOW / 2 - 4 && i < WINDOW / 2) expected = 0xa5;
             if (pass && i == WINDOW / 2 - 5) expected = 0x4e;
             if (pass >= 3 && i == WINDOW / 2 - 7) expected = 0x63;
+            if (pass >= 5 && i == WINDOW / 2 - 8) expected = 0x57;
             if ((pass == 3 || pass == 6) && i == WINDOW / 2) expected = 0xa5;
             if (pass == 6 && i == WINDOW / 2 + 13) expected = 0xd2;
             EXPECT(sample[i] == expected);

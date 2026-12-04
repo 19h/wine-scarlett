@@ -61,8 +61,10 @@ int main(void)
     graphics_call call = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
     struct gameos_physical_alias lease = {0};
     struct gameos_watch_batch batch = {.requested = 2};
-    struct write_sample sample = {.frame_count = 2}, earlier;
+    struct write_sample sample = {.frame_count = 2}, earlier, delta = {0};
+    const ULONG delta_size = offsetof(struct gameos_physical_writes, frames) + sizeof(delta.frames);
     ULONG_PTR pfns[2], count = 2, dirty_count;
+    UINT32 frames[2];
     UINT64 storage[2];
     BYTE *guest, *writer, *second, *snapshot;
     void *dirty[8];
@@ -84,6 +86,13 @@ int main(void)
     snapshot = (BYTE *)(UINT_PTR)lease.base;
     sample.frames[0].frame = pfns[0] / PAGES_PER_FRAME;
     sample.frames[1].frame = pfns[1] / PAGES_PER_FRAME;
+    frames[0] = sample.frames[0].frame;
+    frames[1] = sample.frames[1].frame;
+    CHECK(call(GAMEOS_QUERY_PHYSICAL_WRITE_DELTA, frames, sizeof(frames), &delta,
+            offsetof(struct gameos_physical_writes, frames)));
+    CHECK(!call(GAMEOS_QUERY_PHYSICAL_WRITE_DELTA, frames, sizeof(frames), &delta, delta_size));
+    CHECK(delta.frame_count == 2 && delta.frames[0].frame == frames[0] && delta.frames[0].pages == 0xffff);
+    CHECK(delta.frames[1].frame == frames[1] && delta.frames[1].pages == 0xffff);
     CHECK(!query(call, &sample) && sample.epoch && sample.frames[0].pages == 0xffff && sample.frames[1].pages == 0xffff);
     earlier = sample;
 
@@ -99,6 +108,8 @@ int main(void)
     CHECK(batch.completed == 2 && batch.intervals[0].count == 2 && batch.intervals[1].count == 2);
     CHECK(!query(call, &sample) && sample.epoch > earlier.epoch);
     CHECK(sample.frames[0].pages == ((1 << 3) | (1 << 8)) && sample.frames[1].pages == (1 << 1));
+    CHECK(!call(GAMEOS_QUERY_PHYSICAL_WRITE_DELTA, frames, sizeof(frames), &delta, delta_size));
+    CHECK(delta.epoch == sample.epoch && delta.frame_count == 2 && delta.frames[0].pages == sample.frames[0].pages);
     CHECK(snapshot[3 * PAGE + 9] == 0x37 && snapshot[3 * PAGE + 15] == 0x38
             && snapshot[8 * PAGE + 5] == 0x85 && snapshot[FRAME + PAGE] == 0x91);
     CHECK(!query(call, &earlier) && earlier.epoch == sample.epoch);
@@ -112,6 +123,10 @@ int main(void)
     CHECK(!GetWriteWatch(WRITE_WATCH_FLAG_RESET, second, FRAME, dirty, &dirty_count, &granularity));
     CHECK(dirty_count == 1 && dirty[0] == second + 7 * PAGE && granularity == PAGE);
     CHECK(!query(call, &sample) && sample.frames[0].pages == ((1 << 4) | (1 << 7)) && !sample.frames[1].pages);
+    CHECK(!call(GAMEOS_QUERY_PHYSICAL_WRITE_DELTA, frames, sizeof(frames), &delta, delta_size));
+    CHECK(delta.epoch == sample.epoch && delta.frame_count == 1 && delta.frames[0].frame == frames[0]);
+    CHECK(delta.frames[0].pages == sample.frames[0].pages);
+    CHECK(!call(GAMEOS_QUERY_PHYSICAL_WRITE_DELTA, frames, sizeof(frames), &delta, delta_size) && !delta.frame_count);
 
     second[12 * PAGE + 7] = 0xc7;
     CHECK(MapUserPhysicalPages(second, 1, pfns));
@@ -136,6 +151,6 @@ int main(void)
     CHECK(MapUserPhysicalPages(guest, 2, NULL));
     CHECK(FreeUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == 2);
     CHECK(VirtualFree(guest, 0, MEM_RELEASE) && VirtualFree(writer, 0, MEM_RELEASE) && VirtualFree(second, 0, MEM_RELEASE));
-    puts("Alias writes, independent epochs, watch resets, remap, decommit and storage writes passed");
+    puts("Alias writes, independent epochs, compact masks, watch resets, remap, decommit and storage writes passed");
     return 0;
 }

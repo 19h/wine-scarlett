@@ -3456,6 +3456,8 @@ static ULONG STDMETHODCALLTYPE d3d12_device_Release(ID3D12Device9 *iface)
         vkd3d_cleanup_format_info(device);
         vkd3d_vk_descriptor_heap_layouts_cleanup(device);
         vkd3d_uav_clear_state_cleanup(&device->uav_clear_state, device);
+        /* kept views can name the null resources' buffers */
+        vkd3d_buffer_view_cache_cleanup(device);
         vkd3d_destroy_null_resources(&device->null_resources, device);
         vkd3d_gpu_va_allocator_cleanup(&device->gpu_va_allocator);
         vkd3d_render_pass_cache_cleanup(&device->render_pass_cache, device);
@@ -6153,6 +6155,9 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
     device->transfer_pool_count = 0;
     device->transfer_pool_bytes = 0;
     vkd3d_mutex_init(&device->transfer_pool_mutex);
+
+    vkd3d_mutex_init(&device->buffer_view_cache_mutex);
+    device->buffer_view_cache = vkd3d_calloc(VKD3D_BUFFER_VIEW_CACHE_SIZE, sizeof(*device->buffer_view_cache));
 
     vkd3d_desc_object_cache_init(&device->view_desc_cache, sizeof(struct vkd3d_view));
     vkd3d_desc_object_cache_init(&device->cbuffer_desc_cache, sizeof(struct vkd3d_cbuffer_desc));

@@ -5986,6 +5986,7 @@ static struct vkd3d_view *create_uint_view(struct d3d12_device *device, const st
 
     if (d3d12_resource_is_buffer(resource))
     {
+        resource->flags |= VKD3D_RESOURCE_BUFFER_VIEWS; /* the view can be kept: see vkd3d_buffer_view_cache_put */
         if (!vkd3d_create_buffer_view(device, VKD3D_DESCRIPTOR_MAGIC_UAV, resource->u.vk_buffer,
                     uint_format, view->info.buffer.offset, view->info.buffer.size, &uint_view))
         {

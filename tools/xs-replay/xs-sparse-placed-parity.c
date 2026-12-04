@@ -26,11 +26,95 @@ typedef HRESULT (WINAPI *signal_fn)(void *, void *, UINT64);
 enum { PAGE = 65536, WINDOW = 1024, PREFIX = PAGE - WINDOW / 2, PASSES = 10, POOL_FRAMES = 262144, BANK_TILES = 1024 };
 enum { CPU_PAGE = 4096, FALLBACK_WIDTH = 3 * CPU_PAGE + 3, RESULT_STRIDE = WINDOW + 16 };
 
+static int watch_timing(HMODULE dll, struct xs_device *device, HANDLE finished)
+{
+    enum { FRAMES = 256, ALIASES = 4096, MEASURED = 64, WARMUP = 8, SAMPLES = 32 };
+    const D3D12_HEAP_PROPERTIES rb = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
+    const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
+    D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = FRAMES * PAGE,
+            .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+            .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    struct xs_cmd_queue *queue;
+    struct xs_cmd_list *list;
+    struct xs_resource *source;
+    ID3D12Resource *result;
+    ID3D12Fence *fence;
+    void *allocator;
+    ULONG_PTR frames[FRAMES], count = FRAMES;
+    BYTE *data, *aliases;
+    UINT32 *values, pass, i;
+    LARGE_INTEGER before, after, frequency;
+    UINT64 ticks = 0;
+
+    EXPECT(AllocateUserPhysicalPages(GetCurrentProcess(), &count, frames) && count == FRAMES);
+    EXPECT((data = VirtualAlloc(NULL, FRAMES * PAGE, MEM_RESERVE, PAGE_READWRITE)));
+    EXPECT((aliases = VirtualAlloc(NULL, 2 * ALIASES * PAGE, MEM_RESERVE, PAGE_READWRITE)));
+    EXPECT(MapUserPhysicalPages(data, FRAMES, frames));
+    for (i = 0; i < ALIASES; ++i)
+        EXPECT(MapUserPhysicalPages(aliases + 2 * i * PAGE, 1, frames + i % FRAMES));
+
+    CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
+    CHECK(METHOD(device, 9, allocator_fn)(device, 0, GUID_EXPORT(IID_ID3D12CommandAllocator), &allocator));
+    CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL,
+            GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&list));
+    CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
+    CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)data, &desc, D3D12_RESOURCE_STATE_COMMON,
+            NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&source));
+    EXPECT(source->sparse);
+    desc.Width = SAMPLES * sizeof(*values);
+    CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &rb, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+            NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&result));
+    CHECK(ID3D12Resource_Map(result, 0, NULL, (void **)&values));
+    for (i = 0; i < SAMPLES; ++i)
+        ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, i * sizeof(*values), source->host_res,
+                (FRAMES / SAMPLES * i + 1) * PAGE - CPU_PAGE, sizeof(*values));
+    CHECK(METHOD(list, 9, close_fn)(list));
+    EXPECT(QueryPerformanceFrequency(&frequency));
+    for (pass = 1; pass <= MEASURED + WARMUP; ++pass)
+    {
+        if (pass == 2)
+        {
+            /* The contiguous source yields more dirty pages than one GameOS result. */
+            for (i = 0; i < FRAMES * PAGE; i += CPU_PAGE) data[i] = 2;
+        }
+        else
+        {
+            for (i = 0; i < SAMPLES; ++i)
+            {
+                UINT32 alias = ((pass + i) % (ALIASES / FRAMES)) * FRAMES + FRAMES / SAMPLES * i;
+                *(UINT32 *)(aliases + (2 * alias + 1) * PAGE - CPU_PAGE) = pass;
+            }
+        }
+        QueryPerformanceCounter(&before);
+        METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
+        QueryPerformanceCounter(&after);
+        if (pass > WARMUP) ticks += after.QuadPart - before.QuadPart;
+        CHECK(METHOD(queue, 16, signal_fn)(queue, fence, pass));
+        CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass, finished));
+        EXPECT(WaitForSingleObject(finished, 5000) == WAIT_OBJECT_0);
+        for (i = 0; i < SAMPLES; ++i) EXPECT(values[i] == pass);
+    }
+    printf("%u scattered aliases, %u fenced readbacks per pass, %.3f ms/submit\n", ALIASES, SAMPLES,
+            1000.0 * ticks / frequency.QuadPart / MEASURED);
+    ID3D12Resource_Unmap(result, 0, NULL);
+    ID3D12Resource_Release(result);
+    IUnknown_Release((IUnknown *)list);
+    IUnknown_Release((IUnknown *)source);
+    IUnknown_Release((IUnknown *)fence);
+    IUnknown_Release((IUnknown *)allocator);
+    IUnknown_Release((IUnknown *)queue);
+    EXPECT(VirtualFree(aliases, 0, MEM_RELEASE));
+    EXPECT(VirtualFree(data, 0, MEM_RELEASE));
+    EXPECT(FreeUserPhysicalPages(GetCurrentProcess(), &count, frames));
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
     HANDLE finished = CreateEventW(NULL, FALSE, FALSE, NULL);
     const bool wide = argc == 2 && !strcmp(argv[1], "--bank-boundary");
+    const bool timing = argc == 2 && !strcmp(argv[1], "--watch-timing");
     const UINT32 first = wide ? BANK_TILES - 1 : 0;
     const UINT64 boundary = (UINT64)(first + 1) * PAGE;
     const ULONG_PTR physical_count = first + 3;
@@ -54,11 +138,19 @@ int main(int argc, char **argv)
     BYTE *data, *guest, *alias_va, *writer, *fallback_va;
     unsigned int pass, i;
 
-    EXPECT((argc == 1 || wide) && dll && finished);
-    EXPECT((pfns = malloc(physical_count * sizeof(*pfns))));
+    EXPECT((argc == 1 || wide || timing) && dll && finished);
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
     EXPECT(device->sparse);
+    if (timing)
+    {
+        int status = watch_timing(dll, device, finished);
+
+        IUnknown_Release((IUnknown *)device);
+        CloseHandle(finished);
+        return status;
+    }
+    EXPECT((pfns = malloc(physical_count * sizeof(*pfns))));
     for (i = 0; i < 2; ++i)
     {
         queue_desc.Type = i ? D3D12_COMMAND_LIST_TYPE_COPY : D3D12_COMMAND_LIST_TYPE_DIRECT;

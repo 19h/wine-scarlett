@@ -1883,6 +1883,8 @@ static void xs_cl_Dispatch_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
     }
     if (xs_cut_q2_op(cl, false, 0)) return;
     dbg_record_op(cl, 'C', x, y, z);
+    if (cl->cur_pso && cl->cur_pso->is_compute && cl->dev->capture_used_compute)
+        xs_capture_used_compute(cl->cur_pso);
     xs_dbg_desc_probe(cl);
     if (cl->cur_pso && cl->cur_pso->is_compute && cl->cur_pso->cs.data && cl->cur_pso->cs.size >= 20 && cl->bound_srv_heap)
     {
@@ -3709,6 +3711,9 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                     cl->cur_pso ? xs_blob_tag(&cl->cur_pso->ps) : 0);
         return;
     }
+    if (sig && sig->host_sig && sig->dispatches_compute && max_cnt && arg && arg->host_res
+            && cl->cur_pso && cl->cur_pso->is_compute && cl->dev->capture_used_compute)
+        xs_capture_used_compute(cl->cur_pso);
     if (!ensure_host_pso_bound(cl) || !sig || !sig->host_sig || !arg || !arg->host_res)
         return;
 

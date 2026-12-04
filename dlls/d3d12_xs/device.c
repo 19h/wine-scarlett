@@ -758,10 +758,21 @@ static void xs_pso_classify(struct xs_pso *p)
     if (!p->is_compute || !p->cs.data) return;
     if (!p->is_bvh_builder && xs_blob_find(&p->cs, "\\XboxBvhBuilder\\"))
         p->is_bvh_builder = true;
-    if (xs_blob_find(&p->cs, "CS_RaytracingResolve") || xs_blob_find(&p->cs, "CS_DefragHeap_ComputeRelocations")
-            || (xs_blob_find(&p->cs, "CS_TransmissionVolumetrics_Tiled")
-                    && !xs_water_light_variant(p->cs.data, p->cs.size)))
+    if (xs_blob_find(&p->cs, "CS_RaytracingResolve") || xs_blob_find(&p->cs, "CS_DefragHeap_ComputeRelocations"))
         p->pass_class |= XS_PASS_LEFT_OUT;
+    if (xs_blob_find(&p->cs, "CS_TransmissionVolumetrics_Tiled"))
+    {
+        const char *exact = XS_GETENV("XS_WATER_WAVE_EXACT");
+        if (!exact || strcmp(exact, "1"))
+            p->pass_class |= XS_PASS_LEFT_OUT;
+        else if (!xs_water_light_variant(p->cs.data, p->cs.size)
+                || !p->dev->shader_subgroup_32 || !p->dev->shader_float64)
+        {
+            WARN("Using the existing water-light policy for shader %08x (unverified container or host capabilities).\n",
+                    xs_blob_tag(&p->cs));
+            p->pass_class |= XS_PASS_LEFT_OUT;
+        }
+    }
     /* XS_PROBE_INJECT=0 disables probe injection for diagnostics. */
     if (xs_blob_find(&p->cs, "CS_ScreenProbes_Inject"))
     {
@@ -781,17 +792,10 @@ static void xs_pso_classify(struct xs_pso *p)
     }
     if (xs_blob_find(&p->cs, "CS_ScreenProbes_TemporalResolve"))
         p->pass_class |= XS_PASS_PROBE_RESOLVE;
-    if (xs_blob_find(&p->cs, "CS_ScreenProbes_ActivateRays"))
-    {
-        const char *activate = XS_GETENV("XS_ACTIVATE_RAYS");
-        if (activate && !strcmp(activate, "0"))
-            p->pass_class |= XS_PASS_SKIP_PROBE_ACTIVATE;
-    }
     if (p->is_bvh_builder || p->pass_class)
     {
         static LONG n_cls[4];
-        UINT c = p->is_bvh_builder ? 0 : (p->pass_class & (XS_PASS_LEFT_OUT | XS_PASS_SKIP_PROBE_ACTIVATE)) ? 1
-                : (p->pass_class & XS_PASS_RAY_MISS) ? 2 : 3;
+        UINT c = p->is_bvh_builder ? 0 : (p->pass_class & XS_PASS_LEFT_OUT) ? 1 : (p->pass_class & XS_PASS_RAY_MISS) ? 2 : 3;
         LONG n = InterlockedIncrement(&n_cls[c]);
         static const char *const names[4] = { "structure builder", "left out", "ray miss", "probe resolve" };
         if (n <= 2 || !(n & (n - 1)))
@@ -802,8 +806,7 @@ static void xs_pso_classify(struct xs_pso *p)
 
 bool xs_pso_left_out(const struct xs_pso *p)
 {
-    return p && ((p->pass_class & XS_PASS_SKIP_PROBE_ACTIVATE)
-            || ((p->is_bvh_builder || (p->pass_class & XS_PASS_LEFT_OUT)) && !xs_bvh_builder_enabled()));
+    return p && (p->is_bvh_builder || (p->pass_class & XS_PASS_LEFT_OUT)) && !xs_bvh_builder_enabled();
 }
 
 /* The title crashes on purpose (a store to address 0 at image+0x2215c35) when its main loop's heartbeat has not
@@ -1349,6 +1352,17 @@ static bool xs_pso_compile_stage(struct xs_pso *p, const void *data, SIZE_T size
         a8_rt_mask |= XS_SHADER_FRAGMENT_BARYCENTRIC;
     if (p->dev->packed_b5_uav)
         a8_rt_mask |= XS_SHADER_PACKED_B5_UAV;
+    if (stage == XS_STAGE_CS)
+    {
+        if (p->dev->shader_subgroup_32 && p->dev->shader_float64 && xs_water_light_variant(data, size))
+            a8_rt_mask |= XS_SHADER_WATER_WAVE_EXACT;
+        if (xs_irradiance_variant(data, size))
+        {
+            if (p->dev->shader_subgroup_32) a8_rt_mask |= XS_SHADER_IRRADIANCE_EXACT;
+            else WARN("Using the existing irradiance translation for shader %08x (requires a 32-lane host subgroup).\n",
+                    xs_blob_tag(&p->cs));
+        }
+    }
     ok = xs_shader_compile_stage_info(data, size, stage, p->rs, a8_rt_mask, probe, spirv_out, spirv_size_out, &info);
     {
         UINT32 i, j;
@@ -2456,7 +2470,6 @@ ID3D12PipelineState *xs_pso_materialize(struct xs_pso *p)
 
     if (!p) return NULL;
     if (xs_pso_left_out(p)) return NULL; /* never built (callers return before reaching this; belt and braces) */
-    if (p->is_compute) xs_capture_used_compute(p);
     hp = InterlockedCompareExchangePointer((void * volatile *)&p->host_pso, NULL, NULL);
     if (hp) return hp;
     if (InterlockedCompareExchange(&p->compile_done, 0, 0))
@@ -2803,6 +2816,8 @@ HRESULT xs_cmd_sig_create(struct xs_device *dev, const D3D12_COMMAND_SIGNATURE_D
                     /* Scarlett indirect argument 0x69 (105): single-pass compute dispatch (stride 12: x, y, z) */
                     if ((UINT)args_copy[i].Type == 105u)
                         args_copy[i].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+                    if (args_copy[i].Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH)
+                        s->dispatches_compute = true;
                 }
                 s->first_arg_type = (UINT32)args_copy[0].Type;
                 host_desc.pArgumentDescs = args_copy;
@@ -4132,6 +4147,21 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
             &dev->fragment_shader_barycentric, sizeof(dev->fragment_shader_barycentric));
     ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_PACKED_B5_UAV,
             &dev->packed_b5_uav, sizeof(dev->packed_b5_uav));
+    {
+        const char *exact = XS_GETENV("XS_WATER_WAVE_EXACT");
+        const char *irradiance = XS_GETENV("XS_IRRADIANCE_EXACT");
+        const char *corpus = XS_GETENV("XS_CORPUS_DIR");
+        D3D12_FEATURE_DATA_D3D12_OPTIONS options;
+        D3D12_FEATURE_DATA_D3D12_OPTIONS1 waves;
+
+        dev->capture_used_compute = corpus && *corpus;
+        if (((exact && !strcmp(exact, "1")) || (irradiance && !strcmp(irradiance, "1")))
+                && SUCCEEDED(ID3D12Device2_CheckFeatureSupport(host_dev, D3D12_FEATURE_D3D12_OPTIONS1, &waves, sizeof(waves))))
+            dev->shader_subgroup_32 = waves.WaveOps && waves.WaveLaneCountMin == 32 && waves.WaveLaneCountMax == 32;
+        if (exact && !strcmp(exact, "1")
+                && SUCCEEDED(ID3D12Device2_CheckFeatureSupport(host_dev, D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options))))
+            dev->shader_float64 = options.DoublePrecisionFloatShaderOps;
+    }
     dev->frame_interval_us = 16667u;
     dev->frame_period = 1u;
     QueryPerformanceFrequency(&dev->qpc_freq);

@@ -12136,10 +12136,11 @@ static void seed_stage_and_abi(struct spv_ctx *c)
             /* Workgroup memory starts undefined: clear every word (sequence 0 is never voted) before any lane
              * can vote. Entry is straight-line code for the whole group, so the barrier is uniform. */
             {
-                UINT32 ptr = alloc_id(c);
+                /* the index first: an instruction emitted while this one is being written would land inside it */
+                UINT32 idx = emit_binop(c, SpvOpUMod, c->t_u32, tid, c_n), ptr = alloc_id(c);
                 spv_op(&c->sec_body, SpvOpAccessChain, 5);
                 spv_put(&c->sec_body, c->t_ptr_wg_u32); spv_put(&c->sec_body, ptr); spv_put(&c->sec_body, c->w64_vote_var);
-                spv_put(&c->sec_body, emit_binop(c, SpvOpUMod, c->t_u32, tid, c_n));
+                spv_put(&c->sec_body, idx);
                 spv_op(&c->sec_body, SpvOpAtomicStore, 5);
                 spv_put(&c->sec_body, ptr); spv_put(&c->sec_body, const_u32(c, SpvScopeWorkgroup));
                 spv_put(&c->sec_body, const_u32(c, 0)); spv_put(&c->sec_body, const_u32(c, 0));
@@ -14377,6 +14378,7 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
         /* SPIR-V 1.4 requires all statically referenced global variables in OpEntryPoint */
         add_iface(c, c->var_pc);
         add_iface(c, c->lds_var);
+        add_iface(c, c->w64_vote_var);
         add_iface(c, c->wg_loop_flag_var);
         add_iface(c, c->code_data_var);
         add_iface(c, c->var_heap_cbv);

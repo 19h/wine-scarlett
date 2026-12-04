@@ -293,6 +293,7 @@ configuration as the game.
 | `XS_GFX_ROOT_DEDUP=1` | Skip duplicate host graphics root writes after resolving and recording the guest root arguments. | `gfx_root_skip` |
 | `XS_GPU_DETILE=1` | Detile fully readable mip zero on the direct queue for eligible single-slice 2D textures with non-XOR layouts and 4-, 8- or 16-byte elements. Other uploads use the CPU. | `up_tex_gpu`, `up_tex` |
 | `XS_STATIC_PRIVATE_WATCH=1` | Update eligible private, typed and structured bindless buffer mirrors through the same dirty-page pass as placed GPU buffers. Shared and unwatchable mappings use the full comparison. | `STATIC_PRIVATE_WATCH`, `STATIC_VIEW_UPLOAD` with `XS_WATCH_TIMING=1` |
+| `XS_COALESCE_ORDER_POINTS=1` | Let the shared host queue batch deferred lists, signals and label writes within `XS_COALESCE_MS` (4 ms by default). Present drains its dependencies. | `FRAME_T uploads`, `sig_held`, and `still` |
 
 Use independent runs with each switch toggled and a shared warmed cache to
 compare upload and present time, frame-time percentiles and captured output.
@@ -353,6 +354,21 @@ changing the interval. Use the same native XS DLL as the title run.
 x86_64-w64-mingw32-gcc -O2 -Wall -o "$scene/frame-event-parity.exe" tools/xs-replay/frame-event-parity.c
 env -u DISPLAY WINE_GAMEOS=1 WINEPREFIX="$test_prefix" \
     "$wine_build/wine" "$scene/frame-event-parity.exe"
+```
+
+The queue coalescing fixture holds a producer behind a CPU fence, queues a
+dependent copy on another Scarlett queue, then releases the producer. It
+checks both the GPU readback and the CPU-visible label. Run both scheduler
+modes using the matching XS DLL.
+
+```sh
+x86_64-w64-mingw32-gcc -O2 -Wall -I dlls/d3d12_xs -I "$wine_build/include" \
+    -I include -I libs/vkd3d/include/vulkan \
+    -o "$scene/queue-coalesce-parity.exe" tools/xs-replay/queue-coalesce-parity.c
+for batch in 0 1; do
+    env -u DISPLAY WINE_GAMEOS=1 WINEPREFIX="$test_prefix" XS_COALESCE_ORDER_POINTS="$batch" \
+        "$wine_build/wine" "$scene/queue-coalesce-parity.exe"
+done
 ```
 
 `XS_IRRADIANCE_EXACT=1` adds a subgroup vote at the verified forward VCC

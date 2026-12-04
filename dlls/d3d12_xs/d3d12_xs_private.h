@@ -530,6 +530,7 @@ struct xs_desc_token
 struct xs_retired_host_res
 {
     ID3D12Resource *res;
+    struct xs_sparse_view *sparse;
     bool            unmap;
     bool            is_pooled;
     UINT8           pool_idx;
@@ -832,6 +833,7 @@ struct xs_device
     LONG                        placed_uav_buf_count;
     UINT64                      last_shadow_verify_frame;
     volatile UINT64             dbg_present_count;
+    struct xs_sparse_state     *sparse;
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);
@@ -911,6 +913,7 @@ struct xs_resource
     ULONGLONG                 last_scan_ms;
     ULONGLONG                 last_change_ms;
     UINT32                    collect_gen;    /* collection that last took it as a candidate */
+    struct xs_sparse_view    *sparse;
 };
 
 struct xs_heap
@@ -1534,6 +1537,21 @@ void xs_root_sig_sanitize(BYTE *buf, SIZE_T size, D3D12_ROOT_SIGNATURE_FLAGS *or
 void xs_root_sig_parse(struct xs_root_sig *rs, const BYTE *sanitized, SIZE_T size);
 void xs_desc_flush_pending_pages(struct xs_device *dev, struct xs_desc_heap *h);
 UINT64 xs_device_gpu_safe_epoch(struct xs_device *dev);
+UINT64 xs_vram_budget(void);
+void xs_sparse_init(struct xs_device *dev);
+bool xs_sparse_finish(struct xs_device *dev);
+void xs_sparse_destroy(struct xs_device *dev);
+bool xs_sparse_create_buffer(struct xs_resource *res, const D3D12_RESOURCE_DESC *desc);
+void xs_sparse_detach(struct xs_device *dev, struct xs_sparse_view *view);
+void xs_sparse_release(struct xs_device *dev, struct xs_sparse_view *view);
+bool xs_sparse_prepare(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, bool *recorded);
+bool xs_record_sparse_uploads(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, bool *recorded);
+void xs_flush_sparse_uploads(void);
+bool xs_sparse_failed(struct xs_device *dev);
+void xs_sparse_fail(struct xs_device *dev);
+bool xs_stage_sparse_upload(struct xs_device *dev, ID3D12GraphicsCommandList *list, ID3D12Resource *dst,
+        UINT64 offset, const void *data, SIZE_T size);
+void xs_sparse_accept_readback(struct xs_resource *res, UINT64 offset, const void *data, SIZE_T size);
 void xs_diag_dump(struct xs_device *dev);
 void xs_dbg_alloc_dump(void);
 void xs_raw_va_mirror(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va);

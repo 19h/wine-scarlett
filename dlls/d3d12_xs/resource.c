@@ -1744,7 +1744,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized_i(struct xs_device *dev, D3
             return xs_stage_title_bytes(dev, true, xbox_va, (const BYTE *)res->cpu_ptr + off, byte_size);
         /* Placed DEFAULT/UAV buffers with uav_buf_shadow are synced directly into res->host_res
          * at 64B cache-line granularity before every GPU submit (preserving GPU UAV writes!). */
-        if (res->is_placed_x && res->cpu_ptr && !res->mapped_upload_ptr && !res->uav_buf_shadow
+        if (res->is_placed_x && res->cpu_ptr && !res->mapped_upload_ptr && !res->uav_buf_shadow && !res->sparse
                 && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
         {
             return xs_stage_title_bytes(dev, mirror, xbox_va, (const BYTE *)res->cpu_ptr + off, byte_size);
@@ -1808,7 +1808,8 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_i(struct xs_device *dev, D3D1
                 TRACE("Unaligned Scarlett CBV #%ld va=%#I64x off=%#I64x host=%#I64x sz=%I64u -> staging 256B-aligned\n",
                         (long)s_unaligned_cbv, xbox_va, off, host_addr, byte_size);
         }
-        if (!unaligned && !(res->is_placed_x && res->cpu_ptr && !res->mapped_upload_ptr && !res->uav_buf_shadow
+        if (!unaligned && !(res->is_placed_x && res->cpu_ptr && !res->mapped_upload_ptr
+                && !res->uav_buf_shadow && !res->sparse
                 && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER))
         {
             if (res->is_placed_x && res->mapped_upload_ptr && res->cpu_ptr
@@ -2917,6 +2918,35 @@ static void xs_record_watch_copy(ID3D12GraphicsCommandList *list, ID3D12Resource
         batch->regions[batch->count++] = (VkBufferCopy){src_offset, dst_offset, size};
     }
     else ID3D12GraphicsCommandList_CopyBufferRegion(list, dst, dst_offset, src, src_offset, size);
+}
+
+bool xs_stage_sparse_upload(struct xs_device *dev, ID3D12GraphicsCommandList *list, ID3D12Resource *dst,
+        UINT64 offset, const void *data, SIZE_T size)
+{
+    struct xs_upload_chunk *chunk;
+    UINT64 src_offset;
+
+    if (!(chunk = xs_reserve_upload(dev, size, 16, &src_offset))) return false;
+    memcpy(chunk->ptr + src_offset, data, size);
+    xs_record_watch_copy(list, dst, offset, chunk->buf, src_offset, size);
+    return true;
+}
+
+bool xs_record_sparse_uploads(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, bool *recorded)
+{
+    struct xs_watch_copy_batch copies = {.list = list};
+    bool success;
+
+    copies.copy_regions = xs_watch_copy_regions_fn();
+    if (copies.copy_regions) xs_watch_copies = &copies;
+    success = xs_sparse_prepare(q, list, recorded);
+    xs_watch_copies = NULL;
+    return success;
+}
+
+void xs_flush_sparse_uploads(void)
+{
+    if (xs_watch_copies) xs_flush_watch_copies(xs_watch_copies);
 }
 
 #define XS_UAV_UPLOAD_RUN_MAX (4u * 1024 * 1024)
@@ -4664,8 +4694,6 @@ void xs_device_destroy_mem_pools(struct xs_device *dev)
     dev->wbuf_count = dev->wbuf_cap = 0;
 }
 
-static UINT64 xs_vram_budget(void);
-
 /* upload: allocate a buffer from the UPLOAD pool (CPU-mapped; every resource of a block shares the block's single
  * host mapping, instead of one device-memory allocation and mapping per buffer). */
 static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r,
@@ -4964,7 +4992,8 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
 }
 
 static void xs_device_defer_release_host_res_ex(struct xs_device *dev, ID3D12Resource *res, bool unmap,
-        bool is_pooled, UINT8 pool_idx, UINT32 pool_block, UINT64 pool_off, UINT64 pool_size)
+        bool is_pooled, UINT8 pool_idx, UINT32 pool_block, UINT64 pool_off, UINT64 pool_size,
+        struct xs_sparse_view *sparse)
 {
     struct xs_retired_host_res *arr;
     UINT32 nc;
@@ -4987,6 +5016,7 @@ static void xs_device_defer_release_host_res_ex(struct xs_device *dev, ID3D12Res
         if (!arr)
         {
             LeaveCriticalSection(&dev->lock);
+            if (sparse) return; /* XS still owns the detached view until device teardown. */
             if (unmap) ID3D12Resource_Unmap(res, 0, NULL);
             ID3D12Resource_Release(res);
             if (is_pooled) xs_pool_free_slice(dev, pool_idx, pool_block, pool_off, pool_size);
@@ -4996,6 +5026,7 @@ static void xs_device_defer_release_host_res_ex(struct xs_device *dev, ID3D12Res
         dev->retired_cap = nc;
     }
     dev->retired_res[dev->retired_count].res = res;
+    dev->retired_res[dev->retired_count].sparse = sparse;
     dev->retired_res[dev->retired_count].unmap = unmap;
     dev->retired_res[dev->retired_count].is_pooled = is_pooled;
     dev->retired_res[dev->retired_count].pool_idx = pool_idx;
@@ -5011,7 +5042,7 @@ static void xs_device_defer_release_host_res_ex(struct xs_device *dev, ID3D12Res
 
 static void xs_device_defer_release_host_res(struct xs_device *dev, ID3D12Resource *res, bool unmap)
 {
-    xs_device_defer_release_host_res_ex(dev, res, unmap, false, 0, 0, 0, 0);
+    xs_device_defer_release_host_res_ex(dev, res, unmap, false, 0, 0, 0, 0, NULL);
 }
 
 void xs_device_retire_host_res(struct xs_device *dev, ID3D12Resource *res)
@@ -5087,6 +5118,7 @@ void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all)
         if (due[i].unmap)
             ID3D12Resource_Unmap(due[i].res, 0, NULL);
         ID3D12Resource_Release(due[i].res);
+        if (due[i].sparse) xs_sparse_release(dev, due[i].sparse);
         if (due[i].is_pooled)
             xs_pool_free_slice(dev, due[i].pool_idx, due[i].pool_block, due[i].pool_off, due[i].pool_size);
     }
@@ -5099,7 +5131,7 @@ void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all)
  * 13.5 GB of unified memory and the host also needs render targets, rings and other processes' VRAM. On NVIDIA/Linux
  * exhausting VRAM leaves allocations failing or unbacked (GPU faults / hangs), so beyond the budget title resources
  * are placed in system memory (memory type without host access, usable for optimal images; slower but valid). */
-static UINT64 xs_vram_budget(void)
+UINT64 xs_vram_budget(void)
 {
     static UINT64 budget;
     if (!budget)
@@ -5158,13 +5190,14 @@ static void xs_resource_free_body(struct xs_resource *r, bool release_dev)
     }
     if (r->xg_sub_off) HeapFree(GetProcessHeap(), 0, r->xg_sub_off);
     if (r->xg_sub_len) HeapFree(GetProcessHeap(), 0, r->xg_sub_len);
+    if (r->sparse) xs_sparse_detach(r->dev, r->sparse);
     if (r->upload_res)
     {
         /* an upload-backed placed buffer (host_res == upload_res) may live in the upload pool */
         bool pooled = r->host_is_pooled && r->host_res == r->upload_res;
         if ((release_dev || r->defer_host_release) && r->dev)
             xs_device_defer_release_host_res_ex(r->dev, r->upload_res, r->mapped_upload_ptr != NULL,
-                    pooled, r->host_pool_idx, r->host_pool_block, r->host_pool_off, r->host_pool_size);
+                    pooled, r->host_pool_idx, r->host_pool_block, r->host_pool_off, r->host_pool_size, NULL);
         else
         {
             if (r->mapped_upload_ptr)
@@ -5177,10 +5210,10 @@ static void xs_resource_free_body(struct xs_resource *r, bool release_dev)
     if (r->host_res && r->host_res != r->upload_res)
     {
         /* also the image of a host copy the sweep dropped (xs_device_sweep_host_copies): work in flight may read it */
-        if ((release_dev || r->defer_host_release) && r->dev)
+        if ((release_dev || r->defer_host_release || r->sparse) && r->dev)
             xs_device_defer_release_host_res_ex(r->dev, r->host_res, false,
                     r->host_is_pooled, r->host_pool_idx, r->host_pool_block,
-                    r->host_pool_off, r->host_pool_size);
+                    r->host_pool_off, r->host_pool_size, r->sparse);
         else
         {
             ID3D12Resource_Release(r->host_res);
@@ -6139,7 +6172,10 @@ HRESULT xs_resource_create_placed_x(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADD
      * same backing that the copy writes. Refreshing a mapped upload during a bind can race
      * the copy and put old title bytes over the GPU's result. */
     cv_ptr = sanitize_clear_value(&clean, clear_val, &cv_tmp);
-    hr = xs_alloc_title_resource(dev, r, &hp, D3D12_HEAP_FLAG_NONE, &clean, init_state, cv_ptr, true);
+    if (init_state == D3D12_RESOURCE_STATE_COMMON && xs_sparse_create_buffer(r, &clean))
+        hr = S_OK;
+    else
+        hr = xs_alloc_title_resource(dev, r, &hp, D3D12_HEAP_FLAG_NONE, &clean, init_state, cv_ptr, true);
     if (FAILED(hr))
     {
         WARN("CreatePlacedResourceX host backing failed (dim=%u, fmt=%u, w=%llu, h=%u, va=%#llx) hr=%#x\n",
@@ -6149,9 +6185,9 @@ HRESULT xs_resource_create_placed_x(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADD
     else if (clean.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
     {
         r->host_va = ID3D12Resource_GetGPUVirtualAddress(r->host_res);
-        if (clean.Width)
+        if (clean.Width && !r->sparse)
             xs_enqueue_zero_buf(dev, r->host_res, clean.Width);
-        if (r->cpu_ptr && clean.Width)
+        if (r->cpu_ptr && clean.Width && !r->sparse)
         {
             r->uav_buf_shadow = VirtualAlloc(NULL, (SIZE_T)clean.Width, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
             if (r->uav_buf_shadow)

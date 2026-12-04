@@ -485,7 +485,7 @@ struct d3d12_heap *unsafe_impl_from_ID3D12Heap(ID3D12Heap *iface);
 #define VKD3D_RESOURCE_DEDICATED_HEAP 0x00000008
 #define VKD3D_RESOURCE_LINEAR_TILING  0x00000010
 #define VKD3D_RESOURCE_BUFFER_VIEWS   0x00000020 /* has had buffer views: purge the view cache on destruction */
-#define VKD3D_RESOURCE_SPARSE_WINDOW  0x00000040
+#define VKD3D_RESOURCE_SPARSE_BUFFER  0x00000040
 
 struct vkd3d_tiled_region_extent
 {

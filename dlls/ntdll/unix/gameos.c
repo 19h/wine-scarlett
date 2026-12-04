@@ -646,7 +646,7 @@ NTSTATUS WINAPI NtDirectGraphicsCall( ULONG code, void *in_buf, ULONG in_len,
         if (!args || in_len != 2 * sizeof(*args)) return STATUS_INVALID_PARAMETER;
         return gameos_notify_storage_write( args[0], args[1] );
     }
-    case 0x001500C4: /* Wine GameOS internal: enable kernel UFFD write-watch on placed GPU memory */
+    case GAMEOS_ENABLE_WRITE_WATCH:
     case GAMEOS_ENABLE_PRIVATE_WATCH:
     {
         UINT64 *args = in_buf;

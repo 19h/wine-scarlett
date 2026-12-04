@@ -227,14 +227,76 @@ static bool ensure_present_resources_locked(struct xs_cmd_queue *q, HWND hwnd,
     return true;
 }
 
+/* The collection of a sync (mapped buffers, static views, textures) on a thread of its own, while the submitting
+ * thread runs the write-watch pass (UAV buffer shadows, descriptor heaps): the two look at disjoint resources and
+ * neither needs the other's result. One collection at a time; a sync that finds it busy collects itself.
+ * XS_ASYNC_COLLECT=0: collect first, as before. */
+static struct
+{
+    SRWLOCK busy;
+    HANDLE thread, go, done;
+    struct xs_device *dev;
+    struct xs_dirty_tex_item *out;
+    UINT32 cap, result;
+} xs_ac = { SRWLOCK_INIT };
+
+static DWORD WINAPI xs_ac_proc(void *arg)
+{
+    for (;;)
+    {
+        WaitForSingleObject(xs_ac.go, INFINITE);
+        xs_ac.result = xs_device_collect_dirty_placed_resources(xs_ac.dev, xs_ac.out, xs_ac.cap);
+        SetEvent(xs_ac.done);
+    }
+    return 0;
+}
+
+static bool xs_ac_start(struct xs_device *dev, struct xs_dirty_tex_item *out, UINT32 cap)
+{
+    static int enabled = -1;
+    if (enabled < 0)
+    {
+        const char *e = XS_GETENV("XS_ASYNC_COLLECT");
+        enabled = !e || strcmp(e, "0");
+    }
+    if (!enabled || !TryAcquireSRWLockExclusive(&xs_ac.busy)) return false;
+    if (!xs_ac.thread)
+    {
+        if (!xs_ac.go) xs_ac.go = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (!xs_ac.done) xs_ac.done = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (xs_ac.go && xs_ac.done) xs_ac.thread = CreateThread(NULL, 0, xs_ac_proc, NULL, 0, NULL);
+        if (!xs_ac.thread)
+        {
+            ReleaseSRWLockExclusive(&xs_ac.busy);
+            return false;
+        }
+    }
+    xs_ac.dev = dev;
+    xs_ac.out = out;
+    xs_ac.cap = cap;
+    SetEvent(xs_ac.go);
+    return true;
+}
+
+static UINT32 xs_ac_join(void)
+{
+    LONG64 ft0 = xs_ft_now();
+    UINT32 n;
+    WaitForSingleObject(xs_ac.done, INFINITE);
+    n = xs_ac.result;
+    ReleaseSRWLockExclusive(&xs_ac.busy);
+    xs_ft_add(XS_FT_UP_COLLECT, ft0);
+    return n;
+}
+
 /* Flush dirty XMem placed resources prior to submitting command lists.
  * The allocator slot and its staging chunks remain live through the queue's upload fence. */
 static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool *locked_out, UINT32 *slot_out,
         struct xs_dirty_tex_item *held_texs, UINT32 held_cap, UINT32 *n_held_out)
 {
     D3D12_COMMAND_LIST_TYPE cl_type;
-    UINT32 n_dirty, slot;
-    bool recorded = false;
+    UINT32 n_dirty = 0, slot;
+    bool recorded = false, async = false;
     bool has_uav_bufs = (q->dev->placed_uav_buf_count > 0);
 
     if (locked_out) *locked_out = false;
@@ -244,6 +306,9 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
     cl_type = ((UINT)q->m_Type >= 4) ? D3D12_COMMAND_LIST_TYPE_COPY : q->m_Type;
 
     /* Single-pass sync of CPU-mapped buffers + collect dirty textures (DIRECT queues only can transition SRVs) */
+    if (cl_type == D3D12_COMMAND_LIST_TYPE_DIRECT && has_uav_bufs)
+        async = xs_ac_start(q->dev, held_texs, held_cap);
+    if (!async)
     {
         LONG64 ft0 = xs_ft_now();
         n_dirty = xs_device_collect_dirty_placed_resources(q->dev,
@@ -251,6 +316,7 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
                 held_cap);
         xs_ft_add(XS_FT_UP_COLLECT, ft0);
     }
+#define XS_AC_JOIN() do { if (async) { n_dirty = xs_ac_join(); async = false; } } while (0)
     if (!n_dirty && !has_uav_bufs && cl_type == D3D12_COMMAND_LIST_TYPE_COPY)
         return NULL;
 
@@ -260,6 +326,7 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
         xs_ft_add(XS_FT_UP_LOCK, ft0);
     }
     has_uav_bufs = (q->dev->placed_uav_buf_count > 0);
+    if (!has_uav_bufs) XS_AC_JOIN();
     if (!n_dirty && !has_uav_bufs)
     {
         xs_device_sync_watched_gpu_memory(q->dev, NULL, cl_type);
@@ -271,6 +338,7 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
     if (!q->upload_fence && FAILED(ID3D12Device2_CreateFence(q->dev->host_dev, 0,
             D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&q->upload_fence)))
     {
+        XS_AC_JOIN();
         LeaveCriticalSection(&q->dev->upload_lock);
         xs_device_release_dirty_tex_refs(held_texs, n_dirty);
         return NULL;
@@ -282,6 +350,7 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
         if (FAILED(ID3D12Device2_CreateCommandAllocator(q->dev->host_dev, cl_type,
                 &IID_ID3D12CommandAllocator, (void **)&q->upload_alloc[slot])))
         {
+            XS_AC_JOIN();
             LeaveCriticalSection(&q->dev->upload_lock);
             xs_device_release_dirty_tex_refs(held_texs, n_dirty);
             return NULL;
@@ -292,6 +361,7 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
         if (FAILED(ID3D12Device2_CreateCommandList(q->dev->host_dev, 0, cl_type,
                 q->upload_alloc[slot], NULL, &IID_ID3D12GraphicsCommandList, (void **)&q->upload_cl[slot])))
         {
+            XS_AC_JOIN();
             LeaveCriticalSection(&q->dev->upload_lock);
             xs_device_release_dirty_tex_refs(held_texs, n_dirty);
             return NULL;
@@ -306,12 +376,15 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
     if (FAILED(ID3D12CommandAllocator_Reset(q->upload_alloc[slot]))
             || FAILED(ID3D12GraphicsCommandList_Reset(q->upload_cl[slot], q->upload_alloc[slot], NULL)))
     {
+        XS_AC_JOIN();
         LeaveCriticalSection(&q->dev->upload_lock);
         xs_device_release_dirty_tex_refs(held_texs, n_dirty);
         return NULL;
     }
 
     recorded |= xs_device_sync_watched_gpu_memory(q->dev, q->upload_cl[slot], cl_type);
+    XS_AC_JOIN();
+#undef XS_AC_JOIN
     if (n_dirty)
     {
         LONG64 ft0 = xs_ft_now();

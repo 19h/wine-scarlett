@@ -221,12 +221,31 @@ static void xs_cl_checkpoint(struct xs_cmd_list *cl)
 }
 
 
+/* ---- Indirect clamp windows --------------------------------------------------------------------------------------
+ * Every indirect argument record is clamped by a small dispatch before the host executes it (garbage counts hang the
+ * GPU; a console mesh record fills only X). The title draws its objects with one single-record ExecuteIndirect each,
+ * stepping through one argument buffer, a few thousand a frame: a dispatch, two barriers and a render pass restart
+ * per object. Instead the first execute of such a run clamps a window of the records that follow, at the spacing
+ * seen between the executes before, and the next executes that land on that grid read their clamped copy. The
+ * arguments cannot change while a window is open: it closes at every command that writes memory or orders work
+ * (barriers, copies, clears, writes, dispatches, waits), when the scratch is reused, and at Close/Reset.
+ * XS_EI_WINDOW=0 clamps every execute on its own. */
+static inline void xs_cl_eiw_close(struct xs_cmd_list *cl)
+{
+    cl->eiw_res = NULL;
+    cl->eil_res = NULL;
+}
+
 /* XS_CHECKPOINTS: marker for a non-draw command (kind 'X'), so hangs between draws can be attributed */
 static void xs_cl_cmd_mark(struct xs_cmd_list *cl, const char *name)
 {
     UINT64 marker;
     char line[400];
     int len;
+    /* Commands that neither write memory nor order work leave a clamp window open */
+    if (cl && strcmp(name, "SetGraphicsRootSRV") && strcmp(name, "BeginQuery") && strcmp(name, "EndQuery")
+            && strcmp(name, "BeginRenderPass") && strcmp(name, "EndRenderPass") && strcmp(name, "SetPredication"))
+        xs_cl_eiw_close(cl);
     if (cl) cl->part_work = true; /* every caller records work (copies, clears, barriers, writes): see xs_cl_wait_value */
     if (!cl || !xs_checkpoints_path() || !cl->host_cl) return;
     marker = ((UINT64)cl->ckpt_serial << 32) | ++cl->ckpt_count;
@@ -846,6 +865,7 @@ static void dbg_bc_mark(struct xs_cmd_list *cl, UINT32 idx);
 
 static HRESULT xs_cl_Close_i(struct xs_cmd_list *cl)
 {
+    xs_cl_eiw_close(cl);
     if (cl->host_cl && cl->indirect_scratch && cl->indirect_scratch_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
     {
         D3D12_RESOURCE_BARRIER b;
@@ -896,6 +916,7 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
     ID3D12PipelineState *host_pso = NULL;
     HRESULT hr;
     if (!alloc || !alloc->host_alloc) return E_INVALIDARG;
+    xs_cl_eiw_close(cl);
     cl->alloc = alloc;
     cl->cur_pso = init_pso;
     cl->cur_gfx_rs = NULL;
@@ -1787,6 +1808,7 @@ static bool xs_cl_skip_sky_miss(const struct xs_cmd_list *cl)
 static void xs_cl_Dispatch_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
 {
     xs_rec_cl = cl;
+    xs_cl_eiw_close(cl);
     if (cl->cur_pso && cl->cur_pso->is_compute)
     {
         /* passes left out on purpose return before any binding, descriptor or memory work */
@@ -2683,6 +2705,7 @@ static UINT32 WINAPI xs_cl_ResourceBarrier(struct xs_cmd_list *cl, UINT num, con
     UINT i, out_n = 0;
     dbg_bc_site(cl, 1);
 
+    xs_cl_eiw_close(cl);
     if (!cl->host_cl || !num || !barriers) return 0;
     if (num > 16)
     {
@@ -3545,6 +3568,7 @@ static bool xs_cl_ensure_indirect_scratch(struct xs_cmd_list *cl, UINT64 need_by
 
     if (cl->indirect_scratch)
         xs_device_retire_host_res(cl->dev, cl->indirect_scratch);
+    xs_cl_eiw_close(cl);
     cl->indirect_scratch = buf;
     cl->indirect_scratch_va = ID3D12Resource_GetGPUVirtualAddress(buf);
     cl->indirect_scratch_size = alloc_sz;
@@ -3642,11 +3666,58 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
     if (clamp_kind <= 3u && cl->m_Type != D3D12_COMMAND_LIST_TYPE_COPY && (UINT)cl->m_Type < 4u
             && xs_device_ensure_indirect_clamp(cl->dev))
     {
+        static int window = -1;
         UINT eff_max = max_cnt;
         UINT64 cap_max = (16ull * 1024 * 1024) / stride;
         UINT64 need_bytes, aligned_need;
+        UINT32 clamp_stride = stride, win_spacing = 0;
+
+        if (window < 0)
+        {
+            const char *e = XS_GETENV("XS_EI_WINDOW");
+            window = !e || strcmp(e, "0");
+        }
+        if (window && max_cnt == 1 && !cnt)
+        {
+            /* Learn the spacing of a run of single-record executes on one buffer */
+            if (cl->eil_res == arg && aoff > cl->eil_aoff)
+            {
+                UINT64 d = aoff - cl->eil_aoff;
+                if (d >= min_stride && d >= stride && !(d & 3) && d <= 4096)
+                    arg->ei_spacing = (UINT32)d;
+            }
+            cl->eil_res = arg;
+            cl->eil_aoff = aoff;
+            if (cl->eiw_res == arg && cl->eiw_kind == clamp_kind && cl->eiw_stride == stride
+                    && aoff >= cl->eiw_base && aoff < cl->eiw_end && !((aoff - cl->eiw_base) % cl->eiw_spacing)
+                    && cl->indirect_scratch_state == D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
+            {
+                InterlockedIncrement(&cl->dev->ei_windowed);
+                if (clamp_kind == 2u)
+                    xs_cl_prepare_compute_roots(cl);
+                else
+                    xs_cl_prepare_graphics_roots(cl);
+                ID3D12GraphicsCommandList6_ExecuteIndirect(cl->host_cl, sig->host_sig, 1,
+                        cl->indirect_scratch, cl->eiw_dst + (aoff - cl->eiw_base), NULL, 0);
+                return;
+            }
+            /* Open a window here: up to 64 KiB of records at the learned spacing */
+            if (arg->ei_spacing >= stride && arg->ei_spacing >= min_stride && !(arg->ei_spacing & 3))
+            {
+                UINT64 sp = arg->ei_spacing, k = 1 + (arg->desc.Width - aoff - min_stride) / sp;
+                if (k > 65536 / sp) k = 65536 / sp;
+                if (k >= 2)
+                {
+                    win_spacing = (UINT32)sp;
+                    clamp_stride = (UINT32)sp;
+                    eff_max = (UINT)k;
+                    cap_max = k;
+                }
+            }
+        }
+        InterlockedIncrement(&cl->dev->ei_clamped[clamp_kind]);
         if ((UINT64)eff_max > cap_max) eff_max = (UINT)cap_max;
-        need_bytes = (UINT64)eff_max * stride;
+        need_bytes = (UINT64)eff_max * clamp_stride;
         aligned_need = (need_bytes + 15ull) & ~15ull;
 
         if (eff_max > 0 && xs_cl_ensure_indirect_scratch(cl, aligned_need))
@@ -3662,7 +3733,10 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
             if (arg_va)
             {
                 if (cl->indirect_scratch_used + aligned_need > cl->indirect_scratch_size)
+                {
                     cl->indirect_scratch_used = 0;
+                    cl->eiw_res = NULL; /* its records get overwritten */
+                }
                 dst_off = cl->indirect_scratch_used;
                 cl->indirect_scratch_used += aligned_need;
 
@@ -3688,7 +3762,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                 cnt_base = cnt_va ? (coff & ~255ull) : 0;
 
                 pc[0] = clamp_kind;
-                pc[1] = stride / 4u;
+                pc[1] = clamp_stride / 4u;
                 pc[2] = eff_max;
                 pc[3] = (UINT32)((aoff - src_base) / 4u);
                 pc[4] = (UINT32)((dst_off - dst_base) / 4u);
@@ -3729,6 +3803,17 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                 if (!ensure_host_pso_bound(cl))
                     return;
 
+                if (win_spacing)
+                {
+                    cl->eiw_res = arg;
+                    cl->eiw_base = aoff;
+                    cl->eiw_end = aoff + (UINT64)eff_max * win_spacing;
+                    cl->eiw_dst = dst_off;
+                    cl->eiw_spacing = win_spacing;
+                    cl->eiw_kind = clamp_kind;
+                    cl->eiw_stride = stride;
+                    eff_max = 1;
+                }
                 ID3D12GraphicsCommandList6_ExecuteIndirect(cl->host_cl, sig->host_sig, eff_max,
                         cl->indirect_scratch, dst_off, cnt ? cnt->host_res : NULL, coff);
                 if (cl->dbg_bc_buf && cl->dbg_op_count && cl->dbg_op_count <= 1024) /* XS_BREADCRUMB debug */
@@ -4440,6 +4525,7 @@ static void xs_cl_wait_value(struct xs_cmd_list *cl, UINT64 va, UINT func, UINT6
     static LONG s_logs;
     LONG n;
     if (!cl || !cl->dev) return;
+    xs_cl_eiw_close(cl); /* another queue may change the arguments meanwhile */
     n = InterlockedIncrement(&s_logs);
     if (n <= 32 || !(n & (n - 1)))
         WARN("WAIT #%ld list %p (type %u, piece %u, %s work before): %u-bit value at %#I64x func %u ref %#I64x mask %#I64x flags %#x\n",

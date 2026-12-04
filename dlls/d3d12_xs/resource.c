@@ -1941,6 +1941,8 @@ static struct xs_upload_chunk *xs_reserve_upload(struct xs_device *dev, UINT64 s
     struct xs_upload_chunk *chunk = dev->upload_recording, **link;
     UINT64 start = chunk ? (chunk->used + alignment - 1) & ~(alignment - 1) : 0;
 
+    __atomic_fetch_add(&dev->upload_bytes, (LONG64)size, __ATOMIC_RELAXED);
+
     if (!chunk || start > chunk->size || size > chunk->size - start)
     {
         /* Most submissions stage small buffer changes. Large detiled subresources

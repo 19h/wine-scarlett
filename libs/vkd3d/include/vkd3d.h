@@ -449,6 +449,21 @@ VKD3D_API HRESULT vkd3d_create_image_resource(ID3D12Device *device,
  * completes and the resource is released. Size covers the full allocation. */
 VKD3D_API HRESULT vkd3d_create_host_buffer(ID3D12Device *device, void *address, uint64_t size,
         ID3D12Resource **resource);
+/* A buffer owned by the returned resource. The caller supplies and retains
+ * the tile memory and orders each bind before use of the affected bytes. */
+struct vkd3d_sparse_buffer
+{
+    VkBuffer buffer;
+    VkMemoryRequirements requirements;
+};
+VKD3D_API HRESULT vkd3d_create_sparse_buffer(ID3D12Device *device, uint64_t size,
+        struct vkd3d_sparse_buffer *sparse, ID3D12Resource **resource);
+/* Queue an ordered batch of non-overlapping sparse binds. The arrays can be
+ * reused on return. The caller retains every buffer and backing allocation
+ * through the bind and its last GPU use, as for a recorded command list.
+ * A submission error after enqueue marks the device removed. */
+VKD3D_API HRESULT vkd3d_queue_bind_sparse_buffers(ID3D12CommandQueue *queue, unsigned int count,
+        const VkSparseBufferMemoryBindInfo *buffers);
 /* Record a batch from separate backing allocations with disjoint destinations. */
 VKD3D_API HRESULT vkd3d_copy_buffer_regions(ID3D12GraphicsCommandList *list, ID3D12Resource *dst,
         ID3D12Resource *src, unsigned int count, const VkBufferCopy *regions);

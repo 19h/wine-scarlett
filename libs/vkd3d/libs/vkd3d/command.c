@@ -118,6 +118,9 @@ HRESULT vkd3d_queue_create(struct d3d12_device *device,
 
     object->completed_sequence_number = 0;
     object->submitted_sequence_number = 0;
+    object->sparse_timeline = VK_NULL_HANDLE;
+    object->sparse_timeline_value = 0;
+    object->sparse_failed = false;
 
     object->vk_family_index = family_index;
     object->vk_queue_flags = properties->queueFlags;
@@ -144,6 +147,18 @@ void vkd3d_queue_destroy(struct vkd3d_queue *queue, struct d3d12_device *device)
     unsigned int i;
 
     vkd3d_mutex_lock(&queue->mutex);
+
+    if (queue->sparse_timeline)
+    {
+        const VkSemaphoreWaitInfoKHR wait = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO_KHR,
+                NULL, 0, 1, &queue->sparse_timeline, &queue->sparse_timeline_value};
+        VkResult vr;
+
+        if (queue->sparse_timeline_value
+                && (vr = VK_CALL(vkWaitSemaphoresKHR(device->vk_device, &wait, UINT64_MAX))) < 0)
+            WARN("Failed to retire sparse binds, vr %d.\n", vr);
+        VK_CALL(vkDestroySemaphore(device->vk_device, queue->sparse_timeline, NULL));
+    }
 
     for (i = 0; i < queue->semaphore_count; ++i)
         VK_CALL(vkDestroySemaphore(device->vk_device, queue->semaphores[i].vk_semaphore, NULL));
@@ -4760,8 +4775,25 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(ID3D12GraphicsC
             }
 
             case D3D12_RESOURCE_BARRIER_TYPE_ALIASING:
-                have_aliasing_barriers = true;
-                continue;
+            {
+                const D3D12_RESOURCE_ALIASING_BARRIER *alias = &current->u.Aliasing;
+                const struct d3d12_resource *before = unsafe_impl_from_ID3D12Resource(alias->pResourceBefore);
+                const struct d3d12_resource *after = unsafe_impl_from_ID3D12Resource(alias->pResourceAfter);
+
+                if (!before || !after || !d3d12_resource_is_buffer(before) || !d3d12_resource_is_buffer(after))
+                {
+                    have_aliasing_barriers = true;
+                    continue;
+                }
+
+                /* The buffer handles can name the same memory. A barrier
+                 * scoped to either handle alone cannot order both accesses. */
+                src_access_mask = VK_ACCESS_MEMORY_WRITE_BIT;
+                dst_access_mask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+                src_stage_mask = dst_stage_mask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+                resource = NULL;
+                break;
+            }
             default:
                 WARN("Invalid barrier type %#x.\n", current->Type);
                 continue;
@@ -6987,6 +7019,11 @@ static void d3d12_command_queue_destroy_op(struct vkd3d_cs_op_data *op)
         case VKD3D_CS_OP_UPDATE_MAPPINGS:
         case VKD3D_CS_OP_COPY_MAPPINGS:
             break;
+
+        case VKD3D_CS_OP_BIND_SPARSE_BUFFERS:
+            vkd3d_free(op->u.bind_sparse_buffers.binds);
+            vkd3d_free(op->u.bind_sparse_buffers.buffers);
+            break;
     }
 }
 
@@ -7277,6 +7314,12 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
         return;
     }
 
+    if (vkd3d_queue->sparse_failed)
+    {
+        vkd3d_queue_release(vkd3d_queue);
+        return;
+    }
+
     submit_desc.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submit_desc.commandBufferCount = count;
     submit_desc.pCommandBuffers = buffers;
@@ -7472,6 +7515,13 @@ static HRESULT d3d12_command_queue_signal(struct d3d12_command_queue *command_qu
     {
         ERR("Failed to acquire queue %p.\n", vkd3d_queue);
         hr = E_FAIL;
+        goto fail;
+    }
+
+    if (vkd3d_queue->sparse_failed)
+    {
+        vkd3d_queue_release(vkd3d_queue);
+        hr = DXGI_ERROR_DEVICE_REMOVED;
         goto fail;
     }
 
@@ -7970,6 +8020,73 @@ static HRESULT d3d12_command_queue_flush_ops(struct d3d12_command_queue *queue, 
     return hr;
 }
 
+static void d3d12_command_queue_bind_sparse_buffers(struct d3d12_command_queue *command_queue,
+        const struct vkd3d_cs_bind_sparse_buffers *op)
+{
+    static const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    struct d3d12_device *device = command_queue->device;
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    struct vkd3d_queue *queue = command_queue->vkd3d_queue;
+    VkTimelineSemaphoreSubmitInfoKHR timeline = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO_KHR};
+    VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO, &timeline};
+    VkBindSparseInfo bind = {VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, &timeline};
+    uint64_t before, bound, after;
+    VkQueue vk_queue;
+    VkResult vr;
+
+    vk_queue = vkd3d_queue_acquire(queue);
+    if (queue->sparse_failed) goto done;
+    if (!queue->sparse_timeline)
+    {
+        VkSemaphore semaphore;
+
+        if ((vr = vkd3d_create_timeline_semaphore(device, 0, &semaphore)) < 0) goto failed;
+        queue->sparse_timeline = semaphore;
+    }
+    if (queue->sparse_timeline_value > UINT64_MAX - 3)
+    {
+        vr = VK_ERROR_UNKNOWN;
+        goto failed;
+    }
+    before = queue->sparse_timeline_value + 1;
+    bound = before + 1;
+    after = bound + 1;
+
+    /* A sparse bind has no implicit execution dependencies with command
+     * submissions, even on the same Vulkan queue. Order both sides. */
+    timeline.signalSemaphoreValueCount = 1;
+    timeline.pSignalSemaphoreValues = &before;
+    submit.signalSemaphoreCount = 1;
+    submit.pSignalSemaphores = &queue->sparse_timeline;
+    if ((vr = VK_CALL(vkQueueSubmit(vk_queue, 1, &submit, VK_NULL_HANDLE))) < 0) goto failed;
+    queue->sparse_timeline_value = before;
+
+    timeline.waitSemaphoreValueCount = 1;
+    timeline.pWaitSemaphoreValues = &before;
+    timeline.pSignalSemaphoreValues = &bound;
+    bind.waitSemaphoreCount = bind.signalSemaphoreCount = 1;
+    bind.pWaitSemaphores = bind.pSignalSemaphores = &queue->sparse_timeline;
+    bind.bufferBindCount = op->count;
+    bind.pBufferBinds = op->buffers;
+    if ((vr = VK_CALL(vkQueueBindSparse(vk_queue, 1, &bind, VK_NULL_HANDLE))) < 0) goto failed;
+    queue->sparse_timeline_value = bound;
+
+    timeline.pWaitSemaphoreValues = &bound;
+    timeline.pSignalSemaphoreValues = &after;
+    submit.waitSemaphoreCount = 1;
+    submit.pWaitSemaphores = &queue->sparse_timeline;
+    submit.pWaitDstStageMask = &wait_stage;
+    if ((vr = VK_CALL(vkQueueSubmit(vk_queue, 1, &submit, VK_NULL_HANDLE))) < 0) goto failed;
+    queue->sparse_timeline_value = after;
+    goto done;
+
+failed:
+    queue->sparse_failed = true;
+    d3d12_device_mark_as_removed(device, hresult_from_vk_result(vr), "Sparse buffer binding failed, vr %d.", vr);
+done:
+    vkd3d_queue_release(queue);
+}
+
 /* flushed_any is initialised by the caller. */
 static HRESULT d3d12_command_queue_flush_ops_locked(struct d3d12_command_queue *queue, bool *flushed_any)
 {
@@ -8032,6 +8149,10 @@ static HRESULT d3d12_command_queue_flush_ops_locked(struct d3d12_command_queue *
 
                 case VKD3D_CS_OP_COPY_MAPPINGS:
                     FIXME("Tiled resource mapping copying is not supported yet.\n");
+                    break;
+
+                case VKD3D_CS_OP_BIND_SPARSE_BUFFERS:
+                    d3d12_command_queue_bind_sparse_buffers(queue, &op->u.bind_sparse_buffers);
                     break;
 
                 default:
@@ -8191,6 +8312,60 @@ HRESULT vkd3d_queue_signal_on_cpu(ID3D12CommandQueue *iface, ID3D12Fence *fence_
 done:
     vkd3d_mutex_unlock(&command_queue->op_mutex);
     return hr;
+}
+
+HRESULT vkd3d_queue_bind_sparse_buffers(ID3D12CommandQueue *iface, unsigned int count,
+        const VkSparseBufferMemoryBindInfo *buffers)
+{
+    struct vkd3d_cs_bind_sparse_buffers bind = {0};
+    struct d3d12_command_queue *queue;
+    struct vkd3d_cs_op_data *op;
+    size_t bind_count = 0;
+    unsigned int i;
+
+    if (!iface || !count || !buffers) return E_INVALIDARG;
+    queue = impl_from_ID3D12CommandQueue(iface);
+    if (!queue->supports_sparse_binding || !queue->device->vk_info.sparse_buffer_aliasing
+            || !queue->device->vk_info.KHR_timeline_semaphore || !queue->device->vk_procs.vkQueueBindSparse)
+        return DXGI_ERROR_UNSUPPORTED;
+
+    for (i = 0; i < count; ++i)
+    {
+        if (!buffers[i].buffer || !buffers[i].bindCount || !buffers[i].pBinds
+                || buffers[i].bindCount > SIZE_MAX - bind_count)
+            return E_INVALIDARG;
+        bind_count += buffers[i].bindCount;
+    }
+
+    if (!(bind.buffers = vkd3d_calloc(count, sizeof(*bind.buffers)))) return E_OUTOFMEMORY;
+    if (!(bind.binds = vkd3d_calloc(bind_count, sizeof(*bind.binds))))
+    {
+        vkd3d_free(bind.buffers);
+        return E_OUTOFMEMORY;
+    }
+    bind.count = count;
+    for (i = 0, bind_count = 0; i < count; ++i)
+    {
+        memcpy(bind.binds + bind_count, buffers[i].pBinds, buffers[i].bindCount * sizeof(*bind.binds));
+        bind.buffers[i] = buffers[i];
+        bind.buffers[i].pBinds = bind.binds + bind_count;
+        bind_count += buffers[i].bindCount;
+    }
+
+    vkd3d_mutex_lock(&queue->op_mutex);
+    if (!(op = d3d12_command_queue_op_array_require_space(&queue->op_queue)))
+    {
+        vkd3d_mutex_unlock(&queue->op_mutex);
+        vkd3d_free(bind.binds);
+        vkd3d_free(bind.buffers);
+        return E_OUTOFMEMORY;
+    }
+    op->opcode = VKD3D_CS_OP_BIND_SPARSE_BUFFERS;
+    op->u.bind_sparse_buffers = bind;
+    d3d12_command_queue_submit_locked(queue);
+    vkd3d_mutex_unlock(&queue->op_mutex);
+
+    return S_OK;
 }
 
 /* ID3D12CommandSignature */

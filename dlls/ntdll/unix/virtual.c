@@ -7508,6 +7508,7 @@ struct phys_mapping_change
 {
     UINT64 generation;
     UINT32 before, after;
+    BOOL full_replacement;
 };
 
 static struct
@@ -7661,7 +7662,7 @@ static UINT32 phys_alias_region_slot( UINT64 region )
     return region % GAMEOS_PHYSICAL_ALIAS_REGIONS;
 }
 
-static void phys_note_mapping_change_locked( UINT_PTR address, UINT32 before, UINT32 after )
+static void phys_note_mapping_change_locked( UINT_PTR address, UINT32 before, UINT32 after, BOOL full_replacement )
 {
     struct phys_mapping_change *change;
 
@@ -7683,7 +7684,7 @@ static void phys_note_mapping_change_locked( UINT_PTR address, UINT32 before, UI
     if (!before && !after) return;
     change = &phys_pool.mapping_history[phys_pool.next_mapping_change++ % GAMEOS_MAPPING_HISTORY];
     phys_pool.mapping_history_floor = change->generation;
-    *change = (struct phys_mapping_change){phys_pool.mapping_generation, before, after};
+    *change = (struct phys_mapping_change){phys_pool.mapping_generation, before, after, full_replacement};
 }
 
 static void phys_va_map_set_locked( const void *va, ULONG_PTR pfn )
@@ -7696,13 +7697,14 @@ static void phys_va_map_set_locked( const void *va, ULONG_PTR pfn )
     {
         /* An alias missing from the index makes a complete census impossible. */
         phys_pool.va_map_overflow = TRUE;
-        phys_note_mapping_change_locked( 0, 0, 0 );
+        phys_note_mapping_change_locked( 0, 0, 0, FALSE );
         return;
     }
     /* MAP_FIXED replaces the old PTE write-watch state even for the same PFN. */
     phys_note_mapping_writes_locked( entry, ~0u );
     if (entry->key && entry->pfn == pfn && entry->valid_pages == pages) return;
-    phys_note_mapping_change_locked( (UINT_PTR)va, entry->key ? entry->pfn / stride : 0, pfn / stride );
+    phys_note_mapping_change_locked( (UINT_PTR)va, entry->key ? entry->pfn / stride : 0, pfn / stride,
+            entry->key && entry->valid_pages == pages );
     entry->valid_pages = pages;
     if (entry->key && entry->pfn == pfn) return;
     if (entry->key) phys_va_unlink_alias_locked( entry );
@@ -7729,7 +7731,8 @@ static void phys_va_map_del_locked( const void *va )
         if (phys_pool.va_map[i].key == key)
         {
             phys_note_mapping_writes_locked( &phys_pool.va_map[i], ~0u );
-            phys_note_mapping_change_locked( (UINT_PTR)va, phys_pool.va_map[i].pfn / (phys_pool.frame_size / page_size), 0 );
+            phys_note_mapping_change_locked( (UINT_PTR)va,
+                    phys_pool.va_map[i].pfn / (phys_pool.frame_size / page_size), 0, FALSE );
             phys_va_unlink_alias_locked( &phys_pool.va_map[i] );
             hole = i;
             i = (i + 1u) & mask;
@@ -8201,7 +8204,8 @@ done:
     return status;
 }
 
-NTSTATUS gameos_validate_physical_mappings( const struct gameos_physical_mapping_index *index, UINT64 *generation )
+NTSTATUS gameos_validate_physical_mappings( const struct gameos_physical_mapping_index *index,
+        UINT64 *generation, BOOL watch_layout )
 {
     NTSTATUS status = STATUS_RETRY;
     UINT32 i;
@@ -8219,10 +8223,12 @@ NTSTATUS gameos_validate_physical_mappings( const struct gameos_physical_mapping
     {
         const struct phys_mapping_change *change = &phys_pool.mapping_history[
                 (phys_pool.next_mapping_change - 1 - i) % GAMEOS_MAPPING_HISTORY];
+        BOOL before, after;
 
         if (change->generation <= index->generation) break;
-        if ((change->before && (index->frames[change->before / 64] & (1ull << (change->before % 64))))
-                || (change->after && (index->frames[change->after / 64] & (1ull << (change->after % 64))))) goto done;
+        before = change->before && (index->frames[change->before / 64] & (1ull << (change->before % 64)));
+        after = change->after && (index->frames[change->after / 64] & (1ull << (change->after % 64)));
+        if ((before || after) && !(watch_layout && before && after && change->full_replacement)) goto done;
     }
     *generation = phys_pool.mapping_generation;
     status = STATUS_SUCCESS;
@@ -8354,7 +8360,7 @@ static void phys_va_forget_range_locked( const void *base, SIZE_T size )
         {
             phys_note_mapping_writes_locked( entry, mask );
             entry->valid_pages &= ~mask;
-            phys_note_mapping_change_locked( frame, entry->pfn / (phys_pool.frame_size / page_size), 0 );
+            phys_note_mapping_change_locked( frame, entry->pfn / (phys_pool.frame_size / page_size), 0, FALSE );
         }
     }
 }
@@ -8597,7 +8603,7 @@ NTSTATUS gameos_free_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PTR
                     /* Mark the guest allocation freed. Reclaim any pinned
                      * backing when the last alias releases it. */
                     phys_pool.bitmap[word] &= ~bit;
-                    if (phys_pool.pins[idx]) phys_note_mapping_change_locked( 0, idx, 0 );
+                    if (phys_pool.pins[idx]) phys_note_mapping_change_locked( 0, idx, 0, FALSE );
                     if (phys_pool.file_backed) phys_pool.next_hint = min( phys_pool.next_hint, idx );
                     if (phys_pool.allocated_pages) phys_pool.allocated_pages--;
                     freed++;

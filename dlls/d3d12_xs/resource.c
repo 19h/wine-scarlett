@@ -1549,7 +1549,7 @@ static void xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *
     struct xs_h128 h;
     bool have_h = false, pending;
 
-    if (avail == ~0ull) avail = readable_bytes_at(v->src, v->size);
+    if (avail == ~0ull) avail = xs_mirror_readable_bytes_at(v->src, v->size, NULL);
     if (!avail) return; /* unmapped: the slot keeps what the GPU last saw */
     if (v->hashed && avail == v->avail)
     {

@@ -213,8 +213,13 @@ int main(int argc, char **argv)
     const bool paged = argc == 6 && !strcmp(argv[3], "--guest-paged-table");
     const bool table = paged || (argc == 6 && !strcmp(argv[3], "--guest-table"));
     const bool fallback = table || (argc == 6 && !strcmp(argv[3], "--guest-fallback"));
-    const bool time_guest = argc == 6 && !strcmp(argv[3], "--time-guest");
-    const bool guest = full || fallback || time_guest
+    const bool time_rate = argc == 6 && !strcmp(argv[3], "--time-guest-rate");
+    const bool time_guest = time_rate || (argc == 6 && !strcmp(argv[3], "--time-guest"));
+    const bool forward_rate = argc == 6 && !strcmp(argv[3], "--guest-rate-forward");
+    const bool default_rate = time_rate || forward_rate || (argc == 6 && !strcmp(argv[3], "--guest-rate-default"));
+    const bool coarse_rate = argc == 6 && !strcmp(argv[3], "--guest-rate-coarse");
+    const bool rate_combiner = argc == 6 && !strcmp(argv[3], "--guest-rate-combiner");
+    const bool guest = full || fallback || time_guest || default_rate || coarse_rate || rate_combiner
             || (argc == 6 && (!strcmp(argv[3], "--guest") || !strcmp(argv[3], "--guest-split")
             || !strcmp(argv[3], "--guest-control")));
     const bool split = guest && !strcmp(argv[3], "--guest-split");
@@ -296,11 +301,16 @@ int main(int argc, char **argv)
     UINT64 va, token, replacement;
     UINT set;
     UINT32 *words, *mapped, *published_count = NULL;
+    bool rate_boundary;
 
     EXPECT((argc == 3 || translated || unsupported || captured || time_views) && xs && event);
     CHECK(((device_fn)GetProcAddress(xs, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&scarlett));
     device = scarlett->host_dev;
+    /* Exercise forwarding when the capability check did not establish
+     * that the host lacks variable-rate shading. */
+    if (forward_rate) scarlett->host_vrs_unsupported = false;
+    rate_boundary = coarse_rate || rate_combiner || (default_rate && !scarlett->host_vrs_unsupported);
     if (captured)
     {
         const D3D12_SHADER_BYTECODE root_blob = read_blob(argv[1]);
@@ -490,7 +500,11 @@ int main(int argc, char **argv)
     if (guest)
     {
         static const UINT32 constants[][2] = {{0, 4}, {1, 20}, {1, 36}};
-        const unsigned warmup = 8 * XS_INDIRECT_BATCH_RECORDS, timed = 256 * XS_INDIRECT_BATCH_RECORDS;
+        typedef void (WINAPI *set_rate_fn)(void *, D3D12_SHADING_RATE, const D3D12_SHADING_RATE_COMBINER *);
+        const D3D12_SHADING_RATE_COMBINER combiners[] = {D3D12_SHADING_RATE_COMBINER_PASSTHROUGH,
+                rate_combiner ? D3D12_SHADING_RATE_COMBINER_MAX : D3D12_SHADING_RATE_COMBINER_PASSTHROUGH};
+        const unsigned warmup = 8 * XS_INDIRECT_BATCH_RECORDS;
+        const unsigned timed = (time_rate ? 32 : 256) * XS_INDIRECT_BATCH_RECORDS;
         const unsigned draws = time_guest ? warmup + timed : full ? 65 : 2;
         LARGE_INTEGER start, end, frequency;
 
@@ -503,6 +517,9 @@ int main(int argc, char **argv)
 
             if (time_guest && i == warmup) QueryPerformanceCounter(&start);
             if (split && i) METHOD(guest_list, 22, set_scissor_fn)(guest_list, 1, &half);
+            if (default_rate || coarse_rate || rate_combiner)
+                METHOD(guest_list, 126, set_rate_fn)(guest_list, coarse_rate ? D3D12_SHADING_RATE_2X2 : D3D12_SHADING_RATE_1X1,
+                        i & 1 ? combiners : NULL);
             METHOD(guest_list, 40, set_constants_fn)(guest_list, 1, 2, constants[colour], 0);
             METHOD(guest_list, 44, set_srv_fn)(guest_list, 0, guest_buffers[!!colour]->xbox_va + 256);
             if (table) METHOD(guest_list, 36, set_table_fn)(guest_list, 2, tables[colour]);
@@ -512,15 +529,15 @@ int main(int argc, char **argv)
         {
             CHECK(METHOD(guest_list, 9, close_fn)(guest_list));
             QueryPerformanceCounter(&end);
-            EXPECT(guest_list->mesh_merge_runs == draws / XS_INDIRECT_BATCH_RECORDS);
+            EXPECT(guest_list->mesh_merge_runs == (rate_boundary ? draws : draws / XS_INDIRECT_BATCH_RECORDS));
             EXPECT(guest_list->mesh_merge_appended == draws - guest_list->mesh_merge_runs);
-            printf("Recorded and closed %u guest mesh draws in %.3f ms\n", timed,
-                    (double)(end.QuadPart - start.QuadPart) * 1000 / frequency.QuadPart);
+            printf("Recorded and closed %u guest mesh draws in %.3f ms (%u batches including warmup)\n", timed,
+                    (double)(end.QuadPart - start.QuadPart) * 1000 / frequency.QuadPart, guest_list->mesh_merge_runs);
             return 0;
         }
         printf("Scarlett recorded %u counted draws and %u appends\n", guest_list->mesh_merge_runs, guest_list->mesh_merge_appended);
-        EXPECT(guest_list->mesh_merge_runs == (control ? 0 : split || full ? 2 : 1));
-        EXPECT(guest_list->mesh_merge_appended == (full ? 63 : (!control && !split)));
+        EXPECT(guest_list->mesh_merge_runs == (control ? 0 : split || full || rate_boundary ? 2 : 1));
+        EXPECT(guest_list->mesh_merge_appended == (full ? 63 : (!control && !split && !rate_boundary)));
         if (!control) EXPECT((published_count = guest_list->mesh_merge.count));
         if (fallback)
         {
@@ -573,7 +590,7 @@ int main(int argc, char **argv)
     ID3D12GraphicsCommandList6_ResourceBarrier(list, 1, &transition);
     if (guest) CHECK(METHOD(guest_list, 9, close_fn)(guest_list));
     else CHECK(ID3D12GraphicsCommandList6_Close(list));
-    if (published_count) EXPECT(*published_count == (split || full ? 1 : 2));
+    if (published_count) EXPECT(*published_count == (split || full || rate_boundary ? 1 : 2));
     if (!guest) EXPECT(set_view((ID3D12GraphicsCommandList *)list, replacement, 0, va) == E_INVALIDARG);
     for (unsigned i = 0; i < ((full || (translated && !guest)) ? 3u : 2u); ++i)
     {

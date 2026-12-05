@@ -254,6 +254,7 @@ static inline void xs_cl_eiw_close(struct xs_cmd_list *cl)
 {
     cl->eiw_res = NULL;
     cl->eil_res = NULL;
+    cl->ei_batch.table = NULL;
 }
 
 /* XS_CHECKPOINTS: marker for a non-draw command (kind 'X'), so hangs between draws can be attributed */
@@ -266,6 +267,9 @@ static void xs_cl_cmd_mark(struct xs_cmd_list *cl, const char *name)
     if (cl && strcmp(name, "SetGraphicsRootSRV") && strcmp(name, "BeginQuery") && strcmp(name, "EndQuery")
             && strcmp(name, "BeginRenderPass") && strcmp(name, "EndRenderPass") && strcmp(name, "SetPredication"))
         xs_cl_eiw_close(cl);
+    if (cl && cl->ei_batch.table
+            && (!strcmp(name, "BeginQuery") || !strcmp(name, "EndQuery") || !strcmp(name, "SetPredication")))
+        cl->ei_batch.table = NULL;
     if (cl) cl->part_work = true; /* every caller records work (copies, clears, barriers, writes): see xs_cl_wait_value */
     if (!cl || !xs_checkpoints_path() || !cl->host_cl) return;
     marker = ((UINT64)cl->ckpt_serial << 32) | ++cl->ckpt_count;
@@ -859,8 +863,17 @@ static void xs_cl_restore_compute_root_state(struct xs_cmd_list *cl)
     xs_cl_null_root_descs(cl, true);
 }
 
+static bool xs_cl_indirect_read_only(const struct xs_cmd_list *cl)
+{
+    return cl->cur_pso && !cl->cur_pso->is_compute && cl->bound_host_pso
+            && cl->bound_host_pso == __atomic_load_n(&cl->cur_pso->host_pso, __ATOMIC_RELAXED)
+            && cl->cur_pso->indirect_read_only;
+}
+
 static void xs_cl_prepare_graphics_roots(struct xs_cmd_list *cl)
 {
+    if (cl->ei_batch.table && !xs_cl_indirect_read_only(cl))
+        cl->ei_batch.table = NULL;
     if (cl->gfx_roots_clobbered)
     {
         xs_cl_restore_graphics_root_state(cl);
@@ -872,6 +885,7 @@ static void xs_cl_prepare_graphics_roots(struct xs_cmd_list *cl)
 
 static void xs_cl_prepare_compute_roots(struct xs_cmd_list *cl)
 {
+    if (cl->ei_batch.table) cl->ei_batch.table = NULL;
     if (cl->cmp_roots_clobbered)
     {
         xs_cl_restore_compute_root_state(cl);
@@ -1017,6 +1031,7 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
     HRESULT hr;
     if (!alloc || !alloc->host_alloc) return E_INVALIDARG;
     xs_cl_eiw_close(cl);
+    cl->indirect_predicated = false;
     cl->alloc = alloc;
     cl->cur_pso = init_pso;
     cl->cur_gfx_rs = NULL;
@@ -2973,6 +2988,7 @@ static void WINAPI xs_cl_ResolveQueryData(struct xs_cmd_list *cl, struct xs_quer
 static void WINAPI xs_cl_SetPredication(struct xs_cmd_list *cl, struct xs_resource *b, UINT64 off, D3D12_PREDICATION_OP op)
 {
     xs_cl_cmd_mark(cl, "SetPredication");
+    cl->indirect_predicated = b && b->host_res;
     if (cl->host_cl)
         ID3D12GraphicsCommandList6_SetPredication(cl->host_cl, b ? b->host_res : NULL, off, op);
 }
@@ -3822,11 +3838,14 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
     if (clamp_kind <= 3u && cl->m_Type != D3D12_COMMAND_LIST_TYPE_COPY && (UINT)cl->m_Type < 4u
             && xs_device_ensure_indirect_clamp(cl->dev))
     {
+        struct xs_indirect_job_table *table = NULL;
         static int window = -1;
         UINT eff_max = max_cnt;
         UINT64 cap_max = (16ull * 1024 * 1024) / stride;
         UINT64 need_bytes, aligned_need;
+        UINT64 table_va = 0, batch_base = aoff & ~65535ull;
         UINT32 clamp_stride = stride, win_spacing = 0;
+        bool regular_window = false;
 
         if (window < 0)
         {
@@ -3835,19 +3854,33 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
         }
         if (window && max_cnt == 1 && !cnt)
         {
-            /* Learn the spacing of a run of single-record executes on one buffer */
+            UINT32 observed_spacing = 0;
+
+            /* Learn the spacing of a run of single-record executes on one buffer. */
             if (cl->eil_res == arg && aoff > cl->eil_aoff)
             {
                 UINT64 d = aoff - cl->eil_aoff;
+
                 if (d >= min_stride && d >= stride && !(d & 3) && d <= 4096)
+                {
+                    if (cl->dev->indirect_batch_pso)
+                    {
+                        observed_spacing = (UINT32)d;
+                        regular_window = !cl->indirect_observed_spacing
+                                || cl->indirect_observed_spacing == observed_spacing;
+                    }
                     arg->ei_spacing = (UINT32)d;
+                }
             }
+            if (cl->dev->indirect_batch_pso)
+                cl->indirect_observed_spacing = observed_spacing;
             cl->eil_res = arg;
             cl->eil_aoff = aoff;
             if (cl->eiw_res == arg && cl->eiw_kind == clamp_kind && cl->eiw_stride == stride
                     && aoff >= cl->eiw_base && aoff < cl->eiw_end && !((aoff - cl->eiw_base) % cl->eiw_spacing)
                     && cl->indirect_scratch_state == D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
             {
+                cl->ei_batch.table = NULL;
                 InterlockedIncrement(&cl->dev->ei_windowed);
                 if (clamp_kind == 2u)
                     xs_cl_prepare_compute_roots(cl);
@@ -3857,6 +3890,42 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                         cl->indirect_scratch, cl->eiw_dst + (aoff - cl->eiw_base), NULL, 0);
                 return;
             }
+        }
+
+        if (cl->dev->indirect_batch_pso && max_cnt == 1 && !cnt && clamp_kind != 2u && !regular_window
+                && cl->m_Type == D3D12_COMMAND_LIST_TYPE_DIRECT && cl->alloc && !cl->indirect_predicated
+                && !cl->dbg_bc_buf && !cl->dbg_ts_heap && !cl->dev->dump_collect && xs_cl_indirect_read_only(cl))
+        {
+            if (cl->ei_batch.table && cl->ei_batch.source == arg && cl->ei_batch.host_source == arg->host_res
+                    && cl->ei_batch.source_base == batch_base && cl->ei_batch.kind == clamp_kind
+                    && cl->ei_batch.table->count < XS_INDIRECT_BATCH_RECORDS
+                    && cl->indirect_scratch_state == D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
+            {
+                UINT slot = cl->ei_batch.table->count;
+                UINT64 offset = cl->ei_batch.scratch_offset + XS_INDIRECT_BATCH_STRIDE * slot;
+
+                /* The earlier clamp reads this allocator-owned table on execution. */
+                cl->ei_batch.table->offsets[slot] = (aoff - batch_base) / sizeof(UINT32);
+                cl->ei_batch.table->count = slot + 1;
+                xs_cl_prepare_graphics_roots(cl);
+                ID3D12GraphicsCommandList6_ExecuteIndirect(cl->host_cl, sig->host_sig, 1,
+                        cl->indirect_scratch, offset, NULL, 0);
+                return;
+            }
+
+            if (xs_cl_ensure_indirect_scratch(cl, XS_INDIRECT_BATCH_RECORDS * XS_INDIRECT_BATCH_STRIDE)
+                    && (table = xs_cmd_alloc_indirect_table(cl->alloc, &table_va)))
+            {
+                table->offsets[0] = (aoff - batch_base) / sizeof(UINT32);
+                table->count = 1;
+                eff_max = cap_max = XS_INDIRECT_BATCH_RECORDS;
+                clamp_stride = XS_INDIRECT_BATCH_STRIDE;
+                cl->eiw_res = NULL;
+            }
+        }
+        cl->ei_batch.table = NULL;
+        if (!table && window && max_cnt == 1 && !cnt)
+        {
             /* Open a window here: up to 64 KiB of records at the learned spacing */
             if (arg->ei_spacing >= stride && arg->ei_spacing >= min_stride && !(arg->ei_spacing & 3))
             {
@@ -3879,7 +3948,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
         if (eff_max > 0 && xs_cl_ensure_indirect_scratch(cl, aligned_need))
         {
             D3D12_GPU_VIRTUAL_ADDRESS arg_va = arg->host_va ? arg->host_va : ID3D12Resource_GetGPUVirtualAddress(arg->host_res);
-            D3D12_GPU_VIRTUAL_ADDRESS cnt_va = (cnt && cnt->host_res)
+            D3D12_GPU_VIRTUAL_ADDRESS cnt_va = table ? table_va : (cnt && cnt->host_res)
                     ? (cnt->host_va ? cnt->host_va : ID3D12Resource_GetGPUVirtualAddress(cnt->host_res)) : 0;
             UINT64 dst_off, src_base, dst_base, cnt_base;
             UINT32 pc[8];
@@ -3913,9 +3982,9 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                 ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, pre_n, pre_b);
                 cl->indirect_scratch_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 
-                src_base = aoff & ~255ull;
+                src_base = table ? batch_base : aoff & ~255ull;
                 dst_base = dst_off & ~255ull;
-                cnt_base = cnt_va ? (coff & ~255ull) : 0;
+                cnt_base = cnt && cnt_va ? (coff & ~255ull) : 0;
 
                 pc[0] = clamp_kind;
                 pc[1] = clamp_stride / 4u;
@@ -3923,7 +3992,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                 pc[3] = (UINT32)((aoff - src_base) / 4u);
                 pc[4] = (UINT32)((dst_off - dst_base) / 4u);
                 pc[5] = cnt_va ? 1u : 0u;
-                pc[6] = cnt_va ? (UINT32)((coff - cnt_base) / 4u) : 0u;
+                pc[6] = cnt && cnt_va ? (UINT32)((coff - cnt_base) / 4u) : 0u;
                 {
                     static UINT32 mesh_lim;
                     if (!mesh_lim) { const char *e = XS_GETENV("XS_MESH_EI_MAX"); mesh_lim = (e && *e) ? (UINT32)strtoul(e, NULL, 0) : 65535u; }
@@ -3931,7 +4000,8 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                 }
 
                 ID3D12GraphicsCommandList6_SetComputeRootSignature(cl->host_cl, cl->dev->indirect_clamp_rs);
-                ID3D12GraphicsCommandList6_SetPipelineState(cl->host_cl, cl->dev->indirect_clamp_pso);
+                ID3D12GraphicsCommandList6_SetPipelineState(cl->host_cl,
+                        table ? cl->dev->indirect_batch_pso : cl->dev->indirect_clamp_pso);
                 ID3D12GraphicsCommandList6_SetComputeRoot32BitConstants(cl->host_cl, 0, 8, pc, 0);
                 ID3D12GraphicsCommandList6_SetComputeRootShaderResourceView(cl->host_cl, 1, arg_va + src_base);
                 ID3D12GraphicsCommandList6_SetComputeRootUnorderedAccessView(cl->host_cl, 2, cl->indirect_scratch_va + dst_base);
@@ -3967,7 +4037,18 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                 if (!ensure_host_pso_bound(cl))
                     return;
 
-                if (win_spacing)
+                if (table)
+                {
+                    cl->ei_batch.table = table;
+                    cl->ei_batch.source = arg;
+                    cl->ei_batch.host_source = arg->host_res;
+                    cl->ei_batch.source_base = batch_base;
+                    cl->ei_batch.scratch_offset = dst_off;
+                    cl->ei_batch.kind = clamp_kind;
+                    eff_max = 1;
+                    TRACE("Opened indirect job table for source %p at %#I64x.\n", arg, batch_base);
+                }
+                else if (win_spacing)
                 {
                     cl->eiw_res = arg;
                     cl->eiw_base = aoff;
@@ -3994,6 +4075,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
         }
     }
 
+    cl->ei_batch.table = NULL;
     if (cl->cur_pso && cl->cur_pso->is_compute)
         xs_cl_prepare_compute_roots(cl);
     else

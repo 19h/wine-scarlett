@@ -307,6 +307,61 @@ HRESULT xs_fence_create(struct xs_device *dev, UINT64 init_val, D3D12_FENCE_FLAG
  * ID3D12CommandAllocator (10-slot Scarlett Monolithic Table)
  * ============================================================================ */
 
+#define XS_INDIRECT_UPLOAD_SIZE (16u * 1024u)
+#define XS_INDIRECT_TABLE_STRIDE ((sizeof(struct xs_indirect_job_table) + 255u) & ~255u)
+
+struct xs_indirect_upload
+{
+    struct xs_indirect_upload *next;
+    ID3D12Resource *resource;
+    BYTE *data;
+    UINT64 va;
+};
+
+/* Closed lists and their replay keep using these pages until the allocator
+ * is reset. Resetting a command list alone cannot reclaim its job records. */
+struct xs_indirect_job_table *xs_cmd_alloc_indirect_table(struct xs_cmd_alloc *alloc, UINT64 *va)
+{
+    struct xs_indirect_upload *page = alloc->indirect_upload;
+    UINT32 offset = alloc->indirect_upload_offset;
+    struct xs_indirect_job_table *table;
+
+    if (!page || offset + XS_INDIRECT_TABLE_STRIDE > XS_INDIRECT_UPLOAD_SIZE)
+    {
+        struct xs_indirect_upload **next = page ? &page->next : &alloc->indirect_uploads;
+
+        if (!*next)
+        {
+            const D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_UPLOAD, .CreationNodeMask = 1, .VisibleNodeMask = 1};
+            const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
+                    .Width = XS_INDIRECT_UPLOAD_SIZE, .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1,
+                    .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+
+            if (!(page = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*page))))
+                return NULL;
+            if (FAILED(ID3D12Device2_CreateCommittedResource(alloc->dev->host_dev, &heap, D3D12_HEAP_FLAG_NONE,
+                    &desc, D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&page->resource))
+                    || FAILED(ID3D12Resource_Map(page->resource, 0, NULL, (void **)&page->data)))
+            {
+                if (page->resource) ID3D12Resource_Release(page->resource);
+                HeapFree(GetProcessHeap(), 0, page);
+                return NULL;
+            }
+            page->va = ID3D12Resource_GetGPUVirtualAddress(page->resource);
+            *next = page;
+        }
+        page = *next;
+        offset = 0;
+        alloc->indirect_upload = page;
+    }
+
+    alloc->indirect_upload_offset = offset + XS_INDIRECT_TABLE_STRIDE;
+    *va = page->va + offset;
+    table = (struct xs_indirect_job_table *)(page->data + offset);
+    table->count = 0;
+    return table;
+}
+
 static HRESULT WINAPI xs_ca_QI(struct xs_cmd_alloc *a, REFIID riid, void **out)
 {
     if (!out) return E_POINTER;
@@ -320,6 +375,15 @@ static ULONG WINAPI xs_ca_Release(struct xs_cmd_alloc *a)
     ULONG r = (ULONG)InterlockedDecrement(&a->hdr.m_RefCount);
     if (!r)
     {
+        while (a->indirect_uploads)
+        {
+            struct xs_indirect_upload *page = a->indirect_uploads;
+
+            a->indirect_uploads = page->next;
+            ID3D12Resource_Unmap(page->resource, 0, NULL);
+            ID3D12Resource_Release(page->resource);
+            HeapFree(GetProcessHeap(), 0, page);
+        }
         if (a->host_alloc) ID3D12CommandAllocator_Release(a->host_alloc);
         if (a->scratch_pool) VirtualFree(a->scratch_pool, 0, MEM_RELEASE);
         xs_priv_destroy(&a->priv);
@@ -335,8 +399,15 @@ static HRESULT WINAPI xs_ca_SetName(struct xs_cmd_alloc *a, LPCWSTR n) { if (a->
 static void WINAPI xs_ca_GetDevice(struct xs_cmd_alloc *a, REFIID riid, void **out) { if (out) { xs_device_addref(a->dev); *out = a->dev; } }
 static HRESULT WINAPI xs_ca_Reset(struct xs_cmd_alloc *a)
 {
+    HRESULT hr = a->host_alloc ? ID3D12CommandAllocator_Reset(a->host_alloc) : S_OK;
+
     a->scratch_used = 0;
-    return a->host_alloc ? ID3D12CommandAllocator_Reset(a->host_alloc) : S_OK;
+    if (SUCCEEDED(hr))
+    {
+        a->indirect_upload = a->indirect_uploads;
+        a->indirect_upload_offset = 0;
+    }
+    return hr;
 }
 static void WINAPI xs_ca_SetAllocatorCallbackX(struct xs_cmd_alloc *a, void *cb, UINT64 ctx) {}
 
@@ -1478,8 +1549,51 @@ static HRESULT xs_host_create_graphics(struct xs_pso *p, const D3D12_GRAPHICS_PI
     }
 }
 
+bool xs_indirect_batch_enabled(void)
+{
+    const char *option = XS_GETENV("XS_EI_BATCH");
+    return option && !strcmp(option, "1");
+}
+
+static bool xs_indirect_stage_read_only(const void *code, SIZE_T bytes)
+{
+    const UINT32 *words = code;
+    SIZE_T i, count = bytes / sizeof(*words);
+
+    if (!bytes) return true;
+    if (!code || bytes % sizeof(*words) || count < 5 || words[0] != 0x07230203u
+            || (words[2] != 0x58534331u && words[2] != WINE_D3D12_SCARLETT_SPIRV_GENERATOR))
+        return false;
+    for (i = 5; i < count;)
+    {
+        UINT32 size = words[i] >> 16;
+        UINT32 op = words[i] & 0xffffu;
+
+        if (!size || size > count - i || op == SpvOpImageWrite
+                || (op >= SpvOpAtomicStore && op <= SpvOpAtomicXor)
+                || op == SpvOpAtomicFlagTestAndSet || op == SpvOpAtomicFlagClear
+                || op == SpvOpAtomicFAddEXT || op == SpvOpAtomicFMinEXT || op == SpvOpAtomicFMaxEXT)
+            return false;
+        /* Our texel-buffer stores use OpImageWrite. Treat shaders that can
+         * obtain writable buffer pointers as writers as well. */
+        if (op == SpvOpTypePointer)
+        {
+            if (size != 4 || words[i + 2] == SpvStorageClassStorageBuffer
+                    || words[i + 2] == SpvStorageClassPhysicalStorageBuffer
+                    || words[i + 2] == SpvStorageClassCrossWorkgroup
+                    || words[i + 2] == SpvStorageClassGeneric
+                    || words[i + 2] == SpvStorageClassAtomicCounter)
+                return false;
+        }
+        if (op == SpvOpDecorate && size >= 3 && words[i + 2] == SpvDecorationBufferBlock)
+            return false;
+        i += size;
+    }
+    return true;
+}
+
 static ID3D12PipelineState *materialize_graphics_pso(struct xs_pso *p, bool want_rect_gs,
-        bool *built_rect_gs_out, SIZE_T max_spv_bytes, UINT32 *defer_ring_out)
+        bool *built_rect_gs_out, SIZE_T max_spv_bytes, UINT32 *defer_ring_out, bool *read_only_out)
 {
     void *vs_spv = NULL, *ps_spv = NULL, *gs_spv = NULL;
     SIZE_T vs_sz = 0, ps_sz = 0, gs_sz = 0;
@@ -1591,6 +1705,13 @@ static ID3D12PipelineState *materialize_graphics_pso(struct xs_pso *p, bool want
                 &IID_ID3D12PipelineState, (void **)&out_pso);
     }
 done:
+    if (read_only_out && SUCCEEDED(hr) && xs_indirect_batch_enabled())
+        *read_only_out = !gd.StreamOutput.NumEntries
+                && xs_indirect_stage_read_only(gd.VS.pShaderBytecode, gd.VS.BytecodeLength)
+                && xs_indirect_stage_read_only(gd.PS.pShaderBytecode, gd.PS.BytecodeLength)
+                && xs_indirect_stage_read_only(gd.GS.pShaderBytecode, gd.GS.BytecodeLength)
+                && xs_indirect_stage_read_only(gd.HS.pShaderBytecode, gd.HS.BytecodeLength)
+                && xs_indirect_stage_read_only(gd.DS.pShaderBytecode, gd.DS.BytecodeLength);
     if (FAILED(hr) && (!p->quad_pixel_mask || ps_spv))
         WARN("Lazy graphics PSO host compile failed hr=%#x (rect_gs=%u)\n", (unsigned)hr, want_rect_gs ? 1u : 0u);
     if (vs_spv) HeapFree(GetProcessHeap(), 0, vs_spv);
@@ -1618,7 +1739,7 @@ static ID3D12PipelineState *xs_pso_materialize_rect_internal(struct xs_pso *p)
     if (!p->host_rect_pso && !(p->has_rect_gs && p->host_pso) && !p->rect_compile_attempted)
     {
         bool built = false;
-        ID3D12PipelineState *rpso = materialize_graphics_pso(p, true, &built, ~(SIZE_T)0, NULL);
+        ID3D12PipelineState *rpso = materialize_graphics_pso(p, true, &built, ~(SIZE_T)0, NULL, NULL);
         if (!built && rpso && !p->host_pso)
             InterlockedExchangePointer((void * volatile *)&p->host_pso, rpso);
         else
@@ -1929,6 +2050,10 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
             if (is_giant && p->dev) ReleaseSemaphore(p->dev->pso_giant_sem, 1, NULL);
         }
         host_ticks = xs_ft_now() - fth;
+        if (SUCCEEDED(hr) && xs_indirect_batch_enabled())
+            p->indirect_read_only = xs_indirect_stage_read_only(ms_spv ? ms_spv : p->ms.data, ms_spv ? ms_sz : p->ms.size)
+                    && xs_indirect_stage_read_only(ps_spv ? ps_spv : p->ps.data, ps_spv ? ps_sz : p->ps.size)
+                    && xs_indirect_stage_read_only(as_spv ? as_spv : p->as.data, as_spv ? as_sz : p->as.size);
         if (ms_spv) HeapFree(GetProcessHeap(), 0, ms_spv);
         if (ps_spv) HeapFree(GetProcessHeap(), 0, ps_spv);
         if (as_spv) HeapFree(GetProcessHeap(), 0, as_spv);
@@ -1950,7 +2075,7 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
         bool built_rect_gs = false;
         UINT32 gfx_defer = 0u;
         new_pso = materialize_graphics_pso(p, (UINT)p->gfx_desc.PrimitiveTopologyType == 19u,
-                &built_rect_gs, max_spv_bytes, &gfx_defer);
+                &built_rect_gs, max_spv_bytes, &gfx_defer, &p->indirect_read_only);
         if (gfx_defer)
         {
             if (defer_ring_out) *defer_ring_out = gfx_defer;
@@ -2190,6 +2315,15 @@ bool xs_device_ensure_indirect_clamp(struct xs_device *dev)
 
     TRACE("Initialized GPU indirect argument clamp compute pipeline %p, compute-only constants %u.\n",
             dev->indirect_clamp_pso, dev->indirect_clamp_compute_only);
+    if (dev->indirect_clamp_compute_only && xs_indirect_batch_enabled() && xs_spirv_build_indirect_job_cs(&spv))
+    {
+        pso_desc.CS.pShaderBytecode = spv.words;
+        pso_desc.CS.BytecodeLength = spv.word_count * sizeof(UINT32);
+        hr = ID3D12Device2_CreateComputePipelineState(dev->host_dev, &pso_desc,
+                &IID_ID3D12PipelineState, (void **)&dev->indirect_batch_pso);
+        HeapFree(GetProcessHeap(), 0, spv.words);
+        if (FAILED(hr)) WARN("Indirect job pipeline creation failed hr=%#x.\n", (unsigned)hr);
+    }
 done:
     __atomic_store_n(&dev->indirect_clamp_attempted, true, __ATOMIC_RELEASE);
     LeaveCriticalSection(&dev->lock);
@@ -2979,6 +3113,7 @@ void xs_device_release(struct xs_device *dev)
         if (dev->null_uav_buf) ID3D12Resource_Release(dev->null_uav_buf);
         if (dev->zero_gpu_buf) ID3D12Resource_Release(dev->zero_gpu_buf);
         if (dev->indirect_clamp_pso) ID3D12PipelineState_Release(dev->indirect_clamp_pso);
+        if (dev->indirect_batch_pso) ID3D12PipelineState_Release(dev->indirect_batch_pso);
         if (dev->indirect_clamp_rs) ID3D12RootSignature_Release(dev->indirect_clamp_rs);
         if (dev->detile_pso) ID3D12PipelineState_Release(dev->detile_pso);
         if (dev->detile_rs) ID3D12RootSignature_Release(dev->detile_rs);

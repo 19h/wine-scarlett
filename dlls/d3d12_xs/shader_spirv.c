@@ -15384,7 +15384,7 @@ static void ic_emit_detile(struct ic_builder *b, UINT32 var_gid, UINT32 var_pc,
     ic_label(b, exit);
 }
 
-static bool ic_build_cs(struct xs_spirv_result *out, bool detile)
+static bool ic_build_cs(struct xs_spirv_result *out, bool detile, bool jobs)
 {
     struct ic_builder *b;
     UINT32 main_fn;
@@ -15573,7 +15573,10 @@ static bool ic_build_cs(struct xs_spirv_result *out, bool detile)
     mesh_lim  = ic_load_pc(b, var_pc, ic_const_u32(b, 7u));
 
     ic_store_var(b, v_eff_cnt, max_rec);
-    ic_sel_branch(b, ic_op2(b, SpvOpINotEqual, b->t_bool, has_cnt, b->c_u0), lbl_load_cnt, lbl_after_cnt, lbl_after_cnt);
+    if (jobs)
+        ic_branch(b, lbl_load_cnt);
+    else
+        ic_sel_branch(b, ic_op2(b, SpvOpINotEqual, b->t_bool, has_cnt, b->c_u0), lbl_load_cnt, lbl_after_cnt, lbl_after_cnt);
 
     /* Optional count buffer bound */
     ic_label(b, lbl_load_cnt);
@@ -15595,7 +15598,14 @@ static bool ic_build_cs(struct xs_spirv_result *out, bool detile)
     ic_label(b, lbl_active);
     {
         UINT32 rec_off = ic_op2(b, SpvOpIMul, b->t_u32, gid, stride_dw);
-        src_at  = ic_op2(b, SpvOpIAdd, b->t_u32, src_off, rec_off);
+        if (jobs)
+        {
+            UINT32 job_img = ic_load_var(b, t_img_srv, var_cnt);
+            UINT32 index = ic_op2(b, SpvOpIAdd, b->t_u32, cnt_off, ic_op2(b, SpvOpIAdd, b->t_u32, gid, c_u1));
+
+            src_at = ic_fetch_u32(b, job_img, index);
+        }
+        else src_at = ic_op2(b, SpvOpIAdd, b->t_u32, src_off, rec_off);
         dst_at  = ic_op2(b, SpvOpIAdd, b->t_u32, dst_off, rec_off);
         src_img = ic_load_var(b, t_img_srv, var_src);
         dst_img = ic_load_var(b, t_img_uav, var_dst);
@@ -15759,12 +15769,17 @@ function_end:
 
 bool xs_spirv_build_indirect_clamp_cs(struct xs_spirv_result *out)
 {
-    return ic_build_cs(out, false);
+    return ic_build_cs(out, false, false);
+}
+
+bool xs_spirv_build_indirect_job_cs(struct xs_spirv_result *out)
+{
+    return ic_build_cs(out, false, true);
 }
 
 bool xs_spirv_build_detile_cs(struct xs_spirv_result *out)
 {
-    return ic_build_cs(out, true);
+    return ic_build_cs(out, true, false);
 }
 
 /* ============================================================================

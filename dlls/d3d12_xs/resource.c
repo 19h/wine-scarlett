@@ -5559,13 +5559,27 @@ struct xs_texture_pack_task
 
 struct xs_texture_pack
 {
+    struct xs_device *dev;
     struct xs_texture_upload *jobs;
     struct xs_texture_pack_task tasks[VKD3D_TEXTURE_UPLOAD_BATCH_SIZE * XS_TEXTURE_PACK_WORKERS];
     xg_copy_texture_rows_fn copy_rows;
     xs_copy_texture_span_fn copy_span;
+    SRWLOCK reserve_lock;
     UINT32 count;
     LONG next;
 };
+
+static bool xs_reserve_texture_upload(struct xs_device *dev, struct xs_texture_upload *job)
+{
+    struct xs_upload_chunk *chunk;
+    UINT64 offset;
+
+    if (!(chunk = xs_reserve_upload(dev, job->bytes, 512, &offset))) return false;
+    job->footprint.Offset = offset;
+    job->mapped = chunk->ptr + offset;
+    job->buffer = chunk->buf;
+    return true;
+}
 
 static bool xs_pack_texture_subresource(struct xs_texture_upload *job)
 {
@@ -5602,12 +5616,6 @@ static bool xs_pack_texture_span(xs_copy_texture_span_fn copy_span, struct xs_te
     const BYTE *src = (const BYTE *)job->res->cpu_ptr + job->src_offset;
     struct xs_texture_footprint *source = job->source;
 
-    if (source->captured && xs_hash128_guarded(NULL, src, job->src_size, &job->digest)
-            && source->digest.lo == job->digest.lo && source->digest.hi == job->digest.hi)
-    {
-        job->unchanged = true;
-        return true;
-    }
     if (*capacity < job->src_size)
     {
         BYTE *next = *snapshot ? HeapReAlloc(GetProcessHeap(), 0, *snapshot, job->src_size)
@@ -5630,8 +5638,33 @@ static bool xs_pack_texture_span(xs_copy_texture_span_fn copy_span, struct xs_te
     return true;
 }
 
-/* Workers write disjoint rows of the staging allocation. The submit
- * thread joins them before recording its single copy of each subresource. */
+static bool xs_pack_texture(struct xs_texture_pack *pack, struct xs_texture_upload *job,
+        BYTE **snapshot, SIZE_T *capacity)
+{
+    if (!job->mapped)
+    {
+        const BYTE *src = (const BYTE *)job->res->cpu_ptr + job->src_offset;
+        bool reserved;
+
+        if (xs_hash128_guarded(NULL, src, job->src_size, &job->digest)
+                && job->source->digest.lo == job->digest.lo && job->source->digest.hi == job->digest.hi)
+        {
+            job->unchanged = true;
+            return true;
+        }
+
+        /* The submit thread holds upload_lock and joins the workers before
+         * using the staging pool again. Serialize only their reservations. */
+        AcquireSRWLockExclusive(&pack->reserve_lock);
+        reserved = xs_reserve_texture_upload(pack->dev, job);
+        ReleaseSRWLockExclusive(&pack->reserve_lock);
+        if (!reserved) return false;
+    }
+
+    return (job->try_delta && !job->source->unsupported
+            && xs_pack_texture_span(pack->copy_span, job, snapshot, capacity)) || xs_pack_texture_subresource(job);
+}
+
 static void CALLBACK xs_detile_uploads(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
 {
     struct xs_texture_pack *pack = context;
@@ -5645,8 +5678,7 @@ static void CALLBACK xs_detile_uploads(PTP_CALLBACK_INSTANCE instance, void *con
         struct xs_texture_upload *job = &pack->jobs[task->job];
 
         if (!task->end_row)
-            job->copied = (pack->copy_span && job->try_delta && !job->source->unsupported
-                    && xs_pack_texture_span(pack->copy_span, job, &snapshot, &capacity)) || xs_pack_texture_subresource(job);
+            job->copied = xs_pack_texture(pack, job, &snapshot, &capacity);
         else if (!xs_pack_texture_rows(pack->copy_rows, job, task->first_row, task->end_row))
             InterlockedExchange(&job->rows_failed, 1);
     }
@@ -5701,7 +5733,8 @@ static bool xs_record_texture_regions(struct xs_texture_upload_batch *batch)
 
 static void xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_upload_batch *batch)
 {
-    struct xs_texture_pack pack = {.jobs = batch->jobs, .copy_span = batch->copy_span};
+    struct xs_texture_pack pack = {.dev = dev, .jobs = batch->jobs, .copy_span = batch->copy_span,
+            .reserve_lock = SRWLOCK_INIT};
     PTP_WORK work = NULL;
     UINT32 i;
     bool batched, dump;
@@ -5713,8 +5746,9 @@ static void xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_up
         struct xs_texture_upload *job = &batch->jobs[i];
         UINT32 part;
 
-        if (!job->mapped) continue;
-        if (!pack.copy_rows || !job->res->is_tiled || job->res->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        if (job->gpu_detile) continue;
+        if (!job->mapped || !pack.copy_rows || !job->res->is_tiled
+                || job->res->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
                 || job->rows < 64 || job->bytes < (2u << 20))
         {
             pack.tasks[pack.count++] = (struct xs_texture_pack_task){.job = i};
@@ -5860,8 +5894,7 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
         {
             struct xs_texture_upload job = {.res = res, .status = &status[ti], .sub = sub,
                     .src_offset = res->xg_sub_off[sub], .src_size = res->xg_sub_len[sub]};
-            struct xs_upload_chunk *chunk;
-            UINT64 readable, row_size, aligned_off;
+            UINT64 readable, row_size;
 
             if (sub == end)
             {
@@ -5924,14 +5957,12 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
                 }
             }
 
-            if (!(chunk = xs_reserve_upload(dev, job.bytes, 512, &aligned_off)))
+            if (!(job.try_delta && job.source->captured && !job.source->unsupported)
+                    && !xs_reserve_texture_upload(dev, &job))
             {
                 status[ti].failed = true;
                 break;
             }
-            job.footprint.Offset = aligned_off;
-            job.mapped = chunk->ptr + aligned_off;
-            job.buffer = chunk->buf;
             batch.cpu_bytes += job.bytes;
             batch.jobs[batch.count++] = job;
             if (batch.count == ARRAY_SIZE(batch.jobs)) xs_flush_texture_uploads(dev, &batch);

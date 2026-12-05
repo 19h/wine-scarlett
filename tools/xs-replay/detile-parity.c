@@ -50,17 +50,19 @@ static int initialize_placed_images(struct xs_cmd_queue *queue, struct xs_cmd_li
 
 static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mode)
 {
-    enum { TEXTURES = 16, SMALL_TEXTURES = 128, MIPS = 5, SLICES = 2, PASSES = 16, WARMUP = 4 };
+    enum { TEXTURES = 16, SMALL_TEXTURES = 128, MIPS = 5, SLICES = 2, PASSES = 16, WARMUP = 4, BURST = 4 };
     static const D3D12_RESOURCE_STATES states[] = {D3D12_RESOURCE_STATE_COPY_SOURCE,
             D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST};
     const bool mip_updates = !strcmp(mode, "--resident-mips");
-    const bool raw_partial = !strcmp(mode, "--raw-mip-updates") || !strcmp(mode, "--raw-xor-updates");
+    const bool burst = !strcmp(mode, "--raw-upload-burst");
+    const bool raw_partial = burst || !strcmp(mode, "--raw-mip-updates") || !strcmp(mode, "--raw-xor-updates");
     const bool raw = raw_partial || !strcmp(mode, "--raw-all-mips");
     const bool small_mips = !strcmp(mode, "--small-mips");
     const bool mixed_states = !strcmp(mode, "--mixed-mips");
     const bool large = !strncmp(mode, "--large-", 8);
     const bool bc3 = !strcmp(mode, "--large-bc3");
     const UINT texture_count = large ? 1 : small_mips ? SMALL_TEXTURES : TEXTURES;
+    const UINT list_count = burst ? BURST : 1;
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
     const D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1 };
     const D3D12_RESOURCE_DESC guest = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -72,19 +74,19 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
     D3D12_RESOURCE_DESC host = guest, buffer = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Height = 1,
             .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[MIPS * SLICES];
-    UINT rows[MIPS * SLICES], i, sub, pass, row, byte, sub_count = MIPS * guest.DepthOrArraySize;
-    UINT64 row_size[MIPS * SLICES], size, stride, guest_size;
+    UINT rows[MIPS * SLICES], i, sub, pass, row, byte, slot, sub_count = MIPS * guest.DepthOrArraySize;
+    UINT64 row_size[MIPS * SLICES], size, stride, guest_size, pass_stride;
     struct xs_resource *textures[SMALL_TEXTURES], *readback;
     struct xs_device *device;
     struct xs_cmd_queue *queue;
-    struct xs_cmd_list *list;
+    struct xs_cmd_list *list, *lists[BURST];
     struct xs_desc_heap *views = NULL;
     BYTE *tiled[SMALL_TEXTURES], *linear, *output;
     XG_RESOURCE_LAYOUT layout;
     void *allocator, *computer;
     LARGE_INTEGER before, after, frequency;
     LONGLONG ticks = 0, fenced_ticks = 0;
-    UINT64 uploaded = 0;
+    UINT64 uploaded = 0, reserved = 0;
     DWORD old_protection;
     ID3D12Fence *fence;
     HRESULT hr;
@@ -102,8 +104,9 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
     ID3D12Device2_GetCopyableFootprints(device->host_dev, &host, 0, sub_count, 0, footprints, rows, row_size, &size);
     if (!size) return 2;
     stride = (size + 511) & ~511ull;
-    buffer.Width = stride * texture_count;
-    if (!(linear = VirtualAlloc(NULL, buffer.Width, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))) return 3;
+    pass_stride = stride * texture_count;
+    buffer.Width = pass_stride * list_count;
+    if (!(linear = VirtualAlloc(NULL, pass_stride, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))) return 3;
     CHECK(METHOD(device, 27, committed_fn)(device, &heap, 0, &buffer,
             D3D12_RESOURCE_STATE_COPY_DEST, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&readback));
     if (raw)
@@ -138,39 +141,51 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
     }
     if (mip_updates) queue->detile_failed_recording = true;
     if (initialize_placed_images(queue, list, allocator, fence, finished)) return 5;
-    for (i = 0; i < texture_count; ++i)
+    lists[0] = list;
+    for (slot = 0; slot < list_count; ++slot)
     {
-        D3D12_RESOURCE_STATES state = raw ? D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE
-                : states[mixed_states ? i % ARRAYSIZE(states) : 0];
-        D3D12_RESOURCE_BARRIER barrier = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                .Transition = {textures[i]->host_res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        state, D3D12_RESOURCE_STATE_COPY_SOURCE}};
-
-        if (state != D3D12_RESOURCE_STATE_COPY_SOURCE)
-            ID3D12GraphicsCommandList6_ResourceBarrier(list->host_cl, 1, &barrier);
-        for (sub = 0; sub < sub_count; ++sub)
+        if (slot) CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL,
+                GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&lists[slot]));
+        list = lists[slot];
+        for (i = 0; i < texture_count; ++i)
         {
-            D3D12_TEXTURE_COPY_LOCATION src = {.pResource = (ID3D12Resource *)textures[i],
-                    .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = sub};
-            D3D12_TEXTURE_COPY_LOCATION dst = {.pResource = (ID3D12Resource *)readback,
-                    .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = footprints[sub]};
+            D3D12_RESOURCE_STATES state = raw ? D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE
+                    : states[mixed_states ? i % ARRAYSIZE(states) : 0];
+            D3D12_RESOURCE_BARRIER barrier = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    .Transition = {textures[i]->host_res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            state, D3D12_RESOURCE_STATE_COPY_SOURCE}};
 
-            dst.PlacedFootprint.Offset += i * stride;
-            METHOD(list, 16, copy_fn)(list, &dst, 0, 0, 0, &src, NULL);
+            if (state != D3D12_RESOURCE_STATE_COPY_SOURCE)
+                ID3D12GraphicsCommandList6_ResourceBarrier(list->host_cl, 1, &barrier);
+            for (sub = 0; sub < sub_count; ++sub)
+            {
+                D3D12_TEXTURE_COPY_LOCATION src = {.pResource = (ID3D12Resource *)textures[i],
+                        .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = sub};
+                D3D12_TEXTURE_COPY_LOCATION dst = {.pResource = (ID3D12Resource *)readback,
+                        .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = footprints[sub]};
+
+                dst.PlacedFootprint.Offset += slot * pass_stride + i * stride;
+                METHOD(list, 16, copy_fn)(list, &dst, 0, 0, 0, &src, NULL);
+            }
+            if (state != D3D12_RESOURCE_STATE_COPY_SOURCE)
+            {
+                barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                barrier.Transition.StateAfter = state;
+                ID3D12GraphicsCommandList6_ResourceBarrier(list->host_cl, 1, &barrier);
+            }
         }
-        if (state != D3D12_RESOURCE_STATE_COPY_SOURCE)
-        {
-            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-            barrier.Transition.StateAfter = state;
-            ID3D12GraphicsCommandList6_ResourceBarrier(list->host_cl, 1, &barrier);
-        }
+        CHECK(METHOD(list, 9, close_fn)(list));
     }
-    CHECK(METHOD(list, 9, close_fn)(list));
     CHECK(ID3D12Resource_Map(readback->host_res, 0, NULL, (void **)&output));
     QueryPerformanceFrequency(&frequency);
     for (pass = 0; pass < PASSES + 2; ++pass)
     {
         UINT64 bytes_before = device->upload_tex_bytes;
+        UINT64 reserved_before = device->upload_bytes;
+        BYTE update = burst && pass ? (BYTE)(pass ^ (pass - 1)) : 0x71;
+        UINT first_check, check;
+        bool timed = pass >= WARMUP && pass < PASSES;
+
         if (pass == PASSES && !VirtualProtect(tiled[0], guest_size, PAGE_NOACCESS, &old_protection)) return 4;
         if (pass == PASSES + 1 && !VirtualProtect(tiled[0], guest_size, PAGE_READWRITE, &old_protection)) return 4;
         if (mip_updates && (pass == 1 || pass == PASSES + 1))
@@ -199,7 +214,7 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
                 if ((mip_updates || raw_partial) && pass && sub % MIPS != 1) continue;
                 for (row = 0; row < rows[sub]; ++row)
                 {
-                    if (pass) base[row * pitch] ^= 0x71;
+                    if (pass) base[row * pitch] ^= update;
                     else for (byte = 0; byte < row_size[sub]; ++byte)
                         base[row * pitch + byte] = (i * 43 + sub * 29 + row * 13 + byte * 7) ^ (byte >> 3);
                 }
@@ -208,43 +223,66 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
             textures[i]->cpu_dirty = true;
         }
         QueryPerformanceCounter(&before);
-        METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
+        METHOD(queue, 10, submit_fn)(queue, 1, (void **)&lists[pass % list_count]);
         QueryPerformanceCounter(&after);
-        if (pass >= WARMUP && pass < PASSES) ticks += after.QuadPart - before.QuadPart;
+        if (timed)
+        {
+            ticks += after.QuadPart - before.QuadPart;
+            uploaded += device->upload_tex_bytes - bytes_before;
+            reserved += device->upload_bytes - reserved_before;
+        }
+        if (burst && pass < PASSES && (pass + 1) % list_count) continue;
         CHECK(METHOD(queue, 16, signal_fn)(queue, fence, pass + 2));
         CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass + 2, finished));
         if (WaitForSingleObject(finished, 5000) != WAIT_OBJECT_0) return 5;
-        if (pass >= WARMUP && pass < PASSES)
+        if (timed && !burst)
         {
-            uploaded += device->upload_tex_bytes - bytes_before;
             QueryPerformanceCounter(&after);
             fenced_ticks += after.QuadPart - before.QuadPart;
         }
         if (mip_updates && !pass) queue->detile_failed_recording = false;
-        if (pass < PASSES - 1) continue;
-        for (i = 0; i < texture_count; ++i)
-            for (sub = 0; sub < sub_count; ++sub)
-                for (row = 0; row < rows[sub]; ++row)
-                {
-                    UINT64 offset = i * stride + footprints[sub].Offset + row * footprints[sub].Footprint.RowPitch;
+        if (!burst && pass < PASSES - 1) continue;
+        first_check = pass < PASSES ? pass + 1 - list_count : pass;
+        for (check = first_check; check <= pass; ++check)
+        {
+            BYTE delta = (BYTE)(check ^ pass);
 
-                    if (memcmp(linear + offset, output + offset, row_size[sub]))
+            for (i = 0; i < texture_count; ++i)
+                for (sub = 0; sub < sub_count; ++sub)
+                    for (row = 0; row < rows[sub]; ++row)
                     {
-                        fprintf(stderr, "Pass %u, texture %u, subresource %u, row %u differ.\n", pass, i, sub, row);
+                        UINT64 offset = i * stride + footprints[sub].Offset + row * footprints[sub].Footprint.RowPitch;
+                        const BYTE *expected = linear + offset;
+                        const BYTE *actual = output + check % list_count * pass_stride + offset;
+                        bool different;
+
+                        /* Each queued pass tags the first byte of every row in mip 1. */
+                        if (delta && sub % MIPS == 1)
+                            different = actual[0] != (expected[0] ^ delta)
+                                    || memcmp(expected + 1, actual + 1, row_size[sub] - 1);
+                        else
+                            different = memcmp(expected, actual, row_size[sub]) != 0;
+                        if (!different) continue;
+                        fprintf(stderr, "Pass %u, texture %u, subresource %u, row %u differ.\n", check, i, sub, row);
                         return 6;
                     }
-                }
+        }
     }
 
-    printf("%u textures and %u %s matched through loss and return of CPU access, "
-            "%.3f ms per CPU submit and %.3f ms through the fence over %u updates\n",
+    printf("%u textures and %u %s matched through loss and return of CPU access, %.3f ms per CPU submit",
             texture_count, sub_count, mip_updates ? "subresources" : "mips",
-            1000.0 * ticks / frequency.QuadPart / (PASSES - WARMUP),
-            1000.0 * fenced_ticks / frequency.QuadPart / (PASSES - WARMUP), PASSES - WARMUP);
-    if (raw) printf("%I64u uploaded bytes per update\n", uploaded / (PASSES - WARMUP));
+            1000.0 * ticks / frequency.QuadPart / (PASSES - WARMUP));
+    if (burst) printf(" with %u submissions per fence", BURST);
+    else printf(" and %.3f ms through the fence", 1000.0 * fenced_ticks / frequency.QuadPart / (PASSES - WARMUP));
+    printf(" over %u updates\n", PASSES - WARMUP);
+    if (raw)
+    {
+        printf("%I64u uploaded bytes per update\n", uploaded / (PASSES - WARMUP));
+        printf("%I64u reserved staging bytes per update\n", reserved / (PASSES - WARMUP));
+    }
     ID3D12Resource_Unmap(readback->host_res, 0, NULL);
     ID3D12Fence_Release(fence);
-    IUnknown_Release((IUnknown *)list);
+    for (slot = 0; slot < list_count; ++slot) IUnknown_Release((IUnknown *)lists[slot]);
     IUnknown_Release((IUnknown *)allocator);
     IUnknown_Release((IUnknown *)readback);
     for (i = 0; i < texture_count; ++i)
@@ -287,6 +325,7 @@ int main(int argc, char **argv)
     if (!dll || !xg || !finished) return 2;
     if (argc == 2 && (!strcmp(argv[1], "--batch") || !strcmp(argv[1], "--resident-mips") || !strcmp(argv[1], "--small-mips")
             || !strcmp(argv[1], "--raw-mip-updates") || !strcmp(argv[1], "--raw-xor-updates") || !strcmp(argv[1], "--raw-all-mips")
+            || !strcmp(argv[1], "--raw-upload-burst")
             || !strcmp(argv[1], "--mixed-mips")
             || !strcmp(argv[1], "--large-rgba8") || !strcmp(argv[1], "--large-xor") || !strcmp(argv[1], "--large-bc3")))
     {

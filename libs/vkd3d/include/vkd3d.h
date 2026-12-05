@@ -477,6 +477,19 @@ VKD3D_API HRESULT vkd3d_queue_bind_sparse_buffers(ID3D12CommandQueue *queue, uns
 /* Record a batch from separate backing allocations with disjoint destinations. */
 VKD3D_API HRESULT vkd3d_copy_buffer_regions(ID3D12GraphicsCommandList *list, ID3D12Resource *dst,
         ID3D12Resource *src, unsigned int count, const VkBufferCopy *regions);
+#define VKD3D_TEXTURE_UPLOAD_BATCH_SIZE 64
+struct vkd3d_texture_upload_region
+{
+    ID3D12Resource *dst, *src;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
+    D3D12_RESOURCE_STATES dst_state;
+    unsigned int subresource;
+};
+/* Copy complete color subresources from an upload buffer. Destinations must
+ * have disjoint backing and be grouped by image, then ascending subresource.
+ * The caller supplies GetCopyableFootprints layouts and each image's state. */
+VKD3D_API HRESULT vkd3d_copy_texture_uploads(ID3D12GraphicsCommandList *list, unsigned int count,
+        const struct vkd3d_texture_upload_region *regions);
 /* Publish a batch of buffer uploads after all of its copies are recorded. */
 #define VKD3D_BUFFER_UPLOAD_BATCH_SIZE 128
 VKD3D_API HRESULT vkd3d_publish_buffer_uploads(ID3D12GraphicsCommandList *list, unsigned int count,

@@ -4017,6 +4017,28 @@ static void vkd3d_create_buffer_srv(struct d3d12_desc *descriptor,
             desc->u.Buffer.StructureByteStride, flags, &descriptor->s.u.view);
 }
 
+BOOL CDECL vkd3d_scarlett_create_wide_buffer_srv(ID3D12Device *iface, ID3D12Resource *resource_iface,
+        UINT64 offset, UINT64 size, D3D12_CPU_DESCRIPTOR_HANDLE destination)
+{
+    struct d3d12_device *device = unsafe_impl_from_ID3D12Device9((ID3D12Device9 *)iface);
+    struct d3d12_resource *resource = unsafe_impl_from_ID3D12Resource(resource_iface);
+    const struct vkd3d_format *format = vkd3d_get_format(device, DXGI_FORMAT_R32G32B32A32_UINT, false);
+    struct d3d12_desc tmp = {0};
+
+    /* Check the same effective offset used by the ordinary view factory,
+     * including the start of a sparse placed buffer within its first tile. */
+    if (!resource || !d3d12_resource_is_buffer(resource) || !format || (offset & 15) || (size & 15)
+            || !size || offset / 4 > UINT32_MAX || offset >= resource->desc.Width || size > resource->desc.Width - offset
+            || size / 16 > device->vk_info.device_limits.maxTexelBufferElements
+            || (offset + resource->buffer_offset) % vkd3d_get_required_texel_buffer_alignment(device, format))
+        return FALSE;
+    if (!vkd3d_create_buffer_view_for_resource(device, VKD3D_DESCRIPTOR_MAGIC_SRV, resource, format->dxgi_format,
+            offset / 16, size / 16, 0, 0, &tmp.s.u.view))
+        return FALSE;
+    d3d12_desc_write_atomic(d3d12_desc_from_cpu_handle(destination), &tmp, device);
+    return TRUE;
+}
+
 static VkImageAspectFlags vk_image_aspect_flags_from_d3d12_plane_slice(const struct vkd3d_format *format,
         unsigned int plane_slice)
 {

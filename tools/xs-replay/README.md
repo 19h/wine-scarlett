@@ -333,6 +333,7 @@ configuration as the game.
 | `XS_RAW_SWEEP_ASYNC=1` | Scan raw texture descriptors on a worker and retire eligible copies at present. | `sweep_scan`, `sweep`, `sweep_desc_wait` |
 | `XS_GFX_ROOT_DEDUP=1` | Skip duplicate host graphics root writes after resolving and recording the guest root arguments. | `gfx_root_skip` |
 | `XS_GPU_DETILE=1` | Detile fully readable mip zero on the direct queue for eligible single-slice 2D textures with non-XOR layouts and 4-, 8- or 16-byte elements. Other uploads use the CPU. | `up_tex_gpu`, `up_tex` |
+| `XS_WIDE_BUFFER_SRV=1` | Let indexed four-dword compute loads read complete aligned rows through a shared 16-byte texel view of structured buffers. Requires the matching host backend. | `VK_FORMAT_R32G32B32A32_UINT` buffer views and the compute corpus shader option |
 | `XS_STATIC_PRIVATE_WATCH=1` | Update eligible private, typed and structured bindless buffer mirrors through the same dirty-page pass as placed GPU buffers. Shared and unwatchable mappings use the full comparison. | `STATIC_PRIVATE_WATCH`, `STATIC_VIEW_UPLOAD` with `XS_WATCH_TIMING=1` |
 | `XS_COALESCE_ORDER_POINTS=1` | Let the shared host queue batch deferred lists, signals and label writes within `XS_COALESCE_MS` (4 ms by default). Present drains its dependencies. | `FRAME_T uploads`, `sig_held`, and `still` |
 

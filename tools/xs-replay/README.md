@@ -25,6 +25,8 @@ the private runtime workspace.
 indirect draws can share a host call while retaining their root constants,
 descriptor table bases, and raw root SRV views. The host command reads the
 count and draw records from upload pages retained by the command allocator.
+The host backend publishes all views for a batch together at the next mesh
+bind or when closing the list.
 Graphics state changes and ordering commands end the group. The option
 requires native mutable descriptor heaps, mesh shaders with draw parameters,
 and indirect count support. It remains opt-in pending native timing.
@@ -36,6 +38,11 @@ Build `mesh-record-translate.c` against the in-tree XS compiler. Run it with
 changes the scissor between draws. `--guest-control` takes the same arguments
 and runs with `XS_EI_BATCH=1 XS_EI_WINDOW=0` and merge disabled. Each mode
 checks fenced readbacks after changing a source argument on resubmission.
+`--guest-full` uses the same arguments as `--guest` and checks draws on both
+sides of the 64-record boundary. To measure just descriptor recording and
+publication, pass the two modules from the default translator mode followed
+by `--time-views`. This times recording and closing lists with 64 batches
+of 64 views each, without submitting them or timing allocator resets.
 The `--materialize` mode accepts a captured root signature, mesh shader and
 pixel shader followed by `--materialize`. It checks creation of both
 pipelines without executing captured shader work. Use an isolated software

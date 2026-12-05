@@ -1024,6 +1024,7 @@ struct xs_desc_heap
     UINT32                      watch_replace_seed;
     UINT32                      populating_page;  /* host page pinned by the pending drain */
     UINT16                      pending_head;     /* newest queued host pool index, one-based */
+    struct xs_desc_eviction    *eviction;
 };
 
 struct xs_root_table_range

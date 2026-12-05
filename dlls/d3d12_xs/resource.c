@@ -4388,12 +4388,12 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
         gpu_work = true;
 
     xs_dev_lock_enter(&dev->lock);
-    deferred_heap = dev->deferred_texture_heap;
+    deferred_heap = dev->deferred_view_heap;
     for (i = 0; i < dev->desc_heap_count && nheaps < ARRAY_SIZE(heaps); ++i)
     {
         struct xs_desc_heap *h = dev->desc_heaps[i];
 
-        /* Reserve the last slot if the heap with deferred copies is
+        /* Reserve the last slot if the heap with deferred views is
          * still ahead, preserving the order of the heaps we collect. */
         if (h == deferred_heap) deferred_heap = NULL;
         else if (deferred_heap && nheaps == ARRAY_SIZE(heaps) - 1) continue;

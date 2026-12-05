@@ -1951,6 +1951,14 @@ static bool xs_desc_table_slot_reusable(const struct xs_desc_entry *entry, const
             return true;
         }
     }
+    /* A sparse inline SRV keeps its host view through physical remaps.
+     * Submission updates the backing pages without a list staging note. */
+    if (pool_generation && entry->staged_host_idx == host_index && entry->staged_pool_gen == pool_generation
+            && entry->is_buf_srv && !entry->mirrored_src_heap_id && xs_is_buffer_srv(dw)
+            && entry->gpu_va == (dw[0] | ((UINT64)(dw[1] & 0xffffu) << 32))
+            && entry->buffer_records == dw[2] && entry->srv_stride == dw[1] >> 16 && xs_desc_has_sparse_srv(entry))
+        return true;
+
     return host_index == idx && dw[0] == XS_DESC_TOKEN_MAGIC && entry->kind != XS_DESC_CBV && !entry->is_buf_srv
             && entry->mirrored_src_heap_id == dw[1] && entry->mirrored_src_idx == dw[2] && entry->mirrored_src_gen == dw[3];
 }

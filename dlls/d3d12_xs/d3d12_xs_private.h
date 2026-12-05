@@ -1192,6 +1192,7 @@ struct xs_shader_blob
 /* Shader translation options carried alongside the A8 render-target mask. */
 #define XS_SHADER_QUAD_MASK_SHIFT 8
 #define XS_SHADER_QUAD_MASK_FLAGS (0xfu << XS_SHADER_QUAD_MASK_SHIFT)
+#define XS_SHADER_BUFFER_EXEC_GUARD (1u << 23)
 #define XS_SHADER_PACKED_FLOAT16 (1u << 24)
 #define XS_SHADER_WIDE_BUFFER_SRV (1u << 25)
 #define XS_SHADER_IRRADIANCE_EXACT (1u << 26)

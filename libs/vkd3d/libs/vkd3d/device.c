@@ -3783,6 +3783,16 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CheckFeatureSupport(ID3D12Device9 
         limits->max_range = device->vk_info.device_limits.maxUniformBufferRange;
         return S_OK;
     }
+    if (feature == WINE_D3D12_FEATURE_SCARLETT_DESCRIPTOR_TABLES)
+    {
+        wine_d3d12_set_scarlett_descriptor_table *set_table = feature_data;
+
+        if (!set_table || feature_data_size != sizeof(*set_table)) return E_INVALIDARG;
+        if (!device->use_vk_heaps) return E_NOTIMPL;
+        *set_table = d3d12_command_list_set_scarlett_descriptor_table;
+        device->scarlett_descriptor_tables = true;
+        return S_OK;
+    }
 
     TRACE("iface %p, feature %s, feature_data %p, feature_data_size %u.\n",
             iface, debug_d3d12_feature(feature), feature_data, feature_data_size);

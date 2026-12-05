@@ -3557,9 +3557,11 @@ static void xs_uav_batch_run(struct xs_device *dev, ID3D12GraphicsCommandList *h
     batch->size += size;
 }
 
-/* Shadow comparison needs only equality. Check four vectors per branch without reading past the range. */
-static inline bool xs_shadow_equal(const BYTE *a, const BYTE *b, SIZE_T size)
+/* Optionally retain the number of complete equal blocks before a mismatch. */
+static inline bool xs_shadow_equal(const BYTE *a, const BYTE *b, SIZE_T size, SIZE_T *prefix)
 {
+    SIZE_T total = size;
+
 #if defined(__x86_64__) && !defined(__arm64ec__)
     while (size >= 64)
     {
@@ -3567,13 +3569,18 @@ static inline bool xs_shadow_equal(const BYTE *a, const BYTE *b, SIZE_T size)
         __m128i m1 = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(a + 16)), _mm_loadu_si128((const __m128i *)(b + 16)));
         __m128i m2 = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(a + 32)), _mm_loadu_si128((const __m128i *)(b + 32)));
         __m128i m3 = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(a + 48)), _mm_loadu_si128((const __m128i *)(b + 48)));
+
         if (_mm_movemask_epi8(_mm_and_si128(_mm_and_si128(m0, m1), _mm_and_si128(m2, m3))) != 0xffff)
+        {
+            if (prefix) *prefix = total - size;
             return false;
+        }
         a += 64;
         b += 64;
         size -= 64;
     }
 #endif
+    if (prefix) *prefix = total - size;
     return !size || !memcmp(a, b, size);
 }
 
@@ -3594,7 +3601,9 @@ static void xs_uav_compare_slice(struct xs_device *dev, ID3D12GraphicsCommandLis
     while (cur < slice_end)
     {
         UINT64 page_end = cur + min(4096, slice_end - cur);
-        if (xs_shadow_equal(cpu + cur, shd + cur, page_end - cur))
+        SIZE_T prefix;
+
+        if (xs_shadow_equal(cpu + cur, shd + cur, page_end - cur, &prefix))
         {
             if (run_start != ~0ull)
             {
@@ -3604,10 +3613,17 @@ static void xs_uav_compare_slice(struct xs_device *dev, ID3D12GraphicsCommandLis
             cur = page_end;
             continue;
         }
+        if (prefix && run_start != ~0ull)
+        {
+            xs_uav_batch_run(dev, host_cl, res, &batch, run_start, run_end, buf_dirty, gpu_work);
+            run_start = ~0ull;
+        }
+        cur += prefix;
         while (cur < page_end)
         {
             UINT64 clen = min(64, page_end - cur);
-            if (!xs_shadow_equal(cpu + cur, shd + cur, clen))
+
+            if (!xs_shadow_equal(cpu + cur, shd + cur, clen, NULL))
             {
                 if (run_start == ~0ull) run_start = cur;
                 run_end = cur + clen;

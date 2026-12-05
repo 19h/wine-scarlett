@@ -437,6 +437,12 @@ struct spv_ctx
     bool   bb_cache_active;
     UINT32 bb_lane_id;
     UINT32 bb_exec_b[2];
+    bool track_exec_constants;
+    UINT32 bb_exec_constant_count;
+    struct
+    {
+        UINT32 id, exec, value;
+    } bb_exec_constants[16];
     UINT32 bb_s_id[MAX_SGPRS];
     UINT32 bb_s_f32[MAX_SGPRS];
     bool   bb_s_dirty[MAX_SGPRS];
@@ -776,6 +782,20 @@ static UINT32 emit_triop(struct spv_ctx *c, UINT32 op, UINT32 tid, UINT32 a, UIN
     spv_put(&c->sec_body, a);
     spv_put(&c->sec_body, b);
     spv_put(&c->sec_body, d);
+    if (c->track_exec_constants && c->bb_cache_active && op == SpvOpSelect && tid == c->t_u32
+            && a == c->bb_exec_b[c->w64_folded && c->w64_half])
+    {
+        UINT32 bits;
+
+        if (find_const_u32(c, b, &bits))
+        {
+            UINT32 i = c->bb_exec_constant_count++ % ARRAY_SIZE(c->bb_exec_constants);
+
+            c->bb_exec_constants[i].id = id;
+            c->bb_exec_constants[i].exec = a;
+            c->bb_exec_constants[i].value = bits;
+        }
+    }
     return id;
 }
 
@@ -936,6 +956,27 @@ static UINT32 load_exec_bool(struct spv_ctx *c)
     return res;
 }
 
+/* A masked write's true input is visible to lane-local consumers using
+ * the same SSA predicate. Keep the merged value for every other reader. */
+static bool find_exec_constant(const struct spv_ctx *c, UINT32 id, UINT32 *value)
+{
+    UINT32 exec = c->bb_exec_b[c->w64_folded && c->w64_half];
+    UINT32 i, count;
+
+    if (find_const_u32(c, id, value)) return true;
+    if (!c->track_exec_constants || !c->bb_cache_active || c->dpp_lane_mask || !exec) return false;
+    count = min(c->bb_exec_constant_count, ARRAY_SIZE(c->bb_exec_constants));
+    for (i = 0; i < count; ++i)
+    {
+        if (c->bb_exec_constants[i].id == id && c->bb_exec_constants[i].exec == exec)
+        {
+            *value = c->bb_exec_constants[i].value;
+            return true;
+        }
+    }
+    return false;
+}
+
 static UINT32 emit_exec_shuffle(struct spv_ctx *c, UINT32 value, UINT32 lane, UINT32 inactive)
 {
     UINT32 scope = const_u32(c, SpvScopeSubgroup);
@@ -1033,6 +1074,7 @@ static void bb_cache_reset(struct spv_ctx *c)
     c->bb_buf_cache_cnt = 0;
     c->bb_exec_b[0] = 0;
     c->bb_exec_b[1] = 0;
+    c->bb_exec_constant_count = 0;
     c->bb_lane_id = 0;
     c->bb_cache_active = true;
 }
@@ -9321,14 +9363,25 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
                 UINT32 sel = rd_op_u32(c, in->src2, in->literal);
                 UINT32 acc = const_u32(c, 0);
                 UINT32 lane, selectors;
-                if (find_const_u32(c, sel, &selectors))
+                if (find_exec_constant(c, sel, &selectors))
                 {
-                    for (lane = 0; lane < 4; ++lane)
+                    UINT32 width;
+
+                    for (lane = 0; lane < 4; lane += width)
                     {
                         UINT32 s = (selectors >> (lane * 8)) & 0xffu, byte;
+
+                        width = 1;
                         if (s < 8)
-                            byte = emit_triop(c, SpvOpBitFieldUExtract, c->t_u32, s < 4 ? lo : hi,
-                                    const_u32(c, (s & 3) * 8), const_u32(c, 8));
+                        {
+                            UINT32 word = s < 4 ? lo : hi;
+
+                            while (lane + width < 4 && (s & 3) + width < 4
+                                    && ((selectors >> ((lane + width) * 8)) & 0xffu) == s + width)
+                                ++width;
+                            byte = width == 4 ? word : emit_triop(c, SpvOpBitFieldUExtract, c->t_u32, word,
+                                    const_u32(c, (s & 3) * 8), const_u32(c, width * 8));
+                        }
                         else if (s < 12)
                         {
                             UINT32 sign = emit_triop(c, SpvOpBitFieldUExtract, c->t_u32, s < 10 ? lo : hi,
@@ -14692,6 +14745,9 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
     for (i = 0; i < num_insts; ++i)
     {
         const struct xs_gfx10_inst *in = &insts[i];
+
+        if (c->cs_mask_mode && in->enc == GFX10_ENC_VOP3 && in->op == 0x344u)
+            c->track_exec_constants = true;
         if (in->dst == GFX10_OP_EXEC_LO || in->dst == GFX10_OP_EXEC_HI
                 || in->sdst == GFX10_OP_EXEC_LO || in->sdst == GFX10_OP_EXEC_HI
                 || (in->enc == GFX10_ENC_SOP1 && in->op >= 0x1cu && in->op <= 0x3fu)

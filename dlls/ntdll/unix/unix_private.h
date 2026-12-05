@@ -783,10 +783,12 @@ struct gameos_watch_batch;
 struct gameos_watch_sliced_range;
 struct gameos_watch_slice;
 struct gameos_watch_plan;
+struct gameos_watch_span;
 extern NTSTATUS gameos_collect_write_watch( struct gameos_watch_batch *batch, BOOL physical );
 extern NTSTATUS gameos_query_watch_allocations( struct gameos_watch_range *ranges, ULONG count, ULONG query );
 extern NTSTATUS gameos_query_watch_slices( struct gameos_watch_sliced_range *ranges, ULONG count,
-        struct gameos_watch_slice *slices, ULONG capacity, struct gameos_watch_plan *plan );
+        struct gameos_watch_slice *slices, ULONG capacity, struct gameos_watch_plan *plan,
+        const struct gameos_watch_span *spans, ULONG span_count );
 extern NTSTATUS gameos_notify_storage_write( UINT_PTR address, SIZE_T size );
 extern NTSTATUS gameos_try_open_device( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
                                         IO_STATUS_BLOCK *io, ULONG disposition, ULONG options );

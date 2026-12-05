@@ -25,6 +25,7 @@
 #define GAMEOS_QUERY_WATCH_PLAN        0x58530011u
 #define GAMEOS_VALIDATE_PHYSICAL_MAPPINGS 0x58530012u
 #define GAMEOS_COLLECT_PHYSICAL_WRITE_WATCH 0x58530013u
+#define GAMEOS_QUERY_INDEXED_WATCH_PLAN 0x58530014u
 #define GAMEOS_PHYSICAL_MAX_FRAMES 262144u
 /* Distinct from an aligned allocation base or zero (mixed/unknown). */
 #define GAMEOS_WATCH_INACCESSIBLE      1u
@@ -238,6 +239,20 @@ struct gameos_watch_plan
     UINT64 classified_generation;
     UINT64 first_page, end_page;
     struct gameos_watch_sliced_range ranges[];
+};
+
+struct gameos_watch_span
+{
+    UINT64 start, end;
+};
+
+/* Followed by gameos_watch_plan and its ranges. At span_offset, the
+ * caller supplies the sorted, disjoint page coverage of those ranges,
+ * including inaccessible pages. Keep the coverage with the saved plan. */
+struct gameos_indexed_watch_plan
+{
+    UINT32 range_count, span_count;
+    UINT32 span_offset, reserved;
 };
 
 #endif

@@ -76,6 +76,8 @@ static void d3d12_root_signature_cleanup(struct d3d12_root_signature *root_signa
 
     if (root_signature->vk_pipeline_layout)
         VK_CALL(vkDestroyPipelineLayout(device->vk_device, root_signature->vk_pipeline_layout, NULL));
+    if (root_signature->mesh_batch_layout)
+        VK_CALL(vkDestroyDescriptorSetLayout(device->vk_device, root_signature->mesh_batch_layout, NULL));
     for (i = 0; i < root_signature->vk_set_count; ++i)
     {
         d3d12_descriptor_set_layout_cleanup(&root_signature->descriptor_set_layouts[i], device);
@@ -1619,8 +1621,36 @@ static unsigned int d3d12_root_signature_copy_descriptor_set_layouts(const struc
     return i;
 }
 
+static HRESULT d3d12_root_signature_init_mesh_batch(struct d3d12_root_signature *root_signature)
+{
+    static const VkShaderStageFlags stages = VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    const VkDescriptorSetLayoutBinding bindings[] =
+    {
+        {0, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, VKD3D_MESH_BATCH_VIEW_COUNT, stages},
+        {1, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1, stages},
+    };
+    const VkDescriptorBindingFlags flags[] =
+    {
+        VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, 0,
+    };
+    const VkDescriptorSetLayoutBindingFlagsCreateInfo binding_info =
+    {
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, NULL, ARRAY_SIZE(flags), flags,
+    };
+    const VkDescriptorSetLayoutCreateInfo info =
+    {
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &binding_info,
+        VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT, ARRAY_SIZE(bindings), bindings,
+    };
+    const struct d3d12_device *device = root_signature->device;
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+
+    return hresult_from_vk_result(VK_CALL(vkCreateDescriptorSetLayout(device->vk_device,
+            &info, NULL, &root_signature->mesh_batch_layout)));
+}
+
 static HRESULT d3d12_root_signature_init(struct d3d12_root_signature *root_signature,
-        struct d3d12_device *device, const D3D12_ROOT_SIGNATURE_DESC *desc, bool compute_only)
+        struct d3d12_device *device, const D3D12_ROOT_SIGNATURE_DESC *desc, bool compute_only, bool mesh_batch)
 {
     VkDescriptorSetLayout vk_layouts[VKD3D_MAX_DESCRIPTOR_SETS];
     const struct vkd3d_vulkan_info *vk_info = &device->vk_info;
@@ -1717,6 +1747,8 @@ static HRESULT d3d12_root_signature_init(struct d3d12_root_signature *root_signa
     root_signature->vk_pipeline_layout = VK_NULL_HANDLE;
     root_signature->vk_set_count = 0;
     root_signature->internal_compute_only = compute_only;
+    root_signature->mesh_batch_layout = VK_NULL_HANDLE;
+    root_signature->mesh_batch_set_index = 0;
     root_signature->parameters = NULL;
     root_signature->flags = desc->Flags;
     root_signature->descriptor_mapping = NULL;
@@ -1809,6 +1841,18 @@ static HRESULT d3d12_root_signature_init(struct d3d12_root_signature *root_signa
     descriptor_set_context_cleanup(&context);
 
     i = d3d12_root_signature_copy_descriptor_set_layouts(root_signature, vk_layouts);
+    if (mesh_batch)
+    {
+        if (i >= ARRAY_SIZE(vk_layouts) || i >= vk_info->device_limits.maxBoundDescriptorSets)
+        {
+            hr = E_NOTIMPL;
+            goto fail;
+        }
+        if (FAILED(hr = d3d12_root_signature_init_mesh_batch(root_signature)))
+            goto fail;
+        root_signature->mesh_batch_set_index = i;
+        vk_layouts[i++] = root_signature->mesh_batch_layout;
+    }
     if (FAILED(hr = vkd3d_create_pipeline_layout(device, i,
             vk_layouts, root_signature->push_constant_range_count,
             root_signature->push_constant_ranges, &root_signature->vk_pipeline_layout)))
@@ -1852,7 +1896,7 @@ HRESULT d3d12_root_signature_create(struct d3d12_device *device,
         return E_OUTOFMEMORY;
     }
 
-    hr = d3d12_root_signature_init(object, device, &root_signature_desc.d3d12.u.Desc_1_0, false);
+    hr = d3d12_root_signature_init(object, device, &root_signature_desc.d3d12.u.Desc_1_0, false, false);
     vkd3d_shader_free_root_signature(&root_signature_desc.vkd3d);
     if (FAILED(hr))
     {
@@ -1886,12 +1930,35 @@ HRESULT vkd3d_create_compute_root_signature(ID3D12Device *iface,
 
     device = unsafe_impl_from_ID3D12Device9((ID3D12Device9 *)iface);
     if (!(object = vkd3d_malloc(sizeof(*object)))) return E_OUTOFMEMORY;
-    if (FAILED(hr = d3d12_root_signature_init(object, device, desc, true)))
+    if (FAILED(hr = d3d12_root_signature_init(object, device, desc, true, false)))
     {
         vkd3d_free(object);
         return hr;
     }
     *signature = &object->ID3D12RootSignature_iface;
+    return S_OK;
+}
+
+HRESULT vkd3d_create_mesh_batch_root_signature(ID3D12Device *iface,
+        const D3D12_ROOT_SIGNATURE_DESC *desc, ID3D12RootSignature **signature, UINT *set_index)
+{
+    struct d3d12_root_signature *object;
+    struct d3d12_device *device;
+    HRESULT hr;
+
+    if (!signature || !set_index) return E_POINTER;
+    *signature = NULL;
+    if (!iface || !desc) return E_INVALIDARG;
+    device = unsafe_impl_from_ID3D12Device9((ID3D12Device9 *)iface);
+    if (!device->vk_info.mesh_batch) return E_NOTIMPL;
+    if (!(object = vkd3d_malloc(sizeof(*object)))) return E_OUTOFMEMORY;
+    if (FAILED(hr = d3d12_root_signature_init(object, device, desc, false, true)))
+    {
+        vkd3d_free(object);
+        return hr;
+    }
+    *signature = &object->ID3D12RootSignature_iface;
+    *set_index = object->mesh_batch_set_index;
     return S_OK;
 }
 

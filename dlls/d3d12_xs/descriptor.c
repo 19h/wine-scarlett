@@ -90,6 +90,18 @@ struct xs_desc_table_mirror
     struct gameos_read_epoch epoch;
 };
 
+struct xs_desc_va_regions
+{
+    UINT16 slots[4];
+    UINT8 count;
+};
+
+struct xs_desc_va_dependency
+{
+    struct xs_va_range range;
+    struct xs_desc_va_regions regions;
+};
+
 struct xs_desc_table_binding
 {
     SRWLOCK lock;
@@ -99,7 +111,7 @@ struct xs_desc_table_binding
     LONG stage_epoch;
     LONG64 va_generation;
     UINT64 texture_epoch;
-    struct xs_va_range va_range;
+    struct xs_desc_va_dependency va;
     struct xs_desc_table_page pages[(XS_DESC_MAX_SYNC_SLOTS >> XS_DESC_PAGE_SHIFT) + 1];
     UINT64 live_slots[(XS_DESC_MAX_SYNC_SLOTS + 63) / 64];
     UINT32 mirror_count;
@@ -150,8 +162,7 @@ struct xs_desc_watch_page
     UINT64 accepted[XS_DESC_WATCH_SLOTS / 64];
     UINT64 mapped[XS_DESC_WATCH_SLOTS / 64];
     UINT32 records[XS_DESC_WATCH_SLOTS][XS_DESC_INC_CBV_SRV_UAV / sizeof(UINT32)];
-    UINT16 va_regions[4];
-    UINT8 va_region_count;
+    struct xs_desc_va_regions va_regions;
 };
 
 static inline void xs_desc_track_sweep_slot(struct xs_desc_heap *h, UINT32 idx)
@@ -1873,10 +1884,37 @@ static bool xs_desc_table_pages_match(struct xs_desc_heap *h, const struct xs_de
 /* A certified inline view fits in the buffer returned by the lookup at
  * its start address. A new range that starts inside the view cannot change
  * that lookup or change the backing of an already registered buffer. */
-static inline void xs_desc_add_va(struct xs_va_range *range, UINT64 va)
+static inline void xs_desc_add_va(struct xs_va_range *range, struct xs_desc_va_regions *regions, UINT64 va)
 {
+    UINT32 slot = (va >> XS_VA_REGION_SHIFT) % XS_VA_REGION_COUNT;
+    UINT32 i;
+
     range->first = range->first ? min(range->first, va) : va;
     range->last = max(range->last, va);
+    if (regions->count > ARRAY_SIZE(regions->slots)) return;
+    for (i = 0; i < regions->count; ++i)
+        if (regions->slots[i] == slot) return;
+    if (i < ARRAY_SIZE(regions->slots)) regions->slots[i] = slot;
+    ++regions->count;
+}
+
+/* A VA span can contain gaps. The stamps can prove that a mutation inside
+ * the span was outside every region that the cached descriptors use. */
+static FORCEINLINE bool xs_desc_va_unchanged(const struct xs_device *dev, const struct xs_va_range *range,
+        const struct xs_desc_va_regions *regions, UINT64 previous, UINT64 current)
+{
+    const struct xs_va_history *history = &dev->va_history;
+    UINT32 i;
+
+    if (xs_va_range_unchanged(dev, range, previous, current)) return true;
+    if (regions->count < 2 || regions->count > ARRAY_SIZE(regions->slots)
+            || !previous || ((previous | current) & 1) || previous > current
+            || __atomic_load_n(&history->wide_change, __ATOMIC_RELAXED) > previous) return false;
+    for (i = 0; i < regions->count; ++i)
+        if (__atomic_load_n(&history->regions[regions->slots[i]], __ATOMIC_RELAXED) > previous) return false;
+    /* A stable even sequence certifies that the stamps came from one registry state. */
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return current == ReadAcquire64(&dev->va_index.change);
 }
 
 /* A published mirror still needs a note on every recording list. Reuse its
@@ -1935,7 +1973,7 @@ static bool xs_desc_table_matches(struct xs_desc_heap *h, struct xs_desc_table_b
     for (page = first_page; page <= last_page; ++page)
         if (binding->pages[page - first_page].epoch != ReadAcquire64(&h->table_cache->epochs[page])) return false;
     generation = previous ? ReadAcquire64(&h->dev->va_index.change) : 0;
-    if (!xs_va_range_unchanged(h->dev, &binding->va_range, previous, generation)) return false;
+    if (!xs_desc_va_unchanged(h->dev, &binding->va.range, &binding->va.regions, previous, generation)) return false;
     if (!xs_desc_table_records_equal(h->shadow_cpu + (SIZE_T)binding->first * h->xbox_inc, binding->records,
             binding->count * h->xbox_inc)) return false;
     if (!xs_desc_table_pages_match(h, binding->pages, first_page, last_page)) return false;
@@ -1949,7 +1987,7 @@ static bool xs_desc_table_matches(struct xs_desc_heap *h, struct xs_desc_table_b
         return false;
     if (!previous) return true;
     current = ReadAcquire64(&h->dev->va_index.change);
-    if (!xs_va_range_unchanged(h->dev, &binding->va_range, generation, current)) return false;
+    if (!xs_desc_va_unchanged(h->dev, &binding->va.range, &binding->va.regions, generation, current)) return false;
     if (previous != current) InterlockedCompareExchange64(&binding->va_generation, current, previous);
     return true;
 }
@@ -1982,7 +2020,7 @@ static enum xs_desc_table_result xs_desc_table_reuse(struct xs_desc_heap *h, str
 }
 
 static bool xs_desc_table_slot_reusable(const struct xs_desc_entry *entry, const UINT32 *dw,
-        UINT32 idx, UINT32 host_index, UINT32 pool_generation, UINT64 generation, struct xs_va_range *va_range)
+        UINT32 idx, UINT32 host_index, UINT32 pool_generation, UINT64 generation, struct xs_desc_va_dependency *va)
 {
     if (!(dw[0] || dw[1] || dw[2] || dw[3] || dw[4] || dw[5] || dw[6] || dw[7]))
         return entry->kind == XS_DESC_EMPTY;
@@ -1997,7 +2035,7 @@ static bool xs_desc_table_slot_reusable(const struct xs_desc_entry *entry, const
 
             if (entry->gpu_va == view.BufferLocation && entry->size_bytes == view.SizeInBytes && entry->buffer_records == dw[2])
             {
-                xs_desc_add_va(va_range, entry->gpu_va);
+                xs_desc_add_va(&va->range, &va->regions, entry->gpu_va);
                 return true;
             }
         }
@@ -2005,7 +2043,7 @@ static bool xs_desc_table_slot_reusable(const struct xs_desc_entry *entry, const
                 && entry->gpu_va == (dw[0] | ((UINT64)(dw[1] & 0xffffu) << 32))
                 && entry->buffer_records == dw[2] && entry->srv_stride == dw[1] >> 16)
         {
-            xs_desc_add_va(va_range, entry->gpu_va);
+            xs_desc_add_va(&va->range, &va->regions, entry->gpu_va);
             return true;
         }
     }
@@ -2025,9 +2063,9 @@ static bool xs_desc_table_slot_reusable(const struct xs_desc_entry *entry, const
  * refresh. An SRV spanning a placed buffer may switch to clamped native
  * backing if part of the range becomes unreadable. */
 static UINT32 xs_desc_table_capture_mirrors(struct xs_desc_heap *h, UINT32 first, UINT32 count,
-        const BYTE *records, const UINT64 *live_slots, struct xs_desc_table_mirror *mirrors, struct xs_va_range *va_range)
+        const BYTE *records, const UINT64 *live_slots, struct xs_desc_table_mirror *mirrors, struct xs_desc_va_dependency *va)
 {
-    struct xs_va_range range = *va_range;
+    struct xs_desc_va_dependency dependency = *va;
     UINT8 index[2 * XS_DESC_TABLE_MIRRORS] = {0};
     UINT32 word, mirror_count = 0;
 
@@ -2067,13 +2105,13 @@ static UINT32 xs_desc_table_capture_mirrors(struct xs_desc_heap *h, UINT32 first
                 mirrors[mirror_count].epoch = (struct gameos_read_epoch){0};
                 if (!xs_stage_capture_view(xs_stage_cl, entry->gpu_va, entry->staged_host_sz, entry->staged_host_va,
                         &mirrors[mirror_count].ref, srv ? &mirrors[mirror_count].epoch : NULL)) return 0;
-                xs_desc_add_va(&range, entry->gpu_va);
+                xs_desc_add_va(&dependency.range, &dependency.regions, entry->gpu_va);
                 index[slot] = ++mirror_count;
             }
             mask &= mask - 1;
         }
     }
-    *va_range = range;
+    *va = dependency;
     return mirror_count;
 }
 
@@ -2147,7 +2185,7 @@ static bool xs_desc_refresh_table_locked(struct xs_desc_heap *h, struct xs_desc_
 {
     struct xs_desc_table_mirror mirrors[XS_DESC_TABLE_MIRRORS];
     UINT32 first_page = first >> XS_DESC_PAGE_SHIFT, last_page = (first + count - 1) >> XS_DESC_PAGE_SHIFT, word;
-    struct xs_va_range va_range;
+    struct xs_desc_va_dependency va;
     UINT32 mirror_count;
     UINT64 generation;
     bool refreshed = false;
@@ -2157,7 +2195,7 @@ static bool xs_desc_refresh_table_locked(struct xs_desc_heap *h, struct xs_desc_
     if (!binding->certified || binding->first != first || binding->count != count
             || !xs_desc_table_matches(h, binding, first_page, last_page, false)) goto done;
 
-    va_range = binding->va_range;
+    va = binding->va;
     for (word = 0; word <= (count - 1) / 64 && binding->live_count; ++word)
     {
         UINT64 mask = binding->live_slots[word];
@@ -2177,7 +2215,7 @@ static bool xs_desc_refresh_table_locked(struct xs_desc_heap *h, struct xs_desc_
             }
             if (immutable_texture || xs_desc_table_slot_reusable(&h->entries[idx], dw, idx,
                     sample->host_index + (idx & ((1u << XS_DESC_PAGE_SHIFT) - 1)), sample->pool_generation,
-                    generation, &va_range))
+                    generation, &va))
             {
                 binding->live_slots[word] &= ~(1ull << bit);
                 --binding->live_count;
@@ -2186,15 +2224,15 @@ static bool xs_desc_refresh_table_locked(struct xs_desc_heap *h, struct xs_desc_
         }
     }
     mirror_count = binding->live_count && restage ? xs_desc_table_capture_mirrors(h, first, count,
-            binding->records, binding->live_slots, mirrors, &va_range) : 0;
-    if (!xs_va_range_unchanged(h->dev, &va_range, generation, ReadAcquire64(&h->dev->va_index.change))
+            binding->records, binding->live_slots, mirrors, &va) : 0;
+    if (!xs_desc_va_unchanged(h->dev, &va.range, &va.regions, generation, ReadAcquire64(&h->dev->va_index.change))
             || !xs_desc_table_pages_match(h, binding->pages, first_page, last_page))
     {
         binding->count = 0;
         goto done;
     }
-    binding->va_range = va_range;
-    binding->va_generation = va_range.first ? generation : 0;
+    binding->va = va;
+    binding->va_generation = va.range.first ? generation : 0;
     xs_desc_table_store_mirrors(binding, mirrors, mirror_count);
     xs_desc_table_capture_epochs(h, binding->pages, first_page, last_page);
     refreshed = true;
@@ -2215,7 +2253,7 @@ static bool xs_desc_sync_table_locked(struct xs_desc_heap *h, struct xs_desc_tab
     UINT64 live_slots[ARRAY_SIZE(binding->live_slots)] = {0};
     UINT32 first_page = first >> XS_DESC_PAGE_SHIFT, last_page = (first + count - 1) >> XS_DESC_PAGE_SHIFT, page, k;
     UINT64 generation = ReadAcquire64(&h->dev->va_index.change);
-    struct xs_va_range va_range = {0};
+    struct xs_desc_va_dependency va = {0};
     UINT32 live_count = 0, mirror_count = 0;
     bool has_immutable_texture = false;
     SIZE_T size = count * h->xbox_inc;
@@ -2238,14 +2276,14 @@ static bool xs_desc_sync_table_locked(struct xs_desc_heap *h, struct xs_desc_tab
         has_immutable_texture |= immutable_texture;
         if (!immutable_texture && !xs_desc_table_slot_reusable(&h->entries[idx], records[k], idx,
                     sample->host_index + (idx & ((1u << XS_DESC_PAGE_SHIFT) - 1)), sample->pool_generation,
-                    generation, &va_range))
+                    generation, &va))
         {
             live_slots[k / 64] |= 1ull << (k % 64);
             ++live_count;
         }
     }
     if (live_count && restage)
-        mirror_count = xs_desc_table_capture_mirrors(h, first, count, (const BYTE *)records, live_slots, mirrors, &va_range);
+        mirror_count = xs_desc_table_capture_mirrors(h, first, count, (const BYTE *)records, live_slots, mirrors, &va);
     if (live_count && !mirror_count && (live_count > count / 2 || count - live_count < 8))
     {
         /* Repeated live tables should only pay for their normal staging.
@@ -2260,7 +2298,7 @@ static bool xs_desc_sync_table_locked(struct xs_desc_heap *h, struct xs_desc_tab
         }
         return true;
     }
-    if (!xs_va_range_unchanged(h->dev, &va_range, generation, ReadAcquire64(&h->dev->va_index.change))) return true;
+    if (!xs_desc_va_unchanged(h->dev, &va.range, &va.regions, generation, ReadAcquire64(&h->dev->va_index.change))) return true;
     if (!xs_desc_table_pages_match(h, pages, first_page, last_page)) return true;
     if (TryAcquireSRWLockExclusive(&binding->lock))
     {
@@ -2273,8 +2311,8 @@ static bool xs_desc_sync_table_locked(struct xs_desc_heap *h, struct xs_desc_tab
         binding->live_count = live_count;
         xs_desc_table_store_mirrors(binding, mirrors, mirror_count);
         binding->certified = true;
-        binding->va_range = va_range;
-        binding->va_generation = va_range.first ? generation : 0;
+        binding->va = va;
+        binding->va_generation = va.range.first ? generation : 0;
         binding->has_texture_epoch = has_immutable_texture;
         if (has_immutable_texture) binding->texture_epoch = ReadAcquire64(&h->dev->texture_view_epoch);
         ReleaseSRWLockExclusive(&binding->lock);
@@ -2501,38 +2539,6 @@ static struct xs_desc_watch_page *xs_desc_get_watch_page(struct xs_desc_heap *h,
     return page;
 }
 
-/* A wider VA span can contain gaps. Remember the stamps for the regions
- * actually used, with a bounded fallback to the original span. */
-static void xs_desc_add_watch_va(struct xs_desc_watch_page *page, UINT64 va)
-{
-    UINT32 region = (va >> XS_VA_REGION_SHIFT) % XS_VA_REGION_COUNT;
-    UINT32 i;
-
-    xs_desc_add_va(&page->va_range, va);
-    if (page->va_region_count > ARRAY_SIZE(page->va_regions)) return;
-    for (i = 0; i < page->va_region_count; ++i)
-        if (page->va_regions[i] == region) return;
-    if (i < ARRAY_SIZE(page->va_regions)) page->va_regions[i] = region;
-    ++page->va_region_count;
-}
-
-static FORCEINLINE bool xs_desc_watch_va_current(const struct xs_device *dev, const struct xs_desc_watch_page *page,
-        UINT64 previous, UINT64 current)
-{
-    const struct xs_va_history *history = &dev->va_history;
-    UINT32 i;
-
-    if (xs_va_range_unchanged(dev, &page->va_range, previous, current)) return true;
-    if (page->va_region_count < 2 || page->va_region_count > ARRAY_SIZE(page->va_regions)
-            || !previous || ((previous | current) & 1) || previous > current
-            || __atomic_load_n(&history->wide_change, __ATOMIC_RELAXED) > previous) return false;
-    for (i = 0; i < page->va_region_count; ++i)
-        if (__atomic_load_n(&history->regions[page->va_regions[i]], __ATOMIC_RELAXED) > previous) return false;
-    /* A stable even sequence certifies that the stamps came from one registry state. */
-    __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    return current == ReadAcquire64(&dev->va_index.change);
-}
-
 /* Take the bytes once. A guest write after the snapshot remains armed for
  * the next write-watch collection, and the cache describes only the records
  * this scan has actually consumed. */
@@ -2554,7 +2560,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
         page->bypass = 0;
         page->primed = false;
         page->va_range = (struct xs_va_range){0};
-        page->va_region_count = 0;
+        page->va_regions.count = 0;
         memset(page->accepted, 0, sizeof(page->accepted));
         memset(page->mapped, 0, sizeof(page->mapped));
     }
@@ -2590,13 +2596,13 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
         page->pool_generation = pool_generation;
     }
     host_first = (host_page << XS_DESC_PAGE_SHIFT) + (idx & ((1u << XS_DESC_PAGE_SHIFT) - 1));
-    if (remapped || !xs_desc_watch_va_current(dev, page, page->va_generation, generation))
+    if (remapped || !xs_desc_va_unchanged(dev, &page->va_range, &page->va_regions, page->va_generation, generation))
     {
         for (i = 0; i < ARRAY_SIZE(page->mapped); ++i)
             page->accepted[i] &= ~page->mapped[i];
         memset(page->mapped, 0, sizeof(page->mapped));
         page->va_range = (struct xs_va_range){0};
-        page->va_region_count = 0;
+        page->va_regions.count = 0;
     }
     page->va_generation = generation;
 
@@ -2627,7 +2633,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
                 if (state == XS_DESC_WATCH_MAPPED)
                 {
                     page->mapped[word] |= bit;
-                    xs_desc_add_watch_va(page, h->entries[first + slot].gpu_va);
+                    xs_desc_add_va(&page->va_range, &page->va_regions, h->entries[first + slot].gpu_va);
                 }
             }
         }
@@ -2645,7 +2651,8 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
 
         remapped = actual_page != host_page || actual_generation != pool_generation;
     }
-    if (remapped || !xs_desc_watch_va_current(dev, page, generation, ReadAcquire64(&dev->va_index.change)))
+    if (remapped || !xs_desc_va_unchanged(dev, &page->va_range, &page->va_regions,
+            generation, ReadAcquire64(&dev->va_index.change)))
     {
         for (i = 0; i < n; ++i)
         {
@@ -2668,7 +2675,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
             page->bypass = XS_DESC_WATCH_RETRY;
             page->primed = false;
             page->va_range = (struct xs_va_range){0};
-            page->va_region_count = 0;
+            page->va_regions.count = 0;
             memset(page->accepted, 0, sizeof(page->accepted));
             memset(page->mapped, 0, sizeof(page->mapped));
         }

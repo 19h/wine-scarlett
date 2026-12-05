@@ -649,9 +649,13 @@ int main(int argc, char **argv)
     const bool mirror_regions = argc == 2 && !strcmp(argv[1], "--mirror-regions");
     const bool mirror = shared_mirror || mirror_capacity || mirror_overflow || mirror_regions
             || (argc == 2 && !strcmp(argv[1], "--mirror-timing"));
-    const bool va_burst = argc == 2 && !strcmp(argv[1], "--va-burst");
-    const bool va_churn = va_burst || (argc == 2 && !strcmp(argv[1], "--va-churn"));
-    const UINT32 churn_offset = va_burst ? 1u << XS_VA_REGION_SHIFT : WIDTH;
+    const bool va_gap_burst = argc == 2 && !strcmp(argv[1], "--va-gap-burst");
+    const bool va_gap_mirror = argc == 2 && !strcmp(argv[1], "--va-gap-mirror");
+    const bool va_gap = va_gap_burst || va_gap_mirror || (argc == 2 && !strcmp(argv[1], "--va-gap"));
+    const bool va_burst = va_gap_burst || (argc == 2 && !strcmp(argv[1], "--va-burst"));
+    const bool va_churn = va_gap || va_burst || (argc == 2 && !strcmp(argv[1], "--va-churn"));
+    const UINT32 churn_offset = va_burst || va_gap ? 1u << XS_VA_REGION_SHIFT : WIDTH;
+    const UINT32 other_offset = 2 * churn_offset;
     const bool layout = mirror || mirror_contended || (argc == 2 && !strcmp(argv[1], "--layout-timing"));
     const bool benchmark = live || dense_live || adjacent || (layout && !mirror_contended)
             || va_churn || (argc == 2 && !strcmp(argv[1], "--timing"));
@@ -671,6 +675,8 @@ int main(int argc, char **argv)
     const UINT32 slots = paged && !paged_textures && !paged_submit ? XS_DESC_MAX_SYNC_SLOTS
             : mirror_overflow ? SLOTS + 1 : SLOTS;
     const UINT32 mirror_slots = mirror_capacity || mirror_overflow ? slots : 3 * slots / 4;
+    const UINT32 distant_start = va_gap_mirror ? 1 : slots / 2;
+    const SIZE_T allocation_size = va_churn ? (va_gap ? 3 : 1) * churn_offset + WIDTH : WIDTH + PAGE + 2 * READ_REGION;
     const D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, slots, 0, 0, 0};
     const D3D12_ROOT_PARAMETER param = {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
             .DescriptorTable = {1, &range}};
@@ -737,26 +743,34 @@ int main(int argc, char **argv)
         return status;
     }
 
-    EXPECT((allocation = VirtualAlloc(NULL, va_churn ? churn_offset + WIDTH : WIDTH + PAGE + 2 * READ_REGION,
-            MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    EXPECT((allocation = VirtualAlloc(NULL, allocation_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
     /* Keep timing runs inside one NTDLL layout region unless the test
      * explicitly needs an SRV with no single-region readability proof. */
     data = va_churn ? allocation : (BYTE *)(((UINT_PTR)allocation + READ_REGION - 1) & ~(UINT_PTR)(READ_REGION - 1));
+    if (va_gap) data = (BYTE *)(((UINT_PTR)allocation + churn_offset - 1) & ~(UINT_PTR)(churn_offset - 1));
     if (layout_boundary) data += READ_REGION - WIDTH;
     va = (UINT_PTR)data;
     CHECK(METHOD(device, 44, placed_fn)(device, va, &desc, D3D12_RESOURCE_STATE_COMMON,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&first));
-    for (i = 0; i < slots; ++i) write_srv(heap, base + i, va + 64 * i, RECORD);
+    if (va_gap)
+        CHECK(METHOD(device, 44, placed_fn)(device, va + other_offset, &desc, D3D12_RESOURCE_STATE_COMMON,
+                NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&other_region));
+    for (i = 0; i < slots; ++i)
+        write_srv(heap, base + i, va + (va_gap && i >= distant_start ? other_offset : 0) + 64 * i, RECORD);
     set_table(list, 0, table);
     EXPECT(list->dbg_cmp_tbl_sync[0] == slots);
     for (i = 0; i < slots; ++i)
-        if (entries[i].staged_host_va != first->host_va + 64 * i || entries[i].staged_host_sz != RECORD)
+    {
+        UINT64 expected = (va_gap && i >= distant_start ? other_region : first)->host_va + 64 * i;
+
+        if (entries[i].staged_host_va != expected || entries[i].staged_host_sz != RECORD)
         {
             fprintf(stderr, "slot %u of %u requested has VA %#llx, size %u, expected VA %#llx, size %u\n",
                     i, list->dbg_cmp_tbl_sync[0], (unsigned long long)entries[i].staged_host_va,
-                    entries[i].staged_host_sz, (unsigned long long)(first->host_va + 64 * i), RECORD);
+                    entries[i].staged_host_sz, (unsigned long long)expected, RECORD);
             return 2;
         }
+    }
 
     if (adjacent)
     {
@@ -868,14 +882,24 @@ int main(int argc, char **argv)
     {
         const unsigned int passes = va_burst ? 32 : 128;
         const unsigned int mutations = va_burst ? XS_VA_HISTORY_SIZE / 2 + 1 : 1;
+        const unsigned int probe_slot = va_gap_mirror ? distant_start : 0;
+        const UINT64 expected = va_gap_mirror ? other_region->host_va + 64 * distant_start : first->host_va;
+        D3D12_RESOURCE_DESC replacement = desc;
         UINT64 ticks = 0;
         unsigned int reused = 0;
 
+        if (va_gap_mirror)
+        {
+            write_srv(heap, base, va + WIDTH - RECORD, 2 * RECORD);
+            set_table(list, 0, table);
+            EXPECT(list->sref_count == 1 && !entries[0].native_buffer_va_generation);
+            replacement.Width += PAGE;
+        }
         for (i = 0; i < passes; ++i)
         {
             unsigned int j;
 
-            generation = entries[0].native_buffer_va_generation;
+            generation = entries[probe_slot].native_buffer_va_generation;
             for (j = 0; j < mutations; ++j)
             {
                 CHECK(METHOD(device, 44, placed_fn)(device, va + churn_offset, &desc, D3D12_RESOURCE_STATE_COMMON,
@@ -886,20 +910,35 @@ int main(int argc, char **argv)
             set_table(list, 0, table);
             QueryPerformanceCounter(&after);
             ticks += after.QuadPart - before.QuadPart;
-            EXPECT(entries[0].staged_host_va == first->host_va && entries[0].native_buffer_va_generation);
-            if (generation == entries[0].native_buffer_va_generation) ++reused;
+            EXPECT(entries[probe_slot].staged_host_va == expected && entries[probe_slot].native_buffer_va_generation);
+            if (generation == entries[probe_slot].native_buffer_va_generation) ++reused;
         }
         printf("%u table binds after unrelated VA churn, %.3f ms total, %u unchanged generations\n", passes,
                 1000.0 * ticks / frequency.QuadPart, reused);
 
-        CHECK(METHOD(device, 44, placed_fn)(device, va, &desc, D3D12_RESOURCE_STATE_COMMON,
+        CHECK(METHOD(device, 44, placed_fn)(device, va, &replacement, D3D12_RESOURCE_STATE_COMMON,
                 NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&second));
         EXPECT(second->host_va != first->host_va);
         set_table(list, 0, table);
-        EXPECT(entries[0].staged_host_va == second->host_va);
+        EXPECT(entries[0].staged_host_va == second->host_va + (va_gap_mirror ? WIDTH - RECORD : 0));
         IUnknown_Release((IUnknown *)second);
         set_table(list, 0, table);
-        EXPECT(entries[0].staged_host_va == first->host_va);
+        if (va_gap_mirror) EXPECT(!entries[0].native_buffer_va_generation && entries[0].staged_host_sz == 2 * RECORD);
+        else EXPECT(entries[0].staged_host_va == first->host_va);
+        if (va_gap)
+        {
+            CHECK(METHOD(device, 44, placed_fn)(device, va + other_offset, &desc, D3D12_RESOURCE_STATE_COMMON,
+                    NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&second));
+            set_table(list, 0, table);
+            EXPECT(entries[distant_start].staged_host_va == second->host_va + 64 * distant_start);
+            if (va_gap_mirror) EXPECT(!entries[0].native_buffer_va_generation && entries[0].staged_host_sz == 2 * RECORD);
+            else EXPECT(entries[0].staged_host_va == first->host_va);
+            IUnknown_Release((IUnknown *)second);
+            set_table(list, 0, table);
+            EXPECT(entries[distant_start].staged_host_va == other_region->host_va + 64 * distant_start);
+            puts("both root table backings followed replacement and removal");
+        }
+        if (va_gap_mirror && read_mirror_ranges(dll, list, entries, 1)) return 2;
     }
     else if (benchmark)
     {

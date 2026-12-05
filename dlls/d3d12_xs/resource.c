@@ -456,6 +456,14 @@ UINT32 xs_va_lookup_exact(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va, s
     return n;
 }
 
+/* Membership stays fixed from VA registration until removal. Watch arming
+ * and CPU readability can change while a buffer remains in this set. */
+static bool xs_needs_placed_watch(const struct xs_resource *res)
+{
+    return res->is_placed_x && !res->mapped_upload_ptr && res->uav_buf_shadow && res->cpu_ptr
+            && res->host_res && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && res->desc.Width;
+}
+
 static void xs_va_register(struct xs_device *dev, struct xs_resource *res)
 {
     UINT64 size;
@@ -491,6 +499,7 @@ static void xs_va_register(struct xs_device *dev, struct xs_resource *res)
         dev->va_nodes[dev->va_count].res = res;
         dev->va_nodes[dev->va_count].seq = seq;
         dev->va_count++;
+        if (xs_needs_placed_watch(res)) ++dev->placed_watch_generation;
     }
     LeaveCriticalSection(&dev->lock);
 }
@@ -510,6 +519,7 @@ static void xs_va_unregister(struct xs_device *dev, struct xs_resource *res)
                     &dev->va_history);
             ReleaseSRWLockExclusive(&dev->va_index.lock);
             dev->va_nodes[i] = dev->va_nodes[--dev->va_count];
+            if (xs_needs_placed_watch(res)) ++dev->placed_watch_generation;
             break;
         }
     }
@@ -3409,7 +3419,7 @@ struct xs_watched_item
 struct xs_watch_plan
 {
     UINT32 count, capacity;
-    UINT64 va_generation;
+    UINT64 buffer_generation;
     struct gameos_watch_plan *query;
     struct gameos_watch_slice *slices;
     struct xs_resource **resources;
@@ -3425,7 +3435,7 @@ static void xs_invalidate_watch_items(struct xs_device *dev)
 }
 
 static struct xs_watch_plan *xs_query_watch_plan(struct xs_device *dev, xs_direct_graphics_call call,
-        struct xs_resource **bufs, UINT32 count, UINT64 va_generation)
+        struct xs_resource **bufs, UINT32 count, UINT64 buffer_generation)
 {
     static LONG unsupported;
     struct xs_watch_plan *plan = dev->watch_plan;
@@ -3461,9 +3471,9 @@ static struct xs_watch_plan *xs_query_watch_plan(struct xs_device *dev, xs_direc
     }
 
     changed = plan->count != count;
-    /* A registered resource's address and width are fixed. Match the VA
-     * registry generation as well as the ordered set of retained objects. */
-    if (changed || plan->va_generation != va_generation || memcmp(plan->resources, bufs, count * sizeof(*bufs)))
+    /* The generation catches resources replaced at the same address. The
+     * snapshot can also skip an object whose last reference is being released. */
+    if (changed || plan->buffer_generation != buffer_generation || memcmp(plan->resources, bufs, count * sizeof(*bufs)))
     {
         for (i = 0; i < count; ++i)
         {
@@ -3476,7 +3486,7 @@ static struct xs_watch_plan *xs_query_watch_plan(struct xs_device *dev, xs_direc
             changed = true;
         }
         memcpy(plan->resources, bufs, count * sizeof(*bufs));
-        plan->va_generation = va_generation;
+        plan->buffer_generation = buffer_generation;
         plan->prepared = false;
     }
     if (changed) plan->query->validated_generation = 0;
@@ -4072,9 +4082,9 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
     UINT32 wcap = ARRAY_SIZE(stack_watched);
     UINT32 nheaps = 0, nbufs = 0, nplaced, nwatched = 0, inaccessible = 0, i;
     UINT32 slot_count, placed_walk, walk;
-    UINT64 va_generation;
+    UINT64 buffer_generation;
     bool gpu_work = false;
-    bool use_prepared;
+    bool use_prepared, cached_placed;
     bool sync_bufs = (host_cl != NULL && dev && dev->placed_uav_buf_count > 0);
     static int verify = -1;
     static int traffic = -1;
@@ -4114,7 +4124,10 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
         if (!xs_try_addref_locked(&h->hdr)) continue;
         heaps[nheaps++] = h;
     }
-    slot_count = (sync_bufs ? dev->va_count : 0) + dev->static_upload_watch_count;
+    buffer_generation = dev->placed_watch_generation;
+    cached_placed = sync_bufs && dev->wbuf_cache && dev->wbuf_generation == buffer_generation;
+    slot_count = dev->static_upload_watch_count;
+    if (sync_bufs) slot_count += cached_placed ? dev->wbuf_count : dev->va_count;
     if (slot_count > cap)
     {
         struct xs_resource **dyn = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)slot_count * sizeof(*dyn));
@@ -4133,9 +4146,8 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
     }
     if (sync_bufs)
     {
-        if (dev->wbuf_cache && dev->wbuf_change == dev->va_index.change && dev->wbuf_count <= cap)
+        if (cached_placed && dev->wbuf_count <= cap)
         {
-            /* No resource was registered or released since the last pass: the same buffers */
             for (i = 0; i < dev->wbuf_count; ++i)
             {
                 struct xs_resource *res = dev->wbuf_cache[i];
@@ -4149,10 +4161,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
             for (i = 0; i < dev->va_count && nbufs < cap; ++i)
             {
                 struct xs_resource *res = dev->va_nodes[i].res;
-                if (!res || !res->is_placed_x || res->mapped_upload_ptr || !res->uav_buf_shadow
-                        || !res->cpu_ptr || !res->host_res
-                        || res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || !res->desc.Width)
-                    continue;
+                if (!res || !xs_needs_placed_watch(res)) continue;
                 if (!res->is_raw_placed && !xs_try_addref_locked(&res->hdr)) continue;
                 dirty_flags[nbufs] = false;
                 bufs[nbufs++] = res;
@@ -4167,19 +4176,18 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
                     dev->wbuf_cap = nbufs * 2;
                 }
             }
-            /* A scan stopped by cap is not remembered. (A buffer skipped because it is being released leaves the
-             * index soon, which changes va_index.change.) */
+            /* Keep only a complete scan. A dying buffer will leave the
+             * index and change its generation as soon as it takes dev->lock. */
             if (nbufs <= dev->wbuf_cap && i == dev->va_count)
             {
-                memcpy(dev->wbuf_cache, bufs, (SIZE_T)nbufs * sizeof(*bufs));
+                if (nbufs) memcpy(dev->wbuf_cache, bufs, (SIZE_T)nbufs * sizeof(*bufs));
                 dev->wbuf_count = nbufs;
-                dev->wbuf_change = dev->va_index.change;
+                dev->wbuf_generation = buffer_generation;
             }
-            else dev->wbuf_change = -1;
+            else dev->wbuf_generation = buffer_generation - 1;
         }
     }
     nplaced = nbufs;
-    va_generation = dev->va_index.change;
     if (dev->static_upload_watch_count)
     {
         struct xs_resource *res;
@@ -4245,7 +4253,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
 
     if (nheaps) xs_ft_add(XS_FT_UP_HEAPS, ft_sec);
     ft_sec = xs_ft_now();
-    watch_plan = xs_query_watch_plan(dev, query_ranges, bufs, nplaced, va_generation);
+    watch_plan = xs_query_watch_plan(dev, query_ranges, bufs, nplaced, buffer_generation);
     use_prepared = watch_plan && watch_plan->prepared && !verify_frame && watch_plan->item_count
             && xs_reserve_watched_items(&watched, nwatched, &wcap, stack_watched, nwatched + watch_plan->item_count);
     placed_walk = use_prepared ? watch_plan->pending_count : nplaced;

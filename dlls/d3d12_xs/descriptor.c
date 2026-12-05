@@ -3654,6 +3654,11 @@ struct xs_texture_view_page
     struct xs_texture_view views[256];
 };
 
+static bool xs_texture_view_matches(const struct xs_texture_view *view, const D3D12_SHADER_RESOURCE_VIEW_DESC *desc)
+{
+    return view->default_view == !desc && (!desc || !memcmp(desc, &view->desc, sizeof(*desc)));
+}
+
 /* A byte copy of a descriptor can outlive the CPU slot in which the title made it.
  * The host view and token for an explicitly owned texture live until that texture
  * is released. Repeated creation of the same view shares the immutable slot. */
@@ -3669,7 +3674,7 @@ static struct xs_texture_view *xs_texture_view_locked(struct xs_resource *res,
     D3D12_CPU_DESCRIPTOR_HANDLE dst, from;
     UINT32 i, gen;
     for (v = *views; v; v = v->next)
-        if (v->default_view == !desc && (!desc || !memcmp(desc, &v->desc, sizeof(*desc))))
+        if (xs_texture_view_matches(v, desc))
             return v;
     if (!dev->free_texture_views)
     {
@@ -3694,7 +3699,6 @@ static struct xs_texture_view *xs_texture_view_locked(struct xs_resource *res,
     v = dev->free_texture_views;
     dev->free_texture_views = v->next;
     v->next = *views;
-    *views = v;
     v->default_view = !desc;
     if (desc) v->desc = *desc;
     entry = &v->heap->entries[v->index];
@@ -3710,6 +3714,7 @@ static struct xs_texture_view *xs_texture_view_locked(struct xs_resource *res,
     tok.index = entry->mirrored_src_idx = v->index;
     tok.gen = entry->mirrored_src_gen = entry->gen;
     memcpy(v->heap->shadow_cpu + (SIZE_T)v->index * v->heap->xbox_inc, &tok, sizeof(tok));
+    __atomic_store_n(views, v, __ATOMIC_RELEASE);
     return v;
 }
 
@@ -3790,6 +3795,38 @@ static bool xs_desc_resolve_or_alloc_cpu(struct xs_device *dev, D3D12_CPU_DESCRI
     *idx_out = slot;
     host_out->ptr = dh->host_cpu_start.ptr + (SIZE_T)slot * dh->host_inc;
     *detached_ptr_out = (BYTE *)(uintptr_t)dst.ptr;
+    return true;
+}
+
+static bool xs_reuse_texture_srv(struct xs_device *dev, struct xs_resource *res,
+        const D3D12_SHADER_RESOURCE_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst)
+{
+    struct xs_texture_view *view;
+    struct xs_desc_heap *heap;
+    unsigned int i;
+    UINT32 index;
+    BYTE *data = (BYTE *)dst.ptr;
+
+    /* A caller-owned texture keeps these entries alive. Writers only prepend
+     * fully initialized views. Bound the speculative walk for uncommon views. */
+    view = __atomic_load_n(&res->texture_views, __ATOMIC_ACQUIRE);
+    for (i = 0; i < 8 && view; ++i, view = view->next)
+        if (xs_texture_view_matches(view, desc)) break;
+    if (i == 8 || !view) return false;
+
+    if (xs_desc_resolve_cpu_in_heap(dev, dst, &heap, &index, NULL))
+    {
+        if (heap != __atomic_load_n(&dev->deferred_view_heap, __ATOMIC_ACQUIRE)
+                || data != heap->shadow_cpu + (SIZE_T)index * heap->xbox_inc)
+            return false;
+    }
+    else if (!xs_ptr_is_writable(data, XS_DESC_INC_CBV_SRV_UAV))
+        return false;
+
+    /* The watched heap publishes these bytes at table bind or submit, just
+     * as when the guest copies the immutable descriptor into the slot. */
+    memcpy(data, view->heap->shadow_cpu + (SIZE_T)view->index * view->heap->xbox_inc, sizeof(struct xs_desc_token));
+    memset(data + sizeof(struct xs_desc_token), 0, XS_DESC_INC_CBV_SRV_UAV - sizeof(struct xs_desc_token));
     return true;
 }
 
@@ -3913,6 +3950,8 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
     if (res && res->host_res && res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
             && (!pdesc || pdesc->ViewDimension != D3D12_SRV_DIMENSION_BUFFER))
     {
+        if (!placed_va && !res->is_raw_placed && xs_reuse_texture_srv(dev, res, pdesc, dst))
+            return;
         InitOnceExecuteOnce(&texture_srv_once, get_texture_srv_procs, NULL, NULL);
         if (prepare_texture_srv && publish_texture_srv)
             view = prepare_texture_srv(dev->host_dev0, res->host_res, pdesc);

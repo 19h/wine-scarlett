@@ -1,4 +1,4 @@
-/* Exercise cached host SRVs through the Scarlett descriptor entry point. */
+/* Exercise cached texture SRVs and transient buffer SRV ownership. */
 #include <initguid.h>
 #include "d3d12_xs_private.h"
 #include <d3dcompiler.h>
@@ -152,10 +152,47 @@ static void transition(ID3D12GraphicsCommandList *list, ID3D12Resource *resource
     ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &barrier);
 }
 
+enum { BUFFER_CACHE_SPAN = 16 * 1024 * 1024 };
+
+static int prepare_buffer_views(ID3D12Device *device, struct xs_desc_heap *heap, ID3D12Resource *buffer,
+        bool expect_cache)
+{
+    D3D12_SHADER_RESOURCE_VIEW_DESC desc = {.Format = DXGI_FORMAT_R32_TYPELESS,
+            .ViewDimension = D3D12_SRV_DIMENSION_BUFFER, .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            .Buffer = {.NumElements = 4, .Flags = D3D12_BUFFER_SRV_FLAG_RAW}};
+    void (CDECL *enable_cache)(ID3D12Resource *);
+    D3D12_CPU_DESCRIPTOR_HANDLE dst = {heap->host_cpu_start.ptr + 2 * heap->host_inc};
+    void *first, *shorter, *distant;
+
+    enable_cache = (void *)GetProcAddress(GetModuleHandleA("wined3d.dll"), "vkd3d_enable_transient_buffer_srv_cache");
+    EXPECT(!expect_cache || enable_cache);
+    if (enable_cache) enable_cache(buffer);
+    ID3D12Device_CreateShaderResourceView(device, buffer, &desc, dst);
+    memcpy(&first, (const void *)dst.ptr, sizeof(first));
+
+    /* A second size at the same offset and a second offset with the same
+     * cache index both evict the earlier entry. Its descriptor owns a ref. */
+    dst.ptr += heap->host_inc;
+    desc.Buffer.NumElements = 1;
+    ID3D12Device_CreateShaderResourceView(device, buffer, &desc, dst);
+    memcpy(&shorter, (const void *)dst.ptr, sizeof(shorter));
+    dst.ptr += heap->host_inc;
+    desc.Buffer.NumElements = 4;
+    desc.Buffer.FirstElement = BUFFER_CACHE_SPAN / sizeof(UINT32);
+    ID3D12Device_CreateShaderResourceView(device, buffer, &desc, dst);
+    memcpy(&distant, (const void *)dst.ptr, sizeof(distant));
+    EXPECT(first && shorter && distant && first != shorter && first != distant && shorter != distant);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
-    static const char source[] = "Texture2DArray<uint> image : register(t0); RWBuffer<uint> output : register(u0); "
+    static const char texture_source[] = "Texture2DArray<uint> image : register(t0); RWBuffer<uint> output : register(u0); "
             "[numthreads(1,1,1)] void main() { output[0] = image.Load(int4(0,0,0,0)); }";
+    static const char buffer_source[] = "ByteAddressBuffer stage : register(t0); RWBuffer<uint> output : register(u0); "
+            "[numthreads(1,1,1)] void main() { output[0] = stage.Load(12); }";
+    const bool buffer = argc > 3 && !strcmp(argv[3], "--buffer");
+    const char *source = buffer ? buffer_source : texture_source;
     const UINT32 pattern[] = {0x1234cafe, 0x8765beef, 0x13572468, 0xfedcba98, 0x65431111, 0xabbb342d};
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2 + WORKERS,
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
@@ -168,7 +205,8 @@ int main(int argc, char **argv)
     const D3D12_RESOURCE_DESC tex_desc = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 1, 1, ARRAYSIZE(pattern), 1,
             DXGI_FORMAT_R32_UINT, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, 0};
     const D3D12_RESOURCE_DESC gpu_desc = buffer_desc(4, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-    const D3D12_RESOURCE_DESC read_desc = buffer_desc(4, 0), upload_desc = buffer_desc(ARRAYSIZE(pattern) * 512, 0);
+    const D3D12_RESOURCE_DESC read_desc = buffer_desc(4, 0);
+    const D3D12_RESOURCE_DESC upload_desc = buffer_desc(buffer ? BUFFER_CACHE_SPAN + 16 : ARRAYSIZE(pattern) * 512, 0);
     D3D12_ROOT_PARAMETER param = {0};
     D3D12_ROOT_SIGNATURE_DESC root_desc = {0};
     D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline_desc = {0};
@@ -181,12 +219,12 @@ int main(int argc, char **argv)
     ID3D12GraphicsCommandList *list;
     ID3D12DescriptorHeap *heap;
     struct xs_device *xs_device;
-    struct xs_resource *xs_image;
+    struct xs_resource *xs_image = NULL;
     struct xs_desc_heap *xs_heap;
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
     ID3D12RootSignature *root;
     ID3D12PipelineState *pipeline;
-    ID3D12Resource *tex, *gpu, *readback, *upload;
+    ID3D12Resource *tex = NULL, *gpu, *readback, *upload;
     ID3D12Fence *fence;
     ID3DBlob *root_blob, *shader;
     HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -217,7 +255,7 @@ int main(int argc, char **argv)
     CHECK(D3D12SerializeRootSignature(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &root_blob, NULL));
     CHECK(ID3D12Device_CreateRootSignature(device, 0, ID3D10Blob_GetBufferPointer(root_blob),
             ID3D10Blob_GetBufferSize(root_blob), &IID_ID3D12RootSignature, (void **)&root));
-    CHECK(D3DCompile(source, sizeof(source), NULL, NULL, NULL, "main", "cs_5_0", 0, 0, &shader, NULL));
+    CHECK(D3DCompile(source, strlen(source), NULL, NULL, NULL, "main", "cs_5_0", 0, 0, &shader, NULL));
     pipeline_desc.pRootSignature = root;
     pipeline_desc.CS.pShaderBytecode = ID3D10Blob_GetBufferPointer(shader);
     pipeline_desc.CS.BytecodeLength = ID3D10Blob_GetBufferSize(shader);
@@ -226,7 +264,17 @@ int main(int argc, char **argv)
     ID3D10Blob_Release(root_blob);
 
     srv.ptr = (UINT_PTR)xs_heap->shadow_cpu;
-    if (raw)
+    if (buffer)
+    {
+        CHECK(ID3D12Device_CreateCommittedResource(device, &upload_heap, 0, &upload_desc, D3D12_RESOURCE_STATE_GENERIC_READ,
+                NULL, &IID_ID3D12Resource, (void **)&upload));
+        CHECK(ID3D12Resource_Map(upload, 0, NULL, (void **)&values));
+        values[3] = pattern[0];
+        values[BUFFER_CACHE_SPAN / sizeof(*values) + 3] = pattern[1];
+        ID3D12Resource_Unmap(upload, 0, NULL);
+        if (prepare_buffer_views(device, xs_heap, upload, expect_cache)) return 2;
+    }
+    else if (raw)
     {
         EXPECT((guest_storage = VirtualAlloc(NULL, 1 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
         write_raw_srv(xs_device, &tex_desc, (UINT_PTR)guest_storage, 0, srv);
@@ -236,17 +284,20 @@ int main(int argc, char **argv)
     else
         CHECK(METHOD(xs_device, 27, committed_fn)(xs_device, &gpu_heap, 0, &tex_desc,
                 D3D12_RESOURCE_STATE_COPY_DEST, NULL, GUID_EXPORT(dll, IID_ID3D12Resource), (void **)&xs_image));
-    tex = xs_image->host_res;
-    if (benchmark_srvs(xs_device, xs_image, xs_heap, expect_cache && slices == 4, count, slices)) return 2;
+    if (!buffer)
+    {
+        tex = xs_image->host_res;
+        if (benchmark_srvs(xs_device, xs_image, xs_heap, expect_cache && slices == 4, count, slices)) return 2;
+        CHECK(ID3D12Device_CreateCommittedResource(device, &upload_heap, 0, &upload_desc, D3D12_RESOURCE_STATE_GENERIC_READ,
+                NULL, &IID_ID3D12Resource, (void **)&upload));
+        CHECK(ID3D12Resource_Map(upload, 0, NULL, (void **)&values));
+        for (i = 0; i < ARRAYSIZE(pattern); ++i) values[128 * i] = pattern[i];
+        ID3D12Resource_Unmap(upload, 0, NULL);
+    }
     CHECK(ID3D12Device_CreateCommittedResource(device, &gpu_heap, 0, &gpu_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             NULL, &IID_ID3D12Resource, (void **)&gpu));
     CHECK(ID3D12Device_CreateCommittedResource(device, &read_heap, 0, &read_desc, D3D12_RESOURCE_STATE_COPY_DEST,
             NULL, &IID_ID3D12Resource, (void **)&readback));
-    CHECK(ID3D12Device_CreateCommittedResource(device, &upload_heap, 0, &upload_desc, D3D12_RESOURCE_STATE_GENERIC_READ,
-            NULL, &IID_ID3D12Resource, (void **)&upload));
-    CHECK(ID3D12Resource_Map(upload, 0, NULL, (void **)&values));
-    for (i = 0; i < ARRAYSIZE(pattern); ++i) values[128 * i] = pattern[i];
-    ID3D12Resource_Unmap(upload, 0, NULL);
     CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&values));
     uav = xs_heap->host_cpu_start;
     uav.ptr += ID3D12Device_GetDescriptorHandleIncrementSize(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -255,15 +306,15 @@ int main(int argc, char **argv)
     view_desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
     view_desc.Buffer.NumElements = 1;
     ID3D12Device_CreateUnorderedAccessView(device, gpu, NULL, &view_desc, uav);
-    write_srv(xs_device, xs_image, 0, (D3D12_CPU_DESCRIPTOR_HANDLE){0});
+    if (!buffer) write_srv(xs_device, xs_image, 0, (D3D12_CPU_DESCRIPTOR_HANDLE){0});
 
-    for (pass = 0; pass <= 16; ++pass)
+    for (pass = 0; pass <= (buffer ? 1 : 16); ++pass)
     {
         unsigned int target = pass % ARRAYSIZE(pattern);
-        write_srv(xs_device, xs_image, (target + 1) % ARRAYSIZE(pattern), srv);
+        if (!buffer) write_srv(xs_device, xs_image, (target + 1) % ARRAYSIZE(pattern), srv);
         CHECK(ID3D12Device_CreateCommandList(device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT,
                 allocator, pipeline, &IID_ID3D12GraphicsCommandList, (void **)&list));
-        if (!pass)
+        if (!pass && !buffer)
         {
             if (raw) transition(list, tex, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
             for (i = 0; i < ARRAYSIZE(pattern); ++i)
@@ -284,7 +335,13 @@ int main(int argc, char **argv)
         ID3D12GraphicsCommandList_CopyBufferRegion(list, readback, 0, gpu, 0, 4);
         transition(list, gpu, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         CHECK(ID3D12GraphicsCommandList_Close(list));
-        if (pass == 16)
+        if (buffer)
+        {
+            D3D12_CPU_DESCRIPTOR_HANDLE held = {xs_heap->host_cpu_start.ptr + (2 + 2 * pass) * xs_heap->host_inc};
+
+            ID3D12Device_CopyDescriptorsSimple(device, 1, xs_heap->host_cpu_start, held, heap_desc.Type);
+        }
+        else if (pass == 16)
         {
             /* The first worker left its last slice in slot two. Use that
              * descriptor after the cache has cycled through six slices. */
@@ -307,7 +364,7 @@ int main(int argc, char **argv)
     IUnknown_Release((IUnknown *)xs_heap);
     ID3D12Resource_Release(readback);
     ID3D12Resource_Release(upload);
-    IUnknown_Release((IUnknown *)xs_image);
+    if (xs_image) IUnknown_Release((IUnknown *)xs_image);
     ID3D12Resource_Release(gpu);
     ID3D12PipelineState_Release(pipeline);
     ID3D12RootSignature_Release(root);
@@ -317,6 +374,7 @@ int main(int argc, char **argv)
     IUnknown_Release((IUnknown *)xs_device);
     if (guest_storage) VirtualFree(guest_storage, 0, MEM_RELEASE);
     CloseHandle(event);
-    puts("Six texture slices overwritten after Close and a descriptor kept through cache eviction matched all 17 fenced readbacks.");
+    if (buffer) puts("Buffer descriptors kept through size and offset eviction matched both fenced readbacks.");
+    else puts("Six texture slices overwritten after Close and a descriptor kept through cache eviction matched all 17 fenced readbacks.");
     return 0;
 }

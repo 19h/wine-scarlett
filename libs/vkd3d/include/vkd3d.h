@@ -494,6 +494,7 @@ VKD3D_API ULONG vkd3d_resource_incref(ID3D12Resource *resource);
 VKD3D_API void *vkd3d_prepare_cached_texture_srv(ID3D12Device *device, ID3D12Resource *resource,
         const D3D12_SHADER_RESOURCE_VIEW_DESC *desc);
 VKD3D_API void vkd3d_publish_texture_srv(ID3D12Device *device, void *view, uintptr_t destination);
+VKD3D_API void vkd3d_enable_transient_buffer_srv_cache(ID3D12Resource *resource);
 
 VKD3D_API HRESULT vkd3d_serialize_root_signature(const D3D12_ROOT_SIGNATURE_DESC *desc,
         D3D_ROOT_SIGNATURE_VERSION version, ID3DBlob **blob, ID3DBlob **error_blob);

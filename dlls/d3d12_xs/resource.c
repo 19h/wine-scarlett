@@ -797,7 +797,9 @@ bool xs_create_shader_upload(struct xs_device *dev, const D3D12_RESOURCE_DESC *d
 static bool ensure_transient_ring_locked(struct xs_device *dev)
 {
     static const UINT sizes_mib[] = {512, 256, 64};
+    void (CDECL *enable_srv_cache)(ID3D12Resource *);
     D3D12_RESOURCE_DESC rd = {0};
+    HMODULE wined3d;
     void *mapped = NULL;
     const char *local_ring;
     bool device_local = false;
@@ -840,6 +842,9 @@ static bool ensure_transient_ring_locked(struct xs_device *dev)
     if (local_ring && !strcmp(local_ring, "1"))
         WARN("Transient shader ring uses %s memory.\n", device_local ? "CPU-mapped device-local" : "system");
 
+    if ((wined3d = GetModuleHandleA("wined3d.dll"))
+            && (enable_srv_cache = (void *)GetProcAddress(wined3d, "vkd3d_enable_transient_buffer_srv_cache")))
+        enable_srv_cache(dev->transient_buf);
     dev->transient_ptr = (BYTE *)mapped;
     dev->transient_gpu_va = ID3D12Resource_GetGPUVirtualAddress(dev->transient_buf);
     dev->transient_size = rd.Width;

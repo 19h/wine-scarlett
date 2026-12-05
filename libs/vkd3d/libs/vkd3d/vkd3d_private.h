@@ -713,6 +713,9 @@ struct vkd3d_cbuffer_desc
     VkDescriptorBufferInfo vk_cbv_info;
 };
 
+void vkd3d_begin_cbuffer_batch(struct d3d12_device *device);
+void vkd3d_end_cbuffer_batch(void);
+
 struct d3d12_desc
 {
     struct

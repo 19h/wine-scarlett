@@ -940,6 +940,7 @@ struct xs_device
     SRWLOCK pool_growth[XS_MEM_POOL_COUNT];
     CONDITION_VARIABLE transient_write_idle;
     UINT32 transient_writes[4];
+    volatile LONG sparse_legacy_watch_intervals; /* number of intervals in the last legacy watch scan */
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);

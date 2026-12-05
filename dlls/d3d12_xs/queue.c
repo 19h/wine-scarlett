@@ -935,7 +935,7 @@ static BOOL CALLBACK xs_get_execute_and_signal(INIT_ONCE *once, void *param, voi
 }
 
 static UINT64 xs_cq_execute_with_epoch(struct xs_cmd_queue *q, UINT count,
-        ID3D12CommandList *const *lists, LONG64 started)
+        ID3D12CommandList *const *lists, UINT chunk_size, LONG64 started)
 {
     static INIT_ONCE init = INIT_ONCE_STATIC_INIT;
     static PFN_vkd3d_queue_execute_and_signal backend_execute;
@@ -949,16 +949,24 @@ static UINT64 xs_cq_execute_with_epoch(struct xs_cmd_queue *q, UINT count,
     if (q->shares_host_queue && q->epoch_fence
             && InitOnceExecuteOnce(&init, xs_get_execute_and_signal, &backend_execute, NULL))
         execute = backend_execute;
+    epoch = q->epoch_fence && (execute || chunk_size) ? xs_cq_reserve_epoch(q) : 0;
+    if ((transient = execute ? xs_device_prepare_transient_signal(q->dev, &value) : NULL))
+        signals[signal_count++] = (struct vkd3d_queue_fence_signal){transient, value};
+    /* A long plain run shares its upload prelude and retirement point.
+     * Keep the driver batches bounded and signal only after the last one. */
+    while (chunk_size && count > chunk_size)
+    {
+        ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, chunk_size, lists);
+        count -= chunk_size;
+        lists += chunk_size;
+    }
     if (!execute)
     {
         ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, count, lists);
         xs_device_mark_transient_submitted(q->dev, q->host_queue);
-        return xs_cq_signal_epoch(q, started);
+        return epoch ? xs_cq_finish_epoch(q, epoch, started,
+                ID3D12CommandQueue_Signal(q->host_queue, q->epoch_fence, epoch)) : xs_cq_signal_epoch(q, started);
     }
-
-    epoch = xs_cq_reserve_epoch(q);
-    if ((transient = xs_device_prepare_transient_signal(q->dev, &value)))
-        signals[signal_count++] = (struct vkd3d_queue_fence_signal){transient, value};
     signals[signal_count++] = (struct vkd3d_queue_fence_signal){q->epoch_fence, epoch};
     if (FAILED(hr = execute(q->host_queue, count, lists, signal_count, signals)))
     {
@@ -1347,7 +1355,7 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
 /* Send host lists to the host queue: the sync of title memory that must be in front of them (unless !sync: one
  * made for the same batch of lists precedes them already), the lists, the epoch, and the completion record that
  * lands what they write. dev->sched_lock is held. */
-static void xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *u, UINT n, bool sync)
+static void xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *u, UINT n, bool sync, UINT chunk_size)
 {
     ID3D12CommandList *stack_cls[40], **host_cls = stack_cls;
     ID3D12CommandList *upload_cl;
@@ -1377,7 +1385,7 @@ static void xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
         dw_total += u[i].dw_count;
         rb_total += u[i].rb_count;
     }
-    if (k) epoch = xs_cq_execute_with_epoch(q, k, host_cls, gp_t0);
+    if (k) epoch = xs_cq_execute_with_epoch(q, k, host_cls, chunk_size ? chunk_size + !!upload_cl : 0, gp_t0);
     if (dw_total || rb_total)
     {
         struct xs_dwrite *w = q->dw_fence ? HeapAlloc(GetProcessHeap(), 0,
@@ -1402,7 +1410,7 @@ static void xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
 
 static void xs_cq_submit_units(struct xs_cmd_queue *q, const struct xs_unit *u, UINT n)
 {
-    xs_cq_submit_units_ex(q, u, n, true);
+    xs_cq_submit_units_ex(q, u, n, true, 0);
 }
 
 static void xs_cq_held_append(struct xs_cmd_queue *q, struct xs_held *h)
@@ -1504,9 +1512,11 @@ static bool xs_coalesce_order_points(const struct xs_device *dev)
  * sent whatever its waits say), NULL otherwise. force_all: empty every line. dev->sched_lock is held. */
 static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs_cmd_queue *presenting)
 {
+    enum { STACK_UNITS = 64, MAX_PLAIN_UNITS = 256, MIN_FRAGMENTED_WATCH_INTERVALS = 1024 };
     LONG qi, nq = dev->epoch_queue_count < (LONG)ARRAY_SIZE(dev->epoch_queues) ? dev->epoch_queue_count
             : (LONG)ARRAY_SIZE(dev->epoch_queues);
     ULONGLONG now = GetTickCount64(), max_ms = xs_hold_max_ms(), coalesce_ms = xs_coalesce_ms();
+    struct xs_unit *extended_run = NULL;
     /* Everything sent here was given before this call, so one sync of title memory serves it all: 1 = made,
      * 2 = made on a direct queue (only that one uploads textures). Without coalescing, each batch syncs. */
     UINT synced = 0;
@@ -1521,9 +1531,11 @@ static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs
             while (q->held_head)
             {
                 struct xs_held *h = q->held_head, *e;
-                struct xs_unit run[64];
+                struct xs_unit stack_run[STACK_UNITS], *run = stack_run;
                 UINT n = 0, i;
                 bool direct = q->m_Type == D3D12_COMMAND_LIST_TYPE_DIRECT, sync;
+                bool plain = coalesce_ms && dev->sparse
+                        && ReadAcquire(&dev->sparse_legacy_watch_intervals) >= MIN_FRAGMENTED_WATCH_INTERVALS;
                 bool forced_present = force_all || (presenting && (q == presenting
                         || h->since_frame + 1 < dev->dbg_present_count));
                 bool forced_age = !forced_present && now - h->since_ms >= max_ms;
@@ -1545,11 +1557,22 @@ static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs
                     progress = true;
                     continue;
                 }
-                for (e = h; e && e->kind == XS_HELD_PART && n < ARRAY_SIZE(run); e = e->next)
+                for (e = h; e && e->kind == XS_HELD_PART && n < MAX_PLAIN_UNITS; e = e->next)
                 {
                     int met;
                     /* deferred lists wait for an ordering point, or until they are old */
                     if (e->deferred && !force_all && !presenting && now - e->since_ms < coalesce_ms) break;
+                    plain = plain && !e->wait_count && !e->dw_count && !e->rb_count;
+                    if (n >= STACK_UNITS && !plain) break;
+                    if (n == STACK_UNITS)
+                    {
+                        /* Plain sparse lists can share an expensive fragmented
+                         * scan without delaying a CPU or guest queue notification. */
+                        if (!extended_run && !(extended_run = HeapAlloc(GetProcessHeap(), 0,
+                                MAX_PLAIN_UNITS * sizeof(*extended_run)))) break;
+                        memcpy(extended_run, stack_run, sizeof(stack_run));
+                        run = extended_run;
+                    }
                     met = xs_waits_met(dev, e->waits, e->wait_count);
                     if (!met)
                     {
@@ -1583,13 +1606,14 @@ static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs
                 }
                 if (!n) break;
                 sync = !coalesce_ms || (!(synced & 2) && !(synced && !direct));
-                xs_cq_submit_units_ex(q, run, n, sync);
+                xs_cq_submit_units_ex(q, run, n, sync, n > STACK_UNITS ? STACK_UNITS : 0);
                 if (sync) synced |= direct ? 3 : 1;
                 for (i = 0; i < n; ++i) xs_cq_held_pop(q);
                 progress = true;
             }
         }
     } while (progress);
+    if (extended_run) HeapFree(GetProcessHeap(), 0, extended_run);
 }
 
 /* An ordering point: whatever ExecuteCommandLists deferred on any queue may go now, in one sync where it can.
@@ -1772,7 +1796,7 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
         }
         else
         {
-            epoch = xs_cq_execute_with_epoch(q, n, host_cls, gp_t0);
+            epoch = xs_cq_execute_with_epoch(q, n, host_cls, 0, gp_t0);
             if (q->dev->in_3d_world && XS_GETENV("XS_REC_OPS"))
             {
                 static int s_dumped_devlost = 0;

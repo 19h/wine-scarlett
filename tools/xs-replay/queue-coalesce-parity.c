@@ -5,10 +5,15 @@
 #include <stdio.h>
 #include <string.h>
 
+DECLSPEC_IMPORT BOOL WINAPI AllocateUserPhysicalPages(HANDLE process, ULONG_PTR *count, ULONG_PTR *pages);
+DECLSPEC_IMPORT BOOL WINAPI FreeUserPhysicalPages(HANDLE process, ULONG_PTR *count, ULONG_PTR *pages);
+
 #define METHOD(object, slot, type) ((type)(*(void ***)(object))[slot])
 #define GUID_EXPORT(name) ((const GUID *)GetProcAddress(dll, #name))
 #define EXPECT(expr) do { if (!(expr)) { fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
 #define CHECK(expr) EXPECT(SUCCEEDED(expr))
+
+enum { HELD_RUN_WATCHED = 2048 };
 
 typedef HRESULT (WINAPI *device_fn)(void *, void *, REFIID, void **);
 typedef HRESULT (WINAPI *queue_fn)(void *, const D3D12_COMMAND_QUEUE_DESC *, REFIID, void **);
@@ -210,8 +215,128 @@ static int time_recording(HMODULE dll, struct xs_cmd_queue *queue, struct xs_cmd
     return 0;
 }
 
+static int held_run(HMODULE dll, struct xs_cmd_queue *queue, void *allocator, ID3D12Resource **resources,
+        ID3D12Fence **fences, HANDLE event, volatile LONG64 *labels, UINT32 *src, const UINT32 *dst,
+        bool short_run, bool observable, bool late_label, UINT fragmented)
+{
+    enum { PAGE = 4096, FRAME = 65536, RUN = 320, WARMUP = 4, PASSES = 32 };
+    const UINT count = short_run ? 40 : RUN;
+    const UINT watch_count = fragmented ? fragmented : count, stride = fragmented ? 2 * PAGE : PAGE;
+    const UINT first_label = observable ? 63 : late_label ? 128 : count;
+    const UINT label_stride = late_label ? RUN : 64;
+    D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = PAGE,
+            .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    struct xs_device *device = queue->dev;
+    struct xs_resource *watched[HELD_RUN_WATCHED], *sparse = NULL;
+    struct xs_cmd_list *lists[RUN];
+    ID3D12Resource *source = resources[0];
+    BYTE *data;
+    ULONG_PTR frame_count = 2, frames[2];
+    LARGE_INTEGER before, after, frequency;
+    UINT64 epochs = 0;
+    LONGLONG ticks = 0;
+    UINT i, pass;
+
+    EXPECT(QueryPerformanceFrequency(&frequency));
+    EXPECT((data = VirtualAlloc(NULL, watch_count * stride, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)));
+    for (i = 0; i < watch_count; ++i)
+    {
+        CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)(data + i * stride), &desc, D3D12_RESOURCE_STATE_COMMON,
+                NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&watched[i]));
+        EXPECT(!watched[i]->sparse && watched[i]->uav_buf_shadow);
+    }
+    if (device->sparse)
+    {
+        EXPECT((src = VirtualAlloc(NULL, FRAME, MEM_RESERVE | MEM_PHYSICAL, PAGE_READWRITE)));
+        EXPECT(AllocateUserPhysicalPages(GetCurrentProcess(), &frame_count, frames) && frame_count == 2);
+        EXPECT(MapUserPhysicalPages(src, 1, frames));
+        desc.Width = FRAME;
+        CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)src, &desc, D3D12_RESOURCE_STATE_COMMON,
+                NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&sparse));
+        EXPECT(sparse->sparse);
+        source = sparse->host_res;
+    }
+    for (i = 0; i < count; ++i)
+    {
+        UINT64 offset = i * sizeof(*src);
+
+        CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL,
+                GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&lists[i]));
+        ID3D12GraphicsCommandList6_CopyBufferRegion(lists[i]->host_cl, resources[2], offset,
+                i & 1 ? watched[i]->host_res : source, i & 1 ? 0 : offset, sizeof(*src));
+        if (i >= first_label && (i - first_label) % label_stride == 0)
+            METHOD(lists[i], 72, label_fn)(lists[i], (UINT_PTR)&labels[i], i + 1, 0, 0);
+        CHECK(METHOD(lists[i], 9, close_fn)(lists[i]));
+    }
+
+    device->in_3d_world = 2;
+    for (pass = 1; pass <= PASSES + WARMUP; ++pass)
+    {
+        UINT64 epoch = queue->epoch_last;
+        HRESULT hr;
+
+        device->dbg_present_count = 50 * pass;
+        CHECK(METHOD(queue, 17, order_fn)(queue, fences[0], pass));
+        METHOD(queue, 10, submit_fn)(queue, count, (void **)lists);
+        EXPECT(queue->held_count == count + 1 && ID3D12Fence_GetCompletedValue(fences[1]) < pass);
+
+        if (sparse) EXPECT(MapUserPhysicalPages(src, 1, &frames[pass & 1]));
+        for (i = 0; i < count; ++i)
+        {
+            src[i] = 0x81000000u + pass * RUN + i;
+            *(UINT32 *)(data + i * stride) = src[i];
+        }
+        for (i = first_label; i < count; i += label_stride) __atomic_store_n(&labels[i], 0, __ATOMIC_RELEASE);
+
+        /* Time the public signal's pump before the polling thread can run it. */
+        EnterCriticalSection(&device->sched_lock);
+        QueryPerformanceCounter(&before);
+        hr = ID3D12Fence_Signal(fences[0], pass);
+        if (SUCCEEDED(hr)) hr = METHOD(queue, 16, order_fn)(queue, fences[1], pass);
+        QueryPerformanceCounter(&after);
+        LeaveCriticalSection(&device->sched_lock);
+        CHECK(hr);
+        EXPECT(!queue->held_count);
+        CHECK(ID3D12Fence_SetEventOnCompletion(fences[1], pass, event));
+        EXPECT(WaitForSingleObject(event, 5000) == WAIT_OBJECT_0);
+        for (i = 0; i < count; ++i) EXPECT(dst[i] == 0x81000000u + pass * RUN + i);
+        for (i = first_label; i < count; i += label_stride)
+        {
+            ULONGLONG deadline = GetTickCount64() + 500;
+
+            while (InterlockedCompareExchange64(&labels[i], 0, 0) != i + 1 && GetTickCount64() < deadline) Sleep(1);
+            EXPECT(InterlockedCompareExchange64(&labels[i], 0, 0) == i + 1);
+        }
+        if (pass > WARMUP)
+        {
+            ticks += after.QuadPart - before.QuadPart;
+            epochs += queue->epoch_last - epoch;
+        }
+    }
+    printf("%u held lists averaged %.3f ms to submit with %.2f host epochs and fenced readbacks\n",
+            count, 1000.0 * ticks / (frequency.QuadPart * PASSES), (double)epochs / PASSES);
+    for (i = 0; i < count; ++i) IUnknown_Release((IUnknown *)lists[i]);
+    for (i = 0; i < watch_count; ++i) IUnknown_Release((IUnknown *)watched[i]);
+    EXPECT(VirtualFree(data, 0, MEM_RELEASE));
+    if (sparse)
+    {
+        IUnknown_Release((IUnknown *)sparse);
+        EXPECT(VirtualFree(src, 0, MEM_RELEASE));
+        EXPECT(FreeUserPhysicalPages(GetCurrentProcess(), &frame_count, frames));
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    const bool run_small = argc == 2 && !strcmp(argv[1], "--held-run-small");
+    const bool run_observable = argc == 2 && !strcmp(argv[1], "--held-run-observable");
+    const bool run_fragmented_label = argc == 2 && !strcmp(argv[1], "--held-run-fragmented-label");
+    const bool run_late_label = run_fragmented_label || (argc == 2 && !strcmp(argv[1], "--held-run-late-label"));
+    const UINT run_fragmented = run_fragmented_label || (argc == 2 && !strcmp(argv[1], "--held-run-fragmented"))
+            ? HELD_RUN_WATCHED : (argc == 2 && !strcmp(argv[1], "--held-run-fragmented-medium")) ? 1024 : 0;
+    const bool run_held = run_small || run_observable || run_late_label || run_fragmented
+            || (argc == 2 && !strcmp(argv[1], "--held-run-plain"));
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
     const D3D12_HEAP_PROPERTIES heaps[] = {
         {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1},
@@ -220,7 +345,7 @@ int main(int argc, char **argv)
     };
     const D3D12_RESOURCE_STATES states[] = {D3D12_RESOURCE_STATE_GENERIC_READ,
             D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_DEST};
-    const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = 256,
+    const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = run_held ? 4096 : 256,
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
             .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
@@ -242,7 +367,7 @@ int main(int argc, char **argv)
     bool timing = completion || (argc == 2 && !strcmp(argv[1], "--timing"));
     bool blocked = argc == 2 && !strcmp(argv[1], "--blocked-host-submission");
 
-    EXPECT(dll && event && label && (argc == 1 || repeat || timing || blocked));
+    EXPECT(dll && event && label && (argc == 1 || repeat || timing || blocked || run_held));
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
     CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&producer));
@@ -259,6 +384,8 @@ int main(int argc, char **argv)
 
     if (repeat && replay(dll, producer, allocator, resources, fences, event, label, src, dst, split)) return 1;
     if (blocked && blocked_host_submission(dll, producer, allocator, resources, fences, event, src, dst)) return 1;
+    if (run_held && held_run(dll, producer, allocator, resources, fences, event, label, src, dst,
+            run_small, run_observable, run_late_label, run_fragmented)) return 1;
     if (timing)
     {
         ID3D12Fence *saved_epoch = producer->epoch_fence;

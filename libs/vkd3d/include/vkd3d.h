@@ -497,6 +497,9 @@ struct vkd3d_texture_upload_region
  * The caller supplies GetCopyableFootprints layouts and each image's state. */
 VKD3D_API HRESULT vkd3d_copy_texture_uploads(ID3D12GraphicsCommandList *list, unsigned int count,
         const struct vkd3d_texture_upload_region *regions);
+/* On a direct list, accepts compact source footprints and a destination Y in texels for each region. */
+VKD3D_API HRESULT vkd3d_copy_texture_upload_rows(ID3D12GraphicsCommandList *list, unsigned int count,
+        const struct vkd3d_texture_upload_region *regions, const unsigned int *destination_rows);
 /* Publish a batch of buffer uploads after all of its copies are recorded. */
 #define VKD3D_BUFFER_UPLOAD_BATCH_SIZE 128
 VKD3D_API HRESULT vkd3d_publish_buffer_uploads(ID3D12GraphicsCommandList *list, unsigned int count,

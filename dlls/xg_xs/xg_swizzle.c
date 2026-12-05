@@ -1342,7 +1342,7 @@ static FORCEINLINE void copy_tile_span(BYTE *linear, BYTE *tile, const UINT32 *o
 HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_swizzle *swiz,
         void *tiled_base, UINT32 subresource, void *linear_data,
         UINT32 row_pitch, UINT32 slice_pitch, bool detile, UINT32 first_row, UINT32 end_row,
-        UINT64 tiled_origin, UINT64 tiled_size)
+        UINT32 linear_first_row, UINT64 tiled_origin, UINT64 tiled_size)
 {
     UINT32 mip, array_slice, depth, z, y, x;
     const XG_MIPLEVEL_LAYOUT *ml;
@@ -1387,7 +1387,7 @@ HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_
             for (y = first_row; y < end_row; ++y)
             {
                 BYTE *t_ptr = tiled + base + (UINT64)y * ml->PaddedWidthElements * bpe;
-                BYTE *l_ptr = lin + (UINT64)z * slice_pitch + (UINT64)y * row_pitch;
+                BYTE *l_ptr = lin + (UINT64)z * slice_pitch + (UINT64)(y - linear_first_row) * row_pitch;
                 if (detile) memcpy(l_ptr, t_ptr, row_bytes);
                 else        memcpy(t_ptr, l_ptr, row_bytes);
             }
@@ -1414,7 +1414,7 @@ HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_
                 ? eval_xor_offset(xor_pat, swiz->block_log2, first_bx * bw, 0, 0) : 0;
         UINT_PTR tiled_start = tiled_size ? (UINT_PTR)tiled : (UINT_PTR)tiled + swiz->base_offset;
         UINT_PTR linear_start = (UINT_PTR)lin;
-        UINT64 linear_size = (UINT64)(depth - 1) * slice_pitch + (UINT64)(ml->HeightElements - 1) * row_pitch
+        UINT64 linear_size = (UINT64)(depth - 1) * slice_pitch + (UINT64)(end_row - linear_first_row - 1) * row_pitch
                 + (UINT64)ml->WidthElements * bpe;
         UINT32 max_run = 1;
 
@@ -1429,7 +1429,7 @@ HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_
             UINT32 slice_idx = swiz->thick ? (cur_z / swiz->tile_d) : cur_z;
             UINT32 z_in = swiz->thick ? (cur_z % swiz->tile_d) : 0;
             UINT64 mip_off = ml->IsMipTail ? 0ull : ml->OffsetBytes;
-            UINT64 slice_base = swiz->base_offset + (UINT64)slice_idx * swiz->slice_size + mip_off - tiled_origin;
+            UINT64 slice_base = swiz->base_offset + (UINT64)slice_idx * swiz->slice_size + mip_off;
             BYTE *lin_slice = lin + (UINT64)z * slice_pitch;
             UINT32 row_xor = xor_pat ? eval_xor_offset(xor_pat, swiz->block_log2, 0, ty + first_row, cur_z) : 0;
 
@@ -1437,9 +1437,9 @@ HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_
             {
                 UINT32 sy = y + ty;
                 UINT32 by = sy >> h_shift;
-                UINT64 row_block_base = slice_base + (((UINT64)by * pitch_blocks) << swiz->block_log2);
+                UINT64 row_block_base = slice_base + (((UINT64)by * pitch_blocks) << swiz->block_log2) - tiled_origin;
                 UINT32 y_pat = xor_pat ? 0u : (table->pat_y[sy & (bh - 1)] | table->pat_z[z_in]);
-                BYTE *lin_row = lin_slice + (UINT64)y * row_pitch;
+                BYTE *lin_row = lin_slice + (UINT64)(y - linear_first_row) * row_pitch;
                 UINT32 column_xor = first_x;
                 UINT32 bx = first_bx, first = first_el;
 

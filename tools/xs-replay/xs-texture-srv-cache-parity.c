@@ -348,7 +348,7 @@ int main(int argc, char **argv)
     struct xs_cmd_alloc *xs_allocator = NULL;
     UINT64 fence_value = 0;
     struct xs_resource *xs_image = NULL;
-    struct xs_desc_heap *xs_heap, *watched_heap = NULL;
+    struct xs_desc_heap *xs_heap, *watched_heap = NULL, *scratch = NULL;
     struct xs_desc_heap *sampler_heaps[16] = {0};
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
     ID3D12RootSignature *root;
@@ -360,7 +360,9 @@ int main(int argc, char **argv)
     bool expect_cache = argc > 1 && atoi(argv[1]);
     unsigned int count = argc > 2 ? atoi(argv[2]) : WORKERS, pass, i;
     unsigned int slices = argc > 3 && !strcmp(argv[3], "--churn") ? ARRAYSIZE(pattern) : 4;
-    bool raw = argc > 3 && !strcmp(argv[3], "--raw");
+    const bool raw_scratch = argc > 3 && !strcmp(argv[3], "--raw-scratch");
+    bool raw = raw_scratch || (argc > 3 && !strcmp(argv[3], "--raw"));
+    BYTE saved_token[XS_DESC_INC_CBV_SRV_UAV];
     void *guest_storage = NULL;
     UINT32 *values;
 
@@ -444,7 +446,26 @@ int main(int argc, char **argv)
     if (!buffer)
     {
         tex = xs_image->host_res;
-        if (submit_xs)
+        if (raw_scratch)
+        {
+            const D3D12_DESCRIPTOR_HEAP_DESC scratch_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    2 + WORKERS, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+            struct xs_desc_heap *detached;
+            BYTE *slot;
+
+            CHECK(METHOD(xs_device, 14, heap_fn)(xs_device, &scratch_desc,
+                    GUID_EXPORT(dll, IID_ID3D12DescriptorHeap), (void **)&scratch));
+            if (benchmark_srvs(xs_device, xs_image, scratch, true, count, slices)) return 2;
+            detached = xs_device->detached_heaps[D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV];
+            EXPECT(detached && detached->next_detached_slot > 0);
+            printf("%ld detached snapshots after the scratch writes\n", (long)detached->next_detached_slot);
+            EXPECT(expect_cache ? detached->next_detached_slot <= count * slices
+                    : detached->next_detached_slot == count * WRITES);
+            slot = scratch->shadow_cpu + 2 * scratch->xbox_inc;
+            memcpy(saved_token, slot, sizeof(saved_token));
+            write_srv(xs_device, xs_image, 0, (D3D12_CPU_DESCRIPTOR_HANDLE){(SIZE_T)slot});
+        }
+        else if (submit_xs)
         {
             if (benchmark_descriptor_writes(dll, xs_device, xs_queue, xs_allocator, fence, event, xs_heap,
                     xs_image, first_slot, count, copy_dense || write_dense, copy_cap, write, &fence_value)) return 2;
@@ -478,7 +499,7 @@ int main(int argc, char **argv)
     ID3D12Device_CreateUnorderedAccessView(device, gpu, NULL, &view_desc, uav);
     if (!buffer) write_srv(xs_device, xs_image, 0, (D3D12_CPU_DESCRIPTOR_HANDLE){0});
 
-    for (pass = 0; pass <= (buffer ? 1 : 16); ++pass)
+    for (pass = 0; pass <= (buffer ? 1 : raw_scratch ? 17 : 16); ++pass)
     {
         unsigned int target = pass % ARRAYSIZE(pattern);
         struct xs_cmd_list *xs_list = NULL;
@@ -542,6 +563,35 @@ int main(int argc, char **argv)
 
                 ID3D12Device_CopyDescriptorsSimple(device, 1, xs_heap->host_cpu_start, held, heap_desc.Type);
             }
+            else if (raw_scratch && pass == 16)
+            {
+                METHOD(xs_device, 24, copy_fn)(xs_device, 1, srv,
+                        (D3D12_CPU_DESCRIPTOR_HANDLE){(SIZE_T)saved_token}, heap_desc.Type);
+                target = (WRITES - 1) % slices;
+            }
+            else if (raw_scratch && pass == 17)
+            {
+                struct xs_desc_heap *detached = xs_device->detached_heaps[D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV];
+                const UINT32 capacity = detached->desc.NumDescriptors;
+                BYTE *slot = scratch->shadow_cpu + 2 * scratch->xbox_inc;
+                BYTE replacement[XS_DESC_INC_CBV_SRV_UAV];
+                struct xs_desc_token old, overwritten, refreshed;
+
+                memcpy(&old, slot, sizeof(old));
+                for (i = 1; i < capacity; ++i)
+                    write_srv(xs_device, xs_image, 1, (D3D12_CPU_DESCRIPTOR_HANDLE){(SIZE_T)replacement});
+                EXPECT(detached->entries[old.index].gen == old.gen);
+                write_srv(xs_device, xs_image, 1, (D3D12_CPU_DESCRIPTOR_HANDLE){(SIZE_T)replacement});
+                memcpy(&overwritten, replacement, sizeof(overwritten));
+                EXPECT(old.index == overwritten.index && old.gen != overwritten.gen);
+                write_srv(xs_device, xs_image, 0, (D3D12_CPU_DESCRIPTOR_HANDLE){(SIZE_T)slot});
+                memcpy(&refreshed, slot, sizeof(refreshed));
+                EXPECT(refreshed.index != old.index || refreshed.gen != old.gen);
+                memcpy(saved_token, slot, sizeof(saved_token));
+                METHOD(xs_device, 24, copy_fn)(xs_device, 1, srv,
+                        (D3D12_CPU_DESCRIPTOR_HANDLE){(SIZE_T)saved_token}, heap_desc.Type);
+                target = 0;
+            }
             else if (pass == 16)
             {
                 /* The first worker left its last slice in slot two. Use that
@@ -565,6 +615,7 @@ int main(int argc, char **argv)
 
     ID3D12Resource_Unmap(readback, 0, NULL);
     IUnknown_Release((IUnknown *)xs_heap);
+    if (scratch) IUnknown_Release((IUnknown *)scratch);
     if (watched_heap) IUnknown_Release((IUnknown *)watched_heap);
     if (copy_cap)
         for (i = 0; i < ARRAYSIZE(sampler_heaps); ++i) IUnknown_Release((IUnknown *)sampler_heaps[i]);
@@ -591,6 +642,7 @@ int main(int argc, char **argv)
     if (write) puts("Texture SRVs created after Close matched all 17 fenced shader readbacks.");
     else if (copy) puts("Texture SRVs copied after Close matched all 17 fenced shader readbacks after source replacement.");
     else if (buffer) puts("Buffer descriptors kept through size and offset eviction matched both fenced readbacks.");
+    else if (raw_scratch) puts("All 18 fenced readbacks matched through scratch overwrite and detached ring reuse.");
     else puts("Six texture slices overwritten after Close and a descriptor kept through cache eviction matched all 17 fenced readbacks.");
     return 0;
 }

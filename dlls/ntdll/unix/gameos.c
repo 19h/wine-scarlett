@@ -657,7 +657,7 @@ NTSTATUS WINAPI NtDirectGraphicsCall( ULONG code, void *in_buf, ULONG in_len,
         if (!in_buf || in_len % sizeof(struct gameos_watch_sliced_range)
                 || !out_buf || out_len % sizeof(struct gameos_watch_slice)) return STATUS_INVALID_PARAMETER;
         return gameos_query_watch_slices( in_buf, in_len / sizeof(struct gameos_watch_sliced_range),
-                out_buf, out_len / sizeof(struct gameos_watch_slice), NULL );
+                out_buf, out_len / sizeof(struct gameos_watch_slice), NULL, NULL, 0 );
     case GAMEOS_QUERY_WATCH_PLAN:
     {
         struct gameos_watch_plan *plan = in_buf;
@@ -666,7 +666,26 @@ NTSTATUS WINAPI NtDirectGraphicsCall( ULONG code, void *in_buf, ULONG in_len,
         if (!plan || in_len < offset || (in_len - offset) % sizeof(plan->ranges[0])
                 || !out_buf || out_len % sizeof(struct gameos_watch_slice)) return STATUS_INVALID_PARAMETER;
         return gameos_query_watch_slices( plan->ranges, (in_len - offset) / sizeof(plan->ranges[0]),
-                out_buf, out_len / sizeof(struct gameos_watch_slice), plan );
+                out_buf, out_len / sizeof(struct gameos_watch_slice), plan, NULL, 0 );
+    }
+    case GAMEOS_QUERY_INDEXED_WATCH_PLAN:
+    {
+        const struct gameos_indexed_watch_plan *index = in_buf;
+        const struct gameos_watch_span *spans;
+        struct gameos_watch_plan *plan;
+        ULONG offset = sizeof(*index) + offsetof(struct gameos_watch_plan, ranges);
+
+        if (!index || in_len < offset || !out_buf || out_len % sizeof(struct gameos_watch_slice)
+                || index->span_offset < offset || index->span_offset > in_len
+                || index->span_offset % sizeof(UINT64)
+                || index->range_count > (index->span_offset - offset) / sizeof(plan->ranges[0])
+                || !index->span_count || index->span_count > index->range_count
+                || index->span_count != (in_len - index->span_offset) / sizeof(*spans)
+                || (in_len - index->span_offset) % sizeof(*spans)) return STATUS_INVALID_PARAMETER;
+        plan = (struct gameos_watch_plan *)(index + 1);
+        spans = (const struct gameos_watch_span *)((const char *)index + index->span_offset);
+        return gameos_query_watch_slices( plan->ranges, index->range_count,
+                out_buf, out_len / sizeof(struct gameos_watch_slice), plan, spans, index->span_count );
     }
     case GAMEOS_QUERY_READABLE_RANGES:
         if (!in_buf || in_len % sizeof(struct gameos_read_range)) return STATUS_INVALID_PARAMETER;

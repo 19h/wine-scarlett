@@ -6258,12 +6258,18 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
     return S_OK;
 }
 
+static bool xs_retired_in_order(const struct xs_retired_host_res *prev, const struct xs_retired_host_res *next)
+{
+    return prev->retire_ms <= next->retire_ms && prev->retire_epoch <= next->retire_epoch
+            && prev->retire_frame <= next->retire_frame;
+}
+
 static void xs_device_defer_release_host_res_ex(struct xs_device *dev, ID3D12Resource *res, bool unmap,
         bool is_pooled, UINT8 pool_idx, UINT32 pool_block, UINT64 pool_off, UINT64 pool_size,
         struct xs_sparse_view *sparse)
 {
-    struct xs_retired_host_res *arr;
-    UINT32 nc;
+    struct xs_retired_host_res *entry, *arr;
+    UINT32 nc, tail;
 
     if (!res) return;
     if (!dev)
@@ -6274,13 +6280,30 @@ static void xs_device_defer_release_host_res_ex(struct xs_device *dev, ID3D12Res
     }
 
     xs_dev_lock_enter(&dev->lock);
-    if (dev->retired_count == dev->retired_cap)
+    tail = dev->retired_first + dev->retired_count;
+    if (tail == dev->retired_cap)
     {
-        nc = dev->retired_cap ? dev->retired_cap * 2u : 128u;
-        arr = dev->retired_res
-                ? HeapReAlloc(GetProcessHeap(), 0, dev->retired_res, nc * sizeof(*arr))
-                : HeapAlloc(GetProcessHeap(), 0, nc * sizeof(*arr));
-        if (!arr)
+        /* Compact once enough front space is free to amortize moving the survivors. */
+        arr = NULL;
+        if (!dev->retired_first || dev->retired_first < dev->retired_cap / 2)
+        {
+            nc = dev->retired_cap ? dev->retired_cap * 2u : 128u;
+            arr = dev->retired_res
+                    ? HeapReAlloc(GetProcessHeap(), 0, dev->retired_res, nc * sizeof(*arr))
+                    : HeapAlloc(GetProcessHeap(), 0, nc * sizeof(*arr));
+            if (arr)
+            {
+                dev->retired_res = arr;
+                dev->retired_cap = nc;
+            }
+        }
+        if (!arr && dev->retired_first)
+        {
+            memmove(dev->retired_res, dev->retired_res + dev->retired_first, dev->retired_count * sizeof(*arr));
+            dev->retired_first = 0;
+            tail = dev->retired_count;
+        }
+        if (tail == dev->retired_cap)
         {
             LeaveCriticalSection(&dev->lock);
             if (sparse) return; /* XS still owns the detached view until device teardown. */
@@ -6289,20 +6312,14 @@ static void xs_device_defer_release_host_res_ex(struct xs_device *dev, ID3D12Res
             if (is_pooled) xs_pool_free_slice(dev, pool_idx, pool_block, pool_off, pool_size);
             return;
         }
-        dev->retired_res = arr;
-        dev->retired_cap = nc;
     }
-    dev->retired_res[dev->retired_count].res = res;
-    dev->retired_res[dev->retired_count].sparse = sparse;
-    dev->retired_res[dev->retired_count].unmap = unmap;
-    dev->retired_res[dev->retired_count].is_pooled = is_pooled;
-    dev->retired_res[dev->retired_count].pool_idx = pool_idx;
-    dev->retired_res[dev->retired_count].pool_block = pool_block;
-    dev->retired_res[dev->retired_count].pool_off = pool_off;
-    dev->retired_res[dev->retired_count].pool_size = pool_size;
-    dev->retired_res[dev->retired_count].retire_ms = GetTickCount64();
-    dev->retired_res[dev->retired_count].retire_frame = dev->dbg_present_count;
-    dev->retired_res[dev->retired_count].retire_epoch = (UINT64)dev->submit_epoch;
+    entry = &dev->retired_res[tail];
+    *entry = (struct xs_retired_host_res){.res = res, .sparse = sparse, .unmap = unmap,
+            .is_pooled = is_pooled, .pool_idx = pool_idx, .pool_block = pool_block,
+            .pool_off = pool_off, .pool_size = pool_size, .retire_ms = GetTickCount64(),
+            .retire_frame = dev->dbg_present_count, .retire_epoch = (UINT64)dev->submit_epoch};
+    if (dev->retired_count && !xs_retired_in_order(entry - 1, entry))
+        dev->retired_unordered = true;
     dev->retired_count++;
     LeaveCriticalSection(&dev->lock);
 }
@@ -6317,14 +6334,22 @@ void xs_device_retire_host_res(struct xs_device *dev, ID3D12Resource *res)
     xs_device_defer_release_host_res(dev, res, false);
 }
 
+static bool xs_retired_due(const struct xs_retired_host_res *entry, ULONGLONG now_ms,
+        UINT64 safe_epoch, UINT64 now_frame, UINT64 grace_frames)
+{
+    /* A 15 s cap on the frame grace keeps slow presents from exhausting video memory. */
+    return now_ms >= entry->retire_ms && now_ms - entry->retire_ms >= 3000
+            && entry->retire_epoch <= safe_epoch
+            && (now_frame >= entry->retire_frame + grace_frames || now_ms - entry->retire_ms >= 15000);
+}
+
 void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all)
 {
     struct xs_retired_host_res stack_due[64];
-    struct xs_retired_host_res *due = stack_due;
+    struct xs_retired_host_res *due = stack_due, *allocated = NULL, *entries;
     UINT32 due_cap = ARRAY_SIZE(stack_due), due_cnt = 0;
     UINT32 i, keep = 0;
     ULONGLONG now_ms;
-
     UINT64 safe_epoch, now_frame;
     static UINT64 grace_frames = ~0ull;
     if (!dev) return;
@@ -6333,50 +6358,92 @@ void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all)
      * resource AND a grace period: Scarlett keeps freed memory mapped, so stale descriptors left in heaps merely
      * read old data there, whereas a destroyed VkBuffer/VkImage faults the GPU (MMU / Xid 31). */
     if (grace_frames == ~0ull) { const char *e = XS_GETENV("XS_RELEASE_FRAMES"); grace_frames = (e && *e) ? strtoull(e, NULL, 0) : 240; }
-    safe_epoch = xs_device_gpu_safe_epoch(dev);
+    safe_epoch = force_all ? 0 : xs_device_gpu_safe_epoch(dev);
     now_frame = dev->dbg_present_count;
 
     xs_dev_lock_enter(&dev->lock);
-    for (i = 0; i < dev->retired_count; ++i)
+    if (!dev->retired_res)
     {
-        struct xs_retired_host_res entry = dev->retired_res[i];
-        /* The frame grace (stale descriptors keep reading old data for a while) is also bounded by time: at a low
-         * frame rate 240 presented frames are minutes, during which nothing the title released came back and
-         * video memory ran full. 15 s is longer than 240 frames at any frame rate worth playing. */
-        if (force_all || (now_ms >= entry.retire_ms && (now_ms - entry.retire_ms) >= 3000ull
-                && entry.retire_epoch <= safe_epoch
-                && (now_frame >= entry.retire_frame + grace_frames || (now_ms - entry.retire_ms) >= 15000ull)))
+        LeaveCriticalSection(&dev->lock);
+        return;
+    }
+    entries = dev->retired_res + dev->retired_first;
+    if (force_all)
+    {
+        allocated = dev->retired_res;
+        due = entries;
+        due_cnt = dev->retired_count;
+        dev->retired_res = NULL;
+        dev->retired_first = dev->retired_count = dev->retired_cap = 0;
+    }
+    else if (dev->retired_count && !dev->retired_unordered
+            && entries[dev->retired_count - 1].retire_frame <= UINT64_MAX - grace_frames)
+    {
+        /* All parts of the retirement test are ordered, so only a prefix
+         * can be due. Leave the protected suffix in place on the present path. */
+        if (xs_retired_due(entries, now_ms, safe_epoch, now_frame, grace_frames))
         {
-            if (due_cnt == due_cap)
+            UINT32 lo = 1, hi = dev->retired_count;
+
+            while (lo < hi)
             {
-                UINT32 nc = due_cap * 2u;
-                struct xs_retired_host_res *narr = (due == stack_due)
-                        ? HeapAlloc(GetProcessHeap(), 0, nc * sizeof(*narr))
-                        : HeapReAlloc(GetProcessHeap(), 0, due, nc * sizeof(*narr));
-                if (narr)
-                {
-                    if (due == stack_due)
-                        memcpy(narr, stack_due, due_cnt * sizeof(*narr));
-                    due = narr;
-                    due_cap = nc;
-                }
+                UINT32 mid = lo + (hi - lo) / 2;
+
+                if (xs_retired_due(&entries[mid], now_ms, safe_epoch, now_frame, grace_frames)) lo = mid + 1;
+                else hi = mid;
             }
-            if (due_cnt < due_cap)
-                due[due_cnt++] = entry;
-            else
-                dev->retired_res[keep++] = entry;
-        }
-        else
-        {
-            dev->retired_res[keep++] = entry;
+            if (lo > due_cap && (allocated = HeapAlloc(GetProcessHeap(), 0, lo * sizeof(*due))))
+            {
+                due = allocated;
+                due_cap = lo;
+            }
+            due_cnt = min(lo, due_cap);
+            memcpy(due, entries, due_cnt * sizeof(*due));
+            dev->retired_first += due_cnt;
+            dev->retired_count -= due_cnt;
         }
     }
-    dev->retired_count = keep;
-    if (force_all && !keep && dev->retired_res)
+    else
     {
-        HeapFree(GetProcessHeap(), 0, dev->retired_res);
-        dev->retired_res = NULL;
-        dev->retired_cap = 0;
+        /* Present counts can go backwards when a different queue presents. */
+        dev->retired_unordered = false;
+        for (i = 0; i < dev->retired_count; ++i)
+        {
+            const struct xs_retired_host_res *entry = &entries[i];
+
+            if (xs_retired_due(entry, now_ms, safe_epoch, now_frame, grace_frames))
+            {
+                if (due_cnt == due_cap)
+                {
+                    UINT32 nc = due_cap * 2u;
+                    struct xs_retired_host_res *arr = allocated
+                            ? HeapReAlloc(GetProcessHeap(), 0, allocated, nc * sizeof(*arr))
+                            : HeapAlloc(GetProcessHeap(), 0, nc * sizeof(*arr));
+
+                    if (arr)
+                    {
+                        if (!allocated) memcpy(arr, stack_due, due_cnt * sizeof(*arr));
+                        due = allocated = arr;
+                        due_cap = nc;
+                    }
+                }
+                if (due_cnt < due_cap)
+                {
+                    due[due_cnt++] = *entry;
+                    continue;
+                }
+            }
+            if (keep && !xs_retired_in_order(&entries[keep - 1], entry))
+                dev->retired_unordered = true;
+            if (keep != i) entries[keep] = *entry;
+            ++keep;
+        }
+        dev->retired_count = keep;
+    }
+    if (!dev->retired_count)
+    {
+        dev->retired_first = 0;
+        dev->retired_unordered = false;
     }
     LeaveCriticalSection(&dev->lock);
 
@@ -6389,8 +6456,8 @@ void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all)
         if (due[i].is_pooled)
             xs_pool_free_slice(dev, due[i].pool_idx, due[i].pool_block, due[i].pool_off, due[i].pool_size);
     }
-    if (due != stack_due)
-        HeapFree(GetProcessHeap(), 0, due);
+    if (allocated)
+        HeapFree(GetProcessHeap(), 0, allocated);
 }
 
 

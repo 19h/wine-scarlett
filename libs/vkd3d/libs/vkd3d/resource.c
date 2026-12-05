@@ -3497,7 +3497,7 @@ static bool vkd3d_create_transient_buffer_srv(struct d3d12_device *device, struc
     return created;
 }
 
-static uint64_t d3d12_resource_get_buffer_view_serial(struct d3d12_resource *resource)
+uint64_t d3d12_resource_get_buffer_view_serial(struct d3d12_resource *resource)
 {
     static uint64_t next_serial;
     uint64_t serial, expected = 0;

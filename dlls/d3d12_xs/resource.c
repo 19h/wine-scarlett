@@ -19,6 +19,7 @@
  */
 
 #include "d3d12_xs_private.h"
+#include "shader_private.h"
 #include "pool.h"
 #include "../xg_xs/xg_xs_private.h"
 #include "ntstatus.h"
@@ -2447,6 +2448,62 @@ struct xs_upload_chunk
     UINT64 value;
 };
 
+#define XS_WATCH_COPY_REGIONS 128u
+#define XS_WATCH_SCATTER_REGIONS 4096u
+#define XS_WATCH_SCATTER_MIN_RANGES 256u
+#define XS_WATCH_SCATTER_BLOCK 64u
+#define XS_WATCH_SCATTER_WINDOW (64ull << 20)
+
+struct xs_watch_scatter
+{
+    HRESULT (CDECL *dispatch)(ID3D12GraphicsCommandList *, ID3D12RootSignature *,
+            ID3D12PipelineState *, unsigned int, const struct vkd3d_raw_buffer_range *);
+    ID3D12RootSignature *root;
+    ID3D12PipelineState *pipeline;
+    VkBufferCopy regions[XS_WATCH_SCATTER_REGIONS];
+};
+
+void xs_device_init_watch_scatter(struct xs_device *dev)
+{
+    static const D3D12_ROOT_PARAMETER parameters[] =
+    {
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants.Num32BitValues = 1},
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV},
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV},
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV, .Descriptor.ShaderRegister = 1},
+    };
+    const D3D12_ROOT_SIGNATURE_DESC root_desc = {.NumParameters = ARRAY_SIZE(parameters), .pParameters = parameters};
+    HRESULT (CDECL *create_root)(ID3D12Device *, const D3D12_ROOT_SIGNATURE_DESC *, ID3D12RootSignature **);
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline = {0};
+    const char *option = XS_GETENV("XS_WATCH_SCATTER");
+    struct xs_watch_scatter *scatter;
+    struct xs_spirv_result shader;
+    HMODULE backend;
+    HRESULT hr;
+
+    if (!option || strcmp(option, "1") || !(backend = GetModuleHandleW(L"wined3d.dll"))
+            || !(create_root = (void *)GetProcAddress(backend, "vkd3d_create_compute_root_signature"))
+            || !(scatter = calloc(1, sizeof(*scatter))))
+        return;
+    if ((scatter->dispatch = (void *)GetProcAddress(backend, "vkd3d_dispatch_buffer_upload"))
+            && SUCCEEDED(create_root(dev->host_dev0, &root_desc, &scatter->root))
+            && xs_spirv_build_watch_scatter_cs(&shader))
+    {
+        pipeline.pRootSignature = scatter->root;
+        pipeline.CS = (D3D12_SHADER_BYTECODE){shader.words, shader.word_count * sizeof(*shader.words)};
+        hr = ID3D12Device2_CreateComputePipelineState(dev->host_dev, &pipeline,
+                &IID_ID3D12PipelineState, (void **)&scatter->pipeline);
+        HeapFree(GetProcessHeap(), 0, shader.words);
+        if (SUCCEEDED(hr))
+        {
+            dev->watch_scatter = scatter;
+            return;
+        }
+    }
+    if (scatter->root) ID3D12RootSignature_Release(scatter->root);
+    free(scatter);
+}
+
 static struct xs_upload_chunk *xs_create_upload_chunk(struct xs_device *dev, UINT64 size)
 {
     D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1 };
@@ -2536,6 +2593,13 @@ void xs_device_retire_uploads(struct xs_device *dev, ID3D12Fence *fence, UINT64 
 void xs_device_destroy_uploads(struct xs_device *dev)
 {
     struct xs_upload_chunk *chunk;
+
+    if (dev->watch_scatter)
+    {
+        ID3D12PipelineState_Release(dev->watch_scatter->pipeline);
+        ID3D12RootSignature_Release(dev->watch_scatter->root);
+        free(dev->watch_scatter);
+    }
     xs_device_retire_uploads(dev, NULL, 0);
     while ((chunk = dev->upload_pool))
     {
@@ -3396,10 +3460,12 @@ typedef HRESULT (CDECL *xs_copy_regions_fn)(ID3D12GraphicsCommandList *, ID3D12R
 struct xs_watch_copy_batch
 {
     xs_copy_regions_fn copy_regions;
+    struct xs_device *device;
     ID3D12GraphicsCommandList *list;
     ID3D12Resource *dst, *src;
-    UINT32 count, commands, regions_recorded;
-    VkBufferCopy regions[128];
+    UINT32 count, capacity, commands, regions_recorded, dispatches, blocks;
+    VkBufferCopy *regions;
+    VkBufferCopy inline_regions[XS_WATCH_COPY_REGIONS];
 };
 
 static __thread struct xs_watch_copy_batch *xs_watch_copies;
@@ -3418,23 +3484,104 @@ static xs_copy_regions_fn xs_watch_copy_regions_fn(void)
     return fn;
 }
 
+static bool xs_watch_scatter_range(const VkBufferCopy *region)
+{
+    return (region->size == XS_WATCH_SCATTER_BLOCK || region->size == 2 * XS_WATCH_SCATTER_BLOCK)
+            && !((region->dstOffset | region->srcOffset) & 3)
+            && (region->dstOffset % XS_WATCH_SCATTER_WINDOW) + region->size <= XS_WATCH_SCATTER_WINDOW
+            && (region->srcOffset % XS_WATCH_SCATTER_WINDOW) + region->size <= XS_WATCH_SCATTER_WINDOW;
+}
+
+static void xs_dispatch_watch_uploads(struct xs_watch_copy_batch *batch)
+{
+    struct xs_watch_scatter *scatter = batch->device->watch_scatter;
+    D3D12_RESOURCE_DESC src_desc, dst_desc;
+    UINT32 first, end, i, out;
+
+    if (batch->count < XS_WATCH_SCATTER_MIN_RANGES) return;
+    dst_desc = ID3D12Resource_GetDesc(batch->dst);
+    if (!(dst_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) return;
+    src_desc = ID3D12Resource_GetDesc(batch->src);
+    for (first = 0; first < batch->count; first = end)
+    {
+        const VkBufferCopy *region = &batch->regions[first];
+        UINT64 dst = region->dstOffset & ~(XS_WATCH_SCATTER_WINDOW - 1);
+        UINT64 src = region->srcOffset & ~(XS_WATCH_SCATTER_WINDOW - 1);
+        struct vkd3d_raw_buffer_range views[3];
+        UINT32 blocks = 0, eligible = 0, *index;
+        struct xs_upload_chunk *table;
+        UINT64 bytes, offset;
+
+        for (end = first; end < batch->count; ++end)
+        {
+            region = &batch->regions[end];
+            if (region->dstOffset - dst >= XS_WATCH_SCATTER_WINDOW
+                    || region->srcOffset - src >= XS_WATCH_SCATTER_WINDOW)
+                break;
+            if (!xs_watch_scatter_range(region)) continue;
+            ++eligible;
+            blocks += region->size / XS_WATCH_SCATTER_BLOCK;
+        }
+        if (eligible < XS_WATCH_SCATTER_MIN_RANGES) continue;
+
+        bytes = blocks * 2 * sizeof(*index);
+        if (!(table = xs_reserve_upload(batch->device, bytes, 256, &offset))) continue;
+        index = (UINT32 *)(table->ptr + offset);
+        for (i = first; i < end; ++i)
+        {
+            UINT32 j;
+
+            region = &batch->regions[i];
+            if (!xs_watch_scatter_range(region)) continue;
+            for (j = 0; j < region->size; j += XS_WATCH_SCATTER_BLOCK)
+            {
+                *index++ = (region->srcOffset - src + j) / sizeof(*index);
+                *index++ = (region->dstOffset - dst + j) / sizeof(*index);
+            }
+        }
+        views[0] = (struct vkd3d_raw_buffer_range){batch->src, src,
+                min(src_desc.Width - src, XS_WATCH_SCATTER_WINDOW) & ~3ull};
+        views[1] = (struct vkd3d_raw_buffer_range){batch->dst, dst,
+                min(dst_desc.Width - dst, XS_WATCH_SCATTER_WINDOW) & ~3ull};
+        views[2] = (struct vkd3d_raw_buffer_range){table->buf, offset, bytes};
+        /* The pending ranges are disjoint, so the remaining copies can
+         * follow this dispatch without changing the last writer. */
+        if (FAILED(scatter->dispatch(batch->list, scatter->root, scatter->pipeline, blocks, views))) continue;
+
+        ++batch->dispatches;
+        batch->blocks += blocks;
+        for (i = first; i < end; ++i)
+            if (xs_watch_scatter_range(&batch->regions[i])) batch->regions[i].size = 0;
+    }
+    for (i = 0, out = 0; i < batch->count; ++i)
+        if (batch->regions[i].size) batch->regions[out++] = batch->regions[i];
+    batch->count = out;
+}
+
 static void xs_flush_watch_copies(struct xs_watch_copy_batch *batch)
 {
-    UINT32 i;
+    UINT32 first, n, i;
+
     if (!batch->count) return;
-    if (batch->count == 1 || FAILED(batch->copy_regions(batch->list,
-            batch->dst, batch->src, batch->count, batch->regions)))
+    batch->regions_recorded += batch->count;
+    if (batch->device) xs_dispatch_watch_uploads(batch);
+    for (first = 0; first < batch->count; first += n)
     {
-        for (i = 0; i < batch->count; ++i)
+        n = min(batch->count - first, XS_WATCH_COPY_REGIONS);
+        if (n > 1 && SUCCEEDED(batch->copy_regions(batch->list, batch->dst, batch->src, n, batch->regions + first)))
+        {
+            ++batch->commands;
+            continue;
+        }
+        for (i = first; i < first + n; ++i)
         {
             const VkBufferCopy *region = &batch->regions[i];
+
             ID3D12GraphicsCommandList_CopyBufferRegion(batch->list, batch->dst, region->dstOffset,
                     batch->src, region->srcOffset, region->size);
         }
-        batch->commands += batch->count;
+        batch->commands += n;
     }
-    else ++batch->commands;
-    batch->regions_recorded += batch->count;
     batch->count = 0;
 }
 
@@ -3454,7 +3601,7 @@ static void xs_record_watch_copy(ID3D12GraphicsCommandList *list, ID3D12Resource
                 last->size += size;
                 return;
             }
-            if (batch->dst != dst || batch->src != src || batch->count == ARRAY_SIZE(batch->regions)
+            if (batch->dst != dst || batch->src != src || batch->count == batch->capacity
                     || last->dstOffset + last->size > dst_offset)
                 xs_flush_watch_copies(batch);
         }
@@ -3500,6 +3647,8 @@ bool xs_record_sparse_uploads(struct xs_cmd_queue *q, ID3D12GraphicsCommandList 
     bool success;
 
     copies.copy_regions = xs_watch_copy_regions_fn();
+    copies.regions = copies.inline_regions;
+    copies.capacity = ARRAY_SIZE(copies.inline_regions);
     if (copies.copy_regions) xs_watch_copies = &copies;
     success = xs_sparse_prepare(q, list, recorded);
     xs_watch_copies = NULL;
@@ -4968,9 +5117,13 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
 
     xs_watch_count_traffic = traffic && nbufs && dev->in_3d_world >= 2 && !(dev->dbg_present_count % 50);
     copies.count = 0;
-    copies.commands = copies.regions_recorded = 0;
+    copies.commands = copies.regions_recorded = copies.dispatches = copies.blocks = 0;
     copies.list = host_cl;
     copies.copy_regions = nbufs ? xs_watch_copy_regions_fn() : NULL;
+    copies.device = sync_bufs && dev->watch_scatter
+            && (cl_type == D3D12_COMMAND_LIST_TYPE_DIRECT || cl_type == D3D12_COMMAND_LIST_TYPE_COMPUTE) ? dev : NULL;
+    copies.regions = copies.device ? dev->watch_scatter->regions : copies.inline_regions;
+    copies.capacity = copies.device ? ARRAY_SIZE(dev->watch_scatter->regions) : ARRAY_SIZE(copies.inline_regions);
     if (copies.copy_regions) xs_watch_copies = &copies;
 
     /* Publish the dirty pages as one batch. A per-page wake can make the worker
@@ -5546,6 +5699,9 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
     if (xs_watch_count_traffic && copies.regions_recorded)
         WARN("WATCH_COPY_BATCH f=%I64u qtype=%u regions=%u commands=%u\n", dev->dbg_present_count,
                 cl_type, copies.regions_recorded, copies.commands);
+    if (xs_watch_count_traffic && copies.dispatches)
+        WARN("WATCH_SCATTER f=%I64u qtype=%u dispatches=%u blocks=%u\n",
+                dev->dbg_present_count, cl_type, copies.dispatches, copies.blocks);
     {
         ID3D12Resource *buffers[VKD3D_BUFFER_UPLOAD_BATCH_SIZE];
         UINT32 count = 0;

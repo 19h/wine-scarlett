@@ -5575,33 +5575,31 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetGraphicsRootConstantBufferVi
     d3d12_command_list_set_root_cbv(list, VKD3D_PIPELINE_BIND_POINT_GRAPHICS, root_parameter_index, address);
 }
 
-static bool d3d12_command_allocator_get_root_buffer_view(struct d3d12_command_allocator *allocator,
-        D3D12_GPU_VIRTUAL_ADDRESS address, D3D12_ROOT_PARAMETER_TYPE type, VkBufferView *handle)
+static bool d3d12_command_allocator_get_raw_buffer_view(struct d3d12_command_allocator *allocator,
+        const struct vkd3d_raw_buffer_view *view, VkBufferView *handle)
 {
     struct d3d12_device *device = allocator->device;
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     struct vkd3d_root_buffer_view *entry;
-    struct vkd3d_raw_buffer_view view;
     uint64_t identity, hash;
 
-    vkd3d_get_raw_buffer_view(device, address, type, &view);
-    if (!view.buffer)
+    if (!view->buffer)
     {
         *handle = VK_NULL_HANDLE;
         return true;
     }
 
-    identity = view.serial ? view.serial : (uint64_t)view.buffer;
-    hash = (identity * 0x9e3779b97f4a7c15ull) ^ (view.offset * 0xc2b2ae3d27d4eb4full);
+    identity = view->serial ? view->serial : (uint64_t)view->buffer;
+    hash = (identity * 0x9e3779b97f4a7c15ull) ^ (view->offset * 0xc2b2ae3d27d4eb4full);
     entry = &allocator->root_buffer_views[(hash >> 40) & (ARRAY_SIZE(allocator->root_buffer_views) - 1)];
-    if (entry->handle && entry->view.serial == view.serial && entry->view.buffer == view.buffer
-            && entry->view.offset == view.offset && entry->view.range == view.range)
+    if (entry->handle && entry->view.serial == view->serial && entry->view.buffer == view->buffer
+            && entry->view.offset == view->offset && entry->view.range == view->range)
     {
         *handle = entry->handle;
         return true;
     }
 
-    if (!vkd3d_create_raw_buffer_view(device, &view, handle))
+    if (!vkd3d_create_raw_buffer_view(device, view, handle))
     {
         ERR("Failed to create buffer view.\n");
         return false;
@@ -5615,10 +5613,20 @@ static bool d3d12_command_allocator_get_root_buffer_view(struct d3d12_command_al
 
     /* A collision replaces the lookup entry. Already recorded commands keep
      * their views in the allocator's owning array until it can be reset. */
-    entry->view = view;
+    entry->view = *view;
     entry->handle = *handle;
-    TRACE("Added allocator root view %#"PRIx64" for GPU address %#"PRIx64".\n", (uint64_t)*handle, address);
+    TRACE("Added allocator root view %#"PRIx64" for buffer %#"PRIx64" at %#"PRIx64".\n",
+            (uint64_t)*handle, (uint64_t)view->buffer, view->offset);
     return true;
+}
+
+static bool d3d12_command_allocator_get_root_buffer_view(struct d3d12_command_allocator *allocator,
+        D3D12_GPU_VIRTUAL_ADDRESS address, D3D12_ROOT_PARAMETER_TYPE type, VkBufferView *handle)
+{
+    struct vkd3d_raw_buffer_view view;
+
+    vkd3d_get_raw_buffer_view(allocator->device, address, type, &view);
+    return d3d12_command_allocator_get_raw_buffer_view(allocator, &view, handle);
 }
 
 static VkDescriptorPool d3d12_command_allocator_new_mesh_batch_pool(struct d3d12_command_allocator *allocator)
@@ -7673,6 +7681,12 @@ HRESULT vkd3d_publish_buffer_uploads(ID3D12GraphicsCommandList *iface, unsigned 
         src_access |= uav_access;
         dst_access |= uav_access;
     }
+    else if (list->type == D3D12_COMMAND_LIST_TYPE_COMPUTE)
+    {
+        /* Compute queues can also consume the upload with buffer copies. */
+        dst_stage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+        dst_access |= VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    }
     for (i = 0; i < count; ++i)
     {
         const struct d3d12_resource *resource = unsafe_impl_from_ID3D12Resource(buffers[i]);
@@ -7690,6 +7704,89 @@ HRESULT vkd3d_publish_buffer_uploads(ID3D12GraphicsCommandList *iface, unsigned 
     vk_procs = &list->device->vk_procs;
     TRACE("Publishing %u buffer uploads on list %p.\n", count, list);
     VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, src_stage, dst_stage, 0, 0, NULL, count, barriers, 0, NULL));
+    return S_OK;
+}
+
+HRESULT vkd3d_dispatch_buffer_upload(ID3D12GraphicsCommandList *iface, ID3D12RootSignature *root,
+        ID3D12PipelineState *pipeline, unsigned int blocks, const struct vkd3d_raw_buffer_range *ranges)
+{
+    static const D3D12_ROOT_PARAMETER_TYPE types[] =
+    {
+        D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_PARAMETER_TYPE_SRV,
+    };
+    const VkMemoryBarrier before = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+            VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+    const VkMemoryBarrier after = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+            VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+    const struct d3d12_root_signature *signature;
+    const struct d3d12_pipeline_state *state;
+    const struct vkd3d_vk_device_procs *vk_procs;
+    VkWriteDescriptorSet writes[ARRAY_SIZE(types)];
+    struct d3d12_resource *resources[ARRAY_SIZE(types)];
+    VkBufferView views[ARRAY_SIZE(types)];
+    struct d3d12_command_list *list;
+    unsigned int i;
+
+    if (!iface || iface->lpVtbl != (const ID3D12GraphicsCommandListVtbl *)&d3d12_command_list_vtbl)
+        return E_NOINTERFACE;
+    list = unsafe_impl_from_ID3D12CommandList((ID3D12CommandList *)iface);
+    if (!list->is_recording || !(list->vk_queue_flags & VK_QUEUE_COMPUTE_BIT)
+            || !list->device->vk_info.KHR_push_descriptor || !root || !pipeline || !blocks || !ranges)
+        return E_INVALIDARG;
+    if ((blocks - 1) / 4 >= list->device->vk_info.device_limits.maxComputeWorkGroupCount[0]
+            || (uint64_t)blocks * 8 > ranges[2].size)
+        return E_INVALIDARG;
+    signature = unsafe_impl_from_ID3D12RootSignature(root);
+    state = unsafe_impl_from_ID3D12PipelineState(pipeline);
+    if (signature->device != list->device || !signature->internal_compute_only
+            || signature->parameter_count != ARRAY_SIZE(types) + 1
+            || signature->parameters[0].parameter_type != D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS
+            || !d3d12_pipeline_state_is_compute(state) || state->device != list->device)
+        return E_INVALIDARG;
+    for (i = 0; i < ARRAY_SIZE(types); ++i)
+    {
+        const struct d3d12_root_parameter *parameter = &signature->parameters[i + 1];
+        const struct vkd3d_raw_buffer_range *range = &ranges[i];
+        struct vkd3d_raw_buffer_view view;
+
+        resources[i] = unsafe_impl_from_ID3D12Resource(range->resource);
+        if (!resources[i] || resources[i]->device != list->device || !d3d12_resource_is_buffer(resources[i])
+                || (resources[i]->flags & VKD3D_RESOURCE_SPARSE_BUFFER)
+                || parameter->parameter_type != types[i] || parameter->u.descriptor.set
+                || parameter->u.descriptor.binding != i || range->offset > resources[i]->desc.Width
+                || range->size > resources[i]->desc.Width - range->offset
+                || (i == 1 && !(resources[i]->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))
+            return E_INVALIDARG;
+        view.buffer = resources[i]->u.vk_buffer;
+        view.offset = resources[i]->buffer_offset + range->offset;
+        view.range = range->size;
+        view.serial = d3d12_resource_get_buffer_view_serial(resources[i]);
+        if (!vkd3d_supports_raw_buffer_srv_range((ID3D12Device *)&list->device->ID3D12Device9_iface,
+                view.offset, view.range)
+                || !d3d12_command_allocator_get_raw_buffer_view(list->allocator, &view, &views[i]))
+            return E_FAIL;
+        vk_write_descriptor_set_from_root_descriptor(&writes[i], parameter, NULL, &views[i], NULL);
+    }
+    if (resources[1]->heap == resources[0]->heap || resources[1]->heap == resources[2]->heap)
+        return E_INVALIDARG;
+
+    vk_procs = &list->device->vk_procs;
+    ID3D12GraphicsCommandList_SetComputeRootSignature(iface, root);
+    ID3D12GraphicsCommandList_SetPipelineState(iface, pipeline);
+    if (!d3d12_command_list_update_compute_state(list))
+        return E_FAIL;
+    for (i = 0; i < ARRAY_SIZE(types); ++i)
+        d3d12_command_list_track_resource_usage(list, resources[i]);
+    /* A preceding upload or alias may have used transfer or shader writes.
+     * Publish the dispatch before subsequent copies and guest consumers. */
+    VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &before, 0, NULL, 0, NULL));
+    ID3D12GraphicsCommandList_SetComputeRoot32BitConstant(iface, 0, blocks, 0);
+    VK_CALL(vkCmdPushDescriptorSetKHR(list->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+            signature->vk_pipeline_layout, 0, ARRAY_SIZE(writes), writes));
+    VK_CALL(vkCmdDispatch(list->vk_command_buffer, (blocks - 1) / 4 + 1, 1, 1));
+    VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &after, 0, NULL, 0, NULL));
     return S_OK;
 }
 

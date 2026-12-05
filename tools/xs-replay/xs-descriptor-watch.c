@@ -192,10 +192,14 @@ static int upload_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     enum { RUN = 64, WARMUP = 4, PASSES = 24 };
     const bool dense = !strcmp(mode, "--upload-contiguous");
     const bool single = !strcmp(mode, "--upload-single");
-    const bool page_tails = !strcmp(mode, "--upload-page-tails");
+    const bool more_page_tails = !strcmp(mode, "--upload-page-tails-dense");
+    const bool page_tails = more_page_tails || !strcmp(mode, "--upload-page-tails");
     const bool full_scan = !strcmp(mode, "--upload-fullscan");
-    const UINT bytes = full_scan ? 24 * 1024 * 1024 + RUN : dense ? 5 * 1024 * 1024 : 1024 * 1024;
-    const UINT stride = full_scan ? 521 * PAGE : page_tails ? PAGE : dense ? RUN : 2 * RUN;
+    const bool windowed = !strncmp(mode, "--upload-scatter-", strlen("--upload-scatter-"));
+    const UINT bytes = full_scan ? 24 * 1024 * 1024 + RUN : dense ? 5 * 1024 * 1024
+            : windowed ? 512 * 1024 : more_page_tails ? 2 * 1024 * 1024 : 1024 * 1024;
+    const UINT stride = full_scan ? 521 * PAGE : page_tails ? PAGE : dense ? RUN : windowed ? 4 * RUN : 2 * RUN;
+    const UINT offset = windowed ? (64u << 20) - bytes / 2 : 0;
     const D3D12_HEAP_PROPERTIES up = {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1};
     const D3D12_HEAP_PROPERTIES rb = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
     D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = bytes, .Height = 1,
@@ -204,13 +208,14 @@ static int upload_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
             .Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES};
     ID3D12Resource *seed, *result;
     struct xs_resource *placed;
-    BYTE *data, *actual, *mapped, *expected;
-    LARGE_INTEGER before, after, frequency;
-    UINT64 ticks = 0;
+    BYTE *reservation, *data, *actual, *mapped, *expected;
+    LARGE_INTEGER before, after, completed, frequency;
+    UINT64 ticks = 0, fence_ticks = 0;
     unsigned int pass, off;
     DWORD old_protection;
 
-    EXPECT((data = VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)));
+    EXPECT((reservation = VirtualAlloc(NULL, offset + bytes, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)));
+    data = reservation + offset;
     EXPECT((expected = malloc(bytes)));
     memset(expected, 0x7d, bytes);
     CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &up, 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
@@ -221,15 +226,16 @@ static int upload_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     memcpy(mapped, expected, bytes);
     ID3D12Resource_Unmap(seed, 0, NULL);
     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)data, &desc, D3D12_RESOURCE_STATE_COMMON,
+    desc.Width += offset;
+    CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)reservation, &desc, D3D12_RESOURCE_STATE_COMMON,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&placed));
     barrier.Transition.pResource = placed->host_res;
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
     ID3D12GraphicsCommandList6_ResourceBarrier(list->host_cl, 1, &barrier);
-    ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, placed->host_res, 0, seed, 0, bytes);
+    ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, placed->host_res, offset, seed, 0, bytes);
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_GENERIC_READ;
+    barrier.Transition.StateAfter = windowed ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_GENERIC_READ;
     ID3D12GraphicsCommandList6_ResourceBarrier(list->host_cl, 1, &barrier);
     CHECK(METHOD(list, 9, close_fn)(list));
     if (submit(queue, list, fence, done, 1)) return 2;
@@ -237,7 +243,7 @@ static int upload_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     CHECK(ID3D12CommandAllocator_Reset(allocator->host_alloc));
     CHECK(METHOD(list, 10, reset_fn)(list, allocator, NULL));
     CHECK(ID3D12Resource_Map(result, 0, NULL, (void **)&actual));
-    ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, 0, placed->host_res, 0, bytes);
+    ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, 0, placed->host_res, offset, bytes);
     CHECK(METHOD(list, 9, close_fn)(list));
     EXPECT(QueryPerformanceFrequency(&frequency));
     if (getenv("XS_WATCH_TRAFFIC"))
@@ -258,6 +264,9 @@ static int upload_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
         if (pass == PASSES + 2) EXPECT(VirtualProtect(data + protect_offset, PAGE, PAGE_READWRITE, &old_protection));
         for (off = page_tails || full_scan ? PAGE - RUN : 0; off < size; off += stride)
         {
+            unsigned int write_size = windowed ? RUN * (1 + off / stride % 3) : RUN;
+
+            if (windowed && off == bytes / 2) continue;
             if (page_tails && (off & PAGE))
             {
                 /* Resetting write watch observes this store, but the GPU's
@@ -265,8 +274,14 @@ static int upload_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
                 memset(data + off, 0, RUN);
                 continue;
             }
-            memset(data + off, pass, RUN);
-            memset(expected + off, pass, RUN);
+            memset(data + off, pass, write_size);
+            memset(expected + off, pass, write_size);
+        }
+        if (windowed)
+        {
+            /* The copy that crosses the writable view boundary must also arrive. */
+            memset(data + bytes / 2 - RUN, pass, 2 * RUN);
+            memset(expected + bytes / 2 - RUN, pass, 2 * RUN);
         }
         if (full_scan && size == bytes)
         {
@@ -280,15 +295,18 @@ static int upload_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
         CHECK(METHOD(queue, 16, signal_fn)(queue, fence, pass + 1));
         CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass + 1, done));
         EXPECT(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
+        QueryPerformanceCounter(&completed);
+        if (pass > WARMUP && pass <= PASSES) fence_ticks += completed.QuadPart - before.QuadPart;
         EXPECT(!memcmp(actual, expected, bytes));
     }
-    printf("%s preserved GPU-only bytes and matched fenced readback, %.3f ms/submit\n",
-            mode, 1000.0 * ticks / frequency.QuadPart / (PASSES - WARMUP));
+    printf("%s preserved GPU-only bytes and matched fenced readback, %.3f ms/submit, %.3f ms through fence\n",
+            mode, 1000.0 * ticks / frequency.QuadPart / (PASSES - WARMUP),
+            1000.0 * fence_ticks / frequency.QuadPart / (PASSES - WARMUP));
     ID3D12Resource_Unmap(result, 0, NULL);
     ID3D12Resource_Release(result);
     ID3D12Resource_Release(seed);
     IUnknown_Release((IUnknown *)placed);
-    EXPECT(VirtualFree(data, 0, MEM_RELEASE));
+    EXPECT(VirtualFree(reservation, 0, MEM_RELEASE));
     free(expected);
     return 0;
 }
@@ -946,15 +964,16 @@ int main(int argc, char **argv)
     const bool paged = api_paged || va_churn || va_partial || paged_rewrite || scattered || overflow || staged
             || (argc == 2 && !strcmp(argv[1], "--paged-timing"));
     const bool timing = rewrite || paged || (argc == 2 && !strcmp(argv[1], "--timing"));
-    const bool copy_queue = argc == 2 && !strcmp(argv[1], "--placed-publish-copy");
-    const bool compute_queue = argc == 2 && !strcmp(argv[1], "--placed-publish-compute");
-    const bool placed = copy_queue || compute_queue || (argc == 2 && (!strcmp(argv[1], "--placed-churn")
+    const bool copy_queue = argc == 2 && (!strcmp(argv[1], "--placed-publish-copy") || !strcmp(argv[1], "--upload-scatter-copy"));
+    const bool compute_queue = argc == 2 && (!strcmp(argv[1], "--placed-publish-compute") || !strcmp(argv[1], "--upload-scatter-compute"));
+    const bool placed = argc == 2 && (!strcmp(argv[1], "--placed-churn")
             || !strcmp(argv[1], "--placed-resource-churn") || !strcmp(argv[1], "--placed-gap-churn")
             || !strcmp(argv[1], "--placed-covered-churn") || !strcmp(argv[1], "--placed-residency-churn")
             || !strcmp(argv[1], "--placed-overlapping") || !strcmp(argv[1], "--placed-fragmented")
             || !strcmp(argv[1], "--placed-separated") || !strcmp(argv[1], "--placed-separated-dense")
             || !strcmp(argv[1], "--placed-timing") || !strcmp(argv[1], "--placed-publish")
-            || !strcmp(argv[1], "--placed-publish-burst")));
+            || !strcmp(argv[1], "--placed-publish-burst") || !strcmp(argv[1], "--placed-publish-copy")
+            || !strcmp(argv[1], "--placed-publish-compute"));
     const bool overlap = argc == 2 && !strcmp(argv[1], "--overlap");
     const bool remap = argc == 2 && (!strcmp(argv[1], "--remap") || !strcmp(argv[1], "--remap-fallback")
             || !strcmp(argv[1], "--remap-timing") || !strcmp(argv[1], "--remap-small"));
@@ -962,7 +981,9 @@ int main(int argc, char **argv)
             || !strcmp(argv[1], "--upload-fullscan-batch-tail"));
     const bool upload = argc == 2 && (!strcmp(argv[1], "--upload-fragments") || !strcmp(argv[1], "--upload-contiguous")
             || !strcmp(argv[1], "--upload-single") || !strcmp(argv[1], "--upload-page-tails")
-            || !strcmp(argv[1], "--upload-fullscan"));
+            || !strcmp(argv[1], "--upload-page-tails-dense")
+            || !strcmp(argv[1], "--upload-fullscan") || !strcmp(argv[1], "--upload-scatter-windows")
+            || !strcmp(argv[1], "--upload-scatter-copy") || !strcmp(argv[1], "--upload-scatter-compute"));
     HMODULE dll;
     HANDLE done;
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {.Type = copy_queue ? D3D12_COMMAND_LIST_TYPE_COPY

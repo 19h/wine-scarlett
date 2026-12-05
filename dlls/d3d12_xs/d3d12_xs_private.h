@@ -697,6 +697,14 @@ struct xs_va_index
  * Monolithic 2.4 Core Object Structs (Exact ABI Header Offsets)
  * ============================================================================ */
 
+#define XS_TEXTURE_PACK_WORKERS 4u
+
+struct xs_texture_snapshot
+{
+    BYTE *data;
+    SIZE_T capacity;
+};
+
 struct xs_device
 {
     struct xs_unknown_hdr hdr;                        /* +0x00 */
@@ -945,6 +953,7 @@ struct xs_device
     volatile LONG sparse_legacy_watch_intervals; /* number of intervals in the last legacy watch scan */
     SRWLOCK epoch_queues_lock;
     struct xs_watch_scatter *watch_scatter;
+    struct xs_texture_snapshot texture_upload_snapshots[XS_TEXTURE_PACK_WORKERS]; /* reused under upload_lock */
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);

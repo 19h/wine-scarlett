@@ -538,7 +538,7 @@ static int read_mirror_ranges(HMODULE dll, struct xs_cmd_list *list, const struc
 }
 
 static int check_submit_layout(HMODULE dll, struct xs_cmd_list *list, struct xs_desc_heap *heap,
-        void *allocator, void *root, bool churn, bool wide, bool writes, bool split)
+        void *allocator, void *root, bool churn, bool wide, bool writes, bool split, bool fault)
 {
     enum { WARMUP = 8, RUNS = 64, DIRTY_STRIDE = 8, ROTATING_SLOT = 13 };
     const UINT32 spacing = wide ? PAGE : 1024, size = wide ? PAGE : 512;
@@ -557,6 +557,7 @@ static int check_submit_layout(HMODULE dll, struct xs_cmd_list *list, struct xs_
     struct xs_cmd_queue *queue;
     ID3D12Resource *result;
     ID3D12Fence *fence;
+    struct xs_stage_ent *fault_entry = NULL;
     BYTE *data, *allocation;
     UINT32 i, l, pass, expected[ARRAYSIZE(slots)] = {0}, *values;
     LARGE_INTEGER before, after, frequency;
@@ -611,10 +612,20 @@ static int check_submit_layout(HMODULE dll, struct xs_cmd_list *list, struct xs_
         }
         CHECK(METHOD(lists[l], 9, close_fn)(lists[l]));
     }
+    if (fault)
+    {
+        UINT64 address = (UINT_PTR)(data + ROTATING_SLOT * spacing);
+
+        for (i = 0; i < list->sref_count && list->sref[i].key_va != address; ++i) ;
+        EXPECT(i < list->sref_count);
+        fault_entry = &device->stage_ents[list->sref[i].ent];
+    }
     CHECK(ID3D12Resource_Map(result, 0, NULL, (void **)&values));
     for (pass = 0; pass < WARMUP + RUNS; ++pass)
     {
         bool protect = (churn || pass >= WARMUP + RUNS - 2) && !(pass & 1);
+        bool force_fault = fault_entry && pass == WARMUP;
+        LONG previous_faults = device->stage_n_fault;
 
         if (writes)
             for (i = pass % DIRTY_STRIDE; i < SUBMIT_MIRRORS; i += DIRTY_STRIDE)
@@ -629,6 +640,27 @@ static int check_submit_layout(HMODULE dll, struct xs_cmd_list *list, struct xs_
             if (i || !protect) expected[i] = marker;
         }
         if (protect) EXPECT(VirtualProtect(data, PAGE, PAGE_NOACCESS, &old_protection));
+        if (fault_entry)
+        {
+            BYTE *source = data + ROTATING_SLOT * spacing;
+            UINT32 marker = 0x81000000u + pass;
+
+            *(UINT32 *)(source + size - sizeof(marker)) = marker;
+            if (force_fault)
+            {
+                graphics_call query = (graphics_call)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
+                struct gameos_read_range range = {(UINT_PTR)source, size};
+                struct gameos_read_epoch epoch = {0};
+
+                EXPECT(query && VirtualProtect(source, size, PAGE_NOACCESS, &old_protection));
+                EXPECT(!query(GAMEOS_QUERY_READABLE_RANGES, &range, sizeof(range), &epoch, sizeof(epoch)));
+                EXPECT(epoch.sequence && !range.readable && fault_entry->hashed && fault_entry->readable == size);
+                /* Force the read to see a formerly readable layout. This
+                 * models a page being revoked after a stamp is checked. */
+                fault_entry->read_epoch = epoch;
+            }
+            else expected[ARRAYSIZE(slots) - 1] = marker;
+        }
         QueryPerformanceCounter(&before);
         METHOD(queue, 10, submit_fn)(queue, list_count, (void **)lists);
         QueryPerformanceCounter(&after);
@@ -637,10 +669,16 @@ static int check_submit_layout(HMODULE dll, struct xs_cmd_list *list, struct xs_
         CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass + 1, done));
         EXPECT(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
         EXPECT(!memcmp(values, expected, sizeof(expected)));
+        if (force_fault)
+        {
+            EXPECT(device->stage_n_fault > previous_faults);
+            EXPECT(VirtualProtect(data + ROTATING_SLOT * spacing, size, old_protection, &old_protection));
+        }
         if (protect) EXPECT(VirtualProtect(data, PAGE, old_protection, &old_protection));
     }
     printf("%u mirrors of %u bytes across %u lists averaged %.3f ms per CPU submit with fenced layout readback\n",
             SUBMIT_MIRRORS, size, list_count, 1000.0 * ticks / (frequency.QuadPart * RUNS));
+    if (fault) puts("A fault in the mirror comparison preserved the old bytes and refreshed after access returned.");
     for (l = 1; l < list_count; ++l) IUnknown_Release((IUnknown *)lists[l]);
     ID3D12Resource_Unmap(result, 0, NULL);
     ID3D12Resource_Release(result);
@@ -852,7 +890,8 @@ int main(int argc, char **argv)
     const bool submit_split = submit_split_churn || (argc == 2 && !strcmp(argv[1], "--submit-layout-lists"));
     const bool submit_layout_churn = submit_split_churn || (argc == 2 && !strcmp(argv[1], "--submit-layout-churn"));
     const bool submit_layout_writes = argc == 2 && !strcmp(argv[1], "--submit-layout-writes");
-    const bool submit_layout_wide = submit_layout_writes || (argc == 2 && !strcmp(argv[1], "--submit-layout-wide"));
+    const bool submit_layout_fault = argc == 2 && !strcmp(argv[1], "--submit-layout-fault");
+    const bool submit_layout_wide = submit_layout_fault || submit_layout_writes || (argc == 2 && !strcmp(argv[1], "--submit-layout-wide"));
     const bool submit_layout = submit_split || submit_layout_churn || submit_layout_wide || (argc == 2 && !strcmp(argv[1], "--submit-layout"));
     const bool mirror = shared_mirror || mirror_capacity || mirror_overflow || mirror_regions
             || (argc == 2 && !strcmp(argv[1], "--mirror-timing"));
@@ -942,7 +981,7 @@ int main(int argc, char **argv)
     if (submit_layout)
     {
         int status = check_submit_layout(dll, list, heap, allocator, root,
-                submit_layout_churn, submit_layout_wide, submit_layout_writes, submit_split);
+                submit_layout_churn, submit_layout_wide, submit_layout_writes, submit_split, submit_layout_fault);
 
         IUnknown_Release((IUnknown *)list);
         IUnknown_Release((IUnknown *)root);

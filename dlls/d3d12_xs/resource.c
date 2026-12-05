@@ -1710,7 +1710,7 @@ static inline bool xs_stage_view_matches(const struct xs_stage_view *v, const st
  * stored with the value they had, so a list that still reads the slot sees those as before.
  * safe_epoch: xs_device_gpu_safe_epoch() read by the caller, or NULL to read it when it is needed. */
 static bool xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *v, const UINT64 *safe_epoch, UINT64 avail,
-        struct gameos_read_epoch *epoch, struct xs_stage_sync_stats *stats)
+        const struct xs_h128 *observed, struct gameos_read_epoch *epoch, struct xs_stage_sync_stats *stats)
 {
     struct xs_stage_ent *s;
     struct xs_h128 h;
@@ -1720,7 +1720,12 @@ static bool xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *
     if (!avail) return false; /* unmapped: the slot keeps what the GPU last saw */
     if (v->hashed && avail == v->avail)
     {
-        have_h = xs_hash128_guarded(NULL, v->src, avail, &h);
+        if (observed)
+        {
+            h = *observed;
+            have_h = true;
+        }
+        else have_h = xs_hash128_guarded(NULL, v->src, avail, &h);
         if (have_h && h.lo == v->h_lo && h.hi == v->h_hi)
         {
             ++stats->same;
@@ -1863,7 +1868,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
     xs_stage_view_locked(s, e, &v);
     xs_stage_unlock(dev);
     epoch.sequence = 0;
-    if (xs_stage_refresh(dev, &v, NULL, ~0ull, watched ? &epoch : NULL, &stats) && watched) watched->epoch = epoch;
+    if (xs_stage_refresh(dev, &v, NULL, ~0ull, NULL, watched ? &epoch : NULL, &stats) && watched) watched->epoch = epoch;
     xs_stage_add_sync_stats(dev, &stats);
     return out_va;
 }
@@ -1938,6 +1943,50 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror(struct xs_device *dev,
 }
 
 #define XS_STAGE_SYNC_BATCH 64u
+
+struct xs_stage_read
+{
+    UINT64 avail;
+    struct xs_h128 hash;
+};
+
+static UINT64 xs_stage_view_readable(const struct xs_stage_view *view)
+{
+    return !view->read_epoch.sequence || xs_read_epoch_current(&view->read_epoch) ? view->readable : ~0ull;
+}
+
+/* Most mirrors still hold the submitted bytes. Compare a window with one
+ * exception frame. If a mapping disappears during the read, discard these
+ * observations and let the individual guarded refreshes handle it. */
+static bool xs_stage_compare_views(const struct xs_stage_view *views, UINT32 count,
+        struct xs_stage_read *reads, UINT64 *same)
+{
+    volatile bool ok = true;
+
+    __TRY
+    {
+        UINT64 matched = 0;
+        UINT32 i;
+
+        for (i = 0; i < count; ++i)
+        {
+            const struct xs_stage_view *view = &views[i];
+            struct xs_stage_read *read = &reads[i];
+
+            read->avail = xs_stage_view_readable(view);
+            if (!view->hashed || !read->avail || read->avail != view->avail) continue;
+            read->hash = xs_hash128(NULL, view->src, read->avail);
+            if (read->hash.lo == view->h_lo && read->hash.hi == view->h_hi) matched |= (UINT64)1 << i;
+        }
+        *same = matched;
+    }
+    __EXCEPT_PAGE_FAULT
+    {
+        ok = false;
+    }
+    __ENDTRY
+    return ok;
+}
 
 /* Cache layout only. A matching epoch still requires comparing the title's
  * bytes at submission, including writes through a different VA. */
@@ -2028,8 +2077,11 @@ void xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists
     for (i = 0, j = 0; i < count; )
     {
         struct xs_stage_view views[XS_STAGE_SYNC_BATCH];
-        UINT32 budget = ARRAY_SIZE(views), used = 0, k;
+        struct xs_stage_read reads[XS_STAGE_SYNC_BATCH];
+        UINT32 budget = ARRAY_SIZE(views), used = 0;
         UINT32 quarters = 0;
+        UINT64 same = 0, pending;
+        bool compared;
 
         xs_stage_lock(dev);
         while (budget && i < count)
@@ -2076,12 +2128,18 @@ void xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists
         xs_stage_unlock(dev);
         if (!used) continue;
         xs_stage_query_layout(dev, views, used);
-        for (k = 0; k < used; ++k)
+        compared = xs_stage_compare_views(views, used, reads, &same);
+        stats.same += __builtin_popcountll(same);
+        for (pending = (UINT64_MAX >> (64u - used)) & ~same; pending; pending &= pending - 1)
         {
-            const struct gameos_read_epoch *epoch = &views[k].read_epoch;
-            UINT64 readable = !epoch->sequence || xs_read_epoch_current(epoch) ? views[k].readable : ~0ull;
+            UINT32 k = __builtin_ctzll(pending);
+            const struct xs_stage_view *view = &views[k];
+            const struct xs_h128 *observed = NULL;
+            UINT64 readable;
 
-            xs_stage_refresh(dev, &views[k], &safe_epoch, readable, NULL, &stats);
+            readable = compared ? reads[k].avail : xs_stage_view_readable(view);
+            if (compared && view->hashed && readable && readable == view->avail) observed = &reads[k].hash;
+            xs_stage_refresh(dev, view, &safe_epoch, readable, observed, NULL, &stats);
         }
     }
     xs_stage_add_sync_stats(dev, &stats);

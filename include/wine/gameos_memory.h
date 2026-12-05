@@ -30,6 +30,7 @@
 #define GAMEOS_QUERY_PHYSICAL_WRITE_HISTORY 0x58530016u
 #define GAMEOS_ACQUIRE_PHYSICAL_TILES_BY_FRAME 0x58530017u
 #define GAMEOS_VALIDATE_PHYSICAL_WATCHES 0x58530018u
+#define GAMEOS_REFRESH_PHYSICAL_TILES_BY_FRAME 0x58530019u
 #define GAMEOS_WATCH_GROUP_SIZE 128u
 #define GAMEOS_PHYSICAL_MAX_FRAMES 262144u
 /* Distinct from an aligned allocation base or zero (mixed/unknown). */
@@ -129,6 +130,25 @@ struct gameos_physical_tiles
     UINT32 flags; /* The entire range is an explicit user-physical reservation. */
     UINT32 reserved;
     struct gameos_physical_tile tiles[];
+};
+
+struct gameos_physical_tile_change
+{
+    UINT32 index;
+    UINT32 reserved;
+    struct gameos_physical_tile tile;
+};
+
+/* Refresh a live frame-indexed alias in place. Its cookie and pool base stay
+ * fixed. Hold retired_cookie through the last GPU use of the replaced frames
+ * and release it with RELEASE_PHYSICAL_ALIAS. A short buffer or an error
+ * leaves the existing alias and pins intact. */
+struct gameos_physical_tile_changes
+{
+    UINT64 retired_cookie;
+    UINT32 count;
+    UINT32 reserved;
+    struct gameos_physical_tile_change changes[];
 };
 
 /* QUERY_PHYSICAL_ALLOCATIONS overwrites allocation with the current guest

@@ -912,6 +912,7 @@ struct xs_device
     struct xs_desc_heap *deferred_texture_heap; /* always collected at submit while registered */
     volatile LONG64 texture_view_epoch; /* advances before any immutable texture view is retired */
     ID3D12PipelineState *indirect_batch_pso;
+    UINT indirect_batch_source_size;
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);

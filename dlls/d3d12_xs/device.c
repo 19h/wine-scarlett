@@ -2317,6 +2317,16 @@ bool xs_device_ensure_indirect_clamp(struct xs_device *dev)
             dev->indirect_clamp_pso, dev->indirect_clamp_compute_only);
     if (dev->indirect_clamp_compute_only && xs_indirect_batch_enabled() && xs_spirv_build_indirect_job_cs(&spv))
     {
+        BOOL (__cdecl *supports_srv_range)(ID3D12Device *, UINT64, UINT64);
+
+        supports_srv_range = (void *)GetProcAddress(backend, "vkd3d_supports_raw_buffer_srv_range");
+        dev->indirect_batch_source_size = 64 * 1024;
+        /* Bound the source offsets to a range one raw root view can cover. */
+        if (supports_srv_range && supports_srv_range((ID3D12Device *)dev->host_dev, 0, 1024 * 1024))
+            dev->indirect_batch_source_size = 1024 * 1024;
+        else if (supports_srv_range && supports_srv_range((ID3D12Device *)dev->host_dev, 0, 256 * 1024))
+            dev->indirect_batch_source_size = 256 * 1024;
+
         pso_desc.CS.pShaderBytecode = spv.words;
         pso_desc.CS.BytecodeLength = spv.word_count * sizeof(UINT32);
         hr = ID3D12Device2_CreateComputePipelineState(dev->host_dev, &pso_desc,

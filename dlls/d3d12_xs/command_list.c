@@ -3843,7 +3843,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
         UINT eff_max = max_cnt;
         UINT64 cap_max = (16ull * 1024 * 1024) / stride;
         UINT64 need_bytes, aligned_need;
-        UINT64 table_va = 0, batch_base = aoff & ~65535ull;
+        UINT64 table_va = 0, batch_base = 0;
         UINT32 clamp_stride = stride, win_spacing = 0;
         bool regular_window = false;
 
@@ -3896,7 +3896,12 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                 && cl->m_Type == D3D12_COMMAND_LIST_TYPE_DIRECT && cl->alloc && !cl->indirect_predicated
                 && !cl->dbg_bc_buf && !cl->dbg_ts_heap && !cl->dev->dump_collect && xs_cl_indirect_read_only(cl))
         {
-            if (cl->ei_batch.table && cl->ei_batch.source == arg && cl->ei_batch.host_source == arg->host_res
+            UINT64 source_size = cl->dev->indirect_batch_source_size;
+            bool record_fits;
+
+            batch_base = aoff & ~(source_size - 1);
+            record_fits = aoff - batch_base <= source_size - min_stride;
+            if (record_fits && cl->ei_batch.table && cl->ei_batch.source == arg && cl->ei_batch.host_source == arg->host_res
                     && cl->ei_batch.source_base == batch_base && cl->ei_batch.kind == clamp_kind
                     && cl->ei_batch.table->count < XS_INDIRECT_BATCH_RECORDS
                     && cl->indirect_scratch_state == D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
@@ -3913,7 +3918,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                 return;
             }
 
-            if (xs_cl_ensure_indirect_scratch(cl, XS_INDIRECT_BATCH_RECORDS * XS_INDIRECT_BATCH_STRIDE)
+            if (record_fits && xs_cl_ensure_indirect_scratch(cl, XS_INDIRECT_BATCH_RECORDS * XS_INDIRECT_BATCH_STRIDE)
                     && (table = xs_cmd_alloc_indirect_table(cl->alloc, &table_va)))
             {
                 table->offsets[0] = (aoff - batch_base) / sizeof(UINT32);

@@ -7685,7 +7685,10 @@ static void xs_resource_free_body(struct xs_resource *r, bool release_dev)
     }
     if (r->uav_buf_shadow)
     {
-        VirtualFree(r->uav_buf_shadow, 0, MEM_RELEASE);
+        if (r->uav_shadow_on_heap)
+            HeapFree(GetProcessHeap(), 0, r->uav_buf_shadow);
+        else
+            VirtualFree(r->uav_buf_shadow, 0, MEM_RELEASE);
         r->uav_buf_shadow = NULL;
         if (r->dev) InterlockedDecrement(&r->dev->placed_uav_buf_count);
     }
@@ -8612,7 +8615,15 @@ HRESULT xs_resource_create_placed_x(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADD
             xs_enqueue_zero_buf(dev, r->host_res, clean.Width);
         if (r->cpu_ptr && clean.Width && !r->sparse)
         {
-            r->uav_buf_shadow = VirtualAlloc(NULL, (SIZE_T)clean.Width, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            /* Keep small CPU-only shadows off the virtual allocation path.
+             * Large shadows benefit from lazily committed zero pages. */
+            if (clean.Width <= 4096)
+            {
+                r->uav_buf_shadow = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, clean.Width);
+                r->uav_shadow_on_heap = !!r->uav_buf_shadow;
+            }
+            if (!r->uav_buf_shadow)
+                r->uav_buf_shadow = VirtualAlloc(NULL, (SIZE_T)clean.Width, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
             if (r->uav_buf_shadow)
             {
                 xs_try_enable_uav_write_watch(r);

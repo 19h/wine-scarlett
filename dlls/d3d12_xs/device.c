@@ -1688,10 +1688,12 @@ static void xs_pso_build_mesh_merge(struct xs_pso *p, D3D12_PIPELINE_STATE_STREA
     struct xs_spirv_result ms = {0}, ps = {0};
     struct xs_mesh_batch_shader batch = {p->rs->mesh_merge_set, p->ps.size ? 15 : UINT_MAX,
         p->rs->mesh_merge_dwords};
+    ID3D12PipelineState *pipeline;
     BYTE *stream = desc->pPipelineStateSubobjectStream;
     D3D12_SHADER_BYTECODE code;
     SIZE_T size;
     bool giant, heavy;
+    HRESULT hr;
 
     if (!xs_compile_mesh_merge_stage(p, &p->ms, XS_STAGE_MS, 0, &batch, &ms)
             || !xs_compile_mesh_merge_stage(p, &p->ps, XS_STAGE_PS, a8_rt_mask, &batch, &ps)) goto done;
@@ -1709,9 +1711,10 @@ static void xs_pso_build_mesh_merge(struct xs_pso *p, D3D12_PIPELINE_STATE_STREA
     heavy = size >= XS_PSO_HEAVY_SPV_BYTES;
     if (giant && p->dev->pso_giant_sem) WaitForSingleObject(p->dev->pso_giant_sem, INFINITE);
     if (heavy && p->dev->pso_host_sem) WaitForSingleObject(p->dev->pso_host_sem, INFINITE);
-    ID3D12Device2_CreatePipelineState(p->dev->host_dev, desc, &IID_ID3D12PipelineState, (void **)&p->mesh_merge_pso);
+    hr = ID3D12Device2_CreatePipelineState(p->dev->host_dev, desc, &IID_ID3D12PipelineState, (void **)&pipeline);
     if (heavy && p->dev->pso_host_sem) ReleaseSemaphore(p->dev->pso_host_sem, 1, NULL);
     if (giant && p->dev->pso_giant_sem) ReleaseSemaphore(p->dev->pso_giant_sem, 1, NULL);
+    if (SUCCEEDED(hr)) InterlockedExchangePointer((void * volatile *)&p->mesh_merge_pso, pipeline);
 done:
     HeapFree(GetProcessHeap(), 0, ps.words);
     HeapFree(GetProcessHeap(), 0, ms.words);
@@ -1946,6 +1949,10 @@ static void xs_mark_mesh_pixels(const struct xs_shader_blob *ms, void **code, SI
 /* Core host PSO materialization (shared by demand Draw/Dispatch and background precompile pool) */
 static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T max_spv_bytes, UINT32 *defer_ring_out)
 {
+    D3D12_PIPELINE_STATE_STREAM_DESC mesh_merge_stream = {0};
+    SIZE_T mesh_offset = 0, pixel_offset = 0;
+    UINT32 mesh_merge_a8_rt_mask = 0;
+    BYTE stream_buf[1024];
     HRESULT hr;
     CRITICAL_SECTION *lk;
     ID3D12PipelineState *new_pso = NULL;
@@ -2027,9 +2034,7 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
     {
         void *ms_spv = NULL, *ps_spv = NULL, *as_spv = NULL;
         SIZE_T ms_sz = 0, ps_sz = 0, as_sz = 0;
-        BYTE stream_buf[1024];
         SIZE_T pos = 0;
-        SIZE_T mesh_offset, pixel_offset = 0;
         D3D12_PIPELINE_STATE_STREAM_DESC sdesc;
         D3D12_BLEND_DESC blend = p->gfx_desc.BlendState;
         D3D12_RASTERIZER_DESC rast = p->gfx_desc.RasterizerState;
@@ -2195,7 +2200,10 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
         {
             if (p->rs && p->rs->mesh_merge_rs && p->indirect_read_only && !p->unsafe && !p->as.size
                     && !p->quad_pixel_mask && !probed && !getenv("XS_DUMP_MESH_IDS"))
-                xs_pso_build_mesh_merge(p, &sdesc, mesh_offset, pixel_offset, a8_rt_mask);
+            {
+                mesh_merge_stream = sdesc;
+                mesh_merge_a8_rt_mask = a8_rt_mask;
+            }
             if (probed) WARN("DUMP_MESH_PRIMS sh=%08x/%08x base=s%u draw=s%u\n",
                     mesh_tag, pixel_tag, probe.base_sgpr, probe.draw_sgpr);
             InterlockedExchangePointer((void * volatile *)&p->host_pso, new_pso);
@@ -2248,6 +2256,10 @@ built:
     EnterCriticalSection(&p->dev->pso_ready_lock);
     WakeAllConditionVariable(&p->dev->pso_ready_cv);
     LeaveCriticalSection(&p->dev->pso_ready_lock);
+
+    /* A recording thread can use the ordinary pipeline while this worker builds the variant. */
+    if (mesh_merge_stream.SizeInBytes)
+        xs_pso_build_mesh_merge(p, &mesh_merge_stream, mesh_offset, pixel_offset, mesh_merge_a8_rt_mask);
     return p->host_pso;
 }
 

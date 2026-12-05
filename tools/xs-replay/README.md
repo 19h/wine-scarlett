@@ -52,8 +52,11 @@ and the two versions of `mesh-root-table.frag` compiled with and without
 `-DCOUNTED`. These modes change the table inside the counted group, then
 read a third table through ordinary multi-record indirect execution.
 The `--materialize` mode accepts a captured root signature, mesh shader and
-pixel shader followed by `--materialize`. It checks creation of both
-pipelines without executing captured shader work. Use an isolated software
+pixel shader followed by `--materialize`. It holds counted pipeline creation,
+checks that the ordinary pipeline binds during the hold, then releases the
+counted pipeline and checks that it becomes available. `--materialize-fallback`
+uses the same inputs and forces counted creation to fail after the ordinary
+bind. Neither mode submits captured shader work. Use an isolated software
 Vulkan runner for these fixtures on a desktop host.
 
 ## Capture

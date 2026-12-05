@@ -1714,6 +1714,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
         D3D12_COMMAND_LIST_TYPE cl_type);
 struct gameos_watch_interval;
 bool xs_collect_physical_watches(struct gameos_watch_interval *intervals, UINT32 count);
+bool xs_watch_parallel_enabled(void);
 void xs_device_refresh_private_uploads(struct xs_device *dev);
 void xs_device_retire_uploads(struct xs_device *dev, ID3D12Fence *fence, UINT64 value);
 void xs_device_destroy_uploads(struct xs_device *dev);
@@ -1805,6 +1806,12 @@ bool xs_sparse_failed(struct xs_device *dev);
 void xs_sparse_fail(struct xs_device *dev);
 bool xs_stage_sparse_upload(struct xs_device *dev, ID3D12GraphicsCommandList *list, ID3D12Resource *dst,
         UINT64 offset, const void *data, SIZE_T size);
+struct xs_sparse_upload_run
+{
+    UINT32 offset, size;
+};
+bool xs_stage_sparse_upload_runs(struct xs_device *dev, ID3D12GraphicsCommandList *list, ID3D12Resource *dst,
+        UINT64 offset, const void *data, SIZE_T size, const struct xs_sparse_upload_run *runs, UINT32 count);
 void xs_sparse_accept_readback(struct xs_resource *res, UINT64 offset, const void *data, SIZE_T size);
 void xs_diag_dump(struct xs_device *dev);
 void xs_dbg_alloc_dump(void);

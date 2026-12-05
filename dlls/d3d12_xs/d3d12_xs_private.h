@@ -1311,10 +1311,17 @@ void xs_cl_sref_merge(struct xs_cmd_list *cl, const struct xs_cmd_list *bundle);
 /* A GPU copy into title memory (texture-to-buffer copy): the host copies into the device's read-back ring at rb_off,
  * and the bytes are put at the title's address when the list has run (see xs_cl_note_readback). */
 struct xs_readback { UINT64 title_va; UINT32 rb_off; UINT32 bytes; };
-struct xs_dwrite_batch { UINT64 fence_value; struct xs_dwrite *w; UINT32 n; struct xs_readback *rb; UINT32 rb_n; };
+struct xs_dwrite_batch
+{
+    UINT64 fence_value;
+    struct xs_dwrite *w;
+    UINT32 n;
+    struct xs_readback *rb;
+    UINT32 rb_n;
+    ID3D12Fence *epoch_fence;
+};
 void xs_apply_readback(struct xs_device *dev, const struct xs_readback *r);
 void xs_apply_va_write(struct xs_device *dev, UINT64 va, UINT64 val, UINT32 size);
-void xs_queue_defer_writes(struct xs_cmd_queue *q, struct xs_cmd_list *const *lists, UINT count);
 
 struct xs_cmd_list
 {
@@ -1523,6 +1530,8 @@ struct xs_cmd_queue
     ID3D12Fence               *sync_fence;
     UINT64                     sync_fence_val;
     HANDLE                     sync_event;
+    UINT64                     upload_epoch_val;
+    UINT32                     upload_epoch_slots; /* slots retired by epoch_fence instead of upload_fence */
 };
 C_ASSERT(offsetof(struct xs_cmd_queue, m_Type) == 0x10);
 

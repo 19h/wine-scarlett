@@ -329,7 +329,7 @@ static UINT32 xs_ac_join(void)
 }
 
 /* Flush dirty XMem placed resources prior to submitting command lists.
- * The allocator slot and its staging chunks remain live through the queue's upload fence. */
+ * The allocator slot and its staging chunks remain live through GPU completion on this queue. */
 static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool *locked_out, UINT32 *slot_out,
         struct xs_dirty_tex_item *held_texs, UINT32 held_cap, UINT32 *n_held_out)
 {
@@ -395,8 +395,9 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
     }
 
     /* Wait ONLY for THIS queue's slot from 32 submits ago (never another queue!). */
-    if (q->upload_slot_fence_val[slot])
-        wait_queue_fence(q->upload_fence, q->upload_slot_fence_val[slot], q->upload_event);
+    if (!wait_queue_fence(q->upload_epoch_slots & (1u << slot) ? q->epoch_fence : q->upload_fence,
+            q->upload_slot_fence_val[slot], q->upload_event))
+        goto failed;
 
     if (FAILED(ID3D12CommandAllocator_Reset(q->upload_alloc[slot]))
             || FAILED(ID3D12GraphicsCommandList_Reset(q->upload_cl[slot], q->upload_alloc[slot], NULL)))
@@ -517,6 +518,7 @@ static ULONG WINAPI xs_cq_Release(struct xs_cmd_queue *q)
         }
         else WARN("Retaining presentation resources after the queue failed to retire.\n");
         wait_queue_fence(q->upload_fence, q->upload_fence_val, q->upload_event);
+        wait_queue_fence(q->epoch_fence, q->upload_epoch_val, q->upload_event);
         LeaveCriticalSection(&q->sc_lock);
 
         for (i = 0; i < XS_UPLOAD_SLOTS; ++i)
@@ -892,6 +894,48 @@ UINT64 xs_device_gpu_safe_epoch(struct xs_device *dev)
 
 static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs_cmd_queue *presenting);
 
+static UINT64 xs_cq_signal_epoch(struct xs_cmd_queue *q, LONG64 started)
+{
+    UINT64 epoch;
+    HRESULT hr;
+
+    if (!q->epoch_fence) return 0;
+    AcquireSRWLockExclusive(&q->epoch_lock);
+    epoch = (UINT64)InterlockedIncrement64(&q->dev->submit_epoch);
+    hr = ID3D12CommandQueue_Signal(q->host_queue, q->epoch_fence, epoch);
+    q->epoch_last = epoch;
+    ReleaseSRWLockExclusive(&q->epoch_lock);
+    if (FAILED(hr))
+    {
+        WARN("Could not signal submission epoch %#I64x, hr %#lx.\n", epoch, hr);
+        return 0;
+    }
+    xs_gp_submitted(q, epoch, started);
+    return epoch;
+}
+
+static void xs_cq_retire_uploads(struct xs_cmd_queue *q, UINT32 slot, UINT64 epoch)
+{
+    ID3D12Fence *fence;
+    UINT64 value;
+
+    if (epoch)
+    {
+        fence = q->epoch_fence;
+        value = q->upload_epoch_val = epoch;
+        q->upload_epoch_slots |= 1u << slot;
+    }
+    else
+    {
+        fence = q->upload_fence;
+        value = ++q->upload_fence_val;
+        q->upload_epoch_slots &= ~(1u << slot);
+        ID3D12CommandQueue_Signal(q->host_queue, fence, value);
+    }
+    q->upload_slot_fence_val[slot] = value;
+    xs_device_retire_uploads(q->dev, fence, value);
+}
+
 /* One timeline write lands: the value, or the time at which the GPU got there. */
 static void xs_apply_dwrite(struct xs_device *dev, const struct xs_dwrite *d)
 {
@@ -906,7 +950,7 @@ static void xs_apply_dwrite(struct xs_device *dev, const struct xs_dwrite *d)
     xs_apply_va_write(dev, d->va, val, d->size);
 }
 
-/* Deferred GPU-timeline writes (see record_va_write): applied in submission order once the queue's dw_fence passes. */
+/* Deferred GPU-timeline writes (see record_va_write): applied in submission order after GPU completion. */
 static DWORD WINAPI xs_dw_worker_proc(void *arg)
 {
     struct xs_cmd_queue *q = arg;
@@ -914,6 +958,7 @@ static DWORD WINAPI xs_dw_worker_proc(void *arg)
     for (;;)
     {
         struct xs_dwrite_batch b;
+        ID3D12Fence *fence;
         UINT32 i;
         EnterCriticalSection(&q->dw_lock);
         if (!q->dw_batch_count)
@@ -924,12 +969,13 @@ static DWORD WINAPI xs_dw_worker_proc(void *arg)
         }
         b = q->dw_batches[0];
         LeaveCriticalSection(&q->dw_lock);
-        if (ID3D12Fence_GetCompletedValue(q->dw_fence) < b.fence_value)
+        fence = b.epoch_fence ? b.epoch_fence : q->dw_fence;
+        if (ID3D12Fence_GetCompletedValue(fence) < b.fence_value)
         {
-            if (ev && SUCCEEDED(ID3D12Fence_SetEventOnCompletion(q->dw_fence, b.fence_value, ev)))
+            if (ev && SUCCEEDED(ID3D12Fence_SetEventOnCompletion(fence, b.fence_value, ev)))
                 WaitForSingleObject(ev, INFINITE);
             else
-                while (ID3D12Fence_GetCompletedValue(q->dw_fence) < b.fence_value) Sleep(1);
+                while (ID3D12Fence_GetCompletedValue(fence) < b.fence_value) Sleep(1);
         }
         /* what the GPU copied into title memory lands first, then the values that tell the title the work is done */
         for (i = 0; i < b.rb_n; ++i)
@@ -941,6 +987,7 @@ static DWORD WINAPI xs_dw_worker_proc(void *arg)
         memmove(&q->dw_batches[0], &q->dw_batches[1], (q->dw_batch_count - 1) * sizeof(q->dw_batches[0]));
         q->dw_batch_count--;
         LeaveCriticalSection(&q->dw_lock);
+        if (b.epoch_fence) ID3D12Fence_Release(b.epoch_fence);
         HeapFree(GetProcessHeap(), 0, b.w);
         /* a value another queue stands at may have landed */
         if (q->dev->sched_held)
@@ -956,8 +1003,9 @@ static DWORD WINAPI xs_dw_worker_proc(void *arg)
 /* Hand one submission's completion record to the queue's worker: w (a heap block the worker frees) holds n timeline
  * writes followed by rb_n read-backs. */
 static void xs_queue_defer_owned(struct xs_cmd_queue *q, struct xs_dwrite *w, UINT32 total, struct xs_readback *rb,
-        UINT32 rb_total)
+        UINT32 rb_total, UINT64 epoch)
 {
+    struct xs_dwrite_batch *batch;
     UINT32 i;
     EnterCriticalSection(&q->dw_lock);
     if (q->dw_batch_count == q->dw_batch_cap)
@@ -975,18 +1023,22 @@ static void xs_queue_defer_owned(struct xs_cmd_queue *q, struct xs_dwrite *w, UI
         q->dw_batches = nb;
         q->dw_batch_cap = nc;
     }
-    q->dw_batches[q->dw_batch_count].fence_value = ++q->dw_val;
-    q->dw_batches[q->dw_batch_count].w = w;
-    q->dw_batches[q->dw_batch_count].n = total;
-    q->dw_batches[q->dw_batch_count].rb = rb;
-    q->dw_batches[q->dw_batch_count].rb_n = rb_total;
-    q->dw_batch_count++;
-    ID3D12CommandQueue_Signal(q->host_queue, q->dw_fence, q->dw_val);
+    batch = &q->dw_batches[q->dw_batch_count++];
+    batch->fence_value = epoch ? epoch : ++q->dw_val;
+    batch->w = w;
+    batch->n = total;
+    batch->rb = rb;
+    batch->rb_n = rb_total;
+    batch->epoch_fence = epoch ? q->epoch_fence : NULL;
+    if (batch->epoch_fence)
+        ID3D12Fence_AddRef(batch->epoch_fence);
+    else
+        ID3D12CommandQueue_Signal(q->host_queue, q->dw_fence, batch->fence_value);
     LeaveCriticalSection(&q->dw_lock);
     SetEvent(q->dw_work_event);
 }
 
-void xs_queue_defer_writes(struct xs_cmd_queue *q, struct xs_cmd_list *const *lists, UINT count)
+static void xs_queue_defer_writes(struct xs_cmd_queue *q, struct xs_cmd_list *const *lists, UINT count, UINT64 epoch)
 {
     UINT32 total = 0, rb_total = 0, k = 0, rk = 0, i;
     struct xs_dwrite *w;
@@ -1015,7 +1067,7 @@ void xs_queue_defer_writes(struct xs_cmd_queue *q, struct xs_cmd_list *const *li
             rk += lists[i]->rb_count;
         }
     }
-    xs_queue_defer_owned(q, w, total, rb, rb_total);
+    xs_queue_defer_owned(q, w, total, rb, rb_total, epoch);
 }
 
 /* ---- Queue order ---------------------------------------------------------------------------------------------
@@ -1246,6 +1298,7 @@ static void xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
     struct xs_dirty_tex_item held_texs[XS_PLACED_TEXTURES_PER_SUBMIT];
     bool upload_locked = false;
     UINT32 upload_slot = 0, n_held = 0, dw_total = 0, rb_total = 0, dk = 0, rk = 0;
+    UINT64 epoch = 0;
     UINT i, k = 0;
     LONG64 gp_t0, ft0 = xs_ft_now();
 
@@ -1272,16 +1325,7 @@ static void xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
     {
         ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, k, host_cls);
         xs_device_mark_transient_submitted(q->dev, q->host_queue);
-        if (q->epoch_fence)
-        {
-            UINT64 e;
-            AcquireSRWLockExclusive(&q->epoch_lock);
-            e = (UINT64)InterlockedIncrement64(&q->dev->submit_epoch);
-            ID3D12CommandQueue_Signal(q->host_queue, q->epoch_fence, e);
-            q->epoch_last = e;
-            ReleaseSRWLockExclusive(&q->epoch_lock);
-            xs_gp_submitted(q, e, gp_t0);
-        }
+        epoch = xs_cq_signal_epoch(q, gp_t0);
     }
     if (dw_total || rb_total)
     {
@@ -1297,15 +1341,9 @@ static void xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
             dk += u[i].dw_count;
             rk += u[i].rb_count;
         }
-        if (w) xs_queue_defer_owned(q, w, dw_total, rb, rb_total);
+        if (w) xs_queue_defer_owned(q, w, dw_total, rb, rb_total, epoch);
     }
-    if (upload_cl && q->upload_fence)
-    {
-        UINT64 fv = ++q->upload_fence_val;
-        q->upload_slot_fence_val[upload_slot] = fv;
-        ID3D12CommandQueue_Signal(q->host_queue, q->upload_fence, fv);
-        xs_device_retire_uploads(q->dev, q->upload_fence, fv);
-    }
+    if (upload_cl) xs_cq_retire_uploads(q, upload_slot, epoch);
     if (upload_locked) LeaveCriticalSection(&q->dev->upload_lock);
     if (n_held) xs_device_release_dirty_tex_refs(held_texs, n_held);
     if (host_cls != stack_cls) HeapFree(GetProcessHeap(), 0, host_cls);
@@ -1550,6 +1588,7 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
     struct xs_dirty_tex_item held_texs[XS_PLACED_TEXTURES_PER_SUBMIT];
     bool upload_locked = false;
     UINT32 upload_slot = 0, n_held = 0;
+    UINT64 epoch = 0;
     UINT i, n = 0;
     LONG64 gp_t0 = xs_ft_now();
 
@@ -1710,26 +1749,11 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
             }
         }
         xs_device_mark_transient_submitted(q->dev, q->host_queue);
-        if (q->epoch_fence)
-        {
-            UINT64 e;
-            AcquireSRWLockExclusive(&q->epoch_lock);
-            e = (UINT64)InterlockedIncrement64(&q->dev->submit_epoch);
-            ID3D12CommandQueue_Signal(q->host_queue, q->epoch_fence, e);
-            q->epoch_last = e;
-            ReleaseSRWLockExclusive(&q->epoch_lock);
-            xs_gp_submitted(q, e, gp_t0);
-        }
+        epoch = xs_cq_signal_epoch(q, gp_t0);
     }
-    if (lists) xs_queue_defer_writes(q, lists, count); /* GPU-timeline label writes, applied after completion */
+    if (lists) xs_queue_defer_writes(q, lists, count, epoch);
     if (lists) xs_queue_stage_check(q->dev, lists, count);
-    if (upload_cl && q->upload_fence)
-    {
-        UINT64 fv = ++q->upload_fence_val;
-        q->upload_slot_fence_val[upload_slot] = fv;
-        ID3D12CommandQueue_Signal(q->host_queue, q->upload_fence, fv);
-        xs_device_retire_uploads(q->dev, q->upload_fence, fv);
-    }
+    if (upload_cl) xs_cq_retire_uploads(q, upload_slot, epoch);
     if (upload_locked)
         LeaveCriticalSection(&q->dev->upload_lock);
     if (n_held) xs_device_release_dirty_tex_refs(held_texs, n_held);

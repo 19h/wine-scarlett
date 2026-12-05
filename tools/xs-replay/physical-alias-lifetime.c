@@ -285,6 +285,82 @@ static int test_alias_index(graphics_call call)
     return 0;
 }
 
+static int test_frame_view(graphics_call call)
+{
+    struct
+    {
+        UINT32 frame_size, frame_count, flags, reserved;
+        struct gameos_physical_tile tiles[3];
+    } snapshot = {0};
+    struct gameos_physical_alias lease, second, legacy;
+    ULONG_PTR pfns[3], order[3], count = 3, reused, *fill;
+    UINT64 allocation;
+    BYTE *mapping, *other;
+    const BYTE *first, *last;
+
+    CHECK((mapping = VirtualAlloc(NULL, 3 * FRAME_BYTES, MEM_RESERVE | MEM_PHYSICAL, PAGE_READWRITE)));
+    CHECK((other = VirtualAlloc(NULL, FRAME_BYTES, MEM_RESERVE | MEM_PHYSICAL, PAGE_READWRITE)));
+    CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == 3);
+    order[0] = pfns[1];
+    order[1] = 0;
+    order[2] = pfns[0];
+    CHECK(MapUserPhysicalPages(mapping, 3, order) && MapUserPhysicalPages(other, 1, pfns));
+    mapping[FRAME_BYTES - 1] = 0xa5;
+    mapping[2 * FRAME_BYTES] = 0x5a;
+
+    lease = (struct gameos_physical_alias){.address = (UINT_PTR)(mapping + FRAME_BYTES - 8), .size = FRAME_BYTES + 16};
+    CHECK(call(GAMEOS_ACQUIRE_PHYSICAL_TILES_BY_FRAME, &lease, sizeof(lease), &snapshot,
+            offsetof(struct gameos_physical_tiles, tiles)) == STATUS_BUFFER_TOO_SMALL);
+    CHECK(snapshot.frame_count == 3 && !lease.base && !lease.cookie);
+    CHECK(!call(GAMEOS_ACQUIRE_PHYSICAL_TILES_BY_FRAME, &lease, sizeof(lease), &snapshot, sizeof(snapshot)));
+    CHECK(snapshot.frame_size == FRAME_BYTES && snapshot.frame_count == 3 && lease.offset == FRAME_BYTES - 8);
+    CHECK(snapshot.flags == GAMEOS_PHYSICAL_TILES_RESERVED && lease.mapped_size == (UINT64)POOL_FRAMES * FRAME_BYTES);
+    CHECK(snapshot.tiles[0].frame == pfns[1] / 16 && !snapshot.tiles[1].frame && snapshot.tiles[2].frame == pfns[0] / 16);
+    first = (const BYTE *)(UINT_PTR)lease.base + (SIZE_T)snapshot.tiles[0].frame * FRAME_BYTES;
+    last = (const BYTE *)(UINT_PTR)lease.base + (SIZE_T)snapshot.tiles[2].frame * FRAME_BYTES;
+    CHECK(first[FRAME_BYTES - 1] == 0xa5 && last[0] == 0x5a);
+
+    second = (struct gameos_physical_alias){.address = (UINT_PTR)other, .size = 1};
+    CHECK(!call(GAMEOS_ACQUIRE_PHYSICAL_TILES_BY_FRAME, &second, sizeof(second), &snapshot, sizeof(snapshot)));
+    CHECK(second.base == lease.base && second.cookie != lease.cookie && snapshot.tiles[0].frame == pfns[0] / 16);
+    allocation = snapshot.tiles[0].allocation;
+    legacy = (struct gameos_physical_alias){.address = (UINT_PTR)other, .size = 1};
+    CHECK(!alias_call(call, GAMEOS_ACQUIRE_PHYSICAL_ALIAS, &legacy));
+    CHECK(*(const BYTE *)(UINT_PTR)legacy.base == last[0]);
+    CHECK(!alias_call(call, GAMEOS_RELEASE_PHYSICAL_ALIAS, &legacy));
+    CHECK(MapUserPhysicalPages(mapping + 2 * FRAME_BYTES, 1, pfns + 2));
+    mapping[2 * FRAME_BYTES] = 0x24;
+    other[0] = 0x42;
+    CHECK(last[0] == 0x42 && alias_call(call, GAMEOS_CHECK_PHYSICAL_ALIAS, &lease) == STATUS_NOT_MAPPED_VIEW);
+    CHECK(!alias_call(call, GAMEOS_CHECK_PHYSICAL_ALIAS, &second));
+    CHECK(MapUserPhysicalPages(other, 1, NULL));
+
+    count = POOL_FRAMES - 1 - 3;
+    CHECK((fill = malloc(count * sizeof(*fill))));
+    CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &count, fill) && count == POOL_FRAMES - 1 - 3);
+    count = 1;
+    CHECK(FreeUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == 1 && last[0] == 0x42);
+    CHECK(!alias_call(call, GAMEOS_RELEASE_PHYSICAL_ALIAS, &lease) && last[0] == 0x42);
+    count = 1;
+    CHECK(!AllocateUserPhysicalPages(GetCurrentProcess(), &count, &reused) && !count);
+    CHECK(!alias_call(call, GAMEOS_RELEASE_PHYSICAL_ALIAS, &second));
+    count = 1;
+    CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &count, &reused) && count == 1 && reused == pfns[0]);
+    CHECK(MapUserPhysicalPages(other, 1, &reused) && !other[0] && mapping[2 * FRAME_BYTES] == 0x24);
+    CHECK(!call(GAMEOS_ACQUIRE_PHYSICAL_TILES_BY_FRAME, &second, sizeof(second), &snapshot, sizeof(snapshot)));
+    CHECK(second.base == lease.base && !last[0] && snapshot.tiles[0].allocation != allocation);
+    CHECK(!alias_call(call, GAMEOS_RELEASE_PHYSICAL_ALIAS, &second));
+
+    CHECK(VirtualFree(other, 0, MEM_RELEASE) && VirtualFree(mapping, 0, MEM_RELEASE));
+    count = 3;
+    CHECK(FreeUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == 3);
+    count = POOL_FRAMES - 1 - 3;
+    CHECK(FreeUserPhysicalPages(GetCurrentProcess(), &count, fill) && count == POOL_FRAMES - 1 - 3);
+    free(fill);
+    puts("Frame-indexed leases shared one CPU mapping and preserved retired bytes through the last pin.");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     graphics_call call = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
@@ -297,6 +373,7 @@ int main(int argc, char **argv)
     CHECK(call);
     if (argc == 2 && !strcmp(argv[1], "--mapping-proof")) return test_mapping_proof(call);
     if (argc == 2 && !strcmp(argv[1], "--alias-index")) return test_alias_index(call);
+    if (argc == 2 && !strcmp(argv[1], "--frame-view")) return test_frame_view(call);
     mapping = VirtualAlloc(NULL, 2 * FRAME_BYTES, MEM_RESERVE, PAGE_READWRITE);
     other = VirtualAlloc(NULL, FRAME_BYTES, MEM_RESERVE, PAGE_READWRITE);
     CHECK(mapping && other);

@@ -937,6 +937,7 @@ struct xs_device
     HRESULT (CDECL *bind_mesh_merge)(ID3D12GraphicsCommandList *, UINT64, UINT64 *);
     HRESULT (CDECL *set_mesh_merge_view)(ID3D12GraphicsCommandList *, UINT64, UINT, UINT64);
     BOOL packed_float16;
+    bool host_vrs_unsupported;
     struct xs_pool_fit *pool_fits[XS_MEM_POOL_COUNT];
     SRWLOCK pool_growth[XS_MEM_POOL_COUNT];
     CONDITION_VARIABLE transient_write_idle;

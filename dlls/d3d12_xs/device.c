@@ -4579,6 +4579,13 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_SCARLETT_DESCRIPTOR_TABLES,
             &dev->set_scarlett_descriptor_table, sizeof(dev->set_scarlett_descriptor_table));
     {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS6 options;
+
+        dev->host_vrs_unsupported = SUCCEEDED(ID3D12Device2_CheckFeatureSupport(host_dev,
+                D3D12_FEATURE_D3D12_OPTIONS6, &options, sizeof(options)))
+                && options.VariableShadingRateTier == D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED;
+    }
+    {
         const char *wide = XS_GETENV("XS_WIDE_BUFFER_SRV");
 
         if (wide && !strcmp(wide, "1"))

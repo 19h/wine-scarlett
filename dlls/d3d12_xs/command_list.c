@@ -4790,6 +4790,11 @@ static void WINAPI xs_cl_EndRenderPass(struct xs_cmd_list *cl)
 static void WINAPI xs_cl_RSSetShadingRate(struct xs_cmd_list *cl, D3D12_SHADING_RATE rate,
         const D3D12_SHADING_RATE_COMBINER *comb)
 {
+    /* A host without VRS already shades at 1x1. The default request
+     * leaves its raster state unchanged and need not end a mesh batch. */
+    if (cl->dev->host_vrs_unsupported && rate == D3D12_SHADING_RATE_1X1 && (!comb
+            || (comb[0] == D3D12_SHADING_RATE_COMBINER_PASSTHROUGH && comb[1] == D3D12_SHADING_RATE_COMBINER_PASSTHROUGH)))
+        return;
     xs_cl_close_mesh_merge(cl);
     if (cl->host_cl) ID3D12GraphicsCommandList6_RSSetShadingRate(cl->host_cl, rate, comb);
 }

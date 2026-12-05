@@ -3117,7 +3117,7 @@ static void WINAPI xs_cl_SetGraphicsRootSignature(struct xs_cmd_list *cl, struct
 {
     if (cl->cur_gfx_rs == rs)
     {
-        if (cl->gfx_roots_clobbered)
+        if (cl->gfx_roots_clobbered && !cl->mesh_merge.count)
         {
             xs_cl_restore_graphics_root_state(cl);
             cl->gfx_roots_clobbered = false;
@@ -3323,7 +3323,8 @@ static void WINAPI xs_cl_SetGraphicsRootDescriptorTable(struct xs_cmd_list *cl, 
                 cl->mesh_merge_tables |= 1ull << idx;
             else cl->mesh_merge_tables &= ~(1ull << idx);
         }
-        if (cl->host_cl && (!xs_cl_same_gfx_view(cl, idx, 1, hh.ptr) || previous_guest != guest_index))
+        if (cl->host_cl && !cl->mesh_merge.count
+                && (!xs_cl_same_gfx_view(cl, idx, 1, hh.ptr) || previous_guest != guest_index))
             xs_cl_set_host_table(cl, FALSE, idx, hh, guest_index);
     }
 }
@@ -3341,7 +3342,7 @@ static void WINAPI xs_cl_SetGraphicsRoot32BitConstant(struct xs_cmd_list *cl, UI
     record_user_data_const(cl->cur_gfx_rs, cl->gfx_user_data, &cl->gfx_ud_dirty, idx, off, 1, &data);
     if (idx < 64) cl->gfx_root_kind[idx] = 2;
     if (cl->cur_cmp_rs) cl->cmp_roots_clobbered = true;
-    if (cl->host_cl && !xs_cl_same_gfx_constants(cl, idx, off, 1, &data))
+    if (cl->host_cl && !cl->mesh_merge.count && !xs_cl_same_gfx_constants(cl, idx, off, 1, &data))
         ID3D12GraphicsCommandList6_SetGraphicsRoot32BitConstant(cl->host_cl, idx, data, off);
 }
 
@@ -3360,7 +3361,7 @@ static void WINAPI xs_cl_SetGraphicsRoot32BitConstants(struct xs_cmd_list *cl, U
     record_user_data_const(cl->cur_gfx_rs, cl->gfx_user_data, &cl->gfx_ud_dirty, idx, off, n, (const UINT32 *)d);
     if (idx < 64) cl->gfx_root_kind[idx] = 2;
     if (cl->cur_cmp_rs) cl->cmp_roots_clobbered = true;
-    if (cl->host_cl && !xs_cl_same_gfx_constants(cl, idx, off, n, d))
+    if (cl->host_cl && !cl->mesh_merge.count && !xs_cl_same_gfx_constants(cl, idx, off, n, d))
         ID3D12GraphicsCommandList6_SetGraphicsRoot32BitConstants(cl->host_cl, idx, n, d, off);
 }
 
@@ -3416,7 +3417,7 @@ static void WINAPI xs_cl_SetGraphicsRootSRV(struct xs_cmd_list *cl, UINT idx, D3
     }
     record_user_data_u64(cl->cur_gfx_rs, cl->gfx_user_data, &cl->gfx_ud_dirty, idx, hva);
     if (idx < 64) { cl->gfx_root_kind[idx] = 4; cl->gfx_root_val[idx] = hva; }
-    if (cl->host_cl && !xs_cl_same_gfx_view(cl, idx, 4, hva))
+    if (cl->host_cl && !cl->mesh_merge.count && !xs_cl_same_gfx_view(cl, idx, 4, hva))
         ID3D12GraphicsCommandList6_SetGraphicsRootShaderResourceView(cl->host_cl, idx, hva);
 }
 
@@ -3822,7 +3823,8 @@ static bool xs_cl_emit_mesh_merge(struct xs_cmd_list *cl, UINT slot, UINT64 offs
     if (rs->mesh_merge_srv != UINT_MAX && cl->gfx_root_kind[rs->mesh_merge_srv] == 4)
         srv = cl->gfx_root_val[rs->mesh_merge_srv];
 
-    /* The GPU reads both counts and the allocator-owned records only on execution. */
+    /* Active batches take graphics root arguments from the shadow state.
+     * The ordinary arguments stay clobbered until a draw needs them. */
     count = cl->mesh_merge.count;
     if (count && cl->mesh_merge.job == job && cl->mesh_merge.pso == pso
             && slot == cl->mesh_merge.first_slot + *count
@@ -4065,6 +4067,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
             }
         }
         cl->ei_batch.table = NULL;
+        cl->mesh_merge.count = NULL;
         if (!table && window && max_cnt == 1 && !cnt)
         {
             /* Open a window here: up to 64 KiB of records at the learned spacing */
@@ -4095,6 +4098,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
             UINT32 pc[8];
             D3D12_RESOURCE_BARRIER pre_b[2], post_b;
             UINT pre_n = 0;
+            bool try_merge = merge && table;
 
             if (arg_va)
             {
@@ -4165,14 +4169,14 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                     /* The private clamp leaves graphics descriptors alone.
                      * Restore only explicit constants here. vkd3d re-pushes
                      * table offsets before the draw on the existing sets. */
-                    if (clamp_kind != 2u && cl->dev->indirect_clamp_compute_only && !cl->gfx_roots_clobbered)
+                    if (!try_merge && clamp_kind != 2u && cl->dev->indirect_clamp_compute_only && !cl->gfx_roots_clobbered)
                         xs_cl_restore_graphics_constants(cl);
                     else cl->gfx_roots_clobbered = true;
                 }
                 if (cl->cur_cmp_rs) cl->cmp_roots_clobbered = true;
                 if (clamp_kind == 2u)
                     xs_cl_prepare_compute_roots(cl);
-                else
+                else if (!try_merge)
                     xs_cl_prepare_graphics_roots(cl);
                 cl->bound_host_pso = NULL;
                 if (!ensure_host_pso_bound(cl))
@@ -4188,7 +4192,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                     cl->ei_batch.kind = clamp_kind;
                     eff_max = 1;
                     TRACE("Opened indirect job table for source %p at %#I64x.\n", arg, batch_base);
-                    if (merge)
+                    if (try_merge)
                     {
                         if (xs_cl_emit_mesh_merge(cl, 0, dst_off)) return;
                         xs_cl_prepare_graphics_roots(cl);

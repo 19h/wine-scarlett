@@ -3894,11 +3894,76 @@ bool vkd3d_create_texture_view(struct d3d12_device *device, uint32_t magic, VkIm
     return true;
 }
 
+struct cbuffer_batch_entry
+{
+    struct vkd3d_cbuffer_desc *desc;
+    uint64_t recent;
+};
+
+static __thread struct
+{
+    struct d3d12_device *device;
+    struct cbuffer_batch_entry entries[64];
+} cbuffer_batch;
+
+void vkd3d_begin_cbuffer_batch(struct d3d12_device *device)
+{
+    cbuffer_batch.device = device;
+}
+
+void vkd3d_end_cbuffer_batch(void)
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(cbuffer_batch.entries); ++i)
+    {
+        if (cbuffer_batch.entries[i].desc) vkd3d_view_decref(cbuffer_batch.entries[i].desc, cbuffer_batch.device);
+    }
+    memset(&cbuffer_batch, 0, sizeof(cbuffer_batch));
+}
+
+static struct vkd3d_cbuffer_desc *vkd3d_get_cbuffer_desc(struct d3d12_device *device,
+        const VkDescriptorBufferInfo *info)
+{
+    struct vkd3d_cbuffer_desc *desc;
+    struct cbuffer_batch_entry *entry = NULL;
+
+    if (device == cbuffer_batch.device)
+    {
+        uint64_t key = (uintptr_t)info->buffer ^ (info->offset >> 8) ^ (info->range << 9);
+        unsigned int index = (key * UINT64_C(0x9e3779b97f4a7c15)) >> 58;
+
+        entry = &cbuffer_batch.entries[index];
+        if ((desc = entry->desc) && desc->vk_cbv_info.buffer == info->buffer
+                && desc->vk_cbv_info.offset == info->offset && desc->vk_cbv_info.range == info->range)
+        {
+            vkd3d_view_incref(desc);
+            return desc;
+        }
+        /* A one-off range can keep its slot reference without displacing
+         * a description that other slots may still need in this batch. */
+        if (entry->recent != key)
+        {
+            entry->recent = key;
+            entry = NULL;
+        }
+    }
+
+    if (!(desc = vkd3d_cbuffer_desc_create(device))) return NULL;
+    desc->vk_cbv_info = *info;
+    if (entry)
+    {
+        if (entry->desc) vkd3d_view_decref(entry->desc, device);
+        vkd3d_view_incref(desc);
+        entry->desc = desc;
+    }
+    return desc;
+}
+
 void d3d12_desc_create_cbv(struct d3d12_desc *descriptor,
         struct d3d12_device *device, const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc)
 {
-    struct VkDescriptorBufferInfo *buffer_info;
-    struct vkd3d_cbuffer_desc *cb_desc;
+    VkDescriptorBufferInfo buffer_info;
     struct d3d12_resource *resource;
     static const D3D12_CONSTANT_BUFFER_VIEW_DESC null_desc;
 
@@ -3913,30 +3978,24 @@ void d3d12_desc_create_cbv(struct d3d12_desc *descriptor,
         return;
     }
 
-    if (!(cb_desc = vkd3d_cbuffer_desc_create(device)))
-    {
-        ERR("Failed to allocate descriptor object.\n");
-        return;
-    }
-
-    buffer_info = &cb_desc->vk_cbv_info;
     if (desc->BufferLocation)
     {
         resource = vkd3d_gpu_va_allocator_dereference(&device->gpu_va_allocator, desc->BufferLocation);
-        buffer_info->buffer = resource->u.vk_buffer;
-        buffer_info->offset = desc->BufferLocation - resource->gpu_address;
-        buffer_info->range = min(desc->SizeInBytes, resource->desc.Width - buffer_info->offset);
-        buffer_info->offset += resource->buffer_offset;
+        buffer_info.buffer = resource->u.vk_buffer;
+        buffer_info.offset = desc->BufferLocation - resource->gpu_address;
+        buffer_info.range = min(desc->SizeInBytes, resource->desc.Width - buffer_info.offset);
+        buffer_info.offset += resource->buffer_offset;
     }
     else
     {
         /* NULL descriptor */
-        buffer_info->buffer = device->null_resources.vk_buffer;
-        buffer_info->offset = 0;
-        buffer_info->range = VK_WHOLE_SIZE;
+        buffer_info.buffer = device->null_resources.vk_buffer;
+        buffer_info.offset = 0;
+        buffer_info.range = VK_WHOLE_SIZE;
     }
 
-    descriptor->s.u.cb_desc = cb_desc;
+    if (!(descriptor->s.u.cb_desc = vkd3d_get_cbuffer_desc(device, &buffer_info)))
+        ERR("Failed to allocate descriptor object.\n");
 }
 
 static unsigned int vkd3d_view_flags_from_d3d12_buffer_srv_flags(D3D12_BUFFER_SRV_FLAGS flags)

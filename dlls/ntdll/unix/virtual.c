@@ -7540,6 +7540,7 @@ static struct
     UINT64 allocation_generation;
     struct phys_frame_writes *writes;
     UINT64 write_epoch;
+    UINT64 observed_write_epoch;
     UINT64 last_frame_write[GAMEOS_PHYS_MAX_PAGES];
     UINT32 write_history[GAMEOS_WRITE_HISTORY];
 } phys_pool = { .fd = -1, .mapping_generation = 1 };
@@ -7576,14 +7577,20 @@ static struct phys_va_entry *phys_va_slot_locked( UINT64 key )
     return NULL;
 }
 
-static void phys_note_frame_writes_locked( UINT32 frame, UINT32 pages )
+static void phys_note_frame_writes_locked( UINT32 frame, UINT32 pages, BOOL merge_pending )
 {
     UINT64 epoch;
 
     if (!phys_pool.writes || !pages || !phys_pool.pins[frame]) return;
-    epoch = ++phys_pool.write_epoch;
-    phys_pool.last_frame_write[frame] = epoch;
-    phys_pool.write_history[epoch % GAMEOS_WRITE_HISTORY] = frame;
+    /* No journal reader can have seen a frame epoch newer than the
+     * last successful query. Add watch results to that pending event. */
+    epoch = phys_pool.last_frame_write[frame];
+    if (!merge_pending || epoch <= phys_pool.observed_write_epoch)
+    {
+        epoch = ++phys_pool.write_epoch;
+        phys_pool.last_frame_write[frame] = epoch;
+        phys_pool.write_history[epoch % GAMEOS_WRITE_HISTORY] = frame;
+    }
     while (pages)
     {
         phys_pool.writes[frame].pages[__builtin_ctz( pages )] = epoch;
@@ -7591,11 +7598,11 @@ static void phys_note_frame_writes_locked( UINT32 frame, UINT32 pages )
     }
 }
 
-static void phys_note_mapping_writes_locked( const struct phys_va_entry *entry, UINT32 pages )
+static void phys_note_mapping_writes_locked( const struct phys_va_entry *entry, UINT32 pages, BOOL merge_pending )
 {
     if (phys_pool.writes && entry->key)
         phys_note_frame_writes_locked( entry->pfn / (phys_pool.frame_size / page_size),
-                entry->valid_pages & pages );
+                entry->valid_pages & pages, merge_pending );
 }
 
 static void phys_note_write_range_locked( const void *base, SIZE_T size )
@@ -7611,7 +7618,7 @@ static void phys_note_write_range_locked( const void *base, SIZE_T size )
         struct phys_va_entry *entry = phys_va_slot_locked( frame >> page_shift );
         unsigned int lo = (max( start, frame ) - frame) >> page_shift;
         unsigned int hi = (min( end - frame, frame_size ) + page_mask) >> page_shift;
-        if (entry) phys_note_mapping_writes_locked( entry, (1u << hi) - (1u << lo) );
+        if (entry) phys_note_mapping_writes_locked( entry, (1u << hi) - (1u << lo), FALSE );
         if (end - frame <= frame_size) break;
     }
 }
@@ -7646,7 +7653,7 @@ static void phys_note_watch_results_locked( const void *base, SIZE_T size,
             if (++i == count) break;
             address = (UINT_PTR)addresses[i];
         } while ((address & ~(frame_size - 1)) == frame);
-        if (entry) phys_note_mapping_writes_locked( entry, pages );
+        if (entry) phys_note_mapping_writes_locked( entry, pages, TRUE );
     }
 }
 
@@ -7701,7 +7708,7 @@ static void phys_va_map_set_locked( const void *va, ULONG_PTR pfn )
         return;
     }
     /* MAP_FIXED replaces the old PTE write-watch state even for the same PFN. */
-    phys_note_mapping_writes_locked( entry, ~0u );
+    phys_note_mapping_writes_locked( entry, ~0u, FALSE );
     if (entry->key && entry->pfn == pfn && entry->valid_pages == pages) return;
     phys_note_mapping_change_locked( (UINT_PTR)va, entry->key ? entry->pfn / stride : 0, pfn / stride,
             entry->key && entry->valid_pages == pages );
@@ -7730,7 +7737,7 @@ static void phys_va_map_del_locked( const void *va )
     {
         if (phys_pool.va_map[i].key == key)
         {
-            phys_note_mapping_writes_locked( &phys_pool.va_map[i], ~0u );
+            phys_note_mapping_writes_locked( &phys_pool.va_map[i], ~0u, FALSE );
             phys_note_mapping_change_locked( (UINT_PTR)va,
                     phys_pool.va_map[i].pfn / (phys_pool.frame_size / page_size), 0, FALSE );
             phys_va_unlink_alias_locked( &phys_pool.va_map[i] );
@@ -8042,7 +8049,7 @@ static NTSTATUS refresh_phys_alias_locked( struct phys_alias *alias,
             {
                 if (old->frame) retired->tiles[retired->count++] = *old;
                 if (frame && !phys_pool.pins[frame]++)
-                    phys_note_frame_writes_locked( frame, (1u << (frame_size / page_size)) - 1 );
+                    phys_note_frame_writes_locked( frame, (1u << (frame_size / page_size)) - 1, FALSE );
             }
             *old = change->tile;
         }
@@ -8207,7 +8214,7 @@ NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args, vo
     {
         UINT32 frame = alias->tiles[i].frame;
         if (frame && !phys_pool.pins[frame]++)
-            phys_note_frame_writes_locked( frame, (1u << (frame_size / page_size)) - 1 );
+            phys_note_frame_writes_locked( frame, (1u << (frame_size / page_size)) - 1, FALSE );
     }
     alias->mapping_generation = phys_pool.mapping_generation;
     alias->protection_generation = vprot_gen;
@@ -8571,7 +8578,7 @@ NTSTATUS gameos_query_physical_writes( struct gameos_physical_writes *writes, UL
             else if (pages) writes->frames[out++] = (struct gameos_physical_write){frame, pages};
         }
     writes->frame_count = out;
-    writes->epoch = phys_pool.write_epoch;
+    writes->epoch = phys_pool.observed_write_epoch = phys_pool.write_epoch;
     status = STATUS_SUCCESS;
 done:
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
@@ -8593,7 +8600,7 @@ static void phys_va_forget_range_locked( const void *base, SIZE_T size )
             phys_va_map_del_locked( (void *)frame );
         else
         {
-            phys_note_mapping_writes_locked( entry, mask );
+            phys_note_mapping_writes_locked( entry, mask, FALSE );
             entry->valid_pages &= ~mask;
             phys_note_mapping_change_locked( frame, entry->pfn / (phys_pool.frame_size / page_size), 0, FALSE );
         }
@@ -9185,7 +9192,7 @@ NTSTATUS gameos_notify_storage_write( UINT_PTR address, SIZE_T size )
         unsigned int hi = (min( end - frame, phys_pool.frame_size ) + page_mask) >> page_shift;
         unsigned int pages = (1u << hi) - (1u << lo);
         UINT64 key = source && source->key ? phys_pool.alias_heads[source->pfn / (phys_pool.frame_size / page_size)] : 0;
-        if (source) phys_note_mapping_writes_locked( source, pages );
+        if (source) phys_note_mapping_writes_locked( source, pages, FALSE );
         while (key)
         {
             struct phys_va_entry *entry = phys_va_slot_locked( key );

@@ -217,9 +217,10 @@ struct gameos_physical_write
  * and writes only nonzero masks. The caller must provide room for every
  * input frame. Only epoch is read from the output.
  * WRITE_HISTORY takes a GAMEOS_PHYSICAL_MAX_FRAMES-bit mask of leased
- * frames, in UINT64 words. The result is in last-write order. It may
- * report STATUS_RETRY when the epoch is zero or its history is too
- * old. Use WRITE_DELTA for those cases. */
+ * frames, in UINT64 words. The result is in last-publication order.
+ * Watch reports for a frame can share its epoch until a query observes
+ * it. The history query may report STATUS_RETRY when the epoch is zero
+ * or its history is too old. Use WRITE_DELTA for those cases. */
 struct gameos_physical_writes
 {
     UINT64 epoch;

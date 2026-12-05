@@ -4261,7 +4261,7 @@ struct xs_ww_collect
 {
     xs_direct_graphics_call call;
     struct gameos_watch_interval *iv; /* start/end in; first/count out, count ~0u on failure */
-    UINT32 n;
+    UINT32 n, chunk_size;
     LONG next;
     SRWLOCK lock;
     UINT64 *pages;
@@ -4270,6 +4270,7 @@ struct xs_ww_collect
 };
 
 #define XS_WW_CHUNK 32u
+#define XS_WW_PHYSICAL_CHUNK 64u
 
 static bool xs_ww_reserve(UINT64 **pages, UINT32 *cap, UINT32 need)
 {
@@ -4298,10 +4299,10 @@ static void CALLBACK xs_ww_collect_proc(PTP_CALLBACK_INSTANCE instance, void *co
 
     for (;;)
     {
-        UINT32 lo = ((UINT32)InterlockedIncrement(&c->next) - 1u) * XS_WW_CHUNK, hi, i, r;
+        UINT32 lo = ((UINT32)InterlockedIncrement(&c->next) - 1u) * c->chunk_size, hi, i, r;
         UINT64 cur;
         if (lo >= c->n) break;
-        hi = min(c->n, lo + XS_WW_CHUNK);
+        hi = min(c->n, lo + c->chunk_size);
         nlocal = 0;
         for (i = lo; i < hi; ++i) c->iv[i].first = c->iv[i].count = 0;
         i = lo;
@@ -4409,9 +4410,13 @@ bool xs_watch_parallel_enabled(void)
 
 static void xs_ww_dispatch(struct xs_ww_collect *c, bool parallel)
 {
-    UINT32 chunks = (c->n + XS_WW_CHUNK - 1) / XS_WW_CHUNK, i;
+    UINT32 chunks, i;
     PTP_WORK work = NULL;
 
+    /* A large journal-only pass needs no copied page array. Use all
+     * 64 ABI intervals to amortize sampling and taking the VM lock. */
+    c->chunk_size = c->journal_only && c->n >= 256 ? XS_WW_PHYSICAL_CHUNK : XS_WW_CHUNK;
+    chunks = (c->n + c->chunk_size - 1) / c->chunk_size;
     if (parallel && chunks > 1 && (work = CreateThreadpoolWork(xs_ww_collect_proc, c, NULL)))
         for (i = 1; i < min(chunks, 8u); ++i) SubmitThreadpoolWork(work);
     xs_ww_collect_proc(NULL, c, NULL);

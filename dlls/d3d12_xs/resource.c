@@ -1091,6 +1091,12 @@ static void transient_alloc_locked(struct xs_device *dev, UINT64 alloc_sz,
         {
             UINT32 next_q = (cur_q + 1u) & 3u;
             UINT64 need = dev->transient_q_fence[next_q];
+
+            if (dev->transient_writes[next_q])
+            {
+                SleepConditionVariableSRW(&dev->transient_write_idle, &dev->stage_lock, INFINITE, 0);
+                continue;
+            }
             if (need && dev->transient_fence && retries < 1
                     && ID3D12Fence_GetCompletedValue(dev->transient_fence) < need)
             {
@@ -1210,6 +1216,7 @@ void xs_queue_stage_check(struct xs_device *dev, struct xs_cmd_list *const *list
  * and the mirror slots (descriptor heap slots). */
 static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_device *dev,
         D3D12_GPU_VIRTUAL_ADDRESS key_va, const void *src_ptr, UINT64 byte_size);
+static bool xs_hash128_guarded(void *dst, const void *src, UINT64 len, struct xs_h128 *out);
 static inline LONG64 xs_stage_timing_begin(void)
 {
     static __thread struct xs_ft_sampler timing;
@@ -1226,15 +1233,26 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring(struct xs_device 
     return r;
 }
 
+#define XS_STAGE_LARGE_SNAPSHOT (256u * 1024u)
+
+static inline struct xs_h128 xs_stage_snapshot_key(struct xs_h128 hash, UINT64 avail, UINT64 size)
+{
+    hash.lo ^= avail * 0x517cc1b727220a95ull;
+    hash.hi ^= size * 0x9e3779b97f4a7c15ull;
+    return hash;
+}
+
 static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_device *dev,
         D3D12_GPU_VIRTUAL_ADDRESS key_va, const void *src_ptr, UINT64 byte_size)
 {
     UINT64 copy_sz, avail, alloc_sz, dst_off = 0;
-    UINT64 h_lo = 0, h_hi = 0;
+    struct xs_h128 hash = {0};
     UINT32 cache_slot, q = 0, q_gen = 0;
+    bool large, hashed = false;
 
     copy_sz = byte_size ? byte_size : 65536;
     if (copy_sz > 8ull * 1024 * 1024) copy_sz = 8ull * 1024 * 1024;
+    large = copy_sz >= XS_STAGE_LARGE_SNAPSHOT;
     cache_slot = (UINT32)((((key_va >> 6) ^ (key_va >> 16) ^ (copy_sz >> 4)) & ((XS_STAGE_CACHE_SIZE / 4u) - 1u)) * 4u);
 
     /* XS_STAGE_FAST=1 (experiment, OFF by default): reuse the snapshot of a range that was already hashed since the
@@ -1269,11 +1287,10 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_devic
 
     avail = readable_bytes_at(src_ptr, copy_sz);
 
-    if (avail)
+    if (avail && !large)
     {
-        struct xs_h128 h = xs_hash128(NULL, src_ptr, avail);
-        h_lo = h.lo ^ (avail * 0x517cc1b727220a95ull);
-        h_hi = h.hi ^ (copy_sz * 0x9e3779b97f4a7c15ull);
+        hash = xs_stage_snapshot_key(xs_hash128(NULL, src_ptr, avail), avail, copy_sz);
+        hashed = true;
     }
 
     xs_stage_lock(dev);
@@ -1288,6 +1305,26 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_devic
         xs_stage_unlock(dev);
         return zero_va;
     }
+    if (large)
+    {
+        UINT32 w;
+
+        /* There is no reason to read a new source twice. Compare its hash
+         * before allocation only when the address and extent may hit. */
+        for (w = 0; w < 4u; ++w)
+        {
+            const struct xs_stage_cache_entry *ce = &dev->stage_cache[cache_slot + w];
+
+            if (ce->xbox_va != key_va || ce->byte_size != copy_sz || ce->quarter >= 4
+                    || ce->wrap_gen != dev->transient_q_gen[ce->quarter]) continue;
+            xs_stage_unlock(dev);
+            if ((hashed = xs_hash128_guarded(NULL, src_ptr, avail, &hash)))
+                hash = xs_stage_snapshot_key(hash, avail, copy_sz);
+            xs_stage_lock(dev);
+            break;
+        }
+    }
+    if (hashed)
     {
         UINT32 w;
         for (w = 0; w < 4u; ++w)
@@ -1295,7 +1332,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_devic
             struct xs_stage_cache_entry *ce = &dev->stage_cache[cache_slot + w];
             if (ce->quarter < 4 && ce->wrap_gen == dev->transient_q_gen[ce->quarter]
                     && ce->xbox_va == key_va && ce->byte_size == copy_sz
-                    && ce->hash_lo == h_lo && ce->hash_hi == h_hi)
+                    && ce->hash_lo == hash.lo && ce->hash_hi == hash.hi)
             {
                 D3D12_GPU_VIRTUAL_ADDRESS hit_va = ce->host_va;
                 xs_transient_touch(dev, ce->quarter);
@@ -1309,7 +1346,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_devic
     }
     alloc_sz = (copy_sz + 255ull) & ~255ull;
     if (alloc_sz > (dev->transient_size >> 2) - 4096) alloc_sz = (dev->transient_size >> 2) - 4096;
-    if (alloc_sz >= 262144ull)
+    if (alloc_sz >= XS_STAGE_LARGE_SNAPSHOT)
     {
         static LONG s_big_cnt = 0;
         LONG n = InterlockedIncrement(&s_big_cnt);
@@ -1319,9 +1356,37 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_devic
     }
     transient_alloc_locked(dev, alloc_sz, &dst_off, &q, &q_gen);
     if (avail > alloc_sz) avail = alloc_sz;
-    memcpy(dev->transient_ptr + dst_off, src_ptr, (SIZE_T)avail);
-    if (avail < copy_sz && copy_sz <= alloc_sz)
-        memset(dev->transient_ptr + dst_off + avail, 0, (SIZE_T)(copy_sz - avail));
+    if (large)
+    {
+        BYTE *dst = dev->transient_ptr + dst_off;
+        bool copied;
+
+        /* Reserve the bytes under the ring lock, then let other producers
+         * allocate and publish while we fill this slot. A wrap waits for
+         * the writer as well as the GPU. */
+        ++dev->transient_writes[q];
+        xs_stage_unlock(dev);
+        copied = xs_hash128_guarded(dst, src_ptr, avail, &hash);
+        if (!copied) memset(dst, 0, (SIZE_T)alloc_sz);
+        else if (avail < copy_sz && copy_sz <= alloc_sz)
+            memset(dst + avail, 0, (SIZE_T)(copy_sz - avail));
+        xs_stage_lock(dev);
+        xs_transient_touch(dev, q);
+        if (!--dev->transient_writes[q]) WakeAllConditionVariable(&dev->transient_write_idle);
+        if (!copied)
+        {
+            InterlockedIncrement(&dev->stage_n_fault);
+            xs_stage_unlock(dev);
+            return dev->transient_gpu_va + dst_off;
+        }
+        hash = xs_stage_snapshot_key(hash, avail, copy_sz);
+    }
+    else
+    {
+        memcpy(dev->transient_ptr + dst_off, src_ptr, (SIZE_T)avail);
+        if (avail < copy_sz && copy_sz <= alloc_sz)
+            memset(dev->transient_ptr + dst_off + avail, 0, (SIZE_T)(copy_sz - avail));
+    }
     {
         D3D12_GPU_VIRTUAL_ADDRESS out_va = dev->transient_gpu_va + dst_off;
         UINT32 w, victim = cache_slot;
@@ -1342,8 +1407,8 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_devic
             struct xs_stage_cache_entry *ce = &dev->stage_cache[victim];
             ce->xbox_va = key_va;
             ce->byte_size = copy_sz;
-            ce->hash_lo = h_lo;
-            ce->hash_hi = h_hi;
+            ce->hash_lo = hash.lo;
+            ce->hash_hi = hash.hi;
             ce->host_va = out_va;
             ce->wrap_gen = q_gen;
             ce->quarter = q;

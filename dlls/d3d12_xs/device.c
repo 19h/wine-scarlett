@@ -4540,6 +4540,7 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     InitializeCriticalSection(&dev->sched_lock);
     InitializeCriticalSection(&dev->desc_lock);
     InitializeCriticalSection(&dev->pool_lock);
+    InitializeConditionVariable(&dev->transient_write_idle);
     dev->mem_pools[0].heap_flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
     dev->mem_pools[1].heap_flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
     dev->mem_pools[XS_MEM_POOL_UPLOAD].heap_flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;

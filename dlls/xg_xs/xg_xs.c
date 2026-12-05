@@ -63,7 +63,7 @@ BOOL __cdecl XGWineGetDetileParams(void *computer, struct xg_detile_params *para
     if (sw->dim != XG_RESOURCE_DIMENSION_TEXTURE2D || sw->depth_or_array != 1 || sw->samples != 1
             || sw->thick || sw->is_xor || !sw->block_log2 || mip->IsMipTail
             || mip->SwizzleMode < XG_SWIZZLE_MODE_256B_S || mip->SwizzleMode > XG_SWIZZLE_MODE_VAR_R
-            || sw->mip_tail_x[0] || sw->mip_tail_y[0] || sw->pat_z[0]
+            || sw->mip_tail_x[0] || sw->mip_tail_y[0] || sw->table->pat_z[0]
             || (sw->bpe != 4 && sw->bpe != 8 && sw->bpe != 16)
             || !sw->tile_w || sw->tile_w > 256 || !sw->tile_h || sw->tile_h > 256
             || (sw->tile_w & (sw->tile_w - 1)) || (sw->tile_h & (sw->tile_h - 1)))
@@ -86,8 +86,8 @@ BOOL __cdecl XGWineGetDetileParams(void *computer, struct xg_detile_params *para
     if (params->offset > c->layout.SizeBytes || params->bytes > c->layout.SizeBytes - params->offset)
         return FALSE;
     memset(params->offsets, 0, sizeof(params->offsets));
-    for (i = 0; i < sw->tile_w; ++i) params->offsets[i] = sw->pat_x[i] / 4;
-    for (i = 0; i < sw->tile_h; ++i) params->offsets[256 + i] = sw->pat_y[i] / 4;
+    for (i = 0; i < sw->tile_w; ++i) params->offsets[i] = sw->table->pat_x[i] / 4;
+    for (i = 0; i < sw->tile_h; ++i) params->offsets[256 + i] = sw->table->pat_y[i] / 4;
     return TRUE;
 }
 

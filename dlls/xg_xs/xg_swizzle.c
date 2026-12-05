@@ -411,7 +411,7 @@ static const UINT16 g_xor_patterns[2][12][5][16][3] =
     },
 };
 
-static void build_non_xor_lut(struct xg_plane_swizzle *swiz, UINT32 kind, UINT32 bpe_log2, UINT32 block_log2)
+static void build_non_xor_lut(struct xg_swizzle_table *table, UINT32 kind, UINT32 bpe_log2, UINT32 block_log2)
 {
     UINT32 axis_bits[3][16];
     UINT32 axis_len[3] = {0, 0, 0};
@@ -450,30 +450,29 @@ static void build_non_xor_lut(struct xg_plane_swizzle *swiz, UINT32 kind, UINT32
         }
     }
 
-    swiz->pat_mask_x = swiz->pat_mask_y = swiz->pat_mask_z = 0;
-    for (c = 0; c < (1u << axis_len[0]) && c < ARRAY_SIZE(swiz->pat_x); ++c)
+    for (c = 0; c < (1u << axis_len[0]) && c < ARRAY_SIZE(table->pat_x); ++c)
     {
         UINT32 v = 0;
         for (i = 0; i < axis_len[0]; ++i)
             if ((c >> i) & 1u) v |= 1u << axis_bits[0][i];
-        swiz->pat_x[c] = v;
-        swiz->pat_mask_x |= v;
+        table->pat_x[c] = v;
+        table->pat_mask_x |= v;
     }
-    for (c = 0; c < (1u << axis_len[1]) && c < ARRAY_SIZE(swiz->pat_y); ++c)
+    for (c = 0; c < (1u << axis_len[1]) && c < ARRAY_SIZE(table->pat_y); ++c)
     {
         UINT32 v = 0;
         for (i = 0; i < axis_len[1]; ++i)
             if ((c >> i) & 1u) v |= 1u << axis_bits[1][i];
-        swiz->pat_y[c] = v;
-        swiz->pat_mask_y |= v;
+        table->pat_y[c] = v;
+        table->pat_mask_y |= v;
     }
-    for (c = 0; c < (1u << axis_len[2]) && c < ARRAY_SIZE(swiz->pat_z); ++c)
+    for (c = 0; c < (1u << axis_len[2]) && c < ARRAY_SIZE(table->pat_z); ++c)
     {
         UINT32 v = 0;
         for (i = 0; i < axis_len[2]; ++i)
             if ((c >> i) & 1u) v |= 1u << axis_bits[2][i];
-        swiz->pat_z[c] = v;
-        swiz->pat_mask_z |= v;
+        table->pat_z[c] = v;
+        table->pat_mask_z |= v;
     }
 }
 
@@ -487,6 +486,72 @@ static UINT64 eval_xor_offset(const UINT16 pat[16][3], UINT32 bits, UINT32 x, UI
         out |= (UINT64)(popcount_u32(parity) & 1u) << i;
     }
     return out;
+}
+
+struct xg_swizzle_table_entry
+{
+    INIT_ONCE init;
+    struct xg_swizzle_table table;
+};
+
+static struct xg_swizzle_table_entry plain_tables[3][3][5]; /* Kind, block size, element size. */
+static struct xg_swizzle_table_entry xor_tables[2][12][5]; /* Hardware, family, element size. */
+static const struct xg_swizzle_table empty_table;
+
+static void build_xor_lut(struct xg_swizzle_table *table, const UINT16 pat[16][3], UINT32 block_log2)
+{
+    UINT32 bit, x, shift;
+    UINT16 x_prefix[25] = {0};
+
+    for (bit = 1; bit < ARRAY_SIZE(table->pat_x); bit <<= 1)
+    {
+        UINT32 mask = eval_xor_offset(pat, block_log2, bit, 0, 0);
+
+        for (x = 0; x < bit; ++x)
+            table->pat_x[bit + x] = table->pat_x[x] ^ mask;
+    }
+
+    /* A step changes every bit through the lowest set bit of the next
+     * coordinate. The column delta starts at the tile width's bit. */
+    for (bit = 0; bit < ARRAY_SIZE(x_prefix) - 1; ++bit)
+        x_prefix[bit + 1] = x_prefix[bit] ^ eval_xor_offset(pat, block_log2, 1u << bit, 0, 0);
+    for (bit = 0; bit < ARRAY_SIZE(table->xor_y_step); ++bit)
+    {
+        table->xor_y_step[bit] = eval_xor_offset(pat, block_log2, 0, (2u << bit) - 1, 0);
+        for (shift = 0; shift < ARRAY_SIZE(table->xor_tile_x_step); ++shift)
+            table->xor_tile_x_step[shift][bit] = x_prefix[shift + bit + 1] ^ x_prefix[shift];
+    }
+}
+
+static const struct xg_swizzle_table *get_swizzle_table(const struct xg_plane_swizzle *swiz, UINT32 bpe_log2)
+{
+    struct xg_swizzle_table_entry *entry;
+    UINT32 kind = swiz->thick ? 2 : swizzle_is_display(swiz->swizzle);
+    const UINT16 (*pat)[3] = NULL;
+    BOOL pending;
+
+    if (swiz->is_xor)
+    {
+        if (swiz->xor_family < 0) return &empty_table;
+        /* Each XOR family selects a single tile block size. */
+        entry = &xor_tables[swiz->is_series_x][swiz->xor_family][bpe_log2];
+        pat = g_xor_patterns[swiz->is_series_x][swiz->xor_family][bpe_log2];
+    }
+    else
+    {
+        if (swiz->samples != 1) return &empty_table;
+        entry = &plain_tables[kind][(swiz->block_log2 - 8) / 4][bpe_log2];
+    }
+
+    if (!InitOnceBeginInitialize(&entry->init, 0, &pending, NULL))
+        return NULL;
+    if (pending)
+    {
+        if (pat) build_xor_lut(&entry->table, pat, swiz->block_log2);
+        else build_non_xor_lut(&entry->table, kind, bpe_log2, swiz->block_log2);
+        InitOnceComplete(&entry->init, 0, NULL);
+    }
+    return &entry->table;
 }
 
 static UINT32 compute_mip_count(XG_RESOURCE_DIMENSION dim, UINT32 w, UINT32 h, UINT32 d)
@@ -841,36 +906,8 @@ HRESULT xg_compute_plane_layout(XG_RESOURCE_DIMENSION dim, UINT32 width, UINT32 
             swiz->first_tail_mip = first_tail_mip;
             swiz->slice_size = plane->SliceSizeBytes;
             swiz->is_xor = swizzle_is_xor(swizzle);
-            if (swiz->is_xor)
-            {
-                UINT32 bit, x;
-                swiz->xor_family = swizzle_xor_family(swizzle, thick);
-                if (swiz->xor_family >= 0)
-                {
-                    const UINT16 (*pat)[3] = g_xor_patterns[is_series_x][swiz->xor_family][bpe_log2];
-                    swiz->pat_x[0] = 0;
-                    for (bit = 1; bit < bw; bit <<= 1)
-                    {
-                        UINT32 mask = eval_xor_offset(pat, block_log2, bit, 0, 0);
-                        for (x = 0; x < bit; ++x)
-                            swiz->pat_x[bit + x] = swiz->pat_x[x] ^ mask;
-                    }
-                    /* Each output bit is linear in the input bits. For a step
-                     * from n to n+1, the changed input bits extend through
-                     * the lowest set bit of n+1. The equations use 16 bits. */
-                    for (bit = 0; bit < ARRAY_SIZE(swiz->xor_y_step); ++bit)
-                    {
-                        UINT32 changed = (2u << bit) - 1;
-                        swiz->xor_tile_x_step[bit] = eval_xor_offset(pat, block_log2, changed * bw, 0, 0);
-                        swiz->xor_y_step[bit] = eval_xor_offset(pat, block_log2, 0, changed, 0);
-                    }
-                }
-            }
-            else if (samples == 1)
-            {
-                UINT32 kind = thick ? 2u : (swizzle_is_display(swizzle) ? 1u : 0u);
-                build_non_xor_lut(swiz, kind, bpe_log2, block_log2);
-            }
+            if (swiz->is_xor) swiz->xor_family = swizzle_xor_family(swizzle, thick);
+            if (!(swiz->table = get_swizzle_table(swiz, bpe_log2))) return E_FAIL;
         }
     }
 
@@ -1112,7 +1149,8 @@ UINT64 xg_texel_offset_bytes(const XG_PLANE_LAYOUT *plane, const struct xg_plane
                     swiz->block_log2, sx, sy, z);
         }
 
-        return base + (swiz->pat_x[sx % swiz->tile_w] | swiz->pat_y[sy % swiz->tile_h] | swiz->pat_z[z_in]);
+        return base + (swiz->table->pat_x[sx % swiz->tile_w] | swiz->table->pat_y[sy % swiz->tile_h]
+                | swiz->table->pat_z[z_in]);
     }
 }
 
@@ -1168,12 +1206,13 @@ HRESULT xg_offset_to_coord(const XG_PLANE_LAYOUT *plane, const struct xg_plane_s
             if (!swiz->is_xor)
             {
                 UINT32 xi = 0, yi = 0, zi = 0;
-                UINT32 bx_bits = within & swiz->pat_mask_x;
-                UINT32 by_bits = within & swiz->pat_mask_y;
-                UINT32 bz_bits = within & swiz->pat_mask_z;
-                for (xi = 0; xi < swiz->tile_w && swiz->pat_x[xi] != bx_bits; ++xi) {}
-                for (yi = 0; yi < swiz->tile_h && swiz->pat_y[yi] != by_bits; ++yi) {}
-                for (zi = 0; zi < swiz->tile_d && swiz->pat_z[zi] != bz_bits; ++zi) {}
+                const struct xg_swizzle_table *table = swiz->table;
+                UINT32 bx_bits = within & table->pat_mask_x;
+                UINT32 by_bits = within & table->pat_mask_y;
+                UINT32 bz_bits = within & table->pat_mask_z;
+                for (xi = 0; xi < swiz->tile_w && table->pat_x[xi] != bx_bits; ++xi) {}
+                for (yi = 0; yi < swiz->tile_h && table->pat_y[yi] != by_bits; ++yi) {}
+                for (zi = 0; zi < swiz->tile_d && table->pat_z[zi] != bz_bits; ++zi) {}
                 x = bx * swiz->tile_w + xi;
                 y = by * swiz->tile_h + yi;
                 z_in = swiz->thick ? (slice * swiz->tile_d + zi) : slice;
@@ -1248,6 +1287,7 @@ HRESULT xg_offset_to_coord(const XG_PLANE_LAYOUT *plane, const struct xg_plane_s
 
 static UINT32 xg_copy_run(const struct xg_plane_swizzle *swiz, UINT32 bpe)
 {
+    const UINT32 *offsets = swiz->table->pat_x;
     UINT32 bit, run = 1;
 
     if (bpe > 16 || (bpe & (bpe - 1)))
@@ -1255,12 +1295,12 @@ static UINT32 xg_copy_run(const struct xg_plane_swizzle *swiz, UINT32 bpe)
 
     /* A run needs the low X bits in byte order, and no other X bit
      * may affect those address bits. Both LUTs are XOR-linear in X. */
-    while (run < swiz->tile_w && run < 8 && run * bpe < 32 && swiz->pat_x[run] == run * bpe)
+    while (run < swiz->tile_w && run < 8 && run * bpe < 32 && offsets[run] == run * bpe)
         run <<= 1;
     while (run > 1)
     {
         for (bit = run; bit < swiz->tile_w; bit <<= 1)
-            if (swiz->pat_x[bit] & (run * bpe - 1))
+            if (offsets[bit] & (run * bpe - 1))
                 break;
         if (bit == swiz->tile_w)
             break;
@@ -1361,6 +1401,7 @@ HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_
         UINT32 bw = swiz->tile_w;
         UINT32 bh = swiz->tile_h;
         UINT32 w_shift = ctz_u32(bw), h_shift = ctz_u32(bh);
+        const struct xg_swizzle_table *table = swiz->table;
         UINT32 first_bx = tx >> w_shift, first_el = tx & (bw - 1);
         UINT32 pitch_blocks = ml->PaddedWidthElements >> w_shift;
         UINT32 bpe_log2 = ctz_u32(bpe);
@@ -1394,7 +1435,7 @@ HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_
                 UINT32 sy = y + ty;
                 UINT32 by = sy >> h_shift;
                 UINT64 row_block_base = slice_base + (((UINT64)by * pitch_blocks) << swiz->block_log2);
-                UINT32 y_pat = xor_pat ? 0u : (swiz->pat_y[sy & (bh - 1)] | swiz->pat_z[z_in]);
+                UINT32 y_pat = xor_pat ? 0u : (table->pat_y[sy & (bh - 1)] | table->pat_z[z_in]);
                 BYTE *lin_row = lin_slice + (UINT64)y * row_pitch;
                 UINT32 column_xor = first_x;
                 UINT32 bx = first_bx, first = first_el;
@@ -1405,7 +1446,7 @@ HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_
                     UINT32 term = xor_pat ? row_xor ^ column_xor : y_pat;
                     BYTE *tile = tiled + row_block_base + ((UINT64)bx << swiz->block_log2);
                     BYTE *linear = lin_row + (UINT64)x * bpe;
-                    const UINT32 *offsets = swiz->pat_x + first;
+                    const UINT32 *offsets = table->pat_x + first;
                     UINT32 run = max_run;
 
                     /* A mip-tail offset or row XOR can break byte order. */
@@ -1420,10 +1461,10 @@ HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_
                         case 16: copy_tile_span(linear, tile, offsets, term, count, 16, run, detile); break;
                         default: copy_tile_runs(linear, tile, offsets, term, count, bpe, 1, detile); break;
                     }
-                    if (xor_pat) column_xor ^= swiz->xor_tile_x_step[ctz_u32((bx + 1) | 0x8000u)];
+                    if (xor_pat) column_xor ^= table->xor_tile_x_step[w_shift][ctz_u32((bx + 1) | 0x8000u)];
                     x += count;
                 }
-                if (xor_pat) row_xor ^= swiz->xor_y_step[ctz_u32((sy + 1) | 0x8000u)];
+                if (xor_pat) row_xor ^= table->xor_y_step[ctz_u32((sy + 1) | 0x8000u)];
             }
         }
     }

@@ -416,7 +416,8 @@ struct xs_mesh_batch_shader
 bool xs_spirv_compile_mesh_batch(const struct xs_fssm_program *prog, const struct xs_root_sig *rs,
         UINT32 a8_rt_mask, const struct xs_mesh_batch_shader *batch, struct xs_spirv_result *out);
 
-#define XS_COMPUTE_BATCH_GROUPS 2048u
+#define XS_COMPUTE_BATCH_GROUP_BITS 11u
+#define XS_COMPUTE_BATCH_GROUPS (1u << XS_COMPUTE_BATCH_GROUP_BITS)
 bool xs_spirv_compile_compute_batch(const struct xs_fssm_program *prog, const struct xs_root_sig *rs,
         UINT32 a8_rt_mask, struct xs_spirv_result *out);
 

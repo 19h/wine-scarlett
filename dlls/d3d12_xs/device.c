@@ -581,8 +581,8 @@ static void xs_root_sig_init_compute_batch(struct xs_root_sig *rs, const void *b
     if (!rs->dev->compute_batch_signature || rs->has_root_descs || !rs->num_desc_tables || !rs->params
             || rs->num_params >= ARRAY_SIZE(params) || rs->total_user_data_dwords > 62)
         return;
-    words = rs->desc_table_pc_offset / sizeof(UINT32) + rs->num_desc_tables + 1;
-    if (words > 64 || FAILED(xs_host_D3D12CreateVersionedRootSignatureDeserializer(blob, size,
+    words = rs->desc_table_pc_offset / sizeof(UINT32) + rs->num_desc_tables;
+    if (words > 63 || FAILED(xs_host_D3D12CreateVersionedRootSignatureDeserializer(blob, size,
             &IID_ID3D12VersionedRootSignatureDeserializer, (void **)&deserializer))) return;
     if (SUCCEEDED(ID3D12VersionedRootSignatureDeserializer_GetRootSignatureDescAtVersion(
             deserializer, D3D_ROOT_SIGNATURE_VERSION_1_0, &source)))

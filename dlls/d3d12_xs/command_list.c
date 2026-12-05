@@ -1987,11 +1987,11 @@ static bool xs_cl_emit_compute_batch(struct xs_cmd_list *cl, UINT x, UINT y, UIN
 {
     const struct xs_pso *pso = cl->cur_pso;
     const struct xs_root_sig *rs = cl->cur_cmp_rs;
-    UINT32 snapshot[64] = {0}, *record;
+    UINT32 snapshot[64] = {0}, *group_map;
     D3D12_DISPATCH_ARGUMENTS *args;
     ID3D12PipelineState *pipeline;
     ID3D12Resource *upload;
-    UINT i, stride, group, offset;
+    UINT i, stride, group, offset, record;
     UINT64 va;
 
     if (!cl->dev->compute_batch_signature || !pso || !pso->is_compute || !rs || pso->rs != rs || !cl->alloc
@@ -2017,19 +2017,13 @@ static bool xs_cl_emit_compute_batch(struct xs_cmd_list *cl, UINT x, UINT y, UIN
     }
 
     args = cl->compute_batch.args;
-    if (args && cl->compute_batch.pso == pso && x <= XS_COMPUTE_BATCH_GROUPS - cl->compute_batch.groups)
-    {
-        record = cl->compute_batch.records + cl->compute_batch.groups * stride;
-        TRACE("Appended %u groups to compute dispatch at %u.\n", x, cl->compute_batch.groups);
-        cl->compute_batch.groups += x;
-    }
-    else
+    if (!args || cl->compute_batch.pso != pso || x > XS_COMPUTE_BATCH_GROUPS - cl->compute_batch.groups)
     {
         xs_cl_close_compute_batch(cl);
-        if (!(args = xs_cmd_alloc_indirect_upload(cl->alloc, 256 + XS_COMPUTE_BATCH_GROUPS * stride * sizeof(UINT32),
+        if (!(args = xs_cmd_alloc_indirect_upload(cl->alloc, 256 + XS_COMPUTE_BATCH_GROUPS * (1 + stride) * sizeof(UINT32),
                 &va, &upload, &offset))) return false;
         *args = (D3D12_DISPATCH_ARGUMENTS){x, 1, 1};
-        record = (UINT32 *)((BYTE *)args + 256);
+        cl->compute_batch.group_map = (UINT32 *)((BYTE *)args + 256);
         ID3D12GraphicsCommandList6_SetComputeRootSignature(cl->host_cl, rs->compute_batch_rs);
         for (i = 0; i < rs->num_params; ++i)
         {
@@ -2047,18 +2041,21 @@ static bool xs_cl_emit_compute_batch(struct xs_cmd_list *cl, UINT x, UINT y, UIN
         if (cl->cur_gfx_rs) cl->gfx_roots_clobbered = true;
         cl->bound_host_pso = NULL;
         cl->compute_batch.args = args;
-        cl->compute_batch.records = record;
         cl->compute_batch.pso = pso;
-        cl->compute_batch.groups = x;
+        cl->compute_batch.groups = cl->compute_batch.dispatches = 0;
         TRACE("Started compute dispatch batch with %u groups.\n", x);
     }
-    /* A record belongs to the physical workgroup. All of its invocations
-     * see the same guest table indices and original group number. */
-    for (group = 0; group < x; ++group, record += stride)
-    {
-        snapshot[stride - 1] = group;
-        memcpy(record, snapshot, stride * sizeof(UINT32));
-    }
+    else TRACE("Appended %u groups to compute dispatch at %u.\n", x, cl->compute_batch.groups);
+
+    /* Each group names a dispatch's root record and carries its guest X
+     * coordinate. Keep the records after the fixed-size group map. */
+    group_map = cl->compute_batch.group_map + cl->compute_batch.groups;
+    record = XS_COMPUTE_BATCH_GROUPS + cl->compute_batch.dispatches * stride;
+    memcpy(cl->compute_batch.group_map + record, snapshot, stride * sizeof(UINT32));
+    for (group = 0; group < x; ++group)
+        group_map[group] = (record << XS_COMPUTE_BATCH_GROUP_BITS) | group;
+    cl->compute_batch.groups += x;
+    ++cl->compute_batch.dispatches;
     return true;
 }
 

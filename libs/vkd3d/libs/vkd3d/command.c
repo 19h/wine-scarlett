@@ -7556,6 +7556,7 @@ static void d3d12_command_queue_destroy_op(struct vkd3d_cs_op_data *op)
     switch (op->opcode)
     {
         case VKD3D_CS_OP_WAIT:
+        case VKD3D_CS_OP_WAIT_ON_CPU:
             d3d12_fence_decref(op->u.wait.fence);
             break;
 
@@ -8663,23 +8664,49 @@ static HRESULT d3d12_command_queue_flush_ops_locked(struct d3d12_command_queue *
             switch (op->opcode)
             {
                 case VKD3D_CS_OP_WAIT:
+                case VKD3D_CS_OP_WAIT_ON_CPU:
+                {
+                    bool wait_on_cpu = op->opcode == VKD3D_CS_OP_WAIT_ON_CPU;
+                    uint64_t value = op->u.wait.value;
+
                     fence = op->u.wait.fence;
                     vkd3d_mutex_lock(&fence->mutex);
-                    if (op->u.wait.value > fence->max_pending_value)
+                    if (value > (wait_on_cpu ? fence->value : fence->max_pending_value))
                     {
                         uint64_t last_waited_value = fence->last_waited_value;
 
                         vkd3d_mutex_unlock(&fence->mutex);
                         d3d12_command_queue_delete_aux_ops(queue, i);
-                        if (op->u.wait.value <= last_waited_value)
+                        if (!wait_on_cpu && op->u.wait.value <= last_waited_value)
                             ERR("Waiting on a value already waited on by a fence (%p %"PRIx64" <= %"PRIx64").  "
                                 "This application probably requires Vulkan timeline semaphores to work correctly.\n",
                                 fence, op->u.wait.value, last_waited_value);
                         vkd3d_mutex_lock(&queue->op_mutex);
-                        return d3d12_command_queue_fixup_after_flush_locked(queue);
+                        hr = d3d12_command_queue_fixup_after_flush_locked(queue);
+                        if (wait_on_cpu && SUCCEEDED(hr))
+                        {
+                            bool submitted;
+
+                            /* The worker can release the handoff while this
+                             * queue is being added to the blocked list. */
+                            vkd3d_mutex_lock(&fence->mutex);
+                            submitted = fence->value >= value;
+                            vkd3d_mutex_unlock(&fence->mutex);
+                            if (submitted)
+                            {
+                                vkd3d_mutex_unlock(&queue->op_mutex);
+                                hr = d3d12_device_flush_blocked_queues(queue->device);
+                                vkd3d_mutex_lock(&queue->op_mutex);
+                            }
+                        }
+                        return hr;
                     }
-                    d3d12_command_queue_wait_locked(queue, fence, op->u.wait.value);
+                    if (wait_on_cpu)
+                        vkd3d_mutex_unlock(&fence->mutex);
+                    else
+                        d3d12_command_queue_wait_locked(queue, fence, value);
                     break;
+                }
 
                 case VKD3D_CS_OP_SIGNAL:
                     d3d12_command_queue_signal(queue, op->u.signal.fence, op->u.signal.value);
@@ -8829,6 +8856,12 @@ VkQueue vkd3d_acquire_vk_queue(ID3D12CommandQueue *queue)
     return vk_queue;
 }
 
+VkQueue vkd3d_acquire_vk_queue_after_handoff(ID3D12CommandQueue *queue)
+{
+    /* The ready fence has fired. Pending ops are expected behind the handoff. */
+    return vkd3d_queue_acquire(impl_from_ID3D12CommandQueue(queue)->vkd3d_queue);
+}
+
 void vkd3d_release_vk_queue(ID3D12CommandQueue *queue)
 {
     struct d3d12_command_queue *d3d12_queue = impl_from_ID3D12CommandQueue(queue);
@@ -8864,6 +8897,52 @@ HRESULT vkd3d_queue_signal_on_cpu(ID3D12CommandQueue *iface, ID3D12Fence *fence_
 done:
     vkd3d_mutex_unlock(&command_queue->op_mutex);
     return hr;
+}
+
+/* Reserve a position in the D3D12 queue for a Vulkan presentation blit.
+ * Later D3D12 operations stay queued until DXGI has submitted the blit. */
+HRESULT vkd3d_queue_present_source(ID3D12CommandQueue *iface, ID3D12Resource *source,
+        D3D12_RESOURCE_STATES state, ID3D12Fence *ready_iface, ID3D12Fence *submitted_iface,
+        uint64_t value, VkImage *image, VkImageLayout *layout)
+{
+    struct d3d12_command_queue *queue = impl_from_ID3D12CommandQueue(iface);
+    struct d3d12_resource *resource = unsafe_impl_from_ID3D12Resource(source);
+    struct d3d12_fence *ready = unsafe_impl_from_ID3D12Fence(ready_iface);
+    struct d3d12_fence *submitted = unsafe_impl_from_ID3D12Fence(submitted_iface);
+    struct vkd3d_cs_op_data ops[] = {
+        {.opcode = VKD3D_CS_OP_SIGNAL_ON_CPU, .u.signal = {ready, value}},
+        {.opcode = VKD3D_CS_OP_WAIT_ON_CPU, .u.wait = {submitted, value}},
+    };
+    VkPipelineStageFlags stages;
+    VkAccessFlags access;
+    bool start, flushed = false;
+    HRESULT hr;
+
+    if (queue->desc.Type != D3D12_COMMAND_LIST_TYPE_DIRECT || !resource || resource->device != queue->device
+            || resource->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || resource->desc.SampleDesc.Count != 1 || resource->desc.DepthOrArraySize != 1
+            || resource->desc.MipLevels != 1 || resource->format->vk_format != VK_FORMAT_R8G8B8A8_UNORM
+            || (resource->flags & (VKD3D_RESOURCE_EXTERNAL | VKD3D_RESOURCE_PUBLIC_FLAGS
+                    | VKD3D_RESOURCE_LINEAR_TILING))
+            || !is_valid_resource_state(state)
+            || !vk_barrier_parameters_from_d3d12_resource_state(state, 0, resource,
+                    queue->vkd3d_queue->vk_queue_flags, &queue->device->vk_info, &access, &stages, layout, queue->device))
+        return DXGI_ERROR_UNSUPPORTED;
+
+    *image = resource->u.vk_image;
+    vkd3d_mutex_lock(&queue->op_mutex);
+    start = !queue->op_queue.count && !queue->is_flushing;
+    if (!d3d12_command_queue_op_array_append(&queue->op_queue, ARRAY_SIZE(ops), ops))
+    {
+        vkd3d_mutex_unlock(&queue->op_mutex);
+        return E_OUTOFMEMORY;
+    }
+    d3d12_fence_incref(ready);
+    d3d12_fence_incref(submitted);
+    if (start && FAILED(hr = d3d12_command_queue_flush_ops_locked(queue, &flushed)))
+        ERR("Failed to flush presentation handoff, hr %s.\n", debugstr_hresult(hr));
+    vkd3d_mutex_unlock(&queue->op_mutex);
+    return S_OK;
 }
 
 BOOL vkd3d_queue_supports_sparse_buffers(ID3D12CommandQueue *iface)

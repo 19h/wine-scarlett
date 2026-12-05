@@ -433,6 +433,7 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
 {
     enum { MAX_BUFFERS = 33, RUN = 64, WARMUP = 4, PASSES = 24 };
     const bool tail = !strcmp(mode, "--upload-fullscan-batch-tail");
+    const bool holes = !strcmp(mode, "--upload-fullscan-batch-holes");
     const UINT count = tail ? MAX_BUFFERS : 16;
     const UINT span = tail ? 768 * 1024 : 1536 * 1024;
     const UINT bytes = count * span;
@@ -486,6 +487,9 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
     CHECK(METHOD(list, 9, close_fn)(list));
 
     CHECK(ID3D12Resource_Map(result, 0, NULL, (void **)&actual));
+    if (holes)
+        for (i = 0; i < count; ++i)
+            EXPECT(VirtualProtect(data[i] + span / 2, PAGE, PAGE_NOACCESS, &old_protection));
     EXPECT(QueryPerformanceFrequency(&frequency));
     if (getenv("XS_WATCH_TRAFFIC"))
     {
@@ -496,12 +500,20 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
     {
         if (pass == PASSES + 1)
         {
+            UINT offset = span / 2 + (holes ? 10 : 1) * PAGE;
+
+            if (holes)
+                for (i = 1; i < 10; i += 2)
+                    EXPECT(VirtualProtect(data[0] + span / 2 + i * PAGE, PAGE, PAGE_NOACCESS, &old_protection));
             EXPECT(VirtualProtect(data[0] + span / 2, PAGE, PAGE_NOACCESS, &old_protection));
-            memset(data[0] + span / 2 + PAGE, pass, RUN);
-            memset(expected + span / 2 + PAGE, pass, RUN);
+            memset(data[0] + offset, pass, RUN);
+            memset(expected + offset, pass, RUN);
         }
         if (pass == PASSES + 2)
         {
+            if (holes)
+                for (i = 1; i < 10; i += 2)
+                    EXPECT(VirtualProtect(data[0] + span / 2 + i * PAGE, PAGE, PAGE_READWRITE, &old_protection));
             EXPECT(VirtualProtect(data[0] + span / 2, PAGE, PAGE_READWRITE, &old_protection));
             memset(data[0] + span / 2, pass, RUN);
             memset(expected + span / 2, pass, RUN);
@@ -510,8 +522,16 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
         {
             UINT offset = ((i * 17 + pass * 13) % (span / PAGE)) * PAGE + PAGE - RUN;
 
+            if (holes && offset / PAGE == span / (2 * PAGE)) offset += PAGE;
             memset(data[i] + offset, pass, RUN);
             memset(expected + i * span + offset, pass, RUN);
+        }
+        if (holes)
+        {
+            UINT offset = 64 * 1024 - RUN;
+
+            memset(data[0] + offset, pass, 2 * RUN);
+            memset(expected + offset, pass, 2 * RUN);
         }
         QueryPerformanceCounter(&before);
         METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
@@ -1124,6 +1144,7 @@ int main(int argc, char **argv)
     const bool remap = argc == 2 && (!strcmp(argv[1], "--remap") || !strcmp(argv[1], "--remap-fallback")
             || !strcmp(argv[1], "--remap-timing") || !strcmp(argv[1], "--remap-small"));
     const bool full_scan_batch = argc == 2 && (!strcmp(argv[1], "--upload-fullscan-batch")
+            || !strcmp(argv[1], "--upload-fullscan-batch-holes")
             || !strcmp(argv[1], "--upload-fullscan-batch-tail"));
     const bool upload = argc == 2 && (!strcmp(argv[1], "--upload-fragments") || !strcmp(argv[1], "--upload-contiguous")
             || !strcmp(argv[1], "--upload-single") || !strcmp(argv[1], "--upload-idle-slot") || !strcmp(argv[1], "--upload-page-tails")

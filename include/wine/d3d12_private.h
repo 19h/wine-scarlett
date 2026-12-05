@@ -35,6 +35,7 @@ typedef void (CDECL *wine_d3d12_set_scarlett_descriptor_table)(ID3D12GraphicsCom
 
 #define WINE_D3D12_SCARLETT_SPIRV_GENERATOR 0x58534332u /* XSC2 */
 #define WINE_D3D12_SCARLETT_HOST_TABLE_BASE_SPEC_ID 0x5853u
+#define WINE_D3D12_MESH_BATCH_VIEW_COUNT 64u
 
 struct wine_d3d12_uniform_buffer_limits
 {

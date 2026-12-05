@@ -19,6 +19,7 @@ typedef HRESULT (WINAPI *committed_fn)(void *, const D3D12_HEAP_PROPERTIES *, D3
 typedef void (WINAPI *copy_fn)(void *, const D3D12_TEXTURE_COPY_LOCATION *, UINT, UINT, UINT,
         const D3D12_TEXTURE_COPY_LOCATION *, const D3D12_BOX *);
 typedef HRESULT (WINAPI *close_fn)(void *);
+typedef HRESULT (WINAPI *reset_fn)(void *, void *, void *);
 typedef void (WINAPI *submit_fn)(void *, UINT, void *const *);
 typedef HRESULT (WINAPI *fence_fn)(void *, UINT64, D3D12_FENCE_FLAGS, REFIID, void **);
 typedef HRESULT (WINAPI *signal_fn)(void *, ID3D12Fence *, UINT64);
@@ -26,6 +27,154 @@ typedef HRESULT (__cdecl *create_comp_fn)(const void *, void **);
 typedef ULONG (__cdecl *release_comp_fn)(void *);
 typedef HRESULT (__cdecl *layout_fn)(void *, XG_RESOURCE_LAYOUT *);
 typedef HRESULT (__cdecl *tile_fn)(void *, void *, UINT32, UINT32, const void *, UINT32, UINT32);
+
+static int initialize_placed_images(struct xs_cmd_queue *queue, struct xs_cmd_list *list,
+        struct xs_cmd_alloc *allocator, ID3D12Fence *fence, HANDLE finished)
+{
+    HRESULT hr;
+
+    /* Establish initial layouts through the real upload path before
+     * recording the consumer list. */
+    CHECK(METHOD(list, 9, close_fn)(list));
+    METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
+    CHECK(METHOD(queue, 16, signal_fn)(queue, fence, 1));
+    CHECK(ID3D12Fence_SetEventOnCompletion(fence, 1, finished));
+    if (WaitForSingleObject(finished, 5000) != WAIT_OBJECT_0) return 5;
+    CHECK(ID3D12CommandAllocator_Reset(allocator->host_alloc));
+    CHECK(METHOD(list, 10, reset_fn)(list, allocator, NULL));
+    return 0;
+}
+
+static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished)
+{
+    enum { TEXTURES = 16, MIPS = 5, PASSES = 16, WARMUP = 4 };
+    const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
+    const D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1 };
+    const D3D12_RESOURCE_DESC guest = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = 511, .Height = 257,
+            .DepthOrArraySize = 1, .MipLevels = MIPS, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc.Count = 1,
+            .Layout = 0x105};
+    D3D12_RESOURCE_DESC host = guest, buffer = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Height = 1,
+            .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[MIPS];
+    UINT rows[MIPS], i, mip, pass, row, byte;
+    UINT64 row_size[MIPS], size, stride, guest_size;
+    struct xs_resource *textures[TEXTURES], *readback;
+    struct xs_device *device;
+    struct xs_cmd_queue *queue;
+    struct xs_cmd_list *list;
+    BYTE *tiled[TEXTURES], *linear, *output;
+    XG_RESOURCE_LAYOUT layout;
+    void *allocator, *computer;
+    LARGE_INTEGER before, after, frequency;
+    LONGLONG ticks = 0;
+    DWORD old_protection;
+    ID3D12Fence *fence;
+    HRESULT hr;
+
+    CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
+            NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
+    CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
+    CHECK(METHOD(device, 9, allocator_fn)(device, 0, GUID_EXPORT(IID_ID3D12CommandAllocator), &allocator));
+    CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL, GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&list));
+    CHECK(METHOD(device, 36, fence_fn)(device, 0, D3D12_FENCE_FLAG_NONE, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
+    CHECK(((create_comp_fn)GetProcAddress(xg, "XGCreateTextureComputer"))(&guest, &computer));
+    CHECK(METHOD(computer, 2, layout_fn)(computer, &layout));
+    guest_size = (layout.SizeBytes + 65535) & ~65535ull;
+    host.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    ID3D12Device2_GetCopyableFootprints(device->host_dev, &host, 0, MIPS, 0, footprints, rows, row_size, &size);
+    if (!size) return 2;
+    stride = (size + 511) & ~511ull;
+    buffer.Width = stride * TEXTURES;
+    if (!(linear = VirtualAlloc(NULL, buffer.Width, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))) return 3;
+    CHECK(METHOD(device, 27, committed_fn)(device, &heap, 0, &buffer,
+            D3D12_RESOURCE_STATE_COPY_DEST, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&readback));
+
+    for (i = 0; i < TEXTURES; ++i)
+    {
+        if (!(tiled[i] = VirtualAlloc(NULL, guest_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))) return 3;
+        CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)tiled[i], &guest, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&textures[i]));
+        if (!textures[i]->host_res || !textures[i]->is_tiled) return 4;
+    }
+    if (initialize_placed_images(queue, list, allocator, fence, finished)) return 5;
+    for (i = 0; i < TEXTURES; ++i)
+    {
+        for (mip = 0; mip < MIPS; ++mip)
+        {
+            D3D12_TEXTURE_COPY_LOCATION src = {.pResource = (ID3D12Resource *)textures[i],
+                    .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = mip};
+            D3D12_TEXTURE_COPY_LOCATION dst = {.pResource = (ID3D12Resource *)readback,
+                    .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = footprints[mip]};
+
+            dst.PlacedFootprint.Offset += i * stride;
+            METHOD(list, 16, copy_fn)(list, &dst, 0, 0, 0, &src, NULL);
+        }
+    }
+    CHECK(METHOD(list, 9, close_fn)(list));
+    CHECK(ID3D12Resource_Map(readback->host_res, 0, NULL, (void **)&output));
+    QueryPerformanceFrequency(&frequency);
+    for (pass = 0; pass < PASSES + 2; ++pass)
+    {
+        if (pass == PASSES && !VirtualProtect(tiled[0], guest_size, PAGE_NOACCESS, &old_protection)) return 4;
+        if (pass == PASSES + 1 && !VirtualProtect(tiled[0], guest_size, PAGE_READWRITE, &old_protection)) return 4;
+        for (i = 0; i < TEXTURES; ++i)
+        {
+            if (pass == PASSES && !i) continue;
+            for (mip = 0; mip < MIPS; ++mip)
+            {
+                BYTE *base = linear + i * stride + footprints[mip].Offset;
+                UINT pitch = footprints[mip].Footprint.RowPitch;
+
+                for (row = 0; row < rows[mip]; ++row)
+                {
+                    if (pass) base[row * pitch] ^= 0x71;
+                    else for (byte = 0; byte < row_size[mip]; ++byte)
+                        base[row * pitch + byte] = (i * 43 + mip * 29 + row * 13 + byte * 7) ^ (byte >> 3);
+                }
+                CHECK(METHOD(computer, 8, tile_fn)(computer, tiled[i], 0, mip, base, pitch, 0));
+            }
+            textures[i]->cpu_dirty = true;
+        }
+        QueryPerformanceCounter(&before);
+        METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
+        QueryPerformanceCounter(&after);
+        if (pass >= WARMUP && pass < PASSES) ticks += after.QuadPart - before.QuadPart;
+        CHECK(METHOD(queue, 16, signal_fn)(queue, fence, pass + 2));
+        CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass + 2, finished));
+        if (WaitForSingleObject(finished, 5000) != WAIT_OBJECT_0) return 5;
+        if (pass < PASSES - 1) continue;
+        for (i = 0; i < TEXTURES; ++i)
+            for (mip = 0; mip < MIPS; ++mip)
+                for (row = 0; row < rows[mip]; ++row)
+                {
+                    UINT64 offset = i * stride + footprints[mip].Offset + row * footprints[mip].Footprint.RowPitch;
+
+                    if (memcmp(linear + offset, output + offset, row_size[mip]))
+                    {
+                        fprintf(stderr, "Pass %u, texture %u, mip %u, row %u differ.\n", pass, i, mip, row);
+                        return 6;
+                    }
+                }
+    }
+
+    printf("%u textures and %u mips matched through loss and return of CPU access, %.3f ms per CPU submit over %u updates\n",
+            TEXTURES, MIPS, 1000.0 * ticks / frequency.QuadPart / (PASSES - WARMUP), PASSES - WARMUP);
+    ID3D12Resource_Unmap(readback->host_res, 0, NULL);
+    ID3D12Fence_Release(fence);
+    IUnknown_Release((IUnknown *)list);
+    IUnknown_Release((IUnknown *)allocator);
+    IUnknown_Release((IUnknown *)readback);
+    for (i = 0; i < TEXTURES; ++i)
+    {
+        IUnknown_Release((IUnknown *)textures[i]);
+        VirtualFree(tiled[i], 0, MEM_RELEASE);
+    }
+    METHOD(computer, 1, release_comp_fn)(computer);
+    IUnknown_Release((IUnknown *)queue);
+    IUnknown_Release((IUnknown *)device);
+    VirtualFree(linear, 0, MEM_RELEASE);
+    return 0;
+}
 
 int main(int argc, char **argv)
 {
@@ -51,7 +200,15 @@ int main(int argc, char **argv)
     HANDLE finished = CreateEventW(NULL, FALSE, FALSE, NULL);
     HRESULT hr;
 
-    if (!dll || !xg || !finished || argc != 4) return 2;
+    if (!dll || !xg || !finished) return 2;
+    if (argc == 2 && !strcmp(argv[1], "--batch"))
+    {
+        int result = batch_parity(dll, xg, finished);
+
+        CloseHandle(finished);
+        return result;
+    }
+    if (argc != 4) return 2;
     expect_gpu = atoi(argv[3]) != 0;
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
@@ -85,6 +242,10 @@ int main(int argc, char **argv)
     CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)tiled, &guest, D3D12_RESOURCE_STATE_COPY_SOURCE,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&texture));
     if (!texture->host_res || !texture->is_tiled) return 6;
+    CHECK(METHOD(device, 36, fence_fn)(device, 0, D3D12_FENCE_FLAG_NONE,
+            GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
+    if (getenv("XS_TEST_DETILE_RETRY")) queue->detile_failed_recording = true;
+    if (initialize_placed_images(queue, list, allocator, fence, finished)) return 7;
 
     buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     buffer.Width = size;
@@ -101,12 +262,9 @@ int main(int argc, char **argv)
     printf("guest size %llu, resource size %llu, VA count %u, dirty %d, queue type %u\n",
             (unsigned long long)layout.SizeBytes, (unsigned long long)texture->size_bytes,
             device->va_count, texture->cpu_dirty, queue->m_Type);
-    if (getenv("XS_TEST_DETILE_RETRY")) queue->detile_failed_recording = true;
     METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
-    CHECK(METHOD(device, 36, fence_fn)(device, 0, D3D12_FENCE_FLAG_NONE,
-            GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
-    CHECK(METHOD(queue, 16, signal_fn)(queue, fence, 1));
-    CHECK(ID3D12Fence_SetEventOnCompletion(fence, 1, finished));
+    CHECK(METHOD(queue, 16, signal_fn)(queue, fence, 2));
+    CHECK(ID3D12Fence_SetEventOnCompletion(fence, 2, finished));
     if (WaitForSingleObject(finished, 15000) != WAIT_OBJECT_0) return 7;
     CHECK(ID3D12Resource_Map(readback->host_res, 0, NULL, (void **)&output));
     for (i = 0; i < rows; ++i)

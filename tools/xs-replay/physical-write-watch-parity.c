@@ -117,6 +117,69 @@ static int test_sparse_probe(graphics_call call)
     return 0;
 }
 
+static int test_write_history(graphics_call call)
+{
+    const ULONG header = offsetof(struct gameos_physical_writes, frames);
+    struct gameos_physical_mapping_index index = {0};
+    struct gameos_physical_alias lease = {0};
+    struct write_sample sample = {.frame_count = 2}, history = {0};
+    ULONG_PTR count = 2, pfns[2];
+    UINT64 notice[2] = {0, 1}, epoch, before_wrap;
+    UINT32 first, second, i;
+    BYTE *data;
+
+    CHECK((data = VirtualAlloc(NULL, 2 * FRAME, MEM_RESERVE, PAGE_READWRITE)));
+    CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == 2);
+    CHECK(MapUserPhysicalPages(data, 2, pfns));
+    lease.address = (UINT_PTR)data;
+    lease.size = 2 * FRAME;
+    CHECK(!call(GAMEOS_ACQUIRE_PHYSICAL_ALIAS, &lease, sizeof(lease), NULL, 0));
+    first = sample.frames[0].frame = pfns[0] / PAGES_PER_FRAME;
+    second = sample.frames[1].frame = pfns[1] / PAGES_PER_FRAME;
+    index.frames[first / 64] |= 1ull << (first % 64);
+    index.frames[second / 64] |= 1ull << (second % 64);
+    CHECK(call(GAMEOS_QUERY_PHYSICAL_WRITE_HISTORY, index.frames, sizeof(index.frames),
+            &history, header + sizeof(history.frames)));
+    CHECK(!query(call, &sample));
+    epoch = history.epoch = sample.epoch;
+    notice[0] = (UINT_PTR)data + 3 * PAGE;
+    CHECK(!call(GAMEOS_NOTIFY_STORAGE_WRITE, notice, sizeof(notice), NULL, 0));
+    notice[0] = (UINT_PTR)data + FRAME + PAGE;
+    CHECK(!call(GAMEOS_NOTIFY_STORAGE_WRITE, notice, sizeof(notice), NULL, 0));
+    notice[0] = (UINT_PTR)data + 9 * PAGE;
+    CHECK(!call(GAMEOS_NOTIFY_STORAGE_WRITE, notice, sizeof(notice), NULL, 0));
+    CHECK(call(GAMEOS_QUERY_PHYSICAL_WRITE_HISTORY, index.frames, sizeof(index.frames),
+            &history, header + sizeof(history.frames[0])) && history.epoch == epoch);
+    CHECK(!call(GAMEOS_QUERY_PHYSICAL_WRITE_HISTORY, index.frames, sizeof(index.frames),
+            &history, header + sizeof(history.frames)));
+    CHECK(history.frame_count == 2 && history.frames[0].frame == second && history.frames[0].pages == (1 << 1)
+            && history.frames[1].frame == first && history.frames[1].pages == ((1 << 3) | (1 << 9)));
+    before_wrap = history.epoch;
+    CHECK(!call(GAMEOS_QUERY_PHYSICAL_WRITE_HISTORY, index.frames, sizeof(index.frames), &history, header));
+    CHECK(!history.frame_count && history.epoch == before_wrap);
+    index.frames[second / 64] &= ~(1ull << (second % 64));
+    history.epoch = epoch;
+    CHECK(!call(GAMEOS_QUERY_PHYSICAL_WRITE_HISTORY, index.frames, sizeof(index.frames),
+            &history, header + sizeof(history.frames[0])));
+    CHECK(history.epoch == before_wrap && history.frame_count == 1 && history.frames[0].frame == first
+            && history.frames[0].pages == ((1 << 3) | (1 << 9)));
+
+    for (i = 0; i < 4096; ++i) CHECK(!call(GAMEOS_NOTIFY_STORAGE_WRITE, notice, sizeof(notice), NULL, 0));
+    CHECK(!call(GAMEOS_QUERY_PHYSICAL_WRITE_HISTORY, index.frames, sizeof(index.frames),
+            &history, header + sizeof(history.frames[0])));
+    CHECK(history.frame_count == 1 && history.frames[0].frame == first && history.frames[0].pages == (1 << 9));
+    CHECK(!call(GAMEOS_NOTIFY_STORAGE_WRITE, notice, sizeof(notice), NULL, 0));
+    history.epoch = before_wrap;
+    CHECK(call(GAMEOS_QUERY_PHYSICAL_WRITE_HISTORY, index.frames, sizeof(index.frames),
+            &history, header + sizeof(history.frames[0])) && history.epoch == before_wrap);
+    sample.epoch = before_wrap;
+    CHECK(!query(call, &sample) && sample.frames[0].pages == (1 << 9) && !sample.frames[1].pages);
+    CHECK(!call(GAMEOS_RELEASE_PHYSICAL_ALIAS, &lease, sizeof(lease), NULL, 0));
+    CHECK(VirtualFree(data, 0, MEM_RELEASE) && FreeUserPhysicalPages(GetCurrentProcess(), &count, pfns));
+    puts("Physical write history retained independent epochs, masks and membership through wraparound");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     graphics_call call = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
@@ -133,6 +196,7 @@ int main(int argc, char **argv)
 
     CHECK(call);
     if (argc == 2 && !strcmp(argv[1], "--sparse-probe")) return test_sparse_probe(call);
+    if (argc == 2 && !strcmp(argv[1], "--write-history")) return test_write_history(call);
     CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == 2);
     CHECK(!test_watch_slices(call));
     CHECK((guest = VirtualAlloc(NULL, 2 * FRAME, MEM_RESERVE, PAGE_READWRITE)));

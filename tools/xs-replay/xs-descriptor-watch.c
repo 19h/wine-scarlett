@@ -3,6 +3,7 @@
  * XS_WATCH_TIMING=1 enables per-submit timing for the descriptor timing modes.
  * Append --bound to --paged-rewrite or --paged-staged-distinct to include
  * the backend's flush of a bound heap in the fenced submit timing.
+ * --paged-history-limit checks descriptor reuse above the history cap.
  * --api-writes, --api-writes-identity and --api-writes-paged time the
  * out-of-line CBV API and CPU submit. --distinct writes each slot once.
  * --copy-records uses CopyDescriptorsSimple with inline CBV sources. */
@@ -769,7 +770,8 @@ int main(int argc, char **argv)
     const bool staged_rewrite = staged_distinct || (argc == 2 && !strcmp(argv[1], "--paged-staged-rewrite"));
     const bool staged = staged_rewrite || (argc == 2 && !strcmp(argv[1], "--paged-staged"));
     const bool scattered = argc == 2 && !strcmp(argv[1], "--paged-scattered");
-    const bool overflow = argc == 2 && !strcmp(argv[1], "--paged-overflow");
+    const bool at_history_limit = argc == 2 && !strcmp(argv[1], "--paged-history-limit");
+    const bool overflow = at_history_limit || (argc == 2 && !strcmp(argv[1], "--paged-overflow"));
     const bool rewrite = paged_rewrite || staged_rewrite || (argc == 2 && !strcmp(argv[1], "--rewrite"));
     const bool paged = api_paged || va_churn || paged_rewrite || scattered || overflow || staged
             || (argc == 2 && !strcmp(argv[1], "--paged-timing"));
@@ -796,7 +798,7 @@ int main(int argc, char **argv)
                     : timing ? PAGES * PAGE_SLOTS : 2 * PAGE_SLOTS,
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     const unsigned int first_slot = paged ? XS_DESC_RING_BASE + 20 * (1u << XS_DESC_PAGE_SHIFT) : 0;
-    const unsigned int page_count = overflow ? 640 : timing ? PAGES : 2;
+    const unsigned int page_count = at_history_limit ? 2304 : overflow ? 640 : timing ? PAGES : 2;
     const unsigned int end_slot = first_slot + page_count * PAGE_SLOTS;
     const UINT32 distant_count = va_gap_many ? 4 : va_gap ? 1 : 0;
     const UINT32 far_offset = 2 * churn_offset;
@@ -960,11 +962,11 @@ int main(int argc, char **argv)
                         == (host_page << XS_DESC_PAGE_SHIFT) + ACTIVE - 1);
                 EXPECT(heap->pool_touch[host_page - XS_DESC_RING_PAGE0] == device->dbg_present_count);
             }
-            if (scattered)
+            if (scattered || overflow)
             {
-                for (page = 0; page < PAGES; ++page)
+                for (page = 0; page < page_count; ++page)
                 {
-                    unsigned int start = page_slot(first_slot, page, true);
+                    unsigned int start = page_slot(first_slot, page, scattered);
                     unsigned int host = heap->ring_pt[start >> XS_DESC_PAGE_SHIFT];
 
                     EXPECT(host >= XS_DESC_RING_PAGE0);
@@ -975,6 +977,28 @@ int main(int argc, char **argv)
                 }
             }
             if (pass == WARMUP) puts("descriptor watch warmup complete");
+        }
+        if (overflow) printf("Watched %u pages, retained %u of %u committed history blocks\n",
+                page_count, heap->watch_pages_used, heap->watch_page_count);
+        if (at_history_limit)
+        {
+            const unsigned int cold_slot = end_slot + 2 * PAGE_SLOTS;
+            const D3D12_CONSTANT_BUFFER_VIEW_DESC cbv = {va, 256};
+
+            if (heap->watch_page_limit) EXPECT(!heap->watch_page_map[cold_slot / PAGE_SLOTS]);
+            METHOD(device, 17, cbv_fn)(device, &cbv, handle(heap, cold_slot));
+            EXPECT(heap->entries[cold_slot].kind == XS_DESC_CBV);
+            memset((void *)handle(heap, cold_slot).ptr, 0, heap->xbox_inc);
+            device->dbg_present_count += 50;
+            if (submit(queue, list, fence, done, PASSES + 2)) return 2;
+            EXPECT(heap->entries[cold_slot].kind == XS_DESC_EMPTY);
+            if (heap->watch_page_limit) EXPECT(!heap->watch_page_map[cold_slot / PAGE_SLOTS]);
+
+            write_view(heap, cold_slot, va + 256, false);
+            device->dbg_present_count += 50;
+            if (submit(queue, list, fence, done, PASSES + 3)) return 2;
+            EXPECT(heap->entries[cold_slot].staged_host_va == first->host_va + 256);
+            puts("Empty uncached block cleared a host view and published a following write");
         }
         if (bound)
             printf("Bound heap submit and fence averaged %.3f ms over %d warm passes\n",
@@ -1046,11 +1070,13 @@ int main(int argc, char **argv)
         }
         if (scattered)
         {
+            enum { EXTRA_PAGES = 1800 };
             unsigned int extra = first_slot + 2048 * PAGE_SLOTS;
 
             /* Fill more than the history can retain, without exhausting
              * the host descriptor page pool. */
-            for (page = 0; page < 520; ++page)
+            EXPECT(extra + EXTRA_PAGES * PAGE_SLOTS <= heap_desc.NumDescriptors);
+            for (page = 0; page < EXTRA_PAGES; ++page)
                 write_view(heap, extra + page * PAGE_SLOTS, va, false);
             if (submit(queue, list, fence, done, PASSES + 2)) return 2;
 
@@ -1080,7 +1106,7 @@ int main(int argc, char **argv)
             EXPECT(!heap->ring_pt[xpage]);
 
             write_view(heap, first_slot, va + (first_slot % ACTIVE) * 256, false);
-            if (submit(queue, list, fence, done, PASSES + 2)) return 2;
+            if (submit(queue, list, fence, done, PASSES + (at_history_limit ? 4 : 2))) return 2;
             host_page = heap->ring_pt[xpage];
             EXPECT(host_page && host_page != old_page);
             for (slot = first_slot; slot < first_slot + ACTIVE; ++slot)

@@ -384,7 +384,8 @@ HRESULT xg_offset_to_coord(const XG_PLANE_LAYOUT *plane, const struct xg_plane_s
 
 HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_swizzle *swiz,
         void *tiled_base, UINT32 subresource, void *linear_data,
-        UINT32 row_pitch, UINT32 slice_pitch, bool detile, UINT32 first_row, UINT32 end_row);
+        UINT32 row_pitch, UINT32 slice_pitch, bool detile, UINT32 first_row, UINT32 end_row,
+        UINT64 tiled_origin, UINT64 tiled_size);
 
 typedef HRESULT (CDECL *xg_copy_texture_rows_fn)(void *, void *, UINT32, const void *, UINT32, UINT32, UINT32, UINT32);
 

@@ -466,6 +466,17 @@ static inline void xs_ft_add(enum xs_ft_kind k, LONG64 t0)
 }
 
 #define XS_FT_SAMPLE_BITS 5u
+#define XS_FT_RECORDING_SHARDS 32u
+
+/* Recording threads share a frame report, but need not update a single
+ * cache line on every draw or staged view. Collisions still count exactly. */
+struct DECLSPEC_ALIGN(64) xs_ft_recording_shard
+{
+    LONG64 ticks[2];
+    LONG calls[2];
+};
+extern struct xs_ft_recording_shard xs_ft_recording[XS_FT_RECORDING_SHARDS];
+
 struct xs_ft_sampler
 {
     UINT32 ordinal, seed, sample;
@@ -497,9 +508,12 @@ static inline LONG64 xs_ft_sample_begin(enum xs_ft_kind kind, struct xs_ft_sampl
 
 static inline void xs_ft_sample_end(enum xs_ft_kind kind, LONG64 start)
 {
+    UINT32 tid = GetCurrentThreadId(), slot = kind == XS_FT_DRAW ? 0 : 1;
+    struct xs_ft_recording_shard *shard = &xs_ft_recording[((tid >> 2) ^ (tid >> 7)) & (XS_FT_RECORDING_SHARDS - 1)];
+
     if (start)
-        __atomic_fetch_add(&xs_ft_ticks[kind], (xs_ft_now() - start) * xs_ft_sample_period(kind), __ATOMIC_RELAXED);
-    InterlockedIncrement(&xs_ft_calls[kind]);
+        __atomic_fetch_add(&shard->ticks[slot], (xs_ft_now() - start) * xs_ft_sample_period(kind), __ATOMIC_RELAXED);
+    __atomic_fetch_add(&shard->calls[slot], 1, __ATOMIC_RELAXED);
 }
 
 struct xs_gp_rec { UINT64 epoch; LONG64 t_submit; };

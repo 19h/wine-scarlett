@@ -89,6 +89,21 @@ static DXGI_FORMAT pick_swapchain_format(DXGI_FORMAT src_fmt)
 
 LONG64 xs_ft_ticks[XS_FT_COUNT];
 LONG   xs_ft_calls[XS_FT_COUNT];
+struct xs_ft_recording_shard xs_ft_recording[XS_FT_RECORDING_SHARDS];
+
+static void xs_ft_take(enum xs_ft_kind kind, LONG64 *ticks, LONG *calls)
+{
+    UINT32 i, slot = kind == XS_FT_DRAW ? 0 : 1;
+
+    *ticks = __atomic_exchange_n(&xs_ft_ticks[kind], 0, __ATOMIC_SEQ_CST);
+    *calls = InterlockedExchange(&xs_ft_calls[kind], 0);
+    if (kind == XS_FT_DRAW || kind == XS_FT_STAGE)
+        for (i = 0; i < XS_FT_RECORDING_SHARDS; ++i)
+        {
+            *ticks += __atomic_exchange_n(&xs_ft_recording[i].ticks[slot], 0, __ATOMIC_RELAXED);
+            *calls += __atomic_exchange_n(&xs_ft_recording[i].calls[slot], 0, __ATOMIC_RELAXED);
+        }
+}
 
 static void wait_queue_fence(ID3D12Fence *fence, UINT64 val, HANDLE ev)
 {
@@ -696,6 +711,8 @@ static void xs_frame_stat(struct xs_cmd_queue *pq)
     LONG64 now;
     char buf[1536];
     int o = 0, k;
+    LONG64 t;
+    LONG c;
     LONG i, n;
     double ms;
 
@@ -709,8 +726,7 @@ static void xs_frame_stat(struct xs_cmd_queue *pq)
     {
         for (k = 0; k < XS_FT_COUNT && o < (int)sizeof(buf) - 64; ++k)
         {
-            LONG64 t = __atomic_exchange_n(&xs_ft_ticks[k], 0, __ATOMIC_SEQ_CST);
-            LONG c = InterlockedExchange(&xs_ft_calls[k], 0);
+            xs_ft_take(k, &t, &c);
             if (c)
             {
                 UINT32 period = k == XS_FT_DRAW || k == XS_FT_STAGE ? xs_ft_sample_period(k) : 1u;
@@ -773,7 +789,7 @@ static void xs_frame_stat(struct xs_cmd_queue *pq)
     }
     else
     {
-        for (k = 0; k < XS_FT_COUNT; ++k) { __atomic_exchange_n(&xs_ft_ticks[k], 0, __ATOMIC_SEQ_CST); InterlockedExchange(&xs_ft_calls[k], 0); }
+        for (k = 0; k < XS_FT_COUNT; ++k) xs_ft_take(k, &t, &c);
     }
     s_last = now;
     s_last_frame = pq->present_count;

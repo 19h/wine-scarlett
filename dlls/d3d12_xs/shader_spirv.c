@@ -8020,7 +8020,7 @@ static void emit_vop_sdwa(struct spv_ctx *c, const struct xs_gfx10_inst *in, boo
     }
 }
 
-static bool can_group_wide_buffer_rows(const struct xs_gfx10_inst *in, UINT32 remaining)
+static bool can_group_buffer_rows(const struct xs_gfx10_inst *in, UINT32 remaining)
 {
     UINT32 i;
 
@@ -10545,17 +10545,19 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
         {
             UINT32 words[4], k, n = 1, wide_slot = 0;
             enum prov_kind kind = PROV_NONE;
+            bool indexed_rows;
+
             if (in->op == 0x0du) n = 2;
             else if (in->op == 0x0fu) n = 3;
             else if (in->op == 0x0eu) n = 4;
-            if ((c->a8_rt_mask & XS_SHADER_WIDE_BUFFER_SRV) && n == 4 && slot_meta
-                    && in->idxen && !in->offen && !(in->offset & 15) && bp && !bp->has_addr_offset
-                    && (in->soffset == 128u || in->soffset == GFX10_OP_NULL))
+            indexed_rows = n == 4 && in->idxen && !in->offen && !(in->offset & 15) && bp && !bp->has_addr_offset
+                    && (in->soffset == 128u || in->soffset == GFX10_OP_NULL);
+            if ((c->a8_rt_mask & XS_SHADER_WIDE_BUFFER_SRV) && indexed_rows && slot_meta)
                 wide_slot = emit_heap_desc_idx(c, in->sbase, &kind);
             if (wide_slot && kind == PROV_HEAP_SRV)
             {
                 bool non_uniform = bp->dyn_idx_var && !get_fixed_desc_idx(c, in->sbase);
-                bool grouped = can_group_wide_buffer_rows(in, remaining);
+                bool grouped = can_group_buffer_rows(in, remaining);
                 UINT32 args[3] = {wide_slot, byte_off, slot_meta};
                 UINT32 fn = ensure_wide_buffer_srv(c, non_uniform, grouped);
                 UINT32 result = emit_fn_call_n(c, grouped ? c->t_wide_buffer_rows : c->t_v4u32, fn, 3, args);
@@ -10574,6 +10576,22 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
                     return 3;
                 }
                 for (k = 0; k < 4; ++k) words[k] = emit_extract(c, c->t_u32, result, k);
+            }
+            else if (c->prog->stage == XS_STAGE_CS && indexed_rows && can_group_buffer_rows(in, remaining)
+                    && (bp->kind == PROV_HEAP_SRV || (bp->kind == PROV_DESC_TABLE
+                    && resolve_table_desc_kind_impl(c, bp->root_slot, bp->static_offset_descs, true) == PROV_HEAP_SRV)))
+            {
+                UINT32 rows[12], i;
+
+                /* The three rows share one descriptor and byte base; each dword
+                 * still reads its own wrapping address through the scalar view. */
+                emit_buffer_read_dwords(c, in->sbase, byte_off, ARRAY_SIZE(rows), rows);
+                for (i = 0; i < 3; ++i)
+                {
+                    c->cur_pc = in[i].pc_dword;
+                    for (k = 0; k < 4; ++k) wr_v_u32(c, in[i].vdata + k, rows[i * 4 + k]);
+                }
+                return 3;
             }
             else emit_buffer_read_dwords(c, in->sbase, byte_off, n, words);
             for (k = 0; k < n; ++k) wr_v_u32(c, in->vdata + k, words[k]);

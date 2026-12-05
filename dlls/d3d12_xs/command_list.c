@@ -3793,7 +3793,7 @@ static bool xs_cl_ensure_indirect_scratch(struct xs_cmd_list *cl, UINT64 need_by
     return true;
 }
 
-static bool xs_cl_emit_mesh_merge(struct xs_cmd_list *cl, UINT slot, UINT64 offset)
+static bool xs_cl_emit_mesh_merge(struct xs_cmd_list *cl, ID3D12PipelineState *pipeline, UINT slot, UINT64 offset)
 {
     const struct xs_indirect_job_table *job = cl->ei_batch.table;
     const struct xs_pso *pso = cl->cur_pso;
@@ -3859,7 +3859,7 @@ static bool xs_cl_emit_mesh_merge(struct xs_cmd_list *cl, UINT slot, UINT64 offs
         hr = cl->dev->set_mesh_merge_view((ID3D12GraphicsCommandList *)cl->host_cl, token, 0, srv);
     if (SUCCEEDED(hr))
     {
-        ID3D12GraphicsCommandList6_SetPipelineState(cl->host_cl, pso->mesh_merge_pso);
+        ID3D12GraphicsCommandList6_SetPipelineState(cl->host_cl, pipeline);
         ID3D12GraphicsCommandList6_ExecuteIndirect(cl->host_cl, cl->dev->mesh_merge_signature, limit,
                 cl->indirect_scratch, offset, upload, count_offset);
         cl->bound_host_pso = NULL;
@@ -3971,6 +3971,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
             && xs_device_ensure_indirect_clamp(cl->dev))
     {
         struct xs_indirect_job_table *table = NULL;
+        ID3D12PipelineState *mesh_merge_pso = NULL;
         static int window = -1;
         UINT eff_max = max_cnt;
         UINT64 cap_max = (16ull * 1024 * 1024) / stride;
@@ -3978,18 +3979,19 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
         UINT64 table_va = 0, batch_base = 0;
         UINT32 clamp_stride = stride, win_spacing = 0;
         bool regular_window = false;
-        bool merge = clamp_kind == 3u && max_cnt == 1 && !cnt && cl->dev->mesh_merge_signature
-                && cl->cur_pso && cl->cur_pso->mesh_merge_pso && cl->cur_pso->rs == cl->cur_gfx_rs
+        if (clamp_kind == 3u && max_cnt == 1 && !cnt && cl->dev->mesh_merge_signature
+                && cl->cur_pso && cl->cur_pso->rs == cl->cur_gfx_rs
                 && cl->m_Type == D3D12_COMMAND_LIST_TYPE_DIRECT && cl->alloc && !cl->indirect_predicated
                 && !cl->disabled_quad_samples
-                && !cl->dbg_bc_buf && !cl->dbg_ts_heap && !cl->dev->dump_collect && !xs_checkpoints_path();
+                && !cl->dbg_bc_buf && !cl->dbg_ts_heap && !cl->dev->dump_collect && !xs_checkpoints_path())
+            mesh_merge_pso = ReadPointerAcquire((void *const volatile *)&cl->cur_pso->mesh_merge_pso);
 
         if (window < 0)
         {
             const char *e = XS_GETENV("XS_EI_WINDOW");
             window = !e || strcmp(e, "0");
         }
-        if (!merge && window && max_cnt == 1 && !cnt)
+        if (!mesh_merge_pso && window && max_cnt == 1 && !cnt)
         {
             UINT32 observed_spacing = 0;
 
@@ -4049,7 +4051,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                 /* The earlier clamp reads this allocator-owned table on execution. */
                 cl->ei_batch.table->offsets[slot] = (aoff - batch_base) / sizeof(UINT32);
                 cl->ei_batch.table->count = slot + 1;
-                if (merge && xs_cl_emit_mesh_merge(cl, slot, offset)) return;
+                if (mesh_merge_pso && xs_cl_emit_mesh_merge(cl, mesh_merge_pso, slot, offset)) return;
                 xs_cl_prepare_graphics_roots(cl);
                 ID3D12GraphicsCommandList6_ExecuteIndirect(cl->host_cl, sig->host_sig, 1,
                         cl->indirect_scratch, offset, NULL, 0);
@@ -4098,7 +4100,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
             UINT32 pc[8];
             D3D12_RESOURCE_BARRIER pre_b[2], post_b;
             UINT pre_n = 0;
-            bool try_merge = merge && table;
+            bool try_merge = mesh_merge_pso && table;
 
             if (arg_va)
             {
@@ -4194,7 +4196,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                     TRACE("Opened indirect job table for source %p at %#I64x.\n", arg, batch_base);
                     if (try_merge)
                     {
-                        if (xs_cl_emit_mesh_merge(cl, 0, dst_off)) return;
+                        if (xs_cl_emit_mesh_merge(cl, mesh_merge_pso, 0, dst_off)) return;
                         xs_cl_prepare_graphics_roots(cl);
                     }
                 }

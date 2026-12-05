@@ -19,6 +19,7 @@
  */
 
 #include "d3d12_xs_private.h"
+#include "vkd3d.h"
 #include "wine/exception.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
@@ -877,15 +878,15 @@ static void xs_queue_dump_op_timing(struct xs_cmd_queue *q, struct xs_cmd_list *
  * (idle queues do not constrain). Used to recycle per-frame resources only after the GPU is done. */
 UINT64 xs_device_gpu_safe_epoch(struct xs_device *dev)
 {
-    UINT64 safe = (UINT64)dev->submit_epoch;
+    UINT64 safe = (UINT64)__atomic_load_n(&dev->submit_epoch, __ATOMIC_ACQUIRE);
     LONG i, n = dev->epoch_queue_count < (LONG)ARRAY_SIZE(dev->epoch_queues) ? dev->epoch_queue_count : (LONG)ARRAY_SIZE(dev->epoch_queues);
     for (i = 0; i < n; ++i)
     {
         struct xs_cmd_queue *q = dev->epoch_queues[i];
-        UINT64 done;
-        if (!q || !q->epoch_fence || !q->epoch_last) continue;
+        UINT64 done, last;
+        if (!q || !q->epoch_fence || !(last = __atomic_load_n(&q->epoch_last, __ATOMIC_ACQUIRE))) continue;
         done = ID3D12Fence_GetCompletedValue(q->epoch_fence);
-        if (done >= q->epoch_last) continue;
+        if (done >= last) continue;
         if (done < safe) safe = done;
     }
     return safe;
@@ -894,16 +895,18 @@ UINT64 xs_device_gpu_safe_epoch(struct xs_device *dev)
 
 static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs_cmd_queue *presenting);
 
-static UINT64 xs_cq_signal_epoch(struct xs_cmd_queue *q, LONG64 started)
+/* Mark the queue busy before advancing the device-wide index, so a
+ * concurrent sweep cannot count an epoch that has yet to reach the host. */
+static UINT64 xs_cq_reserve_epoch(struct xs_cmd_queue *q)
 {
-    UINT64 epoch;
-    HRESULT hr;
-
-    if (!q->epoch_fence) return 0;
     AcquireSRWLockExclusive(&q->epoch_lock);
-    epoch = (UINT64)InterlockedIncrement64(&q->dev->submit_epoch);
-    hr = ID3D12CommandQueue_Signal(q->host_queue, q->epoch_fence, epoch);
-    q->epoch_last = epoch;
+    __atomic_store_n(&q->epoch_last, ~(UINT64)0, __ATOMIC_RELEASE);
+    return (UINT64)InterlockedIncrement64(&q->dev->submit_epoch);
+}
+
+static UINT64 xs_cq_finish_epoch(struct xs_cmd_queue *q, UINT64 epoch, LONG64 started, HRESULT hr)
+{
+    __atomic_store_n(&q->epoch_last, epoch, __ATOMIC_RELEASE);
     ReleaseSRWLockExclusive(&q->epoch_lock);
     if (FAILED(hr))
     {
@@ -912,6 +915,59 @@ static UINT64 xs_cq_signal_epoch(struct xs_cmd_queue *q, LONG64 started)
     }
     xs_gp_submitted(q, epoch, started);
     return epoch;
+}
+
+static UINT64 xs_cq_signal_epoch(struct xs_cmd_queue *q, LONG64 started)
+{
+    UINT64 epoch;
+
+    if (!q->epoch_fence) return 0;
+    epoch = xs_cq_reserve_epoch(q);
+    return xs_cq_finish_epoch(q, epoch, started, ID3D12CommandQueue_Signal(q->host_queue, q->epoch_fence, epoch));
+}
+
+static BOOL CALLBACK xs_get_execute_and_signal(INIT_ONCE *once, void *param, void **context)
+{
+    PFN_vkd3d_queue_execute_and_signal *execute = param;
+
+    *execute = (void *)GetProcAddress(GetModuleHandleW(L"wined3d.dll"), "vkd3d_queue_execute_and_signal");
+    return TRUE;
+}
+
+static UINT64 xs_cq_execute_with_epoch(struct xs_cmd_queue *q, UINT count,
+        ID3D12CommandList *const *lists, LONG64 started)
+{
+    static INIT_ONCE init = INIT_ONCE_STATIC_INIT;
+    static PFN_vkd3d_queue_execute_and_signal backend_execute;
+    PFN_vkd3d_queue_execute_and_signal execute = NULL;
+    struct vkd3d_queue_fence_signal signals[VKD3D_MAX_EXECUTE_SIGNALS];
+    unsigned int signal_count = 0;
+    ID3D12Fence *transient;
+    UINT64 epoch, value;
+    HRESULT hr;
+
+    if (q->shares_host_queue && q->epoch_fence
+            && InitOnceExecuteOnce(&init, xs_get_execute_and_signal, &backend_execute, NULL))
+        execute = backend_execute;
+    if (!execute)
+    {
+        ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, count, lists);
+        xs_device_mark_transient_submitted(q->dev, q->host_queue);
+        return xs_cq_signal_epoch(q, started);
+    }
+
+    epoch = xs_cq_reserve_epoch(q);
+    if ((transient = xs_device_prepare_transient_signal(q->dev, &value)))
+        signals[signal_count++] = (struct vkd3d_queue_fence_signal){transient, value};
+    signals[signal_count++] = (struct vkd3d_queue_fence_signal){q->epoch_fence, epoch};
+    if (FAILED(hr = execute(q->host_queue, count, lists, signal_count, signals)))
+    {
+        ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, count, lists);
+        if (transient) ID3D12CommandQueue_Signal(q->host_queue, transient, value);
+        hr = ID3D12CommandQueue_Signal(q->host_queue, q->epoch_fence, epoch);
+    }
+    if (transient) ID3D12Fence_Release(transient);
+    return xs_cq_finish_epoch(q, epoch, started, hr);
 }
 
 static void xs_cq_retire_uploads(struct xs_cmd_queue *q, UINT32 slot, UINT64 epoch)
@@ -1321,12 +1377,7 @@ static void xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
         dw_total += u[i].dw_count;
         rb_total += u[i].rb_count;
     }
-    if (k)
-    {
-        ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, k, host_cls);
-        xs_device_mark_transient_submitted(q->dev, q->host_queue);
-        epoch = xs_cq_signal_epoch(q, gp_t0);
-    }
+    if (k) epoch = xs_cq_execute_with_epoch(q, k, host_cls, gp_t0);
     if (dw_total || rb_total)
     {
         struct xs_dwrite *w = q->dw_fence ? HeapAlloc(GetProcessHeap(), 0,
@@ -1716,10 +1767,12 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
                 }
                 if (s_serial) ReleaseSRWLockExclusive(&s_serial_lock);
             }
+            xs_device_mark_transient_submitted(q->dev, q->host_queue);
+            epoch = xs_cq_signal_epoch(q, gp_t0);
         }
         else
         {
-            ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, n, host_cls);
+            epoch = xs_cq_execute_with_epoch(q, n, host_cls, gp_t0);
             if (q->dev->in_3d_world && XS_GETENV("XS_REC_OPS"))
             {
                 static int s_dumped_devlost = 0;
@@ -1748,8 +1801,6 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
                 }
             }
         }
-        xs_device_mark_transient_submitted(q->dev, q->host_queue);
-        epoch = xs_cq_signal_epoch(q, gp_t0);
     }
     if (lists) xs_queue_defer_writes(q, lists, count, epoch);
     if (lists) xs_queue_stage_check(q->dev, lists, count);

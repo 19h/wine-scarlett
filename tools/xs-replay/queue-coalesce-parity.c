@@ -1,5 +1,6 @@
 /* Check fence and label ordering across two Scarlett queues. */
 #include "d3d12_xs_private.h"
+#include "vkd3d.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -103,6 +104,45 @@ static int replay(HMODULE dll, struct xs_cmd_queue *queue, void *allocator, ID3D
     return 0;
 }
 
+static int blocked_host_submission(HMODULE dll, struct xs_cmd_queue *queue, void *allocator,
+        ID3D12Resource **resources, ID3D12Fence **fences, HANDLE event, UINT32 *src, const UINT32 *dst)
+{
+    PFN_vkd3d_queue_execute_and_signal execute = (void *)GetProcAddress(GetModuleHandleW(L"wined3d.dll"),
+            "vkd3d_queue_execute_and_signal");
+    ID3D12Fence *gate = ((struct xs_fence *)fences[0])->host_fence;
+    struct vkd3d_queue_fence_signal signals[] = {
+        {((struct xs_fence *)fences[1])->host_fence, 3}, {((struct xs_fence *)fences[2])->host_fence, 7},
+    };
+    struct xs_cmd_list *list;
+    ID3D12CommandList *host_list;
+    UINT i;
+
+    EXPECT(execute);
+    CHECK(METHOD(queue->dev, 12, list_fn)(queue->dev, 0, 0, allocator, NULL,
+            GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&list));
+    ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, resources[2], 0, resources[0], 0, sizeof(*src));
+    CHECK(METHOD(list, 9, close_fn)(list));
+    host_list = (ID3D12CommandList *)list->host_cl;
+
+    *src = 0x4455abcd;
+    CHECK(ID3D12CommandQueue_Wait(queue->host_queue, gate, 1));
+    CHECK(execute(queue->host_queue, 1, &host_list, ARRAYSIZE(signals), signals));
+    EXPECT(!ID3D12Fence_GetCompletedValue(fences[1]) && !ID3D12Fence_GetCompletedValue(fences[2]));
+    CHECK(ID3D12Fence_SetEventOnCompletion(fences[2], 7, event));
+    EXPECT(WaitForSingleObject(event, 20) == WAIT_TIMEOUT);
+    CHECK(ID3D12Fence_Signal(gate, 1));
+    EXPECT(WaitForSingleObject(event, 5000) == WAIT_OBJECT_0);
+    for (i = 0; i < ARRAYSIZE(signals); ++i)
+    {
+        CHECK(ID3D12Fence_SetEventOnCompletion(signals[i].fence, signals[i].value, event));
+        EXPECT(WaitForSingleObject(event, 5000) == WAIT_OBJECT_0);
+    }
+    EXPECT(*dst == *src);
+    IUnknown_Release((IUnknown *)list);
+    puts("A blocked host submission completed the copy and both timeline signals after its wait.");
+    return 0;
+}
+
 static int time_recording(HMODULE dll, struct xs_cmd_queue *queue, struct xs_cmd_alloc *allocator,
         ID3D12Resource **resources, ID3D12Fence *fence, HANDLE event, UINT32 *src, const UINT32 *dst,
         volatile LONG64 *label, bool placed_upload)
@@ -200,8 +240,9 @@ int main(int argc, char **argv)
     bool placed_upload = completion_fallback || (argc == 2 && !strcmp(argv[1], "--placed-completion"));
     bool completion = placed_upload || (argc == 2 && !strcmp(argv[1], "--completion-timing"));
     bool timing = completion || (argc == 2 && !strcmp(argv[1], "--timing"));
+    bool blocked = argc == 2 && !strcmp(argv[1], "--blocked-host-submission");
 
-    EXPECT(dll && event && label && (argc == 1 || repeat || timing));
+    EXPECT(dll && event && label && (argc == 1 || repeat || timing || blocked));
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
     CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&producer));
@@ -217,6 +258,7 @@ int main(int argc, char **argv)
     CHECK(ID3D12Resource_Map(resources[2], 0, NULL, (void **)&dst));
 
     if (repeat && replay(dll, producer, allocator, resources, fences, event, label, src, dst, split)) return 1;
+    if (blocked && blocked_host_submission(dll, producer, allocator, resources, fences, event, src, dst)) return 1;
     if (timing)
     {
         ID3D12Fence *saved_epoch = producer->epoch_fence;

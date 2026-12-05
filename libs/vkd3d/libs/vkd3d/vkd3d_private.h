@@ -1498,7 +1498,7 @@ struct vkd3d_cs_signal
 struct vkd3d_cs_execute
 {
     VkCommandBuffer *buffers;
-    unsigned int buffer_count;
+    unsigned int buffer_count, signal_count;
 };
 
 struct vkd3d_cs_update_mappings

@@ -787,6 +787,7 @@ struct xs_device
     ID3D12CommandQueue        *shared_host_queue;    /* the one host queue all direct/compute title queues submit to */
     HANDLE                     sched_thread, sched_event;
     volatile LONG              sched_held;           /* held entries on all queues */
+    volatile LONG              sched_stop;
     struct xs_host_list        *cl_pool[3][64];      /* closed host lists available to record, by host type */
     UINT32                     cl_pool_count[3];
     LONG                       ws_waits, ws_cuts, ws_held, ws_rel_value, ws_rel_flight, ws_rel_present, ws_rel_age,
@@ -941,6 +942,7 @@ struct xs_device
     CONDITION_VARIABLE transient_write_idle;
     UINT32 transient_writes[4];
     volatile LONG sparse_legacy_watch_intervals; /* number of intervals in the last legacy watch scan */
+    SRWLOCK epoch_queues_lock;
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);
@@ -1649,6 +1651,7 @@ struct xs_resource *xs_resource_get_or_create_sparse_srv(struct xs_device *dev, 
 void xs_device_release_raw_placed_resources(struct xs_device *dev);
 void xs_device_sweep_host_copies(struct xs_device *dev);
 void xs_device_stop_host_sweep(struct xs_device *dev);
+void xs_device_stop_scheduler(struct xs_device *dev);
 void xs_device_mark_va_range_dirty(struct xs_device *dev, UINT64 dst_va, UINT64 len_bytes);
 void xs_device_retire_host_res(struct xs_device *dev, ID3D12Resource *res);
 void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all);

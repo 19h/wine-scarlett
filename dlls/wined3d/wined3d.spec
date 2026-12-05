@@ -407,6 +407,7 @@
 @ cdecl vkd3d_serialize_versioned_root_signature(ptr ptr ptr)
 @ cdecl vkd3d_queue_signal_on_cpu(ptr ptr long)
 @ cdecl vkd3d_queue_execute_and_signal(ptr long ptr long ptr)
+@ cdecl vkd3d_fence_set_completion_callback(ptr int64 ptr ptr long)
 @ cdecl vkd3d_queue_present_source(ptr ptr long ptr ptr long ptr ptr)
 @ cdecl vkd3d_acquire_vk_queue_after_handoff(ptr)
 

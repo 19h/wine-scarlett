@@ -3318,6 +3318,7 @@ void xs_device_release(struct xs_device *dev)
     r = (ULONG)InterlockedDecrement(&dev->hdr.m_RefCount);
     if (!r)
     {
+        xs_device_stop_scheduler(dev);
         InterlockedExchange(&dev->precompile_stop, 1);
         EnterCriticalSection(&dev->precompile_lock);
         WakeAllConditionVariable(&dev->precompile_cv);
@@ -3409,6 +3410,7 @@ void xs_device_release(struct xs_device *dev)
         DeleteCriticalSection(&dev->pool_lock);
         DeleteCriticalSection(&dev->desc_lock);
         DeleteCriticalSection(&dev->upload_lock);
+        DeleteCriticalSection(&dev->sched_lock);
         DeleteCriticalSection(&dev->lock);
         HeapFree(GetProcessHeap(), 0, dev);
     }
@@ -4538,6 +4540,7 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     InitializeCriticalSection(&dev->lock);
     InitializeCriticalSection(&dev->upload_lock);
     InitializeCriticalSection(&dev->sched_lock);
+    InitializeSRWLock(&dev->epoch_queues_lock);
     InitializeCriticalSection(&dev->desc_lock);
     InitializeCriticalSection(&dev->pool_lock);
     InitializeConditionVariable(&dev->transient_write_idle);

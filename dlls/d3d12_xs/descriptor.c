@@ -4732,26 +4732,42 @@ void xs_desc_create_sampler_x(struct xs_device *dev, const D3D12XBOX_SAMPLER_DES
     xs_desc_create_sampler(dev, &s, dst);
 }
 
-/* A texture SRV token in an immutable heap can be copied as guest bytes.
- * Table sync sees the new record at bind, and the watched heap publishes
- * late writes before execution, just as for SDK inlined descriptor copies. */
-static bool xs_desc_copy_watched_texture_srv(struct xs_device *dev, struct xs_desc_heap *dst_heap,
-        D3D12_CPU_DESCRIPTOR_HANDLE dst, D3D12_CPU_DESCRIPTOR_HANDLE src)
+/* Copy self-contained buffer records and immutable texture tokens as guest
+ * bytes. Table sync sees the copy at bind and the watch publishes late writes. */
+static bool xs_desc_copy_watched_view(struct xs_device *dev, struct xs_desc_heap *dst_heap,
+        UINT32 dst_index, D3D12_CPU_DESCRIPTOR_HANDLE dst, D3D12_CPU_DESCRIPTOR_HANDLE src)
 {
     UINT32 words[XS_DESC_INC_CBV_SRV_UAV / sizeof(UINT32)];
-    const struct xs_texture_view_page *page;
 
     if (__atomic_load_n(&dev->deferred_view_heap, __ATOMIC_ACQUIRE) != dst_heap)
         return false;
-    if (!xs_desc_read_records(words, (const void *)src.ptr, sizeof(words)) || words[0] != XS_DESC_TOKEN_MAGIC)
+    if (!xs_desc_read_records(words, (const void *)src.ptr, sizeof(words)))
         return false;
-    /* These pages stay allocated through device teardown. Other CPU
-     * descriptor heaps can be removed concurrently. */
-    page = __atomic_load_n(&dev->texture_view_pages, __ATOMIC_ACQUIRE);
-    while (page && page->heap->heap_id != words[1]) page = page->next;
-    if (!page || words[2] >= ARRAY_SIZE(page->views)
-            || words[3] != __atomic_load_n(&page->heap->entries[words[2]].gen, __ATOMIC_ACQUIRE))
-        return false;
+    if (words[0] == XS_DESC_TOKEN_MAGIC)
+    {
+        /* Immutable pages stay allocated through device teardown. */
+        const struct xs_texture_view_page *page = __atomic_load_n(&dev->texture_view_pages, __ATOMIC_ACQUIRE);
+
+        while (page && page->heap->heap_id != words[1]) page = page->next;
+        if (!page || words[2] >= ARRAY_SIZE(page->views)
+                || words[3] != __atomic_load_n(&page->heap->entries[words[2]].gen, __ATOMIC_ACQUIRE))
+            return false;
+    }
+    else
+    {
+        struct xs_desc_heap *src_heap;
+        UINT32 src_index;
+
+        if (dst_index >= xs_desc_identity_slots(dst_heap) || !(xs_is_native_cbv(words) || xs_is_buffer_srv(words)))
+            return false;
+        /* An interior handle exposes only the first 16 bytes. Keep the
+         * eager publication side effect for other shader-visible heaps. */
+        if (xs_desc_resolve_cpu_in_heap(dev, src, &src_heap, &src_index, NULL)
+                && (src_heap->desc.Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+                    || src.ptr != (UINT_PTR)(src_heap->shadow_cpu + (SIZE_T)src_index * src_heap->xbox_inc)
+                    || (src_heap != dst_heap && (src_heap->desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))))
+            return false;
+    }
 
     memcpy((void *)dst.ptr, words, sizeof(words));
     return true;
@@ -4770,7 +4786,7 @@ void xs_desc_copy_simple(struct xs_device *dev, UINT count,
     in_dst = xs_desc_resolve_cpu_in_heap(dev, dst, &dh, &di, NULL);
     if (in_dst && count == 1 && type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
             && dst.ptr == (UINT_PTR)(dh->shadow_cpu + (SIZE_T)di * dh->xbox_inc)
-            && xs_desc_copy_watched_texture_srv(dev, dh, dst, src))
+            && xs_desc_copy_watched_view(dev, dh, di, dst, src))
         return;
     in_src = xs_desc_resolve_cpu_in_heap(dev, src, &sh, &si, &host_src);
 

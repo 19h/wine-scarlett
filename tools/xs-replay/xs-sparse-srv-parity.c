@@ -29,7 +29,16 @@ typedef HRESULT (WINAPI *signal_fn)(void *, void *, UINT64);
 typedef HRESULT (CDECL *serialize_fn)(const D3D12_ROOT_SIGNATURE_DESC *, D3D_ROOT_SIGNATURE_VERSION,
         ID3DBlob **, ID3DBlob **);
 
-enum { PAGE = 65536, PLACED = 12288, OFFSET = 10480, VIEW = 1936, WORDS = 5, SLOTS = 4, PASSES = 3 };
+static int submit(struct xs_cmd_queue *queue, struct xs_cmd_list *list, ID3D12Fence *fence, HANDLE done, UINT64 value)
+{
+    METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
+    CHECK(METHOD(queue, 16, signal_fn)(queue, fence, value));
+    CHECK(ID3D12Fence_SetEventOnCompletion(fence, value, done));
+    EXPECT(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
+    return 0;
+}
+
+enum { PAGE = 65536, PLACED = 12288, OFFSET = 10480, VIEW = 1936, WORDS = 5, SLOTS = 5, PASSES = 3 };
 
 static const char code[] =
         "ByteAddressBuffer src : register(t0);\n"
@@ -119,6 +128,11 @@ int main(void)
     for (slot = 0; slot < SLOTS; ++slot) slots[slot].ptr = (UINT_PTR)(heap->shadow_cpu + slot * heap->xbox_inc);
     METHOD(device, 46, srv_fn)(device, NULL, &srv, slots[0]);
     METHOD(device, 24, copy_fn)(device, 1, slots[1], slots[0], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL,
+            GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&list));
+    CHECK(METHOD(list, 9, close_fn)(list));
+    if (submit(queue, list, fence, finished, 1)) return 2;
+    IUnknown_Release((IUnknown *)list);
     view = heap->entries[0].res;
     EXPECT(view && view->sparse && !view->mapped_upload_ptr);
     EXPECT(view == heap->entries[1].res);
@@ -196,12 +210,11 @@ int main(void)
             structured.Format = DXGI_FORMAT_UNKNOWN;
             structured.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
             structured.Buffer.StructureByteStride = 4;
-            METHOD(device, 46, srv_fn)(device, NULL, &structured, slots[2]);
+            METHOD(device, 46, srv_fn)(device, NULL, &structured, slots[4]);
+            METHOD(device, 24, copy_fn)(device, 1, slots[2], slots[4], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            METHOD(device, 46, srv_fn)(device, NULL, &srv, slots[4]);
         }
-        METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
-        CHECK(METHOD(queue, 16, signal_fn)(queue, fence, pass + 1));
-        CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass + 1, finished));
-        EXPECT(WaitForSingleObject(finished, 5000) == WAIT_OBJECT_0);
+        if (submit(queue, list, fence, finished, pass + 2)) return 2;
         printf("submit %u: %08x %08x %08x %08x %08x\n", pass, data[0], data[1], data[2], data[3], data[4]);
         EXPECT(data[0] == 0x11111111 && data[1] == (pass ? 0x1111118e : 0x11111111) && data[2] == 0xdeadbeef);
         EXPECT(data[4] == (pass == 2 ? 0x33333333 : 0x22222222));
@@ -218,9 +231,14 @@ int main(void)
             D3D12_RESOURCE_STATE_COPY_DEST, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&ordinary));
     EXPECT(!ordinary->sparse && ordinary->host_res);
     METHOD(device, 46, srv_fn)(device, NULL, &srv, slots[3]);
-    /* Copy consumes the source even when it still has only guest bytes. */
     METHOD(device, 24, copy_fn)(device, 1, slots[2], slots[3], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL,
+            GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&list));
+    CHECK(METHOD(list, 9, close_fn)(list));
+    if (submit(queue, list, fence, finished, PASSES + 2)) return 2;
+    EXPECT(!heap->entries[2].res && heap->entries[2].staged_host_sz == VIEW);
     EXPECT(!heap->entries[3].res && heap->entries[3].staged_host_sz == VIEW);
+    IUnknown_Release((IUnknown *)list);
 
     ID3D12Resource_Unmap(readback, 0, NULL);
     ID3D12Resource_Release(readback);

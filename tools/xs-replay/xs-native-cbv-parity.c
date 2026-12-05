@@ -31,6 +31,8 @@ typedef void (WINAPI *set_root_fn)(void *, void *);
 typedef void (WINAPI *set_table_fn)(void *, UINT, D3D12_GPU_DESCRIPTOR_HANDLE);
 typedef void (WINAPI *set_cbv_fn)(void *, UINT, D3D12_GPU_VIRTUAL_ADDRESS);
 typedef void (WINAPI *create_cbv_fn)(void *, const D3D12_CONSTANT_BUFFER_VIEW_DESC *, D3D12_CPU_DESCRIPTOR_HANDLE);
+typedef void (WINAPI *copy_desc_fn)(void *, UINT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE,
+        D3D12_DESCRIPTOR_HEAP_TYPE);
 typedef void (WINAPI *set_pso_fn)(void *, void *);
 typedef void (WINAPI *dispatch_fn)(void *, UINT, UINT, UINT);
 typedef HRESULT (WINAPI *committed_fn)(void *, const D3D12_HEAP_PROPERTIES *, D3D12_HEAP_FLAGS,
@@ -161,8 +163,10 @@ int main(int argc, char **argv)
     const bool dispatch_timing = argc == 3 && !strcmp(argv[1], "--dispatch-timing");
     const bool indirect_timing = argc == 3 && !strcmp(argv[1], "--indirect-timing");
     const bool late_paged = argc == 3 && !strcmp(argv[1], "--late-paged-api");
-    const bool late_identity = argc == 2 && !strcmp(argv[1], "--late-identity-api");
-    const bool late_api = late_paged || late_identity || (argc == 2 && !strcmp(argv[1], "--late-api"));
+    const bool late_identity_copy = argc == 2 && !strcmp(argv[1], "--late-identity-copy-api");
+    const bool late_copy = late_identity_copy || (argc == 2 && !strcmp(argv[1], "--late-copy-api"));
+    const bool late_identity = late_identity_copy || (argc == 2 && !strcmp(argv[1], "--late-identity-api"));
+    const bool late_api = late_paged || late_identity || late_copy || (argc == 2 && !strcmp(argv[1], "--late-api"));
     const bool paged = late_paged || indirect_timing || dispatch_timing || (argc == 3 && !strcmp(argv[1], "--paged-fssm"));
     const bool fssm = paged || (argc == 3 && !strcmp(argv[1], "--fssm"));
     const UINT32 base = paged ? XS_DESC_RING_BASE + (1u << XS_DESC_PAGE_SHIFT) - 1 : 0;
@@ -442,8 +446,24 @@ int main(int argc, char **argv)
         if (late_api)
         {
             D3D12_CONSTANT_BUFFER_VIEW_DESC late = {va + TABLE_OFFSET + 64, 16};
+            D3D12_CPU_DESCRIPTOR_HANDLE dst = {table.ptr};
 
-            METHOD(device, 17, create_cbv_fn)(device, &late, (D3D12_CPU_DESCRIPTOR_HANDLE){table.ptr});
+            if (late_copy)
+            {
+                UINT32 standalone[XS_DESC_INC_CBV_SRV_UAV / sizeof(UINT32)] = {0};
+                D3D12_CPU_DESCRIPTOR_HANDLE source = {(UINT_PTR)standalone};
+                D3D12_CPU_DESCRIPTOR_HANDLE intermediate = {dst.ptr + 2 * heap->xbox_inc};
+                copy_desc_fn copy = METHOD(device, 24, copy_desc_fn);
+
+                METHOD(device, 17, create_cbv_fn)(device, &late, source);
+                copy(device, 1, intermediate, source, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                copy(device, 1, dst, intermediate, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                late.BufferLocation = va + TABLE_OFFSET;
+                METHOD(device, 17, create_cbv_fn)(device, &late, intermediate);
+                EXPECT(!memcmp((const void *)dst.ptr, standalone, sizeof(standalone)));
+                EXPECT(memcmp((const void *)intermediate.ptr, standalone, sizeof(standalone)));
+            }
+            else METHOD(device, 17, create_cbv_fn)(device, &late, dst);
         }
         *(UINT32 *)(data + WIDTH - ROOT_OFFSET) = 0xa1b2c3d4;
         METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);

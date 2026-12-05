@@ -235,6 +235,8 @@ int main(int argc, char **argv)
         if (!pass)
         {
             ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, source->host_res, boundary - 4, upload, 0, 4);
+            ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, source->host_res,
+                    boundary - WINDOW / 2 + 32, upload, 0, 4);
             barrier.Aliasing = (D3D12_RESOURCE_ALIASING_BARRIER){source->host_res, alias->host_res};
             ID3D12GraphicsCommandList6_ResourceBarrier(list->host_cl, 1, &barrier);
         }
@@ -266,7 +268,13 @@ int main(int argc, char **argv)
             EXPECT(MapUserPhysicalPages(alias_va + PAGE, 1, &pfns[first + 2]));
             writer[PAGE - 5] = 0x4e;
         }
-        if (pass == 3) writer[PAGE - 7] = 0x63;
+        if (pass == 3)
+        {
+            writer[PAGE - 7] = 0x63;
+            /* Late CPU patches cross vector boundaries and surround a GPU word. */
+            memset(writer + PAGE - WINDOW / 2 + 3, 0x73, 29);
+            memset(writer + PAGE - WINDOW / 2 + 36, 0x87, 33);
+        }
         if (pass == 4 || pass == 7) EXPECT(MapUserPhysicalPages(alias_va + PAGE, 1, NULL));
         if (pass == 4) EXPECT(VirtualFree(writer + CPU_PAGE, CPU_PAGE, MEM_DECOMMIT));
         if (pass == 5)
@@ -316,6 +324,9 @@ int main(int argc, char **argv)
         for (i = 0; i < (resident[pass] ? WINDOW : WINDOW / 2); ++i)
         {
             BYTE expected = i < WINDOW / 2 ? 0x11 : pass == 9 ? 0 : 0x33;
+            if (i >= 32 && i < 36) expected = 0xa5;
+            if (pass >= 3 && i >= 3 && i < 32) expected = 0x73;
+            if (pass >= 3 && i >= 36 && i < 69) expected = 0x87;
             if (i >= WINDOW / 2 - 4 && i < WINDOW / 2) expected = 0xa5;
             if (pass && i == WINDOW / 2 - 5) expected = 0x4e;
             if (pass >= 3 && i == WINDOW / 2 - 7) expected = 0x63;

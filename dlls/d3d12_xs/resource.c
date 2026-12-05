@@ -3466,6 +3466,23 @@ bool xs_stage_sparse_upload(struct xs_device *dev, ID3D12GraphicsCommandList *li
     return true;
 }
 
+bool xs_stage_sparse_upload_runs(struct xs_device *dev, ID3D12GraphicsCommandList *list, ID3D12Resource *dst,
+        UINT64 offset, const void *data, SIZE_T size, const struct xs_sparse_upload_run *runs, UINT32 count)
+{
+    struct xs_upload_chunk *chunk;
+    UINT64 src_offset;
+    UINT32 i;
+
+    if (!(chunk = xs_reserve_upload(dev, size, 16, &src_offset))) return false;
+    memcpy(chunk->ptr + src_offset, data, size);
+    for (i = 0; i < count; ++i)
+    {
+        xs_record_watch_copy(list, dst, offset + runs[i].offset, chunk->buf, src_offset, runs[i].size);
+        src_offset += runs[i].size;
+    }
+    return true;
+}
+
 bool xs_record_sparse_uploads(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, bool *recorded)
 {
     struct xs_watch_copy_batch copies = {.list = list};
@@ -4355,7 +4372,7 @@ static void CALLBACK xs_ww_collect_proc(PTP_CALLBACK_INSTANCE instance, void *co
     if (local) HeapFree(GetProcessHeap(), 0, local);
 }
 
-static bool xs_watch_parallel_enabled(void)
+bool xs_watch_parallel_enabled(void)
 {
     static int enabled = -1;
 

@@ -442,6 +442,9 @@ struct spv_ctx
     UINT32 bb_v_id[2][MAX_VGPRS];
     UINT32 bb_v_f32[2][MAX_VGPRS];
     bool   bb_v_dirty[2][MAX_VGPRS];
+    UINT32 fp_mask_exec, fp_mask_count;
+    UINT32 fp_mask_old[MAX_VGPRS];
+    UINT16 fp_mask_regs[MAX_VGPRS];
     struct
     {
         UINT32 eff_kind;
@@ -1032,10 +1035,28 @@ static void bb_cache_reset(struct spv_ctx *c)
     c->bb_cache_active = true;
 }
 
+static void flush_fp_masks(struct spv_ctx *c)
+{
+    UINT32 i;
+
+    for (i = 0; i < c->fp_mask_count; ++i)
+    {
+        UINT32 reg = c->fp_mask_regs[i];
+
+        c->bb_v_f32[0][reg] = emit_triop(c, SpvOpSelect, c->t_f32, c->fp_mask_exec,
+                c->bb_v_f32[0][reg], c->fp_mask_old[reg]);
+        c->bb_v_id[0][reg] = 0;
+        c->fp_mask_old[reg] = 0;
+    }
+    c->fp_mask_count = 0;
+    c->fp_mask_exec = 0;
+}
+
 static void bb_cache_flush(struct spv_ctx *c)
 {
     UINT32 i, h, saved_half = c->w64_half;
     if (!c->bb_cache_active) return;
+    flush_fp_masks(c);
     for (i = 0; i < MAX_SGPRS; ++i)
     {
         if (c->bb_s_dirty[i])
@@ -1302,6 +1323,16 @@ static void wr_v_f32(struct spv_ctx *c, UINT32 idx, UINT32 fval)
 {
     UINT32 ex, sel;
     if (idx >= MAX_VGPRS) return;
+    if (c->fp_mask_exec)
+    {
+        if (!c->fp_mask_old[idx])
+        {
+            c->fp_mask_old[idx] = rd_v_f32(c, idx);
+            c->fp_mask_regs[c->fp_mask_count++] = idx;
+        }
+        wr_v_f32_unmasked(c, idx, fval);
+        return;
+    }
     ex = load_exec_bool(c);
     if (c->dpp_lane_mask)
         ex = (ex == c->c_true) ? c->dpp_lane_mask : emit_binop(c, SpvOpLogicalAnd, c->t_bool, ex, c->dpp_lane_mask);
@@ -11566,8 +11597,37 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
     return 1;
 }
 
+/* These operations read only the current lane, write one complete float,
+ * and leave EXEC alone. Join their active values until another operation
+ * can observe a lane's old value. DPP and SDWA use the ordinary path. */
+static bool uses_lane_local_fp(const struct xs_gfx10_inst *in)
+{
+    UINT32 op = in->op;
+
+    if (in->dpp_mode || in->sdwa_valid) return false;
+    if (in->enc == GFX10_ENC_VOP3)
+    {
+        if (op == 0x140u || op == 0x141u || op == 0x14bu) return true;
+        if (op < 0x100u || op >= 0x140u) return false;
+        op -= 0x100u;
+    }
+    else if (in->enc != GFX10_ENC_VOP2) return false;
+
+    return (op >= 0x03u && op <= 0x08u) || op == 0x1fu || op == 0x20u || op == 0x21u
+            || op == 0x2bu || op == 0x2cu;
+}
+
 static UINT32 emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in, UINT32 remaining)
 {
+    if (c->prog->stage == XS_STAGE_CS && c->bb_cache_active && !c->w64_folded && !c->diag_on
+            && uses_lane_local_fp(in))
+    {
+        UINT32 exec = load_exec_bool(c);
+
+        if (exec != c->c_true) c->fp_mask_exec = exec;
+    }
+    else if (c->fp_mask_exec) flush_fp_masks(c);
+
     if (c->diag_on)
     {
         /* XS_PROBE=<hex tag>:<byte off>:<sgpr>[,<sgpr>..] (diagnostic, needs XS_DIAG_TAGS): before the instruction
@@ -14691,6 +14751,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
         }
         for (i = 0; i < num_insts; )
             i += emit_inst(c, &insts[i], num_insts - i);
+        flush_fp_masks(c);
         c->bb_cache_active = false;
         emit_ps_quad_mask(c);
         spv_op(&c->sec_body, SpvOpReturn, 1);

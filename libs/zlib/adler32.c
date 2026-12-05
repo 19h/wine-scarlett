@@ -7,6 +7,11 @@
 
 #include "zutil.h"
 
+#if defined(__GNUC__) && defined(__x86_64__) && defined(__SSE2__)
+#  include <emmintrin.h>
+#  define WINE_ADLER32_SSE2
+#endif
+
 #define BASE 65521U     /* largest prime smaller than 65536 */
 #define NMAX 5552
 /* NMAX is the largest n such that 255n(n+1)/2 + (n+1)(BASE-1) <= 2^32-1 */
@@ -57,6 +62,38 @@
 #  define MOD63(a) a %= BASE
 #endif
 
+#ifdef WINE_ADLER32_SSE2
+local unsigned adler32_sum_vector(__m128i sum) {
+    sum = _mm_add_epi32(sum, _mm_srli_si128(sum, 8));
+    sum = _mm_add_epi32(sum, _mm_srli_si128(sum, 4));
+    return (unsigned)_mm_cvtsi128_si32(sum);
+}
+
+/* Process a multiple of 16 bytes, bounded by NMAX. Each group contributes
+ * 16 times the running first sum plus its own weighted byte sum. Keep the
+ * running sums in vectors and reduce them once per modulo block. */
+local void adler32_sse2(const Bytef *buf, unsigned len, uLong *adler, unsigned long *sum2) {
+    const __m128i lo_weights = _mm_setr_epi16(16, 15, 14, 13, 12, 11, 10, 9);
+    const __m128i hi_weights = _mm_setr_epi16(8, 7, 6, 5, 4, 3, 2, 1);
+    const __m128i zero = _mm_setzero_si128();
+    __m128i bytes = zero, prefixes = zero, weighted = zero;
+    const Bytef *end = buf + len;
+
+    do {
+        const __m128i input = _mm_loadu_si128((const __m128i_u *)buf);
+        const __m128i lo = _mm_madd_epi16(_mm_unpacklo_epi8(input, zero), lo_weights);
+        const __m128i hi = _mm_madd_epi16(_mm_unpackhi_epi8(input, zero), hi_weights);
+
+        prefixes = _mm_add_epi32(prefixes, bytes);
+        bytes = _mm_add_epi32(bytes, _mm_sad_epu8(input, zero));
+        weighted = _mm_add_epi32(weighted, _mm_add_epi32(lo, hi));
+        buf += 16;
+    } while (buf != end);
+    *sum2 += len * *adler + adler32_sum_vector(_mm_add_epi32(weighted, _mm_slli_epi32(prefixes, 4)));
+    *adler += adler32_sum_vector(bytes);
+}
+#endif
+
 /* ========================================================================= */
 uLong ZEXPORT adler32_z(uLong adler, const Bytef *buf, z_size_t len) {
     unsigned long sum2;
@@ -96,17 +133,30 @@ uLong ZEXPORT adler32_z(uLong adler, const Bytef *buf, z_size_t len) {
     /* do length NMAX blocks -- requires just one modulo operation */
     while (len >= NMAX) {
         len -= NMAX;
+#ifdef WINE_ADLER32_SSE2
+        adler32_sse2(buf, NMAX, &adler, &sum2);
+        buf += NMAX;
+#else
         n = NMAX / 16;          /* NMAX is divisible by 16 */
         do {
             DO16(buf);          /* 16 sums unrolled */
             buf += 16;
         } while (--n);
+#endif
         MOD(adler);
         MOD(sum2);
     }
 
     /* do remaining bytes (less than NMAX, still just one modulo) */
     if (len) {                  /* avoid modulos if none remaining */
+#ifdef WINE_ADLER32_SSE2
+        if (len >= 128) {
+            n = (unsigned)len & ~15U;
+            adler32_sse2(buf, n, &adler, &sum2);
+            buf += n;
+            len -= n;
+        }
+#endif
         while (len >= 16) {
             len -= 16;
             DO16(buf);

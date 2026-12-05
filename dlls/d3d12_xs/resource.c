@@ -5045,6 +5045,7 @@ struct xs_texture_upload
     BYTE *mapped;
     UINT64 src_offset, src_size, bytes;
     UINT32 sub, rows;
+    LONG rows_failed;
     bool gpu_detile, copied;
 };
 
@@ -5074,35 +5075,78 @@ static UINT64 xs_get_texture_upload_footprint(struct xs_device *dev, const D3D12
     return fp->row_size;
 }
 
+#define XS_TEXTURE_UPLOAD_BATCH_SIZE 64u
+#define XS_TEXTURE_PACK_WORKERS 4u
+
 struct xs_texture_upload_batch
 {
     ID3D12GraphicsCommandList *list;
     struct xs_resource *target;
     D3D12_RESOURCE_STATES target_state;
-    struct xs_texture_upload jobs[64];
+    struct xs_texture_upload jobs[XS_TEXTURE_UPLOAD_BATCH_SIZE];
     UINT64 cpu_bytes;
     UINT32 count;
-    LONG next;
     bool recorded;
 };
 
-/* Reservations stay on the submit thread. Each worker fills only its
- * assigned destination, and all workers join before any texture copy is recorded. */
+struct xs_texture_pack_task
+{
+    UINT32 job, first_row, end_row;
+};
+
+struct xs_texture_pack
+{
+    struct xs_texture_upload *jobs;
+    struct xs_texture_pack_task tasks[XS_TEXTURE_UPLOAD_BATCH_SIZE * XS_TEXTURE_PACK_WORKERS];
+    xg_copy_texture_rows_fn copy_rows;
+    UINT32 count;
+    LONG next;
+};
+
+static bool xs_pack_texture_subresource(struct xs_texture_upload *job)
+{
+    struct xs_resource *res = job->res;
+    void *const *vt = *(void *const *const *)res->xg_comp;
+    UINT32 pitch = job->footprint.Footprint.RowPitch;
+
+    return xs_safe_copy_placed_subresource((PFN_XS_XG_COPY_FROM)vt[9], res->xg_comp, job->mapped,
+            job->sub, res->cpu_ptr, job->src_offset, job->src_size, job->bytes, pitch, pitch * job->rows);
+}
+
+static bool xs_pack_texture_rows(xg_copy_texture_rows_fn copy_rows, struct xs_texture_upload *job,
+        UINT32 first, UINT32 end)
+{
+    struct xs_resource *res = job->res;
+    volatile bool copied = false;
+
+    __TRY
+    {
+        copied = SUCCEEDED(copy_rows(res->xg_comp, job->mapped, job->sub, res->cpu_ptr,
+                job->footprint.Footprint.RowPitch, job->rows, first, end));
+    }
+    __EXCEPT_PAGE_FAULT
+    {
+        copied = false;
+    }
+    __ENDTRY
+    return copied;
+}
+
+/* Workers write disjoint rows of the staging allocation. The submit
+ * thread joins them before recording its single copy of each subresource. */
 static void CALLBACK xs_detile_uploads(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
 {
-    struct xs_texture_upload_batch *batch = context;
+    struct xs_texture_pack *pack = context;
     UINT32 i;
 
-    while ((i = InterlockedIncrement(&batch->next) - 1) < batch->count)
+    while ((i = InterlockedIncrement(&pack->next) - 1) < pack->count)
     {
-        struct xs_texture_upload *job = &batch->jobs[i];
-        struct xs_resource *res = job->res;
-        void *const *vt = *(void *const *const *)res->xg_comp;
-        UINT32 pitch = job->footprint.Footprint.RowPitch;
+        const struct xs_texture_pack_task *task = &pack->tasks[i];
+        struct xs_texture_upload *job = &pack->jobs[task->job];
 
-        if (job->mapped)
-            job->copied = xs_safe_copy_placed_subresource((PFN_XS_XG_COPY_FROM)vt[9], res->xg_comp, job->mapped,
-                    job->sub, res->cpu_ptr, job->src_offset, job->src_size, job->bytes, pitch, pitch * job->rows);
+        if (!task->end_row) job->copied = xs_pack_texture_subresource(job);
+        else if (!xs_pack_texture_rows(pack->copy_rows, job, task->first_row, task->end_row))
+            InterlockedExchange(&job->rows_failed, 1);
     }
 }
 
@@ -5131,15 +5175,37 @@ static void xs_texture_upload_target(struct xs_texture_upload_batch *batch, stru
 
 static void xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_upload_batch *batch)
 {
+    struct xs_texture_pack pack = {.jobs = batch->jobs};
     PTP_WORK work = NULL;
     UINT32 i;
 
     if (!batch->count) return;
-    batch->next = 0;
-    if (batch->cpu_bytes >= (1u << 20) && batch->count > 1
-            && (work = CreateThreadpoolWork(xs_detile_uploads, batch, NULL)))
-        for (i = 1; i < min(batch->count, 4u); ++i) SubmitThreadpoolWork(work);
-    xs_detile_uploads(NULL, batch, NULL);
+    if (batch->cpu_bytes >= (2u << 20))
+    {
+        HMODULE xg = GetModuleHandleA("xg_xs.dll");
+        if (xg) pack.copy_rows = (void *)GetProcAddress(xg, "XGWineCopyTextureRows");
+    }
+    for (i = 0; i < batch->count; ++i)
+    {
+        struct xs_texture_upload *job = &batch->jobs[i];
+        UINT32 part;
+
+        if (!job->mapped) continue;
+        if (!pack.copy_rows || !job->res->is_tiled || job->res->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                || job->rows < 64 || job->bytes < (2u << 20))
+        {
+            pack.tasks[pack.count++] = (struct xs_texture_pack_task){.job = i};
+            continue;
+        }
+        for (part = 0; part < XS_TEXTURE_PACK_WORKERS; ++part)
+            pack.tasks[pack.count++] = (struct xs_texture_pack_task){i,
+                    part * job->rows / XS_TEXTURE_PACK_WORKERS, (part + 1) * job->rows / XS_TEXTURE_PACK_WORKERS};
+        job->copied = true;
+    }
+    if (batch->cpu_bytes >= (1u << 20) && pack.count > 1
+            && (work = CreateThreadpoolWork(xs_detile_uploads, &pack, NULL)))
+        for (i = 1; i < min(pack.count, XS_TEXTURE_PACK_WORKERS); ++i) SubmitThreadpoolWork(work);
+    xs_detile_uploads(NULL, &pack, NULL);
     if (work)
     {
         WaitForThreadpoolWorkCallbacks(work, FALSE);
@@ -5148,7 +5214,7 @@ static void xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_up
 
     for (i = 0; i < batch->count; ++i)
     {
-        const struct xs_texture_upload *job = &batch->jobs[i];
+        struct xs_texture_upload *job = &batch->jobs[i];
         struct xs_resource *res = job->res;
         D3D12_TEXTURE_COPY_LOCATION src = {.pResource = job->buffer, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 .PlacedFootprint = job->footprint};
@@ -5158,6 +5224,7 @@ static void xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_up
                 .Transition = {job->buffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE}};
 
+        if (job->rows_failed) job->copied = xs_pack_texture_subresource(job);
         if (!job->copied)
         {
             job->status->failed = true;

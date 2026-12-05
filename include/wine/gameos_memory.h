@@ -29,6 +29,7 @@
 #define GAMEOS_QUERY_GROUPED_WATCH_PLAN 0x58530015u
 #define GAMEOS_QUERY_PHYSICAL_WRITE_HISTORY 0x58530016u
 #define GAMEOS_ACQUIRE_PHYSICAL_TILES_BY_FRAME 0x58530017u
+#define GAMEOS_VALIDATE_PHYSICAL_WATCHES 0x58530018u
 #define GAMEOS_WATCH_GROUP_SIZE 128u
 #define GAMEOS_PHYSICAL_MAX_FRAMES 262144u
 /* Distinct from an aligned allocation base or zero (mixed/unknown). */
@@ -169,7 +170,10 @@ struct gameos_physical_mappings
 
 /* Validate a complete mapping query for the same continuously leased
  * frame set. Success returns a new generation. STATUS_RETRY requires a
- * fresh enumeration because a relevant mapping may have changed. */
+ * fresh enumeration because a relevant mapping may have changed.
+ * VALIDATE_PHYSICAL_WATCHES also accepts full-frame replacements within
+ * the leased set. Use it only to reuse a plan that watches every listed
+ * alias in full. Validate exact mappings after collecting the watches. */
 struct gameos_physical_mapping_index
 {
     UINT64 generation;

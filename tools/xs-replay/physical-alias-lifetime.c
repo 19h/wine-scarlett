@@ -225,6 +225,80 @@ static int test_mapping_proof(graphics_call call)
     return 0;
 }
 
+static LONG mapping_generation(graphics_call call, UINT64 *generation)
+{
+    struct gameos_physical_mapping_query query = {0};
+    struct gameos_physical_mappings result;
+    LONG status;
+
+    if (!(status = call(GAMEOS_QUERY_PHYSICAL_MAPPINGS, &query, offsetof(struct gameos_physical_mapping_query, frames),
+            &result, sizeof(result))))
+        *generation = result.generation;
+    return status;
+}
+
+static int test_watch_layout(graphics_call call)
+{
+    struct gameos_physical_mapping_index index = {0};
+    struct gameos_physical_alias lease;
+    ULONG_PTR count = 3, frames[3];
+    UINT64 generation;
+    unsigned int i;
+    BYTE *data, *alias;
+
+    CHECK((data = VirtualAlloc(NULL, 3 * FRAME_BYTES, MEM_RESERVE, PAGE_READWRITE)));
+    CHECK((alias = VirtualAlloc(NULL, FRAME_BYTES, MEM_RESERVE, PAGE_READWRITE)));
+    CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &count, frames) && count == 3);
+    CHECK(MapUserPhysicalPages(data, 3, frames));
+    CHECK(MapUserPhysicalPages(alias, 1, frames));
+    lease = (struct gameos_physical_alias){.address = (UINT_PTR)data, .size = 3 * FRAME_BYTES};
+    CHECK(!alias_call(call, GAMEOS_ACQUIRE_PHYSICAL_ALIAS, &lease));
+    for (i = 0; i < 2; ++i)
+    {
+        UINT32 frame = frames[i] / 16;
+        index.frames[frame / 64] |= 1ull << (frame % 64);
+    }
+
+    CHECK(!mapping_generation(call, &index.generation));
+    CHECK(MapUserPhysicalPages(alias, 1, frames + 1));
+    CHECK(!call(GAMEOS_VALIDATE_PHYSICAL_WATCHES, &index, sizeof(index), &generation, sizeof(generation)));
+    CHECK(generation > index.generation);
+    CHECK(call(GAMEOS_VALIDATE_PHYSICAL_MAPPINGS, &index, sizeof(index), &generation, sizeof(generation)) == STATUS_RETRY);
+
+    CHECK(!mapping_generation(call, &index.generation));
+    CHECK(MapUserPhysicalPages(alias, 1, NULL));
+    CHECK(call(GAMEOS_VALIDATE_PHYSICAL_WATCHES, &index, sizeof(index), &generation, sizeof(generation)) == STATUS_RETRY);
+    CHECK(!mapping_generation(call, &index.generation));
+    CHECK(MapUserPhysicalPages(alias, 1, frames));
+    CHECK(call(GAMEOS_VALIDATE_PHYSICAL_WATCHES, &index, sizeof(index), &generation, sizeof(generation)) == STATUS_RETRY);
+
+    CHECK(!mapping_generation(call, &index.generation));
+    CHECK(MapUserPhysicalPages(alias, 1, frames + 2));
+    CHECK(call(GAMEOS_VALIDATE_PHYSICAL_WATCHES, &index, sizeof(index), &generation, sizeof(generation)) == STATUS_RETRY);
+    CHECK(MapUserPhysicalPages(alias, 1, frames));
+    CHECK(!mapping_generation(call, &index.generation));
+    CHECK(VirtualFree(alias + 4096, 4096, MEM_DECOMMIT));
+    CHECK(call(GAMEOS_VALIDATE_PHYSICAL_WATCHES, &index, sizeof(index), &generation, sizeof(generation)) == STATUS_RETRY);
+    CHECK(!mapping_generation(call, &index.generation));
+    CHECK(MapUserPhysicalPages(alias, 1, frames + 1));
+    CHECK(call(GAMEOS_VALIDATE_PHYSICAL_WATCHES, &index, sizeof(index), &generation, sizeof(generation)) == STATUS_RETRY);
+
+    CHECK(!mapping_generation(call, &index.generation));
+    for (i = 0; i < 4097; ++i)
+        CHECK(MapUserPhysicalPages(alias, 1, frames + i % 2));
+    CHECK(call(GAMEOS_VALIDATE_PHYSICAL_WATCHES, &index, sizeof(index), &generation, sizeof(generation)) == STATUS_RETRY);
+    CHECK(!mapping_generation(call, &index.generation));
+    count = 1;
+    CHECK(FreeUserPhysicalPages(GetCurrentProcess(), &count, frames));
+    CHECK(call(GAMEOS_VALIDATE_PHYSICAL_WATCHES, &index, sizeof(index), &generation, sizeof(generation)) == STATUS_RETRY);
+    CHECK(VirtualFree(alias, 0, MEM_RELEASE) && VirtualFree(data, 0, MEM_RELEASE));
+    CHECK(!alias_call(call, GAMEOS_RELEASE_PHYSICAL_ALIAS, &lease));
+    count = 2;
+    CHECK(FreeUserPhysicalPages(GetCurrentProcess(), &count, frames + 1));
+    puts("Watch layout survived full covered replacements and rejected visibility changes and history overflow.");
+    return 0;
+}
+
 static int test_alias_index(graphics_call call)
 {
     const SIZE_T region = 2 * 1024 * 1024;
@@ -372,6 +446,7 @@ int main(int argc, char **argv)
 
     CHECK(call);
     if (argc == 2 && !strcmp(argv[1], "--mapping-proof")) return test_mapping_proof(call);
+    if (argc == 2 && !strcmp(argv[1], "--watch-layout")) return test_watch_layout(call);
     if (argc == 2 && !strcmp(argv[1], "--alias-index")) return test_alias_index(call);
     if (argc == 2 && !strcmp(argv[1], "--frame-view")) return test_frame_view(call);
     mapping = VirtualAlloc(NULL, 2 * FRAME_BYTES, MEM_RESERVE, PAGE_READWRITE);

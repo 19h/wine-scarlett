@@ -36,8 +36,11 @@ WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 #define XS_SPARSE_QUERY_HEADER offsetof(struct gameos_physical_mapping_query, frames)
 #define XS_SPARSE_MAPPINGS_HEADER offsetof(struct gameos_physical_mappings, mappings)
 #define XS_SPARSE_WRITES_HEADER offsetof(struct gameos_physical_writes, frames)
+#define XS_SPARSE_UPLOAD_TILES 64u
+#define XS_SPARSE_PARALLEL_MIN_BYTES (512u * 1024)
 
 struct xs_sparse_bank;
+struct xs_sparse_upload_diff;
 
 struct xs_sparse_slot
 {
@@ -110,6 +113,7 @@ struct xs_sparse_state
     LONG frame_view_unavailable;
     LONG failed;
     BYTE snapshot[XS_SPARSE_TILE];
+    struct xs_sparse_upload_diff *upload_diffs;
     HRESULT (CDECL *create)(ID3D12Device *, uint64_t, uint64_t, struct vkd3d_sparse_buffer *, ID3D12Resource **);
     BOOL (CDECL *supports_srv_range)(ID3D12Device *, uint64_t, uint64_t);
     HRESULT (CDECL *bind)(ID3D12CommandQueue *, unsigned int, const VkSparseBufferMemoryBindInfo *);
@@ -907,7 +911,7 @@ static bool xs_sparse_query_writes(struct xs_sparse_state *state, ULONG bytes)
     return !state->gameos(GAMEOS_QUERY_PHYSICAL_WRITES, state->writes, bytes, NULL, 0);
 }
 
-static bool xs_sparse_select_dirty(struct xs_sparse_state *state)
+static bool xs_sparse_select_dirty(struct xs_sparse_state *state, UINT32 *dirty_pages)
 {
     struct xs_sparse_bank *bank;
     ULONG query_bytes, write_bytes;
@@ -944,6 +948,7 @@ static bool xs_sparse_select_dirty(struct xs_sparse_state *state)
         slot->dirty = write->pages;
         index = slot->offset / XS_SPARSE_TILE;
         slot->bank->dirty[index / 64] |= 1ull << (index % 64);
+        if (slot->initialized) *dirty_pages += __builtin_popcount(write->pages);
     }
     return true;
 }
@@ -1107,6 +1112,15 @@ static bool xs_sparse_upload_range(struct xs_device *dev, ID3D12GraphicsCommandL
     return true;
 }
 
+static UINT32 xs_sparse_next_page_run(UINT32 *pages, UINT32 *offset)
+{
+    UINT32 first = __builtin_ctz(*pages), count = __builtin_ctz(~(*pages >> first));
+
+    *offset = first * XS_SPARSE_CPU_PAGE;
+    *pages &= ~(((1u << count) - 1) << first);
+    return count * XS_SPARSE_CPU_PAGE;
+}
+
 static bool xs_sparse_upload_pages(struct xs_device *dev, ID3D12GraphicsCommandList *list,
         struct xs_sparse_slot *slot, ID3D12Resource *view, UINT32 pages,
         struct xs_sparse_upload_batch *batch, UINT64 *compared)
@@ -1116,15 +1130,143 @@ static bool xs_sparse_upload_pages(struct xs_device *dev, ID3D12GraphicsCommandL
 
     while (pages)
     {
-        UINT32 first = __builtin_ctz(pages), count = __builtin_ctz(~(pages >> first));
-        UINT32 offset = first * XS_SPARSE_CPU_PAGE, size = count * XS_SPARSE_CPU_PAGE;
+        UINT32 offset, size = xs_sparse_next_page_run(&pages, &offset);
 
         *compared += size;
         if (!xs_sparse_upload_range(dev, list, slot, view, source, offset, size, batch)) return false;
-        pages &= ~(((1u << count) - 1) << first);
     }
     slot->needs_scan = false;
     xs_sparse_update_scan_mask(slot);
+    return true;
+}
+
+struct xs_sparse_upload_diff
+{
+    UINT32 run_count, packed_size;
+    struct xs_sparse_upload_run runs[128];
+    BYTE snapshot[XS_SPARSE_TILE];
+};
+
+struct xs_sparse_upload_jobs
+{
+    struct xs_sparse_state *state;
+    struct { struct xs_sparse_slot *slot; UINT32 pages; } inputs[XS_SPARSE_UPLOAD_TILES];
+    PTP_WORK work;
+    LONG next;
+    UINT32 count, bytes;
+};
+
+static void CALLBACK xs_sparse_compare_uploads(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
+{
+    struct xs_sparse_upload_jobs *jobs = context;
+    UINT32 i;
+
+    while ((i = InterlockedExchangeAdd(&jobs->next, 1)) < jobs->count)
+    {
+        const struct xs_sparse_slot *slot = jobs->inputs[i].slot;
+        struct xs_sparse_upload_diff *diff = &jobs->state->upload_diffs[i];
+        UINT32 pages = jobs->inputs[i].pages;
+        const BYTE *source = jobs->state->frame_view + (SIZE_T)slot->frame * XS_SPARSE_TILE;
+        const BYTE *shadow = slot->bank->shadow + slot->offset;
+
+        if (!slot->initialized)
+        {
+            diff->run_count = ~0u;
+            continue;
+        }
+        diff->run_count = 0;
+        diff->packed_size = 0;
+        while (pages)
+        {
+            UINT32 offset, size = xs_sparse_next_page_run(&pages, &offset);
+            BYTE *snapshot = diff->snapshot + offset;
+            SIZE_T start, end = 0;
+
+            if (!memcmp(source + offset, shadow + offset, size)) continue;
+            memcpy(snapshot, source + offset, size);
+            while ((start = xs_sparse_run_end(snapshot, shadow + offset, end, size, true)) < size)
+            {
+                if (diff->run_count == ARRAY_SIZE(diff->runs))
+                {
+                    diff->run_count = ~0u;
+                    pages = 0;
+                    break;
+                }
+                end = xs_sparse_run_end(snapshot, shadow + offset, start + 1, size, false);
+                /* The packed prefix trails the scan cursor. It cannot
+                 * overwrite the unread bytes in this or any later page. */
+                if (diff->packed_size != offset + start)
+                    memmove(diff->snapshot + diff->packed_size, snapshot + start, end - start);
+                diff->runs[diff->run_count++] = (struct xs_sparse_upload_run){offset + start, end - start};
+                diff->packed_size += end - start;
+            }
+        }
+    }
+}
+
+static bool xs_sparse_upload_tiles(struct xs_device *dev, ID3D12GraphicsCommandList *list,
+        ID3D12Resource *view, struct xs_sparse_upload_jobs *jobs,
+        struct xs_sparse_upload_batch *batch, UINT64 *compared)
+{
+    struct xs_sparse_state *state = jobs->state;
+    bool parallel = false;
+    UINT32 i;
+
+    if (jobs->count > 1 && jobs->bytes >= XS_SPARSE_PARALLEL_MIN_BYTES)
+    {
+        if (!state->upload_diffs)
+            state->upload_diffs = HeapAlloc(GetProcessHeap(), 0, sizeof(*state->upload_diffs) * ARRAY_SIZE(jobs->inputs));
+        if (state->upload_diffs && !jobs->work)
+            jobs->work = CreateThreadpoolWork(xs_sparse_compare_uploads, jobs, NULL);
+        if ((parallel = jobs->work != NULL))
+        {
+            /* The frame view stays mapped independently of guest VA aliases.
+             * The caller holds the sparse lock until both readers are done.
+             * Only the submit thread records and advances the upload shadow. */
+            jobs->next = 0;
+            SubmitThreadpoolWork(jobs->work);
+            xs_sparse_compare_uploads(NULL, jobs, NULL);
+            WaitForThreadpoolWorkCallbacks(jobs->work, TRUE);
+            TRACE("Batched sparse upload planning for %u tiles.\n", jobs->count);
+        }
+    }
+    for (i = 0; i < jobs->count; ++i)
+    {
+        struct xs_sparse_slot *slot = jobs->inputs[i].slot;
+        UINT32 pages = jobs->inputs[i].pages;
+        const struct xs_sparse_upload_diff *diff = parallel ? &state->upload_diffs[i] : NULL;
+
+        if (!diff || diff->run_count == ~0u)
+        {
+            if (!xs_sparse_upload_pages(dev, list, slot, view, pages, batch, compared)) return false;
+            continue;
+        }
+        if (diff->run_count)
+        {
+            BYTE *shadow = slot->bank->shadow + slot->offset;
+            UINT32 j, packed = 0;
+
+            if (!batch->uploaded && !batch->zeroed && !batch->zero_count)
+                xs_sparse_barrier(list, slot->bank->buffer, view);
+            if (!xs_stage_sparse_upload_runs(dev, list, slot->bank->buffer, slot->offset,
+                    diff->snapshot, diff->packed_size, diff->runs, diff->run_count))
+            {
+                if (!xs_sparse_upload_pages(dev, list, slot, view, pages, batch, compared)) return false;
+                continue;
+            }
+            for (j = 0; j < diff->run_count; ++j)
+            {
+                memcpy(shadow + diff->runs[j].offset, diff->snapshot + packed, diff->runs[j].size);
+                packed += diff->runs[j].size;
+            }
+            slot->shadow_has_data = true;
+            batch->uploaded += diff->packed_size;
+        }
+        *compared += __builtin_popcount(pages) * XS_SPARSE_CPU_PAGE;
+        slot->needs_scan = false;
+        xs_sparse_update_scan_mask(slot);
+    }
+    jobs->count = jobs->bytes = 0;
     return true;
 }
 
@@ -1135,8 +1277,9 @@ bool xs_sparse_prepare(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, 
     struct xs_sparse_mapping **entry, *map;
     struct xs_sparse_bank *bank;
     struct xs_sparse_upload_batch batch = {0};
-    bool success = false, rebuild, selected;
-    UINT32 i, scanned = 0;
+    struct xs_sparse_upload_jobs jobs;
+    bool success = false, rebuild, selected, parallel;
+    UINT32 i, scanned = 0, dirty_pages = 0;
     UINT64 safe_epoch, compared = 0;
 
     if (!state) return true;
@@ -1156,7 +1299,12 @@ bool xs_sparse_prepare(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, 
     if (!xs_sparse_update_bindings(q)) goto done;
 
     if ((rebuild = state->sources_changed)) xs_sparse_refresh_legacy_sources(state);
-    selected = state->views && xs_sparse_select_dirty(state);
+    selected = state->views && xs_sparse_select_dirty(state, &dirty_pages);
+    parallel = selected && dirty_pages >= XS_SPARSE_PARALLEL_MIN_BYTES / XS_SPARSE_CPU_PAGE
+            && state->frame_view && xs_watch_parallel_enabled();
+    jobs.state = state;
+    jobs.count = jobs.bytes = 0;
+    jobs.work = NULL;
 
     /* Visit only selected tiles, in bank offset order to batch copies. */
     for (bank = state->banks; bank; bank = bank->next)
@@ -1174,11 +1322,22 @@ bool xs_sparse_prepare(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, 
                     pages = slot->unwatched;
                     if (dirty & (1ull << bit)) pages |= slot->dirty;
                 }
-                if (!xs_sparse_upload_pages(dev, list, slot, state->views->host, pages, &batch, &compared)) goto done;
+                if (parallel)
+                {
+                    jobs.inputs[jobs.count].slot = slot;
+                    jobs.inputs[jobs.count++].pages = pages;
+                    if (slot->initialized) jobs.bytes += __builtin_popcount(pages) * XS_SPARSE_CPU_PAGE;
+                    if (jobs.count == ARRAY_SIZE(jobs.inputs)
+                            && !xs_sparse_upload_tiles(dev, list, state->views->host, &jobs, &batch, &compared))
+                        goto done;
+                }
+                else if (!xs_sparse_upload_pages(dev, list, slot, state->views->host, pages, &batch, &compared))
+                    goto done;
                 ++scanned;
                 tiles &= tiles - 1;
             }
         }
+    if (jobs.count && !xs_sparse_upload_tiles(dev, list, state->views->host, &jobs, &batch, &compared)) goto done;
     if (!xs_sparse_flush_zero_ranges(dev, list, &batch)) goto done;
     if (batch.uploaded || batch.zeroed)
     {
@@ -1192,6 +1351,7 @@ bool xs_sparse_prepare(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, 
             compared, batch.uploaded, batch.zeroed, selected, scanned, rebuild);
     success = true;
 done:
+    if (jobs.work) CloseThreadpoolWork(jobs.work);
     LeaveCriticalSection(&state->lock);
     return success;
 }
@@ -1261,6 +1421,7 @@ void xs_sparse_destroy(struct xs_device *dev)
     free(state->watch_ranges);
     free(state->watch_range_scratch);
     free(state->writes);
+    if (state->upload_diffs) HeapFree(GetProcessHeap(), 0, state->upload_diffs);
     HeapFree(GetProcessHeap(), 0, state->frames);
     HeapFree(GetProcessHeap(), 0, state);
     dev->sparse = NULL;

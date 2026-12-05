@@ -530,7 +530,7 @@ struct d3d12_resource
         VkImage vk_image;
     } u;
     unsigned int flags;
-    uint64_t view_serial;   /* unique, from its first buffer view on (vkd3d_create_buffer_view_for_resource) */
+    uint64_t view_serial;   /* Unique from the first view of this buffer. */
     struct vkd3d_texture_srv_cache *texture_srv_cache;
     struct vkd3d_transient_srv_cache *transient_srv_cache;
 
@@ -791,8 +791,23 @@ void d3d12_desc_create_uav(struct d3d12_desc *descriptor, struct d3d12_device *d
 void d3d12_desc_create_sampler(struct d3d12_desc *sampler, struct d3d12_device *device, const D3D12_SAMPLER_DESC *desc);
 void d3d12_desc_write_atomic(struct d3d12_desc *dst, const struct d3d12_desc *src, struct d3d12_device *device);
 
+struct vkd3d_raw_buffer_view
+{
+    VkBuffer buffer;
+    VkDeviceSize offset, range;
+    uint64_t serial;
+};
+
+struct vkd3d_root_buffer_view
+{
+    struct vkd3d_raw_buffer_view view;
+    VkBufferView handle;
+};
+
+void vkd3d_get_raw_buffer_view(struct d3d12_device *device, D3D12_GPU_VIRTUAL_ADDRESS address,
+        D3D12_ROOT_PARAMETER_TYPE type, struct vkd3d_raw_buffer_view *view);
 bool vkd3d_create_raw_buffer_view(struct d3d12_device *device,
-        D3D12_GPU_VIRTUAL_ADDRESS gpu_address, D3D12_ROOT_PARAMETER_TYPE parameter_type, VkBufferView *vk_buffer_view);
+        const struct vkd3d_raw_buffer_view *view, VkBufferView *vk_buffer_view);
 HRESULT vkd3d_create_static_sampler(struct d3d12_device *device,
         const D3D12_STATIC_SAMPLER_DESC *desc, VkSampler *vk_sampler);
 
@@ -1265,6 +1280,7 @@ struct d3d12_command_allocator
     VkBufferView *buffer_views;
     size_t buffer_views_size;
     size_t buffer_view_count;
+    struct vkd3d_root_buffer_view root_buffer_views[128];
 
     struct vkd3d_buffer *transfer_buffers;
     size_t transfer_buffers_size;

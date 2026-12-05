@@ -250,12 +250,32 @@ static void xs_cl_checkpoint(struct xs_cmd_list *cl)
  * arguments cannot change while a window is open: it closes at every command that writes memory or orders work
  * (barriers, copies, clears, writes, dispatches, waits), when the scratch is reused, and at Close/Reset.
  * XS_EI_WINDOW=0 clamps every execute on its own. */
+/* The GPU consumes these upload counts after the recording is submitted.
+ * Keep the running totals off the upload mapping while recording. */
+static inline void xs_cl_close_indirect_batch(struct xs_cmd_list *cl)
+{
+    if (cl->ei_batch.table)
+    {
+        cl->ei_batch.table->count = cl->ei_batch.jobs;
+        cl->ei_batch.table = NULL;
+    }
+}
+
+static inline void xs_cl_close_mesh_merge(struct xs_cmd_list *cl)
+{
+    if (cl->mesh_merge.count)
+    {
+        *cl->mesh_merge.count = cl->mesh_merge.draws;
+        cl->mesh_merge.count = NULL;
+    }
+}
+
 static inline void xs_cl_close_indirect_windows(struct xs_cmd_list *cl)
 {
     cl->eiw_res = NULL;
     cl->eil_res = NULL;
-    cl->ei_batch.table = NULL;
-    cl->mesh_merge.count = NULL;
+    xs_cl_close_indirect_batch(cl);
+    xs_cl_close_mesh_merge(cl);
 }
 
 static inline void xs_cl_close_compute_batch(struct xs_cmd_list *cl)
@@ -288,8 +308,8 @@ static void xs_cl_cmd_mark(struct xs_cmd_list *cl, const char *name)
         xs_cl_eiw_close(cl);
     if (cl && cl->ei_batch.table
             && (!strcmp(name, "BeginQuery") || !strcmp(name, "EndQuery") || !strcmp(name, "SetPredication")))
-        cl->ei_batch.table = NULL;
-    if (cl && cl->mesh_merge.count && strcmp(name, "SetGraphicsRootSRV")) cl->mesh_merge.count = NULL;
+        xs_cl_close_indirect_batch(cl);
+    if (cl && cl->mesh_merge.count && strcmp(name, "SetGraphicsRootSRV")) xs_cl_close_mesh_merge(cl);
     if (cl) cl->part_work = true; /* every caller records work (copies, clears, barriers, writes): see xs_cl_wait_value */
     if (!cl || !xs_checkpoints_path() || !cl->host_cl) return;
     marker = ((UINT64)cl->ckpt_serial << 32) | ++cl->ckpt_count;
@@ -893,9 +913,9 @@ static bool xs_cl_indirect_read_only(const struct xs_cmd_list *cl)
 static void xs_cl_prepare_graphics_roots(struct xs_cmd_list *cl)
 {
     xs_cl_close_compute_batch(cl);
-    cl->mesh_merge.count = NULL;
+    xs_cl_close_mesh_merge(cl);
     if (cl->ei_batch.table && !xs_cl_indirect_read_only(cl))
-        cl->ei_batch.table = NULL;
+        xs_cl_close_indirect_batch(cl);
     if (cl->gfx_roots_clobbered)
     {
         xs_cl_restore_graphics_root_state(cl);
@@ -907,8 +927,8 @@ static void xs_cl_prepare_graphics_roots(struct xs_cmd_list *cl)
 
 static void xs_cl_prepare_compute_roots(struct xs_cmd_list *cl)
 {
-    cl->mesh_merge.count = NULL;
-    if (cl->ei_batch.table) cl->ei_batch.table = NULL;
+    xs_cl_close_mesh_merge(cl);
+    xs_cl_close_indirect_batch(cl);
     if (cl->cmp_roots_clobbered)
     {
         xs_cl_restore_compute_root_state(cl);
@@ -2442,7 +2462,7 @@ static void WINAPI xs_cl_ResolveSubresource(struct xs_cmd_list *cl, struct xs_re
 
 static void WINAPI xs_cl_IASetPrimitiveTopology(struct xs_cmd_list *cl, D3D12_PRIMITIVE_TOPOLOGY topo)
 {
-    if (cl->cur_topology != topo) cl->mesh_merge.count = NULL;
+    if (cl->cur_topology != topo) xs_cl_close_mesh_merge(cl);
     cl->cur_topology = topo;
     /* Xbox Scarlett extended primitive topologies -> standard D3D12/Vulkan equivalents */
     switch ((UINT)topo)
@@ -2474,7 +2494,7 @@ static void WINAPI xs_cl_RSSetViewports(struct xs_cmd_list *cl, UINT cnt, const 
         UINT n = cnt > 16u ? 16u : cnt;
         if (cl->mesh_merge.count && (cnt > n || cl->cur_viewport_count != n
                 || memcmp(cl->cur_viewports, vp, n * sizeof(*vp))))
-            cl->mesh_merge.count = NULL;
+            xs_cl_close_mesh_merge(cl);
         memcpy(cl->cur_viewports, vp, n * sizeof(*vp));
         cl->cur_viewport_count = n;
     }
@@ -2491,7 +2511,7 @@ static void WINAPI xs_cl_RSSetScissorRects(struct xs_cmd_list *cl, UINT cnt, con
         UINT n = cnt > 16u ? 16u : cnt;
         if (cl->mesh_merge.count && (cnt > n || cl->cur_scissor_count != n
                 || memcmp(cl->cur_scissors, r, n * sizeof(*r))))
-            cl->mesh_merge.count = NULL;
+            xs_cl_close_mesh_merge(cl);
         memcpy(cl->cur_scissors, r, n * sizeof(*r));
         cl->cur_scissor_count = n;
     }
@@ -2500,14 +2520,14 @@ static void WINAPI xs_cl_RSSetScissorRects(struct xs_cmd_list *cl, UINT cnt, con
 
 static void WINAPI xs_cl_OMSetBlendFactor(struct xs_cmd_list *cl, const FLOAT f[4])
 {
-    cl->mesh_merge.count = NULL;
+    xs_cl_close_mesh_merge(cl);
     if (f) { memcpy(cl->cur_blend_factor, f, sizeof(cl->cur_blend_factor)); cl->cur_blend_factor_set = true; }
     if (cl->host_cl) ID3D12GraphicsCommandList6_OMSetBlendFactor(cl->host_cl, f);
 }
 
 static void WINAPI xs_cl_OMSetStencilRef(struct xs_cmd_list *cl, UINT ref)
 {
-    if (!cl->cur_stencil_ref_set || cl->cur_stencil_ref != ref) cl->mesh_merge.count = NULL;
+    if (!cl->cur_stencil_ref_set || cl->cur_stencil_ref != ref) xs_cl_close_mesh_merge(cl);
     cl->cur_stencil_ref = ref;
     cl->cur_stencil_ref_set = true;
     if (xs_cl_should_dump(cl))
@@ -2519,7 +2539,7 @@ static void WINAPI xs_cl_SetPipelineState(struct xs_cmd_list *cl, struct xs_pso 
 {
     if (cl->cur_pso != pso)
     {
-        cl->mesh_merge.count = NULL;
+        xs_cl_close_mesh_merge(cl);
         xs_cl_close_compute_batch(cl);
     }
     cl->cur_pso = pso;
@@ -3138,7 +3158,7 @@ static void WINAPI xs_cl_SetDescriptorHeaps(struct xs_cmd_list *cl, UINT num, st
             heap_mask |= 1u << D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
             if (cl->bound_srv_heap != heaps[i])
             {
-                cl->mesh_merge.count = NULL;
+                xs_cl_close_mesh_merge(cl);
                 cl->mesh_merge_tables = 0;
             }
             cl->bound_srv_heap = heaps[i];
@@ -3148,7 +3168,7 @@ static void WINAPI xs_cl_SetDescriptorHeaps(struct xs_cmd_list *cl, UINT num, st
             heap_mask |= 1u << D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
             if (cl->bound_smp_heap != heaps[i])
             {
-                cl->mesh_merge.count = NULL;
+                xs_cl_close_mesh_merge(cl);
                 cl->mesh_merge_tables = 0;
             }
             cl->bound_smp_heap = heaps[i];
@@ -3161,7 +3181,7 @@ static void WINAPI xs_cl_SetDescriptorHeaps(struct xs_cmd_list *cl, UINT num, st
         cl->compute_batch_tables = 0;
         if (cl->mesh_merge_heap_mask != heap_mask)
         {
-            cl->mesh_merge.count = NULL;
+            xs_cl_close_mesh_merge(cl);
             cl->mesh_merge_tables = 0;
             cl->mesh_merge_heap_mask = heap_mask;
         }
@@ -3241,7 +3261,7 @@ static void WINAPI xs_cl_SetGraphicsRootSignature(struct xs_cmd_list *cl, struct
         return;
     }
     cl->cur_gfx_rs = rs;
-    cl->mesh_merge.count = NULL;
+    xs_cl_close_mesh_merge(cl);
     cl->mesh_merge_tables = 0;
     xs_cl_invalidate_gfx_root_args(cl);
     memset(cl->gfx_root_kind, 0, sizeof(cl->gfx_root_kind));
@@ -3653,7 +3673,7 @@ static void WINAPI xs_cl_OMSetRenderTargets(struct xs_cmd_list *cl, UINT num_rt,
     struct xs_resource *dr = NULL;
     UINT i;
     if (!cl->host_cl) return;
-    cl->mesh_merge.count = NULL;
+    xs_cl_close_mesh_merge(cl);
     if (num_rt > 8) num_rt = 8;
     if (dsv && xs_desc_resolve_cpu(cl->dev, *dsv, &dh, &di, &host_dsv))
     {
@@ -3950,23 +3970,21 @@ static bool xs_cl_emit_mesh_merge(struct xs_cmd_list *cl, ID3D12PipelineState *p
 
     /* Active batches take graphics root arguments from the shadow state.
      * The ordinary arguments stay clobbered until a draw needs them. */
-    count = cl->mesh_merge.count;
-    if (count && cl->mesh_merge.job == job && cl->mesh_merge.pso == pso
-            && slot == cl->mesh_merge.first_slot + *count
+    if (cl->mesh_merge.count && cl->mesh_merge.job == job && cl->mesh_merge.pso == pso
+            && slot == cl->mesh_merge.first_slot + cl->mesh_merge.draws
             && (rs->mesh_merge_srv == UINT_MAX || SUCCEEDED(cl->dev->set_mesh_merge_view(
-            (ID3D12GraphicsCommandList *)cl->host_cl, cl->mesh_merge.token, *count, srv))))
+            (ID3D12GraphicsCommandList *)cl->host_cl, cl->mesh_merge.token, cl->mesh_merge.draws, srv))))
     {
-        memcpy(cl->mesh_merge.records + *count * rs->mesh_merge_dwords,
+        memcpy(cl->mesh_merge.records + cl->mesh_merge.draws * rs->mesh_merge_dwords,
                 snapshot, rs->mesh_merge_dwords * sizeof(UINT32));
-        ++*count;
+        ++cl->mesh_merge.draws;
         ++cl->mesh_merge_appended;
         return true;
     }
-    cl->mesh_merge.count = NULL;
+    xs_cl_close_mesh_merge(cl);
     if (!(count = xs_cmd_alloc_indirect_upload(cl->alloc, 256 + limit * rs->mesh_merge_dwords * sizeof(UINT32),
             &va, &upload, &count_offset))) return false;
     records = count + 256 / sizeof(UINT32);
-    *count = 1;
     memcpy(records, snapshot, rs->mesh_merge_dwords * sizeof(UINT32));
 
     ID3D12GraphicsCommandList6_SetGraphicsRootSignature(cl->host_cl, rs->mesh_merge_rs);
@@ -3989,6 +4007,7 @@ static bool xs_cl_emit_mesh_merge(struct xs_cmd_list *cl, ID3D12PipelineState *p
                 cl->indirect_scratch, offset, upload, count_offset);
         cl->bound_host_pso = NULL;
         cl->mesh_merge.count = count;
+        cl->mesh_merge.draws = 1;
         cl->mesh_merge.records = records;
         cl->mesh_merge.job = job;
         cl->mesh_merge.pso = pso;
@@ -4145,7 +4164,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                     && aoff >= cl->eiw_base && aoff < cl->eiw_end && !((aoff - cl->eiw_base) % cl->eiw_spacing)
                     && cl->indirect_scratch_state == D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
             {
-                cl->ei_batch.table = NULL;
+                xs_cl_close_indirect_batch(cl);
                 InterlockedIncrement(&cl->dev->ei_windowed);
                 if (clamp_kind == 2u)
                     xs_cl_prepare_compute_roots(cl);
@@ -4169,15 +4188,14 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
             record_fits = aoff - batch_base <= source_size - min_stride;
             if (record_fits && cl->ei_batch.table && cl->ei_batch.source == arg && cl->ei_batch.host_source == arg->host_res
                     && cl->ei_batch.source_base == batch_base && cl->ei_batch.kind == clamp_kind
-                    && cl->ei_batch.table->count < XS_INDIRECT_BATCH_RECORDS
+                    && cl->ei_batch.jobs < XS_INDIRECT_BATCH_RECORDS
                     && cl->indirect_scratch_state == D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
             {
-                UINT slot = cl->ei_batch.table->count;
+                UINT slot = cl->ei_batch.jobs++;
                 UINT64 offset = cl->ei_batch.scratch_offset + XS_INDIRECT_BATCH_STRIDE * slot;
 
                 /* The earlier clamp reads this allocator-owned table on execution. */
                 cl->ei_batch.table->offsets[slot] = (aoff - batch_base) / sizeof(UINT32);
-                cl->ei_batch.table->count = slot + 1;
                 if (mesh_merge_pso && xs_cl_emit_mesh_merge(cl, mesh_merge_pso, slot, offset)) return;
                 xs_cl_prepare_graphics_roots(cl);
                 ID3D12GraphicsCommandList6_ExecuteIndirect(cl->host_cl, sig->host_sig, 1,
@@ -4192,14 +4210,13 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                     && (table = xs_cmd_alloc_indirect_table(cl->alloc, &table_va)))
             {
                 table->offsets[0] = (aoff - batch_base) / sizeof(UINT32);
-                table->count = 1;
                 eff_max = cap_max = XS_INDIRECT_BATCH_RECORDS;
                 clamp_stride = XS_INDIRECT_BATCH_STRIDE;
                 cl->eiw_res = NULL;
             }
         }
-        cl->ei_batch.table = NULL;
-        cl->mesh_merge.count = NULL;
+        xs_cl_close_indirect_batch(cl);
+        xs_cl_close_mesh_merge(cl);
         if (!table && window && max_cnt == 1 && !cnt)
         {
             /* Open a window here: up to 64 KiB of records at the learned spacing */
@@ -4317,6 +4334,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                 if (table)
                 {
                     cl->ei_batch.table = table;
+                    cl->ei_batch.jobs = 1;
                     cl->ei_batch.source = arg;
                     cl->ei_batch.host_source = arg->host_res;
                     cl->ei_batch.source_base = batch_base;
@@ -4357,7 +4375,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
         }
     }
 
-    cl->ei_batch.table = NULL;
+    xs_cl_close_indirect_batch(cl);
     if (cl->cur_pso && cl->cur_pso->is_compute)
         xs_cl_prepare_compute_roots(cl);
     else
@@ -4526,7 +4544,7 @@ static void WINAPI xs_cl_FillMemoryWith128BitValueX(struct xs_cmd_list *cl, D3D1
 static void WINAPI xs_cl_OMSetDepthBoundsX(struct xs_cmd_list *cl, FLOAT min_z, FLOAT max_z)
 {
     if (!cl->cur_depth_bounds_set || cl->cur_depth_bounds[0] != min_z || cl->cur_depth_bounds[1] != max_z)
-        cl->mesh_merge.count = NULL;
+        xs_cl_close_mesh_merge(cl);
     cl->cur_depth_bounds[0] = min_z;
     cl->cur_depth_bounds[1] = max_z;
     cl->cur_depth_bounds_set = true;
@@ -4709,7 +4727,7 @@ static void WINAPI xs_cl_OMSetDepthBounds(struct xs_cmd_list *cl, FLOAT min_z, F
 
 static void WINAPI xs_cl_SetSamplePositions(struct xs_cmd_list *cl, UINT ns, UINT np, D3D12_SAMPLE_POSITION *pos)
 {
-    cl->mesh_merge.count = NULL;
+    xs_cl_close_mesh_merge(cl);
     if (cl->host_cl) ID3D12GraphicsCommandList6_SetSamplePositions(cl->host_cl, ns, np, pos);
 }
 
@@ -4726,7 +4744,7 @@ static void WINAPI xs_cl_ResolveSubresourceRegion(struct xs_cmd_list *cl, struct
 
 static void WINAPI xs_cl_SetViewInstanceMask(struct xs_cmd_list *cl, UINT mask)
 {
-    cl->mesh_merge.count = NULL;
+    xs_cl_close_mesh_merge(cl);
     if (cl->host_cl) ID3D12GraphicsCommandList6_SetViewInstanceMask(cl->host_cl, mask);
 }
 
@@ -4775,13 +4793,13 @@ static void WINAPI xs_cl_EndRenderPass(struct xs_cmd_list *cl)
 static void WINAPI xs_cl_RSSetShadingRate(struct xs_cmd_list *cl, D3D12_SHADING_RATE rate,
         const D3D12_SHADING_RATE_COMBINER *comb)
 {
-    cl->mesh_merge.count = NULL;
+    xs_cl_close_mesh_merge(cl);
     if (cl->host_cl) ID3D12GraphicsCommandList6_RSSetShadingRate(cl->host_cl, rate, comb);
 }
 
 static void WINAPI xs_cl_RSSetShadingRateImage(struct xs_cmd_list *cl, struct xs_resource *img)
 {
-    cl->mesh_merge.count = NULL;
+    xs_cl_close_mesh_merge(cl);
     if (cl->host_cl) ID3D12GraphicsCommandList6_RSSetShadingRateImage(cl->host_cl, img ? img->host_res : NULL);
 }
 
@@ -4904,7 +4922,7 @@ static void WINAPI xs_cl_Barrier(struct xs_cmd_list *cl, UINT32 num_groups, cons
 
 static void WINAPI xs_cl_OMSetFrontAndBackStencilRef(struct xs_cmd_list *cl, UINT front, UINT back)
 {
-    cl->mesh_merge.count = NULL;
+    xs_cl_close_mesh_merge(cl);
     if (xs_cl_should_dump(cl))
         WARN("FDUMP[%I64u] OMSetFrontAndBackStencilRef front=%u back=%u\n", cl->dev->dbg_present_count, front, back);
     if (cl->host_cl) ID3D12GraphicsCommandList6_OMSetStencilRef(cl->host_cl, front);
@@ -4936,7 +4954,7 @@ static HRESULT WINAPI xs_dma_LZDecompressMemoryX(struct xs_cmd_list *cl, D3D12_G
 
 static void WINAPI xs_cl_OMSetSampleMaskX(struct xs_cmd_list *cl, UINT64 mask)
 {
-    if (cl->disabled_quad_samples != ~mask) cl->mesh_merge.count = NULL;
+    if (cl->disabled_quad_samples != ~mask) xs_cl_close_mesh_merge(cl);
     cl->disabled_quad_samples = ~mask;
 }
 

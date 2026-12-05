@@ -1471,7 +1471,7 @@ struct xs_cmd_list
         const struct xs_resource *source;
         ID3D12Resource *host_source;
         UINT64 source_base, scratch_offset;
-        UINT kind;
+        UINT kind, jobs;
     } ei_batch;
     UINT32                       indirect_observed_spacing;
     bool                         indirect_predicated;
@@ -1480,7 +1480,7 @@ struct xs_cmd_list
         UINT32 *count, *records;
         const struct xs_pso *pso;
         const struct xs_indirect_job_table *job;
-        UINT first_slot;
+        UINT first_slot, draws;
         UINT64 token;
     } mesh_merge;
     UINT64                       mesh_merge_tables;

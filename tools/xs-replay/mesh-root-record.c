@@ -19,6 +19,7 @@ typedef HRESULT (WINAPI *root_fn)(void *, UINT, const void *, SIZE_T, REFIID, vo
 typedef HRESULT (WINAPI *allocator_fn)(void *, D3D12_COMMAND_LIST_TYPE, REFIID, void **);
 typedef HRESULT (WINAPI *heap_fn)(void *, const D3D12_DESCRIPTOR_HEAP_DESC *, REFIID, void **);
 typedef HRESULT (WINAPI *list_fn)(void *, UINT, D3D12_COMMAND_LIST_TYPE, void *, void *, REFIID, void **);
+typedef HRESULT (WINAPI *close_fn)(void *);
 typedef HRESULT (WINAPI *signature_fn)(void *, const D3D12_COMMAND_SIGNATURE_DESC *, void *, REFIID, void **);
 typedef HRESULT (WINAPI *stream_pso_fn)(void *, const D3D12_PIPELINE_STATE_STREAM_DESC *, REFIID, void **);
 typedef HRESULT (WINAPI *committed_fn)(void *, const D3D12_HEAP_PROPERTIES *, D3D12_HEAP_FLAGS,
@@ -294,7 +295,7 @@ int main(int argc, char **argv)
     D3D12_GPU_DESCRIPTOR_HANDLE tables[ARRAYSIZE(colours)];
     UINT64 va, token, replacement;
     UINT set;
-    UINT32 *words, *mapped;
+    UINT32 *words, *mapped, *published_count = NULL;
 
     EXPECT((argc == 3 || translated || unsupported || captured || time_views) && xs && event);
     CHECK(((device_fn)GetProcAddress(xs, "D3D12XboxCreateDevice"))(
@@ -509,7 +510,7 @@ int main(int argc, char **argv)
         }
         if (time_guest)
         {
-            CHECK(ID3D12GraphicsCommandList6_Close(list));
+            CHECK(METHOD(guest_list, 9, close_fn)(guest_list));
             QueryPerformanceCounter(&end);
             EXPECT(guest_list->mesh_merge_runs == draws / XS_INDIRECT_BATCH_RECORDS);
             EXPECT(guest_list->mesh_merge_appended == draws - guest_list->mesh_merge_runs);
@@ -520,7 +521,7 @@ int main(int argc, char **argv)
         printf("Scarlett recorded %u counted draws and %u appends\n", guest_list->mesh_merge_runs, guest_list->mesh_merge_appended);
         EXPECT(guest_list->mesh_merge_runs == (control ? 0 : split || full ? 2 : 1));
         EXPECT(guest_list->mesh_merge_appended == (full ? 63 : (!control && !split)));
-        if (!control) EXPECT(*guest_list->mesh_merge.count == (split || full ? 1 : 2));
+        if (!control) EXPECT((published_count = guest_list->mesh_merge.count));
         if (fallback)
         {
             METHOD(guest_list, 34, set_root_fn)(guest_list, guest_root);
@@ -541,6 +542,7 @@ int main(int argc, char **argv)
         transition.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         transition.Transition.StateBefore = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
         ID3D12GraphicsCommandList6_ResourceBarrier(list, 1, &transition);
+        guest_list->indirect_scratch_state = transition.Transition.StateAfter;
         ID3D12GraphicsCommandList6_CopyBufferRegion(list, readback, 512, guest_list->indirect_scratch, 0, 64);
         transition.Transition.Subresource = 0;
         transition.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
@@ -569,7 +571,9 @@ int main(int argc, char **argv)
     transition.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
     transition.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
     ID3D12GraphicsCommandList6_ResourceBarrier(list, 1, &transition);
-    CHECK(ID3D12GraphicsCommandList6_Close(list));
+    if (guest) CHECK(METHOD(guest_list, 9, close_fn)(guest_list));
+    else CHECK(ID3D12GraphicsCommandList6_Close(list));
+    if (published_count) EXPECT(*published_count == (split || full ? 1 : 2));
     if (!guest) EXPECT(set_view((ID3D12GraphicsCommandList *)list, replacement, 0, va) == E_INVALIDARG);
     for (unsigned i = 0; i < ((full || (translated && !guest)) ? 3u : 2u); ++i)
     {

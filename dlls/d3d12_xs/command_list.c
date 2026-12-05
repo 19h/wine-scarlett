@@ -4840,14 +4840,21 @@ static void WINAPI xs_cl_Barrier(struct xs_cmd_list *cl, UINT32 num_groups, cons
         }
         else if (groups[g].Type == D3D12_BARRIER_TYPE_BUFFER && groups[g].pBufferBarriers)
         {
-            for (i = 0; i < groups[g].NumBarriers; ++i)
+            D3D12_RESOURCE_BARRIER barriers[32];
+            UINT32 first = 0, count;
+
+            while (first < groups[g].NumBarriers)
             {
-                const D3D12_BUFFER_BARRIER *bb = &groups[g].pBufferBarriers[i];
-                struct xs_resource *xr = (struct xs_resource *)bb->pResource;
-                D3D12_RESOURCE_BARRIER uav = {0};
-                uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-                uav.UAV.pResource = xr ? xr->host_res : NULL;
-                ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, 1, &uav);
+                count = min(groups[g].NumBarriers - first, ARRAY_SIZE(barriers));
+                for (i = 0; i < count; ++i)
+                {
+                    struct xs_resource *xr = (struct xs_resource *)groups[g].pBufferBarriers[first + i].pResource;
+
+                    barriers[i] = (D3D12_RESOURCE_BARRIER){.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            .UAV.pResource = xr ? xr->host_res : NULL};
+                }
+                ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, count, barriers);
+                first += count;
             }
         }
         else if (groups[g].Type == D3D12_BARRIER_TYPE_TEXTURE && groups[g].pTextureBarriers)

@@ -14941,7 +14941,8 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
         UINT32 *be_src   = HeapAlloc(GetProcessHeap(), 0, num_bbs * sizeof(*be_src));
         UINT32 *be_dst   = HeapAlloc(GetProcessHeap(), 0, num_bbs * sizeof(*be_dst));
         UINT32 num_bes = 0, b, idx = 0;
-        bool compute_forward = prog->stage == XS_STAGE_CS && !c->w64_folded;
+        /* Folded Wave64 still has a single guest PC for both halves. */
+        bool compute_forward = prog->stage == XS_STAGE_CS;
         struct spv_cfg_ctx cfg;
 
         if (!bb_first || !bb_end || !be_src || !be_dst)

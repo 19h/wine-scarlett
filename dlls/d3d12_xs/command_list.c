@@ -330,19 +330,24 @@ static void xs_dbg_page_validate(struct xs_cmd_list *cl)
         if (rs->params[p].type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) continue;
         for (k = 0; k < 128; k += 1)
         {
-            UINT32 x = tbl[p] + k, page = x >> XS_DESC_PAGE_SHIFT, i;
+            UINT32 x = tbl[p] + k, page = x >> XS_DESC_PAGE_SHIFT, mapped, pool;
             bool pending = false;
             if (x < XS_DESC_RING_BASE || x >= h->desc.NumDescriptors) continue;
             AcquireSRWLockShared(&h->page_lock);
-            for (i = 0; i < h->pending_count; ++i) if (h->pending_pages[i] == page) { pending = true; break; }
+            mapped = page < XS_DESC_MAX_XBOX_PAGES ? h->ring_pt[page] : 0;
+            if (mapped)
+            {
+                pool = mapped - XS_DESC_RING_PAGE0;
+                pending = h->pending_pages[pool].generation == h->pool_gen[pool];
+            }
             ReleaseSRWLockShared(&h->page_lock);
-            if (!h->ring_pt[page] || pending)
+            if (!mapped || pending)
             {
                 LONG n = InterlockedIncrement(&n_bad);
                 if (n <= 40)
                     ERR("PAGE_INVALID #%ld f=%I64u %s param=%u base=%u x=%u page=%u mapped=%u pending=%u kind=%u vs/cs=%08x\n", (long)n,
                             cl->dev->dbg_present_count, cl->cur_pso->is_compute ? "CS" : "GFX", p, tbl[p], x, page,
-                            h->ring_pt[page], pending, h->entries[x].kind,
+                            mapped, pending, h->entries[x].kind,
                             xs_blob_tag(cl->cur_pso->is_compute ? &cl->cur_pso->cs : cl->cur_pso->is_mesh ? &cl->cur_pso->ms : &cl->cur_pso->vs));
                 break;
             }

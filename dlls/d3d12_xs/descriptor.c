@@ -783,6 +783,30 @@ static void xs_desc_touch_page_locked(struct xs_desc_heap *h, UINT32 page)
     __atomic_store_n(&h->pool_touch_epoch[index], (UINT64)h->dev->submit_epoch, __ATOMIC_RELEASE);
 }
 
+static void xs_desc_unlink_pending_page(struct xs_desc_heap *h, struct xs_desc_pending_page *page)
+{
+    if (page->newer) h->pending_pages[page->newer - 1].older = page->older;
+    else h->pending_head = page->older;
+    if (page->older) h->pending_pages[page->older - 1].newer = page->newer;
+    page->newer = page->older = 0;
+}
+
+static void xs_desc_queue_pending_page(struct xs_desc_heap *h, UINT32 pool)
+{
+    struct xs_desc_pending_page *page = &h->pending_pages[pool];
+
+    /* A reused host slot supersedes any queued population for its old
+     * owner. A job already taken by the drain will check its generation. */
+    if (page->newer || page->older || h->pending_head == pool + 1)
+        xs_desc_unlink_pending_page(h, page);
+    else
+        __atomic_store_n(&h->pending_count, h->pending_count + 1, __ATOMIC_RELEASE);
+    page->generation = h->pool_gen[pool];
+    page->older = h->pending_head;
+    if (page->older) h->pending_pages[page->older - 1].newer = pool + 1;
+    h->pending_head = pool + 1;
+}
+
 static UINT32 xs_desc_map_page(struct xs_desc_heap *h, UINT32 xpage)
 {
     UINT32 frame, i, best = ~0u, best_age = 0, pp;
@@ -800,6 +824,7 @@ static UINT32 xs_desc_map_page(struct xs_desc_heap *h, UINT32 xpage)
     {
         UINT32 c = (h->pool_cursor + i) % XS_DESC_POOL_PAGES;
         UINT32 age;
+        if (XS_DESC_RING_PAGE0 + c == h->populating_page) continue;
         if (!h->pool_owner[c]) { best = c; break; }
         age = frame - h->pool_touch[c];
         /* Evict only pages the GPU can no longer reference: idle for a few frames AND every queue has
@@ -812,7 +837,11 @@ static UINT32 xs_desc_map_page(struct xs_desc_heap *h, UINT32 xpage)
         if (InterlockedIncrement(&warned) <= 5)
             ERR("descriptor page pool exhausted (heap %u, xbox page %u); reusing oldest page\n", h->heap_id, xpage);
         for (i = 0, best_age = 0; i < XS_DESC_POOL_PAGES; ++i)
-            if (best == ~0u || frame - h->pool_touch[i] > best_age) { best = i; best_age = frame - h->pool_touch[i]; }
+            if (XS_DESC_RING_PAGE0 + i != h->populating_page && (best == ~0u || frame - h->pool_touch[i] > best_age))
+            {
+                best = i;
+                best_age = frame - h->pool_touch[i];
+            }
     }
     if (h->pool_owner[best])
     {
@@ -826,7 +855,7 @@ static UINT32 xs_desc_map_page(struct xs_desc_heap *h, UINT32 xpage)
     pp = XS_DESC_RING_PAGE0 + best;
     h->pool_owner[best] = (UINT16)(xpage + 1u);
     xs_desc_touch_page_locked(h, pp);
-    if (h->pool_gen && ++h->pool_gen[best] == 0) h->pool_gen[best] = 1u;
+    if (++h->pool_gen[best] == 0) h->pool_gen[best] = 1u;
     h->pool_cursor = (best + 1u) % XS_DESC_POOL_PAGES;
     if (xpage >= 1920u && xpage < 1940u)
         ERR("PAGE_TRACE map xpage=%u -> host page %u at f=%u epoch=%I64u\n", xpage, pp, frame, (UINT64)h->dev->submit_epoch);
@@ -851,8 +880,7 @@ static UINT32 xs_desc_map_page(struct xs_desc_heap *h, UINT32 xpage)
     }
     h->stride_ptr[XS_DESC_STRIDE_SLOT + xpage] = pp;
     h->stride_ptr[XS_DESC_REV_BASE + best] = xpage;
-    if (h->pending_pages && h->pending_count < XS_DESC_MAX_XBOX_PAGES)
-        h->pending_pages[h->pending_count++] = (UINT16)xpage;
+    xs_desc_queue_pending_page(h, best);
     __atomic_store_n(&h->ring_pt[xpage], (UINT16)pp, __ATOMIC_RELEASE);
     ReleaseSRWLockExclusive(&h->page_lock);
     return pp;
@@ -861,33 +889,52 @@ static UINT32 xs_desc_map_page(struct xs_desc_heap *h, UINT32 xpage)
 /* Populate host pages mapped since the last call from the Xbox shadow (called before each submission). */
 void xs_desc_flush_pending_pages(struct xs_device *dev, struct xs_desc_heap *h)
 {
-    UINT16 local[256];
-    UINT32 n, i, k;
+    struct { UINT32 pool, generation; } pending[256];
+    UINT32 n, i;
 
-    if (!h || !h->pending_pages || !h->pending_count) return;
+    if (!h || !__atomic_load_n(&h->pending_count, __ATOMIC_ACQUIRE)) return;
     EnterCriticalSection(&dev->desc_lock);
-    for (;;)
+    AcquireSRWLockExclusive(&h->page_lock);
+    while (h->pending_head)
     {
-        AcquireSRWLockExclusive(&h->page_lock);
-        n = h->pending_count < ARRAY_SIZE(local) ? h->pending_count : ARRAY_SIZE(local);
-        h->pending_count -= n;
-        memcpy(local, h->pending_pages + h->pending_count, n * sizeof(local[0]));
-        ReleaseSRWLockExclusive(&h->page_lock);
-        if (!n) break;
-        for (i = 0; i < n; ++i)
+        for (n = 0; n < ARRAY_SIZE(pending) && h->pending_head; ++n)
         {
-            UINT32 first = (UINT32)local[i] << XS_DESC_PAGE_SHIFT;
+            UINT32 pool = h->pending_head - 1;
+            struct xs_desc_pending_page *page = &h->pending_pages[pool];
+
+            pending[n].pool = pool;
+            pending[n].generation = page->generation;
+            xs_desc_unlink_pending_page(h, page);
+        }
+        /* Process the newest batch in assignment order, as before. */
+        for (i = n; i; --i)
+        {
+            UINT32 pool = pending[i - 1].pool, first, k;
+
+            if (pending[i - 1].generation != h->pool_gen[pool]) continue;
+            first = ((UINT32)h->pool_owner[pool] - 1) << XS_DESC_PAGE_SHIFT;
+            /* Publishers take page_lock themselves. Pin the assignment
+             * until the last slot is processed. */
+            h->populating_page = XS_DESC_RING_PAGE0 + pool;
+            ReleaseSRWLockExclusive(&h->page_lock);
             for (k = 0; k < (1u << XS_DESC_PAGE_SHIFT) && first + k < h->desc.NumDescriptors; ++k)
             {
                 const UINT32 *dw = (const UINT32 *)(h->shadow_cpu + (SIZE_T)(first + k) * h->xbox_inc);
-                /* Only slots the shadow knows; others may hold descriptors written directly to the host */
+
+                /* The shadow may omit descriptors written directly to the host. */
                 if (h->entries[first + k].kind == XS_DESC_EMPTY && !xs_is_cbv(dw)
                         && !xs_is_buffer_srv(dw) && dw[0] != XS_DESC_TOKEN_MAGIC)
                     continue;
                 xs_desc_sync_slot_locked(dev, h, first + k, true);
             }
+            AcquireSRWLockExclusive(&h->page_lock);
+            h->populating_page = 0;
+            h->pending_pages[pool].generation = 0;
         }
+        /* A racing flush must wait while a batch is being processed. */
+        __atomic_store_n(&h->pending_count, h->pending_count - n, __ATOMIC_RELEASE);
     }
+    ReleaseSRWLockExclusive(&h->page_lock);
     LeaveCriticalSection(&dev->desc_lock);
 }
 
@@ -2926,14 +2973,15 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
             h->pool_touch = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, XS_DESC_POOL_PAGES * sizeof(*h->pool_touch));
             h->pool_touch_epoch = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, XS_DESC_POOL_PAGES * sizeof(*h->pool_touch_epoch));
             h->pool_gen = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, XS_DESC_POOL_PAGES * sizeof(*h->pool_gen));
-            h->pending_pages = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, XS_DESC_MAX_XBOX_PAGES * sizeof(*h->pending_pages));
+            h->pending_pages = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, XS_DESC_POOL_PAGES * sizeof(*h->pending_pages));
             h->typed_twin_slot = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
                     (XS_DESC_NULL_PAGE << XS_DESC_PAGE_SHIFT) * sizeof(*h->typed_twin_slot));
             h->typed_twins = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
                     (XS_DESC_TYPED_SLOTS + 1u) * sizeof(*h->typed_twins));
             h->typed_twin_buckets = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
                     XS_TYPED_TWIN_BUCKETS * sizeof(*h->typed_twin_buckets));
-            if (!h->typed_twin_slot || !h->typed_twins || !h->typed_twin_buckets)
+            if (!h->ring_pt || !h->pool_owner || !h->pool_touch || !h->pool_touch_epoch || !h->pool_gen
+                    || !h->pending_pages || !h->typed_twin_slot || !h->typed_twins || !h->typed_twin_buckets)
             {
                 xs_dh_Release(h);
                 return E_OUTOFMEMORY;

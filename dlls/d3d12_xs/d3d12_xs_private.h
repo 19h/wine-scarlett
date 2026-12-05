@@ -1680,7 +1680,7 @@ D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized_mirror(struct xs_device *dev, D3D1
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_mirror(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
         UINT64 byte_size);
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_descriptor(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
-        UINT64 byte_size, UINT32 *va_generation);
+        UINT64 byte_size, UINT32 *va_generation, struct xs_resource **resource);
 D3D12_GPU_VIRTUAL_ADDRESS xs_stage_cpu_bytes(struct xs_device *dev, const void *src, UINT64 byte_size);
 #define XS_PLACED_TEXTURES_PER_SUBMIT 256u
 struct xs_dirty_tex_item

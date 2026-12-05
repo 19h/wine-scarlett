@@ -757,6 +757,15 @@ static bool xs_create_staged_buf_srv(struct xs_desc_heap *heap, UINT32 idx, UINT
 static inline void xs_desc_set_slot_meta(struct xs_desc_heap *h, UINT32 idx, UINT32 host_idx,
         UINT32 meta, UINT32 records)
 {
+    h->entries[idx].needs_population = false;
+    /* A zero epoch proves that no nonempty host descriptor has been
+     * published for this guest page and no table has certified it. */
+    if (h->table_cache && h->entries[idx].kind != XS_DESC_EMPTY)
+    {
+        LONG64 *epoch = &h->table_cache->epochs[idx >> XS_DESC_PAGE_SHIFT];
+
+        if (!ReadAcquire64(epoch)) InterlockedAdd64(epoch, 2);
+    }
     xs_desc_track_sweep_slot(h, idx);
     xs_desc_invalidate_watch_slot(h, idx);
     if (h && h->stride_ptr && host_idx < XS_DESC_STRIDE_SLOT)
@@ -783,6 +792,8 @@ static inline void xs_desc_set_slot_meta(struct xs_desc_heap *h, UINT32 idx, UIN
 static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap *dst_heap, UINT32 idx, bool restage_live);
 static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_heap *dst_heap, UINT32 idx,
         const UINT32 *dw, bool restage_live, UINT32 host_idx, bool *immutable_texture);
+static bool xs_desc_read_records(void *dst, const void *src, SIZE_T bytes);
+static bool xs_ptr_is_readable(const void *ptr, SIZE_T len);
 
 /* Map an Xbox page of a paged heap to a host pool page, evicting the least recently touched page that
  * has been idle for a few frames (ring descriptors of retired frames). Takes only the heap's leaf
@@ -952,10 +963,86 @@ static UINT32 xs_desc_map_page(struct xs_desc_heap *h, UINT32 xpage)
     return pp;
 }
 
+/* A host page can span several guest VM regions. Read complete records
+ * from the readable runs, without touching inaccessible or guarded pages. */
+static void xs_desc_populate_page(struct xs_device *dev, struct xs_desc_heap *h,
+        UINT32 first, UINT32 host_first, MEMORY_BASIC_INFORMATION *layout)
+{
+    static const BYTE empty[(1u << XS_DESC_PAGE_SHIFT) * XS_DESC_INC_CBV_SRV_UAV];
+    UINT32 records[1u << XS_DESC_PAGE_SHIFT][XS_DESC_INC_CBV_SRV_UAV / sizeof(UINT32)];
+    UINT32 count, k = 0;
+
+    if (first >= h->desc.NumDescriptors) return;
+    count = min(ARRAY_SIZE(records), h->desc.NumDescriptors - first);
+    while (k < count)
+    {
+        const BYTE *src = h->shadow_cpu + (SIZE_T)(first + k) * h->xbox_inc;
+        const BYTE *end = layout->RegionSize ? (const BYTE *)layout->BaseAddress + layout->RegionSize : src;
+        bool readable;
+        UINT32 n, j;
+        SIZE_T bytes;
+
+        if (src < (const BYTE *)layout->BaseAddress || src >= end)
+        {
+            if (VirtualQuery(src, layout, sizeof(*layout)) != sizeof(*layout))
+            {
+                layout->RegionSize = 0;
+                return;
+            }
+            end = (const BYTE *)layout->BaseAddress + layout->RegionSize;
+        }
+        readable = layout->State == MEM_COMMIT && !(layout->Protect & (PAGE_NOACCESS | PAGE_GUARD));
+        n = min(count - k, (SIZE_T)(end - src) / h->xbox_inc);
+        if (!n)
+        {
+            readable = readable && xs_ptr_is_readable(src + h->xbox_inc - 1, 1);
+            n = 1;
+        }
+        bytes = (SIZE_T)n * h->xbox_inc;
+        if (readable && xs_desc_read_records(records, src, bytes))
+        {
+            /* The new host page was cleared at assignment. With no
+             * guest records or metadata to reconcile, it is ready. */
+            if (h->table_cache && !ReadAcquire64(&h->table_cache->epochs[first >> XS_DESC_PAGE_SHIFT])
+                    && !memcmp(records, empty, bytes))
+            {
+                k += n;
+                continue;
+            }
+            for (j = 0; j < n; ++j)
+            {
+                const UINT32 *dw = records[j];
+                UINT32 idx = first + k + j;
+
+                /* The shadow may omit descriptors written directly to the host. */
+                if (h->entries[idx].kind == XS_DESC_EMPTY && !xs_is_cbv(dw)
+                        && !xs_is_buffer_srv(dw) && dw[0] != XS_DESC_TOKEN_MAGIC)
+                    continue;
+                xs_desc_sync_slot_at_locked(dev, h, idx, dw, true, host_first + k + j, NULL);
+            }
+        }
+        else
+        {
+            /* The new host page cannot inherit a view from an old
+             * assignment. A later write of the same bytes must retry. */
+            for (j = 0; j < n; ++j)
+            {
+                UINT32 idx = first + k + j;
+
+                h->entries[idx].needs_population = true;
+                xs_desc_invalidate_table_slot(h, idx);
+                xs_desc_invalidate_watch_slot(h, idx);
+            }
+        }
+        k += n;
+    }
+}
+
 /* Populate host pages mapped since the last call from the Xbox shadow (called before each submission). */
 void xs_desc_flush_pending_pages(struct xs_device *dev, struct xs_desc_heap *h)
 {
     struct { UINT32 pool, generation; } pending[256];
+    MEMORY_BASIC_INFORMATION layout = {0};
     UINT32 n, i;
 
     if (!h || !__atomic_load_n(&h->pending_count, __ATOMIC_ACQUIRE)) return;
@@ -975,7 +1062,7 @@ void xs_desc_flush_pending_pages(struct xs_device *dev, struct xs_desc_heap *h)
         /* Process the newest batch in assignment order, as before. */
         for (i = n; i; --i)
         {
-            UINT32 pool = pending[i - 1].pool, first, host_first, k;
+            UINT32 pool = pending[i - 1].pool, first, host_first;
 
             if (pending[i - 1].generation != h->pool_gen[pool]) continue;
             first = ((UINT32)h->pool_owner[pool] - 1) << XS_DESC_PAGE_SHIFT;
@@ -985,16 +1072,7 @@ void xs_desc_flush_pending_pages(struct xs_device *dev, struct xs_desc_heap *h)
             xs_desc_touch_page_locked(h, h->populating_page);
             host_first = h->populating_page << XS_DESC_PAGE_SHIFT;
             ReleaseSRWLockExclusive(&h->page_lock);
-            for (k = 0; k < (1u << XS_DESC_PAGE_SHIFT) && first + k < h->desc.NumDescriptors; ++k)
-            {
-                const UINT32 *dw = (const UINT32 *)(h->shadow_cpu + (SIZE_T)(first + k) * h->xbox_inc);
-
-                /* The shadow may omit descriptors written directly to the host. */
-                if (h->entries[first + k].kind == XS_DESC_EMPTY && !xs_is_cbv(dw)
-                        && !xs_is_buffer_srv(dw) && dw[0] != XS_DESC_TOKEN_MAGIC)
-                    continue;
-                xs_desc_sync_slot_at_locked(dev, h, first + k, dw, true, host_first + k, NULL);
-            }
+            xs_desc_populate_page(dev, h, first, host_first, &layout);
             AcquireSRWLockExclusive(&h->page_lock);
             h->populating_page = 0;
             h->pending_pages[pool].generation = 0;
@@ -1116,9 +1194,18 @@ static bool xs_desc_uses_persistent_srv(const struct xs_desc_heap *h, UINT32 idx
 static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_heap *dst_heap, UINT32 idx,
         const UINT32 *dw, bool restage_live, UINT32 host_idx, bool *immutable_texture)
 {
+    struct xs_desc_entry *entry = &dst_heap->entries[idx];
     UINT32 cur_pool_gen;
     bool folded;
 
+    if (entry->needs_population)
+    {
+        entry->needs_population = false;
+        entry->mirrored_src_heap_id = 0;
+        entry->staged_pool_gen = 0;
+        entry->native_buffer_va_generation = 0;
+        restage_live = true;
+    }
     if (host_idx == ~0u) host_idx = xs_desc_host_index(dst_heap, idx);
     cur_pool_gen = xs_desc_host_pool_gen(dst_heap, host_idx);
     folded = host_idx != idx;
@@ -1595,8 +1682,6 @@ static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap 
             restage_live);
 }
 
-static bool xs_desc_read_records(void *dst, const void *src, SIZE_T bytes);
-
 enum xs_desc_table_result
 {
     XS_DESC_TABLE_MISS,
@@ -2053,6 +2138,7 @@ static FORCEINLINE enum xs_desc_watch_state xs_desc_scan_slot_locked(struct xs_d
      * page with a known generation is pinned by the dense scan. */
     UINT32 target = !track && pool_generation ? host_idx : ~0u;
 
+    if (de->needs_population) xs_desc_sync_slot_at_locked(dev, h, idx, dw, false, target, NULL);
     if (views && xs_is_cbv(dw))
     {
         D3D12_CONSTANT_BUFFER_VIEW_DESC view = xs_decode_cbv(dw);

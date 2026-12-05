@@ -341,6 +341,7 @@ struct xs_desc_entry
     bool                is_buf_srv;
     bool                persistent_raw_srv;
     bool                raw_copy; /* res names a copy from the raw resource cache */
+    bool                needs_population; /* unreadable when its paged host slot was assigned */
     UINT32              native_buffer_va_generation; /* zero unless the full inline view uses a registered host buffer */
     UINT64              srv_first_elem;
     UINT32              srv_num_elems;

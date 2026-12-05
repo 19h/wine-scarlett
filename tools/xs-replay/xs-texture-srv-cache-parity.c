@@ -139,17 +139,18 @@ static int benchmark_srvs(struct xs_device *device, struct xs_resource *image, s
     return 0;
 }
 
-struct copy_worker
+struct descriptor_worker
 {
     HANDLE start;
     struct xs_device *device;
     D3D12_CPU_DESCRIPTOR_HANDLE dst, src[2];
     unsigned int inc, count, pass;
+    struct xs_resource *texture;
 };
 
-static DWORD WINAPI run_copy_worker(void *arg)
+static DWORD WINAPI run_descriptor_worker(void *arg)
 {
-    const struct copy_worker *worker = arg;
+    const struct descriptor_worker *worker = arg;
     unsigned int i;
 
     if (WaitForSingleObject(worker->start, 5000) != WAIT_OBJECT_0) return 1;
@@ -157,22 +158,27 @@ static DWORD WINAPI run_copy_worker(void *arg)
     {
         D3D12_CPU_DESCRIPTOR_HANDLE dst = {worker->dst.ptr + (i % COPY_SLOTS) * worker->inc};
 
-        METHOD(worker->device, 24, copy_fn)(worker->device, 1, dst,
-                worker->src[(i / COPY_SLOTS + worker->pass) % 2], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        unsigned int slice = (i / COPY_SLOTS + worker->pass) % 2;
+
+        if (worker->texture)
+            write_srv(worker->device, worker->texture, slice, dst);
+        else
+            METHOD(worker->device, 24, copy_fn)(worker->device, 1, dst,
+                    worker->src[slice], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     }
     return 0;
 }
 
-static int benchmark_copies(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue,
+static int benchmark_descriptor_writes(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue,
         struct xs_cmd_alloc *allocator, ID3D12Fence *fence, HANDLE done, struct xs_desc_heap *heap,
         struct xs_resource *texture, unsigned int first_slot, unsigned int threads, bool dense, bool check_deferred,
-        UINT64 *fence_value)
+        bool write, UINT64 *fence_value)
 {
     static const unsigned int passes = 12;
     BYTE tokens[2][XS_DESC_INC_CBV_SRV_UAV] = {0};
     struct xs_cmd_list *list;
-    LARGE_INTEGER before, copied, queued, frequency;
-    LONGLONG copy_ticks = 0, submit_ticks = 0;
+    LARGE_INTEGER before, written, queued, frequency;
+    LONGLONG write_ticks = 0, submit_ticks = 0;
     unsigned int pass, i, j;
 
     EXPECT(heap->shadow_watch_active && QueryPerformanceFrequency(&frequency));
@@ -183,31 +189,31 @@ static int benchmark_copies(HMODULE dll, struct xs_device *device, struct xs_cmd
 
     for (pass = 0; pass < passes; ++pass)
     {
-        struct copy_worker workers[WORKERS];
+        struct descriptor_worker workers[WORKERS];
         HANDLE start = CreateEventW(NULL, TRUE, FALSE, NULL), tasks[WORKERS];
-        const unsigned int copies = dense ? COPY_SLOTS : WRITES;
-        const unsigned int expected = (pass + copies / COPY_SLOTS - 1) % 2;
+        const unsigned int count = dense ? COPY_SLOTS : WRITES;
+        const unsigned int expected = (pass + count / COPY_SLOTS - 1) % 2;
 
         EXPECT(start);
         for (i = 0; i < threads; ++i)
         {
             const UINT32 slot = first_slot + 2 + i * COPY_SLOTS;
 
-            workers[i] = (struct copy_worker){start, device, {(SIZE_T)heap->shadow_cpu + slot * heap->xbox_inc},
-                    {{(SIZE_T)tokens[0]}, {(SIZE_T)tokens[1]}}, heap->xbox_inc, copies, pass};
-            EXPECT((tasks[i] = CreateThread(NULL, 0, run_copy_worker, &workers[i], 0, NULL)));
+            workers[i] = (struct descriptor_worker){start, device, {(SIZE_T)heap->shadow_cpu + slot * heap->xbox_inc},
+                    {{(SIZE_T)tokens[0]}, {(SIZE_T)tokens[1]}}, heap->xbox_inc, count, pass, write ? texture : NULL};
+            EXPECT((tasks[i] = CreateThread(NULL, 0, run_descriptor_worker, &workers[i], 0, NULL)));
         }
         QueryPerformanceCounter(&before);
         SetEvent(start);
         EXPECT(WaitForMultipleObjects(threads, tasks, TRUE, 10000) == WAIT_OBJECT_0);
-        QueryPerformanceCounter(&copied);
+        QueryPerformanceCounter(&written);
         if (check_deferred && !pass) EXPECT(heap->entries[first_slot + 2].kind == XS_DESC_EMPTY);
         METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
         QueryPerformanceCounter(&queued);
         if (pass >= 4)
         {
-            copy_ticks += copied.QuadPart - before.QuadPart;
-            submit_ticks += queued.QuadPart - copied.QuadPart;
+            write_ticks += written.QuadPart - before.QuadPart;
+            submit_ticks += queued.QuadPart - written.QuadPart;
         }
         ++*fence_value;
         CHECK(METHOD(queue, 16, signal_fn)(queue, fence, *fence_value));
@@ -230,9 +236,9 @@ static int benchmark_copies(HMODULE dll, struct xs_device *device, struct xs_cmd
         }
         CloseHandle(start);
     }
-    printf("%u descriptor copies across %u threads, %.3f ms for writes and %.3f ms for CPU submit\n",
-            threads * (dense ? COPY_SLOTS : WRITES), threads,
-            1000.0 * copy_ticks / frequency.QuadPart / (passes - 4),
+    printf("%u descriptor %s across %u threads, %.3f ms for writes and %.3f ms for CPU submit\n",
+            threads * (dense ? COPY_SLOTS : WRITES), write ? "creations" : "copies", threads,
+            1000.0 * write_ticks / frequency.QuadPart / (passes - 4),
             1000.0 * submit_ticks / frequency.QuadPart / (passes - 4));
     IUnknown_Release((IUnknown *)list);
     return 0;
@@ -304,11 +310,16 @@ int main(int argc, char **argv)
     const bool copy_paged = argc > 3 && !strcmp(argv[3], "--copy-paged");
     const bool copy_cap = argc > 3 && !strcmp(argv[3], "--copy-cap");
     const bool copy = copy_dense || copy_paged || copy_cap || (argc > 3 && !strcmp(argv[3], "--copy"));
-    const UINT32 first_slot = copy_paged ? XS_DESC_RING_BASE : 0;
+    const bool write_dense = argc > 3 && !strcmp(argv[3], "--write-dense");
+    const bool write_paged = argc > 3 && !strcmp(argv[3], "--write-paged");
+    const bool write = write_dense || write_paged || (argc > 3 && !strcmp(argv[3], "--write"));
+    const bool paged = copy_paged || write_paged;
+    const bool submit_xs = copy || write;
+    const UINT32 first_slot = paged ? XS_DESC_RING_BASE : 0;
     const char *source = buffer ? buffer_source : texture_source;
     const UINT32 pattern[] = {0x1234cafe, 0x8765beef, 0x13572468, 0xfedcba98, 0x65431111, 0xabbb342d};
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            copy_paged ? XS_DESC_HEAP_HOST_MAX + 1 : 2 + WORKERS * (copy ? COPY_SLOTS : 1),
+            paged ? XS_DESC_HEAP_HOST_MAX + 1 : 2 + WORKERS * (submit_xs ? COPY_SLOTS : 1),
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {D3D12_COMMAND_LIST_TYPE_DIRECT};
     const D3D12_HEAP_PROPERTIES gpu_heap = {D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1};
@@ -337,7 +348,7 @@ int main(int argc, char **argv)
     struct xs_cmd_alloc *xs_allocator = NULL;
     UINT64 fence_value = 0;
     struct xs_resource *xs_image = NULL;
-    struct xs_desc_heap *xs_heap;
+    struct xs_desc_heap *xs_heap, *watched_heap = NULL;
     struct xs_desc_heap *sampler_heaps[16] = {0};
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
     ID3D12RootSignature *root;
@@ -357,7 +368,7 @@ int main(int argc, char **argv)
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(dll, IID_ID3D12Device), (void **)&xs_device));
     device = xs_device->host_dev0;
-    if (copy)
+    if (submit_xs)
     {
         CHECK(METHOD(xs_device, 8, queue_fn)(xs_device, &queue_desc,
                 GUID_EXPORT(dll, IID_ID3D12CommandQueue), (void **)&xs_queue));
@@ -368,6 +379,13 @@ int main(int argc, char **argv)
     }
     else
     {
+        const D3D12_DESCRIPTOR_HEAP_DESC watched_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1,
+                D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+
+        /* Reserve deferred publication for another heap. This control uses
+         * the host queue directly and exercises the eager fallback. */
+        CHECK(METHOD(xs_device, 14, heap_fn)(xs_device, &watched_desc,
+                GUID_EXPORT(dll, IID_ID3D12DescriptorHeap), (void **)&watched_heap));
         CHECK(ID3D12Device_CreateCommandQueue(device, &queue_desc, &IID_ID3D12CommandQueue, (void **)&queue));
         CHECK(ID3D12Device_CreateCommandAllocator(device, D3D12_COMMAND_LIST_TYPE_DIRECT,
                 &IID_ID3D12CommandAllocator, (void **)&allocator));
@@ -426,10 +444,10 @@ int main(int argc, char **argv)
     if (!buffer)
     {
         tex = xs_image->host_res;
-        if (copy)
+        if (submit_xs)
         {
-            if (benchmark_copies(dll, xs_device, xs_queue, xs_allocator, fence, event, xs_heap,
-                    xs_image, first_slot, count, copy_dense, copy_cap, &fence_value)) return 2;
+            if (benchmark_descriptor_writes(dll, xs_device, xs_queue, xs_allocator, fence, event, xs_heap,
+                    xs_image, first_slot, count, copy_dense || write_dense, copy_cap, write, &fence_value)) return 2;
         }
         else if (benchmark_srvs(xs_device, xs_image, xs_heap, expect_cache && slices == 4, count, slices)) return 2;
         CHECK(ID3D12Device_CreateCommittedResource(device, &upload_heap, 0, &upload_desc, D3D12_RESOURCE_STATE_GENERIC_READ,
@@ -446,7 +464,7 @@ int main(int argc, char **argv)
     uav = xs_heap->host_cpu_start;
     uav.ptr += ID3D12Device_GetDescriptorHandleIncrementSize(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     table = xs_heap->host_gpu_start;
-    if (copy_paged)
+    if (paged)
     {
         UINT32 host_page;
 
@@ -466,7 +484,7 @@ int main(int argc, char **argv)
         struct xs_cmd_list *xs_list = NULL;
 
         if (!buffer) write_srv(xs_device, xs_image, (target + 1) % ARRAYSIZE(pattern), srv);
-        if (copy)
+        if (submit_xs)
         {
             CHECK(METHOD(xs_device, 12, list_fn)(xs_device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT,
                     xs_allocator, NULL, GUID_EXPORT(dll, IID_ID3D12GraphicsCommandList), (void **)&xs_list));
@@ -496,17 +514,22 @@ int main(int argc, char **argv)
         transition(list, gpu, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
         ID3D12GraphicsCommandList_CopyBufferRegion(list, readback, 0, gpu, 0, 4);
         transition(list, gpu, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        if (copy)
+        if (submit_xs)
         {
             BYTE token[XS_DESC_INC_CBV_SRV_UAV];
             D3D12_CPU_DESCRIPTOR_HANDLE source = {(SIZE_T)token};
             D3D12_CPU_DESCRIPTOR_HANDLE intermediate = {srv.ptr + 2 * xs_heap->xbox_inc};
 
             CHECK(METHOD(xs_list, 9, close_fn)(xs_list));
-            write_srv(xs_device, xs_image, target, source);
-            METHOD(xs_device, 24, copy_fn)(xs_device, 1, intermediate, source, heap_desc.Type);
-            METHOD(xs_device, 24, copy_fn)(xs_device, 1, srv, intermediate, heap_desc.Type);
-            write_srv(xs_device, xs_image, (target + 1) % ARRAYSIZE(pattern), intermediate);
+            if (write)
+                write_srv(xs_device, xs_image, target, srv);
+            else
+            {
+                write_srv(xs_device, xs_image, target, source);
+                METHOD(xs_device, 24, copy_fn)(xs_device, 1, intermediate, source, heap_desc.Type);
+                METHOD(xs_device, 24, copy_fn)(xs_device, 1, srv, intermediate, heap_desc.Type);
+                write_srv(xs_device, xs_image, (target + 1) % ARRAYSIZE(pattern), intermediate);
+            }
             METHOD(xs_queue, 10, submit_fn)(xs_queue, 1, (void **)&xs_list);
             CHECK(METHOD(xs_queue, 16, signal_fn)(xs_queue, fence, ++fence_value));
         }
@@ -542,6 +565,7 @@ int main(int argc, char **argv)
 
     ID3D12Resource_Unmap(readback, 0, NULL);
     IUnknown_Release((IUnknown *)xs_heap);
+    if (watched_heap) IUnknown_Release((IUnknown *)watched_heap);
     if (copy_cap)
         for (i = 0; i < ARRAYSIZE(sampler_heaps); ++i) IUnknown_Release((IUnknown *)sampler_heaps[i]);
     ID3D12Resource_Release(readback);
@@ -551,7 +575,7 @@ int main(int argc, char **argv)
     ID3D12PipelineState_Release(pipeline);
     ID3D12RootSignature_Release(root);
     ID3D12Fence_Release(fence);
-    if (copy)
+    if (submit_xs)
     {
         IUnknown_Release((IUnknown *)xs_allocator);
         IUnknown_Release((IUnknown *)xs_queue);
@@ -564,7 +588,8 @@ int main(int argc, char **argv)
     IUnknown_Release((IUnknown *)xs_device);
     if (guest_storage) VirtualFree(guest_storage, 0, MEM_RELEASE);
     CloseHandle(event);
-    if (copy) puts("Texture SRVs copied after Close matched all 17 fenced shader readbacks after source replacement.");
+    if (write) puts("Texture SRVs created after Close matched all 17 fenced shader readbacks.");
+    else if (copy) puts("Texture SRVs copied after Close matched all 17 fenced shader readbacks after source replacement.");
     else if (buffer) puts("Buffer descriptors kept through size and offset eviction matched both fenced readbacks.");
     else puts("Six texture slices overwritten after Close and a descriptor kept through cache eviction matched all 17 fenced readbacks.");
     return 0;

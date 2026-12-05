@@ -2543,6 +2543,69 @@ static UINT32 xs_desc_watch_host_page(struct xs_desc_heap *h, UINT32 xpage, bool
     return host_page;
 }
 
+/* Preserve independently backed slots when part of a watched block changes.
+ * Read the exact mutations for short histories, or use the conservative
+ * per-region stamps once the exact lookup would dominate the scan. */
+static DECLSPEC_NOINLINE bool xs_desc_keep_watch_mappings(struct xs_device *dev, const struct xs_desc_heap *h,
+        struct xs_desc_watch_page *page, UINT32 first, UINT64 current)
+{
+    const struct xs_va_history *history = &dev->va_history;
+    UINT64 previous = page->va_generation, kept[ARRAY_SIZE(page->mapped)] = {0};
+    struct xs_desc_va_regions regions = {0};
+    struct xs_va_range recent[8], range = {0};
+    UINT32 i, count = 0;
+
+    if (!previous || previous >= current || ((previous | current) & 1)) return false;
+    if (current - previous <= 2 * ARRAY_SIZE(recent))
+    {
+        count = (current - previous) / 2;
+        for (i = 0; i < count; ++i)
+        {
+            const struct xs_va_range *change = &history->recent[(previous / 2 + i + 1) % XS_VA_HISTORY_SIZE];
+
+            recent[i].first = __atomic_load_n(&change->first, __ATOMIC_RELAXED);
+            recent[i].last = __atomic_load_n(&change->last, __ATOMIC_RELAXED);
+            if (recent[i].first <= page->va_range.first && recent[i].last >= page->va_range.last) return false;
+        }
+    }
+    else if (__atomic_load_n(&history->wide_change, __ATOMIC_RELAXED) > previous) return false;
+
+    for (i = 0; i < ARRAY_SIZE(kept); ++i)
+    {
+        UINT64 mapped = page->accepted[i] & page->mapped[i];
+
+        while (mapped)
+        {
+            UINT32 slot = __builtin_ctzll(mapped), j;
+            UINT64 va = h->entries[first + i * 64 + slot].gpu_va;
+
+            mapped &= mapped - 1;
+            if (count)
+            {
+                for (j = 0; j < count; ++j)
+                    if (va >= recent[j].first && va <= recent[j].last) break;
+                if (j < count) continue;
+            }
+            else if (__atomic_load_n(&history->regions[(va >> XS_VA_REGION_SHIFT) % XS_VA_REGION_COUNT],
+                    __ATOMIC_RELAXED) > previous) continue;
+
+            kept[i] |= 1ull << slot;
+            xs_desc_add_va(&range, &regions, va);
+        }
+    }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (current != ReadAcquire64(&dev->va_index.change)) return false;
+
+    for (i = 0; i < ARRAY_SIZE(kept); ++i)
+    {
+        page->accepted[i] &= ~page->mapped[i] | kept[i];
+        page->mapped[i] = kept[i];
+    }
+    page->va_range = range;
+    page->va_regions = regions;
+    return true;
+}
+
 /* A guest block keeps its history regardless of the location of other
  * active blocks. Choose a dispersed victim once full so a scan larger
  * than the cache does not replace every entry in scan order. */
@@ -2645,7 +2708,8 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
         page->pool_generation = pool_generation;
     }
     host_first = (host_page << XS_DESC_PAGE_SHIFT) + (idx & ((1u << XS_DESC_PAGE_SHIFT) - 1));
-    if (remapped || !xs_desc_va_unchanged(dev, &page->va_range, &page->va_regions, page->va_generation, generation))
+    if (remapped || (!xs_desc_va_unchanged(dev, &page->va_range, &page->va_regions, page->va_generation, generation)
+            && !xs_desc_keep_watch_mappings(dev, h, page, first, generation)))
     {
         for (i = 0; i < ARRAY_SIZE(page->mapped); ++i)
             page->accepted[i] &= ~page->mapped[i];

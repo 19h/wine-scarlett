@@ -385,7 +385,7 @@ struct vkd3d_image_resource_create_info
 # define VKD3D_API VKD3D_IMPORT
 #endif
 
-#define VKD3D_MAX_EXECUTE_SIGNALS 2
+#define VKD3D_MAX_EXECUTE_SIGNALS 3
 struct vkd3d_queue_fence_signal
 {
     ID3D12Fence *fence;

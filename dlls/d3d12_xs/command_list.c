@@ -3738,12 +3738,14 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
     if (cl->dev && cl->dev->in_3d_world && arg)
     {
         static LONG s_ei_log = 0;
-        if (InterlockedIncrement(&s_ei_log) <= 30)
+        LONG log_index;
+
+        if (ReadNoFence(&s_ei_log) < 30 && (log_index = InterlockedIncrement(&s_ei_log)) <= 30)
         {
             UINT64 l_off = 0;
             struct xs_resource *alias = arg->xbox_va ? xs_va_lookup(cl->dev, arg->xbox_va + aoff, &l_off) : NULL;
             WARN("EI_ARG #%ld q=%u kind=%u max=%u str=%u arg=%p(va=%#I64x w=%I64u fl=%#x pl=%u) aoff=%#I64x cnt=%p alias=%p(same=%u loff=%#I64x)\n",
-                    (long)s_ei_log, (UINT)cl->m_Type, sig ? sig->first_arg_type : 99u, max_cnt,
+                    (long)log_index, (UINT)cl->m_Type, sig ? sig->first_arg_type : 99u, max_cnt,
                     sig ? sig->desc.ByteStride : 0u, arg, arg->xbox_va, arg->desc.Width,
                     (UINT)arg->desc.Flags, arg->is_placed_x ? 1u : 0u, aoff, cnt,
                     alias, (alias == arg) ? 1u : 0u, l_off);

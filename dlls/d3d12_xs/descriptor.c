@@ -3029,26 +3029,45 @@ static void xs_desc_heap_null_fill(struct xs_device *dev, struct xs_desc_heap *h
     ID3D12DescriptorHeap *staging = NULL;
     D3D12_CPU_DESCRIPTOR_HANDLE src, dst;
     D3D12_CONSTANT_BUFFER_VIEW_DESC cbv;
-    UINT32 i, total = h->host_num_descs, done;
+    UINT32 i, count, total = h->host_num_descs, done;
     ULONGLONG t0 = GetTickCount64();
 
     memset(&hd, 0, sizeof(hd));
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = CHUNK;
+    hd.NumDescriptors = min(CHUNK, total);
     if (FAILED(ID3D12Device2_CreateDescriptorHeap(dev->host_dev, &hd, &IID_ID3D12DescriptorHeap, (void **)&staging)))
         return;
     src = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(staging);
-    memset(&cbv, 0, sizeof(cbv));
-    if (dev->m_NullConstantBufferAddress)
+    count = min(hd.NumDescriptors, 1u << XS_DESC_PAGE_SHIFT);
+    if (h->null_page_src)
     {
-        /* Real zeroed 64 KiB buffer: stray constant reads return zeros instead of faulting */
-        cbv.BufferLocation = dev->m_NullConstantBufferAddress;
-        cbv.SizeInBytes = 65536;
+        /* Seed the heap with the same objects used to clear recycled
+         * pages, so the host can skip slots still holding their defaults. */
+        D3D12_CPU_DESCRIPTOR_HANDLE page = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(h->null_page_src);
+        ID3D12Device2_CopyDescriptorsSimple(dev->host_dev, count, src, page, hd.Type);
     }
-    for (i = 0; i < CHUNK; ++i)
+    else
     {
-        D3D12_CPU_DESCRIPTOR_HANDLE d = { src.ptr + (SIZE_T)i * h->host_inc };
-        ID3D12Device2_CreateConstantBufferView(dev->host_dev, &cbv, d);
+        memset(&cbv, 0, sizeof(cbv));
+        if (dev->m_NullConstantBufferAddress)
+        {
+            /* Real zeroed 64 KiB buffer: stray constant reads return zeros instead of faulting */
+            cbv.BufferLocation = dev->m_NullConstantBufferAddress;
+            cbv.SizeInBytes = 65536;
+        }
+        for (i = 0; i < count; ++i)
+        {
+            D3D12_CPU_DESCRIPTOR_HANDLE d = {src.ptr + (SIZE_T)i * h->host_inc};
+            ID3D12Device2_CreateConstantBufferView(dev->host_dev, &cbv, d);
+        }
+    }
+    while (count < hd.NumDescriptors)
+    {
+        UINT32 n = min(count, hd.NumDescriptors - count);
+
+        dst.ptr = src.ptr + (SIZE_T)count * h->host_inc;
+        ID3D12Device2_CopyDescriptorsSimple(dev->host_dev, n, dst, src, hd.Type);
+        count += n;
     }
     for (done = 0; done < total; done += CHUNK)
     {

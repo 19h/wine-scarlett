@@ -1099,12 +1099,50 @@ static HRESULT vkd3d_create_image(struct d3d12_device *device,
     return hresult_from_vk_result(vr);
 }
 
+struct vkd3d_image_allocation_cache_entry
+{
+    uint32_t key[13];
+    uint64_t size, alignment;
+};
+
+struct vkd3d_image_allocation_cache
+{
+    struct vkd3d_mutex mutex;
+    struct vkd3d_image_allocation_cache_entry entries[1024];
+};
+
+void vkd3d_image_allocation_cache_init(struct d3d12_device *device)
+{
+    struct vkd3d_image_allocation_cache *cache;
+
+    /* maintenance4 guarantees identical alignments for identical image
+     * descriptions. The size is fixed by the creation parameters too. */
+    if (device->vk_info.KHR_maintenance4 && (cache = vkd3d_calloc(1, sizeof(*cache))))
+    {
+        vkd3d_mutex_init(&cache->mutex);
+        device->image_allocation_cache = cache;
+    }
+}
+
+void vkd3d_image_allocation_cache_cleanup(struct d3d12_device *device)
+{
+    struct vkd3d_image_allocation_cache *cache = device->image_allocation_cache;
+
+    if (!cache)
+        return;
+    vkd3d_mutex_destroy(&cache->mutex);
+    vkd3d_free(cache);
+}
+
 HRESULT vkd3d_get_image_allocation_info(struct d3d12_device *device,
         const D3D12_RESOURCE_DESC1 *desc, struct vkd3d_resource_allocation_info *allocation_info)
 {
     static const D3D12_HEAP_PROPERTIES heap_properties = {D3D12_HEAP_TYPE_DEFAULT};
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    struct vkd3d_image_allocation_cache *cache = device->image_allocation_cache;
+    struct vkd3d_image_allocation_cache_entry *entry = NULL;
     D3D12_RESOURCE_DESC1 validated_desc;
+    uint32_t key[ARRAY_SIZE(entry->key)];
     VkMemoryRequirements requirements;
     VkImage vk_image;
     bool tiled;
@@ -1121,6 +1159,41 @@ HRESULT vkd3d_get_image_allocation_info(struct d3d12_device *device,
     }
 
     tiled = desc->Layout == D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+    if (cache && !tiled)
+    {
+        uint32_t hash = 2166136261u;
+        unsigned int i;
+
+        /* These fields determine vkd3d_create_image() for this device and
+         * the default heap. The caller applies D3D12 placement alignment
+         * separately to the returned Vulkan size and alignment. */
+        key[0] = (uint32_t)desc->Width;
+        key[1] = desc->Width >> 32;
+        key[2] = desc->Height;
+        key[3] = desc->DepthOrArraySize | (uint32_t)desc->MipLevels << 16;
+        key[4] = desc->Dimension;
+        key[5] = desc->Format;
+        key[6] = desc->SampleDesc.Count;
+        key[7] = desc->SampleDesc.Quality;
+        key[8] = desc->Layout;
+        key[9] = desc->Flags;
+        key[10] = desc->SamplerFeedbackMipRegion.Width;
+        key[11] = desc->SamplerFeedbackMipRegion.Height;
+        key[12] = desc->SamplerFeedbackMipRegion.Depth;
+        for (i = 0; i < ARRAY_SIZE(key); ++i)
+            hash = (hash ^ key[i]) * 16777619u;
+        entry = &cache->entries[(hash ^ (hash >> 16)) % ARRAY_SIZE(cache->entries)];
+
+        vkd3d_mutex_lock(&cache->mutex);
+        if (entry->alignment && !memcmp(entry->key, key, sizeof(key)))
+        {
+            allocation_info->size_in_bytes = entry->size;
+            allocation_info->alignment = entry->alignment;
+            vkd3d_mutex_unlock(&cache->mutex);
+            return S_OK;
+        }
+        vkd3d_mutex_unlock(&cache->mutex);
+    }
 
     /* XXX: We have to create an image to get its memory requirements. */
     if (SUCCEEDED(hr = vkd3d_create_image(device, tiled ? NULL : &heap_properties, 0, desc, NULL, &vk_image)))
@@ -1130,6 +1203,14 @@ HRESULT vkd3d_get_image_allocation_info(struct d3d12_device *device,
 
         allocation_info->size_in_bytes = requirements.size;
         allocation_info->alignment = requirements.alignment;
+        if (entry)
+        {
+            vkd3d_mutex_lock(&cache->mutex);
+            memcpy(entry->key, key, sizeof(key));
+            entry->size = requirements.size;
+            entry->alignment = requirements.alignment;
+            vkd3d_mutex_unlock(&cache->mutex);
+        }
     }
 
     return hr;

@@ -1310,33 +1310,55 @@ static UINT32 xg_copy_run(const struct xg_plane_swizzle *swiz, UINT32 bpe)
 }
 
 static FORCEINLINE void copy_tile_runs(BYTE *linear, BYTE *tile, const UINT32 *offsets,
-        UINT32 term, UINT32 count, UINT32 bpe, UINT32 run, bool detile)
+        UINT32 term, UINT32 count, UINT32 bpe, UINT32 run, bool detile, bool disjoint)
 {
-    UINT32 i;
-    for (i = 0; i < count; i += run, linear += run * bpe)
+    UINT32 width = run * bpe, i = 0;
+
+    /* Gather independent runs before writing a linear span. This exposes
+     * the swizzle's separate source loads and writes one contiguous block
+     * to the output, including when it is a mapped staging buffer. */
+    if (detile && disjoint && width >= 16 && width <= 32)
+    {
+        UINT32 grouped = count & ~(4 * run - 1);
+        for (; i < grouped; i += 4 * run, linear += 4 * width)
+        {
+            BYTE a[32], b[32], c[32], d[32];
+
+            memcpy(a, tile + (term ^ offsets[i]), width);
+            memcpy(b, tile + (term ^ offsets[i + run]), width);
+            memcpy(c, tile + (term ^ offsets[i + 2 * run]), width);
+            memcpy(d, tile + (term ^ offsets[i + 3 * run]), width);
+            memcpy(linear, a, width);
+            memcpy(linear + width, b, width);
+            memcpy(linear + 2 * width, c, width);
+            memcpy(linear + 3 * width, d, width);
+        }
+    }
+
+    for (; i < count; i += run, linear += width)
     {
         BYTE *element = tile + (term ^ offsets[i]);
-        if (detile) memcpy(linear, element, run * bpe);
-        else memcpy(element, linear, run * bpe);
+        if (detile) memcpy(linear, element, width);
+        else memcpy(element, linear, width);
     }
 }
 
 static FORCEINLINE void copy_tile_span(BYTE *linear, BYTE *tile, const UINT32 *offsets,
-        UINT32 term, UINT32 count, UINT32 bpe, UINT32 run, bool detile)
+        UINT32 term, UINT32 count, UINT32 bpe, UINT32 run, bool detile, bool disjoint)
 {
     UINT32 grouped = count & ~(run - 1);
 
     /* Keep the width constant so the compiler emits fixed-size loads and stores. */
     if (bpe <= 4 && run == 8)
-        copy_tile_runs(linear, tile, offsets, term, grouped, bpe, 8, detile);
+        copy_tile_runs(linear, tile, offsets, term, grouped, bpe, 8, detile, disjoint);
     else if (bpe <= 8 && run == 4)
-        copy_tile_runs(linear, tile, offsets, term, grouped, bpe, 4, detile);
+        copy_tile_runs(linear, tile, offsets, term, grouped, bpe, 4, detile, disjoint);
     else if (run == 2)
-        copy_tile_runs(linear, tile, offsets, term, grouped, bpe, 2, detile);
+        copy_tile_runs(linear, tile, offsets, term, grouped, bpe, 2, detile, disjoint);
     else
         grouped = 0;
     copy_tile_runs(linear + (UINT64)grouped * bpe, tile, offsets + grouped, term,
-            count - grouped, bpe, 1, detile);
+            count - grouped, bpe, 1, detile, disjoint);
 }
 
 HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_swizzle *swiz,
@@ -1416,12 +1438,12 @@ HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_
         UINT_PTR linear_start = (UINT_PTR)lin;
         UINT64 linear_size = (UINT64)(depth - 1) * slice_pitch + (UINT64)(end_row - linear_first_row - 1) * row_pitch
                 + (UINT64)ml->WidthElements * bpe;
+        bool disjoint = tiled_start <= linear_start ? linear_start - tiled_start >= (tiled_size ? tiled_size : plane->SizeBytes)
+                : tiled_start - linear_start >= linear_size;
         UINT32 max_run = 1;
 
         /* Preserve the original element copy order for overlapping ranges. */
-        if (tiled_start <= linear_start ? linear_start - tiled_start >= (tiled_size ? tiled_size : plane->SizeBytes)
-                : tiled_start - linear_start >= linear_size)
-            max_run = xg_copy_run(swiz, bpe);
+        if (disjoint) max_run = xg_copy_run(swiz, bpe);
 
         for (z = 0; z < depth; ++z)
         {
@@ -1457,12 +1479,12 @@ HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_
                         run = 1;
                     switch (bpe)
                     {
-                        case 1: copy_tile_span(linear, tile, offsets, term, count, 1, run, detile); break;
-                        case 2: copy_tile_span(linear, tile, offsets, term, count, 2, run, detile); break;
-                        case 4: copy_tile_span(linear, tile, offsets, term, count, 4, run, detile); break;
-                        case 8: copy_tile_span(linear, tile, offsets, term, count, 8, run, detile); break;
-                        case 16: copy_tile_span(linear, tile, offsets, term, count, 16, run, detile); break;
-                        default: copy_tile_runs(linear, tile, offsets, term, count, bpe, 1, detile); break;
+                        case 1: copy_tile_span(linear, tile, offsets, term, count, 1, run, detile, disjoint); break;
+                        case 2: copy_tile_span(linear, tile, offsets, term, count, 2, run, detile, disjoint); break;
+                        case 4: copy_tile_span(linear, tile, offsets, term, count, 4, run, detile, disjoint); break;
+                        case 8: copy_tile_span(linear, tile, offsets, term, count, 8, run, detile, disjoint); break;
+                        case 16: copy_tile_span(linear, tile, offsets, term, count, 16, run, detile, disjoint); break;
+                        default: copy_tile_runs(linear, tile, offsets, term, count, bpe, 1, detile, false); break;
                     }
                     if (xor_pat) column_xor ^= table->xor_tile_x_step[w_shift][ctz_u32((bx + 1) | 0x8000u)];
                     x += count;

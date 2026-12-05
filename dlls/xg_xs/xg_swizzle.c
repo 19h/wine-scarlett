@@ -1341,7 +1341,7 @@ static FORCEINLINE void copy_tile_span(BYTE *linear, BYTE *tile, const UINT32 *o
 
 HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_swizzle *swiz,
         void *tiled_base, UINT32 subresource, void *linear_data,
-        UINT32 row_pitch, UINT32 slice_pitch, bool detile)
+        UINT32 row_pitch, UINT32 slice_pitch, bool detile, UINT32 first_row, UINT32 end_row)
 {
     UINT32 mip, array_slice, depth, z, y, x;
     const XG_MIPLEVEL_LAYOUT *ml;
@@ -1371,6 +1371,7 @@ HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_
     }
 
     bpe = swiz->bpe;
+    if (end_row == ~0u) end_row = ml->HeightElements;
     if (!row_pitch) row_pitch = ml->WidthElements * bpe;
     if (!slice_pitch) slice_pitch = row_pitch * ml->HeightElements;
 
@@ -1382,7 +1383,7 @@ HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_
         {
             UINT32 slice_idx = (swiz->dim == XG_RESOURCE_DIMENSION_TEXTURE3D) ? z : array_slice;
             UINT64 base = swiz->base_offset + (UINT64)slice_idx * swiz->slice_size + ml->OffsetBytes;
-            for (y = 0; y < ml->HeightElements; ++y)
+            for (y = first_row; y < end_row; ++y)
             {
                 BYTE *t_ptr = tiled + base + (UINT64)y * ml->PaddedWidthElements * bpe;
                 BYTE *l_ptr = lin + (UINT64)z * slice_pitch + (UINT64)y * row_pitch;
@@ -1428,9 +1429,9 @@ HRESULT xg_copy_subresource(const XG_PLANE_LAYOUT *plane, const struct xg_plane_
             UINT64 mip_off = ml->IsMipTail ? 0ull : ml->OffsetBytes;
             UINT64 slice_base = swiz->base_offset + (UINT64)slice_idx * swiz->slice_size + mip_off;
             BYTE *lin_slice = lin + (UINT64)z * slice_pitch;
-            UINT32 row_xor = xor_pat ? eval_xor_offset(xor_pat, swiz->block_log2, 0, ty, cur_z) : 0;
+            UINT32 row_xor = xor_pat ? eval_xor_offset(xor_pat, swiz->block_log2, 0, ty + first_row, cur_z) : 0;
 
-            for (y = 0; y < ml->HeightElements; ++y)
+            for (y = first_row; y < end_row; ++y)
             {
                 UINT32 sy = y + ty;
                 UINT32 by = sy >> h_shift;

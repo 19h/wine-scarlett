@@ -162,7 +162,7 @@ static HRESULT __cdecl xg_CopyIntoSubresource(struct xg_computer *c, void *tiled
     if (plane >= c->layout.Planes)
         return E_INVALIDARG;
     return xg_copy_subresource(&c->layout.Plane[plane], &c->swiz[plane], tiled_base,
-            subresource, (void *)linear_data, row_pitch, slice_pitch, false);
+            subresource, (void *)linear_data, row_pitch, slice_pitch, false, 0, ~0u);
 }
 
 static HRESULT __cdecl xg_CopyFromSubresource(struct xg_computer *c, void *linear_data, UINT32 plane,
@@ -171,7 +171,26 @@ static HRESULT __cdecl xg_CopyFromSubresource(struct xg_computer *c, void *linea
     if (plane >= c->layout.Planes)
         return E_INVALIDARG;
     return xg_copy_subresource(&c->layout.Plane[plane], &c->swiz[plane], (void *)tiled_base,
-            subresource, linear_data, row_pitch, slice_pitch, true);
+            subresource, linear_data, row_pitch, slice_pitch, true, 0, ~0u);
+}
+
+/* Row coordinates are in elements, including block rows for BC formats.
+ * linear_data is the base of the full destination subresource. */
+HRESULT CDECL XGWineCopyTextureRows(struct xg_computer *c, void *linear_data, UINT32 subresource,
+        const void *tiled_base, UINT32 row_pitch, UINT32 rows, UINT32 first, UINT32 end)
+{
+    const XG_PLANE_LAYOUT *plane = &c->layout.Plane[0];
+    const struct xg_plane_swizzle *swiz = &c->swiz[0];
+    const XG_MIPLEVEL_LAYOUT *mip;
+
+    if (c->layout.Planes != 1 || swiz->dim != XG_RESOURCE_DIMENSION_TEXTURE2D || !swiz->mips
+            || subresource / swiz->mips >= swiz->depth_or_array || first >= end || end > rows)
+        return E_INVALIDARG;
+    mip = &plane->MipLayout[subresource % swiz->mips];
+    if (rows != mip->HeightElements || row_pitch < (UINT64)mip->WidthElements * swiz->bpe)
+        return E_INVALIDARG;
+    return xg_copy_subresource(plane, swiz, (void *)tiled_base, subresource, linear_data,
+            row_pitch, 0, true, first, end);
 }
 
 static HRESULT __cdecl xg_GetResourceTiling(struct xg_computer *c,

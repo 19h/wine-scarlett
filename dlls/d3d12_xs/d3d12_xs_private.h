@@ -1597,7 +1597,7 @@ void xs_cl_dbg_poison_breadcrumb(struct xs_cmd_list *cl);
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size);
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size);
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va);
-D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_uav(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va);
+D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_root_view(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, bool writable);
 bool xs_placed_buffer_needs_mirror(const struct xs_resource *res,
         D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size);
 /* The same translations for the buffers behind descriptor heap slots: title memory that has to be staged goes to a
@@ -1719,7 +1719,6 @@ bool xs_stage_sparse_upload(struct xs_device *dev, ID3D12GraphicsCommandList *li
 void xs_sparse_accept_readback(struct xs_resource *res, UINT64 offset, const void *data, SIZE_T size);
 void xs_diag_dump(struct xs_device *dev);
 void xs_dbg_alloc_dump(void);
-void xs_raw_va_mirror(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va);
 HRESULT xs_host_D3D12GetDebugInterface(REFIID riid, void **out);
 
 /* xg_xs imports used for detiling placed textures */

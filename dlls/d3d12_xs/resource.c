@@ -1878,7 +1878,8 @@ void xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists
  * titles do): snapshotting it into the transient ring loses GPU writes (a compute pass writing counts that a later
  * mesh shader reads) and reads stale CPU memory instead. Back such ranges with an implicit placed UAV buffer so GPU
  * writes persist in its host copy and CPU writes are synced through the usual write-watched shadow. */
-void xs_raw_va_mirror(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va)
+static struct xs_resource *xs_find_or_create_raw_va(struct xs_device *dev,
+        D3D12_GPU_VIRTUAL_ADDRESS va, UINT64 *offset)
 {
     static LONG n_mirrors;
     MEMORY_BASIC_INFORMATION mbi;
@@ -1887,12 +1888,13 @@ void xs_raw_va_mirror(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va)
     struct xs_resource *r = NULL;
     UINT32 i;
     static int off = -1;
+
+    if ((r = xs_va_lookup(dev, va, offset))) return r;
     if (off < 0) off = XS_GETENV("XS_NO_RAW_MIRROR") ? 1 : 0;
-    if (off || !dev || va < 0x10000ull || va >= 0x0000800000000000ull) return;
-    if (xs_va_lookup(dev, va, NULL)) return;
+    if (off || va < 0x10000ull || va >= 0x0000800000000000ull) return NULL;
     if (VirtualQuery((LPCVOID)(uintptr_t)va, &mbi, sizeof(mbi)) != sizeof(mbi) || mbi.State != MEM_COMMIT
             || !(mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY)) || (mbi.Protect & PAGE_GUARD))
-        return;
+        return xs_va_lookup(dev, va, offset);
     base = va & ~0xffffull;
     if (base < (UINT64)(uintptr_t)mbi.BaseAddress) base = (UINT64)(uintptr_t)mbi.BaseAddress;
     end = (UINT64)(uintptr_t)mbi.BaseAddress + mbi.RegionSize;
@@ -1906,7 +1908,7 @@ void xs_raw_va_mirror(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va)
     }
     LeaveCriticalSection(&dev->lock);
     if (end > next) end = next;
-    if (base > va || end <= va) return;
+    if (base > va || end <= va) return xs_va_lookup(dev, va, offset);
     memset(&rd, 0, sizeof(rd));
     rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     rd.Width = end - base;
@@ -1924,6 +1926,8 @@ void xs_raw_va_mirror(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va)
             WARN("RAW_MIRROR #%ld va=%#I64x window=[%#I64x,%#I64x) (%I64u KiB)\n", (long)n, va, base, end, (end - base) >> 10);
         /* the device keeps the implicit resource alive for the rest of its lifetime */
     }
+    /* A newer alias may have registered while the mirror was prepared. */
+    return xs_va_lookup(dev, va, offset);
 }
 
 /* Title memory that no host buffer stands for: a snapshot of this moment, or (mirror: the buffers behind descriptor
@@ -1935,8 +1939,21 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_title_bytes(struct xs_device *dev, boo
             : xs_stage_va_to_transient_ring(dev, key_va, src_ptr, byte_size);
 }
 
+static D3D12_GPU_VIRTUAL_ADDRESS xs_resolve_buffer_va(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
+        struct xs_resource *res, UINT64 off, UINT64 byte_size, bool mirror, struct xs_resource **native_res,
+        UINT64 *native_offset);
+
 static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized_i(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
-        UINT64 byte_size, bool mirror, struct xs_resource **native_res, UINT64 *native_offset);
+        UINT64 byte_size, bool mirror, struct xs_resource **native_res, UINT64 *native_offset)
+{
+    struct xs_resource *res;
+    UINT64 off = 0;
+
+    if (!xbox_va || !dev) return 0;
+    if (xbox_va == dev->m_NullConstantBufferAddress) return xbox_va;
+    res = xs_va_lookup(dev, xbox_va, &off);
+    return xs_resolve_buffer_va(dev, xbox_va, res, off, byte_size, mirror, native_res, native_offset);
+}
 
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size)
 {
@@ -1962,17 +1979,10 @@ bool xs_placed_buffer_needs_mirror(const struct xs_resource *res,
             && xs_mirror_readable_bytes_at((const BYTE *)res->cpu_ptr + offset, byte_size, NULL) == byte_size;
 }
 
-static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized_i(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
-        UINT64 byte_size, bool mirror, struct xs_resource **native_res, UINT64 *native_offset)
+static D3D12_GPU_VIRTUAL_ADDRESS xs_resolve_buffer_va(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
+        struct xs_resource *res, UINT64 off, UINT64 byte_size, bool mirror, struct xs_resource **native_res,
+        UINT64 *native_offset)
 {
-    UINT64 off = 0, avail;
-    struct xs_resource *res;
-    if (!xbox_va || !dev) return 0;
-
-    if (dev->m_NullConstantBufferAddress && xbox_va == dev->m_NullConstantBufferAddress)
-        return xbox_va;
-
-    res = xs_va_lookup(dev, xbox_va, &off);
     /* The host buffer stands for the first desc.Width bytes of the resource's address range only. An address past
      * it has no host bytes: host_va + off would point outside the buffer (an index buffer bound that way made the
      * driver compute a negative size: Xid 69, SET_INDEX_BUFFER_SIZE_A = 0xffffffff). The console reads the memory
@@ -2004,6 +2014,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized_i(struct xs_device *dev, D3
         {
             UINT64 rem = res->desc.Width - off;
             UINT64 sync_sz = byte_size ? byte_size : 65536;
+            UINT64 avail;
             if (sync_sz > rem) sync_sz = rem;
             if (sync_sz > 8ull * 1024 * 1024) sync_sz = 8ull * 1024 * 1024;
             avail = readable_bytes_at((const BYTE *)res->cpu_ptr + off, sync_sz);
@@ -2137,16 +2148,18 @@ D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host(struct xs_device *dev, D3D12_GPU_VIRTUAL
     return xs_va_to_host_sized(dev, xbox_va, 0);
 }
 
-D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_uav(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va)
+D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_root_view(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, bool writable)
 {
     UINT64 off = 0;
     struct xs_resource *res;
+
     if (!xbox_va || !dev) return 0;
-    res = xs_va_lookup(dev, xbox_va, &off);
-    if (res && res->host_va
+    res = xs_find_or_create_raw_va(dev, xbox_va, &off);
+    if (writable && res && res->host_va
             && (res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || off < res->desc.Width))
         return res->host_va + off;
-    return xs_va_to_host_sized(dev, xbox_va, 65536);
+    if (xbox_va == dev->m_NullConstantBufferAddress) return xbox_va;
+    return xs_resolve_buffer_va(dev, xbox_va, res, off, writable ? 65536 : 0, false, NULL, NULL);
 }
 
 /* Sampled checksums miss isolated writes in vertex and index data. Hash every

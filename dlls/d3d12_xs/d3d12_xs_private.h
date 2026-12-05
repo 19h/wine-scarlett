@@ -597,6 +597,12 @@ struct xs_va_index_ent
 };
 #define XS_VAI_SMALL_BITS 20u
 #define XS_VAI_LARGE_BITS 16u
+#define XS_VA_HISTORY_SIZE 64u
+struct xs_va_range
+{
+    UINT64 first, last;
+};
+
 struct xs_va_index
 {
     SRWLOCK                 lock;
@@ -837,6 +843,7 @@ struct xs_device
     struct xs_watch_plan       *watch_plan;
     wine_d3d12_set_scarlett_descriptor_table set_scarlett_descriptor_table;
     UINT64 stage_device_id;
+    struct xs_va_range va_history[XS_VA_HISTORY_SIZE]; /* published with va_index.change */
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);
@@ -1453,6 +1460,16 @@ void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all);
 void xs_device_destroy_mem_pools(struct xs_device *dev);
 HRESULT xs_heap_create(struct xs_device *dev, const D3D12_HEAP_DESC *desc, REFIID riid, void **out);
 struct xs_resource *xs_va_lookup(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va, UINT64 *offset_out);
+bool xs_va_compare_history(const struct xs_device *dev, const struct xs_va_range *range,
+        UINT64 previous, UINT64 current);
+
+static inline bool xs_va_range_unchanged(const struct xs_device *dev, const struct xs_va_range *range,
+        UINT64 previous, UINT64 current)
+{
+    return !range->first || (!(current & 1) && (previous == current
+            || xs_va_compare_history(dev, range, previous, current)));
+}
+
 UINT32 xs_va_lookup_exact(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va, struct xs_resource **out, UINT32 cap);
 bool xs_bvh_builder_enabled(void);
 /* Pass classes of compute programs, from the names inside their containers (xs_pso_classify in device.c). */

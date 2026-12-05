@@ -479,10 +479,12 @@ static int read_mirror_ranges(HMODULE dll, struct xs_cmd_list *list, const struc
     return 0;
 }
 
-static int check_submit_layout(HMODULE dll, struct xs_cmd_list *list, struct xs_desc_heap *heap, bool churn)
+static int check_submit_layout(HMODULE dll, struct xs_cmd_list *list, struct xs_desc_heap *heap,
+        bool churn, bool wide, bool writes)
 {
-    enum { SPACING = 1024, SIZE = 512, WARMUP = 8, RUNS = 64 };
-    const UINT32 slots[] = {0, SUBMIT_MIRRORS / 2, SUBMIT_MIRRORS - 1};
+    enum { WARMUP = 8, RUNS = 64, DIRTY_STRIDE = 8, ROTATING_SLOT = 13 };
+    const UINT32 spacing = wide ? PAGE : 1024, size = wide ? PAGE : 512;
+    const UINT32 slots[] = {0, SUBMIT_MIRRORS / 2, SUBMIT_MIRRORS - 1, ROTATING_SLOT};
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {D3D12_COMMAND_LIST_TYPE_DIRECT};
     const D3D12_HEAP_PROPERTIES readback_heap = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
     const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = sizeof(slots),
@@ -505,10 +507,11 @@ static int check_submit_layout(HMODULE dll, struct xs_cmd_list *list, struct xs_
     CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
     CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &readback_heap, 0, &desc,
             D3D12_RESOURCE_STATE_COPY_DEST, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&result));
-    EXPECT((allocation = VirtualAlloc(NULL, SUBMIT_MIRRORS * SPACING + READ_REGION, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    EXPECT((allocation = VirtualAlloc(NULL, SUBMIT_MIRRORS * spacing + READ_REGION,
+            MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
     data = (BYTE *)(((UINT_PTR)allocation + READ_REGION - 1) & ~(UINT_PTR)(READ_REGION - 1));
     for (i = 0; i < SUBMIT_MIRRORS; ++i)
-        write_srv(heap, i, (UINT_PTR)(data + i * SPACING), SIZE);
+        write_srv(heap, i, (UINT_PTR)(data + i * spacing), size);
     for (i = 0; i < SUBMIT_MIRRORS; i += SLOTS)
     {
         D3D12_GPU_DESCRIPTOR_HANDLE table = {(UINT_PTR)heap->shadow_cpu + (SIZE_T)i * heap->xbox_inc};
@@ -522,7 +525,7 @@ static int check_submit_layout(HMODULE dll, struct xs_cmd_list *list, struct xs_
 
         EXPECT(offset >= PAGE && offset < device->transient_size - sizeof(UINT32));
         ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, i * sizeof(UINT32),
-                device->transient_buf, offset, sizeof(UINT32));
+                device->transient_buf, offset + size - sizeof(UINT32), sizeof(UINT32));
     }
     CHECK(METHOD(list, 9, close_fn)(list));
     CHECK(ID3D12Resource_Map(result, 0, NULL, (void **)&values));
@@ -530,11 +533,16 @@ static int check_submit_layout(HMODULE dll, struct xs_cmd_list *list, struct xs_
     {
         bool protect = (churn || pass >= WARMUP + RUNS - 2) && !(pass & 1);
 
-        for (i = 0; i < ARRAYSIZE(slots); ++i)
+        if (writes)
+            for (i = pass % DIRTY_STRIDE; i < SUBMIT_MIRRORS; i += DIRTY_STRIDE)
+                *(UINT32 *)(data + i * spacing + size - sizeof(UINT32)) = 0x81000000u + pass;
+        if (writes && pass % DIRTY_STRIDE == ROTATING_SLOT % DIRTY_STRIDE)
+            expected[ARRAYSIZE(slots) - 1] = 0x81000000u + pass;
+        for (i = 0; i < ARRAYSIZE(slots) - 1; ++i)
         {
             UINT32 marker = 0x79100000u + pass * ARRAYSIZE(slots) + i;
 
-            *(UINT32 *)(data + slots[i] * SPACING) = marker;
+            *(UINT32 *)(data + slots[i] * spacing + size - sizeof(UINT32)) = marker;
             if (i || !protect) expected[i] = marker;
         }
         if (protect) EXPECT(VirtualProtect(data, PAGE, PAGE_NOACCESS, &old_protection));
@@ -548,8 +556,8 @@ static int check_submit_layout(HMODULE dll, struct xs_cmd_list *list, struct xs_
         EXPECT(!memcmp(values, expected, sizeof(expected)));
         if (protect) EXPECT(VirtualProtect(data, PAGE, old_protection, &old_protection));
     }
-    printf("%u mirrors averaged %.3f ms per CPU submit with fenced layout readback\n", SUBMIT_MIRRORS,
-            1000.0 * ticks / (frequency.QuadPart * RUNS));
+    printf("%u mirrors of %u bytes averaged %.3f ms per CPU submit with fenced layout readback\n", SUBMIT_MIRRORS,
+            size, 1000.0 * ticks / (frequency.QuadPart * RUNS));
     ID3D12Resource_Unmap(result, 0, NULL);
     ID3D12Resource_Release(result);
     ID3D12Fence_Release(fence);
@@ -757,7 +765,9 @@ int main(int argc, char **argv)
     const bool mirror_overflow = argc == 2 && !strcmp(argv[1], "--mirror-overflow");
     const bool mirror_regions = argc == 2 && !strcmp(argv[1], "--mirror-regions");
     const bool submit_layout_churn = argc == 2 && !strcmp(argv[1], "--submit-layout-churn");
-    const bool submit_layout = submit_layout_churn || (argc == 2 && !strcmp(argv[1], "--submit-layout"));
+    const bool submit_layout_writes = argc == 2 && !strcmp(argv[1], "--submit-layout-writes");
+    const bool submit_layout_wide = submit_layout_writes || (argc == 2 && !strcmp(argv[1], "--submit-layout-wide"));
+    const bool submit_layout = submit_layout_churn || submit_layout_wide || (argc == 2 && !strcmp(argv[1], "--submit-layout"));
     const bool mirror = shared_mirror || mirror_capacity || mirror_overflow || mirror_regions
             || (argc == 2 && !strcmp(argv[1], "--mirror-timing"));
     const bool va_gap_burst = argc == 2 && !strcmp(argv[1], "--va-gap-burst");
@@ -844,7 +854,7 @@ int main(int argc, char **argv)
 
     if (submit_layout)
     {
-        int status = check_submit_layout(dll, list, heap, submit_layout_churn);
+        int status = check_submit_layout(dll, list, heap, submit_layout_churn, submit_layout_wide, submit_layout_writes);
 
         IUnknown_Release((IUnknown *)list);
         IUnknown_Release((IUnknown *)root);

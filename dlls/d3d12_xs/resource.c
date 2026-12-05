@@ -925,12 +925,16 @@ static inline void xs_stage_unlock(struct xs_device *dev)
     ReleaseSRWLockExclusive(&dev->stage_lock);
 }
 
+static inline void xs_transient_touch_mask(struct xs_device *dev, UINT32 mask)
+{
+    UINT32 dirty = __atomic_load_n(&dev->transient_q_dirty, __ATOMIC_RELAXED);
+
+    if (mask & ~dirty) __atomic_fetch_or(&dev->transient_q_dirty, mask, __ATOMIC_RELAXED);
+}
+
 static inline void xs_transient_touch(struct xs_device *dev, UINT32 quarter)
 {
-    UINT32 bit = 1u << quarter;
-
-    if (!(__atomic_load_n(&dev->transient_q_dirty, __ATOMIC_RELAXED) & bit))
-        __atomic_fetch_or(&dev->transient_q_dirty, bit, __ATOMIC_RELAXED);
+    xs_transient_touch_mask(dev, 1u << quarter);
 }
 
 ID3D12Fence *xs_device_prepare_transient_signal(struct xs_device *dev, UINT64 *value)
@@ -1613,10 +1617,26 @@ static bool xs_hash128_guarded(void *dst, const void *src, UINT64 len, struct xs
     return ok;
 }
 
-/* dev->stage_lock held. Copy the avail readable bytes at s->src into the slot of s and remember their hash.
- * Kept here: while s->hashed, (h_lo, h_hi) is the hash of the first s->avail bytes of the slot and the rest of the
- * slot is zero. fresh: the slot was just allocated and holds ring garbage; it leaves here fully written. */
-static void xs_stage_store_locked(struct xs_device *dev, struct xs_stage_ent *s, UINT64 avail, bool fresh)
+struct xs_stage_sync_stats
+{
+    LONG same, copied, pending, stale, fault;
+    LONG64 bytes;
+};
+
+static void xs_stage_add_sync_stats(struct xs_device *dev, const struct xs_stage_sync_stats *stats)
+{
+    if (stats->same) InterlockedExchangeAdd(&dev->stage_n_same, stats->same);
+    if (stats->copied) InterlockedExchangeAdd(&dev->stage_n_copy, stats->copied);
+    if (stats->pending) InterlockedExchangeAdd(&dev->stage_n_pending, stats->pending);
+    if (stats->stale) InterlockedExchangeAdd(&dev->stage_n_stale, stats->stale);
+    if (stats->fault) InterlockedExchangeAdd(&dev->stage_n_fault, stats->fault);
+    if (stats->bytes) __atomic_fetch_add(&dev->stage_copy_bytes, stats->bytes, __ATOMIC_SEQ_CST);
+}
+
+/* dev->stage_lock held. While s->hashed, the digest describes the first s->avail bytes and the tail is zero.
+ * A fresh slot starts with ring garbage and leaves here fully initialized. */
+static void xs_stage_store_locked(struct xs_device *dev, struct xs_stage_ent *s, UINT64 avail, bool fresh,
+        struct xs_stage_sync_stats *stats)
 {
     BYTE *dst = dev->transient_ptr + s->ring_off;
     struct xs_h128 h;
@@ -1630,15 +1650,15 @@ static void xs_stage_store_locked(struct xs_device *dev, struct xs_stage_ent *s,
         s->h_hi = h.hi;
         s->avail = (UINT32)avail;
         s->hashed = 1;
-        if (!fresh) InterlockedIncrement(&dev->stage_n_copy);
-        __atomic_fetch_add(&dev->stage_copy_bytes, (LONG64)avail, __ATOMIC_SEQ_CST);
+        if (!fresh) ++stats->copied;
+        stats->bytes += avail;
         return;
     }
     if (avail)
     {
         /* the memory went away while it was copied: the slot is part new, part old, and no hash describes it */
         s->hashed = 0;
-        InterlockedIncrement(&dev->stage_n_fault);
+        ++stats->fault;
     }
     /* nothing readable: a slot that was filled before keeps what the GPU last saw, a fresh one reads as zero */
     if (fresh)
@@ -1689,7 +1709,7 @@ static inline bool xs_stage_view_matches(const struct xs_stage_view *v, const st
  * stored with the value they had, so a list that still reads the slot sees those as before.
  * safe_epoch: xs_device_gpu_safe_epoch() read by the caller, or NULL to read it when it is needed. */
 static bool xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *v, const UINT64 *safe_epoch, UINT64 avail,
-        struct gameos_read_epoch *epoch)
+        struct gameos_read_epoch *epoch, struct xs_stage_sync_stats *stats)
 {
     struct xs_stage_ent *s;
     struct xs_h128 h;
@@ -1702,7 +1722,7 @@ static bool xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *
         have_h = xs_hash128_guarded(NULL, v->src, avail, &h);
         if (have_h && h.lo == v->h_lo && h.hi == v->h_hi)
         {
-            InterlockedIncrement(&dev->stage_n_same);
+            ++stats->same;
             return avail == v->size;
         }
     }
@@ -1716,12 +1736,12 @@ static bool xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *
         if (have_h && s->hashed && s->avail == (UINT32)avail && s->h_lo == h.lo && s->h_hi == h.hi)
         {
             /* another thread (a submission on another queue) stored these very bytes in the meantime */
-            InterlockedIncrement(&dev->stage_n_same);
+            ++stats->same;
         }
         else
         {
-            if (pending) InterlockedIncrement(&dev->stage_n_pending);
-            xs_stage_store_locked(dev, s, avail, false);
+            stats->pending += pending;
+            xs_stage_store_locked(dev, s, avail, false, stats);
         }
         complete = s->hashed && s->avail == s->size;
     }
@@ -1742,6 +1762,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
     UINT64 avail = 0, dst_off = 0;
     UINT32 e, q = 0, q_gen = 0;
     bool created = false, noted = false;
+    struct xs_stage_sync_stats stats = {0};
 
     xs_stage_lock(dev);
     if (!ensure_transient_ring_locked(dev))
@@ -1820,12 +1841,13 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
     if (created)
     {
         /* filled before the lock is released: a slot never shows ring garbage to anyone */
-        xs_stage_store_locked(dev, s, avail, true);
+        xs_stage_store_locked(dev, s, avail, true, &stats);
         s->read_epoch = epoch;
         s->readable = avail;
         if (watched && s->hashed && s->avail == s->size) watched->epoch = epoch;
         InterlockedIncrement(&dev->stage_n_new);
         xs_stage_unlock(dev);
+        xs_stage_add_sync_stats(dev, &stats);
         return out_va;
     }
     InterlockedIncrement(&dev->stage_n_shared);
@@ -1840,7 +1862,8 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
     xs_stage_view_locked(s, e, &v);
     xs_stage_unlock(dev);
     epoch.sequence = 0;
-    if (xs_stage_refresh(dev, &v, NULL, ~0ull, watched ? &epoch : NULL) && watched) watched->epoch = epoch;
+    if (xs_stage_refresh(dev, &v, NULL, ~0ull, watched ? &epoch : NULL, &stats) && watched) watched->epoch = epoch;
+    xs_stage_add_sync_stats(dev, &stats);
     return out_va;
 }
 
@@ -1974,6 +1997,7 @@ static void xs_stage_query_layout(struct xs_device *dev, struct xs_stage_view *v
  * the title must have finished writing whatever these lists read. */
 void xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists, UINT count)
 {
+    struct xs_stage_sync_stats stats = {0};
     UINT64 safe_epoch, pass_epoch;
     LONG serial, hits = 0;
     UINT32 j, n = 0;
@@ -2005,6 +2029,7 @@ void xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists
         {
             struct xs_stage_view views[XS_STAGE_SYNC_BATCH];
             UINT32 end = j + min(cl->sref_count - j, (UINT32)ARRAY_SIZE(views)), used = 0, k;
+            UINT32 quarters = 0;
 
             xs_stage_lock(dev);
             for (; j < end; ++j)
@@ -2016,16 +2041,18 @@ void xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists
                         || s->ring_off != r->ring_off || s->q_gen != r->q_gen)
                 {
                     /* A recycled slot can still be named through a later bind in another list. */
-                    InterlockedIncrement(&dev->stage_n_stale);
+                    ++stats.stale;
                     e = xs_stage_find_locked(dev, r->key_va, r->src, r->size);
                     s = e ? &dev->stage_ents[e] : NULL;
                 }
                 if (!s || s->sync_serial == serial) continue;
                 s->sync_serial = serial;
-                xs_transient_touch(dev, s->quarter);
+                quarters |= 1u << s->quarter;
                 xs_stage_view_locked(s, e, &views[used++]);
                 s->sync_epoch = pass_epoch;
             }
+            /* The fence collector takes the same lock before consuming the mask. */
+            xs_transient_touch_mask(dev, quarters);
             xs_stage_unlock(dev);
             if (!used) continue;
             xs_stage_query_layout(dev, views, used);
@@ -2034,10 +2061,11 @@ void xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists
                 const struct gameos_read_epoch *epoch = &views[k].read_epoch;
                 UINT64 readable = !epoch->sequence || xs_read_epoch_current(epoch) ? views[k].readable : ~0ull;
 
-                xs_stage_refresh(dev, &views[k], &safe_epoch, readable, NULL);
+                xs_stage_refresh(dev, &views[k], &safe_epoch, readable, NULL, &stats);
             }
         }
     }
+    xs_stage_add_sync_stats(dev, &stats);
     xs_ft_add(XS_FT_STAGE_SYNC, ft0);
 }
 /* [stage-shared-end] */

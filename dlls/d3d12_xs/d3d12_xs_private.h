@@ -458,6 +458,11 @@ enum xs_ft_kind
 };
 extern LONG64 xs_ft_ticks[XS_FT_COUNT];
 extern LONG   xs_ft_calls[XS_FT_COUNT];
+#define XS_STAGE_TIMING_SAMPLE_BITS 5u
+static inline UINT32 xs_stage_timing_period(void)
+{
+    return XS_GETENV("XS_STAGE_TIMING") ? 1u : 1u << XS_STAGE_TIMING_SAMPLE_BITS;
+}
 static inline LONG64 xs_ft_now(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
 static inline void xs_ft_add(enum xs_ft_kind k, LONG64 t0)
 {

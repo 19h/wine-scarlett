@@ -2069,32 +2069,33 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_resolve_buffer_va(struct xs_device *dev, D3D
 /* A Scarlett CBV is 16-byte aligned. Use a host buffer at its supported
  * Vulkan offset when it already holds all the bytes of the requested view. */
 static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_i(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
-        UINT64 byte_size, bool mirror, UINT32 *out_va_generation);
+        UINT64 byte_size, bool mirror, UINT32 *out_va_generation, struct xs_resource **out_resource);
 
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size)
 {
-    return xs_va_to_host_cbv_i(dev, xbox_va, byte_size, false, NULL);
+    return xs_va_to_host_cbv_i(dev, xbox_va, byte_size, false, NULL, NULL);
 }
 
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_mirror(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
         UINT64 byte_size)
 {
-    return xs_va_to_host_cbv_i(dev, xbox_va, byte_size, true, NULL);
+    return xs_va_to_host_cbv_i(dev, xbox_va, byte_size, true, NULL, NULL);
 }
 
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_descriptor(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
-        UINT64 byte_size, UINT32 *out_va_generation)
+        UINT64 byte_size, UINT32 *out_va_generation, struct xs_resource **out_resource)
 {
-    return xs_va_to_host_cbv_i(dev, xbox_va, byte_size, true, out_va_generation);
+    return xs_va_to_host_cbv_i(dev, xbox_va, byte_size, true, out_va_generation, out_resource);
 }
 
 static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_i(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
-        UINT64 byte_size, bool mirror, UINT32 *out_va_generation)
+        UINT64 byte_size, bool mirror, UINT32 *out_va_generation, struct xs_resource **out_resource)
 {
     UINT64 off = 0, avail, generation;
     struct xs_resource *res;
 
     if (out_va_generation) *out_va_generation = 0;
+    if (out_resource) *out_resource = NULL;
     if (!xbox_va || !dev) return 0;
 
     if (dev->m_NullConstantBufferAddress && xbox_va == dev->m_NullConstantBufferAddress)
@@ -2102,6 +2103,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_i(struct xs_device *dev, D3D1
 
     generation = out_va_generation ? ReadAcquire64(&dev->va_index.change) : 0;
     res = xs_va_lookup(dev, xbox_va, &off);
+    if (out_resource) *out_resource = res;
     /* past the host buffer: no host bytes there, read title memory at the address (see xs_va_to_host_sized) */
     if (res && res->host_va && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && off >= res->desc.Width)
         res = NULL;

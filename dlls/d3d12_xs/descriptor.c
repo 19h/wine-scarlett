@@ -1431,13 +1431,15 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
         if (cbv_va && cbv_sz)
         {
             UINT64 generation = ReadAcquire64(&dev->va_index.change);
+            struct xs_resource *resource;
             UINT32 native_va_generation;
             D3D12_CONSTANT_BUFFER_VIEW_DESC cbv;
             D3D12_CPU_DESCRIPTOR_HANDLE hdst;
             bool same_host;
 
             cbv.SizeInBytes = xs_cbv_host_size(dev, cbv_va, cbv_sz);
-            cbv.BufferLocation = xs_va_to_host_cbv_descriptor(dev, cbv_va, cbv.SizeInBytes, &native_va_generation);
+            cbv.BufferLocation = xs_va_to_host_cbv_descriptor(dev, cbv_va, cbv.SizeInBytes,
+                    &native_va_generation, &resource);
             if (native_va_generation != generation) native_va_generation = 0;
             if (de->native_buffer_va_generation != native_va_generation)
             {
@@ -1456,7 +1458,10 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
                 hdst.ptr = dst_heap->host_cpu_start.ptr + (SIZE_T)host_idx * dst_heap->host_inc;
                 ID3D12Device2_CreateConstantBufferView(dev->host_dev, &cbv, hdst);
             }
-            de->res = xs_va_lookup(dev, cbv_va, NULL);
+            /* Keep the same lookup for metadata unless an alias changed
+             * while the descriptor was being published. */
+            de->res = generation == ReadAcquire64(&dev->va_index.change)
+                    ? resource : xs_va_lookup(dev, cbv_va, NULL);
             de->raw_copy = false;
             if (!same_cbv)
             {

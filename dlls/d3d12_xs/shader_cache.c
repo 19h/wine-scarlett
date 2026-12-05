@@ -25,7 +25,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x5853435eu /* Narrow typed D16 buffer loads in the format helper. */
+#define SHADER_CACHE_VERSION 0x5853435fu /* Defer raw offsets for index-only typed buffer loads. */
 #define MEM_CACHE_BUCKETS    1024u
 #define CACHE_DIR_CHARS (MAX_PATH - (ARRAY_SIZE(L"\\00000000000000000000000000000000.spv") - 1))
 

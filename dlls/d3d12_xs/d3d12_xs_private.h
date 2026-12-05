@@ -1101,7 +1101,8 @@ struct xs_desc_heap
     UINT64                      typed_twin_safe_epoch;
     UINT32                      border_color_table[4];
     struct xs_desc_watch_page  *watch_pages;
-    UINT32                      watch_page_count;
+    UINT16                      watch_page_count;
+    UINT16                      watch_page_limit;
     UINT32                      watch_pages_used;
     struct xs_desc_table_cache *table_cache;
     UINT64                     *raw_copy_slots; /* raw SRV and UAV copies, protected by desc_lock */

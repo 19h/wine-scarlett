@@ -3296,6 +3296,7 @@ void xs_device_release(struct xs_device *dev)
         if (dev->transient_fence) ID3D12Fence_Release(dev->transient_fence);
         if (dev->direct_heap_rs) ID3D12RootSignature_Release(dev->direct_heap_rs);
         if (dev->null_cbv_res) ID3D12Resource_Release(dev->null_cbv_res);
+        xs_device_destroy_host_list_pool(dev);
         if (dev->host_dev) ID3D12Device2_Release(dev->host_dev);
         if (dev->host_dev0) ID3D12Device_Release(dev->host_dev0);
         if (dev->va_nodes) HeapFree(GetProcessHeap(), 0, dev->va_nodes);

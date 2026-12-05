@@ -1041,8 +1041,7 @@ struct xs_held
     struct xs_held             *next;
     UINT8                       kind;
     bool                        deferred;    /* coalesced: waits for the next ordering point (xs_sched_flush_locked) */
-    D3D12_COMMAND_LIST_TYPE     host_type;
-    ID3D12GraphicsCommandList6 *host_cl;     /* owned; goes back to the device's pool once sent */
+    struct xs_host_list        *recording;   /* retained until this submission reaches the host queue */
     UINT32                      wait_count, dw_count, rb_count;
     struct xs_gpu_wait         *waits;       /* these three follow the entry in its allocation */
     struct xs_dwrite           *dw;
@@ -1056,13 +1055,11 @@ struct xs_held
 /* one host list on its way to the host queue, with what stands before it and what it carries */
 struct xs_unit
 {
-    ID3D12GraphicsCommandList6 *host_cl;
+    struct xs_host_list        *recording;
     const struct xs_gpu_wait   *waits;
     const struct xs_dwrite     *dw;
     const struct xs_readback   *rb;
     UINT32                      wait_count, dw_count, rb_count;
-    struct xs_cmd_list         *cl;          /* the list this is the last piece of; NULL for an earlier piece */
-    D3D12_COMMAND_LIST_TYPE     host_type;
 };
 
 bool xs_waits_enabled(void)
@@ -1081,40 +1078,74 @@ static UINT xs_cl_pool_index(D3D12_COMMAND_LIST_TYPE t)
     return t == D3D12_COMMAND_LIST_TYPE_DIRECT ? 0u : t == D3D12_COMMAND_LIST_TYPE_COMPUTE ? 1u : 2u;
 }
 
-/* A host list in the recording state on alloc: one of the closed ones kept for this, or a new one. */
-ID3D12GraphicsCommandList6 *xs_device_get_host_list(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE host_type,
-        ID3D12CommandAllocator *alloc)
+static void xs_host_list_destroy(struct xs_host_list *recording)
 {
-    ID3D12GraphicsCommandList6 *l = NULL;
-    UINT t = xs_cl_pool_index(host_type);
-    if (!dev || !alloc) return NULL;
-    AcquireSRWLockExclusive(&s_cl_pool_lock);
-    if (dev->cl_pool_count[t]) l = dev->cl_pool[t][--dev->cl_pool_count[t]];
-    ReleaseSRWLockExclusive(&s_cl_pool_lock);
-    if (l && FAILED(ID3D12GraphicsCommandList6_Reset(l, alloc, NULL)))
-    {
-        ID3D12GraphicsCommandList6_Release(l);
-        l = NULL;
-    }
-    if (!l && FAILED(ID3D12Device2_CreateCommandList(dev->host_dev, 0, host_type, alloc, NULL,
-            &IID_ID3D12GraphicsCommandList6, (void **)&l)))
-        l = NULL;
-    return l;
+    ID3D12GraphicsCommandList6_Release(recording->list);
+    HeapFree(GetProcessHeap(), 0, recording);
 }
 
-/* list: closed, and either sent to the host queue or never to be sent */
-void xs_device_put_host_list(struct xs_device *dev, ID3D12GraphicsCommandList6 *list, D3D12_COMMAND_LIST_TYPE host_type)
+/* A host list in the recording state on alloc: one of the closed ones kept for this, or a new one. */
+HRESULT xs_device_get_host_list(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE host_type,
+        ID3D12CommandAllocator *alloc, ID3D12PipelineState *pso, struct xs_host_list **out)
 {
+    struct xs_host_list *recording = NULL;
     UINT t = xs_cl_pool_index(host_type);
-    if (!list) return;
+    HRESULT hr;
+
+    *out = NULL;
     AcquireSRWLockExclusive(&s_cl_pool_lock);
-    if (dev && dev->cl_pool_count[t] < ARRAY_SIZE(dev->cl_pool[t]))
-    {
-        dev->cl_pool[t][dev->cl_pool_count[t]++] = list;
-        list = NULL;
-    }
+    if (dev->cl_pool_count[t]) recording = dev->cl_pool[t][--dev->cl_pool_count[t]];
     ReleaseSRWLockExclusive(&s_cl_pool_lock);
-    if (list) ID3D12GraphicsCommandList6_Release(list);
+    if (recording && FAILED(ID3D12GraphicsCommandList6_Reset(recording->list, alloc, pso)))
+    {
+        xs_host_list_destroy(recording);
+        recording = NULL;
+    }
+    if (!recording)
+    {
+        if (!(recording = HeapAlloc(GetProcessHeap(), 0, sizeof(*recording)))) return E_OUTOFMEMORY;
+        hr = ID3D12Device2_CreateCommandList(dev->host_dev, 0, host_type, alloc, pso,
+                &IID_ID3D12GraphicsCommandList6, (void **)&recording->list);
+        if (FAILED(hr))
+            hr = ID3D12Device2_CreateCommandList(dev->host_dev, 0, host_type, alloc, pso,
+                    &IID_ID3D12GraphicsCommandList, (void **)&recording->list);
+        if (FAILED(hr))
+        {
+            HeapFree(GetProcessHeap(), 0, recording);
+            return hr;
+        }
+        recording->type = host_type;
+    }
+    recording->refcount = 1;
+    *out = recording;
+    return S_OK;
+}
+
+/* Recycle closed lists after the guest recording and the deferred submissions release them. */
+void xs_device_put_host_list(struct xs_device *dev, struct xs_host_list *recording)
+{
+    if (!recording || InterlockedDecrement(&recording->refcount)) return;
+    if (dev)
+    {
+        UINT t = xs_cl_pool_index(recording->type);
+
+        AcquireSRWLockExclusive(&s_cl_pool_lock);
+        if (dev->cl_pool_count[t] < ARRAY_SIZE(dev->cl_pool[t]))
+        {
+            dev->cl_pool[t][dev->cl_pool_count[t]++] = recording;
+            recording = NULL;
+        }
+        ReleaseSRWLockExclusive(&s_cl_pool_lock);
+    }
+    if (recording) xs_host_list_destroy(recording);
+}
+
+void xs_device_destroy_host_list_pool(struct xs_device *dev)
+{
+    UINT t;
+
+    for (t = 0; t < ARRAY_SIZE(dev->cl_pool); ++t)
+        while (dev->cl_pool_count[t]) xs_host_list_destroy(dev->cl_pool[t][--dev->cl_pool_count[t]]);
 }
 
 static bool xs_wait_cmp(UINT64 v, const struct xs_gpu_wait *w)
@@ -1233,7 +1264,7 @@ static void xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
     if (upload_cl) host_cls[k++] = upload_cl;
     for (i = 0; i < n; ++i)
     {
-        if (u[i].host_cl) host_cls[k++] = (ID3D12CommandList *)u[i].host_cl;
+        if (u[i].recording) host_cls[k++] = (ID3D12CommandList *)u[i].recording->list;
         dw_total += u[i].dw_count;
         rb_total += u[i].rb_count;
     }
@@ -1305,6 +1336,7 @@ static void xs_cq_held_pop(struct xs_cmd_queue *q)
     if (!q->held_head) q->held_tail = NULL;
     q->held_count--;
     InterlockedDecrement(&q->dev->sched_held);
+    if (h->recording) xs_device_put_host_list(q->dev, h->recording);
     if (h->host_fence) ID3D12Fence_Release(h->host_fence);
     HeapFree(GetProcessHeap(), 0, h);
 }
@@ -1316,8 +1348,8 @@ static bool xs_cq_hold_unit(struct xs_cmd_queue *q, const struct xs_unit *u, boo
     if (!h) return false;
     h->kind = XS_HELD_PART;
     h->deferred = deferred;
-    h->host_cl = u->host_cl;
-    h->host_type = u->host_type;
+    h->recording = u->recording;
+    InterlockedIncrement(&h->recording->refcount);
     h->waits = (struct xs_gpu_wait *)(h + 1);
     h->dw = (struct xs_dwrite *)(h->waits + u->wait_count);
     h->rb = (struct xs_readback *)(h->dw + u->dw_count);
@@ -1451,26 +1483,20 @@ static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs
                     }
                     else if (e->wait_count)
                         InterlockedIncrement(met == 2 ? &dev->ws_rel_flight : &dev->ws_rel_value);
-                    run[n].host_cl = e->host_cl;
+                    run[n].recording = e->recording;
                     run[n].waits = e->waits;
                     run[n].dw = e->dw;
                     run[n].rb = e->rb;
                     run[n].wait_count = e->wait_count;
                     run[n].dw_count = e->dw_count;
                     run[n].rb_count = e->rb_count;
-                    run[n].cl = NULL;
-                    run[n].host_type = e->host_type;
                     ++n;
                 }
                 if (!n) break;
                 sync = !coalesce_ms || (!(synced & 2) && !(synced && !direct));
                 xs_cq_submit_units_ex(q, run, n, sync);
                 if (sync) synced |= direct ? 3 : 1;
-                for (i = 0; i < n; ++i)
-                {
-                    xs_device_put_host_list(dev, run[i].host_cl, run[i].host_type);
-                    xs_cq_held_pop(q);
-                }
+                for (i = 0; i < n; ++i) xs_cq_held_pop(q);
                 progress = true;
             }
         }
@@ -1755,9 +1781,7 @@ static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd
         for (p = 0; p < l->part_count; ++p)
         {
             u = &units[n++];
-            u->host_cl = l->parts[p].host_cl;
-            u->cl = NULL;
-            u->host_type = l->host_type;
+            u->recording = l->parts[p].recording;
             u->waits = l->waits + l->parts[p].wait_begin;
             u->wait_count = l->parts[p].wait_count;
             u->dw = l->dw + dw0;
@@ -1768,17 +1792,13 @@ static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd
             rb0 = l->parts[p].rb_end;
         }
         u = &units[n++];
-        u->host_cl = l->host_cl;
-        u->cl = l;
-        u->host_type = l->host_type;
+        u->recording = l->host_recording;
         u->waits = l->waits + l->cur_wait_begin;
         u->wait_count = l->wait_count - l->cur_wait_begin;
         u->dw = l->dw + dw0;
         u->dw_count = l->dw_count - dw0;
         u->rb = l->rb + rb0;
         u->rb_count = l->rb_count - rb0;
-        /* the pieces now belong to this submission */
-        l->part_count = 0;
     }
     /* what can go at once: everything up to the first piece whose waits do not hold (coalescing: nothing, the
      * next ordering point sends it) */
@@ -1793,23 +1813,13 @@ static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd
         }
     }
     if (k) xs_cq_submit_units(q, units, k);
-    for (i = 0; i < k; ++i)
-        if (!units[i].cl) xs_device_put_host_list(dev, units[i].host_cl, units[i].host_type);
     for (i = k; i < n; ++i)
     {
-        if (!units[i].host_cl) continue;
+        if (!units[i].recording) continue;
         if (!xs_cq_hold_unit(q, &units[i], defer))
         {
             /* cannot keep it: send it now rather than lose it */
             xs_cq_submit_units(q, &units[i], 1);
-            if (!units[i].cl) xs_device_put_host_list(dev, units[i].host_cl, units[i].host_type);
-            continue;
-        }
-        if (units[i].cl)
-        {
-            /* the queue keeps the host list until it is sent; the title may Reset the list at once */
-            units[i].cl->host_cl = NULL;
-            units[i].cl->host_detached = true;
         }
     }
     /* The CPU can poll labels and readbacks. Flush before returning unless

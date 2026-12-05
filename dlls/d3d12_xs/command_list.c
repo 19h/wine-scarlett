@@ -947,13 +947,13 @@ static ULONG WINAPI xs_cl_Release(struct xs_cmd_list *cl)
         if (cl->dw) HeapFree(GetProcessHeap(), 0, cl->dw);
         if (cl->rb) HeapFree(GetProcessHeap(), 0, cl->rb);
         while (cl->part_count)
-            xs_device_put_host_list(cl->dev, cl->parts[--cl->part_count].host_cl, cl->host_type);
+            xs_device_put_host_list(cl->dev, cl->parts[--cl->part_count].recording);
         if (cl->parts) HeapFree(GetProcessHeap(), 0, cl->parts);
         if (cl->waits) HeapFree(GetProcessHeap(), 0, cl->waits);
         if (cl->stg) HeapFree(GetProcessHeap(), 0, cl->stg);
         if (cl->sref) HeapFree(GetProcessHeap(), 0, cl->sref);
         if (cl->sref_idx) HeapFree(GetProcessHeap(), 0, cl->sref_idx);
-        if (cl->host_cl) ID3D12GraphicsCommandList6_Release(cl->host_cl);
+        xs_device_put_host_list(cl->is_recording ? NULL : cl->dev, cl->host_recording);
         xs_priv_destroy(&cl->priv);
         xs_device_release(cl->dev);
         HeapFree(GetProcessHeap(), 0, cl);
@@ -1062,9 +1062,9 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
     cl->cur_blend_factor_set = false;
     cl->cur_stencil_ref_set = false;
     cl->cur_depth_bounds_set = false;
-    /* pieces of a recording that was never given to a queue: their host lists can be used again */
+    /* A deferred submission keeps its own reference to these pieces. */
     while (cl->part_count)
-        xs_device_put_host_list(cl->dev, cl->parts[--cl->part_count].host_cl, cl->host_type);
+        xs_device_put_host_list(cl->dev, cl->parts[--cl->part_count].recording);
     cl->wait_count = 0;
     cl->cur_wait_begin = 0;
     cl->part_work = false;
@@ -1102,16 +1102,17 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
         host_pso = init_pso->host_pso;
         cl->bound_host_pso = init_pso->host_pso;
     }
-    if (!cl->host_cl && cl->host_detached)
+    if (!cl->host_recording || ReadAcquire(&cl->host_recording->refcount) > 1)
     {
-        /* the queue kept this list's host list (its last piece waits there): record into another one */
-        cl->host_cl = xs_device_get_host_list(cl->dev, cl->host_type, alloc->host_alloc);
-        cl->host_detached = false;
-        hr = cl->host_cl ? S_OK : E_OUTOFMEMORY;
-        if (cl->host_cl && host_pso) ID3D12GraphicsCommandList6_SetPipelineState(cl->host_cl, host_pso);
+        struct xs_host_list *old = cl->host_recording;
+
+        /* A pending submission still needs the old closed recording. */
+        hr = xs_device_get_host_list(cl->dev, cl->host_type, alloc->host_alloc, host_pso, &cl->host_recording);
+        cl->host_cl = cl->host_recording ? cl->host_recording->list : NULL;
+        xs_device_put_host_list(cl->dev, old);
     }
     else
-        hr = cl->host_cl ? ID3D12GraphicsCommandList6_Reset(cl->host_cl, alloc->host_alloc, host_pso) : S_OK;
+        hr = ID3D12GraphicsCommandList6_Reset(cl->host_cl, alloc->host_alloc, host_pso);
     if (SUCCEEDED(hr)) cl->is_recording = true;
     else
     {
@@ -4888,7 +4889,7 @@ static void xs_cl_leave_scratch(struct xs_cmd_list *cl)
 /* End the piece being recorded and start the next one. */
 static bool xs_cl_cut(struct xs_cmd_list *cl)
 {
-    ID3D12GraphicsCommandList6 *next;
+    struct xs_host_list *next;
     struct xs_cl_part *p;
     HRESULT hr;
     if (!cl->host_cl || !cl->is_recording || !cl->alloc || !cl->alloc->host_alloc) return false;
@@ -4905,8 +4906,7 @@ static bool xs_cl_cut(struct xs_cmd_list *cl)
     hr = ID3D12GraphicsCommandList6_Close(cl->host_cl);
     if (FAILED(hr)) ERR("piece %u of list %p did not close: hr=%#x\n", cl->part_count, cl, (unsigned)hr);
     /* only one list records on a host allocator at a time: the closed piece has made room */
-    next = xs_device_get_host_list(cl->dev, cl->host_type, cl->alloc->host_alloc);
-    if (!next)
+    if (FAILED(xs_device_get_host_list(cl->dev, cl->host_type, cl->alloc->host_alloc, NULL, &next)))
     {
         /* no host list for what follows: keep recording into the old one (the wait is then not honoured) */
         ERR("no host list for the next piece of list %p\n", cl);
@@ -4915,12 +4915,13 @@ static bool xs_cl_cut(struct xs_cmd_list *cl)
         return false;
     }
     p = &cl->parts[cl->part_count++];
-    p->host_cl = cl->host_cl;
+    p->recording = cl->host_recording;
     p->wait_begin = cl->cur_wait_begin;
     p->wait_count = cl->wait_count - cl->cur_wait_begin;
     p->dw_end = cl->dw_count;
     p->rb_end = cl->rb_count;
-    cl->host_cl = next;
+    cl->host_recording = next;
+    cl->host_cl = next->list;
     cl->cur_wait_begin = cl->wait_count;
     cl->part_work = false;
     InterlockedIncrement(&cl->dev->ws_cuts);
@@ -5197,12 +5198,13 @@ HRESULT xs_cmd_list_create(struct xs_device *dev, UINT node_mask, D3D12_COMMAND_
 
     if (alloc && alloc->host_alloc)
     {
-        hr = ID3D12Device2_CreateCommandList(dev->host_dev, 0, host_type, alloc->host_alloc,
-                init_pso ? init_pso->host_pso : NULL, &IID_ID3D12GraphicsCommandList6, (void **)&cl->host_cl);
-        if (FAILED(hr))
-            hr = ID3D12Device2_CreateCommandList(dev->host_dev, 0, host_type, alloc->host_alloc,
-                    init_pso ? init_pso->host_pso : NULL, &IID_ID3D12GraphicsCommandList, (void **)&cl->host_cl);
-        if (SUCCEEDED(hr)) cl->is_recording = true;
+        hr = xs_device_get_host_list(dev, host_type, alloc->host_alloc, init_pso ? init_pso->host_pso : NULL,
+                &cl->host_recording);
+        if (SUCCEEDED(hr))
+        {
+            cl->host_cl = cl->host_recording->list;
+            cl->is_recording = true;
+        }
     }
     else
     {
@@ -5211,13 +5213,12 @@ HRESULT xs_cmd_list_create(struct xs_device *dev, UINT node_mask, D3D12_COMMAND_
                 &IID_ID3D12CommandAllocator, (void **)&tmp_alloc);
         if (SUCCEEDED(hr) && tmp_alloc)
         {
-            hr = ID3D12Device2_CreateCommandList(dev->host_dev, 0, host_type, tmp_alloc, NULL,
-                    &IID_ID3D12GraphicsCommandList6, (void **)&cl->host_cl);
-            if (FAILED(hr))
-                hr = ID3D12Device2_CreateCommandList(dev->host_dev, 0, host_type, tmp_alloc, NULL,
-                        &IID_ID3D12GraphicsCommandList, (void **)&cl->host_cl);
-            if (SUCCEEDED(hr) && cl->host_cl)
+            hr = xs_device_get_host_list(dev, host_type, tmp_alloc, NULL, &cl->host_recording);
+            if (SUCCEEDED(hr))
+            {
+                cl->host_cl = cl->host_recording->list;
                 ID3D12GraphicsCommandList6_Close(cl->host_cl);
+            }
             ID3D12CommandAllocator_Release(tmp_alloc);
         }
     }

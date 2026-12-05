@@ -773,7 +773,7 @@ struct xs_device
     ID3D12CommandQueue        *shared_host_queue;    /* the one host queue all direct/compute title queues submit to */
     HANDLE                     sched_thread, sched_event;
     volatile LONG              sched_held;           /* held entries on all queues */
-    ID3D12GraphicsCommandList6 *cl_pool[3][64];      /* closed host lists for cut pieces, by host type */
+    struct xs_host_list        *cl_pool[3][64];      /* closed host lists available to record, by host type */
     UINT32                     cl_pool_count[3];
     LONG                       ws_waits, ws_cuts, ws_held, ws_rel_value, ws_rel_flight, ws_rel_present, ws_rel_age,
                                ws_signals_held;      /* per frame, printed by FRAME_T */
@@ -1266,11 +1266,19 @@ struct xs_dwrite { UINT64 va; UINT64 val; UINT32 size; UINT32 kind; };
  * queues this way (its lighting compute lists wait for a value the depth pass writes at the bottom of the pipe). */
 struct xs_gpu_wait { UINT64 va; UINT64 ref; UINT64 mask; UINT8 func; UINT8 size; };
 
+/* A closed recording can belong to both the guest list and deferred submissions. */
+struct xs_host_list
+{
+    ID3D12GraphicsCommandList6 *list;
+    LONG refcount;
+    D3D12_COMMAND_LIST_TYPE type;
+};
+
 /* An earlier piece of a list that was cut at a wait: its own host list, the waits standing before it and the end of
- * the timeline writes / read-backs recorded in it. The piece being recorded is xs_cmd_list.host_cl. */
+ * the timeline writes / read-backs recorded in it. The piece being recorded is xs_cmd_list.host_recording. */
 struct xs_cl_part
 {
-    ID3D12GraphicsCommandList6 *host_cl;
+    struct xs_host_list *recording;
     UINT32 wait_begin, wait_count;
     UINT32 dw_end, rb_end;
 };
@@ -1278,9 +1286,10 @@ struct xs_cl_part
 /* Work a title queue was given that cannot run yet (see queue.c "Queue order"). */
 struct xs_held;
 bool xs_waits_enabled(void);
-ID3D12GraphicsCommandList6 *xs_device_get_host_list(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE host_type,
-        ID3D12CommandAllocator *alloc);
-void xs_device_put_host_list(struct xs_device *dev, ID3D12GraphicsCommandList6 *list, D3D12_COMMAND_LIST_TYPE host_type);
+HRESULT xs_device_get_host_list(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE host_type,
+        ID3D12CommandAllocator *alloc, ID3D12PipelineState *pso, struct xs_host_list **out);
+void xs_device_put_host_list(struct xs_device *dev, struct xs_host_list *recording);
+void xs_device_destroy_host_list_pool(struct xs_device *dev);
 UINT64 xs_gpu_clock_now(struct xs_device *dev);
 void xs_dump_note_target(struct xs_device *dev, struct xs_resource *res, char kind, bool selected);
 struct xs_stg_rec { UINT64 ring_off; const void *src; UINT32 size; };
@@ -1393,7 +1402,6 @@ struct xs_cmd_list
     struct xs_cl_part          *parts;       /* closed earlier pieces (the list was cut at a wait) */
     UINT32                      part_count, part_cap;
     bool                        part_work;   /* the piece being recorded has work in it (not only state) */
-    bool                        host_detached; /* host_cl went to the queue with a held piece; Reset takes a new one */
     /* XS_DUMP_TARGETS: what the list draws into, and the last pass that was logged */
     struct xs_resource         *dump_rt[8], *dump_ds;
     UINT32                      dump_nrt, dump_rt_gen, dump_logged_rt_gen;
@@ -1444,6 +1452,7 @@ struct xs_cmd_list
     UINT                         mesh_merge_heap_mask;
     UINT                         mesh_merge_runs, mesh_merge_appended;
     UINT64                       noted_mirror_tables[4]; /* table certificates already recorded on this list */
+    struct xs_host_list         *host_recording; /* owns host_cl */
 };
 C_ASSERT(offsetof(struct xs_cmd_list, m_Type) == 0x10);
 C_ASSERT(offsetof(struct xs_cmd_list, m_InlineBlock) == 0x18);

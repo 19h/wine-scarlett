@@ -477,6 +477,10 @@ VKD3D_API HRESULT vkd3d_queue_bind_sparse_buffers(ID3D12CommandQueue *queue, uns
 /* Record a batch from separate backing allocations with disjoint destinations. */
 VKD3D_API HRESULT vkd3d_copy_buffer_regions(ID3D12GraphicsCommandList *list, ID3D12Resource *dst,
         ID3D12Resource *src, unsigned int count, const VkBufferCopy *regions);
+/* Publish a batch of buffer uploads after all of its copies are recorded. */
+#define VKD3D_BUFFER_UPLOAD_BATCH_SIZE 128
+VKD3D_API HRESULT vkd3d_publish_buffer_uploads(ID3D12GraphicsCommandList *list, unsigned int count,
+        ID3D12Resource *const *buffers);
 struct vkd3d_buffer_zero_range
 {
     ID3D12Resource *resource;

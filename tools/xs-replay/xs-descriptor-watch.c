@@ -294,6 +294,10 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     const bool resource_churn = !strcmp(mode, "--placed-resource-churn");
     const bool overlapping = !strcmp(mode, "--placed-overlapping");
     const bool fragmented = !strcmp(mode, "--placed-fragmented");
+    const bool compute = !strcmp(mode, "--placed-publish-compute");
+    const bool burst = !strcmp(mode, "--placed-publish-burst");
+    const bool publish = compute || burst || !strcmp(mode, "--placed-publish") || !strcmp(mode, "--placed-publish-copy");
+    const unsigned int count = burst ? 35 : publish ? 144 : BUFFERS;
     const UINT32 stride = fragmented ? 2 * PAGE : PAGE;
     const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = PAGE,
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
@@ -313,7 +317,7 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     UINT32 *actual;
 
     EXPECT(QueryPerformanceFrequency(&frequency));
-    EXPECT((data = VirtualAlloc(NULL, BUFFERS * stride + PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)));
+    EXPECT((data = VirtualAlloc(NULL, count * stride + PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)));
     if (overlapping)
     {
         copy_desc.Width = BUFFERS * PAGE;
@@ -321,31 +325,51 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
                 NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&cover));
     }
     EXPECT(call && (probe = calloc(1, sizeof(*probe) + sizeof(probe->ranges[0]))));
-    probe->ranges[0] = (struct gameos_watch_sliced_range){(UINT_PTR)data, BUFFERS * stride};
-    for (i = 0; i < BUFFERS; ++i)
+    probe->ranges[0] = (struct gameos_watch_sliced_range){(UINT_PTR)data, count * stride};
+    for (i = 0; i < count; ++i)
         CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)(data + i * stride), &desc, D3D12_RESOURCE_STATE_COMMON,
                 NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&resources[i]));
-    copy_desc.Width = 2 * sizeof(*actual);
+    copy_desc.Width = (publish ? count : 2) * sizeof(*actual);
     CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &readback, 0, &copy_desc,
             D3D12_RESOURCE_STATE_COPY_DEST, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&result));
     CHECK(ID3D12Resource_Map(result, 0, NULL, (void **)&actual));
-    ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, 0, resources[BUFFERS - 1]->host_res, 0, sizeof(*actual));
+    if (publish)
+        for (i = 0; i < count; ++i)
+        {
+            if (compute)
+            {
+                const D3D12_RESOURCE_BARRIER barrier = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                        .Transition = {resources[i]->host_res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE}};
+
+                ID3D12GraphicsCommandList6_ResourceBarrier(list->host_cl, 1, &barrier);
+            }
+            ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, i * sizeof(*actual),
+                    resources[i]->host_res, 0, sizeof(*actual));
+        }
+    else
+        ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, 0,
+                resources[count - 1]->host_res, 0, sizeof(*actual));
     if (cover) ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, sizeof(*actual), cover->host_res,
-            (BUFFERS - 1) * PAGE, sizeof(*actual));
+            (count - 1) * PAGE, sizeof(*actual));
     CHECK(METHOD(list, 9, close_fn)(list));
 
     for (i = 0; i < FIRST + MEASURED; ++i)
     {
         IUnknown *unrelated = NULL;
+        unsigned int j;
         DWORD previous;
         UINT64 classified = probe->classified_generation;
 
         if (protection_churn)
-            EXPECT(VirtualProtect(data + BUFFERS * stride, PAGE, i % 2 ? PAGE_READWRITE : PAGE_NOACCESS, &previous));
+            EXPECT(VirtualProtect(data + count * stride, PAGE, i % 2 ? PAGE_READWRITE : PAGE_NOACCESS, &previous));
         if (resource_churn)
             CHECK(METHOD(device, 27, committed_fn)(device, &upload, 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
                     NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&unrelated));
-        data[(BUFFERS - 1) * stride] = i;
+        if (publish)
+            for (j = 0; j < count; ++j) *(UINT32 *)(data + j * stride) = (j + 1) << 16 | (i + 1);
+        else
+            data[(count - 1) * stride] = i;
         QueryPerformanceCounter(&before);
         METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
         QueryPerformanceCounter(&after);
@@ -353,19 +377,23 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
         CHECK(METHOD(queue, 16, signal_fn)(queue, fence, i + 1));
         CHECK(ID3D12Fence_SetEventOnCompletion(fence, i + 1, done));
         EXPECT(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
-        EXPECT(actual[0] == i && (!cover || actual[1] == i));
+        if (publish)
+            for (j = 0; j < count; ++j) EXPECT(actual[j] == ((j + 1) << 16 | (i + 1)));
+        else
+            EXPECT(actual[0] == i && (!cover || actual[1] == i));
         if (unrelated) IUnknown_Release(unrelated);
         EXPECT(!call(GAMEOS_QUERY_WATCH_PLAN, probe, sizeof(*probe) + sizeof(probe->ranges[0]), &slice, sizeof(slice)));
         if (i >= FIRST && probe->classified_generation == classified) ++unchanged;
     }
-    printf("%u placed buffers, %.3f ms/submit%s, %u of %u layouts unchanged\n", BUFFERS + overlapping,
+    printf("%u placed buffers, %.3f ms/submit%s, %u of %u layouts unchanged\n", count + overlapping,
             1000.0 * ticks / frequency.QuadPart / MEASURED,
             resource_churn ? " with resource churn" : protection_churn ? " with protection churn"
-            : overlapping ? " with overlapping buffers" : fragmented ? " on separated pages" : "", unchanged, MEASURED);
+            : overlapping ? " with overlapping buffers" : fragmented ? " on separated pages"
+            : publish ? " with every buffer updated and read back" : "", unchanged, MEASURED);
     ID3D12Resource_Unmap(result, 0, NULL);
     ID3D12Resource_Release(result);
     if (cover) IUnknown_Release((IUnknown *)cover);
-    for (i = 0; i < BUFFERS; ++i) IUnknown_Release((IUnknown *)resources[i]);
+    for (i = 0; i < count; ++i) IUnknown_Release((IUnknown *)resources[i]);
     EXPECT(VirtualFree(data, 0, MEM_RELEASE));
     free(probe);
     return 0;
@@ -483,9 +511,13 @@ int main(int argc, char **argv)
     const bool paged = va_churn || paged_rewrite || scattered || overflow || staged
             || (argc == 2 && !strcmp(argv[1], "--paged-timing"));
     const bool timing = rewrite || paged || (argc == 2 && !strcmp(argv[1], "--timing"));
-    const bool placed = argc == 2 && (!strcmp(argv[1], "--placed-churn") || !strcmp(argv[1], "--placed-resource-churn")
+    const bool copy_queue = argc == 2 && !strcmp(argv[1], "--placed-publish-copy");
+    const bool compute_queue = argc == 2 && !strcmp(argv[1], "--placed-publish-compute");
+    const bool placed = copy_queue || compute_queue || (argc == 2 && (!strcmp(argv[1], "--placed-churn")
+            || !strcmp(argv[1], "--placed-resource-churn")
             || !strcmp(argv[1], "--placed-overlapping") || !strcmp(argv[1], "--placed-fragmented")
-            || !strcmp(argv[1], "--placed-timing"));
+            || !strcmp(argv[1], "--placed-timing") || !strcmp(argv[1], "--placed-publish")
+            || !strcmp(argv[1], "--placed-publish-burst")));
     const bool overlap = argc == 2 && !strcmp(argv[1], "--overlap");
     const bool remap = argc == 2 && (!strcmp(argv[1], "--remap") || !strcmp(argv[1], "--remap-fallback")
             || !strcmp(argv[1], "--remap-timing") || !strcmp(argv[1], "--remap-small"));
@@ -493,7 +525,8 @@ int main(int argc, char **argv)
             || !strcmp(argv[1], "--upload-single"));
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
     HANDLE done = CreateEventW(NULL, FALSE, FALSE, NULL);
-    const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
+    const D3D12_COMMAND_QUEUE_DESC queue_desc = {.Type = copy_queue ? D3D12_COMMAND_LIST_TYPE_COPY
+            : compute_queue ? D3D12_COMMAND_LIST_TYPE_COMPUTE : D3D12_COMMAND_LIST_TYPE_DIRECT};
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             paged ? XS_DESC_HEAP_HOST_MAX + 1 : timing ? PAGES * PAGE_SLOTS : 2 * PAGE_SLOTS,
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
@@ -522,8 +555,8 @@ int main(int argc, char **argv)
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
     CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
-    CHECK(METHOD(device, 9, allocator_fn)(device, 0, GUID_EXPORT(IID_ID3D12CommandAllocator), &allocator));
-    CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL,
+    CHECK(METHOD(device, 9, allocator_fn)(device, queue_desc.Type, GUID_EXPORT(IID_ID3D12CommandAllocator), &allocator));
+    CHECK(METHOD(device, 12, list_fn)(device, 0, queue_desc.Type, allocator, NULL,
             GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&list));
     CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
     if (placed || overlap || remap || upload)

@@ -90,7 +90,7 @@ struct xs_sparse_state
     struct xs_sparse_mapping *retired;
     struct xs_sparse_bank *banks;
     struct xs_sparse_slot **frames;
-    UINT32 view_count, frame_count;
+    UINT32 view_count, frame_count, frame_capacity;
     UINT64 visit, upload_epoch;
     struct gameos_physical_alias_batch *alias_batch;
     struct gameos_physical_alias_index alias_index;
@@ -146,6 +146,7 @@ void xs_sparse_init(struct xs_device *dev)
     }
 
     InitializeCriticalSection(&state->lock);
+    state->frames_changed = true;
     dev->shared_host_queue = queue;
     dev->sparse = state;
 }
@@ -168,11 +169,19 @@ void xs_sparse_fail(struct xs_device *dev)
     }
 }
 
+static void xs_sparse_track_frame(struct xs_sparse_state *state, UINT32 frame)
+{
+    state->watch_index.frames[frame / 64] |= 1ull << (frame % 64);
+    ++state->frame_count;
+    state->frames_changed = true;
+}
+
 static void xs_sparse_put_slot(struct xs_sparse_state *state, struct xs_sparse_slot *slot)
 {
     if (!slot || --slot->refs) return;
     /* A temporarily unmapped frame still owns its GPU contents. Its slot
      * can be recycled after the guest frees that allocation. */
+    state->watch_index.frames[slot->frame / 64] &= ~(1ull << (slot->frame % 64));
     --state->frame_count;
     state->frames_changed = true;
 }
@@ -290,8 +299,7 @@ static struct xs_sparse_slot *xs_sparse_get_slot(struct xs_device *dev,
         if (FAILED(state->buffer_memory(slot->bank->buffer, memory_type_bits, &memory))) return NULL;
         if (!slot->refs++)
         {
-            ++state->frame_count;
-            state->frames_changed = true;
+            xs_sparse_track_frame(state, frame);
             slot->needs_scan = true;
         }
         else if (slot->visit != state->visit)
@@ -324,8 +332,7 @@ static struct xs_sparse_slot *xs_sparse_get_slot(struct xs_device *dev,
     slot->needs_scan = true;
     slot->visit = 0;
     state->frames[frame] = slot;
-    ++state->frame_count;
-    state->frames_changed = true;
+    xs_sparse_track_frame(state, frame);
     return slot;
 }
 
@@ -623,33 +630,45 @@ static void xs_sparse_refresh_sources(struct xs_sparse_state *state)
 static bool xs_sparse_refresh_frame_list(struct xs_sparse_state *state)
 {
     UINT32 i, n, count = state->frame_count;
-    struct gameos_physical_mapping_query *query;
-    struct gameos_physical_writes *writes;
 
     if (!state->frames_changed) return true;
-    query = malloc(XS_SPARSE_QUERY_HEADER + count * sizeof(*query->frames));
-    writes = malloc(XS_SPARSE_WRITES_HEADER + count * sizeof(*writes->frames));
-    if (!query || !writes)
+    if (!state->watch_query || count > state->frame_capacity)
     {
-        free(query);
-        free(writes);
-        return false;
+        UINT32 capacity = min(XS_SPARSE_FRAME_COUNT, max(count, 2 * state->frame_capacity));
+        struct gameos_physical_mapping_query *query = malloc(XS_SPARSE_QUERY_HEADER + capacity * sizeof(*query->frames));
+        struct gameos_physical_writes *writes = malloc(XS_SPARSE_WRITES_HEADER + capacity * sizeof(*writes->frames));
+
+        if (!query || !writes)
+        {
+            free(query);
+            free(writes);
+            return false;
+        }
+        free(state->watch_query);
+        free(state->writes);
+        state->watch_query = query;
+        state->writes = writes;
+        state->frame_capacity = capacity;
     }
 
-    query->generation = 0;
-    query->frame_count = writes->frame_count = count;
-    memset(state->watch_index.frames, 0, sizeof(state->watch_index.frames));
-    for (i = 1, n = 0; i < XS_SPARSE_FRAME_COUNT; ++i)
-        if (state->frames[i] && state->frames[i]->refs)
+    /* GameOS accepts the bitmap for validation and recent writes. The
+     * full queries still need a sorted list of the same leased frames. */
+    state->watch_query->generation = 0;
+    state->watch_query->frame_count = state->writes->frame_count = count;
+    for (i = 0, n = 0; n < count && i < ARRAY_SIZE(state->watch_index.frames); ++i)
+    {
+        UINT64 frames = state->watch_index.frames[i];
+
+        while (frames)
         {
-            writes->frames[n].frame = i;
-            query->frames[n++] = i;
-            state->watch_index.frames[i / 64] |= 1ull << (i % 64);
+            UINT32 frame = i * 64 + __builtin_ctzll(frames);
+
+            state->watch_query->frames[n] = frame;
+            if (state->write_delta_unavailable) state->writes->frames[n].frame = frame;
+            ++n;
+            frames &= frames - 1;
         }
-    free(state->watch_query);
-    free(state->writes);
-    state->watch_query = query;
-    state->writes = writes;
+    }
     state->frames_changed = false;
     state->watch_plan_valid = false;
     return true;

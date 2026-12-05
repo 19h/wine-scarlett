@@ -2444,7 +2444,14 @@ static void desc_heap_register(struct xs_device *dev, struct xs_desc_heap *h)
         }
     }
     if (dev->desc_heap_count < dev->desc_heap_cap)
+    {
         dev->desc_heaps[dev->desc_heap_count++] = h;
+        /* Reserve one submit-scan slot for the first watched view heap.
+         * Its copies can rely on a scan even if other heaps fill the list. */
+        if (!dev->deferred_texture_heap && h->shadow_watch_active && h->host_heap && h->desc.NumDescriptors
+                && h->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            __atomic_store_n(&dev->deferred_texture_heap, h, __ATOMIC_RELEASE);
+    }
     desc_heap_publish_locked(dev);
     LeaveCriticalSection(&dev->lock);
 }
@@ -2453,6 +2460,8 @@ static void desc_heap_unregister(struct xs_device *dev, struct xs_desc_heap *h)
 {
     UINT32 i;
     xs_dev_lock_enter(&dev->lock);
+    if (dev->deferred_texture_heap == h)
+        __atomic_store_n(&dev->deferred_texture_heap, NULL, __ATOMIC_RELEASE);
     for (i = 0; i < dev->desc_heap_count; ++i)
     {
         if (dev->desc_heaps[i] == h)
@@ -2509,11 +2518,10 @@ static bool xs_desc_resolve_cpu_in_heap(struct xs_device *dev, D3D12_CPU_DESCRIP
         if (ptr >= base && ptr < base + len)
         {
             UINT32 idx = (UINT32)((ptr - base) / h->xbox_inc);
-            UINT32 host_idx = xs_desc_host_index(h, idx);
             if (heap_out) *heap_out = h;
             if (idx_out) *idx_out = idx;
             if (host_out)
-                host_out->ptr = h->host_cpu_start.ptr + (SIZE_T)host_idx * h->host_inc;
+                host_out->ptr = h->host_cpu_start.ptr + (SIZE_T)xs_desc_host_index(h, idx) * h->host_inc;
             found = true;
             break;
         }
@@ -3348,7 +3356,6 @@ static struct xs_texture_view *xs_texture_view_locked(struct xs_resource *res,
         }
         p->heap->immutable_views = true;
         p->next = dev->texture_view_pages;
-        dev->texture_view_pages = p;
         for (i = 0; i < ARRAY_SIZE(p->views); ++i)
         {
             p->views[i].heap = p->heap;
@@ -3356,6 +3363,7 @@ static struct xs_texture_view *xs_texture_view_locked(struct xs_resource *res,
             p->views[i].next = dev->free_texture_views;
             dev->free_texture_views = &p->views[i];
         }
+        __atomic_store_n(&dev->texture_view_pages, p, __ATOMIC_RELEASE);
     }
     v = dev->free_texture_views;
     dev->free_texture_views = v->next;
@@ -4582,6 +4590,31 @@ void xs_desc_create_sampler_x(struct xs_device *dev, const D3D12XBOX_SAMPLER_DES
     xs_desc_create_sampler(dev, &s, dst);
 }
 
+/* A texture SRV token in an immutable heap can be copied as guest bytes.
+ * Table sync sees the new record at bind, and the watched heap publishes
+ * late writes before execution, just as for SDK inlined descriptor copies. */
+static bool xs_desc_copy_watched_texture_srv(struct xs_device *dev, struct xs_desc_heap *dst_heap,
+        D3D12_CPU_DESCRIPTOR_HANDLE dst, D3D12_CPU_DESCRIPTOR_HANDLE src)
+{
+    UINT32 words[XS_DESC_INC_CBV_SRV_UAV / sizeof(UINT32)];
+    const struct xs_texture_view_page *page;
+
+    if (__atomic_load_n(&dev->deferred_texture_heap, __ATOMIC_ACQUIRE) != dst_heap)
+        return false;
+    if (!xs_desc_read_records(words, (const void *)src.ptr, sizeof(words)) || words[0] != XS_DESC_TOKEN_MAGIC)
+        return false;
+    /* These pages stay allocated through device teardown. Other CPU
+     * descriptor heaps can be removed concurrently. */
+    page = __atomic_load_n(&dev->texture_view_pages, __ATOMIC_ACQUIRE);
+    while (page && page->heap->heap_id != words[1]) page = page->next;
+    if (!page || words[2] >= ARRAY_SIZE(page->views)
+            || words[3] != __atomic_load_n(&page->heap->entries[words[2]].gen, __ATOMIC_ACQUIRE))
+        return false;
+
+    memcpy((void *)dst.ptr, words, sizeof(words));
+    return true;
+}
+
 void xs_desc_copy_simple(struct xs_device *dev, UINT count,
         D3D12_CPU_DESCRIPTOR_HANDLE dst, D3D12_CPU_DESCRIPTOR_HANDLE src,
         D3D12_DESCRIPTOR_HEAP_TYPE type)
@@ -4592,7 +4625,11 @@ void xs_desc_copy_simple(struct xs_device *dev, UINT count,
     bool in_dst, in_src;
 
     if (!count) return;
-    in_dst = xs_desc_resolve_cpu_in_heap(dev, dst, &dh, &di, &host_dst);
+    in_dst = xs_desc_resolve_cpu_in_heap(dev, dst, &dh, &di, NULL);
+    if (in_dst && count == 1 && type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+            && dst.ptr == (UINT_PTR)(dh->shadow_cpu + (SIZE_T)di * dh->xbox_inc)
+            && xs_desc_copy_watched_texture_srv(dev, dh, dst, src))
+        return;
     in_src = xs_desc_resolve_cpu_in_heap(dev, src, &sh, &si, &host_src);
 
     if (in_dst && in_src && dst.ptr == (UINT_PTR)(dh->shadow_cpu + (SIZE_T)di * dh->xbox_inc)
@@ -4619,6 +4656,7 @@ void xs_desc_copy_simple(struct xs_device *dev, UINT count,
             UINT32 s_usable = sh->ring_pt ? XS_DESC_RING_BASE : sh->stride_buf ? XS_DESC_STRIDE_SLOT : sh->host_num_descs;
             if (di + count <= d_usable && si + count <= s_usable)
             {
+                host_dst.ptr = dh->host_cpu_start.ptr + (SIZE_T)di * dh->host_inc;
                 ID3D12Device2_CopyDescriptorsSimple(dev->host_dev, count, host_dst, host_src, type);
             }
             else

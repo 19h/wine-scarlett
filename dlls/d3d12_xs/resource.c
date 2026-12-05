@@ -3530,7 +3530,7 @@ struct xs_watch_plan
     UINT32 *pending;
     struct xs_watch_union *combined;
     UINT32 item_count, pending_count;
-    bool retained, prepared;
+    bool retained, prepared, grouped;
 };
 
 static void xs_free_watch_plan(struct xs_watch_plan *plan)
@@ -3581,30 +3581,35 @@ static void xs_index_watch_plan(struct xs_watch_plan *plan)
 static struct xs_watch_plan *xs_query_watch_plan(struct xs_device *dev, xs_direct_graphics_call call,
         struct xs_resource **bufs, UINT32 count, UINT64 buffer_generation)
 {
-    static LONG unsupported, indexed_unsupported;
+    static LONG unsupported, indexed_unsupported, grouped_unsupported;
     struct xs_watch_plan *plan = dev->watch_plan;
+    const SIZE_T group_count = ((SIZE_T)count + GAMEOS_WATCH_GROUP_SIZE - 1) / GAMEOS_WATCH_GROUP_SIZE;
+    const SIZE_T groups_size = (SIZE_T)group_count * sizeof(struct gameos_watch_group);
+    struct gameos_watch_group *groups;
     UINT64 classified;
-    bool changed;
+    bool changed, grouped;
     UINT32 i;
     LONG status;
 
     if (!call || !count || ReadAcquire(&unsupported)) return NULL;
     if (!plan || plan->capacity < count)
     {
-        SIZE_T capacity = max(count, 128u), query_size, span_size, slice_size, item_size, resource_size, pending_size;
+        SIZE_T capacity = max(count, 128u), query_size, span_size, slice_size, group_size;
+        SIZE_T item_size, resource_size, pending_size;
 
         if (count > UINT_MAX / (6 * sizeof(*plan->slices))) return NULL;
         if (plan) capacity = max(capacity, (SIZE_T)plan->capacity * 2);
         query_size = offsetof(struct gameos_watch_plan, ranges) + capacity * sizeof(plan->query->ranges[0]);
         span_size = capacity * sizeof(*plan->spans);
         slice_size = 3 * capacity * sizeof(*plan->slices);
+        group_size = ((capacity + GAMEOS_WATCH_GROUP_SIZE - 1) / GAMEOS_WATCH_GROUP_SIZE) * sizeof(*groups);
         item_size = 3 * capacity * sizeof(*plan->items);
         resource_size = capacity * sizeof(*plan->resources);
         pending_size = capacity * sizeof(*plan->pending);
-        if (slice_size > UINT_MAX) return NULL;
+        if (slice_size + group_size > UINT_MAX) return NULL;
         if (!(plan = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
                 sizeof(*plan) + sizeof(*plan->index) + query_size + span_size
-                + slice_size + item_size + resource_size + pending_size)))
+                + slice_size + group_size + item_size + resource_size + pending_size)))
             return NULL;
         plan->capacity = capacity;
         plan->index = (struct gameos_indexed_watch_plan *)(plan + 1);
@@ -3612,14 +3617,19 @@ static struct xs_watch_plan *xs_query_watch_plan(struct xs_device *dev, xs_direc
         plan->query = (struct gameos_watch_plan *)(plan->index + 1);
         plan->spans = (struct gameos_watch_span *)((BYTE *)plan->index + plan->index->span_offset);
         plan->slices = (struct gameos_watch_slice *)((BYTE *)plan->spans + span_size);
-        plan->items = (struct xs_watched_item *)((BYTE *)plan->slices + slice_size);
+        plan->items = (struct xs_watched_item *)((BYTE *)plan->slices + slice_size + group_size);
         plan->resources = (struct xs_resource **)((BYTE *)plan->items + item_size);
         plan->pending = (UINT32 *)((BYTE *)plan->resources + resource_size);
         xs_free_watch_plan(dev->watch_plan);
         dev->watch_plan = plan;
     }
 
-    changed = plan->count != count;
+    /* Group state follows the active slice area, inside the reserved output
+     * storage. A count change moves that boundary and resets every group. */
+    groups = (struct gameos_watch_group *)(plan->slices + (SIZE_T)3 * count);
+    grouped = count >= 4 * GAMEOS_WATCH_GROUP_SIZE && !ReadAcquire(&grouped_unsupported);
+    changed = plan->count != count || plan->grouped != grouped;
+    if (grouped && changed) memset(groups, 0, groups_size);
     /* The generation catches resources replaced at the same address. The
      * snapshot can also skip an object whose last reference is being released. */
     if (changed || plan->buffer_generation != buffer_generation || memcmp(plan->resources, bufs, count * sizeof(*bufs)))
@@ -3632,6 +3642,7 @@ static struct xs_watch_plan *xs_query_watch_plan(struct xs_device *dev, xs_direc
             if (range->address == addr && range->size == size) continue;
             range->address = addr;
             range->size = size;
+            if (grouped) groups[i / GAMEOS_WATCH_GROUP_SIZE].validated_generation = 0;
             changed = true;
         }
         memcpy(plan->resources, bufs, count * sizeof(*bufs));
@@ -3645,8 +3656,23 @@ static struct xs_watch_plan *xs_query_watch_plan(struct xs_device *dev, xs_direc
     }
     classified = plan->query->classified_generation;
     plan->count = count;
+    plan->grouped = grouped;
     status = STATUS_NOT_SUPPORTED;
-    if (plan->query->validated_generation && !ReadAcquire(&indexed_unsupported))
+    if (grouped)
+    {
+        status = call(GAMEOS_QUERY_GROUPED_WATCH_PLAN, plan->query,
+                offsetof(struct gameos_watch_plan, ranges) + count * sizeof(plan->query->ranges[0]),
+                plan->slices, (SIZE_T)3 * count * sizeof(*plan->slices) + groups_size);
+        if (status)
+        {
+            if (status == STATUS_NOT_SUPPORTED || status == STATUS_NOT_IMPLEMENTED)
+                InterlockedExchange(&grouped_unsupported, 1);
+            plan->query->validated_generation = 0;
+            memset(groups, 0, groups_size);
+            status = STATUS_NOT_SUPPORTED;
+        }
+    }
+    else if (plan->query->validated_generation && !ReadAcquire(&indexed_unsupported))
     {
         /* Build the index only once a resource layout is actually reused. */
         if (!plan->index->span_count) xs_index_watch_plan(plan);

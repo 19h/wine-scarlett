@@ -1999,8 +1999,9 @@ void xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists
 {
     struct xs_stage_sync_stats stats = {0};
     UINT64 safe_epoch, pass_epoch;
+    bool have_refs = false;
     LONG serial, hits = 0;
-    UINT32 j, n = 0;
+    UINT32 j;
     LONG64 ft0;
     UINT i;
 
@@ -2008,12 +2009,12 @@ void xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists
     for (i = 0; i < count; ++i)
     {
         if (!lists[i]) continue;
-        n += lists[i]->sref_count;
+        have_refs |= lists[i]->sref_count != 0;
         hits += (LONG)lists[i]->sref_hits;
         lists[i]->sref_hits = 0;
     }
     if (hits) InterlockedExchangeAdd(&dev->stage_n_memo, hits);
-    if (!n) return;
+    if (!have_refs) return;
 
     ft0 = xs_ft_now();
     safe_epoch = xs_device_gpu_safe_epoch(dev);
@@ -2021,17 +2022,29 @@ void xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists
     pass_epoch = (UINT64)__atomic_load_n(&dev->submit_epoch, __ATOMIC_RELAXED) + 1u;
     serial = InterlockedIncrement(&dev->stage_sync_serial);
     if (!serial) serial = InterlockedIncrement(&dev->stage_sync_serial); /* 0 means never looked at */
-    for (i = 0; i < count; ++i)
+    /* A submission can contain many short lists. Fill each bounded refresh
+     * window in submission order, including across command-list boundaries. */
+    for (i = 0, j = 0; i < count; )
     {
-        const struct xs_cmd_list *cl = lists[i];
-        if (!cl) continue;
-        for (j = 0; j < cl->sref_count; )
-        {
-            struct xs_stage_view views[XS_STAGE_SYNC_BATCH];
-            UINT32 end = j + min(cl->sref_count - j, (UINT32)ARRAY_SIZE(views)), used = 0, k;
-            UINT32 quarters = 0;
+        struct xs_stage_view views[XS_STAGE_SYNC_BATCH];
+        UINT32 budget = ARRAY_SIZE(views), used = 0, k;
+        UINT32 quarters = 0;
 
-            xs_stage_lock(dev);
+        xs_stage_lock(dev);
+        while (budget && i < count)
+        {
+            const struct xs_cmd_list *cl = lists[i];
+            UINT32 end;
+
+            if (!cl || !cl->sref_count)
+            {
+                ++i;
+                j = 0;
+                --budget;
+                continue;
+            }
+            end = j + min(cl->sref_count - j, budget);
+            budget -= end - j;
             for (; j < end; ++j)
             {
                 const struct xs_stage_ref *r = &cl->sref[j];
@@ -2051,18 +2064,23 @@ void xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists
                 xs_stage_view_locked(s, e, &views[used++]);
                 s->sync_epoch = pass_epoch;
             }
-            /* The fence collector takes the same lock before consuming the mask. */
-            xs_transient_touch_mask(dev, quarters);
-            xs_stage_unlock(dev);
-            if (!used) continue;
-            xs_stage_query_layout(dev, views, used);
-            for (k = 0; k < used; ++k)
+            if (j == cl->sref_count)
             {
-                const struct gameos_read_epoch *epoch = &views[k].read_epoch;
-                UINT64 readable = !epoch->sequence || xs_read_epoch_current(epoch) ? views[k].readable : ~0ull;
-
-                xs_stage_refresh(dev, &views[k], &safe_epoch, readable, NULL, &stats);
+                ++i;
+                j = 0;
             }
+        }
+        /* The fence collector takes the same lock before consuming the mask. */
+        xs_transient_touch_mask(dev, quarters);
+        xs_stage_unlock(dev);
+        if (!used) continue;
+        xs_stage_query_layout(dev, views, used);
+        for (k = 0; k < used; ++k)
+        {
+            const struct gameos_read_epoch *epoch = &views[k].read_epoch;
+            UINT64 readable = !epoch->sequence || xs_read_epoch_current(epoch) ? views[k].readable : ~0ull;
+
+            xs_stage_refresh(dev, &views[k], &safe_epoch, readable, NULL, &stats);
         }
     }
     xs_stage_add_sync_stats(dev, &stats);

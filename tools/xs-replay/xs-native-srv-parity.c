@@ -41,7 +41,7 @@ typedef HRESULT (CDECL *serialize_fn)(const D3D12_ROOT_SIGNATURE_DESC *, D3D_ROO
 typedef LONG (WINAPI *graphics_call)(ULONG, void *, ULONG, void *, ULONG);
 
 enum { PAGE = 4096, WIDTH = 16 * PAGE, SLOTS = 128, PASSES = 16000, RECORD = 16, THREADS = 4, READ_REGION = 1u << 21 };
-enum { SUBMIT_MIRRORS = 4096 };
+enum { SUBMIT_MIRRORS = 4096, SUBMIT_LIST_MIRRORS = 32 };
 
 struct table_worker
 {
@@ -246,17 +246,27 @@ static int read_layout(void)
 static int read_layout_batch(void)
 {
     graphics_call call = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
-    struct gameos_read_epoch epochs[3];
-    struct gameos_read_range ranges[3];
-    BYTE *data, *left, *right;
+    struct gameos_read_epoch epochs[10];
+    struct gameos_read_range ranges[10];
+    BYTE *data, *left, *right, *other;
     DWORD old;
+    UINT32 i;
 
     EXPECT(call && (data = VirtualAlloc(NULL, 3 * READ_REGION, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    EXPECT((other = VirtualAlloc(NULL, 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    EXPECT(VirtualProtect(other, PAGE, PAGE_NOACCESS, &old));
     left = (BYTE *)(((UINT_PTR)data + READ_REGION - 1) & ~(UINT_PTR)(READ_REGION - 1));
     right = left + READ_REGION;
     ranges[0] = (struct gameos_read_range){(UINT_PTR)left, PAGE};
     ranges[1] = (struct gameos_read_range){(UINT_PTR)(right - PAGE), 2 * PAGE};
     ranges[2] = (struct gameos_read_range){(UINT_PTR)right, 0};
+    ranges[3] = (struct gameos_read_range){(UINT_PTR)(right + PAGE), PAGE};
+    ranges[4] = (struct gameos_read_range){(UINT_PTR)(right - PAGE + 32), 2 * PAGE};
+    ranges[5] = (struct gameos_read_range){(UINT_PTR)(right - PAGE + 64), 64};
+    ranges[6] = (struct gameos_read_range){(UINT_PTR)other, 2 * PAGE};
+    ranges[7] = (struct gameos_read_range){(UINT_PTR)(right - PAGE + 96), 64};
+    ranges[8] = (struct gameos_read_range){(UINT_PTR)(other + PAGE + 32), 64};
+    ranges[9] = (struct gameos_read_range){(UINT_PTR)(data + 3 * READ_REGION - 64), 128};
     EXPECT(call(GAMEOS_QUERY_READABLE_RANGES, ranges, sizeof(ranges), epochs, sizeof(epochs[0])) == STATUS_INVALID_PARAMETER);
     EXPECT(!call(GAMEOS_QUERY_READABLE_RANGES, ranges, sizeof(ranges), epochs, sizeof(epochs)));
     EXPECT(ranges[0].readable == PAGE && ranges[1].readable == 2 * PAGE && !ranges[2].readable);
@@ -265,8 +275,56 @@ static int read_layout_batch(void)
     EXPECT(read_epoch(&epochs[0]) == epochs[0].sequence && read_epoch(&epochs[1]) != epochs[1].sequence);
     EXPECT(!call(GAMEOS_QUERY_READABLE_RANGES, ranges, sizeof(ranges), epochs, sizeof(epochs)));
     EXPECT(ranges[0].readable == PAGE && ranges[1].readable == PAGE);
+    EXPECT(ranges[3].readable == PAGE && ranges[4].readable == PAGE - 32 && ranges[5].readable == 64);
+    EXPECT(!ranges[6].readable && ranges[7].readable == 64 && ranges[8].readable == 64);
+    EXPECT(ranges[9].readable == ~(UINT64)0 && !epochs[9].sequence);
+    for (i = 0; i < ARRAYSIZE(ranges); ++i)
+    {
+        struct gameos_read_range range = ranges[i];
+        struct gameos_read_epoch epoch;
+
+        EXPECT(!call(GAMEOS_QUERY_READABLE_RANGES, &range, sizeof(range), &epoch, sizeof(epoch)));
+        EXPECT(range.readable == ranges[i].readable && !memcmp(&epoch, &epochs[i], sizeof(epoch)));
+    }
     EXPECT(VirtualFree(data, 0, MEM_RELEASE));
-    puts("Batched read layouts validated output length, independent stamps and a protected tail.");
+    EXPECT(VirtualFree(other, 0, MEM_RELEASE));
+    puts("Batched read layouts matched single queries across overlaps, a gap and a view boundary.");
+    return 0;
+}
+
+static int read_layout_batch_timing(void)
+{
+    enum { RANGES = 64, BYTES = 512, BATCHES = 16384 };
+    static const char *const locality[] = {"Adjacent", "Alternating", "Dispersed", "Single"};
+    graphics_call call = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
+    struct gameos_read_range ranges[RANGES];
+    struct gameos_read_epoch epochs[RANGES];
+    LARGE_INTEGER before, after, frequency;
+    BYTE *data[RANGES];
+    UINT32 i, pass, mode;
+
+    EXPECT(call && QueryPerformanceFrequency(&frequency));
+    for (i = 0; i < ARRAYSIZE(data); ++i)
+        EXPECT((data[i] = VirtualAlloc(NULL, RANGES * BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    for (mode = 0; mode < ARRAYSIZE(locality); ++mode)
+    {
+        UINT32 count = mode == 3 ? 1 : RANGES;
+
+        for (i = 0; i < count; ++i)
+        {
+            UINT32 view = mode >= 2 ? i : (i & 1) * mode;
+
+            ranges[i] = (struct gameos_read_range){(UINT_PTR)(data[view] + i * BYTES), BYTES};
+        }
+        QueryPerformanceCounter(&before);
+        for (pass = 0; pass < BATCHES; ++pass)
+            EXPECT(!call(GAMEOS_QUERY_READABLE_RANGES, ranges, count * sizeof(*ranges), epochs, count * sizeof(*epochs)));
+        QueryPerformanceCounter(&after);
+        for (i = 0; i < count; ++i) EXPECT(ranges[i].readable == BYTES && read_epoch(&epochs[i]) == epochs[i].sequence);
+        printf("%s view batches averaged %.3f us per batch\n", locality[mode],
+                1000000.0 * (after.QuadPart - before.QuadPart) / (frequency.QuadPart * BATCHES));
+    }
+    for (i = 0; i < ARRAYSIZE(data); ++i) EXPECT(VirtualFree(data[i], 0, MEM_RELEASE));
     return 0;
 }
 
@@ -480,7 +538,7 @@ static int read_mirror_ranges(HMODULE dll, struct xs_cmd_list *list, const struc
 }
 
 static int check_submit_layout(HMODULE dll, struct xs_cmd_list *list, struct xs_desc_heap *heap,
-        bool churn, bool wide, bool writes)
+        void *allocator, void *root, bool churn, bool wide, bool writes, bool split)
 {
     enum { WARMUP = 8, RUNS = 64, DIRTY_STRIDE = 8, ROTATING_SLOT = 13 };
     const UINT32 spacing = wide ? PAGE : 1024, size = wide ? PAGE : 512;
@@ -492,11 +550,15 @@ static int check_submit_layout(HMODULE dll, struct xs_cmd_list *list, struct xs_
             .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     struct xs_device *device = list->dev;
     set_table_fn set_table = METHOD(list, 35, set_table_fn);
+    struct xs_cmd_list *lists[SUBMIT_MIRRORS / SUBMIT_LIST_MIRRORS];
+    const UINT32 list_count = split ? ARRAYSIZE(lists) : 1;
+    const UINT32 mirrors_per_list = SUBMIT_MIRRORS / list_count;
+    const UINT32 mirrors_per_bind = split ? SUBMIT_LIST_MIRRORS : SLOTS;
     struct xs_cmd_queue *queue;
     ID3D12Resource *result;
     ID3D12Fence *fence;
     BYTE *data, *allocation;
-    UINT32 i, pass, expected[ARRAYSIZE(slots)] = {0}, *values;
+    UINT32 i, l, pass, expected[ARRAYSIZE(slots)] = {0}, *values;
     LARGE_INTEGER before, after, frequency;
     UINT64 ticks = 0;
     DWORD old_protection;
@@ -512,22 +574,43 @@ static int check_submit_layout(HMODULE dll, struct xs_cmd_list *list, struct xs_
     data = (BYTE *)(((UINT_PTR)allocation + READ_REGION - 1) & ~(UINT_PTR)(READ_REGION - 1));
     for (i = 0; i < SUBMIT_MIRRORS; ++i)
         write_srv(heap, i, (UINT_PTR)(data + i * spacing), size);
-    for (i = 0; i < SUBMIT_MIRRORS; i += SLOTS)
+    lists[0] = list;
+    for (l = 0; l < list_count; ++l)
     {
-        D3D12_GPU_DESCRIPTOR_HANDLE table = {(UINT_PTR)heap->shadow_cpu + (SIZE_T)i * heap->xbox_inc};
+        UINT32 first = l * mirrors_per_list, end = first + mirrors_per_list;
+        const UINT32 overlap = split && churn && l ? 8 : 0;
 
-        set_table(list, 0, table);
-    }
-    EXPECT(list->sref_count == SUBMIT_MIRRORS);
-    for (i = 0; i < ARRAYSIZE(slots); ++i)
-    {
-        UINT64 offset = heap->entries[slots[i]].staged_host_va - device->transient_gpu_va;
+        if (l)
+        {
+            CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL,
+                    GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&lists[l]));
+            METHOD(lists[l], 32, set_heaps_fn)(lists[l], 1, (void *const *)&heap);
+            METHOD(lists[l], 33, set_root_fn)(lists[l], root);
+        }
+        for (i = first; i < end; i += mirrors_per_bind)
+        {
+            D3D12_GPU_DESCRIPTOR_HANDLE table = {(UINT_PTR)heap->shadow_cpu + (SIZE_T)i * heap->xbox_inc};
 
-        EXPECT(offset >= PAGE && offset < device->transient_size - sizeof(UINT32));
-        ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, i * sizeof(UINT32),
-                device->transient_buf, offset + size - sizeof(UINT32), sizeof(UINT32));
+            set_table(lists[l], 0, table);
+            if (overlap)
+            {
+                table.ptr -= overlap * heap->xbox_inc;
+                set_table(lists[l], 0, table);
+            }
+        }
+        EXPECT(lists[l]->sref_count == mirrors_per_list + overlap);
+        for (i = 0; i < ARRAYSIZE(slots); ++i)
+        {
+            UINT64 offset;
+
+            if (slots[i] < first || slots[i] >= end) continue;
+            offset = heap->entries[slots[i]].staged_host_va - device->transient_gpu_va;
+            EXPECT(offset >= PAGE && offset < device->transient_size - sizeof(UINT32));
+            ID3D12GraphicsCommandList6_CopyBufferRegion(lists[l]->host_cl, result, i * sizeof(UINT32),
+                    device->transient_buf, offset + size - sizeof(UINT32), sizeof(UINT32));
+        }
+        CHECK(METHOD(lists[l], 9, close_fn)(lists[l]));
     }
-    CHECK(METHOD(list, 9, close_fn)(list));
     CHECK(ID3D12Resource_Map(result, 0, NULL, (void **)&values));
     for (pass = 0; pass < WARMUP + RUNS; ++pass)
     {
@@ -547,7 +630,7 @@ static int check_submit_layout(HMODULE dll, struct xs_cmd_list *list, struct xs_
         }
         if (protect) EXPECT(VirtualProtect(data, PAGE, PAGE_NOACCESS, &old_protection));
         QueryPerformanceCounter(&before);
-        METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
+        METHOD(queue, 10, submit_fn)(queue, list_count, (void **)lists);
         QueryPerformanceCounter(&after);
         if (pass >= WARMUP) ticks += after.QuadPart - before.QuadPart;
         CHECK(METHOD(queue, 16, signal_fn)(queue, fence, pass + 1));
@@ -556,8 +639,9 @@ static int check_submit_layout(HMODULE dll, struct xs_cmd_list *list, struct xs_
         EXPECT(!memcmp(values, expected, sizeof(expected)));
         if (protect) EXPECT(VirtualProtect(data, PAGE, old_protection, &old_protection));
     }
-    printf("%u mirrors of %u bytes averaged %.3f ms per CPU submit with fenced layout readback\n", SUBMIT_MIRRORS,
-            size, 1000.0 * ticks / (frequency.QuadPart * RUNS));
+    printf("%u mirrors of %u bytes across %u lists averaged %.3f ms per CPU submit with fenced layout readback\n",
+            SUBMIT_MIRRORS, size, list_count, 1000.0 * ticks / (frequency.QuadPart * RUNS));
+    for (l = 1; l < list_count; ++l) IUnknown_Release((IUnknown *)lists[l]);
     ID3D12Resource_Unmap(result, 0, NULL);
     ID3D12Resource_Release(result);
     ID3D12Fence_Release(fence);
@@ -764,10 +848,12 @@ int main(int argc, char **argv)
     const bool mirror_capacity = argc == 2 && !strcmp(argv[1], "--mirror-capacity");
     const bool mirror_overflow = argc == 2 && !strcmp(argv[1], "--mirror-overflow");
     const bool mirror_regions = argc == 2 && !strcmp(argv[1], "--mirror-regions");
-    const bool submit_layout_churn = argc == 2 && !strcmp(argv[1], "--submit-layout-churn");
+    const bool submit_split_churn = argc == 2 && !strcmp(argv[1], "--submit-layout-lists-churn");
+    const bool submit_split = submit_split_churn || (argc == 2 && !strcmp(argv[1], "--submit-layout-lists"));
+    const bool submit_layout_churn = submit_split_churn || (argc == 2 && !strcmp(argv[1], "--submit-layout-churn"));
     const bool submit_layout_writes = argc == 2 && !strcmp(argv[1], "--submit-layout-writes");
     const bool submit_layout_wide = submit_layout_writes || (argc == 2 && !strcmp(argv[1], "--submit-layout-wide"));
-    const bool submit_layout = submit_layout_churn || submit_layout_wide || (argc == 2 && !strcmp(argv[1], "--submit-layout"));
+    const bool submit_layout = submit_split || submit_layout_churn || submit_layout_wide || (argc == 2 && !strcmp(argv[1], "--submit-layout"));
     const bool mirror = shared_mirror || mirror_capacity || mirror_overflow || mirror_regions
             || (argc == 2 && !strcmp(argv[1], "--mirror-timing"));
     const bool va_gap_burst = argc == 2 && !strcmp(argv[1], "--va-gap-burst");
@@ -793,7 +879,7 @@ int main(int argc, char **argv)
     const bool paged = pending || paged_textures || paged_submit || (argc == 2 && !strcmp(argv[1], "--paged"));
     const UINT32 base = sparse_tables ? XS_DESC_RING_BASE - SLOTS / 2 : paged ? XS_DESC_RING_BASE
             + (((paged_textures && !texture_identity) || paged_submit ? 17u : 1u) << XS_DESC_PAGE_SHIFT) - SLOTS / 2 : 0;
-    const UINT32 slots = paged && !paged_textures && !paged_submit ? XS_DESC_MAX_SYNC_SLOTS
+    const UINT32 slots = submit_split ? SUBMIT_LIST_MIRRORS : paged && !paged_textures && !paged_submit ? XS_DESC_MAX_SYNC_SLOTS
             : mirror_overflow ? SLOTS + 1 : SLOTS;
     const UINT32 mirror_slots = mirror_capacity || mirror_overflow ? slots : 3 * slots / 4;
     const UINT32 distant_start = va_gap_mirror ? 1 : slots / 2;
@@ -828,6 +914,7 @@ int main(int argc, char **argv)
 
     if (argc == 2 && !strcmp(argv[1], "--read-layout")) return read_layout();
     if (argc == 2 && !strcmp(argv[1], "--read-layout-batch")) return read_layout_batch();
+    if (argc == 2 && !strcmp(argv[1], "--read-layout-batch-timing")) return read_layout_batch_timing();
     if (argc == 2 && !strcmp(argv[1], "--read-layout-pair")) return read_layout_pair(false);
     if (argc == 2 && !strcmp(argv[1], "--read-layout-write-timing")) return read_layout_pair(true);
     EXPECT((argc == 1 || benchmark || contended || paged || layout_boundary || sparse_tables || submit_layout)
@@ -854,7 +941,8 @@ int main(int argc, char **argv)
 
     if (submit_layout)
     {
-        int status = check_submit_layout(dll, list, heap, submit_layout_churn, submit_layout_wide, submit_layout_writes);
+        int status = check_submit_layout(dll, list, heap, allocator, root,
+                submit_layout_churn, submit_layout_wide, submit_layout_writes, submit_split);
 
         IUnknown_Release((IUnknown *)list);
         IUnknown_Release((IUnknown *)root);

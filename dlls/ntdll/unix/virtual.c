@@ -8988,22 +8988,42 @@ done:
  * The ordinary memory query handles server-managed sections and ranges spanning views. */
 NTSTATUS gameos_query_readable_ranges( struct gameos_read_range *ranges, ULONG count, struct gameos_read_epoch *epochs )
 {
+    struct
+    {
+        UINT_PTR view_start, view_end, readable_start, readable_end;
+    } cache[2] = {{0}};
+    ULONG i, current = 0;
     sigset_t sigset;
-    ULONG i;
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     if (epochs) memset( epochs, 0, (SIZE_T)count * sizeof(*epochs) );
     for (i = 0; i < count; ++i)
     {
         struct gameos_read_epoch *epoch = epochs ? &epochs[i] : NULL;
         UINT_PTR address = ranges[i].address, end, page;
-        struct file_view *view;
         ranges[i].readable = ~(UINT64)0;
         if (address != ranges[i].address || address > ~(UINT_PTR)0 - page_mask
                 || ranges[i].size > ~(UINT_PTR)0 - address - page_mask) continue;
         if (!ranges[i].size) { ranges[i].readable = 0; continue; }
         end = address + ranges[i].size;
         page = address & ~page_mask;
-        if (!(view = find_view( (void *)address, ranges[i].size )) || (view->protect & SEC_RESERVE)) continue;
+        /* Nearby consumers often share a view and page protections. Keep
+         * only the readable prefix proved under this lock acquisition. */
+        if (address < cache[current].view_start || end > cache[current].view_end)
+        {
+            current ^= 1;
+            if (address < cache[current].view_start || end > cache[current].view_end)
+            {
+                const struct file_view *view = find_view( (void *)address, ranges[i].size );
+
+                if (!view || (view->protect & SEC_RESERVE)) continue;
+                cache[current].view_start = (UINT_PTR)view->base;
+                cache[current].view_end = (UINT_PTR)view->base + view->size;
+                cache[current].readable_start = cache[current].readable_end = 0;
+            }
+        }
+        if (page >= cache[current].readable_start && page <= cache[current].readable_end)
+            page = cache[current].readable_end;
+        else cache[current].readable_start = page;
         while (page < end)
         {
             BYTE vprot;
@@ -9013,6 +9033,7 @@ NTSTATUS gameos_query_readable_ranges( struct gameos_read_range *ranges, ULONG c
                     || !(vprot & (VPROT_READ | VPROT_WRITE | VPROT_WRITECOPY))) break;
             page += run;
         }
+        cache[current].readable_end = page;
         ranges[i].readable = page <= address ? 0 : min( page, end ) - address;
         if (epoch)
         {

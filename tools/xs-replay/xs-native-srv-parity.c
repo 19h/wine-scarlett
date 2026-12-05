@@ -29,7 +29,7 @@ typedef HRESULT (CDECL *serialize_fn)(const D3D12_ROOT_SIGNATURE_DESC *, D3D_ROO
         ID3DBlob **, ID3DBlob **);
 typedef LONG (WINAPI *graphics_call)(ULONG, void *, ULONG, void *, ULONG);
 
-enum { PAGE = 4096, WIDTH = 16 * PAGE, SLOTS = 128, PASSES = 16000, RECORD = 16, THREADS = 4 };
+enum { PAGE = 4096, WIDTH = 16 * PAGE, SLOTS = 128, PASSES = 16000, RECORD = 16, THREADS = 4, READ_REGION = 1u << 21 };
 
 struct table_worker
 {
@@ -235,10 +235,12 @@ int main(int argc, char **argv)
 {
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
     const bool live_contended = argc == 2 && !strcmp(argv[1], "--contended-live");
-    const bool dense_live = argc == 2 && !strcmp(argv[1], "--dense-live-timing");
+    const bool layout_boundary = argc == 2 && !strcmp(argv[1], "--layout-boundary-timing");
+    const bool dense_live = layout_boundary || (argc == 2 && !strcmp(argv[1], "--dense-live-timing"));
     const bool live = argc == 2 && !strcmp(argv[1], "--live-timing");
     const bool adjacent = argc == 2 && !strcmp(argv[1], "--adjacent-live-timing");
-    const bool mirror = argc == 2 && !strcmp(argv[1], "--mirror-timing");
+    const bool shared_mirror = argc == 2 && !strcmp(argv[1], "--shared-mirror-timing");
+    const bool mirror = shared_mirror || (argc == 2 && !strcmp(argv[1], "--mirror-timing"));
     const bool va_burst = argc == 2 && !strcmp(argv[1], "--va-burst");
     const bool va_churn = va_burst || (argc == 2 && !strcmp(argv[1], "--va-churn"));
     const UINT32 churn_offset = va_burst ? 1u << XS_VA_REGION_SHIFT : WIDTH;
@@ -270,7 +272,7 @@ int main(int argc, char **argv)
     LARGE_INTEGER before, after, frequency;
     void *allocator, *root;
     ID3DBlob *blob;
-    BYTE *data;
+    BYTE *data, *allocation;
     DWORD old_protection;
     UINT64 va;
     UINT32 generation;
@@ -300,8 +302,12 @@ int main(int argc, char **argv)
     table.ptr = (UINT_PTR)(heap->shadow_cpu + (SIZE_T)base * heap->xbox_inc);
     next_table.ptr = table.ptr + slots * heap->xbox_inc;
 
-    EXPECT((data = VirtualAlloc(NULL, va_churn ? churn_offset + WIDTH : WIDTH + PAGE,
+    EXPECT((allocation = VirtualAlloc(NULL, va_churn ? churn_offset + WIDTH : WIDTH + PAGE + 2 * READ_REGION,
             MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    /* Keep timing runs inside one NTDLL layout region unless the test
+     * explicitly needs an SRV with no single-region readability proof. */
+    data = va_churn ? allocation : (BYTE *)(((UINT_PTR)allocation + READ_REGION - 1) & ~(UINT_PTR)(READ_REGION - 1));
+    if (layout_boundary) data += READ_REGION - WIDTH;
     va = (UINT_PTR)data;
     CHECK(METHOD(device, 44, placed_fn)(device, va, &desc, D3D12_RESOURCE_STATE_COMMON,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&first));
@@ -334,9 +340,13 @@ int main(int argc, char **argv)
     }
     if (layout)
     {
-        /* Distinct views cross the same boundary and touch the same page pair. */
+        /* Views cross the same boundary and touch the same page pair. */
         for (i = 0; i < 3 * slots / 4; ++i)
-            write_srv(heap, base + i, va + WIDTH - (i + 1) * RECORD, (i + 2) * RECORD);
+        {
+            UINT32 view = shared_mirror ? 0 : i;
+
+            write_srv(heap, base + i, va + WIDTH - (view + 1) * RECORD, (view + 2) * RECORD);
+        }
         set_table(list, 0, table);
         EXPECT(!entries[0].native_buffer_va_generation && entries[0].staged_host_sz == 2 * RECORD);
     }
@@ -347,6 +357,7 @@ int main(int argc, char **argv)
     else if (mirror)
     {
         enum { RECORDINGS = 2048 };
+        UINT32 mirror_ranges = shared_mirror ? 1 : 3 * slots / 4;
         UINT64 host_va = entries[0].staged_host_va;
         UINT32 old_generation = device->transient_q_gen[0];
 
@@ -359,12 +370,12 @@ int main(int argc, char **argv)
             METHOD(list, 32, set_heaps_fn)(list, 1, (void *const *)&heap);
             METHOD(list, 33, set_root_fn)(list, root);
             set_table(list, 0, table);
-            EXPECT(list->sref_count == 3 * slots / 4);
+            EXPECT(list->sref_count == mirror_ranges);
             EXPECT(entries[0].staged_host_va == host_va);
             CHECK(METHOD(list, 9, close_fn)(list));
         }
         QueryPerformanceCounter(&after);
-        printf("%u list recordings with %u mirror ranges, %.3f ms total\n", RECORDINGS, 3 * slots / 4,
+        printf("%u list recordings with %u mirror ranges, %.3f ms total\n", RECORDINGS, mirror_ranges,
                 1000.0 * (after.QuadPart - before.QuadPart) / frequency.QuadPart);
 
         /* There are no submitted lists. Make the next cold view wrap the
@@ -424,7 +435,8 @@ int main(int argc, char **argv)
     }
     else if (benchmark)
     {
-        const char *description = dense_live ? " with dense live tails" : adjacent ? " from adjacent mixed tables"
+        const char *description = layout_boundary ? " across a layout boundary" : dense_live ? " with dense live tails"
+                : adjacent ? " from adjacent mixed tables"
                 : live ? " with a live tail" : layout ? " with distinct views across the same page pair" : "";
 
         QueryPerformanceCounter(&before);
@@ -472,6 +484,7 @@ int main(int argc, char **argv)
     else
     {
         D3D12_CPU_DESCRIPTOR_HANDLE dst = {table.ptr + (slots - 1) * heap->xbox_inc}, src = {table.ptr};
+        D3D12_RESOURCE_DESC wider = desc;
 
         /* Warm the table, replace a view through the API, and restore the old guest words. */
         set_table(list, 0, table);
@@ -536,6 +549,19 @@ int main(int argc, char **argv)
         EXPECT(VirtualProtect(data + WIDTH, PAGE, old_protection, &old_protection));
         set_table(list, 0, table);
         EXPECT(!entries[0].native_buffer_va_generation && entries[0].staged_host_sz == 2 * RECORD);
+
+        /* Replacing the VA must invalidate a certified mirror even if its
+         * guest descriptor, readable tail and transient quarter all match. */
+        set_table(list, 0, table);
+        wider.Width += PAGE;
+        CHECK(METHOD(device, 44, placed_fn)(device, va, &wider, D3D12_RESOURCE_STATE_COMMON,
+                NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&second));
+        set_table(list, 0, table);
+        EXPECT(entries[0].staged_host_va == second->host_va + WIDTH - RECORD && entries[0].native_buffer_va_generation);
+        IUnknown_Release((IUnknown *)second);
+        set_table(list, 0, table);
+        EXPECT(!entries[0].native_buffer_va_generation && entries[0].staged_host_sz == 2 * RECORD);
+        EXPECT(entries[0].staged_host_va - device->transient_gpu_va < device->transient_size);
         printf("Native SRVs followed descriptor restoration, resource replacement and readable-tail changes\n");
     }
 
@@ -545,6 +571,6 @@ int main(int argc, char **argv)
     IUnknown_Release((IUnknown *)heap);
     IUnknown_Release((IUnknown *)first);
     IUnknown_Release((IUnknown *)device);
-    VirtualFree(data, 0, MEM_RELEASE);
+    VirtualFree(allocation, 0, MEM_RELEASE);
     return 0;
 }

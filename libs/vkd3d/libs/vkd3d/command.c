@@ -4781,6 +4781,41 @@ static bool d3d12_command_list_batch_uav_indirect_barriers(struct d3d12_command_
     return true;
 }
 
+static unsigned int d3d12_command_list_batch_uav_buffer_barriers(struct d3d12_command_list *list,
+        unsigned int count, const D3D12_RESOURCE_BARRIER *barriers)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    VkBufferMemoryBarrier buffers[32];
+    VkPipelineStageFlags stages;
+    VkAccessFlags access;
+    unsigned int n;
+
+    vk_barrier_parameters_from_d3d12_resource_state(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 0,
+            NULL, list->vk_queue_flags, &list->device->vk_info, &access, &stages, NULL, list->device);
+    for (n = 0; n < min(count, ARRAY_SIZE(buffers)); ++n)
+    {
+        struct d3d12_resource *resource;
+
+        if (barriers[n].Type != D3D12_RESOURCE_BARRIER_TYPE_UAV || barriers[n].Flags
+                || !(resource = unsafe_impl_from_ID3D12Resource(barriers[n].u.UAV.pResource))
+                || !d3d12_resource_is_buffer(resource)
+                || (resource->flags & (VKD3D_RESOURCE_SPARSE_BUFFER | VKD3D_RESOURCE_INITIAL_STATE_TRANSITION)))
+            break;
+
+        buffers[n] = (VkBufferMemoryBarrier){VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, NULL,
+                access, access, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                resource->u.vk_buffer, 0, VK_WHOLE_SIZE};
+    }
+    if (n < 2) return 0;
+
+    /* Each dependency has the same access and stage scopes. Keep the
+     * dependency per buffer and leave any layout transition to the caller. */
+    TRACE("Combining %u UAV buffer dependencies on list %p.\n", n, list);
+    VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, stages, stages, 0,
+            0, NULL, n, buffers, 0, NULL));
+    return n;
+}
+
 static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(ID3D12GraphicsCommandList6 *iface,
         UINT barrier_count, const D3D12_RESOURCE_BARRIER *barriers)
 {
@@ -4809,6 +4844,15 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(ID3D12GraphicsC
         const D3D12_RESOURCE_BARRIER *current = &barriers[i];
         VkImageLayout layout_before, layout_after;
         struct d3d12_resource *resource;
+        unsigned int batched;
+
+        if (i + 1 < barrier_count && current[0].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV
+                && current[1].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV
+                && (batched = d3d12_command_list_batch_uav_buffer_barriers(list, barrier_count - i, current)))
+        {
+            i += batched - 1;
+            continue;
+        }
 
         have_split_barriers = have_split_barriers
                 || (current->Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)

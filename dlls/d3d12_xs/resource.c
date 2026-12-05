@@ -1829,17 +1829,18 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_title_bytes(struct xs_device *dev, boo
 }
 
 static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized_i(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
-        UINT64 byte_size, bool mirror);
+        UINT64 byte_size, bool mirror, struct xs_resource **native_res, UINT64 *native_offset);
 
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size)
 {
-    return xs_va_to_host_sized_i(dev, xbox_va, byte_size, false);
+    return xs_va_to_host_sized_i(dev, xbox_va, byte_size, false, NULL, NULL);
 }
 
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized_mirror(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
-        UINT64 byte_size)
+        UINT64 byte_size, struct xs_resource **native_res, UINT64 *native_offset)
 {
-    return xs_va_to_host_sized_i(dev, xbox_va, byte_size, true);
+    *native_res = NULL;
+    return xs_va_to_host_sized_i(dev, xbox_va, byte_size, true, native_res, native_offset);
 }
 
 bool xs_placed_buffer_needs_mirror(const struct xs_resource *res,
@@ -1855,7 +1856,7 @@ bool xs_placed_buffer_needs_mirror(const struct xs_resource *res,
 }
 
 static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized_i(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
-        UINT64 byte_size, bool mirror)
+        UINT64 byte_size, bool mirror, struct xs_resource **native_res, UINT64 *native_offset)
 {
     UINT64 off = 0, avail;
     struct xs_resource *res;
@@ -1901,6 +1902,11 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized_i(struct xs_device *dev, D3
             avail = readable_bytes_at((const BYTE *)res->cpu_ptr + off, sync_sz);
             if (avail)
                 memcpy((BYTE *)res->mapped_upload_ptr + off, (const BYTE *)res->cpu_ptr + off, (SIZE_T)avail);
+        }
+        if (native_res)
+        {
+            *native_res = res;
+            *native_offset = off;
         }
         return res->host_va + off;
     }

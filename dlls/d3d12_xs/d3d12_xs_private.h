@@ -1022,7 +1022,7 @@ struct xs_desc_heap
     UINT64                     *raw_copy_slots; /* raw SRV and UAV copies, protected by desc_lock */
     UINT16                     *watch_page_map; /* guest watch block to retained page, one-based */
     UINT32                      watch_replace_seed;
-    UINT32                      populating_page;  /* host page pinned by the pending drain */
+    UINT32                      populating_page;  /* host page pinned while publishing descriptors */
     UINT16                      pending_head;     /* newest queued host pool index, one-based */
     struct xs_desc_eviction    *eviction;
 };
@@ -1515,7 +1515,7 @@ bool xs_placed_buffer_needs_mirror(const struct xs_resource *res,
 /* The same translations for the buffers behind descriptor heap slots: title memory that has to be staged goes to a
  * shared mirror slot (xs_stage_mirror) instead of a snapshot per call. */
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized_mirror(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
-        UINT64 byte_size);
+        UINT64 byte_size, struct xs_resource **native_res, UINT64 *native_offset);
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_mirror(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
         UINT64 byte_size);
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_descriptor(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,

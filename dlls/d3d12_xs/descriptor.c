@@ -647,6 +647,7 @@ static bool xs_create_staged_buf_srv(struct xs_desc_heap *heap, UINT32 idx, UINT
         UINT64 *out_staged_va, UINT32 *out_staged_sz, UINT32 *out_va_generation)
 {
     struct xs_device *dev = heap->dev;
+    struct xs_resource *res;
     UINT64 stage_bytes = min(byte_len, XS_BUFFER_SRV_STAGE_LIMIT);
     UINT64 staged_off;
     UINT32 sub_off;
@@ -667,8 +668,8 @@ static bool xs_create_staged_buf_srv(struct xs_desc_heap *heap, UINT32 idx, UINT
         return false;
 
     /* A transient mirror can only back the staged bytes. A native buffer can back the full view. */
-    va_generation = out_va_generation ? ReadAcquire64(&dev->va_index.change) : 0;
-    staged_va = xs_va_to_host_sized_mirror(dev, src_va, stage_bytes);
+    va_generation = ReadAcquire64(&dev->va_index.change);
+    staged_va = xs_va_to_host_sized_mirror(dev, src_va, stage_bytes, &res, &staged_off);
     if (!staged_va) return false;
     if (dev->transient_buf && staged_va >= dev->transient_gpu_va
             && staged_va - dev->transient_gpu_va < dev->transient_size)
@@ -679,14 +680,18 @@ static bool xs_create_staged_buf_srv(struct xs_desc_heap *heap, UINT32 idx, UINT
     }
     else
     {
-        struct xs_resource *res = xs_va_lookup(dev, src_va, &staged_off);
+        /* Reuse the backing and offset from the same translation. An
+         * overlapping registration can change which resource wins. */
+        if (!res || va_generation != ReadAcquire64(&dev->va_index.change))
+            res = xs_va_lookup(dev, src_va, &staged_off);
         if (!res || !res->host_res || res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
                 || staged_off >= res->desc.Width || res->host_va + staged_off != staged_va)
             return false;
         backing = res->host_res;
         /* Record the generation only if future visits have no CPU bytes to
          * restage and no tail whose guest readability can change. */
-        if (va_generation && byte_len <= res->desc.Width - staged_off && xs_buffer_has_current_host_backing(res))
+        if (out_va_generation && va_generation && byte_len <= res->desc.Width - staged_off
+                && xs_buffer_has_current_host_backing(res))
             *out_va_generation = xs_native_buffer_va_generation(dev, va_generation);
         byte_len = min(byte_len, res->desc.Width - staged_off);
     }
@@ -764,6 +769,8 @@ static inline void xs_desc_set_slot_meta(struct xs_desc_heap *h, UINT32 idx, UIN
  * buffer-stride table SRV), fold upper transient ring indices into [491,520 .. usable-1]
  * so low persistent static slots are never clobbered. */
 static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap *dst_heap, UINT32 idx, bool restage_live);
+static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_heap *dst_heap, UINT32 idx,
+        const UINT32 *dw, bool restage_live, UINT32 host_idx);
 
 /* Map an Xbox page of a paged heap to a host pool page, evicting the least recently touched page that
  * has been idle for a few frames (ring descriptors of retired frames). Takes only the heap's leaf
@@ -956,13 +963,15 @@ void xs_desc_flush_pending_pages(struct xs_device *dev, struct xs_desc_heap *h)
         /* Process the newest batch in assignment order, as before. */
         for (i = n; i; --i)
         {
-            UINT32 pool = pending[i - 1].pool, first, k;
+            UINT32 pool = pending[i - 1].pool, first, host_first, k;
 
             if (pending[i - 1].generation != h->pool_gen[pool]) continue;
             first = ((UINT32)h->pool_owner[pool] - 1) << XS_DESC_PAGE_SHIFT;
             /* Publishers take page_lock themselves. Pin the assignment
              * until the last slot is processed. */
             h->populating_page = XS_DESC_RING_PAGE0 + pool;
+            xs_desc_touch_page_locked(h, h->populating_page);
+            host_first = h->populating_page << XS_DESC_PAGE_SHIFT;
             ReleaseSRWLockExclusive(&h->page_lock);
             for (k = 0; k < (1u << XS_DESC_PAGE_SHIFT) && first + k < h->desc.NumDescriptors; ++k)
             {
@@ -972,7 +981,7 @@ void xs_desc_flush_pending_pages(struct xs_device *dev, struct xs_desc_heap *h)
                 if (h->entries[first + k].kind == XS_DESC_EMPTY && !xs_is_cbv(dw)
                         && !xs_is_buffer_srv(dw) && dw[0] != XS_DESC_TOKEN_MAGIC)
                     continue;
-                xs_desc_sync_slot_locked(dev, h, first + k, true);
+                xs_desc_sync_slot_at_locked(dev, h, first + k, dw, true, host_first + k);
             }
             AcquireSRWLockExclusive(&h->page_lock);
             h->populating_page = 0;
@@ -1083,14 +1092,16 @@ static bool xs_sparse_srv_crosses_buffer(const struct xs_resource *res, UINT64 v
     return offset < res->desc.Width && size > res->desc.Width - offset;
 }
 
-static void xs_desc_sync_slot_data_locked(struct xs_device *dev, struct xs_desc_heap *dst_heap, UINT32 idx,
-        const UINT32 *dw, bool restage_live)
+static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_heap *dst_heap, UINT32 idx,
+        const UINT32 *dw, bool restage_live, UINT32 host_idx)
 {
     static int stable_raw = -1;
-    UINT32 host_idx = xs_desc_host_index(dst_heap, idx);
-    UINT32 cur_pool_gen = xs_desc_host_pool_gen(dst_heap, host_idx);
-    bool folded = (host_idx != idx);
+    UINT32 cur_pool_gen;
+    bool folded;
 
+    if (host_idx == ~0u) host_idx = xs_desc_host_index(dst_heap, idx);
+    cur_pool_gen = xs_desc_host_pool_gen(dst_heap, host_idx);
+    folded = host_idx != idx;
     xs_dbg_alias_check(dev, dst_heap, idx, host_idx);
     if (dst_heap->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && xs_is_buffer_srv(dw))
     {
@@ -1553,6 +1564,12 @@ static void xs_desc_sync_slot_data_locked(struct xs_device *dev, struct xs_desc_
     }
 }
 
+static void xs_desc_sync_slot_data_locked(struct xs_device *dev, struct xs_desc_heap *h, UINT32 idx,
+        const UINT32 *dw, bool restage_live)
+{
+    xs_desc_sync_slot_at_locked(dev, h, idx, dw, restage_live, ~0u);
+}
+
 static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap *h, UINT32 idx, bool restage_live)
 {
     xs_desc_sync_slot_data_locked(dev, h, idx, (const UINT32 *)(h->shadow_cpu + (SIZE_T)idx * h->xbox_inc),
@@ -1917,6 +1934,9 @@ static FORCEINLINE enum xs_desc_watch_state xs_desc_scan_slot_locked(struct xs_d
 {
     const struct xs_desc_entry *de = &h->entries[idx];
     bool views = h->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    /* A tracked page only has a snapshot of the assignment. An untracked
+     * page with a known generation is pinned by the dense scan. */
+    UINT32 target = !track && pool_generation ? host_idx : ~0u;
 
     if (views && xs_is_cbv(dw))
     {
@@ -1927,7 +1947,7 @@ static FORCEINLINE enum xs_desc_watch_state xs_desc_scan_slot_locked(struct xs_d
                 || de->buffer_records != dw[2]
                 || (de->native_buffer_va_generation && (de->native_buffer_va_generation != generation
                 || (pool_generation && (de->staged_host_idx != host_idx || de->staged_pool_gen != pool_generation)))))
-            xs_desc_sync_slot_data_locked(dev, h, idx, dw, false);
+            xs_desc_sync_slot_at_locked(dev, h, idx, dw, false, target);
         if (track && de->kind == XS_DESC_CBV && de->gpu_va == view.BufferLocation
                 && de->size_bytes == view.SizeInBytes && de->buffer_records == dw[2])
         {
@@ -1940,13 +1960,13 @@ static FORCEINLINE enum xs_desc_watch_state xs_desc_scan_slot_locked(struct xs_d
     else if (dw[0] == XS_DESC_TOKEN_MAGIC)
     {
         if (de->mirrored_src_heap_id != dw[1] || de->mirrored_src_idx != dw[2] || de->mirrored_src_gen != dw[3])
-            xs_desc_sync_slot_data_locked(dev, h, idx, dw, false);
+            xs_desc_sync_slot_at_locked(dev, h, idx, dw, false, target);
         if (track && de->mirrored_src_heap_id == dw[1] && de->mirrored_src_idx == dw[2] && de->mirrored_src_gen == dw[3])
             return XS_DESC_WATCH_ACCEPTED;
     }
     else if (views && xs_is_buffer_srv(dw))
     {
-        xs_desc_sync_slot_data_locked(dev, h, idx, dw, false);
+        xs_desc_sync_slot_at_locked(dev, h, idx, dw, false, target);
         if (track && pool_generation && de->staged_host_idx == host_idx && de->staged_pool_gen == pool_generation
                 && de->native_buffer_va_generation && de->native_buffer_va_generation == generation)
             return XS_DESC_WATCH_NATIVE;
@@ -1954,7 +1974,7 @@ static FORCEINLINE enum xs_desc_watch_state xs_desc_scan_slot_locked(struct xs_d
     else if (views && !(dw[0] || dw[1] || dw[2] || dw[3] || dw[4] || dw[5] || dw[6] || dw[7]))
     {
         if (de->kind != XS_DESC_EMPTY)
-            xs_desc_sync_slot_data_locked(dev, h, idx, dw, false);
+            xs_desc_sync_slot_at_locked(dev, h, idx, dw, false, target);
         if (track && de->kind == XS_DESC_EMPTY) return XS_DESC_WATCH_ACCEPTED;
     }
     return XS_DESC_WATCH_RECHECK;
@@ -1989,19 +2009,20 @@ static bool xs_desc_read_records(void *dst, const void *src, SIZE_T bytes)
     return readable;
 }
 
-/* Touch a resident mapping once for the cached views. Cold views still
- * map their pages through ordinary descriptor publication. */
-static UINT32 xs_desc_watch_host_page(struct xs_desc_heap *h, UINT32 xpage, bool touch, UINT32 *generation)
+/* desc_lock held. Dense writes can use the pending-population pin. Cold
+ * pages are still mapped only when a slot needs publication. */
+static UINT32 xs_desc_watch_host_page(struct xs_desc_heap *h, UINT32 xpage, bool touch, bool pin, UINT32 *generation)
 {
     UINT32 host_page = 0;
 
     *generation = 0;
     if (xpage >= XS_DESC_MAX_XBOX_PAGES) return 0;
     AcquireSRWLockExclusive(&h->page_lock);
-    if ((host_page = h->ring_pt[xpage]))
+    if ((!pin || !h->populating_page) && (host_page = h->ring_pt[xpage]))
     {
         *generation = xs_desc_host_pool_gen(h, host_page << XS_DESC_PAGE_SHIFT);
         if (touch) xs_desc_touch_page_locked(h, host_page);
+        if (pin) h->populating_page = host_page;
     }
     ReleaseSRWLockExclusive(&h->page_lock);
     return host_page;
@@ -2043,7 +2064,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
     UINT32 n = end - idx, start = idx - first;
     UINT32 xpage = idx >> XS_DESC_PAGE_SHIFT, host_page = xpage, pool_generation = 1;
     bool paged = h->ring_pt && idx >= XS_DESC_RING_BASE, remapped = false;
-    UINT32 i, reused = 0;
+    UINT32 i, host_first, reused = 0;
 
     if (page->page_id != block + 1)
     {
@@ -2063,19 +2084,29 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
     }
     if (page->bypass)
     {
+        pool_generation = 0;
+        host_page = paged ? xs_desc_watch_host_page(h, xpage, true, true, &pool_generation) : 0;
+        host_first = (host_page << XS_DESC_PAGE_SHIFT) + (idx & ((1u << XS_DESC_PAGE_SHIFT) - 1));
         --page->bypass;
         for (i = 0; i < n; ++i)
-            xs_desc_scan_slot_locked(dev, h, idx + i, records[i], 0, false, 0, 0);
+            xs_desc_scan_slot_locked(dev, h, idx + i, records[i], 0, false, host_first + i, pool_generation);
+        if (host_page)
+        {
+            AcquireSRWLockExclusive(&h->page_lock);
+            h->populating_page = 0;
+            ReleaseSRWLockExclusive(&h->page_lock);
+        }
         return;
     }
     if (paged)
     {
         host_page = xs_desc_watch_host_page(h, xpage,
-                (page->accepted[0] & page->native[0]) || (page->accepted[1] & page->native[1]), &pool_generation);
+                (page->accepted[0] & page->native[0]) || (page->accepted[1] & page->native[1]), false, &pool_generation);
         remapped = page->host_page != host_page || page->pool_generation != pool_generation;
         page->host_page = host_page;
         page->pool_generation = pool_generation;
     }
+    host_first = (host_page << XS_DESC_PAGE_SHIFT) + (idx & ((1u << XS_DESC_PAGE_SHIFT) - 1));
     if (remapped || !xs_va_range_unchanged(dev, &page->va_range, page->va_generation, generation))
     {
         for (i = 0; i < ARRAY_SIZE(page->native); ++i)
@@ -2102,9 +2133,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
         }
         if (!(page->accepted[word] & bit) || memcmp(records[i], page->records[slot], sizeof(records[0])))
         {
-            UINT32 host_idx = (host_page << XS_DESC_PAGE_SHIFT) | ((first + slot) & ((1u << XS_DESC_PAGE_SHIFT) - 1));
-
-            state = xs_desc_scan_slot_locked(dev, h, first + slot, records[i], generation, true, host_idx, pool_generation);
+            state = xs_desc_scan_slot_locked(dev, h, idx + i, records[i], generation, true, host_first + i, pool_generation);
             page->accepted[word] &= ~bit;
             page->native[word] &= ~bit;
             if (state != XS_DESC_WATCH_RECHECK)
@@ -2128,7 +2157,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
     if (paged && (page->native[0] || page->native[1]))
     {
         UINT32 actual_generation;
-        UINT32 actual_page = xs_desc_watch_host_page(h, xpage, false, &actual_generation);
+        UINT32 actual_page = xs_desc_watch_host_page(h, xpage, false, false, &actual_generation);
 
         remapped = actual_page != host_page || actual_generation != pool_generation;
     }
@@ -2141,7 +2170,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
 
             if (page->native[word] & bit)
             {
-                xs_desc_sync_slot_data_locked(dev, h, first + slot, records[i], false);
+                xs_desc_sync_slot_data_locked(dev, h, idx + i, records[i], false);
                 page->accepted[word] &= ~bit;
             }
         }

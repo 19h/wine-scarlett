@@ -4616,7 +4616,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
     UINT32 cap = ARRAY_SIZE(stack_bufs);
     UINT32 wcap = ARRAY_SIZE(stack_watched);
     UINT32 nheaps = 0, nbufs = 0, nplaced, nwatched = 0, inaccessible = 0, i;
-    UINT32 slot_count, placed_walk, walk;
+    UINT32 slot_count, placed_walk, walk, watch_intervals = 0;
     UINT64 buffer_generation;
     bool gpu_work = false;
     bool use_prepared, cached_placed;
@@ -4754,6 +4754,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
 
     if (!nheaps && !nbufs)
     {
+        if (dev->sparse) __atomic_store_n(&dev->sparse_legacy_watch_intervals, 0, __ATOMIC_RELEASE);
         if (bufs != stack_bufs)
         {
             HeapFree(GetProcessHeap(), 0, bufs);
@@ -5268,6 +5269,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
                 }
             }
         }
+        watch_intervals = iv_index;
         if (use_pre) xs_ww_collect_free(&pre);
         if (profile && dev->in_3d_world >= 2 && !(dev->dbg_present_count % 50))
         {
@@ -5281,6 +5283,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
         }
     }
 
+    if (dev->sparse) __atomic_store_n(&dev->sparse_legacy_watch_intervals, watch_intervals, __ATOMIC_RELEASE);
     xs_flush_watch_copies(&copies);
     xs_watch_copies = NULL;
     /* A scan can assign a new host page when a guest descriptor changed.

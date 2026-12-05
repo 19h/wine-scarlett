@@ -335,6 +335,7 @@ configuration as the game.
 | `XS_GPU_DETILE=1` | Detile fully readable mip zero on the direct queue for eligible single-slice 2D textures with non-XOR layouts and 4-, 8- or 16-byte elements. Other uploads use the CPU. | `up_tex_gpu`, `up_tex` |
 | `XS_WIDE_BUFFER_SRV=1` | Let indexed four-dword compute loads read complete aligned rows through a shared 16-byte texel view of structured buffers. Requires the matching host backend. | `VK_FORMAT_R32G32B32A32_UINT` buffer views and the compute corpus shader option |
 | `XS_STATIC_PRIVATE_WATCH=1` | Update eligible private, typed and structured bindless buffer mirrors through the same dirty-page pass as placed GPU buffers. Shared and unwatchable mappings use the full comparison. | `STATIC_PRIVATE_WATCH`, `STATIC_VIEW_UPLOAD` with `XS_WATCH_TIMING=1` |
+| `XS_SPARSE_SCATTER=1` | Apply fragmented CPU writes to shared physical buffer backing in a masked compute dispatch per bank and batch. Requires `XS_SPARSE_BUFFERS=1` and host texel views spanning the bank. | `Scattered … upload runs` with `WINEDEBUG=+d3d12_xs` |
 | `XS_COALESCE_ORDER_POINTS=1` | Let the shared host queue batch deferred lists, signals and label writes within `XS_COALESCE_MS` (4 ms by default). Present drains its dependencies. | `FRAME_T uploads`, `sig_held`, and `still` |
 
 Use independent runs with each switch toggled and a shared warmed cache to
@@ -347,6 +348,12 @@ Unix NTDLL. `XS_AUDIT_STATIC_PRIVATE_WATCH=1` also compares views that the dirty
 pass skipped every 50th world frame. `raced` counts changed views whose
 write-watch bit was set by the time of the audit. `missed` counts changes with
 no such bit. Keep this audit off when measuring throughput.
+
+The sparse scatter trial uses fenced upload memory for patch records and
+preserves GPU-written bytes within a partially patched word. Small batches
+and longer runs use buffer copies. Software fixtures cover alias visibility
+and mixed copy and compute batches. Hardware frame time still needs a
+matched title run on an isolated test GPU.
 
 Build the private watch fixture from the Wine source directory. Use an isolated
 test prefix with the same Wine build as the title run.

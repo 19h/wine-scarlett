@@ -16248,7 +16248,49 @@ static void ic_emit_detile(struct ic_builder *b, UINT32 var_gid, UINT32 var_pc,
     ic_label(b, exit);
 }
 
-static bool ic_build_cs(struct xs_spirv_result *out, bool detile, bool jobs)
+static void ic_emit_sparse_scatter(struct ic_builder *b, UINT32 var_gid, UINT32 var_pc,
+        UINT32 var_src, UINT32 var_dst, UINT32 t_img_srv, UINT32 t_img_uav)
+{
+    UINT32 entry = ic_id(b), active = ic_id(b), exit = ic_id(b);
+    UINT32 index, count, record, src, dst, word, mask, value, old, updated;
+
+    ic_label(b, entry);
+    index = ic_extract(b, b->t_u32, ic_load_var(b, b->t_v3u32, var_gid), 0);
+    count = ic_load_pc(b, var_pc, b->c_u0);
+    ic_sel_branch(b, ic_op2(b, SpvOpULessThan, b->t_bool, index, count), active, exit, exit);
+
+    ic_label(b, active);
+    src = ic_load_var(b, t_img_srv, var_src);
+    dst = ic_load_var(b, t_img_uav, var_dst);
+    record = ic_op2(b, SpvOpIMul, b->t_u32, index, ic_const_u32(b, 3));
+    word = ic_fetch_u32(b, src, record);
+    mask = ic_fetch_u32(b, src, ic_op2(b, SpvOpIAdd, b->t_u32, record, ic_const_u32(b, 1)));
+    value = ic_fetch_u32(b, src, ic_op2(b, SpvOpIAdd, b->t_u32, record, ic_const_u32(b, 2)));
+    /* Each invocation owns one destination word. Preserve bytes the CPU
+     * did not change, including bytes last written through a GPU alias. */
+    old = ic_id(b);
+    spv_op(&b->sec_body, SpvOpImageRead, 5);
+    spv_put(&b->sec_body, b->t_v4u32);
+    spv_put(&b->sec_body, old);
+    spv_put(&b->sec_body, dst);
+    spv_put(&b->sec_body, word);
+    old = ic_extract(b, b->t_u32, old, 0);
+    mask = ic_op2(b, SpvOpBitwiseXor, b->t_u32, mask, ic_const_u32(b, ~0u));
+    updated = ic_op2(b, SpvOpBitwiseOr, b->t_u32, ic_op2(b, SpvOpBitwiseAnd, b->t_u32, old, mask), value);
+    ic_write_u32(b, dst, word, updated);
+    ic_branch(b, exit);
+    ic_label(b, exit);
+}
+
+enum ic_compute_shader
+{
+    IC_INDIRECT_CLAMP,
+    IC_INDIRECT_JOB,
+    IC_DETILE,
+    IC_SPARSE_SCATTER,
+};
+
+static bool ic_build_cs(struct xs_spirv_result *out, enum ic_compute_shader shader)
 {
     struct ic_builder *b;
     UINT32 main_fn;
@@ -16303,10 +16345,11 @@ static bool ic_build_cs(struct xs_spirv_result *out, bool detile, bool jobs)
     c_8m     = ic_const_u32(b, 1u << 23);
     c_64m    = ic_const_u32(b, 1u << 26);
 
-    /* PushConstant block { uint pc[8]; } */
+    /* PushConstant block { uint pc[]; } with a fixed size for each kernel. */
     t_arr8_u32 = ic_id(b);
     spv_op(&b->sec_types, SpvOpTypeArray, 4);
-    spv_put(&b->sec_types, t_arr8_u32); spv_put(&b->sec_types, b->t_u32); spv_put(&b->sec_types, c_u8);
+    spv_put(&b->sec_types, t_arr8_u32); spv_put(&b->sec_types, b->t_u32);
+    spv_put(&b->sec_types, shader == IC_SPARSE_SCATTER ? c_u1 : c_u8);
     spv_op(&b->sec_decor, SpvOpDecorate, 4);
     spv_put(&b->sec_decor, t_arr8_u32); spv_put(&b->sec_decor, SpvDecorationArrayStride); spv_put(&b->sec_decor, 4u);
 
@@ -16407,9 +16450,14 @@ static bool ic_build_cs(struct xs_spirv_result *out, bool detile, bool jobs)
     spv_op(&b->sec_body, SpvOpFunction, 5);
     spv_put(&b->sec_body, b->t_void); spv_put(&b->sec_body, main_fn);
     spv_put(&b->sec_body, SpvFunctionControlMaskNone); spv_put(&b->sec_body, b->t_fn);
-    if (detile)
+    if (shader == IC_DETILE)
     {
         ic_emit_detile(b, var_gid, var_pc, var_src, var_dst, t_img_srv, t_img_uav);
+        goto function_end;
+    }
+    if (shader == IC_SPARSE_SCATTER)
+    {
+        ic_emit_sparse_scatter(b, var_gid, var_pc, var_src, var_dst, t_img_srv, t_img_uav);
         goto function_end;
     }
     ic_label(b, lbl_entry);
@@ -16437,7 +16485,7 @@ static bool ic_build_cs(struct xs_spirv_result *out, bool detile, bool jobs)
     mesh_lim  = ic_load_pc(b, var_pc, ic_const_u32(b, 7u));
 
     ic_store_var(b, v_eff_cnt, max_rec);
-    if (jobs)
+    if (shader == IC_INDIRECT_JOB)
         ic_branch(b, lbl_load_cnt);
     else
         ic_sel_branch(b, ic_op2(b, SpvOpINotEqual, b->t_bool, has_cnt, b->c_u0), lbl_load_cnt, lbl_after_cnt, lbl_after_cnt);
@@ -16462,7 +16510,7 @@ static bool ic_build_cs(struct xs_spirv_result *out, bool detile, bool jobs)
     ic_label(b, lbl_active);
     {
         UINT32 rec_off = ic_op2(b, SpvOpIMul, b->t_u32, gid, stride_dw);
-        if (jobs)
+        if (shader == IC_INDIRECT_JOB)
         {
             UINT32 job_img = ic_load_var(b, t_img_srv, var_cnt);
             UINT32 index = ic_op2(b, SpvOpIAdd, b->t_u32, cnt_off, ic_op2(b, SpvOpIAdd, b->t_u32, gid, c_u1));
@@ -16600,8 +16648,8 @@ function_end:
     spv_op(&b->sec_entry, SpvOpExecutionMode, 6);
     spv_put(&b->sec_entry, main_fn);
     spv_put(&b->sec_entry, SpvExecutionModeLocalSize);
-    spv_put(&b->sec_entry, detile ? 16u : 64u);
-    spv_put(&b->sec_entry, detile ? 4u : 1u);
+    spv_put(&b->sec_entry, shader == IC_DETILE ? 16u : 64u);
+    spv_put(&b->sec_entry, shader == IC_DETILE ? 4u : 1u);
     spv_put(&b->sec_entry, 1u);
 
     total_words = 5u + b->sec_caps.count + b->sec_entry.count + b->sec_decor.count + b->sec_types.count + b->sec_body.count;
@@ -16633,17 +16681,22 @@ function_end:
 
 bool xs_spirv_build_indirect_clamp_cs(struct xs_spirv_result *out)
 {
-    return ic_build_cs(out, false, false);
+    return ic_build_cs(out, IC_INDIRECT_CLAMP);
 }
 
 bool xs_spirv_build_indirect_job_cs(struct xs_spirv_result *out)
 {
-    return ic_build_cs(out, false, true);
+    return ic_build_cs(out, IC_INDIRECT_JOB);
 }
 
 bool xs_spirv_build_detile_cs(struct xs_spirv_result *out)
 {
-    return ic_build_cs(out, true, false);
+    return ic_build_cs(out, IC_DETILE);
+}
+
+bool xs_spirv_build_sparse_scatter_cs(struct xs_spirv_result *out)
+{
+    return ic_build_cs(out, IC_SPARSE_SCATTER);
 }
 
 /* ============================================================================

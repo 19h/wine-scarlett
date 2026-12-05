@@ -934,6 +934,7 @@ struct xs_device
     HRESULT (CDECL *set_mesh_merge_view)(ID3D12GraphicsCommandList *, UINT64, UINT, UINT64);
     BOOL packed_float16;
     struct xs_pool_fit *pool_fits[XS_MEM_POOL_COUNT];
+    SRWLOCK pool_growth[XS_MEM_POOL_COUNT];
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);

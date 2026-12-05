@@ -190,7 +190,9 @@ static int upload_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     enum { RUN = 64, WARMUP = 4, PASSES = 24 };
     const bool dense = !strcmp(mode, "--upload-contiguous");
     const bool single = !strcmp(mode, "--upload-single");
+    const bool page_tails = !strcmp(mode, "--upload-page-tails");
     const UINT bytes = dense ? 5 * 1024 * 1024 : 1024 * 1024;
+    const UINT stride = page_tails ? PAGE : dense ? RUN : 2 * RUN;
     const D3D12_HEAP_PROPERTIES up = {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1};
     const D3D12_HEAP_PROPERTIES rb = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
     D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = bytes, .Height = 1,
@@ -250,8 +252,15 @@ static int upload_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
             size = min(size, bytes - PAGE);
         }
         if (pass == PASSES + 2) EXPECT(VirtualProtect(data + bytes - PAGE, PAGE, PAGE_READWRITE, &old_protection));
-        for (off = 0; off < size; off += dense ? RUN : 2 * RUN)
+        for (off = page_tails ? PAGE - RUN : 0; off < size; off += stride)
         {
+            if (page_tails && (off & PAGE))
+            {
+                /* Resetting write watch observes this store, but the GPU's
+                 * bytes on the clean block must survive. */
+                memset(data + off, 0, RUN);
+                continue;
+            }
             memset(data + off, pass, RUN);
             memset(expected + off, pass, RUN);
         }
@@ -777,7 +786,7 @@ int main(int argc, char **argv)
     const bool remap = argc == 2 && (!strcmp(argv[1], "--remap") || !strcmp(argv[1], "--remap-fallback")
             || !strcmp(argv[1], "--remap-timing") || !strcmp(argv[1], "--remap-small"));
     const bool upload = argc == 2 && (!strcmp(argv[1], "--upload-fragments") || !strcmp(argv[1], "--upload-contiguous")
-            || !strcmp(argv[1], "--upload-single"));
+            || !strcmp(argv[1], "--upload-single") || !strcmp(argv[1], "--upload-page-tails"));
     HMODULE dll;
     HANDLE done;
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {.Type = copy_queue ? D3D12_COMMAND_LIST_TYPE_COPY

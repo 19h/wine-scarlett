@@ -4320,6 +4320,10 @@ static void xs_publish_buffer_uploads(ID3D12GraphicsCommandList *list, D3D12_COM
 bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
         D3D12_COMMAND_LIST_TYPE cl_type)
 {
+    static void (CDECL *begin_descriptor_batch)(ID3D12Device *, struct vkd3d_descriptor_write_batch *);
+    static void (CDECL *end_descriptor_batch)(struct vkd3d_descriptor_write_batch *);
+    static INIT_ONCE descriptor_batch_init = INIT_ONCE_STATIC_INIT;
+    struct vkd3d_descriptor_write_batch descriptor_batch;
     struct xs_desc_heap *heaps[16], *deferred_heap;
     struct xs_resource *stack_bufs[256];
     bool stack_dirty[256];
@@ -4348,8 +4352,10 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
     static int audit_static = -1;
     static LONG watch_slices_unsupported;
     bool queried_slices = false;
+    bool batch_active = false;
     bool profile_scan;
     bool verify_frame;
+    BOOL pending;
     LONG64 ft_sec;
 
     if (!dev)
@@ -4487,6 +4493,26 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
     copies.list = host_cl;
     copies.copy_regions = nbufs ? xs_watch_copy_regions_fn() : NULL;
     if (copies.copy_regions) xs_watch_copies = &copies;
+
+    /* Publish the dirty pages as one batch. A per-page wake can make the worker
+     * repeatedly drain a partially converted heap during this pre-submit scan. */
+    if (nheaps && InitOnceBeginInitialize(&descriptor_batch_init, 0, &pending, NULL))
+    {
+        if (pending)
+        {
+            HMODULE module = GetModuleHandleW(L"wined3d.dll");
+
+            begin_descriptor_batch = (void *)GetProcAddress(module, "vkd3d_begin_descriptor_write_batch");
+            end_descriptor_batch = (void *)GetProcAddress(module, "vkd3d_end_descriptor_write_batch");
+            InitOnceComplete(&descriptor_batch_init, 0, NULL);
+        }
+        if (begin_descriptor_batch && end_descriptor_batch)
+        {
+            begin_descriptor_batch((ID3D12Device *)dev->host_dev, &descriptor_batch);
+            batch_active = true;
+        }
+    }
+
     ft_sec = xs_ft_now();
     for (i = 0; i < nheaps; ++i)
     {
@@ -4986,6 +5012,8 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
      * Publish the rest of that page before the queued work can read it. */
     for (i = 0; i < nheaps; ++i)
         xs_desc_flush_pending_pages(dev, heaps[i]);
+    if (batch_active)
+        end_descriptor_batch(&descriptor_batch);
     {
         UINT32 checked = 0, missed = 0, raced = 0, refreshed = 0;
         bool audit = audit_static && dev->in_3d_world >= 2 && !(dev->dbg_present_count % 50);

@@ -511,6 +511,17 @@ VKD3D_API ULONG vkd3d_resource_incref(ID3D12Resource *resource);
 VKD3D_API void *vkd3d_prepare_cached_texture_srv(ID3D12Device *device, ID3D12Resource *resource,
         const D3D12_SHADER_RESOURCE_VIEW_DESC *desc);
 VKD3D_API void vkd3d_publish_texture_srv(ID3D12Device *device, void *view, uintptr_t destination);
+struct vkd3d_descriptor_write_batch
+{
+    ID3D12Device *device;
+    struct vkd3d_descriptor_write_batch *previous;
+    BOOL pending;
+};
+/* Coalesce worker notifications from descriptor writes on the calling thread.
+ * The caller owns the batch and ends it on the same thread in nesting order.
+ * Queue submission can still flush any of these writes before the batch ends. */
+VKD3D_API void vkd3d_begin_descriptor_write_batch(ID3D12Device *device, struct vkd3d_descriptor_write_batch *batch);
+VKD3D_API void vkd3d_end_descriptor_write_batch(struct vkd3d_descriptor_write_batch *batch);
 VKD3D_API void vkd3d_enable_transient_buffer_srv_cache(ID3D12Resource *resource);
 
 VKD3D_API HRESULT vkd3d_serialize_root_signature(const D3D12_ROOT_SIGNATURE_DESC *desc,

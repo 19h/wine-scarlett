@@ -2935,17 +2935,11 @@ static bool d3d12_command_list_update_current_framebuffer(struct d3d12_command_l
 
 static bool d3d12_command_list_update_compute_pipeline(struct d3d12_command_list *list)
 {
-    const struct vkd3d_pipeline_bindings *bindings = &list->pipeline_bindings[VKD3D_PIPELINE_BIND_POINT_COMPUTE];
-
     if (!d3d12_pipeline_state_is_compute(list->state))
     {
         WARN("Pipeline state %p is not a compute pipeline.\n", list->state);
         return false;
     }
-
-    /* Internal compute passes use root arguments without global heap sets. */
-    if (!bindings->root_signature || !bindings->root_signature->internal_compute_only)
-        vkd3d_cond_signal(&list->device->worker_cond);
 
     d3d12_command_list_bind_pipeline(list, VKD3D_PIPELINE_BIND_POINT_COMPUTE, list->state->u.compute.vk_pipeline);
 
@@ -2956,8 +2950,6 @@ static bool d3d12_command_list_update_graphics_pipeline(struct d3d12_command_lis
 {
     VkRenderPass vk_render_pass;
     VkPipeline vk_pipeline;
-
-    vkd3d_cond_signal(&list->device->worker_cond);
 
     if (list->graphics_pipeline_state && list->graphics_pipeline_state == list->state)
         return true;

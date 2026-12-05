@@ -1677,8 +1677,10 @@ struct d3d12_device
     size_t heap_capacity;
     size_t heap_count;
     union vkd3d_thread_handle worker_thread;
-    struct vkd3d_mutex worker_mutex;
+    struct vkd3d_mutex worker_mutex; /* Heap registry and lifetime while flushing. */
+    struct vkd3d_mutex worker_wake_mutex;
     struct vkd3d_cond worker_cond;
+    bool worker_pending;
     bool worker_should_exit;
 
     struct vkd3d_mutex pipeline_cache_mutex;
@@ -1751,6 +1753,7 @@ void d3d12_device_mark_as_removed(struct d3d12_device *device, HRESULT reason,
 struct d3d12_device *unsafe_impl_from_ID3D12Device9(ID3D12Device9 *iface);
 HRESULT d3d12_device_add_descriptor_heap(struct d3d12_device *device, struct d3d12_descriptor_heap *heap);
 void d3d12_device_remove_descriptor_heap(struct d3d12_device *device, struct d3d12_descriptor_heap *heap);
+void d3d12_device_notify_descriptor_write(struct d3d12_device *device);
 
 static inline HRESULT d3d12_device_query_interface(struct d3d12_device *device, REFIID iid, void **object)
 {

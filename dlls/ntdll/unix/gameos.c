@@ -626,6 +626,7 @@ NTSTATUS WINAPI NtDirectGraphicsCall( ULONG code, void *in_buf, ULONG in_len,
         return gameos_collect_write_watch( in_buf, code == GAMEOS_COLLECT_PHYSICAL_WRITE_WATCH );
     case GAMEOS_ACQUIRE_PHYSICAL_ALIAS:
     case GAMEOS_ACQUIRE_PHYSICAL_TILES:
+    case GAMEOS_ACQUIRE_PHYSICAL_TILES_BY_FRAME:
     case GAMEOS_RELEASE_PHYSICAL_ALIAS:
     case GAMEOS_CHECK_PHYSICAL_ALIAS:
         if (!in_buf || in_len != sizeof(struct gameos_physical_alias)) return STATUS_INVALID_PARAMETER;

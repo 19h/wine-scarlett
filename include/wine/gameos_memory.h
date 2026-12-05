@@ -28,6 +28,7 @@
 #define GAMEOS_QUERY_INDEXED_WATCH_PLAN 0x58530014u
 #define GAMEOS_QUERY_GROUPED_WATCH_PLAN 0x58530015u
 #define GAMEOS_QUERY_PHYSICAL_WRITE_HISTORY 0x58530016u
+#define GAMEOS_ACQUIRE_PHYSICAL_TILES_BY_FRAME 0x58530017u
 #define GAMEOS_WATCH_GROUP_SIZE 128u
 #define GAMEOS_PHYSICAL_MAX_FRAMES 262144u
 /* Distinct from an aligned allocation base or zero (mixed/unknown). */
@@ -106,9 +107,12 @@ struct gameos_physical_frame_map
     UINT32 frames[];
 };
 
-/* A tile with frame zero covers a hole in the guest window. Its lease has no
- * readable CPU backing at that offset. A nonzero frame retains its physical
- * identity until the lease is released. allocation distinguishes PFN reuse. */
+/* A tile with frame zero covers a hole in the guest window. A nonzero frame
+ * retains its physical identity until the lease is released. allocation
+ * distinguishes PFN reuse. With ACQUIRE_PHYSICAL_TILES_BY_FRAME the lease
+ * returns the process-wide physical pool base and extent. Read only the entries
+ * pinned by this lease, at base + frame * frame_size. offset is the guest view's
+ * intra-frame offset. ACQUIRE_PHYSICAL_TILES returns a contiguous CPU alias. */
 struct gameos_physical_tile
 {
     UINT32 frame;

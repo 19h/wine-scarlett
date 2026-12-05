@@ -7514,6 +7514,7 @@ static struct
 {
     int       fd;
     BOOL      file_backed;
+    char     *frame_view;
     SIZE_T    frame_size;
     ULONG_PTR total_pages;
     ULONG_PTR allocated_pages;
@@ -7941,9 +7942,10 @@ static void release_phys_alias_locked( struct phys_alias *alias )
         if (!fallocate( phys_pool.fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
                         (off_t)idx * frame_size, frame_size )) continue;
 #endif
-        memset( alias->base + i * frame_size, 0, frame_size );
+        memset( alias->base ? alias->base + i * frame_size : phys_pool.frame_view + (SIZE_T)idx * frame_size,
+                0, frame_size );
     }
-    munmap( alias->base, alias->count * frame_size );
+    if (alias->base) munmap( alias->base, alias->count * frame_size );
     free( alias );
 }
 
@@ -7951,7 +7953,8 @@ static NTSTATUS ensure_phys_pool_locked(void);
 
 NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args, void *map, ULONG map_size )
 {
-    BOOL mixed = op == GAMEOS_ACQUIRE_PHYSICAL_TILES;
+    BOOL by_frame = op == GAMEOS_ACQUIRE_PHYSICAL_TILES_BY_FRAME;
+    BOOL mixed = by_frame || op == GAMEOS_ACQUIRE_PHYSICAL_TILES;
     const SIZE_T header_size = mixed ? offsetof( struct gameos_physical_tiles, tiles )
             : offsetof( struct gameos_physical_frame_map, frames );
     struct gameos_physical_frame_map *frames = mixed ? NULL : map;
@@ -8010,6 +8013,11 @@ NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args, vo
         status = STATUS_NOT_SUPPORTED;
         goto done;
     }
+    if (by_frame && frame_size > ~(SIZE_T)0 / phys_pool.total_pages)
+    {
+        status = STATUS_NOT_SUPPORTED;
+        goto done;
+    }
     if (!address || address != args->address || !args->size || args->size > ~(UINT_PTR)0 - address
             || args->size > (UINT64)phys_pool.total_pages * frame_size) goto done;
     count = 1 + (((address & (frame_size - 1)) + args->size - 1) / frame_size);
@@ -8042,29 +8050,47 @@ NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args, vo
         status = STATUS_NOT_MAPPED_VIEW;
         goto done;
     }
-    if ((alias->base = mmap( NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0 )) == MAP_FAILED)
+    alias->base = NULL;
+    if (by_frame)
     {
-        free( alias );
-        goto done;
-    }
-    for (i = 0; i < count; )
-    {
-        UINT32 frame = alias->tiles[i].frame;
-        SIZE_T n = 1;
-        if (!frame)
+        /* Lease pins protect the bytes. This mapping just gives them stable
+         * CPU addresses and also lets the allocator clear retired frames. */
+        if (!phys_pool.frame_view)
+            phys_pool.frame_view = mmap( NULL, phys_pool.total_pages * frame_size,
+                    PROT_READ | PROT_WRITE, MAP_SHARED, phys_pool.fd, 0 );
+        if (phys_pool.frame_view == MAP_FAILED)
         {
-            ++i;
-            continue;
+            free( alias );
+            status = STATUS_NOT_SUPPORTED;
+            goto done;
         }
-        while (i + n < count && alias->tiles[i + n].frame == frame + n) ++n;
-        if (mmap( alias->base + i * frame_size, n * frame_size, PROT_READ | PROT_WRITE,
-                MAP_SHARED | MAP_FIXED, phys_pool.fd, (off_t)frame * frame_size ) == MAP_FAILED)
+    }
+    else
+    {
+        if ((alias->base = mmap( NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0 )) == MAP_FAILED)
         {
-            munmap( alias->base, size );
             free( alias );
             goto done;
         }
-        i += n;
+        for (i = 0; i < count; )
+        {
+            UINT32 frame = alias->tiles[i].frame;
+            SIZE_T n = 1;
+            if (!frame)
+            {
+                ++i;
+                continue;
+            }
+            while (i + n < count && alias->tiles[i + n].frame == frame + n) ++n;
+            if (mmap( alias->base + i * frame_size, n * frame_size, PROT_READ | PROT_WRITE,
+                    MAP_SHARED | MAP_FIXED, phys_pool.fd, (off_t)frame * frame_size ) == MAP_FAILED)
+            {
+                munmap( alias->base, size );
+                free( alias );
+                goto done;
+            }
+            i += n;
+        }
     }
     for (i = 0; i < count; ++i)
     {
@@ -8077,8 +8103,8 @@ NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args, vo
     do
         alias->cookie = ++phys_pool.next_cookie;
     while (!alias->cookie || wine_rb_put( &phys_pool.aliases, &alias->cookie, &alias->entry ));
-    args->base = (UINT_PTR)alias->base;
-    args->mapped_size = size;
+    args->base = (UINT_PTR)(by_frame ? phys_pool.frame_view : alias->base);
+    args->mapped_size = by_frame ? phys_pool.total_pages * frame_size : size;
     args->offset = address & (frame_size - 1);
     args->cookie = alias->cookie;
     if (tiles)

@@ -308,7 +308,6 @@ HRESULT xs_fence_create(struct xs_device *dev, UINT64 init_val, D3D12_FENCE_FLAG
  * ============================================================================ */
 
 #define XS_INDIRECT_UPLOAD_SIZE (16u * 1024u)
-#define XS_INDIRECT_TABLE_STRIDE ((sizeof(struct xs_indirect_job_table) + 255u) & ~255u)
 
 struct xs_indirect_upload
 {
@@ -316,25 +315,27 @@ struct xs_indirect_upload
     ID3D12Resource *resource;
     BYTE *data;
     UINT64 va;
+    UINT size;
 };
 
 /* Closed lists and their replay keep using these pages until the allocator
  * is reset. Resetting a command list alone cannot reclaim its job records. */
-struct xs_indirect_job_table *xs_cmd_alloc_indirect_table(struct xs_cmd_alloc *alloc, UINT64 *va)
+void *xs_cmd_alloc_indirect_upload(struct xs_cmd_alloc *alloc, UINT size, UINT64 *va,
+        ID3D12Resource **resource, UINT *resource_offset)
 {
     struct xs_indirect_upload *page = alloc->indirect_upload;
     UINT32 offset = alloc->indirect_upload_offset;
-    struct xs_indirect_job_table *table;
 
-    if (!page || offset + XS_INDIRECT_TABLE_STRIDE > XS_INDIRECT_UPLOAD_SIZE)
+    size = (size + 255) & ~255u;
+    if (!page || offset + size > page->size)
     {
         struct xs_indirect_upload **next = page ? &page->next : &alloc->indirect_uploads;
 
-        if (!*next)
+        if (!*next || (*next)->size < size)
         {
             const D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_UPLOAD, .CreationNodeMask = 1, .VisibleNodeMask = 1};
             const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
-                    .Width = XS_INDIRECT_UPLOAD_SIZE, .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1,
+                    .Width = max(XS_INDIRECT_UPLOAD_SIZE, size), .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1,
                     .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
 
             if (!(page = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*page))))
@@ -348,6 +349,8 @@ struct xs_indirect_job_table *xs_cmd_alloc_indirect_table(struct xs_cmd_alloc *a
                 return NULL;
             }
             page->va = ID3D12Resource_GetGPUVirtualAddress(page->resource);
+            page->size = desc.Width;
+            page->next = *next;
             *next = page;
         }
         page = *next;
@@ -355,10 +358,18 @@ struct xs_indirect_job_table *xs_cmd_alloc_indirect_table(struct xs_cmd_alloc *a
         alloc->indirect_upload = page;
     }
 
-    alloc->indirect_upload_offset = offset + XS_INDIRECT_TABLE_STRIDE;
+    alloc->indirect_upload_offset = offset + size;
     *va = page->va + offset;
-    table = (struct xs_indirect_job_table *)(page->data + offset);
-    table->count = 0;
+    if (resource) *resource = page->resource;
+    if (resource_offset) *resource_offset = offset;
+    return page->data + offset;
+}
+
+struct xs_indirect_job_table *xs_cmd_alloc_indirect_table(struct xs_cmd_alloc *alloc, UINT64 *va)
+{
+    struct xs_indirect_job_table *table = xs_cmd_alloc_indirect_upload(alloc, sizeof(*table), va, NULL, NULL);
+
+    if (table) table->count = 0;
     return table;
 }
 
@@ -465,6 +476,7 @@ static ULONG WINAPI xs_rs_Release(struct xs_root_sig *rs)
     if (!r)
     {
         if (rs->host_rs) ID3D12RootSignature_Release(rs->host_rs);
+        if (rs->mesh_merge_rs) ID3D12RootSignature_Release(rs->mesh_merge_rs);
         if (rs->params) HeapFree(GetProcessHeap(), 0, rs->params);
         if (rs->orig_blob) HeapFree(GetProcessHeap(), 0, rs->orig_blob);
         xs_priv_destroy(&rs->priv);
@@ -523,6 +535,39 @@ static ID3D12RootSignature *create_direct_heap_fallback_rs(struct xs_device *dev
     return rs;
 }
 
+static void xs_root_sig_init_mesh_merge(struct xs_root_sig *rs, const void *blob, SIZE_T size)
+{
+    ID3D12VersionedRootSignatureDeserializer *deserializer;
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *desc;
+    struct xs_device *dev = rs->dev;
+    UINT i;
+
+    if (!dev->mesh_merge_signature || (rs->num_params && !rs->params) || rs->total_user_data_dwords > 64)
+        return;
+    rs->mesh_merge_srv = UINT_MAX;
+    for (i = 0; i < rs->num_params; ++i)
+    {
+        const struct xs_root_param *param = &rs->params[i];
+
+        if (param->type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE
+                || param->type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS)
+            continue;
+        if (param->type != D3D12_ROOT_PARAMETER_TYPE_SRV || param->vk_binding || rs->mesh_merge_srv != UINT_MAX)
+            return;
+        rs->mesh_merge_srv = i;
+    }
+    rs->mesh_merge_dwords = max(1u, rs->num_desc_tables ? rs->desc_table_pc_offset / 4 + rs->num_desc_tables
+            : rs->total_pc_const_bytes / 4);
+    if (rs->mesh_merge_dwords > XS_MESH_MERGE_MAX_DWORDS
+            || FAILED(xs_host_D3D12CreateVersionedRootSignatureDeserializer(blob, size,
+            &IID_ID3D12VersionedRootSignatureDeserializer, (void **)&deserializer))) return;
+    if (SUCCEEDED(ID3D12VersionedRootSignatureDeserializer_GetRootSignatureDescAtVersion(
+            deserializer, D3D_ROOT_SIGNATURE_VERSION_1_0, &desc)))
+        dev->create_mesh_merge_root((ID3D12Device *)dev->host_dev, &desc->Desc_1_0,
+                &rs->mesh_merge_rs, &rs->mesh_merge_set);
+    ID3D12VersionedRootSignatureDeserializer_Release(deserializer);
+}
+
 HRESULT xs_root_sig_create(struct xs_device *dev, UINT node_mask, const void *blob, SIZE_T size,
         REFIID riid, void **out)
 {
@@ -558,6 +603,7 @@ HRESULT xs_root_sig_create(struct xs_device *dev, UINT node_mask, const void *bl
 
         hr = ID3D12Device2_CreateRootSignature(dev->host_dev, node_mask, sanitized, size,
                 &IID_ID3D12RootSignature, (void **)&rs->host_rs);
+        if (SUCCEEDED(hr)) xs_root_sig_init_mesh_merge(rs, sanitized, size);
         HeapFree(GetProcessHeap(), 0, sanitized);
 
         if (FAILED(hr))
@@ -614,6 +660,7 @@ static ULONG WINAPI xs_pso_Release(struct xs_pso *p)
         UINT i;
         if (p->host_pso) ID3D12PipelineState_Release(p->host_pso);
         if (p->host_rect_pso) ID3D12PipelineState_Release(p->host_rect_pso);
+        if (p->mesh_merge_pso) ID3D12PipelineState_Release(p->mesh_merge_pso);
         for (i = 0; i < ARRAY_SIZE(p->quad_variants); ++i)
             if (p->quad_variants[i]) xs_pso_Release(p->quad_variants[i]);
         if (p->rs) xs_rs_Release(p->rs);
@@ -1549,10 +1596,32 @@ static HRESULT xs_host_create_graphics(struct xs_pso *p, const D3D12_GRAPHICS_PI
     }
 }
 
+static bool xs_mesh_merge_enabled(void)
+{
+    const char *option = XS_GETENV("XS_EI_MERGE");
+    return option && !strcmp(option, "1");
+}
+
 bool xs_indirect_batch_enabled(void)
 {
     const char *option = XS_GETENV("XS_EI_BATCH");
-    return option && !strcmp(option, "1");
+    return (option && !strcmp(option, "1")) || xs_mesh_merge_enabled();
+}
+
+static void xs_device_init_mesh_merge(struct xs_device *dev)
+{
+    const D3D12_INDIRECT_ARGUMENT_DESC arg = {.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH};
+    const D3D12_COMMAND_SIGNATURE_DESC sig = {XS_INDIRECT_BATCH_STRIDE, 1, &arg};
+    HMODULE backend;
+
+    if (!xs_mesh_merge_enabled() || !dev->set_scarlett_descriptor_table
+            || !(backend = GetModuleHandleW(L"wined3d.dll"))) return;
+    dev->create_mesh_merge_root = (void *)GetProcAddress(backend, "vkd3d_create_mesh_batch_root_signature");
+    dev->bind_mesh_merge = (void *)GetProcAddress(backend, "vkd3d_bind_mesh_batch");
+    dev->set_mesh_merge_view = (void *)GetProcAddress(backend, "vkd3d_set_mesh_batch_view");
+    if (dev->create_mesh_merge_root && dev->bind_mesh_merge && dev->set_mesh_merge_view)
+        ID3D12Device2_CreateCommandSignature(dev->host_dev, &sig, NULL,
+                &IID_ID3D12CommandSignature, (void **)&dev->mesh_merge_signature);
 }
 
 static bool xs_indirect_stage_read_only(const void *code, SIZE_T bytes)
@@ -1590,6 +1659,62 @@ static bool xs_indirect_stage_read_only(const void *code, SIZE_T bytes)
         i += size;
     }
     return true;
+}
+
+static bool xs_compile_mesh_merge_stage(struct xs_pso *p, const struct xs_shader_blob *blob,
+        enum xs_hw_stage stage, UINT32 a8_rt_mask, const struct xs_mesh_batch_shader *batch,
+        struct xs_spirv_result *result)
+{
+    struct xs_fssm_program program;
+    bool ok;
+
+    if (!blob->size) return true;
+    if (p->dev->packed_b5_uav) a8_rt_mask |= XS_SHADER_PACKED_B5_UAV;
+    if (xs_host_has_image_atomic64(p->dev->host_dev)) a8_rt_mask |= XS_SHADER_IMAGE_ATOMIC64;
+    if (stage == XS_STAGE_PS && p->dev->fragment_shader_barycentric
+            && p->gfx_desc.RasterizerState.FillMode == D3D12_FILL_MODE_SOLID)
+        a8_rt_mask |= XS_SHADER_FRAGMENT_BARYCENTRIC;
+    if (!xs_dxbc_parse_fssm(blob->data, blob->size, stage, &program)) return false;
+    ok = xs_spirv_compile_mesh_batch(&program, p->rs, a8_rt_mask, batch, result)
+            && !result->unhandled_total && result->words[2] == WINE_D3D12_SCARLETT_SPIRV_GENERATOR
+            && xs_indirect_stage_read_only(result->words, result->word_count * sizeof(UINT32));
+    xs_fssm_free(&program);
+    return ok;
+}
+
+static void xs_pso_build_mesh_merge(struct xs_pso *p, D3D12_PIPELINE_STATE_STREAM_DESC *desc,
+        SIZE_T mesh_offset, SIZE_T pixel_offset, UINT32 a8_rt_mask)
+{
+    struct xs_spirv_result ms = {0}, ps = {0};
+    struct xs_mesh_batch_shader batch = {p->rs->mesh_merge_set, p->ps.size ? 15 : UINT_MAX,
+        p->rs->mesh_merge_dwords};
+    BYTE *stream = desc->pPipelineStateSubobjectStream;
+    D3D12_SHADER_BYTECODE code;
+    SIZE_T size;
+    bool giant, heavy;
+
+    if (!xs_compile_mesh_merge_stage(p, &p->ms, XS_STAGE_MS, 0, &batch, &ms)
+            || !xs_compile_mesh_merge_stage(p, &p->ps, XS_STAGE_PS, a8_rt_mask, &batch, &ps)) goto done;
+
+    memcpy(stream + sizeof(void *), &p->rs->mesh_merge_rs, sizeof(p->rs->mesh_merge_rs));
+    code = (D3D12_SHADER_BYTECODE){ms.words, ms.word_count * sizeof(UINT32)};
+    memcpy(stream + mesh_offset, &code, sizeof(code));
+    if (p->ps.size)
+    {
+        code = (D3D12_SHADER_BYTECODE){ps.words, ps.word_count * sizeof(UINT32)};
+        memcpy(stream + pixel_offset, &code, sizeof(code));
+    }
+    size = ((SIZE_T)ms.word_count + ps.word_count) * sizeof(UINT32);
+    giant = size >= XS_PSO_GIANT_SPV_BYTES;
+    heavy = size >= XS_PSO_HEAVY_SPV_BYTES;
+    if (giant && p->dev->pso_giant_sem) WaitForSingleObject(p->dev->pso_giant_sem, INFINITE);
+    if (heavy && p->dev->pso_host_sem) WaitForSingleObject(p->dev->pso_host_sem, INFINITE);
+    ID3D12Device2_CreatePipelineState(p->dev->host_dev, desc, &IID_ID3D12PipelineState, (void **)&p->mesh_merge_pso);
+    if (heavy && p->dev->pso_host_sem) ReleaseSemaphore(p->dev->pso_host_sem, 1, NULL);
+    if (giant && p->dev->pso_giant_sem) ReleaseSemaphore(p->dev->pso_giant_sem, 1, NULL);
+done:
+    HeapFree(GetProcessHeap(), 0, ps.words);
+    HeapFree(GetProcessHeap(), 0, ms.words);
 }
 
 static ID3D12PipelineState *materialize_graphics_pso(struct xs_pso *p, bool want_rect_gs,
@@ -1904,6 +2029,7 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
         SIZE_T ms_sz = 0, ps_sz = 0, as_sz = 0;
         BYTE stream_buf[1024];
         SIZE_T pos = 0;
+        SIZE_T mesh_offset, pixel_offset = 0;
         D3D12_PIPELINE_STATE_STREAM_DESC sdesc;
         D3D12_BLEND_DESC blend = p->gfx_desc.BlendState;
         D3D12_RASTERIZER_DESC rast = p->gfx_desc.RasterizerState;
@@ -1983,12 +2109,14 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
 
         bc.pShaderBytecode = ms_spv ? ms_spv : p->ms.data;
         bc.BytecodeLength  = ms_spv ? ms_sz  : p->ms.size;
+        mesh_offset = pos + sizeof(void *);
         PUSH_SUBOBJ(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, bc, __alignof__(bc));
 
         if (ps_spv || (p->ps.data && p->ps.size))
         {
             bc.pShaderBytecode = ps_spv ? ps_spv : p->ps.data;
             bc.BytecodeLength  = ps_spv ? ps_sz  : p->ps.size;
+            pixel_offset = pos + sizeof(void *);
             PUSH_SUBOBJ(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, bc, __alignof__(bc));
         }
 
@@ -2065,6 +2193,9 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
         }
         else
         {
+            if (p->rs && p->rs->mesh_merge_rs && p->indirect_read_only && !p->unsafe && !p->as.size
+                    && !p->quad_pixel_mask && !probed && !getenv("XS_DUMP_MESH_IDS"))
+                xs_pso_build_mesh_merge(p, &sdesc, mesh_offset, pixel_offset, a8_rt_mask);
             if (probed) WARN("DUMP_MESH_PRIMS sh=%08x/%08x base=s%u draw=s%u\n",
                     mesh_tag, pixel_tag, probe.base_sgpr, probe.draw_sgpr);
             InterlockedExchangePointer((void * volatile *)&p->host_pso, new_pso);
@@ -3124,6 +3255,7 @@ void xs_device_release(struct xs_device *dev)
         if (dev->zero_gpu_buf) ID3D12Resource_Release(dev->zero_gpu_buf);
         if (dev->indirect_clamp_pso) ID3D12PipelineState_Release(dev->indirect_clamp_pso);
         if (dev->indirect_batch_pso) ID3D12PipelineState_Release(dev->indirect_batch_pso);
+        if (dev->mesh_merge_signature) ID3D12CommandSignature_Release(dev->mesh_merge_signature);
         if (dev->indirect_clamp_rs) ID3D12RootSignature_Release(dev->indirect_clamp_rs);
         if (dev->detile_pso) ID3D12PipelineState_Release(dev->detile_pso);
         if (dev->detile_rs) ID3D12RootSignature_Release(dev->detile_rs);
@@ -4333,6 +4465,7 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
             &dev->host_uniform_buffer_limits, sizeof(dev->host_uniform_buffer_limits));
     ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_SCARLETT_DESCRIPTOR_TABLES,
             &dev->set_scarlett_descriptor_table, sizeof(dev->set_scarlett_descriptor_table));
+    xs_device_init_mesh_merge(dev);
     xs_sparse_init(dev);
     ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_FRAGMENT_SHADER_BARYCENTRIC,
             &dev->fragment_shader_barycentric, sizeof(dev->fragment_shader_barycentric));

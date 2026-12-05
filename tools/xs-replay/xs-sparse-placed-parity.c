@@ -26,7 +26,7 @@ typedef HRESULT (WINAPI *signal_fn)(void *, void *, UINT64);
 enum { PAGE = 65536, WINDOW = 1024, PREFIX = PAGE - WINDOW / 2, PASSES = 10, POOL_FRAMES = 262144, BANK_TILES = 1024 };
 enum { CPU_PAGE = 4096, FALLBACK_WIDTH = 3 * CPU_PAGE + 3, RESULT_STRIDE = WINDOW + 16 };
 
-static int watch_timing(HMODULE dll, struct xs_device *device, HANDLE finished)
+static int watch_timing(HMODULE dll, struct xs_device *device, HANDLE finished, bool remap)
 {
     enum { FRAMES = 256, ALIASES = 4096, MEASURED = 64, WARMUP = 8, SAMPLES = 32 };
     const D3D12_HEAP_PROPERTIES rb = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
@@ -40,18 +40,23 @@ static int watch_timing(HMODULE dll, struct xs_device *device, HANDLE finished)
     ID3D12Resource *result;
     ID3D12Fence *fence;
     void *allocator;
-    ULONG_PTR frames[FRAMES], count = FRAMES;
-    BYTE *data, *aliases;
+    ULONG_PTR frames[FRAMES + 2], count = remap ? ARRAYSIZE(frames) : FRAMES;
+    BYTE *data, *aliases, *outside = NULL, *late_alias = NULL;
     UINT32 *values, pass, i;
     LARGE_INTEGER before, after, frequency;
     UINT64 ticks = 0;
 
-    EXPECT(AllocateUserPhysicalPages(GetCurrentProcess(), &count, frames) && count == FRAMES);
+    EXPECT(AllocateUserPhysicalPages(GetCurrentProcess(), &count, frames) && count == (remap ? FRAMES + 2 : FRAMES));
     EXPECT((data = VirtualAlloc(NULL, FRAMES * PAGE, MEM_RESERVE, PAGE_READWRITE)));
     EXPECT((aliases = VirtualAlloc(NULL, 2 * ALIASES * PAGE, MEM_RESERVE, PAGE_READWRITE)));
     EXPECT(MapUserPhysicalPages(data, FRAMES, frames));
     for (i = 0; i < ALIASES; ++i)
         EXPECT(MapUserPhysicalPages(aliases + 2 * i * PAGE, 1, frames + i % FRAMES));
+    if (remap)
+    {
+        EXPECT((outside = VirtualAlloc(NULL, PAGE, MEM_RESERVE, PAGE_READWRITE)));
+        EXPECT((late_alias = VirtualAlloc(NULL, PAGE, MEM_RESERVE, PAGE_READWRITE)));
+    }
 
     CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
     CHECK(METHOD(device, 9, allocator_fn)(device, 0, GUID_EXPORT(IID_ID3D12CommandAllocator), &allocator));
@@ -72,6 +77,14 @@ static int watch_timing(HMODULE dll, struct xs_device *device, HANDLE finished)
     EXPECT(QueryPerformanceFrequency(&frequency));
     for (pass = 1; pass <= MEASURED + WARMUP; ++pass)
     {
+        if (outside) EXPECT(MapUserPhysicalPages(outside, 1, &frames[FRAMES + pass % 2]));
+        if (late_alias && pass == 4)
+        {
+            /* The newly mapped address supplies the only write to sample
+             * zero on this pass. Its parent frame is already leased. */
+            EXPECT(MapUserPhysicalPages(late_alias, 1, frames));
+            *(UINT32 *)(late_alias + PAGE - CPU_PAGE) = pass;
+        }
         if (pass == 2)
         {
             /* The contiguous source yields more dirty pages than one GameOS result. */
@@ -79,7 +92,7 @@ static int watch_timing(HMODULE dll, struct xs_device *device, HANDLE finished)
         }
         else
         {
-            for (i = 0; i < SAMPLES; ++i)
+            for (i = late_alias && pass == 4 ? 1 : 0; i < SAMPLES; ++i)
             {
                 UINT32 alias = ((pass + i) % (ALIASES / FRAMES)) * FRAMES + FRAMES / SAMPLES * i;
                 *(UINT32 *)(aliases + (2 * alias + 1) * PAGE - CPU_PAGE) = pass;
@@ -94,8 +107,8 @@ static int watch_timing(HMODULE dll, struct xs_device *device, HANDLE finished)
         EXPECT(WaitForSingleObject(finished, 5000) == WAIT_OBJECT_0);
         for (i = 0; i < SAMPLES; ++i) EXPECT(values[i] == pass);
     }
-    printf("%u scattered aliases, %u fenced readbacks per pass, %.3f ms/submit\n", ALIASES, SAMPLES,
-            1000.0 * ticks / frequency.QuadPart / MEASURED);
+    printf("%u scattered aliases, %u fenced readbacks per pass, %.3f ms/submit%s\n", ALIASES, SAMPLES,
+            1000.0 * ticks / frequency.QuadPart / MEASURED, remap ? " with unrelated remaps" : "");
     ID3D12Resource_Unmap(result, 0, NULL);
     ID3D12Resource_Release(result);
     IUnknown_Release((IUnknown *)list);
@@ -105,6 +118,7 @@ static int watch_timing(HMODULE dll, struct xs_device *device, HANDLE finished)
     IUnknown_Release((IUnknown *)queue);
     EXPECT(VirtualFree(aliases, 0, MEM_RELEASE));
     EXPECT(VirtualFree(data, 0, MEM_RELEASE));
+    if (outside) EXPECT(VirtualFree(outside, 0, MEM_RELEASE) && VirtualFree(late_alias, 0, MEM_RELEASE));
     EXPECT(FreeUserPhysicalPages(GetCurrentProcess(), &count, frames));
     return 0;
 }
@@ -114,7 +128,8 @@ int main(int argc, char **argv)
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
     HANDLE finished = CreateEventW(NULL, FALSE, FALSE, NULL);
     const bool wide = argc == 2 && !strcmp(argv[1], "--bank-boundary");
-    const bool timing = argc == 2 && !strcmp(argv[1], "--watch-timing");
+    const bool remap = argc == 2 && !strcmp(argv[1], "--watch-unrelated-remap");
+    const bool timing = remap || (argc == 2 && !strcmp(argv[1], "--watch-timing"));
     const UINT32 first = wide ? BANK_TILES - 1 : 0;
     const UINT64 boundary = (UINT64)(first + 1) * PAGE;
     const ULONG_PTR physical_count = first + 3;
@@ -144,7 +159,7 @@ int main(int argc, char **argv)
     EXPECT(device->sparse);
     if (timing)
     {
-        int status = watch_timing(dll, device, finished);
+        int status = watch_timing(dll, device, finished, remap);
 
         IUnknown_Release((IUnknown *)device);
         CloseHandle(finished);

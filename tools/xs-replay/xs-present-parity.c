@@ -1,0 +1,185 @@
+/* Exercise PresentX with an ordinary DXGI swapchain and a gated host queue. */
+#define WIDL_C_INLINE_WRAPPERS
+#include "d3d12_xs_private.h"
+
+#include <stdio.h>
+
+#define METHOD(object, slot, type) ((type)(*(void ***)(object))[slot])
+#define GUID_EXPORT(name) ((const GUID *)GetProcAddress(dll, #name))
+#define CHECK(expr) do { HRESULT hr_ = (expr); if (FAILED(hr_)) { \
+    fprintf(stderr, "%s returned %#lx\n", #expr, (unsigned long)hr_); return 1; } } while (0)
+#define EXPECT(expr) do { if (!(expr)) { fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return 2; } } while (0)
+
+typedef HRESULT (WINAPI *device_fn)(void *, void *, REFIID, void **);
+typedef HRESULT (WINAPI *queue_fn)(void *, const D3D12_COMMAND_QUEUE_DESC *, REFIID, void **);
+typedef HRESULT (WINAPI *committed_fn)(void *, const D3D12_HEAP_PROPERTIES *, D3D12_HEAP_FLAGS,
+        const D3D12_RESOURCE_DESC *, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE *, REFIID, void **);
+typedef HRESULT (WINAPI *present_fn)(void *, UINT, const D3D12XBOX_PRESENT_PLANE_PARAMETERS *,
+        const D3D12XBOX_PRESENT_PARAMETERS *);
+
+struct present_job
+{
+    struct xs_cmd_queue *queue;
+    struct xs_resource *source;
+};
+
+static HRESULT present(struct xs_cmd_queue *queue, struct xs_resource *source)
+{
+    D3D12XBOX_PRESENT_PLANE_PARAMETERS plane = {.ResourceCount = 1, .ppResources = &source};
+
+    return METHOD(queue, 32, present_fn)(queue, 1, &plane, NULL);
+}
+
+static DWORD WINAPI present_thread(void *arg)
+{
+    const struct present_job *job = arg;
+
+    return present(job->queue, job->source);
+}
+
+static int finish(ID3D12CommandQueue *queue, ID3D12Fence *fence, HANDLE done, UINT64 value)
+{
+    CHECK(ID3D12CommandQueue_Signal(queue, fence, value));
+    CHECK(ID3D12Fence_SetEventOnCompletion(fence, value, done));
+    EXPECT(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
+    return 0;
+}
+
+static int wait_for_color(HWND hwnd, COLORREF expected)
+{
+    COLORREF pixel = CLR_INVALID;
+    HDC dc = GetDC(NULL);
+    POINT center = {32, 32};
+    unsigned int i;
+
+    EXPECT(dc && ClientToScreen(hwnd, &center));
+    for (i = 0; i < 100; ++i)
+    {
+        MSG msg;
+
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+        pixel = GetPixel(dc, center.x, center.y);
+        if (pixel == expected) break;
+        Sleep(10);
+    }
+    ReleaseDC(NULL, dc);
+    printf("Visible pixel %#lx, expected %#lx\n", (unsigned long)pixel, (unsigned long)expected);
+    EXPECT(pixel == expected);
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    static const float colors[][4] = {{1, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1}};
+    const bool expect_overlap = argc == 2 && !strcmp(argv[1], "--overlap");
+    const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
+    const D3D12_HEAP_PROPERTIES gpu = {D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1};
+    const D3D12_DESCRIPTOR_HEAP_DESC rtv_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, ARRAYSIZE(colors)};
+    D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = 64, .Height = 64,
+            .DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc.Count = 1,
+            .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+    D3D12_RESOURCE_BARRIER barrier = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+    WNDCLASSW cls = {.lpfnWndProc = DefWindowProcW, .lpszClassName = L"sgaWindowClass"};
+    HMODULE dll = LoadLibraryA("d3d12_xs.dll");
+    ID3D12CommandAllocator *allocator;
+    ID3D12GraphicsCommandList6 *list;
+    ID3D12DescriptorHeap *rtvs;
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv;
+    ID3D12CommandList *submitted;
+    ID3D12Fence *gate, *done_fence;
+    struct xs_device *device;
+    struct xs_cmd_queue *queue;
+    struct xs_resource *sources[ARRAYSIZE(colors)];
+    struct present_job job;
+    HANDLE done = CreateEventW(NULL, FALSE, FALSE, NULL), thread;
+    DWORD status, observation;
+    HWND hwnd;
+    UINT i, step, index;
+
+    EXPECT(dll && done && (argc == 1 || expect_overlap));
+    cls.hInstance = GetModuleHandleW(NULL);
+    EXPECT(RegisterClassW(&cls));
+    EXPECT((hwnd = CreateWindowW(cls.lpszClassName, L"XS Present fixture", WS_POPUP | WS_VISIBLE,
+            32, 32, 96, 96, NULL, NULL, cls.hInstance, NULL)));
+    CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
+            NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
+    CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
+    CHECK(ID3D12Device2_CreateFence(device->host_dev, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&gate));
+    CHECK(ID3D12Device2_CreateFence(device->host_dev, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&done_fence));
+    CHECK(ID3D12Device2_CreateCommandAllocator(device->host_dev, 0, GUID_EXPORT(IID_ID3D12CommandAllocator), (void **)&allocator));
+    CHECK(ID3D12Device2_CreateCommandList(device->host_dev, 0, 0, allocator, NULL,
+            GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&list));
+    CHECK(ID3D12Device2_CreateDescriptorHeap(device->host_dev, &rtv_desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&rtvs));
+    step = ID3D12Device2_GetDescriptorHandleIncrementSize(device->host_dev, rtv_desc.Type);
+    rtv = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(rtvs);
+    for (i = 0; i < ARRAYSIZE(colors); ++i, rtv.ptr += step)
+    {
+        if (i == 2) desc.Width = 96;
+        CHECK(METHOD(device, 27, committed_fn)(device, &gpu, 0, &desc, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&sources[i]));
+        ID3D12Device2_CreateRenderTargetView(device->host_dev, sources[i]->host_res, NULL, rtv);
+        ID3D12GraphicsCommandList6_ClearRenderTargetView(list, rtv, colors[i], 0, NULL);
+        barrier.Transition = (D3D12_RESOURCE_TRANSITION_BARRIER){sources[i]->host_res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        ID3D12GraphicsCommandList6_ResourceBarrier(list, 1, &barrier);
+        sources[i]->current_state = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    }
+    CHECK(ID3D12GraphicsCommandList6_Close(list));
+    submitted = (ID3D12CommandList *)list;
+    ID3D12CommandQueue_ExecuteCommandLists(queue->host_queue, 1, &submitted);
+    if (finish(queue->host_queue, done_fence, done, 1)) return 2;
+
+    CHECK(present(queue, sources[0]));
+    EXPECT(queue->swapchain && queue->sc_hwnd == hwnd);
+    if (wait_for_color(hwnd, RGB(255, 0, 0))) return 2;
+    CHECK(ID3D12CommandQueue_Wait(queue->host_queue, gate, 1));
+    CHECK(present(queue, sources[0]));
+    job = (struct present_job){queue, sources[1]};
+    EXPECT((thread = CreateThread(NULL, 0, present_thread, &job, 0, NULL)));
+    observation = WaitForSingleObject(thread, 100);
+    CHECK(ID3D12Fence_Signal(gate, 1));
+    EXPECT(WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(thread, &status) && !status);
+    CloseHandle(thread);
+    printf("Second PresentX %s while the previous copy was queued behind a fence\n",
+            observation == WAIT_OBJECT_0 ? "returned" : "waited");
+    EXPECT(observation == (expect_overlap ? WAIT_OBJECT_0 : WAIT_TIMEOUT));
+    if (wait_for_color(hwnd, RGB(0, 255, 0))) return 2;
+
+    if (expect_overlap)
+    {
+        if (finish(queue->host_queue, done_fence, done, 2)) return 2;
+        CHECK(ID3D12CommandQueue_Wait(queue->host_queue, gate, 2));
+        for (i = 0; i < ARRAYSIZE(queue->present_slots); ++i) CHECK(present(queue, sources[0]));
+        index = IDXGISwapChain3_GetCurrentBackBufferIndex(queue->swapchain);
+        EXPECT(queue->present_slots[index].source == sources[0]);
+        EXPECT(ID3D12Fence_GetCompletedValue(queue->present_fence) < queue->present_slots[index].fence_value);
+        EXPECT(IUnknown_Release((IUnknown *)sources[0]) == ARRAYSIZE(queue->present_slots));
+        sources[0] = NULL;
+        EXPECT(SetEvent(queue->present_event));
+        CHECK(present(queue, sources[1]));
+        EXPECT(IDXGISwapChain3_GetCurrentBackBufferIndex(queue->swapchain) == index);
+        EXPECT((thread = CreateThread(NULL, 0, present_thread, &job, 0, NULL)));
+        observation = WaitForSingleObject(thread, 100);
+        CHECK(ID3D12Fence_Signal(gate, 2));
+        EXPECT(WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(thread, &status) && !status);
+        CloseHandle(thread);
+        EXPECT(observation == WAIT_TIMEOUT);
+        puts("Three backbuffers were queued. Reusing the first waited for its own fence.");
+    }
+
+    CHECK(present(queue, sources[2]));
+    EXPECT(queue->swapchain && queue->sc_width == 96);
+    if (wait_for_color(hwnd, RGB(0, 0, 255))) return 2;
+    for (i = 0; i < ARRAYSIZE(sources); ++i)
+        if (sources[i]) IUnknown_Release((IUnknown *)sources[i]);
+    IUnknown_Release((IUnknown *)queue);
+    ID3D12Fence_Release(gate);
+    ID3D12Fence_Release(done_fence);
+    ID3D12DescriptorHeap_Release(rtvs);
+    ID3D12GraphicsCommandList6_Release(list);
+    ID3D12CommandAllocator_Release(allocator);
+    IUnknown_Release((IUnknown *)device);
+    DestroyWindow(hwnd);
+    CloseHandle(done);
+    return 0;
+}

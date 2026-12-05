@@ -1448,6 +1448,14 @@ C_ASSERT(offsetof(struct xs_cmd_list, m_Type) == 0x10);
 C_ASSERT(offsetof(struct xs_cmd_list, m_InlineBlock) == 0x18);
 C_ASSERT(offsetof(struct xs_cmd_list, priv) >= 0x568);
 
+struct xs_present_slot
+{
+    ID3D12Resource *buffer;
+    ID3D12CommandAllocator *allocator;
+    struct xs_resource *source;
+    UINT64 fence_value;
+};
+
 struct xs_cmd_queue
 {
     struct xs_unknown_hdr    hdr;          /* +0x00 */
@@ -1465,8 +1473,7 @@ struct xs_cmd_queue
     UINT32                   sc_width;
     UINT32                   sc_height;
     DXGI_FORMAT              sc_format;
-    ID3D12Resource          *sc_buffers[3];
-    ID3D12CommandAllocator  *present_alloc;
+    struct xs_present_slot   present_slots[3];
     ID3D12GraphicsCommandList *present_cl;
     ID3D12Fence             *present_fence;
     ID3D12Fence             *epoch_fence;      /* signalled with the device submit epoch after every submission */

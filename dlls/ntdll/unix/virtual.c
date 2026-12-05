@@ -8997,10 +8997,10 @@ NTSTATUS gameos_query_watch_allocations( struct gameos_watch_range *ranges, ULON
     return STATUS_SUCCESS;
 }
 
-static BOOL watch_plan_current( const struct gameos_watch_plan *plan, ULONG count,
+static BOOL watch_plan_current( UINT64 gen, UINT64 first_page, UINT64 end_page,
+        const struct gameos_watch_sliced_range *ranges, ULONG count,
         const struct gameos_watch_span *spans, ULONG span_count )
 {
-    UINT64 gen = plan->validated_generation;
     unsigned int overlapping_changes = 0;
 
     if (!gen || gen > watch_layout_gen || watch_layout_gen - gen > ARRAY_SIZE(watch_layout_changes)) return FALSE;
@@ -9010,7 +9010,7 @@ static BOOL watch_plan_current( const struct gameos_watch_plan *plan, ULONG coun
         UINT_PTR start = watch_layout_changes[slot].start, end = watch_layout_changes[slot].end;
         ULONG i;
 
-        if (start >= plan->end_page || end <= plan->first_page) continue;
+        if (start >= end_page || end <= first_page) continue;
         if (span_count)
         {
             ULONG lo = 0, hi = span_count;
@@ -9029,7 +9029,7 @@ static BOOL watch_plan_current( const struct gameos_watch_plan *plan, ULONG coun
         if (++overlapping_changes > 4) return FALSE;
         for (i = 0; i < count; ++i)
         {
-            const struct gameos_watch_sliced_range *range = &plan->ranges[i];
+            const struct gameos_watch_sliced_range *range = &ranges[i];
             UINT_PTR address = range->address;
 
             if (!range->size || address != range->address || address > ~(UINT_PTR)0 - page_mask
@@ -9041,29 +9041,15 @@ static BOOL watch_plan_current( const struct gameos_watch_plan *plan, ULONG coun
     return TRUE;
 }
 
-NTSTATUS gameos_query_watch_slices( struct gameos_watch_sliced_range *ranges, ULONG count,
-        struct gameos_watch_slice *slices, ULONG capacity, struct gameos_watch_plan *plan,
-        const struct gameos_watch_span *spans, ULONG span_count )
+static ULONG classify_watch_slices( struct gameos_watch_sliced_range *ranges, ULONG count,
+        struct gameos_watch_slice *slices, ULONG capacity, UINT64 *first_page, UINT64 *end_page )
 {
     const BYTE access = VPROT_READ | VPROT_WRITE | VPROT_WRITECOPY | VPROT_EXEC;
     const BYTE mask = VPROT_COMMITTED | VPROT_GUARD | access;
     ULONG i, used = 0;
-    sigset_t sigset;
 
-    if (!use_kernel_writewatch) return STATUS_NOT_SUPPORTED;
-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
-    if (plan)
-    {
-        if (!watch_layout_gen) watch_layout_gen = 1;
-        if (watch_plan_current( plan, count, spans, span_count ))
-        {
-            plan->validated_generation = watch_layout_gen;
-            server_leave_uninterrupted_section( &virtual_mutex, &sigset );
-            return STATUS_SUCCESS;
-        }
-        plan->first_page = ~(UINT64)0;
-        plan->end_page = 0;
-    }
+    *first_page = ~(UINT64)0;
+    *end_page = 0;
     for (i = 0; i < count; ++i)
     {
         struct gameos_watch_sliced_range *range = &ranges[i];
@@ -9076,11 +9062,8 @@ NTSTATUS gameos_query_watch_slices( struct gameos_watch_sliced_range *ranges, UL
                 || range->size > ~(UINT_PTR)0 - address - page_mask) continue;
         cur = address & ~page_mask;
         end = (address + range->size + page_mask) & ~page_mask;
-        if (plan)
-        {
-            plan->first_page = min(plan->first_page, cur);
-            plan->end_page = max(plan->end_page, end);
-        }
+        *first_page = min(*first_page, cur);
+        *end_page = max(*end_page, end);
         while (cur < end)
         {
             const struct file_view *view = find_view( (void *)cur, page_size );
@@ -9113,9 +9096,81 @@ NTSTATUS gameos_query_watch_slices( struct gameos_watch_sliced_range *ranges, UL
 incomplete:
         used = first;
     }
-    if (plan)
+    return used;
+}
+
+NTSTATUS gameos_query_watch_slices( struct gameos_watch_sliced_range *ranges, ULONG count,
+        struct gameos_watch_slice *slices, ULONG capacity, struct gameos_watch_plan *plan,
+        const struct gameos_watch_span *spans, ULONG span_count )
+{
+    UINT64 first_page, end_page;
+    sigset_t sigset;
+
+    if (!use_kernel_writewatch) return STATUS_NOT_SUPPORTED;
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if (!watch_layout_gen) watch_layout_gen = 1;
+    if (!plan || !watch_plan_current( plan->validated_generation, plan->first_page, plan->end_page,
+            ranges, count, spans, span_count ))
     {
-        plan->validated_generation = plan->classified_generation = watch_layout_gen;
+        classify_watch_slices( ranges, count, slices, capacity, &first_page, &end_page );
+        if (plan)
+        {
+            plan->first_page = first_page;
+            plan->end_page = end_page;
+            plan->classified_generation = watch_layout_gen;
+        }
+    }
+    if (plan) plan->validated_generation = watch_layout_gen;
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS gameos_query_grouped_watch_plan( struct gameos_watch_plan *plan, ULONG count,
+        struct gameos_watch_slice *slices, struct gameos_watch_group *groups )
+{
+    struct gameos_watch_sliced_range classified[GAMEOS_WATCH_GROUP_SIZE];
+    struct gameos_watch_slice scratch[3 * GAMEOS_WATCH_GROUP_SIZE];
+    sigset_t sigset;
+    ULONG i;
+
+    if (!use_kernel_writewatch) return STATUS_NOT_SUPPORTED;
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if (!watch_layout_gen) watch_layout_gen = 1;
+    if (plan->validated_generation != watch_layout_gen)
+    {
+        for (i = 0; i < count; i += GAMEOS_WATCH_GROUP_SIZE, ++groups)
+        {
+            struct gameos_watch_sliced_range *ranges = plan->ranges + i;
+            ULONG n = min(count - i, GAMEOS_WATCH_GROUP_SIZE), offset = 3 * i, used, j;
+            BOOL changed;
+
+            if (!watch_plan_current( groups->validated_generation, groups->first_page, groups->end_page,
+                    ranges, n, NULL, 0 ))
+            {
+                memcpy( classified, ranges, n * sizeof(*classified) );
+                used = classify_watch_slices( classified, n, scratch, 3 * n, &groups->first_page, &groups->end_page );
+                /* A protection change may leave the readable slices intact.
+                 * Retain the caller's prepared entries when that happens. */
+                changed = !groups->validated_generation || used != groups->slice_count
+                        || memcmp( slices + offset, scratch, used * sizeof(*scratch) );
+                for (j = 0; j < n; ++j)
+                {
+                    ULONG first = offset + classified[j].first, available = classified[j].count;
+
+                    if (ranges[j].first != first || ranges[j].count != available) changed = TRUE;
+                    ranges[j].first = first;
+                    ranges[j].count = available;
+                }
+                if (changed)
+                {
+                    memcpy( slices + offset, scratch, used * sizeof(*scratch) );
+                    groups->slice_count = used;
+                    plan->classified_generation = watch_layout_gen;
+                }
+            }
+            groups->validated_generation = watch_layout_gen;
+        }
+        plan->validated_generation = watch_layout_gen;
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return STATUS_SUCCESS;

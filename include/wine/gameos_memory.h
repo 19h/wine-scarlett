@@ -26,6 +26,8 @@
 #define GAMEOS_VALIDATE_PHYSICAL_MAPPINGS 0x58530012u
 #define GAMEOS_COLLECT_PHYSICAL_WRITE_WATCH 0x58530013u
 #define GAMEOS_QUERY_INDEXED_WATCH_PLAN 0x58530014u
+#define GAMEOS_QUERY_GROUPED_WATCH_PLAN 0x58530015u
+#define GAMEOS_WATCH_GROUP_SIZE 128u
 #define GAMEOS_PHYSICAL_MAX_FRAMES 262144u
 /* Distinct from an aligned allocation base or zero (mixed/unknown). */
 #define GAMEOS_WATCH_INACCESSIBLE      1u
@@ -253,6 +255,18 @@ struct gameos_indexed_watch_plan
 {
     UINT32 range_count, span_count;
     UINT32 span_offset, reserved;
+};
+
+/* The grouped query takes a watch plan and returns three slice slots per
+ * input range followed by one state per group, with global slice indices
+ * in the plan's ranges. Keep both buffers between
+ * queries. Changing any input range clears its group and plan validation
+ * generations. Changing the range count clears all validation generations. */
+struct gameos_watch_group
+{
+    UINT64 validated_generation;
+    UINT64 first_page, end_page;
+    UINT32 slice_count, reserved;
 };
 
 #endif

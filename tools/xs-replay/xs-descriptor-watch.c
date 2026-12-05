@@ -2,7 +2,9 @@
  * Run with XS_COALESCE_MS=0 to resubmit the same completed command list.
  * XS_WATCH_TIMING=1 enables per-submit timing for the descriptor timing modes.
  * Append --bound to --paged-rewrite or --paged-staged-distinct to include
- * the backend's flush of a bound heap in the fenced submit timing. */
+ * the backend's flush of a bound heap in the fenced submit timing.
+ * --api-writes, --api-writes-identity and --api-writes-paged time the
+ * out-of-line CBV API and CPU submit. --distinct writes each slot once. */
 #include "d3d12_xs_private.h"
 #include "wine/gameos_memory.h"
 
@@ -32,6 +34,7 @@ typedef void (WINAPI *set_heaps_fn)(void *, UINT, struct xs_desc_heap *const *);
 typedef HRESULT (WINAPI *reset_fn)(void *, struct xs_cmd_alloc *, void *);
 typedef void (WINAPI *submit_fn)(void *, UINT, void **);
 typedef HRESULT (WINAPI *signal_fn)(void *, void *, UINT64);
+typedef void (WINAPI *cbv_fn)(void *, const D3D12_CONSTANT_BUFFER_VIEW_DESC *, D3D12_CPU_DESCRIPTOR_HANDLE);
 typedef void (WINAPI *srv_fn)(void *, void *, const D3D12_SHADER_RESOURCE_VIEW_DESC *, D3D12_CPU_DESCRIPTOR_HANDLE);
 typedef void (WINAPI *copy_fn)(void *, UINT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE,
         D3D12_DESCRIPTOR_HEAP_TYPE);
@@ -76,6 +79,81 @@ static int submit(struct xs_cmd_queue *queue, struct xs_cmd_list *list, ID3D12Fe
     CHECK(METHOD(queue, 16, signal_fn)(queue, fence, value));
     CHECK(ID3D12Fence_SetEventOnCompletion(fence, value, done));
     EXPECT(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
+    return 0;
+}
+
+enum { API_THREADS = 4, API_SLOTS = 512 };
+
+struct api_writer
+{
+    struct xs_device *device;
+    struct xs_desc_heap *heap;
+    HANDLE start;
+    UINT64 va;
+    unsigned int base, rounds, pass;
+};
+
+static DWORD WINAPI write_inline_cbvs(void *arg)
+{
+    const struct api_writer *writer = arg;
+    cbv_fn create = METHOD(writer->device, 17, cbv_fn);
+    unsigned int i, round;
+
+    if (WaitForSingleObject(writer->start, 5000) != WAIT_OBJECT_0) return 1;
+    for (round = 0; round < writer->rounds; ++round)
+    {
+        const D3D12_CONSTANT_BUFFER_VIEW_DESC desc = {writer->va + 256 * ((writer->pass + round) & 1), 256};
+
+        for (i = 0; i < API_SLOTS; ++i)
+            create(writer->device, &desc, handle(writer->heap, writer->base + i));
+    }
+    return 0;
+}
+
+static int time_inline_cbvs(struct xs_device *device, struct xs_cmd_queue *queue, struct xs_cmd_list *list,
+        struct xs_desc_heap *heap, struct xs_resource *resource, unsigned int base,
+        ID3D12Fence *fence, HANDLE done, bool distinct)
+{
+    const unsigned int rounds = distinct ? 1 : 16, warmup = 4, passes = 12;
+    struct api_writer writers[API_THREADS];
+    HANDLE threads[API_THREADS], start;
+    LARGE_INTEGER before, after, frequency;
+    LONGLONG ticks = 0;
+    unsigned int pass, i;
+
+    EXPECT(QueryPerformanceFrequency(&frequency));
+    EXPECT((start = CreateEventW(NULL, TRUE, FALSE, NULL)));
+    for (pass = 0; pass < warmup + passes; ++pass)
+    {
+        EXPECT(ResetEvent(start));
+        for (i = 0; i < API_THREADS; ++i)
+        {
+            writers[i] = (struct api_writer){device, heap, start, resource->xbox_va, base + i * API_SLOTS, rounds, pass};
+            EXPECT((threads[i] = CreateThread(NULL, 0, write_inline_cbvs, &writers[i], 0, NULL)));
+        }
+        QueryPerformanceCounter(&before);
+        EXPECT(SetEvent(start));
+        EXPECT(WaitForMultipleObjects(API_THREADS, threads, TRUE, 5000) == WAIT_OBJECT_0);
+        METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
+        QueryPerformanceCounter(&after);
+        if (pass >= warmup) ticks += after.QuadPart - before.QuadPart;
+
+        CHECK(METHOD(queue, 16, signal_fn)(queue, fence, pass + 1));
+        CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass + 1, done));
+        EXPECT(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
+        for (i = 0; i < API_THREADS * API_SLOTS; ++i)
+            EXPECT(heap->entries[base + i].staged_host_va == resource->host_va + 256 * ((pass + rounds - 1) & 1));
+        for (i = 0; i < API_THREADS; ++i)
+        {
+            DWORD status;
+
+            EXPECT(GetExitCodeThread(threads[i], &status) && !status);
+            CloseHandle(threads[i]);
+        }
+    }
+    CloseHandle(start);
+    printf("%u API CBV writes over %u slots and CPU submit averaged %.3f ms over %u passes\n",
+            API_THREADS * API_SLOTS * rounds, API_THREADS * API_SLOTS, ticks * 1000.0 / frequency.QuadPart / passes, passes);
     return 0;
 }
 
@@ -566,6 +644,10 @@ static int overlap_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_q
 
 int main(int argc, char **argv)
 {
+    const bool api_identity = argc >= 2 && !strcmp(argv[1], "--api-writes-identity");
+    const bool api_paged = api_identity || (argc >= 2 && !strcmp(argv[1], "--api-writes-paged"));
+    const bool api_writes = api_paged || (argc >= 2 && !strcmp(argv[1], "--api-writes"));
+    const bool api_distinct = api_writes && argc == 3 && !strcmp(argv[2], "--distinct");
     const bool bound = argc == 3 && !strcmp(argv[2], "--bound");
     const bool paged_rewrite = argc >= 2 && !strcmp(argv[1], "--paged-rewrite");
     const bool staged_distinct = argc >= 2 && !strcmp(argv[1], "--paged-staged-distinct");
@@ -577,7 +659,7 @@ int main(int argc, char **argv)
     const bool scattered = argc == 2 && !strcmp(argv[1], "--paged-scattered");
     const bool overflow = argc == 2 && !strcmp(argv[1], "--paged-overflow");
     const bool rewrite = paged_rewrite || staged_rewrite || (argc == 2 && !strcmp(argv[1], "--rewrite"));
-    const bool paged = va_churn || paged_rewrite || scattered || overflow || staged
+    const bool paged = api_paged || va_churn || paged_rewrite || scattered || overflow || staged
             || (argc == 2 && !strcmp(argv[1], "--paged-timing"));
     const bool timing = rewrite || paged || (argc == 2 && !strcmp(argv[1], "--timing"));
     const bool copy_queue = argc == 2 && !strcmp(argv[1], "--placed-publish-copy");
@@ -597,7 +679,7 @@ int main(int argc, char **argv)
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {.Type = copy_queue ? D3D12_COMMAND_LIST_TYPE_COPY
             : compute_queue ? D3D12_COMMAND_LIST_TYPE_COMPUTE : D3D12_COMMAND_LIST_TYPE_DIRECT};
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            paged ? XS_DESC_HEAP_HOST_MAX + 1 : timing ? PAGES * PAGE_SLOTS : 2 * PAGE_SLOTS,
+            paged ? XS_DESC_HEAP_HOST_MAX + 1 : api_writes ? API_THREADS * API_SLOTS : timing ? PAGES * PAGE_SLOTS : 2 * PAGE_SLOTS,
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     const unsigned int first_slot = paged ? XS_DESC_RING_BASE + 20 * (1u << XS_DESC_PAGE_SHIFT) : 0;
     const unsigned int page_count = overflow ? 640 : timing ? PAGES : 2;
@@ -621,13 +703,14 @@ int main(int argc, char **argv)
     LONGLONG submit_ticks = 0;
     UINT64 va;
     unsigned int pass, slot, page;
+    int ret = 0;
 
     if (argc == 2 && !strcmp(argv[1], "--watch-index"))
         return watch_index_parity();
-    EXPECT(argc <= 2 || (bound && (paged_rewrite || staged_distinct)));
+    EXPECT(argc <= 2 || api_distinct || (bound && (paged_rewrite || staged_distinct)));
     dll = LoadLibraryA("d3d12_xs.dll");
     done = CreateEventW(NULL, FALSE, FALSE, NULL);
-    EXPECT((argc == 1 || timing || placed || overlap || remap || upload) && dll && done);
+    EXPECT((argc == 1 || api_writes || timing || placed || overlap || remap || upload) && dll && done);
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
     CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
@@ -665,6 +748,12 @@ int main(int argc, char **argv)
         METHOD(list, 32, set_heaps_fn)(list, 1, &heap);
     }
     CHECK(METHOD(list, 9, close_fn)(list));
+
+    if (api_writes)
+    {
+        ret = time_inline_cbvs(device, queue, list, heap, first, api_identity ? 0 : first_slot, fence, done, api_distinct);
+        goto cleanup;
+    }
 
     for (page = 0; page < page_count; ++page)
     {
@@ -902,6 +991,7 @@ int main(int argc, char **argv)
         puts("watched descriptors followed byte restoration, clearing and backing replacement");
     }
 
+cleanup:
     IUnknown_Release((IUnknown *)fence);
     IUnknown_Release((IUnknown *)list);
     IUnknown_Release((IUnknown *)allocator);
@@ -911,5 +1001,5 @@ int main(int argc, char **argv)
     IUnknown_Release((IUnknown *)device);
     VirtualFree(data, 0, MEM_RELEASE);
     CloseHandle(done);
-    return 0;
+    return ret;
 }

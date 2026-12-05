@@ -160,7 +160,10 @@ int main(int argc, char **argv)
     const bool legacy = argc == 2 && !strcmp(argv[1], "--legacy");
     const bool dispatch_timing = argc == 3 && !strcmp(argv[1], "--dispatch-timing");
     const bool indirect_timing = argc == 3 && !strcmp(argv[1], "--indirect-timing");
-    const bool paged = indirect_timing || dispatch_timing || (argc == 3 && !strcmp(argv[1], "--paged-fssm"));
+    const bool late_paged = argc == 3 && !strcmp(argv[1], "--late-paged-api");
+    const bool late_identity = argc == 2 && !strcmp(argv[1], "--late-identity-api");
+    const bool late_api = late_paged || late_identity || (argc == 2 && !strcmp(argv[1], "--late-api"));
+    const bool paged = late_paged || indirect_timing || dispatch_timing || (argc == 3 && !strcmp(argv[1], "--paged-fssm"));
     const bool fssm = paged || (argc == 3 && !strcmp(argv[1], "--fssm"));
     const UINT32 base = paged ? XS_DESC_RING_BASE + (1u << XS_DESC_PAGE_SHIFT) - 1 : 0;
     HMODULE dll = LoadLibraryA("d3d12_xs.dll"), compiler = LoadLibraryA("d3dcompiler_47.dll");
@@ -172,7 +175,7 @@ int main(int argc, char **argv)
     };
     const D3D12_ROOT_SIGNATURE_DESC root_desc = {ARRAYSIZE(params), params};
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            paged ? XS_DESC_HEAP_HOST_MAX + 1u : SLOTS,
+            paged || late_identity ? XS_DESC_HEAP_HOST_MAX + 1u : SLOTS,
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
     const D3D12_HEAP_PROPERTIES up = {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1};
@@ -210,14 +213,14 @@ int main(int argc, char **argv)
     pD3DCompile compile;
     set_table_fn set_table;
 
-    EXPECT((argc == 1 || timing || legacy || fssm) && dll && ((fssm && !paged) || compiler));
+    EXPECT((argc == 1 || timing || legacy || fssm || late_api) && dll && ((fssm && !paged) || compiler));
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
     CHECK(METHOD(device, 9, allocator_fn)(device, 0, GUID_EXPORT(IID_ID3D12CommandAllocator), &allocator));
     CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL,
             GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&list));
     CHECK(METHOD(device, 14, heap_fn)(device, &heap_desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&heap));
-    EXPECT(!paged || heap->ring_pt);
+    EXPECT(!(paged || late_identity) || heap->ring_pt);
     entries = heap->entries + base;
     EXPECT((serialize = (serialize_fn)GetProcAddress(GetModuleHandleA("wined3d.dll"), "vkd3d_serialize_root_signature")));
     CHECK(serialize(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, NULL));
@@ -302,12 +305,13 @@ int main(int argc, char **argv)
             ID3D10Blob_Release(shader);
         }
 
-        desc.Width = 2 * sizeof(*values);
+        desc.Width = 3 * sizeof(*values);
         CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &up, 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
                 NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&upload));
         CHECK(ID3D12Resource_Map(upload, 0, NULL, (void **)&values));
         values[0] = 0x10203040;
         values[1] = 0x50607080;
+        values[2] = 0x778899aa;
         ID3D12Resource_Unmap(upload, 0, NULL);
         desc.Width = (paged ? 4 : 3) * sizeof(*values);
         desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -328,6 +332,8 @@ int main(int argc, char **argv)
         ID3D12GraphicsCommandList6_CopyBufferRegion(host, placed->host_res, ROOT_OFFSET, upload, 0, sizeof(*values));
         ID3D12GraphicsCommandList6_CopyBufferRegion(host, placed->host_res, TABLE_OFFSET,
                 upload, sizeof(*values), sizeof(*values));
+        if (late_api) ID3D12GraphicsCommandList6_CopyBufferRegion(host, placed->host_res, TABLE_OFFSET + 64,
+                upload, 2 * sizeof(*values), sizeof(*values));
         transition(host, placed->host_res, D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
         if (fssm) METHOD(list, 25, set_pso_fn)(list, pso);
@@ -341,6 +347,7 @@ int main(int argc, char **argv)
             /* Map the second guest page first so base + 1 cannot be treated
              * as a contiguous host descriptor after crossing the boundary. */
             METHOD(device, 17, create_cbv_fn)(device, &cbv, second);
+            set_table(list, 1, (D3D12_GPU_DESCRIPTOR_HANDLE){second.ptr});
         }
         write_cbv(heap, base, va + TABLE_OFFSET);
         /* The guest value fits, but the host CBV's padded size crosses the resource end. */
@@ -432,20 +439,27 @@ int main(int argc, char **argv)
         transition(host, result, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
         ID3D12GraphicsCommandList6_CopyBufferRegion(host, readback, 0, result, 0, desc.Width);
         CHECK(METHOD(list, 9, close_fn)(list));
+        if (late_api)
+        {
+            D3D12_CONSTANT_BUFFER_VIEW_DESC late = {va + TABLE_OFFSET + 64, 16};
+
+            METHOD(device, 17, create_cbv_fn)(device, &late, (D3D12_CPU_DESCRIPTOR_HANDLE){table.ptr});
+        }
         *(UINT32 *)(data + WIDTH - ROOT_OFFSET) = 0xa1b2c3d4;
         METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
         CHECK(METHOD(queue, 16, signal_fn)(queue, fence, 1));
         CHECK(ID3D12Fence_SetEventOnCompletion(fence, 1, finished));
         EXPECT(WaitForSingleObject(finished, 5000) == WAIT_OBJECT_0);
         printf("root, table, crossing tail: %08x %08x %08x\n", values[0], values[1], values[2]);
-        EXPECT(values[0] == (legacy ? 0 : 0x10203040) && values[1] == (legacy ? 0 : 0x50607080));
+        EXPECT(values[0] == (legacy ? 0 : 0x10203040) && values[1] == (legacy ? 0 : late_api ? 0x778899aa : 0x50607080));
         EXPECT(values[2] == 0xa1b2c3d4);
         if (paged)
         {
-            EXPECT(values[3] == 0x50607080);
+            EXPECT(values[3] == (late_api ? 0x778899aa : 0x50607080));
             printf("host table after translated dispatch: %08x\n", values[3]);
         }
         EXPECT(!*(UINT32 *)(data + ROOT_OFFSET) && !*(UINT32 *)(data + TABLE_OFFSET));
+        if (late_api) write_cbv(heap, base, va + TABLE_OFFSET);
 
         if (!legacy)
         {

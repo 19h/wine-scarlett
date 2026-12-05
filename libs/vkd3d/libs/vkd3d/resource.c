@@ -2814,21 +2814,32 @@ static inline void d3d12_desc_replace(struct d3d12_desc *dst, void *view, struct
 }
 
 #define VKD3D_DESCRIPTOR_WRITE_BUFFER_SIZE 24
+#define VKD3D_DESCRIPTOR_WRITE_REF_LIMIT 96
 
 struct descriptor_writes
 {
     VkDescriptorBufferInfo null_vk_cbv_info;
     VkBufferView null_vk_buffer_view;
     VkDescriptorImageInfo vk_image_infos[VKD3D_DESCRIPTOR_WRITE_BUFFER_SIZE];
+    VkDescriptorBufferInfo vk_buffer_infos[VKD3D_DESCRIPTOR_WRITE_REF_LIMIT];
     VkWriteDescriptorSet vk_descriptor_writes[VKD3D_DESCRIPTOR_WRITE_BUFFER_SIZE];
-    void *held_refs[VKD3D_DESCRIPTOR_WRITE_BUFFER_SIZE];
+    void *held_refs[VKD3D_DESCRIPTOR_WRITE_REF_LIMIT];
     unsigned int count;
     unsigned int held_ref_count;
 };
 
-static void descriptor_writes_free_object_refs(struct descriptor_writes *writes, struct d3d12_device *device)
+static void descriptor_writes_flush(struct descriptor_writes *writes, struct d3d12_device *device)
 {
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     unsigned int i;
+
+    if (writes->count)
+    {
+        TRACE("Publishing %u Vulkan descriptor writes with %u referenced objects.\n",
+                writes->count, writes->held_ref_count);
+        VK_CALL(vkUpdateDescriptorSets(device->vk_device, writes->count, writes->vk_descriptor_writes, 0, NULL));
+        writes->count = 0;
+    }
     for (i = 0; i < writes->held_ref_count; ++i)
         vkd3d_view_decref(writes->held_refs[i], device);
     writes->held_ref_count = 0;
@@ -2858,7 +2869,6 @@ static void d3d12_desc_write_vk_heap_null_descriptor(struct d3d12_descriptor_hea
         uint32_t dst_array_element, struct descriptor_writes *writes, struct d3d12_device *device,
         VkDescriptorType type)
 {
-    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     struct d3d12_descriptor_heap_vk_set *descriptor_set;
     enum vkd3d_vk_descriptor_set_index set;
     unsigned int i = writes->count;
@@ -2906,8 +2916,8 @@ static void d3d12_desc_write_vk_heap_null_descriptor(struct d3d12_descriptor_hea
         }
         if (++i >= ARRAY_SIZE(writes->vk_descriptor_writes) - 1)
         {
-            VK_CALL(vkUpdateDescriptorSets(device->vk_device, i, writes->vk_descriptor_writes, 0, NULL));
-            descriptor_writes_free_object_refs(writes, device);
+            writes->count = i;
+            descriptor_writes_flush(writes, device);
             i = 0;
         }
         if (device->vk_info.EXT_mutable_descriptor_type)
@@ -2921,7 +2931,6 @@ static void d3d12_desc_write_vk_heap(struct d3d12_descriptor_heap *descriptor_he
         struct descriptor_writes *writes, void *object, struct d3d12_device *device)
 {
     struct d3d12_descriptor_heap_vk_set *descriptor_set;
-    const struct vkd3d_vk_device_procs *vk_procs;
     union d3d12_desc_object u = {object};
     unsigned int i = writes->count;
     VkDescriptorType type;
@@ -2929,7 +2938,28 @@ static void d3d12_desc_write_vk_heap(struct d3d12_descriptor_heap *descriptor_he
 
     type = u.header->vk_descriptor_type;
     descriptor_set = &descriptor_heap->vk_descriptor_sets[vkd3d_vk_descriptor_set_index_from_vk_descriptor_type(type)];
-    vk_procs = &device->vk_procs;
+
+    if (type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && u.cb_desc->vk_cbv_info.buffer && i)
+    {
+        VkWriteDescriptorSet *previous = &writes->vk_descriptor_writes[i - 1];
+
+        if (previous->descriptorType == type && previous->dstSet == descriptor_set->vk_set
+                && previous->dstArrayElement == dst_array_element + 1 && previous->pBufferInfo->buffer)
+        {
+            VkDescriptorBufferInfo *info = &writes->vk_buffer_infos[ARRAY_SIZE(writes->vk_buffer_infos)
+                    - writes->held_ref_count];
+
+            /* The dirty list visits these slots in reverse order. Prepend the
+             * lower slot so the descriptor infos are in Vulkan array order. */
+            if (previous->descriptorCount == 1)
+                info[1] = *previous->pBufferInfo;
+            *info = u.cb_desc->vk_cbv_info;
+            previous->dstArrayElement = dst_array_element;
+            ++previous->descriptorCount;
+            previous->pBufferInfo = info;
+            return;
+        }
+    }
 
     writes->vk_descriptor_writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     writes->vk_descriptor_writes[i].pNext = NULL;
@@ -2994,19 +3024,11 @@ static void d3d12_desc_write_vk_heap(struct d3d12_descriptor_heap *descriptor_he
         writes->vk_descriptor_writes[i++].pTexelBufferView = &u.view->v.vk_counter_view;
     }
 
-    if (i >= ARRAY_SIZE(writes->vk_descriptor_writes) - 1)
-    {
-        VK_CALL(vkUpdateDescriptorSets(device->vk_device, i, writes->vk_descriptor_writes, 0, NULL));
-        descriptor_writes_free_object_refs(writes, device);
-        i = 0;
-    }
-
     writes->count = i;
 }
 
 void d3d12_desc_flush_vk_heap_updates_locked(struct d3d12_descriptor_heap *descriptor_heap, struct d3d12_device *device)
 {
-    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     struct d3d12_desc *descriptors, *src;
     struct descriptor_writes writes;
     union d3d12_desc_object u;
@@ -3044,12 +3066,12 @@ void d3d12_desc_flush_vk_heap_updates_locked(struct d3d12_descriptor_heap *descr
 
         writes.held_refs[writes.held_ref_count++] = u.object;
         d3d12_desc_write_vk_heap(descriptor_heap, i, &writes, u.object, device);
+        if (writes.count >= ARRAY_SIZE(writes.vk_descriptor_writes) - 1
+                || writes.held_ref_count == ARRAY_SIZE(writes.held_refs))
+            descriptor_writes_flush(&writes, device);
     }
 
-    /* Avoid thunk calls wherever possible. */
-    if (writes.count)
-        VK_CALL(vkUpdateDescriptorSets(device->vk_device, writes.count, writes.vk_descriptor_writes, 0, NULL));
-    descriptor_writes_free_object_refs(&writes, device);
+    descriptor_writes_flush(&writes, device);
 }
 
 static void d3d12_desc_mark_as_modified(struct d3d12_desc *dst, struct d3d12_descriptor_heap *descriptor_heap,

@@ -1,6 +1,7 @@
 /* Exercise inline native SRVs through the XS root table path.
  * The --paged case requires the host root-signature deserializer. */
 #include "d3d12_xs_private.h"
+#include "ntstatus.h"
 #include "wine/gameos_memory.h"
 
 #include <stdio.h>
@@ -40,6 +41,7 @@ typedef HRESULT (CDECL *serialize_fn)(const D3D12_ROOT_SIGNATURE_DESC *, D3D_ROO
 typedef LONG (WINAPI *graphics_call)(ULONG, void *, ULONG, void *, ULONG);
 
 enum { PAGE = 4096, WIDTH = 16 * PAGE, SLOTS = 128, PASSES = 16000, RECORD = 16, THREADS = 4, READ_REGION = 1u << 21 };
+enum { SUBMIT_MIRRORS = 4096 };
 
 struct table_worker
 {
@@ -238,6 +240,33 @@ static int read_layout(void)
     EXPECT(range.readable == 2 * PAGE && read_epoch(&epoch) == epoch.sequence);
     EXPECT(VirtualFree(data, 0, MEM_RELEASE));
     puts("read layout follows guard, recommit, wide protection, release and address reuse");
+    return 0;
+}
+
+static int read_layout_batch(void)
+{
+    graphics_call call = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
+    struct gameos_read_epoch epochs[3];
+    struct gameos_read_range ranges[3];
+    BYTE *data, *left, *right;
+    DWORD old;
+
+    EXPECT(call && (data = VirtualAlloc(NULL, 3 * READ_REGION, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    left = (BYTE *)(((UINT_PTR)data + READ_REGION - 1) & ~(UINT_PTR)(READ_REGION - 1));
+    right = left + READ_REGION;
+    ranges[0] = (struct gameos_read_range){(UINT_PTR)left, PAGE};
+    ranges[1] = (struct gameos_read_range){(UINT_PTR)(right - PAGE), 2 * PAGE};
+    ranges[2] = (struct gameos_read_range){(UINT_PTR)right, 0};
+    EXPECT(call(GAMEOS_QUERY_READABLE_RANGES, ranges, sizeof(ranges), epochs, sizeof(epochs[0])) == STATUS_INVALID_PARAMETER);
+    EXPECT(!call(GAMEOS_QUERY_READABLE_RANGES, ranges, sizeof(ranges), epochs, sizeof(epochs)));
+    EXPECT(ranges[0].readable == PAGE && ranges[1].readable == 2 * PAGE && !ranges[2].readable);
+    EXPECT(epochs[0].sequence && epochs[1].sequence && !epochs[2].sequence);
+    EXPECT(VirtualProtect(right, PAGE, PAGE_NOACCESS, &old));
+    EXPECT(read_epoch(&epochs[0]) == epochs[0].sequence && read_epoch(&epochs[1]) != epochs[1].sequence);
+    EXPECT(!call(GAMEOS_QUERY_READABLE_RANGES, ranges, sizeof(ranges), epochs, sizeof(epochs)));
+    EXPECT(ranges[0].readable == PAGE && ranges[1].readable == PAGE);
+    EXPECT(VirtualFree(data, 0, MEM_RELEASE));
+    puts("Batched read layouts validated output length, independent stamps and a protected tail.");
     return 0;
 }
 
@@ -450,6 +479,86 @@ static int read_mirror_ranges(HMODULE dll, struct xs_cmd_list *list, const struc
     return 0;
 }
 
+static int check_submit_layout(HMODULE dll, struct xs_cmd_list *list, struct xs_desc_heap *heap, bool churn)
+{
+    enum { SPACING = 1024, SIZE = 512, WARMUP = 8, RUNS = 64 };
+    const UINT32 slots[] = {0, SUBMIT_MIRRORS / 2, SUBMIT_MIRRORS - 1};
+    const D3D12_COMMAND_QUEUE_DESC queue_desc = {D3D12_COMMAND_LIST_TYPE_DIRECT};
+    const D3D12_HEAP_PROPERTIES readback_heap = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
+    const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = sizeof(slots),
+            .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+            .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    struct xs_device *device = list->dev;
+    set_table_fn set_table = METHOD(list, 35, set_table_fn);
+    struct xs_cmd_queue *queue;
+    ID3D12Resource *result;
+    ID3D12Fence *fence;
+    BYTE *data, *allocation;
+    UINT32 i, pass, expected[ARRAYSIZE(slots)] = {0}, *values;
+    LARGE_INTEGER before, after, frequency;
+    UINT64 ticks = 0;
+    DWORD old_protection;
+    HANDLE done = CreateEventW(NULL, FALSE, FALSE, NULL);
+
+    EXPECT(done && QueryPerformanceFrequency(&frequency));
+    CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
+    CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
+    CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &readback_heap, 0, &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&result));
+    EXPECT((allocation = VirtualAlloc(NULL, SUBMIT_MIRRORS * SPACING + READ_REGION, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    data = (BYTE *)(((UINT_PTR)allocation + READ_REGION - 1) & ~(UINT_PTR)(READ_REGION - 1));
+    for (i = 0; i < SUBMIT_MIRRORS; ++i)
+        write_srv(heap, i, (UINT_PTR)(data + i * SPACING), SIZE);
+    for (i = 0; i < SUBMIT_MIRRORS; i += SLOTS)
+    {
+        D3D12_GPU_DESCRIPTOR_HANDLE table = {(UINT_PTR)heap->shadow_cpu + (SIZE_T)i * heap->xbox_inc};
+
+        set_table(list, 0, table);
+    }
+    EXPECT(list->sref_count == SUBMIT_MIRRORS);
+    for (i = 0; i < ARRAYSIZE(slots); ++i)
+    {
+        UINT64 offset = heap->entries[slots[i]].staged_host_va - device->transient_gpu_va;
+
+        EXPECT(offset >= PAGE && offset < device->transient_size - sizeof(UINT32));
+        ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, i * sizeof(UINT32),
+                device->transient_buf, offset, sizeof(UINT32));
+    }
+    CHECK(METHOD(list, 9, close_fn)(list));
+    CHECK(ID3D12Resource_Map(result, 0, NULL, (void **)&values));
+    for (pass = 0; pass < WARMUP + RUNS; ++pass)
+    {
+        bool protect = (churn || pass >= WARMUP + RUNS - 2) && !(pass & 1);
+
+        for (i = 0; i < ARRAYSIZE(slots); ++i)
+        {
+            UINT32 marker = 0x79100000u + pass * ARRAYSIZE(slots) + i;
+
+            *(UINT32 *)(data + slots[i] * SPACING) = marker;
+            if (i || !protect) expected[i] = marker;
+        }
+        if (protect) EXPECT(VirtualProtect(data, PAGE, PAGE_NOACCESS, &old_protection));
+        QueryPerformanceCounter(&before);
+        METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
+        QueryPerformanceCounter(&after);
+        if (pass >= WARMUP) ticks += after.QuadPart - before.QuadPart;
+        CHECK(METHOD(queue, 16, signal_fn)(queue, fence, pass + 1));
+        CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass + 1, done));
+        EXPECT(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
+        EXPECT(!memcmp(values, expected, sizeof(expected)));
+        if (protect) EXPECT(VirtualProtect(data, PAGE, old_protection, &old_protection));
+    }
+    printf("%u mirrors averaged %.3f ms per CPU submit with fenced layout readback\n", SUBMIT_MIRRORS,
+            1000.0 * ticks / (frequency.QuadPart * RUNS));
+    ID3D12Resource_Unmap(result, 0, NULL);
+    ID3D12Resource_Release(result);
+    ID3D12Fence_Release(fence);
+    IUnknown_Release((IUnknown *)queue);
+    VirtualFree(allocation, 0, MEM_RELEASE);
+    CloseHandle(done);
+    return 0;
+}
+
 static int paged_submit_reuse(HMODULE dll, struct xs_cmd_list *list, struct xs_desc_heap *heap,
         UINT32 base, bool guarded, bool cleared)
 {
@@ -647,6 +756,8 @@ int main(int argc, char **argv)
     const bool mirror_capacity = argc == 2 && !strcmp(argv[1], "--mirror-capacity");
     const bool mirror_overflow = argc == 2 && !strcmp(argv[1], "--mirror-overflow");
     const bool mirror_regions = argc == 2 && !strcmp(argv[1], "--mirror-regions");
+    const bool submit_layout_churn = argc == 2 && !strcmp(argv[1], "--submit-layout-churn");
+    const bool submit_layout = submit_layout_churn || (argc == 2 && !strcmp(argv[1], "--submit-layout"));
     const bool mirror = shared_mirror || mirror_capacity || mirror_overflow || mirror_regions
             || (argc == 2 && !strcmp(argv[1], "--mirror-timing"));
     const bool va_gap_burst = argc == 2 && !strcmp(argv[1], "--va-gap-burst");
@@ -682,7 +793,8 @@ int main(int argc, char **argv)
             .DescriptorTable = {1, &range}};
     const D3D12_ROOT_SIGNATURE_DESC root_desc = {1, &param};
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            pending ? 1245184 : paged || sparse_tables ? XS_DESC_HEAP_HOST_MAX + 1 : adjacent || mirror ? 2 * slots : slots,
+            submit_layout ? SUBMIT_MIRRORS : pending ? 1245184 : paged || sparse_tables ? XS_DESC_HEAP_HOST_MAX + 1
+                    : adjacent || mirror ? 2 * slots : slots,
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = WIDTH,
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
@@ -705,9 +817,10 @@ int main(int argc, char **argv)
     set_table_fn set_table;
 
     if (argc == 2 && !strcmp(argv[1], "--read-layout")) return read_layout();
+    if (argc == 2 && !strcmp(argv[1], "--read-layout-batch")) return read_layout_batch();
     if (argc == 2 && !strcmp(argv[1], "--read-layout-pair")) return read_layout_pair(false);
     if (argc == 2 && !strcmp(argv[1], "--read-layout-write-timing")) return read_layout_pair(true);
-    EXPECT((argc == 1 || benchmark || contended || paged || layout_boundary || sparse_tables)
+    EXPECT((argc == 1 || benchmark || contended || paged || layout_boundary || sparse_tables || submit_layout)
             && dll && QueryPerformanceFrequency(&frequency));
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
@@ -728,6 +841,18 @@ int main(int argc, char **argv)
     set_table = METHOD(list, 35, set_table_fn);
     table.ptr = (UINT_PTR)(heap->shadow_cpu + (SIZE_T)base * heap->xbox_inc);
     next_table.ptr = table.ptr + slots * heap->xbox_inc;
+
+    if (submit_layout)
+    {
+        int status = check_submit_layout(dll, list, heap, submit_layout_churn);
+
+        IUnknown_Release((IUnknown *)list);
+        IUnknown_Release((IUnknown *)root);
+        IUnknown_Release((IUnknown *)allocator);
+        IUnknown_Release((IUnknown *)heap);
+        IUnknown_Release((IUnknown *)device);
+        return status;
+    }
 
     if (sparse_tables || paged_textures || paged_submit)
     {

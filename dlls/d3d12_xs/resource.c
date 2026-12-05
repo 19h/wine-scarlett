@@ -2473,7 +2473,7 @@ static void xs_mark_remapped_resource(struct xs_device *dev, struct xs_resource 
     if (res->is_raw_placed) xs_raw_enqueue_dirty_locked(dev, res);
 }
 
-static bool xs_remap_overlaps(UINT64 base, UINT64 size, UINT64 start, UINT64 end)
+static bool xs_va_overlaps(UINT64 base, UINT64 size, UINT64 start, UINT64 end)
 {
     return size && base < end && (base >= start || start - base < size);
 }
@@ -2487,7 +2487,7 @@ static void xs_mark_remapped_bucket(struct xs_device *dev, const struct xs_va_in
 
         /* Each entry is present in every bucket touched by its range.
          * Mark it through the first page of the overlap, including aliases. */
-        if (xs_remap_overlaps(entry->base, entry->size, start, end)
+        if (xs_va_overlaps(entry->base, entry->size, start, end)
                 && (!shift || (max(entry->base, start) >> shift) == page))
             xs_mark_remapped_resource(dev, entry->res, now_ms);
         head = entry->next;
@@ -2525,7 +2525,7 @@ void xs_device_mark_va_range_dirty(struct xs_device *dev, UINT64 dst_va, UINT64 
         {
             const struct xs_va_node *node = &dev->va_nodes[i];
 
-            if (node->res && xs_remap_overlaps(node->base, node->size, dst_va, dst_end))
+            if (node->res && xs_va_overlaps(node->base, node->size, dst_va, dst_end))
                 xs_mark_remapped_resource(dev, node->res, now_ms);
         }
     if (dev->raw_placed_count && dst_end > dev->raw_va_min && dst_va < dev->raw_va_max
@@ -2534,7 +2534,7 @@ void xs_device_mark_va_range_dirty(struct xs_device *dev, UINT64 dst_va, UINT64 
         {
             struct xs_resource *res = dev->raw_placed_res[i];
 
-            if (res && xs_remap_overlaps(res->xbox_va, res->size_bytes, dst_va, dst_end))
+            if (res && xs_va_overlaps(res->xbox_va, res->size_bytes, dst_va, dst_end))
                 xs_mark_remapped_resource(dev, res, now_ms);
         }
     LeaveCriticalSection(&dev->lock);
@@ -7921,33 +7921,67 @@ struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_G
     return xs_resource_get_or_create_raw_view(dev, va, rdesc, view_fmt, req_base_mip, false);
 }
 
+static bool xs_has_private_placed_buffer(const struct xs_resource *res)
+{
+    return res && !res->sparse && res->is_placed_x && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+}
+
+static bool xs_va_bucket_has_private_buffer(const struct xs_va_index *ix, UINT32 head, UINT64 start, UINT64 end)
+{
+    for (; head; head = ix->ents[head].next)
+    {
+        const struct xs_va_index_ent *entry = &ix->ents[head];
+
+        if (xs_va_overlaps(entry->base, entry->size, start, end) && xs_has_private_placed_buffer(entry->res))
+            return true;
+    }
+    return false;
+}
+
+/* dev->lock held. Keep the wide and incomplete cases on the canonical registry. */
+static bool xs_va_has_private_buffer_overlap(const struct xs_device *dev, UINT64 start, UINT64 end)
+{
+    const struct xs_va_index *ix = &dev->va_index;
+    UINT64 page;
+    UINT32 i;
+
+    if (!dev->va_range_incomplete && ix->small_heads && end - start <= (8ull << 20))
+    {
+        for (page = start >> 16; page <= (end - 1) >> 16; ++page)
+            if (xs_va_bucket_has_private_buffer(ix, ix->small_heads[xs_vai_hash(page, XS_VAI_SMALL_BITS)], start, end))
+                return true;
+        for (page = start >> 24; page <= (end - 1) >> 24; ++page)
+            if (xs_va_bucket_has_private_buffer(ix, ix->large_heads[xs_vai_hash(page, XS_VAI_LARGE_BITS)], start, end))
+                return true;
+        return xs_va_bucket_has_private_buffer(ix, ix->huge_head, start, end);
+    }
+
+    for (i = 0; i < dev->va_count; ++i)
+    {
+        const struct xs_va_node *node = &dev->va_nodes[i];
+
+        if (xs_va_overlaps(node->base, node->size, start, end) && xs_has_private_placed_buffer(node->res))
+            return true;
+    }
+    return false;
+}
+
 struct xs_resource *xs_resource_get_or_create_sparse_srv(struct xs_device *dev, UINT64 va, UINT64 size, bool static_tile)
 {
     const UINT64 alignment = static_tile ? D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT
             : D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
     const UINT64 prefix = va % alignment;
     D3D12_RESOURCE_DESC desc = {0};
-    UINT32 i;
+    bool overlap;
 
-    if (size > UINT64_MAX - va || (static_tile && size > alignment - prefix)
+    if (!size || size > UINT64_MAX - va || (static_tile && size > alignment - prefix)
             || !xs_sparse_supports_srv_range(dev, prefix, size)) return NULL;
 
     /* A placed buffer with its own backing can hold GPU writes outside the physical bank. */
     xs_dev_lock_enter(&dev->lock);
-    for (i = 0; i < dev->va_count; ++i)
-    {
-        const struct xs_resource *res = dev->va_nodes[i].res;
-
-        if (res && !res->sparse && res->is_placed_x && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
-                && va < res->xbox_va + res->desc.Width && res->xbox_va < va + size)
-            break;
-    }
-    if (i != dev->va_count)
-    {
-        LeaveCriticalSection(&dev->lock);
-        return NULL;
-    }
+    overlap = xs_va_has_private_buffer_overlap(dev, va, va + size);
     LeaveCriticalSection(&dev->lock);
+    if (overlap) return NULL;
 
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     desc.Width = static_tile ? alignment : prefix + size;

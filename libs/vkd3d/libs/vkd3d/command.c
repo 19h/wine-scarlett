@@ -2730,6 +2730,8 @@ static D3D12_COMMAND_LIST_TYPE STDMETHODCALLTYPE d3d12_command_list_GetType(ID3D
     return list->type;
 }
 
+static void d3d12_command_list_publish_mesh_batch(struct d3d12_command_list *list);
+
 static HRESULT STDMETHODCALLTYPE d3d12_command_list_Close(ID3D12GraphicsCommandList6 *iface)
 {
     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList6(iface);
@@ -2756,6 +2758,9 @@ static HRESULT STDMETHODCALLTYPE d3d12_command_list_Close(ID3D12GraphicsCommandL
         return hresult_from_vk_result(vr);
     }
 
+    if (list->mesh_batch.set)
+        d3d12_command_list_publish_mesh_batch(list);
+
     if (list->allocator)
     {
         d3d12_command_allocator_remove_command_list(list->allocator, list);
@@ -2763,7 +2768,6 @@ static HRESULT STDMETHODCALLTYPE d3d12_command_list_Close(ID3D12GraphicsCommandL
     }
 
     list->is_recording = false;
-    list->mesh_batch_set = VK_NULL_HANDLE;
     list->has_depth_bounds = false;
 
     if (!list->is_valid)
@@ -2801,7 +2805,7 @@ static void d3d12_command_list_reset_state(struct d3d12_command_list *list,
     list->is_predicated = false;
 
     list->current_framebuffer = VK_NULL_HANDLE;
-    list->mesh_batch_set = VK_NULL_HANDLE;
+    list->mesh_batch.set = VK_NULL_HANDLE;
     list->graphics_pipeline_state = NULL;
     memset(list->bound_pipelines, 0, sizeof(list->bound_pipelines));
     list->pso_render_pass = VK_NULL_HANDLE;
@@ -5335,15 +5339,11 @@ static VkDescriptorPool d3d12_command_allocator_new_mesh_batch_pool(struct d3d12
     return pool;
 }
 
-static HRESULT d3d12_command_list_write_mesh_batch_view(struct d3d12_command_list *list,
-        VkDescriptorSet set, UINT binding, UINT index, UINT64 va)
+static HRESULT d3d12_command_list_get_mesh_batch_view(struct d3d12_command_list *list,
+        UINT64 va, VkBufferView *view)
 {
     struct d3d12_device *device = list->device;
-    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
-    VkWriteDescriptorSet write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, binding, index, 1,
-        VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER};
     struct d3d12_resource *resource;
-    VkBufferView view;
     UINT64 offset;
 
     if (va)
@@ -5355,11 +5355,37 @@ static HRESULT d3d12_command_list_write_mesh_batch_view(struct d3d12_command_lis
                 || !vkd3d_supports_raw_buffer_srv_range((ID3D12Device *)&device->ID3D12Device9_iface,
                 resource->buffer_offset + offset, 4)) return E_INVALIDARG;
     }
-    if (!d3d12_command_allocator_get_root_buffer_view(list->allocator, va, D3D12_ROOT_PARAMETER_TYPE_SRV, &view))
+    if (!d3d12_command_allocator_get_root_buffer_view(list->allocator, va, D3D12_ROOT_PARAMETER_TYPE_SRV, view))
         return E_FAIL;
-    write.pTexelBufferView = &view;
-    VK_CALL(vkUpdateDescriptorSets(device->vk_device, 1, &write, 0, NULL));
     return S_OK;
+}
+
+static void d3d12_command_list_publish_mesh_batch(struct d3d12_command_list *list)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    VkWriteDescriptorSet writes[1 + WINE_D3D12_MESH_BATCH_VIEW_COUNT / 2];
+    VkDescriptorSet set = list->mesh_batch.set;
+    uint64_t views = list->mesh_batch.populated_views;
+    unsigned int count = 1, index = 0, start;
+
+    writes[0] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 1, 0, 1,
+            VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, NULL, NULL, &list->mesh_batch.records};
+    while (views)
+    {
+        for (; !(views & 1); views >>= 1)
+            ++index;
+        start = index;
+        for (; views & 1; views >>= 1)
+            ++index;
+        writes[count++] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 0,
+                start, index - start, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, NULL, NULL,
+                &list->mesh_batch.views[start]};
+    }
+
+    /* Update-after-bind descriptors are published before this list can execute. */
+    VK_CALL(vkUpdateDescriptorSets(list->device->vk_device, count, writes, 0, NULL));
+    TRACE("Published mesh batch %#"PRIx64" with %u SRV ranges.\n", (uint64_t)set, count - 1);
+    list->mesh_batch.set = VK_NULL_HANDLE;
 }
 
 HRESULT vkd3d_bind_mesh_batch(ID3D12GraphicsCommandList *iface, UINT64 records_va, UINT64 *batch)
@@ -5370,6 +5396,7 @@ HRESULT vkd3d_bind_mesh_batch(ID3D12GraphicsCommandList *iface, UINT64 records_v
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
     VkDescriptorSetAllocateInfo alloc = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     VkDescriptorSet set;
+    VkBufferView records;
     VkResult vr;
     HRESULT hr;
 
@@ -5377,6 +5404,7 @@ HRESULT vkd3d_bind_mesh_batch(ID3D12GraphicsCommandList *iface, UINT64 records_v
     *batch = 0;
     if (!list->is_recording || !list->allocator || !root || !root->mesh_batch_layout || !records_va)
         return E_INVALIDARG;
+    if (FAILED(hr = d3d12_command_list_get_mesh_batch_view(list, records_va, &records))) return hr;
     alloc.descriptorSetCount = 1;
     alloc.pSetLayouts = &root->mesh_batch_layout;
     if ((alloc.descriptorPool = list->allocator->mesh_batch_pool))
@@ -5391,10 +5419,13 @@ HRESULT vkd3d_bind_mesh_batch(ID3D12GraphicsCommandList *iface, UINT64 records_v
         vr = VK_CALL(vkAllocateDescriptorSets(list->device->vk_device, &alloc, &set));
     }
     if (vr < 0) return hresult_from_vk_result(vr);
-    if (FAILED(hr = d3d12_command_list_write_mesh_batch_view(list, set, 1, 0, records_va))) return hr;
+    if (list->mesh_batch.set)
+        d3d12_command_list_publish_mesh_batch(list);
     VK_CALL(vkCmdBindDescriptorSets(list->vk_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
             root->vk_pipeline_layout, root->mesh_batch_set_index, 1, &set, 0, NULL));
-    list->mesh_batch_set = set;
+    list->mesh_batch.set = set;
+    list->mesh_batch.records = records;
+    list->mesh_batch.populated_views = 0;
     *batch = (UINT64)set;
     return S_OK;
 }
@@ -5402,11 +5433,16 @@ HRESULT vkd3d_bind_mesh_batch(ID3D12GraphicsCommandList *iface, UINT64 records_v
 HRESULT vkd3d_set_mesh_batch_view(ID3D12GraphicsCommandList *iface, UINT64 batch, UINT index, UINT64 va)
 {
     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList6((ID3D12GraphicsCommandList6 *)iface);
+    VkBufferView view;
+    HRESULT hr;
 
-    if (!list->is_recording || !list->allocator || !batch || list->mesh_batch_set != (VkDescriptorSet)batch
+    if (!list->is_recording || !list->allocator || !batch || list->mesh_batch.set != (VkDescriptorSet)batch
             || index >= WINE_D3D12_MESH_BATCH_VIEW_COUNT)
         return E_INVALIDARG;
-    return d3d12_command_list_write_mesh_batch_view(list, (VkDescriptorSet)batch, 0, index, va);
+    if (FAILED(hr = d3d12_command_list_get_mesh_batch_view(list, va, &view))) return hr;
+    list->mesh_batch.views[index] = view;
+    list->mesh_batch.populated_views |= UINT64_C(1) << index;
+    return S_OK;
 }
 
 static void d3d12_command_list_set_root_descriptor(struct d3d12_command_list *list,

@@ -3510,12 +3510,9 @@ static UINT32 emit_buffer_read_word(struct spv_ctx *c, const struct buffer_read_
     return emit_extract(c, c->t_u32, value, 0);
 }
 
-static UINT32 emit_buffer_read(struct spv_ctx *c, struct buffer_read_source *source, UINT8 sbase,
-        UINT32 byte_off_id, bool multiword)
+static void resolve_buffer_read_source(struct spv_ctx *c, struct buffer_read_source *source, UINT8 sbase, bool multiword)
 {
     const struct sgpr_prov *p = (sbase < MAX_SGPRS) ? &c->prov[sbase] : NULL;
-
-    if (source->kind != BUFFER_READ_UNKNOWN) return emit_buffer_read_word(c, source, byte_off_id);
 
     if (p && p->kind == PROV_ROOT_CBV)
     {
@@ -3523,7 +3520,7 @@ static UINT32 emit_buffer_read(struct spv_ctx *c, struct buffer_read_source *sou
         if (cbv)
         {
             *source = (struct buffer_read_source){BUFFER_READ_CBV, cbv};
-            return emit_buffer_read_word(c, source, byte_off_id);
+            return;
         }
     }
     if (p && p->kind == PROV_ROOT_UAV)
@@ -3532,7 +3529,7 @@ static UINT32 emit_buffer_read(struct spv_ctx *c, struct buffer_read_source *sou
         if (uav)
         {
             *source = (struct buffer_read_source){BUFFER_READ_UAV, emit_load(c, c->t_img_buf_uav, uav)};
-            return emit_buffer_read_word(c, source, byte_off_id);
+            return;
         }
     }
     if (p && (p->kind == PROV_HEAP_CBV || p->kind == PROV_HEAP_SRV || p->kind == PROV_HEAP_UAV || p->kind == PROV_DESC_TABLE))
@@ -3640,7 +3637,7 @@ static UINT32 emit_buffer_read(struct spv_ctx *c, struct buffer_read_source *sou
             }
             *source = (struct buffer_read_source){BUFFER_READ_SRV, img};
         }
-        return emit_buffer_read_word(c, source, byte_off_id);
+        return;
     }
 
     /* Root SRV binding (only when provenance explicitly identifies a root SRV) */
@@ -3651,13 +3648,13 @@ static UINT32 emit_buffer_read(struct spv_ctx *c, struct buffer_read_source *sou
         if (c->mesh_batch && !p->binding)
         {
             source->kind = BUFFER_READ_DRAW_ROOT;
-            return emit_buffer_read_word(c, source, byte_off_id);
+            return;
         }
         srv = get_root_var(c, p->binding, 0);
         if (srv)
         {
             *source = (struct buffer_read_source){BUFFER_READ_SRV, emit_load(c, c->t_img_buf_srv, srv)};
-            return emit_buffer_read_word(c, source, byte_off_id);
+            return;
         }
     }
     if (note_zero_fallback(c, XS_GAP_OP_ZERO_BUF_READ) && !c->warned_zero_buf_read && c->prog)
@@ -3688,7 +3685,14 @@ static UINT32 emit_buffer_read(struct spv_ctx *c, struct buffer_read_source *sou
                     pbuf, sbase, wi >> 24, (wi >> 12) & 0xfffu, wi & 0xfffu);
         }
     }
-    return const_u32(c, 0);
+}
+
+static UINT32 emit_buffer_read(struct spv_ctx *c, struct buffer_read_source *source, UINT8 sbase,
+        UINT32 byte_offset, bool multiword)
+{
+    if (source->kind == BUFFER_READ_UNKNOWN) resolve_buffer_read_source(c, source, sbase, multiword);
+    if (source->kind == BUFFER_READ_UNKNOWN) return const_u32(c, 0);
+    return emit_buffer_read_word(c, source, byte_offset);
 }
 
 static UINT32 emit_buffer_read_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_offset)
@@ -8039,6 +8043,76 @@ static bool can_group_buffer_rows(const struct xs_gfx10_inst *in, UINT32 remaini
     return true;
 }
 
+static void emit_scalar_buffer_rows(struct spv_ctx *c, const struct xs_gfx10_inst *in, UINT32 byte_offset)
+{
+    struct buffer_read_source source = {0};
+    UINT32 rows[12], old[12], exec = c->c_true, i, k;
+
+    if ((c->a8_rt_mask & XS_SHADER_BUFFER_EXEC_GUARD) && !c->dpp_lane_mask)
+        exec = load_exec_bool(c);
+    if (exec != c->c_true) resolve_buffer_read_source(c, &source, in->sbase, true);
+    if (source.kind == BUFFER_READ_SRV)
+    {
+        UINT32 active = alloc_id(c), inactive = alloc_id(c), merge = alloc_id(c);
+
+        /* The buffer view and all old register values dominate the
+         * guard. Only the data fetches run in the active lanes. */
+        for (i = 0; i < 3; ++i)
+            for (k = 0; k < 4; ++k)
+                old[4 * i + k] = rd_v_u32(c, in[i].vdata + k);
+        spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
+        spv_put(&c->sec_body, merge);
+        spv_put(&c->sec_body, SpvSelectionControlMaskNone);
+        spv_op(&c->sec_body, SpvOpBranchConditional, 4);
+        spv_put(&c->sec_body, exec);
+        spv_put(&c->sec_body, active);
+        spv_put(&c->sec_body, inactive);
+
+        spv_op(&c->sec_body, SpvOpLabel, 2);
+        spv_put(&c->sec_body, active);
+        for (i = 0; i < ARRAY_SIZE(rows); ++i)
+        {
+            UINT32 offset = i ? emit_binop(c, SpvOpIAdd, c->t_u32, byte_offset, const_u32(c, i * 4)) : byte_offset;
+
+            rows[i] = emit_buffer_read_word(c, &source, offset);
+        }
+        spv_op(&c->sec_body, SpvOpBranch, 2);
+        spv_put(&c->sec_body, merge);
+
+        spv_op(&c->sec_body, SpvOpLabel, 2);
+        spv_put(&c->sec_body, inactive);
+        spv_op(&c->sec_body, SpvOpBranch, 2);
+        spv_put(&c->sec_body, merge);
+
+        spv_op(&c->sec_body, SpvOpLabel, 2);
+        spv_put(&c->sec_body, merge);
+        for (i = 0; i < ARRAY_SIZE(rows); ++i)
+        {
+            UINT32 value = alloc_id(c);
+
+            spv_op(&c->sec_body, SpvOpPhi, 7);
+            spv_put(&c->sec_body, c->t_u32);
+            spv_put(&c->sec_body, value);
+            spv_put(&c->sec_body, rows[i]);
+            spv_put(&c->sec_body, active);
+            spv_put(&c->sec_body, old[i]);
+            spv_put(&c->sec_body, inactive);
+            rows[i] = value;
+        }
+    }
+    else emit_buffer_read_dwords(c, in->sbase, byte_offset, ARRAY_SIZE(rows), rows);
+
+    for (i = 0; i < 3; ++i)
+    {
+        c->cur_pc = in[i].pc_dword;
+        for (k = 0; k < 4; ++k)
+        {
+            if (source.kind == BUFFER_READ_SRV) wr_v_u32_unmasked(c, in[i].vdata + k, rows[4 * i + k]);
+            else wr_v_u32(c, in[i].vdata + k, rows[4 * i + k]);
+        }
+    }
+}
+
 static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, UINT32 remaining)
 {
     UINT32 a, b, d, r, fa, fb, fc;
@@ -10581,16 +10655,7 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
                     && (bp->kind == PROV_HEAP_SRV || (bp->kind == PROV_DESC_TABLE
                     && resolve_table_desc_kind_impl(c, bp->root_slot, bp->static_offset_descs, true) == PROV_HEAP_SRV)))
             {
-                UINT32 rows[12], i;
-
-                /* The three rows share one descriptor and byte base; each dword
-                 * still reads its own wrapping address through the scalar view. */
-                emit_buffer_read_dwords(c, in->sbase, byte_off, ARRAY_SIZE(rows), rows);
-                for (i = 0; i < 3; ++i)
-                {
-                    c->cur_pc = in[i].pc_dword;
-                    for (k = 0; k < 4; ++k) wr_v_u32(c, in[i].vdata + k, rows[i * 4 + k]);
-                }
+                emit_scalar_buffer_rows(c, in, byte_off);
                 return 3;
             }
             else emit_buffer_read_dwords(c, in->sbase, byte_off, n, words);

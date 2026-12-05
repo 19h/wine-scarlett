@@ -494,12 +494,15 @@ static void xs_dump_release_targets(struct xs_device *dev)
     dev->dump_count = dev->dump_seq_next = 0;
 }
 
+static void xs_sched_release_queue(struct xs_cmd_queue *q);
+
 static ULONG WINAPI xs_cq_Release(struct xs_cmd_queue *q)
 {
     ULONG r = (ULONG)InterlockedDecrement(&q->hdr.m_RefCount);
     if (!r)
     {
         UINT i;
+        xs_sched_release_queue(q);
         AcquireSRWLockExclusive(&q->dev->dump_present_lock);
         if (q->dev->dump_owner == q)
         {
@@ -532,13 +535,12 @@ static ULONG WINAPI xs_cq_Release(struct xs_cmd_queue *q)
         if (q->upload_event) CloseHandle(q->upload_event);
         if (q->epoch_fence)
         {
-            if (q->dev->sparse)
-            {
-                EnterCriticalSection(&q->dev->sched_lock);
-                for (i = 0; i < ARRAY_SIZE(q->dev->epoch_queues); ++i)
-                    if (q->dev->epoch_queues[i] == q) q->dev->epoch_queues[i] = NULL;
-                LeaveCriticalSection(&q->dev->sched_lock);
-            }
+            EnterCriticalSection(&q->dev->sched_lock);
+            AcquireSRWLockExclusive(&q->dev->epoch_queues_lock);
+            for (i = 0; i < ARRAY_SIZE(q->dev->epoch_queues); ++i)
+                if (q->dev->epoch_queues[i] == q) q->dev->epoch_queues[i] = NULL;
+            ReleaseSRWLockExclusive(&q->dev->epoch_queues_lock);
+            LeaveCriticalSection(&q->dev->sched_lock);
             ID3D12Fence_Release(q->epoch_fence);
         }
         if (q->host_queue) ID3D12CommandQueue_Release(q->host_queue);
@@ -768,7 +770,8 @@ static void xs_frame_stat(struct xs_cmd_queue *pq)
                     o += snprintf(buf + o, sizeof(buf) - o, " %s_sample=%u", names[k], period);
             }
         }
-        n = dev->epoch_queue_count < (LONG)ARRAY_SIZE(dev->epoch_queues) ? dev->epoch_queue_count : (LONG)ARRAY_SIZE(dev->epoch_queues);
+        AcquireSRWLockShared(&dev->epoch_queues_lock);
+        n = dev->epoch_queue_count;
         for (i = 0; i < n && o < (int)sizeof(buf) - 64; ++i)
         {
             struct xs_cmd_queue *q = dev->epoch_queues[i];
@@ -780,6 +783,7 @@ static void xs_frame_stat(struct xs_cmd_queue *pq)
             if (s || b) o += snprintf(buf + o, sizeof(buf) - o, " gpu_q%ld[t%u]=%.1f(%ld,pend %ld)", (long)i, (UINT)q->m_Type,
                     (double)b * ms, (long)s, (long)q->gp_pending);
         }
+        ReleaseSRWLockShared(&dev->epoch_queues_lock);
         /* Bytes staged for host -> GPU copies; indirect executes clamped by their own dispatch (draw, indexed,
          * dispatch, mesh) / served from a clamp window (command_list.c, "Indirect clamp windows") */
         if (o < (int)sizeof(buf) - 64)
@@ -879,8 +883,10 @@ static void xs_queue_dump_op_timing(struct xs_cmd_queue *q, struct xs_cmd_list *
 UINT64 xs_device_gpu_safe_epoch(struct xs_device *dev)
 {
     UINT64 safe = (UINT64)__atomic_load_n(&dev->submit_epoch, __ATOMIC_ACQUIRE);
-    LONG i, n = dev->epoch_queue_count < (LONG)ARRAY_SIZE(dev->epoch_queues) ? dev->epoch_queue_count : (LONG)ARRAY_SIZE(dev->epoch_queues);
-    for (i = 0; i < n; ++i)
+    LONG i;
+
+    AcquireSRWLockShared(&dev->epoch_queues_lock);
+    for (i = 0; i < dev->epoch_queue_count; ++i)
     {
         struct xs_cmd_queue *q = dev->epoch_queues[i];
         UINT64 done, last;
@@ -889,6 +895,7 @@ UINT64 xs_device_gpu_safe_epoch(struct xs_device *dev)
         if (done >= last) continue;
         if (done < safe) safe = done;
     }
+    ReleaseSRWLockShared(&dev->epoch_queues_lock);
     return safe;
 }
 
@@ -1153,8 +1160,8 @@ static void xs_queue_defer_writes(struct xs_cmd_queue *q, struct xs_cmd_list *co
  * xs_cl_cut). A piece is sent when the waits standing before it hold: the value in title memory compares true, or
  * a piece already sent (still in flight) will write a value that does - host order then guarantees the rest. What
  * cannot be sent is held in the queue's line, with everything the queue is given afterwards (pieces, fence
- * signals), and the lines are looked at again after every submission, when a value lands, and every millisecond
- * (the CPU may write a value). So that nothing can stand for ever: a present sends what the presenting queue holds
+ * signals). Submissions and fence completions wake the scheduler. Waits on guest memory still poll because
+ * the CPU can write the value directly. So that nothing can stand for ever: a present sends what the presenting queue holds
  * and what other queues have held for a whole frame, and anything held longer than XS_HOLD_MAX_MS (default 1000)
  * is sent. The counts are on the FRAME_T line (waits, cuts, held, released by value / flight / present / age).
  * XS_NO_WAITS=1: waits are ignored, as before. */
@@ -1171,6 +1178,8 @@ struct xs_held
     struct xs_dwrite           *dw;
     struct xs_readback         *rb;
     ID3D12Fence                *host_fence;  /* signal / fence wait: a reference is held */
+    HANDLE                      fence_event; /* armed completion callback's wake target */
+    LONG                        fence_reached;
     UINT64                      fence_val;
     ULONGLONG                   since_ms;
     UINT64                      since_frame;
@@ -1435,6 +1444,41 @@ static void xs_cq_held_append(struct xs_cmd_queue *q, struct xs_held *h)
     InterlockedIncrement(&q->dev->sched_held);
 }
 
+static PFN_vkd3d_fence_set_completion_callback xs_set_fence_callback;
+
+static BOOL CALLBACK xs_load_fence_callback(INIT_ONCE *once, void *param, void **context)
+{
+    xs_set_fence_callback = (void *)GetProcAddress(GetModuleHandleW(L"wined3d.dll"),
+            "vkd3d_fence_set_completion_callback");
+    return TRUE;
+}
+
+static HRESULT xs_sched_fence_completed(HANDLE cookie)
+{
+    struct xs_held *h = (void *)cookie;
+
+    InterlockedExchange(&h->fence_reached, 1);
+    SetEvent(h->fence_event);
+    return S_OK;
+}
+
+static bool xs_sched_fence_ready(struct xs_device *dev, struct xs_held *h)
+{
+    static INIT_ONCE init = INIT_ONCE_STATIC_INIT;
+    HRESULT hr;
+
+    if (h->fence_event) return ReadAcquire(&h->fence_reached) != 0;
+    if (dev->sched_event && InitOnceExecuteOnce(&init, xs_load_fence_callback, NULL, NULL) && xs_set_fence_callback)
+    {
+        h->fence_event = dev->sched_event;
+        hr = xs_set_fence_callback(h->host_fence, h->fence_val, h, xs_sched_fence_completed, TRUE);
+        if (hr == S_OK) return ReadAcquire(&h->fence_reached) != 0;
+        h->fence_event = NULL;
+        if (hr == S_FALSE) return true;
+    }
+    return ID3D12Fence_GetCompletedValue(h->host_fence) >= h->fence_val;
+}
+
 static void xs_cq_held_pop(struct xs_cmd_queue *q)
 {
     struct xs_held *h = q->held_head;
@@ -1444,6 +1488,7 @@ static void xs_cq_held_pop(struct xs_cmd_queue *q)
     q->held_count--;
     InterlockedDecrement(&q->dev->sched_held);
     if (h->recording) xs_device_put_host_list(q->dev, h->recording);
+    if (h->fence_event) xs_set_fence_callback(h->host_fence, h->fence_val, h, xs_sched_fence_completed, FALSE);
     if (h->host_fence) ID3D12Fence_Release(h->host_fence);
     HeapFree(GetProcessHeap(), 0, h);
 }
@@ -1561,8 +1606,7 @@ static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs
                 }
                 if (h->kind == XS_HELD_FENCE_WAIT)
                 {
-                    if (!forced_present && !forced_age && h->host_fence
-                            && ID3D12Fence_GetCompletedValue(h->host_fence) < h->fence_val)
+                    if (!forced_present && !forced_age && h->host_fence && !xs_sched_fence_ready(dev, h))
                         break;
                     xs_cq_held_pop(q);
                     progress = true;
@@ -1648,18 +1692,66 @@ static void xs_sched_flush_locked(struct xs_device *dev)
     xs_sched_pump_locked(dev, 0, NULL);
 }
 
+static void xs_sched_release_queue(struct xs_cmd_queue *q)
+{
+    struct xs_held *h;
+
+    EnterCriticalSection(&q->dev->sched_lock);
+    if (q->held_head)
+    {
+        for (h = q->held_head; h; h = h->next) h->deferred = false;
+        xs_sched_pump_locked(q->dev, 0, NULL);
+        while (q->held_head) xs_cq_held_pop(q);
+    }
+    LeaveCriticalSection(&q->dev->sched_lock);
+}
+
+static DWORD xs_sched_timeout_locked(struct xs_device *dev)
+{
+    ULONGLONG now = GetTickCount64(), max_ms = xs_hold_max_ms();
+    DWORD timeout = INFINITE;
+    LONG i;
+
+    for (i = 0; i < dev->epoch_queue_count; ++i)
+    {
+        struct xs_cmd_queue *q = dev->epoch_queues[i];
+        ULONGLONG elapsed;
+
+        if (!q || !q->held_head) continue;
+        if (!q->held_head->fence_event) return 1;
+        elapsed = now - q->held_head->since_ms;
+        timeout = min(timeout, elapsed < max_ms ? (DWORD)(max_ms - elapsed) : 1);
+    }
+    return timeout;
+}
+
 static DWORD WINAPI xs_sched_thread_proc(void *arg)
 {
     struct xs_device *dev = arg;
+    DWORD timeout = INFINITE;
+
     for (;;)
     {
-        WaitForSingleObject(dev->sched_event, dev->sched_held ? 1 : INFINITE);
-        if (!dev->sched_held) continue;
+        WaitForSingleObject(dev->sched_event, timeout);
+        if (ReadAcquire(&dev->sched_stop)) break;
         EnterCriticalSection(&dev->sched_lock);
-        xs_sched_pump_locked(dev, 0, NULL);
+        if (dev->sched_held) xs_sched_pump_locked(dev, 0, NULL);
+        timeout = dev->sched_held ? xs_sched_timeout_locked(dev) : INFINITE;
         LeaveCriticalSection(&dev->sched_lock);
     }
     return 0;
+}
+
+void xs_device_stop_scheduler(struct xs_device *dev)
+{
+    if (dev->sched_thread)
+    {
+        InterlockedExchange(&dev->sched_stop, 1);
+        SetEvent(dev->sched_event);
+        WaitForSingleObject(dev->sched_thread, INFINITE);
+        CloseHandle(dev->sched_thread);
+    }
+    if (dev->sched_event) CloseHandle(dev->sched_event);
 }
 
 /* something is held: make sure somebody looks at the lines again. dev->sched_lock is held. */
@@ -2807,9 +2899,19 @@ HRESULT xs_cmd_queue_create(struct xs_device *dev, const D3D12_COMMAND_QUEUE_DES
     if (SUCCEEDED(ID3D12Device2_CreateFence(dev->host_dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence,
             (void **)&q->epoch_fence)))
     {
-        LONG n = InterlockedIncrement(&dev->epoch_queue_count) - 1;
-        if (n < (LONG)ARRAY_SIZE(dev->epoch_queues)) dev->epoch_queues[n] = q;
+        LONG n;
+
+        EnterCriticalSection(&dev->sched_lock);
+        AcquireSRWLockExclusive(&dev->epoch_queues_lock);
+        for (n = 0; n < dev->epoch_queue_count && dev->epoch_queues[n]; ++n) {}
+        if (n < (LONG)ARRAY_SIZE(dev->epoch_queues))
+        {
+            dev->epoch_queues[n] = q;
+            if (n == dev->epoch_queue_count) ++dev->epoch_queue_count;
+        }
         else { ID3D12Fence_Release(q->epoch_fence); q->epoch_fence = NULL; }
+        ReleaseSRWLockExclusive(&dev->epoch_queues_lock);
+        LeaveCriticalSection(&dev->sched_lock);
     }
     InitializeCriticalSection(&q->gp_lock);
     if (q->epoch_fence && xs_gpu_prof_enabled()

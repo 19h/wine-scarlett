@@ -9227,39 +9227,53 @@ NTSTATUS gameos_query_grouped_watch_plan( struct gameos_watch_plan *plan, ULONG 
     return STATUS_SUCCESS;
 }
 
-/* Probe short runs of sparse aliases together. The probe never resets a
- * PTE, including in the gaps. A dirty interval still uses the normal
- * reset query, which also collects writes made since the probe. */
+/* Probe sparse aliases together without resetting any PTEs in the gaps.
+ * Nearby intervals in one reservation can use the written-only query.
+ * Across reservations, only a fully covered clean
+ * WPALLOWED interval can skip the exact reset. */
 static void gameos_probe_sparse_watches( const struct gameos_watch_batch *batch,
         ULONG first, const UINT_PTR *allocations, BOOL *probe_clean )
 {
 #ifdef USE_UFFD_WRITEWATCH
     struct page_region regions[128];
+    struct pm_scan_arg arg = {.size = sizeof(arg), .vec = (UINT_PTR)regions, .vec_len = ARRAY_SIZE(regions)};
     ULONG i, j;
 
     for (i = first; i < batch->requested; i = j)
     {
         UINT64 start = batch->intervals[i].start;
-        struct pm_scan_arg arg = {.size = sizeof(arg), .vec = (UINT_PTR)regions, .vec_len = ARRAY_SIZE(regions),
-                .flags = PM_SCAN_CHECK_WPASYNC, .category_mask = PAGE_IS_WRITTEN, .return_mask = PAGE_IS_WRITTEN};
+        BOOL short_span = TRUE;
         int count, p = 0;
         ULONG k;
 
         j = i + 1;
         if (!allocations[i]) continue;
-        while (j < batch->requested && allocations[j] == allocations[i]
-                && batch->intervals[j].start >= batch->intervals[j - 1].end
-                && batch->intervals[j].start - batch->intervals[j - 1].end <= GAMEOS_PHYS_PAGE_SIZE
-                && batch->intervals[j].end - start <= 4 * 1024 * 1024) ++j;
+        while (j < batch->requested && allocations[j])
+        {
+            const struct gameos_watch_interval *iv = &batch->intervals[j];
+            UINT64 prev_end = batch->intervals[j - 1].end;
+            BOOL same_allocation = allocations[j] == allocations[j - 1];
+            BOOL checked = short_span && same_allocation;
+
+            if (iv->start < prev_end || iv->start - prev_end > (same_allocation ? GAMEOS_PHYS_PAGE_SIZE : 1024 * 1024)
+                    || iv->end - start > (checked ? 4 * 1024 * 1024 : 8 * 1024 * 1024)) break;
+            short_span = checked;
+            ++j;
+        }
         if (j == i + 1) continue;
         arg.start = start;
         arg.end = batch->intervals[j - 1].end;
+        arg.flags = short_span ? PM_SCAN_CHECK_WPASYNC : 0;
+        arg.category_mask = short_span ? PAGE_IS_WRITTEN : PAGE_IS_WPALLOWED;
+        arg.return_mask = short_span ? PAGE_IS_WRITTEN : PAGE_IS_WPALLOWED | PAGE_IS_WRITTEN;
         count = ioctl( pagemap_fd, PAGEMAP_SCAN, &arg );
-        if (count < 0 || arg.walk_end != arg.end) continue;
+        if (count < 0 || (short_span && arg.walk_end != arg.end)) continue;
         for (k = i; k < j; ++k)
         {
             while (p < count && regions[p].end <= batch->intervals[k].start) ++p;
-            probe_clean[k] = p == count || regions[p].start >= batch->intervals[k].end;
+            if (short_span) probe_clean[k] = p == count || regions[p].start >= batch->intervals[k].end;
+            else probe_clean[k] = p < count && regions[p].categories == PAGE_IS_WPALLOWED
+                    && regions[p].start <= batch->intervals[k].start && regions[p].end >= batch->intervals[k].end;
         }
     }
 #endif

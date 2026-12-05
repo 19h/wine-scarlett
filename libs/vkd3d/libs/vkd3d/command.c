@@ -3444,8 +3444,11 @@ static void d3d12_command_list_update_descriptor_tables(struct d3d12_command_lis
     {
         if (!(rs->descriptor_table_mask & ((uint64_t)1 << i)))
             continue;
-        offsets[j++] = d3d12_command_list_bind_descriptor_table(list, bindings, i,
+        offsets[j] = d3d12_command_list_bind_descriptor_table(list, bindings, i,
                 cbv_srv_uav_heap, sampler_heap);
+        if (bindings->scarlett_descriptor_tables && bindings->guest_descriptor_tables[i])
+            offsets[j] = bindings->guest_descriptor_tables[i] - 1;
+        ++j;
     }
     if (j)
     {
@@ -3546,14 +3549,30 @@ static void d3d12_command_list_update_heap_descriptors(struct d3d12_command_list
     struct d3d12_descriptor_heap *cbv_srv_uav_heap = NULL, *sampler_heap = NULL;
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
     const struct d3d12_root_signature *rs = bindings->root_signature;
+    bool scarlett_descriptor_tables = list->state && list->state->scarlett_descriptor_tables;
 
     if (!rs)
         return;
 
+    if (bindings->scarlett_descriptor_tables != scarlett_descriptor_tables)
+    {
+        bindings->scarlett_descriptor_tables = scarlett_descriptor_tables;
+        bindings->descriptor_table_dirty_mask |= bindings->descriptor_table_active_mask & rs->descriptor_table_mask;
+        TRACE("List %p uses %s descriptor table bases.\n", list, scarlett_descriptor_tables ? "Scarlett" : "host");
+    }
     if (bindings->descriptor_table_dirty_mask || bindings->push_descriptor_dirty_mask)
         d3d12_command_list_prepare_descriptors(list, bind_point);
     if (bindings->descriptor_table_dirty_mask)
+    {
+        struct vkd3d_pipeline_bindings *other = &list->pipeline_bindings[bind_point == VKD3D_PIPELINE_BIND_POINT_COMPUTE
+                ? VKD3D_PIPELINE_BIND_POINT_GRAPHICS : VKD3D_PIPELINE_BIND_POINT_COMPUTE];
+
         d3d12_command_list_update_descriptor_tables(list, bindings, &cbv_srv_uav_heap, &sampler_heap);
+        /* Table offsets are pushed for all stages. Restore the other bind
+         * point's offsets before it runs with a different addressing mode. */
+        if (other->scarlett_descriptor_tables != bindings->scarlett_descriptor_tables && other->root_signature)
+            other->descriptor_table_dirty_mask |= other->descriptor_table_active_mask & other->root_signature->descriptor_table_mask;
+    }
     bindings->descriptor_table_dirty_mask = 0;
 
     d3d12_command_list_update_push_descriptors(list, bind_point);
@@ -4983,7 +5002,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetGraphicsRootSignature(ID3D12
 }
 
 static void d3d12_command_list_set_descriptor_table(struct d3d12_command_list *list,
-        enum vkd3d_pipeline_bind_point bind_point, unsigned int index, D3D12_GPU_DESCRIPTOR_HANDLE base_descriptor)
+        enum vkd3d_pipeline_bind_point bind_point, unsigned int index, D3D12_GPU_DESCRIPTOR_HANDLE base_descriptor,
+        uint32_t guest_offset)
 {
     struct vkd3d_pipeline_bindings *bindings = &list->pipeline_bindings[bind_point];
     const struct d3d12_root_signature *root_signature = bindings->root_signature;
@@ -4995,7 +5015,7 @@ static void d3d12_command_list_set_descriptor_table(struct d3d12_command_list *l
     VKD3D_ASSERT(index < ARRAY_SIZE(bindings->descriptor_tables));
     desc = d3d12_desc_from_gpu_handle(base_descriptor);
 
-    if (bindings->descriptor_tables[index] == desc)
+    if (bindings->descriptor_tables[index] == desc && bindings->guest_descriptor_tables[index] == guest_offset)
         return;
 
     descriptor_heap = d3d12_desc_get_descriptor_heap(desc);
@@ -5009,6 +5029,7 @@ static void d3d12_command_list_set_descriptor_table(struct d3d12_command_list *l
     command_list_add_descriptor_heap(list, descriptor_heap);
 
     bindings->descriptor_tables[index] = desc;
+    bindings->guest_descriptor_tables[index] = guest_offset;
     bindings->descriptor_table_dirty_mask |= (uint64_t)1 << index;
     bindings->descriptor_table_active_mask |= (uint64_t)1 << index;
 }
@@ -5022,7 +5043,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetComputeRootDescriptorTable(I
             iface, root_parameter_index, debug_gpu_handle(base_descriptor));
 
     d3d12_command_list_set_descriptor_table(list, VKD3D_PIPELINE_BIND_POINT_COMPUTE,
-            root_parameter_index, base_descriptor);
+            root_parameter_index, base_descriptor, 0);
 }
 
 static void STDMETHODCALLTYPE d3d12_command_list_SetGraphicsRootDescriptorTable(ID3D12GraphicsCommandList6 *iface,
@@ -5034,7 +5055,17 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetGraphicsRootDescriptorTable(
             iface, root_parameter_index, debug_gpu_handle(base_descriptor));
 
     d3d12_command_list_set_descriptor_table(list, VKD3D_PIPELINE_BIND_POINT_GRAPHICS,
-            root_parameter_index, base_descriptor);
+            root_parameter_index, base_descriptor, 0);
+}
+
+void CDECL d3d12_command_list_set_scarlett_descriptor_table(ID3D12GraphicsCommandList *iface,
+        BOOL compute, UINT index, D3D12_GPU_DESCRIPTOR_HANDLE handle, UINT guest_index)
+{
+    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList6((ID3D12GraphicsCommandList6 *)iface);
+
+    d3d12_command_list_set_descriptor_table(list,
+            compute ? VKD3D_PIPELINE_BIND_POINT_COMPUTE : VKD3D_PIPELINE_BIND_POINT_GRAPHICS,
+            index, handle, guest_index + 1);
 }
 
 static void d3d12_command_list_set_root_constants(struct d3d12_command_list *list,

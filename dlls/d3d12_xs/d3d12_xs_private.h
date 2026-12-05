@@ -928,6 +928,7 @@ struct xs_device
     ID3D12PipelineState *indirect_batch_pso;
     UINT indirect_batch_source_size;
     ID3D12CommandSignature *mesh_merge_signature;
+    ID3D12CommandSignature *compute_batch_signature;
     HRESULT (CDECL *create_mesh_merge_root)(ID3D12Device *, const D3D12_ROOT_SIGNATURE_DESC *, ID3D12RootSignature **, UINT *);
     HRESULT (CDECL *bind_mesh_merge)(ID3D12GraphicsCommandList *, UINT64, UINT64 *);
     HRESULT (CDECL *set_mesh_merge_view)(ID3D12GraphicsCommandList *, UINT64, UINT, UINT64);
@@ -1165,6 +1166,8 @@ struct xs_root_sig
     SIZE_T                      orig_blob_size;
     ID3D12RootSignature        *mesh_merge_rs;
     UINT                       mesh_merge_set, mesh_merge_srv, mesh_merge_dwords;
+    ID3D12RootSignature        *compute_batch_rs;
+    UINT                       compute_batch_dwords;
 };
 
 struct xs_shader_blob
@@ -1233,6 +1236,7 @@ struct xs_pso
     CRITICAL_SECTION                 compile_lock;
     bool                             indirect_read_only;
     ID3D12PipelineState             *mesh_merge_pso;
+    ID3D12PipelineState             *compute_batch_pso;
 };
 C_ASSERT(offsetof(struct xs_pso, m_Packet) == 0x10);
 
@@ -1474,6 +1478,14 @@ struct xs_cmd_list
     UINT64                       mesh_merge_tables;
     UINT                         mesh_merge_heap_mask;
     UINT                         mesh_merge_runs, mesh_merge_appended;
+    struct
+    {
+        D3D12_DISPATCH_ARGUMENTS *args;
+        UINT32 *records;
+        const struct xs_pso *pso;
+        UINT groups;
+    } compute_batch;
+    UINT64                       compute_batch_tables;
     UINT64                       noted_mirror_tables[4]; /* table certificates already recorded on this list */
     struct xs_host_list         *host_recording; /* owns host_cl */
 };

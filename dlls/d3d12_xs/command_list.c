@@ -824,9 +824,10 @@ static void xs_cl_restore_graphics_root_state(struct xs_cmd_list *cl)
     xs_cl_invalidate_gfx_root_args(cl);
     if (!cl->host_cl || !rs || !rs->host_rs) return;
     /* A repeated signature bind preserves host arguments. Force their
-     * invalidation before replaying the guest state. */
-    ID3D12GraphicsCommandList6_SetGraphicsRootSignature(cl->host_cl, NULL);
+     * invalidation before replaying the guest state if it is still bound. */
+    if (!cl->gfx_counted_root_bound) ID3D12GraphicsCommandList6_SetGraphicsRootSignature(cl->host_cl, NULL);
     ID3D12GraphicsCommandList6_SetGraphicsRootSignature(cl->host_cl, rs->host_rs);
+    cl->gfx_counted_root_bound = false;
     lim = rs->num_params < 64u ? rs->num_params : 64u;
     for (i = 0; i < lim; ++i)
     {
@@ -1125,6 +1126,7 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
     xs_cl_invalidate_gfx_root_args(cl);
     cl->gfx_roots_clobbered = false;
     cl->cmp_roots_clobbered = false;
+    cl->gfx_counted_root_bound = false;
     memset(cl->gfx_user_data, 0, sizeof(cl->gfx_user_data));
     memset(cl->cmp_user_data, 0, sizeof(cl->cmp_user_data));
     cl->gfx_guest_tables = cl->cmp_guest_tables = 0;
@@ -1167,6 +1169,9 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
 static void WINAPI xs_cl_ClearState(struct xs_cmd_list *cl, struct xs_pso *pso)
 {
     xs_cl_eiw_close(cl);
+    if (cl->gfx_counted_root_bound && cl->host_cl && cl->cur_gfx_rs)
+        ID3D12GraphicsCommandList6_SetGraphicsRootSignature(cl->host_cl, cl->cur_gfx_rs->host_rs);
+    cl->gfx_counted_root_bound = false;
     cl->cur_pso = pso;
     cl->cur_gfx_rs = NULL;
     cl->cur_cmp_rs = NULL;
@@ -2578,6 +2583,7 @@ static void xs_cl_restore_after_twin_pass(struct xs_cmd_list *cl)
 
     if (cl->cur_gfx_rs && cl->cur_gfx_rs->host_rs)
         ID3D12GraphicsCommandList6_SetGraphicsRootSignature(cl->host_cl, cl->cur_gfx_rs->host_rs);
+    cl->gfx_counted_root_bound = false;
     if (cl->cur_gfx_rs) cl->gfx_roots_clobbered = true;
     if (cl->cur_cmp_rs) cl->cmp_roots_clobbered = true;
     cl->bound_host_pso = NULL;
@@ -3048,6 +3054,7 @@ static void WINAPI xs_cl_ExecuteBundle(struct xs_cmd_list *cl, struct xs_cmd_lis
     if (b) xs_cl_sref_merge(cl, b); /* the bundle's table binds are read when cl runs */
     if (cl->host_cl && b && b->host_cl)
     {
+        if (cl->gfx_counted_root_bound) xs_cl_prepare_graphics_roots(cl);
         xs_cl_invalidate_gfx_root_args(cl);
         ID3D12GraphicsCommandList6_ExecuteBundle(cl->host_cl, (ID3D12GraphicsCommandList *)b->host_cl);
     }
@@ -3250,7 +3257,7 @@ static void WINAPI xs_cl_SetGraphicsRootSignature(struct xs_cmd_list *cl, struct
 {
     if (cl->cur_gfx_rs == rs)
     {
-        if (cl->gfx_roots_clobbered && !cl->mesh_merge.count)
+        if (cl->gfx_roots_clobbered && !cl->gfx_counted_root_bound)
         {
             xs_cl_restore_graphics_root_state(cl);
             cl->gfx_roots_clobbered = false;
@@ -3259,6 +3266,9 @@ static void WINAPI xs_cl_SetGraphicsRootSignature(struct xs_cmd_list *cl, struct
     }
     cl->cur_gfx_rs = rs;
     xs_cl_close_mesh_merge(cl);
+    if (cl->gfx_counted_root_bound && cl->host_cl && (!rs || !rs->host_rs))
+        ID3D12GraphicsCommandList6_SetGraphicsRootSignature(cl->host_cl, NULL);
+    cl->gfx_counted_root_bound = false;
     cl->mesh_merge_tables = 0;
     xs_cl_invalidate_gfx_root_args(cl);
     memset(cl->gfx_root_kind, 0, sizeof(cl->gfx_root_kind));
@@ -3463,7 +3473,7 @@ static void WINAPI xs_cl_SetGraphicsRootDescriptorTable(struct xs_cmd_list *cl, 
                 cl->mesh_merge_tables |= 1ull << idx;
             else cl->mesh_merge_tables &= ~(1ull << idx);
         }
-        if (cl->host_cl && !cl->mesh_merge.count
+        if (cl->host_cl && !cl->gfx_counted_root_bound
                 && (!xs_cl_same_gfx_view(cl, idx, 1, hh.ptr) || previous_guest != guest_index))
             xs_cl_set_host_table(cl, FALSE, idx, hh, guest_index);
     }
@@ -3483,7 +3493,7 @@ static void WINAPI xs_cl_SetGraphicsRoot32BitConstant(struct xs_cmd_list *cl, UI
     record_user_data_const(cl->cur_gfx_rs, cl->gfx_user_data, &cl->gfx_ud_dirty, idx, off, 1, &data);
     if (idx < 64) cl->gfx_root_kind[idx] = 2;
     if (cl->cur_cmp_rs) cl->cmp_roots_clobbered = true;
-    if (cl->host_cl && !cl->mesh_merge.count && !xs_cl_same_gfx_constants(cl, idx, off, 1, &data))
+    if (cl->host_cl && !cl->gfx_counted_root_bound && !xs_cl_same_gfx_constants(cl, idx, off, 1, &data))
         ID3D12GraphicsCommandList6_SetGraphicsRoot32BitConstant(cl->host_cl, idx, data, off);
 }
 
@@ -3503,7 +3513,7 @@ static void WINAPI xs_cl_SetGraphicsRoot32BitConstants(struct xs_cmd_list *cl, U
     record_user_data_const(cl->cur_gfx_rs, cl->gfx_user_data, &cl->gfx_ud_dirty, idx, off, n, (const UINT32 *)d);
     if (idx < 64) cl->gfx_root_kind[idx] = 2;
     if (cl->cur_cmp_rs) cl->cmp_roots_clobbered = true;
-    if (cl->host_cl && !cl->mesh_merge.count && !xs_cl_same_gfx_constants(cl, idx, off, n, d))
+    if (cl->host_cl && !cl->gfx_counted_root_bound && !xs_cl_same_gfx_constants(cl, idx, off, n, d))
         ID3D12GraphicsCommandList6_SetGraphicsRoot32BitConstants(cl->host_cl, idx, n, d, off);
 }
 
@@ -3522,7 +3532,7 @@ static void WINAPI xs_cl_SetGraphicsRootCBV(struct xs_cmd_list *cl, UINT idx, D3
     xs_rec_cl = cl;
     record_user_data_u64(cl->cur_gfx_rs, cl->gfx_user_data, &cl->gfx_ud_dirty, idx, hva);
     if (idx < 64) { cl->gfx_root_kind[idx] = 3; cl->gfx_root_val[idx] = hva; }
-    if (cl->host_cl && !xs_cl_same_gfx_view(cl, idx, 3, hva))
+    if (cl->host_cl && !cl->gfx_counted_root_bound && !xs_cl_same_gfx_view(cl, idx, 3, hva))
         ID3D12GraphicsCommandList6_SetGraphicsRootConstantBufferView(cl->host_cl, idx, hva);
 }
 
@@ -3559,7 +3569,7 @@ static void WINAPI xs_cl_SetGraphicsRootSRV(struct xs_cmd_list *cl, UINT idx, D3
     }
     record_user_data_u64(cl->cur_gfx_rs, cl->gfx_user_data, &cl->gfx_ud_dirty, idx, hva);
     if (idx < 64) { cl->gfx_root_kind[idx] = 4; cl->gfx_root_val[idx] = hva; }
-    if (cl->host_cl && !cl->mesh_merge.count && !xs_cl_same_gfx_view(cl, idx, 4, hva))
+    if (cl->host_cl && !cl->gfx_counted_root_bound && !xs_cl_same_gfx_view(cl, idx, 4, hva))
         ID3D12GraphicsCommandList6_SetGraphicsRootShaderResourceView(cl->host_cl, idx, hva);
 }
 
@@ -3590,7 +3600,7 @@ static void WINAPI xs_cl_SetGraphicsRootUAV(struct xs_cmd_list *cl, UINT idx, D3
     xs_rec_cl = cl;
     record_user_data_u64(cl->cur_gfx_rs, cl->gfx_user_data, &cl->gfx_ud_dirty, idx, hva);
     if (idx < 64) { cl->gfx_root_kind[idx] = 5; cl->gfx_root_val[idx] = hva; }
-    if (cl->host_cl && !xs_cl_same_gfx_view(cl, idx, 5, hva))
+    if (cl->host_cl && !cl->gfx_counted_root_bound && !xs_cl_same_gfx_view(cl, idx, 5, hva))
         ID3D12GraphicsCommandList6_SetGraphicsRootUnorderedAccessView(cl->host_cl, idx, hva);
 }
 
@@ -3984,7 +3994,7 @@ static bool xs_cl_emit_mesh_merge(struct xs_cmd_list *cl, ID3D12PipelineState *p
     records = count + 256 / sizeof(UINT32);
     memcpy(records, snapshot, rs->mesh_merge_dwords * sizeof(UINT32));
 
-    ID3D12GraphicsCommandList6_SetGraphicsRootSignature(cl->host_cl, rs->mesh_merge_rs);
+    if (!cl->gfx_counted_root_bound) ID3D12GraphicsCommandList6_SetGraphicsRootSignature(cl->host_cl, rs->mesh_merge_rs);
     for (i = 0; i < rs->num_params; ++i)
     {
         if (cl->gfx_root_kind[i] == 1)
@@ -4012,7 +4022,10 @@ static bool xs_cl_emit_mesh_merge(struct xs_cmd_list *cl, ID3D12PipelineState *p
         cl->mesh_merge.token = token;
         ++cl->mesh_merge_runs;
     }
-    ID3D12GraphicsCommandList6_SetGraphicsRootSignature(cl->host_cl, rs->host_rs);
+    /* A later counted group uses the same layout. Ordinary work restores
+     * the guest root signature and arguments from the shadow state. */
+    cl->gfx_counted_root_bound = SUCCEEDED(hr);
+    if (!cl->gfx_counted_root_bound) ID3D12GraphicsCommandList6_SetGraphicsRootSignature(cl->host_cl, rs->host_rs);
     cl->gfx_roots_clobbered = true;
     return SUCCEEDED(hr);
 }
@@ -4999,6 +5012,7 @@ static void xs_cl_replay_state(struct xs_cmd_list *cl)
 {
     ID3D12DescriptorHeap *heaps[2];
     UINT n = 0, i;
+    cl->gfx_counted_root_bound = false;
     if (!cl->host_cl) return;
     xs_cl_invalidate_gfx_root_args(cl);
     if (cl->bound_srv_heap && cl->bound_srv_heap->host_heap) heaps[n++] = cl->bound_srv_heap->host_heap;

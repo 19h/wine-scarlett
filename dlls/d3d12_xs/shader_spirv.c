@@ -253,10 +253,10 @@ struct spv_ctx
     UINT32 main_fn_id;
 
     /* Cached helper function types & IDs (emitted lazily into sec_funcs) */
-    UINT32 t_fn_f32_2, t_fn_f32_3, t_fn_buf_load1, t_fn_buf_load4, t_fn_buf_store;
+    UINT32 t_fn_f32_2, t_fn_f32_3, t_fn_buf_load1[2], t_fn_buf_load4, t_fn_buf_store;
     UINT32 t_fn_img_load, t_fn_img_store;
     UINT32 fn_mul_legacy, fn_min_f32, fn_max_f32, fn_med3_f32;
-    UINT32 fn_buf_load1[2][2]; /* [SRV or UAV][32-bit or D16 result] */
+    UINT32 fn_buf_load1[2][2][2]; /* [SRV or UAV][32-bit or D16 result][byte offset or index only] */
     UINT32 fn_buf_load4[2], fn_buf_store[2]; /* [0]=SRV/normal, [1]=UAV/d16 */
     UINT32 fn_img_load[2][8], fn_img_store[2][8]; /* [is_uav][eff_dim], [is_d16][eff_dim] */
 
@@ -3805,30 +3805,39 @@ static UINT32 emit_typed_buffer_slot(struct spv_ctx *c, UINT32 primary, UINT32 m
     return emit_triop(c, SpvOpSelect, c->t_u32, use_primary, primary, twin);
 }
 
-/* Hardware typed-buffer twin 1-channel load helper for MUBUF buffer_load_format_x / d16_x:
- *   signature: (heap_idx, elem_idx, byte_off, slot_meta) -> u32
- *   tclass = slot_meta >> 30: 0=raw (host_idx at byte_off>>2), 1=FLOAT/UNORM/SNORM/SRGB, 2=UINT, 3=SINT (twin at elem_idx). */
-static UINT32 ensure_fn_buf_load1(struct spv_ctx *c, bool is_uav, bool d16)
+static UINT32 emit_raw_buffer_coord(struct spv_ctx *c, UINT32 elem, UINT32 byte_off, UINT32 meta)
 {
-    UINT32 *cached = &c->fn_buf_load1[is_uav][d16];
+    if (!byte_off)
+    {
+        UINT32 stride = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, meta, const_u32(c, 0x3fffu));
+        UINT32 nonzero = emit_binop(c, SpvOpINotEqual, c->t_bool, stride, const_u32(c, 0));
+        UINT32 sub = emit_triop(c, SpvOpBitFieldUExtract, c->t_u32, meta, const_u32(c, 14), const_u32(c, 2));
+        stride = emit_triop(c, SpvOpSelect, c->t_u32, nonzero, stride, const_u32(c, 4));
+        byte_off = emit_binop(c, SpvOpIAdd, c->t_u32, emit_binop(c, SpvOpIMul, c->t_u32, elem, stride), sub);
+    }
+    return emit_bitcast(c, c->t_i32, emit_binop(c, SpvOpShiftRightLogical, c->t_u32, byte_off, const_u32(c, 2)));
+}
+
+/* Indexed loads without a separate byte offset can defer raw view addressing
+ * until the format is known. Typed views use the original element index. */
+static UINT32 ensure_fn_buf_load1(struct spv_ctx *c, bool is_uav, bool d16, bool index_only)
+{
+    UINT32 *cached = &c->fn_buf_load1[is_uav][d16][index_only];
 
     if (!*cached)
     {
         struct spv_buf saved;
-        UINT32 fn, p_heap, p_elem, p_bo, p_meta, lbl_entry, lbl_m;
+        UINT32 fn, p_heap, p_elem, p_bo, p_meta, lbl_entry, lbl_m, i;
         UINT32 tclass, twin_slot, elem_i32, raw_i32, res;
         UINT32 arr_u32, arr_f32, arr_i32, arr_raw;
+        UINT32 *fn_type = &c->t_fn_buf_load1[index_only];
 
-        if (!c->t_fn_buf_load1)
+        if (!*fn_type)
         {
-            c->t_fn_buf_load1 = alloc_id(c);
-            spv_op(&c->sec_types, SpvOpTypeFunction, 7);
-            spv_put(&c->sec_types, c->t_fn_buf_load1);
-            spv_put(&c->sec_types, c->t_u32);
-            spv_put(&c->sec_types, c->t_u32);
-            spv_put(&c->sec_types, c->t_u32);
-            spv_put(&c->sec_types, c->t_u32);
-            spv_put(&c->sec_types, c->t_u32);
+            *fn_type = alloc_id(c);
+            spv_op(&c->sec_types, SpvOpTypeFunction, index_only ? 6 : 7);
+            spv_put(&c->sec_types, *fn_type);
+            for (i = 0; i < (index_only ? 4u : 5u); ++i) spv_put(&c->sec_types, c->t_u32);
         }
 
         if (is_uav)
@@ -3856,15 +3865,19 @@ static UINT32 ensure_fn_buf_load1(struct spv_ctx *c, bool is_uav, bool d16)
         saved = c->sec_body;
         c->sec_body = c->sec_funcs;
 
-        fn = alloc_id(c); p_heap = alloc_id(c); p_elem = alloc_id(c); p_bo = alloc_id(c); p_meta = alloc_id(c);
+        fn = alloc_id(c); p_heap = alloc_id(c); p_elem = alloc_id(c);
+        p_bo = index_only ? 0u : alloc_id(c); p_meta = alloc_id(c);
         lbl_entry = alloc_id(c); lbl_m = alloc_id(c);
 
         spv_op(&c->sec_body, SpvOpFunction, 5);
         spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, fn);
-        spv_put(&c->sec_body, SpvFunctionControlDontInlineMask); spv_put(&c->sec_body, c->t_fn_buf_load1);
+        spv_put(&c->sec_body, SpvFunctionControlDontInlineMask); spv_put(&c->sec_body, *fn_type);
         spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, p_heap);
         spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, p_elem);
-        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, p_bo);
+        if (p_bo)
+        {
+            spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, p_bo);
+        }
         spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, p_meta);
         spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_entry);
 
@@ -3873,7 +3886,7 @@ static UINT32 ensure_fn_buf_load1(struct spv_ctx *c, bool is_uav, bool d16)
         add_decor(c, p_heap, SpvDecorationNonUniform);
         add_decor(c, twin_slot, SpvDecorationNonUniform);
         elem_i32 = emit_bitcast(c, c->t_i32, p_elem);
-        raw_i32  = emit_bitcast(c, c->t_i32, emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_bo, const_u32(c, 2)));
+        raw_i32 = p_bo ? emit_raw_buffer_coord(c, p_elem, p_bo, p_meta) : 0u;
 
         if (!is_uav)
         {
@@ -3889,6 +3902,7 @@ static UINT32 ensure_fn_buf_load1(struct spv_ctx *c, bool is_uav, bool d16)
             spv_put(&c->sec_body, XS_TCLASS_SINT);  spv_put(&c->sec_body, lbl_i);
 
             spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_u);
+            if (!p_bo) raw_i32 = emit_raw_buffer_coord(c, p_elem, 0, p_meta);
             is_t2 = emit_binop(c, SpvOpIEqual, c->t_bool, tclass, const_u32(c, XS_TCLASS_UINT));
             slot  = emit_triop(c, SpvOpSelect, c->t_u32, is_t2, twin_slot, p_heap);
             add_decor(c, slot, SpvDecorationNonUniform);
@@ -3933,6 +3947,7 @@ static UINT32 ensure_fn_buf_load1(struct spv_ctx *c, bool is_uav, bool d16)
             spv_put(&c->sec_body, XS_TCLASS_SINT);  spv_put(&c->sec_body, lbl_i);
 
             spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_r);
+            if (!p_bo) raw_i32 = emit_raw_buffer_coord(c, p_elem, 0, p_meta);
             img = emit_heap_img_load_nu(c, arr_raw, c->t_ptr_uc_img_buf_uav, c->t_img_buf_uav, p_heap);
             v4  = emit_binop(c, SpvOpImageRead, c->t_v4u32, img, raw_i32);
             r_r = emit_extract(c, c->t_u32, v4, 0);
@@ -5641,6 +5656,17 @@ static UINT32 emit_stride_from_meta(struct spv_ctx *c, UINT32 meta)
     return emit_triop(c, SpvOpSelect, c->t_u32, ok, st, const_u32(c, 4));
 }
 
+static UINT32 emit_typed_buffer_load1(struct spv_ctx *c, enum prov_kind kind, bool d16,
+        UINT32 heap_idx, UINT32 elem_idx, UINT32 byte_off, UINT32 meta)
+{
+    UINT32 args[4] = {heap_idx, elem_idx, meta, meta};
+    bool index_only = !byte_off;
+    UINT32 fn = ensure_fn_buf_load1(c, kind == PROV_HEAP_UAV, d16, index_only);
+
+    if (byte_off) args[2] = byte_off;
+    return emit_fn_call_n(c, c->t_u32, fn, index_only ? 3 : 4, args);
+}
+
 /* MUBUF buffer_load_format_{x,xy,xyz,xyzw} and buffer_load_format_d16_{x,xy,xyz,xyzw} */
 static void emit_mubuf_format_load(struct spv_ctx *c, UINT8 sbase, UINT32 elem_idx, UINT32 byte_off,
         UINT32 slot_meta, UINT32 nreq, UINT32 vdata, bool is_d16)
@@ -5667,10 +5693,7 @@ static void emit_mubuf_format_load(struct spv_ctx *c, UINT8 sbase, UINT32 elem_i
 
     if (nreq == 1u)
     {
-        UINT32 args[4], r0;
-        args[0] = heap_idx; args[1] = elem_idx; args[2] = byte_off; args[3] = slot_meta;
-        r0 = emit_fn_call_n(c, c->t_u32, ensure_fn_buf_load1(c, eff_kind == PROV_HEAP_UAV, is_d16), 4, args);
-        wr_v_u32(c, vdata, r0);
+        wr_v_u32(c, vdata, emit_typed_buffer_load1(c, eff_kind, is_d16, heap_idx, elem_idx, byte_off, slot_meta));
         return;
     }
 
@@ -10523,6 +10546,20 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
             has_extra = true;
         }
 
+        if (is_mubuf_fmt_load && can_be_typed && slot_meta && in->idxen && !has_extra && !static_stride
+                && (in->op == 0u || in->op == 0x80u))
+        {
+            enum prov_kind kind;
+            UINT32 heap_idx = emit_heap_desc_idx(c, in->sbase, &kind);
+
+            if (heap_idx)
+            {
+                elem_idx = rd_v_u32(c, in->vaddr);
+                wr_v_u32(c, in->vdata, emit_typed_buffer_load1(c, kind, in->op == 0x80u, heap_idx, elem_idx, 0, slot_meta));
+                break;
+            }
+        }
+
         if (in->idxen || ((is_mubuf_fmt_load || is_mubuf_fmt_store) && can_be_typed && has_extra))
         {
             if (static_stride)
@@ -12114,7 +12151,7 @@ static UINT32 emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in, UINT3
                             else
                             {
                                 UINT32 args[4] = {slot, idx, bo, meta};
-                                vals[k] = emit_fn_call_n(c, c->t_u32, ensure_fn_buf_load1(c, false, false), 4, args);
+                                vals[k] = emit_fn_call_n(c, c->t_u32, ensure_fn_buf_load1(c, false, false, false), 4, args);
                             }
                         }
                     }

@@ -31,6 +31,10 @@ static HRESULT d3d12_command_queue_signal(struct d3d12_command_queue *command_qu
 static void d3d12_command_queue_submit_locked(struct d3d12_command_queue *queue);
 static HRESULT d3d12_command_queue_flush_ops(struct d3d12_command_queue *queue, bool *flushed_any);
 static HRESULT d3d12_command_queue_flush_ops_locked(struct d3d12_command_queue *queue, bool *flushed_any);
+static bool d3d12_command_queue_op_array_append(struct d3d12_command_queue_op_array *array,
+        size_t count, const struct vkd3d_cs_op_data *ops);
+static HRESULT vkd3d_enqueue_timeline_semaphore(struct vkd3d_fence_worker *worker, VkSemaphore semaphore,
+        struct d3d12_fence *fence, uint64_t value, struct vkd3d_queue *queue);
 
 static void vkd3d_resource_list_cleanup(struct vkd3d_resource_list *list)
 {
@@ -937,6 +941,7 @@ static uint64_t d3d12_fence_add_pending_timeline_signal(struct d3d12_fence *fenc
     if (!vkd3d_array_reserve((void **)&fence->semaphores, &fence->semaphores_size,
             fence->semaphore_count + 1, sizeof(*fence->semaphores)))
     {
+        vkd3d_mutex_unlock(&fence->mutex);
         return 0;
     }
 
@@ -953,6 +958,24 @@ static uint64_t d3d12_fence_add_pending_timeline_signal(struct d3d12_fence *fenc
 
         return timeline_value;
     }
+}
+
+static void d3d12_fence_discard_timeline_signal(struct d3d12_fence *fence, uint64_t timeline_value)
+{
+    unsigned int i;
+
+    vkd3d_mutex_lock(&fence->mutex);
+    for (i = 0; i < fence->semaphore_count; ++i)
+    {
+        if (fence->semaphores[i].u.timeline_value != timeline_value)
+            continue;
+        --fence->semaphore_count;
+        memmove(fence->semaphores + i, fence->semaphores + i + 1,
+                (fence->semaphore_count - i) * sizeof(*fence->semaphores));
+        d3d12_fence_update_pending_value_locked(fence);
+        break;
+    }
+    vkd3d_mutex_unlock(&fence->mutex);
 }
 
 static uint64_t d3d12_fence_get_timeline_wait_value_locked(struct d3d12_fence *fence, uint64_t virtual_value)
@@ -7850,41 +7873,80 @@ unlock_mutex:
     vkd3d_mutex_unlock(&command_queue->op_mutex);
 }
 
-static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queue,
-        VkCommandBuffer *buffers, unsigned int count)
+static unsigned int d3d12_command_queue_execute(struct d3d12_command_queue *command_queue,
+        const struct vkd3d_cs_execute *execute, const struct vkd3d_cs_op_data *signals)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &command_queue->device->vk_procs;
     struct vkd3d_queue *vkd3d_queue = command_queue->vkd3d_queue;
-    VkSubmitInfo submit_desc;
+    VkTimelineSemaphoreSubmitInfo timeline = {.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    VkSubmitInfo submit_desc = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    VkSemaphore semaphores[VKD3D_MAX_EXECUTE_SIGNALS];
+    uint64_t values[VKD3D_MAX_EXECUTE_SIGNALS];
+    unsigned int i, count;
     VkQueue vk_queue;
     VkResult vr;
-
-    memset(&submit_desc, 0, sizeof(submit_desc));
+    HRESULT hr;
 
     if (!(vk_queue = vkd3d_queue_acquire(vkd3d_queue)))
     {
         ERR("Failed to acquire queue %p.\n", vkd3d_queue);
-        return;
+        return 0;
     }
 
     if (vkd3d_queue->sparse_failed)
     {
         vkd3d_queue_release(vkd3d_queue);
-        return;
+        return execute->signal_count;
     }
 
-    submit_desc.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submit_desc.commandBufferCount = count;
-    submit_desc.pCommandBuffers = buffers;
+    /* A signal in the same submission covers these commands and all earlier
+     * work on this Vulkan queue. Assign the physical values under its lock. */
+    for (count = 0; count < execute->signal_count; ++count)
+    {
+        const struct vkd3d_cs_signal *signal = &signals[count].u.signal;
+
+        if (!(values[count] = d3d12_fence_add_pending_timeline_signal(signal->fence, signal->value, vkd3d_queue)))
+            break; /* Submit the commands and let the standalone path retry the remaining signals. */
+        semaphores[count] = signal->fence->timeline_semaphore;
+    }
+    submit_desc.commandBufferCount = execute->buffer_count;
+    submit_desc.pCommandBuffers = execute->buffers;
+    if (count)
+    {
+        timeline.signalSemaphoreValueCount = count;
+        timeline.pSignalSemaphoreValues = values;
+        submit_desc.pNext = &timeline;
+        submit_desc.signalSemaphoreCount = count;
+        submit_desc.pSignalSemaphores = semaphores;
+    }
 
     if ((vr = VK_CALL(vkQueueSubmit(vk_queue, 1, &submit_desc, VK_NULL_HANDLE))) < 0)
     {
+        for (i = 0; i < count; ++i)
+            d3d12_fence_discard_timeline_signal(signals[i].u.signal.fence, values[i]);
+        vkd3d_queue_release(vkd3d_queue);
         ERR("Failed to submit queue(s), vr %d.\n", vr);
         if (vr == VK_ERROR_DEVICE_LOST)
             vkd3d_device_dump_checkpoints(command_queue->device);
+        if (execute->signal_count)
+            d3d12_device_mark_as_removed(command_queue->device, hresult_from_vk_result(vr),
+                    "Failed to submit command lists with completion signals, vr %d.", vr);
+        return execute->signal_count;
     }
 
     vkd3d_queue_release(vkd3d_queue);
+    if (count)
+    {
+        for (i = 0; i < count; ++i)
+            d3d12_fence_update_pending_value(signals[i].u.signal.fence);
+        if (FAILED(hr = d3d12_device_flush_blocked_queues(command_queue->device)))
+            ERR("Failed to flush blocked queues, hr %s.\n", debugstr_hresult(hr));
+        for (i = 0; i < count; ++i)
+            if (FAILED(hr = vkd3d_enqueue_timeline_semaphore(&command_queue->fence_worker,
+                    semaphores[i], signals[i].u.signal.fence, values[i], vkd3d_queue)))
+                ERR("Failed to enqueue completion signal, hr %s.\n", debugstr_hresult(hr));
+    }
+    return count;
 }
 
 static void d3d12_command_queue_submit_locked(struct d3d12_command_queue *queue)
@@ -7899,25 +7961,21 @@ static void d3d12_command_queue_submit_locked(struct d3d12_command_queue *queue)
     }
 }
 
-static void STDMETHODCALLTYPE d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQueue *iface,
-        UINT command_list_count, ID3D12CommandList * const *command_lists)
+static HRESULT d3d12_command_queue_enqueue_execute(struct d3d12_command_queue *queue,
+        UINT command_list_count, ID3D12CommandList *const *command_lists,
+        unsigned int signal_count, const struct vkd3d_queue_fence_signal *signals)
 {
-    struct d3d12_command_queue *command_queue = impl_from_ID3D12CommandQueue(iface);
+    struct vkd3d_cs_op_data ops[1 + VKD3D_MAX_EXECUTE_SIGNALS];
     struct d3d12_command_list *cmd_list;
-    struct vkd3d_cs_op_data *op;
     VkCommandBuffer *buffers;
+    bool start, flushed = false;
     unsigned int i;
-
-    TRACE("iface %p, command_list_count %u, command_lists %p.\n",
-            iface, command_list_count, command_lists);
-
-    if (!command_list_count)
-        return;
+    HRESULT hr;
 
     if (!(buffers = vkd3d_calloc(command_list_count, sizeof(*buffers))))
     {
         ERR("Failed to allocate command buffer array.\n");
-        return;
+        return E_OUTOFMEMORY;
     }
 
     for (i = 0; i < command_list_count; ++i)
@@ -7926,10 +7984,10 @@ static void STDMETHODCALLTYPE d3d12_command_queue_ExecuteCommandLists(ID3D12Comm
 
         if (cmd_list->is_recording)
         {
-            d3d12_device_mark_as_removed(command_queue->device, DXGI_ERROR_INVALID_CALL,
+            d3d12_device_mark_as_removed(queue->device, DXGI_ERROR_INVALID_CALL,
                     "Command list %p is in recording state.", command_lists[i]);
             vkd3d_free(buffers);
-            return;
+            return DXGI_ERROR_INVALID_CALL;
         }
 
         command_list_flush_vk_heap_updates(cmd_list);
@@ -7937,22 +7995,38 @@ static void STDMETHODCALLTYPE d3d12_command_queue_ExecuteCommandLists(ID3D12Comm
         buffers[i] = cmd_list->vk_command_buffer;
     }
 
-    vkd3d_mutex_lock(&command_queue->op_mutex);
-
-    if (!(op = d3d12_command_queue_op_array_require_space(&command_queue->op_queue)))
+    ops[0].opcode = VKD3D_CS_OP_EXECUTE;
+    ops[0].u.execute = (struct vkd3d_cs_execute){buffers, command_list_count, signal_count};
+    for (i = 0; i < signal_count; ++i)
     {
-        ERR("Failed to add op.\n");
-        goto done;
+        ops[i + 1].opcode = VKD3D_CS_OP_SIGNAL;
+        ops[i + 1].u.signal = (struct vkd3d_cs_signal){unsafe_impl_from_ID3D12Fence(signals[i].fence), signals[i].value};
     }
-    op->opcode = VKD3D_CS_OP_EXECUTE;
-    op->u.execute.buffers = buffers;
-    op->u.execute.buffer_count = command_list_count;
 
-    d3d12_command_queue_submit_locked(command_queue);
+    vkd3d_mutex_lock(&queue->op_mutex);
+    start = !queue->op_queue.count && !queue->is_flushing;
+    if (!d3d12_command_queue_op_array_append(&queue->op_queue, signal_count + 1, ops))
+    {
+        vkd3d_mutex_unlock(&queue->op_mutex);
+        vkd3d_free(buffers);
+        ERR("Failed to add op.\n");
+        return E_OUTOFMEMORY;
+    }
+    for (i = 0; i < signal_count; ++i)
+        d3d12_fence_incref(ops[i + 1].u.signal.fence);
+    if (start && FAILED(hr = d3d12_command_queue_flush_ops_locked(queue, &flushed)))
+        ERR("Failed to flush queue, hr %s.\n", debugstr_hresult(hr));
+    vkd3d_mutex_unlock(&queue->op_mutex);
+    return S_OK;
+}
 
-done:
-    vkd3d_mutex_unlock(&command_queue->op_mutex);
-    return;
+static void STDMETHODCALLTYPE d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQueue *iface,
+        UINT command_list_count, ID3D12CommandList *const *command_lists)
+{
+    TRACE("iface %p, command_list_count %u, command_lists %p.\n", iface, command_list_count, command_lists);
+
+    if (command_list_count)
+        d3d12_command_queue_enqueue_execute(impl_from_ID3D12CommandQueue(iface), command_list_count, command_lists, 0, NULL);
 }
 
 static void STDMETHODCALLTYPE d3d12_command_queue_SetMarker(ID3D12CommandQueue *iface,
@@ -8660,6 +8734,8 @@ static HRESULT d3d12_command_queue_flush_ops_locked(struct d3d12_command_queue *
 
         for (i = 0; i < queue->aux_op_queue.count; ++i)
         {
+            unsigned int signalled = 0;
+
             op = &queue->aux_op_queue.ops[i];
             switch (op->opcode)
             {
@@ -8718,7 +8794,7 @@ static HRESULT d3d12_command_queue_flush_ops_locked(struct d3d12_command_queue *
                     break;
 
                 case VKD3D_CS_OP_EXECUTE:
-                    d3d12_command_queue_execute(queue, op->u.execute.buffers, op->u.execute.buffer_count);
+                    signalled = d3d12_command_queue_execute(queue, &op->u.execute, op + 1);
                     break;
 
                 case VKD3D_CS_OP_UPDATE_MAPPINGS:
@@ -8739,6 +8815,11 @@ static HRESULT d3d12_command_queue_flush_ops_locked(struct d3d12_command_queue *
             }
 
             d3d12_command_queue_destroy_op(op);
+            while (signalled)
+            {
+                d3d12_command_queue_destroy_op(&queue->aux_op_queue.ops[++i]);
+                --signalled;
+            }
 
             *flushed_any |= true;
         }
@@ -8897,6 +8978,29 @@ HRESULT vkd3d_queue_signal_on_cpu(ID3D12CommandQueue *iface, ID3D12Fence *fence_
 done:
     vkd3d_mutex_unlock(&command_queue->op_mutex);
     return hr;
+}
+
+HRESULT vkd3d_queue_execute_and_signal(ID3D12CommandQueue *iface, unsigned int list_count,
+        ID3D12CommandList *const *lists, unsigned int signal_count, const struct vkd3d_queue_fence_signal *signals)
+{
+    struct d3d12_command_queue *queue;
+    unsigned int i, j;
+
+    if (!iface || iface->lpVtbl != &d3d12_command_queue_vtbl) return E_NOTIMPL;
+    queue = impl_from_ID3D12CommandQueue(iface);
+    if (!queue->device->vk_info.KHR_timeline_semaphore) return E_NOTIMPL;
+    if (!list_count || !lists || !signal_count || signal_count > VKD3D_MAX_EXECUTE_SIGNALS || !signals)
+        return E_INVALIDARG;
+    for (i = 0; i < signal_count; ++i)
+    {
+        ID3D12Fence1 *iface1 = (ID3D12Fence1 *)signals[i].fence;
+
+        if (!iface1 || iface1->lpVtbl != &d3d12_fence_vtbl
+                || impl_from_ID3D12Fence1(iface1)->device != queue->device) return E_INVALIDARG;
+        for (j = 0; j < i; ++j)
+            if (signals[i].fence == signals[j].fence) return E_INVALIDARG;
+    }
+    return d3d12_command_queue_enqueue_execute(queue, list_count, lists, signal_count, signals);
 }
 
 /* Reserve a position in the D3D12 queue for a Vulkan presentation blit.

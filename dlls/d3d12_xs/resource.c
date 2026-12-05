@@ -906,28 +906,35 @@ static inline void xs_transient_touch(struct xs_device *dev, UINT32 quarter)
         __atomic_fetch_or(&dev->transient_q_dirty, bit, __ATOMIC_RELAXED);
 }
 
-void xs_device_mark_transient_submitted(struct xs_device *dev, ID3D12CommandQueue *host_queue)
+ID3D12Fence *xs_device_prepare_transient_signal(struct xs_device *dev, UINT64 *value)
 {
     UINT32 dirty, qi;
-    UINT64 seq = 0;
     ID3D12Fence *fence = NULL;
 
-    if (!dev || !host_queue) return;
     xs_stage_lock(dev);
     if (dev->transient_fence && (dirty = __atomic_exchange_n(&dev->transient_q_dirty, 0, __ATOMIC_RELAXED)))
     {
-        seq = ++dev->transient_fence_seq;
+        *value = ++dev->transient_fence_seq;
         for (qi = 0; qi < 4; ++qi)
             if (dirty & (1u << qi))
-                dev->transient_q_fence[qi] = seq;
+                dev->transient_q_fence[qi] = *value;
         fence = dev->transient_fence;
         ID3D12Fence_AddRef(fence);
     }
     xs_stage_unlock(dev);
+    return fence;
+}
 
+void xs_device_mark_transient_submitted(struct xs_device *dev, ID3D12CommandQueue *host_queue)
+{
+    ID3D12Fence *fence;
+    UINT64 value;
+
+    if (!dev || !host_queue) return;
+    fence = xs_device_prepare_transient_signal(dev, &value);
     if (fence)
     {
-        ID3D12CommandQueue_Signal(host_queue, fence, seq);
+        ID3D12CommandQueue_Signal(host_queue, fence, value);
         ID3D12Fence_Release(fence);
     }
 }

@@ -1655,6 +1655,8 @@ struct xs_stage_view
     const BYTE *src;
     UINT64      ring_off, h_lo, h_hi, sync_epoch;
     UINT32      size, avail, q_gen, ent, hashed;
+    struct gameos_read_epoch read_epoch;
+    UINT64      readable;
 };
 
 static inline void xs_stage_view_locked(const struct xs_stage_ent *s, UINT32 e, struct xs_stage_view *v)
@@ -1670,6 +1672,14 @@ static inline void xs_stage_view_locked(const struct xs_stage_ent *s, UINT32 e, 
     v->q_gen = s->q_gen;
     v->ent = e;
     v->hashed = s->hashed;
+    v->read_epoch = s->read_epoch;
+    v->readable = s->readable;
+}
+
+static inline bool xs_stage_view_matches(const struct xs_stage_view *v, const struct xs_stage_ent *s)
+{
+    return s->key_va == v->key_va && s->src == v->src && s->size == v->size
+            && s->ring_off == v->ring_off && s->q_gen == v->q_gen;
 }
 
 /* dev->lock NOT held. Make the slot of the entry seen as v equal to title memory.
@@ -1701,8 +1711,7 @@ static bool xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *
     pending = v->sync_epoch && v->sync_epoch > (safe_epoch ? *safe_epoch : xs_device_gpu_safe_epoch(dev));
     xs_stage_lock(dev);
     s = &dev->stage_ents[v->ent];
-    if (s->key_va == v->key_va && s->src == v->src && s->size == v->size && s->ring_off == v->ring_off
-            && s->q_gen == v->q_gen)
+    if (xs_stage_view_matches(v, s))
     {
         if (have_h && s->hashed && s->avail == (UINT32)avail && s->h_lo == h.lo && s->h_hi == h.hi)
         {
@@ -1750,7 +1759,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
     {
         /* First use of the range: it needs a slot. Probe the memory without the lock. */
         xs_stage_unlock(dev);
-        avail = xs_mirror_readable_bytes_at(src, size, watched ? &epoch : NULL);
+        avail = xs_mirror_readable_bytes_at(src, size, &epoch);
         xs_stage_lock(dev);
         if (!avail)
         {
@@ -1812,6 +1821,8 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
     {
         /* filled before the lock is released: a slot never shows ring garbage to anyone */
         xs_stage_store_locked(dev, s, avail, true);
+        s->read_epoch = epoch;
+        s->readable = avail;
         if (watched && s->hashed && s->avail == s->size) watched->epoch = epoch;
         InterlockedIncrement(&dev->stage_n_new);
         xs_stage_unlock(dev);
@@ -1902,6 +1913,62 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror(struct xs_device *dev,
     return r;
 }
 
+#define XS_STAGE_SYNC_BATCH 64u
+
+/* Cache layout only. A matching epoch still requires comparing the title's
+ * bytes at submission, including writes through a different VA. */
+static void xs_stage_query_layout(struct xs_device *dev, struct xs_stage_view *views, UINT32 count)
+{
+    struct gameos_read_range ranges[XS_STAGE_SYNC_BATCH];
+    struct gameos_read_epoch epochs[XS_STAGE_SYNC_BATCH];
+    UINT32 indices[XS_STAGE_SYNC_BATCH], needed = 0, i;
+    xs_direct_graphics_call call;
+    static LONG batch_unavailable;
+    LONG status = STATUS_NOT_SUPPORTED;
+
+    for (i = 0; i < count; ++i)
+    {
+        if (xs_read_epoch_current(&views[i].read_epoch)) continue;
+        ranges[needed] = (struct gameos_read_range){(UINT_PTR)views[i].src, views[i].size};
+        indices[needed++] = i;
+    }
+    if (!needed) return;
+
+    if ((needed == 1 || !ReadAcquire(&batch_unavailable)) && (call = xs_watch_graphics_call()))
+    {
+        status = call(GAMEOS_QUERY_READABLE_RANGES, ranges, needed * sizeof(*ranges), epochs, needed * sizeof(*epochs));
+        if (needed > 1 && (status == STATUS_INVALID_PARAMETER || status == STATUS_NOT_SUPPORTED
+                || status == STATUS_NOT_IMPLEMENTED)) InterlockedExchange(&batch_unavailable, 1);
+    }
+    if (!status)
+    {
+        xs_stage_lock(dev);
+        for (i = 0; i < needed; ++i)
+        {
+            struct xs_stage_view *v = &views[indices[i]];
+            struct xs_stage_ent *s = &dev->stage_ents[v->ent];
+
+            v->readable = ranges[i].readable;
+            v->read_epoch = epochs[i];
+            if (v->read_epoch.sequence && xs_stage_view_matches(v, s))
+            {
+                s->read_epoch = v->read_epoch;
+                s->readable = v->readable;
+            }
+        }
+        xs_stage_unlock(dev);
+    }
+    else
+    {
+        xs_query_read_ranges(ranges, needed);
+        for (i = 0; i < needed; ++i)
+        {
+            views[indices[i]].readable = ranges[i].readable;
+            views[indices[i]].read_epoch.sequence = 0;
+        }
+    }
+}
+
 /* Bring every mirror slot noted by these lists up to date with title memory. Called at the start of
  * ExecuteCommandLists, when the title hands the lists over: from then on the console GPU could read the memory, so
  * the title must have finished writing whatever these lists read. */
@@ -1936,8 +2003,7 @@ void xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists
         if (!cl) continue;
         for (j = 0; j < cl->sref_count; )
         {
-            struct xs_stage_view views[64];
-            struct gameos_read_range ranges[64];
+            struct xs_stage_view views[XS_STAGE_SYNC_BATCH];
             UINT32 end = j + min(cl->sref_count - j, (UINT32)ARRAY_SIZE(views)), used = 0, k;
 
             xs_stage_lock(dev);
@@ -1957,16 +2023,19 @@ void xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists
                 if (!s || s->sync_serial == serial) continue;
                 s->sync_serial = serial;
                 xs_transient_touch(dev, s->quarter);
-                xs_stage_view_locked(s, e, &views[used]);
-                ranges[used].address = (UINT64)(UINT_PTR)s->src;
-                ranges[used++].size = s->size;
+                xs_stage_view_locked(s, e, &views[used++]);
                 s->sync_epoch = pass_epoch;
             }
             xs_stage_unlock(dev);
             if (!used) continue;
-            xs_query_read_ranges(ranges, used);
+            xs_stage_query_layout(dev, views, used);
             for (k = 0; k < used; ++k)
-                xs_stage_refresh(dev, &views[k], &safe_epoch, ranges[k].readable, NULL);
+            {
+                const struct gameos_read_epoch *epoch = &views[k].read_epoch;
+                UINT64 readable = !epoch->sequence || xs_read_epoch_current(epoch) ? views[k].readable : ~0ull;
+
+                xs_stage_refresh(dev, &views[k], &safe_epoch, readable, NULL);
+            }
         }
     }
     xs_ft_add(XS_FT_STAGE_SYNC, ft0);

@@ -1103,6 +1103,8 @@ struct xs_desc_heap
     UINT32                      populating_page;  /* host page pinned while publishing descriptors */
     UINT16                      pending_head;     /* newest queued host pool index, one-based */
     struct xs_desc_eviction    *eviction;
+    struct xs_raw_srv_snapshot *raw_srv_snapshots;
+    struct xs_detached_ring    *detached_ring;
 };
 
 struct xs_root_table_range

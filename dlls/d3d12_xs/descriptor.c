@@ -217,14 +217,65 @@ static D3D12_CONSTANT_BUFFER_VIEW_DESC xs_decode_cbv(const UINT32 *dw)
     return view;
 }
 
-static void stamp_shadow_token_at(struct xs_desc_heap *h, UINT32 idx, BYTE *detached_cpu_ptr,
+struct xs_detached_node
+{
+    UINT32 prev, next, ticket;
+};
+
+struct xs_detached_ring
+{
+    SRWLOCK lock;
+    UINT32 head, tail;
+    struct xs_detached_node nodes[];
+};
+
+/* The leaf lock covers reservation as well as reuse. Reservations can
+ * precede publication under desc_lock. The ticket lets reuse reject a
+ * slot already reserved by another writer. */
+static void xs_detached_move_tail(struct xs_detached_ring *ring, UINT32 index)
+{
+    struct xs_detached_node *node = &ring->nodes[index];
+
+    if (index == ring->tail) return;
+    if (node->prev) ring->nodes[node->prev].next = node->next;
+    else ring->head = node->next;
+    ring->nodes[node->next].prev = node->prev;
+    ring->nodes[ring->tail].next = index;
+    node->prev = ring->tail;
+    node->next = 0;
+    ring->tail = index;
+}
+
+static UINT32 xs_detached_reserve(struct xs_desc_heap *heap, UINT32 *ticket)
+{
+    struct xs_detached_ring *ring = heap->detached_ring;
+    UINT32 index, sequence;
+
+    if (!ring)
+    {
+        *ticket = 0;
+        sequence = InterlockedIncrement(&heap->next_detached_slot);
+        return (sequence - 1) % heap->desc.NumDescriptors;
+    }
+
+    AcquireSRWLockExclusive(&ring->lock);
+    index = ring->head;
+    xs_detached_move_tail(ring, index);
+    *ticket = ++ring->nodes[index].ticket;
+    if (!*ticket) *ticket = ++ring->nodes[index].ticket;
+    InterlockedIncrement(&heap->next_detached_slot);
+    ReleaseSRWLockExclusive(&ring->lock);
+    return index - 1;
+}
+
+static UINT32 stamp_shadow_token_at(struct xs_desc_heap *h, UINT32 idx, BYTE *detached_cpu_ptr,
         struct xs_desc_heap *snapshot_heap, const struct xs_desc_token *immutable)
 {
     struct xs_desc_token tok;
     UINT32 zeros[4] = {0, 0, 0, 0};
-    UINT32 gen;
+    UINT32 gen, ticket = 0;
     BYTE *slot_ptr;
-    if (!h || !h->shadow_cpu || idx >= h->desc.NumDescriptors) return;
+    if (!h || !h->shadow_cpu || idx >= h->desc.NumDescriptors) return 0;
     gen = ++h->entries[idx].gen;
     if (!gen) gen = ++h->entries[idx].gen;
     slot_ptr = h->shadow_cpu + (SIZE_T)idx * h->xbox_inc;
@@ -255,8 +306,7 @@ static void stamp_shadow_token_at(struct xs_desc_heap *h, UINT32 idx, BYTE *deta
             && !(h->desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
             && h->desc.Type == snapshot_heap->desc.Type)
     {
-        UINT32 dslot = ((UINT32)InterlockedIncrement(&snapshot_heap->next_detached_slot) - 1u)
-                % snapshot_heap->desc.NumDescriptors;
+        UINT32 dslot = xs_detached_reserve(snapshot_heap, &ticket);
         UINT32 dgen = ++snapshot_heap->entries[dslot].gen;
         D3D12_CPU_DESCRIPTOR_HANDLE hsrc, hdst;
         UINT32 src_host_idx = xs_desc_host_index(h, idx);
@@ -292,6 +342,7 @@ static void stamp_shadow_token_at(struct xs_desc_heap *h, UINT32 idx, BYTE *deta
     h->entries[idx].mirrored_src_heap_id = tok.heap_id;
     h->entries[idx].mirrored_src_idx = tok.index;
     h->entries[idx].mirrored_src_gen = tok.gen;
+    return ticket;
 }
 
 static struct xs_desc_heap *const *desc_heap_list(struct xs_device *dev, UINT32 *count, bool *locked);
@@ -3630,10 +3681,31 @@ static struct xs_desc_heap *xs_desc_get_detached_heap(struct xs_device *dev, D3D
     static const UINT32 capacities[] = {131072, 2048, 4096, 1024};
     struct xs_desc_heap *h;
     if (!dev || (UINT)type >= ARRAY_SIZE(capacities)) return NULL;
-    if ((h = dev->detached_heaps[type])) return h;
+    if ((h = __atomic_load_n(&dev->detached_heaps[type], __ATOMIC_ACQUIRE))) return h;
     xs_dev_lock_enter(&dev->lock);
     if (!(h = dev->detached_heaps[type]))
-        dev->detached_heaps[type] = h = xs_alloc_detached_heap(dev, type, capacities[type]);
+    {
+        h = xs_alloc_detached_heap(dev, type, capacities[type]);
+        if (h && type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        {
+            UINT32 i, n = h->desc.NumDescriptors;
+            struct xs_detached_ring *ring;
+
+            if ((ring = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                    sizeof(*ring) + (SIZE_T)(n + 1) * sizeof(*ring->nodes))))
+            {
+                ring->head = 1;
+                ring->tail = n;
+                for (i = 1; i <= n; ++i)
+                {
+                    ring->nodes[i].prev = i - 1;
+                    ring->nodes[i].next = i == n ? 0 : i + 1;
+                }
+                h->detached_ring = ring;
+            }
+        }
+        __atomic_store_n(&dev->detached_heaps[type], h, __ATOMIC_RELEASE);
+    }
     LeaveCriticalSection(&dev->lock);
     return h;
 }
@@ -3653,6 +3725,55 @@ struct xs_texture_view_page
     struct xs_desc_heap *heap;
     struct xs_texture_view views[256];
 };
+
+#define XS_RAW_SRV_SNAPSHOTS 256
+
+struct xs_raw_srv_snapshot
+{
+    struct xs_resource *resource;
+    ID3D12Resource *host;
+    D3D12_SHADER_RESOURCE_VIEW_DESC view;
+    struct xs_desc_token token;
+    UINT32 ticket;
+};
+
+/* The detached ring owns the snapshot. Its generation must still match
+ * before we copy its host view to another scratch descriptor. */
+static struct xs_raw_srv_snapshot *xs_raw_srv_snapshot_slot(struct xs_desc_heap *heap,
+        struct xs_resource *res, const D3D12_SHADER_RESOURCE_VIEW_DESC *view, bool create)
+{
+    UINT32 key = (UINT_PTR)res >> 6;
+
+    key ^= view->Format + 7u * view->Texture2DArray.FirstArraySlice + 19u * view->Texture2D.MostDetailedMip;
+    if (create && !heap->raw_srv_snapshots)
+        heap->raw_srv_snapshots = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                XS_RAW_SRV_SNAPSHOTS * sizeof(*heap->raw_srv_snapshots));
+    return heap->raw_srv_snapshots ? &heap->raw_srv_snapshots[key % XS_RAW_SRV_SNAPSHOTS] : NULL;
+}
+
+static bool xs_raw_srv_snapshot_reuse(const struct xs_raw_srv_snapshot *snapshot, const struct xs_desc_heap *heap,
+        const struct xs_resource *res, const D3D12_SHADER_RESOURCE_VIEW_DESC *view)
+{
+    const struct xs_desc_entry *entry;
+    struct xs_detached_ring *ring = heap->detached_ring;
+    UINT32 index;
+    bool reused;
+
+    if (snapshot->resource != res || snapshot->host != res->host_res || memcmp(&snapshot->view, view, sizeof(*view)))
+        return false;
+    entry = &heap->entries[snapshot->token.index];
+    if (entry->gen != snapshot->token.gen || entry->res != res || !entry->raw_copy || entry->kind != XS_DESC_SRV
+            || entry->is_buf_srv) return false;
+
+    index = snapshot->token.index + 1;
+    AcquireSRWLockExclusive(&ring->lock);
+    reused = ring->nodes[index].ticket == snapshot->ticket;
+    /* A reused token receives the same protection from recycling as a
+     * freshly allocated one. Its numeric slot stays fixed. */
+    if (reused) xs_detached_move_tail(ring, index);
+    ReleaseSRWLockExclusive(&ring->lock);
+    return reused;
+}
 
 static bool xs_texture_view_matches(const struct xs_texture_view *view, const D3D12_SHADER_RESOURCE_VIEW_DESC *desc)
 {
@@ -3764,6 +3885,8 @@ void xs_device_release_detached_heaps(struct xs_device *dev)
         if (h->host_heap) ID3D12DescriptorHeap_Release(h->host_heap);
         if (h->shadow_cpu) VirtualFree(h->shadow_cpu, 0, MEM_RELEASE);
         if (h->entries) HeapFree(GetProcessHeap(), 0, h->entries);
+        if (h->raw_srv_snapshots) HeapFree(GetProcessHeap(), 0, h->raw_srv_snapshots);
+        if (h->detached_ring) HeapFree(GetProcessHeap(), 0, h->detached_ring);
         xs_priv_destroy(&h->priv);
         HeapFree(GetProcessHeap(), 0, h);
     }
@@ -3774,7 +3897,7 @@ static bool xs_desc_resolve_or_alloc_cpu(struct xs_device *dev, D3D12_CPU_DESCRI
         D3D12_CPU_DESCRIPTOR_HANDLE *host_out, BYTE **detached_ptr_out)
 {
     struct xs_desc_heap *dh;
-    UINT32 slot;
+    UINT32 slot, ticket;
     SIZE_T need_bytes;
 
     *detached_ptr_out = NULL;
@@ -3790,7 +3913,7 @@ static bool xs_desc_resolve_or_alloc_cpu(struct xs_device *dev, D3D12_CPU_DESCRI
     if (!dh) return false;
 
     /* Always allocate a fresh ring slot so any previously memcpy'd copy in a shader-visible heap stays valid */
-    slot = ((UINT32)InterlockedIncrement(&dh->next_detached_slot) - 1u) % dh->desc.NumDescriptors;
+    slot = xs_detached_reserve(dh, &ticket);
     *heap_out = dh;
     *idx_out = slot;
     host_out->ptr = dh->host_cpu_start.ptr + (SIZE_T)slot * dh->host_inc;
@@ -3898,11 +4021,54 @@ static BOOL CALLBACK get_texture_srv_procs(INIT_ONCE *once, void *param, void **
     return TRUE;
 }
 
+static bool xs_reuse_raw_texture_srv(struct xs_desc_heap *snap_heap, struct xs_desc_heap *h,
+        UINT32 idx, struct xs_resource *res,
+        const D3D12_SHADER_RESOURCE_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst)
+{
+    struct xs_device *dev = h->dev;
+    struct xs_raw_srv_snapshot *snapshot;
+    struct xs_desc_entry *entry;
+
+    if (h->desc.Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+            || (h->desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
+            || dst.ptr != (UINT_PTR)h->shadow_cpu + (SIZE_T)idx * h->xbox_inc)
+        return false;
+
+    EnterCriticalSection(&dev->desc_lock);
+    snapshot = xs_raw_srv_snapshot_slot(snap_heap, res, desc, false);
+    if (!snapshot || !xs_raw_srv_snapshot_reuse(snapshot, snap_heap, res, desc))
+    {
+        LeaveCriticalSection(&dev->desc_lock);
+        return false;
+    }
+
+    entry = &h->entries[idx];
+    if (entry->kind != XS_DESC_SRV || entry->is_buf_srv || entry->res != res
+            || entry->mirrored_src_heap_id != snapshot->token.heap_id
+            || entry->mirrored_src_idx != snapshot->token.index || entry->mirrored_src_gen != snapshot->token.gen)
+    {
+        const struct xs_desc_entry *source = &snap_heap->entries[snapshot->token.index];
+        D3D12_CPU_DESCRIPTOR_HANDLE host_src = {snap_heap->host_cpu_start.ptr
+                + (SIZE_T)snapshot->token.index * snap_heap->host_inc};
+        D3D12_CPU_DESCRIPTOR_HANDLE host_dst = {h->host_cpu_start.ptr + (SIZE_T)idx * h->host_inc};
+        UINT32 gen = entry->gen;
+
+        ID3D12Device2_CopyDescriptorsSimple(dev->host_dev, 1, host_dst, host_src, h->desc.Type);
+        *entry = *source;
+        entry->gen = gen;
+        xs_desc_set_slot_meta(h, idx, idx, entry->slot_meta, entry->buffer_records);
+    }
+    InterlockedIncrement(&dev->raw_stat_views[XS_RAW_AT_STATIC]);
+    stamp_shadow_token_at(h, idx, NULL, NULL, &snapshot->token);
+    LeaveCriticalSection(&dev->desc_lock);
+    return true;
+}
+
 static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res,
         const D3D12_SHADER_RESOURCE_VIEW_DESC *desc, UINT64 placed_va, D3D12_CPU_DESCRIPTOR_HANDLE dst)
 {
     struct xs_desc_heap *h = NULL, *snap_h = NULL;
-    UINT32 idx = 0, host_idx;
+    UINT32 idx = 0, host_idx, ticket;
     D3D12_CPU_DESCRIPTOR_HANDLE host_dst = {0};
     D3D12_SHADER_RESOURCE_VIEW_DESC clean;
     const D3D12_SHADER_RESOURCE_VIEW_DESC *pdesc = NULL;
@@ -3914,6 +4080,7 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
     DXGI_FORMAT orig_srv_fmt = DXGI_FORMAT_UNKNOWN;
     BYTE *detached_ptr = NULL;
     const struct xs_desc_token *immutable = NULL;
+    struct xs_raw_srv_snapshot *raw_snapshot = NULL;
     struct xs_resource *stable = NULL;
     void *view = NULL;
 
@@ -3952,11 +4119,22 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
     {
         if (!placed_va && !res->is_raw_placed && xs_reuse_texture_srv(dev, res, pdesc, dst))
             return;
+        if (res->is_raw_placed && pdesc)
+        {
+            struct xs_desc_heap *cache = __atomic_load_n(&dev->detached_heaps[D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV],
+                    __ATOMIC_ACQUIRE);
+
+            if (cache && cache->detached_ring && xs_desc_resolve_cpu_in_heap(dev, dst, &h, &idx, NULL)
+                    && xs_reuse_raw_texture_srv(cache, h, idx, res, pdesc, dst))
+                return;
+        }
         InitOnceExecuteOnce(&texture_srv_once, get_texture_srv_procs, NULL, NULL);
         if (prepare_texture_srv && publish_texture_srv)
             view = prepare_texture_srv(dev->host_dev0, res->host_res, pdesc);
     }
-    if (!xs_desc_resolve_or_alloc_cpu(dev, dst, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    if (h)
+        host_dst.ptr = h->host_cpu_start.ptr + (SIZE_T)xs_desc_host_index(h, idx) * h->host_inc;
+    else if (!xs_desc_resolve_or_alloc_cpu(dev, dst, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             &h, &idx, &host_dst, &detached_ptr))
     {
         if (view) publish_texture_srv(dev->host_dev0, view, 0);
@@ -4184,7 +4362,17 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
         if (v)
             immutable = (const struct xs_desc_token *)(v->heap->shadow_cpu + (SIZE_T)v->index * v->heap->xbox_inc);
     }
-    stamp_shadow_token_at(h, idx, detached_ptr, snap_h, immutable);
+    else if (snap_h && snap_h->detached_ring && h->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+            && res && res->is_raw_placed && res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+            && pdesc && pdesc->ViewDimension != D3D12_SRV_DIMENSION_BUFFER)
+        raw_snapshot = xs_raw_srv_snapshot_slot(snap_h, res, pdesc, true);
+    ticket = stamp_shadow_token_at(h, idx, detached_ptr, snap_h, immutable);
+    if (raw_snapshot && ticket)
+    {
+        const struct xs_desc_token *token = (const struct xs_desc_token *)(h->shadow_cpu + (SIZE_T)idx * h->xbox_inc);
+
+        *raw_snapshot = (struct xs_raw_srv_snapshot){res, res->host_res, *pdesc, *token, ticket};
+    }
     if (stable) IUnknown_Release((IUnknown *)stable);
     LeaveCriticalSection(&dev->desc_lock);
 }

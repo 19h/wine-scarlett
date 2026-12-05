@@ -71,7 +71,10 @@ static LONG g_next_heap_id = 0;
 
 #define XS_DESC_WATCH_SLOTS 128u
 #define XS_DESC_WATCH_INITIAL_PAGES 512u
-#define XS_DESC_WATCH_MAX_PAGES 2048u
+#define XS_DESC_WATCH_BASE_PAGES 2048u
+#define XS_DESC_WATCH_MAX_PAGES 4096u
+/* watch_page_map uses zero for unseen blocks and one-based retained indices. */
+#define XS_DESC_WATCH_EVICTED UINT16_MAX
 #define XS_DESC_WATCH_RETRY 16u
 #define XS_DESC_TABLE_CACHE_BITS 6u
 #define XS_DESC_TABLE_INLINE_MIRRORS 8u
@@ -180,7 +183,7 @@ static inline struct xs_desc_watch_page *xs_desc_find_watch_page(struct xs_desc_
 {
     UINT32 entry = h->watch_page_map ? h->watch_page_map[block] : block + 1;
 
-    return entry ? &h->watch_pages[entry - 1] : NULL;
+    return entry - 1 < h->watch_page_count ? &h->watch_pages[entry - 1] : NULL;
 }
 
 static inline void xs_desc_invalidate_watch_slot(struct xs_desc_heap *h, UINT32 idx)
@@ -2631,9 +2634,19 @@ static DECLSPEC_NOINLINE struct xs_desc_watch_page *xs_desc_admit_watch_page(str
         }
         return NULL;
     }
-    if (h->watch_pages_used == h->watch_page_count && h->watch_page_count < h->watch_page_limit
-            && !xs_desc_commit_watch_pages(h, min(h->watch_page_count * 2u, h->watch_page_limit)))
-        h->watch_page_limit = h->watch_page_count;
+    if (h->watch_pages_used == h->watch_page_count && h->watch_page_count < h->watch_page_limit)
+    {
+        UINT32 count = h->watch_page_count;
+
+        /* Grow past the base capacity only when a live block comes back
+         * after eviction. A one-pass stream keeps the base footprint. */
+        if (count < XS_DESC_WATCH_BASE_PAGES)
+            count = min(count * 2u, XS_DESC_WATCH_BASE_PAGES);
+        else if (h->watch_page_map[block] == XS_DESC_WATCH_EVICTED)
+            count += XS_DESC_WATCH_INITIAL_PAGES;
+        if (count != h->watch_page_count && !xs_desc_commit_watch_pages(h, min(count, h->watch_page_limit)))
+            h->watch_page_limit = h->watch_page_count;
+    }
     if (h->watch_pages_used < h->watch_page_count)
         entry = h->watch_pages_used++;
     else
@@ -2642,7 +2655,7 @@ static DECLSPEC_NOINLINE struct xs_desc_watch_page *xs_desc_admit_watch_page(str
         entry = (UINT64)h->watch_replace_seed * h->watch_page_count >> 32;
     }
     page = &h->watch_pages[entry];
-    if (page->page_id) h->watch_page_map[page->page_id - 1] = 0;
+    if (page->page_id) h->watch_page_map[page->page_id - 1] = XS_DESC_WATCH_EVICTED;
     h->watch_page_map[block] = entry + 1;
     return page;
 }

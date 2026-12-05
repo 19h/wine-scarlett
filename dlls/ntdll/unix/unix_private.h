@@ -756,6 +756,7 @@ struct gameos_physical_alias;
 struct gameos_physical_alias_batch;
 struct gameos_physical_allocation;
 struct gameos_physical_mapping_query;
+struct gameos_physical_mapping_index;
 struct gameos_physical_mappings;
 struct gameos_physical_writes;
 struct gameos_read_range;
@@ -768,6 +769,8 @@ extern NTSTATUS gameos_check_physical_aliases( struct gameos_physical_alias_batc
 extern NTSTATUS gameos_query_physical_allocations( struct gameos_physical_allocation *allocations, ULONG count );
 extern NTSTATUS gameos_query_physical_mappings( const struct gameos_physical_mapping_query *query,
         ULONG query_size, struct gameos_physical_mappings *mappings, ULONG mappings_size );
+extern NTSTATUS gameos_validate_physical_mappings( const struct gameos_physical_mapping_index *index,
+        UINT64 *generation );
 extern NTSTATUS gameos_query_physical_writes( struct gameos_physical_writes *writes, ULONG size,
         const UINT32 *frames, ULONG frame_count );
 extern ULONG_PTR gameos_query_physical_page_count( HANDLE section );

@@ -26,7 +26,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 #define XS_SPARSE_BANK_TILES 1024u
 #define XS_SPARSE_BANK_WORDS (XS_SPARSE_BANK_TILES / 64)
 #define XS_SPARSE_BANK_SIZE (XS_SPARSE_BANK_TILES * XS_SPARSE_TILE)
-#define XS_SPARSE_FRAME_COUNT 262144u
+#define XS_SPARSE_FRAME_COUNT GAMEOS_PHYSICAL_MAX_FRAMES
 #define XS_SPARSE_CPU_PAGE 4096u
 #define XS_SPARSE_ALL_PAGES 0xffffu
 #define XS_SPARSE_QUERY_HEADER offsetof(struct gameos_physical_mapping_query, frames)
@@ -91,7 +91,9 @@ struct xs_sparse_state
     UINT32 alias_capacity;
     bool alias_batch_valid, alias_batch_unavailable;
     bool frames_changed, sources_changed, watch_plan_valid, write_delta_unavailable;
+    bool mapping_validation_unavailable;
     struct gameos_physical_mapping_query *watch_query;
+    struct gameos_physical_mapping_index watch_index;
     struct gameos_physical_mappings *watch_mappings;
     struct gameos_physical_mapping *last_mappings;
     struct gameos_physical_writes *writes;
@@ -616,11 +618,13 @@ static bool xs_sparse_refresh_frame_list(struct xs_sparse_state *state)
 
     query->generation = 0;
     query->frame_count = writes->frame_count = count;
+    memset(state->watch_index.frames, 0, sizeof(state->watch_index.frames));
     for (i = 1, n = 0; i < XS_SPARSE_FRAME_COUNT; ++i)
         if (state->frames[i] && state->frames[i]->refs)
         {
             writes->frames[n].frame = i;
             query->frames[n++] = i;
+            state->watch_index.frames[i / 64] |= 1ull << (i % 64);
         }
     free(state->watch_query);
     free(state->writes);
@@ -724,10 +728,24 @@ static bool xs_sparse_watch_plan_is_current(struct xs_sparse_state *state)
 {
     struct gameos_physical_mapping_query query = {0};
     struct gameos_physical_mappings result;
+    UINT64 generation;
+    LONG status;
 
-    /* The complete plan already owns its frame leases. Only the VM
-     * generation needs checking while that frame set stays unchanged. */
-    return state->watch_plan_valid && !state->gameos(GAMEOS_QUERY_PHYSICAL_MAPPINGS,
+    if (!state->watch_plan_valid) return false;
+    if (!state->mapping_validation_unavailable)
+    {
+        state->watch_index.generation = state->watch_query->generation;
+        status = state->gameos(GAMEOS_VALIDATE_PHYSICAL_MAPPINGS, &state->watch_index, sizeof(state->watch_index),
+                &generation, sizeof(generation));
+        if (!status)
+        {
+            state->watch_query->generation = generation;
+            return true;
+        }
+        if (status != STATUS_NOT_SUPPORTED) return false;
+        state->mapping_validation_unavailable = true;
+    }
+    return !state->gameos(GAMEOS_QUERY_PHYSICAL_MAPPINGS,
             &query, XS_SPARSE_QUERY_HEADER, &result, sizeof(result))
             && result.generation == state->watch_query->generation;
 }

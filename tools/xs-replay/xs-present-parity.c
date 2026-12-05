@@ -71,7 +71,9 @@ static int wait_for_color(HWND hwnd, COLORREF expected)
 int main(int argc, char **argv)
 {
     static const float colors[][4] = {{1, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1}};
-    const bool expect_overlap = argc == 2 && !strcmp(argv[1], "--overlap");
+    static const float overwrite[4] = {1, 1, 1, 1};
+    const bool expect_direct = argc == 2 && !strcmp(argv[1], "--direct");
+    const bool expect_overlap = expect_direct || (argc == 2 && !strcmp(argv[1], "--overlap"));
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
     const D3D12_HEAP_PROPERTIES gpu = {D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1};
     const D3D12_DESCRIPTOR_HEAP_DESC rtv_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, ARRAYSIZE(colors)};
@@ -119,10 +121,14 @@ int main(int argc, char **argv)
                 NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&sources[i]));
         ID3D12Device2_CreateRenderTargetView(device->host_dev, sources[i]->host_res, NULL, rtv);
         ID3D12GraphicsCommandList6_ClearRenderTargetView(list, rtv, colors[i], 0, NULL);
-        barrier.Transition = (D3D12_RESOURCE_TRANSITION_BARRIER){sources[i]->host_res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE};
-        ID3D12GraphicsCommandList6_ResourceBarrier(list, 1, &barrier);
-        sources[i]->current_state = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        if (i != 2)
+        {
+            barrier.Transition = (D3D12_RESOURCE_TRANSITION_BARRIER){sources[i]->host_res,
+                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    i ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_COPY_SOURCE};
+            ID3D12GraphicsCommandList6_ResourceBarrier(list, 1, &barrier);
+            sources[i]->current_state = barrier.Transition.StateAfter;
+        }
     }
     CHECK(ID3D12GraphicsCommandList6_Close(list));
     submitted = (ID3D12CommandList *)list;
@@ -131,12 +137,29 @@ int main(int argc, char **argv)
 
     CHECK(present(queue, sources[0]));
     EXPECT(queue->swapchain && queue->sc_hwnd == hwnd);
+    if (expect_direct) EXPECT(!queue->present_cl);
     if (wait_for_color(hwnd, RGB(255, 0, 0))) return 2;
     CHECK(ID3D12CommandQueue_Wait(queue->host_queue, gate, 1));
     CHECK(present(queue, sources[0]));
     job = (struct present_job){queue, sources[1]};
     EXPECT((thread = CreateThread(NULL, 0, present_thread, &job, 0, NULL)));
     observation = WaitForSingleObject(thread, 100);
+    if (expect_direct && observation == WAIT_OBJECT_0)
+    {
+        CHECK(ID3D12CommandAllocator_Reset(allocator));
+        CHECK(ID3D12GraphicsCommandList6_Reset(list, allocator, NULL));
+        rtv = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(rtvs);
+        rtv.ptr += step;
+        barrier.Transition = (D3D12_RESOURCE_TRANSITION_BARRIER){sources[1]->host_res,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET};
+        ID3D12GraphicsCommandList6_ResourceBarrier(list, 1, &barrier);
+        ID3D12GraphicsCommandList6_ClearRenderTargetView(list, rtv, overwrite, 0, NULL);
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+        ID3D12GraphicsCommandList6_ResourceBarrier(list, 1, &barrier);
+        CHECK(ID3D12GraphicsCommandList6_Close(list));
+        ID3D12CommandQueue_ExecuteCommandLists(queue->host_queue, 1, &submitted);
+    }
     CHECK(ID3D12Fence_Signal(gate, 1));
     EXPECT(WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(thread, &status) && !status);
     CloseHandle(thread);
@@ -144,6 +167,13 @@ int main(int argc, char **argv)
             observation == WAIT_OBJECT_0 ? "returned" : "waited");
     EXPECT(observation == (expect_overlap ? WAIT_OBJECT_0 : WAIT_TIMEOUT));
     if (wait_for_color(hwnd, RGB(0, 255, 0))) return 2;
+    if (expect_direct)
+    {
+        CHECK(present(queue, sources[1]));
+        if (wait_for_color(hwnd, RGB(255, 255, 255))) return 2;
+        EXPECT(!queue->present_cl);
+        puts("The later write reached the next present while the preceding present saw the original source.");
+    }
 
     if (expect_overlap)
     {
@@ -169,6 +199,7 @@ int main(int argc, char **argv)
 
     CHECK(present(queue, sources[2]));
     EXPECT(queue->swapchain && queue->sc_width == 96);
+    if (expect_direct) EXPECT(!queue->present_cl);
     if (wait_for_color(hwnd, RGB(0, 0, 255))) return 2;
     for (i = 0; i < ARRAYSIZE(sources); ++i)
         if (sources[i]) IUnknown_Release((IUnknown *)sources[i]);

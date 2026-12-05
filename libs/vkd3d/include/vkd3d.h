@@ -583,6 +583,12 @@ VKD3D_API void vkd3d_set_log_callback(PFN_vkd3d_log callback);
 VKD3D_API HRESULT vkd3d_queue_signal_on_cpu(ID3D12CommandQueue *queue,
         ID3D12Fence *fence, uint64_t value);
 
+/* Wine's DXGI presentation handoff. Both fences are CPU-signaled. */
+VKD3D_API HRESULT vkd3d_queue_present_source(ID3D12CommandQueue *queue, ID3D12Resource *source,
+        D3D12_RESOURCE_STATES state, ID3D12Fence *ready, ID3D12Fence *submitted,
+        uint64_t value, VkImage *image, VkImageLayout *layout);
+VKD3D_API VkQueue vkd3d_acquire_vk_queue_after_handoff(ID3D12CommandQueue *queue);
+
 #endif  /* VKD3D_NO_PROTOTYPES */
 
 /*
@@ -632,6 +638,9 @@ typedef void (*PFN_vkd3d_set_log_callback)(PFN_vkd3d_log callback);
 /** Type of vkd3d_queue_signal_on_cpu(). \since 1.15 */
 typedef HRESULT (*PFN_vkd3d_queue_signal_on_cpu)(ID3D12CommandQueue *queue,
         ID3D12Fence *fence, uint64_t value);
+typedef HRESULT (*PFN_vkd3d_queue_present_source)(ID3D12CommandQueue *queue, ID3D12Resource *source,
+        D3D12_RESOURCE_STATES state, ID3D12Fence *ready, ID3D12Fence *submitted,
+        uint64_t value, VkImage *image, VkImageLayout *layout);
 
 #ifdef __cplusplus
 }

@@ -597,6 +597,11 @@ VKD3D_API HRESULT vkd3d_queue_signal_on_cpu(ID3D12CommandQueue *queue,
 VKD3D_API HRESULT vkd3d_queue_execute_and_signal(ID3D12CommandQueue *queue, unsigned int list_count,
         ID3D12CommandList *const *lists, unsigned int signal_count, const struct vkd3d_queue_fence_signal *signals);
 
+/* Private fence notification. S_FALSE means the threshold was already reached.
+ * Removing a notification waits for its callback, which must not call back into the fence. */
+VKD3D_API HRESULT vkd3d_fence_set_completion_callback(ID3D12Fence *fence, uint64_t value,
+        HANDLE data, PFN_vkd3d_signal_event callback, BOOL enable);
+
 /* Wine's DXGI presentation handoff. Both fences are CPU-signaled. */
 VKD3D_API HRESULT vkd3d_queue_present_source(ID3D12CommandQueue *queue, ID3D12Resource *source,
         D3D12_RESOURCE_STATES state, ID3D12Fence *ready, ID3D12Fence *submitted,
@@ -654,6 +659,8 @@ typedef HRESULT (*PFN_vkd3d_queue_signal_on_cpu)(ID3D12CommandQueue *queue,
         ID3D12Fence *fence, uint64_t value);
 typedef HRESULT (*PFN_vkd3d_queue_execute_and_signal)(ID3D12CommandQueue *queue, unsigned int list_count,
         ID3D12CommandList *const *lists, unsigned int signal_count, const struct vkd3d_queue_fence_signal *signals);
+typedef HRESULT (*PFN_vkd3d_fence_set_completion_callback)(ID3D12Fence *fence, uint64_t value,
+        HANDLE data, PFN_vkd3d_signal_event callback, BOOL enable);
 typedef HRESULT (*PFN_vkd3d_queue_present_source)(ID3D12CommandQueue *queue, ID3D12Resource *source,
         D3D12_RESOURCE_STATES state, ID3D12Fence *ready, ID3D12Fence *submitted,
         uint64_t value, VkImage *image, VkImageLayout *layout);

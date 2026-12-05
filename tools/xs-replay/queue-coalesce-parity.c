@@ -353,6 +353,10 @@ static int held_run(HMODULE dll, struct xs_cmd_queue *queue, void *allocator, ID
 
 int main(int argc, char **argv)
 {
+    const bool fence_wake = argc == 2 && !strcmp(argv[1], "--fence-wake-timing");
+    const bool fence_rewind = argc == 2 && !strcmp(argv[1], "--fence-wake-rewind");
+    const bool fence_abandon = argc == 2 && !strcmp(argv[1], "--fence-wake-abandon");
+    const bool fence_expire = argc == 2 && !strcmp(argv[1], "--fence-wake-expire");
     const bool run_small = argc == 2 && !strcmp(argv[1], "--held-run-small");
     const bool run_guest_signal = argc == 2 && !strcmp(argv[1], "--held-run-guest-signal");
     const bool run_observable = argc == 2 && !strcmp(argv[1], "--held-run-observable");
@@ -379,10 +383,13 @@ int main(int argc, char **argv)
     struct xs_cmd_queue *producer, *consumer;
     struct xs_cmd_list *write, *read;
     struct xs_device *device;
+    LARGE_INTEGER gate_start, gate_end, frequency;
     ID3D12Resource *resources[3];
     ID3D12Fence *fences[4];
     UINT32 *src, *dst;
     void *allocator;
+    UINT fence_passes = fence_wake ? 96 : fence_expire ? 1 : argc == 1 || fence_rewind || fence_abandon ? 12 : 0;
+    LONGLONG gate_ticks = 0;
     UINT pass, i;
     bool split = argc == 2 && !strcmp(argv[1], "--replay-split");
     bool repeat = split || (argc == 2 && !strcmp(argv[1], "--replay"));
@@ -392,7 +399,8 @@ int main(int argc, char **argv)
     bool timing = completion || (argc == 2 && !strcmp(argv[1], "--timing"));
     bool blocked = argc == 2 && !strcmp(argv[1], "--blocked-host-submission");
 
-    EXPECT(dll && event && label && (argc == 1 || repeat || timing || blocked || run_held));
+    EXPECT(dll && event && label && (fence_passes || repeat || timing || blocked || run_held));
+    if (fence_wake) EXPECT(QueryPerformanceFrequency(&frequency));
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
     CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&producer));
@@ -406,6 +414,18 @@ int main(int argc, char **argv)
                 NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&resources[i]));
     CHECK(ID3D12Resource_Map(resources[0], 0, NULL, (void **)&src));
     CHECK(ID3D12Resource_Map(resources[2], 0, NULL, (void **)&dst));
+
+    if (fence_abandon)
+    {
+        CHECK(METHOD(producer, 17, order_fn)(producer, fences[0], 1));
+        CHECK(METHOD(producer, 16, order_fn)(producer, fences[3], 1));
+        EXPECT(WaitForSingleObject(event, 20) == WAIT_TIMEOUT);
+        EXPECT(!IUnknown_Release((IUnknown *)producer));
+        CHECK(ID3D12Fence_Signal(fences[0], 1));
+        EXPECT(!ID3D12Fence_GetCompletedValue(fences[3]));
+        CHECK(ID3D12Fence_Signal(fences[0], 0));
+        CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&producer));
+    }
 
     if (repeat && replay(dll, producer, allocator, resources, fences, event, label, src, dst, split)) return 1;
     if (blocked && blocked_host_submission(dll, producer, allocator, resources, fences, event, src, dst)) return 1;
@@ -421,7 +441,7 @@ int main(int argc, char **argv)
         producer->epoch_fence = saved_epoch;
     }
 
-    for (pass = 1; argc == 1 && pass <= 12; ++pass)
+    for (pass = 1; pass <= fence_passes; ++pass)
     {
         ULONGLONG deadline;
 
@@ -446,17 +466,48 @@ int main(int argc, char **argv)
         METHOD(consumer, 10, submit_fn)(consumer, 1, (void **)&read);
         CHECK(METHOD(consumer, 16, order_fn)(consumer, fences[2], pass));
         CHECK(ID3D12Fence_SetEventOnCompletion(fences[2], pass, event));
-        EXPECT(WaitForSingleObject(event, 20) == WAIT_TIMEOUT);
+        EXPECT(WaitForSingleObject(event, fence_wake || fence_expire ? 3 : 20) == WAIT_TIMEOUT);
         EXPECT(InterlockedCompareExchange64(label, 0, 0) == pass - 1);
         EXPECT(device->sched_thread);
 
-        CHECK(ID3D12Fence_Signal(fences[0], pass));
-        EXPECT(WaitForSingleObject(event, 15000) == WAIT_OBJECT_0);
+        if (fence_wake) QueryPerformanceCounter(&gate_start);
+        if (fence_rewind)
+        {
+            EnterCriticalSection(&device->sched_lock);
+            CHECK(ID3D12Fence_Signal(fences[0], pass));
+            CHECK(ID3D12Fence_Signal(fences[0], 0));
+            LeaveCriticalSection(&device->sched_lock);
+        }
+        else if (!fence_expire) CHECK(ID3D12Fence_Signal(fences[0], pass));
+        EXPECT(WaitForSingleObject(event, fence_rewind || fence_expire ? 250 : 15000) == WAIT_OBJECT_0);
+        if (fence_wake)
+        {
+            QueryPerformanceCounter(&gate_end);
+            gate_ticks += gate_end.QuadPart - gate_start.QuadPart;
+        }
         EXPECT(*dst == *src);
         deadline = GetTickCount64() + 15000;
         while (InterlockedCompareExchange64(label, 0, 0) != pass && GetTickCount64() < deadline) Sleep(1);
         EXPECT(InterlockedCompareExchange64(label, 0, 0) == pass);
         IUnknown_Release((IUnknown *)read);
+        IUnknown_Release((IUnknown *)write);
+    }
+
+    if (fence_abandon)
+    {
+        CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL,
+                GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&write));
+        ID3D12GraphicsCommandList6_CopyBufferRegion(write->host_cl, resources[2], 0, resources[0], 0, sizeof(*src));
+        CHECK(METHOD(write, 9, close_fn)(write));
+        *src = 0x1234fedcu;
+        EnterCriticalSection(&device->sched_lock);
+        METHOD(producer, 10, submit_fn)(producer, 1, (void **)&write);
+        EXPECT(!IUnknown_Release((IUnknown *)producer));
+        LeaveCriticalSection(&device->sched_lock);
+        producer = NULL;
+        CHECK(ID3D12CommandQueue_Signal(consumer->host_queue, ((struct xs_fence *)fences[3])->host_fence, 1));
+        CHECK(ID3D12Fence_SetEventOnCompletion(fences[3], 1, event));
+        EXPECT(WaitForSingleObject(event, 5000) == WAIT_OBJECT_0 && *dst == *src);
         IUnknown_Release((IUnknown *)write);
     }
 
@@ -466,10 +517,16 @@ int main(int argc, char **argv)
     for (i = 0; i < ARRAYSIZE(fences); ++i) ID3D12Fence_Release(fences[i]);
     IUnknown_Release((IUnknown *)allocator);
     IUnknown_Release((IUnknown *)consumer);
-    IUnknown_Release((IUnknown *)producer);
+    if (producer) IUnknown_Release((IUnknown *)producer);
     IUnknown_Release((IUnknown *)device);
     VirtualFree((void *)label, 0, MEM_RELEASE);
     CloseHandle(event);
-    if (argc == 1) puts("Twelve gated cross-queue copies and CPU-visible labels completed in order");
+    if (fence_wake)
+        printf("%u gated cross-queue copies completed in %.3f ms on average after releasing the gate\n",
+                fence_passes, 1000.0 * gate_ticks / (frequency.QuadPart * fence_passes));
+    else if (fence_expire) puts("The aged fence wait completed its copy and label without a fence signal.");
+    else if (fence_rewind) puts("Cross-queue copies and labels completed across fence rewinds.");
+    else if (fence_abandon) puts("The replacement queue completed copies and submitted ready work at release after canceling an abandoned wait.");
+    else if (fence_passes) puts("Twelve gated cross-queue copies and CPU-visible labels completed in order");
     return 0;
 }

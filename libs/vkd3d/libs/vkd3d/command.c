@@ -22,6 +22,8 @@
 #include "wine/d3d12_private.h"
 #include <math.h>
 
+static const struct ID3D12Fence1Vtbl d3d12_fence_vtbl;
+
 static void d3d12_fence_incref(struct d3d12_fence *fence);
 static void d3d12_fence_decref(struct d3d12_fence *fence);
 static HRESULT d3d12_fence_signal(struct d3d12_fence *fence, uint64_t value, VkFence vk_fence, bool on_cpu);
@@ -1194,6 +1196,40 @@ bool d3d12_fence_add_waiting_event(struct d3d12_fence *fence, HANDLE event,
     e->value = value;
 
     return true;
+}
+
+HRESULT vkd3d_fence_set_completion_callback(ID3D12Fence *iface, uint64_t value,
+        HANDLE data, PFN_vkd3d_signal_event callback, BOOL enable)
+{
+    ID3D12Fence1 *iface1 = (ID3D12Fence1 *)iface;
+    struct d3d12_fence *fence;
+    HRESULT hr = S_OK;
+    size_t i;
+
+    if (!iface1 || iface1->lpVtbl != &d3d12_fence_vtbl || !callback || !data) return E_INVALIDARG;
+    fence = impl_from_ID3D12Fence1(iface1);
+    vkd3d_mutex_lock(&fence->mutex);
+    if (enable)
+    {
+        if (value <= fence->value)
+            hr = S_FALSE;
+        else if (!d3d12_fence_add_waiting_event(fence, data, NULL, callback, value))
+            hr = E_OUTOFMEMORY;
+    }
+    else
+    {
+        for (i = 0; i < fence->event_count; ++i)
+        {
+            struct vkd3d_waiting_event *entry = &fence->events[i];
+
+            if (entry->event != data || entry->signal != callback) continue;
+            --fence->event_count;
+            memmove(entry, entry + 1, (fence->event_count - i) * sizeof(*entry));
+            break;
+        }
+    }
+    vkd3d_mutex_unlock(&fence->mutex);
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE d3d12_fence_SetEventOnCompletion(ID3D12Fence1 *iface,

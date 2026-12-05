@@ -1864,9 +1864,8 @@ static void d3d12_swapchain_destroy_vulkan_resources(struct d3d12_swapchain *swa
     VkQueue vk_queue;
     unsigned int i;
 
-    if (swapchain->command_queue)
+    if (swapchain->command_queue && (vk_queue = vkd3d_acquire_vk_queue(swapchain->command_queue)))
     {
-        vk_queue = vkd3d_acquire_vk_queue(swapchain->command_queue);
         vk_funcs->p_vkQueueWaitIdle(vk_queue);
         vkd3d_release_vk_queue(swapchain->command_queue);
     }
@@ -2323,6 +2322,9 @@ static VkResult d3d12_swapchain_queue_present(struct d3d12_swapchain *swapchain,
         vk_queue = swapchain->acquire_source_queue(swapchain->command_queue);
     else
         vk_queue = vkd3d_acquire_vk_queue(swapchain->command_queue);
+
+    if (!vk_queue)
+        return VK_ERROR_DEVICE_LOST;
 
     submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submit_info.pNext = NULL;

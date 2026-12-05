@@ -1053,6 +1053,7 @@ struct d3d12_root_signature
 {
     ID3D12RootSignature ID3D12RootSignature_iface;
     unsigned int refcount;
+    unsigned int internal_refcount;
 
     VkPipelineLayout vk_pipeline_layout;
     struct d3d12_descriptor_set_layout descriptor_set_layouts[VKD3D_MAX_DESCRIPTOR_SETS];
@@ -1091,6 +1092,9 @@ struct d3d12_root_signature
 
     unsigned int static_sampler_count;
     VkSampler *static_samplers;
+    VkDescriptorPool static_sampler_pool;
+    VkDescriptorSet static_sampler_set;
+    unsigned int static_sampler_set_index;
 
     struct d3d12_device *device;
 
@@ -1100,6 +1104,8 @@ struct d3d12_root_signature
 HRESULT d3d12_root_signature_create(struct d3d12_device *device, const void *bytecode,
         size_t bytecode_length, struct d3d12_root_signature **root_signature);
 struct d3d12_root_signature *unsafe_impl_from_ID3D12RootSignature(ID3D12RootSignature *iface);
+void d3d12_root_signature_incref(struct d3d12_root_signature *signature);
+void d3d12_root_signature_decref(struct d3d12_root_signature *signature);
 
 int vkd3d_parse_root_signature_v_1_0(const struct vkd3d_shader_code *dxbc,
         struct vkd3d_shader_versioned_root_signature_desc *desc);
@@ -1290,6 +1296,9 @@ struct d3d12_command_allocator
     unsigned int vk_pool_sizes[VKD3D_SHADER_DESCRIPTOR_TYPE_COUNT];
     VkDescriptorPool mesh_batch_pool;
     struct vkd3d_vk_descriptor_pool_array mesh_batch_pools;
+    struct d3d12_root_signature **static_sampler_signatures;
+    size_t static_sampler_signatures_size;
+    size_t static_sampler_signature_count;
 
     struct vkd3d_view **views;
     size_t views_size;

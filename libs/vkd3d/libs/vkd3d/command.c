@@ -1914,6 +1914,9 @@ static void d3d12_command_allocator_free_resources(struct d3d12_command_allocato
         vkd3d_vk_descriptor_pool_array_destroy_pools(&allocator->descriptor_pools[i], device);
     }
 
+    while (allocator->static_sampler_signature_count)
+        d3d12_root_signature_decref(allocator->static_sampler_signatures[--allocator->static_sampler_signature_count]);
+
     for (i = 0; i < allocator->framebuffer_count; ++i)
     {
         VK_CALL(vkDestroyFramebuffer(device->vk_device, allocator->framebuffers[i], NULL));
@@ -1987,6 +1990,7 @@ static ULONG STDMETHODCALLTYPE d3d12_command_allocator_Release(ID3D12CommandAllo
         d3d12_command_allocator_state_release(allocator->state);
         d3d12_command_allocator_free_resources(allocator, false);
         vkd3d_vk_descriptor_pool_array_cleanup(&allocator->mesh_batch_pools);
+        vkd3d_free(allocator->static_sampler_signatures);
         vkd3d_free(allocator->transfer_buffers);
         vkd3d_free(allocator->buffer_views);
         vkd3d_free(allocator->views);
@@ -2196,6 +2200,9 @@ static HRESULT d3d12_command_allocator_init(struct d3d12_command_allocator *allo
     memset(allocator->vk_descriptor_pools, 0, sizeof(allocator->vk_descriptor_pools));
     allocator->mesh_batch_pool = VK_NULL_HANDLE;
     vkd3d_vk_descriptor_pool_array_init(&allocator->mesh_batch_pools);
+    allocator->static_sampler_signatures = NULL;
+    allocator->static_sampler_signatures_size = 0;
+    allocator->static_sampler_signature_count = 0;
 
     for (i = 0; i < ARRAY_SIZE(allocator->free_descriptor_pools); ++i)
     {
@@ -3050,6 +3057,25 @@ static bool d3d12_command_list_update_graphics_pipeline(struct d3d12_command_lis
     return true;
 }
 
+static bool d3d12_command_allocator_retain_sampler_signature(struct d3d12_command_allocator *allocator,
+        struct d3d12_root_signature *signature)
+{
+    size_t i;
+
+    for (i = allocator->static_sampler_signature_count; i; --i)
+        if (allocator->static_sampler_signatures[i - 1] == signature)
+            return true;
+
+    /* A closed list can execute again until its allocator is reset. Hold
+     * the set, its layout and its immutable samplers for that whole lifetime. */
+    if (!vkd3d_array_reserve((void **)&allocator->static_sampler_signatures, &allocator->static_sampler_signatures_size,
+            allocator->static_sampler_signature_count + 1, sizeof(*allocator->static_sampler_signatures)))
+        return false;
+    d3d12_root_signature_incref(signature);
+    allocator->static_sampler_signatures[allocator->static_sampler_signature_count++] = signature;
+    return true;
+}
+
 static void d3d12_command_list_prepare_descriptors(struct d3d12_command_list *list,
         enum vkd3d_pipeline_bind_point bind_point)
 {
@@ -3078,6 +3104,12 @@ static void d3d12_command_list_prepare_descriptors(struct d3d12_command_list *li
     bindings->descriptor_set_count = 0;
     for (i = root_signature->main_set; i < root_signature->vk_set_count; ++i)
     {
+        if (root_signature->static_sampler_set && i == root_signature->static_sampler_set_index
+                && d3d12_command_allocator_retain_sampler_signature(list->allocator, (struct d3d12_root_signature *)root_signature))
+        {
+            bindings->descriptor_sets[bindings->descriptor_set_count++] = root_signature->static_sampler_set;
+            continue;
+        }
         layout = &root_signature->descriptor_set_layouts[i];
         unbounded_offset = layout->unbounded_offset;
         table_index = layout->table_index;

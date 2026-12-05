@@ -50,6 +50,11 @@ static HRESULT STDMETHODCALLTYPE d3d12_root_signature_QueryInterface(ID3D12RootS
     return E_NOINTERFACE;
 }
 
+void d3d12_root_signature_incref(struct d3d12_root_signature *signature)
+{
+    vkd3d_atomic_increment_u32(&signature->internal_refcount);
+}
+
 static ULONG STDMETHODCALLTYPE d3d12_root_signature_AddRef(ID3D12RootSignature *iface)
 {
     struct d3d12_root_signature *root_signature = impl_from_ID3D12RootSignature(iface);
@@ -57,6 +62,11 @@ static ULONG STDMETHODCALLTYPE d3d12_root_signature_AddRef(ID3D12RootSignature *
 
     TRACE("%p increasing refcount to %u.\n", root_signature, refcount);
 
+    if (refcount == 1)
+    {
+        d3d12_root_signature_incref(root_signature);
+        d3d12_device_add_ref(root_signature->device);
+    }
     return refcount;
 }
 
@@ -78,6 +88,8 @@ static void d3d12_root_signature_cleanup(struct d3d12_root_signature *root_signa
         VK_CALL(vkDestroyPipelineLayout(device->vk_device, root_signature->vk_pipeline_layout, NULL));
     if (root_signature->mesh_batch_layout)
         VK_CALL(vkDestroyDescriptorSetLayout(device->vk_device, root_signature->mesh_batch_layout, NULL));
+    if (root_signature->static_sampler_pool)
+        VK_CALL(vkDestroyDescriptorPool(device->vk_device, root_signature->static_sampler_pool, NULL));
     for (i = 0; i < root_signature->vk_set_count; ++i)
     {
         d3d12_descriptor_set_layout_cleanup(&root_signature->descriptor_set_layouts[i], device);
@@ -110,6 +122,16 @@ static void d3d12_root_signature_cleanup(struct d3d12_root_signature *root_signa
         vkd3d_free(root_signature->static_samplers);
 }
 
+void d3d12_root_signature_decref(struct d3d12_root_signature *signature)
+{
+    if (!vkd3d_atomic_decrement_u32(&signature->internal_refcount))
+    {
+        vkd3d_private_store_destroy(&signature->private_store);
+        d3d12_root_signature_cleanup(signature, signature->device);
+        vkd3d_free(signature);
+    }
+}
+
 static ULONG STDMETHODCALLTYPE d3d12_root_signature_Release(ID3D12RootSignature *iface)
 {
     struct d3d12_root_signature *root_signature = impl_from_ID3D12RootSignature(iface);
@@ -120,9 +142,8 @@ static ULONG STDMETHODCALLTYPE d3d12_root_signature_Release(ID3D12RootSignature 
     if (!refcount)
     {
         struct d3d12_device *device = root_signature->device;
-        vkd3d_private_store_destroy(&root_signature->private_store);
-        d3d12_root_signature_cleanup(root_signature, device);
-        vkd3d_free(root_signature);
+
+        d3d12_root_signature_decref(root_signature);
         d3d12_device_release(device);
     }
 
@@ -1414,6 +1435,46 @@ static HRESULT d3d12_root_signature_init_static_samplers(struct d3d12_root_signa
     return S_OK;
 }
 
+static void d3d12_root_signature_create_static_sampler_set(struct d3d12_root_signature *signature,
+        const struct vkd3d_descriptor_set_context *context)
+{
+    const struct vk_binding_array *array = context->use_vk_heaps ? context->static_samplers_descriptor_set
+            : context->current_binding_array[VKD3D_SHADER_DESCRIPTOR_TYPE_SAMPLER];
+    const struct vkd3d_vk_device_procs *vk_procs = &signature->device->vk_procs;
+    VkDevice vk_device = signature->device->vk_device;
+    VkDescriptorPoolSize size = {VK_DESCRIPTOR_TYPE_SAMPLER, signature->static_sampler_count};
+    VkDescriptorPoolCreateInfo pool = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 1, 1, &size};
+    VkDescriptorSetAllocateInfo alloc = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    VkDescriptorSet set;
+    VkResult vr;
+
+    /* A sampler table or ordinary root descriptor can share this layout.
+     * Only sets consisting entirely of immutable samplers can be reused. */
+    if (!signature->static_sampler_count || !array || array->count != signature->static_sampler_count)
+        return;
+
+    if ((vr = VK_CALL(vkCreateDescriptorPool(vk_device, &pool, NULL, &signature->static_sampler_pool))) < 0)
+    {
+        WARN("Failed to create a static sampler pool, vr %d.\n", vr);
+        signature->static_sampler_pool = VK_NULL_HANDLE;
+        return;
+    }
+
+    alloc.descriptorPool = signature->static_sampler_pool;
+    alloc.descriptorSetCount = 1;
+    alloc.pSetLayouts = &signature->descriptor_set_layouts[array->descriptor_set].vk_layout;
+    if ((vr = VK_CALL(vkAllocateDescriptorSets(vk_device, &alloc, &set))) < 0)
+    {
+        WARN("Failed to allocate a shared static sampler set, vr %d.\n", vr);
+        VK_CALL(vkDestroyDescriptorPool(vk_device, signature->static_sampler_pool, NULL));
+        signature->static_sampler_pool = VK_NULL_HANDLE;
+        return;
+    }
+
+    signature->static_sampler_set = set;
+    signature->static_sampler_set_index = array->descriptor_set;
+}
+
 static void d3d12_root_signature_init_descriptor_table_push_constants(struct d3d12_root_signature *root_signature,
         const struct vkd3d_descriptor_set_context *context)
 {
@@ -1744,6 +1805,7 @@ static HRESULT d3d12_root_signature_init(struct d3d12_root_signature *root_signa
 
     root_signature->ID3D12RootSignature_iface.lpVtbl = &d3d12_root_signature_vtbl;
     root_signature->refcount = 1;
+    root_signature->internal_refcount = 1;
 
     root_signature->vk_pipeline_layout = VK_NULL_HANDLE;
     root_signature->vk_set_count = 0;
@@ -1758,6 +1820,9 @@ static HRESULT d3d12_root_signature_init(struct d3d12_root_signature *root_signa
     root_signature->uav_counter_offsets = NULL;
     root_signature->static_sampler_count = 0;
     root_signature->static_samplers = NULL;
+    root_signature->static_sampler_pool = VK_NULL_HANDLE;
+    root_signature->static_sampler_set = VK_NULL_HANDLE;
+    root_signature->static_sampler_set_index = 0;
     root_signature->device = device;
 
     if (desc->Flags & ~(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
@@ -1839,6 +1904,7 @@ static HRESULT d3d12_root_signature_init(struct d3d12_root_signature *root_signa
     if (FAILED(hr = d3d12_root_signature_create_descriptor_set_layouts(root_signature, &context)))
         goto fail;
 
+    d3d12_root_signature_create_static_sampler_set(root_signature, &context);
     descriptor_set_context_cleanup(&context);
 
     i = d3d12_root_signature_copy_descriptor_set_layouts(root_signature, vk_layouts);

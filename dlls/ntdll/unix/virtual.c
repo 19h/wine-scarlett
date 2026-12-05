@@ -9085,15 +9085,55 @@ incomplete:
     return STATUS_SUCCESS;
 }
 
+/* Probe short runs of sparse aliases together. The probe never resets a
+ * PTE, including in the gaps. A dirty interval still uses the normal
+ * reset query, which also collects writes made since the probe. */
+static void gameos_probe_sparse_watches( const struct gameos_watch_batch *batch,
+        ULONG first, const UINT_PTR *allocations, BOOL *probe_clean )
+{
+#ifdef USE_UFFD_WRITEWATCH
+    struct page_region regions[128];
+    ULONG i, j;
+
+    for (i = first; i < batch->requested; i = j)
+    {
+        UINT64 start = batch->intervals[i].start;
+        struct pm_scan_arg arg = {.size = sizeof(arg), .vec = (UINT_PTR)regions, .vec_len = ARRAY_SIZE(regions),
+                .flags = PM_SCAN_CHECK_WPASYNC, .category_mask = PAGE_IS_WRITTEN, .return_mask = PAGE_IS_WRITTEN};
+        int count, p = 0;
+        ULONG k;
+
+        j = i + 1;
+        if (!allocations[i]) continue;
+        while (j < batch->requested && allocations[j] == allocations[i]
+                && batch->intervals[j].start >= batch->intervals[j - 1].end
+                && batch->intervals[j].start - batch->intervals[j - 1].end <= GAMEOS_PHYS_PAGE_SIZE
+                && batch->intervals[j].end - start <= 4 * 1024 * 1024) ++j;
+        if (j == i + 1) continue;
+        arg.start = start;
+        arg.end = batch->intervals[j - 1].end;
+        count = ioctl( pagemap_fd, PAGEMAP_SCAN, &arg );
+        if (count < 0 || arg.walk_end != arg.end) continue;
+        for (k = i; k < j; ++k)
+        {
+            while (p < count && regions[p].end <= batch->intervals[k].start) ++p;
+            probe_clean[k] = p == count || regions[p].start >= batch->intervals[k].end;
+        }
+    }
+#endif
+}
+
 /* Consume exactly the requested ranges, preserving all write watches in the gaps.
  * A full result resumes after its last page. Later intervals remain untouched.
  * The ranges are validated under virtual_mutex; the kernel scans run outside it,
  * so that several threads can collect disjoint batches at once. A view changed
  * in between can only make its scan fail or report pages the caller rereads. */
-NTSTATUS gameos_collect_write_watch( struct gameos_watch_batch *batch )
+NTSTATUS gameos_collect_write_watch( struct gameos_watch_batch *batch, BOOL physical )
 {
     ULONG i, used = 0, requested = batch->requested;
-    BOOL valid[ARRAY_SIZE(batch->intervals)];
+    BOOL valid[ARRAY_SIZE(batch->intervals)], probe_clean[ARRAY_SIZE(batch->intervals)];
+    UINT_PTR allocations[ARRAY_SIZE(batch->intervals)];
+    const struct file_view *view = NULL;
     sigset_t sigset;
     batch->completed = 0;
     if (!use_kernel_writewatch || enable_write_exceptions || sizeof(void *) != sizeof(UINT64)
@@ -9104,18 +9144,41 @@ NTSTATUS gameos_collect_write_watch( struct gameos_watch_batch *batch )
     for (i = 0; i < requested; ++i)
     {
         const struct gameos_watch_interval *iv = &batch->intervals[i];
-        valid[i] = iv->end > iv->start && !((iv->start | iv->end) & page_mask)
-                && is_write_watch_range( (void *)(UINT_PTR)iv->start, iv->end - iv->start );
+        const void *base = (void *)(UINT_PTR)iv->start;
+        SIZE_T size = iv->end - iv->start;
+
+        valid[i] = FALSE;
+        if (physical) allocations[i] = 0;
+        if (iv->end <= iv->start || ((iv->start | iv->end) & page_mask)) continue;
+        if (physical)
+        {
+            if (!view || iv->start < (UINT_PTR)view->base || iv->end > (UINT_PTR)view->base + view->size)
+                view = find_view( base, size );
+            if (view)
+            {
+                valid[i] = !!(view->protect & VPROT_WRITEWATCH);
+                if (valid[i]) allocations[i] = (UINT_PTR)view->base;
+                continue;
+            }
+        }
+        valid[i] = is_write_watch_range( base, size );
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    if (physical) memset( probe_clean, 0, sizeof(probe_clean) );
     for (i = 0; i < requested && used < ARRAY_SIZE(batch->pages); ++i)
     {
         struct gameos_watch_interval *iv = &batch->intervals[i];
         void *base = (void *)(UINT_PTR)iv->start;
         SIZE_T size = iv->end - iv->start;
         ULONG_PTR count = ARRAY_SIZE(batch->pages) - used;
+
+        /* Use the first two exact queries as a sample. Dense batches
+         * can then skip the read-only scan entirely. */
+        if (physical && i == 2 && (!batch->intervals[0].count || !batch->intervals[1].count))
+            gameos_probe_sparse_watches( batch, i, allocations, probe_clean );
         iv->first = used;
-        if (!valid[i] || kernel_get_write_watches( base, size, (void **)&batch->pages[used], &count, TRUE ))
+        if (physical && probe_clean[i]) iv->count = 0;
+        else if (!valid[i] || kernel_get_write_watches( base, size, (void **)&batch->pages[used], &count, TRUE ))
             iv->count = ~0u;
         else
         {

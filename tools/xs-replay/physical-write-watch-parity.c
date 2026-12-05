@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <string.h>
 #include "wine/gameos_memory.h"
 
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
@@ -56,7 +57,63 @@ static int test_watch_slices(graphics_call call)
     return 0;
 }
 
-int main(void)
+static int test_sparse_probe(graphics_call call)
+{
+    struct gameos_physical_alias lease = {0};
+    struct gameos_watch_batch batch = {.requested = 5};
+    struct write_sample sample = {.frame_count = 2};
+    ULONG_PTR pfns[2], count = 2;
+    BYTE *data, *writer;
+    void *dirty[8];
+    DWORD granularity;
+    UINT32 i;
+
+    CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == 2);
+    CHECK((data = VirtualAlloc(NULL, 2 * FRAME, MEM_RESERVE, PAGE_READWRITE)));
+    CHECK((writer = VirtualAlloc(NULL, 9 * FRAME, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE)));
+    CHECK(MapUserPhysicalPages(data, 2, pfns));
+    CHECK(MapUserPhysicalPages(writer + 5 * FRAME, 1, pfns + 1));
+    CHECK(!ResetWriteWatch(writer + 5 * FRAME, FRAME));
+    for (i = 0; i < batch.requested; ++i)
+    {
+        CHECK(MapUserPhysicalPages(writer + 2 * i * FRAME, 1, pfns));
+        CHECK(!ResetWriteWatch(writer + 2 * i * FRAME, FRAME));
+    }
+    lease.address = (UINT_PTR)data;
+    lease.size = 2 * FRAME;
+    CHECK(!call(GAMEOS_ACQUIRE_PHYSICAL_ALIAS, &lease, sizeof(lease), NULL, 0));
+    sample.frames[0].frame = pfns[0] / PAGES_PER_FRAME;
+    sample.frames[1].frame = pfns[1] / PAGES_PER_FRAME;
+    CHECK(!query(call, &sample));
+
+    for (i = 0; i < batch.requested; ++i)
+    {
+        batch.intervals[i].start = (UINT_PTR)writer + 2 * i * FRAME;
+        batch.intervals[i].end = batch.intervals[i].start + FRAME;
+    }
+    writer[3 * PAGE] = 0x37;
+    writer[5 * FRAME + 5 * PAGE] = 0x51;
+    writer[4 * FRAME + 9 * PAGE] = 0x97;
+    CHECK(!call(GAMEOS_COLLECT_PHYSICAL_WRITE_WATCH, &batch, sizeof(batch), NULL, 0));
+    CHECK(batch.completed == 5 && batch.intervals[0].count == 1 && !batch.intervals[1].count
+            && batch.intervals[2].count == 1 && !batch.intervals[3].count && !batch.intervals[4].count);
+    CHECK(batch.pages[0] == (UINT_PTR)writer + 3 * PAGE);
+    CHECK(batch.pages[1] == (UINT_PTR)writer + 4 * FRAME + 9 * PAGE);
+    CHECK(!query(call, &sample) && sample.frames[0].pages == ((1 << 3) | (1 << 9)) && !sample.frames[1].pages);
+    count = ARRAYSIZE(dirty);
+    CHECK(!GetWriteWatch(WRITE_WATCH_FLAG_RESET, writer + 5 * FRAME, FRAME, dirty, &count, &granularity));
+    CHECK(count == 1 && dirty[0] == writer + 5 * FRAME + 5 * PAGE);
+    CHECK(!query(call, &sample) && !sample.frames[0].pages && sample.frames[1].pages == (1 << 5));
+
+    CHECK(!call(GAMEOS_RELEASE_PHYSICAL_ALIAS, &lease, sizeof(lease), NULL, 0));
+    CHECK(VirtualFree(writer, 0, MEM_RELEASE) && VirtualFree(data, 0, MEM_RELEASE));
+    count = 2;
+    CHECK(FreeUserPhysicalPages(GetCurrentProcess(), &count, pfns));
+    puts("Sparse watch collection consumed only requested intervals across watched and reserved gaps");
+    return 0;
+}
+
+int main(int argc, char **argv)
 {
     graphics_call call = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
     struct gameos_physical_alias lease = {0};
@@ -70,7 +127,9 @@ int main(void)
     void *dirty[8];
     DWORD granularity;
 
-    CHECK(call && AllocateUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == 2);
+    CHECK(call);
+    if (argc == 2 && !strcmp(argv[1], "--sparse-probe")) return test_sparse_probe(call);
+    CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == 2);
     CHECK(!test_watch_slices(call));
     CHECK((guest = VirtualAlloc(NULL, 2 * FRAME, MEM_RESERVE, PAGE_READWRITE)));
     CHECK((writer = VirtualAlloc(NULL, 2 * FRAME, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE)));

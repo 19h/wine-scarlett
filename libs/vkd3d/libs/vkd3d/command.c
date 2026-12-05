@@ -6971,6 +6971,119 @@ HRESULT vkd3d_copy_buffer_regions(ID3D12GraphicsCommandList *iface, ID3D12Resour
     return S_OK;
 }
 
+HRESULT vkd3d_copy_texture_uploads(ID3D12GraphicsCommandList *iface, unsigned int count,
+        const struct vkd3d_texture_upload_region *regions)
+{
+    const struct vkd3d_vk_device_procs *vk_procs;
+    VkImageMemoryBarrier barriers[VKD3D_TEXTURE_UPLOAD_BATCH_SIZE];
+    VkBufferImageCopy copies[VKD3D_TEXTURE_UPLOAD_BATCH_SIZE];
+    struct
+    {
+        struct d3d12_resource *dst, *src;
+        unsigned int first;
+    } commands[VKD3D_TEXTURE_UPLOAD_BATCH_SIZE];
+    struct d3d12_resource *dst = NULL, *src = NULL;
+    const struct vkd3d_format *format = NULL;
+    struct d3d12_command_list *list;
+    unsigned int i, subresources = 0, barrier_count = 0, command_count = 0;
+    VkPipelineStageFlags src_stages = 0;
+    DXGI_FORMAT dxgi_format = DXGI_FORMAT_UNKNOWN;
+
+    if (!iface || iface->lpVtbl != (const ID3D12GraphicsCommandListVtbl *)&d3d12_command_list_vtbl)
+        return E_NOINTERFACE;
+    list = unsafe_impl_from_ID3D12CommandList((ID3D12CommandList *)iface);
+    if (!list->is_recording || !count || count > ARRAY_SIZE(copies) || !regions)
+        return E_INVALIDARG;
+
+    for (i = 0; i < count; ++i)
+    {
+        const struct vkd3d_texture_upload_region *region = &regions[i];
+        bool new_dst = !i || region->dst != regions[i - 1].dst;
+        bool new_src = !i || region->src != regions[i - 1].src;
+
+        if (new_dst)
+        {
+            VkPipelineStageFlags stages;
+            VkAccessFlags access;
+            VkImageLayout layout;
+
+            dst = unsafe_impl_from_ID3D12Resource(region->dst);
+            if (!dst || !d3d12_resource_is_texture(dst) || dst->device != list->device
+                    || dst->format->vk_aspect_mask != VK_IMAGE_ASPECT_COLOR_BIT)
+                return E_INVALIDARG;
+            dxgi_format = region->footprint.Footprint.Format;
+            format = vkd3d_format_from_d3d12_resource_desc(list->device, &dst->desc, dxgi_format);
+            if (!format || format->is_emulated || format->vk_aspect_mask != VK_IMAGE_ASPECT_COLOR_BIT)
+                return E_INVALIDARG;
+            subresources = d3d12_resource_desc_get_sub_resource_count(&dst->desc);
+            if (region->dst_state != D3D12_RESOURCE_STATE_COPY_DEST)
+            {
+                if (!is_valid_resource_state(region->dst_state)
+                        || !vk_barrier_parameters_from_d3d12_resource_state(region->dst_state, 0, dst,
+                                list->vk_queue_flags, &list->device->vk_info, &access, &stages, &layout, list->device)
+                        || !stages || layout == VK_IMAGE_LAYOUT_UNDEFINED)
+                    return E_INVALIDARG;
+                barriers[barrier_count++] = (VkImageMemoryBarrier){VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+                        access, VK_ACCESS_TRANSFER_WRITE_BIT, layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, dst->u.vk_image,
+                        {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS}};
+                src_stages |= stages;
+            }
+        }
+        if (new_src)
+        {
+            src = unsafe_impl_from_ID3D12Resource(region->src);
+            if (!src || !d3d12_resource_is_buffer(src) || src->device != list->device)
+                return E_INVALIDARG;
+        }
+        if (region->footprint.Footprint.Format != dxgi_format || region->subresource >= subresources
+                || (!new_dst && region->subresource <= regions[i - 1].subresource) || src->heap == dst->heap)
+            return E_INVALIDARG;
+        vk_buffer_image_copy_from_d3d12(&copies[i], &region->footprint, region->subresource,
+                &dst->desc, format, NULL, 0, 0, 0);
+        copies[i].bufferOffset += src->buffer_offset;
+        if (new_dst || new_src)
+        {
+            commands[command_count].dst = dst;
+            commands[command_count].src = src;
+            commands[command_count++].first = i;
+        }
+    }
+
+    for (i = 0; i < command_count; ++i)
+    {
+        if (!i || commands[i].dst != commands[i - 1].dst)
+            d3d12_command_list_track_resource_usage(list, commands[i].dst);
+        if (!i || commands[i].src != commands[i - 1].src)
+            d3d12_command_list_track_resource_usage(list, commands[i].src);
+    }
+    d3d12_command_list_end_current_render_pass(list);
+    vk_procs = &list->device->vk_procs;
+    if (barrier_count)
+        VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, src_stages, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0, 0, NULL, 0, NULL, barrier_count, barriers));
+    for (i = 0; i < command_count; ++i)
+    {
+        unsigned int first = commands[i].first, end = i + 1 < command_count ? commands[i + 1].first : count;
+
+        VK_CALL(vkCmdCopyBufferToImage(list->vk_command_buffer, commands[i].src->u.vk_buffer, commands[i].dst->u.vk_image,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, end - first, copies + first));
+    }
+    for (i = 0; i < barrier_count; ++i)
+    {
+        barriers[i].dstAccessMask = barriers[i].srcAccessMask;
+        barriers[i].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barriers[i].newLayout = barriers[i].oldLayout;
+        barriers[i].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    }
+    if (barrier_count)
+        VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, src_stages,
+                0, 0, NULL, 0, NULL, barrier_count, barriers));
+    TRACE("Copied %u texture subresources in %u commands with %u image transitions in each direction.\n",
+            count, command_count, barrier_count);
+    return S_OK;
+}
+
 HRESULT vkd3d_publish_buffer_uploads(ID3D12GraphicsCommandList *iface, unsigned int count,
         ID3D12Resource *const *buffers)
 {

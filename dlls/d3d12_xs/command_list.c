@@ -1412,11 +1412,18 @@ static void xs_cl_DrawInstanced_i(struct xs_cmd_list *cl, UINT vc, UINT ic, UINT
         ID3D12GraphicsCommandList6_DrawInstanced(cl->host_cl, vc, ic, sv, si);
 }
 
+static inline LONG64 xs_draw_timing_begin(void)
+{
+    static __thread struct xs_ft_sampler timing;
+
+    return xs_ft_sample_begin(XS_FT_DRAW, &timing);
+}
+
 static void WINAPI xs_cl_DrawInstanced(struct xs_cmd_list *cl, UINT vc, UINT ic, UINT sv, UINT si)
 {
-    LONG64 ft0 = xs_ft_now();
+    LONG64 ft0 = xs_draw_timing_begin();
     xs_cl_DrawInstanced_i(cl, vc, ic, sv, si);
-    xs_ft_add(XS_FT_DRAW, ft0);
+    xs_ft_sample_end(XS_FT_DRAW, ft0);
 }
 
 static void xs_cl_DrawIndexedInstanced_i(struct xs_cmd_list *cl, UINT ic, UINT inst, UINT si, INT bv, UINT sinst)
@@ -1575,9 +1582,9 @@ static void xs_cl_DrawIndexedInstanced_i(struct xs_cmd_list *cl, UINT ic, UINT i
 
 static void WINAPI xs_cl_DrawIndexedInstanced(struct xs_cmd_list *cl, UINT ic, UINT inst, UINT si, INT bv, UINT sinst)
 {
-    LONG64 ft0 = xs_ft_now();
+    LONG64 ft0 = xs_draw_timing_begin();
     xs_cl_DrawIndexedInstanced_i(cl, ic, inst, si, bv, sinst);
-    xs_ft_add(XS_FT_DRAW, ft0);
+    xs_ft_sample_end(XS_FT_DRAW, ft0);
 }
 
 static bool xs_cut_q2_op(struct xs_cmd_list *cl, bool is_indirect, UINT indirect_kind)
@@ -2064,9 +2071,9 @@ static void xs_cl_Dispatch_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
 
 static void WINAPI xs_cl_Dispatch(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
 {
-    LONG64 ft0 = xs_ft_now();
+    LONG64 ft0 = xs_draw_timing_begin();
     xs_cl_Dispatch_i(cl, x, y, z);
-    xs_ft_add(XS_FT_DRAW, ft0);
+    xs_ft_sample_end(XS_FT_DRAW, ft0);
 }
 
 static void WINAPI xs_cl_CopyBufferRegion(struct xs_cmd_list *cl, struct xs_resource *dst, UINT64 doff,
@@ -3976,10 +3983,10 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
 static void WINAPI xs_cl_ExecuteIndirect(struct xs_cmd_list *cl, struct xs_cmd_sig *sig, UINT max_cnt,
         struct xs_resource *arg, UINT64 aoff, struct xs_resource *cnt, UINT64 coff)
 {
-    LONG64 ft0 = xs_ft_now();
+    LONG64 ft0 = xs_draw_timing_begin();
     xs_cl_ExecuteIndirect_i(cl, sig, max_cnt, arg, aoff, cnt, coff);
     xs_cl_invalidate_gfx_root_args(cl);
-    xs_ft_add(XS_FT_DRAW, ft0);
+    xs_ft_sample_end(XS_FT_DRAW, ft0);
 }
 
 static void WINAPI xs_cl_FlushPipelineX(struct xs_cmd_list *cl, UINT flush_flags, UINT64 va, UINT64 sz)
@@ -4406,9 +4413,9 @@ static void xs_cl_DispatchMesh_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
 
 static void WINAPI xs_cl_DispatchMesh(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
 {
-    LONG64 ft0 = xs_ft_now();
+    LONG64 ft0 = xs_draw_timing_begin();
     xs_cl_DispatchMesh_i(cl, x, y, z);
-    xs_ft_add(XS_FT_DRAW, ft0);
+    xs_ft_sample_end(XS_FT_DRAW, ft0);
 }
 
 static HRESULT WINAPI xs_cl_ResetX(struct xs_cmd_list *cl, struct xs_cmd_alloc *a, struct xs_pso *p, UINT fl)

@@ -808,7 +808,8 @@ struct xs_device
     ID3D12Resource            *zero_gpu_buf;
     ID3D12RootSignature       *indirect_clamp_rs;
     ID3D12PipelineState       *indirect_clamp_pso;
-    bool                       indirect_clamp_attempted;
+    bool                       indirect_clamp_attempted; /* published when initialization finishes */
+    bool                       indirect_clamp_compute_only;
     ID3D12RootSignature       *detile_rs;
     ID3D12PipelineState       *detile_pso;
     bool                       detile_attempted;

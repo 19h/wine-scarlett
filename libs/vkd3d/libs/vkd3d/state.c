@@ -1602,7 +1602,7 @@ static unsigned int d3d12_root_signature_copy_descriptor_set_layouts(const struc
     for (i = 0; i < root_signature->vk_set_count; ++i)
         vk_set_layouts[i] = root_signature->descriptor_set_layouts[i].vk_layout;
 
-    if (!device->use_vk_heaps)
+    if (!device->use_vk_heaps || root_signature->internal_compute_only)
         return i;
 
     for (set = 0; set < ARRAY_SIZE(device->vk_descriptor_heap_layouts); ++set)
@@ -1620,7 +1620,7 @@ static unsigned int d3d12_root_signature_copy_descriptor_set_layouts(const struc
 }
 
 static HRESULT d3d12_root_signature_init(struct d3d12_root_signature *root_signature,
-        struct d3d12_device *device, const D3D12_ROOT_SIGNATURE_DESC *desc)
+        struct d3d12_device *device, const D3D12_ROOT_SIGNATURE_DESC *desc, bool compute_only)
 {
     VkDescriptorSetLayout vk_layouts[VKD3D_MAX_DESCRIPTOR_SETS];
     const struct vkd3d_vulkan_info *vk_info = &device->vk_info;
@@ -1716,6 +1716,7 @@ static HRESULT d3d12_root_signature_init(struct d3d12_root_signature *root_signa
 
     root_signature->vk_pipeline_layout = VK_NULL_HANDLE;
     root_signature->vk_set_count = 0;
+    root_signature->internal_compute_only = compute_only;
     root_signature->parameters = NULL;
     root_signature->flags = desc->Flags;
     root_signature->descriptor_mapping = NULL;
@@ -1783,6 +1784,13 @@ static HRESULT d3d12_root_signature_init(struct d3d12_root_signature *root_signa
     if (FAILED(hr = d3d12_root_signature_init_push_constants(root_signature, desc,
             root_signature->push_constant_ranges, &root_signature->push_constant_range_count)))
         goto fail;
+    if (compute_only && root_signature->push_constant_range_count)
+    {
+        root_signature->push_constant_ranges[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        for (i = 0; i < root_signature->parameter_count; ++i)
+            if (root_signature->parameters[i].parameter_type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS)
+                root_signature->parameters[i].u.constant.stage_flags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
 
     context.static_samplers = true;
     if (FAILED(hr = d3d12_root_signature_init_static_samplers(root_signature, device, desc, &context)))
@@ -1844,7 +1852,7 @@ HRESULT d3d12_root_signature_create(struct d3d12_device *device,
         return E_OUTOFMEMORY;
     }
 
-    hr = d3d12_root_signature_init(object, device, &root_signature_desc.d3d12.u.Desc_1_0);
+    hr = d3d12_root_signature_init(object, device, &root_signature_desc.d3d12.u.Desc_1_0, false);
     vkd3d_shader_free_root_signature(&root_signature_desc.vkd3d);
     if (FAILED(hr))
     {
@@ -1856,6 +1864,34 @@ HRESULT d3d12_root_signature_create(struct d3d12_device *device,
 
     *root_signature = object;
 
+    return S_OK;
+}
+
+HRESULT vkd3d_create_compute_root_signature(ID3D12Device *iface,
+        const D3D12_ROOT_SIGNATURE_DESC *desc, ID3D12RootSignature **signature)
+{
+    struct d3d12_root_signature *object;
+    struct d3d12_device *device;
+    unsigned int i;
+    HRESULT hr;
+
+    if (!signature) return E_POINTER;
+    *signature = NULL;
+    if (!iface || !desc || !desc->NumParameters || !desc->pParameters || desc->NumStaticSamplers || desc->Flags)
+        return E_INVALIDARG;
+    for (i = 0; i < desc->NumParameters; ++i)
+        if (desc->pParameters[i].ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL
+                || desc->pParameters[i].ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
+            return E_INVALIDARG;
+
+    device = unsafe_impl_from_ID3D12Device9((ID3D12Device9 *)iface);
+    if (!(object = vkd3d_malloc(sizeof(*object)))) return E_OUTOFMEMORY;
+    if (FAILED(hr = d3d12_root_signature_init(object, device, desc, true)))
+    {
+        vkd3d_free(object);
+        return hr;
+    }
+    *signature = &object->ID3D12RootSignature_iface;
     return S_OK;
 }
 

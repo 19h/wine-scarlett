@@ -2094,29 +2094,26 @@ static bool xs_device_enqueue_ring(struct xs_device *dev, struct xs_pso *p, UINT
 
 bool xs_device_ensure_indirect_clamp(struct xs_device *dev)
 {
+    HRESULT (__cdecl *create_compute_root_signature)(ID3D12Device *, const D3D12_ROOT_SIGNATURE_DESC *,
+            ID3D12RootSignature **);
     D3D12_ROOT_PARAMETER params[4];
     D3D12_ROOT_SIGNATURE_DESC rs_desc;
     ID3DBlob *rs_blob = NULL, *err_blob = NULL;
     struct xs_spirv_result spv = {0};
     D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc;
+    HMODULE backend;
     HRESULT hr;
 
     if (!dev || !dev->host_dev) return false;
-    if (dev->indirect_clamp_pso && dev->indirect_clamp_rs) return true;
-    if (dev->indirect_clamp_attempted) return false;
+    if (__atomic_load_n(&dev->indirect_clamp_attempted, __ATOMIC_ACQUIRE))
+        return dev->indirect_clamp_pso != NULL;
 
     xs_dev_lock_enter(&dev->lock);
-    if (dev->indirect_clamp_pso && dev->indirect_clamp_rs)
-    {
-        LeaveCriticalSection(&dev->lock);
-        return true;
-    }
     if (dev->indirect_clamp_attempted)
     {
         LeaveCriticalSection(&dev->lock);
-        return false;
+        return dev->indirect_clamp_pso != NULL;
     }
-    dev->indirect_clamp_attempted = true;
 
     memset(params, 0, sizeof(params));
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -2145,32 +2142,37 @@ bool xs_device_ensure_indirect_clamp(struct xs_device *dev)
     rs_desc.pParameters = params;
     rs_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
 
-    hr = xs_host_D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &rs_blob, &err_blob);
-    if (err_blob) ID3D10Blob_Release(err_blob);
-    if (FAILED(hr) || !rs_blob)
+    backend = GetModuleHandleW(L"wined3d.dll");
+    create_compute_root_signature = backend ? (void *)GetProcAddress(backend, "vkd3d_create_compute_root_signature") : NULL;
+    if (create_compute_root_signature && SUCCEEDED(create_compute_root_signature((ID3D12Device *)dev->host_dev,
+            &rs_desc, &dev->indirect_clamp_rs)))
+        dev->indirect_clamp_compute_only = true;
+    else
     {
-        WARN("Indirect clamp root signature serialization failed hr=%#x\n", (unsigned)hr);
-        if (rs_blob) ID3D10Blob_Release(rs_blob);
-        LeaveCriticalSection(&dev->lock);
-        return false;
-    }
+        hr = xs_host_D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &rs_blob, &err_blob);
+        if (err_blob) ID3D10Blob_Release(err_blob);
+        if (FAILED(hr) || !rs_blob)
+        {
+            WARN("Indirect clamp root signature serialization failed hr=%#x\n", (unsigned)hr);
+            if (rs_blob) ID3D10Blob_Release(rs_blob);
+            goto done;
+        }
 
-    hr = ID3D12Device2_CreateRootSignature(dev->host_dev, 0,
-            ID3D10Blob_GetBufferPointer(rs_blob), ID3D10Blob_GetBufferSize(rs_blob),
-            &IID_ID3D12RootSignature, (void **)&dev->indirect_clamp_rs);
-    ID3D10Blob_Release(rs_blob);
-    if (FAILED(hr) || !dev->indirect_clamp_rs)
-    {
-        WARN("Indirect clamp CreateRootSignature failed hr=%#x\n", (unsigned)hr);
-        LeaveCriticalSection(&dev->lock);
-        return false;
+        hr = ID3D12Device2_CreateRootSignature(dev->host_dev, 0,
+                ID3D10Blob_GetBufferPointer(rs_blob), ID3D10Blob_GetBufferSize(rs_blob),
+                &IID_ID3D12RootSignature, (void **)&dev->indirect_clamp_rs);
+        ID3D10Blob_Release(rs_blob);
+        if (FAILED(hr) || !dev->indirect_clamp_rs)
+        {
+            WARN("Indirect clamp CreateRootSignature failed hr=%#x\n", (unsigned)hr);
+            goto done;
+        }
     }
 
     if (!xs_spirv_build_indirect_clamp_cs(&spv) || !spv.words)
     {
         WARN("Failed to emit indirect clamp SPIR-V compute shader\n");
-        LeaveCriticalSection(&dev->lock);
-        return false;
+        goto done;
     }
 
     memset(&pso_desc, 0, sizeof(pso_desc));
@@ -2183,13 +2185,15 @@ bool xs_device_ensure_indirect_clamp(struct xs_device *dev)
     if (FAILED(hr) || !dev->indirect_clamp_pso)
     {
         WARN("Indirect clamp CreateComputePipelineState failed hr=%#x\n", (unsigned)hr);
-        LeaveCriticalSection(&dev->lock);
-        return false;
+        goto done;
     }
 
-    TRACE("Initialized GPU indirect argument clamp compute pipeline (%p)\n", dev->indirect_clamp_pso);
+    TRACE("Initialized GPU indirect argument clamp compute pipeline %p, compute-only constants %u.\n",
+            dev->indirect_clamp_pso, dev->indirect_clamp_compute_only);
+done:
+    __atomic_store_n(&dev->indirect_clamp_attempted, true, __ATOMIC_RELEASE);
     LeaveCriticalSection(&dev->lock);
-    return true;
+    return dev->indirect_clamp_pso != NULL;
 }
 
 /* Called under upload_lock, which serializes creation with all detile users. */

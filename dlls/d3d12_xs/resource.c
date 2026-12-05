@@ -4923,6 +4923,10 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
 
     xs_flush_watch_copies(&copies);
     xs_watch_copies = NULL;
+    /* A scan can assign a new host page when a guest descriptor changed.
+     * Publish the rest of that page before the queued work can read it. */
+    for (i = 0; i < nheaps; ++i)
+        xs_desc_flush_pending_pages(dev, heaps[i]);
     {
         UINT32 checked = 0, missed = 0, raced = 0, refreshed = 0;
         bool audit = audit_static && dev->in_3d_world >= 2 && !(dev->dbg_present_count % 50);

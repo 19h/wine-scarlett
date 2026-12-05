@@ -518,6 +518,122 @@ static int test_refresh_frame_view(graphics_call call)
     return 0;
 }
 
+static void mark_watch_frame(UINT64 *bits, ULONG_PTR pfn, BOOL present)
+{
+    UINT32 frame = pfn / 16;
+    UINT64 bit = 1ull << (frame % 64);
+
+    if (present) bits[frame / 64] |= bit;
+    else bits[frame / 64] &= ~bit;
+}
+
+static int test_watch_coverage(graphics_call call)
+{
+    enum { REGION = 2 * 1024 * 1024 };
+    struct
+    {
+        UINT64 frames[GAMEOS_PHYSICAL_MAX_FRAMES / 64];
+        UINT32 recheck_count, reserved;
+        UINT32 recheck_frames[GAMEOS_PHYSICAL_WATCH_RECHECK_MAX];
+        struct gameos_watch_interval ranges[2];
+    } coverage = {0};
+    struct
+    {
+        UINT32 frame_size, frame_count, flags, reserved;
+        struct gameos_physical_tile tiles[2];
+    } tiles;
+    struct
+    {
+        UINT64 retired_cookie;
+        UINT32 count, reserved;
+        struct gameos_physical_tile_change changes[2];
+    } refresh;
+    struct gameos_physical_mapping_index index = {0};
+    const SIZE_T header = offsetof(struct gameos_physical_watch_coverage, ranges);
+    struct gameos_physical_alias lease = {0}, retired = {0};
+    struct gameos_physical_mapping_query query = {0};
+    struct gameos_physical_mappings result;
+    BYTE *data, *outside;
+    ULONG_PTR count = 3, frames[3];
+    UINT64 generation;
+    UINT32 size = header + sizeof(*coverage.ranges);
+
+    CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &count, frames) && count == 3);
+    CHECK((data = VirtualAlloc(NULL, 4 * REGION, MEM_RESERVE | MEM_PHYSICAL, PAGE_READWRITE)));
+    outside = data + 3 * REGION;
+    CHECK(MapUserPhysicalPages(data, 2, frames));
+    lease.address = (UINT_PTR)data;
+    lease.size = 2 * FRAME_BYTES;
+    CHECK(!call(GAMEOS_ACQUIRE_PHYSICAL_TILES_BY_FRAME, &lease, sizeof(lease), &tiles, sizeof(tiles)));
+    CHECK(!call(GAMEOS_QUERY_PHYSICAL_MAPPINGS, &query, offsetof(struct gameos_physical_mapping_query, frames),
+            &result, sizeof(result)));
+    index.generation = result.generation;
+    mark_watch_frame(coverage.frames, frames[0], TRUE);
+    mark_watch_frame(coverage.frames, frames[1], TRUE);
+    memcpy(index.frames, coverage.frames, sizeof(index.frames));
+    coverage.ranges[0] = (struct gameos_watch_interval){(UINT_PTR)data, (UINT_PTR)data + 2 * FRAME_BYTES};
+
+    CHECK(MapUserPhysicalPages(data, 1, frames + 2));
+    CHECK(!call(GAMEOS_REFRESH_PHYSICAL_TILES_BY_FRAME, &lease, sizeof(lease), &refresh, sizeof(refresh)));
+    CHECK(refresh.count == 1 && refresh.retired_cookie);
+    retired.cookie = refresh.retired_cookie;
+    CHECK(!alias_call(call, GAMEOS_RELEASE_PHYSICAL_ALIAS, &retired));
+    mark_watch_frame(index.frames, frames[0], FALSE);
+    mark_watch_frame(index.frames, frames[2], TRUE);
+    CHECK(!call(GAMEOS_VALIDATE_PHYSICAL_WATCH_COVERAGE, &coverage, size, &index, sizeof(index)));
+    CHECK(index.generation > result.generation);
+    memcpy(coverage.frames, index.frames, sizeof(index.frames));
+
+    generation = index.generation;
+    CHECK(MapUserPhysicalPages(outside, 1, frames + 1));
+    CHECK(call(GAMEOS_VALIDATE_PHYSICAL_WATCH_COVERAGE, &coverage, size, &index, sizeof(index)) == STATUS_RETRY);
+    CHECK(index.generation == generation);
+    CHECK(MapUserPhysicalPages(outside, 1, NULL));
+    CHECK(!call(GAMEOS_VALIDATE_PHYSICAL_WATCH_COVERAGE, &coverage, size, &index, sizeof(index)));
+
+    mark_watch_frame(index.frames, frames[1], FALSE);
+    CHECK(call(GAMEOS_VALIDATE_PHYSICAL_WATCH_COVERAGE, &coverage, size, &index, sizeof(index)) == STATUS_RETRY);
+    mark_watch_frame(index.frames, frames[1], TRUE);
+    CHECK(!alias_call(call, GAMEOS_RELEASE_PHYSICAL_ALIAS, &lease));
+    CHECK(MapUserPhysicalPages(outside, 1, frames + 1));
+    CHECK(!call(GAMEOS_ACQUIRE_PHYSICAL_TILES_BY_FRAME, &lease, sizeof(lease), &tiles, sizeof(tiles)));
+    coverage.recheck_count = 1;
+    coverage.recheck_frames[0] = frames[1] / 16;
+    CHECK(call(GAMEOS_VALIDATE_PHYSICAL_WATCH_COVERAGE, &coverage, size, &index, sizeof(index)) == STATUS_RETRY);
+    CHECK(MapUserPhysicalPages(outside, 1, NULL));
+    CHECK(!call(GAMEOS_VALIDATE_PHYSICAL_WATCH_COVERAGE, &coverage, size, &index, sizeof(index)));
+    coverage.recheck_count = 0;
+
+    CHECK(MapUserPhysicalPages(outside, 1, frames + 2));
+    coverage.ranges[1] = (struct gameos_watch_interval){(UINT_PTR)outside, (UINT_PTR)outside + FRAME_BYTES};
+    size += sizeof(*coverage.ranges);
+    CHECK(!call(GAMEOS_QUERY_PHYSICAL_MAPPINGS, &query, offsetof(struct gameos_physical_mapping_query, frames),
+            &result, sizeof(result)));
+    index.generation = result.generation;
+    CHECK(MapUserPhysicalPages(data, 1, frames));
+    CHECK(!call(GAMEOS_REFRESH_PHYSICAL_TILES_BY_FRAME, &lease, sizeof(lease), &refresh, sizeof(refresh)));
+    CHECK(refresh.count == 1 && refresh.retired_cookie);
+    retired.cookie = refresh.retired_cookie;
+    CHECK(!alias_call(call, GAMEOS_RELEASE_PHYSICAL_ALIAS, &retired));
+    CHECK(MapUserPhysicalPages(outside, 1, NULL));
+    mark_watch_frame(index.frames, frames[2], FALSE);
+    mark_watch_frame(index.frames, frames[0], TRUE);
+    CHECK(call(GAMEOS_VALIDATE_PHYSICAL_WATCH_COVERAGE, &coverage, size, &index, sizeof(index)) == STATUS_RETRY);
+    size -= sizeof(*coverage.ranges);
+    memcpy(coverage.frames, index.frames, sizeof(index.frames));
+    CHECK(!call(GAMEOS_QUERY_PHYSICAL_MAPPINGS, &query, offsetof(struct gameos_physical_mapping_query, frames),
+            &result, sizeof(result)));
+    index.generation = result.generation;
+    CHECK(VirtualFree(data + 4096, 4096, MEM_DECOMMIT));
+    CHECK(call(GAMEOS_VALIDATE_PHYSICAL_WATCH_COVERAGE, &coverage, size, &index, sizeof(index)) == STATUS_RETRY);
+
+    CHECK(!alias_call(call, GAMEOS_RELEASE_PHYSICAL_ALIAS, &lease));
+    CHECK(VirtualFree(data, 0, MEM_RELEASE));
+    CHECK(FreeUserPhysicalPages(GetCurrentProcess(), &count, frames));
+    puts("Verified retained coverage and rejected added, dropped, reacquired and partially mapped aliases");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     graphics_call call = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
@@ -533,6 +649,7 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "--alias-index")) return test_alias_index(call);
     if (argc == 2 && !strcmp(argv[1], "--frame-view")) return test_frame_view(call);
     if (argc == 2 && !strcmp(argv[1], "--refresh-frame-view")) return test_refresh_frame_view(call);
+    if (argc == 2 && !strcmp(argv[1], "--watch-coverage")) return test_watch_coverage(call);
     mapping = VirtualAlloc(NULL, 2 * FRAME_BYTES, MEM_RESERVE, PAGE_READWRITE);
     other = VirtualAlloc(NULL, FRAME_BYTES, MEM_RESERVE, PAGE_READWRITE);
     CHECK(mapping && other);

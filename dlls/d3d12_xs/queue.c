@@ -1160,7 +1160,7 @@ static void xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
 {
     ID3D12CommandList *stack_cls[40], **host_cls = stack_cls;
     ID3D12CommandList *upload_cl;
-    struct xs_dirty_tex_item held_texs[256];
+    struct xs_dirty_tex_item held_texs[XS_PLACED_TEXTURES_PER_SUBMIT];
     bool upload_locked = false;
     UINT32 upload_slot = 0, n_held = 0, dw_total = 0, rb_total = 0, dk = 0, rk = 0;
     UINT i, k = 0;
@@ -1469,7 +1469,7 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
     ID3D12CommandList *stack_cls[33];
     ID3D12CommandList **host_cls = stack_cls;
     ID3D12CommandList *upload_cl;
-    struct xs_dirty_tex_item held_texs[256];
+    struct xs_dirty_tex_item held_texs[XS_PLACED_TEXTURES_PER_SUBMIT];
     bool upload_locked = false;
     UINT32 upload_slot = 0, n_held = 0;
     UINT i, n = 0;

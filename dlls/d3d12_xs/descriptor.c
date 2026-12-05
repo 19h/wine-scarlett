@@ -70,8 +70,8 @@ static void xs_free_desc_heap_mem(void *ptr, bool from_xmem)
 static LONG g_next_heap_id = 0;
 
 #define XS_DESC_WATCH_SLOTS 128u
-#define XS_DESC_WATCH_PAGE_BITS 9u
-#define XS_DESC_WATCH_PAGES (1u << XS_DESC_WATCH_PAGE_BITS)
+#define XS_DESC_WATCH_INITIAL_PAGES 512u
+#define XS_DESC_WATCH_MAX_PAGES 2048u
 #define XS_DESC_WATCH_RETRY 16u
 #define XS_DESC_TABLE_CACHE_BITS 6u
 #define XS_DESC_TABLE_INLINE_MIRRORS 8u
@@ -176,17 +176,20 @@ static inline void xs_desc_track_sweep_slot(struct xs_desc_heap *h, UINT32 idx)
     }
 }
 
+static inline struct xs_desc_watch_page *xs_desc_find_watch_page(struct xs_desc_heap *h, UINT32 block)
+{
+    UINT32 entry = h->watch_page_map ? h->watch_page_map[block] : block + 1;
+
+    return entry ? &h->watch_pages[entry - 1] : NULL;
+}
+
 static inline void xs_desc_invalidate_watch_slot(struct xs_desc_heap *h, UINT32 idx)
 {
     struct xs_desc_watch_page *page;
-    UINT32 block, entry;
 
     if (!h || !h->watch_pages || idx >= h->desc.NumDescriptors) return;
-    block = idx / XS_DESC_WATCH_SLOTS;
-    entry = h->watch_page_map ? h->watch_page_map[block] : block + 1;
-    if (!entry) return;
-    page = &h->watch_pages[entry - 1];
-    if (!page->bypass)
+    page = xs_desc_find_watch_page(h, idx / XS_DESC_WATCH_SLOTS);
+    if (page && !page->bypass)
         page->accepted[(idx % XS_DESC_WATCH_SLOTS) / 64] &= ~(1ull << (idx % 64));
 }
 
@@ -2363,6 +2366,40 @@ void xs_desc_sync_range(struct xs_device *dev, struct xs_desc_heap *dst_heap, UI
     xs_desc_flush_pending_pages(dev, dst_heap);
 }
 
+static bool xs_desc_commit_watch_pages(struct xs_desc_heap *h, UINT32 count)
+{
+    if (!VirtualAlloc(h->watch_pages + h->watch_page_count,
+            (count - h->watch_page_count) * sizeof(*h->watch_pages), MEM_COMMIT, PAGE_READWRITE))
+        return false;
+    h->watch_page_count = count;
+    return true;
+}
+
+static void xs_desc_init_watch_history(struct xs_desc_heap *h)
+{
+    UINT32 blocks = (h->desc.NumDescriptors - 1) / XS_DESC_WATCH_SLOTS + 1;
+
+    if (blocks <= XS_DESC_WATCH_INITIAL_PAGES)
+    {
+        h->watch_page_count = blocks;
+        h->watch_pages = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, blocks * sizeof(*h->watch_pages));
+        return;
+    }
+
+    /* Commit storage in place so growing the history preserves guest-block
+     * indices and takes no copy of the records under the descriptor lock. */
+    h->watch_page_limit = min(blocks, XS_DESC_WATCH_MAX_PAGES);
+    h->watch_page_map = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, blocks * sizeof(*h->watch_page_map));
+    if (!h->watch_page_map) return;
+    h->watch_pages = VirtualAlloc(NULL, h->watch_page_limit * sizeof(*h->watch_pages), MEM_RESERVE, PAGE_READWRITE);
+    if (h->watch_pages && xs_desc_commit_watch_pages(h, XS_DESC_WATCH_INITIAL_PAGES)) return;
+
+    if (h->watch_pages) VirtualFree(h->watch_pages, 0, MEM_RELEASE);
+    HeapFree(GetProcessHeap(), 0, h->watch_page_map);
+    h->watch_pages = NULL;
+    h->watch_page_map = NULL;
+}
+
 static void xs_try_enable_heap_write_watch(struct xs_desc_heap *h, SIZE_T shadow_bytes)
 {
     typedef LONG (WINAPI *PFN_NtDirectGraphicsCall)(ULONG, void *, ULONG, void *, ULONG);
@@ -2393,17 +2430,7 @@ static void xs_try_enable_heap_write_watch(struct xs_desc_heap *h, SIZE_T shadow
         h->shadow_watch_initial = true;
         if (h->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && h->desc.NumDescriptors
                 && !(args[0] % h->xbox_inc))
-        {
-            UINT32 blocks = (h->desc.NumDescriptors - 1) / XS_DESC_WATCH_SLOTS + 1;
-            SIZE_T size;
-
-            h->watch_page_count = min(blocks, XS_DESC_WATCH_PAGES);
-            size = h->watch_page_count * sizeof(*h->watch_pages);
-            if (blocks > h->watch_page_count) size += blocks * sizeof(*h->watch_page_map);
-            h->watch_pages = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, size);
-            if (h->watch_pages && blocks > h->watch_page_count)
-                h->watch_page_map = (UINT16 *)(h->watch_pages + h->watch_page_count);
-        }
+            xs_desc_init_watch_history(h);
     }
 }
 
@@ -2519,19 +2546,37 @@ static UINT32 xs_desc_watch_host_page(struct xs_desc_heap *h, UINT32 xpage, bool
 /* A guest block keeps its history regardless of the location of other
  * active blocks. Choose a dispersed victim once full so a scan larger
  * than the cache does not replace every entry in scan order. */
-static struct xs_desc_watch_page *xs_desc_get_watch_page(struct xs_desc_heap *h, UINT32 block)
+static DECLSPEC_NOINLINE struct xs_desc_watch_page *xs_desc_admit_watch_page(struct xs_device *dev,
+        struct xs_desc_heap *h, UINT32 idx, UINT32 end,
+        const UINT32 records[][XS_DESC_INC_CBV_SRV_UAV / sizeof(UINT32)])
 {
+    static const BYTE empty[XS_DESC_WATCH_SLOTS * XS_DESC_INC_CBV_SRV_UAV];
+    UINT32 block = idx / XS_DESC_WATCH_SLOTS, n = end - idx, i;
     struct xs_desc_watch_page *page;
     UINT32 entry;
 
-    if (!h->watch_page_map) return &h->watch_pages[block];
-    if ((entry = h->watch_page_map[block])) return &h->watch_pages[entry - 1];
+    /* Enabling the watch can report the entire zero-filled heap as
+     * dirty. Clear live host views without admitting empty records. */
+    if (!memcmp(records, empty, n * sizeof(records[0])))
+    {
+        for (i = 0; i < n; ++i)
+        {
+            const struct xs_desc_entry *entry = &h->entries[idx + i];
+
+            if (entry->kind != XS_DESC_EMPTY || entry->needs_population)
+                xs_desc_scan_slot_locked(dev, h, idx + i, records[i], 0, false, 0, 0);
+        }
+        return NULL;
+    }
+    if (h->watch_pages_used == h->watch_page_count && h->watch_page_count < h->watch_page_limit
+            && !xs_desc_commit_watch_pages(h, min(h->watch_page_count * 2u, h->watch_page_limit)))
+        h->watch_page_limit = h->watch_page_count;
     if (h->watch_pages_used < h->watch_page_count)
         entry = h->watch_pages_used++;
     else
     {
         h->watch_replace_seed = h->watch_replace_seed * 1664525u + 1013904223u;
-        entry = h->watch_replace_seed >> (32 - XS_DESC_WATCH_PAGE_BITS);
+        entry = (UINT64)h->watch_replace_seed * h->watch_page_count >> 32;
     }
     page = &h->watch_pages[entry];
     if (page->page_id) h->watch_page_map[page->page_id - 1] = 0;
@@ -2547,13 +2592,24 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
 {
     UINT32 records[XS_DESC_WATCH_SLOTS][XS_DESC_INC_CBV_SRV_UAV / sizeof(UINT32)];
     UINT32 block = idx / XS_DESC_WATCH_SLOTS, first = block * XS_DESC_WATCH_SLOTS;
-    struct xs_desc_watch_page *page = xs_desc_get_watch_page(h, block);
+    struct xs_desc_watch_page *page = xs_desc_find_watch_page(h, block);
     UINT64 generation = ReadAcquire64(&dev->va_index.change);
     UINT32 n = end - idx, start = idx - first;
     UINT32 xpage = idx >> XS_DESC_PAGE_SHIFT, host_page = xpage, pool_generation = 1;
     bool paged = h->ring_pt && idx >= XS_DESC_RING_BASE, remapped = false;
     UINT32 i, host_first, reused = 0;
 
+    if (!xs_desc_read_records(records, h->shadow_cpu + (SIZE_T)idx * h->xbox_inc, n * sizeof(records[0])))
+    {
+        if (page)
+        {
+            page->primed = false;
+            memset(page->accepted, 0, sizeof(page->accepted));
+            memset(page->mapped, 0, sizeof(page->mapped));
+        }
+        return;
+    }
+    if (!page && !(page = xs_desc_admit_watch_page(dev, h, idx, end, records))) return;
     if (page->page_id != block + 1)
     {
         page->page_id = block + 1;
@@ -2563,13 +2619,6 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
         page->va_regions.count = 0;
         memset(page->accepted, 0, sizeof(page->accepted));
         memset(page->mapped, 0, sizeof(page->mapped));
-    }
-    if (!xs_desc_read_records(records, h->shadow_cpu + (SIZE_T)idx * h->xbox_inc, n * sizeof(records[0])))
-    {
-        page->primed = false;
-        memset(page->accepted, 0, sizeof(page->accepted));
-        memset(page->mapped, 0, sizeof(page->mapped));
-        return;
     }
     if (page->bypass)
     {
@@ -2612,8 +2661,15 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
         UINT64 bit = 1ull << (slot % 64);
         enum xs_desc_watch_state state;
 
-        /* Compare eight adjacent records without visiting their extended
-         * metadata. Keep the per-slot path for writes and live views. */
+        /* Compare a complete accepted word first, then narrow the search
+         * to groups of eight and individual records. */
+        if (!(slot % 64) && n - i >= 64 && page->accepted[word] == ~0ull
+                && !memcmp(records[i], page->records[slot], 64 * sizeof(records[0])))
+        {
+            reused += 64;
+            i += 64;
+            continue;
+        }
         if (!(slot % 8) && n - i >= 8 && ((page->accepted[word] >> (slot % 64)) & 0xff) == 0xff
                 && !memcmp(records[i], page->records[slot], 8 * sizeof(records[0])))
         {
@@ -3020,7 +3076,12 @@ static ULONG WINAPI xs_dh_Release(struct xs_desc_heap *h)
         if (h->shadow_cpu && !h->shadow_external)
             xs_free_desc_heap_mem(h->shadow_cpu, h->shadow_from_xmem);
         if (h->entries) HeapFree(GetProcessHeap(), 0, h->entries);
-        if (h->watch_pages) HeapFree(GetProcessHeap(), 0, h->watch_pages);
+        if (h->watch_page_map)
+        {
+            VirtualFree(h->watch_pages, 0, MEM_RELEASE);
+            HeapFree(GetProcessHeap(), 0, h->watch_page_map);
+        }
+        else if (h->watch_pages) HeapFree(GetProcessHeap(), 0, h->watch_pages);
         if (h->table_cache)
         {
             UINT32 i;

@@ -780,11 +780,10 @@ struct xs_device
     LONG64                     stage_copy_bytes;
     LONG64                     upload_bytes; /* reserved in upload chunks (host -> GPU copies) */
     LONG64                     upload_tex_bytes; /* of which detiled texture subresources */
-    /* Write-watched placed buffers found by the last sync pass's scan of va_nodes, valid while va_index.change is
-     * wbuf_change (dev->lock; their fields that decide membership are set before registration) */
+    /* Placed buffer scan at the recorded placed_watch_generation (dev->lock). */
     struct xs_resource       **wbuf_cache;
     UINT32                     wbuf_count, wbuf_cap;
-    LONG64                     wbuf_change;
+    UINT64                     wbuf_generation;
     LONG                       ei_clamped[4], ei_windowed; /* indirect executes clamped by a dispatch, by kind; ones
                                                               served from a clamp window instead */
 
@@ -893,6 +892,7 @@ struct xs_device
     wine_d3d12_set_scarlett_descriptor_table set_scarlett_descriptor_table;
     UINT64 stage_device_id;
     struct xs_va_history va_history; /* published with va_index.change */
+    UINT64 placed_watch_generation; /* changes when a placed buffer enters or leaves the scan (dev->lock) */
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);

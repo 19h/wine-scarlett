@@ -4114,6 +4114,7 @@ static const void * const g_xs_device_vtbl[139] =
 
 HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFIID riid, void **out)
 {
+    static LONG64 next_stage_device_id;
     struct xs_device *dev;
     ID3D12Device2 *host_dev = NULL;
     ULONG mode;
@@ -4140,6 +4141,7 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
 
     dev->hdr.m_pFunction = g_xs_device_vtbl;
     dev->hdr.m_RefCount = 1;
+    dev->stage_device_id = InterlockedIncrement64(&next_stage_device_id);
     dev->m_OutOfLineFlags = 1; /* CRITICAL: forces inlined CreateCBV & CopyDescriptorsSimple out-of-line! */
     lockhart = wine_gameos_get_mode(&mode) && mode == WINE_GAMEOS_CONSOLE_LOCKHART;
     dev->hardware_config.HardwareVersion = lockhart ? XS_HW_VERSION_LOCKHART : XS_HW_VERSION_ANACONDA;

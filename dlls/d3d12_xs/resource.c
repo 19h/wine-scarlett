@@ -821,6 +821,14 @@ static inline void xs_stage_unlock(struct xs_device *dev)
     ReleaseSRWLockExclusive(&dev->stage_lock);
 }
 
+static inline void xs_transient_touch(struct xs_device *dev, UINT32 quarter)
+{
+    UINT32 bit = 1u << quarter;
+
+    if (!(__atomic_load_n(&dev->transient_q_dirty, __ATOMIC_RELAXED) & bit))
+        __atomic_fetch_or(&dev->transient_q_dirty, bit, __ATOMIC_RELAXED);
+}
+
 void xs_device_mark_transient_submitted(struct xs_device *dev, ID3D12CommandQueue *host_queue)
 {
     UINT32 dirty, qi;
@@ -829,10 +837,8 @@ void xs_device_mark_transient_submitted(struct xs_device *dev, ID3D12CommandQueu
 
     if (!dev || !host_queue) return;
     xs_stage_lock(dev);
-    dirty = dev->transient_q_dirty;
-    if (dirty && dev->transient_fence)
+    if (dev->transient_fence && (dirty = __atomic_exchange_n(&dev->transient_q_dirty, 0, __ATOMIC_RELAXED)))
     {
-        dev->transient_q_dirty = 0;
         seq = ++dev->transient_fence_seq;
         for (qi = 0; qi < 4; ++qi)
             if (dirty & (1u << qi))
@@ -966,7 +972,7 @@ static void transient_alloc_locked(struct xs_device *dev, UINT64 alloc_sz,
         {
             *out_off = dev->transient_head;
             dev->transient_head += alloc_sz;
-            dev->transient_q_dirty |= (1u << cur_q);
+            xs_transient_touch(dev, cur_q);
             *out_q = cur_q;
             *out_q_gen = dev->transient_q_gen[cur_q];
             return;
@@ -1133,7 +1139,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_devic
                         && ce->quarter < 4 && ce->wrap_gen == dev->transient_q_gen[ce->quarter])
                 {
                     D3D12_GPU_VIRTUAL_ADDRESS hit_va = ce->host_va;
-                    dev->transient_q_dirty |= (1u << ce->quarter);
+                    xs_transient_touch(dev, ce->quarter);
                     xs_stage_unlock(dev);
                     InterlockedIncrement(&dev->stage_hits_fast);
                     return hit_va;
@@ -1174,7 +1180,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_devic
                     && ce->hash_lo == h_lo && ce->hash_hi == h_hi)
             {
                 D3D12_GPU_VIRTUAL_ADDRESS hit_va = ce->host_va;
-                dev->transient_q_dirty |= (1u << ce->quarter);
+                xs_transient_touch(dev, ce->quarter);
                 ce->epoch = dev->stage_epoch;
                 xs_stage_unlock(dev);
                 InterlockedIncrement(&dev->stage_hits_hash);
@@ -1250,6 +1256,14 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_devic
 
 __thread struct xs_cmd_list *xs_stage_cl; /* list whose descriptor table bind runs on this thread, else NULL */
 
+/* A recording thread often binds the same mirror ranges on successive
+ * command lists. The references contain no ownership of an entry or device. */
+static __thread struct
+{
+    UINT64 device_id;
+    struct xs_stage_ref refs[512];
+} xs_stage_record_cache;
+
 static bool xs_stage_legacy(void)
 {
     static int legacy = -1;
@@ -1314,6 +1328,13 @@ static bool xs_cl_sref_add(struct xs_cmd_list *cl, const struct xs_stage_ref *re
     mask = cl->sref_idx_cap - 1u;
     for (i = xs_sref_slot(ref->key_va, ref->size) & mask; cl->sref_idx[i]; i = (i + 1u) & mask) ;
     cl->sref_idx[i] = ++cl->sref_count;
+    return true;
+}
+
+static bool xs_cl_sref_note(struct xs_cmd_list *cl, struct xs_stage_ref *dead, const struct xs_stage_ref *ref)
+{
+    if (!dead) return xs_cl_sref_add(cl, ref);
+    *dead = *ref;
     return true;
 }
 
@@ -1464,7 +1485,8 @@ static void xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *
 /* The part of xs_stage_mirror() that needs the device lock: find or make the slot of the range, note it in the list.
  * dead: the list's note for this range whose slot was recycled, or NULL. */
 static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, struct xs_cmd_list *cl,
-        struct xs_stage_ref *dead, D3D12_GPU_VIRTUAL_ADDRESS key_va, const BYTE *src, UINT32 size)
+        struct xs_stage_ref *dead, struct xs_stage_ref *cached,
+        D3D12_GPU_VIRTUAL_ADDRESS key_va, const BYTE *src, UINT32 size)
 {
     D3D12_GPU_VIRTUAL_ADDRESS out_va;
     struct xs_stage_view v;
@@ -1525,7 +1547,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
     }
     s = &dev->stage_ents[e];
     out_va = dev->transient_gpu_va + s->ring_off;
-    dev->transient_q_dirty |= 1u << s->quarter;
+    xs_transient_touch(dev, s->quarter);
     if (cl)
     {
         struct xs_stage_ref ref;
@@ -1536,12 +1558,8 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
         ref.ent = e;
         ref.q_gen = s->q_gen;
         ref.quarter = s->quarter;
-        if (dead)
-        {
-            *dead = ref;
-            noted = true;
-        }
-        else noted = xs_cl_sref_add(cl, &ref);
+        *cached = ref;
+        noted = xs_cl_sref_note(cl, dead, &ref);
     }
     if (created)
     {
@@ -1572,7 +1590,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
 static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror(struct xs_device *dev,
         D3D12_GPU_VIRTUAL_ADDRESS key_va, const void *src_ptr, UINT64 byte_size)
 {
-    struct xs_stage_ref *ref = NULL;
+    struct xs_stage_ref *ref = NULL, *cached = NULL;
     struct xs_cmd_list *cl;
     D3D12_GPU_VIRTUAL_ADDRESS r;
     UINT32 size;
@@ -1591,9 +1609,28 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror(struct xs_device *dev,
             cl->sref_hits++;
             return dev->transient_gpu_va + ref->ring_off;
         }
+        if (xs_stage_record_cache.device_id != dev->stage_device_id)
+        {
+            xs_stage_record_cache.device_id = dev->stage_device_id;
+            memset(xs_stage_record_cache.refs, 0, sizeof(xs_stage_record_cache.refs));
+        }
+        cached = &xs_stage_record_cache.refs[xs_sref_slot(key_va, size) & (ARRAY_SIZE(xs_stage_record_cache.refs) - 1)];
+        if (cached->key_va == key_va && cached->src == src_ptr && cached->size == size && cached->q_gen
+                && cached->q_gen == __atomic_load_n(&dev->transient_q_gen[cached->quarter], __ATOMIC_RELAXED))
+        {
+            /* Mark the quarter for submission, as on a locked lookup.
+             * A simultaneous recycle invalidates this lookup. */
+            xs_transient_touch(dev, cached->quarter);
+            if (cached->q_gen == __atomic_load_n(&dev->transient_q_gen[cached->quarter], __ATOMIC_RELAXED)
+                    && xs_cl_sref_note(cl, ref, cached))
+            {
+                ++cl->sref_hits;
+                return dev->transient_gpu_va + cached->ring_off;
+            }
+        }
     }
     ft0 = xs_ft_now();
-    r = xs_stage_mirror_slow(dev, cl, ref, key_va, src_ptr, size);
+    r = xs_stage_mirror_slow(dev, cl, ref, cached, key_va, src_ptr, size);
     xs_ft_add(XS_FT_STAGE, ft0);
     return r;
 }
@@ -1652,7 +1689,7 @@ void xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists
                 }
                 if (!s || s->sync_serial == serial) continue;
                 s->sync_serial = serial;
-                dev->transient_q_dirty |= 1u << s->quarter;
+                xs_transient_touch(dev, s->quarter);
                 xs_stage_view_locked(s, e, &views[used]);
                 ranges[used].address = (UINT64)(UINT_PTR)s->src;
                 ranges[used++].size = s->size;

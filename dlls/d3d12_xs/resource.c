@@ -4261,7 +4261,7 @@ static void xs_publish_buffer_uploads(ID3D12GraphicsCommandList *list, D3D12_COM
 bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
         D3D12_COMMAND_LIST_TYPE cl_type)
 {
-    struct xs_desc_heap *heaps[16];
+    struct xs_desc_heap *heaps[16], *deferred_heap;
     struct xs_resource *stack_bufs[256];
     bool stack_dirty[256];
     struct xs_watched_item stack_watched[384];
@@ -4310,9 +4310,15 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
         gpu_work = true;
 
     xs_dev_lock_enter(&dev->lock);
+    deferred_heap = dev->deferred_texture_heap;
     for (i = 0; i < dev->desc_heap_count && nheaps < ARRAY_SIZE(heaps); ++i)
     {
         struct xs_desc_heap *h = dev->desc_heaps[i];
+
+        /* Reserve the last slot if the heap with deferred copies is
+         * still ahead, preserving the order of the heaps we collect. */
+        if (h == deferred_heap) deferred_heap = NULL;
+        else if (deferred_heap && nheaps == ARRAY_SIZE(heaps) - 1) continue;
         if (!h || !h->shadow_cpu || !h->host_heap || !h->desc.NumDescriptors) continue;
         if (!(h->desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)) continue;
         if (h->desc.Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV

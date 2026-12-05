@@ -18,6 +18,15 @@ typedef HRESULT (WINAPI *committed_fn)(void *, const D3D12_HEAP_PROPERTIES *, D3
 typedef void (WINAPI *srv_fn)(void *, void *, const D3D12_SHADER_RESOURCE_VIEW_DESC *, D3D12_CPU_DESCRIPTOR_HANDLE);
 typedef void (WINAPI *raw_srv_fn)(void *, const D3D12_RESOURCE_DESC *,
         const D3D12XBOX_SHADER_RESOURCE_VIEW_DESC *, D3D12_CPU_DESCRIPTOR_HANDLE);
+typedef HRESULT (WINAPI *queue_fn)(void *, const D3D12_COMMAND_QUEUE_DESC *, REFIID, void **);
+typedef HRESULT (WINAPI *allocator_fn)(void *, D3D12_COMMAND_LIST_TYPE, REFIID, void **);
+typedef HRESULT (WINAPI *list_fn)(void *, UINT, D3D12_COMMAND_LIST_TYPE, void *, void *, REFIID, void **);
+typedef HRESULT (WINAPI *fence_fn)(void *, UINT64, D3D12_FENCE_FLAGS, REFIID, void **);
+typedef HRESULT (WINAPI *close_fn)(void *);
+typedef void (WINAPI *submit_fn)(void *, UINT, void **);
+typedef HRESULT (WINAPI *signal_fn)(void *, void *, UINT64);
+typedef void (WINAPI *copy_fn)(void *, UINT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE,
+        D3D12_DESCRIPTOR_HEAP_TYPE);
 
 static void write_raw_srv(struct xs_device *device, const D3D12_RESOURCE_DESC *image, UINT64 address,
         unsigned int slice, D3D12_CPU_DESCRIPTOR_HANDLE dst)
@@ -53,7 +62,7 @@ static void write_srv(struct xs_device *device, struct xs_resource *image, unsig
     METHOD(device, 18, srv_fn)(device, image, &desc, dst);
 }
 
-enum { WORKERS = 4, WRITES = 8192 };
+enum { WORKERS = 4, WRITES = 8192, COPY_SLOTS = 512 };
 
 struct srv_worker
 {
@@ -130,6 +139,105 @@ static int benchmark_srvs(struct xs_device *device, struct xs_resource *image, s
     return 0;
 }
 
+struct copy_worker
+{
+    HANDLE start;
+    struct xs_device *device;
+    D3D12_CPU_DESCRIPTOR_HANDLE dst, src[2];
+    unsigned int inc, count, pass;
+};
+
+static DWORD WINAPI run_copy_worker(void *arg)
+{
+    const struct copy_worker *worker = arg;
+    unsigned int i;
+
+    if (WaitForSingleObject(worker->start, 5000) != WAIT_OBJECT_0) return 1;
+    for (i = 0; i < worker->count; ++i)
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE dst = {worker->dst.ptr + (i % COPY_SLOTS) * worker->inc};
+
+        METHOD(worker->device, 24, copy_fn)(worker->device, 1, dst,
+                worker->src[(i / COPY_SLOTS + worker->pass) % 2], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    }
+    return 0;
+}
+
+static int benchmark_copies(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue,
+        struct xs_cmd_alloc *allocator, ID3D12Fence *fence, HANDLE done, struct xs_desc_heap *heap,
+        struct xs_resource *texture, unsigned int first_slot, unsigned int threads, bool dense, bool check_deferred,
+        UINT64 *fence_value)
+{
+    static const unsigned int passes = 12;
+    BYTE tokens[2][XS_DESC_INC_CBV_SRV_UAV] = {0};
+    struct xs_cmd_list *list;
+    LARGE_INTEGER before, copied, queued, frequency;
+    LONGLONG copy_ticks = 0, submit_ticks = 0;
+    unsigned int pass, i, j;
+
+    EXPECT(heap->shadow_watch_active && QueryPerformanceFrequency(&frequency));
+    CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL,
+            GUID_EXPORT(dll, IID_ID3D12GraphicsCommandList), (void **)&list));
+    CHECK(METHOD(list, 9, close_fn)(list));
+    for (i = 0; i < 2; ++i) write_srv(device, texture, i, (D3D12_CPU_DESCRIPTOR_HANDLE){(SIZE_T)tokens[i]});
+
+    for (pass = 0; pass < passes; ++pass)
+    {
+        struct copy_worker workers[WORKERS];
+        HANDLE start = CreateEventW(NULL, TRUE, FALSE, NULL), tasks[WORKERS];
+        const unsigned int copies = dense ? COPY_SLOTS : WRITES;
+        const unsigned int expected = (pass + copies / COPY_SLOTS - 1) % 2;
+
+        EXPECT(start);
+        for (i = 0; i < threads; ++i)
+        {
+            const UINT32 slot = first_slot + 2 + i * COPY_SLOTS;
+
+            workers[i] = (struct copy_worker){start, device, {(SIZE_T)heap->shadow_cpu + slot * heap->xbox_inc},
+                    {{(SIZE_T)tokens[0]}, {(SIZE_T)tokens[1]}}, heap->xbox_inc, copies, pass};
+            EXPECT((tasks[i] = CreateThread(NULL, 0, run_copy_worker, &workers[i], 0, NULL)));
+        }
+        QueryPerformanceCounter(&before);
+        SetEvent(start);
+        EXPECT(WaitForMultipleObjects(threads, tasks, TRUE, 10000) == WAIT_OBJECT_0);
+        QueryPerformanceCounter(&copied);
+        if (check_deferred && !pass) EXPECT(heap->entries[first_slot + 2].kind == XS_DESC_EMPTY);
+        METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
+        QueryPerformanceCounter(&queued);
+        if (pass >= 4)
+        {
+            copy_ticks += copied.QuadPart - before.QuadPart;
+            submit_ticks += queued.QuadPart - copied.QuadPart;
+        }
+        ++*fence_value;
+        CHECK(METHOD(queue, 16, signal_fn)(queue, fence, *fence_value));
+        CHECK(ID3D12Fence_SetEventOnCompletion(fence, *fence_value, done));
+        EXPECT(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
+        for (i = 0; i < threads; ++i)
+        {
+            const UINT32 *token = (const UINT32 *)tokens[expected];
+            DWORD status;
+
+            EXPECT(GetExitCodeThread(tasks[i], &status) && !status);
+            CloseHandle(tasks[i]);
+            for (j = 0; j < COPY_SLOTS; ++j)
+            {
+                const struct xs_desc_entry *entry = &heap->entries[first_slot + 2 + i * COPY_SLOTS + j];
+
+                EXPECT(entry->res == texture && entry->mirrored_src_heap_id == token[1]
+                        && entry->mirrored_src_idx == token[2] && entry->mirrored_src_gen == token[3]);
+            }
+        }
+        CloseHandle(start);
+    }
+    printf("%u descriptor copies across %u threads, %.3f ms for writes and %.3f ms for CPU submit\n",
+            threads * (dense ? COPY_SLOTS : WRITES), threads,
+            1000.0 * copy_ticks / frequency.QuadPart / (passes - 4),
+            1000.0 * submit_ticks / frequency.QuadPart / (passes - 4));
+    IUnknown_Release((IUnknown *)list);
+    return 0;
+}
+
 static D3D12_RESOURCE_DESC buffer_desc(UINT64 bytes, D3D12_RESOURCE_FLAGS flags)
 {
     D3D12_RESOURCE_DESC desc = {0};
@@ -192,9 +300,15 @@ int main(int argc, char **argv)
     static const char buffer_source[] = "ByteAddressBuffer stage : register(t0); RWBuffer<uint> output : register(u0); "
             "[numthreads(1,1,1)] void main() { output[0] = stage.Load(12); }";
     const bool buffer = argc > 3 && !strcmp(argv[3], "--buffer");
+    const bool copy_dense = argc > 3 && !strcmp(argv[3], "--copy-dense");
+    const bool copy_paged = argc > 3 && !strcmp(argv[3], "--copy-paged");
+    const bool copy_cap = argc > 3 && !strcmp(argv[3], "--copy-cap");
+    const bool copy = copy_dense || copy_paged || copy_cap || (argc > 3 && !strcmp(argv[3], "--copy"));
+    const UINT32 first_slot = copy_paged ? XS_DESC_RING_BASE : 0;
     const char *source = buffer ? buffer_source : texture_source;
     const UINT32 pattern[] = {0x1234cafe, 0x8765beef, 0x13572468, 0xfedcba98, 0x65431111, 0xabbb342d};
-    const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2 + WORKERS,
+    const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            copy_paged ? XS_DESC_HEAP_HOST_MAX + 1 : 2 + WORKERS * (copy ? COPY_SLOTS : 1),
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {D3D12_COMMAND_LIST_TYPE_DIRECT};
     const D3D12_HEAP_PROPERTIES gpu_heap = {D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1};
@@ -214,13 +328,17 @@ int main(int argc, char **argv)
     D3D12_CPU_DESCRIPTOR_HANDLE srv, uav;
     D3D12_GPU_DESCRIPTOR_HANDLE table;
     ID3D12Device *device;
-    ID3D12CommandQueue *queue;
+    ID3D12CommandQueue *queue = NULL;
     ID3D12CommandAllocator *allocator;
     ID3D12GraphicsCommandList *list;
     ID3D12DescriptorHeap *heap;
     struct xs_device *xs_device;
+    struct xs_cmd_queue *xs_queue = NULL;
+    struct xs_cmd_alloc *xs_allocator = NULL;
+    UINT64 fence_value = 0;
     struct xs_resource *xs_image = NULL;
     struct xs_desc_heap *xs_heap;
+    struct xs_desc_heap *sampler_heaps[16] = {0};
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
     ID3D12RootSignature *root;
     ID3D12PipelineState *pipeline;
@@ -239,13 +357,34 @@ int main(int argc, char **argv)
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(dll, IID_ID3D12Device), (void **)&xs_device));
     device = xs_device->host_dev0;
-    CHECK(ID3D12Device_CreateCommandQueue(device, &queue_desc, &IID_ID3D12CommandQueue, (void **)&queue));
-    CHECK(ID3D12Device_CreateCommandAllocator(device, D3D12_COMMAND_LIST_TYPE_DIRECT,
-            &IID_ID3D12CommandAllocator, (void **)&allocator));
+    if (copy)
+    {
+        CHECK(METHOD(xs_device, 8, queue_fn)(xs_device, &queue_desc,
+                GUID_EXPORT(dll, IID_ID3D12CommandQueue), (void **)&xs_queue));
+        CHECK(METHOD(xs_device, 9, allocator_fn)(xs_device, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                GUID_EXPORT(dll, IID_ID3D12CommandAllocator), (void **)&xs_allocator));
+        CHECK(METHOD(xs_device, 36, fence_fn)(xs_device, 0, 0, GUID_EXPORT(dll, IID_ID3D12Fence), (void **)&fence));
+        allocator = xs_allocator->host_alloc;
+    }
+    else
+    {
+        CHECK(ID3D12Device_CreateCommandQueue(device, &queue_desc, &IID_ID3D12CommandQueue, (void **)&queue));
+        CHECK(ID3D12Device_CreateCommandAllocator(device, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &IID_ID3D12CommandAllocator, (void **)&allocator));
+        CHECK(ID3D12Device_CreateFence(device, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&fence));
+    }
+    if (copy_cap)
+    {
+        const D3D12_DESCRIPTOR_HEAP_DESC samplers = {D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 1,
+                D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+
+        for (i = 0; i < ARRAYSIZE(sampler_heaps); ++i)
+            CHECK(METHOD(xs_device, 14, heap_fn)(xs_device, &samplers,
+                    GUID_EXPORT(dll, IID_ID3D12DescriptorHeap), (void **)&sampler_heaps[i]));
+    }
     CHECK(METHOD(xs_device, 14, heap_fn)(xs_device, &heap_desc,
             GUID_EXPORT(dll, IID_ID3D12DescriptorHeap), (void **)&xs_heap));
     heap = xs_heap->host_heap;
-    CHECK(ID3D12Device_CreateFence(device, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&fence));
 
     param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     param.DescriptorTable.NumDescriptorRanges = ARRAYSIZE(ranges);
@@ -263,7 +402,7 @@ int main(int argc, char **argv)
     ID3D10Blob_Release(shader);
     ID3D10Blob_Release(root_blob);
 
-    srv.ptr = (UINT_PTR)xs_heap->shadow_cpu;
+    srv.ptr = (UINT_PTR)xs_heap->shadow_cpu + first_slot * xs_heap->xbox_inc;
     if (buffer)
     {
         CHECK(ID3D12Device_CreateCommittedResource(device, &upload_heap, 0, &upload_desc, D3D12_RESOURCE_STATE_GENERIC_READ,
@@ -287,7 +426,12 @@ int main(int argc, char **argv)
     if (!buffer)
     {
         tex = xs_image->host_res;
-        if (benchmark_srvs(xs_device, xs_image, xs_heap, expect_cache && slices == 4, count, slices)) return 2;
+        if (copy)
+        {
+            if (benchmark_copies(dll, xs_device, xs_queue, xs_allocator, fence, event, xs_heap,
+                    xs_image, first_slot, count, copy_dense, copy_cap, &fence_value)) return 2;
+        }
+        else if (benchmark_srvs(xs_device, xs_image, xs_heap, expect_cache && slices == 4, count, slices)) return 2;
         CHECK(ID3D12Device_CreateCommittedResource(device, &upload_heap, 0, &upload_desc, D3D12_RESOURCE_STATE_GENERIC_READ,
                 NULL, &IID_ID3D12Resource, (void **)&upload));
         CHECK(ID3D12Resource_Map(upload, 0, NULL, (void **)&values));
@@ -302,6 +446,14 @@ int main(int argc, char **argv)
     uav = xs_heap->host_cpu_start;
     uav.ptr += ID3D12Device_GetDescriptorHandleIncrementSize(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     table = xs_heap->host_gpu_start;
+    if (copy_paged)
+    {
+        UINT32 host_page;
+
+        EXPECT(xs_heap->ring_pt && (host_page = xs_heap->ring_pt[first_slot >> XS_DESC_PAGE_SHIFT]));
+        uav.ptr += (SIZE_T)(host_page << XS_DESC_PAGE_SHIFT) * xs_heap->host_inc;
+        table.ptr += (UINT64)(host_page << XS_DESC_PAGE_SHIFT) * xs_heap->host_inc;
+    }
     view_desc.Format = DXGI_FORMAT_R32_UINT;
     view_desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
     view_desc.Buffer.NumElements = 1;
@@ -311,9 +463,19 @@ int main(int argc, char **argv)
     for (pass = 0; pass <= (buffer ? 1 : 16); ++pass)
     {
         unsigned int target = pass % ARRAYSIZE(pattern);
+        struct xs_cmd_list *xs_list = NULL;
+
         if (!buffer) write_srv(xs_device, xs_image, (target + 1) % ARRAYSIZE(pattern), srv);
-        CHECK(ID3D12Device_CreateCommandList(device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT,
-                allocator, pipeline, &IID_ID3D12GraphicsCommandList, (void **)&list));
+        if (copy)
+        {
+            CHECK(METHOD(xs_device, 12, list_fn)(xs_device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    xs_allocator, NULL, GUID_EXPORT(dll, IID_ID3D12GraphicsCommandList), (void **)&xs_list));
+            list = (ID3D12GraphicsCommandList *)xs_list->host_cl;
+            ID3D12GraphicsCommandList_SetPipelineState(list, pipeline);
+        }
+        else
+            CHECK(ID3D12Device_CreateCommandList(device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    allocator, pipeline, &IID_ID3D12GraphicsCommandList, (void **)&list));
         if (!pass && !buffer)
         {
             if (raw) transition(list, tex, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -334,34 +496,54 @@ int main(int argc, char **argv)
         transition(list, gpu, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
         ID3D12GraphicsCommandList_CopyBufferRegion(list, readback, 0, gpu, 0, 4);
         transition(list, gpu, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        CHECK(ID3D12GraphicsCommandList_Close(list));
-        if (buffer)
+        if (copy)
         {
-            D3D12_CPU_DESCRIPTOR_HANDLE held = {xs_heap->host_cpu_start.ptr + (2 + 2 * pass) * xs_heap->host_inc};
+            BYTE token[XS_DESC_INC_CBV_SRV_UAV];
+            D3D12_CPU_DESCRIPTOR_HANDLE source = {(SIZE_T)token};
+            D3D12_CPU_DESCRIPTOR_HANDLE intermediate = {srv.ptr + 2 * xs_heap->xbox_inc};
 
-            ID3D12Device_CopyDescriptorsSimple(device, 1, xs_heap->host_cpu_start, held, heap_desc.Type);
+            CHECK(METHOD(xs_list, 9, close_fn)(xs_list));
+            write_srv(xs_device, xs_image, target, source);
+            METHOD(xs_device, 24, copy_fn)(xs_device, 1, intermediate, source, heap_desc.Type);
+            METHOD(xs_device, 24, copy_fn)(xs_device, 1, srv, intermediate, heap_desc.Type);
+            write_srv(xs_device, xs_image, (target + 1) % ARRAYSIZE(pattern), intermediate);
+            METHOD(xs_queue, 10, submit_fn)(xs_queue, 1, (void **)&xs_list);
+            CHECK(METHOD(xs_queue, 16, signal_fn)(xs_queue, fence, ++fence_value));
         }
-        else if (pass == 16)
+        else
         {
-            /* The first worker left its last slice in slot two. Use that
-             * descriptor after the cache has cycled through six slices. */
-            D3D12_CPU_DESCRIPTOR_HANDLE held = {xs_heap->host_cpu_start.ptr + 2 * xs_heap->host_inc};
+            CHECK(ID3D12GraphicsCommandList_Close(list));
+            if (buffer)
+            {
+                D3D12_CPU_DESCRIPTOR_HANDLE held = {xs_heap->host_cpu_start.ptr + (2 + 2 * pass) * xs_heap->host_inc};
 
-            ID3D12Device_CopyDescriptorsSimple(device, 1, xs_heap->host_cpu_start, held, heap_desc.Type);
-            target = (WRITES - 1) % slices;
+                ID3D12Device_CopyDescriptorsSimple(device, 1, xs_heap->host_cpu_start, held, heap_desc.Type);
+            }
+            else if (pass == 16)
+            {
+                /* The first worker left its last slice in slot two. Use that
+                 * descriptor after the cache has cycled through six slices. */
+                D3D12_CPU_DESCRIPTOR_HANDLE held = {xs_heap->host_cpu_start.ptr + 2 * xs_heap->host_inc};
+
+                ID3D12Device_CopyDescriptorsSimple(device, 1, xs_heap->host_cpu_start, held, heap_desc.Type);
+                target = (WRITES - 1) % slices;
+            }
+            else write_srv(xs_device, xs_image, target, srv);
+            ID3D12CommandQueue_ExecuteCommandLists(queue, 1, (ID3D12CommandList *const *)&list);
+            CHECK(ID3D12CommandQueue_Signal(queue, fence, ++fence_value));
         }
-        else write_srv(xs_device, xs_image, target, srv);
-        ID3D12CommandQueue_ExecuteCommandLists(queue, 1, (ID3D12CommandList *const *)&list);
-        CHECK(ID3D12CommandQueue_Signal(queue, fence, pass + 1));
-        CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass + 1, event));
+        CHECK(ID3D12Fence_SetEventOnCompletion(fence, fence_value, event));
         EXPECT(WaitForSingleObject(event, 15000) == WAIT_OBJECT_0);
         EXPECT(values[0] == pattern[target]);
-        ID3D12GraphicsCommandList_Release(list);
+        if (xs_list) IUnknown_Release((IUnknown *)xs_list);
+        else ID3D12GraphicsCommandList_Release(list);
         CHECK(ID3D12CommandAllocator_Reset(allocator));
     }
 
     ID3D12Resource_Unmap(readback, 0, NULL);
     IUnknown_Release((IUnknown *)xs_heap);
+    if (copy_cap)
+        for (i = 0; i < ARRAYSIZE(sampler_heaps); ++i) IUnknown_Release((IUnknown *)sampler_heaps[i]);
     ID3D12Resource_Release(readback);
     ID3D12Resource_Release(upload);
     if (xs_image) IUnknown_Release((IUnknown *)xs_image);
@@ -369,12 +551,21 @@ int main(int argc, char **argv)
     ID3D12PipelineState_Release(pipeline);
     ID3D12RootSignature_Release(root);
     ID3D12Fence_Release(fence);
-    ID3D12CommandAllocator_Release(allocator);
-    ID3D12CommandQueue_Release(queue);
+    if (copy)
+    {
+        IUnknown_Release((IUnknown *)xs_allocator);
+        IUnknown_Release((IUnknown *)xs_queue);
+    }
+    else
+    {
+        ID3D12CommandAllocator_Release(allocator);
+        ID3D12CommandQueue_Release(queue);
+    }
     IUnknown_Release((IUnknown *)xs_device);
     if (guest_storage) VirtualFree(guest_storage, 0, MEM_RELEASE);
     CloseHandle(event);
-    if (buffer) puts("Buffer descriptors kept through size and offset eviction matched both fenced readbacks.");
+    if (copy) puts("Texture SRVs copied after Close matched all 17 fenced shader readbacks after source replacement.");
+    else if (buffer) puts("Buffer descriptors kept through size and offset eviction matched both fenced readbacks.");
     else puts("Six texture slices overwritten after Close and a descriptor kept through cache eviction matched all 17 fenced readbacks.");
     return 0;
 }

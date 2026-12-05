@@ -14,6 +14,8 @@
 typedef HRESULT (WINAPI *device_fn)(void *, void *, REFIID, void **);
 typedef HRESULT (WINAPI *allocator_fn)(void *, D3D12_COMMAND_LIST_TYPE, REFIID, void **);
 typedef HRESULT (WINAPI *list_fn)(void *, UINT, D3D12_COMMAND_LIST_TYPE, void *, void *, REFIID, void **);
+typedef HRESULT (WINAPI *close_fn)(void *);
+typedef HRESULT (WINAPI *reset_fn)(void *, void *, void *);
 typedef HRESULT (WINAPI *heap_fn)(void *, const D3D12_DESCRIPTOR_HEAP_DESC *, REFIID, void **);
 typedef HRESULT (WINAPI *placed_fn)(void *, UINT64, const D3D12_RESOURCE_DESC *,
         D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE *, REFIID, void **);
@@ -108,7 +110,8 @@ int main(int argc, char **argv)
     const bool dense_live = argc == 2 && !strcmp(argv[1], "--dense-live-timing");
     const bool live = argc == 2 && !strcmp(argv[1], "--live-timing");
     const bool adjacent = argc == 2 && !strcmp(argv[1], "--adjacent-live-timing");
-    const bool layout = argc == 2 && !strcmp(argv[1], "--layout-timing");
+    const bool mirror = argc == 2 && !strcmp(argv[1], "--mirror-timing");
+    const bool layout = mirror || (argc == 2 && !strcmp(argv[1], "--layout-timing"));
     const bool benchmark = live || dense_live || adjacent || layout || (argc == 2 && !strcmp(argv[1], "--timing"));
     const bool contended = live_contended || (argc == 2 && !strcmp(argv[1], "--contended"));
     const bool paged = argc == 2 && !strcmp(argv[1], "--paged");
@@ -202,7 +205,48 @@ int main(int argc, char **argv)
         set_table(list, 0, table);
         EXPECT(!entries[0].native_buffer_va_generation && entries[0].staged_host_sz == 2 * RECORD);
     }
-    if (benchmark)
+    if (mirror)
+    {
+        enum { RECORDINGS = 2048 };
+        UINT64 host_va = entries[0].staged_host_va;
+        UINT32 old_generation = device->transient_q_gen[0];
+
+        CHECK(METHOD(list, 9, close_fn)(list));
+        QueryPerformanceCounter(&before);
+        for (i = 0; i < RECORDINGS; ++i)
+        {
+            CHECK(ID3D12CommandAllocator_Reset(((struct xs_cmd_alloc *)allocator)->host_alloc));
+            CHECK(METHOD(list, 10, reset_fn)(list, allocator, NULL));
+            METHOD(list, 32, set_heaps_fn)(list, 1, (void *const *)&heap);
+            METHOD(list, 33, set_root_fn)(list, root);
+            set_table(list, 0, table);
+            EXPECT(list->sref_count == 3 * slots / 4);
+            EXPECT(entries[0].staged_host_va == host_va);
+            CHECK(METHOD(list, 9, close_fn)(list));
+        }
+        QueryPerformanceCounter(&after);
+        printf("%u list recordings with %u mirror ranges, %.3f ms total\n", RECORDINGS, 3 * slots / 4,
+                1000.0 * (after.QuadPart - before.QuadPart) / frequency.QuadPart);
+
+        /* There are no submitted lists. Make the next cold view wrap the
+         * ring into the quarter that backs the recording cache. */
+        EXPECT(list->sref[0].quarter == 0);
+        device->transient_head = device->transient_size - 256;
+        CHECK(ID3D12CommandAllocator_Reset(((struct xs_cmd_alloc *)allocator)->host_alloc));
+        CHECK(METHOD(list, 10, reset_fn)(list, allocator, NULL));
+        METHOD(list, 32, set_heaps_fn)(list, 1, (void *const *)&heap);
+        METHOD(list, 33, set_root_fn)(list, root);
+        write_srv(heap, base, va + WIDTH - 512, 544);
+        set_table(list, 0, table);
+        EXPECT(device->transient_q_gen[0] != old_generation);
+        write_srv(heap, base, va + WIDTH - RECORD, 2 * RECORD);
+        set_table(list, 0, table);
+        EXPECT(entries[0].staged_host_va != host_va);
+        EXPECT(list->sref[list->sref_count - 1].q_gen == device->transient_q_gen[0]);
+        CHECK(METHOD(list, 9, close_fn)(list));
+        puts("mirror recording used the new slot after a ring wrap");
+    }
+    else if (benchmark)
     {
         const char *description = dense_live ? " with dense live tails" : adjacent ? " from adjacent mixed tables"
                 : live ? " with a live tail" : layout ? " with distinct views across the same page pair" : "";

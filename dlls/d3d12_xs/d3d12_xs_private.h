@@ -836,6 +836,7 @@ struct xs_device
     struct wine_d3d12_uniform_buffer_limits host_uniform_buffer_limits;
     struct xs_watch_plan       *watch_plan;
     wine_d3d12_set_scarlett_descriptor_table set_scarlett_descriptor_table;
+    UINT64 stage_device_id;
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);

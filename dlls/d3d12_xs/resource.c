@@ -3500,7 +3500,9 @@ struct xs_watch_plan
 {
     UINT32 count, capacity;
     UINT64 buffer_generation;
+    struct gameos_indexed_watch_plan *index;
     struct gameos_watch_plan *query;
+    struct gameos_watch_span *spans;
     struct gameos_watch_slice *slices;
     struct xs_resource **resources;
     struct xs_watched_item *items;
@@ -3522,10 +3524,43 @@ static void xs_invalidate_watch_items(struct xs_device *dev)
     if (dev->watch_plan) dev->watch_plan->prepared = false;
 }
 
+static int __cdecl xs_compare_watch_span(const void *a, const void *b)
+{
+    const struct gameos_watch_span *left = a, *right = b;
+
+    return (left->start > right->start) - (left->start < right->start);
+}
+
+static void xs_index_watch_plan(struct xs_watch_plan *plan)
+{
+    const UINT64 mask = 4095;
+    struct gameos_watch_span *spans = plan->spans;
+    UINT32 i, count = 0, merged = 0;
+
+    for (i = 0; i < plan->count; ++i)
+    {
+        const struct gameos_watch_sliced_range *range = &plan->query->ranges[i];
+
+        if (!range->size || range->address > ~(UINT_PTR)0 - mask
+                || range->size > ~(UINT_PTR)0 - range->address - mask) continue;
+        spans[count++] = (struct gameos_watch_span){range->address & ~mask,
+                (range->address + range->size + mask) & ~mask};
+    }
+    qsort(spans, count, sizeof(*spans), xs_compare_watch_span);
+    for (i = 0; i < count; ++i)
+    {
+        if (merged && spans[i].start <= spans[merged - 1].end)
+            spans[merged - 1].end = max(spans[merged - 1].end, spans[i].end);
+        else spans[merged++] = spans[i];
+    }
+    plan->index->range_count = plan->count;
+    plan->index->span_count = merged;
+}
+
 static struct xs_watch_plan *xs_query_watch_plan(struct xs_device *dev, xs_direct_graphics_call call,
         struct xs_resource **bufs, UINT32 count, UINT64 buffer_generation)
 {
-    static LONG unsupported;
+    static LONG unsupported, indexed_unsupported;
     struct xs_watch_plan *plan = dev->watch_plan;
     UINT64 classified;
     bool changed;
@@ -3535,22 +3570,27 @@ static struct xs_watch_plan *xs_query_watch_plan(struct xs_device *dev, xs_direc
     if (!call || !count || ReadAcquire(&unsupported)) return NULL;
     if (!plan || plan->capacity < count)
     {
-        SIZE_T capacity = max(count, 128u), query_size, slice_size, item_size, resource_size, pending_size;
+        SIZE_T capacity = max(count, 128u), query_size, span_size, slice_size, item_size, resource_size, pending_size;
 
         if (count > UINT_MAX / (6 * sizeof(*plan->slices))) return NULL;
         if (plan) capacity = max(capacity, (SIZE_T)plan->capacity * 2);
         query_size = offsetof(struct gameos_watch_plan, ranges) + capacity * sizeof(plan->query->ranges[0]);
+        span_size = capacity * sizeof(*plan->spans);
         slice_size = 3 * capacity * sizeof(*plan->slices);
         item_size = 3 * capacity * sizeof(*plan->items);
         resource_size = capacity * sizeof(*plan->resources);
         pending_size = capacity * sizeof(*plan->pending);
         if (slice_size > UINT_MAX) return NULL;
         if (!(plan = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
-                sizeof(*plan) + query_size + slice_size + item_size + resource_size + pending_size)))
+                sizeof(*plan) + sizeof(*plan->index) + query_size + span_size
+                + slice_size + item_size + resource_size + pending_size)))
             return NULL;
         plan->capacity = capacity;
-        plan->query = (struct gameos_watch_plan *)(plan + 1);
-        plan->slices = (struct gameos_watch_slice *)((BYTE *)plan->query + query_size);
+        plan->index = (struct gameos_indexed_watch_plan *)(plan + 1);
+        plan->index->span_offset = sizeof(*plan->index) + query_size;
+        plan->query = (struct gameos_watch_plan *)(plan->index + 1);
+        plan->spans = (struct gameos_watch_span *)((BYTE *)plan->index + plan->index->span_offset);
+        plan->slices = (struct gameos_watch_slice *)((BYTE *)plan->spans + span_size);
         plan->items = (struct xs_watched_item *)((BYTE *)plan->slices + slice_size);
         plan->resources = (struct xs_resource **)((BYTE *)plan->items + item_size);
         plan->pending = (UINT32 *)((BYTE *)plan->resources + resource_size);
@@ -3577,12 +3617,31 @@ static struct xs_watch_plan *xs_query_watch_plan(struct xs_device *dev, xs_direc
         plan->buffer_generation = buffer_generation;
         plan->prepared = false;
     }
-    if (changed) plan->query->validated_generation = 0;
+    if (changed)
+    {
+        plan->query->validated_generation = 0;
+        plan->index->span_count = 0;
+    }
     classified = plan->query->classified_generation;
     plan->count = count;
-    status = call(GAMEOS_QUERY_WATCH_PLAN, plan->query,
-            offsetof(struct gameos_watch_plan, ranges) + count * sizeof(plan->query->ranges[0]),
-            plan->slices, 3 * plan->capacity * sizeof(*plan->slices));
+    status = STATUS_NOT_SUPPORTED;
+    if (plan->query->validated_generation && !ReadAcquire(&indexed_unsupported))
+    {
+        /* Build the index only once a resource layout is actually reused. */
+        if (!plan->index->span_count) xs_index_watch_plan(plan);
+        if (plan->index->span_count)
+        {
+            status = call(GAMEOS_QUERY_INDEXED_WATCH_PLAN, plan->index,
+                    plan->index->span_offset + plan->index->span_count * sizeof(*plan->spans),
+                    plan->slices, 3 * plan->capacity * sizeof(*plan->slices));
+            if (status == STATUS_NOT_SUPPORTED || status == STATUS_NOT_IMPLEMENTED)
+                InterlockedExchange(&indexed_unsupported, 1);
+        }
+    }
+    if (status == STATUS_NOT_SUPPORTED || status == STATUS_NOT_IMPLEMENTED)
+        status = call(GAMEOS_QUERY_WATCH_PLAN, plan->query,
+                offsetof(struct gameos_watch_plan, ranges) + count * sizeof(plan->query->ranges[0]),
+                plan->slices, 3 * plan->capacity * sizeof(*plan->slices));
     if (!status)
     {
         plan->retained = !changed && classified == plan->query->classified_generation;

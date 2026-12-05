@@ -8997,7 +8997,8 @@ NTSTATUS gameos_query_watch_allocations( struct gameos_watch_range *ranges, ULON
     return STATUS_SUCCESS;
 }
 
-static BOOL watch_plan_current( const struct gameos_watch_plan *plan, ULONG count )
+static BOOL watch_plan_current( const struct gameos_watch_plan *plan, ULONG count,
+        const struct gameos_watch_span *spans, ULONG span_count )
 {
     UINT64 gen = plan->validated_generation;
     unsigned int overlapping_changes = 0;
@@ -9010,6 +9011,20 @@ static BOOL watch_plan_current( const struct gameos_watch_plan *plan, ULONG coun
         ULONG i;
 
         if (start >= plan->end_page || end <= plan->first_page) continue;
+        if (span_count)
+        {
+            ULONG lo = 0, hi = span_count;
+
+            while (lo < hi)
+            {
+                ULONG mid = lo + (hi - lo) / 2;
+
+                if (spans[mid].end <= start) lo = mid + 1;
+                else hi = mid;
+            }
+            if (lo < span_count && spans[lo].start < end) return FALSE;
+            continue;
+        }
         /* Bound the cost of checking disjoint spans within the envelope. */
         if (++overlapping_changes > 4) return FALSE;
         for (i = 0; i < count; ++i)
@@ -9027,7 +9042,8 @@ static BOOL watch_plan_current( const struct gameos_watch_plan *plan, ULONG coun
 }
 
 NTSTATUS gameos_query_watch_slices( struct gameos_watch_sliced_range *ranges, ULONG count,
-        struct gameos_watch_slice *slices, ULONG capacity, struct gameos_watch_plan *plan )
+        struct gameos_watch_slice *slices, ULONG capacity, struct gameos_watch_plan *plan,
+        const struct gameos_watch_span *spans, ULONG span_count )
 {
     const BYTE access = VPROT_READ | VPROT_WRITE | VPROT_WRITECOPY | VPROT_EXEC;
     const BYTE mask = VPROT_COMMITTED | VPROT_GUARD | access;
@@ -9039,7 +9055,7 @@ NTSTATUS gameos_query_watch_slices( struct gameos_watch_sliced_range *ranges, UL
     if (plan)
     {
         if (!watch_layout_gen) watch_layout_gen = 1;
-        if (watch_plan_current( plan, count ))
+        if (watch_plan_current( plan, count, spans, span_count ))
         {
             plan->validated_generation = watch_layout_gen;
             server_leave_uninterrupted_section( &virtual_mutex, &sigset );

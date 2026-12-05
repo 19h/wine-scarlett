@@ -37,6 +37,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 #define XS_SPARSE_QUERY_HEADER offsetof(struct gameos_physical_mapping_query, frames)
 #define XS_SPARSE_MAPPINGS_HEADER offsetof(struct gameos_physical_mappings, mappings)
 #define XS_SPARSE_WRITES_HEADER offsetof(struct gameos_physical_writes, frames)
+#define XS_SPARSE_COVERAGE_HEADER offsetof(struct gameos_physical_watch_coverage, ranges)
 #define XS_SPARSE_UPLOAD_TILES 64u
 #define XS_SPARSE_PARALLEL_MIN_BYTES (512u * 1024)
 #define XS_SPARSE_SCATTER_MIN_RUNS 128u
@@ -108,13 +109,13 @@ struct xs_sparse_state
     bool alias_batch_valid, alias_batch_unavailable, alias_refresh_unavailable;
     bool frames_changed, sources_changed, watch_plan_valid, write_delta_unavailable;
     bool mapping_validation_unavailable, write_history_unavailable;
-    bool watch_coverage_complete, watch_validation_unavailable;
+    bool watch_coverage_complete, watch_validation_unavailable, watch_coverage_unavailable;
     struct gameos_physical_mapping_query *watch_query;
     struct gameos_physical_mapping_index watch_index;
     struct gameos_physical_mappings *watch_mappings;
     struct gameos_physical_mapping *last_mappings;
     struct gameos_physical_writes *writes;
-    struct gameos_watch_interval *watch_ranges, *watch_range_scratch;
+    struct gameos_physical_watch_coverage *watch_coverage, *watch_coverage_scratch;
     UINT32 mapping_capacity, last_mapping_count, range_count;
     LONG frame_view_unavailable;
     LONG failed;
@@ -226,6 +227,17 @@ void xs_sparse_fail(struct xs_device *dev)
 
 static void xs_sparse_track_frame(struct xs_sparse_state *state, UINT32 frame)
 {
+    struct gameos_physical_watch_coverage *coverage = state->watch_coverage;
+
+    /* A frame that lost its last reference and returned can have changed
+     * aliases while unleased, even if the membership bitmap matches. */
+    if (state->watch_plan_valid && (coverage->frames[frame / 64] & (1ull << (frame % 64))))
+    {
+        if (coverage->recheck_count == ARRAY_SIZE(coverage->recheck_frames))
+            state->watch_plan_valid = false;
+        else
+            coverage->recheck_frames[coverage->recheck_count++] = frame;
+    }
     state->watch_index.frames[frame / 64] |= 1ull << (frame % 64);
     ++state->frame_count;
     state->frames_changed = true;
@@ -847,11 +859,36 @@ static void xs_sparse_refresh_legacy_sources(struct xs_sparse_state *state)
     state->sources_changed = false;
 }
 
+static bool xs_sparse_reuse_watch_coverage(struct xs_sparse_state *state, UINT64 generation)
+{
+    ULONG size;
+    LONG status;
+
+    if (!state->watch_plan_valid || !state->watch_coverage_complete || state->watch_coverage_unavailable)
+        return false;
+    size = XS_SPARSE_COVERAGE_HEADER + state->range_count * sizeof(*state->watch_coverage->ranges);
+    state->watch_index.generation = generation;
+    status = state->gameos(GAMEOS_VALIDATE_PHYSICAL_WATCH_COVERAGE, state->watch_coverage, size,
+            &state->watch_index, sizeof(state->watch_index));
+    if (status)
+    {
+        if (status == STATUS_NOT_SUPPORTED || status == STATUS_NOT_IMPLEMENTED) state->watch_coverage_unavailable = true;
+        return false;
+    }
+    memcpy(state->watch_coverage->frames, state->watch_index.frames, sizeof(state->watch_index.frames));
+    state->watch_coverage->recheck_count = 0;
+    state->watch_query->generation = state->watch_index.generation;
+    TRACE("Retained %u sparse write watch intervals after frame membership changed.\n", state->range_count);
+    return true;
+}
+
 static bool xs_sparse_refresh_frame_list(struct xs_sparse_state *state)
 {
     UINT32 i, n, count = state->frame_count;
+    UINT64 generation;
 
     if (!state->frames_changed) return true;
+    generation = state->watch_query ? state->watch_query->generation : 0;
     if (!state->watch_query || count > state->frame_capacity)
     {
         UINT32 capacity = min(XS_SPARSE_FRAME_COUNT, max(count, 2 * state->frame_capacity));
@@ -890,7 +927,7 @@ static bool xs_sparse_refresh_frame_list(struct xs_sparse_state *state)
         }
     }
     state->frames_changed = false;
-    state->watch_plan_valid = false;
+    if (!xs_sparse_reuse_watch_coverage(state, generation)) state->watch_plan_valid = false;
     return true;
 }
 
@@ -917,7 +954,9 @@ static void xs_sparse_mark_unwatched(struct xs_sparse_state *state, const struct
 
 static bool xs_sparse_build_watch_plan(struct xs_sparse_state *state, struct gameos_physical_mappings *maps)
 {
-    struct gameos_watch_interval *ranges = state->watch_range_scratch;
+    struct gameos_physical_watch_coverage *coverage = state->watch_coverage_scratch;
+    const struct gameos_watch_interval *old_ranges = state->watch_coverage ? state->watch_coverage->ranges : NULL;
+    struct gameos_watch_interval *ranges;
     UINT32 i, j, count = maps->mapping_count;
     UINT32 range_count = 0, old_range = 0;
     struct gameos_physical_mapping *previous;
@@ -927,12 +966,13 @@ static bool xs_sparse_build_watch_plan(struct xs_sparse_state *state, struct gam
             && (!count || !memcmp(state->last_mappings, maps->mappings, count * sizeof(*previous))))
         return true;
     state->watch_plan_valid = false;
+    if (!(coverage = realloc(coverage, XS_SPARSE_COVERAGE_HEADER + count * sizeof(*ranges)))) return false;
+    state->watch_coverage_scratch = coverage;
+    ranges = coverage->ranges;
     if (count)
     {
         if (!(previous = realloc(state->last_mappings, count * sizeof(*previous)))) return false;
         state->last_mappings = previous;
-        if (!(ranges = realloc(ranges, count * sizeof(*ranges)))) return false;
-        state->watch_range_scratch = ranges;
         memcpy(previous, maps->mappings, count * sizeof(*previous));
         qsort(maps->mappings, count, sizeof(*previous), xs_sparse_compare_mapping);
     }
@@ -963,9 +1003,9 @@ static bool xs_sparse_build_watch_plan(struct xs_sparse_state *state, struct gam
         /* Registration follows the CPU address range. GameOS rearms a
          * replaced mapping, and the next scan still checks kernel watch
          * coverage. An unsuccessful scan discards the saved ranges. */
-        while (old_range < state->range_count && state->watch_ranges[old_range].end <= address) ++old_range;
-        if ((old_range < state->range_count && state->watch_ranges[old_range].start <= address
-                && state->watch_ranges[old_range].end >= end) || xs_sparse_enable_watch(state, address, end - address))
+        while (old_range < state->range_count && old_ranges[old_range].end <= address) ++old_range;
+        if ((old_range < state->range_count && old_ranges[old_range].start <= address
+                && old_ranges[old_range].end >= end) || xs_sparse_enable_watch(state, address, end - address))
         {
             ranges[range_count++] = (struct gameos_watch_interval){address, end};
             continue;
@@ -985,8 +1025,10 @@ static bool xs_sparse_build_watch_plan(struct xs_sparse_state *state, struct gam
                 xs_sparse_mark_unwatched(state, m);
         }
     }
-    state->watch_range_scratch = state->watch_ranges;
-    state->watch_ranges = ranges;
+    memcpy(coverage->frames, state->watch_index.frames, sizeof(coverage->frames));
+    coverage->recheck_count = coverage->reserved = 0;
+    state->watch_coverage_scratch = state->watch_coverage;
+    state->watch_coverage = coverage;
     state->range_count = range_count;
     state->last_mapping_count = count;
     state->watch_plan_valid = true;
@@ -1093,7 +1135,7 @@ static bool xs_sparse_select_dirty(struct xs_sparse_state *state, UINT32 *dirty_
         if (!xs_sparse_query_writes(state, write_bytes)) return false;
     }
     if (!xs_sparse_watch_plan_is_current(state, true) && !xs_sparse_refresh_watch_plan(state, query_bytes)) return false;
-    if (!xs_collect_physical_watches(state->watch_ranges, state->range_count))
+    if (!xs_collect_physical_watches(state->watch_coverage->ranges, state->range_count))
     {
         state->watch_query->generation = 0;
         state->watch_plan_valid = false;
@@ -1700,8 +1742,8 @@ void xs_sparse_destroy(struct xs_device *dev)
     free(state->watch_query);
     free(state->watch_mappings);
     free(state->last_mappings);
-    free(state->watch_ranges);
-    free(state->watch_range_scratch);
+    free(state->watch_coverage);
+    free(state->watch_coverage_scratch);
     free(state->writes);
     if (state->upload_diffs) HeapFree(GetProcessHeap(), 0, state->upload_diffs);
     if (state->scatter_pipeline) ID3D12PipelineState_Release(state->scatter_pipeline);

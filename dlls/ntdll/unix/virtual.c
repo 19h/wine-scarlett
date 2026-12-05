@@ -7474,6 +7474,7 @@ NTSTATUS WINAPI NtWow64IsProcessorFeaturePresent( UINT feature )
 #define GAMEOS_PHYS_BITMAP_LEN  (GAMEOS_PHYS_MAX_PAGES / 64u)
 #define GAMEOS_VA_MAP_CAP       (1u << 21) /* 2M entries = 128 GiB VA->PFN map */
 #define GAMEOS_MAPPING_HISTORY 4096u
+#define GAMEOS_WRITE_HISTORY   4096u
 #define GAMEOS_ALIAS_REGION_SHIFT 21u
 
 struct phys_va_entry
@@ -7538,6 +7539,7 @@ static struct
     struct phys_frame_writes *writes;
     UINT64 write_epoch;
     UINT64 last_frame_write[GAMEOS_PHYS_MAX_PAGES];
+    UINT32 write_history[GAMEOS_WRITE_HISTORY];
 } phys_pool = { .fd = -1, .mapping_generation = 1 };
 
 /* Asynchronous GameOS batches drop virtual_mutex while the kernel collects
@@ -7579,6 +7581,7 @@ static void phys_note_frame_writes_locked( UINT32 frame, UINT32 pages )
     if (!phys_pool.writes || !pages || !phys_pool.pins[frame]) return;
     epoch = ++phys_pool.write_epoch;
     phys_pool.last_frame_write[frame] = epoch;
+    phys_pool.write_history[epoch % GAMEOS_WRITE_HISTORY] = frame;
     while (pages)
     {
         phys_pool.writes[frame].pages[__builtin_ctz( pages )] = epoch;
@@ -8202,8 +8205,17 @@ done:
     return status;
 }
 
+static UINT32 phys_frame_write_mask_locked( UINT32 frame, UINT64 epoch, UINT32 page_count )
+{
+    UINT32 i, pages = 0;
+
+    for (i = 0; i < page_count; ++i)
+        if (phys_pool.writes[frame].pages[i] > epoch) pages |= 1u << i;
+    return pages;
+}
+
 NTSTATUS gameos_query_physical_writes( struct gameos_physical_writes *writes, ULONG size,
-        const UINT32 *frames, ULONG frame_count )
+        const UINT32 *frames, ULONG frame_count, const UINT64 *frame_bits )
 {
     const SIZE_T header = offsetof( struct gameos_physical_writes, frames );
     NTSTATUS status = STATUS_INVALID_PARAMETER;
@@ -8219,7 +8231,7 @@ NTSTATUS gameos_query_physical_writes( struct gameos_physical_writes *writes, UL
         if (count < frame_count) return STATUS_BUFFER_TOO_SMALL;
         count = frame_count;
     }
-    else if (count != writes->frame_count) return STATUS_INVALID_PARAMETER;
+    else if (!frame_bits && count != writes->frame_count) return STATUS_INVALID_PARAMETER;
     epoch = writes->epoch;
     if (!use_kernel_writewatch || enable_write_exceptions || host_page_size != 4096 || page_size != 4096)
         return STATUS_NOT_SUPPORTED;
@@ -8236,6 +8248,11 @@ NTSTATUS gameos_query_physical_writes( struct gameos_physical_writes *writes, UL
         goto done;
     }
     if (epoch > phys_pool.write_epoch) goto done;
+    if (frame_bits && (!epoch || phys_pool.write_epoch - epoch > GAMEOS_WRITE_HISTORY))
+    {
+        status = STATUS_RETRY;
+        goto done;
+    }
     if (!phys_pool.writes)
     {
         struct phys_frame_writes *pool = anon_mmap_alloc( phys_pool.total_pages * sizeof(*pool),
@@ -8250,19 +8267,42 @@ NTSTATUS gameos_query_physical_writes( struct gameos_physical_writes *writes, UL
     }
 
     page_count = phys_pool.frame_size / page_size;
-    for (i = 0; i < count; ++i)
+    if (frame_bits)
     {
-        UINT32 frame = frames ? frames[i] : writes->frames[i].frame, pages = 0, j;
-        if (frame <= previous || frame >= phys_pool.total_pages || !phys_pool.pins[frame]) goto done;
-        previous = frame;
-        if (!epoch)
-            pages = (1u << page_count) - 1;
-        else if (phys_pool.last_frame_write[frame] > epoch)
-            for (j = 0; j < page_count; ++j)
-                if (phys_pool.writes[frame].pages[j] > epoch) pages |= 1u << j;
-        if (!frames) writes->frames[out++].pages = pages;
-        else if (pages) writes->frames[out++] = (struct gameos_physical_write){frame, pages};
+        UINT64 seq;
+
+        for (seq = epoch; seq != phys_pool.write_epoch; )
+        {
+            UINT32 frame;
+
+            ++seq;
+            frame = phys_pool.write_history[seq % GAMEOS_WRITE_HISTORY];
+
+            /* Emit each frame once. The existing per-page epochs retain
+             * earlier writes to the same frame within the query window. */
+            if (phys_pool.last_frame_write[frame] != seq || !(frame_bits[frame / 64] & (1ull << (frame % 64)))
+                    || !phys_pool.pins[frame]) continue;
+            if (out == count)
+            {
+                status = STATUS_BUFFER_TOO_SMALL;
+                goto done;
+            }
+            writes->frames[out++] = (struct gameos_physical_write){frame, phys_frame_write_mask_locked( frame, epoch, page_count )};
+        }
     }
+    else
+        for (i = 0; i < count; ++i)
+        {
+            UINT32 frame = frames ? frames[i] : writes->frames[i].frame, pages = 0;
+            if (frame <= previous || frame >= phys_pool.total_pages || !phys_pool.pins[frame]) goto done;
+            previous = frame;
+            if (!epoch)
+                pages = (1u << page_count) - 1;
+            else if (phys_pool.last_frame_write[frame] > epoch)
+                pages = phys_frame_write_mask_locked( frame, epoch, page_count );
+            if (!frames) writes->frames[out++].pages = pages;
+            else if (pages) writes->frames[out++] = (struct gameos_physical_write){frame, pages};
+        }
     writes->frame_count = out;
     writes->epoch = phys_pool.write_epoch;
     status = STATUS_SUCCESS;

@@ -27,6 +27,7 @@
 #define GAMEOS_COLLECT_PHYSICAL_WRITE_WATCH 0x58530013u
 #define GAMEOS_QUERY_INDEXED_WATCH_PLAN 0x58530014u
 #define GAMEOS_QUERY_GROUPED_WATCH_PLAN 0x58530015u
+#define GAMEOS_QUERY_PHYSICAL_WRITE_HISTORY 0x58530016u
 #define GAMEOS_WATCH_GROUP_SIZE 128u
 #define GAMEOS_PHYSICAL_MAX_FRAMES 262144u
 /* Distinct from an aligned allocation base or zero (mixed/unknown). */
@@ -184,7 +185,11 @@ struct gameos_physical_write
  * still collecting write-watch results.
  * WRITE_DELTA takes a sorted array of distinct leased frame IDs separately
  * and writes only nonzero masks. The caller must provide room for every
- * input frame. Only epoch is read from the output. */
+ * input frame. Only epoch is read from the output.
+ * WRITE_HISTORY takes a GAMEOS_PHYSICAL_MAX_FRAMES-bit mask of leased
+ * frames, in UINT64 words. The result is in last-write order. It may
+ * report STATUS_RETRY when the epoch is zero or its history is too
+ * old. Use WRITE_DELTA for those cases. */
 struct gameos_physical_writes
 {
     UINT64 epoch;

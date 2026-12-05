@@ -774,7 +774,7 @@ extern NTSTATUS gameos_query_physical_mappings( const struct gameos_physical_map
 extern NTSTATUS gameos_validate_physical_mappings( const struct gameos_physical_mapping_index *index,
         UINT64 *generation );
 extern NTSTATUS gameos_query_physical_writes( struct gameos_physical_writes *writes, ULONG size,
-        const UINT32 *frames, ULONG frame_count );
+        const UINT32 *frames, ULONG frame_count, const UINT64 *frame_bits );
 extern ULONG_PTR gameos_query_physical_page_count( HANDLE section );
 extern NTSTATUS gameos_copy_page_mappings( const void *ops, ULONG op_count );
 extern NTSTATUS gameos_enable_write_watch( void *base, SIZE_T size, BOOL private_only );

@@ -25,7 +25,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x58534353u /* Forward uniform descriptor indices within guest blocks. */
+#define SHADER_CACHE_VERSION 0x58534354u /* Share descriptor and EXEC setup within multi-dword buffer operations. */
 #define MEM_CACHE_BUCKETS    1024u
 #define CACHE_DIR_CHARS (MAX_PATH - (ARRAY_SIZE(L"\\00000000000000000000000000000000.spv") - 1))
 

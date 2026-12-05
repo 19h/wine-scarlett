@@ -6391,6 +6391,8 @@ void vkd3d_begin_descriptor_write_batch(ID3D12Device *device, struct vkd3d_descr
     batch->device = device;
     batch->previous = descriptor_write_batch;
     batch->pending = FALSE;
+    if (!batch->previous)
+        vkd3d_begin_cbuffer_batch(unsafe_impl_from_ID3D12Device9((ID3D12Device9 *)device));
     descriptor_write_batch = batch;
 }
 
@@ -6398,6 +6400,7 @@ void vkd3d_end_descriptor_write_batch(struct vkd3d_descriptor_write_batch *batch
 {
     VKD3D_ASSERT(batch == descriptor_write_batch);
     descriptor_write_batch = batch->previous;
+    if (!descriptor_write_batch) vkd3d_end_cbuffer_batch();
     if (batch->pending)
         d3d12_device_notify_descriptor_write(unsafe_impl_from_ID3D12Device9((ID3D12Device9 *)batch->device));
 }

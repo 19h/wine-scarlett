@@ -1009,10 +1009,13 @@ static struct
     UINT_PTR start, end;
 } watch_layout_changes[256];
 
-/* Short GPU views usually fit within one region. Hash collisions invalidate
- * additional results, and wide changes can invalidate all regions at once. */
+/* A pair stamp covers its region and the next one. Hash collisions only
+ * invalidate extra proofs. Wide changes invalidate both directories. */
 #define READ_LAYOUT_REGION_SHIFT 21u
-static UINT64 read_layout_global, read_layout_regions[4096];
+#define READ_LAYOUT_REGION_COUNT 4096u
+static UINT64 read_layout_global, read_layout_regions[READ_LAYOUT_REGION_COUNT];
+static UINT64 read_layout_pairs[READ_LAYOUT_REGION_COUNT];
+static BOOL read_layout_pairs_enabled;
 
 static inline void watch_layout_changed( UINT_PTR start, UINT_PTR end )
 {
@@ -1027,9 +1030,18 @@ static inline void watch_layout_changed( UINT_PTR start, UINT_PTR end )
         UINT_PTR first = start >> READ_LAYOUT_REGION_SHIFT, last = (end - 1) >> READ_LAYOUT_REGION_SHIFT;
 
         if (last - first >= 16) __atomic_store_n( &read_layout_global, watch_layout_gen, __ATOMIC_RELEASE );
-        else for (; first <= last; ++first)
-            __atomic_store_n( &read_layout_regions[first % ARRAY_SIZE(read_layout_regions)], watch_layout_gen,
-                    __ATOMIC_RELEASE );
+        else
+        {
+            UINT_PTR region;
+
+            for (region = first; region <= last; ++region)
+                __atomic_store_n( &read_layout_regions[region % READ_LAYOUT_REGION_COUNT], watch_layout_gen,
+                        __ATOMIC_RELEASE );
+            if (read_layout_pairs_enabled)
+                for (region = first ? first - 1 : first; region <= last; ++region)
+                    __atomic_store_n( &read_layout_pairs[region % READ_LAYOUT_REGION_COUNT], watch_layout_gen,
+                            __ATOMIC_RELEASE );
+        }
     }
 }
 
@@ -8918,10 +8930,18 @@ NTSTATUS gameos_query_readable_ranges( struct gameos_read_range *ranges, ULONG c
             page += run;
         }
         ranges[i].readable = page <= address ? 0 : min( page, end ) - address;
-        if (epoch && (address >> READ_LAYOUT_REGION_SHIFT) == ((end - 1) >> READ_LAYOUT_REGION_SHIFT))
+        if (epoch)
         {
-            UINT64 *region = &read_layout_regions[(address >> READ_LAYOUT_REGION_SHIFT) % ARRAY_SIZE(read_layout_regions)];
+            UINT_PTR first = address >> READ_LAYOUT_REGION_SHIFT, last = (end - 1) >> READ_LAYOUT_REGION_SHIFT;
+            UINT64 *region;
 
+            if (last - first > 1) continue;
+            if (first == last) region = &read_layout_regions[first % READ_LAYOUT_REGION_COUNT];
+            else
+            {
+                read_layout_pairs_enabled = TRUE;
+                region = &read_layout_pairs[first % READ_LAYOUT_REGION_COUNT];
+            }
             if (!watch_layout_gen) watch_layout_gen = 1;
             if (!read_layout_global) __atomic_store_n( &read_layout_global, watch_layout_gen, __ATOMIC_RELEASE );
             epoch->region_address = (UINT_PTR)region;

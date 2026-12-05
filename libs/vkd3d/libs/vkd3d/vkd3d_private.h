@@ -124,6 +124,7 @@ struct vkd3d_vulkan_info
 
     /* KHR device extensions */
     bool KHR_buffer_device_address;
+    bool mesh_batch;
     bool KHR_external_memory;
     bool KHR_dedicated_allocation;
     bool KHR_draw_indirect_count;
@@ -1045,6 +1046,8 @@ struct d3d12_root_signature
     uint32_t vk_set_count;
     bool use_descriptor_arrays;
     bool internal_compute_only;
+    VkDescriptorSetLayout mesh_batch_layout;
+    unsigned int mesh_batch_set_index;
 
     struct d3d12_root_parameter *parameters;
     unsigned int parameter_count;
@@ -1272,6 +1275,8 @@ struct d3d12_command_allocator
 
     struct vkd3d_vk_descriptor_pool_array descriptor_pools[VKD3D_SHADER_DESCRIPTOR_TYPE_COUNT];
     unsigned int vk_pool_sizes[VKD3D_SHADER_DESCRIPTOR_TYPE_COUNT];
+    VkDescriptorPool mesh_batch_pool;
+    struct vkd3d_vk_descriptor_pool_array mesh_batch_pools;
 
     struct vkd3d_view **views;
     size_t views_size;
@@ -1370,6 +1375,7 @@ struct d3d12_command_list
     bool is_recording;
     bool is_valid;
     VkCommandBuffer vk_command_buffer;
+    VkDescriptorSet mesh_batch_set;
 
     uint32_t strides[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
     D3D12_PRIMITIVE_TOPOLOGY primitive_topology;

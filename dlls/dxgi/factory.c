@@ -316,13 +316,35 @@ static HRESULT STDMETHODCALLTYPE dxgi_factory_CreateSwapChainForHwnd(IWineDXGIFa
 
     if (SUCCEEDED(IUnknown_QueryInterface(device, &IID_ID3D12CommandQueue, (void **)&command_queue)))
     {
-        hr = d3d12_swapchain_create(iface, command_queue, window, desc, fullscreen_desc, swapchain);
+        hr = d3d12_swapchain_create(iface, command_queue, window, desc, fullscreen_desc, false, swapchain);
         ID3D12CommandQueue_Release(command_queue);
         return hr;
     }
 
     ERR("This is not the device we're looking for.\n");
     return DXGI_ERROR_UNSUPPORTED;
+}
+
+HRESULT WINAPI WineDXGICreateSourceSwapChain(IDXGIFactory4 *iface, ID3D12CommandQueue *queue, HWND window,
+        const DXGI_SWAP_CHAIN_DESC1 *desc, IDXGISwapChain1 **swapchain)
+{
+    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen_desc = {.Windowed = TRUE};
+    IWineDXGIFactory *factory;
+    HRESULT hr;
+
+    if (!iface || !queue || !window || !desc || !swapchain)
+        return DXGI_ERROR_INVALID_CALL;
+    *swapchain = NULL;
+    if (desc->Stereo || desc->Format != DXGI_FORMAT_R8G8B8A8_UNORM)
+        return DXGI_ERROR_UNSUPPORTED;
+    if (!dxgi_validate_swapchain_desc(desc))
+        return DXGI_ERROR_INVALID_CALL;
+    if (FAILED(hr = IDXGIFactory4_QueryInterface(iface, &IID_IWineDXGIFactory, (void **)&factory)))
+        return hr;
+
+    hr = d3d12_swapchain_create(factory, queue, window, desc, &fullscreen_desc, true, swapchain);
+    IWineDXGIFactory_Release(factory);
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE dxgi_factory_CreateSwapChainForCoreWindow(IWineDXGIFactory *iface,

@@ -2902,7 +2902,7 @@ struct descriptor_writes
 {
     VkDescriptorBufferInfo null_vk_cbv_info;
     VkBufferView null_vk_buffer_view;
-    VkDescriptorImageInfo vk_image_infos[VKD3D_DESCRIPTOR_WRITE_BUFFER_SIZE];
+    VkDescriptorImageInfo vk_image_infos[VKD3D_DESCRIPTOR_WRITE_REF_LIMIT];
     VkDescriptorBufferInfo vk_buffer_infos[VKD3D_DESCRIPTOR_WRITE_REF_LIMIT];
     VkBufferView vk_texel_buffer_views[VKD3D_DESCRIPTOR_WRITE_REF_LIMIT];
     VkWriteDescriptorSet vk_descriptor_writes[VKD3D_DESCRIPTOR_WRITE_BUFFER_SIZE];
@@ -2952,6 +2952,8 @@ static void d3d12_desc_write_vk_heap_null_descriptor(struct d3d12_descriptor_hea
         uint32_t dst_array_element, struct descriptor_writes *writes, struct d3d12_device *device,
         VkDescriptorType type)
 {
+    static const VkDescriptorImageInfo sampled = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    static const VkDescriptorImageInfo storage = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL};
     struct d3d12_descriptor_heap_vk_set *descriptor_set;
     enum vkd3d_vk_descriptor_set_index set;
     unsigned int i = writes->count;
@@ -2979,13 +2981,9 @@ static void d3d12_desc_write_vk_heap_null_descriptor(struct d3d12_descriptor_hea
                 break;
             case VKD3D_SET_INDEX_SAMPLED_IMAGE:
             case VKD3D_SET_INDEX_STORAGE_IMAGE:
-                writes->vk_descriptor_writes[i].pImageInfo = &writes->vk_image_infos[i];
+                writes->vk_descriptor_writes[i].pImageInfo = set == VKD3D_SET_INDEX_STORAGE_IMAGE ? &storage : &sampled;
                 writes->vk_descriptor_writes[i].pBufferInfo = NULL;
                 writes->vk_descriptor_writes[i].pTexelBufferView = NULL;
-                writes->vk_image_infos[i].sampler = VK_NULL_HANDLE;
-                writes->vk_image_infos[i].imageView = VK_NULL_HANDLE;
-                writes->vk_image_infos[i].imageLayout = (set == VKD3D_SET_INDEX_STORAGE_IMAGE)
-                        ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 break;
             case VKD3D_SET_INDEX_UNIFORM_TEXEL_BUFFER:
             case VKD3D_SET_INDEX_STORAGE_TEXEL_BUFFER:
@@ -3010,9 +3008,19 @@ static void d3d12_desc_write_vk_heap_null_descriptor(struct d3d12_descriptor_hea
     writes->count = i;
 }
 
+static VkDescriptorImageInfo d3d12_desc_get_image_info(const struct vkd3d_view *view, VkDescriptorType type)
+{
+    if (type == VK_DESCRIPTOR_TYPE_SAMPLER)
+        return (VkDescriptorImageInfo){view->v.u.vk_sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+    return (VkDescriptorImageInfo){VK_NULL_HANDLE, view->v.u.vk_image_view,
+            type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+}
+
 static void d3d12_desc_write_vk_heap(struct d3d12_descriptor_heap *descriptor_heap, unsigned int dst_array_element,
         struct descriptor_writes *writes, void *object, struct d3d12_device *device)
 {
+    unsigned int first = ARRAY_SIZE(writes->held_refs) - writes->held_ref_count;
+    VkDescriptorImageInfo *image_info = &writes->vk_image_infos[first];
     struct d3d12_descriptor_heap_vk_set *descriptor_set;
     union d3d12_desc_object u = {object};
     unsigned int i = writes->count;
@@ -3029,8 +3037,6 @@ static void d3d12_desc_write_vk_heap(struct d3d12_descriptor_heap *descriptor_he
         if (previous->descriptorType == type && previous->dstSet == descriptor_set->vk_set
                 && previous->dstArrayElement == dst_array_element + 1)
         {
-            unsigned int first = ARRAY_SIZE(writes->held_refs) - writes->held_ref_count;
-
             /* The dirty list visits these slots in reverse order. Prepend the
              * lower slot so the descriptor infos are in Vulkan array order. */
             if (type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && u.cb_desc->vk_cbv_info.buffer
@@ -3059,6 +3065,16 @@ static void d3d12_desc_write_vk_heap(struct d3d12_descriptor_heap *descriptor_he
                 previous->pTexelBufferView = views;
                 return;
             }
+            if (previous->pImageInfo == image_info + 1 && (type == VK_DESCRIPTOR_TYPE_SAMPLER
+                    || ((type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                            && !u.view->v.vk_counter_view && u.view->v.u.vk_image_view && previous->pImageInfo->imageView)))
+            {
+                *image_info = d3d12_desc_get_image_info(u.view, type);
+                previous->dstArrayElement = dst_array_element;
+                ++previous->descriptorCount;
+                previous->pImageInfo = image_info;
+                return;
+            }
         }
     }
 
@@ -3079,13 +3095,12 @@ static void d3d12_desc_write_vk_heap(struct d3d12_descriptor_heap *descriptor_he
             break;
         case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
         case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-            writes->vk_descriptor_writes[i].pImageInfo = &writes->vk_image_infos[i];
+        case VK_DESCRIPTOR_TYPE_SAMPLER:
+            writes->vk_descriptor_writes[i].pImageInfo = image_info;
             writes->vk_descriptor_writes[i].pBufferInfo = NULL;
             writes->vk_descriptor_writes[i].pTexelBufferView = NULL;
-            writes->vk_image_infos[i].sampler = VK_NULL_HANDLE;
-            is_null = !(writes->vk_image_infos[i].imageView = u.view->v.u.vk_image_view);
-            writes->vk_image_infos[i].imageLayout = (type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
-                    ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            *image_info = d3d12_desc_get_image_info(u.view, type);
+            is_null = type != VK_DESCRIPTOR_TYPE_SAMPLER && !image_info->imageView;
             break;
         case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
         case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
@@ -3093,14 +3108,6 @@ static void d3d12_desc_write_vk_heap(struct d3d12_descriptor_heap *descriptor_he
             writes->vk_descriptor_writes[i].pBufferInfo = NULL;
             writes->vk_descriptor_writes[i].pTexelBufferView = &u.view->v.u.vk_buffer_view;
             is_null = !u.view->v.u.vk_buffer_view;
-            break;
-        case VK_DESCRIPTOR_TYPE_SAMPLER:
-            writes->vk_descriptor_writes[i].pImageInfo = &writes->vk_image_infos[i];
-            writes->vk_descriptor_writes[i].pBufferInfo = NULL;
-            writes->vk_descriptor_writes[i].pTexelBufferView = NULL;
-            writes->vk_image_infos[i].sampler = u.view->v.u.vk_sampler;
-            writes->vk_image_infos[i].imageView = VK_NULL_HANDLE;
-            writes->vk_image_infos[i].imageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
             break;
         default:
             ERR("Unhandled descriptor type %#x.\n", type);

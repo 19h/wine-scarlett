@@ -57,11 +57,12 @@ static int test_watch_slices(graphics_call call)
     return 0;
 }
 
-static int test_sparse_probe(graphics_call call, BOOL wide)
+static int test_sparse_probe(graphics_call call, BOOL wide, BOOL probe_writes)
 {
     const SIZE_T stride = (wide ? 8 : 2) * FRAME, gap = 2 * stride + FRAME;
+    const ULONG collect = probe_writes ? GAMEOS_COLLECT_PHYSICAL_WRITE_PROBES : GAMEOS_COLLECT_PHYSICAL_WRITE_WATCH;
     struct gameos_physical_alias lease = {0};
-    struct gameos_watch_batch batch = {.requested = 5};
+    struct gameos_watch_batch batch = {.requested = probe_writes ? 6 : 5};
     struct write_sample sample = {.frame_count = 2};
     ULONG_PTR pfns[2], count = 2;
     BYTE *data, *writer, *unwatched = NULL;
@@ -71,7 +72,8 @@ static int test_sparse_probe(graphics_call call, BOOL wide)
 
     CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == 2);
     CHECK((data = VirtualAlloc(NULL, 2 * FRAME, MEM_RESERVE, PAGE_READWRITE)));
-    CHECK((writer = VirtualAlloc(NULL, 4 * stride + FRAME, MEM_RESERVE | (wide ? 0 : MEM_WRITE_WATCH), PAGE_READWRITE)));
+    CHECK((writer = VirtualAlloc(NULL, (batch.requested - 1) * stride + FRAME,
+            MEM_RESERVE | (wide ? 0 : MEM_WRITE_WATCH), PAGE_READWRITE)));
     if (wide)
     {
         CHECK(VirtualFree(writer, 0, MEM_RELEASE));
@@ -101,16 +103,36 @@ static int test_sparse_probe(graphics_call call, BOOL wide)
         batch.intervals[i].end = batch.intervals[i].start + FRAME;
     }
     writer[3 * PAGE] = 0x37;
+    if (probe_writes) writer[stride + 3 * PAGE] = 0x39;
     writer[gap + 5 * PAGE] = 0x51;
     writer[2 * stride + 9 * PAGE] = 0x97;
-    CHECK(!call(GAMEOS_COLLECT_PHYSICAL_WRITE_WATCH, &batch, sizeof(batch), NULL, 0));
-    CHECK(batch.completed == 5 && batch.intervals[0].count == 1 && !batch.intervals[1].count
+    CHECK(!call(collect, &batch, sizeof(batch), NULL, 0));
+    CHECK(batch.completed == batch.requested && batch.intervals[0].count == 1 && batch.intervals[1].count == probe_writes
             && batch.intervals[2].count == 1 && !batch.intervals[3].count && !batch.intervals[4].count);
     CHECK(batch.pages[0] == (UINT_PTR)writer + 3 * PAGE);
-    CHECK(batch.pages[1] == (UINT_PTR)writer + 2 * stride + 9 * PAGE);
+    CHECK(batch.pages[batch.intervals[2].first] == (UINT_PTR)writer + 2 * stride + 9 * PAGE);
     CHECK(!query(call, &sample) && sample.frames[0].pages == ((1 << 3) | (1 << 9)) && !sample.frames[1].pages);
-    CHECK(!call(GAMEOS_COLLECT_PHYSICAL_WRITE_WATCH, &batch, sizeof(batch), NULL, 0));
-    CHECK(batch.completed == 5);
+    if (probe_writes)
+    {
+        writer[2 * stride + 3 * PAGE] = 0x32;
+        writer[3 * PAGE] ^= 1;
+        writer[stride + 3 * PAGE] ^= 1;
+        CHECK(!call(collect, &batch, sizeof(batch), NULL, 0));
+        CHECK(batch.completed == batch.requested && batch.intervals[2].count == 2);
+        CHECK(batch.pages[batch.intervals[2].first] == (UINT_PTR)writer + 2 * stride + 3 * PAGE);
+        CHECK(batch.pages[batch.intervals[2].first + 1] == (UINT_PTR)writer + 2 * stride + 9 * PAGE);
+        CHECK(!query(call, &sample) && sample.frames[0].pages == ((1 << 3) | (1 << 9)) && !sample.frames[1].pages);
+        /* More dirty pages than the probe budget switches back to an
+         * exact reset. The next collection sees the interval clean. */
+        for (i = 10; i < 15; ++i) writer[2 * stride + i * PAGE] = i;
+        writer[3 * PAGE] ^= 1;
+        writer[stride + 3 * PAGE] ^= 1;
+        CHECK(!call(collect, &batch, sizeof(batch), NULL, 0));
+        CHECK(batch.completed == batch.requested && batch.intervals[2].count == 7);
+        CHECK(!query(call, &sample) && sample.frames[0].pages == (0x7e00 | (1 << 3)) && !sample.frames[1].pages);
+    }
+    CHECK(!call(collect, &batch, sizeof(batch), NULL, 0));
+    CHECK(batch.completed == batch.requested);
     for (i = 0; i < batch.completed; ++i) CHECK(!batch.intervals[i].count);
     CHECK(!query(call, &sample) && !sample.frames[0].pages && !sample.frames[1].pages);
     count = ARRAYSIZE(dirty);
@@ -211,8 +233,10 @@ int main(int argc, char **argv)
     DWORD granularity;
 
     CHECK(call);
-    if (argc == 2 && !strcmp(argv[1], "--sparse-probe")) return test_sparse_probe(call, FALSE);
-    if (argc == 2 && !strcmp(argv[1], "--wide-probe")) return test_sparse_probe(call, TRUE);
+    if (argc == 2 && !strcmp(argv[1], "--sparse-probe")) return test_sparse_probe(call, FALSE, FALSE);
+    if (argc == 2 && !strcmp(argv[1], "--wide-probe")) return test_sparse_probe(call, TRUE, FALSE);
+    if (argc == 2 && !strcmp(argv[1], "--dirty-probe")) return test_sparse_probe(call, FALSE, TRUE);
+    if (argc == 2 && !strcmp(argv[1], "--wide-dirty-probe")) return test_sparse_probe(call, TRUE, TRUE);
     if (argc == 2 && !strcmp(argv[1], "--write-history")) return test_write_history(call);
     CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == 2);
     CHECK(!test_watch_slices(call));

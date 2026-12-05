@@ -3,7 +3,8 @@
  * XS_WATCH_TIMING=1 enables per-submit timing for the descriptor timing modes.
  * Append --bound to --paged-rewrite or --paged-staged-distinct to include
  * the backend's flush of a bound heap in the fenced submit timing.
- * --paged-history-limit checks descriptor reuse above the history cap.
+ * --paged-history-limit checks descriptor reuse above the base history capacity.
+ * --paged-history-stream checks the same pages in a single submit.
  * --api-writes, --api-writes-identity and --api-writes-paged time the
  * out-of-line CBV API and CPU submit. --distinct writes each slot once.
  * --copy-records uses CopyDescriptorsSimple with inline CBV sources. */
@@ -938,7 +939,8 @@ int main(int argc, char **argv)
     const bool staged_rewrite = staged_distinct || (argc == 2 && !strcmp(argv[1], "--paged-staged-rewrite"));
     const bool staged = staged_rewrite || (argc == 2 && !strcmp(argv[1], "--paged-staged"));
     const bool scattered = argc == 2 && !strcmp(argv[1], "--paged-scattered");
-    const bool at_history_limit = argc == 2 && !strcmp(argv[1], "--paged-history-limit");
+    const bool history_stream = argc == 2 && !strcmp(argv[1], "--paged-history-stream");
+    const bool at_history_limit = history_stream || (argc == 2 && !strcmp(argv[1], "--paged-history-limit"));
     const bool overflow = at_history_limit || (argc == 2 && !strcmp(argv[1], "--paged-overflow"));
     const bool rewrite = paged_rewrite || staged_rewrite || (argc == 2 && !strcmp(argv[1], "--rewrite"));
     const bool paged = api_paged || va_churn || va_partial || paged_rewrite || scattered || overflow || staged
@@ -1076,7 +1078,7 @@ int main(int argc, char **argv)
 
     if (timing)
     {
-        for (pass = 0; pass <= PASSES; ++pass)
+        for (pass = 0; pass <= (history_stream ? 0 : PASSES); ++pass)
         {
             unsigned int variant = (paged && !rewrite ? pass / 2 : pass) % 2;
             BYTE marker = 0x80 + pass;
@@ -1187,7 +1189,8 @@ int main(int argc, char **argv)
         }
         if (overflow) printf("Watched %u pages, retained %u of %u committed history blocks\n",
                 page_count, heap->watch_pages_used, heap->watch_page_count);
-        if (at_history_limit)
+        if (history_stream) EXPECT(heap->watch_page_count == 2048);
+        if (at_history_limit && !history_stream)
         {
             const unsigned int cold_slot = end_slot + 2 * PAGE_SLOTS;
             const D3D12_CONSTANT_BUFFER_VIEW_DESC cbv = {va, 256};

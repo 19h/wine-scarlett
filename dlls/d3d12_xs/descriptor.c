@@ -74,7 +74,8 @@ static LONG g_next_heap_id = 0;
 #define XS_DESC_WATCH_PAGES (1u << XS_DESC_WATCH_PAGE_BITS)
 #define XS_DESC_WATCH_RETRY 16u
 #define XS_DESC_TABLE_CACHE_BITS 6u
-#define XS_DESC_TABLE_MIRRORS 8u
+#define XS_DESC_TABLE_INLINE_MIRRORS 8u
+#define XS_DESC_TABLE_MIRRORS 128u
 
 struct xs_desc_table_page
 {
@@ -102,7 +103,8 @@ struct xs_desc_table_binding
     struct xs_desc_table_page pages[(XS_DESC_MAX_SYNC_SLOTS >> XS_DESC_PAGE_SHIFT) + 1];
     UINT64 live_slots[(XS_DESC_MAX_SYNC_SLOTS + 63) / 64];
     UINT32 mirror_count;
-    struct xs_desc_table_mirror mirrors[XS_DESC_TABLE_MIRRORS];
+    struct xs_desc_table_mirror mirrors[XS_DESC_TABLE_INLINE_MIRRORS];
+    struct xs_desc_table_mirror *large_mirrors;
     BYTE *records;
 };
 
@@ -1741,12 +1743,14 @@ static inline void xs_desc_add_va(struct xs_va_range *range, UINT64 va)
  * view only while both the ring quarter and any SRV read-layout proof hold. */
 static bool xs_desc_table_reuse_mirrors(const struct xs_desc_table_binding *binding)
 {
+    const struct xs_desc_table_mirror *mirrors = binding->mirror_count > ARRAY_SIZE(binding->mirrors)
+            ? binding->large_mirrors : binding->mirrors;
     UINT32 i;
 
     if (!xs_stage_cl || !binding->mirror_count) return false;
     for (i = 0; i < binding->mirror_count; ++i)
     {
-        const struct xs_desc_table_mirror *mirror = &binding->mirrors[i];
+        const struct xs_desc_table_mirror *mirror = &mirrors[i];
 
         if ((mirror->epoch.sequence && !xs_read_epoch_current(&mirror->epoch))
                 || !xs_stage_reuse_view(xs_stage_cl, &mirror->ref)) return false;
@@ -1850,6 +1854,7 @@ static UINT32 xs_desc_table_capture_mirrors(struct xs_desc_heap *h, UINT32 first
         const BYTE *records, const UINT64 *live_slots, struct xs_desc_table_mirror *mirrors, struct xs_va_range *va_range)
 {
     struct xs_va_range range = *va_range;
+    UINT8 index[2 * XS_DESC_TABLE_MIRRORS] = {0};
     UINT32 word, mirror_count = 0;
 
     if (!xs_stage_cl) return 0;
@@ -1859,7 +1864,7 @@ static UINT32 xs_desc_table_capture_mirrors(struct xs_desc_heap *h, UINT32 first
 
         while (mask)
         {
-            UINT32 k = word * 64 + __builtin_ctzll(mask), i;
+            UINT32 k = word * 64 + __builtin_ctzll(mask), slot;
             const struct xs_desc_entry *entry = &h->entries[first + k];
             const UINT32 *dw = (const UINT32 *)(records + (SIZE_T)k * h->xbox_inc);
             bool srv = xs_is_buffer_srv(dw);
@@ -1872,24 +1877,47 @@ static UINT32 xs_desc_table_capture_mirrors(struct xs_desc_heap *h, UINT32 first
             if (srv && (xs_desc_uses_persistent_srv(h, first + k, entry->size_bytes)
                     || (h->dev->sparse && xs_sparse_srv_crosses_buffer(xs_va_lookup(h->dev, entry->gpu_va, NULL),
                             entry->gpu_va, entry->size_bytes)))) return 0;
-            for (i = 0; i < mirror_count; ++i)
-                if (mirrors[i].ref.key_va == entry->gpu_va && mirrors[i].ref.size == entry->staged_host_sz
-                        && h->dev->transient_gpu_va + mirrors[i].ref.ring_off == entry->staged_host_va
-                        && (!srv || mirrors[i].epoch.sequence)) break;
-            if (i == mirror_count)
+            slot = ((UINT32)(entry->staged_host_va >> 8) * 0x9e3779b9u >> 24) & (ARRAY_SIZE(index) - 1);
+            while (index[slot])
+            {
+                const struct xs_desc_table_mirror *mirror = &mirrors[index[slot] - 1];
+
+                if (mirror->ref.key_va == entry->gpu_va && mirror->ref.size == entry->staged_host_sz
+                        && h->dev->transient_gpu_va + mirror->ref.ring_off == entry->staged_host_va
+                        && (!srv || mirror->epoch.sequence)) break;
+                slot = (slot + 1) & (ARRAY_SIZE(index) - 1);
+            }
+            if (!index[slot])
             {
                 if (mirror_count == XS_DESC_TABLE_MIRRORS) return 0;
-                mirrors[i].epoch = (struct gameos_read_epoch){0};
+                mirrors[mirror_count].epoch = (struct gameos_read_epoch){0};
                 if (!xs_stage_capture_view(xs_stage_cl, entry->gpu_va, entry->staged_host_sz, entry->staged_host_va,
-                        &mirrors[i].ref, srv ? &mirrors[i].epoch : NULL)) return 0;
+                        &mirrors[mirror_count].ref, srv ? &mirrors[mirror_count].epoch : NULL)) return 0;
                 xs_desc_add_va(&range, entry->gpu_va);
-                ++mirror_count;
+                index[slot] = ++mirror_count;
             }
             mask &= mask - 1;
         }
     }
     *va_range = range;
     return mirror_count;
+}
+
+/* Most tables need only the inline records. Retain the larger allocation
+ * once a cache entry encounters a table with many distinct live views. */
+static void xs_desc_table_store_mirrors(struct xs_desc_table_binding *binding,
+        const struct xs_desc_table_mirror *mirrors, UINT32 count)
+{
+    struct xs_desc_table_mirror *dst = binding->mirrors;
+
+    if (count > ARRAY_SIZE(binding->mirrors))
+    {
+        if (!binding->large_mirrors)
+            binding->large_mirrors = HeapAlloc(GetProcessHeap(), 0, XS_DESC_TABLE_MIRRORS * sizeof(*dst));
+        if (!(dst = binding->large_mirrors)) count = 0;
+    }
+    binding->mirror_count = count;
+    if (count) memcpy(dst, mirrors, count * sizeof(*dst));
 }
 
 /* desc_lock held. Writers invalidate the old epochs even if they only
@@ -1912,8 +1940,10 @@ static void xs_desc_table_capture_epochs(struct xs_desc_heap *h, struct xs_desc_
 static bool xs_desc_refresh_table_locked(struct xs_desc_heap *h, struct xs_desc_table_binding *binding,
         UINT32 first, UINT32 count, bool restage)
 {
+    struct xs_desc_table_mirror mirrors[XS_DESC_TABLE_MIRRORS];
     UINT32 first_page = first >> XS_DESC_PAGE_SHIFT, last_page = (first + count - 1) >> XS_DESC_PAGE_SHIFT, word;
     struct xs_va_range va_range;
+    UINT32 mirror_count;
     UINT64 generation;
     bool refreshed = false;
 
@@ -1950,8 +1980,8 @@ static bool xs_desc_refresh_table_locked(struct xs_desc_heap *h, struct xs_desc_
             mask &= mask - 1;
         }
     }
-    binding->mirror_count = binding->live_count && restage ? xs_desc_table_capture_mirrors(h, first, count,
-            binding->records, binding->live_slots, binding->mirrors, &va_range) : 0;
+    mirror_count = binding->live_count && restage ? xs_desc_table_capture_mirrors(h, first, count,
+            binding->records, binding->live_slots, mirrors, &va_range) : 0;
     if (!xs_va_range_unchanged(h->dev, &va_range, generation, ReadAcquire64(&h->dev->va_index.change))
             || !xs_desc_table_pages_match(h, binding->pages, first_page, last_page))
     {
@@ -1960,6 +1990,7 @@ static bool xs_desc_refresh_table_locked(struct xs_desc_heap *h, struct xs_desc_
     }
     binding->va_range = va_range;
     binding->va_generation = va_range.first ? generation : 0;
+    xs_desc_table_store_mirrors(binding, mirrors, mirror_count);
     xs_desc_table_capture_epochs(h, binding->pages, first_page, last_page);
     refreshed = true;
 
@@ -2035,8 +2066,7 @@ static bool xs_desc_sync_table_locked(struct xs_desc_heap *h, struct xs_desc_tab
         binding->first = first;
         binding->count = count;
         binding->live_count = live_count;
-        binding->mirror_count = mirror_count;
-        memcpy(binding->mirrors, mirrors, mirror_count * sizeof(*mirrors));
+        xs_desc_table_store_mirrors(binding, mirrors, mirror_count);
         binding->certified = true;
         binding->va_range = va_range;
         binding->va_generation = va_range.first ? generation : 0;
@@ -2744,7 +2774,15 @@ static ULONG WINAPI xs_dh_Release(struct xs_desc_heap *h)
             xs_free_desc_heap_mem(h->shadow_cpu, h->shadow_from_xmem);
         if (h->entries) HeapFree(GetProcessHeap(), 0, h->entries);
         if (h->watch_pages) HeapFree(GetProcessHeap(), 0, h->watch_pages);
-        if (h->table_cache) HeapFree(GetProcessHeap(), 0, h->table_cache);
+        if (h->table_cache)
+        {
+            UINT32 i;
+
+            for (i = 0; i < ARRAY_SIZE(h->table_cache->entries); ++i)
+                if (h->table_cache->entries[i].large_mirrors)
+                    HeapFree(GetProcessHeap(), 0, h->table_cache->entries[i].large_mirrors);
+            HeapFree(GetProcessHeap(), 0, h->table_cache);
+        }
         if (h->ring_pt) HeapFree(GetProcessHeap(), 0, h->ring_pt);
         if (h->pool_owner) HeapFree(GetProcessHeap(), 0, h->pool_owner);
         if (h->pool_touch) HeapFree(GetProcessHeap(), 0, h->pool_touch);

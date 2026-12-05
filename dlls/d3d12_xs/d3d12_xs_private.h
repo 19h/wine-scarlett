@@ -1621,7 +1621,7 @@ HRESULT xs_resource_create_placed(struct xs_device *dev, struct xs_heap *heap, U
         const D3D12_CLEAR_VALUE *clear_val, REFIID riid, void **out);
 struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va,
         const D3D12_RESOURCE_DESC *rdesc, DXGI_FORMAT view_fmt, UINT32 req_base_mip);
-struct xs_resource *xs_resource_get_or_create_sparse_srv(struct xs_device *dev, UINT64 va, UINT64 size);
+struct xs_resource *xs_resource_get_or_create_sparse_srv(struct xs_device *dev, UINT64 va, UINT64 size, bool static_tile);
 void xs_device_release_raw_placed_resources(struct xs_device *dev);
 void xs_device_sweep_host_copies(struct xs_device *dev);
 void xs_device_stop_host_sweep(struct xs_device *dev);

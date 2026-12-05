@@ -1305,7 +1305,7 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
         }
         registered = (dev->sparse || persistent) ? xs_va_lookup(dev, va, NULL) : NULL;
         if (xs_sparse_srv_crosses_buffer(registered, va, size))
-            stable = xs_resource_get_or_create_sparse_srv(dev, va, size);
+            stable = xs_resource_get_or_create_sparse_srv(dev, va, size, false);
         if (!stable && persistent)
         {
             if (!registered || (size <= XS_BUFFER_SRV_STAGE_LIMIT && xs_placed_buffer_needs_mirror(registered, va, size)))
@@ -1313,7 +1313,11 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
                 /* A cached copy named by a static slot survives the raw-view sweep. */
                 if (same && de->res && de->persistent_raw_srv)
                     return;
-                stable = xs_persistent_buffer_view(dev, va, size);
+                /* Static views of one guest tile can share one sparse
+                 * buffer and retain their individual descriptor offsets. */
+                if (!registered && dev->sparse)
+                    stable = xs_resource_get_or_create_sparse_srv(dev, va, size, true);
+                if (!stable) stable = xs_persistent_buffer_view(dev, va, size);
             }
         }
         if (stable)

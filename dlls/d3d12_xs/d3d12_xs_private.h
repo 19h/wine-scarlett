@@ -967,6 +967,12 @@ struct xs_heap
     bool                      owns_cpu_mem;
 };
 
+struct xs_desc_pending_page
+{
+    UINT32 generation;
+    UINT16 newer, older; /* one-based host pool indices */
+};
+
 struct xs_desc_heap
 {
     struct xs_unknown_hdr       hdr;
@@ -998,7 +1004,7 @@ struct xs_desc_heap
     UINT32                     *pool_gen;         /* pool page -> generation incremented on every (re)map */
     UINT32                      pool_cursor;
     SRWLOCK                     page_lock;        /* leaf lock: never take another lock while holding it */
-    UINT16                     *pending_pages;    /* newly (re)mapped xbox pages awaiting population */
+    struct xs_desc_pending_page *pending_pages;   /* one population per host assignment */
     UINT32                      pending_count;
     ID3D12DescriptorHeap       *null_page_src;    /* 256 null CBVs used to initialise newly mapped pages */
     UINT32                     *typed_twin_slot; /* primary host slot -> 1-based typed twin offset */
@@ -1016,6 +1022,8 @@ struct xs_desc_heap
     UINT64                     *raw_copy_slots; /* raw SRV and UAV copies, protected by desc_lock */
     UINT16                     *watch_page_map; /* guest watch block to retained page, one-based */
     UINT32                      watch_replace_seed;
+    UINT32                      populating_page;  /* host page pinned by the pending drain */
+    UINT16                      pending_head;     /* newest queued host pool index, one-based */
 };
 
 struct xs_root_table_range

@@ -385,6 +385,13 @@ struct vkd3d_image_resource_create_info
 # define VKD3D_API VKD3D_IMPORT
 #endif
 
+#define VKD3D_MAX_EXECUTE_SIGNALS 2
+struct vkd3d_queue_fence_signal
+{
+    ID3D12Fence *fence;
+    uint64_t value;
+};
+
 #ifndef VKD3D_NO_PROTOTYPES
 
 VKD3D_API HRESULT vkd3d_create_instance(const struct vkd3d_instance_create_info *create_info,
@@ -583,6 +590,10 @@ VKD3D_API void vkd3d_set_log_callback(PFN_vkd3d_log callback);
 VKD3D_API HRESULT vkd3d_queue_signal_on_cpu(ID3D12CommandQueue *queue,
         ID3D12Fence *fence, uint64_t value);
 
+/* Wine's command submission with GPU timeline signals. Failure leaves the queue unchanged. */
+VKD3D_API HRESULT vkd3d_queue_execute_and_signal(ID3D12CommandQueue *queue, unsigned int list_count,
+        ID3D12CommandList *const *lists, unsigned int signal_count, const struct vkd3d_queue_fence_signal *signals);
+
 /* Wine's DXGI presentation handoff. Both fences are CPU-signaled. */
 VKD3D_API HRESULT vkd3d_queue_present_source(ID3D12CommandQueue *queue, ID3D12Resource *source,
         D3D12_RESOURCE_STATES state, ID3D12Fence *ready, ID3D12Fence *submitted,
@@ -638,6 +649,8 @@ typedef void (*PFN_vkd3d_set_log_callback)(PFN_vkd3d_log callback);
 /** Type of vkd3d_queue_signal_on_cpu(). \since 1.15 */
 typedef HRESULT (*PFN_vkd3d_queue_signal_on_cpu)(ID3D12CommandQueue *queue,
         ID3D12Fence *fence, uint64_t value);
+typedef HRESULT (*PFN_vkd3d_queue_execute_and_signal)(ID3D12CommandQueue *queue, unsigned int list_count,
+        ID3D12CommandList *const *lists, unsigned int signal_count, const struct vkd3d_queue_fence_signal *signals);
 typedef HRESULT (*PFN_vkd3d_queue_present_source)(ID3D12CommandQueue *queue, ID3D12Resource *source,
         D3D12_RESOURCE_STATES state, ID3D12Fence *ready, ID3D12Fence *submitted,
         uint64_t value, VkImage *image, VkImageLayout *layout);

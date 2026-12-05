@@ -2238,9 +2238,17 @@ static void d3d12_command_list_invalidate_current_framebuffer(struct d3d12_comma
     list->current_framebuffer = VK_NULL_HANDLE;
 }
 
-static void d3d12_command_list_invalidate_current_pipeline(struct d3d12_command_list *list)
+static inline void d3d12_command_list_bind_pipeline(struct d3d12_command_list *list,
+        enum vkd3d_pipeline_bind_point bind_point, VkPipeline pipeline)
 {
-    list->current_pipeline = VK_NULL_HANDLE;
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+
+    if (list->bound_pipelines[bind_point] == pipeline)
+        return;
+
+    TRACE("Binding Vulkan pipeline %#"PRIx64" at bind point %u on list %p.\n", (uint64_t)pipeline, bind_point, list);
+    VK_CALL(vkCmdBindPipeline(list->vk_command_buffer, list->pipeline_bindings[bind_point].vk_bind_point, pipeline));
+    list->bound_pipelines[bind_point] = pipeline;
 }
 
 static void d3d12_command_list_end_current_render_pass(struct d3d12_command_list *list)
@@ -2784,7 +2792,8 @@ static void d3d12_command_list_reset_state(struct d3d12_command_list *list,
     list->is_predicated = false;
 
     list->current_framebuffer = VK_NULL_HANDLE;
-    list->current_pipeline = VK_NULL_HANDLE;
+    list->graphics_pipeline_state = NULL;
+    memset(list->bound_pipelines, 0, sizeof(list->bound_pipelines));
     list->pso_render_pass = VK_NULL_HANDLE;
     list->current_render_pass = VK_NULL_HANDLE;
 
@@ -2926,12 +2935,7 @@ static bool d3d12_command_list_update_current_framebuffer(struct d3d12_command_l
 
 static bool d3d12_command_list_update_compute_pipeline(struct d3d12_command_list *list)
 {
-    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
-
-    vkd3d_cond_signal(&list->device->worker_cond);
-
-    if (list->current_pipeline != VK_NULL_HANDLE)
-        return true;
+    const struct vkd3d_pipeline_bindings *bindings = &list->pipeline_bindings[VKD3D_PIPELINE_BIND_POINT_COMPUTE];
 
     if (!d3d12_pipeline_state_is_compute(list->state))
     {
@@ -2939,21 +2943,23 @@ static bool d3d12_command_list_update_compute_pipeline(struct d3d12_command_list
         return false;
     }
 
-    VK_CALL(vkCmdBindPipeline(list->vk_command_buffer, list->state->vk_bind_point, list->state->u.compute.vk_pipeline));
-    list->current_pipeline = list->state->u.compute.vk_pipeline;
+    /* Internal compute passes use root arguments without global heap sets. */
+    if (!bindings->root_signature || !bindings->root_signature->internal_compute_only)
+        vkd3d_cond_signal(&list->device->worker_cond);
+
+    d3d12_command_list_bind_pipeline(list, VKD3D_PIPELINE_BIND_POINT_COMPUTE, list->state->u.compute.vk_pipeline);
 
     return true;
 }
 
 static bool d3d12_command_list_update_graphics_pipeline(struct d3d12_command_list *list)
 {
-    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
     VkRenderPass vk_render_pass;
     VkPipeline vk_pipeline;
 
     vkd3d_cond_signal(&list->device->worker_cond);
 
-    if (list->current_pipeline != VK_NULL_HANDLE)
+    if (list->graphics_pipeline_state && list->graphics_pipeline_state == list->state)
         return true;
 
     if (!d3d12_pipeline_state_is_graphics(list->state))
@@ -2975,8 +2981,8 @@ static bool d3d12_command_list_update_graphics_pipeline(struct d3d12_command_lis
         d3d12_command_list_invalidate_current_render_pass(list);
     }
 
-    VK_CALL(vkCmdBindPipeline(list->vk_command_buffer, list->state->vk_bind_point, vk_pipeline));
-    list->current_pipeline = vk_pipeline;
+    d3d12_command_list_bind_pipeline(list, VKD3D_PIPELINE_BIND_POINT_GRAPHICS, vk_pipeline);
+    list->graphics_pipeline_state = list->state;
 
     return true;
 }
@@ -4545,7 +4551,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetPrimitiveTopology(ID3D12Gr
         return;
 
     list->primitive_topology = topology;
-    d3d12_command_list_invalidate_current_pipeline(list);
+    list->graphics_pipeline_state = NULL;
 }
 
 static void STDMETHODCALLTYPE d3d12_command_list_RSSetViewports(ID3D12GraphicsCommandList6 *iface,
@@ -4659,7 +4665,6 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetPipelineState(ID3D12Graphics
         return;
 
     d3d12_command_list_invalidate_bindings(list, state);
-    d3d12_command_list_invalidate_current_pipeline(list);
 
     list->state = state;
 }
@@ -5452,7 +5457,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetVertexBuffers(ID3D12Graphi
     }
 
     if (invalidate)
-        d3d12_command_list_invalidate_current_pipeline(list);
+        list->graphics_pipeline_state = NULL;
 }
 
 static void STDMETHODCALLTYPE d3d12_command_list_SOSetTargets(ID3D12GraphicsCommandList6 *iface,
@@ -5615,8 +5620,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_OMSetRenderTargets(ID3D12Graphi
         }
     }
 
-    if (prev_dsv_format != list->dsv_format && d3d12_pipeline_state_has_unknown_dsv_format(list->state))
-        d3d12_command_list_invalidate_current_pipeline(list);
+    if (prev_dsv_format != list->dsv_format)
+        list->graphics_pipeline_state = NULL;
 
     d3d12_command_list_invalidate_current_framebuffer(list);
     d3d12_command_list_invalidate_current_render_pass(list);
@@ -5930,7 +5935,6 @@ static void d3d12_command_list_clear_uav(struct d3d12_command_list *list,
     d3d12_command_list_track_resource_usage(list, resource);
     d3d12_command_list_end_current_render_pass(list);
 
-    d3d12_command_list_invalidate_current_pipeline(list);
     d3d12_command_list_invalidate_bindings(list, list->state);
     d3d12_command_list_invalidate_root_parameters(list, VKD3D_PIPELINE_BIND_POINT_COMPUTE);
 
@@ -5997,7 +6001,7 @@ static void d3d12_command_list_clear_uav(struct d3d12_command_list *list,
         rect_count = 1;
     }
 
-    VK_CALL(vkCmdBindPipeline(list->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.vk_pipeline));
+    d3d12_command_list_bind_pipeline(list, VKD3D_PIPELINE_BIND_POINT_COMPUTE, pipeline.vk_pipeline);
 
     VK_CALL(vkCmdBindDescriptorSets(list->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
             pipeline.vk_pipeline_layout, 0, 1, &write_set.dstSet, 0, NULL));

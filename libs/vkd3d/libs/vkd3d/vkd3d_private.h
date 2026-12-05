@@ -1379,7 +1379,10 @@ struct d3d12_command_list
     bool is_predicated;
 
     VkFramebuffer current_framebuffer;
-    VkPipeline current_pipeline;
+    /* Graphics variant selected for the last graphics PSO, topology,
+     * vertex strides and depth format. Compute binds leave it live. */
+    struct d3d12_pipeline_state *graphics_pipeline_state;
+    VkPipeline bound_pipelines[VKD3D_PIPELINE_BIND_POINT_COUNT];
     VkRenderPass pso_render_pass;
     VkRenderPass current_render_pass;
     struct vkd3d_pipeline_bindings pipeline_bindings[VKD3D_PIPELINE_BIND_POINT_COUNT];

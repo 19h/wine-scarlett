@@ -5918,43 +5918,58 @@ struct xs_sweep_count
  * gone. (The page table is read without the heap's page lock. A page mapped meanwhile was just null-filled and is
  * populated under dev->desc_lock, after this scan; a page unmapped meanwhile was counted, which only keeps a copy
  * one sweep longer.) */
-static void xs_sweep_scan_heap(struct xs_sweep_mark *tab, UINT32 mask, struct xs_desc_entry *e, UINT32 count,
-        const UINT16 *ring_pt, bool detached, struct xs_sweep_count *c)
+static void xs_sweep_scan_heap(struct xs_sweep_mark *tab, UINT32 mask, struct xs_desc_heap *heap,
+        struct xs_sweep_count *c)
 {
-    UINT32 i;
+    UINT64 *raw_slots = heap->raw_copy_slots;
+    const UINT16 *ring_pt = heap->ring_pt;
+    struct xs_desc_entry *e = heap->entries;
+    UINT32 base, count = heap->desc.NumDescriptors;
 
-    for (i = 0; i < count; ++i)
+    for (base = 0; base < count; )
     {
-        struct xs_resource *p;
-        struct xs_sweep_mark *m;
-        enum xs_raw_at at;
+        UINT32 width = min(count - base, 64u);
+        UINT64 slots = raw_slots ? raw_slots[base / 64] : UINT64_MAX >> (64 - width);
 
-        if (e[i].kind != XS_DESC_SRV && e[i].kind != XS_DESC_UAV) continue;
-        if (!(p = e[i].res)) continue;
-        c->looked_up++;
-        m = xs_sweep_slot(tab, mask, p);
-        if (!m->res) continue;   /* not a copy; the pointer is never followed */
-        if (detached)
-            at = XS_RAW_AT_DETACHED;
-        else if (ring_pt && i >= XS_DESC_RING_BASE)
+        while (slots)
         {
-            UINT32 page = i >> XS_DESC_PAGE_SHIFT;
-            if (page >= XS_DESC_MAX_XBOX_PAGES || !__atomic_load_n(&ring_pt[page], __ATOMIC_ACQUIRE))
+            UINT32 bit = __builtin_ctzll(slots), i = base + bit;
+            struct xs_resource *p;
+            struct xs_sweep_mark *m;
+            enum xs_raw_at at;
+
+            slots &= slots - 1;
+            if (!raw_slots && e[i].kind != XS_DESC_SRV && e[i].kind != XS_DESC_UAV) continue;
+            if (!(p = e[i].res)) continue;
+            c->looked_up++;
+            m = xs_sweep_slot(tab, mask, p);
+            if (!m->res) continue;   /* not a copy; the pointer is never followed */
+            if (heap->is_detached)
+                at = XS_RAW_AT_DETACHED;
+            else if (ring_pt && i >= XS_DESC_RING_BASE)
             {
-                c->ghosts++;
-                if (m->cand)
+                UINT32 page = i >> XS_DESC_PAGE_SHIFT;
+
+                if (page >= XS_DESC_MAX_XBOX_PAGES || !__atomic_load_n(&ring_pt[page], __ATOMIC_ACQUIRE))
                 {
-                    e[i].res = NULL;
-                    c->cleared++;
+                    c->ghosts++;
+                    if (m->cand)
+                    {
+                        e[i].res = NULL;
+                        e[i].raw_copy = false;
+                        if (raw_slots) raw_slots[base / 64] &= ~(1ull << bit);
+                        c->cleared++;
+                    }
+                    continue;
                 }
-                continue;
+                at = XS_RAW_AT_RING;
             }
-            at = XS_RAW_AT_RING;
+            else
+                at = XS_RAW_AT_STATIC;
+            m->n[at]++;
+            c->named[at]++;
         }
-        else
-            at = XS_RAW_AT_STATIC;
-        m->n[at]++;
-        c->named[at]++;
+        base += width;
     }
 }
 
@@ -6202,8 +6217,7 @@ static struct xs_raw_sweep *xs_collect_raw_sweep(struct xs_device *dev)
     {
         struct xs_desc_heap *h = heaps[i];
         if (h->entries)
-            xs_sweep_scan_heap(sweep->tab, mask, h->entries, h->desc.NumDescriptors,
-                    h->ring_pt, h->is_detached, &sweep->st.scan);
+            xs_sweep_scan_heap(sweep->tab, mask, h, &sweep->st.scan);
     }
     LeaveCriticalSection(&dev->desc_lock);
     HeapFree(GetProcessHeap(), 0, heaps);

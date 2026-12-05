@@ -133,6 +133,17 @@ struct xs_desc_watch_page
     UINT32 records[XS_DESC_WATCH_SLOTS][XS_DESC_INC_CBV_SRV_UAV / sizeof(UINT32)];
 };
 
+static inline void xs_desc_track_sweep_slot(struct xs_desc_heap *h, UINT32 idx)
+{
+    if (h->raw_copy_slots)
+    {
+        const struct xs_desc_entry *entry = &h->entries[idx];
+        UINT64 bit = 1ull << (idx % 64), *word = &h->raw_copy_slots[idx / 64];
+
+        *word = (*word & ~bit) | (entry->raw_copy ? bit : 0);
+    }
+}
+
 static inline void xs_desc_invalidate_watch_slot(struct xs_desc_heap *h, UINT32 idx)
 {
     struct xs_desc_watch_page *page;
@@ -234,6 +245,7 @@ static void stamp_shadow_token_at(struct xs_desc_heap *h, UINT32 idx, BYTE *deta
         ID3D12Device2_CopyDescriptorsSimple(h->dev->host_dev, 1, hdst, hsrc, h->desc.Type);
         snapshot_heap->entries[dslot] = h->entries[idx];
         snapshot_heap->entries[dslot].gen = dgen;
+        xs_desc_track_sweep_slot(snapshot_heap, dslot);
         tok.magic   = XS_DESC_TOKEN_MAGIC;
         tok.heap_id = snapshot_heap->heap_id;
         tok.index   = dslot;
@@ -725,6 +737,7 @@ static bool xs_create_staged_buf_srv(struct xs_desc_heap *heap, UINT32 idx, UINT
 static inline void xs_desc_set_slot_meta(struct xs_desc_heap *h, UINT32 idx, UINT32 host_idx,
         UINT32 meta, UINT32 records)
 {
+    xs_desc_track_sweep_slot(h, idx);
     xs_desc_invalidate_watch_slot(h, idx);
     if (h && h->stride_ptr && host_idx < XS_DESC_STRIDE_SLOT)
     {
@@ -1087,6 +1100,7 @@ static void xs_desc_sync_slot_data_locked(struct xs_device *dev, struct xs_desc_
         de->is_buf_srv = true;
         de->res = stable;
         de->persistent_raw_srv = stable && stable->is_raw_placed;
+        de->raw_copy = de->persistent_raw_srv;
         de->gpu_va = va;
         de->size_bytes = size;
         de->srv_stride = stride;
@@ -1150,6 +1164,7 @@ static void xs_desc_sync_slot_data_locked(struct xs_device *dev, struct xs_desc_
                 ID3D12Device2_CreateConstantBufferView(dev->host_dev, &cbv, hdst);
             }
             de->res = xs_va_lookup(dev, cbv_va, NULL);
+            de->raw_copy = false;
             if (!same_cbv)
             {
                 de->kind = XS_DESC_CBV;
@@ -1335,6 +1350,7 @@ static void xs_desc_sync_slot_data_locked(struct xs_device *dev, struct xs_desc_
                 }
                 de->kind = se->kind;
                 de->persistent_raw_srv = false;
+                de->raw_copy = se->raw_copy;
                 de->native_buffer_va_generation = 0;
                 de->res = se->res;
                 de->gpu_va = se->gpu_va;
@@ -1408,6 +1424,7 @@ static void xs_desc_sync_slot_data_locked(struct xs_device *dev, struct xs_desc_
                 ID3D12Device2_CreateConstantBufferView(dev->host_dev, &cbv, hdst);
                 de->kind = XS_DESC_CBV;
                 de->res = NULL;
+                de->raw_copy = false;
                 de->gpu_va = raw_va;
                 de->size_bytes = aligned_sz;
                 de->elem_stride = stride ? stride : 16u;
@@ -2705,6 +2722,24 @@ static void xs_desc_create_inline_samplers(struct xs_desc_heap *heap)
     }
 }
 
+static void xs_desc_alloc_entries(struct xs_desc_heap *h)
+{
+    SIZE_T count = max(h->desc.NumDescriptors, 1u);
+    SIZE_T entry_size = sizeof(*h->entries);
+    SIZE_T bitmap_size = ((count - 1) / 64 + 1) * sizeof(*h->raw_copy_slots);
+
+    if (h->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+            && count <= (~(SIZE_T)0 - bitmap_size) / entry_size
+            && (h->entries = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                    count * entry_size + bitmap_size)))
+    {
+        h->raw_copy_slots = (UINT64 *)(h->entries + count);
+        return;
+    }
+    if (count <= ~(SIZE_T)0 / entry_size)
+        h->entries = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, count * entry_size);
+}
+
 HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_DESC *desc,
         REFIID riid, void **out)
 {
@@ -2795,8 +2830,7 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
     }
     if (!h->shadow_cpu)
         h->shadow_cpu = (BYTE *)xs_alloc_desc_heap_mem(shadow_bytes, &h->shadow_from_xmem);
-    h->entries = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
-            (SIZE_T)(desc->NumDescriptors ? desc->NumDescriptors : 1u) * sizeof(*h->entries));
+    xs_desc_alloc_entries(h);
     if (!h->shadow_cpu || !h->entries)
     {
         xs_dh_Release(h);
@@ -2983,7 +3017,7 @@ static struct xs_desc_heap *xs_alloc_detached_heap(struct xs_device *dev, D3D12_
     h->host_cpu_start = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(h->host_heap);
     shadow_bytes = (SIZE_T)hd.NumDescriptors * h->xbox_inc;
     h->shadow_cpu = (BYTE *)VirtualAlloc(NULL, shadow_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    h->entries = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)hd.NumDescriptors * sizeof(*h->entries));
+    xs_desc_alloc_entries(h);
     if (!h->shadow_cpu || !h->entries)
     {
         if (h->shadow_cpu) VirtualFree(h->shadow_cpu, 0, MEM_RELEASE);
@@ -3075,6 +3109,7 @@ static struct xs_texture_view *xs_texture_view_locked(struct xs_resource *res,
     gen = entry->gen + 1;
     *entry = src->entries[idx];
     entry->gen = gen ? gen : 1;
+    xs_desc_track_sweep_slot(v->heap, v->index);
     dst.ptr = v->heap->host_cpu_start.ptr + (SIZE_T)v->index * v->heap->host_inc;
     from.ptr = src->host_cpu_start.ptr + (SIZE_T)xs_desc_host_index(src, idx) * src->host_inc;
     ID3D12Device2_CopyDescriptorsSimple(dev->host_dev, 1, dst, from, src->desc.Type);
@@ -3099,6 +3134,7 @@ void xs_release_texture_views(struct xs_resource *res)
         ID3D12Device2_CreateConstantBufferView(dev->host_dev, NULL, dst);
         memset(entry, 0, sizeof(*entry));
         entry->gen = gen + 1;
+        xs_desc_track_sweep_slot(v->heap, v->index);
         res->texture_views = v->next;
         v->next = dev->free_texture_views;
         dev->free_texture_views = v;
@@ -3446,12 +3482,13 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
 
     h->entries[idx].kind = XS_DESC_SRV;
     h->entries[idx].res = res;
+    h->entries[idx].raw_copy = res && res->is_raw_placed;
     h->entries[idx].format = desc ? orig_srv_fmt : (res ? res->desc.Format : DXGI_FORMAT_UNKNOWN);
     h->entries[idx].typed_view = typed_view;
     h->entries[idx].typed_tclass = srv_tclass;
     h->entries[idx].slot_meta = xs_desc_install_twin_locked(dev, h, host_idx,
             h->entries[idx].elem_stride, srv_sub_off, &typed_view, srv_tclass);
-    if (res && res->is_raw_placed)
+    if (h->entries[idx].raw_copy)
     {
         enum xs_raw_at at = h->is_detached ? XS_RAW_AT_DETACHED
                 : (h->ring_pt && idx >= XS_DESC_RING_BASE) ? XS_RAW_AT_RING : XS_RAW_AT_STATIC;
@@ -4031,7 +4068,8 @@ static void xs_desc_create_uav_ex(struct xs_device *dev, struct xs_resource *res
 
         h->entries[idx].kind = XS_DESC_UAV;
         h->entries[idx].res = res;
-        if (res && res->is_raw_placed)
+        h->entries[idx].raw_copy = res && res->is_raw_placed;
+        if (h->entries[idx].raw_copy)
         {
             enum xs_raw_at at = h->is_detached ? XS_RAW_AT_DETACHED
                     : (h->ring_pt && idx >= XS_DESC_RING_BASE) ? XS_RAW_AT_RING : XS_RAW_AT_STATIC;

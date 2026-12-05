@@ -46,6 +46,7 @@
 #define BCP_LOW         (1u << 24)
 #define BCP_ROUND_BYTES 8u
 #define BCP_NONE        (-1)
+#define BCP_WINDOW_SPLIT 0x80u
 
 /* SWAR masks for 16 packed 3-bit lanes in bits 0..47 of a uint64_t */
 #define M3_LO2 0x00006db6db6db6dbULL /* 0o3333333333333333 */
@@ -443,7 +444,8 @@ static bool init_tables( struct bcp_tables *t )
             uint8_t cnt = 0;
             for (b = 1; b <= BCP_BUCKETS; ++b)
                 if (st[b] <= first) cnt++;
-            mt->window[w] = cnt;
+            /* A whole window in one bucket already has its final index. */
+            mt->window[w] = cnt | (mt->buckets[cnt].last_slot < first + 255u ? BCP_WINDOW_SPLIT : 0u);
         }
     }
 
@@ -578,12 +580,14 @@ static inline void lane_init( struct bcp_lane *l )
 static inline uint8_t decode_symbol( const struct bcp_model *mt, uint32_t x, uint32_t *next_x )
 {
     uint16_t slot16 = (uint16_t)x;
-    uint32_t b = mt->window[slot16 >> 8] & 15u;
+    uint32_t window = mt->window[slot16 >> 8];
+    uint32_t b = window & 15u;
     const struct bcp_bucket *entry;
     uint32_t offset, q, f;
 
-    while (mt->buckets[b].last_slot < slot16)
-        b = (b + 1u) & 15u;
+    if (window & BCP_WINDOW_SPLIT)
+        while (mt->buckets[b].last_slot < slot16)
+            b = (b + 1u) & 15u;
 
     entry = &mt->buckets[b];
     offset = (uint32_t)slot16 - (uint32_t)entry->eff_start;
@@ -608,7 +612,7 @@ static void lane_step_slow( struct bcp_lane *l, uint8_t width, const struct bcp_
         if (phase == 0u)
         {
             uint8_t group = (uint8_t)(width - (b >> 6));
-            l->model = (uint8_t)(group * 16u + (b & 15u));
+            l->model = (uint8_t)((group * 16u + (b & 15u)) & (BCP_MODELS - 1u));
             l->left = 0;
             l->state = (uint8_t)((b & 0x30u) | 1u);
         }
@@ -642,7 +646,7 @@ static void lane_step_slow( struct bcp_lane *l, uint8_t width, const struct bcp_
     if (x > BCP_LOW)
     {
         uint32_t nx;
-        uint8_t sym = decode_symbol( &t->models[l->model & 127u], x, &nx );
+        uint8_t sym = decode_symbol( &t->models[l->model], x, &nx );
         l->x = nx;
         l->out = (int16_t)sym;
     }
@@ -694,7 +698,7 @@ static bool lanes_strip( const struct bcp_tables *t, uint32_t nlanes, uint32_t p
                 const uint8_t *chunk = src + *src_pos;
                 uint8_t *rec = records + block_idx * stride;
                 uint32_t taken = 0;
-                bool moved = false;
+                uint32_t before = done;
 
                 for (j = 0; j < nlanes; ++j)
                 {
@@ -702,7 +706,6 @@ static bool lanes_strip( const struct bcp_tables *t, uint32_t nlanes, uint32_t p
                     uint32_t bit = 1u << j;
                     int16_t out = l->out;
                     uint8_t need = l->need;
-                    uint8_t waiting, stalled;
 
                     if (!l->stalled)
                     {
@@ -718,56 +721,35 @@ static bool lanes_strip( const struct bcp_tables *t, uint32_t nlanes, uint32_t p
                         need = (latch < 0) ? 1u : 0u;
                         l->need = need;
                         if (x > BCP_LOW)
-                        {
-                            uint32_t nx;
-                            uint8_t sym = decode_symbol( &t->models[l->model & 127u], x, &nx );
-                            l->x = nx;
-                            out = (int16_t)sym;
-                            l->out = out;
-                        }
+                            out = decode_symbol( &t->models[l->model], x, &l->x );
                         else
-                        {
                             l->x = x;
-                        }
                     }
 
-                    waiting = (out >= 0 && (done & bit) != 0) ? 1u : 0u;
-                    if (waiting)
+                    /* Keep a pending symbol in the lane only when its output
+                     * or input grant will have to wait for the next round. */
+                    if ((out >= 0 && (done & bit)) || (need && taken == BCP_ROUND_BYTES))
                     {
-                        stalled = 1;
+                        l->stalled = 1;
+                        l->out = out;
+                        continue;
                     }
-                    else if (need)
-                    {
-                        if (taken < BCP_ROUND_BYTES)
-                        {
-                            l->latch = (int16_t)chunk[taken++];
-                            stalled = 0;
-                        }
-                        else
-                        {
-                            stalled = 1;
-                        }
-                    }
-                    else
-                    {
-                        stalled = 0;
-                    }
-
-                    l->stalled = stalled;
-                    if (!stalled && out >= 0)
+                    l->stalled = 0;
+                    if (need) l->latch = (int16_t)chunk[taken++];
+                    if (out >= 0)
                     {
                         rec[j * per + sub] = (uint8_t)out;
                         l->out = BCP_NONE;
                         done |= bit;
-                        moved = true;
                     }
                 }
 
                 *src_pos += taken;
+                if (taken || done != before) idle = 0;
+                else if (++idle > 3u) return false;
                 if (done == full)
                 {
                     done = 0;
-                    moved = true;
                     if (per == 1u)
                     {
                         if (++block_idx == strip_blocks) return true;
@@ -782,11 +764,6 @@ static bool lanes_strip( const struct bcp_tables *t, uint32_t nlanes, uint32_t p
                         if (++block_idx == strip_blocks) return true;
                     }
                 }
-                if (taken > 0 || moved)
-                    idle = 0;
-                else if (++idle > 3u)
-                    return false;
-
                 fast_rounds--;
             }
         }

@@ -69,7 +69,8 @@ static void xs_free_desc_heap_mem(void *ptr, bool from_xmem)
 static LONG g_next_heap_id = 0;
 
 #define XS_DESC_WATCH_SLOTS 128u
-#define XS_DESC_WATCH_PAGES 512u
+#define XS_DESC_WATCH_PAGE_BITS 9u
+#define XS_DESC_WATCH_PAGES (1u << XS_DESC_WATCH_PAGE_BITS)
 #define XS_DESC_WATCH_RETRY 16u
 #define XS_DESC_TABLE_CACHE_BITS 6u
 
@@ -147,12 +148,14 @@ static inline void xs_desc_track_sweep_slot(struct xs_desc_heap *h, UINT32 idx)
 static inline void xs_desc_invalidate_watch_slot(struct xs_desc_heap *h, UINT32 idx)
 {
     struct xs_desc_watch_page *page;
-    UINT32 block;
+    UINT32 block, entry;
 
-    if (!h || !h->watch_pages) return;
+    if (!h || !h->watch_pages || idx >= h->desc.NumDescriptors) return;
     block = idx / XS_DESC_WATCH_SLOTS;
-    page = &h->watch_pages[block & (h->watch_page_count - 1)];
-    if (page->page_id == block + 1 && !page->bypass)
+    entry = h->watch_page_map ? h->watch_page_map[block] : block + 1;
+    if (!entry) return;
+    page = &h->watch_pages[entry - 1];
+    if (!page->bypass)
         page->accepted[(idx % XS_DESC_WATCH_SLOTS) / 64] &= ~(1ull << (idx % 64));
 }
 
@@ -1802,12 +1805,15 @@ static void xs_try_enable_heap_write_watch(struct xs_desc_heap *h, SIZE_T shadow
         if (h->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && h->desc.NumDescriptors
                 && !(args[0] % h->xbox_inc))
         {
-            UINT32 blocks = min(XS_DESC_WATCH_PAGES, (h->desc.NumDescriptors - 1) / XS_DESC_WATCH_SLOTS + 1);
+            UINT32 blocks = (h->desc.NumDescriptors - 1) / XS_DESC_WATCH_SLOTS + 1;
+            SIZE_T size;
 
-            h->watch_page_count = 1;
-            while (h->watch_page_count < blocks) h->watch_page_count *= 2;
-            h->watch_pages = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
-                    h->watch_page_count * sizeof(*h->watch_pages));
+            h->watch_page_count = min(blocks, XS_DESC_WATCH_PAGES);
+            size = h->watch_page_count * sizeof(*h->watch_pages);
+            if (blocks > h->watch_page_count) size += blocks * sizeof(*h->watch_page_map);
+            h->watch_pages = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, size);
+            if (h->watch_pages && blocks > h->watch_page_count)
+                h->watch_page_map = (UINT16 *)(h->watch_pages + h->watch_page_count);
         }
     }
 }
@@ -1907,6 +1913,29 @@ static UINT32 xs_desc_watch_host_page(struct xs_desc_heap *h, UINT32 xpage, bool
     return host_page;
 }
 
+/* A guest block keeps its history regardless of the location of other
+ * active blocks. Choose a dispersed victim once full so a scan larger
+ * than the cache does not replace every entry in scan order. */
+static struct xs_desc_watch_page *xs_desc_get_watch_page(struct xs_desc_heap *h, UINT32 block)
+{
+    struct xs_desc_watch_page *page;
+    UINT32 entry;
+
+    if (!h->watch_page_map) return &h->watch_pages[block];
+    if ((entry = h->watch_page_map[block])) return &h->watch_pages[entry - 1];
+    if (h->watch_pages_used < h->watch_page_count)
+        entry = h->watch_pages_used++;
+    else
+    {
+        h->watch_replace_seed = h->watch_replace_seed * 1664525u + 1013904223u;
+        entry = h->watch_replace_seed >> (32 - XS_DESC_WATCH_PAGE_BITS);
+    }
+    page = &h->watch_pages[entry];
+    if (page->page_id) h->watch_page_map[page->page_id - 1] = 0;
+    h->watch_page_map[block] = entry + 1;
+    return page;
+}
+
 /* Take the bytes once. A guest write after the snapshot remains armed for
  * the next write-watch collection, and the cache describes only the records
  * this scan has actually consumed. */
@@ -1915,7 +1944,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
 {
     UINT32 records[XS_DESC_WATCH_SLOTS][XS_DESC_INC_CBV_SRV_UAV / sizeof(UINT32)];
     UINT32 block = idx / XS_DESC_WATCH_SLOTS, first = block * XS_DESC_WATCH_SLOTS;
-    struct xs_desc_watch_page *page = &h->watch_pages[block & (h->watch_page_count - 1)];
+    struct xs_desc_watch_page *page = xs_desc_get_watch_page(h, block);
     UINT64 generation = ReadAcquire64(&dev->va_index.change);
     UINT32 n = end - idx, start = idx - first;
     UINT32 xpage = idx >> XS_DESC_PAGE_SHIFT, host_page = xpage, pool_generation = 1;

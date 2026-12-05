@@ -340,6 +340,7 @@ struct xs_desc_entry
     UINT32              mirrored_src_gen;
     bool                is_buf_srv;
     bool                persistent_raw_srv;
+    bool                raw_copy; /* res names a copy from the raw resource cache */
     UINT32              native_buffer_va_generation; /* zero unless the full inline view uses a registered host buffer */
     UINT64              srv_first_elem;
     UINT32              srv_num_elems;
@@ -1001,6 +1002,7 @@ struct xs_desc_heap
     struct xs_desc_watch_page  *watch_pages;
     UINT32                      watch_page_count;
     struct xs_desc_table_cache *table_cache;
+    UINT64                     *raw_copy_slots; /* raw SRV and UAV copies, protected by desc_lock */
 };
 
 struct xs_root_table_range

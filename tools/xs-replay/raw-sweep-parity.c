@@ -14,10 +14,16 @@ typedef HRESULT (WINAPI *queue_fn)(void *, const D3D12_COMMAND_QUEUE_DESC *, REF
 typedef HRESULT (WINAPI *allocator_fn)(void *, D3D12_COMMAND_LIST_TYPE, REFIID, void **);
 typedef HRESULT (WINAPI *list_fn)(void *, UINT, D3D12_COMMAND_LIST_TYPE, void *, void *, REFIID, void **);
 typedef HRESULT (WINAPI *heap_fn)(void *, const D3D12_DESCRIPTOR_HEAP_DESC *, REFIID, void **);
+typedef HRESULT (WINAPI *placed_fn)(void *, UINT64, const D3D12_RESOURCE_DESC *, D3D12_RESOURCE_STATES,
+        const D3D12_CLEAR_VALUE *, REFIID, void **);
+typedef void (WINAPI *owned_srv_fn)(void *, void *, const D3D12_SHADER_RESOURCE_VIEW_DESC *,
+        D3D12_CPU_DESCRIPTOR_HANDLE);
 typedef void (WINAPI *srv_fn)(void *, const D3D12_RESOURCE_DESC *, const D3D12XBOX_SHADER_RESOURCE_VIEW_DESC *,
         D3D12_CPU_DESCRIPTOR_HANDLE);
 typedef void (WINAPI *uav_fn)(void *, const D3D12_RESOURCE_DESC *, const D3D12XBOX_UNORDERED_ACCESS_VIEW_DESC *,
         D3D12_CPU_DESCRIPTOR_HANDLE);
+typedef void (WINAPI *copy_fn)(void *, UINT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE,
+        D3D12_DESCRIPTOR_HEAP_TYPE);
 typedef HRESULT (WINAPI *present_fn)(void *, UINT, const void *, const void *);
 typedef HRESULT (WINAPI *close_fn)(void *);
 typedef void (WINAPI *submit_fn)(void *, UINT, void **);
@@ -50,6 +56,28 @@ static int sweep(struct xs_device *device, struct xs_cmd_queue *queue, BOOL asyn
             Sleep(2);
         EXPECT(i < 500);
         CHECK(present(queue));
+    }
+    return 0;
+}
+
+static int check_sweep_index(const struct xs_device *device)
+{
+    UINT32 i, j;
+
+    for (i = 0; i < device->desc_heap_count; ++i)
+    {
+        const struct xs_desc_heap *heap = device->desc_heaps[i];
+
+        if (heap->desc.Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) continue;
+        EXPECT(heap->raw_copy_slots);
+        for (j = 0; j < heap->desc.NumDescriptors; ++j)
+        {
+            const struct xs_desc_entry *entry = &heap->entries[j];
+            bool expected = (entry->kind == XS_DESC_SRV || entry->kind == XS_DESC_UAV)
+                    && entry->res && entry->res->is_raw_placed;
+
+            EXPECT(!!(heap->raw_copy_slots[j / 64] & (1ull << (j % 64))) == expected);
+        }
     }
     return 0;
 }
@@ -96,6 +124,8 @@ static int read_texture(HMODULE dll, struct xs_resource *texture, struct xs_cmd_
 
 int main(void)
 {
+    const BOOL check_index = !!getenv("XS_TEST_SWEEP_INDEX");
+    const BOOL dense = !!getenv("XS_TEST_SWEEP_DENSE");
     const BOOL uav = !!getenv("XS_TEST_UAV");
     const BOOL async = getenv("XS_RAW_SWEEP_ASYNC") && *getenv("XS_RAW_SWEEP_ASYNC") == '1';
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
@@ -108,10 +138,10 @@ int main(void)
     struct xs_device *device;
     struct xs_cmd_queue *queue;
     struct xs_desc_heap *heap;
-    struct xs_resource *first, *second;
+    struct xs_resource *first, *second, *ordinary = NULL;
     ID3D12Resource *first_host;
     ID3D12Fence *fence;
-    void *list, *allocator, *first_memory, *second_memory;
+    void *list, *allocator, *first_memory, *second_memory, *ordinary_memory = NULL;
     HANDLE finished = CreateEventW(NULL, FALSE, FALSE, NULL);
     unsigned int i;
     DWORD old_protection;
@@ -160,6 +190,43 @@ int main(void)
     second = heap->entries[XS_DESC_RING_BASE + (1u << XS_DESC_PAGE_SHIFT)].res;
     EXPECT(second && second != first && device->raw_placed_count == 2);
 
+    if (dense)
+    {
+        enum { FIRST = 16, VIEWS = 262144 };
+        const D3D12_SHADER_RESOURCE_VIEW_DESC srv = {.Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+                .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
+                .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, .Texture2D.MipLevels = 1};
+        D3D12_CPU_DESCRIPTOR_HANDLE src = {(UINT_PTR)heap->shadow_cpu + FIRST * heap->xbox_inc};
+
+        EXPECT(FIRST + VIEWS <= XS_DESC_RING_BASE);
+        EXPECT((ordinary_memory = VirtualAlloc(NULL, BACKING_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+        CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)ordinary_memory, &tex, D3D12_RESOURCE_STATE_COMMON,
+                NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&ordinary));
+        METHOD(device, 18, owned_srv_fn)(device, ordinary, &srv, src);
+        for (i = 1; i < VIEWS; i *= 2)
+        {
+            D3D12_CPU_DESCRIPTOR_HANDLE dst = {src.ptr + i * heap->xbox_inc};
+
+            METHOD(device, 24, copy_fn)(device, i, dst, src, heap_desc.Type);
+        }
+        EXPECT(heap->entries[FIRST + VIEWS - 1].res == ordinary);
+    }
+
+    if (check_index)
+    {
+        const D3D12_DESCRIPTOR_HEAP_DESC scratch_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2};
+        struct xs_desc_heap *scratch;
+        D3D12_CPU_DESCRIPTOR_HANDLE src, dst = {(UINT_PTR)heap->shadow_cpu};
+
+        CHECK(METHOD(device, 14, heap_fn)(device, &scratch_desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&scratch));
+        src.ptr = (UINT_PTR)scratch->shadow_cpu;
+        METHOD(device, 70, srv_fn)(device, &tex, &srv_desc, src);
+        METHOD(device, 24, copy_fn)(device, 1, dst, src, heap_desc.Type);
+        memcpy((BYTE *)dst.ptr + heap->xbox_inc, (const void *)src.ptr, heap->xbox_inc);
+        IUnknown_Release((IUnknown *)scratch);
+        EXPECT(!check_sweep_index(device));
+    }
+
     CHECK(METHOD(list, 9, close_fn)(list));
     METHOD(queue, 10, submit_fn)(queue, 1, &list);
     CHECK(METHOD(device, 36, fence_fn)(device, 0, D3D12_FENCE_FLAG_NONE,
@@ -167,6 +234,11 @@ int main(void)
     CHECK(METHOD(queue, 16, signal_fn)(queue, fence, 1));
     CHECK(ID3D12Fence_SetEventOnCompletion(fence, 1, finished));
     EXPECT(WaitForSingleObject(finished, 15000) == WAIT_OBJECT_0 && device->submit_epoch > 0);
+    if (check_index)
+    {
+        EXPECT(heap->entries[0].res == second && heap->entries[1].res == second);
+        EXPECT(!check_sweep_index(device));
+    }
     if (read_texture(dll, second, queue, allocator, fence, finished, 2)) return 5;
     for (i = 0; i < 5; ++i)
         CHECK(present(queue));
@@ -178,6 +250,7 @@ int main(void)
     for (i = 0; i < 3; ++i)
         if (sweep(device, queue, async)) return 3;
     EXPECT(!heap->entries[XS_DESC_RING_BASE].res);
+    if (check_index) EXPECT(!check_sweep_index(device));
     if (uav)
     {
         EXPECT(device->raw_placed_count == 2 && device->raw_placed_res[0] == first && !device->raw_dropped);
@@ -198,6 +271,7 @@ int main(void)
 
     ID3D12Fence_Release(fence);
     IUnknown_Release((IUnknown *)heap);
+    if (ordinary) IUnknown_Release((IUnknown *)ordinary);
     IUnknown_Release((IUnknown *)list);
     IUnknown_Release((IUnknown *)allocator);
     IUnknown_Release((IUnknown *)queue);
@@ -205,5 +279,6 @@ int main(void)
     CloseHandle(finished);
     VirtualFree(first_memory, 0, MEM_RELEASE);
     VirtualFree(second_memory, 0, MEM_RELEASE);
+    if (ordinary_memory) VirtualFree(ordinary_memory, 0, MEM_RELEASE);
     return 0;
 }

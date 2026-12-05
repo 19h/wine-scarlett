@@ -100,6 +100,10 @@ static int test_sparse_probe(graphics_call call)
     CHECK(batch.pages[0] == (UINT_PTR)writer + 3 * PAGE);
     CHECK(batch.pages[1] == (UINT_PTR)writer + 4 * FRAME + 9 * PAGE);
     CHECK(!query(call, &sample) && sample.frames[0].pages == ((1 << 3) | (1 << 9)) && !sample.frames[1].pages);
+    CHECK(!call(GAMEOS_COLLECT_PHYSICAL_WRITE_WATCH, &batch, sizeof(batch), NULL, 0));
+    CHECK(batch.completed == 5);
+    for (i = 0; i < batch.completed; ++i) CHECK(!batch.intervals[i].count);
+    CHECK(!query(call, &sample) && !sample.frames[0].pages && !sample.frames[1].pages);
     count = ARRAYSIZE(dirty);
     CHECK(!GetWriteWatch(WRITE_WATCH_FLAG_RESET, writer + 5 * FRAME, FRAME, dirty, &count, &granularity));
     CHECK(count == 1 && dirty[0] == writer + 5 * FRAME + 5 * PAGE);
@@ -186,6 +190,15 @@ int main(int argc, char **argv)
     CHECK(delta.epoch == sample.epoch && delta.frame_count == 1 && delta.frames[0].frame == frames[0]);
     CHECK(delta.frames[0].pages == sample.frames[0].pages);
     CHECK(!call(GAMEOS_QUERY_PHYSICAL_WRITE_DELTA, frames, sizeof(frames), &delta, delta_size) && !delta.frame_count);
+
+    writer[FRAME - PAGE] = 0x19;
+    writer[FRAME] = 0x90;
+    writer[FRAME + 2 * PAGE] = 0x83;
+    dirty_count = sizeof(dirty) / sizeof(*dirty);
+    CHECK(!GetWriteWatch(WRITE_WATCH_FLAG_RESET, writer, 2 * FRAME, dirty, &dirty_count, &granularity));
+    CHECK(dirty_count == 3 && dirty[0] == writer + FRAME - PAGE && dirty[1] == writer + FRAME
+            && dirty[2] == writer + FRAME + 2 * PAGE && granularity == PAGE);
+    CHECK(!query(call, &sample) && sample.frames[0].pages == (1 << 15) && sample.frames[1].pages == (1 | (1 << 2)));
 
     second[12 * PAGE + 7] = 0xc7;
     CHECK(MapUserPhysicalPages(second, 1, pfns));

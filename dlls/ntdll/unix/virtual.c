@@ -7615,7 +7615,7 @@ static void phys_note_watch_results_locked( const void *base, SIZE_T size,
         void *const *addresses, ULONG_PTR count, BOOL failed )
 {
     struct file_view *view;
-    ULONG_PTR i;
+    ULONG_PTR i = 0;
     SIZE_T frame_size = phys_pool.frame_size;
 
     if (!phys_pool.writes || (!failed && !count)) return;
@@ -7626,11 +7626,22 @@ static void phys_note_watch_results_locked( const void *base, SIZE_T size,
         return;
     }
     if ((view = find_view( base, size )) && !view->has_phys_frames) return;
-    for (i = 0; i < count; ++i)
+    /* PAGEMAP_SCAN reports pages in address order. Publish all of the
+     * changed pages from one alias frame with one lookup and epoch. */
+    while (i < count)
     {
         UINT_PTR address = (UINT_PTR)addresses[i];
-        struct phys_va_entry *entry = phys_va_slot_locked( (address & ~(frame_size - 1)) >> page_shift );
-        if (entry) phys_note_mapping_writes_locked( entry, 1u << ((address & (frame_size - 1)) >> page_shift) );
+        UINT_PTR frame = address & ~(frame_size - 1);
+        struct phys_va_entry *entry = phys_va_slot_locked( frame >> page_shift );
+        UINT32 pages = 0;
+
+        do
+        {
+            pages |= 1u << ((address - frame) >> page_shift);
+            if (++i == count) break;
+            address = (UINT_PTR)addresses[i];
+        } while ((address & ~(frame_size - 1)) == frame);
+        if (entry) phys_note_mapping_writes_locked( entry, pages );
     }
 }
 
@@ -9223,6 +9234,7 @@ NTSTATUS gameos_collect_write_watch( struct gameos_watch_batch *batch, BOOL phys
 {
     ULONG i, used = 0, requested = batch->requested;
     BOOL valid[ARRAY_SIZE(batch->intervals)], probe_clean[ARRAY_SIZE(batch->intervals)];
+    BOOL failed_scan = FALSE;
     UINT_PTR allocations[ARRAY_SIZE(batch->intervals)];
     const struct file_view *view = NULL;
     sigset_t sigset;
@@ -9269,8 +9281,12 @@ NTSTATUS gameos_collect_write_watch( struct gameos_watch_batch *batch, BOOL phys
             gameos_probe_sparse_watches( batch, i, allocations, probe_clean );
         iv->first = used;
         if (physical && probe_clean[i]) iv->count = 0;
-        else if (!valid[i] || kernel_get_write_watches( base, size, (void **)&batch->pages[used], &count, TRUE ))
+        else if (!valid[i]) iv->count = ~0u;
+        else if (kernel_get_write_watches( base, size, (void **)&batch->pages[used], &count, TRUE ))
+        {
             iv->count = ~0u;
+            failed_scan = TRUE;
+        }
         else
         {
             iv->count = count;
@@ -9278,7 +9294,9 @@ NTSTATUS gameos_collect_write_watch( struct gameos_watch_batch *batch, BOOL phys
         }
     }
     batch->completed = i;
-    if (__atomic_load_n( &phys_pool.writes, __ATOMIC_ACQUIRE ))
+    /* Clean batches have nothing to publish. A failed reset can have
+     * consumed writes, so it still needs the conservative journal path. */
+    if ((used || failed_scan) && __atomic_load_n( &phys_pool.writes, __ATOMIC_ACQUIRE ))
     {
         server_enter_uninterrupted_section( &virtual_mutex, &sigset );
         for (i = 0; i < batch->completed; ++i)

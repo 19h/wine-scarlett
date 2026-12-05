@@ -377,6 +377,7 @@
 @ cdecl vkd3d_get_sparse_buffer_memory(ptr long ptr)
 @ cdecl vkd3d_prepare_cached_texture_srv(ptr ptr ptr)
 @ cdecl vkd3d_publish_texture_srv(ptr ptr ptr)
+@ cdecl vkd3d_enable_transient_buffer_srv_cache(ptr)
 @ cdecl vkd3d_queue_supports_sparse_buffers(ptr)
 @ cdecl vkd3d_create_versioned_root_signature_deserializer(ptr long ptr ptr)
 @ cdecl vkd3d_get_device_parent(ptr)

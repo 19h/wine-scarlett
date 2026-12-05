@@ -39,6 +39,7 @@
 #include "dxgi1_4.h"
 #include "wine/d3d12_private.h"
 #include "wine/debug.h"
+#include "wine/gameos_memory.h"
 
 /* The environment does not change while the title runs, and getenv() compares every variable of the block on
  * each call, which draws, binds and submissions paid for every debug switch they test. Each call site reads it
@@ -578,6 +579,8 @@ struct xs_stage_ent
     UINT32      q_next;      /* entries of the same quarter (0 = end) */
     LONG        sync_serial; /* last xs_stage_sync_lists pass that looked at it */
     UINT32      hashed;      /* h_lo/h_hi describe the slot */
+    struct gameos_read_epoch read_epoch;
+    UINT64      readable;   /* readable extent certified by read_epoch */
 };
 /* A command list's note of a mirror slot it bound since Reset; valid while the quarter generation still matches. */
 struct xs_stage_ref { UINT64 key_va; const BYTE *src; UINT64 ring_off; UINT32 size, ent, q_gen, quarter; };
@@ -1326,7 +1329,6 @@ void xs_queue_stage_check(struct xs_device *dev, struct xs_cmd_list *const *list
  * for descriptor heap slots in that scope is noted in the list and brought up to date by xs_stage_sync_lists when
  * the list is given to a queue; with no list set, a mirror slot is brought up to date at once. */
 extern __thread struct xs_cmd_list *xs_stage_cl;
-struct gameos_read_epoch;
 bool xs_read_epoch_current(const struct gameos_read_epoch *epoch);
 bool xs_stage_capture_view(struct xs_cmd_list *cl, UINT64 va, UINT32 size, UINT64 host_va,
         struct xs_stage_ref *ref, struct gameos_read_epoch *epoch);

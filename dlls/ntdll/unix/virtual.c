@@ -8986,14 +8986,15 @@ done:
 
 /* Bound the protection walk to the bytes the GPU consumer will actually read.
  * The ordinary memory query handles server-managed sections and ranges spanning views. */
-NTSTATUS gameos_query_readable_ranges( struct gameos_read_range *ranges, ULONG count, struct gameos_read_epoch *epoch )
+NTSTATUS gameos_query_readable_ranges( struct gameos_read_range *ranges, ULONG count, struct gameos_read_epoch *epochs )
 {
     sigset_t sigset;
     ULONG i;
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
-    if (epoch) memset( epoch, 0, sizeof(*epoch) );
+    if (epochs) memset( epochs, 0, (SIZE_T)count * sizeof(*epochs) );
     for (i = 0; i < count; ++i)
     {
+        struct gameos_read_epoch *epoch = epochs ? &epochs[i] : NULL;
         UINT_PTR address = ranges[i].address, end, page;
         struct file_view *view;
         ranges[i].readable = ~(UINT64)0;

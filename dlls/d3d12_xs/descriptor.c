@@ -1085,6 +1085,11 @@ void xs_desc_flush_pending_pages(struct xs_device *dev, struct xs_desc_heap *h)
 }
 
 /* Map an Xbox descriptor index into the bounded host Vulkan descriptor heap (see XS_DESC_RING_BASE). */
+static inline UINT32 xs_desc_identity_slots(const struct xs_desc_heap *h)
+{
+    return h->ring_pt ? XS_DESC_RING_BASE : h->stride_buf ? XS_DESC_STRIDE_SLOT : h->host_num_descs;
+}
+
 UINT32 xs_desc_host_index(struct xs_desc_heap *h, UINT32 xbox_idx)
 {
     UINT32 usable, xpage, pp;
@@ -2554,10 +2559,10 @@ static void desc_heap_register(struct xs_device *dev, struct xs_desc_heap *h)
     {
         dev->desc_heaps[dev->desc_heap_count++] = h;
         /* Reserve one submit-scan slot for the first watched view heap.
-         * Its copies can rely on a scan even if other heaps fill the list. */
-        if (!dev->deferred_texture_heap && h->shadow_watch_active && h->host_heap && h->desc.NumDescriptors
+         * Its deferred writes can rely on a scan even if other heaps fill the list. */
+        if (!dev->deferred_view_heap && h->shadow_watch_active && h->host_heap && h->desc.NumDescriptors
                 && h->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
-            __atomic_store_n(&dev->deferred_texture_heap, h, __ATOMIC_RELEASE);
+            __atomic_store_n(&dev->deferred_view_heap, h, __ATOMIC_RELEASE);
     }
     desc_heap_publish_locked(dev);
     LeaveCriticalSection(&dev->lock);
@@ -2567,8 +2572,8 @@ static void desc_heap_unregister(struct xs_device *dev, struct xs_desc_heap *h)
 {
     UINT32 i;
     xs_dev_lock_enter(&dev->lock);
-    if (dev->deferred_texture_heap == h)
-        __atomic_store_n(&dev->deferred_texture_heap, NULL, __ATOMIC_RELEASE);
+    if (dev->deferred_view_heap == h)
+        __atomic_store_n(&dev->deferred_view_heap, NULL, __ATOMIC_RELEASE);
     for (i = 0; i < dev->desc_heap_count; ++i)
     {
         if (dev->desc_heaps[i] == h)
@@ -3581,6 +3586,7 @@ static bool xs_desc_resolve_or_alloc_cpu(struct xs_device *dev, D3D12_CPU_DESCRI
 static void xs_write_buffer_view(struct xs_device *dev, D3D12_CPU_DESCRIPTOR_HANDLE dst, const UINT32 words[4])
 {
     struct xs_desc_heap *h;
+    BYTE *slot;
     UINT32 idx;
     if (!dev || !dst.ptr) return;
     if (!xs_desc_resolve_cpu_in_heap(dev, dst, &h, &idx, NULL))
@@ -3590,11 +3596,20 @@ static void xs_write_buffer_view(struct xs_device *dev, D3D12_CPU_DESCRIPTOR_HAN
         return;
     }
     if (h->desc.Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) return;
-    if ((UINT_PTR)dst.ptr - (UINT_PTR)(h->shadow_cpu + (SIZE_T)idx * h->xbox_inc) > h->xbox_inc - 16)
+    slot = h->shadow_cpu + (SIZE_T)idx * h->xbox_inc;
+    if ((UINT_PTR)dst.ptr - (UINT_PTR)slot > h->xbox_inc - 16)
         return;
+    if ((UINT_PTR)slot == dst.ptr && idx < xs_desc_identity_slots(h)
+            && __atomic_load_n(&dev->deferred_view_heap, __ATOMIC_ACQUIRE) == h)
+    {
+        /* The guest can already write these inline records itself. Table
+         * binds and the reserved submit scan publish the resulting view. */
+        memcpy(slot, words, 16);
+        return;
+    }
     EnterCriticalSection(&dev->desc_lock);
     memcpy((void *)dst.ptr, words, 16);
-    if (dst.ptr == (UINT_PTR)(h->shadow_cpu + (SIZE_T)idx * h->xbox_inc))
+    if (dst.ptr == (UINT_PTR)slot)
     {
         if (!++h->entries[idx].gen) ++h->entries[idx].gen;
         xs_desc_sync_slot_locked(dev, h, idx, true);
@@ -4707,7 +4722,7 @@ static bool xs_desc_copy_watched_texture_srv(struct xs_device *dev, struct xs_de
     UINT32 words[XS_DESC_INC_CBV_SRV_UAV / sizeof(UINT32)];
     const struct xs_texture_view_page *page;
 
-    if (__atomic_load_n(&dev->deferred_texture_heap, __ATOMIC_ACQUIRE) != dst_heap)
+    if (__atomic_load_n(&dev->deferred_view_heap, __ATOMIC_ACQUIRE) != dst_heap)
         return false;
     if (!xs_desc_read_records(words, (const void *)src.ptr, sizeof(words)) || words[0] != XS_DESC_TOKEN_MAGIC)
         return false;
@@ -4760,8 +4775,7 @@ void xs_desc_copy_simple(struct xs_device *dev, UINT count,
         }
         {
             /* Host slots are only contiguous below XS_DESC_RING_BASE in paged heaps */
-            UINT32 d_usable = dh->ring_pt ? XS_DESC_RING_BASE : dh->stride_buf ? XS_DESC_STRIDE_SLOT : dh->host_num_descs;
-            UINT32 s_usable = sh->ring_pt ? XS_DESC_RING_BASE : sh->stride_buf ? XS_DESC_STRIDE_SLOT : sh->host_num_descs;
+            UINT32 d_usable = xs_desc_identity_slots(dh), s_usable = xs_desc_identity_slots(sh);
             if (di + count <= d_usable && si + count <= s_usable)
             {
                 host_dst.ptr = dh->host_cpu_start.ptr + (SIZE_T)di * dh->host_inc;

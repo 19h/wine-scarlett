@@ -909,7 +909,7 @@ struct xs_device
     UINT64 stage_device_id;
     struct xs_va_history va_history; /* published with va_index.change */
     UINT64 placed_watch_generation; /* changes when a placed buffer enters or leaves the scan (dev->lock) */
-    struct xs_desc_heap *deferred_texture_heap; /* always collected at submit while registered */
+    struct xs_desc_heap *deferred_view_heap; /* always collected at submit while registered */
     volatile LONG64 texture_view_epoch; /* advances before any immutable texture view is retired */
     ID3D12PipelineState *indirect_batch_pso;
     UINT indirect_batch_source_size;

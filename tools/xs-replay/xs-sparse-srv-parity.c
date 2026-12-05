@@ -119,13 +119,9 @@ int main(void)
     for (slot = 0; slot < SLOTS; ++slot) slots[slot].ptr = (UINT_PTR)(heap->shadow_cpu + slot * heap->xbox_inc);
     METHOD(device, 46, srv_fn)(device, NULL, &srv, slots[0]);
     METHOD(device, 24, copy_fn)(device, 1, slots[1], slots[0], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    srv.Format = DXGI_FORMAT_UNKNOWN;
-    srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
-    srv.Buffer.StructureByteStride = 4;
-    METHOD(device, 46, srv_fn)(device, NULL, &srv, slots[2]);
     view = heap->entries[0].res;
     EXPECT(view && view->sparse && !view->mapped_upload_ptr);
-    EXPECT(view == heap->entries[1].res && view == heap->entries[2].res && heap->entries[2].srv_stride == 4);
+    EXPECT(view == heap->entries[1].res);
     EXPECT(heap->entries[0].staged_host_sz == VIEW && heap->entries[1].staged_host_sz == VIEW);
     EXPECT(heap->entries[0].staged_host_va == view->host_va + placed->xbox_va + OFFSET - view->xbox_va);
 
@@ -193,8 +189,14 @@ int main(void)
         if (pass == 1) writer[PAGE - 8] = 0x8e;
         if (pass == 2)
         {
+            D3D12XBOX_SHADER_RESOURCE_VIEW_DESC structured = srv;
+
             EXPECT(MapUserPhysicalPages(guest + PAGE, 1, frames + 2));
             memset(guest + PAGE, 0x33, PAGE);
+            structured.Format = DXGI_FORMAT_UNKNOWN;
+            structured.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
+            structured.Buffer.StructureByteStride = 4;
+            METHOD(device, 46, srv_fn)(device, NULL, &structured, slots[2]);
         }
         METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
         CHECK(METHOD(queue, 16, signal_fn)(queue, fence, pass + 1));
@@ -204,6 +206,7 @@ int main(void)
         EXPECT(data[0] == 0x11111111 && data[1] == (pass ? 0x1111118e : 0x11111111) && data[2] == 0xdeadbeef);
         EXPECT(data[4] == (pass == 2 ? 0x33333333 : 0x22222222));
         EXPECT(data[3] == (pass == 1 ? 0xdeadbeef : data[4]));
+        if (pass == 2) EXPECT(view == heap->entries[2].res && heap->entries[2].srv_stride == 4);
         EXPECT(*(UINT32 *)(writer + PAGE - 4) == 0x11111111);
         IUnknown_Release((IUnknown *)list);
     }
@@ -215,6 +218,8 @@ int main(void)
             D3D12_RESOURCE_STATE_COPY_DEST, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&ordinary));
     EXPECT(!ordinary->sparse && ordinary->host_res);
     METHOD(device, 46, srv_fn)(device, NULL, &srv, slots[3]);
+    /* Copy consumes the source even when it still has only guest bytes. */
+    METHOD(device, 24, copy_fn)(device, 1, slots[2], slots[3], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     EXPECT(!heap->entries[3].res && heap->entries[3].staged_host_sz == VIEW);
 
     ID3D12Resource_Unmap(readback, 0, NULL);

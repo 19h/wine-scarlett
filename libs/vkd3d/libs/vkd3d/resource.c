@@ -1140,12 +1140,34 @@ static void d3d12_resource_tile_info_cleanup(struct d3d12_resource *resource)
     vkd3d_free(resource->tiles.subresources);
 }
 
+struct vkd3d_texture_srv_cache
+{
+    struct vkd3d_mutex mutex;
+    unsigned int next;
+    struct
+    {
+        struct vkd3d_texture_view_desc desc;
+        struct vkd3d_view *view;
+    } entries[4];
+};
+
 static void d3d12_resource_destroy(struct d3d12_resource *resource, struct d3d12_device *device)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
 
     if (resource->flags & VKD3D_RESOURCE_EXTERNAL)
         return;
+
+    if (resource->texture_srv_cache)
+    {
+        struct vkd3d_texture_srv_cache *cache = resource->texture_srv_cache;
+        unsigned int i;
+
+        for (i = 0; i < ARRAY_SIZE(cache->entries); ++i)
+            if (cache->entries[i].view) vkd3d_view_decref(cache->entries[i].view, device);
+        vkd3d_mutex_destroy(&cache->mutex);
+        vkd3d_free(cache);
+    }
 
     if (resource->gpu_address)
         vkd3d_gpu_va_allocator_free(&device->gpu_va_allocator, resource->gpu_address);
@@ -3813,9 +3835,72 @@ static VkImageAspectFlags vk_image_aspect_flags_from_d3d12_plane_slice(const str
     return aspect_flags & -aspect_flags;
 }
 
+static bool vkd3d_texture_srv_desc_equal(const struct vkd3d_texture_view_desc *a,
+        const struct vkd3d_texture_view_desc *b)
+{
+    return a->view_type == b->view_type && a->format == b->format
+            && a->miplevel_idx == b->miplevel_idx && a->miplevel_count == b->miplevel_count
+            && a->layer_idx == b->layer_idx && a->layer_count == b->layer_count
+            && a->vk_image_aspect == b->vk_image_aspect && a->usage == b->usage
+            && a->allowed_swizzle == b->allowed_swizzle && a->components.r == b->components.r
+            && a->components.g == b->components.g && a->components.b == b->components.b
+            && a->components.a == b->components.a;
+}
+
+/* Resource-specific SRVs use the same VkImage throughout their lifetime.
+ * The cache and each installed descriptor hold separate view references.
+ * Eviction drops only the cache reference. */
+static void vkd3d_create_cached_texture_srv(struct d3d12_device *device, struct d3d12_resource *resource,
+        const struct vkd3d_texture_view_desc *desc, struct vkd3d_view **view)
+{
+    struct vkd3d_texture_srv_cache *cache, *existing = NULL;
+    struct vkd3d_view *evicted = NULL;
+    unsigned int i;
+
+    if (!(cache = __atomic_load_n(&resource->texture_srv_cache, __ATOMIC_ACQUIRE)))
+    {
+        if (!(cache = vkd3d_calloc(1, sizeof(*cache))))
+        {
+            vkd3d_create_texture_view(device, VKD3D_DESCRIPTOR_MAGIC_SRV, resource->u.vk_image, desc, view);
+            return;
+        }
+        vkd3d_mutex_init(&cache->mutex);
+        if (!__atomic_compare_exchange_n(&resource->texture_srv_cache, &existing, cache, false,
+                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        {
+            vkd3d_mutex_destroy(&cache->mutex);
+            vkd3d_free(cache);
+            cache = existing;
+        }
+    }
+
+    vkd3d_mutex_lock(&cache->mutex);
+    for (i = 0; i < ARRAY_SIZE(cache->entries); ++i)
+    {
+        if (cache->entries[i].view && vkd3d_texture_srv_desc_equal(&cache->entries[i].desc, desc))
+        {
+            *view = cache->entries[i].view;
+            vkd3d_view_incref(*view);
+            vkd3d_mutex_unlock(&cache->mutex);
+            return;
+        }
+    }
+    if (vkd3d_create_texture_view(device, VKD3D_DESCRIPTOR_MAGIC_SRV, resource->u.vk_image, desc, view))
+    {
+        i = cache->next;
+        cache->next = (i + 1) % ARRAY_SIZE(cache->entries);
+        evicted = cache->entries[i].view;
+        vkd3d_view_incref(*view);
+        cache->entries[i].view = *view;
+        cache->entries[i].desc = *desc;
+    }
+    vkd3d_mutex_unlock(&cache->mutex);
+    if (evicted) vkd3d_view_decref(evicted, device);
+}
+
 void d3d12_desc_create_srv(struct d3d12_desc *descriptor,
         struct d3d12_device *device, struct d3d12_resource *resource,
-        const D3D12_SHADER_RESOURCE_VIEW_DESC *desc)
+        const D3D12_SHADER_RESOURCE_VIEW_DESC *desc, bool cache_texture)
 {
     struct vkd3d_texture_view_desc vkd3d_desc;
 
@@ -3919,8 +4004,11 @@ void d3d12_desc_create_srv(struct d3d12_desc *descriptor,
         }
     }
 
-    vkd3d_create_texture_view(device, VKD3D_DESCRIPTOR_MAGIC_SRV, resource->u.vk_image, &vkd3d_desc,
-            &descriptor->s.u.view);
+    if (cache_texture && !(resource->flags & VKD3D_RESOURCE_EXTERNAL))
+        vkd3d_create_cached_texture_srv(device, resource, &vkd3d_desc, &descriptor->s.u.view);
+    else
+        vkd3d_create_texture_view(device, VKD3D_DESCRIPTOR_MAGIC_SRV, resource->u.vk_image, &vkd3d_desc,
+                &descriptor->s.u.view);
 }
 
 static unsigned int vkd3d_view_flags_from_d3d12_buffer_uav_flags(D3D12_BUFFER_UAV_FLAGS flags)

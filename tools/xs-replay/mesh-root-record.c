@@ -48,7 +48,11 @@ int main(int argc, char **argv)
         D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
         0.0f, 1, D3D12_COMPARISON_FUNC_ALWAYS, D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
         0.0f, 1000.0f, 0, 0, D3D12_SHADER_VISIBILITY_PIXEL};
-    const D3D12_ROOT_SIGNATURE_DESC sig = {0, NULL, 1, &sampler};
+    const D3D12_ROOT_PARAMETER params[] = {{.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV},
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants = {0, 0, 2}}};
+    const bool translated = argc == 4 && !strcmp(argv[3], "--translated");
+    const bool unsupported = argc == 4 && !strcmp(argv[3], "--unsupported");
+    const D3D12_ROOT_SIGNATURE_DESC sig = {translated ? ARRAYSIZE(params) : 0, params, 1, &sampler};
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
     const D3D12_INDIRECT_ARGUMENT_DESC mesh_arg = {.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH};
@@ -112,7 +116,7 @@ int main(int argc, char **argv)
     UINT set;
     UINT32 *words, *mapped;
 
-    EXPECT((argc == 3 || (argc == 4 && !strcmp(argv[3], "--unsupported"))) && xs && event);
+    EXPECT((argc == 3 || translated || unsupported) && xs && event);
     CHECK(((device_fn)GetProcAddress(xs, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&scarlett));
     device = scarlett->host_dev;
@@ -120,7 +124,7 @@ int main(int argc, char **argv)
     EXPECT((create_batch_root = (void *)GetProcAddress(backend, "vkd3d_create_mesh_batch_root_signature")));
     EXPECT((bind_batch = (void *)GetProcAddress(backend, "vkd3d_bind_mesh_batch")));
     EXPECT((set_view = (void *)GetProcAddress(backend, "vkd3d_set_mesh_batch_view")));
-    if (argc == 4)
+    if (unsupported)
     {
         EXPECT(create_batch_root((ID3D12Device *)device, &sig, &root, &set) == E_NOTIMPL);
         puts("Private mesh layout declined without host support");
@@ -146,7 +150,13 @@ int main(int argc, char **argv)
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&records));
     CHECK(ID3D12Resource_Map(records, 0, NULL, (void **)&mapped));
     memset(mapped, 0, buffer.Width);
-    mapped[2] = 1;
+    if (translated)
+    {
+        mapped[1] = 4;
+        mapped[4] = 1;
+        mapped[5] = 20;
+    }
+    else mapped[2] = 1;
     mapped[64] = mapped[65] = mapped[66] = 1;
     mapped[70] = mapped[71] = mapped[72] = 1;
     mapped[128] = 1;
@@ -157,6 +167,13 @@ int main(int argc, char **argv)
         CHECK(ID3D12Resource_Map(root_buffers[i], 0, NULL, (void **)&words));
         words[64] = 0x12340000 + i;
         words[65] = colours[i];
+        if (translated)
+        {
+            words[65 + 4 * i] = i == 0 ? 0x3f800000 : 0;
+            words[66 + 4 * i] = i == 1 ? 0x3f800000 : 0;
+            words[67 + 4 * i] = 0;
+            words[68 + 4 * i] = 0x3f800000;
+        }
         ID3D12Resource_Unmap(root_buffers[i], 0, NULL);
     }
     CHECK(ID3D12Device2_CreateDescriptorHeap(device, &heap_desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&rtv_heap));
@@ -191,9 +208,10 @@ int main(int argc, char **argv)
     ID3D12GraphicsCommandList6_ResourceBarrier(list, 1, &transition);
     CHECK(ID3D12GraphicsCommandList6_Close(list));
     EXPECT(set_view((ID3D12GraphicsCommandList *)list, replacement, 0, va) == E_INVALIDARG);
-    for (unsigned i = 0; i < 2; ++i)
+    for (unsigned i = 0; i < (translated ? 3u : 2u); ++i)
     {
-        mapped[128] = i ? 1 : 3;
+        mapped[128] = i == 1 ? 1 : 3;
+        if (i == 2) mapped[5] = 1024;
         ID3D12CommandQueue_ExecuteCommandLists(queue, 1, (ID3D12CommandList *const *)&list);
         CHECK(ID3D12CommandQueue_Signal(queue, fence, i + 1));
         CHECK(ID3D12Fence_SetEventOnCompletion(fence, i + 1, event));

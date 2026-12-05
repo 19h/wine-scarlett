@@ -1626,7 +1626,7 @@ static HRESULT d3d12_root_signature_init_mesh_batch(struct d3d12_root_signature 
     static const VkShaderStageFlags stages = VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_FRAGMENT_BIT;
     const VkDescriptorSetLayoutBinding bindings[] =
     {
-        {0, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, VKD3D_MESH_BATCH_VIEW_COUNT, stages},
+        {0, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, WINE_D3D12_MESH_BATCH_VIEW_COUNT, stages},
         {1, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1, stages},
     };
     const VkDescriptorBindingFlags flags[] =

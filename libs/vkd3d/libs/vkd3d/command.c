@@ -19,6 +19,7 @@
  */
 
 #include "vkd3d_private.h"
+#include "wine/d3d12_private.h"
 #include <math.h>
 
 static void d3d12_fence_incref(struct d3d12_fence *fence);
@@ -5319,7 +5320,7 @@ static bool d3d12_command_allocator_get_root_buffer_view(struct d3d12_command_al
 
 static VkDescriptorPool d3d12_command_allocator_new_mesh_batch_pool(struct d3d12_command_allocator *allocator)
 {
-    const VkDescriptorPoolSize size = {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 16 * (VKD3D_MESH_BATCH_VIEW_COUNT + 1)};
+    const VkDescriptorPoolSize size = {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 16 * (WINE_D3D12_MESH_BATCH_VIEW_COUNT + 1)};
     const VkDescriptorPoolCreateInfo info = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL,
         VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT, 16, 1, &size};
     const struct d3d12_device *device = allocator->device;
@@ -5405,7 +5406,7 @@ HRESULT vkd3d_set_mesh_batch_view(ID3D12GraphicsCommandList *iface, UINT64 batch
     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList6((ID3D12GraphicsCommandList6 *)iface);
 
     if (!list->is_recording || !list->allocator || !batch || list->mesh_batch_set != (VkDescriptorSet)batch
-            || index >= VKD3D_MESH_BATCH_VIEW_COUNT)
+            || index >= WINE_D3D12_MESH_BATCH_VIEW_COUNT)
         return E_INVALIDARG;
     return d3d12_command_list_write_mesh_batch_view(list, (VkDescriptorSet)batch, 0, index, va);
 }

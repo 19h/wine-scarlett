@@ -112,6 +112,91 @@ static int time_view_recording(ID3D12GraphicsCommandList6 *list, ID3D12CommandAl
     return 0;
 }
 
+static ID3D12Device9Vtbl *host_vtable;
+static ID3D12RootSignature *paused_root;
+static HANDLE compile_entered, compile_continue, compile_returning;
+static bool fail_counted_pipeline;
+
+static HRESULT WINAPI pause_counted_pipeline(ID3D12Device9 *device,
+        const D3D12_PIPELINE_STATE_STREAM_DESC *desc, REFIID iid, void **out)
+{
+    ID3D12RootSignature *root = NULL;
+    HRESULT hr;
+
+    if (desc && desc->SizeInBytes >= 2 * sizeof(void *))
+        memcpy(&root, (const BYTE *)desc->pPipelineStateSubobjectStream + sizeof(void *), sizeof(root));
+    if (root != paused_root) return host_vtable->CreatePipelineState(device, desc, iid, out);
+
+    SetEvent(compile_entered);
+    if (WaitForSingleObject(compile_continue, 8000) != WAIT_OBJECT_0)
+        hr = E_ABORT;
+    else if (fail_counted_pipeline)
+        hr = E_FAIL;
+    else
+        hr = host_vtable->CreatePipelineState(device, desc, iid, out);
+    SetEvent(compile_returning);
+    return hr;
+}
+
+static DWORD WINAPI bind_ordinary_mesh(void *context)
+{
+    struct xs_cmd_list *list = context;
+
+    METHOD(list, 61, indirect_fn)(list, NULL, 0, NULL, 0, NULL, 0);
+    return 0;
+}
+
+static int check_mesh_pipeline_readiness(ID3D12Device9 *device, struct xs_cmd_list *list,
+        struct xs_pso *pipeline, bool fail)
+{
+    static ID3D12Device9Vtbl vtable;
+    ULONGLONG deadline;
+    bool ordinary_ready, entered;
+    HANDLE recorder;
+
+    EXPECT((compile_entered = CreateEventW(NULL, TRUE, FALSE, NULL)));
+    EXPECT((compile_continue = CreateEventW(NULL, TRUE, FALSE, NULL)));
+    EXPECT((compile_returning = CreateEventW(NULL, TRUE, FALSE, NULL)));
+    host_vtable = device->lpVtbl;
+    vtable = *host_vtable;
+    vtable.CreatePipelineState = pause_counted_pipeline;
+    paused_root = pipeline->rs->mesh_merge_rs;
+    fail_counted_pipeline = fail;
+    device->lpVtbl = &vtable;
+    METHOD(list, 25, set_root_fn)(list, pipeline);
+    EXPECT((recorder = CreateThread(NULL, 0, bind_ordinary_mesh, list, 0, NULL)));
+    entered = WaitForSingleObject(compile_entered, 8000) == WAIT_OBJECT_0;
+    ordinary_ready = entered && WaitForSingleObject(recorder, 1000) == WAIT_OBJECT_0
+            && list->bound_host_pso && list->bound_host_pso == pipeline->host_pso && pipeline->indirect_read_only
+            && !ReadPointerAcquire((void *const volatile *)&pipeline->mesh_merge_pso);
+    SetEvent(compile_continue);
+    EXPECT(WaitForSingleObject(recorder, 5000) == WAIT_OBJECT_0);
+    EXPECT(entered && WaitForSingleObject(compile_returning, 5000) == WAIT_OBJECT_0);
+    device->lpVtbl = host_vtable;
+    EXPECT(ordinary_ready);
+    puts("Ordinary mesh pipeline bound while the counted pipeline was held in host creation.");
+    if (fail)
+    {
+        bind_ordinary_mesh(list);
+        EXPECT(list->bound_host_pso && list->bound_host_pso == pipeline->host_pso
+                && !ReadPointerAcquire((void *const volatile *)&pipeline->mesh_merge_pso));
+        puts("Ordinary mesh pipeline remained available after counted pipeline creation failed.");
+    }
+    else
+    {
+        deadline = GetTickCount64() + 5000;
+        while (!ReadPointerAcquire((void *const volatile *)&pipeline->mesh_merge_pso) && GetTickCount64() < deadline)
+            Sleep(1);
+        EXPECT(ReadPointerAcquire((void *const volatile *)&pipeline->mesh_merge_pso));
+        puts("Published the counted mesh pipeline after releasing host creation.");
+    }
+    CloseHandle(recorder);
+    CloseHandle(compile_entered);
+    CloseHandle(compile_continue);
+    CloseHandle(compile_returning);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const UINT32 colours[] = {0xff0000ff, 0xff00ff00, 0xffff0000};
@@ -133,7 +218,8 @@ int main(int argc, char **argv)
             || !strcmp(argv[3], "--guest-control")));
     const bool split = guest && !strcmp(argv[3], "--guest-split");
     const bool control = guest && !strcmp(argv[3], "--guest-control");
-    const bool captured = argc == 5 && !strcmp(argv[4], "--materialize");
+    const bool fail_pipeline = argc == 5 && !strcmp(argv[4], "--materialize-fallback");
+    const bool captured = fail_pipeline || (argc == 5 && !strcmp(argv[4], "--materialize"));
     const bool translated = guest || (argc == 4 && !strcmp(argv[3], "--translated"));
     const bool unsupported = argc == 4 && !strcmp(argv[3], "--unsupported");
     const bool time_views = argc == 4 && !strcmp(argv[3], "--time-views");
@@ -234,11 +320,7 @@ int main(int argc, char **argv)
                 (void **)&guest_allocator));
         CHECK(METHOD(scarlett, 12, list_fn)(scarlett, 0, 0, guest_allocator, NULL,
                 GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&guest_list));
-        METHOD(guest_list, 25, set_root_fn)(guest_list, pipeline);
-        METHOD(guest_list, 61, indirect_fn)(guest_list, NULL, 0, NULL, 0, NULL, 0);
-        EXPECT(pipeline->host_pso && pipeline->indirect_read_only && pipeline->mesh_merge_pso);
-        puts("Materialized ordinary and counted mesh pipelines from Scarlett bytecode.");
-        return 0;
+        return check_mesh_pipeline_readiness((ID3D12Device9 *)device, guest_list, pipeline, fail_pipeline);
     }
     EXPECT((backend = GetModuleHandleA("wined3d.dll")));
     EXPECT((create_batch_root = (void *)GetProcAddress(backend, "vkd3d_create_mesh_batch_root_signature")));

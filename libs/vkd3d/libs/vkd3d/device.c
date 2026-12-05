@@ -2140,11 +2140,11 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
             && physical_device_info->shader_draw_parameters_features.shaderDrawParameters
             && descriptor_indexing->shaderUniformTexelBufferArrayNonUniformIndexing
             && descriptor_indexing->descriptorBindingPartiallyBound
-            && vulkan_info->device_limits.maxDrawIndirectCount >= VKD3D_MESH_BATCH_VIEW_COUNT)
+            && vulkan_info->device_limits.maxDrawIndirectCount >= WINE_D3D12_MESH_BATCH_VIEW_COUNT)
     {
         const VkPhysicalDeviceDescriptorIndexingPropertiesEXT *limits = &physical_device_info->descriptor_indexing_properties;
         uint64_t srv_count = (uint64_t)vulkan_info->descriptor_limits.max_srv_descriptor_count
-                + D3D12_MAX_ROOT_COST / 2 + VKD3D_MESH_BATCH_VIEW_COUNT + 1;
+                + D3D12_MAX_ROOT_COST / 2 + WINE_D3D12_MESH_BATCH_VIEW_COUNT + 1;
 
         vulkan_info->mesh_batch = srv_count <= limits->maxPerStageDescriptorUpdateAfterBindSampledImages
                 && srv_count <= limits->maxDescriptorSetUpdateAfterBindSampledImages;

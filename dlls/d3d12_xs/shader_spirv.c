@@ -246,6 +246,7 @@ struct spv_ctx
     struct spv_buf sec_funcs;
     struct spv_buf sec_locals;
     struct spv_buf sec_table_bases;
+    struct spv_buf sec_draw_record;
     struct spv_buf sec_body;
 
     UINT32 glsl_ext_id;
@@ -361,6 +362,11 @@ struct spv_ctx
     UINT32 var_mesh_prim_indices;
     UINT32 var_primitive_probe, t_ptr_primitive_probe;
     const struct xs_primitive_probe *primitive_probe;
+    const struct xs_mesh_batch_shader *mesh_batch;
+    UINT32 draw_index, draw_index_var, draw_index_pointer;
+    UINT32 draw_record_base, draw_record_image, draw_record_words[64];
+    UINT32 draw_root_image, draw_root_size;
+    bool draw_record_invalid;
     UINT32 var_mesh_out[XS_MAX_SIG_ELEMS];
     bool   mesh_out_per_prim[XS_MAX_SIG_ELEMS];
     UINT32 ms_group_lanes;
@@ -2805,9 +2811,46 @@ static UINT32 ensure_push_constants(struct spv_ctx *c, UINT32 min_dwords)
     return c->var_pc;
 }
 
+static UINT32 load_draw_record_word(struct spv_ctx *c, UINT32 word_idx)
+{
+    struct spv_buf saved;
+    UINT32 offset, texel;
+
+    if (word_idx >= c->mesh_batch->record_dwords)
+    {
+        c->draw_record_invalid = true;
+        return const_u32(c, 0);
+    }
+    if (c->draw_record_words[word_idx]) return c->draw_record_words[word_idx];
+
+    saved = c->sec_body;
+    c->sec_body = c->sec_draw_record;
+    if (!c->draw_record_image)
+    {
+        UINT32 var;
+
+        ensure_img_buf_srv_type(c);
+        var = add_global_var(c, c->t_ptr_uc_img_buf_srv, SpvStorageClassUniformConstant);
+        add_decor1(c, var, SpvDecorationDescriptorSet, c->mesh_batch->descriptor_set);
+        add_decor1(c, var, SpvDecorationBinding, 1);
+        if (c->prog->stage == XS_STAGE_MS) add_iface(c, var);
+        c->draw_record_image = emit_load(c, c->t_img_buf_srv, var);
+        c->draw_record_base = emit_binop(c, SpvOpIMul, c->t_u32, c->draw_index,
+                const_u32(c, c->mesh_batch->record_dwords));
+    }
+    offset = emit_binop(c, SpvOpIAdd, c->t_u32, c->draw_record_base, const_u32(c, word_idx));
+    texel = emit_binop(c, SpvOpImageFetch, c->t_v4u32, c->draw_record_image, emit_bitcast(c, c->t_i32, offset));
+    c->draw_record_words[word_idx] = emit_extract(c, c->t_u32, texel, 0);
+    c->sec_draw_record = c->sec_body;
+    c->sec_body = saved;
+    return c->draw_record_words[word_idx];
+}
+
 static UINT32 load_pc_u32(struct spv_ctx *c, UINT32 word_idx)
 {
     UINT32 ptr, c0, cidx;
+
+    if (c->mesh_batch) return load_draw_record_word(c, word_idx);
     ensure_push_constants(c, word_idx + 1);
     c0 = const_u32(c, 0);
     cidx = const_u32(c, word_idx);
@@ -2870,6 +2913,55 @@ static UINT32 get_root_var(struct spv_ctx *c, UINT32 binding, UINT32 type_kind)
     c->root_vars[binding].var_id = var_id;
     c->root_vars[binding].type_kind = type_kind;
     return var_id;
+}
+
+static UINT32 load_draw_root_srv(struct spv_ctx *c, UINT32 index)
+{
+    UINT32 in_bounds, texel;
+
+    if (!c->draw_root_image)
+    {
+        UINT32 length = const_u32(c, WINE_D3D12_MESH_BATCH_VIEW_COUNT);
+        UINT32 array = alloc_id(c), pointer = alloc_id(c), var, view;
+        struct spv_buf saved = c->sec_body;
+
+        ensure_img_buf_srv_type(c);
+        spv_op(&c->sec_types, SpvOpTypeArray, 4);
+        spv_put(&c->sec_types, array);
+        spv_put(&c->sec_types, c->t_img_buf_srv);
+        spv_put(&c->sec_types, length);
+        spv_op(&c->sec_types, SpvOpTypePointer, 4);
+        spv_put(&c->sec_types, pointer);
+        spv_put(&c->sec_types, SpvStorageClassUniformConstant);
+        spv_put(&c->sec_types, array);
+        var = add_global_var(c, pointer, SpvStorageClassUniformConstant);
+        if (c->prog->stage == XS_STAGE_MS) add_iface(c, var);
+        add_decor1(c, var, SpvDecorationDescriptorSet, c->mesh_batch->descriptor_set);
+        add_decor1(c, var, SpvDecorationBinding, 0);
+
+        c->sec_body = c->sec_draw_record;
+        view = alloc_id(c);
+        spv_op(&c->sec_body, SpvOpAccessChain, 5);
+        spv_put(&c->sec_body, c->t_ptr_uc_img_buf_srv);
+        spv_put(&c->sec_body, view);
+        spv_put(&c->sec_body, var);
+        spv_put(&c->sec_body, c->draw_index);
+        c->draw_root_image = emit_load(c, c->t_img_buf_srv, view);
+        add_decor(c, view, SpvDecorationNonUniform);
+        add_decor(c, c->draw_root_image, SpvDecorationNonUniform);
+        c->draw_root_size = emit_unop(c, SpvOpImageQuerySize, c->t_u32, c->draw_root_image);
+        c->sec_draw_record = c->sec_body;
+        c->sec_body = saved;
+        c->used_image_query = true;
+        c->used_descriptor_indexing = true;
+    }
+
+    /* Update-after-bind descriptors do not necessarily have robust reads.
+     * Index zero is safe for a real view and reads zero for a null view. */
+    in_bounds = emit_binop(c, SpvOpULessThan, c->t_bool, emit_bitcast(c, c->t_u32, index), c->draw_root_size);
+    index = emit_triop(c, SpvOpSelect, c->t_i32, in_bounds, index, emit_bitcast(c, c->t_i32, const_u32(c, 0)));
+    texel = emit_binop(c, SpvOpImageFetch, c->t_v4u32, c->draw_root_image, index);
+    return emit_triop(c, SpvOpSelect, c->t_u32, in_bounds, emit_extract(c, c->t_u32, texel, 0), const_u32(c, 0));
 }
 
 static void ensure_img_buf_srv_type(struct spv_ctx *c);
@@ -3317,7 +3409,10 @@ static UINT32 emit_buffer_read_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_o
     /* Root SRV binding (only when provenance explicitly identifies a root SRV) */
     if (p && p->kind == PROV_ROOT_SRV)
     {
-        UINT32 srv = get_root_var(c, p->binding, 0);
+        UINT32 srv;
+
+        if (c->mesh_batch && !p->binding) return load_draw_root_srv(c, idx_i32);
+        srv = get_root_var(c, p->binding, 0);
         if (srv)
         {
             UINT32 img = emit_load(c, c->t_img_buf_srv, srv);
@@ -11762,6 +11857,47 @@ static void declare_vs_distance_outputs(struct spv_ctx *c)
     }
 }
 
+static void init_draw_record(struct spv_ctx *c)
+{
+    UINT32 input = add_global_var(c, c->t_ptr_in_u32, SpvStorageClassInput);
+    struct spv_buf saved = c->sec_body;
+
+    if (c->prog->stage == XS_STAGE_MS)
+        add_decor1(c, input, SpvDecorationBuiltIn, SpvBuiltInDrawIndex);
+    else
+    {
+        c->draw_index_var = input;
+        add_decor(c, input, SpvDecorationPerPrimitiveEXT);
+        add_decor(c, input, SpvDecorationFlat);
+    }
+    c->sec_body = c->sec_draw_record;
+    c->draw_index = emit_load(c, c->t_u32, input);
+    c->sec_draw_record = c->sec_body;
+    c->sec_body = saved;
+}
+
+static void init_mesh_draw_index_output(struct spv_ctx *c, UINT32 max_prims)
+{
+    UINT32 array = alloc_id(c), pointer = alloc_id(c);
+
+    spv_op(&c->sec_types, SpvOpTypeArray, 4);
+    spv_put(&c->sec_types, array);
+    spv_put(&c->sec_types, c->t_u32);
+    spv_put(&c->sec_types, max_prims);
+    spv_op(&c->sec_types, SpvOpTypePointer, 4);
+    spv_put(&c->sec_types, pointer);
+    spv_put(&c->sec_types, SpvStorageClassOutput);
+    spv_put(&c->sec_types, array);
+    c->draw_index_pointer = alloc_id(c);
+    spv_op(&c->sec_types, SpvOpTypePointer, 4);
+    spv_put(&c->sec_types, c->draw_index_pointer);
+    spv_put(&c->sec_types, SpvStorageClassOutput);
+    spv_put(&c->sec_types, c->t_u32);
+    c->draw_index_var = add_global_var(c, pointer, SpvStorageClassOutput);
+    add_decor(c, c->draw_index_var, SpvDecorationPerPrimitiveEXT);
+    c->mesh_prim_locs++;
+}
+
 static void seed_stage_and_abi(struct spv_ctx *c)
 {
     const struct xs_fssm_program *p = c->prog;
@@ -12312,6 +12448,8 @@ static void seed_stage_and_abi(struct spv_ctx *c)
         spv_put(&c->sec_types, t_ptr_pi_arr); spv_put(&c->sec_types, SpvStorageClassOutput); spv_put(&c->sec_types, t_pi_arr);
         c->var_mesh_prim_indices = add_global_var(c, t_ptr_pi_arr, SpvStorageClassOutput);
         add_decor1(c, c->var_mesh_prim_indices, SpvDecorationBuiltIn, SpvBuiltInPrimitiveTriangleIndicesEXT);
+        if (c->mesh_batch && c->mesh_batch->index_location != UINT_MAX)
+            init_mesh_draw_index_output(c, c_max_p);
         if (c->primitive_probe)
         {
             UINT32 arr = alloc_id(c), ptr = alloc_id(c);
@@ -12412,6 +12550,16 @@ static void seed_stage_and_abi(struct spv_ctx *c)
             spv_put(&c->sec_body, c->t_ptr_out_v3u32); spv_put(&c->sec_body, ptr);
             spv_put(&c->sec_body, c->var_mesh_prim_indices); spv_put(&c->sec_body, idx);
             emit_store(c, ptr, def_tri);
+            if (c->draw_index_var)
+            {
+                ptr = alloc_id(c);
+                spv_op(&c->sec_body, SpvOpAccessChain, 5);
+                spv_put(&c->sec_body, c->draw_index_pointer);
+                spv_put(&c->sec_body, ptr);
+                spv_put(&c->sec_body, c->draw_index_var);
+                spv_put(&c->sec_body, idx);
+                emit_store(c, ptr, c->draw_index);
+            }
             spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_e);
             spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_e);
         }
@@ -14022,8 +14170,9 @@ static void select_packed_ps_inputs(struct spv_ctx *c, const struct xs_gfx10_ins
     }
 }
 
-bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struct xs_root_sig *rs,
-        UINT32 a8_rt_mask, const struct xs_primitive_probe *probe, struct xs_spirv_result *out)
+static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, const struct xs_root_sig *rs,
+        UINT32 a8_rt_mask, const struct xs_primitive_probe *probe, const struct xs_mesh_batch_shader *batch,
+        struct xs_spirv_result *out)
 {
     struct spv_ctx *c;
     struct xs_gfx10_inst *insts = NULL;
@@ -14039,6 +14188,12 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
     memset(out, 0, sizeof(*out));
     if (probe && ((prog->stage != XS_STAGE_MS && prog->stage != XS_STAGE_PS)
             || probe->base_sgpr >= MAX_SGPRS || probe->draw_sgpr >= MAX_SGPRS))
+        return false;
+    if (batch && (!rs || prog->is_pc_dxbc || prog->is_raw_spirv || (prog->stage != XS_STAGE_MS && prog->stage != XS_STAGE_PS)
+            || (batch->index_location >= XS_MAX_SIG_ELEMS
+                && (prog->stage != XS_STAGE_MS || batch->index_location != UINT_MAX))
+            || batch->descriptor_set != rs->vk_set_count + 3
+            || !batch->record_dwords || batch->record_dwords > ARRAY_SIZE(c->draw_record_words)))
         return false;
 
     c = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*c));
@@ -14111,8 +14266,10 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
     /* Initialize SPIR-V builder */
     c->prog = prog;
     c->primitive_probe = probe;
+    c->mesh_batch = batch;
     c->diag_tag = xs_cur_shader_tag;
     c->diag_on = xs_shader_diag_enabled(c->diag_tag);
+    if (batch && c->diag_on) goto done;
     c->rs = rs;
     c->code_end_dw = pc;
     c->next_id = 1;
@@ -14302,6 +14459,7 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
                 c->diag_tag);
 
     init_core_types(c);
+    if (batch) init_draw_record(c);
     seed_stage_and_abi(c);
     if (probe && !c->var_primitive_probe) goto done;
 
@@ -14420,7 +14578,18 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
         HeapFree(GetProcessHeap(), 0, be_dst);
     }
 
-    if (!hoist_shared_table_slots(c)) goto done;
+    if (!hoist_shared_table_slots(c) || c->draw_record_invalid) goto done;
+    if (c->draw_index_var)
+    {
+        /* Verify linkage against the emitted locations, including remapped
+         * pixel inputs and packed mesh outputs. */
+        for (i = 0; i < c->sec_decor.count; i += c->sec_decor.data[i] >> 16)
+            if (c->sec_decor.data[i] == ((4u << 16) | SpvOpDecorate)
+                    && c->sec_decor.data[i + 2] == SpvDecorationLocation
+                    && c->sec_decor.data[i + 3] == batch->index_location)
+                goto done;
+        add_decor1(c, c->draw_index_var, SpvDecorationLocation, batch->index_location);
+    }
 
     /* Emit ALL Capabilities first, THEN ALL Extensions (strict SPIR-V section order!) */
     add_cap(c, SpvCapabilityShader);
@@ -14472,8 +14641,10 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
         add_cap(c, SpvCapabilityUniformTexelBufferArrayNonUniformIndexing);
         add_cap(c, SpvCapabilityStorageTexelBufferArrayNonUniformIndexing);
     }
-    if (prog->stage == XS_STAGE_MS)
+    if (prog->stage == XS_STAGE_MS || batch)
         add_cap(c, SpvCapabilityMeshShadingEXT);
+    if (batch && prog->stage == XS_STAGE_MS)
+        add_cap(c, SpvCapabilityDrawParameters);
     if (c->var_barycentric)
         add_cap(c, SpvCapabilityFragmentBarycentricKHR);
     if (prog->stage == XS_STAGE_PS && c->var_primitive_probe)
@@ -14491,9 +14662,10 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
         add_ext(c, "SPV_KHR_fragment_shader_barycentric");
     if (c->used_descriptor_indexing)
         add_ext(c, "SPV_EXT_descriptor_indexing");
+    if (prog->stage == XS_STAGE_MS || batch)
+        add_ext(c, "SPV_EXT_mesh_shader");
     if (prog->stage == XS_STAGE_MS)
     {
-        add_ext(c, "SPV_EXT_mesh_shader");
         /* SPIR-V 1.4 requires all statically referenced global variables in OpEntryPoint */
         add_iface(c, c->var_pc);
         add_iface(c, c->lds_var);
@@ -14526,6 +14698,14 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
             if (c->root_vars[i].used) add_iface(c, c->root_vars[i].var_id);
         for (i = 0; i < 64; ++i)
             if (c->var_static_samplers[i]) add_iface(c, c->var_static_samplers[i]);
+    }
+    else if (batch)
+    {
+        /* PerPrimitiveEXT also moves this fragment shader to SPIR-V 1.4.
+         * Include its globals as well as the ordinary input and output IDs. */
+        for (i = 0; i < c->sec_types.count; i += c->sec_types.data[i] >> 16)
+            if ((c->sec_types.data[i] & 0xffffu) == SpvOpVariable)
+                add_iface(c, c->sec_types.data[i + 2]);
     }
 
     /* Emit ExtInstImport, MemoryModel, EntryPoint, ExecutionModes */
@@ -14643,10 +14823,10 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
     spv_put(&fn_hdr, entry_lbl);
 
     /* Final assembly */
-    spv_ver = (prog->stage == XS_STAGE_MS) ? 0x00010400u : 0x00010300u;
+    spv_ver = (prog->stage == XS_STAGE_MS || batch) ? 0x00010400u : 0x00010300u;
     total_words = 5u + c->sec_caps.count + c->sec_entry.count + c->sec_decor.count
             + c->sec_types.count + c->sec_funcs.count + fn_hdr.count + c->sec_locals.count
-            + c->sec_table_bases.count + c->sec_body.count + 1u;
+            + c->sec_draw_record.count + c->sec_table_bases.count + c->sec_body.count + 1u;
 
     words = HeapAlloc(GetProcessHeap(), 0, total_words * sizeof(UINT32));
     if (words)
@@ -14664,6 +14844,11 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
         if (c->sec_funcs.count)  { memcpy(words + pos, c->sec_funcs.data,  c->sec_funcs.count * 4);  pos += c->sec_funcs.count; }
         if (fn_hdr.count)        { memcpy(words + pos, fn_hdr.data,        fn_hdr.count * 4);        pos += fn_hdr.count; }
         if (c->sec_locals.count) { memcpy(words + pos, c->sec_locals.data, c->sec_locals.count * 4); pos += c->sec_locals.count; }
+        if (c->sec_draw_record.count)
+        {
+            memcpy(words + pos, c->sec_draw_record.data, c->sec_draw_record.count * 4);
+            pos += c->sec_draw_record.count;
+        }
         if (c->sec_table_bases.count)
         {
             memcpy(words + pos, c->sec_table_bases.data, c->sec_table_bases.count * 4);
@@ -14701,6 +14886,7 @@ done:
     spv_buf_free(&c->sec_types);
     spv_buf_free(&c->sec_funcs);
     spv_buf_free(&c->sec_locals);
+    spv_buf_free(&c->sec_draw_record);
     spv_buf_free(&c->sec_table_bases);
     spv_buf_free(&c->sec_body);
     HeapFree(GetProcessHeap(), 0, bb_lbls);
@@ -14708,6 +14894,18 @@ done:
     HeapFree(GetProcessHeap(), 0, insts);
     HeapFree(GetProcessHeap(), 0, c);
     return out->words != NULL;
+}
+
+bool xs_spirv_compile_mesh_batch(const struct xs_fssm_program *prog, const struct xs_root_sig *rs,
+        UINT32 a8_rt_mask, const struct xs_mesh_batch_shader *batch, struct xs_spirv_result *out)
+{
+    return batch && xs_spirv_compile_fssm_internal(prog, rs, a8_rt_mask, NULL, batch, out);
+}
+
+bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struct xs_root_sig *rs,
+        UINT32 a8_rt_mask, const struct xs_primitive_probe *probe, struct xs_spirv_result *out)
+{
+    return xs_spirv_compile_fssm_internal(prog, rs, a8_rt_mask, probe, NULL, out);
 }
 
 bool xs_spirv_compile_fssm(const struct xs_fssm_program *prog, const struct xs_root_sig *rs,

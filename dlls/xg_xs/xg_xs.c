@@ -162,7 +162,7 @@ static HRESULT __cdecl xg_CopyIntoSubresource(struct xg_computer *c, void *tiled
     if (plane >= c->layout.Planes)
         return E_INVALIDARG;
     return xg_copy_subresource(&c->layout.Plane[plane], &c->swiz[plane], tiled_base,
-            subresource, (void *)linear_data, row_pitch, slice_pitch, false, 0, ~0u, 0, 0);
+            subresource, (void *)linear_data, row_pitch, slice_pitch, false, 0, ~0u, 0, 0, 0);
 }
 
 static HRESULT __cdecl xg_CopyFromSubresource(struct xg_computer *c, void *linear_data, UINT32 plane,
@@ -171,7 +171,7 @@ static HRESULT __cdecl xg_CopyFromSubresource(struct xg_computer *c, void *linea
     if (plane >= c->layout.Planes)
         return E_INVALIDARG;
     return xg_copy_subresource(&c->layout.Plane[plane], &c->swiz[plane], (void *)tiled_base,
-            subresource, linear_data, row_pitch, slice_pitch, true, 0, ~0u, 0, 0);
+            subresource, linear_data, row_pitch, slice_pitch, true, 0, ~0u, 0, 0, 0);
 }
 
 /* Row coordinates are in elements, including block rows for BC formats.
@@ -190,38 +190,83 @@ HRESULT CDECL XGWineCopyTextureRows(struct xg_computer *c, void *linear_data, UI
     if (rows != mip->HeightElements || row_pitch < (UINT64)mip->WidthElements * swiz->bpe)
         return E_INVALIDARG;
     return xg_copy_subresource(plane, swiz, (void *)tiled_base, subresource, linear_data,
-            row_pitch, 0, true, first, end, 0, 0);
+            row_pitch, 0, true, first, end, 0, 0, 0);
 }
 
-/* A standard 2D mip has its own tiled span. Keep the original subresource
- * index for the slice XOR when reading a standalone snapshot of that span. */
-HRESULT CDECL XGWineCopyTextureSpan(struct xg_computer *c, void *linear_data, UINT32 subresource,
-        const void *tiled_data, UINT64 origin, UINT64 size, UINT32 row_pitch, UINT32 rows)
+static const XG_MIPLEVEL_LAYOUT *xg_standard_mip_span(const struct xg_computer *c, UINT32 subresource,
+        UINT64 *base, UINT64 *pitch, UINT64 *row_bytes)
 {
     const XG_PLANE_LAYOUT *plane = &c->layout.Plane[0];
     const struct xg_plane_swizzle *swiz = &c->swiz[0];
     const XG_MIPLEVEL_LAYOUT *mip;
     UINT32 slice, level;
-    UINT64 cols, tile_rows, pitch;
+    UINT64 cols, pitch_tiles;
 
     if (c->layout.Planes != 1 || swiz->dim != XG_RESOURCE_DIMENSION_TEXTURE2D || !swiz->mips
             || !swiz->block_log2 || !swiz->tile_w || !swiz->tile_h || swiz->thick || swiz->samples != 1)
-        return E_INVALIDARG;
+        return NULL;
     slice = subresource / swiz->mips;
-    if (slice >= swiz->depth_or_array) return E_INVALIDARG;
+    if (slice >= swiz->depth_or_array) return NULL;
     level = subresource % swiz->mips;
     mip = &plane->MipLayout[level];
     cols = ((UINT64)mip->WidthElements + swiz->tile_w - 1) / swiz->tile_w;
-    tile_rows = ((UINT64)mip->HeightElements + swiz->tile_h - 1) / swiz->tile_h;
-    pitch = mip->PaddedWidthElements / swiz->tile_w;
-    if (mip->IsMipTail || swiz->mip_tail_x[level] || swiz->mip_tail_y[level] || !cols || !tile_rows || cols > pitch
-            || (tile_rows - 1) * pitch + cols > (size >> swiz->block_log2)
-            || rows != mip->HeightElements || row_pitch < (UINT64)mip->WidthElements * swiz->bpe
-            || origin != swiz->base_offset + (UINT64)slice * swiz->slice_size + mip->OffsetBytes
-            || !mip->Slice2DSizeBytes || size < mip->Slice2DSizeBytes)
+    pitch_tiles = mip->PaddedWidthElements / swiz->tile_w;
+    if (mip->IsMipTail || swiz->mip_tail_x[level] || swiz->mip_tail_y[level] || !cols
+            || !mip->HeightElements || cols > pitch_tiles || !mip->Slice2DSizeBytes)
+        return NULL;
+    *base = swiz->base_offset + (UINT64)slice * swiz->slice_size + mip->OffsetBytes;
+    *pitch = pitch_tiles << swiz->block_log2;
+    *row_bytes = cols << swiz->block_log2;
+    return mip;
+}
+
+HRESULT CDECL XGWineGetTextureBandLayout(struct xg_computer *c, UINT32 subresource, UINT64 origin, UINT64 size,
+        UINT32 rows, UINT32 *band_rows, UINT32 *block_height, UINT64 *band_bytes)
+{
+    const struct xg_plane_swizzle *swiz = &c->swiz[0];
+    const XG_MIPLEVEL_LAYOUT *mip;
+    UINT64 base, pitch, row_bytes;
+
+    if (!(mip = xg_standard_mip_span(c, subresource, &base, &pitch, &row_bytes)) || origin != base || rows != mip->HeightElements
+            || size < mip->Slice2DSizeBytes || (UINT64)((mip->HeightElements - 1) / swiz->tile_h) * pitch + row_bytes > size)
         return E_INVALIDARG;
-    return xg_copy_subresource(plane, swiz, (void *)tiled_data, subresource, linear_data,
-            row_pitch, 0, true, 0, rows, origin, size);
+    *band_rows = swiz->tile_h;
+    *block_height = swiz->block_texels;
+    *band_bytes = pitch;
+    return S_OK;
+}
+
+/* A standard mip has its own tiled span. Keep the subresource index and
+ * original row coordinates so the snapshot uses the same slice and row XOR. */
+HRESULT CDECL XGWineCopyTextureBand(struct xg_computer *c, void *linear_data, UINT32 subresource,
+        const void *tiled_data, UINT64 origin, UINT64 size, UINT32 row_pitch, UINT32 first, UINT32 end)
+{
+    const struct xg_plane_swizzle *swiz = &c->swiz[0];
+    const XG_MIPLEVEL_LAYOUT *mip;
+    UINT64 base, pitch, row_bytes;
+
+    if (!(mip = xg_standard_mip_span(c, subresource, &base, &pitch, &row_bytes)) || first >= end
+            || end > mip->HeightElements || first % swiz->tile_h
+            || (end < mip->HeightElements && end % swiz->tile_h)
+            || origin != base + (UINT64)(first / swiz->tile_h) * pitch
+            || (UINT64)((end - 1 - first) / swiz->tile_h) * pitch + row_bytes > size
+            || row_pitch < (UINT64)mip->WidthElements * swiz->bpe)
+        return E_INVALIDARG;
+    return xg_copy_subresource(&c->layout.Plane[0], swiz, (void *)tiled_data, subresource, linear_data,
+            row_pitch, 0, true, first, end, first, origin, size);
+}
+
+HRESULT CDECL XGWineCopyTextureSpan(struct xg_computer *c, void *linear_data, UINT32 subresource,
+        const void *tiled_data, UINT64 origin, UINT64 size, UINT32 row_pitch, UINT32 rows)
+{
+    UINT32 band_rows, block_height;
+    UINT64 band_bytes;
+
+    if (FAILED(XGWineGetTextureBandLayout(c, subresource, origin, size, rows, &band_rows, &block_height, &band_bytes))
+            || row_pitch < (UINT64)c->layout.Plane[0].MipLayout[subresource % c->swiz[0].mips].WidthElements * c->swiz[0].bpe)
+        return E_INVALIDARG;
+    return xg_copy_subresource(&c->layout.Plane[0], &c->swiz[0], (void *)tiled_data, subresource, linear_data,
+            row_pitch, 0, true, 0, rows, 0, origin, size);
 }
 
 static HRESULT __cdecl xg_GetResourceTiling(struct xg_computer *c,

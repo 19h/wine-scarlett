@@ -28,3 +28,5 @@
 @  cdecl XGWineGetDetileParams(ptr ptr)
 @  cdecl XGWineCopyTextureRows(ptr ptr long ptr long long long long)
 @  cdecl XGWineCopyTextureSpan(ptr ptr long ptr int64 int64 long long)
+@  cdecl XGWineGetTextureBandLayout(ptr long int64 int64 long ptr ptr ptr)
+@  cdecl XGWineCopyTextureBand(ptr ptr long ptr int64 int64 long long long)

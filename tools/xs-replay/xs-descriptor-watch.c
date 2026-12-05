@@ -522,7 +522,7 @@ static int remap_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_que
 static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue, struct xs_cmd_list *list,
         ID3D12Fence *fence, HANDLE done, const char *mode)
 {
-    enum { BUFFERS = 2048, MEASURED = 64, FIRST = 8 };
+    enum { BUFFERS = 2048, MEASURED = 64, FIRST = 8, SAMPLES = 8 };
     const bool protection_churn = !strcmp(mode, "--placed-churn");
     const bool resource_churn = !strcmp(mode, "--placed-resource-churn");
     const bool overlapping = !strcmp(mode, "--placed-overlapping");
@@ -530,11 +530,13 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     const bool residency_churn = !strcmp(mode, "--placed-residency-churn");
     const bool covered_churn = residency_churn || !strcmp(mode, "--placed-covered-churn");
     const bool fragmented = gap_churn || !strcmp(mode, "--placed-fragmented");
+    const bool separated_dense = !strcmp(mode, "--placed-separated-dense");
+    const bool separated = separated_dense || !strcmp(mode, "--placed-separated");
     const bool compute = !strcmp(mode, "--placed-publish-compute");
     const bool burst = !strcmp(mode, "--placed-publish-burst");
     const bool publish = compute || burst || !strcmp(mode, "--placed-publish") || !strcmp(mode, "--placed-publish-copy");
     const unsigned int count = burst ? 35 : publish ? 144 : BUFFERS;
-    const UINT32 stride = fragmented ? 2 * PAGE : PAGE;
+    const UINT32 stride = separated ? 512 * 1024 : fragmented ? 2 * PAGE : PAGE;
     const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = PAGE,
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
             .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
@@ -551,11 +553,26 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     bool probe_supported = true;
     UINT64 ticks = 0;
     UINT32 first_value = 0;
-    BYTE *data;
+    UINT32 sampled_values[SAMPLES] = {0};
+    BYTE *data, *gap_watch = NULL;
     UINT32 *actual;
 
     EXPECT(QueryPerformanceFrequency(&frequency));
-    EXPECT((data = VirtualAlloc(NULL, count * stride + PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)));
+    if (separated)
+    {
+        EXPECT((data = VirtualAlloc(NULL, (SIZE_T)count * stride, MEM_RESERVE, PAGE_NOACCESS)));
+        EXPECT(VirtualFree(data, 0, MEM_RELEASE));
+        for (i = 0; i < count; ++i)
+        {
+            BYTE *address = data + (SIZE_T)i * stride;
+
+            EXPECT(VirtualAlloc(address, PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) == address);
+        }
+        EXPECT((gap_watch = VirtualAlloc(data + 5 * stride + stride / 2, PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)));
+    }
+    else
+        EXPECT((data = VirtualAlloc(NULL, count * stride + PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)));
     if (overlapping)
     {
         copy_desc.Width = BUFFERS * PAGE;
@@ -567,7 +584,7 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     for (i = 0; i < count; ++i)
         CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)(data + i * stride), &desc, D3D12_RESOURCE_STATE_COMMON,
                 NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&resources[i]));
-    copy_desc.Width = (publish ? count : 2) * sizeof(*actual);
+    copy_desc.Width = (publish ? count : separated ? SAMPLES : 2) * sizeof(*actual);
     CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &readback, 0, &copy_desc,
             D3D12_RESOURCE_STATE_COPY_DEST, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&result));
     CHECK(ID3D12Resource_Map(result, 0, NULL, (void **)&actual));
@@ -585,6 +602,10 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
             ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, i * sizeof(*actual),
                     resources[i]->host_res, 0, sizeof(*actual));
         }
+    else if (separated)
+        for (i = 0; i < SAMPLES; ++i)
+            ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, i * sizeof(*actual),
+                    resources[(i + 1) * count / SAMPLES - 1]->host_res, 0, sizeof(*actual));
     else
         ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, 0,
                 resources[count - 1]->host_res, 0, sizeof(*actual));
@@ -618,6 +639,19 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
                     NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&unrelated));
         if (publish)
             for (j = 0; j < count; ++j) *(UINT32 *)(data + j * stride) = (j + 1) << 16 | (i + 1);
+        else if (separated)
+        {
+            if (separated_dense)
+                for (j = 0; j < count; ++j) *(UINT32 *)(data + (SIZE_T)j * stride) = i + 1;
+            for (j = 0; j < SAMPLES; ++j)
+                if (!i || separated_dense || ((i + j) & 1))
+                {
+                    sampled_values[j] = i + 1;
+                    if (!separated_dense)
+                        *(UINT32 *)(data + ((j + 1) * count / SAMPLES - 1) * (SIZE_T)stride) = i + 1;
+                }
+            gap_watch[0] = i + 1;
+        }
         else
             data[(count - 1) * stride] = i;
         QueryPerformanceCounter(&before);
@@ -629,6 +663,16 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
         EXPECT(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
         if (publish)
             for (j = 0; j < count; ++j) EXPECT(actual[j] == ((j + 1) << 16 | (i + 1)));
+        else if (separated)
+        {
+            ULONG_PTR dirty_count = 1;
+            void *dirty;
+            DWORD gran;
+
+            for (j = 0; j < SAMPLES; ++j) EXPECT(actual[j] == sampled_values[j]);
+            EXPECT(!GetWriteWatch(WRITE_WATCH_FLAG_RESET, gap_watch, PAGE, &dirty, &dirty_count, &gran)
+                    && dirty_count == 1 && dirty == gap_watch);
+        }
         else
             EXPECT(actual[0] == i && (!cover || actual[1] == i));
         if (covered_churn) EXPECT(actual[1] == first_value);
@@ -648,6 +692,7 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
             resource_churn ? " with resource churn" : protection_churn ? " with protection churn"
             : overlapping ? " with overlapping buffers" : gap_churn ? " with gap protection churn"
             : residency_churn ? " with changing residency" : covered_churn ? " with covered protection churn"
+            : separated_dense ? " in separate reservations with dense writes" : separated ? " in separate reservations"
             : fragmented ? " on separated pages"
             : publish ? " with every buffer updated and read back" : "");
     if (probe_supported) printf(", %u of %u envelope probes unchanged\n", unchanged, MEASURED);
@@ -673,7 +718,12 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     ID3D12Resource_Release(result);
     if (cover) IUnknown_Release((IUnknown *)cover);
     for (i = 0; i < count; ++i) IUnknown_Release((IUnknown *)resources[i]);
-    EXPECT(VirtualFree(data, 0, MEM_RELEASE));
+    if (separated)
+    {
+        for (i = 0; i < count; ++i) EXPECT(VirtualFree(data + (SIZE_T)i * stride, 0, MEM_RELEASE));
+        EXPECT(VirtualFree(gap_watch, 0, MEM_RELEASE));
+    }
+    else EXPECT(VirtualFree(data, 0, MEM_RELEASE));
     free(probe);
     return 0;
 }
@@ -900,6 +950,7 @@ int main(int argc, char **argv)
             || !strcmp(argv[1], "--placed-resource-churn") || !strcmp(argv[1], "--placed-gap-churn")
             || !strcmp(argv[1], "--placed-covered-churn") || !strcmp(argv[1], "--placed-residency-churn")
             || !strcmp(argv[1], "--placed-overlapping") || !strcmp(argv[1], "--placed-fragmented")
+            || !strcmp(argv[1], "--placed-separated") || !strcmp(argv[1], "--placed-separated-dense")
             || !strcmp(argv[1], "--placed-timing") || !strcmp(argv[1], "--placed-publish")
             || !strcmp(argv[1], "--placed-publish-burst")));
     const bool overlap = argc == 2 && !strcmp(argv[1], "--overlap");

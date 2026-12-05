@@ -3338,8 +3338,7 @@ static void WINAPI xs_cl_SetComputeRootSRV(struct xs_cmd_list *cl, UINT idx, D3D
 {
     D3D12_GPU_VIRTUAL_ADDRESS hva;
     if (xs_cl_left_out_builder_bound(cl)) return;
-    xs_raw_va_mirror(cl->dev, va);
-    hva = xs_va_to_host(cl->dev, va);
+    hva = xs_va_to_host_root_view(cl->dev, va, false);
     xs_rec_cl = cl;
     record_user_data_u64(cl->cur_cmp_rs, cl->cmp_user_data, &cl->cmp_ud_dirty, idx, hva);
     if (idx < 64) { cl->cmp_root_kind[idx] = 4; cl->cmp_root_val[idx] = hva; }
@@ -3350,8 +3349,7 @@ static void WINAPI xs_cl_SetGraphicsRootSRV(struct xs_cmd_list *cl, UINT idx, D3
 {
     D3D12_GPU_VIRTUAL_ADDRESS hva;
     xs_rec_cl = cl;
-    xs_raw_va_mirror(cl->dev, va);
-    hva = xs_va_to_host(cl->dev, va);
+    hva = xs_va_to_host_root_view(cl->dev, va, false);
     xs_cl_cmd_mark(cl, "SetGraphicsRootSRV");
     if (XS_GETENV("XS_ROOTSRV_LOG"))
     {
@@ -3384,8 +3382,7 @@ static void WINAPI xs_cl_SetComputeRootUAV(struct xs_cmd_list *cl, UINT idx, D3D
 {
     D3D12_GPU_VIRTUAL_ADDRESS hva;
     if (xs_cl_left_out_builder_bound(cl)) return;
-    xs_raw_va_mirror(cl->dev, va);
-    hva = xs_va_to_host_uav(cl->dev, va);
+    hva = xs_va_to_host_root_view(cl->dev, va, true);
     xs_rec_cl = cl;
     record_user_data_u64(cl->cur_cmp_rs, cl->cmp_user_data, &cl->cmp_ud_dirty, idx, hva);
     if (idx < 64) { cl->cmp_root_kind[idx] = 5; cl->cmp_root_val[idx] = hva; }
@@ -3395,8 +3392,7 @@ static void WINAPI xs_cl_SetComputeRootUAV(struct xs_cmd_list *cl, UINT idx, D3D
 static void WINAPI xs_cl_SetGraphicsRootUAV(struct xs_cmd_list *cl, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va)
 {
     D3D12_GPU_VIRTUAL_ADDRESS hva;
-    xs_raw_va_mirror(cl->dev, va);
-    hva = xs_va_to_host_uav(cl->dev, va);
+    hva = xs_va_to_host_root_view(cl->dev, va, true);
     xs_rec_cl = cl;
     record_user_data_u64(cl->cur_gfx_rs, cl->gfx_user_data, &cl->gfx_ud_dirty, idx, hva);
     if (idx < 64) { cl->gfx_root_kind[idx] = 5; cl->gfx_root_val[idx] = hva; }

@@ -19,6 +19,9 @@ typedef HRESULT (WINAPI *reset_fn)(void *, void *, void *);
 typedef HRESULT (WINAPI *heap_fn)(void *, const D3D12_DESCRIPTOR_HEAP_DESC *, REFIID, void **);
 typedef HRESULT (WINAPI *placed_fn)(void *, UINT64, const D3D12_RESOURCE_DESC *,
         D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE *, REFIID, void **);
+typedef HRESULT (WINAPI *committed_fn)(void *, const D3D12_HEAP_PROPERTIES *, D3D12_HEAP_FLAGS,
+        const D3D12_RESOURCE_DESC *, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE *, REFIID, void **);
+typedef void (WINAPI *srv_fn)(void *, void *, const D3D12_SHADER_RESOURCE_VIEW_DESC *, D3D12_CPU_DESCRIPTOR_HANDLE);
 typedef HRESULT (WINAPI *root_fn)(void *, UINT, const void *, SIZE_T, REFIID, void **);
 typedef void (WINAPI *set_heaps_fn)(void *, UINT, void *const *);
 typedef void (WINAPI *set_root_fn)(void *, void *);
@@ -294,6 +297,101 @@ static int read_layout_pair(bool timing)
     return 0;
 }
 
+static void *paged_host_view(const struct xs_desc_heap *heap, UINT32 slot)
+{
+    UINT32 page = heap->ring_pt[slot >> XS_DESC_PAGE_SHIFT];
+    UINT32 index = (page << XS_DESC_PAGE_SHIFT) | (slot & ((1u << XS_DESC_PAGE_SHIFT) - 1));
+    void *view;
+
+    if (!page) return NULL;
+    memcpy(&view, (const void *)(heap->host_cpu_start.ptr + (SIZE_T)index * heap->host_inc), sizeof(view));
+    return view;
+}
+
+static int paged_texture_tables(HMODULE dll, struct xs_cmd_list *list, struct xs_desc_heap *heap,
+        UINT32 base, UINT32 count, bool identity)
+{
+    const UINT32 page_size = 1u << XS_DESC_PAGE_SHIFT, first_page = base >> XS_DESC_PAGE_SHIFT;
+    const UINT32 last_page = (base + count - 1) >> XS_DESC_PAGE_SHIFT;
+    const D3D12_RESOURCE_DESC desc = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 4, 4, 1, 1,
+            DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, 0};
+    const D3D12_HEAP_PROPERTIES props = {D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1};
+    const D3D12_SHADER_RESOURCE_VIEW_DESC view = {.Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+            .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D, .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            .Texture2D.MipLevels = 1};
+    struct xs_device *device = heap->dev;
+    D3D12_GPU_DESCRIPTOR_HANDLE table = {(UINT_PTR)heap->shadow_cpu + (SIZE_T)base * heap->xbox_inc};
+    D3D12_CPU_DESCRIPTOR_HANDLE empty = {(UINT_PTR)heap->shadow_cpu};
+    struct xs_resource *textures[2];
+    UINT32 tokens[2][XS_DESC_INC_CBV_SRV_UAV / sizeof(UINT32)];
+    struct xs_desc_entry *entries = heap->entries + base;
+    set_table_fn set_table = METHOD(list, 35, set_table_fn);
+    copy_fn copy = METHOD(device, 24, copy_fn);
+    LARGE_INTEGER before, after, frequency;
+    UINT32 i, page;
+    void *host_views[2];
+
+    EXPECT(heap->ring_pt && QueryPerformanceFrequency(&frequency));
+    for (i = 0; i < ARRAYSIZE(textures); ++i)
+    {
+        CHECK(METHOD(device, 27, committed_fn)(device, &props, 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
+                NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&textures[i]));
+        METHOD(device, 18, srv_fn)(device, textures[i], &view, (D3D12_CPU_DESCRIPTOR_HANDLE){(SIZE_T)tokens[i]});
+        EXPECT(tokens[i][0] == XS_DESC_TOKEN_MAGIC && tokens[i][3]);
+    }
+    for (i = 0; i < count; ++i)
+        memcpy(heap->shadow_cpu + (SIZE_T)(base + i) * heap->xbox_inc, tokens[0], sizeof(tokens[0]));
+    set_table(list, 0, table);
+    EXPECT(list->dbg_cmp_tbl_sync[0] == count && first_page != last_page);
+    EXPECT(heap->ring_pt[first_page] && (heap->ring_pt[first_page] == first_page) == identity);
+    EXPECT((host_views[0] = paged_host_view(heap, base)));
+    for (i = 0; i < count; ++i) EXPECT(entries[i].kind == XS_DESC_SRV && entries[i].res == textures[0]);
+
+    QueryPerformanceCounter(&before);
+    for (i = 0; i < PASSES; ++i) set_table(list, 0, table);
+    QueryPerformanceCounter(&after);
+    printf("%u paged table binds of %u immutable textures, %.3f ms total\n", PASSES, count,
+            1000.0 * (after.QuadPart - before.QuadPart) / frequency.QuadPart);
+
+    /* A new source token invalidates the table while its host pages remain resident. */
+    memcpy((void *)table.ptr, tokens[1], sizeof(tokens[1]));
+    set_table(list, 0, table);
+    EXPECT(entries[0].kind == XS_DESC_SRV && entries[0].res == textures[1]);
+    EXPECT((host_views[1] = paged_host_view(heap, base)) && host_views[1] != host_views[0]);
+    set_table(list, 0, table);
+    IUnknown_Release((IUnknown *)textures[0]);
+    set_table(list, 0, table);
+    EXPECT(entries[0].kind == XS_DESC_SRV && entries[0].res == textures[1]);
+    for (i = 1; i < count; ++i)
+        EXPECT(entries[i].kind == XS_DESC_EMPTY && entries[i].mirrored_src_gen == tokens[0][3]
+                && paged_host_view(heap, base + i) != host_views[0]);
+
+    /* Certify the replacement texture, then recycle its host pages without submitting the list. */
+    for (i = 0; i < count; ++i)
+        memcpy(heap->shadow_cpu + (SIZE_T)(base + i) * heap->xbox_inc, tokens[1], sizeof(tokens[1]));
+    set_table(list, 0, table);
+    device->dbg_present_count += 64;
+    ++device->submit_epoch;
+    for (page = last_page + 1; page <= last_page + XS_DESC_POOL_PAGES; ++page)
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE dst = {empty.ptr + (SIZE_T)page * page_size * heap->xbox_inc};
+
+        copy(device, 1, dst, empty, heap->desc.Type);
+    }
+    EXPECT(!heap->ring_pt[first_page] && !heap->ring_pt[last_page]);
+    device->dbg_present_count += 64;
+    ++device->submit_epoch;
+    set_table(list, 0, table);
+    EXPECT(heap->ring_pt[first_page] && heap->ring_pt[last_page] && !heap->pending_count);
+    for (i = 0; i < count; ++i)
+        EXPECT(entries[i].kind == XS_DESC_SRV && entries[i].res == textures[1]
+                && entries[i].mirrored_src_gen == tokens[1][3] && paged_host_view(heap, base + i) == host_views[1]);
+    CHECK(METHOD(list, 9, close_fn)(list));
+    IUnknown_Release((IUnknown *)textures[1]);
+    puts("Paged texture tables followed token replacement, texture retirement and host page reuse.");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
@@ -314,9 +412,12 @@ int main(int argc, char **argv)
     const bool pending_clean = argc == 2 && !strcmp(argv[1], "--paged-pending-clean");
     const bool check_victims = argc == 2 && !strcmp(argv[1], "--paged-victims");
     const bool pending = pending_clean || check_victims || (argc == 2 && !strcmp(argv[1], "--paged-pending"));
-    const bool paged = pending || (argc == 2 && !strcmp(argv[1], "--paged"));
-    const UINT32 base = paged ? XS_DESC_RING_BASE + (1u << XS_DESC_PAGE_SHIFT) - SLOTS / 2 : 0;
-    const UINT32 slots = paged ? XS_DESC_MAX_SYNC_SLOTS : SLOTS;
+    const bool texture_identity = argc == 2 && !strcmp(argv[1], "--paged-textures-identity");
+    const bool paged_textures = texture_identity || (argc == 2 && !strcmp(argv[1], "--paged-textures"));
+    const bool paged = pending || paged_textures || (argc == 2 && !strcmp(argv[1], "--paged"));
+    const UINT32 base = paged ? XS_DESC_RING_BASE
+            + ((paged_textures && !texture_identity ? 17u : 1u) << XS_DESC_PAGE_SHIFT) - SLOTS / 2 : 0;
+    const UINT32 slots = paged && !paged_textures ? XS_DESC_MAX_SYNC_SLOTS : SLOTS;
     const D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, slots, 0, 0, 0};
     const D3D12_ROOT_PARAMETER param = {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
             .DescriptorTable = {1, &range}};
@@ -367,6 +468,18 @@ int main(int argc, char **argv)
     set_table = METHOD(list, 35, set_table_fn);
     table.ptr = (UINT_PTR)(heap->shadow_cpu + (SIZE_T)base * heap->xbox_inc);
     next_table.ptr = table.ptr + slots * heap->xbox_inc;
+
+    if (paged_textures)
+    {
+        int status = paged_texture_tables(dll, list, heap, base, slots, texture_identity);
+
+        IUnknown_Release((IUnknown *)list);
+        IUnknown_Release((IUnknown *)root);
+        IUnknown_Release((IUnknown *)allocator);
+        IUnknown_Release((IUnknown *)heap);
+        IUnknown_Release((IUnknown *)device);
+        return status;
+    }
 
     EXPECT((allocation = VirtualAlloc(NULL, va_churn ? churn_offset + WIDTH : WIDTH + PAGE + 2 * READ_REGION,
             MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));

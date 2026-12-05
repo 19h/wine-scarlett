@@ -908,6 +908,7 @@ struct xs_device
     struct xs_va_history va_history; /* published with va_index.change */
     UINT64 placed_watch_generation; /* changes when a placed buffer enters or leaves the scan (dev->lock) */
     struct xs_desc_heap *deferred_texture_heap; /* always collected at submit while registered */
+    volatile LONG64 texture_view_epoch; /* advances before any immutable texture view is retired */
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);

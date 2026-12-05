@@ -94,8 +94,10 @@ struct xs_desc_table_binding
     SRWLOCK lock;
     UINT32 first, count, live_count;
     bool certified;
+    bool has_texture_epoch;
     LONG stage_epoch;
     LONG64 va_generation;
+    UINT64 texture_epoch;
     struct xs_va_range va_range;
     struct xs_desc_table_page pages[(XS_DESC_MAX_SYNC_SLOTS >> XS_DESC_PAGE_SHIFT) + 1];
     UINT64 live_slots[(XS_DESC_MAX_SYNC_SLOTS + 63) / 64];
@@ -780,7 +782,7 @@ static inline void xs_desc_set_slot_meta(struct xs_desc_heap *h, UINT32 idx, UIN
  * so low persistent static slots are never clobbered. */
 static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap *dst_heap, UINT32 idx, bool restage_live);
 static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_heap *dst_heap, UINT32 idx,
-        const UINT32 *dw, bool restage_live, UINT32 host_idx);
+        const UINT32 *dw, bool restage_live, UINT32 host_idx, bool *immutable_texture);
 
 /* Map an Xbox page of a paged heap to a host pool page, evicting the least recently touched page that
  * has been idle for a few frames (ring descriptors of retired frames). Takes only the heap's leaf
@@ -991,7 +993,7 @@ void xs_desc_flush_pending_pages(struct xs_device *dev, struct xs_desc_heap *h)
                 if (h->entries[first + k].kind == XS_DESC_EMPTY && !xs_is_cbv(dw)
                         && !xs_is_buffer_srv(dw) && dw[0] != XS_DESC_TOKEN_MAGIC)
                     continue;
-                xs_desc_sync_slot_at_locked(dev, h, first + k, dw, true, host_first + k);
+                xs_desc_sync_slot_at_locked(dev, h, first + k, dw, true, host_first + k, NULL);
             }
             AcquireSRWLockExclusive(&h->page_lock);
             h->populating_page = 0;
@@ -1112,7 +1114,7 @@ static bool xs_desc_uses_persistent_srv(const struct xs_desc_heap *h, UINT32 idx
 }
 
 static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_heap *dst_heap, UINT32 idx,
-        const UINT32 *dw, bool restage_live, UINT32 host_idx)
+        const UINT32 *dw, bool restage_live, UINT32 host_idx, bool *immutable_texture)
 {
     UINT32 cur_pool_gen;
     bool folded;
@@ -1329,7 +1331,8 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
     {
         UINT32 src_hid = dw[1], src_idx = dw[2], src_gen = dw[3];
         struct xs_desc_entry *de = &dst_heap->entries[idx];
-        bool same_tok = (!folded && de->mirrored_src_heap_id == src_hid && de->mirrored_src_idx == src_idx
+        bool paged = dst_heap->ring_pt && idx >= XS_DESC_RING_BASE;
+        bool same_tok = (!folded && !paged && de->mirrored_src_heap_id == src_hid && de->mirrored_src_idx == src_idx
                 && de->mirrored_src_gen == src_gen);
 
         if (same_tok)
@@ -1508,6 +1511,9 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
                 de->staged_host_idx = new_staged_va ? host_idx : 0u;
                 de->staged_pool_gen = new_staged_va ? cur_pool_gen : 0u;
                 xs_desc_set_slot_meta(dst_heap, idx, host_idx, de->slot_meta, de->buffer_records);
+                if (immutable_texture && paged && cur_pool_gen && sh->immutable_views && se->gen == src_gen
+                        && de->kind == XS_DESC_SRV && !de->is_buf_srv)
+                    *immutable_texture = true;
             }
         }
     }
@@ -1580,7 +1586,7 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
 static void xs_desc_sync_slot_data_locked(struct xs_device *dev, struct xs_desc_heap *h, UINT32 idx,
         const UINT32 *dw, bool restage_live)
 {
-    xs_desc_sync_slot_at_locked(dev, h, idx, dw, restage_live, ~0u);
+    xs_desc_sync_slot_at_locked(dev, h, idx, dw, restage_live, ~0u, NULL);
 }
 
 static void xs_desc_sync_slot_locked(struct xs_device *dev, struct xs_desc_heap *h, UINT32 idx, bool restage_live)
@@ -1664,6 +1670,8 @@ static bool xs_desc_table_matches(struct xs_desc_heap *h, struct xs_desc_table_b
     UINT64 previous = ReadAcquire64(&binding->va_generation), generation, current;
     UINT32 page;
 
+    if (binding->has_texture_epoch && binding->texture_epoch != ReadAcquire64(&h->dev->texture_view_epoch))
+        return false;
     for (page = first_page; page <= last_page; ++page)
         if (binding->pages[page - first_page].epoch != ReadAcquire64(&h->table_cache->epochs[page])) return false;
     generation = previous ? ReadAcquire64(&h->dev->va_index.change) : 0;
@@ -1677,6 +1685,8 @@ static bool xs_desc_table_matches(struct xs_desc_heap *h, struct xs_desc_table_b
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     for (page = first_page; page <= last_page; ++page)
         if (binding->pages[page - first_page].epoch != ReadAcquire64(&h->table_cache->epochs[page])) return false;
+    if (binding->has_texture_epoch && binding->texture_epoch != ReadAcquire64(&h->dev->texture_view_epoch))
+        return false;
     if (!previous) return true;
     current = ReadAcquire64(&h->dev->va_index.change);
     if (!xs_va_range_unchanged(h->dev, &binding->va_range, generation, current)) return false;
@@ -1832,9 +1842,15 @@ static bool xs_desc_refresh_table_locked(struct xs_desc_heap *h, struct xs_desc_
             UINT32 bit = __builtin_ctzll(mask), k = word * 64 + bit, idx = first + k;
             const struct xs_desc_table_page *sample = &binding->pages[(idx >> XS_DESC_PAGE_SHIFT) - first_page];
             const UINT32 *dw = (const UINT32 *)(binding->records + (SIZE_T)k * h->xbox_inc);
+            bool immutable_texture = false;
 
-            xs_desc_sync_slot_data_locked(h->dev, h, idx, dw, restage);
-            if (xs_desc_table_slot_reusable(&h->entries[idx], dw, idx,
+            xs_desc_sync_slot_at_locked(h->dev, h, idx, dw, restage, ~0u, &immutable_texture);
+            if (immutable_texture && !binding->has_texture_epoch)
+            {
+                binding->has_texture_epoch = true;
+                binding->texture_epoch = ReadAcquire64(&h->dev->texture_view_epoch);
+            }
+            if (immutable_texture || xs_desc_table_slot_reusable(&h->entries[idx], dw, idx,
                     sample->host_index + (idx & ((1u << XS_DESC_PAGE_SHIFT) - 1)), sample->pool_generation,
                     generation, &va_range))
             {
@@ -1875,6 +1891,7 @@ static bool xs_desc_sync_table_locked(struct xs_desc_heap *h, struct xs_desc_tab
     UINT64 generation = ReadAcquire64(&h->dev->va_index.change);
     struct xs_va_range va_range = {0};
     UINT32 live_count = 0, mirror_count = 0;
+    bool has_immutable_texture = false;
     SIZE_T size = count * h->xbox_inc;
 
     if (!xs_desc_read_records(records, h->shadow_cpu + (SIZE_T)first * h->xbox_inc, size)) return false;
@@ -1889,9 +1906,11 @@ static bool xs_desc_sync_table_locked(struct xs_desc_heap *h, struct xs_desc_tab
     {
         UINT32 idx = first + k;
         const struct xs_desc_table_page *sample = &pages[(idx >> XS_DESC_PAGE_SHIFT) - first_page];
+        bool immutable_texture = false;
 
-        xs_desc_sync_slot_data_locked(h->dev, h, idx, records[k], restage);
-        if (!xs_desc_table_slot_reusable(&h->entries[idx], records[k], idx,
+        xs_desc_sync_slot_at_locked(h->dev, h, idx, records[k], restage, ~0u, &immutable_texture);
+        has_immutable_texture |= immutable_texture;
+        if (!immutable_texture && !xs_desc_table_slot_reusable(&h->entries[idx], records[k], idx,
                     sample->host_index + (idx & ((1u << XS_DESC_PAGE_SHIFT) - 1)), sample->pool_generation,
                     generation, &va_range))
         {
@@ -1931,6 +1950,8 @@ static bool xs_desc_sync_table_locked(struct xs_desc_heap *h, struct xs_desc_tab
         binding->certified = true;
         binding->va_range = va_range;
         binding->va_generation = va_range.first ? generation : 0;
+        binding->has_texture_epoch = has_immutable_texture;
+        if (has_immutable_texture) binding->texture_epoch = ReadAcquire64(&h->dev->texture_view_epoch);
         ReleaseSRWLockExclusive(&binding->lock);
     }
     return true;
@@ -2041,7 +2062,7 @@ static FORCEINLINE enum xs_desc_watch_state xs_desc_scan_slot_locked(struct xs_d
                 || de->buffer_records != dw[2]
                 || (de->native_buffer_va_generation && (de->native_buffer_va_generation != generation
                 || (pool_generation && (de->staged_host_idx != host_idx || de->staged_pool_gen != pool_generation)))))
-            xs_desc_sync_slot_at_locked(dev, h, idx, dw, false, target);
+            xs_desc_sync_slot_at_locked(dev, h, idx, dw, false, target, NULL);
         if (track && de->kind == XS_DESC_CBV && de->gpu_va == view.BufferLocation
                 && de->size_bytes == view.SizeInBytes && de->buffer_records == dw[2])
         {
@@ -2054,13 +2075,13 @@ static FORCEINLINE enum xs_desc_watch_state xs_desc_scan_slot_locked(struct xs_d
     else if (dw[0] == XS_DESC_TOKEN_MAGIC)
     {
         if (de->mirrored_src_heap_id != dw[1] || de->mirrored_src_idx != dw[2] || de->mirrored_src_gen != dw[3])
-            xs_desc_sync_slot_at_locked(dev, h, idx, dw, false, target);
+            xs_desc_sync_slot_at_locked(dev, h, idx, dw, false, target, NULL);
         if (track && de->mirrored_src_heap_id == dw[1] && de->mirrored_src_idx == dw[2] && de->mirrored_src_gen == dw[3])
             return XS_DESC_WATCH_ACCEPTED;
     }
     else if (views && xs_is_buffer_srv(dw))
     {
-        xs_desc_sync_slot_at_locked(dev, h, idx, dw, false, target);
+        xs_desc_sync_slot_at_locked(dev, h, idx, dw, false, target, NULL);
         if (track && pool_generation && de->staged_host_idx == host_idx && de->staged_pool_gen == pool_generation)
         {
             if (de->native_buffer_va_generation)
@@ -2077,7 +2098,7 @@ static FORCEINLINE enum xs_desc_watch_state xs_desc_scan_slot_locked(struct xs_d
     else if (views && !(dw[0] || dw[1] || dw[2] || dw[3] || dw[4] || dw[5] || dw[6] || dw[7]))
     {
         if (de->kind != XS_DESC_EMPTY)
-            xs_desc_sync_slot_at_locked(dev, h, idx, dw, false, target);
+            xs_desc_sync_slot_at_locked(dev, h, idx, dw, false, target, NULL);
         if (track && de->kind == XS_DESC_EMPTY) return XS_DESC_WATCH_ACCEPTED;
     }
     return XS_DESC_WATCH_RECHECK;
@@ -3392,6 +3413,7 @@ void xs_release_texture_views(struct xs_resource *res)
     struct xs_device *dev = res->dev;
     struct xs_texture_view *v;
     EnterCriticalSection(&dev->desc_lock);
+    if (res->texture_views) InterlockedIncrement64(&dev->texture_view_epoch);
     while ((v = res->texture_views))
     {
         struct xs_desc_entry *entry = &v->heap->entries[v->index];

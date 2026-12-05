@@ -105,6 +105,10 @@ struct xs_desc_table_binding
     UINT32 mirror_count;
     struct xs_desc_table_mirror mirrors[XS_DESC_TABLE_INLINE_MIRRORS];
     struct xs_desc_table_mirror *large_mirrors;
+    UINT64 mirror_certificate;
+    struct gameos_read_epoch mirror_epochs[4];
+    UINT32 mirror_epoch_count;
+    UINT32 mirror_q_gen[4];
     BYTE *records;
 };
 
@@ -1745,16 +1749,42 @@ static bool xs_desc_table_reuse_mirrors(const struct xs_desc_table_binding *bind
 {
     const struct xs_desc_table_mirror *mirrors = binding->mirror_count > ARRAY_SIZE(binding->mirrors)
             ? binding->large_mirrors : binding->mirrors;
+    struct xs_cmd_list *cl = xs_stage_cl;
+    UINT64 certificate = binding->mirror_certificate;
+    UINT64 *noted;
     UINT32 i;
 
-    if (!xs_stage_cl || !binding->mirror_count) return false;
+    if (!cl || !binding->mirror_count) return false;
+    noted = &cl->noted_mirror_tables[certificate & (ARRAY_SIZE(cl->noted_mirror_tables) - 1)];
+    if (certificate && *noted == certificate)
+    {
+        /* A list replaces a note only after its old quarter is recycled.
+         * While these generations match, its original notes still apply. */
+        for (i = 0; i < ARRAY_SIZE(binding->mirror_q_gen); ++i)
+            if (binding->mirror_q_gen[i] && binding->mirror_q_gen[i]
+                    != __atomic_load_n(&cl->dev->transient_q_gen[i], __ATOMIC_RELAXED)) return false;
+
+        if (binding->mirror_epoch_count <= ARRAY_SIZE(binding->mirror_epochs))
+        {
+            for (i = 0; i < binding->mirror_epoch_count; ++i)
+                if (!xs_read_epoch_current(&binding->mirror_epochs[i])) return false;
+        }
+        else
+        {
+            for (i = 0; i < binding->mirror_count; ++i)
+                if (mirrors[i].epoch.sequence && !xs_read_epoch_current(&mirrors[i].epoch)) return false;
+        }
+        cl->sref_hits += binding->mirror_count;
+        return true;
+    }
     for (i = 0; i < binding->mirror_count; ++i)
     {
         const struct xs_desc_table_mirror *mirror = &mirrors[i];
 
         if ((mirror->epoch.sequence && !xs_read_epoch_current(&mirror->epoch))
-                || !xs_stage_reuse_view(xs_stage_cl, &mirror->ref)) return false;
+                || !xs_stage_reuse_view(cl, &mirror->ref)) return false;
     }
+    if (certificate) *noted = certificate;
     return true;
 }
 
@@ -1908,7 +1938,9 @@ static UINT32 xs_desc_table_capture_mirrors(struct xs_desc_heap *h, UINT32 first
 static void xs_desc_table_store_mirrors(struct xs_desc_table_binding *binding,
         const struct xs_desc_table_mirror *mirrors, UINT32 count)
 {
+    static LONG64 next_certificate;
     struct xs_desc_table_mirror *dst = binding->mirrors;
+    UINT32 i, epoch_count = 0;
 
     if (count > ARRAY_SIZE(binding->mirrors))
     {
@@ -1918,6 +1950,35 @@ static void xs_desc_table_store_mirrors(struct xs_desc_table_binding *binding,
     }
     binding->mirror_count = count;
     if (count) memcpy(dst, mirrors, count * sizeof(*dst));
+
+    binding->mirror_certificate = 0;
+    if (count <= ARRAY_SIZE(binding->mirrors)) return;
+
+    memset(binding->mirror_q_gen, 0, sizeof(binding->mirror_q_gen));
+    for (i = 0; i < count; ++i)
+    {
+        const struct xs_desc_table_mirror *mirror = &mirrors[i];
+        UINT32 *generation = &binding->mirror_q_gen[mirror->ref.quarter];
+        UINT32 j;
+
+        if (*generation && *generation != mirror->ref.q_gen) return;
+        *generation = mirror->ref.q_gen;
+        if (!mirror->epoch.sequence || epoch_count > ARRAY_SIZE(binding->mirror_epochs)) continue;
+        for (j = 0; j < epoch_count; ++j)
+        {
+            const struct gameos_read_epoch *epoch = &binding->mirror_epochs[j];
+
+            if (epoch->sequence == mirror->epoch.sequence && epoch->region_address == mirror->epoch.region_address
+                    && epoch->global_address == mirror->epoch.global_address) break;
+        }
+        if (j == epoch_count)
+        {
+            if (j < ARRAY_SIZE(binding->mirror_epochs)) binding->mirror_epochs[j] = mirror->epoch;
+            ++epoch_count;
+        }
+    }
+    binding->mirror_epoch_count = epoch_count;
+    binding->mirror_certificate = InterlockedIncrement64(&next_certificate);
 }
 
 /* desc_lock held. Writers invalidate the old epochs even if they only

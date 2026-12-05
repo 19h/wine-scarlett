@@ -544,6 +544,7 @@ int main(int argc, char **argv)
 {
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
     const bool live_contended = argc == 2 && !strcmp(argv[1], "--contended-live");
+    const bool mirror_contended = argc == 2 && !strcmp(argv[1], "--contended-mirrors");
     const bool layout_boundary_timing = argc == 2 && !strcmp(argv[1], "--layout-boundary-timing");
     const bool layout_boundary = layout_boundary_timing || (argc == 2 && !strcmp(argv[1], "--layout-boundary"));
     const bool dense_live = layout_boundary_timing || (argc == 2 && !strcmp(argv[1], "--dense-live-timing"));
@@ -552,14 +553,16 @@ int main(int argc, char **argv)
     const bool shared_mirror = argc == 2 && !strcmp(argv[1], "--shared-mirror-timing");
     const bool mirror_capacity = argc == 2 && !strcmp(argv[1], "--mirror-capacity");
     const bool mirror_overflow = argc == 2 && !strcmp(argv[1], "--mirror-overflow");
-    const bool mirror = shared_mirror || mirror_capacity || mirror_overflow
+    const bool mirror_regions = argc == 2 && !strcmp(argv[1], "--mirror-regions");
+    const bool mirror = shared_mirror || mirror_capacity || mirror_overflow || mirror_regions
             || (argc == 2 && !strcmp(argv[1], "--mirror-timing"));
     const bool va_burst = argc == 2 && !strcmp(argv[1], "--va-burst");
     const bool va_churn = va_burst || (argc == 2 && !strcmp(argv[1], "--va-churn"));
     const UINT32 churn_offset = va_burst ? 1u << XS_VA_REGION_SHIFT : WIDTH;
-    const bool layout = mirror || (argc == 2 && !strcmp(argv[1], "--layout-timing"));
-    const bool benchmark = live || dense_live || adjacent || layout || va_churn || (argc == 2 && !strcmp(argv[1], "--timing"));
-    const bool contended = live_contended || (argc == 2 && !strcmp(argv[1], "--contended"));
+    const bool layout = mirror || mirror_contended || (argc == 2 && !strcmp(argv[1], "--layout-timing"));
+    const bool benchmark = live || dense_live || adjacent || (layout && !mirror_contended)
+            || va_churn || (argc == 2 && !strcmp(argv[1], "--timing"));
+    const bool contended = live_contended || mirror_contended || (argc == 2 && !strcmp(argv[1], "--contended"));
     const bool pending_clean = argc == 2 && !strcmp(argv[1], "--paged-pending-clean");
     const bool check_victims = argc == 2 && !strcmp(argv[1], "--paged-victims");
     const bool pending = pending_clean || check_victims || (argc == 2 && !strcmp(argv[1], "--paged-pending"));
@@ -579,7 +582,7 @@ int main(int argc, char **argv)
             .DescriptorTable = {1, &range}};
     const D3D12_ROOT_SIGNATURE_DESC root_desc = {1, &param};
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            pending ? 1245184 : paged ? XS_DESC_HEAP_HOST_MAX + 1 : adjacent ? 2 * slots : slots,
+            pending ? 1245184 : paged ? XS_DESC_HEAP_HOST_MAX + 1 : adjacent || mirror ? 2 * slots : slots,
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = WIDTH,
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
@@ -587,7 +590,7 @@ int main(int argc, char **argv)
     struct xs_device *device;
     struct xs_desc_heap *heap;
     struct xs_desc_entry *entries;
-    struct xs_resource *first, *second;
+    struct xs_resource *first, *second, *other_region = NULL;
     struct xs_cmd_list *list;
     D3D12_GPU_DESCRIPTOR_HANDLE table, next_table;
     LARGE_INTEGER before, after, frequency;
@@ -676,12 +679,25 @@ int main(int argc, char **argv)
     }
     if (layout)
     {
-        /* Views cross the same boundary and touch the same page pair. */
+        if (mirror_regions)
+        {
+            graphics_call query = (graphics_call)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
+            struct gameos_read_range region[] = {{va + WIDTH, PAGE}, {va + READ_REGION + WIDTH, PAGE}};
+            struct gameos_read_epoch epoch[2];
+
+            EXPECT(query && !query(GAMEOS_QUERY_READABLE_RANGES, &region[0], sizeof(region[0]), &epoch[0], sizeof(epoch[0])));
+            EXPECT(!query(GAMEOS_QUERY_READABLE_RANGES, &region[1], sizeof(region[1]), &epoch[1], sizeof(epoch[1])));
+            EXPECT(epoch[0].sequence && epoch[1].sequence && epoch[0].region_address != epoch[1].region_address);
+            CHECK(METHOD(device, 44, placed_fn)(device, va + READ_REGION, &desc, D3D12_RESOURCE_STATE_COMMON,
+                    NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&other_region));
+        }
+        /* Each view crosses the end of its placed buffer. */
         for (i = 0; i < mirror_slots; ++i)
         {
             UINT32 view = shared_mirror ? 0 : i;
+            UINT32 region_offset = mirror_regions && i >= mirror_slots / 2 ? READ_REGION : 0;
 
-            write_srv(heap, base + i, va + WIDTH - (view + 1) * RECORD, (view + 2) * RECORD);
+            write_srv(heap, base + i, va + region_offset + WIDTH - (view + 1) * RECORD, (view + 2) * RECORD);
         }
         set_table(list, 0, table);
         EXPECT(!entries[0].native_buffer_va_generation && entries[0].staged_host_sz == 2 * RECORD);
@@ -696,6 +712,7 @@ int main(int argc, char **argv)
         UINT32 mirror_ranges = shared_mirror ? 1 : mirror_slots;
         UINT64 host_va = entries[0].staged_host_va;
         UINT32 old_generation = device->transient_q_gen[0];
+        UINT64 other_host_va = entries[mirror_slots / 2].staged_host_va;
 
         CHECK(METHOD(list, 9, close_fn)(list));
         QueryPerformanceCounter(&before);
@@ -721,23 +738,35 @@ int main(int argc, char **argv)
         set_table(list, 0, table);
         if (read_mirror_ranges(dll, list, entries, mirror_ranges)) return 2;
 
-        /* The submitted list has retired. Make the next cold view wrap
-         * the ring into the quarter that backs the recording cache. */
-        EXPECT(list->sref[0].quarter == 0);
-        device->transient_head = device->transient_size - 256;
+        /* Warm the table again in one recording. Protection changes and
+         * a ring wrap must invalidate reuse even without guest slot writes. */
         CHECK(ID3D12CommandAllocator_Reset(((struct xs_cmd_alloc *)allocator)->host_alloc));
         CHECK(METHOD(list, 10, reset_fn)(list, allocator, NULL));
         METHOD(list, 32, set_heaps_fn)(list, 1, (void *const *)&heap);
         METHOD(list, 33, set_root_fn)(list, root);
-        write_srv(heap, base, va + WIDTH - 512, 544);
         set_table(list, 0, table);
+        set_table(list, 0, table);
+        EXPECT(list->sref[0].quarter == 0);
+        EXPECT(VirtualProtect(data + WIDTH, PAGE, PAGE_NOACCESS, &old_protection));
+        set_table(list, 0, table);
+        EXPECT(entries[0].staged_host_va == first->host_va + WIDTH - RECORD && entries[0].staged_host_sz == RECORD);
+        if (mirror_regions) EXPECT(entries[mirror_slots / 2].staged_host_va == other_host_va);
+        EXPECT(VirtualProtect(data + WIDTH, PAGE, old_protection, &old_protection));
+        set_table(list, 0, table);
+        set_table(list, 0, table);
+        EXPECT(entries[0].staged_host_va == host_va && entries[0].staged_host_sz == 2 * RECORD);
+
+        device->transient_head = device->transient_size - 256;
+        write_srv(heap, base + slots, va + WIDTH - 512, 544);
+        set_table(list, 0, next_table);
         EXPECT(device->transient_q_gen[0] != old_generation);
-        write_srv(heap, base, va + WIDTH - RECORD, 2 * RECORD);
         set_table(list, 0, table);
         EXPECT(entries[0].staged_host_va != host_va);
-        EXPECT(list->sref[list->sref_count - 1].q_gen == device->transient_q_gen[0]);
+        EXPECT(list->sref_count == mirror_ranges + 1);
+        for (i = 0; i < list->sref_count; ++i)
+            EXPECT(list->sref[i].q_gen == device->transient_q_gen[0]);
         CHECK(METHOD(list, 9, close_fn)(list));
-        puts("mirror recording used the new slot after a ring wrap");
+        puts("same-list binds followed a protection change and a ring wrap from another table");
     }
     else if (va_churn)
     {
@@ -811,13 +840,14 @@ int main(int argc, char **argv)
         EXPECT(WaitForMultipleObjects(THREADS, threads, TRUE, 10000) == WAIT_OBJECT_0);
         QueryPerformanceCounter(&after);
         printf("%u table binds of %u SRVs%s across %u threads, %.3f ms total\n", PASSES * THREADS, SLOTS,
-                live_contended ? " with a live tail" : "", THREADS,
+                mirror_contended ? " with distinct mirrors" : live_contended ? " with a live tail" : "", THREADS,
                 1000.0 * (after.QuadPart - before.QuadPart) / frequency.QuadPart);
         for (i = 0; i < THREADS; ++i)
         {
             DWORD status;
 
             EXPECT(GetExitCodeThread(threads[i], &status) && !status);
+            if (mirror_contended) EXPECT(workers[i].list->sref_count == mirror_slots);
             CloseHandle(threads[i]);
             IUnknown_Release((IUnknown *)workers[i].list);
             IUnknown_Release((IUnknown *)allocators[i]);
@@ -913,6 +943,7 @@ int main(int argc, char **argv)
     IUnknown_Release((IUnknown *)root);
     IUnknown_Release((IUnknown *)allocator);
     IUnknown_Release((IUnknown *)heap);
+    if (other_region) IUnknown_Release((IUnknown *)other_region);
     IUnknown_Release((IUnknown *)first);
     IUnknown_Release((IUnknown *)device);
     VirtualFree(allocation, 0, MEM_RELEASE);

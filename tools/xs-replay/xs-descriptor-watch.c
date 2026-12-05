@@ -186,12 +186,122 @@ static int time_inline_cbvs(struct xs_device *device, struct xs_cmd_queue *queue
     return 0;
 }
 
+struct upload_fence_probe
+{
+    ID3D12Fence *fence;
+    HANDLE release;
+    UINT64 value;
+    LONG released;
+};
+
+static DWORD WINAPI release_upload_probe(void *arg)
+{
+    struct upload_fence_probe *probe = arg;
+
+    /* A finite deadline keeps the eager recorder safe to run as a control. */
+    WaitForSingleObject(probe->release, 125);
+    InterlockedExchange(&probe->released, 1);
+    return FAILED(ID3D12Fence_Signal(probe->fence, probe->value));
+}
+
+static int idle_upload_slot(HMODULE dll, struct xs_cmd_queue *queue, struct xs_cmd_list *list, ID3D12Fence *done_fence,
+        HANDLE done, BYTE *data, const BYTE *actual, BYTE *expected, UINT bytes)
+{
+    const UINT slot = queue->upload_slot;
+    const UINT64 saved_value = queue->upload_slot_fence_val[slot];
+    const UINT64 saved_next = queue->upload_fence_val;
+    const UINT32 saved_epoch = queue->upload_epoch_slots & (1u << slot);
+    ID3D12Fence *saved_fence = queue->upload_fence;
+    struct upload_fence_probe probe;
+    UINT i;
+    bool waited[2];
+
+    CHECK(ID3D12Device2_CreateFence(queue->dev->host_dev, 0,
+            D3D12_FENCE_FLAG_NONE, GUID_EXPORT(IID_ID3D12Fence), (void **)&probe.fence));
+    EXPECT((probe.release = CreateEventW(NULL, FALSE, FALSE, NULL)));
+    queue->upload_fence = probe.fence;
+    queue->upload_fence_val = 2;
+    queue->upload_epoch_slots &= ~(1u << slot);
+    for (i = 0; i < ARRAYSIZE(waited); ++i)
+    {
+        HANDLE thread;
+        DWORD status;
+
+        if (i)
+        {
+            memset(data, 0x5c, 64);
+            memset(expected, 0x5c, 64);
+        }
+        EXPECT(queue->upload_slot == slot);
+        queue->upload_slot_fence_val[slot] = probe.value = i + 1;
+        probe.released = 0;
+        EXPECT((thread = CreateThread(NULL, 0, release_upload_probe, &probe, 0, NULL)));
+        METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
+        waited[i] = InterlockedCompareExchange(&probe.released, 0, 0) != 0;
+        EXPECT(SetEvent(probe.release));
+        EXPECT(WaitForSingleObject(thread, 1000) == WAIT_OBJECT_0 && GetExitCodeThread(thread, &status) && !status);
+        CloseHandle(thread);
+        ResetEvent(probe.release);
+        CHECK(METHOD(queue, 16, signal_fn)(queue, done_fence, i + 2));
+        CHECK(ID3D12Fence_SetEventOnCompletion(done_fence, i + 2, done));
+        EXPECT(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
+        EXPECT(!memcmp(actual, expected, bytes));
+    }
+    queue->upload_fence = saved_fence;
+    queue->upload_fence_val = saved_next;
+    queue->upload_slot_fence_val[slot] = saved_value;
+    queue->upload_epoch_slots = (queue->upload_epoch_slots & ~(1u << slot)) | saved_epoch;
+    CloseHandle(probe.release);
+    ID3D12Fence_Release(probe.fence);
+    printf("Upload slot wait: clean %u, dirty %u. Both reads matched after the fence.\n", waited[0], waited[1]);
+    EXPECT(!waited[0] && waited[1]);
+    return 0;
+}
+
+static int retry_upload_slot(HMODULE dll, struct xs_cmd_queue *queue, struct xs_cmd_list *list,
+        ID3D12Fence *fence, HANDLE done, struct xs_resource *placed, BYTE *data, const BYTE *actual, BYTE *expected,
+        UINT bytes)
+{
+    const UINT slot = queue->upload_slot;
+    const UINT64 saved_value = queue->upload_slot_fence_val[slot];
+    ID3D12GraphicsCommandList *blocker, *saved_list = queue->upload_cl[slot];
+    ID3D12CommandAllocator *blocked, *saved_allocator = queue->upload_alloc[slot];
+    int status;
+    bool retry;
+
+    CHECK(ID3D12Device2_CreateCommandAllocator(queue->dev->host_dev, D3D12_COMMAND_LIST_TYPE_DIRECT,
+            GUID_EXPORT(IID_ID3D12CommandAllocator), (void **)&blocked));
+    CHECK(ID3D12Device2_CreateCommandList(queue->dev->host_dev, 0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+            blocked, NULL, GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&blocker));
+    /* A recording list prevents allocator reset, without requiring a GPU wait. */
+    queue->upload_alloc[slot] = blocked;
+    queue->upload_cl[slot] = blocker;
+    queue->upload_slot_fence_val[slot] = 0;
+    memset(data + 128, 0x61, 64);
+    status = submit(queue, list, fence, done, 4);
+    retry = placed->uav_watch_initial;
+    queue->upload_slot_fence_val[slot] = saved_value;
+    queue->upload_cl[slot] = saved_list;
+    queue->upload_alloc[slot] = saved_allocator;
+    CHECK(ID3D12GraphicsCommandList_Close(blocker));
+    ID3D12GraphicsCommandList_Release(blocker);
+    ID3D12CommandAllocator_Release(blocked);
+    EXPECT(!status && retry && queue->upload_slot == slot && !memcmp(actual, expected, bytes));
+
+    memset(expected + 128, 0x61, 64);
+    if (submit(queue, list, fence, done, 5)) return 2;
+    EXPECT(!memcmp(actual, expected, bytes));
+    puts("A reset failure after write watch was consumed preserved the upload for the next submit.");
+    return 0;
+}
+
 static int upload_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue, struct xs_cmd_list *list,
         struct xs_cmd_alloc *allocator, ID3D12Fence *fence, HANDLE done, const char *mode)
 {
     enum { RUN = 64, WARMUP = 4, PASSES = 24 };
     const bool dense = !strcmp(mode, "--upload-contiguous");
     const bool single = !strcmp(mode, "--upload-single");
+    const bool idle_slot = !strcmp(mode, "--upload-idle-slot");
     const bool more_page_tails = !strcmp(mode, "--upload-page-tails-dense");
     const bool page_tails = more_page_tails || !strcmp(mode, "--upload-page-tails");
     const bool full_scan = !strcmp(mode, "--upload-fullscan");
@@ -213,6 +323,7 @@ static int upload_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     UINT64 ticks = 0, fence_ticks = 0;
     unsigned int pass, off;
     DWORD old_protection;
+    int status = 0;
 
     EXPECT((reservation = VirtualAlloc(NULL, offset + bytes, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)));
     data = reservation + offset;
@@ -251,7 +362,12 @@ static int upload_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
         device->in_3d_world = 2;
         device->dbg_present_count = 50;
     }
-    for (pass = 1; pass <= PASSES + 2; ++pass)
+    if (idle_slot)
+    {
+        status = idle_upload_slot(dll, queue, list, fence, done, data, actual, expected, bytes);
+        if (!status) status = retry_upload_slot(dll, queue, list, fence, done, placed, data, actual, expected, bytes);
+    }
+    else for (pass = 1; pass <= PASSES + 2; ++pass)
     {
         UINT size = single ? RUN : bytes;
         UINT protect_offset = (bytes - 1) & ~(PAGE - 1);
@@ -299,16 +415,17 @@ static int upload_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
         if (pass > WARMUP && pass <= PASSES) fence_ticks += completed.QuadPart - before.QuadPart;
         EXPECT(!memcmp(actual, expected, bytes));
     }
-    printf("%s preserved GPU-only bytes and matched fenced readback, %.3f ms/submit, %.3f ms through fence\n",
-            mode, 1000.0 * ticks / frequency.QuadPart / (PASSES - WARMUP),
-            1000.0 * fence_ticks / frequency.QuadPart / (PASSES - WARMUP));
+    if (!idle_slot)
+        printf("%s preserved GPU-only bytes and matched fenced readback, %.3f ms/submit, %.3f ms through fence\n",
+                mode, 1000.0 * ticks / frequency.QuadPart / (PASSES - WARMUP),
+                1000.0 * fence_ticks / frequency.QuadPart / (PASSES - WARMUP));
     ID3D12Resource_Unmap(result, 0, NULL);
     ID3D12Resource_Release(result);
     ID3D12Resource_Release(seed);
     IUnknown_Release((IUnknown *)placed);
     EXPECT(VirtualFree(reservation, 0, MEM_RELEASE));
     free(expected);
-    return 0;
+    return status;
 }
 
 static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue, struct xs_cmd_list *list,
@@ -542,6 +659,7 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
         ID3D12Fence *fence, HANDLE done, const char *mode)
 {
     enum { BUFFERS = 2048, MEASURED = 64, FIRST = 8, SAMPLES = 8 };
+    const bool idle = !strcmp(mode, "--placed-idle");
     const bool protection_churn = !strcmp(mode, "--placed-churn");
     const bool resource_churn = !strcmp(mode, "--placed-resource-churn");
     const bool overlapping = !strcmp(mode, "--placed-overlapping");
@@ -671,7 +789,7 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
                 }
             gap_watch[0] = i + 1;
         }
-        else
+        else if (!idle)
             data[(count - 1) * stride] = i;
         QueryPerformanceCounter(&before);
         METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
@@ -693,7 +811,7 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
                     && dirty_count == 1 && dirty == gap_watch);
         }
         else
-            EXPECT(actual[0] == i && (!cover || actual[1] == i));
+            EXPECT(actual[0] == (idle ? 0 : i) && (!cover || actual[1] == i));
         if (covered_churn) EXPECT(actual[1] == first_value);
         if (unrelated) IUnknown_Release(unrelated);
         if (probe_supported)
@@ -713,7 +831,7 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
             : residency_churn ? " with changing residency" : covered_churn ? " with covered protection churn"
             : separated_dense ? " in separate reservations with dense writes" : separated ? " in separate reservations"
             : fragmented ? " on separated pages"
-            : publish ? " with every buffer updated and read back" : "");
+            : publish ? " with every buffer updated and read back" : idle ? " with no CPU writes" : "");
     if (probe_supported) printf(", %u of %u envelope probes unchanged\n", unchanged, MEASURED);
     else puts(", envelope probe unavailable");
     if (gap_churn)
@@ -971,7 +1089,7 @@ int main(int argc, char **argv)
             || !strcmp(argv[1], "--placed-covered-churn") || !strcmp(argv[1], "--placed-residency-churn")
             || !strcmp(argv[1], "--placed-overlapping") || !strcmp(argv[1], "--placed-fragmented")
             || !strcmp(argv[1], "--placed-separated") || !strcmp(argv[1], "--placed-separated-dense")
-            || !strcmp(argv[1], "--placed-timing") || !strcmp(argv[1], "--placed-publish")
+            || !strcmp(argv[1], "--placed-timing") || !strcmp(argv[1], "--placed-idle") || !strcmp(argv[1], "--placed-publish")
             || !strcmp(argv[1], "--placed-publish-burst") || !strcmp(argv[1], "--placed-publish-copy")
             || !strcmp(argv[1], "--placed-publish-compute"));
     const bool overlap = argc == 2 && !strcmp(argv[1], "--overlap");
@@ -980,7 +1098,7 @@ int main(int argc, char **argv)
     const bool full_scan_batch = argc == 2 && (!strcmp(argv[1], "--upload-fullscan-batch")
             || !strcmp(argv[1], "--upload-fullscan-batch-tail"));
     const bool upload = argc == 2 && (!strcmp(argv[1], "--upload-fragments") || !strcmp(argv[1], "--upload-contiguous")
-            || !strcmp(argv[1], "--upload-single") || !strcmp(argv[1], "--upload-page-tails")
+            || !strcmp(argv[1], "--upload-single") || !strcmp(argv[1], "--upload-idle-slot") || !strcmp(argv[1], "--upload-page-tails")
             || !strcmp(argv[1], "--upload-page-tails-dense")
             || !strcmp(argv[1], "--upload-fullscan") || !strcmp(argv[1], "--upload-scatter-windows")
             || !strcmp(argv[1], "--upload-scatter-copy") || !strcmp(argv[1], "--upload-scatter-compute"));

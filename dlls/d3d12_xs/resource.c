@@ -212,12 +212,26 @@ static UINT32 xs_vai_alloc_ent(struct xs_va_index *ix)
                     : &(ix)->small_heads[xs_vai_hash(_p, XS_VAI_SMALL_BITS)], 1); \
             ++_p, _once = 0)
 
-static bool xs_vai_insert(struct xs_va_index *ix, UINT64 base, UINT64 size, struct xs_resource *res, UINT64 seq)
+static void xs_vai_begin_change(struct xs_va_index *ix, struct xs_va_range *history, UINT64 base, UINT64 size)
+{
+    UINT64 pending = InterlockedIncrement64(&ix->change);
+
+    if (history)
+    {
+        struct xs_va_range *range = &history[((pending + 1) / 2) % XS_VA_HISTORY_SIZE];
+
+        __atomic_store_n(&range->first, base, __ATOMIC_RELAXED);
+        __atomic_store_n(&range->last, base + min(size - 1, ~(UINT64)0 - base), __ATOMIC_RELAXED);
+    }
+}
+
+static bool xs_vai_insert(struct xs_va_index *ix, UINT64 base, UINT64 size, struct xs_resource *res, UINT64 seq,
+        struct xs_va_range *history)
 {
     UINT32 *head;
     bool ok = true;
     if (!size || !xs_vai_ensure(ix)) return false;
-    InterlockedIncrement64(&ix->change);
+    xs_vai_begin_change(ix, history, base, size);
     XS_VAI_FOR_BUCKETS(ix, base, size, head)
     {
         UINT32 e = xs_vai_alloc_ent(ix);
@@ -237,11 +251,12 @@ static bool xs_vai_insert(struct xs_va_index *ix, UINT64 base, UINT64 size, stru
     return ok;
 }
 
-static void xs_vai_remove(struct xs_va_index *ix, UINT64 base, UINT64 size, struct xs_resource *res, UINT64 seq)
+static void xs_vai_remove(struct xs_va_index *ix, UINT64 base, UINT64 size, struct xs_resource *res, UINT64 seq,
+        struct xs_va_range *history)
 {
     UINT32 *head;
     if (!size || !ix->small_heads) return;
-    InterlockedIncrement64(&ix->change);
+    xs_vai_begin_change(ix, history, base, size);
     XS_VAI_FOR_BUCKETS(ix, base, size, head)
     {
         UINT32 *link = head, e;
@@ -259,6 +274,26 @@ static void xs_vai_remove(struct xs_va_index *ix, UINT64 base, UINT64 size, stru
         }
     }
     InterlockedIncrement64(&ix->change);
+}
+
+/* A reader may see a journal slot that is being reused. A stable end
+ * sequence certifies that none of the entries changed while being read. */
+bool xs_va_compare_history(const struct xs_device *dev, const struct xs_va_range *range,
+        UINT64 previous, UINT64 current)
+{
+    UINT64 mutation, end = current / 2;
+
+    if (!previous || (previous & 1) || current - previous > 2 * XS_VA_HISTORY_SIZE) return false;
+    for (mutation = previous / 2 + 1; mutation <= end; ++mutation)
+    {
+        const struct xs_va_range *changed = &dev->va_history[mutation % XS_VA_HISTORY_SIZE];
+
+        if (__atomic_load_n(&changed->first, __ATOMIC_RELAXED) <= range->last
+                && __atomic_load_n(&changed->last, __ATOMIC_RELAXED) >= range->first)
+            return false;
+    }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return current == ReadAcquire64(&dev->va_index.change);
 }
 
 /* Newest registered range containing va, without the lock: a seqlock read. A walk that raced a writer may follow
@@ -425,7 +460,7 @@ static void xs_va_register(struct xs_device *dev, struct xs_resource *res)
         UINT64 seq;
         AcquireSRWLockExclusive(&dev->va_index.lock);
         seq = ++dev->va_index.seq;
-        xs_vai_insert(&dev->va_index, res->xbox_va, size, res, seq);
+        xs_vai_insert(&dev->va_index, res->xbox_va, size, res, seq, dev->va_history);
         ReleaseSRWLockExclusive(&dev->va_index.lock);
         dev->va_nodes[dev->va_count].base = res->xbox_va;
         dev->va_nodes[dev->va_count].size = size;
@@ -447,7 +482,8 @@ static void xs_va_unregister(struct xs_device *dev, struct xs_resource *res)
         if (dev->va_nodes[i].res == res)
         {
             AcquireSRWLockExclusive(&dev->va_index.lock);
-            xs_vai_remove(&dev->va_index, dev->va_nodes[i].base, dev->va_nodes[i].size, res, dev->va_nodes[i].seq);
+            xs_vai_remove(&dev->va_index, dev->va_nodes[i].base, dev->va_nodes[i].size, res, dev->va_nodes[i].seq,
+                    dev->va_history);
             ReleaseSRWLockExclusive(&dev->va_index.lock);
             dev->va_nodes[i] = dev->va_nodes[--dev->va_count];
             break;
@@ -5992,7 +6028,7 @@ static void xs_raw_unlink_locked(struct xs_device *dev, struct xs_resource *r)
         if (r->static_upload_watch) --dev->static_upload_watch_count;
         else dev->static_upload_bytes -= r->desc.Width;
     }
-    xs_vai_remove(&dev->raw_range_index, r->xbox_va, r->size_bytes, r, 0);
+    xs_vai_remove(&dev->raw_range_index, r->xbox_va, r->size_bytes, r, 0, NULL);
 
     i = r->raw_index;
     if (i < dev->raw_placed_count && dev->raw_placed_res[i] == r)
@@ -7018,7 +7054,7 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
     }
     r->raw_index = dev->raw_placed_count;
     dev->raw_placed_res[dev->raw_placed_count++] = r;
-    if (!xs_vai_insert(&dev->raw_range_index, va, r->size_bytes, r, 0))
+    if (!xs_vai_insert(&dev->raw_range_index, va, r->size_bytes, r, 0, NULL))
         dev->raw_range_incomplete = true;
     dev->raw_host_bytes[r->raw_host_sysmem ? 1u : 0u] += r->raw_host_bytes;
     if (dev->raw_va_buckets)

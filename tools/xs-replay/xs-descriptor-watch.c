@@ -167,9 +167,10 @@ static int overlap_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_q
 
 int main(int argc, char **argv)
 {
+    const bool va_churn = argc == 2 && !strcmp(argv[1], "--paged-va-churn");
     const bool paged_rewrite = argc == 2 && !strcmp(argv[1], "--paged-rewrite");
     const bool rewrite = paged_rewrite || (argc == 2 && !strcmp(argv[1], "--rewrite"));
-    const bool paged = paged_rewrite || (argc == 2 && !strcmp(argv[1], "--paged-timing"));
+    const bool paged = va_churn || paged_rewrite || (argc == 2 && !strcmp(argv[1], "--paged-timing"));
     const bool timing = rewrite || paged || (argc == 2 && !strcmp(argv[1], "--timing"));
     const bool churn = argc == 2 && !strcmp(argv[1], "--placed-churn");
     const bool placed = churn || (argc == 2 && !strcmp(argv[1], "--placed-timing"));
@@ -224,14 +225,14 @@ int main(int argc, char **argv)
     EXPECT(heap->shadow_watch_active);
     EXPECT(!paged || heap->ring_pt);
     device->in_3d_world = 2;
-    EXPECT((data = VirtualAlloc(NULL, WIDTH, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    EXPECT((data = VirtualAlloc(NULL, 2 * WIDTH, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
     va = (UINT_PTR)data;
     CHECK(METHOD(device, 44, placed_fn)(device, va, &resource_desc, D3D12_RESOURCE_STATE_COMMON,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&first));
     CHECK(METHOD(list, 9, close_fn)(list));
 
     for (slot = first_slot; slot < end_slot; ++slot)
-        if (slot % PAGE_SLOTS < ACTIVE) write_view(heap, slot, va + (slot % ACTIVE) * 256, !paged && slot % 2);
+        if (slot % PAGE_SLOTS < ACTIVE) write_view(heap, slot, va + (slot % ACTIVE) * 256, (!paged || va_churn) && slot % 2);
 
     if (timing)
     {
@@ -239,6 +240,12 @@ int main(int argc, char **argv)
         {
             unsigned int variant = (paged && !rewrite ? pass / 2 : pass) % 2;
 
+            if (va_churn)
+            {
+                CHECK(METHOD(device, 44, placed_fn)(device, va + WIDTH, &resource_desc, D3D12_RESOURCE_STATE_COMMON,
+                        NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&second));
+                IUnknown_Release((IUnknown *)second);
+            }
             /* Alternate changed records with same-byte writes in paged timing mode. */
             for (slot = first_slot; slot < end_slot; slot += PAGE_SLOTS)
             {
@@ -262,7 +269,32 @@ int main(int argc, char **argv)
             }
             if (pass == WARMUP) puts("descriptor watch warmup complete");
         }
-        if (paged && !rewrite)
+        if (va_churn)
+        {
+            struct xs_resource *unrelated;
+
+            CHECK(METHOD(device, 44, placed_fn)(device, va, &resource_desc, D3D12_RESOURCE_STATE_COMMON,
+                    NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&second));
+            EXPECT(second->host_va != first->host_va);
+            /* Overwrite the recorded overlapping registration before the next scan. */
+            for (pass = 0; pass <= XS_VA_HISTORY_SIZE / 2; ++pass)
+            {
+                CHECK(METHOD(device, 44, placed_fn)(device, va + WIDTH, &resource_desc, D3D12_RESOURCE_STATE_COMMON,
+                        NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&unrelated));
+                IUnknown_Release((IUnknown *)unrelated);
+            }
+            write_view(heap, first_slot, va + (first_slot % ACTIVE) * 256, false);
+            if (submit(queue, list, fence, done, PASSES + 2)) return 2;
+            EXPECT(heap->entries[first_slot].staged_host_va == second->host_va + (first_slot % ACTIVE) * 256);
+            EXPECT(heap->entries[first_slot + 1].staged_host_va == second->host_va + ((first_slot + 1) % ACTIVE) * 256);
+            IUnknown_Release((IUnknown *)second);
+            write_view(heap, first_slot, va + (first_slot % ACTIVE) * 256, false);
+            if (submit(queue, list, fence, done, PASSES + 3)) return 2;
+            EXPECT(heap->entries[first_slot].staged_host_va == first->host_va + (first_slot % ACTIVE) * 256);
+            EXPECT(heap->entries[first_slot + 1].staged_host_va == first->host_va + ((first_slot + 1) % ACTIVE) * 256);
+            puts("watched paged SRV and CBV followed VA replacement after journal wrap and restored alias after removal");
+        }
+        if (paged && !rewrite && !va_churn)
         {
             unsigned int xpage = first_slot >> XS_DESC_PAGE_SHIFT, old_page = heap->ring_pt[xpage];
             unsigned int page, host_page;

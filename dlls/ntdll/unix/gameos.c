@@ -646,6 +646,15 @@ NTSTATUS WINAPI NtDirectGraphicsCall( ULONG code, void *in_buf, ULONG in_len,
         if (!in_buf || in_len != sizeof(struct gameos_physical_mapping_index)
                 || !out_buf || out_len != sizeof(UINT64)) return STATUS_INVALID_PARAMETER;
         return gameos_validate_physical_mappings( in_buf, out_buf, code == GAMEOS_VALIDATE_PHYSICAL_WATCHES );
+    case GAMEOS_VALIDATE_PHYSICAL_WATCH_COVERAGE:
+    {
+        const SIZE_T header = offsetof( struct gameos_physical_watch_coverage, ranges );
+
+        if (!in_buf || in_len < header || (in_len - header) % sizeof(struct gameos_watch_interval)
+                || !out_buf || out_len != sizeof(struct gameos_physical_mapping_index)) return STATUS_INVALID_PARAMETER;
+        return gameos_validate_physical_watch_coverage( in_buf,
+                (in_len - header) / sizeof(struct gameos_watch_interval), out_buf );
+    }
     case GAMEOS_QUERY_PHYSICAL_WRITES:
         return gameos_query_physical_writes( in_buf, in_len, NULL, 0, NULL );
     case GAMEOS_QUERY_PHYSICAL_WRITE_DELTA:

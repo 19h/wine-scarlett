@@ -31,6 +31,7 @@
 #define GAMEOS_ACQUIRE_PHYSICAL_TILES_BY_FRAME 0x58530017u
 #define GAMEOS_VALIDATE_PHYSICAL_WATCHES 0x58530018u
 #define GAMEOS_REFRESH_PHYSICAL_TILES_BY_FRAME 0x58530019u
+#define GAMEOS_VALIDATE_PHYSICAL_WATCH_COVERAGE 0x5853001au
 #define GAMEOS_WATCH_GROUP_SIZE 128u
 #define GAMEOS_PHYSICAL_MAX_FRAMES 262144u
 /* Distinct from an aligned allocation base or zero (mixed/unknown). */
@@ -231,6 +232,22 @@ struct gameos_watch_interval
     UINT64 end;
     UINT32 first;
     UINT32 count;
+};
+
+#define GAMEOS_PHYSICAL_WATCH_RECHECK_MAX 64u
+
+/* Full, sorted, disjoint watch coverage from the previous mapping
+ * generation, with the corresponding frame membership. The caller passes
+ * its current membership and the previous generation as an in/out mapping
+ * index. A successful validation advances the generation and proves that
+ * the same intervals still cover exactly the current frame set. Frames in
+ * both sets that lost their lease in the interim must be listed for recheck. */
+struct gameos_physical_watch_coverage
+{
+    UINT64 frames[GAMEOS_PHYSICAL_MAX_FRAMES / 64];
+    UINT32 recheck_count, reserved;
+    UINT32 recheck_frames[GAMEOS_PHYSICAL_WATCH_RECHECK_MAX];
+    struct gameos_watch_interval ranges[];
 };
 
 struct gameos_watch_batch

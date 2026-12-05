@@ -8343,6 +8343,135 @@ done:
     return status;
 }
 
+static BOOL phys_watch_contains( const struct gameos_watch_interval *ranges, UINT32 count, UINT64 address )
+{
+    UINT32 first = 0, end = count;
+
+    while (first < end)
+    {
+        UINT32 mid = first + (end - first) / 2;
+
+        if (ranges[mid].end <= address) first = mid + 1;
+        else end = mid;
+    }
+    return first < count && ranges[first].start <= address;
+}
+
+static BOOL phys_watch_check_frame_locked( const struct gameos_physical_watch_coverage *coverage,
+        UINT32 count, UINT32 frame, BOOL watched )
+{
+    const UINT32 full = (1u << (phys_pool.frame_size / page_size)) - 1;
+    UINT64 key;
+
+    if (!frame || frame >= phys_pool.total_pages || (watched && !phys_pool.pins[frame])) return FALSE;
+    for (key = phys_pool.alias_heads[frame]; key; )
+    {
+        const struct phys_va_entry *entry = phys_va_slot_locked( key );
+
+        if (phys_watch_contains( coverage->ranges, count, key << page_shift ) != watched
+                || (watched && entry->valid_pages != full)) return FALSE;
+        key = entry->next_alias;
+    }
+    return TRUE;
+}
+
+NTSTATUS gameos_validate_physical_watch_coverage( const struct gameos_physical_watch_coverage *coverage,
+        ULONG count, struct gameos_physical_mapping_index *index )
+{
+    const UINT_PTR region_size = (UINT_PTR)1 << GAMEOS_ALIAS_REGION_SHIFT;
+    NTSTATUS status = STATUS_RETRY;
+    UINT32 i, changed = 0;
+    UINT64 last = 0;
+    sigset_t sigset;
+    UINT32 stride, full;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if (!phys_pool.va_map || phys_pool.file_backed || phys_pool.va_map_overflow)
+    {
+        status = STATUS_NOT_SUPPORTED;
+        goto done;
+    }
+    if (!index->generation || index->generation > phys_pool.mapping_generation
+            || index->generation < phys_pool.mapping_history_floor
+            || index->generation < phys_pool.alias_global_generation
+            || coverage->recheck_count > ARRAY_SIZE(coverage->recheck_frames)) goto done;
+    stride = phys_pool.frame_size / page_size;
+    full = (1u << stride) - 1;
+    for (i = 0; i < coverage->recheck_count; ++i)
+    {
+        UINT32 frame = coverage->recheck_frames[i];
+
+        if (frame >= GAMEOS_PHYSICAL_MAX_FRAMES) goto done;
+        if ((index->frames[frame / 64] & (1ull << (frame % 64)))
+                && !phys_watch_check_frame_locked( coverage, count, frame, TRUE )) goto done;
+    }
+
+    /* A frame entering or leaving the set can change coverage even when
+     * none of its guest addresses changed. Check all of its current aliases. */
+    for (i = 0; i < ARRAY_SIZE(index->frames); ++i)
+    {
+        UINT64 frames = index->frames[i] ^ coverage->frames[i];
+
+        while (frames)
+        {
+            UINT32 bit = __builtin_ctzll( frames );
+            BOOL watched = !!(index->frames[i] & (1ull << bit));
+
+            if (++changed > 64 || !phys_watch_check_frame_locked( coverage, count, i * 64 + bit, watched ))
+                goto done;
+            frames &= frames - 1;
+        }
+    }
+
+    /* Leased frames can gain aliases outside the old coverage. The
+     * mapping history contains even changes that leave no dirty bytes. */
+    for (i = 0; i < GAMEOS_MAPPING_HISTORY; ++i)
+    {
+        const struct phys_mapping_change *change = &phys_pool.mapping_history[
+                (phys_pool.next_mapping_change - 1 - i) % GAMEOS_MAPPING_HISTORY];
+        UINT32 frame = change->after;
+
+        if (change->generation <= index->generation) break;
+        if (frame && (index->frames[frame / 64] & (1ull << (frame % 64)))
+                && (++changed > 64 || !phys_watch_check_frame_locked( coverage, count, frame, TRUE ))) goto done;
+    }
+
+    /* Conversely, old intervals can lose coverage. Region generations
+     * include changes to addresses even after the last physical pin drops. */
+    for (i = 0; i < count; ++i)
+    {
+        UINT64 start = coverage->ranges[i].start, end = coverage->ranges[i].end;
+
+        if (start < last || end <= start || (UINT_PTR)end != end
+                || ((start | end) & (phys_pool.frame_size - 1))) goto done;
+        last = end;
+        while (start < end)
+        {
+            UINT64 stop = start + min( end - start, region_size - (start & (region_size - 1)) );
+            UINT32 region = phys_alias_region_slot( start >> GAMEOS_ALIAS_REGION_SHIFT );
+
+            if (phys_pool.alias_regions[region] > index->generation)
+            {
+                for (; start < stop; start += phys_pool.frame_size)
+                {
+                    const struct phys_va_entry *entry = phys_va_slot_locked( start >> page_shift );
+                    UINT32 frame;
+
+                    if (!entry || !entry->key || entry->valid_pages != full) goto done;
+                    frame = entry->pfn / stride;
+                    if (!(index->frames[frame / 64] & (1ull << (frame % 64)))) goto done;
+                }
+            }
+            start = stop;
+        }
+    }
+    index->generation = phys_pool.mapping_generation;
+    status = STATUS_SUCCESS;
+done:
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return status;
+}
+
 static UINT32 phys_frame_write_mask_locked( UINT32 frame, UINT64 epoch, UINT32 page_count )
 {
     UINT32 i, pages = 0;

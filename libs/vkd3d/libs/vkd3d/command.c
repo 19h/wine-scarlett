@@ -1857,6 +1857,7 @@ static void d3d12_command_allocator_free_resources(struct d3d12_command_allocato
         VK_CALL(vkDestroyBufferView(device->vk_device, allocator->buffer_views[i], NULL));
     }
     allocator->buffer_view_count = 0;
+    memset(allocator->root_buffer_views, 0, sizeof(allocator->root_buffer_views));
 
     for (i = 0; i < allocator->view_count; ++i)
     {
@@ -2161,6 +2162,7 @@ static HRESULT d3d12_command_allocator_init(struct d3d12_command_allocator *allo
     allocator->buffer_views = NULL;
     allocator->buffer_views_size = 0;
     allocator->buffer_view_count = 0;
+    memset(allocator->root_buffer_views, 0, sizeof(allocator->root_buffer_views));
 
     allocator->transfer_buffers = NULL;
     allocator->transfer_buffers_size = 0;
@@ -5256,6 +5258,52 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetGraphicsRootConstantBufferVi
     d3d12_command_list_set_root_cbv(list, VKD3D_PIPELINE_BIND_POINT_GRAPHICS, root_parameter_index, address);
 }
 
+static bool d3d12_command_allocator_get_root_buffer_view(struct d3d12_command_allocator *allocator,
+        D3D12_GPU_VIRTUAL_ADDRESS address, D3D12_ROOT_PARAMETER_TYPE type, VkBufferView *handle)
+{
+    struct d3d12_device *device = allocator->device;
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    struct vkd3d_root_buffer_view *entry;
+    struct vkd3d_raw_buffer_view view;
+    uint64_t identity, hash;
+
+    vkd3d_get_raw_buffer_view(device, address, type, &view);
+    if (!view.buffer)
+    {
+        *handle = VK_NULL_HANDLE;
+        return true;
+    }
+
+    identity = view.serial ? view.serial : (uint64_t)view.buffer;
+    hash = (identity * 0x9e3779b97f4a7c15ull) ^ (view.offset * 0xc2b2ae3d27d4eb4full);
+    entry = &allocator->root_buffer_views[(hash >> 40) & (ARRAY_SIZE(allocator->root_buffer_views) - 1)];
+    if (entry->handle && entry->view.serial == view.serial && entry->view.buffer == view.buffer
+            && entry->view.offset == view.offset && entry->view.range == view.range)
+    {
+        *handle = entry->handle;
+        return true;
+    }
+
+    if (!vkd3d_create_raw_buffer_view(device, &view, handle))
+    {
+        ERR("Failed to create buffer view.\n");
+        return false;
+    }
+    if (!d3d12_command_allocator_add_buffer_view(allocator, *handle))
+    {
+        ERR("Failed to add buffer view.\n");
+        VK_CALL(vkDestroyBufferView(device->vk_device, *handle, NULL));
+        return false;
+    }
+
+    /* A collision replaces the lookup entry. Already recorded commands keep
+     * their views in the allocator's owning array until it can be reset. */
+    entry->view = view;
+    entry->handle = *handle;
+    TRACE("Added allocator root view %#"PRIx64" for GPU address %#"PRIx64".\n", (uint64_t)*handle, address);
+    return true;
+}
+
 static void d3d12_command_list_set_root_descriptor(struct d3d12_command_list *list,
         enum vkd3d_pipeline_bind_point bind_point, unsigned int index, D3D12_GPU_VIRTUAL_ADDRESS gpu_address)
 {
@@ -5271,19 +5319,9 @@ static void d3d12_command_list_set_root_descriptor(struct d3d12_command_list *li
     root_parameter = root_signature_get_root_descriptor(root_signature, index);
     VKD3D_ASSERT(root_parameter->parameter_type != D3D12_ROOT_PARAMETER_TYPE_CBV);
 
-    /* FIXME: Re-use buffer views. */
-    if (!vkd3d_create_raw_buffer_view(list->device, gpu_address, root_parameter->parameter_type, &vk_buffer_view))
-    {
-        ERR("Failed to create buffer view.\n");
+    if (!d3d12_command_allocator_get_root_buffer_view(list->allocator, gpu_address,
+            root_parameter->parameter_type, &vk_buffer_view))
         return;
-    }
-
-    if (vk_buffer_view && !(d3d12_command_allocator_add_buffer_view(list->allocator, vk_buffer_view)))
-    {
-        ERR("Failed to add buffer view.\n");
-        VK_CALL(vkDestroyBufferView(vk_device, vk_buffer_view, NULL));
-        return;
-    }
 
     if (vk_info->KHR_push_descriptor)
     {

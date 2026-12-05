@@ -3367,6 +3367,20 @@ static bool vkd3d_create_transient_buffer_srv(struct d3d12_device *device, struc
     return created;
 }
 
+static uint64_t d3d12_resource_get_buffer_view_serial(struct d3d12_resource *resource)
+{
+    static uint64_t next_serial;
+    uint64_t serial, expected = 0;
+
+    if ((serial = __atomic_load_n(&resource->view_serial, __ATOMIC_RELAXED)))
+        return serial;
+    serial = __atomic_add_fetch(&next_serial, 1, __ATOMIC_RELAXED);
+    if (!__atomic_compare_exchange_n(&resource->view_serial, &expected, serial, false,
+            __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        return expected;
+    return serial;
+}
+
 static bool vkd3d_create_buffer_view_for_resource(struct d3d12_device *device,
         uint32_t magic, struct d3d12_resource *resource, DXGI_FORMAT view_format,
         unsigned int offset, unsigned int size, unsigned int structure_stride,
@@ -3413,13 +3427,7 @@ static bool vkd3d_create_buffer_view_for_resource(struct d3d12_device *device,
             return vkd3d_create_buffer_view(device, magic, VK_NULL_HANDLE, format, 0, 0, view);
         byte_off += resource->buffer_offset;
         resource->flags |= VKD3D_RESOURCE_BUFFER_VIEWS;
-        if (!resource->view_serial)
-        {
-            static uint64_t next_serial;
-            uint64_t expected = 0;
-            __atomic_compare_exchange_n(&resource->view_serial, &expected,
-                    __atomic_add_fetch(&next_serial, 1, __ATOMIC_RELAXED), false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
-        }
+        d3d12_resource_get_buffer_view_serial(resource);
         /* The descriptor being written already holds this very view (the same descriptor written again):
          * keep it. The serial tells this resource's buffer from a later one with the same handle. */
         if (vkd3d_view_dest)
@@ -4345,59 +4353,61 @@ void d3d12_desc_create_uav(struct d3d12_desc *descriptor, struct d3d12_device *d
     }
 }
 
-bool vkd3d_create_raw_buffer_view(struct d3d12_device *device,
-        D3D12_GPU_VIRTUAL_ADDRESS gpu_address, D3D12_ROOT_PARAMETER_TYPE parameter_type, VkBufferView *vk_buffer_view)
+void vkd3d_get_raw_buffer_view(struct d3d12_device *device, D3D12_GPU_VIRTUAL_ADDRESS address,
+        D3D12_ROOT_PARAMETER_TYPE type, struct vkd3d_raw_buffer_view *view)
 {
-    const struct vkd3d_format *format;
+    VkDeviceSize offset, remaining, max_bytes;
     struct d3d12_resource *resource;
 
-    format = vkd3d_get_format(device, DXGI_FORMAT_R32_UINT, false);
-
-    if (!gpu_address)
+    if (address)
     {
-        if (device->vk_info.EXT_robustness2)
-        {
-            *vk_buffer_view = VK_NULL_HANDLE;
-            return true;
-        }
-        WARN("Creating null buffer view.\n");
-        return vkd3d_create_vk_buffer_view(device, parameter_type == D3D12_ROOT_PARAMETER_TYPE_UAV
-                ? device->null_resources.vk_storage_buffer : device->null_resources.vk_buffer,
-                format, 0, VK_WHOLE_SIZE, vk_buffer_view);
-    }
-
-    resource = vkd3d_gpu_va_allocator_dereference(&device->gpu_va_allocator, gpu_address);
-    VKD3D_ASSERT(d3d12_resource_is_buffer(resource));
-    {
-        /* VK_WHOLE_SIZE is only valid when the remaining size fits maxTexelBufferElements
-         * (VUID-VkBufferViewCreateInfo-range-04059); large buffers (e.g. Xbox placement heaps) exceed it. */
-        VkDeviceSize offset = gpu_address - resource->gpu_address;
-        VkDeviceSize remaining = resource->desc.Width > offset ? resource->desc.Width - offset : 0;
-        VkDeviceSize max_bytes = (VkDeviceSize)device->vk_info.device_limits.maxTexelBufferElements * 4;
-        VkDeviceSize range = VK_WHOLE_SIZE;
+        resource = vkd3d_gpu_va_allocator_dereference(&device->gpu_va_allocator, address);
+        VKD3D_ASSERT(d3d12_resource_is_buffer(resource));
+        offset = address - resource->gpu_address;
+        remaining = resource->desc.Width > offset ? resource->desc.Width - offset : 0;
+        /* VK_WHOLE_SIZE is valid only when the tail fits maxTexelBufferElements. */
+        max_bytes = (VkDeviceSize)device->vk_info.device_limits.maxTexelBufferElements * 4;
         if (offset >= resource->desc.Width || remaining > max_bytes)
         {
             static unsigned int logged;
+
             if (logged++ < 40)
                 ERR("ROOT_VIEW va %#"PRIx64" resource %p base %#"PRIx64" width %#"PRIx64" offset %#"PRIx64" remaining %#"PRIx64".\n",
-                        gpu_address, resource, resource->gpu_address, resource->desc.Width, offset, remaining);
+                        address, resource, resource->gpu_address, resource->desc.Width, offset, remaining);
         }
-        if (remaining < 4 && (resource->flags & VKD3D_RESOURCE_SPARSE_BUFFER) && !device->vk_info.EXT_robustness2)
-            return vkd3d_create_vk_buffer_view(device, parameter_type == D3D12_ROOT_PARAMETER_TYPE_UAV
-                    ? device->null_resources.vk_storage_buffer : device->null_resources.vk_buffer,
-                    format, 0, VK_WHOLE_SIZE, vk_buffer_view);
-        if (remaining < 4 && device->vk_info.EXT_robustness2)
+        if (remaining >= 4 || (!(resource->flags & VKD3D_RESOURCE_SPARSE_BUFFER) && !device->vk_info.EXT_robustness2))
         {
-            *vk_buffer_view = VK_NULL_HANDLE; /* entirely out of range: null descriptor */
-            return true;
+            view->buffer = resource->u.vk_buffer;
+            view->offset = resource->buffer_offset + offset;
+            view->serial = d3d12_resource_get_buffer_view_serial(resource);
+            if (remaining > max_bytes)
+                view->range = max_bytes;
+            else if (remaining >= 4 && ((remaining & 3) || (resource->flags & VKD3D_RESOURCE_SPARSE_BUFFER)))
+                view->range = remaining & ~(VkDeviceSize)3;
+            else
+                view->range = VK_WHOLE_SIZE;
+            return;
         }
-        if (remaining > max_bytes)
-            range = max_bytes;
-        else if (remaining >= 4 && ((remaining & 3) || (resource->flags & VKD3D_RESOURCE_SPARSE_BUFFER)))
-            range = remaining & ~(VkDeviceSize)3;
-        return vkd3d_create_vk_buffer_view(device, resource->u.vk_buffer, format,
-                resource->buffer_offset + offset, range, vk_buffer_view);
     }
+
+    view->buffer = VK_NULL_HANDLE;
+    view->offset = view->serial = 0;
+    view->range = VK_WHOLE_SIZE;
+    if (!device->vk_info.EXT_robustness2)
+    {
+        view->buffer = type == D3D12_ROOT_PARAMETER_TYPE_UAV
+                ? device->null_resources.vk_storage_buffer : device->null_resources.vk_buffer;
+        if (!address)
+            WARN("Using a backed null buffer view.\n");
+    }
+}
+
+bool vkd3d_create_raw_buffer_view(struct d3d12_device *device,
+        const struct vkd3d_raw_buffer_view *view, VkBufferView *vk_buffer_view)
+{
+    const struct vkd3d_format *format = vkd3d_get_format(device, DXGI_FORMAT_R32_UINT, false);
+
+    return vkd3d_create_vk_buffer_view(device, view->buffer, format, view->offset, view->range, vk_buffer_view);
 }
 
 /* samplers */

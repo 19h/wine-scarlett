@@ -5,6 +5,9 @@
 
 #include <stdio.h>
 
+DECLSPEC_IMPORT BOOL WINAPI AllocateUserPhysicalPages(HANDLE, ULONG_PTR *, ULONG_PTR *);
+DECLSPEC_IMPORT BOOL WINAPI FreeUserPhysicalPages(HANDLE, ULONG_PTR *, ULONG_PTR *);
+
 #define METHOD(object, slot, type) ((type)(*(void ***)(object))[slot])
 #define GUID_EXPORT(name) ((const GUID *)GetProcAddress(dll, #name))
 #define CHECK(call) do { HRESULT hr = (call); if (FAILED(hr)) { \
@@ -540,6 +543,96 @@ static int paged_submit_reuse(HMODULE dll, struct xs_cmd_list *list, struct xs_d
     return 0;
 }
 
+static int sparse_inline_tables(HMODULE dll, struct xs_cmd_list *list, struct xs_desc_heap *heap, UINT32 base)
+{
+    const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
+    const D3D12_HEAP_PROPERTIES read_heap = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
+    D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = WIDTH,
+            .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+            .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    D3D12_GPU_DESCRIPTOR_HANDLE table = {(UINT_PTR)heap->shadow_cpu + (SIZE_T)base * heap->xbox_inc};
+    struct xs_device *device = heap->dev;
+    struct xs_desc_entry *entries = heap->entries + base;
+    const UINT32 folded = SLOTS / 2;
+    struct xs_cmd_queue *queue;
+    struct xs_resource *placed;
+    ID3D12Resource *result;
+    ID3D12Fence *fence;
+    HANDLE done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    ULONG_PTR count = 4, frames[4], remap[2];
+    LARGE_INTEGER before, after, frequency;
+    BYTE *data, *actual;
+    UINT64 va;
+    UINT32 i;
+    set_table_fn set_table = METHOD(list, 35, set_table_fn);
+
+    EXPECT(heap->ring_pt && done && QueryPerformanceFrequency(&frequency));
+    EXPECT((data = VirtualAlloc(NULL, 4 * WIDTH, MEM_RESERVE | MEM_PHYSICAL, PAGE_READWRITE)));
+    EXPECT(AllocateUserPhysicalPages(GetCurrentProcess(), &count, frames) && count == 4);
+    EXPECT(MapUserPhysicalPages(data, 4, frames));
+    va = (UINT_PTR)data;
+    CHECK(METHOD(device, 44, placed_fn)(device, va, &desc, D3D12_RESOURCE_STATE_COMMON,
+            NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&placed));
+    EXPECT(placed->sparse);
+    for (i = 0; i < folded; ++i)
+    {
+        write_srv(heap, base + i, va + 2 * WIDTH + RECORD * i, RECORD);
+        write_srv(heap, base + folded + i, va + WIDTH - RECORD / 2, RECORD);
+    }
+    /* Occupy the first pool page so the second half of the tested table folds. */
+    set_table(list, 0, (D3D12_GPU_DESCRIPTOR_HANDLE){table.ptr + ((UINT64)heap->xbox_inc << (XS_DESC_PAGE_SHIFT + 2))});
+    set_table(list, 0, table);
+    EXPECT(list->dbg_cmp_tbl_sync[0] == SLOTS);
+    EXPECT(entries[0].staged_host_idx == base && entries[folded].staged_host_idx != base + folded);
+    for (i = 0; i < SLOTS; ++i)
+        EXPECT(entries[i].res && entries[i].res->sparse && entries[i].staged_host_sz == RECORD);
+    QueryPerformanceCounter(&before);
+    for (i = 0; i < PASSES; ++i) set_table(list, 0, table);
+    QueryPerformanceCounter(&after);
+    printf("%u table binds of %u sparse SRVs, %.3f ms total\n", PASSES, SLOTS,
+            1000.0 * (after.QuadPart - before.QuadPart) / frequency.QuadPart);
+
+    write_srv(heap, base, va + 2 * WIDTH + PAGE, RECORD);
+    write_srv(heap, base + folded, va + WIDTH - 4, RECORD);
+    set_table(list, 0, table);
+    EXPECT(entries[0].gpu_va == va + 2 * WIDTH + PAGE && entries[folded].gpu_va == va + WIDTH - 4);
+    set_table(list, 0, table);
+    CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
+    CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
+    desc.Width = 2 * RECORD;
+    CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &read_heap, 0, &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&result));
+    CHECK(ID3D12Resource_Map(result, 0, NULL, (void **)&actual));
+    for (i = 0; i < 2; ++i)
+    {
+        const struct xs_desc_entry *entry = &entries[i * folded];
+
+        EXPECT(entry->res && entry->res->sparse && entry->staged_host_sz == RECORD);
+        ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, i * RECORD, entry->res->host_res,
+                entry->staged_host_va - entry->res->host_va, RECORD);
+    }
+    CHECK(METHOD(list, 9, close_fn)(list));
+    remap[0] = frames[3];
+    remap[1] = frames[1];
+    EXPECT(MapUserPhysicalPages(data + WIDTH, 2, remap));
+    memset(data + 2 * WIDTH + PAGE, 0x31, RECORD);
+    memset(data + WIDTH - 4, 0x72, RECORD);
+    if (submit_descriptor_list(queue, list, fence, done, 1)) return 2;
+    EXPECT(!memcmp(actual, data + 2 * WIDTH + PAGE, RECORD));
+    EXPECT(!memcmp(actual + RECORD, data + WIDTH - 4, RECORD));
+    puts("Rewritten table entries preserved both sparse views through a remap after Close.");
+
+    ID3D12Resource_Unmap(result, 0, NULL);
+    ID3D12Resource_Release(result);
+    IUnknown_Release((IUnknown *)placed);
+    IUnknown_Release((IUnknown *)fence);
+    IUnknown_Release((IUnknown *)queue);
+    CloseHandle(done);
+    EXPECT(VirtualFree(data, 0, MEM_RELEASE));
+    EXPECT(FreeUserPhysicalPages(GetCurrentProcess(), &count, frames));
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
@@ -571,8 +664,9 @@ int main(int argc, char **argv)
     const bool paged_guard = argc == 2 && !strcmp(argv[1], "--paged-submit-map-guard");
     const bool paged_clear = argc == 2 && !strcmp(argv[1], "--paged-submit-map-clear");
     const bool paged_submit = paged_guard || paged_clear || (argc == 2 && !strcmp(argv[1], "--paged-submit-map"));
+    const bool sparse_tables = argc == 2 && !strcmp(argv[1], "--sparse-tables");
     const bool paged = pending || paged_textures || paged_submit || (argc == 2 && !strcmp(argv[1], "--paged"));
-    const UINT32 base = paged ? XS_DESC_RING_BASE
+    const UINT32 base = sparse_tables ? XS_DESC_RING_BASE - SLOTS / 2 : paged ? XS_DESC_RING_BASE
             + (((paged_textures && !texture_identity) || paged_submit ? 17u : 1u) << XS_DESC_PAGE_SHIFT) - SLOTS / 2 : 0;
     const UINT32 slots = paged && !paged_textures && !paged_submit ? XS_DESC_MAX_SYNC_SLOTS
             : mirror_overflow ? SLOTS + 1 : SLOTS;
@@ -582,7 +676,7 @@ int main(int argc, char **argv)
             .DescriptorTable = {1, &range}};
     const D3D12_ROOT_SIGNATURE_DESC root_desc = {1, &param};
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            pending ? 1245184 : paged ? XS_DESC_HEAP_HOST_MAX + 1 : adjacent || mirror ? 2 * slots : slots,
+            pending ? 1245184 : paged || sparse_tables ? XS_DESC_HEAP_HOST_MAX + 1 : adjacent || mirror ? 2 * slots : slots,
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = WIDTH,
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
@@ -607,10 +701,11 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "--read-layout")) return read_layout();
     if (argc == 2 && !strcmp(argv[1], "--read-layout-pair")) return read_layout_pair(false);
     if (argc == 2 && !strcmp(argv[1], "--read-layout-write-timing")) return read_layout_pair(true);
-    EXPECT((argc == 1 || benchmark || contended || paged || layout_boundary) && dll && QueryPerformanceFrequency(&frequency));
+    EXPECT((argc == 1 || benchmark || contended || paged || layout_boundary || sparse_tables)
+            && dll && QueryPerformanceFrequency(&frequency));
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
-    EXPECT(!device->sparse);
+    EXPECT(!!device->sparse == sparse_tables);
     CHECK(METHOD(device, 9, allocator_fn)(device, 0, GUID_EXPORT(IID_ID3D12CommandAllocator), &allocator));
     CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL,
             GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&list));
@@ -628,9 +723,10 @@ int main(int argc, char **argv)
     table.ptr = (UINT_PTR)(heap->shadow_cpu + (SIZE_T)base * heap->xbox_inc);
     next_table.ptr = table.ptr + slots * heap->xbox_inc;
 
-    if (paged_textures || paged_submit)
+    if (sparse_tables || paged_textures || paged_submit)
     {
-        int status = paged_submit ? paged_submit_reuse(dll, list, heap, base, paged_guard, paged_clear)
+        int status = sparse_tables ? sparse_inline_tables(dll, list, heap, base)
+                : paged_submit ? paged_submit_reuse(dll, list, heap, base, paged_guard, paged_clear)
                 : paged_texture_tables(dll, list, heap, base, slots, texture_identity);
 
         IUnknown_Release((IUnknown *)list);

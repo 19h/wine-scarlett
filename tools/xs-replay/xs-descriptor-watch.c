@@ -4,7 +4,8 @@
  * Append --bound to --paged-rewrite or --paged-staged-distinct to include
  * the backend's flush of a bound heap in the fenced submit timing.
  * --api-writes, --api-writes-identity and --api-writes-paged time the
- * out-of-line CBV API and CPU submit. --distinct writes each slot once. */
+ * out-of-line CBV API and CPU submit. --distinct writes each slot once.
+ * --copy-records uses CopyDescriptorsSimple with inline CBV sources. */
 #include "d3d12_xs_private.h"
 #include "wine/gameos_memory.h"
 
@@ -91,28 +92,38 @@ struct api_writer
     HANDLE start;
     UINT64 va;
     unsigned int base, rounds, pass;
+    bool copy_records;
 };
 
 static DWORD WINAPI write_inline_cbvs(void *arg)
 {
     const struct api_writer *writer = arg;
     cbv_fn create = METHOD(writer->device, 17, cbv_fn);
+    copy_fn copy = METHOD(writer->device, 24, copy_fn);
     unsigned int i, round;
 
     if (WaitForSingleObject(writer->start, 5000) != WAIT_OBJECT_0) return 1;
     for (round = 0; round < writer->rounds; ++round)
     {
         const D3D12_CONSTANT_BUFFER_VIEW_DESC desc = {writer->va + 256 * ((writer->pass + round) & 1), 256};
+        D3D12_CPU_DESCRIPTOR_HANDLE source = handle(writer->heap,
+                writer->heap->desc.NumDescriptors - 2 + ((writer->pass + round) & 1));
 
         for (i = 0; i < API_SLOTS; ++i)
-            create(writer->device, &desc, handle(writer->heap, writer->base + i));
+        {
+            D3D12_CPU_DESCRIPTOR_HANDLE dst = handle(writer->heap, writer->base + i);
+
+            if (writer->copy_records)
+                copy(writer->device, 1, dst, source, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            else create(writer->device, &desc, dst);
+        }
     }
     return 0;
 }
 
 static int time_inline_cbvs(struct xs_device *device, struct xs_cmd_queue *queue, struct xs_cmd_list *list,
         struct xs_desc_heap *heap, struct xs_resource *resource, unsigned int base,
-        ID3D12Fence *fence, HANDLE done, bool distinct)
+        ID3D12Fence *fence, HANDLE done, bool distinct, bool copy_records)
 {
     const unsigned int rounds = distinct ? 1 : 16, warmup = 4, passes = 12;
     struct api_writer writers[API_THREADS];
@@ -123,12 +134,26 @@ static int time_inline_cbvs(struct xs_device *device, struct xs_cmd_queue *queue
 
     EXPECT(QueryPerformanceFrequency(&frequency));
     EXPECT((start = CreateEventW(NULL, TRUE, FALSE, NULL)));
+    if (copy_records)
+    {
+        cbv_fn create = METHOD(device, 17, cbv_fn);
+        unsigned int source = heap->desc.NumDescriptors - 2;
+
+        EXPECT(base + API_THREADS * API_SLOTS <= source);
+        for (i = 0; i < 2; ++i)
+        {
+            D3D12_CONSTANT_BUFFER_VIEW_DESC desc = {resource->xbox_va + 256 * i, 256};
+
+            create(device, &desc, handle(heap, source + i));
+        }
+    }
     for (pass = 0; pass < warmup + passes; ++pass)
     {
         EXPECT(ResetEvent(start));
         for (i = 0; i < API_THREADS; ++i)
         {
-            writers[i] = (struct api_writer){device, heap, start, resource->xbox_va, base + i * API_SLOTS, rounds, pass};
+            writers[i] = (struct api_writer){device, heap, start, resource->xbox_va,
+                    base + i * API_SLOTS, rounds, pass, copy_records};
             EXPECT((threads[i] = CreateThread(NULL, 0, write_inline_cbvs, &writers[i], 0, NULL)));
         }
         QueryPerformanceCounter(&before);
@@ -152,8 +177,9 @@ static int time_inline_cbvs(struct xs_device *device, struct xs_cmd_queue *queue
         }
     }
     CloseHandle(start);
-    printf("%u API CBV writes over %u slots and CPU submit averaged %.3f ms over %u passes\n",
-            API_THREADS * API_SLOTS * rounds, API_THREADS * API_SLOTS, ticks * 1000.0 / frequency.QuadPart / passes, passes);
+    printf("%u API CBV %s over %u slots and CPU submit averaged %.3f ms over %u passes\n",
+            API_THREADS * API_SLOTS * rounds, copy_records ? "copies" : "writes",
+            API_THREADS * API_SLOTS, ticks * 1000.0 / frequency.QuadPart / passes, passes);
     return 0;
 }
 
@@ -647,7 +673,9 @@ int main(int argc, char **argv)
     const bool api_identity = argc >= 2 && !strcmp(argv[1], "--api-writes-identity");
     const bool api_paged = api_identity || (argc >= 2 && !strcmp(argv[1], "--api-writes-paged"));
     const bool api_writes = api_paged || (argc >= 2 && !strcmp(argv[1], "--api-writes"));
-    const bool api_distinct = api_writes && argc == 3 && !strcmp(argv[2], "--distinct");
+    const bool api_distinct = api_writes && argc >= 3 && !strcmp(argv[2], "--distinct");
+    const bool api_copy = api_writes && ((argc == 3 && !strcmp(argv[2], "--copy-records"))
+            || (argc == 4 && api_distinct && !strcmp(argv[3], "--copy-records")));
     const bool bound = argc == 3 && !strcmp(argv[2], "--bound");
     const bool paged_rewrite = argc >= 2 && !strcmp(argv[1], "--paged-rewrite");
     const bool staged_distinct = argc >= 2 && !strcmp(argv[1], "--paged-staged-distinct");
@@ -679,7 +707,8 @@ int main(int argc, char **argv)
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {.Type = copy_queue ? D3D12_COMMAND_LIST_TYPE_COPY
             : compute_queue ? D3D12_COMMAND_LIST_TYPE_COMPUTE : D3D12_COMMAND_LIST_TYPE_DIRECT};
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            paged ? XS_DESC_HEAP_HOST_MAX + 1 : api_writes ? API_THREADS * API_SLOTS : timing ? PAGES * PAGE_SLOTS : 2 * PAGE_SLOTS,
+            paged ? XS_DESC_HEAP_HOST_MAX + 1 : api_writes ? API_THREADS * API_SLOTS + (api_copy ? 2 : 0)
+                    : timing ? PAGES * PAGE_SLOTS : 2 * PAGE_SLOTS,
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     const unsigned int first_slot = paged ? XS_DESC_RING_BASE + 20 * (1u << XS_DESC_PAGE_SHIFT) : 0;
     const unsigned int page_count = overflow ? 640 : timing ? PAGES : 2;
@@ -707,7 +736,7 @@ int main(int argc, char **argv)
 
     if (argc == 2 && !strcmp(argv[1], "--watch-index"))
         return watch_index_parity();
-    EXPECT(argc <= 2 || api_distinct || (bound && (paged_rewrite || staged_distinct)));
+    EXPECT(argc <= 2 || api_copy || (argc == 3 && api_distinct) || (bound && (paged_rewrite || staged_distinct)));
     dll = LoadLibraryA("d3d12_xs.dll");
     done = CreateEventW(NULL, FALSE, FALSE, NULL);
     EXPECT((argc == 1 || api_writes || timing || placed || overlap || remap || upload) && dll && done);
@@ -751,7 +780,7 @@ int main(int argc, char **argv)
 
     if (api_writes)
     {
-        ret = time_inline_cbvs(device, queue, list, heap, first, api_identity ? 0 : first_slot, fence, done, api_distinct);
+        ret = time_inline_cbvs(device, queue, list, heap, first, api_identity ? 0 : first_slot, fence, done, api_distinct, api_copy);
         goto cleanup;
     }
 
@@ -967,11 +996,12 @@ int main(int argc, char **argv)
         METHOD(device, 24, copy_fn)(device, 1, handle(heap, 0), handle(heap, 1), heap_desc.Type);
         METHOD(device, 24, copy_fn)(device, 1, handle(heap, PAGE_SLOTS - 1), handle(heap, 1), heap_desc.Type);
         METHOD(device, 24, copy_fn)(device, 1, handle(heap, PAGE_SLOTS + 1), handle(heap, 1), heap_desc.Type);
+        if (submit(queue, list, fence, done, 2)) return 2;
         EXPECT(heap->entries[0].kind == XS_DESC_CBV && heap->entries[PAGE_SLOTS - 1].kind == XS_DESC_CBV);
         write_view(heap, 0, va, false);
         memset((void *)handle(heap, PAGE_SLOTS - 1).ptr, 0, heap->xbox_inc);
         memcpy((void *)handle(heap, PAGE_SLOTS + 1).ptr, token, sizeof(token));
-        if (submit(queue, list, fence, done, 2)) return 2;
+        if (submit(queue, list, fence, done, 3)) return 2;
         EXPECT(heap->entries[0].kind == XS_DESC_SRV && heap->entries[0].staged_host_va == first->host_va);
         EXPECT(heap->entries[PAGE_SLOTS - 1].kind == XS_DESC_EMPTY);
         EXPECT(heap->entries[PAGE_SLOTS + 1].kind == XS_DESC_SRV && heap->entries[PAGE_SLOTS + 1].mirrored_src_heap_id);
@@ -980,12 +1010,12 @@ int main(int argc, char **argv)
                 NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&second));
         EXPECT(second->host_va != first->host_va);
         write_view(heap, 0, va, false);
-        if (submit(queue, list, fence, done, 3)) return 2;
+        if (submit(queue, list, fence, done, 4)) return 2;
         EXPECT(heap->entries[0].staged_host_va == second->host_va);
         EXPECT(heap->entries[1].staged_host_va == second->host_va + 256);
         IUnknown_Release((IUnknown *)second);
         write_view(heap, 0, va, false);
-        if (submit(queue, list, fence, done, 4)) return 2;
+        if (submit(queue, list, fence, done, 5)) return 2;
         EXPECT(heap->entries[0].staged_host_va == first->host_va);
         EXPECT(heap->entries[1].staged_host_va == first->host_va + 256);
         puts("watched descriptors followed byte restoration, clearing and backing replacement");

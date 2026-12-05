@@ -820,6 +820,7 @@ struct vkd3d_root_buffer_view
 
 void vkd3d_get_raw_buffer_view(struct d3d12_device *device, D3D12_GPU_VIRTUAL_ADDRESS address,
         D3D12_ROOT_PARAMETER_TYPE type, struct vkd3d_raw_buffer_view *view);
+uint64_t d3d12_resource_get_buffer_view_serial(struct d3d12_resource *resource);
 bool vkd3d_create_raw_buffer_view(struct d3d12_device *device,
         const struct vkd3d_raw_buffer_view *view, VkBufferView *vk_buffer_view);
 HRESULT vkd3d_create_static_sampler(struct d3d12_device *device,

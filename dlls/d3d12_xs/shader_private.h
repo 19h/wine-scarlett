@@ -431,6 +431,7 @@ bool xs_spirv_build_indirect_clamp_cs(struct xs_spirv_result *out);
 bool xs_spirv_build_indirect_job_cs(struct xs_spirv_result *out);
 bool xs_spirv_build_detile_cs(struct xs_spirv_result *out);
 bool xs_spirv_build_sparse_scatter_cs(struct xs_spirv_result *out);
+bool xs_spirv_build_watch_scatter_cs(struct xs_spirv_result *out);
 bool xs_spirv_build_depth_plane_vs(struct xs_spirv_result *out);
 bool xs_spirv_build_depth_plane_ps(bool is_u16, struct xs_spirv_result *out);
 

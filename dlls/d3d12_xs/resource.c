@@ -19,6 +19,7 @@
  */
 
 #include "d3d12_xs_private.h"
+#include "pool.h"
 #include "../xg_xs/xg_xs_private.h"
 #include "ntstatus.h"
 #include "vkd3d.h"
@@ -5824,7 +5825,9 @@ static ULONG WINAPI xs_res_AddRef(struct xs_resource *r)
 #define XS_POOL_BLOCK_SIZE     (64ull * 1024 * 1024)
 #define XS_POOL_MAX_TEX_ALLOC  (32ull * 1024 * 1024)
 #define XS_POOL_MAX_BUF_ALLOC  (16ull * 1024 * 1024)
+#define XS_POOL_SCAN_LIMIT     64u
 
+C_ASSERT(XS_POOL_LARGE_ALIGNMENT == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
 
 static int __cdecl va_node_cmp(const void *a, const void *b)
 {
@@ -5862,13 +5865,39 @@ static void xs_va_overlap_stats(struct xs_device *dev)
     HeapFree(GetProcessHeap(), 0, copy);
 }
 
+static struct xs_pool_fit xs_pool_block_fit(const struct xs_pool_block *block)
+{
+    struct xs_pool_fit fit = {0};
+    UINT32 i;
+
+    for (i = 0; i < block->free_count; ++i)
+        fit = xs_pool_combine_fits(fit, xs_pool_range_fit(block->free_ranges[i].off, block->free_ranges[i].size));
+    return fit;
+}
+
+/* pool_lock held. The index is optional if its allocation fails. */
+static struct xs_pool_fit *xs_pool_rebuild_fits(const struct xs_mem_pool *pool, struct xs_pool_fit *old)
+{
+    struct xs_pool_fit *fits = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+            (SIZE_T)pool->block_cap * 2 * sizeof(*fits));
+    UINT32 i;
+
+    if (fits)
+        for (i = 0; i < pool->block_count; ++i)
+            xs_pool_set_fit(fits, pool->block_cap, i, xs_pool_block_fit(&pool->blocks[i]));
+    if (old) HeapFree(GetProcessHeap(), 0, old);
+    return fits;
+}
+
 static void xs_pool_free_slice(struct xs_device *dev, UINT8 pool_idx, UINT32 blk_idx,
         UINT64 off, UINT64 size)
 {
     struct xs_mem_pool *pool;
     struct xs_pool_block *blk;
+    struct xs_pool_fit *fits;
     ID3D12Heap *heap_to_release = NULL;
     ID3D12Resource *buffer_to_release = NULL;
+    bool returned = true;
     UINT32 i;
 
     if (!dev || pool_idx >= XS_MEM_POOL_COUNT || !size) return;
@@ -5881,6 +5910,7 @@ static void xs_pool_free_slice(struct xs_device *dev, UINT8 pool_idx, UINT32 blk
         return;
     }
     blk = &pool->blocks[blk_idx];
+    fits = dev->pool_fits[pool_idx];
 
     /* Find sorted insertion position */
     for (i = 0; i < blk->free_count; ++i)
@@ -5896,10 +5926,11 @@ static void xs_pool_free_slice(struct xs_device *dev, UINT8 pool_idx, UINT32 blk
             memmove(&blk->free_ranges[i], &blk->free_ranges[i + 1],
                     (blk->free_count - i - 1u) * sizeof(blk->free_ranges[0]));
             blk->free_count--;
+            --i;
         }
         else if (merge_prev)
         {
-            blk->free_ranges[i - 1].size += size;
+            blk->free_ranges[--i].size += size;
         }
         else if (merge_next)
         {
@@ -5925,6 +5956,7 @@ static void xs_pool_free_slice(struct xs_device *dev, UINT8 pool_idx, UINT32 blk
                 blk->free_ranges[i].size = size;
                 blk->free_count++;
             }
+            else returned = false;
         }
     }
 
@@ -5956,6 +5988,19 @@ static void xs_pool_free_slice(struct xs_device *dev, UINT8 pool_idx, UINT32 blk
             blk->free_cap = 0;
         }
     }
+    if (fits)
+    {
+        if (!blk->heap)
+            xs_pool_set_fit(fits, pool->block_cap, blk_idx, (struct xs_pool_fit){0});
+        else if (returned)
+        {
+            const struct xs_pool_range *range = &blk->free_ranges[i];
+            struct xs_pool_fit fit = xs_pool_range_fit(range->off, range->size);
+
+            xs_pool_set_fit(fits, pool->block_cap, blk_idx,
+                    xs_pool_combine_fits(fits[pool->block_cap + blk_idx], fit));
+        }
+    }
     LeaveCriticalSection(&dev->pool_lock);
 
     if (buffer_to_release) ID3D12Resource_Release(buffer_to_release);
@@ -5978,6 +6023,8 @@ void xs_device_destroy_mem_pools(struct xs_device *dev)
             if (pool->blocks[bi].free_ranges) HeapFree(GetProcessHeap(), 0, pool->blocks[bi].free_ranges);
         }
         if (pool->blocks) HeapFree(GetProcessHeap(), 0, pool->blocks);
+        if (dev->pool_fits[pi]) HeapFree(GetProcessHeap(), 0, dev->pool_fits[pi]);
+        dev->pool_fits[pi] = NULL;
         pool->blocks = NULL;
         pool->block_count = 0;
         pool->block_cap = 0;
@@ -6001,6 +6048,7 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
     D3D12_RESOURCE_DESC placed_desc;
     D3D12_RESOURCE_ALLOCATION_INFO info;
     struct xs_mem_pool *pool;
+    struct xs_pool_fit *fits;
     ID3D12Heap *heap = NULL;
     UINT8 pool_idx;
     UINT32 blk_idx = 0, bi, ri;
@@ -6066,9 +6114,14 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
     pool = &dev->mem_pools[pool_idx];
 
     EnterCriticalSection(&dev->pool_lock);
+    fits = dev->pool_fits[pool_idx];
     for (bi = 0; bi < pool->block_count && !found; ++bi)
     {
-        struct xs_pool_block *blk = &pool->blocks[bi];
+        struct xs_pool_block *blk;
+
+        if (fits && (bi = xs_pool_find_fit(fits, pool->block_cap, bi, size, align)) >= pool->block_count)
+            break;
+        blk = &pool->blocks[bi];
         if (!blk->heap || blk->size - blk->used < size) continue;
         for (ri = 0; ri < blk->free_count; ++ri)
         {
@@ -6079,6 +6132,7 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
             {
                 UINT64 pre = a0 - r0;
                 UINT64 suf = r1 - (a0 + size);
+                struct xs_pool_fit consumed = xs_pool_range_fit(r0, r1 - r0);
                 if (pre && suf)
                 {
                     if (blk->free_count == blk->free_cap)
@@ -6111,6 +6165,15 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
                     memmove(&blk->free_ranges[ri], &blk->free_ranges[ri + 1],
                             (blk->free_count - ri - 1u) * sizeof(blk->free_ranges[0]));
                     blk->free_count--;
+                }
+                if (fits)
+                {
+                    const struct xs_pool_fit *old = &fits[pool->block_cap + bi];
+
+                    if (consumed.bytes[XS_POOL_FIT_ANY] == old->bytes[XS_POOL_FIT_ANY]
+                            || (consumed.bytes[XS_POOL_FIT_ALIGNED]
+                            && consumed.bytes[XS_POOL_FIT_ALIGNED] == old->bytes[XS_POOL_FIT_ALIGNED]))
+                        xs_pool_set_fit(fits, pool->block_cap, bi, xs_pool_block_fit(blk));
                 }
                 blk->used += size;
                 pool->live_bytes += size;
@@ -6202,6 +6265,9 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
                 }
                 pool->blocks = nb;
                 pool->block_cap = nc;
+                /* Scanning small block tables costs less than maintaining the tree. */
+                if (nc > XS_POOL_SCAN_LIMIT)
+                    dev->pool_fits[pool_idx] = xs_pool_rebuild_fits(pool, dev->pool_fits[pool_idx]);
             }
             pool->block_count++;
         }
@@ -6236,6 +6302,8 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
                 else
                     blk->free_count = 0;
             }
+            if ((fits = dev->pool_fits[pool_idx]))
+                xs_pool_set_fit(fits, pool->block_cap, blk_idx, xs_pool_block_fit(blk));
             pool->live_bytes += size;
             pool->total_allocs++;
             aligned_off = 0;

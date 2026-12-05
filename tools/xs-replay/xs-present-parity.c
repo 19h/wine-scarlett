@@ -68,15 +68,44 @@ static int wait_for_color(HWND hwnd, COLORREF expected)
     return 0;
 }
 
+static int time_present(struct xs_cmd_queue *queue, struct xs_resource *source, HWND hwnd,
+        ID3D12Fence *fence, HANDLE done, bool expect_direct)
+{
+    enum { WARMUP = 12, FRAMES = 120 };
+    LARGE_INTEGER start, submitted, end, frequency;
+    unsigned int i;
+
+    EXPECT(QueryPerformanceFrequency(&frequency));
+    for (i = 0; i < WARMUP; ++i) CHECK(present(queue, source));
+    if (finish(queue->host_queue, fence, done, 2)) return 2;
+    if (wait_for_color(hwnd, RGB(255, 0, 0))) return 2;
+    EXPECT(queue->swapchain && queue->sc_width == 3840 && queue->sc_height == 2160);
+    EXPECT(!queue->present_cl == expect_direct);
+    QueryPerformanceCounter(&start);
+    for (i = 0; i < FRAMES; ++i) CHECK(present(queue, source));
+    QueryPerformanceCounter(&submitted);
+    if (finish(queue->host_queue, fence, done, 3)) return 2;
+    QueryPerformanceCounter(&end);
+    EXPECT(!queue->present_cl == expect_direct);
+    printf("%s path, %u 4K presents, CPU submit %.3f ms/frame, through queue fence %.3f ms/frame\n",
+            expect_direct ? "Direct" : "Copy", (unsigned int)FRAMES,
+            1000.0 * (submitted.QuadPart - start.QuadPart) / frequency.QuadPart / FRAMES,
+            1000.0 * (end.QuadPart - start.QuadPart) / frequency.QuadPart / FRAMES);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     static const float colors[][4] = {{1, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1}};
     static const float overwrite[4] = {1, 1, 1, 1};
     const bool expect_direct = argc == 2 && !strcmp(argv[1], "--direct");
     const bool expect_overlap = expect_direct || (argc == 2 && !strcmp(argv[1], "--overlap"));
+    const bool throughput_direct = argc == 2 && !strcmp(argv[1], "--throughput-direct");
+    const bool throughput = throughput_direct || (argc == 2 && !strcmp(argv[1], "--throughput-copy"));
+    const unsigned int source_count = throughput ? 1 : ARRAYSIZE(colors);
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
     const D3D12_HEAP_PROPERTIES gpu = {D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1};
-    const D3D12_DESCRIPTOR_HEAP_DESC rtv_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, ARRAYSIZE(colors)};
+    const D3D12_DESCRIPTOR_HEAP_DESC rtv_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, source_count};
     D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = 64, .Height = 64,
             .DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc.Count = 1,
             .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
@@ -95,14 +124,15 @@ int main(int argc, char **argv)
     struct present_job job;
     HANDLE done = CreateEventW(NULL, FALSE, FALSE, NULL), thread;
     DWORD status, observation;
+    int result = 0;
     HWND hwnd;
     UINT i, step, index;
 
-    EXPECT(dll && done && (argc == 1 || expect_overlap));
+    EXPECT(dll && done && (argc == 1 || expect_overlap || throughput));
     cls.hInstance = GetModuleHandleW(NULL);
     EXPECT(RegisterClassW(&cls));
     EXPECT((hwnd = CreateWindowW(cls.lpszClassName, L"XS Present fixture", WS_POPUP | WS_VISIBLE,
-            32, 32, 96, 96, NULL, NULL, cls.hInstance, NULL)));
+            32, 32, throughput ? 512 : 96, throughput ? 288 : 96, NULL, NULL, cls.hInstance, NULL)));
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
     CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
@@ -114,7 +144,12 @@ int main(int argc, char **argv)
     CHECK(ID3D12Device2_CreateDescriptorHeap(device->host_dev, &rtv_desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&rtvs));
     step = ID3D12Device2_GetDescriptorHandleIncrementSize(device->host_dev, rtv_desc.Type);
     rtv = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(rtvs);
-    for (i = 0; i < ARRAYSIZE(colors); ++i, rtv.ptr += step)
+    if (throughput)
+    {
+        desc.Width = 3840;
+        desc.Height = 2160;
+    }
+    for (i = 0; i < source_count; ++i, rtv.ptr += step)
     {
         if (i == 2) desc.Width = 96;
         CHECK(METHOD(device, 27, committed_fn)(device, &gpu, 0, &desc, D3D12_RESOURCE_STATE_RENDER_TARGET,
@@ -134,6 +169,11 @@ int main(int argc, char **argv)
     submitted = (ID3D12CommandList *)list;
     ID3D12CommandQueue_ExecuteCommandLists(queue->host_queue, 1, &submitted);
     if (finish(queue->host_queue, done_fence, done, 1)) return 2;
+    if (throughput)
+    {
+        result = time_present(queue, sources[0], hwnd, done_fence, done, throughput_direct);
+        goto cleanup;
+    }
 
     CHECK(present(queue, sources[0]));
     EXPECT(queue->swapchain && queue->sc_hwnd == hwnd);
@@ -201,7 +241,8 @@ int main(int argc, char **argv)
     EXPECT(queue->swapchain && queue->sc_width == 96);
     if (expect_direct) EXPECT(!queue->present_cl);
     if (wait_for_color(hwnd, RGB(0, 0, 255))) return 2;
-    for (i = 0; i < ARRAYSIZE(sources); ++i)
+cleanup:
+    for (i = 0; i < source_count; ++i)
         if (sources[i]) IUnknown_Release((IUnknown *)sources[i]);
     IUnknown_Release((IUnknown *)queue);
     ID3D12Fence_Release(gate);
@@ -212,5 +253,5 @@ int main(int argc, char **argv)
     IUnknown_Release((IUnknown *)device);
     DestroyWindow(hwnd);
     CloseHandle(done);
-    return 0;
+    return result;
 }

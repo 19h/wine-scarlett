@@ -92,6 +92,7 @@ static void compute_shader_key(const void *bytecode, SIZE_T size, enum xs_hw_sta
     SIZE_T i;
 
     if (rs && rs->has_inline_sampler_slots) h1 ^= 0x3c2393aba97aa12bull;
+    if (a8_rt_mask & XS_SHADER_WIDE_BUFFER_SRV) h1 ^= 0x5853524f57530001ull; /* Grouped wide SRV reads. */
     if (a8_rt_mask)
     {
         h0 ^= ((UINT64)a8_rt_mask << 48) ^ 0xa8a8a8a8ull;

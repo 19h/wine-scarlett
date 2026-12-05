@@ -532,6 +532,7 @@ struct d3d12_resource
     unsigned int flags;
     uint64_t view_serial;   /* unique, from its first buffer view on (vkd3d_create_buffer_view_for_resource) */
     struct vkd3d_texture_srv_cache *texture_srv_cache;
+    struct vkd3d_transient_srv_cache *transient_srv_cache;
 
     unsigned int map_count;
 

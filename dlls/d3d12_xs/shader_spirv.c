@@ -245,6 +245,7 @@ struct spv_ctx
     struct spv_buf sec_types;
     struct spv_buf sec_funcs;
     struct spv_buf sec_locals;
+    struct spv_buf sec_table_bases;
     struct spv_buf sec_body;
 
     UINT32 glsl_ext_id;
@@ -489,6 +490,7 @@ struct spv_ctx
     UINT32 sampler_heap_set;
     UINT32 mutable_heap_set;
     UINT32 desc_table_pc_word_off;
+    UINT32 xbox_table_base[64];
 
     /* Control flow tracking */
     UINT32 num_vgpr_alloc;
@@ -2986,9 +2988,25 @@ static UINT32 translate_heap_idx_impl(struct spv_ctx *c, UINT32 x)
 
 /* Descriptor-table bases arrive as HOST heap offsets (vkd3d table-offset push constants); map them back to the
  * Xbox index space so base + offset can cross page boundaries before translating forward again. */
-static UINT32 table_base_to_xbox(struct spv_ctx *c, UINT32 host_base)
+static UINT32 table_base_to_xbox(struct spv_ctx *c, UINT32 table_idx)
 {
-    return heap_page_lookup(c, host_base, XS_DESC_REV_BASE, XS_DESC_RING_PAGE0, XS_DESC_POOL_PAGES, 0);
+    struct spv_buf saved;
+    UINT32 host_base, xbox_base;
+
+    if (!c->rs || table_idx >= c->rs->num_desc_tables || table_idx >= ARRAY_SIZE(c->xbox_table_base))
+        return heap_page_lookup(c, load_pc_u32(c, c->desc_table_pc_word_off + table_idx),
+                XS_DESC_REV_BASE, XS_DESC_RING_PAGE0, XS_DESC_POOL_PAGES, 0);
+    if (c->xbox_table_base[table_idx]) return c->xbox_table_base[table_idx];
+
+    /* A table base and its reverse mapping are fixed for the draw or
+     * dispatch. Resolve each used table once before the guest control flow. */
+    saved = c->sec_body;
+    c->sec_body = c->sec_table_bases;
+    host_base = load_pc_u32(c, c->desc_table_pc_word_off + table_idx);
+    xbox_base = heap_page_lookup(c, host_base, XS_DESC_REV_BASE, XS_DESC_RING_PAGE0, XS_DESC_POOL_PAGES, 0);
+    c->sec_table_bases = c->sec_body;
+    c->sec_body = saved;
+    return c->xbox_table_base[table_idx] = xbox_base;
 }
 
 static UINT32 heap_idx_const(struct spv_ctx *c, UINT32 idx)
@@ -3093,7 +3111,7 @@ static UINT32 emit_buffer_read_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_o
                     : heap_idx_const(c, p->static_offset_descs);
             if (p->kind == PROV_DESC_TABLE)
             {
-                UINT32 base = table_base_to_xbox(c, load_pc_u32(c, c->desc_table_pc_word_off + p->pc_table_idx));
+                UINT32 base = table_base_to_xbox(c, p->pc_table_idx);
                 heap_idx = translate_heap_idx(c, emit_binop(c, SpvOpIAdd, c->t_u32, base, const_u32(c, p->static_offset_descs)));
                 eff_kind = resolve_table_desc_kind(c, p->root_slot, p->static_offset_descs, true);
                 is_dyn = false;
@@ -4469,7 +4487,7 @@ static void emit_buffer_write_u32_cond(struct spv_ctx *c, UINT8 sbase, UINT32 by
                     : heap_idx_const(c, p->static_offset_descs);
             if (p->kind == PROV_DESC_TABLE)
             {
-                UINT32 base = table_base_to_xbox(c, load_pc_u32(c, c->desc_table_pc_word_off + p->pc_table_idx));
+                UINT32 base = table_base_to_xbox(c, p->pc_table_idx);
                 heap_idx = translate_heap_idx(c, emit_binop(c, SpvOpIAdd, c->t_u32, base, const_u32(c, p->static_offset_descs)));
                 is_dyn = false;
             }
@@ -4603,7 +4621,7 @@ static void emit_buffer_atomic_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_o
                 : heap_idx_const(c, p->static_offset_descs);
         if (p->kind == PROV_DESC_TABLE)
         {
-            UINT32 base = table_base_to_xbox(c, load_pc_u32(c, c->desc_table_pc_word_off + p->pc_table_idx));
+            UINT32 base = table_base_to_xbox(c, p->pc_table_idx);
             heap_idx = translate_heap_idx(c, emit_binop(c, SpvOpIAdd, c->t_u32, base, const_u32(c, p->static_offset_descs)));
             is_dyn = false;
         }
@@ -4917,7 +4935,7 @@ static UINT32 emit_heap_desc_idx(struct spv_ctx *c, UINT32 sbase, enum prov_kind
         desc_idx = is_dyn ? emit_load(c, c->t_u32, p->dyn_idx_var) : heap_idx_const(c, p->static_offset_descs);
     else
     {
-        UINT32 base = table_base_to_xbox(c, load_pc_u32(c, c->desc_table_pc_word_off + p->pc_table_idx));
+        UINT32 base = table_base_to_xbox(c, p->pc_table_idx);
         desc_idx = translate_heap_idx(c, emit_binop(c, SpvOpIAdd, c->t_u32, base, const_u32(c, p->static_offset_descs)));
     }
 
@@ -9556,7 +9574,7 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 heap_idx0 = rel_idx;
                 if (base.kind == PROV_DESC_TABLE)
                 {
-                    UINT32 tbase = table_base_to_xbox(c, load_pc_u32(c, c->desc_table_pc_word_off + base.pc_table_idx));
+                    UINT32 tbase = table_base_to_xbox(c, base.pc_table_idx);
                     static_desc_off0 = base.static_offset_descs + ((UINT32)in->offset >> stride_shift);
                     heap_idx0 = emit_binop(c, SpvOpIAdd, c->t_u32, tbase,
                             emit_binop(c, SpvOpIAdd, c->t_u32, const_u32(c, base.static_offset_descs), rel_idx));
@@ -14526,7 +14544,8 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
     /* Final assembly */
     spv_ver = (prog->stage == XS_STAGE_MS) ? 0x00010400u : 0x00010300u;
     total_words = 5u + c->sec_caps.count + c->sec_entry.count + c->sec_decor.count
-            + c->sec_types.count + c->sec_funcs.count + fn_hdr.count + c->sec_locals.count + c->sec_body.count + 1u;
+            + c->sec_types.count + c->sec_funcs.count + fn_hdr.count + c->sec_locals.count
+            + c->sec_table_bases.count + c->sec_body.count + 1u;
 
     words = HeapAlloc(GetProcessHeap(), 0, total_words * sizeof(UINT32));
     if (words)
@@ -14544,6 +14563,11 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
         if (c->sec_funcs.count)  { memcpy(words + pos, c->sec_funcs.data,  c->sec_funcs.count * 4);  pos += c->sec_funcs.count; }
         if (fn_hdr.count)        { memcpy(words + pos, fn_hdr.data,        fn_hdr.count * 4);        pos += fn_hdr.count; }
         if (c->sec_locals.count) { memcpy(words + pos, c->sec_locals.data, c->sec_locals.count * 4); pos += c->sec_locals.count; }
+        if (c->sec_table_bases.count)
+        {
+            memcpy(words + pos, c->sec_table_bases.data, c->sec_table_bases.count * 4);
+            pos += c->sec_table_bases.count;
+        }
         if (c->sec_body.count)   { memcpy(words + pos, c->sec_body.data,   c->sec_body.count * 4);   pos += c->sec_body.count; }
         words[pos++] = (1u << 16) | SpvOpFunctionEnd;
 
@@ -14576,6 +14600,7 @@ done:
     spv_buf_free(&c->sec_types);
     spv_buf_free(&c->sec_funcs);
     spv_buf_free(&c->sec_locals);
+    spv_buf_free(&c->sec_table_bases);
     spv_buf_free(&c->sec_body);
     HeapFree(GetProcessHeap(), 0, bb_lbls);
     HeapFree(GetProcessHeap(), 0, bb_pcs);

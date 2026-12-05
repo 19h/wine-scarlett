@@ -16,6 +16,8 @@ typedef HRESULT (WINAPI *list_fn)(void *, UINT, D3D12_COMMAND_LIST_TYPE, void *,
 typedef HRESULT (WINAPI *heap_fn)(void *, const D3D12_DESCRIPTOR_HEAP_DESC *, REFIID, void **);
 typedef HRESULT (WINAPI *placed_fn)(void *, UINT64, const D3D12_RESOURCE_DESC *, D3D12_RESOURCE_STATES,
         const D3D12_CLEAR_VALUE *, REFIID, void **);
+typedef HRESULT (WINAPI *committed_fn)(void *, const D3D12_HEAP_PROPERTIES *, D3D12_HEAP_FLAGS,
+        const D3D12_RESOURCE_DESC *, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE *, REFIID, void **);
 typedef void (WINAPI *owned_srv_fn)(void *, void *, const D3D12_SHADER_RESOURCE_VIEW_DESC *,
         D3D12_CPU_DESCRIPTOR_HANDLE);
 typedef void (WINAPI *srv_fn)(void *, const D3D12_RESOURCE_DESC *, const D3D12XBOX_SHADER_RESOURCE_VIEW_DESC *,
@@ -206,6 +208,119 @@ static int check_pool_growth_retire(HMODULE dll, struct xs_device *device, struc
     EXPECT(work.image->host_pool_block == (expect_shared ? 0 : 1) && !work.image->host_pool_off);
     IUnknown_Release((IUnknown *)work.image);
     for (i = 1; i < ARRAYSIZE(images); ++i) IUnknown_Release((IUnknown *)images[i]);
+    return 0;
+}
+
+static int check_pool_budget(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue)
+{
+    const UINT64 block_bytes = 64ull << 20, slice_bytes = 16ull << 20;
+    const bool buffers = !!getenv("XS_TEST_POOL_BUDGET_BUFFER");
+    const bool expect_reuse = !!getenv("XS_TEST_POOL_BUDGET_REUSE");
+    const D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+            D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
+    D3D12_RESOURCE_DESC desc = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 2048, 2048, 1, 1,
+            DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, 0};
+    const GUID *iid = GUID_EXPORT(IID_ID3D12Resource);
+    struct xs_mem_pool *pool = &device->mem_pools[buffers ? 1 : 0];
+    struct xs_resource *resources[5], *replacement, *ineligible, *flagged;
+    unsigned int i, pooled = 0;
+
+    if (buffers)
+    {
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = slice_bytes;
+        desc.Height = 1;
+        desc.Format = DXGI_FORMAT_UNKNOWN;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    }
+    EXPECT(!device->vram_placed_bytes && !pool->block_count);
+    for (i = 0; i < ARRAYSIZE(resources); ++i)
+    {
+        const bool local = !i || (expect_reuse && i < 4);
+        const struct xs_resource *r;
+
+        CHECK(METHOD(device, 44, placed_fn)(device, 0, &desc, D3D12_RESOURCE_STATE_COMMON,
+                NULL, iid, (void **)&resources[i]));
+        r = resources[i];
+        EXPECT(r->host_res && r->host_is_pooled == local && r->host_in_sysmem != local);
+        EXPECT(device->vram_placed_bytes == block_bytes && pool->block_count == 1 && !pool->blocks[0].sysmem);
+        if (local)
+        {
+            ++pooled;
+            EXPECT(!r->host_pool_block && r->host_pool_idx == (buffers ? 1u : 0u)
+                    && r->host_pool_off == i * slice_bytes && r->host_pool_size == slice_bytes);
+        }
+    }
+
+    IUnknown_Release((IUnknown *)resources[0]);
+    Sleep(3100);
+    CHECK(present(queue));
+    EXPECT(!device->retired_count);
+    if (buffers) desc.Width *= 2;
+    else desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    CHECK(METHOD(device, 44, placed_fn)(device, 0, &desc, D3D12_RESOURCE_STATE_COMMON,
+            NULL, iid, (void **)&ineligible));
+    EXPECT(!ineligible->host_is_pooled && ineligible->host_in_sysmem);
+    if (buffers) desc.Width = slice_bytes;
+    else desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    CHECK(METHOD(device, 27, committed_fn)(device, &hp, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+            &desc, D3D12_RESOURCE_STATE_COMMON, NULL, iid, (void **)&flagged));
+    EXPECT(!flagged->host_is_pooled && flagged->host_in_sysmem);
+    CHECK(METHOD(device, 27, committed_fn)(device, &hp, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+            NULL, iid, (void **)&replacement));
+    EXPECT(replacement->host_is_pooled == expect_reuse && replacement->host_in_sysmem != expect_reuse);
+    if (expect_reuse) EXPECT(!replacement->host_pool_block && !replacement->host_pool_off);
+    EXPECT(device->vram_placed_bytes == block_bytes && pool->block_count == 1);
+    printf("%s budget: %u local placements, %u system-memory spills, retired range reused: %u\n",
+            buffers ? "Buffer" : "Texture", pooled, (unsigned int)ARRAYSIZE(resources) - pooled,
+            (unsigned int)replacement->host_is_pooled);
+    IUnknown_Release((IUnknown *)replacement);
+    IUnknown_Release((IUnknown *)ineligible);
+    IUnknown_Release((IUnknown *)flagged);
+    for (i = 1; i < ARRAYSIZE(resources); ++i) IUnknown_Release((IUnknown *)resources[i]);
+    return 0;
+}
+
+static int check_pool_budget_mixed(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue)
+{
+    const UINT64 block_bytes = 64ull << 20;
+    const bool expect_reuse = !!getenv("XS_TEST_POOL_BUDGET_REUSE");
+    D3D12_RESOURCE_DESC desc = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 2048, 2048, 1, 1,
+            DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, 0};
+    const GUID *iid = GUID_EXPORT(IID_ID3D12Resource);
+    struct xs_mem_pool *pool = &device->mem_pools[0];
+    struct xs_resource *resources[5], *spill, *replacement;
+    unsigned int i;
+
+    /* With an 80 MiB budget the fifth 16 MiB image grows the pool in L0. */
+    for (i = 0; i < ARRAYSIZE(resources); ++i)
+    {
+        CHECK(METHOD(device, 44, placed_fn)(device, 0, &desc, D3D12_RESOURCE_STATE_COMMON,
+                NULL, iid, (void **)&resources[i]));
+        EXPECT(resources[i]->host_is_pooled && resources[i]->host_pool_block == (i == 4));
+    }
+    EXPECT(device->vram_placed_bytes == block_bytes && pool->block_count == 2
+            && !pool->blocks[0].sysmem && pool->blocks[1].sysmem);
+    desc.Width *= 2;
+    CHECK(METHOD(device, 44, placed_fn)(device, 0, &desc, D3D12_RESOURCE_STATE_COMMON,
+            NULL, iid, (void **)&spill));
+    EXPECT(!spill->host_is_pooled && spill->host_in_sysmem);
+
+    IUnknown_Release((IUnknown *)resources[0]);
+    IUnknown_Release((IUnknown *)resources[1]);
+    Sleep(3100);
+    CHECK(present(queue));
+    EXPECT(!device->retired_count);
+    CHECK(METHOD(device, 44, placed_fn)(device, 0, &desc, D3D12_RESOURCE_STATE_COMMON,
+            NULL, iid, (void **)&replacement));
+    EXPECT(replacement->host_is_pooled == expect_reuse && replacement->host_in_sysmem != expect_reuse);
+    if (expect_reuse) EXPECT(!replacement->host_pool_block && !replacement->host_pool_off);
+    EXPECT(device->vram_placed_bytes == block_bytes && pool->block_count == 2);
+    printf("Mixed budget: spilled with only L0 space available, retired local range reused: %u\n",
+            (unsigned int)replacement->host_is_pooled);
+    IUnknown_Release((IUnknown *)replacement);
+    IUnknown_Release((IUnknown *)spill);
+    for (i = 2; i < ARRAYSIZE(resources); ++i) IUnknown_Release((IUnknown *)resources[i]);
     return 0;
 }
 
@@ -457,6 +572,16 @@ int main(void)
     if (getenv("XS_TEST_POOL_FIT"))
     {
         int status = check_pool_fit(dll, device, queue);
+
+        IUnknown_Release((IUnknown *)queue);
+        IUnknown_Release((IUnknown *)device);
+        CloseHandle(finished);
+        return status;
+    }
+    if (getenv("XS_TEST_POOL_BUDGET"))
+    {
+        int status = getenv("XS_TEST_POOL_BUDGET_MIXED") ? check_pool_budget_mixed(dll, device, queue)
+                : check_pool_budget(dll, device, queue);
 
         IUnknown_Release((IUnknown *)queue);
         IUnknown_Release((IUnknown *)device);

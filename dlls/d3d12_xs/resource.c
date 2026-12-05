@@ -492,7 +492,8 @@ static void xs_va_register(struct xs_device *dev, struct xs_resource *res)
         UINT64 seq;
         AcquireSRWLockExclusive(&dev->va_index.lock);
         seq = ++dev->va_index.seq;
-        xs_vai_insert(&dev->va_index, res->xbox_va, size, res, seq, &dev->va_history);
+        if (!xs_vai_insert(&dev->va_index, res->xbox_va, size, res, seq, &dev->va_history))
+            dev->va_range_incomplete = true;
         ReleaseSRWLockExclusive(&dev->va_index.lock);
         dev->va_nodes[dev->va_count].base = res->xbox_va;
         dev->va_nodes[dev->va_count].size = size;
@@ -2438,24 +2439,49 @@ static void xs_raw_enqueue_dirty_locked(struct xs_device *dev, struct xs_resourc
     res->in_raw_dirty_list = true;
 }
 
-static void xs_mark_raw_dirty(struct xs_device *dev, struct xs_resource *res, ULONGLONG now_ms)
+static void xs_mark_remapped_resource(struct xs_device *dev, struct xs_resource *res, ULONGLONG now_ms)
 {
-    if (res->sparse) return;
+    if (res->is_raw_placed && res->sparse) return;
     xs_resource_mark_cpu_dirty(res);
     res->last_scan_ms = 0;
     res->last_change_ms = now_ms;
-    xs_raw_enqueue_dirty_locked(dev, res);
+    if (res->is_raw_placed) xs_raw_enqueue_dirty_locked(dev, res);
 }
 
-static void xs_mark_raw_bucket(struct xs_device *dev, UINT32 head, UINT64 start, UINT64 end, ULONGLONG now_ms)
+static bool xs_remap_overlaps(UINT64 base, UINT64 size, UINT64 start, UINT64 end)
+{
+    return size && base < end && (base >= start || start - base < size);
+}
+
+static void xs_mark_remapped_bucket(struct xs_device *dev, const struct xs_va_index *ix, UINT32 head,
+        UINT64 start, UINT64 end, UINT64 page, UINT32 shift, ULONGLONG now_ms)
 {
     while (head)
     {
-        const struct xs_va_index_ent *entry = &dev->raw_range_index.ents[head];
-        if (entry->base < end && entry->base + entry->size > start)
-            xs_mark_raw_dirty(dev, entry->res, now_ms);
+        const struct xs_va_index_ent *entry = &ix->ents[head];
+
+        /* Each entry is present in every bucket touched by its range.
+         * Mark it through the first page of the overlap, including aliases. */
+        if (xs_remap_overlaps(entry->base, entry->size, start, end)
+                && (!shift || (max(entry->base, start) >> shift) == page))
+            xs_mark_remapped_resource(dev, entry->res, now_ms);
         head = entry->next;
     }
+}
+
+/* The device lock protects both indexes and the lifetime of their entries. */
+static bool xs_mark_remapped_index(struct xs_device *dev, const struct xs_va_index *ix,
+        UINT64 start, UINT64 end, ULONGLONG now_ms)
+{
+    UINT64 page;
+
+    if (!ix->small_heads || end - start > (8ull << 20)) return false;
+    for (page = start >> 16; page <= (end - 1) >> 16; ++page)
+        xs_mark_remapped_bucket(dev, ix, ix->small_heads[xs_vai_hash(page, XS_VAI_SMALL_BITS)], start, end, page, 16, now_ms);
+    for (page = start >> 24; page <= (end - 1) >> 24; ++page)
+        xs_mark_remapped_bucket(dev, ix, ix->large_heads[xs_vai_hash(page, XS_VAI_LARGE_BITS)], start, end, page, 24, now_ms);
+    xs_mark_remapped_bucket(dev, ix, ix->huge_head, start, end, 0, 0, now_ms);
+    return true;
 }
 
 void xs_device_mark_va_range_dirty(struct xs_device *dev, UINT64 dst_va, UINT64 len_bytes)
@@ -2464,45 +2490,28 @@ void xs_device_mark_va_range_dirty(struct xs_device *dev, UINT64 dst_va, UINT64 
     UINT64 dst_end;
     ULONGLONG now_ms;
 
-    if (!dev || !dst_va || !len_bytes) return;
+    if (!dev || !dst_va || !len_bytes || len_bytes > UINT64_MAX - dst_va) return;
     dst_end = dst_va + len_bytes;
     now_ms = GetTickCount64();
 
     xs_dev_lock_enter(&dev->lock);
-    for (i = 0; i < dev->va_count; ++i)
-    {
-        struct xs_resource *res = dev->va_nodes[i].res;
-        UINT64 rbase = dev->va_nodes[i].base;
-        UINT64 rend = rbase + dev->va_nodes[i].size;
-        if (res && rbase < dst_end && rend > dst_va)
+    if (dev->va_range_incomplete || !xs_mark_remapped_index(dev, &dev->va_index, dst_va, dst_end, now_ms))
+        for (i = 0; i < dev->va_count; ++i)
         {
-            xs_resource_mark_cpu_dirty(res);
-            res->last_scan_ms = 0;
-            res->last_change_ms = now_ms;
+            const struct xs_va_node *node = &dev->va_nodes[i];
+
+            if (node->res && xs_remap_overlaps(node->base, node->size, dst_va, dst_end))
+                xs_mark_remapped_resource(dev, node->res, now_ms);
         }
-    }
-    if (dev->raw_placed_count && dst_end > dev->raw_va_min && dst_va < dev->raw_va_max)
-    {
-        struct xs_va_index *ix = &dev->raw_range_index;
-        if (!dev->raw_range_incomplete && ix->small_heads && len_bytes <= (8ull << 20))
+    if (dev->raw_placed_count && dst_end > dev->raw_va_min && dst_va < dev->raw_va_max
+            && (dev->raw_range_incomplete || !xs_mark_remapped_index(dev, &dev->raw_range_index, dst_va, dst_end, now_ms)))
+        for (i = 0; i < dev->raw_placed_count; ++i)
         {
-            UINT64 page;
-            for (page = dst_va >> 16; page <= (dst_end - 1) >> 16; ++page)
-                xs_mark_raw_bucket(dev, ix->small_heads[xs_vai_hash(page, XS_VAI_SMALL_BITS)], dst_va, dst_end, now_ms);
-            for (page = dst_va >> 24; page <= (dst_end - 1) >> 24; ++page)
-                xs_mark_raw_bucket(dev, ix->large_heads[xs_vai_hash(page, XS_VAI_LARGE_BITS)], dst_va, dst_end, now_ms);
-            xs_mark_raw_bucket(dev, ix->huge_head, dst_va, dst_end, now_ms);
+            struct xs_resource *res = dev->raw_placed_res[i];
+
+            if (res && xs_remap_overlaps(res->xbox_va, res->size_bytes, dst_va, dst_end))
+                xs_mark_remapped_resource(dev, res, now_ms);
         }
-        else
-        {
-            for (i = 0; i < dev->raw_placed_count; ++i)
-            {
-                struct xs_resource *res = dev->raw_placed_res[i];
-                if (res && res->xbox_va < dst_end && res->xbox_va + res->size_bytes > dst_va)
-                    xs_mark_raw_dirty(dev, res, now_ms);
-            }
-        }
-    }
     LeaveCriticalSection(&dev->lock);
 }
 

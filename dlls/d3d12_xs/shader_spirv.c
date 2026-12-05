@@ -431,6 +431,7 @@ struct spv_ctx
     UINT32 bb_s_id[MAX_SGPRS];
     UINT32 bb_s_f32[MAX_SGPRS];
     bool   bb_s_dirty[MAX_SGPRS];
+    UINT32 bb_fixed_desc_idx[MAX_SGPRS];
     UINT32 bb_v_id[2][MAX_VGPRS];
     UINT32 bb_v_f32[2][MAX_VGPRS];
     bool   bb_v_dirty[2][MAX_VGPRS];
@@ -976,10 +977,21 @@ static UINT32 get_desc_idx_var(struct spv_ctx *c, UINT32 sgpr)
     return c->desc_idx_var[sgpr];
 }
 
-static void store_desc_idx_var(struct spv_ctx *c, UINT32 dv, UINT32 val)
+static UINT32 get_fixed_desc_idx(const struct spv_ctx *c, UINT32 sgpr)
 {
+    return c->bb_cache_active && sgpr < MAX_SGPRS && c->prov[sgpr].dyn_idx_var
+            && c->prov[sgpr].dyn_idx_var == c->desc_idx_var[sgpr] ? c->bb_fixed_desc_idx[sgpr] : 0;
+}
+
+static UINT32 store_desc_idx_var(struct spv_ctx *c, UINT32 sgpr, UINT32 val, bool fixed)
+{
+    UINT32 dv = get_desc_idx_var(c, sgpr);
     UINT32 i;
+
     emit_store(c, dv, val);
+    /* Keep the store for successor blocks. The SSA value is known to
+     * dominate only uses in this guest block. */
+    if (sgpr < MAX_SGPRS) c->bb_fixed_desc_idx[sgpr] = fixed ? val : 0;
     for (i = 0; i < c->bb_buf_cache_cnt; )
     {
         if (c->bb_buf_cache[i].dyn_idx_var == dv)
@@ -987,6 +999,14 @@ static void store_desc_idx_var(struct spv_ctx *c, UINT32 dv, UINT32 val)
         else
             i++;
     }
+    return dv;
+}
+
+static UINT32 copy_desc_idx_var(struct spv_ctx *c, UINT32 dst, UINT32 src)
+{
+    UINT32 fixed = get_fixed_desc_idx(c, src);
+
+    return store_desc_idx_var(c, dst, fixed ? fixed : emit_load(c, c->t_u32, c->prov[src].dyn_idx_var), !!fixed);
 }
 
 static void bb_cache_reset(struct spv_ctx *c)
@@ -994,6 +1014,7 @@ static void bb_cache_reset(struct spv_ctx *c)
     memset(c->bb_s_id, 0, sizeof(c->bb_s_id));
     memset(c->bb_s_f32, 0, sizeof(c->bb_s_f32));
     memset(c->bb_s_dirty, 0, sizeof(c->bb_s_dirty));
+    memset(c->bb_fixed_desc_idx, 0, sizeof(c->bb_fixed_desc_idx));
     memset(c->bb_v_id, 0, sizeof(c->bb_v_id));
     memset(c->bb_v_f32, 0, sizeof(c->bb_v_f32));
     memset(c->bb_v_dirty, 0, sizeof(c->bb_v_dirty));
@@ -3039,10 +3060,15 @@ static UINT32 heap_idx_const(struct spv_ctx *c, UINT32 idx)
     return (idx < XS_DESC_RING_BASE) ? const_u32(c, idx) : translate_heap_idx(c, const_u32(c, idx));
 }
 
+static bool has_fixed_table_base(const struct spv_ctx *c, UINT32 table)
+{
+    return !c->diag_on && c->rs && table < c->rs->num_desc_tables && table < ARRAY_SIZE(c->xbox_table_base);
+}
+
 static UINT32 table_slot_to_host(struct spv_ctx *c, UINT32 table, UINT32 offset)
 {
     UINT32 base = table_base_to_xbox(c, table), start = c->sec_body.count, id, i;
-    bool cache = !c->diag_on && c->rs && table < c->rs->num_desc_tables && table < ARRAY_SIZE(c->xbox_table_base);
+    bool cache = has_fixed_table_base(c, table);
 
     if (cache)
     {
@@ -3170,7 +3196,8 @@ static UINT32 emit_buffer_read_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_o
     if (p && (p->kind == PROV_HEAP_CBV || p->kind == PROV_HEAP_SRV || p->kind == PROV_HEAP_UAV || p->kind == PROV_DESC_TABLE))
     {
         enum prov_kind eff_kind = p->kind;
-        bool is_dyn = (p->dyn_idx_var != 0);
+        UINT32 fixed = get_fixed_desc_idx(c, sbase);
+        bool is_dyn = p->dyn_idx_var && !fixed;
         bool can_cache = (c->bb_cache_active && p->kind != PROV_DESC_TABLE);
         UINT32 cache_off = is_dyn ? 0u : p->static_offset_descs;
         UINT32 cached = 0, ci;
@@ -3191,14 +3218,14 @@ static UINT32 emit_buffer_read_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_o
         }
         if (!cached)
         {
-            heap_idx = is_dyn ? emit_load(c, c->t_u32, p->dyn_idx_var)
-                    : heap_idx_const(c, p->static_offset_descs);
             if (p->kind == PROV_DESC_TABLE)
             {
                 heap_idx = table_slot_to_host(c, p->pc_table_idx, p->static_offset_descs);
                 eff_kind = resolve_table_desc_kind(c, p->root_slot, p->static_offset_descs, true);
                 is_dyn = false;
             }
+            else if (fixed) heap_idx = fixed;
+            else heap_idx = is_dyn ? emit_load(c, c->t_u32, p->dyn_idx_var) : heap_idx_const(c, p->static_offset_descs);
             if (is_dyn) add_decor(c, heap_idx, SpvDecorationNonUniform);
         }
         if (eff_kind == PROV_HEAP_CBV)
@@ -4546,7 +4573,8 @@ static void emit_buffer_write_u32_cond(struct spv_ctx *c, UINT8 sbase, UINT32 by
 
     if (p && (p->kind == PROV_HEAP_UAV || p->kind == PROV_HEAP_SRV || p->kind == PROV_DESC_TABLE))
     {
-        bool is_dyn = (p->dyn_idx_var != 0);
+        UINT32 fixed = get_fixed_desc_idx(c, sbase);
+        bool is_dyn = p->dyn_idx_var && !fixed;
         bool can_cache = (c->bb_cache_active && p->kind != PROV_DESC_TABLE);
         UINT32 cache_off = is_dyn ? 0u : p->static_offset_descs;
         UINT32 ci;
@@ -4565,14 +4593,14 @@ static void emit_buffer_write_u32_cond(struct spv_ctx *c, UINT8 sbase, UINT32 by
         }
         if (!img)
         {
-            UINT32 arr, ptr;
-            UINT32 heap_idx = is_dyn ? emit_load(c, c->t_u32, p->dyn_idx_var)
-                    : heap_idx_const(c, p->static_offset_descs);
+            UINT32 arr, ptr, heap_idx;
             if (p->kind == PROV_DESC_TABLE)
             {
                 heap_idx = table_slot_to_host(c, p->pc_table_idx, p->static_offset_descs);
                 is_dyn = false;
             }
+            else if (fixed) heap_idx = fixed;
+            else heap_idx = is_dyn ? emit_load(c, c->t_u32, p->dyn_idx_var) : heap_idx_const(c, p->static_offset_descs);
             if (is_dyn) add_decor(c, heap_idx, SpvDecorationNonUniform);
             ensure_img_buf_uav_type(c);
             arr = ensure_heap_array(c, &c->var_heap_buf_uav, c->t_img_buf_uav, c->mutable_heap_set);
@@ -4697,15 +4725,15 @@ static void emit_buffer_atomic_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_o
 
     if (p && (p->kind == PROV_HEAP_UAV || p->kind == PROV_HEAP_SRV || p->kind == PROV_DESC_TABLE))
     {
-        UINT32 arr;
-        bool is_dyn = (p->dyn_idx_var != 0);
-        UINT32 heap_idx = is_dyn ? emit_load(c, c->t_u32, p->dyn_idx_var)
-                : heap_idx_const(c, p->static_offset_descs);
+        UINT32 arr, heap_idx, fixed = get_fixed_desc_idx(c, sbase);
+        bool is_dyn = p->dyn_idx_var && !fixed;
         if (p->kind == PROV_DESC_TABLE)
         {
             heap_idx = table_slot_to_host(c, p->pc_table_idx, p->static_offset_descs);
             is_dyn = false;
         }
+        else if (fixed) heap_idx = fixed;
+        else heap_idx = is_dyn ? emit_load(c, c->t_u32, p->dyn_idx_var) : heap_idx_const(c, p->static_offset_descs);
         if (is_dyn) add_decor(c, heap_idx, SpvDecorationNonUniform);
         ensure_img_buf_uav_type(c);
         arr = ensure_heap_array(c, &c->var_heap_buf_uav, c->t_img_buf_uav, c->mutable_heap_set);
@@ -4986,7 +5014,7 @@ static UINT32 emit_heap_desc_idx(struct spv_ctx *c, UINT32 sbase, enum prov_kind
     const struct sgpr_prov *p = (sbase < MAX_SGPRS) ? &c->prov[sbase] : NULL;
     enum prov_kind eff_kind;
     bool is_dyn, can_cache;
-    UINT32 cache_off, ci, desc_idx;
+    UINT32 cache_off, ci, desc_idx, fixed;
 
     if (!p || (p->kind != PROV_HEAP_SRV && p->kind != PROV_HEAP_UAV && p->kind != PROV_DESC_TABLE))
         return 0;
@@ -5012,10 +5040,13 @@ static UINT32 emit_heap_desc_idx(struct spv_ctx *c, UINT32 sbase, enum prov_kind
         }
     }
 
-    if (p->kind == PROV_HEAP_SRV || p->kind == PROV_HEAP_UAV)
-        desc_idx = is_dyn ? emit_load(c, c->t_u32, p->dyn_idx_var) : heap_idx_const(c, p->static_offset_descs);
-    else
+    fixed = get_fixed_desc_idx(c, sbase);
+    if (p->kind == PROV_DESC_TABLE)
         desc_idx = table_slot_to_host(c, p->pc_table_idx, p->static_offset_descs);
+    else if (fixed)
+        desc_idx = fixed;
+    else
+        desc_idx = is_dyn ? emit_load(c, c->t_u32, p->dyn_idx_var) : heap_idx_const(c, p->static_offset_descs);
 
     if (can_cache && c->bb_buf_cache_cnt < ARRAY_SIZE(c->bb_buf_cache))
     {
@@ -6651,11 +6682,7 @@ static void copy_sgpr_prov(struct spv_ctx *c, UINT32 dst, UINT32 src)
     if (dst >= MAX_SGPRS || src >= MAX_SGPRS) return;
     c->prov[dst] = c->prov[src];
     if (c->prov[src].dyn_idx_var && dst != src)
-    {
-        UINT32 dv = get_desc_idx_var(c, dst);
-        store_desc_idx_var(c, dv, emit_load(c, c->t_u32, c->prov[src].dyn_idx_var));
-        c->prov[dst].dyn_idx_var = dv;
-    }
+        c->prov[dst].dyn_idx_var = copy_desc_idx_var(c, dst, src);
 }
 
 static bool is_addr_base_prov(enum prov_kind k)
@@ -7485,11 +7512,7 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                     {
                         c->prov[in->dst] = c->prov[in->src0];
                         if (c->prov[in->src0].dyn_idx_var && in->dst != in->src0)
-                        {
-                            UINT32 dv = get_desc_idx_var(c, in->dst);
-                            store_desc_idx_var(c, dv, emit_load(c, c->t_u32, c->prov[in->src0].dyn_idx_var));
-                            c->prov[in->dst].dyn_idx_var = dv;
-                        }
+                            c->prov[in->dst].dyn_idx_var = copy_desc_idx_var(c, in->dst, in->src0);
                     }
                     c->s_rsrc1_bits[in->dst] = src_cb;
                     c->s_const_valid[in->dst] = src_cv;
@@ -7533,11 +7556,7 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                             c->s_const_valid[in->dst + 1] = src_cv1;
                         }
                         if (c->prov[in->src0].dyn_idx_var && in->dst != in->src0)
-                        {
-                            UINT32 dv = get_desc_idx_var(c, in->dst);
-                            store_desc_idx_var(c, dv, emit_load(c, c->t_u32, c->prov[in->src0].dyn_idx_var));
-                            c->prov[in->dst].dyn_idx_var = dv;
-                        }
+                            c->prov[in->dst].dyn_idx_var = copy_desc_idx_var(c, in->dst, in->src0);
                     }
                     else
                     {
@@ -9042,11 +9061,8 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                             c->prov[in->dst] = c->v_spills[k].prov;
                             c->s_rsrc1_bits[in->dst] = c->v_spills[k].rsrc1_bits;
                             if (c->prov[in->dst].dyn_idx_var)
-                            {
-                                UINT32 idx_var = get_desc_idx_var(c, in->dst);
-                                store_desc_idx_var(c, idx_var, emit_load(c, c->t_u32, c->v_spills[k].desc_idx_var));
-                                c->prov[in->dst].dyn_idx_var = idx_var;
-                            }
+                                c->prov[in->dst].dyn_idx_var = store_desc_idx_var(c, in->dst,
+                                        emit_load(c, c->t_u32, c->v_spills[k].desc_idx_var), false);
                             break;
                         }
                     }
@@ -9689,8 +9705,7 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                         else
                             hidx = emit_glsl2(c, GLSLstd450UMin, c->t_u32, hidx, const_u32(c, 2047u));
                     }
-                    idx_var = get_desc_idx_var(c, dst_s);
-                    store_desc_idx_var(c, idx_var, hidx);
+                    idx_var = store_desc_idx_var(c, dst_s, hidx, fixed_slot && has_fixed_table_base(c, base.pc_table_idx));
                     c->prov[dst_s].kind = dst_kind;
                     c->prov[dst_s].root_slot = base.root_slot;
                     c->prov[dst_s].dyn_idx_var = idx_var;
@@ -10243,7 +10258,8 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
          * all dims 0..7 (1D/2D/3D/Cube/1DArr/2DArr/2DMS/2DMSArr), a16, g16, d16, unrm, NonUniform! */
         const struct sgpr_prov *ip = (in->sbase < MAX_SGPRS) ? &c->prov[in->sbase] : NULL;
         const struct sgpr_prov *sp = (in->ssamp < MAX_SGPRS) ? &c->prov[in->ssamp] : NULL;
-        bool img_dyn = (ip && ip->dyn_idx_var != 0);
+        UINT32 fixed = get_fixed_desc_idx(c, in->sbase);
+        bool img_dyn = ip && ip->dyn_idx_var && !fixed;
         UINT32 heap_idx, slot = 0, half = 0;
 
         /* The register-only BVH fallback has no image descriptor to resolve. */
@@ -10261,10 +10277,10 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             break;
         }
 
-        heap_idx = img_dyn ? emit_load(c, c->t_u32, ip->dyn_idx_var)
+        heap_idx = fixed ? fixed : img_dyn ? emit_load(c, c->t_u32, ip->dyn_idx_var)
                            : (ip ? heap_idx_const(c, ip->static_offset_descs) : const_u32(c, 0));
         if (img_dyn) add_decor(c, heap_idx, SpvDecorationNonUniform);
-        if (!ip || (ip->kind != PROV_HEAP_SRV && ip->kind != PROV_HEAP_UAV && !img_dyn))
+        if (!ip || (ip->kind != PROV_HEAP_SRV && ip->kind != PROV_HEAP_UAV && !ip->dyn_idx_var))
             note_zero_fallback(c, XS_GAP_OP_UNKNOWN_IMAGE);
 
         if ((in->op == 0x60u && c->prog->stage == XS_STAGE_PS && in->dim < 6u)

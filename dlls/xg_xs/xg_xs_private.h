@@ -312,6 +312,19 @@ struct xg_format_info
     bool           is_yuv;
 };
 
+/* Immutable address contributions shared by planes with the same equation. */
+struct xg_swizzle_table
+{
+    UINT32 pat_x[256];
+    UINT32 pat_y[256];
+    UINT32 pat_z[64];
+    UINT16 xor_tile_x_step[9][16]; /* Indexed by the log2 of the tile width. */
+    UINT16 xor_y_step[16];
+    UINT32 pat_mask_x;
+    UINT32 pat_mask_y;
+    UINT32 pat_mask_z;
+};
+
 /* Computed per-plane swizzle parameters for fast addressing/tiling */
 struct xg_plane_swizzle
 {
@@ -336,14 +349,7 @@ struct xg_plane_swizzle
     bool                  is_xor;
     bool                  is_series_x;
     int                   xor_family;   /* 0..11 or -1 */
-    UINT32                pat_x[256];
-    UINT32                pat_y[256];
-    UINT32                pat_z[64];
-    UINT16                xor_tile_x_step[16]; /* XOR deltas for advancing to the next tile column */
-    UINT16                xor_y_step[16];     /* XOR deltas for advancing to the next element row */
-    UINT32                pat_mask_x;
-    UINT32                pat_mask_y;
-    UINT32                pat_mask_z;
+    const struct xg_swizzle_table *table;
     UINT32                mip_tail_x[XG_MAX_MIPS];
     UINT32                mip_tail_y[XG_MAX_MIPS];
     UINT32                mip_tail_byte_offset[XG_MAX_MIPS];

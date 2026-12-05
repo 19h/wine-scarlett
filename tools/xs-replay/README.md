@@ -43,6 +43,14 @@ sides of the 64-record boundary. To measure just descriptor recording and
 publication, pass the two modules from the default translator mode followed
 by `--time-views`. This times recording and closing lists with 64 batches
 of 64 views each, without submitting them or timing allocator resets.
+`--time-guest` takes the same arguments as `--guest` and measures guest
+recording and close without submitting the list. `--guest-fallback`
+follows a counted group with a direct mesh draw using partial constant
+updates and a different root SRV. For `--guest-table` and
+`--guest-paged-table`, substitute the mesh module from `--table-records`
+and the two versions of `mesh-root-table.frag` compiled with and without
+`-DCOUNTED`. These modes change the table inside the counted group, then
+read a third table through ordinary multi-record indirect execution.
 The `--materialize` mode accepts a captured root signature, mesh shader and
 pixel shader followed by `--materialize`. It checks creation of both
 pipelines without executing captured shader work. Use an isolated software

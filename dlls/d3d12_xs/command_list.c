@@ -803,8 +803,9 @@ static void xs_cl_restore_graphics_root_state(struct xs_cmd_list *cl)
     UINT32 i, lim;
     xs_cl_invalidate_gfx_root_args(cl);
     if (!cl->host_cl || !rs || !rs->host_rs) return;
-    if (xs_device_ensure_indirect_clamp(cl->dev) && cl->dev->indirect_clamp_rs)
-        ID3D12GraphicsCommandList6_SetGraphicsRootSignature(cl->host_cl, cl->dev->indirect_clamp_rs);
+    /* A repeated signature bind preserves host arguments. Force their
+     * invalidation before replaying the guest state. */
+    ID3D12GraphicsCommandList6_SetGraphicsRootSignature(cl->host_cl, NULL);
     ID3D12GraphicsCommandList6_SetGraphicsRootSignature(cl->host_cl, rs->host_rs);
     lim = rs->num_params < 64u ? rs->num_params : 64u;
     for (i = 0; i < lim; ++i)
@@ -843,8 +844,7 @@ static void xs_cl_restore_compute_root_state(struct xs_cmd_list *cl)
     struct xs_root_sig *rs = cl->cur_cmp_rs;
     UINT32 i, lim;
     if (!cl->host_cl || !rs || !rs->host_rs) return;
-    if (xs_device_ensure_indirect_clamp(cl->dev) && cl->dev->indirect_clamp_rs)
-        ID3D12GraphicsCommandList6_SetComputeRootSignature(cl->host_cl, cl->dev->indirect_clamp_rs);
+    ID3D12GraphicsCommandList6_SetComputeRootSignature(cl->host_cl, NULL);
     ID3D12GraphicsCommandList6_SetComputeRootSignature(cl->host_cl, rs->host_rs);
     lim = rs->num_params < 64u ? rs->num_params : 64u;
     for (i = 0; i < lim; ++i)
@@ -2024,6 +2024,7 @@ static bool xs_cl_emit_compute_batch(struct xs_cmd_list *cl, UINT x, UINT y, UIN
         ID3D12GraphicsCommandList6_ExecuteIndirect(cl->host_cl, cl->dev->compute_batch_signature, 1, upload, offset, NULL, 0);
         ID3D12GraphicsCommandList6_SetComputeRootSignature(cl->host_cl, rs->host_rs);
         cl->cmp_roots_clobbered = true;
+        if (cl->cur_gfx_rs) cl->gfx_roots_clobbered = true;
         cl->bound_host_pso = NULL;
         cl->compute_batch.args = args;
         cl->compute_batch.records = record;
@@ -2123,7 +2124,9 @@ static void xs_cl_Dispatch_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
             }
         }
     }
-    xs_cl_prepare_compute_roots(cl);
+    /* Appending uses the guest shadow state. Restore the ordinary root
+     * arguments only if this dispatch falls back to the host path. */
+    if (!cl->compute_batch.args) xs_cl_prepare_compute_roots(cl);
     if (ensure_host_pso_bound(cl))
     {
         if (cl->dev && cl->dev->in_3d_world && cl->cur_pso && cl->cur_pso->cs.data && cl->cur_pso->cs.size >= 8 && XS_GETENV("XS_LOG_RUN_CS"))
@@ -2202,6 +2205,7 @@ static void xs_cl_Dispatch_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
         if (!xs_cl_emit_compute_batch(cl, x, y, z))
         {
             xs_cl_close_compute_batch(cl);
+            if (cl->cmp_roots_clobbered) xs_cl_prepare_compute_roots(cl);
             ID3D12GraphicsCommandList6_Dispatch(cl->host_cl, x, y, z);
         }
     }
@@ -3203,7 +3207,7 @@ static void WINAPI xs_cl_SetComputeRootSignature(struct xs_cmd_list *cl, struct 
 {
     if (cl->cur_cmp_rs == rs)
     {
-        if (cl->cmp_roots_clobbered)
+        if (cl->cmp_roots_clobbered && !cl->compute_batch.args)
         {
             xs_cl_restore_compute_root_state(cl);
             cl->cmp_roots_clobbered = false;
@@ -3286,7 +3290,7 @@ static void WINAPI xs_cl_SetComputeRootDescriptorTable(struct xs_cmd_list *cl, U
                     cl->compute_batch_tables &= ~(UINT64_C(1) << idx);
             }
         }
-        if (cl->host_cl)
+        if (cl->host_cl && !cl->compute_batch.args)
             xs_cl_set_host_table(cl, TRUE, idx, hh, guest_index);
     }
 }
@@ -3453,7 +3457,8 @@ static void WINAPI xs_cl_SetComputeRoot32BitConstant(struct xs_cmd_list *cl, UIN
     record_user_data_const(cl->cur_cmp_rs, cl->cmp_user_data, &cl->cmp_ud_dirty, idx, off, 1, &data);
     if (idx < 64) cl->cmp_root_kind[idx] = 2;
     if (cl->cur_gfx_rs) cl->gfx_roots_clobbered = true;
-    if (cl->host_cl) ID3D12GraphicsCommandList6_SetComputeRoot32BitConstant(cl->host_cl, idx, data, off);
+    if (cl->host_cl && !cl->compute_batch.args)
+        ID3D12GraphicsCommandList6_SetComputeRoot32BitConstant(cl->host_cl, idx, data, off);
 }
 
 static void WINAPI xs_cl_SetGraphicsRoot32BitConstant(struct xs_cmd_list *cl, UINT idx, UINT data, UINT off)
@@ -3471,7 +3476,8 @@ static void WINAPI xs_cl_SetComputeRoot32BitConstants(struct xs_cmd_list *cl, UI
     record_user_data_const(cl->cur_cmp_rs, cl->cmp_user_data, &cl->cmp_ud_dirty, idx, off, n, (const UINT32 *)d);
     if (idx < 64) cl->cmp_root_kind[idx] = 2;
     if (cl->cur_gfx_rs) cl->gfx_roots_clobbered = true;
-    if (cl->host_cl) ID3D12GraphicsCommandList6_SetComputeRoot32BitConstants(cl->host_cl, idx, n, d, off);
+    if (cl->host_cl && !cl->compute_batch.args)
+        ID3D12GraphicsCommandList6_SetComputeRoot32BitConstants(cl->host_cl, idx, n, d, off);
 }
 
 static void WINAPI xs_cl_SetGraphicsRoot32BitConstants(struct xs_cmd_list *cl, UINT idx, UINT n, const void *d, UINT off)

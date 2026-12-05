@@ -96,7 +96,7 @@ struct xs_sparse_state
     UINT32 alias_capacity;
     bool alias_batch_valid, alias_batch_unavailable;
     bool frames_changed, sources_changed, watch_plan_valid, write_delta_unavailable;
-    bool mapping_validation_unavailable;
+    bool mapping_validation_unavailable, write_history_unavailable;
     struct gameos_physical_mapping_query *watch_query;
     struct gameos_physical_mapping_index watch_index;
     struct gameos_physical_mappings *watch_mappings;
@@ -784,6 +784,13 @@ static bool xs_sparse_query_writes(struct xs_sparse_state *state, ULONG bytes)
     UINT32 i;
     LONG status;
 
+    if (!state->write_history_unavailable && state->writes->epoch && state->frame_count >= 256)
+    {
+        status = state->gameos(GAMEOS_QUERY_PHYSICAL_WRITE_HISTORY, state->watch_index.frames,
+                sizeof(state->watch_index.frames), state->writes, bytes);
+        if (!status) return true;
+        if (status == STATUS_NOT_SUPPORTED) state->write_history_unavailable = true;
+    }
     if (!state->write_delta_unavailable)
     {
         status = state->gameos(GAMEOS_QUERY_PHYSICAL_WRITE_DELTA, state->watch_query->frames,

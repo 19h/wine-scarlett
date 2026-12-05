@@ -17,16 +17,22 @@ typedef HRESULT (WINAPI *serialize_fn)(const D3D12_ROOT_SIGNATURE_DESC *, D3D_RO
         ID3DBlob **, ID3DBlob **);
 typedef HRESULT (WINAPI *root_fn)(void *, UINT, const void *, SIZE_T, REFIID, void **);
 typedef HRESULT (WINAPI *allocator_fn)(void *, D3D12_COMMAND_LIST_TYPE, REFIID, void **);
+typedef HRESULT (WINAPI *heap_fn)(void *, const D3D12_DESCRIPTOR_HEAP_DESC *, REFIID, void **);
 typedef HRESULT (WINAPI *list_fn)(void *, UINT, D3D12_COMMAND_LIST_TYPE, void *, void *, REFIID, void **);
 typedef HRESULT (WINAPI *signature_fn)(void *, const D3D12_COMMAND_SIGNATURE_DESC *, void *, REFIID, void **);
 typedef HRESULT (WINAPI *stream_pso_fn)(void *, const D3D12_PIPELINE_STATE_STREAM_DESC *, REFIID, void **);
 typedef HRESULT (WINAPI *committed_fn)(void *, const D3D12_HEAP_PROPERTIES *, D3D12_HEAP_FLAGS,
         const D3D12_RESOURCE_DESC *, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE *, REFIID, void **);
 typedef void (WINAPI *set_root_fn)(void *, void *);
+typedef void (WINAPI *set_heaps_fn)(void *, UINT, void *const *);
+typedef void (WINAPI *set_table_fn)(void *, UINT, D3D12_GPU_DESCRIPTOR_HANDLE);
+typedef void (WINAPI *create_cbv_fn)(void *, const D3D12_CONSTANT_BUFFER_VIEW_DESC *, D3D12_CPU_DESCRIPTOR_HANDLE);
+typedef void (WINAPI *set_constant_fn)(void *, UINT, UINT, UINT);
 typedef void (WINAPI *set_constants_fn)(void *, UINT, UINT, const void *, UINT);
 typedef void (WINAPI *set_srv_fn)(void *, UINT, UINT64);
 typedef void (WINAPI *set_scissor_fn)(void *, UINT, const D3D12_RECT *);
 typedef void (WINAPI *indirect_fn)(void *, void *, UINT, void *, UINT64, void *, UINT64);
+typedef void (WINAPI *dispatch_mesh_fn)(void *, UINT, UINT, UINT);
 
 static D3D12_SHADER_BYTECODE read_blob(const char *path)
 {
@@ -113,10 +119,17 @@ int main(int argc, char **argv)
         D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
         0.0f, 1, D3D12_COMPARISON_FUNC_ALWAYS, D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
         0.0f, 1000.0f, 0, 0, D3D12_SHADER_VISIBILITY_PIXEL};
+    const D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 1};
     const D3D12_ROOT_PARAMETER params[] = {{.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV},
-        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants = {0, 0, 2}}};
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants = {0, 0, 2}},
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {1, &range}}};
     const bool full = argc == 6 && !strcmp(argv[3], "--guest-full");
-    const bool guest = full || (argc == 6 && (!strcmp(argv[3], "--guest") || !strcmp(argv[3], "--guest-split")
+    const bool paged = argc == 6 && !strcmp(argv[3], "--guest-paged-table");
+    const bool table = paged || (argc == 6 && !strcmp(argv[3], "--guest-table"));
+    const bool fallback = table || (argc == 6 && !strcmp(argv[3], "--guest-fallback"));
+    const bool time_guest = argc == 6 && !strcmp(argv[3], "--time-guest");
+    const bool guest = full || fallback || time_guest
+            || (argc == 6 && (!strcmp(argv[3], "--guest") || !strcmp(argv[3], "--guest-split")
             || !strcmp(argv[3], "--guest-control")));
     const bool split = guest && !strcmp(argv[3], "--guest-split");
     const bool control = guest && !strcmp(argv[3], "--guest-control");
@@ -124,7 +137,7 @@ int main(int argc, char **argv)
     const bool translated = guest || (argc == 4 && !strcmp(argv[3], "--translated"));
     const bool unsupported = argc == 4 && !strcmp(argv[3], "--unsupported");
     const bool time_views = argc == 4 && !strcmp(argv[3], "--time-views");
-    const D3D12_ROOT_SIGNATURE_DESC sig = {translated ? ARRAYSIZE(params) : 0, params, 1, &sampler};
+    const D3D12_ROOT_SIGNATURE_DESC sig = {translated ? ARRAYSIZE(params) - !table : 0, params, 1, &sampler};
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
     const D3D12_INDIRECT_ARGUMENT_DESC mesh_arg = {.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH};
@@ -133,7 +146,8 @@ int main(int argc, char **argv)
     const D3D12_HEAP_PROPERTIES up = {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1};
     const D3D12_HEAP_PROPERTIES gpu = {D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1};
     const D3D12_HEAP_PROPERTIES rb = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
-    D3D12_RESOURCE_DESC buffer = {D3D12_RESOURCE_DIMENSION_BUFFER, 0, full ? 2048 : 1024, 1, 1, 1, 0, {1, 0},
+    D3D12_RESOURCE_DESC buffer = {D3D12_RESOURCE_DIMENSION_BUFFER, 0, full || time_guest ? 2048 : 1024,
+        1, 1, 1, 0, {1, 0},
         D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     const D3D12_RESOURCE_DESC image = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 4, 2, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM,
         {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
@@ -160,7 +174,7 @@ int main(int argc, char **argv)
     };
     const D3D12_PIPELINE_STATE_STREAM_DESC stream_desc = {sizeof(stream), &stream};
     const D3D12_VIEWPORT viewport = {0.0f, 0.0f, 4.0f, 2.0f, 0.0f, 1.0f};
-    const D3D12_RECT rect = {0, 0, 4, 2}, half = {2, 0, 4, 1};
+    const D3D12_RECT rect = {0, 0, 4, 2}, half = {2, 0, 4, 1}, bottom = {2, 1, 4, 2};
     const FLOAT zero[4] = {0};
     D3D12_RESOURCE_BARRIER transition = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
         .Transition = {NULL, 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE}};
@@ -174,6 +188,7 @@ int main(int argc, char **argv)
     struct xs_pso guest_pso = {.is_mesh = true, .indirect_read_only = true};
     struct xs_cmd_alloc *guest_allocator;
     struct xs_cmd_list *guest_list = NULL;
+    struct xs_desc_heap *guest_heap = NULL;
     struct xs_cmd_sig *guest_indirect;
     struct xs_resource *guest_records, *guest_buffers[2];
     ID3D12Device2 *device;
@@ -190,6 +205,7 @@ int main(int argc, char **argv)
     bind_batch_fn bind_batch;
     set_view_fn set_view;
     D3D12_CPU_DESCRIPTOR_HANDLE rtv;
+    D3D12_GPU_DESCRIPTOR_HANDLE tables[ARRAYSIZE(colours)];
     UINT64 va, token, replacement;
     UINT set;
     UINT32 *words, *mapped;
@@ -270,6 +286,7 @@ int main(int argc, char **argv)
         stream.mesh.value = read_shader(argv[4], UINT_MAX);
         stream.pixel.value = read_shader(argv[5], UINT_MAX);
         EXPECT(stream.mesh.value.pShaderBytecode && stream.pixel.value.pShaderBytecode);
+        if (table) ((UINT32 *)stream.pixel.value.pShaderBytecode)[2] = WINE_D3D12_SCARLETT_SPIRV_GENERATOR;
         CHECK(ID3D12Device2_CreatePipelineState(device, &stream_desc, GUID_EXPORT(IID_ID3D12PipelineState), (void **)&pso));
         guest_pso.host_pso = pso;
     }
@@ -324,6 +341,7 @@ int main(int argc, char **argv)
         mapped[70] = mapped[71] = mapped[72] = 1;
         mapped[128] = 1;
     }
+    if (table) mapped[76] = mapped[77] = mapped[78] = 1;
     for (unsigned i = 0; i < 2; ++i)
     {
         if (guest)
@@ -344,7 +362,7 @@ int main(int argc, char **argv)
             words[67 + 4 * i] = 0;
             words[68 + 4 * i] = 0x3f800000;
         }
-        if (full && i == 1)
+        if ((full && i == 1) || (fallback && !i))
         {
             words[73] = words[74] = 0;
             words[75] = words[76] = 0x3f800000;
@@ -352,6 +370,28 @@ int main(int argc, char **argv)
         ID3D12Resource_Unmap(root_buffers[i], 0, NULL);
     }
     if (time_views) return time_view_recording(list, allocator, root, bind_batch, set_view, records, root_buffers);
+    if (table)
+    {
+        const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                paged ? XS_DESC_HEAP_HOST_MAX + 1 : 16,
+                D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+
+        CHECK(METHOD(scarlett, 14, heap_fn)(scarlett, &heap_desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&guest_heap));
+        EXPECT(!!guest_heap->ring_pt == paged);
+        CHECK(ID3D12Resource_Map(root_buffers[0], 0, NULL, (void **)&words));
+        for (unsigned i = 0; i < ARRAYSIZE(colours); ++i)
+        {
+            unsigned index = paged ? XS_DESC_RING_BASE + ((2 - i) << XS_DESC_PAGE_SHIFT) + 1 : 1 + 4 * i;
+            D3D12_CONSTANT_BUFFER_VIEW_DESC cbv = {guest_buffers[0]->xbox_va + 256 * i, 256};
+            D3D12_CPU_DESCRIPTOR_HANDLE cpu = {(UINT_PTR)(guest_heap->shadow_cpu + index * guest_heap->xbox_inc)};
+
+            words[64 * i] = colours[i];
+            METHOD(scarlett, 17, create_cbv_fn)(scarlett, &cbv, cpu);
+            tables[i].ptr = cpu.ptr;
+        }
+        ID3D12Resource_Unmap(root_buffers[0], 0, NULL);
+        METHOD(guest_list, 32, set_heaps_fn)(guest_list, 1, (void *const *)&guest_heap);
+    }
     CHECK(ID3D12Device2_CreateDescriptorHeap(device, &heap_desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&rtv_heap));
     CHECK(ID3D12Device2_CreateCommandSignature(device, &indirect_desc, NULL,
             &signature_iid, (void **)&indirect));
@@ -367,21 +407,54 @@ int main(int argc, char **argv)
     if (guest)
     {
         static const UINT32 constants[][2] = {{0, 4}, {1, 20}, {1, 36}};
+        const unsigned warmup = 8 * XS_INDIRECT_BATCH_RECORDS, timed = 256 * XS_INDIRECT_BATCH_RECORDS;
+        const unsigned draws = time_guest ? warmup + timed : full ? 65 : 2;
+        LARGE_INTEGER start, end, frequency;
 
         METHOD(guest_list, 25, set_root_fn)(guest_list, &guest_pso);
-        for (unsigned i = 0; i < (full ? 65u : 2u); ++i)
+        if (time_guest) EXPECT(QueryPerformanceFrequency(&frequency));
+        for (unsigned i = 0; i < draws; ++i)
         {
-            unsigned colour = full ? (i == 64 ? 2 : i == 63 ? 1 : 0) : i;
+            unsigned colour = full ? (i == 64 ? 2 : i == 63 ? 1 : 0) : (i & 1);
+            unsigned arg = time_guest ? i % XS_INDIRECT_BATCH_RECORDS : i;
 
+            if (time_guest && i == warmup) QueryPerformanceCounter(&start);
             if (split && i) METHOD(guest_list, 22, set_scissor_fn)(guest_list, 1, &half);
             METHOD(guest_list, 40, set_constants_fn)(guest_list, 1, 2, constants[colour], 0);
             METHOD(guest_list, 44, set_srv_fn)(guest_list, 0, guest_buffers[!!colour]->xbox_va + 256);
-            METHOD(guest_list, 61, indirect_fn)(guest_list, guest_indirect, 1, guest_records, 256 + i * 24, NULL, 0);
+            if (table) METHOD(guest_list, 36, set_table_fn)(guest_list, 2, tables[colour]);
+            METHOD(guest_list, 61, indirect_fn)(guest_list, guest_indirect, 1, guest_records, 256 + arg * 24, NULL, 0);
+        }
+        if (time_guest)
+        {
+            CHECK(ID3D12GraphicsCommandList6_Close(list));
+            QueryPerformanceCounter(&end);
+            EXPECT(guest_list->mesh_merge_runs == draws / XS_INDIRECT_BATCH_RECORDS);
+            EXPECT(guest_list->mesh_merge_appended == draws - guest_list->mesh_merge_runs);
+            printf("Recorded and closed %u guest mesh draws in %.3f ms\n", timed,
+                    (double)(end.QuadPart - start.QuadPart) * 1000 / frequency.QuadPart);
+            return 0;
         }
         printf("Scarlett recorded %u counted draws and %u appends\n", guest_list->mesh_merge_runs, guest_list->mesh_merge_appended);
         EXPECT(guest_list->mesh_merge_runs == (control ? 0 : split || full ? 2 : 1));
         EXPECT(guest_list->mesh_merge_appended == (full ? 63 : (!control && !split)));
         if (!control) EXPECT(*guest_list->mesh_merge.count == (split || full ? 1 : 2));
+        if (fallback)
+        {
+            METHOD(guest_list, 34, set_root_fn)(guest_list, guest_root);
+            METHOD(guest_list, 38, set_constant_fn)(guest_list, 1, 1, 0);
+            METHOD(guest_list, 38, set_constant_fn)(guest_list, 1, 36, 1);
+            METHOD(guest_list, 44, set_srv_fn)(guest_list, 0, guest_buffers[0]->xbox_va + 256);
+            if (table)
+            {
+                METHOD(guest_list, 36, set_table_fn)(guest_list, 2, tables[2]);
+                METHOD(guest_list, 22, set_scissor_fn)(guest_list, 1, &bottom);
+                METHOD(guest_list, 61, indirect_fn)(guest_list, guest_indirect, 2, guest_records, 304, NULL, 0);
+            }
+            else METHOD(guest_list, 129, dispatch_mesh_fn)(guest_list, 1, 1, 1);
+            EXPECT(!guest_list->mesh_merge.count && !guest_list->gfx_roots_clobbered);
+            if (paged) EXPECT(guest_heap->ring_pt[XS_DESC_RING_PAGE0 + 2] != XS_DESC_RING_PAGE0 + 2);
+        }
         transition.Transition.pResource = guest_list->indirect_scratch;
         transition.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         transition.Transition.StateBefore = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
@@ -418,7 +491,7 @@ int main(int argc, char **argv)
     if (!guest) EXPECT(set_view((ID3D12GraphicsCommandList *)list, replacement, 0, va) == E_INVALIDARG);
     for (unsigned i = 0; i < ((full || (translated && !guest)) ? 3u : 2u); ++i)
     {
-        UINT32 right = full ? (i == 2 ? 0 : colours[2 - i]) : (i ? 0 : colours[1]);
+        UINT32 right = full ? (i == 2 ? 0 : colours[2 - i]) : fallback && !table ? colours[2] : (i ? 0 : colours[1]);
 
         if (full)
         {
@@ -440,7 +513,7 @@ int main(int argc, char **argv)
         if (guest) EXPECT(words[128] == 1 && words[129] == 1 && words[130] == 1
                 && words[136] == (!i && !full));
         EXPECT(words[0] == colours[0] && words[3] == right);
-        if (guest) EXPECT(words[64] == colours[0] && words[67] == (split ? 0 : right));
+        if (guest) EXPECT(words[64] == colours[0] && words[67] == (table ? colours[2] : split ? 0 : right));
         ID3D12Resource_Unmap(readback, 0, NULL);
     }
     CHECK(ID3D12CommandAllocator_Reset(allocator));

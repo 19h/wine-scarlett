@@ -56,8 +56,26 @@ static void write_srv(struct xs_desc_heap *heap, UINT32 slot, UINT64 va, UINT32 
     memcpy(heap->shadow_cpu + (SIZE_T)slot * heap->xbox_inc, view, sizeof(view));
 }
 
+static UINT32 oldest_pool_page(const struct xs_desc_heap *heap, UINT32 frame, UINT64 safe_epoch)
+{
+    UINT32 i, best = ~0u, best_age = 0;
+
+    for (i = 0; i < XS_DESC_POOL_PAGES; ++i)
+    {
+        UINT32 pool = (heap->pool_cursor + i) % XS_DESC_POOL_PAGES;
+        UINT32 age = frame - heap->pool_touch[pool];
+
+        if (age >= 3 && age > best_age && heap->pool_touch_epoch[pool] < safe_epoch)
+        {
+            best_age = age;
+            best = pool;
+        }
+    }
+    return best;
+}
+
 static int pending_reuse(struct xs_cmd_list *list, struct xs_desc_heap *heap, struct xs_resource *res,
-        UINT32 base, UINT32 slots, bool clean)
+        UINT32 base, UINT32 slots, bool clean, bool check_victims)
 {
     enum { REPLACEMENTS = 128 };
     struct xs_device *device = heap->dev;
@@ -69,10 +87,20 @@ static int pending_reuse(struct xs_cmd_list *list, struct xs_desc_heap *heap, st
     UINT32 evicted[REPLACEMENTS], evicted_count = 0, restored = 0, page, slot;
     LARGE_INTEGER before, after, frequency;
     D3D12_GPU_DESCRIPTOR_HANDLE table;
+    UINT64 replacement_ticks = 0;
 
     for (page = last + 1; page < newer; ++page)
     {
         D3D12_CPU_DESCRIPTOR_HANDLE dst = {src.ptr + ((SIZE_T)page << XS_DESC_PAGE_SHIFT) * heap->xbox_inc};
+
+        /* Exhaust the small oldest group, then admit the youngest group
+         * only when the safe epoch advances during replacements. */
+        if (check_victims && page == last + 8) ++device->dbg_present_count;
+        if (check_victims && page == last + 72)
+        {
+            ++device->dbg_present_count;
+            ++device->submit_epoch;
+        }
         copy(device, 1, dst, src, heap->desc.Type);
     }
     EXPECT(heap->pending_count);
@@ -93,12 +121,37 @@ static int pending_reuse(struct xs_cmd_list *list, struct xs_desc_heap *heap, st
     /* No command lists are in flight. Reuse an old host slot before its
      * queued descriptor population has run. */
     device->dbg_present_count += 64;
-    ++device->submit_epoch;
+    if (!check_victims) ++device->submit_epoch;
     for (page = newer; page < newer + REPLACEMENTS; ++page)
     {
         D3D12_CPU_DESCRIPTOR_HANDLE dst = {src.ptr + ((SIZE_T)page << XS_DESC_PAGE_SHIFT) * heap->xbox_inc};
+        UINT32 pool = ~0u;
+
+        if (check_victims)
+        {
+            if (page == newer + 1)
+            {
+                /* Touch a candidate after the first eviction has searched the pool. */
+                UINT32 next = oldest_pool_page(heap, device->dbg_present_count, device->submit_epoch);
+                D3D12_CPU_DESCRIPTOR_HANDLE recent;
+
+                EXPECT(next != ~0u && heap->pool_owner[next]);
+                recent.ptr = src.ptr + ((SIZE_T)(heap->pool_owner[next] - 1) << XS_DESC_PAGE_SHIFT) * heap->xbox_inc;
+                copy(device, 1, recent, src, heap->desc.Type);
+            }
+            if (page == newer + 32) ++device->submit_epoch;
+            if (page == newer + 64) ++device->dbg_present_count;
+            pool = oldest_pool_page(heap, device->dbg_present_count, device->submit_epoch);
+            EXPECT(pool != ~0u);
+        }
+        QueryPerformanceCounter(&before);
         copy(device, 1, dst, src, heap->desc.Type);
+        QueryPerformanceCounter(&after);
+        replacement_ticks += after.QuadPart - before.QuadPart;
+        if (check_victims) EXPECT(heap->ring_pt[page] == XS_DESC_RING_PAGE0 + pool);
     }
+    if (check_victims) printf("%u victim selections matched the full scan, %.3f ms for replacements\n",
+            REPLACEMENTS, 1000.0 * replacement_ticks / frequency.QuadPart);
     for (page = last + 1; page < newer; ++page)
     {
         if (heap->ring_pt[page]) continue;
@@ -193,7 +246,8 @@ int main(int argc, char **argv)
     const bool benchmark = live || dense_live || adjacent || layout || va_churn || (argc == 2 && !strcmp(argv[1], "--timing"));
     const bool contended = live_contended || (argc == 2 && !strcmp(argv[1], "--contended"));
     const bool pending_clean = argc == 2 && !strcmp(argv[1], "--paged-pending-clean");
-    const bool pending = pending_clean || (argc == 2 && !strcmp(argv[1], "--paged-pending"));
+    const bool check_victims = argc == 2 && !strcmp(argv[1], "--paged-victims");
+    const bool pending = pending_clean || check_victims || (argc == 2 && !strcmp(argv[1], "--paged-pending"));
     const bool paged = pending || (argc == 2 && !strcmp(argv[1], "--paged"));
     const UINT32 base = paged ? XS_DESC_RING_BASE + (1u << XS_DESC_PAGE_SHIFT) - SLOTS / 2 : 0;
     const UINT32 slots = paged ? XS_DESC_MAX_SYNC_SLOTS : SLOTS;
@@ -288,7 +342,7 @@ int main(int argc, char **argv)
     }
     if (pending)
     {
-        if (pending_reuse(list, heap, first, base, slots, pending_clean)) return 2;
+        if (pending_reuse(list, heap, first, base, slots, pending_clean, check_victims)) return 2;
     }
     else if (mirror)
     {

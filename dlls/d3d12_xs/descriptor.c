@@ -807,9 +807,66 @@ static void xs_desc_queue_pending_page(struct xs_desc_heap *h, UINT32 pool)
     h->pending_head = pool + 1;
 }
 
+struct xs_desc_eviction
+{
+    UINT64 safe_epoch;
+    UINT32 frame, touch_frame, pinned_page;
+    UINT32 count, next;
+    UINT16 slots[XS_DESC_POOL_PAGES];
+};
+
+/* A burst typically reuses many pages from the same old frame. Keep the
+ * oldest eligible group in pool order, and check each page again before
+ * reuse. A touch can remove a candidate without moving it into an older
+ * group. A change to the frame, safe epoch or pending pin can admit pages. */
+static UINT32 xs_desc_choose_pool_page(struct xs_desc_heap *h, UINT32 frame, UINT64 safe_epoch)
+{
+    struct xs_desc_eviction *cache = h->eviction;
+    UINT32 i, best_age = 0, age_limit;
+
+    if (!h->pool_owner[h->pool_cursor]) return h->pool_cursor;
+    if (cache->frame == frame && cache->safe_epoch == safe_epoch && cache->pinned_page == h->populating_page)
+    {
+        while (cache->next < cache->count)
+        {
+            UINT32 pool = cache->slots[cache->next++];
+
+            if (h->pool_touch[pool] == cache->touch_frame && h->pool_touch_epoch[pool] < safe_epoch)
+                return pool;
+        }
+    }
+    cache->count = cache->next = 0;
+    age_limit = xs_desc_evict_age();
+    for (i = 0; i < XS_DESC_POOL_PAGES; ++i)
+    {
+        UINT32 pool = (h->pool_cursor + i) % XS_DESC_POOL_PAGES;
+        UINT32 age = frame - h->pool_touch[pool];
+
+        if (XS_DESC_RING_PAGE0 + pool == h->populating_page) continue;
+        if (!h->pool_owner[pool])
+        {
+            cache->count = 0;
+            return pool;
+        }
+        if (age < age_limit || age < best_age || h->pool_touch_epoch[pool] >= safe_epoch) continue;
+        if (age > best_age)
+        {
+            best_age = age;
+            cache->count = 0;
+        }
+        cache->slots[cache->count++] = pool;
+    }
+    if (!cache->count) return ~0u;
+    cache->safe_epoch = safe_epoch;
+    cache->frame = frame;
+    cache->touch_frame = frame - best_age;
+    cache->pinned_page = h->populating_page;
+    return cache->slots[cache->next++];
+}
+
 static UINT32 xs_desc_map_page(struct xs_desc_heap *h, UINT32 xpage)
 {
-    UINT32 frame, i, best = ~0u, best_age = 0, pp;
+    UINT32 frame, i, best, best_age, pp;
     UINT64 safe_epoch = xs_device_gpu_safe_epoch(h->dev);
 
     AcquireSRWLockExclusive(&h->page_lock);
@@ -820,17 +877,7 @@ static UINT32 xs_desc_map_page(struct xs_desc_heap *h, UINT32 xpage)
         return pp;
     }
     frame = (UINT32)h->dev->dbg_present_count;
-    for (i = 0; i < XS_DESC_POOL_PAGES; ++i)
-    {
-        UINT32 c = (h->pool_cursor + i) % XS_DESC_POOL_PAGES;
-        UINT32 age;
-        if (XS_DESC_RING_PAGE0 + c == h->populating_page) continue;
-        if (!h->pool_owner[c]) { best = c; break; }
-        age = frame - h->pool_touch[c];
-        /* Evict only pages the GPU can no longer reference: idle for a few frames AND every queue has
-         * completed a submission issued after the page was last touched. */
-        if (age >= xs_desc_evict_age() && h->pool_touch_epoch[c] < safe_epoch && (best == ~0u || age > best_age)) { best = c; best_age = age; }
-    }
+    best = xs_desc_choose_pool_page(h, frame, safe_epoch);
     if (best == ~0u)
     {
         static LONG warned;
@@ -2450,6 +2497,7 @@ static ULONG WINAPI xs_dh_Release(struct xs_desc_heap *h)
         if (h->pool_owner) HeapFree(GetProcessHeap(), 0, h->pool_owner);
         if (h->pool_touch) HeapFree(GetProcessHeap(), 0, h->pool_touch);
         if (h->pending_pages) HeapFree(GetProcessHeap(), 0, h->pending_pages);
+        if (h->eviction) HeapFree(GetProcessHeap(), 0, h->eviction);
         if (h->null_page_src) ID3D12DescriptorHeap_Release(h->null_page_src);
         if (h->pool_touch_epoch) HeapFree(GetProcessHeap(), 0, h->pool_touch_epoch);
         if (h->pool_gen) HeapFree(GetProcessHeap(), 0, h->pool_gen);
@@ -2974,6 +3022,7 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
             h->pool_touch_epoch = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, XS_DESC_POOL_PAGES * sizeof(*h->pool_touch_epoch));
             h->pool_gen = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, XS_DESC_POOL_PAGES * sizeof(*h->pool_gen));
             h->pending_pages = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, XS_DESC_POOL_PAGES * sizeof(*h->pending_pages));
+            h->eviction = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*h->eviction));
             h->typed_twin_slot = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
                     (XS_DESC_NULL_PAGE << XS_DESC_PAGE_SHIFT) * sizeof(*h->typed_twin_slot));
             h->typed_twins = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
@@ -2981,7 +3030,7 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
             h->typed_twin_buckets = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
                     XS_TYPED_TWIN_BUCKETS * sizeof(*h->typed_twin_buckets));
             if (!h->ring_pt || !h->pool_owner || !h->pool_touch || !h->pool_touch_epoch || !h->pool_gen
-                    || !h->pending_pages || !h->typed_twin_slot || !h->typed_twins || !h->typed_twin_buckets)
+                    || !h->pending_pages || !h->eviction || !h->typed_twin_slot || !h->typed_twins || !h->typed_twin_buckets)
             {
                 xs_dh_Release(h);
                 return E_OUTOFMEMORY;

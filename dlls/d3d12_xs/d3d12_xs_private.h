@@ -954,6 +954,7 @@ struct xs_device
     SRWLOCK epoch_queues_lock;
     struct xs_watch_scatter *watch_scatter;
     struct xs_texture_snapshot texture_upload_snapshots[XS_TEXTURE_PACK_WORKERS]; /* reused under upload_lock */
+    struct xs_texture_upload *texture_upload_jobs; /* reused under upload_lock */
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);

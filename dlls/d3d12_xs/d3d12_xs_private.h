@@ -1388,6 +1388,7 @@ struct xs_cmd_list
     bool                         gfx_root_dedup;
     bool                         gfx_roots_clobbered;
     bool                         cmp_roots_clobbered;
+    bool                         gfx_counted_root_bound;
     ID3D12Resource              *indirect_scratch;
     D3D12_GPU_VIRTUAL_ADDRESS    indirect_scratch_va;
     UINT64                       indirect_scratch_size;

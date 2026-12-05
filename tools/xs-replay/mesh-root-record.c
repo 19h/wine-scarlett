@@ -210,11 +210,13 @@ int main(int argc, char **argv)
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants = {0, 0, 2}},
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {1, &range}}};
     const bool full = argc == 6 && !strcmp(argv[3], "--guest-full");
-    const bool paged = argc == 6 && !strcmp(argv[3], "--guest-paged-table");
+    const bool paged_split = argc == 6 && !strcmp(argv[3], "--guest-paged-table-split");
+    const bool paged = paged_split || (argc == 6 && !strcmp(argv[3], "--guest-paged-table"));
     const bool table = paged || (argc == 6 && !strcmp(argv[3], "--guest-table"));
     const bool fallback = table || (argc == 6 && !strcmp(argv[3], "--guest-fallback"));
     const bool time_rate = argc == 6 && !strcmp(argv[3], "--time-guest-rate");
-    const bool time_guest = time_rate || (argc == 6 && !strcmp(argv[3], "--time-guest"));
+    const bool short_groups = argc == 6 && !strcmp(argv[3], "--time-guest-short-groups");
+    const bool time_guest = time_rate || short_groups || (argc == 6 && !strcmp(argv[3], "--time-guest"));
     const bool forward_rate = argc == 6 && !strcmp(argv[3], "--guest-rate-forward");
     const bool default_rate = time_rate || forward_rate || (argc == 6 && !strcmp(argv[3], "--guest-rate-default"));
     const bool coarse_rate = argc == 6 && !strcmp(argv[3], "--guest-rate-coarse");
@@ -222,7 +224,7 @@ int main(int argc, char **argv)
     const bool guest = full || fallback || time_guest || default_rate || coarse_rate || rate_combiner
             || (argc == 6 && (!strcmp(argv[3], "--guest") || !strcmp(argv[3], "--guest-split")
             || !strcmp(argv[3], "--guest-control")));
-    const bool split = guest && !strcmp(argv[3], "--guest-split");
+    const bool split = paged_split || (guest && !strcmp(argv[3], "--guest-split"));
     const bool control = guest && !strcmp(argv[3], "--guest-control");
     const bool fail_pipeline = argc == 5 && !strcmp(argv[4], "--materialize-fallback");
     const bool captured = fail_pipeline || (argc == 5 && !strcmp(argv[4], "--materialize"));
@@ -505,6 +507,7 @@ int main(int argc, char **argv)
                 rate_combiner ? D3D12_SHADING_RATE_COMBINER_MAX : D3D12_SHADING_RATE_COMBINER_PASSTHROUGH};
         const unsigned warmup = 8 * XS_INDIRECT_BATCH_RECORDS;
         const unsigned timed = (time_rate ? 32 : 256) * XS_INDIRECT_BATCH_RECORDS;
+        const unsigned group_size = rate_boundary ? 1 : short_groups ? 4 : XS_INDIRECT_BATCH_RECORDS;
         const unsigned draws = time_guest ? warmup + timed : full ? 65 : 2;
         LARGE_INTEGER start, end, frequency;
 
@@ -517,6 +520,8 @@ int main(int argc, char **argv)
 
             if (time_guest && i == warmup) QueryPerformanceCounter(&start);
             if (split && i) METHOD(guest_list, 22, set_scissor_fn)(guest_list, 1, &half);
+            if (short_groups && !(i % group_size))
+                METHOD(guest_list, 22, set_scissor_fn)(guest_list, 1, (i / group_size) % 2 ? &half : &rect);
             if (default_rate || coarse_rate || rate_combiner)
                 METHOD(guest_list, 126, set_rate_fn)(guest_list, coarse_rate ? D3D12_SHADING_RATE_2X2 : D3D12_SHADING_RATE_1X1,
                         i & 1 ? combiners : NULL);
@@ -529,7 +534,7 @@ int main(int argc, char **argv)
         {
             CHECK(METHOD(guest_list, 9, close_fn)(guest_list));
             QueryPerformanceCounter(&end);
-            EXPECT(guest_list->mesh_merge_runs == (rate_boundary ? draws : draws / XS_INDIRECT_BATCH_RECORDS));
+            EXPECT(guest_list->mesh_merge_runs == draws / group_size);
             EXPECT(guest_list->mesh_merge_appended == draws - guest_list->mesh_merge_runs);
             printf("Recorded and closed %u guest mesh draws in %.3f ms (%u batches including warmup)\n", timed,
                     (double)(end.QuadPart - start.QuadPart) * 1000 / frequency.QuadPart, guest_list->mesh_merge_runs);

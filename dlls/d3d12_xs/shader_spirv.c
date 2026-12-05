@@ -262,6 +262,8 @@ struct spv_ctx
     /* Core cached types */
     UINT32 t_void, t_fn_void, t_bool, t_u32, t_i32, t_f32, t_f64, t_u64;
     UINT32 t_v2f32, t_v3f32, t_v4f32, t_v2u32, t_v3u32, t_v4u32, t_v4i32;
+    UINT32 t_v2f16;
+    bool packed_float16;
     UINT32 t_st_u32x2, t_st_i32x2;
     UINT32 t_ptr_fn_u32, t_ptr_fn_bool;
     UINT32 t_ptr_in_f32, t_ptr_in_v4f32, t_ptr_in_u32, t_ptr_in_v3u32, t_ptr_in_v4u32, t_ptr_in_v4i32, t_ptr_in_bool;
@@ -1826,22 +1828,25 @@ static void note_unhandled_op(struct spv_ctx *c, UINT32 enc, UINT32 op)
     note_gap(c, XS_GAP_UNHANDLED, enc, op);
 }
 
+static UINT32 f16_inline_constant(struct spv_ctx *c, UINT16 op)
+{
+    static const UINT32 bits[] =
+    {
+        0x3f000000u, 0xbf000000u, 0x3f800000u, 0xbf800000u,
+        0x40000000u, 0xc0000000u, 0x40800000u, 0xc0800000u, 0x3e22f983u
+    };
+
+    if (op == 128) return const_f32_bits(c, 0);
+    if (op >= 240u && op - 240u < ARRAY_SIZE(bits)) return const_f32_bits(c, bits[op - 240u]);
+    return 0;
+}
+
 /* Read an inline-constant-aware GFX10 16-bit float half (hi=false -> low 16 bits, hi=true -> high 16 bits) as f32 */
 static UINT32 rd_op_f16(struct spv_ctx *c, UINT16 op, UINT32 lit, bool hi, bool abs_f, bool neg_f)
 {
-    UINT32 f;
-    /* GFX10 inline float constants (240..248) and 0 (128) encode their exact float value directly in FP16 ops */
-    if (op == 128) f = const_f32_bits(c, 0x00000000u);
-    else if (op == 240) f = const_f32_bits(c, 0x3f000000u); /* 0.5f */
-    else if (op == 241) f = const_f32_bits(c, 0xbf000000u); /* -0.5f */
-    else if (op == 242) f = const_f32_bits(c, 0x3f800000u); /* 1.0f */
-    else if (op == 243) f = const_f32_bits(c, 0xbf800000u); /* -1.0f */
-    else if (op == 244) f = const_f32_bits(c, 0x40000000u); /* 2.0f */
-    else if (op == 245) f = const_f32_bits(c, 0xc0000000u); /* -2.0f */
-    else if (op == 246) f = const_f32_bits(c, 0x40800000u); /* 4.0f */
-    else if (op == 247) f = const_f32_bits(c, 0xc0800000u); /* -4.0f */
-    else if (op == 248) f = const_f32_bits(c, 0x3e22f983u); /* 1/(2*pi) */
-    else
+    UINT32 f = f16_inline_constant(c, op);
+
+    if (!f)
     {
         UINT32 raw = rd_op_u32(c, op, lit);
         UINT32 v2 = emit_glsl1(c, GLSLstd450UnpackHalf2x16, c->t_v2f32, raw);
@@ -1852,16 +1857,78 @@ static UINT32 rd_op_f16(struct spv_ctx *c, UINT16 op, UINT32 lit, bool hi, bool 
     return f;
 }
 
-/* Pack two f32 values into a single u32 holding packed FP16x2 via PackHalf2x16 */
-static UINT32 pack_f16x2(struct spv_ctx *c, UINT32 flo, UINT32 fhi)
+static UINT32 emit_f32_pair(struct spv_ctx *c, UINT32 lo, UINT32 hi)
 {
     UINT32 v2 = alloc_id(c);
     spv_op(&c->sec_body, SpvOpCompositeConstruct, 5);
     spv_put(&c->sec_body, c->t_v2f32);
     spv_put(&c->sec_body, v2);
-    spv_put(&c->sec_body, flo);
-    spv_put(&c->sec_body, fhi);
-    return emit_glsl1(c, GLSLstd450PackHalf2x16, c->t_u32, v2);
+    spv_put(&c->sec_body, lo);
+    spv_put(&c->sec_body, hi);
+    return v2;
+}
+
+/* Pack two f32 values into a single u32 holding packed FP16x2 via PackHalf2x16 */
+static UINT32 pack_f16x2(struct spv_ctx *c, UINT32 flo, UINT32 fhi)
+{
+    return emit_glsl1(c, GLSLstd450PackHalf2x16, c->t_u32, emit_f32_pair(c, flo, fhi));
+}
+
+static UINT32 ensure_v2f16_type(struct spv_ctx *c)
+{
+    if (!c->t_v2f16)
+    {
+        UINT32 f16 = alloc_id(c);
+
+        spv_op(&c->sec_types, SpvOpTypeFloat, 3);
+        spv_put(&c->sec_types, f16);
+        spv_put(&c->sec_types, 16);
+        c->t_v2f16 = alloc_id(c);
+        spv_op(&c->sec_types, SpvOpTypeVector, 4);
+        spv_put(&c->sec_types, c->t_v2f16);
+        spv_put(&c->sec_types, f16);
+        spv_put(&c->sec_types, 2);
+    }
+    return c->t_v2f16;
+}
+
+static UINT32 rd_op_f16x2(struct spv_ctx *c, const struct xs_gfx10_inst *in, UINT16 op, UINT32 bit)
+{
+    UINT32 lo = !!(in->op_sel & bit), hi = !!(in->op_sel_hi & bit);
+    bool neg_lo = !!(in->neg_mask & bit), neg_hi = !!(in->abs_mask & bit);
+    UINT32 f = f16_inline_constant(c, op), pair, other, result;
+
+    if (f)
+    {
+        pair = emit_f32_pair(c, f, f);
+        lo = 0;
+        hi = 1;
+    }
+    else
+    {
+        UINT32 raw = rd_op_u32(c, op, in->literal);
+
+        if (c->packed_float16)
+            pair = emit_unop(c, SpvOpFConvert, c->t_v2f32, emit_bitcast(c, ensure_v2f16_type(c), raw));
+        else
+            pair = emit_glsl1(c, GLSLstd450UnpackHalf2x16, c->t_v2f32, raw);
+    }
+
+    other = pair;
+    if (neg_lo || neg_hi)
+        other = emit_unop(c, SpvOpFNegate, c->t_v2f32, pair);
+    if (!lo && hi && neg_lo == neg_hi)
+        return other;
+
+    result = alloc_id(c);
+    spv_op(&c->sec_body, SpvOpVectorShuffle, 7);
+    spv_put(&c->sec_body, c->t_v2f32);
+    spv_put(&c->sec_body, result);
+    spv_put(&c->sec_body, pair);
+    spv_put(&c->sec_body, other);
+    spv_put(&c->sec_body, lo + 2 * neg_lo);
+    spv_put(&c->sec_body, hi + 2 * neg_hi);
+    return result;
 }
 
 /* Write a scalar f32 converted to FP16 into either the low or high 16-bit half of VGPR dst_v, preserving the other half */
@@ -9802,20 +9869,30 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
             break;
         }
         case 0x0eu: /* v_pk_fma_f16 */
-        {
-            UINT32 a0 = rd_op_f16(c, in->src0, in->literal, !!(in->op_sel & 1),    false, !!(in->neg_mask & 1));
-            UINT32 a1 = rd_op_f16(c, in->src0, in->literal, !!(in->op_sel_hi & 1), false, !!(in->abs_mask & 1));
-            UINT32 b0 = rd_op_f16(c, in->src1, in->literal, !!(in->op_sel & 2),    false, !!(in->neg_mask & 2));
-            UINT32 b1 = rd_op_f16(c, in->src1, in->literal, !!(in->op_sel_hi & 2), false, !!(in->abs_mask & 2));
-            UINT32 c0 = rd_op_f16(c, in->src2, in->literal, !!(in->op_sel & 4),    false, !!(in->neg_mask & 4));
-            UINT32 c1 = rd_op_f16(c, in->src2, in->literal, !!(in->op_sel_hi & 4), false, !!(in->abs_mask & 4));
-            UINT32 r0 = apply_f32_omod_clamp(c, emit_glsl3(c, GLSLstd450Fma, c->t_f32, a0, b0, c0), 0, in->clamp);
-            UINT32 r1 = apply_f32_omod_clamp(c, emit_glsl3(c, GLSLstd450Fma, c->t_f32, a1, b1, c1), 0, in->clamp);
-            wr_v_u32(c, dv, pack_f16x2(c, r0, r1));
-            break;
-        }
         case 0x0fu: /* v_pk_add_f16 */
         case 0x10u: /* v_pk_mul_f16 */
+        {
+            UINT32 a = rd_op_f16x2(c, in, in->src0, 1);
+            UINT32 b = rd_op_f16x2(c, in, in->src1, 2);
+            UINT32 r;
+
+            if (in->op == 0x0eu)
+                r = emit_glsl3(c, GLSLstd450Fma, c->t_v2f32, a, b, rd_op_f16x2(c, in, in->src2, 4));
+            else
+                r = emit_binop(c, in->op == 0x0fu ? SpvOpFAdd : SpvOpFMul, c->t_v2f32, a, b);
+            if (in->clamp)
+            {
+                UINT32 lo = apply_f32_omod_clamp(c, emit_extract(c, c->t_f32, r, 0), 0, true);
+                UINT32 hi = apply_f32_omod_clamp(c, emit_extract(c, c->t_f32, r, 1), 0, true);
+                r = emit_f32_pair(c, lo, hi);
+            }
+            if (c->packed_float16)
+                r = emit_bitcast(c, c->t_u32, emit_unop(c, SpvOpFConvert, ensure_v2f16_type(c), r));
+            else
+                r = emit_glsl1(c, GLSLstd450PackHalf2x16, c->t_u32, r);
+            wr_v_u32(c, dv, r);
+            break;
+        }
         case 0x11u: /* v_pk_min_f16 */
         case 0x12u: /* v_pk_max_f16 */
         {
@@ -9824,9 +9901,7 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
             UINT32 b0 = rd_op_f16(c, in->src1, in->literal, !!(in->op_sel & 2),    false, !!(in->neg_mask & 2));
             UINT32 b1 = rd_op_f16(c, in->src1, in->literal, !!(in->op_sel_hi & 2), false, !!(in->abs_mask & 2));
             UINT32 r0, r1;
-            if (in->op == 0x0fu)      { r0 = emit_binop(c, SpvOpFAdd, c->t_f32, a0, b0); r1 = emit_binop(c, SpvOpFAdd, c->t_f32, a1, b1); }
-            else if (in->op == 0x10u) { r0 = emit_binop(c, SpvOpFMul, c->t_f32, a0, b0); r1 = emit_binop(c, SpvOpFMul, c->t_f32, a1, b1); }
-            else if (in->op == 0x11u) { r0 = emit_f32_min(c, a0, b0); r1 = emit_f32_min(c, a1, b1); }
+            if (in->op == 0x11u)      { r0 = emit_f32_min(c, a0, b0); r1 = emit_f32_min(c, a1, b1); }
             else                      { r0 = emit_f32_max(c, a0, b0); r1 = emit_f32_max(c, a1, b1); }
             r0 = apply_f32_omod_clamp(c, r0, 0, in->clamp);
             r1 = apply_f32_omod_clamp(c, r1, 0, in->clamp);
@@ -14571,6 +14646,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
     c->main_fn_id = alloc_id(c);
     c->is_multi_block = (num_bbs > 1);
     c->cs_mask_mode = (prog->stage == XS_STAGE_CS);
+    c->packed_float16 = c->cs_mask_mode && (a8_rt_mask & XS_SHADER_PACKED_FLOAT16);
     c->w64_folded = false;
     c->vgpr_limit = prog->num_vgprs && prog->num_vgprs < MAX_VGPRS ? prog->num_vgprs : MAX_VGPRS;
     c->packed_b5_uav = (a8_rt_mask & XS_SHADER_PACKED_B5_UAV) != 0;
@@ -14910,6 +14986,12 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
         add_cap(c, SpvCapabilityStorageImageWriteWithoutFormat);
     if (c->used_float64)
         add_cap(c, SpvCapabilityFloat64);
+    if (c->t_v2f16)
+    {
+        add_cap(c, SpvCapabilityFloat16);
+        add_cap(c, SpvCapabilityDenormPreserve);
+        add_cap(c, SpvCapabilityRoundingModeRTE);
+    }
     if (c->var_clip_distance)
         add_cap(c, SpvCapabilityClipDistance);
     if (c->var_cull_distance)
@@ -15040,6 +15122,21 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
             spv_put(&c->sec_entry, c->main_fn_id);
             spv_put(&c->sec_entry, SpvExecutionModeSignedZeroInfNanPreserve);
             spv_put(&c->sec_entry, 64u);
+        }
+        if (c->t_v2f16)
+        {
+            static const SpvExecutionMode modes[] =
+            {
+                SpvExecutionModeSignedZeroInfNanPreserve, SpvExecutionModeDenormPreserve, SpvExecutionModeRoundingModeRTE
+            };
+
+            for (i = 0; i < ARRAY_SIZE(modes); ++i)
+            {
+                spv_op(&c->sec_entry, SpvOpExecutionMode, 4);
+                spv_put(&c->sec_entry, c->main_fn_id);
+                spv_put(&c->sec_entry, modes[i]);
+                spv_put(&c->sec_entry, 16u);
+            }
         }
 
         if (prog->stage == XS_STAGE_PS)

@@ -935,7 +935,8 @@ static BOOL CALLBACK xs_get_execute_and_signal(INIT_ONCE *once, void *param, voi
 }
 
 static UINT64 xs_cq_execute_with_epoch(struct xs_cmd_queue *q, UINT count,
-        ID3D12CommandList *const *lists, UINT chunk_size, LONG64 started)
+        ID3D12CommandList *const *lists, UINT chunk_size, LONG64 started,
+        struct vkd3d_queue_fence_signal *guest)
 {
     static INIT_ONCE init = INIT_ONCE_STATIC_INIT;
     static PFN_vkd3d_queue_execute_and_signal backend_execute;
@@ -968,7 +969,14 @@ static UINT64 xs_cq_execute_with_epoch(struct xs_cmd_queue *q, UINT count,
                 ID3D12CommandQueue_Signal(q->host_queue, q->epoch_fence, epoch)) : xs_cq_signal_epoch(q, started);
     }
     signals[signal_count++] = (struct vkd3d_queue_fence_signal){q->epoch_fence, epoch};
-    if (FAILED(hr = execute(q->host_queue, count, lists, signal_count, signals)))
+    if (guest)
+    {
+        signals[signal_count] = *guest;
+        if (SUCCEEDED(hr = execute(q->host_queue, count, lists, signal_count + 1, signals)))
+            guest->fence = NULL;
+    }
+    /* A backend with a smaller signal limit can still attach the internal fences. */
+    if ((!guest || guest->fence) && FAILED(hr = execute(q->host_queue, count, lists, signal_count, signals)))
     {
         ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, count, lists);
         if (transient) ID3D12CommandQueue_Signal(q->host_queue, transient, value);
@@ -1355,7 +1363,8 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
 /* Send host lists to the host queue: the sync of title memory that must be in front of them (unless !sync: one
  * made for the same batch of lists precedes them already), the lists, the epoch, and the completion record that
  * lands what they write. dev->sched_lock is held. */
-static void xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *u, UINT n, bool sync, UINT chunk_size)
+static void xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *u, UINT n, bool sync,
+        UINT chunk_size, struct vkd3d_queue_fence_signal *guest)
 {
     ID3D12CommandList *stack_cls[40], **host_cls = stack_cls;
     ID3D12CommandList *upload_cl;
@@ -1385,7 +1394,8 @@ static void xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
         dw_total += u[i].dw_count;
         rb_total += u[i].rb_count;
     }
-    if (k) epoch = xs_cq_execute_with_epoch(q, k, host_cls, chunk_size ? chunk_size + !!upload_cl : 0, gp_t0);
+    if (k) epoch = xs_cq_execute_with_epoch(q, k, host_cls, chunk_size ? chunk_size + !!upload_cl : 0,
+            gp_t0, dw_total || rb_total ? NULL : guest);
     if (dw_total || rb_total)
     {
         struct xs_dwrite *w = q->dw_fence ? HeapAlloc(GetProcessHeap(), 0,
@@ -1410,7 +1420,7 @@ static void xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
 
 static void xs_cq_submit_units(struct xs_cmd_queue *q, const struct xs_unit *u, UINT n)
 {
-    xs_cq_submit_units_ex(q, u, n, true, 0);
+    xs_cq_submit_units_ex(q, u, n, true, 0, NULL);
 }
 
 static void xs_cq_held_append(struct xs_cmd_queue *q, struct xs_held *h)
@@ -1531,6 +1541,7 @@ static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs
             while (q->held_head)
             {
                 struct xs_held *h = q->held_head, *e;
+                struct vkd3d_queue_fence_signal guest, *tail_signal = NULL;
                 struct xs_unit stack_run[STACK_UNITS], *run = stack_run;
                 UINT n = 0, i;
                 bool direct = q->m_Type == D3D12_COMMAND_LIST_TYPE_DIRECT, sync;
@@ -1605,10 +1616,16 @@ static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs
                     ++n;
                 }
                 if (!n) break;
+                if (e && e->kind == XS_HELD_SIGNAL && e->host_fence)
+                {
+                    guest = (struct vkd3d_queue_fence_signal){e->host_fence, e->fence_val};
+                    tail_signal = &guest;
+                }
                 sync = !coalesce_ms || (!(synced & 2) && !(synced && !direct));
-                xs_cq_submit_units_ex(q, run, n, sync, n > STACK_UNITS ? STACK_UNITS : 0);
+                xs_cq_submit_units_ex(q, run, n, sync, n > STACK_UNITS ? STACK_UNITS : 0, tail_signal);
                 if (sync) synced |= direct ? 3 : 1;
                 for (i = 0; i < n; ++i) xs_cq_held_pop(q);
+                if (tail_signal && !guest.fence) xs_cq_held_pop(q);
                 progress = true;
             }
         }
@@ -1796,7 +1813,7 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
         }
         else
         {
-            epoch = xs_cq_execute_with_epoch(q, n, host_cls, 0, gp_t0);
+            epoch = xs_cq_execute_with_epoch(q, n, host_cls, 0, gp_t0, NULL);
             if (q->dev->in_3d_world && XS_GETENV("XS_REC_OPS"))
             {
                 static int s_dumped_devlost = 0;

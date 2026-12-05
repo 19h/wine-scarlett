@@ -4157,7 +4157,8 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
             }
         }
 
-        if (cl->dev->indirect_batch_pso && max_cnt == 1 && !cnt && clamp_kind != 2u && !regular_window
+        if (cl->dev->indirect_batch_pso && max_cnt == 1 && !cnt && clamp_kind != 2u
+                && (!regular_window || cl->ei_batch.table)
                 && cl->m_Type == D3D12_COMMAND_LIST_TYPE_DIRECT && cl->alloc && !cl->indirect_predicated
                 && !cl->dbg_bc_buf && !cl->dbg_ts_heap && !cl->dev->dump_collect && xs_cl_indirect_read_only(cl))
         {
@@ -4184,7 +4185,10 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                 return;
             }
 
-            if (record_fits && xs_cl_ensure_indirect_scratch(cl, XS_INDIRECT_BATCH_RECORDS * XS_INDIRECT_BATCH_STRIDE)
+            /* Prefer the stride window when opening new work. A record that
+             * fits in an open job table needs no new clamp dispatch. */
+            if (!regular_window && record_fits
+                    && xs_cl_ensure_indirect_scratch(cl, XS_INDIRECT_BATCH_RECORDS * XS_INDIRECT_BATCH_STRIDE)
                     && (table = xs_cmd_alloc_indirect_table(cl->alloc, &table_va)))
             {
                 table->offsets[0] = (aoff - batch_base) / sizeof(UINT32);

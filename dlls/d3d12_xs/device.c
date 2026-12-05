@@ -4546,6 +4546,8 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     dev->mem_pools[XS_MEM_POOL_RAW_SRV].heap_flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
     {
         UINT pi;
+        for (pi = 0; pi < ARRAY_SIZE(dev->pool_growth); ++pi)
+            InitializeSRWLock(&dev->pool_growth[pi]);
         for (pi = 0; pi < ARRAY_SIZE(dev->pso_locks); ++pi)
             InitializeCriticalSection(&dev->pso_locks[pi]);
     }

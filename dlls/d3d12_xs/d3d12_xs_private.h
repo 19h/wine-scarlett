@@ -1011,8 +1011,11 @@ struct xs_desc_heap
     UINT32                      border_color_table[4];
     struct xs_desc_watch_page  *watch_pages;
     UINT32                      watch_page_count;
+    UINT32                      watch_pages_used;
     struct xs_desc_table_cache *table_cache;
     UINT64                     *raw_copy_slots; /* raw SRV and UAV copies, protected by desc_lock */
+    UINT16                     *watch_page_map; /* guest watch block to retained page, one-based */
+    UINT32                      watch_replace_seed;
 };
 
 struct xs_root_table_range

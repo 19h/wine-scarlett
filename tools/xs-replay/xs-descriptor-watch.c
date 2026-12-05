@@ -31,6 +31,13 @@ typedef LONG (WINAPI *graphics_call)(ULONG, void *, ULONG, void *, ULONG);
 enum { PAGE = 4096, WIDTH = 16 * PAGE, PAGE_SLOTS = PAGE / XS_DESC_INC_CBV_SRV_UAV, PAGES = 256,
         ACTIVE = 96, WARMUP = 4, PASSES = 24 };
 
+static unsigned int page_slot(unsigned int first, unsigned int page, bool scattered)
+{
+    /* Four active ranges with the same low nine bits in the guest page ID. */
+    if (scattered) page = (page % (PAGES / 4)) + (page / (PAGES / 4)) * 512;
+    return first + page * PAGE_SLOTS;
+}
+
 static D3D12_CPU_DESCRIPTOR_HANDLE handle(struct xs_desc_heap *heap, unsigned int slot)
 {
     return (D3D12_CPU_DESCRIPTOR_HANDLE){(UINT_PTR)(heap->shadow_cpu + (SIZE_T)slot * heap->xbox_inc)};
@@ -171,8 +178,10 @@ int main(int argc, char **argv)
     const bool va_churn = va_burst || (argc == 2 && !strcmp(argv[1], "--paged-va-churn"));
     const UINT32 churn_offset = va_burst ? 1u << XS_VA_REGION_SHIFT : WIDTH;
     const bool paged_rewrite = argc == 2 && !strcmp(argv[1], "--paged-rewrite");
+    const bool scattered = argc == 2 && !strcmp(argv[1], "--paged-scattered");
+    const bool overflow = argc == 2 && !strcmp(argv[1], "--paged-overflow");
     const bool rewrite = paged_rewrite || (argc == 2 && !strcmp(argv[1], "--rewrite"));
-    const bool paged = va_churn || paged_rewrite || (argc == 2 && !strcmp(argv[1], "--paged-timing"));
+    const bool paged = va_churn || paged_rewrite || scattered || overflow || (argc == 2 && !strcmp(argv[1], "--paged-timing"));
     const bool timing = rewrite || paged || (argc == 2 && !strcmp(argv[1], "--timing"));
     const bool churn = argc == 2 && !strcmp(argv[1], "--placed-churn");
     const bool placed = churn || (argc == 2 && !strcmp(argv[1], "--placed-timing"));
@@ -184,7 +193,8 @@ int main(int argc, char **argv)
             paged ? XS_DESC_HEAP_HOST_MAX + 1 : timing ? PAGES * PAGE_SLOTS : 2 * PAGE_SLOTS,
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     const unsigned int first_slot = paged ? XS_DESC_RING_BASE + 20 * (1u << XS_DESC_PAGE_SHIFT) : 0;
-    const unsigned int end_slot = first_slot + (timing ? PAGES : 2) * PAGE_SLOTS;
+    const unsigned int page_count = overflow ? 640 : timing ? PAGES : 2;
+    const unsigned int end_slot = first_slot + page_count * PAGE_SLOTS;
     const D3D12_RESOURCE_DESC resource_desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = WIDTH,
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
             .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
@@ -200,7 +210,7 @@ int main(int argc, char **argv)
     void *allocator, *data;
     BYTE token[XS_DESC_INC_CBV_SRV_UAV];
     UINT64 va;
-    unsigned int pass, slot;
+    unsigned int pass, slot, page;
 
     EXPECT((argc == 1 || timing || placed || overlap) && dll && done);
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
@@ -235,8 +245,13 @@ int main(int argc, char **argv)
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&first));
     CHECK(METHOD(list, 9, close_fn)(list));
 
-    for (slot = first_slot; slot < end_slot; ++slot)
-        if (slot % PAGE_SLOTS < ACTIVE) write_view(heap, slot, va + (slot % ACTIVE) * 256, (!paged || va_churn) && slot % 2);
+    for (page = 0; page < page_count; ++page)
+    {
+        unsigned int start = page_slot(first_slot, page, scattered);
+
+        for (slot = start; slot < start + ACTIVE; ++slot)
+            write_view(heap, slot, va + (slot % ACTIVE) * 256, (!paged || va_churn) && slot % 2);
+    }
 
     if (timing)
     {
@@ -256,9 +271,11 @@ int main(int argc, char **argv)
                 }
             }
             /* Alternate changed records with same-byte writes in paged timing mode. */
-            for (slot = first_slot; slot < end_slot; slot += PAGE_SLOTS)
+            for (page = 0; page < page_count; ++page)
             {
                 unsigned int i, count = rewrite ? ACTIVE : 1;
+
+                slot = page_slot(first_slot, page, scattered);
 
                 for (i = 0; i < count; ++i)
                     write_view(heap, slot + i, va + ((slot + i) % ACTIVE + variant) * 256, !paged && i % 2);
@@ -275,6 +292,20 @@ int main(int argc, char **argv)
                 EXPECT(heap->entries[first_slot + ACTIVE - 1].staged_host_idx
                         == (host_page << XS_DESC_PAGE_SHIFT) + ACTIVE - 1);
                 EXPECT(heap->pool_touch[host_page - XS_DESC_RING_PAGE0] == device->dbg_present_count);
+            }
+            if (scattered)
+            {
+                for (page = 0; page < PAGES; ++page)
+                {
+                    unsigned int start = page_slot(first_slot, page, true);
+                    unsigned int host = heap->ring_pt[start >> XS_DESC_PAGE_SHIFT];
+
+                    EXPECT(host >= XS_DESC_RING_PAGE0);
+                    EXPECT(heap->entries[start].staged_host_va == first->host_va + (start % ACTIVE + variant) * 256);
+                    EXPECT(heap->entries[start + ACTIVE - 1].staged_host_idx
+                            == (host << XS_DESC_PAGE_SHIFT) + (start % (1u << XS_DESC_PAGE_SHIFT)) + ACTIVE - 1);
+                    EXPECT(heap->pool_touch[host - XS_DESC_RING_PAGE0] == device->dbg_present_count);
+                }
             }
             if (pass == WARMUP) puts("descriptor watch warmup complete");
         }
@@ -305,7 +336,29 @@ int main(int argc, char **argv)
             EXPECT(heap->entries[first_slot + 1].staged_host_va == first->host_va + ((first_slot + 1) % ACTIVE) * 256);
             puts("watched paged SRV and CBV followed VA replacement after journal wrap and restored alias after removal");
         }
-        if (paged && !rewrite && !va_churn)
+        if (scattered)
+        {
+            unsigned int extra = first_slot + 2048 * PAGE_SLOTS;
+
+            /* Fill more than the history can retain, without exhausting
+             * the host descriptor page pool. */
+            for (page = 0; page < 520; ++page)
+                write_view(heap, extra + page * PAGE_SLOTS, va, false);
+            if (submit(queue, list, fence, done, PASSES + 2)) return 2;
+
+            write_view(heap, first_slot, va + WIDTH - 256, false);
+            if (submit(queue, list, fence, done, PASSES + 3)) return 2;
+            EXPECT(heap->entries[first_slot].staged_host_va == first->host_va + WIDTH - 256);
+
+            /* A normal API publisher must invalidate the cache of the
+             * destination even when the guest restores the prior bytes. */
+            METHOD(device, 24, copy_fn)(device, 1, handle(heap, first_slot), handle(heap, extra), heap_desc.Type);
+            write_view(heap, first_slot, va + WIDTH - 256, false);
+            if (submit(queue, list, fence, done, PASSES + 4)) return 2;
+            EXPECT(heap->entries[first_slot].staged_host_va == first->host_va + WIDTH - 256);
+            puts("scattered watched pages survived history replacement and API publication");
+        }
+        if (paged && !rewrite && !va_churn && !scattered)
         {
             unsigned int xpage = first_slot >> XS_DESC_PAGE_SHIFT, old_page = heap->ring_pt[xpage];
             unsigned int page, host_page;

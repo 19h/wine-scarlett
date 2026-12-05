@@ -76,8 +76,11 @@ static int test_writer_mappings(graphics_call call, BYTE *mapping, BYTE *other, 
     return 0;
 }
 
-static int test_mixed_tiles(graphics_call call, ULONG_PTR *pfn)
+static int test_mixed_tiles(graphics_call call, ULONG_PTR *pfn, BOOL indexed)
 {
+    struct gameos_physical_alias_index index = {0};
+    void *proof = indexed ? &index : NULL;
+    ULONG proof_size = indexed ? sizeof(index) : 0;
     struct
     {
         UINT32 frame_size, frame_count, flags, reserved;
@@ -118,24 +121,25 @@ static int test_mixed_tiles(graphics_call call, ULONG_PTR *pfn)
     batch.checks[0].cookie = lease.cookie;
     batch.checks[1].cookie = full.cookie;
     CHECK(call(GAMEOS_CHECK_PHYSICAL_ALIASES, &batch, sizeof(batch) - 1, NULL, 0) == STATUS_INVALID_PARAMETER);
-    CHECK(!call(GAMEOS_CHECK_PHYSICAL_ALIASES, &batch, sizeof(batch), NULL, 0));
+    CHECK(!call(GAMEOS_CHECK_PHYSICAL_ALIASES, &batch, sizeof(batch), proof, proof_size));
     CHECK(batch.mapping_generation && batch.flags == GAMEOS_PHYSICAL_ALIASES_TRACK_HOLES);
+    CHECK(!indexed || index.generation == batch.mapping_generation);
     CHECK(!batch.checks[0].status && !batch.checks[1].status);
-    CHECK(!call(GAMEOS_CHECK_PHYSICAL_ALIASES, &batch, sizeof(batch), NULL, 0));
+    CHECK(!call(GAMEOS_CHECK_PHYSICAL_ALIASES, &batch, sizeof(batch), proof, proof_size));
     CHECK(batch.flags == (GAMEOS_PHYSICAL_ALIASES_TRACK_HOLES | GAMEOS_PHYSICAL_ALIASES_UNCHANGED));
 
     CHECK(!alias_call(call, GAMEOS_CHECK_PHYSICAL_ALIAS, &lease));
     CHECK(VirtualAlloc(view + FRAME_BYTES, 4096, MEM_COMMIT, PAGE_READWRITE) == view + FRAME_BYTES);
-    CHECK(!call(GAMEOS_CHECK_PHYSICAL_ALIASES, &batch, sizeof(batch), NULL, 0));
+    CHECK(!call(GAMEOS_CHECK_PHYSICAL_ALIASES, &batch, sizeof(batch), proof, proof_size));
     CHECK(!(batch.flags & GAMEOS_PHYSICAL_ALIASES_UNCHANGED) && !batch.mapping_generation);
     CHECK(batch.checks[0].status == STATUS_NOT_MAPPED_VIEW && !batch.checks[1].status);
     CHECK(alias_call(call, GAMEOS_CHECK_PHYSICAL_ALIAS, &lease) == STATUS_NOT_MAPPED_VIEW);
     CHECK(VirtualFree(view + FRAME_BYTES, 4096, MEM_DECOMMIT));
-    CHECK(!call(GAMEOS_CHECK_PHYSICAL_ALIASES, &batch, sizeof(batch), NULL, 0));
+    CHECK(!call(GAMEOS_CHECK_PHYSICAL_ALIASES, &batch, sizeof(batch), proof, proof_size));
     CHECK(batch.mapping_generation && !batch.checks[0].status && !batch.checks[1].status);
     CHECK(!alias_call(call, GAMEOS_CHECK_PHYSICAL_ALIAS, &lease));
     CHECK(MapUserPhysicalPages(view + FRAME_BYTES, 1, pfn + 1));
-    CHECK(!call(GAMEOS_CHECK_PHYSICAL_ALIASES, &batch, sizeof(batch), NULL, 0));
+    CHECK(!call(GAMEOS_CHECK_PHYSICAL_ALIASES, &batch, sizeof(batch), proof, proof_size));
     CHECK(!(batch.flags & GAMEOS_PHYSICAL_ALIASES_UNCHANGED));
     CHECK(batch.checks[0].status == STATUS_NOT_MAPPED_VIEW && !batch.checks[1].status);
     CHECK(alias_call(call, GAMEOS_CHECK_PHYSICAL_ALIAS, &lease) == STATUS_NOT_MAPPED_VIEW);
@@ -221,6 +225,66 @@ static int test_mapping_proof(graphics_call call)
     return 0;
 }
 
+static int test_alias_index(graphics_call call)
+{
+    const SIZE_T region = 2 * 1024 * 1024;
+    struct gameos_physical_alias_index index = {0};
+    struct
+    {
+        UINT64 mapping_generation, protection_generation;
+        UINT32 count, flags;
+        struct gameos_physical_alias_check check;
+    } batch = {.count = 1};
+    struct gameos_physical_alias lease;
+    ULONG_PTR count = 3, frames[3];
+    UINT64 generation;
+    UINT_PTR boundary;
+    BYTE *data, *other, *window, *unrelated;
+
+    CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &count, frames) && count == 3);
+    CHECK(!test_mixed_tiles(call, frames, TRUE));
+    CHECK((data = VirtualAlloc(NULL, 3 * region, MEM_RESERVE, PAGE_READWRITE)));
+    CHECK((other = VirtualAlloc(NULL, 4 * region, MEM_RESERVE, PAGE_READWRITE)));
+    boundary = ((UINT_PTR)data + 2 * region - 1) & ~(region - 1);
+    window = (BYTE *)boundary - FRAME_BYTES;
+    unrelated = (BYTE *)(((UINT_PTR)other + 2 * region - 1) & ~(region - 1));
+    CHECK(MapUserPhysicalPages(window, 2, frames));
+    lease = (struct gameos_physical_alias){.address = boundary - 32, .size = 128};
+    CHECK(!alias_call(call, GAMEOS_ACQUIRE_PHYSICAL_ALIAS, &lease));
+    batch.check.cookie = lease.cookie;
+    CHECK(!call(GAMEOS_CHECK_PHYSICAL_ALIASES, &batch, sizeof(batch), &index, sizeof(index)));
+    CHECK(index.generation && batch.mapping_generation == index.generation && !batch.check.status);
+
+    generation = index.generation;
+    CHECK(MapUserPhysicalPages(unrelated, 1, &frames[0]));
+    CHECK(!call(GAMEOS_CHECK_PHYSICAL_ALIASES, &batch, sizeof(batch), &index, sizeof(index)));
+    CHECK(index.generation > generation && index.generation == batch.mapping_generation);
+    CHECK(batch.flags == GAMEOS_PHYSICAL_ALIASES_UNCHANGED);
+
+    /* A different address in the lease's second region triggers exact
+     * validation. Replacing the next frame changes the lease itself. */
+    CHECK(MapUserPhysicalPages(window + 2 * FRAME_BYTES, 1, &frames[2]));
+    CHECK(!call(GAMEOS_CHECK_PHYSICAL_ALIASES, &batch, sizeof(batch), &index, sizeof(index)));
+    CHECK(!batch.flags && !batch.check.status && index.generation);
+    CHECK(MapUserPhysicalPages(window + FRAME_BYTES, 1, &frames[2]));
+    CHECK(!call(GAMEOS_CHECK_PHYSICAL_ALIASES, &batch, sizeof(batch), &index, sizeof(index)));
+    CHECK(batch.check.status == STATUS_NOT_MAPPED_VIEW && !index.generation);
+    CHECK(MapUserPhysicalPages(window + FRAME_BYTES, 1, &frames[1]));
+    CHECK(!call(GAMEOS_CHECK_PHYSICAL_ALIASES, &batch, sizeof(batch), &index, sizeof(index)));
+    CHECK(!batch.check.status && index.generation);
+    count = 1;
+    CHECK(FreeUserPhysicalPages(GetCurrentProcess(), &count, &frames[1]));
+    CHECK(!call(GAMEOS_CHECK_PHYSICAL_ALIASES, &batch, sizeof(batch), &index, sizeof(index)));
+    CHECK(batch.check.status == STATUS_NOT_MAPPED_VIEW && !index.generation);
+    CHECK(!alias_call(call, GAMEOS_RELEASE_PHYSICAL_ALIAS, &lease));
+    CHECK(VirtualFree(data, 0, MEM_RELEASE) && VirtualFree(other, 0, MEM_RELEASE));
+    count = 2;
+    frames[1] = frames[2];
+    CHECK(FreeUserPhysicalPages(GetCurrentProcess(), &count, frames));
+    puts("Indexed lease validation followed region boundaries, hole commitment and allocation free");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     graphics_call call = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
@@ -232,12 +296,13 @@ int main(int argc, char **argv)
 
     CHECK(call);
     if (argc == 2 && !strcmp(argv[1], "--mapping-proof")) return test_mapping_proof(call);
+    if (argc == 2 && !strcmp(argv[1], "--alias-index")) return test_alias_index(call);
     mapping = VirtualAlloc(NULL, 2 * FRAME_BYTES, MEM_RESERVE, PAGE_READWRITE);
     other = VirtualAlloc(NULL, FRAME_BYTES, MEM_RESERVE, PAGE_READWRITE);
     CHECK(mapping && other);
     count = 3;
     CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == 3 && !(pfns[0] % 16));
-    CHECK(!test_mixed_tiles(call, pfns));
+    CHECK(!test_mixed_tiles(call, pfns, FALSE));
     CHECK(MapUserPhysicalPages(mapping, 2, pfns));
     CHECK(MapUserPhysicalPages(other, 1, pfns));
     other[FRAME_BYTES - 64] = 0xa5;

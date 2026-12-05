@@ -88,6 +88,7 @@ struct xs_sparse_state
     UINT32 view_count, frame_count;
     UINT64 visit, upload_epoch;
     struct gameos_physical_alias_batch *alias_batch;
+    struct gameos_physical_alias_index alias_index;
     UINT32 alias_capacity;
     bool alias_batch_valid, alias_batch_unavailable;
     bool frames_changed, sources_changed, watch_plan_valid, write_delta_unavailable;
@@ -497,6 +498,7 @@ static bool xs_sparse_check_aliases(struct xs_sparse_state *state)
             state->alias_capacity = capacity;
         }
         batch->mapping_generation = batch->protection_generation = 0;
+        state->alias_index.generation = 0;
         batch->flags = 0;
         batch->count = state->view_count;
         for (i = 0, view = state->views; view; view = view->next, ++i)
@@ -504,7 +506,7 @@ static bool xs_sparse_check_aliases(struct xs_sparse_state *state)
         state->alias_batch_valid = true;
     }
     status = state->gameos(GAMEOS_CHECK_PHYSICAL_ALIASES, batch,
-            header + batch->count * sizeof(*batch->checks), NULL, 0);
+            header + batch->count * sizeof(*batch->checks), &state->alias_index, sizeof(state->alias_index));
     if (status == STATUS_NOT_SUPPORTED) state->alias_batch_unavailable = true;
     return !status;
 }

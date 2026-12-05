@@ -3584,6 +3584,18 @@ static void d3d12_command_list_update_heap_descriptors(struct d3d12_command_list
         bindings->in_use = true;
     }
 
+    if (rs->internal_compute_only)
+    {
+        struct vkd3d_pipeline_bindings *graphics = &list->pipeline_bindings[VKD3D_PIPELINE_BIND_POINT_GRAPHICS];
+
+        /* Some drivers share push constant storage across bind points.
+         * Re-push the table bases before drawing, with the same bound sets. */
+        if (graphics->root_signature)
+            graphics->descriptor_table_dirty_mask |= graphics->descriptor_table_active_mask
+                    & graphics->root_signature->descriptor_table_mask;
+        return;
+    }
+
     if (!cbv_srv_uav_heap && list->bound_cbv_srv_uav_heap)
         cbv_srv_uav_heap = list->bound_cbv_srv_uav_heap;
     if (!sampler_heap && list->bound_sampler_heap)

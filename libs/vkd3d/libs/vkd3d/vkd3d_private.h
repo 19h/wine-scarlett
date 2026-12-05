@@ -1029,6 +1029,7 @@ struct d3d12_root_signature
     struct d3d12_descriptor_set_layout descriptor_set_layouts[VKD3D_MAX_DESCRIPTOR_SETS];
     uint32_t vk_set_count;
     bool use_descriptor_arrays;
+    bool internal_compute_only;
 
     struct d3d12_root_parameter *parameters;
     unsigned int parameter_count;

@@ -756,6 +756,23 @@ static bool xs_cl_same_gfx_constants(struct xs_cmd_list *cl, UINT idx, UINT off,
     return false;
 }
 
+static inline void xs_cl_push_graphics_constants(struct xs_cmd_list *cl, UINT32 index)
+{
+    const struct xs_root_param *param = &cl->cur_gfx_rs->params[index];
+
+    if (param->num_dwords && param->user_data_offset + param->num_dwords <= ARRAY_SIZE(cl->gfx_user_data))
+        ID3D12GraphicsCommandList6_SetGraphicsRoot32BitConstants(cl->host_cl, index,
+                param->num_dwords, &cl->gfx_user_data[param->user_data_offset], 0);
+}
+
+static void xs_cl_restore_graphics_constants(struct xs_cmd_list *cl)
+{
+    UINT32 i, count = min(cl->cur_gfx_rs->num_params, ARRAY_SIZE(cl->gfx_root_kind));
+
+    for (i = 0; i < count; ++i)
+        if (cl->gfx_root_kind[i] == 2) xs_cl_push_graphics_constants(cl, i);
+}
+
 static void xs_cl_restore_graphics_root_state(struct xs_cmd_list *cl)
 {
     struct xs_root_sig *rs = cl->cur_gfx_rs;
@@ -779,13 +796,8 @@ static void xs_cl_restore_graphics_root_state(struct xs_cmd_list *cl)
                 break;
             }
             case 2:
-            {
-                const struct xs_root_param *rp = &rs->params[i];
-                if (rp->num_dwords && rp->user_data_offset + rp->num_dwords <= 64u)
-                    ID3D12GraphicsCommandList6_SetGraphicsRoot32BitConstants(cl->host_cl, i,
-                            rp->num_dwords, &cl->gfx_user_data[rp->user_data_offset], 0);
+                xs_cl_push_graphics_constants(cl, i);
                 break;
-            }
             case 3:
                 ID3D12GraphicsCommandList6_SetGraphicsRootConstantBufferView(cl->host_cl, i, cl->gfx_root_val[i]);
                 break;
@@ -3937,7 +3949,15 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
 
                 if (cl->cur_cmp_rs && cl->cur_cmp_rs->host_rs)
                     ID3D12GraphicsCommandList6_SetComputeRootSignature(cl->host_cl, cl->cur_cmp_rs->host_rs);
-                if (cl->cur_gfx_rs) cl->gfx_roots_clobbered = true;
+                if (cl->cur_gfx_rs)
+                {
+                    /* The private clamp leaves graphics descriptors alone.
+                     * Restore only explicit constants here. vkd3d re-pushes
+                     * table offsets before the draw on the existing sets. */
+                    if (clamp_kind != 2u && cl->dev->indirect_clamp_compute_only && !cl->gfx_roots_clobbered)
+                        xs_cl_restore_graphics_constants(cl);
+                    else cl->gfx_roots_clobbered = true;
+                }
                 if (cl->cur_cmp_rs) cl->cmp_roots_clobbered = true;
                 if (clamp_kind == 2u)
                     xs_cl_prepare_compute_roots(cl);

@@ -517,6 +517,10 @@ VKD3D_API HRESULT vkd3d_serialize_root_signature(const D3D12_ROOT_SIGNATURE_DESC
         D3D_ROOT_SIGNATURE_VERSION version, ID3DBlob **blob, ID3DBlob **error_blob);
 VKD3D_API HRESULT vkd3d_create_root_signature_deserializer(const void *data, SIZE_T data_size,
         REFIID iid, void **deserializer);
+/* Internal compute layout with compute-stage constants and no global
+ * descriptor heaps. Only root arguments can be used by the shader. */
+VKD3D_API HRESULT vkd3d_create_compute_root_signature(ID3D12Device *device,
+        const D3D12_ROOT_SIGNATURE_DESC *desc, ID3D12RootSignature **signature);
 
 VKD3D_API VkFormat vkd3d_get_vk_format(DXGI_FORMAT format);
 

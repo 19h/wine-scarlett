@@ -772,7 +772,7 @@ extern NTSTATUS gameos_query_physical_allocations( struct gameos_physical_alloca
 extern NTSTATUS gameos_query_physical_mappings( const struct gameos_physical_mapping_query *query,
         ULONG query_size, struct gameos_physical_mappings *mappings, ULONG mappings_size );
 extern NTSTATUS gameos_validate_physical_mappings( const struct gameos_physical_mapping_index *index,
-        UINT64 *generation );
+        UINT64 *generation, BOOL watch_layout );
 extern NTSTATUS gameos_query_physical_writes( struct gameos_physical_writes *writes, ULONG size,
         const UINT32 *frames, ULONG frame_count, const UINT64 *frame_bits );
 extern ULONG_PTR gameos_query_physical_page_count( HANDLE section );

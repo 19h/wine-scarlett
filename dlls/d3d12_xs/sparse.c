@@ -99,6 +99,7 @@ struct xs_sparse_state
     bool alias_batch_valid, alias_batch_unavailable;
     bool frames_changed, sources_changed, watch_plan_valid, write_delta_unavailable;
     bool mapping_validation_unavailable, write_history_unavailable;
+    bool watch_coverage_complete, watch_validation_unavailable;
     struct gameos_physical_mapping_query *watch_query;
     struct gameos_physical_mapping_index watch_index;
     struct gameos_physical_mappings *watch_mappings;
@@ -738,6 +739,7 @@ static void xs_sparse_mark_unwatched(struct xs_sparse_state *state, const struct
 {
     struct xs_sparse_slot *slot = state->frames[mapping->frame];
 
+    state->watch_coverage_complete = false;
     slot->unwatched |= mapping->pages;
     xs_sparse_update_scan_mask(slot);
 }
@@ -764,6 +766,7 @@ static bool xs_sparse_build_watch_plan(struct xs_sparse_state *state, struct gam
         qsort(maps->mappings, count, sizeof(*previous), xs_sparse_compare_mapping);
     }
 
+    state->watch_coverage_complete = true;
     for (i = 0; i < state->watch_query->frame_count; ++i)
     {
         struct xs_sparse_slot *slot = state->frames[state->watch_query->frames[i]];
@@ -819,7 +822,7 @@ static bool xs_sparse_build_watch_plan(struct xs_sparse_state *state, struct gam
     return true;
 }
 
-static bool xs_sparse_watch_plan_is_current(struct xs_sparse_state *state)
+static bool xs_sparse_watch_plan_is_current(struct xs_sparse_state *state, bool allow_full_replacements)
 {
     struct gameos_physical_mapping_query query = {0};
     struct gameos_physical_mappings result;
@@ -827,9 +830,21 @@ static bool xs_sparse_watch_plan_is_current(struct xs_sparse_state *state)
     LONG status;
 
     if (!state->watch_plan_valid) return false;
+    state->watch_index.generation = state->watch_query->generation;
+    if (allow_full_replacements && state->watch_coverage_complete && !state->watch_validation_unavailable)
+    {
+        status = state->gameos(GAMEOS_VALIDATE_PHYSICAL_WATCHES, &state->watch_index, sizeof(state->watch_index),
+                &generation, sizeof(generation));
+        if (!status)
+        {
+            state->watch_query->generation = generation;
+            return true;
+        }
+        if (status != STATUS_NOT_SUPPORTED) return false;
+        state->watch_validation_unavailable = true;
+    }
     if (!state->mapping_validation_unavailable)
     {
-        state->watch_index.generation = state->watch_query->generation;
         status = state->gameos(GAMEOS_VALIDATE_PHYSICAL_MAPPINGS, &state->watch_index, sizeof(state->watch_index),
                 &generation, sizeof(generation));
         if (!status)
@@ -906,7 +921,7 @@ static bool xs_sparse_select_dirty(struct xs_sparse_state *state)
         state->writes->epoch = 0;
         if (!xs_sparse_query_writes(state, write_bytes)) return false;
     }
-    if (!xs_sparse_watch_plan_is_current(state) && !xs_sparse_refresh_watch_plan(state, query_bytes)) return false;
+    if (!xs_sparse_watch_plan_is_current(state, true) && !xs_sparse_refresh_watch_plan(state, query_bytes)) return false;
     if (!xs_collect_physical_watches(state->watch_ranges, state->range_count))
     {
         state->watch_query->generation = 0;
@@ -914,7 +929,9 @@ static bool xs_sparse_select_dirty(struct xs_sparse_state *state)
         state->range_count = 0;
         return false;
     }
-    if (!xs_sparse_watch_plan_is_current(state)) return false;
+    /* A replacement during collection can put a new writer behind the
+     * scan cursor even if the addresses covered by the plan stay fixed. */
+    if (!xs_sparse_watch_plan_is_current(state, false)) return false;
     state->writes->epoch = state->upload_epoch;
     if (!xs_sparse_query_writes(state, write_bytes)) return false;
 

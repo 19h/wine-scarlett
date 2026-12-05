@@ -250,12 +250,29 @@ static void xs_cl_checkpoint(struct xs_cmd_list *cl)
  * arguments cannot change while a window is open: it closes at every command that writes memory or orders work
  * (barriers, copies, clears, writes, dispatches, waits), when the scratch is reused, and at Close/Reset.
  * XS_EI_WINDOW=0 clamps every execute on its own. */
-static inline void xs_cl_eiw_close(struct xs_cmd_list *cl)
+static inline void xs_cl_close_indirect_windows(struct xs_cmd_list *cl)
 {
     cl->eiw_res = NULL;
     cl->eil_res = NULL;
     cl->ei_batch.table = NULL;
     cl->mesh_merge.count = NULL;
+}
+
+static inline void xs_cl_close_compute_batch(struct xs_cmd_list *cl)
+{
+    if (cl->compute_batch.args)
+    {
+        /* The upload page can be write-combined. Keep the running count
+         * in command-list memory and publish it once before submission. */
+        cl->compute_batch.args->ThreadGroupCountX = cl->compute_batch.groups;
+        cl->compute_batch.args = NULL;
+    }
+}
+
+static inline void xs_cl_eiw_close(struct xs_cmd_list *cl)
+{
+    xs_cl_close_indirect_windows(cl);
+    xs_cl_close_compute_batch(cl);
 }
 
 /* XS_CHECKPOINTS: marker for a non-draw command (kind 'X'), so hangs between draws can be attributed */
@@ -264,6 +281,7 @@ static void xs_cl_cmd_mark(struct xs_cmd_list *cl, const char *name)
     UINT64 marker;
     char line[400];
     int len;
+    if (cl) xs_cl_close_compute_batch(cl);
     /* Commands that neither write memory nor order work leave a clamp window open */
     if (cl && strcmp(name, "SetGraphicsRootSRV") && strcmp(name, "BeginQuery") && strcmp(name, "EndQuery")
             && strcmp(name, "BeginRenderPass") && strcmp(name, "EndRenderPass") && strcmp(name, "SetPredication"))
@@ -874,6 +892,7 @@ static bool xs_cl_indirect_read_only(const struct xs_cmd_list *cl)
 
 static void xs_cl_prepare_graphics_roots(struct xs_cmd_list *cl)
 {
+    xs_cl_close_compute_batch(cl);
     cl->mesh_merge.count = NULL;
     if (cl->ei_batch.table && !xs_cl_indirect_read_only(cl))
         cl->ei_batch.table = NULL;
@@ -1089,6 +1108,7 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
     memset(cl->gfx_user_data, 0, sizeof(cl->gfx_user_data));
     memset(cl->cmp_user_data, 0, sizeof(cl->cmp_user_data));
     cl->gfx_guest_tables = cl->cmp_guest_tables = 0;
+    cl->compute_batch_tables = 0;
     cl->mesh_merge_tables = 0;
     cl->mesh_merge_heap_mask = 0;
     cl->mesh_merge_runs = cl->mesh_merge_appended = 0;
@@ -1139,6 +1159,7 @@ static void WINAPI xs_cl_ClearState(struct xs_cmd_list *cl, struct xs_pso *pso)
     cl->gfx_roots_clobbered = false;
     cl->cmp_roots_clobbered = false;
     cl->gfx_guest_tables = cl->cmp_guest_tables = 0;
+    cl->compute_batch_tables = 0;
     cl->mesh_merge_tables = 0;
     cl->mesh_merge_heap_mask = 0;
     memset(cl->gfx_root_kind, 0, sizeof(cl->gfx_root_kind));
@@ -1942,10 +1963,88 @@ static bool xs_cl_skip_sky_miss(const struct xs_cmd_list *cl)
     return false;
 }
 
+static bool xs_cl_emit_compute_batch(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
+{
+    const struct xs_pso *pso = cl->cur_pso;
+    const struct xs_root_sig *rs = cl->cur_cmp_rs;
+    UINT32 snapshot[64] = {0}, *record;
+    D3D12_DISPATCH_ARGUMENTS *args;
+    ID3D12PipelineState *pipeline;
+    ID3D12Resource *upload;
+    UINT i, stride, group, offset;
+    UINT64 va;
+
+    if (!cl->dev->compute_batch_signature || !pso || !pso->is_compute || !rs || pso->rs != rs || !cl->alloc
+            || (pso->pass_class & XS_PASS_PROBE_RESOLVE)
+            || !x || x > XS_COMPUTE_BATCH_GROUPS || y != 1 || z != 1 || cl->indirect_predicated
+            || !(pipeline = ReadPointerAcquire((void *const volatile *)&pso->compute_batch_pso))) return false;
+    stride = rs->compute_batch_dwords;
+    for (i = 0; i < rs->num_params; ++i)
+    {
+        const struct xs_root_param *param = &rs->params[i];
+
+        if (param->type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
+        {
+            if (!(cl->compute_batch_tables & (UINT64_C(1) << i))) return false;
+            snapshot[rs->desc_table_pc_offset / sizeof(UINT32) + param->table_idx] =
+                    cl->cmp_user_data[param->user_data_offset];
+        }
+        else
+        {
+            memcpy(snapshot + param->pc_offset / sizeof(UINT32), cl->cmp_user_data + param->user_data_offset,
+                    param->num_dwords * sizeof(UINT32));
+        }
+    }
+
+    args = cl->compute_batch.args;
+    if (args && cl->compute_batch.pso == pso && x <= XS_COMPUTE_BATCH_GROUPS - cl->compute_batch.groups)
+    {
+        record = cl->compute_batch.records + cl->compute_batch.groups * stride;
+        TRACE("Appended %u groups to compute dispatch at %u.\n", x, cl->compute_batch.groups);
+        cl->compute_batch.groups += x;
+    }
+    else
+    {
+        xs_cl_close_compute_batch(cl);
+        if (!(args = xs_cmd_alloc_indirect_upload(cl->alloc, 256 + XS_COMPUTE_BATCH_GROUPS * stride * sizeof(UINT32),
+                &va, &upload, &offset))) return false;
+        *args = (D3D12_DISPATCH_ARGUMENTS){x, 1, 1};
+        record = (UINT32 *)((BYTE *)args + 256);
+        ID3D12GraphicsCommandList6_SetComputeRootSignature(cl->host_cl, rs->compute_batch_rs);
+        for (i = 0; i < rs->num_params; ++i)
+        {
+            if (rs->params[i].type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
+            {
+                D3D12_GPU_DESCRIPTOR_HANDLE handle = {cl->cmp_root_val[i]};
+                xs_cl_set_host_table(cl, TRUE, i, handle, cl->cmp_user_data[rs->params[i].user_data_offset]);
+            }
+        }
+        ID3D12GraphicsCommandList6_SetComputeRootShaderResourceView(cl->host_cl, rs->num_params, va + 256);
+        ID3D12GraphicsCommandList6_SetPipelineState(cl->host_cl, pipeline);
+        ID3D12GraphicsCommandList6_ExecuteIndirect(cl->host_cl, cl->dev->compute_batch_signature, 1, upload, offset, NULL, 0);
+        ID3D12GraphicsCommandList6_SetComputeRootSignature(cl->host_cl, rs->host_rs);
+        cl->cmp_roots_clobbered = true;
+        cl->bound_host_pso = NULL;
+        cl->compute_batch.args = args;
+        cl->compute_batch.records = record;
+        cl->compute_batch.pso = pso;
+        cl->compute_batch.groups = x;
+        TRACE("Started compute dispatch batch with %u groups.\n", x);
+    }
+    /* A record belongs to the physical workgroup. All of its invocations
+     * see the same guest table indices and original group number. */
+    for (group = 0; group < x; ++group, record += stride)
+    {
+        snapshot[stride - 1] = group;
+        memcpy(record, snapshot, stride * sizeof(UINT32));
+    }
+    return true;
+}
+
 static void xs_cl_Dispatch_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
 {
     xs_rec_cl = cl;
-    xs_cl_eiw_close(cl);
+    xs_cl_close_indirect_windows(cl);
     if (cl->cur_pso && cl->cur_pso->is_compute)
     {
         /* passes left out on purpose return before any binding, descriptor or memory work */
@@ -2100,7 +2199,11 @@ static void xs_cl_Dispatch_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
                 if (XS_GETENV("XS_E0_1X1")) { x = 1; y = 2; z = 1; }
             }
         }
-        ID3D12GraphicsCommandList6_Dispatch(cl->host_cl, x, y, z);
+        if (!xs_cl_emit_compute_batch(cl, x, y, z))
+        {
+            xs_cl_close_compute_batch(cl);
+            ID3D12GraphicsCommandList6_Dispatch(cl->host_cl, x, y, z);
+        }
     }
     /* An explicit diagnostic fill can also run when the title's pipeline is pending. */
     if (cl->cur_pso && (cl->cur_pso->pass_class & XS_PASS_PROBE_RESOLVE) && x && y && z)
@@ -2410,7 +2513,11 @@ static void WINAPI xs_cl_OMSetStencilRef(struct xs_cmd_list *cl, UINT ref)
 
 static void WINAPI xs_cl_SetPipelineState(struct xs_cmd_list *cl, struct xs_pso *pso)
 {
-    if (cl->cur_pso != pso) cl->mesh_merge.count = NULL;
+    if (cl->cur_pso != pso)
+    {
+        cl->mesh_merge.count = NULL;
+        xs_cl_close_compute_batch(cl);
+    }
     cl->cur_pso = pso;
     cl->bound_host_pso = NULL;
     if (cl->host_cl && pso && pso->host_pso
@@ -3046,6 +3153,8 @@ static void WINAPI xs_cl_SetDescriptorHeaps(struct xs_cmd_list *cl, UINT num, st
     }
     if (n)
     {
+        xs_cl_close_compute_batch(cl);
+        cl->compute_batch_tables = 0;
         if (cl->mesh_merge_heap_mask != heap_mask)
         {
             cl->mesh_merge.count = NULL;
@@ -3102,6 +3211,8 @@ static void WINAPI xs_cl_SetComputeRootSignature(struct xs_cmd_list *cl, struct 
         return;
     }
     cl->cur_cmp_rs = rs;
+    xs_cl_close_compute_batch(cl);
+    cl->compute_batch_tables = 0;
     memset(cl->cmp_root_kind, 0, sizeof(cl->cmp_root_kind));
     memset(cl->cmp_root_val, 0, sizeof(cl->cmp_root_val));
     memset(cl->cmp_user_data, 0, sizeof(cl->cmp_user_data));
@@ -3167,6 +3278,13 @@ static void WINAPI xs_cl_SetComputeRootDescriptorTable(struct xs_cmd_list *cl, U
             cl->cmp_root_val[idx] = hh.ptr;
             if (guest_index != UINT_MAX) cl->cmp_guest_tables |= 1ull << idx;
             else cl->cmp_guest_tables &= ~(1ull << idx);
+            if (cl->dev->compute_batch_signature)
+            {
+                if (guest_index != UINT_MAX && dh == cl->bound_srv_heap)
+                    cl->compute_batch_tables |= UINT64_C(1) << idx;
+                else
+                    cl->compute_batch_tables &= ~(UINT64_C(1) << idx);
+            }
         }
         if (cl->host_cl)
             xs_cl_set_host_table(cl, TRUE, idx, hh, guest_index);
@@ -3882,6 +4000,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
 {
     UINT clamp_kind = 99u, min_stride = 0;
     UINT32 stride;
+    xs_cl_close_compute_batch(cl);
     xs_rec_cl = cl;
     if (cl->cur_pso && (xs_pso_left_out(cl->cur_pso)
             || (sig && sig->desc.NumArgumentDescs == 1
@@ -4588,8 +4707,11 @@ static void WINAPI xs_cl_ResolveSubresourceRegion(struct xs_cmd_list *cl, struct
         UINT dx, UINT dy, struct xs_resource *src, UINT ss, D3D12_RECT *srect, DXGI_FORMAT fmt, D3D12_RESOLVE_MODE mode)
 {
     if (cl->host_cl && dst && dst->host_res && src && src->host_res)
+    {
+        xs_cl_cmd_mark(cl, "ResolveSubresourceRegion");
         ID3D12GraphicsCommandList6_ResolveSubresourceRegion(cl->host_cl, dst->host_res, ds, dx, dy,
                 src->host_res, ss, srect, xs_sanitize_format(fmt), mode);
+    }
 }
 
 static void WINAPI xs_cl_SetViewInstanceMask(struct xs_cmd_list *cl, UINT mask)

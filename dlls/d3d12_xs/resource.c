@@ -2212,7 +2212,7 @@ struct xs_upload_chunk
     struct xs_upload_chunk *next;
     ID3D12Resource *buf;
     BYTE *ptr;
-    UINT64 size, used;
+    UINT64 size, used, reserved;
     ID3D12Fence *fence;
     UINT64 value;
 };
@@ -2248,8 +2248,6 @@ static struct xs_upload_chunk *xs_reserve_upload(struct xs_device *dev, UINT64 s
     struct xs_upload_chunk *chunk = dev->upload_recording, **link;
     UINT64 start = chunk ? (chunk->used + alignment - 1) & ~(alignment - 1) : 0;
 
-    __atomic_fetch_add(&dev->upload_bytes, (LONG64)size, __ATOMIC_RELAXED);
-
     if (!chunk || start > chunk->size || size > chunk->size - start)
     {
         /* Most submissions stage small buffer changes. Large detiled subresources
@@ -2271,21 +2269,27 @@ static struct xs_upload_chunk *xs_reserve_upload(struct xs_device *dev, UINT64 s
     }
     *offset = start;
     chunk->used = start + size;
+    chunk->reserved += size;
     return chunk;
 }
 
 void xs_device_retire_uploads(struct xs_device *dev, ID3D12Fence *fence, UINT64 value)
 {
     struct xs_upload_chunk *chunk;
+    UINT64 reserved = 0;
+
     while ((chunk = dev->upload_recording))
     {
         dev->upload_recording = chunk->next;
+        reserved += chunk->reserved;
+        chunk->reserved = 0;
         chunk->next = dev->upload_pool;
         dev->upload_pool = chunk;
         if (fence) ID3D12Fence_AddRef(fence);
         chunk->fence = fence;
         chunk->value = value;
     }
+    if (reserved) __atomic_fetch_add(&dev->upload_bytes, (LONG64)reserved, __ATOMIC_RELAXED);
 }
 
 void xs_device_destroy_uploads(struct xs_device *dev)
@@ -3198,7 +3202,14 @@ static void xs_record_watch_copy(ID3D12GraphicsCommandList *list, ID3D12Resource
     {
         if (batch->count)
         {
-            const VkBufferCopy *last = &batch->regions[batch->count - 1];
+            VkBufferCopy *last = &batch->regions[batch->count - 1];
+
+            if (batch->dst == dst && batch->src == src && last->dstOffset + last->size == dst_offset
+                    && last->srcOffset + last->size == src_offset)
+            {
+                last->size += size;
+                return;
+            }
             if (batch->dst != dst || batch->src != src || batch->count == ARRAY_SIZE(batch->regions)
                     || last->dstOffset + last->size > dst_offset)
                 xs_flush_watch_copies(batch);
@@ -3243,20 +3254,34 @@ void xs_flush_sparse_uploads(void)
 
 static void xs_invalidate_watch_items(struct xs_device *dev);
 
-static void xs_uav_emit_run(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
-        struct xs_resource *res, UINT64 run_start, UINT64 run_end, bool *buf_dirty, bool *gpu_work)
+struct xs_uav_upload_run
 {
-    UINT64 rlen = run_end - run_start;
+    UINT64 start, size, offset;
+};
+
+struct xs_uav_upload_batch
+{
+    struct xs_uav_upload_run runs[64];
+    UINT64 size;
+    UINT32 count;
+};
+
+static void xs_uav_flush_uploads(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
+        struct xs_resource *res, struct xs_uav_upload_batch *batch, bool *buf_dirty, bool *gpu_work)
+{
     struct xs_upload_chunk *chunk;
     UINT64 aligned;
     static int cpu_snapshot = -1;
     BYTE *snapshot;
+    UINT32 i;
 
-    if (!rlen) return;
-    if (!(chunk = xs_reserve_upload(dev, rlen, 16, &aligned)))
+    if (!batch->count) return;
+    if (!(chunk = xs_reserve_upload(dev, batch->size, 16, &aligned)))
     {
         res->uav_watch_initial = true;
         xs_invalidate_watch_items(dev);
+        batch->count = 0;
+        batch->size = 0;
         return;
     }
     if (cpu_snapshot < 0)
@@ -3265,32 +3290,56 @@ static void xs_uav_emit_run(struct xs_device *dev, ID3D12GraphicsCommandList *ho
         cpu_snapshot = !option || strcmp(option, "0");
     }
     snapshot = chunk->ptr + aligned;
-    if (cpu_snapshot && rlen <= XS_UAV_UPLOAD_RUN_MAX)
+    if (cpu_snapshot)
     {
         if (!dev->uav_upload_snapshot)
             dev->uav_upload_snapshot = VirtualAlloc(NULL, XS_UAV_UPLOAD_RUN_MAX, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         if (dev->uav_upload_snapshot) snapshot = dev->uav_upload_snapshot;
     }
 
-    /* Finish the potentially faulting guest read before changing the comparison
-     * baseline. Both destinations receive that same snapshot. */
-    memcpy(snapshot, (const BYTE *)res->cpu_ptr + run_start, (SIZE_T)rlen);
-    if (snapshot != chunk->ptr + aligned)
-        memcpy(chunk->ptr + aligned, snapshot, (SIZE_T)rlen);
-    memcpy(res->uav_buf_shadow + run_start, snapshot, (SIZE_T)rlen);
-    if (dev->dbg_present_count >= 798 && dev->dbg_present_count <= 812 && res->desc.Width > 100000000ull
-            && XS_GETENV("XS_DUMP_FRAME"))
-        WARN("UAV_EMIT f=%I64u res=%p [%#I64x..%#I64x) len=%I64u aligned=%#I64x\n",
-                dev->dbg_present_count, res, run_start, run_end, rlen, aligned);
-    xs_record_watch_copy(host_cl,
-            res->host_res, run_start, chunk->buf, aligned, rlen);
-    if (xs_watch_count_traffic)
+    /* Finish every guest read before updating the shadow or recording
+     * copies. If a mapping faults, the next pass can retry the batch. */
+    for (i = 0; i < batch->count; ++i)
     {
-        res->dbg_watch_uploaded += rlen;
-        ++res->dbg_watch_copies;
+        const struct xs_uav_upload_run *run = &batch->runs[i];
+
+        memcpy(snapshot + run->offset, (const BYTE *)res->cpu_ptr + run->start, (SIZE_T)run->size);
     }
+    if (snapshot != chunk->ptr + aligned)
+        memcpy(chunk->ptr + aligned, snapshot, (SIZE_T)batch->size);
+    for (i = 0; i < batch->count; ++i)
+    {
+        const struct xs_uav_upload_run *run = &batch->runs[i];
+
+        memcpy(res->uav_buf_shadow + run->start, snapshot + run->offset, (SIZE_T)run->size);
+        if (dev->dbg_present_count >= 798 && dev->dbg_present_count <= 812 && res->desc.Width > 100000000ull
+                && XS_GETENV("XS_DUMP_FRAME"))
+            WARN("UAV_EMIT f=%I64u res=%p [%#I64x..%#I64x) len=%I64u aligned=%#I64x\n", dev->dbg_present_count,
+                    res, run->start, run->start + run->size, run->size, aligned + run->offset);
+        xs_record_watch_copy(host_cl, res->host_res, run->start, chunk->buf, aligned + run->offset, run->size);
+        if (xs_watch_count_traffic)
+        {
+            res->dbg_watch_uploaded += run->size;
+            ++res->dbg_watch_copies;
+        }
+    }
+    batch->count = 0;
+    batch->size = 0;
     *buf_dirty = true;
     *gpu_work = true;
+}
+
+static void xs_uav_batch_run(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl, struct xs_resource *res,
+        struct xs_uav_upload_batch *batch, UINT64 start, UINT64 end, bool *buf_dirty, bool *gpu_work)
+{
+    UINT64 size = end - start;
+
+    if (batch->count == ARRAY_SIZE(batch->runs) || batch->size + size > XS_UAV_UPLOAD_RUN_MAX)
+        xs_uav_flush_uploads(dev, host_cl, res, batch, buf_dirty, gpu_work);
+
+    /* Only the last comparison block in a slice can be shorter than 64 bytes. */
+    batch->runs[batch->count++] = (struct xs_uav_upload_run){start, size, batch->size};
+    batch->size += size;
 }
 
 /* Shadow comparison needs only equality. Check four vectors per branch without reading past the range. */
@@ -3320,9 +3369,12 @@ static void xs_uav_compare_slice(struct xs_device *dev, ID3D12GraphicsCommandLis
     BYTE *shd = res->uav_buf_shadow;
     UINT64 cur = slice_start;
     UINT64 run_start = ~0ull, run_end = 0;
+    struct xs_uav_upload_batch batch;
 
     if (slice_end > res->desc.Width) slice_end = res->desc.Width;
     if (slice_start >= slice_end) return;
+    batch.count = 0;
+    batch.size = 0;
     if (xs_watch_count_traffic) res->dbg_watch_compared += slice_end - slice_start;
     while (cur < slice_end)
     {
@@ -3331,7 +3383,7 @@ static void xs_uav_compare_slice(struct xs_device *dev, ID3D12GraphicsCommandLis
         {
             if (run_start != ~0ull)
             {
-                xs_uav_emit_run(dev, host_cl, res, run_start, run_end, buf_dirty, gpu_work);
+                xs_uav_batch_run(dev, host_cl, res, &batch, run_start, run_end, buf_dirty, gpu_work);
                 run_start = ~0ull;
             }
             cur = page_end;
@@ -3346,20 +3398,21 @@ static void xs_uav_compare_slice(struct xs_device *dev, ID3D12GraphicsCommandLis
                 run_end = cur + clen;
                 if (run_end - run_start >= XS_UAV_UPLOAD_RUN_MAX)
                 {
-                    xs_uav_emit_run(dev, host_cl, res, run_start, run_end, buf_dirty, gpu_work);
+                    xs_uav_batch_run(dev, host_cl, res, &batch, run_start, run_end, buf_dirty, gpu_work);
                     run_start = ~0ull;
                 }
             }
             else if (run_start != ~0ull)
             {
-                xs_uav_emit_run(dev, host_cl, res, run_start, run_end, buf_dirty, gpu_work);
+                xs_uav_batch_run(dev, host_cl, res, &batch, run_start, run_end, buf_dirty, gpu_work);
                 run_start = ~0ull;
             }
             cur += clen;
         }
     }
     if (run_start != ~0ull)
-        xs_uav_emit_run(dev, host_cl, res, run_start, run_end, buf_dirty, gpu_work);
+        xs_uav_batch_run(dev, host_cl, res, &batch, run_start, run_end, buf_dirty, gpu_work);
+    xs_uav_flush_uploads(dev, host_cl, res, &batch, buf_dirty, gpu_work);
 }
 
 static LONG xs_guest_read_fault(EXCEPTION_POINTERS *ep, void *ctx)

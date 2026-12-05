@@ -26,6 +26,7 @@ typedef HRESULT (WINAPI *committed_fn)(void *, const D3D12_HEAP_PROPERTIES *, D3
         const D3D12_RESOURCE_DESC *, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE *, REFIID, void **);
 typedef HRESULT (WINAPI *fence_fn)(void *, UINT64, D3D12_FENCE_FLAGS, REFIID, void **);
 typedef HRESULT (WINAPI *close_fn)(void *);
+typedef HRESULT (WINAPI *reset_fn)(void *, struct xs_cmd_alloc *, void *);
 typedef void (WINAPI *submit_fn)(void *, UINT, void **);
 typedef HRESULT (WINAPI *signal_fn)(void *, void *, UINT64);
 typedef void (WINAPI *srv_fn)(void *, void *, const D3D12_SHADER_RESOURCE_VIEW_DESC *, D3D12_CPU_DESCRIPTOR_HANDLE);
@@ -72,6 +73,97 @@ static int submit(struct xs_cmd_queue *queue, struct xs_cmd_list *list, ID3D12Fe
     CHECK(METHOD(queue, 16, signal_fn)(queue, fence, value));
     CHECK(ID3D12Fence_SetEventOnCompletion(fence, value, done));
     EXPECT(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
+    return 0;
+}
+
+static int upload_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue, struct xs_cmd_list *list,
+        struct xs_cmd_alloc *allocator, ID3D12Fence *fence, HANDLE done, const char *mode)
+{
+    enum { RUN = 64, WARMUP = 4, PASSES = 24 };
+    const bool dense = !strcmp(mode, "--upload-contiguous");
+    const bool single = !strcmp(mode, "--upload-single");
+    const UINT bytes = dense ? 5 * 1024 * 1024 : 1024 * 1024;
+    const D3D12_HEAP_PROPERTIES up = {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1};
+    const D3D12_HEAP_PROPERTIES rb = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
+    D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = bytes, .Height = 1,
+            .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    D3D12_RESOURCE_BARRIER barrier = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            .Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES};
+    ID3D12Resource *seed, *result;
+    struct xs_resource *placed;
+    BYTE *data, *actual, *mapped, *expected;
+    LARGE_INTEGER before, after, frequency;
+    UINT64 ticks = 0;
+    unsigned int pass, off;
+    DWORD old_protection;
+
+    EXPECT((data = VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)));
+    EXPECT((expected = malloc(bytes)));
+    memset(expected, 0x7d, bytes);
+    CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &up, 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
+            NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&seed));
+    CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &rb, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+            NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&result));
+    CHECK(ID3D12Resource_Map(seed, 0, NULL, (void **)&mapped));
+    memcpy(mapped, expected, bytes);
+    ID3D12Resource_Unmap(seed, 0, NULL);
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)data, &desc, D3D12_RESOURCE_STATE_COMMON,
+            NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&placed));
+    barrier.Transition.pResource = placed->host_res;
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    ID3D12GraphicsCommandList6_ResourceBarrier(list->host_cl, 1, &barrier);
+    ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, placed->host_res, 0, seed, 0, bytes);
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_GENERIC_READ;
+    ID3D12GraphicsCommandList6_ResourceBarrier(list->host_cl, 1, &barrier);
+    CHECK(METHOD(list, 9, close_fn)(list));
+    if (submit(queue, list, fence, done, 1)) return 2;
+
+    CHECK(ID3D12CommandAllocator_Reset(allocator->host_alloc));
+    CHECK(METHOD(list, 10, reset_fn)(list, allocator, NULL));
+    CHECK(ID3D12Resource_Map(result, 0, NULL, (void **)&actual));
+    ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, 0, placed->host_res, 0, bytes);
+    CHECK(METHOD(list, 9, close_fn)(list));
+    EXPECT(QueryPerformanceFrequency(&frequency));
+    if (getenv("XS_WATCH_TRAFFIC"))
+    {
+        device->in_3d_world = 2;
+        device->dbg_present_count = 50;
+    }
+    for (pass = 1; pass <= PASSES + 2; ++pass)
+    {
+        UINT size = single ? RUN : bytes;
+
+        if (pass == PASSES + 1)
+        {
+            EXPECT(VirtualProtect(data + bytes - PAGE, PAGE, PAGE_NOACCESS, &old_protection));
+            size = min(size, bytes - PAGE);
+        }
+        if (pass == PASSES + 2) EXPECT(VirtualProtect(data + bytes - PAGE, PAGE, PAGE_READWRITE, &old_protection));
+        for (off = 0; off < size; off += dense ? RUN : 2 * RUN)
+        {
+            memset(data + off, pass, RUN);
+            memset(expected + off, pass, RUN);
+        }
+        QueryPerformanceCounter(&before);
+        METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
+        QueryPerformanceCounter(&after);
+        if (pass > WARMUP && pass <= PASSES) ticks += after.QuadPart - before.QuadPart;
+        CHECK(METHOD(queue, 16, signal_fn)(queue, fence, pass + 1));
+        CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass + 1, done));
+        EXPECT(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
+        EXPECT(!memcmp(actual, expected, bytes));
+    }
+    printf("%s preserved GPU-only bytes and matched fenced readback, %.3f ms/submit\n",
+            mode, 1000.0 * ticks / frequency.QuadPart / (PASSES - WARMUP));
+    ID3D12Resource_Unmap(result, 0, NULL);
+    ID3D12Resource_Release(result);
+    ID3D12Resource_Release(seed);
+    IUnknown_Release((IUnknown *)placed);
+    EXPECT(VirtualFree(data, 0, MEM_RELEASE));
+    free(expected);
     return 0;
 }
 
@@ -397,6 +489,8 @@ int main(int argc, char **argv)
     const bool overlap = argc == 2 && !strcmp(argv[1], "--overlap");
     const bool remap = argc == 2 && (!strcmp(argv[1], "--remap") || !strcmp(argv[1], "--remap-fallback")
             || !strcmp(argv[1], "--remap-timing") || !strcmp(argv[1], "--remap-small"));
+    const bool upload = argc == 2 && (!strcmp(argv[1], "--upload-fragments") || !strcmp(argv[1], "--upload-contiguous")
+            || !strcmp(argv[1], "--upload-single"));
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
     HANDLE done = CreateEventW(NULL, FALSE, FALSE, NULL);
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
@@ -424,7 +518,7 @@ int main(int argc, char **argv)
     UINT64 va;
     unsigned int pass, slot, page;
 
-    EXPECT((argc == 1 || timing || placed || overlap || remap) && dll && done);
+    EXPECT((argc == 1 || timing || placed || overlap || remap || upload) && dll && done);
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
     CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
@@ -432,10 +526,11 @@ int main(int argc, char **argv)
     CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL,
             GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&list));
     CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
-    if (placed || overlap || remap)
+    if (placed || overlap || remap || upload)
     {
         int status = placed ? placed_timing(dll, device, queue, list, fence, done, argv[1])
                 : remap ? remap_parity(dll, device, queue, list, fence, done, argv[1])
+                : upload ? upload_parity(dll, device, queue, list, allocator, fence, done, argv[1])
                 : overlap_parity(dll, device, queue, list, allocator, fence, done);
 
         IUnknown_Release((IUnknown *)fence);

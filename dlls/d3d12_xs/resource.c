@@ -1325,6 +1325,18 @@ static __thread struct
     struct xs_stage_ref refs[512];
 } xs_stage_record_cache;
 
+struct xs_stage_watch_cache
+{
+    struct xs_device *device;
+    struct xs_stage_watch_entry
+    {
+        struct xs_stage_ref ref;
+        struct gameos_read_epoch epoch;
+    } entries[64];
+};
+
+static __thread struct xs_stage_watch_cache *xs_stage_watch;
+
 static bool xs_stage_legacy(void)
 {
     static int legacy = -1;
@@ -1543,21 +1555,22 @@ static inline void xs_stage_view_locked(const struct xs_stage_ent *s, UINT32 e, 
  * taken again and, if the entry still owns its slot, the slot rewritten in place. Bytes the title did not change are
  * stored with the value they had, so a list that still reads the slot sees those as before.
  * safe_epoch: xs_device_gpu_safe_epoch() read by the caller, or NULL to read it when it is needed. */
-static void xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *v, const UINT64 *safe_epoch, UINT64 avail)
+static bool xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *v, const UINT64 *safe_epoch, UINT64 avail,
+        struct gameos_read_epoch *epoch)
 {
     struct xs_stage_ent *s;
     struct xs_h128 h;
-    bool have_h = false, pending;
+    bool have_h = false, complete = false, pending;
 
-    if (avail == ~0ull) avail = xs_mirror_readable_bytes_at(v->src, v->size, NULL);
-    if (!avail) return; /* unmapped: the slot keeps what the GPU last saw */
+    if (avail == ~0ull) avail = xs_mirror_readable_bytes_at(v->src, v->size, epoch);
+    if (!avail) return false; /* unmapped: the slot keeps what the GPU last saw */
     if (v->hashed && avail == v->avail)
     {
         have_h = xs_hash128_guarded(NULL, v->src, avail, &h);
         if (have_h && h.lo == v->h_lo && h.hi == v->h_hi)
         {
             InterlockedIncrement(&dev->stage_n_same);
-            return;
+            return avail == v->size;
         }
     }
     /* A list this slot was brought up to date for may not have run yet (its submit epoch is not below sync_epoch):
@@ -1578,17 +1591,20 @@ static void xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *
             if (pending) InterlockedIncrement(&dev->stage_n_pending);
             xs_stage_store_locked(dev, s, avail, false);
         }
+        complete = s->hashed && s->avail == s->size;
     }
     xs_stage_unlock(dev);
+    return complete;
 }
 
 /* The part of xs_stage_mirror() that needs the device lock: find or make the slot of the range, note it in the list.
  * dead: the list's note for this range whose slot was recycled, or NULL. */
 static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, struct xs_cmd_list *cl,
-        struct xs_stage_ref *dead, struct xs_stage_ref *cached,
+        struct xs_stage_ref *dead, struct xs_stage_ref *cached, struct xs_stage_watch_entry *watched,
         D3D12_GPU_VIRTUAL_ADDRESS key_va, const BYTE *src, UINT32 size)
 {
     D3D12_GPU_VIRTUAL_ADDRESS out_va;
+    struct gameos_read_epoch epoch = {0};
     struct xs_stage_view v;
     struct xs_stage_ent *s;
     UINT64 avail = 0, dst_off = 0;
@@ -1611,7 +1627,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
     {
         /* First use of the range: it needs a slot. Probe the memory without the lock. */
         xs_stage_unlock(dev);
-        avail = xs_mirror_readable_bytes_at(src, size, NULL);
+        avail = xs_mirror_readable_bytes_at(src, size, watched ? &epoch : NULL);
         xs_stage_lock(dev);
         if (!avail)
         {
@@ -1648,7 +1664,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
     s = &dev->stage_ents[e];
     out_va = dev->transient_gpu_va + s->ring_off;
     xs_transient_touch(dev, s->quarter);
-    if (cl)
+    if (cl || watched)
     {
         struct xs_stage_ref ref;
         ref.key_va = key_va;
@@ -1658,13 +1674,22 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
         ref.ent = e;
         ref.q_gen = s->q_gen;
         ref.quarter = s->quarter;
-        *cached = ref;
-        noted = xs_cl_sref_note(cl, dead, &ref);
+        if (cl)
+        {
+            *cached = ref;
+            noted = xs_cl_sref_note(cl, dead, &ref);
+        }
+        else
+        {
+            watched->ref = ref;
+            watched->epoch.sequence = 0;
+        }
     }
     if (created)
     {
         /* filled before the lock is released: a slot never shows ring garbage to anyone */
         xs_stage_store_locked(dev, s, avail, true);
+        if (watched && s->hashed && s->avail == s->size) watched->epoch = epoch;
         InterlockedIncrement(&dev->stage_n_new);
         xs_stage_unlock(dev);
         return out_va;
@@ -1680,7 +1705,8 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
      * be stored): the bytes of this moment, like the snapshot this replaces. */
     xs_stage_view_locked(s, e, &v);
     xs_stage_unlock(dev);
-    xs_stage_refresh(dev, &v, NULL, ~0ull);
+    epoch.sequence = 0;
+    if (xs_stage_refresh(dev, &v, NULL, ~0ull, watched ? &epoch : NULL) && watched) watched->epoch = epoch;
     return out_va;
 }
 
@@ -1691,6 +1717,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror(struct xs_device *dev,
         D3D12_GPU_VIRTUAL_ADDRESS key_va, const void *src_ptr, UINT64 byte_size)
 {
     struct xs_stage_ref *ref = NULL, *cached = NULL;
+    struct xs_stage_watch_entry *watched = NULL;
     struct xs_cmd_list *cl;
     D3D12_GPU_VIRTUAL_ADDRESS r;
     UINT32 size;
@@ -1729,8 +1756,25 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror(struct xs_device *dev,
             }
         }
     }
+    else if (xs_stage_watch && xs_stage_watch->device == dev)
+    {
+        UINT32 slot = xs_sref_slot(key_va, size) & (ARRAY_SIZE(xs_stage_watch->entries) - 1);
+        const struct xs_stage_ref *saved = &xs_stage_watch->entries[slot].ref;
+
+        watched = &xs_stage_watch->entries[slot];
+        /* Lists already handed to the queue share the first complete
+         * snapshot. A new watch pass starts with an empty cache. */
+        if (saved->key_va == key_va && saved->src == src_ptr && saved->size == size
+                && xs_read_epoch_current(&watched->epoch)
+                && saved->q_gen == __atomic_load_n(&dev->transient_q_gen[saved->quarter], __ATOMIC_RELAXED))
+        {
+            xs_transient_touch(dev, saved->quarter);
+            if (saved->q_gen == __atomic_load_n(&dev->transient_q_gen[saved->quarter], __ATOMIC_RELAXED))
+                return dev->transient_gpu_va + saved->ring_off;
+        }
+    }
     ft0 = xs_ft_now();
-    r = xs_stage_mirror_slow(dev, cl, ref, cached, key_va, src_ptr, size);
+    r = xs_stage_mirror_slow(dev, cl, ref, cached, watched, key_va, src_ptr, size);
     xs_ft_add(XS_FT_STAGE, ft0);
     return r;
 }
@@ -1799,7 +1843,7 @@ void xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists
             if (!used) continue;
             xs_query_read_ranges(ranges, used);
             for (k = 0; k < used; ++k)
-                xs_stage_refresh(dev, &views[k], &safe_epoch, ranges[k].readable);
+                xs_stage_refresh(dev, &views[k], &safe_epoch, ranges[k].readable, NULL);
         }
     }
     xs_ft_add(XS_FT_STAGE_SYNC, ft0);
@@ -4363,6 +4407,8 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
     if (nwatched)
     {
         static int audit = -1;
+        struct xs_stage_watch_cache stage_watch;
+        bool have_stage_watch = false;
         UINT32 wi = 0;
         struct gameos_watch_batch batch;
         UINT32 batch_index = 0;
@@ -4517,8 +4563,18 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
                     {
                         if (watched[k].is_heap)
                         {
+                            struct xs_stage_watch_cache *previous = xs_stage_watch;
                             LONG64 start = profile_scan ? xs_ft_now() : 0;
+
+                            if (!have_stage_watch)
+                            {
+                                memset(&stage_watch, 0, sizeof(stage_watch));
+                                stage_watch.device = dev;
+                                have_stage_watch = true;
+                            }
+                            xs_stage_watch = &stage_watch;
                             xs_desc_sync_heap_page_list(dev, heaps[watched[k].item_idx], dirty_pages, cnt, gran);
+                            xs_stage_watch = previous;
                             if (start) desc_ticks += xs_ft_now() - start;
                         }
                     }

@@ -144,8 +144,10 @@ static void destroy_swapchain_locked(struct xs_cmd_queue *q)
 }
 
 static bool ensure_present_resources_locked(struct xs_cmd_queue *q, HWND hwnd,
-        UINT32 width, UINT32 height, DXGI_FORMAT sc_fmt)
+        UINT32 width, UINT32 height, DXGI_FORMAT sc_fmt, bool direct_present)
 {
+    HRESULT (WINAPI *create_source)(IDXGIFactory4 *, ID3D12CommandQueue *, HWND,
+            const DXGI_SWAP_CHAIN_DESC1 *, IDXGISwapChain1 **) = NULL;
     IDXGIFactory4 *factory = NULL;
     IDXGISwapChain1 *sc1 = NULL;
     DXGI_SWAP_CHAIN_DESC1 scd;
@@ -185,7 +187,12 @@ static bool ensure_present_resources_locked(struct xs_cmd_queue *q, HWND hwnd,
     scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
 
-    hr = IDXGIFactory4_CreateSwapChainForHwnd(factory, (IUnknown *)q->host_queue, hwnd, &scd, NULL, NULL, &sc1);
+    if (direct_present)
+        create_source = (void *)GetProcAddress(GetModuleHandleW(L"dxgi.dll"), "WineDXGICreateSourceSwapChain");
+    if (create_source)
+        hr = create_source(factory, q->host_queue, hwnd, &scd, &sc1);
+    else
+        hr = IDXGIFactory4_CreateSwapChainForHwnd(factory, (IUnknown *)q->host_queue, hwnd, &scd, NULL, NULL, &sc1);
     if (FAILED(hr) && sc_fmt != DXGI_FORMAT_R8G8B8A8_UNORM)
     {
         scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -209,7 +216,7 @@ static bool ensure_present_resources_locked(struct xs_cmd_queue *q, HWND hwnd,
         return false;
     }
 
-    for (i = 0; i < ARRAY_SIZE(q->present_slots); ++i)
+    for (i = 0; !create_source && i < ARRAY_SIZE(q->present_slots); ++i)
     {
         hr = IDXGISwapChain3_GetBuffer(q->swapchain, i, &IID_ID3D12Resource, (void **)&q->present_slots[i].buffer);
         if (FAILED(hr))
@@ -2312,6 +2319,7 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
     ID3D12Resource *bb;
     D3D12_RESOURCE_BARRIER barriers[2];
     UINT nb = 0, sync_interval;
+    bool direct_present;
     HRESULT hr = S_OK;
 
     q->present_count++;
@@ -2375,26 +2383,27 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
                 q->present_count, (long)q->dev->in_3d_world, w, h, (UINT)src->desc.Format);
     if ((q->present_count % 50ull) == 0ull) xs_dbg_alloc_dump();
 
+    direct_option = XS_GETENV("XS_DIRECT_PRESENT");
+    direct_present = direct_option && !strcmp(direct_option, "1") && sc_fmt == DXGI_FORMAT_R8G8B8A8_UNORM;
+
     EnterCriticalSection(&q->sc_lock);
-    if (!ensure_present_resources_locked(q, hwnd, w, h, sc_fmt))
+    if (!ensure_present_resources_locked(q, hwnd, w, h, sc_fmt, direct_present))
     {
         LeaveCriticalSection(&q->sc_lock);
         return S_OK;
     }
 
     bb_idx = IDXGISwapChain3_GetCurrentBackBufferIndex(q->swapchain);
-    if (bb_idx >= ARRAY_SIZE(q->present_slots) || !(slot = &q->present_slots[bb_idx])->buffer)
+    if (bb_idx >= ARRAY_SIZE(q->present_slots))
     {
         LeaveCriticalSection(&q->sc_lock);
         return S_OK;
     }
-    bb = slot->buffer;
+    slot = &q->present_slots[bb_idx];
     sync_option = XS_GETENV("XS_PRESENT_SYNC");
     sync_interval = sync_option ? atoi(sync_option) : 1;
 
-    direct_option = XS_GETENV("XS_DIRECT_PRESENT");
-    if (direct_option && !strcmp(direct_option, "1") && plane_count == 1
-            && sc_fmt == DXGI_FORMAT_R8G8B8A8_UNORM && planes[0].ResourceCount == 1
+    if (direct_present && plane_count == 1 && planes[0].ResourceCount == 1
             && (present_source = (void *)GetProcAddress(GetModuleHandleW(L"dxgi.dll"), "WineDXGIPresentSource")))
     {
         if (!wait_queue_fence(q->present_fence, slot->fence_value, q->present_event)) goto done;
@@ -2406,6 +2415,9 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
         }
     }
 
+    if (!slot->buffer && FAILED(hr = IDXGISwapChain3_GetBuffer(q->swapchain, bb_idx,
+            &IID_ID3D12Resource, (void **)&slot->buffer))) goto done;
+    bb = slot->buffer;
     if (begin_present_copy_locked(q, slot))
     {
         D3D12_RESOURCE_STATES orig_src_state = src->current_state;

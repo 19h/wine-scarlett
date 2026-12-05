@@ -1209,13 +1209,16 @@ struct d3d12_swapchain
 
     /* D3D12 side of the swapchain (frontend): these objects are
      * visible to the IDXGISwapChain client, so they must never be
-     * recreated, except when ResizeBuffers*() is called. */
+     * recreated, except when ResizeBuffers*() is called. Source
+     * swapchains only need them once the client requests a buffer
+     * or presents without an external source. */
     unsigned int buffer_count;
     VkDeviceMemory vk_memory;
     VkImage vk_images[DXGI_MAX_SWAP_CHAIN_BUFFERS];
     ID3D12Resource *buffers[DXGI_MAX_SWAP_CHAIN_BUFFERS];
     unsigned int current_buffer_index;
     VkFormat vk_format;
+    bool defer_user_buffers;
 
     /* Vulkan side of the swapchain (backend): these objects are also
      * destroyed and recreated when the Vulkan swapchain becomes out
@@ -2042,20 +2045,28 @@ static HRESULT d3d12_swapchain_create_vulkan_resources(struct d3d12_swapchain *s
     return d3d12_swapchain_create_command_buffers(swapchain);
 }
 
-static HRESULT d3d12_swapchain_create_d3d12_resources(struct d3d12_swapchain *swapchain)
+static HRESULT d3d12_swapchain_ensure_user_buffers(struct d3d12_swapchain *swapchain)
 {
     HRESULT hr;
 
+    if (swapchain->buffers[0])
+        return S_OK;
+
+    if (FAILED(hr = d3d12_swapchain_create_user_buffers(swapchain))
+            || FAILED(hr = d3d12_swapchain_create_image_resources(swapchain)))
+        d3d12_swapchain_destroy_d3d12_resources(swapchain);
+    return hr;
+}
+
+static HRESULT d3d12_swapchain_create_d3d12_resources(struct d3d12_swapchain *swapchain)
+{
     if (!(swapchain->vk_format = vkd3d_get_vk_format(swapchain->desc.Format)))
     {
         WARN("Invalid format %#x.\n", swapchain->desc.Format);
         return DXGI_ERROR_INVALID_CALL;
     }
 
-    if (FAILED(hr = d3d12_swapchain_create_user_buffers(swapchain)))
-        return hr;
-
-    return d3d12_swapchain_create_image_resources(swapchain);
+    return swapchain->defer_user_buffers ? S_OK : d3d12_swapchain_ensure_user_buffers(swapchain);
 }
 
 static inline struct d3d12_swapchain *d3d12_swapchain_from_IDXGISwapChain4(IDXGISwapChain4 *iface)
@@ -2424,6 +2435,8 @@ static HRESULT d3d12_swapchain_present(struct d3d12_swapchain *swapchain,
                     &IID_ID3D12Fence, (void **)&swapchain->present_source_submitted))) return hr;
         }
     }
+    else if (FAILED(hr = d3d12_swapchain_ensure_user_buffers(swapchain)))
+        return hr;
 
     if (!(swapchain->desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
     {
@@ -2446,7 +2459,6 @@ static HRESULT d3d12_swapchain_present(struct d3d12_swapchain *swapchain,
 
     op->type = D3D12_SWAPCHAIN_OP_PRESENT;
     op->present.sync_interval = sync_interval;
-    op->present.vk_image = swapchain->vk_images[swapchain->current_buffer_index];
     op->present.frame_number = swapchain->frame_number;
     if (source)
     {
@@ -2460,6 +2472,8 @@ static HRESULT d3d12_swapchain_present(struct d3d12_swapchain *swapchain,
         ID3D12Resource_AddRef(source);
         op->present.source = source;
     }
+    else
+        op->present.vk_image = swapchain->vk_images[swapchain->current_buffer_index];
 
     EnterCriticalSection(&swapchain->worker_cs);
     list_add_tail(&swapchain->worker_ops, &op->entry);
@@ -2496,6 +2510,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_swapchain_GetBuffer(IDXGISwapChain4 *ifac
         UINT buffer_idx, REFIID iid, void **surface)
 {
     struct d3d12_swapchain *swapchain = d3d12_swapchain_from_IDXGISwapChain4(iface);
+    HRESULT hr;
 
     TRACE("iface %p, buffer_idx %u, iid %s, surface %p.\n",
             iface, buffer_idx, debugstr_guid(iid), surface);
@@ -2506,7 +2521,8 @@ static HRESULT STDMETHODCALLTYPE d3d12_swapchain_GetBuffer(IDXGISwapChain4 *ifac
         return DXGI_ERROR_INVALID_CALL;
     }
 
-    assert(swapchain->buffers[buffer_idx]);
+    if (FAILED(hr = d3d12_swapchain_ensure_user_buffers(swapchain)))
+        return hr;
     return ID3D12Resource_QueryInterface(swapchain->buffers[buffer_idx], iid, surface);
 }
 
@@ -2694,6 +2710,8 @@ static HRESULT d3d12_swapchain_resize_buffers(struct d3d12_swapchain *swapchain,
 
     for (i = 0; i < swapchain->desc.BufferCount; ++i)
     {
+        if (!swapchain->buffers[i])
+            continue;
         ID3D12Resource_AddRef(swapchain->buffers[i]);
         if ((refcount = ID3D12Resource_Release(swapchain->buffers[i])))
         {
@@ -3326,7 +3344,8 @@ static const struct wined3d_swapchain_state_parent_ops d3d12_swapchain_state_par
 
 static HRESULT d3d12_swapchain_init(struct d3d12_swapchain *swapchain, IWineDXGIFactory *factory,
         ID3D12Device *device, ID3D12CommandQueue *queue, HWND window,
-        const DXGI_SWAP_CHAIN_DESC1 *swapchain_desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen_desc)
+        const DXGI_SWAP_CHAIN_DESC1 *swapchain_desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen_desc,
+        bool defer_user_buffers)
 {
     const struct dxgi_vk_funcs *vk_funcs = &swapchain->vk_funcs;
     struct wined3d_swapchain_desc wined3d_desc;
@@ -3359,6 +3378,7 @@ static HRESULT d3d12_swapchain_init(struct d3d12_swapchain *swapchain, IWineDXGI
     swapchain->desc = *swapchain_desc;
     swapchain->backend_desc = *swapchain_desc;
     swapchain->fullscreen_desc = *fullscreen_desc;
+    swapchain->defer_user_buffers = defer_user_buffers;
 
     swapchain->present_mode = VK_PRESENT_MODE_FIFO_KHR;
 
@@ -3541,7 +3561,7 @@ static HRESULT d3d12_swapchain_init(struct d3d12_swapchain *swapchain, IWineDXGI
 
 HRESULT d3d12_swapchain_create(IWineDXGIFactory *factory, ID3D12CommandQueue *queue, HWND window,
         const DXGI_SWAP_CHAIN_DESC1 *swapchain_desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen_desc,
-        IDXGISwapChain1 **swapchain)
+        bool defer_user_buffers, IDXGISwapChain1 **swapchain)
 {
     struct D3D12_COMMAND_QUEUE_DESC queue_desc;
     struct d3d12_swapchain *object;
@@ -3565,7 +3585,8 @@ HRESULT d3d12_swapchain_create(IWineDXGIFactory *factory, ID3D12CommandQueue *qu
         return hr;
     }
 
-    hr = d3d12_swapchain_init(object, factory, device, queue, window, swapchain_desc, fullscreen_desc);
+    hr = d3d12_swapchain_init(object, factory, device, queue, window, swapchain_desc, fullscreen_desc,
+            defer_user_buffers);
     ID3D12Device_Release(device);
     if (FAILED(hr))
     {

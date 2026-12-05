@@ -30,6 +30,13 @@ static HRESULT present(struct xs_cmd_queue *queue, struct xs_resource *source)
     return METHOD(queue, 32, present_fn)(queue, 1, &plane, NULL);
 }
 
+static HRESULT present_copy_fallback(struct xs_cmd_queue *queue, struct xs_resource *source)
+{
+    D3D12XBOX_PRESENT_PLANE_PARAMETERS planes[2] = {{.ResourceCount = 1, .ppResources = &source}};
+
+    return METHOD(queue, 32, present_fn)(queue, ARRAYSIZE(planes), planes, NULL);
+}
+
 static DWORD WINAPI present_thread(void *arg)
 {
     const struct present_job *job = arg;
@@ -98,7 +105,8 @@ int main(int argc, char **argv)
 {
     static const float colors[][4] = {{1, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1}};
     static const float overwrite[4] = {1, 1, 1, 1};
-    const bool expect_direct = argc == 2 && !strcmp(argv[1], "--direct");
+    const bool expect_deferred = argc == 2 && !strcmp(argv[1], "--deferred");
+    const bool expect_direct = expect_deferred || (argc == 2 && !strcmp(argv[1], "--direct"));
     const bool expect_overlap = expect_direct || (argc == 2 && !strcmp(argv[1], "--overlap"));
     const bool throughput_direct = argc == 2 && !strcmp(argv[1], "--throughput-direct");
     const bool throughput = throughput_direct || (argc == 2 && !strcmp(argv[1], "--throughput-copy"));
@@ -241,6 +249,34 @@ int main(int argc, char **argv)
     EXPECT(queue->swapchain && queue->sc_width == 96);
     if (expect_direct) EXPECT(!queue->present_cl);
     if (wait_for_color(hwnd, RGB(0, 0, 255))) return 2;
+    if (expect_deferred)
+    {
+        IDXGISwapChain3 *swapchain = queue->swapchain;
+
+        for (i = 0; i < ARRAYSIZE(queue->present_slots); ++i) EXPECT(!queue->present_slots[i].buffer);
+        if (finish(queue->host_queue, done_fence, done, 3)) return 2;
+        CHECK(IDXGISwapChain3_ResizeBuffers(swapchain, 0, 128, 64, DXGI_FORMAT_UNKNOWN, 0));
+        CHECK(IDXGISwapChain3_ResizeBuffers(swapchain, 0, 96, 64, DXGI_FORMAT_UNKNOWN, 0));
+        CHECK(present(queue, sources[2]));
+        EXPECT(queue->swapchain == swapchain && !queue->present_cl);
+
+        index = IDXGISwapChain3_GetCurrentBackBufferIndex(swapchain);
+        CHECK(present_copy_fallback(queue, sources[2]));
+        EXPECT(queue->swapchain == swapchain && queue->present_slots[index].buffer && queue->present_cl);
+        index = IDXGISwapChain3_GetCurrentBackBufferIndex(swapchain);
+        EXPECT(!queue->present_slots[index].buffer);
+
+        CHECK(present(queue, sources[2]));
+        EXPECT(IDXGISwapChain3_GetCurrentBackBufferIndex(swapchain) != index && !queue->present_slots[index].buffer);
+        if (finish(queue->host_queue, done_fence, done, 4)) return 2;
+        if (wait_for_color(hwnd, RGB(0, 0, 255))) return 2;
+
+        CHECK(present(queue, sources[1]));
+        EXPECT(queue->sc_width == 64);
+        for (i = 0; i < ARRAYSIZE(queue->present_slots); ++i) EXPECT(!queue->present_slots[i].buffer);
+        if (wait_for_color(hwnd, RGB(255, 255, 255))) return 2;
+        puts("Resized without user buffers, allocated them on copy fallback, then presented directly again.");
+    }
 cleanup:
     for (i = 0; i < source_count; ++i)
         if (sources[i]) IUnknown_Release((IUnknown *)sources[i]);

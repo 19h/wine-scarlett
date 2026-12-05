@@ -218,6 +218,71 @@ static int test_write_history(graphics_call call)
     return 0;
 }
 
+static int test_watch_observation(graphics_call call)
+{
+    const ULONG header = offsetof(struct gameos_physical_writes, frames);
+    struct gameos_physical_mapping_index index = {0};
+    struct gameos_physical_alias lease = {0};
+    struct gameos_watch_batch batch = {.requested = 1};
+    struct write_sample sample = {.frame_count = 2}, other = {.frame_count = 1}, short_result = {0};
+    ULONG_PTR count = 2, pfns[2], aliases[2];
+    UINT64 epoch;
+    BYTE *data, *writer;
+    UINT32 i;
+
+    CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == 2);
+    CHECK((data = VirtualAlloc(NULL, 2 * FRAME, MEM_RESERVE, PAGE_READWRITE)));
+    CHECK((writer = VirtualAlloc(NULL, 2 * FRAME, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE)));
+    aliases[0] = aliases[1] = pfns[0];
+    CHECK(MapUserPhysicalPages(data, 2, pfns) && MapUserPhysicalPages(writer, 2, aliases));
+    CHECK(!ResetWriteWatch(writer, 2 * FRAME));
+    lease.address = (UINT_PTR)data;
+    lease.size = 2 * FRAME;
+    CHECK(!call(GAMEOS_ACQUIRE_PHYSICAL_ALIAS, &lease, sizeof(lease), NULL, 0));
+    for (i = 0; i < 2; ++i)
+    {
+        sample.frames[i].frame = pfns[i] / PAGES_PER_FRAME;
+        index.frames[sample.frames[i].frame / 64] |= 1ull << (sample.frames[i].frame % 64);
+    }
+    CHECK(!query(call, &sample));
+    epoch = short_result.epoch = other.epoch = sample.epoch;
+
+    batch.intervals[0].start = (UINT_PTR)writer;
+    batch.intervals[0].end = (UINT_PTR)writer + 2 * FRAME;
+    writer[3 * PAGE] = 0x31;
+    CHECK(!call(GAMEOS_COLLECT_PHYSICAL_WRITE_WATCH, &batch, sizeof(batch), NULL, 0));
+    CHECK(batch.completed == 1 && batch.intervals[0].count == 1);
+    CHECK(call(GAMEOS_QUERY_PHYSICAL_WRITE_HISTORY, index.frames, sizeof(index.frames), &short_result, header));
+    CHECK(short_result.epoch == epoch);
+
+    writer[FRAME + 3 * PAGE] = 0x32;
+    writer[FRAME + 9 * PAGE] = 0x91;
+    CHECK(!call(GAMEOS_COLLECT_PHYSICAL_WRITE_WATCH, &batch, sizeof(batch), NULL, 0));
+    CHECK(batch.completed == 1 && batch.intervals[0].count == 2);
+    writer[3 * PAGE] = 0x33;
+    writer[9 * PAGE] = 0x92;
+    CHECK(!call(GAMEOS_COLLECT_PHYSICAL_WRITE_WATCH, &batch, sizeof(batch), NULL, 0));
+    CHECK(batch.completed == 1 && batch.intervals[0].count == 2);
+
+    /* A reader with an unrelated frame still sees the current epoch and
+     * can use it for subsequent queries with a different frame set. */
+    other.frames[0].frame = sample.frames[1].frame;
+    CHECK(!query(call, &other) && other.epoch == epoch + 1 && !other.frames[0].pages);
+    writer[FRAME + 3 * PAGE] = 0x34;
+    CHECK(!call(GAMEOS_COLLECT_PHYSICAL_WRITE_WATCH, &batch, sizeof(batch), NULL, 0));
+    other.frames[0].frame = sample.frames[0].frame;
+    CHECK(!query(call, &other) && other.epoch == epoch + 2 && other.frames[0].pages == (1 << 3));
+    CHECK(!query(call, &sample) && sample.epoch == other.epoch);
+    CHECK(sample.frames[0].pages == ((1 << 3) | (1 << 9)) && !sample.frames[1].pages);
+    CHECK(data[3 * PAGE] == 0x34 && data[9 * PAGE] == 0x92);
+
+    CHECK(!call(GAMEOS_RELEASE_PHYSICAL_ALIAS, &lease, sizeof(lease), NULL, 0));
+    CHECK(VirtualFree(writer, 0, MEM_RELEASE) && VirtualFree(data, 0, MEM_RELEASE));
+    CHECK(FreeUserPhysicalPages(GetCurrentProcess(), &count, pfns));
+    puts("Alias reports coalesced until observation and remained visible to independent readers");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     graphics_call call = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
@@ -238,6 +303,7 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "--dirty-probe")) return test_sparse_probe(call, FALSE, TRUE);
     if (argc == 2 && !strcmp(argv[1], "--wide-dirty-probe")) return test_sparse_probe(call, TRUE, TRUE);
     if (argc == 2 && !strcmp(argv[1], "--write-history")) return test_write_history(call);
+    if (argc == 2 && !strcmp(argv[1], "--watch-observation")) return test_watch_observation(call);
     CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == 2);
     CHECK(!test_watch_slices(call));
     CHECK((guest = VirtualAlloc(NULL, 2 * FRAME, MEM_RESERVE, PAGE_READWRITE)));

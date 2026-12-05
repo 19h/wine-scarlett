@@ -5856,6 +5856,7 @@ static HRESULT vkd3d_init_null_resources_data(struct vkd3d_null_resources *null_
     if (!(vk_queue = vkd3d_queue_acquire(queue)))
     {
         WARN("Failed to acquire queue %p.\n", queue);
+        vr = VK_ERROR_DEVICE_LOST;
         goto done;
     }
 

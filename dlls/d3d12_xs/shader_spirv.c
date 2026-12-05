@@ -14165,6 +14165,18 @@ static UINT32 loop_pass_cap(struct spv_ctx *c, const struct spv_cfg_ctx *cfg, UI
     return cap;
 }
 
+static bool cfg_loop_pass_starts_at_header(const struct spv_cfg_ctx *cfg, UINT32 lo, UINT32 hi)
+{
+    UINT32 b;
+
+    /* Each interior block is reached from an earlier block in the same
+     * span. An external entry or an interior back edge needs the PC scan. */
+    for (b = lo + 1; b <= hi; ++b)
+        if (cfg->forward[b].first_pred < lo || cfg->forward[b].last_pred >= b)
+            return false;
+    return true;
+}
+
 /* Zero-OpSwitch recursive structured loop-tree CFG emitter:
  * Partitions [lo, hi) into forward-only guarded blocks and maximal nested loop intervals [L, R].
  * Eliminates the O(V * B^2) irreducible switch-loop clique in NVIDIA's SPIR-V compiler! */
@@ -14237,6 +14249,9 @@ static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
             UINT32 cur_pc, cur_iter, in_loop, iter_var;
             UINT32 pass_cap = loop_pass_cap(c, cfg, L, R, depth);
             bool wg_bar_loop = cfg_span_has_wg_barrier(c, cfg, L, R);
+            /* Block zero's initial EXEC assumption is only safe at shader entry. */
+            bool header_entry = L && L != R && c->prog->stage == XS_STAGE_CS && cfg->forward
+                    && cfg_loop_pass_starts_at_header(cfg, L, R);
 
             c->num_loops++;
             /* One pass counter per nesting depth is one per loop: loops of the same depth run one after the other,
@@ -14251,7 +14266,7 @@ static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
             spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, loop_hdr);
             cur_pc = emit_load(c, c->t_u32, c->pc_var);
             cur_iter = emit_load(c, c->t_u32, iter_var);
-            if (L == R)
+            if (L == R || header_entry)
                 in_loop = emit_binop(c, SpvOpIEqual, c->t_bool, cur_pc, const_u32(c, L));
             else
                 in_loop = emit_binop(c, SpvOpLogicalAnd, c->t_bool,
@@ -14308,6 +14323,8 @@ static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
                     emit_cfg_block(c, cfg, L);
                 }
             }
+            else if (header_entry)
+                emit_cfg_forward_blocks(c, cfg, L, R + 1u, 0, true);
             else
                 emit_cfg_region(c, cfg, L, R + 1u, true, depth + 1u);
             spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, loop_cont);
@@ -14324,7 +14341,7 @@ static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
                  * pixel is discarded. Not an early return: lanes of a compute or mesh group may still wait for
                  * this one at a barrier, which it now reaches with every block skipped. */
                 UINT32 pc2 = emit_load(c, c->t_u32, c->pc_var);
-                UINT32 capped = (L == R) ? emit_binop(c, SpvOpIEqual, c->t_bool, pc2, const_u32(c, L))
+                UINT32 capped = (L == R || header_entry) ? emit_binop(c, SpvOpIEqual, c->t_bool, pc2, const_u32(c, L))
                         : emit_binop(c, SpvOpLogicalAnd, c->t_bool,
                                 emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, pc2, const_u32(c, L)),
                                 emit_binop(c, SpvOpULessThanEqual, c->t_bool, pc2, const_u32(c, R)));

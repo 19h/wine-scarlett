@@ -348,6 +348,13 @@ XS_GPU_DETILE=1 XS_TEST_DETILE_RETRY=1 \
     "$wine_build/wine" "$scene/detile-parity.exe" 28 0x105 0
 ```
 
+`xs-texture-srv-cache-parity.c` creates SRVs through the Scarlett device
+and verifies the resulting host descriptors through fenced shader readback.
+Its arguments are whether to expect cached views, the number of recording
+threads from one to four, and an optional `--churn` to cycle through six
+slice views or `--raw` to create the texture views by guest address. Build
+it like the detile fixture and link with `-ld3d12` and `-ld3dcompiler`.
+
 The frame event fixture checks the requested display cadence at pipeline
 depth three, independent event deadlines, timeouts, origin tokens, and
 changing the interval. Use the same native XS DLL as the title run.

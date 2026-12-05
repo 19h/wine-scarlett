@@ -531,6 +531,7 @@ struct d3d12_resource
     } u;
     unsigned int flags;
     uint64_t view_serial;   /* unique, from its first buffer view on (vkd3d_create_buffer_view_for_resource) */
+    struct vkd3d_texture_srv_cache *texture_srv_cache;
 
     unsigned int map_count;
 
@@ -782,7 +783,7 @@ void d3d12_desc_create_cbv(struct d3d12_desc *descriptor,
         struct d3d12_device *device, const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc);
 void d3d12_desc_create_srv(struct d3d12_desc *descriptor,
         struct d3d12_device *device, struct d3d12_resource *resource,
-        const D3D12_SHADER_RESOURCE_VIEW_DESC *desc);
+        const D3D12_SHADER_RESOURCE_VIEW_DESC *desc, bool cache_texture);
 void d3d12_desc_create_uav(struct d3d12_desc *descriptor, struct d3d12_device *device,
         struct d3d12_resource *resource, struct d3d12_resource *counter_resource,
         const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc);

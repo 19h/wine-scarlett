@@ -178,10 +178,13 @@ int main(int argc, char **argv)
     const bool va_churn = va_burst || (argc == 2 && !strcmp(argv[1], "--paged-va-churn"));
     const UINT32 churn_offset = va_burst ? 1u << XS_VA_REGION_SHIFT : WIDTH;
     const bool paged_rewrite = argc == 2 && !strcmp(argv[1], "--paged-rewrite");
+    const bool staged_rewrite = argc == 2 && !strcmp(argv[1], "--paged-staged-rewrite");
+    const bool staged = staged_rewrite || (argc == 2 && !strcmp(argv[1], "--paged-staged"));
     const bool scattered = argc == 2 && !strcmp(argv[1], "--paged-scattered");
     const bool overflow = argc == 2 && !strcmp(argv[1], "--paged-overflow");
-    const bool rewrite = paged_rewrite || (argc == 2 && !strcmp(argv[1], "--rewrite"));
-    const bool paged = va_churn || paged_rewrite || scattered || overflow || (argc == 2 && !strcmp(argv[1], "--paged-timing"));
+    const bool rewrite = paged_rewrite || staged_rewrite || (argc == 2 && !strcmp(argv[1], "--rewrite"));
+    const bool paged = va_churn || paged_rewrite || scattered || overflow || staged
+            || (argc == 2 && !strcmp(argv[1], "--paged-timing"));
     const bool timing = rewrite || paged || (argc == 2 && !strcmp(argv[1], "--timing"));
     const bool churn = argc == 2 && !strcmp(argv[1], "--placed-churn");
     const bool placed = churn || (argc == 2 && !strcmp(argv[1], "--placed-timing"));
@@ -250,7 +253,7 @@ int main(int argc, char **argv)
         unsigned int start = page_slot(first_slot, page, scattered);
 
         for (slot = start; slot < start + ACTIVE; ++slot)
-            write_view(heap, slot, va + (slot % ACTIVE) * 256, (!paged || va_churn) && slot % 2);
+            write_view(heap, slot, va + (staged ? WIDTH - 4 : (slot % ACTIVE) * 256), (!paged || va_churn) && slot % 2);
     }
 
     if (timing)
@@ -278,11 +281,20 @@ int main(int argc, char **argv)
                 slot = page_slot(first_slot, page, scattered);
 
                 for (i = 0; i < count; ++i)
-                    write_view(heap, slot + i, va + ((slot + i) % ACTIVE + variant) * 256, !paged && i % 2);
+                    write_view(heap, slot + i, va + (staged ? WIDTH - 4 * (1 + variant)
+                            : ((slot + i) % ACTIVE + variant) * 256), !paged && i % 2);
             }
             device->dbg_present_count = 50 * pass;
             if (submit(queue, list, fence, done, pass + 1)) return 2;
-            EXPECT(heap->entries[first_slot].staged_host_va == first->host_va + (first_slot % ACTIVE + variant) * 256);
+            if (staged)
+            {
+                const struct xs_desc_entry *entry = &heap->entries[first_slot];
+
+                EXPECT(entry->gpu_va == va + WIDTH - 4 * (1 + variant) && entry->staged_host_sz == 16);
+                EXPECT(!entry->native_buffer_va_generation);
+                EXPECT(entry->staged_host_va - device->transient_gpu_va < device->transient_size);
+            }
+            else EXPECT(heap->entries[first_slot].staged_host_va == first->host_va + (first_slot % ACTIVE + variant) * 256);
             if (paged)
             {
                 unsigned int page = first_slot >> XS_DESC_PAGE_SHIFT;
@@ -377,7 +389,12 @@ int main(int argc, char **argv)
             EXPECT(host_page && host_page != old_page);
             for (slot = first_slot; slot < first_slot + ACTIVE; ++slot)
             {
-                EXPECT(heap->entries[slot].staged_host_va == first->host_va + (slot % ACTIVE) * 256);
+                if (staged && slot != first_slot)
+                {
+                    EXPECT(heap->entries[slot].gpu_va == va + WIDTH - 4 && heap->entries[slot].staged_host_sz == 16);
+                    EXPECT(heap->entries[slot].staged_host_va - device->transient_gpu_va < device->transient_size);
+                }
+                else EXPECT(heap->entries[slot].staged_host_va == first->host_va + (slot % ACTIVE) * 256);
                 EXPECT(heap->entries[slot].staged_host_idx == (host_page << XS_DESC_PAGE_SHIFT) + slot - first_slot);
                 EXPECT(heap->entries[slot].staged_pool_gen == heap->pool_gen[host_page - XS_DESC_RING_PAGE0]);
             }

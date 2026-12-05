@@ -51,6 +51,11 @@ static void write_view(struct xs_desc_heap *heap, unsigned int slot, UINT64 va, 
     memcpy((void *)handle(heap, slot).ptr, view, sizeof(view));
 }
 
+static UINT64 staged_view_va(UINT64 va, unsigned int slot, unsigned int variant, bool distinct)
+{
+    return distinct ? va + WIDTH + 16 * (2 * slot + variant) : va + WIDTH - 4 * (1 + variant);
+}
+
 static int submit(struct xs_cmd_queue *queue, struct xs_cmd_list *list, ID3D12Fence *fence, HANDLE done, UINT64 value)
 {
     EXPECT(list->host_cl);
@@ -178,7 +183,8 @@ int main(int argc, char **argv)
     const bool va_churn = va_burst || (argc == 2 && !strcmp(argv[1], "--paged-va-churn"));
     const UINT32 churn_offset = va_burst ? 1u << XS_VA_REGION_SHIFT : WIDTH;
     const bool paged_rewrite = argc == 2 && !strcmp(argv[1], "--paged-rewrite");
-    const bool staged_rewrite = argc == 2 && !strcmp(argv[1], "--paged-staged-rewrite");
+    const bool staged_distinct = argc == 2 && !strcmp(argv[1], "--paged-staged-distinct");
+    const bool staged_rewrite = staged_distinct || (argc == 2 && !strcmp(argv[1], "--paged-staged-rewrite"));
     const bool staged = staged_rewrite || (argc == 2 && !strcmp(argv[1], "--paged-staged"));
     const bool scattered = argc == 2 && !strcmp(argv[1], "--paged-scattered");
     const bool overflow = argc == 2 && !strcmp(argv[1], "--paged-overflow");
@@ -198,6 +204,7 @@ int main(int argc, char **argv)
     const unsigned int first_slot = paged ? XS_DESC_RING_BASE + 20 * (1u << XS_DESC_PAGE_SHIFT) : 0;
     const unsigned int page_count = overflow ? 640 : timing ? PAGES : 2;
     const unsigned int end_slot = first_slot + page_count * PAGE_SLOTS;
+    const SIZE_T guest_bytes = WIDTH + (staged_distinct ? 32 * (end_slot - first_slot) : (va_burst ? 2 : 1) * churn_offset);
     const D3D12_RESOURCE_DESC resource_desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = WIDTH,
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
             .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
@@ -240,8 +247,7 @@ int main(int argc, char **argv)
     EXPECT(heap->shadow_watch_active);
     EXPECT(!paged || heap->ring_pt);
     device->in_3d_world = 2;
-    EXPECT((data = VirtualAlloc(NULL, (va_burst ? 2 : 1) * churn_offset + WIDTH,
-            MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    EXPECT((data = VirtualAlloc(NULL, guest_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
     va = (UINT_PTR)data;
     if (va_burst) va = (va + churn_offset) & ~((UINT64)churn_offset - 1);
     CHECK(METHOD(device, 44, placed_fn)(device, va, &resource_desc, D3D12_RESOURCE_STATE_COMMON,
@@ -253,7 +259,8 @@ int main(int argc, char **argv)
         unsigned int start = page_slot(first_slot, page, scattered);
 
         for (slot = start; slot < start + ACTIVE; ++slot)
-            write_view(heap, slot, va + (staged ? WIDTH - 4 : (slot % ACTIVE) * 256), (!paged || va_churn) && slot % 2);
+            write_view(heap, slot, staged ? staged_view_va(va, slot - first_slot, 0, staged_distinct)
+                    : va + (slot % ACTIVE) * 256, (!paged || va_churn) && slot % 2);
     }
 
     if (timing)
@@ -261,7 +268,9 @@ int main(int argc, char **argv)
         for (pass = 0; pass <= PASSES; ++pass)
         {
             unsigned int variant = (paged && !rewrite ? pass / 2 : pass) % 2;
+            BYTE marker = 0x80 + pass;
 
+            if (staged_rewrite && !staged_distinct) memset((BYTE *)data + WIDTH - 8, marker, 24);
             if (va_churn)
             {
                 unsigned int i, mutations = va_burst ? XS_VA_HISTORY_SIZE / 2 + 1 : 1;
@@ -281,18 +290,28 @@ int main(int argc, char **argv)
                 slot = page_slot(first_slot, page, scattered);
 
                 for (i = 0; i < count; ++i)
-                    write_view(heap, slot + i, va + (staged ? WIDTH - 4 * (1 + variant)
-                            : ((slot + i) % ACTIVE + variant) * 256), !paged && i % 2);
+                    write_view(heap, slot + i, staged ? staged_view_va(va, slot + i - first_slot, variant, staged_distinct)
+                            : va + ((slot + i) % ACTIVE + variant) * 256, !paged && i % 2);
             }
             device->dbg_present_count = 50 * pass;
             if (submit(queue, list, fence, done, pass + 1)) return 2;
             if (staged)
             {
                 const struct xs_desc_entry *entry = &heap->entries[first_slot];
+                UINT64 offset = entry->staged_host_va - device->transient_gpu_va;
 
-                EXPECT(entry->gpu_va == va + WIDTH - 4 * (1 + variant) && entry->staged_host_sz == 16);
+                EXPECT(entry->gpu_va == staged_view_va(va, 0, variant, staged_distinct) && entry->staged_host_sz == 16);
                 EXPECT(!entry->native_buffer_va_generation);
-                EXPECT(entry->staged_host_va - device->transient_gpu_va < device->transient_size);
+                EXPECT(offset < device->transient_size);
+                if (staged_rewrite && !staged_distinct)
+                {
+                    BYTE expected[16];
+
+                    /* Each submit must refresh the shared range even when
+                     * it uses the same slot and layout as an older submit. */
+                    memset(expected, marker, sizeof(expected));
+                    EXPECT(!memcmp((const BYTE *)device->transient_ptr + offset, expected, sizeof(expected)));
+                }
             }
             else EXPECT(heap->entries[first_slot].staged_host_va == first->host_va + (first_slot % ACTIVE + variant) * 256);
             if (paged)
@@ -320,6 +339,29 @@ int main(int argc, char **argv)
                 }
             }
             if (pass == WARMUP) puts("descriptor watch warmup complete");
+        }
+        if (staged_rewrite && !staged_distinct)
+        {
+            const struct xs_desc_entry *entry = &heap->entries[first_slot];
+            DWORD old_protection;
+            UINT64 offset;
+            BYTE expected[16];
+
+            EXPECT(VirtualProtect((BYTE *)data + WIDTH, PAGE, PAGE_NOACCESS, &old_protection));
+            write_view(heap, first_slot, va + WIDTH - 16, false);
+            ((UINT32 *)handle(heap, first_slot).ptr)[2] = 32;
+            if (submit(queue, list, fence, done, PASSES + 2)) return 2;
+            EXPECT(entry->staged_host_va == first->host_va + WIDTH - 16 && entry->staged_host_sz == 16);
+
+            EXPECT(VirtualProtect((BYTE *)data + WIDTH, PAGE, old_protection, &old_protection));
+            memset(expected, 0x5a, sizeof(expected));
+            memcpy((BYTE *)data + WIDTH - 4, expected, sizeof(expected));
+            write_view(heap, first_slot, va + WIDTH - 4, false);
+            if (submit(queue, list, fence, done, PASSES + 3)) return 2;
+            offset = entry->staged_host_va - device->transient_gpu_va;
+            EXPECT(entry->staged_host_sz == 16 && offset < device->transient_size);
+            EXPECT(!memcmp((const BYTE *)device->transient_ptr + offset, expected, sizeof(expected)));
+            puts("Watched staging picked up new bytes after access returned");
         }
         if (va_churn)
         {

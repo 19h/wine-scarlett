@@ -1480,6 +1480,7 @@ void xs_cl_sref_reset(struct xs_cmd_list *cl)
     if (cl->sref_hits && cl->dev) InterlockedExchangeAdd(&cl->dev->stage_n_memo, (LONG)cl->sref_hits);
     cl->sref_count = 0;
     cl->sref_hits = 0;
+    memset(cl->noted_mirror_tables, 0, sizeof(cl->noted_mirror_tables));
 }
 
 /* A bundle is run inside cl: what the bundle bound is read when cl runs. */

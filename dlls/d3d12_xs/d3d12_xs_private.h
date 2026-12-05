@@ -1443,6 +1443,7 @@ struct xs_cmd_list
     UINT64                       mesh_merge_tables;
     UINT                         mesh_merge_heap_mask;
     UINT                         mesh_merge_runs, mesh_merge_appended;
+    UINT64                       noted_mirror_tables[4]; /* table certificates already recorded on this list */
 };
 C_ASSERT(offsetof(struct xs_cmd_list, m_Type) == 0x10);
 C_ASSERT(offsetof(struct xs_cmd_list, m_InlineBlock) == 0x18);

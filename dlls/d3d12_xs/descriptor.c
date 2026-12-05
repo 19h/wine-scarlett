@@ -123,6 +123,8 @@ struct xs_desc_watch_page
     UINT32 page_id;
     UINT16 bypass;
     bool primed;
+    UINT32 host_page;
+    UINT32 pool_generation;
     UINT64 va_generation;
     UINT64 accepted[XS_DESC_WATCH_SLOTS / 64];
     UINT64 native[XS_DESC_WATCH_SLOTS / 64];
@@ -1774,7 +1776,7 @@ static void xs_try_enable_heap_write_watch(struct xs_desc_heap *h, SIZE_T shadow
 }
 
 static FORCEINLINE enum xs_desc_watch_state xs_desc_scan_slot_locked(struct xs_device *dev, struct xs_desc_heap *h,
-        UINT32 idx, const UINT32 *dw, UINT64 generation, bool track)
+        UINT32 idx, const UINT32 *dw, UINT64 generation, bool track, UINT32 host_idx, UINT32 pool_generation)
 {
     const struct xs_desc_entry *de = &h->entries[idx];
     bool views = h->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -1786,13 +1788,16 @@ static FORCEINLINE enum xs_desc_watch_state xs_desc_scan_slot_locked(struct xs_d
         if (!track && de->native_buffer_va_generation) generation = ReadAcquire64(&dev->va_index.change);
         if (de->kind != XS_DESC_CBV || de->gpu_va != view.BufferLocation || de->size_bytes != view.SizeInBytes
                 || de->buffer_records != dw[2]
-                || (de->native_buffer_va_generation && de->native_buffer_va_generation != generation))
+                || (de->native_buffer_va_generation && (de->native_buffer_va_generation != generation
+                || (pool_generation && (de->staged_host_idx != host_idx || de->staged_pool_gen != pool_generation)))))
             xs_desc_sync_slot_data_locked(dev, h, idx, dw, false);
         if (track && de->kind == XS_DESC_CBV && de->gpu_va == view.BufferLocation
                 && de->size_bytes == view.SizeInBytes && de->buffer_records == dw[2])
         {
             if (!de->native_buffer_va_generation) return XS_DESC_WATCH_ACCEPTED;
-            if (de->native_buffer_va_generation == generation) return XS_DESC_WATCH_NATIVE;
+            if (de->native_buffer_va_generation == generation && pool_generation
+                    && de->staged_host_idx == host_idx && de->staged_pool_gen == pool_generation)
+                return XS_DESC_WATCH_NATIVE;
         }
     }
     else if (dw[0] == XS_DESC_TOKEN_MAGIC)
@@ -1805,8 +1810,7 @@ static FORCEINLINE enum xs_desc_watch_state xs_desc_scan_slot_locked(struct xs_d
     else if (views && xs_is_buffer_srv(dw))
     {
         xs_desc_sync_slot_data_locked(dev, h, idx, dw, false);
-        /* A scan also refreshes residency for paged SRVs. Keep doing so. */
-        if (track && (!h->ring_pt || idx < XS_DESC_RING_BASE) && de->staged_host_idx == idx
+        if (track && pool_generation && de->staged_host_idx == host_idx && de->staged_pool_gen == pool_generation
                 && de->native_buffer_va_generation && de->native_buffer_va_generation == generation)
             return XS_DESC_WATCH_NATIVE;
     }
@@ -1828,7 +1832,7 @@ static void xs_desc_scan_slot_range_locked(struct xs_device *dev, struct xs_desc
     for (; idx < end_idx; ++idx)
     {
         const UINT32 *dw = (const UINT32 *)(base + (SIZE_T)idx * inc);
-        xs_desc_scan_slot_locked(dev, h, idx, dw, 0, false);
+        xs_desc_scan_slot_locked(dev, h, idx, dw, 0, false, 0, 0);
     }
 }
 
@@ -1848,6 +1852,24 @@ static bool xs_desc_read_records(void *dst, const void *src, SIZE_T bytes)
     return readable;
 }
 
+/* Touch a resident mapping once for the cached views. Cold views still
+ * map their pages through ordinary descriptor publication. */
+static UINT32 xs_desc_watch_host_page(struct xs_desc_heap *h, UINT32 xpage, bool touch, UINT32 *generation)
+{
+    UINT32 host_page = 0;
+
+    *generation = 0;
+    if (xpage >= XS_DESC_MAX_XBOX_PAGES) return 0;
+    AcquireSRWLockExclusive(&h->page_lock);
+    if ((host_page = h->ring_pt[xpage]))
+    {
+        *generation = xs_desc_host_pool_gen(h, host_page << XS_DESC_PAGE_SHIFT);
+        if (touch) xs_desc_touch_page_locked(h, host_page);
+    }
+    ReleaseSRWLockExclusive(&h->page_lock);
+    return host_page;
+}
+
 /* Take the bytes once. A guest write after the snapshot remains armed for
  * the next write-watch collection, and the cache describes only the records
  * this scan has actually consumed. */
@@ -1859,6 +1881,8 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
     struct xs_desc_watch_page *page = &h->watch_pages[block & (h->watch_page_count - 1)];
     UINT64 generation = ReadAcquire64(&dev->va_index.change);
     UINT32 n = end - idx, start = idx - first;
+    UINT32 xpage = idx >> XS_DESC_PAGE_SHIFT, host_page = xpage, pool_generation = 1;
+    bool paged = h->ring_pt && idx >= XS_DESC_RING_BASE, remapped = false;
     UINT32 i, reused = 0;
 
     if (page->page_id != block + 1)
@@ -1880,10 +1904,18 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
     {
         --page->bypass;
         for (i = 0; i < n; ++i)
-            xs_desc_scan_slot_locked(dev, h, idx + i, records[i], 0, false);
+            xs_desc_scan_slot_locked(dev, h, idx + i, records[i], 0, false, 0, 0);
         return;
     }
-    if (page->va_generation != generation)
+    if (paged)
+    {
+        host_page = xs_desc_watch_host_page(h, xpage,
+                (page->accepted[0] & page->native[0]) || (page->accepted[1] & page->native[1]), &pool_generation);
+        remapped = page->host_page != host_page || page->pool_generation != pool_generation;
+        page->host_page = host_page;
+        page->pool_generation = pool_generation;
+    }
+    if (remapped || page->va_generation != generation)
     {
         for (i = 0; i < ARRAY_SIZE(page->native); ++i)
             page->accepted[i] &= ~page->native[i];
@@ -1908,7 +1940,9 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
         }
         if (!(page->accepted[word] & bit) || memcmp(records[i], page->records[slot], sizeof(records[0])))
         {
-            state = xs_desc_scan_slot_locked(dev, h, first + slot, records[i], generation, true);
+            UINT32 host_idx = (host_page << XS_DESC_PAGE_SHIFT) | ((first + slot) & ((1u << XS_DESC_PAGE_SHIFT) - 1));
+
+            state = xs_desc_scan_slot_locked(dev, h, first + slot, records[i], generation, true, host_idx, pool_generation);
             page->accepted[word] &= ~bit;
             page->native[word] &= ~bit;
             if (state != XS_DESC_WATCH_RECHECK)
@@ -1922,9 +1956,17 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
         ++i;
     }
 
-    /* Resource registration uses its own lock. If it raced the comparison,
-     * revalidate the records whose fast path depended on the old registry. */
-    if (generation != ReadAcquire64(&dev->va_index.change))
+    /* Resource registration and page assignment use their own locks.
+     * Revisit any view whose backing changed during the comparison. */
+    remapped = false;
+    if (paged && (page->native[0] || page->native[1]))
+    {
+        UINT32 actual_generation;
+        UINT32 actual_page = xs_desc_watch_host_page(h, xpage, false, &actual_generation);
+
+        remapped = actual_page != host_page || actual_generation != pool_generation;
+    }
+    if (remapped || generation != ReadAcquire64(&dev->va_index.change))
     {
         for (i = 0; i < n; ++i)
         {
@@ -1933,7 +1975,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
 
             if (page->native[word] & bit)
             {
-                xs_desc_scan_slot_locked(dev, h, first + slot, records[i], 0, false);
+                xs_desc_sync_slot_data_locked(dev, h, first + slot, records[i], false);
                 page->accepted[word] &= ~bit;
             }
         }

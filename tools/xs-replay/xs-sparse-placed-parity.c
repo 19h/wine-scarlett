@@ -185,6 +185,7 @@ int main(int argc, char **argv)
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
     HANDLE finished = CreateEventW(NULL, FALSE, FALSE, NULL);
     const bool wide = argc == 2 && !strcmp(argv[1], "--bank-boundary");
+    const bool empty_first = argc == 2 && !strcmp(argv[1], "--empty-first");
     const bool many_leases = argc == 2 && !strcmp(argv[1], "--watch-many-leases");
     const bool relevant_remap = argc == 2 && !strcmp(argv[1], "--watch-tracked-remap");
     const bool remap = many_leases || relevant_remap || (argc == 2 && !strcmp(argv[1], "--watch-unrelated-remap"));
@@ -214,7 +215,7 @@ int main(int argc, char **argv)
     BYTE *data, *guest, *alias_va, *writer, *fallback_va;
     unsigned int pass, i;
 
-    EXPECT((argc == 1 || wide || timing) && dll && finished);
+    EXPECT((argc == 1 || wide || empty_first || timing) && dll && finished);
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
     EXPECT(device->sparse);
@@ -257,6 +258,25 @@ int main(int argc, char **argv)
     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)(alias_va + PREFIX), &desc, D3D12_RESOURCE_STATE_COMMON,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&alias));
+    if (empty_first)
+    {
+        /* The sparse device has a live reservation and no frame leases yet. */
+        EXPECT(alias->sparse);
+        CHECK(METHOD(device, 12, list_fn)(device, 0, queue[0]->m_Type, allocator[0],
+                NULL, GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&list));
+        ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, 0, upload, 0, 4);
+        CHECK(METHOD(list, 9, close_fn)(list));
+        METHOD(queue[0], 10, submit_fn)(queue[0], 1, (void **)&list);
+        CHECK(ID3D12Device2_GetDeviceRemovedReason(device->host_dev));
+        CHECK(METHOD(queue[0], 16, signal_fn)(queue[0], fence, 1));
+        CHECK(ID3D12Fence_SetEventOnCompletion(fence, 1, finished));
+        EXPECT(WaitForSingleObject(finished, 5000) == WAIT_OBJECT_0);
+        CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&data));
+        EXPECT(data[0] == 0xa5 && data[3] == 0xa5);
+        ID3D12Resource_Unmap(readback, 0, NULL);
+        IUnknown_Release((IUnknown *)list);
+        puts("First sparse submission completed with only an unpopulated reservation.");
+    }
     desc.Width = (physical_count - 1) * PAGE;
     CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)guest, &desc, D3D12_RESOURCE_STATE_COMMON,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&source));
@@ -345,8 +365,8 @@ int main(int argc, char **argv)
         }
         METHOD(queue[i], 10, submit_fn)(queue[i], 1, (void **)&list);
         CHECK(ID3D12Device2_GetDeviceRemovedReason(device->host_dev));
-        CHECK(METHOD(queue[i], 16, signal_fn)(queue[i], fence, pass + 1));
-        CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass + 1, finished));
+        CHECK(METHOD(queue[i], 16, signal_fn)(queue[i], fence, pass + 1 + empty_first));
+        CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass + 1 + empty_first, finished));
         EXPECT(WaitForSingleObject(finished, 5000) == WAIT_OBJECT_0);
         IUnknown_Release((IUnknown *)list);
     }

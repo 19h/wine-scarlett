@@ -6,6 +6,9 @@
 
 #include <stdio.h>
 
+DECLSPEC_IMPORT BOOL WINAPI AllocateUserPhysicalPages(HANDLE process, ULONG_PTR *count, ULONG_PTR *pages);
+DECLSPEC_IMPORT BOOL WINAPI FreeUserPhysicalPages(HANDLE process, ULONG_PTR *count, ULONG_PTR *pages);
+
 #define METHOD(object, slot, type) ((type)(*(void ***)(object))[slot])
 #define GUID_EXPORT(name) ((const GUID *)GetProcAddress(dll, #name))
 #define CHECK(call) do { HRESULT hr = (call); if (FAILED(hr)) { \
@@ -28,6 +31,10 @@ typedef HRESULT (WINAPI *signal_fn)(void *, void *, UINT64);
 typedef void (WINAPI *srv_fn)(void *, void *, const D3D12_SHADER_RESOURCE_VIEW_DESC *, D3D12_CPU_DESCRIPTOR_HANDLE);
 typedef void (WINAPI *copy_fn)(void *, UINT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE,
         D3D12_DESCRIPTOR_HEAP_TYPE);
+typedef void (WINAPI *raw_srv_fn)(void *, const D3D12_RESOURCE_DESC *, const D3D12XBOX_SHADER_RESOURCE_VIEW_DESC *,
+        D3D12_CPU_DESCRIPTOR_HANDLE);
+typedef HRESULT (WINAPI *remap_fn)(void *, UINT, const void *, UINT64, UINT, UINT);
+typedef HRESULT (WINAPI *clear_mapping_fn)(void *, UINT64, UINT, UINT);
 typedef LONG (WINAPI *graphics_call)(ULONG, void *, ULONG, void *, ULONG);
 
 enum { PAGE = 4096, WIDTH = 16 * PAGE, PAGE_SLOTS = PAGE / XS_DESC_INC_CBV_SRV_UAV, PAGES = 256,
@@ -65,6 +72,125 @@ static int submit(struct xs_cmd_queue *queue, struct xs_cmd_list *list, ID3D12Fe
     CHECK(METHOD(queue, 16, signal_fn)(queue, fence, value));
     CHECK(ID3D12Fence_SetEventOnCompletion(fence, value, done));
     EXPECT(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
+    return 0;
+}
+
+static int remap_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue, struct xs_cmd_list *list,
+        ID3D12Fence *fence, HANDLE done, const char *mode)
+{
+    enum { FRAME = 65536, BOUNDARY = 16 * 1024 * 1024, OTHER = 2048, REPEATS = 1024 };
+    const bool fallback = !strcmp(mode, "--remap-fallback");
+    const UINT32 other_count = !strcmp(mode, "--remap-timing") ? OTHER : 0;
+    const bool timing = other_count || !strcmp(mode, "--remap-small");
+    /* Remap the first and fourth pages and leave the middle two mapped. */
+    struct page_range { UINT kind, first, count; } ranges[] = {{1, 1, 1}, {3, 0, 2}, {1, 1, 1}};
+    struct page_batch { UINT64 va; UINT count; const struct page_range *ranges; } batch = {0, ARRAYSIZE(ranges), ranges};
+    const SIZE_T offsets[] = {0, 16, FRAME, 3 * FRAME, 0};
+    const D3D12_HEAP_PROPERTIES up = {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1};
+    const D3D12_HEAP_PROPERTIES rb = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
+    const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = PAGE, .Height = 1,
+            .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    D3D12_RESOURCE_DESC tex = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = 4, .Height = 4,
+            .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+            .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    D3D12XBOX_SHADER_RESOURCE_VIEW_DESC view = {.Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+            .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D, .Texture2D.MipLevels = 1,
+            .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
+    struct xs_resource *res[ARRAYSIZE(offsets)], *raw, *raw_skipped;
+    struct xs_desc_heap *heap;
+    ID3D12Resource *result;
+    IUnknown *unrelated[OTHER];
+    ULONG_PTR pfn_count = 2, pfns[2];
+    BYTE *reservation, *pool, *dst;
+    UINT32 i, *actual;
+    LARGE_INTEGER before, after, frequency;
+
+    EXPECT((reservation = VirtualAlloc(NULL, 2 * BOUNDARY, MEM_RESERVE, PAGE_READWRITE)));
+    EXPECT((pool = VirtualAlloc(NULL, 2 * FRAME, MEM_RESERVE, PAGE_READWRITE)));
+    EXPECT(AllocateUserPhysicalPages(GetCurrentProcess(), &pfn_count, pfns) && pfn_count == 2);
+    EXPECT(MapUserPhysicalPages(pool, 2, pfns));
+    memset(pool, 0x11, FRAME);
+    memset(pool + FRAME, 0x22, FRAME);
+    dst = (BYTE *)(((UINT_PTR)reservation + FRAME + BOUNDARY - 1) & ~(UINT_PTR)(BOUNDARY - 1)) - FRAME;
+    batch.va = (UINT_PTR)dst;
+    for (i = 0; i < 4; ++i) EXPECT(MapUserPhysicalPages(dst + i * FRAME, 1, pfns));
+
+    for (i = 0; i < other_count; ++i)
+        CHECK(METHOD(device, 27, committed_fn)(device, &up, 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
+                NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&unrelated[i]));
+    for (i = 0; i < ARRAYSIZE(res); ++i)
+    {
+        if (i == ARRAYSIZE(res) - 1) desc.Width = 9u << 20; /* Uses 16 MiB buckets. */
+        CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)(dst + offsets[i]), &desc,
+                D3D12_RESOURCE_STATE_COMMON, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&res[i]));
+        res[i]->cpu_dirty = false;
+    }
+    CHECK(METHOD(device, 14, heap_fn)(device, &heap_desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&heap));
+    view.ResourceLocation = batch.va;
+    METHOD(device, 70, raw_srv_fn)(device, &tex, &view, handle(heap, 0));
+    EXPECT((raw = heap->entries[0].res) && raw->is_raw_placed);
+    raw->cpu_dirty = false;
+    view.ResourceLocation = batch.va + FRAME;
+    METHOD(device, 70, raw_srv_fn)(device, &tex, &view, handle(heap, 1));
+    EXPECT((raw_skipped = heap->entries[1].res) && raw_skipped->is_raw_placed);
+    raw_skipped->cpu_dirty = false;
+    if (fallback) device->va_range_incomplete = device->raw_range_incomplete = true;
+
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&before);
+    for (i = 0; i < (timing ? REPEATS : 1); ++i)
+    {
+        ranges[0].first = ranges[2].first = !(i & 1);
+        CHECK(METHOD(queue, 31, remap_fn)(queue, 1, &batch, (UINT_PTR)pool, 2, 0));
+    }
+    QueryPerformanceCounter(&after);
+    EXPECT(res[0]->cpu_dirty && res[1]->cpu_dirty && res[3]->cpu_dirty && res[4]->cpu_dirty && raw->cpu_dirty);
+    if (!timing)
+    {
+        const struct page_batch tail = {batch.va + 3 * FRAME, 1, &ranges[2]};
+
+        EXPECT(!res[2]->cpu_dirty && !raw_skipped->cpu_dirty);
+        res[4]->cpu_dirty = false;
+        CHECK(METHOD(queue, 31, remap_fn)(queue, 1, &tail, (UINT_PTR)pool, 2, 0));
+        EXPECT(res[4]->cpu_dirty); /* The wide buffer also spans the tail's bucket. */
+    }
+    IUnknown_Release((IUnknown *)res[4]);
+
+    desc.Width = 4 * sizeof(*actual);
+    CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &rb, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+            NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&result));
+    CHECK(ID3D12Resource_Map(result, 0, NULL, (void **)&actual));
+    for (i = 0; i < 4; ++i)
+        ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, i * sizeof(*actual), res[i]->host_res, 0,
+                sizeof(*actual));
+    CHECK(METHOD(list, 9, close_fn)(list));
+    if (submit(queue, list, fence, done, 1)) return 2;
+    for (i = 0; i < 4; ++i) EXPECT(actual[i] == (timing || i == 2 ? 0x11111111 : 0x22222222));
+    if (timing)
+        printf("%u unrelated resources, %.3f us/remap across %u batches\n", other_count,
+                1000000.0 * (after.QuadPart - before.QuadPart) / frequency.QuadPart / REPEATS, REPEATS);
+    else
+    {
+        MEMORY_BASIC_INFORMATION memory;
+
+        res[0]->cpu_dirty = false;
+        res[1]->cpu_dirty = false;
+        raw->cpu_dirty = false;
+        CHECK(METHOD(queue, 30, clear_mapping_fn)(queue, batch.va, 1, 0));
+        EXPECT(res[0]->cpu_dirty && res[1]->cpu_dirty && raw->cpu_dirty);
+        EXPECT(VirtualQuery(dst, &memory, sizeof(memory)) && memory.State == MEM_RESERVE);
+    }
+    puts("Remap aliases and skipped pages matched fenced readback");
+    ID3D12Resource_Unmap(result, 0, NULL);
+    ID3D12Resource_Release(result);
+    IUnknown_Release((IUnknown *)heap);
+    for (i = 0; i < 4; ++i) IUnknown_Release((IUnknown *)res[i]);
+    for (i = 0; i < other_count; ++i) IUnknown_Release(unrelated[i]);
+    EXPECT(VirtualFree(reservation, 0, MEM_RELEASE));
+    EXPECT(VirtualFree(pool, 0, MEM_RELEASE));
+    EXPECT(FreeUserPhysicalPages(GetCurrentProcess(), &pfn_count, pfns));
     return 0;
 }
 
@@ -269,6 +395,8 @@ int main(int argc, char **argv)
             || !strcmp(argv[1], "--placed-overlapping") || !strcmp(argv[1], "--placed-fragmented")
             || !strcmp(argv[1], "--placed-timing"));
     const bool overlap = argc == 2 && !strcmp(argv[1], "--overlap");
+    const bool remap = argc == 2 && (!strcmp(argv[1], "--remap") || !strcmp(argv[1], "--remap-fallback")
+            || !strcmp(argv[1], "--remap-timing") || !strcmp(argv[1], "--remap-small"));
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
     HANDLE done = CreateEventW(NULL, FALSE, FALSE, NULL);
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
@@ -296,7 +424,7 @@ int main(int argc, char **argv)
     UINT64 va;
     unsigned int pass, slot, page;
 
-    EXPECT((argc == 1 || timing || placed || overlap) && dll && done);
+    EXPECT((argc == 1 || timing || placed || overlap || remap) && dll && done);
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
     CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
@@ -304,9 +432,10 @@ int main(int argc, char **argv)
     CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL,
             GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&list));
     CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
-    if (placed || overlap)
+    if (placed || overlap || remap)
     {
         int status = placed ? placed_timing(dll, device, queue, list, fence, done, argv[1])
+                : remap ? remap_parity(dll, device, queue, list, fence, done, argv[1])
                 : overlap_parity(dll, device, queue, list, allocator, fence, done);
 
         IUnknown_Release((IUnknown *)fence);

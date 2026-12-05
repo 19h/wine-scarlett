@@ -1,6 +1,8 @@
 /* Drive shader-visible write-watch scans through the XS submit path.
  * Run with XS_COALESCE_MS=0 to resubmit the same completed command list.
- * XS_WATCH_TIMING=1 enables per-submit timing for the descriptor timing modes. */
+ * XS_WATCH_TIMING=1 enables per-submit timing for the descriptor timing modes.
+ * Append --bound to --paged-rewrite or --paged-staged-distinct to include
+ * the backend's flush of a bound heap in the fenced submit timing. */
 #include "d3d12_xs_private.h"
 #include "wine/gameos_memory.h"
 
@@ -26,6 +28,7 @@ typedef HRESULT (WINAPI *committed_fn)(void *, const D3D12_HEAP_PROPERTIES *, D3
         const D3D12_RESOURCE_DESC *, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE *, REFIID, void **);
 typedef HRESULT (WINAPI *fence_fn)(void *, UINT64, D3D12_FENCE_FLAGS, REFIID, void **);
 typedef HRESULT (WINAPI *close_fn)(void *);
+typedef void (WINAPI *set_heaps_fn)(void *, UINT, struct xs_desc_heap *const *);
 typedef HRESULT (WINAPI *reset_fn)(void *, struct xs_cmd_alloc *, void *);
 typedef void (WINAPI *submit_fn)(void *, UINT, void **);
 typedef HRESULT (WINAPI *signal_fn)(void *, void *, UINT64);
@@ -563,11 +566,12 @@ static int overlap_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_q
 
 int main(int argc, char **argv)
 {
+    const bool bound = argc == 3 && !strcmp(argv[2], "--bound");
+    const bool paged_rewrite = argc >= 2 && !strcmp(argv[1], "--paged-rewrite");
+    const bool staged_distinct = argc >= 2 && !strcmp(argv[1], "--paged-staged-distinct");
     const bool va_burst = argc == 2 && !strcmp(argv[1], "--paged-va-burst");
     const bool va_churn = va_burst || (argc == 2 && !strcmp(argv[1], "--paged-va-churn"));
     const UINT32 churn_offset = va_burst ? 1u << XS_VA_REGION_SHIFT : WIDTH;
-    const bool paged_rewrite = argc == 2 && !strcmp(argv[1], "--paged-rewrite");
-    const bool staged_distinct = argc == 2 && !strcmp(argv[1], "--paged-staged-distinct");
     const bool staged_rewrite = staged_distinct || (argc == 2 && !strcmp(argv[1], "--paged-staged-rewrite"));
     const bool staged = staged_rewrite || (argc == 2 && !strcmp(argv[1], "--paged-staged"));
     const bool scattered = argc == 2 && !strcmp(argv[1], "--paged-scattered");
@@ -613,11 +617,14 @@ int main(int argc, char **argv)
     ID3D12Fence *fence;
     void *allocator, *data;
     BYTE token[XS_DESC_INC_CBV_SRV_UAV];
+    LARGE_INTEGER before, after, frequency;
+    LONGLONG submit_ticks = 0;
     UINT64 va;
     unsigned int pass, slot, page;
 
     if (argc == 2 && !strcmp(argv[1], "--watch-index"))
         return watch_index_parity();
+    EXPECT(argc <= 2 || (bound && (paged_rewrite || staged_distinct)));
     dll = LoadLibraryA("d3d12_xs.dll");
     done = CreateEventW(NULL, FALSE, FALSE, NULL);
     EXPECT((argc == 1 || timing || placed || overlap || remap || upload) && dll && done);
@@ -652,6 +659,11 @@ int main(int argc, char **argv)
     if (va_burst) va = (va + churn_offset) & ~((UINT64)churn_offset - 1);
     CHECK(METHOD(device, 44, placed_fn)(device, va, &resource_desc, D3D12_RESOURCE_STATE_COMMON,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&first));
+    if (bound)
+    {
+        EXPECT(QueryPerformanceFrequency(&frequency));
+        METHOD(list, 32, set_heaps_fn)(list, 1, &heap);
+    }
     CHECK(METHOD(list, 9, close_fn)(list));
 
     for (page = 0; page < page_count; ++page)
@@ -694,7 +706,13 @@ int main(int argc, char **argv)
                             : va + ((slot + i) % ACTIVE + variant) * 256, !paged && i % 2);
             }
             device->dbg_present_count = 50 * pass;
+            if (bound) QueryPerformanceCounter(&before);
             if (submit(queue, list, fence, done, pass + 1)) return 2;
+            if (bound)
+            {
+                QueryPerformanceCounter(&after);
+                if (pass > WARMUP) submit_ticks += after.QuadPart - before.QuadPart;
+            }
             if (staged)
             {
                 const struct xs_desc_entry *entry = &heap->entries[first_slot];
@@ -740,6 +758,9 @@ int main(int argc, char **argv)
             }
             if (pass == WARMUP) puts("descriptor watch warmup complete");
         }
+        if (bound)
+            printf("Bound heap submit and fence averaged %.3f ms over %d warm passes\n",
+                    submit_ticks * 1000.0 / frequency.QuadPart / (PASSES - WARMUP), PASSES - WARMUP);
         if (staged_rewrite && !staged_distinct)
         {
             const struct xs_desc_entry *entry = &heap->entries[first_slot];

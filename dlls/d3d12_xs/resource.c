@@ -7921,13 +7921,16 @@ struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_G
     return xs_resource_get_or_create_raw_view(dev, va, rdesc, view_fmt, req_base_mip, false);
 }
 
-struct xs_resource *xs_resource_get_or_create_sparse_srv(struct xs_device *dev, UINT64 va, UINT64 size)
+struct xs_resource *xs_resource_get_or_create_sparse_srv(struct xs_device *dev, UINT64 va, UINT64 size, bool static_tile)
 {
-    const UINT64 prefix = va % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+    const UINT64 alignment = static_tile ? D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT
+            : D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+    const UINT64 prefix = va % alignment;
     D3D12_RESOURCE_DESC desc = {0};
     UINT32 i;
 
-    if (size > UINT64_MAX - va || !xs_sparse_supports_srv_range(dev, prefix, size)) return NULL;
+    if (size > UINT64_MAX - va || (static_tile && size > alignment - prefix)
+            || !xs_sparse_supports_srv_range(dev, prefix, size)) return NULL;
 
     /* A placed buffer with its own backing can hold GPU writes outside the physical bank. */
     xs_dev_lock_enter(&dev->lock);
@@ -7947,7 +7950,7 @@ struct xs_resource *xs_resource_get_or_create_sparse_srv(struct xs_device *dev, 
     LeaveCriticalSection(&dev->lock);
 
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = prefix + size;
+    desc.Width = static_tile ? alignment : prefix + size;
     desc.Height = desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     return xs_resource_get_or_create_raw_view(dev, va - prefix, &desc, DXGI_FORMAT_UNKNOWN, 0, true);

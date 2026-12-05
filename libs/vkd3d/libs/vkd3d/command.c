@@ -4850,6 +4850,53 @@ static unsigned int d3d12_command_list_batch_uav_buffer_barriers(struct d3d12_co
     return n;
 }
 
+struct d3d12_image_barrier_batch
+{
+    VkImageMemoryBarrier barriers[16];
+    const struct d3d12_resource *resources[16];
+    VkPipelineStageFlags src_stages, dst_stages;
+    unsigned int count;
+};
+
+static void d3d12_command_list_flush_image_barriers(struct d3d12_command_list *list,
+        struct d3d12_image_barrier_batch *batch)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+
+    if (batch->count > 1)
+        TRACE("Combining %u image dependencies on list %p.\n", batch->count, list);
+    VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, batch->src_stages, batch->dst_stages, 0,
+            0, NULL, 0, NULL, batch->count, batch->barriers));
+    batch->count = 0;
+}
+
+static bool d3d12_image_barriers_are_independent(const struct d3d12_image_barrier_batch *batch,
+        const struct d3d12_resource *resource, VkPipelineStageFlags src_stages, VkPipelineStageFlags dst_stages)
+{
+    const struct d3d12_resource *other;
+    unsigned int i;
+
+    if (!batch->count)
+        return true;
+    if (batch->count == ARRAY_SIZE(batch->barriers) || batch->src_stages != src_stages || batch->dst_stages != dst_stages)
+        return false;
+
+    /* A transition can access image memory. Preserve ordering for repeated
+     * images and for distinct images whose placed allocations may overlap. */
+    for (i = 0; i < batch->count; ++i)
+    {
+        other = batch->resources[i];
+        if (other->u.vk_image == resource->u.vk_image)
+            return false;
+        if (other->heap->vk_memory == resource->heap->vk_memory
+                && (!other->heap_size || !resource->heap_size
+                || (other->heap_offset < resource->heap_offset + resource->heap_size
+                && resource->heap_offset < other->heap_offset + other->heap_size)))
+            return false;
+    }
+    return true;
+}
+
 static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(ID3D12GraphicsCommandList6 *iface,
         UINT barrier_count, const D3D12_RESOURCE_BARRIER *barriers)
 {
@@ -4857,6 +4904,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(ID3D12GraphicsC
     bool have_aliasing_barriers = false, have_split_barriers = false;
     const struct vkd3d_vk_device_procs *vk_procs;
     const struct vkd3d_vulkan_info *vk_info;
+    struct d3d12_image_barrier_batch images;
     bool *multiplanar_handled = NULL;
     unsigned int i;
 
@@ -4870,6 +4918,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(ID3D12GraphicsC
     if (barrier_count == 2 && d3d12_command_list_batch_uav_indirect_barriers(list, barriers))
         return;
 
+    images.count = 0;
     for (i = 0; i < barrier_count; ++i)
     {
         unsigned int sub_resource_idx = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
@@ -4879,6 +4928,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(ID3D12GraphicsC
         VkImageLayout layout_before, layout_after;
         struct d3d12_resource *resource;
         unsigned int batched;
+
+        if (images.count && (current->Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || current->Flags))
+            d3d12_command_list_flush_image_barriers(list, &images);
 
         if (i + 1 < barrier_count && current[0].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV
                 && current[1].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV
@@ -5025,7 +5077,12 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(ID3D12GraphicsC
         }
 
         if (resource)
+        {
+            if (images.count && (d3d12_resource_is_buffer(resource)
+                    || (resource->flags & VKD3D_RESOURCE_INITIAL_STATE_TRANSITION)))
+                d3d12_command_list_flush_image_barriers(list, &images);
             d3d12_command_list_track_resource_usage(list, resource);
+        }
 
         if (!resource || (resource->flags & VKD3D_RESOURCE_SPARSE_BUFFER))
         {
@@ -5093,10 +5150,29 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(ID3D12GraphicsC
                 vk_barrier.subresourceRange.layerCount = 1;
             }
 
-            VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, src_stage_mask, dst_stage_mask, 0,
-                    0, NULL, 0, NULL, 1, &vk_barrier));
+            if ((images.count || i + 1 < barrier_count) && current->Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION
+                    && !current->Flags && vk_barrier.subresourceRange.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT
+                    && resource->heap && !(resource->flags & VKD3D_RESOURCE_EXTERNAL)
+                    && !(resource->heap->desc.Flags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER)))
+            {
+                if (!d3d12_image_barriers_are_independent(&images, resource, src_stage_mask, dst_stage_mask))
+                    d3d12_command_list_flush_image_barriers(list, &images);
+                images.src_stages = src_stage_mask;
+                images.dst_stages = dst_stage_mask;
+                images.resources[images.count] = resource;
+                images.barriers[images.count++] = vk_barrier;
+            }
+            else
+            {
+                if (images.count)
+                    d3d12_command_list_flush_image_barriers(list, &images);
+                VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, src_stage_mask, dst_stage_mask, 0,
+                        0, NULL, 0, NULL, 1, &vk_barrier));
+            }
         }
     }
+    if (images.count)
+        d3d12_command_list_flush_image_barriers(list, &images);
 
     vkd3d_free(multiplanar_handled);
 

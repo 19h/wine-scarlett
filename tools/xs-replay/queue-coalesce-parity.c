@@ -117,6 +117,7 @@ static int blocked_host_submission(HMODULE dll, struct xs_cmd_queue *queue, void
     ID3D12Fence *gate = ((struct xs_fence *)fences[0])->host_fence;
     struct vkd3d_queue_fence_signal signals[] = {
         {((struct xs_fence *)fences[1])->host_fence, 3}, {((struct xs_fence *)fences[2])->host_fence, 7},
+        {((struct xs_fence *)fences[3])->host_fence, 11},
     };
     struct xs_cmd_list *list;
     ID3D12CommandList *host_list;
@@ -132,8 +133,8 @@ static int blocked_host_submission(HMODULE dll, struct xs_cmd_queue *queue, void
     *src = 0x4455abcd;
     CHECK(ID3D12CommandQueue_Wait(queue->host_queue, gate, 1));
     CHECK(execute(queue->host_queue, 1, &host_list, ARRAYSIZE(signals), signals));
-    EXPECT(!ID3D12Fence_GetCompletedValue(fences[1]) && !ID3D12Fence_GetCompletedValue(fences[2]));
-    CHECK(ID3D12Fence_SetEventOnCompletion(fences[2], 7, event));
+    for (i = 0; i < ARRAYSIZE(signals); ++i) EXPECT(!ID3D12Fence_GetCompletedValue(signals[i].fence));
+    CHECK(ID3D12Fence_SetEventOnCompletion(fences[3], 11, event));
     EXPECT(WaitForSingleObject(event, 20) == WAIT_TIMEOUT);
     CHECK(ID3D12Fence_Signal(gate, 1));
     EXPECT(WaitForSingleObject(event, 5000) == WAIT_OBJECT_0);
@@ -144,7 +145,7 @@ static int blocked_host_submission(HMODULE dll, struct xs_cmd_queue *queue, void
     }
     EXPECT(*dst == *src);
     IUnknown_Release((IUnknown *)list);
-    puts("A blocked host submission completed the copy and both timeline signals after its wait.");
+    puts("A blocked host submission completed the copy and three timeline signals after its wait.");
     return 0;
 }
 
@@ -217,10 +218,10 @@ static int time_recording(HMODULE dll, struct xs_cmd_queue *queue, struct xs_cmd
 
 static int held_run(HMODULE dll, struct xs_cmd_queue *queue, void *allocator, ID3D12Resource **resources,
         ID3D12Fence **fences, HANDLE event, volatile LONG64 *labels, UINT32 *src, const UINT32 *dst,
-        bool short_run, bool observable, bool late_label, UINT fragmented)
+        bool short_run, bool observable, bool late_label, UINT fragmented, bool signal_focus)
 {
     enum { PAGE = 4096, FRAME = 65536, RUN = 320, WARMUP = 4, PASSES = 32 };
-    const UINT count = short_run ? 40 : RUN;
+    const UINT count = signal_focus ? 8 : short_run ? 40 : RUN, passes = signal_focus ? 256 : PASSES;
     const UINT watch_count = fragmented ? fragmented : count, stride = fragmented ? 2 * PAGE : PAGE;
     const UINT first_label = observable ? 63 : late_label ? 128 : count;
     const UINT label_stride = late_label ? RUN : 64;
@@ -232,12 +233,15 @@ static int held_run(HMODULE dll, struct xs_cmd_queue *queue, void *allocator, ID
     ID3D12Resource *source = resources[0];
     BYTE *data;
     ULONG_PTR frame_count = 2, frames[2];
-    LARGE_INTEGER before, after, frequency;
+    LARGE_INTEGER before, after, retired, frequency;
     UINT64 epochs = 0;
-    LONGLONG ticks = 0;
+    LONGLONG ticks = 0, retired_ticks = 0;
     UINT i, pass;
 
     EXPECT(QueryPerformanceFrequency(&frequency));
+    if (signal_focus && !device->transient_fence)
+        CHECK(ID3D12Device2_CreateFence(device->host_dev, 0, D3D12_FENCE_FLAG_NONE,
+                GUID_EXPORT(IID_ID3D12Fence), (void **)&device->transient_fence));
     EXPECT((data = VirtualAlloc(NULL, watch_count * stride, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)));
     for (i = 0; i < watch_count; ++i)
     {
@@ -270,9 +274,10 @@ static int held_run(HMODULE dll, struct xs_cmd_queue *queue, void *allocator, ID
     }
 
     device->in_3d_world = 2;
-    for (pass = 1; pass <= PASSES + WARMUP; ++pass)
+    for (pass = 1; pass <= passes + WARMUP; ++pass)
     {
         UINT64 epoch = queue->epoch_last;
+        bool drained;
         HRESULT hr;
 
         device->dbg_present_count = 50 * pass;
@@ -290,15 +295,31 @@ static int held_run(HMODULE dll, struct xs_cmd_queue *queue, void *allocator, ID
 
         /* Time the public signal's pump before the polling thread can run it. */
         EnterCriticalSection(&device->sched_lock);
+        /* Reserve one transient quarter's retirement signal alongside the epoch. */
+        if (signal_focus) __atomic_fetch_or(&device->transient_q_dirty, 1, __ATOMIC_RELAXED);
         QueryPerformanceCounter(&before);
         hr = ID3D12Fence_Signal(fences[0], pass);
         if (SUCCEEDED(hr)) hr = METHOD(queue, 16, order_fn)(queue, fences[1], pass);
         QueryPerformanceCounter(&after);
         LeaveCriticalSection(&device->sched_lock);
         CHECK(hr);
-        EXPECT(!queue->held_count);
         CHECK(ID3D12Fence_SetEventOnCompletion(fences[1], pass, event));
         EXPECT(WaitForSingleObject(event, 5000) == WAIT_OBJECT_0);
+        if (signal_focus && pass > WARMUP)
+        {
+            QueryPerformanceCounter(&retired);
+            retired_ticks += retired.QuadPart - before.QuadPart;
+        }
+        EnterCriticalSection(&device->sched_lock);
+        drained = !queue->held_count;
+        LeaveCriticalSection(&device->sched_lock);
+        EXPECT(drained);
+        if (signal_focus)
+        {
+            EXPECT(device->transient_q_fence[0] == pass);
+            CHECK(ID3D12Fence_SetEventOnCompletion(device->transient_fence, pass, event));
+            EXPECT(WaitForSingleObject(event, 5000) == WAIT_OBJECT_0);
+        }
         for (i = 0; i < count; ++i) EXPECT(dst[i] == 0x81000000u + pass * RUN + i);
         for (i = first_label; i < count; i += label_stride)
         {
@@ -314,7 +335,10 @@ static int held_run(HMODULE dll, struct xs_cmd_queue *queue, void *allocator, ID
         }
     }
     printf("%u held lists averaged %.3f ms to submit with %.2f host epochs and fenced readbacks\n",
-            count, 1000.0 * ticks / (frequency.QuadPart * PASSES), (double)epochs / PASSES);
+            count, 1000.0 * ticks / (frequency.QuadPart * passes), (double)epochs / passes);
+    if (signal_focus)
+        printf("Guest fence completed in %.3f ms on average\n",
+                1000.0 * retired_ticks / (frequency.QuadPart * passes));
     for (i = 0; i < count; ++i) IUnknown_Release((IUnknown *)lists[i]);
     for (i = 0; i < watch_count; ++i) IUnknown_Release((IUnknown *)watched[i]);
     EXPECT(VirtualFree(data, 0, MEM_RELEASE));
@@ -330,12 +354,13 @@ static int held_run(HMODULE dll, struct xs_cmd_queue *queue, void *allocator, ID
 int main(int argc, char **argv)
 {
     const bool run_small = argc == 2 && !strcmp(argv[1], "--held-run-small");
+    const bool run_guest_signal = argc == 2 && !strcmp(argv[1], "--held-run-guest-signal");
     const bool run_observable = argc == 2 && !strcmp(argv[1], "--held-run-observable");
     const bool run_fragmented_label = argc == 2 && !strcmp(argv[1], "--held-run-fragmented-label");
     const bool run_late_label = run_fragmented_label || (argc == 2 && !strcmp(argv[1], "--held-run-late-label"));
     const UINT run_fragmented = run_fragmented_label || (argc == 2 && !strcmp(argv[1], "--held-run-fragmented"))
             ? HELD_RUN_WATCHED : (argc == 2 && !strcmp(argv[1], "--held-run-fragmented-medium")) ? 1024 : 0;
-    const bool run_held = run_small || run_observable || run_late_label || run_fragmented
+    const bool run_held = run_small || run_guest_signal || run_observable || run_late_label || run_fragmented
             || (argc == 2 && !strcmp(argv[1], "--held-run-plain"));
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
     const D3D12_HEAP_PROPERTIES heaps[] = {
@@ -355,7 +380,7 @@ int main(int argc, char **argv)
     struct xs_cmd_list *write, *read;
     struct xs_device *device;
     ID3D12Resource *resources[3];
-    ID3D12Fence *fences[3];
+    ID3D12Fence *fences[4];
     UINT32 *src, *dst;
     void *allocator;
     UINT pass, i;
@@ -385,7 +410,7 @@ int main(int argc, char **argv)
     if (repeat && replay(dll, producer, allocator, resources, fences, event, label, src, dst, split)) return 1;
     if (blocked && blocked_host_submission(dll, producer, allocator, resources, fences, event, src, dst)) return 1;
     if (run_held && held_run(dll, producer, allocator, resources, fences, event, label, src, dst,
-            run_small, run_observable, run_late_label, run_fragmented)) return 1;
+            run_small, run_observable, run_late_label, run_fragmented, run_guest_signal)) return 1;
     if (timing)
     {
         ID3D12Fence *saved_epoch = producer->epoch_fence;

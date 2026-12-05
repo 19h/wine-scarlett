@@ -460,6 +460,12 @@ bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_
 
     if (rs && rs->dev && xs_host_has_image_atomic64(rs->dev->host_dev))
         a8_rt_mask |= XS_SHADER_IMAGE_ATOMIC64;
+    if (stage == XS_STAGE_CS)
+    {
+        const char *guard = getenv("XS_BUFFER_EXEC_GUARD");
+
+        if (guard && !strcmp(guard, "1")) a8_rt_mask |= XS_SHADER_BUFFER_EXEC_GUARD;
+    }
 
     ensure_cache_init();
     compute_shader_key(bytecode, size, stage, rs, a8_rt_mask, &h0, &h1);

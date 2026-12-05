@@ -1,6 +1,6 @@
 /* Drive shader-visible write-watch scans through the XS submit path.
  * Run with XS_COALESCE_MS=0 to resubmit the same completed command list.
- * XS_WATCH_TIMING=1 enables per-submit timing for --timing and --rewrite. */
+ * XS_WATCH_TIMING=1 enables per-submit timing for the descriptor timing modes. */
 #include "d3d12_xs_private.h"
 #include "wine/gameos_memory.h"
 
@@ -167,8 +167,10 @@ static int overlap_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_q
 
 int main(int argc, char **argv)
 {
-    const bool rewrite = argc == 2 && !strcmp(argv[1], "--rewrite");
-    const bool timing = rewrite || (argc == 2 && !strcmp(argv[1], "--timing"));
+    const bool paged_rewrite = argc == 2 && !strcmp(argv[1], "--paged-rewrite");
+    const bool rewrite = paged_rewrite || (argc == 2 && !strcmp(argv[1], "--rewrite"));
+    const bool paged = paged_rewrite || (argc == 2 && !strcmp(argv[1], "--paged-timing"));
+    const bool timing = rewrite || paged || (argc == 2 && !strcmp(argv[1], "--timing"));
     const bool churn = argc == 2 && !strcmp(argv[1], "--placed-churn");
     const bool placed = churn || (argc == 2 && !strcmp(argv[1], "--placed-timing"));
     const bool overlap = argc == 2 && !strcmp(argv[1], "--overlap");
@@ -176,7 +178,10 @@ int main(int argc, char **argv)
     HANDLE done = CreateEventW(NULL, FALSE, FALSE, NULL);
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            timing ? PAGES * PAGE_SLOTS : 2 * PAGE_SLOTS, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+            paged ? XS_DESC_HEAP_HOST_MAX + 1 : timing ? PAGES * PAGE_SLOTS : 2 * PAGE_SLOTS,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    const unsigned int first_slot = paged ? XS_DESC_RING_BASE + 20 * (1u << XS_DESC_PAGE_SHIFT) : 0;
+    const unsigned int end_slot = first_slot + (timing ? PAGES : 2) * PAGE_SLOTS;
     const D3D12_RESOURCE_DESC resource_desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = WIDTH,
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
             .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
@@ -217,6 +222,7 @@ int main(int argc, char **argv)
     }
     CHECK(METHOD(device, 14, heap_fn)(device, &heap_desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&heap));
     EXPECT(heap->shadow_watch_active);
+    EXPECT(!paged || heap->ring_pt);
     device->in_3d_world = 2;
     EXPECT((data = VirtualAlloc(NULL, WIDTH, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
     va = (UINT_PTR)data;
@@ -224,25 +230,62 @@ int main(int argc, char **argv)
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&first));
     CHECK(METHOD(list, 9, close_fn)(list));
 
-    for (slot = 0; slot < heap_desc.NumDescriptors; ++slot)
-        if (slot % PAGE_SLOTS < ACTIVE) write_view(heap, slot, va + (slot % ACTIVE) * 256, slot % 2);
+    for (slot = first_slot; slot < end_slot; ++slot)
+        if (slot % PAGE_SLOTS < ACTIVE) write_view(heap, slot, va + (slot % ACTIVE) * 256, !paged && slot % 2);
 
     if (timing)
     {
         for (pass = 0; pass <= PASSES; ++pass)
         {
-            /* Dirty each page with either one changed record or all active slots rewritten. */
-            for (slot = 0; slot < heap_desc.NumDescriptors; slot += PAGE_SLOTS)
+            unsigned int variant = (paged && !rewrite ? pass / 2 : pass) % 2;
+
+            /* Alternate changed records with same-byte writes in paged timing mode. */
+            for (slot = first_slot; slot < end_slot; slot += PAGE_SLOTS)
             {
                 unsigned int i, count = rewrite ? ACTIVE : 1;
 
                 for (i = 0; i < count; ++i)
-                    write_view(heap, slot + i, va + ((slot + i) % ACTIVE + pass % 2) * 256, i % 2);
+                    write_view(heap, slot + i, va + ((slot + i) % ACTIVE + variant) * 256, !paged && i % 2);
             }
             device->dbg_present_count = 50 * pass;
             if (submit(queue, list, fence, done, pass + 1)) return 2;
-            EXPECT(heap->entries[0].staged_host_va == first->host_va + (pass % 2) * 256);
+            EXPECT(heap->entries[first_slot].staged_host_va == first->host_va + (first_slot % ACTIVE + variant) * 256);
+            if (paged)
+            {
+                unsigned int page = first_slot >> XS_DESC_PAGE_SHIFT;
+                unsigned int host_page = heap->ring_pt[page];
+
+                EXPECT(host_page >= XS_DESC_RING_PAGE0);
+                EXPECT(heap->entries[first_slot + ACTIVE - 1].staged_host_idx
+                        == (host_page << XS_DESC_PAGE_SHIFT) + ACTIVE - 1);
+                EXPECT(heap->pool_touch[host_page - XS_DESC_RING_PAGE0] == device->dbg_present_count);
+            }
             if (pass == WARMUP) puts("descriptor watch warmup complete");
+        }
+        if (paged && !rewrite)
+        {
+            unsigned int xpage = first_slot >> XS_DESC_PAGE_SHIFT, old_page = heap->ring_pt[xpage];
+            unsigned int page, host_page;
+
+            /* All measured lists are fenced. Age the resident pages and
+             * fill the rest of the pool, including one replacement. */
+            device->dbg_present_count += 50;
+            ++device->submit_epoch;
+            for (page = end_slot >> XS_DESC_PAGE_SHIFT; page <= xpage + XS_DESC_POOL_PAGES; ++page)
+                METHOD(device, 24, copy_fn)(device, 1, handle(heap, page << XS_DESC_PAGE_SHIFT), handle(heap, 0), heap_desc.Type);
+            EXPECT(!heap->ring_pt[xpage]);
+
+            write_view(heap, first_slot, va + (first_slot % ACTIVE) * 256, false);
+            if (submit(queue, list, fence, done, PASSES + 2)) return 2;
+            host_page = heap->ring_pt[xpage];
+            EXPECT(host_page && host_page != old_page);
+            for (slot = first_slot; slot < first_slot + ACTIVE; ++slot)
+            {
+                EXPECT(heap->entries[slot].staged_host_va == first->host_va + (slot % ACTIVE) * 256);
+                EXPECT(heap->entries[slot].staged_host_idx == (host_page << XS_DESC_PAGE_SHIFT) + slot - first_slot);
+                EXPECT(heap->entries[slot].staged_pool_gen == heap->pool_gen[host_page - XS_DESC_RING_PAGE0]);
+            }
+            puts("watched paged views were republished after host page reuse");
         }
     }
     else

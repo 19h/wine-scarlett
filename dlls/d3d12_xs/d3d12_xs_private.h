@@ -458,17 +458,50 @@ enum xs_ft_kind
 };
 extern LONG64 xs_ft_ticks[XS_FT_COUNT];
 extern LONG   xs_ft_calls[XS_FT_COUNT];
-#define XS_STAGE_TIMING_SAMPLE_BITS 5u
-static inline UINT32 xs_stage_timing_period(void)
-{
-    return XS_GETENV("XS_STAGE_TIMING") ? 1u : 1u << XS_STAGE_TIMING_SAMPLE_BITS;
-}
 static inline LONG64 xs_ft_now(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
 static inline void xs_ft_add(enum xs_ft_kind k, LONG64 t0)
 {
     __atomic_fetch_add(&xs_ft_ticks[k], xs_ft_now() - t0, __ATOMIC_SEQ_CST);
     InterlockedIncrement(&xs_ft_calls[k]);
 }
+
+#define XS_FT_SAMPLE_BITS 5u
+struct xs_ft_sampler
+{
+    UINT32 ordinal, seed, sample;
+};
+
+static inline UINT32 xs_ft_sample_period(enum xs_ft_kind kind)
+{
+    const char *exact = kind == XS_FT_DRAW ? XS_GETENV("XS_DRAW_TIMING") : XS_GETENV("XS_STAGE_TIMING");
+
+    return exact ? 1u : 1u << XS_FT_SAMPLE_BITS;
+}
+
+/* A precise clock read crosses into Unix NTDLL. Sample one operation per
+ * block on each thread, with a different position in successive blocks
+ * so a repeating mix of cheap and expensive calls can both contribute. */
+static inline LONG64 xs_ft_sample_begin(enum xs_ft_kind kind, struct xs_ft_sampler *timing)
+{
+    UINT32 period = xs_ft_sample_period(kind), slot;
+
+    if (period == 1) return xs_ft_now();
+    slot = timing->ordinal++ & (period - 1);
+    if (!slot)
+    {
+        timing->seed = timing->seed * 1664525u + 1013904223u;
+        timing->sample = timing->seed >> (32 - XS_FT_SAMPLE_BITS);
+    }
+    return slot == timing->sample ? xs_ft_now() : 0;
+}
+
+static inline void xs_ft_sample_end(enum xs_ft_kind kind, LONG64 start)
+{
+    if (start)
+        __atomic_fetch_add(&xs_ft_ticks[kind], (xs_ft_now() - start) * xs_ft_sample_period(kind), __ATOMIC_RELAXED);
+    InterlockedIncrement(&xs_ft_calls[kind]);
+}
+
 struct xs_gp_rec { UINT64 epoch; LONG64 t_submit; };
 static inline void xs_dev_lock_enter(CRITICAL_SECTION *cs)
 {

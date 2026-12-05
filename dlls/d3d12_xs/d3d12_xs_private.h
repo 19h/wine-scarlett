@@ -365,13 +365,15 @@ struct xs_desc_entry
  *                 bits 0..10 for stride and bits 11..13 for twin_off[14..16].
  *   bits 14..15 : sub_off     (byte_off & 3 for unaligned raw/MTBUF FirstElement)
  *   bits 16..29 : twin_off    (when tclass != 0: 1..XS_DESC_TYPED_SLOTS -> host slot XS_DESC_TYPED_BASE + twin_off - 1;
- *                              zero uses the primary typed view; when tclass == 0: bit 16 = is_cbv)
+ *                              zero uses the primary typed view; when tclass == 0: bit 16 = is_cbv,
+ *                              bit 17 = packed B5 and bits 18..29 = wide raw SRV alias)
  *   bits 30..31 : tclass      (0=raw/structured, 1=FLOAT/UNORM/SNORM/SRGB, 2=UINT, 3=SINT) */
 #define XS_TCLASS_RAW         0u
 #define XS_TCLASS_FLOAT       1u
 #define XS_TCLASS_UINT        2u
 #define XS_TCLASS_SINT        3u
 #define XS_TCLASS_PACKED_B5   4u
+#define XS_TCLASS_WIDE_RAW    5u /* CPU-only type tag. Its shader metadata keeps class zero. */
 
 /* Raw slot metadata reserves bit 17. Use it to identify packed B5 image UAVs. */
 #define XS_SLOT_META_PACKED_B5 ((1u << 17) | 4u)
@@ -394,6 +396,10 @@ struct xs_desc_entry
  * for raw buffer slots and R64_UINT storage views for paired-word image atomics. */
 #define XS_DESC_TYPED_BASE       868352u
 #define XS_DESC_TYPED_SLOTS      131071u
+#define XS_DESC_WIDE_SHIFT       18u
+#define XS_DESC_WIDE_SLOTS       4095u
+#define XS_DESC_WIDE_MASK        (XS_DESC_WIDE_SLOTS << XS_DESC_WIDE_SHIFT)
+#define XS_DESC_WIDE_BASE        (XS_DESC_TYPED_SLOTS - XS_DESC_WIDE_SLOTS)
 
 struct xs_typed_twin
 {
@@ -401,6 +407,11 @@ struct xs_typed_twin
     UINT32 references;
     UINT32 next; /* hash chain or retired list */
     UINT64 retire_epoch;
+};
+
+struct xs_twin_range
+{
+    UINT32 allocated, retired_head, retired_tail;
 };
 
 /* Scarlett heaps can be larger than the host Vulkan limit (NVIDIA: 2^20 per descriptor type). Slots below
@@ -908,6 +919,7 @@ struct xs_device
     struct wine_d3d12_uniform_buffer_limits host_uniform_buffer_limits;
     struct xs_watch_plan       *watch_plan;
     wine_d3d12_set_scarlett_descriptor_table set_scarlett_descriptor_table;
+    wine_d3d12_create_wide_buffer_srv create_wide_buffer_srv;
     UINT64 stage_device_id;
     struct xs_va_history va_history; /* published with va_index.change */
     UINT64 placed_watch_generation; /* changes when a placed buffer enters or leaves the scan (dev->lock) */
@@ -1076,9 +1088,7 @@ struct xs_desc_heap
     UINT32                     *typed_twin_slot; /* primary host slot -> 1-based typed twin offset */
     struct xs_typed_twin       *typed_twins;
     UINT32                     *typed_twin_buckets;
-    UINT32                      retired_twin_head;
-    UINT32                      retired_twin_tail;
-    UINT32                      allocated_typed_twins;
+    struct xs_twin_range        twin_range[2]; /* ordinary, wide raw */
     UINT64                      typed_twin_safe_epoch;
     UINT32                      border_color_table[4];
     struct xs_desc_watch_page  *watch_pages;
@@ -1165,6 +1175,7 @@ struct xs_shader_blob
 /* Shader translation options carried alongside the A8 render-target mask. */
 #define XS_SHADER_QUAD_MASK_SHIFT 8
 #define XS_SHADER_QUAD_MASK_FLAGS (0xfu << XS_SHADER_QUAD_MASK_SHIFT)
+#define XS_SHADER_WIDE_BUFFER_SRV (1u << 25)
 #define XS_SHADER_IRRADIANCE_EXACT (1u << 26)
 #define XS_SHADER_WATER_WAVE_EXACT (1u << 27)
 #define XS_SHADER_IMAGE_ATOMIC64 (1u << 28)

@@ -1474,6 +1474,7 @@ static bool xs_pso_compile_stage(struct xs_pso *p, const void *data, SIZE_T size
         a8_rt_mask |= XS_SHADER_PACKED_B5_UAV;
     if (stage == XS_STAGE_CS)
     {
+        if (p->dev->create_wide_buffer_srv) a8_rt_mask |= XS_SHADER_WIDE_BUFFER_SRV;
         if (p->dev->shader_subgroup_32 && p->dev->shader_float64 && xs_water_light_variant(data, size))
             a8_rt_mask |= XS_SHADER_WATER_WAVE_EXACT;
         if (xs_irradiance_variant(data, size))
@@ -4478,6 +4479,13 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
             &dev->host_uniform_buffer_limits, sizeof(dev->host_uniform_buffer_limits));
     ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_SCARLETT_DESCRIPTOR_TABLES,
             &dev->set_scarlett_descriptor_table, sizeof(dev->set_scarlett_descriptor_table));
+    {
+        const char *wide = XS_GETENV("XS_WIDE_BUFFER_SRV");
+
+        if (wide && !strcmp(wide, "1"))
+            ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_SCARLETT_WIDE_BUFFER_SRV,
+                    &dev->create_wide_buffer_srv, sizeof(dev->create_wide_buffer_srv));
+    }
     xs_device_init_mesh_merge(dev);
     xs_sparse_init(dev);
     ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_FRAGMENT_SHADER_BARYCENTRIC,

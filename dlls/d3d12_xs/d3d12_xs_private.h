@@ -911,6 +911,7 @@ struct xs_device
     UINT64 placed_watch_generation; /* changes when a placed buffer enters or leaves the scan (dev->lock) */
     struct xs_desc_heap *deferred_texture_heap; /* always collected at submit while registered */
     volatile LONG64 texture_view_epoch; /* advances before any immutable texture view is retired */
+    ID3D12PipelineState *indirect_batch_pso;
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);
@@ -1207,6 +1208,7 @@ struct xs_pso
     SRWLOCK                          quad_variant_lock;
     struct xs_pso                   *quad_variants[14];
     CRITICAL_SECTION                 compile_lock;
+    bool                             indirect_read_only;
 };
 C_ASSERT(offsetof(struct xs_pso, m_Packet) == 0x10);
 
@@ -1221,6 +1223,17 @@ struct xs_fence
     UINT64               *gpu_va_mem;
 };
 
+#define XS_INDIRECT_BATCH_RECORDS 64u
+#define XS_INDIRECT_BATCH_STRIDE 32u
+
+struct xs_indirect_job_table
+{
+    UINT32 count;
+    UINT32 offsets[XS_INDIRECT_BATCH_RECORDS];
+};
+
+struct xs_indirect_upload;
+
 struct xs_cmd_alloc
 {
     struct xs_unknown_hdr   hdr;
@@ -1231,6 +1244,8 @@ struct xs_cmd_alloc
     BYTE                   *scratch_pool;
     UINT32                  scratch_used;
     UINT32                  scratch_cap;
+    struct xs_indirect_upload *indirect_uploads, *indirect_upload;
+    UINT32                  indirect_upload_offset;
 };
 
 /* kind: 0 = store val; 1 = store the GPU clock, 2 = store the system clock (D3D12XBOX_WRITE_VALUE_BOP_FLAG_*
@@ -1398,6 +1413,16 @@ struct xs_cmd_list
     UINT32                       dbg_gfx_tbl_idx[8];
     UINT32                       dbg_cmp_tbl_sync[8];
     UINT64                       gfx_guest_tables, cmp_guest_tables;
+    struct
+    {
+        struct xs_indirect_job_table *table;
+        const struct xs_resource *source;
+        ID3D12Resource *host_source;
+        UINT64 source_base, scratch_offset;
+        UINT kind;
+    } ei_batch;
+    UINT32                       indirect_observed_spacing;
+    bool                         indirect_predicated;
 };
 C_ASSERT(offsetof(struct xs_cmd_list, m_Type) == 0x10);
 C_ASSERT(offsetof(struct xs_cmd_list, m_InlineBlock) == 0x18);
@@ -1639,6 +1664,7 @@ void xs_desc_copy_simple(struct xs_device *dev, UINT count, D3D12_CPU_DESCRIPTOR
 
 HRESULT xs_cmd_queue_create(struct xs_device *dev, const D3D12_COMMAND_QUEUE_DESC *desc, REFIID riid, void **out);
 HRESULT xs_cmd_alloc_create(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE type, REFIID riid, void **out);
+struct xs_indirect_job_table *xs_cmd_alloc_indirect_table(struct xs_cmd_alloc *alloc, UINT64 *va);
 HRESULT xs_cmd_list_create(struct xs_device *dev, UINT node_mask, D3D12_COMMAND_LIST_TYPE type,
         struct xs_cmd_alloc *alloc, struct xs_pso *init_pso, REFIID riid, void **out);
 HRESULT xs_fence_create(struct xs_device *dev, UINT64 init_val, D3D12_FENCE_FLAGS flags, REFIID riid, void **out);
@@ -1651,6 +1677,7 @@ ID3D12PipelineState *xs_pso_materialize_rect(struct xs_pso *pso);
 ID3D12PipelineState *xs_pso_materialize_quad(struct xs_pso *pso, bool rect, UINT32 quad_mask);
 void xs_device_on_frame_present(struct xs_device *dev);
 bool xs_device_ensure_indirect_clamp(struct xs_device *dev);
+bool xs_indirect_batch_enabled(void);
 bool xs_device_ensure_detile(struct xs_device *dev);
 ID3D12PipelineState *xs_device_get_depth_copy_pso(struct xs_device *dev, bool is_u16,
         DXGI_FORMAT dsv_fmt, ID3D12RootSignature **rs_out);

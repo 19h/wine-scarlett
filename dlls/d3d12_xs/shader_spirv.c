@@ -429,6 +429,7 @@ struct spv_ctx
     UINT32 lds_var;          /* Workgroup u32[] */
     UINT32 lds_dwords;
     UINT32 t_ptr_wg_u32;
+    bool track_lds_alignment;
     UINT32 wg_loop_flag_var;
     UINT32 t_ptr_img_u32;    /* OpTypePointer Image %uint for OpImageTexelPointer */
     UINT32 desc_idx_var[MAX_SGPRS]; /* reused Function u32 var per SGPR for dynamic descriptor index */
@@ -444,6 +445,10 @@ struct spv_ctx
     {
         UINT32 id, exec, value;
     } bb_exec_constants[16];
+    struct
+    {
+        UINT32 id, exec;
+    } bb_lds_aligned[64];
     UINT32 bb_s_id[MAX_SGPRS];
     UINT32 bb_s_f32[MAX_SGPRS];
     bool   bb_s_dirty[MAX_SGPRS];
@@ -642,6 +647,23 @@ static bool find_const_u32(const struct spv_ctx *c, UINT32 id, UINT32 *out)
     return false;
 }
 
+/* A conditional alignment fact is valid only for the enabled lanes of its EXEC predicate. */
+static bool lds_address_aligned(const struct spv_ctx *c, UINT32 id, UINT32 exec)
+{
+    UINT32 i = id % ARRAY_SIZE(c->bb_lds_aligned), value;
+
+    if (find_const_u32(c, id, &value)) return !(value & 7);
+    return id && c->bb_lds_aligned[i].id == id && (!c->bb_lds_aligned[i].exec || c->bb_lds_aligned[i].exec == exec);
+}
+
+static void record_lds_alignment(struct spv_ctx *c, UINT32 id, UINT32 exec)
+{
+    UINT32 i = id % ARRAY_SIZE(c->bb_lds_aligned);
+
+    c->bb_lds_aligned[i].id = id;
+    c->bb_lds_aligned[i].exec = exec;
+}
+
 static UINT32 emit_unop(struct spv_ctx *c, UINT32 op, UINT32 tid, UINT32 a)
 {
     UINT32 id;
@@ -760,6 +782,15 @@ static UINT32 emit_binop(struct spv_ctx *c, UINT32 op, UINT32 tid, UINT32 a, UIN
     spv_put(&c->sec_body, id);
     spv_put(&c->sec_body, a);
     spv_put(&c->sec_body, b);
+    if (c->track_lds_alignment && c->bb_cache_active && tid == c->t_u32)
+    {
+        UINT32 exec = c->bb_exec_b[c->w64_folded && c->w64_half], shift;
+
+        if (op == SpvOpShiftLeftLogical && find_const_u32(c, b, &shift) && shift >= 3 && shift < 32)
+            record_lds_alignment(c, id, 0);
+        else if (op == SpvOpIAdd && lds_address_aligned(c, a, exec) && lds_address_aligned(c, b, exec))
+            record_lds_alignment(c, id, lds_address_aligned(c, a, 0) && lds_address_aligned(c, b, 0) ? 0 : exec);
+    }
     /* Each native arithmetic instruction rounds before its result can be reused.
      * The fused guest opcodes use GLSLstd450Fma explicitly. */
     if (op == SpvOpFAdd || op == SpvOpFSub || op == SpvOpFMul || op == SpvOpFDiv)
@@ -783,6 +814,9 @@ static UINT32 emit_triop(struct spv_ctx *c, UINT32 op, UINT32 tid, UINT32 a, UIN
     spv_put(&c->sec_body, a);
     spv_put(&c->sec_body, b);
     spv_put(&c->sec_body, d);
+    if (c->track_lds_alignment && c->bb_cache_active && op == SpvOpSelect && tid == c->t_u32
+            && a == c->bb_exec_b[c->w64_folded && c->w64_half] && lds_address_aligned(c, b, a))
+        record_lds_alignment(c, id, lds_address_aligned(c, b, 0) && lds_address_aligned(c, d, 0) ? 0 : a);
     if (c->track_exec_constants && c->bb_cache_active && op == SpvOpSelect && tid == c->t_u32
             && a == c->bb_exec_b[c->w64_folded && c->w64_half])
     {
@@ -1076,6 +1110,7 @@ static void bb_cache_reset(struct spv_ctx *c)
     c->bb_exec_b[0] = 0;
     c->bb_exec_b[1] = 0;
     c->bb_exec_constant_count = 0;
+    if (c->track_lds_alignment) memset(c->bb_lds_aligned, 0, sizeof(c->bb_lds_aligned));
     c->bb_lane_id = 0;
     c->bb_cache_active = true;
 }
@@ -7016,17 +7051,36 @@ static UINT32 emit_code_pool_load_u32(struct spv_ctx *c, UINT32 cvar, UINT32 byt
     return emit_load(c, c->t_u32, ptr);
 }
 
-static UINT32 lds_read_dw(struct spv_ctx *c, UINT32 byte_addr)
+static UINT32 lds_load_word(struct spv_ctx *c, UINT32 index)
 {
-    UINT32 dw = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, byte_addr, const_u32(c, 2));
-    UINT32 safe_dw = emit_glsl2(c, GLSLstd450UMin, c->t_u32, dw, const_u32(c, c->lds_dwords ? (c->lds_dwords - 1u) : 0u));
     UINT32 ptr = alloc_id(c);
     spv_op(&c->sec_body, SpvOpAccessChain, 5);
     spv_put(&c->sec_body, c->t_ptr_wg_u32);
     spv_put(&c->sec_body, ptr);
     spv_put(&c->sec_body, c->lds_var);
-    spv_put(&c->sec_body, safe_dw);
+    spv_put(&c->sec_body, index);
     return emit_load(c, c->t_u32, ptr);
+}
+
+static UINT32 lds_read_dw(struct spv_ctx *c, UINT32 byte_addr)
+{
+    UINT32 dw = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, byte_addr, const_u32(c, 2));
+    UINT32 safe_dw = emit_glsl2(c, GLSLstd450UMin, c->t_u32, dw, const_u32(c, c->lds_dwords ? (c->lds_dwords - 1u) : 0u));
+
+    return lds_load_word(c, safe_dw);
+}
+
+static void lds_read_aligned_pair(struct spv_ctx *c, UINT32 byte_addr, UINT32 exec, UINT32 *lo, UINT32 *hi)
+{
+    UINT32 dw = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, byte_addr, const_u32(c, 2));
+    UINT32 first = emit_glsl2(c, GLSLstd450UMin, c->t_u32, dw, const_u32(c, c->lds_dwords - 1u));
+    UINT32 second = emit_binop(c, SpvOpBitwiseOr, c->t_u32, first, const_u32(c, 1));
+
+    /* A clamped pair starts at an even index or clamps to the odd last word.
+     * Without an alignment fact for inactive lanes, read the first word twice. */
+    if (exec) second = emit_triop(c, SpvOpSelect, c->t_u32, exec, second, first);
+    *lo = lds_load_word(c, first);
+    *hi = lds_load_word(c, second);
 }
 
 static void lds_write_dw(struct spv_ctx *c, UINT32 byte_addr, UINT32 val)
@@ -7049,6 +7103,34 @@ static void lds_write_dw(struct spv_ctx *c, UINT32 byte_addr, UINT32 val)
     emit_store(c, ptr, val);
     spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_e);
     spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_e);
+}
+
+/* An aligned pair cannot straddle the end of an even-sized LDS allocation,
+ * including when the byte address was formed with wrapping addition. */
+static void lds_write_aligned_pair(struct spv_ctx *c, UINT32 byte_addr, UINT32 lo, UINT32 hi, UINT32 exec)
+{
+    UINT32 dw = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, byte_addr, const_u32(c, 2));
+    UINT32 bound = emit_binop(c, SpvOpULessThan, c->t_bool, dw, const_u32(c, c->lds_dwords));
+    UINT32 enabled = emit_binop(c, SpvOpLogicalAnd, c->t_bool, exec, bound);
+    UINT32 write = alloc_id(c), end = alloc_id(c), i;
+
+    spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
+    spv_put(&c->sec_body, end); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
+    spv_op(&c->sec_body, SpvOpBranchConditional, 4);
+    spv_put(&c->sec_body, enabled); spv_put(&c->sec_body, write); spv_put(&c->sec_body, end);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, write);
+    for (i = 0; i < 2; ++i)
+    {
+        UINT32 index = i ? emit_binop(c, SpvOpIAdd, c->t_u32, dw, const_u32(c, 1)) : dw;
+        UINT32 ptr = alloc_id(c);
+
+        spv_op(&c->sec_body, SpvOpAccessChain, 5);
+        spv_put(&c->sec_body, c->t_ptr_wg_u32); spv_put(&c->sec_body, ptr);
+        spv_put(&c->sec_body, c->lds_var); spv_put(&c->sec_body, index);
+        emit_store(c, ptr, i ? hi : lo);
+    }
+    spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, end);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, end);
 }
 
 static void lds_atomic_dw(struct spv_ctx *c, UINT32 spv_op_code, UINT32 byte_addr, UINT32 val,
@@ -10615,6 +10697,16 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
             case 0x0fu: /* ds_write2st64_b32 */
             {
                 UINT32 sc = (in->op == 0x0fu) ? 256u : 4u;
+                UINT32 exec = c->bb_exec_b[c->w64_folded && c->w64_half];
+
+                if (c->track_lds_alignment && !(c->lds_dwords & 1) && sc == 4u
+                        && !(in->offset0 & 1) && in->offset0 + 1u == in->offset1 && lds_address_aligned(c, va, exec))
+                {
+                    UINT32 addr = emit_binop(c, SpvOpIAdd, c->t_u32, va, const_u32(c, (UINT32)in->offset0 * sc));
+
+                    lds_write_aligned_pair(c, addr, rd_v_u32(c, in->vdata), rd_v_u32(c, in->vdata2), load_exec_bool(c));
+                    break;
+                }
                 lds_write_dw(c, emit_binop(c, SpvOpIAdd, c->t_u32, va, const_u32(c, (UINT32)in->offset0 * sc)), rd_v_u32(c, in->vdata));
                 lds_write_dw(c, emit_binop(c, SpvOpIAdd, c->t_u32, va, const_u32(c, (UINT32)in->offset1 * sc)), rd_v_u32(c, in->vdata2));
                 break;
@@ -10640,6 +10732,12 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
                 break;
             }
             case 0x4du: /* ds_write_b64 */
+                if (c->track_lds_alignment && !(c->lds_dwords & 1)
+                        && lds_address_aligned(c, ba, c->bb_exec_b[c->w64_folded && c->w64_half]))
+                {
+                    lds_write_aligned_pair(c, ba, rd_v_u32(c, in->vdata), rd_v_u32(c, in->vdata + 1), load_exec_bool(c));
+                    break;
+                }
                 for (k = 0; k < 2; ++k)
                     lds_write_dw(c, k ? emit_binop(c, SpvOpIAdd, c->t_u32, ba, const_u32(c, k * 4u)) : ba, rd_v_u32(c, in->vdata + k));
                 break;
@@ -10670,8 +10768,19 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
             case 0x38u: /* ds_read2st64_b32 */
             {
                 UINT32 sc = (in->op == 0x38u) ? 256u : 4u;
-                UINT32 r0 = lds_read_dw(c, emit_binop(c, SpvOpIAdd, c->t_u32, va, const_u32(c, (UINT32)in->offset0 * sc)));
-                UINT32 r1 = lds_read_dw(c, emit_binop(c, SpvOpIAdd, c->t_u32, va, const_u32(c, (UINT32)in->offset1 * sc)));
+                UINT32 exec = c->bb_exec_b[c->w64_folded && c->w64_half], r0, r1;
+
+                if (c->track_lds_alignment && !(c->lds_dwords & 1) && sc == 4u
+                        && !(in->offset0 & 1) && in->offset0 + 1u == in->offset1 && lds_address_aligned(c, va, exec))
+                {
+                    UINT32 addr = emit_binop(c, SpvOpIAdd, c->t_u32, va, const_u32(c, (UINT32)in->offset0 * sc));
+                    lds_read_aligned_pair(c, addr, lds_address_aligned(c, va, 0) ? 0 : exec, &r0, &r1);
+                }
+                else
+                {
+                    r0 = lds_read_dw(c, emit_binop(c, SpvOpIAdd, c->t_u32, va, const_u32(c, (UINT32)in->offset0 * sc)));
+                    r1 = lds_read_dw(c, emit_binop(c, SpvOpIAdd, c->t_u32, va, const_u32(c, (UINT32)in->offset1 * sc)));
+                }
                 wr_v_u32(c, dv, r0);
                 wr_v_u32(c, dv + 1, r1);
                 break;
@@ -14781,6 +14890,9 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
 
         if (c->cs_mask_mode && in->enc == GFX10_ENC_VOP3 && in->op == 0x344u)
             c->track_exec_constants = true;
+        if (c->cs_mask_mode && prog->lds_bytes && in->enc == GFX10_ENC_DS && (in->op == 0x4du
+                || ((in->op == 0x0eu || in->op == 0x37u) && !(in->offset0 & 1) && in->offset0 + 1u == in->offset1)))
+            c->track_lds_alignment = true;
         if (in->dst == GFX10_OP_EXEC_LO || in->dst == GFX10_OP_EXEC_HI
                 || in->sdst == GFX10_OP_EXEC_LO || in->sdst == GFX10_OP_EXEC_HI
                 || (in->enc == GFX10_ENC_SOP1 && in->op >= 0x1cu && in->op <= 0x3fu)

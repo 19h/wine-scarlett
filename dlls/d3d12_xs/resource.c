@@ -1165,12 +1165,41 @@ void xs_queue_stage_check(struct xs_device *dev, struct xs_cmd_list *const *list
  * and the mirror slots (descriptor heap slots). */
 static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_device *dev,
         D3D12_GPU_VIRTUAL_ADDRESS key_va, const void *src_ptr, UINT64 byte_size);
+/* A precise clock read crosses into Unix NTDLL. Sample one operation per
+ * block on each thread, with a different position in successive blocks
+ * so a repeating mix of cheap and expensive stages can both contribute. */
+static inline LONG64 xs_stage_timing_begin(void)
+{
+    static __thread struct
+    {
+        UINT32 ordinal, seed, sample;
+    } timing;
+    UINT32 period = xs_stage_timing_period();
+    UINT32 slot;
+
+    if (period == 1) return xs_ft_now();
+    slot = timing.ordinal++ & (period - 1);
+    if (!slot)
+    {
+        timing.seed = timing.seed * 1664525u + 1013904223u;
+        timing.sample = timing.seed >> (32 - XS_STAGE_TIMING_SAMPLE_BITS);
+    }
+    return slot == timing.sample ? xs_ft_now() : 0;
+}
+
+static inline void xs_stage_timing_end(LONG64 start)
+{
+    if (start)
+        __atomic_fetch_add(&xs_ft_ticks[XS_FT_STAGE], (xs_ft_now() - start) * xs_stage_timing_period(), __ATOMIC_RELAXED);
+    InterlockedIncrement(&xs_ft_calls[XS_FT_STAGE]);
+}
+
 static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring(struct xs_device *dev,
         D3D12_GPU_VIRTUAL_ADDRESS key_va, const void *src_ptr, UINT64 byte_size)
 {
-    LONG64 ft0 = xs_ft_now();
+    LONG64 ft0 = xs_stage_timing_begin();
     D3D12_GPU_VIRTUAL_ADDRESS r = xs_stage_va_to_transient_ring_i(dev, key_va, src_ptr, byte_size);
-    xs_ft_add(XS_FT_STAGE, ft0);
+    xs_stage_timing_end(ft0);
     return r;
 }
 
@@ -1778,9 +1807,9 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror(struct xs_device *dev,
                 return dev->transient_gpu_va + saved->ring_off;
         }
     }
-    ft0 = xs_ft_now();
+    ft0 = xs_stage_timing_begin();
     r = xs_stage_mirror_slow(dev, cl, ref, cached, watched, key_va, src_ptr, size);
-    xs_ft_add(XS_FT_STAGE, ft0);
+    xs_stage_timing_end(ft0);
     return r;
 }
 

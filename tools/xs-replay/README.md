@@ -18,6 +18,29 @@ Build the Vulkan layer, its JSON manifest, and the `gfxrecon-replay`, `gfxrecon-
 for replacement validation. Keep traces, screenshots, and shader corpora in
 the private runtime workspace.
 
+## Counted mesh draws
+
+`XS_EI_MERGE=1` enables the private counted mesh path and implies
+`XS_EI_BATCH=1`. For supported mesh pipelines, consecutive single-record
+indirect draws can share a host call while retaining their root constants,
+descriptor table bases, and raw root SRV views. The host command reads the
+count and draw records from upload pages retained by the command allocator.
+Graphics state changes and ordering commands end the group. The option
+requires native mutable descriptor heaps, mesh shaders with draw parameters,
+and indirect count support. It remains opt-in pending native timing.
+
+Build `mesh-record-translate.c` against the in-tree XS compiler. Run it with
+`--ordinary` and `--guest-records` to generate the two shader pairs for
+`mesh-root-record.c`. Pass the counted mesh and pixel modules, `--guest` or
+`--guest-split`, then the ordinary mesh and pixel modules. The split mode
+changes the scissor between draws. `--guest-control` takes the same arguments
+and runs with `XS_EI_BATCH=1 XS_EI_WINDOW=0` and merge disabled. Each mode
+checks fenced readbacks after changing a source argument on resubmission.
+The `--materialize` mode accepts a captured root signature, mesh shader and
+pixel shader followed by `--materialize`. It checks creation of both
+pipelines without executing captured shader work. Use an isolated software
+Vulkan runner for these fixtures on a desktop host.
+
 ## Capture
 
 Compile the optional file trigger in the private workspace.

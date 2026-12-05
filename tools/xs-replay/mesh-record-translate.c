@@ -1,5 +1,6 @@
 /* Produce the translated shaders for mesh-root-record.c --translated. */
 #include <stdio.h>
+#include <string.h>
 #include "shader_private.h"
 
 /* gfx1030 wave32. Lanes 0..3 export a quad whose X offset comes from
@@ -31,16 +32,19 @@ int __cdecl main(int argc, char **argv)
         {.root_type = XS_ROOT_CONSTANTS, .num_sgprs = 2, .first_user_data = 2, .root_slot = 1},
     };
     const struct xs_root_sig rs = {.params = params, .num_params = 2, .total_pc_const_bytes = 8, .vk_set_count = 2};
-    const struct xs_mesh_batch_shader batch = {5, 15, 2}, collision = {5, 0, 2}, short_record = {5, 15, 1};
+    bool ordinary = argc == 4 && !strcmp(argv[3], "--ordinary");
+    bool guest = argc == 4 && !strcmp(argv[3], "--guest-records");
+    const struct xs_mesh_batch_shader batch = {5, 15, guest ? 4 : 2};
+    const struct xs_mesh_batch_shader collision = {5, 0, 2}, short_record = {5, 15, 1};
     struct xs_fssm_program prog = {.stage = XS_STAGE_MS, .wave32 = true, .num_vgprs = 8, .num_sgprs = 16,
             .root_layout = roots, .root_layout_count = 2, .ms_group_lanes = 32, .ms_hlsl_threads = 4,
             .ms_max_verts = 4, .ms_max_prims = 2};
     struct xs_spirv_result result;
     FILE *file;
 
-    if (argc != 3)
+    if (argc != 3 && !ordinary && !guest)
     {
-        fprintf(stderr, "usage: mesh-record-translate mesh.spv pixel.spv\n");
+        fprintf(stderr, "usage: mesh-record-translate mesh.spv pixel.spv [--ordinary|--guest-records]\n");
         return 2;
     }
     for (unsigned int i = 0; i < 2; ++i)
@@ -48,7 +52,8 @@ int __cdecl main(int argc, char **argv)
         prog.stage = i ? XS_STAGE_PS : XS_STAGE_MS;
         prog.code = i ? pixel_code : mesh_code;
         prog.code_dwords = i ? ARRAY_SIZE(pixel_code) : ARRAY_SIZE(mesh_code);
-        if (!xs_spirv_compile_mesh_batch(&prog, &rs, 0, &batch, &result) || result.unhandled_total)
+        if (!(ordinary ? xs_spirv_compile_fssm(&prog, &rs, 0, &result)
+                : xs_spirv_compile_mesh_batch(&prog, &rs, 0, &batch, &result)) || result.unhandled_total)
             return 1;
         if (!(file = fopen(argv[i + 1], "wb"))) return 1;
         if (fwrite(result.words, sizeof(UINT32), result.word_count, file) != result.word_count)
@@ -56,6 +61,7 @@ int __cdecl main(int argc, char **argv)
         fclose(file);
         HeapFree(GetProcessHeap(), 0, result.words);
     }
+    if (ordinary) return 0;
     if (xs_spirv_compile_mesh_batch(&prog, &rs, 0, &collision, &result)
             || xs_spirv_compile_mesh_batch(&prog, &rs, 0, &short_record, &result))
         return 1;

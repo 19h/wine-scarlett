@@ -43,9 +43,9 @@ struct xs_sparse_slot
 {
     struct xs_sparse_bank *bank;
     struct xs_sparse_slot *next_free;
-    const BYTE *source;
-    UINT32 frame, offset, refs, unwatched, dirty;
-    UINT64 visit, allocation;
+    const BYTE *legacy_source;
+    UINT32 frame, offset, refs, active_refs, unwatched, dirty;
+    UINT64 source_generation, allocation;
     bool initialized, needs_scan, shadow_has_data;
 };
 
@@ -70,7 +70,7 @@ struct xs_sparse_mapping
     struct gameos_physical_alias lease;
     UINT64 retire_epoch;
     UINT32 count;
-    bool by_frame;
+    bool by_frame, active;
     struct xs_sparse_slot *slots[];
 };
 
@@ -91,7 +91,8 @@ struct xs_sparse_state
     struct xs_sparse_bank *banks;
     struct xs_sparse_slot **frames;
     UINT32 view_count, frame_count, frame_capacity;
-    UINT64 visit, upload_epoch;
+    UINT64 source_generation, upload_epoch;
+    const BYTE *frame_view;
     struct gameos_physical_alias_batch *alias_batch;
     struct gameos_physical_alias_index alias_index;
     UINT32 alias_capacity;
@@ -194,10 +195,40 @@ static void xs_sparse_free_slot(struct xs_sparse_state *state, struct xs_sparse_
     slot->bank->free = slot;
 }
 
+static void xs_sparse_update_scan_mask(struct xs_sparse_slot *slot)
+{
+    UINT32 i = slot->offset / XS_SPARSE_TILE;
+    UINT64 bit = 1ull << (i % 64);
+
+    if (slot->active_refs && (slot->unwatched || slot->needs_scan || !slot->initialized))
+        slot->bank->scan[i / 64] |= bit;
+    else slot->bank->scan[i / 64] &= ~bit;
+}
+
+static void xs_sparse_deactivate_slot(struct xs_sparse_slot *slot)
+{
+    UINT32 i;
+
+    if (!slot || --slot->active_refs) return;
+    i = slot->offset / XS_SPARSE_TILE;
+    slot->bank->active[i / 64] &= ~(1ull << (i % 64));
+    xs_sparse_update_scan_mask(slot);
+}
+
+static void xs_sparse_deactivate_mapping(struct xs_sparse_mapping *map)
+{
+    UINT32 i;
+
+    if (!map->active) return;
+    for (i = 0; i < map->count; ++i) xs_sparse_deactivate_slot(map->slots[i]);
+    map->active = false;
+}
+
 static void xs_sparse_drop_mapping(struct xs_sparse_state *state, struct xs_sparse_mapping *map)
 {
     UINT32 i;
 
+    xs_sparse_deactivate_mapping(map);
     for (i = 0; i < map->count; ++i) xs_sparse_put_slot(state, map->slots[i]);
     if (map->lease.cookie)
         state->gameos(GAMEOS_RELEASE_PHYSICAL_ALIAS, &map->lease, sizeof(map->lease), NULL, 0);
@@ -298,12 +329,7 @@ static struct xs_sparse_slot *xs_sparse_get_slot(struct xs_device *dev,
     {
         if (FAILED(state->buffer_memory(slot->bank->buffer, memory_type_bits, &memory))) return NULL;
         if (!slot->refs++)
-        {
             xs_sparse_track_frame(state, frame);
-            slot->needs_scan = true;
-        }
-        else if (slot->visit != state->visit)
-            slot->needs_scan = true;
         return slot;
     }
 
@@ -327,10 +353,11 @@ static struct xs_sparse_slot *xs_sparse_get_slot(struct xs_device *dev,
     slot->frame = frame;
     slot->allocation = tile->allocation;
     slot->refs = 1;
+    slot->active_refs = 0;
     slot->unwatched = 0;
     slot->initialized = false;
     slot->needs_scan = true;
-    slot->visit = 0;
+    slot->source_generation = 0;
     state->frames[frame] = slot;
     xs_sparse_track_frame(state, frame);
     return slot;
@@ -421,7 +448,6 @@ bool xs_sparse_create_buffer(struct xs_resource *res, const D3D12_RESOURCE_DESC 
     state->views = view;
     ++state->view_count;
     state->alias_batch_valid = false;
-    state->sources_changed = true;
     LeaveCriticalSection(&state->lock);
     res->host_res = view->host;
     res->sparse = view;
@@ -438,7 +464,8 @@ void xs_sparse_detach(struct xs_device *dev, struct xs_sparse_view *view)
     if (view->next) view->next->prev = view->prev;
     --state->view_count;
     state->alias_batch_valid = false;
-    state->sources_changed = true;
+    xs_sparse_deactivate_mapping(view->mapping);
+    state->sources_changed = !state->frame_view;
     view->prev = &state->detached;
     if ((view->next = state->detached)) view->next->prev = &view->next;
     state->detached = view;
@@ -457,9 +484,48 @@ void xs_sparse_release(struct xs_device *dev, struct xs_sparse_view *view)
     HeapFree(GetProcessHeap(), 0, view);
 }
 
-static bool xs_sparse_bind_view(struct xs_device *dev, struct xs_sparse_view *view,
-        const struct xs_sparse_mapping *previous, VkSparseBufferMemoryBindInfo *info)
+static void xs_sparse_activate_mapping(struct xs_sparse_mapping *map, struct xs_sparse_mapping *previous,
+        UINT32 count, const VkSparseMemoryBind *binds)
 {
+    UINT32 bind, i, end;
+
+    /* A changed bind range names exactly the slots whose active ownership
+     * moved. Transfer unchanged slots to the new mapping in place. Add
+     * before removing so a tile moved within the view stays active. */
+    for (bind = 0; bind < count; ++bind)
+    {
+        if (!binds[bind].memory) continue;
+        i = binds[bind].resourceOffset / XS_SPARSE_TILE;
+        end = i + binds[bind].size / XS_SPARSE_TILE;
+        for (; i < end; ++i)
+        {
+            struct xs_sparse_slot *slot = map->slots[i];
+            UINT32 index;
+
+            if (slot->active_refs++) continue;
+            index = slot->offset / XS_SPARSE_TILE;
+            slot->bank->active[index / 64] |= 1ull << (index % 64);
+            slot->needs_scan = true;
+            xs_sparse_update_scan_mask(slot);
+        }
+    }
+    if (previous)
+    {
+        for (bind = 0; bind < count; ++bind)
+        {
+            i = binds[bind].resourceOffset / XS_SPARSE_TILE;
+            end = i + binds[bind].size / XS_SPARSE_TILE;
+            for (; i < end; ++i) xs_sparse_deactivate_slot(previous->slots[i]);
+        }
+        previous->active = false;
+    }
+    map->active = true;
+}
+
+static bool xs_sparse_bind_view(struct xs_device *dev, struct xs_sparse_view *view,
+        struct xs_sparse_mapping *previous, VkSparseBufferMemoryBindInfo *info)
+{
+    struct xs_sparse_state *state = dev->sparse;
     struct xs_sparse_mapping *map = view->mapping;
     struct gameos_physical_tiles *tiles = (void *)(map->slots + map->count);
     VkSparseMemoryBind *binds;
@@ -494,6 +560,9 @@ static bool xs_sparse_bind_view(struct xs_device *dev, struct xs_sparse_view *vi
     }
     TRACE("Sparse buffer %p maps %u tiles with %u holes in %u bind ranges.\n",
             view->host, map->count, holes, n);
+    xs_sparse_activate_mapping(map, previous, n, binds);
+    if (map->by_frame) state->frame_view = (const BYTE *)(UINT_PTR)map->lease.base;
+    state->sources_changed = !state->frame_view;
     if (!n)
     {
         HeapFree(GetProcessHeap(), 0, binds);
@@ -565,7 +634,6 @@ static bool xs_sparse_update_bindings(struct xs_cmd_queue *q)
             old->next = state->retired;
             state->retired = old;
             state->alias_batch_valid = false;
-            state->sources_changed = true;
             if (view->bound) previous = old;
             view->bound = false;
         }
@@ -583,30 +651,14 @@ done:
     return success;
 }
 
-static void xs_sparse_update_scan_mask(struct xs_sparse_slot *slot)
+static void xs_sparse_refresh_legacy_sources(struct xs_sparse_state *state)
 {
-    UINT32 i = slot->offset / XS_SPARSE_TILE;
-    UINT64 bit = 1ull << (i % 64);
-
-    if (slot->unwatched || slot->needs_scan || !slot->initialized) slot->bank->scan[i / 64] |= bit;
-    else slot->bank->scan[i / 64] &= ~bit;
-}
-
-static void xs_sparse_refresh_sources(struct xs_sparse_state *state)
-{
-    UINT64 previous = state->visit++;
+    UINT64 generation = ++state->source_generation;
     struct xs_sparse_view *view;
-    struct xs_sparse_bank *bank;
-    UINT32 i, index;
+    UINT32 i;
 
-    for (bank = state->banks; bank; bank = bank->next)
-    {
-        memset(bank->active, 0, sizeof(bank->active));
-        memset(bank->scan, 0, sizeof(bank->scan));
-    }
-    /* A source is owned by a live view's pinned mapping. Keep it until
-     * a binding or the live view list changes. Retired mappings cannot
-     * supply bytes for a newly active view. */
+    /* Older GameOS versions give each lease its own contiguous CPU alias.
+     * Select an alias from a live view before reading those frames. */
     for (view = state->views; view; view = view->next)
     {
         const struct xs_sparse_mapping *map = view->mapping;
@@ -615,13 +667,9 @@ static void xs_sparse_refresh_sources(struct xs_sparse_state *state)
         {
             struct xs_sparse_slot *slot = map->slots[i];
 
-            if (!slot || slot->visit == state->visit) continue;
-            if (slot->visit != previous) slot->needs_scan = true;
-            slot->visit = state->visit;
-            slot->source = (const BYTE *)(UINT_PTR)map->lease.base + (SIZE_T)(map->by_frame ? slot->frame : i) * XS_SPARSE_TILE;
-            index = slot->offset / XS_SPARSE_TILE;
-            slot->bank->active[index / 64] |= 1ull << (index % 64);
-            xs_sparse_update_scan_mask(slot);
+            if (!slot || slot->source_generation == generation) continue;
+            slot->source_generation = generation;
+            slot->legacy_source = (const BYTE *)(UINT_PTR)map->lease.base + (SIZE_T)i * XS_SPARSE_TILE;
         }
     }
     state->sources_changed = false;
@@ -691,7 +739,7 @@ static void xs_sparse_mark_unwatched(struct xs_sparse_state *state, const struct
     struct xs_sparse_slot *slot = state->frames[mapping->frame];
 
     slot->unwatched |= mapping->pages;
-    if (slot->visit == state->visit) xs_sparse_update_scan_mask(slot);
+    xs_sparse_update_scan_mask(slot);
 }
 
 static bool xs_sparse_build_watch_plan(struct xs_sparse_state *state, struct gameos_physical_mappings *maps)
@@ -721,7 +769,7 @@ static bool xs_sparse_build_watch_plan(struct xs_sparse_state *state, struct gam
         struct xs_sparse_slot *slot = state->frames[state->watch_query->frames[i]];
 
         slot->unwatched = 0;
-        if (slot->visit == state->visit) xs_sparse_update_scan_mask(slot);
+        xs_sparse_update_scan_mask(slot);
     }
     for (i = 0; i < count; i = j)
     {
@@ -875,7 +923,7 @@ static bool xs_sparse_select_dirty(struct xs_sparse_state *state)
     {
         const struct gameos_physical_write *write = &state->writes->frames[i];
         struct xs_sparse_slot *slot = state->frames[write->frame];
-        if (!write->pages || slot->visit != state->visit) continue;
+        if (!write->pages || !slot->active_refs) continue;
         slot->dirty = write->pages;
         index = slot->offset / XS_SPARSE_TILE;
         slot->bank->dirty[index / 64] |= 1ull << (index % 64);
@@ -1046,13 +1094,16 @@ static bool xs_sparse_upload_pages(struct xs_device *dev, ID3D12GraphicsCommandL
         struct xs_sparse_slot *slot, ID3D12Resource *view, UINT32 pages,
         struct xs_sparse_upload_batch *batch, UINT64 *compared)
 {
+    const BYTE *frame_view = dev->sparse->frame_view;
+    const BYTE *source = frame_view ? frame_view + (SIZE_T)slot->frame * XS_SPARSE_TILE : slot->legacy_source;
+
     while (pages)
     {
         UINT32 first = __builtin_ctz(pages), count = __builtin_ctz(~(pages >> first));
         UINT32 offset = first * XS_SPARSE_CPU_PAGE, size = count * XS_SPARSE_CPU_PAGE;
 
         *compared += size;
-        if (!xs_sparse_upload_range(dev, list, slot, view, slot->source, offset, size, batch)) return false;
+        if (!xs_sparse_upload_range(dev, list, slot, view, source, offset, size, batch)) return false;
         pages &= ~(((1u << count) - 1) << first);
     }
     slot->needs_scan = false;
@@ -1087,7 +1138,7 @@ bool xs_sparse_prepare(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, 
     }
     if (!xs_sparse_update_bindings(q)) goto done;
 
-    if ((rebuild = state->sources_changed)) xs_sparse_refresh_sources(state);
+    if ((rebuild = state->sources_changed)) xs_sparse_refresh_legacy_sources(state);
     selected = state->views && xs_sparse_select_dirty(state);
 
     /* Visit only selected tiles, in bank offset order to batch copies. */

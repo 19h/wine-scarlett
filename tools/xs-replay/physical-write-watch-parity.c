@@ -57,28 +57,37 @@ static int test_watch_slices(graphics_call call)
     return 0;
 }
 
-static int test_sparse_probe(graphics_call call)
+static int test_sparse_probe(graphics_call call, BOOL wide)
 {
+    const SIZE_T stride = (wide ? 8 : 2) * FRAME, gap = 2 * stride + FRAME;
     struct gameos_physical_alias lease = {0};
     struct gameos_watch_batch batch = {.requested = 5};
     struct write_sample sample = {.frame_count = 2};
     ULONG_PTR pfns[2], count = 2;
-    BYTE *data, *writer;
+    BYTE *data, *writer, *unwatched = NULL;
     void *dirty[8];
     DWORD granularity;
     UINT32 i;
 
     CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == 2);
     CHECK((data = VirtualAlloc(NULL, 2 * FRAME, MEM_RESERVE, PAGE_READWRITE)));
-    CHECK((writer = VirtualAlloc(NULL, 9 * FRAME, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE)));
-    CHECK(MapUserPhysicalPages(data, 2, pfns));
-    CHECK(MapUserPhysicalPages(writer + 5 * FRAME, 1, pfns + 1));
-    CHECK(!ResetWriteWatch(writer + 5 * FRAME, FRAME));
-    for (i = 0; i < batch.requested; ++i)
+    CHECK((writer = VirtualAlloc(NULL, 4 * stride + FRAME, MEM_RESERVE | (wide ? 0 : MEM_WRITE_WATCH), PAGE_READWRITE)));
+    if (wide)
     {
-        CHECK(MapUserPhysicalPages(writer + 2 * i * FRAME, 1, pfns));
-        CHECK(!ResetWriteWatch(writer + 2 * i * FRAME, FRAME));
+        CHECK(VirtualFree(writer, 0, MEM_RELEASE));
+        for (i = 0; i < batch.requested; ++i)
+            CHECK(VirtualAlloc(writer + i * stride, FRAME, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) == writer + i * stride);
+        CHECK(VirtualAlloc(writer + gap, FRAME, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) == writer + gap);
+        unwatched = writer + 3 * stride + FRAME;
+        CHECK(VirtualAlloc(unwatched, FRAME, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == unwatched);
+        unwatched[0] = 0xab;
     }
+    CHECK(MapUserPhysicalPages(data, 2, pfns));
+    CHECK(MapUserPhysicalPages(writer + gap, 1, pfns + 1));
+    for (i = 0; i < batch.requested; ++i) CHECK(MapUserPhysicalPages(writer + i * stride, 1, pfns));
+    CHECK(!ResetWriteWatch(writer + gap, FRAME));
+    for (i = 0; i < batch.requested; ++i)
+        CHECK(!ResetWriteWatch(writer + i * stride, FRAME));
     lease.address = (UINT_PTR)data;
     lease.size = 2 * FRAME;
     CHECK(!call(GAMEOS_ACQUIRE_PHYSICAL_ALIAS, &lease, sizeof(lease), NULL, 0));
@@ -88,32 +97,39 @@ static int test_sparse_probe(graphics_call call)
 
     for (i = 0; i < batch.requested; ++i)
     {
-        batch.intervals[i].start = (UINT_PTR)writer + 2 * i * FRAME;
+        batch.intervals[i].start = (UINT_PTR)writer + i * stride;
         batch.intervals[i].end = batch.intervals[i].start + FRAME;
     }
     writer[3 * PAGE] = 0x37;
-    writer[5 * FRAME + 5 * PAGE] = 0x51;
-    writer[4 * FRAME + 9 * PAGE] = 0x97;
+    writer[gap + 5 * PAGE] = 0x51;
+    writer[2 * stride + 9 * PAGE] = 0x97;
     CHECK(!call(GAMEOS_COLLECT_PHYSICAL_WRITE_WATCH, &batch, sizeof(batch), NULL, 0));
     CHECK(batch.completed == 5 && batch.intervals[0].count == 1 && !batch.intervals[1].count
             && batch.intervals[2].count == 1 && !batch.intervals[3].count && !batch.intervals[4].count);
     CHECK(batch.pages[0] == (UINT_PTR)writer + 3 * PAGE);
-    CHECK(batch.pages[1] == (UINT_PTR)writer + 4 * FRAME + 9 * PAGE);
+    CHECK(batch.pages[1] == (UINT_PTR)writer + 2 * stride + 9 * PAGE);
     CHECK(!query(call, &sample) && sample.frames[0].pages == ((1 << 3) | (1 << 9)) && !sample.frames[1].pages);
     CHECK(!call(GAMEOS_COLLECT_PHYSICAL_WRITE_WATCH, &batch, sizeof(batch), NULL, 0));
     CHECK(batch.completed == 5);
     for (i = 0; i < batch.completed; ++i) CHECK(!batch.intervals[i].count);
     CHECK(!query(call, &sample) && !sample.frames[0].pages && !sample.frames[1].pages);
     count = ARRAYSIZE(dirty);
-    CHECK(!GetWriteWatch(WRITE_WATCH_FLAG_RESET, writer + 5 * FRAME, FRAME, dirty, &count, &granularity));
-    CHECK(count == 1 && dirty[0] == writer + 5 * FRAME + 5 * PAGE);
+    CHECK(!GetWriteWatch(WRITE_WATCH_FLAG_RESET, writer + gap, FRAME, dirty, &count, &granularity));
+    CHECK(count == 1 && dirty[0] == writer + gap + 5 * PAGE);
     CHECK(!query(call, &sample) && !sample.frames[0].pages && sample.frames[1].pages == (1 << 5));
 
     CHECK(!call(GAMEOS_RELEASE_PHYSICAL_ALIAS, &lease, sizeof(lease), NULL, 0));
-    CHECK(VirtualFree(writer, 0, MEM_RELEASE) && VirtualFree(data, 0, MEM_RELEASE));
+    if (wide)
+    {
+        CHECK(unwatched[0] == 0xab && VirtualFree(unwatched, 0, MEM_RELEASE));
+        for (i = 0; i < batch.requested; ++i) CHECK(VirtualFree(writer + i * stride, 0, MEM_RELEASE));
+        CHECK(VirtualFree(writer + gap, 0, MEM_RELEASE));
+    }
+    else CHECK(VirtualFree(writer, 0, MEM_RELEASE));
+    CHECK(VirtualFree(data, 0, MEM_RELEASE));
     count = 2;
     CHECK(FreeUserPhysicalPages(GetCurrentProcess(), &count, pfns));
-    puts("Sparse watch collection consumed only requested intervals across watched and reserved gaps");
+    printf("Sparse watch collection preserved unrelated writes across %s watched and reserved gaps\n", wide ? "wide" : "short");
     return 0;
 }
 
@@ -195,7 +211,8 @@ int main(int argc, char **argv)
     DWORD granularity;
 
     CHECK(call);
-    if (argc == 2 && !strcmp(argv[1], "--sparse-probe")) return test_sparse_probe(call);
+    if (argc == 2 && !strcmp(argv[1], "--sparse-probe")) return test_sparse_probe(call, FALSE);
+    if (argc == 2 && !strcmp(argv[1], "--wide-probe")) return test_sparse_probe(call, TRUE);
     if (argc == 2 && !strcmp(argv[1], "--write-history")) return test_write_history(call);
     CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == 2);
     CHECK(!test_watch_slices(call));

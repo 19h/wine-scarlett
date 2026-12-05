@@ -52,8 +52,21 @@ static const char code[] =
         "    dst.Store(16, src.Load(1932));\n"
         "}\n";
 
-int main(void)
+static const char typed_code[] =
+        "Buffer<uint> src : register(t0);\n"
+        "RWByteAddressBuffer dst : register(u0);\n"
+        "[numthreads(1,1,1)] void main() {\n"
+        "    dst.Store(0, src[0]);\n"
+        "    dst.Store(4, src[900]);\n"
+        "    dst.Store(8, src[902]);\n"
+        "    dst.Store(12, src[904]);\n"
+        "    dst.Store(16, src[966]);\n"
+        "}\n";
+
+int main(int argc, char **argv)
 {
+    bool typed = argc == 2 && !strcmp(argv[1], "--typed");
+    UINT32 total_passes = PASSES + STATIC_PASSES + typed;
     HMODULE dll = LoadLibraryA("d3d12_xs.dll"), compiler = LoadLibraryA("d3dcompiler_47.dll");
     HANDLE finished = CreateEventW(NULL, FALSE, FALSE, NULL);
     const D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
@@ -67,6 +80,7 @@ int main(void)
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     const D3D12_DESCRIPTOR_HEAP_DESC static_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, XS_DESC_HEAP_HOST_MAX + 1,
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    const D3D12_DESCRIPTOR_HEAP_DESC cpu_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1};
     const D3D12_HEAP_PROPERTIES up = {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1};
     const D3D12_HEAP_PROPERTIES gpu = {D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1};
     const D3D12_HEAP_PROPERTIES rb = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
@@ -83,15 +97,15 @@ int main(void)
     D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc = {0};
     ID3D12Resource *upload, *readback, *result;
     ID3D12RootSignature *root;
-    ID3D12PipelineState *pso;
+    ID3D12PipelineState *pso, *typed_pso = NULL;
     ID3D12Fence *fence;
     struct xs_device *device;
     struct xs_cmd_queue *queue;
     struct xs_cmd_list *list;
-    struct xs_desc_heap *heap, *static_heap;
+    struct xs_desc_heap *heap, *static_heap, *cpu_heap = NULL;
     struct xs_resource *placed, *view, *static_view, *ordinary, *late = NULL;
     void *allocator;
-    D3D12_CPU_DESCRIPTOR_HANDLE slots[SLOTS], static_slots[3];
+    D3D12_CPU_DESCRIPTOR_HANDLE slots[SLOTS], static_slots[4];
     ID3DBlob *blob, *shader;
     UINT32 *data;
     ULONG_PTR count = 3, frames[3];
@@ -100,7 +114,7 @@ int main(void)
     serialize_fn serialize;
     pD3DCompile compile;
 
-    EXPECT(dll && compiler && finished);
+    EXPECT((argc == 1 || typed) && dll && compiler && finished);
     EXPECT((compile = (pD3DCompile)GetProcAddress(compiler, "D3DCompile")));
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
@@ -109,6 +123,8 @@ int main(void)
     CHECK(METHOD(device, 9, allocator_fn)(device, 0, GUID_EXPORT(IID_ID3D12CommandAllocator), &allocator));
     CHECK(METHOD(device, 14, heap_fn)(device, &heap_desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&heap));
     CHECK(METHOD(device, 14, heap_fn)(device, &static_desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&static_heap));
+    if (typed)
+        CHECK(METHOD(device, 14, heap_fn)(device, &cpu_desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&cpu_heap));
     CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
     EXPECT((serialize = (serialize_fn)GetProcAddress(GetModuleHandleA("wined3d.dll"), "vkd3d_serialize_root_signature")));
     CHECK(serialize(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, NULL));
@@ -121,6 +137,14 @@ int main(void)
     CHECK(ID3D12Device2_CreateComputePipelineState(device->host_dev, &pso_desc,
             GUID_EXPORT(IID_ID3D12PipelineState), (void **)&pso));
     ID3D10Blob_Release(shader);
+    if (typed)
+    {
+        CHECK(compile(typed_code, sizeof(typed_code) - 1, NULL, NULL, NULL, "main", "cs_5_0", 0, 0, &shader, NULL));
+        pso_desc.CS = (D3D12_SHADER_BYTECODE){ID3D10Blob_GetBufferPointer(shader), ID3D10Blob_GetBufferSize(shader)};
+        CHECK(ID3D12Device2_CreateComputePipelineState(device->host_dev, &pso_desc,
+                GUID_EXPORT(IID_ID3D12PipelineState), (void **)&typed_pso));
+        ID3D10Blob_Release(shader);
+    }
 
     EXPECT(AllocateUserPhysicalPages(GetCurrentProcess(), &count, frames) && count == 3);
     EXPECT((guest = VirtualAlloc(NULL, 2 * PAGE, MEM_RESERVE | MEM_PHYSICAL, PAGE_READWRITE)));
@@ -140,9 +164,27 @@ int main(void)
     METHOD(device, 46, srv_fn)(device, NULL, &srv, slots[0]);
     METHOD(device, 24, copy_fn)(device, 1, slots[1], slots[0], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     static_srv.ResourceLocation = (UINT_PTR)static_alias;
+    if (typed)
+    {
+        static_srv.Format = DXGI_FORMAT_R16_UINT;
+        static_srv.Buffer.FirstElement = STATIC_START / 2;
+        static_srv.Buffer.NumElements = VIEW / 2;
+        static_srv.Buffer.StructureByteStride = 0;
+    }
     METHOD(device, 46, srv_fn)(device, NULL, &static_srv, static_slots[0]);
-    static_srv.Buffer.FirstElement = STATIC_NEXT / 4;
+    static_srv.Buffer.FirstElement = STATIC_NEXT / (typed ? 2 : 4);
     METHOD(device, 46, srv_fn)(device, NULL, &static_srv, static_slots[1]);
+    if (typed)
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu_slot = {(UINT_PTR)cpu_heap->shadow_cpu};
+
+        METHOD(device, 46, srv_fn)(device, NULL, &static_srv, cpu_slot);
+        memcpy((void *)static_slots[2].ptr, cpu_heap->shadow_cpu, static_heap->xbox_inc);
+        /* Recycle the CPU slot before its copied snapshot is published. */
+        ++static_srv.Buffer.FirstElement;
+        METHOD(device, 46, srv_fn)(device, NULL, &static_srv, cpu_slot);
+        METHOD(device, 46, srv_fn)(device, NULL, &static_srv, static_slots[3]);
+    }
     CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL,
             GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&list));
     CHECK(METHOD(list, 9, close_fn)(list));
@@ -157,6 +199,14 @@ int main(void)
     EXPECT(static_view && static_view->sparse && !static_view->mapped_upload_ptr && static_view == static_heap->entries[1].res);
     EXPECT(static_heap->entries[0].staged_host_va == static_view->host_va + STATIC_START);
     EXPECT(static_heap->entries[1].staged_host_va == static_view->host_va + STATIC_NEXT);
+    if (typed)
+    {
+        EXPECT(static_heap->entries[2].res == static_view && static_heap->entries[2].staged_host_va == static_view->host_va + STATIC_NEXT);
+        EXPECT(static_heap->entries[2].typed_view.format == DXGI_FORMAT_R16_UINT
+                && static_heap->entries[2].typed_view.first_element == STATIC_NEXT / 2 && static_heap->typed_twin_slot[2]);
+        EXPECT(static_heap->entries[3].res && !static_heap->entries[3].res->sparse
+                && static_heap->entries[3].res->mapped_upload_ptr);
+    }
 
     desc.Width = 4;
     CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &up, 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
@@ -173,13 +223,17 @@ int main(void)
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&readback));
     CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&data));
 
-    for (pass = 0; pass < PASSES + STATIC_PASSES; ++pass)
+    for (pass = 0; pass < total_passes; ++pass)
     {
         ID3D12GraphicsCommandList6 *host;
         struct xs_resource *dst = placed;
         struct xs_desc_heap *bound_heap = pass >= PASSES ? static_heap : heap;
         UINT32 bound_slot = pass >= PASSES ? 2 : pass;
         UINT64 dst_offset = PLACED - 4;
+        bool use_twin = typed && pass > PASSES;
+        bool remap = pass + 1 == total_passes;
+
+        if (use_twin) bound_slot = XS_DESC_TYPED_BASE + static_heap->typed_twin_slot[2] - 1;
 
         if (pass == 1)
         {
@@ -212,7 +266,7 @@ int main(void)
             barrier.Aliasing = (D3D12_RESOURCE_ALIASING_BARRIER){placed->host_res, static_view->host_res};
             ID3D12GraphicsCommandList6_ResourceBarrier(host, 1, &barrier);
         }
-        ID3D12GraphicsCommandList6_SetPipelineState(host, pso);
+        ID3D12GraphicsCommandList6_SetPipelineState(host, use_twin ? typed_pso : pso);
         ID3D12GraphicsCommandList6_SetComputeRootSignature(host, root);
         ID3D12GraphicsCommandList6_SetDescriptorHeaps(host, 1, &bound_heap->host_heap);
         ID3D12GraphicsCommandList6_SetComputeRootDescriptorTable(host, 0,
@@ -245,23 +299,24 @@ int main(void)
         if (pass == PASSES)
         {
             writer[STATIC_NEXT + 1800] = 0x5c;
-            METHOD(device, 24, copy_fn)(device, 1, static_slots[2], static_slots[1], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            if (!typed)
+                METHOD(device, 24, copy_fn)(device, 1, static_slots[2], static_slots[1], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         }
-        else if (pass > PASSES)
+        else if (remap)
             EXPECT(MapUserPhysicalPages(static_alias, 1, frames + 2));
         if (submit(queue, list, fence, finished, pass + 2)) return 2;
         printf("submit %u: %08x %08x %08x %08x %08x\n", pass, data[0], data[1], data[2], data[3], data[4]);
         if (pass >= PASSES)
         {
             EXPECT(static_heap->entries[2].res == static_view);
-            if (pass == PASSES)
+            if (!remap)
             {
-                EXPECT(data[0] == 0xdeadbeef && data[1] == 0x1111115c);
-                EXPECT(data[2] == 0x11111111 && data[3] == data[2] && data[4] == data[2]);
+                EXPECT(data[0] == (use_twin ? 0xbeef : 0xdeadbeef) && data[1] == (use_twin ? 0x115c : 0x1111115c));
+                EXPECT(data[2] == (use_twin ? 0x1111 : 0x11111111) && data[3] == data[2] && data[4] == data[2]);
             }
             else
             {
-                for (slot = 0; slot < WORDS; ++slot) EXPECT(data[slot] == 0x33333333);
+                for (slot = 0; slot < WORDS; ++slot) EXPECT(data[slot] == (use_twin ? 0x3333 : 0x33333333));
             }
             IUnknown_Release((IUnknown *)list);
             continue;
@@ -285,7 +340,7 @@ int main(void)
     CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL,
             GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&list));
     CHECK(METHOD(list, 9, close_fn)(list));
-    if (submit(queue, list, fence, finished, PASSES + STATIC_PASSES + 2)) return 2;
+    if (submit(queue, list, fence, finished, total_passes + 2)) return 2;
     EXPECT(!heap->entries[2].res && heap->entries[2].staged_host_sz == VIEW);
     EXPECT(!heap->entries[3].res && heap->entries[3].staged_host_sz == VIEW);
     IUnknown_Release((IUnknown *)list);
@@ -295,12 +350,14 @@ int main(void)
     ID3D12Resource_Release(result);
     ID3D12Resource_Release(upload);
     ID3D12PipelineState_Release(pso);
+    if (typed_pso) ID3D12PipelineState_Release(typed_pso);
     ID3D12RootSignature_Release(root);
     IUnknown_Release((IUnknown *)ordinary);
     IUnknown_Release((IUnknown *)placed);
     IUnknown_Release((IUnknown *)fence);
     IUnknown_Release((IUnknown *)heap);
     IUnknown_Release((IUnknown *)static_heap);
+    if (cpu_heap) IUnknown_Release((IUnknown *)cpu_heap);
     IUnknown_Release((IUnknown *)allocator);
     IUnknown_Release((IUnknown *)queue);
     IUnknown_Release((IUnknown *)device);

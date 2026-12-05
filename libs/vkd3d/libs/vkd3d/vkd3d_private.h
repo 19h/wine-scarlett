@@ -133,6 +133,7 @@ struct vkd3d_vulkan_info
     bool KHR_get_memory_requirements2;
     bool KHR_image_format_list;
     bool KHR_maintenance3;
+    bool KHR_maintenance4;
     bool KHR_portability_subset;
     bool KHR_push_descriptor;
     bool KHR_sampler_mirror_clamp_to_edge;
@@ -577,6 +578,9 @@ struct vkd3d_resource_allocation_info
     uint64_t alignment;
     uint64_t size_in_bytes;
 };
+
+void vkd3d_image_allocation_cache_init(struct d3d12_device *device);
+void vkd3d_image_allocation_cache_cleanup(struct d3d12_device *device);
 
 bool d3d12_resource_is_cpu_accessible(const struct d3d12_resource *resource);
 HRESULT d3d12_resource_validate_desc(const D3D12_RESOURCE_DESC1 *desc, struct d3d12_device *device, uint32_t flags);
@@ -1726,6 +1730,7 @@ struct d3d12_device
     unsigned int pipeline_cache_dirty_count;
 
     VkPhysicalDeviceMemoryProperties memory_properties;
+    struct vkd3d_image_allocation_cache *image_allocation_cache;
 
     D3D12_FEATURE_DATA_D3D12_OPTIONS feature_options;
     D3D12_FEATURE_DATA_D3D12_OPTIONS1 feature_options1;

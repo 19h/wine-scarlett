@@ -44,6 +44,128 @@ static HRESULT present(struct xs_cmd_queue *queue)
     return METHOD(queue, 32, present_fn)(queue, 0, NULL, NULL);
 }
 
+static int time_pool_allocations(HMODULE dll, struct xs_device *device, const D3D12_RESOURCE_DESC *desc,
+        unsigned int seed)
+{
+    enum { COUNT = 8192 };
+    struct xs_resource **images;
+    LARGE_INTEGER before, after, frequency;
+    unsigned int i;
+
+    EXPECT((images = HeapAlloc(GetProcessHeap(), 0, COUNT * sizeof(*images))));
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&before);
+    for (i = 0; i < COUNT; ++i)
+    {
+        CHECK(METHOD(device, 44, placed_fn)(device, 0, desc, D3D12_RESOURCE_STATE_COMMON,
+                NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&images[i]));
+        EXPECT(images[i]->host_is_pooled && images[i]->host_pool_idx == 0 && images[i]->host_pool_block >= seed);
+    }
+    QueryPerformanceCounter(&after);
+    printf("%u placed textures past %u fragmented blocks, %.3f ms\n", COUNT, seed,
+            (after.QuadPart - before.QuadPart) * 1000.0 / frequency.QuadPart);
+    if (getenv("XS_TEST_POOL_FIT_INDEX")) EXPECT(device->pool_fits[0]);
+    for (i = 0; i < COUNT; ++i) IUnknown_Release((IUnknown *)images[i]);
+    HeapFree(GetProcessHeap(), 0, images);
+    return 0;
+}
+
+static int check_pool_fit(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue)
+{
+    const bool timing = !!getenv("XS_TEST_POOL_FIT_TIMING");
+    const unsigned int seed = timing ? 256 : getenv("XS_TEST_POOL_FIT_LARGE") ? 64 : 0;
+    const UINT64 block_bytes = 64ull << 20;
+    D3D12_RESOURCE_DESC tex = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 2048, 2048, 1, 1,
+            DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, 0};
+    D3D12_RESOURCE_DESC small_desc = tex;
+    struct xs_resource *images[13], *first, *merged;
+    struct xs_mem_pool *pool = &device->mem_pools[0];
+    UINT64 offset;
+    UINT32 i, block, retained = 0;
+
+    if (seed)
+    {
+        const D3D12_HEAP_DESC desc = {block_bytes, {D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1},
+                D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, pool->heap_flags};
+        ID3D12Heap *heap;
+
+        /* Model already full blocks without allocating their payloads. Normal
+         * placement grows the table and constructs the index on the next block. */
+        EXPECT(!pool->block_count);
+        CHECK(ID3D12Device2_CreateHeap(device->host_dev, &desc, GUID_EXPORT(IID_ID3D12Heap), (void **)&heap));
+        EXPECT((pool->blocks = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, seed * sizeof(*pool->blocks))));
+        for (i = 0; i < seed; ++i)
+        {
+            struct xs_pool_block *mock = &pool->blocks[i];
+
+            ID3D12Heap_AddRef(heap);
+            mock->heap = heap;
+            mock->size = mock->used = block_bytes;
+            if (timing)
+            {
+                unsigned int j;
+
+                mock->free_cap = mock->free_count = 29;
+                EXPECT((mock->free_ranges = HeapAlloc(GetProcessHeap(), 0, mock->free_count * sizeof(*mock->free_ranges))));
+                for (j = 0; j < mock->free_count; ++j)
+                    mock->free_ranges[j] = (struct xs_pool_range){(UINT64)j << 20, 4096};
+                mock->used -= mock->free_count * 4096;
+            }
+            pool->live_bytes += mock->used;
+        }
+        ID3D12Heap_Release(heap);
+        pool->block_count = pool->block_cap = seed;
+    }
+
+    small_desc.Width = small_desc.Height = 64;
+    if (timing) return time_pool_allocations(dll, device, &small_desc, seed);
+    CHECK(METHOD(device, 44, placed_fn)(device, 0, &small_desc, D3D12_RESOURCE_STATE_COMMON,
+            NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&first));
+    EXPECT(first->host_is_pooled && first->host_pool_idx == 0 && !first->host_pool_off);
+    for (i = 0; i < ARRAYSIZE(images); ++i)
+    {
+        CHECK(METHOD(device, 44, placed_fn)(device, 0, &tex, D3D12_RESOURCE_STATE_COMMON,
+                NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&images[i]));
+        EXPECT(images[i]->host_is_pooled && images[i]->host_pool_idx == 0);
+    }
+    block = images[0]->host_pool_block;
+    offset = images[0]->host_pool_off;
+    EXPECT(pool->block_count == seed + 4 && block == first->host_pool_block && offset > 0);
+    if (getenv("XS_TEST_POOL_FIT_INDEX")) EXPECT(device->pool_fits[0]);
+    EXPECT(images[1]->host_pool_block == block && images[1]->host_pool_off == offset + images[0]->host_pool_size);
+
+    IUnknown_Release((IUnknown *)images[0]);
+    IUnknown_Release((IUnknown *)images[1]);
+    Sleep(3100);
+    CHECK(present(queue));
+    EXPECT(!device->retired_count);
+    tex.Width *= 2;
+    CHECK(METHOD(device, 44, placed_fn)(device, 0, &tex, D3D12_RESOURCE_STATE_COMMON,
+            NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&merged));
+    EXPECT(merged->host_is_pooled && merged->host_pool_idx == 0
+            && merged->host_pool_block == block && merged->host_pool_off == offset);
+
+    IUnknown_Release((IUnknown *)first);
+    IUnknown_Release((IUnknown *)merged);
+    for (i = 2; i < ARRAYSIZE(images); ++i) IUnknown_Release((IUnknown *)images[i]);
+    Sleep(3100);
+    CHECK(present(queue));
+    EXPECT(!device->retired_count && pool->live_bytes == seed * block_bytes);
+    for (i = 0; i < pool->block_count; ++i) retained += pool->blocks[i].heap != NULL;
+    EXPECT(retained == seed + 2);
+
+    for (i = 0; i < 5; ++i)
+    {
+        CHECK(METHOD(device, 44, placed_fn)(device, 0, &tex, D3D12_RESOURCE_STATE_COMMON,
+                NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&images[i]));
+        EXPECT(images[i]->host_is_pooled && images[i]->host_pool_idx == 0);
+    }
+    EXPECT(pool->block_count == seed + 4);
+    for (i = 0; i < 5; ++i) IUnknown_Release((IUnknown *)images[i]);
+    puts("Mixed texture alignment, retired span coalescing, block trimming and slot reuse passed.");
+    return 0;
+}
+
 static int sweep(struct xs_device *device, struct xs_cmd_queue *queue, BOOL async)
 {
     unsigned int i;
@@ -150,6 +272,15 @@ int main(void)
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
     CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
+    if (getenv("XS_TEST_POOL_FIT"))
+    {
+        int status = check_pool_fit(dll, device, queue);
+
+        IUnknown_Release((IUnknown *)queue);
+        IUnknown_Release((IUnknown *)device);
+        CloseHandle(finished);
+        return status;
+    }
     CHECK(METHOD(device, 9, allocator_fn)(device, 0, GUID_EXPORT(IID_ID3D12CommandAllocator), &allocator));
     CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL, GUID_EXPORT(IID_ID3D12GraphicsCommandList), &list));
     CHECK(METHOD(device, 14, heap_fn)(device, &heap_desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&heap));

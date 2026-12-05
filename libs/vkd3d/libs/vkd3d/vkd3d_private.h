@@ -1140,6 +1140,7 @@ struct d3d12_pipeline_state
         struct d3d12_compute_pipeline_state compute;
     } u;
     VkPipelineBindPoint vk_bind_point;
+    bool scarlett_descriptor_tables;
 
     struct d3d12_pipeline_uav_counter_state uav_counters;
 
@@ -1304,8 +1305,10 @@ struct vkd3d_pipeline_bindings
     bool in_use;
 
     struct d3d12_desc *descriptor_tables[D3D12_MAX_ROOT_COST];
+    uint32_t guest_descriptor_tables[D3D12_MAX_ROOT_COST]; /* guest offset + 1, or zero */
     uint64_t descriptor_table_dirty_mask;
     uint64_t descriptor_table_active_mask;
+    bool scarlett_descriptor_tables;
     uint64_t cbv_srv_uav_heap_id;
     uint64_t sampler_heap_id;
 
@@ -1318,6 +1321,9 @@ struct vkd3d_pipeline_bindings
     uint32_t push_descriptor_dirty_mask;
     uint32_t push_descriptor_active_mask;
 };
+
+void CDECL d3d12_command_list_set_scarlett_descriptor_table(ID3D12GraphicsCommandList *iface,
+        BOOL compute, UINT index, D3D12_GPU_DESCRIPTOR_HANDLE handle, UINT guest_index);
 
 enum vkd3d_pipeline_bind_point
 {
@@ -1659,6 +1665,7 @@ struct d3d12_device
     unsigned int vk_pool_limits[VKD3D_SHADER_DESCRIPTOR_TYPE_COUNT];
     struct vkd3d_vk_descriptor_heap_layout vk_descriptor_heap_layouts[VKD3D_SET_INDEX_COUNT];
     bool use_vk_heaps;
+    bool scarlett_descriptor_tables;
 
     struct d3d12_descriptor_heap **heaps;
     size_t heap_capacity;

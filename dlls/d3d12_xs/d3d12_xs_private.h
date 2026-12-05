@@ -835,6 +835,7 @@ struct xs_device
     struct xs_sparse_state     *sparse;
     struct wine_d3d12_uniform_buffer_limits host_uniform_buffer_limits;
     struct xs_watch_plan       *watch_plan;
+    wine_d3d12_set_scarlett_descriptor_table set_scarlett_descriptor_table;
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);
@@ -1297,6 +1298,7 @@ struct xs_cmd_list
     UINT32                       dbg_cmp_tbl_idx[8];
     UINT32                       dbg_gfx_tbl_idx[8];
     UINT32                       dbg_cmp_tbl_sync[8];
+    UINT64                       gfx_guest_tables, cmp_guest_tables;
 };
 C_ASSERT(offsetof(struct xs_cmd_list, m_Type) == 0x10);
 C_ASSERT(offsetof(struct xs_cmd_list, m_InlineBlock) == 0x18);

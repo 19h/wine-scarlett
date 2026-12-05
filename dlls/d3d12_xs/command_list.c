@@ -47,6 +47,26 @@ static void record_user_data_u64(struct xs_root_sig *rs, UINT32 *ud, bool *dirty
     record_user_data_const(rs, ud, dirty, param_idx, 0, 2, pair);
 }
 
+static void xs_cl_set_host_table(struct xs_cmd_list *cl, BOOL compute, UINT index, D3D12_GPU_DESCRIPTOR_HANDLE handle,
+        UINT guest_index)
+{
+    if (cl->dev->set_scarlett_descriptor_table && guest_index != UINT_MAX)
+        cl->dev->set_scarlett_descriptor_table((ID3D12GraphicsCommandList *)cl->host_cl, compute, index, handle, guest_index);
+    else if (compute)
+        ID3D12GraphicsCommandList6_SetComputeRootDescriptorTable(cl->host_cl, index, handle);
+    else
+        ID3D12GraphicsCommandList6_SetGraphicsRootDescriptorTable(cl->host_cl, index, handle);
+}
+
+static UINT xs_cl_guest_table_index(const struct xs_cmd_list *cl, const struct xs_root_sig *rs,
+        const struct xs_desc_heap *heap, UINT parameter, UINT index)
+{
+    if (cl->dev->set_scarlett_descriptor_table && heap && heap->ring_pt && parameter < 64
+            && rs && parameter < rs->num_params && rs->params[parameter].user_data_offset < 64)
+        return index;
+    return UINT_MAX;
+}
+
 static void cl_sync_gpu_buf_write(struct xs_cmd_list *cl, struct xs_resource *res, UINT64 off,
         const void *data, UINT64 size_bytes)
 {
@@ -749,7 +769,8 @@ static void xs_cl_restore_graphics_root_state(struct xs_cmd_list *cl)
             {
                 D3D12_GPU_DESCRIPTOR_HANDLE hh;
                 hh.ptr = cl->gfx_root_val[i];
-                ID3D12GraphicsCommandList6_SetGraphicsRootDescriptorTable(cl->host_cl, i, hh);
+                xs_cl_set_host_table(cl, FALSE, i, hh, (cl->gfx_guest_tables & (1ull << i))
+                        ? cl->gfx_user_data[rs->params[i].user_data_offset] : UINT_MAX);
                 break;
             }
             case 2:
@@ -793,7 +814,8 @@ static void xs_cl_restore_compute_root_state(struct xs_cmd_list *cl)
             {
                 D3D12_GPU_DESCRIPTOR_HANDLE hh;
                 hh.ptr = cl->cmp_root_val[i];
-                ID3D12GraphicsCommandList6_SetComputeRootDescriptorTable(cl->host_cl, i, hh);
+                xs_cl_set_host_table(cl, TRUE, i, hh, (cl->cmp_guest_tables & (1ull << i))
+                        ? cl->cmp_user_data[rs->params[i].user_data_offset] : UINT_MAX);
                 break;
             }
             case 2:
@@ -1030,6 +1052,7 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
     cl->cmp_roots_clobbered = false;
     memset(cl->gfx_user_data, 0, sizeof(cl->gfx_user_data));
     memset(cl->cmp_user_data, 0, sizeof(cl->cmp_user_data));
+    cl->gfx_guest_tables = cl->cmp_guest_tables = 0;
     memset(cl->gfx_root_kind, 0, sizeof(cl->gfx_root_kind));
     memset(cl->gfx_root_val, 0, sizeof(cl->gfx_root_val));
     memset(cl->cmp_root_kind, 0, sizeof(cl->cmp_root_kind));
@@ -1074,6 +1097,7 @@ static void WINAPI xs_cl_ClearState(struct xs_cmd_list *cl, struct xs_pso *pso)
     xs_cl_invalidate_gfx_root_args(cl);
     cl->gfx_roots_clobbered = false;
     cl->cmp_roots_clobbered = false;
+    cl->gfx_guest_tables = cl->cmp_guest_tables = 0;
     memset(cl->gfx_root_kind, 0, sizeof(cl->gfx_root_kind));
     memset(cl->gfx_root_val, 0, sizeof(cl->gfx_root_val));
     memset(cl->cmp_root_kind, 0, sizeof(cl->cmp_root_kind));
@@ -2996,6 +3020,7 @@ static void WINAPI xs_cl_SetComputeRootSignature(struct xs_cmd_list *cl, struct 
     memset(cl->cmp_root_kind, 0, sizeof(cl->cmp_root_kind));
     memset(cl->cmp_root_val, 0, sizeof(cl->cmp_root_val));
     memset(cl->cmp_user_data, 0, sizeof(cl->cmp_user_data));
+    cl->cmp_guest_tables = 0;
     if (cl->host_cl && rs && rs->host_rs)
     {
         ID3D12GraphicsCommandList6_SetComputeRootSignature(cl->host_cl, rs->host_rs);
@@ -3020,6 +3045,7 @@ static void WINAPI xs_cl_SetGraphicsRootSignature(struct xs_cmd_list *cl, struct
     memset(cl->gfx_root_kind, 0, sizeof(cl->gfx_root_kind));
     memset(cl->gfx_root_val, 0, sizeof(cl->gfx_root_val));
     memset(cl->gfx_user_data, 0, sizeof(cl->gfx_user_data));
+    cl->gfx_guest_tables = 0;
     if (cl->host_cl && rs && rs->host_rs)
     {
         ID3D12GraphicsCommandList6_SetGraphicsRootSignature(cl->host_cl, rs->host_rs);
@@ -3037,6 +3063,7 @@ static void WINAPI xs_cl_SetComputeRootDescriptorTable(struct xs_cmd_list *cl, U
     if (xs_desc_resolve_gpu(cl->dev, h, &dh, &desc_idx, &hh))
     {
         UINT32 sync_cnt = root_table_sync_count(cl->cur_cmp_rs, idx, 128);
+        UINT guest_index = xs_cl_guest_table_index(cl, cl->cur_cmp_rs, dh, idx, desc_idx);
         if (idx < 8) { cl->dbg_cmp_tbl_idx[idx] = desc_idx; cl->dbg_cmp_tbl_sync[idx] = sync_cnt; }
         if (dh)
         {
@@ -3047,9 +3074,15 @@ static void WINAPI xs_cl_SetComputeRootDescriptorTable(struct xs_cmd_list *cl, U
             xs_stage_cl = NULL; /* never left set: later descriptor work on this thread is not this list's */
         }
         record_user_data_const(cl->cur_cmp_rs, cl->cmp_user_data, &cl->cmp_ud_dirty, idx, 0, 1, &desc_idx /* Xbox index: shaders translate paged heaps */);
-        if (idx < 64) { cl->cmp_root_kind[idx] = 1; cl->cmp_root_val[idx] = hh.ptr; }
+        if (idx < 64)
+        {
+            cl->cmp_root_kind[idx] = 1;
+            cl->cmp_root_val[idx] = hh.ptr;
+            if (guest_index != UINT_MAX) cl->cmp_guest_tables |= 1ull << idx;
+            else cl->cmp_guest_tables &= ~(1ull << idx);
+        }
         if (cl->host_cl)
-            ID3D12GraphicsCommandList6_SetComputeRootDescriptorTable(cl->host_cl, idx, hh);
+            xs_cl_set_host_table(cl, TRUE, idx, hh, guest_index);
     }
 }
 
@@ -3061,6 +3094,11 @@ static void WINAPI xs_cl_SetGraphicsRootDescriptorTable(struct xs_cmd_list *cl, 
     xs_rec_cl = cl;
     if (xs_desc_resolve_gpu(cl->dev, h, &dh, &desc_idx, &hh))
     {
+        UINT guest_index = xs_cl_guest_table_index(cl, cl->cur_gfx_rs, dh, idx, desc_idx);
+        UINT previous_guest = UINT_MAX;
+
+        if (idx < 64 && (cl->gfx_guest_tables & (1ull << idx)))
+            previous_guest = cl->gfx_user_data[cl->cur_gfx_rs->params[idx].user_data_offset];
         if (dh)
         {
             xs_stage_cl = cl; /* see xs_cl_SetComputeRootDescriptorTable */
@@ -3187,9 +3225,15 @@ static void WINAPI xs_cl_SetGraphicsRootDescriptorTable(struct xs_cmd_list *cl, 
                 }
             }
         }
-        if (idx < 64) { cl->gfx_root_kind[idx] = 1; cl->gfx_root_val[idx] = hh.ptr; }
-        if (cl->host_cl && !xs_cl_same_gfx_view(cl, idx, 1, hh.ptr))
-            ID3D12GraphicsCommandList6_SetGraphicsRootDescriptorTable(cl->host_cl, idx, hh);
+        if (idx < 64)
+        {
+            cl->gfx_root_kind[idx] = 1;
+            cl->gfx_root_val[idx] = hh.ptr;
+            if (guest_index != UINT_MAX) cl->gfx_guest_tables |= 1ull << idx;
+            else cl->gfx_guest_tables &= ~(1ull << idx);
+        }
+        if (cl->host_cl && (!xs_cl_same_gfx_view(cl, idx, 1, hh.ptr) || previous_guest != guest_index))
+            xs_cl_set_host_table(cl, FALSE, idx, hh, guest_index);
     }
 }
 

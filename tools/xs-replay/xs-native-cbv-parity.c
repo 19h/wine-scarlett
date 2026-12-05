@@ -45,6 +45,11 @@ static const char code[] =
         "RWByteAddressBuffer dst : register(u0);\n"
         "[numthreads(1,1,1)] void main() { dst.Store(0,a); dst.Store(4,b); dst.Store(8,c); }\n";
 
+static const char host_table_code[] =
+        "cbuffer B : register(b1) { uint b; };\n"
+        "RWByteAddressBuffer dst : register(u0);\n"
+        "[numthreads(1,1,1)] void main() { dst.Store(12,b); }\n";
+
 static void write_cbv(struct xs_desc_heap *heap, unsigned int slot, UINT64 va)
 {
     UINT32 view[] = {(UINT32)va, ((va >> 32) & 0xffffu) | (16u << 16), 1, 0x2403c};
@@ -89,6 +94,7 @@ int main(int argc, char **argv)
     D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc = {0};
     ID3D12Resource *upload, *readback, *result;
     ID3D12PipelineState *pso;
+    ID3D12PipelineState *host_table_pso = NULL;
     ID3D12Fence *fence;
     struct xs_root_sig *root;
     struct xs_device *device;
@@ -113,7 +119,7 @@ int main(int argc, char **argv)
     pD3DCompile compile;
     set_table_fn set_table;
 
-    EXPECT((argc == 1 || timing || legacy || fssm) && dll && (fssm || compiler));
+    EXPECT((argc == 1 || timing || legacy || fssm) && dll && ((fssm && !paged) || compiler));
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
     CHECK(METHOD(device, 9, allocator_fn)(device, 0, GUID_EXPORT(IID_ID3D12CommandAllocator), &allocator));
@@ -193,6 +199,17 @@ int main(int argc, char **argv)
                     GUID_EXPORT(IID_ID3D12PipelineState), (void **)&pso));
             ID3D10Blob_Release(shader);
         }
+        if (paged)
+        {
+            EXPECT((compile = (pD3DCompile)GetProcAddress(compiler, "D3DCompile")));
+            CHECK(compile(host_table_code, sizeof(host_table_code) - 1, NULL, NULL, NULL, "main", "cs_5_0",
+                    0, 0, &shader, NULL));
+            pso_desc.pRootSignature = root->host_rs;
+            pso_desc.CS = (D3D12_SHADER_BYTECODE){ID3D10Blob_GetBufferPointer(shader), ID3D10Blob_GetBufferSize(shader)};
+            CHECK(ID3D12Device2_CreateComputePipelineState(device->host_dev, &pso_desc,
+                    GUID_EXPORT(IID_ID3D12PipelineState), (void **)&host_table_pso));
+            ID3D10Blob_Release(shader);
+        }
 
         desc.Width = 2 * sizeof(*values);
         CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &up, 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
@@ -201,7 +218,7 @@ int main(int argc, char **argv)
         values[0] = 0x10203040;
         values[1] = 0x50607080;
         ID3D12Resource_Unmap(upload, 0, NULL);
-        desc.Width = 3 * sizeof(*values);
+        desc.Width = (paged ? 4 : 3) * sizeof(*values);
         desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &gpu, 0, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&result));
@@ -262,6 +279,18 @@ int main(int argc, char **argv)
         ID3D12GraphicsCommandList6_SetComputeRootUnorderedAccessView(host, 2, ID3D12Resource_GetGPUVirtualAddress(result));
         if (fssm) METHOD(list, 14, dispatch_fn)(list, 1, 1, 1);
         else ID3D12GraphicsCommandList6_Dispatch(host, 1, 1, 1);
+        if (host_table_pso)
+        {
+            D3D12_RESOURCE_BARRIER barrier = {.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, .UAV = {result}};
+
+            /* Switch the pipeline twice without rebinding the descriptor table. */
+            ID3D12GraphicsCommandList6_ResourceBarrier(host, 1, &barrier);
+            ID3D12GraphicsCommandList6_SetPipelineState(host, host_table_pso);
+            ID3D12GraphicsCommandList6_Dispatch(host, 1, 1, 1);
+            ID3D12GraphicsCommandList6_ResourceBarrier(host, 1, &barrier);
+            METHOD(list, 25, set_pso_fn)(list, pso);
+            METHOD(list, 14, dispatch_fn)(list, 1, 1, 1);
+        }
         transition(host, result, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
         ID3D12GraphicsCommandList6_CopyBufferRegion(host, readback, 0, result, 0, desc.Width);
         CHECK(METHOD(list, 9, close_fn)(list));
@@ -273,6 +302,11 @@ int main(int argc, char **argv)
         printf("root, table, crossing tail: %08x %08x %08x\n", values[0], values[1], values[2]);
         EXPECT(values[0] == (legacy ? 0 : 0x10203040) && values[1] == (legacy ? 0 : 0x50607080));
         EXPECT(values[2] == 0xa1b2c3d4);
+        if (paged)
+        {
+            EXPECT(values[3] == 0x50607080);
+            printf("host table after translated dispatch: %08x\n", values[3]);
+        }
         EXPECT(!*(UINT32 *)(data + ROOT_OFFSET) && !*(UINT32 *)(data + TABLE_OFFSET));
 
         if (!legacy)
@@ -301,6 +335,7 @@ int main(int argc, char **argv)
         ID3D12Resource_Release(result);
         ID3D12Resource_Release(upload);
         IUnknown_Release((IUnknown *)pso);
+        if (host_table_pso) ID3D12PipelineState_Release(host_table_pso);
         IUnknown_Release((IUnknown *)fence);
         IUnknown_Release((IUnknown *)queue);
         CloseHandle(finished);

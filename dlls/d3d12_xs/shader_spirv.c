@@ -491,6 +491,8 @@ struct spv_ctx
     UINT32 mutable_heap_set;
     UINT32 desc_table_pc_word_off;
     UINT32 xbox_table_base[64];
+    UINT32 host_table_base_spec;
+    bool host_only_table_bases;
 
     /* Control flow tracking */
     UINT32 num_vgpr_alloc;
@@ -2944,7 +2946,7 @@ static UINT32 translate_heap_idx(struct spv_ctx *c, UINT32 x)
 
 /* x >= threshold ? (stride_buf[table_off + min((x >> 8) - page_sub, max_rel)] << 8 | (x & 255)) : x */
 static UINT32 heap_page_lookup(struct spv_ctx *c, UINT32 x, UINT32 table_off, UINT32 page_sub, UINT32 max_rel,
-        UINT32 clamp_max)
+        UINT32 clamp_max, UINT32 enable)
 {
     UINT32 var = alloc_fn_var(c, c->t_ptr_fn_u32, const_u32(c, 0));
     UINT32 lbl_t = alloc_id(c), lbl_m = alloc_id(c);
@@ -2952,6 +2954,7 @@ static UINT32 heap_page_lookup(struct spv_ctx *c, UINT32 x, UINT32 table_off, UI
 
     emit_store(c, var, x);
     cond = emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, x, const_u32(c, XS_DESC_RING_BASE));
+    if (enable) cond = emit_binop(c, SpvOpLogicalAnd, c->t_bool, enable, cond);
     spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
     spv_put(&c->sec_body, lbl_m); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
     spv_op(&c->sec_body, SpvOpBranchConditional, 4);
@@ -2983,7 +2986,7 @@ static UINT32 heap_page_lookup(struct spv_ctx *c, UINT32 x, UINT32 table_off, UI
 /* Xbox heap index -> host heap index (mirrors xs_desc_host_index) */
 static UINT32 translate_heap_idx_impl(struct spv_ctx *c, UINT32 x)
 {
-    return heap_page_lookup(c, x, XS_DESC_STRIDE_SLOT, 0, XS_DESC_MAX_XBOX_PAGES - 1u, XS_DESC_STRIDE_SLOT - 1u);
+    return heap_page_lookup(c, x, XS_DESC_STRIDE_SLOT, 0, XS_DESC_MAX_XBOX_PAGES - 1u, XS_DESC_STRIDE_SLOT - 1u, 0);
 }
 
 /* Descriptor-table bases arrive as HOST heap offsets (vkd3d table-offset push constants); map them back to the
@@ -2994,16 +2997,31 @@ static UINT32 table_base_to_xbox(struct spv_ctx *c, UINT32 table_idx)
     UINT32 host_base, xbox_base;
 
     if (!c->rs || table_idx >= c->rs->num_desc_tables || table_idx >= ARRAY_SIZE(c->xbox_table_base))
+    {
+        c->host_only_table_bases = true;
         return heap_page_lookup(c, load_pc_u32(c, c->desc_table_pc_word_off + table_idx),
-                XS_DESC_REV_BASE, XS_DESC_RING_PAGE0, XS_DESC_POOL_PAGES, 0);
+                XS_DESC_REV_BASE, XS_DESC_RING_PAGE0, XS_DESC_POOL_PAGES, 0, 0);
+    }
     if (c->xbox_table_base[table_idx]) return c->xbox_table_base[table_idx];
+
+    /* A backend that supplies guest indices specializes away the reverse
+     * lookup. The default still consumes host indices from old backends. */
+    if (!c->host_table_base_spec)
+    {
+        c->host_table_base_spec = alloc_id(c);
+        spv_op(&c->sec_types, SpvOpSpecConstantTrue, 3);
+        spv_put(&c->sec_types, c->t_bool);
+        spv_put(&c->sec_types, c->host_table_base_spec);
+        add_decor1(c, c->host_table_base_spec, SpvDecorationSpecId, WINE_D3D12_SCARLETT_HOST_TABLE_BASE_SPEC_ID);
+    }
 
     /* A table base and its reverse mapping are fixed for the draw or
      * dispatch. Resolve each used table once before the guest control flow. */
     saved = c->sec_body;
     c->sec_body = c->sec_table_bases;
     host_base = load_pc_u32(c, c->desc_table_pc_word_off + table_idx);
-    xbox_base = heap_page_lookup(c, host_base, XS_DESC_REV_BASE, XS_DESC_RING_PAGE0, XS_DESC_POOL_PAGES, 0);
+    xbox_base = heap_page_lookup(c, host_base, XS_DESC_REV_BASE, XS_DESC_RING_PAGE0, XS_DESC_POOL_PAGES, 0,
+            c->host_table_base_spec);
     c->sec_table_bases = c->sec_body;
     c->sec_body = saved;
     return c->xbox_table_base[table_idx] = xbox_base;
@@ -14552,7 +14570,7 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
     {
         words[pos++] = 0x07230203u;
         words[pos++] = spv_ver;
-        words[pos++] = 0x58534331u; /* Generator: "XSC1" */
+        words[pos++] = c->host_only_table_bases ? 0x58534331u : WINE_D3D12_SCARLETT_SPIRV_GENERATOR;
         words[pos++] = c->next_id;
         words[pos++] = 0u;
 

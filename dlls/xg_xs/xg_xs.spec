@@ -27,3 +27,4 @@
 27 cdecl XGValidateDescriptor(long ptr long)
 @  cdecl XGWineGetDetileParams(ptr ptr)
 @  cdecl XGWineCopyTextureRows(ptr ptr long ptr long long long long)
+@  cdecl XGWineCopyTextureSpan(ptr ptr long ptr int64 int64 long long)

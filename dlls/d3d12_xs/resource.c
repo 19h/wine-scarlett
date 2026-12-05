@@ -5255,7 +5255,7 @@ static bool xs_record_gpu_detile(struct xs_cmd_queue *q, ID3D12GraphicsCommandLi
 
 struct xs_texture_upload_status
 {
-    bool started, copied, failed;
+    bool started, refreshed, failed, compared, unchanged;
 };
 
 struct xs_texture_upload
@@ -5264,11 +5264,13 @@ struct xs_texture_upload
     struct xs_texture_upload_status *status;
     ID3D12Resource *buffer;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
+    struct xs_texture_footprint *source;
+    struct xs_h128 digest;
     BYTE *mapped;
     UINT64 src_offset, src_size, bytes;
     UINT32 sub, rows;
     LONG rows_failed;
-    bool gpu_detile, copied;
+    bool gpu_detile, copied, unchanged, captured, try_delta;
 };
 
 struct xs_texture_footprint
@@ -5276,6 +5278,8 @@ struct xs_texture_footprint
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout;
     UINT64 row_size, bytes;
     UINT32 rows;
+    struct xs_h128 digest;
+    bool captured, unsupported;
 };
 
 /* Resource geometry stays fixed even as guest mips become readable or
@@ -5301,6 +5305,7 @@ static UINT64 xs_get_texture_upload_footprint(struct xs_device *dev, const D3D12
 
 typedef HRESULT (__cdecl *xs_copy_texture_uploads_fn)(ID3D12GraphicsCommandList *, UINT,
         const struct vkd3d_texture_upload_region *);
+typedef HRESULT (__cdecl *xs_copy_texture_span_fn)(void *, void *, UINT32, const void *, UINT64, UINT64, UINT32, UINT32);
 
 struct xs_texture_upload_batch
 {
@@ -5308,6 +5313,8 @@ struct xs_texture_upload_batch
     struct xs_resource *target;
     D3D12_RESOURCE_STATES target_state;
     xs_copy_texture_uploads_fn copy_uploads;
+    xs_copy_texture_span_fn copy_span;
+    xg_copy_texture_rows_fn copy_rows;
     struct xs_texture_upload jobs[VKD3D_TEXTURE_UPLOAD_BATCH_SIZE];
     UINT64 cpu_bytes;
     UINT32 count;
@@ -5324,6 +5331,7 @@ struct xs_texture_pack
     struct xs_texture_upload *jobs;
     struct xs_texture_pack_task tasks[VKD3D_TEXTURE_UPLOAD_BATCH_SIZE * XS_TEXTURE_PACK_WORKERS];
     xg_copy_texture_rows_fn copy_rows;
+    xs_copy_texture_span_fn copy_span;
     UINT32 count;
     LONG next;
 };
@@ -5357,11 +5365,47 @@ static bool xs_pack_texture_rows(xg_copy_texture_rows_fn copy_rows, struct xs_te
     return copied;
 }
 
+static bool xs_pack_texture_span(xs_copy_texture_span_fn copy_span, struct xs_texture_upload *job,
+        BYTE **snapshot, SIZE_T *capacity)
+{
+    const BYTE *src = (const BYTE *)job->res->cpu_ptr + job->src_offset;
+    struct xs_texture_footprint *source = job->source;
+
+    if (source->captured && xs_hash128_guarded(NULL, src, job->src_size, &job->digest)
+            && source->digest.lo == job->digest.lo && source->digest.hi == job->digest.hi)
+    {
+        job->unchanged = true;
+        return true;
+    }
+    if (*capacity < job->src_size)
+    {
+        BYTE *next = *snapshot ? HeapReAlloc(GetProcessHeap(), 0, *snapshot, job->src_size)
+                : HeapAlloc(GetProcessHeap(), 0, job->src_size);
+
+        if (!next) return false;
+        *snapshot = next;
+        *capacity = job->src_size;
+    }
+    /* Detile the same immutable bytes the digest describes. A later guest
+     * write can only affect the next comparison, including through an alias. */
+    if (!xs_hash128_guarded(*snapshot, src, job->src_size, &job->digest)) return false;
+    if (FAILED(copy_span(job->res->xg_comp, job->mapped, job->sub, *snapshot, job->src_offset,
+            job->src_size, job->footprint.Footprint.RowPitch, job->rows)))
+    {
+        source->unsupported = true;
+        return false;
+    }
+    job->captured = true;
+    return true;
+}
+
 /* Workers write disjoint rows of the staging allocation. The submit
  * thread joins them before recording its single copy of each subresource. */
 static void CALLBACK xs_detile_uploads(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
 {
     struct xs_texture_pack *pack = context;
+    BYTE *snapshot = NULL;
+    SIZE_T capacity = 0;
     UINT32 i;
 
     while ((i = InterlockedIncrement(&pack->next) - 1) < pack->count)
@@ -5369,10 +5413,13 @@ static void CALLBACK xs_detile_uploads(PTP_CALLBACK_INSTANCE instance, void *con
         const struct xs_texture_pack_task *task = &pack->tasks[i];
         struct xs_texture_upload *job = &pack->jobs[task->job];
 
-        if (!task->end_row) job->copied = xs_pack_texture_subresource(job);
+        if (!task->end_row)
+            job->copied = (pack->copy_span && job->try_delta && !job->source->unsupported
+                    && xs_pack_texture_span(pack->copy_span, job, &snapshot, &capacity)) || xs_pack_texture_subresource(job);
         else if (!xs_pack_texture_rows(pack->copy_rows, job, task->first_row, task->end_row))
             InterlockedExchange(&job->rows_failed, 1);
     }
+    if (snapshot) HeapFree(GetProcessHeap(), 0, snapshot);
 }
 
 static void xs_texture_upload_target(struct xs_texture_upload_batch *batch, struct xs_resource *res)
@@ -5401,7 +5448,7 @@ static void xs_texture_upload_target(struct xs_texture_upload_batch *batch, stru
 static bool xs_record_texture_regions(struct xs_texture_upload_batch *batch)
 {
     struct vkd3d_texture_upload_region regions[VKD3D_TEXTURE_UPLOAD_BATCH_SIZE];
-    UINT32 i;
+    UINT32 i, count = 0;
 
     if (!batch->copy_uploads || batch->count < 2) return false;
     for (i = 0; i < batch->count; ++i)
@@ -5409,29 +5456,27 @@ static bool xs_record_texture_regions(struct xs_texture_upload_batch *batch)
         const struct xs_texture_upload *job = &batch->jobs[i];
         const struct xs_resource *res = job->res;
 
+        if (job->unchanged) continue;
         if (!job->copied || job->gpu_detile) return false;
         /* These images own distinct host allocations even when their guest
          * bytes alias. The collector groups each texture's mips together. */
-        regions[i] = (struct vkd3d_texture_upload_region){res->host_res, job->buffer, job->footprint,
+        regions[count++] = (struct vkd3d_texture_upload_region){res->host_res, job->buffer, job->footprint,
                 res->current_state, job->sub - res->host_base_mip};
     }
+    if (count < 2) return false;
     xs_texture_upload_target(batch, NULL);
-    return SUCCEEDED(batch->copy_uploads(batch->list, batch->count, regions));
+    return SUCCEEDED(batch->copy_uploads(batch->list, count, regions));
 }
 
 static void xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_upload_batch *batch)
 {
-    struct xs_texture_pack pack = {.jobs = batch->jobs};
+    struct xs_texture_pack pack = {.jobs = batch->jobs, .copy_span = batch->copy_span};
     PTP_WORK work = NULL;
     UINT32 i;
     bool batched, dump;
 
     if (!batch->count) return;
-    if (batch->cpu_bytes >= (2u << 20))
-    {
-        HMODULE xg = GetModuleHandleA("xg_xs.dll");
-        if (xg) pack.copy_rows = (void *)GetProcAddress(xg, "XGWineCopyTextureRows");
-    }
+    if (batch->cpu_bytes >= (2u << 20)) pack.copy_rows = batch->copy_rows;
     for (i = 0; i < batch->count; ++i)
     {
         struct xs_texture_upload *job = &batch->jobs[i];
@@ -5475,6 +5520,12 @@ static void xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_up
             job->status->failed = true;
             continue;
         }
+        job->status->refreshed = true;
+        if (job->unchanged)
+        {
+            job->status->unchanged = true;
+            continue;
+        }
         if (!batched)
         {
             D3D12_TEXTURE_COPY_LOCATION src = {.pResource = job->buffer,
@@ -5495,9 +5546,16 @@ static void xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_up
                 ID3D12GraphicsCommandList_ResourceBarrier(batch->list, 1, &scratch);
             }
         }
+        if (job->source)
+        {
+            job->status->compared |= job->captured && job->source->captured;
+            job->source->captured = job->captured;
+            if (job->captured) job->source->digest = job->digest;
+        }
+        if (!job->gpu_detile) __atomic_fetch_add(&dev->upload_tex_bytes, (LONG64)job->bytes, __ATOMIC_RELAXED);
         if (dump) WARN("TEX_EMIT f=%I64u res=%p %I64ux%u fmt=%u sub=%u\n",
                 dev->dbg_present_count, res, res->desc.Width, res->desc.Height, (UINT)res->desc.Format, job->sub);
-        job->status->copied = batch->recorded = true;
+        batch->recorded = true;
     }
     batch->count = 0;
     batch->cpu_bytes = 0;
@@ -5512,6 +5570,8 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
     const char *gpu_option = XS_GETENV("XS_GPU_DETILE");
     bool try_gpu = gpu_option && !strcmp(gpu_option, "1");
     static xs_copy_texture_uploads_fn copy_uploads;
+    static xs_copy_texture_span_fn copy_span;
+    static xg_copy_texture_rows_fn copy_rows;
     static INIT_ONCE copy_init = INIT_ONCE_STATIC_INIT;
     BOOL pending;
     UINT32 ti;
@@ -5520,11 +5580,20 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
     if (!dev || !host_cl || !texs || !count) return false;
     if (InitOnceBeginInitialize(&copy_init, 0, &pending, NULL) && pending)
     {
+        HMODULE xg = GetModuleHandleA("xg_xs.dll");
+
         copy_uploads = (xs_copy_texture_uploads_fn)GetProcAddress(GetModuleHandleW(L"wined3d.dll"),
                 "vkd3d_copy_texture_uploads");
+        if (xg)
+        {
+            copy_span = (void *)GetProcAddress(xg, "XGWineCopyTextureSpan");
+            copy_rows = (void *)GetProcAddress(xg, "XGWineCopyTextureRows");
+        }
         InitOnceComplete(&copy_init, 0, NULL);
     }
     batch.copy_uploads = copy_uploads;
+    batch.copy_span = copy_span;
+    batch.copy_rows = copy_rows;
     now_ms = GetTickCount64();
 
     for (ti = 0; ti < count; ++ti)
@@ -5532,11 +5601,15 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
         struct xs_resource *res = texs[ti].res;
         struct gameos_read_range ranges[64];
         bool whole_readable = texs[ti].whole_readable;
+        bool try_delta;
         D3D12_RESOURCE_DESC clean;
         UINT32 sub, first, end;
 
         if (!res || !res->host_res || !res->cpu_ptr || !res->xg_comp)
             continue;
+        if (res->uploaded_subres_mask != texs[ti].readable_mask || res->uploaded_subres_count != texs[ti].readable_count)
+            res->xg_upload_all_mips = false;
+        try_delta = res->last_upload_checksum && !res->xg_upload_all_mips;
         end = first = res->host_base_mip;
 
         if (res->host_base_mip > 0 && res->host_desc.Width)
@@ -5587,6 +5660,16 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
             row_size = xs_get_texture_upload_footprint(dev, &clean, &job);
             if (!job.bytes) continue;
 
+            /* Raw read-only views have no guest resource handle through
+             * which a copy or render can replace these host image contents. */
+            if (batch.copy_span && res->is_raw_placed && res->is_tiled
+                    && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    && !(res->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                    && res->xg_host_footprints && job.src_size >= 65536 && job.src_size < (2u << 20)
+                    && job.bytes < (2u << 20))
+                job.source = &res->xg_host_footprints[sub - res->host_base_mip];
+            job.try_delta = job.source && try_delta;
+
             /* Consume the dirty mark before any worker reads guest bytes.
              * A writer during packing can then request another upload. */
             if (!status[ti].started)
@@ -5615,7 +5698,6 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
                 status[ti].failed = true;
                 break;
             }
-            __atomic_fetch_add(&dev->upload_tex_bytes, (LONG64)job.bytes, __ATOMIC_RELAXED);
             job.footprint.Offset = aligned_off;
             job.mapped = chunk->ptr + aligned_off;
             job.buffer = chunk->buf;
@@ -5633,8 +5715,11 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
 
         if (status[ti].failed)
             xs_device_retry_placed_textures(dev, &texs[ti], 1);
-        else if (status[ti].copied)
+        else if (status[ti].refreshed)
         {
+            /* A texture that keeps changing every eligible mip gets the
+             * direct pack path until its readable mip set changes. */
+            if (status[ti].compared && !status[ti].unchanged) res->xg_upload_all_mips = true;
             res->last_upload_checksum = texs[ti].csum;
             res->uploaded_subres_mask = texs[ti].readable_mask;
             res->uploaded_subres_count = texs[ti].readable_count;
@@ -5655,7 +5740,11 @@ void xs_device_retry_placed_textures(struct xs_device *dev, const struct xs_dirt
     for (i = 0; i < count; ++i)
     {
         struct xs_resource *res = texs[i].res;
+        UINT32 sub;
         if (!res) continue;
+        if (res->xg_host_footprints)
+            for (sub = res->host_base_mip; sub < res->xg_sub_count; ++sub)
+                res->xg_host_footprints[sub - res->host_base_mip].captured = false;
         xs_resource_mark_cpu_dirty(res);
         if (res->is_raw_placed) xs_raw_enqueue_dirty_locked(dev, res);
     }

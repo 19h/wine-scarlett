@@ -998,6 +998,7 @@ struct xs_resource
     UINT32                    collect_gen;    /* collection that last took it as a candidate */
     struct xs_sparse_view    *sparse;
     struct xs_texture_footprint *xg_host_footprints; /* owned by the texture, populated under upload_lock */
+    bool                      xg_upload_all_mips;
 };
 
 static inline void xs_resource_mark_cpu_dirty(struct xs_resource *res)

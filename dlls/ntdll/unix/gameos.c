@@ -622,8 +622,10 @@ NTSTATUS WINAPI NtDirectGraphicsCall( ULONG code, void *in_buf, ULONG in_len,
         return gameos_copy_page_mappings( in_buf, in_len / 32 );
     case GAMEOS_COLLECT_WRITE_WATCH:
     case GAMEOS_COLLECT_PHYSICAL_WRITE_WATCH:
+    case GAMEOS_COLLECT_PHYSICAL_WRITE_PROBES:
         if (!in_buf || in_len != sizeof(struct gameos_watch_batch)) return STATUS_INVALID_PARAMETER;
-        return gameos_collect_write_watch( in_buf, code == GAMEOS_COLLECT_PHYSICAL_WRITE_WATCH );
+        return gameos_collect_write_watch( in_buf, code != GAMEOS_COLLECT_WRITE_WATCH,
+                code == GAMEOS_COLLECT_PHYSICAL_WRITE_PROBES );
     case GAMEOS_ACQUIRE_PHYSICAL_ALIAS:
     case GAMEOS_ACQUIRE_PHYSICAL_TILES:
     case GAMEOS_ACQUIRE_PHYSICAL_TILES_BY_FRAME:

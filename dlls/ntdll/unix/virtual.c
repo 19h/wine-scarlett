@@ -9516,12 +9516,44 @@ NTSTATUS gameos_query_grouped_watch_plan( struct gameos_watch_plan *plan, ULONG 
     return STATUS_SUCCESS;
 }
 
+struct gameos_watch_probe
+{
+    UINT32 count;
+    UINT64 pages[4];
+};
+
+#ifdef USE_UFFD_WRITEWATCH
+static void gameos_probe_dirty_pages( const struct gameos_watch_interval *iv,
+        const struct page_region *regions, int count, BOOL written_only, struct gameos_watch_probe *probe )
+{
+    UINT64 covered = iv->start;
+    UINT32 pages = 0;
+    int i;
+
+    for (i = 0; i < count && regions[i].start < iv->end; ++i)
+    {
+        UINT64 start = max( covered, regions[i].start ), end = min( iv->end, regions[i].end );
+
+        if (!written_only && start != covered) return;
+        if (regions[i].categories & PAGE_IS_WRITTEN)
+        {
+            if ((end - start) / page_size > ARRAY_SIZE(probe->pages) - pages) return;
+            for (; start < end; start += page_size) probe->pages[pages++] = start;
+        }
+        covered = end;
+        if (covered == iv->end) break;
+    }
+    if (written_only || covered == iv->end) probe->count = pages;
+}
+#endif
+
 /* Probe separated watches together without resetting any PTEs in the gaps.
  * Nearby intervals in one reservation can use the written-only query.
  * Across reservations, only a fully covered clean
  * WPALLOWED interval can skip the exact reset. */
-static void gameos_probe_clean_watches( const struct gameos_watch_batch *batch,
-        ULONG first, ULONG min_intervals, const UINT_PTR *allocations, BOOL *probe_clean )
+static void gameos_probe_watches( const struct gameos_watch_batch *batch,
+        ULONG first, ULONG min_intervals, const UINT_PTR *allocations, BOOL probe_writes,
+        struct gameos_watch_probe *probes )
 {
 #ifdef USE_UFFD_WRITEWATCH
     struct page_region regions[128];
@@ -9559,10 +9591,15 @@ static void gameos_probe_clean_watches( const struct gameos_watch_batch *batch,
         if (count < 0 || (short_span && arg.walk_end != arg.end)) continue;
         for (k = i; k < j; ++k)
         {
-            while (p < count && regions[p].end <= batch->intervals[k].start) ++p;
-            if (short_span) probe_clean[k] = p == count || regions[p].start >= batch->intervals[k].end;
-            else probe_clean[k] = p < count && regions[p].categories == PAGE_IS_WPALLOWED
-                    && regions[p].start <= batch->intervals[k].start && regions[p].end >= batch->intervals[k].end;
+            const struct gameos_watch_interval *iv = &batch->intervals[k];
+
+            while (p < count && regions[p].end <= iv->start) ++p;
+            if (short_span ? p == count || regions[p].start >= iv->end
+                    : p < count && regions[p].categories == PAGE_IS_WPALLOWED
+                    && regions[p].start <= iv->start && regions[p].end >= iv->end)
+                probes[k].count = 0;
+            else if (probe_writes)
+                gameos_probe_dirty_pages( iv, regions + p, count - p, short_span, &probes[k] );
         }
     }
 #endif
@@ -9573,13 +9610,14 @@ static void gameos_probe_clean_watches( const struct gameos_watch_batch *batch,
  * The ranges are validated under virtual_mutex; the kernel scans run outside it,
  * so that several threads can collect disjoint batches at once. A view changed
  * in between can only make its scan fail or report pages the caller rereads. */
-NTSTATUS gameos_collect_write_watch( struct gameos_watch_batch *batch, BOOL physical )
+NTSTATUS gameos_collect_write_watch( struct gameos_watch_batch *batch, BOOL physical, BOOL probe_writes )
 {
     ULONG i, used = 0, requested = batch->requested;
-    BOOL valid[ARRAY_SIZE(batch->intervals)], probe_clean[ARRAY_SIZE(batch->intervals)];
+    BOOL valid[ARRAY_SIZE(batch->intervals)];
+    struct gameos_watch_probe probes[ARRAY_SIZE(batch->intervals)];
     BOOL failed_scan = FALSE;
     UINT_PTR allocations[ARRAY_SIZE(batch->intervals)];
-    ULONG clean = 0;
+    ULONG clean = 0, retained = 0;
     const struct file_view *view = NULL;
     sigset_t sigset;
     batch->completed = 0;
@@ -9596,6 +9634,7 @@ NTSTATUS gameos_collect_write_watch( struct gameos_watch_batch *batch, BOOL phys
 
         valid[i] = FALSE;
         allocations[i] = 0;
+        probes[i].count = ~0u;
         if (iv->end <= iv->start || ((iv->start | iv->end) & page_mask)) continue;
         if (!view || iv->start < (UINT_PTR)view->base || iv->end > (UINT_PTR)view->base + view->size)
             view = find_view( base, size );
@@ -9607,7 +9646,6 @@ NTSTATUS gameos_collect_write_watch( struct gameos_watch_batch *batch, BOOL phys
         else valid[i] = is_write_watch_range( base, size );
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
-    memset( probe_clean, 0, sizeof(probe_clean) );
     for (i = 0; i < requested && used < ARRAY_SIZE(batch->pages); ++i)
     {
         struct gameos_watch_interval *iv = &batch->intervals[i];
@@ -9615,15 +9653,27 @@ NTSTATUS gameos_collect_write_watch( struct gameos_watch_batch *batch, BOOL phys
         SIZE_T size = iv->end - iv->start;
         ULONG_PTR count = ARRAY_SIZE(batch->pages) - used;
 
-        /* Use the first two exact queries as a sample. Dense batches
-         * can then skip the read-only scan entirely. */
-        if (i == 2 && (!batch->intervals[0].count || !batch->intervals[1].count))
-            gameos_probe_clean_watches( batch, i, physical ? 2 : 3, allocations, probe_clean );
-        iv->first = used;
-        if (probe_clean[i])
+        /* Sample with exact resets so old dirty PTEs do not keep the
+         * collector in read-only mode on a stream of large writes. */
+        if (i == 2)
         {
-            iv->count = 0;
-            ++clean;
+            if (!batch->intervals[0].count || !batch->intervals[1].count)
+                gameos_probe_watches( batch, i, physical ? 2 : 3, allocations, FALSE, probes );
+            else if (probe_writes && max( batch->intervals[0].count, batch->intervals[1].count )
+                    <= ARRAY_SIZE(probes[i].pages))
+                gameos_probe_watches( batch, i, 4, allocations, TRUE, probes );
+        }
+        iv->first = used;
+        if (probes[i].count < count)
+        {
+            iv->count = probes[i].count;
+            if (iv->count)
+            {
+                memcpy( batch->pages + used, probes[i].pages, iv->count * sizeof(*batch->pages) );
+                used += iv->count;
+                ++retained;
+            }
+            else ++clean;
         }
         else if (!valid[i]) iv->count = ~0u;
         else if (kernel_get_write_watches( base, size, (void **)&batch->pages[used], &count, TRUE ))
@@ -9639,6 +9689,7 @@ NTSTATUS gameos_collect_write_watch( struct gameos_watch_batch *batch, BOOL phys
     }
     batch->completed = i;
     if (clean) TRACE( "Kept %u of %u watches armed after a covering probe.\n", clean, i );
+    if (retained) TRACE( "Recorded %u dirty intervals without resetting their watches.\n", retained );
     /* Clean batches have nothing to publish. A failed reset can have
      * consumed writes, so it still needs the conservative journal path. */
     if ((used || failed_scan) && __atomic_load_n( &phys_pool.writes, __ATOMIC_ACQUIRE ))

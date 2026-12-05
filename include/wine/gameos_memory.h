@@ -32,6 +32,7 @@
 #define GAMEOS_VALIDATE_PHYSICAL_WATCHES 0x58530018u
 #define GAMEOS_REFRESH_PHYSICAL_TILES_BY_FRAME 0x58530019u
 #define GAMEOS_VALIDATE_PHYSICAL_WATCH_COVERAGE 0x5853001au
+#define GAMEOS_COLLECT_PHYSICAL_WRITE_PROBES 0x5853001bu
 #define GAMEOS_WATCH_GROUP_SIZE 128u
 #define GAMEOS_PHYSICAL_MAX_FRAMES 262144u
 /* Distinct from an aligned allocation base or zero (mixed/unknown). */
@@ -257,6 +258,10 @@ struct gameos_watch_batch
     struct gameos_watch_interval intervals[64];
     UINT64 pages[2048];
 };
+
+/* COLLECT_PHYSICAL_WRITE_PROBES also allows a read-only scan to report
+ * dirty pages. Those pages remain dirty in the kernel. Use this only
+ * when the physical journal and byte comparisons consume the results. */
 
 struct gameos_watch_range
 {

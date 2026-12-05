@@ -4288,11 +4288,13 @@ static bool xs_ww_reserve(UINT64 **pages, UINT32 *cap, UINT32 need)
 static void CALLBACK xs_ww_collect_proc(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
 {
     static LONG physical_probe_disabled;
+    static LONG journal_probe_disabled;
     struct xs_ww_collect *c = context;
     struct gameos_watch_batch batch;
     UINT64 *local = NULL;
     UINT32 nlocal, cap_local = 0;
     bool probe = c->journal_only && !ReadAcquire(&physical_probe_disabled);
+    bool journal_probe = c->journal_only && !ReadAcquire(&journal_probe_disabled);
 
     for (;;)
     {
@@ -4314,7 +4316,17 @@ static void CALLBACK xs_ww_collect_proc(PTP_CALLBACK_INSTANCE instance, void *co
                 batch.intervals[batch.requested].start = r == i ? cur : c->iv[r].start;
                 batch.intervals[batch.requested].end = c->iv[r].end;
             }
-            if (probe)
+            status = STATUS_NOT_SUPPORTED;
+            if (journal_probe)
+            {
+                status = c->call(GAMEOS_COLLECT_PHYSICAL_WRITE_PROBES, &batch, sizeof(batch), NULL, 0);
+                if (status == STATUS_NOT_SUPPORTED)
+                {
+                    InterlockedExchange(&journal_probe_disabled, 1);
+                    journal_probe = false;
+                }
+            }
+            if (status == STATUS_NOT_SUPPORTED && probe)
             {
                 status = c->call(GAMEOS_COLLECT_PHYSICAL_WRITE_WATCH, &batch, sizeof(batch), NULL, 0);
                 if (status == STATUS_NOT_SUPPORTED)
@@ -4323,7 +4335,7 @@ static void CALLBACK xs_ww_collect_proc(PTP_CALLBACK_INSTANCE instance, void *co
                     probe = false;
                 }
             }
-            if (!probe) status = c->call(GAMEOS_COLLECT_WRITE_WATCH, &batch, sizeof(batch), NULL, 0);
+            if (status == STATUS_NOT_SUPPORTED) status = c->call(GAMEOS_COLLECT_WRITE_WATCH, &batch, sizeof(batch), NULL, 0);
             if (status || !batch.completed)
             {
                 for (; i < hi; ++i) c->iv[i].count = ~0u;

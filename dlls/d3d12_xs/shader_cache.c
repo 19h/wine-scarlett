@@ -25,7 +25,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x5853434fu /* SDWA for every VOP1/VOP2 opcode, 24-bit mul_hi, dot4c, s_ashr_i64. */
+#define SHADER_CACHE_VERSION 0x58534350u /* Resolve descriptor table bases once per invocation. */
 #define MEM_CACHE_BUCKETS    1024u
 #define CACHE_DIR_CHARS (MAX_PATH - (ARRAY_SIZE(L"\\00000000000000000000000000000000.spv") - 1))
 

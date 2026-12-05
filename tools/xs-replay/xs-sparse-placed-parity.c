@@ -26,7 +26,7 @@ typedef HRESULT (WINAPI *signal_fn)(void *, void *, UINT64);
 enum { PAGE = 65536, WINDOW = 1024, PREFIX = PAGE - WINDOW / 2, PASSES = 10, POOL_FRAMES = 262144, BANK_TILES = 1024 };
 enum { CPU_PAGE = 4096, FALLBACK_WIDTH = 3 * CPU_PAGE + 3, RESULT_STRIDE = WINDOW + 16 };
 
-static int watch_timing(HMODULE dll, struct xs_device *device, HANDLE finished, bool remap, bool many_leases)
+static int watch_timing(HMODULE dll, struct xs_device *device, HANDLE finished, bool remap, bool many_leases, bool dense)
 {
     enum { FRAMES = 256, ALIASES = 4096, MEASURED = 64, WARMUP = 8, SAMPLES = 32,
             VIEWS = 512, REGION = 2 * 1024 * 1024 };
@@ -98,7 +98,12 @@ static int watch_timing(HMODULE dll, struct xs_device *device, HANDLE finished, 
             EXPECT(MapUserPhysicalPages(late_alias, 1, frames));
             *(UINT32 *)(late_alias + PAGE - CPU_PAGE) = pass;
         }
-        if (pass == 2)
+        if (dense)
+        {
+            for (i = 0; i < ALIASES; ++i)
+                *(UINT32 *)(aliases + (2 * i + 1) * PAGE - CPU_PAGE) = pass;
+        }
+        else if (pass == 2)
         {
             /* The contiguous source yields more dirty pages than one GameOS result. */
             for (i = 0; i < FRAMES * PAGE; i += CPU_PAGE) data[i] = 2;
@@ -122,7 +127,7 @@ static int watch_timing(HMODULE dll, struct xs_device *device, HANDLE finished, 
     }
     printf("%u scattered aliases, %u leases and %u fenced readbacks per pass, %.3f ms/submit%s\n",
             ALIASES, 1 + (many_leases ? VIEWS : 0), SAMPLES, 1000.0 * ticks / frequency.QuadPart / MEASURED,
-            remap ? " with unrelated remaps" : "");
+            dense ? " with every alias dirty" : remap ? " with unrelated remaps" : "");
     ID3D12Resource_Unmap(result, 0, NULL);
     ID3D12Resource_Release(result);
     IUnknown_Release((IUnknown *)list);
@@ -146,7 +151,8 @@ int main(int argc, char **argv)
     const bool wide = argc == 2 && !strcmp(argv[1], "--bank-boundary");
     const bool many_leases = argc == 2 && !strcmp(argv[1], "--watch-many-leases");
     const bool remap = many_leases || (argc == 2 && !strcmp(argv[1], "--watch-unrelated-remap"));
-    const bool timing = remap || (argc == 2 && !strcmp(argv[1], "--watch-timing"));
+    const bool dense = argc == 2 && !strcmp(argv[1], "--watch-dense");
+    const bool timing = remap || dense || (argc == 2 && !strcmp(argv[1], "--watch-timing"));
     const UINT32 first = wide ? BANK_TILES - 1 : 0;
     const UINT64 boundary = (UINT64)(first + 1) * PAGE;
     const ULONG_PTR physical_count = first + 3;
@@ -176,7 +182,7 @@ int main(int argc, char **argv)
     EXPECT(device->sparse);
     if (timing)
     {
-        int status = watch_timing(dll, device, finished, remap, many_leases);
+        int status = watch_timing(dll, device, finished, remap, many_leases, dense);
 
         IUnknown_Release((IUnknown *)device);
         CloseHandle(finished);

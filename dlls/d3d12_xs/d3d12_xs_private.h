@@ -913,6 +913,10 @@ struct xs_device
     volatile LONG64 texture_view_epoch; /* advances before any immutable texture view is retired */
     ID3D12PipelineState *indirect_batch_pso;
     UINT indirect_batch_source_size;
+    ID3D12CommandSignature *mesh_merge_signature;
+    HRESULT (CDECL *create_mesh_merge_root)(ID3D12Device *, const D3D12_ROOT_SIGNATURE_DESC *, ID3D12RootSignature **, UINT *);
+    HRESULT (CDECL *bind_mesh_merge)(ID3D12GraphicsCommandList *, UINT64, UINT64 *);
+    HRESULT (CDECL *set_mesh_merge_view)(ID3D12GraphicsCommandList *, UINT64, UINT, UINT64);
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);
@@ -1145,6 +1149,8 @@ struct xs_root_sig
     UINT64                      blob_hash;
     void                       *orig_blob;
     SIZE_T                      orig_blob_size;
+    ID3D12RootSignature        *mesh_merge_rs;
+    UINT                       mesh_merge_set, mesh_merge_srv, mesh_merge_dwords;
 };
 
 struct xs_shader_blob
@@ -1210,6 +1216,7 @@ struct xs_pso
     struct xs_pso                   *quad_variants[14];
     CRITICAL_SECTION                 compile_lock;
     bool                             indirect_read_only;
+    ID3D12PipelineState             *mesh_merge_pso;
 };
 C_ASSERT(offsetof(struct xs_pso, m_Packet) == 0x10);
 
@@ -1226,6 +1233,7 @@ struct xs_fence
 
 #define XS_INDIRECT_BATCH_RECORDS 64u
 #define XS_INDIRECT_BATCH_STRIDE 32u
+#define XS_MESH_MERGE_MAX_DWORDS 64u
 
 struct xs_indirect_job_table
 {
@@ -1424,6 +1432,17 @@ struct xs_cmd_list
     } ei_batch;
     UINT32                       indirect_observed_spacing;
     bool                         indirect_predicated;
+    struct
+    {
+        UINT32 *count, *records;
+        const struct xs_pso *pso;
+        const struct xs_indirect_job_table *job;
+        UINT first_slot;
+        UINT64 token;
+    } mesh_merge;
+    UINT64                       mesh_merge_tables;
+    UINT                         mesh_merge_heap_mask;
+    UINT                         mesh_merge_runs, mesh_merge_appended;
 };
 C_ASSERT(offsetof(struct xs_cmd_list, m_Type) == 0x10);
 C_ASSERT(offsetof(struct xs_cmd_list, m_InlineBlock) == 0x18);
@@ -1666,6 +1685,8 @@ void xs_desc_copy_simple(struct xs_device *dev, UINT count, D3D12_CPU_DESCRIPTOR
 HRESULT xs_cmd_queue_create(struct xs_device *dev, const D3D12_COMMAND_QUEUE_DESC *desc, REFIID riid, void **out);
 HRESULT xs_cmd_alloc_create(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE type, REFIID riid, void **out);
 struct xs_indirect_job_table *xs_cmd_alloc_indirect_table(struct xs_cmd_alloc *alloc, UINT64 *va);
+void *xs_cmd_alloc_indirect_upload(struct xs_cmd_alloc *alloc, UINT size, UINT64 *va,
+        ID3D12Resource **resource, UINT *offset);
 HRESULT xs_cmd_list_create(struct xs_device *dev, UINT node_mask, D3D12_COMMAND_LIST_TYPE type,
         struct xs_cmd_alloc *alloc, struct xs_pso *init_pso, REFIID riid, void **out);
 HRESULT xs_fence_create(struct xs_device *dev, UINT64 init_val, D3D12_FENCE_FLAGS flags, REFIID riid, void **out);

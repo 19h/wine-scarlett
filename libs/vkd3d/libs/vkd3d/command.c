@@ -2317,8 +2317,6 @@ static void d3d12_command_list_invalidate_root_parameters(struct d3d12_command_l
 {
     struct vkd3d_pipeline_bindings *bindings = &list->pipeline_bindings[bind_point];
 
-    if (bind_point == VKD3D_PIPELINE_BIND_POINT_GRAPHICS)
-        list->mesh_batch_set = VK_NULL_HANDLE;
     if (!bindings->root_signature)
         return;
 

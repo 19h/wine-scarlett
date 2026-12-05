@@ -36,9 +36,10 @@ struct gameos_read_range
     UINT64 readable; /* ~0 when regular VirtualQuery is required */
 };
 
-/* Optional proof for one readable-range query. The two process-local
- * sequence counters stay valid for the lifetime of Unix NTDLL. A cached
- * result is current while the maximum of the counters matches sequence. */
+/* Optional proof for one readable-range query. The region counter can
+ * cover one region or an adjacent pair. Both process-local counters stay
+ * valid for the lifetime of Unix NTDLL. A cached result is current while
+ * the maximum of the counters matches sequence. */
 struct gameos_read_epoch
 {
     UINT64 region_address;

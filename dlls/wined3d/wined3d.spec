@@ -373,6 +373,7 @@
 @ cdecl vkd3d_create_host_buffer(ptr ptr int64 ptr)
 @ cdecl vkd3d_create_instance(ptr ptr)
 @ cdecl vkd3d_create_root_signature_deserializer(ptr long ptr ptr)
+@ cdecl vkd3d_create_compute_root_signature(ptr ptr ptr)
 @ cdecl vkd3d_create_sparse_buffer(ptr int64 ptr ptr)
 @ cdecl vkd3d_create_sparse_buffer_window(ptr int64 int64 ptr ptr)
 @ cdecl vkd3d_supports_raw_buffer_srv_range(ptr int64 int64)

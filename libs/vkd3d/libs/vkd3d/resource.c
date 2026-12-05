@@ -2903,6 +2903,7 @@ struct descriptor_writes
     VkBufferView null_vk_buffer_view;
     VkDescriptorImageInfo vk_image_infos[VKD3D_DESCRIPTOR_WRITE_BUFFER_SIZE];
     VkDescriptorBufferInfo vk_buffer_infos[VKD3D_DESCRIPTOR_WRITE_REF_LIMIT];
+    VkBufferView vk_texel_buffer_views[VKD3D_DESCRIPTOR_WRITE_REF_LIMIT];
     VkWriteDescriptorSet vk_descriptor_writes[VKD3D_DESCRIPTOR_WRITE_BUFFER_SIZE];
     void *held_refs[VKD3D_DESCRIPTOR_WRITE_REF_LIMIT];
     unsigned int count;
@@ -3020,25 +3021,43 @@ static void d3d12_desc_write_vk_heap(struct d3d12_descriptor_heap *descriptor_he
     type = u.header->vk_descriptor_type;
     descriptor_set = &descriptor_heap->vk_descriptor_sets[vkd3d_vk_descriptor_set_index_from_vk_descriptor_type(type)];
 
-    if (type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && u.cb_desc->vk_cbv_info.buffer && i)
+    if (i)
     {
         VkWriteDescriptorSet *previous = &writes->vk_descriptor_writes[i - 1];
 
         if (previous->descriptorType == type && previous->dstSet == descriptor_set->vk_set
-                && previous->dstArrayElement == dst_array_element + 1 && previous->pBufferInfo->buffer)
+                && previous->dstArrayElement == dst_array_element + 1)
         {
-            VkDescriptorBufferInfo *info = &writes->vk_buffer_infos[ARRAY_SIZE(writes->vk_buffer_infos)
-                    - writes->held_ref_count];
+            unsigned int first = ARRAY_SIZE(writes->held_refs) - writes->held_ref_count;
 
             /* The dirty list visits these slots in reverse order. Prepend the
              * lower slot so the descriptor infos are in Vulkan array order. */
-            if (previous->descriptorCount == 1)
-                info[1] = *previous->pBufferInfo;
-            *info = u.cb_desc->vk_cbv_info;
-            previous->dstArrayElement = dst_array_element;
-            ++previous->descriptorCount;
-            previous->pBufferInfo = info;
-            return;
+            if (type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && u.cb_desc->vk_cbv_info.buffer
+                    && previous->pBufferInfo->buffer)
+            {
+                VkDescriptorBufferInfo *info = &writes->vk_buffer_infos[first];
+
+                if (previous->descriptorCount == 1)
+                    info[1] = *previous->pBufferInfo;
+                *info = u.cb_desc->vk_cbv_info;
+                previous->dstArrayElement = dst_array_element;
+                ++previous->descriptorCount;
+                previous->pBufferInfo = info;
+                return;
+            }
+            if (type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER && u.view->v.u.vk_buffer_view
+                    && *previous->pTexelBufferView)
+            {
+                VkBufferView *views = &writes->vk_texel_buffer_views[first];
+
+                if (previous->descriptorCount == 1)
+                    views[1] = *previous->pTexelBufferView;
+                *views = u.view->v.u.vk_buffer_view;
+                previous->dstArrayElement = dst_array_element;
+                ++previous->descriptorCount;
+                previous->pTexelBufferView = views;
+                return;
+            }
         }
     }
 

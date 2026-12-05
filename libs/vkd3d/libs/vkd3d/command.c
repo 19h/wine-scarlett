@@ -7411,8 +7411,8 @@ HRESULT vkd3d_copy_buffer_regions(ID3D12GraphicsCommandList *iface, ID3D12Resour
     return S_OK;
 }
 
-HRESULT vkd3d_copy_texture_uploads(ID3D12GraphicsCommandList *iface, unsigned int count,
-        const struct vkd3d_texture_upload_region *regions)
+HRESULT vkd3d_copy_texture_upload_rows(ID3D12GraphicsCommandList *iface, unsigned int count,
+        const struct vkd3d_texture_upload_region *regions, const unsigned int *destination_rows)
 {
     const struct vkd3d_vk_device_procs *vk_procs;
     VkImageMemoryBarrier barriers[VKD3D_TEXTURE_UPLOAD_BATCH_SIZE];
@@ -7434,10 +7434,13 @@ HRESULT vkd3d_copy_texture_uploads(ID3D12GraphicsCommandList *iface, unsigned in
     list = unsafe_impl_from_ID3D12CommandList((ID3D12CommandList *)iface);
     if (!list->is_recording || !count || count > ARRAY_SIZE(copies) || !regions)
         return E_INVALIDARG;
+    if (destination_rows && list->type != D3D12_COMMAND_LIST_TYPE_DIRECT)
+        return E_INVALIDARG;
 
     for (i = 0; i < count; ++i)
     {
         const struct vkd3d_texture_upload_region *region = &regions[i];
+        unsigned int dst_y = destination_rows ? destination_rows[i] : 0;
         bool new_dst = !i || region->dst != regions[i - 1].dst;
         bool new_src = !i || region->src != regions[i - 1].src;
 
@@ -7479,8 +7482,16 @@ HRESULT vkd3d_copy_texture_uploads(ID3D12GraphicsCommandList *iface, unsigned in
         if (region->footprint.Footprint.Format != dxgi_format || region->subresource >= subresources
                 || (!new_dst && region->subresource <= regions[i - 1].subresource) || src->heap == dst->heap)
             return E_INVALIDARG;
+        if (destination_rows)
+        {
+            unsigned int height = d3d12_resource_desc_get_height(&dst->desc, region->subresource % dst->desc.MipLevels);
+
+            if (dst_y >= height || dst_y % format->block_height || !region->footprint.Footprint.Height
+                    || region->footprint.Footprint.Height % format->block_height)
+                return E_INVALIDARG;
+        }
         vk_buffer_image_copy_from_d3d12(&copies[i], &region->footprint, region->subresource,
-                &dst->desc, format, NULL, 0, 0, 0);
+                &dst->desc, format, NULL, 0, dst_y, 0);
         copies[i].bufferOffset += src->buffer_offset;
         if (new_dst || new_src)
         {
@@ -7522,6 +7533,12 @@ HRESULT vkd3d_copy_texture_uploads(ID3D12GraphicsCommandList *iface, unsigned in
     TRACE("Copied %u texture subresources in %u commands with %u image transitions in each direction.\n",
             count, command_count, barrier_count);
     return S_OK;
+}
+
+HRESULT vkd3d_copy_texture_uploads(ID3D12GraphicsCommandList *iface, unsigned int count,
+        const struct vkd3d_texture_upload_region *regions)
+{
+    return vkd3d_copy_texture_upload_rows(iface, count, regions, NULL);
 }
 
 HRESULT vkd3d_publish_buffer_uploads(ID3D12GraphicsCommandList *iface, unsigned int count,

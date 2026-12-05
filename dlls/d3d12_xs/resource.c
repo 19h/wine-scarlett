@@ -5489,6 +5489,16 @@ struct xs_texture_upload_status
     bool started, refreshed, failed, compared, unchanged;
 };
 
+#define XS_TEXTURE_MAX_BANDS 16u
+
+struct xs_texture_band_history
+{
+    UINT64 pitch;
+    UINT32 rows, block_height, count;
+    bool captured;
+    struct xs_h128 digests[XS_TEXTURE_MAX_BANDS];
+};
+
 struct xs_texture_upload
 {
     struct xs_resource *res;
@@ -5497,11 +5507,12 @@ struct xs_texture_upload
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
     struct xs_texture_footprint *source;
     struct xs_h128 digest;
+    struct xs_h128 band_digests[XS_TEXTURE_MAX_BANDS];
     BYTE *mapped;
     UINT64 src_offset, src_size, bytes;
-    UINT32 sub, rows;
+    UINT32 sub, rows, dst_y;
     LONG rows_failed;
-    bool gpu_detile, copied, unchanged, captured, try_delta;
+    bool gpu_detile, copied, unchanged, captured, try_delta, try_bands, band_capture, partial;
 };
 
 struct xs_texture_footprint
@@ -5510,6 +5521,8 @@ struct xs_texture_footprint
     UINT64 row_size, bytes;
     UINT32 rows;
     struct xs_h128 digest;
+    struct xs_texture_band_history *bands;
+    bool no_bands;
     bool captured, unsupported;
 };
 
@@ -5536,6 +5549,8 @@ static UINT64 xs_get_texture_upload_footprint(struct xs_device *dev, const D3D12
 
 typedef HRESULT (__cdecl *xs_copy_texture_uploads_fn)(ID3D12GraphicsCommandList *, UINT,
         const struct vkd3d_texture_upload_region *);
+typedef HRESULT (__cdecl *xs_copy_texture_upload_rows_fn)(ID3D12GraphicsCommandList *, UINT,
+        const struct vkd3d_texture_upload_region *, const UINT *);
 typedef HRESULT (__cdecl *xs_copy_texture_span_fn)(void *, void *, UINT32, const void *, UINT64, UINT64, UINT32, UINT32);
 
 struct xs_texture_upload_batch
@@ -5544,7 +5559,10 @@ struct xs_texture_upload_batch
     struct xs_resource *target;
     D3D12_RESOURCE_STATES target_state;
     xs_copy_texture_uploads_fn copy_uploads;
+    xs_copy_texture_upload_rows_fn copy_upload_rows;
     xs_copy_texture_span_fn copy_span;
+    xg_get_texture_band_layout_fn get_bands;
+    xg_copy_texture_band_fn copy_band;
     xg_copy_texture_rows_fn copy_rows;
     struct xs_texture_upload jobs[VKD3D_TEXTURE_UPLOAD_BATCH_SIZE];
     UINT64 cpu_bytes;
@@ -5564,6 +5582,8 @@ struct xs_texture_pack
     struct xs_texture_pack_task tasks[VKD3D_TEXTURE_UPLOAD_BATCH_SIZE * XS_TEXTURE_PACK_WORKERS];
     xg_copy_texture_rows_fn copy_rows;
     xs_copy_texture_span_fn copy_span;
+    xg_get_texture_band_layout_fn get_bands;
+    xg_copy_texture_band_fn copy_band;
     SRWLOCK reserve_lock;
     UINT32 count;
     LONG next;
@@ -5610,55 +5630,160 @@ static bool xs_pack_texture_rows(xg_copy_texture_rows_fn copy_rows, struct xs_te
     return copied;
 }
 
+static bool xs_reserve_texture_snapshot(BYTE **snapshot, SIZE_T *capacity, SIZE_T bytes)
+{
+    if (*capacity < bytes)
+    {
+        BYTE *next = *snapshot ? HeapReAlloc(GetProcessHeap(), 0, *snapshot, bytes)
+                : HeapAlloc(GetProcessHeap(), 0, bytes);
+
+        if (!next) return false;
+        *snapshot = next;
+        *capacity = bytes;
+    }
+    return true;
+}
+
 static bool xs_pack_texture_span(xs_copy_texture_span_fn copy_span, struct xs_texture_upload *job,
         BYTE **snapshot, SIZE_T *capacity)
 {
     const BYTE *src = (const BYTE *)job->res->cpu_ptr + job->src_offset;
-    struct xs_texture_footprint *source = job->source;
 
-    if (*capacity < job->src_size)
-    {
-        BYTE *next = *snapshot ? HeapReAlloc(GetProcessHeap(), 0, *snapshot, job->src_size)
-                : HeapAlloc(GetProcessHeap(), 0, job->src_size);
-
-        if (!next) return false;
-        *snapshot = next;
-        *capacity = job->src_size;
-    }
+    if (!xs_reserve_texture_snapshot(snapshot, capacity, job->src_size)) return false;
     /* Detile the same immutable bytes the digest describes. A later guest
      * write can only affect the next comparison, including through an alias. */
     if (!xs_hash128_guarded(*snapshot, src, job->src_size, &job->digest)) return false;
     if (FAILED(copy_span(job->res->xg_comp, job->mapped, job->sub, *snapshot, job->src_offset,
             job->src_size, job->footprint.Footprint.RowPitch, job->rows)))
     {
-        source->unsupported = true;
+        job->source->unsupported = true;
         return false;
     }
     job->captured = true;
     return true;
 }
 
+static bool xs_ensure_texture_upload(struct xs_texture_pack *pack, struct xs_texture_upload *job)
+{
+    bool reserved;
+
+    if (job->mapped) return true;
+    /* The submit thread holds upload_lock and joins the workers before
+     * using the staging pool again. Serialize only their reservations. */
+    AcquireSRWLockExclusive(&pack->reserve_lock);
+    reserved = xs_reserve_texture_upload(pack->dev, job);
+    ReleaseSRWLockExclusive(&pack->reserve_lock);
+    return reserved;
+}
+
+static struct xs_texture_band_history *xs_texture_bands(struct xs_texture_pack *pack, struct xs_texture_upload *job)
+{
+    struct xs_texture_footprint *source = job->source;
+    struct xs_texture_band_history *bands;
+    UINT32 rows, block_height, count, group;
+    UINT64 pitch;
+
+    if (source->bands || source->no_bands) return source->bands;
+    if (FAILED(pack->get_bands(job->res->xg_comp, job->sub, job->src_offset, job->src_size, job->rows,
+            &rows, &block_height, &pitch)) || !rows || !block_height || !pitch
+            || job->footprint.Footprint.Height <= (UINT64)(job->rows - 1) * block_height
+            || job->footprint.Footprint.Height > (UINT64)job->rows * block_height
+            || (count = (job->rows - 1) / rows + 1) < 2)
+    {
+        source->no_bands = true;
+        return NULL;
+    }
+    /* Combine neighboring tile rows on tall mips to bound the history. */
+    group = (count - 1) / XS_TEXTURE_MAX_BANDS + 1;
+    if ((bands = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*bands))))
+    {
+        bands->pitch = pitch * group;
+        bands->rows = rows * group;
+        bands->block_height = block_height;
+        bands->count = (count - 1) / group + 1;
+        source->bands = bands;
+    }
+    return bands;
+}
+
+static bool xs_pack_texture_bands(struct xs_texture_pack *pack, struct xs_texture_upload *job,
+        const struct xs_texture_band_history *bands, BYTE **snapshot, SIZE_T *capacity)
+{
+    const BYTE *src = (const BYTE *)job->res->cpu_ptr + job->src_offset;
+    UINT32 i, first = 0, end = bands->count, first_row, end_row;
+    UINT64 offset, bytes;
+
+    if (bands->captured)
+    {
+        first = bands->count;
+        end = 0;
+        for (i = 0; i < bands->count; ++i)
+        {
+            struct xs_h128 digest;
+
+            offset = i * bands->pitch;
+            bytes = min(bands->pitch, job->src_size - offset);
+            if (!xs_hash128_guarded(NULL, src + offset, bytes, &digest)) return false;
+            if (digest.lo == bands->digests[i].lo && digest.hi == bands->digests[i].hi) continue;
+            first = min(first, i);
+            end = i + 1;
+        }
+        if (!end)
+        {
+            job->unchanged = true;
+            return true;
+        }
+        memcpy(job->band_digests, bands->digests, bands->count * sizeof(bands->digests[0]));
+    }
+
+    /* A single range keeps adjacent and separated changes in one image copy. */
+    offset = first * bands->pitch;
+    bytes = min(end * bands->pitch, job->src_size) - offset;
+    if (!xs_reserve_texture_snapshot(snapshot, capacity, bytes)) return false;
+    for (i = first; i < end; ++i)
+    {
+        UINT64 band = i * bands->pitch;
+
+        if (!xs_hash128_guarded(*snapshot + (band - offset), src + band,
+                min(bands->pitch, job->src_size - band), &job->band_digests[i])) return false;
+    }
+
+    first_row = first * bands->rows;
+    end_row = min(end * bands->rows, job->rows);
+    job->partial = first_row || end_row != job->rows;
+    if (job->partial)
+    {
+        job->dst_y = first_row * bands->block_height;
+        job->footprint.Footprint.Height = (end_row - first_row) * bands->block_height;
+        job->bytes -= (UINT64)(job->rows - (end_row - first_row)) * job->footprint.Footprint.RowPitch;
+    }
+    if (!xs_ensure_texture_upload(pack, job) || FAILED(pack->copy_band(job->res->xg_comp, job->mapped,
+            job->sub, *snapshot, job->src_offset + offset, bytes, job->footprint.Footprint.RowPitch,
+            first_row, end_row)))
+        return false;
+    job->band_capture = true;
+    return true;
+}
+
 static bool xs_pack_texture(struct xs_texture_pack *pack, struct xs_texture_upload *job,
         BYTE **snapshot, SIZE_T *capacity)
 {
+    struct xs_texture_band_history *bands = job->try_bands ? xs_texture_bands(pack, job) : NULL;
+
+    if (bands) return xs_pack_texture_bands(pack, job, bands, snapshot, capacity);
     if (!job->mapped)
     {
         const BYTE *src = (const BYTE *)job->res->cpu_ptr + job->src_offset;
-        bool reserved;
 
-        if (xs_hash128_guarded(NULL, src, job->src_size, &job->digest)
+        if ((!job->source->bands || !job->source->bands->captured)
+                && xs_hash128_guarded(NULL, src, job->src_size, &job->digest)
                 && job->source->digest.lo == job->digest.lo && job->source->digest.hi == job->digest.hi)
         {
             job->unchanged = true;
             return true;
         }
 
-        /* The submit thread holds upload_lock and joins the workers before
-         * using the staging pool again. Serialize only their reservations. */
-        AcquireSRWLockExclusive(&pack->reserve_lock);
-        reserved = xs_reserve_texture_upload(pack->dev, job);
-        ReleaseSRWLockExclusive(&pack->reserve_lock);
-        if (!reserved) return false;
+        if (!xs_ensure_texture_upload(pack, job)) return false;
     }
 
     return (job->try_delta && !job->source->unsupported
@@ -5711,6 +5836,8 @@ static void xs_texture_upload_target(struct xs_texture_upload_batch *batch, stru
 static bool xs_record_texture_regions(struct xs_texture_upload_batch *batch)
 {
     struct vkd3d_texture_upload_region regions[VKD3D_TEXTURE_UPLOAD_BATCH_SIZE];
+    UINT32 dst_rows[VKD3D_TEXTURE_UPLOAD_BATCH_SIZE];
+    bool partial = false;
     UINT32 i, count = 0;
 
     if (!batch->copy_uploads || batch->count < 2) return false;
@@ -5721,20 +5848,23 @@ static bool xs_record_texture_regions(struct xs_texture_upload_batch *batch)
 
         if (job->unchanged) continue;
         if (!job->copied || job->gpu_detile) return false;
+        partial |= job->partial;
+        dst_rows[count] = job->dst_y;
         /* These images own distinct host allocations even when their guest
          * bytes alias. The collector groups each texture's mips together. */
         regions[count++] = (struct vkd3d_texture_upload_region){res->host_res, job->buffer, job->footprint,
                 res->current_state, job->sub - res->host_base_mip};
     }
-    if (count < 2) return false;
+    if (count < 2 || (partial && !batch->copy_upload_rows)) return false;
     xs_texture_upload_target(batch, NULL);
-    return SUCCEEDED(batch->copy_uploads(batch->list, count, regions));
+    return SUCCEEDED(partial ? batch->copy_upload_rows(batch->list, count, regions, dst_rows)
+            : batch->copy_uploads(batch->list, count, regions));
 }
 
 static void xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_upload_batch *batch)
 {
     struct xs_texture_pack pack = {.dev = dev, .jobs = batch->jobs, .copy_span = batch->copy_span,
-            .reserve_lock = SRWLOCK_INIT};
+            .get_bands = batch->get_bands, .copy_band = batch->copy_band, .reserve_lock = SRWLOCK_INIT};
     PTP_WORK work = NULL;
     UINT32 i;
     bool batched, dump;
@@ -5747,7 +5877,7 @@ static void xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_up
         UINT32 part;
 
         if (job->gpu_detile) continue;
-        if (!job->mapped || !pack.copy_rows || !job->res->is_tiled
+        if (!job->mapped || job->try_bands || !pack.copy_rows || !job->res->is_tiled
                 || job->res->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
                 || job->rows < 64 || job->bytes < (2u << 20))
         {
@@ -5803,7 +5933,7 @@ static void xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_up
 
             if (job->gpu_detile) ID3D12GraphicsCommandList_ResourceBarrier(batch->list, 1, &scratch);
             xs_texture_upload_target(batch, res);
-            ID3D12GraphicsCommandList_CopyTextureRegion(batch->list, &dst, 0, 0, 0, &src, NULL);
+            ID3D12GraphicsCommandList_CopyTextureRegion(batch->list, &dst, 0, job->dst_y, 0, &src, NULL);
             if (job->gpu_detile)
             {
                 scratch.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -5813,9 +5943,16 @@ static void xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_up
         }
         if (job->source)
         {
-            job->status->compared |= job->captured && job->source->captured;
-            job->source->captured = job->captured;
+            job->status->compared |= (job->captured || job->band_capture) && job->source->captured;
+            job->status->unchanged |= job->partial;
+            job->source->captured = job->captured || job->band_capture;
             if (job->captured) job->source->digest = job->digest;
+            if (job->source->bands)
+            {
+                job->source->bands->captured = job->band_capture;
+                if (job->band_capture) memcpy(job->source->bands->digests, job->band_digests,
+                        job->source->bands->count * sizeof(job->band_digests[0]));
+            }
         }
         if (!job->gpu_detile) __atomic_fetch_add(&dev->upload_tex_bytes, (LONG64)job->bytes, __ATOMIC_RELAXED);
         if (dump) WARN("TEX_EMIT f=%I64u res=%p %I64ux%u fmt=%u sub=%u\n",
@@ -5835,30 +5972,42 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
     const char *gpu_option = XS_GETENV("XS_GPU_DETILE");
     bool try_gpu = gpu_option && !strcmp(gpu_option, "1");
     static xs_copy_texture_uploads_fn copy_uploads;
+    static xs_copy_texture_upload_rows_fn copy_upload_rows;
     static xs_copy_texture_span_fn copy_span;
     static xg_copy_texture_rows_fn copy_rows;
+    static xg_get_texture_band_layout_fn get_bands;
+    static xg_copy_texture_band_fn copy_band;
     static INIT_ONCE copy_init = INIT_ONCE_STATIC_INIT;
+    bool direct_uploads;
     BOOL pending;
     UINT32 ti;
     ULONGLONG now_ms;
 
     if (!dev || !host_cl || !texs || !count) return false;
+    direct_uploads = ID3D12GraphicsCommandList_GetType(host_cl) == D3D12_COMMAND_LIST_TYPE_DIRECT;
     if (InitOnceBeginInitialize(&copy_init, 0, &pending, NULL) && pending)
     {
         HMODULE xg = GetModuleHandleA("xg_xs.dll");
 
         copy_uploads = (xs_copy_texture_uploads_fn)GetProcAddress(GetModuleHandleW(L"wined3d.dll"),
                 "vkd3d_copy_texture_uploads");
+        copy_upload_rows = (xs_copy_texture_upload_rows_fn)GetProcAddress(GetModuleHandleW(L"wined3d.dll"),
+                "vkd3d_copy_texture_upload_rows");
         if (xg)
         {
             copy_span = (void *)GetProcAddress(xg, "XGWineCopyTextureSpan");
             copy_rows = (void *)GetProcAddress(xg, "XGWineCopyTextureRows");
+            get_bands = (void *)GetProcAddress(xg, "XGWineGetTextureBandLayout");
+            copy_band = (void *)GetProcAddress(xg, "XGWineCopyTextureBand");
         }
         InitOnceComplete(&copy_init, 0, NULL);
     }
     batch.copy_uploads = copy_uploads;
+    batch.copy_upload_rows = copy_upload_rows;
     batch.copy_span = copy_span;
     batch.copy_rows = copy_rows;
+    batch.get_bands = get_bands;
+    batch.copy_band = copy_band;
     now_ms = GetTickCount64();
 
     for (ti = 0; ti < count; ++ti)
@@ -5886,7 +6035,8 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
             xs_sanitize_resource_desc(&res->desc, &clean, NULL, NULL);
             if (!clean.MipLevels) clean.MipLevels = (UINT16)res->xg_mips;
         }
-        if (!res->xg_host_footprints && res->xg_sub_count > res->host_base_mip + 1)
+        if (!res->xg_host_footprints && (res->xg_sub_count > res->host_base_mip + 1
+                || (res->xg_sub_count > res->host_base_mip && res->is_raw_placed && res->is_tiled && get_bands)))
             res->xg_host_footprints = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
                     (res->xg_sub_count - res->host_base_mip) * sizeof(*res->xg_host_footprints));
 
@@ -5933,6 +6083,7 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
                     && job.bytes < (2u << 20))
                 job.source = &res->xg_host_footprints[sub - res->host_base_mip];
             job.try_delta = job.source && try_delta;
+            job.try_bands = job.try_delta && job.rows && get_bands && copy_band && direct_uploads;
 
             /* Consume the dirty mark before any worker reads guest bytes.
              * A writer during packing can then request another upload. */
@@ -6006,7 +6157,12 @@ void xs_device_retry_placed_textures(struct xs_device *dev, const struct xs_dirt
         if (!res) continue;
         if (res->xg_host_footprints)
             for (sub = res->host_base_mip; sub < res->xg_sub_count; ++sub)
-                res->xg_host_footprints[sub - res->host_base_mip].captured = false;
+            {
+                struct xs_texture_footprint *source = &res->xg_host_footprints[sub - res->host_base_mip];
+
+                source->captured = false;
+                if (source->bands) source->bands->captured = false;
+            }
         xs_resource_mark_cpu_dirty(res);
         if (res->is_raw_placed) xs_raw_enqueue_dirty_locked(dev, res);
     }
@@ -6898,7 +7054,18 @@ static void xs_resource_free_body(struct xs_resource *r, bool release_dev)
     }
     if (r->xg_sub_off) HeapFree(GetProcessHeap(), 0, r->xg_sub_off);
     if (r->xg_sub_len) HeapFree(GetProcessHeap(), 0, r->xg_sub_len);
-    if (r->xg_host_footprints) HeapFree(GetProcessHeap(), 0, r->xg_host_footprints);
+    if (r->xg_host_footprints)
+    {
+        UINT32 sub;
+
+        for (sub = r->host_base_mip; sub < r->xg_sub_count; ++sub)
+        {
+            struct xs_texture_band_history *bands = r->xg_host_footprints[sub - r->host_base_mip].bands;
+
+            if (bands) HeapFree(GetProcessHeap(), 0, bands);
+        }
+        HeapFree(GetProcessHeap(), 0, r->xg_host_footprints);
+    }
     if (r->sparse) xs_sparse_detach(r->dev, r->sparse);
     if (r->upload_res)
     {

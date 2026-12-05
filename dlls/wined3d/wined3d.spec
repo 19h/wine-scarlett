@@ -366,6 +366,7 @@
 @ cdecl vkd3d_acquire_vk_queue(ptr)
 @ cdecl vkd3d_copy_buffer_regions(ptr ptr ptr long ptr)
 @ cdecl vkd3d_copy_texture_uploads(ptr long ptr)
+@ cdecl vkd3d_copy_texture_upload_rows(ptr long ptr ptr)
 @ cdecl vkd3d_publish_buffer_uploads(ptr long ptr)
 @ cdecl vkd3d_zero_buffer_ranges(ptr long ptr ptr int64)
 @ cdecl vkd3d_create_device(ptr ptr ptr)

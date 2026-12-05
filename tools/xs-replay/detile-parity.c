@@ -30,6 +30,7 @@ typedef HRESULT (__cdecl *create_comp_fn)(const void *, void **);
 typedef ULONG (__cdecl *release_comp_fn)(void *);
 typedef HRESULT (__cdecl *layout_fn)(void *, XG_RESOURCE_LAYOUT *);
 typedef HRESULT (__cdecl *tile_fn)(void *, void *, UINT32, UINT32, const void *, UINT32, UINT32);
+typedef UINT64 (__cdecl *texel_offset_fn)(void *, UINT32, UINT32, UINT64, UINT32, UINT32, UINT32, UINT32 *);
 
 static int initialize_placed_images(struct xs_cmd_queue *queue, struct xs_cmd_list *list,
         struct xs_cmd_alloc *allocator, ID3D12Fence *fence, HANDLE finished)
@@ -54,23 +55,25 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
     static const D3D12_RESOURCE_STATES states[] = {D3D12_RESOURCE_STATE_COPY_SOURCE,
             D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST};
     const bool mip_updates = !strcmp(mode, "--resident-mips");
-    const bool burst = !strcmp(mode, "--raw-upload-burst");
-    const bool raw_partial = burst || !strcmp(mode, "--raw-mip-updates") || !strcmp(mode, "--raw-xor-updates");
+    const bool raw_bands = !strncmp(mode, "--raw-band-", 11);
+    const bool burst = !strcmp(mode, "--raw-upload-burst") || !strcmp(mode, "--raw-band-burst");
+    const bool raw_partial = raw_bands || burst || !strcmp(mode, "--raw-mip-updates") || !strcmp(mode, "--raw-xor-updates");
     const bool raw = raw_partial || !strcmp(mode, "--raw-all-mips");
     const bool small_mips = !strcmp(mode, "--small-mips");
     const bool mixed_states = !strcmp(mode, "--mixed-mips");
     const bool large = !strncmp(mode, "--large-", 8);
-    const bool bc3 = !strcmp(mode, "--large-bc3");
-    const UINT texture_count = large ? 1 : small_mips ? SMALL_TEXTURES : TEXTURES;
+    const bool bc3 = !strcmp(mode, "--large-bc3") || !strcmp(mode, "--raw-band-bc3");
+    const UINT texture_count = large ? 1 : small_mips ? SMALL_TEXTURES : bc3 ? 4 : TEXTURES;
     const UINT list_count = burst ? BURST : 1;
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
     const D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1 };
     const D3D12_RESOURCE_DESC guest = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            .Width = bc3 ? 4093 : large ? 2047 : small_mips ? 63 : 511,
-            .Height = bc3 ? 2051 : large ? 1031 : small_mips ? 33 : 257,
+            .Width = bc3 ? (raw ? 509 : 4093) : large ? 2047 : small_mips ? 63 : 511,
+            .Height = bc3 ? (raw ? 1027 : 2051) : large ? 1031 : small_mips ? 33 : 257,
             .DepthOrArraySize = mip_updates || raw ? SLICES : 1, .MipLevels = MIPS,
             .Format = bc3 ? DXGI_FORMAT_BC3_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc.Count = 1,
-            .Layout = !strcmp(mode, "--large-xor") || !strcmp(mode, "--raw-xor-updates") ? 0x119 : 0x105};
+            .Layout = !strcmp(mode, "--large-xor") || !strcmp(mode, "--raw-xor-updates")
+                    || !strcmp(mode, "--raw-band-xor") ? 0x119 : 0x105};
     D3D12_RESOURCE_DESC host = guest, buffer = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Height = 1,
             .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[MIPS * SLICES];
@@ -141,6 +144,19 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
     }
     if (mip_updates) queue->detile_failed_recording = true;
     if (initialize_placed_images(queue, list, allocator, fence, finished)) return 5;
+    if (raw_bands)
+    {
+        xg_get_texture_band_layout_fn get_bands = (void *)GetProcAddress(xg, "XGWineGetTextureBandLayout");
+        const XG_PLANE_LAYOUT *plane = &layout.Plane[0];
+        const XG_MIPLEVEL_LAYOUT *mip = &plane->MipLayout[0];
+        UINT32 band_rows = 0, block_height = 0;
+        UINT64 band_bytes = 0;
+
+        if (get_bands && SUCCEEDED(get_bands(computer, 0, plane->BaseOffsetBytes + mip->OffsetBytes,
+                mip->Slice2DSizeBytes, rows[0], &band_rows, &block_height, &band_bytes)))
+            printf("Mip zero has %u block rows, %u rows per band, %u texels per block row and %I64u bytes per band.\n",
+                    rows[0], band_rows, block_height, band_bytes);
+    }
     lists[0] = list;
     for (slot = 0; slot < list_count; ++slot)
     {
@@ -211,7 +227,18 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
                 BYTE *base = linear + i * stride + footprints[sub].Offset;
                 UINT pitch = footprints[sub].Footprint.RowPitch;
 
-                if ((mip_updates || raw_partial) && pass && sub % MIPS != 1) continue;
+                if ((mip_updates || raw_partial) && pass && sub % MIPS != (raw_bands ? 0 : 1)) continue;
+                if (raw_bands && pass)
+                {
+                    UINT64 offset;
+
+                    row = i % 2 ? rows[sub] - 1 : rows[sub] / 2;
+                    offset = METHOD(computer, 6, texel_offset_fn)(computer, 0, sub % MIPS, 0, row, sub / MIPS, 0, NULL);
+                    if (offset >= guest_size) return 4;
+                    base[row * pitch] ^= update;
+                    tiled[i][offset] ^= update;
+                    continue;
+                }
                 for (row = 0; row < rows[sub]; ++row)
                 {
                     if (pass) base[row * pitch] ^= update;
@@ -256,8 +283,9 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
                         const BYTE *actual = output + check % list_count * pass_stride + offset;
                         bool different;
 
-                        /* Each queued pass tags the first byte of every row in mip 1. */
-                        if (delta && sub % MIPS == 1)
+                        /* Each queued pass tags either one row in mip zero or every row in mip one. */
+                        if (delta && sub % MIPS == (raw_bands ? 0 : 1)
+                                && (!raw_bands || row == (i % 2 ? rows[sub] - 1 : rows[sub] / 2)))
                             different = actual[0] != (expected[0] ^ delta)
                                     || memcmp(expected + 1, actual + 1, row_size[sub] - 1);
                         else
@@ -325,7 +353,8 @@ int main(int argc, char **argv)
     if (!dll || !xg || !finished) return 2;
     if (argc == 2 && (!strcmp(argv[1], "--batch") || !strcmp(argv[1], "--resident-mips") || !strcmp(argv[1], "--small-mips")
             || !strcmp(argv[1], "--raw-mip-updates") || !strcmp(argv[1], "--raw-xor-updates") || !strcmp(argv[1], "--raw-all-mips")
-            || !strcmp(argv[1], "--raw-upload-burst")
+            || !strcmp(argv[1], "--raw-upload-burst") || !strcmp(argv[1], "--raw-band-updates")
+            || !strcmp(argv[1], "--raw-band-burst") || !strcmp(argv[1], "--raw-band-xor") || !strcmp(argv[1], "--raw-band-bc3")
             || !strcmp(argv[1], "--mixed-mips")
             || !strcmp(argv[1], "--large-rgba8") || !strcmp(argv[1], "--large-xor") || !strcmp(argv[1], "--large-bc3")))
     {

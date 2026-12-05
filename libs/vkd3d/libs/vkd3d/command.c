@@ -4699,6 +4699,47 @@ static unsigned int d3d12_find_ds_multiplanar_transition(const D3D12_RESOURCE_BA
     return 0;
 }
 
+static bool d3d12_command_list_batch_uav_indirect_barriers(struct d3d12_command_list *list,
+        const D3D12_RESOURCE_BARRIER *barriers)
+{
+    const D3D12_RESOURCE_TRANSITION_BARRIER *transition = &barriers[1].u.Transition;
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    const struct vkd3d_vulkan_info *vk_info = &list->device->vk_info;
+    VkBufferMemoryBarrier buffer = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    VkMemoryBarrier memory = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    VkPipelineStageFlags shader_stages, indirect_stages;
+    struct d3d12_resource *resource;
+
+    if (barriers[0].Type != D3D12_RESOURCE_BARRIER_TYPE_UAV || barriers[0].u.UAV.pResource
+            || barriers[1].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION
+            || barriers[0].Flags || barriers[1].Flags
+            || transition->StateBefore != D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+            || transition->StateAfter != D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+            || transition->Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+            || !(resource = unsafe_impl_from_ID3D12Resource(transition->pResource))
+            || !d3d12_resource_is_buffer(resource) || (resource->flags & VKD3D_RESOURCE_SPARSE_BUFFER))
+        return false;
+
+    vk_barrier_parameters_from_d3d12_resource_state(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 0,
+            NULL, list->vk_queue_flags, vk_info, &memory.srcAccessMask, &shader_stages, NULL, list->device);
+    memory.dstAccessMask = memory.srcAccessMask;
+    vk_barrier_parameters_from_d3d12_resource_state(D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, 0,
+            resource, list->vk_queue_flags, vk_info, &buffer.srcAccessMask, &indirect_stages, NULL, list->device);
+    buffer.dstAccessMask = memory.dstAccessMask;
+    buffer.srcQueueFamilyIndex = buffer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    buffer.buffer = resource->u.vk_buffer;
+    buffer.size = VK_WHOLE_SIZE;
+
+    /* Both dependencies target the same shader stages and there is no
+     * intervening access or image layout transition. Keep the memory
+     * dependency global and the indirect dependency scoped to the buffer. */
+    TRACE("Combining global UAV and indirect buffer dependencies on list %p.\n", list);
+    d3d12_command_list_track_resource_usage(list, resource);
+    VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, shader_stages | indirect_stages,
+            shader_stages, 0, 1, &memory, 1, &buffer, 0, NULL));
+    return true;
+}
+
 static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(ID3D12GraphicsCommandList6 *iface,
         UINT barrier_count, const D3D12_RESOURCE_BARRIER *barriers)
 {
@@ -4715,6 +4756,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(ID3D12GraphicsC
     vk_info = &list->device->vk_info;
 
     d3d12_command_list_end_current_render_pass(list);
+
+    if (barrier_count == 2 && d3d12_command_list_batch_uav_indirect_barriers(list, barriers))
+        return;
 
     for (i = 0; i < barrier_count; ++i)
     {

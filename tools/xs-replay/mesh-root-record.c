@@ -72,22 +72,58 @@ static D3D12_SHADER_BYTECODE read_shader(const char *path, UINT set)
     return shader;
 }
 
+static int time_view_recording(ID3D12GraphicsCommandList6 *list, ID3D12CommandAllocator *allocator,
+        ID3D12RootSignature *root, bind_batch_fn bind_batch, set_view_fn set_view,
+        ID3D12Resource *records, ID3D12Resource *const *root_buffers)
+{
+    const UINT batch_count = 64, passes = 128, warmup = 4;
+    UINT64 va = ID3D12Resource_GetGPUVirtualAddress(records), views[2];
+    LARGE_INTEGER start, end, frequency;
+    LONGLONG ticks = 0;
+    UINT64 token;
+
+    for (unsigned i = 0; i < ARRAYSIZE(views); ++i)
+        views[i] = ID3D12Resource_GetGPUVirtualAddress(root_buffers[i]) + 256;
+    EXPECT(QueryPerformanceFrequency(&frequency));
+    for (unsigned pass = 0; pass < warmup + passes; ++pass)
+    {
+        ID3D12GraphicsCommandList6_SetGraphicsRootSignature(list, root);
+        QueryPerformanceCounter(&start);
+        for (unsigned i = 0; i < batch_count; ++i)
+        {
+            CHECK(bind_batch((ID3D12GraphicsCommandList *)list, va, &token));
+            for (unsigned slot = 0; slot < WINE_D3D12_MESH_BATCH_VIEW_COUNT; ++slot)
+                CHECK(set_view((ID3D12GraphicsCommandList *)list, token, slot, views[slot % ARRAYSIZE(views)]));
+        }
+        CHECK(ID3D12GraphicsCommandList6_Close(list));
+        QueryPerformanceCounter(&end);
+        if (pass >= warmup) ticks += end.QuadPart - start.QuadPart;
+        CHECK(ID3D12CommandAllocator_Reset(allocator));
+        CHECK(ID3D12GraphicsCommandList6_Reset(list, allocator, NULL));
+    }
+    printf("Recorded and closed %u batches of %u views in %.3f ms\n", passes * batch_count,
+            WINE_D3D12_MESH_BATCH_VIEW_COUNT, (double)ticks * 1000 / frequency.QuadPart);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
-    const UINT32 colours[] = {0xff0000ff, 0xff00ff00};
+    const UINT32 colours[] = {0xff0000ff, 0xff00ff00, 0xffff0000};
     const D3D12_STATIC_SAMPLER_DESC sampler = {D3D12_FILTER_MIN_MAG_MIP_POINT,
         D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
         0.0f, 1, D3D12_COMPARISON_FUNC_ALWAYS, D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
         0.0f, 1000.0f, 0, 0, D3D12_SHADER_VISIBILITY_PIXEL};
     const D3D12_ROOT_PARAMETER params[] = {{.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV},
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants = {0, 0, 2}}};
-    const bool guest = argc == 6 && (!strcmp(argv[3], "--guest") || !strcmp(argv[3], "--guest-split")
-            || !strcmp(argv[3], "--guest-control"));
+    const bool full = argc == 6 && !strcmp(argv[3], "--guest-full");
+    const bool guest = full || (argc == 6 && (!strcmp(argv[3], "--guest") || !strcmp(argv[3], "--guest-split")
+            || !strcmp(argv[3], "--guest-control")));
     const bool split = guest && !strcmp(argv[3], "--guest-split");
     const bool control = guest && !strcmp(argv[3], "--guest-control");
     const bool captured = argc == 5 && !strcmp(argv[4], "--materialize");
     const bool translated = guest || (argc == 4 && !strcmp(argv[3], "--translated"));
     const bool unsupported = argc == 4 && !strcmp(argv[3], "--unsupported");
+    const bool time_views = argc == 4 && !strcmp(argv[3], "--time-views");
     const D3D12_ROOT_SIGNATURE_DESC sig = {translated ? ARRAYSIZE(params) : 0, params, 1, &sampler};
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
@@ -97,7 +133,7 @@ int main(int argc, char **argv)
     const D3D12_HEAP_PROPERTIES up = {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1};
     const D3D12_HEAP_PROPERTIES gpu = {D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1};
     const D3D12_HEAP_PROPERTIES rb = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
-    D3D12_RESOURCE_DESC buffer = {D3D12_RESOURCE_DIMENSION_BUFFER, 0, 1024, 1, 1, 1, 0, {1, 0},
+    D3D12_RESOURCE_DESC buffer = {D3D12_RESOURCE_DIMENSION_BUFFER, 0, full ? 2048 : 1024, 1, 1, 1, 0, {1, 0},
         D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     const D3D12_RESOURCE_DESC image = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 4, 2, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM,
         {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
@@ -158,7 +194,7 @@ int main(int argc, char **argv)
     UINT set;
     UINT32 *words, *mapped;
 
-    EXPECT((argc == 3 || translated || unsupported || captured) && xs && event);
+    EXPECT((argc == 3 || translated || unsupported || captured || time_views) && xs && event);
     CHECK(((device_fn)GetProcAddress(xs, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&scarlett));
     device = scarlett->host_dev;
@@ -274,8 +310,20 @@ int main(int argc, char **argv)
     }
     else mapped[2] = 1;
     mapped[64] = mapped[65] = mapped[66] = 1;
-    mapped[70] = mapped[71] = mapped[72] = 1;
-    mapped[128] = 1;
+    if (full)
+    {
+        /* Slots 63 and 64 fall on opposite sides of the 64-record limit. */
+        for (unsigned i = 1; i < 65; ++i)
+        {
+            mapped[64 + 6 * i] = i >= 63;
+            mapped[65 + 6 * i] = mapped[66 + 6 * i] = 1;
+        }
+    }
+    else
+    {
+        mapped[70] = mapped[71] = mapped[72] = 1;
+        mapped[128] = 1;
+    }
     for (unsigned i = 0; i < 2; ++i)
     {
         if (guest)
@@ -296,8 +344,14 @@ int main(int argc, char **argv)
             words[67 + 4 * i] = 0;
             words[68 + 4 * i] = 0x3f800000;
         }
+        if (full && i == 1)
+        {
+            words[73] = words[74] = 0;
+            words[75] = words[76] = 0x3f800000;
+        }
         ID3D12Resource_Unmap(root_buffers[i], 0, NULL);
     }
+    if (time_views) return time_view_recording(list, allocator, root, bind_batch, set_view, records, root_buffers);
     CHECK(ID3D12Device2_CreateDescriptorHeap(device, &heap_desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&rtv_heap));
     CHECK(ID3D12Device2_CreateCommandSignature(device, &indirect_desc, NULL,
             &signature_iid, (void **)&indirect));
@@ -312,20 +366,22 @@ int main(int argc, char **argv)
     va = ID3D12Resource_GetGPUVirtualAddress(records);
     if (guest)
     {
-        static const UINT32 constants[][2] = {{0, 4}, {1, 20}};
+        static const UINT32 constants[][2] = {{0, 4}, {1, 20}, {1, 36}};
 
         METHOD(guest_list, 25, set_root_fn)(guest_list, &guest_pso);
-        for (unsigned i = 0; i < 2; ++i)
+        for (unsigned i = 0; i < (full ? 65u : 2u); ++i)
         {
+            unsigned colour = full ? (i == 64 ? 2 : i == 63 ? 1 : 0) : i;
+
             if (split && i) METHOD(guest_list, 22, set_scissor_fn)(guest_list, 1, &half);
-            METHOD(guest_list, 40, set_constants_fn)(guest_list, 1, 2, constants[i], 0);
-            METHOD(guest_list, 44, set_srv_fn)(guest_list, 0, guest_buffers[i]->xbox_va + 256);
+            METHOD(guest_list, 40, set_constants_fn)(guest_list, 1, 2, constants[colour], 0);
+            METHOD(guest_list, 44, set_srv_fn)(guest_list, 0, guest_buffers[!!colour]->xbox_va + 256);
             METHOD(guest_list, 61, indirect_fn)(guest_list, guest_indirect, 1, guest_records, 256 + i * 24, NULL, 0);
         }
         printf("Scarlett recorded %u counted draws and %u appends\n", guest_list->mesh_merge_runs, guest_list->mesh_merge_appended);
-        EXPECT(guest_list->mesh_merge_runs == (control ? 0 : split ? 2 : 1));
-        EXPECT(guest_list->mesh_merge_appended == (!control && !split));
-        if (!control) EXPECT(*guest_list->mesh_merge.count == (split ? 1 : 2));
+        EXPECT(guest_list->mesh_merge_runs == (control ? 0 : split || full ? 2 : 1));
+        EXPECT(guest_list->mesh_merge_appended == (full ? 63 : (!control && !split)));
+        if (!control) EXPECT(*guest_list->mesh_merge.count == (split || full ? 1 : 2));
         transition.Transition.pResource = guest_list->indirect_scratch;
         transition.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         transition.Transition.StateBefore = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
@@ -338,6 +394,8 @@ int main(int argc, char **argv)
     {
         CHECK(bind_batch((ID3D12GraphicsCommandList *)list, va, &token));
         ID3D12GraphicsCommandList6_ExecuteIndirect(list, indirect, 3, records, 256, records, 512);
+        CHECK(set_view((ID3D12GraphicsCommandList *)list, token, 2, va));
+        EXPECT(bind_batch((ID3D12GraphicsCommandList *)list, va + 1, &replacement) == E_INVALIDARG && !replacement);
         for (unsigned i = 0; i < 2; ++i)
             CHECK(set_view((ID3D12GraphicsCommandList *)list, token, 2 * i,
                     ID3D12Resource_GetGPUVirtualAddress(root_buffers[i]) + 256));
@@ -358,20 +416,31 @@ int main(int argc, char **argv)
     ID3D12GraphicsCommandList6_ResourceBarrier(list, 1, &transition);
     CHECK(ID3D12GraphicsCommandList6_Close(list));
     if (!guest) EXPECT(set_view((ID3D12GraphicsCommandList *)list, replacement, 0, va) == E_INVALIDARG);
-    for (unsigned i = 0; i < (guest ? 2u : translated ? 3u : 2u); ++i)
+    for (unsigned i = 0; i < ((full || (translated && !guest)) ? 3u : 2u); ++i)
     {
-        mapped[128] = i == 1 ? 1 : 3;
-        if (guest) mapped[70] = !i;
-        if (i == 2) mapped[5] = 1024;
+        UINT32 right = full ? (i == 2 ? 0 : colours[2 - i]) : (i ? 0 : colours[1]);
+
+        if (full)
+        {
+            mapped[64 + 6 * 63] = i < 2;
+            mapped[64 + 6 * 64] = !i;
+        }
+        else
+        {
+            mapped[128] = i == 1 ? 1 : 3;
+            if (guest) mapped[70] = !i;
+            if (i == 2) mapped[5] = 1024;
+        }
         ID3D12CommandQueue_ExecuteCommandLists(queue, 1, (ID3D12CommandList *const *)&list);
         CHECK(ID3D12CommandQueue_Signal(queue, fence, i + 1));
         CHECK(ID3D12Fence_SetEventOnCompletion(fence, i + 1, event));
         EXPECT(WaitForSingleObject(event, 5000) == WAIT_OBJECT_0);
         CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&words));
-        printf("Mesh draw count %u yielded %#x and %#x\n", mapped[128], words[0], words[3]);
-        if (guest) EXPECT(words[128] == 1 && words[129] == 1 && words[130] == 1 && words[136] == !i);
-        EXPECT(words[0] == colours[0] && words[3] == (i ? 0 : colours[1]));
-        if (guest) EXPECT(words[64] == colours[0] && words[67] == (!i && !split ? colours[1] : 0));
+        printf("Mesh submission %u yielded %#x and %#x\n", i + 1, words[0], words[3]);
+        if (guest) EXPECT(words[128] == 1 && words[129] == 1 && words[130] == 1
+                && words[136] == (!i && !full));
+        EXPECT(words[0] == colours[0] && words[3] == right);
+        if (guest) EXPECT(words[64] == colours[0] && words[67] == (split ? 0 : right));
         ID3D12Resource_Unmap(readback, 0, NULL);
     }
     CHECK(ID3D12CommandAllocator_Reset(allocator));

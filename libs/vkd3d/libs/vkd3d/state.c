@@ -1631,7 +1631,8 @@ static HRESULT d3d12_root_signature_init_mesh_batch(struct d3d12_root_signature 
     };
     const VkDescriptorBindingFlags flags[] =
     {
-        VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, 0,
+        VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
+        VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
     };
     const VkDescriptorSetLayoutBindingFlagsCreateInfo binding_info =
     {

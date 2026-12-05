@@ -36,6 +36,7 @@
 
 #include "vkd3d.h"
 #include "vkd3d_shader.h"
+#include "wine/d3d12_private.h"
 
 #include <inttypes.h>
 #include <limits.h>
@@ -1375,7 +1376,13 @@ struct d3d12_command_list
     bool is_recording;
     bool is_valid;
     VkCommandBuffer vk_command_buffer;
-    VkDescriptorSet mesh_batch_set;
+    struct
+    {
+        VkDescriptorSet set;
+        VkBufferView records;
+        VkBufferView views[WINE_D3D12_MESH_BATCH_VIEW_COUNT];
+        uint64_t populated_views;
+    } mesh_batch;
 
     uint32_t strides[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
     D3D12_PRIMITIVE_TOPOLOGY primitive_topology;

@@ -464,6 +464,21 @@ static bool xs_needs_placed_watch(const struct xs_resource *res)
             && res->host_res && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && res->desc.Width;
 }
 
+/* The bitmap follows the VA slots in the same allocation. Keeping the
+ * original slot numbers preserves the collector's cold-scan window. */
+static UINT64 *xs_va_upload_mask(const struct xs_device *dev)
+{
+    return (UINT64 *)(dev->va_nodes + dev->va_cap);
+}
+
+static void xs_va_set_upload_candidate(struct xs_device *dev, UINT32 index, bool candidate)
+{
+    UINT64 *word = &xs_va_upload_mask(dev)[index / 64];
+    UINT64 bit = UINT64_C(1) << (index % 64);
+
+    *word = (*word & ~bit) | (candidate ? bit : 0);
+}
+
 static void xs_va_register(struct xs_device *dev, struct xs_resource *res)
 {
     UINT64 size;
@@ -476,13 +491,14 @@ static void xs_va_register(struct xs_device *dev, struct xs_resource *res)
     xs_dev_lock_enter(&dev->lock);
     if (dev->va_count == dev->va_cap)
     {
-        UINT32 new_cap = dev->va_cap ? dev->va_cap * 2 : 256;
-        struct xs_va_node *n = HeapReAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, dev->va_nodes,
-                new_cap * sizeof(*n));
-        if (!n && !dev->va_nodes)
-            n = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, new_cap * sizeof(*n));
+        UINT32 old_cap = dev->va_cap, new_cap = old_cap ? old_cap * 2 : 256;
+        SIZE_T bytes = new_cap * sizeof(*dev->va_nodes) + (new_cap / 64) * sizeof(UINT64);
+        struct xs_va_node *n = dev->va_nodes
+                ? HeapReAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, dev->va_nodes, bytes)
+                : HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, bytes);
         if (n)
         {
+            if (old_cap) memcpy(n + new_cap, n + old_cap, (old_cap / 64) * sizeof(UINT64));
             dev->va_nodes = n;
             dev->va_cap = new_cap;
         }
@@ -499,6 +515,11 @@ static void xs_va_register(struct xs_device *dev, struct xs_resource *res)
         dev->va_nodes[dev->va_count].size = size;
         dev->va_nodes[dev->va_count].res = res;
         dev->va_nodes[dev->va_count].seq = seq;
+        /* Registration follows backing creation. Device-local buffers
+         * upload through the separate placed-buffer watch plan. */
+        xs_va_set_upload_candidate(dev, dev->va_count, res->is_placed_x && res->cpu_ptr && res->host_res
+                && !(res->desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+                && (res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || res->mapped_upload_ptr));
         dev->va_count++;
         if (xs_needs_placed_watch(res)) ++dev->placed_watch_generation;
     }
@@ -515,11 +536,16 @@ static void xs_va_unregister(struct xs_device *dev, struct xs_resource *res)
     {
         if (dev->va_nodes[i].res == res)
         {
+            UINT32 last = dev->va_count - 1;
+            bool candidate = (xs_va_upload_mask(dev)[last / 64] >> (last % 64)) & 1;
+
             AcquireSRWLockExclusive(&dev->va_index.lock);
             xs_vai_remove(&dev->va_index, dev->va_nodes[i].base, dev->va_nodes[i].size, res, dev->va_nodes[i].seq,
                     &dev->va_history);
             ReleaseSRWLockExclusive(&dev->va_index.lock);
             dev->va_nodes[i] = dev->va_nodes[--dev->va_count];
+            xs_va_set_upload_candidate(dev, i, candidate);
+            xs_va_set_upload_candidate(dev, last, false);
             if (xs_needs_placed_watch(res)) ++dev->placed_watch_generation;
             break;
         }
@@ -2991,7 +3017,7 @@ static UINT32 xs_device_collect_dirty_placed_resources_inner(struct xs_device *d
 {
     struct xs_texture_check check;
     UINT32 i, n_dirty = 0, n_cand = 0, cand_cap = 0;
-    UINT32 va_n, cold_start, gen;
+    UINT32 va_n, cold_start, gen, word;
     ULONGLONG now_ms;
 
     if (!dev) return 0;
@@ -3026,27 +3052,30 @@ static UINT32 xs_device_collect_dirty_placed_resources_inner(struct xs_device *d
         }
     }
 
-    for (i = 0; i < va_n; ++i)
+    for (word = 0; word * 64 < va_n; ++word)
     {
-        struct xs_resource *res = dev->va_nodes[i].res;
-        bool is_hot, in_cold_win, due;
+        UINT64 candidates = xs_va_upload_mask(dev)[word];
 
-        if (!res || !res->is_placed_x || !res->cpu_ptr || !res->host_res)
-            continue;
-        if (res->desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
-            continue;
+        while (candidates)
+        {
+            struct xs_resource *res;
+            bool is_hot, in_cold_win, due;
 
-        is_hot = __atomic_load_n(&res->cpu_dirty, __ATOMIC_ACQUIRE) || !res->last_upload_checksum
-                || (res->last_change_ms && (now_ms - res->last_change_ms) < 3000ull);
-        in_cold_win = !is_hot && (((i + va_n - cold_start) % va_n) < 128u);
+            i = word * 64 + __builtin_ctzll(candidates);
+            candidates &= candidates - 1;
+            res = dev->va_nodes[i].res;
+            is_hot = __atomic_load_n(&res->cpu_dirty, __ATOMIC_ACQUIRE) || !res->last_upload_checksum
+                    || (res->last_change_ms && (now_ms - res->last_change_ms) < 3000ull);
+            in_cold_win = !is_hot && (i >= cold_start ? i - cold_start : i + va_n - cold_start) < 128u;
 
-        /* buffers and textures due for a look are hashed below, without the lock */
-        if (res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
-            due = !res->static_upload_prev && res->mapped_upload_ptr && (is_hot || in_cold_win);
-        else
-            due = xs_texture_check_due(res, now_ms, is_hot, in_cold_win);
-        if (due && xs_collect_add_locked(&check, &n_cand, cand_cap, res, is_hot, gen)) continue;
-        xs_check_dirty_placed_tex_locked(res, now_ms, is_hot, in_cold_win, out_texs, &n_dirty, cap);
+            /* Due resources are hashed below, without the lock. */
+            if (res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+                due = !res->static_upload_prev && (is_hot || in_cold_win);
+            else
+                due = xs_texture_check_due(res, now_ms, is_hot, in_cold_win);
+            if (due && xs_collect_add_locked(&check, &n_cand, cand_cap, res, is_hot, gen)) continue;
+            xs_check_dirty_placed_tex_locked(res, now_ms, is_hot, in_cold_win, out_texs, &n_dirty, cap);
+        }
     }
 
     if (va_n)

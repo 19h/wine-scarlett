@@ -70,7 +70,8 @@ int main(int argc, char **argv)
 {
     const bool timing = argc == 2 && !strcmp(argv[1], "--timing");
     const bool legacy = argc == 2 && !strcmp(argv[1], "--legacy");
-    const bool paged = argc == 3 && !strcmp(argv[1], "--paged-fssm");
+    const bool dispatch_timing = argc == 3 && !strcmp(argv[1], "--dispatch-timing");
+    const bool paged = dispatch_timing || (argc == 3 && !strcmp(argv[1], "--paged-fssm"));
     const bool fssm = paged || (argc == 3 && !strcmp(argv[1], "--fssm"));
     const UINT32 base = paged ? XS_DESC_RING_BASE + (1u << XS_DESC_PAGE_SHIFT) - 1 : 0;
     HMODULE dll = LoadLibraryA("d3d12_xs.dll"), compiler = LoadLibraryA("d3dcompiler_47.dll");
@@ -277,6 +278,21 @@ int main(int argc, char **argv)
         EXPECT(entries[1].staged_host_va != placed->host_va + WIDTH - ROOT_OFFSET);
 
         ID3D12GraphicsCommandList6_SetComputeRootUnorderedAccessView(host, 2, ID3D12Resource_GetGPUVirtualAddress(result));
+        if (dispatch_timing)
+        {
+            enum { DISPATCHES = 16384 };
+            dispatch_fn dispatch = METHOD(list, 14, dispatch_fn);
+
+            /* Record through the normal XS and host paths, without adding
+             * shader writes that would affect the fenced parity check. */
+            dispatch(list, 0, 1, 1);
+            EXPECT(QueryPerformanceFrequency(&frequency));
+            QueryPerformanceCounter(&before);
+            for (i = 0; i < DISPATCHES; ++i) dispatch(list, 0, 1, 1);
+            QueryPerformanceCounter(&after);
+            printf("%u XS compute dispatch recordings, %.3f ms total\n", DISPATCHES,
+                    1000.0 * (after.QuadPart - before.QuadPart) / frequency.QuadPart);
+        }
         if (fssm) METHOD(list, 14, dispatch_fn)(list, 1, 1, 1);
         else ID3D12GraphicsCommandList6_Dispatch(host, 1, 1, 1);
         if (host_table_pso)

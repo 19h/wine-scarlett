@@ -990,6 +990,7 @@ struct xs_resource
     bool                      uav_watch_active;
     bool                      uav_watch_initial;
     UINT8                     uav_watch_retry;     /* submissions since the last attempt to (re)arm the write watch */
+    bool                      uav_shadow_on_heap;
     UINT64                    dbg_watch_compared, dbg_watch_uploaded;
     UINT32                    dbg_watch_copies;
     UINT64                    dbg_meter_copy; /* texture-copy byte offset and count, for XS_EXPOSURE_TRACE */

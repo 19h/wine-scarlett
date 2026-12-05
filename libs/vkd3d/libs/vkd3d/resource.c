@@ -3052,7 +3052,8 @@ void d3d12_desc_flush_vk_heap_updates_locked(struct d3d12_descriptor_heap *descr
     descriptor_writes_free_object_refs(&writes, device);
 }
 
-static void d3d12_desc_mark_as_modified(struct d3d12_desc *dst, struct d3d12_descriptor_heap *descriptor_heap)
+static void d3d12_desc_mark_as_modified(struct d3d12_desc *dst, struct d3d12_descriptor_heap *descriptor_heap,
+        struct d3d12_device *device)
 {
     unsigned int i, head;
 
@@ -3068,6 +3069,9 @@ static void d3d12_desc_mark_as_modified(struct d3d12_desc *dst, struct d3d12_des
         head = descriptor_heap->dirty_list_head;
         vkd3d_atomic_exchange_u32(&dst->next, (head << 1) | 1);
     }
+
+    if (head == UINT_MAX)
+        d3d12_device_notify_descriptor_write(device);
 }
 
 static inline void descriptor_heap_write_atomic(struct d3d12_descriptor_heap *descriptor_heap, struct d3d12_desc *dst,
@@ -3079,7 +3083,7 @@ static inline void descriptor_heap_write_atomic(struct d3d12_descriptor_heap *de
     /* Also propagate clears (copies of empty descriptors): otherwise the Vulkan heap keeps the previous,
      * possibly freed, descriptor that the GPU will still dereference. */
     if (descriptor_heap->use_vk_heaps && !dst->next)
-        d3d12_desc_mark_as_modified(dst, descriptor_heap);
+        d3d12_desc_mark_as_modified(dst, descriptor_heap, device);
 }
 
 void d3d12_desc_write_atomic(struct d3d12_desc *dst, const struct d3d12_desc *src,

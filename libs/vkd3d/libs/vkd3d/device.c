@@ -3409,24 +3409,30 @@ static ULONG STDMETHODCALLTYPE d3d12_device_AddRef(ID3D12Device9 *iface)
     return refcount;
 }
 
+static void device_worker_destroy_sync(struct d3d12_device *device)
+{
+    vkd3d_cond_destroy(&device->worker_cond);
+    vkd3d_mutex_destroy(&device->worker_wake_mutex);
+    vkd3d_mutex_destroy(&device->worker_mutex);
+}
+
 static HRESULT device_worker_stop(struct d3d12_device *device)
 {
     HRESULT hr;
 
     TRACE("device %p.\n", device);
 
-    vkd3d_mutex_lock(&device->worker_mutex);
+    vkd3d_mutex_lock(&device->worker_wake_mutex);
 
     device->worker_should_exit = true;
     vkd3d_cond_signal(&device->worker_cond);
 
-    vkd3d_mutex_unlock(&device->worker_mutex);
+    vkd3d_mutex_unlock(&device->worker_wake_mutex);
 
     if (FAILED(hr = vkd3d_join_thread(device->vkd3d_instance, &device->worker_thread)))
         return hr;
 
-    vkd3d_mutex_destroy(&device->worker_mutex);
-    vkd3d_cond_destroy(&device->worker_cond);
+    device_worker_destroy_sync(device);
 
     return S_OK;
 }
@@ -3442,6 +3448,9 @@ static ULONG STDMETHODCALLTYPE d3d12_device_Release(ID3D12Device9 *iface)
     {
         const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
         size_t i;
+
+        if (device->use_vk_heaps)
+            device_worker_stop(device);
 
         vkd3d_mutex_destroy(&device->blocked_queues_mutex);
 
@@ -3467,8 +3476,6 @@ static ULONG STDMETHODCALLTYPE d3d12_device_Release(ID3D12Device9 *iface)
         d3d12_device_destroy_vkd3d_queues(device);
         vkd3d_desc_object_cache_cleanup(&device->view_desc_cache);
         vkd3d_desc_object_cache_cleanup(&device->cbuffer_desc_cache);
-        if (device->use_vk_heaps)
-            device_worker_stop(device);
         vkd3d_free(device->heaps);
         VK_CALL(vkDestroyDevice(device->vk_device, NULL));
         if (device->parent)
@@ -6118,16 +6125,23 @@ static void *device_worker_main(void *arg)
 
     vkd3d_set_thread_name("device_worker");
 
-    vkd3d_mutex_lock(&device->worker_mutex);
-
-    while (!device->worker_should_exit)
+    vkd3d_mutex_lock(&device->worker_wake_mutex);
+    for (;;)
     {
+        while (!device->worker_pending && !device->worker_should_exit)
+            vkd3d_cond_wait(&device->worker_cond, &device->worker_wake_mutex);
+        if (device->worker_should_exit)
+            break;
+        device->worker_pending = false;
+        vkd3d_mutex_unlock(&device->worker_wake_mutex);
+
+        /* Don't hold the notification lock across descriptor publication.
+         * A producer can queue the next flush while this one is running. */
+        TRACE("Publishing pending descriptor heap writes for device %p.\n", device);
+        vkd3d_mutex_lock(&device->worker_mutex);
         for (i = 0; i < device->heap_count; ++i)
         {
-            /* Descriptor updates are not written to Vulkan descriptor sets until a command list
-             * is submitted to a queue, while the client is free to write d3d12 descriptors earlier,
-             * from any thread. This causes a delay right before command list execution, so
-             * handling these updates in a worker thread can speed up execution significantly. */
+            /* Move publication ahead of the synchronous flush at submission. */
             heap = device->heaps[i];
             if (heap->dirty_list_head == UINT_MAX)
                 continue;
@@ -6136,10 +6150,11 @@ static void *device_worker_main(void *arg)
             vkd3d_mutex_unlock(&heap->vk_sets_mutex);
         }
 
-        vkd3d_cond_wait(&device->worker_cond, &device->worker_mutex);
+        vkd3d_mutex_unlock(&device->worker_mutex);
+        vkd3d_mutex_lock(&device->worker_wake_mutex);
     }
 
-    vkd3d_mutex_unlock(&device->worker_mutex);
+    vkd3d_mutex_unlock(&device->worker_wake_mutex);
 
     return NULL;
 }
@@ -6168,10 +6183,6 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
     device->heaps = NULL;
     device->heap_capacity = 0;
     device->heap_count = 0;
-    memset(&device->worker_thread, 0, sizeof(device->worker_thread));
-    device->worker_should_exit = false;
-    vkd3d_mutex_init(&device->worker_mutex);
-    vkd3d_cond_init(&device->worker_cond);
 
     if (FAILED(hr = vkd3d_create_vk_device(device, create_info)))
         goto out_free_instance;
@@ -6194,11 +6205,20 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
     if (FAILED(hr = vkd3d_vk_descriptor_heap_layouts_init(device)))
         goto out_cleanup_uav_clear_state;
 
-    if (device->use_vk_heaps && FAILED(hr = vkd3d_create_thread(device->vkd3d_instance,
-            device_worker_main, device, &device->worker_thread)))
+    if (device->use_vk_heaps)
     {
-        WARN("Failed to create worker thread, hr %s.\n", debugstr_hresult(hr));
-        goto out_cleanup_descriptor_heap_layouts;
+        memset(&device->worker_thread, 0, sizeof(device->worker_thread));
+        device->worker_pending = false;
+        device->worker_should_exit = false;
+        vkd3d_mutex_init(&device->worker_mutex);
+        vkd3d_mutex_init(&device->worker_wake_mutex);
+        vkd3d_cond_init(&device->worker_cond);
+        if (FAILED(hr = vkd3d_create_thread(device->vkd3d_instance, device_worker_main, device, &device->worker_thread)))
+        {
+            WARN("Failed to create worker thread, hr %s.\n", debugstr_hresult(hr));
+            device_worker_destroy_sync(device);
+            goto out_cleanup_descriptor_heap_layouts;
+        }
     }
 
     vkd3d_render_pass_cache_init(&device->render_pass_cache);
@@ -6297,6 +6317,46 @@ HRESULT d3d12_device_add_descriptor_heap(struct d3d12_device *device, struct d3d
     vkd3d_mutex_unlock(&device->worker_mutex);
 
     return S_OK;
+}
+
+static __thread struct vkd3d_descriptor_write_batch *descriptor_write_batch;
+
+void vkd3d_begin_descriptor_write_batch(ID3D12Device *device, struct vkd3d_descriptor_write_batch *batch)
+{
+    batch->device = device;
+    batch->previous = descriptor_write_batch;
+    batch->pending = FALSE;
+    descriptor_write_batch = batch;
+}
+
+void vkd3d_end_descriptor_write_batch(struct vkd3d_descriptor_write_batch *batch)
+{
+    VKD3D_ASSERT(batch == descriptor_write_batch);
+    descriptor_write_batch = batch->previous;
+    if (batch->pending)
+        d3d12_device_notify_descriptor_write(unsafe_impl_from_ID3D12Device9((ID3D12Device9 *)batch->device));
+}
+
+void d3d12_device_notify_descriptor_write(struct d3d12_device *device)
+{
+    struct vkd3d_descriptor_write_batch *batch;
+
+    for (batch = descriptor_write_batch; batch; batch = batch->previous)
+    {
+        if (batch->device == (ID3D12Device *)&device->ID3D12Device9_iface)
+        {
+            batch->pending = TRUE;
+            return;
+        }
+    }
+
+    vkd3d_mutex_lock(&device->worker_wake_mutex);
+    if (!device->worker_pending)
+    {
+        device->worker_pending = true;
+        vkd3d_cond_signal(&device->worker_cond);
+    }
+    vkd3d_mutex_unlock(&device->worker_wake_mutex);
 }
 
 void d3d12_device_remove_descriptor_heap(struct d3d12_device *device, struct d3d12_descriptor_heap *heap)

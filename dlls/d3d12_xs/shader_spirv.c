@@ -395,7 +395,7 @@ struct spv_ctx
     UINT32 ps_out_comp_type[8]; /* XS_COMP_* */
     UINT32 ps_out_type_id[8];
     UINT32 a8_rt_mask;          /* bitmask of MRTs backed by DXGI_FORMAT_A8_UNORM (VK_FORMAT_R8_UNORM) */
-    UINT32 t_fn_wide_buffer_srv, fn_wide_buffer_srv[2]; /* fixed, nonuniform descriptor index */
+    UINT32 t_wide_buffer_rows, t_fn_wide_buffer_srv[2], fn_wide_buffer_srv[2][2]; /* single or grouped, fixed or nonuniform */
 
     /* EntryPoint interface list */
     UINT32 iface_vars[MAX_SPV_IFACE];
@@ -5280,22 +5280,46 @@ static UINT32 emit_wide_buffer_srv_view(struct spv_ctx *c, UINT32 array, UINT32 
     return ptr;
 }
 
-static UINT32 ensure_wide_buffer_srv(struct spv_ctx *c, bool non_uniform)
+static void emit_wide_buffer_srv_return(struct spv_ctx *c, const UINT32 *values, UINT32 count)
 {
-    UINT32 fn, array, slot, offset, meta, wide, aligned, usable, img, row, size, index, i;
-    UINT32 wide_label, fetch_label, short_label, fallback, words[4], value;
+    UINT32 i, value = values[0];
+
+    if (count > 1)
+    {
+        value = alloc_id(c);
+        spv_op(&c->sec_body, SpvOpCompositeConstruct, 3 + count);
+        spv_put(&c->sec_body, c->t_wide_buffer_rows); spv_put(&c->sec_body, value);
+        for (i = 0; i < count; ++i) spv_put(&c->sec_body, values[i]);
+    }
+    spv_op(&c->sec_body, SpvOpReturnValue, 2); spv_put(&c->sec_body, value);
+}
+
+static UINT32 ensure_wide_buffer_srv(struct spv_ctx *c, bool non_uniform, bool grouped)
+{
+    UINT32 fn, array, slot, offset, meta, wide, aligned, usable, img, row, size, index, i, j;
+    UINT32 wide_label, fetch_label, short_label, fallback, values[3];
+    UINT32 count = grouped ? ARRAY_SIZE(values) : 1, return_type;
+    UINT32 *fn_type = &c->t_fn_wide_buffer_srv[grouped];
     struct spv_buf saved;
 
-    if (c->fn_wide_buffer_srv[non_uniform]) return c->fn_wide_buffer_srv[non_uniform];
+    if (c->fn_wide_buffer_srv[grouped][non_uniform]) return c->fn_wide_buffer_srv[grouped][non_uniform];
     ensure_img_buf_srv_type(c);
     array = ensure_heap_array(c, &c->var_heap_buf_srv, c->t_img_buf_srv, c->mutable_heap_set);
     c->used_image_query = true;
-    fn = c->fn_wide_buffer_srv[non_uniform] = alloc_id(c);
-    if (!c->t_fn_wide_buffer_srv)
+    fn = c->fn_wide_buffer_srv[grouped][non_uniform] = alloc_id(c);
+    if (grouped && !c->t_wide_buffer_rows)
     {
-        c->t_fn_wide_buffer_srv = alloc_id(c);
+        c->t_wide_buffer_rows = alloc_id(c);
+        spv_op(&c->sec_types, SpvOpTypeStruct, 2 + count);
+        spv_put(&c->sec_types, c->t_wide_buffer_rows);
+        for (i = 0; i < count; ++i) spv_put(&c->sec_types, c->t_v4u32);
+    }
+    return_type = grouped ? c->t_wide_buffer_rows : c->t_v4u32;
+    if (!*fn_type)
+    {
+        *fn_type = alloc_id(c);
         spv_op(&c->sec_types, SpvOpTypeFunction, 6);
-        spv_put(&c->sec_types, c->t_fn_wide_buffer_srv); spv_put(&c->sec_types, c->t_v4u32);
+        spv_put(&c->sec_types, *fn_type); spv_put(&c->sec_types, return_type);
         for (i = 0; i < 3; ++i) spv_put(&c->sec_types, c->t_u32);
     }
 
@@ -5305,8 +5329,8 @@ static UINT32 ensure_wide_buffer_srv(struct spv_ctx *c, bool non_uniform)
     wide_label = alloc_id(c); fallback = alloc_id(c);
     fetch_label = alloc_id(c); short_label = alloc_id(c);
     spv_op(&c->sec_body, SpvOpFunction, 5);
-    spv_put(&c->sec_body, c->t_v4u32); spv_put(&c->sec_body, fn);
-    spv_put(&c->sec_body, SpvFunctionControlDontInlineMask); spv_put(&c->sec_body, c->t_fn_wide_buffer_srv);
+    spv_put(&c->sec_body, return_type); spv_put(&c->sec_body, fn);
+    spv_put(&c->sec_body, SpvFunctionControlDontInlineMask); spv_put(&c->sec_body, *fn_type);
     spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, slot);
     spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, offset);
     spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, meta);
@@ -5329,32 +5353,52 @@ static UINT32 ensure_wide_buffer_srv(struct spv_ctx *c, bool non_uniform)
     img = emit_wide_buffer_srv_view(c, array, index, non_uniform);
     size = emit_unop(c, SpvOpImageQuerySize, c->t_u32, img);
     row = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, offset, const_u32(c, 4));
-    usable = emit_binop(c, SpvOpULessThan, c->t_bool, row, size);
+    index = row;
+    if (grouped)
+    {
+        /* The guest byte offsets wrap at 32 bits. If the last row wraps,
+         * use the ordinary per-dword offsets for the entire group. */
+        index = emit_binop(c, SpvOpShiftRightLogical, c->t_u32,
+                emit_binop(c, SpvOpIAdd, c->t_u32, offset, const_u32(c, 16 * (count - 1))), const_u32(c, 4));
+        aligned = emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, index, row);
+    }
+    usable = emit_binop(c, SpvOpULessThan, c->t_bool, index, size);
+    if (grouped) usable = emit_binop(c, SpvOpLogicalAnd, c->t_bool, usable, aligned);
     spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
     spv_put(&c->sec_body, short_label); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
     spv_op(&c->sec_body, SpvOpBranchConditional, 4);
     spv_put(&c->sec_body, usable); spv_put(&c->sec_body, fetch_label); spv_put(&c->sec_body, short_label);
 
     spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, fetch_label);
-    value = emit_binop(c, SpvOpImageFetch, c->t_v4u32, img, emit_bitcast(c, c->t_i32, row));
-    spv_op(&c->sec_body, SpvOpReturnValue, 2); spv_put(&c->sec_body, value);
+    for (i = 0; i < count; ++i)
+    {
+        index = i ? emit_binop(c, SpvOpIAdd, c->t_u32, row, const_u32(c, i)) : row;
+        values[i] = emit_binop(c, SpvOpImageFetch, c->t_v4u32, img, emit_bitcast(c, c->t_i32, index));
+    }
+    emit_wide_buffer_srv_return(c, values, count);
     spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, short_label);
     spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, fallback);
 
     spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, fallback);
     img = emit_wide_buffer_srv_view(c, array, slot, non_uniform);
-    for (i = 0; i < 4; ++i)
+    for (i = 0; i < count; ++i)
     {
         struct buffer_read_source source = {BUFFER_READ_SRV, img};
-        UINT32 address = i ? emit_binop(c, SpvOpIAdd, c->t_u32, offset, const_u32(c, 4 * i)) : offset;
+        UINT32 words[4];
 
-        words[i] = emit_buffer_read_word(c, &source, address);
+        for (j = 0; j < ARRAY_SIZE(words); ++j)
+        {
+            UINT32 delta = i * 16 + j * 4;
+            UINT32 address = delta ? emit_binop(c, SpvOpIAdd, c->t_u32, offset, const_u32(c, delta)) : offset;
+
+            words[j] = emit_buffer_read_word(c, &source, address);
+        }
+        values[i] = alloc_id(c);
+        spv_op(&c->sec_body, SpvOpCompositeConstruct, 7);
+        spv_put(&c->sec_body, c->t_v4u32); spv_put(&c->sec_body, values[i]);
+        for (j = 0; j < ARRAY_SIZE(words); ++j) spv_put(&c->sec_body, words[j]);
     }
-    value = alloc_id(c);
-    spv_op(&c->sec_body, SpvOpCompositeConstruct, 7);
-    spv_put(&c->sec_body, c->t_v4u32); spv_put(&c->sec_body, value);
-    for (i = 0; i < 4; ++i) spv_put(&c->sec_body, words[i]);
-    spv_op(&c->sec_body, SpvOpReturnValue, 2); spv_put(&c->sec_body, value);
+    emit_wide_buffer_srv_return(c, values, count);
     spv_op(&c->sec_body, SpvOpFunctionEnd, 1);
     c->sec_funcs = c->sec_body;
     c->sec_body = saved;
@@ -7711,7 +7755,26 @@ static void emit_vop_sdwa(struct spv_ctx *c, const struct xs_gfx10_inst *in, boo
     }
 }
 
-static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
+static bool can_group_wide_buffer_rows(const struct xs_gfx10_inst *in, UINT32 remaining)
+{
+    UINT32 i;
+
+    if (remaining < 3 || in->glc) return false;
+    for (i = 1; i < 3; ++i)
+    {
+        /* A previous row may not overwrite the next row's address. All
+         * operands, including the byte offset progression, are otherwise fixed. */
+        if ((UINT32)(in->vaddr - in[i - 1].vdata) < 4 || in[i].enc != GFX10_ENC_MUBUF
+                || in[i].op != in->op || !in[i].idxen || in[i].offen || in[i].glc
+                || in[i].vaddr != in->vaddr || in[i].sbase != in->sbase || in[i].soffset != in->soffset
+                || in[i].offset != in->offset + 16 * (INT32)i
+                || in[i].pc_dword != in[i - 1].pc_dword + in[i - 1].size_dwords)
+            return false;
+    }
+    return true;
+}
+
+static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, UINT32 remaining)
 {
     UINT32 a, b, d, r, fa, fb, fc;
 
@@ -10208,9 +10271,24 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             if (wide_slot && kind == PROV_HEAP_SRV)
             {
                 bool non_uniform = bp->dyn_idx_var && !get_fixed_desc_idx(c, in->sbase);
+                bool grouped = can_group_wide_buffer_rows(in, remaining);
                 UINT32 args[3] = {wide_slot, byte_off, slot_meta};
-                UINT32 result = emit_fn_call_n(c, c->t_v4u32, ensure_wide_buffer_srv(c, non_uniform), 3, args);
+                UINT32 fn = ensure_wide_buffer_srv(c, non_uniform, grouped);
+                UINT32 result = emit_fn_call_n(c, grouped ? c->t_wide_buffer_rows : c->t_v4u32, fn, 3, args);
 
+                if (grouped)
+                {
+                    UINT32 i;
+
+                    for (i = 0; i < 3; ++i)
+                    {
+                        UINT32 row = emit_extract(c, c->t_v4u32, result, i);
+
+                        c->cur_pc = in[i].pc_dword;
+                        for (k = 0; k < 4; ++k) wr_v_u32(c, in[i].vdata + k, emit_extract(c, c->t_u32, row, k));
+                    }
+                    return 3;
+                }
                 for (k = 0; k < 4; ++k) words[k] = emit_extract(c, c->t_u32, result, k);
             }
             else emit_buffer_read_dwords(c, in->sbase, byte_off, n, words);
@@ -11485,9 +11563,10 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
         note_gap(c, XS_GAP_UNHANDLED, in->enc, in->op);
         break;
     }
+    return 1;
 }
 
-static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
+static UINT32 emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in, UINT32 remaining)
 {
     if (c->diag_on)
     {
@@ -11505,6 +11584,8 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
         static __thread UINT32 parsed_tag, p_offs[32], p_probe[32], n_offs, pixel_x, pixel_y, group_x;
         static __thread bool pixel_selected, group_selected, p_init;
         UINT32 oi, p_off = in->pc_dword * 4u;
+
+        remaining = 1;
         if (!p_init || parsed_tag != xs_cur_shader_tag)
         {
             const char *e = getenv("XS_PROBE");
@@ -11733,9 +11814,10 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
         }
         if (cut_tag && cut_tag == xs_cur_shader_tag)
         {
-            if (in->pc_dword * 4u >= cut_off) return;
+            remaining = 1;
+            if (in->pc_dword * 4u >= cut_off) return 1;
             for (k = 0; k < n_skip; ++k)
-                if (in->pc_dword * 4u >= skip_lo[k] && in->pc_dword * 4u <= skip_hi[k]) return;
+                if (in->pc_dword * 4u >= skip_lo[k] && in->pc_dword * 4u <= skip_hi[k]) return 1;
         }
     }
     if (c->w64_folded)
@@ -11769,16 +11851,16 @@ static void emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             UINT64 saved_vcode[4], saved_vint[4];
             memcpy(saved_vcode, c->v_code_pc, sizeof(saved_vcode));
             memcpy(saved_vint, c->v_int_packed, sizeof(saved_vint));
-            c->w64_half = 0; emit_inst_one(c, in);
+            c->w64_half = 0; emit_inst_one(c, in, 1);
             memcpy(c->v_code_pc, saved_vcode, sizeof(saved_vcode));
             memcpy(c->v_int_packed, saved_vint, sizeof(saved_vint));
-            c->w64_half = 1; emit_inst_one(c, in);
+            c->w64_half = 1; emit_inst_one(c, in, 1);
             c->w64_half = 0;
-            return;
+            return 1;
         }
     }
     c->w64_half = 0;
-    emit_inst_one(c, in);
+    return emit_inst_one(c, in, remaining);
 }
 
 /* ============================================================================
@@ -13316,7 +13398,7 @@ static void emit_cfg_block(struct spv_ctx *c, const struct spv_cfg_ctx *cfg, UIN
         }
         else
         {
-            emit_inst(c, in);
+            i += emit_inst(c, in, i1 - i) - 1;
         }
     }
 
@@ -14607,8 +14689,8 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
             c->bb_exec_b[0] = c->c_true;
             c->bb_exec_b[1] = c->c_true;
         }
-        for (i = 0; i < num_insts; ++i)
-            emit_inst(c, &insts[i]);
+        for (i = 0; i < num_insts; )
+            i += emit_inst(c, &insts[i], num_insts - i);
         c->bb_cache_active = false;
         emit_ps_quad_mask(c);
         spv_op(&c->sec_body, SpvOpReturn, 1);

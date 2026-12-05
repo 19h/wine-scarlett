@@ -231,12 +231,76 @@ static int read_layout(void)
     return 0;
 }
 
+static int read_layout_pair(bool timing)
+{
+    enum { WIDTH = 40 * 1024 * 1024 };
+    graphics_call call = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
+    struct gameos_read_epoch epoch;
+    struct gameos_read_range range;
+    LARGE_INTEGER before, after, frequency;
+    BYTE *data, *aligned, *right;
+    DWORD old;
+    UINT32 i;
+
+    EXPECT(call && (data = VirtualAlloc(NULL, WIDTH + READ_REGION, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    aligned = (BYTE *)(((UINT_PTR)data + READ_REGION - 1) & ~(UINT_PTR)(READ_REGION - 1));
+    right = aligned + READ_REGION;
+    if (timing)
+    {
+        /* Enable ordinary stamps in both builds before testing writer cost. */
+        range = (struct gameos_read_range){(UINT_PTR)right, PAGE};
+        EXPECT(!call(GAMEOS_QUERY_READABLE_RANGES, &range, sizeof(range), &epoch, sizeof(epoch)));
+        EXPECT(range.readable == PAGE && epoch.sequence);
+    }
+    range = (struct gameos_read_range){(UINT_PTR)(right - PAGE), 2 * PAGE};
+    EXPECT(!call(GAMEOS_QUERY_READABLE_RANGES, &range, sizeof(range), &epoch, sizeof(epoch)));
+    EXPECT(range.readable == 2 * PAGE);
+    if (timing)
+    {
+        EXPECT(QueryPerformanceFrequency(&frequency));
+        QueryPerformanceCounter(&before);
+        for (i = 0; i < PASSES; ++i)
+            EXPECT(VirtualProtect(right, PAGE, (i & 1) ? PAGE_READWRITE : PAGE_READONLY, &old));
+        QueryPerformanceCounter(&after);
+        printf("%u layout changes with pair stamps %s, %.3f ms total\n", PASSES, epoch.sequence ? "enabled" : "unavailable",
+                1000.0 * (after.QuadPart - before.QuadPart) / frequency.QuadPart);
+    }
+    else
+    {
+        EXPECT(epoch.sequence && read_epoch(&epoch) == epoch.sequence);
+        EXPECT(VirtualProtect(right + READ_REGION, PAGE, PAGE_NOACCESS, &old));
+        EXPECT(read_epoch(&epoch) == epoch.sequence);
+        EXPECT(VirtualProtect(right, PAGE, PAGE_NOACCESS, &old));
+        EXPECT(read_epoch(&epoch) != epoch.sequence);
+        EXPECT(!call(GAMEOS_QUERY_READABLE_RANGES, &range, sizeof(range), &epoch, sizeof(epoch)));
+        EXPECT(range.readable == PAGE && epoch.sequence && read_epoch(&epoch) == epoch.sequence);
+        EXPECT(VirtualProtect(right - PAGE, PAGE, PAGE_NOACCESS, &old));
+        EXPECT(read_epoch(&epoch) != epoch.sequence);
+        EXPECT(VirtualProtect(right - PAGE, 2 * PAGE, PAGE_READWRITE, &old));
+        EXPECT(!call(GAMEOS_QUERY_READABLE_RANGES, &range, sizeof(range), &epoch, sizeof(epoch)));
+        EXPECT(range.readable == 2 * PAGE && epoch.sequence && read_epoch(&epoch) == epoch.sequence);
+        EXPECT(VirtualProtect(aligned, WIDTH, PAGE_NOACCESS, &old));
+        EXPECT(read_epoch(&epoch) != epoch.sequence);
+        range.size = READ_REGION + 2 * PAGE;
+        EXPECT(!call(GAMEOS_QUERY_READABLE_RANGES, &range, sizeof(range), &epoch, sizeof(epoch)));
+        EXPECT(!range.readable && !epoch.sequence);
+        range.size = 2 * PAGE;
+        EXPECT(!call(GAMEOS_QUERY_READABLE_RANGES, &range, sizeof(range), &epoch, sizeof(epoch)));
+        EXPECT(!range.readable && epoch.sequence && read_epoch(&epoch) == epoch.sequence);
+        puts("pair stamp follows either region and wide changes, and skips unrelated regions");
+    }
+    EXPECT(VirtualFree(data, 0, MEM_RELEASE));
+    if (!timing) EXPECT(read_epoch(&epoch) != epoch.sequence);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
     const bool live_contended = argc == 2 && !strcmp(argv[1], "--contended-live");
-    const bool layout_boundary = argc == 2 && !strcmp(argv[1], "--layout-boundary-timing");
-    const bool dense_live = layout_boundary || (argc == 2 && !strcmp(argv[1], "--dense-live-timing"));
+    const bool layout_boundary_timing = argc == 2 && !strcmp(argv[1], "--layout-boundary-timing");
+    const bool layout_boundary = layout_boundary_timing || (argc == 2 && !strcmp(argv[1], "--layout-boundary"));
+    const bool dense_live = layout_boundary_timing || (argc == 2 && !strcmp(argv[1], "--dense-live-timing"));
     const bool live = argc == 2 && !strcmp(argv[1], "--live-timing");
     const bool adjacent = argc == 2 && !strcmp(argv[1], "--adjacent-live-timing");
     const bool shared_mirror = argc == 2 && !strcmp(argv[1], "--shared-mirror-timing");
@@ -281,7 +345,9 @@ int main(int argc, char **argv)
     set_table_fn set_table;
 
     if (argc == 2 && !strcmp(argv[1], "--read-layout")) return read_layout();
-    EXPECT((argc == 1 || benchmark || contended || paged) && dll && QueryPerformanceFrequency(&frequency));
+    if (argc == 2 && !strcmp(argv[1], "--read-layout-pair")) return read_layout_pair(false);
+    if (argc == 2 && !strcmp(argv[1], "--read-layout-write-timing")) return read_layout_pair(true);
+    EXPECT((argc == 1 || benchmark || contended || paged || layout_boundary) && dll && QueryPerformanceFrequency(&frequency));
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
     EXPECT(!device->sparse);

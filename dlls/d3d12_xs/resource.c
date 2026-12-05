@@ -2421,6 +2421,8 @@ static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG 
     UINT64 readable_mask = 0;
     UINT32 readable_count = 0;
     UINT64 combined_csum = 14695981039346656037ull;
+    UINT64 previous_offset = 0, previous_size = 0, span_checksum = 0;
+    bool span_readable = false;
     UINT32 sub;
 
     if (!res || !res->is_placed_x || !res->cpu_ptr || !res->host_res) return;
@@ -2475,34 +2477,34 @@ static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG 
     {
         readable_count = res->xg_sub_count;
         readable_mask = (res->xg_sub_count >= 64) ? ~0ull : ((1ull << res->xg_sub_count) - 1ull);
-        for (sub = 0; sub < res->xg_sub_count; ++sub)
-        {
-            if (res->xg_sub_len[sub])
-            {
-                const BYTE *sp = (const BYTE *)res->cpu_ptr + res->xg_sub_off[sub];
-                UINT64 h;
-                if (res->is_tiled) h = quick_tiled_mip_checksum(sp, res->xg_sub_len[sub]);
-                else if (!xs_linear_checksum(NULL, sp, res->xg_sub_len[sub], &h)) return;
-                combined_csum ^= h + 0x9e3779b97f4a7c15ull + (combined_csum << 6) + (combined_csum >> 2);
-            }
-        }
     }
-    else
+    for (sub = start_sub; sub < res->xg_sub_count; ++sub)
     {
-        for (sub = start_sub; sub < res->xg_sub_count; ++sub)
+        UINT64 offset = res->xg_sub_off[sub], size = res->xg_sub_len[sub];
+
+        if (!size) continue;
+        /* Packed mips can name the same tiled span. Read it once, while
+         * folding each logical mip into the existing texture digest. */
+        if (offset != previous_offset || size != previous_size)
         {
-            UINT64 soff = res->xg_sub_off[sub], slen = res->xg_sub_len[sub];
-            if (slen && is_memory_readable((const BYTE *)res->cpu_ptr + soff, slen))
+            const BYTE *src = (const BYTE *)res->cpu_ptr + offset;
+
+            previous_offset = offset;
+            previous_size = size;
+            span_readable = whole_readable || is_memory_readable(src, size);
+            if (span_readable)
             {
-                const BYTE *sp = (const BYTE *)res->cpu_ptr + soff;
-                UINT64 h;
-                if (res->is_tiled) h = quick_tiled_mip_checksum(sp, slen);
-                else if (!xs_linear_checksum(NULL, sp, slen, &h)) return;
-                if (sub < 64) readable_mask |= (1ull << sub);
-                readable_count++;
-                combined_csum ^= h + 0x9e3779b97f4a7c15ull + (combined_csum << 6) + (combined_csum >> 2);
+                if (res->is_tiled) span_checksum = quick_tiled_mip_checksum(src, size);
+                else if (!xs_linear_checksum(NULL, src, size, &span_checksum)) return;
             }
         }
+        if (!span_readable) continue;
+        if (!whole_readable)
+        {
+            if (sub < 64) readable_mask |= 1ull << sub;
+            ++readable_count;
+        }
+        combined_csum ^= span_checksum + 0x9e3779b97f4a7c15ull + (combined_csum << 6) + (combined_csum >> 2);
     }
 
     if (!readable_count)
@@ -4802,6 +4804,32 @@ struct xs_texture_upload
     bool gpu_detile, copied;
 };
 
+struct xs_texture_footprint
+{
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout;
+    UINT64 row_size, bytes;
+    UINT32 rows;
+};
+
+/* Resource geometry stays fixed even as guest mips become readable or
+ * inaccessible. Cache only the host footprint, with no staging offset. */
+static UINT64 xs_get_texture_upload_footprint(struct xs_device *dev, const D3D12_RESOURCE_DESC *desc,
+        struct xs_texture_upload *job)
+{
+    struct xs_resource *res = job->res;
+    UINT32 sub = job->sub - res->host_base_mip;
+    struct xs_texture_footprint local = {0}, *fp = &local;
+
+    if (res->xg_host_footprints) fp = &res->xg_host_footprints[sub];
+    if (!fp->bytes)
+        ID3D12Device2_GetCopyableFootprints(dev->host_dev, desc, sub, 1, 0,
+                &fp->layout, &fp->rows, &fp->row_size, &fp->bytes);
+    job->footprint = fp->layout;
+    job->rows = fp->rows;
+    job->bytes = fp->bytes;
+    return fp->row_size;
+}
+
 struct xs_texture_upload_batch
 {
     ID3D12GraphicsCommandList *list;
@@ -4926,12 +4954,14 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
     for (ti = 0; ti < count; ++ti)
     {
         struct xs_resource *res = texs[ti].res;
+        struct gameos_read_range ranges[64];
         bool whole_readable = texs[ti].whole_readable;
         D3D12_RESOURCE_DESC clean;
-        UINT32 sub;
+        UINT32 sub, first, end;
 
         if (!res || !res->host_res || !res->cpu_ptr || !res->xg_comp)
             continue;
+        end = first = res->host_base_mip;
 
         if (res->host_base_mip > 0 && res->host_desc.Width)
         {
@@ -4942,24 +4972,43 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
             xs_sanitize_resource_desc(&res->desc, &clean, NULL, NULL);
             if (!clean.MipLevels) clean.MipLevels = (UINT16)res->xg_mips;
         }
+        if (!res->xg_host_footprints && res->xg_sub_count > res->host_base_mip + 1)
+            res->xg_host_footprints = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                    (res->xg_sub_count - res->host_base_mip) * sizeof(*res->xg_host_footprints));
 
-        for (sub = res->host_base_mip; sub < res->xg_sub_count; ++sub)
+        for (sub = first; sub < res->xg_sub_count; ++sub)
         {
             struct xs_texture_upload job = {.res = res, .status = &status[ti], .sub = sub,
                     .src_offset = res->xg_sub_off[sub], .src_size = res->xg_sub_len[sub]};
             struct xs_upload_chunk *chunk;
-            UINT64 row_size = 0, aligned_off;
+            UINT64 readable, row_size, aligned_off;
 
+            if (sub == end)
+            {
+                UINT32 i;
+
+                first = sub;
+                end = min(res->xg_sub_count, sub + ARRAY_SIZE(ranges));
+                for (i = first; i < end; ++i)
+                {
+                    UINT64 size = whole_readable || i >= 64 || (texs[ti].readable_mask & (1ull << i))
+                            ? res->xg_sub_len[i] : 0;
+                    ranges[i - first] = (struct gameos_read_range){(UINT_PTR)res->cpu_ptr + res->xg_sub_off[i], size};
+                }
+                xs_query_read_ranges(ranges, end - first);
+            }
             if (!whole_readable && sub < 64 && !(texs[ti].readable_mask & (1ull << sub))) continue;
             if (!job.src_size) continue;
-            if (!is_memory_readable((const BYTE *)res->cpu_ptr + job.src_offset, job.src_size))
+            readable = ranges[sub - first].readable;
+            if (readable == ~0ull)
+                readable = xs_virtual_readable_bytes_at((const BYTE *)res->cpu_ptr + job.src_offset, job.src_size);
+            if (readable < job.src_size)
             {
                 if (whole_readable || sub < 64) status[ti].failed = true;
                 continue;
             }
 
-            ID3D12Device2_GetCopyableFootprints(dev->host_dev, &clean, sub - res->host_base_mip, 1, 0,
-                    &job.footprint, &job.rows, &row_size, &job.bytes);
+            row_size = xs_get_texture_upload_footprint(dev, &clean, &job);
             if (!job.bytes) continue;
 
             /* Consume the dirty mark before any worker reads guest bytes.
@@ -5743,6 +5792,7 @@ static void xs_resource_free_body(struct xs_resource *r, bool release_dev)
     }
     if (r->xg_sub_off) HeapFree(GetProcessHeap(), 0, r->xg_sub_off);
     if (r->xg_sub_len) HeapFree(GetProcessHeap(), 0, r->xg_sub_len);
+    if (r->xg_host_footprints) HeapFree(GetProcessHeap(), 0, r->xg_host_footprints);
     if (r->sparse) xs_sparse_detach(r->dev, r->sparse);
     if (r->upload_res)
     {

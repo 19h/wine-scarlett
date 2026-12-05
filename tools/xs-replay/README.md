@@ -334,7 +334,9 @@ The detile parity fixture stages a guest-swizzled texture through the ordinary
 upload queue and compares each payload byte of the GPU readback with the
 original linear texture. Build it against the same Wine tree as the DLLs.
 The arguments are the numeric DXGI format, the guest layout, and whether to
-expect GPU detiling.
+expect GPU detiling. Use `--resident-mips` to update mip one in both slices
+of 16 texture arrays while mip zero is inaccessible. The fixture checks
+all ten subresources per texture across loss and restoration of CPU access.
 
 ```sh
 x86_64-w64-mingw32-gcc -O2 -I dlls/d3d12_xs -I "$wine_build/include" \

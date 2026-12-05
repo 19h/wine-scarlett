@@ -2472,7 +2472,7 @@ ID3D12PipelineState *xs_pso_materialize(struct xs_pso *p)
 
     if (!p) return NULL;
     if (xs_pso_left_out(p)) return NULL; /* never built (callers return before reaching this; belt and braces) */
-    hp = InterlockedCompareExchangePointer((void * volatile *)&p->host_pso, NULL, NULL);
+    hp = ReadPointerAcquire((void *const volatile *)&p->host_pso);
     if (hp) return hp;
     if (InterlockedCompareExchange(&p->compile_done, 0, 0))
         return p->host_pso;
@@ -2486,7 +2486,7 @@ ID3D12PipelineState *xs_pso_materialize(struct xs_pso *p)
 
     xs_pso_wait_ready(dev, p, (void * volatile *)&p->host_pso, &p->compile_done, in_3d);
 
-    hp = InterlockedCompareExchangePointer((void * volatile *)&p->host_pso, NULL, NULL);
+    hp = ReadPointerAcquire((void *const volatile *)&p->host_pso);
     if (hp) return hp;
     if (!InterlockedCompareExchange(&p->compile_done, 0, 0))
         InterlockedIncrement(&dev->frame_pso_drops);
@@ -2503,7 +2503,7 @@ ID3D12PipelineState *xs_pso_materialize_rect(struct xs_pso *p)
         return xs_pso_materialize(p);
     if (p->host_pso && p->has_rect_gs)
         return p->host_pso;
-    hp = InterlockedCompareExchangePointer((void * volatile *)&p->host_rect_pso, NULL, NULL);
+    hp = ReadPointerAcquire((void *const volatile *)&p->host_rect_pso);
     if (hp) return hp;
     if (InterlockedCompareExchange(&p->rect_compile_done, 0, 0))
         return p->host_rect_pso ? p->host_rect_pso : xs_pso_materialize(p);
@@ -2515,7 +2515,7 @@ ID3D12PipelineState *xs_pso_materialize_rect(struct xs_pso *p)
 
     xs_pso_wait_ready(dev, p, (void * volatile *)&p->host_rect_pso, &p->rect_compile_done, in_3d);
 
-    hp = InterlockedCompareExchangePointer((void * volatile *)&p->host_rect_pso, NULL, NULL);
+    hp = ReadPointerAcquire((void *const volatile *)&p->host_rect_pso);
     if (hp) return hp;
     if (InterlockedCompareExchange(&p->rect_compile_done, 0, 0))
         return xs_pso_materialize(p);
@@ -2531,7 +2531,7 @@ ID3D12PipelineState *xs_pso_materialize_quad(struct xs_pso *p, bool rect, UINT32
 
     if (!p->ps.data || !quad_mask || quad_mask > ARRAY_SIZE(p->quad_variants)) return NULL;
     slot = &p->quad_variants[quad_mask - 1];
-    variant = InterlockedCompareExchangePointer((void * volatile *)slot, NULL, NULL);
+    variant = ReadPointerAcquire((void *const volatile *)slot);
     if (!variant)
     {
         AcquireSRWLockExclusive(&p->quad_variant_lock);
@@ -2546,18 +2546,18 @@ ID3D12PipelineState *xs_pso_materialize_quad(struct xs_pso *p, bool rect, UINT32
      * pipeline while the workers build the masked pipeline for its first use. */
     if (rect)
     {
-        hp = InterlockedCompareExchangePointer((void * volatile *)&variant->host_rect_pso, NULL, NULL);
+        hp = ReadPointerAcquire((void *const volatile *)&variant->host_rect_pso);
         if (!hp)
         {
             if (InterlockedCompareExchange(&variant->rect_compile_done, 0, 0))
-                hp = InterlockedCompareExchangePointer((void * volatile *)&variant->host_pso, NULL, NULL);
+                hp = ReadPointerAcquire((void *const volatile *)&variant->host_pso);
             else if (!InterlockedCompareExchange(&variant->rect_urgent_queued, 1, 0))
                 xs_device_enqueue_ring(variant->dev, variant, 0u, true);
         }
     }
     else
     {
-        hp = InterlockedCompareExchangePointer((void * volatile *)&variant->host_pso, NULL, NULL);
+        hp = ReadPointerAcquire((void *const volatile *)&variant->host_pso);
         if (!hp && !InterlockedCompareExchange(&variant->compile_done, 0, 0)
                 && !InterlockedCompareExchange(&variant->urgent_queued, 1, 0))
             xs_device_enqueue_ring(variant->dev, variant, xs_pso_is_screen_pass(variant) ? 0u : 1u, true);

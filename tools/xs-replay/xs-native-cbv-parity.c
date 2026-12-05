@@ -33,6 +33,11 @@ typedef void (WINAPI *set_cbv_fn)(void *, UINT, D3D12_GPU_VIRTUAL_ADDRESS);
 typedef void (WINAPI *create_cbv_fn)(void *, const D3D12_CONSTANT_BUFFER_VIEW_DESC *, D3D12_CPU_DESCRIPTOR_HANDLE);
 typedef void (WINAPI *set_pso_fn)(void *, void *);
 typedef void (WINAPI *dispatch_fn)(void *, UINT, UINT, UINT);
+typedef HRESULT (WINAPI *committed_fn)(void *, const D3D12_HEAP_PROPERTIES *, D3D12_HEAP_FLAGS,
+        const D3D12_RESOURCE_DESC *, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE *, REFIID, void **);
+typedef HRESULT (WINAPI *signature_fn)(void *, const D3D12_COMMAND_SIGNATURE_DESC *, void *, REFIID, void **);
+typedef void (WINAPI *indirect_fn)(void *, void *, UINT, void *, UINT64, void *, UINT64);
+typedef HRESULT (WINAPI *present_fn)(void *, UINT, const void *, const void *);
 typedef HRESULT (CDECL *serialize_fn)(const D3D12_ROOT_SIGNATURE_DESC *, D3D_ROOT_SIGNATURE_VERSION,
         ID3DBlob **, ID3DBlob **);
 
@@ -66,12 +71,96 @@ static void transition(ID3D12GraphicsCommandList6 *list, ID3D12Resource *resourc
     ID3D12GraphicsCommandList6_ResourceBarrier(list, 1, &barrier);
 }
 
+enum { RECORDS_PER_THREAD = 16384, RECORDING_THREADS = 2 };
+
+struct dispatch_recording
+{
+    struct xs_cmd_list *list;
+    HANDLE ready, start;
+    DWORD_PTR affinity;
+    LONGLONG ticks;
+};
+
+static DWORD WINAPI record_dispatches(void *arg)
+{
+    struct dispatch_recording *rec = arg;
+    dispatch_fn dispatch = METHOD(rec->list, 14, dispatch_fn);
+    LARGE_INTEGER before, after;
+    UINT i;
+
+    if (rec->affinity && !SetThreadAffinityMask(GetCurrentThread(), rec->affinity)) return 1;
+    dispatch(rec->list, 0, 1, 1);
+    SetEvent(rec->ready);
+    if (WaitForSingleObject(rec->start, 5000) != WAIT_OBJECT_0) return 1;
+    QueryPerformanceCounter(&before);
+    for (i = 0; i < RECORDS_PER_THREAD; ++i) dispatch(rec->list, 0, 1, 1);
+    QueryPerformanceCounter(&after);
+    rec->ticks = after.QuadPart - before.QuadPart;
+    return 0;
+}
+
+static int time_shared_recording(HMODULE dll, struct xs_device *device, struct xs_root_sig *root,
+        struct xs_desc_heap *heap, D3D12_GPU_DESCRIPTOR_HANDLE table, ID3D12PipelineState *pso, D3D12_GPU_VIRTUAL_ADDRESS uav)
+{
+    struct dispatch_recording rec[RECORDING_THREADS];
+    struct xs_cmd_list *lists[RECORDING_THREADS];
+    void *allocators[RECORDING_THREADS];
+    HANDLE threads[RECORDING_THREADS], ready[RECORDING_THREADS], start;
+    DWORD_PTR cores, system_cores;
+    LARGE_INTEGER frequency;
+    LONGLONG ticks = 0;
+    UINT i;
+
+    EXPECT((start = CreateEventW(NULL, TRUE, FALSE, NULL)));
+    EXPECT(QueryPerformanceFrequency(&frequency));
+    EXPECT(GetProcessAffinityMask(GetCurrentProcess(), &cores, &system_cores));
+    for (i = 0; i < RECORDING_THREADS; ++i)
+    {
+        ID3D12GraphicsCommandList6 *host;
+        DWORD_PTR core = cores & -cores;
+
+        CHECK(METHOD(device, 9, allocator_fn)(device, 0, GUID_EXPORT(IID_ID3D12CommandAllocator), &allocators[i]));
+        CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocators[i], NULL,
+                GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&lists[i]));
+        host = lists[i]->host_cl;
+        METHOD(lists[i], 32, set_heaps_fn)(lists[i], 1, (void *const *)&heap);
+        METHOD(lists[i], 33, set_root_fn)(lists[i], root);
+        METHOD(lists[i], 35, set_table_fn)(lists[i], 1, table);
+        ID3D12GraphicsCommandList6_SetComputeRootUnorderedAccessView(host, 2, uav);
+        METHOD(lists[i], 25, set_pso_fn)(lists[i], pso);
+        EXPECT((ready[i] = CreateEventW(NULL, TRUE, FALSE, NULL)));
+        rec[i] = (struct dispatch_recording){lists[i], ready[i], start, core};
+        cores &= ~core;
+        EXPECT((threads[i] = CreateThread(NULL, 0, record_dispatches, &rec[i], 0, NULL)));
+    }
+    EXPECT(WaitForMultipleObjects(RECORDING_THREADS, ready, TRUE, 5000) == WAIT_OBJECT_0);
+    SetEvent(start);
+    EXPECT(WaitForMultipleObjects(RECORDING_THREADS, threads, TRUE, 5000) == WAIT_OBJECT_0);
+    for (i = 0; i < RECORDING_THREADS; ++i)
+    {
+        DWORD status;
+
+        EXPECT(GetExitCodeThread(threads[i], &status) && !status);
+        ticks = max(ticks, rec[i].ticks);
+        CHECK(METHOD(lists[i], 9, close_fn)(lists[i]));
+        IUnknown_Release((IUnknown *)lists[i]);
+        IUnknown_Release((IUnknown *)allocators[i]);
+        CloseHandle(ready[i]);
+        CloseHandle(threads[i]);
+    }
+    CloseHandle(start);
+    printf("%u threads, %u XS dispatch recordings each, %.3f ms total\n", RECORDING_THREADS, RECORDS_PER_THREAD,
+            1000.0 * ticks / frequency.QuadPart);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const bool timing = argc == 2 && !strcmp(argv[1], "--timing");
     const bool legacy = argc == 2 && !strcmp(argv[1], "--legacy");
     const bool dispatch_timing = argc == 3 && !strcmp(argv[1], "--dispatch-timing");
-    const bool paged = dispatch_timing || (argc == 3 && !strcmp(argv[1], "--paged-fssm"));
+    const bool indirect_timing = argc == 3 && !strcmp(argv[1], "--indirect-timing");
+    const bool paged = indirect_timing || dispatch_timing || (argc == 3 && !strcmp(argv[1], "--paged-fssm"));
     const bool fssm = paged || (argc == 3 && !strcmp(argv[1], "--fssm"));
     const UINT32 base = paged ? XS_DESC_RING_BASE + (1u << XS_DESC_PAGE_SHIFT) - 1 : 0;
     HMODULE dll = LoadLibraryA("d3d12_xs.dll"), compiler = LoadLibraryA("d3dcompiler_47.dll");
@@ -94,6 +183,7 @@ int main(int argc, char **argv)
             .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc = {0};
     ID3D12Resource *upload, *readback, *result;
+    struct xs_resource *indirect_args = NULL, *xs_result = NULL;
     ID3D12PipelineState *pso;
     ID3D12PipelineState *host_table_pso = NULL;
     ID3D12Fence *fence;
@@ -221,7 +311,13 @@ int main(int argc, char **argv)
         ID3D12Resource_Unmap(upload, 0, NULL);
         desc.Width = (paged ? 4 : 3) * sizeof(*values);
         desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &gpu, 0, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        if (indirect_timing)
+        {
+            CHECK(METHOD(device, 27, committed_fn)(device, &gpu, 0, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&xs_result));
+            result = xs_result->host_res;
+        }
+        else CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &gpu, 0, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&result));
         desc.Flags = 0;
         CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &rb, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -277,7 +373,8 @@ int main(int argc, char **argv)
         }
         EXPECT(entries[1].staged_host_va != placed->host_va + WIDTH - ROOT_OFFSET);
 
-        ID3D12GraphicsCommandList6_SetComputeRootUnorderedAccessView(host, 2, ID3D12Resource_GetGPUVirtualAddress(result));
+        if (indirect_timing) METHOD(list, 45, set_cbv_fn)(list, 2, xs_result->xbox_va);
+        else ID3D12GraphicsCommandList6_SetComputeRootUnorderedAccessView(host, 2, ID3D12Resource_GetGPUVirtualAddress(result));
         if (dispatch_timing)
         {
             enum { DISPATCHES = 16384 };
@@ -293,10 +390,13 @@ int main(int argc, char **argv)
             printf("%u XS compute dispatch recordings, %.3f ms total\n", DISPATCHES,
                     1000.0 * (after.QuadPart - before.QuadPart) / frequency.QuadPart);
         }
-        if (fssm) METHOD(list, 14, dispatch_fn)(list, 1, 1, 1);
-        else ID3D12GraphicsCommandList6_Dispatch(host, 1, 1, 1);
+        if (!fssm) ID3D12GraphicsCommandList6_Dispatch(host, 1, 1, 1);
+        else if (!indirect_timing) METHOD(list, 14, dispatch_fn)(list, 1, 1, 1);
         if (host_table_pso)
         {
+            const GUID signature_iid = {0xc36a797c, 0xec80, 0x4f0a, {0x89, 0x85, 0xa7, 0xb2, 0x47, 0x50, 0x82, 0xd1}};
+            const D3D12_INDIRECT_ARGUMENT_DESC arg = {.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH};
+            const D3D12_COMMAND_SIGNATURE_DESC sig = {sizeof(D3D12_DISPATCH_ARGUMENTS), 1, &arg};
             D3D12_RESOURCE_BARRIER barrier = {.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, .UAV = {result}};
 
             /* Switch the pipeline twice without rebinding the descriptor table. */
@@ -305,7 +405,29 @@ int main(int argc, char **argv)
             ID3D12GraphicsCommandList6_Dispatch(host, 1, 1, 1);
             ID3D12GraphicsCommandList6_ResourceBarrier(host, 1, &barrier);
             METHOD(list, 25, set_pso_fn)(list, pso);
-            METHOD(list, 14, dispatch_fn)(list, 1, 1, 1);
+            if (indirect_timing)
+            {
+                D3D12_RESOURCE_DESC arg_desc = desc;
+                D3D12_DISPATCH_ARGUMENTS *args;
+                struct xs_cmd_sig *signature;
+
+                arg_desc.Width = 2 * sizeof(*args);
+                CHECK(METHOD(device, 27, committed_fn)(device, &up, 0, &arg_desc,
+                        D3D12_RESOURCE_STATE_GENERIC_READ, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&indirect_args));
+                CHECK(ID3D12Resource_Map(indirect_args->host_res, 0, NULL, (void **)&args));
+                args[0] = (D3D12_DISPATCH_ARGUMENTS){0, 1, 1};
+                args[1] = (D3D12_DISPATCH_ARGUMENTS){1, 1, 1};
+                ID3D12Resource_Unmap(indirect_args->host_res, 0, NULL);
+                device->in_3d_world = 2;
+                CHECK(METHOD(queue, 32, present_fn)(queue, 0, NULL, NULL));
+                if (time_shared_recording(dll, device, root, heap, table, pso, xs_result->host_va)) return 2;
+                CHECK(METHOD(queue, 32, present_fn)(queue, 0, NULL, NULL));
+                CHECK(METHOD(queue, 32, present_fn)(queue, 0, NULL, NULL));
+                CHECK(METHOD(device, 41, signature_fn)(device, &sig, NULL, &signature_iid, (void **)&signature));
+                METHOD(list, 61, indirect_fn)(list, signature, 1, indirect_args, sizeof(D3D12_DISPATCH_ARGUMENTS), NULL, 0);
+                EXPECT(!IUnknown_Release((IUnknown *)signature));
+            }
+            else METHOD(list, 14, dispatch_fn)(list, 1, 1, 1);
         }
         transition(host, result, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
         ID3D12GraphicsCommandList6_CopyBufferRegion(host, readback, 0, result, 0, desc.Width);
@@ -348,8 +470,10 @@ int main(int argc, char **argv)
 
         ID3D12Resource_Unmap(readback, 0, NULL);
         ID3D12Resource_Release(readback);
-        ID3D12Resource_Release(result);
+        if (xs_result) IUnknown_Release((IUnknown *)xs_result);
+        else ID3D12Resource_Release(result);
         ID3D12Resource_Release(upload);
+        if (indirect_args) IUnknown_Release((IUnknown *)indirect_args);
         IUnknown_Release((IUnknown *)pso);
         if (host_table_pso) ID3D12PipelineState_Release(host_table_pso);
         IUnknown_Release((IUnknown *)fence);

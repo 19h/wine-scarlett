@@ -8,6 +8,11 @@
 #include "inflate.h"
 #include "inffast.h"
 
+#if defined(__GNUC__) && defined(__x86_64__)
+#  include <stdint.h>
+#  define WINE_INFLATE_WIDE_REFILL
+#endif
+
 #ifdef ASMINF
 #  pragma message("Assembler code may have bugs -- use at your own risk")
 #else
@@ -61,7 +66,11 @@ void ZLIB_INTERNAL inflate_fast(z_streamp strm, unsigned start) {
     unsigned whave;             /* valid bytes in the window */
     unsigned wnext;             /* window write index */
     unsigned char FAR *window;  /* allocated sliding window, if wsize != 0 */
+#ifdef WINE_INFLATE_WIDE_REFILL
+    uint64_t hold;              /* local strm->hold, with wider input refill */
+#else
     unsigned long hold;         /* local strm->hold */
+#endif
     unsigned bits;              /* local strm->bits */
     code const FAR *lcode;      /* local strm->lencode */
     code const FAR *dcode;      /* local strm->distcode */
@@ -99,10 +108,20 @@ void ZLIB_INTERNAL inflate_fast(z_streamp strm, unsigned start) {
        input data or output space */
     do {
         if (bits < 15) {
+#ifdef WINE_INFLATE_WIDE_REFILL
+            /* Wine x86-64: at least six input bytes remain at this point.
+               Keep the four-byte little-endian refill in a 64-bit reservoir. */
+            uint32_t word;
+            __builtin_memcpy(&word, in, sizeof(word));
+            hold += (uint64_t)word << bits;
+            bits += 32;
+            in += 4;
+#else
             hold += (unsigned long)(*in++) << bits;
             bits += 8;
             hold += (unsigned long)(*in++) << bits;
             bits += 8;
+#endif
         }
         here = lcode + (hold & lmask);
       dolen:
@@ -248,12 +267,37 @@ void ZLIB_INTERNAL inflate_fast(z_streamp strm, unsigned start) {
                 }
                 else {
                     from = out - dist;          /* copy direct from output */
-                    do {                        /* minimum length is three */
+#ifdef WINE_INFLATE_WIDE_REFILL
+                    /* Wide copies are disjoint when the distance reaches the
+                       copy width. Each copy can feed the next one. */
+                    if (dist >= 16) {
+                        while (len >= 16) {
+                            __builtin_memcpy(out, from, 16);
+                            out += 16;
+                            from += 16;
+                            len -= 16;
+                        }
+                    }
+                    if (dist >= 8) {
+                        while (len >= 8) {
+                            __builtin_memcpy(out, from, 8);
+                            out += 8;
+                            from += 8;
+                            len -= 8;
+                        }
+                    }
+                    else if (dist == 1) {
+                        __builtin_memset(out, from[0], len);
+                        out += len;
+                        continue;
+                    }
+#endif
+                    while (len > 2) {
                         *out++ = *from++;
                         *out++ = *from++;
                         *out++ = *from++;
                         len -= 3;
-                    } while (len > 2);
+                    }
                     if (len) {
                         *out++ = *from++;
                         if (len > 1)

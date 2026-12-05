@@ -192,8 +192,9 @@ static int upload_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     const bool dense = !strcmp(mode, "--upload-contiguous");
     const bool single = !strcmp(mode, "--upload-single");
     const bool page_tails = !strcmp(mode, "--upload-page-tails");
-    const UINT bytes = dense ? 5 * 1024 * 1024 : 1024 * 1024;
-    const UINT stride = page_tails ? PAGE : dense ? RUN : 2 * RUN;
+    const bool full_scan = !strcmp(mode, "--upload-fullscan");
+    const UINT bytes = full_scan ? 24 * 1024 * 1024 + RUN : dense ? 5 * 1024 * 1024 : 1024 * 1024;
+    const UINT stride = full_scan ? 521 * PAGE : page_tails ? PAGE : dense ? RUN : 2 * RUN;
     const D3D12_HEAP_PROPERTIES up = {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1};
     const D3D12_HEAP_PROPERTIES rb = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
     D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = bytes, .Height = 1,
@@ -246,14 +247,15 @@ static int upload_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     for (pass = 1; pass <= PASSES + 2; ++pass)
     {
         UINT size = single ? RUN : bytes;
+        UINT protect_offset = (bytes - 1) & ~(PAGE - 1);
 
         if (pass == PASSES + 1)
         {
-            EXPECT(VirtualProtect(data + bytes - PAGE, PAGE, PAGE_NOACCESS, &old_protection));
-            size = min(size, bytes - PAGE);
+            EXPECT(VirtualProtect(data + protect_offset, PAGE, PAGE_NOACCESS, &old_protection));
+            size = min(size, protect_offset);
         }
-        if (pass == PASSES + 2) EXPECT(VirtualProtect(data + bytes - PAGE, PAGE, PAGE_READWRITE, &old_protection));
-        for (off = page_tails ? PAGE - RUN : 0; off < size; off += stride)
+        if (pass == PASSES + 2) EXPECT(VirtualProtect(data + protect_offset, PAGE, PAGE_READWRITE, &old_protection));
+        for (off = page_tails || full_scan ? PAGE - RUN : 0; off < size; off += stride)
         {
             if (page_tails && (off & PAGE))
             {
@@ -264,6 +266,11 @@ static int upload_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
             }
             memset(data + off, pass, RUN);
             memset(expected + off, pass, RUN);
+        }
+        if (full_scan && size == bytes)
+        {
+            memset(data + bytes - RUN, pass, RUN);
+            memset(expected + bytes - RUN, pass, RUN);
         }
         QueryPerformanceCounter(&before);
         METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
@@ -281,6 +288,114 @@ static int upload_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     ID3D12Resource_Release(seed);
     IUnknown_Release((IUnknown *)placed);
     EXPECT(VirtualFree(data, 0, MEM_RELEASE));
+    free(expected);
+    return 0;
+}
+
+static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue, struct xs_cmd_list *list,
+        struct xs_cmd_alloc *allocator, ID3D12Fence *fence, HANDLE done, const char *mode)
+{
+    enum { MAX_BUFFERS = 33, RUN = 64, WARMUP = 4, PASSES = 24 };
+    const bool tail = !strcmp(mode, "--upload-fullscan-batch-tail");
+    const UINT count = tail ? MAX_BUFFERS : 16;
+    const UINT span = tail ? 768 * 1024 : 1536 * 1024;
+    const UINT bytes = count * span;
+    const D3D12_HEAP_PROPERTIES up = {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1};
+    const D3D12_HEAP_PROPERTIES rb = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
+    D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = bytes,
+            .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+            .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    D3D12_RESOURCE_BARRIER barrier = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            .Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES};
+    ID3D12Resource *seed, *result;
+    struct xs_resource *placed[MAX_BUFFERS];
+    BYTE *data[MAX_BUFFERS], *expected, *mapped, *actual;
+    LARGE_INTEGER before, after, frequency;
+    UINT64 ticks = 0;
+    UINT i, pass;
+    DWORD old_protection;
+
+    EXPECT((expected = malloc(bytes)));
+    memset(expected, 0x7d, bytes);
+    CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &up, 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
+            NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&seed));
+    CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &rb, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+            NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&result));
+    CHECK(ID3D12Resource_Map(seed, 0, NULL, (void **)&mapped));
+    memcpy(mapped, expected, bytes);
+    ID3D12Resource_Unmap(seed, 0, NULL);
+    desc.Width = span;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    for (i = 0; i < count; ++i)
+    {
+        EXPECT((data[i] = VirtualAlloc(NULL, span, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+        CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)data[i], &desc, D3D12_RESOURCE_STATE_COMMON,
+                NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&placed[i]));
+        EXPECT(!placed[i]->uav_watch_active);
+        barrier.Transition.pResource = placed[i]->host_res;
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+        ID3D12GraphicsCommandList6_ResourceBarrier(list->host_cl, 1, &barrier);
+        ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, placed[i]->host_res, 0, seed, i * span, span);
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_GENERIC_READ;
+        ID3D12GraphicsCommandList6_ResourceBarrier(list->host_cl, 1, &barrier);
+    }
+    CHECK(METHOD(list, 9, close_fn)(list));
+    if (submit(queue, list, fence, done, 1)) return 2;
+    CHECK(ID3D12CommandAllocator_Reset(allocator->host_alloc));
+    CHECK(METHOD(list, 10, reset_fn)(list, allocator, NULL));
+    for (i = 0; i < count; ++i)
+        ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, i * span, placed[i]->host_res, 0, span);
+    CHECK(METHOD(list, 9, close_fn)(list));
+
+    CHECK(ID3D12Resource_Map(result, 0, NULL, (void **)&actual));
+    EXPECT(QueryPerformanceFrequency(&frequency));
+    if (getenv("XS_WATCH_TRAFFIC"))
+    {
+        device->in_3d_world = 2;
+        device->dbg_present_count = 50;
+    }
+    for (pass = 1; pass <= PASSES + 2; ++pass)
+    {
+        if (pass == PASSES + 1)
+        {
+            EXPECT(VirtualProtect(data[0] + span / 2, PAGE, PAGE_NOACCESS, &old_protection));
+            memset(data[0] + span / 2 + PAGE, pass, RUN);
+            memset(expected + span / 2 + PAGE, pass, RUN);
+        }
+        if (pass == PASSES + 2)
+        {
+            EXPECT(VirtualProtect(data[0] + span / 2, PAGE, PAGE_READWRITE, &old_protection));
+            memset(data[0] + span / 2, pass, RUN);
+            memset(expected + span / 2, pass, RUN);
+        }
+        for (i = pass % 3; i < count; i += 3)
+        {
+            UINT offset = ((i * 17 + pass * 13) % (span / PAGE)) * PAGE + PAGE - RUN;
+
+            memset(data[i] + offset, pass, RUN);
+            memset(expected + i * span + offset, pass, RUN);
+        }
+        QueryPerformanceCounter(&before);
+        METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
+        QueryPerformanceCounter(&after);
+        if (pass > WARMUP && pass <= PASSES) ticks += after.QuadPart - before.QuadPart;
+        CHECK(METHOD(queue, 16, signal_fn)(queue, fence, pass + 1));
+        CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass + 1, done));
+        EXPECT(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
+        EXPECT(!memcmp(actual, expected, bytes));
+    }
+    printf("%u fallback buffers matched fenced readback, %.3f ms/submit\n",
+            count, 1000.0 * ticks / frequency.QuadPart / (PASSES - WARMUP));
+    ID3D12Resource_Unmap(result, 0, NULL);
+    ID3D12Resource_Release(result);
+    ID3D12Resource_Release(seed);
+    for (i = 0; i < count; ++i)
+    {
+        IUnknown_Release((IUnknown *)placed[i]);
+        EXPECT(VirtualFree(data[i], 0, MEM_RELEASE));
+    }
     free(expected);
     return 0;
 }
@@ -790,8 +905,11 @@ int main(int argc, char **argv)
     const bool overlap = argc == 2 && !strcmp(argv[1], "--overlap");
     const bool remap = argc == 2 && (!strcmp(argv[1], "--remap") || !strcmp(argv[1], "--remap-fallback")
             || !strcmp(argv[1], "--remap-timing") || !strcmp(argv[1], "--remap-small"));
+    const bool full_scan_batch = argc == 2 && (!strcmp(argv[1], "--upload-fullscan-batch")
+            || !strcmp(argv[1], "--upload-fullscan-batch-tail"));
     const bool upload = argc == 2 && (!strcmp(argv[1], "--upload-fragments") || !strcmp(argv[1], "--upload-contiguous")
-            || !strcmp(argv[1], "--upload-single") || !strcmp(argv[1], "--upload-page-tails"));
+            || !strcmp(argv[1], "--upload-single") || !strcmp(argv[1], "--upload-page-tails")
+            || !strcmp(argv[1], "--upload-fullscan"));
     HMODULE dll;
     HANDLE done;
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {.Type = copy_queue ? D3D12_COMMAND_LIST_TYPE_COPY
@@ -835,7 +953,7 @@ int main(int argc, char **argv)
     EXPECT(argc <= 2 || api_copy || (argc == 3 && api_distinct) || (bound && (paged_rewrite || staged_distinct)));
     dll = LoadLibraryA("d3d12_xs.dll");
     done = CreateEventW(NULL, FALSE, FALSE, NULL);
-    EXPECT((argc == 1 || api_writes || timing || placed || overlap || remap || upload) && dll && done);
+    EXPECT((argc == 1 || api_writes || timing || placed || overlap || remap || upload || full_scan_batch) && dll && done);
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
     CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
@@ -843,11 +961,12 @@ int main(int argc, char **argv)
     CHECK(METHOD(device, 12, list_fn)(device, 0, queue_desc.Type, allocator, NULL,
             GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&list));
     CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
-    if (placed || overlap || remap || upload)
+    if (placed || overlap || remap || upload || full_scan_batch)
     {
         int status = placed ? placed_timing(dll, device, queue, list, fence, done, argv[1])
                 : remap ? remap_parity(dll, device, queue, list, fence, done, argv[1])
                 : upload ? upload_parity(dll, device, queue, list, allocator, fence, done, argv[1])
+                : full_scan_batch ? fullscan_batch_parity(dll, device, queue, list, allocator, fence, done, argv[1])
                 : overlap_parity(dll, device, queue, list, allocator, fence, done);
 
         IUnknown_Release((IUnknown *)fence);

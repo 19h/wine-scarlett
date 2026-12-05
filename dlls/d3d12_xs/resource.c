@@ -3602,8 +3602,55 @@ static inline bool xs_shadow_equal(const BYTE *a, const BYTE *b, SIZE_T size, SI
     return !size || !memcmp(a, b, size);
 }
 
+typedef SIZE_T (*xs_uav_clean_prefix_fn)(const BYTE *, const BYTE *, SIZE_T);
+
+#if defined(__x86_64__) && !defined(__arm64ec__)
+/* The full-scan path often compares several MiB with only a few dirty
+ * pages. Skip complete clean pages before the 64-byte run builder. */
+static SIZE_T __attribute__((target("avx2"))) xs_uav_clean_prefix_avx2(const BYTE *a, const BYTE *b, SIZE_T size)
+{
+    SIZE_T i = 0;
+
+    while (size - i >= 128)
+    {
+        __m256i d0 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(a + i)),
+                _mm256_loadu_si256((const __m256i *)(b + i)));
+        __m256i d1 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(a + i + 32)),
+                _mm256_loadu_si256((const __m256i *)(b + i + 32)));
+        __m256i d2 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(a + i + 64)),
+                _mm256_loadu_si256((const __m256i *)(b + i + 64)));
+        __m256i d3 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(a + i + 96)),
+                _mm256_loadu_si256((const __m256i *)(b + i + 96)));
+        __m256i diff = _mm256_or_si256(_mm256_or_si256(d0, d1), _mm256_or_si256(d2, d3));
+
+        if (!_mm256_testz_si256(diff, diff)) return i & ~(SIZE_T)4095;
+        i += 128;
+    }
+
+    return i == size || !memcmp(a + i, b + i, size - i) ? size : i & ~(SIZE_T)4095;
+}
+#endif
+
+static xs_uav_clean_prefix_fn xs_uav_full_scan_prefix(void)
+{
+#if defined(__x86_64__) && !defined(__arm64ec__)
+    static int avx2_available = -1;
+    int available = __atomic_load_n(&avx2_available, __ATOMIC_RELAXED);
+
+    if (available < 0)
+    {
+        available = IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE)
+                && (GetEnabledXStateFeatures() & XSTATE_MASK_AVX);
+        __atomic_store_n(&avx2_available, available, __ATOMIC_RELAXED);
+    }
+    if (available) return xs_uav_clean_prefix_avx2;
+#endif
+    return NULL;
+}
+
 static void xs_uav_compare_slice(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
-        struct xs_resource *res, UINT64 slice_start, UINT64 slice_end, bool *buf_dirty, bool *gpu_work)
+        struct xs_resource *res, UINT64 slice_start, UINT64 slice_end, bool *buf_dirty, bool *gpu_work,
+        xs_uav_clean_prefix_fn clean_prefix)
 {
     const BYTE *cpu = (const BYTE *)res->cpu_ptr;
     BYTE *shd = res->uav_buf_shadow;
@@ -3618,9 +3665,15 @@ static void xs_uav_compare_slice(struct xs_device *dev, ID3D12GraphicsCommandLis
     if (xs_watch_count_traffic) res->dbg_watch_compared += slice_end - slice_start;
     while (cur < slice_end)
     {
-        UINT64 page_end = cur + min(4096, slice_end - cur);
+        UINT64 page_end;
         SIZE_T prefix;
 
+        if (clean_prefix && run_start == ~0ull && slice_end - cur >= 16384)
+        {
+            cur += clean_prefix(cpu + cur, shd + cur, slice_end - cur);
+            if (cur == slice_end) break;
+        }
+        page_end = cur + min(4096, slice_end - cur);
         if (xs_shadow_equal(cpu + cur, shd + cur, page_end - cur, &prefix))
         {
             if (run_start != ~0ull)
@@ -3675,11 +3728,12 @@ static LONG xs_guest_read_fault(EXCEPTION_POINTERS *ep, void *ctx)
 }
 
 static void xs_uav_diff_and_upload_slice(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
-        struct xs_resource *res, UINT64 start, UINT64 end, bool *buf_dirty, bool *gpu_work)
+        struct xs_resource *res, UINT64 start, UINT64 end, bool *buf_dirty, bool *gpu_work,
+        xs_uav_clean_prefix_fn clean_prefix)
 {
     __TRY
     {
-        xs_uav_compare_slice(dev, host_cl, res, start, end, buf_dirty, gpu_work);
+        xs_uav_compare_slice(dev, host_cl, res, start, end, buf_dirty, gpu_work, clean_prefix);
     }
     __EXCEPT_CTX(xs_guest_read_fault, res)
     {
@@ -3694,6 +3748,7 @@ static void xs_uav_diff_and_upload_slice(struct xs_device *dev, ID3D12GraphicsCo
 static void xs_uav_full_scan_buf(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
         struct xs_resource *res, bool *buf_dirty, bool *gpu_work)
 {
+    xs_uav_clean_prefix_fn clean_prefix = xs_uav_full_scan_prefix();
     const BYTE *cpu = (const BYTE *)res->cpu_ptr;
     UINT64 total = res->desc.Width;
     UINT64 off = 0;
@@ -3710,10 +3765,112 @@ static void xs_uav_full_scan_buf(struct xs_device *dev, ID3D12GraphicsCommandLis
 
         if (mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
         {
-            xs_uav_diff_and_upload_slice(dev, host_cl, res, off, reg_end, buf_dirty, gpu_work);
+            xs_uav_diff_and_upload_slice(dev, host_cl, res, off, reg_end, buf_dirty, gpu_work, clean_prefix);
         }
         off = reg_end;
     }
+}
+
+#define XS_UAV_FULL_SCAN_BATCH 32u
+
+struct xs_uav_full_scan_job
+{
+    struct xs_resource *res;
+    bool *dirty;
+    SIZE_T prefix;
+};
+
+struct xs_uav_full_scan_batch
+{
+    struct xs_uav_full_scan_job jobs[XS_UAV_FULL_SCAN_BATCH];
+    xs_uav_clean_prefix_fn compare;
+    UINT64 bytes;
+    UINT32 count;
+    LONG next;
+};
+
+static void CALLBACK xs_uav_compare_full_scan_batch(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
+{
+    struct xs_uav_full_scan_batch *batch = context;
+    UINT32 i;
+
+    while ((i = InterlockedIncrement(&batch->next) - 1) < batch->count)
+    {
+        struct xs_uav_full_scan_job *job = &batch->jobs[i];
+        struct xs_resource *res = job->res;
+
+        if (job->prefix == ~(SIZE_T)0) continue;
+        __TRY
+        {
+            job->prefix = batch->compare(res->cpu_ptr, res->uav_buf_shadow, res->desc.Width);
+        }
+        __EXCEPT_CTX(xs_guest_read_fault, res)
+        {
+            job->prefix = ~(SIZE_T)0;
+        }
+        __ENDTRY
+    }
+}
+
+static void xs_uav_flush_full_scan_batch(struct xs_uav_full_scan_batch *batch, struct xs_device *dev,
+        ID3D12GraphicsCommandList *list, bool *gpu_work)
+{
+    struct gameos_read_range ranges[XS_UAV_FULL_SCAN_BATCH];
+    struct gameos_read_epoch epochs[XS_UAV_FULL_SCAN_BATCH] = {0};
+    xs_direct_graphics_call call;
+    UINT32 i, count = batch->count, ready = 0;
+    PTP_WORK work;
+
+    if (!count) return;
+    if (count > 1 && batch->bytes >= (4u << 20) && (call = xs_watch_graphics_call()))
+    {
+        for (i = 0; i < count; ++i)
+        {
+            struct xs_resource *res = batch->jobs[i].res;
+
+            ranges[i] = (struct gameos_read_range){(UINT_PTR)res->cpu_ptr, res->desc.Width};
+        }
+        if (!call(GAMEOS_QUERY_READABLE_RANGES, ranges, count * sizeof(*ranges), epochs, count * sizeof(*epochs)))
+        {
+            for (i = 0; i < count; ++i)
+                if (ranges[i].size == ranges[i].readable && xs_read_epoch_current(&epochs[i]))
+                {
+                    batch->jobs[i].prefix = 0;
+                    ++ready;
+                }
+        }
+    }
+    if (ready > 1 && (work = CreateThreadpoolWork(xs_uav_compare_full_scan_batch, batch, NULL)))
+    {
+        /* Workers read only the guest allocation and its CPU shadow.
+         * The submitting thread owns the staging pool and copy order. */
+        batch->next = 0;
+        SubmitThreadpoolWork(work);
+        xs_uav_compare_full_scan_batch(NULL, batch, NULL);
+        WaitForThreadpoolWorkCallbacks(work, TRUE);
+        CloseThreadpoolWork(work);
+        TRACE("Compared clean prefixes of %u placed buffers with a helper.\n", ready);
+    }
+    else ready = 0;
+
+    for (i = 0; i < count; ++i)
+    {
+        const struct xs_uav_full_scan_job *job = &batch->jobs[i];
+        struct xs_resource *res = job->res;
+
+        if (!ready || job->prefix == ~(SIZE_T)0 || !xs_read_epoch_current(&epochs[i]))
+        {
+            xs_uav_full_scan_buf(dev, list, res, job->dirty, gpu_work);
+            continue;
+        }
+
+        if (xs_watch_count_traffic) res->dbg_watch_compared += job->prefix;
+        if (job->prefix < res->desc.Width)
+            xs_uav_diff_and_upload_slice(dev, list, res, job->prefix, res->desc.Width, job->dirty, gpu_work, batch->compare);
+    }
+
+    batch->count = 0;
+    batch->bytes = 0;
 }
 
 struct xs_watched_item
@@ -4608,6 +4765,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
     struct gameos_watch_slice slices[3 * ARRAY_SIZE(ranges)];
     struct xs_watch_plan *watch_plan;
     struct xs_watch_copy_batch copies;
+    struct xs_uav_full_scan_batch full_scans;
     xs_direct_graphics_call query_ranges = xs_watch_graphics_call();
     ULONG watch_query = GAMEOS_QUERY_WATCH_EXTENTS;
     struct xs_resource **bufs = stack_bufs;
@@ -4818,6 +4976,9 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
     if (nheaps) xs_ft_add(XS_FT_UP_HEAPS, ft_sec);
     ft_sec = xs_ft_now();
     watch_plan = xs_query_watch_plan(dev, query_ranges, bufs, nplaced, buffer_generation);
+    full_scans.count = 0;
+    full_scans.bytes = 0;
+    full_scans.compare = sync_bufs && xs_watch_parallel_enabled() ? xs_uav_full_scan_prefix() : NULL;
     use_prepared = watch_plan && watch_plan->prepared && !verify_frame && watch_plan->item_count
             && xs_reserve_watched_items(&watched, nwatched, &wcap, stack_watched, nwatched + watch_plan->item_count);
     placed_walk = use_prepared ? watch_plan->pending_count : nplaced;
@@ -4919,7 +5080,14 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
                 res->uav_watch_retry = res->uav_watch_active ? 0 : 1;
             }
             res->uav_watch_initial = false;
-            xs_uav_full_scan_buf(dev, host_cl, res, &dirty_flags[i], &gpu_work);
+            if (!res->uav_watch_active && full_scans.compare && res->desc.Width >= (256u << 10))
+            {
+                if (full_scans.count == ARRAY_SIZE(full_scans.jobs))
+                    xs_uav_flush_full_scan_batch(&full_scans, dev, host_cl, &gpu_work);
+                full_scans.jobs[full_scans.count++] = (struct xs_uav_full_scan_job){res, &dirty_flags[i], ~(SIZE_T)0};
+                full_scans.bytes += res->desc.Width;
+            }
+            else xs_uav_full_scan_buf(dev, host_cl, res, &dirty_flags[i], &gpu_work);
             if (use_prepared && res->uav_watch_active) xs_invalidate_watch_items(dev);
         }
         else
@@ -4959,6 +5127,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
                 xs_invalidate_watch_items(dev);
         }
     }
+    xs_uav_flush_full_scan_batch(&full_scans, dev, host_cl, &gpu_work);
     if (!use_prepared && watch_plan && watch_plan->retained && !watch_plan->prepared)
         xs_prepare_watch_items(watch_plan, bufs);
 
@@ -5226,7 +5395,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
                                 if (p1 <= b0) continue;
                                 xs_uav_diff_and_upload_slice(dev, host_cl, res,
                                         max(p0, b0) - b0, min(p1, b1) - b0,
-                                        &dirty_flags[item->item_idx], &gpu_work);
+                                        &dirty_flags[item->item_idx], &gpu_work, NULL);
                             }
                         }
                     }

@@ -167,7 +167,9 @@ static int overlap_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_q
 
 int main(int argc, char **argv)
 {
-    const bool va_churn = argc == 2 && !strcmp(argv[1], "--paged-va-churn");
+    const bool va_burst = argc == 2 && !strcmp(argv[1], "--paged-va-burst");
+    const bool va_churn = va_burst || (argc == 2 && !strcmp(argv[1], "--paged-va-churn"));
+    const UINT32 churn_offset = va_burst ? 1u << XS_VA_REGION_SHIFT : WIDTH;
     const bool paged_rewrite = argc == 2 && !strcmp(argv[1], "--paged-rewrite");
     const bool rewrite = paged_rewrite || (argc == 2 && !strcmp(argv[1], "--rewrite"));
     const bool paged = va_churn || paged_rewrite || (argc == 2 && !strcmp(argv[1], "--paged-timing"));
@@ -225,8 +227,10 @@ int main(int argc, char **argv)
     EXPECT(heap->shadow_watch_active);
     EXPECT(!paged || heap->ring_pt);
     device->in_3d_world = 2;
-    EXPECT((data = VirtualAlloc(NULL, 2 * WIDTH, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    EXPECT((data = VirtualAlloc(NULL, (va_burst ? 2 : 1) * churn_offset + WIDTH,
+            MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
     va = (UINT_PTR)data;
+    if (va_burst) va = (va + churn_offset) & ~((UINT64)churn_offset - 1);
     CHECK(METHOD(device, 44, placed_fn)(device, va, &resource_desc, D3D12_RESOURCE_STATE_COMMON,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&first));
     CHECK(METHOD(list, 9, close_fn)(list));
@@ -242,9 +246,14 @@ int main(int argc, char **argv)
 
             if (va_churn)
             {
-                CHECK(METHOD(device, 44, placed_fn)(device, va + WIDTH, &resource_desc, D3D12_RESOURCE_STATE_COMMON,
-                        NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&second));
-                IUnknown_Release((IUnknown *)second);
+                unsigned int i, mutations = va_burst ? XS_VA_HISTORY_SIZE / 2 + 1 : 1;
+
+                for (i = 0; i < mutations; ++i)
+                {
+                    CHECK(METHOD(device, 44, placed_fn)(device, va + churn_offset, &resource_desc,
+                            D3D12_RESOURCE_STATE_COMMON, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&second));
+                    IUnknown_Release((IUnknown *)second);
+                }
             }
             /* Alternate changed records with same-byte writes in paged timing mode. */
             for (slot = first_slot; slot < end_slot; slot += PAGE_SLOTS)
@@ -272,21 +281,23 @@ int main(int argc, char **argv)
         if (va_churn)
         {
             struct xs_resource *unrelated;
+            UINT32 overlap_offset = va_burst ? PAGE : 0;
 
-            CHECK(METHOD(device, 44, placed_fn)(device, va, &resource_desc, D3D12_RESOURCE_STATE_COMMON,
+            /* In the burst case the replacement begins in the preceding VA region. */
+            CHECK(METHOD(device, 44, placed_fn)(device, va - overlap_offset, &resource_desc, D3D12_RESOURCE_STATE_COMMON,
                     NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&second));
             EXPECT(second->host_va != first->host_va);
             /* Overwrite the recorded overlapping registration before the next scan. */
             for (pass = 0; pass <= XS_VA_HISTORY_SIZE / 2; ++pass)
             {
-                CHECK(METHOD(device, 44, placed_fn)(device, va + WIDTH, &resource_desc, D3D12_RESOURCE_STATE_COMMON,
+                CHECK(METHOD(device, 44, placed_fn)(device, va + churn_offset, &resource_desc, D3D12_RESOURCE_STATE_COMMON,
                         NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&unrelated));
                 IUnknown_Release((IUnknown *)unrelated);
             }
             write_view(heap, first_slot, va + (first_slot % ACTIVE) * 256, false);
             if (submit(queue, list, fence, done, PASSES + 2)) return 2;
-            EXPECT(heap->entries[first_slot].staged_host_va == second->host_va + (first_slot % ACTIVE) * 256);
-            EXPECT(heap->entries[first_slot + 1].staged_host_va == second->host_va + ((first_slot + 1) % ACTIVE) * 256);
+            EXPECT(heap->entries[first_slot].staged_host_va == second->host_va + overlap_offset + (first_slot % ACTIVE) * 256);
+            EXPECT(heap->entries[first_slot + 1].staged_host_va == second->host_va + overlap_offset + ((first_slot + 1) % ACTIVE) * 256);
             IUnknown_Release((IUnknown *)second);
             write_view(heap, first_slot, va + (first_slot % ACTIVE) * 256, false);
             if (submit(queue, list, fence, done, PASSES + 3)) return 2;

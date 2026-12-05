@@ -395,6 +395,7 @@ struct spv_ctx
     UINT32 ps_out_comp_type[8]; /* XS_COMP_* */
     UINT32 ps_out_type_id[8];
     UINT32 a8_rt_mask;          /* bitmask of MRTs backed by DXGI_FORMAT_A8_UNORM (VK_FORMAT_R8_UNORM) */
+    UINT32 t_fn_wide_buffer_srv, fn_wide_buffer_srv[2]; /* fixed, nonuniform descriptor index */
 
     /* EntryPoint interface list */
     UINT32 iface_vars[MAX_SPV_IFACE];
@@ -5266,6 +5267,100 @@ static UINT32 emit_heap_slot_meta(struct spv_ctx *c, UINT32 sbase)
     return meta;
 }
 
+static UINT32 emit_wide_buffer_srv_view(struct spv_ctx *c, UINT32 array, UINT32 slot, bool non_uniform)
+{
+    UINT32 ptr = alloc_id(c);
+
+    spv_op(&c->sec_body, SpvOpAccessChain, 5);
+    spv_put(&c->sec_body, c->t_ptr_uc_img_buf_srv); spv_put(&c->sec_body, ptr);
+    spv_put(&c->sec_body, array); spv_put(&c->sec_body, slot);
+    if (non_uniform) add_decor(c, ptr, SpvDecorationNonUniform);
+    ptr = emit_load(c, c->t_img_buf_srv, ptr);
+    if (non_uniform) add_decor(c, ptr, SpvDecorationNonUniform);
+    return ptr;
+}
+
+static UINT32 ensure_wide_buffer_srv(struct spv_ctx *c, bool non_uniform)
+{
+    UINT32 fn, array, slot, offset, meta, wide, aligned, usable, img, row, size, index, i;
+    UINT32 wide_label, fetch_label, short_label, fallback, words[4], value;
+    struct spv_buf saved;
+
+    if (c->fn_wide_buffer_srv[non_uniform]) return c->fn_wide_buffer_srv[non_uniform];
+    ensure_img_buf_srv_type(c);
+    array = ensure_heap_array(c, &c->var_heap_buf_srv, c->t_img_buf_srv, c->mutable_heap_set);
+    c->used_image_query = true;
+    fn = c->fn_wide_buffer_srv[non_uniform] = alloc_id(c);
+    if (!c->t_fn_wide_buffer_srv)
+    {
+        c->t_fn_wide_buffer_srv = alloc_id(c);
+        spv_op(&c->sec_types, SpvOpTypeFunction, 6);
+        spv_put(&c->sec_types, c->t_fn_wide_buffer_srv); spv_put(&c->sec_types, c->t_v4u32);
+        for (i = 0; i < 3; ++i) spv_put(&c->sec_types, c->t_u32);
+    }
+
+    saved = c->sec_body;
+    c->sec_body = c->sec_funcs;
+    slot = alloc_id(c); offset = alloc_id(c); meta = alloc_id(c);
+    wide_label = alloc_id(c); fallback = alloc_id(c);
+    fetch_label = alloc_id(c); short_label = alloc_id(c);
+    spv_op(&c->sec_body, SpvOpFunction, 5);
+    spv_put(&c->sec_body, c->t_v4u32); spv_put(&c->sec_body, fn);
+    spv_put(&c->sec_body, SpvFunctionControlDontInlineMask); spv_put(&c->sec_body, c->t_fn_wide_buffer_srv);
+    spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, slot);
+    spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, offset);
+    spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, meta);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, alloc_id(c));
+
+    wide = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, meta, const_u32(c, XS_DESC_WIDE_SHIFT));
+    /* A nonzero typed class also occupies the top two bits of wide. */
+    usable = emit_binop(c, SpvOpULessThan, c->t_bool,
+            emit_binop(c, SpvOpISub, c->t_u32, wide, const_u32(c, 1)), const_u32(c, XS_DESC_WIDE_SLOTS));
+    aligned = emit_binop(c, SpvOpIEqual, c->t_bool,
+            emit_binop(c, SpvOpBitwiseAnd, c->t_u32, offset, const_u32(c, 15)), const_u32(c, 0));
+    usable = emit_binop(c, SpvOpLogicalAnd, c->t_bool, usable, aligned);
+    spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
+    spv_put(&c->sec_body, fallback); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
+    spv_op(&c->sec_body, SpvOpBranchConditional, 4);
+    spv_put(&c->sec_body, usable); spv_put(&c->sec_body, wide_label); spv_put(&c->sec_body, fallback);
+
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, wide_label);
+    index = emit_binop(c, SpvOpIAdd, c->t_u32, wide, const_u32(c, XS_DESC_TYPED_BASE + XS_DESC_WIDE_BASE - 1));
+    img = emit_wide_buffer_srv_view(c, array, index, non_uniform);
+    size = emit_unop(c, SpvOpImageQuerySize, c->t_u32, img);
+    row = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, offset, const_u32(c, 4));
+    usable = emit_binop(c, SpvOpULessThan, c->t_bool, row, size);
+    spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
+    spv_put(&c->sec_body, short_label); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
+    spv_op(&c->sec_body, SpvOpBranchConditional, 4);
+    spv_put(&c->sec_body, usable); spv_put(&c->sec_body, fetch_label); spv_put(&c->sec_body, short_label);
+
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, fetch_label);
+    value = emit_binop(c, SpvOpImageFetch, c->t_v4u32, img, emit_bitcast(c, c->t_i32, row));
+    spv_op(&c->sec_body, SpvOpReturnValue, 2); spv_put(&c->sec_body, value);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, short_label);
+    spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, fallback);
+
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, fallback);
+    img = emit_wide_buffer_srv_view(c, array, slot, non_uniform);
+    for (i = 0; i < 4; ++i)
+    {
+        struct buffer_read_source source = {BUFFER_READ_SRV, img};
+        UINT32 address = i ? emit_binop(c, SpvOpIAdd, c->t_u32, offset, const_u32(c, 4 * i)) : offset;
+
+        words[i] = emit_buffer_read_word(c, &source, address);
+    }
+    value = alloc_id(c);
+    spv_op(&c->sec_body, SpvOpCompositeConstruct, 7);
+    spv_put(&c->sec_body, c->t_v4u32); spv_put(&c->sec_body, value);
+    for (i = 0; i < 4; ++i) spv_put(&c->sec_body, words[i]);
+    spv_op(&c->sec_body, SpvOpReturnValue, 2); spv_put(&c->sec_body, value);
+    spv_op(&c->sec_body, SpvOpFunctionEnd, 1);
+    c->sec_funcs = c->sec_body;
+    c->sec_body = saved;
+    return fn;
+}
+
 static UINT32 emit_stride_from_meta(struct spv_ctx *c, UINT32 meta)
 {
     UINT32 st, ok, typed, mask;
@@ -10101,11 +10196,24 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
         }
         else if (in->op >= 0x0cu && in->op <= 0x0fu)
         {
-            UINT32 words[4], k, n = 1;
+            UINT32 words[4], k, n = 1, wide_slot = 0;
+            enum prov_kind kind = PROV_NONE;
             if (in->op == 0x0du) n = 2;
             else if (in->op == 0x0fu) n = 3;
             else if (in->op == 0x0eu) n = 4;
-            emit_buffer_read_dwords(c, in->sbase, byte_off, n, words);
+            if ((c->a8_rt_mask & XS_SHADER_WIDE_BUFFER_SRV) && n == 4 && slot_meta
+                    && in->idxen && !in->offen && !(in->offset & 15) && bp && !bp->has_addr_offset
+                    && (in->soffset == 128u || in->soffset == GFX10_OP_NULL))
+                wide_slot = emit_heap_desc_idx(c, in->sbase, &kind);
+            if (wide_slot && kind == PROV_HEAP_SRV)
+            {
+                bool non_uniform = bp->dyn_idx_var && !get_fixed_desc_idx(c, in->sbase);
+                UINT32 args[3] = {wide_slot, byte_off, slot_meta};
+                UINT32 result = emit_fn_call_n(c, c->t_v4u32, ensure_wide_buffer_srv(c, non_uniform), 3, args);
+
+                for (k = 0; k < 4; ++k) words[k] = emit_extract(c, c->t_u32, result, k);
+            }
+            else emit_buffer_read_dwords(c, in->sbase, byte_off, n, words);
             for (k = 0; k < n; ++k) wr_v_u32(c, in->vdata + k, words[k]);
         }
         else if (in->op == 0x18u || in->op == 0x1au) /* buffer_store_byte / short */

@@ -700,6 +700,8 @@ void vkd3d_buffer_view_cache_purge(struct d3d12_device *device, VkBuffer buffer)
 void vkd3d_buffer_view_cache_cleanup(struct d3d12_device *device);
 bool vkd3d_create_buffer_view(struct d3d12_device *device, uint32_t magic, VkBuffer vk_buffer,
         const struct vkd3d_format *format, VkDeviceSize offset, VkDeviceSize size, struct vkd3d_view **view);
+BOOL CDECL vkd3d_scarlett_create_wide_buffer_srv(ID3D12Device *iface, ID3D12Resource *resource,
+        UINT64 offset, UINT64 size, D3D12_CPU_DESCRIPTOR_HANDLE destination);
 bool vkd3d_create_texture_view(struct d3d12_device *device, uint32_t magic, VkImage vk_image,
         const struct vkd3d_texture_view_desc *desc, struct vkd3d_view **view);
 

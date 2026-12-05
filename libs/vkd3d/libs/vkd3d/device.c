@@ -3829,6 +3829,21 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CheckFeatureSupport(ID3D12Device9 
         device->scarlett_descriptor_tables = true;
         return S_OK;
     }
+    if (feature == WINE_D3D12_FEATURE_SCARLETT_WIDE_BUFFER_SRV)
+    {
+        wine_d3d12_create_wide_buffer_srv *create_view = feature_data;
+        const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+        const VkFormatFeatureFlags required = VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT
+                | VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT;
+        VkFormatProperties properties;
+
+        if (!create_view || feature_data_size != sizeof(*create_view)) return E_INVALIDARG;
+        if (!device->use_vk_heaps) return E_NOTIMPL;
+        VK_CALL(vkGetPhysicalDeviceFormatProperties(device->vk_physical_device, VK_FORMAT_R32G32B32A32_UINT, &properties));
+        if ((properties.bufferFeatures & required) != required) return E_NOTIMPL;
+        *create_view = vkd3d_scarlett_create_wide_buffer_srv;
+        return S_OK;
+    }
 
     TRACE("iface %p, feature %s, feature_data %p, feature_data_size %u.\n",
             iface, debug_d3d12_feature(feature), feature_data, feature_data_size);

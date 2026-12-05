@@ -26,12 +26,15 @@
 #define WINE_D3D12_FEATURE_IMAGE_ATOMIC_INT64 ((D3D12_FEATURE)0x58530004)
 #define WINE_D3D12_FEATURE_UNIFORM_BUFFER_LIMITS ((D3D12_FEATURE)0x58530005)
 #define WINE_D3D12_FEATURE_SCARLETT_DESCRIPTOR_TABLES ((D3D12_FEATURE)0x58530006)
+#define WINE_D3D12_FEATURE_SCARLETT_WIDE_BUFFER_SRV ((D3D12_FEATURE)0x58530007)
 
 /* Query this on the private Scarlett device before creating pipelines. It
  * enables the SPIR-V table-base specialization and returns the bind entry
  * point that supplies both the host handle and the guest index. */
 typedef void (CDECL *wine_d3d12_set_scarlett_descriptor_table)(ID3D12GraphicsCommandList *list,
         BOOL compute, UINT index, D3D12_GPU_DESCRIPTOR_HANDLE handle, UINT guest_index);
+typedef BOOL (CDECL *wine_d3d12_create_wide_buffer_srv)(ID3D12Device *device, ID3D12Resource *resource,
+        UINT64 offset, UINT64 size, D3D12_CPU_DESCRIPTOR_HANDLE destination);
 
 #define WINE_D3D12_SCARLETT_SPIRV_GENERATOR 0x58534332u /* XSC2 */
 #define WINE_D3D12_SCARLETT_HOST_TABLE_BASE_SPEC_ID 0x5853u

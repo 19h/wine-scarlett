@@ -1474,6 +1474,7 @@ static bool xs_pso_compile_stage(struct xs_pso *p, const void *data, SIZE_T size
         a8_rt_mask |= XS_SHADER_PACKED_B5_UAV;
     if (stage == XS_STAGE_CS)
     {
+        if (p->dev->packed_float16) a8_rt_mask |= XS_SHADER_PACKED_FLOAT16;
         if (p->dev->create_wide_buffer_srv) a8_rt_mask |= XS_SHADER_WIDE_BUFFER_SRV;
         if (p->dev->shader_subgroup_32 && p->dev->shader_float64 && xs_water_light_variant(data, size))
             a8_rt_mask |= XS_SHADER_WATER_WAVE_EXACT;
@@ -4492,6 +4493,8 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
             &dev->fragment_shader_barycentric, sizeof(dev->fragment_shader_barycentric));
     ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_PACKED_B5_UAV,
             &dev->packed_b5_uav, sizeof(dev->packed_b5_uav));
+    ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_SCARLETT_PACKED_FLOAT16,
+            &dev->packed_float16, sizeof(dev->packed_float16));
     {
         const char *exact = XS_GETENV("XS_WATER_WAVE_EXACT");
         const char *irradiance = XS_GETENV("XS_IRRADIANCE_EXACT");

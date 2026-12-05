@@ -20,6 +20,10 @@
 #include "wine/gameos_memory.h"
 #include "vkd3d.h"
 
+#if defined(__x86_64__) && !defined(__arm64ec__)
+#include <emmintrin.h>
+#endif
+
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
 #define XS_SPARSE_TILE 65536u
@@ -899,6 +903,24 @@ static bool xs_sparse_zero_range(struct xs_device *dev, ID3D12GraphicsCommandLis
     return true;
 }
 
+/* End a run at the first differing or matching byte. Bytes that still
+ * match the CPU shadow may have newer device-side writes. */
+static inline SIZE_T xs_sparse_run_end(const BYTE *snapshot, const BYTE *shadow, SIZE_T start, SIZE_T size, bool equal)
+{
+#if defined(__x86_64__) && !defined(__arm64ec__)
+    for (; size - start >= 16; start += 16)
+    {
+        __m128i a = _mm_loadu_si128((const __m128i *)(snapshot + start));
+        __m128i b = _mm_loadu_si128((const __m128i *)(shadow + start));
+        UINT32 mask = _mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) ^ (equal ? 0xffffu : 0);
+
+        if (mask) return start + __builtin_ctz(mask);
+    }
+#endif
+    while (start < size && (snapshot[start] == shadow[start]) == equal) ++start;
+    return start;
+}
+
 static bool xs_sparse_upload_range(struct xs_device *dev, ID3D12GraphicsCommandList *list,
         struct xs_sparse_slot *slot, ID3D12Resource *view, const BYTE *source,
         UINT32 offset, UINT32 size, struct xs_sparse_upload_batch *batch)
@@ -922,15 +944,17 @@ static bool xs_sparse_upload_range(struct xs_device *dev, ID3D12GraphicsCommandL
     }
     do
     {
-        start = end;
         if (slot->initialized)
         {
-            while (start < size && snapshot[start] == shadow[start]) ++start;
+            start = xs_sparse_run_end(snapshot, shadow, end, size, true);
             if (start == size) break;
-            end = start + 1;
-            while (end < size && snapshot[end] != shadow[end]) ++end;
+            end = xs_sparse_run_end(snapshot, shadow, start + 1, size, false);
         }
-        else end = size;
+        else
+        {
+            start = 0;
+            end = size;
+        }
 
         if (!xs_stage_sparse_upload(dev, list, slot->bank->buffer, slot->offset + offset + start,
                 snapshot + start, end - start))

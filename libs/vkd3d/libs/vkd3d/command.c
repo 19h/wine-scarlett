@@ -7479,9 +7479,15 @@ HRESULT vkd3d_copy_texture_upload_rows(ID3D12GraphicsCommandList *iface, unsigne
             if (!src || !d3d12_resource_is_buffer(src) || src->device != list->device)
                 return E_INVALIDARG;
         }
-        if (region->footprint.Footprint.Format != dxgi_format || region->subresource >= subresources
-                || (!new_dst && region->subresource <= regions[i - 1].subresource) || src->heap == dst->heap)
+        if (region->footprint.Footprint.Format != dxgi_format || region->subresource >= subresources || src->heap == dst->heap)
             return E_INVALIDARG;
+        if (!new_dst && region->subresource <= regions[i - 1].subresource)
+        {
+            if (region->subresource < regions[i - 1].subresource || !destination_rows
+                    || dst_y < destination_rows[i - 1]
+                    || dst_y - destination_rows[i - 1] < regions[i - 1].footprint.Footprint.Height)
+                return E_INVALIDARG;
+        }
         if (destination_rows)
         {
             unsigned int height = d3d12_resource_desc_get_height(&dst->desc, region->subresource % dst->desc.MipLevels);

@@ -56,24 +56,34 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
             D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST};
     const bool mip_updates = !strcmp(mode, "--resident-mips");
     const bool raw_bands = !strncmp(mode, "--raw-band-", 11);
+    const bool wide_band_span = !strcmp(mode, "--raw-band-large-span");
+    const bool large_mip_rewrite = !strcmp(mode, "--raw-large-mip-rewrites");
+    const bool large_raw = !strncmp(mode, "--raw-band-large", 16) || !strcmp(mode, "--raw-large-all-mips")
+            || large_mip_rewrite;
     const bool burst = !strcmp(mode, "--raw-upload-burst") || !strcmp(mode, "--raw-band-burst");
-    const bool raw_partial = raw_bands || burst || !strcmp(mode, "--raw-mip-updates") || !strcmp(mode, "--raw-xor-updates");
-    const bool raw = raw_partial || !strcmp(mode, "--raw-all-mips");
+    const bool raw_partial = raw_bands || burst || !strcmp(mode, "--raw-mip-updates")
+            || !strcmp(mode, "--raw-xor-updates") || large_mip_rewrite;
+    const bool raw = raw_partial || large_raw || !strcmp(mode, "--raw-all-mips");
     const bool small_mips = !strcmp(mode, "--small-mips");
     const bool mixed_states = !strcmp(mode, "--mixed-mips");
-    const bool large = !strncmp(mode, "--large-", 8);
-    const bool bc3 = !strcmp(mode, "--large-bc3") || !strcmp(mode, "--raw-band-bc3");
+    const bool large = large_raw || !strncmp(mode, "--large-", 8);
+    const bool bc1 = !strcmp(mode, "--raw-band-large-bc1");
+    const bool bc3 = !strcmp(mode, "--large-bc3") || !strcmp(mode, "--raw-band-bc3")
+            || !strcmp(mode, "--raw-band-large-bc3");
+    const bool bc7 = !strcmp(mode, "--raw-band-large-bc7");
+    const bool compressed = bc1 || bc3 || bc7;
     const UINT texture_count = large ? 1 : small_mips ? SMALL_TEXTURES : bc3 ? 4 : TEXTURES;
     const UINT list_count = burst ? BURST : 1;
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
     const D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1 };
     const D3D12_RESOURCE_DESC guest = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            .Width = bc3 ? (raw ? 509 : 4093) : large ? 2047 : small_mips ? 63 : 511,
-            .Height = bc3 ? (raw ? 1027 : 2051) : large ? 1031 : small_mips ? 33 : 257,
+            .Width = compressed ? (large ? 4093 : 509) : large ? 2047 : small_mips ? 63 : 511,
+            .Height = compressed ? (large ? 2051 : 1027) : large ? 1031 : small_mips ? 33 : 257,
             .DepthOrArraySize = mip_updates || raw ? SLICES : 1, .MipLevels = MIPS,
-            .Format = bc3 ? DXGI_FORMAT_BC3_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc.Count = 1,
+            .Format = bc1 ? DXGI_FORMAT_BC1_UNORM : bc3 ? DXGI_FORMAT_BC3_UNORM
+                    : bc7 ? DXGI_FORMAT_BC7_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc.Count = 1,
             .Layout = !strcmp(mode, "--large-xor") || !strcmp(mode, "--raw-xor-updates")
-                    || !strcmp(mode, "--raw-band-xor") ? 0x119 : 0x105};
+                    || !strcmp(mode, "--raw-band-xor") || !strcmp(mode, "--raw-band-large-xor") ? 0x119 : 0x105};
     D3D12_RESOURCE_DESC host = guest, buffer = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Height = 1,
             .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[MIPS * SLICES];
@@ -227,16 +237,22 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
                 BYTE *base = linear + i * stride + footprints[sub].Offset;
                 UINT pitch = footprints[sub].Footprint.RowPitch;
 
-                if ((mip_updates || raw_partial) && pass && sub % MIPS != (raw_bands ? 0 : 1)) continue;
+                if ((mip_updates || raw_partial) && pass && sub % MIPS != (raw_bands || large_mip_rewrite ? 0 : 1)) continue;
                 if (raw_bands && pass)
                 {
                     UINT64 offset;
+                    UINT patch, patches = wide_band_span ? 2 : 1;
 
-                    row = i % 2 ? rows[sub] - 1 : rows[sub] / 2;
-                    offset = METHOD(computer, 6, texel_offset_fn)(computer, 0, sub % MIPS, 0, row, sub / MIPS, 0, NULL);
-                    if (offset >= guest_size) return 4;
-                    base[row * pitch] ^= update;
-                    tiled[i][offset] ^= update;
+                    for (patch = 0; patch < patches; ++patch)
+                    {
+                        row = wide_band_span ? rows[sub] * (patch ? 3 : 1) / 4
+                                : (i + (large_raw ? sub / MIPS : 0)) % 2 ? rows[sub] - 1 : rows[sub] / 2;
+                        offset = METHOD(computer, 6, texel_offset_fn)(computer, 0, sub % MIPS,
+                                0, row, sub / MIPS, 0, NULL);
+                        if (offset >= guest_size) return 4;
+                        base[row * pitch] ^= update;
+                        tiled[i][offset] ^= update;
+                    }
                     continue;
                 }
                 for (row = 0; row < rows[sub]; ++row)
@@ -355,6 +371,10 @@ int main(int argc, char **argv)
             || !strcmp(argv[1], "--raw-mip-updates") || !strcmp(argv[1], "--raw-xor-updates") || !strcmp(argv[1], "--raw-all-mips")
             || !strcmp(argv[1], "--raw-upload-burst") || !strcmp(argv[1], "--raw-band-updates")
             || !strcmp(argv[1], "--raw-band-burst") || !strcmp(argv[1], "--raw-band-xor") || !strcmp(argv[1], "--raw-band-bc3")
+            || !strcmp(argv[1], "--raw-band-large") || !strcmp(argv[1], "--raw-band-large-span")
+            || !strcmp(argv[1], "--raw-band-large-xor") || !strcmp(argv[1], "--raw-band-large-bc3")
+            || !strcmp(argv[1], "--raw-band-large-bc1") || !strcmp(argv[1], "--raw-band-large-bc7")
+            || !strcmp(argv[1], "--raw-large-all-mips") || !strcmp(argv[1], "--raw-large-mip-rewrites")
             || !strcmp(argv[1], "--mixed-mips")
             || !strcmp(argv[1], "--large-rgba8") || !strcmp(argv[1], "--large-xor") || !strcmp(argv[1], "--large-bc3")))
     {

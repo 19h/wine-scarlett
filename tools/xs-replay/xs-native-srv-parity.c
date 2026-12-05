@@ -411,6 +411,42 @@ static int submit_descriptor_list(struct xs_cmd_queue *queue, struct xs_cmd_list
     return 0;
 }
 
+static int read_mirror_ranges(HMODULE dll, struct xs_cmd_list *list, const struct xs_desc_entry *entries, UINT32 count)
+{
+    const D3D12_COMMAND_QUEUE_DESC queue_desc = {D3D12_COMMAND_LIST_TYPE_DIRECT};
+    const D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
+    D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = count * sizeof(UINT32),
+            .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+            .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    struct xs_device *device = list->dev;
+    struct xs_cmd_queue *queue;
+    ID3D12Resource *readback;
+    ID3D12Fence *fence;
+    UINT32 *values, i;
+    HANDLE done = CreateEventW(NULL, FALSE, FALSE, NULL);
+
+    EXPECT(done && list->sref_count == count);
+    CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
+    CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
+    CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &heap, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+            NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&readback));
+    for (i = 0; i < count; ++i)
+        ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, i * sizeof(UINT32), device->transient_buf,
+                entries[i].staged_host_va - device->transient_gpu_va, sizeof(UINT32));
+    CHECK(METHOD(list, 9, close_fn)(list));
+    for (i = 0; i < count; ++i) *(UINT32 *)(UINT_PTR)entries[i].gpu_va = 0x515a0000 + i;
+    if (submit_descriptor_list(queue, list, fence, done, 1)) return 2;
+    CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&values));
+    for (i = 0; i < count; ++i) EXPECT(values[i] == 0x515a0000 + i);
+    ID3D12Resource_Unmap(readback, 0, NULL);
+    ID3D12Resource_Release(readback);
+    ID3D12Fence_Release(fence);
+    IUnknown_Release((IUnknown *)queue);
+    CloseHandle(done);
+    printf("%u mirror ranges refreshed after Close and matched fenced readback\n", count);
+    return 0;
+}
+
 static int paged_submit_reuse(HMODULE dll, struct xs_cmd_list *list, struct xs_desc_heap *heap,
         UINT32 base, bool guarded, bool cleared)
 {
@@ -514,7 +550,10 @@ int main(int argc, char **argv)
     const bool live = argc == 2 && !strcmp(argv[1], "--live-timing");
     const bool adjacent = argc == 2 && !strcmp(argv[1], "--adjacent-live-timing");
     const bool shared_mirror = argc == 2 && !strcmp(argv[1], "--shared-mirror-timing");
-    const bool mirror = shared_mirror || (argc == 2 && !strcmp(argv[1], "--mirror-timing"));
+    const bool mirror_capacity = argc == 2 && !strcmp(argv[1], "--mirror-capacity");
+    const bool mirror_overflow = argc == 2 && !strcmp(argv[1], "--mirror-overflow");
+    const bool mirror = shared_mirror || mirror_capacity || mirror_overflow
+            || (argc == 2 && !strcmp(argv[1], "--mirror-timing"));
     const bool va_burst = argc == 2 && !strcmp(argv[1], "--va-burst");
     const bool va_churn = va_burst || (argc == 2 && !strcmp(argv[1], "--va-churn"));
     const UINT32 churn_offset = va_burst ? 1u << XS_VA_REGION_SHIFT : WIDTH;
@@ -532,13 +571,15 @@ int main(int argc, char **argv)
     const bool paged = pending || paged_textures || paged_submit || (argc == 2 && !strcmp(argv[1], "--paged"));
     const UINT32 base = paged ? XS_DESC_RING_BASE
             + (((paged_textures && !texture_identity) || paged_submit ? 17u : 1u) << XS_DESC_PAGE_SHIFT) - SLOTS / 2 : 0;
-    const UINT32 slots = paged && !paged_textures && !paged_submit ? XS_DESC_MAX_SYNC_SLOTS : SLOTS;
+    const UINT32 slots = paged && !paged_textures && !paged_submit ? XS_DESC_MAX_SYNC_SLOTS
+            : mirror_overflow ? SLOTS + 1 : SLOTS;
+    const UINT32 mirror_slots = mirror_capacity || mirror_overflow ? slots : 3 * slots / 4;
     const D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, slots, 0, 0, 0};
     const D3D12_ROOT_PARAMETER param = {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
             .DescriptorTable = {1, &range}};
     const D3D12_ROOT_SIGNATURE_DESC root_desc = {1, &param};
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            pending ? 1245184 : paged ? XS_DESC_HEAP_HOST_MAX + 1 : adjacent ? 2 * SLOTS : SLOTS,
+            pending ? 1245184 : paged ? XS_DESC_HEAP_HOST_MAX + 1 : adjacent ? 2 * slots : slots,
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = WIDTH,
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
@@ -636,7 +677,7 @@ int main(int argc, char **argv)
     if (layout)
     {
         /* Views cross the same boundary and touch the same page pair. */
-        for (i = 0; i < 3 * slots / 4; ++i)
+        for (i = 0; i < mirror_slots; ++i)
         {
             UINT32 view = shared_mirror ? 0 : i;
 
@@ -652,7 +693,7 @@ int main(int argc, char **argv)
     else if (mirror)
     {
         enum { RECORDINGS = 2048 };
-        UINT32 mirror_ranges = shared_mirror ? 1 : 3 * slots / 4;
+        UINT32 mirror_ranges = shared_mirror ? 1 : mirror_slots;
         UINT64 host_va = entries[0].staged_host_va;
         UINT32 old_generation = device->transient_q_gen[0];
 
@@ -673,8 +714,15 @@ int main(int argc, char **argv)
         printf("%u list recordings with %u mirror ranges, %.3f ms total\n", RECORDINGS, mirror_ranges,
                 1000.0 * (after.QuadPart - before.QuadPart) / frequency.QuadPart);
 
-        /* There are no submitted lists. Make the next cold view wrap the
-         * ring into the quarter that backs the recording cache. */
+        CHECK(ID3D12CommandAllocator_Reset(((struct xs_cmd_alloc *)allocator)->host_alloc));
+        CHECK(METHOD(list, 10, reset_fn)(list, allocator, NULL));
+        METHOD(list, 32, set_heaps_fn)(list, 1, (void *const *)&heap);
+        METHOD(list, 33, set_root_fn)(list, root);
+        set_table(list, 0, table);
+        if (read_mirror_ranges(dll, list, entries, mirror_ranges)) return 2;
+
+        /* The submitted list has retired. Make the next cold view wrap
+         * the ring into the quarter that backs the recording cache. */
         EXPECT(list->sref[0].quarter == 0);
         device->transient_head = device->transient_size - 256;
         CHECK(ID3D12CommandAllocator_Reset(((struct xs_cmd_alloc *)allocator)->host_alloc));
@@ -817,6 +865,7 @@ int main(int argc, char **argv)
             puts("paged table republished after host page reuse");
         }
         METHOD(device, 24, copy_fn)(device, 1, dst, src, heap_desc.Type);
+        set_table(list, 0, table);
         EXPECT(entries[slots - 1].staged_host_va == first->host_va);
         write_srv(heap, base + slots - 1, va + 64 * (slots - 1), RECORD);
         set_table(list, 0, table);

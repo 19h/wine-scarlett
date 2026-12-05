@@ -70,6 +70,7 @@ struct xs_sparse_mapping
     struct gameos_physical_alias lease;
     UINT64 retire_epoch;
     UINT32 count;
+    bool by_frame;
     struct xs_sparse_slot *slots[];
 };
 
@@ -104,6 +105,7 @@ struct xs_sparse_state
     struct gameos_physical_writes *writes;
     struct gameos_watch_interval *watch_ranges, *watch_range_scratch;
     UINT32 mapping_capacity, last_mapping_count, range_count;
+    LONG frame_view_unavailable;
     LONG failed;
     BYTE snapshot[XS_SPARSE_TILE];
     HRESULT (CDECL *create)(ID3D12Device *, uint64_t, uint64_t, struct vkd3d_sparse_buffer *, ID3D12Resource **);
@@ -337,6 +339,7 @@ static struct xs_sparse_mapping *xs_sparse_acquire(struct xs_sparse_state *state
     SIZE_T bytes;
     UINT32 count, i;
     bool resident = false;
+    LONG status = STATUS_NOT_SUPPORTED;
 
     if (!address || !size || size > (UINT64)XS_SPARSE_TILE * (XS_SPARSE_FRAME_COUNT - 1)) return NULL;
     count = 1 + ((address & (XS_SPARSE_TILE - 1)) + size - 1) / XS_SPARSE_TILE;
@@ -347,7 +350,16 @@ static struct xs_sparse_mapping *xs_sparse_acquire(struct xs_sparse_state *state
     map->lease.address = address;
     map->lease.size = size;
     map->count = count;
-    if (state->gameos(GAMEOS_ACQUIRE_PHYSICAL_TILES, &map->lease, sizeof(map->lease), tiles, bytes)
+    if (!ReadAcquire(&state->frame_view_unavailable))
+    {
+        status = state->gameos(GAMEOS_ACQUIRE_PHYSICAL_TILES_BY_FRAME, &map->lease, sizeof(map->lease), tiles, bytes);
+        map->by_frame = !status;
+        if (status == STATUS_NOT_SUPPORTED || status == STATUS_NOT_IMPLEMENTED)
+            InterlockedExchange(&state->frame_view_unavailable, 1);
+    }
+    if (status == STATUS_NOT_SUPPORTED || status == STATUS_NOT_IMPLEMENTED)
+        status = state->gameos(GAMEOS_ACQUIRE_PHYSICAL_TILES, &map->lease, sizeof(map->lease), tiles, bytes);
+    if (status || !map->lease.base
             || tiles->frame_size != XS_SPARSE_TILE || tiles->frame_count != count)
     {
         xs_sparse_drop_mapping(state, map);
@@ -355,12 +367,14 @@ static struct xs_sparse_mapping *xs_sparse_acquire(struct xs_sparse_state *state
     }
     for (i = 0; i < count; ++i)
     {
-        if (tiles->tiles[i].frame >= XS_SPARSE_FRAME_COUNT)
+        UINT32 frame = tiles->tiles[i].frame;
+
+        if (frame >= XS_SPARSE_FRAME_COUNT || (map->by_frame && (UINT64)(frame + 1) * XS_SPARSE_TILE > map->lease.mapped_size))
         {
             xs_sparse_drop_mapping(state, map);
             return NULL;
         }
-        if (tiles->tiles[i].frame) resident = true;
+        if (frame) resident = true;
     }
     if (initial && !resident && !(tiles->flags & GAMEOS_PHYSICAL_TILES_RESERVED))
     {
@@ -597,7 +611,7 @@ static void xs_sparse_refresh_sources(struct xs_sparse_state *state)
             if (!slot || slot->visit == state->visit) continue;
             if (slot->visit != previous) slot->needs_scan = true;
             slot->visit = state->visit;
-            slot->source = (const BYTE *)(UINT_PTR)map->lease.base + (SIZE_T)i * XS_SPARSE_TILE;
+            slot->source = (const BYTE *)(UINT_PTR)map->lease.base + (SIZE_T)(map->by_frame ? slot->frame : i) * XS_SPARSE_TILE;
             index = slot->offset / XS_SPARSE_TILE;
             slot->bank->active[index / 64] |= 1ull << (index % 64);
             xs_sparse_update_scan_mask(slot);

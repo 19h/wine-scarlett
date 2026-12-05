@@ -27,7 +27,7 @@ enum { PAGE = 65536, WINDOW = 1024, PREFIX = PAGE - WINDOW / 2, PASSES = 10, POO
 enum { CPU_PAGE = 4096, FALLBACK_WIDTH = 3 * CPU_PAGE + 3, RESULT_STRIDE = WINDOW + 16 };
 
 static int watch_timing(HMODULE dll, struct xs_device *device, HANDLE finished,
-        bool remap, bool relevant_remap, bool many_leases, bool dense)
+        bool remap, bool relevant_remap, bool many_leases, bool dense, bool view_remap)
 {
     enum { FRAMES = 256, ALIASES = 4096, MEASURED = 64, WARMUP = 8, SAMPLES = 32,
             VIEWS = 512, REGION = 2 * 1024 * 1024 };
@@ -43,18 +43,29 @@ static int watch_timing(HMODULE dll, struct xs_device *device, HANDLE finished,
     ID3D12Resource *result;
     ID3D12Fence *fence;
     void *allocator;
-    ULONG_PTR frames[FRAMES + 2], count = remap ? ARRAYSIZE(frames) : FRAMES;
-    BYTE *data, *aliases, *outside = NULL, *outside_base = NULL, *late_alias = NULL;
+    ULONG_PTR frames[FRAMES + 2], count = remap || view_remap ? ARRAYSIZE(frames) : FRAMES;
+    BYTE *data, *aliases = NULL, *outside = NULL, *outside_base = NULL, *late_alias = NULL;
     UINT32 *values, pass, i;
     LARGE_INTEGER before, after, frequency;
     UINT64 ticks = 0;
 
-    EXPECT(AllocateUserPhysicalPages(GetCurrentProcess(), &count, frames) && count == (remap ? FRAMES + 2 : FRAMES));
+    EXPECT(AllocateUserPhysicalPages(GetCurrentProcess(), &count, frames)
+            && count == (remap || view_remap ? FRAMES + 2 : FRAMES));
     EXPECT((data = VirtualAlloc(NULL, FRAMES * PAGE, MEM_RESERVE, PAGE_READWRITE)));
-    EXPECT((aliases = VirtualAlloc(NULL, 2 * ALIASES * PAGE, MEM_RESERVE, PAGE_READWRITE)));
-    EXPECT(MapUserPhysicalPages(data, FRAMES, frames));
-    for (i = 0; i < ALIASES; ++i)
-        EXPECT(MapUserPhysicalPages(aliases + 2 * i * PAGE, 1, frames + i % FRAMES));
+    if (view_remap)
+    {
+        ULONG_PTR reverse[FRAMES];
+
+        for (i = 0; i < FRAMES; ++i) reverse[i] = frames[FRAMES - 1 - i];
+        EXPECT(MapUserPhysicalPages(data, FRAMES, reverse));
+    }
+    else
+    {
+        EXPECT((aliases = VirtualAlloc(NULL, 2 * ALIASES * PAGE, MEM_RESERVE, PAGE_READWRITE)));
+        EXPECT(MapUserPhysicalPages(data, FRAMES, frames));
+        for (i = 0; i < ALIASES; ++i)
+            EXPECT(MapUserPhysicalPages(aliases + 2 * i * PAGE, 1, frames + i % FRAMES));
+    }
     if (remap)
     {
         EXPECT((outside_base = VirtualAlloc(NULL, 4 * REGION, MEM_RESERVE, PAGE_READWRITE)));
@@ -111,7 +122,13 @@ static int watch_timing(HMODULE dll, struct xs_device *device, HANDLE finished,
             EXPECT(MapUserPhysicalPages(late_alias, 1, frames));
             *(UINT32 *)(late_alias + PAGE - CPU_PAGE) = pass;
         }
-        if (dense)
+        if (view_remap)
+        {
+            EXPECT(MapUserPhysicalPages(data, 1, &frames[FRAMES + pass % 2]));
+            for (i = 0; i < SAMPLES; ++i)
+                *(UINT32 *)(data + (FRAMES / SAMPLES * i + 1) * PAGE - CPU_PAGE) = pass;
+        }
+        else if (dense)
         {
             for (i = 0; i < ALIASES; ++i)
                 *(UINT32 *)(aliases + (2 * i + 1) * PAGE - CPU_PAGE) = pass;
@@ -139,10 +156,14 @@ static int watch_timing(HMODULE dll, struct xs_device *device, HANDLE finished,
         EXPECT(WaitForSingleObject(finished, 5000) == WAIT_OBJECT_0);
         for (i = 0; i < SAMPLES; ++i) EXPECT(values[i] == pass);
     }
-    printf("%u scattered aliases, %u leases and %u fenced readbacks per pass, %.3f ms/submit%s\n",
-            ALIASES, 1 + (many_leases ? VIEWS : 0), SAMPLES, 1000.0 * ticks / frequency.QuadPart / MEASURED,
-            dense ? " with every alias dirty" : relevant_remap ? " with tracked remaps"
-            : remap ? " with unrelated remaps" : "");
+    if (view_remap)
+        printf("%u fragments, one view remap and %u fenced readbacks per pass, %.3f ms/submit\n",
+                FRAMES, SAMPLES, 1000.0 * ticks / frequency.QuadPart / MEASURED);
+    else
+        printf("%u scattered aliases, %u leases and %u fenced readbacks per pass, %.3f ms/submit%s\n",
+                ALIASES, 1 + (many_leases ? VIEWS : 0), SAMPLES, 1000.0 * ticks / frequency.QuadPart / MEASURED,
+                dense ? " with every alias dirty" : relevant_remap ? " with tracked remaps"
+                : remap ? " with unrelated remaps" : "");
     ID3D12Resource_Unmap(result, 0, NULL);
     ID3D12Resource_Release(result);
     IUnknown_Release((IUnknown *)list);
@@ -152,7 +173,7 @@ static int watch_timing(HMODULE dll, struct xs_device *device, HANDLE finished,
     IUnknown_Release((IUnknown *)fence);
     IUnknown_Release((IUnknown *)allocator);
     IUnknown_Release((IUnknown *)queue);
-    EXPECT(VirtualFree(aliases, 0, MEM_RELEASE));
+    if (aliases) EXPECT(VirtualFree(aliases, 0, MEM_RELEASE));
     EXPECT(VirtualFree(data, 0, MEM_RELEASE));
     if (outside) EXPECT(VirtualFree(outside_base, 0, MEM_RELEASE) && VirtualFree(late_alias, 0, MEM_RELEASE));
     EXPECT(FreeUserPhysicalPages(GetCurrentProcess(), &count, frames));
@@ -168,7 +189,8 @@ int main(int argc, char **argv)
     const bool relevant_remap = argc == 2 && !strcmp(argv[1], "--watch-tracked-remap");
     const bool remap = many_leases || relevant_remap || (argc == 2 && !strcmp(argv[1], "--watch-unrelated-remap"));
     const bool dense = argc == 2 && !strcmp(argv[1], "--watch-dense");
-    const bool timing = remap || dense || (argc == 2 && !strcmp(argv[1], "--watch-timing"));
+    const bool view_remap = argc == 2 && !strcmp(argv[1], "--fragmented-view-remap");
+    const bool timing = remap || dense || view_remap || (argc == 2 && !strcmp(argv[1], "--watch-timing"));
     const UINT32 first = wide ? BANK_TILES - 1 : 0;
     const UINT64 boundary = (UINT64)(first + 1) * PAGE;
     const ULONG_PTR physical_count = first + 3;
@@ -198,7 +220,7 @@ int main(int argc, char **argv)
     EXPECT(device->sparse);
     if (timing)
     {
-        int status = watch_timing(dll, device, finished, remap, relevant_remap, many_leases, dense);
+        int status = watch_timing(dll, device, finished, remap, relevant_remap, many_leases, dense, view_remap);
 
         IUnknown_Release((IUnknown *)device);
         CloseHandle(finished);

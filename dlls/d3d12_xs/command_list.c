@@ -101,7 +101,7 @@ void xs_apply_va_write(struct xs_device *dev, UINT64 va, UINT64 val, UINT32 size
         memcpy((BYTE *)res->cpu_ptr + off, &val, size);
         if (res->mapped_upload_ptr && off + size <= res->desc.Width)
             memcpy((BYTE *)res->mapped_upload_ptr + off, &val, size);
-        res->cpu_dirty = true;
+        xs_resource_mark_cpu_dirty(res);
     }
     else if (va >= 0x10000ull && va < 0x0000800000000000ull)
     {
@@ -4052,7 +4052,7 @@ static void WINAPI xs_cl_CopyMemoryToMemoryX(struct xs_cmd_list *cl, D3D12_GPU_V
         memcpy((BYTE *)dst_r->cpu_ptr + dst_off, (const BYTE *)src_r->cpu_ptr + src_off, (SIZE_T)size_bytes);
         if (dst_r->uav_buf_shadow && dst_off + size_bytes <= dst_r->desc.Width)
             memcpy(dst_r->uav_buf_shadow + dst_off, (const BYTE *)src_r->cpu_ptr + src_off, (SIZE_T)size_bytes);
-        dst_r->cpu_dirty = true;
+        xs_resource_mark_cpu_dirty(dst_r);
     }
 }
 
@@ -4073,7 +4073,7 @@ static void WINAPI xs_cl_FillMemoryWith32BitValueX(struct xs_cmd_list *cl, D3D12
             memcpy((BYTE *)dst_r->mapped_upload_ptr + off, p, (SIZE_T)size_bytes);
         else
             cl_sync_gpu_buf_write(cl, dst_r, off, p, size_bytes);
-        dst_r->cpu_dirty = true;
+        xs_resource_mark_cpu_dirty(dst_r);
     }
 }
 
@@ -4094,7 +4094,7 @@ static void WINAPI xs_cl_FillMemoryWith64BitValueX(struct xs_cmd_list *cl, D3D12
             memcpy((BYTE *)dst_r->mapped_upload_ptr + off, p, (SIZE_T)size_bytes);
         else
             cl_sync_gpu_buf_write(cl, dst_r, off, p, size_bytes);
-        dst_r->cpu_dirty = true;
+        xs_resource_mark_cpu_dirty(dst_r);
     }
 }
 
@@ -4121,7 +4121,7 @@ static void WINAPI xs_cl_FillMemoryWith128BitValueX(struct xs_cmd_list *cl, D3D1
             memcpy((BYTE *)dst_r->mapped_upload_ptr + off, p, (SIZE_T)size_bytes);
         else
             cl_sync_gpu_buf_write(cl, dst_r, off, p, size_bytes);
-        dst_r->cpu_dirty = true;
+        xs_resource_mark_cpu_dirty(dst_r);
     }
 }
 

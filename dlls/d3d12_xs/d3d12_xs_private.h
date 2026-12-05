@@ -919,6 +919,11 @@ struct xs_resource
     struct xs_sparse_view    *sparse;
 };
 
+static inline void xs_resource_mark_cpu_dirty(struct xs_resource *res)
+{
+    __atomic_store_n(&res->cpu_dirty, true, __ATOMIC_RELEASE);
+}
+
 static inline bool xs_buffer_has_current_host_backing(const struct xs_resource *res)
 {
     return res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
@@ -1475,6 +1480,7 @@ D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_mirror(struct xs_device *dev, D3D12_
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_descriptor(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
         UINT64 byte_size, UINT32 *va_generation);
 D3D12_GPU_VIRTUAL_ADDRESS xs_stage_cpu_bytes(struct xs_device *dev, const void *src, UINT64 byte_size);
+#define XS_PLACED_TEXTURES_PER_SUBMIT 256u
 struct xs_dirty_tex_item
 {
     struct xs_resource *res;

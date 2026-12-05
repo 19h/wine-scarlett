@@ -1712,7 +1712,16 @@ ID3D12Fence *xs_device_prepare_transient_signal(struct xs_device *dev, UINT64 *v
 void xs_resource_track_static_upload(struct xs_resource *res);
 UINT32 xs_device_collect_dirty_placed_resources(struct xs_device *dev, struct xs_dirty_tex_item *out_texs, UINT32 cap);
 void xs_diag_typed_upload(struct xs_resource *res, UINT32 index);
-bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
+struct xs_upload_recording
+{
+    struct xs_cmd_queue *queue;
+    ID3D12GraphicsCommandList *list;
+    D3D12_COMMAND_LIST_TYPE type;
+    UINT32 slot;
+    bool attempted;
+};
+ID3D12GraphicsCommandList *xs_get_upload_list(struct xs_upload_recording *upload);
+bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_recording *upload,
         D3D12_COMMAND_LIST_TYPE cl_type);
 struct gameos_watch_interval;
 bool xs_collect_physical_watches(struct gameos_watch_interval *intervals, UINT32 count);

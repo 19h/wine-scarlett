@@ -1284,6 +1284,9 @@ bool xs_sparse_prepare(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, 
 
     if (!state) return true;
     if (xs_sparse_failed(dev) || !q->epoch_fence) return false;
+    jobs.state = state;
+    jobs.count = jobs.bytes = 0;
+    jobs.work = NULL;
     safe_epoch = xs_device_gpu_safe_epoch(dev);
     EnterCriticalSection(&state->lock);
     for (entry = &state->retired; (map = *entry); )
@@ -1302,9 +1305,6 @@ bool xs_sparse_prepare(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, 
     selected = state->views && xs_sparse_select_dirty(state, &dirty_pages);
     parallel = selected && dirty_pages >= XS_SPARSE_PARALLEL_MIN_BYTES / XS_SPARSE_CPU_PAGE
             && state->frame_view && xs_watch_parallel_enabled();
-    jobs.state = state;
-    jobs.count = jobs.bytes = 0;
-    jobs.work = NULL;
 
     /* Visit only selected tiles, in bank offset order to batch copies. */
     for (bank = state->banks; bank; bank = bank->next)

@@ -669,10 +669,12 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     const bool fragmented = gap_churn || !strcmp(mode, "--placed-fragmented");
     const bool separated_dense = !strcmp(mode, "--placed-separated-dense");
     const bool separated = separated_dense || !strcmp(mode, "--placed-separated");
+    const bool small_shadows = !strcmp(mode, "--placed-small-shadows");
     const bool compute = !strcmp(mode, "--placed-publish-compute");
     const bool burst = !strcmp(mode, "--placed-publish-burst");
-    const bool publish = compute || burst || !strcmp(mode, "--placed-publish") || !strcmp(mode, "--placed-publish-copy");
-    const unsigned int count = burst ? 35 : publish ? 144 : BUFFERS;
+    const bool publish = compute || burst || small_shadows || !strcmp(mode, "--placed-publish")
+            || !strcmp(mode, "--placed-publish-copy");
+    const unsigned int count = small_shadows ? BUFFERS : burst ? 35 : publish ? 144 : BUFFERS;
     const UINT32 stride = separated ? 512 * 1024 : fragmented ? 2 * PAGE : PAGE;
     const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = PAGE,
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
@@ -680,6 +682,7 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     const D3D12_HEAP_PROPERTIES upload = {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1};
     const D3D12_HEAP_PROPERTIES readback = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
     D3D12_RESOURCE_DESC copy_desc = desc;
+    D3D12_RESOURCE_DESC placed_desc = desc;
     struct xs_resource *resources[BUFFERS], *cover = NULL;
     ID3D12Resource *result;
     graphics_call call = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
@@ -718,9 +721,30 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     }
     EXPECT(call && (probe = calloc(1, sizeof(*probe) + sizeof(probe->ranges[0]))));
     probe->ranges[0] = (struct gameos_watch_sliced_range){(UINT_PTR)data, count * stride};
+    QueryPerformanceCounter(&before);
     for (i = 0; i < count; ++i)
-        CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)(data + i * stride), &desc, D3D12_RESOURCE_STATE_COMMON,
+    {
+        static const UINT32 widths[] = {8, 1040, 1040, PAGE, PAGE};
+
+        if (small_shadows) placed_desc.Width = widths[i % ARRAYSIZE(widths)];
+        CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)(data + i * stride), &placed_desc, D3D12_RESOURCE_STATE_COMMON,
                 NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&resources[i]));
+    }
+    QueryPerformanceCounter(&after);
+    if (small_shadows)
+    {
+        unsigned int separate = 0;
+
+        for (i = 0; i < count; ++i)
+        {
+            MEMORY_BASIC_INFORMATION mbi;
+
+            EXPECT(resources[i]->uav_buf_shadow && VirtualQuery(resources[i]->uav_buf_shadow, &mbi, sizeof(mbi)));
+            separate += resources[i]->uav_buf_shadow == mbi.AllocationBase;
+        }
+        printf("%u small placed buffers created in %.3f ms, %u separate shadow reservations\n", count,
+                1000.0 * (after.QuadPart - before.QuadPart) / frequency.QuadPart, separate);
+    }
     copy_desc.Width = (publish ? count : separated ? SAMPLES : 2) * sizeof(*actual);
     CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &readback, 0, &copy_desc,
             D3D12_RESOURCE_STATE_COPY_DEST, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&result));
@@ -737,7 +761,8 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
                 ID3D12GraphicsCommandList6_ResourceBarrier(list->host_cl, 1, &barrier);
             }
             ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, i * sizeof(*actual),
-                    resources[i]->host_res, 0, sizeof(*actual));
+                    resources[i]->host_res, small_shadows ? resources[i]->desc.Width - sizeof(*actual) : 0,
+                    sizeof(*actual));
         }
     else if (separated)
         for (i = 0; i < SAMPLES; ++i)
@@ -775,7 +800,9 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
             CHECK(METHOD(device, 27, committed_fn)(device, &upload, 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
                     NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&unrelated));
         if (publish)
-            for (j = 0; j < count; ++j) *(UINT32 *)(data + j * stride) = (j + 1) << 16 | (i + 1);
+            for (j = 0; j < count; ++j)
+                *(UINT32 *)(data + j * stride + (small_shadows ? resources[j]->desc.Width - sizeof(*actual) : 0))
+                        = (j + 1) << 16 | (i + 1);
         else if (separated)
         {
             if (separated_dense)
@@ -1088,6 +1115,7 @@ int main(int argc, char **argv)
             || !strcmp(argv[1], "--placed-resource-churn") || !strcmp(argv[1], "--placed-gap-churn")
             || !strcmp(argv[1], "--placed-covered-churn") || !strcmp(argv[1], "--placed-residency-churn")
             || !strcmp(argv[1], "--placed-overlapping") || !strcmp(argv[1], "--placed-fragmented")
+            || !strcmp(argv[1], "--placed-small-shadows")
             || !strcmp(argv[1], "--placed-separated") || !strcmp(argv[1], "--placed-separated-dense")
             || !strcmp(argv[1], "--placed-timing") || !strcmp(argv[1], "--placed-idle") || !strcmp(argv[1], "--placed-publish")
             || !strcmp(argv[1], "--placed-publish-burst") || !strcmp(argv[1], "--placed-publish-copy")

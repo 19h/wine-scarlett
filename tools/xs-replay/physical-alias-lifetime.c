@@ -5,6 +5,7 @@
 #include <ntstatus.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "wine/gameos_memory.h"
 
 #define FRAME_BYTES (64u * 1024u)
@@ -151,7 +152,76 @@ static int test_mixed_tiles(graphics_call call, ULONG_PTR *pfn)
     return 0;
 }
 
-int main(void)
+static int test_mapping_proof(graphics_call call)
+{
+    struct gameos_physical_mapping_index index = {0};
+    struct { UINT64 generation; UINT32 frame_count, frame; } query = {0, 1, 0};
+    struct
+    {
+        UINT64 generation;
+        UINT32 mapping_count, page_size;
+        struct gameos_physical_mapping maps[2];
+    } snapshot;
+    struct gameos_physical_alias lease;
+    ULONG_PTR count = 3, frames[3];
+    UINT64 generation;
+    unsigned int i;
+    BYTE *data, *other;
+
+    CHECK((data = VirtualAlloc(NULL, 2 * FRAME_BYTES, MEM_RESERVE, PAGE_READWRITE)));
+    CHECK((other = VirtualAlloc(NULL, FRAME_BYTES, MEM_RESERVE, PAGE_READWRITE)));
+    CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &count, frames) && count == 3);
+    CHECK(MapUserPhysicalPages(data, 2, frames));
+    /* Frame 1 is leased, but only frame 0 belongs to the validated set. */
+    lease = (struct gameos_physical_alias){.address = (UINT_PTR)data, .size = 2 * FRAME_BYTES};
+    CHECK(!alias_call(call, GAMEOS_ACQUIRE_PHYSICAL_ALIAS, &lease));
+    query.frame = frames[0] / 16;
+    index.frames[query.frame / 64] = 1ull << (query.frame % 64);
+    CHECK(!call(GAMEOS_QUERY_PHYSICAL_MAPPINGS, &query, sizeof(query), &snapshot, sizeof(snapshot)));
+    CHECK(snapshot.mapping_count == 1);
+    index.generation = snapshot.generation;
+    for (i = 0; i < 64; ++i)
+    {
+        CHECK(MapUserPhysicalPages(other, 1, &frames[1 + i % 2]));
+        CHECK(!call(GAMEOS_VALIDATE_PHYSICAL_MAPPINGS, &index, sizeof(index), &generation, sizeof(generation)));
+        CHECK(generation > index.generation);
+        index.generation = generation;
+    }
+
+    CHECK(MapUserPhysicalPages(other, 1, &frames[0]));
+    CHECK(call(GAMEOS_VALIDATE_PHYSICAL_MAPPINGS, &index, sizeof(index), &generation, sizeof(generation)) == STATUS_RETRY);
+    CHECK(!call(GAMEOS_QUERY_PHYSICAL_MAPPINGS, &query, sizeof(query), &snapshot, sizeof(snapshot)));
+    CHECK(snapshot.mapping_count == 2);
+    index.generation = snapshot.generation;
+    CHECK(VirtualFree(other + 4096, 4096, MEM_DECOMMIT));
+    CHECK(call(GAMEOS_VALIDATE_PHYSICAL_MAPPINGS, &index, sizeof(index), &generation, sizeof(generation)) == STATUS_RETRY);
+    CHECK(!call(GAMEOS_QUERY_PHYSICAL_MAPPINGS, &query, sizeof(query), &snapshot, sizeof(snapshot)));
+    index.generation = snapshot.generation;
+    CHECK(MapUserPhysicalPages(other, 1, &frames[1]));
+    CHECK(call(GAMEOS_VALIDATE_PHYSICAL_MAPPINGS, &index, sizeof(index), &generation, sizeof(generation)) == STATUS_RETRY);
+    CHECK(!call(GAMEOS_QUERY_PHYSICAL_MAPPINGS, &query, sizeof(query), &snapshot, sizeof(snapshot)));
+    CHECK(snapshot.mapping_count == 1);
+    index.generation = snapshot.generation;
+
+    for (i = 0; i < 8192; ++i)
+        CHECK(MapUserPhysicalPages(other, 1, &frames[2 - i % 2]));
+    CHECK(call(GAMEOS_VALIDATE_PHYSICAL_MAPPINGS, &index, sizeof(index), &generation, sizeof(generation)) == STATUS_RETRY);
+    CHECK(!call(GAMEOS_QUERY_PHYSICAL_MAPPINGS, &query, sizeof(query), &snapshot, sizeof(snapshot)));
+    CHECK(snapshot.mapping_count == 1);
+    index.generation = snapshot.generation;
+    CHECK(!call(GAMEOS_VALIDATE_PHYSICAL_MAPPINGS, &index, sizeof(index), &generation, sizeof(generation)));
+    count = 1;
+    CHECK(FreeUserPhysicalPages(GetCurrentProcess(), &count, frames));
+    CHECK(call(GAMEOS_VALIDATE_PHYSICAL_MAPPINGS, &index, sizeof(index), &generation, sizeof(generation)) == STATUS_RETRY);
+    CHECK(VirtualFree(other, 0, MEM_RELEASE) && VirtualFree(data, 0, MEM_RELEASE));
+    CHECK(!alias_call(call, GAMEOS_RELEASE_PHYSICAL_ALIAS, &lease));
+    count = 2;
+    CHECK(FreeUserPhysicalPages(GetCurrentProcess(), &count, frames + 1));
+    puts("Physical mapping proof preserved unrelated remaps and rejected tracked changes and history overflow");
+    return 0;
+}
+
+int main(int argc, char **argv)
 {
     graphics_call call = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
     ULONG_PTR pfns[3], *fill, count, reused;
@@ -161,6 +231,7 @@ int main(void)
     BYTE *mapping, *old, *other;
 
     CHECK(call);
+    if (argc == 2 && !strcmp(argv[1], "--mapping-proof")) return test_mapping_proof(call);
     mapping = VirtualAlloc(NULL, 2 * FRAME_BYTES, MEM_RESERVE, PAGE_READWRITE);
     other = VirtualAlloc(NULL, FRAME_BYTES, MEM_RESERVE, PAGE_READWRITE);
     CHECK(mapping && other);

@@ -7458,9 +7458,10 @@ NTSTATUS WINAPI NtWow64IsProcessorFeaturePresent( UINT feature )
  */
 
 #define GAMEOS_PHYS_PAGE_SIZE   0x10000u  /* 64 KiB physical frames on Scarlett */
-#define GAMEOS_PHYS_MAX_PAGES   262144u   /* 16 GiB sparse backing */
+#define GAMEOS_PHYS_MAX_PAGES   GAMEOS_PHYSICAL_MAX_FRAMES /* 16 GiB sparse backing */
 #define GAMEOS_PHYS_BITMAP_LEN  (GAMEOS_PHYS_MAX_PAGES / 64u)
 #define GAMEOS_VA_MAP_CAP       (1u << 21) /* 2M entries = 128 GiB VA->PFN map */
+#define GAMEOS_MAPPING_HISTORY 4096u
 
 struct phys_va_entry
 {
@@ -7489,6 +7490,12 @@ struct phys_frame_writes
     UINT64 pages[GAMEOS_PHYS_PAGE_SIZE / 4096];
 };
 
+struct phys_mapping_change
+{
+    UINT64 generation;
+    UINT32 before, after;
+};
+
 static struct
 {
     int       fd;
@@ -7505,6 +7512,9 @@ static struct
     SIZE_T    va_map_count;
     BOOL      va_map_overflow;
     UINT64    mapping_generation;
+    UINT64    mapping_history_floor;
+    UINT32    next_mapping_change;
+    struct phys_mapping_change mapping_history[GAMEOS_MAPPING_HISTORY];
     struct wine_rb_tree aliases;
     UINT64 next_cookie;
     UINT32 pins[GAMEOS_PHYS_MAX_PAGES];
@@ -7616,10 +7626,24 @@ static void phys_va_unlink_alias_locked( const struct phys_va_entry *entry )
     if (entry->next_alias) phys_va_slot_locked( entry->next_alias )->prev_alias = entry->prev_alias;
 }
 
+static void phys_note_mapping_change_locked( UINT32 before, UINT32 after )
+{
+    struct phys_mapping_change *change;
+
+    ++phys_pool.mapping_generation;
+    /* A retained mapping query continuously leases each indexed frame. */
+    if (!phys_pool.pins[before]) before = 0;
+    if (after == before || !phys_pool.pins[after]) after = 0;
+    if (!before && !after) return;
+    change = &phys_pool.mapping_history[phys_pool.next_mapping_change++ % GAMEOS_MAPPING_HISTORY];
+    phys_pool.mapping_history_floor = change->generation;
+    *change = (struct phys_mapping_change){phys_pool.mapping_generation, before, after};
+}
+
 static void phys_va_map_set_locked( const void *va, ULONG_PTR pfn )
 {
     UINT64 key = (ULONG_PTR)va >> page_shift, *head;
-    UINT32 pages = (1u << (phys_pool.frame_size / page_size)) - 1;
+    UINT32 stride = phys_pool.frame_size / page_size, pages = (1u << stride) - 1;
     struct phys_va_entry *entry;
     if (!phys_pool.va_map || !key || !pfn) return;
     if (!(entry = phys_va_slot_locked( key )))
@@ -7631,12 +7655,12 @@ static void phys_va_map_set_locked( const void *va, ULONG_PTR pfn )
     /* MAP_FIXED replaces the old PTE write-watch state even for the same PFN. */
     phys_note_mapping_writes_locked( entry, ~0u );
     if (entry->key && entry->pfn == pfn && entry->valid_pages == pages) return;
-    ++phys_pool.mapping_generation;
+    phys_note_mapping_change_locked( entry->key ? entry->pfn / stride : 0, pfn / stride );
     entry->valid_pages = pages;
     if (entry->key && entry->pfn == pfn) return;
     if (entry->key) phys_va_unlink_alias_locked( entry );
     else ++phys_pool.va_map_count;
-    head = &phys_pool.alias_heads[pfn / (phys_pool.frame_size / page_size)];
+    head = &phys_pool.alias_heads[pfn / stride];
     entry->key = key;
     entry->pfn = pfn;
     entry->prev_alias = 0;
@@ -7658,7 +7682,7 @@ static void phys_va_map_del_locked( const void *va )
         if (phys_pool.va_map[i].key == key)
         {
             phys_note_mapping_writes_locked( &phys_pool.va_map[i], ~0u );
-            ++phys_pool.mapping_generation;
+            phys_note_mapping_change_locked( phys_pool.va_map[i].pfn / (phys_pool.frame_size / page_size), 0 );
             phys_va_unlink_alias_locked( &phys_pool.va_map[i] );
             hole = i;
             i = (i + 1u) & mask;
@@ -8047,6 +8071,36 @@ done:
     return status;
 }
 
+NTSTATUS gameos_validate_physical_mappings( const struct gameos_physical_mapping_index *index, UINT64 *generation )
+{
+    NTSTATUS status = STATUS_RETRY;
+    UINT32 i;
+    sigset_t sigset;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if (!phys_pool.va_map || phys_pool.file_backed || phys_pool.va_map_overflow)
+    {
+        status = STATUS_NOT_SUPPORTED;
+        goto done;
+    }
+    if (!index->generation || index->generation > phys_pool.mapping_generation
+            || index->generation < phys_pool.mapping_history_floor) goto done;
+    for (i = 0; i < GAMEOS_MAPPING_HISTORY; ++i)
+    {
+        const struct phys_mapping_change *change = &phys_pool.mapping_history[
+                (phys_pool.next_mapping_change - 1 - i) % GAMEOS_MAPPING_HISTORY];
+
+        if (change->generation <= index->generation) break;
+        if ((change->before && (index->frames[change->before / 64] & (1ull << (change->before % 64))))
+                || (change->after && (index->frames[change->after / 64] & (1ull << (change->after % 64))))) goto done;
+    }
+    *generation = phys_pool.mapping_generation;
+    status = STATUS_SUCCESS;
+done:
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return status;
+}
+
 NTSTATUS gameos_query_physical_writes( struct gameos_physical_writes *writes, ULONG size,
         const UINT32 *frames, ULONG frame_count )
 {
@@ -8133,7 +8187,7 @@ static void phys_va_forget_range_locked( const void *base, SIZE_T size )
         {
             phys_note_mapping_writes_locked( entry, mask );
             entry->valid_pages &= ~mask;
-            ++phys_pool.mapping_generation;
+            phys_note_mapping_change_locked( entry->pfn / (phys_pool.frame_size / page_size), 0 );
         }
     }
 }
@@ -8376,7 +8430,7 @@ NTSTATUS gameos_free_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PTR
                     /* Mark the guest allocation freed. Reclaim any pinned
                      * backing when the last alias releases it. */
                     phys_pool.bitmap[word] &= ~bit;
-                    if (phys_pool.pins[idx]) ++phys_pool.mapping_generation;
+                    if (phys_pool.pins[idx]) phys_note_mapping_change_locked( idx, 0 );
                     if (phys_pool.file_backed) phys_pool.next_hint = min( phys_pool.next_hint, idx );
                     if (phys_pool.allocated_pages) phys_pool.allocated_pages--;
                     freed++;

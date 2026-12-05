@@ -23,6 +23,8 @@
 #define GAMEOS_QUERY_WATCH_SLICES      0x5853000fu
 #define GAMEOS_QUERY_PHYSICAL_WRITE_DELTA 0x58530010u
 #define GAMEOS_QUERY_WATCH_PLAN        0x58530011u
+#define GAMEOS_VALIDATE_PHYSICAL_MAPPINGS 0x58530012u
+#define GAMEOS_PHYSICAL_MAX_FRAMES 262144u
 /* Distinct from an aligned allocation base or zero (mixed/unknown). */
 #define GAMEOS_WATCH_INACCESSIBLE      1u
 
@@ -143,6 +145,15 @@ struct gameos_physical_mappings
     UINT32 mapping_count;
     UINT32 page_size;
     struct gameos_physical_mapping mappings[];
+};
+
+/* Validate a complete mapping query for the same continuously leased
+ * frame set. Success returns a new generation. STATUS_RETRY requires a
+ * fresh enumeration because a relevant mapping may have changed. */
+struct gameos_physical_mapping_index
+{
+    UINT64 generation;
+    UINT64 frames[GAMEOS_PHYSICAL_MAX_FRAMES / 64];
 };
 
 struct gameos_physical_write

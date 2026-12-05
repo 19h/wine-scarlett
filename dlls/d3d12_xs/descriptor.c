@@ -125,7 +125,7 @@ enum xs_desc_watch_state
 {
     XS_DESC_WATCH_RECHECK,
     XS_DESC_WATCH_ACCEPTED,
-    XS_DESC_WATCH_NATIVE,
+    XS_DESC_WATCH_MAPPED,
 };
 
 /* A bounded history of records accepted by the watched-heap scan.
@@ -140,7 +140,7 @@ struct xs_desc_watch_page
     UINT64 va_generation;
     struct xs_va_range va_range;
     UINT64 accepted[XS_DESC_WATCH_SLOTS / 64];
-    UINT64 native[XS_DESC_WATCH_SLOTS / 64];
+    UINT64 mapped[XS_DESC_WATCH_SLOTS / 64];
     UINT32 records[XS_DESC_WATCH_SLOTS][XS_DESC_INC_CBV_SRV_UAV / sizeof(UINT32)];
 };
 
@@ -2048,7 +2048,7 @@ static FORCEINLINE enum xs_desc_watch_state xs_desc_scan_slot_locked(struct xs_d
             if (!de->native_buffer_va_generation) return XS_DESC_WATCH_ACCEPTED;
             if (de->native_buffer_va_generation == generation && pool_generation
                     && de->staged_host_idx == host_idx && de->staged_pool_gen == pool_generation)
-                return XS_DESC_WATCH_NATIVE;
+                return XS_DESC_WATCH_MAPPED;
         }
     }
     else if (dw[0] == XS_DESC_TOKEN_MAGIC)
@@ -2061,9 +2061,18 @@ static FORCEINLINE enum xs_desc_watch_state xs_desc_scan_slot_locked(struct xs_d
     else if (views && xs_is_buffer_srv(dw))
     {
         xs_desc_sync_slot_at_locked(dev, h, idx, dw, false, target);
-        if (track && pool_generation && de->staged_host_idx == host_idx && de->staged_pool_gen == pool_generation
-                && de->native_buffer_va_generation && de->native_buffer_va_generation == generation)
-            return XS_DESC_WATCH_NATIVE;
+        if (track && pool_generation && de->staged_host_idx == host_idx && de->staged_pool_gen == pool_generation)
+        {
+            if (de->native_buffer_va_generation)
+            {
+                if (de->native_buffer_va_generation == generation) return XS_DESC_WATCH_MAPPED;
+            }
+            /* Sync either kept a matching view or installed these words.
+             * Watch scans leave an unchanged temporary view in place. A
+             * table bind still refreshes it and adds the list's reference. */
+            else if (de->staged_host_va && !xs_desc_uses_persistent_srv(h, idx, de->size_bytes))
+                return XS_DESC_WATCH_MAPPED;
+        }
     }
     else if (views && !(dw[0] || dw[1] || dw[2] || dw[3] || dw[4] || dw[5] || dw[6] || dw[7]))
     {
@@ -2167,13 +2176,13 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
         page->primed = false;
         page->va_range = (struct xs_va_range){0};
         memset(page->accepted, 0, sizeof(page->accepted));
-        memset(page->native, 0, sizeof(page->native));
+        memset(page->mapped, 0, sizeof(page->mapped));
     }
     if (!xs_desc_read_records(records, h->shadow_cpu + (SIZE_T)idx * h->xbox_inc, n * sizeof(records[0])))
     {
         page->primed = false;
         memset(page->accepted, 0, sizeof(page->accepted));
-        memset(page->native, 0, sizeof(page->native));
+        memset(page->mapped, 0, sizeof(page->mapped));
         return;
     }
     if (page->bypass)
@@ -2195,7 +2204,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
     if (paged)
     {
         host_page = xs_desc_watch_host_page(h, xpage,
-                (page->accepted[0] & page->native[0]) || (page->accepted[1] & page->native[1]), false, &pool_generation);
+                (page->accepted[0] & page->mapped[0]) || (page->accepted[1] & page->mapped[1]), false, &pool_generation);
         remapped = page->host_page != host_page || page->pool_generation != pool_generation;
         page->host_page = host_page;
         page->pool_generation = pool_generation;
@@ -2203,9 +2212,9 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
     host_first = (host_page << XS_DESC_PAGE_SHIFT) + (idx & ((1u << XS_DESC_PAGE_SHIFT) - 1));
     if (remapped || !xs_va_range_unchanged(dev, &page->va_range, page->va_generation, generation))
     {
-        for (i = 0; i < ARRAY_SIZE(page->native); ++i)
-            page->accepted[i] &= ~page->native[i];
-        memset(page->native, 0, sizeof(page->native));
+        for (i = 0; i < ARRAY_SIZE(page->mapped); ++i)
+            page->accepted[i] &= ~page->mapped[i];
+        memset(page->mapped, 0, sizeof(page->mapped));
         page->va_range = (struct xs_va_range){0};
     }
     page->va_generation = generation;
@@ -2229,14 +2238,14 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
         {
             state = xs_desc_scan_slot_locked(dev, h, idx + i, records[i], generation, true, host_first + i, pool_generation);
             page->accepted[word] &= ~bit;
-            page->native[word] &= ~bit;
+            page->mapped[word] &= ~bit;
             if (state != XS_DESC_WATCH_RECHECK)
             {
                 memcpy(page->records[slot], records[i], sizeof(records[0]));
                 page->accepted[word] |= bit;
-                if (state == XS_DESC_WATCH_NATIVE)
+                if (state == XS_DESC_WATCH_MAPPED)
                 {
-                    page->native[word] |= bit;
+                    page->mapped[word] |= bit;
                     xs_desc_add_va(&page->va_range, h->entries[first + slot].gpu_va);
                 }
             }
@@ -2248,7 +2257,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
     /* Resource registration and page assignment use their own locks.
      * Revisit any view whose backing changed during the comparison. */
     remapped = false;
-    if (paged && (page->native[0] || page->native[1]))
+    if (paged && (page->mapped[0] || page->mapped[1]))
     {
         UINT32 actual_generation;
         UINT32 actual_page = xs_desc_watch_host_page(h, xpage, false, false, &actual_generation);
@@ -2262,7 +2271,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
             UINT32 slot = start + i, word = slot / 64;
             UINT64 bit = 1ull << (slot % 64);
 
-            if (page->native[word] & bit)
+            if (page->mapped[word] & bit)
             {
                 xs_desc_sync_slot_data_locked(dev, h, idx + i, records[i], false);
                 page->accepted[word] &= ~bit;
@@ -2279,7 +2288,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
             page->primed = false;
             page->va_range = (struct xs_va_range){0};
             memset(page->accepted, 0, sizeof(page->accepted));
-            memset(page->native, 0, sizeof(page->native));
+            memset(page->mapped, 0, sizeof(page->mapped));
         }
         else page->primed = true;
     }

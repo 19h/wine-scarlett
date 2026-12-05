@@ -1211,6 +1211,11 @@ void xs_queue_stage_check(struct xs_device *dev, struct xs_cmd_list *const *list
  * for descriptor heap slots in that scope is noted in the list and brought up to date by xs_stage_sync_lists when
  * the list is given to a queue; with no list set, a mirror slot is brought up to date at once. */
 extern __thread struct xs_cmd_list *xs_stage_cl;
+struct gameos_read_epoch;
+bool xs_read_epoch_current(const struct gameos_read_epoch *epoch);
+bool xs_stage_capture_view(struct xs_cmd_list *cl, UINT64 va, UINT32 size, UINT64 host_va,
+        struct xs_stage_ref *ref, struct gameos_read_epoch *epoch);
+bool xs_stage_reuse_view(struct xs_cmd_list *cl, const struct xs_stage_ref *ref);
 void xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists, UINT count);
 void xs_cl_sref_reset(struct xs_cmd_list *cl);
 void xs_cl_sref_merge(struct xs_cmd_list *cl, const struct xs_cmd_list *bundle);

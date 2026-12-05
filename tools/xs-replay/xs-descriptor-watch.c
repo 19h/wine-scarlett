@@ -7,6 +7,7 @@
  * out-of-line CBV API and CPU submit. --distinct writes each slot once.
  * --copy-records uses CopyDescriptorsSimple with inline CBV sources. */
 #include "d3d12_xs_private.h"
+#include "ntstatus.h"
 #include "wine/gameos_memory.h"
 
 #include <stdio.h>
@@ -401,6 +402,8 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     const bool resource_churn = !strcmp(mode, "--placed-resource-churn");
     const bool overlapping = !strcmp(mode, "--placed-overlapping");
     const bool gap_churn = !strcmp(mode, "--placed-gap-churn");
+    const bool residency_churn = !strcmp(mode, "--placed-residency-churn");
+    const bool covered_churn = residency_churn || !strcmp(mode, "--placed-covered-churn");
     const bool fragmented = gap_churn || !strcmp(mode, "--placed-fragmented");
     const bool compute = !strcmp(mode, "--placed-publish-compute");
     const bool burst = !strcmp(mode, "--placed-publish-burst");
@@ -420,7 +423,9 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     struct gameos_watch_slice slice;
     LARGE_INTEGER before, after, frequency;
     unsigned int i, unchanged = 0;
+    bool probe_supported = true;
     UINT64 ticks = 0;
+    UINT32 first_value = 0;
     BYTE *data;
     UINT32 *actual;
 
@@ -460,6 +465,8 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
                 resources[count - 1]->host_res, 0, sizeof(*actual));
     if (cover) ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, sizeof(*actual), cover->host_res,
             (count - 1) * PAGE, sizeof(*actual));
+    if (covered_churn) ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, sizeof(*actual),
+            resources[0]->host_res, 0, sizeof(*actual));
     CHECK(METHOD(list, 9, close_fn)(list));
 
     for (i = 0; i < FIRST + MEASURED; ++i)
@@ -475,6 +482,12 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
             for (j = 0; j < 8; ++j)
                 EXPECT(VirtualProtect(data + (2 * j + 1) * PAGE, PAGE,
                         i % 2 ? PAGE_READWRITE : PAGE_NOACCESS, &previous));
+        if (covered_churn)
+        {
+            EXPECT(VirtualProtect(data, PAGE, i % 2 ? PAGE_READWRITE : residency_churn ? PAGE_NOACCESS : PAGE_READONLY,
+                    &previous));
+            if (i % 2) *(UINT32 *)data = first_value = 0x5ca10000 | i;
+        }
         if (resource_churn)
             CHECK(METHOD(device, 27, committed_fn)(device, &upload, 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
                     NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&unrelated));
@@ -493,16 +506,27 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
             for (j = 0; j < count; ++j) EXPECT(actual[j] == ((j + 1) << 16 | (i + 1)));
         else
             EXPECT(actual[0] == i && (!cover || actual[1] == i));
+        if (covered_churn) EXPECT(actual[1] == first_value);
         if (unrelated) IUnknown_Release(unrelated);
-        EXPECT(!call(GAMEOS_QUERY_WATCH_PLAN, probe, sizeof(*probe) + sizeof(probe->ranges[0]), &slice, sizeof(slice)));
-        if (i >= FIRST && probe->classified_generation == classified) ++unchanged;
+        if (probe_supported)
+        {
+            LONG status = call(GAMEOS_QUERY_WATCH_PLAN, probe, sizeof(*probe) + sizeof(probe->ranges[0]),
+                    &slice, sizeof(slice));
+
+            EXPECT(!status || status == STATUS_NOT_SUPPORTED || status == STATUS_NOT_IMPLEMENTED);
+            probe_supported = !status;
+            if (probe_supported && i >= FIRST && probe->classified_generation == classified) ++unchanged;
+        }
     }
-    printf("%u placed buffers, %.3f ms/submit%s, %u of %u envelope probes unchanged\n", count + overlapping,
+    printf("%u placed buffers, %.3f ms/submit%s", count + overlapping,
             1000.0 * ticks / frequency.QuadPart / MEASURED,
             resource_churn ? " with resource churn" : protection_churn ? " with protection churn"
             : overlapping ? " with overlapping buffers" : gap_churn ? " with gap protection churn"
+            : residency_churn ? " with changing residency" : covered_churn ? " with covered protection churn"
             : fragmented ? " on separated pages"
-            : publish ? " with every buffer updated and read back" : "", unchanged, MEASURED);
+            : publish ? " with every buffer updated and read back" : "");
+    if (probe_supported) printf(", %u of %u envelope probes unchanged\n", unchanged, MEASURED);
+    else puts(", envelope probe unavailable");
     if (gap_churn)
     {
         UINT32 *last = (UINT32 *)(data + (count - 1) * stride);
@@ -526,6 +550,53 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     for (i = 0; i < count; ++i) IUnknown_Release((IUnknown *)resources[i]);
     EXPECT(VirtualFree(data, 0, MEM_RELEASE));
     free(probe);
+    return 0;
+}
+
+static int grouped_watch_parity(void)
+{
+    enum { RANGES = GAMEOS_WATCH_GROUP_SIZE + 1 };
+    struct
+    {
+        UINT64 generation, classified, first, end;
+        struct gameos_watch_sliced_range ranges[RANGES];
+    } query = {0};
+    struct
+    {
+        struct gameos_watch_slice slices[3 * RANGES];
+        struct gameos_watch_group groups[2];
+    } result = {0};
+    graphics_call call = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
+    UINT64 classified;
+    DWORD previous;
+    BYTE *data;
+    unsigned int i;
+
+    EXPECT(call && (data = VirtualAlloc(NULL, (RANGES + 1) * PAGE,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)));
+    for (i = 0; i < RANGES; ++i)
+        query.ranges[i] = (struct gameos_watch_sliced_range){(UINT_PTR)(data + i * PAGE), PAGE};
+    EXPECT(call(GAMEOS_QUERY_GROUPED_WATCH_PLAN, &query, sizeof(query), &result, sizeof(result) - 1)
+            == STATUS_INVALID_PARAMETER);
+    EXPECT(!call(GAMEOS_QUERY_GROUPED_WATCH_PLAN, &query, sizeof(query), &result, sizeof(result)));
+    EXPECT(query.ranges[0].count == 1 && query.ranges[RANGES - 1].count == 1);
+    EXPECT(result.groups[0].slice_count == RANGES - 1 && result.groups[1].slice_count == 1);
+    classified = query.classified;
+    EXPECT(VirtualProtect(data, PAGE, PAGE_READONLY, &previous));
+    EXPECT(!call(GAMEOS_QUERY_GROUPED_WATCH_PLAN, &query, sizeof(query), &result, sizeof(result)));
+    EXPECT(query.generation != classified && query.classified == classified);
+    EXPECT(VirtualProtect(data, PAGE, PAGE_NOACCESS, &previous));
+    EXPECT(!call(GAMEOS_QUERY_GROUPED_WATCH_PLAN, &query, sizeof(query), &result, sizeof(result)));
+    EXPECT(query.ranges[0].count == 0 && result.groups[0].slice_count == RANGES - 2);
+    EXPECT(query.classified != classified && query.ranges[RANGES - 1].count == 1);
+    EXPECT(result.slices[query.ranges[RANGES - 1].first].start == (UINT_PTR)(data + (RANGES - 1) * PAGE));
+    query.ranges[RANGES - 1].address += PAGE;
+    result.groups[1].validated_generation = query.generation = 0;
+    EXPECT(!call(GAMEOS_QUERY_GROUPED_WATCH_PLAN, &query, sizeof(query), &result, sizeof(result)));
+    EXPECT(query.ranges[0].count == 0 && query.ranges[RANGES - 1].count == 1);
+    EXPECT(result.slices[query.ranges[RANGES - 1].first].start == (UINT_PTR)(data + RANGES * PAGE));
+    EXPECT(VirtualFree(data, 0, MEM_RELEASE));
+    puts("grouped watch layout follows protection and range changes across group boundaries");
     return 0;
 }
 
@@ -694,6 +765,7 @@ int main(int argc, char **argv)
     const bool compute_queue = argc == 2 && !strcmp(argv[1], "--placed-publish-compute");
     const bool placed = copy_queue || compute_queue || (argc == 2 && (!strcmp(argv[1], "--placed-churn")
             || !strcmp(argv[1], "--placed-resource-churn") || !strcmp(argv[1], "--placed-gap-churn")
+            || !strcmp(argv[1], "--placed-covered-churn") || !strcmp(argv[1], "--placed-residency-churn")
             || !strcmp(argv[1], "--placed-overlapping") || !strcmp(argv[1], "--placed-fragmented")
             || !strcmp(argv[1], "--placed-timing") || !strcmp(argv[1], "--placed-publish")
             || !strcmp(argv[1], "--placed-publish-burst")));
@@ -736,6 +808,8 @@ int main(int argc, char **argv)
 
     if (argc == 2 && !strcmp(argv[1], "--watch-index"))
         return watch_index_parity();
+    if (argc == 2 && !strcmp(argv[1], "--watch-groups"))
+        return grouped_watch_parity();
     EXPECT(argc <= 2 || api_copy || (argc == 3 && api_distinct) || (bound && (paged_rewrite || staged_distinct)));
     dll = LoadLibraryA("d3d12_xs.dll");
     done = CreateEventW(NULL, FALSE, FALSE, NULL);

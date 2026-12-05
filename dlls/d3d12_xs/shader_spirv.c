@@ -366,6 +366,7 @@ struct spv_ctx
     const struct xs_primitive_probe *primitive_probe;
     const struct xs_mesh_batch_shader *mesh_batch;
     UINT32 compute_batch_dwords;
+    UINT32 compute_batch_group_id;
     UINT32 draw_index, draw_index_var, draw_index_pointer;
     UINT32 draw_record_base, draw_record_image, draw_record_words[64];
     UINT32 draw_root_image, draw_root_size;
@@ -3006,11 +3007,31 @@ static UINT32 ensure_push_constants(struct spv_ctx *c, UINT32 min_dwords)
     return c->var_pc;
 }
 
+static void init_draw_record_image(struct spv_ctx *c)
+{
+    UINT32 var;
+
+    ensure_img_buf_srv_type(c);
+    var = add_global_var(c, c->t_ptr_uc_img_buf_srv, SpvStorageClassUniformConstant);
+    add_decor1(c, var, SpvDecorationDescriptorSet, c->compute_batch_dwords ? 0 : c->mesh_batch->descriptor_set);
+    add_decor1(c, var, SpvDecorationBinding, c->compute_batch_dwords ? 0 : 1);
+    if (c->prog->stage == XS_STAGE_MS) add_iface(c, var);
+    c->draw_record_image = emit_load(c, c->t_img_buf_srv, var);
+}
+
+static UINT32 fetch_draw_record_word(struct spv_ctx *c, UINT32 offset)
+{
+    UINT32 texel = emit_binop(c, SpvOpImageFetch, c->t_v4u32,
+            c->draw_record_image, emit_bitcast(c, c->t_i32, offset));
+
+    return emit_extract(c, c->t_u32, texel, 0);
+}
+
 static UINT32 load_draw_record_word(struct spv_ctx *c, UINT32 word_idx)
 {
     struct spv_buf saved;
     UINT32 dwords = c->compute_batch_dwords ? c->compute_batch_dwords : c->mesh_batch->record_dwords;
-    UINT32 offset, texel;
+    UINT32 offset;
 
     if (word_idx >= dwords)
     {
@@ -3023,19 +3044,11 @@ static UINT32 load_draw_record_word(struct spv_ctx *c, UINT32 word_idx)
     c->sec_body = c->sec_draw_record;
     if (!c->draw_record_image)
     {
-        UINT32 var;
-
-        ensure_img_buf_srv_type(c);
-        var = add_global_var(c, c->t_ptr_uc_img_buf_srv, SpvStorageClassUniformConstant);
-        add_decor1(c, var, SpvDecorationDescriptorSet, c->compute_batch_dwords ? 0 : c->mesh_batch->descriptor_set);
-        add_decor1(c, var, SpvDecorationBinding, c->compute_batch_dwords ? 0 : 1);
-        if (c->prog->stage == XS_STAGE_MS) add_iface(c, var);
-        c->draw_record_image = emit_load(c, c->t_img_buf_srv, var);
+        init_draw_record_image(c);
         c->draw_record_base = emit_binop(c, SpvOpIMul, c->t_u32, c->draw_index, const_u32(c, dwords));
     }
     offset = emit_binop(c, SpvOpIAdd, c->t_u32, c->draw_record_base, const_u32(c, word_idx));
-    texel = emit_binop(c, SpvOpImageFetch, c->t_v4u32, c->draw_record_image, emit_bitcast(c, c->t_i32, offset));
-    c->draw_record_words[word_idx] = emit_extract(c, c->t_u32, texel, 0);
+    c->draw_record_words[word_idx] = fetch_draw_record_word(c, offset);
     c->sec_draw_record = c->sec_body;
     c->sec_body = saved;
     return c->draw_record_words[word_idx];
@@ -3045,11 +3058,6 @@ static UINT32 load_pc_u32(struct spv_ctx *c, UINT32 word_idx)
 {
     UINT32 ptr, c0, cidx;
 
-    if (c->compute_batch_dwords && word_idx >= c->compute_batch_dwords - 1)
-    {
-        c->draw_record_invalid = true;
-        return const_u32(c, 0);
-    }
     if (c->mesh_batch || c->compute_batch_dwords) return load_draw_record_word(c, word_idx);
     ensure_push_constants(c, word_idx + 1);
     c0 = const_u32(c, 0);
@@ -12450,13 +12458,18 @@ static void init_mesh_draw_index_output(struct spv_ctx *c, UINT32 max_prims)
 static void init_compute_dispatch_record(struct spv_ctx *c)
 {
     struct spv_buf saved = c->sec_body;
-    UINT32 physical_id;
+    UINT32 physical_id, record;
 
     c->var_workgroup_id = add_global_var(c, c->t_ptr_in_v3u32, SpvStorageClassInput);
     add_decor1(c, c->var_workgroup_id, SpvDecorationBuiltIn, SpvBuiltInWorkgroupId);
     c->sec_body = c->sec_draw_record;
     physical_id = emit_load(c, c->t_v3u32, c->var_workgroup_id);
-    c->draw_index = emit_extract(c, c->t_u32, physical_id, 0);
+    init_draw_record_image(c);
+    record = fetch_draw_record_word(c, emit_extract(c, c->t_u32, physical_id, 0));
+    c->draw_record_base = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, record,
+            const_u32(c, XS_COMPUTE_BATCH_GROUP_BITS));
+    c->compute_batch_group_id = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, record,
+            const_u32(c, XS_COMPUTE_BATCH_GROUPS - 1));
     c->sec_draw_record = c->sec_body;
     c->sec_body = saved;
 }
@@ -12873,7 +12886,7 @@ static void seed_stage_and_abi(struct spv_ctx *c)
         next_tgid_s = user_sgprs;
         if (p->cs_rsrc2 & (1u << 7)) /* TGID_X_EN */
             wr_s_u32(c, next_tgid_s++, c->compute_batch_dwords
-                    ? load_draw_record_word(c, c->compute_batch_dwords - 1) : emit_extract(c, c->t_u32, wgid, 0));
+                    ? c->compute_batch_group_id : emit_extract(c, c->t_u32, wgid, 0));
         if (p->cs_rsrc2 & (1u << 8)) /* TGID_Y_EN */
             wr_s_u32(c, next_tgid_s++, c->compute_batch_dwords ? const_u32(c, 0) : emit_extract(c, c->t_u32, wgid, 1));
         if (p->cs_rsrc2 & (1u << 9)) /* TGID_Z_EN */
@@ -15532,7 +15545,7 @@ bool xs_spirv_compile_compute_batch(const struct xs_fssm_program *prog, const st
         UINT32 a8_rt_mask, struct xs_spirv_result *out)
 {
     if (!prog || prog->stage != XS_STAGE_CS || prog->is_pc_dxbc || prog->is_raw_spirv || !rs
-            || rs->has_root_descs || rs->compute_batch_dwords < 2 || rs->compute_batch_dwords > 64)
+            || rs->has_root_descs || !rs->compute_batch_dwords || rs->compute_batch_dwords > 63)
         return false;
     return xs_spirv_compile_fssm_internal(prog, rs, a8_rt_mask, NULL, NULL, rs->compute_batch_dwords, out);
 }

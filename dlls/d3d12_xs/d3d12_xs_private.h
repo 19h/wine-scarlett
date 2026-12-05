@@ -1493,9 +1493,9 @@ struct xs_cmd_list
     struct
     {
         D3D12_DISPATCH_ARGUMENTS *args;
-        UINT32 *records;
+        UINT32 *group_map;
         const struct xs_pso *pso;
-        UINT groups;
+        UINT groups, dispatches;
     } compute_batch;
     UINT64                       compute_batch_tables;
     UINT64                       noted_mirror_tables[4]; /* table certificates already recorded on this list */

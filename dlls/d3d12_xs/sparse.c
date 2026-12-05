@@ -903,16 +903,42 @@ static bool xs_sparse_zero_range(struct xs_device *dev, ID3D12GraphicsCommandLis
     return true;
 }
 
+#if defined(__x86_64__) && !defined(__arm64ec__)
+static inline __m128i xs_sparse_compare_bytes(const BYTE *snapshot, const BYTE *shadow)
+{
+    return _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)snapshot), _mm_loadu_si128((const __m128i *)shadow));
+}
+#endif
+
 /* End a run at the first differing or matching byte. Bytes that still
  * match the CPU shadow may have newer device-side writes. */
 static inline SIZE_T xs_sparse_run_end(const BYTE *snapshot, const BYTE *shadow, SIZE_T start, SIZE_T size, bool equal)
 {
 #if defined(__x86_64__) && !defined(__arm64ec__)
+    UINT32 expected = equal ? 0xffffu : 0;
+
+    for (; size - start >= 64; start += 64)
+    {
+        UINT32 mask = _mm_movemask_epi8(xs_sparse_compare_bytes(snapshot + start, shadow + start)) ^ expected;
+        __m128i a, b, c;
+
+        /* Look at the first vector before skipping the rest. Short runs
+         * can end immediately, including a patch surrounded by clean bytes. */
+        if (mask) return start + __builtin_ctz(mask);
+        a = xs_sparse_compare_bytes(snapshot + start + 16, shadow + start + 16);
+        b = xs_sparse_compare_bytes(snapshot + start + 32, shadow + start + 32);
+        c = xs_sparse_compare_bytes(snapshot + start + 48, shadow + start + 48);
+        mask = _mm_movemask_epi8(equal ? _mm_and_si128(a, _mm_and_si128(b, c))
+                : _mm_or_si128(a, _mm_or_si128(b, c)));
+        if (mask != expected)
+        {
+            start += 16;
+            break;
+        }
+    }
     for (; size - start >= 16; start += 16)
     {
-        __m128i a = _mm_loadu_si128((const __m128i *)(snapshot + start));
-        __m128i b = _mm_loadu_si128((const __m128i *)(shadow + start));
-        UINT32 mask = _mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) ^ (equal ? 0xffffu : 0);
+        UINT32 mask = _mm_movemask_epi8(xs_sparse_compare_bytes(snapshot + start, shadow + start)) ^ expected;
 
         if (mask) return start + __builtin_ctz(mask);
     }

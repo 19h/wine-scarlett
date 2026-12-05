@@ -324,6 +324,7 @@ struct ds_worker_ctx
     BYTE  *mid_scratch;
     SIZE_T mid_scratch_cap;
     HANDLE io_event;
+    z_stream inflate_stream;
 };
 
 static BYTE *ensure_scratch( BYTE **buf, SIZE_T *cap, SIZE_T need )
@@ -341,42 +342,42 @@ static BYTE *ensure_scratch( BYTE **buf, SIZE_T *cap, SIZE_T need )
     return p;
 }
 
-static bool ds_zlib_inflate( const BYTE *src, UINT32 src_len, BYTE *dst, UINT32 dst_cap, UINT32 *out_written )
+static int ds_inflate_stream( z_stream *stream, int window_bits, const BYTE *src, UINT32 src_len,
+        BYTE *dst, UINT32 dst_cap, UINT32 *out_written )
 {
-    z_stream zs;
-    int zr;
+    int status;
 
-    memset( &zs, 0, sizeof(zs) );
-    zs.zalloc = ds_zalloc;
-    zs.zfree  = ds_zfree;
-    zs.next_in = (Bytef *)src;
-    zs.avail_in = src_len;
-    zs.next_out = (Bytef *)dst;
-    zs.avail_out = dst_cap;
-    zr = inflateInit( &zs );
-    if (zr == Z_OK)
+    if (stream->state) status = inflateReset2( stream, window_bits );
+    else
     {
-        zr = inflate( &zs, Z_FINISH );
-        if (out_written) *out_written = (UINT32)zs.total_out;
-        inflateEnd( &zs );
+        stream->zalloc = ds_zalloc;
+        stream->zfree = ds_zfree;
+        status = inflateInit2( stream, window_bits );
     }
+    if (status != Z_OK) return status;
+
+    stream->next_in = (Bytef *)src;
+    stream->avail_in = src_len;
+    stream->next_out = dst;
+    stream->avail_out = dst_cap;
+    status = inflate( stream, Z_FINISH );
+    if (out_written) *out_written = (UINT32)stream->total_out;
+    return status;
+}
+
+static bool ds_zlib_inflate( struct ds_worker_ctx *worker, const BYTE *src, UINT32 src_len,
+        BYTE *dst, UINT32 dst_cap, UINT32 *out_written )
+{
+    z_stream *stream = &worker->inflate_stream;
+    bool wrapped = src_len >= 2 && (src[0] & 15) == Z_DEFLATED && (src[0] >> 4) + 8 <= MAX_WBITS
+            && ((src[0] << 8) | src[1]) % 31 == 0;
+    int zr = Z_DATA_ERROR;
+
+    if (wrapped) zr = ds_inflate_stream( stream, MAX_WBITS, src, src_len, dst, dst_cap, out_written );
     if (zr != Z_STREAM_END && zr != Z_OK)
     {
-        /* Retry raw deflate if RFC 1950 header absent */
-        memset( &zs, 0, sizeof(zs) );
-        zs.zalloc = ds_zalloc;
-        zs.zfree  = ds_zfree;
-        zs.next_in = (Bytef *)src;
-        zs.avail_in = src_len;
-        zs.next_out = (Bytef *)dst;
-        zs.avail_out = dst_cap;
-        zr = inflateInit2( &zs, -MAX_WBITS );
-        if (zr == Z_OK)
-        {
-            zr = inflate( &zs, Z_FINISH );
-            if (out_written) *out_written = (UINT32)zs.total_out;
-            inflateEnd( &zs );
-        }
+        /* Try raw DEFLATE if the wrapper is absent or fails validation. */
+        zr = ds_inflate_stream( stream, -MAX_WBITS, src, src_len, dst, dst_cap, out_written );
     }
     if (zr != Z_STREAM_END && zr != Z_OK)
     {
@@ -608,7 +609,7 @@ static HRESULT execute_read_item( struct ds_queue_item *item, struct ds_worker_c
             mid_buf = ensure_scratch( &wctx->mid_scratch, &wctx->mid_scratch_cap, mid_cap );
             if (!mid_buf)
                 hr = E_OUTOFMEMORY;
-            else if (!ds_zlib_inflate( src_ptr, src_len, mid_buf, mid_cap, &mid_written ))
+            else if (!ds_zlib_inflate( wctx, src_ptr, src_len, mid_buf, mid_cap, &mid_written ))
                 hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
             else if (!bcpack_decode( bc_mode, mid_buf, mid_written, out_ptr, item->dst_size ))
             {
@@ -628,7 +629,7 @@ static HRESULT execute_read_item( struct ds_queue_item *item, struct ds_worker_c
         }
         else if (is_zlib)
         {
-            if (!ds_zlib_inflate( src_ptr, src_len, out_ptr, item->dst_size, NULL ))
+            if (!ds_zlib_inflate( wctx, src_ptr, src_len, out_ptr, item->dst_size, NULL ))
                 hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
         }
         else if (is_mem)
@@ -790,6 +791,7 @@ static DWORD WINAPI ds_queue_worker( void *param )
     if (wctx.phys_win) VirtualFree( wctx.phys_win, 0, MEM_RELEASE );
     if (wctx.src_scratch) HeapFree( GetProcessHeap(), 0, wctx.src_scratch );
     if (wctx.mid_scratch) HeapFree( GetProcessHeap(), 0, wctx.mid_scratch );
+    if (wctx.inflate_stream.state) inflateEnd( &wctx.inflate_stream );
     return 0;
 }
 

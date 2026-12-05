@@ -879,6 +879,7 @@ struct vkd3d_physical_device_info
     VkPhysicalDevice4444FormatsFeaturesEXT formats4444_features;
     VkPhysicalDeviceZeroInitializeWorkgroupMemoryFeaturesKHR zero_initialize_workgroup_memory_features;
     VkPhysicalDeviceBufferDeviceAddressFeaturesKHR buffer_device_address_features;
+    VkPhysicalDeviceShaderDrawParametersFeatures shader_draw_parameters_features;
     VkPhysicalDeviceMeshShaderFeaturesEXT mesh_shader_features;
     VkPhysicalDeviceSubgroupSizeControlFeaturesEXT subgroup_size_control_features;
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT extended_dynamic_state_features;
@@ -914,7 +915,11 @@ static void vkd3d_chain_physical_device_info_structures(struct vkd3d_physical_de
     if (vulkan_info->KHR_fragment_shader_barycentric)
         vk_prepend_struct(&info->features2, &info->fragment_shader_barycentric_features);
     if (vulkan_info->EXT_mesh_shader)
+    {
         vk_prepend_struct(&info->features2, &info->mesh_shader_features);
+        if (d3d12_device_environment_is_vulkan_min_1_1(device))
+            vk_prepend_struct(&info->features2, &info->shader_draw_parameters_features);
+    }
     if (vulkan_info->EXT_mutable_descriptor_type)
         vk_prepend_struct(&info->features2, &info->mutable_features);
     if (vulkan_info->EXT_robustness2)
@@ -980,6 +985,7 @@ static void vkd3d_physical_device_info_init(struct vkd3d_physical_device_info *i
     info->zero_initialize_workgroup_memory_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES_KHR;
     info->buffer_device_address_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR;
     info->mesh_shader_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
+    info->shader_draw_parameters_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
     info->subgroup_size_control_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT;
     info->extended_dynamic_state_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT;
 
@@ -2128,6 +2134,21 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
     else
         vkd3d_device_descriptor_limits_init(&vulkan_info->descriptor_limits,
                 &physical_device_info->properties2.properties.limits);
+
+    if (device->use_vk_heaps && vulkan_info->EXT_mutable_descriptor_type && vulkan_info->EXT_mesh_shader
+            && vulkan_info->KHR_draw_indirect_count && features->multiDrawIndirect
+            && physical_device_info->shader_draw_parameters_features.shaderDrawParameters
+            && descriptor_indexing->shaderUniformTexelBufferArrayNonUniformIndexing
+            && descriptor_indexing->descriptorBindingPartiallyBound
+            && vulkan_info->device_limits.maxDrawIndirectCount >= VKD3D_MESH_BATCH_VIEW_COUNT)
+    {
+        const VkPhysicalDeviceDescriptorIndexingPropertiesEXT *limits = &physical_device_info->descriptor_indexing_properties;
+        uint64_t srv_count = (uint64_t)vulkan_info->descriptor_limits.max_srv_descriptor_count
+                + D3D12_MAX_ROOT_COST / 2 + VKD3D_MESH_BATCH_VIEW_COUNT + 1;
+
+        vulkan_info->mesh_batch = srv_count <= limits->maxPerStageDescriptorUpdateAfterBindSampledImages
+                && srv_count <= limits->maxDescriptorSetUpdateAfterBindSampledImages;
+    }
 
     TRACE("Device %p: using %s descriptor heaps, with%s descriptor indexing, "
             "with%s push descriptors, with%s mutable descriptors\n",

@@ -533,6 +533,15 @@ VKD3D_API HRESULT vkd3d_create_root_signature_deserializer(const void *data, SIZ
 VKD3D_API HRESULT vkd3d_create_compute_root_signature(ID3D12Device *device,
         const D3D12_ROOT_SIGNATURE_DESC *desc, ID3D12RootSignature **signature);
 
+#define VKD3D_MESH_BATCH_VIEW_COUNT 64u
+/* Appends a private graphics set with an array of raw SRVs at binding 0
+ * and a raw draw-record buffer at binding 1. The allocator owns each set
+ * and its views until it can be reset. Fill slots during recording only. */
+VKD3D_API HRESULT vkd3d_create_mesh_batch_root_signature(ID3D12Device *device,
+        const D3D12_ROOT_SIGNATURE_DESC *desc, ID3D12RootSignature **signature, UINT *set_index);
+VKD3D_API HRESULT vkd3d_bind_mesh_batch(ID3D12GraphicsCommandList *list, UINT64 records_va, UINT64 *batch);
+VKD3D_API HRESULT vkd3d_set_mesh_batch_view(ID3D12GraphicsCommandList *list, UINT64 batch, UINT index, UINT64 va);
+
 VKD3D_API VkFormat vkd3d_get_vk_format(DXGI_FORMAT format);
 
 /* 1.1 */

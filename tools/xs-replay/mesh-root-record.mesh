@@ -1,0 +1,30 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+layout(local_size_x = 1) in;
+layout(triangles, max_vertices = 4, max_primitives = 2) out;
+layout(location = 0) perprimitiveEXT out flat uint record_index[];
+layout(set = 31, binding = 0) uniform usamplerBuffer root_views[64];
+layout(set = 31, binding = 1) uniform usamplerBuffer records;
+
+void main()
+{
+    uint record = gl_DrawID;
+    uint side = texelFetch(records, int(record)).x;
+    if (texelFetch(root_views[nonuniformEXT(record)], 0).x != 0x12340000u + side)
+    {
+        SetMeshOutputsEXT(0, 0);
+        return;
+    }
+    SetMeshOutputsEXT(4, 2);
+    float left = float(side) - 1.0;
+    gl_MeshVerticesEXT[0].gl_Position = vec4(left, -1.0, 0.0, 1.0);
+    gl_MeshVerticesEXT[1].gl_Position = vec4(left + 1.0, -1.0, 0.0, 1.0);
+    gl_MeshVerticesEXT[2].gl_Position = vec4(left, 1.0, 0.0, 1.0);
+    gl_MeshVerticesEXT[3].gl_Position = vec4(left + 1.0, 1.0, 0.0, 1.0);
+    gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0, 1, 2);
+    gl_PrimitiveTriangleIndicesEXT[1] = uvec3(1, 3, 2);
+    record_index[0] = record;
+    record_index[1] = record;
+}

@@ -26,7 +26,8 @@ typedef HRESULT (WINAPI *signal_fn)(void *, void *, UINT64);
 enum { PAGE = 65536, WINDOW = 1024, PREFIX = PAGE - WINDOW / 2, PASSES = 10, POOL_FRAMES = 262144, BANK_TILES = 1024 };
 enum { CPU_PAGE = 4096, FALLBACK_WIDTH = 3 * CPU_PAGE + 3, RESULT_STRIDE = WINDOW + 16 };
 
-static int watch_timing(HMODULE dll, struct xs_device *device, HANDLE finished, bool remap, bool many_leases, bool dense)
+static int watch_timing(HMODULE dll, struct xs_device *device, HANDLE finished,
+        bool remap, bool relevant_remap, bool many_leases, bool dense)
 {
     enum { FRAMES = 256, ALIASES = 4096, MEASURED = 64, WARMUP = 8, SAMPLES = 32,
             VIEWS = 512, REGION = 2 * 1024 * 1024 };
@@ -90,7 +91,19 @@ static int watch_timing(HMODULE dll, struct xs_device *device, HANDLE finished, 
     EXPECT(QueryPerformanceFrequency(&frequency));
     for (pass = 1; pass <= MEASURED + WARMUP; ++pass)
     {
-        if (outside) EXPECT(MapUserPhysicalPages(outside, 1, &frames[FRAMES + pass % 2]));
+        UINT32 remapped_sample = UINT32_MAX;
+
+        if (relevant_remap)
+        {
+            if (pass % 8)
+            {
+                remapped_sample = pass % 2;
+                EXPECT(MapUserPhysicalPages(outside, 1, &frames[remapped_sample * FRAMES / SAMPLES]));
+                *(UINT32 *)(outside + PAGE - CPU_PAGE) = pass;
+            }
+            else EXPECT(MapUserPhysicalPages(outside, 1, NULL));
+        }
+        else if (outside) EXPECT(MapUserPhysicalPages(outside, 1, &frames[FRAMES + pass % 2]));
         if (late_alias && pass == 4)
         {
             /* The newly mapped address supplies the only write to sample
@@ -113,7 +126,8 @@ static int watch_timing(HMODULE dll, struct xs_device *device, HANDLE finished, 
             for (i = late_alias && pass == 4 ? 1 : 0; i < SAMPLES; ++i)
             {
                 UINT32 alias = ((pass + i) % (ALIASES / FRAMES)) * FRAMES + FRAMES / SAMPLES * i;
-                *(UINT32 *)(aliases + (2 * alias + 1) * PAGE - CPU_PAGE) = pass;
+
+                if (i != remapped_sample) *(UINT32 *)(aliases + (2 * alias + 1) * PAGE - CPU_PAGE) = pass;
             }
         }
         QueryPerformanceCounter(&before);
@@ -127,7 +141,8 @@ static int watch_timing(HMODULE dll, struct xs_device *device, HANDLE finished, 
     }
     printf("%u scattered aliases, %u leases and %u fenced readbacks per pass, %.3f ms/submit%s\n",
             ALIASES, 1 + (many_leases ? VIEWS : 0), SAMPLES, 1000.0 * ticks / frequency.QuadPart / MEASURED,
-            dense ? " with every alias dirty" : remap ? " with unrelated remaps" : "");
+            dense ? " with every alias dirty" : relevant_remap ? " with tracked remaps"
+            : remap ? " with unrelated remaps" : "");
     ID3D12Resource_Unmap(result, 0, NULL);
     ID3D12Resource_Release(result);
     IUnknown_Release((IUnknown *)list);
@@ -150,7 +165,8 @@ int main(int argc, char **argv)
     HANDLE finished = CreateEventW(NULL, FALSE, FALSE, NULL);
     const bool wide = argc == 2 && !strcmp(argv[1], "--bank-boundary");
     const bool many_leases = argc == 2 && !strcmp(argv[1], "--watch-many-leases");
-    const bool remap = many_leases || (argc == 2 && !strcmp(argv[1], "--watch-unrelated-remap"));
+    const bool relevant_remap = argc == 2 && !strcmp(argv[1], "--watch-tracked-remap");
+    const bool remap = many_leases || relevant_remap || (argc == 2 && !strcmp(argv[1], "--watch-unrelated-remap"));
     const bool dense = argc == 2 && !strcmp(argv[1], "--watch-dense");
     const bool timing = remap || dense || (argc == 2 && !strcmp(argv[1], "--watch-timing"));
     const UINT32 first = wide ? BANK_TILES - 1 : 0;
@@ -182,7 +198,7 @@ int main(int argc, char **argv)
     EXPECT(device->sparse);
     if (timing)
     {
-        int status = watch_timing(dll, device, finished, remap, many_leases, dense);
+        int status = watch_timing(dll, device, finished, remap, relevant_remap, many_leases, dense);
 
         IUnknown_Release((IUnknown *)device);
         CloseHandle(finished);

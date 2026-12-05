@@ -102,7 +102,7 @@ struct xs_sparse_state
     struct gameos_physical_mappings *watch_mappings;
     struct gameos_physical_mapping *last_mappings;
     struct gameos_physical_writes *writes;
-    struct gameos_watch_interval *watch_ranges;
+    struct gameos_watch_interval *watch_ranges, *watch_range_scratch;
     UINT32 mapping_capacity, last_mapping_count, range_count;
     LONG failed;
     BYTE snapshot[XS_SPARSE_TILE];
@@ -663,10 +663,11 @@ static void xs_sparse_mark_unwatched(struct xs_sparse_state *state, const struct
 
 static bool xs_sparse_build_watch_plan(struct xs_sparse_state *state, struct gameos_physical_mappings *maps)
 {
+    struct gameos_watch_interval *ranges = state->watch_range_scratch;
     UINT32 i, j, count = maps->mapping_count;
+    UINT32 range_count = 0, old_range = 0;
     struct gameos_physical_mapping *previous;
-    struct gameos_watch_interval *ranges;
-    UINT64 address, size;
+    UINT64 address, end;
 
     if (state->watch_plan_valid && count == state->last_mapping_count
             && (!count || !memcmp(state->last_mappings, maps->mappings, count * sizeof(*previous))))
@@ -676,13 +677,12 @@ static bool xs_sparse_build_watch_plan(struct xs_sparse_state *state, struct gam
     {
         if (!(previous = realloc(state->last_mappings, count * sizeof(*previous)))) return false;
         state->last_mappings = previous;
-        if (!(ranges = realloc(state->watch_ranges, count * sizeof(*ranges)))) return false;
-        state->watch_ranges = ranges;
+        if (!(ranges = realloc(ranges, count * sizeof(*ranges)))) return false;
+        state->watch_range_scratch = ranges;
         memcpy(previous, maps->mappings, count * sizeof(*previous));
         qsort(maps->mappings, count, sizeof(*previous), xs_sparse_compare_mapping);
     }
 
-    state->range_count = 0;
     for (i = 0; i < state->watch_query->frame_count; ++i)
     {
         struct xs_sparse_slot *slot = state->frames[state->watch_query->frames[i]];
@@ -703,10 +703,16 @@ static bool xs_sparse_build_watch_plan(struct xs_sparse_state *state, struct gam
         address = m->address;
         while (j < count && maps->mappings[j].pages == XS_SPARSE_ALL_PAGES
                 && maps->mappings[j].address == address + (UINT64)(j - i) * XS_SPARSE_TILE) ++j;
-        size = (UINT64)(j - i) * XS_SPARSE_TILE;
-        if (xs_sparse_enable_watch(state, address, size))
+        end = address + (UINT64)(j - i) * XS_SPARSE_TILE;
+
+        /* Registration follows the CPU address range. GameOS rearms a
+         * replaced mapping, and the next scan still checks kernel watch
+         * coverage. An unsuccessful scan discards the saved ranges. */
+        while (old_range < state->range_count && state->watch_ranges[old_range].end <= address) ++old_range;
+        if ((old_range < state->range_count && state->watch_ranges[old_range].start <= address
+                && state->watch_ranges[old_range].end >= end) || xs_sparse_enable_watch(state, address, end - address))
         {
-            state->watch_ranges[state->range_count++] = (struct gameos_watch_interval){address, address + size};
+            ranges[range_count++] = (struct gameos_watch_interval){address, end};
             continue;
         }
         if (j == i + 1)
@@ -719,12 +725,14 @@ static bool xs_sparse_build_watch_plan(struct xs_sparse_state *state, struct gam
         {
             m = &maps->mappings[i];
             if (xs_sparse_enable_watch(state, m->address, XS_SPARSE_TILE))
-                state->watch_ranges[state->range_count++] = (struct gameos_watch_interval){m->address,
-                        m->address + XS_SPARSE_TILE};
+                ranges[range_count++] = (struct gameos_watch_interval){m->address, m->address + XS_SPARSE_TILE};
             else
                 xs_sparse_mark_unwatched(state, m);
         }
     }
+    state->watch_range_scratch = state->watch_ranges;
+    state->watch_ranges = ranges;
+    state->range_count = range_count;
     state->last_mapping_count = count;
     state->watch_plan_valid = true;
     return true;
@@ -822,6 +830,7 @@ static bool xs_sparse_select_dirty(struct xs_sparse_state *state)
     {
         state->watch_query->generation = 0;
         state->watch_plan_valid = false;
+        state->range_count = 0;
         return false;
     }
     if (!xs_sparse_watch_plan_is_current(state)) return false;
@@ -1149,6 +1158,7 @@ void xs_sparse_destroy(struct xs_device *dev)
     free(state->watch_mappings);
     free(state->last_mappings);
     free(state->watch_ranges);
+    free(state->watch_range_scratch);
     free(state->writes);
     HeapFree(GetProcessHeap(), 0, state->frames);
     HeapFree(GetProcessHeap(), 0, state);

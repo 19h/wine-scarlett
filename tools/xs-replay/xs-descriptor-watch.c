@@ -750,9 +750,13 @@ int main(int argc, char **argv)
     const bool bound = argc == 3 && !strcmp(argv[2], "--bound");
     const bool paged_rewrite = argc >= 2 && !strcmp(argv[1], "--paged-rewrite");
     const bool staged_distinct = argc >= 2 && !strcmp(argv[1], "--paged-staged-distinct");
-    const bool va_burst = argc == 2 && !strcmp(argv[1], "--paged-va-burst");
-    const bool va_churn = va_burst || (argc == 2 && !strcmp(argv[1], "--paged-va-churn"));
-    const UINT32 churn_offset = va_burst ? 1u << XS_VA_REGION_SHIFT : WIDTH;
+    const bool va_gap_burst = argc == 2 && !strcmp(argv[1], "--paged-va-gap-burst");
+    const bool va_gap_many = argc == 2 && !strcmp(argv[1], "--paged-va-gap-many");
+    const bool va_gap_stable = argc == 2 && !strcmp(argv[1], "--paged-va-gap-stable");
+    const bool va_gap = va_gap_burst || va_gap_many || va_gap_stable || (argc == 2 && !strcmp(argv[1], "--paged-va-gap"));
+    const bool va_burst = va_gap_burst || (argc == 2 && !strcmp(argv[1], "--paged-va-burst"));
+    const bool va_churn = va_gap || va_burst || (argc == 2 && !strcmp(argv[1], "--paged-va-churn"));
+    const UINT32 churn_offset = va_gap || va_burst ? 1u << XS_VA_REGION_SHIFT : WIDTH;
     const bool staged_rewrite = staged_distinct || (argc == 2 && !strcmp(argv[1], "--paged-staged-rewrite"));
     const bool staged = staged_rewrite || (argc == 2 && !strcmp(argv[1], "--paged-staged"));
     const bool scattered = argc == 2 && !strcmp(argv[1], "--paged-scattered");
@@ -785,7 +789,10 @@ int main(int argc, char **argv)
     const unsigned int first_slot = paged ? XS_DESC_RING_BASE + 20 * (1u << XS_DESC_PAGE_SHIFT) : 0;
     const unsigned int page_count = overflow ? 640 : timing ? PAGES : 2;
     const unsigned int end_slot = first_slot + page_count * PAGE_SLOTS;
-    const SIZE_T guest_bytes = WIDTH + (staged_distinct ? 32 * (end_slot - first_slot) : (va_burst ? 2 : 1) * churn_offset);
+    const UINT32 distant_count = va_gap_many ? 4 : va_gap ? 1 : 0;
+    const UINT32 far_offset = 2 * churn_offset;
+    const SIZE_T guest_bytes = WIDTH + (staged_distinct ? 32 * (end_slot - first_slot)
+            : (1 + distant_count + (va_gap || va_burst)) * churn_offset);
     const D3D12_RESOURCE_DESC resource_desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = WIDTH,
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
             .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
@@ -796,7 +803,7 @@ int main(int argc, char **argv)
     struct xs_cmd_queue *queue;
     struct xs_cmd_list *list;
     struct xs_desc_heap *heap;
-    struct xs_resource *first, *second;
+    struct xs_resource *first, *second, *distant[4];
     ID3D12Fence *fence;
     void *allocator, *data;
     BYTE token[XS_DESC_INC_CBV_SRV_UAV];
@@ -842,9 +849,12 @@ int main(int argc, char **argv)
     device->in_3d_world = 2;
     EXPECT((data = VirtualAlloc(NULL, guest_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
     va = (UINT_PTR)data;
-    if (va_burst) va = (va + churn_offset) & ~((UINT64)churn_offset - 1);
+    if (va_gap || va_burst) va = (va + churn_offset) & ~((UINT64)churn_offset - 1);
     CHECK(METHOD(device, 44, placed_fn)(device, va, &resource_desc, D3D12_RESOURCE_STATE_COMMON,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&first));
+    for (slot = 0; slot < distant_count; ++slot)
+        CHECK(METHOD(device, 44, placed_fn)(device, va + far_offset + slot * churn_offset,
+                &resource_desc, D3D12_RESOURCE_STATE_COMMON, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&distant[slot]));
     if (bound)
     {
         EXPECT(QueryPerformanceFrequency(&frequency));
@@ -863,8 +873,13 @@ int main(int argc, char **argv)
         unsigned int start = page_slot(first_slot, page, scattered);
 
         for (slot = start; slot < start + ACTIVE; ++slot)
+        {
+            UINT32 region = ((slot - start) / 2) % (1 + distant_count);
+
             write_view(heap, slot, staged ? staged_view_va(va, slot - first_slot, 0, staged_distinct)
-                    : va + (slot % ACTIVE) * 256, (!paged || va_churn) && slot % 2);
+                    : va + (slot % ACTIVE) * 256 + (region ? (region + 1) * churn_offset : 0),
+                    (!paged || va_churn) && slot % 2);
+        }
     }
 
     if (timing)
@@ -875,7 +890,7 @@ int main(int argc, char **argv)
             BYTE marker = 0x80 + pass;
 
             if (staged_rewrite && !staged_distinct) memset((BYTE *)data + WIDTH - 8, marker, 24);
-            if (va_churn)
+            if (va_churn && !va_gap_stable)
             {
                 unsigned int i, mutations = va_burst ? XS_VA_HISTORY_SIZE / 2 + 1 : 1;
 
@@ -924,6 +939,8 @@ int main(int argc, char **argv)
                 }
             }
             else EXPECT(heap->entries[first_slot].staged_host_va == first->host_va + (first_slot % ACTIVE + variant) * 256);
+            if (va_gap)
+                EXPECT(heap->entries[first_slot + 2].staged_host_va == distant[0]->host_va + ((first_slot + 2) % ACTIVE) * 256);
             if (paged)
             {
                 unsigned int page = first_slot >> XS_DESC_PAGE_SHIFT;
@@ -1002,6 +1019,21 @@ int main(int argc, char **argv)
             EXPECT(heap->entries[first_slot].staged_host_va == first->host_va + (first_slot % ACTIVE) * 256);
             EXPECT(heap->entries[first_slot + 1].staged_host_va == first->host_va + ((first_slot + 1) % ACTIVE) * 256);
             puts("watched paged SRV and CBV followed VA replacement after journal wrap and restored alias after removal");
+        }
+        if (va_gap)
+        {
+            CHECK(METHOD(device, 44, placed_fn)(device, va + far_offset, &resource_desc, D3D12_RESOURCE_STATE_COMMON,
+                    NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&second));
+            write_view(heap, first_slot, va + (first_slot % ACTIVE) * 256, false);
+            if (submit(queue, list, fence, done, PASSES + 4)) return 2;
+            EXPECT(heap->entries[first_slot + 2].staged_host_va == second->host_va + ((first_slot + 2) % ACTIVE) * 256);
+            EXPECT(heap->entries[first_slot + 3].staged_host_va == second->host_va + ((first_slot + 3) % ACTIVE) * 256);
+            IUnknown_Release((IUnknown *)second);
+            write_view(heap, first_slot, va + (first_slot % ACTIVE) * 256, false);
+            if (submit(queue, list, fence, done, PASSES + 5)) return 2;
+            EXPECT(heap->entries[first_slot + 2].staged_host_va == distant[0]->host_va + ((first_slot + 2) % ACTIVE) * 256);
+            EXPECT(heap->entries[first_slot + 3].staged_host_va == distant[0]->host_va + ((first_slot + 3) % ACTIVE) * 256);
+            puts("watched paged SRV and CBV followed replacement of the distant backing");
         }
         if (scattered)
         {
@@ -1096,6 +1128,7 @@ int main(int argc, char **argv)
     }
 
 cleanup:
+    for (slot = 0; slot < distant_count; ++slot) IUnknown_Release((IUnknown *)distant[slot]);
     IUnknown_Release((IUnknown *)fence);
     IUnknown_Release((IUnknown *)list);
     IUnknown_Release((IUnknown *)allocator);

@@ -150,6 +150,8 @@ struct xs_desc_watch_page
     UINT64 accepted[XS_DESC_WATCH_SLOTS / 64];
     UINT64 mapped[XS_DESC_WATCH_SLOTS / 64];
     UINT32 records[XS_DESC_WATCH_SLOTS][XS_DESC_INC_CBV_SRV_UAV / sizeof(UINT32)];
+    UINT16 va_regions[4];
+    UINT8 va_region_count;
 };
 
 static inline void xs_desc_track_sweep_slot(struct xs_desc_heap *h, UINT32 idx)
@@ -2499,6 +2501,38 @@ static struct xs_desc_watch_page *xs_desc_get_watch_page(struct xs_desc_heap *h,
     return page;
 }
 
+/* A wider VA span can contain gaps. Remember the stamps for the regions
+ * actually used, with a bounded fallback to the original span. */
+static void xs_desc_add_watch_va(struct xs_desc_watch_page *page, UINT64 va)
+{
+    UINT32 region = (va >> XS_VA_REGION_SHIFT) % XS_VA_REGION_COUNT;
+    UINT32 i;
+
+    xs_desc_add_va(&page->va_range, va);
+    if (page->va_region_count > ARRAY_SIZE(page->va_regions)) return;
+    for (i = 0; i < page->va_region_count; ++i)
+        if (page->va_regions[i] == region) return;
+    if (i < ARRAY_SIZE(page->va_regions)) page->va_regions[i] = region;
+    ++page->va_region_count;
+}
+
+static FORCEINLINE bool xs_desc_watch_va_current(const struct xs_device *dev, const struct xs_desc_watch_page *page,
+        UINT64 previous, UINT64 current)
+{
+    const struct xs_va_history *history = &dev->va_history;
+    UINT32 i;
+
+    if (xs_va_range_unchanged(dev, &page->va_range, previous, current)) return true;
+    if (page->va_region_count < 2 || page->va_region_count > ARRAY_SIZE(page->va_regions)
+            || !previous || ((previous | current) & 1) || previous > current
+            || __atomic_load_n(&history->wide_change, __ATOMIC_RELAXED) > previous) return false;
+    for (i = 0; i < page->va_region_count; ++i)
+        if (__atomic_load_n(&history->regions[page->va_regions[i]], __ATOMIC_RELAXED) > previous) return false;
+    /* A stable even sequence certifies that the stamps came from one registry state. */
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return current == ReadAcquire64(&dev->va_index.change);
+}
+
 /* Take the bytes once. A guest write after the snapshot remains armed for
  * the next write-watch collection, and the cache describes only the records
  * this scan has actually consumed. */
@@ -2520,6 +2554,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
         page->bypass = 0;
         page->primed = false;
         page->va_range = (struct xs_va_range){0};
+        page->va_region_count = 0;
         memset(page->accepted, 0, sizeof(page->accepted));
         memset(page->mapped, 0, sizeof(page->mapped));
     }
@@ -2555,12 +2590,13 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
         page->pool_generation = pool_generation;
     }
     host_first = (host_page << XS_DESC_PAGE_SHIFT) + (idx & ((1u << XS_DESC_PAGE_SHIFT) - 1));
-    if (remapped || !xs_va_range_unchanged(dev, &page->va_range, page->va_generation, generation))
+    if (remapped || !xs_desc_watch_va_current(dev, page, page->va_generation, generation))
     {
         for (i = 0; i < ARRAY_SIZE(page->mapped); ++i)
             page->accepted[i] &= ~page->mapped[i];
         memset(page->mapped, 0, sizeof(page->mapped));
         page->va_range = (struct xs_va_range){0};
+        page->va_region_count = 0;
     }
     page->va_generation = generation;
 
@@ -2591,7 +2627,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
                 if (state == XS_DESC_WATCH_MAPPED)
                 {
                     page->mapped[word] |= bit;
-                    xs_desc_add_va(&page->va_range, h->entries[first + slot].gpu_va);
+                    xs_desc_add_watch_va(page, h->entries[first + slot].gpu_va);
                 }
             }
         }
@@ -2609,7 +2645,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
 
         remapped = actual_page != host_page || actual_generation != pool_generation;
     }
-    if (remapped || !xs_va_range_unchanged(dev, &page->va_range, generation, ReadAcquire64(&dev->va_index.change)))
+    if (remapped || !xs_desc_watch_va_current(dev, page, generation, ReadAcquire64(&dev->va_index.change)))
     {
         for (i = 0; i < n; ++i)
         {
@@ -2632,6 +2668,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
             page->bypass = XS_DESC_WATCH_RETRY;
             page->primed = false;
             page->va_range = (struct xs_va_range){0};
+            page->va_region_count = 0;
             memset(page->accepted, 0, sizeof(page->accepted));
             memset(page->mapped, 0, sizeof(page->mapped));
         }

@@ -103,6 +103,7 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
     VK_EXTENSION(KHR_PUSH_DESCRIPTOR, KHR_push_descriptor),
     VK_EXTENSION(KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE, KHR_sampler_mirror_clamp_to_edge),
     VK_EXTENSION(KHR_SHADER_FLOAT_CONTROLS, KHR_shader_float_controls),
+    VK_EXTENSION(KHR_SHADER_FLOAT16_INT8, KHR_shader_float16_int8),
     VK_EXTENSION(KHR_TIMELINE_SEMAPHORE, KHR_timeline_semaphore),
     VK_EXTENSION(KHR_ZERO_INITIALIZE_WORKGROUP_MEMORY, KHR_zero_initialize_workgroup_memory),
     /* EXT extensions */
@@ -872,6 +873,7 @@ struct vkd3d_physical_device_info
     VkPhysicalDeviceRobustness2FeaturesEXT robustness2_features;
     VkPhysicalDeviceShaderDemoteToHelperInvocationFeaturesEXT demote_features;
     VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT image_atomic_int64_features;
+    VkPhysicalDeviceShaderFloat16Int8FeaturesKHR float16_int8_features;
     VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT texel_buffer_alignment_features;
     VkPhysicalDeviceTransformFeedbackFeaturesEXT xfb_features;
     VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT vertex_divisor_features;
@@ -932,6 +934,8 @@ static void vkd3d_chain_physical_device_info_structures(struct vkd3d_physical_de
         vk_prepend_struct(&info->features2, &info->demote_features);
     if (vulkan_info->EXT_shader_image_atomic_int64)
         vk_prepend_struct(&info->features2, &info->image_atomic_int64_features);
+    if (vulkan_info->KHR_shader_float16_int8)
+        vk_prepend_struct(&info->features2, &info->float16_int8_features);
     if (vulkan_info->EXT_subgroup_size_control)
         vk_prepend_struct(&info->features2, &info->subgroup_size_control_features);
     if (vulkan_info->EXT_texel_buffer_alignment)
@@ -980,6 +984,7 @@ static void vkd3d_physical_device_info_init(struct vkd3d_physical_device_info *i
     info->robustness2_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT;
     info->demote_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES_EXT;
     info->image_atomic_int64_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT;
+    info->float16_int8_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR;
     info->texel_buffer_alignment_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT;
     info->xfb_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT;
     info->vertex_divisor_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT;
@@ -1853,6 +1858,14 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
 
     vulkan_info->device_limits = physical_device_info->properties2.properties.limits;
     vulkan_info->float_controls_properties = physical_device_info->float_controls_properties;
+    vulkan_info->scarlett_packed_float16 = physical_device_info->float16_int8_features.shaderFloat16
+            && vulkan_info->float_controls_properties.denormBehaviorIndependence == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL
+            && vulkan_info->float_controls_properties.roundingModeIndependence == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL
+            && vulkan_info->float_controls_properties.shaderSignedZeroInfNanPreserveFloat16
+            && vulkan_info->float_controls_properties.shaderDenormPreserveFloat16
+            && vulkan_info->float_controls_properties.shaderRoundingModeRTEFloat16;
+    physical_device_info->float16_int8_features.shaderFloat16 = vulkan_info->scarlett_packed_float16;
+    physical_device_info->float16_int8_features.shaderInt8 = VK_FALSE;
     vulkan_info->sparse_properties = physical_device_info->properties2.properties.sparseProperties;
     vulkan_info->geometry_shaders = physical_device_info->features2.features.geometryShader;
     vulkan_info->tessellation_shaders = physical_device_info->features2.features.tessellationShader;
@@ -3842,6 +3855,12 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CheckFeatureSupport(ID3D12Device9 
         VK_CALL(vkGetPhysicalDeviceFormatProperties(device->vk_physical_device, VK_FORMAT_R32G32B32A32_UINT, &properties));
         if ((properties.bufferFeatures & required) != required) return E_NOTIMPL;
         *create_view = vkd3d_scarlett_create_wide_buffer_srv;
+        return S_OK;
+    }
+    if (feature == WINE_D3D12_FEATURE_SCARLETT_PACKED_FLOAT16)
+    {
+        if (!feature_data || feature_data_size != sizeof(BOOL)) return E_INVALIDARG;
+        *(BOOL *)feature_data = device->vk_info.scarlett_packed_float16;
         return S_OK;
     }
 

@@ -138,6 +138,7 @@ struct vkd3d_vulkan_info
     bool KHR_push_descriptor;
     bool KHR_sampler_mirror_clamp_to_edge;
     bool KHR_shader_float_controls;
+    bool KHR_shader_float16_int8;
     bool KHR_timeline_semaphore;
     bool KHR_zero_initialize_workgroup_memory;
     /* EXT device extensions */
@@ -175,6 +176,7 @@ struct vkd3d_vulkan_info
 
     bool uav_read_without_format;
     bool packed_b5_uav;
+    bool scarlett_packed_float16;
 
     bool vertex_attrib_zero_divisor;
     unsigned int max_vertex_attrib_divisor;

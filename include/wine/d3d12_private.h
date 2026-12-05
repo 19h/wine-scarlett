@@ -27,6 +27,7 @@
 #define WINE_D3D12_FEATURE_UNIFORM_BUFFER_LIMITS ((D3D12_FEATURE)0x58530005)
 #define WINE_D3D12_FEATURE_SCARLETT_DESCRIPTOR_TABLES ((D3D12_FEATURE)0x58530006)
 #define WINE_D3D12_FEATURE_SCARLETT_WIDE_BUFFER_SRV ((D3D12_FEATURE)0x58530007)
+#define WINE_D3D12_FEATURE_SCARLETT_PACKED_FLOAT16 ((D3D12_FEATURE)0x58530008)
 
 /* Query this on the private Scarlett device before creating pipelines. It
  * enables the SPIR-V table-base specialization and returns the bind entry

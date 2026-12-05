@@ -86,7 +86,8 @@ struct xs_desc_table_binding
     UINT32 first, count, live_count;
     bool certified;
     LONG stage_epoch;
-    UINT64 va_generation;
+    LONG64 va_generation;
+    struct xs_va_range va_range;
     struct xs_desc_table_page pages[(XS_DESC_MAX_SYNC_SLOTS >> XS_DESC_PAGE_SHIFT) + 1];
     UINT64 live_slots[(XS_DESC_MAX_SYNC_SLOTS + 63) / 64];
     BYTE *records;
@@ -126,6 +127,7 @@ struct xs_desc_watch_page
     UINT32 host_page;
     UINT32 pool_generation;
     UINT64 va_generation;
+    struct xs_va_range va_range;
     UINT64 accepted[XS_DESC_WATCH_SLOTS / 64];
     UINT64 native[XS_DESC_WATCH_SLOTS / 64];
     UINT32 records[XS_DESC_WATCH_SLOTS][XS_DESC_INC_CBV_SRV_UAV / sizeof(UINT32)];
@@ -1486,14 +1488,25 @@ static bool xs_desc_table_pages_match(struct xs_desc_heap *h, const struct xs_de
     return true;
 }
 
-static bool xs_desc_table_matches(struct xs_desc_heap *h, const struct xs_desc_table_binding *binding,
+/* A certified inline view fits in the buffer returned by the lookup at
+ * its start address. A new range that starts inside the view cannot change
+ * that lookup or change the backing of an already registered buffer. */
+static inline void xs_desc_add_va(struct xs_va_range *range, UINT64 va)
+{
+    range->first = range->first ? min(range->first, va) : va;
+    range->last = max(range->last, va);
+}
+
+static bool xs_desc_table_matches(struct xs_desc_heap *h, struct xs_desc_table_binding *binding,
         UINT32 first_page, UINT32 last_page)
 {
+    UINT64 previous = ReadAcquire64(&binding->va_generation), generation, current;
     UINT32 page;
 
     for (page = first_page; page <= last_page; ++page)
         if (binding->pages[page - first_page].epoch != ReadAcquire64(&h->table_cache->epochs[page])) return false;
-    if (binding->va_generation && binding->va_generation != ReadAcquire64(&h->dev->va_index.change)) return false;
+    generation = previous ? ReadAcquire64(&h->dev->va_index.change) : 0;
+    if (!xs_va_range_unchanged(h->dev, &binding->va_range, previous, generation)) return false;
     if (!xs_desc_table_records_equal(h->shadow_cpu + (SIZE_T)binding->first * h->xbox_inc, binding->records,
             binding->count * h->xbox_inc)) return false;
     if (!xs_desc_table_pages_match(h, binding->pages, first_page, last_page)) return false;
@@ -1502,7 +1515,11 @@ static bool xs_desc_table_matches(struct xs_desc_heap *h, const struct xs_desc_t
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     for (page = first_page; page <= last_page; ++page)
         if (binding->pages[page - first_page].epoch != ReadAcquire64(&h->table_cache->epochs[page])) return false;
-    return !binding->va_generation || binding->va_generation == ReadAcquire64(&h->dev->va_index.change);
+    if (!previous) return true;
+    current = ReadAcquire64(&h->dev->va_index.change);
+    if (!xs_va_range_unchanged(h->dev, &binding->va_range, generation, current)) return false;
+    if (previous != current) InterlockedCompareExchange64(&binding->va_generation, current, previous);
+    return true;
 }
 
 static enum xs_desc_table_result xs_desc_table_reuse(struct xs_desc_heap *h, struct xs_desc_table_binding *binding,
@@ -1526,7 +1543,7 @@ static enum xs_desc_table_result xs_desc_table_reuse(struct xs_desc_heap *h, str
 }
 
 static bool xs_desc_table_slot_reusable(const struct xs_desc_entry *entry, const UINT32 *dw,
-        UINT32 idx, UINT32 host_index, UINT32 pool_generation, UINT64 generation, bool *uses_va)
+        UINT32 idx, UINT32 host_index, UINT32 pool_generation, UINT64 generation, struct xs_va_range *va_range)
 {
     if (!(dw[0] || dw[1] || dw[2] || dw[3] || dw[4] || dw[5] || dw[6] || dw[7]))
         return entry->kind == XS_DESC_EMPTY;
@@ -1541,7 +1558,7 @@ static bool xs_desc_table_slot_reusable(const struct xs_desc_entry *entry, const
 
             if (entry->gpu_va == view.BufferLocation && entry->size_bytes == view.SizeInBytes && entry->buffer_records == dw[2])
             {
-                *uses_va = true;
+                xs_desc_add_va(va_range, entry->gpu_va);
                 return true;
             }
         }
@@ -1549,7 +1566,7 @@ static bool xs_desc_table_slot_reusable(const struct xs_desc_entry *entry, const
                 && entry->gpu_va == (dw[0] | ((UINT64)(dw[1] & 0xffffu) << 32))
                 && entry->buffer_records == dw[2] && entry->srv_stride == dw[1] >> 16)
         {
-            *uses_va = true;
+            xs_desc_add_va(va_range, entry->gpu_va);
             return true;
         }
     }
@@ -1578,15 +1595,16 @@ static bool xs_desc_refresh_table_locked(struct xs_desc_heap *h, struct xs_desc_
         UINT32 first, UINT32 count, bool restage)
 {
     UINT32 first_page = first >> XS_DESC_PAGE_SHIFT, last_page = (first + count - 1) >> XS_DESC_PAGE_SHIFT, word;
+    struct xs_va_range va_range;
     UINT64 generation;
-    bool uses_va, refreshed = false;
+    bool refreshed = false;
 
     if (!TryAcquireSRWLockExclusive(&binding->lock)) return false;
     generation = ReadAcquire64(&h->dev->va_index.change);
     if (!binding->certified || binding->first != first || binding->count != count
             || !xs_desc_table_matches(h, binding, first_page, last_page)) goto done;
 
-    uses_va = !!binding->va_generation;
+    va_range = binding->va_range;
     for (word = 0; word <= (count - 1) / 64 && binding->live_count; ++word)
     {
         UINT64 mask = binding->live_slots[word];
@@ -1600,7 +1618,7 @@ static bool xs_desc_refresh_table_locked(struct xs_desc_heap *h, struct xs_desc_
             xs_desc_sync_slot_data_locked(h->dev, h, idx, dw, restage);
             if (xs_desc_table_slot_reusable(&h->entries[idx], dw, idx,
                     sample->host_index + (idx & ((1u << XS_DESC_PAGE_SHIFT) - 1)), sample->pool_generation,
-                    generation, &uses_va))
+                    generation, &va_range))
             {
                 binding->live_slots[word] &= ~(1ull << bit);
                 --binding->live_count;
@@ -1608,13 +1626,14 @@ static bool xs_desc_refresh_table_locked(struct xs_desc_heap *h, struct xs_desc_
             mask &= mask - 1;
         }
     }
-    if ((uses_va && generation != ReadAcquire64(&h->dev->va_index.change))
+    if (!xs_va_range_unchanged(h->dev, &va_range, generation, ReadAcquire64(&h->dev->va_index.change))
             || !xs_desc_table_pages_match(h, binding->pages, first_page, last_page))
     {
         binding->count = 0;
         goto done;
     }
-    binding->va_generation = uses_va ? generation : 0;
+    binding->va_range = va_range;
+    binding->va_generation = va_range.first ? generation : 0;
     xs_desc_table_capture_epochs(h, binding->pages, first_page, last_page);
     refreshed = true;
 
@@ -1633,8 +1652,8 @@ static bool xs_desc_sync_table_locked(struct xs_desc_heap *h, struct xs_desc_tab
     UINT64 live_slots[ARRAY_SIZE(binding->live_slots)] = {0};
     UINT32 first_page = first >> XS_DESC_PAGE_SHIFT, last_page = (first + count - 1) >> XS_DESC_PAGE_SHIFT, page, k;
     UINT64 generation = ReadAcquire64(&h->dev->va_index.change);
+    struct xs_va_range va_range = {0};
     UINT32 live_count = 0;
-    bool uses_va = false;
     SIZE_T size = count * h->xbox_inc;
 
     if (!xs_desc_read_records(records, h->shadow_cpu + (SIZE_T)first * h->xbox_inc, size)) return false;
@@ -1653,7 +1672,7 @@ static bool xs_desc_sync_table_locked(struct xs_desc_heap *h, struct xs_desc_tab
         xs_desc_sync_slot_data_locked(h->dev, h, idx, records[k], restage);
         if (!xs_desc_table_slot_reusable(&h->entries[idx], records[k], idx,
                     sample->host_index + (idx & ((1u << XS_DESC_PAGE_SHIFT) - 1)), sample->pool_generation,
-                    generation, &uses_va))
+                    generation, &va_range))
         {
             live_slots[k / 64] |= 1ull << (k % 64);
             ++live_count;
@@ -1673,7 +1692,7 @@ static bool xs_desc_sync_table_locked(struct xs_desc_heap *h, struct xs_desc_tab
         }
         return true;
     }
-    if (uses_va && generation != ReadAcquire64(&h->dev->va_index.change)) return true;
+    if (!xs_va_range_unchanged(h->dev, &va_range, generation, ReadAcquire64(&h->dev->va_index.change))) return true;
     if (!xs_desc_table_pages_match(h, pages, first_page, last_page)) return true;
     if (TryAcquireSRWLockExclusive(&binding->lock))
     {
@@ -1685,7 +1704,8 @@ static bool xs_desc_sync_table_locked(struct xs_desc_heap *h, struct xs_desc_tab
         binding->count = count;
         binding->live_count = live_count;
         binding->certified = true;
-        binding->va_generation = uses_va ? generation : 0;
+        binding->va_range = va_range;
+        binding->va_generation = va_range.first ? generation : 0;
         ReleaseSRWLockExclusive(&binding->lock);
     }
     return true;
@@ -1890,6 +1910,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
         page->page_id = block + 1;
         page->bypass = 0;
         page->primed = false;
+        page->va_range = (struct xs_va_range){0};
         memset(page->accepted, 0, sizeof(page->accepted));
         memset(page->native, 0, sizeof(page->native));
     }
@@ -1915,13 +1936,14 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
         page->host_page = host_page;
         page->pool_generation = pool_generation;
     }
-    if (remapped || page->va_generation != generation)
+    if (remapped || !xs_va_range_unchanged(dev, &page->va_range, page->va_generation, generation))
     {
         for (i = 0; i < ARRAY_SIZE(page->native); ++i)
             page->accepted[i] &= ~page->native[i];
         memset(page->native, 0, sizeof(page->native));
-        page->va_generation = generation;
+        page->va_range = (struct xs_va_range){0};
     }
+    page->va_generation = generation;
 
     for (i = 0; i < n; )
     {
@@ -1949,7 +1971,11 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
             {
                 memcpy(page->records[slot], records[i], sizeof(records[0]));
                 page->accepted[word] |= bit;
-                if (state == XS_DESC_WATCH_NATIVE) page->native[word] |= bit;
+                if (state == XS_DESC_WATCH_NATIVE)
+                {
+                    page->native[word] |= bit;
+                    xs_desc_add_va(&page->va_range, h->entries[first + slot].gpu_va);
+                }
             }
         }
         else ++reused;
@@ -1966,7 +1992,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
 
         remapped = actual_page != host_page || actual_generation != pool_generation;
     }
-    if (remapped || generation != ReadAcquire64(&dev->va_index.change))
+    if (remapped || !xs_va_range_unchanged(dev, &page->va_range, generation, ReadAcquire64(&dev->va_index.change)))
     {
         for (i = 0; i < n; ++i)
         {
@@ -1988,6 +2014,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
         {
             page->bypass = XS_DESC_WATCH_RETRY;
             page->primed = false;
+            page->va_range = (struct xs_va_range){0};
             memset(page->accepted, 0, sizeof(page->accepted));
             memset(page->native, 0, sizeof(page->native));
         }

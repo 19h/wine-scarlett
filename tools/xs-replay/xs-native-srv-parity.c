@@ -111,7 +111,9 @@ int main(int argc, char **argv)
     const bool live = argc == 2 && !strcmp(argv[1], "--live-timing");
     const bool adjacent = argc == 2 && !strcmp(argv[1], "--adjacent-live-timing");
     const bool mirror = argc == 2 && !strcmp(argv[1], "--mirror-timing");
-    const bool va_churn = argc == 2 && !strcmp(argv[1], "--va-churn");
+    const bool va_burst = argc == 2 && !strcmp(argv[1], "--va-burst");
+    const bool va_churn = va_burst || (argc == 2 && !strcmp(argv[1], "--va-churn"));
+    const UINT32 churn_offset = va_burst ? 1u << XS_VA_REGION_SHIFT : WIDTH;
     const bool layout = mirror || (argc == 2 && !strcmp(argv[1], "--layout-timing"));
     const bool benchmark = live || dense_live || adjacent || layout || va_churn || (argc == 2 && !strcmp(argv[1], "--timing"));
     const bool contended = live_contended || (argc == 2 && !strcmp(argv[1], "--contended"));
@@ -167,7 +169,8 @@ int main(int argc, char **argv)
     table.ptr = (UINT_PTR)(heap->shadow_cpu + (SIZE_T)base * heap->xbox_inc);
     next_table.ptr = table.ptr + slots * heap->xbox_inc;
 
-    EXPECT((data = VirtualAlloc(NULL, va_churn ? 2 * WIDTH : WIDTH + PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    EXPECT((data = VirtualAlloc(NULL, va_churn ? churn_offset + WIDTH : WIDTH + PAGE,
+            MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
     va = (UINT_PTR)data;
     CHECK(METHOD(device, 44, placed_fn)(device, va, &desc, D3D12_RESOURCE_STATE_COMMON,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&first));
@@ -249,16 +252,22 @@ int main(int argc, char **argv)
     }
     else if (va_churn)
     {
-        enum { MUTATIONS = 128 };
+        const unsigned int passes = va_burst ? 32 : 128;
+        const unsigned int mutations = va_burst ? XS_VA_HISTORY_SIZE / 2 + 1 : 1;
         UINT64 ticks = 0;
         unsigned int reused = 0;
 
-        for (i = 0; i < MUTATIONS; ++i)
+        for (i = 0; i < passes; ++i)
         {
+            unsigned int j;
+
             generation = entries[0].native_buffer_va_generation;
-            CHECK(METHOD(device, 44, placed_fn)(device, va + WIDTH, &desc, D3D12_RESOURCE_STATE_COMMON,
-                    NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&second));
-            IUnknown_Release((IUnknown *)second);
+            for (j = 0; j < mutations; ++j)
+            {
+                CHECK(METHOD(device, 44, placed_fn)(device, va + churn_offset, &desc, D3D12_RESOURCE_STATE_COMMON,
+                        NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&second));
+                IUnknown_Release((IUnknown *)second);
+            }
             QueryPerformanceCounter(&before);
             set_table(list, 0, table);
             QueryPerformanceCounter(&after);
@@ -266,7 +275,7 @@ int main(int argc, char **argv)
             EXPECT(entries[0].staged_host_va == first->host_va && entries[0].native_buffer_va_generation);
             if (generation == entries[0].native_buffer_va_generation) ++reused;
         }
-        printf("%u table binds after unrelated VA churn, %.3f ms total, %u unchanged generations\n", MUTATIONS,
+        printf("%u table binds after unrelated VA churn, %.3f ms total, %u unchanged generations\n", passes,
                 1000.0 * ticks / frequency.QuadPart, reused);
 
         CHECK(METHOD(device, 44, placed_fn)(device, va, &desc, D3D12_RESOURCE_STATE_COMMON,

@@ -599,9 +599,19 @@ struct xs_va_index_ent
 #define XS_VAI_SMALL_BITS 20u
 #define XS_VAI_LARGE_BITS 16u
 #define XS_VA_HISTORY_SIZE 64u
+#define XS_VA_REGION_SHIFT 21u
+#define XS_VA_REGION_COUNT 1024u
+#define XS_VA_REGION_LIMIT 64u
 struct xs_va_range
 {
     UINT64 first, last;
+};
+
+struct xs_va_history
+{
+    struct xs_va_range recent[XS_VA_HISTORY_SIZE];
+    UINT64 regions[XS_VA_REGION_COUNT];
+    UINT64 wide_change;
 };
 
 struct xs_va_index
@@ -844,7 +854,7 @@ struct xs_device
     struct xs_watch_plan       *watch_plan;
     wine_d3d12_set_scarlett_descriptor_table set_scarlett_descriptor_table;
     UINT64 stage_device_id;
-    struct xs_va_range va_history[XS_VA_HISTORY_SIZE]; /* published with va_index.change */
+    struct xs_va_history va_history; /* published with va_index.change */
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);

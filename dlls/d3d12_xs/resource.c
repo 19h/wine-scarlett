@@ -212,21 +212,27 @@ static UINT32 xs_vai_alloc_ent(struct xs_va_index *ix)
                     : &(ix)->small_heads[xs_vai_hash(_p, XS_VAI_SMALL_BITS)], 1); \
             ++_p, _once = 0)
 
-static void xs_vai_begin_change(struct xs_va_index *ix, struct xs_va_range *history, UINT64 base, UINT64 size)
+static void xs_vai_begin_change(struct xs_va_index *ix, struct xs_va_history *history, UINT64 base, UINT64 size)
 {
-    UINT64 pending = InterlockedIncrement64(&ix->change);
+    UINT64 generation = (UINT64)InterlockedIncrement64(&ix->change) + 1;
 
     if (history)
     {
-        struct xs_va_range *range = &history[((pending + 1) / 2) % XS_VA_HISTORY_SIZE];
+        struct xs_va_range *range = &history->recent[(generation / 2) % XS_VA_HISTORY_SIZE];
+        UINT64 end = base + min(size - 1, ~(UINT64)0 - base);
+        UINT64 first = base >> XS_VA_REGION_SHIFT, last = end >> XS_VA_REGION_SHIFT;
 
         __atomic_store_n(&range->first, base, __ATOMIC_RELAXED);
-        __atomic_store_n(&range->last, base + min(size - 1, ~(UINT64)0 - base), __ATOMIC_RELAXED);
+        __atomic_store_n(&range->last, end, __ATOMIC_RELAXED);
+        if (last - first >= XS_VA_REGION_LIMIT)
+            __atomic_store_n(&history->wide_change, generation, __ATOMIC_RELAXED);
+        else for (; first <= last; ++first)
+            __atomic_store_n(&history->regions[first % XS_VA_REGION_COUNT], generation, __ATOMIC_RELAXED);
     }
 }
 
 static bool xs_vai_insert(struct xs_va_index *ix, UINT64 base, UINT64 size, struct xs_resource *res, UINT64 seq,
-        struct xs_va_range *history)
+        struct xs_va_history *history)
 {
     UINT32 *head;
     bool ok = true;
@@ -252,7 +258,7 @@ static bool xs_vai_insert(struct xs_va_index *ix, UINT64 base, UINT64 size, stru
 }
 
 static void xs_vai_remove(struct xs_va_index *ix, UINT64 base, UINT64 size, struct xs_resource *res, UINT64 seq,
-        struct xs_va_range *history)
+        struct xs_va_history *history)
 {
     UINT32 *head;
     if (!size || !ix->small_heads) return;
@@ -281,16 +287,34 @@ static void xs_vai_remove(struct xs_va_index *ix, UINT64 base, UINT64 size, stru
 bool xs_va_compare_history(const struct xs_device *dev, const struct xs_va_range *range,
         UINT64 previous, UINT64 current)
 {
-    UINT64 mutation, end = current / 2;
+    const struct xs_va_history *history = &dev->va_history;
 
-    if (!previous || (previous & 1) || current - previous > 2 * XS_VA_HISTORY_SIZE) return false;
-    for (mutation = previous / 2 + 1; mutation <= end; ++mutation)
+    if (!previous || (previous & 1) || previous > current) return false;
+    if (current - previous <= 2 * XS_VA_HISTORY_SIZE)
     {
-        const struct xs_va_range *changed = &dev->va_history[mutation % XS_VA_HISTORY_SIZE];
+        UINT64 mutation;
 
-        if (__atomic_load_n(&changed->first, __ATOMIC_RELAXED) <= range->last
-                && __atomic_load_n(&changed->last, __ATOMIC_RELAXED) >= range->first)
+        for (mutation = previous / 2 + 1; mutation <= current / 2; ++mutation)
+        {
+            const struct xs_va_range *changed = &history->recent[mutation % XS_VA_HISTORY_SIZE];
+
+            if (__atomic_load_n(&changed->first, __ATOMIC_RELAXED) <= range->last
+                    && __atomic_load_n(&changed->last, __ATOMIC_RELAXED) >= range->first)
+                return false;
+        }
+    }
+    else
+    {
+        UINT64 first = range->first >> XS_VA_REGION_SHIFT, last = range->last >> XS_VA_REGION_SHIFT;
+
+        /* Hashed region stamps outlive the exact change records. Collisions
+         * conservatively expire the old proof. The wide stamp bounds both walks. */
+        if (last - first >= XS_VA_REGION_LIMIT
+                || __atomic_load_n(&history->wide_change, __ATOMIC_RELAXED) > previous)
             return false;
+        for (; first <= last; ++first)
+            if (__atomic_load_n(&history->regions[first % XS_VA_REGION_COUNT], __ATOMIC_RELAXED) > previous)
+                return false;
     }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     return current == ReadAcquire64(&dev->va_index.change);
@@ -460,7 +484,7 @@ static void xs_va_register(struct xs_device *dev, struct xs_resource *res)
         UINT64 seq;
         AcquireSRWLockExclusive(&dev->va_index.lock);
         seq = ++dev->va_index.seq;
-        xs_vai_insert(&dev->va_index, res->xbox_va, size, res, seq, dev->va_history);
+        xs_vai_insert(&dev->va_index, res->xbox_va, size, res, seq, &dev->va_history);
         ReleaseSRWLockExclusive(&dev->va_index.lock);
         dev->va_nodes[dev->va_count].base = res->xbox_va;
         dev->va_nodes[dev->va_count].size = size;
@@ -483,7 +507,7 @@ static void xs_va_unregister(struct xs_device *dev, struct xs_resource *res)
         {
             AcquireSRWLockExclusive(&dev->va_index.lock);
             xs_vai_remove(&dev->va_index, dev->va_nodes[i].base, dev->va_nodes[i].size, res, dev->va_nodes[i].seq,
-                    dev->va_history);
+                    &dev->va_history);
             ReleaseSRWLockExclusive(&dev->va_index.lock);
             dev->va_nodes[i] = dev->va_nodes[--dev->va_count];
             break;

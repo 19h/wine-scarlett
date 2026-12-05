@@ -7462,6 +7462,7 @@ NTSTATUS WINAPI NtWow64IsProcessorFeaturePresent( UINT feature )
 #define GAMEOS_PHYS_BITMAP_LEN  (GAMEOS_PHYS_MAX_PAGES / 64u)
 #define GAMEOS_VA_MAP_CAP       (1u << 21) /* 2M entries = 128 GiB VA->PFN map */
 #define GAMEOS_MAPPING_HISTORY 4096u
+#define GAMEOS_ALIAS_REGION_SHIFT 21u
 
 struct phys_va_entry
 {
@@ -7512,6 +7513,8 @@ static struct
     SIZE_T    va_map_count;
     BOOL      va_map_overflow;
     UINT64    mapping_generation;
+    UINT64    alias_global_generation;
+    UINT64    alias_regions[GAMEOS_PHYSICAL_ALIAS_REGIONS];
     UINT64    mapping_history_floor;
     UINT32    next_mapping_change;
     struct phys_mapping_change mapping_history[GAMEOS_MAPPING_HISTORY];
@@ -7626,11 +7629,27 @@ static void phys_va_unlink_alias_locked( const struct phys_va_entry *entry )
     if (entry->next_alias) phys_va_slot_locked( entry->next_alias )->prev_alias = entry->prev_alias;
 }
 
-static void phys_note_mapping_change_locked( UINT32 before, UINT32 after )
+static UINT32 phys_alias_region_slot( UINT64 region )
+{
+    return region % GAMEOS_PHYSICAL_ALIAS_REGIONS;
+}
+
+static void phys_note_mapping_change_locked( UINT_PTR address, UINT32 before, UINT32 after )
 {
     struct phys_mapping_change *change;
 
     ++phys_pool.mapping_generation;
+    /* No alias can depend on changes before the first lease. */
+    if (phys_pool.next_cookie)
+    {
+        if (address)
+        {
+            UINT32 region = phys_alias_region_slot( address >> GAMEOS_ALIAS_REGION_SHIFT );
+
+            phys_pool.alias_regions[region] = phys_pool.mapping_generation;
+        }
+        else phys_pool.alias_global_generation = phys_pool.mapping_generation;
+    }
     /* A retained mapping query continuously leases each indexed frame. */
     if (!phys_pool.pins[before]) before = 0;
     if (after == before || !phys_pool.pins[after]) after = 0;
@@ -7650,12 +7669,13 @@ static void phys_va_map_set_locked( const void *va, ULONG_PTR pfn )
     {
         /* An alias missing from the index makes a complete census impossible. */
         phys_pool.va_map_overflow = TRUE;
+        phys_note_mapping_change_locked( 0, 0, 0 );
         return;
     }
     /* MAP_FIXED replaces the old PTE write-watch state even for the same PFN. */
     phys_note_mapping_writes_locked( entry, ~0u );
     if (entry->key && entry->pfn == pfn && entry->valid_pages == pages) return;
-    phys_note_mapping_change_locked( entry->key ? entry->pfn / stride : 0, pfn / stride );
+    phys_note_mapping_change_locked( (UINT_PTR)va, entry->key ? entry->pfn / stride : 0, pfn / stride );
     entry->valid_pages = pages;
     if (entry->key && entry->pfn == pfn) return;
     if (entry->key) phys_va_unlink_alias_locked( entry );
@@ -7682,7 +7702,7 @@ static void phys_va_map_del_locked( const void *va )
         if (phys_pool.va_map[i].key == key)
         {
             phys_note_mapping_writes_locked( &phys_pool.va_map[i], ~0u );
-            phys_note_mapping_change_locked( phys_pool.va_map[i].pfn / (phys_pool.frame_size / page_size), 0 );
+            phys_note_mapping_change_locked( (UINT_PTR)va, phys_pool.va_map[i].pfn / (phys_pool.frame_size / page_size), 0 );
             phys_va_unlink_alias_locked( &phys_pool.va_map[i] );
             hole = i;
             i = (i + 1u) & mask;
@@ -7770,9 +7790,59 @@ static BOOL phys_alias_frames_locked( struct phys_alias *alias, BOOL check )
     return TRUE;
 }
 
+static void phys_index_alias_locked( struct gameos_physical_alias_index *index, const struct phys_alias *alias )
+{
+    UINT64 region = alias->address >> GAMEOS_ALIAS_REGION_SHIFT;
+    UINT64 last = (alias->address + alias->size - 1) >> GAMEOS_ALIAS_REGION_SHIFT;
+
+    if (last - region >= GAMEOS_PHYSICAL_ALIAS_REGIONS)
+    {
+        memset( index->regions, 0xff, sizeof(index->regions) );
+        return;
+    }
+    for (; region <= last; ++region)
+    {
+        UINT32 slot = phys_alias_region_slot( region );
+
+        index->regions[slot / 64] |= 1ull << (slot % 64);
+    }
+}
+
+static BOOL phys_alias_mappings_unchanged_locked( const struct phys_alias *alias )
+{
+    UINT64 region = alias->address >> GAMEOS_ALIAS_REGION_SHIFT;
+    UINT64 last = (alias->address + alias->size - 1) >> GAMEOS_ALIAS_REGION_SHIFT;
+
+    if (phys_pool.va_map_overflow || alias->mapping_generation < phys_pool.alias_global_generation
+            || last - region >= GAMEOS_PHYSICAL_ALIAS_REGIONS) return FALSE;
+    for (; region <= last; ++region)
+        if (phys_pool.alias_regions[phys_alias_region_slot( region )] > alias->mapping_generation) return FALSE;
+    return TRUE;
+}
+
+static BOOL phys_batch_mappings_unchanged_locked( const struct gameos_physical_alias_index *index )
+{
+    UINT32 i;
+
+    if (phys_pool.va_map_overflow || index->generation < phys_pool.alias_global_generation) return FALSE;
+    for (i = 0; i < ARRAY_SIZE(index->regions); ++i)
+    {
+        UINT64 mask = index->regions[i];
+
+        while (mask)
+        {
+            UINT32 slot = i * 64 + __builtin_ctzll( mask );
+
+            if (phys_pool.alias_regions[slot] > index->generation) return FALSE;
+            mask &= mask - 1;
+        }
+    }
+    return TRUE;
+}
+
 static NTSTATUS check_phys_alias_locked( struct phys_alias *alias )
 {
-    if ((alias->mapping_generation != phys_pool.mapping_generation
+    if (((alias->mapping_generation != phys_pool.mapping_generation && !phys_alias_mappings_unchanged_locked( alias ))
             || (alias->has_holes && alias->protection_generation != vprot_gen))
             && !phys_alias_frames_locked( alias, TRUE )) return STATUS_NOT_MAPPED_VIEW;
     alias->mapping_generation = phys_pool.mapping_generation;
@@ -7780,11 +7850,12 @@ static NTSTATUS check_phys_alias_locked( struct phys_alias *alias )
     return STATUS_SUCCESS;
 }
 
-NTSTATUS gameos_check_physical_aliases( struct gameos_physical_alias_batch *batch, ULONG size )
+NTSTATUS gameos_check_physical_aliases( struct gameos_physical_alias_batch *batch, ULONG size,
+        struct gameos_physical_alias_index *index )
 {
     const SIZE_T header = offsetof( struct gameos_physical_alias_batch, checks );
     NTSTATUS status = STATUS_INVALID_PARAMETER;
-    BOOL all_current = TRUE;
+    BOOL all_current = TRUE, indexed;
     sigset_t sigset;
     UINT32 count, i;
 
@@ -7794,15 +7865,20 @@ NTSTATUS gameos_check_physical_aliases( struct gameos_physical_alias_batch *batc
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     if (!phys_pool.va_map) goto done;
-    if (batch->mapping_generation == phys_pool.mapping_generation
+    indexed = index && index->generation && index->generation == batch->mapping_generation
+            && index->generation <= phys_pool.mapping_generation;
+    if ((!index || indexed) && (batch->mapping_generation == phys_pool.mapping_generation
+            || (indexed && phys_batch_mappings_unchanged_locked( index )))
             && (!(batch->flags & GAMEOS_PHYSICAL_ALIASES_TRACK_HOLES)
                 || batch->protection_generation == vprot_gen))
     {
         batch->flags |= GAMEOS_PHYSICAL_ALIASES_UNCHANGED;
+        batch->mapping_generation = phys_pool.mapping_generation;
     }
     else
     {
         batch->flags = 0;
+        if (index && !indexed) memset( index->regions, 0, sizeof(index->regions) );
         for (i = 0; i < count; ++i)
         {
             struct gameos_physical_alias_check *check = &batch->checks[i];
@@ -7812,9 +7888,11 @@ NTSTATUS gameos_check_physical_aliases( struct gameos_physical_alias_batch *batc
             check->status = alias ? check_phys_alias_locked( alias ) : STATUS_INVALID_PARAMETER;
             if (check->status) all_current = FALSE;
             if (alias && alias->has_holes) batch->flags |= GAMEOS_PHYSICAL_ALIASES_TRACK_HOLES;
+            if (index && !indexed && alias && !check->status) phys_index_alias_locked( index, alias );
         }
         batch->mapping_generation = all_current ? phys_pool.mapping_generation : 0;
     }
+    if (index) index->generation = batch->mapping_generation;
     batch->protection_generation = vprot_gen;
     status = STATUS_SUCCESS;
 done:
@@ -8187,7 +8265,7 @@ static void phys_va_forget_range_locked( const void *base, SIZE_T size )
         {
             phys_note_mapping_writes_locked( entry, mask );
             entry->valid_pages &= ~mask;
-            phys_note_mapping_change_locked( entry->pfn / (phys_pool.frame_size / page_size), 0 );
+            phys_note_mapping_change_locked( frame, entry->pfn / (phys_pool.frame_size / page_size), 0 );
         }
     }
 }
@@ -8430,7 +8508,7 @@ NTSTATUS gameos_free_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PTR
                     /* Mark the guest allocation freed. Reclaim any pinned
                      * backing when the last alias releases it. */
                     phys_pool.bitmap[word] &= ~bit;
-                    if (phys_pool.pins[idx]) phys_note_mapping_change_locked( idx, 0 );
+                    if (phys_pool.pins[idx]) phys_note_mapping_change_locked( 0, idx, 0 );
                     if (phys_pool.file_backed) phys_pool.next_hint = min( phys_pool.next_hint, idx );
                     if (phys_pool.allocated_pages) phys_pool.allocated_pages--;
                     freed++;

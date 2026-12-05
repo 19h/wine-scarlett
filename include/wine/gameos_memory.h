@@ -79,6 +79,16 @@ struct gameos_physical_alias_batch
     struct gameos_physical_alias_check checks[];
 };
 
+#define GAMEOS_PHYSICAL_ALIAS_REGIONS 4096u
+
+/* Optional in/out buffer for CHECK_PHYSICAL_ALIASES. Initialize to zero
+ * and retain it with the same batch and live cookies. */
+struct gameos_physical_alias_index
+{
+    UINT64 generation;
+    UINT64 regions[GAMEOS_PHYSICAL_ALIAS_REGIONS / 64];
+};
+
 /* Optional ACQUIRE_PHYSICAL_ALIAS output. Each entry identifies one backing
  * frame in virtual window order. The physical ID stays reserved for the
  * lease, and its byte offset in the physical pool is ID * frame_size.

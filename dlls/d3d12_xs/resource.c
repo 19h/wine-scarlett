@@ -4224,6 +4224,40 @@ done:
     return recorded;
 }
 
+static void xs_publish_buffer_uploads(ID3D12GraphicsCommandList *list, D3D12_COMMAND_LIST_TYPE type,
+        UINT32 count, ID3D12Resource *const *buffers)
+{
+    static HRESULT (CDECL *publish)(ID3D12GraphicsCommandList *, unsigned int, ID3D12Resource *const *);
+    static INIT_ONCE init = INIT_ONCE_STATIC_INIT;
+    D3D12_RESOURCE_BARRIER barriers[2] = {0};
+    BOOL pending;
+    UINT32 i;
+
+    if (InitOnceBeginInitialize(&init, 0, &pending, NULL))
+    {
+        if (pending)
+        {
+            publish = (void *)GetProcAddress(GetModuleHandleW(L"wined3d.dll"), "vkd3d_publish_buffer_uploads");
+            InitOnceComplete(&init, 0, NULL);
+        }
+        if (publish && SUCCEEDED(publish(list, count, buffers))) return;
+    }
+
+    barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barriers[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barriers[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    barriers[0].Transition.StateAfter = type == D3D12_COMMAND_LIST_TYPE_COPY ? D3D12_RESOURCE_STATE_COPY_SOURCE
+            : type == D3D12_COMMAND_LIST_TYPE_COMPUTE ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+            : D3D12_RESOURCE_STATE_GENERIC_READ;
+    barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    for (i = 0; i < count; ++i)
+    {
+        barriers[0].Transition.pResource = buffers[i];
+        barriers[1].UAV.pResource = buffers[i];
+        ID3D12GraphicsCommandList_ResourceBarrier(list, 1 + (type == D3D12_COMMAND_LIST_TYPE_DIRECT), barriers);
+    }
+}
+
 bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
         D3D12_COMMAND_LIST_TYPE cl_type)
 {
@@ -4923,37 +4957,19 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
     if (xs_watch_count_traffic && copies.regions_recorded)
         WARN("WATCH_COPY_BATCH f=%I64u qtype=%u regions=%u commands=%u\n", dev->dbg_present_count,
                 cl_type, copies.regions_recorded, copies.commands);
-    for (i = 0; i < nplaced; ++i)
     {
-        if (dirty_flags[i])
+        ID3D12Resource *buffers[VKD3D_BUFFER_UPLOAD_BATCH_SIZE];
+        UINT32 count = 0;
+
+        for (i = 0; i < nplaced; ++i)
         {
-            struct xs_resource *res = bufs[i];
-            {
-                D3D12_RESOURCE_BARRIER b[2];
-                memset(b, 0, sizeof(b));
-                b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                b[0].Transition.pResource = res->host_res;
-                b[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-                if (cl_type == D3D12_COMMAND_LIST_TYPE_COPY)
-                {
-                    b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-                    ID3D12GraphicsCommandList_ResourceBarrier(host_cl, 1, &b[0]);
-                }
-                else if (cl_type == D3D12_COMMAND_LIST_TYPE_COMPUTE)
-                {
-                    b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-                    ID3D12GraphicsCommandList_ResourceBarrier(host_cl, 1, &b[0]);
-                }
-                else
-                {
-                    b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_GENERIC_READ;
-                    b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-                    b[1].UAV.pResource = res->host_res;
-                    ID3D12GraphicsCommandList_ResourceBarrier(host_cl, 2, b);
-                }
-            }
+            if (!dirty_flags[i]) continue;
+            buffers[count++] = bufs[i]->host_res;
+            if (count < ARRAY_SIZE(buffers)) continue;
+            xs_publish_buffer_uploads(host_cl, cl_type, count, buffers);
+            count = 0;
         }
+        if (count) xs_publish_buffer_uploads(host_cl, cl_type, count, buffers);
     }
 
     for (i = 0; i < nheaps; ++i)

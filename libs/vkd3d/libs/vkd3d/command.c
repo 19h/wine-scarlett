@@ -6971,6 +6971,60 @@ HRESULT vkd3d_copy_buffer_regions(ID3D12GraphicsCommandList *iface, ID3D12Resour
     return S_OK;
 }
 
+HRESULT vkd3d_publish_buffer_uploads(ID3D12GraphicsCommandList *iface, unsigned int count,
+        ID3D12Resource *const *buffers)
+{
+    VkBufferMemoryBarrier barriers[VKD3D_BUFFER_UPLOAD_BATCH_SIZE];
+    VkPipelineStageFlags src_stage = VK_PIPELINE_STAGE_TRANSFER_BIT, dst_stage, uav_stage;
+    VkAccessFlags src_access = VK_ACCESS_TRANSFER_WRITE_BIT, dst_access, uav_access;
+    const struct vkd3d_vk_device_procs *vk_procs;
+    struct d3d12_command_list *list;
+    D3D12_RESOURCE_STATES state;
+    unsigned int i;
+
+    if (!iface || iface->lpVtbl != (const ID3D12GraphicsCommandListVtbl *)&d3d12_command_list_vtbl)
+        return E_NOINTERFACE;
+    list = unsafe_impl_from_ID3D12CommandList((ID3D12CommandList *)iface);
+    if (!list->is_recording || !count || count > ARRAY_SIZE(barriers) || !buffers)
+        return E_INVALIDARG;
+    switch (list->type)
+    {
+        case D3D12_COMMAND_LIST_TYPE_DIRECT: state = D3D12_RESOURCE_STATE_GENERIC_READ; break;
+        case D3D12_COMMAND_LIST_TYPE_COMPUTE: state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS; break;
+        case D3D12_COMMAND_LIST_TYPE_COPY: state = D3D12_RESOURCE_STATE_COPY_SOURCE; break;
+        default: return E_INVALIDARG;
+    }
+    vk_barrier_parameters_from_d3d12_resource_state(state, 0, NULL, list->vk_queue_flags,
+            &list->device->vk_info, &dst_access, &dst_stage, NULL, list->device);
+    if (list->type == D3D12_COMMAND_LIST_TYPE_DIRECT)
+    {
+        vk_barrier_parameters_from_d3d12_resource_state(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 0, NULL,
+                list->vk_queue_flags, &list->device->vk_info, &uav_access, &uav_stage, NULL, list->device);
+        src_stage |= uav_stage;
+        dst_stage |= uav_stage;
+        src_access |= uav_access;
+        dst_access |= uav_access;
+    }
+    for (i = 0; i < count; ++i)
+    {
+        const struct d3d12_resource *resource = unsafe_impl_from_ID3D12Resource(buffers[i]);
+
+        if (!resource || resource->device != list->device || !d3d12_resource_is_buffer(resource)
+                || (resource->flags & VKD3D_RESOURCE_SPARSE_BUFFER))
+            return E_INVALIDARG;
+        barriers[i] = (VkBufferMemoryBarrier){VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, NULL, src_access, dst_access,
+                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, resource->u.vk_buffer, 0, VK_WHOLE_SIZE};
+    }
+
+    /* Copy recording already tracks these buffer resources. There are no
+     * consumers between the copies and this shared visibility point. */
+    d3d12_command_list_end_current_render_pass(list);
+    vk_procs = &list->device->vk_procs;
+    TRACE("Publishing %u buffer uploads on list %p.\n", count, list);
+    VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, src_stage, dst_stage, 0, 0, NULL, count, barriers, 0, NULL));
+    return S_OK;
+}
+
 HRESULT vkd3d_zero_buffer_ranges(ID3D12GraphicsCommandList *iface, unsigned int count,
         const struct vkd3d_buffer_zero_range *ranges, ID3D12Resource *zero_source, uint64_t source_offset)
 {

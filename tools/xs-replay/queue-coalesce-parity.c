@@ -13,6 +13,8 @@ typedef HRESULT (WINAPI *device_fn)(void *, void *, REFIID, void **);
 typedef HRESULT (WINAPI *queue_fn)(void *, const D3D12_COMMAND_QUEUE_DESC *, REFIID, void **);
 typedef HRESULT (WINAPI *allocator_fn)(void *, D3D12_COMMAND_LIST_TYPE, REFIID, void **);
 typedef HRESULT (WINAPI *list_fn)(void *, UINT, D3D12_COMMAND_LIST_TYPE, void *, void *, REFIID, void **);
+typedef HRESULT (WINAPI *placed_fn)(void *, UINT64, const D3D12_RESOURCE_DESC *, D3D12_RESOURCE_STATES,
+        const D3D12_CLEAR_VALUE *, REFIID, void **);
 typedef HRESULT (WINAPI *fence_fn)(void *, UINT64, D3D12_FENCE_FLAGS, REFIID, void **);
 typedef HRESULT (WINAPI *order_fn)(void *, void *, UINT64);
 typedef HRESULT (WINAPI *close_fn)(void *);
@@ -102,32 +104,52 @@ static int replay(HMODULE dll, struct xs_cmd_queue *queue, void *allocator, ID3D
 }
 
 static int time_recording(HMODULE dll, struct xs_cmd_queue *queue, struct xs_cmd_alloc *allocator,
-        ID3D12Resource **resources, ID3D12Fence *fence, HANDLE event, UINT32 *src, const UINT32 *dst)
+        ID3D12Resource **resources, ID3D12Fence *fence, HANDLE event, UINT32 *src, const UINT32 *dst,
+        volatile LONG64 *label, bool placed_upload)
 {
     enum { WARMUP = 32, PASSES = 1024 };
+    const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = 4096, .Height = 1,
+            .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     LONGLONG recording_ticks = 0, submit_ticks = 0;
     LARGE_INTEGER start, recorded, submitted, frequency;
+    ID3D12Resource *source = resources[0];
+    struct xs_resource *placed = NULL;
     struct xs_cmd_list *list;
     UINT pass;
 
     EXPECT(QueryPerformanceFrequency(&frequency));
+    if (placed_upload)
+    {
+        EXPECT((src = VirtualAlloc(NULL, desc.Width, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)));
+        CHECK(METHOD(queue->dev, 44, placed_fn)(queue->dev, (UINT_PTR)src, &desc, D3D12_RESOURCE_STATE_COMMON,
+                NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&placed));
+        source = placed->host_res;
+    }
     CHECK(METHOD(queue->dev, 12, list_fn)(queue->dev, 0, 0, allocator, NULL,
             GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&list));
     CHECK(METHOD(list, 9, close_fn)(list));
     for (pass = 1; pass <= PASSES + WARMUP; ++pass)
     {
-        *src = 0x81000000u + pass;
         CHECK(ID3D12CommandAllocator_Reset(allocator->host_alloc));
         QueryPerformanceCounter(&start);
         CHECK(METHOD(list, 10, reset_fn)(list, allocator, NULL));
-        ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, resources[2], 0, resources[0], 0, sizeof(*src));
+        ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, resources[2], 0, source, 0, sizeof(*src));
+        if (label) METHOD(list, 72, label_fn)(list, (UINT_PTR)label, pass, 0, 0);
         CHECK(METHOD(list, 9, close_fn)(list));
         QueryPerformanceCounter(&recorded);
+        *src = 0x81000000u + pass;
         METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
         CHECK(METHOD(queue, 16, order_fn)(queue, fence, pass));
         QueryPerformanceCounter(&submitted);
         CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass, event));
         EXPECT(WaitForSingleObject(event, 5000) == WAIT_OBJECT_0 && *dst == *src);
+        if (label)
+        {
+            ULONGLONG deadline = GetTickCount64() + 500;
+
+            while (InterlockedCompareExchange64(label, 0, 0) != pass && GetTickCount64() < deadline) Sleep(1);
+            EXPECT(InterlockedCompareExchange64(label, 0, 0) == pass);
+        }
         if (pass > WARMUP)
         {
             recording_ticks += recorded.QuadPart - start.QuadPart;
@@ -137,6 +159,14 @@ static int time_recording(HMODULE dll, struct xs_cmd_queue *queue, struct xs_cmd
     IUnknown_Release((IUnknown *)list);
     printf("%u fresh recordings with checked readbacks, recording %.3f ms, CPU submit %.3f ms\n", (unsigned int)PASSES,
             1000.0 * recording_ticks / frequency.QuadPart, 1000.0 * submit_ticks / frequency.QuadPart);
+    if (label) printf("%u CPU labels completed, %llu separate label fence signals\n",
+            (unsigned int)(WARMUP + PASSES), (unsigned long long)queue->dw_val);
+    if (placed)
+    {
+        printf("%llu separate upload fence signals\n", (unsigned long long)queue->upload_fence_val);
+        IUnknown_Release((IUnknown *)placed);
+        VirtualFree(src, 0, MEM_RELEASE);
+    }
     return 0;
 }
 
@@ -166,7 +196,10 @@ int main(int argc, char **argv)
     UINT pass, i;
     bool split = argc == 2 && !strcmp(argv[1], "--replay-split");
     bool repeat = split || (argc == 2 && !strcmp(argv[1], "--replay"));
-    bool timing = argc == 2 && !strcmp(argv[1], "--timing");
+    bool completion_fallback = argc == 2 && !strcmp(argv[1], "--completion-fallback");
+    bool placed_upload = completion_fallback || (argc == 2 && !strcmp(argv[1], "--placed-completion"));
+    bool completion = placed_upload || (argc == 2 && !strcmp(argv[1], "--completion-timing"));
+    bool timing = completion || (argc == 2 && !strcmp(argv[1], "--timing"));
 
     EXPECT(dll && event && label && (argc == 1 || repeat || timing));
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
@@ -184,7 +217,15 @@ int main(int argc, char **argv)
     CHECK(ID3D12Resource_Map(resources[2], 0, NULL, (void **)&dst));
 
     if (repeat && replay(dll, producer, allocator, resources, fences, event, label, src, dst, split)) return 1;
-    if (timing && time_recording(dll, producer, allocator, resources, fences[1], event, src, dst)) return 1;
+    if (timing)
+    {
+        ID3D12Fence *saved_epoch = producer->epoch_fence;
+
+        if (completion_fallback) producer->epoch_fence = NULL;
+        if (time_recording(dll, producer, allocator, resources, fences[1], event, src, dst,
+                completion ? label : NULL, placed_upload)) return 1;
+        producer->epoch_fence = saved_epoch;
+    }
 
     for (pass = 1; argc == 1 && pass <= 12; ++pass)
     {

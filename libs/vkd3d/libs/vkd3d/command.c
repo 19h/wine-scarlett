@@ -125,8 +125,11 @@ HRESULT vkd3d_queue_create(struct d3d12_device *device,
 
     object->completed_sequence_number = 0;
     object->submitted_sequence_number = 0;
+    object->device = device;
     object->sparse_timeline = VK_NULL_HANDLE;
     object->sparse_timeline_value = 0;
+    object->sparse_wait_pending = false;
+    object->sparse_execute_signaled = false;
     object->sparse_failed = false;
 
     object->vk_family_index = family_index;
@@ -184,7 +187,7 @@ void vkd3d_queue_destroy(struct vkd3d_queue *queue, struct d3d12_device *device)
     vkd3d_free(queue);
 }
 
-VkQueue vkd3d_queue_acquire(struct vkd3d_queue *queue)
+static VkQueue vkd3d_queue_lock(struct vkd3d_queue *queue)
 {
     TRACE("queue %p.\n", queue);
 
@@ -192,6 +195,59 @@ VkQueue vkd3d_queue_acquire(struct vkd3d_queue *queue)
 
     VKD3D_ASSERT(queue->vk_queue);
     return queue->vk_queue;
+}
+
+static void vkd3d_queue_set_sparse_wait(struct vkd3d_queue *queue, VkSubmitInfo *submit,
+        VkTimelineSemaphoreSubmitInfo *timeline)
+{
+    static const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+
+    timeline->waitSemaphoreValueCount = 1;
+    timeline->pWaitSemaphoreValues = &queue->sparse_timeline_value;
+    submit->pNext = timeline;
+    submit->waitSemaphoreCount = 1;
+    submit->pWaitSemaphores = &queue->sparse_timeline;
+    submit->pWaitDstStageMask = &stage;
+}
+
+static bool vkd3d_queue_submit_sparse_wait(struct vkd3d_queue *queue)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &queue->device->vk_procs;
+    uint64_t after = queue->sparse_timeline_value + 1;
+    VkTimelineSemaphoreSubmitInfo timeline = {.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+            .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &after};
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .signalSemaphoreCount = 1, .pSignalSemaphores = &queue->sparse_timeline};
+    VkResult vr;
+
+    /* A caller issuing its own queue operation cannot attach the wait. */
+    vkd3d_queue_set_sparse_wait(queue, &submit, &timeline);
+    if ((vr = VK_CALL(vkQueueSubmit(queue->vk_queue, 1, &submit, VK_NULL_HANDLE))) < 0)
+    {
+        queue->sparse_failed = true;
+        d3d12_device_mark_as_removed(queue->device, hresult_from_vk_result(vr),
+                "Failed to order queue work after a sparse bind, vr %d.", vr);
+        return false;
+    }
+    queue->sparse_timeline_value = after;
+    queue->sparse_wait_pending = false;
+    return true;
+}
+
+VkQueue vkd3d_queue_acquire(struct vkd3d_queue *queue)
+{
+    VkQueue vk_queue = vkd3d_queue_lock(queue);
+
+    if (!queue->sparse_failed && (!queue->sparse_wait_pending || vkd3d_queue_submit_sparse_wait(queue)))
+    {
+        /* The caller can submit work without advancing the sparse timeline. */
+        if (queue->sparse_execute_signaled)
+            queue->sparse_execute_signaled = false;
+        return vk_queue;
+    }
+
+    vkd3d_queue_release(queue);
+    return VK_NULL_HANDLE;
 }
 
 void vkd3d_queue_release(struct vkd3d_queue *queue)
@@ -218,7 +274,7 @@ static VkResult vkd3d_queue_wait_idle(struct vkd3d_queue *queue,
     else
     {
         ERR("Failed to acquire queue %p.\n", queue);
-        vr = VK_ERROR_OUT_OF_HOST_MEMORY;
+        vr = VK_ERROR_DEVICE_LOST;
     }
 
     return vr;
@@ -8125,6 +8181,28 @@ unlock_mutex:
     vkd3d_mutex_unlock(&command_queue->op_mutex);
 }
 
+static DECLSPEC_NOINLINE VkResult vkd3d_queue_execute_after_sparse(struct vkd3d_queue *queue,
+        const VkSubmitInfo *execute, VkTimelineSemaphoreSubmitInfo *timeline)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &queue->device->vk_procs;
+    uint64_t after = queue->sparse_timeline_value + 1;
+    VkTimelineSemaphoreSubmitInfo sparse_timeline = {.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+            .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &after};
+    VkSubmitInfo submits[2] = {*execute, {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &sparse_timeline,
+            .signalSemaphoreCount = 1, .pSignalSemaphores = &queue->sparse_timeline}};
+    VkResult vr;
+
+    /* A later batch covers both these commands and their completion signals. */
+    vkd3d_queue_set_sparse_wait(queue, &submits[0], timeline);
+    if ((vr = VK_CALL(vkQueueSubmit(queue->vk_queue, ARRAY_SIZE(submits), submits, VK_NULL_HANDLE))) >= 0)
+    {
+        queue->sparse_wait_pending = false;
+        queue->sparse_execute_signaled = true;
+        queue->sparse_timeline_value = after;
+    }
+    return vr;
+}
+
 static unsigned int d3d12_command_queue_execute(struct d3d12_command_queue *command_queue,
         const struct vkd3d_cs_execute *execute, const struct vkd3d_cs_op_data *signals)
 {
@@ -8135,16 +8213,12 @@ static unsigned int d3d12_command_queue_execute(struct d3d12_command_queue *comm
     VkSemaphore semaphores[VKD3D_MAX_EXECUTE_SIGNALS];
     uint64_t values[VKD3D_MAX_EXECUTE_SIGNALS];
     unsigned int i, count;
+    bool sparse_wait;
     VkQueue vk_queue;
     VkResult vr;
     HRESULT hr;
 
-    if (!(vk_queue = vkd3d_queue_acquire(vkd3d_queue)))
-    {
-        ERR("Failed to acquire queue %p.\n", vkd3d_queue);
-        return 0;
-    }
-
+    vk_queue = vkd3d_queue_lock(vkd3d_queue);
     if (vkd3d_queue->sparse_failed)
     {
         vkd3d_queue_release(vkd3d_queue);
@@ -8171,21 +8245,27 @@ static unsigned int d3d12_command_queue_execute(struct d3d12_command_queue *comm
         submit_desc.signalSemaphoreCount = count;
         submit_desc.pSignalSemaphores = semaphores;
     }
-
-    if ((vr = VK_CALL(vkQueueSubmit(vk_queue, 1, &submit_desc, VK_NULL_HANDLE))) < 0)
+    if ((sparse_wait = vkd3d_queue->sparse_wait_pending))
+        vr = vkd3d_queue_execute_after_sparse(vkd3d_queue, &submit_desc, &timeline);
+    else
+        vr = VK_CALL(vkQueueSubmit(vk_queue, 1, &submit_desc, VK_NULL_HANDLE));
+    if (vr < 0)
     {
         for (i = 0; i < count; ++i)
             d3d12_fence_discard_timeline_signal(signals[i].u.signal.fence, values[i]);
+        if (sparse_wait) vkd3d_queue->sparse_failed = true;
         vkd3d_queue_release(vkd3d_queue);
         ERR("Failed to submit queue(s), vr %d.\n", vr);
         if (vr == VK_ERROR_DEVICE_LOST)
             vkd3d_device_dump_checkpoints(command_queue->device);
-        if (execute->signal_count)
+        if (execute->signal_count || sparse_wait)
             d3d12_device_mark_as_removed(command_queue->device, hresult_from_vk_result(vr),
                     "Failed to submit command lists with completion signals, vr %d.", vr);
         return execute->signal_count;
     }
 
+    if (!sparse_wait && vkd3d_queue->sparse_execute_signaled)
+        vkd3d_queue->sparse_execute_signaled = false;
     vkd3d_queue_release(vkd3d_queue);
     if (count)
     {
@@ -8910,18 +8990,17 @@ static HRESULT d3d12_command_queue_flush_ops(struct d3d12_command_queue *queue, 
 static void d3d12_command_queue_bind_sparse_buffers(struct d3d12_command_queue *command_queue,
         const struct vkd3d_cs_bind_sparse_buffers *op)
 {
-    static const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     struct d3d12_device *device = command_queue->device;
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     struct vkd3d_queue *queue = command_queue->vkd3d_queue;
     VkTimelineSemaphoreSubmitInfoKHR timeline = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO_KHR};
     VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO, &timeline};
     VkBindSparseInfo bind = {VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, &timeline};
-    uint64_t before, bound, after;
+    uint64_t before, bound;
     VkQueue vk_queue;
     VkResult vr;
 
-    vk_queue = vkd3d_queue_acquire(queue);
+    vk_queue = vkd3d_queue_lock(queue);
     if (queue->sparse_failed) goto done;
     if (!queue->sparse_timeline)
     {
@@ -8935,21 +9014,24 @@ static void d3d12_command_queue_bind_sparse_buffers(struct d3d12_command_queue *
         vr = VK_ERROR_UNKNOWN;
         goto failed;
     }
-    before = queue->sparse_timeline_value + 1;
+    before = queue->sparse_timeline_value;
+    /* A preceding bind or the command batch that consumed it can already
+     * cover all earlier work. Other operations need a fresh signal. */
+    if (!queue->sparse_wait_pending && !queue->sparse_execute_signaled)
+    {
+        ++before;
+        timeline.signalSemaphoreValueCount = 1;
+        timeline.pSignalSemaphoreValues = &before;
+        submit.signalSemaphoreCount = 1;
+        submit.pSignalSemaphores = &queue->sparse_timeline;
+        if ((vr = VK_CALL(vkQueueSubmit(vk_queue, 1, &submit, VK_NULL_HANDLE))) < 0) goto failed;
+        queue->sparse_timeline_value = before;
+    }
     bound = before + 1;
-    after = bound + 1;
-
-    /* A sparse bind has no implicit execution dependencies with command
-     * submissions, even on the same Vulkan queue. Order both sides. */
-    timeline.signalSemaphoreValueCount = 1;
-    timeline.pSignalSemaphoreValues = &before;
-    submit.signalSemaphoreCount = 1;
-    submit.pSignalSemaphores = &queue->sparse_timeline;
-    if ((vr = VK_CALL(vkQueueSubmit(vk_queue, 1, &submit, VK_NULL_HANDLE))) < 0) goto failed;
-    queue->sparse_timeline_value = before;
 
     timeline.waitSemaphoreValueCount = 1;
     timeline.pWaitSemaphoreValues = &before;
+    timeline.signalSemaphoreValueCount = 1;
     timeline.pSignalSemaphoreValues = &bound;
     bind.waitSemaphoreCount = bind.signalSemaphoreCount = 1;
     bind.pWaitSemaphores = bind.pSignalSemaphores = &queue->sparse_timeline;
@@ -8957,14 +9039,8 @@ static void d3d12_command_queue_bind_sparse_buffers(struct d3d12_command_queue *
     bind.pBufferBinds = op->buffers;
     if ((vr = VK_CALL(vkQueueBindSparse(vk_queue, 1, &bind, VK_NULL_HANDLE))) < 0) goto failed;
     queue->sparse_timeline_value = bound;
-
-    timeline.pWaitSemaphoreValues = &bound;
-    timeline.pSignalSemaphoreValues = &after;
-    submit.waitSemaphoreCount = 1;
-    submit.pWaitSemaphores = &queue->sparse_timeline;
-    submit.pWaitDstStageMask = &wait_stage;
-    if ((vr = VK_CALL(vkQueueSubmit(vk_queue, 1, &submit, VK_NULL_HANDLE))) < 0) goto failed;
-    queue->sparse_timeline_value = after;
+    queue->sparse_wait_pending = true;
+    queue->sparse_execute_signaled = false;
     goto done;
 
 failed:

@@ -417,6 +417,8 @@ VKD3D_API uint32_t vkd3d_get_vk_queue_family_index(ID3D12CommandQueue *queue);
  * it. For that reason it should be released as soon as possible with
  * vkd3d_release_vk_queue(). The lock is not reentrant, so the same
  * queue must not be acquired more than once by the same thread.
+ * If acquisition fails, the return value is VK_NULL_HANDLE and the
+ * queue is left unlocked.
  *
  * Work submitted through the Direct3D 12 API exposed by vkd3d is not
  * always immediately submitted to the Vulkan queue; sometimes it is

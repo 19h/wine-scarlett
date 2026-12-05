@@ -1467,10 +1467,11 @@ struct vkd3d_queue
     /* Access to VkQueue must be externally synchronized. */
     struct vkd3d_mutex mutex;
 
+    struct d3d12_device *device;
     VkQueue vk_queue;
     VkSemaphore sparse_timeline;
     uint64_t sparse_timeline_value;
-    bool sparse_failed;
+    bool sparse_wait_pending, sparse_execute_signaled, sparse_failed;
 
     uint64_t completed_sequence_number;
     uint64_t submitted_sequence_number;

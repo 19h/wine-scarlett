@@ -44,6 +44,171 @@ static HRESULT present(struct xs_cmd_queue *queue)
     return METHOD(queue, 32, present_fn)(queue, 0, NULL, NULL);
 }
 
+static ID3D12Device2Vtbl *growth_host_vtbl;
+static LONG growth_heap_calls;
+static bool growth_inject_failure;
+static HANDLE growth_entered, growth_resume;
+
+static HRESULT WINAPI growth_create_heap(ID3D12Device2 *iface,
+        const D3D12_HEAP_DESC *desc, REFIID iid, void **out)
+{
+    LONG call = InterlockedIncrement(&growth_heap_calls);
+
+    if (growth_entered)
+    {
+        SetEvent(growth_entered);
+        if (WaitForSingleObject(growth_resume, 5000) != WAIT_OBJECT_0)
+        {
+            *out = NULL;
+            return E_FAIL;
+        }
+    }
+    else
+    {
+        /* Hold the allocator's miss window open for the concurrent callers. */
+        Sleep(50);
+    }
+    if (call == 1 && growth_inject_failure)
+    {
+        *out = NULL;
+        return E_OUTOFMEMORY;
+    }
+    return growth_host_vtbl->CreateHeap(iface, desc, iid, out);
+}
+
+struct pool_growth_worker
+{
+    struct xs_device *device;
+    const GUID *iid;
+    const D3D12_RESOURCE_DESC *desc;
+    HANDLE start;
+    struct xs_resource *image;
+};
+
+static DWORD WINAPI pool_growth_worker(void *arg)
+{
+    struct pool_growth_worker *work = arg;
+
+    if (WaitForSingleObject(work->start, 5000) != WAIT_OBJECT_0) return 1;
+    if (FAILED(METHOD(work->device, 44, placed_fn)(work->device, 0, work->desc,
+            D3D12_RESOURCE_STATE_COMMON, NULL, work->iid, (void **)&work->image)))
+        return 2;
+    return !work->image->host_res;
+}
+
+static int check_pool_growth(HMODULE dll, struct xs_device *device)
+{
+    enum { WORKERS = 4 };
+    D3D12_RESOURCE_DESC tex = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 2048, 2048, 1, 1,
+            DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, 0};
+    const bool twice = !!getenv("XS_TEST_POOL_GROWTH_TWICE");
+    const bool expect_shared = !!getenv("XS_TEST_POOL_GROWTH_SHARED");
+    ID3D12Device2Vtbl vtbl = *device->host_dev->lpVtbl;
+    struct pool_growth_worker work[WORKERS];
+    HANDLE threads[WORKERS], start;
+    unsigned int i, j, pooled = 0, expected;
+    DWORD status;
+
+    EXPECT(!device->mem_pools[0].block_count);
+    if (twice) tex.Width *= 2;
+    EXPECT((start = CreateEventW(NULL, TRUE, FALSE, NULL)));
+    growth_host_vtbl = device->host_dev->lpVtbl;
+    vtbl.CreateHeap = growth_create_heap;
+    device->host_dev->lpVtbl = &vtbl;
+    growth_heap_calls = 0;
+    growth_inject_failure = !!getenv("XS_TEST_POOL_GROWTH_FAILURE");
+
+    for (i = 0; i < WORKERS; ++i)
+    {
+        work[i] = (struct pool_growth_worker){device, GUID_EXPORT(IID_ID3D12Resource), &tex, start};
+        EXPECT((threads[i] = CreateThread(NULL, 0, pool_growth_worker, &work[i], 0, NULL)));
+    }
+    SetEvent(start);
+    EXPECT(WaitForMultipleObjects(WORKERS, threads, TRUE, 10000) == WAIT_OBJECT_0);
+    device->host_dev->lpVtbl = growth_host_vtbl;
+    for (i = 0; i < WORKERS; ++i)
+    {
+        const struct xs_resource *r = work[i].image;
+
+        EXPECT(GetExitCodeThread(threads[i], &status) && !status && r);
+        CloseHandle(threads[i]);
+        if (!r->host_is_pooled) continue;
+        ++pooled;
+        for (j = 0; j < i; ++j)
+        {
+            const struct xs_resource *other = work[j].image;
+
+            if (!other->host_is_pooled || r->host_pool_block != other->host_pool_block) continue;
+            EXPECT(r->host_pool_off + r->host_pool_size <= other->host_pool_off
+                    || other->host_pool_off + other->host_pool_size <= r->host_pool_off);
+        }
+    }
+    CloseHandle(start);
+    EXPECT(pooled == WORKERS - growth_inject_failure);
+    expected = expect_shared ? (twice ? 2 : 1) : pooled;
+    printf("%u concurrent textures, %u pooled, %ld host heap calls, %u retained blocks%s\n",
+            WORKERS, pooled, (long)growth_heap_calls, device->mem_pools[0].block_count,
+            growth_inject_failure ? " with first heap creation failed" : "");
+    EXPECT(device->mem_pools[0].block_count == expected && growth_heap_calls == expected + growth_inject_failure);
+    for (i = 0; i < WORKERS; ++i) IUnknown_Release((IUnknown *)work[i].image);
+    return 0;
+}
+
+static int check_pool_growth_retire(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue)
+{
+    const D3D12_RESOURCE_DESC tex = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 2048, 2048, 1, 1,
+            DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, 0};
+    const bool expect_shared = !!getenv("XS_TEST_POOL_GROWTH_SHARED");
+    const GUID *iid = GUID_EXPORT(IID_ID3D12Resource);
+    struct xs_mem_pool *pool = &device->mem_pools[0];
+    ID3D12Device2Vtbl vtbl = *device->host_dev->lpVtbl;
+    struct pool_growth_worker work = {device, iid, &tex};
+    struct xs_resource *images[4];
+    DWORD entered, done, status;
+    unsigned int i;
+    HANDLE thread;
+    HRESULT hr;
+
+    for (i = 0; i < ARRAYSIZE(images); ++i)
+    {
+        CHECK(METHOD(device, 44, placed_fn)(device, 0, &tex, D3D12_RESOURCE_STATE_COMMON,
+                NULL, iid, (void **)&images[i]));
+        EXPECT(images[i]->host_is_pooled && !images[i]->host_pool_idx && !images[i]->host_pool_block);
+    }
+    EXPECT(!images[0]->host_pool_off && pool->block_count == 1 && pool->blocks[0].size == pool->blocks[0].used);
+    IUnknown_Release((IUnknown *)images[0]);
+    Sleep(3100);
+    EXPECT(device->retired_count == 1 && pool->blocks[0].size == pool->blocks[0].used);
+
+    EXPECT((work.start = CreateEventW(NULL, TRUE, TRUE, NULL)));
+    EXPECT((growth_entered = CreateEventW(NULL, TRUE, FALSE, NULL)));
+    EXPECT((growth_resume = CreateEventW(NULL, TRUE, FALSE, NULL)));
+    growth_host_vtbl = device->host_dev->lpVtbl;
+    vtbl.CreateHeap = growth_create_heap;
+    device->host_dev->lpVtbl = &vtbl;
+    thread = CreateThread(NULL, 0, pool_growth_worker, &work, 0, NULL);
+    entered = thread ? WaitForSingleObject(growth_entered, 5000) : WAIT_FAILED;
+    hr = entered == WAIT_OBJECT_0 ? present(queue) : E_FAIL;
+    SetEvent(growth_resume);
+    done = thread ? WaitForSingleObject(thread, 7000) : WAIT_FAILED;
+    device->host_dev->lpVtbl = growth_host_vtbl;
+    EXPECT(done == WAIT_OBJECT_0 && GetExitCodeThread(thread, &status) && !status);
+    CHECK(hr);
+    CloseHandle(thread);
+    CloseHandle(work.start);
+    CloseHandle(growth_entered);
+    CloseHandle(growth_resume);
+
+    EXPECT(!device->retired_count && growth_heap_calls == 1 && work.image->host_is_pooled);
+    printf("Retirement during heap creation left %u blocks, new image in block %u at offset %llu\n",
+            pool->block_count, work.image->host_pool_block, (unsigned long long)work.image->host_pool_off);
+    EXPECT(pool->block_count == (expect_shared ? 1 : 2));
+    EXPECT(work.image->host_pool_block == (expect_shared ? 0 : 1) && !work.image->host_pool_off);
+    IUnknown_Release((IUnknown *)work.image);
+    for (i = 1; i < ARRAYSIZE(images); ++i) IUnknown_Release((IUnknown *)images[i]);
+    return 0;
+}
+
 static int time_pool_allocations(HMODULE dll, struct xs_device *device, const D3D12_RESOURCE_DESC *desc,
         unsigned int seed)
 {
@@ -271,7 +436,24 @@ int main(void)
     EXPECT(dll && finished);
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
+    if (getenv("XS_TEST_POOL_GROWTH"))
+    {
+        int status = check_pool_growth(dll, device);
+
+        IUnknown_Release((IUnknown *)device);
+        CloseHandle(finished);
+        return status;
+    }
     CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
+    if (getenv("XS_TEST_POOL_GROWTH_RETIRE"))
+    {
+        int status = check_pool_growth_retire(dll, device, queue);
+
+        IUnknown_Release((IUnknown *)queue);
+        IUnknown_Release((IUnknown *)device);
+        CloseHandle(finished);
+        return status;
+    }
     if (getenv("XS_TEST_POOL_FIT"))
     {
         int status = check_pool_fit(dll, device, queue);

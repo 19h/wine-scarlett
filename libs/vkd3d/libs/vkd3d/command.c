@@ -3729,7 +3729,7 @@ static void d3d12_command_list_emit_rt_barrier(struct d3d12_command_list *list, 
     if (colour)
         vkd3d_resource_list_clear(&list->rtv_resources_since_last_barrier);
     if (depth)
-        vkd3d_resource_list_clear(&list->rtv_resources_since_last_barrier);
+        vkd3d_resource_list_clear(&list->dsv_resources_since_last_barrier);
 }
 
 static void d3d12_command_list_check_render_pass_hazards(struct d3d12_command_list *list)

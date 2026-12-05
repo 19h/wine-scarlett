@@ -1251,6 +1251,18 @@ static bool xs_desc_uses_persistent_srv(const struct xs_desc_heap *h, UINT32 idx
     return !stable || strcmp(stable, "0");
 }
 
+static bool xs_desc_has_sparse_srv(const struct xs_desc_entry *entry)
+{
+    const struct xs_resource *res = entry->res;
+    UINT64 offset;
+
+    if (entry->kind != XS_DESC_SRV || !res || !res->sparse || !entry->staged_host_sz || entry->gpu_va < res->xbox_va)
+        return false;
+    offset = entry->gpu_va - res->xbox_va;
+    return offset < res->desc.Width && entry->staged_host_sz <= res->desc.Width - offset
+            && entry->staged_host_va == res->host_va + offset;
+}
+
 static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_heap *dst_heap, UINT32 idx,
         const UINT32 *dw, bool restage_live, UINT32 host_idx, bool *immutable_texture)
 {
@@ -1495,7 +1507,7 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
 
         if (same_tok)
         {
-            if (!restage_live || (de->kind != XS_DESC_CBV && !de->is_buf_srv))
+            if (!restage_live || (de->kind != XS_DESC_CBV && !de->is_buf_srv) || xs_desc_has_sparse_srv(de))
                 return;
             {
                 D3D12_CPU_DESCRIPTOR_HANDLE hdst;
@@ -1560,6 +1572,7 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
                 bool did_restage = false, unchanged = false;
                 bool slot_host_valid = (cur_pool_gen != 0 && de->staged_host_idx == host_idx
                         && de->staged_pool_gen == cur_pool_gen);
+                bool sparse_srv = xs_desc_has_sparse_srv(se);
                 xs_desc_invalidate_table_slot(dst_heap, idx);
                 if (se->gen != src_gen)
                 {
@@ -1595,7 +1608,7 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
                     new_staged_va = cbv.BufferLocation;
                     new_staged_sz = cbv.SizeInBytes;
                 }
-                else if (se->kind == XS_DESC_SRV && se->is_buf_srv && se->gpu_va && se->size_bytes)
+                else if (se->kind == XS_DESC_SRV && se->is_buf_srv && se->gpu_va && se->size_bytes && !sparse_srv)
                 {
                     bool can_reuse_srv = (slot_host_valid && de->kind == XS_DESC_SRV && de->is_buf_srv
                             && de->format == se->format && de->srv_stride == se->srv_stride
@@ -1621,6 +1634,11 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
                     UINT32 src_host_idx = xs_desc_host_index(sh, src_idx);
                     hsrc.ptr = sh->host_cpu_start.ptr + (SIZE_T)src_host_idx * sh->host_inc;
                     ID3D12Device2_CopyDescriptorsSimple(dev->host_dev, 1, hdst, hsrc, dst_heap->desc.Type);
+                    if (sparse_srv)
+                    {
+                        new_staged_va = se->staged_host_va;
+                        new_staged_sz = se->staged_host_sz;
+                    }
                 }
                 if (unchanged)
                 {
@@ -1631,7 +1649,7 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
                     return;
                 }
                 de->kind = se->kind;
-                de->persistent_raw_srv = false;
+                de->persistent_raw_srv = sparse_srv && se->persistent_raw_srv;
                 de->raw_copy = se->raw_copy;
                 de->native_buffer_va_generation = 0;
                 de->res = se->res;
@@ -3937,7 +3955,13 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
             if (enabled)
             {
                 UINT64 va = placed_va + pdesc->Buffer.FirstElement * (UINT64)elem_bytes;
-                stable = xs_persistent_buffer_view(dev, va, pdesc->Buffer.NumElements * elem_bytes);
+                UINT32 size = pdesc->Buffer.NumElements * elem_bytes;
+
+                /* The same range must support both the raw primary and the
+                 * typed alternate. Other offsets use the aligned mirror. */
+                if (dev->sparse && !(va & 15))
+                    stable = xs_resource_get_or_create_sparse_srv(dev, va, size, true);
+                if (!stable) stable = xs_persistent_buffer_view(dev, va, size);
                 if (stable)
                 {
                     xs_resource_track_static_upload(stable);
@@ -4003,7 +4027,7 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
             if (stable)
             {
                 h->entries[idx].persistent_raw_srv = stable->is_raw_placed;
-                h->entries[idx].staged_host_va = stable->host_va;
+                h->entries[idx].staged_host_va = stable->host_va + va_off;
                 h->entries[idx].staged_host_sz = byte_len;
                 h->entries[idx].staged_host_idx = host_idx;
                 h->entries[idx].staged_pool_gen = xs_desc_host_pool_gen(h, host_idx);

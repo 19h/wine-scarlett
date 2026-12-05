@@ -1474,6 +1474,7 @@ void vkd3d_queue_release(struct vkd3d_queue *queue);
 enum vkd3d_cs_op
 {
     VKD3D_CS_OP_WAIT,
+    VKD3D_CS_OP_WAIT_ON_CPU,
     VKD3D_CS_OP_SIGNAL,
     VKD3D_CS_OP_SIGNAL_ON_CPU,
     VKD3D_CS_OP_EXECUTE,

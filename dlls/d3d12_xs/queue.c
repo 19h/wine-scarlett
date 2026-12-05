@@ -249,6 +249,16 @@ static bool begin_present_copy_locked(struct xs_cmd_queue *q, struct xs_present_
             slot->allocator, NULL, &IID_ID3D12GraphicsCommandList, (void **)&q->present_cl));
 }
 
+static void mark_present_source_locked(struct xs_cmd_queue *q, struct xs_present_slot *slot, struct xs_resource *source)
+{
+    IUnknown_AddRef((IUnknown *)source);
+    if (slot->source) IUnknown_Release((IUnknown *)slot->source);
+    slot->source = source;
+    slot->fence_value = ++q->present_fence_val;
+    if (FAILED(ID3D12CommandQueue_Signal(q->host_queue, q->present_fence, slot->fence_value)))
+        WARN("Failed to signal presentation fence value %I64u.\n", slot->fence_value);
+}
+
 /* The collection of a sync (mapped buffers, static views, textures) on a thread of its own, while the submitting
  * thread runs the write-watch pass (UAV buffer shadows, descriptor heaps): the two look at disjoint resources and
  * neither needs the other's result. One collection at a time; a sync that finds it busy collects itself.
@@ -2293,13 +2303,15 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
 {
     struct xs_resource *src = NULL;
     struct xs_present_slot *slot;
+    HRESULT (WINAPI *present_source)(IDXGISwapChain3 *, UINT, ID3D12Resource *, D3D12_RESOURCE_STATES);
+    const char *sync_option, *direct_option;
     HWND hwnd;
     UINT32 w, h;
     DXGI_FORMAT sc_fmt;
     UINT bb_idx;
     ID3D12Resource *bb;
     D3D12_RESOURCE_BARRIER barriers[2];
-    UINT nb = 0;
+    UINT nb = 0, sync_interval;
     HRESULT hr = S_OK;
 
     q->present_count++;
@@ -2377,6 +2389,22 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
         return S_OK;
     }
     bb = slot->buffer;
+    sync_option = XS_GETENV("XS_PRESENT_SYNC");
+    sync_interval = sync_option ? atoi(sync_option) : 1;
+
+    direct_option = XS_GETENV("XS_DIRECT_PRESENT");
+    if (direct_option && !strcmp(direct_option, "1") && plane_count == 1
+            && sc_fmt == DXGI_FORMAT_R8G8B8A8_UNORM && planes[0].ResourceCount == 1
+            && (present_source = (void *)GetProcAddress(GetModuleHandleW(L"dxgi.dll"), "WineDXGIPresentSource")))
+    {
+        if (!wait_queue_fence(q->present_fence, slot->fence_value, q->present_event)) goto done;
+        if (SUCCEEDED(hr = present_source(q->swapchain, sync_interval, src->host_res, src->current_state)))
+        {
+            mark_present_source_locked(q, slot, src);
+            TRACE("Presented source directly for frame %I64u.\n", q->present_count);
+            goto done;
+        }
+    }
 
     if (begin_present_copy_locked(q, slot))
     {
@@ -2446,15 +2474,12 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
                 WARN("PRESENTX f=%I64u planes=%u rcnt=%u src=%p state=%#x bb=%u %ux%u fmt=%u\n",
                         q->present_count, plane_count, planes[0].ResourceCount, src,
                         (UINT)orig_src_state, bb_idx, w, h, (UINT)src->desc.Format);
-            IUnknown_AddRef((IUnknown *)src);
-            slot->source = src;
             ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, 1, &cl_ptr);
-            hr = IDXGISwapChain3_Present(q->swapchain, XS_GETENV("XS_PRESENT_SYNC") ? (UINT)atoi(XS_GETENV("XS_PRESENT_SYNC")) : 1u, 0);
-            slot->fence_value = ++q->present_fence_val;
-            if (FAILED(ID3D12CommandQueue_Signal(q->host_queue, q->present_fence, slot->fence_value)))
-                WARN("Failed to signal presentation fence value %I64u.\n", slot->fence_value);
+            hr = IDXGISwapChain3_Present(q->swapchain, sync_interval, 0);
+            mark_present_source_locked(q, slot, src);
         }
     }
+done:
     LeaveCriticalSection(&q->sc_lock);
 
     if (q->present_count <= 5 || (q->present_count % 120) == 0)

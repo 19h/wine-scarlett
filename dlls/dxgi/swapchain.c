@@ -1234,6 +1234,9 @@ struct d3d12_swapchain
     DXGI_SWAP_CHAIN_DESC1 backend_desc;
 
     ID3D12Fence *present_fence;
+    ID3D12Fence *present_source_submitted;
+    PFN_vkd3d_acquire_vk_queue acquire_source_queue;
+    PFN_vkd3d_queue_present_source queue_present_source;
 
     uint32_t vk_image_index;
 
@@ -1271,7 +1274,9 @@ struct d3d12_swapchain_op
         {
             unsigned int sync_interval;
             VkImage vk_image;
-            unsigned int frame_number;
+            VkImageLayout source_layout;
+            uint64_t frame_number;
+            ID3D12Resource *source;
         } present;
         struct
         {
@@ -1299,6 +1304,14 @@ static void d3d12_swapchain_op_destroy(struct d3d12_swapchain *swapchain, struct
             vk_funcs->p_vkDestroyImage(swapchain->vk_device, op->resize_buffers.vk_images[i], NULL);
 
         vk_funcs->p_vkFreeMemory(swapchain->vk_device, op->resize_buffers.vk_memory, NULL);
+    }
+    else if (op->present.source)
+    {
+        HRESULT hr;
+
+        if (FAILED(hr = ID3D12Fence_Signal(swapchain->present_source_submitted, op->present.frame_number + 1)))
+            ERR("Failed to release the present source queue, hr %#lx.\n", hr);
+        ID3D12Resource_Release(op->present.source);
     }
 
     free(op);
@@ -1632,7 +1645,7 @@ static void vk_cmd_image_barrier(const struct dxgi_vk_funcs *vk_funcs, VkCommand
 }
 
 static VkResult d3d12_swapchain_record_swapchain_blit(struct d3d12_swapchain *swapchain,
-        VkCommandBuffer vk_cmd_buffer, VkImage vk_dst_image, VkImage vk_src_image)
+        VkCommandBuffer vk_cmd_buffer, VkImage vk_dst_image, VkImage vk_src_image, VkImageLayout source_layout)
 {
     const struct dxgi_vk_funcs *vk_funcs = &swapchain->vk_funcs;
     VkCommandBufferBeginInfo begin_info;
@@ -1661,6 +1674,10 @@ static VkResult d3d12_swapchain_record_swapchain_blit(struct d3d12_swapchain *sw
             VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
             0, VK_ACCESS_TRANSFER_WRITE_BIT,
             VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vk_dst_image);
+    if (source_layout != VK_IMAGE_LAYOUT_UNDEFINED)
+        vk_cmd_image_barrier(vk_funcs, vk_cmd_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                source_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk_src_image);
 
     blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     blit.srcSubresource.mipLevel = 0;
@@ -1695,6 +1712,11 @@ static VkResult d3d12_swapchain_record_swapchain_blit(struct d3d12_swapchain *sw
             vk_src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             vk_dst_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             1, &blit, filter);
+
+    if (source_layout != VK_IMAGE_LAYOUT_UNDEFINED)
+        vk_cmd_image_barrier(vk_funcs, vk_cmd_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, source_layout, vk_src_image);
 
     vk_cmd_image_barrier(vk_funcs, vk_cmd_buffer,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
@@ -2110,6 +2132,8 @@ static void d3d12_swapchain_destroy(struct d3d12_swapchain *swapchain)
 
     if (swapchain->present_fence)
         ID3D12Fence_Release(swapchain->present_fence);
+    if (swapchain->present_source_submitted)
+        ID3D12Fence_Release(swapchain->present_source_submitted);
 
     if (swapchain->frame_latency_semaphore)
         CloseHandle(swapchain->frame_latency_semaphore);
@@ -2246,8 +2270,7 @@ static HRESULT d3d12_swapchain_set_sync_interval(struct d3d12_swapchain *swapcha
     return d3d12_swapchain_create_vulkan_resources(swapchain);
 }
 
-static VkResult d3d12_swapchain_queue_present(struct d3d12_swapchain *swapchain, VkImage vk_src_image,
-        uint64_t frame_number)
+static VkResult d3d12_swapchain_queue_present(struct d3d12_swapchain *swapchain, const struct d3d12_swapchain_op *op)
 {
     const struct dxgi_vk_funcs *vk_funcs = &swapchain->vk_funcs;
     VkPresentInfoKHR present_info;
@@ -2276,16 +2299,19 @@ static VkResult d3d12_swapchain_queue_present(struct d3d12_swapchain *swapchain,
     }
 
     if ((vr = d3d12_swapchain_record_swapchain_blit(swapchain,
-            vk_cmd_buffer, vk_dst_image, vk_src_image)) < 0 )
+            vk_cmd_buffer, vk_dst_image, op->present.vk_image, op->present.source_layout)) < 0)
         return vr;
 
-    if (FAILED(hr = ID3D12Fence_SetEventOnCompletion(swapchain->present_fence, frame_number + 1, NULL)))
+    if (FAILED(hr = ID3D12Fence_SetEventOnCompletion(swapchain->present_fence, op->present.frame_number + 1, NULL)))
     {
         ERR("Failed to wait for present event, hr %#lx.\n", hr);
         return VK_ERROR_UNKNOWN;
     }
 
-    vk_queue = vkd3d_acquire_vk_queue(swapchain->command_queue);
+    if (op->present.source)
+        vk_queue = swapchain->acquire_source_queue(swapchain->command_queue);
+    else
+        vk_queue = vkd3d_acquire_vk_queue(swapchain->command_queue);
 
     submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submit_info.pNext = NULL;
@@ -2327,40 +2353,42 @@ static HRESULT d3d12_swapchain_op_present_execute(struct d3d12_swapchain *swapch
     HRESULT hr;
 
     if (FAILED(hr = d3d12_swapchain_set_sync_interval(swapchain, op->present.sync_interval)))
-        return hr;
+        goto done;
 
-    vr = d3d12_swapchain_queue_present(swapchain, op->present.vk_image, op->present.frame_number);
+    vr = d3d12_swapchain_queue_present(swapchain, op);
     if (vr == VK_ERROR_OUT_OF_DATE_KHR)
     {
         TRACE("Recreating Vulkan swapchain.\n");
 
         d3d12_swapchain_destroy_vulkan_resources(swapchain);
         if (FAILED(hr = d3d12_swapchain_create_vulkan_resources(swapchain)))
-            return hr;
+            goto done;
 
-        if ((vr = d3d12_swapchain_queue_present(swapchain, op->present.vk_image, op->present.frame_number)) < 0)
+        if ((vr = d3d12_swapchain_queue_present(swapchain, op)) < 0)
             ERR("Failed to present after recreating swapchain, vr %d.\n", vr);
     }
 
     if (vr < 0)
     {
         ERR("Failed to queue present, vr %d.\n", vr);
-        return hresult_from_vk_result(vr);
+        hr = hresult_from_vk_result(vr);
     }
 
-    if (!ReleaseSemaphore(swapchain->frame_latency_semaphore, 1, NULL))
+done:
+    if ((SUCCEEDED(hr) || op->present.source) && !ReleaseSemaphore(swapchain->frame_latency_semaphore, 1, NULL))
     {
         ERR("Failed to release frame latency semaphore, last error %ld.\n", GetLastError());
         return HRESULT_FROM_WIN32(GetLastError());
     }
 
-    return S_OK;
+    return hr;
 }
 
 static HRESULT d3d12_swapchain_present(struct d3d12_swapchain *swapchain,
-        unsigned int sync_interval, unsigned int flags)
+        unsigned int sync_interval, unsigned int flags, ID3D12Resource *source, D3D12_RESOURCE_STATES source_state)
 {
     struct d3d12_swapchain_op *op;
+    bool took_latency_slot = false;
     HRESULT hr;
 
     if (sync_interval > 4)
@@ -2377,6 +2405,26 @@ static HRESULT d3d12_swapchain_present(struct d3d12_swapchain *swapchain,
         return S_OK;
     }
 
+    if (source)
+    {
+        D3D12_RESOURCE_DESC desc = ID3D12Resource_GetDesc(source);
+
+        if (desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM || desc.Format != swapchain->desc.Format
+                || desc.Width != swapchain->desc.Width || desc.Height != swapchain->desc.Height)
+            return DXGI_ERROR_UNSUPPORTED;
+
+        if (!swapchain->present_source_submitted)
+        {
+            HMODULE wined3d = GetModuleHandleW(L"wined3d.dll");
+
+            swapchain->queue_present_source = (void *)GetProcAddress(wined3d, "vkd3d_queue_present_source");
+            swapchain->acquire_source_queue = (void *)GetProcAddress(wined3d, "vkd3d_acquire_vk_queue_after_handoff");
+            if (!swapchain->queue_present_source || !swapchain->acquire_source_queue) return DXGI_ERROR_UNSUPPORTED;
+            if (FAILED(hr = ID3D12Device_CreateFence(swapchain->device, 0, D3D12_FENCE_FLAG_NONE,
+                    &IID_ID3D12Fence, (void **)&swapchain->present_source_submitted))) return hr;
+        }
+    }
+
     if (!(swapchain->desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
     {
         /* After around two seconds Present() will succeed anyway, without any error. */
@@ -2386,18 +2434,32 @@ static HRESULT d3d12_swapchain_present(struct d3d12_swapchain *swapchain,
             ERR("Failed to wait for frame latency semaphore, last error %ld.\n", GetLastError());
             return HRESULT_FROM_WIN32(GetLastError());
         }
+        took_latency_slot = ret == WAIT_OBJECT_0;
     }
 
     if (!(op = calloc(1, sizeof(*op))))
     {
         WARN("Cannot allocate memory.\n");
-        return E_OUTOFMEMORY;
+        hr = E_OUTOFMEMORY;
+        goto undo_latency_slot;
     }
 
     op->type = D3D12_SWAPCHAIN_OP_PRESENT;
     op->present.sync_interval = sync_interval;
     op->present.vk_image = swapchain->vk_images[swapchain->current_buffer_index];
     op->present.frame_number = swapchain->frame_number;
+    if (source)
+    {
+        if (FAILED(hr = swapchain->queue_present_source(swapchain->command_queue, source, source_state,
+                swapchain->present_fence, swapchain->present_source_submitted, op->present.frame_number + 1,
+                &op->present.vk_image, &op->present.source_layout)))
+        {
+            free(op);
+            goto undo_latency_slot;
+        }
+        ID3D12Resource_AddRef(source);
+        op->present.source = source;
+    }
 
     EnterCriticalSection(&swapchain->worker_cs);
     list_add_tail(&swapchain->worker_ops, &op->entry);
@@ -2406,7 +2468,7 @@ static HRESULT d3d12_swapchain_present(struct d3d12_swapchain *swapchain,
 
     ++swapchain->frame_number;
 
-    if (FAILED(hr = vkd3d_queue_signal_on_cpu(swapchain->command_queue,
+    if (!source && FAILED(hr = vkd3d_queue_signal_on_cpu(swapchain->command_queue,
             swapchain->present_fence, swapchain->frame_number)))
     {
         ERR("Failed to signal present fence, hf %#lx.\n", hr);
@@ -2415,6 +2477,10 @@ static HRESULT d3d12_swapchain_present(struct d3d12_swapchain *swapchain,
 
     swapchain->current_buffer_index = (swapchain->current_buffer_index + 1) % swapchain->desc.BufferCount;
     return S_OK;
+
+undo_latency_slot:
+    if (took_latency_slot) ReleaseSemaphore(swapchain->frame_latency_semaphore, 1, NULL);
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE d3d12_swapchain_Present(IDXGISwapChain4 *iface, UINT sync_interval, UINT flags)
@@ -2423,7 +2489,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_swapchain_Present(IDXGISwapChain4 *iface,
 
     TRACE("iface %p, sync_interval %u, flags %#x.\n", iface, sync_interval, flags);
 
-    return d3d12_swapchain_present(swapchain, sync_interval, flags);
+    return d3d12_swapchain_present(swapchain, sync_interval, flags, NULL, 0);
 }
 
 static HRESULT STDMETHODCALLTYPE d3d12_swapchain_GetBuffer(IDXGISwapChain4 *iface,
@@ -2861,7 +2927,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_swapchain_Present1(IDXGISwapChain4 *iface
     if (present_parameters)
         FIXME("Ignored present parameters %p.\n", present_parameters);
 
-    return d3d12_swapchain_present(swapchain, sync_interval, flags);
+    return d3d12_swapchain_present(swapchain, sync_interval, flags, NULL, 0);
 }
 
 static BOOL STDMETHODCALLTYPE d3d12_swapchain_IsTemporaryMonoSupported(IDXGISwapChain4 *iface)
@@ -3151,6 +3217,18 @@ static const struct IDXGISwapChain4Vtbl d3d12_swapchain_vtbl =
     /* IDXGISwapChain4 methods */
     d3d12_swapchain_SetHDRMetaData,
 };
+
+/* Private entry point for PresentX. The caller retains the source and its
+ * backing through a GPU fence on this swapchain's command queue. */
+HRESULT WINAPI WineDXGIPresentSource(IDXGISwapChain3 *iface, UINT sync_interval,
+        ID3D12Resource *source, D3D12_RESOURCE_STATES source_state)
+{
+    if (!iface || !source || iface->lpVtbl != (const IDXGISwapChain3Vtbl *)&d3d12_swapchain_vtbl)
+        return DXGI_ERROR_UNSUPPORTED;
+
+    return d3d12_swapchain_present(d3d12_swapchain_from_IDXGISwapChain4((IDXGISwapChain4 *)iface),
+            sync_interval, 0, source, source_state);
+}
 
 static BOOL init_vk_funcs(struct dxgi_vk_funcs *dxgi, VkInstance vk_instance, VkDevice vk_device)
 {

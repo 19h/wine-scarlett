@@ -4733,7 +4733,7 @@ static void STDMETHODCALLTYPE d3d12_device_CreateShaderResourceView(ID3D12Device
             iface, resource, desc, debug_cpu_handle(descriptor));
 
     vkd3d_view_dest = d3d12_desc_from_cpu_handle(descriptor);
-    d3d12_desc_create_srv(&tmp, device, unsafe_impl_from_ID3D12Resource(resource), desc);
+    d3d12_desc_create_srv(&tmp, device, unsafe_impl_from_ID3D12Resource(resource), desc, false);
     vkd3d_view_dest = NULL;
     d3d12_desc_write_atomic(d3d12_desc_from_cpu_handle(descriptor), &tmp, device);
 }
@@ -6078,6 +6078,36 @@ struct d3d12_device *unsafe_impl_from_ID3D12Device9(ID3D12Device9 *iface)
         return NULL;
     VKD3D_ASSERT(iface->lpVtbl == &d3d12_device_vtbl);
     return impl_from_ID3D12Device9(iface);
+}
+
+void *vkd3d_prepare_cached_texture_srv(ID3D12Device *iface, ID3D12Resource *resource,
+        const D3D12_SHADER_RESOURCE_VIEW_DESC *desc)
+{
+    ID3D12Device9 *iface9 = (ID3D12Device9 *)iface;
+    struct d3d12_device *device;
+    struct d3d12_resource *image;
+    struct d3d12_desc prepared = {0};
+
+    if (!iface9 || iface9->lpVtbl != &d3d12_device_vtbl || !resource) return NULL;
+    device = impl_from_ID3D12Device9(iface9);
+    image = unsafe_impl_from_ID3D12Resource(resource);
+    if (image->device != device || d3d12_resource_is_buffer(image)) return NULL;
+    d3d12_desc_create_srv(&prepared, device, image, desc, true);
+    return prepared.s.u.view;
+}
+
+void vkd3d_publish_texture_srv(ID3D12Device *iface, void *view, uintptr_t destination)
+{
+    struct d3d12_device *device = unsafe_impl_from_ID3D12Device9((ID3D12Device9 *)iface);
+    struct d3d12_desc prepared = {0};
+
+    if (!destination)
+    {
+        vkd3d_view_decref(view, device);
+        return;
+    }
+    prepared.s.u.view = view;
+    d3d12_desc_write_atomic((struct d3d12_desc *)destination, &prepared, device);
 }
 
 static void *device_worker_main(void *arg)

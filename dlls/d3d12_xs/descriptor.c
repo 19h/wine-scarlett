@@ -3397,6 +3397,22 @@ void xs_desc_create_cbv(struct xs_device *dev, const D3D12_CONSTANT_BUFFER_VIEW_
     xs_write_buffer_view(dev, dst, words);
 }
 
+static INIT_ONCE texture_srv_once = INIT_ONCE_STATIC_INIT;
+static void *(CDECL *prepare_texture_srv)(ID3D12Device *, ID3D12Resource *, const D3D12_SHADER_RESOURCE_VIEW_DESC *);
+static void (CDECL *publish_texture_srv)(ID3D12Device *, void *, UINT_PTR);
+
+static BOOL CALLBACK get_texture_srv_procs(INIT_ONCE *once, void *param, void **context)
+{
+    HMODULE module = GetModuleHandleW(L"wined3d.dll");
+
+    if (module)
+    {
+        prepare_texture_srv = (void *)GetProcAddress(module, "vkd3d_prepare_cached_texture_srv");
+        publish_texture_srv = (void *)GetProcAddress(module, "vkd3d_publish_texture_srv");
+    }
+    return TRUE;
+}
+
 static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res,
         const D3D12_SHADER_RESOURCE_VIEW_DESC *desc, UINT64 placed_va, D3D12_CPU_DESCRIPTOR_HANDLE dst)
 {
@@ -3414,6 +3430,7 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
     BYTE *detached_ptr = NULL;
     const struct xs_desc_token *immutable = NULL;
     struct xs_resource *stable = NULL;
+    void *view = NULL;
 
     if (placed_va && desc && desc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER
             && desc->Buffer.NumElements != UINT_MAX
@@ -3435,13 +3452,6 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
         }
     }
 
-    if (!xs_desc_resolve_or_alloc_cpu(dev, dst, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            &h, &idx, &host_dst, &detached_ptr))
-        return;
-    host_idx = (host_dst.ptr - h->host_cpu_start.ptr) / h->host_inc;
-    if (!h->is_detached && !(h->desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))
-        snap_h = xs_desc_get_detached_heap(dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-
     if (desc)
     {
         clean = *desc;
@@ -3449,6 +3459,25 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
         orig_srv_fmt = clean.Format;
         pdesc = &clean;
     }
+
+    /* Prepare the immutable host view before selecting the destination.
+     * Publish it together with the guest slot metadata under desc_lock. */
+    if (res && res->host_res && res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+            && (!pdesc || pdesc->ViewDimension != D3D12_SRV_DIMENSION_BUFFER))
+    {
+        InitOnceExecuteOnce(&texture_srv_once, get_texture_srv_procs, NULL, NULL);
+        if (prepare_texture_srv && publish_texture_srv)
+            view = prepare_texture_srv(dev->host_dev0, res->host_res, pdesc);
+    }
+    if (!xs_desc_resolve_or_alloc_cpu(dev, dst, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            &h, &idx, &host_dst, &detached_ptr))
+    {
+        if (view) publish_texture_srv(dev->host_dev0, view, 0);
+        return;
+    }
+    host_idx = (host_dst.ptr - h->host_cpu_start.ptr) / h->host_inc;
+    if (!h->is_detached && !(h->desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))
+        snap_h = xs_desc_get_detached_heap(dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
     EnterCriticalSection(&dev->desc_lock);
     xs_desc_invalidate_table_slot(h, idx);
@@ -3613,7 +3642,8 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
                         (unsigned long long)res->desc.Width, res->desc.Height,
                         pdesc, pdesc ? (UINT)pdesc->Format : 0u, pdesc ? (UINT)pdesc->ViewDimension : 0u);
         }
-        ID3D12Device2_CreateShaderResourceView(dev->host_dev, res ? res->host_res : NULL, pdesc, host_dst);
+        if (view) publish_texture_srv(dev->host_dev0, view, host_dst.ptr);
+        else ID3D12Device2_CreateShaderResourceView(dev->host_dev, res ? res->host_res : NULL, pdesc, host_dst);
     }
     else if (!staged)
     {

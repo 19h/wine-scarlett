@@ -4881,41 +4881,50 @@ static void WINAPI xs_cl_Barrier(struct xs_cmd_list *cl, UINT32 num_groups, cons
         }
         else if (groups[g].Type == D3D12_BARRIER_TYPE_TEXTURE && groups[g].pTextureBarriers)
         {
+            D3D12_RESOURCE_BARRIER barriers[16];
+            UINT32 count = 0;
+
             for (i = 0; i < groups[g].NumBarriers; ++i)
             {
                 const D3D12_TEXTURE_BARRIER *tb = &groups[g].pTextureBarriers[i];
                 struct xs_resource *xr = (struct xs_resource *)tb->pResource;
+                bool twin;
                 D3D12_RESOURCE_STATES sb, sa;
+
                 if (!xr || !xr->host_res) continue;
                 sb = xs_barrier_layout_to_state(tb->LayoutBefore);
                 sa = xs_barrier_layout_to_state(tb->LayoutAfter);
+                twin = xr->uav_depth_twin || xr->uav_stencil_twin;
+                if (count && (twin || sb == sa))
+                {
+                    ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, count, barriers);
+                    count = 0;
+                }
                 if (sb != sa)
                 {
-                    if ((xr->uav_depth_twin || xr->uav_stencil_twin)
-                            && xs_cl_twin_transition(cl, xr,
-                                    tb->Subresources.IndexOrFirstMipLevel == 0xffffffffu, sb, sa))
+                    if (twin && xs_cl_twin_transition(cl, xr,
+                            tb->Subresources.IndexOrFirstMipLevel == 0xffffffffu, sb, sa))
                         continue;
+                    barriers[count++] = (D3D12_RESOURCE_BARRIER){.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                            .Transition = {xr->host_res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, sb, sa}};
+                    if (cl->dev->dump_collect && ((sb | sa) & D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+                        xs_dump_note_target(cl->dev, xr, 'U', false);
+                    xr->current_state = sa;
+                    if (count == ARRAY_SIZE(barriers))
                     {
-                        D3D12_RESOURCE_BARRIER b = {0};
-                        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                        b.Transition.pResource = xr->host_res;
-                        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                        b.Transition.StateBefore = sb;
-                        b.Transition.StateAfter = sa;
-                        if (cl->dev->dump_collect && ((sb | sa) & D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
-                            xs_dump_note_target(cl->dev, xr, 'U', false);
-                        xr->current_state = sa;
-                        ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, 1, &b);
+                        ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, count, barriers);
+                        count = 0;
                     }
                 }
                 else
                 {
-                    D3D12_RESOURCE_BARRIER uav = {0};
-                    uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-                    uav.UAV.pResource = (xr->uav_depth_twin || xr->uav_stencil_twin) ? NULL : xr->host_res;
+                    D3D12_RESOURCE_BARRIER uav = {.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            .UAV.pResource = twin ? NULL : xr->host_res};
+
                     ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, 1, &uav);
                 }
             }
+            if (count) ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, count, barriers);
         }
     }
 }

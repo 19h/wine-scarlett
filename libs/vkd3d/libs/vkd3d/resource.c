@@ -2493,6 +2493,7 @@ static HRESULT vkd3d_bind_heap_memory(struct d3d12_device *device,
     {
         resource->heap = heap;
         resource->heap_offset = heap_offset;
+        resource->heap_size = requirements.size;
         vkd3d_atomic_increment_u32(&heap->internal_refcount);
     }
     else

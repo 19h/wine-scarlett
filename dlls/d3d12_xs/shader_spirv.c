@@ -491,6 +491,12 @@ struct spv_ctx
     UINT32 mutable_heap_set;
     UINT32 desc_table_pc_word_off;
     UINT32 xbox_table_base[64];
+    struct
+    {
+        UINT32 table, offset, id, first_word, word_count;
+        bool shared;
+    } table_slots[64];
+    UINT32 table_slot_count;
     UINT32 host_table_base_spec;
     bool host_only_table_bases;
 
@@ -3033,6 +3039,66 @@ static UINT32 heap_idx_const(struct spv_ctx *c, UINT32 idx)
     return (idx < XS_DESC_RING_BASE) ? const_u32(c, idx) : translate_heap_idx(c, const_u32(c, idx));
 }
 
+static UINT32 table_slot_to_host(struct spv_ctx *c, UINT32 table, UINT32 offset)
+{
+    UINT32 base = table_base_to_xbox(c, table), start = c->sec_body.count, id, i;
+    bool cache = !c->diag_on && c->rs && table < c->rs->num_desc_tables && table < ARRAY_SIZE(c->xbox_table_base);
+
+    if (cache)
+    {
+        for (i = 0; i < c->table_slot_count; ++i)
+        {
+            if (c->table_slots[i].table == table && c->table_slots[i].offset == offset)
+            {
+                c->table_slots[i].shared = true;
+                return c->table_slots[i].id;
+            }
+        }
+    }
+
+    id = translate_heap_idx(c, emit_binop(c, SpvOpIAdd, c->t_u32, base, const_u32(c, offset)));
+    if (cache && c->table_slot_count < ARRAY_SIZE(c->table_slots))
+    {
+        i = c->table_slot_count++;
+        c->table_slots[i].table = table;
+        c->table_slots[i].offset = offset;
+        c->table_slots[i].id = id;
+        c->table_slots[i].first_word = start;
+        c->table_slots[i].word_count = c->sec_body.count - start;
+    }
+    return id;
+}
+
+/* A fixed slot depends only on the entry block's table base and the
+ * runtime-owned page map. Move a shared lookup, including its local branch,
+ * before guest control flow so its result dominates every use. A slot seen
+ * once stays at its original use site. */
+static bool hoist_shared_table_slots(struct spv_ctx *c)
+{
+    struct spv_buf *body = &c->sec_body, *entry = &c->sec_table_bases;
+    UINT32 i, read = 0, write = 0, count = 0;
+
+    for (i = 0; i < c->table_slot_count; ++i)
+        if (c->table_slots[i].shared) count += c->table_slots[i].word_count;
+    if (!count) return true;
+    if (!spv_buf_reserve(entry, count)) return false;
+
+    for (i = 0; i < c->table_slot_count; ++i)
+    {
+        UINT32 first = c->table_slots[i].first_word, words = c->table_slots[i].word_count;
+
+        if (!c->table_slots[i].shared) continue;
+        memcpy(entry->data + entry->count, body->data + first, words * sizeof(UINT32));
+        entry->count += words;
+        if (write != read) memmove(body->data + write, body->data + read, (first - read) * sizeof(UINT32));
+        write += first - read;
+        read = first + words;
+    }
+    memmove(body->data + write, body->data + read, (body->count - read) * sizeof(UINT32));
+    body->count -= count;
+    return true;
+}
+
 static UINT32 ensure_heap_array(struct spv_ctx *c, UINT32 *var_slot, UINT32 elem_t, UINT32 set)
 {
     UINT32 t_rta, t_ptr;
@@ -3129,8 +3195,7 @@ static UINT32 emit_buffer_read_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_o
                     : heap_idx_const(c, p->static_offset_descs);
             if (p->kind == PROV_DESC_TABLE)
             {
-                UINT32 base = table_base_to_xbox(c, p->pc_table_idx);
-                heap_idx = translate_heap_idx(c, emit_binop(c, SpvOpIAdd, c->t_u32, base, const_u32(c, p->static_offset_descs)));
+                heap_idx = table_slot_to_host(c, p->pc_table_idx, p->static_offset_descs);
                 eff_kind = resolve_table_desc_kind(c, p->root_slot, p->static_offset_descs, true);
                 is_dyn = false;
             }
@@ -4505,8 +4570,7 @@ static void emit_buffer_write_u32_cond(struct spv_ctx *c, UINT8 sbase, UINT32 by
                     : heap_idx_const(c, p->static_offset_descs);
             if (p->kind == PROV_DESC_TABLE)
             {
-                UINT32 base = table_base_to_xbox(c, p->pc_table_idx);
-                heap_idx = translate_heap_idx(c, emit_binop(c, SpvOpIAdd, c->t_u32, base, const_u32(c, p->static_offset_descs)));
+                heap_idx = table_slot_to_host(c, p->pc_table_idx, p->static_offset_descs);
                 is_dyn = false;
             }
             if (is_dyn) add_decor(c, heap_idx, SpvDecorationNonUniform);
@@ -4639,8 +4703,7 @@ static void emit_buffer_atomic_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_o
                 : heap_idx_const(c, p->static_offset_descs);
         if (p->kind == PROV_DESC_TABLE)
         {
-            UINT32 base = table_base_to_xbox(c, p->pc_table_idx);
-            heap_idx = translate_heap_idx(c, emit_binop(c, SpvOpIAdd, c->t_u32, base, const_u32(c, p->static_offset_descs)));
+            heap_idx = table_slot_to_host(c, p->pc_table_idx, p->static_offset_descs);
             is_dyn = false;
         }
         if (is_dyn) add_decor(c, heap_idx, SpvDecorationNonUniform);
@@ -4952,10 +5015,7 @@ static UINT32 emit_heap_desc_idx(struct spv_ctx *c, UINT32 sbase, enum prov_kind
     if (p->kind == PROV_HEAP_SRV || p->kind == PROV_HEAP_UAV)
         desc_idx = is_dyn ? emit_load(c, c->t_u32, p->dyn_idx_var) : heap_idx_const(c, p->static_offset_descs);
     else
-    {
-        UINT32 base = table_base_to_xbox(c, p->pc_table_idx);
-        desc_idx = translate_heap_idx(c, emit_binop(c, SpvOpIAdd, c->t_u32, base, const_u32(c, p->static_offset_descs)));
-    }
+        desc_idx = table_slot_to_host(c, p->pc_table_idx, p->static_offset_descs);
 
     if (can_cache && c->bb_buf_cache_cnt < ARRAY_SIZE(c->bb_buf_cache))
     {
@@ -9581,21 +9641,24 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 /* Descriptor load from table/heap -> propagate exact CBV/SRV/UAV/SAMPLER provenance! */
                 struct sgpr_prov base = *bp;
                 bool is_smp = (base.kind == PROV_SMP_HEAP_BASE);
-                UINT32 stride_shift, sgpr_stride, n_descs, rel_idx, heap_idx0, dk;
-                UINT32 static_desc_off0 = 0, k;
+                UINT32 stride_shift, sgpr_stride, n_descs, rel_idx, heap_idx0 = 0, dk;
+                UINT32 static_desc_off0 = 0, literal_offset = 0, k;
+                bool fixed_slot;
                 if (base.kind == PROV_DESC_TABLE)
                     is_smp = is_desc_table_sampler(c, base.root_slot);
                 stride_shift = is_smp ? 4u : 5u; /* 16B sampler / 32B view */
                 sgpr_stride  = is_smp ? 4u : 8u; /* 4 SGPRs sampler / 8 SGPRs view */
                 n_descs      = (nwords <= sgpr_stride) ? 1u : (nwords / sgpr_stride);
-                rel_idx = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, off_id, const_u32(c, stride_shift));
-                heap_idx0 = rel_idx;
                 if (base.kind == PROV_DESC_TABLE)
-                {
-                    UINT32 tbase = table_base_to_xbox(c, base.pc_table_idx);
                     static_desc_off0 = base.static_offset_descs + ((UINT32)in->offset >> stride_shift);
-                    heap_idx0 = emit_binop(c, SpvOpIAdd, c->t_u32, tbase,
-                            emit_binop(c, SpvOpIAdd, c->t_u32, const_u32(c, base.static_offset_descs), rel_idx));
+                fixed_slot = base.kind == PROV_DESC_TABLE && !is_smp && find_const_u32(c, off_id, &literal_offset);
+                if (!fixed_slot)
+                {
+                    rel_idx = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, off_id, const_u32(c, stride_shift));
+                    heap_idx0 = rel_idx;
+                    if (base.kind == PROV_DESC_TABLE)
+                        heap_idx0 = emit_binop(c, SpvOpIAdd, c->t_u32, table_base_to_xbox(c, base.pc_table_idx),
+                                emit_binop(c, SpvOpIAdd, c->t_u32, const_u32(c, base.static_offset_descs), rel_idx));
                 }
                 /* The load replaces every destination SGPR, including a previous V# stride.
                  * The address pair itself can lie inside the destination. */
@@ -9609,20 +9672,22 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 {
                     UINT32 dst_s = in->dst + dk * sgpr_stride;
                     enum prov_kind dst_kind = is_smp ? PROV_HEAP_SAMPLER : PROV_HEAP_SRV;
-                    UINT32 hidx = dk ? emit_binop(c, SpvOpIAdd, c->t_u32, heap_idx0, const_u32(c, dk)) : heap_idx0;
-                    UINT32 idx_var;
+                    UINT32 hidx, idx_var;
                     if (dst_s >= MAX_SGPRS) break;
                     if (base.kind == PROV_DESC_TABLE)
                         dst_kind = resolve_table_desc_kind(c, base.root_slot, static_desc_off0 + dk, nwords == 4);
-                    if (!is_smp)
+                    if (fixed_slot)
                     {
-                        /* Translate the Xbox heap index to the host heap exactly like xs_desc_host_index() */
-                        hidx = translate_heap_idx(c, hidx);
+                        hidx = table_slot_to_host(c, base.pc_table_idx,
+                                base.static_offset_descs + (literal_offset >> stride_shift) + dk);
                     }
                     else
                     {
-                        /* Clamp dynamic sampler heap indices to D3D12 max sampler heap size (2048) */
-                        hidx = emit_glsl2(c, GLSLstd450UMin, c->t_u32, hidx, const_u32(c, 2047u));
+                        hidx = dk ? emit_binop(c, SpvOpIAdd, c->t_u32, heap_idx0, const_u32(c, dk)) : heap_idx0;
+                        if (!is_smp)
+                            hidx = translate_heap_idx(c, hidx);
+                        else
+                            hidx = emit_glsl2(c, GLSLstd450UMin, c->t_u32, hidx, const_u32(c, 2047u));
                     }
                     idx_var = get_desc_idx_var(c, dst_s);
                     store_desc_idx_var(c, idx_var, hidx);
@@ -14338,6 +14403,8 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
         HeapFree(GetProcessHeap(), 0, be_src);
         HeapFree(GetProcessHeap(), 0, be_dst);
     }
+
+    if (!hoist_shared_table_slots(c)) goto done;
 
     /* Emit ALL Capabilities first, THEN ALL Extensions (strict SPIR-V section order!) */
     add_cap(c, SpvCapabilityShader);

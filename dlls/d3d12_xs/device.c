@@ -3357,6 +3357,13 @@ void xs_device_release(struct xs_device *dev)
             xs_device_destroy_mem_pools(dev);
             xs_device_destroy_uploads(dev);
         }
+        {
+            UINT32 i;
+
+            for (i = 0; i < ARRAY_SIZE(dev->texture_upload_snapshots); ++i)
+                if (dev->texture_upload_snapshots[i].data)
+                    HeapFree(GetProcessHeap(), 0, dev->texture_upload_snapshots[i].data);
+        }
         if (dev->null_uav_buf) ID3D12Resource_Release(dev->null_uav_buf);
         if (dev->zero_gpu_buf) ID3D12Resource_Release(dev->zero_gpu_buf);
         if (dev->indirect_clamp_pso) ID3D12PipelineState_Release(dev->indirect_clamp_pso);

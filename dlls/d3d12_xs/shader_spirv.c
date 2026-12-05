@@ -3157,7 +3157,7 @@ static bool has_fixed_table_base(const struct spv_ctx *c, UINT32 table)
     return !c->diag_on && c->rs && table < c->rs->num_desc_tables && table < ARRAY_SIZE(c->xbox_table_base);
 }
 
-static UINT32 table_slot_to_host(struct spv_ctx *c, UINT32 table, UINT32 offset)
+static UINT32 table_slot_to_host(struct spv_ctx *c, UINT32 table, UINT32 offset, bool multiword)
 {
     UINT32 base = table_base_to_xbox(c, table), start = c->sec_body.count, id, i;
     bool cache = has_fixed_table_base(c, table);
@@ -3183,6 +3183,9 @@ static UINT32 table_slot_to_host(struct spv_ctx *c, UINT32 table, UINT32 offset)
         c->table_slots[i].id = id;
         c->table_slots[i].first_word = start;
         c->table_slots[i].word_count = c->sec_body.count - start;
+        /* Resolving a multiword access once must retain the existing
+         * prologue lookup even if it is the only access in a guest loop. */
+        c->table_slots[i].shared = multiword;
     }
     return id;
 }
@@ -3250,29 +3253,68 @@ static UINT32 ensure_heap_array(struct spv_ctx *c, UINT32 *var_slot, UINT32 elem
     return *var_slot;
 }
 
-/* Load a single u32 dword from a buffer descriptor at SGPR sbase and byte offset byte_off_id */
-static UINT32 emit_buffer_read_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_off_id)
+enum buffer_read_kind
+{
+    BUFFER_READ_UNKNOWN,
+    BUFFER_READ_CBV,
+    BUFFER_READ_SRV,
+    BUFFER_READ_UAV,
+    BUFFER_READ_DRAW_ROOT,
+};
+
+struct buffer_read_source
+{
+    enum buffer_read_kind kind;
+    UINT32 resource, heap_index;
+    bool non_uniform;
+};
+
+/* A multi-dword guest instruction selects its source once. Keep the
+ * individual accesses so each word retains its own offset and bounds. */
+static UINT32 emit_buffer_read_word(struct spv_ctx *c, const struct buffer_read_source *source, UINT32 byte_offset)
+{
+    UINT32 texel = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, byte_offset, const_u32(c, 2));
+    UINT32 index, value;
+
+    if (source->kind == BUFFER_READ_CBV)
+    {
+        UINT32 vec = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, byte_offset, const_u32(c, 4));
+        UINT32 comp = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, texel, const_u32(c, 3));
+        UINT32 ptr = alloc_id(c);
+
+        spv_op(&c->sec_body, SpvOpAccessChain, source->heap_index ? 8 : 7);
+        spv_put(&c->sec_body, c->t_ptr_unif_u32);
+        spv_put(&c->sec_body, ptr);
+        spv_put(&c->sec_body, source->resource);
+        if (source->heap_index) spv_put(&c->sec_body, source->heap_index);
+        spv_put(&c->sec_body, const_u32(c, 0));
+        spv_put(&c->sec_body, vec);
+        spv_put(&c->sec_body, comp);
+        if (source->non_uniform) add_decor(c, ptr, SpvDecorationNonUniform);
+        return emit_load(c, c->t_u32, ptr);
+    }
+
+    index = emit_bitcast(c, c->t_i32, texel);
+    if (source->kind == BUFFER_READ_DRAW_ROOT) return load_draw_root_srv(c, index);
+    value = emit_binop(c, source->kind == BUFFER_READ_UAV ? SpvOpImageRead : SpvOpImageFetch,
+            c->t_v4u32, source->resource, index);
+    return emit_extract(c, c->t_u32, value, 0);
+}
+
+static UINT32 emit_buffer_read(struct spv_ctx *c, struct buffer_read_source *source, UINT8 sbase,
+        UINT32 byte_off_id, bool multiword)
 {
     const struct sgpr_prov *p = (sbase < MAX_SGPRS) ? &c->prov[sbase] : NULL;
-    UINT32 texel_idx = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, byte_off_id, const_u32(c, 2));
-    UINT32 idx_i32 = emit_bitcast(c, c->t_i32, texel_idx);
+
+    if (source->kind != BUFFER_READ_UNKNOWN) return emit_buffer_read_word(c, source, byte_off_id);
 
     if (p && p->kind == PROV_ROOT_CBV)
     {
         UINT32 cbv = get_root_var(c, p->binding, 2);
         if (cbv)
         {
-            UINT32 vec_idx = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, byte_off_id, const_u32(c, 4));
-            UINT32 comp_idx = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, texel_idx, const_u32(c, 3));
-            UINT32 ptr = alloc_id(c);
-            spv_op(&c->sec_body, SpvOpAccessChain, 7);
-            spv_put(&c->sec_body, c->t_ptr_unif_u32);
-            spv_put(&c->sec_body, ptr);
-            spv_put(&c->sec_body, cbv);
-            spv_put(&c->sec_body, const_u32(c, 0));
-            spv_put(&c->sec_body, vec_idx);
-            spv_put(&c->sec_body, comp_idx);
-            return emit_load(c, c->t_u32, ptr);
+            *source = (struct buffer_read_source){BUFFER_READ_CBV, cbv};
+            return emit_buffer_read_word(c, source, byte_off_id);
         }
     }
     if (p && p->kind == PROV_ROOT_UAV)
@@ -3280,9 +3322,8 @@ static UINT32 emit_buffer_read_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_o
         UINT32 uav = get_root_var(c, p->binding, 1);
         if (uav)
         {
-            UINT32 img = emit_load(c, c->t_img_buf_uav, uav);
-            UINT32 v4  = emit_binop(c, SpvOpImageRead, c->t_v4u32, img, idx_i32);
-            return emit_extract(c, c->t_u32, v4, 0);
+            *source = (struct buffer_read_source){BUFFER_READ_UAV, emit_load(c, c->t_img_buf_uav, uav)};
+            return emit_buffer_read_word(c, source, byte_off_id);
         }
     }
     if (p && (p->kind == PROV_HEAP_CBV || p->kind == PROV_HEAP_SRV || p->kind == PROV_HEAP_UAV || p->kind == PROV_DESC_TABLE))
@@ -3312,7 +3353,7 @@ static UINT32 emit_buffer_read_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_o
         {
             if (p->kind == PROV_DESC_TABLE)
             {
-                heap_idx = table_slot_to_host(c, p->pc_table_idx, p->static_offset_descs);
+                heap_idx = table_slot_to_host(c, p->pc_table_idx, p->static_offset_descs, multiword);
                 eff_kind = resolve_table_desc_kind(c, p->root_slot, p->static_offset_descs, true);
                 is_dyn = false;
             }
@@ -3323,9 +3364,6 @@ static UINT32 emit_buffer_read_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_o
         if (eff_kind == PROV_HEAP_CBV)
         {
             UINT32 arr = ensure_heap_cbv_array(c);
-            UINT32 vec_idx = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, byte_off_id, const_u32(c, 4));
-            UINT32 comp_idx = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, texel_idx, const_u32(c, 3));
-            UINT32 ptr = alloc_id(c);
             if (cached) heap_idx = cached;
             else if (can_cache && is_dyn && c->bb_buf_cache_cnt < ARRAY_SIZE(c->bb_buf_cache))
             {
@@ -3335,20 +3373,11 @@ static UINT32 emit_buffer_read_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_o
                 c->bb_buf_cache[ci].static_off = cache_off;
                 c->bb_buf_cache[ci].res_id = heap_idx;
             }
-            spv_op(&c->sec_body, SpvOpAccessChain, 8);
-            spv_put(&c->sec_body, c->t_ptr_unif_u32);
-            spv_put(&c->sec_body, ptr);
-            spv_put(&c->sec_body, arr);
-            spv_put(&c->sec_body, heap_idx);
-            spv_put(&c->sec_body, const_u32(c, 0));
-            spv_put(&c->sec_body, vec_idx);
-            spv_put(&c->sec_body, comp_idx);
-            if (is_dyn) add_decor(c, ptr, SpvDecorationNonUniform);
-            return emit_load(c, c->t_u32, ptr);
+            *source = (struct buffer_read_source){BUFFER_READ_CBV, arr, heap_idx, is_dyn};
         }
-        if (eff_kind == PROV_HEAP_UAV)
+        else if (eff_kind == PROV_HEAP_UAV)
         {
-            UINT32 img = cached, v4;
+            UINT32 img = cached;
             if (!img)
             {
                 UINT32 arr, ptr;
@@ -3372,12 +3401,11 @@ static UINT32 emit_buffer_read_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_o
                     c->bb_buf_cache[ci].res_id = img;
                 }
             }
-            v4  = emit_binop(c, SpvOpImageRead, c->t_v4u32, img, idx_i32);
-            return emit_extract(c, c->t_u32, v4, 0);
+            *source = (struct buffer_read_source){BUFFER_READ_UAV, img};
         }
         else
         {
-            UINT32 img = cached, v4;
+            UINT32 img = cached;
             if (!img)
             {
                 UINT32 arr, ptr;
@@ -3401,9 +3429,9 @@ static UINT32 emit_buffer_read_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_o
                     c->bb_buf_cache[ci].res_id = img;
                 }
             }
-            v4  = emit_binop(c, SpvOpImageFetch, c->t_v4u32, img, idx_i32);
-            return emit_extract(c, c->t_u32, v4, 0);
+            *source = (struct buffer_read_source){BUFFER_READ_SRV, img};
         }
+        return emit_buffer_read_word(c, source, byte_off_id);
     }
 
     /* Root SRV binding (only when provenance explicitly identifies a root SRV) */
@@ -3411,13 +3439,16 @@ static UINT32 emit_buffer_read_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_o
     {
         UINT32 srv;
 
-        if (c->mesh_batch && !p->binding) return load_draw_root_srv(c, idx_i32);
+        if (c->mesh_batch && !p->binding)
+        {
+            source->kind = BUFFER_READ_DRAW_ROOT;
+            return emit_buffer_read_word(c, source, byte_off_id);
+        }
         srv = get_root_var(c, p->binding, 0);
         if (srv)
         {
-            UINT32 img = emit_load(c, c->t_img_buf_srv, srv);
-            UINT32 v4  = emit_binop(c, SpvOpImageFetch, c->t_v4u32, img, idx_i32);
-            return emit_extract(c, c->t_u32, v4, 0);
+            *source = (struct buffer_read_source){BUFFER_READ_SRV, emit_load(c, c->t_img_buf_srv, srv)};
+            return emit_buffer_read_word(c, source, byte_off_id);
         }
     }
     if (note_zero_fallback(c, XS_GAP_OP_ZERO_BUF_READ) && !c->warned_zero_buf_read && c->prog)
@@ -3449,6 +3480,26 @@ static UINT32 emit_buffer_read_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_o
         }
     }
     return const_u32(c, 0);
+}
+
+static UINT32 emit_buffer_read_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_offset)
+{
+    struct buffer_read_source source = {0};
+
+    return emit_buffer_read(c, &source, sbase, byte_offset, false);
+}
+
+static void emit_buffer_read_dwords(struct spv_ctx *c, UINT8 sbase, UINT32 byte_offset, UINT32 count, UINT32 *values)
+{
+    struct buffer_read_source source = {0};
+    UINT32 k;
+
+    for (k = 0; k < count; ++k)
+    {
+        UINT32 offset = k ? emit_binop(c, SpvOpIAdd, c->t_u32, byte_offset, const_u32(c, k * 4)) : byte_offset;
+
+        values[k] = emit_buffer_read(c, &source, sbase, offset, count > 1);
+    }
 }
 
 /* Write a single u32 dword to a UAV buffer descriptor at sbase and byte_off_id (guarded by EXEC!) */
@@ -4548,15 +4599,14 @@ static void emit_typed_buffer_load(struct spv_ctx *c, UINT8 sbase, UINT32 byte_o
     {
         UINT32 regs = is_d16 ? ((nreq + 1u) / 2u) : nreq;
         note_gap(c, XS_GAP_APPROX, GFX10_ENC_MTBUF, 0x100u | fmt);
-        for (k = 0; k < regs; ++k)
-            wr_v_u32(c, vdata + k, emit_buffer_read_u32(c, sbase, k ? emit_binop(c, SpvOpIAdd, c->t_u32, byte_off, const_u32(c, k * 4u)) : byte_off));
+        emit_buffer_read_dwords(c, sbase, byte_off, regs, dw);
+        for (k = 0; k < regs; ++k) wr_v_u32(c, vdata + k, dw[k]);
         return;
     }
     is_int = (bf.type == 4 || bf.type == 5);
     for (k = 0; k < bf.n; ++k) total += bf.bits[k];
     ndw = (total + 31u) / 32u;
-    for (k = 0; k < ndw; ++k)
-        dw[k] = emit_buffer_read_u32(c, sbase, k ? emit_binop(c, SpvOpIAdd, c->t_u32, byte_off, const_u32(c, k * 4u)) : byte_off);
+    emit_buffer_read_dwords(c, sbase, byte_off, ndw, dw);
     if (total < 32u) /* sub-dword element: may start at any byte (buffer reads are dword aligned) */
     {
         shift_id = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32,
@@ -4658,13 +4708,18 @@ static void emit_typed_buffer_load(struct spv_ctx *c, UINT8 sbase, UINT32 byte_o
     }
 }
 
-static void emit_buffer_write_u32_cond(struct spv_ctx *c, UINT8 sbase, UINT32 byte_off_id, UINT32 val_u32, UINT32 extra_cond)
+static void emit_buffer_write_dwords(struct spv_ctx *c, UINT8 sbase, UINT32 byte_offset,
+        UINT32 count, UINT32 vdata)
 {
     const struct sgpr_prov *p = (sbase < MAX_SGPRS) ? &c->prov[sbase] : NULL;
-    UINT32 ex = load_exec_bool(c);
-    UINT32 guard = (extra_cond == c->c_true) ? ex
-            : ((ex == c->c_true) ? extra_cond : emit_binop(c, SpvOpLogicalAnd, c->t_bool, ex, extra_cond));
-    UINT32 texel_idx, idx_i32, v4, img = 0;
+    UINT32 img = 0, guard, next = 0, k;
+    UINT32 values[4];
+
+    if (!count) return;
+    /* Fetch source registers outside the EXEC branch. The emitter can
+     * forward these values to successor instructions in the guest block. */
+    for (k = 0; k < count; ++k) values[k] = rd_v_u32(c, vdata + k);
+    guard = load_exec_bool(c);
 
     if (p && (p->kind == PROV_HEAP_UAV || p->kind == PROV_HEAP_SRV || p->kind == PROV_DESC_TABLE))
     {
@@ -4691,7 +4746,7 @@ static void emit_buffer_write_u32_cond(struct spv_ctx *c, UINT8 sbase, UINT32 by
             UINT32 arr, ptr, heap_idx;
             if (p->kind == PROV_DESC_TABLE)
             {
-                heap_idx = table_slot_to_host(c, p->pc_table_idx, p->static_offset_descs);
+                heap_idx = table_slot_to_host(c, p->pc_table_idx, p->static_offset_descs, count > 1);
                 is_dyn = false;
             }
             else if (fixed) heap_idx = fixed;
@@ -4724,65 +4779,64 @@ static void emit_buffer_write_u32_cond(struct spv_ctx *c, UINT8 sbase, UINT32 by
         if (uav)
             img = emit_load(c, c->t_img_buf_uav, uav);
     }
-    else if (note_zero_fallback(c, XS_GAP_OP_ZERO_BUF_WRITE) && !c->warned_zero_buf_read && c->prog)
+    else
     {
-        c->warned_zero_buf_read = true;
-        WARN("ZERO_BUF_WRITE hash=%02x%02x%02x%02x stage=%u sbase=s%u prov=%u cs_rsrc2=%#x rl=%u rs_p=%u\n",
-                c->prog->hash[0], c->prog->hash[1], c->prog->hash[2], c->prog->hash[3],
-                c->prog->stage, sbase, p ? (unsigned)p->kind : 0u, c->prog->cs_rsrc2,
-                c->prog->root_layout_count, c->rs ? c->rs->num_params : 0u);
+        for (k = 0; k < count; ++k)
+        {
+            if (note_zero_fallback(c, XS_GAP_OP_ZERO_BUF_WRITE) && !c->warned_zero_buf_read && c->prog)
+            {
+                c->warned_zero_buf_read = true;
+                WARN("ZERO_BUF_WRITE hash=%02x%02x%02x%02x stage=%u sbase=s%u prov=%u cs_rsrc2=%#x rl=%u rs_p=%u\n",
+                        c->prog->hash[0], c->prog->hash[1], c->prog->hash[2], c->prog->hash[3],
+                        c->prog->stage, sbase, p ? (unsigned)p->kind : 0u, c->prog->cs_rsrc2,
+                        c->prog->root_layout_count, c->rs ? c->rs->num_params : 0u);
+            }
+        }
     }
 
     if (!img)
         return;
 
-    texel_idx = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, byte_off_id, const_u32(c, 2));
-    idx_i32 = emit_bitcast(c, c->t_i32, texel_idx);
-
-    v4 = alloc_id(c);
-    spv_op(&c->sec_body, SpvOpCompositeConstruct, 7);
-    spv_put(&c->sec_body, c->t_v4u32);
-    spv_put(&c->sec_body, v4);
-    spv_put(&c->sec_body, val_u32);
-    spv_put(&c->sec_body, const_u32(c, 0));
-    spv_put(&c->sec_body, const_u32(c, 0));
-    spv_put(&c->sec_body, const_u32(c, 0));
-
-    if (guard == c->c_true)
+    if (guard != c->c_true)
     {
-        spv_op(&c->sec_body, SpvOpImageWrite, 4);
-        spv_put(&c->sec_body, img);
-        spv_put(&c->sec_body, idx_i32);
-        spv_put(&c->sec_body, v4);
-    }
-    else
-    {
-        UINT32 lbl_then = alloc_id(c), lbl_end = alloc_id(c);
+        UINT32 active = alloc_id(c);
+
+        next = alloc_id(c);
         spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
-        spv_put(&c->sec_body, lbl_end);
+        spv_put(&c->sec_body, next);
         spv_put(&c->sec_body, SpvSelectionControlMaskNone);
         spv_op(&c->sec_body, SpvOpBranchConditional, 4);
         spv_put(&c->sec_body, guard);
-        spv_put(&c->sec_body, lbl_then);
-        spv_put(&c->sec_body, lbl_end);
-
+        spv_put(&c->sec_body, active);
+        spv_put(&c->sec_body, next);
         spv_op(&c->sec_body, SpvOpLabel, 2);
-        spv_put(&c->sec_body, lbl_then);
+        spv_put(&c->sec_body, active);
+    }
+    for (k = 0; k < count; ++k)
+    {
+        UINT32 offset = k ? emit_binop(c, SpvOpIAdd, c->t_u32, byte_offset, const_u32(c, k * 4)) : byte_offset;
+        UINT32 texel = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, offset, const_u32(c, 2));
+        UINT32 index = emit_bitcast(c, c->t_i32, texel), v4 = alloc_id(c);
+
+        spv_op(&c->sec_body, SpvOpCompositeConstruct, 7);
+        spv_put(&c->sec_body, c->t_v4u32);
+        spv_put(&c->sec_body, v4);
+        spv_put(&c->sec_body, values[k]);
+        spv_put(&c->sec_body, const_u32(c, 0));
+        spv_put(&c->sec_body, const_u32(c, 0));
+        spv_put(&c->sec_body, const_u32(c, 0));
         spv_op(&c->sec_body, SpvOpImageWrite, 4);
         spv_put(&c->sec_body, img);
-        spv_put(&c->sec_body, idx_i32);
+        spv_put(&c->sec_body, index);
         spv_put(&c->sec_body, v4);
-        spv_op(&c->sec_body, SpvOpBranch, 2);
-        spv_put(&c->sec_body, lbl_end);
-
-        spv_op(&c->sec_body, SpvOpLabel, 2);
-        spv_put(&c->sec_body, lbl_end);
     }
-}
-
-static void emit_buffer_write_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_off_id, UINT32 val_u32)
-{
-    emit_buffer_write_u32_cond(c, sbase, byte_off_id, val_u32, c->c_true);
+    if (next)
+    {
+        spv_op(&c->sec_body, SpvOpBranch, 2);
+        spv_put(&c->sec_body, next);
+        spv_op(&c->sec_body, SpvOpLabel, 2);
+        spv_put(&c->sec_body, next);
+    }
 }
 
 /* Atomic 32-bit operation on a UAV R32_UINT texel buffer (guarded by EXEC!) */
@@ -4824,7 +4878,7 @@ static void emit_buffer_atomic_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_o
         bool is_dyn = p->dyn_idx_var && !fixed;
         if (p->kind == PROV_DESC_TABLE)
         {
-            heap_idx = table_slot_to_host(c, p->pc_table_idx, p->static_offset_descs);
+            heap_idx = table_slot_to_host(c, p->pc_table_idx, p->static_offset_descs, false);
             is_dyn = false;
         }
         else if (fixed) heap_idx = fixed;
@@ -5137,7 +5191,7 @@ static UINT32 emit_heap_desc_idx(struct spv_ctx *c, UINT32 sbase, enum prov_kind
 
     fixed = get_fixed_desc_idx(c, sbase);
     if (p->kind == PROV_DESC_TABLE)
-        desc_idx = table_slot_to_host(c, p->pc_table_idx, p->static_offset_descs);
+        desc_idx = table_slot_to_host(c, p->pc_table_idx, p->static_offset_descs, false);
     else if (fixed)
         desc_idx = fixed;
     else
@@ -5234,10 +5288,12 @@ static void emit_mubuf_format_load(struct spv_ctx *c, UINT8 sbase, UINT32 elem_i
     if (!slot_meta || !heap_idx)
     {
         UINT32 regs = is_d16 ? ((nreq + 1u) / 2u) : nreq;
+        UINT32 words[4];
+
+        emit_buffer_read_dwords(c, sbase, byte_off, regs, words);
         for (k = 0; k < regs; ++k)
         {
-            UINT32 bo = k ? emit_binop(c, SpvOpIAdd, c->t_u32, byte_off, const_u32(c, k * 4u)) : byte_off;
-            UINT32 dw = emit_buffer_read_u32(c, sbase, bo);
+            UINT32 dw = words[k];
             if (is_d16 && k * 2u + 1u >= nreq)
                 dw = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, dw, const_u32(c, 0xffffu));
             wr_v_u32(c, vdata + k, dw);
@@ -5324,36 +5380,21 @@ static void emit_mubuf_format_store(struct spv_ctx *c, UINT8 sbase, UINT32 elem_
 
     if (!slot_meta || !heap_idx)
     {
-        if (!is_d16)
+        UINT32 words = is_d16 ? sw / 2u : sw;
+
+        emit_buffer_write_dwords(c, sbase, byte_off, words, vdata);
+        if (is_d16 && (sw & 1u))
         {
-            for (k = 0; k < sw; ++k)
-            {
-                UINT32 bo = k ? emit_binop(c, SpvOpIAdd, c->t_u32, byte_off, const_u32(c, k * 4u)) : byte_off;
-                emit_buffer_write_u32(c, sbase, bo, rd_v_u32(c, vdata + k));
-            }
-        }
-        else
-        {
-            UINT32 regs = (sw + 1u) / 2u;
-            for (k = 0; k < regs; ++k)
-            {
-                UINT32 bo = k ? emit_binop(c, SpvOpIAdd, c->t_u32, byte_off, const_u32(c, k * 4u)) : byte_off;
-                if (k * 2u + 1u >= sw)
-                {
-                    UINT32 sh = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32,
-                            emit_binop(c, SpvOpBitwiseAnd, c->t_u32, bo, const_u32(c, 2u)), const_u32(c, 3));
-                    UINT32 m0 = const_u32(c, 0xffffu);
-                    UINT32 clr = emit_unop(c, SpvOpNot, c->t_u32, emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, m0, sh));
-                    UINT32 ins = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32,
-                            emit_binop(c, SpvOpBitwiseAnd, c->t_u32, rd_v_u32(c, vdata + k), m0), sh);
-                    emit_buffer_atomic_u32(c, sbase, bo, SpvOpAtomicAnd, clr, false, 0, false, 0);
-                    emit_buffer_atomic_u32(c, sbase, bo, SpvOpAtomicOr,  ins, false, 0, false, 0);
-                }
-                else
-                {
-                    emit_buffer_write_u32(c, sbase, bo, rd_v_u32(c, vdata + k));
-                }
-            }
+            UINT32 bo = words ? emit_binop(c, SpvOpIAdd, c->t_u32, byte_off, const_u32(c, words * 4u)) : byte_off;
+            UINT32 sh = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32,
+                    emit_binop(c, SpvOpBitwiseAnd, c->t_u32, bo, const_u32(c, 2u)), const_u32(c, 3));
+            UINT32 m0 = const_u32(c, 0xffffu);
+            UINT32 clr = emit_unop(c, SpvOpNot, c->t_u32, emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, m0, sh));
+            UINT32 ins = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32,
+                    emit_binop(c, SpvOpBitwiseAnd, c->t_u32, rd_v_u32(c, vdata + words), m0), sh);
+
+            emit_buffer_atomic_u32(c, sbase, bo, SpvOpAtomicAnd, clr, false, 0, false, 0);
+            emit_buffer_atomic_u32(c, sbase, bo, SpvOpAtomicOr, ins, false, 0, false, 0);
         }
         return;
     }
@@ -9790,7 +9831,7 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                     if (fixed_slot)
                     {
                         hidx = table_slot_to_host(c, base.pc_table_idx,
-                                base.static_offset_descs + (literal_offset >> stride_shift) + dk);
+                                base.static_offset_descs + (literal_offset >> stride_shift) + dk, false);
                     }
                     else
                     {
@@ -9918,12 +9959,10 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
             }
             else
             {
-                UINT32 k;
-                for (k = 0; k < nwords && (in->dst + k) < MAX_SGPRS; ++k)
-                {
-                    UINT32 bo = k ? emit_binop(c, SpvOpIAdd, c->t_u32, off_id, const_u32(c, k * 4u)) : off_id;
-                    wr_s_u32(c, in->dst + k, emit_buffer_read_u32(c, in->sbase, bo));
-                }
+                UINT32 words[16], k, count = min(nwords, MAX_SGPRS - min(in->dst, MAX_SGPRS));
+
+                emit_buffer_read_dwords(c, in->sbase, off_id, count, words);
+                for (k = 0; k < count; ++k) wr_s_u32(c, in->dst + k, words[k]);
             }
         }
         break;
@@ -10053,12 +10092,7 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
                 emit_typed_buffer_load(c, in->sbase, byte_off, in->tbuf_fmt, (in->op - 8u) + 1u, in->vdata, true);
             else if (in->op >= 4u && in->op <= 7u)
             {
-                UINT32 k, sw = (in->op - 4u) + 1u;
-                for (k = 0; k < sw; ++k)
-                {
-                    UINT32 bo = k ? emit_binop(c, SpvOpIAdd, c->t_u32, byte_off, const_u32(c, k * 4u)) : byte_off;
-                    emit_buffer_write_u32(c, in->sbase, bo, rd_v_u32(c, in->vdata + k));
-                }
+                emit_buffer_write_dwords(c, in->sbase, byte_off, in->op - 3u, in->vdata);
             }
             else
             {
@@ -10067,15 +10101,12 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
         }
         else if (in->op >= 0x0cu && in->op <= 0x0fu)
         {
-            UINT32 k, n = 1;
+            UINT32 words[4], k, n = 1;
             if (in->op == 0x0du) n = 2;
             else if (in->op == 0x0fu) n = 3;
             else if (in->op == 0x0eu) n = 4;
-            for (k = 0; k < n; ++k)
-            {
-                UINT32 bo = k ? emit_binop(c, SpvOpIAdd, c->t_u32, byte_off, const_u32(c, k * 4u)) : byte_off;
-                wr_v_u32(c, in->vdata + k, emit_buffer_read_u32(c, in->sbase, bo));
-            }
+            emit_buffer_read_dwords(c, in->sbase, byte_off, n, words);
+            for (k = 0; k < n; ++k) wr_v_u32(c, in->vdata + k, words[k]);
         }
         else if (in->op == 0x18u || in->op == 0x1au) /* buffer_store_byte / short */
         {
@@ -10091,15 +10122,11 @@ static void emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in)
         }
         else if (in->op >= 0x1cu && in->op <= 0x1fu)
         {
-            UINT32 k, sw = 1;
+            UINT32 sw = 1;
             if (in->op == 0x1du) sw = 2;
             else if (in->op == 0x1fu) sw = 3;
             else if (in->op == 0x1eu) sw = 4;
-            for (k = 0; k < sw; ++k)
-            {
-                UINT32 bo = k ? emit_binop(c, SpvOpIAdd, c->t_u32, byte_off, const_u32(c, k * 4u)) : byte_off;
-                emit_buffer_write_u32(c, in->sbase, bo, rd_v_u32(c, in->vdata + k));
-            }
+            emit_buffer_write_dwords(c, in->sbase, byte_off, sw, in->vdata);
         }
         else if (in->op >= 0x30u && in->op <= 0x3bu) /* buffer_atomic_* (32-bit) */
         {

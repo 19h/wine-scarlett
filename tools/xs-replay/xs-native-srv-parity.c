@@ -56,6 +56,81 @@ static void write_srv(struct xs_desc_heap *heap, UINT32 slot, UINT64 va, UINT32 
     memcpy(heap->shadow_cpu + (SIZE_T)slot * heap->xbox_inc, view, sizeof(view));
 }
 
+static int pending_reuse(struct xs_cmd_list *list, struct xs_desc_heap *heap, struct xs_resource *res,
+        UINT32 base, UINT32 slots, bool clean)
+{
+    enum { REPLACEMENTS = 128 };
+    struct xs_device *device = heap->dev;
+    copy_fn copy = METHOD(device, 24, copy_fn);
+    set_table_fn set_table = METHOD(list, 35, set_table_fn);
+    const UINT32 first = base >> XS_DESC_PAGE_SHIFT, last = (base + slots - 1) >> XS_DESC_PAGE_SHIFT;
+    const UINT32 newer = first + XS_DESC_POOL_PAGES;
+    const D3D12_CPU_DESCRIPTOR_HANDLE src = {(UINT_PTR)heap->shadow_cpu};
+    UINT32 evicted[REPLACEMENTS], evicted_count = 0, restored = 0, page, slot;
+    LARGE_INTEGER before, after, frequency;
+    D3D12_GPU_DESCRIPTOR_HANDLE table;
+
+    for (page = last + 1; page < newer; ++page)
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE dst = {src.ptr + ((SIZE_T)page << XS_DESC_PAGE_SHIFT) * heap->xbox_inc};
+        copy(device, 1, dst, src, heap->desc.Type);
+    }
+    EXPECT(heap->pending_count);
+    EXPECT(QueryPerformanceFrequency(&frequency));
+    if (clean)
+    {
+        slot = (newer - 1) << XS_DESC_PAGE_SHIFT;
+        write_srv(heap, slot, res->xbox_va + RECORD, RECORD);
+        table.ptr = src.ptr + (SIZE_T)base * heap->xbox_inc;
+        QueryPerformanceCounter(&before);
+        set_table(list, 0, table);
+        QueryPerformanceCounter(&after);
+        printf("Pending drain without evictions: %.3f ms\n", 1000.0 * (after.QuadPart - before.QuadPart)
+                / frequency.QuadPart);
+        EXPECT(!heap->pending_count && heap->entries[slot].staged_host_va == res->host_va + RECORD);
+        return 0;
+    }
+    /* No command lists are in flight. Reuse an old host slot before its
+     * queued descriptor population has run. */
+    device->dbg_present_count += 64;
+    ++device->submit_epoch;
+    for (page = newer; page < newer + REPLACEMENTS; ++page)
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE dst = {src.ptr + ((SIZE_T)page << XS_DESC_PAGE_SHIFT) * heap->xbox_inc};
+        copy(device, 1, dst, src, heap->desc.Type);
+    }
+    for (page = last + 1; page < newer; ++page)
+    {
+        if (heap->ring_pt[page]) continue;
+        EXPECT(evicted_count < REPLACEMENTS);
+        evicted[evicted_count++] = page;
+        write_srv(heap, page << XS_DESC_PAGE_SHIFT, res->xbox_va, RECORD);
+    }
+    EXPECT(evicted_count);
+
+    /* This descriptor is outside the bound table. It must still be
+     * populated on its current host page when the pending jobs drain. */
+    slot = (newer + REPLACEMENTS - 1) << XS_DESC_PAGE_SHIFT;
+    write_srv(heap, slot, res->xbox_va + RECORD, RECORD);
+    table.ptr = src.ptr + ((SIZE_T)newer << XS_DESC_PAGE_SHIFT) * heap->xbox_inc;
+    QueryPerformanceCounter(&before);
+    set_table(list, 0, table);
+    QueryPerformanceCounter(&after);
+    for (page = 0; page < evicted_count; ++page) restored += !!heap->ring_pt[evicted[page]];
+    printf("Pending drain rebuilt %u of %u evicted pages in %.3f ms\n", restored, evicted_count,
+            1000.0 * (after.QuadPart - before.QuadPart) / frequency.QuadPart);
+    EXPECT(!heap->pending_count && heap->entries[slot].staged_host_va == res->host_va + RECORD);
+    EXPECT(!restored);
+
+    /* A later explicit use of an evicted page still rebuilds its view. */
+    slot = evicted[0] << XS_DESC_PAGE_SHIFT;
+    table.ptr = src.ptr + (SIZE_T)slot * heap->xbox_inc;
+    set_table(list, 0, table);
+    EXPECT(heap->ring_pt[evicted[0]] && heap->entries[slot].staged_host_va == res->host_va);
+    EXPECT(!heap->pending_count);
+    return 0;
+}
+
 static UINT64 read_epoch(const struct gameos_read_epoch *epoch)
 {
     UINT64 region = __atomic_load_n((const UINT64 *)(UINT_PTR)epoch->region_address, __ATOMIC_ACQUIRE);
@@ -117,7 +192,9 @@ int main(int argc, char **argv)
     const bool layout = mirror || (argc == 2 && !strcmp(argv[1], "--layout-timing"));
     const bool benchmark = live || dense_live || adjacent || layout || va_churn || (argc == 2 && !strcmp(argv[1], "--timing"));
     const bool contended = live_contended || (argc == 2 && !strcmp(argv[1], "--contended"));
-    const bool paged = argc == 2 && !strcmp(argv[1], "--paged");
+    const bool pending_clean = argc == 2 && !strcmp(argv[1], "--paged-pending-clean");
+    const bool pending = pending_clean || (argc == 2 && !strcmp(argv[1], "--paged-pending"));
+    const bool paged = pending || (argc == 2 && !strcmp(argv[1], "--paged"));
     const UINT32 base = paged ? XS_DESC_RING_BASE + (1u << XS_DESC_PAGE_SHIFT) - SLOTS / 2 : 0;
     const UINT32 slots = paged ? XS_DESC_MAX_SYNC_SLOTS : SLOTS;
     const D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, slots, 0, 0, 0};
@@ -125,7 +202,7 @@ int main(int argc, char **argv)
             .DescriptorTable = {1, &range}};
     const D3D12_ROOT_SIGNATURE_DESC root_desc = {1, &param};
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            paged ? XS_DESC_HEAP_HOST_MAX + 1 : adjacent ? 2 * SLOTS : SLOTS,
+            pending ? 1245184 : paged ? XS_DESC_HEAP_HOST_MAX + 1 : adjacent ? 2 * SLOTS : SLOTS,
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = WIDTH,
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
@@ -209,7 +286,11 @@ int main(int argc, char **argv)
         set_table(list, 0, table);
         EXPECT(!entries[0].native_buffer_va_generation && entries[0].staged_host_sz == 2 * RECORD);
     }
-    if (mirror)
+    if (pending)
+    {
+        if (pending_reuse(list, heap, first, base, slots, pending_clean)) return 2;
+    }
+    else if (mirror)
     {
         enum { RECORDINGS = 2048 };
         UINT64 host_va = entries[0].staged_host_va;

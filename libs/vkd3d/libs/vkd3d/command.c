@@ -3560,7 +3560,11 @@ static void d3d12_command_list_update_heap_descriptors(struct d3d12_command_list
         bindings->descriptor_table_dirty_mask |= bindings->descriptor_table_active_mask & rs->descriptor_table_mask;
         TRACE("List %p uses %s descriptor table bases.\n", list, scarlett_descriptor_tables ? "Scarlett" : "host");
     }
-    if (bindings->descriptor_table_dirty_mask || bindings->push_descriptor_dirty_mask)
+    /* With native heaps, changing a table base only updates push constants
+     * and heap bindings. The ordinary sets contain static samplers or root
+     * descriptors and need replacing only when their contents change. */
+    if (bindings->push_descriptor_dirty_mask
+            || (!bindings->descriptor_set_count && rs->main_set < rs->vk_set_count))
         d3d12_command_list_prepare_descriptors(list, bind_point);
     if (bindings->descriptor_table_dirty_mask)
     {
@@ -3577,7 +3581,7 @@ static void d3d12_command_list_update_heap_descriptors(struct d3d12_command_list
 
     d3d12_command_list_update_push_descriptors(list, bind_point);
 
-    if (bindings->descriptor_set_count)
+    if (bindings->descriptor_set_count && !bindings->in_use)
     {
         VK_CALL(vkCmdBindDescriptorSets(list->vk_command_buffer, bindings->vk_bind_point, rs->vk_pipeline_layout,
                 rs->main_set, bindings->descriptor_set_count, bindings->descriptor_sets, 0, NULL));

@@ -260,8 +260,9 @@ int main(void)
     }
     EXPECT(device->raw_placed_count == 1 && device->raw_placed_res[0] == second && device->raw_dropped == 1);
     for (i = 0; i < device->retired_count; ++i)
-        if (device->retired_res[i].res == first_host) break;
-    EXPECT(i < device->retired_count && device->retired_res[i].retire_epoch == (UINT64)device->submit_epoch);
+        if (device->retired_res[device->retired_first + i].res == first_host) break;
+    EXPECT(i < device->retired_count
+            && device->retired_res[device->retired_first + i].retire_epoch == (UINT64)device->submit_epoch);
     second = heap->entries[XS_DESC_RING_BASE + (1u << XS_DESC_PAGE_SHIFT)].res;
     EXPECT(second && second == device->raw_placed_res[0]);
     if (read_texture(dll, second, queue, allocator, fence, finished, 3)) return 6;

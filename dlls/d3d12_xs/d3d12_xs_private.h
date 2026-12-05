@@ -897,6 +897,8 @@ struct xs_device
     struct xs_retired_host_res *retired_res;
     UINT32                      retired_count;
     UINT32                      retired_cap;
+    UINT32                      retired_first;
+    bool                        retired_unordered;
     UINT32                      placed_cold_cursor;
     UINT32                      collect_gen;    /* stamp of the current dirty-placed collection */
     LONG                        placed_uav_buf_count;

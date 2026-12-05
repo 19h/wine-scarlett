@@ -712,6 +712,8 @@ static void xs_frame_stat(struct xs_cmd_queue *pq)
             LONG64 t = __atomic_exchange_n(&xs_ft_ticks[k], 0, __ATOMIC_SEQ_CST);
             LONG c = InterlockedExchange(&xs_ft_calls[k], 0);
             if (c) o += snprintf(buf + o, sizeof(buf) - o, " %s=%.1f(%ld)", names[k], (double)t * ms, (long)c);
+            if (c && k == XS_FT_STAGE && xs_stage_timing_period() > 1)
+                o += snprintf(buf + o, sizeof(buf) - o, " stage_sample=%u", xs_stage_timing_period());
         }
         n = dev->epoch_queue_count < (LONG)ARRAY_SIZE(dev->epoch_queues) ? dev->epoch_queue_count : (LONG)ARRAY_SIZE(dev->epoch_queues);
         for (i = 0; i < n && o < (int)sizeof(buf) - 64; ++i)

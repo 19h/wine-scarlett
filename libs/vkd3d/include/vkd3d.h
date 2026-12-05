@@ -506,6 +506,16 @@ VKD3D_API HRESULT vkd3d_copy_texture_upload_rows(ID3D12GraphicsCommandList *list
 #define VKD3D_BUFFER_UPLOAD_BATCH_SIZE 128
 VKD3D_API HRESULT vkd3d_publish_buffer_uploads(ID3D12GraphicsCommandList *list, unsigned int count,
         ID3D12Resource *const *buffers);
+struct vkd3d_raw_buffer_range
+{
+    ID3D12Resource *resource;
+    uint64_t offset, size;
+};
+/* Root parameters are a block count, source SRV, destination UAV and index SRV.
+ * The caller supplies disjoint destination blocks. All views are prepared
+ * before any dispatch is recorded so failures can fall back to buffer copies. */
+VKD3D_API HRESULT vkd3d_dispatch_buffer_upload(ID3D12GraphicsCommandList *list, ID3D12RootSignature *root,
+        ID3D12PipelineState *pipeline, unsigned int blocks, const struct vkd3d_raw_buffer_range *ranges);
 struct vkd3d_buffer_zero_range
 {
     ID3D12Resource *resource;

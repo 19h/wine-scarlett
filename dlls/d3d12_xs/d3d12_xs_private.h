@@ -943,6 +943,7 @@ struct xs_device
     UINT32 transient_writes[4];
     volatile LONG sparse_legacy_watch_intervals; /* number of intervals in the last legacy watch scan */
     SRWLOCK epoch_queues_lock;
+    struct xs_watch_scatter *watch_scatter;
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);
@@ -1719,6 +1720,7 @@ bool xs_watch_parallel_enabled(void);
 void xs_device_refresh_private_uploads(struct xs_device *dev);
 void xs_device_retire_uploads(struct xs_device *dev, ID3D12Fence *fence, UINT64 value);
 void xs_device_destroy_uploads(struct xs_device *dev);
+void xs_device_init_watch_scatter(struct xs_device *dev);
 bool xs_device_upload_placed_textures(struct xs_cmd_queue *queue, ID3D12GraphicsCommandList *host_cl,
         const struct xs_dirty_tex_item *texs, UINT32 count);
 void xs_device_retry_placed_textures(struct xs_device *dev, const struct xs_dirty_tex_item *texs, UINT32 count);

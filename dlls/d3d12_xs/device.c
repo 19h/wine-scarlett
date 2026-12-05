@@ -4587,6 +4587,7 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     }
     xs_device_init_mesh_merge(dev);
     xs_device_init_compute_batch(dev);
+    xs_device_init_watch_scatter(dev);
     xs_sparse_init(dev);
     ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_FRAGMENT_SHADER_BARYCENTRIC,
             &dev->fragment_shader_barycentric, sizeof(dev->fragment_shader_barycentric));

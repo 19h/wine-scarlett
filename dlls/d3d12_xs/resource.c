@@ -580,7 +580,7 @@ static bool is_memory_readable(const void *ptr, UINT64 size)
     return size && readable_bytes_at(ptr, size) >= size;
 }
 
-static bool xs_read_epoch_current(const struct gameos_read_epoch *epoch)
+bool xs_read_epoch_current(const struct gameos_read_epoch *epoch)
 {
     UINT64 region, global;
 
@@ -592,7 +592,7 @@ static bool xs_read_epoch_current(const struct gameos_read_epoch *epoch)
 
 /* Cache layout only. Guest data is still read at the ordinary staging and
  * submission points, under their existing fault handling. */
-static UINT64 xs_mirror_readable_bytes_at(const void *ptr, UINT64 size)
+static UINT64 xs_mirror_readable_bytes_at(const void *ptr, UINT64 size, struct gameos_read_epoch *epoch)
 {
     static __thread struct xs_readable_entry
     {
@@ -617,6 +617,7 @@ static UINT64 xs_mirror_readable_bytes_at(const void *ptr, UINT64 size)
                 || entry->range.readable == ~0ull)
             return readable_bytes_at(ptr, size);
     }
+    if (epoch) *epoch = entry->epoch;
     limit = first + entry->range.readable;
     return limit > address ? min(limit - address, size) : 0;
 }
@@ -1398,6 +1399,45 @@ static bool xs_cl_sref_note(struct xs_cmd_list *cl, struct xs_stage_ref *dead, c
     return true;
 }
 
+/* A published inline view can use a different CPU alias or a clamped size.
+ * Require the exact list note for the guest address and published extent. */
+bool xs_stage_capture_view(struct xs_cmd_list *cl, UINT64 va, UINT32 size, UINT64 host_va,
+        struct xs_stage_ref *ref, struct gameos_read_epoch *epoch)
+{
+    const struct xs_stage_ref *note = xs_cl_sref_find(cl, va, (const BYTE *)(UINT_PTR)va, size);
+
+    if (!note || cl->dev->transient_gpu_va + note->ring_off != host_va
+            || note->q_gen != __atomic_load_n(&cl->dev->transient_q_gen[note->quarter], __ATOMIC_RELAXED)) return false;
+    if (epoch)
+    {
+        *epoch = (struct gameos_read_epoch){0};
+        if (xs_mirror_readable_bytes_at(note->src, size, epoch) != size || !xs_read_epoch_current(epoch)) return false;
+    }
+    *ref = *note;
+    return true;
+}
+
+bool xs_stage_reuse_view(struct xs_cmd_list *cl, const struct xs_stage_ref *ref)
+{
+    struct xs_device *dev = cl->dev;
+    struct xs_stage_ref *note;
+
+    if (ref->q_gen != __atomic_load_n(&dev->transient_q_gen[ref->quarter], __ATOMIC_RELAXED)) return false;
+    note = xs_cl_sref_find(cl, ref->key_va, ref->src, ref->size);
+    if (note && note->q_gen == __atomic_load_n(&dev->transient_q_gen[note->quarter], __ATOMIC_RELAXED))
+    {
+        if (note->ring_off != ref->ring_off) return false;
+    }
+    else
+    {
+        xs_transient_touch(dev, ref->quarter);
+        if (ref->q_gen != __atomic_load_n(&dev->transient_q_gen[ref->quarter], __ATOMIC_RELAXED)
+                || !xs_cl_sref_note(cl, note, ref)) return false;
+    }
+    ++cl->sref_hits;
+    return true;
+}
+
 /* The list starts a new recording: it binds nothing yet. */
 void xs_cl_sref_reset(struct xs_cmd_list *cl)
 {
@@ -1571,7 +1611,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
     {
         /* First use of the range: it needs a slot. Probe the memory without the lock. */
         xs_stage_unlock(dev);
-        avail = xs_mirror_readable_bytes_at(src, size);
+        avail = xs_mirror_readable_bytes_at(src, size, NULL);
         xs_stage_lock(dev);
         if (!avail)
         {
@@ -1852,7 +1892,7 @@ bool xs_placed_buffer_needs_mirror(const struct xs_resource *res,
         return false;
     offset = xbox_va - res->xbox_va;
     return offset < res->desc.Width && byte_size > res->desc.Width - offset
-            && xs_mirror_readable_bytes_at((const BYTE *)res->cpu_ptr + offset, byte_size) == byte_size;
+            && xs_mirror_readable_bytes_at((const BYTE *)res->cpu_ptr + offset, byte_size, NULL) == byte_size;
 }
 
 static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized_i(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,

@@ -20,6 +20,7 @@
 
 #include "d3d12_xs_private.h"
 #include "wine/exception.h"
+#include "wine/gameos_memory.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
@@ -73,12 +74,19 @@ static LONG g_next_heap_id = 0;
 #define XS_DESC_WATCH_PAGES (1u << XS_DESC_WATCH_PAGE_BITS)
 #define XS_DESC_WATCH_RETRY 16u
 #define XS_DESC_TABLE_CACHE_BITS 6u
+#define XS_DESC_TABLE_MIRRORS 8u
 
 struct xs_desc_table_page
 {
     UINT64 epoch;
     UINT32 host_index;
     UINT32 pool_generation;
+};
+
+struct xs_desc_table_mirror
+{
+    struct xs_stage_ref ref;
+    struct gameos_read_epoch epoch;
 };
 
 struct xs_desc_table_binding
@@ -91,6 +99,8 @@ struct xs_desc_table_binding
     struct xs_va_range va_range;
     struct xs_desc_table_page pages[(XS_DESC_MAX_SYNC_SLOTS >> XS_DESC_PAGE_SHIFT) + 1];
     UINT64 live_slots[(XS_DESC_MAX_SYNC_SLOTS + 63) / 64];
+    UINT32 mirror_count;
+    struct xs_desc_table_mirror mirrors[XS_DESC_TABLE_MIRRORS];
     BYTE *records;
 };
 
@@ -1092,10 +1102,18 @@ static bool xs_sparse_srv_crosses_buffer(const struct xs_resource *res, UINT64 v
     return offset < res->desc.Width && size > res->desc.Width - offset;
 }
 
+static bool xs_desc_uses_persistent_srv(const struct xs_desc_heap *h, UINT32 idx, UINT32 size)
+{
+    const char *stable;
+
+    if (!h->ring_pt || idx >= XS_DESC_RING_BASE || !size || (size & 3)) return false;
+    stable = XS_GETENV("XS_STABLE_RAW_SRV");
+    return !stable || strcmp(stable, "0");
+}
+
 static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_heap *dst_heap, UINT32 idx,
         const UINT32 *dw, bool restage_live, UINT32 host_idx)
 {
-    static int stable_raw = -1;
     UINT32 cur_pool_gen;
     bool folded;
 
@@ -1124,12 +1142,7 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
         bool persistent;
         /* Bindless slots can remain in use without a table bind that refreshes their
          * descriptors. Give these views backing that survives transient ring reuse. */
-        if (stable_raw < 0)
-        {
-            const char *e = XS_GETENV("XS_STABLE_RAW_SRV");
-            stable_raw = !e || strcmp(e, "0");
-        }
-        persistent = stable_raw && dst_heap->ring_pt && idx < XS_DESC_RING_BASE && size && !(size & 3);
+        persistent = xs_desc_uses_persistent_srv(dst_heap, idx, size);
         if (same)
         {
             if (de->native_buffer_va_generation)
@@ -1628,8 +1641,25 @@ static inline void xs_desc_add_va(struct xs_va_range *range, UINT64 va)
     range->last = max(range->last, va);
 }
 
+/* A published mirror still needs a note on every recording list. Reuse its
+ * view only while both the ring quarter and any SRV read-layout proof hold. */
+static bool xs_desc_table_reuse_mirrors(const struct xs_desc_table_binding *binding)
+{
+    UINT32 i;
+
+    if (!xs_stage_cl || !binding->mirror_count) return false;
+    for (i = 0; i < binding->mirror_count; ++i)
+    {
+        const struct xs_desc_table_mirror *mirror = &binding->mirrors[i];
+
+        if ((mirror->epoch.sequence && !xs_read_epoch_current(&mirror->epoch))
+                || !xs_stage_reuse_view(xs_stage_cl, &mirror->ref)) return false;
+    }
+    return true;
+}
+
 static bool xs_desc_table_matches(struct xs_desc_heap *h, struct xs_desc_table_binding *binding,
-        UINT32 first_page, UINT32 last_page)
+        UINT32 first_page, UINT32 last_page, bool reuse_mirrors)
 {
     UINT64 previous = ReadAcquire64(&binding->va_generation), generation, current;
     UINT32 page;
@@ -1641,6 +1671,7 @@ static bool xs_desc_table_matches(struct xs_desc_heap *h, struct xs_desc_table_b
     if (!xs_desc_table_records_equal(h->shadow_cpu + (SIZE_T)binding->first * h->xbox_inc, binding->records,
             binding->count * h->xbox_inc)) return false;
     if (!xs_desc_table_pages_match(h, binding->pages, first_page, last_page)) return false;
+    if (reuse_mirrors && !xs_desc_table_reuse_mirrors(binding)) return false;
     /* A publisher that ran during the comparison ends its old page epoch
      * before changing the host view. Validate after reading the guest data. */
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
@@ -1665,8 +1696,15 @@ static enum xs_desc_table_result xs_desc_table_reuse(struct xs_desc_heap *h, str
         {
             if (binding->stage_epoch == ReadAcquire(&h->dev->stage_epoch)) result = XS_DESC_TABLE_LIVE;
         }
-        else if (binding->live_count) result = XS_DESC_TABLE_REFRESH;
-        else if (xs_desc_table_matches(h, binding, first >> XS_DESC_PAGE_SHIFT, (first + count - 1) >> XS_DESC_PAGE_SHIFT))
+        else if (binding->live_count)
+        {
+            result = XS_DESC_TABLE_REFRESH;
+            if (binding->mirror_count && xs_stage_cl && xs_desc_table_matches(h, binding,
+                    first >> XS_DESC_PAGE_SHIFT, (first + count - 1) >> XS_DESC_PAGE_SHIFT, true))
+                result = XS_DESC_TABLE_REUSE;
+        }
+        else if (xs_desc_table_matches(h, binding, first >> XS_DESC_PAGE_SHIFT,
+                (first + count - 1) >> XS_DESC_PAGE_SHIFT, false))
             result = XS_DESC_TABLE_REUSE;
     }
     ReleaseSRWLockShared(&binding->lock);
@@ -1705,6 +1743,55 @@ static bool xs_desc_table_slot_reusable(const struct xs_desc_entry *entry, const
             && entry->mirrored_src_heap_id == dw[1] && entry->mirrored_src_idx == dw[2] && entry->mirrored_src_gen == dw[3];
 }
 
+/* desc_lock held. Only inline views with exact backing notes can skip a
+ * refresh. An SRV spanning a placed buffer may switch to clamped native
+ * backing if part of the range becomes unreadable. */
+static UINT32 xs_desc_table_capture_mirrors(struct xs_desc_heap *h, UINT32 first, UINT32 count,
+        const BYTE *records, const UINT64 *live_slots, struct xs_desc_table_mirror *mirrors, struct xs_va_range *va_range)
+{
+    struct xs_va_range range = *va_range;
+    UINT32 word, mirror_count = 0;
+
+    if (!xs_stage_cl) return 0;
+    for (word = 0; word <= (count - 1) / 64; ++word)
+    {
+        UINT64 mask = live_slots[word];
+
+        while (mask)
+        {
+            UINT32 k = word * 64 + __builtin_ctzll(mask), i;
+            const struct xs_desc_entry *entry = &h->entries[first + k];
+            const UINT32 *dw = (const UINT32 *)(records + (SIZE_T)k * h->xbox_inc);
+            bool srv = xs_is_buffer_srv(dw);
+
+            if (!entry->staged_host_va || !entry->staged_host_sz || entry->persistent_raw_srv || entry->mirrored_src_heap_id
+                    || !(srv ? entry->kind == XS_DESC_SRV && entry->is_buf_srv : xs_is_cbv(dw) && entry->kind == XS_DESC_CBV))
+                return 0;
+            /* A temporary fallback to ring backing still needs to retry
+             * allocating the persistent or sparse view on the next bind. */
+            if (srv && (xs_desc_uses_persistent_srv(h, first + k, entry->size_bytes)
+                    || (h->dev->sparse && xs_sparse_srv_crosses_buffer(xs_va_lookup(h->dev, entry->gpu_va, NULL),
+                            entry->gpu_va, entry->size_bytes)))) return 0;
+            for (i = 0; i < mirror_count; ++i)
+                if (mirrors[i].ref.key_va == entry->gpu_va && mirrors[i].ref.size == entry->staged_host_sz
+                        && h->dev->transient_gpu_va + mirrors[i].ref.ring_off == entry->staged_host_va
+                        && (!srv || mirrors[i].epoch.sequence)) break;
+            if (i == mirror_count)
+            {
+                if (mirror_count == XS_DESC_TABLE_MIRRORS) return 0;
+                mirrors[i].epoch = (struct gameos_read_epoch){0};
+                if (!xs_stage_capture_view(xs_stage_cl, entry->gpu_va, entry->staged_host_sz, entry->staged_host_va,
+                        &mirrors[i].ref, srv ? &mirrors[i].epoch : NULL)) return 0;
+                xs_desc_add_va(&range, entry->gpu_va);
+                ++mirror_count;
+            }
+            mask &= mask - 1;
+        }
+    }
+    *va_range = range;
+    return mirror_count;
+}
+
 /* desc_lock held. Writers invalidate the old epochs even if they only
  * refresh a live slot next to a reusable one. */
 static void xs_desc_table_capture_epochs(struct xs_desc_heap *h, struct xs_desc_table_page *pages,
@@ -1733,7 +1820,7 @@ static bool xs_desc_refresh_table_locked(struct xs_desc_heap *h, struct xs_desc_
     if (!TryAcquireSRWLockExclusive(&binding->lock)) return false;
     generation = ReadAcquire64(&h->dev->va_index.change);
     if (!binding->certified || binding->first != first || binding->count != count
-            || !xs_desc_table_matches(h, binding, first_page, last_page)) goto done;
+            || !xs_desc_table_matches(h, binding, first_page, last_page, false)) goto done;
 
     va_range = binding->va_range;
     for (word = 0; word <= (count - 1) / 64 && binding->live_count; ++word)
@@ -1757,6 +1844,8 @@ static bool xs_desc_refresh_table_locked(struct xs_desc_heap *h, struct xs_desc_
             mask &= mask - 1;
         }
     }
+    binding->mirror_count = binding->live_count && restage ? xs_desc_table_capture_mirrors(h, first, count,
+            binding->records, binding->live_slots, binding->mirrors, &va_range) : 0;
     if (!xs_va_range_unchanged(h->dev, &va_range, generation, ReadAcquire64(&h->dev->va_index.change))
             || !xs_desc_table_pages_match(h, binding->pages, first_page, last_page))
     {
@@ -1780,11 +1869,12 @@ static bool xs_desc_sync_table_locked(struct xs_desc_heap *h, struct xs_desc_tab
 {
     UINT32 records[XS_DESC_MAX_SYNC_SLOTS][XS_DESC_INC_CBV_SRV_UAV / sizeof(UINT32)];
     struct xs_desc_table_page pages[ARRAY_SIZE(binding->pages)];
+    struct xs_desc_table_mirror mirrors[XS_DESC_TABLE_MIRRORS];
     UINT64 live_slots[ARRAY_SIZE(binding->live_slots)] = {0};
     UINT32 first_page = first >> XS_DESC_PAGE_SHIFT, last_page = (first + count - 1) >> XS_DESC_PAGE_SHIFT, page, k;
     UINT64 generation = ReadAcquire64(&h->dev->va_index.change);
     struct xs_va_range va_range = {0};
-    UINT32 live_count = 0;
+    UINT32 live_count = 0, mirror_count = 0;
     SIZE_T size = count * h->xbox_inc;
 
     if (!xs_desc_read_records(records, h->shadow_cpu + (SIZE_T)first * h->xbox_inc, size)) return false;
@@ -1809,7 +1899,9 @@ static bool xs_desc_sync_table_locked(struct xs_desc_heap *h, struct xs_desc_tab
             ++live_count;
         }
     }
-    if (live_count && (live_count > count / 2 || count - live_count < 8))
+    if (live_count && restage)
+        mirror_count = xs_desc_table_capture_mirrors(h, first, count, (const BYTE *)records, live_slots, mirrors, &va_range);
+    if (live_count && !mirror_count && (live_count > count / 2 || count - live_count < 8))
     {
         /* Repeated live tables should only pay for their normal staging.
          * Reconsider them after the next submission. */
@@ -1834,6 +1926,8 @@ static bool xs_desc_sync_table_locked(struct xs_desc_heap *h, struct xs_desc_tab
         binding->first = first;
         binding->count = count;
         binding->live_count = live_count;
+        binding->mirror_count = mirror_count;
+        memcpy(binding->mirrors, mirrors, mirror_count * sizeof(*mirrors));
         binding->certified = true;
         binding->va_range = va_range;
         binding->va_generation = va_range.first ? generation : 0;

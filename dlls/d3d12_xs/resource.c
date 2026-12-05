@@ -3414,6 +3414,24 @@ struct xs_watched_item
     bool   is_heap;
 };
 
+struct xs_watch_run
+{
+    UINT32 item_end, heap_end;
+};
+
+#define XS_WATCH_BUFFER_BLOCK 32u
+
+struct xs_watch_union
+{
+    UINT32 capacity, count, extra_count, interval_count;
+    struct xs_watched_item *extra;
+    struct gameos_watch_interval *intervals;
+    UINT64 *block_ends;
+    struct xs_watch_run *runs;
+    UINT32 *heap_items;
+    struct xs_watched_item items[];
+};
+
 /* The watch plan describes readable page runs. Dirty pages are collected
  * independently every submit. upload_lock protects the saved plan. */
 struct xs_watch_plan
@@ -3425,9 +3443,17 @@ struct xs_watch_plan
     struct xs_resource **resources;
     struct xs_watched_item *items;
     UINT32 *pending;
+    struct xs_watch_union *combined;
     UINT32 item_count, pending_count;
     bool retained, prepared;
 };
+
+static void xs_free_watch_plan(struct xs_watch_plan *plan)
+{
+    if (!plan) return;
+    if (plan->combined) HeapFree(GetProcessHeap(), 0, plan->combined);
+    HeapFree(GetProcessHeap(), 0, plan);
+}
 
 static void xs_invalidate_watch_items(struct xs_device *dev)
 {
@@ -3466,7 +3492,7 @@ static struct xs_watch_plan *xs_query_watch_plan(struct xs_device *dev, xs_direc
         plan->items = (struct xs_watched_item *)((BYTE *)plan->slices + slice_size);
         plan->resources = (struct xs_resource **)((BYTE *)plan->items + item_size);
         plan->pending = (UINT32 *)((BYTE *)plan->resources + resource_size);
-        if (dev->watch_plan) HeapFree(GetProcessHeap(), 0, dev->watch_plan);
+        xs_free_watch_plan(dev->watch_plan);
         dev->watch_plan = plan;
     }
 
@@ -3524,6 +3550,7 @@ static void xs_prepare_watch_items(struct xs_watch_plan *plan, struct xs_resourc
 {
     UINT32 i;
 
+    if (plan->combined) plan->combined->count = 0;
     plan->item_count = plan->pending_count = 0;
     for (i = 0; i < plan->count; ++i)
     {
@@ -3552,7 +3579,8 @@ static void xs_prepare_watch_items(struct xs_watch_plan *plan, struct xs_resourc
 
 /* The front of watched is reserved for the prepared items. Sort only the
  * per-submit entries, then merge into the space ahead of the unread suffix. */
-static void xs_merge_watch_items(struct xs_watched_item *watched, UINT32 count, const struct xs_watch_plan *plan)
+static void xs_merge_watch_items(struct xs_watched_item *merged, struct xs_watched_item *watched,
+        UINT32 count, const struct xs_watch_plan *plan)
 {
     UINT32 ready = 0, pending = plan->item_count, out = 0;
 
@@ -3560,11 +3588,13 @@ static void xs_merge_watch_items(struct xs_watched_item *watched, UINT32 count, 
     while (ready < plan->item_count && pending < count)
     {
         if (cmp_watched_item(&plan->items[ready], &watched[pending]) <= 0)
-            watched[out++] = plan->items[ready++];
-        else watched[out++] = watched[pending++];
+            merged[out++] = plan->items[ready++];
+        else merged[out++] = watched[pending++];
     }
     if (ready < plan->item_count)
-        memcpy(watched + out, plan->items + ready, (SIZE_T)(plan->item_count - ready) * sizeof(*watched));
+        memcpy(merged + out, plan->items + ready, (SIZE_T)(plan->item_count - ready) * sizeof(*watched));
+    else if (merged != watched && pending < count)
+        memcpy(merged + out, watched + pending, (SIZE_T)(count - pending) * sizeof(*watched));
 }
 
 static UINT32 xs_watch_interval_end(const struct xs_watched_item *items, UINT32 count,
@@ -3580,6 +3610,69 @@ static UINT32 xs_watch_interval_end(const struct xs_watched_item *items, UINT32 
     return i;
 }
 
+/* Heap and pending-buffer slices still come from this submit. A match with
+ * the previous suffix lets the collector reuse the merged consumers and
+ * the interval boundaries, with fresh dirty-page results for each query. */
+static struct xs_watch_union *xs_get_watch_union(struct xs_watch_plan *plan,
+        struct xs_watched_item *watched, UINT32 count)
+{
+    struct xs_watch_union *combined = plan->combined;
+    const struct xs_watched_item *extra = watched + plan->item_count;
+    UINT32 extra_count = count - plan->item_count, i, wi, heaps = 0;
+
+    if (combined && combined->count == count && combined->extra_count == extra_count)
+    {
+        for (i = 0; i < extra_count; ++i)
+            if (cmp_watched_item(&combined->extra[i], &extra[i])) break;
+        if (i == extra_count) return combined;
+    }
+    if (!combined || count > combined->capacity)
+    {
+        SIZE_T capacity = max(count, 128u), blocks;
+        SIZE_T stride = 2 * sizeof(*watched) + sizeof(*combined->intervals)
+                + sizeof(*combined->runs) + sizeof(*combined->heap_items);
+        struct xs_watch_union *grown;
+
+        if (combined) capacity = max(capacity, (SIZE_T)combined->capacity * 2);
+        if (capacity > UINT_MAX / (stride + sizeof(*combined->block_ends))) return NULL;
+        blocks = (capacity + XS_WATCH_BUFFER_BLOCK - 1) / XS_WATCH_BUFFER_BLOCK;
+        if (!(grown = HeapAlloc(GetProcessHeap(), 0, sizeof(*grown) + capacity * stride
+                + blocks * sizeof(*combined->block_ends)))) return NULL;
+        if (combined) HeapFree(GetProcessHeap(), 0, combined);
+        plan->combined = combined = grown;
+        combined->capacity = capacity;
+        combined->extra = combined->items + capacity;
+        combined->intervals = (struct gameos_watch_interval *)(combined->extra + capacity);
+        combined->block_ends = (UINT64 *)(combined->intervals + capacity);
+        combined->runs = (struct xs_watch_run *)(combined->block_ends + blocks);
+        combined->heap_items = (UINT32 *)(combined->runs + capacity);
+    }
+    memcpy(combined->extra, extra, (SIZE_T)extra_count * sizeof(*extra));
+    xs_merge_watch_items(combined->items, watched, count, plan);
+    memset(combined->block_ends, 0, ((SIZE_T)count + XS_WATCH_BUFFER_BLOCK - 1) / XS_WATCH_BUFFER_BLOCK
+            * sizeof(*combined->block_ends));
+    for (wi = 0, i = 0; wi < count; ++i)
+    {
+        UINT32 j = wi;
+
+        combined->intervals[i].start = combined->items[wi].pstart;
+        wi = xs_watch_interval_end(combined->items, count, wi, &combined->intervals[i].end);
+        for (; j < wi; ++j)
+        {
+            const struct xs_watched_item *item = &combined->items[j];
+            UINT64 *end = &combined->block_ends[j / XS_WATCH_BUFFER_BLOCK];
+
+            if (item->is_heap) combined->heap_items[heaps++] = j;
+            else *end = max(*end, item->pend);
+        }
+        combined->runs[i] = (struct xs_watch_run){wi, heaps};
+    }
+    combined->interval_count = i;
+    combined->extra_count = extra_count;
+    combined->count = count;
+    return combined;
+}
+
 /* Write-watch results for every interval of one pass. Each PAGEMAP_SCAN costs
  * microseconds even for a clean range, and a pass covers thousands of separate
  * allocations, so threads collect disjoint chunks of intervals at once. */
@@ -3592,7 +3685,7 @@ struct xs_ww_collect
     SRWLOCK lock;
     UINT64 *pages;
     UINT32 npages, cap;
-    bool journal_only;
+    bool journal_only, owns_intervals;
 };
 
 #define XS_WW_CHUNK 32u
@@ -3750,19 +3843,27 @@ bool xs_collect_physical_watches(struct gameos_watch_interval *intervals, UINT32
 
 /* False: collect the intervals serially. */
 static bool xs_ww_collect_all(struct xs_ww_collect *c, xs_direct_graphics_call call,
-        const struct xs_watched_item *watched, UINT32 nwatched)
+        const struct xs_watched_item *watched, UINT32 nwatched, struct xs_watch_union *combined)
 {
     UINT32 wi, n = 0, i;
 
     memset(c, 0, sizeof(*c));
     InitializeSRWLock(&c->lock);
     c->call = call;
+    if (combined)
+    {
+        c->iv = combined->intervals;
+        c->n = combined->interval_count;
+        xs_ww_dispatch(c, true);
+        return true;
+    }
     for (wi = 0; wi < nwatched; ++n)
     {
         UINT64 end;
         wi = xs_watch_interval_end(watched, nwatched, wi, &end);
     }
     if (!(c->iv = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)n * sizeof(*c->iv)))) return false;
+    c->owns_intervals = true;
     for (wi = 0, i = 0; wi < nwatched; ++i)
     {
         c->iv[i].start = watched[wi].pstart;
@@ -3775,7 +3876,7 @@ static bool xs_ww_collect_all(struct xs_ww_collect *c, xs_direct_graphics_call c
 
 static void xs_ww_collect_free(struct xs_ww_collect *c)
 {
-    if (c->iv) HeapFree(GetProcessHeap(), 0, c->iv);
+    if (c->owns_intervals) HeapFree(GetProcessHeap(), 0, c->iv);
     if (c->pages) HeapFree(GetProcessHeap(), 0, c->pages);
 }
 
@@ -4427,6 +4528,8 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
     if (nwatched)
     {
         static int audit = -1;
+        struct xs_watch_union *combined = NULL;
+        const struct xs_watched_item *items = watched;
         struct xs_stage_watch_cache stage_watch;
         bool have_stage_watch = false;
         UINT32 wi = 0;
@@ -4444,10 +4547,12 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
         batch.completed = 0;
         if (use_prepared)
         {
-            xs_merge_watch_items(watched, nwatched, watch_plan);
+            if (watch_plan->prepared) combined = xs_get_watch_union(watch_plan, watched, nwatched);
+            if (combined) items = combined->items;
+            else xs_merge_watch_items(watched, watched, nwatched, watch_plan);
             if (!watch_plan->prepared) xs_prepare_watch_items(watch_plan, bufs);
         }
-        if (audit && nplaced) xs_audit_watched_pages(watched, nwatched, bufs, nplaced);
+        if (audit && nplaced) xs_audit_watched_pages(items, nwatched, bufs, nplaced);
         if (!use_prepared && nwatched > 1)
         {
             UINT32 k;
@@ -4489,7 +4594,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
         if (!use_batch && query_ranges && sizeof(void *) == sizeof(UINT64) && xs_watch_parallel_enabled())
         {
             LONG64 start = profile ? xs_ft_now() : 0;
-            use_pre = xs_ww_collect_all(&pre, query_ranges, watched, nwatched);
+            use_pre = xs_ww_collect_all(&pre, query_ranges, items, nwatched, combined);
             if (profile)
             {
                 query_ticks += xs_ft_now() - start;
@@ -4499,12 +4604,12 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
         while (wi < nwatched)
         {
             UINT32 w_lo = wi;
-            UINT64 iv_start = watched[wi].pstart;
-            UINT64 iv_end = watched[wi].pend;
+            UINT64 iv_start = items[wi].pstart, iv_end;
             UINT64 q_start;
             bool ok = true;
+            UINT32 heap_lo = 0, heap_hi;
             const struct gameos_watch_interval *cached = NULL;
-            const struct gameos_watch_interval *collected = use_pre ? &pre.iv[iv_index++] : NULL;
+            const struct gameos_watch_interval *collected = use_pre ? &pre.iv[iv_index] : NULL;
 
             if (use_batch && batch_index == batch.completed)
             {
@@ -4514,8 +4619,8 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
                 while (next < nwatched && batch.requested < ARRAY_SIZE(batch.intervals))
                 {
                     struct gameos_watch_interval *iv = &batch.intervals[batch.requested++];
-                    iv->start = watched[next].pstart;
-                    next = xs_watch_interval_end(watched, nwatched, next, &iv->end);
+                    iv->start = items[next].pstart;
+                    next = xs_watch_interval_end(items, nwatched, next, &iv->end);
                 }
                 if (query_ranges(GAMEOS_COLLECT_WRITE_WATCH, &batch, sizeof(batch), NULL, 0) || !batch.completed)
                     use_batch = false;
@@ -4526,7 +4631,20 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
                 }
             }
             if (use_batch) cached = &batch.intervals[batch_index++];
-            wi = xs_watch_interval_end(watched, nwatched, wi, &iv_end);
+            if (combined)
+            {
+                if (iv_index) heap_lo = combined->runs[iv_index - 1].heap_end;
+                heap_hi = combined->runs[iv_index].heap_end;
+                wi = combined->runs[iv_index].item_end;
+                iv_end = combined->intervals[iv_index].end;
+            }
+            else
+            {
+                wi = xs_watch_interval_end(items, nwatched, wi, &iv_end);
+                heap_lo = w_lo;
+                heap_hi = nheaps ? wi : w_lo;
+            }
+            ++iv_index;
             q_start = iv_start;
             while (q_start < iv_end)
             {
@@ -4579,9 +4697,11 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
                     if (!gran) gran = 4096u;
 
                     /* 1) Sync any watched shader-visible descriptor heaps overlapping this batch */
-                    for (k = w_lo; k < wi; ++k)
+                    for (k = heap_lo; k < heap_hi; ++k)
                     {
-                        if (watched[k].is_heap)
+                        const struct xs_watched_item *item = &items[combined ? combined->heap_items[k] : k];
+
+                        if (item->is_heap)
                         {
                             struct xs_stage_watch_cache *previous = xs_stage_watch;
                             LONG64 start = profile_scan ? xs_ft_now() : 0;
@@ -4593,7 +4713,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
                                 have_stage_watch = true;
                             }
                             xs_stage_watch = &stage_watch;
-                            xs_desc_sync_heap_page_list(dev, heaps[watched[k].item_idx], dirty_pages, cnt, gran);
+                            xs_desc_sync_heap_page_list(dev, heaps[item->item_idx], dirty_pages, cnt, gran);
                             xs_stage_watch = previous;
                             if (start) desc_ticks += xs_ft_now() - start;
                         }
@@ -4609,11 +4729,19 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
                          * cannot broaden a write into neighboring GPU-owned bytes. */
                         for (k = w_lo; k < wi && first < cnt; ++k)
                         {
-                            const struct xs_watched_item *item = &watched[k];
+                            const struct xs_watched_item *item = &items[k];
                             struct xs_resource *res;
                             UINT64 b0, b1;
                             ULONG_PTR d;
 
+                            /* Bounds are local to the block, so a preceding
+                             * long buffer does not keep short clean ones live. */
+                            if (combined && !(k % XS_WATCH_BUFFER_BLOCK) && wi - k >= XS_WATCH_BUFFER_BLOCK
+                                    && combined->block_ends[k / XS_WATCH_BUFFER_BLOCK] <= (UINT_PTR)dirty_pages[first])
+                            {
+                                k += XS_WATCH_BUFFER_BLOCK - 1;
+                                continue;
+                            }
                             if (item->is_heap) continue;
                             while (first < cnt && (UINT_PTR)dirty_pages[first] + (UINT64)gran <= item->pstart)
                                 ++first;
@@ -4650,29 +4778,29 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, ID3D12GraphicsComm
                 UINT32 k;
                 for (k = w_lo; k < wi; ++k)
                 {
-                    if (watched[k].is_heap)
+                    if (items[k].is_heap)
                     {
-                        struct xs_desc_heap *h = heaps[watched[k].item_idx];
+                        struct xs_desc_heap *h = heaps[items[k].item_idx];
                         if (h->shadow_watch_active)
                         {
                             h->shadow_watch_active = false;
                             xs_desc_sync_heap_full(dev, h);
                         }
                     }
-                    else if (watched[k].item_idx >= nplaced)
+                    else if (items[k].item_idx >= nplaced)
                     {
-                        struct xs_resource *res = bufs[watched[k].item_idx];
-                        dirty_flags[watched[k].item_idx] = true;
+                        struct xs_resource *res = bufs[items[k].item_idx];
+                        dirty_flags[items[k].item_idx] = true;
                         res->static_upload_initial = true;
                     }
                     else if (host_cl)
                     {
-                        struct xs_resource *res = bufs[watched[k].item_idx];
+                        struct xs_resource *res = bufs[items[k].item_idx];
                         if (res->uav_watch_active)
                         {
                             res->uav_watch_active = false;
                             xs_invalidate_watch_items(dev);
-                            xs_uav_full_scan_buf(dev, host_cl, res, &dirty_flags[watched[k].item_idx], &gpu_work);
+                            xs_uav_full_scan_buf(dev, host_cl, res, &dirty_flags[items[k].item_idx], &gpu_work);
                         }
                     }
                 }
@@ -5407,7 +5535,7 @@ void xs_device_destroy_mem_pools(struct xs_device *dev)
     /* device teardown: the sync pass's list of watched buffers goes with the resources */
     if (dev->wbuf_cache) HeapFree(GetProcessHeap(), 0, dev->wbuf_cache);
     dev->wbuf_cache = NULL;
-    if (dev->watch_plan) HeapFree(GetProcessHeap(), 0, dev->watch_plan);
+    xs_free_watch_plan(dev->watch_plan);
     dev->watch_plan = NULL;
     dev->wbuf_count = dev->wbuf_cap = 0;
 }

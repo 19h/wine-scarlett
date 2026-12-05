@@ -15,6 +15,7 @@
  */
 
 #include "d3d12_xs_private.h"
+#include "shader_private.h"
 #include "ntstatus.h"
 #include "winternl.h"
 #include "wine/gameos_memory.h"
@@ -38,6 +39,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 #define XS_SPARSE_WRITES_HEADER offsetof(struct gameos_physical_writes, frames)
 #define XS_SPARSE_UPLOAD_TILES 64u
 #define XS_SPARSE_PARALLEL_MIN_BYTES (512u * 1024)
+#define XS_SPARSE_SCATTER_MIN_RUNS 128u
+#define XS_SPARSE_SCATTER_ALIGNMENT 256u
 
 struct xs_sparse_bank;
 struct xs_sparse_upload_diff;
@@ -61,6 +64,7 @@ struct xs_sparse_bank
     BYTE *shadow;
     struct xs_sparse_slot *free;
     UINT32 used;
+    bool scatter;
     UINT64 active[XS_SPARSE_BANK_WORDS];
     UINT64 scan[XS_SPARSE_BANK_WORDS];
     UINT64 dirty[XS_SPARSE_BANK_WORDS];
@@ -114,12 +118,54 @@ struct xs_sparse_state
     LONG failed;
     BYTE snapshot[XS_SPARSE_TILE];
     struct xs_sparse_upload_diff *upload_diffs;
+    ID3D12RootSignature *scatter_root;
+    ID3D12PipelineState *scatter_pipeline;
     HRESULT (CDECL *create)(ID3D12Device *, uint64_t, uint64_t, struct vkd3d_sparse_buffer *, ID3D12Resource **);
     BOOL (CDECL *supports_srv_range)(ID3D12Device *, uint64_t, uint64_t);
     HRESULT (CDECL *bind)(ID3D12CommandQueue *, unsigned int, const VkSparseBufferMemoryBindInfo *);
     HRESULT (CDECL *buffer_memory)(ID3D12Resource *, uint32_t, VkDeviceMemory *);
     LONG (WINAPI *gameos)(ULONG, void *, ULONG, void *, ULONG);
 };
+
+static void xs_sparse_init_scatter(struct xs_device *dev, HMODULE backend)
+{
+    HRESULT (CDECL *create_root)(ID3D12Device *, const D3D12_ROOT_SIGNATURE_DESC *, ID3D12RootSignature **);
+    static const D3D12_ROOT_PARAMETER params[] =
+    {
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants.Num32BitValues = 1},
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV},
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV},
+    };
+    const D3D12_ROOT_SIGNATURE_DESC root_desc = {.NumParameters = ARRAY_SIZE(params), .pParameters = params};
+    struct xs_sparse_state *state = dev->sparse;
+    const char *option = XS_GETENV("XS_SPARSE_SCATTER");
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline_desc = {0};
+    struct xs_spirv_result spv;
+    HRESULT hr;
+
+    if (!option || strcmp(option, "1")
+            || !xs_sparse_supports_srv_range(dev, XS_SPARSE_SCATTER_ALIGNMENT, XS_SPARSE_BANK_SIZE)
+            || !(create_root = (void *)GetProcAddress(backend, "vkd3d_create_compute_root_signature")))
+        return;
+    if (FAILED(create_root(dev->host_dev0, &root_desc, &state->scatter_root))) return;
+    if (!xs_spirv_build_sparse_scatter_cs(&spv))
+        hr = E_OUTOFMEMORY;
+    else
+    {
+        pipeline_desc.pRootSignature = state->scatter_root;
+        pipeline_desc.CS.pShaderBytecode = spv.words;
+        pipeline_desc.CS.BytecodeLength = spv.word_count * sizeof(*spv.words);
+        hr = ID3D12Device2_CreateComputePipelineState(dev->host_dev, &pipeline_desc,
+                &IID_ID3D12PipelineState, (void **)&state->scatter_pipeline);
+        HeapFree(GetProcessHeap(), 0, spv.words);
+    }
+    if (FAILED(hr))
+    {
+        WARN("Could not initialize sparse scatter uploads, hr %#lx.\n", (long)hr);
+        ID3D12RootSignature_Release(state->scatter_root);
+        state->scatter_root = NULL;
+    }
+}
 
 void xs_sparse_init(struct xs_device *dev)
 {
@@ -155,6 +201,7 @@ void xs_sparse_init(struct xs_device *dev)
     state->frames_changed = true;
     dev->shared_host_queue = queue;
     dev->sparse = state;
+    xs_sparse_init_scatter(dev, backend);
 }
 
 bool xs_sparse_failed(struct xs_device *dev)
@@ -244,7 +291,7 @@ static struct xs_sparse_bank *xs_sparse_create_bank(struct xs_device *dev, UINT3
 {
     const D3D12_HEAP_DESC heap_desc = {XS_SPARSE_BANK_SIZE, {D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1},
             D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS};
-    const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = XS_SPARSE_BANK_SIZE,
+    D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = XS_SPARSE_BANK_SIZE,
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0},
             .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     struct xs_sparse_state *state = dev->sparse;
@@ -252,22 +299,31 @@ static struct xs_sparse_bank *xs_sparse_create_bank(struct xs_device *dev, UINT3
 
     if ((UINT64)dev->vram_placed_bytes + XS_SPARSE_BANK_SIZE > xs_vram_budget()) return NULL;
     if (!(bank = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*bank)))) return NULL;
-    if (FAILED(ID3D12Device2_CreateHeap(dev->host_dev, &heap_desc, &IID_ID3D12Heap, (void **)&bank->heap))
-            || FAILED(ID3D12Device2_CreatePlacedResource(dev->host_dev, bank->heap, 0, &desc,
-                    D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource, (void **)&bank->buffer))
+    if (FAILED(ID3D12Device2_CreateHeap(dev->host_dev, &heap_desc, &IID_ID3D12Heap, (void **)&bank->heap)))
+        goto failed;
+    if (state->scatter_pipeline)
+    {
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        bank->scatter = SUCCEEDED(ID3D12Device2_CreatePlacedResource(dev->host_dev, bank->heap, 0, &desc,
+                D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource, (void **)&bank->buffer));
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    }
+    if ((!bank->scatter && FAILED(ID3D12Device2_CreatePlacedResource(dev->host_dev, bank->heap, 0, &desc,
+                    D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource, (void **)&bank->buffer)))
             || FAILED(state->buffer_memory(bank->buffer, memory_type_bits, &bank->memory))
             || !(bank->shadow = VirtualAlloc(NULL, XS_SPARSE_BANK_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)))
-    {
-        if (bank->buffer) ID3D12Resource_Release(bank->buffer);
-        if (bank->heap) ID3D12Heap_Release(bank->heap);
-        HeapFree(GetProcessHeap(), 0, bank);
-        return NULL;
-    }
+        goto failed;
     bank->next = state->banks;
     state->banks = bank;
     InterlockedAdd64(&dev->vram_placed_bytes, XS_SPARSE_BANK_SIZE);
     TRACE("Allocated %u MiB sparse bank for buffer %p.\n", XS_SPARSE_BANK_SIZE >> 20, bank->buffer);
     return bank;
+
+failed:
+    if (bank->buffer) ID3D12Resource_Release(bank->buffer);
+    if (bank->heap) ID3D12Heap_Release(bank->heap);
+    HeapFree(GetProcessHeap(), 0, bank);
+    return NULL;
 }
 
 static bool xs_sparse_reclaim_batch(struct xs_sparse_state *state,
@@ -953,12 +1009,12 @@ static bool xs_sparse_select_dirty(struct xs_sparse_state *state, UINT32 *dirty_
     return true;
 }
 
-static void xs_sparse_barrier(ID3D12GraphicsCommandList *list, ID3D12Resource *bank, ID3D12Resource *view)
+static void xs_sparse_barrier(ID3D12GraphicsCommandList *list, ID3D12Resource *before, ID3D12Resource *after)
 {
     D3D12_RESOURCE_BARRIER barrier = {.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING};
 
-    barrier.Aliasing.pResourceBefore = bank;
-    barrier.Aliasing.pResourceAfter = view;
+    barrier.Aliasing.pResourceBefore = before;
+    barrier.Aliasing.pResourceAfter = after;
     ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &barrier);
 }
 
@@ -1147,6 +1203,11 @@ struct xs_sparse_upload_diff
     BYTE snapshot[XS_SPARSE_TILE];
 };
 
+struct xs_sparse_patch
+{
+    UINT32 word, mask, value;
+};
+
 struct xs_sparse_upload_jobs
 {
     struct xs_sparse_state *state;
@@ -1204,12 +1265,117 @@ static void CALLBACK xs_sparse_compare_uploads(PTP_CALLBACK_INSTANCE instance, v
     }
 }
 
+static UINT32 xs_sparse_pack_patches(const struct xs_sparse_upload_diff *diff,
+        UINT32 tile_offset, struct xs_sparse_patch *patches)
+{
+    const BYTE *source = diff->snapshot;
+    struct xs_sparse_patch patch = {.word = ~0u};
+    UINT32 i, count = 0;
+
+    /* Runs are ordered and disjoint. Merge changes to the same dword
+     * before writing the record to write-combined upload memory. */
+    for (i = 0; i < diff->run_count; ++i)
+    {
+        UINT32 offset = tile_offset + diff->runs[i].offset, remaining = diff->runs[i].size;
+
+        while (remaining)
+        {
+            UINT32 word = offset / 4, byte = offset % 4;
+            UINT32 size = min(remaining, 4 - byte), value = 0;
+            UINT32 mask = ~0u >> (8 * (4 - size));
+
+            if (patch.word != word)
+            {
+                if (patch.mask) patches[count++] = patch;
+                patch = (struct xs_sparse_patch){.word = word};
+            }
+            memcpy(&value, source, size);
+            patch.mask |= mask << (8 * byte);
+            patch.value |= value << (8 * byte);
+            source += size;
+            offset += size;
+            remaining -= size;
+        }
+    }
+    if (patch.mask) patches[count++] = patch;
+    return count;
+}
+
+static void xs_sparse_dispatch_patches(struct xs_sparse_state *state, ID3D12GraphicsCommandList *list,
+        ID3D12Resource *view, ID3D12Resource *buffer, D3D12_GPU_VIRTUAL_ADDRESS patches, UINT32 count)
+{
+    D3D12_RESOURCE_BARRIER barrier = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            .Transition = {buffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS}};
+
+    /* Bank and guest buffers name the same physical memory. Order the
+     * read/modify/write against copies and all previously submitted aliases. */
+    xs_flush_sparse_uploads();
+    xs_sparse_barrier(list, view, buffer);
+    ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &barrier);
+    ID3D12GraphicsCommandList_SetComputeRootSignature(list, state->scatter_root);
+    ID3D12GraphicsCommandList_SetPipelineState(list, state->scatter_pipeline);
+    ID3D12GraphicsCommandList_SetComputeRoot32BitConstant(list, 0, count, 0);
+    ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(list, 1, patches);
+    ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(list, 2, ID3D12Resource_GetGPUVirtualAddress(buffer));
+    ID3D12GraphicsCommandList_Dispatch(list, (count + 63) / 64, 1, 1);
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+    ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &barrier);
+    xs_sparse_barrier(list, buffer, view);
+}
+
+static bool xs_sparse_scatter_uploads(struct xs_device *dev, ID3D12GraphicsCommandList *list,
+        ID3D12Resource *view, const struct xs_sparse_upload_jobs *jobs,
+        struct xs_sparse_upload_batch *batch, UINT64 *scattered)
+{
+    UINT32 first, end, i;
+
+    /* Each tile occurs once in bank order. Patching these tiles can
+     * precede the remaining transfers, which touch disjoint tiles. */
+    for (first = 0; first < jobs->count; first = end)
+    {
+        struct xs_sparse_bank *bank = jobs->inputs[first].slot->bank;
+        UINT32 runs = 0, bytes = 0, count = 0;
+        D3D12_GPU_VIRTUAL_ADDRESS address;
+        struct xs_sparse_patch *patches;
+        UINT64 tiles = 0;
+
+        for (end = first; end < jobs->count && jobs->inputs[end].slot->bank == bank; ++end)
+        {
+            const struct xs_sparse_upload_diff *diff = &jobs->state->upload_diffs[end];
+
+            if (bank->scatter && diff->run_count >= 2 && diff->run_count != ~0u
+                    && diff->packed_size <= sizeof(UINT32) * diff->run_count)
+            {
+                tiles |= 1ull << end;
+                runs += diff->run_count;
+                bytes += diff->packed_size;
+            }
+        }
+        if (runs < XS_SPARSE_SCATTER_MIN_RUNS) continue;
+        /* There can be at most one patch record per changed byte. */
+        if (!(patches = xs_reserve_upload_address(dev, bytes * sizeof(*patches),
+                XS_SPARSE_SCATTER_ALIGNMENT, &address))) continue;
+        if (!xs_sparse_flush_zero_ranges(dev, list, batch)) return false;
+        for (i = first; i < end; ++i)
+            if (tiles & (1ull << i))
+                count += xs_sparse_pack_patches(&jobs->state->upload_diffs[i],
+                        jobs->inputs[i].slot->offset, patches + count);
+        xs_sparse_dispatch_patches(jobs->state, list, view, bank->buffer, address, count);
+        *scattered |= tiles;
+        TRACE("Scattered %u bytes in %u patches from %u upload runs.\n", bytes, count, runs);
+    }
+    return true;
+}
+
 static bool xs_sparse_upload_tiles(struct xs_device *dev, ID3D12GraphicsCommandList *list,
         ID3D12Resource *view, struct xs_sparse_upload_jobs *jobs,
         struct xs_sparse_upload_batch *batch, UINT64 *compared)
 {
     struct xs_sparse_state *state = jobs->state;
     bool parallel = false;
+    UINT64 scattered = 0;
     UINT32 i;
 
     if (jobs->count > 1 && jobs->bytes >= XS_SPARSE_PARALLEL_MIN_BYTES)
@@ -1230,6 +1396,8 @@ static bool xs_sparse_upload_tiles(struct xs_device *dev, ID3D12GraphicsCommandL
             TRACE("Batched sparse upload planning for %u tiles.\n", jobs->count);
         }
     }
+    if (parallel && state->scatter_pipeline && !xs_sparse_scatter_uploads(dev, list, view, jobs, batch, &scattered))
+        return false;
     for (i = 0; i < jobs->count; ++i)
     {
         struct xs_sparse_slot *slot = jobs->inputs[i].slot;
@@ -1246,13 +1414,16 @@ static bool xs_sparse_upload_tiles(struct xs_device *dev, ID3D12GraphicsCommandL
             BYTE *shadow = slot->bank->shadow + slot->offset;
             UINT32 j, packed = 0;
 
-            if (!batch->uploaded && !batch->zeroed && !batch->zero_count)
-                xs_sparse_barrier(list, slot->bank->buffer, view);
-            if (!xs_stage_sparse_upload_runs(dev, list, slot->bank->buffer, slot->offset,
-                    diff->snapshot, diff->packed_size, diff->runs, diff->run_count))
+            if (!(scattered & (1ull << i)))
             {
-                if (!xs_sparse_upload_pages(dev, list, slot, view, pages, batch, compared)) return false;
-                continue;
+                if (!batch->uploaded && !batch->zeroed && !batch->zero_count)
+                    xs_sparse_barrier(list, slot->bank->buffer, view);
+                if (!xs_stage_sparse_upload_runs(dev, list, slot->bank->buffer, slot->offset,
+                        diff->snapshot, diff->packed_size, diff->runs, diff->run_count))
+                {
+                    if (!xs_sparse_upload_pages(dev, list, slot, view, pages, batch, compared)) return false;
+                    continue;
+                }
             }
             for (j = 0; j < diff->run_count; ++j)
             {
@@ -1422,6 +1593,8 @@ void xs_sparse_destroy(struct xs_device *dev)
     free(state->watch_range_scratch);
     free(state->writes);
     if (state->upload_diffs) HeapFree(GetProcessHeap(), 0, state->upload_diffs);
+    if (state->scatter_pipeline) ID3D12PipelineState_Release(state->scatter_pipeline);
+    if (state->scatter_root) ID3D12RootSignature_Release(state->scatter_root);
     HeapFree(GetProcessHeap(), 0, state->frames);
     HeapFree(GetProcessHeap(), 0, state);
     dev->sparse = NULL;

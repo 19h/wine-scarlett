@@ -2503,6 +2503,17 @@ static struct xs_upload_chunk *xs_reserve_upload(struct xs_device *dev, UINT64 s
     return chunk;
 }
 
+void *xs_reserve_upload_address(struct xs_device *dev, UINT64 size, UINT64 alignment,
+        D3D12_GPU_VIRTUAL_ADDRESS *address)
+{
+    struct xs_upload_chunk *chunk;
+    UINT64 offset;
+
+    if (!(chunk = xs_reserve_upload(dev, size, alignment, &offset))) return NULL;
+    *address = ID3D12Resource_GetGPUVirtualAddress(chunk->buf) + offset;
+    return chunk->ptr + offset;
+}
+
 void xs_device_retire_uploads(struct xs_device *dev, ID3D12Fence *fence, UINT64 value)
 {
     struct xs_upload_chunk *chunk;

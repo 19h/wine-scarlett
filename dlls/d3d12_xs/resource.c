@@ -3984,39 +3984,53 @@ static void xs_uav_diff_and_upload_slice(struct xs_device *dev, struct xs_upload
     __ENDTRY
 }
 
+static UINT64 xs_uav_scan_region(const BYTE *cpu, UINT64 offset, UINT64 size, bool *readable)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    UINT64 end;
+
+    if (VirtualQuery(cpu + offset, &mbi, sizeof(mbi)) != sizeof(mbi) || !mbi.RegionSize) return offset;
+    end = (UINT64)((const BYTE *)mbi.BaseAddress - cpu) + (UINT64)mbi.RegionSize;
+    *readable = mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS));
+    return min(end, size);
+}
+
 static void xs_uav_full_scan_buf(struct xs_device *dev, struct xs_upload_recording *upload,
         struct xs_resource *res, bool *buf_dirty, bool *gpu_work)
 {
     xs_uav_clean_prefix_fn clean_prefix = xs_uav_full_scan_prefix();
-    const BYTE *cpu = (const BYTE *)res->cpu_ptr;
-    UINT64 total = res->desc.Width;
+    const BYTE *cpu = res->cpu_ptr;
     UINT64 off = 0;
-    MEMORY_BASIC_INFORMATION mbi;
 
-    while (off < total)
+    while (off < res->desc.Width)
     {
         UINT64 reg_end;
-        if (VirtualQuery(cpu + off, &mbi, sizeof(mbi)) != sizeof(mbi) || !mbi.RegionSize)
-            break;
-        reg_end = (UINT64)((const BYTE *)mbi.BaseAddress - cpu) + (UINT64)mbi.RegionSize;
-        if (reg_end <= off) break;
-        if (reg_end > total) reg_end = total;
+        bool readable;
 
-        if (mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
-        {
+        reg_end = xs_uav_scan_region(cpu, off, res->desc.Width, &readable);
+        if (reg_end <= off) break;
+        if (readable)
             xs_uav_diff_and_upload_slice(dev, upload, res, off, reg_end, buf_dirty, gpu_work, clean_prefix);
-        }
         off = reg_end;
     }
 }
 
 #define XS_UAV_FULL_SCAN_BATCH 32u
+#define XS_UAV_FULL_SCAN_CHUNK (64u * 1024)
+
+struct xs_uav_full_scan_extent
+{
+    UINT32 offset, size;
+    UINT64 changed_chunks;
+};
 
 struct xs_uav_full_scan_job
 {
     struct xs_resource *res;
     bool *dirty;
-    SIZE_T prefix;
+    struct xs_uav_full_scan_extent extents[4];
+    UINT32 extent_count;
+    bool comparable;
 };
 
 struct xs_uav_full_scan_batch
@@ -4028,6 +4042,28 @@ struct xs_uav_full_scan_batch
     LONG next;
 };
 
+static bool xs_uav_find_scan_extents(struct xs_uav_full_scan_job *job)
+{
+    const struct xs_resource *res = job->res;
+    UINT64 offset = 0;
+
+    while (offset < res->desc.Width)
+    {
+        bool readable;
+        UINT64 end = xs_uav_scan_region(res->cpu_ptr, offset, res->desc.Width, &readable);
+
+        if (end <= offset) return false;
+        if (readable)
+        {
+            /* Highly fragmented allocations still use the serial walk. */
+            if (job->extent_count == ARRAY_SIZE(job->extents)) return false;
+            job->extents[job->extent_count++] = (struct xs_uav_full_scan_extent){.offset = offset, .size = end - offset};
+        }
+        offset = end;
+    }
+    return true;
+}
+
 static void CALLBACK xs_uav_compare_full_scan_batch(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
 {
     struct xs_uav_full_scan_batch *batch = context;
@@ -4038,14 +4074,35 @@ static void CALLBACK xs_uav_compare_full_scan_batch(PTP_CALLBACK_INSTANCE instan
         struct xs_uav_full_scan_job *job = &batch->jobs[i];
         struct xs_resource *res = job->res;
 
-        if (job->prefix == ~(SIZE_T)0) continue;
+        if (!job->comparable) continue;
+        if (!job->extent_count && !xs_uav_find_scan_extents(job))
+        {
+            job->comparable = false;
+            continue;
+        }
         __TRY
         {
-            job->prefix = batch->compare(res->cpu_ptr, res->uav_buf_shadow, res->desc.Width);
+            const BYTE *cpu = res->cpu_ptr;
+            UINT32 e;
+
+            for (e = 0; e < job->extent_count; ++e)
+            {
+                struct xs_uav_full_scan_extent *extent = &job->extents[e];
+                UINT32 chunk = 0, offset;
+
+                for (offset = 0; offset < extent->size; offset += XS_UAV_FULL_SCAN_CHUNK, ++chunk)
+                {
+                    SIZE_T size = min(XS_UAV_FULL_SCAN_CHUNK, extent->size - offset);
+                    SIZE_T start = extent->offset + offset;
+
+                    if (batch->compare(cpu + start, res->uav_buf_shadow + start, size) != size)
+                        extent->changed_chunks |= 1ull << chunk;
+                }
+            }
         }
         __EXCEPT_CTX(xs_guest_read_fault, res)
         {
-            job->prefix = ~(SIZE_T)0;
+            job->comparable = false;
         }
         __ENDTRY
     }
@@ -4072,9 +4129,18 @@ static void xs_uav_flush_full_scan_batch(struct xs_uav_full_scan_batch *batch, s
         if (!call(GAMEOS_QUERY_READABLE_RANGES, ranges, count * sizeof(*ranges), epochs, count * sizeof(*epochs)))
         {
             for (i = 0; i < count; ++i)
-                if (ranges[i].size == ranges[i].readable && xs_read_epoch_current(&epochs[i]))
+                if (ranges[i].size <= 64 * XS_UAV_FULL_SCAN_CHUNK && xs_read_epoch_current(&epochs[i]))
                 {
-                    batch->jobs[i].prefix = 0;
+                    struct xs_uav_full_scan_job *job = &batch->jobs[i];
+
+                    /* The epoch covers the whole allocation range even
+                     * when its readable prefix ends at a gap. */
+                    if (ranges[i].size == ranges[i].readable)
+                    {
+                        job->extents[0].size = ranges[i].size;
+                        job->extent_count = 1;
+                    }
+                    job->comparable = true;
                     ++ready;
                 }
         }
@@ -4088,7 +4154,7 @@ static void xs_uav_flush_full_scan_batch(struct xs_uav_full_scan_batch *batch, s
         xs_uav_compare_full_scan_batch(NULL, batch, NULL);
         WaitForThreadpoolWorkCallbacks(work, TRUE);
         CloseThreadpoolWork(work);
-        TRACE("Compared clean prefixes of %u placed buffers with a helper.\n", ready);
+        TRACE("Compared %u placed buffers with a helper.\n", ready);
     }
     else ready = 0;
 
@@ -4096,16 +4162,36 @@ static void xs_uav_flush_full_scan_batch(struct xs_uav_full_scan_batch *batch, s
     {
         const struct xs_uav_full_scan_job *job = &batch->jobs[i];
         struct xs_resource *res = job->res;
+        UINT32 e;
 
-        if (!ready || job->prefix == ~(SIZE_T)0 || !xs_read_epoch_current(&epochs[i]))
+        if (!ready || !job->comparable || !xs_read_epoch_current(&epochs[i]))
         {
             xs_uav_full_scan_buf(dev, upload, res, job->dirty, gpu_work);
             continue;
         }
 
-        if (xs_watch_count_traffic) res->dbg_watch_compared += job->prefix;
-        if (job->prefix < res->desc.Width)
-            xs_uav_diff_and_upload_slice(dev, upload, res, job->prefix, res->desc.Width, job->dirty, gpu_work, batch->compare);
+        for (e = 0; e < job->extent_count; ++e)
+        {
+            const struct xs_uav_full_scan_extent *extent = &job->extents[e];
+            UINT64 changed = extent->changed_chunks;
+            UINT32 clean = extent->size;
+
+            /* Preserve comparison boundaries and let adjacent changed
+             * chunks share the same upload runs. */
+            while (changed)
+            {
+                UINT32 first = __builtin_ctzll(changed), next = first + 1;
+                UINT32 start = first * XS_UAV_FULL_SCAN_CHUNK, end;
+
+                while (next < 64 && (changed & (1ull << next))) ++next;
+                changed = next < 64 ? changed & (~0ull << next) : 0;
+                end = min(next * XS_UAV_FULL_SCAN_CHUNK, extent->size);
+                xs_uav_diff_and_upload_slice(dev, upload, res, extent->offset + start, extent->offset + end,
+                        job->dirty, gpu_work, batch->compare);
+                clean -= end - start;
+            }
+            if (xs_watch_count_traffic) res->dbg_watch_compared += clean;
+        }
     }
 
     batch->count = 0;
@@ -5356,7 +5442,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
             {
                 if (full_scans.count == ARRAY_SIZE(full_scans.jobs))
                     xs_uav_flush_full_scan_batch(&full_scans, dev, upload, &gpu_work);
-                full_scans.jobs[full_scans.count++] = (struct xs_uav_full_scan_job){res, &dirty_flags[i], ~(SIZE_T)0};
+                full_scans.jobs[full_scans.count++] = (struct xs_uav_full_scan_job){.res = res, .dirty = &dirty_flags[i]};
                 full_scans.bytes += res->desc.Width;
             }
             else xs_uav_full_scan_buf(dev, upload, res, &dirty_flags[i], &gpu_work);

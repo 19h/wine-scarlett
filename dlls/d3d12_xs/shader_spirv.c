@@ -256,7 +256,8 @@ struct spv_ctx
     UINT32 t_fn_f32_2, t_fn_f32_3, t_fn_buf_load1, t_fn_buf_load4, t_fn_buf_store;
     UINT32 t_fn_img_load, t_fn_img_store;
     UINT32 fn_mul_legacy, fn_min_f32, fn_max_f32, fn_med3_f32;
-    UINT32 fn_buf_load1[2], fn_buf_load4[2], fn_buf_store[2]; /* [0]=SRV/normal, [1]=UAV/d16 */
+    UINT32 fn_buf_load1[2][2]; /* [SRV or UAV][32-bit or D16 result] */
+    UINT32 fn_buf_load4[2], fn_buf_store[2]; /* [0]=SRV/normal, [1]=UAV/d16 */
     UINT32 fn_img_load[2][8], fn_img_store[2][8]; /* [is_uav][eff_dim], [is_d16][eff_dim] */
 
     /* Core cached types */
@@ -3807,10 +3808,11 @@ static UINT32 emit_typed_buffer_slot(struct spv_ctx *c, UINT32 primary, UINT32 m
 /* Hardware typed-buffer twin 1-channel load helper for MUBUF buffer_load_format_x / d16_x:
  *   signature: (heap_idx, elem_idx, byte_off, slot_meta) -> u32
  *   tclass = slot_meta >> 30: 0=raw (host_idx at byte_off>>2), 1=FLOAT/UNORM/SNORM/SRGB, 2=UINT, 3=SINT (twin at elem_idx). */
-static UINT32 ensure_fn_buf_load1(struct spv_ctx *c, bool is_uav)
+static UINT32 ensure_fn_buf_load1(struct spv_ctx *c, bool is_uav, bool d16)
 {
-    UINT32 idx = is_uav ? 1u : 0u;
-    if (!c->fn_buf_load1[idx])
+    UINT32 *cached = &c->fn_buf_load1[is_uav][d16];
+
+    if (!*cached)
     {
         struct spv_buf saved;
         UINT32 fn, p_heap, p_elem, p_bo, p_meta, lbl_entry, lbl_m;
@@ -3964,14 +3966,25 @@ static UINT32 ensure_fn_buf_load1(struct spv_ctx *c, bool is_uav)
             spv_put(&c->sec_body, r_i); spv_put(&c->sec_body, lbl_i);
         }
 
+        /* Keep the same packing operation after merging the format paths. */
+        if (d16)
+        {
+            UINT32 is_float = emit_binop(c, SpvOpIEqual, c->t_bool, tclass, const_u32(c, XS_TCLASS_FLOAT));
+            UINT32 value = emit_bitcast(c, c->t_f32, res);
+            UINT32 mask = const_u32(c, 0xffffu);
+            UINT32 pk_f = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, pack_f16x2(c, value, const_f32_bits(c, 0)), mask);
+            UINT32 pk_i = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, res, mask);
+
+            res = emit_triop(c, SpvOpSelect, c->t_u32, is_float, pk_f, pk_i);
+        }
         spv_op(&c->sec_body, SpvOpReturnValue, 2); spv_put(&c->sec_body, res);
         spv_op(&c->sec_body, SpvOpFunctionEnd, 1);
 
         c->sec_funcs = c->sec_body;
         c->sec_body = saved;
-        c->fn_buf_load1[idx] = fn;
+        *cached = fn;
     }
-    return c->fn_buf_load1[idx];
+    return *cached;
 }
 
 /* Hardware typed-buffer twin 4-channel load helper for MUBUF buffer_load_format_{xy,xyz,xyzw} / d16_*:
@@ -5656,25 +5669,8 @@ static void emit_mubuf_format_load(struct spv_ctx *c, UINT8 sbase, UINT32 elem_i
     {
         UINT32 args[4], r0;
         args[0] = heap_idx; args[1] = elem_idx; args[2] = byte_off; args[3] = slot_meta;
-        r0 = emit_fn_call_n(c, c->t_u32, ensure_fn_buf_load1(c, eff_kind == PROV_HEAP_UAV), 4, args);
-        if (!is_d16)
-        {
-            wr_v_u32(c, vdata, r0);
-        }
-        else
-        {
-            UINT32 tclass = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, slot_meta, const_u32(c, 30));
-            UINT32 is_flt = emit_binop(c, SpvOpIEqual, c->t_bool, tclass, const_u32(c, XS_TCLASS_FLOAT));
-            UINT32 f0 = emit_bitcast(c, c->t_f32, r0);
-            UINT32 v2 = alloc_id(c), pk_f, pk_u;
-            spv_op(&c->sec_body, SpvOpCompositeConstruct, 5);
-            spv_put(&c->sec_body, c->t_v2f32); spv_put(&c->sec_body, v2);
-            spv_put(&c->sec_body, f0); spv_put(&c->sec_body, const_f32_bits(c, 0u));
-            pk_f = emit_binop(c, SpvOpBitwiseAnd, c->t_u32,
-                    emit_glsl1(c, GLSLstd450PackHalf2x16, c->t_u32, v2), const_u32(c, 0xffffu));
-            pk_u = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, r0, const_u32(c, 0xffffu));
-            wr_v_u32(c, vdata, emit_triop(c, SpvOpSelect, c->t_u32, is_flt, pk_f, pk_u));
-        }
+        r0 = emit_fn_call_n(c, c->t_u32, ensure_fn_buf_load1(c, eff_kind == PROV_HEAP_UAV, is_d16), 4, args);
+        wr_v_u32(c, vdata, r0);
         return;
     }
 
@@ -12118,7 +12114,7 @@ static UINT32 emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in, UINT3
                             else
                             {
                                 UINT32 args[4] = {slot, idx, bo, meta};
-                                vals[k] = emit_fn_call_n(c, c->t_u32, ensure_fn_buf_load1(c, false), 4, args);
+                                vals[k] = emit_fn_call_n(c, c->t_u32, ensure_fn_buf_load1(c, false, false), 4, args);
                             }
                         }
                     }

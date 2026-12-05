@@ -1476,6 +1476,20 @@ static void vkd3d_vk_descriptor_pool_array_destroy_pools(struct vkd3d_vk_descrip
 }
 
 /* Command buffers */
+/* A closed list can outlive its allocator. Keep only the published
+ * generation alive so it cannot submit a recycled command buffer. */
+struct d3d12_command_allocator_state
+{
+    uint32_t refcount;
+    uint64_t generation;
+};
+
+static void d3d12_command_allocator_state_release(struct d3d12_command_allocator_state *state)
+{
+    if (state && !vkd3d_atomic_decrement_u32(&state->refcount))
+        vkd3d_free(state);
+}
+
 static void d3d12_command_list_mark_as_invalid(struct d3d12_command_list *list,
         const char *message, ...)
 {
@@ -1488,7 +1502,7 @@ static void d3d12_command_list_mark_as_invalid(struct d3d12_command_list *list,
     list->is_valid = false;
 }
 
-static HRESULT d3d12_command_list_begin_command_buffer(struct d3d12_command_list *list)
+static HRESULT d3d12_command_list_begin_command_buffer(struct d3d12_command_list *list, VkCommandBuffer buffer)
 {
     struct d3d12_device *device = list->device;
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
@@ -1503,12 +1517,13 @@ static HRESULT d3d12_command_list_begin_command_buffer(struct d3d12_command_list
     begin_info.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
     begin_info.pInheritanceInfo = NULL;
 
-    if ((vr = VK_CALL(vkBeginCommandBuffer(list->vk_command_buffer, &begin_info))) < 0)
+    if ((vr = VK_CALL(vkBeginCommandBuffer(buffer, &begin_info))) < 0)
     {
         WARN("Failed to begin command buffer, vr %d.\n", vr);
         return hresult_from_vk_result(vr);
     }
 
+    list->vk_command_buffer = buffer;
     list->is_recording = true;
     list->is_valid = true;
 
@@ -1520,8 +1535,8 @@ static HRESULT d3d12_command_allocator_allocate_command_buffer(struct d3d12_comm
 {
     struct d3d12_device *device = allocator->device;
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
-    VkCommandBufferAllocateInfo command_buffer_info;
-    VkResult vr;
+    size_t index = allocator->recorded_command_buffer_count;
+    VkCommandBuffer buffer;
     HRESULT hr;
 
     TRACE("allocator %p, list %p.\n", allocator, list);
@@ -1532,38 +1547,41 @@ static HRESULT d3d12_command_allocator_allocate_command_buffer(struct d3d12_comm
         return E_INVALIDARG;
     }
 
-    command_buffer_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    command_buffer_info.pNext = NULL;
-    command_buffer_info.commandPool = allocator->vk_command_pool;
-    command_buffer_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    command_buffer_info.commandBufferCount = 1;
-
-    if ((vr = VK_CALL(vkAllocateCommandBuffers(device->vk_device, &command_buffer_info,
-            &list->vk_command_buffer))) < 0)
+    if (index == allocator->command_buffer_count)
     {
-        WARN("Failed to allocate Vulkan command buffer, vr %d.\n", vr);
-        return hresult_from_vk_result(vr);
+        VkCommandBufferAllocateInfo command_buffer_info;
+        VkResult vr;
+
+        if (!vkd3d_array_reserve((void **)&allocator->command_buffers, &allocator->command_buffers_size,
+                index + 1, sizeof(*allocator->command_buffers)))
+            return E_OUTOFMEMORY;
+
+        command_buffer_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        command_buffer_info.pNext = NULL;
+        command_buffer_info.commandPool = allocator->vk_command_pool;
+        command_buffer_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        command_buffer_info.commandBufferCount = 1;
+
+        if ((vr = VK_CALL(vkAllocateCommandBuffers(device->vk_device, &command_buffer_info,
+                &allocator->command_buffers[index]))) < 0)
+        {
+            WARN("Failed to allocate Vulkan command buffer, vr %d.\n", vr);
+            return hresult_from_vk_result(vr);
+        }
+        ++allocator->command_buffer_count;
     }
 
-    list->vk_queue_flags = allocator->vk_queue_flags;
-
-    if (FAILED(hr = d3d12_command_list_begin_command_buffer(list)))
+    buffer = allocator->command_buffers[index];
+    if (FAILED(hr = d3d12_command_list_begin_command_buffer(list, buffer)))
     {
-        VK_CALL(vkFreeCommandBuffers(device->vk_device, allocator->vk_command_pool,
-                1, &list->vk_command_buffer));
+        VK_CALL(vkFreeCommandBuffers(device->vk_device, allocator->vk_command_pool, 1, &buffer));
+        --allocator->command_buffer_count;
+        allocator->command_buffers[index] = allocator->command_buffers[allocator->command_buffer_count];
         return hr;
     }
 
-    if (!vkd3d_array_reserve((void **)&allocator->command_buffers, &allocator->command_buffers_size,
-            allocator->command_buffer_count + 1, sizeof(*allocator->command_buffers)))
-    {
-        WARN("Failed to add command buffer.\n");
-        VK_CALL(vkFreeCommandBuffers(device->vk_device, allocator->vk_command_pool,
-                1, &list->vk_command_buffer));
-        return E_OUTOFMEMORY;
-    }
-    allocator->command_buffers[allocator->command_buffer_count++] = list->vk_command_buffer;
-
+    ++allocator->recorded_command_buffer_count;
+    list->vk_queue_flags = allocator->vk_queue_flags;
     allocator->current_command_list = list;
 
     return S_OK;
@@ -1965,6 +1983,8 @@ static ULONG STDMETHODCALLTYPE d3d12_command_allocator_Release(ID3D12CommandAllo
         if (allocator->current_command_list)
             d3d12_command_list_allocator_destroyed(allocator->current_command_list);
 
+        vkd3d_atomic_increment_u64(&allocator->state->generation);
+        d3d12_command_allocator_state_release(allocator->state);
         d3d12_command_allocator_free_resources(allocator, false);
         vkd3d_vk_descriptor_pool_array_cleanup(&allocator->mesh_batch_pools);
         vkd3d_free(allocator->transfer_buffers);
@@ -2041,6 +2061,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_command_allocator_GetDevice(ID3D12Command
 
 static HRESULT STDMETHODCALLTYPE d3d12_command_allocator_Reset(ID3D12CommandAllocator *iface)
 {
+    enum { MAX_RETAINED_COMMAND_BUFFERS = 64 };
     struct d3d12_command_allocator *allocator = impl_from_ID3D12CommandAllocator(iface);
     const struct vkd3d_vk_device_procs *vk_procs;
     struct d3d12_command_list *list;
@@ -2063,20 +2084,23 @@ static HRESULT STDMETHODCALLTYPE d3d12_command_allocator_Reset(ID3D12CommandAllo
     device = allocator->device;
     vk_procs = &device->vk_procs;
 
-    d3d12_command_allocator_free_resources(allocator, true);
-    if (allocator->command_buffer_count)
-    {
-        VK_CALL(vkFreeCommandBuffers(device->vk_device, allocator->vk_command_pool,
-                allocator->command_buffer_count, allocator->command_buffers));
-        allocator->command_buffer_count = 0;
-    }
-
     /* The intent here is to recycle memory, so do not use RELEASE_RESOURCES_BIT here. */
     if ((vr = VK_CALL(vkResetCommandPool(device->vk_device, allocator->vk_command_pool, 0))))
     {
         WARN("Resetting command pool failed, vr %d.\n", vr);
         return hresult_from_vk_result(vr);
     }
+
+    vkd3d_atomic_increment_u64(&allocator->state->generation);
+    allocator->recorded_command_buffer_count = 0;
+    if (allocator->command_buffer_count > MAX_RETAINED_COMMAND_BUFFERS)
+    {
+        VK_CALL(vkFreeCommandBuffers(device->vk_device, allocator->vk_command_pool,
+                allocator->command_buffer_count - MAX_RETAINED_COMMAND_BUFFERS,
+                allocator->command_buffers + MAX_RETAINED_COMMAND_BUFFERS));
+        allocator->command_buffer_count = MAX_RETAINED_COMMAND_BUFFERS;
+    }
+    d3d12_command_allocator_free_resources(allocator, true);
 
     return S_OK;
 }
@@ -2136,6 +2160,13 @@ static HRESULT d3d12_command_allocator_init(struct d3d12_command_allocator *allo
     if (FAILED(hr = vkd3d_private_store_init(&allocator->private_store)))
         return hr;
 
+    if (!(allocator->state = vkd3d_calloc(1, sizeof(*allocator->state))))
+    {
+        vkd3d_private_store_destroy(&allocator->private_store);
+        return E_OUTOFMEMORY;
+    }
+    allocator->state->refcount = 1;
+
     if (!(queue = d3d12_device_get_vkd3d_queue(device, type)))
         queue = device->direct_queue;
 
@@ -2157,6 +2188,7 @@ static HRESULT d3d12_command_allocator_init(struct d3d12_command_allocator *allo
             &allocator->vk_command_pool))) < 0)
     {
         WARN("Failed to create Vulkan command pool, vr %d.\n", vr);
+        d3d12_command_allocator_state_release(allocator->state);
         vkd3d_private_store_destroy(&allocator->private_store);
         return hresult_from_vk_result(vr);
     }
@@ -2200,6 +2232,7 @@ static HRESULT d3d12_command_allocator_init(struct d3d12_command_allocator *allo
     allocator->command_buffers = NULL;
     allocator->command_buffers_size = 0;
     allocator->command_buffer_count = 0;
+    allocator->recorded_command_buffer_count = 0;
 
     allocator->current_command_list = NULL;
 
@@ -2680,6 +2713,7 @@ static ULONG STDMETHODCALLTYPE d3d12_command_list_Release(ID3D12GraphicsCommandL
         /* When command pool is destroyed, all command buffers are implicitly freed. */
         if (list->allocator)
             d3d12_command_allocator_remove_command_list(list->allocator, list);
+        d3d12_command_allocator_state_release(list->allocator_state);
 
         vkd3d_pipeline_bindings_cleanup(&list->pipeline_bindings[VKD3D_PIPELINE_BIND_POINT_COMPUTE]);
         vkd3d_pipeline_bindings_cleanup(&list->pipeline_bindings[VKD3D_PIPELINE_BIND_POINT_GRAPHICS]);
@@ -7574,6 +7608,13 @@ HRESULT d3d12_command_list_reset(struct d3d12_command_list *list, ID3D12CommandA
     if (SUCCEEDED(hr = d3d12_command_allocator_allocate_command_buffer(allocator, list)))
     {
         list->allocator = allocator;
+        if (list->allocator_state != allocator->state)
+        {
+            d3d12_command_allocator_state_release(list->allocator_state);
+            list->allocator_state = allocator->state;
+            vkd3d_atomic_increment_u32(&list->allocator_state->refcount);
+        }
+        list->allocator_generation = __atomic_load_n(&allocator->state->generation, __ATOMIC_ACQUIRE);
         d3d12_command_list_reset_state(list, initial_pipeline_state);
     }
 
@@ -8030,6 +8071,14 @@ static HRESULT d3d12_command_queue_enqueue_execute(struct d3d12_command_queue *q
         {
             d3d12_device_mark_as_removed(queue->device, DXGI_ERROR_INVALID_CALL,
                     "Command list %p is in recording state.", command_lists[i]);
+            vkd3d_free(buffers);
+            return DXGI_ERROR_INVALID_CALL;
+        }
+        if (cmd_list->allocator_state && cmd_list->allocator_generation
+                != __atomic_load_n(&cmd_list->allocator_state->generation, __ATOMIC_ACQUIRE))
+        {
+            d3d12_device_mark_as_removed(queue->device, DXGI_ERROR_INVALID_CALL,
+                    "Command list %p was invalidated by its allocator.", command_lists[i]);
             vkd3d_free(buffers);
             return DXGI_ERROR_INVALID_CALL;
         }

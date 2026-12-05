@@ -1306,8 +1306,10 @@ struct d3d12_command_allocator
     VkCommandBuffer *command_buffers;
     size_t command_buffers_size;
     size_t command_buffer_count;
+    size_t recorded_command_buffer_count;
 
     struct d3d12_command_list *current_command_list;
+    struct d3d12_command_allocator_state *state;
     struct d3d12_device *device;
 
     struct vkd3d_private_store private_store;
@@ -1430,6 +1432,8 @@ struct d3d12_command_list
     struct d3d12_pipeline_state *state;
 
     struct d3d12_command_allocator *allocator;
+    struct d3d12_command_allocator_state *allocator_state;
+    uint64_t allocator_generation;
     struct d3d12_device *device;
 
     VkBuffer so_counter_buffers[D3D12_SO_BUFFER_SLOT_COUNT];

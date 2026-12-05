@@ -435,6 +435,89 @@ static int test_frame_view(graphics_call call)
     return 0;
 }
 
+static int test_refresh_frame_view(graphics_call call)
+{
+    enum { REGION = 2 * 1024 * 1024 };
+    struct
+    {
+        UINT32 frame_size, frame_count, flags, reserved;
+        struct gameos_physical_tile tiles[3];
+    } snapshot = {0};
+    struct
+    {
+        UINT64 retired_cookie;
+        UINT32 count, reserved;
+        struct gameos_physical_tile_change changes[3];
+    } result = {0};
+    const SIZE_T header = offsetof(struct gameos_physical_tile_changes, changes);
+    BYTE *data, *view, *pool;
+    struct gameos_physical_alias lease = {0}, retired = {0};
+    ULONG_PTR count = 4, frames[4], permuted[2];
+    UINT64 cookie;
+    UINT32 i;
+
+    CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &count, frames) && count == 4);
+    CHECK((data = VirtualAlloc(NULL, 3 * REGION, MEM_RESERVE | MEM_PHYSICAL, PAGE_READWRITE)));
+    view = (BYTE *)(((UINT_PTR)data + 2 * REGION - 1) & ~(REGION - 1)) - FRAME_BYTES;
+    CHECK(MapUserPhysicalPages(view, 2, frames));
+    view[0] = 0x11;
+    view[FRAME_BYTES] = 0x22;
+    lease.address = (UINT_PTR)view;
+    lease.size = 3 * FRAME_BYTES;
+    CHECK(!call(GAMEOS_ACQUIRE_PHYSICAL_TILES_BY_FRAME, &lease, sizeof(lease), &snapshot, sizeof(snapshot)));
+    CHECK(snapshot.tiles[0].frame == frames[0] / 16 && snapshot.tiles[1].frame == frames[1] / 16);
+    CHECK(!snapshot.tiles[2].frame);
+    cookie = lease.cookie;
+    pool = (BYTE *)(UINT_PTR)lease.base;
+
+    CHECK(VirtualAlloc(view + 2 * FRAME_BYTES, 4096, MEM_COMMIT, PAGE_READWRITE) == view + 2 * FRAME_BYTES);
+    CHECK(call(GAMEOS_REFRESH_PHYSICAL_TILES_BY_FRAME, &lease, sizeof(lease), &result, sizeof(result))
+            == STATUS_NOT_MAPPED_VIEW);
+    CHECK(!result.count && !result.retired_cookie && lease.cookie == cookie);
+    CHECK(VirtualFree(view + 2 * FRAME_BYTES, 4096, MEM_DECOMMIT));
+    CHECK(!call(GAMEOS_REFRESH_PHYSICAL_TILES_BY_FRAME, &lease, sizeof(lease), &result, sizeof(result)));
+    CHECK(!result.count && !result.retired_cookie);
+
+    CHECK(MapUserPhysicalPages(view, 2, frames + 2));
+    CHECK(call(GAMEOS_REFRESH_PHYSICAL_TILES_BY_FRAME, &lease, sizeof(lease), &result,
+            header + sizeof(*result.changes)) == STATUS_BUFFER_TOO_SMALL);
+    CHECK(!result.count && !result.retired_cookie && lease.cookie == cookie);
+    CHECK(alias_call(call, GAMEOS_CHECK_PHYSICAL_ALIAS, &lease) == STATUS_NOT_MAPPED_VIEW);
+    CHECK(!call(GAMEOS_REFRESH_PHYSICAL_TILES_BY_FRAME, &lease, sizeof(lease), &result, sizeof(result)));
+    CHECK(result.count == 2 && result.retired_cookie && lease.cookie == cookie);
+    for (i = 0; i < result.count; ++i)
+        CHECK(result.changes[i].index == i && result.changes[i].tile.frame == frames[i + 2] / 16);
+    retired.cookie = result.retired_cookie;
+    CHECK(!alias_call(call, GAMEOS_CHECK_PHYSICAL_ALIAS, &lease));
+    count = 2;
+    CHECK(FreeUserPhysicalPages(GetCurrentProcess(), &count, frames) && count == 2);
+    for (i = 0; i < count; ++i)
+        CHECK(pool[frames[i] / 16 * FRAME_BYTES] == (i + 1) * 0x11);
+    CHECK(!alias_call(call, GAMEOS_RELEASE_PHYSICAL_ALIAS, &retired));
+    for (i = 0; i < count; ++i)
+        CHECK(!pool[frames[i] / 16 * FRAME_BYTES]);
+
+    permuted[0] = frames[3];
+    permuted[1] = frames[2];
+    CHECK(MapUserPhysicalPages(view, 2, permuted));
+    CHECK(!call(GAMEOS_REFRESH_PHYSICAL_TILES_BY_FRAME, &lease, sizeof(lease), &result, sizeof(result)));
+    CHECK(result.count == 2 && result.retired_cookie && result.changes[0].tile.frame == frames[3] / 16);
+    retired.cookie = result.retired_cookie;
+    CHECK(!alias_call(call, GAMEOS_RELEASE_PHYSICAL_ALIAS, &retired));
+    CHECK(VirtualFree(view + 4096, 4096, MEM_DECOMMIT));
+    CHECK(!call(GAMEOS_REFRESH_PHYSICAL_TILES_BY_FRAME, &lease, sizeof(lease), &result, sizeof(result)));
+    CHECK(result.count == 1 && !result.retired_cookie && result.changes[0].index == 0
+            && result.changes[0].tile.frame == frames[3] / 16 && result.changes[0].tile.pages == 0xfffd);
+    CHECK(MapUserPhysicalPages(view, 1, permuted));
+    CHECK(!call(GAMEOS_REFRESH_PHYSICAL_TILES_BY_FRAME, &lease, sizeof(lease), &result, sizeof(result)));
+    CHECK(result.count == 1 && !result.retired_cookie && result.changes[0].tile.pages == 0xffff);
+    CHECK(!alias_call(call, GAMEOS_RELEASE_PHYSICAL_ALIAS, &lease));
+    CHECK(VirtualFree(data, 0, MEM_RELEASE));
+    CHECK(FreeUserPhysicalPages(GetCurrentProcess(), &count, frames + 2));
+    puts("Verified sparse refresh across regions, transactional fallback, holes and retired pins");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     graphics_call call = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
@@ -449,6 +532,7 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "--watch-layout")) return test_watch_layout(call);
     if (argc == 2 && !strcmp(argv[1], "--alias-index")) return test_alias_index(call);
     if (argc == 2 && !strcmp(argv[1], "--frame-view")) return test_frame_view(call);
+    if (argc == 2 && !strcmp(argv[1], "--refresh-frame-view")) return test_refresh_frame_view(call);
     mapping = VirtualAlloc(NULL, 2 * FRAME_BYTES, MEM_RESERVE, PAGE_READWRITE);
     other = VirtualAlloc(NULL, FRAME_BYTES, MEM_RESERVE, PAGE_READWRITE);
     CHECK(mapping && other);

@@ -7774,49 +7774,82 @@ static UINT64 phys_frame_allocation_locked( UINT32 frame )
     return phys_pool.allocations[frame];
 }
 
+static BOOL phys_read_alias_tile_locked( const struct phys_alias *alias, UINT_PTR frame,
+        struct gameos_physical_tile *tile, BOOL *has_holes )
+{
+    const UINT_PTR end = alias->address + alias->size;
+    const struct phys_va_entry *entry = phys_va_slot_locked( frame >> page_shift );
+    unsigned int lo = (max( frame, alias->address ) - frame) >> page_shift;
+    unsigned int hi = (min( end - frame, phys_pool.frame_size ) + page_mask) >> page_shift;
+    unsigned int mask = (1u << hi) - (1u << lo);
+    unsigned int pages = entry && entry->key ? entry->valid_pages & mask : 0;
+    unsigned int missing = mask & ~pages;
+
+    if (missing)
+    {
+        if (!alias->mixed) return FALSE;
+        *has_holes = TRUE;
+        /* Only uncommitted pages can become sparse holes. */
+        while (missing)
+        {
+            unsigned int page = __builtin_ctz( missing );
+            if (get_page_vprot( (void *)(frame + page * page_size) ) & VPROT_COMMITTED) return FALSE;
+            missing &= missing - 1;
+        }
+    }
+    if (pages)
+    {
+        tile->frame = entry->pfn / (phys_pool.frame_size / page_size);
+        tile->pages = entry->valid_pages;
+        if (!(tile->allocation = phys_frame_allocation_locked( tile->frame ))) return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL phys_alias_can_skip_regions_locked( const struct phys_alias *alias )
+{
+    return !phys_pool.va_map_overflow && alias->mapping_generation >= phys_pool.alias_global_generation
+            && (!alias->has_holes || alias->protection_generation == vprot_gen);
+}
+
+/* Return the count of frames left in a known unchanged region. Region hash
+ * collisions can only cause extra checks. The caller holds virtual_mutex. */
+static SIZE_T phys_alias_clean_frames_locked( const struct phys_alias *alias, UINT_PTR frame, SIZE_T remaining )
+{
+    const UINT_PTR mask = ((UINT_PTR)1 << GAMEOS_ALIAS_REGION_SHIFT) - 1;
+    UINT32 slot = phys_alias_region_slot( frame >> GAMEOS_ALIAS_REGION_SHIFT );
+
+    if (phys_pool.alias_regions[slot] > alias->mapping_generation) return 0;
+    return min( remaining, ((mask + 1) - (frame & mask)) / phys_pool.frame_size );
+}
+
 static BOOL phys_alias_frames_locked( struct phys_alias *alias, BOOL check )
 {
-    SIZE_T frame_size = phys_pool.frame_size, i;
-    UINT_PTR frame = alias->address & ~(frame_size - 1), end = alias->address + alias->size;
-    BOOL has_holes = FALSE;
+    SIZE_T frame_size = phys_pool.frame_size, i = 0;
+    UINT_PTR first = alias->address & ~(frame_size - 1);
+    BOOL has_holes = FALSE, skip_regions = check && phys_alias_can_skip_regions_locked( alias );
 
-    for (i = 0; i < alias->count; ++i, frame += frame_size)
+    while (i < alias->count)
     {
-        struct phys_va_entry *entry = phys_va_slot_locked( frame >> page_shift );
-        unsigned int lo = (max( frame, alias->address ) - frame) >> page_shift;
-        unsigned int hi = (min( end - frame, frame_size ) + page_mask) >> page_shift;
-        unsigned int mask = (1u << hi) - (1u << lo);
+        UINT_PTR frame = first + i * frame_size;
+        SIZE_T clean = skip_regions ? phys_alias_clean_frames_locked( alias, frame, alias->count - i ) : 0;
         struct gameos_physical_tile tile = {0};
-        unsigned int pages = entry && entry->key ? entry->valid_pages & mask : 0;
-        unsigned int missing = mask & ~pages;
 
-        if (missing)
+        if (clean)
         {
-            if (!alias->mixed) return FALSE;
-            has_holes = TRUE;
-            /* An ordinary committed page needs the private-memory path.
-             * Only genuinely uncommitted pages can become sparse holes. */
-            while (missing)
-            {
-                unsigned int page = __builtin_ctz( missing );
-                if (get_page_vprot( (void *)(frame + page * page_size) ) & VPROT_COMMITTED) return FALSE;
-                missing &= missing - 1;
-            }
+            i += clean;
+            continue;
         }
-        if (pages)
-        {
-            tile.frame = entry->pfn / (frame_size / page_size);
-            tile.pages = entry->valid_pages;
-            if (!(tile.allocation = phys_frame_allocation_locked( tile.frame ))) return FALSE;
-        }
+        if (!phys_read_alias_tile_locked( alias, frame, &tile, &has_holes )) return FALSE;
         if (check)
         {
             if (alias->tiles[i].frame != tile.frame || alias->tiles[i].allocation != tile.allocation
                     || (alias->mixed && alias->tiles[i].pages != tile.pages)) return FALSE;
         }
         else alias->tiles[i] = tile;
+        ++i;
     }
-    alias->has_holes = has_holes;
+    if (!check || !skip_regions) alias->has_holes = has_holes;
     return TRUE;
 }
 
@@ -7872,6 +7905,7 @@ static BOOL phys_batch_mappings_unchanged_locked( const struct gameos_physical_a
 
 static NTSTATUS check_phys_alias_locked( struct phys_alias *alias )
 {
+    if (!alias->size) return STATUS_INVALID_PARAMETER;
     if (((alias->mapping_generation != phys_pool.mapping_generation && !phys_alias_mappings_unchanged_locked( alias ))
             || (alias->has_holes && alias->protection_generation != vprot_gen))
             && !phys_alias_frames_locked( alias, TRUE )) return STATUS_NOT_MAPPED_VIEW;
@@ -7954,6 +7988,78 @@ static void release_phys_alias_locked( struct phys_alias *alias )
 
 static NTSTATUS ensure_phys_pool_locked(void);
 
+static void insert_phys_alias_locked( struct phys_alias *alias )
+{
+    do
+        alias->cookie = ++phys_pool.next_cookie;
+    while (!alias->cookie || wine_rb_put( &phys_pool.aliases, &alias->cookie, &alias->entry ));
+}
+
+static NTSTATUS refresh_phys_alias_locked( struct phys_alias *alias,
+        struct gameos_physical_tile_changes *output, ULONG size )
+{
+    const SIZE_T header = offsetof( struct gameos_physical_tile_changes, changes );
+    const SIZE_T frame_size = phys_pool.frame_size;
+    const UINT_PTR first = alias->address & ~(frame_size - 1);
+    BOOL skip_regions, has_holes = alias->has_holes;
+    struct phys_alias *retired;
+    UINT32 i = 0, count = 0, capacity;
+
+    if (!output || size < header || (size - header) % sizeof(*output->changes)) return STATUS_INVALID_PARAMETER;
+    if (!alias->size || !alias->mixed || alias->base) return STATUS_INVALID_PARAMETER;
+    output->retired_cookie = output->count = output->reserved = 0;
+    capacity = (size - header) / sizeof(*output->changes);
+    skip_regions = phys_alias_can_skip_regions_locked( alias );
+    while (i < alias->count)
+    {
+        UINT_PTR frame = first + i * frame_size;
+        SIZE_T clean = skip_regions ? phys_alias_clean_frames_locked( alias, frame, alias->count - i ) : 0;
+        struct gameos_physical_tile tile = {0};
+
+        if (clean)
+        {
+            i += clean;
+            continue;
+        }
+        if (!phys_read_alias_tile_locked( alias, frame, &tile, &has_holes )) return STATUS_NOT_MAPPED_VIEW;
+        if (memcmp( &tile, &alias->tiles[i], sizeof(tile) ))
+        {
+            if (count == capacity) return STATUS_BUFFER_TOO_SMALL;
+            output->changes[count++] = (struct gameos_physical_tile_change){i, 0, tile};
+        }
+        ++i;
+    }
+    if (count)
+    {
+        if (!(retired = calloc( 1, sizeof(*retired) + count * sizeof(*retired->tiles) ))) return STATUS_NO_MEMORY;
+        for (i = 0; i < count; ++i)
+        {
+            const struct gameos_physical_tile_change *change = &output->changes[i];
+            struct gameos_physical_tile *old = &alias->tiles[change->index];
+            UINT32 frame = change->tile.frame;
+
+            if (old->frame != frame)
+            {
+                if (old->frame) retired->tiles[retired->count++] = *old;
+                if (frame && !phys_pool.pins[frame]++)
+                    phys_note_frame_writes_locked( frame, (1u << (frame_size / page_size)) - 1 );
+            }
+            *old = change->tile;
+        }
+        if (retired->count)
+        {
+            insert_phys_alias_locked( retired );
+            output->retired_cookie = retired->cookie;
+        }
+        else free( retired );
+    }
+    alias->has_holes = has_holes;
+    alias->mapping_generation = phys_pool.mapping_generation;
+    alias->protection_generation = vprot_gen;
+    output->count = count;
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args, void *map, ULONG map_size )
 {
     BOOL by_frame = op == GAMEOS_ACQUIRE_PHYSICAL_TILES_BY_FRAME;
@@ -7990,6 +8096,8 @@ NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args, vo
         alias = WINE_RB_ENTRY_VALUE( entry, struct phys_alias, entry );
         if (op == GAMEOS_CHECK_PHYSICAL_ALIAS)
             status = check_phys_alias_locked( alias );
+        else if (op == GAMEOS_REFRESH_PHYSICAL_TILES_BY_FRAME)
+            status = refresh_phys_alias_locked( alias, map, map_size );
         else
         {
             wine_rb_remove( &phys_pool.aliases, &alias->entry );
@@ -8103,9 +8211,7 @@ NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args, vo
     }
     alias->mapping_generation = phys_pool.mapping_generation;
     alias->protection_generation = vprot_gen;
-    do
-        alias->cookie = ++phys_pool.next_cookie;
-    while (!alias->cookie || wine_rb_put( &phys_pool.aliases, &alias->cookie, &alias->entry ));
+    insert_phys_alias_locked( alias );
     args->base = (UINT_PTR)(by_frame ? phys_pool.frame_view : alias->base);
     args->mapped_size = by_frame ? phys_pool.total_pages * frame_size : size;
     args->offset = address & (frame_size - 1);

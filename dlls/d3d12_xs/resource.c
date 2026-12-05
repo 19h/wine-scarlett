@@ -6084,8 +6084,6 @@ static UINT64 xs_get_texture_upload_footprint(struct xs_device *dev, const D3D12
     return fp->row_size;
 }
 
-#define XS_TEXTURE_PACK_WORKERS 4u
-
 typedef HRESULT (__cdecl *xs_copy_texture_uploads_fn)(ID3D12GraphicsCommandList *, UINT,
         const struct vkd3d_texture_upload_region *);
 typedef HRESULT (__cdecl *xs_copy_texture_upload_rows_fn)(ID3D12GraphicsCommandList *, UINT,
@@ -6125,7 +6123,7 @@ struct xs_texture_pack
     xg_copy_texture_band_fn copy_band;
     SRWLOCK reserve_lock;
     UINT32 count;
-    LONG next;
+    LONG next, next_worker;
 };
 
 static bool xs_reserve_texture_upload(struct xs_device *dev, struct xs_texture_upload *job)
@@ -6169,30 +6167,30 @@ static bool xs_pack_texture_rows(xg_copy_texture_rows_fn copy_rows, struct xs_te
     return copied;
 }
 
-static bool xs_reserve_texture_snapshot(BYTE **snapshot, SIZE_T *capacity, SIZE_T bytes)
+static bool xs_reserve_texture_snapshot(struct xs_texture_snapshot *snapshot, SIZE_T bytes)
 {
-    if (*capacity < bytes)
+    if (snapshot->capacity < bytes)
     {
-        BYTE *next = *snapshot ? HeapReAlloc(GetProcessHeap(), 0, *snapshot, bytes)
+        BYTE *next = snapshot->data ? HeapReAlloc(GetProcessHeap(), 0, snapshot->data, bytes)
                 : HeapAlloc(GetProcessHeap(), 0, bytes);
 
         if (!next) return false;
-        *snapshot = next;
-        *capacity = bytes;
+        snapshot->data = next;
+        snapshot->capacity = bytes;
     }
     return true;
 }
 
 static bool xs_pack_texture_span(xs_copy_texture_span_fn copy_span, struct xs_texture_upload *job,
-        BYTE **snapshot, SIZE_T *capacity)
+        struct xs_texture_snapshot *snapshot)
 {
     const BYTE *src = (const BYTE *)job->res->cpu_ptr + job->src_offset;
 
-    if (!xs_reserve_texture_snapshot(snapshot, capacity, job->src_size)) return false;
+    if (!xs_reserve_texture_snapshot(snapshot, job->src_size)) return false;
     /* Detile the same immutable bytes the digest describes. A later guest
      * write can only affect the next comparison, including through an alias. */
-    if (!xs_hash128_guarded(*snapshot, src, job->src_size, &job->digest)) return false;
-    if (FAILED(copy_span(job->res->xg_comp, job->mapped, job->sub, *snapshot, job->src_offset,
+    if (!xs_hash128_guarded(snapshot->data, src, job->src_size, &job->digest)) return false;
+    if (FAILED(copy_span(job->res->xg_comp, job->mapped, job->sub, snapshot->data, job->src_offset,
             job->src_size, job->footprint.Footprint.RowPitch, job->rows)))
     {
         job->source->unsupported = true;
@@ -6251,7 +6249,7 @@ static struct xs_texture_band_history *xs_texture_bands(struct xs_texture_pack *
 }
 
 static bool xs_pack_texture_bands(struct xs_texture_pack *pack, struct xs_texture_upload *job,
-        const struct xs_texture_band_history *bands, BYTE **snapshot, SIZE_T *capacity)
+        const struct xs_texture_band_history *bands, struct xs_texture_snapshot *snapshot)
 {
     const BYTE *src = (const BYTE *)job->res->cpu_ptr + job->src_offset;
     UINT32 all_bands = (1u << bands->count) - 1, changed = all_bands;
@@ -6326,17 +6324,17 @@ static bool xs_pack_texture_bands(struct xs_texture_pack *pack, struct xs_textur
 
             next = min(span->end, first + per_snapshot);
             bytes = min(next * bands->pitch, job->src_size) - offset;
-            if (!xs_reserve_texture_snapshot(snapshot, capacity, bytes)) return false;
+            if (!xs_reserve_texture_snapshot(snapshot, bytes)) return false;
             for (b = first; b < next; ++b)
             {
                 UINT64 band = b * bands->pitch;
 
-                if (!xs_hash128_guarded(*snapshot + (band - offset), src + band,
+                if (!xs_hash128_guarded(snapshot->data + (band - offset), src + band,
                         min(bands->pitch, job->src_size - band), &job->band_digests[b])) return false;
             }
             if (!xs_ensure_texture_upload(pack, job) || FAILED(pack->copy_band(job->res->xg_comp,
                     job->mapped + span->offset + (UINT64)(row - span->first * bands->rows) * row_pitch,
-                    job->sub, *snapshot, job->src_offset + offset, bytes, row_pitch, row,
+                    job->sub, snapshot->data, job->src_offset + offset, bytes, row_pitch, row,
                     min(next * bands->rows, job->rows))))
                 return false;
         }
@@ -6346,11 +6344,11 @@ static bool xs_pack_texture_bands(struct xs_texture_pack *pack, struct xs_textur
 }
 
 static bool xs_pack_texture(struct xs_texture_pack *pack, struct xs_texture_upload *job,
-        BYTE **snapshot, SIZE_T *capacity)
+        struct xs_texture_snapshot *snapshot)
 {
     struct xs_texture_band_history *bands = job->try_bands ? xs_texture_bands(pack, job) : NULL;
 
-    if (bands) return xs_pack_texture_bands(pack, job, bands, snapshot, capacity);
+    if (bands) return xs_pack_texture_bands(pack, job, bands, snapshot);
     if (!job->mapped)
     {
         const BYTE *src = (const BYTE *)job->res->cpu_ptr + job->src_offset;
@@ -6367,14 +6365,13 @@ static bool xs_pack_texture(struct xs_texture_pack *pack, struct xs_texture_uplo
     }
 
     return (job->try_delta && !job->source->unsupported
-            && xs_pack_texture_span(pack->copy_span, job, snapshot, capacity)) || xs_pack_texture_subresource(job);
+            && xs_pack_texture_span(pack->copy_span, job, snapshot)) || xs_pack_texture_subresource(job);
 }
 
 static void CALLBACK xs_detile_uploads(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
 {
     struct xs_texture_pack *pack = context;
-    BYTE *snapshot = NULL;
-    SIZE_T capacity = 0;
+    struct xs_texture_snapshot temporary = {0}, *large = NULL;
     UINT32 i;
 
     while ((i = InterlockedIncrement(&pack->next) - 1) < pack->count)
@@ -6383,11 +6380,21 @@ static void CALLBACK xs_detile_uploads(PTP_CALLBACK_INSTANCE instance, void *con
         struct xs_texture_upload *job = &pack->jobs[task->job];
 
         if (!task->end_row)
-            job->copied = xs_pack_texture(pack, job, &snapshot, &capacity);
+        {
+            struct xs_texture_snapshot *snapshot = &temporary;
+
+            if (job->try_bands && !job->try_delta)
+            {
+                /* Each worker borrows one slot until the batch joins. */
+                if (!large) large = &pack->dev->texture_upload_snapshots[InterlockedIncrement(&pack->next_worker) - 1];
+                snapshot = large;
+            }
+            job->copied = xs_pack_texture(pack, job, snapshot);
+        }
         else if (!xs_pack_texture_rows(pack->copy_rows, job, task->first_row, task->end_row))
             InterlockedExchange(&job->rows_failed, 1);
     }
-    if (snapshot) HeapFree(GetProcessHeap(), 0, snapshot);
+    if (temporary.data) HeapFree(GetProcessHeap(), 0, temporary.data);
 }
 
 static void xs_texture_upload_target(struct xs_texture_upload_batch *batch, struct xs_resource *res)

@@ -14764,6 +14764,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
         UINT32 *be_src   = HeapAlloc(GetProcessHeap(), 0, num_bbs * sizeof(*be_src));
         UINT32 *be_dst   = HeapAlloc(GetProcessHeap(), 0, num_bbs * sizeof(*be_dst));
         UINT32 num_bes = 0, b, idx = 0;
+        bool compute_forward = prog->stage == XS_STAGE_CS && !c->w64_folded;
         struct spv_cfg_ctx cfg;
 
         if (!bb_first || !bb_end || !be_src || !be_dst)
@@ -14791,6 +14792,8 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
             while (idx < num_insts && insts[idx].pc_dword < end_pc)
             {
                 const struct xs_gfx10_inst *in = &insts[idx];
+                /* Barrier blocks can synchronize invocations outside their PC guard. */
+                if (in->enc == GFX10_ENC_SOPP && in->op == 0x0au) compute_forward = false;
                 if (in->enc == GFX10_ENC_SOPP && (in->op == 0x02u || (in->op >= 0x04u && in->op <= 0x09u)))
                 {
                     INT32 tgt_pc = branch_target(in);
@@ -14831,7 +14834,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
         cfg.bb_in_prov = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)num_bbs * MAX_SGPRS * sizeof(struct sgpr_prov));
         cfg.bb_in_vcode = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)num_bbs * 4u * sizeof(UINT64));
         cfg.bb_reached = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)num_bbs * sizeof(bool));
-        cfg.forward = (prog->stage == XS_STAGE_PS || (!num_bes && prog->stage == XS_STAGE_MS && !c->lds_var))
+        cfg.forward = (compute_forward || prog->stage == XS_STAGE_PS || (!num_bes && prog->stage == XS_STAGE_MS && !c->lds_var))
                 ? cfg_find_forward_regions(&cfg) : NULL;
         if (cfg.bb_in_prov && cfg.bb_reached)
             compute_cfg_provenance(c, &cfg);

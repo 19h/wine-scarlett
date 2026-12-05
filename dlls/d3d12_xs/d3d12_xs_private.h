@@ -692,7 +692,7 @@ struct xs_device
     UINT32                va_cap;
     struct xs_va_index    va_index;
     struct xs_va_index    raw_range_index; /* protected by dev->lock */
-    bool                  raw_range_incomplete;
+    bool                  raw_range_incomplete, va_range_incomplete;
 
     /* Active descriptor heaps registry (for handle -> heap/index lookup) */
     struct xs_desc_heap **desc_heaps;

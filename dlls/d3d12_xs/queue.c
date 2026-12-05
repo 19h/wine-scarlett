@@ -1928,11 +1928,6 @@ static PFN_NtDirectGraphicsCall get_nt_direct_graphics_call(void)
     return s_fn;
 }
 
-static void mark_remapped_resources_dirty(struct xs_device *dev, UINT64 dst_va, UINT64 len_bytes)
-{
-    xs_device_mark_va_range_dirty(dev, dst_va, len_bytes);
-}
-
 static HRESULT WINAPI xs_cq_CopyPageMappingsBatchX(struct xs_cmd_queue *q, UINT bc, const void *b_ptr,
         UINT64 sp, UINT spc, UINT fl)
 {
@@ -1949,7 +1944,6 @@ static HRESULT WINAPI xs_cq_CopyPageMappingsBatchX(struct xs_cmd_queue *q, UINT 
     {
         const struct xs_page_batch *b = &batches[bi];
         UINT64 at = b->destination;
-        UINT64 batch_len = 0;
 
         if (!b->ranges || !b->count) continue;
         for (ri = 0; ri < b->count; ++ri)
@@ -1960,6 +1954,7 @@ static HRESULT WINAPI xs_cq_CopyPageMappingsBatchX(struct xs_cmd_queue *q, UINT 
             bool emit = false;
 
             if (!r->count) continue;
+            if (len > UINT64_MAX - at) break;
             if (r->kind == 0 && (UINT64)r->start + r->count <= spc)
             {
                 op.dst_va = at;
@@ -2002,22 +1997,22 @@ static HRESULT WINAPI xs_cq_CopyPageMappingsBatchX(struct xs_cmd_queue *q, UINT 
                 ops[op_cnt++] = op;
             }
             at += len;
-            batch_len += len;
         }
     }
 
     if (op_cnt)
     {
         pfn(0x001500C0u, ops, (ULONG)(op_cnt * sizeof(ops[0])), NULL, 0);
-        for (bi = 0; bi < bc; ++bi)
+        /* Invalidate the destinations sent to GameOS. Skip ranges can cover
+         * resident textures whose copies are already current. */
+        for (bi = 0; bi < op_cnt;)
         {
-            const struct xs_page_batch *b = &batches[bi];
-            UINT64 batch_len = 0;
-            if (!b->ranges || !b->count) continue;
-            for (ri = 0; ri < b->count; ++ri)
-                batch_len += (UINT64)b->ranges[ri].count * 0x10000ull;
-            if (batch_len)
-                mark_remapped_resources_dirty(q->dev, b->destination, batch_len);
+            UINT64 start = ops[bi].dst_va, end;
+
+            do
+                end = ops[bi].dst_va + ops[bi].page_count * 0x10000ull;
+            while (++bi < op_cnt && ops[bi].dst_va == end);
+            xs_device_mark_va_range_dirty(q->dev, start, end - start);
         }
     }
 

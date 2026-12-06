@@ -146,10 +146,11 @@ static HRESULT vkd3d_select_memory_type(struct d3d12_device *device, uint32_t me
 static HRESULT vkd3d_allocate_device_memory(struct d3d12_device *device,
         const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
         const VkMemoryRequirements *memory_requirements,
-        const VkMemoryDedicatedAllocateInfo *dedicated_allocate_info,
+        const VkMemoryDedicatedAllocateInfo *dedicated_allocate_info, bool buffer_address,
         VkDeviceMemory *vk_memory, uint32_t *vk_memory_type)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    VkMemoryAllocateFlagsInfo flags_info = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
     VkMemoryAllocateInfo allocate_info;
     VkResult vr;
     HRESULT hr;
@@ -159,6 +160,12 @@ static HRESULT vkd3d_allocate_device_memory(struct d3d12_device *device,
 
     allocate_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     allocate_info.pNext = dedicated_allocate_info;
+    if ((buffer_address = buffer_address && device->vk_info.indirect_copy_queues))
+    {
+        flags_info.pNext = allocate_info.pNext;
+        flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+        allocate_info.pNext = &flags_info;
+    }
     allocate_info.allocationSize = memory_requirements->size;
     if (FAILED(hr = vkd3d_select_memory_type(device, memory_requirements->memoryTypeBits,
             heap_properties, heap_flags, &allocate_info.memoryTypeIndex)))
@@ -204,9 +211,12 @@ static HRESULT vkd3d_allocate_device_memory(struct d3d12_device *device,
                     continue;
                 allocate_info.memoryTypeIndex = fi;
                 vr = VK_CALL(vkAllocateMemory(device->vk_device, &allocate_info, NULL, vk_memory));
-                if (vr < 0 && allocate_info.pNext)
+                if (vr < 0 && (buffer_address ? flags_info.pNext : allocate_info.pNext))
                 {
-                    allocate_info.pNext = NULL;
+                    if (buffer_address)
+                        flags_info.pNext = NULL;
+                    else
+                        allocate_info.pNext = NULL;
                     vr = VK_CALL(vkAllocateMemory(device->vk_device, &allocate_info, NULL, vk_memory));
                 }
                 if (vr >= 0)
@@ -283,7 +293,7 @@ HRESULT vkd3d_allocate_buffer_memory(struct d3d12_device *device, VkBuffer vk_bu
     }
 
     if (FAILED(hr = vkd3d_allocate_device_memory(device, heap_properties, heap_flags,
-            memory_requirements, dedicated_allocation, vk_memory, vk_memory_type)))
+            memory_requirements, dedicated_allocation, true, vk_memory, vk_memory_type)))
         return hr;
 
     if ((vr = VK_CALL(vkBindBufferMemory(device->vk_device, vk_buffer, *vk_memory, 0))) < 0)
@@ -345,7 +355,7 @@ static HRESULT vkd3d_allocate_image_memory(struct d3d12_device *device, VkImage 
     }
 
     if (FAILED(hr = vkd3d_allocate_device_memory(device, heap_properties, heap_flags,
-            memory_requirements, dedicated_allocation, vk_memory, vk_memory_type)))
+            memory_requirements, dedicated_allocation, false, vk_memory, vk_memory_type)))
         return hr;
 
     if ((vr = VK_CALL(vkBindImageMemory(device->vk_device, vk_image, *vk_memory, 0))) < 0)
@@ -680,6 +690,7 @@ static HRESULT d3d12_heap_init(struct d3d12_heap *heap,
 
         hr = vkd3d_allocate_device_memory(device, &heap->desc.Properties,
                 heap->desc.Flags, &memory_requirements, NULL,
+                !(heap->desc.Flags & D3D12_HEAP_FLAG_DENY_BUFFERS),
                 &heap->vk_memory, &heap->vk_memory_type);
     }
     if (FAILED(hr))
@@ -818,6 +829,10 @@ static HRESULT vkd3d_create_buffer_ex(struct d3d12_device *device,
             | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
             | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
             | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+
+    if (device->vk_info.indirect_copy_queues && !import_host
+            && !(buffer_info.flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT))
+        buffer_info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 
     if (device->vk_info.EXT_conditional_rendering)
         buffer_info.usage |= VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT;

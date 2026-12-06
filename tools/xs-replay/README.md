@@ -338,6 +338,7 @@ configuration as the game.
 | `XS_STATIC_PRIVATE_WATCH=1` | Update eligible private, typed and structured bindless buffer mirrors through the same dirty-page pass as placed GPU buffers. Shared and unwatchable mappings use the full comparison. | `STATIC_PRIVATE_WATCH`, `STATIC_VIEW_UPLOAD` with `XS_WATCH_TIMING=1` |
 | `XS_SPARSE_SCATTER=1` | Apply fragmented CPU writes to shared physical buffer backing in a masked compute dispatch per bank and batch. Requires `XS_SPARSE_BUFFERS=1` and host texel views spanning the bank. | `Scattered … upload runs` with `WINEDEBUG=+d3d12_xs` |
 | `XS_WATCH_SCATTER=1` | Dispatch watched buffer uploads from fenced staging on graphics and compute queues when at least 256 ranges fit one pair of views. The matching backend handles 64–512 byte multiples of 64 at 16-byte alignment with four words per lane. The scalar path handles 64- and 128-byte ranges aligned to four bytes. Other ranges use ordinary copies. | `WATCH_SCATTER` with `XS_WATCH_TRAFFIC=1` |
+| `VKD3D_CONFIG=indirect_buffer_copies` | Exercise Vulkan device addresses and indirect copies during placed-buffer initialization. Eligible non-overlapping ranges of up to 64 KiB use one copy per group of 16–64 ranges on a supported queue. Other ranges use the existing zero fills. | `Zeroed … buffer ranges with one indirect copy` with `VKD3D_DEBUG=trace` |
 | `XS_COALESCE_ORDER_POINTS=1` | Let the shared host queue batch deferred lists, signals and label writes within `XS_COALESCE_MS` (4 ms by default). Present drains its dependencies. | `FRAME_T uploads`, `sig_held`, and `still` |
 
 Use independent runs with each switch toggled and a shared warmed cache to
@@ -356,6 +357,13 @@ preserves GPU-written bytes within a partially patched word. Small batches
 and longer runs use buffer copies. Software fixtures cover alias visibility
 and mixed copy and compute batches. Hardware frame time still needs a
 matched title run on an isolated test GPU.
+
+Run `xs-descriptor-watch --placed-zero-init` with both indirect-copy settings
+to check initialization. The fixture fills the host backing with nonzero
+bytes before the first XS submission, then checks every byte after zeroing
+and late guest writes. `XS_COMPACT_PLACED_BUFFERS=1` exercises distinct
+suballocations of the same heap. The final buffer exercises the partial
+dword fallback.
 
 Build the private watch fixture from the Wine source directory. Use an isolated
 test prefix with the same Wine build as the title run.

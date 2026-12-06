@@ -955,6 +955,8 @@ struct xs_device
     struct xs_watch_scatter *watch_scatter;
     struct xs_texture_snapshot texture_upload_snapshots[XS_TEXTURE_PACK_WORKERS]; /* reused under upload_lock */
     struct xs_texture_upload *texture_upload_jobs; /* reused under upload_lock */
+    ID3D12RootSignature *indirect_two_source_rs;
+    ID3D12PipelineState *indirect_two_source_pso;
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);
@@ -1290,6 +1292,13 @@ struct xs_indirect_job_table
     UINT32 offsets[XS_INDIRECT_BATCH_RECORDS];
 };
 
+struct xs_indirect_source
+{
+    struct xs_resource *resource;
+    ID3D12Resource *host;
+    UINT64 base;
+};
+
 struct xs_indirect_upload;
 
 struct xs_cmd_alloc
@@ -1304,6 +1313,8 @@ struct xs_cmd_alloc
     UINT32                  scratch_cap;
     struct xs_indirect_upload *indirect_uploads, *indirect_upload;
     UINT32                  indirect_upload_offset;
+    struct xs_resource    **indirect_sources;
+    UINT32                  indirect_source_count, indirect_source_capacity;
 };
 
 /* kind: 0 = store val; 1 = store the GPU clock, 2 = store the system clock (D3D12XBOX_WRITE_VALUE_BOP_FLAG_*
@@ -1489,9 +1500,8 @@ struct xs_cmd_list
     struct
     {
         struct xs_indirect_job_table *table;
-        const struct xs_resource *source;
-        ID3D12Resource *host_source;
-        UINT64 source_base, scratch_offset;
+        struct xs_indirect_source source;
+        UINT64 scratch_offset;
         UINT kind, jobs;
     } ei_batch;
     UINT32                       indirect_observed_spacing;
@@ -1516,6 +1526,8 @@ struct xs_cmd_list
     UINT64                       compute_batch_tables;
     UINT64                       noted_mirror_tables[4]; /* table certificates already recorded on this list */
     struct xs_host_list         *host_recording; /* owns host_cl */
+    struct xs_indirect_source   indirect_recent_sources[2];
+    struct xs_indirect_source   indirect_batch_secondary;
 };
 C_ASSERT(offsetof(struct xs_cmd_list, m_Type) == 0x10);
 C_ASSERT(offsetof(struct xs_cmd_list, m_InlineBlock) == 0x18);
@@ -1781,6 +1793,7 @@ void xs_desc_copy_simple(struct xs_device *dev, UINT count, D3D12_CPU_DESCRIPTOR
 HRESULT xs_cmd_queue_create(struct xs_device *dev, const D3D12_COMMAND_QUEUE_DESC *desc, REFIID riid, void **out);
 HRESULT xs_cmd_alloc_create(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE type, REFIID riid, void **out);
 struct xs_indirect_job_table *xs_cmd_alloc_indirect_table(struct xs_cmd_alloc *alloc, UINT64 *va);
+bool xs_cmd_alloc_keep_indirect_source(struct xs_cmd_alloc *alloc, struct xs_resource *source);
 void *xs_cmd_alloc_indirect_upload(struct xs_cmd_alloc *alloc, UINT size, UINT page_size, UINT64 *va,
         ID3D12Resource **resource, UINT *offset);
 bool xs_cmd_grow_indirect_upload(struct xs_cmd_alloc *alloc, const void *data, UINT size, UINT grown_size);

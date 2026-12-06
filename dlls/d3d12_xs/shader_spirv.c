@@ -4050,6 +4050,65 @@ static UINT32 emit_typed_buffer_slot(struct spv_ctx *c, UINT32 primary, UINT32 m
     return emit_triop(c, SpvOpSelect, c->t_u32, use_primary, primary, twin);
 }
 
+static UINT32 emit_heap_metadata(struct spv_ctx *c, UINT32 index);
+
+static UINT32 emit_is_raw_window(struct spv_ctx *c, UINT32 meta)
+{
+    UINT32 tag = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, meta, const_u32(c, XS_SLOT_META_RAW_WINDOW_MASK));
+
+    return emit_binop(c, SpvOpIEqual, c->t_bool, tag, const_u32(c, XS_SLOT_META_RAW_WINDOW_TAG));
+}
+
+/* Follow an immutable range only when the slot advertises it. Even in the
+ * same shader, an ordinary SRV can be bound through the exact primary. */
+static UINT32 emit_select_raw_window(struct spv_ctx *c, UINT32 meta, UINT32 *slot, UINT32 *label)
+{
+    UINT32 window_label = alloc_id(c), merge = alloc_id(c), primary = *slot;
+    UINT32 is_window = emit_is_raw_window(c, meta), off, high, index, window, bounds, range;
+
+    spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
+    spv_put(&c->sec_body, merge); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
+    spv_op(&c->sec_body, SpvOpBranchConditional, 4);
+    spv_put(&c->sec_body, is_window); spv_put(&c->sec_body, window_label); spv_put(&c->sec_body, merge);
+
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, window_label);
+    off = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, meta, const_u32(c, 0x3fffu));
+    high = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, meta, const_u32(c, 4));
+    high = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, high, const_u32(c, 0x1c000u));
+    off = emit_binop(c, SpvOpBitwiseOr, c->t_u32, off, high);
+    off = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, off, const_u32(c, 1));
+    index = emit_binop(c, SpvOpIAdd, c->t_u32, off, const_u32(c, XS_DESC_RAW_RANGE_BASE - 2));
+    window = emit_heap_metadata(c, index);
+    bounds = emit_heap_metadata(c, emit_binop(c, SpvOpIAdd, c->t_u32, index, const_u32(c, 1)));
+    spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, merge);
+
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, merge);
+    *slot = alloc_id(c);
+    spv_op(&c->sec_body, SpvOpPhi, 7);
+    spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, *slot);
+    spv_put(&c->sec_body, primary); spv_put(&c->sec_body, *label);
+    spv_put(&c->sec_body, window); spv_put(&c->sec_body, window_label);
+    range = alloc_id(c);
+    spv_op(&c->sec_body, SpvOpPhi, 7);
+    spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, range);
+    spv_put(&c->sec_body, const_u32(c, UINT32_MAX)); spv_put(&c->sec_body, *label);
+    spv_put(&c->sec_body, bounds); spv_put(&c->sec_body, window_label);
+    *label = merge;
+    return range;
+}
+
+static UINT32 emit_raw_window_coord(struct spv_ctx *c, UINT32 word, UINT32 range)
+{
+    UINT32 first = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, range, const_u32(c, 0xffffu));
+    UINT32 last = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, range, const_u32(c, 16));
+    UINT32 exact = emit_binop(c, SpvOpIEqual, c->t_bool, range, const_u32(c, UINT32_MAX));
+    UINT32 valid = emit_binop(c, SpvOpULessThanEqual, c->t_bool, word, last);
+    UINT32 shifted = emit_binop(c, SpvOpIAdd, c->t_u32, word, first);
+
+    shifted = emit_triop(c, SpvOpSelect, c->t_u32, valid, shifted, const_u32(c, UINT32_MAX));
+    return emit_triop(c, SpvOpSelect, c->t_u32, exact, word, shifted);
+}
+
 static UINT32 emit_raw_buffer_dword(struct spv_ctx *c, UINT32 elem, UINT32 byte_off, UINT32 meta)
 {
     if (!byte_off)
@@ -4058,6 +4117,8 @@ static UINT32 emit_raw_buffer_dword(struct spv_ctx *c, UINT32 elem, UINT32 byte_
         UINT32 nonzero = emit_binop(c, SpvOpINotEqual, c->t_bool, stride, const_u32(c, 0));
         UINT32 sub = emit_triop(c, SpvOpBitFieldUExtract, c->t_u32, meta, const_u32(c, 14), const_u32(c, 2));
         stride = emit_triop(c, SpvOpSelect, c->t_u32, nonzero, stride, const_u32(c, 4));
+        if (c->a8_rt_mask & XS_SHADER_RAW_WINDOW)
+            stride = emit_triop(c, SpvOpSelect, c->t_u32, emit_is_raw_window(c, meta), const_u32(c, 4), stride);
         byte_off = emit_binop(c, SpvOpIAdd, c->t_u32, emit_binop(c, SpvOpIMul, c->t_u32, elem, stride), sub);
     }
     return emit_binop(c, SpvOpShiftRightLogical, c->t_u32, byte_off, const_u32(c, 2));
@@ -4145,7 +4206,7 @@ static UINT32 ensure_fn_buf_load1(struct spv_ctx *c, bool is_uav, bool d16, bool
         {
             /* SRV: merge tclass==0 (raw R32_UINT) and tclass==2 (typed UINT) into one u32 fetch block */
             UINT32 lbl_u = alloc_id(c), lbl_f = alloc_id(c), lbl_i = alloc_id(c);
-            UINT32 is_t2, slot, coord, img, v4, r_u, r_f, r_i;
+            UINT32 is_t2, slot, coord, img, v4, r_u, r_f, r_i, raw_slot = p_heap;
 
             spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
             spv_put(&c->sec_body, lbl_m); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
@@ -4156,8 +4217,15 @@ static UINT32 ensure_fn_buf_load1(struct spv_ctx *c, bool is_uav, bool d16, bool
 
             spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_u);
             if (!p_bo) raw_i32 = emit_raw_buffer_coord(c, p_elem, 0, p_meta);
+            if (c->a8_rt_mask & XS_SHADER_RAW_WINDOW)
+            {
+                UINT32 range = emit_select_raw_window(c, p_meta, &raw_slot, &lbl_u);
+                UINT32 word = emit_bitcast(c, c->t_u32, raw_i32);
+
+                raw_i32 = emit_bitcast(c, c->t_i32, emit_raw_window_coord(c, word, range));
+            }
             is_t2 = emit_binop(c, SpvOpIEqual, c->t_bool, tclass, const_u32(c, XS_TCLASS_UINT));
-            slot  = emit_triop(c, SpvOpSelect, c->t_u32, is_t2, twin_slot, p_heap);
+            slot  = emit_triop(c, SpvOpSelect, c->t_u32, is_t2, twin_slot, raw_slot);
             if (non_uniform) add_decor(c, slot, SpvDecorationNonUniform);
             coord = emit_triop(c, SpvOpSelect, c->t_i32, is_t2, elem_i32, raw_i32);
             img   = emit_heap_img_load(c, arr_u32, c->t_ptr_uc_img_buf_srv, c->t_img_buf_srv, slot, non_uniform);
@@ -4377,15 +4445,24 @@ static UINT32 ensure_fn_buf_load4(struct spv_ctx *c, bool is_uav, bool is_d16,
 
         /* Raw/structured (tclass == 0): packed D16 data already occupies dwords. */
         spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_r);
-        img = emit_heap_img_load(c, arr_raw, is_uav ? c->t_ptr_uc_img_buf_uav : c->t_ptr_uc_img_buf_srv,
-                is_uav ? c->t_img_buf_uav : c->t_img_buf_srv, p_heap, non_uniform);
-        base_dw = emit_raw_buffer_dword(c, p_elem, p_bo, p_meta);
-        for (k = 0; k < raw_width; ++k)
         {
-            UINT32 dw = k ? emit_binop(c, SpvOpIAdd, c->t_u32, base_dw, const_u32(c, k)) : base_dw;
-            UINT32 ci = emit_bitcast(c, c->t_i32, dw);
-            UINT32 v4 = emit_binop(c, op_read, c->t_v4u32, img, ci);
-            d[k] = emit_extract(c, c->t_u32, v4, 0);
+            UINT32 raw_slot = p_heap, range = 0;
+
+            if (!is_uav && (c->a8_rt_mask & XS_SHADER_RAW_WINDOW))
+                range = emit_select_raw_window(c, p_meta, &raw_slot, &lbl_r);
+            img = emit_heap_img_load(c, arr_raw, is_uav ? c->t_ptr_uc_img_buf_uav : c->t_ptr_uc_img_buf_srv,
+                    is_uav ? c->t_img_buf_uav : c->t_img_buf_srv, raw_slot, non_uniform);
+            base_dw = emit_raw_buffer_dword(c, p_elem, p_bo, p_meta);
+            for (k = 0; k < raw_width; ++k)
+            {
+                UINT32 dw = k ? emit_binop(c, SpvOpIAdd, c->t_u32, base_dw, const_u32(c, k)) : base_dw;
+                UINT32 ci, v4;
+
+                if (range) dw = emit_raw_window_coord(c, dw, range);
+                ci = emit_bitcast(c, c->t_i32, dw);
+                v4 = emit_binop(c, op_read, c->t_v4u32, img, ci);
+                d[k] = emit_extract(c, c->t_u32, v4, 0);
+            }
         }
         for (; k < ARRAY_SIZE(d); ++k) d[k] = const_u32(c, 0);
         r_r = emit_pack_u32_n(c, d, ARRAY_SIZE(d));
@@ -5879,6 +5956,9 @@ static UINT32 ensure_wide_buffer_srv(struct spv_ctx *c, bool non_uniform, bool g
     /* A nonzero typed class also occupies the top two bits of wide. */
     usable = emit_binop(c, SpvOpULessThan, c->t_bool,
             emit_binop(c, SpvOpISub, c->t_u32, wide, const_u32(c, 1)), const_u32(c, XS_DESC_WIDE_SLOTS));
+    if (c->a8_rt_mask & XS_SHADER_RAW_WINDOW)
+        usable = emit_binop(c, SpvOpLogicalAnd, c->t_bool, usable,
+                emit_unop(c, SpvOpLogicalNot, c->t_bool, emit_is_raw_window(c, meta)));
     spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
     spv_put(&c->sec_body, fallback); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
     spv_op(&c->sec_body, SpvOpBranchConditional, 4);
@@ -5968,6 +6048,9 @@ static UINT32 emit_stride_from_meta(struct spv_ctx *c, UINT32 meta)
     mask = emit_triop(c, SpvOpSelect, c->t_u32, typed, const_u32(c, 0x7ffu), const_u32(c, 0x3fffu));
     st = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, meta, mask);
     ok = emit_binop(c, SpvOpINotEqual, c->t_bool, st, const_u32(c, 0));
+    if (c->a8_rt_mask & XS_SHADER_RAW_WINDOW)
+        ok = emit_binop(c, SpvOpLogicalAnd, c->t_bool, ok,
+                emit_unop(c, SpvOpLogicalNot, c->t_bool, emit_is_raw_window(c, meta)));
     return emit_triop(c, SpvOpSelect, c->t_u32, ok, st, const_u32(c, 4));
 }
 

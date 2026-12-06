@@ -209,7 +209,9 @@ int main(int argc, char **argv)
     const D3D12_ROOT_PARAMETER params[] = {{.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV},
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants = {0, 0, 2}},
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {1, &range}}};
-    const bool full = argc == 6 && !strcmp(argv[3], "--guest-full");
+    const bool wide = argc == 6 && !strcmp(argv[3], "--guest-wide");
+    const bool full = wide || (argc == 6 && !strcmp(argv[3], "--guest-full"));
+    const unsigned full_draws = wide ? 257 : 65;
     const bool paged_split = argc == 6 && !strcmp(argv[3], "--guest-paged-table-split");
     const bool paged = paged_split || (argc == 6 && !strcmp(argv[3], "--guest-paged-table"));
     const bool table = paged || (argc == 6 && !strcmp(argv[3], "--guest-table"));
@@ -240,7 +242,7 @@ int main(int argc, char **argv)
     const D3D12_HEAP_PROPERTIES up = {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1};
     const D3D12_HEAP_PROPERTIES gpu = {D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1};
     const D3D12_HEAP_PROPERTIES rb = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
-    D3D12_RESOURCE_DESC buffer = {D3D12_RESOURCE_DIMENSION_BUFFER, 0, full || time_guest ? 2048 : 1024,
+    D3D12_RESOURCE_DESC buffer = {D3D12_RESOURCE_DIMENSION_BUFFER, 0, wide ? 8192 : full || time_guest ? 2048 : 1024,
         1, 1, 1, 0, {1, 0},
         D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     const D3D12_RESOURCE_DESC image = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 4, 2, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -424,10 +426,10 @@ int main(int argc, char **argv)
     mapped[64] = mapped[65] = mapped[66] = 1;
     if (full)
     {
-        /* Slots 63 and 64 fall on opposite sides of the 64-record limit. */
-        for (unsigned i = 1; i < 65; ++i)
+        /* Activate the records on either side of the final group boundary. */
+        for (unsigned i = 1; i < full_draws; ++i)
         {
-            mapped[64 + 6 * i] = i >= 63;
+            mapped[64 + 6 * i] = i >= full_draws - 2;
             mapped[65 + 6 * i] = mapped[66 + 6 * i] = 1;
         }
     }
@@ -505,18 +507,19 @@ int main(int argc, char **argv)
         typedef void (WINAPI *set_rate_fn)(void *, D3D12_SHADING_RATE, const D3D12_SHADING_RATE_COMBINER *);
         const D3D12_SHADING_RATE_COMBINER combiners[] = {D3D12_SHADING_RATE_COMBINER_PASSTHROUGH,
                 rate_combiner ? D3D12_SHADING_RATE_COMBINER_MAX : D3D12_SHADING_RATE_COMBINER_PASSTHROUGH};
-        const unsigned warmup = 8 * XS_INDIRECT_BATCH_RECORDS;
-        const unsigned timed = (time_rate ? 32 : 256) * XS_INDIRECT_BATCH_RECORDS;
-        const unsigned group_size = rate_boundary ? 1 : short_groups ? 4 : XS_INDIRECT_BATCH_RECORDS;
-        const unsigned draws = time_guest ? warmup + timed : full ? 65 : 2;
+        const unsigned warmup = 8 * WINE_D3D12_MESH_BATCH_VIEW_COUNT;
+        const unsigned timed = (time_rate ? 32 : 256) * WINE_D3D12_MESH_BATCH_VIEW_COUNT;
+        const unsigned group_size = rate_boundary ? 1 : short_groups ? 4 : WINE_D3D12_MESH_BATCH_VIEW_COUNT;
+        const unsigned draws = time_guest ? warmup + timed : full ? full_draws : 2;
+        const unsigned full_groups = (full_draws + WINE_D3D12_MESH_BATCH_VIEW_COUNT - 1) / WINE_D3D12_MESH_BATCH_VIEW_COUNT;
         LARGE_INTEGER start, end, frequency;
 
         METHOD(guest_list, 25, set_root_fn)(guest_list, &guest_pso);
         if (time_guest) EXPECT(QueryPerformanceFrequency(&frequency));
         for (unsigned i = 0; i < draws; ++i)
         {
-            unsigned colour = full ? (i == 64 ? 2 : i == 63 ? 1 : 0) : (i & 1);
-            unsigned arg = time_guest ? i % XS_INDIRECT_BATCH_RECORDS : i;
+            unsigned colour = full ? (i == full_draws - 1 ? 2 : i == full_draws - 2 ? 1 : 0) : (i & 1);
+            unsigned arg = time_guest ? i % WINE_D3D12_MESH_BATCH_VIEW_COUNT : i;
 
             if (time_guest && i == warmup) QueryPerformanceCounter(&start);
             if (split && i) METHOD(guest_list, 22, set_scissor_fn)(guest_list, 1, &half);
@@ -541,8 +544,9 @@ int main(int argc, char **argv)
             return 0;
         }
         printf("Scarlett recorded %u counted draws and %u appends\n", guest_list->mesh_merge_runs, guest_list->mesh_merge_appended);
-        EXPECT(guest_list->mesh_merge_runs == (control ? 0 : split || full || rate_boundary ? 2 : 1));
-        EXPECT(guest_list->mesh_merge_appended == (full ? 63 : (!control && !split && !rate_boundary)));
+        EXPECT(guest_list->mesh_merge_runs == (control ? 0 : full ? full_groups : split || rate_boundary ? 2 : 1));
+        EXPECT(guest_list->mesh_merge_appended == (full ? full_draws - full_groups : (!control && !split && !rate_boundary)));
+        if (wide) printf("%ld clamp passes served %u counted mesh draws\n", scarlett->ei_clamped[3], full_draws);
         if (!control) EXPECT((published_count = guest_list->mesh_merge.count));
         if (fallback)
         {
@@ -603,8 +607,8 @@ int main(int argc, char **argv)
 
         if (full)
         {
-            mapped[64 + 6 * 63] = i < 2;
-            mapped[64 + 6 * 64] = !i;
+            mapped[64 + 6 * (full_draws - 2)] = i < 2;
+            mapped[64 + 6 * (full_draws - 1)] = !i;
         }
         else
         {

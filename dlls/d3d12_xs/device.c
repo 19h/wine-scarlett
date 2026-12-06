@@ -1798,49 +1798,12 @@ static void xs_device_init_compute_batch(struct xs_device *dev)
             && !XS_GETENV("XS_OP_TIMING") && !XS_GETENV("XS_CHECKPOINTS") && !XS_GETENV("XS_BREADCRUMB");
 }
 
-static bool xs_indirect_stage_read_only(const void *code, SIZE_T bytes, bool mesh_address_reads)
-{
-    const UINT32 *words = code;
-    SIZE_T i, count = bytes / sizeof(*words);
-
-    if (!bytes) return true;
-    if (!code || bytes % sizeof(*words) || count < 5 || words[0] != 0x07230203u
-            || (words[2] != 0x58534331u && words[2] != WINE_D3D12_SCARLETT_SPIRV_GENERATOR))
-        return false;
-    for (i = 5; i < count;)
-    {
-        UINT32 size = words[i] >> 16;
-        UINT32 op = words[i] & 0xffffu;
-
-        if (!size || size > count - i || op == SpvOpImageWrite
-                || (op >= SpvOpAtomicStore && op <= SpvOpAtomicXor)
-                || op == SpvOpAtomicFlagTestAndSet || op == SpvOpAtomicFlagClear
-                || op == SpvOpAtomicFAddEXT || op == SpvOpAtomicFMinEXT || op == SpvOpAtomicFMaxEXT)
-            return false;
-        /* Our texel-buffer stores use OpImageWrite. Only the counted address
-         * translator can introduce physical pointers here, for raw loads. */
-        if (op == SpvOpTypePointer)
-        {
-            if (size != 4 || words[i + 2] == SpvStorageClassStorageBuffer
-                    || (words[i + 2] == SpvStorageClassPhysicalStorageBuffer && !mesh_address_reads)
-                    || words[i + 2] == SpvStorageClassCrossWorkgroup
-                    || words[i + 2] == SpvStorageClassGeneric
-                    || words[i + 2] == SpvStorageClassAtomicCounter)
-                return false;
-        }
-        if (op == SpvOpDecorate && size >= 3 && words[i + 2] == SpvDecorationBufferBlock)
-            return false;
-        i += size;
-    }
-    return true;
-}
-
 static bool xs_compile_mesh_merge_stage(struct xs_pso *p, const struct xs_shader_blob *blob,
         enum xs_hw_stage stage, UINT32 a8_rt_mask, const struct xs_mesh_batch_shader *batch,
-        struct xs_spirv_result *result)
+        D3D12_SHADER_BYTECODE *code)
 {
-    struct xs_fssm_program program;
-    bool ok;
+    void *spirv;
+    SIZE_T size;
 
     if (!blob->size) return true;
     if (p->dev->packed_b5_uav) a8_rt_mask |= XS_SHADER_PACKED_B5_UAV;
@@ -1848,12 +1811,10 @@ static bool xs_compile_mesh_merge_stage(struct xs_pso *p, const struct xs_shader
     if (stage == XS_STAGE_PS && p->dev->fragment_shader_barycentric
             && p->gfx_desc.RasterizerState.FillMode == D3D12_FILL_MODE_SOLID)
         a8_rt_mask |= XS_SHADER_FRAGMENT_BARYCENTRIC;
-    if (!xs_dxbc_parse_fssm(blob->data, blob->size, stage, &program)) return false;
-    ok = xs_spirv_compile_mesh_batch(&program, p->rs, a8_rt_mask, batch, result)
-            && !result->unhandled_total && result->words[2] == WINE_D3D12_SCARLETT_SPIRV_GENERATOR
-            && xs_indirect_stage_read_only(result->words, result->word_count * sizeof(UINT32), batch->addresses);
-    xs_fssm_free(&program);
-    return ok;
+    if (!xs_shader_compile_mesh_batch(blob->data, blob->size, stage, p->rs, a8_rt_mask, batch, &spirv, &size))
+        return false;
+    *code = (D3D12_SHADER_BYTECODE){spirv, size};
+    return true;
 }
 
 static void xs_pso_build_compute_batch(struct xs_pso *p)
@@ -1901,12 +1862,11 @@ static void xs_pso_build_mesh_merge(struct xs_pso *p, D3D12_PIPELINE_STATE_STREA
         SIZE_T mesh_offset, SIZE_T pixel_offset, UINT32 a8_rt_mask, const struct xs_mesh_batch_layout *layout,
         ID3D12PipelineState **out)
 {
-    struct xs_spirv_result ms = {0}, ps = {0};
     struct xs_mesh_batch_shader batch = {layout->descriptor_set, p->ps.size ? 15 : UINT_MAX,
         layout->record_dwords, layout->shared_srv, layout->addresses, layout->address_offset};
+    D3D12_SHADER_BYTECODE ms = {0}, ps = {0};
     ID3D12PipelineState *pipeline;
     BYTE *stream = desc->pPipelineStateSubobjectStream;
-    D3D12_SHADER_BYTECODE code;
     SIZE_T size;
     bool giant, heavy;
     HRESULT hr;
@@ -1915,14 +1875,9 @@ static void xs_pso_build_mesh_merge(struct xs_pso *p, D3D12_PIPELINE_STATE_STREA
             || !xs_compile_mesh_merge_stage(p, &p->ps, XS_STAGE_PS, a8_rt_mask, &batch, &ps)) goto done;
 
     memcpy(stream + sizeof(void *), &layout->host_rs, sizeof(layout->host_rs));
-    code = (D3D12_SHADER_BYTECODE){ms.words, ms.word_count * sizeof(UINT32)};
-    memcpy(stream + mesh_offset, &code, sizeof(code));
-    if (p->ps.size)
-    {
-        code = (D3D12_SHADER_BYTECODE){ps.words, ps.word_count * sizeof(UINT32)};
-        memcpy(stream + pixel_offset, &code, sizeof(code));
-    }
-    size = ((SIZE_T)ms.word_count + ps.word_count) * sizeof(UINT32);
+    memcpy(stream + mesh_offset, &ms, sizeof(ms));
+    if (p->ps.size) memcpy(stream + pixel_offset, &ps, sizeof(ps));
+    size = ms.BytecodeLength + ps.BytecodeLength;
     giant = size >= XS_PSO_GIANT_SPV_BYTES;
     heavy = size >= XS_PSO_HEAVY_SPV_BYTES;
     if (giant && p->dev->pso_giant_sem) WaitForSingleObject(p->dev->pso_giant_sem, INFINITE);
@@ -1932,8 +1887,8 @@ static void xs_pso_build_mesh_merge(struct xs_pso *p, D3D12_PIPELINE_STATE_STREA
     if (giant && p->dev->pso_giant_sem) ReleaseSemaphore(p->dev->pso_giant_sem, 1, NULL);
     if (SUCCEEDED(hr)) InterlockedExchangePointer((void * volatile *)out, pipeline);
 done:
-    HeapFree(GetProcessHeap(), 0, ps.words);
-    HeapFree(GetProcessHeap(), 0, ms.words);
+    HeapFree(GetProcessHeap(), 0, (void *)ps.pShaderBytecode);
+    HeapFree(GetProcessHeap(), 0, (void *)ms.pShaderBytecode);
 }
 
 static ID3D12PipelineState *materialize_graphics_pso(struct xs_pso *p, bool want_rect_gs,

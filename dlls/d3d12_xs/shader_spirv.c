@@ -14926,6 +14926,97 @@ static bool cfg_loop_pass_starts_at_header(const struct spv_cfg_ctx *cfg, UINT32
     return true;
 }
 
+static bool cfg_loop_has_direct_latch(const struct spv_cfg_ctx *cfg, UINT32 lo, UINT32 hi)
+{
+    UINT32 b = lo, successors[2], count;
+
+    /* With no side entry or interior back edge, reaching the latch
+     * on every forward path makes its condition the only repeat test. */
+    while (b < hi) b = cfg->forward[b].postdom;
+    if (b != hi) return false;
+    cfg_block_succs(cfg, hi, successors, &count);
+    return count == 2 && successors[0] == lo && successors[1] == hi + 1;
+}
+
+static UINT32 cfg_direct_latch_counter(const struct spv_cfg_ctx *cfg, UINT32 lo, UINT32 hi, UINT32 *step)
+{
+    UINT32 successors[2], count, i;
+    UINT32 latch_end = cfg_block_succs(cfg, hi, successors, &count);
+
+    for (i = latch_end; i-- > cfg->bb_first_inst[hi];)
+    {
+        const struct xs_gfx10_inst *in = &cfg->insts[i];
+        UINT32 reg = in->dst, src, delta, j;
+
+        if (in->enc != GFX10_ENC_SOP2 || reg >= MAX_SGPRS
+                || classify_sgpr_write(in, reg, &src, &delta) != SGPR_WR_ADD
+                || src != reg || (delta != 1 && delta != UINT32_MAX)) continue;
+
+        /* There must be exactly one write to this SGPR per pass. The
+         * latch executes on every pass of this proven forward span. */
+        for (j = cfg->bb_first_inst[lo]; j < latch_end; ++j)
+        {
+            const struct xs_gfx10_inst *other = &cfg->insts[j];
+            UINT32 unused;
+
+            if (j != i && (classify_sgpr_write(other, reg, &src, &unused) != SGPR_WR_NONE
+                    || (other->enc == GFX10_ENC_VOP3 && (other->sdst == reg || other->sdst + 1u == reg
+                            || (other->op == 0x182u && other->dst == reg + GFX10_OP_VGPR0))))) break;
+        }
+        if (j == latch_end)
+        {
+            *step = delta;
+            return reg;
+        }
+    }
+    return MAX_SGPRS;
+}
+
+static void emit_cfg_direct_latch(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
+        UINT32 lo, UINT32 hi, UINT32 counter, UINT32 limit_delta)
+{
+    UINT32 entry_guard = emit_cfg_pc_guard(c, lo);
+    UINT32 header = alloc_id(c), body = alloc_id(c), cont = alloc_id(c), merge = alloc_id(c);
+    UINT32 deadline, repeat, within_cap, again;
+
+    deadline = emit_binop(c, SpvOpIAdd, c->t_u32, rd_s_u32(c, counter), const_u32(c, limit_delta));
+    spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, header);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, header);
+    spv_op(&c->sec_body, SpvOpLoopMerge, 4);
+    spv_put(&c->sec_body, merge); spv_put(&c->sec_body, cont); spv_put(&c->sec_body, SpvLoopControlMaskNone);
+    spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, body);
+
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, body);
+    emit_cfg_forward_blocks(c, cfg, lo, hi, 0, true);
+    c->cur_block_guaranteed = true;
+    c->cur_block_deferred_barrier = false;
+    repeat = emit_cfg_block(c, cfg, hi, true);
+    spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, cont);
+
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, cont);
+    /* A unit step first reaches the wrapped deadline at the original cap. */
+    within_cap = emit_binop(c, SpvOpINotEqual, c->t_bool, rd_s_u32(c, counter), deadline);
+    again = emit_binop(c, SpvOpLogicalAnd, c->t_bool, repeat, within_cap);
+    spv_op(&c->sec_body, SpvOpBranchConditional, 4);
+    spv_put(&c->sec_body, again); spv_put(&c->sec_body, header); spv_put(&c->sec_body, merge);
+
+    /* If the guest still wanted to repeat, the pass cap ended the loop. */
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, merge);
+    emit_store(c, c->pc_var, emit_triop(c, SpvOpSelect, c->t_u32, repeat,
+            const_u32(c, 0xffffffffu), const_u32(c, hi + 1)));
+    if (c->cs_mask_mode)
+    {
+        emit_store(c, c->exec_lo_var, emit_triop(c, SpvOpSelect, c->t_u32, repeat,
+                const_u32(c, 0), emit_load(c, c->t_u32, c->exec_lo_var)));
+        emit_store(c, c->exec_hi_var, emit_triop(c, SpvOpSelect, c->t_u32, repeat,
+                const_u32(c, 0), emit_load(c, c->t_u32, c->exec_hi_var)));
+    }
+    else
+        emit_store(c, c->exec_var, emit_binop(c, SpvOpLogicalAnd, c->t_bool,
+                emit_unop(c, SpvOpLogicalNot, c->t_bool, repeat), emit_load(c, c->t_bool, c->exec_var)));
+    emit_cfg_end_guard(c, entry_guard);
+}
+
 /* Zero-OpSwitch recursive structured loop-tree CFG emitter:
  * Partitions [lo, hi) into forward-only guarded blocks and maximal nested loop intervals [L, R].
  * Eliminates the O(V * B^2) irreducible switch-loop clique in NVIDIA's SPIR-V compiler! */
@@ -15003,6 +15094,18 @@ static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
                     && cfg_loop_pass_starts_at_header(cfg, L, R);
 
             c->num_loops++;
+            if (L && (L == R || header_entry) && c->prog->stage == XS_STAGE_CS && cfg->forward
+                    && !c->w64_folded && !c->diag_on && !wg_bar_loop && cfg_loop_has_direct_latch(cfg, L, R))
+            {
+                UINT32 step, counter = cfg_direct_latch_counter(cfg, L, R, &step);
+
+                if (counter < MAX_SGPRS)
+                {
+                    emit_cfg_direct_latch(c, cfg, L, R, counter, pass_cap * step);
+                    cur = R + 1u;
+                    continue;
+                }
+            }
             /* One pass counter per nesting depth is one per loop: loops of the same depth run one after the other,
              * and each starts its count again here, where it is entered from outside (its passes come back to
              * loop_hdr below). An inner loop therefore gets its full cap on every pass of the outer one. */

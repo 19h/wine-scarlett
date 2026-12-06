@@ -4940,6 +4940,7 @@ struct xs_watch_plan
     UINT32 *pending;
     struct xs_watch_union *combined;
     UINT32 item_count, pending_count;
+    UINT32 replaced[16], replaced_count;
     bool retained, prepared, grouped;
 };
 
@@ -5053,22 +5054,40 @@ static struct xs_watch_plan *xs_query_watch_plan(struct xs_device *dev, xs_direc
     }
     /* The generation catches resources replaced at the same address. The
      * snapshot can also skip an object whose last reference is being released. */
+    plan->replaced_count = 0;
     if (changed || plan->buffer_generation != buffer_generation || memcmp(plan->resources, bufs, count * sizeof(*bufs)))
     {
+        UINT32 pending = 0;
+
         for (i = 0; i < count; ++i)
         {
             struct gameos_watch_sliced_range *range = &plan->query->ranges[i];
-            UINT64 addr = (UINT_PTR)bufs[i]->cpu_ptr, size = bufs[i]->desc.Width;
+            const struct xs_resource *res = bufs[i];
+            UINT64 addr = (UINT_PTR)res->cpu_ptr, size = res->desc.Width;
 
-            if (range->address == addr && range->size == size) continue;
-            range->address = addr;
-            range->size = size;
-            if (grouped) groups[i / GAMEOS_WATCH_GROUP_SIZE].validated_generation = 0;
-            changed = true;
+            if (range->address != addr || range->size != size)
+            {
+                range->address = addr;
+                range->size = size;
+                if (grouped) groups[i / GAMEOS_WATCH_GROUP_SIZE].validated_generation = 0;
+                changed = true;
+            }
+            if (changed || !plan->prepared) continue;
+            if (pending < plan->pending_count && plan->pending[pending] == i)
+            {
+                ++pending;
+                continue;
+            }
+            /* The cached items name ranges and positions in bufs. A new
+             * backing at the same position still needs its first upload. */
+            if (!res->uav_watch_active || (res->uav_watch_initial
+                    && plan->replaced_count == ARRAY_SIZE(plan->replaced)))
+                plan->prepared = false;
+            else if (res->uav_watch_initial)
+                plan->replaced[plan->replaced_count++] = i;
         }
         memcpy(plan->resources, bufs, count * sizeof(*bufs));
         plan->buffer_generation = buffer_generation;
-        plan->prepared = false;
     }
     if (changed)
     {
@@ -6182,6 +6201,20 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
     full_scans.count = 0;
     full_scans.bytes = 0;
     full_scans.compare = sync_bufs && xs_watch_parallel_enabled() ? xs_uav_full_scan_prefix() : NULL;
+    if (watch_plan && watch_plan->prepared && !verify_frame)
+    {
+        UINT32 j;
+
+        for (j = 0; j < watch_plan->replaced_count; ++j)
+        {
+            UINT32 index = watch_plan->replaced[j];
+            struct xs_resource *res = bufs[index];
+
+            res->uav_watch_initial = false;
+            xs_uav_full_scan_buf(dev, upload, res, &dirty_flags[index], &gpu_work);
+            if (!watch_plan->prepared) break;
+        }
+    }
     use_prepared = watch_plan && watch_plan->prepared && !verify_frame && watch_plan->item_count
             && xs_reserve_watched_items(&watched, nwatched, &wcap, stack_watched, nwatched + watch_plan->item_count);
     placed_walk = use_prepared ? watch_plan->pending_count : nplaced;

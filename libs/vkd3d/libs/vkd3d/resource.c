@@ -4623,6 +4623,37 @@ BOOL CDECL vkd3d_scarlett_create_wide_buffer_srv(ID3D12Device *iface, ID3D12Reso
     return TRUE;
 }
 
+BOOL CDECL vkd3d_scarlett_raw_window_srv(ID3D12Device *iface, ID3D12Resource *resource_iface,
+        UINT64 offset, UINT64 size, D3D12_CPU_DESCRIPTOR_HANDLE destination)
+{
+    struct d3d12_device *device = unsafe_impl_from_ID3D12Device9((ID3D12Device9 *)iface);
+    struct d3d12_resource *resource = unsafe_impl_from_ID3D12Resource(resource_iface);
+    struct d3d12_desc tmp = {0};
+    struct d3d12_desc *dst;
+
+    if (!device->use_vk_heaps || !device->vk_info.scarlett_robust_texel_reads)
+        return FALSE;
+    if (!resource_iface)
+        return vkd3d_supports_raw_buffer_srv_range(iface, offset, size);
+    if (!destination.ptr) return FALSE;
+    dst = d3d12_desc_from_cpu_handle(destination);
+
+    /* A window must be completely backed, and the draw can select only
+     * coordinates inside the original view or the robust OOB coordinate. */
+    if (!d3d12_desc_get_descriptor_heap(dst)->use_vk_heaps || !resource || !resource->heap
+            || !d3d12_resource_is_buffer(resource) || resource->device != device
+            || (resource->flags & (VKD3D_RESOURCE_SPARSE_BUFFER | VKD3D_RESOURCE_EXTERNAL))
+            || (offset & 3) || offset / 4 > UINT32_MAX
+            || offset > resource->desc.Width || size > resource->desc.Width - offset
+            || !vkd3d_supports_raw_buffer_srv_range(iface, resource->buffer_offset + offset, size)
+            || !vkd3d_create_buffer_view_for_resource(device, VKD3D_DESCRIPTOR_MAGIC_SRV, resource, DXGI_FORMAT_R32_TYPELESS,
+                    offset / 4, size / 4, 0, VKD3D_VIEW_RAW_BUFFER, NULL, &tmp.s.u.view))
+        return FALSE;
+
+    d3d12_desc_write_atomic(dst, &tmp, device);
+    return TRUE;
+}
+
 static VkImageAspectFlags vk_image_aspect_flags_from_d3d12_plane_slice(const struct vkd3d_format *format,
         unsigned int plane_slice)
 {

@@ -397,6 +397,7 @@
 @ cdecl vkd3d_prepare_compact_buffer(ptr ptr long ptr ptr)
 @ cdecl vkd3d_bind_compact_buffer(ptr ptr int64 int64)
 @ cdecl vkd3d_supports_raw_buffer_srv_range(ptr int64 int64)
+@ cdecl vkd3d_scarlett_raw_window_srv(ptr ptr int64 int64 int64)
 @ cdecl vkd3d_get_sparse_buffer_memory(ptr long ptr)
 @ cdecl vkd3d_prepare_cached_texture_srv(ptr ptr ptr)
 @ cdecl vkd3d_publish_texture_srv(ptr ptr ptr)

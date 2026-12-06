@@ -697,7 +697,7 @@ static int remap_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_que
 static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue, struct xs_cmd_list *list,
         ID3D12Fence *fence, HANDLE done, const char *mode)
 {
-    enum { BUFFERS = 2048, MEASURED = 64, FIRST = 8, SAMPLES = 8 };
+    enum { BUFFERS = 2048, MEASURED = 64, FIRST = 8, SAMPLES = 8, BURST_OFFSET = 128 * 1024 * 1024 };
     const bool idle = !strcmp(mode, "--placed-idle");
     const bool protection_churn = !strcmp(mode, "--placed-churn");
     const bool resource_churn = !strcmp(mode, "--placed-resource-churn");
@@ -705,10 +705,12 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     const bool interleaved_gap = !strcmp(mode, "--placed-interleaved-gap-churn");
     const bool interleaved_residency = !strcmp(mode, "--placed-interleaved-residency-churn");
     const bool interleaved_membership = !strcmp(mode, "--placed-interleaved-membership-churn");
+    const bool layout_overlap = !strcmp(mode, "--placed-layout-burst-overlap");
+    const bool layout_burst = layout_overlap || !strcmp(mode, "--placed-layout-burst");
     const bool interleaved = interleaved_gap || interleaved_residency || interleaved_membership
             || !strcmp(mode, "--placed-interleaved");
     const bool gap_churn = interleaved_gap || !strcmp(mode, "--placed-gap-churn");
-    const bool residency_churn = interleaved_residency || !strcmp(mode, "--placed-residency-churn");
+    const bool residency_churn = layout_overlap || interleaved_residency || !strcmp(mode, "--placed-residency-churn");
     const bool covered_churn = residency_churn || !strcmp(mode, "--placed-covered-churn");
     const bool fragmented = gap_churn || !strcmp(mode, "--placed-fragmented");
     const bool separated_dense = !strcmp(mode, "--placed-separated-dense");
@@ -754,6 +756,12 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
         }
         EXPECT((gap_watch = VirtualAlloc(data + 5 * stride + stride / 2, PAGE,
                 MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)));
+    }
+    else if (layout_burst)
+    {
+        EXPECT((data = VirtualAlloc(NULL, BURST_OFFSET + PAGE, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE)));
+        EXPECT(VirtualAlloc(data, count * stride, MEM_COMMIT, PAGE_READWRITE) == data);
+        EXPECT(VirtualAlloc(data + BURST_OFFSET, PAGE, MEM_COMMIT, PAGE_READWRITE) == data + BURST_OFFSET);
     }
     else
         EXPECT((data = VirtualAlloc(NULL, count * stride + PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)));
@@ -855,6 +863,10 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
                     &previous));
             if (i % 2) *(UINT32 *)data = first_value = 0x5ca10000 | i;
         }
+        /* Wrap the layout journal after the optional covered mutation. */
+        if (layout_burst)
+            for (j = 0; j < 320; ++j)
+                EXPECT(VirtualProtect(data + BURST_OFFSET, PAGE, j % 2 ? PAGE_READWRITE : PAGE_NOACCESS, &previous));
         if (resource_churn)
             CHECK(METHOD(device, 27, committed_fn)(device, &upload, 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
                     NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&unrelated));
@@ -916,6 +928,8 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     printf("%u %splaced buffers, %.3f ms/submit%s", count + overlapping, interleaved ? "interleaved " : "",
             1000.0 * ticks / frequency.QuadPart / MEASURED,
             resource_churn ? " with resource churn" : interleaved_membership ? " with membership churn"
+            : layout_overlap ? " with overlapping layout churn and journal wrap"
+            : layout_burst ? " with disjoint layout churn and journal wrap"
             : protection_churn ? " with protection churn"
             : overlapping ? " with overlapping buffers" : gap_churn ? " with gap protection churn"
             : residency_churn ? " with changing residency" : covered_churn ? " with covered protection churn"
@@ -1176,6 +1190,7 @@ int main(int argc, char **argv)
     const bool copy_queue = argc == 2 && (!strcmp(argv[1], "--placed-publish-copy") || !strcmp(argv[1], "--upload-scatter-copy"));
     const bool compute_queue = argc == 2 && (!strcmp(argv[1], "--placed-publish-compute") || !strcmp(argv[1], "--upload-scatter-compute"));
     const bool placed = argc == 2 && (!strcmp(argv[1], "--placed-churn")
+            || !strcmp(argv[1], "--placed-layout-burst") || !strcmp(argv[1], "--placed-layout-burst-overlap")
             || !strcmp(argv[1], "--placed-resource-churn") || !strcmp(argv[1], "--placed-gap-churn")
             || !strcmp(argv[1], "--placed-covered-churn") || !strcmp(argv[1], "--placed-residency-churn")
             || !strcmp(argv[1], "--placed-interleaved-gap-churn") || !strcmp(argv[1], "--placed-interleaved-residency-churn")

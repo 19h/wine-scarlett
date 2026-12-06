@@ -320,7 +320,7 @@ struct xs_indirect_upload
 
 /* Closed lists and their replay keep using these pages until the allocator
  * is reset. Resetting a command list alone cannot reclaim its job records. */
-void *xs_cmd_alloc_indirect_upload(struct xs_cmd_alloc *alloc, UINT size, UINT64 *va,
+void *xs_cmd_alloc_indirect_upload(struct xs_cmd_alloc *alloc, UINT size, UINT page_size, UINT64 *va,
         ID3D12Resource **resource, UINT *resource_offset)
 {
     struct xs_indirect_upload *page = alloc->indirect_upload;
@@ -335,7 +335,7 @@ void *xs_cmd_alloc_indirect_upload(struct xs_cmd_alloc *alloc, UINT size, UINT64
         {
             const D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_UPLOAD, .CreationNodeMask = 1, .VisibleNodeMask = 1};
             const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
-                    .Width = max(XS_INDIRECT_UPLOAD_SIZE, size), .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1,
+                    .Width = max(XS_INDIRECT_UPLOAD_SIZE, max(size, page_size)), .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1,
                     .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
 
             if (!(page = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*page))))
@@ -352,6 +352,7 @@ void *xs_cmd_alloc_indirect_upload(struct xs_cmd_alloc *alloc, UINT size, UINT64
             page->size = desc.Width;
             page->next = *next;
             *next = page;
+            TRACE("Created %u-byte indirect upload page.\n", page->size);
         }
         page = *next;
         offset = 0;
@@ -365,9 +366,22 @@ void *xs_cmd_alloc_indirect_upload(struct xs_cmd_alloc *alloc, UINT size, UINT64
     return page->data + offset;
 }
 
+/* Sizes include the allocator's alignment. A recorded address stays
+ * fixed, so only the current tail can grow. */
+bool xs_cmd_grow_indirect_upload(struct xs_cmd_alloc *alloc, const void *data, UINT size, UINT grown_size)
+{
+    const struct xs_indirect_upload *page = alloc->indirect_upload;
+    UINT offset = alloc->indirect_upload_offset;
+
+    if (!page || offset < size || page->data + (offset - size) != data
+            || grown_size - size > page->size - offset) return false;
+    alloc->indirect_upload_offset += grown_size - size;
+    return true;
+}
+
 struct xs_indirect_job_table *xs_cmd_alloc_indirect_table(struct xs_cmd_alloc *alloc, UINT64 *va)
 {
-    struct xs_indirect_job_table *table = xs_cmd_alloc_indirect_upload(alloc, sizeof(*table), va, NULL, NULL);
+    struct xs_indirect_job_table *table = xs_cmd_alloc_indirect_upload(alloc, sizeof(*table), 0, va, NULL, NULL);
 
     if (table) table->count = 0;
     return table;

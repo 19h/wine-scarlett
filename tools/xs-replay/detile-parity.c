@@ -60,7 +60,9 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
     const bool alpha_planes = !strcmp(mode, "--linear-planes-alpha");
     const bool mip_updates = !strcmp(mode, "--resident-mips");
     const bool raw_bands = !strncmp(mode, "--raw-band-", 11);
-    const bool wide_band_span = !strcmp(mode, "--raw-band-large-span");
+    const bool small_band_span = !strcmp(mode, "--raw-band-span") || !strcmp(mode, "--raw-band-xor-span")
+            || !strcmp(mode, "--raw-band-bc3-span");
+    const bool wide_band_span = small_band_span || !strcmp(mode, "--raw-band-large-span");
     const bool large_mip_rewrite = !strcmp(mode, "--raw-large-mip-rewrites");
     const bool large_raw = !strncmp(mode, "--raw-band-large", 16) || !strcmp(mode, "--raw-large-all-mips")
             || large_mip_rewrite;
@@ -72,7 +74,7 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
     const bool mixed_states = !strcmp(mode, "--mixed-mips");
     const bool large = large_raw || !strncmp(mode, "--large-", 8);
     const bool bc1 = !strcmp(mode, "--raw-band-large-bc1");
-    const bool bc3 = !strcmp(mode, "--large-bc3") || !strcmp(mode, "--raw-band-bc3")
+    const bool bc3 = !strcmp(mode, "--large-bc3") || !strcmp(mode, "--raw-band-bc3") || !strcmp(mode, "--raw-band-bc3-span")
             || !strcmp(mode, "--raw-band-large-bc3");
     const bool bc7 = !strcmp(mode, "--raw-band-large-bc7");
     const bool compressed = bc1 || bc3 || bc7;
@@ -92,7 +94,8 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
                     : bc7 ? DXGI_FORMAT_BC7_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc.Count = 1,
             .Layout = linear_planes ? D3D12_TEXTURE_LAYOUT_ROW_MAJOR
                     : !strcmp(mode, "--large-xor") || !strcmp(mode, "--raw-xor-updates")
-                    || !strcmp(mode, "--raw-band-xor") || !strcmp(mode, "--raw-band-large-xor") ? 0x119 : 0x105};
+                    || !strcmp(mode, "--raw-band-xor") || !strcmp(mode, "--raw-band-xor-span")
+                    || !strcmp(mode, "--raw-band-large-xor") ? 0x119 : 0x105};
     D3D12_RESOURCE_DESC host = guest, buffer = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Height = 1,
             .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[MIPS * SLICES];
@@ -264,6 +267,7 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
                     {
                         row = wide_band_span ? rows[sub] * (patch ? 3 : 1) / 4
                                 : (i + (large_raw ? sub / MIPS : 0)) % 2 ? rows[sub] - 1 : rows[sub] / 2;
+                        if (small_band_span && (pass & 1)) row = patch ? rows[sub] - 1 : 0;
                         offset = METHOD(computer, 6, texel_offset_fn)(computer, 0, sub % MIPS,
                                 0, row, sub / MIPS, 0, NULL);
                         if (offset >= guest_size) return 4;
@@ -303,7 +307,7 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
             fenced_ticks += after.QuadPart - before.QuadPart;
         }
         if (mip_updates && !pass) queue->detile_failed_recording = false;
-        if (!linear_planes && !burst && pass < PASSES - 1) continue;
+        if (!linear_planes && !burst && !small_band_span && pass < PASSES - 1) continue;
         first_check = pass < PASSES ? pass + 1 - list_count : pass;
         for (check = first_check; check <= pass; ++check)
         {
@@ -391,6 +395,7 @@ int main(int argc, char **argv)
             || !strcmp(argv[1], "--raw-mip-updates") || !strcmp(argv[1], "--raw-xor-updates") || !strcmp(argv[1], "--raw-all-mips")
             || !strcmp(argv[1], "--raw-upload-burst") || !strcmp(argv[1], "--raw-band-updates")
             || !strcmp(argv[1], "--raw-band-burst") || !strcmp(argv[1], "--raw-band-xor") || !strcmp(argv[1], "--raw-band-bc3")
+            || !strcmp(argv[1], "--raw-band-span") || !strcmp(argv[1], "--raw-band-xor-span") || !strcmp(argv[1], "--raw-band-bc3-span")
             || !strcmp(argv[1], "--raw-band-large") || !strcmp(argv[1], "--raw-band-large-span")
             || !strcmp(argv[1], "--raw-band-large-xor") || !strcmp(argv[1], "--raw-band-large-bc3")
             || !strcmp(argv[1], "--raw-band-large-bc1") || !strcmp(argv[1], "--raw-band-large-bc7")

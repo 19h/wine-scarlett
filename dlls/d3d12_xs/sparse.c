@@ -1355,7 +1355,7 @@ static bool xs_sparse_upload_pages(struct xs_device *dev, ID3D12GraphicsCommandL
 
 struct xs_sparse_upload_diff
 {
-    UINT32 run_count, packed_size, run_capacity;
+    UINT32 run_count, changed_size, run_capacity;
     struct xs_sparse_upload_run *runs;
     struct xs_sparse_upload_run inline_runs[128];
     BYTE snapshot[XS_SPARSE_TILE];
@@ -1414,7 +1414,7 @@ static void CALLBACK xs_sparse_compare_uploads(PTP_CALLBACK_INSTANCE instance, v
             continue;
         }
         diff->run_count = 0;
-        diff->packed_size = 0;
+        diff->changed_size = 0;
         if (!diff->runs)
         {
             diff->runs = diff->inline_runs;
@@ -1437,12 +1437,8 @@ static void CALLBACK xs_sparse_compare_uploads(PTP_CALLBACK_INSTANCE instance, v
                     break;
                 }
                 end = xs_sparse_run_end(snapshot, shadow + offset, start + 1, size, false);
-                /* The packed prefix trails the scan cursor. It cannot
-                 * overwrite the unread bytes in this or any later page. */
-                if (diff->packed_size != offset + start)
-                    memmove(diff->snapshot + diff->packed_size, snapshot + start, end - start);
                 diff->runs[diff->run_count++] = (struct xs_sparse_upload_run){offset + start, end - start};
-                diff->packed_size += end - start;
+                diff->changed_size += end - start;
             }
         }
     }
@@ -1451,37 +1447,65 @@ static void CALLBACK xs_sparse_compare_uploads(PTP_CALLBACK_INSTANCE instance, v
 static UINT32 xs_sparse_pack_patches(const struct xs_sparse_upload_diff *diff,
         UINT32 tile_offset, struct xs_sparse_patch *patches)
 {
-    const BYTE *source = diff->snapshot;
-    struct xs_sparse_patch patch = {.word = ~0u};
-    UINT32 i, count = 0;
+    UINT32 i, count = 0, word = ~0u, mask = 0;
 
     /* Runs are ordered and disjoint. Merge changes to the same dword
      * before writing the record to write-combined upload memory. */
     for (i = 0; i < diff->run_count; ++i)
     {
-        UINT32 offset = tile_offset + diff->runs[i].offset, remaining = diff->runs[i].size;
+        UINT32 offset = diff->runs[i].offset, remaining = diff->runs[i].size;
 
         while (remaining)
         {
-            UINT32 word = offset / 4, byte = offset % 4;
-            UINT32 size = min(remaining, 4 - byte), value = 0;
-            UINT32 mask = ~0u >> (8 * (4 - size));
+            UINT32 next = offset / 4, byte = offset % 4;
+            UINT32 size = min(remaining, 4 - byte);
 
-            if (patch.word != word)
+            if (word != next)
             {
-                if (patch.mask) patches[count++] = patch;
-                patch = (struct xs_sparse_patch){.word = word};
+                if (mask)
+                {
+                    UINT32 value;
+
+                    memcpy(&value, diff->snapshot + word * 4, sizeof(value));
+                    patches[count++] = (struct xs_sparse_patch){tile_offset / 4 + word, mask, value & mask};
+                }
+                word = next;
+                mask = 0;
             }
-            memcpy(&value, source, size);
-            patch.mask |= mask << (8 * byte);
-            patch.value |= value << (8 * byte);
-            source += size;
+            mask |= (~0u >> (8 * (4 - size))) << (8 * byte);
             offset += size;
             remaining -= size;
         }
     }
-    if (patch.mask) patches[count++] = patch;
+    if (mask)
+    {
+        UINT32 value;
+
+        memcpy(&value, diff->snapshot + word * 4, sizeof(value));
+        patches[count++] = (struct xs_sparse_patch){tile_offset / 4 + word, mask, value & mask};
+    }
     return count;
+}
+
+static void xs_sparse_update_shadow(BYTE *shadow, const struct xs_sparse_upload_diff *diff)
+{
+    UINT32 start = diff->runs[0].offset, end = start + diff->runs[0].size;
+    UINT32 i;
+
+    /* A short gap between runs lies in captured pages and still matches
+     * the shadow. Merge the CPU copies without including it in GPU writes. */
+    for (i = 1; i < diff->run_count; ++i)
+    {
+        const struct xs_sparse_upload_run *run = &diff->runs[i];
+
+        if (run->offset - end > 32)
+        {
+            memcpy(shadow + start, diff->snapshot + start, end - start);
+            start = run->offset;
+        }
+        end = run->offset + run->size;
+    }
+    memcpy(shadow + start, diff->snapshot + start, end - start);
 }
 
 static void xs_sparse_dispatch_patches(struct xs_sparse_state *state, ID3D12GraphicsCommandList *list,
@@ -1538,11 +1562,11 @@ static bool xs_sparse_scatter_uploads(struct xs_device *dev, ID3D12GraphicsComma
             const struct xs_sparse_upload_diff *diff = &jobs->state->upload_diffs[end];
 
             if (bank->scatter && diff->run_count >= 2 && diff->run_count != ~0u
-                    && diff->packed_size <= sizeof(UINT32) * diff->run_count)
+                    && diff->changed_size <= sizeof(UINT32) * diff->run_count)
             {
                 tiles |= 1ull << end;
                 runs += diff->run_count;
-                bytes += diff->packed_size;
+                bytes += diff->changed_size;
             }
         }
         if (runs < XS_SPARSE_SCATTER_MIN_RUNS) continue;
@@ -1623,28 +1647,21 @@ static bool xs_sparse_upload_tiles(struct xs_device *dev, ID3D12GraphicsCommandL
         }
         if (diff->run_count)
         {
-            BYTE *shadow = slot->bank->shadow + slot->offset;
-            UINT32 j, packed = 0;
-
             if (!(scattered & (1ull << i)))
             {
                 xs_sparse_flush_scatter(state, list, view, batch);
                 if (!batch->uploaded && !batch->zeroed && !batch->zero_count)
                     xs_sparse_barrier(list, slot->bank->buffer, view);
                 if (!xs_stage_sparse_upload_runs(dev, list, slot->bank->buffer, slot->offset,
-                        diff->snapshot, diff->packed_size, diff->runs, diff->run_count))
+                        diff->snapshot, diff->changed_size, diff->runs, diff->run_count))
                 {
                     if (!xs_sparse_upload_pages(dev, list, slot, view, pages, batch, compared)) return false;
                     continue;
                 }
             }
-            for (j = 0; j < diff->run_count; ++j)
-            {
-                memcpy(shadow + diff->runs[j].offset, diff->snapshot + packed, diff->runs[j].size);
-                packed += diff->runs[j].size;
-            }
+            xs_sparse_update_shadow(slot->bank->shadow + slot->offset, diff);
             slot->shadow_has_data = true;
-            batch->uploaded += diff->packed_size;
+            batch->uploaded += diff->changed_size;
         }
         *compared += __builtin_popcount(pages) * XS_SPARSE_CPU_PAGE;
         slot->needs_scan = false;

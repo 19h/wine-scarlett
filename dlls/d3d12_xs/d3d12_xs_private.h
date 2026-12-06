@@ -1845,7 +1845,7 @@ struct xs_sparse_upload_run
     UINT32 offset, size;
 };
 bool xs_stage_sparse_upload_runs(struct xs_device *dev, ID3D12GraphicsCommandList *list, ID3D12Resource *dst,
-        UINT64 offset, const void *data, SIZE_T size, const struct xs_sparse_upload_run *runs, UINT32 count);
+        UINT64 offset, const BYTE *snapshot, SIZE_T size, const struct xs_sparse_upload_run *runs, UINT32 count);
 void xs_sparse_accept_readback(struct xs_resource *res, UINT64 offset, const void *data, SIZE_T size);
 void xs_diag_dump(struct xs_device *dev);
 void xs_dbg_alloc_dump(void);

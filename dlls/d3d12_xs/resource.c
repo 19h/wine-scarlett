@@ -3699,18 +3699,21 @@ bool xs_stage_sparse_upload(struct xs_device *dev, ID3D12GraphicsCommandList *li
 }
 
 bool xs_stage_sparse_upload_runs(struct xs_device *dev, ID3D12GraphicsCommandList *list, ID3D12Resource *dst,
-        UINT64 offset, const void *data, SIZE_T size, const struct xs_sparse_upload_run *runs, UINT32 count)
+        UINT64 offset, const BYTE *snapshot, SIZE_T size, const struct xs_sparse_upload_run *runs, UINT32 count)
 {
     struct xs_upload_chunk *chunk;
     UINT64 src_offset;
     UINT32 i;
 
     if (!(chunk = xs_reserve_upload(dev, size, 16, &src_offset))) return false;
-    memcpy(chunk->ptr + src_offset, data, size);
     for (i = 0; i < count; ++i)
     {
-        xs_record_watch_copy(list, dst, offset + runs[i].offset, chunk->buf, src_offset, runs[i].size);
-        src_offset += runs[i].size;
+        const struct xs_sparse_upload_run *run = &runs[i];
+
+        if (run->size == 1) chunk->ptr[src_offset] = snapshot[run->offset];
+        else memcpy(chunk->ptr + src_offset, snapshot + run->offset, run->size);
+        xs_record_watch_copy(list, dst, offset + run->offset, chunk->buf, src_offset, run->size);
+        src_offset += run->size;
     }
     return true;
 }

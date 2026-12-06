@@ -1748,6 +1748,7 @@ struct xs_upload_recording
     bool attempted;
 };
 ID3D12GraphicsCommandList *xs_get_upload_list(struct xs_upload_recording *upload);
+ID3D12GraphicsCommandList *xs_try_get_upload_list(struct xs_upload_recording *upload);
 bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_recording *upload,
         D3D12_COMMAND_LIST_TYPE cl_type);
 struct gameos_watch_interval;
@@ -1838,8 +1839,8 @@ bool xs_sparse_create_buffer(struct xs_resource *res, const D3D12_RESOURCE_DESC 
 bool xs_sparse_supports_srv_range(struct xs_device *dev, UINT64 offset, UINT64 size);
 void xs_sparse_detach(struct xs_device *dev, struct xs_sparse_view *view);
 void xs_sparse_release(struct xs_device *dev, struct xs_sparse_view *view);
-bool xs_sparse_prepare(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, bool *recorded);
-bool xs_record_sparse_uploads(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, bool *recorded);
+bool xs_sparse_prepare(struct xs_upload_recording *upload, bool *recorded);
+bool xs_record_sparse_uploads(struct xs_upload_recording *upload, bool *recorded);
 bool xs_record_zero_buffer_ranges(struct xs_device *dev, ID3D12GraphicsCommandList *list,
         UINT32 count, const struct vkd3d_buffer_zero_range *ranges);
 void xs_flush_sparse_uploads(void);

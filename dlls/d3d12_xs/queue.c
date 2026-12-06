@@ -329,12 +329,20 @@ static UINT32 xs_ac_join(void)
     return n;
 }
 
-ID3D12GraphicsCommandList *xs_get_upload_list(struct xs_upload_recording *upload)
+static ID3D12GraphicsCommandList *xs_get_upload_list_ex(struct xs_upload_recording *upload, bool wait)
 {
     struct xs_cmd_queue *q = upload->queue;
     UINT32 slot = upload->slot;
+    UINT64 pending = q->upload_slot_fence_val[slot];
+    bool epoch = q->upload_epoch_slots & (1u << slot);
 
     if (upload->attempted) return upload->list;
+    if (!wait && pending)
+    {
+        ID3D12Fence *fence = epoch ? q->epoch_fence : q->upload_fence;
+
+        if (!fence || ID3D12Fence_GetCompletedValue(fence) < pending) return NULL;
+    }
     upload->attempted = true;
     if (!q->upload_fence && FAILED(ID3D12Device2_CreateFence(q->dev->host_dev, 0,
             D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&q->upload_fence)))
@@ -357,13 +365,22 @@ ID3D12GraphicsCommandList *xs_get_upload_list(struct xs_upload_recording *upload
         }
     }
 
-    if (!wait_queue_fence(q->upload_epoch_slots & (1u << slot) ? q->epoch_fence : q->upload_fence,
-            q->upload_slot_fence_val[slot], q->upload_event)
+    if ((wait && !wait_queue_fence(epoch ? q->epoch_fence : q->upload_fence, pending, q->upload_event))
             || FAILED(ID3D12CommandAllocator_Reset(q->upload_alloc[slot]))
             || FAILED(ID3D12GraphicsCommandList_Reset(q->upload_cl[slot], q->upload_alloc[slot], NULL)))
         return NULL;
 
     return upload->list = q->upload_cl[slot];
+}
+
+ID3D12GraphicsCommandList *xs_get_upload_list(struct xs_upload_recording *upload)
+{
+    return xs_get_upload_list_ex(upload, true);
+}
+
+ID3D12GraphicsCommandList *xs_try_get_upload_list(struct xs_upload_recording *upload)
+{
+    return xs_get_upload_list_ex(upload, false);
 }
 
 /* Flush dirty XMem placed resources prior to submitting command lists.
@@ -416,9 +433,6 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
     slot = q->upload_slot % XS_UPLOAD_SLOTS;
     upload.slot = slot;
     upload.type = cl_type;
-    /* Sparse preparation can bind mappings and record while holding the
-     * sparse state lock. Keep its slot wait outside that lock. */
-    if (q->dev->sparse && !xs_get_upload_list(&upload)) goto failed;
     recorded |= xs_device_sync_watched_gpu_memory(q->dev, &upload, cl_type);
     XS_AC_JOIN();
     if (upload.attempted && !upload.list) goto failed;
@@ -430,10 +444,13 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
         recorded |= xs_device_upload_placed_textures(q, upload.list, held_texs, n_dirty);
         xs_ft_add(XS_FT_UP_TEX, ft0);
     }
-    if (q->dev->sparse && !xs_record_sparse_uploads(q, upload.list, &recorded))
+    if (q->dev->sparse && !xs_record_sparse_uploads(&upload, &recorded))
     {
-        ID3D12GraphicsCommandList_Release(q->upload_cl[slot]);
-        q->upload_cl[slot] = NULL;
+        if (upload.list)
+        {
+            ID3D12GraphicsCommandList_Release(upload.list);
+            q->upload_cl[slot] = NULL;
+        }
         xs_device_retire_uploads(q->dev, NULL, 0);
         goto failed;
     }

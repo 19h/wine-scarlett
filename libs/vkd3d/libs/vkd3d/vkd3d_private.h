@@ -496,7 +496,6 @@ struct d3d12_heap *unsafe_impl_from_ID3D12Heap(ID3D12Heap *iface);
 #define VKD3D_RESOURCE_EXTERNAL       0x00000004
 #define VKD3D_RESOURCE_DEDICATED_HEAP 0x00000008
 #define VKD3D_RESOURCE_LINEAR_TILING  0x00000010
-#define VKD3D_RESOURCE_BUFFER_VIEWS   0x00000020 /* has had buffer views: purge the view cache on destruction */
 #define VKD3D_RESOURCE_SPARSE_BUFFER  0x00000040
 #define VKD3D_RESOURCE_COMPACT_BUFFER 0x00000080
 
@@ -544,6 +543,7 @@ struct d3d12_resource
     } u;
     unsigned int flags;
     uint64_t view_serial;   /* Unique from the first view of this buffer. */
+    struct vkd3d_buffer_view_owner *buffer_view_owner;
     unsigned int buffer_view_cache_misses;
     struct vkd3d_retained_buffer_views *retained_buffer_views;
     struct vkd3d_texture_srv_cache *texture_srv_cache;
@@ -658,6 +658,7 @@ struct vkd3d_resource_view
             VkDeviceSize size;
             VkBuffer vk_buffer;   /* for the buffer view cache */
             uint64_t serial;      /* view_serial of the resource it was made for; 0: none */
+            struct vkd3d_buffer_view_owner *owner;
         } buffer;
         struct
         {
@@ -701,17 +702,18 @@ struct vkd3d_view
 
 struct vkd3d_buffer_view_cache_entry
 {
-    VkBuffer buffer;
+    struct vkd3d_buffer_view_owner *owner;
     VkFormat format;
     VkDeviceSize offset, range;
     VkBufferView view;
+    uint64_t serial;
+    unsigned int previous, next;
 };
 #define VKD3D_BUFFER_VIEW_CACHE_SIZE 16384u
 
-void vkd3d_buffer_view_cache_purge(struct d3d12_device *device, VkBuffer buffer);
 void vkd3d_buffer_view_cache_cleanup(struct d3d12_device *device);
 bool vkd3d_create_buffer_view(struct d3d12_device *device, uint32_t magic, VkBuffer vk_buffer,
-        const struct vkd3d_format *format, VkDeviceSize offset, VkDeviceSize size, uint64_t serial,
+        const struct vkd3d_format *format, VkDeviceSize offset, VkDeviceSize size, struct d3d12_resource *resource,
         struct vkd3d_view **view);
 BOOL CDECL vkd3d_scarlett_create_wide_buffer_srv(ID3D12Device *iface, ID3D12Resource *resource,
         UINT64 offset, UINT64 size, D3D12_CPU_DESCRIPTOR_HANDLE destination);

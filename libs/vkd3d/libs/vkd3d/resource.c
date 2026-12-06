@@ -22,8 +22,21 @@
 
 #define VKD3D_NULL_BUFFER_SIZE 16
 #define VKD3D_NULL_VIEW_FORMAT DXGI_FORMAT_R8G8B8A8_UNORM
+#define VKD3D_NULL_SRV_BUFFER_SERIAL UINT64_MAX
+#define VKD3D_NULL_UAV_BUFFER_SERIAL (UINT64_MAX - 1)
 
 uint64_t object_global_serial_id;
+
+/* A descriptor can outlive the resource whose bytes it described. The
+ * owner keeps the cache identity alive without retaining the resource. */
+struct vkd3d_buffer_view_owner
+{
+    unsigned int refcount;
+    unsigned int cached_head;
+    bool retired;
+};
+
+static void vkd3d_retire_buffer_view_owner(struct d3d12_device *device, struct vkd3d_buffer_view_owner *owner);
 
 static inline bool is_cpu_accessible_heap(const D3D12_HEAP_PROPERTIES *properties)
 {
@@ -1270,6 +1283,9 @@ static void d3d12_resource_destroy(struct d3d12_resource *resource, struct d3d12
     if (resource->flags & VKD3D_RESOURCE_EXTERNAL)
         return;
 
+    if (resource->buffer_view_owner)
+        vkd3d_retire_buffer_view_owner(device, resource->buffer_view_owner);
+
     if (resource->retained_buffer_views)
     {
         struct vkd3d_retained_buffer_views *cache = resource->retained_buffer_views;
@@ -1308,11 +1324,7 @@ static void d3d12_resource_destroy(struct d3d12_resource *resource, struct d3d12
         vkd3d_gpu_va_allocator_free(&device->gpu_va_allocator, resource->gpu_address);
 
     if (d3d12_resource_is_buffer(resource))
-    {
-        if (resource->flags & VKD3D_RESOURCE_BUFFER_VIEWS)
-            vkd3d_buffer_view_cache_purge(device, resource->u.vk_buffer);
         VK_CALL(vkDestroyBuffer(device->vk_device, resource->u.vk_buffer, NULL));
-    }
     else
         VK_CALL(vkDestroyImage(device->vk_device, resource->u.vk_image, NULL));
 
@@ -2968,6 +2980,8 @@ static void vkd3d_view_destroy(struct vkd3d_view *view, struct d3d12_device *dev
         case VKD3D_VIEW_TYPE_BUFFER:
             if (!vkd3d_buffer_view_cache_put(device, view))
                 VK_CALL(vkDestroyBufferView(device->vk_device, view->v.u.vk_buffer_view, NULL));
+            if (view->v.info.buffer.owner && !vkd3d_atomic_decrement_u32(&view->v.info.buffer.owner->refcount))
+                vkd3d_free(view->v.info.buffer.owner);
             break;
         case VKD3D_VIEW_TYPE_IMAGE:
             VK_CALL(vkDestroyImageView(device->vk_device, view->v.u.vk_image_view, NULL));
@@ -3514,21 +3528,36 @@ static inline unsigned int vkd3d_buffer_view_cache_hash(VkBuffer buffer, VkForma
     return (unsigned int)(k >> 40);
 }
 
-static VkBufferView vkd3d_buffer_view_cache_take(struct d3d12_device *device, VkBuffer buffer, VkFormat format,
+/* Cache entries stay in their lookup slots. Link the occupied slots so
+ * retirement can dispose of exactly the views of that buffer. Zero is
+ * the end of the chain. Callers hold buffer_view_cache_mutex. */
+static void vkd3d_buffer_view_cache_unlink(struct vkd3d_buffer_view_cache_entry *entries,
+        struct vkd3d_buffer_view_cache_entry *entry)
+{
+    if (entry->previous)
+        entries[entry->previous - 1].next = entry->next;
+    else if (entry->owner)
+        entry->owner->cached_head = entry->next;
+    if (entry->next)
+        entries[entry->next - 1].previous = entry->previous;
+    entry->view = VK_NULL_HANDLE;
+}
+
+static VkBufferView vkd3d_buffer_view_cache_take(struct d3d12_device *device, uint64_t serial, VkFormat format,
         VkDeviceSize offset, VkDeviceSize range)
 {
     struct vkd3d_buffer_view_cache_entry *e;
     VkBufferView view = VK_NULL_HANDLE;
 
-    if (!device->buffer_view_cache || !buffer)
+    if (!device->buffer_view_cache || !serial)
         return VK_NULL_HANDLE;
-    e = &device->buffer_view_cache[vkd3d_buffer_view_cache_hash(buffer, format, offset, range)
+    e = &device->buffer_view_cache[vkd3d_buffer_view_cache_hash((VkBuffer)serial, format, offset, range)
             % VKD3D_BUFFER_VIEW_CACHE_SIZE];
     vkd3d_mutex_lock(&device->buffer_view_cache_mutex);
-    if (e->view && e->buffer == buffer && e->format == format && e->offset == offset && e->range == range)
+    if (e->view && e->serial == serial && e->format == format && e->offset == offset && e->range == range)
     {
         view = e->view;
-        e->view = VK_NULL_HANDLE;
+        vkd3d_buffer_view_cache_unlink(device->buffer_view_cache, e);
     }
     vkd3d_mutex_unlock(&device->buffer_view_cache_mutex);
     return view;
@@ -3538,46 +3567,60 @@ static VkBufferView vkd3d_buffer_view_cache_take(struct d3d12_device *device, Vk
 static bool vkd3d_buffer_view_cache_put(struct d3d12_device *device, const struct vkd3d_view *view)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    struct vkd3d_buffer_view_owner *owner = view->v.info.buffer.owner;
+    struct vkd3d_buffer_view_cache_entry *entries = device->buffer_view_cache;
+    uint64_t serial = view->v.info.buffer.serial;
     struct vkd3d_buffer_view_cache_entry *e;
     VkBufferView old = VK_NULL_HANDLE;
+    unsigned int slot;
 
-    if (!device->buffer_view_cache || !view->v.u.vk_buffer_view || !view->v.info.buffer.vk_buffer
-            || !view->v.format)
+    /* Backed null views are owned by the device and use reserved keys. */
+    if (!entries || (!owner && serial < VKD3D_NULL_UAV_BUFFER_SERIAL))
         return false;
-    e = &device->buffer_view_cache[vkd3d_buffer_view_cache_hash(view->v.info.buffer.vk_buffer,
+    slot = vkd3d_buffer_view_cache_hash((VkBuffer)serial,
             view->v.format->vk_format, view->v.info.buffer.offset, view->v.info.buffer.size)
-            % VKD3D_BUFFER_VIEW_CACHE_SIZE];
+            % VKD3D_BUFFER_VIEW_CACHE_SIZE;
+    e = &entries[slot];
     vkd3d_mutex_lock(&device->buffer_view_cache_mutex);
-    old = e->view;
-    e->buffer = view->v.info.buffer.vk_buffer;
-    e->format = view->v.format->vk_format;
-    e->offset = view->v.info.buffer.offset;
-    e->range = view->v.info.buffer.size;
-    e->view = view->v.u.vk_buffer_view;
+    if (owner && owner->retired)
+    {
+        vkd3d_mutex_unlock(&device->buffer_view_cache_mutex);
+        return false;
+    }
+    if ((old = e->view))
+        vkd3d_buffer_view_cache_unlink(entries, e);
+    *e = (struct vkd3d_buffer_view_cache_entry){.owner = owner, .format = view->v.format->vk_format,
+            .offset = view->v.info.buffer.offset, .range = view->v.info.buffer.size, .view = view->v.u.vk_buffer_view,
+            .serial = serial};
+    if (owner)
+    {
+        if ((e->next = owner->cached_head))
+            entries[e->next - 1].previous = slot + 1;
+        owner->cached_head = slot + 1;
+    }
     vkd3d_mutex_unlock(&device->buffer_view_cache_mutex);
     if (old)
         VK_CALL(vkDestroyBufferView(device->vk_device, old, NULL));
     return true;
 }
 
-void vkd3d_buffer_view_cache_purge(struct d3d12_device *device, VkBuffer buffer)
+static void vkd3d_retire_buffer_view_owner(struct d3d12_device *device, struct vkd3d_buffer_view_owner *owner)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
-    unsigned int i;
+    struct vkd3d_buffer_view_cache_entry *entries = device->buffer_view_cache;
 
-    if (!device->buffer_view_cache)
-        return;
     vkd3d_mutex_lock(&device->buffer_view_cache_mutex);
-    for (i = 0; i < VKD3D_BUFFER_VIEW_CACHE_SIZE; ++i)
+    owner->retired = true;
+    while (owner->cached_head)
     {
-        struct vkd3d_buffer_view_cache_entry *e = &device->buffer_view_cache[i];
-        if (e->view && e->buffer == buffer)
-        {
-            VK_CALL(vkDestroyBufferView(device->vk_device, e->view, NULL));
-            e->view = VK_NULL_HANDLE;
-        }
+        struct vkd3d_buffer_view_cache_entry *e = &entries[owner->cached_head - 1];
+
+        VK_CALL(vkDestroyBufferView(device->vk_device, e->view, NULL));
+        vkd3d_buffer_view_cache_unlink(entries, e);
     }
     vkd3d_mutex_unlock(&device->buffer_view_cache_mutex);
+    if (!vkd3d_atomic_decrement_u32(&owner->refcount))
+        vkd3d_free(owner);
 }
 
 void vkd3d_buffer_view_cache_cleanup(struct d3d12_device *device)
@@ -3595,7 +3638,7 @@ void vkd3d_buffer_view_cache_cleanup(struct d3d12_device *device)
     vkd3d_mutex_destroy(&device->buffer_view_cache_mutex);
 }
 
-static bool vkd3d_create_vk_buffer_view(struct d3d12_device *device,
+static bool vkd3d_create_vk_buffer_view(struct d3d12_device *device, uint64_t serial,
         VkBuffer vk_buffer, const struct vkd3d_format *format,
         VkDeviceSize offset, VkDeviceSize range, VkBufferView *vk_view)
 {
@@ -3621,22 +3664,46 @@ static bool vkd3d_create_vk_buffer_view(struct d3d12_device *device,
     view_desc.format = format->vk_format;
     view_desc.offset = offset;
     view_desc.range = range;
-    if ((*vk_view = vkd3d_buffer_view_cache_take(device, vk_buffer, format->vk_format, offset, range)))
+    if ((*vk_view = vkd3d_buffer_view_cache_take(device, serial, format->vk_format, offset, range)))
         return true;
     if ((vr = VK_CALL(vkCreateBufferView(device->vk_device, &view_desc, NULL, vk_view))) < 0)
         WARN("Failed to create Vulkan buffer view, vr %d.\n", vr);
     return vr == VK_SUCCESS;
 }
 
+static struct vkd3d_buffer_view_owner *vkd3d_get_buffer_view_owner(struct d3d12_resource *resource)
+{
+    struct vkd3d_buffer_view_owner *owner, *existing = NULL;
+
+    if (resource->flags & VKD3D_RESOURCE_EXTERNAL)
+        return NULL;
+    if ((owner = __atomic_load_n(&resource->buffer_view_owner, __ATOMIC_ACQUIRE)))
+        return owner;
+    if (!(owner = vkd3d_calloc(1, sizeof(*owner))))
+        return NULL;
+    owner->refcount = 1;
+    if (__atomic_compare_exchange_n(&resource->buffer_view_owner, &existing, owner, false,
+            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return owner;
+    vkd3d_free(owner);
+    return existing;
+}
+
 bool vkd3d_create_buffer_view(struct d3d12_device *device, uint32_t magic, VkBuffer vk_buffer,
-        const struct vkd3d_format *format, VkDeviceSize offset, VkDeviceSize size, uint64_t serial,
+        const struct vkd3d_format *format, VkDeviceSize offset, VkDeviceSize size, struct d3d12_resource *resource,
         struct vkd3d_view **view)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    struct vkd3d_buffer_view_owner *owner = NULL;
     VkBufferView vk_view = VK_NULL_HANDLE;
     struct vkd3d_view *object;
+    uint64_t serial = 0;
 
-    if (vk_buffer && !vkd3d_create_vk_buffer_view(device, vk_buffer, format, offset, size, &vk_view))
+    if (resource)
+        serial = d3d12_resource_get_buffer_view_serial(resource);
+    else if (vk_buffer)
+        serial = magic == VKD3D_DESCRIPTOR_MAGIC_UAV ? VKD3D_NULL_UAV_BUFFER_SERIAL : VKD3D_NULL_SRV_BUFFER_SERIAL;
+    if (vk_buffer && !vkd3d_create_vk_buffer_view(device, serial, vk_buffer, format, offset, size, &vk_view))
         return false;
 
     if (!(object = vkd3d_view_create(magic, magic == VKD3D_DESCRIPTOR_MAGIC_UAV
@@ -3654,6 +3721,9 @@ bool vkd3d_create_buffer_view(struct d3d12_device *device, uint32_t magic, VkBuf
     object->v.info.buffer.size = size;
     object->v.info.buffer.vk_buffer = vk_buffer;
     object->v.info.buffer.serial = serial;
+    if (vk_view && resource && device->buffer_view_cache && (owner = vkd3d_get_buffer_view_owner(resource)))
+        vkd3d_atomic_increment_u32(&owner->refcount);
+    object->v.info.buffer.owner = owner;
     __atomic_store_n(&object->h.refcount, 1, __ATOMIC_RELEASE);
     *view = object;
     return true;
@@ -3723,7 +3793,7 @@ static bool vkd3d_use_retained_buffer_view(struct vkd3d_retained_buffer_views *c
         if (!(cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE)))
         {
             if (!created && !vkd3d_create_buffer_view(device, magic, resource->u.vk_buffer,
-                    format, offset, size, resource->view_serial, &created))
+                    format, offset, size, resource, &created))
                 return false;
             vkd3d_view_incref(created);
             if (__atomic_compare_exchange_n(slot, &cur, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
@@ -3746,7 +3816,7 @@ static bool vkd3d_use_retained_buffer_view(struct vkd3d_retained_buffer_views *c
         }
     }
     if (!created && !vkd3d_create_buffer_view(device, magic, resource->u.vk_buffer,
-            format, offset, size, resource->view_serial, &created))
+            format, offset, size, resource, &created))
         return false;
     slot = &cache->views[hash % ARRAY_SIZE(cache->views)];
     vkd3d_view_incref(created);
@@ -3810,7 +3880,7 @@ static bool vkd3d_create_transient_buffer_srv(struct d3d12_device *device, struc
         return true;
     }
     created = vkd3d_create_buffer_view(device, VKD3D_DESCRIPTOR_MAGIC_SRV, resource->u.vk_buffer,
-            format, offset, size, resource->view_serial, view);
+            format, offset, size, resource, view);
     if (created)
     {
         vkd3d_view_incref(*view);
@@ -3874,13 +3944,12 @@ static bool vkd3d_create_buffer_view_for_resource(struct d3d12_device *device,
         VkDeviceSize byte_off = offset * element_size, byte_size = size * element_size, width = resource->desc.Width;
         VkDeviceSize texel = format->byte_count ? format->byte_count : 4;
         if (byte_off >= width)
-            return vkd3d_create_buffer_view(device, magic, VK_NULL_HANDLE, format, 0, 0, 0, view);
+            return vkd3d_create_buffer_view(device, magic, VK_NULL_HANDLE, format, 0, 0, NULL, view);
         if (byte_size > width - byte_off)
             byte_size = (width - byte_off) / texel * texel;
         if (!byte_size)
-            return vkd3d_create_buffer_view(device, magic, VK_NULL_HANDLE, format, 0, 0, 0, view);
+            return vkd3d_create_buffer_view(device, magic, VK_NULL_HANDLE, format, 0, 0, NULL, view);
         byte_off += resource->buffer_offset;
-        resource->flags |= VKD3D_RESOURCE_BUFFER_VIEWS;
         d3d12_resource_get_buffer_view_serial(resource);
         /* The descriptor being written already holds this very view (the same descriptor written again):
          * keep it. The serial tells this resource's buffer from a later one with the same handle. */
@@ -3933,7 +4002,7 @@ static bool vkd3d_create_buffer_view_for_resource(struct d3d12_device *device,
             if (can_retain && (cache = vkd3d_try_retain_buffer_views(resource)))
                 return vkd3d_use_retained_buffer_view(cache, hash, resource, magic, format, byte_off, byte_size, view);
             if (!vkd3d_create_buffer_view(device, magic, resource->u.vk_buffer, format,
-                    byte_off, byte_size, resource->view_serial, view))
+                    byte_off, byte_size, resource, view))
                 return false;
             if (slot)
                 __atomic_store_n(slot, *view, __ATOMIC_RELEASE);
@@ -3942,7 +4011,7 @@ static bool vkd3d_create_buffer_view_for_resource(struct d3d12_device *device,
         /* A view created for a UAV counter must stay private while the
          * counter is attached, even if its storage has a weak cache pointer. */
         return vkd3d_create_buffer_view(device, magic, resource->u.vk_buffer,
-                format, byte_off, byte_size, dst ? resource->view_serial : 0, view);
+                format, byte_off, byte_size, resource, view);
     }
 }
 
@@ -4371,7 +4440,7 @@ static void vkd3d_create_null_srv(struct d3d12_desc *descriptor,
 
             vkd3d_create_buffer_view(device, VKD3D_DESCRIPTOR_MAGIC_SRV, null_resources->vk_buffer,
                     vkd3d_get_format(device, DXGI_FORMAT_R32_UINT, false),
-                    0, VKD3D_NULL_BUFFER_SIZE, 0, &descriptor->s.u.view);
+                    0, VKD3D_NULL_BUFFER_SIZE, NULL, &descriptor->s.u.view);
             return;
 
         case D3D12_SRV_DIMENSION_TEXTURE2D:
@@ -4696,7 +4765,7 @@ static void vkd3d_create_null_uav(struct d3d12_desc *descriptor,
 
             vkd3d_create_buffer_view(device, VKD3D_DESCRIPTOR_MAGIC_UAV, null_resources->vk_storage_buffer,
                     vkd3d_get_format(device, DXGI_FORMAT_R32_UINT, false),
-                    0, VKD3D_NULL_BUFFER_SIZE, 0, &descriptor->s.u.view);
+                    0, VKD3D_NULL_BUFFER_SIZE, NULL, &descriptor->s.u.view);
             return;
 
         case D3D12_UAV_DIMENSION_TEXTURE2D:
@@ -4773,7 +4842,8 @@ static void vkd3d_create_buffer_uav(struct d3d12_desc *descriptor, struct d3d12_
         VKD3D_ASSERT(desc->u.Buffer.StructureByteStride);
 
         format = vkd3d_get_format(device, DXGI_FORMAT_R32_UINT, false);
-        if (!vkd3d_create_vk_buffer_view(device, counter_resource->u.vk_buffer, format,
+        if (!vkd3d_create_vk_buffer_view(device, d3d12_resource_get_buffer_view_serial(counter_resource),
+                counter_resource->u.vk_buffer, format,
                 counter_resource->buffer_offset + desc->u.Buffer.CounterOffsetInBytes,
                 sizeof(uint32_t), &view->v.vk_counter_view))
         {
@@ -4953,6 +5023,7 @@ void vkd3d_get_raw_buffer_view(struct d3d12_device *device, D3D12_GPU_VIRTUAL_AD
     {
         view->buffer = type == D3D12_ROOT_PARAMETER_TYPE_UAV
                 ? device->null_resources.vk_storage_buffer : device->null_resources.vk_buffer;
+        view->serial = type == D3D12_ROOT_PARAMETER_TYPE_UAV ? VKD3D_NULL_UAV_BUFFER_SERIAL : VKD3D_NULL_SRV_BUFFER_SERIAL;
         if (!address)
             WARN("Using a backed null buffer view.\n");
     }
@@ -4963,7 +5034,7 @@ bool vkd3d_create_raw_buffer_view(struct d3d12_device *device,
 {
     const struct vkd3d_format *format = vkd3d_get_format(device, DXGI_FORMAT_R32_UINT, false);
 
-    return vkd3d_create_vk_buffer_view(device, view->buffer, format, view->offset, view->range, vk_buffer_view);
+    return vkd3d_create_vk_buffer_view(device, view->serial, view->buffer, format, view->offset, view->range, vk_buffer_view);
 }
 
 bool vkd3d_create_typed_root_buffer_view(struct d3d12_device *device, const struct vkd3d_raw_buffer_view *view,
@@ -4974,7 +5045,7 @@ bool vkd3d_create_typed_root_buffer_view(struct d3d12_device *device, const stru
     return format && view->range && !(view->offset % vkd3d_get_required_texel_buffer_alignment(device, format))
             && !(view->range % format->byte_count)
             && view->range / format->byte_count <= device->vk_info.device_limits.maxTexelBufferElements
-            && vkd3d_create_vk_buffer_view(device, view->buffer, format, view->offset, view->range, vk_buffer_view);
+            && vkd3d_create_vk_buffer_view(device, view->serial, view->buffer, format, view->offset, view->range, vk_buffer_view);
 }
 
 /* samplers */

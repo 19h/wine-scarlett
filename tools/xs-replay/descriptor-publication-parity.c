@@ -247,15 +247,23 @@ static int test_publication(struct test_device *d, ID3D12Resource *const *textur
     return 0;
 }
 
-static int time_publication(struct test_device *d, ID3D12Resource *const *textures, const char *mode, UINT count)
+static float texel_value(UINT bank, UINT slot)
+{
+    return (bank ? 1.0f : 0.5f) + (slot % 4) * 0.125f;
+}
+
+static int time_publication(struct test_device *d, ID3D12Resource *const *resources, const char *mode, UINT count)
 {
     enum { WARMUP = 4, PASSES = 16 };
     static const char code[] = "Texture2D<float> tex : register(t0); RWByteAddressBuffer result : register(u0);\n"
             "[numthreads(1,1,1)] void main() { result.Store(0, asuint(tex.Load(int3(0, 0, 0)))); }\n";
     static const char storage_code[] = "RWTexture2D<float> tex : register(u1); RWByteAddressBuffer result : register(u0);\n"
             "[numthreads(1,1,1)] void main() { result.Store(0, asuint(tex[uint2(0, 0)])); }\n";
-    const BOOL storage = !strcmp(mode, "--storage");
-    const BOOL bulk = storage || !strcmp(mode, "--bulk");
+    static const char texel_code[] = "RWBuffer<float> tex : register(u1); RWByteAddressBuffer result : register(u0);\n"
+            "[numthreads(1,1,1)] void main() { result.Store(0, asuint(tex[0])); }\n";
+    const BOOL texel = !strncmp(mode, "--texel-uav", sizeof("--texel-uav") - 1);
+    const BOOL storage = texel || !strcmp(mode, "--storage");
+    const BOOL bulk = !strcmp(mode, "--storage") || !strcmp(mode, "--bulk") || !strcmp(mode, "--texel-uav");
     const UINT stride = !strcmp(mode, "--spread") ? 32 : 1;
     const BOOL sparse = !strcmp(mode, "--sparse");
     const D3D12_DESCRIPTOR_RANGE range = {storage ? D3D12_DESCRIPTOR_RANGE_TYPE_UAV : D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
@@ -293,8 +301,15 @@ static int time_publication(struct test_device *d, ID3D12Resource *const *textur
     {
         D3D12_CPU_DESCRIPTOR_HANDLE handle = {first_src.ptr + i * d->view_inc};
 
-        if (storage) ID3D12Device_CreateUnorderedAccessView(d->device, textures[i / count], NULL, NULL, handle);
-        else ID3D12Device_CreateShaderResourceView(d->device, textures[i / count], NULL, handle);
+        if (texel)
+        {
+            const D3D12_UNORDERED_ACCESS_VIEW_DESC view = {.Format = DXGI_FORMAT_R32_FLOAT,
+                    .ViewDimension = D3D12_UAV_DIMENSION_BUFFER, .Buffer = {(i % count % 4) * 64, 1}};
+
+            ID3D12Device_CreateUnorderedAccessView(d->device, resources[i / count], NULL, &view, handle);
+        }
+        else if (storage) ID3D12Device_CreateUnorderedAccessView(d->device, resources[i / count], NULL, NULL, handle);
+        else ID3D12Device_CreateShaderResourceView(d->device, resources[i / count], NULL, handle);
     }
 
     CHECK(ID3D12Device_CreateCommittedResource(d->device, &local, 0, &buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -302,20 +317,23 @@ static int time_publication(struct test_device *d, ID3D12Resource *const *textur
     buffer.Flags = 0;
     CHECK(ID3D12Device_CreateCommittedResource(d->device, &down, 0, &buffer, D3D12_RESOURCE_STATE_COPY_DEST,
             NULL, &IID_ID3D12Resource, (void **)&readback));
-    if (create_pipeline(d, &root_desc, storage ? storage_code : code, &root, &pipeline)) return 3;
+    if (create_pipeline(d, &root_desc, texel ? texel_code : storage ? storage_code : code, &root, &pipeline)) return 3;
     CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&result));
 
     d->begin_batch(d->device, &batch);
     for (pass = 0; pass < PASSES; ++pass)
     {
         D3D12_CPU_DESCRIPTOR_HANDLE bank = {first_src.ptr + (pass % 2) * count * d->view_inc};
+        D3D12_GPU_DESCRIPTOR_HANDLE table = ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(dst);
+        const UINT slot = texel ? (97 * pass) & (count - 1) : 0;
+        const float expected = texel ? texel_value(pass % 2, slot) : pass % 2 ? 0.25f : 0.5f;
 
+        table.ptr += slot * d->view_inc;
         CHECK(ID3D12CommandAllocator_Reset(d->allocator));
         CHECK(ID3D12GraphicsCommandList_Reset(d->list, d->allocator, pipeline));
         ID3D12GraphicsCommandList_SetDescriptorHeaps(d->list, 1, &dst);
         ID3D12GraphicsCommandList_SetComputeRootSignature(d->list, root);
-        ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(d->list, 0,
-                ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(dst));
+        ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(d->list, 0, table);
         ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(d->list, 1, ID3D12Resource_GetGPUVirtualAddress(output));
         ID3D12GraphicsCommandList_Dispatch(d->list, 1, 1, 1);
         barrier.Transition = (D3D12_RESOURCE_TRANSITION_BARRIER){output, 0,
@@ -340,7 +358,11 @@ static int time_publication(struct test_device *d, ID3D12Resource *const *textur
         ID3D12CommandQueue_ExecuteCommandLists(d->queue, 1, (ID3D12CommandList *const *)&d->list);
         QueryPerformanceCounter(&submitted);
         if (finish_submit(d)) return 3;
-        EXPECT(*result == (pass % 2 ? 0.25f : 0.5f));
+        if (*result != expected)
+        {
+            fprintf(stderr, "Pass %u, slot %u: expected %f, got %f.\n", pass, slot, expected, *result);
+            return 2;
+        }
         if (pass >= WARMUP)
         {
             write_ticks += written.QuadPart - before.QuadPart;
@@ -348,7 +370,8 @@ static int time_publication(struct test_device *d, ID3D12Resource *const *textur
         }
     }
     d->end_batch(&batch);
-    printf("%u image slots, %.3f ms CPU write and %.3f ms CPU submit over %u warm passes.\n", count,
+    printf("%u %s slots, %.3f ms CPU write and %.3f ms CPU submit over %u warm passes.\n", count,
+            texel ? "storage texel" : "image",
             1000.0 * write_ticks / (frequency.QuadPart * (PASSES - WARMUP)),
             1000.0 * submit_ticks / (frequency.QuadPart * (PASSES - WARMUP)), PASSES - WARMUP);
     ID3D12Resource_Unmap(readback, 0, NULL);
@@ -368,7 +391,7 @@ int main(int argc, char **argv)
     const D3D12_HEAP_PROPERTIES up = {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1};
     D3D12_RESOURCE_DESC tex = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 1, 1, 1, 1,
             DXGI_FORMAT_R32_FLOAT, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN};
-    const D3D12_RESOURCE_DESC buffer = {D3D12_RESOURCE_DIMENSION_BUFFER, 0, 1024,
+    D3D12_RESOURCE_DESC buffer = {D3D12_RESOURCE_DIMENSION_BUFFER, 0, 1024,
             1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     D3D12_TEXTURE_COPY_LOCATION src = {.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             .PlacedFootprint.Footprint = {DXGI_FORMAT_R32_FLOAT, 1, 1, 1, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT}};
@@ -378,7 +401,8 @@ int main(int argc, char **argv)
     struct test_device d = {0};
     float *map;
     const BOOL before_recording = argc > 1 && !strcmp(argv[1], "--before-recording");
-    const BOOL storage = argc > 1 && !strcmp(argv[1], "--storage");
+    const BOOL texel = argc > 1 && !strncmp(argv[1], "--texel-uav", sizeof("--texel-uav") - 1);
+    const BOOL storage = texel || (argc > 1 && !strcmp(argv[1], "--storage"));
     UINT i;
     int status;
 
@@ -395,19 +419,35 @@ int main(int argc, char **argv)
     CHECK(ID3D12Device_CreateFence(d.device, 0, 0, &IID_ID3D12Fence, (void **)&d.fence));
     d.view_inc = ID3D12Device_GetDescriptorHandleIncrementSize(d.device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     d.sampler_inc = ID3D12Device_GetDescriptorHandleIncrementSize(d.device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+    if (texel) buffer.Width = 2048;
     CHECK(ID3D12Device_CreateCommittedResource(d.device, &up, 0, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ,
             NULL, &IID_ID3D12Resource, (void **)&upload));
     CHECK(ID3D12Resource_Map(upload, 0, NULL, (void **)&map));
     if (storage) tex.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     for (i = 0; i < 2; ++i)
     {
-        src.pResource = upload;
-        src.PlacedFootprint.Offset = i * D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
-        map[src.PlacedFootprint.Offset / sizeof(*map)] = i ? 0.25f : 0.5f;
-        CHECK(ID3D12Device_CreateCommittedResource(d.device, &local, 0, &tex, D3D12_RESOURCE_STATE_COPY_DEST,
-                NULL, &IID_ID3D12Resource, (void **)&textures[i]));
-        dst.pResource = textures[i];
-        ID3D12GraphicsCommandList_CopyTextureRegion(d.list, &dst, 0, 0, 0, &src, NULL);
+        if (texel)
+        {
+            D3D12_RESOURCE_DESC texels = buffer;
+            UINT j;
+
+            texels.Width = 1024;
+            texels.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            for (j = 0; j < 4; ++j) map[256 * i + 64 * j] = texel_value(i, j);
+            CHECK(ID3D12Device_CreateCommittedResource(d.device, &local, 0, &texels, D3D12_RESOURCE_STATE_COPY_DEST,
+                    NULL, &IID_ID3D12Resource, (void **)&textures[i]));
+            ID3D12GraphicsCommandList_CopyBufferRegion(d.list, textures[i], 0, upload, 1024 * i, texels.Width);
+        }
+        else
+        {
+            src.pResource = upload;
+            src.PlacedFootprint.Offset = i * D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+            map[src.PlacedFootprint.Offset / sizeof(*map)] = i ? 0.25f : 0.5f;
+            CHECK(ID3D12Device_CreateCommittedResource(d.device, &local, 0, &tex, D3D12_RESOURCE_STATE_COPY_DEST,
+                    NULL, &IID_ID3D12Resource, (void **)&textures[i]));
+            dst.pResource = textures[i];
+            ID3D12GraphicsCommandList_CopyTextureRegion(d.list, &dst, 0, 0, 0, &src, NULL);
+        }
         barrier.Transition = (D3D12_RESOURCE_TRANSITION_BARRIER){textures[i], 0,
                 D3D12_RESOURCE_STATE_COPY_DEST, storage ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
                         : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};

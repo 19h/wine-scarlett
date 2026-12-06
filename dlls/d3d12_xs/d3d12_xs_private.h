@@ -562,7 +562,7 @@ struct xs_stage_cache_entry
  * bound it are given to a queue: the console GPU reads bound memory when a list runs, not when it is bound.
  * Used for the buffers behind descriptor heap slots (xs_stage_mirror in resource.c); addresses that are baked into
  * a host list (root descriptors, vertex and index buffers) still get a snapshot per bind. */
-#define XS_STAGE_HASH_BITS 16u
+#define XS_STAGE_HASH_INITIAL_BITS 16u
 #define XS_STAGE_MAX_ENTS  (1u << 20)
 struct xs_stage_ent
 {
@@ -809,8 +809,8 @@ struct xs_device
     LONG64                     stage_miss_bytes;
     /* Mirror slots (struct xs_stage_ent), all under dev->lock */
     struct xs_stage_ent       *stage_ents;           /* XS_STAGE_MAX_ENTS reserved, committed in steps; [0] unused */
-    UINT32                     stage_ent_count, stage_ent_commit, stage_free;
-    UINT32                    *stage_heads;          /* 1 << XS_STAGE_HASH_BITS bucket heads */
+    UINT32                     stage_ent_count, stage_ent_commit, stage_free, stage_hash_bits;
+    UINT32                    *stage_heads;          /* 1 << stage_hash_bits bucket heads */
     UINT32                     stage_q_head[4];      /* per ring quarter: the entries whose slot lies in it */
     volatile LONG              stage_sync_serial;
     volatile LONG              stage_n_memo, stage_n_shared, stage_n_new, stage_n_same, stage_n_copy, stage_n_stale,

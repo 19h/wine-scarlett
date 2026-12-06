@@ -5408,7 +5408,7 @@ struct xs_ww_collect
 };
 
 #define XS_WW_CHUNK 32u
-#define XS_WW_PHYSICAL_CHUNK 64u
+#define XS_WW_LARGE_CHUNK 64u
 
 static bool xs_ww_reserve(UINT64 **pages, UINT32 *cap, UINT32 need)
 {
@@ -5551,9 +5551,9 @@ static void xs_ww_dispatch(struct xs_ww_collect *c, bool parallel)
     UINT32 chunks, i;
     PTP_WORK work = NULL;
 
-    /* A large journal-only pass needs no copied page array. Use all
-     * 64 ABI intervals to amortize sampling and taking the VM lock. */
-    c->chunk_size = c->journal_only && c->n >= 256 ? XS_WW_PHYSICAL_CHUNK : XS_WW_CHUNK;
+    /* Amortize the GameOS call and VM lock on fragmented scans. Ordinary
+     * scans keep smaller chunks until all workers can claim a full batch. */
+    c->chunk_size = c->n >= (c->journal_only ? 256u : 512u) ? XS_WW_LARGE_CHUNK : XS_WW_CHUNK;
     chunks = (c->n + c->chunk_size - 1) / c->chunk_size;
     if (parallel && chunks > 1 && (work = CreateThreadpoolWork(xs_ww_collect_proc, c, NULL)))
         for (i = 1; i < min(chunks, 8u); ++i) SubmitThreadpoolWork(work);

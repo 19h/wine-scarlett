@@ -1484,9 +1484,16 @@ static __thread struct
     struct xs_stage_ref refs[512];
 } xs_stage_record_cache;
 
+struct xs_stage_sync_stats
+{
+    LONG shared, created, same, copied, pending, stale, fault;
+    LONG64 bytes;
+};
+
 struct xs_stage_watch_cache
 {
     struct xs_device *device;
+    struct xs_stage_sync_stats stats;
     struct xs_stage_watch_entry
     {
         struct xs_stage_ref ref;
@@ -1690,14 +1697,10 @@ static bool xs_stage_content_guarded(void *dst, const void *src, UINT64 len, str
     return ok;
 }
 
-struct xs_stage_sync_stats
-{
-    LONG same, copied, pending, stale, fault;
-    LONG64 bytes;
-};
-
 static void xs_stage_add_sync_stats(struct xs_device *dev, const struct xs_stage_sync_stats *stats)
 {
+    if (stats->shared) InterlockedExchangeAdd(&dev->stage_n_shared, stats->shared);
+    if (stats->created) InterlockedExchangeAdd(&dev->stage_n_new, stats->created);
     if (stats->same) InterlockedExchangeAdd(&dev->stage_n_same, stats->same);
     if (stats->copied) InterlockedExchangeAdd(&dev->stage_n_copy, stats->copied);
     if (stats->pending) InterlockedExchangeAdd(&dev->stage_n_pending, stats->pending);
@@ -1840,7 +1843,8 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
     UINT64 avail = 0, dst_off = 0;
     UINT32 e, q = 0, q_gen = 0;
     bool created = false, noted = false;
-    struct xs_stage_sync_stats stats = {0};
+    struct xs_stage_sync_stats local_stats = {0};
+    struct xs_stage_sync_stats *stats = watched ? &xs_stage_watch->stats : &local_stats;
 
     xs_stage_lock(dev);
     if (!ensure_transient_ring_locked(dev))
@@ -1919,21 +1923,53 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
     if (created)
     {
         /* filled before the lock is released: a slot never shows ring garbage to anyone */
-        xs_stage_store_locked(dev, s, avail, true, &stats);
+        xs_stage_store_locked(dev, s, avail, true, stats);
         s->read_epoch = epoch;
         s->readable = avail;
         if (watched && s->hashed && s->avail == s->size) watched->epoch = epoch;
-        InterlockedIncrement(&dev->stage_n_new);
+        if (watched) ++stats->created;
+        else InterlockedIncrement(&dev->stage_n_new);
         xs_stage_unlock(dev);
-        xs_stage_add_sync_stats(dev, &stats);
+        if (!watched) xs_stage_add_sync_stats(dev, stats);
         return out_va;
     }
-    InterlockedIncrement(&dev->stage_n_shared);
+    if (watched) ++stats->shared;
+    else InterlockedIncrement(&dev->stage_n_shared);
     if (noted)
     {
         /* the list brings the slot up to date when it is given to a queue (xs_stage_sync_lists) */
         xs_stage_unlock(dev);
         return out_va;
+    }
+    /* A watched view with a current layout proof only needs a bounded
+     * read. Use the same bytes to compare and refresh while this entry
+     * still owns the ring slot. Longer reads use the unlocked path. */
+    if (watched && size <= sizeof(struct xs_h128) && s->readable == size && xs_read_epoch_current(&s->read_epoch))
+    {
+        struct xs_h128 content;
+
+        if (xs_stage_content_guarded(NULL, src, size, &content))
+        {
+            UINT64 sync_epoch = 0;
+
+            watched->epoch = s->read_epoch;
+            if (s->hashed && s->avail == size && s->h_lo == content.lo && s->h_hi == content.hi)
+                ++stats->same;
+            else
+            {
+                memcpy(dev->transient_ptr + s->ring_off, &content, size);
+                s->h_lo = content.lo;
+                s->h_hi = content.hi;
+                s->avail = size;
+                s->hashed = 1;
+                sync_epoch = s->sync_epoch;
+                ++stats->copied;
+                stats->bytes += size;
+            }
+            xs_stage_unlock(dev);
+            if (sync_epoch) stats->pending += sync_epoch > xs_device_gpu_safe_epoch(dev);
+            return out_va;
+        }
     }
     /* No list follows this up (descriptor creation and copy, heap sync before a submission, a note that could not
      * be stored): the bytes of this moment, like the snapshot this replaces. */
@@ -1951,8 +1987,8 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
         epoch.sequence = 0;
         avail = ~0ull;
     }
-    if (xs_stage_refresh(dev, &v, NULL, avail, NULL, watched ? &epoch : NULL, &stats) && watched) watched->epoch = epoch;
-    xs_stage_add_sync_stats(dev, &stats);
+    if (xs_stage_refresh(dev, &v, NULL, avail, NULL, watched ? &epoch : NULL, stats) && watched) watched->epoch = epoch;
+    if (!watched) xs_stage_add_sync_stats(dev, stats);
     return out_va;
 }
 
@@ -6015,6 +6051,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
         }
         watch_intervals = iv_index;
         if (use_pre) xs_ww_collect_free(&pre);
+        if (have_stage_watch) xs_stage_add_sync_stats(dev, &stage_watch.stats);
         if (profile && dev->in_3d_world >= 2 && !(dev->dbg_present_count % 50))
         {
             LARGE_INTEGER freq;

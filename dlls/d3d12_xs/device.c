@@ -1592,6 +1592,7 @@ static bool xs_pso_compile_stage(struct xs_pso *p, const void *data, SIZE_T size
     if (stage == XS_STAGE_CS)
     {
         if (p->dev->packed_float16) a8_rt_mask |= XS_SHADER_PACKED_FLOAT16;
+        if (p->dev->packed_float16_fma) a8_rt_mask |= XS_SHADER_PACKED_FLOAT16_FMA;
         if (p->dev->create_wide_buffer_srv) a8_rt_mask |= XS_SHADER_WIDE_BUFFER_SRV;
         if (p->dev->wide_buffer_robust_reads) a8_rt_mask |= XS_SHADER_WIDE_BUFFER_ROBUST_READS;
         if (p->dev->shader_subgroup_32 && p->dev->shader_float64 && xs_water_light_variant(data, size))
@@ -1824,6 +1825,7 @@ static void xs_pso_build_compute_batch(struct xs_pso *p)
     if (p->unsafe || xs_water_light_variant(p->cs.data, p->cs.size) || xs_irradiance_variant(p->cs.data, p->cs.size)) return;
     if (p->dev->packed_b5_uav) flags |= XS_SHADER_PACKED_B5_UAV;
     if (p->dev->packed_float16) flags |= XS_SHADER_PACKED_FLOAT16;
+    if (p->dev->packed_float16_fma) flags |= XS_SHADER_PACKED_FLOAT16_FMA;
     if (p->dev->create_wide_buffer_srv) flags |= XS_SHADER_WIDE_BUFFER_SRV;
     if (p->dev->wide_buffer_robust_reads) flags |= XS_SHADER_WIDE_BUFFER_ROBUST_READS;
     if (xs_host_has_image_atomic64(p->dev->host_dev)) flags |= XS_SHADER_IMAGE_ATOMIC64;
@@ -4745,6 +4747,14 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
             &dev->packed_b5_uav, sizeof(dev->packed_b5_uav));
     ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_SCARLETT_PACKED_FLOAT16,
             &dev->packed_float16, sizeof(dev->packed_float16));
+    if (dev->packed_float16)
+    {
+        BOOL fma = FALSE;
+
+        ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_SCARLETT_PACKED_FLOAT16_FMA,
+                &fma, sizeof(fma));
+        dev->packed_float16_fma = fma;
+    }
     {
         const char *exact = XS_GETENV("XS_WATER_WAVE_EXACT");
         const char *irradiance = XS_GETENV("XS_IRRADIANCE_EXACT");

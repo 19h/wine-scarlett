@@ -947,6 +947,7 @@ struct xs_device
     HRESULT (CDECL *set_mesh_merge_view)(ID3D12GraphicsCommandList *, UINT64, UINT, UINT64);
     BOOL packed_float16;
     bool host_vrs_unsupported;
+    bool packed_float16_fma;
     struct xs_pool_fit *pool_fits[XS_MEM_POOL_COUNT];
     SRWLOCK pool_growth[XS_MEM_POOL_COUNT];
     CONDITION_VARIABLE transient_write_idle;
@@ -1232,6 +1233,7 @@ struct xs_shader_blob
 /* Shader translation options carried alongside the A8 render-target mask. */
 #define XS_SHADER_QUAD_MASK_SHIFT 8
 #define XS_SHADER_QUAD_MASK_FLAGS (0xfu << XS_SHADER_QUAD_MASK_SHIFT)
+#define XS_SHADER_PACKED_FLOAT16_FMA (1u << 21)
 #define XS_SHADER_WIDE_BUFFER_ROBUST_READS (1u << 22)
 #define XS_SHADER_BUFFER_EXEC_GUARD (1u << 23)
 #define XS_SHADER_PACKED_FLOAT16 (1u << 24)

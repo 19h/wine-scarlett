@@ -971,6 +971,7 @@ struct xs_device
     UINT32 static_upload_cache_capacity;
     UINT64 static_upload_generation, static_upload_cache_generation;
     bool static_upload_snapshot_active; /* dev->lock, serialized by the collector */
+    struct xs_upload_chunk *upload_pending; /* fenced batches under upload_lock */
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);

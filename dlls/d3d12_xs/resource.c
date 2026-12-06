@@ -9473,12 +9473,45 @@ static bool xs_formats_compatible(DXGI_FORMAT res_fmt, DXGI_FORMAT view_fmt)
     return xs_format_to_typeless(rf) == xs_format_to_typeless(vf);
 }
 
+#define XS_STATIC_UPLOAD_WINDOW_SIZE 4096u
+
+/* A scattered workload keeps its narrow mirrors. Admit a full page only
+ * once several distinct static views already use it. The raw cache lock
+ * protects the index and the views' upload registration. */
+static bool xs_admit_static_upload_window_locked(const struct xs_device *dev, UINT64 base)
+{
+    const struct xs_va_index *ix = &dev->raw_range_index;
+    UINT32 i, views = 0, bytes = 0;
+    UINT64 end = base + XS_STATIC_UPLOAD_WINDOW_SIZE;
+
+    if (!ix->small_heads) return false;
+    i = ix->small_heads[xs_vai_hash(base >> 16, XS_VAI_SMALL_BITS)];
+    for (; i; i = ix->ents[i].next)
+    {
+        const struct xs_va_index_ent *entry = &ix->ents[i];
+
+        if (entry->base < base || entry->base >= end || entry->size > end - entry->base
+                || !entry->res->static_upload_prev) continue;
+        bytes += entry->size;
+        if (++views >= 3 && bytes >= 256) return true;
+    }
+    return false;
+}
+
+enum xs_raw_view_kind
+{
+    XS_RAW_VIEW,
+    XS_RAW_SPARSE_VIEW,
+    XS_RAW_STATIC_UPLOAD_WINDOW,
+};
+
 /* Lazily resolve or create a host Vulkan texture backing for CreatePlacedRawShaderResourceViewX / UAVX.
  * First reuses any title-created placed texture at exact VA (so GPU-written RTs/copies are sampled directly!),
  * then reuses a cached raw-placed texture for (va, normalized rdesc), otherwise creates & caches one. */
 static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va,
-        const D3D12_RESOURCE_DESC *rdesc, DXGI_FORMAT view_fmt, UINT32 req_base_mip, bool sparse_srv)
+        const D3D12_RESOURCE_DESC *rdesc, DXGI_FORMAT view_fmt, UINT32 req_base_mip, enum xs_raw_view_kind kind)
 {
+    const bool sparse_srv = kind == XS_RAW_SPARSE_VIEW, upload_window = kind == XS_RAW_STATIC_UPLOAD_WINDOW;
     D3D12_RESOURCE_DESC norm, clean;
     D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
     struct xs_resource *r = NULL;
@@ -9507,7 +9540,7 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
 
     /* 1. Reuse any existing placed/committed texture at exact VA with matching geometry & compatible format
      *    (critical when the GPU rendered to or copied into a placed texture and a raw SRV aliases it!) */
-    n_exact = sparse_srv ? 0 : xs_va_lookup_exact(dev, va, exact, ARRAY_SIZE(exact));
+    n_exact = kind == XS_RAW_VIEW ? xs_va_lookup_exact(dev, va, exact, ARRAY_SIZE(exact)) : 0;
     for (i = 0; i < n_exact; ++i)
     {
         struct xs_resource *cand = exact[i];
@@ -9553,7 +9586,7 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
         struct xs_resource *cand;
         for (cand = dev->raw_va_buckets[xs_raw_va_hash(va)]; cand; cand = cand->raw_hash_next)
         {
-            if (cand->xbox_va != va || !!cand->sparse != sparse_srv) continue;
+            if (cand->xbox_va != va || !!cand->sparse != sparse_srv || cand->static_upload_window != upload_window) continue;
             if (cand->host_base_mip > req_base_mip) continue;
             if (cand->desc.Dimension == norm.Dimension
                     && cand->desc.Width == norm.Width
@@ -9574,6 +9607,11 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
         }
     }
 
+    if (upload_window && !xs_admit_static_upload_window_locked(dev, va))
+    {
+        LeaveCriticalSection(&dev->lock);
+        return NULL;
+    }
     LeaveCriticalSection(&dev->lock);
 
     /* 3. Lazily create a host resource for the guest address. */
@@ -9592,6 +9630,7 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
             : D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
     r->is_placed_x = true;
     r->is_raw_placed = true;
+    r->static_upload_window = upload_window;
     r->xbox_va = va;
     r->cpu_ptr = (void *)(uintptr_t)va;
     r->cpu_dirty = true;
@@ -9747,7 +9786,7 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
 struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va,
         const D3D12_RESOURCE_DESC *rdesc, DXGI_FORMAT view_fmt, UINT32 req_base_mip)
 {
-    return xs_resource_get_or_create_raw_view(dev, va, rdesc, view_fmt, req_base_mip, false);
+    return xs_resource_get_or_create_raw_view(dev, va, rdesc, view_fmt, req_base_mip, XS_RAW_VIEW);
 }
 
 static bool xs_has_private_placed_buffer(const struct xs_resource *res)
@@ -9795,6 +9834,35 @@ static bool xs_va_has_private_buffer_overlap(const struct xs_device *dev, UINT64
     return false;
 }
 
+struct xs_resource *xs_resource_get_or_create_static_upload_window(struct xs_device *dev, UINT64 va, UINT32 size)
+{
+    const UINT64 prefix = va % XS_STATIC_UPLOAD_WINDOW_SIZE, base = va - prefix;
+    D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = XS_STATIC_UPLOAD_WINDOW_SIZE,
+            .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+            .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    struct xs_resource *res;
+    bool overlap;
+
+    if (!dev->supports_static_upload_srv_range || !base || base > UINT64_MAX - XS_STATIC_UPLOAD_WINDOW_SIZE
+            || !size || size >= XS_STATIC_UPLOAD_WINDOW_SIZE || size > XS_STATIC_UPLOAD_WINDOW_SIZE - prefix
+            || (va & 15) || !dev->supports_static_upload_srv_range(dev->host_dev0, prefix, size))
+        return NULL;
+
+    /* A registered placed buffer can own newer GPU bytes for this range. */
+    xs_dev_lock_enter(&dev->lock);
+    overlap = xs_va_has_private_buffer_overlap(dev, va, va + size);
+    LeaveCriticalSection(&dev->lock);
+    if (overlap || !(res = xs_resource_get_or_create_raw_view(dev, base, &desc, DXGI_FORMAT_UNKNOWN, 0,
+            XS_RAW_STATIC_UPLOAD_WINDOW))) return NULL;
+
+    if (readable_bytes_at((const void *)(UINT_PTR)base, XS_STATIC_UPLOAD_WINDOW_SIZE) != XS_STATIC_UPLOAD_WINDOW_SIZE)
+    {
+        IUnknown_Release((IUnknown *)res);
+        return NULL;
+    }
+    return res;
+}
+
 struct xs_resource *xs_resource_get_or_create_sparse_srv(struct xs_device *dev, UINT64 va, UINT64 size, bool whole_tiles)
 {
     const UINT64 alignment = whole_tiles ? D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT
@@ -9826,7 +9894,7 @@ struct xs_resource *xs_resource_get_or_create_sparse_srv(struct xs_device *dev, 
     desc.Width = end - (va - prefix);
     desc.Height = desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    return xs_resource_get_or_create_raw_view(dev, va - prefix, &desc, DXGI_FORMAT_UNKNOWN, 0, true);
+    return xs_resource_get_or_create_raw_view(dev, va - prefix, &desc, DXGI_FORMAT_UNKNOWN, 0, XS_RAW_SPARSE_VIEW);
 }
 
 void xs_device_release_raw_placed_resources(struct xs_device *dev)

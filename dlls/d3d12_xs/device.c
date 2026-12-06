@@ -4729,6 +4729,16 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     xs_device_init_compute_batch(dev);
     xs_device_init_watch_scatter(dev);
     xs_sparse_init(dev);
+    {
+        const char *windows = XS_GETENV("XS_STATIC_UPLOAD_WINDOWS");
+        HMODULE backend = GetModuleHandleW(L"wined3d.dll");
+
+        if (backend && (!windows || strcmp(windows, "0")))
+            dev->supports_static_upload_srv_range = (void *)GetProcAddress(backend, "vkd3d_supports_raw_buffer_srv_range");
+        /* Slices of the raw SRV upload pool start at 256-byte boundaries. */
+        if (dev->supports_static_upload_srv_range && !dev->supports_static_upload_srv_range(dev->host_dev0, 256, 4))
+            dev->supports_static_upload_srv_range = NULL;
+    }
     ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_FRAGMENT_SHADER_BARYCENTRIC,
             &dev->fragment_shader_barycentric, sizeof(dev->fragment_shader_barycentric));
     ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_PACKED_B5_UAV,

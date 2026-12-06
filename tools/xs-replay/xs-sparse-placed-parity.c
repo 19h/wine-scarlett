@@ -35,7 +35,8 @@ enum sparse_view_remap
 };
 
 static int watch_timing(HMODULE dll, struct xs_device *device, HANDLE finished,
-        bool remap, bool relevant_remap, bool many_leases, bool dense, bool clean, enum sparse_view_remap view_mode)
+        bool remap, bool relevant_remap, bool many_leases, bool dense, bool clean, bool equal,
+        enum sparse_view_remap view_mode)
 {
     enum { FRAMES = 256, ALIASES = 4096, MEASURED = 64, WARMUP = 8, SAMPLES = 32,
             VIEWS = 512, OVERLAP_VIEWS = 160, OVERLAP_TILES = 128, OVERLAP_FRAMES = 3072,
@@ -188,7 +189,7 @@ static int watch_timing(HMODULE dll, struct xs_device *device, HANDLE finished,
         else if (dense)
         {
             for (i = 0; i < ALIASES; ++i)
-                *(UINT32 *)(aliases + (2 * i + 1) * PAGE - CPU_PAGE) = pass;
+                *(UINT32 *)(aliases + (2 * i + 1) * PAGE - CPU_PAGE) = equal ? 1 : pass;
         }
         else if (clean)
         {
@@ -217,7 +218,7 @@ static int watch_timing(HMODULE dll, struct xs_device *device, HANDLE finished,
         CHECK(METHOD(queue, 16, signal_fn)(queue, fence, pass));
         CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass, finished));
         EXPECT(WaitForSingleObject(finished, 5000) == WAIT_OBJECT_0);
-        for (i = 0; i < SAMPLES; ++i) EXPECT(values[i] == (clean ? 1 : pass));
+        for (i = 0; i < SAMPLES; ++i) EXPECT(values[i] == ((clean || equal) ? 1 : pass));
         if (lease_rebind) EXPECT(values[SAMPLES] == 0x81000000u + pass && values[SAMPLES + 1] == 0x82000000u + pass);
     }
     if (view_remap)
@@ -296,27 +297,37 @@ static DWORD WINAPI release_sparse_upload_slot(void *arg)
 
 static int check_sparse_upload_slot(HMODULE dll, struct xs_cmd_queue *queue, void *allocator,
         struct xs_resource *alias, BYTE *alias_va, BYTE *writer, BYTE *next, ULONG_PTR *frames,
-        ID3D12Resource *readback, ID3D12Fence *fence, HANDLE finished, bool eager)
+        ID3D12Resource *upload, ID3D12Resource *readback, ID3D12Fence *fence, HANDLE finished,
+        bool eager, bool wait_on_equal)
 {
     struct sparse_upload_probe probe = {.alias_va = alias_va, .frame = frames[1]};
     ID3D12Fence *saved_fence;
-    struct xs_cmd_list *list;
+    struct xs_cmd_list *seed, *list;
     UINT64 saved_value, saved_next;
     UINT32 slot, saved_epoch, pass;
-    bool waited[2];
+    bool waited[3];
+    double submit_ms[ARRAYSIZE(waited)];
+    LARGE_INTEGER before, after, frequency;
     BYTE *data;
 
     EXPECT(MapUserPhysicalPages(alias_va, 1, frames));
     CHECK(METHOD(queue->dev, 12, list_fn)(queue->dev, 0, queue->m_Type, allocator,
+            NULL, GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&seed));
+    ID3D12GraphicsCommandList6_CopyBufferRegion(seed->host_cl, alias->host_res, 4, upload, 0, 4);
+    CHECK(METHOD(seed, 9, close_fn)(seed));
+    METHOD(queue, 10, submit_fn)(queue, 1, (void **)&seed);
+    CHECK(METHOD(queue->dev, 12, list_fn)(queue->dev, 0, queue->m_Type, allocator,
             NULL, GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&list));
-    ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, 0, alias->host_res, 0, 4);
+    ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, 0, alias->host_res, 0, 8);
     CHECK(METHOD(list, 9, close_fn)(list));
     METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
     CHECK(METHOD(queue, 16, signal_fn)(queue, fence, 1));
     CHECK(ID3D12Fence_SetEventOnCompletion(fence, 1, finished));
     EXPECT(WaitForSingleObject(finished, 5000) == WAIT_OBJECT_0);
+    IUnknown_Release((IUnknown *)seed);
     CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&data));
-    EXPECT(data[0] == 0x11 && data[3] == 0x11);
+    EXPECT(data[0] == 0x11 && data[3] == 0x11 && data[4] == 0xa5 && data[7] == 0xa5);
+    EXPECT(QueryPerformanceFrequency(&frequency));
 
     CHECK(ID3D12Device2_CreateFence(queue->dev->host_dev, 0, D3D12_FENCE_FLAG_NONE,
             GUID_EXPORT(IID_ID3D12Fence), (void **)&probe.fence));
@@ -327,14 +338,15 @@ static int check_sparse_upload_slot(HMODULE dll, struct xs_cmd_queue *queue, voi
     saved_next = queue->upload_fence_val;
     saved_epoch = queue->upload_epoch_slots & (1u << slot);
     queue->upload_fence = probe.fence;
-    queue->upload_fence_val = 2;
+    queue->upload_fence_val = ARRAYSIZE(waited);
     queue->upload_epoch_slots &= ~(1u << slot);
     for (pass = 0; pass < ARRAYSIZE(waited); ++pass)
     {
         DWORD status;
         HANDLE thread;
 
-        if (pass)
+        if (pass == 1) ((volatile BYTE *)writer)[PREFIX] = 0x11;
+        if (pass == 2)
         {
             writer[PREFIX] = 0x5c;
             probe.new_bytes = next + PREFIX;
@@ -343,7 +355,10 @@ static int check_sparse_upload_slot(HMODULE dll, struct xs_cmd_queue *queue, voi
         queue->upload_slot_fence_val[slot] = probe.value = pass + 1;
         probe.released = 0;
         EXPECT((thread = CreateThread(NULL, 0, release_sparse_upload_slot, &probe, 0, NULL)));
+        EXPECT(QueryPerformanceCounter(&before));
         METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
+        EXPECT(QueryPerformanceCounter(&after));
+        submit_ms[pass] = 1000.0 * (after.QuadPart - before.QuadPart) / frequency.QuadPart;
         waited[pass] = InterlockedCompareExchange(&probe.released, 0, 0) != 0;
         EXPECT(SetEvent(probe.release));
         EXPECT(WaitForSingleObject(thread, 1000) == WAIT_OBJECT_0 && GetExitCodeThread(thread, &status) && !status);
@@ -353,7 +368,8 @@ static int check_sparse_upload_slot(HMODULE dll, struct xs_cmd_queue *queue, voi
         CHECK(METHOD(queue, 16, signal_fn)(queue, fence, pass + 2));
         CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass + 2, finished));
         EXPECT(WaitForSingleObject(finished, 5000) == WAIT_OBJECT_0);
-        EXPECT(data[0] == (pass ? 0x6e : 0x11) && data[3] == data[0]);
+        EXPECT(data[0] == (pass == 2 ? 0x6e : 0x11) && data[3] == data[0]);
+        EXPECT(data[4] == (pass == 2 ? 0x22 : 0xa5) && data[7] == data[4]);
     }
     queue->upload_fence = saved_fence;
     queue->upload_fence_val = saved_next;
@@ -363,9 +379,10 @@ static int check_sparse_upload_slot(HMODULE dll, struct xs_cmd_queue *queue, voi
     ID3D12Fence_Release(probe.fence);
     ID3D12Resource_Unmap(readback, 0, NULL);
     IUnknown_Release((IUnknown *)list);
-    printf("Sparse upload slot wait: clean %u, dirty %u. The fenced read matched a remap during the wait.\n",
-            waited[0], waited[1]);
-    EXPECT(waited[0] == eager && waited[1]);
+    printf("Sparse upload slot wait: clean %u (%.3f ms), equal write %u (%.3f ms), dirty %u (%.3f ms)."
+            " The fenced read matched a remap during the wait.\n",
+            waited[0], submit_ms[0], waited[1], submit_ms[1], waited[2], submit_ms[2]);
+    EXPECT(waited[0] == eager && waited[1] == wait_on_equal && waited[2]);
     return 0;
 }
 
@@ -376,11 +393,13 @@ int main(int argc, char **argv)
     const bool wide = argc == 2 && !strcmp(argv[1], "--bank-boundary");
     const bool empty_first = argc == 2 && !strcmp(argv[1], "--empty-first");
     const bool eager_slot = argc == 2 && !strcmp(argv[1], "--upload-idle-slot-eager");
-    const bool idle_slot = eager_slot || (argc == 2 && !strcmp(argv[1], "--upload-idle-slot"));
+    const bool wait_on_equal = eager_slot || (argc == 2 && !strcmp(argv[1], "--upload-idle-slot-before-compare"));
+    const bool idle_slot = wait_on_equal || (argc == 2 && !strcmp(argv[1], "--upload-idle-slot"));
     const bool many_leases = argc == 2 && !strcmp(argv[1], "--watch-many-leases");
     const bool relevant_remap = argc == 2 && !strcmp(argv[1], "--watch-tracked-remap");
     const bool remap = many_leases || relevant_remap || (argc == 2 && !strcmp(argv[1], "--watch-unrelated-remap"));
-    const bool dense = argc == 2 && !strcmp(argv[1], "--watch-dense");
+    const bool equal = argc == 2 && !strcmp(argv[1], "--watch-dense-equal");
+    const bool dense = equal || (argc == 2 && !strcmp(argv[1], "--watch-dense"));
     const bool clean = argc == 2 && !strcmp(argv[1], "--watch-clean");
     const bool view_remap = argc == 2 && !strcmp(argv[1], "--fragmented-view-remap");
     const bool lease_rebind = argc == 2 && !strcmp(argv[1], "--overlapping-view-remap");
@@ -418,7 +437,7 @@ int main(int argc, char **argv)
     {
         enum sparse_view_remap view_mode = view_remap ? SPARSE_VIEW_FRAGMENTED
                 : lease_rebind ? SPARSE_VIEW_WITH_OVERLAP : short_views ? SPARSE_VIEW_WITH_MANY_OVERLAPS : SPARSE_VIEW_STABLE;
-        int status = watch_timing(dll, device, finished, remap, relevant_remap, many_leases, dense, clean, view_mode);
+        int status = watch_timing(dll, device, finished, remap, relevant_remap, many_leases, dense, clean, equal, view_mode);
 
         IUnknown_Release((IUnknown *)device);
         CloseHandle(finished);
@@ -469,7 +488,7 @@ int main(int argc, char **argv)
     {
         EXPECT(source->sparse && alias->sparse);
         if (check_sparse_upload_slot(dll, queue[0], allocator[0], alias, alias_va, writer, guest + PAGE,
-                pfns, readback, fence, finished, eager_slot)) return 2;
+                pfns, upload, readback, fence, finished, eager_slot, wait_on_equal)) return 2;
         goto release_sparse;
     }
     desc.Width = FALLBACK_WIDTH;

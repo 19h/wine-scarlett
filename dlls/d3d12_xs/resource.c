@@ -3318,6 +3318,7 @@ void xs_resource_track_static_upload(struct xs_resource *r)
     {
         const char *watch = XS_GETENV("XS_STATIC_PRIVATE_WATCH");
         xs_direct_graphics_call call = xs_watch_graphics_call();
+        struct xs_resource **head;
         UINT64 range[2] = {(UINT_PTR)r->cpu_ptr, r->desc.Width};
 
         if (watch && !strcmp(watch, "1") && call
@@ -3326,12 +3327,19 @@ void xs_resource_track_static_upload(struct xs_resource *r)
             r->static_upload_watch = true;
             r->static_upload_initial = true;
             ++dev->static_upload_watch_count;
+            head = &dev->static_upload_watch_views;
         }
-        else dev->static_upload_bytes += r->desc.Width;
-        r->static_upload_next = dev->static_upload_views;
+        else
+        {
+            dev->static_upload_bytes += r->desc.Width;
+            ++dev->static_upload_count;
+            ++dev->static_upload_generation;
+            head = &dev->static_upload_views;
+        }
+        r->static_upload_next = *head;
         if (r->static_upload_next) r->static_upload_next->static_upload_prev = &r->static_upload_next;
-        dev->static_upload_views = r;
-        r->static_upload_prev = &dev->static_upload_views;
+        *head = r;
+        r->static_upload_prev = head;
     }
     LeaveCriticalSection(&dev->lock);
 }
@@ -3454,9 +3462,8 @@ void xs_device_refresh_private_uploads(struct xs_device *dev)
     struct xs_resource *res;
 
     xs_dev_lock_enter(&dev->lock);
-    if (dev->static_upload_watch_count)
-        for (res = dev->static_upload_views; res; res = res->static_upload_next)
-            if (res->static_upload_watch) xs_sync_static_upload_view(res, ~0ull);
+    for (res = dev->static_upload_watch_views; res; res = res->static_upload_next)
+        xs_sync_static_upload_view(res, ~0ull);
     LeaveCriticalSection(&dev->lock);
 }
 
@@ -3498,24 +3505,46 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
     ReleaseSRWLockExclusive(&scan->lock);
 }
 
-/* dev->lock held: a referenced copy of the list, so that the scan runs without the lock. Only the scan writes a
- * view's checksum and its upload from title memory (binds copy the same bytes), and a view keeps its title
- * address and upload mapping for its lifetime. */
-static UINT32 xs_static_upload_snapshot_locked(struct xs_device *dev, struct xs_resource ***out, UINT64 *bytes)
+/* dev->lock held. The collector serializes access to the borrowed array.
+ * The raw cache keeps its reference to each view while the scan is active. */
+static UINT32 xs_static_upload_snapshot_locked(struct xs_device *dev, struct xs_resource ***out, UINT64 *bytes,
+        bool *borrowed)
 {
     struct xs_resource *r, **list;
-    UINT32 n = 0;
+    UINT32 n = dev->static_upload_count, i = 0;
 
     *out = NULL;
     *bytes = dev->static_upload_bytes;
-    for (r = dev->static_upload_views; r; r = r->static_upload_next)
-        if (!r->static_upload_watch) ++n;
+    *borrowed = false;
+    if (n >= 64 && n > dev->static_upload_cache_capacity)
+    {
+        UINT32 capacity = max(n, dev->static_upload_cache_capacity * 2u);
+        SIZE_T size = (SIZE_T)capacity * sizeof(*list);
+
+        list = dev->static_upload_cache ? HeapReAlloc(GetProcessHeap(), 0, dev->static_upload_cache, size)
+                : HeapAlloc(GetProcessHeap(), 0, size);
+        if (list)
+        {
+            dev->static_upload_cache = list;
+            dev->static_upload_cache_capacity = capacity;
+        }
+    }
+    if (n >= 64 && n <= dev->static_upload_cache_capacity)
+    {
+        if (dev->static_upload_cache_generation != dev->static_upload_generation)
+        {
+            for (r = dev->static_upload_views; r; r = r->static_upload_next) dev->static_upload_cache[i++] = r;
+            dev->static_upload_cache_generation = dev->static_upload_generation;
+        }
+        *borrowed = dev->static_upload_snapshot_active = true;
+        *out = dev->static_upload_cache;
+        return n;
+    }
     if (!n || !(list = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)n * sizeof(*list)))) return 0;
-    n = 0;
     for (r = dev->static_upload_views; r; r = r->static_upload_next)
-        if (!r->static_upload_watch && xs_try_addref_locked(&r->hdr)) list[n++] = r;
+        if (xs_try_addref_locked(&r->hdr)) list[i++] = r;
     *out = list;
-    return n;
+    return i;
 }
 
 static void xs_sync_static_upload_views(struct xs_device *dev, struct xs_resource **list, UINT32 n, UINT64 total_bytes)
@@ -3542,7 +3571,6 @@ static void xs_sync_static_upload_views(struct xs_device *dev, struct xs_resourc
     if (scan.total && !(dev->dbg_present_count % 100) && XS_GETENV("XS_WATCH_TIMING"))
         WARN("STATIC_VIEW_UPLOAD f=%I64u views=%u bytes=%I64u changed=%u\n",
                 dev->dbg_present_count, scan.total, scan.bytes, scan.changed);
-    for (i = 0; i < n; ++i) IUnknown_Release((IUnknown *)list[i]);
 }
 
 /* Single-pass adaptive flush for CPU-backed CreatePlacedResourceX / CreatePlacedRawSRV/UAVX resources:
@@ -3656,12 +3684,23 @@ static UINT32 xs_device_collect_dirty_placed_resources_inner(struct xs_device *d
     {
         struct xs_resource **list;
         UINT64 bytes;
-        UINT32 n;
+        UINT32 i, n;
+        bool borrowed;
         xs_dev_lock_enter(&dev->lock);
-        n = xs_static_upload_snapshot_locked(dev, &list, &bytes);
+        n = xs_static_upload_snapshot_locked(dev, &list, &bytes, &borrowed);
         LeaveCriticalSection(&dev->lock);
         if (n) xs_sync_static_upload_views(dev, list, n, bytes);
-        if (list) HeapFree(GetProcessHeap(), 0, list);
+        if (borrowed)
+        {
+            xs_dev_lock_enter(&dev->lock);
+            dev->static_upload_snapshot_active = false;
+            LeaveCriticalSection(&dev->lock);
+        }
+        else if (list)
+        {
+            for (i = 0; i < n; ++i) IUnknown_Release((IUnknown *)list[i]);
+            HeapFree(GetProcessHeap(), 0, list);
+        }
     }
 
     xs_dev_lock_enter(&dev->lock);
@@ -5763,9 +5802,8 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
     if (dev->static_upload_watch_count)
     {
         struct xs_resource *res;
-        for (res = dev->static_upload_views; res; res = res->static_upload_next)
+        for (res = dev->static_upload_watch_views; res; res = res->static_upload_next)
         {
-            if (!res->static_upload_watch) continue;
             if (nbufs == cap)
             {
                 /* Another watch user may consume these pages this pass.
@@ -8687,7 +8725,12 @@ static void xs_raw_unlink_locked(struct xs_device *dev, struct xs_resource *r)
         r->static_upload_prev = NULL;
         r->static_upload_next = NULL;
         if (r->static_upload_watch) --dev->static_upload_watch_count;
-        else dev->static_upload_bytes -= r->desc.Width;
+        else
+        {
+            dev->static_upload_bytes -= r->desc.Width;
+            --dev->static_upload_count;
+            ++dev->static_upload_generation;
+        }
     }
     xs_vai_remove(&dev->raw_range_index, r->xbox_va, r->size_bytes, r, 0, NULL);
 
@@ -8916,13 +8959,18 @@ static void xs_apply_raw_sweep(struct xs_device *dev, struct xs_raw_sweep *sweep
     {
         struct xs_resource *r = tab[i].res;
         enum xs_raw_at at;
+        LONG refs;
         if (r->raw_index >= dev->raw_placed_count || dev->raw_placed_res[r->raw_index] != r
                 || r->raw_use_generation != tab[i].use_generation)
         {
             st->busy++;
             continue;
         }
-        switch (xs_sweep_judge(&tab[i], r->hdr.m_RefCount, &r->raw_zero_sweeps,
+        refs = r->hdr.m_RefCount;
+        /* Treat an active borrowed snapshot like the per-view references
+         * used by the small scan. It can still read this backing. */
+        if (dev->static_upload_snapshot_active && r->static_upload_prev && !r->static_upload_watch) refs = max(refs, 2);
+        switch (xs_sweep_judge(&tab[i], refs, &r->raw_zero_sweeps,
                 now > r->raw_touch_ms ? now - r->raw_touch_ms : 0))
         {
         case XS_SWEEP_NAMED:
@@ -9923,8 +9971,13 @@ void xs_device_release_raw_placed_resources(struct xs_device *dev)
     }
     dev->raw_placed_count = 0;
     dev->static_upload_views = NULL;
+    dev->static_upload_watch_views = NULL;
     dev->static_upload_bytes = 0;
+    dev->static_upload_count = 0;
     dev->static_upload_watch_count = 0;
+    if (dev->static_upload_cache) HeapFree(GetProcessHeap(), 0, dev->static_upload_cache);
+    dev->static_upload_cache = NULL;
+    dev->static_upload_cache_capacity = 0;
     if (dev->raw_range_index.ents) HeapFree(GetProcessHeap(), 0, dev->raw_range_index.ents);
     if (dev->raw_range_index.small_heads) VirtualFree(dev->raw_range_index.small_heads, 0, MEM_RELEASE);
     if (dev->raw_range_index.large_heads) VirtualFree(dev->raw_range_index.large_heads, 0, MEM_RELEASE);

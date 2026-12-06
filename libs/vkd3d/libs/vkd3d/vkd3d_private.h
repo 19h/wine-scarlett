@@ -807,8 +807,8 @@ static inline void d3d12_desc_copy_raw(struct d3d12_desc *dst, const struct d3d1
 
 struct d3d12_descriptor_heap;
 
-void d3d12_desc_copy(struct d3d12_desc *dst, const struct d3d12_desc *src, struct d3d12_descriptor_heap *dst_heap,
-        struct d3d12_device *device);
+void d3d12_desc_copy_range(struct d3d12_desc *dst, const struct d3d12_desc *src, unsigned int count,
+        struct d3d12_descriptor_heap *dst_heap, struct d3d12_device *device);
 void d3d12_desc_create_cbv(struct d3d12_desc *descriptor,
         struct d3d12_device *device, const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc);
 void d3d12_desc_create_srv(struct d3d12_desc *descriptor,

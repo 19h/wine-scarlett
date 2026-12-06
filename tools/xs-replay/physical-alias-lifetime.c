@@ -366,7 +366,7 @@ static int test_frame_view(graphics_call call)
         UINT32 frame_size, frame_count, flags, reserved;
         struct gameos_physical_tile tiles[3];
     } snapshot = {0};
-    struct gameos_physical_alias lease, second, legacy;
+    struct gameos_physical_alias lease, second, legacy, released;
     ULONG_PTR pfns[3], order[3], count = 3, reused, *fill;
     UINT64 allocation;
     BYTE *mapping, *other;
@@ -401,6 +401,13 @@ static int test_frame_view(graphics_call call)
     legacy = (struct gameos_physical_alias){.address = (UINT_PTR)other, .size = 1};
     CHECK(!alias_call(call, GAMEOS_ACQUIRE_PHYSICAL_ALIAS, &legacy));
     CHECK(*(const BYTE *)(UINT_PTR)legacy.base == last[0]);
+    CHECK(!alias_call(call, GAMEOS_RELEASE_PHYSICAL_ALIAS, &legacy));
+    released = legacy;
+    CHECK(!alias_call(call, GAMEOS_ACQUIRE_PHYSICAL_ALIAS, &legacy));
+    CHECK(legacy.cookie != released.cookie);
+    CHECK(alias_call(call, GAMEOS_CHECK_PHYSICAL_ALIAS, &released) == STATUS_INVALID_PARAMETER);
+    CHECK(alias_call(call, GAMEOS_RELEASE_PHYSICAL_ALIAS, &released) == STATUS_INVALID_PARAMETER);
+    CHECK(!alias_call(call, GAMEOS_CHECK_PHYSICAL_ALIAS, &legacy));
     CHECK(!alias_call(call, GAMEOS_RELEASE_PHYSICAL_ALIAS, &legacy));
     CHECK(MapUserPhysicalPages(mapping + 2 * FRAME_BYTES, 1, pfns + 2));
     mapping[2 * FRAME_BYTES] = 0x24;

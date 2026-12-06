@@ -387,6 +387,38 @@ struct xs_indirect_job_table *xs_cmd_alloc_indirect_table(struct xs_cmd_alloc *a
     return table;
 }
 
+bool xs_cmd_alloc_keep_indirect_source(struct xs_cmd_alloc *alloc, struct xs_resource *source)
+{
+    UINT32 i;
+
+    for (i = 0; i < alloc->indirect_source_count; ++i)
+        if (alloc->indirect_sources[i] == source) return true;
+    if (i == alloc->indirect_source_capacity)
+    {
+        UINT32 capacity = max(8u, i * 2u);
+        void *sources = alloc->indirect_sources
+                ? HeapReAlloc(GetProcessHeap(), 0, alloc->indirect_sources, capacity * sizeof(*alloc->indirect_sources))
+                : HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(*alloc->indirect_sources));
+
+        if (!sources) return false;
+        alloc->indirect_sources = sources;
+        alloc->indirect_source_capacity = capacity;
+    }
+    IUnknown_AddRef((IUnknown *)source);
+    alloc->indirect_sources[alloc->indirect_source_count++] = source;
+    return true;
+}
+
+static void xs_cmd_alloc_release_indirect_sources(struct xs_cmd_alloc *alloc)
+{
+    while (alloc->indirect_source_count)
+    {
+        struct xs_resource *source = alloc->indirect_sources[--alloc->indirect_source_count];
+
+        IUnknown_Release((IUnknown *)source);
+    }
+}
+
 static HRESULT WINAPI xs_ca_QI(struct xs_cmd_alloc *a, REFIID riid, void **out)
 {
     if (!out) return E_POINTER;
@@ -410,6 +442,8 @@ static ULONG WINAPI xs_ca_Release(struct xs_cmd_alloc *a)
             HeapFree(GetProcessHeap(), 0, page);
         }
         if (a->host_alloc) ID3D12CommandAllocator_Release(a->host_alloc);
+        xs_cmd_alloc_release_indirect_sources(a);
+        if (a->indirect_sources) HeapFree(GetProcessHeap(), 0, a->indirect_sources);
         if (a->scratch_pool) VirtualFree(a->scratch_pool, 0, MEM_RELEASE);
         xs_priv_destroy(&a->priv);
         xs_device_release(a->dev);
@@ -431,6 +465,7 @@ static HRESULT WINAPI xs_ca_Reset(struct xs_cmd_alloc *a)
     {
         a->indirect_upload = a->indirect_uploads;
         a->indirect_upload_offset = 0;
+        xs_cmd_alloc_release_indirect_sources(a);
     }
     return hr;
 }
@@ -2467,7 +2502,7 @@ bool xs_device_ensure_indirect_clamp(struct xs_device *dev)
 {
     HRESULT (__cdecl *create_compute_root_signature)(ID3D12Device *, const D3D12_ROOT_SIGNATURE_DESC *,
             ID3D12RootSignature **);
-    D3D12_ROOT_PARAMETER params[4];
+    D3D12_ROOT_PARAMETER params[5];
     D3D12_ROOT_SIGNATURE_DESC rs_desc;
     ID3DBlob *rs_blob = NULL, *err_blob = NULL;
     struct xs_spirv_result spv = {0};
@@ -2509,7 +2544,7 @@ bool xs_device_ensure_indirect_clamp(struct xs_device *dev)
     params[3].Descriptor.RegisterSpace = 0;
 
     memset(&rs_desc, 0, sizeof(rs_desc));
-    rs_desc.NumParameters = ARRAY_SIZE(params);
+    rs_desc.NumParameters = 4;
     rs_desc.pParameters = params;
     rs_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
 
@@ -2561,7 +2596,7 @@ bool xs_device_ensure_indirect_clamp(struct xs_device *dev)
 
     TRACE("Initialized GPU indirect argument clamp compute pipeline %p, compute-only constants %u.\n",
             dev->indirect_clamp_pso, dev->indirect_clamp_compute_only);
-    if (dev->indirect_clamp_compute_only && xs_indirect_batch_enabled() && xs_spirv_build_indirect_job_cs(&spv))
+    if (dev->indirect_clamp_compute_only && xs_indirect_batch_enabled() && xs_spirv_build_indirect_job_cs(&spv, false))
     {
         BOOL (__cdecl *supports_srv_range)(ID3D12Device *, UINT64, UINT64);
 
@@ -2579,6 +2614,26 @@ bool xs_device_ensure_indirect_clamp(struct xs_device *dev)
                 &IID_ID3D12PipelineState, (void **)&dev->indirect_batch_pso);
         HeapFree(GetProcessHeap(), 0, spv.words);
         if (FAILED(hr)) WARN("Indirect job pipeline creation failed hr=%#x.\n", (unsigned)hr);
+    }
+    if (dev->indirect_batch_pso && xs_spirv_build_indirect_job_cs(&spv, true))
+    {
+        params[4] = params[3];
+        params[4].Descriptor.ShaderRegister = 2;
+        rs_desc.NumParameters = ARRAY_SIZE(params);
+        hr = create_compute_root_signature((ID3D12Device *)dev->host_dev, &rs_desc, &dev->indirect_two_source_rs);
+        if (FAILED(hr))
+        {
+            WARN("Indirect job root signature creation failed hr=%#x.\n", (unsigned)hr);
+            HeapFree(GetProcessHeap(), 0, spv.words);
+            goto done;
+        }
+        pso_desc.pRootSignature = dev->indirect_two_source_rs;
+        pso_desc.CS.pShaderBytecode = spv.words;
+        pso_desc.CS.BytecodeLength = spv.word_count * sizeof(UINT32);
+        hr = ID3D12Device2_CreateComputePipelineState(dev->host_dev, &pso_desc,
+                &IID_ID3D12PipelineState, (void **)&dev->indirect_two_source_pso);
+        HeapFree(GetProcessHeap(), 0, spv.words);
+        if (FAILED(hr)) WARN("Two-source indirect job pipeline creation failed hr=%#x.\n", (unsigned)hr);
     }
 done:
     __atomic_store_n(&dev->indirect_clamp_attempted, true, __ATOMIC_RELEASE);
@@ -3379,6 +3434,8 @@ void xs_device_release(struct xs_device *dev)
         if (dev->zero_gpu_buf) ID3D12Resource_Release(dev->zero_gpu_buf);
         if (dev->indirect_clamp_pso) ID3D12PipelineState_Release(dev->indirect_clamp_pso);
         if (dev->indirect_batch_pso) ID3D12PipelineState_Release(dev->indirect_batch_pso);
+        if (dev->indirect_two_source_pso) ID3D12PipelineState_Release(dev->indirect_two_source_pso);
+        if (dev->indirect_two_source_rs) ID3D12RootSignature_Release(dev->indirect_two_source_rs);
         if (dev->mesh_merge_signature) ID3D12CommandSignature_Release(dev->mesh_merge_signature);
         if (dev->indirect_clamp_rs) ID3D12RootSignature_Release(dev->indirect_clamp_rs);
         if (dev->detile_pso) ID3D12PipelineState_Release(dev->detile_pso);

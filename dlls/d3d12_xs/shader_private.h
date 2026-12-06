@@ -428,11 +428,12 @@ bool xs_spirv_compile_fssm_probe(const struct xs_fssm_program *prog, const struc
 bool xs_spirv_build_rectlist_gs(const struct xs_fssm_program *vs_prog,
         const struct xs_fssm_program *ps_prog, struct xs_spirv_result *out);
 bool xs_spirv_build_indirect_clamp_cs(struct xs_spirv_result *out);
-bool xs_spirv_build_indirect_job_cs(struct xs_spirv_result *out);
+bool xs_spirv_build_indirect_job_cs(struct xs_spirv_result *out, bool two_sources);
 bool xs_spirv_build_detile_cs(struct xs_spirv_result *out);
 /* Sparse scatter records encode one bit per byte in the high nibble of
  * the destination dword index, followed by the captured dword. */
 #define XS_SPARSE_PATCH_WORD_BITS 28u
+#define XS_INDIRECT_JOB_SECOND_SOURCE (1u << 31)
 bool xs_spirv_build_sparse_scatter_cs(struct xs_spirv_result *out);
 bool xs_spirv_build_watch_scatter_cs(struct xs_spirv_result *out);
 bool xs_spirv_build_depth_plane_vs(struct xs_spirv_result *out);

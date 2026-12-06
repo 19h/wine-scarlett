@@ -1795,6 +1795,7 @@ void xs_host_list_free_clears(struct xs_host_list *recording);
 bool xs_host_list_prepare_clears(struct xs_host_list *recording, struct xs_upload_recording *upload);
 ID3D12GraphicsCommandList *xs_get_upload_list(struct xs_upload_recording *upload);
 ID3D12GraphicsCommandList *xs_try_get_upload_list(struct xs_upload_recording *upload);
+bool xs_upload_slot_ready(const struct xs_upload_recording *upload);
 bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_recording *upload,
         D3D12_COMMAND_LIST_TYPE cl_type, bool sync_watches);
 struct gameos_watch_interval;
@@ -1804,8 +1805,8 @@ void xs_device_refresh_private_uploads(struct xs_device *dev);
 void xs_device_retire_uploads(struct xs_device *dev, ID3D12Fence *fence, UINT64 value);
 void xs_device_destroy_uploads(struct xs_device *dev);
 void xs_device_init_watch_scatter(struct xs_device *dev);
-bool xs_device_upload_placed_textures(struct xs_cmd_queue *queue, ID3D12GraphicsCommandList *host_cl,
-        const struct xs_dirty_tex_item *texs, UINT32 count);
+bool xs_device_upload_placed_textures(struct xs_upload_recording *upload,
+        const struct xs_dirty_tex_item *texs, UINT32 count, bool *recorded);
 void xs_device_retry_placed_textures(struct xs_device *dev, const struct xs_dirty_tex_item *texs, UINT32 count);
 void xs_device_release_dirty_tex_refs(const struct xs_dirty_tex_item *texs, UINT32 count);
 

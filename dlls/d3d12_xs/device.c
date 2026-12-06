@@ -519,7 +519,8 @@ static ULONG WINAPI xs_rs_Release(struct xs_root_sig *rs)
     if (!r)
     {
         if (rs->host_rs) ID3D12RootSignature_Release(rs->host_rs);
-        if (rs->mesh_merge_rs) ID3D12RootSignature_Release(rs->mesh_merge_rs);
+        if (rs->mesh_merge.host_rs) ID3D12RootSignature_Release(rs->mesh_merge.host_rs);
+        if (rs->mesh_merge_texel.host_rs) ID3D12RootSignature_Release(rs->mesh_merge_texel.host_rs);
         if (rs->compute_batch_rs) ID3D12RootSignature_Release(rs->compute_batch_rs);
         if (rs->params) HeapFree(GetProcessHeap(), 0, rs->params);
         if (rs->orig_blob) HeapFree(GetProcessHeap(), 0, rs->orig_blob);
@@ -584,7 +585,8 @@ static void xs_root_sig_init_mesh_merge(struct xs_root_sig *rs, const void *blob
     ID3D12VersionedRootSignatureDeserializer *deserializer;
     const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *desc;
     struct xs_device *dev = rs->dev;
-    UINT i, address_words;
+    struct xs_mesh_batch_layout *texel;
+    UINT i, words, address_words;
 
     if (!dev->mesh_merge_signature || (rs->num_params && !rs->params) || rs->total_user_data_dwords > 64)
         return;
@@ -600,31 +602,31 @@ static void xs_root_sig_init_mesh_merge(struct xs_root_sig *rs, const void *blob
             return;
         rs->mesh_merge_srv = i;
     }
-    rs->mesh_merge_dwords = max(1u, rs->num_desc_tables ? rs->desc_table_pc_offset / 4 + rs->num_desc_tables
+    words = max(1u, rs->num_desc_tables ? rs->desc_table_pc_offset / 4 + rs->num_desc_tables
             : rs->total_pc_const_bytes / 4);
-    if (rs->mesh_merge_dwords > XS_MESH_MERGE_MAX_DWORDS
+    if (words > XS_MESH_MERGE_MAX_DWORDS
             || FAILED(xs_host_D3D12CreateVersionedRootSignatureDeserializer(blob, size,
             &IID_ID3D12VersionedRootSignatureDeserializer, (void **)&deserializer))) return;
     if (SUCCEEDED(ID3D12VersionedRootSignatureDeserializer_GetRootSignatureDescAtVersion(
             deserializer, D3D_ROOT_SIGNATURE_VERSION_1_0, &desc)))
     {
         address_words = rs->mesh_merge_srv == UINT_MAX ? 0 : WINE_D3D12_MESH_BATCH_ADDRESS_DWORDS;
-        if (dev->create_mesh_address_root && rs->mesh_merge_dwords + address_words <= XS_MESH_MERGE_MAX_DWORDS
+        if (dev->create_mesh_address_root && words + address_words <= XS_MESH_MERGE_MAX_DWORDS
                 && SUCCEEDED(dev->create_mesh_address_root((ID3D12Device *)dev->host_dev, &desc->Desc_1_0,
-                &rs->mesh_merge_rs, &rs->mesh_merge_address_offset)))
+                &rs->mesh_merge.host_rs, &rs->mesh_merge.address_offset)))
         {
-            rs->mesh_merge_addresses = true;
-            rs->mesh_merge_dwords += address_words;
+            rs->mesh_merge.addresses = true;
+            rs->mesh_merge.record_dwords = words + address_words;
         }
-        else
+        /* Physical reads cannot replace texel views for our sparse windows.
+         * Keep both counted layouts when this device can place sparse buffers. */
+        if (!rs->mesh_merge.addresses || (dev->sparse && address_words))
         {
-            if (rs->mesh_merge_srv != UINT_MAX && dev->add_mesh_merge_view && rs->mesh_merge_dwords < XS_MESH_MERGE_MAX_DWORDS)
-            {
-                rs->mesh_merge_shared_srv = true;
-                ++rs->mesh_merge_dwords;
-            }
+            texel = rs->mesh_merge.addresses ? &rs->mesh_merge_texel : &rs->mesh_merge;
+            texel->shared_srv = address_words && dev->add_mesh_merge_view && words < XS_MESH_MERGE_MAX_DWORDS;
+            texel->record_dwords = words + texel->shared_srv;
             dev->create_mesh_merge_root((ID3D12Device *)dev->host_dev, &desc->Desc_1_0,
-                    &rs->mesh_merge_rs, &rs->mesh_merge_set);
+                    &texel->host_rs, &texel->descriptor_set);
         }
     }
     ID3D12VersionedRootSignatureDeserializer_Release(deserializer);
@@ -779,6 +781,7 @@ static ULONG WINAPI xs_pso_Release(struct xs_pso *p)
         if (p->host_pso) ID3D12PipelineState_Release(p->host_pso);
         if (p->host_rect_pso) ID3D12PipelineState_Release(p->host_rect_pso);
         if (p->mesh_merge_pso) ID3D12PipelineState_Release(p->mesh_merge_pso);
+        if (p->mesh_merge_texel_pso) ID3D12PipelineState_Release(p->mesh_merge_texel_pso);
         if (p->compute_batch_pso) ID3D12PipelineState_Release(p->compute_batch_pso);
         for (i = 0; i < ARRAY_SIZE(p->quad_variants); ++i)
             if (p->quad_variants[i]) xs_pso_Release(p->quad_variants[i]);
@@ -1895,12 +1898,12 @@ static void xs_pso_build_compute_batch(struct xs_pso *p)
 }
 
 static void xs_pso_build_mesh_merge(struct xs_pso *p, D3D12_PIPELINE_STATE_STREAM_DESC *desc,
-        SIZE_T mesh_offset, SIZE_T pixel_offset, UINT32 a8_rt_mask)
+        SIZE_T mesh_offset, SIZE_T pixel_offset, UINT32 a8_rt_mask, const struct xs_mesh_batch_layout *layout,
+        ID3D12PipelineState **out)
 {
     struct xs_spirv_result ms = {0}, ps = {0};
-    struct xs_mesh_batch_shader batch = {p->rs->mesh_merge_set, p->ps.size ? 15 : UINT_MAX,
-        p->rs->mesh_merge_dwords, p->rs->mesh_merge_shared_srv, p->rs->mesh_merge_addresses,
-        p->rs->mesh_merge_address_offset};
+    struct xs_mesh_batch_shader batch = {layout->descriptor_set, p->ps.size ? 15 : UINT_MAX,
+        layout->record_dwords, layout->shared_srv, layout->addresses, layout->address_offset};
     ID3D12PipelineState *pipeline;
     BYTE *stream = desc->pPipelineStateSubobjectStream;
     D3D12_SHADER_BYTECODE code;
@@ -1911,7 +1914,7 @@ static void xs_pso_build_mesh_merge(struct xs_pso *p, D3D12_PIPELINE_STATE_STREA
     if (!xs_compile_mesh_merge_stage(p, &p->ms, XS_STAGE_MS, 0, &batch, &ms)
             || !xs_compile_mesh_merge_stage(p, &p->ps, XS_STAGE_PS, a8_rt_mask, &batch, &ps)) goto done;
 
-    memcpy(stream + sizeof(void *), &p->rs->mesh_merge_rs, sizeof(p->rs->mesh_merge_rs));
+    memcpy(stream + sizeof(void *), &layout->host_rs, sizeof(layout->host_rs));
     code = (D3D12_SHADER_BYTECODE){ms.words, ms.word_count * sizeof(UINT32)};
     memcpy(stream + mesh_offset, &code, sizeof(code));
     if (p->ps.size)
@@ -1927,7 +1930,7 @@ static void xs_pso_build_mesh_merge(struct xs_pso *p, D3D12_PIPELINE_STATE_STREA
     hr = ID3D12Device2_CreatePipelineState(p->dev->host_dev, desc, &IID_ID3D12PipelineState, (void **)&pipeline);
     if (heavy && p->dev->pso_host_sem) ReleaseSemaphore(p->dev->pso_host_sem, 1, NULL);
     if (giant && p->dev->pso_giant_sem) ReleaseSemaphore(p->dev->pso_giant_sem, 1, NULL);
-    if (SUCCEEDED(hr)) InterlockedExchangePointer((void * volatile *)&p->mesh_merge_pso, pipeline);
+    if (SUCCEEDED(hr)) InterlockedExchangePointer((void * volatile *)out, pipeline);
 done:
     HeapFree(GetProcessHeap(), 0, ps.words);
     HeapFree(GetProcessHeap(), 0, ms.words);
@@ -2411,7 +2414,7 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
         }
         else
         {
-            if (p->rs && p->rs->mesh_merge_rs && p->indirect_read_only && !p->unsafe && !p->as.size
+            if (p->rs && p->rs->mesh_merge.host_rs && p->indirect_read_only && !p->unsafe && !p->as.size
                     && !p->quad_pixel_mask && !probed && !getenv("XS_DUMP_MESH_IDS"))
             {
                 mesh_merge_stream = sdesc;
@@ -2472,7 +2475,13 @@ built:
 
     /* A recording thread can use the ordinary pipeline while this worker builds the variant. */
     if (mesh_merge_stream.SizeInBytes)
-        xs_pso_build_mesh_merge(p, &mesh_merge_stream, mesh_offset, pixel_offset, mesh_merge_a8_rt_mask);
+    {
+        if (p->rs->mesh_merge_texel.host_rs)
+            xs_pso_build_mesh_merge(p, &mesh_merge_stream, mesh_offset, pixel_offset, mesh_merge_a8_rt_mask,
+                    &p->rs->mesh_merge_texel, &p->mesh_merge_texel_pso);
+        xs_pso_build_mesh_merge(p, &mesh_merge_stream, mesh_offset, pixel_offset, mesh_merge_a8_rt_mask,
+                &p->rs->mesh_merge, &p->mesh_merge_pso);
+    }
     if (p->is_compute && p->host_pso && p->rs && p->rs->compute_batch_rs)
         xs_pso_build_compute_batch(p);
     return p->host_pso;

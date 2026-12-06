@@ -8021,7 +8021,7 @@ unsigned int vkd3d_indirect_zero_buffer_arguments_size(ID3D12GraphicsCommandList
 }
 
 static VkDeviceAddress vkd3d_get_bound_buffer_address(struct d3d12_device *device,
-        const struct d3d12_resource *resource)
+        struct d3d12_resource *resource)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     VkBufferDeviceAddressInfo info = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
@@ -8031,9 +8031,18 @@ static VkDeviceAddress vkd3d_get_bound_buffer_address(struct d3d12_device *devic
             || !resource->heap || !resource->heap->vk_memory || resource->host_allocation
             || (resource->flags & (VKD3D_RESOURCE_EXTERNAL | VKD3D_RESOURCE_SPARSE_BUFFER)))
         return 0;
+    /* A fully bound, non-sparse VkBuffer keeps its address for its lifetime.
+     * Concurrent first readers may query it independently. */
+    if ((address = __atomic_load_n(&resource->bound_buffer_address, __ATOMIC_RELAXED)))
+        return address;
     info.buffer = resource->u.vk_buffer;
     address = VK_CALL(vkGetBufferDeviceAddressKHR(device->vk_device, &info));
-    return address ? address + resource->buffer_offset : 0;
+    if (address)
+    {
+        address += resource->buffer_offset;
+        __atomic_store_n(&resource->bound_buffer_address, address, __ATOMIC_RELAXED);
+    }
+    return address;
 }
 
 static void vkd3d_record_indirect_buffer_copy(struct d3d12_command_list *list,

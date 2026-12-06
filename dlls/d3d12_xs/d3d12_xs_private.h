@@ -427,6 +427,11 @@ struct xs_twin_range
     UINT32 allocated, retired_head, retired_tail;
 };
 
+struct xs_retired_wide_twin
+{
+    UINT32 prev, next;
+};
+
 /* Scarlett heaps can be larger than the host Vulkan limit (NVIDIA: 2^20 per descriptor type). Slots below
  * XS_DESC_RING_BASE are identity-mapped; above it, 256-slot pages are mapped on demand into the host pool
  * [XS_DESC_RING_BASE, XS_DESC_NULL_PAGE * 256) through a page table stored in the stride buffer at element
@@ -1188,6 +1193,8 @@ struct xs_desc_heap
     struct xs_desc_eviction    *eviction;
     struct xs_raw_srv_snapshot *raw_srv_snapshots;
     struct xs_detached_ring    *detached_ring;
+    struct xs_retired_wide_twin *retired_wide_twins;
+    UINT32                      retired_wide_twin_count;
 };
 
 struct xs_root_table_range

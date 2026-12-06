@@ -410,6 +410,7 @@ struct xs_desc_entry
 #define XS_DESC_WIDE_MASK        (XS_DESC_WIDE_SLOTS << XS_DESC_WIDE_SHIFT)
 #define XS_DESC_WIDE_BASE        (XS_DESC_TYPED_SLOTS - XS_DESC_WIDE_SLOTS)
 #define XS_DESC_RAW_WINDOW_SIZE  (256u * 1024u)
+#define XS_DESC_RAW_WINDOW_SLOT_BITS 20u /* remaining 12 bits name an optional wide row view */
 
 struct xs_typed_twin
 {
@@ -417,6 +418,7 @@ struct xs_typed_twin
     UINT32 references;
     UINT32 next; /* hash chain or retired list */
     UINT32 raw_window; /* A raw range record owns a reference to its backing window. */
+    UINT32 raw_row_window;
     UINT64 retire_epoch;
 };
 

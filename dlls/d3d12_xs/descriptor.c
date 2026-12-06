@@ -602,6 +602,7 @@ static void xs_desc_release_twin(struct xs_desc_heap *h, UINT32 off)
     *link = twin->next;
     xs_desc_retire_twin(h, off);
     if (twin->raw_window) xs_desc_release_twin(h, twin->raw_window);
+    if (twin->raw_row_window) xs_desc_release_twin(h, twin->raw_row_window);
 }
 
 /* Called with page_lock held. */
@@ -644,6 +645,7 @@ static UINT32 xs_desc_allocate_twin(struct xs_desc_heap *h, bool wide, bool rang
             }
             twin->view.resource = NULL;
             twin->raw_window = 0;
+            twin->raw_row_window = 0;
             return off;
         }
     }
@@ -683,22 +685,30 @@ static UINT32 xs_desc_find_twin(const struct xs_desc_heap *h, const struct xs_ty
     return off;
 }
 
-static UINT32 xs_desc_acquire_raw_window(struct xs_desc_heap *h, const struct xs_typed_view *range)
+static UINT32 xs_desc_acquire_raw_window(struct xs_desc_heap *h, const struct xs_typed_view *range, bool rows)
 {
+    UINT32 texel_size = rows ? 16 : 4;
+    UINT64 offset = range->first_element / (XS_DESC_RAW_WINDOW_SIZE / 4) * XS_DESC_RAW_WINDOW_SIZE;
     struct xs_typed_view view = *range;
     D3D12_CPU_DESCRIPTOR_HANDLE dst;
     struct xs_typed_twin *twin;
     UINT32 bucket, off;
 
-    view.count = XS_DESC_RAW_WINDOW_SIZE / 4;
-    view.first_element = range->first_element / view.count * view.count;
+    view.count = XS_DESC_RAW_WINDOW_SIZE / texel_size;
+    view.first_element = offset / texel_size;
+    if (rows) view.format = DXGI_FORMAT_R32G32B32A32_UINT;
     bucket = xs_typed_view_hash(&view);
     if (!(off = xs_desc_find_twin(h, &view, true, bucket)))
     {
+        BOOL created;
+
         if (!(off = xs_desc_allocate_twin(h, true, false))) return 0;
         dst.ptr = h->host_cpu_start.ptr + (SIZE_T)(XS_DESC_TYPED_BASE + off - 1u) * h->host_inc;
-        if (!h->dev->create_raw_window_srv(h->dev->host_dev0, view.resource, view.first_element * 4,
-                XS_DESC_RAW_WINDOW_SIZE, dst))
+        if (rows)
+            created = h->dev->create_wide_buffer_srv(h->dev->host_dev0, view.resource, offset, XS_DESC_RAW_WINDOW_SIZE, dst);
+        else
+            created = h->dev->create_raw_window_srv(h->dev->host_dev0, view.resource, offset, XS_DESC_RAW_WINDOW_SIZE, dst);
+        if (!created)
         {
             xs_desc_retire_twin(h, off);
             return 0;
@@ -778,14 +788,22 @@ static UINT32 xs_desc_install_twin_locked(struct xs_device *dev, struct xs_desc_
         {
             UINT32 first = view->first_element % (XS_DESC_RAW_WINDOW_SIZE / 4);
             UINT32 index = XS_DESC_RAW_RANGE_BASE + 2 * (twin_off - 1);
+            UINT32 window;
 
-            if (!(twin->raw_window = xs_desc_acquire_raw_window(dst_heap, view)))
+            if (!(twin->raw_window = xs_desc_acquire_raw_window(dst_heap, view, false)))
             {
                 xs_desc_retire_twin(dst_heap, twin_off);
                 ReleaseSRWLockExclusive(&dst_heap->page_lock);
                 return XS_SLOT_META_RAW(elem_stride, sub_off, false);
             }
-            dst_heap->stride_ptr[index] = XS_DESC_TYPED_BASE + twin->raw_window - 1u;
+            window = XS_DESC_TYPED_BASE + twin->raw_window - 1u;
+            if (dev->wide_buffer_robust_reads && !((first | view->count) & 3))
+            {
+                twin->raw_row_window = xs_desc_acquire_raw_window(dst_heap, view, true);
+                if (twin->raw_row_window)
+                    window |= (twin->raw_row_window - XS_DESC_WIDE_BASE) << XS_DESC_RAW_WINDOW_SLOT_BITS;
+            }
+            dst_heap->stride_ptr[index] = window;
             dst_heap->stride_ptr[index + 1] = first | ((view->count - 1u) << 16);
         }
         else if (wide)

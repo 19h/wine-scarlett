@@ -1785,24 +1785,23 @@ static bool xs_compile_mesh_merge_stage(struct xs_pso *p, const struct xs_shader
 static void xs_pso_build_compute_batch(struct xs_pso *p)
 {
     D3D12_COMPUTE_PIPELINE_STATE_DESC desc = p->cmp_desc;
-    struct xs_spirv_result result = {0};
-    struct xs_fssm_program program;
     ID3D12PipelineState *pipeline;
+    void *spirv;
+    SIZE_T size;
     UINT32 flags = 0;
     HRESULT hr;
 
-    if (p->unsafe || xs_water_light_variant(p->cs.data, p->cs.size) || xs_irradiance_variant(p->cs.data, p->cs.size)
-            || !xs_dxbc_parse_fssm(p->cs.data, p->cs.size, XS_STAGE_CS, &program)) return;
+    if (p->unsafe || xs_water_light_variant(p->cs.data, p->cs.size) || xs_irradiance_variant(p->cs.data, p->cs.size)) return;
     if (p->dev->packed_b5_uav) flags |= XS_SHADER_PACKED_B5_UAV;
     if (p->dev->packed_float16) flags |= XS_SHADER_PACKED_FLOAT16;
     if (p->dev->create_wide_buffer_srv) flags |= XS_SHADER_WIDE_BUFFER_SRV;
     if (xs_host_has_image_atomic64(p->dev->host_dev)) flags |= XS_SHADER_IMAGE_ATOMIC64;
-    if (xs_spirv_compile_compute_batch(&program, p->rs, flags, &result) && !result.unhandled_total)
+    if (xs_shader_compile_compute_batch(p->cs.data, p->cs.size, p->rs, flags, &spirv, &size))
     {
         bool heavy, giant;
 
         desc.pRootSignature = p->rs->compute_batch_rs;
-        desc.CS = (D3D12_SHADER_BYTECODE){result.words, result.word_count * sizeof(UINT32)};
+        desc.CS = (D3D12_SHADER_BYTECODE){spirv, size};
         desc.CachedPSO = (D3D12_CACHED_PIPELINE_STATE){0};
         giant = desc.CS.BytecodeLength >= XS_PSO_GIANT_SPV_BYTES;
         heavy = desc.CS.BytecodeLength >= XS_PSO_HEAVY_SPV_BYTES;
@@ -1813,9 +1812,8 @@ static void xs_pso_build_compute_batch(struct xs_pso *p)
         if (heavy && p->dev->pso_host_sem) ReleaseSemaphore(p->dev->pso_host_sem, 1, NULL);
         if (giant && p->dev->pso_giant_sem) ReleaseSemaphore(p->dev->pso_giant_sem, 1, NULL);
         if (SUCCEEDED(hr)) InterlockedExchangePointer((void * volatile *)&p->compute_batch_pso, pipeline);
+        HeapFree(GetProcessHeap(), 0, spirv);
     }
-    HeapFree(GetProcessHeap(), 0, result.words);
-    xs_fssm_free(&program);
 }
 
 static void xs_pso_build_mesh_merge(struct xs_pso *p, D3D12_PIPELINE_STATE_STREAM_DESC *desc,

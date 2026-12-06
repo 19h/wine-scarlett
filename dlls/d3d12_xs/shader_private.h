@@ -445,6 +445,8 @@ bool xs_shader_compile_stage(const void *bytecode, SIZE_T size, enum xs_hw_stage
         const struct xs_root_sig *rs, void **spirv_out, SIZE_T *spirv_size_out);
 bool xs_shader_compile_stage_ex(const void *bytecode, SIZE_T size, enum xs_hw_stage stage,
         const struct xs_root_sig *rs, UINT32 a8_rt_mask, void **spirv_out, SIZE_T *spirv_size_out);
+bool xs_shader_compile_compute_batch(const void *bytecode, SIZE_T size, const struct xs_root_sig *rs,
+        UINT32 flags, void **spirv_out, SIZE_T *spirv_size_out);
 
 /* Translation outcome for PSO bookkeeping (XS_STRICT) */
 struct xs_shader_info

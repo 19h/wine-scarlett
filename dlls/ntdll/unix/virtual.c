@@ -9628,6 +9628,7 @@ NTSTATUS gameos_query_grouped_watch_plan( struct gameos_watch_plan *plan, ULONG 
                 {
                     memcpy( slices + offset, scratch, used * sizeof(*scratch) );
                     groups->slice_count = used;
+                    groups->changed = 1;
                     plan->classified_generation = watch_layout_gen;
                 }
             }

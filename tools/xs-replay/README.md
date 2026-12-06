@@ -416,6 +416,25 @@ env -u DISPLAY WINE_GAMEOS=1 WINEPREFIX="$test_prefix" \
     "$wine_build/wine" "$scene/frame-event-parity.exe"
 ```
 
+For a native frame-rate benchmark above the title's 30 FPS cadence, create
+a separate copy of the supported Scarlett executable with the desired rate.
+The tool checks the original instruction regions before changing both
+graphics settings readers and the simulation's minimum-step reader. It
+accepts the matching startup copy and refuses to overwrite an existing
+file. Use the printed `XS_FRAME_INTERVAL_US` value for Wine's frame-event
+clock. This changes pacing and leaves throughput dependent on the work
+each frame performs.
+
+```sh
+python3 tools/xs-replay/patch-title-frame-rate.py --fps 60 \
+    "$source_exe" "$scene/game_scarlett_master.exe"
+```
+
+Keep the benchmark copy and its save separate from the ordinary launch.
+Run native benchmarks only on a GPU isolated from the desktop. The
+software frame event fixture accepts `--60hz` with
+`XS_FRAME_INTERVAL_US=16667` to check the clock without starting the title.
+
 The queue coalescing fixture holds a producer behind a CPU fence, queues a
 dependent copy on another Scarlett queue, then releases the producer. It
 checks both the GPU readback and the CPU-visible label. Run both scheduler

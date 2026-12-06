@@ -3307,20 +3307,66 @@ struct xs_static_upload_scan
     UINT64 bytes;
 };
 
+#define XS_STATIC_PAGE_UPLOAD_MIN_SIZE (16u * 1024)
+
 static bool xs_sync_static_upload_view(struct xs_resource *view, UINT64 size)
 {
+    struct gameos_read_epoch epoch = {0};
     UINT64 checksum;
+    bool copied = false;
 
-    if (size == ~0ull) size = readable_bytes_at(view->cpu_ptr, view->desc.Width);
+    if (size == ~0ull)
+        size = xs_readable_bytes_at(view->cpu_ptr, view->desc.Width, view->static_upload_watch
+                && view->desc.Width >= XS_STATIC_PAGE_UPLOAD_MIN_SIZE ? &epoch : NULL);
+    if (view->static_upload_read_epoch.sequence) view->static_upload_read_epoch.sequence = 0;
     if (!size) return false;
     xs_audit_typed_upload(view, "submit", false);
     /* The upload heap may be write-combined BAR memory. Compare in ordinary
      * CPU memory and only write the upload on a change. */
-    if (!view->cpu_dirty && xs_linear_checksum(NULL, view->cpu_ptr, size, &checksum)
-            && checksum == view->last_upload_checksum) return false;
-    view->cpu_dirty = !xs_linear_checksum(view->mapped_upload_ptr, view->cpu_ptr, size,
-            &view->last_upload_checksum);
-    return !view->cpu_dirty;
+    if (view->cpu_dirty || view->static_upload_partial
+            || !xs_linear_checksum(NULL, view->cpu_ptr, size, &checksum) || checksum != view->last_upload_checksum)
+    {
+        copied = xs_linear_checksum(view->mapped_upload_ptr, view->cpu_ptr, size, &view->last_upload_checksum);
+        view->cpu_dirty = !copied;
+        if (copied) view->static_upload_partial = false;
+    }
+    if (!view->cpu_dirty && size == view->desc.Width && xs_read_epoch_current(&epoch))
+        view->static_upload_read_epoch = epoch;
+    return copied;
+}
+
+static bool xs_sync_static_upload_pages(struct xs_resource *view, void *const *pages,
+        ULONG_PTR first, ULONG_PTR count, DWORD gran)
+{
+    const UINT64 base = (UINT_PTR)view->cpu_ptr, end = base + view->desc.Width;
+    volatile bool copied = false;
+
+    if (!xs_read_epoch_current(&view->static_upload_read_epoch)) return false;
+    /* A complete mirror and a current layout proof make bytes outside the
+     * reported pages reusable. Keep the final page within the view. */
+    view->static_upload_partial = true;
+    __TRY
+    {
+        ULONG_PTR i = first;
+        while (i < count && (UINT_PTR)pages[i] < end)
+        {
+            UINT64 lo = max((UINT_PTR)pages[i], base), hi = (UINT_PTR)pages[i++] + gran;
+
+            while (hi < end && i < count && (UINT_PTR)pages[i] == hi)
+            {
+                hi += gran;
+                ++i;
+            }
+            memcpy((BYTE *)view->mapped_upload_ptr + (lo - base), (const void *)(UINT_PTR)lo, min(hi, end) - lo);
+        }
+        copied = true;
+    }
+    __EXCEPT_PAGE_FAULT
+    {
+        copied = false;
+    }
+    __ENDTRY
+    return copied && xs_read_epoch_current(&view->static_upload_read_epoch);
 }
 
 /* The upload list could not be recorded. CPU-visible mirrors can still be
@@ -5405,6 +5451,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
     static int traffic = -1;
     static int profile = -1;
     static int audit_static = -1;
+    static int audit_typed = -1;
     static LONG watch_slices_unsupported;
     bool queried_slices = false;
     bool batch_active = false;
@@ -5418,6 +5465,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
     if (traffic < 0) traffic = XS_GETENV("XS_WATCH_TRAFFIC") != NULL;
     if (profile < 0) profile = XS_GETENV("XS_WATCH_TIMING") != NULL;
     if (audit_static < 0) audit_static = XS_GETENV("XS_AUDIT_STATIC_PRIVATE_WATCH") != NULL;
+    if (audit_typed < 0) audit_typed = XS_GETENV("XS_AUDIT_TYPED_UPLOAD") != NULL;
     profile_scan = profile && dev->in_3d_world >= 2 && !(dev->dbg_present_count % 50);
     if (verify == -1) verify = XS_GETENV("XS_VERIFY_UPLOAD_SHADOW") != NULL;
     verify_frame = verify && sync_bufs && dev->in_3d_world >= 2
@@ -5677,7 +5725,8 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                 dirty_flags[i] = true;
                 continue;
             }
-            if (res->static_upload_initial || res->cpu_dirty)
+            if (res->static_upload_initial || res->cpu_dirty || (res->static_upload_read_epoch.sequence
+                    && !xs_read_epoch_current(&res->static_upload_read_epoch)))
             {
                 res->static_upload_initial = false;
                 dirty_flags[i] = true;
@@ -6011,7 +6060,10 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                             res = bufs[item->item_idx];
                             if (item->item_idx >= nplaced)
                             {
-                                dirty_flags[item->item_idx] = true;
+                                if (!dirty_flags[item->item_idx] && (!res->static_upload_read_epoch.sequence
+                                        || audit_static || audit_typed
+                                        || !xs_sync_static_upload_pages(res, dirty_pages, first, cnt, gran)))
+                                    dirty_flags[item->item_idx] = true;
                                 continue;
                             }
                             b0 = (UINT_PTR)res->cpu_ptr;

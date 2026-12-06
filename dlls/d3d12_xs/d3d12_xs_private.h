@@ -1019,6 +1019,7 @@ struct xs_resource
     struct xs_resource       *raw_hash_next;
     struct xs_resource       *static_upload_next, **static_upload_prev;
     bool                      static_upload_watch, static_upload_initial;
+    bool                      static_upload_partial; /* whole-view checksum predates a page refresh */
     /* host copy of a raw title texture (is_raw_placed), see xs_device_sweep_host_copies in resource.c */
     UINT32                    raw_index;          /* slot in dev->raw_placed_res[], ~0u = not listed (dev->lock) */
     UINT8                     raw_zero_sweeps;    /* the last sweep found no descriptor entry naming it and nobody
@@ -1042,6 +1043,7 @@ struct xs_resource
     bool                      xg_upload_all_mips;
     struct gameos_read_epoch  texture_read_epoch; /* collection lock, covers cpu_ptr through size_bytes */
     UINT64                    texture_readable;
+    struct gameos_read_epoch  static_upload_read_epoch; /* upload_lock, covers a complete private mirror */
 };
 
 static inline void xs_resource_mark_cpu_dirty(struct xs_resource *res)

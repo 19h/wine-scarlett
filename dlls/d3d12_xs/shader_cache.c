@@ -21,6 +21,8 @@
 
 #include "shader_private.h"
 #include "sha256.h"
+#include "spirv.h"
+#include "wine/d3d12_private.h"
 #include <stdio.h>
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
@@ -662,6 +664,115 @@ bool xs_shader_compile_compute_batch(const void *bytecode, SIZE_T size, const st
     *spirv_out = result.words;
     *spirv_size_out = (SIZE_T)result.word_count * sizeof(UINT32);
     if (reuse) cache_disk_store(h0, h1, *spirv_out, *spirv_size_out);
+    return true;
+}
+
+bool xs_indirect_stage_read_only(const void *code, SIZE_T bytes, bool mesh_address_reads)
+{
+    const UINT32 *words = code;
+    SIZE_T i, count = bytes / sizeof(*words);
+
+    if (!bytes) return true;
+    if (!code || bytes % sizeof(*words) || count < 5 || words[0] != SpvMagicNumber
+            || (words[2] != 0x58534331u && words[2] != WINE_D3D12_SCARLETT_SPIRV_GENERATOR))
+        return false;
+    for (i = 5; i < count;)
+    {
+        UINT32 size = words[i] >> 16;
+        UINT32 op = words[i] & 0xffffu;
+
+        if (!size || size > count - i || op == SpvOpImageWrite
+                || (op >= SpvOpAtomicStore && op <= SpvOpAtomicXor)
+                || op == SpvOpAtomicFlagTestAndSet || op == SpvOpAtomicFlagClear
+                || op == SpvOpAtomicFAddEXT || op == SpvOpAtomicFMinEXT || op == SpvOpAtomicFMaxEXT)
+            return false;
+        /* Our texel-buffer stores use OpImageWrite. Only the counted address
+         * translator can introduce physical pointers here, for raw loads. */
+        if (op == SpvOpTypePointer)
+        {
+            if (size != 4 || words[i + 2] == SpvStorageClassStorageBuffer
+                    || (words[i + 2] == SpvStorageClassPhysicalStorageBuffer && !mesh_address_reads)
+                    || words[i + 2] == SpvStorageClassCrossWorkgroup
+                    || words[i + 2] == SpvStorageClassGeneric
+                    || words[i + 2] == SpvStorageClassAtomicCounter)
+                return false;
+        }
+        if (op == SpvOpDecorate && size >= 3 && words[i + 2] == SpvDecorationBufferBlock)
+            return false;
+        i += size;
+    }
+    return true;
+}
+
+bool xs_shader_compile_mesh_batch(const void *bytecode, SIZE_T size, enum xs_hw_stage stage,
+        const struct xs_root_sig *rs, UINT32 flags, const struct xs_mesh_batch_shader *batch,
+        void **spirv_out, SIZE_T *spirv_size_out)
+{
+    struct xs_spirv_result result = {0};
+    struct xs_fssm_program program;
+    UINT64 h0, h1;
+    SIZE_T bytes;
+    bool reuse, ok;
+
+    *spirv_out = NULL;
+    *spirv_size_out = 0;
+    if (!bytecode || !size || !rs || !batch) return false;
+
+    /* Keep experimental and instrumented shader output out of the ordinary cache. */
+    reuse = size >= 2048 && !xs_shader_report_mode() && !xs_shader_strict_mode()
+            && !getenv("XS_DIAG_TAGS") && !getenv("XS_DUMP_BBS") && !getenv("XS_CUT")
+            && !getenv("XS_LOOP_LIMIT") && !getenv("XS_PROBE") && !getenv("XS_SDWA_GENERIC")
+            && !getenv("XS_MS_W64_VOTE") && !getenv("XS_MS_NOPRIM_TAGS") && !getenv("XS_MS_SANITIZE_POS")
+            && !getenv("XS_MS_DENSE_LOC") && !getenv("XS_MS_EMPTY_TAGS");
+    if (reuse)
+    {
+        const UINT32 layout[] = {batch->descriptor_set, batch->index_location, batch->record_dwords,
+            batch->shared_root_view, batch->addresses, batch->address_offset};
+        UINT32 i;
+        void *cached;
+
+        ensure_cache_init();
+        compute_shader_key(bytecode, size, stage, rs, flags, &h0, &h1);
+        h1 ^= 0x4d45534842415401ull; /* Counted mesh shader layout. */
+        for (i = 0; i < ARRAY_SIZE(layout); ++i)
+        {
+            h0 = (h0 ^ layout[i]) * 1099511628211ull;
+            h1 ^= (UINT64)layout[i] + 0x9e3779b97f4a7c15ull + (h1 << 6) + (h1 >> 2);
+        }
+        if (cache_disk_lookup(h0, h1, &cached, &bytes))
+        {
+            if (((const UINT32 *)cached)[2] == WINE_D3D12_SCARLETT_SPIRV_GENERATOR
+                    && xs_indirect_stage_read_only(cached, bytes, batch->addresses))
+            {
+                TRACE("Mesh batch shader disk-cache HIT %016I64x%016I64x (stage %u, addresses %u, %Iu B)\n",
+                        h0, h1, stage, batch->addresses, bytes);
+                *spirv_out = cached;
+                *spirv_size_out = bytes;
+                return true;
+            }
+            HeapFree(GetProcessHeap(), 0, cached);
+        }
+    }
+
+    if (!xs_dxbc_parse_fssm(bytecode, size, stage, &program)) return false;
+    ok = xs_spirv_compile_mesh_batch(&program, rs, flags, batch, &result);
+    xs_fssm_free(&program);
+    bytes = (SIZE_T)result.word_count * sizeof(UINT32);
+    if (!ok || result.unhandled_total || result.word_count < 5
+            || result.words[2] != WINE_D3D12_SCARLETT_SPIRV_GENERATOR
+            || !xs_indirect_stage_read_only(result.words, bytes, batch->addresses))
+    {
+        HeapFree(GetProcessHeap(), 0, result.words);
+        return false;
+    }
+    if (reuse)
+    {
+        cache_disk_store(h0, h1, result.words, bytes);
+        TRACE("Compiled mesh batch shader %016I64x%016I64x (stage %u, addresses %u, %Iu B)\n",
+                h0, h1, stage, batch->addresses, bytes);
+    }
+    *spirv_out = result.words;
+    *spirv_size_out = bytes;
     return true;
 }
 

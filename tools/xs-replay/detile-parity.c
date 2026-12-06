@@ -60,6 +60,7 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
     const bool alpha_planes = !strcmp(mode, "--linear-planes-alpha");
     const bool mip_updates = !strcmp(mode, "--resident-mips");
     const bool raw_bands = !strncmp(mode, "--raw-band-", 11);
+    const bool shifting_bands = !strcmp(mode, "--raw-band-large-switch");
     const bool small_band_span = !strcmp(mode, "--raw-band-span") || !strcmp(mode, "--raw-band-xor-span")
             || !strcmp(mode, "--raw-band-bc3-span");
     const bool wide_band_span = small_band_span || !strcmp(mode, "--raw-band-large-span");
@@ -268,6 +269,7 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
                         row = wide_band_span ? rows[sub] * (patch ? 3 : 1) / 4
                                 : (i + (large_raw ? sub / MIPS : 0)) % 2 ? rows[sub] - 1 : rows[sub] / 2;
                         if (small_band_span && (pass & 1)) row = patch ? rows[sub] - 1 : 0;
+                        if (shifting_bands) row = (pass / 4) & 1 ? rows[sub] - 1 : 0;
                         offset = METHOD(computer, 6, texel_offset_fn)(computer, 0, sub % MIPS,
                                 0, row, sub / MIPS, 0, NULL);
                         if (offset >= guest_size) return 4;
@@ -307,7 +309,7 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
             fenced_ticks += after.QuadPart - before.QuadPart;
         }
         if (mip_updates && !pass) queue->detile_failed_recording = false;
-        if (!linear_planes && !burst && !small_band_span && pass < PASSES - 1) continue;
+        if (!linear_planes && !burst && !small_band_span && !shifting_bands && pass < PASSES - 1) continue;
         first_check = pass < PASSES ? pass + 1 - list_count : pass;
         for (check = first_check; check <= pass; ++check)
         {
@@ -396,6 +398,7 @@ int main(int argc, char **argv)
             || !strcmp(argv[1], "--raw-upload-burst") || !strcmp(argv[1], "--raw-band-updates")
             || !strcmp(argv[1], "--raw-band-burst") || !strcmp(argv[1], "--raw-band-xor") || !strcmp(argv[1], "--raw-band-bc3")
             || !strcmp(argv[1], "--raw-band-span") || !strcmp(argv[1], "--raw-band-xor-span") || !strcmp(argv[1], "--raw-band-bc3-span")
+            || !strcmp(argv[1], "--raw-band-large-switch")
             || !strcmp(argv[1], "--raw-band-large") || !strcmp(argv[1], "--raw-band-large-span")
             || !strcmp(argv[1], "--raw-band-large-xor") || !strcmp(argv[1], "--raw-band-large-bc3")
             || !strcmp(argv[1], "--raw-band-large-bc1") || !strcmp(argv[1], "--raw-band-large-bc7")

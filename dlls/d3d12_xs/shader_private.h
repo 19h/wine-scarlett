@@ -441,7 +441,7 @@ bool xs_spirv_build_detile_cs(struct xs_spirv_result *out);
 #define XS_SPARSE_PATCH_WORD_BITS 28u
 #define XS_INDIRECT_JOB_SECOND_SOURCE (1u << 31)
 bool xs_spirv_build_sparse_scatter_cs(struct xs_spirv_result *out);
-bool xs_spirv_build_watch_scatter_cs(struct xs_spirv_result *out, bool vector);
+bool xs_spirv_build_watch_scatter_cs(struct xs_spirv_result *out, bool vector, bool pairs);
 bool xs_spirv_build_depth_plane_vs(struct xs_spirv_result *out);
 bool xs_spirv_build_depth_plane_ps(bool is_u16, struct xs_spirv_result *out);
 

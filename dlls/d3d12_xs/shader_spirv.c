@@ -16659,7 +16659,7 @@ static void ic_emit_sparse_scatter(struct ic_builder *b, UINT32 var_gid, UINT32 
 }
 
 static void ic_emit_watch_scatter(struct ic_builder *b, UINT32 var_gid, UINT32 var_pc,
-        UINT32 var_src, UINT32 var_dst, UINT32 var_table, UINT32 t_img_srv, UINT32 t_img_uav, bool vector)
+        UINT32 var_src, UINT32 var_dst, UINT32 var_table, UINT32 t_img_srv, UINT32 t_img_uav, bool vector, bool pairs)
 {
     UINT32 entry = ic_id(b), active = ic_id(b), exit = ic_id(b);
     UINT32 index, block, lane, record, src, dst, table, from, to;
@@ -16674,9 +16674,18 @@ static void ic_emit_watch_scatter(struct ic_builder *b, UINT32 var_gid, UINT32 v
     src = ic_load_var(b, t_img_srv, var_src);
     dst = ic_load_var(b, t_img_uav, var_dst);
     table = ic_load_var(b, t_img_srv, var_table);
-    record = ic_op2(b, SpvOpShiftLeftLogical, b->t_u32, block, ic_const_u32(b, 1));
-    from = ic_fetch_u32(b, table, record);
-    to = ic_fetch_u32(b, table, ic_op2(b, SpvOpIAdd, b->t_u32, record, ic_const_u32(b, 1)));
+    if (pairs)
+    {
+        record = ic_fetch_vec4(b, table, block);
+        from = ic_extract(b, b->t_u32, record, 0);
+        to = ic_extract(b, b->t_u32, record, 1);
+    }
+    else
+    {
+        record = ic_op2(b, SpvOpShiftLeftLogical, b->t_u32, block, ic_const_u32(b, 1));
+        from = ic_fetch_u32(b, table, record);
+        to = ic_fetch_u32(b, table, ic_op2(b, SpvOpIAdd, b->t_u32, record, ic_const_u32(b, 1)));
+    }
     lane = ic_op2(b, SpvOpBitwiseAnd, b->t_u32, index, ic_const_u32(b, vector ? 3 : 15));
     from = ic_op2(b, SpvOpIAdd, b->t_u32, from, lane);
     to = ic_op2(b, SpvOpIAdd, b->t_u32, to, lane);
@@ -16697,6 +16706,7 @@ enum ic_compute_shader
     IC_SPARSE_SCATTER,
     IC_WATCH_SCATTER,
     IC_WATCH_VECTOR_SCATTER,
+    IC_WATCH_VECTOR_PAIR_SCATTER,
 };
 
 static UINT32 ic_fetch_indirect_word(struct ic_builder *b, UINT32 primary, UINT32 secondary, UINT32 use_secondary, UINT32 offset)
@@ -16726,6 +16736,7 @@ static UINT32 ic_fetch_indirect_word(struct ic_builder *b, UINT32 primary, UINT3
 
 static bool ic_build_cs(struct xs_spirv_result *out, enum ic_compute_shader shader)
 {
+    bool watch_vector = shader == IC_WATCH_VECTOR_SCATTER || shader == IC_WATCH_VECTOR_PAIR_SCATTER;
     struct ic_builder *b;
     UINT32 main_fn;
     UINT32 c_u1, c_u2, c_u3, c_u4, c_u5, c_u6, c_u8;
@@ -16783,8 +16794,7 @@ static bool ic_build_cs(struct xs_spirv_result *out, enum ic_compute_shader shad
     t_arr8_u32 = ic_id(b);
     spv_op(&b->sec_types, SpvOpTypeArray, 4);
     spv_put(&b->sec_types, t_arr8_u32); spv_put(&b->sec_types, b->t_u32);
-    spv_put(&b->sec_types, shader == IC_SPARSE_SCATTER || shader == IC_WATCH_SCATTER
-            || shader == IC_WATCH_VECTOR_SCATTER ? c_u1 : c_u8);
+    spv_put(&b->sec_types, shader == IC_SPARSE_SCATTER || shader == IC_WATCH_SCATTER || watch_vector ? c_u1 : c_u8);
     spv_op(&b->sec_decor, SpvOpDecorate, 4);
     spv_put(&b->sec_decor, t_arr8_u32); spv_put(&b->sec_decor, SpvDecorationArrayStride); spv_put(&b->sec_decor, 4u);
 
@@ -16824,7 +16834,7 @@ static bool ic_build_cs(struct xs_spirv_result *out, enum ic_compute_shader shad
     spv_put(&b->sec_types, t_img_uav); spv_put(&b->sec_types, b->t_u32); spv_put(&b->sec_types, SpvDimBuffer);
     spv_put(&b->sec_types, 0u); spv_put(&b->sec_types, 0u); spv_put(&b->sec_types, 0u);
     spv_put(&b->sec_types, 2u);
-    spv_put(&b->sec_types, shader == IC_WATCH_VECTOR_SCATTER ? SpvImageFormatRgba32ui : SpvImageFormatR32ui);
+    spv_put(&b->sec_types, watch_vector ? SpvImageFormatRgba32ui : SpvImageFormatR32ui);
 
     t_ptr_uc_srv = ic_id(b);
     spv_op(&b->sec_types, SpvOpTypePointer, 4);
@@ -16907,10 +16917,10 @@ static bool ic_build_cs(struct xs_spirv_result *out, enum ic_compute_shader shad
         ic_emit_sparse_scatter(b, var_gid, var_pc, var_src, var_dst, t_img_srv, t_img_uav);
         goto function_end;
     }
-    if (shader == IC_WATCH_SCATTER || shader == IC_WATCH_VECTOR_SCATTER)
+    if (shader == IC_WATCH_SCATTER || watch_vector)
     {
         ic_emit_watch_scatter(b, var_gid, var_pc, var_src, var_dst, var_cnt, t_img_srv, t_img_uav,
-                shader == IC_WATCH_VECTOR_SCATTER);
+                watch_vector, shader == IC_WATCH_VECTOR_PAIR_SCATTER);
         goto function_end;
     }
     ic_label(b, lbl_entry);
@@ -17428,9 +17438,9 @@ bool xs_spirv_build_sparse_scatter_cs(struct xs_spirv_result *out)
     return ic_build_cs(out, IC_SPARSE_SCATTER);
 }
 
-bool xs_spirv_build_watch_scatter_cs(struct xs_spirv_result *out, bool vector)
+bool xs_spirv_build_watch_scatter_cs(struct xs_spirv_result *out, bool vector, bool pairs)
 {
-    return ic_build_cs(out, vector ? IC_WATCH_VECTOR_SCATTER : IC_WATCH_SCATTER);
+    return ic_build_cs(out, !vector ? IC_WATCH_SCATTER : pairs ? IC_WATCH_VECTOR_PAIR_SCATTER : IC_WATCH_VECTOR_SCATTER);
 }
 
 /* ============================================================================

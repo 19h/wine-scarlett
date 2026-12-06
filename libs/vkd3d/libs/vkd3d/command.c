@@ -7854,7 +7854,8 @@ HRESULT vkd3d_publish_buffer_uploads(ID3D12GraphicsCommandList *iface, unsigned 
 }
 
 static HRESULT vkd3d_dispatch_buffer_upload_format(ID3D12GraphicsCommandList *iface, ID3D12RootSignature *root,
-        ID3D12PipelineState *pipeline, unsigned int blocks, const struct vkd3d_raw_buffer_range *ranges, bool vector)
+        ID3D12PipelineState *pipeline, unsigned int blocks, const struct vkd3d_raw_buffer_range *ranges,
+        bool vector, DXGI_FORMAT index_format)
 {
     static const D3D12_ROOT_PARAMETER_TYPE types[] =
     {
@@ -7893,7 +7894,7 @@ static HRESULT vkd3d_dispatch_buffer_upload_format(ID3D12GraphicsCommandList *if
     {
         const struct d3d12_root_parameter *parameter = &signature->parameters[i + 1];
         const struct vkd3d_raw_buffer_range *range = &ranges[i];
-        DXGI_FORMAT format = vector && i < 2 ? DXGI_FORMAT_R32G32B32A32_UINT : DXGI_FORMAT_R32_UINT;
+        DXGI_FORMAT format = i == 2 ? index_format : vector ? DXGI_FORMAT_R32G32B32A32_UINT : DXGI_FORMAT_R32_UINT;
         struct vkd3d_raw_buffer_view view;
 
         resources[i] = unsafe_impl_from_ID3D12Resource(range->resource);
@@ -7940,13 +7941,19 @@ static HRESULT vkd3d_dispatch_buffer_upload_format(ID3D12GraphicsCommandList *if
 HRESULT vkd3d_dispatch_buffer_upload(ID3D12GraphicsCommandList *list, ID3D12RootSignature *root,
         ID3D12PipelineState *pipeline, unsigned int blocks, const struct vkd3d_raw_buffer_range *ranges)
 {
-    return vkd3d_dispatch_buffer_upload_format(list, root, pipeline, blocks, ranges, false);
+    return vkd3d_dispatch_buffer_upload_format(list, root, pipeline, blocks, ranges, false, DXGI_FORMAT_R32_UINT);
 }
 
 HRESULT vkd3d_dispatch_vector_buffer_upload(ID3D12GraphicsCommandList *list, ID3D12RootSignature *root,
         ID3D12PipelineState *pipeline, unsigned int blocks, const struct vkd3d_raw_buffer_range *ranges)
 {
-    return vkd3d_dispatch_buffer_upload_format(list, root, pipeline, blocks, ranges, true);
+    return vkd3d_dispatch_buffer_upload_format(list, root, pipeline, blocks, ranges, true, DXGI_FORMAT_R32_UINT);
+}
+
+HRESULT vkd3d_dispatch_vector_buffer_upload_pairs(ID3D12GraphicsCommandList *list, ID3D12RootSignature *root,
+        ID3D12PipelineState *pipeline, unsigned int blocks, const struct vkd3d_raw_buffer_range *ranges)
+{
+    return vkd3d_dispatch_buffer_upload_format(list, root, pipeline, blocks, ranges, true, DXGI_FORMAT_R32G32_UINT);
 }
 
 static struct d3d12_command_list *vkd3d_get_indirect_copy_list(ID3D12GraphicsCommandList *iface)

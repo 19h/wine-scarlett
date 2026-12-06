@@ -926,6 +926,14 @@ struct d3d12_descriptor_heap_vk_set
     VkDescriptorType vk_type;
 };
 
+#define VKD3D_DESCRIPTOR_DIRTY_GROUP_SIZE 32u
+
+struct d3d12_descriptor_dirty_group
+{
+    uint64_t state; /* low 32 bits are dirty slots */
+    unsigned int next;
+};
+
 /* ID3D12DescriptorHeap */
 struct d3d12_descriptor_heap
 {
@@ -944,7 +952,9 @@ struct d3d12_descriptor_heap
     struct d3d12_descriptor_heap_vk_set vk_descriptor_sets[VKD3D_SET_INDEX_COUNT];
     struct vkd3d_mutex vk_sets_mutex;
 
-    unsigned int volatile dirty_list_head;
+    unsigned int volatile dirty_list_head; /* group index when dirty_groups is allocated */
+    struct d3d12_descriptor_dirty_group *dirty_groups;
+    struct vkd3d_mutex dirty_group_mutex;
 
     uint8_t DECLSPEC_ALIGN(sizeof(void *)) descriptors[];
 };

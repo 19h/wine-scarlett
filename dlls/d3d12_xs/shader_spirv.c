@@ -258,7 +258,8 @@ struct spv_ctx
     UINT32 t_fn_img_load, t_fn_img_store;
     UINT32 fn_mul_legacy, fn_min_f32, fn_max_f32, fn_med3_f32;
     UINT32 fn_buf_load1[2][2][2]; /* [SRV or UAV][32-bit or D16 result][byte offset or index only] */
-    UINT32 fn_buf_load4[2], fn_buf_store[2]; /* [0]=SRV/normal, [1]=UAV/d16 */
+    UINT32 fn_buf_load4[2]; /* SRV, UAV */
+    UINT32 fn_buf_store[2][4]; /* D16 flag, component count minus one */
     UINT32 fn_img_load[2][8], fn_img_store[2][8]; /* [is_uav][eff_dim], [is_d16][eff_dim] */
 
     /* Core cached types */
@@ -4152,14 +4153,17 @@ static UINT32 ensure_fn_buf_load4(struct spv_ctx *c, bool is_uav)
 
 /* Hardware typed-buffer twin store helper for MUBUF buffer_store_format_* (is_d16=false) and _d16_* (is_d16=true).
  * Caller MUST guard the call with EXEC when exec != true!
- *   signature: (heap_idx, elem_idx, byte_off, slot_meta, v0, v1, v2, v3, sw) -> void */
-static UINT32 ensure_fn_buf_store(struct spv_ctx *c, bool is_d16)
+ * The opcode fixes the width. Full dwords never need a halfword atomic update.
+ *   signature: (heap_idx, elem_idx, byte_off, slot_meta, v0, v1, v2, v3) -> void */
+static UINT32 ensure_fn_buf_store(struct spv_ctx *c, bool is_d16, UINT32 width)
 {
-    UINT32 idx = is_d16 ? 1u : 0u;
-    if (!c->fn_buf_store[idx])
+    UINT32 *helper = &c->fn_buf_store[is_d16][width - 1];
+
+    if (!*helper)
     {
+        bool partial = is_d16 && (width & 1);
         struct spv_buf saved;
-        UINT32 fn, p_heap, p_elem, p_bo, p_meta, p_v[4], p_sw;
+        UINT32 fn, p_heap, p_elem, p_bo, p_meta, p_v[4];
         UINT32 lbl_entry, lbl_r, lbl_f, lbl_u, lbl_i, lbl_m;
         UINT32 tclass, twin_slot, elem_i32, img, k;
         UINT32 arr_raw, arr_f32, arr_u32, arr_i32;
@@ -4167,10 +4171,10 @@ static UINT32 ensure_fn_buf_store(struct spv_ctx *c, bool is_d16)
         if (!c->t_fn_buf_store)
         {
             c->t_fn_buf_store = alloc_id(c);
-            spv_op(&c->sec_types, SpvOpTypeFunction, 12);
+            spv_op(&c->sec_types, SpvOpTypeFunction, 11);
             spv_put(&c->sec_types, c->t_fn_buf_store);
             spv_put(&c->sec_types, c->t_void);
-            for (k = 0; k < 9; ++k) spv_put(&c->sec_types, c->t_u32);
+            for (k = 0; k < 8; ++k) spv_put(&c->sec_types, c->t_u32);
         }
 
         c->used_storage_img_write_nofmt = true;
@@ -4182,7 +4186,7 @@ static UINT32 ensure_fn_buf_store(struct spv_ctx *c, bool is_d16)
         arr_f32 = ensure_heap_array(c, &c->var_heap_buf_uav_f32, c->t_img_buf_uav_f32, c->mutable_heap_set);
         arr_u32 = ensure_heap_array(c, &c->var_heap_buf_uav_u32, c->t_img_buf_uav_u32, c->mutable_heap_set);
         arr_i32 = ensure_heap_array(c, &c->var_heap_buf_uav_i32, c->t_img_buf_uav_i32, c->mutable_heap_set);
-        if (is_d16 && !c->t_ptr_img_u32)
+        if (partial && !c->t_ptr_img_u32)
         {
             c->t_ptr_img_u32 = alloc_id(c);
             spv_op(&c->sec_types, SpvOpTypePointer, 4);
@@ -4196,7 +4200,6 @@ static UINT32 ensure_fn_buf_store(struct spv_ctx *c, bool is_d16)
 
         fn = alloc_id(c); p_heap = alloc_id(c); p_elem = alloc_id(c); p_bo = alloc_id(c); p_meta = alloc_id(c);
         for (k = 0; k < 4; ++k) p_v[k] = alloc_id(c);
-        p_sw = alloc_id(c);
         lbl_entry = alloc_id(c); lbl_r = alloc_id(c); lbl_f = alloc_id(c); lbl_u = alloc_id(c); lbl_i = alloc_id(c); lbl_m = alloc_id(c);
 
         spv_op(&c->sec_body, SpvOpFunction, 5);
@@ -4211,7 +4214,6 @@ static UINT32 ensure_fn_buf_store(struct spv_ctx *c, bool is_d16)
             spv_op(&c->sec_body, SpvOpFunctionParameter, 3);
             spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, p_v[k]);
         }
-        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, p_sw);
         spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_entry);
 
         tclass = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_meta, const_u32(c, 30));
@@ -4231,105 +4233,60 @@ static UINT32 ensure_fn_buf_store(struct spv_ctx *c, bool is_d16)
         /* Raw / structured (tclass == 0) */
         spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_r);
         {
-            UINT32 base_dw = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_bo, const_u32(c, 2));
+            UINT32 base_dw = is_d16 ? 0 : emit_binop(c, SpvOpShiftRightLogical, c->t_u32, p_bo, const_u32(c, 2));
+            UINT32 words = is_d16 ? (width + 1) / 2 : width;
             UINT32 ptr_raw = alloc_id(c);
+
             spv_op(&c->sec_body, SpvOpAccessChain, 5);
             spv_put(&c->sec_body, c->t_ptr_uc_img_buf_uav); spv_put(&c->sec_body, ptr_raw);
             spv_put(&c->sec_body, arr_raw); spv_put(&c->sec_body, p_heap);
             add_decor(c, ptr_raw, SpvDecorationNonUniform);
             img = emit_load(c, c->t_img_buf_uav, ptr_raw);
             add_decor(c, img, SpvDecorationNonUniform);
-            if (!is_d16)
+            for (k = 0; k < words; ++k)
             {
-                for (k = 0; k < 4; ++k)
+                UINT32 bo = p_bo, dw = base_dw, coord;
+
+                if (is_d16)
                 {
-                    UINT32 ci = emit_bitcast(c, c->t_i32, k ? emit_binop(c, SpvOpIAdd, c->t_u32, base_dw, const_u32(c, k)) : base_dw);
+                    if (k) bo = emit_binop(c, SpvOpIAdd, c->t_u32, p_bo, const_u32(c, k * 4));
+                    dw = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, bo, const_u32(c, 2));
+                }
+                else if (k)
+                    dw = emit_binop(c, SpvOpIAdd, c->t_u32, base_dw, const_u32(c, k));
+                coord = emit_bitcast(c, c->t_i32, dw);
+                if (partial && k + 1 == words)
+                {
+                    UINT32 shift = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32,
+                            emit_binop(c, SpvOpBitwiseAnd, c->t_u32, bo, const_u32(c, 2)), const_u32(c, 3));
+                    UINT32 clear = emit_unop(c, SpvOpNot, c->t_u32,
+                            emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, const_u32(c, 0xffff), shift));
+                    UINT32 insert = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32,
+                            emit_binop(c, SpvOpBitwiseAnd, c->t_u32, p_v[k], const_u32(c, 0xffff)), shift);
+                    UINT32 texel_ptr = alloc_id(c);
+
+                    spv_op(&c->sec_body, SpvOpImageTexelPointer, 6);
+                    spv_put(&c->sec_body, c->t_ptr_img_u32); spv_put(&c->sec_body, texel_ptr);
+                    spv_put(&c->sec_body, ptr_raw); spv_put(&c->sec_body, coord); spv_put(&c->sec_body, const_u32(c, 0));
+                    spv_op(&c->sec_body, SpvOpAtomicAnd, 7);
+                    spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, alloc_id(c)); spv_put(&c->sec_body, texel_ptr);
+                    spv_put(&c->sec_body, const_u32(c, SpvScopeDevice)); spv_put(&c->sec_body, const_u32(c, 0));
+                    spv_put(&c->sec_body, clear);
+                    spv_op(&c->sec_body, SpvOpAtomicOr, 7);
+                    spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, alloc_id(c)); spv_put(&c->sec_body, texel_ptr);
+                    spv_put(&c->sec_body, const_u32(c, SpvScopeDevice)); spv_put(&c->sec_body, const_u32(c, 0));
+                    spv_put(&c->sec_body, insert);
+                }
+                else
+                {
                     UINT32 v4 = alloc_id(c);
+
                     spv_op(&c->sec_body, SpvOpCompositeConstruct, 7);
                     spv_put(&c->sec_body, c->t_v4u32); spv_put(&c->sec_body, v4);
                     spv_put(&c->sec_body, p_v[k]); spv_put(&c->sec_body, const_u32(c, 0));
                     spv_put(&c->sec_body, const_u32(c, 0)); spv_put(&c->sec_body, const_u32(c, 0));
-                    if (k == 0)
-                    {
-                        spv_op(&c->sec_body, SpvOpImageWrite, 4);
-                        spv_put(&c->sec_body, img); spv_put(&c->sec_body, ci); spv_put(&c->sec_body, v4);
-                    }
-                    else
-                    {
-                        UINT32 cond = emit_binop(c, SpvOpUGreaterThan, c->t_bool, p_sw, const_u32(c, k));
-                        UINT32 lt = alloc_id(c), le = alloc_id(c);
-                        spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
-                        spv_put(&c->sec_body, le); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
-                        spv_op(&c->sec_body, SpvOpBranchConditional, 4);
-                        spv_put(&c->sec_body, cond); spv_put(&c->sec_body, lt); spv_put(&c->sec_body, le);
-                        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lt);
-                        spv_op(&c->sec_body, SpvOpImageWrite, 4);
-                        spv_put(&c->sec_body, img); spv_put(&c->sec_body, ci); spv_put(&c->sec_body, v4);
-                        spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, le);
-                        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, le);
-                    }
-                }
-            }
-            else
-            {
-                /* Raw d16 store: 1 or 2 registers (2 shorts per register); odd trailing halfword uses atomic RMW */
-                for (k = 0; k < 2; ++k)
-                {
-                    UINT32 bo_k = k ? emit_binop(c, SpvOpIAdd, c->t_u32, p_bo, const_u32(c, 4)) : p_bo;
-                    UINT32 dw_k = emit_bitcast(c, c->t_i32, emit_binop(c, SpvOpShiftRightLogical, c->t_u32, bo_k, const_u32(c, 2)));
-                    UINT32 need = emit_binop(c, SpvOpUGreaterThan, c->t_bool, p_sw, const_u32(c, k * 2u));
-                    UINT32 full = emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, p_sw, const_u32(c, k * 2u + 2u));
-                    UINT32 l_do = alloc_id(c), l_full = alloc_id(c), l_half = alloc_id(c), l_end = alloc_id(c);
-                    spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
-                    spv_put(&c->sec_body, l_end); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
-                    spv_op(&c->sec_body, SpvOpBranchConditional, 4);
-                    spv_put(&c->sec_body, need); spv_put(&c->sec_body, l_do); spv_put(&c->sec_body, l_end);
-
-                    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, l_do);
-                    {
-                        UINT32 l_dm = alloc_id(c);
-                        spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
-                        spv_put(&c->sec_body, l_dm); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
-                        spv_op(&c->sec_body, SpvOpBranchConditional, 4);
-                        spv_put(&c->sec_body, full); spv_put(&c->sec_body, l_full); spv_put(&c->sec_body, l_half);
-
-                        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, l_full);
-                        {
-                            UINT32 v4 = alloc_id(c);
-                            spv_op(&c->sec_body, SpvOpCompositeConstruct, 7);
-                            spv_put(&c->sec_body, c->t_v4u32); spv_put(&c->sec_body, v4);
-                            spv_put(&c->sec_body, p_v[k]); spv_put(&c->sec_body, const_u32(c, 0));
-                            spv_put(&c->sec_body, const_u32(c, 0)); spv_put(&c->sec_body, const_u32(c, 0));
-                            spv_op(&c->sec_body, SpvOpImageWrite, 4);
-                            spv_put(&c->sec_body, img); spv_put(&c->sec_body, dw_k); spv_put(&c->sec_body, v4);
-                        }
-                        spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, l_dm);
-
-                        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, l_half);
-                        {
-                            UINT32 sh = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32,
-                                    emit_binop(c, SpvOpBitwiseAnd, c->t_u32, bo_k, const_u32(c, 2u)), const_u32(c, 3));
-                            UINT32 clr = emit_unop(c, SpvOpNot, c->t_u32,
-                                    emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, const_u32(c, 0xffffu), sh));
-                            UINT32 ins = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32,
-                                    emit_binop(c, SpvOpBitwiseAnd, c->t_u32, p_v[k], const_u32(c, 0xffffu)), sh);
-                            UINT32 tptr = alloc_id(c), a1 = alloc_id(c), a2 = alloc_id(c);
-                            spv_op(&c->sec_body, SpvOpImageTexelPointer, 6);
-                            spv_put(&c->sec_body, c->t_ptr_img_u32); spv_put(&c->sec_body, tptr);
-                            spv_put(&c->sec_body, ptr_raw); spv_put(&c->sec_body, dw_k); spv_put(&c->sec_body, const_u32(c, 0));
-                            spv_op(&c->sec_body, SpvOpAtomicAnd, 7);
-                            spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, a1); spv_put(&c->sec_body, tptr);
-                            spv_put(&c->sec_body, const_u32(c, SpvScopeDevice)); spv_put(&c->sec_body, const_u32(c, 0)); spv_put(&c->sec_body, clr);
-                            spv_op(&c->sec_body, SpvOpAtomicOr, 7);
-                            spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, a2); spv_put(&c->sec_body, tptr);
-                            spv_put(&c->sec_body, const_u32(c, SpvScopeDevice)); spv_put(&c->sec_body, const_u32(c, 0)); spv_put(&c->sec_body, ins);
-                        }
-                        spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, l_dm);
-
-                        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, l_dm);
-                    }
-                    spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, l_end);
-                    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, l_end);
+                    spv_op(&c->sec_body, SpvOpImageWrite, 4);
+                    spv_put(&c->sec_body, img); spv_put(&c->sec_body, coord); spv_put(&c->sec_body, v4);
                 }
             }
         }
@@ -4426,9 +4383,9 @@ static UINT32 ensure_fn_buf_store(struct spv_ctx *c, bool is_d16)
 
         c->sec_funcs = c->sec_body;
         c->sec_body = saved;
-        c->fn_buf_store[idx] = fn;
+        *helper = fn;
     }
-    return c->fn_buf_store[idx];
+    return *helper;
 }
 
 static UINT32 emit_pack_u32_n(struct spv_ctx *c, const UINT32 *vals, UINT32 n)
@@ -5824,7 +5781,7 @@ static void emit_mubuf_format_store(struct spv_ctx *c, UINT8 sbase, UINT32 elem_
     }
 
     {
-        UINT32 args[9], ex = load_exec_bool(c), fn_id;
+        UINT32 args[8], ex = load_exec_bool(c), fn_id;
         UINT32 nregs = is_d16 ? ((sw + 1u) / 2u) : sw;
         args[0] = heap_idx;
         args[1] = elem_idx;
@@ -5832,12 +5789,11 @@ static void emit_mubuf_format_store(struct spv_ctx *c, UINT8 sbase, UINT32 elem_
         args[3] = slot_meta;
         for (k = 0; k < 4; ++k)
             args[4 + k] = (k < nregs) ? rd_v_u32(c, vdata + k) : const_u32(c, 0);
-        args[8] = const_u32(c, sw);
-        fn_id = ensure_fn_buf_store(c, is_d16);
+        fn_id = ensure_fn_buf_store(c, is_d16, sw);
 
         if (ex == c->c_true)
         {
-            emit_fn_call_n(c, c->t_void, fn_id, 9, args);
+            emit_fn_call_n(c, c->t_void, fn_id, ARRAY_SIZE(args), args);
         }
         else
         {
@@ -5847,7 +5803,7 @@ static void emit_mubuf_format_store(struct spv_ctx *c, UINT8 sbase, UINT32 elem_
             spv_op(&c->sec_body, SpvOpBranchConditional, 4);
             spv_put(&c->sec_body, ex); spv_put(&c->sec_body, lbl_t); spv_put(&c->sec_body, lbl_e);
             spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_t);
-            emit_fn_call_n(c, c->t_void, fn_id, 9, args);
+            emit_fn_call_n(c, c->t_void, fn_id, ARRAY_SIZE(args), args);
             spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, lbl_e);
             spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_e);
         }

@@ -1073,6 +1073,7 @@ struct xs_resource
     bool                      static_upload_window;
     UINT32                    xg_linear_plane_pitch;
     UINT64                    texture_upload_probe; /* predicts where to run the full linear checksum */
+    UINT32                    va_registry_slot; /* one-based index in dev->va_nodes, dev->lock */
 };
 
 static inline void xs_resource_mark_cpu_dirty(struct xs_resource *res)

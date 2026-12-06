@@ -1021,6 +1021,7 @@ static void dbg_bc_mark(struct xs_cmd_list *cl, UINT32 idx);
 static HRESULT xs_cl_Close_i(struct xs_cmd_list *cl)
 {
     xs_cl_eiw_close(cl);
+    memset(cl->indirect_recent_sources, 0, sizeof(cl->indirect_recent_sources));
     if (cl->host_cl && cl->indirect_scratch && cl->indirect_scratch_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
     {
         D3D12_RESOURCE_BARRIER b;
@@ -1077,6 +1078,7 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
     HRESULT hr;
     if (!alloc || !alloc->host_alloc) return E_INVALIDARG;
     xs_cl_eiw_close(cl);
+    memset(cl->indirect_recent_sources, 0, sizeof(cl->indirect_recent_sources));
     cl->indirect_predicated = false;
     cl->alloc = alloc;
     cl->cur_pso = init_pso;
@@ -4038,6 +4040,25 @@ static bool xs_cl_emit_mesh_merge(struct xs_cmd_list *cl, ID3D12PipelineState *p
     return SUCCEEDED(hr);
 }
 
+static bool xs_indirect_source_matches(const struct xs_indirect_source *source, const struct xs_resource *arg, UINT64 base)
+{
+    return source->resource == arg && source->host == arg->host_res && source->base == base;
+}
+
+static void xs_cl_remember_indirect_source(struct xs_cmd_list *cl, struct xs_resource *arg, UINT64 base)
+{
+    struct xs_indirect_source *sources = cl->indirect_recent_sources;
+
+    if (xs_indirect_source_matches(&sources[0], arg, base)) return;
+    if (sources[1].resource != arg && !xs_cmd_alloc_keep_indirect_source(cl->alloc, arg)) return;
+
+    /* A later clamp can bind this source even before it adds a job for
+     * it. Keep the allocation and any sparse mapping on the allocator
+     * that owns the recorded view and its replayable job table. */
+    sources[1] = sources[0];
+    sources[0] = (struct xs_indirect_source){arg, arg->host_res, base};
+}
+
 static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *sig, UINT max_cnt,
         struct xs_resource *arg, UINT64 aoff, struct xs_resource *cnt, UINT64 coff)
 {
@@ -4134,6 +4155,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
             && xs_device_ensure_indirect_clamp(cl->dev))
     {
         struct xs_indirect_job_table *table = NULL;
+        struct xs_indirect_source secondary = {0};
         ID3D12PipelineState *mesh_merge_pso = NULL;
         static int window = -1;
         UINT eff_max = max_cnt;
@@ -4200,12 +4222,14 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                 && !cl->dbg_bc_buf && !cl->dbg_ts_heap && !cl->dev->dump_collect && xs_cl_indirect_read_only(cl))
         {
             UINT64 source_size = cl->dev->indirect_batch_source_size;
-            bool record_fits;
+            bool record_fits, use_secondary;
 
             batch_base = aoff & ~(source_size - 1);
             record_fits = aoff - batch_base <= source_size - min_stride;
-            if (record_fits && cl->ei_batch.table && cl->ei_batch.source == arg && cl->ei_batch.host_source == arg->host_res
-                    && cl->ei_batch.source_base == batch_base && cl->ei_batch.kind == clamp_kind
+            if (record_fits && cl->dev->indirect_two_source_pso) xs_cl_remember_indirect_source(cl, arg, batch_base);
+            use_secondary = xs_indirect_source_matches(&cl->indirect_batch_secondary, arg, batch_base);
+            if (record_fits && cl->ei_batch.table && cl->ei_batch.kind == clamp_kind
+                    && (use_secondary || xs_indirect_source_matches(&cl->ei_batch.source, arg, batch_base))
                     && cl->ei_batch.jobs < XS_INDIRECT_BATCH_RECORDS
                     && cl->indirect_scratch_state == D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
             {
@@ -4213,7 +4237,8 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                 UINT64 offset = cl->ei_batch.scratch_offset + XS_INDIRECT_BATCH_STRIDE * slot;
 
                 /* The earlier clamp reads this allocator-owned table on execution. */
-                cl->ei_batch.table->offsets[slot] = (aoff - batch_base) / sizeof(UINT32);
+                cl->ei_batch.table->offsets[slot] = (aoff - batch_base) / sizeof(UINT32)
+                        | (use_secondary ? XS_INDIRECT_JOB_SECOND_SOURCE : 0);
                 if (mesh_merge_pso && xs_cl_emit_mesh_merge(cl, mesh_merge_pso, slot, offset)) return;
                 xs_cl_prepare_graphics_roots(cl);
                 ID3D12GraphicsCommandList6_ExecuteIndirect(cl->host_cl, sig->host_sig, 1,
@@ -4231,6 +4256,10 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                 eff_max = cap_max = XS_INDIRECT_BATCH_RECORDS;
                 clamp_stride = XS_INDIRECT_BATCH_STRIDE;
                 cl->eiw_res = NULL;
+                if (xs_indirect_source_matches(&cl->indirect_recent_sources[0], arg, batch_base))
+                    secondary = cl->indirect_recent_sources[1];
+                if (secondary.resource && secondary.host != secondary.resource->host_res)
+                    secondary = (struct xs_indirect_source){0};
             }
         }
         xs_cl_close_indirect_batch(cl);
@@ -4311,13 +4340,22 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                     pc[7] = mesh_lim; /* DISPATCH_MESH: records with X above this are dropped */
                 }
 
-                ID3D12GraphicsCommandList6_SetComputeRootSignature(cl->host_cl, cl->dev->indirect_clamp_rs);
+                ID3D12GraphicsCommandList6_SetComputeRootSignature(cl->host_cl,
+                        secondary.resource ? cl->dev->indirect_two_source_rs : cl->dev->indirect_clamp_rs);
                 ID3D12GraphicsCommandList6_SetPipelineState(cl->host_cl,
-                        table ? cl->dev->indirect_batch_pso : cl->dev->indirect_clamp_pso);
+                        secondary.resource ? cl->dev->indirect_two_source_pso
+                                : table ? cl->dev->indirect_batch_pso : cl->dev->indirect_clamp_pso);
                 ID3D12GraphicsCommandList6_SetComputeRoot32BitConstants(cl->host_cl, 0, 8, pc, 0);
                 ID3D12GraphicsCommandList6_SetComputeRootShaderResourceView(cl->host_cl, 1, arg_va + src_base);
                 ID3D12GraphicsCommandList6_SetComputeRootUnorderedAccessView(cl->host_cl, 2, cl->indirect_scratch_va + dst_base);
                 ID3D12GraphicsCommandList6_SetComputeRootShaderResourceView(cl->host_cl, 3, cnt_va ? (cnt_va + cnt_base) : 0);
+                if (secondary.resource)
+                {
+                    UINT64 va = secondary.resource->host_va ? secondary.resource->host_va
+                            : ID3D12Resource_GetGPUVirtualAddress(secondary.host);
+
+                    ID3D12GraphicsCommandList6_SetComputeRootShaderResourceView(cl->host_cl, 4, va + secondary.base);
+                }
                 ID3D12GraphicsCommandList6_Dispatch(cl->host_cl, (eff_max + 63u) / 64u, 1u, 1u);
 
                 memset(&post_b, 0, sizeof(post_b));
@@ -4353,9 +4391,8 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                 {
                     cl->ei_batch.table = table;
                     cl->ei_batch.jobs = 1;
-                    cl->ei_batch.source = arg;
-                    cl->ei_batch.host_source = arg->host_res;
-                    cl->ei_batch.source_base = batch_base;
+                    cl->ei_batch.source = (struct xs_indirect_source){arg, arg->host_res, batch_base};
+                    cl->indirect_batch_secondary = secondary;
                     cl->ei_batch.scratch_offset = dst_off;
                     cl->ei_batch.kind = clamp_kind;
                     eff_max = 1;
@@ -5125,6 +5162,7 @@ static void xs_cl_wait_value(struct xs_cmd_list *cl, UINT64 va, UINT func, UINT6
     LONG n;
     if (!cl || !cl->dev) return;
     xs_cl_eiw_close(cl); /* another queue may change the arguments meanwhile */
+    memset(cl->indirect_recent_sources, 0, sizeof(cl->indirect_recent_sources));
     n = InterlockedIncrement(&s_logs);
     if (n <= 32 || !(n & (n - 1)))
         WARN("WAIT #%ld list %p (type %u, piece %u, %s work before): %u-bit value at %#I64x func %u ref %#I64x mask %#I64x flags %#x\n",

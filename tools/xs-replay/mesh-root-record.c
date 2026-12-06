@@ -209,7 +209,8 @@ int main(int argc, char **argv)
     const D3D12_ROOT_PARAMETER params[] = {{.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV},
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants = {0, 0, 2}},
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {1, &range}}};
-    const bool wide = argc == 6 && !strcmp(argv[3], "--guest-wide");
+    const bool two_sources = argc == 6 && !strcmp(argv[3], "--guest-two-sources");
+    const bool wide = two_sources || (argc == 6 && !strcmp(argv[3], "--guest-wide"));
     const bool full = wide || (argc == 6 && !strcmp(argv[3], "--guest-full"));
     const unsigned full_draws = wide ? 257 : 65;
     const bool paged_split = argc == 6 && !strcmp(argv[3], "--guest-paged-table-split");
@@ -286,7 +287,7 @@ int main(int argc, char **argv)
     struct xs_cmd_list *guest_list = NULL;
     struct xs_desc_heap *guest_heap = NULL;
     struct xs_cmd_sig *guest_indirect;
-    struct xs_resource *guest_records, *guest_buffers[2];
+    struct xs_resource *guest_records, *alternate_records = NULL, *guest_buffers[2];
     ID3D12Device2 *device;
     ID3D12RootSignature *root;
     ID3D12PipelineState *pso;
@@ -304,8 +305,8 @@ int main(int argc, char **argv)
     D3D12_GPU_DESCRIPTOR_HANDLE tables[ARRAYSIZE(colours)];
     UINT64 va, token, replacement;
     UINT set;
-    UINT32 *words, *mapped, *published_count = NULL;
-    bool rate_boundary;
+    UINT32 *words, *mapped, *alternate_mapped = NULL, *published_count = NULL;
+    bool rate_boundary, source_pinned = false;
 
     EXPECT((argc == 3 || translated || unsupported || captured || time_views) && xs && event);
     CHECK(((device_fn)GetProcAddress(xs, "D3D12XboxCreateDevice"))(
@@ -399,6 +400,13 @@ int main(int argc, char **argv)
         CHECK(METHOD(scarlett, 27, committed_fn)(scarlett, &up, 0, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ,
                 NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&guest_records));
         records = guest_records->host_res;
+        if (two_sources)
+        {
+            CHECK(METHOD(scarlett, 27, committed_fn)(scarlett, &up, 0, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ,
+                    NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&alternate_records));
+            CHECK(ID3D12Resource_Map(alternate_records->host_res, 0, NULL, (void **)&alternate_mapped));
+            memset(alternate_mapped, 0, buffer.Width);
+        }
         CHECK(METHOD(scarlett, 41, signature_fn)(scarlett, &indirect_desc, NULL, &signature_iid, (void **)&guest_indirect));
     }
     else
@@ -429,8 +437,10 @@ int main(int argc, char **argv)
         /* Activate the records on either side of the final group boundary. */
         for (unsigned i = 1; i < full_draws; ++i)
         {
-            mapped[64 + 6 * i] = i >= full_draws - 2;
-            mapped[65 + 6 * i] = mapped[66 + 6 * i] = 1;
+            UINT32 *source = two_sources && (i & 1) ? alternate_mapped : mapped;
+
+            source[64 + 6 * i] = i >= full_draws - 2;
+            source[65 + 6 * i] = source[66 + 6 * i] = 1;
         }
     }
     else
@@ -531,7 +541,8 @@ int main(int argc, char **argv)
             METHOD(guest_list, 40, set_constants_fn)(guest_list, 1, 2, constants[colour], 0);
             METHOD(guest_list, 44, set_srv_fn)(guest_list, 0, guest_buffers[!!colour]->xbox_va + 256);
             if (table) METHOD(guest_list, 36, set_table_fn)(guest_list, 2, tables[colour]);
-            METHOD(guest_list, 61, indirect_fn)(guest_list, guest_indirect, 1, guest_records, 256 + arg * 24, NULL, 0);
+            METHOD(guest_list, 61, indirect_fn)(guest_list, guest_indirect, 1,
+                    two_sources && (i & 1) ? alternate_records : guest_records, 256 + arg * 24, NULL, 0);
         }
         if (time_guest)
         {
@@ -544,8 +555,16 @@ int main(int argc, char **argv)
             return 0;
         }
         printf("Scarlett recorded %u counted draws and %u appends\n", guest_list->mesh_merge_runs, guest_list->mesh_merge_appended);
-        EXPECT(guest_list->mesh_merge_runs == (control ? 0 : full ? full_groups : split || rate_boundary ? 2 : 1));
-        EXPECT(guest_list->mesh_merge_appended == (full ? full_draws - full_groups : (!control && !split && !rate_boundary)));
+        if (two_sources)
+        {
+            EXPECT(guest_list->mesh_merge_runs >= full_groups);
+            EXPECT(guest_list->mesh_merge_runs + guest_list->mesh_merge_appended == full_draws);
+        }
+        else
+        {
+            EXPECT(guest_list->mesh_merge_runs == (control ? 0 : full ? full_groups : split || rate_boundary ? 2 : 1));
+            EXPECT(guest_list->mesh_merge_appended == (full ? full_draws - full_groups : (!control && !split && !rate_boundary)));
+        }
         if (wide) printf("%ld clamp passes served %u counted mesh draws\n", scarlett->ei_clamped[3], full_draws);
         if (!control) EXPECT((published_count = guest_list->mesh_merge.count));
         if (fallback)
@@ -599,7 +618,18 @@ int main(int argc, char **argv)
     ID3D12GraphicsCommandList6_ResourceBarrier(list, 1, &transition);
     if (guest) CHECK(METHOD(guest_list, 9, close_fn)(guest_list));
     else CHECK(ID3D12GraphicsCommandList6_Close(list));
-    if (published_count) EXPECT(*published_count == (split || full || rate_boundary ? 1 : 2));
+    if (published_count)
+    {
+        if (two_sources) EXPECT(*published_count && *published_count <= WINE_D3D12_MESH_BATCH_VIEW_COUNT);
+        else EXPECT(*published_count == (split || full || rate_boundary ? 1 : 2));
+    }
+    if (two_sources && scarlett->ei_clamped[3] < full_draws)
+    {
+        /* A closed two-source list can keep reading the source through
+         * replay even after the caller releases it. */
+        EXPECT(IUnknown_Release((IUnknown *)alternate_records));
+        source_pinned = true;
+    }
     if (!guest) EXPECT(set_view((ID3D12GraphicsCommandList *)list, replacement, 0, va) == E_INVALIDARG);
     for (unsigned i = 0; i < ((full || (translated && !guest)) ? 3u : 2u); ++i)
     {
@@ -607,7 +637,7 @@ int main(int argc, char **argv)
 
         if (full)
         {
-            mapped[64 + 6 * (full_draws - 2)] = i < 2;
+            (two_sources ? alternate_mapped : mapped)[64 + 6 * (full_draws - 2)] = i < 2;
             mapped[64 + 6 * (full_draws - 1)] = !i;
         }
         else
@@ -622,12 +652,20 @@ int main(int argc, char **argv)
         EXPECT(WaitForSingleObject(event, 5000) == WAIT_OBJECT_0);
         CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&words));
         printf("Mesh submission %u yielded %#x and %#x\n", i + 1, words[0], words[3]);
-        if (guest) EXPECT(words[128] == 1 && words[129] == 1 && words[130] == 1
+        if (guest && !two_sources) EXPECT(words[128] == 1 && words[129] == 1 && words[130] == 1
                 && words[136] == (!i && !full));
         EXPECT(words[0] == colours[0] && words[3] == right);
         if (guest) EXPECT(words[64] == colours[0] && words[67] == (table ? colours[2] : split ? 0 : right));
         ID3D12Resource_Unmap(readback, 0, NULL);
     }
-    CHECK(ID3D12CommandAllocator_Reset(allocator));
+    if (two_sources)
+    {
+        typedef HRESULT (WINAPI *reset_allocator_fn)(void *);
+
+        ID3D12Resource_Unmap(alternate_records->host_res, 0, NULL);
+        CHECK(METHOD(guest_allocator, 8, reset_allocator_fn)(guest_allocator));
+        if (!source_pinned) EXPECT(!IUnknown_Release((IUnknown *)alternate_records));
+    }
+    else CHECK(ID3D12CommandAllocator_Reset(allocator));
     return 0;
 }

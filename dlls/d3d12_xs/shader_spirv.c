@@ -16471,10 +16471,36 @@ enum ic_compute_shader
 {
     IC_INDIRECT_CLAMP,
     IC_INDIRECT_JOB,
+    IC_INDIRECT_TWO_SOURCE_JOB,
     IC_DETILE,
     IC_SPARSE_SCATTER,
     IC_WATCH_SCATTER,
 };
+
+static UINT32 ic_fetch_indirect_word(struct ic_builder *b, UINT32 primary, UINT32 secondary, UINT32 use_secondary, UINT32 offset)
+{
+    UINT32 first, second, merge, first_value, second_value, value;
+
+    if (!secondary) return ic_fetch_u32(b, primary, offset);
+
+    first = ic_id(b);
+    second = ic_id(b);
+    merge = ic_id(b);
+    ic_sel_branch(b, use_secondary, second, first, merge);
+    ic_label(b, first);
+    first_value = ic_fetch_u32(b, primary, offset);
+    ic_branch(b, merge);
+    ic_label(b, second);
+    second_value = ic_fetch_u32(b, secondary, offset);
+    ic_branch(b, merge);
+    ic_label(b, merge);
+    value = ic_id(b);
+    spv_op(&b->sec_body, SpvOpPhi, 7);
+    spv_put(&b->sec_body, b->t_u32); spv_put(&b->sec_body, value);
+    spv_put(&b->sec_body, first_value); spv_put(&b->sec_body, first);
+    spv_put(&b->sec_body, second_value); spv_put(&b->sec_body, second);
+    return value;
+}
 
 static bool ic_build_cs(struct xs_spirv_result *out, enum ic_compute_shader shader)
 {
@@ -16484,13 +16510,13 @@ static bool ic_build_cs(struct xs_spirv_result *out, enum ic_compute_shader shad
     UINT32 c_65535, c_1m, c_8m, c_64m, mesh_lim;
     UINT32 t_arr8_u32, t_pc_struct, t_ptr_pc_struct, t_ptr_in_v3u32;
     UINT32 t_img_srv, t_img_uav, t_ptr_uc_srv, t_ptr_uc_uav;
-    UINT32 var_gid, var_pc, var_src, var_dst, var_cnt;
+    UINT32 var_gid, var_pc, var_src, var_dst, var_cnt, var_secondary = 0;
     UINT32 v_eff_cnt, v_w0, v_w1, v_w2, v_tail_i;
     UINT32 lbl_entry, lbl_load_cnt, lbl_after_cnt, lbl_active;
     UINT32 lbl_draw, lbl_not_draw, lbl_disp, lbl_mesh, lbl_disp_write;
     UINT32 lbl_tail_prep, lbl_loop_hdr, lbl_loop_cond, lbl_loop_body, lbl_loop_cont, lbl_loop_end, lbl_exit;
     UINT32 gid_v3, gid, kind, stride_dw, max_rec, src_off, dst_off, has_cnt, cnt_off;
-    UINT32 src_at, dst_at, src_img, dst_img, ti;
+    UINT32 src_at, dst_at, src_img, dst_img, ti, secondary = 0, use_secondary = 0;
     UINT32 total_words, pos = 0, *words;
 
     if (!out) return false;
@@ -16613,6 +16639,17 @@ static bool ic_build_cs(struct xs_spirv_result *out, enum ic_compute_shader shad
     spv_put(&b->sec_types, t_ptr_uc_srv); spv_put(&b->sec_types, var_cnt); spv_put(&b->sec_types, SpvStorageClassUniformConstant);
     spv_op(&b->sec_decor, SpvOpDecorate, 4); spv_put(&b->sec_decor, var_cnt); spv_put(&b->sec_decor, SpvDecorationDescriptorSet); spv_put(&b->sec_decor, 0u);
     spv_op(&b->sec_decor, SpvOpDecorate, 4); spv_put(&b->sec_decor, var_cnt); spv_put(&b->sec_decor, SpvDecorationBinding); spv_put(&b->sec_decor, 2u);
+    if (shader == IC_INDIRECT_TWO_SOURCE_JOB)
+    {
+        var_secondary = ic_id(b);
+        spv_op(&b->sec_types, SpvOpVariable, 4);
+        spv_put(&b->sec_types, t_ptr_uc_srv); spv_put(&b->sec_types, var_secondary);
+        spv_put(&b->sec_types, SpvStorageClassUniformConstant);
+        spv_op(&b->sec_decor, SpvOpDecorate, 4);
+        spv_put(&b->sec_decor, var_secondary); spv_put(&b->sec_decor, SpvDecorationDescriptorSet); spv_put(&b->sec_decor, 0u);
+        spv_op(&b->sec_decor, SpvOpDecorate, 4);
+        spv_put(&b->sec_decor, var_secondary); spv_put(&b->sec_decor, SpvDecorationBinding); spv_put(&b->sec_decor, 3u);
+    }
 
     /* Labels */
     lbl_entry      = ic_id(b);
@@ -16676,7 +16713,7 @@ static bool ic_build_cs(struct xs_spirv_result *out, enum ic_compute_shader shad
     mesh_lim  = ic_load_pc(b, var_pc, ic_const_u32(b, 7u));
 
     ic_store_var(b, v_eff_cnt, max_rec);
-    if (shader == IC_INDIRECT_JOB)
+    if (shader == IC_INDIRECT_JOB || shader == IC_INDIRECT_TWO_SOURCE_JOB)
         ic_branch(b, lbl_load_cnt);
     else
         ic_sel_branch(b, ic_op2(b, SpvOpINotEqual, b->t_bool, has_cnt, b->c_u0), lbl_load_cnt, lbl_after_cnt, lbl_after_cnt);
@@ -16701,12 +16738,20 @@ static bool ic_build_cs(struct xs_spirv_result *out, enum ic_compute_shader shad
     ic_label(b, lbl_active);
     {
         UINT32 rec_off = ic_op2(b, SpvOpIMul, b->t_u32, gid, stride_dw);
-        if (shader == IC_INDIRECT_JOB)
+        if (shader == IC_INDIRECT_JOB || shader == IC_INDIRECT_TWO_SOURCE_JOB)
         {
             UINT32 job_img = ic_load_var(b, t_img_srv, var_cnt);
             UINT32 index = ic_op2(b, SpvOpIAdd, b->t_u32, cnt_off, ic_op2(b, SpvOpIAdd, b->t_u32, gid, c_u1));
-
             src_at = ic_fetch_u32(b, job_img, index);
+            if (var_secondary)
+            {
+                UINT32 source_bit = ic_op2(b, SpvOpBitwiseAnd, b->t_u32, src_at,
+                        ic_const_u32(b, XS_INDIRECT_JOB_SECOND_SOURCE));
+
+                src_at = ic_op2(b, SpvOpBitwiseAnd, b->t_u32, src_at, ic_const_u32(b, XS_INDIRECT_JOB_SECOND_SOURCE - 1));
+                use_secondary = ic_op2(b, SpvOpINotEqual, b->t_bool, source_bit, b->c_u0);
+                secondary = ic_load_var(b, t_img_srv, var_secondary);
+            }
         }
         else src_at = ic_op2(b, SpvOpIAdd, b->t_u32, src_off, rec_off);
         dst_at  = ic_op2(b, SpvOpIAdd, b->t_u32, dst_off, rec_off);
@@ -16718,8 +16763,8 @@ static bool ic_build_cs(struct xs_spirv_result *out, enum ic_compute_shader shad
     /* DRAW (0) / DRAW_INDEXED (1) */
     ic_label(b, lbl_draw);
     {
-        UINT32 vtx      = ic_fetch_u32(b, src_img, src_at);
-        UINT32 inst     = ic_fetch_u32(b, src_img, ic_op2(b, SpvOpIAdd, b->t_u32, src_at, c_u1));
+        UINT32 vtx      = ic_fetch_indirect_word(b, src_img, secondary, use_secondary, src_at);
+        UINT32 inst     = ic_fetch_indirect_word(b, src_img, secondary, use_secondary, ic_op2(b, SpvOpIAdd, b->t_u32, src_at, c_u1));
         UINT32 too_big  = ic_op2(b, SpvOpUGreaterThanEqual, b->t_bool, vtx, c_8m);
         UINT32 vtx_c    = ic_select(b, too_big, b->c_u0, vtx);
         UINT32 denom    = ic_glsl2(b, GLSLstd450UMax, vtx_c, c_u1);
@@ -16739,9 +16784,9 @@ static bool ic_build_cs(struct xs_spirv_result *out, enum ic_compute_shader shad
     /* DISPATCH (2) */
     ic_label(b, lbl_disp);
     {
-        UINT32 rx   = ic_fetch_u32(b, src_img, src_at);
-        UINT32 ry   = ic_fetch_u32(b, src_img, ic_op2(b, SpvOpIAdd, b->t_u32, src_at, c_u1));
-        UINT32 rz   = ic_fetch_u32(b, src_img, ic_op2(b, SpvOpIAdd, b->t_u32, src_at, c_u2));
+        UINT32 rx   = ic_fetch_indirect_word(b, src_img, secondary, use_secondary, src_at);
+        UINT32 ry   = ic_fetch_indirect_word(b, src_img, secondary, use_secondary, ic_op2(b, SpvOpIAdd, b->t_u32, src_at, c_u1));
+        UINT32 rz   = ic_fetch_indirect_word(b, src_img, secondary, use_secondary, ic_op2(b, SpvOpIAdd, b->t_u32, src_at, c_u2));
         UINT32 gx   = ic_select(b, ic_op2(b, SpvOpULessThanEqual, b->t_bool, rx, c_1m), rx, c_65535);
         UINT32 gy   = ic_glsl2(b, GLSLstd450UMin, ry, c_65535);
         UINT32 gz   = ic_glsl2(b, GLSLstd450UMin, rz, c_65535);
@@ -16764,7 +16809,7 @@ static bool ic_build_cs(struct xs_spirv_result *out, enum ic_compute_shader shad
     /* DISPATCH_MESH (3): console supplies only X (1D mesh dispatch); unfilled slots may have X > 65535 */
     ic_label(b, lbl_mesh);
     {
-        UINT32 rx = ic_fetch_u32(b, src_img, src_at);
+        UINT32 rx = ic_fetch_indirect_word(b, src_img, secondary, use_secondary, src_at);
         UINT32 ok = ic_op2(b, SpvOpULessThanEqual, b->t_bool, rx, mesh_lim);
         ic_store_var(b, v_w0, ic_select(b, ok, rx, b->c_u0));
         ic_store_var(b, v_w1, ic_select(b, ok, c_u1, b->c_u0));
@@ -16806,7 +16851,7 @@ static bool ic_build_cs(struct xs_spirv_result *out, enum ic_compute_shader shad
 
     ic_label(b, lbl_loop_body);
     {
-        UINT32 tv = ic_fetch_u32(b, src_img, ic_op2(b, SpvOpIAdd, b->t_u32, src_at, ti));
+        UINT32 tv = ic_fetch_indirect_word(b, src_img, secondary, use_secondary, ic_op2(b, SpvOpIAdd, b->t_u32, src_at, ti));
         ic_write_u32(b, dst_img, ic_op2(b, SpvOpIAdd, b->t_u32, dst_at, ti), tv);
     }
     ic_branch(b, lbl_loop_cont);
@@ -16875,9 +16920,9 @@ bool xs_spirv_build_indirect_clamp_cs(struct xs_spirv_result *out)
     return ic_build_cs(out, IC_INDIRECT_CLAMP);
 }
 
-bool xs_spirv_build_indirect_job_cs(struct xs_spirv_result *out)
+bool xs_spirv_build_indirect_job_cs(struct xs_spirv_result *out, bool two_sources)
 {
-    return ic_build_cs(out, IC_INDIRECT_JOB);
+    return ic_build_cs(out, two_sources ? IC_INDIRECT_TWO_SOURCE_JOB : IC_INDIRECT_JOB);
 }
 
 bool xs_spirv_build_detile_cs(struct xs_spirv_result *out)

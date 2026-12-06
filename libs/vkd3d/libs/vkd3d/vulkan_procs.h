@@ -184,6 +184,9 @@ VK_DEVICE_PFN(vkWaitForFences)
 /* VK_KHR_draw_indirect_count */
 VK_DEVICE_EXT_PFN(vkCmdDrawIndirectCountKHR)
 VK_DEVICE_EXT_PFN(vkCmdDrawIndexedIndirectCountKHR)
+VK_DEVICE_EXT_PFN(vkCmdCopyMemoryIndirectKHR)
+VK_DEVICE_EXT_PFN(vkCmdCopyMemoryIndirectNV)
+VK_DEVICE_EXT_PFN(vkGetBufferDeviceAddressKHR)
 
 /* VK_KHR_get_memory_requirements2 */
 VK_DEVICE_EXT_PFN(vkGetBufferMemoryRequirements2KHR)

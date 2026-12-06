@@ -5289,12 +5289,62 @@ bool xs_record_zero_buffer_ranges(struct xs_device *dev, ID3D12GraphicsCommandLi
     return true;
 }
 
+static UINT32 xs_record_indirect_zeros(struct xs_device *dev, ID3D12GraphicsCommandList *list,
+        UINT32 count, const struct vkd3d_buffer_zero_range *ranges)
+{
+    static unsigned int (CDECL *arguments_size)(ID3D12GraphicsCommandList *, unsigned int);
+    static HRESULT (CDECL *zero_indirect)(ID3D12GraphicsCommandList *, unsigned int,
+            const struct vkd3d_buffer_zero_range *, ID3D12Resource *, uint64_t, unsigned int);
+    static INIT_ONCE init = INIT_ONCE_STATIC_INIT;
+    UINT32 recorded = 0;
+    BOOL pending;
+
+    if (count < 16 || !InitOnceBeginInitialize(&init, 0, &pending, NULL)) return 0;
+    if (pending)
+    {
+        HMODULE backend = GetModuleHandleW(L"wined3d.dll");
+
+        arguments_size = (void *)GetProcAddress(backend, "vkd3d_indirect_zero_buffer_arguments_size");
+        zero_indirect = (void *)GetProcAddress(backend, "vkd3d_indirect_zero_buffer_ranges");
+        InitOnceComplete(&init, 0, NULL);
+    }
+    if (!arguments_size || !zero_indirect) return 0;
+
+    while (count - recorded >= 16)
+    {
+        UINT32 i, batch = min(count - recorded, VKD3D_INDIRECT_ZERO_MAX_RANGES);
+        unsigned int bytes, zero_size = 0;
+        struct xs_upload_chunk *chunk;
+        UINT64 offset;
+
+        if (!(bytes = arguments_size(list, batch))) break;
+        for (i = 0; i < batch; ++i)
+        {
+            UINT64 size = ranges[recorded + i].size;
+
+            if (!size || size > 65536 || (size & 3)) break;
+            zero_size = max(zero_size, (unsigned int)size);
+        }
+        if (i != batch)
+        {
+            if (i < 16) break;
+            batch = i;
+            bytes = arguments_size(list, batch);
+        }
+        if (!(chunk = xs_reserve_upload(dev, bytes + zero_size, 8, &offset))
+                || FAILED(zero_indirect(list, batch, ranges + recorded, chunk->buf, offset, zero_size)))
+            break;
+        recorded += batch;
+    }
+    return recorded;
+}
+
 static bool xs_drain_pending_zero_bufs(struct xs_device *dev, struct xs_upload_recording *upload)
 {
     static const UINT64 ZERO_CHUNK = 16ull * 1024 * 1024;
     ID3D12GraphicsCommandList *host_cl;
     struct vkd3d_buffer_zero_range *list = NULL;
-    UINT32 count = 0, i;
+    UINT32 count = 0, first, i;
     bool recorded;
 
     xs_dev_lock_enter(&dev->lock);
@@ -5318,7 +5368,10 @@ static bool xs_drain_pending_zero_bufs(struct xs_device *dev, struct xs_upload_r
     LeaveCriticalSection(&dev->lock);
 
     if (!count || !list) return false;
-    if ((recorded = xs_record_zero_buffer_ranges(dev, host_cl, count, list))) goto done;
+    first = xs_record_indirect_zeros(dev, host_cl, count, list);
+    if ((recorded = first == count
+            || xs_record_zero_buffer_ranges(dev, host_cl, count - first, list + first))) goto done;
+    recorded = first != 0;
 
     if (!dev->zero_gpu_buf)
     {
@@ -5355,7 +5408,7 @@ static bool xs_drain_pending_zero_bufs(struct xs_device *dev, struct xs_upload_r
 
     if (dev->zero_gpu_buf)
     {
-        for (i = 0; i < count; ++i)
+        for (i = first; i < count; ++i)
         {
             UINT64 off;
             D3D12_RESOURCE_BARRIER b;

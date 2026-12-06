@@ -91,6 +91,7 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
 {
     /* KHR extensions */
     VK_EXTENSION(KHR_BUFFER_DEVICE_ADDRESS, KHR_buffer_device_address),
+    VK_EXTENSION(KHR_COPY_MEMORY_INDIRECT, KHR_copy_memory_indirect),
     VK_EXTENSION(KHR_EXTERNAL_MEMORY, KHR_external_memory),
     VK_EXTENSION(KHR_DEDICATED_ALLOCATION, KHR_dedicated_allocation),
     VK_EXTENSION(KHR_DRAW_INDIRECT_COUNT, KHR_draw_indirect_count),
@@ -132,6 +133,7 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
     VK_EXTENSION(EXT_TRANSFORM_FEEDBACK, EXT_transform_feedback),
     VK_EXTENSION(EXT_VERTEX_ATTRIBUTE_DIVISOR, EXT_vertex_attribute_divisor),
     /* NV extensions */
+    VK_EXTENSION(NV_COPY_MEMORY_INDIRECT, NV_copy_memory_indirect),
     VK_EXTENSION(NV_DEVICE_DIAGNOSTIC_CHECKPOINTS, NV_device_diagnostic_checkpoints),
     VK_EXTENSION(NV_DEVICE_DIAGNOSTICS_CONFIG, NV_device_diagnostics_config),
 };
@@ -589,6 +591,7 @@ static const struct vkd3d_debug_option vkd3d_config_options[] =
 {
     {"virtual_heaps", VKD3D_CONFIG_FLAG_VIRTUAL_HEAPS}, /* always use virtual descriptor heaps */
     {"vk_debug", VKD3D_CONFIG_FLAG_VULKAN_DEBUG}, /* enable Vulkan debug extensions */
+    {"indirect_buffer_copies", VKD3D_CONFIG_FLAG_INDIRECT_BUFFER_COPIES},
 };
 
 static uint64_t vkd3d_init_config_flags(void)
@@ -883,6 +886,9 @@ struct vkd3d_physical_device_info
     VkPhysicalDevice4444FormatsFeaturesEXT formats4444_features;
     VkPhysicalDeviceZeroInitializeWorkgroupMemoryFeaturesKHR zero_initialize_workgroup_memory_features;
     VkPhysicalDeviceBufferDeviceAddressFeaturesKHR buffer_device_address_features;
+    VkPhysicalDeviceCopyMemoryIndirectFeaturesKHR indirect_copy_features;
+    VkPhysicalDeviceCopyMemoryIndirectFeaturesNV indirect_copy_nv_features;
+    VkPhysicalDeviceCopyMemoryIndirectPropertiesKHR indirect_copy_properties;
     VkPhysicalDeviceShaderDrawParametersFeatures shader_draw_parameters_features;
     VkPhysicalDeviceMeshShaderFeaturesEXT mesh_shader_features;
     VkPhysicalDeviceSubgroupSizeControlFeaturesEXT subgroup_size_control_features;
@@ -900,6 +906,10 @@ static void vkd3d_chain_physical_device_info_structures(struct vkd3d_physical_de
 
     if (vulkan_info->KHR_buffer_device_address)
         vk_prepend_struct(&info->features2, &info->buffer_device_address_features);
+    if (vulkan_info->KHR_copy_memory_indirect)
+        vk_prepend_struct(&info->features2, &info->indirect_copy_features);
+    if (vulkan_info->NV_copy_memory_indirect)
+        vk_prepend_struct(&info->features2, &info->indirect_copy_nv_features);
     if (vulkan_info->KHR_timeline_semaphore)
         vk_prepend_struct(&info->features2, &info->timeline_semaphore_features);
     if (vulkan_info->KHR_maintenance4)
@@ -947,6 +957,8 @@ static void vkd3d_chain_physical_device_info_structures(struct vkd3d_physical_de
 
     info->properties2.pNext = NULL;
 
+    if (vulkan_info->KHR_copy_memory_indirect || vulkan_info->NV_copy_memory_indirect)
+        vk_prepend_struct(&info->properties2, &info->indirect_copy_properties);
     if (vulkan_info->KHR_maintenance3)
         vk_prepend_struct(&info->properties2, &info->maintenance3_properties);
     if (vulkan_info->KHR_shader_float_controls)
@@ -994,6 +1006,9 @@ static void vkd3d_physical_device_info_init(struct vkd3d_physical_device_info *i
     info->formats4444_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT;
     info->zero_initialize_workgroup_memory_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES_KHR;
     info->buffer_device_address_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR;
+    info->indirect_copy_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COPY_MEMORY_INDIRECT_FEATURES_KHR;
+    info->indirect_copy_nv_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COPY_MEMORY_INDIRECT_FEATURES_NV;
+    info->indirect_copy_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COPY_MEMORY_INDIRECT_PROPERTIES_KHR;
     info->mesh_shader_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
     info->shader_draw_parameters_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
     info->subgroup_size_control_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT;
@@ -1703,6 +1718,13 @@ static HRESULT vkd3d_check_device_extensions(struct d3d12_device *device,
             *user_extension_supported, vulkan_info, "device",
             device->vkd3d_instance->config_flags & VKD3D_CONFIG_FLAG_VULKAN_DEBUG);
 
+    if (!(device->vkd3d_instance->config_flags & VKD3D_CONFIG_FLAG_INDIRECT_BUFFER_COPIES)
+            || !vulkan_info->KHR_buffer_device_address || !vulkan_info->KHR_get_physical_device_properties2)
+    {
+        vulkan_info->KHR_copy_memory_indirect = false;
+        vulkan_info->NV_copy_memory_indirect = false;
+    }
+
     return S_OK;
 }
 
@@ -2001,6 +2023,17 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
         physical_device_info->buffer_device_address_features.bufferDeviceAddressCaptureReplay = VK_FALSE;
         physical_device_info->buffer_device_address_features.bufferDeviceAddressMultiDevice = VK_FALSE;
     }
+
+    vulkan_info->KHR_copy_memory_indirect &= vulkan_info->KHR_buffer_device_address
+            && physical_device_info->indirect_copy_features.indirectMemoryCopy
+            && physical_device_info->indirect_copy_properties.supportedQueues;
+    vulkan_info->NV_copy_memory_indirect &= vulkan_info->KHR_buffer_device_address
+            && !vulkan_info->KHR_copy_memory_indirect
+            && physical_device_info->indirect_copy_nv_features.indirectCopy
+            && physical_device_info->indirect_copy_properties.supportedQueues;
+    physical_device_info->indirect_copy_features.indirectMemoryToImageCopy = VK_FALSE;
+    if (vulkan_info->KHR_copy_memory_indirect || vulkan_info->NV_copy_memory_indirect)
+        vulkan_info->indirect_copy_queues = physical_device_info->indirect_copy_properties.supportedQueues;
 
     if (!physical_device_info->fragment_shader_barycentric_features.fragmentShaderBarycentric)
         vulkan_info->KHR_fragment_shader_barycentric = false;
@@ -2541,6 +2574,11 @@ static HRESULT vkd3d_create_vk_device(struct d3d12_device *device,
     }
 
     device->vk_device = vk_device;
+
+    if (!device->vk_procs.vkGetBufferDeviceAddressKHR
+            || (device->vk_info.KHR_copy_memory_indirect && !device->vk_procs.vkCmdCopyMemoryIndirectKHR)
+            || (device->vk_info.NV_copy_memory_indirect && !device->vk_procs.vkCmdCopyMemoryIndirectNV))
+        device->vk_info.indirect_copy_queues = 0;
 
     if (FAILED(hr = d3d12_device_create_vkd3d_queues(device, &device_queue_info)))
     {

@@ -371,6 +371,8 @@
 @ cdecl vkd3d_dispatch_buffer_upload(ptr ptr ptr long ptr)
 @ cdecl vkd3d_dispatch_vector_buffer_upload(ptr ptr ptr long ptr)
 @ cdecl vkd3d_zero_buffer_ranges(ptr long ptr ptr int64)
+@ cdecl vkd3d_indirect_zero_buffer_arguments_size(ptr long)
+@ cdecl vkd3d_indirect_zero_buffer_ranges(ptr long ptr ptr int64 long)
 @ cdecl vkd3d_create_device(ptr ptr ptr)
 @ cdecl vkd3d_create_image_resource(ptr ptr ptr)
 @ cdecl vkd3d_create_host_buffer(ptr ptr int64 ptr)

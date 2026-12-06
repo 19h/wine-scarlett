@@ -610,6 +610,8 @@ VKD3D_API HRESULT vkd3d_create_mesh_batch_root_signature(ID3D12Device *device,
         const D3D12_ROOT_SIGNATURE_DESC *desc, ID3D12RootSignature **signature, UINT *set_index);
 VKD3D_API HRESULT vkd3d_bind_mesh_batch(ID3D12GraphicsCommandList *list, UINT64 records_va, UINT64 *batch);
 VKD3D_API HRESULT vkd3d_set_mesh_batch_view(ID3D12GraphicsCommandList *list, UINT64 batch, UINT index, UINT64 va);
+/* The record packs the view slot in the low bits and its dword offset in the rest. */
+VKD3D_API HRESULT vkd3d_add_mesh_batch_view(ID3D12GraphicsCommandList *list, UINT64 batch, UINT64 va, UINT *record);
 
 VKD3D_API VkFormat vkd3d_get_vk_format(DXGI_FORMAT format);
 

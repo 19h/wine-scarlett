@@ -377,7 +377,7 @@ struct spv_ctx
     const struct xs_primitive_probe *primitive_probe;
     const struct xs_mesh_batch_shader *mesh_batch;
     UINT32 compute_batch_dwords;
-    UINT32 compute_batch_group_id;
+    UINT32 compute_batch_group_id[3];
     UINT32 draw_index, draw_index_var, draw_index_pointer;
     UINT32 draw_record_base, draw_record_image, draw_record_words[64];
     UINT32 compute_batch_ubo, t_ptr_compute_batch_vec;
@@ -12806,10 +12806,38 @@ static void init_compute_dispatch_record(struct spv_ctx *c)
         init_draw_record_image(c);
         record = fetch_draw_record_word(c, emit_extract(c, c->t_u32, physical_id, 0));
     }
-    c->draw_record_base = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, record,
-            const_u32(c, XS_COMPUTE_BATCH_GROUP_BITS + (cbv ? 2 : 0)));
-    c->compute_batch_group_id = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, record,
-            const_u32(c, XS_COMPUTE_BATCH_GROUPS - 1));
+    if (c->prog->cs_rsrc2 & XS_COMPUTE_GROUP_ID_YZ)
+    {
+        UINT32 width_x, width_y, offset_z, width_z, index;
+        UINT32 scale = cbv ? 4 : 1;
+
+        index = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, record, const_u32(c, XS_COMPUTE_BATCH_RECORD_SHIFT));
+        c->draw_record_base = emit_binop(c, SpvOpIMul, c->t_u32, index, const_u32(c, c->compute_batch_dwords / scale));
+        c->draw_record_base = emit_binop(c, SpvOpIAdd, c->t_u32, c->draw_record_base,
+                const_u32(c, XS_COMPUTE_BATCH_GROUPS / scale));
+        width_x = emit_triop(c, SpvOpBitFieldUExtract, c->t_u32, record,
+                const_u32(c, XS_COMPUTE_BATCH_COORD_BITS), const_u32(c, XS_COMPUTE_BATCH_WIDTH_BITS));
+        width_y = emit_triop(c, SpvOpBitFieldUExtract, c->t_u32, record,
+                const_u32(c, XS_COMPUTE_BATCH_COORD_BITS + XS_COMPUTE_BATCH_WIDTH_BITS),
+                const_u32(c, XS_COMPUTE_BATCH_WIDTH_BITS));
+        if (c->prog->cs_rsrc2 & (1u << 7))
+            c->compute_batch_group_id[0] = emit_triop(c, SpvOpBitFieldUExtract, c->t_u32, record, const_u32(c, 0), width_x);
+        if (c->prog->cs_rsrc2 & (1u << 8))
+            c->compute_batch_group_id[1] = emit_triop(c, SpvOpBitFieldUExtract, c->t_u32, record, width_x, width_y);
+        if (c->prog->cs_rsrc2 & (1u << 9))
+        {
+            offset_z = emit_binop(c, SpvOpIAdd, c->t_u32, width_x, width_y);
+            width_z = emit_binop(c, SpvOpISub, c->t_u32, const_u32(c, XS_COMPUTE_BATCH_COORD_BITS), offset_z);
+            c->compute_batch_group_id[2] = emit_triop(c, SpvOpBitFieldUExtract, c->t_u32, record, offset_z, width_z);
+        }
+    }
+    else
+    {
+        c->draw_record_base = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, record,
+                const_u32(c, XS_COMPUTE_BATCH_GROUP_BITS + (cbv ? 2 : 0)));
+        c->compute_batch_group_id[0] = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, record,
+                const_u32(c, XS_COMPUTE_BATCH_GROUPS - 1));
+    }
     c->sec_draw_record = c->sec_body;
     c->sec_body = saved;
 }
@@ -13226,11 +13254,13 @@ static void seed_stage_and_abi(struct spv_ctx *c)
         next_tgid_s = user_sgprs;
         if (p->cs_rsrc2 & (1u << 7)) /* TGID_X_EN */
             wr_s_u32(c, next_tgid_s++, c->compute_batch_dwords
-                    ? c->compute_batch_group_id : emit_extract(c, c->t_u32, wgid, 0));
+                    ? c->compute_batch_group_id[0] : emit_extract(c, c->t_u32, wgid, 0));
         if (p->cs_rsrc2 & (1u << 8)) /* TGID_Y_EN */
-            wr_s_u32(c, next_tgid_s++, c->compute_batch_dwords ? const_u32(c, 0) : emit_extract(c, c->t_u32, wgid, 1));
+            wr_s_u32(c, next_tgid_s++, c->compute_batch_dwords
+                    ? c->compute_batch_group_id[1] : emit_extract(c, c->t_u32, wgid, 1));
         if (p->cs_rsrc2 & (1u << 9)) /* TGID_Z_EN */
-            wr_s_u32(c, next_tgid_s++, c->compute_batch_dwords ? const_u32(c, 0) : emit_extract(c, c->t_u32, wgid, 2));
+            wr_s_u32(c, next_tgid_s++, c->compute_batch_dwords
+                    ? c->compute_batch_group_id[2] : emit_extract(c, c->t_u32, wgid, 2));
         if (p->cs_rsrc2 & (1u << 10)) /* TG_SIZE_EN */
         {
             UINT32 wave_sz = p->wave32 ? 32u : 64u;

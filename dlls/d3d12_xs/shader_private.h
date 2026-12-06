@@ -418,6 +418,11 @@ bool xs_spirv_compile_mesh_batch(const struct xs_fssm_program *prog, const struc
 
 #define XS_COMPUTE_BATCH_GROUP_BITS 11u
 #define XS_COMPUTE_BATCH_GROUPS (1u << XS_COMPUTE_BATCH_GROUP_BITS)
+#define XS_COMPUTE_BATCH_COORD_BITS 13u
+#define XS_COMPUTE_BATCH_WIDTH_BITS 4u
+#define XS_COMPUTE_BATCH_RECORD_SHIFT (XS_COMPUTE_BATCH_COORD_BITS + 2 * XS_COMPUTE_BATCH_WIDTH_BITS)
+#define XS_COMPUTE_GROUP_ID_YZ (3u << 8)
+C_ASSERT(XS_COMPUTE_BATCH_RECORD_SHIFT + XS_COMPUTE_BATCH_GROUP_BITS == 32);
 bool xs_spirv_compile_compute_batch(const struct xs_fssm_program *prog, const struct xs_root_sig *rs,
         UINT32 a8_rt_mask, struct xs_spirv_result *out);
 
@@ -447,7 +452,7 @@ bool xs_shader_compile_stage(const void *bytecode, SIZE_T size, enum xs_hw_stage
 bool xs_shader_compile_stage_ex(const void *bytecode, SIZE_T size, enum xs_hw_stage stage,
         const struct xs_root_sig *rs, UINT32 a8_rt_mask, void **spirv_out, SIZE_T *spirv_size_out);
 bool xs_shader_compile_compute_batch(const void *bytecode, SIZE_T size, const struct xs_root_sig *rs,
-        UINT32 flags, void **spirv_out, SIZE_T *spirv_size_out);
+        UINT32 flags, void **spirv_out, SIZE_T *spirv_size_out, bool *xyz_out);
 
 /* Translation outcome for PSO bookkeeping (XS_STRICT) */
 struct xs_shader_info

@@ -6916,6 +6916,7 @@ struct xs_texture_band_history
 {
     UINT64 pitch;
     UINT32 rows, block_height, count;
+    UINT32 last_changed, capture_mask;
     bool captured, full_refresh, suspended;
     struct xs_h128 digests[XS_TEXTURE_MAX_BANDS];
 };
@@ -6939,7 +6940,7 @@ struct xs_texture_upload
     struct xs_texture_band_span band_spans[(XS_TEXTURE_MAX_BANDS + 1) / 2];
     BYTE *mapped;
     UINT64 src_offset, src_size, bytes, band_bytes;
-    UINT32 sub, rows, band_span_count;
+    UINT32 sub, rows, band_span_count, changed_bands;
     LONG rows_failed;
     bool gpu_detile, copied, unchanged, captured, try_delta, try_bands, band_capture, partial;
     bool suspend_bands, defer_checksum, linear_copy, force_upload;
@@ -7147,18 +7148,39 @@ static bool xs_pack_texture_bands(struct xs_texture_pack *pack, struct xs_textur
     UINT32 all_bands = (1u << bands->count) - 1, changed = all_bands;
     UINT32 i, per_snapshot, row_pitch = job->footprint.Footprint.RowPitch;
     UINT64 last_row_bytes = job->bytes - (UINT64)(job->rows - 1) * row_pitch;
+    UINT32 captured = 0, capture_range = 0;
+    UINT64 capture_origin = 0;
 
     if (bands->captured)
     {
+        struct xs_h128 captured_digests[XS_TEXTURE_MAX_BANDS];
+
+        /* Repeatedly changing bands can be captured during comparison.
+         * The saved bytes and their digests come from the same guarded read. */
+        if (bands->capture_mask)
+        {
+            UINT32 first = __builtin_ctz(bands->capture_mask), end = 32 - __builtin_clz(bands->capture_mask);
+            UINT64 bytes;
+
+            capture_origin = first * bands->pitch;
+            bytes = min(end * bands->pitch, job->src_size) - capture_origin;
+            if (bytes <= XS_TEXTURE_SNAPSHOT_LIMIT && xs_reserve_texture_snapshot(snapshot, bytes))
+            {
+                captured = bands->capture_mask;
+                capture_range = (1u << end) - (1u << first);
+            }
+        }
         changed = 0;
         for (i = 0; i < bands->count; ++i)
         {
             struct xs_h128 digest;
             UINT64 offset = i * bands->pitch;
+            BYTE *dst = captured & (1u << i) ? snapshot->data + (offset - capture_origin) : NULL;
 
-            if (!xs_hash128_guarded(NULL, src + offset, min(bands->pitch, job->src_size - offset), &digest))
+            if (!xs_hash128_guarded(dst, src + offset, min(bands->pitch, job->src_size - offset), &digest))
                 return false;
             if (digest.lo == bands->digests[i].lo && digest.hi == bands->digests[i].hi) continue;
+            if (dst) captured_digests[i] = digest;
             changed |= 1u << i;
         }
         if (!changed)
@@ -7171,9 +7193,25 @@ static bool xs_pack_texture_bands(struct xs_texture_pack *pack, struct xs_textur
             job->suspend_bands = true;
             return xs_ensure_texture_upload(pack, job) && xs_pack_texture_subresource(job);
         }
+        /* A change beyond the reserved window needs the ordinary scratch
+         * path. That path captures all dirty bands before detiling them. */
+        if (captured && (changed & ~capture_range))
+        {
+            TRACE("Texture subresource %u changed outside its capture window.\n", job->sub);
+            captured = 0;
+        }
         memcpy(job->band_digests, bands->digests, bands->count * sizeof(bands->digests[0]));
+        for (i = captured & changed; i; i &= i - 1)
+        {
+            UINT32 band = __builtin_ctz(i);
+
+            job->band_digests[band] = captured_digests[band];
+        }
     }
 
+    /* Keep capture history for the large-mip path, where a second hash of
+     * a band is more expensive and the worker retains its scratch space. */
+    if (!job->try_delta) job->changed_bands = changed;
     job->partial = changed != all_bands;
     job->bytes = 0;
     for (i = changed; i;)
@@ -7204,24 +7242,29 @@ static bool xs_pack_texture_bands(struct xs_texture_pack *pack, struct xs_textur
         {
             UINT64 offset = first * bands->pitch, bytes;
             UINT32 b, row = first * bands->rows;
+            BYTE *data;
 
             next = min(span->end, first + per_snapshot);
             bytes = min(next * bands->pitch, job->src_size) - offset;
-            if (!xs_reserve_texture_snapshot(snapshot, bytes)) return false;
+            if (!captured && !xs_reserve_texture_snapshot(snapshot, bytes)) return false;
+            data = captured ? snapshot->data + (offset - capture_origin) : snapshot->data;
             for (b = first; b < next; ++b)
             {
                 UINT64 band = b * bands->pitch;
 
-                if (!xs_hash128_guarded(snapshot->data + (band - offset), src + band,
+                if (captured & (1u << b)) continue;
+                if (!xs_hash128_guarded(data + (band - offset), src + band,
                         min(bands->pitch, job->src_size - band), &job->band_digests[b])) return false;
             }
             if (!xs_ensure_texture_upload(pack, job) || FAILED(pack->copy_band(job->res->xg_comp,
                     job->mapped + span->offset + (UINT64)(row - span->first * bands->rows) * row_pitch,
-                    job->sub, snapshot->data, job->src_offset + offset, bytes, row_pitch, row,
+                    job->sub, data, job->src_offset + offset, bytes, row_pitch, row,
                     min(next * bands->rows, job->rows))))
                 return false;
         }
     }
+    if (captured & changed)
+        TRACE("Reused %u captured texture bands in subresource %u.\n", __builtin_popcount(captured & changed), job->sub);
     job->band_capture = true;
     return true;
 }
@@ -7400,6 +7443,8 @@ static UINT32 xs_record_texture_uploads(struct xs_device *dev, struct xs_texture
         if (job->unchanged)
         {
             job->status->unchanged = true;
+            if (job->try_bands && !job->try_delta && job->source->bands)
+                job->source->bands->capture_mask = job->source->bands->last_changed = 0;
             continue;
         }
         if (!batched)
@@ -7426,9 +7471,12 @@ static UINT32 xs_record_texture_uploads(struct xs_device *dev, struct xs_texture
             if (job->source->bands)
             {
                 struct xs_texture_band_history *bands = job->source->bands;
+                UINT32 changed = bands->captured && job->band_capture ? job->changed_bands : 0;
 
                 bands->full_refresh = bands->captured && job->band_capture && !job->partial;
                 bands->suspended |= job->suspend_bands;
+                bands->capture_mask = bands->last_changed & changed;
+                bands->last_changed = changed;
                 bands->captured = job->band_capture;
                 if (job->band_capture) memcpy(bands->digests, job->band_digests,
                         bands->count * sizeof(job->band_digests[0]));
@@ -7664,7 +7712,10 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
                     && (small_snapshot || (band_uploads && job.src_size <= XS_TEXTURE_MAX_BANDS * XS_TEXTURE_SNAPSHOT_LIMIT)))
                 job.source = &res->xg_host_footprints[sub - res->host_base_mip];
             if (job.source && readable_set_changed && job.source->bands)
+            {
                 job.source->bands->full_refresh = job.source->bands->suspended = false;
+                job.source->bands->capture_mask = job.source->bands->last_changed = 0;
+            }
             job.try_delta = job.source && try_delta && small_snapshot;
             job.try_bands = job.source && try_delta && job.rows && band_uploads && !job.source->no_bands
                     && (!job.source->bands || !job.source->bands->suspended);

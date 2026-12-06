@@ -1531,6 +1531,7 @@ struct xs_stage_watch_cache
         struct xs_stage_ref ref;
         struct gameos_read_epoch epoch;
     } entries[64];
+    UINT64 lookup_hint; /* low VA bits and next mirror entry */
 };
 
 static bool xs_stage_legacy(void)
@@ -1908,18 +1909,18 @@ static bool xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *
  * dead: the list's note for this range whose slot was recycled, or NULL. */
 static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, struct xs_cmd_list *cl,
         struct xs_stage_ref *dead, struct xs_stage_ref *cached, struct xs_stage_watch_entry *watched,
-        struct xs_stage_sync_stats *watch_stats, D3D12_GPU_VIRTUAL_ADDRESS key_va, const BYTE *src, UINT32 size)
+        struct xs_stage_watch_cache *watch, D3D12_GPU_VIRTUAL_ADDRESS key_va, const BYTE *src, UINT32 size)
 {
     enum { WATCH_CAPTURE_LIMIT = 128 };
     D3D12_GPU_VIRTUAL_ADDRESS out_va;
     struct gameos_read_epoch epoch = {0};
     struct xs_stage_view v;
     struct xs_stage_ent *s;
-    UINT64 avail = 0, dst_off = 0;
+    UINT64 avail = 0, dst_off = 0, hint;
     UINT32 e, q = 0, q_gen = 0;
     bool created = false, noted = false;
     struct xs_stage_sync_stats local_stats = {0};
-    struct xs_stage_sync_stats *stats = watch_stats ? watch_stats : &local_stats;
+    struct xs_stage_sync_stats *stats = watch ? &watch->stats : &local_stats;
 
     xs_stage_lock(dev);
     if (!ensure_transient_ring_locked(dev))
@@ -1933,7 +1934,17 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
         xs_stage_unlock(dev);
         return xs_stage_va_to_transient_ring_i(dev, key_va, src, size);
     }
-    if (!(e = xs_stage_find_locked(dev, key_va, src, size)))
+    e = 0;
+    /* A walk across consecutive guest ranges often revisits consecutive
+     * entries. A hint can survive alias changes and quarter reuse, so
+     * check the same complete key as the hash table under the ring lock. */
+    if (watch && (hint = watch->lookup_hint) && (UINT32)key_va - (UINT32)(hint >> 32) <= 4096
+            && (UINT32)hint < dev->stage_ent_count)
+    {
+        s = &dev->stage_ents[(UINT32)hint];
+        if (s->key_va == key_va && s->src == src && s->size == size) e = (UINT32)hint;
+    }
+    if (!e && !(e = xs_stage_find_locked(dev, key_va, src, size)))
     {
         /* First use of the range: it needs a slot. Probe the memory without the lock. */
         xs_stage_unlock(dev);
@@ -1972,6 +1983,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
         }
     }
     s = &dev->stage_ents[e];
+    if (watch) watch->lookup_hint = (key_va << 32) | (e + 1);
     out_va = dev->transient_gpu_va + s->ring_off;
     xs_transient_touch(dev, s->quarter);
     if (cl || watched)
@@ -2073,9 +2085,8 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror(struct xs_device *dev,
 {
     struct xs_stage_ref *ref = NULL, *cached = NULL;
     struct xs_stage_watch_entry *watched = NULL;
-    struct xs_stage_sync_stats *watch_stats = NULL;
     struct xs_stage_context *context;
-    struct xs_stage_watch_cache *watch;
+    struct xs_stage_watch_cache *watch = NULL;
     struct xs_cmd_list *cl;
     D3D12_GPU_VIRTUAL_ADDRESS r;
     UINT32 size;
@@ -2121,7 +2132,6 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror(struct xs_device *dev,
         const struct xs_stage_ref *saved = &watch->entries[slot].ref;
 
         watched = &watch->entries[slot];
-        watch_stats = &watch->stats;
         /* Lists already handed to the queue share the first complete
          * snapshot. A new watch pass starts with an empty cache. */
         if (saved->key_va == key_va && saved->src == src_ptr && saved->size == size
@@ -2134,7 +2144,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror(struct xs_device *dev,
         }
     }
     ft0 = xs_stage_timing_begin();
-    r = xs_stage_mirror_slow(dev, cl, ref, cached, watched, watch_stats, key_va, src_ptr, size);
+    r = xs_stage_mirror_slow(dev, cl, ref, cached, watched, watched ? watch : NULL, key_va, src_ptr, size);
     xs_ft_sample_end(XS_FT_STAGE, ft0);
     return r;
 }

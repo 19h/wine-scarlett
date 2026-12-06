@@ -1867,8 +1867,19 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
      * be stored): the bytes of this moment, like the snapshot this replaces. */
     xs_stage_view_locked(s, e, &v);
     xs_stage_unlock(dev);
-    epoch.sequence = 0;
-    if (xs_stage_refresh(dev, &v, NULL, ~0ull, NULL, watched ? &epoch : NULL, &stats) && watched) watched->epoch = epoch;
+    /* A current layout stamp covers the same address and extent. The
+     * refresh still reads the guest bytes under its usual fault guard. */
+    if (xs_read_epoch_current(&v.read_epoch))
+    {
+        epoch = v.read_epoch;
+        avail = v.readable;
+    }
+    else
+    {
+        epoch.sequence = 0;
+        avail = ~0ull;
+    }
+    if (xs_stage_refresh(dev, &v, NULL, avail, NULL, watched ? &epoch : NULL, &stats) && watched) watched->epoch = epoch;
     xs_stage_add_sync_stats(dev, &stats);
     return out_va;
 }

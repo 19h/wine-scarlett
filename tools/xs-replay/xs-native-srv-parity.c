@@ -87,7 +87,7 @@ static UINT32 oldest_pool_page(const struct xs_desc_heap *heap, UINT32 frame, UI
 }
 
 static int pending_reuse(struct xs_cmd_list *list, struct xs_desc_heap *heap, struct xs_resource *res,
-        UINT32 base, UINT32 slots, bool clean, bool check_victims)
+        UINT32 base, UINT32 slots, bool clean, bool sparse, bool dense, bool check_victims)
 {
     enum { REPLACEMENTS = 128 };
     struct xs_device *device = heap->dev;
@@ -104,6 +104,14 @@ static int pending_reuse(struct xs_cmd_list *list, struct xs_desc_heap *heap, st
     for (page = last + 1; page < newer; ++page)
     {
         D3D12_CPU_DESCRIPTOR_HANDLE dst = {src.ptr + ((SIZE_T)page << XS_DESC_PAGE_SHIFT) * heap->xbox_inc};
+        D3D12_CPU_DESCRIPTOR_HANDLE source = src;
+        UINT32 offset = (page % 4) * 64 + (page % 2 ? 63 : 0);
+
+        if (sparse)
+        {
+            dst.ptr += offset * heap->xbox_inc;
+            source.ptr += (SIZE_T)base * heap->xbox_inc;
+        }
 
         /* Exhaust the small oldest group, then admit the youngest group
          * only when the safe epoch advances during replacements. */
@@ -113,7 +121,16 @@ static int pending_reuse(struct xs_cmd_list *list, struct xs_desc_heap *heap, st
             ++device->dbg_present_count;
             ++device->submit_epoch;
         }
-        copy(device, 1, dst, src, heap->desc.Type);
+        copy(device, 1, dst, source, heap->desc.Type);
+        if (sparse)
+        {
+            EXPECT(heap->entries[(page << XS_DESC_PAGE_SHIFT) + offset].kind == XS_DESC_SRV);
+            if (!(page % 2)) memset((void *)dst.ptr, 0, heap->xbox_inc);
+            if (!(page % 8)) write_srv(heap, (page << XS_DESC_PAGE_SHIFT) + 65, res->xbox_va + 2 * RECORD, RECORD);
+        }
+        if (dense && page % 32 == 1)
+            for (slot = 0; slot < (1u << XS_DESC_PAGE_SHIFT); ++slot)
+                write_srv(heap, (page << XS_DESC_PAGE_SHIFT) + slot, res->xbox_va + slot * RECORD, RECORD);
     }
     EXPECT(heap->pending_count);
     EXPECT(QueryPerformanceFrequency(&frequency));
@@ -125,9 +142,22 @@ static int pending_reuse(struct xs_cmd_list *list, struct xs_desc_heap *heap, st
         QueryPerformanceCounter(&before);
         set_table(list, 0, table);
         QueryPerformanceCounter(&after);
-        printf("Pending drain without evictions: %.3f ms\n", 1000.0 * (after.QuadPart - before.QuadPart)
-                / frequency.QuadPart);
+        printf("Pending drain without evictions (%s): %.3f ms\n", dense ? "dense bursts" : sparse ? "sparse" : "empty",
+                1000.0 * (after.QuadPart - before.QuadPart) / frequency.QuadPart);
         EXPECT(!heap->pending_count && heap->entries[slot].staged_host_va == res->host_va + RECORD);
+        if (sparse)
+        {
+            for (page = last + 1; page < newer; ++page)
+            {
+                slot = (page << XS_DESC_PAGE_SHIFT) + (page % 4) * 64 + (page % 2 ? 63 : 0);
+                EXPECT(heap->entries[slot].kind == (page % 2 ? XS_DESC_SRV : XS_DESC_EMPTY));
+                if (!(page % 8))
+                    EXPECT(heap->entries[(page << XS_DESC_PAGE_SHIFT) + 65].staged_host_va == res->host_va + 2 * RECORD);
+                if (dense && page % 32 == 1)
+                    for (slot = 0; slot < (1u << XS_DESC_PAGE_SHIFT); ++slot)
+                        EXPECT(heap->entries[(page << XS_DESC_PAGE_SHIFT) + slot].staged_host_va == res->host_va + slot * RECORD);
+            }
+        }
         return 0;
     }
     /* No command lists are in flight. Reuse an old host slot before its
@@ -906,7 +936,9 @@ int main(int argc, char **argv)
     const bool benchmark = live || dense_live || adjacent || (layout && !mirror_contended)
             || va_churn || (argc == 2 && !strcmp(argv[1], "--timing"));
     const bool contended = live_contended || mirror_contended || (argc == 2 && !strcmp(argv[1], "--contended"));
-    const bool pending_clean = argc == 2 && !strcmp(argv[1], "--paged-pending-clean");
+    const bool pending_dense = argc == 2 && !strcmp(argv[1], "--paged-pending-dense");
+    const bool pending_sparse = pending_dense || (argc == 2 && !strcmp(argv[1], "--paged-pending-sparse"));
+    const bool pending_clean = pending_sparse || (argc == 2 && !strcmp(argv[1], "--paged-pending-clean"));
     const bool check_victims = argc == 2 && !strcmp(argv[1], "--paged-victims");
     const bool pending = pending_clean || check_victims || (argc == 2 && !strcmp(argv[1], "--paged-pending"));
     const bool texture_identity = argc == 2 && !strcmp(argv[1], "--paged-textures-identity");
@@ -1076,7 +1108,7 @@ int main(int argc, char **argv)
     }
     if (pending)
     {
-        if (pending_reuse(list, heap, first, base, slots, pending_clean, check_victims)) return 2;
+        if (pending_reuse(list, heap, first, base, slots, pending_clean, pending_sparse, pending_dense, check_victims)) return 2;
     }
     else if (mirror)
     {

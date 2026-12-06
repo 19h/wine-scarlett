@@ -792,6 +792,7 @@ struct placed_snapshot_probe
     ID3D12Fence *fence;
     HANDLE done;
     UINT64 first;
+    LONG stop;
 };
 
 static DWORD WINAPI submit_placed_snapshot_probe(void *argument)
@@ -799,15 +800,15 @@ static DWORD WINAPI submit_placed_snapshot_probe(void *argument)
     const struct placed_snapshot_probe *probe = argument;
     unsigned int i;
 
-    for (i = 0; i < 32; ++i)
+    for (i = 0; i < 32 && !ReadAcquire(&probe->stop); ++i)
         if (submit(probe->queue, probe->list, probe->fence, probe->done, probe->first + i)) return 1;
     return 0;
 }
 
 static int placed_snapshot_retirement(struct xs_device *device, struct xs_cmd_queue *queue, struct xs_cmd_list *list,
-        ID3D12Fence *fence, HANDLE done, UINT64 first, struct xs_resource **victim)
+        ID3D12Fence *fence, HANDLE done, UINT64 first, struct xs_resource **victims, UINT count, bool check_cache)
 {
-    struct placed_snapshot_probe probe = {queue, list, fence, done, first};
+    struct placed_snapshot_probe probe = {queue, list, fence, done, first, 0};
     ULONGLONG deadline = GetTickCount64() + 5000;
     HANDLE thread;
     DWORD status;
@@ -820,17 +821,24 @@ static int placed_snapshot_retirement(struct xs_device *device, struct xs_cmd_qu
         {
             if (device->placed_watch_snapshot_active)
             {
-                struct xs_resource *retiring = *victim;
-                UINT64 generation = device->placed_watch_generation;
-                ULONG refs = IUnknown_Release((IUnknown *)retiring);
+                UINT i;
 
-                *victim = NULL;
-                verified = !refs && device->placed_watch_retired == retiring && retiring->uav_buf_shadow
-                        && retiring->host_res && !retiring->placed_watch_registered
-                        && device->placed_watch_generation == generation + 1;
+                verified = true;
+                for (i = 0; i < count; ++i)
+                {
+                    struct xs_resource *retiring = victims[i];
+                    UINT64 generation = device->placed_watch_generation;
+                    ULONG refs = IUnknown_Release((IUnknown *)retiring);
+
+                    victims[i] = NULL;
+                    verified &= !refs && device->placed_watch_retired == retiring && retiring->uav_buf_shadow
+                            && retiring->host_res && !retiring->placed_watch_registered
+                            && device->placed_watch_generation == generation + 1;
+                }
+                if (check_cache) InterlockedExchange(&probe.stop, 1);
             }
             LeaveCriticalSection(&device->lock);
-            if (!*victim) break;
+            if (!victims[0]) break;
         }
         SwitchToThread();
     }
@@ -838,7 +846,7 @@ static int placed_snapshot_retirement(struct xs_device *device, struct xs_cmd_qu
     EXPECT(GetExitCodeThread(thread, &status));
     CloseHandle(thread);
     EXPECT(verified && !status && !device->placed_watch_retired && !device->placed_watch_snapshot_active);
-    puts("A last release unregistered the buffer while its snapshot still held the backing through scan completion.");
+    puts("Last releases unregistered the buffers while the snapshot still held their backing through scan completion.");
     return 0;
 }
 
@@ -847,7 +855,9 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
 {
     enum { BUFFERS = 2048, MEASURED = 64, FIRST = 8, SAMPLES = 8, BURST_OFFSET = 128 * 1024 * 1024 };
     const bool idle = !strcmp(mode, "--placed-idle");
-    const bool retire_snapshot = !strcmp(mode, "--placed-snapshot-retire");
+    const bool retire_cache = !strcmp(mode, "--placed-snapshot-retire-cache");
+    const bool retire_overflow = !strcmp(mode, "--placed-snapshot-retire-overflow");
+    const bool retire_snapshot = retire_cache || retire_overflow || !strcmp(mode, "--placed-snapshot-retire");
     const bool protection_churn = !strcmp(mode, "--placed-churn");
     const bool resource_churn = !strcmp(mode, "--placed-resource-churn");
     const bool overlapping = !strcmp(mode, "--placed-overlapping");
@@ -870,7 +880,8 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     const bool burst = !strcmp(mode, "--placed-publish-burst");
     const bool publish = compute || burst || small_shadows || !strcmp(mode, "--placed-publish")
             || !strcmp(mode, "--placed-publish-copy");
-    const unsigned int count = retire_snapshot ? 512 : small_shadows ? BUFFERS : burst ? 35 : publish ? 144 : BUFFERS;
+    const unsigned int count = retire_overflow ? 544 : retire_cache ? 513 : retire_snapshot ? 512
+            : small_shadows ? BUFFERS : burst ? 35 : publish ? 144 : BUFFERS;
     const UINT32 stride = separated ? 512 * 1024 : fragmented ? 2 * PAGE : PAGE;
     const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = PAGE,
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
@@ -887,7 +898,7 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     LARGE_INTEGER before, after, frequency;
     unsigned int i, unchanged = 0;
     bool probe_supported = true;
-    UINT64 ticks = 0;
+    UINT64 ticks = 0, membership_ticks = 0;
     UINT32 first_value = 0;
     UINT32 sampled_values[SAMPLES] = {0};
     BYTE *data, *gap_watch = NULL;
@@ -1026,8 +1037,14 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
              * complete group. Only the latter should disturb earlier groups. */
             UINT index = changing_count && (i & 2) ? count / 2 - 1 : count;
 
+            if (changing_count) QueryPerformanceCounter(&before);
             CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)(data + index * stride), &desc,
                     D3D12_RESOURCE_STATE_COMMON, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&unrelated));
+            if (changing_count)
+            {
+                QueryPerformanceCounter(&after);
+                if (i >= FIRST) membership_ticks += after.QuadPart - before.QuadPart;
+            }
         }
         if (publish)
             for (j = 0; j < count; ++j)
@@ -1070,7 +1087,16 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
         else
             EXPECT(actual[0] == (idle ? 0 : i) && (!cover || actual[1] == i));
         if (covered_churn) EXPECT(actual[1] == first_value);
-        if (unrelated) IUnknown_Release(unrelated);
+        if (unrelated)
+        {
+            if (changing_count) QueryPerformanceCounter(&before);
+            IUnknown_Release(unrelated);
+            if (changing_count)
+            {
+                QueryPerformanceCounter(&after);
+                if (i >= FIRST) membership_ticks += after.QuadPart - before.QuadPart;
+            }
+        }
         if (probe_supported)
         {
             LONG status = call(GAMEOS_QUERY_WATCH_PLAN, probe, sizeof(*probe) + sizeof(probe->ranges[0]),
@@ -1095,6 +1121,8 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
             : publish ? " with every buffer updated and read back" : idle ? " with no CPU writes" : "");
     if (probe_supported) printf(", %u of %u envelope probes unchanged\n", unchanged, MEASURED);
     else puts(", envelope probe unavailable");
+    if (changing_count) printf("%.3f ms/submit including buffer creation and release\n",
+            1000.0 * (ticks + membership_ticks) / frequency.QuadPart / MEASURED);
     if (gap_churn)
     {
         UINT32 *last = (UINT32 *)(data + (count - 1) * stride);
@@ -1115,18 +1143,33 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     if (retire_snapshot)
     {
         const UINT32 replacement = 0x5ca11e77;
+        const UINT retired_count = retire_overflow ? ARRAY_SIZE(device->placed_watch_changes) + 1 : 1;
 
         if (placed_snapshot_retirement(device, queue, list, fence, done,
-                FIRST + MEASURED + 3, &resources[0])) return 2;
+                FIRST + MEASURED + 3, resources, retired_count, retire_cache || retire_overflow)) return 2;
         EXPECT(actual[0] == FIRST + MEASURED - 1);
+        if (retire_cache)
+        {
+            EXPECT(device->wbuf_count == count - retired_count && device->wbuf_generation == device->placed_watch_generation
+                    && device->wbuf_cache[0] == resources[retired_count]);
+            puts("The borrowed scan updated the cached membership before returning.");
+        }
+        if (retire_overflow)
+        {
+            EXPECT(device->wbuf_generation != device->placed_watch_generation);
+            puts("An overfull change log expired the cached membership.");
+        }
         CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)data, &desc, D3D12_RESOURCE_STATE_COMMON,
                 NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&resources[0]));
         CHECK(METHOD(list, 10, reset_fn)(list, allocator, NULL));
         ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, 0, resources[0]->host_res, 0, sizeof(*actual));
+        ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, sizeof(*actual),
+                resources[count - 1]->host_res, 0, sizeof(*actual));
         CHECK(METHOD(list, 9, close_fn)(list));
         *(UINT32 *)data = replacement;
+        *(UINT32 *)(data + (count - 1) * stride) = replacement + 1;
         if (submit(queue, list, fence, done, FIRST + MEASURED + 35)) return 2;
-        EXPECT(actual[0] == replacement);
+        EXPECT(actual[0] == replacement && actual[1] == replacement + 1);
         puts("The next scan published the write to the replacement at the same guest address.");
     }
     ID3D12Resource_Unmap(result, 0, NULL);
@@ -1378,6 +1421,7 @@ int main(int argc, char **argv)
             || !strcmp(argv[1], "--placed-changing-count")
             || !strcmp(argv[1], "--placed-overlapping") || !strcmp(argv[1], "--placed-fragmented")
             || !strcmp(argv[1], "--placed-small-shadows") || !strcmp(argv[1], "--placed-snapshot-retire")
+            || !strcmp(argv[1], "--placed-snapshot-retire-cache") || !strcmp(argv[1], "--placed-snapshot-retire-overflow")
             || !strcmp(argv[1], "--placed-separated") || !strcmp(argv[1], "--placed-separated-dense")
             || !strcmp(argv[1], "--placed-timing") || !strcmp(argv[1], "--placed-idle") || !strcmp(argv[1], "--placed-publish")
             || !strcmp(argv[1], "--placed-publish-burst") || !strcmp(argv[1], "--placed-publish-copy")

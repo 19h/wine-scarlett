@@ -25,7 +25,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x58534365u /* Keep packed arithmetic in FP16 with a correctly rounded FMA. */
+#define SHADER_CACHE_VERSION 0x58534366u /* Preserve uniform descriptor indices in typed buffer loads. */
 #define MEM_CACHE_BUCKETS    1024u
 #define CACHE_DIR_CHARS (MAX_PATH - (ARRAY_SIZE(L"\\00000000000000000000000000000000.spv") - 1))
 

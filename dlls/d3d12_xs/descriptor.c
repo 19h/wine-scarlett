@@ -571,7 +571,7 @@ static bool xs_typed_view_equal(const struct xs_typed_view *a, const struct xs_t
 
 static bool xs_desc_wide_twin(const struct xs_desc_heap *h, UINT32 off)
 {
-    return h->dev->create_wide_buffer_srv && off > XS_DESC_WIDE_BASE;
+    return (h->dev->create_wide_buffer_srv || h->dev->create_raw_window_srv) && off > XS_DESC_WIDE_BASE;
 }
 
 static void xs_desc_retire_twin(struct xs_desc_heap *h, UINT32 off)
@@ -588,17 +588,12 @@ static void xs_desc_retire_twin(struct xs_desc_heap *h, UINT32 off)
     range->retired_tail = off;
 }
 
-/* Called with page_lock held. Commands already submitted can retain the old twin even after its
- * primary slot changes. Retire the view behind the device's cross-queue completion epoch. */
-static void xs_desc_drop_twin(struct xs_desc_heap *h, UINT32 host_idx)
+/* A replaced record and its view can still be read by a submitted list. */
+static void xs_desc_release_twin(struct xs_desc_heap *h, UINT32 off)
 {
-    UINT32 off = h->typed_twin_slot[host_idx];
-    struct xs_typed_twin *twin;
+    struct xs_typed_twin *twin = &h->typed_twins[off];
     UINT32 *link;
 
-    if (!off) return;
-    __atomic_store_n(&h->typed_twin_slot[host_idx], 0, __ATOMIC_RELAXED);
-    twin = &h->typed_twins[off];
     if (--twin->references) return;
 
     link = &h->typed_twin_buckets[xs_typed_view_hash(&twin->view)];
@@ -606,12 +601,23 @@ static void xs_desc_drop_twin(struct xs_desc_heap *h, UINT32 host_idx)
         link = &h->typed_twins[*link].next;
     *link = twin->next;
     xs_desc_retire_twin(h, off);
+    if (twin->raw_window) xs_desc_release_twin(h, twin->raw_window);
 }
 
-static UINT32 xs_desc_allocate_twin(struct xs_desc_heap *h, bool wide)
+/* Called with page_lock held. */
+static void xs_desc_drop_twin(struct xs_desc_heap *h, UINT32 host_idx)
+{
+    UINT32 off = h->typed_twin_slot[host_idx];
+
+    if (!off) return;
+    __atomic_store_n(&h->typed_twin_slot[host_idx], 0, __ATOMIC_RELAXED);
+    xs_desc_release_twin(h, off);
+}
+
+static UINT32 xs_desc_allocate_twin(struct xs_desc_heap *h, bool wide, bool range_record)
 {
     struct xs_twin_range *range = &h->twin_range[wide];
-    UINT32 limit = wide ? XS_DESC_WIDE_SLOTS : h->dev->create_wide_buffer_srv ? XS_DESC_WIDE_BASE : XS_DESC_TYPED_SLOTS;
+    UINT32 limit = wide ? XS_DESC_WIDE_SLOTS : xs_desc_wide_twin(h, XS_DESC_TYPED_SLOTS) ? XS_DESC_WIDE_BASE : XS_DESC_TYPED_SLOTS;
     UINT32 off = range->retired_head;
 
     if (off)
@@ -623,7 +629,21 @@ static UINT32 xs_desc_allocate_twin(struct xs_desc_heap *h, bool wide)
         {
             range->retired_head = twin->next;
             if (!range->retired_head) range->retired_tail = 0;
-            if (twin->view.resource) ID3D12Resource_Release(twin->view.resource);
+            if (twin->view.resource)
+            {
+                if (range_record && !twin->raw_window)
+                {
+                    D3D12_CPU_DESCRIPTOR_HANDLE dst = {h->host_cpu_start.ptr
+                            + (SIZE_T)(XS_DESC_TYPED_BASE + off - 1u) * h->host_inc};
+
+                    /* A range record borrows a typed ID without occupying
+                     * its descriptor, so clear the previous typed view. */
+                    ID3D12Device2_CreateConstantBufferView(h->dev->host_dev, NULL, dst);
+                }
+                ID3D12Resource_Release(twin->view.resource);
+            }
+            twin->view.resource = NULL;
+            twin->raw_window = 0;
             return off;
         }
     }
@@ -635,9 +655,62 @@ static UINT32 xs_desc_allocate_twin(struct xs_desc_heap *h, bool wide)
 
 static UINT32 xs_desc_twin_meta(UINT32 stride, UINT32 sub_off, UINT32 twin, UINT8 type)
 {
+    if (type == XS_TCLASS_RAW_WINDOW)
+        return XS_SLOT_META_RAW_WINDOW(twin);
     if (type == XS_TCLASS_WIDE_RAW)
         return XS_SLOT_META_RAW(stride, sub_off, false) | ((twin - XS_DESC_WIDE_BASE) << XS_DESC_WIDE_SHIFT);
     return XS_SLOT_META_TYPED(stride, sub_off, twin, type);
+}
+
+static inline bool xs_desc_raw_window_meta(UINT32 meta)
+{
+    return (meta & XS_SLOT_META_RAW_WINDOW_MASK) == XS_SLOT_META_RAW_WINDOW_TAG;
+}
+
+static void xs_desc_unpublish_raw_window(struct xs_desc_heap *h, UINT32 host_idx, UINT32 replacement)
+{
+    if (h->dev->create_raw_window_srv && xs_desc_raw_window_meta(h->stride_ptr[host_idx]))
+        /* Remove the selector before sampling the retirement epoch. */
+        InterlockedExchange((LONG *)&h->stride_ptr[host_idx], replacement);
+}
+
+static UINT32 xs_desc_find_twin(const struct xs_desc_heap *h, const struct xs_typed_view *view, bool wide, UINT32 bucket)
+{
+    UINT32 off = h->typed_twin_buckets[bucket];
+
+    while (off && (xs_desc_wide_twin(h, off) != wide || !xs_typed_view_equal(view, &h->typed_twins[off].view)))
+        off = h->typed_twins[off].next;
+    return off;
+}
+
+static UINT32 xs_desc_acquire_raw_window(struct xs_desc_heap *h, const struct xs_typed_view *range)
+{
+    struct xs_typed_view view = *range;
+    D3D12_CPU_DESCRIPTOR_HANDLE dst;
+    struct xs_typed_twin *twin;
+    UINT32 bucket, off;
+
+    view.count = XS_DESC_RAW_WINDOW_SIZE / 4;
+    view.first_element = range->first_element / view.count * view.count;
+    bucket = xs_typed_view_hash(&view);
+    if (!(off = xs_desc_find_twin(h, &view, true, bucket)))
+    {
+        if (!(off = xs_desc_allocate_twin(h, true, false))) return 0;
+        dst.ptr = h->host_cpu_start.ptr + (SIZE_T)(XS_DESC_TYPED_BASE + off - 1u) * h->host_inc;
+        if (!h->dev->create_raw_window_srv(h->dev->host_dev0, view.resource, view.first_element * 4,
+                XS_DESC_RAW_WINDOW_SIZE, dst))
+        {
+            xs_desc_retire_twin(h, off);
+            return 0;
+        }
+        twin = &h->typed_twins[off];
+        ID3D12Resource_AddRef(view.resource);
+        twin->view = view;
+        twin->next = h->typed_twin_buckets[bucket];
+        h->typed_twin_buckets[bucket] = off;
+    }
+    ++h->typed_twins[off].references;
+    return off;
 }
 
 /* A byte copy of a guest descriptor can outlive its original slot. Keep the alternate view
@@ -646,11 +719,15 @@ static UINT32 xs_desc_install_twin_locked(struct xs_device *dev, struct xs_desc_
         UINT32 host_idx, UINT32 elem_stride, UINT32 sub_off, const struct xs_typed_view *view, UINT8 typed_tclass)
 {
     struct xs_typed_twin *twin;
-    UINT32 bucket, twin_off;
+    UINT32 bucket, twin_off, meta;
     bool wide = typed_tclass == XS_TCLASS_WIDE_RAW;
+    bool raw_window = typed_tclass == XS_TCLASS_RAW_WINDOW;
 
     if (typed_tclass == XS_TCLASS_PACKED_B5)
         return XS_SLOT_META_PACKED_B5;
+    if (raw_window && (!dev->create_raw_window_srv || !dst_heap->stride_buf || !view->resource
+            || elem_stride != 4 || sub_off))
+        return XS_SLOT_META_RAW(elem_stride, sub_off, false);
     /* A wide slot lets the shader address the view in 16-byte rows. */
     if (wide && (!dev->create_wide_buffer_srv || !view->resource || !dst_heap->stride_buf
             || !elem_stride || (elem_stride & 15) || elem_stride > 0x3fff || sub_off))
@@ -681,26 +758,37 @@ static UINT32 xs_desc_install_twin_locked(struct xs_device *dev, struct xs_desc_
 
     /* A shared twin is immutable until no primary names it and the GPU has finished with it. */
     AcquireSRWLockExclusive(&dst_heap->page_lock);
-    twin_off = dst_heap->typed_twin_buckets[bucket];
-    while (twin_off && (xs_desc_wide_twin(dst_heap, twin_off) != wide
-            || !xs_typed_view_equal(view, &dst_heap->typed_twins[twin_off].view)))
-        twin_off = dst_heap->typed_twins[twin_off].next;
+    twin_off = xs_desc_find_twin(dst_heap, view, wide, bucket);
 
     if (!twin_off)
     {
         D3D12_CPU_DESCRIPTOR_HANDLE dst;
-        twin_off = xs_desc_allocate_twin(dst_heap, wide);
+        twin_off = xs_desc_allocate_twin(dst_heap, wide, raw_window);
         if (!twin_off)
         {
             static LONG warned;
             ReleaseSRWLockExclusive(&dst_heap->page_lock);
-            if (!wide && InterlockedIncrement(&warned) <= 4)
+            if (!wide && !raw_window && InterlockedIncrement(&warned) <= 4)
                 ERR("Typed descriptor pool exhausted on heap %u at host index %u\n", dst_heap->heap_id, host_idx);
             return XS_SLOT_META_RAW(elem_stride, sub_off, false);
         }
         twin = &dst_heap->typed_twins[twin_off];
         dst.ptr = dst_heap->host_cpu_start.ptr + (SIZE_T)(XS_DESC_TYPED_BASE + twin_off - 1u) * dst_heap->host_inc;
-        if (wide)
+        if (raw_window)
+        {
+            UINT32 first = view->first_element % (XS_DESC_RAW_WINDOW_SIZE / 4);
+            UINT32 index = XS_DESC_RAW_RANGE_BASE + 2 * (twin_off - 1);
+
+            if (!(twin->raw_window = xs_desc_acquire_raw_window(dst_heap, view)))
+            {
+                xs_desc_retire_twin(dst_heap, twin_off);
+                ReleaseSRWLockExclusive(&dst_heap->page_lock);
+                return XS_SLOT_META_RAW(elem_stride, sub_off, false);
+            }
+            dst_heap->stride_ptr[index] = XS_DESC_TYPED_BASE + twin->raw_window - 1u;
+            dst_heap->stride_ptr[index + 1] = first | ((view->count - 1u) << 16);
+        }
+        else if (wide)
         {
             if (!dev->create_wide_buffer_srv(dev->host_dev0, view->resource, view->first_element * 16,
                     (UINT64)view->count * 16, dst))
@@ -743,14 +831,16 @@ static UINT32 xs_desc_install_twin_locked(struct xs_device *dev, struct xs_desc_
         twin->next = dst_heap->typed_twin_buckets[bucket];
         dst_heap->typed_twin_buckets[bucket] = twin_off;
     }
+    meta = xs_desc_twin_meta(elem_stride, sub_off, twin_off, typed_tclass);
     if (dst_heap->typed_twin_slot[host_idx] != twin_off)
     {
+        xs_desc_unpublish_raw_window(dst_heap, host_idx, meta);
         xs_desc_drop_twin(dst_heap, host_idx);
         ++dst_heap->typed_twins[twin_off].references;
         __atomic_store_n(&dst_heap->typed_twin_slot[host_idx], twin_off, __ATOMIC_RELAXED);
     }
     ReleaseSRWLockExclusive(&dst_heap->page_lock);
-    return xs_desc_twin_meta(elem_stride, sub_off, twin_off, typed_tclass);
+    return meta;
 }
 
 static void xs_desc_init_wide_buffer_srv(const struct xs_device *dev, ID3D12Resource *resource, UINT64 offset,
@@ -765,6 +855,19 @@ static void xs_desc_init_wide_buffer_srv(const struct xs_device *dev, ID3D12Reso
         *type = XS_TCLASS_WIDE_RAW;
     }
 }
+
+static void xs_desc_init_raw_window(const struct xs_desc_heap *heap, ID3D12Resource *resource, UINT64 offset,
+        UINT64 bytes, UINT32 flags, UINT32 mapping, struct xs_typed_view *view, UINT8 *type)
+{
+    if (heap->stride_buf && heap->dev->create_raw_window_srv && (flags & D3D12_BUFFER_SRV_FLAG_RAW)
+            && mapping == D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING && bytes && !((offset | bytes) & 3)
+            && bytes <= XS_DESC_RAW_WINDOW_SIZE - (offset % XS_DESC_RAW_WINDOW_SIZE))
+    {
+        *view = (struct xs_typed_view){resource, offset / 4, bytes / 4, DXGI_FORMAT_R32_TYPELESS, mapping};
+        *type = XS_TCLASS_RAW_WINDOW;
+    }
+}
+
 static inline UINT32 xs_desc_host_pool_gen(const struct xs_desc_heap *h, UINT32 host_idx)
 {
     if (!h) return 0u;
@@ -878,8 +981,16 @@ static bool xs_create_staged_buf_srv(struct xs_desc_heap *heap, UINT32 idx, UINT
             *out_tclass = tclass;
         }
     }
-    else if (out_view && out_tclass && stride)
-        xs_desc_init_wide_buffer_srv(dev, backing, staged_off, byte_len, stride, comp_map, out_view, out_tclass);
+    else if (out_view && out_tclass)
+    {
+        if (stride)
+            xs_desc_init_wide_buffer_srv(dev, backing, staged_off, byte_len, stride, comp_map, out_view, out_tclass);
+        /* Transient snapshots turn over at submission rate. Keep a single
+         * exact publication for those slots while legacy loads need it. */
+        else if (backing != dev->transient_buf && !res->sparse)
+            xs_desc_init_raw_window(heap, backing, staged_off, byte_len, buf_flags,
+                    sdesc.Shader4ComponentMapping, out_view, out_tclass);
+    }
     return true;
 }
 
@@ -908,15 +1019,17 @@ static inline void xs_desc_set_slot_meta(struct xs_desc_heap *h, UINT32 idx, UIN
     xs_desc_invalidate_watch_slot(h, idx);
     if (h && h->stride_ptr && host_idx < XS_DESC_STRIDE_SLOT)
     {
+        if (!(meta & 0x3fffu) && !xs_desc_raw_window_meta(meta)) meta |= 4u;
         if (host_idx < (XS_DESC_NULL_PAGE << XS_DESC_PAGE_SHIFT)
                 && !(meta & ((meta >> 30) ? 0x3fff3800u : XS_DESC_WIDE_MASK))
                 && __atomic_load_n(&h->typed_twin_slot[host_idx], __ATOMIC_RELAXED))
         {
             AcquireSRWLockExclusive(&h->page_lock);
+            xs_desc_unpublish_raw_window(h, host_idx, meta);
             xs_desc_drop_twin(h, host_idx);
             ReleaseSRWLockExclusive(&h->page_lock);
         }
-        h->stride_ptr[host_idx] = (meta & 0x3fffu) ? meta : (meta | 4u);
+        __atomic_store_n(&h->stride_ptr[host_idx], meta, __ATOMIC_RELEASE);
         if (host_idx < (XS_DESC_NULL_PAGE << XS_DESC_PAGE_SHIFT))
             h->stride_ptr[XS_DESC_RECORDS_BASE + host_idx] = records;
     }
@@ -1088,6 +1201,7 @@ static UINT32 xs_desc_map_page(struct xs_desc_heap *h, UINT32 xpage)
         UINT32 k, base = pp << XS_DESC_PAGE_SHIFT;
         for (k = 0; k < (1u << XS_DESC_PAGE_SHIFT); ++k)
         {
+            xs_desc_unpublish_raw_window(h, base + k, 4u);
             xs_desc_drop_twin(h, base + k);
             h->stride_ptr[base + k] = 4u;
             h->stride_ptr[XS_DESC_RECORDS_BASE + base + k] = 0;
@@ -1480,6 +1594,9 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
             staged_size = size;
             xs_desc_init_wide_buffer_srv(dev, stable->host_res, offset, size, stride,
                     D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, &typed_view, &tclass);
+            if (!stride && !stable->sparse)
+                xs_desc_init_raw_window(dst_heap, stable->host_res, offset, size, flags,
+                        D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, &typed_view, &tclass);
         }
         else if (!xs_create_staged_buf_srv(dst_heap, idx, va, size, fmt, stride, flags,
                 D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, dst, &sub, &typed_view, &tclass,
@@ -3738,11 +3855,12 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
     {
         const char *option = XS_GETENV("XS_LOCAL_DESC_METADATA");
         bool try_local = option && !strcmp(option, "1");
+        UINT32 metadata_elems = dev->create_raw_window_srv ? XS_DESC_RAW_RANGE_ELEMS : XS_DESC_STRIDE_ELEMS;
         bool local;
         D3D12_RESOURCE_DESC rd = {0};
         void *mapped;
         rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        rd.Width = (UINT64)XS_DESC_STRIDE_ELEMS * 4ull;
+        rd.Width = (UINT64)metadata_elems * 4ull;
         rd.Height = 1;
         rd.DepthOrArraySize = 1;
         rd.MipLevels = 1;
@@ -3811,7 +3929,7 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
             ssrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
             ssrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             ssrv.Buffer.FirstElement = 0;
-            ssrv.Buffer.NumElements = XS_DESC_STRIDE_ELEMS;
+            ssrv.Buffer.NumElements = metadata_elems;
             shdst.ptr = h->host_cpu_start.ptr + (SIZE_T)XS_DESC_STRIDE_SLOT * h->host_inc;
             ID3D12Device2_CreateShaderResourceView(dev->host_dev, h->stride_buf, &ssrv, shdst);
         }
@@ -4481,6 +4599,9 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
             else if (pdesc->Buffer.StructureByteStride)
                 xs_desc_init_wide_buffer_srv(dev, res->host_res, byte_off, byte_len,
                         pdesc->Buffer.StructureByteStride, pdesc->Shader4ComponentMapping, &typed_view, &srv_tclass);
+            else if (!res->sparse)
+                xs_desc_init_raw_window(h, res->host_res, byte_off, byte_len, pdesc->Buffer.Flags,
+                        pdesc->Shader4ComponentMapping, &typed_view, &srv_tclass);
 
             h->entries[idx].gpu_va = (placed_va ? placed_va : res->xbox_va) + pdesc->Buffer.FirstElement * (UINT64)elem_bytes;
             h->entries[idx].size_bytes = (byte_len > 0xffffffffull) ? 0xffffffffu : (UINT32)byte_len;

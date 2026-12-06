@@ -375,9 +375,17 @@ struct xs_desc_entry
 #define XS_TCLASS_SINT        3u
 #define XS_TCLASS_PACKED_B5   4u
 #define XS_TCLASS_WIDE_RAW    5u /* CPU-only type tag. Its shader metadata keeps class zero. */
+#define XS_TCLASS_RAW_WINDOW  6u /* CPU-only tag for a record with its own immutable bounds. */
 
 /* Raw slot metadata reserves bit 17. Use it to identify packed B5 image UAVs. */
 #define XS_SLOT_META_PACKED_B5 ((1u << 17) | 4u)
+
+/* A raw range record fixes the stride at four bytes and the sub-offset at
+ * zero. The selector uses the stride field and bits 18..20. */
+#define XS_SLOT_META_RAW_WINDOW_TAG ((1u << 29) | (1u << 17))
+#define XS_SLOT_META_RAW_WINDOW_MASK (~(0x3fffu | (7u << 18)))
+#define XS_SLOT_META_RAW_WINDOW(record) \
+    (XS_SLOT_META_RAW_WINDOW_TAG | (((record) & 0x1c000u) << 4) | ((record) & 0x3fffu))
 
 #define XS_SLOT_META_RAW(stride, sub_off, is_cbv) \
     (((UINT32)((stride) ? (stride) : 4u) & 0x3fffu) \
@@ -401,12 +409,14 @@ struct xs_desc_entry
 #define XS_DESC_WIDE_SLOTS       4095u
 #define XS_DESC_WIDE_MASK        (XS_DESC_WIDE_SLOTS << XS_DESC_WIDE_SHIFT)
 #define XS_DESC_WIDE_BASE        (XS_DESC_TYPED_SLOTS - XS_DESC_WIDE_SLOTS)
+#define XS_DESC_RAW_WINDOW_SIZE  (256u * 1024u)
 
 struct xs_typed_twin
 {
     struct xs_typed_view view;
     UINT32 references;
     UINT32 next; /* hash chain or retired list */
+    UINT32 raw_window; /* A raw range record owns a reference to its backing window. */
     UINT64 retire_epoch;
 };
 
@@ -430,6 +440,8 @@ struct xs_twin_range
 #define XS_DESC_REV_BASE      (XS_DESC_STRIDE_SLOT + XS_DESC_MAX_XBOX_PAGES)
 #define XS_DESC_RECORDS_BASE  (XS_DESC_REV_BASE + XS_DESC_POOL_PAGES + 1u)
 #define XS_DESC_STRIDE_ELEMS  (XS_DESC_RECORDS_BASE + XS_DESC_TYPED_BASE)
+#define XS_DESC_RAW_RANGE_BASE XS_DESC_STRIDE_ELEMS
+#define XS_DESC_RAW_RANGE_ELEMS (XS_DESC_RAW_RANGE_BASE + 2u * XS_DESC_WIDE_BASE)
 
 /* Where a descriptor entry that names a host copy of a raw title texture lives: a slot the title addresses directly
  * (below the ring base of a paged heap, or any slot of another heap of the title), a slot of the paged ring whose
@@ -933,6 +945,7 @@ struct xs_device
     struct xs_watch_plan       *watch_plan;
     wine_d3d12_set_scarlett_descriptor_table set_scarlett_descriptor_table;
     wine_d3d12_create_wide_buffer_srv create_wide_buffer_srv;
+    BOOL (CDECL *create_raw_window_srv)(ID3D12Device *, ID3D12Resource *, UINT64, UINT64, D3D12_CPU_DESCRIPTOR_HANDLE);
     UINT64 stage_device_id;
     struct xs_va_history va_history; /* published with va_index.change */
     UINT64 placed_watch_generation; /* changes when a placed buffer enters or leaves the scan (dev->lock) */
@@ -1258,6 +1271,7 @@ struct xs_shader_blob
 /* Shader translation options carried alongside the A8 render-target mask. */
 #define XS_SHADER_QUAD_MASK_SHIFT 8
 #define XS_SHADER_QUAD_MASK_FLAGS (0xfu << XS_SHADER_QUAD_MASK_SHIFT)
+#define XS_SHADER_RAW_WINDOW (1u << 20)
 #define XS_SHADER_PACKED_FLOAT16_FMA (1u << 21)
 #define XS_SHADER_WIDE_BUFFER_ROBUST_READS (1u << 22)
 #define XS_SHADER_BUFFER_EXEC_GUARD (1u << 23)

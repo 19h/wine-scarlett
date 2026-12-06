@@ -478,6 +478,9 @@ VKD3D_API HRESULT vkd3d_prepare_compact_buffer(ID3D12Device *device, const D3D12
 VKD3D_API HRESULT vkd3d_bind_compact_buffer(ID3D12Resource *resource, ID3D12Heap *heap,
         uint64_t offset, uint64_t reserved_size);
 VKD3D_API BOOL vkd3d_supports_raw_buffer_srv_range(ID3D12Device *device, uint64_t offset, uint64_t size);
+/* A null resource queries support for a window size and alignment. */
+VKD3D_API BOOL CDECL vkd3d_scarlett_raw_window_srv(ID3D12Device *device, ID3D12Resource *resource,
+        UINT64 offset, UINT64 size, D3D12_CPU_DESCRIPTOR_HANDLE destination);
 /* Query the actual backing of a placed buffer at the start of a device-local
  * heap. The caller retains the placed buffer while aliases use that memory. */
 VKD3D_API HRESULT vkd3d_get_sparse_buffer_memory(ID3D12Resource *buffer, uint32_t memory_type_bits,

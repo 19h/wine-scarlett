@@ -1210,6 +1210,13 @@ struct xs_static_sampler_info
     UINT32 border_color;
 };
 
+struct xs_mesh_batch_layout
+{
+    ID3D12RootSignature *host_rs;
+    UINT descriptor_set, record_dwords, address_offset;
+    bool addresses, shared_srv;
+};
+
 struct xs_root_sig
 {
     struct xs_unknown_hdr       hdr;
@@ -1234,15 +1241,12 @@ struct xs_root_sig
     UINT64                      blob_hash;
     void                       *orig_blob;
     SIZE_T                      orig_blob_size;
-    ID3D12RootSignature        *mesh_merge_rs;
-    UINT                       mesh_merge_set, mesh_merge_srv, mesh_merge_dwords;
+    struct xs_mesh_batch_layout mesh_merge, mesh_merge_texel;
+    UINT                       mesh_merge_srv;
     ID3D12RootSignature        *compute_batch_rs;
     UINT                       compute_batch_dwords;
     bool                       compute_batch_cbv;
     UINT16                     compute_batch_max_records;
-    bool                       mesh_merge_shared_srv;
-    bool                       mesh_merge_addresses;
-    UINT                       mesh_merge_address_offset;
 };
 
 struct xs_shader_blob
@@ -1314,6 +1318,7 @@ struct xs_pso
     CRITICAL_SECTION                 compile_lock;
     bool                             indirect_read_only;
     ID3D12PipelineState             *mesh_merge_pso;
+    ID3D12PipelineState             *mesh_merge_texel_pso;
     ID3D12PipelineState             *compute_batch_pso;
     bool                             volatile_buffer_clear;
     bool                             indirect_initializer;
@@ -1483,7 +1488,7 @@ struct xs_cmd_list
     bool                         gfx_root_dedup;
     bool                         gfx_roots_clobbered;
     bool                         cmp_roots_clobbered;
-    bool                         gfx_counted_root_bound;
+    ID3D12RootSignature          *gfx_counted_root;
     ID3D12Resource              *indirect_scratch;
     D3D12_GPU_VIRTUAL_ADDRESS    indirect_scratch_va;
     UINT64                       indirect_scratch_size;
@@ -1580,7 +1585,7 @@ struct xs_cmd_list
     struct
     {
         UINT32 *count, *records;
-        const struct xs_pso *pso;
+        ID3D12PipelineState *pipeline;
         const struct xs_indirect_job_table *job;
         UINT first_slot, draws;
         UINT64 token;

@@ -38,14 +38,21 @@ With `XS_EI_MERGE=1`, `VKD3D_CONFIG=mesh_batch_addresses` selects an
 address-backed layout on devices with buffer device addresses. The command
 allocator retains the draw records and their backing buffers. Each shader
 read checks the visible root range. Unsupported root layouts use the texel
-view layout. A draw with an unsupported backing uses the ordinary indirect
-path. Run the guest fixture with the shader pair from `--address-guest-records`
+view layout. With `XS_SPARSE_BUFFERS=1` and a sparse-capable device, the
+pipeline worker also publishes a counted texel variant for pipelines with a
+root SRV. A draw whose root buffer lacks an address uses that variant when
+ready. Ordinary indirect execution remains available during compilation.
+Run the guest fixture with the shader pair from `--address-guest-records`
 and the ordinary pair from `--ordinary`. `--guest-null-root` checks a null
 root in the second draw. `--guest-offset-view-oob` checks the root's byte
 range after rebasing. `--guest-address-fallback` rejects the second address
 and checks both the earlier counted draw and the ordinary indirect draw.
 For `--guest-paged-table-split`, use the mesh module from `--address-table-records`
 and compile the counted fragment with `-DCOUNTED -DADDRESS_RECORDS`.
+`--guest-sparse-mix` takes the address pair, the mode, the ordinary pair,
+and the texel pair from `--shared-guest-records`. It records mixed backing
+in one guest list and remaps the sparse root between fenced executions.
+`--guest-sparse-mix-control` omits the counted texel variant for comparison.
 This path remains opt-in pending native validation.
 
 Build `mesh-record-translate.c` against the in-tree XS compiler. Run it with

@@ -411,6 +411,7 @@ struct xs_mesh_batch_shader
     UINT32 descriptor_set;
     UINT32 index_location;
     UINT32 record_dwords;
+    bool shared_root_view;
 };
 
 bool xs_spirv_compile_mesh_batch(const struct xs_fssm_program *prog, const struct xs_root_sig *rs,

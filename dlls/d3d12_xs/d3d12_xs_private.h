@@ -981,6 +981,7 @@ struct xs_device
     ID3D12RootSignature *indirect_initializer_rs;
     ID3D12PipelineState *indirect_initializer_pso;
     bool indirect_initializer_enabled, indirect_initializer_attempted;
+    HRESULT (CDECL *add_mesh_merge_view)(ID3D12GraphicsCommandList *, UINT64, UINT64, UINT *);
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);
@@ -1235,6 +1236,7 @@ struct xs_root_sig
     UINT                       compute_batch_dwords;
     bool                       compute_batch_cbv;
     UINT16                     compute_batch_max_records;
+    bool                       mesh_merge_shared_srv;
 };
 
 struct xs_shader_blob

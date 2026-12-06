@@ -4152,6 +4152,16 @@ static bool xs_cl_ensure_indirect_scratch(struct xs_cmd_list *cl, UINT64 need_by
     return true;
 }
 
+static HRESULT xs_cl_set_mesh_merge_view(struct xs_cmd_list *cl, const struct xs_root_sig *rs,
+        UINT64 token, UINT index, UINT64 srv, UINT32 *snapshot)
+{
+    if (rs->mesh_merge_srv == UINT_MAX) return S_OK;
+    if (rs->mesh_merge_shared_srv)
+        return cl->dev->add_mesh_merge_view((ID3D12GraphicsCommandList *)cl->host_cl,
+                token, srv, &snapshot[rs->mesh_merge_dwords - 1]);
+    return cl->dev->set_mesh_merge_view((ID3D12GraphicsCommandList *)cl->host_cl, token, index, srv);
+}
+
 static bool xs_cl_emit_mesh_merge(struct xs_cmd_list *cl, ID3D12PipelineState *pipeline, UINT slot, UINT64 offset)
 {
     const struct xs_indirect_job_table *job = cl->ei_batch.table;
@@ -4187,8 +4197,7 @@ static bool xs_cl_emit_mesh_merge(struct xs_cmd_list *cl, ID3D12PipelineState *p
     if (cl->mesh_merge.count && cl->mesh_merge.job == job && cl->mesh_merge.pso == pso
             && cl->mesh_merge.draws < WINE_D3D12_MESH_BATCH_VIEW_COUNT
             && slot == cl->mesh_merge.first_slot + cl->mesh_merge.draws
-            && (rs->mesh_merge_srv == UINT_MAX || SUCCEEDED(cl->dev->set_mesh_merge_view(
-            (ID3D12GraphicsCommandList *)cl->host_cl, cl->mesh_merge.token, cl->mesh_merge.draws, srv))))
+            && SUCCEEDED(xs_cl_set_mesh_merge_view(cl, rs, cl->mesh_merge.token, cl->mesh_merge.draws, srv, snapshot)))
     {
         memcpy(cl->mesh_merge.records + cl->mesh_merge.draws * rs->mesh_merge_dwords,
                 snapshot, rs->mesh_merge_dwords * sizeof(UINT32));
@@ -4200,7 +4209,6 @@ static bool xs_cl_emit_mesh_merge(struct xs_cmd_list *cl, ID3D12PipelineState *p
     if (!(count = xs_cmd_alloc_indirect_upload(cl->alloc, 256 + limit * rs->mesh_merge_dwords * sizeof(UINT32), 0,
             &va, &upload, &count_offset))) return false;
     records = count + 256 / sizeof(UINT32);
-    memcpy(records, snapshot, rs->mesh_merge_dwords * sizeof(UINT32));
 
     if (!cl->gfx_counted_root_bound) ID3D12GraphicsCommandList6_SetGraphicsRootSignature(cl->host_cl, rs->mesh_merge_rs);
     for (i = 0; i < rs->num_params; ++i)
@@ -4213,10 +4221,11 @@ static bool xs_cl_emit_mesh_merge(struct xs_cmd_list *cl, ID3D12PipelineState *p
         }
     }
     hr = cl->dev->bind_mesh_merge((ID3D12GraphicsCommandList *)cl->host_cl, va + 256, &token);
-    if (SUCCEEDED(hr) && rs->mesh_merge_srv != UINT_MAX)
-        hr = cl->dev->set_mesh_merge_view((ID3D12GraphicsCommandList *)cl->host_cl, token, 0, srv);
+    if (SUCCEEDED(hr))
+        hr = xs_cl_set_mesh_merge_view(cl, rs, token, 0, srv, snapshot);
     if (SUCCEEDED(hr))
     {
+        memcpy(records, snapshot, rs->mesh_merge_dwords * sizeof(UINT32));
         ID3D12GraphicsCommandList6_SetPipelineState(cl->host_cl, pipeline);
         ID3D12GraphicsCommandList6_ExecuteIndirect(cl->host_cl, cl->dev->mesh_merge_signature, limit,
                 cl->indirect_scratch, offset, upload, count_offset);

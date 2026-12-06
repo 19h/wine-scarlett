@@ -218,13 +218,17 @@ int main(int argc, char **argv)
     const bool table = paged || (argc == 6 && !strcmp(argv[3], "--guest-table"));
     const bool fallback = table || (argc == 6 && !strcmp(argv[3], "--guest-fallback"));
     const bool time_rate = argc == 6 && !strcmp(argv[3], "--time-guest-rate");
+    const bool time_fence = argc == 6 && !strcmp(argv[3], "--time-guest-offset-fence");
+    const bool time_offsets = time_fence || (argc == 6 && !strcmp(argv[3], "--time-guest-offset-views"));
+    const bool shared_oob = argc == 6 && !strcmp(argv[3], "--guest-offset-view-oob");
+    const bool shared_view = shared_oob || (argc == 6 && !strcmp(argv[3], "--guest-offset-views"));
     const bool short_groups = argc == 6 && !strcmp(argv[3], "--time-guest-short-groups");
-    const bool time_guest = time_rate || short_groups || (argc == 6 && !strcmp(argv[3], "--time-guest"));
+    const bool time_guest = time_rate || time_offsets || short_groups || (argc == 6 && !strcmp(argv[3], "--time-guest"));
     const bool forward_rate = argc == 6 && !strcmp(argv[3], "--guest-rate-forward");
     const bool default_rate = time_rate || forward_rate || (argc == 6 && !strcmp(argv[3], "--guest-rate-default"));
     const bool coarse_rate = argc == 6 && !strcmp(argv[3], "--guest-rate-coarse");
     const bool rate_combiner = argc == 6 && !strcmp(argv[3], "--guest-rate-combiner");
-    const bool guest = full || fallback || time_guest || default_rate || coarse_rate || rate_combiner
+    const bool guest = full || fallback || time_guest || shared_view || default_rate || coarse_rate || rate_combiner
             || (argc == 6 && (!strcmp(argv[3], "--guest") || !strcmp(argv[3], "--guest-split")
             || !strcmp(argv[3], "--guest-control")));
     const bool split = paged_split || (guest && !strcmp(argv[3], "--guest-split"));
@@ -243,7 +247,8 @@ int main(int argc, char **argv)
     const D3D12_HEAP_PROPERTIES up = {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1};
     const D3D12_HEAP_PROPERTIES gpu = {D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1};
     const D3D12_HEAP_PROPERTIES rb = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
-    D3D12_RESOURCE_DESC buffer = {D3D12_RESOURCE_DIMENSION_BUFFER, 0, wide ? 8192 : full || time_guest ? 2048 : 1024,
+    D3D12_RESOURCE_DESC buffer = {D3D12_RESOURCE_DIMENSION_BUFFER, 0,
+        time_offsets ? 32768 : wide ? 8192 : full || time_guest ? 2048 : 1024,
         1, 1, 1, 0, {1, 0},
         D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     const D3D12_RESOURCE_DESC image = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 4, 2, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -448,6 +453,9 @@ int main(int argc, char **argv)
         mapped[70] = mapped[71] = mapped[72] = 1;
         mapped[128] = 1;
     }
+    if (time_fence)
+        for (unsigned i = 0; i < WINE_D3D12_MESH_BATCH_VIEW_COUNT; ++i)
+            mapped[64 + 6 * i] = mapped[65 + 6 * i] = mapped[66 + 6 * i] = 1;
     if (table) mapped[76] = mapped[77] = mapped[78] = 1;
     for (unsigned i = 0; i < 2; ++i)
     {
@@ -477,6 +485,13 @@ int main(int argc, char **argv)
         ID3D12Resource_Unmap(root_buffers[i], 0, NULL);
     }
     if (time_views) return time_view_recording(list, allocator, root, bind_batch, set_view, records, root_buffers);
+    if (shared_view)
+    {
+        CHECK(ID3D12Resource_Map(root_buffers[0], 0, NULL, (void **)&words));
+        words[133] = words[135] = 0;
+        words[134] = words[136] = 0x3f800000;
+        ID3D12Resource_Unmap(root_buffers[0], 0, NULL);
+    }
     if (table)
     {
         const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -514,11 +529,12 @@ int main(int argc, char **argv)
     if (guest)
     {
         static const UINT32 constants[][2] = {{0, 4}, {1, 20}, {1, 36}};
+        static const UINT32 out_of_bounds[] = {1, 512};
         typedef void (WINAPI *set_rate_fn)(void *, D3D12_SHADING_RATE, const D3D12_SHADING_RATE_COMBINER *);
         const D3D12_SHADING_RATE_COMBINER combiners[] = {D3D12_SHADING_RATE_COMBINER_PASSTHROUGH,
                 rate_combiner ? D3D12_SHADING_RATE_COMBINER_MAX : D3D12_SHADING_RATE_COMBINER_PASSTHROUGH};
         const unsigned warmup = 8 * WINE_D3D12_MESH_BATCH_VIEW_COUNT;
-        const unsigned timed = (time_rate ? 32 : 256) * WINE_D3D12_MESH_BATCH_VIEW_COUNT;
+        const unsigned timed = (time_rate || time_fence ? 32 : 256) * WINE_D3D12_MESH_BATCH_VIEW_COUNT;
         const unsigned group_size = rate_boundary ? 1 : short_groups ? 4 : WINE_D3D12_MESH_BATCH_VIEW_COUNT;
         const unsigned draws = time_guest ? warmup + timed : full ? full_draws : 2;
         const unsigned full_groups = (full_draws + WINE_D3D12_MESH_BATCH_VIEW_COUNT - 1) / WINE_D3D12_MESH_BATCH_VIEW_COUNT;
@@ -538,8 +554,12 @@ int main(int argc, char **argv)
             if (default_rate || coarse_rate || rate_combiner)
                 METHOD(guest_list, 126, set_rate_fn)(guest_list, coarse_rate ? D3D12_SHADING_RATE_2X2 : D3D12_SHADING_RATE_1X1,
                         i & 1 ? combiners : NULL);
-            METHOD(guest_list, 40, set_constants_fn)(guest_list, 1, 2, constants[colour], 0);
-            METHOD(guest_list, 44, set_srv_fn)(guest_list, 0, guest_buffers[!!colour]->xbox_va + 256);
+            METHOD(guest_list, 40, set_constants_fn)(guest_list, 1, 2,
+                    shared_oob && colour == 1 ? out_of_bounds : constants[colour], 0);
+            METHOD(guest_list, 44, set_srv_fn)(guest_list, 0,
+                    time_offsets ? guest_buffers[0]->xbox_va + 256 * (arg + 1)
+                    : shared_view ? guest_buffers[0]->xbox_va + 256 * (colour + 1)
+                    : guest_buffers[!!colour]->xbox_va + 256);
             if (table) METHOD(guest_list, 36, set_table_fn)(guest_list, 2, tables[colour]);
             METHOD(guest_list, 61, indirect_fn)(guest_list, guest_indirect, 1,
                     two_sources && (i & 1) ? alternate_records : guest_records, 256 + arg * 24, NULL, 0);
@@ -552,6 +572,24 @@ int main(int argc, char **argv)
             EXPECT(guest_list->mesh_merge_appended == draws - guest_list->mesh_merge_runs);
             printf("Recorded and closed %u guest mesh draws in %.3f ms (%u batches including warmup)\n", timed,
                     (double)(end.QuadPart - start.QuadPart) * 1000 / frequency.QuadPart, guest_list->mesh_merge_runs);
+            if (time_fence)
+            {
+                HANDLE done = CreateEventW(NULL, FALSE, FALSE, NULL);
+
+                EXPECT(done);
+                for (unsigned i = 1; i <= 5; ++i)
+                {
+                    QueryPerformanceCounter(&start);
+                    ID3D12CommandQueue_ExecuteCommandLists(queue, 1, (ID3D12CommandList *const *)&list);
+                    CHECK(ID3D12CommandQueue_Signal(queue, fence, i));
+                    CHECK(ID3D12Fence_SetEventOnCompletion(fence, i, done));
+                    EXPECT(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
+                    QueryPerformanceCounter(&end);
+                    printf("Submitted %u mesh draws through fence %u in %.3f ms\n", draws, i,
+                            (double)(end.QuadPart - start.QuadPart) * 1000 / frequency.QuadPart);
+                }
+                CloseHandle(done);
+            }
             return 0;
         }
         printf("Scarlett recorded %u counted draws and %u appends\n", guest_list->mesh_merge_runs, guest_list->mesh_merge_appended);
@@ -633,7 +671,8 @@ int main(int argc, char **argv)
     if (!guest) EXPECT(set_view((ID3D12GraphicsCommandList *)list, replacement, 0, va) == E_INVALIDARG);
     for (unsigned i = 0; i < ((full || (translated && !guest)) ? 3u : 2u); ++i)
     {
-        UINT32 right = full ? (i == 2 ? 0 : colours[2 - i]) : fallback && !table ? colours[2] : (i ? 0 : colours[1]);
+        UINT32 right = full ? (i == 2 ? 0 : colours[2 - i]) : fallback && !table ? colours[2]
+                : i || shared_oob ? 0 : colours[1];
 
         if (full)
         {

@@ -33,10 +33,13 @@ int __cdecl main(int argc, char **argv)
     };
     const struct xs_root_sig rs = {.params = params, .num_params = 2, .total_pc_const_bytes = 8, .vk_set_count = 2};
     bool ordinary = argc == 4 && !strcmp(argv[3], "--ordinary");
-    bool guest = argc == 4 && !strcmp(argv[3], "--guest-records");
-    bool table = argc == 4 && !strcmp(argv[3], "--table-records");
-    const struct xs_mesh_batch_shader batch = {5, 15, table ? 5 : guest ? 4 : 2};
-    const struct xs_mesh_batch_shader collision = {5, 0, 2}, short_record = {5, 15, 1};
+    bool shared_guest = argc == 4 && !strcmp(argv[3], "--shared-guest-records");
+    bool shared_table = argc == 4 && !strcmp(argv[3], "--shared-table-records");
+    bool guest = shared_guest || (argc == 4 && !strcmp(argv[3], "--guest-records"));
+    bool table = shared_table || (argc == 4 && !strcmp(argv[3], "--table-records"));
+    const struct xs_mesh_batch_shader batch = {5, 15, (table ? 5 : guest ? 4 : 2) + (shared_guest || shared_table),
+            shared_guest || shared_table};
+    const struct xs_mesh_batch_shader collision = {5, 0, 2, false}, short_record = {5, 15, 1, false};
     struct xs_fssm_program prog = {.stage = XS_STAGE_MS, .wave32 = true, .num_vgprs = 8, .num_sgprs = 16,
             .root_layout = roots, .root_layout_count = 2, .ms_group_lanes = 32, .ms_hlsl_threads = 4,
             .ms_max_verts = 4, .ms_max_prims = 2};
@@ -45,7 +48,8 @@ int __cdecl main(int argc, char **argv)
 
     if (argc != 3 && !ordinary && !guest && !table)
     {
-        fprintf(stderr, "usage: mesh-record-translate mesh.spv pixel.spv [--ordinary|--guest-records|--table-records]\n");
+        fprintf(stderr, "usage: mesh-record-translate mesh.spv pixel.spv "
+                "[--ordinary|--guest-records|--table-records|--shared-guest-records|--shared-table-records]\n");
         return 2;
     }
     for (unsigned int i = 0; i < 2; ++i)

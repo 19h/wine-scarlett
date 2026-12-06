@@ -1642,6 +1642,46 @@ static bool xs_hash128_guarded(void *dst, const void *src, UINT64 len, struct xs
     return ok;
 }
 
+/* Mirror comparisons already require matching readable lengths. Keep the
+ * exact bytes when they fit in the entry's 128-bit comparison value. */
+static struct xs_h128 xs_stage_content(void *dst, const void *src, UINT64 len)
+{
+    struct xs_h128 content = {0};
+
+    if (len == sizeof(content))
+        memcpy(&content, src, sizeof(content));
+    else if (len < sizeof(content))
+        memcpy(&content, src, (SIZE_T)len);
+    else
+        return xs_hash128(dst, src, len);
+
+    /* Store the same observation even if another thread writes to src. */
+    __asm__ __volatile__("" : : "r"(&content) : "memory");
+    if (dst)
+    {
+        if (len == sizeof(content))
+            memcpy(dst, &content, sizeof(content));
+        else
+            memcpy(dst, &content, (SIZE_T)len);
+    }
+    return content;
+}
+
+static bool xs_stage_content_guarded(void *dst, const void *src, UINT64 len, struct xs_h128 *out)
+{
+    volatile bool ok = true;
+    __TRY
+    {
+        *out = xs_stage_content(dst, src, len);
+    }
+    __EXCEPT_PAGE_FAULT
+    {
+        ok = false;
+    }
+    __ENDTRY
+    return ok;
+}
+
 struct xs_stage_sync_stats
 {
     LONG same, copied, pending, stale, fault;
@@ -1667,7 +1707,7 @@ static void xs_stage_store_locked(struct xs_device *dev, struct xs_stage_ent *s,
     struct xs_h128 h;
 
     if (avail > s->size) avail = s->size;
-    if (avail && xs_hash128_guarded(dst, s->src, avail, &h)) /* stores exactly the bytes it hashes */
+    if (avail && xs_stage_content_guarded(dst, s->src, avail, &h))
     {
         if (avail < s->size && !(s->hashed && s->avail == (UINT32)avail))
             memset(dst + avail, 0, (SIZE_T)(s->size - avail));
@@ -1749,7 +1789,7 @@ static bool xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *
             h = *observed;
             have_h = true;
         }
-        else have_h = xs_hash128_guarded(NULL, v->src, avail, &h);
+        else have_h = xs_stage_content_guarded(NULL, v->src, avail, &h);
         if (have_h && h.lo == v->h_lo && h.hi == v->h_hi)
         {
             ++stats->same;
@@ -2010,7 +2050,7 @@ static bool xs_stage_compare_views(const struct xs_stage_view *views, UINT32 cou
 
             read->avail = xs_stage_view_readable(view);
             if (!view->hashed || !read->avail || read->avail != view->avail) continue;
-            read->hash = xs_hash128(NULL, view->src, read->avail);
+            read->hash = xs_stage_content(NULL, view->src, read->avail);
             if (read->hash.lo == view->h_lo && read->hash.hi == view->h_hi) matched |= (UINT64)1 << i;
         }
         *same = matched;

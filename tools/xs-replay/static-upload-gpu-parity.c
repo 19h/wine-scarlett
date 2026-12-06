@@ -22,15 +22,18 @@ typedef HRESULT (WINAPI *signal_fn)(void *, void *, UINT64);
 
 enum { PAGE = 4096 };
 
-int main(void)
+int main(int argc, char **argv)
 {
+    const bool wide = argc > 1 && !strcmp(argv[1], "--wide");
+    const UINT32 width = (wide ? 16 : 2) * PAGE, first_offset = wide ? 16 : 0;
+    const UINT32 overlap_offset = (wide ? 4 : 1) * PAGE;
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
     HANDLE finished = CreateEventW(NULL, FALSE, FALSE, NULL);
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8,
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     const D3D12_HEAP_PROPERTIES read_heap = { D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1 };
-    const D3D12_RESOURCE_DESC read_desc = { .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = 3 * PAGE,
+    const D3D12_RESOURCE_DESC read_desc = { .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = width + PAGE,
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
             .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR };
     D3D12XBOX_SHADER_RESOURCE_VIEW_DESC srv = {0};
@@ -42,7 +45,7 @@ int main(void)
     struct xs_cmd_list *list;
     ID3D12Resource *readback;
     ID3D12Fence *fence;
-    BYTE *data = VirtualAlloc(NULL, 3 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    BYTE *data = VirtualAlloc(NULL, width + PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     BYTE *read;
     void *allocator;
     const char *watch = getenv("XS_STATIC_PRIVATE_WATCH");
@@ -62,12 +65,12 @@ int main(void)
     srv.Format = DXGI_FORMAT_R16_UINT;
     srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
     srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srv.Buffer.NumElements = PAGE;
-    srv.ResourceLocation = (UINT_PTR)data;
+    srv.Buffer.NumElements = width / 2;
+    srv.ResourceLocation = (UINT_PTR)data + first_offset;
     handle.ptr = (UINT_PTR)heap->shadow_cpu;
     METHOD(device, 46, srv_fn)(device, NULL, &srv, handle);
     views[0] = heap->entries[0].res;
-    srv.ResourceLocation += PAGE;
+    srv.ResourceLocation = (UINT_PTR)data + overlap_offset;
     srv.Buffer.NumElements = PAGE / 2;
     handle.ptr += heap->xbox_inc;
     METHOD(device, 46, srv_fn)(device, NULL, &srv, handle);
@@ -81,18 +84,35 @@ int main(void)
         CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL, GUID_EXPORT(IID_ID3D12GraphicsCommandList),
                 (void **)&list));
         ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, 0, views[0]->host_res,
-                views[0]->host_pool_idx == XS_MEM_POOL_RAW_SRV ? views[0]->host_pool_off : 0, 2 * PAGE);
-        ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, 2 * PAGE, views[1]->host_res,
+                views[0]->host_pool_idx == XS_MEM_POOL_RAW_SRV ? views[0]->host_pool_off : 0, width);
+        ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, width, views[1]->host_res,
                 views[1]->host_pool_idx == XS_MEM_POOL_RAW_SRV ? views[1]->host_pool_off : 0, PAGE);
         CHECK(METHOD(list, 9, close_fn)(list));
-        if (pass != 4) data[PAGE + 13] = pass * 17;
+        if (pass != 4) data[overlap_offset + 13] = pass * 17;
         if (pass & 1) data[27] = pass * 13;
+        if (wide)
+        {
+            if (pass == 2)
+            {
+                data[9 * PAGE + 3] = 0xff;
+                data[10 * PAGE + 31] = 0xed;
+                data[width + first_offset - 1] = 0xfe;
+            }
+            if (pass == 4)
+            {
+                EXPECT(VirtualFree(data + 9 * PAGE, PAGE, MEM_DECOMMIT));
+                EXPECT(VirtualAlloc(data + 9 * PAGE, PAGE, MEM_COMMIT, PAGE_READWRITE) == data + 9 * PAGE);
+            }
+        }
         METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
         CHECK(METHOD(queue, 16, signal_fn)(queue, fence, pass));
         CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass, finished));
         EXPECT(WaitForSingleObject(finished, 15000) == WAIT_OBJECT_0);
-        EXPECT(!memcmp(read, data, 2 * PAGE));
-        EXPECT(!memcmp(read + 2 * PAGE, data + PAGE, PAGE));
+        if (memcmp(read, data + first_offset, width) || memcmp(read + width, data + overlap_offset, PAGE))
+        {
+            fprintf(stderr, "Fenced typed views differed from guest bytes on submission %u\n", pass);
+            return 2;
+        }
         IUnknown_Release((IUnknown *)list);
     }
 

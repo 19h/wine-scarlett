@@ -1827,8 +1827,15 @@ bool xs_record_sparse_uploads(struct xs_cmd_queue *q, ID3D12GraphicsCommandList 
 bool xs_record_zero_buffer_ranges(struct xs_device *dev, ID3D12GraphicsCommandList *list,
         UINT32 count, const struct vkd3d_buffer_zero_range *ranges);
 void xs_flush_sparse_uploads(void);
+struct xs_upload_address_span
+{
+    struct xs_upload_chunk *chunk;
+    D3D12_GPU_VIRTUAL_ADDRESS address;
+    UINT64 offset, size;
+};
 void *xs_reserve_upload_address(struct xs_device *dev, UINT64 size, UINT64 alignment,
-        D3D12_GPU_VIRTUAL_ADDRESS *address);
+        struct xs_upload_address_span *span);
+void *xs_resize_upload_address(struct xs_device *dev, struct xs_upload_address_span *span, UINT64 size);
 bool xs_sparse_failed(struct xs_device *dev);
 void xs_sparse_fail(struct xs_device *dev);
 bool xs_stage_sparse_upload(struct xs_device *dev, ID3D12GraphicsCommandList *list, ID3D12Resource *dst,

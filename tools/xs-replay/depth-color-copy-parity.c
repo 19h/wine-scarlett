@@ -74,7 +74,7 @@ static int create_images(ID3D12Device *device, const D3D12_RESOURCE_DESC *depth,
     return 0;
 }
 
-static int check_copy(struct test_device *d, BOOL stencil, BOOL timing, BOOL placed)
+static int check_copy(struct test_device *d, BOOL stencil, BOOL timing, BOOL placed, BOOL grow_scratch)
 {
     enum { WARMUP = 3, PASSES = 15, MAX_LAYERS = 3 };
     const D3D12_HEAP_PROPERTIES down = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
@@ -139,6 +139,12 @@ static int check_copy(struct test_device *d, BOOL stencil, BOOL timing, BOOL pla
                     !invert, 0xab - pass, 1, &rect);
         }
         transition(d->list, depth, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        if (grow_scratch)
+        {
+            copy_region(d->list, color, 0, depth, first_plane, &box);
+            transition(d->list, color, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            transition(d->list, color, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        }
         if (stencil) copy_region(d->list, color, 0, depth, first_plane, NULL);
         else ID3D12GraphicsCommandList_CopyResource(d->list, color, depth);
         transition(d->list, color, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -218,6 +224,7 @@ int main(int argc, char **argv)
     struct test_device d = {0};
     BOOL timing = argc > 1 && !strcmp(argv[1], "--timing");
     BOOL placed = argc > 1 && !strcmp(argv[1], "--placed");
+    BOOL grow_scratch = argc > 1 && !strcmp(argv[1], "--scratch-growth");
     int status;
 
     EXPECT((d.event = CreateEventW(NULL, FALSE, FALSE, NULL)));
@@ -229,7 +236,8 @@ int main(int argc, char **argv)
             NULL, &IID_ID3D12GraphicsCommandList, (void **)&d.list));
     CHECK(ID3D12GraphicsCommandList_Close(d.list));
     CHECK(ID3D12Device_CreateFence(d.device, 0, 0, &IID_ID3D12Fence, (void **)&d.fence));
-    if (!(status = check_copy(&d, FALSE, timing, placed))) status = check_copy(&d, TRUE, timing, placed);
+    if (!(status = check_copy(&d, FALSE, timing, placed, grow_scratch)))
+        status = check_copy(&d, TRUE, timing, placed, grow_scratch);
     ID3D12GraphicsCommandList_Release(d.list);
     ID3D12CommandAllocator_Release(d.allocator);
     ID3D12Fence_Release(d.fence);

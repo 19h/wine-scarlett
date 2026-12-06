@@ -125,6 +125,7 @@ struct vkd3d_vulkan_info
 
     /* KHR device extensions */
     bool KHR_buffer_device_address;
+    bool KHR_copy_memory_indirect;
     bool mesh_batch;
     bool KHR_external_memory;
     bool KHR_dedicated_allocation;
@@ -155,6 +156,7 @@ struct vkd3d_vulkan_info
     bool EXT_fragment_shader_interlock;
     bool EXT_mesh_shader;
     bool KHR_spirv_1_4;
+    bool NV_copy_memory_indirect;
     bool NV_device_diagnostic_checkpoints;
     bool NV_device_diagnostics_config;
     bool EXT_mutable_descriptor_type;
@@ -196,6 +198,7 @@ struct vkd3d_vulkan_info
     unsigned int shader_extension_count;
     enum vkd3d_shader_spirv_extension shader_extensions[VKD3D_MAX_SHADER_EXTENSIONS];
 
+    VkQueueFlags indirect_copy_queues;
     D3D_FEATURE_LEVEL max_feature_level;
 };
 
@@ -203,6 +206,7 @@ enum vkd3d_config_flags
 {
     VKD3D_CONFIG_FLAG_VULKAN_DEBUG = 0x00000001,
     VKD3D_CONFIG_FLAG_VIRTUAL_HEAPS = 0x00000002,
+    VKD3D_CONFIG_FLAG_INDIRECT_BUFFER_COPIES = 0x00000004,
 };
 
 struct vkd3d_instance
@@ -1317,6 +1321,10 @@ struct d3d12_command_allocator
     struct vkd3d_buffer *transfer_buffers;
     size_t transfer_buffers_size;
     size_t transfer_buffer_count;
+
+    ID3D12Resource **indirect_copy_resources;
+    size_t indirect_copy_resources_size;
+    size_t indirect_copy_resource_count;
 
     VkCommandBuffer *command_buffers;
     size_t command_buffers_size;

@@ -534,6 +534,14 @@ struct vkd3d_buffer_zero_range
  * If a range ends with a partial dword, zero_source supplies its last bytes. */
 VKD3D_API HRESULT vkd3d_zero_buffer_ranges(ID3D12GraphicsCommandList *list, unsigned int count,
         const struct vkd3d_buffer_zero_range *ranges, ID3D12Resource *zero_source, uint64_t source_offset);
+#define VKD3D_INDIRECT_ZERO_MAX_RANGES 64
+/* Scratch holds the copy records followed by one reusable zero range.
+ * The caller reserves this upload range until the command list finishes executing. */
+VKD3D_API unsigned int vkd3d_indirect_zero_buffer_arguments_size(ID3D12GraphicsCommandList *list,
+        unsigned int count);
+VKD3D_API HRESULT vkd3d_indirect_zero_buffer_ranges(ID3D12GraphicsCommandList *list, unsigned int count,
+        const struct vkd3d_buffer_zero_range *ranges, ID3D12Resource *scratch,
+        uint64_t scratch_offset, unsigned int zero_size);
 VKD3D_API ULONG vkd3d_resource_decref(ID3D12Resource *resource);
 VKD3D_API ULONG vkd3d_resource_incref(ID3D12Resource *resource);
 /* Prepare an SRV without a destination. Publish consumes the prepared

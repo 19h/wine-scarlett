@@ -694,6 +694,90 @@ static int remap_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_que
     return 0;
 }
 
+static int placed_zero_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue,
+        struct xs_cmd_list *list, ID3D12Fence *fence, HANDLE done)
+{
+    enum { COUNT = 87, STRIDE = 2 * PAGE };
+    static const unsigned int widths[] = {8, 1040, PAGE};
+    const D3D12_HEAP_PROPERTIES upload = {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1};
+    const D3D12_HEAP_PROPERTIES readback = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
+    D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = STRIDE,
+            .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+            .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    struct xs_resource *resources[COUNT];
+    ID3D12GraphicsCommandList *seed;
+    ID3D12CommandAllocator *allocator;
+    ID3D12Resource *poison, *result;
+    ID3D12CommandList *seed_list;
+    ID3D12Fence *seed_fence;
+    LARGE_INTEGER before, after, frequency;
+    BYTE *data, *actual, *mapped;
+    unsigned int compact = 0, i, j;
+
+    EXPECT((data = VirtualAlloc(NULL, COUNT * STRIDE,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)));
+    EXPECT(QueryPerformanceFrequency(&frequency));
+    CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &upload, 0, &desc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&poison));
+    CHECK(ID3D12Resource_Map(poison, 0, NULL, (void **)&mapped));
+    memset(mapped, 0xa5, STRIDE);
+    ID3D12Resource_Unmap(poison, 0, NULL);
+    desc.Width = COUNT * STRIDE;
+    CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &readback, 0, &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&result));
+    CHECK(ID3D12Device2_CreateCommandAllocator(device->host_dev, D3D12_COMMAND_LIST_TYPE_DIRECT,
+            GUID_EXPORT(IID_ID3D12CommandAllocator), (void **)&allocator));
+    CHECK(ID3D12Device2_CreateFence(device->host_dev, 0, D3D12_FENCE_FLAG_NONE,
+            GUID_EXPORT(IID_ID3D12Fence), (void **)&seed_fence));
+    CHECK(ID3D12Device2_CreateCommandList(device->host_dev, 0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+            allocator, NULL, GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&seed));
+    for (i = 0; i < COUNT; ++i)
+    {
+        desc.Width = i + 1 == COUNT ? PAGE + 3 : widths[i % ARRAYSIZE(widths)];
+        CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)(data + i * STRIDE), &desc,
+                D3D12_RESOURCE_STATE_COMMON, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&resources[i]));
+        compact += resources[i]->host_is_pooled
+                && resources[i]->host_pool_size < D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        /* Seed the actual backing on the host queue without draining the XS zero list. */
+        ID3D12GraphicsCommandList_CopyBufferRegion(seed, resources[i]->host_res, 0, poison, 0, desc.Width);
+        ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, i * STRIDE,
+                resources[i]->host_res, 0, desc.Width);
+    }
+    CHECK(ID3D12GraphicsCommandList_Close(seed));
+    seed_list = (ID3D12CommandList *)seed;
+    ID3D12CommandQueue_ExecuteCommandLists(queue->host_queue, 1, &seed_list);
+    CHECK(ID3D12CommandQueue_Signal(queue->host_queue, seed_fence, 1));
+    CHECK(ID3D12Fence_SetEventOnCompletion(seed_fence, 1, done));
+    EXPECT(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
+
+    CHECK(METHOD(list, 9, close_fn)(list));
+    for (i = 0; i < COUNT; i += 2)
+    {
+        unsigned int width = resources[i]->desc.Width;
+
+        data[i * STRIDE + 1] = i + 1;
+        data[i * STRIDE + width - 1] = 0x7d;
+    }
+    QueryPerformanceCounter(&before);
+    if (submit(queue, list, fence, done, 1)) return 2;
+    QueryPerformanceCounter(&after);
+    CHECK(ID3D12Resource_Map(result, 0, NULL, (void **)&actual));
+    for (i = 0; i < COUNT; ++i)
+        for (j = 0; j < resources[i]->desc.Width; ++j)
+            EXPECT(actual[i * STRIDE + j] == data[i * STRIDE + j]);
+    printf("%u placed buffers (%u compact) matched every byte after zero and late writes in %.3f ms through fence\n",
+            COUNT, compact, 1000.0 * (after.QuadPart - before.QuadPart) / frequency.QuadPart);
+    ID3D12Resource_Unmap(result, 0, NULL);
+    ID3D12Resource_Release(result);
+    ID3D12Resource_Release(poison);
+    ID3D12GraphicsCommandList_Release(seed);
+    ID3D12CommandAllocator_Release(allocator);
+    ID3D12Fence_Release(seed_fence);
+    for (i = 0; i < COUNT; ++i) IUnknown_Release((IUnknown *)resources[i]);
+    EXPECT(VirtualFree(data, 0, MEM_RELEASE));
+    return 0;
+}
+
 static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue, struct xs_cmd_list *list,
         ID3D12Fence *fence, HANDLE done, const char *mode)
 {
@@ -1189,6 +1273,7 @@ int main(int argc, char **argv)
     const bool timing = rewrite || paged || (argc == 2 && !strcmp(argv[1], "--timing"));
     const bool copy_queue = argc == 2 && (!strcmp(argv[1], "--placed-publish-copy") || !strcmp(argv[1], "--upload-scatter-copy"));
     const bool compute_queue = argc == 2 && (!strcmp(argv[1], "--placed-publish-compute") || !strcmp(argv[1], "--upload-scatter-compute"));
+    const bool placed_zero = argc == 2 && !strcmp(argv[1], "--placed-zero-init");
     const bool placed = argc == 2 && (!strcmp(argv[1], "--placed-churn")
             || !strcmp(argv[1], "--placed-layout-burst") || !strcmp(argv[1], "--placed-layout-burst-overlap")
             || !strcmp(argv[1], "--placed-resource-churn") || !strcmp(argv[1], "--placed-gap-churn")
@@ -1257,7 +1342,8 @@ int main(int argc, char **argv)
             || write_payload);
     dll = LoadLibraryA("d3d12_xs.dll");
     done = CreateEventW(NULL, FALSE, FALSE, NULL);
-    EXPECT((argc == 1 || api_writes || timing || placed || overlap || remap || upload || full_scan_batch) && dll && done);
+    EXPECT((argc == 1 || api_writes || timing || placed || placed_zero || overlap || remap || upload || full_scan_batch)
+            && dll && done);
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
     CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
@@ -1265,9 +1351,10 @@ int main(int argc, char **argv)
     CHECK(METHOD(device, 12, list_fn)(device, 0, queue_desc.Type, allocator, NULL,
             GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&list));
     CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
-    if (placed || overlap || remap || upload || full_scan_batch)
+    if (placed || placed_zero || overlap || remap || upload || full_scan_batch)
     {
         int status = placed ? placed_timing(dll, device, queue, list, fence, done, argv[1])
+                : placed_zero ? placed_zero_parity(dll, device, queue, list, fence, done)
                 : remap ? remap_parity(dll, device, queue, list, fence, done, argv[1])
                 : upload ? upload_parity(dll, device, queue, list, allocator, fence, done, argv[1])
                 : full_scan_batch ? fullscan_batch_parity(dll, device, queue, list, allocator, fence, done, argv[1])

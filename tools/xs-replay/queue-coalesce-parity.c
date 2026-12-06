@@ -13,7 +13,7 @@ DECLSPEC_IMPORT BOOL WINAPI FreeUserPhysicalPages(HANDLE process, ULONG_PTR *cou
 #define EXPECT(expr) do { if (!(expr)) { fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
 #define CHECK(expr) EXPECT(SUCCEEDED(expr))
 
-enum { HELD_RUN_WATCHED = 2048 };
+enum { HELD_RUN_WATCHED = 2048, HELD_RUN_WATCHED_LARGE = 4096 };
 
 typedef HRESULT (WINAPI *device_fn)(void *, void *, REFIID, void **);
 typedef HRESULT (WINAPI *queue_fn)(void *, const D3D12_COMMAND_QUEUE_DESC *, REFIID, void **);
@@ -218,17 +218,18 @@ static int time_recording(HMODULE dll, struct xs_cmd_queue *queue, struct xs_cmd
 
 static int held_run(HMODULE dll, struct xs_cmd_queue *queue, void *allocator, ID3D12Resource **resources,
         ID3D12Fence **fences, HANDLE event, volatile LONG64 *labels, UINT32 *src, const UINT32 *dst,
-        bool short_run, bool observable, bool late_label, UINT fragmented, bool signal_focus)
+        bool short_run, bool observable, bool late_label, UINT fragmented, bool signal_focus, bool transient_boundary)
 {
     enum { PAGE = 4096, FRAME = 65536, RUN = 320, WARMUP = 4, PASSES = 32 };
     const UINT count = signal_focus ? 8 : short_run ? 40 : RUN, passes = signal_focus ? 256 : PASSES;
     const UINT watch_count = fragmented ? fragmented : count, stride = fragmented ? 2 * PAGE : PAGE;
     const UINT first_label = observable ? 63 : late_label ? 128 : count;
     const UINT label_stride = late_label ? RUN : 64;
+    const bool uses_transient = signal_focus || transient_boundary;
     D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = PAGE,
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     struct xs_device *device = queue->dev;
-    struct xs_resource *watched[HELD_RUN_WATCHED], *sparse = NULL;
+    struct xs_resource *watched[HELD_RUN_WATCHED_LARGE], *sparse = NULL;
     struct xs_cmd_list *lists[RUN];
     ID3D12Resource *source = resources[0];
     BYTE *data;
@@ -239,7 +240,7 @@ static int held_run(HMODULE dll, struct xs_cmd_queue *queue, void *allocator, ID
     UINT i, pass;
 
     EXPECT(QueryPerformanceFrequency(&frequency));
-    if (signal_focus && !device->transient_fence)
+    if (uses_transient && !device->transient_fence)
         CHECK(ID3D12Device2_CreateFence(device->host_dev, 0, D3D12_FENCE_FLAG_NONE,
                 GUID_EXPORT(IID_ID3D12Fence), (void **)&device->transient_fence));
     EXPECT((data = VirtualAlloc(NULL, watch_count * stride, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)));
@@ -296,7 +297,7 @@ static int held_run(HMODULE dll, struct xs_cmd_queue *queue, void *allocator, ID
         /* Time the public signal's pump before the polling thread can run it. */
         EnterCriticalSection(&device->sched_lock);
         /* Reserve one transient quarter's retirement signal alongside the epoch. */
-        if (signal_focus) __atomic_fetch_or(&device->transient_q_dirty, 1, __ATOMIC_RELAXED);
+        if (uses_transient) __atomic_fetch_or(&device->transient_q_dirty, 1, __ATOMIC_RELAXED);
         QueryPerformanceCounter(&before);
         hr = ID3D12Fence_Signal(fences[0], pass);
         if (SUCCEEDED(hr)) hr = METHOD(queue, 16, order_fn)(queue, fences[1], pass);
@@ -314,7 +315,7 @@ static int held_run(HMODULE dll, struct xs_cmd_queue *queue, void *allocator, ID
         drained = !queue->held_count;
         LeaveCriticalSection(&device->sched_lock);
         EXPECT(drained);
-        if (signal_focus)
+        if (uses_transient)
         {
             EXPECT(device->transient_q_fence[0] == pass);
             CHECK(ID3D12Fence_SetEventOnCompletion(device->transient_fence, pass, event));
@@ -361,8 +362,11 @@ int main(int argc, char **argv)
     const bool run_guest_signal = argc == 2 && !strcmp(argv[1], "--held-run-guest-signal");
     const bool run_observable = argc == 2 && !strcmp(argv[1], "--held-run-observable");
     const bool run_fragmented_label = argc == 2 && !strcmp(argv[1], "--held-run-fragmented-label");
+    const bool run_fragmented_large = argc == 2 && !strcmp(argv[1], "--held-run-fragmented-large");
+    const bool run_fragmented_transient = argc == 2 && !strcmp(argv[1], "--held-run-fragmented-transient");
     const bool run_late_label = run_fragmented_label || (argc == 2 && !strcmp(argv[1], "--held-run-late-label"));
-    const UINT run_fragmented = run_fragmented_label || (argc == 2 && !strcmp(argv[1], "--held-run-fragmented"))
+    const UINT run_fragmented = run_fragmented_large ? HELD_RUN_WATCHED_LARGE
+            : run_fragmented_label || run_fragmented_transient || (argc == 2 && !strcmp(argv[1], "--held-run-fragmented"))
             ? HELD_RUN_WATCHED : (argc == 2 && !strcmp(argv[1], "--held-run-fragmented-medium")) ? 1024 : 0;
     const bool run_held = run_small || run_guest_signal || run_observable || run_late_label || run_fragmented
             || (argc == 2 && !strcmp(argv[1], "--held-run-plain"));
@@ -430,7 +434,8 @@ int main(int argc, char **argv)
     if (repeat && replay(dll, producer, allocator, resources, fences, event, label, src, dst, split)) return 1;
     if (blocked && blocked_host_submission(dll, producer, allocator, resources, fences, event, src, dst)) return 1;
     if (run_held && held_run(dll, producer, allocator, resources, fences, event, label, src, dst,
-            run_small, run_observable, run_late_label, run_fragmented, run_guest_signal)) return 1;
+            run_small, run_observable, run_late_label, run_fragmented, run_guest_signal, run_fragmented_transient))
+        return 1;
     if (timing)
     {
         ID3D12Fence *saved_epoch = producer->epoch_fence;

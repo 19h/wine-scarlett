@@ -1752,7 +1752,7 @@ struct xs_upload_recording
 ID3D12GraphicsCommandList *xs_get_upload_list(struct xs_upload_recording *upload);
 ID3D12GraphicsCommandList *xs_try_get_upload_list(struct xs_upload_recording *upload);
 bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_recording *upload,
-        D3D12_COMMAND_LIST_TYPE cl_type);
+        D3D12_COMMAND_LIST_TYPE cl_type, bool sync_watches);
 struct gameos_watch_interval;
 bool xs_collect_physical_watches(struct gameos_watch_interval *intervals, UINT32 count);
 bool xs_watch_parallel_enabled(void);

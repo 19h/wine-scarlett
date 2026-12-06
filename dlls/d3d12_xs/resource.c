@@ -4434,7 +4434,11 @@ static void xs_uav_flush_uploads(struct xs_device *dev, struct xs_upload_recordi
     {
         const struct xs_uav_upload_run *run = &batch->runs[i];
 
-        memcpy(res->uav_buf_shadow + run->start, snapshot + run->offset, (SIZE_T)run->size);
+        /* Inline the common single-block shadow update. */
+        if (run->size == 64)
+            memcpy(res->uav_buf_shadow + run->start, snapshot + run->offset, 64);
+        else
+            memcpy(res->uav_buf_shadow + run->start, snapshot + run->offset, (SIZE_T)run->size);
         if (dev->dbg_present_count >= 798 && dev->dbg_present_count <= 812 && res->desc.Width > 100000000ull
                 && XS_GETENV("XS_DUMP_FRAME"))
             WARN("UAV_EMIT f=%I64u res=%p [%#I64x..%#I64x) len=%I64u aligned=%#I64x\n", dev->dbg_present_count,

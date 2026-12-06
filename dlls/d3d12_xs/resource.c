@@ -9500,15 +9500,16 @@ static bool xs_va_has_private_buffer_overlap(const struct xs_device *dev, UINT64
     return false;
 }
 
-struct xs_resource *xs_resource_get_or_create_sparse_srv(struct xs_device *dev, UINT64 va, UINT64 size, bool static_tile)
+struct xs_resource *xs_resource_get_or_create_sparse_srv(struct xs_device *dev, UINT64 va, UINT64 size, bool whole_tiles)
 {
-    const UINT64 alignment = static_tile ? D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT
+    const UINT64 alignment = whole_tiles ? D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT
             : D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
     const UINT64 prefix = va % alignment;
     D3D12_RESOURCE_DESC desc = {0};
+    UINT64 end;
     bool overlap;
 
-    if (!size || size > UINT64_MAX - va || (static_tile && size > alignment - prefix)
+    if (!size || size > UINT64_MAX - va
             || !xs_sparse_supports_srv_range(dev, prefix, size)) return NULL;
 
     /* A placed buffer with its own backing can hold GPU writes outside the physical bank. */
@@ -9517,8 +9518,17 @@ struct xs_resource *xs_resource_get_or_create_sparse_srv(struct xs_device *dev, 
     LeaveCriticalSection(&dev->lock);
     if (overlap) return NULL;
 
+    end = va + size;
+    if (whole_tiles)
+    {
+        /* Static descriptors covering the same guest tiles share one
+         * sparse buffer. Each still exposes only its own byte range. */
+        if (end > UINT64_MAX - (alignment - 1)) return NULL;
+        end = (end + alignment - 1) & ~(alignment - 1);
+    }
+
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = static_tile ? alignment : prefix + size;
+    desc.Width = end - (va - prefix);
     desc.Height = desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     return xs_resource_get_or_create_raw_view(dev, va - prefix, &desc, DXGI_FORMAT_UNKNOWN, 0, true);

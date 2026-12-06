@@ -3334,12 +3334,23 @@ static inline void d3d12_desc_flush_vk_slot(struct d3d12_descriptor_heap *heap, 
 
 #define VKD3D_DESCRIPTOR_GROUP_LINKED (UINT64_C(1) << VKD3D_DESCRIPTOR_DIRTY_GROUP_SIZE)
 
+static __thread struct
+{
+    struct d3d12_descriptor_heap *heap;
+    unsigned int group;
+    uint32_t mask;
+} descriptor_group_batch;
+
+static void d3d12_desc_publish_group_batch(void);
+
 void d3d12_desc_flush_vk_heap_updates_locked(struct d3d12_descriptor_heap *descriptor_heap, struct d3d12_device *device)
 {
     struct d3d12_desc *descriptors = (struct d3d12_desc *)descriptor_heap->descriptors;
     struct descriptor_writes writes;
     unsigned int i, next;
 
+    if (descriptor_group_batch.heap == descriptor_heap)
+        d3d12_desc_publish_group_batch();
     if ((i = vkd3d_atomic_exchange_u32(&descriptor_heap->dirty_list_head, UINT_MAX)) == UINT_MAX)
         return;
 
@@ -3415,11 +3426,33 @@ static void d3d12_desc_mark_group_mask(struct d3d12_descriptor_heap *heap, unsig
         d3d12_device_notify_descriptor_write(device);
 }
 
+static void d3d12_desc_publish_group_batch(void)
+{
+    struct d3d12_descriptor_heap *heap = descriptor_group_batch.heap;
+    uint32_t mask = descriptor_group_batch.mask;
+
+    if (!mask) return;
+    descriptor_group_batch.mask = 0;
+    d3d12_desc_mark_group_mask(heap, descriptor_group_batch.group, mask, heap->device);
+}
+
 static inline void d3d12_desc_mark_group_as_modified(struct d3d12_descriptor_heap *heap, unsigned int index,
         struct d3d12_device *device)
 {
-    d3d12_desc_mark_group_mask(heap, index / VKD3D_DESCRIPTOR_DIRTY_GROUP_SIZE,
-            1u << (index % VKD3D_DESCRIPTOR_DIRTY_GROUP_SIZE), device);
+    unsigned int group = index / VKD3D_DESCRIPTOR_DIRTY_GROUP_SIZE;
+    uint32_t mask = 1u << (index % VKD3D_DESCRIPTOR_DIRTY_GROUP_SIZE);
+
+    if (descriptor_group_batch.heap != heap)
+        d3d12_desc_mark_group_mask(heap, group, mask, device);
+    else
+    {
+        if (descriptor_group_batch.group != group)
+        {
+            d3d12_desc_publish_group_batch();
+            descriptor_group_batch.group = group;
+        }
+        descriptor_group_batch.mask |= mask;
+    }
 }
 
 static void d3d12_desc_mark_as_modified(struct d3d12_desc *dst, struct d3d12_descriptor_heap *descriptor_heap,
@@ -5813,6 +5846,16 @@ struct d3d12_descriptor_heap *unsafe_impl_from_ID3D12DescriptorHeap(ID3D12Descri
         return NULL;
     VKD3D_ASSERT(iface->lpVtbl == &d3d12_descriptor_heap_vtbl);
     return impl_from_ID3D12DescriptorHeap(iface);
+}
+
+void vkd3d_set_descriptor_group_batch(ID3D12DescriptorHeap *iface)
+{
+    struct d3d12_descriptor_heap *heap = NULL;
+
+    d3d12_desc_publish_group_batch();
+    if (iface && iface->lpVtbl == &d3d12_descriptor_heap_vtbl)
+        heap = impl_from_ID3D12DescriptorHeap(iface);
+    descriptor_group_batch.heap = heap && heap->dirty_groups ? heap : NULL;
 }
 
 static HRESULT d3d12_descriptor_heap_create_descriptor_pool(struct d3d12_descriptor_heap *descriptor_heap,

@@ -3098,9 +3098,12 @@ void xs_desc_sync_heap_full(struct xs_device *dev, struct xs_desc_heap *h)
 void xs_desc_sync_heap_page_list(struct xs_device *dev, struct xs_desc_heap *h,
         void *const *pages, ULONG_PTR count, UINT64 gran)
 {
+    static void (CDECL *set_group_batch)(ID3D12DescriptorHeap *);
+    static INIT_ONCE group_batch_init = INIT_ONCE_STATIC_INIT;
     UINT32 inc, total;
     UINT64 base_va, end_va;
     ULONG_PTR d;
+    BOOL pending;
 
     if (!dev || !h || !h->shadow_cpu || !h->host_heap || !pages || !count) return;
     inc = h->xbox_inc;
@@ -3110,7 +3113,17 @@ void xs_desc_sync_heap_page_list(struct xs_device *dev, struct xs_desc_heap *h,
     base_va = (UINT64)(ULONG_PTR)h->shadow_cpu;
     end_va = base_va + (UINT64)total * inc;
 
+    if (InitOnceBeginInitialize(&group_batch_init, 0, &pending, NULL) && pending)
+    {
+        set_group_batch = (void *)GetProcAddress(GetModuleHandleW(L"wined3d.dll"),
+                "vkd3d_set_descriptor_group_batch");
+        InitOnceComplete(&group_batch_init, 0, NULL);
+    }
     EnterCriticalSection(&dev->desc_lock);
+    /* This scan converts guest stores for the pending submit. Keep the
+     * descriptor objects available to CPU copies, then publish the last
+     * dirty group before leaving the scan or submitting the list. */
+    if (set_group_batch) set_group_batch(h->host_heap);
     for (d = 0; d < count; ++d)
     {
         UINT64 p0 = (UINT64)(ULONG_PTR)pages[d];
@@ -3131,6 +3144,7 @@ void xs_desc_sync_heap_page_list(struct xs_device *dev, struct xs_desc_heap *h,
         }
         else xs_desc_scan_slot_range_locked(dev, h, idx_s, idx_e);
     }
+    if (set_group_batch) set_group_batch(NULL);
     LeaveCriticalSection(&dev->desc_lock);
 }
 

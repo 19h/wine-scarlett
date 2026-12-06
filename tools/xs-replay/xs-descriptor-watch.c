@@ -702,8 +702,13 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     const bool protection_churn = !strcmp(mode, "--placed-churn");
     const bool resource_churn = !strcmp(mode, "--placed-resource-churn");
     const bool overlapping = !strcmp(mode, "--placed-overlapping");
-    const bool gap_churn = !strcmp(mode, "--placed-gap-churn");
-    const bool residency_churn = !strcmp(mode, "--placed-residency-churn");
+    const bool interleaved_gap = !strcmp(mode, "--placed-interleaved-gap-churn");
+    const bool interleaved_residency = !strcmp(mode, "--placed-interleaved-residency-churn");
+    const bool interleaved_membership = !strcmp(mode, "--placed-interleaved-membership-churn");
+    const bool interleaved = interleaved_gap || interleaved_residency || interleaved_membership
+            || !strcmp(mode, "--placed-interleaved");
+    const bool gap_churn = interleaved_gap || !strcmp(mode, "--placed-gap-churn");
+    const bool residency_churn = interleaved_residency || !strcmp(mode, "--placed-residency-churn");
     const bool covered_churn = residency_churn || !strcmp(mode, "--placed-covered-churn");
     const bool fragmented = gap_churn || !strcmp(mode, "--placed-fragmented");
     const bool separated_dense = !strcmp(mode, "--placed-separated-dense");
@@ -764,10 +769,11 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     for (i = 0; i < count; ++i)
     {
         static const UINT32 widths[] = {8, 1040, 1040, PAGE, PAGE};
+        const unsigned int index = interleaved ? (i % 16) * (BUFFERS / 16) + i / 16 : i;
 
         if (small_shadows) placed_desc.Width = widths[i % ARRAYSIZE(widths)];
-        CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)(data + i * stride), &placed_desc, D3D12_RESOURCE_STATE_COMMON,
-                NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&resources[i]));
+        CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)(data + index * stride), &placed_desc, D3D12_RESOURCE_STATE_COMMON,
+                NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&resources[index]));
     }
     QueryPerformanceCounter(&after);
     if (small_shadows)
@@ -827,7 +833,7 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
             EXPECT(VirtualProtect(data + count * stride, PAGE, i % 2 ? PAGE_READWRITE : PAGE_NOACCESS, &previous));
         if (gap_churn)
             for (j = 0; j < 8; ++j)
-                EXPECT(VirtualProtect(data + (2 * j + 1) * PAGE, PAGE,
+                EXPECT(VirtualProtect(data + ((interleaved_gap ? BUFFERS : 0) + 2 * j + 1) * PAGE, PAGE,
                         i % 2 ? PAGE_READWRITE : PAGE_NOACCESS, &previous));
         if (covered_churn)
         {
@@ -837,6 +843,9 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
         }
         if (resource_churn)
             CHECK(METHOD(device, 27, committed_fn)(device, &upload, 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
+                    NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&unrelated));
+        if (interleaved_membership)
+            CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)(data + count * stride), &desc, D3D12_RESOURCE_STATE_COMMON,
                     NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&unrelated));
         if (publish)
             for (j = 0; j < count; ++j)
@@ -890,9 +899,10 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
             if (probe_supported && i >= FIRST && probe->classified_generation == classified) ++unchanged;
         }
     }
-    printf("%u placed buffers, %.3f ms/submit%s", count + overlapping,
+    printf("%u %splaced buffers, %.3f ms/submit%s", count + overlapping, interleaved ? "interleaved " : "",
             1000.0 * ticks / frequency.QuadPart / MEASURED,
-            resource_churn ? " with resource churn" : protection_churn ? " with protection churn"
+            resource_churn ? " with resource churn" : interleaved_membership ? " with membership churn"
+            : protection_churn ? " with protection churn"
             : overlapping ? " with overlapping buffers" : gap_churn ? " with gap protection churn"
             : residency_churn ? " with changing residency" : covered_churn ? " with covered protection churn"
             : separated_dense ? " in separate reservations with dense writes" : separated ? " in separate reservations"
@@ -1154,6 +1164,8 @@ int main(int argc, char **argv)
     const bool placed = argc == 2 && (!strcmp(argv[1], "--placed-churn")
             || !strcmp(argv[1], "--placed-resource-churn") || !strcmp(argv[1], "--placed-gap-churn")
             || !strcmp(argv[1], "--placed-covered-churn") || !strcmp(argv[1], "--placed-residency-churn")
+            || !strcmp(argv[1], "--placed-interleaved-gap-churn") || !strcmp(argv[1], "--placed-interleaved-residency-churn")
+            || !strcmp(argv[1], "--placed-interleaved-membership-churn") || !strcmp(argv[1], "--placed-interleaved")
             || !strcmp(argv[1], "--placed-overlapping") || !strcmp(argv[1], "--placed-fragmented")
             || !strcmp(argv[1], "--placed-small-shadows")
             || !strcmp(argv[1], "--placed-separated") || !strcmp(argv[1], "--placed-separated-dense")

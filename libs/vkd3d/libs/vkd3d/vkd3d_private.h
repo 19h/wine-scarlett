@@ -703,8 +703,6 @@ struct vkd3d_buffer_view_cache_entry
 };
 #define VKD3D_BUFFER_VIEW_CACHE_SIZE 16384u
 
-/* The descriptor a Create*View() call writes, while it runs: an identical buffer view there is kept. */
-extern __thread const struct d3d12_desc *vkd3d_view_dest;
 void vkd3d_buffer_view_cache_purge(struct d3d12_device *device, VkBuffer buffer);
 void vkd3d_buffer_view_cache_cleanup(struct d3d12_device *device);
 bool vkd3d_create_buffer_view(struct d3d12_device *device, uint32_t magic, VkBuffer vk_buffer,
@@ -804,10 +802,10 @@ void d3d12_desc_create_cbv(struct d3d12_desc *descriptor,
         struct d3d12_device *device, const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc);
 void d3d12_desc_create_srv(struct d3d12_desc *descriptor,
         struct d3d12_device *device, struct d3d12_resource *resource,
-        const D3D12_SHADER_RESOURCE_VIEW_DESC *desc, bool cache_texture);
+        const D3D12_SHADER_RESOURCE_VIEW_DESC *desc, bool cache_texture, const struct d3d12_desc *dst);
 void d3d12_desc_create_uav(struct d3d12_desc *descriptor, struct d3d12_device *device,
         struct d3d12_resource *resource, struct d3d12_resource *counter_resource,
-        const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc);
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc, const struct d3d12_desc *dst);
 void d3d12_desc_create_sampler(struct d3d12_desc *sampler, struct d3d12_device *device, const D3D12_SAMPLER_DESC *desc);
 void d3d12_desc_write_atomic(struct d3d12_desc *dst, const struct d3d12_desc *src, struct d3d12_device *device);
 

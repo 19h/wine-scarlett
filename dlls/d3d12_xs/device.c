@@ -609,6 +609,11 @@ static void xs_root_sig_init_mesh_merge(struct xs_root_sig *rs, const void *blob
     }
     rs->mesh_merge_dwords = max(1u, rs->num_desc_tables ? rs->desc_table_pc_offset / 4 + rs->num_desc_tables
             : rs->total_pc_const_bytes / 4);
+    if (rs->mesh_merge_srv != UINT_MAX && dev->add_mesh_merge_view && rs->mesh_merge_dwords < XS_MESH_MERGE_MAX_DWORDS)
+    {
+        rs->mesh_merge_shared_srv = true;
+        ++rs->mesh_merge_dwords;
+    }
     if (rs->mesh_merge_dwords > XS_MESH_MERGE_MAX_DWORDS
             || FAILED(xs_host_D3D12CreateVersionedRootSignatureDeserializer(blob, size,
             &IID_ID3D12VersionedRootSignatureDeserializer, (void **)&deserializer))) return;
@@ -1758,6 +1763,7 @@ static void xs_device_init_mesh_merge(struct xs_device *dev)
     dev->create_mesh_merge_root = (void *)GetProcAddress(backend, "vkd3d_create_mesh_batch_root_signature");
     dev->bind_mesh_merge = (void *)GetProcAddress(backend, "vkd3d_bind_mesh_batch");
     dev->set_mesh_merge_view = (void *)GetProcAddress(backend, "vkd3d_set_mesh_batch_view");
+    dev->add_mesh_merge_view = (void *)GetProcAddress(backend, "vkd3d_add_mesh_batch_view");
     if (dev->create_mesh_merge_root && dev->bind_mesh_merge && dev->set_mesh_merge_view)
         ID3D12Device2_CreateCommandSignature(dev->host_dev, &sig, NULL,
                 &IID_ID3D12CommandSignature, (void **)&dev->mesh_merge_signature);
@@ -1880,7 +1886,7 @@ static void xs_pso_build_mesh_merge(struct xs_pso *p, D3D12_PIPELINE_STATE_STREA
 {
     struct xs_spirv_result ms = {0}, ps = {0};
     struct xs_mesh_batch_shader batch = {p->rs->mesh_merge_set, p->ps.size ? 15 : UINT_MAX,
-        p->rs->mesh_merge_dwords};
+        p->rs->mesh_merge_dwords, p->rs->mesh_merge_shared_srv};
     ID3D12PipelineState *pipeline;
     BYTE *stream = desc->pPipelineStateSubobjectStream;
     D3D12_SHADER_BYTECODE code;

@@ -381,7 +381,7 @@ struct spv_ctx
     UINT32 draw_index, draw_index_var, draw_index_pointer;
     UINT32 draw_record_base, draw_record_image, draw_record_words[64];
     UINT32 compute_batch_ubo, t_ptr_compute_batch_vec;
-    UINT32 draw_root_image, draw_root_size;
+    UINT32 draw_root_image, draw_root_size, draw_root_offset;
     bool draw_record_invalid;
     UINT32 var_mesh_out[XS_MAX_SIG_ELEMS];
     bool   mesh_out_per_prim[XS_MAX_SIG_ELEMS];
@@ -3247,7 +3247,9 @@ static UINT32 load_draw_root_srv(struct spv_ctx *c, UINT32 index)
     if (!c->draw_root_image)
     {
         UINT32 length = const_u32(c, WINE_D3D12_MESH_BATCH_VIEW_COUNT);
-        UINT32 array = alloc_id(c), pointer = alloc_id(c), var, view;
+        UINT32 array = alloc_id(c), pointer = alloc_id(c), var, view, slot = c->draw_index;
+        UINT32 packed = c->mesh_batch->shared_root_view
+                ? load_draw_record_word(c, c->mesh_batch->record_dwords - 1) : 0;
         struct spv_buf saved = c->sec_body;
 
         ensure_img_buf_srv_type(c);
@@ -3265,16 +3267,24 @@ static UINT32 load_draw_root_srv(struct spv_ctx *c, UINT32 index)
         add_decor1(c, var, SpvDecorationBinding, 0);
 
         c->sec_body = c->sec_draw_record;
+        if (packed)
+        {
+            slot = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, packed, const_u32(c, WINE_D3D12_MESH_BATCH_VIEW_COUNT - 1));
+            c->draw_root_offset = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, packed,
+                    const_u32(c, WINE_D3D12_MESH_BATCH_VIEW_BITS));
+        }
         view = alloc_id(c);
         spv_op(&c->sec_body, SpvOpAccessChain, 5);
         spv_put(&c->sec_body, c->t_ptr_uc_img_buf_srv);
         spv_put(&c->sec_body, view);
         spv_put(&c->sec_body, var);
-        spv_put(&c->sec_body, c->draw_index);
+        spv_put(&c->sec_body, slot);
         c->draw_root_image = emit_load(c, c->t_img_buf_srv, view);
         add_decor(c, view, SpvDecorationNonUniform);
         add_decor(c, c->draw_root_image, SpvDecorationNonUniform);
         c->draw_root_size = emit_unop(c, SpvOpImageQuerySize, c->t_u32, c->draw_root_image);
+        if (packed)
+            c->draw_root_size = emit_binop(c, SpvOpISub, c->t_u32, c->draw_root_size, c->draw_root_offset);
         c->sec_draw_record = c->sec_body;
         c->sec_body = saved;
         c->used_image_query = true;
@@ -3285,6 +3295,8 @@ static UINT32 load_draw_root_srv(struct spv_ctx *c, UINT32 index)
      * Index zero is safe for a real view and reads zero for a null view. */
     in_bounds = emit_binop(c, SpvOpULessThan, c->t_bool, emit_bitcast(c, c->t_u32, index), c->draw_root_size);
     index = emit_triop(c, SpvOpSelect, c->t_i32, in_bounds, index, emit_bitcast(c, c->t_i32, const_u32(c, 0)));
+    if (c->draw_root_offset)
+        index = emit_binop(c, SpvOpIAdd, c->t_i32, index, emit_bitcast(c, c->t_i32, c->draw_root_offset));
     texel = emit_binop(c, SpvOpImageFetch, c->t_v4u32, c->draw_root_image, index);
     return emit_triop(c, SpvOpSelect, c->t_u32, in_bounds, emit_extract(c, c->t_u32, texel, 0), const_u32(c, 0));
 }

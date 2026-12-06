@@ -24,7 +24,12 @@ uint physical_slot(uint table)
 void main()
 {
 #ifdef COUNTED
-    uint table = texelFetch(records, int(record_index * 5 + 4)).x;
+#ifdef SHARED_ROOT_VIEW
+    const uint record_words = 6;
+#else
+    const uint record_words = 5;
+#endif
+    uint table = texelFetch(records, int(record_index * record_words + 4)).x;
 #else
     uint table = root.table;
     if (host_table_base)

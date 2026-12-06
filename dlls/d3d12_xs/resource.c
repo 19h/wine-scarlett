@@ -7171,15 +7171,6 @@ static bool xs_pack_texture_bands(struct xs_texture_pack *pack, struct xs_textur
             job->suspend_bands = true;
             return xs_ensure_texture_upload(pack, job) && xs_pack_texture_subresource(job);
         }
-        /* Small mips already fit one snapshot. Keep their usual copy
-         * range. Large mips pack disjoint changes without the intervening
-         * tiles, so a change at both ends need not detile the entire mip. */
-        if (job->try_delta)
-        {
-            UINT32 first = __builtin_ctz(changed), end = 32 - __builtin_clz(changed);
-
-            changed = ((1u << end) - 1) & ~((1u << first) - 1);
-        }
         memcpy(job->band_digests, bands->digests, bands->count * sizeof(bands->digests[0]));
     }
 

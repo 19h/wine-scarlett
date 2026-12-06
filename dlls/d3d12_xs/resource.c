@@ -328,13 +328,14 @@ bool xs_va_compare_history(const struct xs_device *dev, const struct xs_va_range
 /* Newest registered range containing va, without the lock: a seqlock read. A walk that raced a writer may follow
  * stale links, so every index is bounded and the walk length is capped; such a walk is retried, and after a few
  * the lock is taken. ents is never freed while the index lives (see xs_vai_alloc_ent). */
-/* Per thread: the answers for recently looked-up addresses, valid while the index has not changed since (its
- * change count). Only the exact address: another address in the same range can have a newer range of its own. */
+/* All addresses in a 64 KiB cell search the same three chains. The nearest
+ * range boundaries delimit the part of the cell with the same winners,
+ * including holes. The index sequence also covers changes to the chains. */
 struct xs_vai_cache_ent
 {
     UINT64 device_id;
     LONG64 change;
-    UINT64 va, offset;
+    UINT64 first, last, base;
     struct xs_resource *res;
 };
 static __thread struct xs_vai_cache_ent xs_vai_cache[64];
@@ -342,12 +343,14 @@ static __thread struct xs_vai_cache_ent xs_vai_cache[64];
 static bool xs_vai_find_lockless(const struct xs_device *dev, UINT64 va, UINT64 *offset_out, struct xs_resource **out)
 {
     const struct xs_va_index *ix = &dev->va_index;
-    struct xs_vai_cache_ent *ce = &xs_vai_cache[(UINT32)((va * 0x9e3779b97f4a7c15ull) >> 58)];
+    UINT64 cell = va >> 16;
+    struct xs_vai_cache_ent *ce = &xs_vai_cache[xs_vai_hash(cell, 6)];
     UINT32 attempt;
 
-    if (ce->device_id == dev->stage_device_id && ce->va == va && ce->change == ReadAcquire64(&ix->change))
+    if (ce->device_id == dev->stage_device_id && va >= ce->first && va <= ce->last
+            && ce->change == ReadAcquire64(&ix->change))
     {
-        if (ce->res && offset_out) *offset_out = ce->offset;
+        if (ce->res && offset_out) *offset_out = va - ce->base;
         *out = ce->res;
         return true;
     }
@@ -357,14 +360,14 @@ static bool xs_vai_find_lockless(const struct xs_device *dev, UINT64 va, UINT64 
         const struct xs_va_index_ent *ents;
         const UINT32 *small_heads;
         UINT32 heads[3], k, e, cap, steps = 0;
-        UINT64 best_off = 0, best_seq = 0;
+        UINT64 first = cell << 16, last = first | 0xffff, best_base = 0, best_seq = 0;
         struct xs_resource *res = NULL;
         LONG64 before = ReadAcquire64(&ix->change);
         bool torn = false;
 
         if (before & 1) { YieldProcessor(); continue; }
         if (!(small_heads = __atomic_load_n(&ix->small_heads, __ATOMIC_ACQUIRE))) return false;
-        heads[0] = ReadNoFence((const LONG *)&small_heads[xs_vai_hash(va >> 16, XS_VAI_SMALL_BITS)]);
+        heads[0] = ReadNoFence((const LONG *)&small_heads[xs_vai_hash(cell, XS_VAI_SMALL_BITS)]);
         heads[1] = ReadNoFence((const LONG *)&ix->large_heads[xs_vai_hash(va >> 24, XS_VAI_LARGE_BITS)]);
         heads[2] = ReadNoFence((const LONG *)&ix->huge_head);
         /* An empty lookup does not need the backing array. The capacity
@@ -375,28 +378,41 @@ static bool xs_vai_find_lockless(const struct xs_device *dev, UINT64 va, UINT64 
             for (e = heads[k]; e; e = __atomic_load_n(&ents[e].next, __ATOMIC_RELAXED))
             {
                 const struct xs_va_index_ent *n;
-                UINT64 base, size, seq;
+                UINT64 base, size, end;
                 if (e >= cap || ++steps > 65536) { torn = true; break; }
                 n = &ents[e];
                 base = __atomic_load_n(&n->base, __ATOMIC_RELAXED);
                 size = __atomic_load_n(&n->size, __ATOMIC_RELAXED);
-                seq = __atomic_load_n(&n->seq, __ATOMIC_RELAXED);
-                if (va - base < size && (!res || seq > best_seq))
+                end = base + size - 1;
+                if (va - base < size)
                 {
-                    res = __atomic_load_n(&n->res, __ATOMIC_RELAXED);
-                    best_seq = seq;
-                    best_off = va - base;
+                    UINT64 seq = __atomic_load_n(&n->seq, __ATOMIC_RELAXED);
+
+                    if (base <= va) first = max(first, base);
+                    if (end >= va) last = min(last, end);
+                    if (!res || seq > best_seq)
+                    {
+                        res = __atomic_load_n(&n->res, __ATOMIC_RELAXED);
+                        best_seq = seq;
+                        best_base = base;
+                    }
+                }
+                else
+                {
+                    if (end < va) first = max(first, end + 1);
+                    if (base > va) last = min(last, base - 1);
                 }
             }
         /* All chain loads must precede the final sequence load. */
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (torn || ReadNoFence64(&ix->change) != before) continue;
-        if (res && offset_out) *offset_out = best_off;
+        if (res && offset_out) *offset_out = va - best_base;
         *out = res;
         ce->device_id = dev->stage_device_id;
         ce->change = before;
-        ce->va = va;
-        ce->offset = best_off;
+        ce->first = first;
+        ce->last = last;
+        ce->base = best_base;
         ce->res = res;
         return true;
     }

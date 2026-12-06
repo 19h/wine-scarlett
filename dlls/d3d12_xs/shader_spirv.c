@@ -13569,6 +13569,7 @@ struct spv_cfg_forward_block
 {
     UINT32 postdom;
     UINT32 region_end;
+    UINT32 taken_start; /* Nonzero when emitting the condition directly. */
     UINT32 first_pred;
     UINT32 last_pred;
 };
@@ -14006,9 +14007,10 @@ static void compute_cfg_provenance(struct spv_ctx *c, struct spv_cfg_ctx *cfg)
     }
 }
 
-static void emit_cfg_block(struct spv_ctx *c, const struct spv_cfg_ctx *cfg, UINT32 b)
+static UINT32 emit_cfg_block(struct spv_ctx *c, const struct spv_cfg_ctx *cfg, UINT32 b, bool direct_branch)
 {
     UINT32 i, i0 = cfg->bb_first_inst[b], i1 = cfg->bb_end_inst[b];
+    UINT32 branch_condition = 0;
     bool terminated = false;
 
     bb_cache_reset(c);
@@ -14143,8 +14145,11 @@ static void emit_cfg_block(struct spv_ctx *c, const struct spv_cfg_ctx *cfg, UIN
             /* wave64 mesh: execz/vccz (all) and execnz/vccnz (any) are decided for the whole console wave */
             if (c->w64_vote_var && in->op >= 0x06u && in->op <= 0x09u)
                 cond = emit_w64_pair_vote(c, cond, in->op == 0x06u || in->op == 0x08u);
-            emit_store(c, c->pc_var, emit_triop(c, SpvOpSelect, c->t_u32, cond,
-                    const_u32(c, take_b), const_u32(c, fall_b)));
+            if (direct_branch)
+                branch_condition = cond;
+            else
+                emit_store(c, c->pc_var, emit_triop(c, SpvOpSelect, c->t_u32, cond,
+                        const_u32(c, take_b), const_u32(c, fall_b)));
             terminated = true;
             break;
         }
@@ -14158,6 +14163,7 @@ static void emit_cfg_block(struct spv_ctx *c, const struct spv_cfg_ctx *cfg, UIN
         emit_store(c, c->pc_var, const_u32(c, (b + 1 < cfg->num_bbs) ? (b + 1) : 0xffffffffu));
 
     bb_cache_flush(c);
+    return branch_condition;
 }
 
 static void emit_wg_control_barrier(struct spv_ctx *c)
@@ -14242,7 +14248,7 @@ static void emit_cfg_guarded_block(struct spv_ctx *c, const struct spv_cfg_ctx *
     c->cur_block_deferred_barrier = false;
     if (guaranteed)
     {
-        emit_cfg_block(c, cfg, b);
+        emit_cfg_block(c, cfg, b, false);
     }
     else
     {
@@ -14251,7 +14257,7 @@ static void emit_cfg_guarded_block(struct spv_ctx *c, const struct spv_cfg_ctx *
         if (pre_bar)
             emit_wg_control_barrier(c);
         lbl_end = emit_cfg_pc_guard(c, b);
-        emit_cfg_block(c, cfg, b);
+        emit_cfg_block(c, cfg, b, false);
         emit_cfg_end_guard(c, lbl_end);
         if (c->cur_block_deferred_barrier)
         {
@@ -14306,7 +14312,7 @@ static UINT32 cfg_block_succs(const struct spv_cfg_ctx *cfg, UINT32 b, UINT32 su
     return i1;
 }
 
-static struct spv_cfg_forward_block *cfg_find_forward_regions(const struct spv_cfg_ctx *cfg)
+static struct spv_cfg_forward_block *cfg_find_forward_regions(const struct spv_cfg_ctx *cfg, bool direct_branches)
 {
     UINT32 b, exit = cfg->num_bbs;
     struct spv_cfg_forward_block *blocks = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, exit * sizeof(*blocks));
@@ -14347,23 +14353,41 @@ static struct spv_cfg_forward_block *cfg_find_forward_regions(const struct spv_c
                 second = blocks[second].postdom;
         }
         blocks[b].postdom = first;
-        if (count == 2 && successors[0] == first && successors[1] == b + 1 && first > b + 1)
-            blocks[b].region_end = first;
+        if (count == 2 && successors[1] == b + 1 && successors[0] > b + 1)
+        {
+            if (successors[0] == first)
+            {
+                blocks[b].region_end = first;
+                if (direct_branches) blocks[b].taken_start = first;
+            }
+            else if (direct_branches && successors[0] < first && first < exit)
+            {
+                blocks[b].region_end = first;
+                blocks[b].taken_start = successors[0];
+            }
+        }
     }
 
-    /* A forward branch over a region can guard the whole fallthrough path
-     * when no edge from outside reaches its interior. All paths within the
-     * region reach its end because that block postdominates the branch. */
+    /* The join postdominates both successors. Each arm must have a single
+     * entry from the branch and no edge from another arm or a later block. */
     for (b = 0; b < exit; ++b)
     {
         UINT32 i, end = blocks[b].region_end;
+        UINT32 taken = blocks[b].taken_start;
+
+        if (!end) continue;
         for (i = b + 1; i < end; ++i)
         {
-            if (blocks[i].first_pred < b || blocks[i].last_pred >= end)
-            {
-                blocks[b].region_end = 0;
+            UINT32 first = taken && i > taken ? taken : b;
+            UINT32 limit = taken && i < taken ? taken : end;
+
+            if (blocks[i].first_pred < first || blocks[i].last_pred >= limit || (i == taken && blocks[i].last_pred != b))
                 break;
-            }
+        }
+        if (i != end)
+        {
+            blocks[b].region_end = 0;
+            blocks[b].taken_start = 0;
         }
     }
 
@@ -14379,13 +14403,46 @@ static void emit_cfg_forward_blocks(struct spv_ctx *c, const struct spv_cfg_ctx 
     {
         bool guaranteed = b == next_join;
         UINT32 end = cfg->forward ? cfg->forward[b].region_end : 0;
+        UINT32 taken = cfg->forward ? cfg->forward[b].taken_start : 0;
+
+        if (taken && end <= hi && depth < 16)
+        {
+            UINT32 outer = guaranteed ? 0 : emit_cfg_pc_guard(c, b);
+            UINT32 fall_label = alloc_id(c), join = alloc_id(c);
+            UINT32 taken_label = taken == end ? join : alloc_id(c), cond;
+
+            c->cur_block_guaranteed = guaranteed;
+            c->cur_block_deferred_barrier = false;
+            cond = emit_cfg_block(c, cfg, b, true);
+            if (taken == end)
+                emit_store(c, c->pc_var, const_u32(c, end));
+            spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
+            spv_put(&c->sec_body, join); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
+            spv_op(&c->sec_body, SpvOpBranchConditional, 4);
+            spv_put(&c->sec_body, cond); spv_put(&c->sec_body, taken_label); spv_put(&c->sec_body, fall_label);
+
+            spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, fall_label);
+            emit_cfg_forward_blocks(c, cfg, b + 1, taken, depth + 1, true);
+            spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, join);
+            if (taken < end)
+            {
+                spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, taken_label);
+                emit_cfg_forward_blocks(c, cfg, taken, end, depth + 1, true);
+                spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, join);
+            }
+            spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, join);
+            if (outer) emit_cfg_end_guard(c, outer);
+            if (guaranteed) next_join = end;
+            b = end;
+            continue;
+        }
 
         emit_cfg_guarded_block(c, cfg, b, guaranteed);
         if (guaranteed)
             next_join = cfg->forward ? cfg->forward[b].postdom : hi;
 
         ++b;
-        if (end > b && end <= hi && depth < 16)
+        if (!taken && end > b && end <= hi && depth < 16)
         {
             UINT32 guard_end = emit_cfg_pc_guard(c, b);
             emit_cfg_forward_blocks(c, cfg, b, end, depth + 1, true);
@@ -15012,7 +15069,7 @@ static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
                 {
                     c->cur_block_guaranteed = true;
                     c->cur_block_deferred_barrier = false;
-                    emit_cfg_block(c, cfg, L);
+                    emit_cfg_block(c, cfg, L, false);
                 }
             }
             else if (header_entry)
@@ -15555,7 +15612,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
         cfg.bb_in_vcode = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)num_bbs * 4u * sizeof(UINT64));
         cfg.bb_reached = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)num_bbs * sizeof(bool));
         cfg.forward = (compute_forward || prog->stage == XS_STAGE_PS || (!num_bes && prog->stage == XS_STAGE_MS && !c->lds_var))
-                ? cfg_find_forward_regions(&cfg) : NULL;
+                ? cfg_find_forward_regions(&cfg, compute_forward && !c->w64_folded && !c->diag_on) : NULL;
         if (cfg.bb_in_prov && cfg.bb_reached)
             compute_cfg_provenance(c, &cfg);
 

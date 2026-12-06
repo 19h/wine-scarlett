@@ -164,16 +164,19 @@ static inline UINT32 xs_vai_hash(UINT64 page, UINT32 bits)
 
 static bool xs_vai_ensure(struct xs_va_index *ix)
 {
+    UINT32 *small_heads, *large_heads;
+
     if (ix->small_heads) return true;
-    ix->small_heads = VirtualAlloc(NULL, sizeof(UINT32) << XS_VAI_SMALL_BITS, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    ix->large_heads = VirtualAlloc(NULL, sizeof(UINT32) << XS_VAI_LARGE_BITS, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!ix->small_heads || !ix->large_heads)
+    small_heads = VirtualAlloc(NULL, sizeof(UINT32) << XS_VAI_SMALL_BITS, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    large_heads = VirtualAlloc(NULL, sizeof(UINT32) << XS_VAI_LARGE_BITS, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!small_heads || !large_heads)
     {
-        if (ix->small_heads) VirtualFree(ix->small_heads, 0, MEM_RELEASE);
-        if (ix->large_heads) VirtualFree(ix->large_heads, 0, MEM_RELEASE);
-        ix->small_heads = ix->large_heads = NULL;
+        if (small_heads) VirtualFree(small_heads, 0, MEM_RELEASE);
+        if (large_heads) VirtualFree(large_heads, 0, MEM_RELEASE);
         return false;
     }
+    ix->large_heads = large_heads;
+    __atomic_store_n(&ix->small_heads, small_heads, __ATOMIC_RELEASE);
     return true;
 }
 
@@ -193,13 +196,10 @@ static UINT32 xs_vai_alloc_ent(struct xs_va_index *ix)
         /* The old array stays allocated: a lockless reader may still be walking it. The growth doubles, so
          * what is kept is less than the live array. */
         if (ix->ents) memcpy(n, ix->ents, (SIZE_T)ix->ent_count * sizeof(*n));
-        /* readers that see the new array must also see its contents */
-        MemoryBarrier();
-        ix->ent_cap = 0;
-        MemoryBarrier();
-        ix->ents = n;
-        MemoryBarrier();
-        ix->ent_cap = nc;
+        /* Readers take capacity first. An old capacity also bounds the
+         * new array, whose initialized prefix is published with it. */
+        __atomic_store_n(&ix->ents, n, __ATOMIC_RELEASE);
+        __atomic_store_n(&ix->ent_cap, nc, __ATOMIC_RELEASE);
         if (!ix->ent_count) ix->ent_count = 1; /* slot 0 is the chain terminator */
     }
     return ix->ent_count++;
@@ -218,6 +218,9 @@ static void xs_vai_begin_change(struct xs_va_index *ix, struct xs_va_history *hi
 {
     UINT64 generation = (UINT64)InterlockedIncrement64(&ix->change) + 1;
 
+    /* A reader that sees any rewritten chain field must also see that
+     * the sequence advanced before the write. */
+    __atomic_thread_fence(__ATOMIC_RELEASE);
     if (history)
     {
         struct xs_va_range *range = &history->recent[(generation / 2) % XS_VA_HISTORY_SIZE];
@@ -248,12 +251,12 @@ static bool xs_vai_insert(struct xs_va_index *ix, UINT64 base, UINT64 size, stru
             ok = false;
             break;
         }
-        ix->ents[e].base = base;
-        ix->ents[e].size = size;
-        ix->ents[e].res = res;
-        ix->ents[e].seq = seq;
-        ix->ents[e].next = *head;
-        *head = e;
+        __atomic_store_n(&ix->ents[e].base, base, __ATOMIC_RELAXED);
+        __atomic_store_n(&ix->ents[e].size, size, __ATOMIC_RELAXED);
+        __atomic_store_n(&ix->ents[e].res, res, __ATOMIC_RELAXED);
+        __atomic_store_n(&ix->ents[e].seq, seq, __ATOMIC_RELAXED);
+        __atomic_store_n(&ix->ents[e].next, *head, __ATOMIC_RELAXED);
+        __atomic_store_n(head, e, __ATOMIC_RELAXED);
     }
     InterlockedIncrement64(&ix->change);
     return ok;
@@ -272,9 +275,9 @@ static void xs_vai_remove(struct xs_va_index *ix, UINT64 base, UINT64 size, stru
         {
             if (ix->ents[e].res == res && ix->ents[e].seq == seq)
             {
-                *link = ix->ents[e].next;
-                ix->ents[e].next = ix->free_head;
-                ix->ents[e].res = NULL;
+                __atomic_store_n(link, ix->ents[e].next, __ATOMIC_RELAXED);
+                __atomic_store_n(&ix->ents[e].next, ix->free_head, __ATOMIC_RELAXED);
+                __atomic_store_n(&ix->ents[e].res, NULL, __ATOMIC_RELAXED);
                 ix->free_head = e;
                 break;
             }
@@ -329,19 +332,20 @@ bool xs_va_compare_history(const struct xs_device *dev, const struct xs_va_range
  * change count). Only the exact address: another address in the same range can have a newer range of its own. */
 struct xs_vai_cache_ent
 {
-    const struct xs_va_index *ix;
+    UINT64 device_id;
     LONG64 change;
     UINT64 va, offset;
     struct xs_resource *res;
 };
 static __thread struct xs_vai_cache_ent xs_vai_cache[64];
 
-static bool xs_vai_find_lockless(struct xs_va_index *ix, UINT64 va, UINT64 *offset_out, struct xs_resource **out)
+static bool xs_vai_find_lockless(const struct xs_device *dev, UINT64 va, UINT64 *offset_out, struct xs_resource **out)
 {
+    const struct xs_va_index *ix = &dev->va_index;
     struct xs_vai_cache_ent *ce = &xs_vai_cache[(UINT32)((va * 0x9e3779b97f4a7c15ull) >> 58)];
     UINT32 attempt;
 
-    if (ce->ix == ix && ce->va == va && ce->change == ReadAcquire64(&ix->change))
+    if (ce->device_id == dev->stage_device_id && ce->va == va && ce->change == ReadAcquire64(&ix->change))
     {
         if (ce->res && offset_out) *offset_out = ce->offset;
         *out = ce->res;
@@ -350,62 +354,64 @@ static bool xs_vai_find_lockless(struct xs_va_index *ix, UINT64 va, UINT64 *offs
 
     for (attempt = 0; attempt < 4; ++attempt)
     {
-        const struct xs_va_index_ent *ents, *best = NULL;
+        const struct xs_va_index_ent *ents;
+        const UINT32 *small_heads;
         UINT32 heads[3], k, e, cap, steps = 0;
-        UINT64 best_off = 0;
+        UINT64 best_off = 0, best_seq = 0;
         struct xs_resource *res = NULL;
         LONG64 before = ReadAcquire64(&ix->change);
         bool torn = false;
 
         if (before & 1) { YieldProcessor(); continue; }
-        if (!ix->small_heads) return false;
-        /* the capacity first: a grown array is published before its capacity (xs_vai_alloc_ent) */
-        cap = *(volatile const UINT32 *)&ix->ent_cap;
-        MemoryBarrier();
-        ents = *(struct xs_va_index_ent *const volatile *)&ix->ents;
-        if (!cap || !ents) continue;
-        heads[0] = ReadNoFence((const LONG *)&ix->small_heads[xs_vai_hash(va >> 16, XS_VAI_SMALL_BITS)]);
+        if (!(small_heads = __atomic_load_n(&ix->small_heads, __ATOMIC_ACQUIRE))) return false;
+        heads[0] = ReadNoFence((const LONG *)&small_heads[xs_vai_hash(va >> 16, XS_VAI_SMALL_BITS)]);
         heads[1] = ReadNoFence((const LONG *)&ix->large_heads[xs_vai_hash(va >> 24, XS_VAI_LARGE_BITS)]);
         heads[2] = ReadNoFence((const LONG *)&ix->huge_head);
+        /* An empty lookup does not need the backing array. The capacity
+         * and pointer each acquire their publication on the nonempty path. */
+        cap = (heads[0] || heads[1] || heads[2]) ? __atomic_load_n(&ix->ent_cap, __ATOMIC_ACQUIRE) : 0;
+        ents = cap ? __atomic_load_n(&ix->ents, __ATOMIC_ACQUIRE) : NULL;
         for (k = 0; k < 3 && !torn; ++k)
-            for (e = heads[k]; e; e = ((volatile const struct xs_va_index_ent *)ents)[e].next)
+            for (e = heads[k]; e; e = __atomic_load_n(&ents[e].next, __ATOMIC_RELAXED))
             {
-                const volatile struct xs_va_index_ent *n;
+                const struct xs_va_index_ent *n;
                 UINT64 base, size, seq;
                 if (e >= cap || ++steps > 65536) { torn = true; break; }
-                n = (const volatile struct xs_va_index_ent *)&ents[e];
-                base = n->base;
-                size = n->size;
-                seq = n->seq;
-                if (va - base < size && (!best || seq > best->seq))
+                n = &ents[e];
+                base = __atomic_load_n(&n->base, __ATOMIC_RELAXED);
+                size = __atomic_load_n(&n->size, __ATOMIC_RELAXED);
+                seq = __atomic_load_n(&n->seq, __ATOMIC_RELAXED);
+                if (va - base < size && (!res || seq > best_seq))
                 {
-                    best = (const struct xs_va_index_ent *)n;
-                    res = n->res;
+                    res = __atomic_load_n(&n->res, __ATOMIC_RELAXED);
+                    best_seq = seq;
                     best_off = va - base;
                 }
             }
-        MemoryBarrier();
-        if (torn || ReadAcquire64(&ix->change) != before) continue;
-        if (best && offset_out) *offset_out = best_off;
+        /* All chain loads must precede the final sequence load. */
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (torn || ReadNoFence64(&ix->change) != before) continue;
+        if (res && offset_out) *offset_out = best_off;
         *out = res;
-        ce->ix = ix;
+        ce->device_id = dev->stage_device_id;
         ce->change = before;
         ce->va = va;
         ce->offset = best_off;
-        ce->res = best ? res : NULL;
+        ce->res = res;
         return true;
     }
     return false;
 }
 
 /* Newest registered range containing va (shared lock only). */
-static struct xs_resource *xs_vai_find(struct xs_va_index *ix, UINT64 va, UINT64 *offset_out)
+static struct xs_resource *xs_vai_find(struct xs_device *dev, UINT64 va, UINT64 *offset_out)
 {
+    struct xs_va_index *ix = &dev->va_index;
     const struct xs_va_index_ent *best = NULL;
     struct xs_resource *res = NULL;
     UINT32 heads[3], k, e;
 
-    if (xs_vai_find_lockless(ix, va, offset_out, &res)) return res;
+    if (xs_vai_find_lockless(dev, va, offset_out, &res)) return res;
     AcquireSRWLockShared(&ix->lock);
     if (ix->small_heads)
     {
@@ -569,7 +575,7 @@ struct xs_resource *xs_va_lookup(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRES
 {
     if (!dev || !va) return NULL;
     /* Newest registration wins, so aliased placed resources resolve to the most recently created view */
-    return xs_vai_find(&dev->va_index, va, offset_out);
+    return xs_vai_find(dev, va, offset_out);
 }
 
 typedef LONG (WINAPI *xs_direct_graphics_call)(ULONG, void *, ULONG, void *, ULONG);

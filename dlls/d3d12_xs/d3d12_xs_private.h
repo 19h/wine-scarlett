@@ -978,6 +978,9 @@ struct xs_device
         bool add;
     } placed_watch_changes[16]; /* dev->lock, applied after the borrowed scan */
     UINT32 placed_watch_change_count;
+    ID3D12RootSignature *indirect_initializer_rs;
+    ID3D12PipelineState *indirect_initializer_pso;
+    bool indirect_initializer_enabled, indirect_initializer_attempted;
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);
@@ -1304,6 +1307,7 @@ struct xs_pso
     ID3D12PipelineState             *mesh_merge_pso;
     ID3D12PipelineState             *compute_batch_pso;
     bool                             volatile_buffer_clear;
+    bool                             indirect_initializer;
 };
 C_ASSERT(offsetof(struct xs_pso, m_Packet) == 0x10);
 
@@ -1564,7 +1568,7 @@ struct xs_cmd_list
         const struct xs_pso *pso;
         UINT groups, dispatches;
     } compute_batch;
-    UINT64                       compute_batch_tables;
+    UINT64                       compute_paged_tables; /* tables of the currently bound paged resource heap */
     UINT64                       noted_mirror_tables[4]; /* table certificates already recorded on this list */
     struct xs_host_list         *host_recording; /* owns host_cl */
     struct xs_indirect_source   indirect_recent_sources[2];
@@ -1857,6 +1861,7 @@ ID3D12PipelineState *xs_pso_materialize_rect(struct xs_pso *pso);
 ID3D12PipelineState *xs_pso_materialize_quad(struct xs_pso *pso, bool rect, UINT32 quad_mask);
 void xs_device_on_frame_present(struct xs_device *dev);
 bool xs_device_ensure_indirect_clamp(struct xs_device *dev);
+bool xs_device_ensure_indirect_initializer(struct xs_device *dev);
 bool xs_indirect_batch_enabled(void);
 bool xs_device_ensure_detile(struct xs_device *dev);
 ID3D12PipelineState *xs_device_get_depth_copy_pso(struct xs_device *dev, bool is_u16,

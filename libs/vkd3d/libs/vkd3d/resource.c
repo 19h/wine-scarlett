@@ -2438,15 +2438,23 @@ HRESULT d3d12_committed_resource_create(struct d3d12_device *device,
     return S_OK;
 }
 
+struct vkd3d_prepared_buffer
+{
+    struct d3d12_resource resource;
+    VkMemoryRequirements requirements;
+};
+
 static HRESULT vkd3d_bind_heap_memory(struct d3d12_device *device,
-        struct d3d12_resource *resource, struct d3d12_heap *heap, uint64_t heap_offset)
+        struct d3d12_resource *resource, struct d3d12_heap *heap, uint64_t heap_offset, uint64_t reserved_size)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     VkDevice vk_device = device->vk_device;
     VkMemoryRequirements requirements;
     VkResult vr;
 
-    if (d3d12_resource_is_buffer(resource))
+    if (resource->flags & VKD3D_RESOURCE_COMPACT_BUFFER)
+        requirements = CONTAINING_RECORD(resource, struct vkd3d_prepared_buffer, resource)->requirements;
+    else if (d3d12_resource_is_buffer(resource))
     {
         VK_CALL(vkGetBufferMemoryRequirements(vk_device, resource->u.vk_buffer, &requirements));
     }
@@ -2457,6 +2465,7 @@ static HRESULT vkd3d_bind_heap_memory(struct d3d12_device *device,
         heap_offset = align(heap_offset, requirements.alignment);
     }
 
+    if (reserved_size && requirements.size > reserved_size) return E_INVALIDARG;
     if (heap_offset > heap->desc.SizeInBytes || requirements.size > heap->desc.SizeInBytes - heap_offset)
     {
         WARN("Heap too small for the resource (offset %"PRIu64", resource size %"PRIu64", heap size %"PRIu64".\n",
@@ -2504,6 +2513,7 @@ static HRESULT vkd3d_bind_heap_memory(struct d3d12_device *device,
     return hresult_from_vk_result(vr);
 
 allocate_memory:
+    if (reserved_size) return DXGI_ERROR_UNSUPPORTED;
     FIXME("Allocating device memory.\n");
     return vkd3d_allocate_resource_memory(device, resource, &heap->desc.Properties, heap->desc.Flags);
 }
@@ -2519,7 +2529,7 @@ HRESULT d3d12_placed_resource_create(struct d3d12_device *device, struct d3d12_h
             desc, initial_state, optimized_clear_value, NULL, 0, 0, &object)))
         return hr;
 
-    if (FAILED(hr = vkd3d_bind_heap_memory(device, object, heap, heap_offset)))
+    if (FAILED(hr = vkd3d_bind_heap_memory(device, object, heap, heap_offset, 0)))
     {
         d3d12_resource_Release(&object->ID3D12Resource2_iface);
         return hr;
@@ -2530,6 +2540,70 @@ HRESULT d3d12_placed_resource_create(struct d3d12_device *device, struct d3d12_h
     *resource = object;
 
     return S_OK;
+}
+
+HRESULT vkd3d_prepare_compact_buffer(ID3D12Device *iface, const D3D12_RESOURCE_DESC *desc,
+        D3D12_RESOURCE_STATES state, D3D12_RESOURCE_ALLOCATION_INFO *info, ID3D12Resource **out)
+{
+    static const D3D12_HEAP_PROPERTIES heap_properties = {D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1};
+    VkMemoryDedicatedRequirements dedicated = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
+    VkMemoryRequirements2 requirements = {VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &dedicated};
+    VkBufferMemoryRequirementsInfo2 query = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2};
+    const struct vkd3d_vk_device_procs *vk_procs;
+    D3D12_RESOURCE_DESC1 desc1;
+    struct vkd3d_prepared_buffer *buffer;
+    struct d3d12_device *device;
+    HRESULT hr;
+
+    if (!out || !info) return E_INVALIDARG;
+    *out = NULL;
+    if (!iface || !desc || desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) return E_INVALIDARG;
+    device = unsafe_impl_from_ID3D12Device9((ID3D12Device9 *)iface);
+    if (!device->vk_info.KHR_dedicated_allocation) return DXGI_ERROR_UNSUPPORTED;
+
+    d3d12_resource_desc1_from_desc(&desc1, desc);
+    if (!(buffer = vkd3d_calloc(1, sizeof(*buffer)))) return E_OUTOFMEMORY;
+    if (FAILED(hr = d3d12_resource_init(&buffer->resource, device, &heap_properties,
+            D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, &desc1, state, NULL, 0)))
+    {
+        vkd3d_free(buffer);
+        return hr;
+    }
+
+    vk_procs = &device->vk_procs;
+    query.buffer = buffer->resource.u.vk_buffer;
+    VK_CALL(vkGetBufferMemoryRequirements2KHR(device->vk_device, &query, &requirements));
+    if (dedicated.requiresDedicatedAllocation)
+    {
+        d3d12_resource_Release(&buffer->resource.ID3D12Resource2_iface);
+        return DXGI_ERROR_UNSUPPORTED;
+    }
+
+    buffer->requirements = requirements.memoryRequirements;
+    info->SizeInBytes = buffer->requirements.size;
+    info->Alignment = buffer->requirements.alignment;
+    buffer->resource.flags |= VKD3D_RESOURCE_COMPACT_BUFFER;
+    *out = (ID3D12Resource *)&buffer->resource.ID3D12Resource2_iface;
+    return S_OK;
+}
+
+HRESULT vkd3d_bind_compact_buffer(ID3D12Resource *iface, ID3D12Heap *heap_iface,
+        uint64_t offset, uint64_t reserved_size)
+{
+    struct d3d12_resource *resource;
+    struct d3d12_heap *heap;
+
+    if (!iface || iface->lpVtbl != (const ID3D12ResourceVtbl *)&d3d12_resource_vtbl
+            || !heap_iface || heap_iface->lpVtbl != &d3d12_heap_vtbl || !reserved_size)
+        return E_INVALIDARG;
+    resource = impl_from_ID3D12Resource(iface);
+    heap = impl_from_ID3D12Heap(heap_iface);
+    if (!(resource->flags & VKD3D_RESOURCE_COMPACT_BUFFER) || resource->heap
+            || resource->device != heap->device || heap->is_private
+            || heap->desc.Properties.Type != D3D12_HEAP_TYPE_DEFAULT
+            || (heap->desc.Flags & D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS) != D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS)
+        return E_INVALIDARG;
+    return vkd3d_bind_heap_memory(resource->device, resource, heap, offset, reserved_size);
 }
 
 HRESULT d3d12_reserved_resource_create(struct d3d12_device *device,

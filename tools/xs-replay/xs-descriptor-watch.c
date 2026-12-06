@@ -778,17 +778,31 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     QueryPerformanceCounter(&after);
     if (small_shadows)
     {
-        unsigned int separate = 0;
+        const struct xs_mem_pool *pool = &device->mem_pools[1];
+        unsigned int compact = 0, separate = 0, spills = 0, local_blocks = 0, system_blocks = 0;
+        UINT64 bytes = 0;
 
         for (i = 0; i < count; ++i)
         {
             MEMORY_BASIC_INFORMATION mbi;
+            const struct xs_resource *res = resources[i];
 
-            EXPECT(resources[i]->uav_buf_shadow && VirtualQuery(resources[i]->uav_buf_shadow, &mbi, sizeof(mbi)));
-            separate += resources[i]->uav_buf_shadow == mbi.AllocationBase;
+            EXPECT(res->uav_buf_shadow && VirtualQuery(res->uav_buf_shadow, &mbi, sizeof(mbi)));
+            separate += res->uav_buf_shadow == mbi.AllocationBase;
+            compact += res->host_is_pooled && res->host_pool_size < D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+            spills += res->host_in_sysmem;
+            if (res->host_is_pooled) bytes += res->host_pool_size;
+        }
+        for (i = 0; i < pool->block_count; ++i)
+        {
+            if (!pool->blocks[i].heap) continue;
+            if (pool->blocks[i].sysmem) ++system_blocks;
+            else ++local_blocks;
         }
         printf("%u small placed buffers created in %.3f ms, %u separate shadow reservations\n", count,
                 1000.0 * (after.QuadPart - before.QuadPart) / frequency.QuadPart, separate);
+        printf("%u compact buffers, %llu pooled bytes, %u local and %u system blocks, %u committed spills\n",
+                compact, (unsigned long long)bytes, local_blocks, system_blocks, spills);
     }
     copy_desc.Width = (publish ? count : separated ? SAMPLES : 2) * sizeof(*actual);
     CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &readback, 0, &copy_desc,

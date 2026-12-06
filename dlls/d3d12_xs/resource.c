@@ -357,18 +357,10 @@ static bool xs_vai_find_lockless(const struct xs_device *dev, UINT64 va, UINT64 
         UINT64 current = ReadAcquire64(&ix->change);
         bool valid = current == (UINT64)ce->change;
 
-        if (!valid && !(current & 1) && current > (UINT64)ce->change)
+        if (!valid && xs_va_region_unchanged(dev, va, ce->change, current))
         {
-            const struct xs_va_history *history = &dev->va_history;
-            UINT64 region = (va >> XS_VA_REGION_SHIFT) % XS_VA_REGION_COUNT;
-
-            if (__atomic_load_n(&history->regions[region], __ATOMIC_RELAXED) <= (UINT64)ce->change
-                    && __atomic_load_n(&history->wide_change, __ATOMIC_RELAXED) <= (UINT64)ce->change)
-            {
-                __atomic_thread_fence(__ATOMIC_ACQUIRE);
-                valid = current == ReadNoFence64(&ix->change);
-                if (valid) ce->change = current;
-            }
+            ce->change = current;
+            valid = true;
         }
         if (valid)
         {

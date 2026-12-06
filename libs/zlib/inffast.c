@@ -268,6 +268,28 @@ void ZLIB_INTERNAL inflate_fast(z_streamp strm, unsigned start) {
                 else {
                     from = out - dist;          /* copy direct from output */
 #ifdef WINE_INFLATE_WIDE_REFILL
+                    if (len <= 32 && dist >= len) {
+                        /* The whole match is already available. Copy the
+                           head and tail without touching bytes outside it. */
+                        if (len >= 16) {
+                            __builtin_memcpy(out, from, 16);
+                            __builtin_memcpy(out + len - 16, from + len - 16, 16);
+                        }
+                        else if (len >= 8) {
+                            __builtin_memcpy(out, from, 8);
+                            __builtin_memcpy(out + len - 8, from + len - 8, 8);
+                        }
+                        else if (len >= 4) {
+                            __builtin_memcpy(out, from, 4);
+                            __builtin_memcpy(out + len - 4, from + len - 4, 4);
+                        }
+                        else {
+                            __builtin_memcpy(out, from, 2);
+                            out[2] = from[2];
+                        }
+                        out += len;
+                        continue;
+                    }
                     /* Wide copies are disjoint when the distance reaches the
                        copy width. Each copy can feed the next one. */
                     if (dist >= 16) {

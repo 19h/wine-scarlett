@@ -224,12 +224,15 @@ static void xs_vai_begin_change(struct xs_va_index *ix, struct xs_va_history *hi
     if (history)
     {
         struct xs_va_range *range = &history->recent[(generation / 2) % XS_VA_HISTORY_SIZE];
-        UINT64 end = base + min(size - 1, ~(UINT64)0 - base);
+        bool wraps = size - 1 > ~(UINT64)0 - base;
+        UINT64 end = wraps ? ~(UINT64)0 : base + (size - 1);
         UINT64 first = base >> XS_VA_REGION_SHIFT, last = end >> XS_VA_REGION_SHIFT;
 
-        __atomic_store_n(&range->first, base, __ATOMIC_RELAXED);
+        /* A wrapped interval has two pieces. Invalidate conservatively
+         * for consumers that represent one mutation with one interval. */
+        __atomic_store_n(&range->first, wraps ? 0 : base, __ATOMIC_RELAXED);
         __atomic_store_n(&range->last, end, __ATOMIC_RELAXED);
-        if (last - first >= XS_VA_REGION_LIMIT)
+        if (wraps || last - first >= XS_VA_REGION_LIMIT)
             __atomic_store_n(&history->wide_change, generation, __ATOMIC_RELAXED);
         else for (; first <= last; ++first)
             __atomic_store_n(&history->regions[first % XS_VA_REGION_COUNT], generation, __ATOMIC_RELAXED);
@@ -330,7 +333,9 @@ bool xs_va_compare_history(const struct xs_device *dev, const struct xs_va_range
  * the lock is taken. ents is never freed while the index lives (see xs_vai_alloc_ent). */
 /* All addresses in a 64 KiB cell search the same three chains. The nearest
  * range boundaries delimit the part of the cell with the same winners,
- * including holes. The index sequence also covers changes to the chains. */
+ * including holes. The per-region history can extend that proof across
+ * index changes outside the region containing the cell. */
+C_ASSERT(XS_VA_REGION_SHIFT >= 16);
 struct xs_vai_cache_ent
 {
     UINT64 device_id;
@@ -347,12 +352,30 @@ static bool xs_vai_find_lockless(const struct xs_device *dev, UINT64 va, UINT64 
     struct xs_vai_cache_ent *ce = &xs_vai_cache[xs_vai_hash(cell, 6)];
     UINT32 attempt;
 
-    if (ce->device_id == dev->stage_device_id && va >= ce->first && va <= ce->last
-            && ce->change == ReadAcquire64(&ix->change))
+    if (ce->device_id == dev->stage_device_id && va >= ce->first && va <= ce->last)
     {
-        if (ce->res && offset_out) *offset_out = va - ce->base;
-        *out = ce->res;
-        return true;
+        UINT64 current = ReadAcquire64(&ix->change);
+        bool valid = current == (UINT64)ce->change;
+
+        if (!valid && !(current & 1) && current > (UINT64)ce->change)
+        {
+            const struct xs_va_history *history = &dev->va_history;
+            UINT64 region = (va >> XS_VA_REGION_SHIFT) % XS_VA_REGION_COUNT;
+
+            if (__atomic_load_n(&history->regions[region], __ATOMIC_RELAXED) <= (UINT64)ce->change
+                    && __atomic_load_n(&history->wide_change, __ATOMIC_RELAXED) <= (UINT64)ce->change)
+            {
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                valid = current == ReadNoFence64(&ix->change);
+                if (valid) ce->change = current;
+            }
+        }
+        if (valid)
+        {
+            if (ce->res && offset_out) *offset_out = va - ce->base;
+            *out = ce->res;
+            return true;
+        }
     }
 
     for (attempt = 0; attempt < 4; ++attempt)

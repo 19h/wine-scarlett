@@ -380,6 +380,8 @@ struct spv_ctx
     UINT32 compute_batch_group_id[3];
     UINT32 draw_index, draw_index_var, draw_index_pointer;
     UINT32 draw_record_base, draw_record_image, draw_record_words[64];
+    UINT32 draw_record_address, draw_record_pointer, draw_root_pointer;
+    UINT32 t_physical_words, t_physical_word;
     UINT32 compute_batch_ubo, t_ptr_compute_batch_vec;
     UINT32 draw_root_image, draw_root_size, draw_root_offset;
     bool draw_record_invalid;
@@ -3100,6 +3102,74 @@ static UINT32 ensure_push_constants(struct spv_ctx *c, UINT32 min_dwords)
     return c->var_pc;
 }
 
+static UINT32 emit_push_constant_u32(struct spv_ctx *c, UINT32 word_idx)
+{
+    UINT32 ptr, c0, cidx;
+
+    c0 = const_u32(c, 0);
+    cidx = const_u32(c, word_idx);
+    ptr = alloc_id(c);
+    spv_op(&c->sec_body, SpvOpAccessChain, 6);
+    spv_put(&c->sec_body, c->t_ptr_pc_u32); spv_put(&c->sec_body, ptr);
+    spv_put(&c->sec_body, c->var_pc); spv_put(&c->sec_body, c0);
+    spv_put(&c->sec_body, cidx);
+    return emit_load(c, c->t_u32, ptr);
+}
+
+static UINT32 emit_pack_u32_n(struct spv_ctx *c, const UINT32 *vals, UINT32 n);
+
+static UINT32 emit_physical_words_pointer(struct spv_ctx *c, UINT32 address)
+{
+    if (!c->t_physical_words)
+    {
+        UINT32 array = alloc_id(c), block = alloc_id(c);
+
+        spv_op(&c->sec_types, SpvOpTypeRuntimeArray, 3);
+        spv_put(&c->sec_types, array); spv_put(&c->sec_types, c->t_u32);
+        add_decor1(c, array, SpvDecorationArrayStride, 4);
+        spv_op(&c->sec_types, SpvOpTypeStruct, 3);
+        spv_put(&c->sec_types, block); spv_put(&c->sec_types, array);
+        add_decor(c, block, SpvDecorationBlock);
+        add_mem_decor1(c, block, 0, SpvDecorationOffset, 0);
+        spv_op(&c->sec_decor, SpvOpMemberDecorate, 4);
+        spv_put(&c->sec_decor, block); spv_put(&c->sec_decor, 0); spv_put(&c->sec_decor, SpvDecorationNonWritable);
+
+        c->t_physical_words = alloc_id(c);
+        spv_op(&c->sec_types, SpvOpTypePointer, 4);
+        spv_put(&c->sec_types, c->t_physical_words);
+        spv_put(&c->sec_types, SpvStorageClassPhysicalStorageBuffer); spv_put(&c->sec_types, block);
+        c->t_physical_word = alloc_id(c);
+        spv_op(&c->sec_types, SpvOpTypePointer, 4);
+        spv_put(&c->sec_types, c->t_physical_word);
+        spv_put(&c->sec_types, SpvStorageClassPhysicalStorageBuffer); spv_put(&c->sec_types, c->t_u32);
+    }
+    return emit_bitcast(c, c->t_physical_words, address);
+}
+
+static UINT32 emit_physical_word_load(struct spv_ctx *c, UINT32 words, UINT32 index)
+{
+    UINT32 ptr = alloc_id(c), value = alloc_id(c);
+
+    spv_op(&c->sec_body, SpvOpAccessChain, 6);
+    spv_put(&c->sec_body, c->t_physical_word); spv_put(&c->sec_body, ptr);
+    spv_put(&c->sec_body, words); spv_put(&c->sec_body, const_u32(c, 0)); spv_put(&c->sec_body, index);
+    spv_op(&c->sec_body, SpvOpLoad, 6);
+    spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, value);
+    spv_put(&c->sec_body, ptr); spv_put(&c->sec_body, SpvMemoryAccessAlignedMask); spv_put(&c->sec_body, 4);
+    return value;
+}
+
+static void init_draw_record_address(struct spv_ctx *c)
+{
+    UINT32 words[2], offset = c->mesh_batch->address_offset / 4;
+
+    ensure_push_constants(c, offset + ARRAY_SIZE(words));
+    words[0] = emit_push_constant_u32(c, offset);
+    words[1] = emit_push_constant_u32(c, offset + 1);
+    c->draw_record_address = emit_pack_u32_n(c, words, ARRAY_SIZE(words));
+    c->draw_record_pointer = emit_physical_words_pointer(c, c->draw_record_address);
+}
+
 static void init_draw_record_image(struct spv_ctx *c)
 {
     UINT32 var;
@@ -3156,6 +3226,16 @@ static UINT32 load_draw_record_word(struct spv_ctx *c, UINT32 word_idx)
         for (i = 0; i < 4; ++i)
             c->draw_record_words[first + i] = emit_extract(c, c->t_u32, vec, i);
     }
+    else if (c->mesh_batch && c->mesh_batch->addresses)
+    {
+        if (!c->draw_record_pointer)
+        {
+            init_draw_record_address(c);
+            c->draw_record_base = emit_binop(c, SpvOpIMul, c->t_u32, c->draw_index, const_u32(c, dwords));
+        }
+        offset = emit_binop(c, SpvOpIAdd, c->t_u32, c->draw_record_base, const_u32(c, word_idx));
+        c->draw_record_words[word_idx] = emit_physical_word_load(c, c->draw_record_pointer, offset);
+    }
     else
     {
         if (!c->draw_record_image)
@@ -3173,20 +3253,9 @@ static UINT32 load_draw_record_word(struct spv_ctx *c, UINT32 word_idx)
 
 static UINT32 load_pc_u32(struct spv_ctx *c, UINT32 word_idx)
 {
-    UINT32 ptr, c0, cidx;
-
     if (c->mesh_batch || c->compute_batch_dwords) return load_draw_record_word(c, word_idx);
     ensure_push_constants(c, word_idx + 1);
-    c0 = const_u32(c, 0);
-    cidx = const_u32(c, word_idx);
-    ptr = alloc_id(c);
-    spv_op(&c->sec_body, SpvOpAccessChain, 6);
-    spv_put(&c->sec_body, c->t_ptr_pc_u32);
-    spv_put(&c->sec_body, ptr);
-    spv_put(&c->sec_body, c->var_pc);
-    spv_put(&c->sec_body, c0);
-    spv_put(&c->sec_body, cidx);
-    return emit_load(c, c->t_u32, ptr);
+    return emit_push_constant_u32(c, word_idx);
 }
 
 static UINT32 get_root_var(struct spv_ctx *c, UINT32 binding, UINT32 type_kind)
@@ -3240,10 +3309,47 @@ static UINT32 get_root_var(struct spv_ctx *c, UINT32 binding, UINT32 type_kind)
     return var_id;
 }
 
+static UINT32 load_draw_root_address(struct spv_ctx *c, UINT32 index)
+{
+    UINT32 in_bounds, word, zero = const_u32(c, 0);
+
+    if (c->mesh_batch->record_dwords < WINE_D3D12_MESH_BATCH_ADDRESS_DWORDS)
+    {
+        c->draw_record_invalid = true;
+        return zero;
+    }
+    if (!c->draw_root_pointer)
+    {
+        UINT32 first = c->mesh_batch->record_dwords - WINE_D3D12_MESH_BATCH_ADDRESS_DWORDS;
+        UINT32 words[2], address, nonempty;
+        struct spv_buf saved;
+
+        words[0] = load_draw_record_word(c, first);
+        words[1] = load_draw_record_word(c, first + 1);
+        c->draw_root_size = load_draw_record_word(c, first + 2);
+        saved = c->sec_body;
+        c->sec_body = c->sec_draw_record;
+        address = emit_pack_u32_n(c, words, ARRAY_SIZE(words));
+        nonempty = emit_binop(c, SpvOpINotEqual, c->t_bool, c->draw_root_size, zero);
+        /* An empty descriptor uses a live record word for the clamped load. */
+        address = emit_triop(c, SpvOpSelect, c->t_v2u32, nonempty, address, c->draw_record_address);
+        c->draw_root_pointer = emit_physical_words_pointer(c, address);
+        c->sec_draw_record = c->sec_body;
+        c->sec_body = saved;
+    }
+
+    index = emit_bitcast(c, c->t_u32, index);
+    in_bounds = emit_binop(c, SpvOpULessThan, c->t_bool, index, c->draw_root_size);
+    index = emit_triop(c, SpvOpSelect, c->t_u32, in_bounds, index, zero);
+    word = emit_physical_word_load(c, c->draw_root_pointer, index);
+    return emit_triop(c, SpvOpSelect, c->t_u32, in_bounds, word, zero);
+}
+
 static UINT32 load_draw_root_srv(struct spv_ctx *c, UINT32 index)
 {
     UINT32 in_bounds, texel;
 
+    if (c->mesh_batch->addresses) return load_draw_root_address(c, index);
     if (!c->draw_root_image)
     {
         UINT32 length = const_u32(c, WINE_D3D12_MESH_BATCH_VIEW_COUNT);
@@ -15453,7 +15559,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
     if (batch && (!rs || prog->is_pc_dxbc || prog->is_raw_spirv || (prog->stage != XS_STAGE_MS && prog->stage != XS_STAGE_PS)
             || (batch->index_location >= XS_MAX_SIG_ELEMS
                 && (prog->stage != XS_STAGE_MS || batch->index_location != UINT_MAX))
-            || batch->descriptor_set != rs->vk_set_count + 3
+            || (batch->addresses ? batch->address_offset % sizeof(UINT32) : batch->descriptor_set != rs->vk_set_count + 3)
             || !batch->record_dwords || batch->record_dwords > ARRAY_SIZE(c->draw_record_words)))
         return false;
 
@@ -15933,6 +16039,8 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
         add_cap(c, SpvCapabilityFragmentBarycentricKHR);
     if (prog->stage == XS_STAGE_PS && c->var_primitive_probe)
         add_cap(c, SpvCapabilityGeometry);
+    if (c->t_physical_words)
+        add_cap(c, SpvCapabilityPhysicalStorageBufferAddresses);
 
     if (c->t_u64)
     {
@@ -15950,6 +16058,8 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
         add_ext(c, "SPV_EXT_descriptor_indexing");
     if (prog->stage == XS_STAGE_MS || batch)
         add_ext(c, "SPV_EXT_mesh_shader");
+    if (c->t_physical_words)
+        add_ext(c, "SPV_KHR_physical_storage_buffer");
     if (prog->stage == XS_STAGE_MS)
     {
         /* SPIR-V 1.4 requires all statically referenced global variables in OpEntryPoint */
@@ -15997,7 +16107,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
     /* Emit ExtInstImport, MemoryModel, EntryPoint, ExecutionModes */
     spv_op_str(&c->sec_entry, SpvOpExtInstImport, 1, &c->glsl_ext_id, "GLSL.std.450");
     spv_op(&c->sec_entry, SpvOpMemoryModel, 3);
-    spv_put(&c->sec_entry, SpvAddressingModelLogical);
+    spv_put(&c->sec_entry, c->t_physical_words ? SpvAddressingModelPhysicalStorageBuffer64 : SpvAddressingModelLogical);
     spv_put(&c->sec_entry, SpvMemoryModelGLSL450);
 
     {

@@ -35,10 +35,15 @@ int __cdecl main(int argc, char **argv)
     bool ordinary = argc == 4 && !strcmp(argv[3], "--ordinary");
     bool shared_guest = argc == 4 && !strcmp(argv[3], "--shared-guest-records");
     bool shared_table = argc == 4 && !strcmp(argv[3], "--shared-table-records");
-    bool guest = shared_guest || (argc == 4 && !strcmp(argv[3], "--guest-records"));
-    bool table = shared_table || (argc == 4 && !strcmp(argv[3], "--table-records"));
-    const struct xs_mesh_batch_shader batch = {5, 15, (table ? 5 : guest ? 4 : 2) + (shared_guest || shared_table),
-            shared_guest || shared_table};
+    bool address_guest = argc == 4 && !strcmp(argv[3], "--address-guest-records");
+    bool address_table = argc == 4 && !strcmp(argv[3], "--address-table-records");
+    bool addresses = address_guest || address_table;
+    bool guest = shared_guest || address_guest || (argc == 4 && !strcmp(argv[3], "--guest-records"));
+    bool table = shared_table || address_table || (argc == 4 && !strcmp(argv[3], "--table-records"));
+    /* The guest fixture's two host constants occupy one 16-byte row. */
+    const struct xs_mesh_batch_shader batch = {5, 15, (table ? 5 : guest ? 4 : 2)
+            + (addresses ? WINE_D3D12_MESH_BATCH_ADDRESS_DWORDS : shared_guest || shared_table),
+            shared_guest || shared_table, addresses, table ? 20 : 16};
     const struct xs_mesh_batch_shader collision = {5, 0, 2, false}, short_record = {5, 15, 1, false};
     struct xs_fssm_program prog = {.stage = XS_STAGE_MS, .wave32 = true, .num_vgprs = 8, .num_sgprs = 16,
             .root_layout = roots, .root_layout_count = 2, .ms_group_lanes = 32, .ms_hlsl_threads = 4,
@@ -49,7 +54,8 @@ int __cdecl main(int argc, char **argv)
     if (argc != 3 && !ordinary && !guest && !table)
     {
         fprintf(stderr, "usage: mesh-record-translate mesh.spv pixel.spv "
-                "[--ordinary|--guest-records|--table-records|--shared-guest-records|--shared-table-records]\n");
+                "[--ordinary|--guest-records|--table-records|--shared-guest-records|--shared-table-records"
+                "|--address-guest-records|--address-table-records]\n");
         return 2;
     }
     for (unsigned int i = 0; i < 2; ++i)

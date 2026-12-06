@@ -34,6 +34,20 @@ Graphics state changes and ordering commands end the group. The option
 requires native mutable descriptor heaps, mesh shaders with draw parameters,
 and indirect count support. It remains opt-in pending native timing.
 
+With `XS_EI_MERGE=1`, `VKD3D_CONFIG=mesh_batch_addresses` selects an
+address-backed layout on devices with buffer device addresses. The command
+allocator retains the draw records and their backing buffers. Each shader
+read checks the visible root range. Unsupported root layouts use the texel
+view layout. A draw with an unsupported backing uses the ordinary indirect
+path. Run the guest fixture with the shader pair from `--address-guest-records`
+and the ordinary pair from `--ordinary`. `--guest-null-root` checks a null
+root in the second draw. `--guest-offset-view-oob` checks the root's byte
+range after rebasing. `--guest-address-fallback` rejects the second address
+and checks both the earlier counted draw and the ordinary indirect draw.
+For `--guest-paged-table-split`, use the mesh module from `--address-table-records`
+and compile the counted fragment with `-DCOUNTED -DADDRESS_RECORDS`.
+This path remains opt-in pending native validation.
+
 Build `mesh-record-translate.c` against the in-tree XS compiler. Run it with
 `--ordinary` and `--shared-guest-records` to generate the two shader pairs for
 `mesh-root-record.c`. For a backend that lacks `vkd3d_add_mesh_batch_view`,

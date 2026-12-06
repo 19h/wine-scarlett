@@ -13,6 +13,7 @@ typedef HRESULT (CDECL *create_batch_root_fn)(ID3D12Device *, const D3D12_ROOT_S
         ID3D12RootSignature **, UINT *);
 typedef HRESULT (CDECL *bind_batch_fn)(ID3D12GraphicsCommandList *, UINT64, UINT64 *);
 typedef HRESULT (CDECL *set_view_fn)(ID3D12GraphicsCommandList *, UINT64, UINT, UINT64);
+typedef HRESULT (CDECL *get_mesh_address_fn)(ID3D12GraphicsCommandList *, UINT64, UINT *);
 typedef HRESULT (WINAPI *serialize_fn)(const D3D12_ROOT_SIGNATURE_DESC *, D3D_ROOT_SIGNATURE_VERSION,
         ID3DBlob **, ID3DBlob **);
 typedef HRESULT (WINAPI *root_fn)(void *, UINT, const void *, SIZE_T, REFIID, void **);
@@ -118,6 +119,11 @@ static ID3D12RootSignature *paused_root;
 static HANDLE compile_entered, compile_continue, compile_returning;
 static bool fail_counted_pipeline;
 
+static HRESULT CDECL reject_mesh_address(ID3D12GraphicsCommandList *list, UINT64 va, UINT *record)
+{
+    return E_INVALIDARG;
+}
+
 static HRESULT WINAPI pause_counted_pipeline(ID3D12Device9 *device,
         const D3D12_PIPELINE_STATE_STREAM_DESC *desc, REFIID iid, void **out)
 {
@@ -222,6 +228,8 @@ int main(int argc, char **argv)
     const bool time_fence = argc == 6 && !strcmp(argv[3], "--time-guest-offset-fence");
     const bool time_offsets = time_fence || (argc == 6 && !strcmp(argv[3], "--time-guest-offset-views"));
     const bool shared_oob = argc == 6 && !strcmp(argv[3], "--guest-offset-view-oob");
+    const bool null_root = argc == 6 && !strcmp(argv[3], "--guest-null-root");
+    const bool reject_address = argc == 6 && !strcmp(argv[3], "--guest-address-fallback");
     const bool shared_view = shared_oob || (argc == 6 && !strcmp(argv[3], "--guest-offset-views"));
     const bool short_groups = argc == 6 && !strcmp(argv[3], "--time-guest-short-groups");
     const bool time_guest = time_rate || time_offsets || short_groups || (argc == 6 && !strcmp(argv[3], "--time-guest"));
@@ -229,13 +237,15 @@ int main(int argc, char **argv)
     const bool default_rate = time_rate || forward_rate || (argc == 6 && !strcmp(argv[3], "--guest-rate-default"));
     const bool coarse_rate = argc == 6 && !strcmp(argv[3], "--guest-rate-coarse");
     const bool rate_combiner = argc == 6 && !strcmp(argv[3], "--guest-rate-combiner");
-    const bool guest = full || fallback || time_guest || shared_view || default_rate || coarse_rate || rate_combiner
+    const bool guest = full || fallback || time_guest || shared_view || null_root || reject_address
+            || default_rate || coarse_rate || rate_combiner
             || (argc == 6 && (!strcmp(argv[3], "--guest") || !strcmp(argv[3], "--guest-split")
             || !strcmp(argv[3], "--guest-control")));
     const bool split = paged_split || (guest && !strcmp(argv[3], "--guest-split"));
     const bool control = guest && !strcmp(argv[3], "--guest-control");
     const bool fail_pipeline = argc == 5 && !strcmp(argv[4], "--materialize-fallback");
-    const bool captured = fail_pipeline || (argc == 5 && !strcmp(argv[4], "--materialize"));
+    const bool address_pipeline = argc == 5 && !strcmp(argv[4], "--materialize-address");
+    const bool captured = address_pipeline || fail_pipeline || (argc == 5 && !strcmp(argv[4], "--materialize"));
     const bool translated = guest || (argc == 4 && !strcmp(argv[3], "--translated"));
     const bool unsupported = argc == 4 && !strcmp(argv[3], "--unsupported");
     const bool time_views = argc == 4 && !strcmp(argv[3], "--time-views");
@@ -311,14 +321,16 @@ int main(int argc, char **argv)
     D3D12_CPU_DESCRIPTOR_HANDLE rtv;
     D3D12_GPU_DESCRIPTOR_HANDLE tables[ARRAYSIZE(colours)];
     UINT64 va, token, replacement;
-    UINT set;
+    UINT set, last_count = 0;
     UINT32 *words, *mapped, *alternate_mapped = NULL, *published_count = NULL;
     bool rate_boundary, source_pinned = false;
+    get_mesh_address_fn get_mesh_address;
 
     EXPECT((argc == 3 || translated || unsupported || captured || time_views) && xs && event);
     CHECK(((device_fn)GetProcAddress(xs, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&scarlett));
     device = scarlett->host_dev;
+    get_mesh_address = scarlett->get_mesh_address;
     /* Exercise forwarding when the capability check did not establish
      * that the host lacks variable-rate shading. */
     if (forward_rate) scarlett->host_vrs_unsupported = false;
@@ -336,6 +348,7 @@ int main(int argc, char **argv)
         CHECK(METHOD(scarlett, 16, root_fn)(scarlett, 0, root_blob.pShaderBytecode, root_blob.BytecodeLength,
                 GUID_EXPORT(IID_ID3D12RootSignature), (void **)&guest_root));
         EXPECT(guest_root->mesh_merge_rs);
+        if (address_pipeline) EXPECT(guest_root->mesh_merge_addresses);
         stream.root.value = (ID3D12RootSignature *)guest_root;
         CHECK(METHOD(scarlett, 86, stream_pso_fn)(scarlett, &stream_desc, GUID_EXPORT(IID_ID3D12PipelineState),
                 (void **)&pipeline));
@@ -369,6 +382,7 @@ int main(int argc, char **argv)
         guest_pso.dev = scarlett;
         guest_pso.rs = guest_root;
         EXPECT(!!guest_root->mesh_merge_rs == !control);
+        if (reject_address) EXPECT(guest_root->mesh_merge_addresses && get_mesh_address);
     }
     if (!control)
     {
@@ -564,7 +578,7 @@ int main(int argc, char **argv)
         LARGE_INTEGER start, end, frequency;
 
         query_draw_limit = (void *)GetProcAddress(backend, "vkd3d_get_mesh_batch_draw_limit");
-        if (guest_root->mesh_merge_shared_srv && query_draw_limit && !unique)
+        if ((guest_root->mesh_merge_addresses || (guest_root->mesh_merge_shared_srv && !unique)) && query_draw_limit)
             limit = min(XS_INDIRECT_BATCH_RECORDS, query_draw_limit((ID3D12Device *)device));
         EXPECT(limit);
         group_size = rate_boundary ? 1 : short_groups ? 4 : limit;
@@ -586,13 +600,20 @@ int main(int argc, char **argv)
             METHOD(guest_list, 40, set_constants_fn)(guest_list, 1, 2,
                     shared_oob && colour == 1 ? out_of_bounds : constants[colour], 0);
             METHOD(guest_list, 44, set_srv_fn)(guest_list, 0,
-                    unique ? unique_buffers[i]->xbox_va + 256
+                    null_root && colour == 1 ? 0
+                    : unique ? unique_buffers[i]->xbox_va + 256
                     : time_offsets ? guest_buffers[0]->xbox_va + 256 * (arg + 1)
                     : shared_view ? guest_buffers[0]->xbox_va + 256 * (colour + 1)
                     : guest_buffers[!!colour]->xbox_va + 256);
             if (table) METHOD(guest_list, 36, set_table_fn)(guest_list, 2, tables[colour]);
+            if (reject_address && i == 1)
+            {
+                EXPECT((published_count = guest_list->mesh_merge.count));
+                scarlett->get_mesh_address = reject_mesh_address;
+            }
             METHOD(guest_list, 61, indirect_fn)(guest_list, guest_indirect, 1,
                     two_sources && (i & 1) ? alternate_records : guest_records, 256 + arg * 24, NULL, 0);
+            if (reject_address) scarlett->get_mesh_address = get_mesh_address;
         }
         if (time_guest)
         {
@@ -632,10 +653,13 @@ int main(int argc, char **argv)
         else
         {
             EXPECT(guest_list->mesh_merge_runs == (control ? 0 : full ? full_groups : split || rate_boundary ? 2 : 1));
-            EXPECT(guest_list->mesh_merge_appended == (full ? full_draws - full_groups : (!control && !split && !rate_boundary)));
+            EXPECT(guest_list->mesh_merge_appended == (full ? full_draws - full_groups
+                    : (!control && !split && !rate_boundary && !reject_address)));
         }
         if (wide) printf("%ld clamp passes served %u counted mesh draws\n", scarlett->ei_clamped[3], full_draws);
-        if (!control) EXPECT((published_count = guest_list->mesh_merge.count));
+        if (reject_address) EXPECT(!guest_list->mesh_merge.count && !guest_list->gfx_roots_clobbered);
+        else if (!control) EXPECT((published_count = guest_list->mesh_merge.count));
+        last_count = full ? (full_draws - 1) % limit + 1 : split || rate_boundary || reject_address ? 1 : 2;
         if (fallback)
         {
             METHOD(guest_list, 34, set_root_fn)(guest_list, guest_root);
@@ -690,7 +714,7 @@ int main(int argc, char **argv)
     if (published_count)
     {
         if (two_sources) EXPECT(*published_count && *published_count <= WINE_D3D12_MESH_BATCH_VIEW_COUNT);
-        else EXPECT(*published_count == (split || full || rate_boundary ? 1 : 2));
+        else EXPECT(*published_count == last_count);
     }
     if (two_sources && scarlett->ei_clamped[3] < full_draws)
     {
@@ -703,7 +727,7 @@ int main(int argc, char **argv)
     for (unsigned i = 0; i < ((full || (translated && !guest)) ? 3u : 2u); ++i)
     {
         UINT32 right = full ? (i == 2 ? 0 : colours[2 - i]) : fallback && !table ? colours[2]
-                : i || shared_oob ? 0 : colours[1];
+                : i || shared_oob || null_root ? 0 : colours[1];
 
         if (full)
         {

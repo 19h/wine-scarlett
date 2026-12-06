@@ -584,7 +584,7 @@ static void xs_root_sig_init_mesh_merge(struct xs_root_sig *rs, const void *blob
     ID3D12VersionedRootSignatureDeserializer *deserializer;
     const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *desc;
     struct xs_device *dev = rs->dev;
-    UINT i;
+    UINT i, address_words;
 
     if (!dev->mesh_merge_signature || (rs->num_params && !rs->params) || rs->total_user_data_dwords > 64)
         return;
@@ -602,18 +602,31 @@ static void xs_root_sig_init_mesh_merge(struct xs_root_sig *rs, const void *blob
     }
     rs->mesh_merge_dwords = max(1u, rs->num_desc_tables ? rs->desc_table_pc_offset / 4 + rs->num_desc_tables
             : rs->total_pc_const_bytes / 4);
-    if (rs->mesh_merge_srv != UINT_MAX && dev->add_mesh_merge_view && rs->mesh_merge_dwords < XS_MESH_MERGE_MAX_DWORDS)
-    {
-        rs->mesh_merge_shared_srv = true;
-        ++rs->mesh_merge_dwords;
-    }
     if (rs->mesh_merge_dwords > XS_MESH_MERGE_MAX_DWORDS
             || FAILED(xs_host_D3D12CreateVersionedRootSignatureDeserializer(blob, size,
             &IID_ID3D12VersionedRootSignatureDeserializer, (void **)&deserializer))) return;
     if (SUCCEEDED(ID3D12VersionedRootSignatureDeserializer_GetRootSignatureDescAtVersion(
             deserializer, D3D_ROOT_SIGNATURE_VERSION_1_0, &desc)))
-        dev->create_mesh_merge_root((ID3D12Device *)dev->host_dev, &desc->Desc_1_0,
-                &rs->mesh_merge_rs, &rs->mesh_merge_set);
+    {
+        address_words = rs->mesh_merge_srv == UINT_MAX ? 0 : WINE_D3D12_MESH_BATCH_ADDRESS_DWORDS;
+        if (dev->create_mesh_address_root && rs->mesh_merge_dwords + address_words <= XS_MESH_MERGE_MAX_DWORDS
+                && SUCCEEDED(dev->create_mesh_address_root((ID3D12Device *)dev->host_dev, &desc->Desc_1_0,
+                &rs->mesh_merge_rs, &rs->mesh_merge_address_offset)))
+        {
+            rs->mesh_merge_addresses = true;
+            rs->mesh_merge_dwords += address_words;
+        }
+        else
+        {
+            if (rs->mesh_merge_srv != UINT_MAX && dev->add_mesh_merge_view && rs->mesh_merge_dwords < XS_MESH_MERGE_MAX_DWORDS)
+            {
+                rs->mesh_merge_shared_srv = true;
+                ++rs->mesh_merge_dwords;
+            }
+            dev->create_mesh_merge_root((ID3D12Device *)dev->host_dev, &desc->Desc_1_0,
+                    &rs->mesh_merge_rs, &rs->mesh_merge_set);
+        }
+    }
     ID3D12VersionedRootSignatureDeserializer_Release(deserializer);
 }
 
@@ -1758,6 +1771,10 @@ static void xs_device_init_mesh_merge(struct xs_device *dev)
     dev->bind_mesh_merge = (void *)GetProcAddress(backend, "vkd3d_bind_mesh_batch");
     dev->set_mesh_merge_view = (void *)GetProcAddress(backend, "vkd3d_set_mesh_batch_view");
     dev->add_mesh_merge_view = (void *)GetProcAddress(backend, "vkd3d_add_mesh_batch_view");
+    dev->get_mesh_address = (void *)GetProcAddress(backend, "vkd3d_get_mesh_batch_address");
+    dev->bind_mesh_address = (void *)GetProcAddress(backend, "vkd3d_bind_mesh_address_batch");
+    if (dev->get_mesh_address && dev->bind_mesh_address)
+        dev->create_mesh_address_root = (void *)GetProcAddress(backend, "vkd3d_create_mesh_address_batch_root_signature");
     draw_limit = (void *)GetProcAddress(backend, "vkd3d_get_mesh_batch_draw_limit");
     dev->mesh_merge_draw_limit = draw_limit ? draw_limit(dev->host_dev0) : WINE_D3D12_MESH_BATCH_VIEW_COUNT;
     if (dev->create_mesh_merge_root && dev->bind_mesh_merge && dev->set_mesh_merge_view)
@@ -1778,7 +1795,7 @@ static void xs_device_init_compute_batch(struct xs_device *dev)
             && !XS_GETENV("XS_OP_TIMING") && !XS_GETENV("XS_CHECKPOINTS") && !XS_GETENV("XS_BREADCRUMB");
 }
 
-static bool xs_indirect_stage_read_only(const void *code, SIZE_T bytes)
+static bool xs_indirect_stage_read_only(const void *code, SIZE_T bytes, bool mesh_address_reads)
 {
     const UINT32 *words = code;
     SIZE_T i, count = bytes / sizeof(*words);
@@ -1797,12 +1814,12 @@ static bool xs_indirect_stage_read_only(const void *code, SIZE_T bytes)
                 || op == SpvOpAtomicFlagTestAndSet || op == SpvOpAtomicFlagClear
                 || op == SpvOpAtomicFAddEXT || op == SpvOpAtomicFMinEXT || op == SpvOpAtomicFMaxEXT)
             return false;
-        /* Our texel-buffer stores use OpImageWrite. Treat shaders that can
-         * obtain writable buffer pointers as writers as well. */
+        /* Our texel-buffer stores use OpImageWrite. Only the counted address
+         * translator can introduce physical pointers here, for raw loads. */
         if (op == SpvOpTypePointer)
         {
             if (size != 4 || words[i + 2] == SpvStorageClassStorageBuffer
-                    || words[i + 2] == SpvStorageClassPhysicalStorageBuffer
+                    || (words[i + 2] == SpvStorageClassPhysicalStorageBuffer && !mesh_address_reads)
                     || words[i + 2] == SpvStorageClassCrossWorkgroup
                     || words[i + 2] == SpvStorageClassGeneric
                     || words[i + 2] == SpvStorageClassAtomicCounter)
@@ -1831,7 +1848,7 @@ static bool xs_compile_mesh_merge_stage(struct xs_pso *p, const struct xs_shader
     if (!xs_dxbc_parse_fssm(blob->data, blob->size, stage, &program)) return false;
     ok = xs_spirv_compile_mesh_batch(&program, p->rs, a8_rt_mask, batch, result)
             && !result->unhandled_total && result->words[2] == WINE_D3D12_SCARLETT_SPIRV_GENERATOR
-            && xs_indirect_stage_read_only(result->words, result->word_count * sizeof(UINT32));
+            && xs_indirect_stage_read_only(result->words, result->word_count * sizeof(UINT32), batch->addresses);
     xs_fssm_free(&program);
     return ok;
 }
@@ -1882,7 +1899,8 @@ static void xs_pso_build_mesh_merge(struct xs_pso *p, D3D12_PIPELINE_STATE_STREA
 {
     struct xs_spirv_result ms = {0}, ps = {0};
     struct xs_mesh_batch_shader batch = {p->rs->mesh_merge_set, p->ps.size ? 15 : UINT_MAX,
-        p->rs->mesh_merge_dwords, p->rs->mesh_merge_shared_srv};
+        p->rs->mesh_merge_dwords, p->rs->mesh_merge_shared_srv, p->rs->mesh_merge_addresses,
+        p->rs->mesh_merge_address_offset};
     ID3D12PipelineState *pipeline;
     BYTE *stream = desc->pPipelineStateSubobjectStream;
     D3D12_SHADER_BYTECODE code;
@@ -2030,11 +2048,11 @@ static ID3D12PipelineState *materialize_graphics_pso(struct xs_pso *p, bool want
 done:
     if (read_only_out && SUCCEEDED(hr) && xs_indirect_batch_enabled())
         *read_only_out = !gd.StreamOutput.NumEntries
-                && xs_indirect_stage_read_only(gd.VS.pShaderBytecode, gd.VS.BytecodeLength)
-                && xs_indirect_stage_read_only(gd.PS.pShaderBytecode, gd.PS.BytecodeLength)
-                && xs_indirect_stage_read_only(gd.GS.pShaderBytecode, gd.GS.BytecodeLength)
-                && xs_indirect_stage_read_only(gd.HS.pShaderBytecode, gd.HS.BytecodeLength)
-                && xs_indirect_stage_read_only(gd.DS.pShaderBytecode, gd.DS.BytecodeLength);
+                && xs_indirect_stage_read_only(gd.VS.pShaderBytecode, gd.VS.BytecodeLength, false)
+                && xs_indirect_stage_read_only(gd.PS.pShaderBytecode, gd.PS.BytecodeLength, false)
+                && xs_indirect_stage_read_only(gd.GS.pShaderBytecode, gd.GS.BytecodeLength, false)
+                && xs_indirect_stage_read_only(gd.HS.pShaderBytecode, gd.HS.BytecodeLength, false)
+                && xs_indirect_stage_read_only(gd.DS.pShaderBytecode, gd.DS.BytecodeLength, false);
     if (FAILED(hr) && (!p->quad_pixel_mask || ps_spv))
         WARN("Lazy graphics PSO host compile failed hr=%#x (rect_gs=%u)\n", (unsigned)hr, want_rect_gs ? 1u : 0u);
     if (vs_spv) HeapFree(GetProcessHeap(), 0, vs_spv);
@@ -2379,9 +2397,9 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
         }
         host_ticks = xs_ft_now() - fth;
         if (SUCCEEDED(hr) && xs_indirect_batch_enabled())
-            p->indirect_read_only = xs_indirect_stage_read_only(ms_spv ? ms_spv : p->ms.data, ms_spv ? ms_sz : p->ms.size)
-                    && xs_indirect_stage_read_only(ps_spv ? ps_spv : p->ps.data, ps_spv ? ps_sz : p->ps.size)
-                    && xs_indirect_stage_read_only(as_spv ? as_spv : p->as.data, as_spv ? as_sz : p->as.size);
+            p->indirect_read_only = xs_indirect_stage_read_only(ms_spv ? ms_spv : p->ms.data, ms_spv ? ms_sz : p->ms.size, false)
+                    && xs_indirect_stage_read_only(ps_spv ? ps_spv : p->ps.data, ps_spv ? ps_sz : p->ps.size, false)
+                    && xs_indirect_stage_read_only(as_spv ? as_spv : p->as.data, as_spv ? as_sz : p->as.size, false);
         if (ms_spv) HeapFree(GetProcessHeap(), 0, ms_spv);
         if (ps_spv) HeapFree(GetProcessHeap(), 0, ps_spv);
         if (as_spv) HeapFree(GetProcessHeap(), 0, as_spv);

@@ -7488,7 +7488,6 @@ struct phys_va_entry
 
 struct phys_alias
 {
-    struct wine_rb_entry entry;
     UINT64 cookie;
     UINT64 mapping_generation;
     UINT64 protection_generation;
@@ -7497,6 +7496,12 @@ struct phys_alias
     char *base;
     BOOL mixed, has_holes;
     struct gameos_physical_tile tiles[];
+};
+
+struct phys_alias_slot
+{
+    struct phys_alias *alias;
+    UINT32 generation, next;
 };
 
 struct phys_frame_writes
@@ -7533,8 +7538,8 @@ static struct
     UINT64    mapping_history_floor;
     UINT32    next_mapping_change;
     struct phys_mapping_change mapping_history[GAMEOS_MAPPING_HISTORY];
-    struct wine_rb_tree aliases;
-    UINT64 next_cookie;
+    struct phys_alias_slot *alias_slots;
+    UINT32 alias_capacity, free_alias_slot;
     UINT32 pins[GAMEOS_PHYS_MAX_PAGES];
     UINT64 allocations[GAMEOS_PHYS_MAX_PAGES];
     UINT64 allocation_generation;
@@ -7549,12 +7554,13 @@ static struct
  * writes. A physical reader must see their published results before sampling. */
 static UINT32 phys_watch_batches;
 
-static int phys_alias_compare( const void *key, const struct wine_rb_entry *entry )
+static struct phys_alias *find_phys_alias_locked( UINT64 cookie )
 {
-    const struct phys_alias *alias = WINE_RB_ENTRY_VALUE( entry, struct phys_alias, entry );
-    UINT64 cookie = *(const UINT64 *)key;
+    UINT32 index = cookie;
 
-    return (cookie > alias->cookie) - (cookie < alias->cookie);
+    if (!index || index >= phys_pool.alias_capacity) return NULL;
+    if (phys_pool.alias_slots[index].generation != (cookie >> 32)) return NULL;
+    return phys_pool.alias_slots[index].alias;
 }
 
 static inline SIZE_T phys_va_hash( UINT64 key )
@@ -7675,7 +7681,7 @@ static void phys_note_mapping_change_locked( UINT_PTR address, UINT32 before, UI
 
     ++phys_pool.mapping_generation;
     /* No alias can depend on changes before the first lease. */
-    if (phys_pool.next_cookie)
+    if (phys_pool.alias_capacity)
     {
         if (address)
         {
@@ -7953,8 +7959,7 @@ NTSTATUS gameos_check_physical_aliases( struct gameos_physical_alias_batch *batc
         for (i = 0; i < count; ++i)
         {
             struct gameos_physical_alias_check *check = &batch->checks[i];
-            struct wine_rb_entry *entry = wine_rb_get( &phys_pool.aliases, &check->cookie );
-            struct phys_alias *alias = entry ? WINE_RB_ENTRY_VALUE( entry, struct phys_alias, entry ) : NULL;
+            struct phys_alias *alias = find_phys_alias_locked( check->cookie );
 
             check->status = alias ? check_phys_alias_locked( alias ) : STATUS_INVALID_PARAMETER;
             if (check->status) all_current = FALSE;
@@ -7974,7 +7979,16 @@ done:
 static void release_phys_alias_locked( struct phys_alias *alias )
 {
     SIZE_T i, frame_size = phys_pool.frame_size;
+    UINT32 index = alias->cookie;
+    struct phys_alias_slot *slot = &phys_pool.alias_slots[index];
 
+    slot->alias = NULL;
+    /* A delayed consumer must never resolve to a recycled lease. */
+    if (slot->generation != ~0u)
+    {
+        slot->next = phys_pool.free_alias_slot;
+        phys_pool.free_alias_slot = index;
+    }
     for (i = 0; i < alias->count; ++i)
     {
         UINT32 idx = alias->tiles[i].frame;
@@ -7995,11 +8009,32 @@ static void release_phys_alias_locked( struct phys_alias *alias )
 
 static NTSTATUS ensure_phys_pool_locked(void);
 
-static void insert_phys_alias_locked( struct phys_alias *alias )
+static BOOL insert_phys_alias_locked( struct phys_alias *alias )
 {
-    do
-        alias->cookie = ++phys_pool.next_cookie;
-    while (!alias->cookie || wine_rb_put( &phys_pool.aliases, &alias->cookie, &alias->entry ));
+    struct phys_alias_slot *slot;
+    UINT32 index;
+
+    if (!phys_pool.free_alias_slot)
+    {
+        UINT32 capacity = phys_pool.alias_capacity ? 2 * phys_pool.alias_capacity : 32;
+        UINT32 first = max( phys_pool.alias_capacity, 1 );
+        SIZE_T bytes;
+
+        if (capacity <= phys_pool.alias_capacity || __builtin_mul_overflow( capacity, sizeof(*slot), &bytes )
+                || !(slot = realloc( phys_pool.alias_slots, bytes ))) return FALSE;
+        for (index = first; index < capacity; ++index)
+            slot[index] = (struct phys_alias_slot){.next = index + 1};
+        slot[capacity - 1].next = 0;
+        phys_pool.alias_slots = slot;
+        phys_pool.alias_capacity = capacity;
+        phys_pool.free_alias_slot = first;
+    }
+    index = phys_pool.free_alias_slot;
+    slot = &phys_pool.alias_slots[index];
+    phys_pool.free_alias_slot = slot->next;
+    alias->cookie = (UINT64)++slot->generation << 32 | index;
+    slot->alias = alias;
+    return TRUE;
 }
 
 static NTSTATUS refresh_phys_alias_locked( struct phys_alias *alias,
@@ -8009,8 +8044,8 @@ static NTSTATUS refresh_phys_alias_locked( struct phys_alias *alias,
     const SIZE_T frame_size = phys_pool.frame_size;
     const UINT_PTR first = alias->address & ~(frame_size - 1);
     BOOL skip_regions, has_holes = alias->has_holes;
-    struct phys_alias *retired;
-    UINT32 i = 0, count = 0, capacity;
+    struct phys_alias *retired = NULL;
+    UINT32 i = 0, count = 0, retire_count = 0, capacity;
 
     if (!output || size < header || (size - header) % sizeof(*output->changes)) return STATUS_INVALID_PARAMETER;
     if (!alias->size || !alias->mixed || alias->base) return STATUS_INVALID_PARAMETER;
@@ -8033,32 +8068,33 @@ static NTSTATUS refresh_phys_alias_locked( struct phys_alias *alias,
         {
             if (count == capacity) return STATUS_BUFFER_TOO_SMALL;
             output->changes[count++] = (struct gameos_physical_tile_change){i, 0, tile};
+            if (alias->tiles[i].frame && alias->tiles[i].frame != tile.frame) ++retire_count;
         }
         ++i;
     }
-    if (count)
+    if (retire_count)
     {
-        if (!(retired = calloc( 1, sizeof(*retired) + count * sizeof(*retired->tiles) ))) return STATUS_NO_MEMORY;
-        for (i = 0; i < count; ++i)
+        if (!(retired = calloc( 1, sizeof(*retired) + retire_count * sizeof(*retired->tiles) ))) return STATUS_NO_MEMORY;
+        if (!insert_phys_alias_locked( retired ))
         {
-            const struct gameos_physical_tile_change *change = &output->changes[i];
-            struct gameos_physical_tile *old = &alias->tiles[change->index];
-            UINT32 frame = change->tile.frame;
+            free( retired );
+            return STATUS_NO_MEMORY;
+        }
+        output->retired_cookie = retired->cookie;
+    }
+    for (i = 0; i < count; ++i)
+    {
+        const struct gameos_physical_tile_change *change = &output->changes[i];
+        struct gameos_physical_tile *old = &alias->tiles[change->index];
+        UINT32 frame = change->tile.frame;
 
-            if (old->frame != frame)
-            {
-                if (old->frame) retired->tiles[retired->count++] = *old;
-                if (frame && !phys_pool.pins[frame]++)
-                    phys_note_frame_writes_locked( frame, (1u << (frame_size / page_size)) - 1, FALSE );
-            }
-            *old = change->tile;
-        }
-        if (retired->count)
+        if (old->frame != frame)
         {
-            insert_phys_alias_locked( retired );
-            output->retired_cookie = retired->cookie;
+            if (old->frame) retired->tiles[retired->count++] = *old;
+            if (frame && !phys_pool.pins[frame]++)
+                phys_note_frame_writes_locked( frame, (1u << (frame_size / page_size)) - 1, FALSE );
         }
-        else free( retired );
+        *old = change->tile;
     }
     alias->has_holes = has_holes;
     alias->mapping_generation = phys_pool.mapping_generation;
@@ -8098,16 +8134,13 @@ NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args, vo
     frame_size = phys_pool.frame_size;
     if (op != GAMEOS_ACQUIRE_PHYSICAL_ALIAS && !mixed)
     {
-        struct wine_rb_entry *entry = wine_rb_get( &phys_pool.aliases, &args->cookie );
-        if (!entry) goto done;
-        alias = WINE_RB_ENTRY_VALUE( entry, struct phys_alias, entry );
+        if (!(alias = find_phys_alias_locked( args->cookie ))) goto done;
         if (op == GAMEOS_CHECK_PHYSICAL_ALIAS)
             status = check_phys_alias_locked( alias );
         else if (op == GAMEOS_REFRESH_PHYSICAL_TILES_BY_FRAME)
             status = refresh_phys_alias_locked( alias, map, map_size );
         else
         {
-            wine_rb_remove( &phys_pool.aliases, &alias->entry );
             release_phys_alias_locked( alias );
             status = STATUS_SUCCESS;
         }
@@ -8210,6 +8243,12 @@ NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args, vo
             i += n;
         }
     }
+    if (!insert_phys_alias_locked( alias ))
+    {
+        if (alias->base) munmap( alias->base, size );
+        free( alias );
+        goto done;
+    }
     for (i = 0; i < count; ++i)
     {
         UINT32 frame = alias->tiles[i].frame;
@@ -8218,7 +8257,6 @@ NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args, vo
     }
     alias->mapping_generation = phys_pool.mapping_generation;
     alias->protection_generation = vprot_gen;
-    insert_phys_alias_locked( alias );
     args->base = (UINT_PTR)(by_frame ? phys_pool.frame_view : alias->base);
     args->mapped_size = by_frame ? phys_pool.total_pages * frame_size : size;
     args->offset = address & (frame_size - 1);
@@ -8673,7 +8711,6 @@ static NTSTATUS ensure_phys_pool_locked(void)
         }
     }
     else if ((phys_pool.fd = create_phys_backing_fd( size )) == -1) return STATUS_NO_MEMORY;
-    wine_rb_init( &phys_pool.aliases, phys_alias_compare );
     if (!phys_pool.va_map)
     {
         void *m = anon_mmap_alloc( GAMEOS_VA_MAP_CAP * sizeof(struct phys_va_entry), PROT_READ | PROT_WRITE );

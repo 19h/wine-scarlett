@@ -239,6 +239,11 @@ struct spv_root_var
     UINT32 type_kind; /* 0=SRV texelbuf, 1=UAV texelbuf, 2=CBV uniform */
 };
 
+struct raw_window_range
+{
+    UINT32 first, last, row_view;
+};
+
 struct spv_ctx
 {
     UINT32 table_acc[64], table_acc_count; /* see xs_spirv_result.table_acc */
@@ -261,6 +266,7 @@ struct spv_ctx
 
     /* Cached helper function types & IDs (emitted lazily into sec_funcs) */
     UINT32 t_fn_f32_2, t_fn_f32_3, t_fn_buf_load1[2], t_fn_buf_load4[2], t_fn_buf_store;
+    UINT32 fn_raw_window_binding;
     UINT32 t_fn_img_load, t_fn_img_store;
     UINT32 fn_mul_legacy[3], fn_min_f32, fn_max_f32, fn_med3_f32, fn_clamp_f32;
     UINT32 fn_buf_load1[2][2][2][2]; /* SRV/UAV, D16 flag, index-only, non-uniform */
@@ -481,6 +487,7 @@ struct spv_ctx
         UINT32 dyn_idx_var;
         UINT32 static_off;
         UINT32 res_id;
+        struct raw_window_range raw_range;
     } bb_buf_cache[16];
     UINT32 bb_buf_cache_cnt;
     UINT32 code_data_var;    /* Private constant u32[] for s_getpc_b64 constant pools */
@@ -3718,7 +3725,10 @@ struct buffer_read_source
     enum buffer_read_kind kind;
     UINT32 resource, heap_index;
     bool non_uniform;
+    struct raw_window_range raw_range;
 };
+
+static UINT32 emit_raw_window_coord(struct spv_ctx *c, UINT32 word, struct raw_window_range range);
 
 /* A multi-dword guest instruction selects its source once. Keep the
  * individual accesses so each word retains its own offset and bounds. */
@@ -3745,6 +3755,7 @@ static UINT32 emit_buffer_read_word(struct spv_ctx *c, const struct buffer_read_
         return emit_load(c, c->t_u32, ptr);
     }
 
+    if (source->raw_range.last) texel = emit_raw_window_coord(c, texel, source->raw_range);
     index = emit_bitcast(c, c->t_i32, texel);
     if (source->kind == BUFFER_READ_DRAW_ROOT) return load_draw_root_srv(c, index);
     value = emit_binop(c, source->kind == BUFFER_READ_UAV ? SpvOpImageRead : SpvOpImageFetch,
@@ -3944,17 +3955,24 @@ static UINT32 emit_buffer_read_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_o
     return emit_buffer_read(c, &source, sbase, byte_offset, false);
 }
 
-static void emit_buffer_read_dwords(struct spv_ctx *c, UINT8 sbase, UINT32 byte_offset, UINT32 count, UINT32 *values)
+static void emit_buffer_read_dwords_from_source(struct spv_ctx *c, struct buffer_read_source *source,
+        UINT8 sbase, UINT32 byte_offset, UINT32 count, UINT32 *values)
 {
-    struct buffer_read_source source = {0};
     UINT32 k;
 
     for (k = 0; k < count; ++k)
     {
         UINT32 offset = k ? emit_binop(c, SpvOpIAdd, c->t_u32, byte_offset, const_u32(c, k * 4)) : byte_offset;
 
-        values[k] = emit_buffer_read(c, &source, sbase, offset, count > 1);
+        values[k] = emit_buffer_read(c, source, sbase, offset, count > 1);
     }
+}
+
+static void emit_buffer_read_dwords(struct spv_ctx *c, UINT8 sbase, UINT32 byte_offset, UINT32 count, UINT32 *values)
+{
+    struct buffer_read_source source = {0};
+
+    emit_buffer_read_dwords_from_source(c, &source, sbase, byte_offset, count, values);
 }
 
 /* Write a single u32 dword to a UAV buffer descriptor at sbase and byte_off_id (guarded by EXEC!) */
@@ -4061,10 +4079,35 @@ static UINT32 emit_is_raw_window(struct spv_ctx *c, UINT32 meta)
 
 /* Follow an immutable range only when the slot advertises it. Even in the
  * same shader, an ordinary SRV can be bound through the exact primary. */
-static UINT32 emit_select_raw_window(struct spv_ctx *c, UINT32 meta, UINT32 *slot, UINT32 *label)
+static UINT32 ensure_raw_window_binding(struct spv_ctx *c)
 {
-    UINT32 window_label = alloc_id(c), merge = alloc_id(c), primary = *slot;
-    UINT32 is_window = emit_is_raw_window(c, meta), off, high, index, window, bounds, range;
+    UINT32 primary, meta, entry, window_label, merge, is_window, off, high, index, window, bounds;
+    UINT32 fn, type, result, exact, shared, words[4];
+    struct spv_buf saved;
+
+    if (c->fn_raw_window_binding) return c->fn_raw_window_binding;
+    fn = c->fn_raw_window_binding = alloc_id(c);
+    type = alloc_id(c);
+    spv_op(&c->sec_types, SpvOpTypeFunction, 5);
+    spv_put(&c->sec_types, type); spv_put(&c->sec_types, c->t_v4u32);
+    spv_put(&c->sec_types, c->t_u32); spv_put(&c->sec_types, c->t_u32);
+
+    saved = c->sec_body;
+    c->sec_body = c->sec_funcs;
+    primary = alloc_id(c); meta = alloc_id(c); entry = alloc_id(c);
+    window_label = alloc_id(c); merge = alloc_id(c);
+    spv_op(&c->sec_body, SpvOpFunction, 5);
+    spv_put(&c->sec_body, c->t_v4u32); spv_put(&c->sec_body, fn);
+    spv_put(&c->sec_body, SpvFunctionControlInlineMask); spv_put(&c->sec_body, type);
+    spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, primary);
+    spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, meta);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, entry);
+    words[0] = primary;
+    words[1] = const_u32(c, 0);
+    words[2] = const_u32(c, UINT32_MAX);
+    words[3] = const_u32(c, 0);
+    exact = emit_pack_u32_n(c, words, ARRAY_SIZE(words));
+    is_window = emit_is_raw_window(c, meta);
 
     spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
     spv_put(&c->sec_body, merge); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
@@ -4080,33 +4123,45 @@ static UINT32 emit_select_raw_window(struct spv_ctx *c, UINT32 meta, UINT32 *slo
     index = emit_binop(c, SpvOpIAdd, c->t_u32, off, const_u32(c, XS_DESC_RAW_RANGE_BASE - 2));
     window = emit_heap_metadata(c, index);
     bounds = emit_heap_metadata(c, emit_binop(c, SpvOpIAdd, c->t_u32, index, const_u32(c, 1)));
+    words[0] = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, window, const_u32(c, (1u << XS_DESC_RAW_WINDOW_SLOT_BITS) - 1u));
+    words[1] = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, bounds, const_u32(c, 0xffffu));
+    words[2] = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, bounds, const_u32(c, 16));
+    words[3] = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, window, const_u32(c, XS_DESC_RAW_WINDOW_SLOT_BITS));
+    shared = emit_pack_u32_n(c, words, ARRAY_SIZE(words));
     spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, merge);
 
     spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, merge);
-    *slot = alloc_id(c);
+    result = alloc_id(c);
     spv_op(&c->sec_body, SpvOpPhi, 7);
-    spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, *slot);
-    spv_put(&c->sec_body, primary); spv_put(&c->sec_body, *label);
-    spv_put(&c->sec_body, window); spv_put(&c->sec_body, window_label);
-    range = alloc_id(c);
-    spv_op(&c->sec_body, SpvOpPhi, 7);
-    spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, range);
-    spv_put(&c->sec_body, const_u32(c, UINT32_MAX)); spv_put(&c->sec_body, *label);
-    spv_put(&c->sec_body, bounds); spv_put(&c->sec_body, window_label);
-    *label = merge;
+    spv_put(&c->sec_body, c->t_v4u32); spv_put(&c->sec_body, result);
+    spv_put(&c->sec_body, exact); spv_put(&c->sec_body, entry);
+    spv_put(&c->sec_body, shared); spv_put(&c->sec_body, window_label);
+    spv_op(&c->sec_body, SpvOpReturnValue, 2); spv_put(&c->sec_body, result);
+    spv_op(&c->sec_body, SpvOpFunctionEnd, 1);
+    c->sec_funcs = c->sec_body;
+    c->sec_body = saved;
+    return fn;
+}
+
+static struct raw_window_range emit_raw_window_binding(struct spv_ctx *c, UINT32 meta, UINT32 *slot)
+{
+    UINT32 args[] = {*slot, meta};
+    UINT32 binding = emit_fn_call_n(c, c->t_v4u32, ensure_raw_window_binding(c), ARRAY_SIZE(args), args);
+    struct raw_window_range range = {0};
+
+    *slot = emit_extract(c, c->t_u32, binding, 0);
+    range.first = emit_extract(c, c->t_u32, binding, 1);
+    range.last = emit_extract(c, c->t_u32, binding, 2);
+    if (c->a8_rt_mask & XS_SHADER_WIDE_BUFFER_SRV) range.row_view = emit_extract(c, c->t_u32, binding, 3);
     return range;
 }
 
-static UINT32 emit_raw_window_coord(struct spv_ctx *c, UINT32 word, UINT32 range)
+static UINT32 emit_raw_window_coord(struct spv_ctx *c, UINT32 word, struct raw_window_range range)
 {
-    UINT32 first = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, range, const_u32(c, 0xffffu));
-    UINT32 last = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, range, const_u32(c, 16));
-    UINT32 exact = emit_binop(c, SpvOpIEqual, c->t_bool, range, const_u32(c, UINT32_MAX));
-    UINT32 valid = emit_binop(c, SpvOpULessThanEqual, c->t_bool, word, last);
-    UINT32 shifted = emit_binop(c, SpvOpIAdd, c->t_u32, word, first);
+    UINT32 valid = emit_binop(c, SpvOpULessThanEqual, c->t_bool, word, range.last);
+    UINT32 shifted = emit_binop(c, SpvOpIAdd, c->t_u32, word, range.first);
 
-    shifted = emit_triop(c, SpvOpSelect, c->t_u32, valid, shifted, const_u32(c, UINT32_MAX));
-    return emit_triop(c, SpvOpSelect, c->t_u32, exact, word, shifted);
+    return emit_triop(c, SpvOpSelect, c->t_u32, valid, shifted, const_u32(c, UINT32_MAX));
 }
 
 static UINT32 emit_raw_buffer_dword(struct spv_ctx *c, UINT32 elem, UINT32 byte_off, UINT32 meta)
@@ -4171,6 +4226,7 @@ static UINT32 ensure_fn_buf_load1(struct spv_ctx *c, bool is_uav, bool d16, bool
             arr_raw = arr_u32 = ensure_heap_array(c, &c->var_heap_buf_srv,     c->t_img_buf_srv,     c->mutable_heap_set);
             arr_f32           = ensure_heap_array(c, &c->var_heap_buf_srv_f32, c->t_img_buf_srv_f32, c->mutable_heap_set);
             arr_i32           = ensure_heap_array(c, &c->var_heap_buf_srv_i32, c->t_img_buf_srv_i32, c->mutable_heap_set);
+            if (c->a8_rt_mask & XS_SHADER_RAW_WINDOW) ensure_raw_window_binding(c);
         }
 
         saved = c->sec_body;
@@ -4219,7 +4275,7 @@ static UINT32 ensure_fn_buf_load1(struct spv_ctx *c, bool is_uav, bool d16, bool
             if (!p_bo) raw_i32 = emit_raw_buffer_coord(c, p_elem, 0, p_meta);
             if (c->a8_rt_mask & XS_SHADER_RAW_WINDOW)
             {
-                UINT32 range = emit_select_raw_window(c, p_meta, &raw_slot, &lbl_u);
+                struct raw_window_range range = emit_raw_window_binding(c, p_meta, &raw_slot);
                 UINT32 word = emit_bitcast(c, c->t_u32, raw_i32);
 
                 raw_i32 = emit_bitcast(c, c->t_i32, emit_raw_window_coord(c, word, range));
@@ -4405,6 +4461,7 @@ static UINT32 ensure_fn_buf_load4(struct spv_ctx *c, bool is_uav, bool is_d16,
             arr_raw = arr_u32 = ensure_heap_array(c, &c->var_heap_buf_srv,     c->t_img_buf_srv,     c->mutable_heap_set);
             arr_f32           = ensure_heap_array(c, &c->var_heap_buf_srv_f32, c->t_img_buf_srv_f32, c->mutable_heap_set);
             arr_i32           = ensure_heap_array(c, &c->var_heap_buf_srv_i32, c->t_img_buf_srv_i32, c->mutable_heap_set);
+            if (c->a8_rt_mask & XS_SHADER_RAW_WINDOW) ensure_raw_window_binding(c);
         }
 
         saved = c->sec_body;
@@ -4446,10 +4503,11 @@ static UINT32 ensure_fn_buf_load4(struct spv_ctx *c, bool is_uav, bool is_d16,
         /* Raw/structured (tclass == 0): packed D16 data already occupies dwords. */
         spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl_r);
         {
-            UINT32 raw_slot = p_heap, range = 0;
+            struct raw_window_range range = {0};
+            UINT32 raw_slot = p_heap;
 
             if (!is_uav && (c->a8_rt_mask & XS_SHADER_RAW_WINDOW))
-                range = emit_select_raw_window(c, p_meta, &raw_slot, &lbl_r);
+                range = emit_raw_window_binding(c, p_meta, &raw_slot);
             img = emit_heap_img_load(c, arr_raw, is_uav ? c->t_ptr_uc_img_buf_uav : c->t_ptr_uc_img_buf_srv,
                     is_uav ? c->t_img_buf_uav : c->t_img_buf_srv, raw_slot, non_uniform);
             base_dw = emit_raw_buffer_dword(c, p_elem, p_bo, p_meta);
@@ -4458,7 +4516,7 @@ static UINT32 ensure_fn_buf_load4(struct spv_ctx *c, bool is_uav, bool is_d16,
                 UINT32 dw = k ? emit_binop(c, SpvOpIAdd, c->t_u32, base_dw, const_u32(c, k)) : base_dw;
                 UINT32 ci, v4;
 
-                if (range) dw = emit_raw_window_coord(c, dw, range);
+                if (range.last) dw = emit_raw_window_coord(c, dw, range);
                 ci = emit_bitcast(c, c->t_i32, dw);
                 v4 = emit_binop(c, op_read, c->t_v4u32, img, ci);
                 d[k] = emit_extract(c, c->t_u32, v4, 0);
@@ -5875,6 +5933,54 @@ static UINT32 emit_heap_slot_meta(struct spv_ctx *c, UINT32 sbase)
     return meta;
 }
 
+/* Indexed loads already read slot metadata for their byte stride. Use
+ * that same lookup to find a range without adding a metadata dependency
+ * to root descriptors, offset-only loads or small descriptor heaps. */
+static void resolve_window_read_source(struct spv_ctx *c, struct buffer_read_source *source, UINT32 sbase, UINT32 meta)
+{
+    const struct sgpr_prov *p;
+    enum prov_kind kind;
+    UINT32 slot, array, i;
+    bool non_uniform;
+
+    if (!(c->a8_rt_mask & XS_SHADER_RAW_WINDOW) || !meta) return;
+    slot = emit_heap_desc_idx(c, sbase, &kind);
+    if (!slot || kind != PROV_HEAP_SRV) return;
+
+    p = &c->prov[sbase];
+    source->kind = BUFFER_READ_SRV;
+    /* A cached window must have the same metadata SSA value. A later
+     * descriptor assignment or a different block can select a new range. */
+    if (c->bb_cache_active)
+    {
+        for (i = 0; i < c->bb_buf_cache_cnt; ++i)
+        {
+            if (c->bb_buf_cache[i].eff_kind == 0x102u && c->bb_buf_cache[i].dyn_idx_var == p->dyn_idx_var
+                    && c->bb_buf_cache[i].static_off == meta)
+            {
+                source->resource = c->bb_buf_cache[i].res_id;
+                source->raw_range = c->bb_buf_cache[i].raw_range;
+                return;
+            }
+        }
+    }
+
+    non_uniform = p->dyn_idx_var && !get_fixed_desc_idx(c, sbase);
+    ensure_img_buf_srv_type(c);
+    array = ensure_heap_array(c, &c->var_heap_buf_srv, c->t_img_buf_srv, c->mutable_heap_set);
+    source->raw_range = emit_raw_window_binding(c, meta, &slot);
+    source->resource = emit_heap_img_load(c, array, c->t_ptr_uc_img_buf_srv, c->t_img_buf_srv, slot, non_uniform);
+    if (c->bb_cache_active && c->bb_buf_cache_cnt < ARRAY_SIZE(c->bb_buf_cache))
+    {
+        i = c->bb_buf_cache_cnt++;
+        c->bb_buf_cache[i].eff_kind = 0x102u;
+        c->bb_buf_cache[i].dyn_idx_var = p->dyn_idx_var;
+        c->bb_buf_cache[i].static_off = meta;
+        c->bb_buf_cache[i].res_id = source->resource;
+        c->bb_buf_cache[i].raw_range = source->raw_range;
+    }
+}
+
 static UINT32 emit_wide_buffer_srv_view(struct spv_ctx *c, UINT32 array, UINT32 slot, bool non_uniform)
 {
     UINT32 ptr = alloc_id(c);
@@ -5904,6 +6010,51 @@ static void emit_wide_buffer_srv_return(struct spv_ctx *c, const UINT32 *values,
 
 static UINT32 emit_stride_from_meta(struct spv_ctx *c, UINT32 meta);
 
+static void emit_raw_window_rows(struct spv_ctx *c, UINT32 array, const struct raw_window_range *range,
+        UINT32 elem, UINT32 row_offset, bool non_uniform, UINT32 count)
+{
+    UINT32 row_label = alloc_id(c), scalar_label = alloc_id(c), values[3];
+    UINT32 has_view, aligned, usable, view, img, row, first, last, i;
+
+    has_view = emit_binop(c, SpvOpINotEqual, c->t_bool, range->row_view, const_u32(c, 0));
+    aligned = emit_binop(c, SpvOpIEqual, c->t_bool,
+            emit_binop(c, SpvOpBitwiseAnd, c->t_u32, elem, const_u32(c, 3u)), const_u32(c, 0));
+    usable = emit_binop(c, SpvOpLogicalAnd, c->t_bool, has_view, aligned);
+    spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
+    spv_put(&c->sec_body, scalar_label); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
+    spv_op(&c->sec_body, SpvOpBranchConditional, 4);
+    spv_put(&c->sec_body, usable); spv_put(&c->sec_body, row_label); spv_put(&c->sec_body, scalar_label);
+
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, row_label);
+    view = emit_binop(c, SpvOpIAdd, c->t_u32, range->row_view, const_u32(c, XS_DESC_TYPED_BASE + XS_DESC_WIDE_BASE - 1));
+    img = emit_wide_buffer_srv_view(c, array, view, non_uniform);
+    /* A raw range always has a four-byte stride and zero sub-offset.
+     * The low 28 row bits match the wrapped 32-bit byte address. */
+    row = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, elem, const_u32(c, 2));
+    row = emit_binop(c, SpvOpIAdd, c->t_u32, row, row_offset);
+    row = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, row, const_u32(c, UINT32_MAX >> 4));
+    first = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, range->first, const_u32(c, 2));
+    last = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, range->last, const_u32(c, 2));
+    for (i = 0; i < count; ++i)
+    {
+        UINT32 index = row, valid, coord;
+
+        if (i)
+        {
+            index = emit_binop(c, SpvOpIAdd, c->t_u32, row, const_u32(c, i));
+            index = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, index, const_u32(c, UINT32_MAX >> 4));
+        }
+        /* The record is allocated only for complete aligned rows. Check
+         * the logical row before adding the window's physical offset. */
+        valid = emit_binop(c, SpvOpULessThanEqual, c->t_bool, index, last);
+        coord = emit_binop(c, SpvOpIAdd, c->t_u32, index, first);
+        coord = emit_triop(c, SpvOpSelect, c->t_u32, valid, coord, const_u32(c, UINT32_MAX));
+        values[i] = emit_binop(c, SpvOpImageFetch, c->t_v4u32, img, emit_bitcast(c, c->t_i32, coord));
+    }
+    emit_wide_buffer_srv_return(c, values, count);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, scalar_label);
+}
+
 static UINT32 ensure_wide_buffer_srv(struct spv_ctx *c, bool non_uniform, bool grouped)
 {
     bool robust = !!(c->a8_rt_mask & XS_SHADER_WIDE_BUFFER_ROBUST_READS);
@@ -5911,9 +6062,11 @@ static UINT32 ensure_wide_buffer_srv(struct spv_ctx *c, bool non_uniform, bool g
     UINT32 wide_label, fetch_label = 0, short_label = 0, fallback, values[3];
     UINT32 count = grouped ? ARRAY_SIZE(values) : 1, return_type, stride, offset, sub_off;
     UINT32 *fn_type = grouped ? &c->t_fn_wide_buffer_rows : &c->t_fn_buf_load4[0];
+    struct raw_window_range range = {0};
     struct spv_buf saved;
 
     if (c->fn_wide_buffer_srv[grouped][non_uniform]) return c->fn_wide_buffer_srv[grouped][non_uniform];
+    if (c->a8_rt_mask & XS_SHADER_RAW_WINDOW) ensure_raw_window_binding(c);
     ensure_img_buf_srv_type(c);
     array = ensure_heap_array(c, &c->var_heap_buf_srv, c->t_img_buf_srv, c->mutable_heap_set);
     c->used_image_query |= !robust;
@@ -6009,6 +6162,11 @@ static UINT32 ensure_wide_buffer_srv(struct spv_ctx *c, bool non_uniform, bool g
     }
 
     spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, fallback);
+    if (c->a8_rt_mask & XS_SHADER_RAW_WINDOW)
+    {
+        range = emit_raw_window_binding(c, meta, &slot);
+        emit_raw_window_rows(c, array, &range, elem, row_offset, non_uniform, count);
+    }
     stride = emit_stride_from_meta(c, meta);
     sub_off = emit_triop(c, SpvOpBitFieldUExtract, c->t_u32, meta, const_u32(c, 14), const_u32(c, 2));
     offset = emit_binop(c, SpvOpIMul, c->t_u32, elem, stride);
@@ -6018,7 +6176,7 @@ static UINT32 ensure_wide_buffer_srv(struct spv_ctx *c, bool non_uniform, bool g
     img = emit_wide_buffer_srv_view(c, array, slot, non_uniform);
     for (i = 0; i < count; ++i)
     {
-        struct buffer_read_source source = {BUFFER_READ_SRV, img};
+        struct buffer_read_source source = {.kind = BUFFER_READ_SRV, .resource = img, .raw_range = range};
         UINT32 words[4];
 
         for (j = 0; j < ARRAY_SIZE(words); ++j)
@@ -8457,15 +8615,19 @@ static bool can_group_buffer_rows(const struct xs_gfx10_inst *in, UINT32 remaini
     return true;
 }
 
-static void emit_scalar_buffer_rows(struct spv_ctx *c, const struct xs_gfx10_inst *in, UINT32 byte_offset)
+static void emit_scalar_buffer_rows(struct spv_ctx *c, const struct xs_gfx10_inst *in, UINT32 byte_offset, UINT32 meta)
 {
     struct buffer_read_source source = {0};
     UINT32 rows[12], old[12], exec = c->c_true, i, k;
+    bool guarded;
 
     if ((c->a8_rt_mask & XS_SHADER_BUFFER_EXEC_GUARD) && !c->dpp_lane_mask)
         exec = load_exec_bool(c);
-    if (exec != c->c_true) resolve_buffer_read_source(c, &source, in->sbase, true);
-    if (source.kind == BUFFER_READ_SRV)
+    resolve_window_read_source(c, &source, in->sbase, meta);
+    if (exec != c->c_true && source.kind == BUFFER_READ_UNKNOWN)
+        resolve_buffer_read_source(c, &source, in->sbase, true);
+    guarded = exec != c->c_true && source.kind == BUFFER_READ_SRV;
+    if (guarded)
     {
         UINT32 active = alloc_id(c), inactive = alloc_id(c), merge = alloc_id(c);
 
@@ -8514,6 +8676,8 @@ static void emit_scalar_buffer_rows(struct spv_ctx *c, const struct xs_gfx10_ins
             rows[i] = value;
         }
     }
+    else if (source.raw_range.last)
+        emit_buffer_read_dwords_from_source(c, &source, in->sbase, byte_offset, ARRAY_SIZE(rows), rows);
     else emit_buffer_read_dwords(c, in->sbase, byte_offset, ARRAY_SIZE(rows), rows);
 
     for (i = 0; i < 3; ++i)
@@ -8521,7 +8685,7 @@ static void emit_scalar_buffer_rows(struct spv_ctx *c, const struct xs_gfx10_ins
         c->cur_pc = in[i].pc_dword;
         for (k = 0; k < 4; ++k)
         {
-            if (source.kind == BUFFER_READ_SRV) wr_v_u32_unmasked(c, in[i].vdata + k, rows[4 * i + k]);
+            if (guarded) wr_v_u32_unmasked(c, in[i].vdata + k, rows[4 * i + k]);
             else wr_v_u32(c, in[i].vdata + k, rows[4 * i + k]);
         }
     }
@@ -11065,12 +11229,16 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
         else if (in->enc == GFX10_ENC_MUBUF && in->op >= 0x08u && in->op <= 0x0bu)
         {
             /* buffer_load_ubyte / sbyte / ushort / sshort */
-            UINT32 dw = emit_buffer_read_u32(c, in->sbase, byte_off);
+            struct buffer_read_source source = {0};
             bool is_byte = (in->op == 0x08u || in->op == 0x09u);
             bool is_sgn  = (in->op == 0x09u || in->op == 0x0bu);
-            UINT32 sh = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32,
+            UINT32 dw, sh, wid;
+
+            resolve_window_read_source(c, &source, in->sbase, slot_meta);
+            dw = emit_buffer_read(c, &source, in->sbase, byte_off, false);
+            sh = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32,
                     emit_binop(c, SpvOpBitwiseAnd, c->t_u32, byte_off, const_u32(c, is_byte ? 3u : 2u)), const_u32(c, 3));
-            UINT32 wid = const_u32(c, is_byte ? 8u : 16u);
+            wid = const_u32(c, is_byte ? 8u : 16u);
             if (is_sgn)
                 r = emit_bitcast(c, c->t_u32, emit_triop(c, SpvOpBitFieldSExtract, c->t_i32, emit_bitcast(c, c->t_i32, dw), sh, wid));
             else
@@ -11094,6 +11262,7 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
         }
         else if (in->op >= 0x0cu && in->op <= 0x0fu)
         {
+            struct buffer_read_source source = {0};
             UINT32 words[4], k, n = 1;
 
             if (in->op == 0x0du) n = 2;
@@ -11103,10 +11272,11 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
                     && (bp->kind == PROV_HEAP_SRV || (bp->kind == PROV_DESC_TABLE
                     && resolve_table_desc_kind_impl(c, bp->root_slot, bp->static_offset_descs, true) == PROV_HEAP_SRV)))
             {
-                emit_scalar_buffer_rows(c, in, byte_off);
+                emit_scalar_buffer_rows(c, in, byte_off, slot_meta);
                 return 3;
             }
-            else emit_buffer_read_dwords(c, in->sbase, byte_off, n, words);
+            resolve_window_read_source(c, &source, in->sbase, slot_meta);
+            emit_buffer_read_dwords_from_source(c, &source, in->sbase, byte_off, n, words);
             for (k = 0; k < n; ++k) wr_v_u32(c, in->vdata + k, words[k]);
         }
         else if (in->op == 0x18u || in->op == 0x1au) /* buffer_store_byte / short */

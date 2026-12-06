@@ -596,19 +596,27 @@ static UINT64 xs_virtual_readable_bytes_at(const void *ptr, UINT64 max_bytes)
 
 /* Bound the query to the requested bytes. VirtualQuery can walk the entire
  * protection run, which can span gigabytes in a title allocation. */
-static UINT64 readable_bytes_at(const void *ptr, UINT64 max_bytes)
+static UINT64 xs_readable_bytes_at(const void *ptr, UINT64 max_bytes, struct gameos_read_epoch *epoch)
 {
     xs_direct_graphics_call call;
 
+    if (epoch) epoch->sequence = 0;
     if (!ptr || !max_bytes) return 0;
     if ((call = xs_watch_graphics_call()))
     {
         struct gameos_read_range range = {(UINT_PTR)ptr, max_bytes, ~0ull};
 
-        if (!call(GAMEOS_QUERY_READABLE_RANGES, &range, sizeof(range), NULL, 0) && range.readable != ~0ull)
+        if (!call(GAMEOS_QUERY_READABLE_RANGES, &range, sizeof(range), epoch, epoch ? sizeof(*epoch) : 0)
+                && range.readable != ~0ull)
             return min(range.readable, max_bytes);
     }
+    if (epoch) epoch->sequence = 0;
     return xs_virtual_readable_bytes_at(ptr, max_bytes);
+}
+
+static UINT64 readable_bytes_at(const void *ptr, UINT64 max_bytes)
+{
+    return xs_readable_bytes_at(ptr, max_bytes, NULL);
 }
 
 /* Verify every page of [ptr, ptr + size) is currently committed & CPU-readable
@@ -2986,6 +2994,64 @@ static bool xs_try_addref_locked(struct xs_unknown_hdr *hdr)
     return true;
 }
 
+/* Collection is serialized and each worker owns its current texture's scan
+ * state. Guard the data reads even when the protection stamp is current. */
+static bool xs_texture_scan_contents(const struct xs_resource *res, UINT32 start_sub, UINT64 readable_prefix,
+        bool whole_readable, UINT64 *mask, UINT32 *count, UINT64 *checksum)
+{
+    UINT64 previous_offset = 0, previous_size = 0, span_checksum = 0;
+    volatile bool complete = true;
+    bool span_readable = false;
+    UINT32 sub;
+
+    __TRY
+    {
+        for (sub = start_sub; sub < res->xg_sub_count; ++sub)
+        {
+            UINT64 offset = res->xg_sub_off[sub], size = res->xg_sub_len[sub];
+
+            if (!size) continue;
+            /* Packed mips can name the same tiled span. Fold every logical mip. */
+            if (offset != previous_offset || size != previous_size)
+            {
+                const BYTE *src = (const BYTE *)res->cpu_ptr + offset;
+
+                previous_offset = offset;
+                previous_size = size;
+                span_readable = (offset <= readable_prefix && size <= readable_prefix - offset)
+                        || is_memory_readable(src, size);
+                if (span_readable)
+                {
+                    if (res->is_tiled) span_checksum = quick_tiled_mip_checksum(src, size);
+                    else if (!xs_linear_checksum(NULL, src, size, &span_checksum))
+                    {
+                        complete = false;
+                        break;
+                    }
+                }
+                else if (whole_readable)
+                {
+                    complete = false;
+                    break;
+                }
+            }
+            if (!span_readable) continue;
+            if (!whole_readable)
+            {
+                if (sub < 64) *mask |= 1ull << sub;
+                ++*count;
+            }
+            *checksum ^= span_checksum + 0x9e3779b97f4a7c15ull + (*checksum << 6) + (*checksum >> 2);
+        }
+    }
+    __EXCEPT_PAGE_FAULT
+    {
+        complete = false;
+    }
+    __ENDTRY
+    return complete;
+}
+
 static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG now_ms,
         bool is_hot, bool in_cold_win, struct xs_dirty_tex_item *out_texs, UINT32 *n_dirty, UINT32 cap)
 {
@@ -2994,8 +3060,7 @@ static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG 
     UINT64 readable_mask = 0;
     UINT32 readable_count = 0;
     UINT64 combined_csum = 14695981039346656037ull;
-    UINT64 previous_offset = 0, previous_size = 0, span_checksum = 0;
-    bool span_readable = false;
+    UINT64 readable_prefix = 0;
     UINT32 sub;
 
     if (!res || !res->is_placed_x || !res->cpu_ptr || !res->host_res) return;
@@ -3044,41 +3109,26 @@ static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG 
         return;
 
     start_sub = res->host_base_mip;
-    whole_readable = (!start_sub && res->size_bytes && is_memory_readable(res->cpu_ptr, res->size_bytes));
+    if (!start_sub && res->size_bytes)
+    {
+        if (res->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            readable_prefix = readable_bytes_at(res->cpu_ptr, res->size_bytes);
+        else
+        {
+            if (!xs_read_epoch_current(&res->texture_read_epoch))
+                res->texture_readable = xs_readable_bytes_at(res->cpu_ptr, res->size_bytes, &res->texture_read_epoch);
+            readable_prefix = res->texture_readable;
+        }
+    }
+    whole_readable = readable_prefix && readable_prefix == res->size_bytes;
 
     if (whole_readable)
     {
         readable_count = res->xg_sub_count;
         readable_mask = (res->xg_sub_count >= 64) ? ~0ull : ((1ull << res->xg_sub_count) - 1ull);
     }
-    for (sub = start_sub; sub < res->xg_sub_count; ++sub)
-    {
-        UINT64 offset = res->xg_sub_off[sub], size = res->xg_sub_len[sub];
-
-        if (!size) continue;
-        /* Packed mips can name the same tiled span. Read it once, while
-         * folding each logical mip into the existing texture digest. */
-        if (offset != previous_offset || size != previous_size)
-        {
-            const BYTE *src = (const BYTE *)res->cpu_ptr + offset;
-
-            previous_offset = offset;
-            previous_size = size;
-            span_readable = whole_readable || is_memory_readable(src, size);
-            if (span_readable)
-            {
-                if (res->is_tiled) span_checksum = quick_tiled_mip_checksum(src, size);
-                else if (!xs_linear_checksum(NULL, src, size, &span_checksum)) return;
-            }
-        }
-        if (!span_readable) continue;
-        if (!whole_readable)
-        {
-            if (sub < 64) readable_mask |= 1ull << sub;
-            ++readable_count;
-        }
-        combined_csum ^= span_checksum + 0x9e3779b97f4a7c15ull + (combined_csum << 6) + (combined_csum >> 2);
-    }
+    if (!xs_texture_scan_contents(res, start_sub, readable_prefix, whole_readable,
+            &readable_mask, &readable_count, &combined_csum)) return;
 
     if (!readable_count)
     {
@@ -3129,6 +3179,7 @@ static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG 
     out_texs[*n_dirty].readable_mask = readable_mask;
     out_texs[*n_dirty].readable_count = readable_count;
     out_texs[*n_dirty].whole_readable = whole_readable;
+    out_texs[*n_dirty].read_epoch = whole_readable ? res->texture_read_epoch : (struct gameos_read_epoch){0};
     (*n_dirty)++;
 }
 
@@ -6848,17 +6899,24 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
 
             if (sub == end)
             {
+                bool query = !xs_read_epoch_current(&texs[ti].read_epoch);
                 UINT32 i;
 
                 first = sub;
                 end = min(res->xg_sub_count, sub + ARRAY_SIZE(ranges));
                 for (i = first; i < end; ++i)
                 {
+                    UINT64 offset = res->xg_sub_off[i];
                     UINT64 size = whole_readable || i >= 64 || (texs[ti].readable_mask & (1ull << i))
                             ? res->xg_sub_len[i] : 0;
-                    ranges[i - first] = (struct gameos_read_range){(UINT_PTR)res->cpu_ptr + res->xg_sub_off[i], size};
+
+                    if (size && (offset > res->size_bytes || size > res->size_bytes - offset)) query = true;
+                    ranges[i - first] = (struct gameos_read_range){(UINT_PTR)res->cpu_ptr + offset, size, size};
                 }
-                xs_query_read_ranges(ranges, end - first);
+                /* The collect already proved coverage for these mip spans.
+                 * Layout changes retain the batch query and fault-guarded copies. */
+                if (query) xs_query_read_ranges(ranges, end - first);
+                else TRACE("Reused readable layout for %u texture subresources.\n", end - first);
             }
             if (!whole_readable && sub < 64 && !(texs[ti].readable_mask & (1ull << sub))) continue;
             if (!job.src_size) continue;

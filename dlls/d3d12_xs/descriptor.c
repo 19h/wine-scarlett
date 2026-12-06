@@ -552,7 +552,7 @@ static UINT8 xs_dxgi_tex_tclass(DXGI_FORMAT fmt)
     }
 }
 
-enum { XS_TYPED_TWIN_BUCKETS = 1u << 17 };
+enum { XS_TYPED_TWIN_BUCKETS = 1u << 17, XS_WIDE_TWIN_CACHE_SIZE = 32u };
 
 static UINT32 xs_typed_view_hash(const struct xs_typed_view *view)
 {
@@ -574,35 +574,77 @@ static bool xs_desc_wide_twin(const struct xs_desc_heap *h, UINT32 off)
     return (h->dev->create_wide_buffer_srv || h->dev->create_raw_window_srv) && off > XS_DESC_WIDE_BASE;
 }
 
+static inline struct xs_retired_wide_twin *xs_desc_wide_retirement(const struct xs_desc_heap *h, UINT32 off)
+{
+    return &h->retired_wide_twins[off - XS_DESC_WIDE_BASE - 1];
+}
+
+static void xs_desc_unlink_retired_wide_twin(struct xs_desc_heap *h, UINT32 off)
+{
+    const struct xs_retired_wide_twin *links = xs_desc_wide_retirement(h, off);
+    struct xs_twin_range *range = &h->twin_range[1];
+
+    if (links->prev) xs_desc_wide_retirement(h, links->prev)->next = links->next;
+    else range->retired_head = links->next;
+    if (links->next) xs_desc_wide_retirement(h, links->next)->prev = links->prev;
+    else range->retired_tail = links->prev;
+    --h->retired_wide_twin_count;
+}
+
 static void xs_desc_retire_twin(struct xs_desc_heap *h, UINT32 off)
 {
-    struct xs_twin_range *range = &h->twin_range[xs_desc_wide_twin(h, off)];
+    bool wide = xs_desc_wide_twin(h, off);
+    struct xs_twin_range *range = &h->twin_range[wide];
     struct xs_typed_twin *twin = &h->typed_twins[off];
 
-    twin->next = 0;
     twin->retire_epoch = __atomic_load_n(&h->dev->submit_epoch, __ATOMIC_RELAXED);
-    if (range->retired_tail)
-        h->typed_twins[range->retired_tail].next = off;
+    if (wide)
+    {
+        /* Keep the same immutable view available through its hash key.
+         * Only allocating the slot to another key requires a fence. */
+        *xs_desc_wide_retirement(h, off) = (struct xs_retired_wide_twin){range->retired_tail, 0};
+        if (range->retired_tail) xs_desc_wide_retirement(h, range->retired_tail)->next = off;
+        ++h->retired_wide_twin_count;
+    }
     else
-        range->retired_head = off;
+    {
+        twin->next = 0;
+        if (range->retired_tail) h->typed_twins[range->retired_tail].next = off;
+    }
+    if (!range->retired_tail) range->retired_head = off;
     range->retired_tail = off;
+}
+
+static void xs_desc_unhash_twin(struct xs_desc_heap *h, UINT32 off)
+{
+    const struct xs_typed_twin *twin = &h->typed_twins[off];
+    UINT32 *link = &h->typed_twin_buckets[xs_typed_view_hash(&twin->view)];
+
+    while (*link != off)
+        link = &h->typed_twins[*link].next;
+    *link = twin->next;
 }
 
 /* A replaced record and its view can still be read by a submitted list. */
 static void xs_desc_release_twin(struct xs_desc_heap *h, UINT32 off)
 {
     struct xs_typed_twin *twin = &h->typed_twins[off];
-    UINT32 *link;
 
     if (--twin->references) return;
 
-    link = &h->typed_twin_buckets[xs_typed_view_hash(&twin->view)];
-    while (*link != off)
-        link = &h->typed_twins[*link].next;
-    *link = twin->next;
+    if (!xs_desc_wide_twin(h, off)) xs_desc_unhash_twin(h, off);
     xs_desc_retire_twin(h, off);
     if (twin->raw_window) xs_desc_release_twin(h, twin->raw_window);
     if (twin->raw_row_window) xs_desc_release_twin(h, twin->raw_row_window);
+}
+
+static void xs_desc_retain_twin(struct xs_desc_heap *h, UINT32 off, bool reused)
+{
+    struct xs_typed_twin *twin = &h->typed_twins[off];
+
+    if (reused && !twin->references && xs_desc_wide_twin(h, off))
+        xs_desc_unlink_retired_wide_twin(h, off);
+    ++twin->references;
 }
 
 /* Called with page_lock held. */
@@ -615,21 +657,33 @@ static void xs_desc_drop_twin(struct xs_desc_heap *h, UINT32 host_idx)
     xs_desc_release_twin(h, off);
 }
 
-static UINT32 xs_desc_allocate_twin(struct xs_desc_heap *h, bool wide, bool range_record)
+static UINT32 xs_desc_allocate_twin(struct xs_desc_heap *h, const struct xs_typed_view *view, bool wide, bool range_record)
 {
     struct xs_twin_range *range = &h->twin_range[wide];
     UINT32 limit = wide ? XS_DESC_WIDE_SLOTS : xs_desc_wide_twin(h, XS_DESC_TYPED_SLOTS) ? XS_DESC_WIDE_BASE : XS_DESC_TYPED_SLOTS;
     UINT32 off = range->retired_head;
 
-    if (off)
+    /* Window traffic often rotates among a few views of one backing.
+     * Prefer an unused slot while the small cache is under capacity.
+     * A change of backing keeps the usual completed-slot reclamation. */
+    if (off && !(wide && range->allocated < limit && h->retired_wide_twin_count < XS_WIDE_TWIN_CACHE_SIZE
+            && h->typed_twins[off].view.resource == view->resource))
     {
         struct xs_typed_twin *twin = &h->typed_twins[off];
         if (twin->retire_epoch > h->typed_twin_safe_epoch)
             h->typed_twin_safe_epoch = xs_device_gpu_safe_epoch(h->dev);
         if (twin->retire_epoch <= h->typed_twin_safe_epoch)
         {
-            range->retired_head = twin->next;
-            if (!range->retired_head) range->retired_tail = 0;
+            if (wide)
+            {
+                xs_desc_unlink_retired_wide_twin(h, off);
+                if (twin->view.resource) xs_desc_unhash_twin(h, off);
+            }
+            else
+            {
+                range->retired_head = twin->next;
+                if (!range->retired_head) range->retired_tail = 0;
+            }
             if (twin->view.resource)
             {
                 if (range_record && !twin->raw_window)
@@ -693,33 +747,34 @@ static UINT32 xs_desc_acquire_raw_window(struct xs_desc_heap *h, const struct xs
     D3D12_CPU_DESCRIPTOR_HANDLE dst;
     struct xs_typed_twin *twin;
     UINT32 bucket, off;
+    BOOL created;
 
     view.count = XS_DESC_RAW_WINDOW_SIZE / texel_size;
     view.first_element = offset / texel_size;
     if (rows) view.format = DXGI_FORMAT_R32G32B32A32_UINT;
     bucket = xs_typed_view_hash(&view);
-    if (!(off = xs_desc_find_twin(h, &view, true, bucket)))
+    if ((off = xs_desc_find_twin(h, &view, true, bucket)))
     {
-        BOOL created;
-
-        if (!(off = xs_desc_allocate_twin(h, true, false))) return 0;
-        dst.ptr = h->host_cpu_start.ptr + (SIZE_T)(XS_DESC_TYPED_BASE + off - 1u) * h->host_inc;
-        if (rows)
-            created = h->dev->create_wide_buffer_srv(h->dev->host_dev0, view.resource, offset, XS_DESC_RAW_WINDOW_SIZE, dst);
-        else
-            created = h->dev->create_raw_window_srv(h->dev->host_dev0, view.resource, offset, XS_DESC_RAW_WINDOW_SIZE, dst);
-        if (!created)
-        {
-            xs_desc_retire_twin(h, off);
-            return 0;
-        }
-        twin = &h->typed_twins[off];
-        ID3D12Resource_AddRef(view.resource);
-        twin->view = view;
-        twin->next = h->typed_twin_buckets[bucket];
-        h->typed_twin_buckets[bucket] = off;
+        xs_desc_retain_twin(h, off, true);
+        return off;
     }
-    ++h->typed_twins[off].references;
+    if (!(off = xs_desc_allocate_twin(h, &view, true, false))) return 0;
+    dst.ptr = h->host_cpu_start.ptr + (SIZE_T)(XS_DESC_TYPED_BASE + off - 1u) * h->host_inc;
+    if (rows)
+        created = h->dev->create_wide_buffer_srv(h->dev->host_dev0, view.resource, offset, XS_DESC_RAW_WINDOW_SIZE, dst);
+    else
+        created = h->dev->create_raw_window_srv(h->dev->host_dev0, view.resource, offset, XS_DESC_RAW_WINDOW_SIZE, dst);
+    if (!created)
+    {
+        xs_desc_retire_twin(h, off);
+        return 0;
+    }
+    twin = &h->typed_twins[off];
+    ID3D12Resource_AddRef(view.resource);
+    twin->view = view;
+    twin->next = h->typed_twin_buckets[bucket];
+    h->typed_twin_buckets[bucket] = off;
+    xs_desc_retain_twin(h, off, false);
     return off;
 }
 
@@ -731,7 +786,7 @@ static UINT32 xs_desc_install_twin_locked(struct xs_device *dev, struct xs_desc_
     struct xs_typed_twin *twin;
     UINT32 bucket, twin_off, meta;
     bool wide = typed_tclass == XS_TCLASS_WIDE_RAW;
-    bool raw_window = typed_tclass == XS_TCLASS_RAW_WINDOW;
+    bool raw_window = typed_tclass == XS_TCLASS_RAW_WINDOW, reused;
 
     if (typed_tclass == XS_TCLASS_PACKED_B5)
         return XS_SLOT_META_PACKED_B5;
@@ -769,11 +824,12 @@ static UINT32 xs_desc_install_twin_locked(struct xs_device *dev, struct xs_desc_
     /* A shared twin is immutable until no primary names it and the GPU has finished with it. */
     AcquireSRWLockExclusive(&dst_heap->page_lock);
     twin_off = xs_desc_find_twin(dst_heap, view, wide, bucket);
+    reused = twin_off != 0;
 
     if (!twin_off)
     {
         D3D12_CPU_DESCRIPTOR_HANDLE dst;
-        twin_off = xs_desc_allocate_twin(dst_heap, wide, raw_window);
+        twin_off = xs_desc_allocate_twin(dst_heap, view, wide, raw_window);
         if (!twin_off)
         {
             static LONG warned;
@@ -852,9 +908,9 @@ static UINT32 xs_desc_install_twin_locked(struct xs_device *dev, struct xs_desc_
     meta = xs_desc_twin_meta(elem_stride, sub_off, twin_off, typed_tclass);
     if (dst_heap->typed_twin_slot[host_idx] != twin_off)
     {
+        xs_desc_retain_twin(dst_heap, twin_off, reused);
         xs_desc_unpublish_raw_window(dst_heap, host_idx, meta);
         xs_desc_drop_twin(dst_heap, host_idx);
-        ++dst_heap->typed_twins[twin_off].references;
         __atomic_store_n(&dst_heap->typed_twin_slot[host_idx], twin_off, __ATOMIC_RELAXED);
     }
     ReleaseSRWLockExclusive(&dst_heap->page_lock);
@@ -3364,6 +3420,7 @@ static ULONG WINAPI xs_dh_Release(struct xs_desc_heap *h)
         if (h->pool_gen) HeapFree(GetProcessHeap(), 0, h->pool_gen);
         if (h->typed_twin_slot) HeapFree(GetProcessHeap(), 0, h->typed_twin_slot);
         if (h->typed_twin_buckets) HeapFree(GetProcessHeap(), 0, h->typed_twin_buckets);
+        if (h->retired_wide_twins) HeapFree(GetProcessHeap(), 0, h->retired_wide_twins);
         if (h->typed_twins)
         {
             UINT32 range, i;
@@ -3915,6 +3972,13 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
                     (XS_DESC_TYPED_SLOTS + 1u) * sizeof(*h->typed_twins));
             h->typed_twin_buckets = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
                     XS_TYPED_TWIN_BUCKETS * sizeof(*h->typed_twin_buckets));
+            if (xs_desc_wide_twin(h, XS_DESC_TYPED_SLOTS)
+                    && !(h->retired_wide_twins = HeapAlloc(GetProcessHeap(), 0,
+                            XS_DESC_WIDE_SLOTS * sizeof(*h->retired_wide_twins))))
+            {
+                xs_dh_Release(h);
+                return E_OUTOFMEMORY;
+            }
             if (!h->ring_pt || !h->pool_owner || !h->pool_touch || !h->pool_touch_epoch || !h->pool_gen
                     || !h->pending_pages || !h->eviction || !h->typed_twin_slot || !h->typed_twins || !h->typed_twin_buckets)
             {

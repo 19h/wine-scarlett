@@ -52,7 +52,7 @@ typedef HRESULT (WINAPI *clear_mapping_fn)(void *, UINT64, UINT, UINT);
 typedef LONG (WINAPI *graphics_call)(ULONG, void *, ULONG, void *, ULONG);
 
 enum { PAGE = 4096, WIDTH = 16 * PAGE, PAGE_SLOTS = PAGE / XS_DESC_INC_CBV_SRV_UAV, PAGES = 256,
-        ACTIVE = 96, WARMUP = 4, PASSES = 24 };
+        ACTIVE = 96, WARMUP = 4, PASSES = 24, STAGED_MAX_WIDTH = 4096 };
 
 static unsigned int page_slot(unsigned int first, unsigned int page, bool scattered)
 {
@@ -1428,7 +1428,7 @@ int main(int argc, char **argv)
         return grouped_watch_parity();
     EXPECT(argc <= 2 || api_copy || (argc == 3 && api_distinct) || (bound && (paged_rewrite || staged_distinct))
             || (argc == 3 && write_payload) || sized);
-    EXPECT(staged_width && staged_width <= 256 && page_count && (!sized || page_count <= PAGES));
+    EXPECT(staged_width && staged_width <= STAGED_MAX_WIDTH && page_count && (!sized || page_count <= PAGES));
     dll = LoadLibraryA("d3d12_xs.dll");
     done = CreateEventW(NULL, FALSE, FALSE, NULL);
     EXPECT((argc == 1 || api_writes || timing || placed || placed_zero || overlap || remap || upload || full_scan_batch)
@@ -1572,7 +1572,7 @@ int main(int argc, char **argv)
                 EXPECT(offset < device->transient_size);
                 if ((staged_rewrite && !staged_distinct) || write_payload)
                 {
-                    BYTE expected[256];
+                    BYTE expected[STAGED_MAX_WIDTH];
 
                     /* Each submit must refresh the shared range even when
                      * it uses the same slot and layout as an older submit. */
@@ -1623,7 +1623,7 @@ int main(int argc, char **argv)
         }
         if (write_payload)
         {
-            BYTE expected[256];
+            BYTE expected[STAGED_MAX_WIDTH];
 
             memset(expected, 0x80 + PASSES, staged_width);
             for (page = 0; page < page_count; ++page)

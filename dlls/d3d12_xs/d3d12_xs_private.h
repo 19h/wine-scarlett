@@ -580,7 +580,8 @@ struct xs_stage_ent
     LONG        sync_serial; /* last xs_stage_sync_lists pass that looked at it */
     UINT32      hashed;      /* h_lo/h_hi describe the slot */
     struct gameos_read_epoch read_epoch;
-    UINT64      readable;   /* readable extent certified by read_epoch */
+    UINT32      readable;   /* readable extent certified by read_epoch, at most size */
+    UINT32      content_generation; /* advances whenever CPU staging changes the slot */
 };
 /* A command list's note of a mirror slot it bound since Reset; valid while the quarter generation still matches. */
 struct xs_stage_ref { UINT64 key_va; const BYTE *src; UINT64 ring_off; UINT32 size, ent, q_gen, quarter; };

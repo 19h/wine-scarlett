@@ -2902,6 +2902,7 @@ static struct vkd3d_cbuffer_desc *vkd3d_cbuffer_desc_create(struct d3d12_device 
 
     desc->h.magic = VKD3D_DESCRIPTOR_MAGIC_CBV;
     desc->h.vk_descriptor_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    __atomic_store_n(&desc->h.buffer_offset_key, 0, __ATOMIC_RELAXED);
     desc->h.refcount = 1;
 
     return desc;
@@ -2922,6 +2923,7 @@ static struct vkd3d_view *vkd3d_view_create(uint32_t magic, VkDescriptorType vk_
 
     view->h.magic = magic;
     view->h.vk_descriptor_type = vk_descriptor_type;
+    __atomic_store_n(&view->h.buffer_offset_key, 0, __ATOMIC_RELAXED);
     view->h.refcount = 1;
     view->v.type = type;
     view->v.vk_counter_view = VK_NULL_HANDLE;
@@ -3542,6 +3544,7 @@ bool vkd3d_create_buffer_view(struct d3d12_device *device, uint32_t magic, VkBuf
         return false;
     }
 
+    __atomic_store_n(&object->h.buffer_offset_key, (uint32_t)offset | 1u, __ATOMIC_RELAXED);
     object->v.u.vk_buffer_view = vk_view;
     object->v.format = format;
     object->v.info.buffer.offset = offset;
@@ -3552,6 +3555,15 @@ bool vkd3d_create_buffer_view(struct d3d12_device *device, uint32_t magic, VkBuf
 }
 
 #define VKD3D_VIEW_RAW_BUFFER 0x1
+
+/* Descriptor object storage remains allocated until device destruction.
+ * Read the offset hint atomically because the slot may have released
+ * and recycled its object. A possible match still needs a reference
+ * and the exact view comparison. */
+static inline bool vkd3d_buffer_view_may_match_offset(const struct vkd3d_desc_header *header, VkDeviceSize offset)
+{
+    return header && __atomic_load_n(&header->buffer_offset_key, __ATOMIC_RELAXED) == ((uint32_t)offset | 1u);
+}
 
 void vkd3d_enable_transient_buffer_srv_cache(ID3D12Resource *iface)
 {
@@ -3587,7 +3599,7 @@ static bool vkd3d_create_transient_buffer_srv(struct d3d12_device *device, struc
     /* As with a descriptor read, the view pool keeps object storage live.
      * Recheck the slot after taking a reference in case it was recycled. */
     old = __atomic_load_n(&cache->views[slot], __ATOMIC_ACQUIRE);
-    if (old && vkd3d_view_incref(old))
+    if (old && vkd3d_buffer_view_may_match_offset(&old->h, offset) && vkd3d_view_incref(old))
     {
         if (old == __atomic_load_n(&cache->views[slot], __ATOMIC_ACQUIRE)
                 && old->v.info.buffer.offset == offset && old->v.info.buffer.size == size)
@@ -3682,7 +3694,7 @@ static bool vkd3d_create_buffer_view_for_resource(struct d3d12_device *device,
         d3d12_resource_get_buffer_view_serial(resource);
         /* The descriptor being written already holds this very view (the same descriptor written again):
          * keep it. The serial tells this resource's buffer from a later one with the same handle. */
-        if (dst)
+        if (dst && vkd3d_buffer_view_may_match_offset(__atomic_load_n(&dst->s.u.header, __ATOMIC_ACQUIRE), byte_off))
         {
             void *object = d3d12_desc_get_object_ref(dst, device);
             struct vkd3d_view *cur = object;

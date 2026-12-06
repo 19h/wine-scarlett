@@ -686,6 +686,7 @@ struct vkd3d_desc_header
     unsigned int volatile refcount;
     void *next;
     VkDescriptorType vk_descriptor_type;
+    uint32_t buffer_offset_key;
 };
 
 struct vkd3d_view

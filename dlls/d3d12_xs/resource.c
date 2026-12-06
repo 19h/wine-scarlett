@@ -488,6 +488,63 @@ static bool xs_needs_placed_watch(const struct xs_resource *res)
             && res->host_res && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && res->desc.Width;
 }
 
+#define XS_PLACED_WATCH_SORT_MIN (4 * GAMEOS_WATCH_GROUP_SIZE)
+
+static bool xs_update_placed_watch_order(struct xs_device *dev, struct xs_resource *res, bool add)
+{
+    struct xs_resource **bufs = dev->wbuf_cache;
+    UINT_PTR address = (UINT_PTR)res->cpu_ptr;
+    UINT32 count = dev->wbuf_count, lo = 0, hi = count;
+
+    if (count < XS_PLACED_WATCH_SORT_MIN + !add || (add && count == dev->wbuf_cap))
+        return false;
+
+    while (lo < hi)
+    {
+        UINT32 mid = lo + (hi - lo) / 2;
+
+        if ((UINT_PTR)bufs[mid]->cpu_ptr < address) lo = mid + 1;
+        else hi = mid;
+    }
+
+    if (add)
+    {
+        memmove(bufs + lo + 1, bufs + lo, (count - lo) * sizeof(*bufs));
+        bufs[lo] = res;
+        ++dev->wbuf_count;
+    }
+    else
+    {
+        while (lo < count && bufs[lo]->cpu_ptr == res->cpu_ptr && bufs[lo] != res) ++lo;
+        if (lo == count || bufs[lo] != res) return false;
+        --dev->wbuf_count;
+        memmove(bufs + lo, bufs + lo + 1, (dev->wbuf_count - lo) * sizeof(*bufs));
+    }
+    return true;
+}
+
+static void xs_change_placed_watch_membership(struct xs_device *dev, struct xs_resource *res, bool add)
+{
+    UINT64 previous = dev->placed_watch_generation++;
+
+    if (dev->wbuf_count < XS_PLACED_WATCH_SORT_MIN) return;
+    if (dev->placed_watch_snapshot_active)
+    {
+        UINT32 i = dev->placed_watch_change_count;
+
+        /* A last release keeps the wrapper alive until the scan returns.
+         * If the log fills, the generation forces a fresh snapshot. */
+        if (i < ARRAY_SIZE(dev->placed_watch_changes) && previous - dev->wbuf_generation == i)
+        {
+            dev->placed_watch_changes[i].resource = res;
+            dev->placed_watch_changes[i].add = add;
+            ++dev->placed_watch_change_count;
+        }
+    }
+    else if (dev->wbuf_generation == previous && xs_update_placed_watch_order(dev, res, add))
+        dev->wbuf_generation = dev->placed_watch_generation;
+}
+
 /* The bitmap follows the VA slots in the same allocation. Keeping the
  * original slot numbers preserves the collector's cold-scan window. */
 static UINT64 *xs_va_upload_mask(const struct xs_device *dev)
@@ -545,7 +602,8 @@ static void xs_va_register(struct xs_device *dev, struct xs_resource *res)
                 && !(res->desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
                 && (res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || res->mapped_upload_ptr));
         dev->va_count++;
-        if ((res->placed_watch_registered = xs_needs_placed_watch(res))) ++dev->placed_watch_generation;
+        if ((res->placed_watch_registered = xs_needs_placed_watch(res)))
+            xs_change_placed_watch_membership(dev, res, true);
     }
     LeaveCriticalSection(&dev->lock);
 }
@@ -570,7 +628,7 @@ static void xs_va_unregister_locked(struct xs_device *dev, struct xs_resource *r
             xs_va_set_upload_candidate(dev, last, false);
             if (res->placed_watch_registered)
             {
-                ++dev->placed_watch_generation;
+                xs_change_placed_watch_membership(dev, res, false);
                 res->placed_watch_registered = false;
             }
             break;
@@ -4979,7 +5037,7 @@ static struct xs_watch_plan *xs_query_watch_plan(struct xs_device *dev, xs_direc
     /* Group state follows the active slices. A count change moves that
      * boundary, but complete groups still have the same slice offsets. */
     groups = (struct gameos_watch_group *)(plan->slices + (SIZE_T)3 * count);
-    grouped = count >= 4 * GAMEOS_WATCH_GROUP_SIZE && !ReadAcquire(&grouped_unsupported);
+    grouped = count >= XS_PLACED_WATCH_SORT_MIN && !ReadAcquire(&grouped_unsupported);
     changed = plan->count != count || plan->grouped != grouped;
     if (grouped && changed)
     {
@@ -5822,9 +5880,20 @@ static void xs_resource_free_body(struct xs_resource *r, bool release_dev, bool 
 static void xs_end_placed_watch_snapshot(struct xs_device *dev)
 {
     struct xs_resource *retired, *next;
+    UINT32 i;
 
     xs_dev_lock_enter(&dev->lock);
     dev->placed_watch_snapshot_active = false;
+    if (dev->placed_watch_generation - dev->wbuf_generation == dev->placed_watch_change_count)
+    {
+        for (i = 0; i < dev->placed_watch_change_count; ++i)
+        {
+            if (!xs_update_placed_watch_order(dev, dev->placed_watch_changes[i].resource,
+                    dev->placed_watch_changes[i].add)) break;
+            ++dev->wbuf_generation;
+        }
+    }
+    dev->placed_watch_change_count = 0;
     retired = dev->placed_watch_retired;
     dev->placed_watch_retired = NULL;
     LeaveCriticalSection(&dev->lock);
@@ -5858,7 +5927,7 @@ static void xs_rebuild_placed_watch_cache(struct xs_device *dev, struct xs_resou
 
     /* Group nearby addresses for layout validation. A change to one range
      * then disturbs fewer groups even if Wine created their views out of order. */
-    if (count >= 4 * GAMEOS_WATCH_GROUP_SIZE)
+    if (count >= XS_PLACED_WATCH_SORT_MIN)
     {
         for (i = 1; i < count && (UINT_PTR)bufs[i - 1]->cpu_ptr <= (UINT_PTR)bufs[i]->cpu_ptr; ++i) ;
         if (i != count) qsort(bufs, count, sizeof(*bufs), xs_compare_placed_watch_address);

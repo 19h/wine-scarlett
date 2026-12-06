@@ -534,6 +534,7 @@ struct d3d12_resource
     const struct vkd3d_format *format;
 
     D3D12_GPU_VIRTUAL_ADDRESS gpu_address;
+    VkDeviceAddress bound_buffer_address;
     uint64_t buffer_offset; /* Vulkan buffer prefix for a sparse window. */
     void *host_allocation;
     union

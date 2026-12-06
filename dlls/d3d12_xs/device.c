@@ -592,7 +592,7 @@ static void xs_root_sig_init_compute_batch(struct xs_root_sig *rs, const void *b
     UINT words;
     ID3DBlob *serialized;
 
-    if (!rs->dev->compute_batch_signature || rs->has_root_descs || !rs->num_desc_tables || !rs->params
+    if (!rs->dev->compute_batch_enabled || rs->has_root_descs || !rs->num_desc_tables || !rs->params
             || rs->num_params >= ARRAY_SIZE(params) || rs->total_user_data_dwords > 62)
         return;
     words = rs->desc_table_pc_offset / sizeof(UINT32) + rs->num_desc_tables;
@@ -1683,14 +1683,10 @@ static void xs_device_init_mesh_merge(struct xs_device *dev)
 
 static void xs_device_init_compute_batch(struct xs_device *dev)
 {
-    const D3D12_INDIRECT_ARGUMENT_DESC arg = {.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH};
-    const D3D12_COMMAND_SIGNATURE_DESC sig = {sizeof(D3D12_DISPATCH_ARGUMENTS), 1, &arg};
     const char *option = XS_GETENV("XS_COMPUTE_BATCH");
 
-    if (!option || strcmp(option, "1") || !dev->set_scarlett_descriptor_table
-            || XS_GETENV("XS_OP_TIMING") || XS_GETENV("XS_CHECKPOINTS") || XS_GETENV("XS_BREADCRUMB")) return;
-    ID3D12Device2_CreateCommandSignature(dev->host_dev, &sig, NULL,
-            &IID_ID3D12CommandSignature, (void **)&dev->compute_batch_signature);
+    dev->compute_batch_enabled = option && !strcmp(option, "1") && dev->set_scarlett_descriptor_table
+            && !XS_GETENV("XS_OP_TIMING") && !XS_GETENV("XS_CHECKPOINTS") && !XS_GETENV("XS_BREADCRUMB");
 }
 
 static bool xs_indirect_stage_read_only(const void *code, SIZE_T bytes)
@@ -3384,7 +3380,6 @@ void xs_device_release(struct xs_device *dev)
         if (dev->indirect_clamp_pso) ID3D12PipelineState_Release(dev->indirect_clamp_pso);
         if (dev->indirect_batch_pso) ID3D12PipelineState_Release(dev->indirect_batch_pso);
         if (dev->mesh_merge_signature) ID3D12CommandSignature_Release(dev->mesh_merge_signature);
-        if (dev->compute_batch_signature) ID3D12CommandSignature_Release(dev->compute_batch_signature);
         if (dev->indirect_clamp_rs) ID3D12RootSignature_Release(dev->indirect_clamp_rs);
         if (dev->detile_pso) ID3D12PipelineState_Release(dev->detile_pso);
         if (dev->detile_rs) ID3D12RootSignature_Release(dev->detile_rs);

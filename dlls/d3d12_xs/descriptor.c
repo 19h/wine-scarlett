@@ -130,6 +130,7 @@ struct xs_desc_table_binding
 struct xs_desc_table_cache
 {
     struct xs_desc_table_binding entries[1u << XS_DESC_TABLE_CACHE_BITS];
+    UINT64 *published_slots;
     LONG64 epochs[];
 };
 
@@ -883,6 +884,15 @@ static inline void xs_desc_set_slot_meta(struct xs_desc_heap *h, UINT32 idx, UIN
         UINT32 meta, UINT32 records)
 {
     h->entries[idx].needs_population = false;
+    if (h->table_cache && h->table_cache->published_slots && idx >= XS_DESC_RING_BASE)
+    {
+        UINT32 slot = idx - XS_DESC_RING_BASE;
+        UINT64 bit = 1ull << (slot % 64), *word = &h->table_cache->published_slots[slot / 64];
+
+        /* Publishers and the page drain share desc_lock. Remember slots
+         * whose host metadata may need reconciling even with zero guest bytes. */
+        *word = (*word & ~bit) | (h->entries[idx].kind != XS_DESC_EMPTY ? bit : 0);
+    }
     /* A zero epoch proves that no nonempty host descriptor has been
      * published for this guest page and no table has certified it. */
     if (h->table_cache && h->entries[idx].kind != XS_DESC_EMPTY)
@@ -1095,6 +1105,7 @@ static void xs_desc_populate_page(struct xs_device *dev, struct xs_desc_heap *h,
 {
     static const BYTE empty[(1u << XS_DESC_PAGE_SHIFT) * XS_DESC_INC_CBV_SRV_UAV];
     UINT32 records[1u << XS_DESC_PAGE_SHIFT][XS_DESC_INC_CBV_SRV_UAV / sizeof(UINT32)];
+    const UINT64 *published = h->table_cache ? h->table_cache->published_slots : NULL;
     UINT32 count, k = 0;
 
     if (first >= h->desc.NumDescriptors) return;
@@ -1134,16 +1145,31 @@ static void xs_desc_populate_page(struct xs_device *dev, struct xs_desc_heap *h,
                 k += n;
                 continue;
             }
-            for (j = 0; j < n; ++j)
+            for (j = 0; j < n;)
             {
-                const UINT32 *dw = records[j];
-                UINT32 idx = first + k + j;
+                UINT32 idx = first + k + j, slot = idx - XS_DESC_RING_BASE;
+                UINT32 low = idx % 64, len = min(n - j, 64 - low), i;
+                UINT64 selected = published ? published[slot / 64] >> low : 0;
 
-                /* The shadow may omit descriptors written directly to the host. */
-                if (h->entries[idx].kind == XS_DESC_EMPTY && !xs_is_cbv(dw)
-                        && !xs_is_buffer_srv(dw) && dw[0] != XS_DESC_TOKEN_MAGIC)
-                    continue;
-                xs_desc_sync_slot_at_locked(dev, h, idx, dw, true, host_first + k + j, NULL);
+                selected &= ~0ull >> (64 - len);
+                if (!published || memcmp(records[j], empty, len * sizeof(records[0])))
+                {
+                    for (i = 0; i < len; ++i)
+                    {
+                        const UINT32 *dw = records[j + i];
+
+                        if ((!published && h->entries[idx + i].kind != XS_DESC_EMPTY)
+                                || xs_is_cbv(dw) || xs_is_buffer_srv(dw) || dw[0] == XS_DESC_TOKEN_MAGIC)
+                            selected |= 1ull << i;
+                    }
+                }
+                while (selected)
+                {
+                    i = __builtin_ctzll(selected);
+                    xs_desc_sync_slot_at_locked(dev, h, idx + i, records[j + i], true, host_first + k + j + i, NULL);
+                    selected &= selected - 1;
+                }
+                j += len;
             }
         }
         else
@@ -3781,15 +3807,18 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
     {
         SIZE_T pages = ((desc->NumDescriptors - 1) >> XS_DESC_PAGE_SHIFT) + 1;
         SIZE_T max_records = min(desc->NumDescriptors, XS_DESC_MAX_SYNC_SLOTS) * h->xbox_inc;
+        SIZE_T words = h->ring_pt ? ((SIZE_T)desc->NumDescriptors - XS_DESC_RING_BASE + 63) / 64 : 0;
 
         h->table_cache = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
                 sizeof(*h->table_cache) + pages * sizeof(h->table_cache->epochs[0])
-                + ARRAY_SIZE(h->table_cache->entries) * max_records);
+                + words * sizeof(UINT64) + ARRAY_SIZE(h->table_cache->entries) * max_records);
         if (h->table_cache)
         {
-            BYTE *records = (BYTE *)&h->table_cache->epochs[pages];
+            UINT64 *published = (UINT64 *)&h->table_cache->epochs[pages];
+            BYTE *records = (BYTE *)(published + words);
             UINT32 i;
 
+            if (words) h->table_cache->published_slots = published;
             for (i = 0; i < ARRAY_SIZE(h->table_cache->entries); ++i)
                 h->table_cache->entries[i].records = records + i * max_records;
         }

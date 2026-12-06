@@ -1395,8 +1395,8 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
                 /* A cached copy named by a static slot survives the raw-view sweep. */
                 if (same && de->res && de->persistent_raw_srv)
                     return;
-                /* Static views of one guest tile can share one sparse
-                 * buffer and retain their individual descriptor offsets. */
+                /* Static views covering the same guest tiles can share
+                 * a sparse buffer and keep their individual offsets. */
                 if (!registered && dev->sparse)
                     stable = xs_resource_get_or_create_sparse_srv(dev, va, size, true);
                 if (!stable) stable = xs_persistent_buffer_view(dev, va, size);

@@ -6905,7 +6905,7 @@ static bool xs_prepare_gpu_detile(struct xs_cmd_queue *q,
 struct xs_texture_upload_status
 {
     UINT64 checksum;
-    bool started, refreshed, failed, compared, unchanged;
+    bool started, forced, refreshed, failed, compared, unchanged;
 };
 
 #define XS_TEXTURE_MAX_BANDS 16u
@@ -6984,6 +6984,7 @@ typedef HRESULT (__cdecl *xs_copy_texture_span_fn)(void *, void *, UINT32, const
 
 struct xs_texture_upload_batch
 {
+    struct xs_upload_recording *upload;
     ID3D12GraphicsCommandList *list;
     struct xs_resource *target;
     D3D12_RESOURCE_STATES target_state;
@@ -6997,7 +6998,7 @@ struct xs_texture_upload_batch
     ID3D12Resource *detile_scratch;
     UINT64 cpu_bytes, detile_bytes;
     UINT32 count, capacity;
-    bool recorded;
+    bool recorded, check_only;
 };
 
 struct xs_texture_pack_task
@@ -7017,6 +7018,7 @@ struct xs_texture_pack
     SRWLOCK reserve_lock;
     UINT32 count;
     LONG next, next_worker;
+    bool check_only;
 };
 
 static bool xs_reserve_texture_upload(struct xs_device *dev, struct xs_texture_upload *job)
@@ -7157,7 +7159,7 @@ static bool xs_pack_texture_bands(struct xs_texture_pack *pack, struct xs_textur
 
         /* Repeatedly changing bands can be captured during comparison.
          * The saved bytes and their digests come from the same guarded read. */
-        if (bands->capture_mask)
+        if (!pack->check_only && bands->capture_mask)
         {
             UINT32 first = __builtin_ctz(bands->capture_mask), end = 32 - __builtin_clz(bands->capture_mask);
             UINT64 bytes;
@@ -7180,6 +7182,7 @@ static bool xs_pack_texture_bands(struct xs_texture_pack *pack, struct xs_textur
             if (!xs_hash128_guarded(dst, src + offset, min(bands->pitch, job->src_size - offset), &digest))
                 return false;
             if (digest.lo == bands->digests[i].lo && digest.hi == bands->digests[i].hi) continue;
+            if (pack->check_only) return false;
             if (dst) captured_digests[i] = digest;
             changed |= 1u << i;
         }
@@ -7272,7 +7275,10 @@ static bool xs_pack_texture_bands(struct xs_texture_pack *pack, struct xs_textur
 static bool xs_pack_texture(struct xs_texture_pack *pack, struct xs_texture_upload *job,
         struct xs_texture_snapshot *snapshot)
 {
-    struct xs_texture_band_history *bands = job->try_bands ? xs_texture_bands(pack, job) : NULL;
+    struct xs_texture_band_history *bands = NULL;
+
+    if (job->try_bands)
+        bands = pack->check_only ? job->source->bands : xs_texture_bands(pack, job);
 
     if (job->defer_checksum)
     {
@@ -7280,6 +7286,7 @@ static bool xs_pack_texture(struct xs_texture_pack *pack, struct xs_texture_uplo
         const BYTE *src = (const BYTE *)res->cpu_ptr + job->src_offset;
         UINT64 checksum;
 
+        if (pack->check_only && job->force_upload) return false;
         /* Look at the same bytes we publish when the two layouts agree.
          * The staging chunk retains the snapshot through the queue fence. */
         if (!xs_linear_checksum(job->linear_copy ? job->mapped : NULL, src, job->src_size, &checksum))
@@ -7287,6 +7294,7 @@ static bool xs_pack_texture(struct xs_texture_pack *pack, struct xs_texture_uplo
         job->status->checksum = xs_texture_finish_checksum(xs_texture_fold_checksum(XS_TEXTURE_CHECKSUM_SEED, checksum), 1, 1);
         job->unchanged = !job->force_upload && job->status->checksum == res->last_upload_checksum
                 && res->uploaded_subres_mask == 1 && res->uploaded_subres_count == 1;
+        if (pack->check_only) return job->unchanged;
         if (job->linear_copy)
         {
             TRACE("Packed linear texture span %#I64x into its upload footprint.\n", job->src_size);
@@ -7295,7 +7303,8 @@ static bool xs_pack_texture(struct xs_texture_pack *pack, struct xs_texture_uplo
         if (job->unchanged) return true;
     }
 
-    if (bands) return xs_pack_texture_bands(pack, job, bands, snapshot);
+    if (bands && (!pack->check_only || bands->captured))
+        return xs_pack_texture_bands(pack, job, bands, snapshot);
     if (!job->mapped)
     {
         const BYTE *src = (const BYTE *)job->res->cpu_ptr + job->src_offset;
@@ -7308,7 +7317,7 @@ static bool xs_pack_texture(struct xs_texture_pack *pack, struct xs_texture_uplo
             return true;
         }
 
-        if (!xs_ensure_texture_upload(pack, job)) return false;
+        if (pack->check_only || !xs_ensure_texture_upload(pack, job)) return false;
     }
 
     return (job->try_delta && !job->source->unsupported
@@ -7330,7 +7339,7 @@ static void CALLBACK xs_detile_uploads(PTP_CALLBACK_INSTANCE instance, void *con
         {
             struct xs_texture_snapshot *snapshot = &temporary;
 
-            if (job->try_bands && !job->try_delta)
+            if (!pack->check_only && job->try_bands && !job->try_delta)
             {
                 /* Each worker borrows one slot until the batch joins. */
                 if (!large) large = &pack->dev->texture_upload_snapshots[InterlockedIncrement(&pack->next_worker) - 1];
@@ -7491,11 +7500,12 @@ static UINT32 xs_record_texture_uploads(struct xs_device *dev, struct xs_texture
     return end;
 }
 
-static void xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_upload_batch *batch)
+static bool xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_upload_batch *batch)
 {
     struct xs_texture_pack_task tasks[XS_TEXTURE_PACK_BATCH_SIZE * XS_TEXTURE_PACK_WORKERS];
     struct xs_texture_pack pack = {.dev = dev, .jobs = batch->jobs, .tasks = tasks, .copy_span = batch->copy_span,
-            .get_bands = batch->get_bands, .copy_band = batch->copy_band, .reserve_lock = SRWLOCK_INIT};
+            .get_bands = batch->get_bands, .copy_band = batch->copy_band, .reserve_lock = SRWLOCK_INIT,
+            .check_only = batch->check_only};
     D3D12_RESOURCE_BARRIER scratch = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
             .Transition = {batch->detile_scratch, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE}};
@@ -7503,7 +7513,7 @@ static void xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_up
     UINT32 i;
     bool dump;
 
-    if (!batch->count) return;
+    if (!batch->count) return true;
     if (batch->cpu_bytes >= (2u << 20)) pack.copy_rows = batch->copy_rows;
     for (i = 0; i < batch->count; ++i)
     {
@@ -7536,6 +7546,22 @@ static void xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_up
     for (i = 0; i < batch->count; ++i)
         if (batch->jobs[i].rows_failed)
             batch->jobs[i].copied = xs_pack_texture_subresource(&batch->jobs[i]);
+
+    if (!batch->list)
+        for (i = 0; i < batch->count; ++i)
+        {
+            const struct xs_texture_upload *job = &batch->jobs[i];
+
+            if (batch->check_only)
+            {
+                if (!job->copied || !job->unchanged) return false;
+            }
+            else if (job->copied && !job->unchanged)
+            {
+                if (!(batch->list = xs_get_upload_list(batch->upload))) return false;
+                break;
+            }
+        }
 
     TRACE("Prepared %u texture subresources in %u CPU tasks.\n", batch->count, pack.count);
     dump = XS_GETENV("XS_DUMP_FRAME") && dev->dbg_present_count >= 798 && dev->dbg_present_count <= 812;
@@ -7574,17 +7600,18 @@ static void xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_up
     }
     batch->count = 0;
     batch->cpu_bytes = 0;
+    return true;
 }
 
-bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *host_cl,
-        const struct xs_dirty_tex_item *texs, UINT32 count)
+static bool xs_process_placed_textures(struct xs_upload_recording *upload,
+        const struct xs_dirty_tex_item *texs, UINT32 count, bool try_gpu, bool check_only, bool *recorded)
 {
+    struct xs_cmd_queue *q = upload->queue;
     struct xs_device *dev = q->dev;
     struct xs_texture_upload_status status[XS_PLACED_TEXTURES_PER_SUBMIT] = {0};
     struct xs_texture_upload inline_jobs[VKD3D_TEXTURE_UPLOAD_BATCH_SIZE];
-    struct xs_texture_upload_batch batch = {.list = host_cl, .jobs = inline_jobs, .capacity = ARRAY_SIZE(inline_jobs)};
-    const char *gpu_option = XS_GETENV("XS_GPU_DETILE");
-    bool try_gpu = gpu_option && !strcmp(gpu_option, "1");
+    struct xs_texture_upload_batch batch = {.upload = upload, .list = upload->list, .jobs = inline_jobs,
+            .capacity = ARRAY_SIZE(inline_jobs), .check_only = check_only};
     static xs_copy_texture_uploads_fn copy_uploads;
     static xs_copy_texture_upload_rows_fn copy_upload_rows;
     static xs_copy_texture_span_fn copy_span;
@@ -7592,13 +7619,11 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
     static xg_get_texture_band_layout_fn get_bands;
     static xg_copy_texture_band_fn copy_band;
     static INIT_ONCE copy_init = INIT_ONCE_STATIC_INIT;
-    bool direct_uploads, band_uploads;
+    bool band_uploads;
     BOOL pending;
     UINT32 ti;
     ULONGLONG now_ms;
 
-    if (!dev || !host_cl || !texs || !count) return false;
-    direct_uploads = ID3D12GraphicsCommandList_GetType(host_cl) == D3D12_COMMAND_LIST_TYPE_DIRECT;
     if (InitOnceBeginInitialize(&copy_init, 0, &pending, NULL) && pending)
     {
         HMODULE xg = GetModuleHandleA("xg_xs.dll");
@@ -7622,7 +7647,7 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
     batch.copy_rows = copy_rows;
     batch.get_bands = get_bands;
     batch.copy_band = copy_band;
-    band_uploads = get_bands && copy_band && direct_uploads;
+    band_uploads = get_bands && copy_band && upload->type == D3D12_COMMAND_LIST_TYPE_DIRECT;
     now_ms = GetTickCount64();
 
     for (ti = 0; ti < count; ++ti)
@@ -7638,6 +7663,7 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
             continue;
         readable_set_changed = res->uploaded_subres_mask != texs[ti].readable_mask
                 || res->uploaded_subres_count != texs[ti].readable_count;
+        if (check_only && readable_set_changed) goto retry;
         if (readable_set_changed)
             res->xg_upload_all_mips = false;
         try_delta = res->last_upload_checksum && !res->xg_upload_all_mips;
@@ -7692,6 +7718,7 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
                 readable = xs_virtual_readable_bytes_at((const BYTE *)res->cpu_ptr + job.src_offset, job.src_size);
             if (readable < job.src_size)
             {
+                if (check_only) goto retry;
                 if (whole_readable || sub < 64) status[ti].failed = true;
                 continue;
             }
@@ -7724,7 +7751,7 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
              * A writer during packing can then request another upload. */
             if (!status[ti].started)
             {
-                job.force_upload = __atomic_exchange_n(&res->cpu_dirty, false, __ATOMIC_ACQ_REL);
+                status[ti].forced = job.force_upload = __atomic_exchange_n(&res->cpu_dirty, false, __ATOMIC_ACQ_REL);
                 status[ti].started = true;
             }
 
@@ -7741,13 +7768,19 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
                     batch.capacity = XS_TEXTURE_PACK_BATCH_SIZE;
                 }
             }
-            if (batch.count == batch.capacity) xs_flush_texture_uploads(dev, &batch);
-            if (try_gpu && !sub && !res->host_base_mip && whole_readable
+            if (batch.count == batch.capacity && !xs_flush_texture_uploads(dev, &batch)) goto retry;
+            if (check_only)
+            {
+                if (!job.defer_checksum && ((!job.try_delta || !job.source->captured || job.source->unsupported)
+                        && (!job.try_bands || !job.source->bands || !job.source->bands->captured))) goto retry;
+                batch.cpu_bytes += job.src_size;
+            }
+            else if (try_gpu && !sub && !res->host_base_mip && whole_readable
                     && xs_prepare_gpu_detile(q, res, job.src_offset, job.src_size, row_size, job.bytes,
                             job.rows, &job.footprint, &job.detile))
             {
-                if (job.bytes > XS_GPU_DETILE_SCRATCH - batch.detile_bytes)
-                    xs_flush_texture_uploads(dev, &batch);
+                if (job.bytes > XS_GPU_DETILE_SCRATCH - batch.detile_bytes
+                        && !xs_flush_texture_uploads(dev, &batch)) goto retry;
                 job.footprint.Offset = batch.detile_bytes;
                 batch.detile_bytes += (job.bytes + 511) & ~(UINT64)511;
                 job.buffer = batch.detile_scratch = q->detile_scratch;
@@ -7766,7 +7799,7 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
             batch.jobs[batch.count++] = job;
         }
     }
-    xs_flush_texture_uploads(dev, &batch);
+    if (!xs_flush_texture_uploads(dev, &batch)) goto retry;
     xs_texture_upload_target(&batch, NULL);
 
     for (ti = 0; ti < count; ++ti)
@@ -7790,7 +7823,29 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
         }
     }
 
-    return batch.recorded;
+    *recorded |= batch.recorded;
+    return true;
+
+retry:
+    for (ti = 0; ti < count; ++ti)
+        if (status[ti].forced) xs_resource_mark_cpu_dirty(texs[ti].res);
+    return false;
+}
+
+bool xs_device_upload_placed_textures(struct xs_upload_recording *upload,
+        const struct xs_dirty_tex_item *texs, UINT32 count, bool *recorded)
+{
+    const char *gpu_option = XS_GETENV("XS_GPU_DETILE");
+    bool try_gpu = gpu_option && !strcmp(gpu_option, "1");
+
+    if (!upload->list && !xs_upload_slot_ready(upload))
+    {
+        /* A busy slot is irrelevant if every selected mip is already
+         * current. Any required copy reads guest memory again after the wait. */
+        if (!try_gpu && xs_process_placed_textures(upload, texs, count, false, true, recorded)) return true;
+        if (!xs_get_upload_list(upload)) return false;
+    }
+    return xs_process_placed_textures(upload, texs, count, try_gpu, false, recorded);
 }
 
 void xs_device_retry_placed_textures(struct xs_device *dev, const struct xs_dirty_tex_item *texs, UINT32 count)

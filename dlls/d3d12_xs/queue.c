@@ -329,6 +329,17 @@ static UINT32 xs_ac_join(void)
     return n;
 }
 
+bool xs_upload_slot_ready(const struct xs_upload_recording *upload)
+{
+    const struct xs_cmd_queue *q = upload->queue;
+    UINT64 pending = q->upload_slot_fence_val[upload->slot];
+    ID3D12Fence *fence;
+
+    if (!pending) return true;
+    fence = q->upload_epoch_slots & (1u << upload->slot) ? q->epoch_fence : q->upload_fence;
+    return fence && ID3D12Fence_GetCompletedValue(fence) >= pending;
+}
+
 static ID3D12GraphicsCommandList *xs_get_upload_list_ex(struct xs_upload_recording *upload, bool wait)
 {
     struct xs_cmd_queue *q = upload->queue;
@@ -337,12 +348,7 @@ static ID3D12GraphicsCommandList *xs_get_upload_list_ex(struct xs_upload_recordi
     bool epoch = q->upload_epoch_slots & (1u << slot);
 
     if (upload->attempted) return upload->list;
-    if (!wait && pending)
-    {
-        ID3D12Fence *fence = epoch ? q->epoch_fence : q->upload_fence;
-
-        if (!fence || ID3D12Fence_GetCompletedValue(fence) < pending) return NULL;
-    }
+    if (!wait && !xs_upload_slot_ready(upload)) return NULL;
     upload->attempted = true;
     if (!q->upload_fence && FAILED(ID3D12Device2_CreateFence(q->dev->host_dev, 0,
             D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&q->upload_fence)))
@@ -469,8 +475,11 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
     {
         LONG64 ft0 = xs_ft_now();
 
-        if (!xs_get_upload_list(&upload)) goto failed;
-        recorded |= xs_device_upload_placed_textures(q, upload.list, held_texs, n_dirty);
+        if (!xs_device_upload_placed_textures(&upload, held_texs, n_dirty, &recorded))
+        {
+            xs_device_retire_uploads(q->dev, NULL, 0);
+            goto failed;
+        }
         xs_ft_add(XS_FT_UP_TEX, ft0);
     }
     if (q->dev->sparse && !xs_record_sparse_uploads(&upload, &recorded))

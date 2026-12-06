@@ -49,6 +49,67 @@ static int initialize_placed_images(struct xs_cmd_queue *queue, struct xs_cmd_li
     return 0;
 }
 
+struct texture_slot_probe
+{
+    ID3D12Fence *fence;
+    HANDLE release;
+    BYTE *texel;
+    LONG released;
+};
+
+static DWORD WINAPI release_texture_slot(void *arg)
+{
+    struct texture_slot_probe *probe = arg;
+
+    WaitForSingleObject(probe->release, 125);
+    if (probe->texel) *probe->texel ^= 0x37;
+    InterlockedExchange(&probe->released, 1);
+    return FAILED(ID3D12Fence_Signal(probe->fence, 1));
+}
+
+static int submit_with_busy_texture_slot(HMODULE dll, struct xs_cmd_queue *queue, struct xs_cmd_list *list,
+        ID3D12Fence *fence, UINT64 value, HANDLE finished, BYTE *late_texel, bool expect_wait)
+{
+    struct texture_slot_probe probe = {.texel = late_texel};
+    ID3D12Fence *saved_fence = queue->upload_fence;
+    UINT32 slot = queue->upload_slot, saved_epoch = queue->upload_epoch_slots & (1u << slot);
+    UINT64 saved_value = queue->upload_slot_fence_val[slot], saved_next = queue->upload_fence_val;
+    LARGE_INTEGER before, after, frequency;
+    HANDLE thread;
+    DWORD status;
+    bool waited;
+    HRESULT hr;
+
+    CHECK(ID3D12Device2_CreateFence(queue->dev->host_dev, 0,
+            D3D12_FENCE_FLAG_NONE, GUID_EXPORT(IID_ID3D12Fence), (void **)&probe.fence));
+    if (!(probe.release = CreateEventW(NULL, FALSE, FALSE, NULL))) return 5;
+    queue->upload_fence = probe.fence;
+    queue->upload_fence_val = 1;
+    queue->upload_slot_fence_val[slot] = 1;
+    queue->upload_epoch_slots &= ~(1u << slot);
+    QueryPerformanceFrequency(&frequency);
+    if (!(thread = CreateThread(NULL, 0, release_texture_slot, &probe, 0, NULL))) return 5;
+    QueryPerformanceCounter(&before);
+    METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
+    QueryPerformanceCounter(&after);
+    waited = InterlockedCompareExchange(&probe.released, 0, 0) != 0;
+    if (!SetEvent(probe.release) || WaitForSingleObject(thread, 1000) != WAIT_OBJECT_0
+            || !GetExitCodeThread(thread, &status) || status) return 5;
+    CloseHandle(thread);
+    CHECK(METHOD(queue, 16, signal_fn)(queue, fence, value));
+    CHECK(ID3D12Fence_SetEventOnCompletion(fence, value, finished));
+    if (WaitForSingleObject(finished, 5000) != WAIT_OBJECT_0) return 5;
+    queue->upload_fence = saved_fence;
+    queue->upload_fence_val = saved_next;
+    queue->upload_slot_fence_val[slot] = saved_value;
+    queue->upload_epoch_slots = (queue->upload_epoch_slots & ~(1u << slot)) | saved_epoch;
+    CloseHandle(probe.release);
+    ID3D12Fence_Release(probe.fence);
+    printf("%s texture CPU submit took %.3f ms, waited for the upload slot: %u.\n",
+            late_texel ? "Dirty" : "Clean", 1000.0 * (after.QuadPart - before.QuadPart) / frequency.QuadPart, waited);
+    return waited == expect_wait ? 0 : 7;
+}
+
 static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mode)
 {
     enum { TEXTURES = 16, SMALL_TEXTURES = 128, MIPS = 5, SLICES = 2, PASSES = 16, WARMUP = 4, BURST = 4 };
@@ -59,7 +120,9 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
     const bool static_planes = !strcmp(mode, "--linear-planes-clean");
     const bool alpha_planes = !strcmp(mode, "--linear-planes-alpha");
     const bool mip_updates = !strcmp(mode, "--resident-mips");
-    const bool raw_bands = !strncmp(mode, "--raw-band-", 11);
+    const bool eager_slot = !strcmp(mode, "--raw-upload-slot-eager");
+    const bool busy_slot = eager_slot || !strcmp(mode, "--raw-upload-slot");
+    const bool raw_bands = busy_slot || !strncmp(mode, "--raw-band-", 11);
     const bool shifting_bands = !strcmp(mode, "--raw-band-large-switch");
     const bool small_band_span = !strcmp(mode, "--raw-band-span") || !strcmp(mode, "--raw-band-xor-span")
             || !strcmp(mode, "--raw-band-bc3-span");
@@ -80,7 +143,7 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
     const bool bc7 = !strcmp(mode, "--raw-band-large-bc7");
     const bool compressed = bc1 || bc3 || bc7;
     const UINT texture_count = linear_planes ? (half_planes ? 4 : 2)
-            : large ? 1 : small_mips ? SMALL_TEXTURES : bc3 ? 4 : TEXTURES;
+            : large || busy_slot ? 1 : small_mips ? SMALL_TEXTURES : bc3 ? 4 : TEXTURES;
     const UINT list_count = burst ? BURST : 1;
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
     const D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1 };
@@ -89,7 +152,8 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
                     : compressed ? (large ? 4093 : 509) : large ? 2047 : small_mips ? 63 : 511,
             .Height = linear_planes ? (half_planes ? 544 : 1088 - alpha_planes)
                     : compressed ? (large ? 2051 : 1027) : large ? 1031 : small_mips ? 33 : 257,
-            .DepthOrArraySize = mip_updates || raw ? SLICES : 1, .MipLevels = linear_planes ? 1 : MIPS,
+            .DepthOrArraySize = (mip_updates || raw) && !busy_slot ? SLICES : 1,
+            .MipLevels = linear_planes || busy_slot ? 1 : MIPS,
             .Format = linear_planes ? (alpha_planes ? DXGI_FORMAT_A8_UNORM : DXGI_FORMAT_R8_UNORM)
                     : bc1 ? DXGI_FORMAT_BC1_UNORM : bc3 ? DXGI_FORMAT_BC3_UNORM
                     : bc7 ? DXGI_FORMAT_BC7_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc.Count = 1,
@@ -153,7 +217,7 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
             const D3D12XBOX_SHADER_RESOURCE_VIEW_DESC srv = {.Format = guest.Format,
                     .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
                     .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                    .Texture2DArray = {0, MIPS, 0, SLICES}, .ResourceLocation = (UINT_PTR)tiled[i]};
+                    .Texture2DArray = {0, guest.MipLevels, 0, guest.DepthOrArraySize}, .ResourceLocation = (UINT_PTR)tiled[i]};
             D3D12_CPU_DESCRIPTOR_HANDLE handle = {(UINT_PTR)views->shadow_cpu + (SIZE_T)i * views->xbox_inc};
 
             METHOD(device, 70, raw_srv_fn)(device, &guest, &srv, handle);
@@ -246,7 +310,7 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
         {
             if (pass == PASSES && !i) continue;
             if (static_planes && pass) continue;
-            for (sub = 0; sub < sub_count; ++sub)
+            for (sub = 0; sub < sub_count && !(busy_slot && (pass == 1 || pass == 3)); ++sub)
             {
                 BYTE *base = linear + i * stride + footprints[sub].Offset;
                 UINT pitch = footprints[sub].Footprint.RowPitch;
@@ -288,9 +352,21 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
             }
             if (!linear_planes || pass == PASSES + 1) textures[i]->cpu_dirty = true;
         }
+        if (busy_slot && (pass == 1 || pass == 2))
+        {
+            UINT64 offset = METHOD(computer, 6, texel_offset_fn)(computer, 0, 0, 0, rows[0] / 2, 0, 0, NULL);
+            int result = submit_with_busy_texture_slot(dll, queue, list, fence, pass + 2, finished,
+                    pass == 2 ? tiled[0] + offset : NULL, pass == 2 || eager_slot);
+
+            if (result) return result;
+            if (pass == 2) linear[footprints[0].Offset + rows[0] / 2 * footprints[0].Footprint.RowPitch] ^= 0x37;
+            goto check_output;
+        }
+        slot = queue->upload_slot;
         QueryPerformanceCounter(&before);
         METHOD(queue, 10, submit_fn)(queue, 1, (void **)&lists[pass % list_count]);
         QueryPerformanceCounter(&after);
+        if (busy_slot && pass == 3 && !!queue->upload_alloc[slot] != eager_slot) return 7;
         if (timed)
         {
             ticks += after.QuadPart - before.QuadPart;
@@ -308,8 +384,9 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
             QueryPerformanceCounter(&after);
             fenced_ticks += after.QuadPart - before.QuadPart;
         }
+check_output:
         if (mip_updates && !pass) queue->detile_failed_recording = false;
-        if (!linear_planes && !burst && !small_band_span && !shifting_bands && pass < PASSES - 1) continue;
+        if (!linear_planes && !burst && !small_band_span && !shifting_bands && !busy_slot && pass < PASSES - 1) continue;
         first_check = pass < PASSES ? pass + 1 - list_count : pass;
         for (check = first_check; check <= pass; ++check)
         {
@@ -396,6 +473,7 @@ int main(int argc, char **argv)
             || !strcmp(argv[1], "--resident-mips") || !strcmp(argv[1], "--small-mips")
             || !strcmp(argv[1], "--raw-mip-updates") || !strcmp(argv[1], "--raw-xor-updates") || !strcmp(argv[1], "--raw-all-mips")
             || !strcmp(argv[1], "--raw-upload-burst") || !strcmp(argv[1], "--raw-band-updates")
+            || !strcmp(argv[1], "--raw-upload-slot") || !strcmp(argv[1], "--raw-upload-slot-eager")
             || !strcmp(argv[1], "--raw-band-burst") || !strcmp(argv[1], "--raw-band-xor") || !strcmp(argv[1], "--raw-band-bc3")
             || !strcmp(argv[1], "--raw-band-span") || !strcmp(argv[1], "--raw-band-xor-span") || !strcmp(argv[1], "--raw-band-bc3-span")
             || !strcmp(argv[1], "--raw-band-large-switch")

@@ -74,22 +74,24 @@ static int create_images(ID3D12Device *device, const D3D12_RESOURCE_DESC *depth,
     return 0;
 }
 
-static int check_copy(struct test_device *d, BOOL stencil, BOOL timing, BOOL placed, BOOL grow_scratch)
+static int check_copy(struct test_device *d, BOOL stencil, BOOL timing, BOOL placed, BOOL grow_scratch, BOOL depth32)
 {
     enum { WARMUP = 3, PASSES = 15, MAX_LAYERS = 3 };
     const D3D12_HEAP_PROPERTIES down = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
-    const UINT width = stencil ? 2560 : 1024, height = stencil ? 1440 : 1024;
-    const UINT layers = stencil ? 1 : MAX_LAYERS, first_plane = stencil ? layers : 0;
-    const UINT clear_flags = D3D12_CLEAR_FLAG_DEPTH | (stencil ? D3D12_CLEAR_FLAG_STENCIL : 0);
-    const DXGI_FORMAT depth_format = stencil ? DXGI_FORMAT_D24_UNORM_S8_UINT : DXGI_FORMAT_D16_UNORM;
-    const DXGI_FORMAT color_format = stencil ? DXGI_FORMAT_R8_UNORM : DXGI_FORMAT_R16_UINT;
+    const UINT width = stencil || depth32 ? 2560 : 1024, height = stencil || depth32 ? 1440 : 1024;
+    const UINT layers = stencil || depth32 ? 1 : MAX_LAYERS, first_plane = stencil ? layers : 0;
+    const UINT clear_flags = D3D12_CLEAR_FLAG_DEPTH | (stencil || depth32 ? D3D12_CLEAR_FLAG_STENCIL : 0);
+    const FLOAT depth_values[] = {depth32 ? 0.125f : 0.0f, depth32 ? 0.53125f : 1.0f};
+    const DXGI_FORMAT depth_format = depth32 ? DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+            : stencil ? DXGI_FORMAT_D24_UNORM_S8_UINT : DXGI_FORMAT_D16_UNORM;
+    const DXGI_FORMAT color_format = depth32 ? DXGI_FORMAT_D32_FLOAT : stencil ? DXGI_FORMAT_R8_UNORM : DXGI_FORMAT_R16_UINT;
     const D3D12_RESOURCE_DESC depth_desc = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, width, height,
             layers, 1, depth_format, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
     D3D12_RESOURCE_DESC color_desc = depth_desc, buffer_desc = {D3D12_RESOURCE_DIMENSION_BUFFER, 0, 0,
             1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_DSV, layers};
     const D3D12_RECT rect = {9, 11, width - 11, height - 13};
-    const D3D12_BOX box = {9, 11, 0, 26, 30, 1};
+    const D3D12_BOX box = {9, 11, 0, depth32 ? width - 12 : 26, depth32 ? height - 14 : 30, 1};
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[MAX_LAYERS];
     ID3D12Resource *images[4], *depth, *roundtrip, *color, *result, *readback;
     D3D12_CPU_DESCRIPTOR_HANDLE dsvs[MAX_LAYERS];
@@ -100,7 +102,7 @@ static int check_copy(struct test_device *d, BOOL stencil, BOOL timing, BOOL pla
     UINT layer, pass, x, y;
 
     color_desc.Format = color_format;
-    color_desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    color_desc.Flags = depth32 ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_NONE;
     ID3D12Device_GetCopyableFootprints(d->device, &color_desc, 0, layers, 0, footprints,
             NULL, NULL, &buffer_desc.Width);
     if (create_images(d->device, &depth_desc, &color_desc, images, placed)) return 1;
@@ -134,9 +136,9 @@ static int check_copy(struct test_device *d, BOOL stencil, BOOL timing, BOOL pla
             UINT invert = (pass + layer) & 1;
 
             ID3D12GraphicsCommandList_ClearDepthStencilView(d->list, dsvs[layer], clear_flags,
-                    invert, 0x35 + pass, 0, NULL);
+                    depth_values[invert], 0x35 + pass, 0, NULL);
             ID3D12GraphicsCommandList_ClearDepthStencilView(d->list, dsvs[layer], clear_flags,
-                    !invert, 0xab - pass, 1, &rect);
+                    depth_values[!invert], 0xab - pass, 1, &rect);
         }
         transition(d->list, depth, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE);
         if (grow_scratch)
@@ -145,10 +147,10 @@ static int check_copy(struct test_device *d, BOOL stencil, BOOL timing, BOOL pla
             transition(d->list, color, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
             transition(d->list, color, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
         }
-        if (stencil) copy_region(d->list, color, 0, depth, first_plane, NULL);
+        if (stencil || depth32) copy_region(d->list, color, 0, depth, first_plane, NULL);
         else ID3D12GraphicsCommandList_CopyResource(d->list, color, depth);
         transition(d->list, color, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        if (stencil) copy_region(d->list, roundtrip, first_plane, color, 0, NULL);
+        if (stencil || depth32) copy_region(d->list, roundtrip, first_plane, color, 0, NULL);
         else ID3D12GraphicsCommandList_CopyResource(d->list, roundtrip, color);
         transition(d->list, roundtrip, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
         ID3D12GraphicsCommandList_CopyResource(d->list, result, color);
@@ -190,7 +192,9 @@ static int check_copy(struct test_device *d, BOOL stencil, BOOL timing, BOOL pla
                             || (x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom);
                     UINT expected = stencil ? (inside ? 0xab - pass : 0x35 + pass)
                             : (inside != ((pass + layer) & 1)) * 0xffff;
-                    UINT actual = stencil ? row[x] : ((const UINT16 *)row)[x];
+                    UINT actual = stencil ? row[x] : depth32 ? ((const UINT32 *)row)[x] : ((const UINT16 *)row)[x];
+
+                    if (depth32) memcpy(&expected, &depth_values[inside != ((pass + layer) & 1)], sizeof(expected));
 
                     if (actual != expected)
                     {
@@ -222,8 +226,9 @@ int main(int argc, char **argv)
 {
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
     struct test_device d = {0};
-    BOOL timing = argc > 1 && !strcmp(argv[1], "--timing");
-    BOOL placed = argc > 1 && !strcmp(argv[1], "--placed");
+    BOOL timing = argc > 1 && (!strcmp(argv[1], "--timing") || !strcmp(argv[1], "--depth32-timing"));
+    BOOL placed = argc > 1 && (!strcmp(argv[1], "--placed") || !strcmp(argv[1], "--depth32-placed"));
+    BOOL depth32 = argc > 1 && !strncmp(argv[1], "--depth32", 9);
     BOOL grow_scratch = argc > 1 && !strcmp(argv[1], "--scratch-growth");
     int status;
 
@@ -236,8 +241,8 @@ int main(int argc, char **argv)
             NULL, &IID_ID3D12GraphicsCommandList, (void **)&d.list));
     CHECK(ID3D12GraphicsCommandList_Close(d.list));
     CHECK(ID3D12Device_CreateFence(d.device, 0, 0, &IID_ID3D12Fence, (void **)&d.fence));
-    if (!(status = check_copy(&d, FALSE, timing, placed, grow_scratch)))
-        status = check_copy(&d, TRUE, timing, placed, grow_scratch);
+    if (!(status = check_copy(&d, FALSE, timing, placed, grow_scratch, depth32)) && !depth32)
+        status = check_copy(&d, TRUE, timing, placed, grow_scratch, FALSE);
     ID3D12GraphicsCommandList_Release(d.list);
     ID3D12CommandAllocator_Release(d.allocator);
     ID3D12Fence_Release(d.fence);

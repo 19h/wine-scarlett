@@ -4366,6 +4366,13 @@ static unsigned int vk_image_subresource_layers_for_plane_copy(VkImageSubresourc
     return format->byte_count;
 }
 
+static bool d3d12_image_bindings_disjoint(const struct d3d12_resource *src, const struct d3d12_resource *dst)
+{
+    return src->heap && dst->heap && (src->heap != dst->heap || (src->heap_offset <= dst->heap_offset
+            ? dst->heap_offset - src->heap_offset >= src->heap_size
+            : src->heap_offset - dst->heap_offset >= dst->heap_size));
+}
+
 static bool d3d12_command_list_can_copy_depth_stencil_plane(const struct d3d12_command_list *list,
         const struct d3d12_resource *src, VkImageAspectFlags src_aspect,
         const struct d3d12_resource *dst, VkImageAspectFlags dst_aspect)
@@ -4377,13 +4384,7 @@ static bool d3d12_command_list_can_copy_depth_stencil_plane(const struct d3d12_c
             || src->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
             || dst->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
             || src->desc.SampleDesc.Count != 1 || dst->desc.SampleDesc.Count != 1
-            || !src->heap || !dst->heap)
-        return false;
-
-    /* A buffer relay can also handle images that alias placed memory. */
-    if (src->heap == dst->heap && (src->heap_offset <= dst->heap_offset
-            ? dst->heap_offset - src->heap_offset < src->heap_size
-            : src->heap_offset - dst->heap_offset < dst->heap_size))
+            || !d3d12_image_bindings_disjoint(src, dst))
         return false;
 
     if (dst_aspect == VK_IMAGE_ASPECT_COLOR_BIT)
@@ -4421,12 +4422,14 @@ static void d3d12_command_list_copy_incompatible_texture_region(struct d3d12_com
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
     const D3D12_RESOURCE_DESC1 *dst_desc = &dst_resource->desc;
     const D3D12_RESOURCE_DESC1 *src_desc = &src_resource->desc;
+    const VkDeviceSize scratch_budget = 4u << 20;
     VkImageSubresourceLayers src_sub, dst_sub;
     unsigned int src_plane_bytes, dst_plane_bytes;
     VkBuffer transfer_buffer;
-    VkBufferImageCopy buffer_image_copy;
+    VkBufferImageCopy buffer_image_copy, src_copy, dst_copy;
     VkBufferMemoryBarrier vk_barrier;
-    VkDeviceSize buffer_size;
+    unsigned int rows, rows_per_copy, row;
+    VkDeviceSize row_size;
     HRESULT hr;
 
     TRACE("Copying incompatible texture formats %#x, %#x -> %#x, %#x.\n",
@@ -4486,9 +4489,26 @@ static void d3d12_command_list_copy_incompatible_texture_region(struct d3d12_com
         return;
     }
 
-    buffer_size = (VkDeviceSize)src_plane_bytes * buffer_image_copy.imageExtent.width *
-            buffer_image_copy.imageExtent.height * buffer_image_copy.imageExtent.depth * layer_count;
-    if (FAILED(hr = d3d12_command_list_get_transfer_scratch(list, buffer_size, &transfer_buffer)))
+    rows = buffer_image_copy.imageExtent.height;
+    rows_per_copy = rows;
+    row_size = (VkDeviceSize)src_plane_bytes * buffer_image_copy.imageExtent.width
+            * buffer_image_copy.imageExtent.depth * layer_count;
+    /* Keep a large D32 plane relay in a bounded working set. Images that
+     * may alias require a snapshot of the whole source before any write. */
+    if (row_size && row_size * rows > scratch_budget && layer_count == 1
+            && (list->vk_queue_flags & VK_QUEUE_GRAPHICS_BIT)
+            && src_desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && dst_desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && src_desc->SampleDesc.Count == 1 && dst_desc->SampleDesc.Count == 1
+            && src_sub.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT && dst_sub.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT
+            && ((src_format->vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT && dst_format->vk_format == VK_FORMAT_D32_SFLOAT)
+                    || (src_format->vk_format == VK_FORMAT_D32_SFLOAT && dst_format->vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT))
+            && d3d12_image_bindings_disjoint(src_resource, dst_resource))
+    {
+        rows_per_copy = max(1, scratch_budget / row_size);
+        TRACE("Staging %u rows of %u at a time for a D32 depth copy.\n", rows_per_copy, rows);
+    }
+    if (FAILED(hr = d3d12_command_list_get_transfer_scratch(list, rows_per_copy * row_size, &transfer_buffer)))
     {
         ERR("Failed to allocate transfer buffer, hr %s.\n", debugstr_hresult(hr));
         return;
@@ -4496,36 +4516,40 @@ static void d3d12_command_list_copy_incompatible_texture_region(struct d3d12_com
 
     vk_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
     vk_barrier.pNext = NULL;
-    vk_barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    vk_barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     vk_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     vk_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     vk_barrier.buffer = transfer_buffer;
     vk_barrier.offset = 0;
-    vk_barrier.size = buffer_size;
-    /* A prior copy or a prior execution of this list may still read it. */
-    VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer,
-            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-            0, NULL, 1, &vk_barrier, 0, NULL));
-    VK_CALL(vkCmdCopyImageToBuffer(list->vk_command_buffer,
-            src_resource->u.vk_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            transfer_buffer, 1, &buffer_image_copy));
+    src_copy = dst_copy = buffer_image_copy;
+    dst_copy.imageSubresource = dst_sub;
+    dst_copy.imageSubresource.layerCount = layer_count;
+    dst_copy.imageOffset.x = dst_x;
+    dst_copy.imageOffset.z = dst_z;
+    for (row = 0; row < rows; row += rows_per_copy)
+    {
+        src_copy.imageExtent.height = dst_copy.imageExtent.height = min(rows_per_copy, rows - row);
+        src_copy.imageOffset.y = buffer_image_copy.imageOffset.y + row;
+        dst_copy.imageOffset.y = dst_y + row;
+        vk_barrier.size = src_copy.imageExtent.height * row_size;
+        vk_barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        vk_barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        /* A prior copy or a prior execution of this list may still read it. */
+        VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                0, NULL, 1, &vk_barrier, 0, NULL));
+        VK_CALL(vkCmdCopyImageToBuffer(list->vk_command_buffer,
+                src_resource->u.vk_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                transfer_buffer, 1, &src_copy));
 
-    vk_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    vk_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer,
-            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-            0, NULL, 1, &vk_barrier, 0, NULL));
-
-    buffer_image_copy.imageSubresource = dst_sub;
-    buffer_image_copy.imageSubresource.layerCount = layer_count;
-    buffer_image_copy.imageOffset.x = dst_x;
-    buffer_image_copy.imageOffset.y = dst_y;
-    buffer_image_copy.imageOffset.z = dst_z;
-
-    VK_CALL(vkCmdCopyBufferToImage(list->vk_command_buffer,
-            transfer_buffer, dst_resource->u.vk_image,
-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &buffer_image_copy));
+        vk_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vk_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                0, NULL, 1, &vk_barrier, 0, NULL));
+        VK_CALL(vkCmdCopyBufferToImage(list->vk_command_buffer,
+                transfer_buffer, dst_resource->u.vk_image,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &dst_copy));
+    }
 }
 
 static bool validate_d3d12_box(const D3D12_BOX *box)

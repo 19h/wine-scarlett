@@ -6300,6 +6300,7 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
     device->heap_capacity = 0;
     device->heap_count = 0;
     device->image_allocation_cache = NULL;
+    device->depth_stencil_formats = NULL;
 
     if (FAILED(hr = vkd3d_create_vk_device(device, create_info)))
         goto out_free_instance;

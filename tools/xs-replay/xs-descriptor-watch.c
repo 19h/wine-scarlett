@@ -1128,6 +1128,24 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     else puts(", envelope probe unavailable");
     if (changing_count) printf("%.3f ms/submit including buffer creation and release\n",
             1000.0 * (ticks + membership_ticks) / frequency.QuadPart / MEASURED);
+    if (interleaved_residency)
+    {
+        UINT32 *last = (UINT32 *)(data + (count - 1) * stride);
+        DWORD previous;
+
+        EXPECT(VirtualProtect(data, PAGE, PAGE_NOACCESS, &previous));
+        EXPECT(VirtualProtect(last, PAGE, PAGE_NOACCESS, &previous));
+        if (submit(queue, list, fence, done, FIRST + MEASURED + 1)) return 2;
+        EXPECT(actual[0] == FIRST + MEASURED - 1 && actual[1] == first_value);
+
+        EXPECT(VirtualProtect(data, PAGE, PAGE_READWRITE, &previous));
+        EXPECT(VirtualProtect(last, PAGE, PAGE_READWRITE, &previous));
+        *(UINT32 *)data = 0x28bea71c;
+        *last = 0x612ed503;
+        if (submit(queue, list, fence, done, FIRST + MEASURED + 2)) return 2;
+        EXPECT(actual[0] == *last && actual[1] == *(UINT32 *)data);
+        puts("Fenced readback matched protection and reopening in two distant watch groups.");
+    }
     if (interleaved_membership)
     {
         UINT32 *source = (UINT32 *)(data + count * stride);
@@ -1249,20 +1267,26 @@ static int grouped_watch_parity(void)
     EXPECT(!call(GAMEOS_QUERY_GROUPED_WATCH_PLAN, &query, sizeof(query), &result, sizeof(result)));
     EXPECT(query.ranges[0].count == 1 && query.ranges[RANGES - 1].count == 1);
     EXPECT(result.groups[0].slice_count == RANGES - 1 && result.groups[1].slice_count == 1);
+    EXPECT(result.groups[0].changed && result.groups[1].changed);
+    result.groups[0].changed = result.groups[1].changed = 0;
     classified = query.classified;
     EXPECT(VirtualProtect(data, PAGE, PAGE_READONLY, &previous));
     EXPECT(!call(GAMEOS_QUERY_GROUPED_WATCH_PLAN, &query, sizeof(query), &result, sizeof(result)));
     EXPECT(query.generation != classified && query.classified == classified);
+    EXPECT(!result.groups[0].changed && !result.groups[1].changed);
     EXPECT(VirtualProtect(data, PAGE, PAGE_NOACCESS, &previous));
     EXPECT(!call(GAMEOS_QUERY_GROUPED_WATCH_PLAN, &query, sizeof(query), &result, sizeof(result)));
     EXPECT(query.ranges[0].count == 0 && result.groups[0].slice_count == RANGES - 2);
     EXPECT(query.classified != classified && query.ranges[RANGES - 1].count == 1);
     EXPECT(result.slices[query.ranges[RANGES - 1].first].start == (UINT_PTR)(data + (RANGES - 1) * PAGE));
+    EXPECT(result.groups[0].changed && !result.groups[1].changed);
+    result.groups[0].changed = 0;
     query.ranges[RANGES - 1].address += PAGE;
     result.groups[1].validated_generation = query.generation = 0;
     EXPECT(!call(GAMEOS_QUERY_GROUPED_WATCH_PLAN, &query, sizeof(query), &result, sizeof(result)));
     EXPECT(query.ranges[0].count == 0 && query.ranges[RANGES - 1].count == 1);
     EXPECT(result.slices[query.ranges[RANGES - 1].first].start == (UINT_PTR)(data + RANGES * PAGE));
+    EXPECT(!result.groups[0].changed && result.groups[1].changed);
     EXPECT(VirtualFree(data, 0, MEM_RELEASE));
     puts("grouped watch layout follows protection and range changes across group boundaries");
     return 0;

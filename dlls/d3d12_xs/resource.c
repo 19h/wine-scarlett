@@ -5048,7 +5048,7 @@ struct xs_watch_plan
     struct xs_watched_item *items;
     UINT32 *pending;
     struct xs_watch_union *combined;
-    UINT32 item_count, pending_count;
+    UINT32 item_count, pending_count, layout_change_group;
     UINT32 replaced[16], replaced_count;
     bool retained, prepared, grouped;
 };
@@ -5098,6 +5098,9 @@ static void xs_index_watch_plan(struct xs_watch_plan *plan)
     plan->index->span_count = merged;
 }
 
+static void xs_refresh_prepared_watch_group(struct xs_watch_plan *plan,
+        struct xs_resource *const *bufs, UINT32 first);
+
 static struct xs_watch_plan *xs_query_watch_plan(struct xs_device *dev, xs_direct_graphics_call call,
         struct xs_resource **bufs, UINT32 count, UINT64 buffer_generation)
 {
@@ -5108,7 +5111,7 @@ static struct xs_watch_plan *xs_query_watch_plan(struct xs_device *dev, xs_direc
     struct gameos_watch_group *groups;
     UINT64 classified;
     bool changed, grouped;
-    UINT32 i;
+    UINT32 i, changed_groups = 0, changed_group = 0;
     LONG status;
 
     if (!call || !count || ReadAcquire(&unsupported)) return NULL;
@@ -5164,6 +5167,7 @@ static struct xs_watch_plan *xs_query_watch_plan(struct xs_device *dev, xs_direc
     /* The generation catches resources replaced at the same address. The
      * snapshot can also skip an object whose last reference is being released. */
     plan->replaced_count = 0;
+    plan->layout_change_group = UINT_MAX;
     if (changed || plan->buffer_generation != buffer_generation || memcmp(plan->resources, bufs, count * sizeof(*bufs)))
     {
         UINT32 pending = 0;
@@ -5220,6 +5224,16 @@ static struct xs_watch_plan *xs_query_watch_plan(struct xs_device *dev, xs_direc
             memset(groups, 0, groups_size);
             status = STATUS_NOT_SUPPORTED;
         }
+        else if (classified != plan->query->classified_generation)
+        {
+            for (i = 0; i < group_count; ++i)
+            {
+                if (!groups[i].changed) continue;
+                ++changed_groups;
+                changed_group = i;
+                groups[i].changed = 0;
+            }
+        }
     }
     else if (plan->query->validated_generation && !ReadAcquire(&indexed_unsupported))
     {
@@ -5241,7 +5255,13 @@ static struct xs_watch_plan *xs_query_watch_plan(struct xs_device *dev, xs_direc
     if (!status)
     {
         plan->retained = !changed && classified == plan->query->classified_generation;
-        if (!plan->retained) plan->prepared = false;
+        if (!changed && changed_groups == 1) plan->layout_change_group = changed_group;
+        if (!plan->retained && plan->prepared)
+        {
+            if (plan->layout_change_group != UINT_MAX && !plan->replaced_count)
+                xs_refresh_prepared_watch_group(plan, bufs, changed_group * GAMEOS_WATCH_GROUP_SIZE);
+            else plan->prepared = false;
+        }
         return plan;
     }
 
@@ -5263,13 +5283,13 @@ static int __cdecl cmp_watched_item(const void *a, const void *b)
     return (ia->item_idx < ib->item_idx) ? -1 : (ia->item_idx > ib->item_idx ? 1 : 0);
 }
 
-static void xs_prepare_watch_items(struct xs_watch_plan *plan, struct xs_resource **bufs)
+static UINT32 xs_collect_prepared_watch_items(const struct xs_watch_plan *plan, struct xs_resource *const *bufs,
+        UINT32 first, UINT32 end, struct xs_watched_item *items, UINT32 *pending, UINT32 *pending_count)
 {
-    UINT32 i;
+    UINT32 i, item_count = 0;
 
-    if (plan->combined) plan->combined->count = 0;
-    plan->item_count = plan->pending_count = 0;
-    for (i = 0; i < plan->count; ++i)
+    *pending_count = 0;
+    for (i = first; i < end; ++i)
     {
         const struct gameos_watch_sliced_range *range = &plan->query->ranges[i];
         const struct xs_resource *res = bufs[i];
@@ -5277,7 +5297,7 @@ static void xs_prepare_watch_items(struct xs_watch_plan *plan, struct xs_resourc
 
         if (!res->uav_watch_active || res->uav_watch_initial || !range->count || range->count == ~0u)
         {
-            plan->pending[plan->pending_count++] = i;
+            pending[(*pending_count)++] = i;
             continue;
         }
         for (j = 0; j < range->count; ++j)
@@ -5286,14 +5306,59 @@ static void xs_prepare_watch_items(struct xs_watch_plan *plan, struct xs_resourc
 
             /* NTDLL has already rounded these slices to pages and joined
              * adjacent readable slices within the same allocation. */
-            plan->items[plan->item_count++] = (struct xs_watched_item){slice->start, slice->end,
+            items[item_count++] = (struct xs_watched_item){slice->start, slice->end,
                     slice->allocation_base, i, false};
         }
     }
-    for (i = 1; i < plan->item_count && cmp_watched_item(&plan->items[i - 1], &plan->items[i]) <= 0; ++i) ;
-    if (i < plan->item_count)
-        qsort(plan->items, plan->item_count, sizeof(*plan->items), cmp_watched_item);
+    for (i = 1; i < item_count && cmp_watched_item(&items[i - 1], &items[i]) <= 0; ++i) ;
+    if (i < item_count)
+        qsort(items, item_count, sizeof(*items), cmp_watched_item);
+    return item_count;
+}
+
+static void xs_prepare_watch_items(struct xs_watch_plan *plan, struct xs_resource **bufs)
+{
+    if (plan->combined) plan->combined->count = 0;
+    plan->item_count = xs_collect_prepared_watch_items(plan, bufs, 0, plan->count,
+            plan->items, plan->pending, &plan->pending_count);
     plan->prepared = true;
+}
+
+/* A localized residency change replaces just the affected consumers.
+ * Retain the sorted neighbors and all pending initialization work. */
+static void xs_refresh_prepared_watch_group(struct xs_watch_plan *plan,
+        struct xs_resource *const *bufs, UINT32 first)
+{
+    struct xs_watched_item items[3 * GAMEOS_WATCH_GROUP_SIZE];
+    UINT32 pending[GAMEOS_WATCH_GROUP_SIZE];
+    UINT32 end = min(first + GAMEOS_WATCH_GROUP_SIZE, plan->count);
+    UINT32 i, keep = 0, count, replaces, pending_first, pending_end;
+
+    count = xs_collect_prepared_watch_items(plan, bufs, first, end, items, pending, &replaces);
+    for (i = 0; i < plan->item_count; ++i)
+    {
+        const struct xs_watched_item *item = &plan->items[i];
+
+        if (item->item_idx >= first && item->item_idx < end) continue;
+        if (keep != i) plan->items[keep] = *item;
+        ++keep;
+    }
+    plan->item_count = i = keep + count;
+    while (count)
+    {
+        if (keep && cmp_watched_item(&plan->items[keep - 1], &items[count - 1]) > 0)
+            plan->items[--i] = plan->items[--keep];
+        else
+            plan->items[--i] = items[--count];
+    }
+
+    for (pending_first = 0; pending_first < plan->pending_count && plan->pending[pending_first] < first; ++pending_first) ;
+    for (pending_end = pending_first; pending_end < plan->pending_count && plan->pending[pending_end] < end; ++pending_end) ;
+    memmove(plan->pending + pending_first + replaces, plan->pending + pending_end,
+            (plan->pending_count - pending_end) * sizeof(*pending));
+    memcpy(plan->pending + pending_first, pending, replaces * sizeof(*pending));
+    plan->pending_count = plan->pending_count - (pending_end - pending_first) + replaces;
+    if (plan->combined) plan->combined->count = 0;
 }
 
 /* The front of watched is reserved for the prepared items. Sort only the
@@ -6110,6 +6175,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
     static LONG watch_slices_unsupported;
     bool queried_slices = false;
     bool batch_active = false;
+    bool refresh_watch_group = false;
     bool profile_scan;
     bool verify_frame;
     BOOL pending;
@@ -6468,11 +6534,18 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                 xs_uav_full_scan_buf(dev, upload, res, &dirty_flags[i], &gpu_work);
             }
             else if (use_prepared && layout_range && layout_range->count != ~0u && !res->uav_watch_initial)
-                xs_invalidate_watch_items(dev);
+            {
+                if (i / GAMEOS_WATCH_GROUP_SIZE == watch_plan->layout_change_group)
+                    refresh_watch_group = true;
+                else xs_invalidate_watch_items(dev);
+            }
         }
     }
     xs_uav_flush_full_scan_batch(&full_scans, dev, upload, &gpu_work);
-    if (!use_prepared && watch_plan && watch_plan->retained && !watch_plan->prepared)
+    /* A region can alternate residency every submit. Prepare once so
+     * later queries can keep the unaffected groups through that churn. */
+    if (!use_prepared && watch_plan && !watch_plan->prepared
+            && (watch_plan->retained || watch_plan->layout_change_group != UINT_MAX))
         xs_prepare_watch_items(watch_plan, bufs);
 
     if (nplaced)
@@ -6807,6 +6880,8 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
      * Publish the rest of that page before the queued work can read it. */
     for (i = 0; i < nheaps; ++i)
         xs_desc_flush_pending_pages(dev, heaps[i]);
+    if (refresh_watch_group && watch_plan->prepared)
+        xs_refresh_prepared_watch_group(watch_plan, bufs, watch_plan->layout_change_group * GAMEOS_WATCH_GROUP_SIZE);
     if (batch_active)
         end_descriptor_batch(&descriptor_batch);
     {

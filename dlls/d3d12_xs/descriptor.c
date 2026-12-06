@@ -651,7 +651,9 @@ static UINT32 xs_desc_install_twin_locked(struct xs_device *dev, struct xs_desc_
 
     if (typed_tclass == XS_TCLASS_PACKED_B5)
         return XS_SLOT_META_PACKED_B5;
-    if (wide && (!dev->create_wide_buffer_srv || !view->resource || !dst_heap->stride_buf))
+    /* A wide slot lets the shader address the view in 16-byte rows. */
+    if (wide && (!dev->create_wide_buffer_srv || !view->resource || !dst_heap->stride_buf
+            || !elem_stride || (elem_stride & 15) || elem_stride > 0x3fff || sub_off))
         return XS_SLOT_META_RAW(elem_stride, sub_off, false);
 
     if (!dst_heap->stride_buf || !view->resource || !typed_tclass)

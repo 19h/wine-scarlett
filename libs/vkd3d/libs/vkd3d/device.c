@@ -3882,6 +3882,12 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CheckFeatureSupport(ID3D12Device9 
         device->scarlett_descriptor_tables = true;
         return S_OK;
     }
+    if (feature == WINE_D3D12_FEATURE_SCARLETT_PUSH_ROOT_CBV)
+    {
+        if (!feature_data || feature_data_size != sizeof(BOOL)) return E_INVALIDARG;
+        *(BOOL *)feature_data = device->scarlett_descriptor_tables && device->vk_info.KHR_push_descriptor;
+        return S_OK;
+    }
     if (feature == WINE_D3D12_FEATURE_SCARLETT_WIDE_BUFFER_SRV)
     {
         wine_d3d12_create_wide_buffer_srv *create_view = feature_data;

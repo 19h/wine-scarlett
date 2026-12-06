@@ -4156,8 +4156,21 @@ static HRESULT WINAPI xs_dev_CreateComponentPlacedResourceX1(struct xs_device *d
  * pipeline. The presentation interval is already given in microseconds. */
 static HRESULT WINAPI xs_dev_SetFrameIntervalX(struct xs_device *dev, void *output, UINT length_us, UINT period, UINT flags)
 {
+    const char *option = XS_GETENV("XS_FRAME_INTERVAL_US");
+
     TRACE("SetFrameIntervalX(length_us=%u, period=%u, flags=%#x)\n", length_us, period, flags);
     if (!length_us) length_us = 16667;
+    if (option && *option >= '0' && *option <= '9')
+    {
+        char *end;
+        unsigned long value = strtoul(option, &end, 10);
+
+        if (!*end && value >= 1000 && value <= 1000000)
+        {
+            TRACE("Using %lu us frame cadence in place of %u us.\n", value, length_us);
+            length_us = value;
+        }
+    }
     AcquireSRWLockExclusive(&dev->frame_lock);
     if (dev->frame_interval_us != length_us)
     {

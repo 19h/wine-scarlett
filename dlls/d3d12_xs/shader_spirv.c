@@ -217,6 +217,7 @@ struct sgpr_prov
 #define MAX_VGPRS      256
 #define MAX_INSTS      131072
 #define MAX_BLOCKS     16384
+#define MAX_FIXED_TABLE_SLOTS 64
 
 struct spv_const_entry
 {
@@ -518,12 +519,17 @@ struct spv_ctx
     UINT32 mutable_heap_set;
     UINT32 desc_table_pc_word_off;
     UINT32 xbox_table_base[64];
+    struct spv_table_slot
+    {
+        UINT32 table, offset, id, code, meta_id, meta_code;
+    } table_slots[MAX_FIXED_TABLE_SLOTS];
     struct
     {
-        UINT32 table, offset, id, first_word, word_count;
+        UINT32 first_word, word_count;
         bool shared;
-    } table_slots[64];
+    } table_slot_code[2 * MAX_FIXED_TABLE_SLOTS];
     UINT32 table_slot_count;
+    UINT32 table_slot_code_count;
     UINT32 host_table_base_spec;
     bool host_only_table_bases;
 
@@ -3367,6 +3373,16 @@ static bool has_fixed_table_base(const struct spv_ctx *c, UINT32 table)
     return !c->diag_on && c->rs && table < c->rs->num_desc_tables && table < ARRAY_SIZE(c->xbox_table_base);
 }
 
+static UINT32 record_table_slot_code(struct spv_ctx *c, UINT32 start, bool shared)
+{
+    UINT32 index = c->table_slot_code_count++;
+
+    c->table_slot_code[index].first_word = start;
+    c->table_slot_code[index].word_count = c->sec_body.count - start;
+    c->table_slot_code[index].shared = shared;
+    return index;
+}
+
 static UINT32 table_slot_to_host(struct spv_ctx *c, UINT32 table, UINT32 offset, bool multiword)
 {
     UINT32 base = table_base_to_xbox(c, table), start = c->sec_body.count, id, i;
@@ -3378,7 +3394,7 @@ static UINT32 table_slot_to_host(struct spv_ctx *c, UINT32 table, UINT32 offset,
         {
             if (c->table_slots[i].table == table && c->table_slots[i].offset == offset)
             {
-                c->table_slots[i].shared = true;
+                c->table_slot_code[c->table_slots[i].code].shared = true;
                 return c->table_slots[i].id;
             }
         }
@@ -3391,34 +3407,31 @@ static UINT32 table_slot_to_host(struct spv_ctx *c, UINT32 table, UINT32 offset,
         c->table_slots[i].table = table;
         c->table_slots[i].offset = offset;
         c->table_slots[i].id = id;
-        c->table_slots[i].first_word = start;
-        c->table_slots[i].word_count = c->sec_body.count - start;
         /* Resolving a multiword access once must retain the existing
          * prologue lookup even if it is the only access in a guest loop. */
-        c->table_slots[i].shared = multiword;
+        c->table_slots[i].code = record_table_slot_code(c, start, multiword);
     }
     return id;
 }
 
-/* A fixed slot depends only on the entry block's table base and the
- * runtime-owned page map. Move a shared lookup, including its local branch,
- * before guest control flow so its result dominates every use. A slot seen
- * once stays at its original use site. */
+/* Move shared fixed indices and metadata before guest control flow. The
+ * slices are recorded in emission order, so an index precedes its metadata
+ * and each result dominates all uses. Single-use lookups stay in place. */
 static bool hoist_shared_table_slots(struct spv_ctx *c)
 {
     struct spv_buf *body = &c->sec_body, *entry = &c->sec_table_bases;
     UINT32 i, read = 0, write = 0, count = 0;
 
-    for (i = 0; i < c->table_slot_count; ++i)
-        if (c->table_slots[i].shared) count += c->table_slots[i].word_count;
+    for (i = 0; i < c->table_slot_code_count; ++i)
+        if (c->table_slot_code[i].shared) count += c->table_slot_code[i].word_count;
     if (!count) return true;
     if (!spv_buf_reserve(entry, count)) return false;
 
-    for (i = 0; i < c->table_slot_count; ++i)
+    for (i = 0; i < c->table_slot_code_count; ++i)
     {
-        UINT32 first = c->table_slots[i].first_word, words = c->table_slots[i].word_count;
+        UINT32 first = c->table_slot_code[i].first_word, words = c->table_slot_code[i].word_count;
 
-        if (!c->table_slots[i].shared) continue;
+        if (!c->table_slot_code[i].shared) continue;
         memcpy(entry->data + entry->count, body->data + first, words * sizeof(UINT32));
         entry->count += words;
         if (write != read) memmove(body->data + write, body->data + read, (first - read) * sizeof(UINT32));
@@ -5466,7 +5479,32 @@ static UINT32 emit_heap_metadata(struct spv_ctx *c, UINT32 index)
     return emit_extract(c, c->t_u32, value, 0);
 }
 
-/* Fetch the packed XS_SLOT_META_* word for the bound descriptor, cached within this block. */
+static UINT32 emit_fixed_slot_metadata(struct spv_ctx *c, UINT32 index)
+{
+    UINT32 i;
+
+    for (i = 0; i < c->table_slot_count; ++i)
+    {
+        struct spv_table_slot *slot = &c->table_slots[i];
+        UINT32 start;
+
+        if (slot->id != index) continue;
+        if (slot->meta_id)
+        {
+            c->table_slot_code[slot->code].shared = true;
+            c->table_slot_code[slot->meta_code].shared = true;
+            return slot->meta_id;
+        }
+        start = c->sec_body.count;
+        slot->meta_id = emit_heap_metadata(c, index);
+        slot->meta_code = record_table_slot_code(c, start, false);
+        return slot->meta_id;
+    }
+    return emit_heap_metadata(c, index);
+}
+
+/* Fixed tables can share metadata across blocks. A runtime index only
+ * reuses its metadata within the current block. */
 static UINT32 emit_heap_slot_meta(struct spv_ctx *c, UINT32 sbase)
 {
     const struct sgpr_prov *p = (sbase < MAX_SGPRS) ? &c->prov[sbase] : NULL;
@@ -5476,8 +5514,13 @@ static UINT32 emit_heap_slot_meta(struct spv_ctx *c, UINT32 sbase)
     if (!p || (p->kind != PROV_HEAP_SRV && p->kind != PROV_HEAP_UAV && p->kind != PROV_DESC_TABLE))
         return 0;
 
+    if (p->kind == PROV_DESC_TABLE)
+        return emit_fixed_slot_metadata(c, emit_heap_desc_idx(c, sbase, NULL));
+    if ((desc_idx = get_fixed_desc_idx(c, sbase)))
+        return emit_fixed_slot_metadata(c, desc_idx);
+
     is_dyn = (p->dyn_idx_var != 0);
-    can_cache = (c->bb_cache_active && p->kind != PROV_DESC_TABLE);
+    can_cache = c->bb_cache_active;
     cache_off = is_dyn ? 0u : p->static_offset_descs;
 
     if (can_cache)

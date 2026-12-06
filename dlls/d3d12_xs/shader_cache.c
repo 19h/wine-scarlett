@@ -610,6 +610,51 @@ bool xs_shader_compile_stage(const void *bytecode, SIZE_T size, enum xs_hw_stage
     return xs_shader_compile_stage_ex(bytecode, size, stage, rs, 0, spirv_out, spirv_size_out);
 }
 
+bool xs_shader_compile_compute_batch(const void *bytecode, SIZE_T size, const struct xs_root_sig *rs,
+        UINT32 flags, void **spirv_out, SIZE_T *spirv_size_out)
+{
+    const BYTE *bytes = bytecode;
+    struct xs_spirv_result result = {0};
+    struct xs_fssm_program program;
+    UINT64 h0, h1;
+    bool reuse, ok;
+
+    *spirv_out = NULL;
+    *spirv_size_out = 0;
+    if (!bytecode || size < 8 || !rs || !rs->compute_batch_dwords) return false;
+    xs_cur_shader_tag = ((UINT32)bytes[4] << 24) | ((UINT32)bytes[5] << 16) | ((UINT32)bytes[6] << 8) | bytes[7];
+    if (xs_shader_diag_enabled(xs_cur_shader_tag)) return false;
+
+    /* A file open can cost more than translating a small batch shader. */
+    reuse = size >= 2048 && !xs_shader_report_mode() && !xs_shader_strict_mode()
+            && !getenv("XS_CUT") && !getenv("XS_LOOP_LIMIT") && !getenv("XS_SDWA_GENERIC");
+    if (reuse)
+    {
+        ensure_cache_init();
+        compute_shader_key(bytecode, size, XS_STAGE_CS, rs, flags, &h0, &h1);
+        /* Batch modules use a root-record SRV in a different pipeline layout. */
+        h1 ^= 0x5853434241544300ull | rs->compute_batch_dwords;
+        if (cache_disk_lookup(h0, h1, spirv_out, spirv_size_out))
+        {
+            TRACE("Compute batch shader disk-cache HIT %016I64x%016I64x (%Iu B)\n", h0, h1, *spirv_size_out);
+            return true;
+        }
+    }
+
+    if (!xs_dxbc_parse_fssm(bytecode, size, XS_STAGE_CS, &program)) return false;
+    ok = xs_spirv_compile_compute_batch(&program, rs, flags, &result) && !result.unhandled_total;
+    xs_fssm_free(&program);
+    if (!ok)
+    {
+        HeapFree(GetProcessHeap(), 0, result.words);
+        return false;
+    }
+    *spirv_out = result.words;
+    *spirv_size_out = (SIZE_T)result.word_count * sizeof(UINT32);
+    if (reuse) cache_disk_store(h0, h1, *spirv_out, *spirv_size_out);
+    return true;
+}
+
 bool xs_shader_build_rectlist_gs(const void *vs_bytecode, SIZE_T vs_size,
         const void *ps_bytecode, SIZE_T ps_size, void **gs_spirv_out, SIZE_T *gs_spirv_size_out)
 {

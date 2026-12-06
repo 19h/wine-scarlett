@@ -1334,6 +1334,43 @@ static UINT32 xs_sparse_next_page_run(UINT32 *pages, UINT32 *offset)
     return count * XS_SPARSE_CPU_PAGE;
 }
 
+static UINT32 xs_sparse_slot_pages(const struct xs_sparse_slot *slot, bool selected, bool dirty)
+{
+    if (!selected || !slot->initialized || slot->needs_scan) return XS_SPARSE_ALL_PAGES;
+    return slot->unwatched | (dirty ? slot->dirty : 0);
+}
+
+/* A guest store can dirty a PTE without changing the CPU snapshot. A
+ * leased frame stays readable across alias changes, so comparison can
+ * finish without waiting for a GPU allocator when the bytes match. */
+static bool xs_sparse_tiles_unchanged(const BYTE *frame_view, struct xs_sparse_bank *bank, UINT32 word,
+        UINT64 tiles, UINT64 dirty, bool selected, UINT32 *scanned, UINT64 *compared)
+{
+    if (!frame_view) return false;
+    while (tiles)
+    {
+        UINT32 bit = __builtin_ctzll(tiles), pages;
+        struct xs_sparse_slot *slot = &bank->slots[word * 64 + bit];
+        const BYTE *source = frame_view + (SIZE_T)slot->frame * XS_SPARSE_TILE;
+        const BYTE *shadow = bank->shadow + slot->offset;
+
+        if (!slot->initialized) return false;
+        pages = xs_sparse_slot_pages(slot, selected, dirty & (1ull << bit));
+        while (pages)
+        {
+            UINT32 offset, size = xs_sparse_next_page_run(&pages, &offset);
+
+            if (memcmp(shadow + offset, source + offset, size)) return false;
+            *compared += size;
+        }
+        ++*scanned;
+        slot->needs_scan = false;
+        xs_sparse_update_scan_mask(slot);
+        tiles &= tiles - 1;
+    }
+    return true;
+}
+
 static bool xs_sparse_upload_pages(struct xs_device *dev, ID3D12GraphicsCommandList *list,
         struct xs_sparse_slot *slot, ID3D12Resource *view, UINT32 pages,
         struct xs_sparse_upload_batch *batch, UINT64 *compared)
@@ -1730,24 +1767,22 @@ refresh:
             if (tiles && !list && !(list = xs_try_get_upload_list(upload)))
             {
                 if (upload->attempted) goto done;
-                /* The first tile needs a busy slot. Recheck aliases and
-                 * collect from the same upload epoch after waiting, since
-                 * writers and remaps can proceed during the wait. */
+                if (xs_sparse_tiles_unchanged(state->frame_view, bank, i, tiles, dirty, selected, &scanned, &compared))
+                    continue;
+                /* Writers and remaps can proceed during the wait.
+                 * Collect again from the same upload epoch. */
                 LeaveCriticalSection(&state->lock);
                 if (!(list = xs_get_upload_list(upload))) return false;
                 EnterCriticalSection(&state->lock);
+                compared = scanned = 0;
                 goto refresh;
             }
             while (tiles)
             {
-                UINT32 bit = __builtin_ctzll(tiles), pages = XS_SPARSE_ALL_PAGES;
+                UINT32 bit = __builtin_ctzll(tiles);
                 struct xs_sparse_slot *slot = &bank->slots[i * 64 + bit];
+                UINT32 pages = xs_sparse_slot_pages(slot, selected, dirty & (1ull << bit));
 
-                if (selected && slot->initialized && !slot->needs_scan)
-                {
-                    pages = slot->unwatched;
-                    if (dirty & (1ull << bit)) pages |= slot->dirty;
-                }
                 if (plan)
                 {
                     jobs.inputs[jobs.count].slot = slot;

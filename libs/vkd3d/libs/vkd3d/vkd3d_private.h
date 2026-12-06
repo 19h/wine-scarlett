@@ -543,6 +543,8 @@ struct d3d12_resource
     } u;
     unsigned int flags;
     uint64_t view_serial;   /* Unique from the first view of this buffer. */
+    unsigned int buffer_view_cache_misses;
+    struct vkd3d_retained_buffer_views *retained_buffer_views;
     struct vkd3d_texture_srv_cache *texture_srv_cache;
     struct vkd3d_transient_srv_cache *transient_srv_cache;
 
@@ -708,7 +710,8 @@ struct vkd3d_buffer_view_cache_entry
 void vkd3d_buffer_view_cache_purge(struct d3d12_device *device, VkBuffer buffer);
 void vkd3d_buffer_view_cache_cleanup(struct d3d12_device *device);
 bool vkd3d_create_buffer_view(struct d3d12_device *device, uint32_t magic, VkBuffer vk_buffer,
-        const struct vkd3d_format *format, VkDeviceSize offset, VkDeviceSize size, struct vkd3d_view **view);
+        const struct vkd3d_format *format, VkDeviceSize offset, VkDeviceSize size, uint64_t serial,
+        struct vkd3d_view **view);
 BOOL CDECL vkd3d_scarlett_create_wide_buffer_srv(ID3D12Device *iface, ID3D12Resource *resource,
         UINT64 offset, UINT64 size, D3D12_CPU_DESCRIPTOR_HANDLE destination);
 bool vkd3d_create_texture_view(struct d3d12_device *device, uint32_t magic, VkImage vk_image,
@@ -748,7 +751,7 @@ static inline bool vkd3d_view_incref(void *desc)
 
     do
     {
-        refcount = h->refcount;
+        refcount = __atomic_load_n(&h->refcount, __ATOMIC_RELAXED);
         /* Avoid incrementing a freed object. Reading the value is safe because objects are recycled. */
         if (refcount <= 0)
             return false;
@@ -1801,6 +1804,8 @@ struct d3d12_device
     /* Buffer views whose last descriptor went away, kept for an identical view (resource.c). */
     struct vkd3d_mutex buffer_view_cache_mutex;
     struct vkd3d_buffer_view_cache_entry *buffer_view_cache;
+    struct vkd3d_view **live_buffer_views;
+    unsigned int retained_buffer_view_caches;
 
     /* Transfer buffers of reset command allocators, kept for reuse (command.c). */
     struct vkd3d_mutex transfer_pool_mutex;

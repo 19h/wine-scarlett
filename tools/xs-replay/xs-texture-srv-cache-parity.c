@@ -299,13 +299,61 @@ static int prepare_buffer_views(ID3D12Device *device, struct xs_desc_heap *heap,
     return 0;
 }
 
+static int prepare_retained_buffer_views(ID3D12Device *device, struct xs_desc_heap *heap, ID3D12Resource *buffer)
+{
+    /* With buffer, format and extent fixed, these offsets hash to
+     * the same bucket as zero in the retained view table. */
+    static const unsigned int offsets[] =
+    {
+        0x5a0000, 0x9bd500, 0xf5d500, 0x137aa00, 0x191aa00, 0x1d37f00, 0x26f5400, 0x30b2900, 0x3a6fe00,
+    };
+    D3D12_SHADER_RESOURCE_VIEW_DESC desc = {.Format = DXGI_FORMAT_R32_TYPELESS,
+            .ViewDimension = D3D12_SRV_DIMENSION_BUFFER, .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            .Buffer = {.NumElements = 4, .Flags = D3D12_BUFFER_SRV_FLAG_RAW}};
+    D3D12_CPU_DESCRIPTOR_HANDLE pinned = {heap->host_cpu_start.ptr + 2 * heap->host_inc};
+    D3D12_CPU_DESCRIPTOR_HANDLE temp = {pinned.ptr + heap->host_inc};
+    D3D12_CPU_DESCRIPTOR_HANDLE distant = {temp.ptr + heap->host_inc};
+    void *first, *reused, *next;
+    unsigned int i;
+
+    for (i = 0; i < 2048; ++i)
+    {
+        desc.Buffer.FirstElement = (0x400000 + i * 256) / sizeof(UINT32);
+        ID3D12Device_CreateShaderResourceView(device, buffer, &desc, temp);
+    }
+
+    desc.Buffer.FirstElement = 0;
+    ID3D12Device_CreateShaderResourceView(device, buffer, &desc, temp);
+    memcpy(&first, (const void *)temp.ptr, sizeof(first));
+    EXPECT(first);
+    desc.Buffer.FirstElement = BUFFER_CACHE_SPAN / sizeof(UINT32);
+    ID3D12Device_CreateShaderResourceView(device, buffer, &desc, temp);
+    ID3D12Device_CopyDescriptorsSimple(device, 1, distant, temp, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    desc.Buffer.FirstElement = 0;
+    ID3D12Device_CreateShaderResourceView(device, buffer, &desc, pinned);
+    memcpy(&reused, (const void *)pinned.ptr, sizeof(reused));
+    EXPECT(reused == first);
+
+    for (i = 0; i < ARRAYSIZE(offsets); ++i)
+    {
+        desc.Buffer.FirstElement = offsets[i] / sizeof(UINT32);
+        ID3D12Device_CreateShaderResourceView(device, buffer, &desc, temp);
+    }
+    desc.Buffer.FirstElement = 0;
+    ID3D12Device_CreateShaderResourceView(device, buffer, &desc, temp);
+    memcpy(&next, (const void *)temp.ptr, sizeof(next));
+    EXPECT(next && next != first);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     static const char texture_source[] = "Texture2DArray<uint> image : register(t0); RWBuffer<uint> output : register(u0); "
             "[numthreads(1,1,1)] void main() { output[0] = image.Load(int4(0,0,0,0)); }";
     static const char buffer_source[] = "ByteAddressBuffer stage : register(t0); RWBuffer<uint> output : register(u0); "
             "[numthreads(1,1,1)] void main() { output[0] = stage.Load(12); }";
-    const bool buffer = argc > 3 && !strcmp(argv[3], "--buffer");
+    const bool retained = argc > 3 && !strcmp(argv[3], "--retained-buffer");
+    const bool buffer = retained || (argc > 3 && !strcmp(argv[3], "--buffer"));
     const bool copy_dense = argc > 3 && !strcmp(argv[3], "--copy-dense");
     const bool copy_paged = argc > 3 && !strcmp(argv[3], "--copy-paged");
     const bool copy_cap = argc > 3 && !strcmp(argv[3], "--copy-cap");
@@ -331,7 +379,8 @@ int main(int argc, char **argv)
             DXGI_FORMAT_R32_UINT, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, 0};
     const D3D12_RESOURCE_DESC gpu_desc = buffer_desc(4, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     const D3D12_RESOURCE_DESC read_desc = buffer_desc(4, 0);
-    const D3D12_RESOURCE_DESC upload_desc = buffer_desc(buffer ? BUFFER_CACHE_SPAN + 16 : ARRAYSIZE(pattern) * 512, 0);
+    const D3D12_RESOURCE_DESC upload_desc = buffer_desc(retained ? 64 * 1024 * 1024
+            : buffer ? BUFFER_CACHE_SPAN + 16 : ARRAYSIZE(pattern) * 512, 0);
     D3D12_ROOT_PARAMETER param = {0};
     D3D12_ROOT_SIGNATURE_DESC root_desc = {0};
     D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline_desc = {0};
@@ -431,7 +480,8 @@ int main(int argc, char **argv)
         values[3] = pattern[0];
         values[BUFFER_CACHE_SPAN / sizeof(*values) + 3] = pattern[1];
         ID3D12Resource_Unmap(upload, 0, NULL);
-        if (prepare_buffer_views(device, xs_heap, upload, expect_cache)) return 2;
+        if (retained ? prepare_retained_buffer_views(device, xs_heap, upload)
+                : prepare_buffer_views(device, xs_heap, upload, expect_cache)) return 2;
     }
     else if (raw)
     {
@@ -641,6 +691,7 @@ int main(int argc, char **argv)
     CloseHandle(event);
     if (write) puts("Texture SRVs created after Close matched all 17 fenced shader readbacks.");
     else if (copy) puts("Texture SRVs copied after Close matched all 17 fenced shader readbacks after source replacement.");
+    else if (retained) puts("Reused an unbound buffer view and matched both fenced readbacks after cache eviction.");
     else if (buffer) puts("Buffer descriptors kept through size and offset eviction matched both fenced readbacks.");
     else if (raw_scratch) puts("All 18 fenced readbacks matched through scratch overwrite and detached ring reuse.");
     else puts("Six texture slices overwritten after Close and a descriptor kept through cache eviction matched all 17 fenced readbacks.");

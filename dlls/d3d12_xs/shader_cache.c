@@ -430,6 +430,13 @@ bool xs_shader_compile_stage_ex(const void *bytecode, SIZE_T size, enum xs_hw_st
     return xs_shader_compile_stage_info(bytecode, size, stage, rs, a8_rt_mask, NULL, spirv_out, spirv_size_out, NULL);
 }
 
+static UINT32 xs_compute_shader_env_flags(void)
+{
+    const char *guard = getenv("XS_BUFFER_EXEC_GUARD");
+
+    return guard && !strcmp(guard, "1") ? XS_SHADER_BUFFER_EXEC_GUARD : 0;
+}
+
 bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_stage stage,
         const struct xs_root_sig *rs, UINT32 a8_rt_mask, const struct xs_primitive_probe *probe,
         void **spirv_out, SIZE_T *spirv_size_out,
@@ -462,11 +469,7 @@ bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_
     if (rs && rs->dev && xs_host_has_image_atomic64(rs->dev->host_dev))
         a8_rt_mask |= XS_SHADER_IMAGE_ATOMIC64;
     if (stage == XS_STAGE_CS)
-    {
-        const char *guard = getenv("XS_BUFFER_EXEC_GUARD");
-
-        if (guard && !strcmp(guard, "1")) a8_rt_mask |= XS_SHADER_BUFFER_EXEC_GUARD;
-    }
+        a8_rt_mask |= xs_compute_shader_env_flags();
 
     ensure_cache_init();
     compute_shader_key(bytecode, size, stage, rs, a8_rt_mask, &h0, &h1);
@@ -628,6 +631,7 @@ bool xs_shader_compile_compute_batch(const void *bytecode, SIZE_T size, const st
     if (!xs_dxbc_parse_fssm(bytecode, size, XS_STAGE_CS, &program)) return false;
     xyz = !!(program.cs_rsrc2 & XS_COMPUTE_GROUP_ID_YZ);
     if (xyz_out) *xyz_out = xyz;
+    flags |= xs_compute_shader_env_flags();
 
     /* A file open can cost more than translating a small batch shader. */
     reuse = size >= 2048 && !xs_shader_report_mode() && !xs_shader_strict_mode()

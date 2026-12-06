@@ -963,6 +963,12 @@ struct xs_device
     bool wide_buffer_robust_reads;
     bool host_push_root_cbv;
     BOOL (CDECL *supports_static_upload_srv_range)(ID3D12Device *, UINT64, UINT64);
+    struct xs_resource *static_upload_watch_views;
+    UINT32 static_upload_count;
+    struct xs_resource **static_upload_cache;
+    UINT32 static_upload_cache_capacity;
+    UINT64 static_upload_generation, static_upload_cache_generation;
+    bool static_upload_snapshot_active; /* dev->lock, serialized by the collector */
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);

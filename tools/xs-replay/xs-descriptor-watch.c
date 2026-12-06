@@ -1123,6 +1123,35 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     else puts(", envelope probe unavailable");
     if (changing_count) printf("%.3f ms/submit including buffer creation and release\n",
             1000.0 * (ticks + membership_ticks) / frequency.QuadPart / MEASURED);
+    if (interleaved_membership)
+    {
+        UINT32 *source = (UINT32 *)(data + count * stride);
+
+        for (i = 0; i < 3; ++i)
+        {
+            UINT32 value = 0xca5e0000 | i;
+            struct xs_resource *replacement;
+            ULONG_PTR dirty_count = 1;
+            void *dirty;
+            DWORD gran;
+
+            CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)source, &desc, D3D12_RESOURCE_STATE_COMMON,
+                    NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&replacement));
+            CHECK(ID3D12CommandAllocator_Reset(allocator->host_alloc));
+            CHECK(METHOD(list, 10, reset_fn)(list, allocator, NULL));
+            ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, 0,
+                    replacement->host_res, 0, sizeof(*actual));
+            CHECK(METHOD(list, 9, close_fn)(list));
+            *source = value;
+            /* The replacement needs its initial upload even when this
+             * guest write is no longer reported by the write watch. */
+            EXPECT(!GetWriteWatch(WRITE_WATCH_FLAG_RESET, source, PAGE, &dirty, &dirty_count, &gran));
+            if (submit(queue, list, fence, done, FIRST + MEASURED + i + 1)) return 2;
+            EXPECT(actual[0] == value);
+            IUnknown_Release((IUnknown *)replacement);
+        }
+        puts("Same-address replacements uploaded late bytes after their write-watch bits were cleared.");
+    }
     if (gap_churn)
     {
         UINT32 *last = (UINT32 *)(data + (count - 1) * stride);

@@ -1062,6 +1062,8 @@ struct xs_resource
     UINT64                    static_upload_watch_base;
     UINT64                    static_upload_watch_generation;
     bool                      static_upload_window;
+    UINT32                    xg_linear_plane_pitch;
+    UINT64                    texture_upload_probe; /* predicts where to run the full linear checksum */
 };
 
 static inline void xs_resource_mark_cpu_dirty(struct xs_resource *res)
@@ -1760,6 +1762,8 @@ struct xs_dirty_tex_item
     UINT64              readable_mask;
     UINT32              readable_count;
     bool                whole_readable;
+    bool                defer_checksum;
+    UINT64              upload_probe;
     struct gameos_read_epoch read_epoch;
 };
 

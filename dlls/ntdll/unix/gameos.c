@@ -668,8 +668,18 @@ NTSTATUS WINAPI NtDirectGraphicsCall( ULONG code, void *in_buf, ULONG in_len,
     case GAMEOS_QUERY_WATCH_ALLOCATIONS:
     case GAMEOS_QUERY_WATCH_EXTENTS:
     case GAMEOS_QUERY_PRIVATE_WATCH:
+    {
+        ULONG count = in_len / sizeof(struct gameos_watch_range);
+        struct gameos_private_watch_epoch *epochs = NULL;
+
         if (!in_buf || in_len % sizeof(struct gameos_watch_range)) return STATUS_INVALID_PARAMETER;
-        return gameos_query_watch_allocations( in_buf, in_len / sizeof(struct gameos_watch_range), code );
+        if (code == GAMEOS_QUERY_PRIVATE_WATCH && (out_buf || out_len))
+        {
+            if (!out_buf || out_len != (SIZE_T)count * sizeof(*epochs)) return STATUS_INVALID_PARAMETER;
+            epochs = out_buf;
+        }
+        return gameos_query_watch_allocations( in_buf, count, code, epochs );
+    }
     case GAMEOS_QUERY_WATCH_SLICES:
         if (!in_buf || in_len % sizeof(struct gameos_watch_sliced_range)
                 || !out_buf || out_len % sizeof(struct gameos_watch_slice)) return STATUS_INVALID_PARAMETER;

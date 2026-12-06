@@ -1065,6 +1065,15 @@ static inline void watch_layout_changed( UINT_PTR start, UINT_PTR end )
     }
 }
 
+static void set_view_physical_mapping( struct file_view *view )
+{
+    /* A physical mapping anywhere in the view ends its private-watch
+     * classification, including for ranges outside the remapped pages. */
+    if (!view->has_phys_frames && view->gameos_write_watch)
+        watch_layout_changed( (UINT_PTR)view->base, (UINT_PTR)view->base + view->size );
+    view->has_phys_frames = TRUE;
+}
+
 /***********************************************************************
  *           set_page_vprot
  *
@@ -5279,7 +5288,8 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
     else if (type & MEM_RESET)
     {
         if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
-        else madvise( base, size, MADV_DONTNEED );
+        else if (!madvise( base, size, MADV_DONTNEED ) && view->gameos_write_watch)
+            watch_layout_changed( (UINT_PTR)base, (UINT_PTR)base + size );
     }
     else  /* commit the pages */
     {
@@ -9062,7 +9072,7 @@ static NTSTATUS map_user_physical_pages( void *addr, ULONG_PTR count, ULONG_PTR 
                         set_page_vprot( va, run_len * frame_size, VPROT_COMMITTED | VPROT_READ | VPROT_WRITE );
                     if (view->protect & VPROT_WRITEWATCH)
                         kernel_writewatch_register_range( view, va, run_len * frame_size, FALSE );
-                    view->has_phys_frames = TRUE;
+                    set_view_physical_mapping( view );
                     for (k = 0; k < run_len; k++)
                         phys_va_map_set_locked( va + k * frame_size, (run_start + k) * pfn_stride );
                     i += run_len;
@@ -9122,7 +9132,7 @@ NTSTATUS gameos_copy_page_mappings( const void *ops_in, ULONG op_count )
             if ((ULONG_PTR)dst & (frame_size - 1)) continue;
             total_bytes = count * frame_size;
             if (!(dst_view = find_view( dst, total_bytes ))) continue;
-            if (src) dst_view->has_phys_frames = TRUE;
+            if (src) set_view_physical_mapping( dst_view );
 
             if (!src)
             {
@@ -9283,6 +9293,27 @@ done:
 #endif
 }
 
+/* virtual_mutex held. Zero epochs are left for ranges spanning more than
+ * two regions, where no single counter covers the full range. */
+static void gameos_read_layout_epoch( struct gameos_read_epoch *epoch, UINT_PTR address, UINT_PTR end )
+{
+    UINT_PTR first = address >> READ_LAYOUT_REGION_SHIFT, last = (end - 1) >> READ_LAYOUT_REGION_SHIFT;
+    UINT64 *region;
+
+    if (last - first > 1) return;
+    if (first == last) region = &read_layout_regions[first % READ_LAYOUT_REGION_COUNT];
+    else
+    {
+        read_layout_pairs_enabled = TRUE;
+        region = &read_layout_pairs[first % READ_LAYOUT_REGION_COUNT];
+    }
+    if (!watch_layout_gen) watch_layout_gen = 1;
+    if (!read_layout_global) __atomic_store_n( &read_layout_global, watch_layout_gen, __ATOMIC_RELEASE );
+    epoch->region_address = (UINT_PTR)region;
+    epoch->global_address = (UINT_PTR)&read_layout_global;
+    epoch->sequence = max( *region, read_layout_global );
+}
+
 /* Bound the protection walk to the bytes the GPU consumer will actually read.
  * The ordinary memory query handles server-managed sections and ranges spanning views. */
 NTSTATUS gameos_query_readable_ranges( struct gameos_read_range *ranges, ULONG count, struct gameos_read_epoch *epochs )
@@ -9334,24 +9365,7 @@ NTSTATUS gameos_query_readable_ranges( struct gameos_read_range *ranges, ULONG c
         }
         cache[current].readable_end = page;
         ranges[i].readable = page <= address ? 0 : min( page, end ) - address;
-        if (epoch)
-        {
-            UINT_PTR first = address >> READ_LAYOUT_REGION_SHIFT, last = (end - 1) >> READ_LAYOUT_REGION_SHIFT;
-            UINT64 *region;
-
-            if (last - first > 1) continue;
-            if (first == last) region = &read_layout_regions[first % READ_LAYOUT_REGION_COUNT];
-            else
-            {
-                read_layout_pairs_enabled = TRUE;
-                region = &read_layout_pairs[first % READ_LAYOUT_REGION_COUNT];
-            }
-            if (!watch_layout_gen) watch_layout_gen = 1;
-            if (!read_layout_global) __atomic_store_n( &read_layout_global, watch_layout_gen, __ATOMIC_RELEASE );
-            epoch->region_address = (UINT_PTR)region;
-            epoch->global_address = (UINT_PTR)&read_layout_global;
-            epoch->sequence = max( *region, read_layout_global );
-        }
+        if (epoch) gameos_read_layout_epoch( epoch, address, end );
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return STATUS_SUCCESS;
@@ -9365,10 +9379,15 @@ static BOOL gameos_private_watch_view( const struct file_view *view )
     return is_view_valloc( view ) && !(view->protect & VPROT_SYSTEM) && !view->has_phys_frames;
 }
 
+static BOOL watch_plan_current( UINT64 gen, UINT64 first_page, UINT64 end_page,
+        const struct gameos_watch_sliced_range *ranges, ULONG count,
+        const struct gameos_watch_span *spans, ULONG span_count );
+
 /* Most GPU buffers occupy one committed extent. Check a batch under one
  * virtual_mutex acquisition. Mixed views and protections use the ordinary
  * VirtualQuery path in the caller, including server-owned SEC_RESERVE ranges. */
-NTSTATUS gameos_query_watch_allocations( struct gameos_watch_range *ranges, ULONG count, ULONG query )
+NTSTATUS gameos_query_watch_allocations( struct gameos_watch_range *ranges, ULONG count, ULONG query,
+        struct gameos_private_watch_epoch *epochs )
 {
     BOOL classify = query != GAMEOS_QUERY_WATCH_ALLOCATIONS;
     sigset_t sigset;
@@ -9378,11 +9397,15 @@ NTSTATUS gameos_query_watch_allocations( struct gameos_watch_range *ranges, ULON
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     for (i = 0; i < count; ++i)
     {
+        struct gameos_private_watch_epoch *epoch = epochs ? &epochs[i] : NULL;
+        UINT64 generation = epoch ? epoch->generation : 0;
+        UINT64 previous_base = generation ? ranges[i].allocation_base : 0;
         struct file_view *view;
         BYTE vprot;
         char *base = (char *)(UINT_PTR)ranges[i].address;
         SIZE_T size = ROUND_SIZE( base, ranges[i].size, page_mask );
 
+        if (epoch) *epoch = (struct gameos_private_watch_epoch){0};
         ranges[i].allocation_base = 0;
         base = ROUND_ADDR( base, page_mask );
         if (!size || !(view = find_view( base, size ))) continue;
@@ -9395,7 +9418,21 @@ NTSTATUS gameos_query_watch_allocations( struct gameos_watch_range *ranges, ULON
             ranges[i].allocation_base = GAMEOS_WATCH_INACCESSIBLE;
         else if ((view->protect & VPROT_WRITEWATCH) && (vprot & VPROT_COMMITTED)
                 && !(vprot & VPROT_GUARD) && (vprot & (VPROT_READ | VPROT_WRITE | VPROT_WRITECOPY)))
+        {
             ranges[i].allocation_base = (UINT_PTR)view->base;
+            if (epoch)
+            {
+                const struct gameos_watch_span span = {(UINT_PTR)base, (UINT_PTR)base + size};
+
+                gameos_read_layout_epoch( &epoch->layout, span.start, span.end );
+                if (epoch->layout.sequence)
+                {
+                    epoch->generation = watch_layout_gen;
+                    epoch->unchanged = previous_base == ranges[i].allocation_base
+                            && watch_plan_current( generation, span.start, span.end, NULL, 0, &span, 1 );
+                }
+            }
+        }
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return STATUS_SUCCESS;

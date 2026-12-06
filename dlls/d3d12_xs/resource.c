@@ -3347,6 +3347,43 @@ struct xs_static_upload_scan
     UINT64 bytes;
 };
 
+/* Layout and private ownership persist until NTDLL invalidates the epoch.
+ * Dirty-page collection still runs for every included view. */
+static void xs_query_static_upload_watches(struct xs_resource *const *views, UINT32 count)
+{
+    struct gameos_watch_range ranges[GAMEOS_WATCH_GROUP_SIZE];
+    struct gameos_private_watch_epoch epochs[ARRAY_SIZE(ranges)];
+    struct xs_resource *missing[ARRAY_SIZE(ranges)];
+    UINT32 i, n = 0;
+    xs_direct_graphics_call call;
+    bool queried;
+
+    for (i = 0; i < count; ++i)
+    {
+        struct xs_resource *view = views[i];
+
+        if (xs_read_epoch_current(&view->static_upload_watch_epoch)) continue;
+        missing[n] = view;
+        ranges[n] = (struct gameos_watch_range){(UINT_PTR)view->cpu_ptr, view->desc.Width, view->static_upload_watch_base};
+        epochs[n++] = (struct gameos_private_watch_epoch){.generation = view->static_upload_watch_generation};
+    }
+    if (!n) return;
+    call = xs_watch_graphics_call();
+    queried = call && !call(GAMEOS_QUERY_PRIVATE_WATCH, ranges, n * sizeof(*ranges), epochs, n * sizeof(*epochs));
+    for (i = 0; i < n; ++i)
+    {
+        struct xs_resource *view = missing[i];
+
+        /* A new committed page may have no writes since it replaced
+         * the bytes in the last snapshot. */
+        if (view->static_upload_watch_epoch.sequence && (!queried || !epochs[i].unchanged))
+            view->static_upload_initial = true;
+        view->static_upload_watch_base = queried ? ranges[i].allocation_base : 0;
+        view->static_upload_watch_epoch = queried ? epochs[i].layout : (struct gameos_read_epoch){0};
+        view->static_upload_watch_generation = queried && epochs[i].layout.sequence ? epochs[i].generation : 0;
+    }
+}
+
 #define XS_STATIC_PAGE_UPLOAD_MIN_SIZE (16u * 1024)
 
 static bool xs_sync_static_upload_view(struct xs_resource *view, UINT64 size)
@@ -5590,7 +5627,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
     struct xs_resource *stack_bufs[256];
     bool stack_dirty[256];
     struct xs_watched_item stack_watched[384];
-    struct gameos_watch_range ranges[128];
+    struct gameos_watch_range ranges[GAMEOS_WATCH_GROUP_SIZE];
     struct gameos_watch_sliced_range sliced_ranges[ARRAY_SIZE(ranges)];
     struct gameos_watch_slice slices[3 * ARRAY_SIZE(ranges)];
     struct xs_watch_plan *watch_plan;
@@ -5837,12 +5874,16 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
         UINT32 index = (static_view ? i - nplaced : i) % ARRAY_SIZE(ranges);
         const struct gameos_watch_sliced_range *layout_range;
 
-        if (!index && (static_view || !watch_plan))
+        if (static_view)
         {
-            UINT32 j, count = min((static_view ? nbufs : nplaced) - i, ARRAY_SIZE(ranges));
+            if (!index) xs_query_static_upload_watches(bufs + i, min(nbufs - i, ARRAY_SIZE(ranges)));
+        }
+        else if (!index && !watch_plan)
+        {
+            UINT32 j, count = min(nplaced - i, ARRAY_SIZE(ranges));
 
             queried_slices = false;
-            if (!static_view && query_ranges && !InterlockedCompareExchange(&watch_slices_unsupported, 0, 0))
+            if (query_ranges && !InterlockedCompareExchange(&watch_slices_unsupported, 0, 0))
             {
                 LONG status;
 
@@ -5858,13 +5899,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                 for (j = 0; j < count; ++j)
                     ranges[j] = (struct gameos_watch_range){(UINT_PTR)bufs[i + j]->cpu_ptr,
                             bufs[i + j]->desc.Width};
-            if (static_view)
-            {
-                xs_direct_graphics_call call = xs_watch_graphics_call();
-                if (!call || call(GAMEOS_QUERY_PRIVATE_WATCH, ranges, count * sizeof(*ranges), NULL, 0))
-                    for (j = 0; j < count; ++j) ranges[j].allocation_base = 0;
-            }
-            else if (!queried_slices && query_ranges && query_ranges(watch_query, ranges, count * sizeof(*ranges), NULL, 0))
+            if (!queried_slices && query_ranges && query_ranges(watch_query, ranges, count * sizeof(*ranges), NULL, 0))
             {
                 if (watch_query == GAMEOS_QUERY_WATCH_ALLOCATIONS || query_ranges(GAMEOS_QUERY_WATCH_ALLOCATIONS,
                         ranges, count * sizeof(*ranges), NULL, 0))
@@ -5874,7 +5909,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
         }
         if (static_view)
         {
-            UINT64 base = ranges[index].allocation_base;
+            UINT64 base = res->static_upload_watch_base;
 
             if (base == GAMEOS_WATCH_INACCESSIBLE)
             {
@@ -6312,6 +6347,14 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
         for (i = nplaced; i < nbufs; ++i)
         {
             struct xs_resource *res = bufs[i];
+
+            if (res->static_upload_watch_epoch.sequence && !xs_read_epoch_current(&res->static_upload_watch_epoch))
+            {
+                /* The watch covered the old layout. Recover bytes even
+                 * if the replacement pages have no CPU writes to report. */
+                res->static_upload_initial = true;
+                dirty_flags[i] = true;
+            }
             if (audit && !dirty_flags[i] && !res->static_upload_initial)
             {
                 UINT64 sum;

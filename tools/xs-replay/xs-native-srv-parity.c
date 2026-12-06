@@ -568,7 +568,7 @@ static int read_mirror_ranges(HMODULE dll, struct xs_cmd_list *list, const struc
 }
 
 static int check_submit_layout(HMODULE dll, struct xs_cmd_list *list, struct xs_desc_heap *heap,
-        void *allocator, void *root, bool churn, bool wide, bool writes, bool split, bool fault)
+        void *allocator, void *root, bool churn, bool wide, bool writes, bool split, bool fault, bool mixed)
 {
     enum { WARMUP = 8, RUNS = 64, DIRTY_STRIDE = 8, ROTATING_SLOT = 13 };
     const UINT32 spacing = wide ? PAGE : 1024, size = wide ? PAGE : 512;
@@ -581,6 +581,7 @@ static int check_submit_layout(HMODULE dll, struct xs_cmd_list *list, struct xs_
     struct xs_device *device = list->dev;
     set_table_fn set_table = METHOD(list, 35, set_table_fn);
     struct xs_cmd_list *lists[SUBMIT_MIRRORS / SUBMIT_LIST_MIRRORS];
+    struct xs_cmd_list *ordered[ARRAYSIZE(lists)];
     const UINT32 list_count = split ? ARRAYSIZE(lists) : 1;
     const UINT32 mirrors_per_list = SUBMIT_MIRRORS / list_count;
     const UINT32 mirrors_per_bind = split ? SUBMIT_LIST_MIRRORS : SLOTS;
@@ -642,6 +643,10 @@ static int check_submit_layout(HMODULE dll, struct xs_cmd_list *list, struct xs_
         }
         CHECK(METHOD(lists[l], 9, close_fn)(lists[l]));
     }
+    /* Put references from both layout regions in the same comparison
+     * window while protection changes invalidate only the first region. */
+    for (l = 0; l < list_count; ++l)
+        ordered[l] = lists[mixed ? l / 2 + (l % 2) * (list_count / 2) : l];
     if (fault)
     {
         UINT64 address = (UINT_PTR)(data + ROTATING_SLOT * spacing);
@@ -670,6 +675,14 @@ static int check_submit_layout(HMODULE dll, struct xs_cmd_list *list, struct xs_
             if (i || !protect) expected[i] = marker;
         }
         if (protect) EXPECT(VirtualProtect(data, PAGE, PAGE_NOACCESS, &old_protection));
+        if (mixed && pass == WARMUP)
+        {
+            const struct gameos_read_epoch *left = &device->stage_ents[ordered[0]->sref[0].ent].read_epoch;
+            const struct gameos_read_epoch *right = &device->stage_ents[ordered[1]->sref[0].ent].read_epoch;
+
+            EXPECT(protect && left->sequence && read_epoch(left) != left->sequence
+                    && right->sequence && read_epoch(right) == right->sequence);
+        }
         if (fault_entry)
         {
             BYTE *source = data + ROTATING_SLOT * spacing;
@@ -692,7 +705,7 @@ static int check_submit_layout(HMODULE dll, struct xs_cmd_list *list, struct xs_
             else expected[ARRAYSIZE(slots) - 1] = marker;
         }
         QueryPerformanceCounter(&before);
-        METHOD(queue, 10, submit_fn)(queue, list_count, (void **)lists);
+        METHOD(queue, 10, submit_fn)(queue, list_count, (void **)ordered);
         QueryPerformanceCounter(&after);
         if (pass >= WARMUP) ticks += after.QuadPart - before.QuadPart;
         CHECK(METHOD(queue, 16, signal_fn)(queue, fence, pass + 1));
@@ -916,7 +929,8 @@ int main(int argc, char **argv)
     const bool mirror_capacity = argc == 2 && !strcmp(argv[1], "--mirror-capacity");
     const bool mirror_overflow = argc == 2 && !strcmp(argv[1], "--mirror-overflow");
     const bool mirror_regions = argc == 2 && !strcmp(argv[1], "--mirror-regions");
-    const bool submit_split_churn = argc == 2 && !strcmp(argv[1], "--submit-layout-lists-churn");
+    const bool submit_split_mixed = argc == 2 && !strcmp(argv[1], "--submit-layout-mixed-churn");
+    const bool submit_split_churn = submit_split_mixed || (argc == 2 && !strcmp(argv[1], "--submit-layout-lists-churn"));
     const bool submit_split = submit_split_churn || (argc == 2 && !strcmp(argv[1], "--submit-layout-lists"));
     const bool submit_layout_churn = submit_split_churn || (argc == 2 && !strcmp(argv[1], "--submit-layout-churn"));
     const bool submit_layout_short_writes = argc == 2 && !strcmp(argv[1], "--submit-layout-short-writes");
@@ -1016,7 +1030,7 @@ int main(int argc, char **argv)
     {
         int status = check_submit_layout(dll, list, heap, allocator, root,
                 submit_layout_churn, submit_layout_wide, submit_layout_writes || submit_layout_short_writes,
-                submit_split, submit_layout_fault);
+                submit_split, submit_layout_fault, submit_split_mixed);
 
         IUnknown_Release((IUnknown *)list);
         IUnknown_Release((IUnknown *)root);

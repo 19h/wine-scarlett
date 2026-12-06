@@ -141,6 +141,7 @@ struct vkd3d_vulkan_info
     bool KHR_sampler_mirror_clamp_to_edge;
     bool KHR_shader_float_controls;
     bool KHR_shader_float16_int8;
+    bool KHR_shader_fma;
     bool KHR_timeline_semaphore;
     bool KHR_zero_initialize_workgroup_memory;
     /* EXT device extensions */

@@ -106,6 +106,7 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
     VK_EXTENSION(KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE, KHR_sampler_mirror_clamp_to_edge),
     VK_EXTENSION(KHR_SHADER_FLOAT_CONTROLS, KHR_shader_float_controls),
     VK_EXTENSION(KHR_SHADER_FLOAT16_INT8, KHR_shader_float16_int8),
+    VK_EXTENSION(KHR_SHADER_FMA, KHR_shader_fma),
     VK_EXTENSION(KHR_TIMELINE_SEMAPHORE, KHR_timeline_semaphore),
     VK_EXTENSION(KHR_ZERO_INITIALIZE_WORKGROUP_MEMORY, KHR_zero_initialize_workgroup_memory),
     /* EXT extensions */
@@ -878,6 +879,7 @@ struct vkd3d_physical_device_info
     VkPhysicalDeviceShaderDemoteToHelperInvocationFeaturesEXT demote_features;
     VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT image_atomic_int64_features;
     VkPhysicalDeviceShaderFloat16Int8FeaturesKHR float16_int8_features;
+    VkPhysicalDeviceShaderFmaFeaturesKHR shader_fma_features;
     VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT texel_buffer_alignment_features;
     VkPhysicalDeviceTransformFeedbackFeaturesEXT xfb_features;
     VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT vertex_divisor_features;
@@ -918,6 +920,8 @@ static void vkd3d_chain_physical_device_info_structures(struct vkd3d_physical_de
         vk_prepend_struct(&info->features2, &info->maintenance4_features);
     if (vulkan_info->KHR_maintenance8)
         vk_prepend_struct(&info->features2, &info->maintenance8_features);
+    if (vulkan_info->KHR_shader_fma)
+        vk_prepend_struct(&info->features2, &info->shader_fma_features);
     if (vulkan_info->KHR_zero_initialize_workgroup_memory)
         vk_prepend_struct(&info->features2, &info->zero_initialize_workgroup_memory_features);
     if (vulkan_info->EXT_4444_formats)
@@ -1001,6 +1005,7 @@ static void vkd3d_physical_device_info_init(struct vkd3d_physical_device_info *i
     info->demote_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES_EXT;
     info->image_atomic_int64_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT;
     info->float16_int8_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR;
+    info->shader_fma_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR;
     info->texel_buffer_alignment_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT;
     info->xfb_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT;
     info->vertex_divisor_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT;
@@ -2020,6 +2025,10 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
         vulkan_info->KHR_maintenance4 = false;
     if (!physical_device_info->maintenance8_features.maintenance8)
         vulkan_info->KHR_maintenance8 = false;
+    vulkan_info->KHR_shader_fma &= vulkan_info->scarlett_packed_float16
+            && physical_device_info->shader_fma_features.shaderFmaFloat16;
+    physical_device_info->shader_fma_features.shaderFmaFloat32 = VK_FALSE;
+    physical_device_info->shader_fma_features.shaderFmaFloat64 = VK_FALSE;
     if (!physical_device_info->zero_initialize_workgroup_memory_features.shaderZeroInitializeWorkgroupMemory)
         vulkan_info->KHR_zero_initialize_workgroup_memory = false;
 
@@ -3921,6 +3930,12 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CheckFeatureSupport(ID3D12Device9 
     {
         if (!feature_data || feature_data_size != sizeof(BOOL)) return E_INVALIDARG;
         *(BOOL *)feature_data = device->vk_info.scarlett_packed_float16;
+        return S_OK;
+    }
+    if (feature == WINE_D3D12_FEATURE_SCARLETT_PACKED_FLOAT16_FMA)
+    {
+        if (!feature_data || feature_data_size != sizeof(BOOL)) return E_INVALIDARG;
+        *(BOOL *)feature_data = device->vk_info.KHR_shader_fma;
         return S_OK;
     }
 

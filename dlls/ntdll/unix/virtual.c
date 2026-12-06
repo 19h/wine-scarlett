@@ -1009,6 +1009,14 @@ static struct
     UINT_PTR start, end;
 } watch_layout_changes[256];
 
+/* A bounded address index lets narrow watch groups survive unrelated changes
+ * after the journal wraps. Collisions and wide changes fall back to the journal. */
+#define WATCH_LAYOUT_BUCKET_SHIFT 26u
+#define WATCH_LAYOUT_BUCKET_COUNT 4096u
+#define WATCH_LAYOUT_BUCKET_LIMIT 16u
+static UINT64 watch_layout_bucket_start, watch_layout_bucket_global;
+static UINT64 watch_layout_buckets[WATCH_LAYOUT_BUCKET_COUNT];
+
 /* A pair stamp covers its region and the next one. Hash collisions only
  * invalidate extra proofs. Wide changes invalidate both directories. */
 #define READ_LAYOUT_REGION_SHIFT 21u
@@ -1025,6 +1033,18 @@ static inline void watch_layout_changed( UINT_PTR start, UINT_PTR end )
     slot = ++watch_layout_gen % ARRAY_SIZE(watch_layout_changes);
     watch_layout_changes[slot].start = start;
     watch_layout_changes[slot].end = end;
+    if (watch_layout_bucket_start && end > start)
+    {
+        UINT_PTR first = start >> WATCH_LAYOUT_BUCKET_SHIFT, last = (end - 1) >> WATCH_LAYOUT_BUCKET_SHIFT;
+
+        if (last - first >= WATCH_LAYOUT_BUCKET_LIMIT) watch_layout_bucket_global = watch_layout_gen;
+        else
+            while (first <= last)
+            {
+                watch_layout_buckets[first % WATCH_LAYOUT_BUCKET_COUNT] = watch_layout_gen;
+                ++first;
+            }
+    }
     if (read_layout_global && end > start)
     {
         UINT_PTR first = start >> READ_LAYOUT_REGION_SHIFT, last = (end - 1) >> READ_LAYOUT_REGION_SHIFT;
@@ -9381,13 +9401,34 @@ NTSTATUS gameos_query_watch_allocations( struct gameos_watch_range *ranges, ULON
     return STATUS_SUCCESS;
 }
 
+static BOOL watch_layout_buckets_current( UINT64 gen, UINT64 first_page, UINT64 end_page )
+{
+    UINT64 first, last;
+
+    if (!watch_layout_bucket_start || gen < watch_layout_bucket_start
+            || gen < watch_layout_bucket_global) return FALSE;
+    if (first_page >= end_page) return TRUE;
+
+    first = first_page >> WATCH_LAYOUT_BUCKET_SHIFT;
+    last = (end_page - 1) >> WATCH_LAYOUT_BUCKET_SHIFT;
+    if (last - first >= WATCH_LAYOUT_BUCKET_LIMIT) return FALSE;
+    while (first <= last)
+    {
+        if (watch_layout_buckets[first % WATCH_LAYOUT_BUCKET_COUNT] > gen) return FALSE;
+        ++first;
+    }
+    return TRUE;
+}
+
 static BOOL watch_plan_current( UINT64 gen, UINT64 first_page, UINT64 end_page,
         const struct gameos_watch_sliced_range *ranges, ULONG count,
         const struct gameos_watch_span *spans, ULONG span_count )
 {
     unsigned int overlapping_changes = 0;
 
-    if (!gen || gen > watch_layout_gen || watch_layout_gen - gen > ARRAY_SIZE(watch_layout_changes)) return FALSE;
+    if (!gen || gen > watch_layout_gen) return FALSE;
+    if (watch_layout_gen - gen > 4 && watch_layout_buckets_current( gen, first_page, end_page )) return TRUE;
+    if (watch_layout_gen - gen > ARRAY_SIZE(watch_layout_changes)) return FALSE;
     while (gen != watch_layout_gen)
     {
         unsigned int slot = ++gen % ARRAY_SIZE(watch_layout_changes);
@@ -9520,6 +9561,7 @@ NTSTATUS gameos_query_grouped_watch_plan( struct gameos_watch_plan *plan, ULONG 
     if (!use_kernel_writewatch) return STATUS_NOT_SUPPORTED;
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     if (!watch_layout_gen) watch_layout_gen = 1;
+    if (!watch_layout_bucket_start) watch_layout_bucket_start = watch_layout_gen;
     if (plan->validated_generation != watch_layout_gen)
     {
         for (i = 0; i < count; i += GAMEOS_WATCH_GROUP_SIZE, ++groups)

@@ -3701,6 +3701,8 @@ bool xs_stage_sparse_upload(struct xs_device *dev, ID3D12GraphicsCommandList *li
 bool xs_stage_sparse_upload_runs(struct xs_device *dev, ID3D12GraphicsCommandList *list, ID3D12Resource *dst,
         UINT64 offset, const BYTE *snapshot, SIZE_T size, const struct xs_sparse_upload_run *runs, UINT32 count)
 {
+    struct xs_watch_copy_batch *batch = xs_watch_copies;
+    VkBufferCopy *next_region = NULL, *end_region = NULL;
     struct xs_upload_chunk *chunk;
     UINT64 src_offset;
     UINT32 i;
@@ -3712,7 +3714,22 @@ bool xs_stage_sparse_upload_runs(struct xs_device *dev, ID3D12GraphicsCommandLis
 
         if (run->size == 1) chunk->ptr[src_offset] = snapshot[run->offset];
         else memcpy(chunk->ptr + src_offset, snapshot + run->offset, run->size);
-        xs_record_watch_copy(list, dst, offset + run->offset, chunk->buf, src_offset, run->size);
+        if (next_region != end_region)
+            *next_region++ = (VkBufferCopy){src_offset, offset + run->offset, run->size};
+        else
+        {
+            xs_record_watch_copy(list, dst, offset + run->offset, chunk->buf, src_offset, run->size);
+            if (batch)
+            {
+                UINT32 n = min(count - i - 1, batch->capacity - batch->count);
+
+                /* The first run goes through the normal merger. Within
+                 * a tile the remaining ranges are ordered and separated. */
+                next_region = batch->regions + batch->count;
+                end_region = next_region + n;
+                batch->count += n;
+            }
+        }
         src_offset += run->size;
     }
     return true;

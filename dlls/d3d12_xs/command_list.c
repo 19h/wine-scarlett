@@ -3474,9 +3474,9 @@ static void WINAPI xs_cl_SetComputeRootDescriptorTable(struct xs_cmd_list *cl, U
         {
             /* title memory staged for the slots of this table is noted in the list and brought up to date when
              * the list is given to a queue (xs_stage_sync_lists) */
-            xs_stage_cl = cl;
+            xs_stage_context.list = cl;
             xs_desc_sync_range(cl->dev, dh, desc_idx, sync_cnt);
-            xs_stage_cl = NULL; /* never left set: later descriptor work on this thread is not this list's */
+            xs_stage_context.list = NULL;
         }
         record_user_data_const(cl->cur_cmp_rs, cl->cmp_user_data, &cl->cmp_ud_dirty, idx, 0, 1, &desc_idx /* Xbox index: shaders translate paged heaps */);
         if (idx < 64)
@@ -3513,9 +3513,9 @@ static void WINAPI xs_cl_SetGraphicsRootDescriptorTable(struct xs_cmd_list *cl, 
             previous_guest = cl->gfx_user_data[cl->cur_gfx_rs->params[idx].user_data_offset];
         if (dh)
         {
-            xs_stage_cl = cl; /* see xs_cl_SetComputeRootDescriptorTable */
+            xs_stage_context.list = cl;
             xs_desc_sync_range(cl->dev, dh, desc_idx, root_table_sync_count(cl->cur_gfx_rs, idx, 128));
-            xs_stage_cl = NULL;
+            xs_stage_context.list = NULL;
         }
         if (dh && XS_GETENV("XS_RED_PROBE") && (desc_idx + 1) < dh->desc.NumDescriptors)
         {

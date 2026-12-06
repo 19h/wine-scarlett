@@ -1381,10 +1381,13 @@ struct xs_stg_rec { UINT64 ring_off; const void *src; UINT32 size; };
 extern __thread struct xs_cmd_list *xs_rec_cl;
 bool xs_stage_check_mode(void);
 void xs_queue_stage_check(struct xs_device *dev, struct xs_cmd_list *const *lists, UINT count);
-/* Mirror slots (resource.c). xs_stage_cl is the list whose descriptor table bind runs on this thread: staging done
- * for descriptor heap slots in that scope is noted in the list and brought up to date by xs_stage_sync_lists when
- * the list is given to a queue; with no list set, a mirror slot is brought up to date at once. */
-extern __thread struct xs_cmd_list *xs_stage_cl;
+/* A binding records its mirror reads for xs_stage_sync_lists. Without a
+ * recording, the mirror is refreshed immediately, with reuse during a watch scan. */
+extern __thread struct xs_stage_context
+{
+    struct xs_cmd_list *list;
+    struct xs_stage_watch_cache *watch;
+} xs_stage_context;
 bool xs_read_epoch_current(const struct gameos_read_epoch *epoch);
 bool xs_stage_capture_view(struct xs_cmd_list *cl, UINT64 va, UINT32 size, UINT64 host_va,
         struct xs_stage_ref *ref, struct gameos_read_epoch *epoch);

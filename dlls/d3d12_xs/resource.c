@@ -1490,7 +1490,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_devic
  * the compare is done without the device lock.
  * XS_STAGE_LEGACY=1 turns all of this off: descriptor heap slots get a snapshot per bind as before. */
 
-__thread struct xs_cmd_list *xs_stage_cl; /* list whose descriptor table bind runs on this thread, else NULL */
+__thread struct xs_stage_context xs_stage_context;
 
 /* A recording thread often binds the same mirror ranges on successive
  * command lists. The references contain no ownership of an entry or device. */
@@ -1516,8 +1516,6 @@ struct xs_stage_watch_cache
         struct gameos_read_epoch epoch;
     } entries[64];
 };
-
-static __thread struct xs_stage_watch_cache *xs_stage_watch;
 
 static bool xs_stage_legacy(void)
 {
@@ -1852,7 +1850,7 @@ static bool xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *
  * dead: the list's note for this range whose slot was recycled, or NULL. */
 static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, struct xs_cmd_list *cl,
         struct xs_stage_ref *dead, struct xs_stage_ref *cached, struct xs_stage_watch_entry *watched,
-        D3D12_GPU_VIRTUAL_ADDRESS key_va, const BYTE *src, UINT32 size)
+        struct xs_stage_sync_stats *watch_stats, D3D12_GPU_VIRTUAL_ADDRESS key_va, const BYTE *src, UINT32 size)
 {
     D3D12_GPU_VIRTUAL_ADDRESS out_va;
     struct gameos_read_epoch epoch = {0};
@@ -1862,7 +1860,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
     UINT32 e, q = 0, q_gen = 0;
     bool created = false, noted = false;
     struct xs_stage_sync_stats local_stats = {0};
-    struct xs_stage_sync_stats *stats = watched ? &xs_stage_watch->stats : &local_stats;
+    struct xs_stage_sync_stats *stats = watch_stats ? watch_stats : &local_stats;
 
     xs_stage_lock(dev);
     if (!ensure_transient_ring_locked(dev))
@@ -2011,13 +2009,15 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
 }
 
 /* Host address of the mirror slot of byte_size bytes of title memory at src_ptr, used through Xbox address key_va.
- * Inside a descriptor table bind (xs_stage_cl set) the slot is only noted in the list; otherwise it is brought up
- * to date before returning. */
+ * A descriptor table bind notes the slot in its list; other callers bring it up to date before returning. */
 static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror(struct xs_device *dev,
         D3D12_GPU_VIRTUAL_ADDRESS key_va, const void *src_ptr, UINT64 byte_size)
 {
     struct xs_stage_ref *ref = NULL, *cached = NULL;
     struct xs_stage_watch_entry *watched = NULL;
+    struct xs_stage_sync_stats *watch_stats = NULL;
+    struct xs_stage_context *context;
+    struct xs_stage_watch_cache *watch;
     struct xs_cmd_list *cl;
     D3D12_GPU_VIRTUAL_ADDRESS r;
     UINT32 size;
@@ -2025,7 +2025,8 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror(struct xs_device *dev,
 
     if (xs_stage_legacy()) return xs_stage_va_to_transient_ring(dev, key_va, src_ptr, byte_size);
     size = xs_stage_size(byte_size);
-    if ((cl = xs_stage_cl))
+    context = &xs_stage_context;
+    if ((cl = context->list))
     {
         /* The list already noted the slot of this range: no lock, no look at the memory, no timer. The note is only
          * good while the slot's ring quarter was not recycled; the generation changes under dev->stage_lock only, and a
@@ -2056,12 +2057,13 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror(struct xs_device *dev,
             }
         }
     }
-    else if (xs_stage_watch && xs_stage_watch->device == dev)
+    else if ((watch = context->watch) && watch->device == dev)
     {
-        UINT32 slot = xs_sref_slot(key_va, size) & (ARRAY_SIZE(xs_stage_watch->entries) - 1);
-        const struct xs_stage_ref *saved = &xs_stage_watch->entries[slot].ref;
+        UINT32 slot = xs_sref_slot(key_va, size) & (ARRAY_SIZE(watch->entries) - 1);
+        const struct xs_stage_ref *saved = &watch->entries[slot].ref;
 
-        watched = &xs_stage_watch->entries[slot];
+        watched = &watch->entries[slot];
+        watch_stats = &watch->stats;
         /* Lists already handed to the queue share the first complete
          * snapshot. A new watch pass starts with an empty cache. */
         if (saved->key_va == key_va && saved->src == src_ptr && saved->size == size
@@ -2074,7 +2076,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror(struct xs_device *dev,
         }
     }
     ft0 = xs_stage_timing_begin();
-    r = xs_stage_mirror_slow(dev, cl, ref, cached, watched, key_va, src_ptr, size);
+    r = xs_stage_mirror_slow(dev, cl, ref, cached, watched, watch_stats, key_va, src_ptr, size);
     xs_ft_sample_end(XS_FT_STAGE, ft0);
     return r;
 }
@@ -6254,7 +6256,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
 
                         if (item->is_heap)
                         {
-                            struct xs_stage_watch_cache *previous = xs_stage_watch;
+                            struct xs_stage_watch_cache *previous = xs_stage_context.watch;
                             LONG64 start = profile_scan ? xs_ft_now() : 0;
 
                             if (!have_stage_watch)
@@ -6263,9 +6265,9 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                                 stage_watch.device = dev;
                                 have_stage_watch = true;
                             }
-                            xs_stage_watch = &stage_watch;
+                            xs_stage_context.watch = &stage_watch;
                             xs_desc_sync_heap_page_list(dev, heaps[item->item_idx], dirty_pages, cnt, gran);
-                            xs_stage_watch = previous;
+                            xs_stage_context.watch = previous;
                             if (start) desc_ticks += xs_ft_now() - start;
                         }
                     }

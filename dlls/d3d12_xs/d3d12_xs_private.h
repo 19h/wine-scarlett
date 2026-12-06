@@ -972,6 +972,12 @@ struct xs_device
     UINT64 static_upload_generation, static_upload_cache_generation;
     bool static_upload_snapshot_active; /* dev->lock, serialized by the collector */
     struct xs_upload_chunk *upload_pending; /* fenced batches under upload_lock */
+    struct
+    {
+        struct xs_resource *resource;
+        bool add;
+    } placed_watch_changes[16]; /* dev->lock, applied after the borrowed scan */
+    UINT32 placed_watch_change_count;
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);

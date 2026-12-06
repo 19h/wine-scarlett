@@ -7537,6 +7537,33 @@ static struct d3d12_command_list *unsafe_impl_from_ID3D12CommandList(ID3D12Comma
     return CONTAINING_RECORD(iface, struct d3d12_command_list, ID3D12GraphicsCommandList6_iface);
 }
 
+HRESULT vkd3d_sync_compute_shader_writes(ID3D12GraphicsCommandList *iface)
+{
+    const struct vkd3d_vk_device_procs *vk_procs;
+    VkMemoryBarrier barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    struct d3d12_command_list *list;
+    VkPipelineStageFlags shader_stages;
+
+    if (!iface || iface->lpVtbl != (const ID3D12GraphicsCommandListVtbl *)&d3d12_command_list_vtbl)
+        return E_INVALIDARG;
+    list = unsafe_impl_from_ID3D12CommandList((ID3D12CommandList *)iface);
+    if (!list->is_recording || !(list->vk_queue_flags & VK_QUEUE_COMPUTE_BIT))
+        return E_INVALIDARG;
+
+    vk_procs = &list->device->vk_procs;
+    d3d12_command_list_end_current_render_pass(list);
+    vk_barrier_parameters_from_d3d12_resource_state(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 0,
+            NULL, list->vk_queue_flags, &list->device->vk_info, &barrier.dstAccessMask, &shader_stages, NULL,
+            list->device);
+    /* Finish earlier compute accesses and publish their writes to any
+     * later shader, including graphics on a shared queue. */
+    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    TRACE("Publishing compute writes to stages %#x on list %p.\n", shader_stages, list);
+    VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            shader_stages, 0, 1, &barrier, 0, NULL, 0, NULL));
+    return S_OK;
+}
+
 HRESULT vkd3d_copy_buffer_regions(ID3D12GraphicsCommandList *iface, ID3D12Resource *dst,
         ID3D12Resource *src, unsigned int count, const VkBufferCopy *regions)
 {

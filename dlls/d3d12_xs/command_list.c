@@ -2200,11 +2200,12 @@ static bool xs_cl_emit_compute_batch(struct xs_cmd_list *cl, UINT x, UINT y, UIN
     grown_size = (size + stride * sizeof(UINT32) + 255) & ~255u;
     size = (size + 255) & ~255u;
     if (!group_map || cl->compute_batch.pso != pso || groups > XS_COMPUTE_BATCH_GROUPS - cl->compute_batch.groups
+            || cl->compute_batch.dispatches == rs->compute_batch_max_records
             || (size != grown_size && !xs_cmd_grow_indirect_upload(cl->alloc, group_map, size, grown_size)))
     {
         xs_cl_close_compute_batch(cl);
         if (!(group_map = xs_cmd_alloc_indirect_upload(cl->alloc, header + stride * sizeof(UINT32),
-                header + XS_COMPUTE_BATCH_GROUPS * stride * sizeof(UINT32),
+                header + rs->compute_batch_max_records * stride * sizeof(UINT32),
                 &va, NULL, NULL))) return false;
         cl->compute_batch.group_map = group_map;
         ID3D12GraphicsCommandList6_SetComputeRootSignature(cl->host_cl, rs->compute_batch_rs);

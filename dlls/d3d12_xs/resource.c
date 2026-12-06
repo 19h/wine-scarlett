@@ -4768,7 +4768,9 @@ static void xs_prepare_watch_items(struct xs_watch_plan *plan, struct xs_resourc
                     slice->allocation_base, i, false};
         }
     }
-    qsort(plan->items, plan->item_count, sizeof(*plan->items), cmp_watched_item);
+    for (i = 1; i < plan->item_count && cmp_watched_item(&plan->items[i - 1], &plan->items[i]) <= 0; ++i) ;
+    if (i < plan->item_count)
+        qsort(plan->items, plan->item_count, sizeof(*plan->items), cmp_watched_item);
     plan->prepared = true;
 }
 
@@ -5417,6 +5419,53 @@ static void xs_publish_buffer_uploads(ID3D12GraphicsCommandList *list, D3D12_COM
     }
 }
 
+static int __cdecl xs_compare_placed_watch_address(const void *left, const void *right)
+{
+    const struct xs_resource *a = *(struct xs_resource *const *)left;
+    const struct xs_resource *b = *(struct xs_resource *const *)right;
+    UINT_PTR va = (UINT_PTR)a->cpu_ptr, vb = (UINT_PTR)b->cpu_ptr;
+
+    return (va > vb) - (va < vb);
+}
+
+static void xs_rebuild_placed_watch_cache(struct xs_device *dev, struct xs_resource **bufs, UINT32 count,
+        UINT64 generation)
+{
+    UINT32 i;
+
+    /* Group nearby addresses for layout validation. A change to one range
+     * then disturbs fewer groups even if Wine created their views out of order. */
+    if (count >= 4 * GAMEOS_WATCH_GROUP_SIZE)
+    {
+        for (i = 1; i < count && (UINT_PTR)bufs[i - 1]->cpu_ptr <= (UINT_PTR)bufs[i]->cpu_ptr; ++i) ;
+        if (i != count) qsort(bufs, count, sizeof(*bufs), xs_compare_placed_watch_address);
+    }
+
+    xs_dev_lock_enter(&dev->lock);
+    if (dev->placed_watch_generation == generation)
+    {
+        if (count > dev->wbuf_cap)
+        {
+            SIZE_T bytes = (SIZE_T)count * 2 * sizeof(*bufs);
+            struct xs_resource **grown = dev->wbuf_cache
+                    ? HeapReAlloc(GetProcessHeap(), 0, dev->wbuf_cache, bytes) : HeapAlloc(GetProcessHeap(), 0, bytes);
+
+            if (grown)
+            {
+                dev->wbuf_cache = grown;
+                dev->wbuf_cap = count * 2;
+            }
+        }
+        if (count <= dev->wbuf_cap)
+        {
+            if (count) memcpy(dev->wbuf_cache, bufs, (SIZE_T)count * sizeof(*bufs));
+            dev->wbuf_count = count;
+            dev->wbuf_generation = generation;
+        }
+    }
+    LeaveCriticalSection(&dev->lock);
+}
+
 bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_recording *upload,
         D3D12_COMMAND_LIST_TYPE cl_type)
 {
@@ -5445,7 +5494,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
     UINT32 slot_count, placed_walk, walk, watch_intervals = 0;
     UINT64 buffer_generation;
     bool gpu_work = false;
-    bool use_prepared, cached_placed;
+    bool use_prepared, cached_placed, rebuild_placed_cache = false;
     bool sync_bufs = (upload && dev && dev->placed_uav_buf_count > 0);
     static int verify = -1;
     static int traffic = -1;
@@ -5540,25 +5589,10 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                 dirty_flags[nbufs] = false;
                 bufs[nbufs++] = res;
             }
-            if (nbufs > dev->wbuf_cap)
-            {
-                struct xs_resource **n = dev->wbuf_cache ? HeapReAlloc(GetProcessHeap(), 0, dev->wbuf_cache,
-                        (SIZE_T)nbufs * 2 * sizeof(*n)) : HeapAlloc(GetProcessHeap(), 0, (SIZE_T)nbufs * 2 * sizeof(*n));
-                if (n)
-                {
-                    dev->wbuf_cache = n;
-                    dev->wbuf_cap = nbufs * 2;
-                }
-            }
-            /* Keep only a complete scan. A dying buffer will leave the
-             * index and change its generation as soon as it takes dev->lock. */
-            if (nbufs <= dev->wbuf_cap && i == dev->va_count)
-            {
-                if (nbufs) memcpy(dev->wbuf_cache, bufs, (SIZE_T)nbufs * sizeof(*bufs));
-                dev->wbuf_count = nbufs;
-                dev->wbuf_generation = buffer_generation;
-            }
-            else dev->wbuf_generation = buffer_generation - 1;
+            /* Keep only a complete scan. Sort the referenced snapshot
+             * outside dev->lock before trying to publish it. */
+            rebuild_placed_cache = i == dev->va_count;
+            dev->wbuf_generation = buffer_generation - 1;
         }
     }
     nplaced = nbufs;
@@ -5582,6 +5616,8 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
         }
     }
     LeaveCriticalSection(&dev->lock);
+
+    if (rebuild_placed_cache) xs_rebuild_placed_watch_cache(dev, bufs, nplaced, buffer_generation);
 
     if (!nheaps && !nbufs)
     {

@@ -1038,6 +1038,8 @@ struct xs_resource
     struct xs_sparse_view    *sparse;
     struct xs_texture_footprint *xg_host_footprints; /* owned by the texture, populated under upload_lock */
     bool                      xg_upload_all_mips;
+    struct gameos_read_epoch  texture_read_epoch; /* collection lock, covers cpu_ptr through size_bytes */
+    UINT64                    texture_readable;
 };
 
 static inline void xs_resource_mark_cpu_dirty(struct xs_resource *res)
@@ -1717,6 +1719,7 @@ struct xs_dirty_tex_item
     UINT64              readable_mask;
     UINT32              readable_count;
     bool                whole_readable;
+    struct gameos_read_epoch read_epoch;
 };
 
 void xs_device_mark_transient_submitted(struct xs_device *dev, ID3D12CommandQueue *host_queue);

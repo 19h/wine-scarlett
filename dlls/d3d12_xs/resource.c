@@ -7531,12 +7531,20 @@ enum xs_pool_allocation
     XS_POOL_REUSE_LOCAL,
 };
 
+struct xs_compact_buffer
+{
+    ID3D12Resource *resource;
+    D3D12_RESOURCE_ALLOCATION_INFO info;
+    HRESULT (CDECL *bind)(ID3D12Resource *, ID3D12Heap *, UINT64, UINT64);
+};
+
 static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r,
         const D3D12_RESOURCE_DESC *clean, D3D12_RESOURCE_STATES init_state,
-        const D3D12_CLEAR_VALUE *cv_ptr, enum xs_pool_allocation allocation)
+        const D3D12_CLEAR_VALUE *cv_ptr, enum xs_pool_allocation allocation, const struct xs_compact_buffer *compact)
 {
     const bool upload = allocation == XS_POOL_UPLOAD;
     const bool reuse_local = allocation == XS_POOL_REUSE_LOCAL;
+    const bool local_only = reuse_local || compact;
     D3D12_RESOURCE_DESC placed_desc;
     D3D12_RESOURCE_ALLOCATION_INFO info;
     struct xs_mem_pool *pool;
@@ -7574,7 +7582,9 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
     }
 
     placed_desc = *clean;
-    if (pool_idx == XS_MEM_POOL_RAW_SRV)
+    if (compact)
+        info = compact->info;
+    else if (pool_idx == XS_MEM_POOL_RAW_SRV)
     {
         info.Alignment = 256;
         info.SizeInBytes = (clean->Width + 255) & ~255ull;
@@ -7606,7 +7616,7 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
     pool = &dev->mem_pools[pool_idx];
 
     EnterCriticalSection(&dev->pool_lock);
-    heap = xs_pool_take_slice_locked(dev, pool_idx, size, align, reuse_local, &blk_idx, &aligned_off);
+    heap = xs_pool_take_slice_locked(dev, pool_idx, size, align, local_only, &blk_idx, &aligned_off);
     LeaveCriticalSection(&dev->pool_lock);
 
     if (!heap)
@@ -7621,7 +7631,7 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
          * callers can still take or return slices in existing blocks. */
         AcquireSRWLockExclusive(&dev->pool_growth[pool_idx]);
         EnterCriticalSection(&dev->pool_lock);
-        heap = xs_pool_take_slice_locked(dev, pool_idx, size, align, false, &blk_idx, &aligned_off);
+        heap = xs_pool_take_slice_locked(dev, pool_idx, size, align, local_only, &blk_idx, &aligned_off);
         LeaveCriticalSection(&dev->pool_lock);
         if (heap) goto growth_done;
 
@@ -7629,6 +7639,11 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
          * block is created in system memory (lazily created textures of raw views all come through here and
          * used to fill the card to the last byte). */
         spill = !upload && (UINT64)dev->vram_placed_bytes + XS_POOL_BLOCK_SIZE > xs_vram_budget();
+        if (spill && compact)
+        {
+            hr = E_NOINTERFACE;
+            goto growth_done;
+        }
         memset(&hd, 0, sizeof(hd));
         hd.SizeInBytes = XS_POOL_BLOCK_SIZE;
         hd.Properties.Type = upload ? D3D12_HEAP_TYPE_UPLOAD : spill ? D3D12_HEAP_TYPE_CUSTOM : D3D12_HEAP_TYPE_DEFAULT;
@@ -7675,7 +7690,7 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
 
         EnterCriticalSection(&dev->pool_lock);
         /* A retired slice may have become usable during heap creation. */
-        heap = xs_pool_take_slice_locked(dev, pool_idx, size, align, false, &blk_idx, &aligned_off);
+        heap = xs_pool_take_slice_locked(dev, pool_idx, size, align, local_only, &blk_idx, &aligned_off);
         if (heap || FAILED(hr) || !new_heap)
         {
             if (local_raw) dev->local_raw_pool_bytes -= XS_POOL_BLOCK_SIZE;
@@ -7767,7 +7782,12 @@ growth_done:
         if (stats_due) xs_va_overlap_stats(dev);
     }
 
-    if (pool_idx == XS_MEM_POOL_RAW_SRV)
+    if (compact)
+    {
+        hr = compact->bind(compact->resource, heap, aligned_off, size);
+        if (SUCCEEDED(hr)) r->host_res = compact->resource;
+    }
+    else if (pool_idx == XS_MEM_POOL_RAW_SRV)
     {
         struct xs_pool_block *blk;
         EnterCriticalSection(&dev->pool_lock);
@@ -8018,14 +8038,55 @@ UINT64 xs_vram_budget(void)
     return budget;
 }
 
+static HRESULT xs_alloc_compact_placed_buffer(struct xs_device *dev, struct xs_resource *res,
+        const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES state)
+{
+    static HRESULT (CDECL *prepare)(ID3D12Device *, const D3D12_RESOURCE_DESC *,
+            D3D12_RESOURCE_STATES, D3D12_RESOURCE_ALLOCATION_INFO *, ID3D12Resource **);
+    static HRESULT (CDECL *bind)(ID3D12Resource *, ID3D12Heap *, UINT64, UINT64);
+    static INIT_ONCE init = INIT_ONCE_STATIC_INIT;
+    struct xs_compact_buffer compact;
+    BOOL pending;
+    HRESULT hr;
+
+    if (!InitOnceBeginInitialize(&init, 0, &pending, NULL)) return E_NOINTERFACE;
+    if (pending)
+    {
+        const char *option = XS_GETENV("XS_COMPACT_PLACED_BUFFERS");
+        HMODULE module = GetModuleHandleW(L"wined3d.dll");
+
+        if (option && !strcmp(option, "1") && module)
+        {
+            prepare = (void *)GetProcAddress(module, "vkd3d_prepare_compact_buffer");
+            bind = (void *)GetProcAddress(module, "vkd3d_bind_compact_buffer");
+        }
+        InitOnceComplete(&init, 0, NULL);
+    }
+    if (!prepare || !bind) return E_NOINTERFACE;
+    if (FAILED(hr = prepare(dev->host_dev0, desc, state, &compact.info, &compact.resource))) return hr;
+    compact.bind = bind;
+    hr = E_NOINTERFACE;
+    if (compact.info.Alignment < D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT
+            && compact.info.SizeInBytes < D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)
+        hr = xs_pool_alloc_placed(dev, res, desc, state, NULL, XS_POOL_DEFAULT, &compact);
+    if (FAILED(hr)) ID3D12Resource_Release(compact.resource);
+    return hr;
+}
+
 static HRESULT xs_alloc_title_resource(struct xs_device *dev, struct xs_resource *r, const D3D12_HEAP_PROPERTIES *hp,
         D3D12_HEAP_FLAGS flags, const D3D12_RESOURCE_DESC *clean, D3D12_RESOURCE_STATES state,
         const D3D12_CLEAR_VALUE *cv, bool try_pool)
 {
-    D3D12_RESOURCE_ALLOCATION_INFO ai = ID3D12Device2_GetResourceAllocationInfo(dev->host_dev, 0, 1, clean);
+    D3D12_RESOURCE_ALLOCATION_INFO ai;
     HRESULT hr = E_NOINTERFACE;
     bool device_local = hp->Type == D3D12_HEAP_TYPE_DEFAULT;
 
+    if (try_pool && device_local && r->is_placed_x && !flags && !cv && !clean->Alignment
+            && clean->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && clean->Width <= 32 * 1024
+            && SUCCEEDED(xs_alloc_compact_placed_buffer(dev, r, clean, state)))
+        return S_OK;
+
+    ai = ID3D12Device2_GetResourceAllocationInfo(dev->host_dev, 0, 1, clean);
     if (device_local && (UINT64)dev->vram_placed_bytes + ai.SizeInBytes > xs_vram_budget())
     {
         static LONG n_log;
@@ -8033,7 +8094,7 @@ static HRESULT xs_alloc_title_resource(struct xs_device *dev, struct xs_resource
 
         /* Existing device-local blocks have already been charged to the budget. Reuse an ordinary
          * pool block only when the caller does not need specific heap flags. */
-        if (try_pool && !flags && SUCCEEDED(xs_pool_alloc_placed(dev, r, clean, state, cv, XS_POOL_REUSE_LOCAL)))
+        if (try_pool && !flags && SUCCEEDED(xs_pool_alloc_placed(dev, r, clean, state, cv, XS_POOL_REUSE_LOCAL, NULL)))
             return S_OK;
 
         hr = xs_dbg_ccr(__LINE__, dev, &sys, flags, clean, state, cv, &IID_ID3D12Resource, (void **)&r->host_res);
@@ -8048,7 +8109,7 @@ static HRESULT xs_alloc_title_resource(struct xs_device *dev, struct xs_resource
         r->host_res = NULL;
     }
     if (try_pool && device_local)
-        hr = xs_pool_alloc_placed(dev, r, clean, state, cv, XS_POOL_DEFAULT);
+        hr = xs_pool_alloc_placed(dev, r, clean, state, cv, XS_POOL_DEFAULT, NULL);
     if (FAILED(hr) || !r->host_res)
         hr = xs_dbg_ccr(__LINE__, dev, hp, flags, clean, state, cv, &IID_ID3D12Resource, (void **)&r->host_res);
     if (SUCCEEDED(hr) && r->host_res && device_local && !r->host_is_pooled)
@@ -9382,7 +9443,7 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
         hp.Type = D3D12_HEAP_TYPE_UPLOAD;
         r->heap_props = hp;
         r->current_state = D3D12_RESOURCE_STATE_GENERIC_READ;
-        hr = xs_pool_alloc_placed(dev, r, &clean, r->current_state, NULL, XS_POOL_UPLOAD);
+        hr = xs_pool_alloc_placed(dev, r, &clean, r->current_state, NULL, XS_POOL_UPLOAD, NULL);
         if (FAILED(hr))
             hr = xs_dbg_ccr(__LINE__, dev, &hp, D3D12_HEAP_FLAG_NONE, &clean, r->current_state,
                     NULL, &IID_ID3D12Resource, (void **)&r->host_res);
@@ -9409,7 +9470,7 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
         }
         if (FAILED(hr)) { xs_resource_free_body(r, false); return NULL; }
     }
-    else hr = xs_pool_alloc_placed(dev, r, &clean, r->current_state, NULL, XS_POOL_DEFAULT);
+    else hr = xs_pool_alloc_placed(dev, r, &clean, r->current_state, NULL, XS_POOL_DEFAULT, NULL);
     if (FAILED(hr) || !r->host_res)
         hr = xs_dbg_ccr(__LINE__, dev, &hp, D3D12_HEAP_FLAG_NONE,
                 &clean, r->current_state, NULL, &IID_ID3D12Resource, (void **)&r->host_res);
@@ -9417,7 +9478,7 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
     {
         clean.Format = xs_sanitize_format(norm.Format);
         r->host_desc = clean;
-        hr = xs_pool_alloc_placed(dev, r, &clean, r->current_state, NULL, XS_POOL_DEFAULT);
+        hr = xs_pool_alloc_placed(dev, r, &clean, r->current_state, NULL, XS_POOL_DEFAULT, NULL);
         if (FAILED(hr) || !r->host_res)
             hr = xs_dbg_ccr(__LINE__, dev, &hp, D3D12_HEAP_FLAG_NONE,
                     &clean, r->current_state, NULL, &IID_ID3D12Resource, (void **)&r->host_res);

@@ -4069,6 +4069,7 @@ static UINT32 emit_typed_buffer_slot(struct spv_ctx *c, UINT32 primary, UINT32 m
 }
 
 static UINT32 emit_heap_metadata(struct spv_ctx *c, UINT32 index);
+static UINT32 emit_heap_metadata_texel(struct spv_ctx *c, UINT32 slot, UINT32 index);
 
 static UINT32 emit_is_raw_window(struct spv_ctx *c, UINT32 meta)
 {
@@ -4121,8 +4122,23 @@ static UINT32 ensure_raw_window_binding(struct spv_ctx *c)
     off = emit_binop(c, SpvOpBitwiseOr, c->t_u32, off, high);
     off = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, off, const_u32(c, 1));
     index = emit_binop(c, SpvOpIAdd, c->t_u32, off, const_u32(c, XS_DESC_RAW_RANGE_BASE - 2));
-    window = emit_heap_metadata(c, index);
-    bounds = emit_heap_metadata(c, emit_binop(c, SpvOpIAdd, c->t_u32, index, const_u32(c, 1)));
+    if (c->a8_rt_mask & XS_SHADER_VECTOR_RAW_METADATA)
+    {
+        /* Each 16-byte texel contains two complete 8-byte records. The
+         * selector chooses the pair without another dependent fetch. */
+        UINT32 texel_index = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, index, const_u32(c, 2));
+        UINT32 component = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, index, const_u32(c, 2));
+        UINT32 texel = emit_heap_metadata_texel(c, XS_DESC_RAW_METADATA_SLOT, texel_index);
+
+        window = emit_binop(c, SpvOpVectorExtractDynamic, c->t_u32, texel, component);
+        bounds = emit_binop(c, SpvOpVectorExtractDynamic, c->t_u32, texel,
+                emit_binop(c, SpvOpBitwiseOr, c->t_u32, component, const_u32(c, 1)));
+    }
+    else
+    {
+        window = emit_heap_metadata(c, index);
+        bounds = emit_heap_metadata(c, emit_binop(c, SpvOpIAdd, c->t_u32, index, const_u32(c, 1)));
+    }
     words[0] = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, window, const_u32(c, (1u << XS_DESC_RAW_WINDOW_SLOT_BITS) - 1u));
     words[1] = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, bounds, const_u32(c, 0xffffu));
     words[2] = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, bounds, const_u32(c, 16));
@@ -5837,9 +5853,9 @@ static UINT32 emit_heap_desc_idx(struct spv_ctx *c, UINT32 sbase, enum prov_kind
     return desc_idx;
 }
 
-static UINT32 emit_heap_metadata(struct spv_ctx *c, UINT32 index)
+static UINT32 emit_heap_metadata_texel(struct spv_ctx *c, UINT32 slot, UINT32 index)
 {
-    UINT32 arr, ptr, img, value, idx_i32 = emit_bitcast(c, c->t_i32, index);
+    UINT32 arr, ptr, img, idx_i32 = emit_bitcast(c, c->t_i32, index);
 
     ensure_img_buf_srv_type(c);
     arr = ensure_heap_array(c, &c->var_heap_buf_srv, c->t_img_buf_srv, c->mutable_heap_set);
@@ -5848,10 +5864,14 @@ static UINT32 emit_heap_metadata(struct spv_ctx *c, UINT32 index)
     spv_put(&c->sec_body, c->t_ptr_uc_img_buf_srv);
     spv_put(&c->sec_body, ptr);
     spv_put(&c->sec_body, arr);
-    spv_put(&c->sec_body, const_u32(c, XS_DESC_STRIDE_SLOT));
+    spv_put(&c->sec_body, const_u32(c, slot));
     img = emit_load(c, c->t_img_buf_srv, ptr);
-    value = emit_binop(c, SpvOpImageFetch, c->t_v4u32, img, idx_i32);
-    return emit_extract(c, c->t_u32, value, 0);
+    return emit_binop(c, SpvOpImageFetch, c->t_v4u32, img, idx_i32);
+}
+
+static UINT32 emit_heap_metadata(struct spv_ctx *c, UINT32 index)
+{
+    return emit_extract(c, c->t_u32, emit_heap_metadata_texel(c, XS_DESC_STRIDE_SLOT, index), 0);
 }
 
 static UINT32 emit_fixed_slot_metadata(struct spv_ctx *c, UINT32 index)

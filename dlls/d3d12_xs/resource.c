@@ -2757,7 +2757,6 @@ static UINT64 xs_sample_texture_checksum(const void *ptr, UINT64 size)
     return h0;
 }
 
-/* Ensure a shared 128 MiB UPLOAD staging ring for detiling placed textures into host Vulkan images */
 /* upload_lock serializes reservations through submission. Each chunk belongs to a
  * single batch until its queue signals completion, including chunks filled before
  * the end of the command list. */
@@ -2767,8 +2766,13 @@ struct xs_upload_chunk
     ID3D12Resource *buf;
     BYTE *ptr;
     UINT64 size, used, reserved;
-    ID3D12Fence *fence;
-    UINT64 value;
+    /* Only the first chunk of a submitted batch owns the fence reference. */
+    struct
+    {
+        struct xs_upload_chunk *next, *tail;
+        ID3D12Fence *fence;
+        UINT64 value, max_size;
+    } pending;
 };
 
 #define XS_WATCH_COPY_REGIONS 128u
@@ -2860,10 +2864,42 @@ static struct xs_upload_chunk *xs_create_upload_chunk(struct xs_device *dev, UIN
     return chunk;
 }
 
+static struct xs_upload_chunk *xs_take_free_upload(struct xs_device *dev, UINT64 size)
+{
+    struct xs_upload_chunk **link, *chunk;
+
+    for (link = &dev->upload_pool; (chunk = *link); link = &chunk->next)
+    {
+        if (chunk->size < size) continue;
+        *link = chunk->next;
+        return chunk;
+    }
+    return NULL;
+}
+
+static bool xs_reclaim_upload_batch(struct xs_device *dev, UINT64 size)
+{
+    struct xs_upload_chunk **link, *batch;
+
+    for (link = &dev->upload_pending; (batch = *link); link = &batch->pending.next)
+    {
+        /* Submissions on different queues can retire out of order. */
+        if (batch->pending.max_size < size
+                || ID3D12Fence_GetCompletedValue(batch->pending.fence) < batch->pending.value) continue;
+        *link = batch->pending.next;
+        ID3D12Fence_Release(batch->pending.fence);
+        batch->pending.fence = NULL;
+        batch->pending.tail->next = dev->upload_pool;
+        dev->upload_pool = batch;
+        return true;
+    }
+    return false;
+}
+
 static struct xs_upload_chunk *xs_reserve_upload(struct xs_device *dev, UINT64 size, UINT64 alignment,
         UINT64 *offset)
 {
-    struct xs_upload_chunk *chunk = dev->upload_recording, **link;
+    struct xs_upload_chunk *chunk = dev->upload_recording;
     UINT64 start = chunk ? (chunk->used + alignment - 1) & ~(alignment - 1) : 0;
 
     if (!chunk || start > chunk->size || size > chunk->size - start)
@@ -2871,15 +2907,8 @@ static struct xs_upload_chunk *xs_reserve_upload(struct xs_device *dev, UINT64 s
         /* Most submissions stage small buffer changes. Large detiled subresources
          * get dedicated, 64 KiB-aligned chunks. */
         UINT64 want = max(4ull << 20, (size + 65535) & ~65535ull);
-        for (link = &dev->upload_pool; (chunk = *link); link = &chunk->next)
-        {
-            if (chunk->size < want || (chunk->fence
-                    && ID3D12Fence_GetCompletedValue(chunk->fence) < chunk->value)) continue;
-            *link = chunk->next;
-            if (chunk->fence) ID3D12Fence_Release(chunk->fence);
-            chunk->fence = NULL;
-            break;
-        }
+        if (!(chunk = xs_take_free_upload(dev, want)) && xs_reclaim_upload_batch(dev, want))
+            chunk = xs_take_free_upload(dev, want);
         if (!chunk && !(chunk = xs_create_upload_chunk(dev, want))) return NULL;
         chunk->next = dev->upload_recording;
         dev->upload_recording = chunk;
@@ -2920,26 +2949,53 @@ void *xs_resize_upload_address(struct xs_device *dev, struct xs_upload_address_s
 
 void xs_device_retire_uploads(struct xs_device *dev, ID3D12Fence *fence, UINT64 value)
 {
-    struct xs_upload_chunk *chunk;
-    UINT64 reserved = 0;
+    struct xs_upload_chunk *chunk, *chunks = NULL, *tail = dev->upload_recording;
+    UINT64 reserved = 0, max_size = 0;
 
+    if (!tail) return;
     while ((chunk = dev->upload_recording))
     {
         dev->upload_recording = chunk->next;
         reserved += chunk->reserved;
+        max_size = max(max_size, chunk->size);
         chunk->reserved = 0;
-        chunk->next = dev->upload_pool;
-        dev->upload_pool = chunk;
-        if (fence) ID3D12Fence_AddRef(fence);
-        chunk->fence = fence;
-        chunk->value = value;
+        chunk->next = chunks;
+        chunks = chunk;
+    }
+    if (fence)
+    {
+        ID3D12Fence_AddRef(fence);
+        chunks->pending.next = dev->upload_pending;
+        chunks->pending.tail = tail;
+        chunks->pending.fence = fence;
+        chunks->pending.value = value;
+        chunks->pending.max_size = max_size;
+        dev->upload_pending = chunks;
+    }
+    else
+    {
+        tail->next = dev->upload_pool;
+        dev->upload_pool = chunks;
     }
     if (reserved) __atomic_fetch_add(&dev->upload_bytes, (LONG64)reserved, __ATOMIC_RELAXED);
 }
 
+static void xs_destroy_upload_chunks(struct xs_upload_chunk *chunk)
+{
+    while (chunk)
+    {
+        struct xs_upload_chunk *next = chunk->next;
+
+        ID3D12Resource_Unmap(chunk->buf, 0, NULL);
+        ID3D12Resource_Release(chunk->buf);
+        free(chunk);
+        chunk = next;
+    }
+}
+
 void xs_device_destroy_uploads(struct xs_device *dev)
 {
-    struct xs_upload_chunk *chunk;
+    struct xs_upload_chunk *batch;
 
     if (dev->watch_scatter)
     {
@@ -2949,14 +3005,14 @@ void xs_device_destroy_uploads(struct xs_device *dev)
         free(dev->watch_scatter);
     }
     xs_device_retire_uploads(dev, NULL, 0);
-    while ((chunk = dev->upload_pool))
+    while ((batch = dev->upload_pending))
     {
-        dev->upload_pool = chunk->next;
-        if (chunk->fence) ID3D12Fence_Release(chunk->fence);
-        ID3D12Resource_Unmap(chunk->buf, 0, NULL);
-        ID3D12Resource_Release(chunk->buf);
-        free(chunk);
+        dev->upload_pending = batch->pending.next;
+        ID3D12Fence_Release(batch->pending.fence);
+        xs_destroy_upload_chunks(batch);
     }
+    xs_destroy_upload_chunks(dev->upload_pool);
+    dev->upload_pool = NULL;
     if (dev->uav_upload_snapshot) VirtualFree(dev->uav_upload_snapshot, 0, MEM_RELEASE);
 }
 

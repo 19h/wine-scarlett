@@ -1990,13 +1990,14 @@ static bool xs_cl_skip_sky_miss(const struct xs_cmd_list *cl)
 
 static bool xs_cl_emit_compute_batch(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
 {
+    const UINT header = 256 + XS_COMPUTE_BATCH_GROUPS * sizeof(UINT32);
     const struct xs_pso *pso = cl->cur_pso;
     const struct xs_root_sig *rs = cl->cur_cmp_rs;
     UINT32 snapshot[64] = {0}, *group_map;
     D3D12_DISPATCH_ARGUMENTS *args;
     ID3D12PipelineState *pipeline;
     ID3D12Resource *upload;
-    UINT i, stride, group, offset, record;
+    UINT i, stride, group, offset, record, size, grown_size;
     UINT64 va;
 
     if (!cl->dev->compute_batch_signature || !pso || !pso->is_compute || !rs || pso->rs != rs || !cl->alloc
@@ -2022,10 +2023,15 @@ static bool xs_cl_emit_compute_batch(struct xs_cmd_list *cl, UINT x, UINT y, UIN
     }
 
     args = cl->compute_batch.args;
-    if (!args || cl->compute_batch.pso != pso || x > XS_COMPUTE_BATCH_GROUPS - cl->compute_batch.groups)
+    size = header + cl->compute_batch.dispatches * stride * sizeof(UINT32);
+    grown_size = (size + stride * sizeof(UINT32) + 255) & ~255u;
+    size = (size + 255) & ~255u;
+    if (!args || cl->compute_batch.pso != pso || x > XS_COMPUTE_BATCH_GROUPS - cl->compute_batch.groups
+            || (size != grown_size && !xs_cmd_grow_indirect_upload(cl->alloc, args, size, grown_size)))
     {
         xs_cl_close_compute_batch(cl);
-        if (!(args = xs_cmd_alloc_indirect_upload(cl->alloc, 256 + XS_COMPUTE_BATCH_GROUPS * (1 + stride) * sizeof(UINT32),
+        if (!(args = xs_cmd_alloc_indirect_upload(cl->alloc, header + stride * sizeof(UINT32),
+                header + XS_COMPUTE_BATCH_GROUPS * stride * sizeof(UINT32),
                 &va, &upload, &offset))) return false;
         *args = (D3D12_DISPATCH_ARGUMENTS){x, 1, 1};
         cl->compute_batch.group_map = (UINT32 *)((BYTE *)args + 256);
@@ -3989,7 +3995,7 @@ static bool xs_cl_emit_mesh_merge(struct xs_cmd_list *cl, ID3D12PipelineState *p
         return true;
     }
     xs_cl_close_mesh_merge(cl);
-    if (!(count = xs_cmd_alloc_indirect_upload(cl->alloc, 256 + limit * rs->mesh_merge_dwords * sizeof(UINT32),
+    if (!(count = xs_cmd_alloc_indirect_upload(cl->alloc, 256 + limit * rs->mesh_merge_dwords * sizeof(UINT32), 0,
             &va, &upload, &count_offset))) return false;
     records = count + 256 / sizeof(UINT32);
     memcpy(records, snapshot, rs->mesh_merge_dwords * sizeof(UINT32));

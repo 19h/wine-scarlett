@@ -5719,13 +5719,15 @@ static void emit_wide_buffer_srv_return(struct spv_ctx *c, const UINT32 *values,
     spv_op(&c->sec_body, SpvOpReturnValue, 2); spv_put(&c->sec_body, value);
 }
 
+static UINT32 emit_stride_from_meta(struct spv_ctx *c, UINT32 meta);
+
 static UINT32 ensure_wide_buffer_srv(struct spv_ctx *c, bool non_uniform, bool grouped)
 {
     bool robust = !!(c->a8_rt_mask & XS_SHADER_WIDE_BUFFER_ROBUST_READS);
-    UINT32 fn, array, slot, offset, meta, wide, aligned, usable, img, row, size, index, i, j;
+    UINT32 fn, array, slot, elem, row_offset, meta, wide, usable, img, row, size, index, i, j;
     UINT32 wide_label, fetch_label = 0, short_label = 0, fallback, values[3];
-    UINT32 count = grouped ? ARRAY_SIZE(values) : 1, return_type;
-    UINT32 *fn_type = grouped ? &c->t_fn_wide_buffer_rows : &c->t_fn_buf_load4[1];
+    UINT32 count = grouped ? ARRAY_SIZE(values) : 1, return_type, stride, offset, sub_off;
+    UINT32 *fn_type = grouped ? &c->t_fn_wide_buffer_rows : &c->t_fn_buf_load4[0];
     struct spv_buf saved;
 
     if (c->fn_wide_buffer_srv[grouped][non_uniform]) return c->fn_wide_buffer_srv[grouped][non_uniform];
@@ -5744,14 +5746,14 @@ static UINT32 ensure_wide_buffer_srv(struct spv_ctx *c, bool non_uniform, bool g
     if (!*fn_type)
     {
         *fn_type = alloc_id(c);
-        spv_op(&c->sec_types, SpvOpTypeFunction, 6);
+        spv_op(&c->sec_types, SpvOpTypeFunction, 7);
         spv_put(&c->sec_types, *fn_type); spv_put(&c->sec_types, return_type);
-        for (i = 0; i < 3; ++i) spv_put(&c->sec_types, c->t_u32);
+        for (i = 0; i < 4; ++i) spv_put(&c->sec_types, c->t_u32);
     }
 
     saved = c->sec_body;
     c->sec_body = c->sec_funcs;
-    slot = alloc_id(c); offset = alloc_id(c); meta = alloc_id(c);
+    slot = alloc_id(c); elem = alloc_id(c); row_offset = alloc_id(c); meta = alloc_id(c);
     wide_label = alloc_id(c); fallback = alloc_id(c);
     if (!robust)
     {
@@ -5762,7 +5764,8 @@ static UINT32 ensure_wide_buffer_srv(struct spv_ctx *c, bool non_uniform, bool g
     spv_put(&c->sec_body, return_type); spv_put(&c->sec_body, fn);
     spv_put(&c->sec_body, SpvFunctionControlDontInlineMask); spv_put(&c->sec_body, *fn_type);
     spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, slot);
-    spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, offset);
+    spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, elem);
+    spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, row_offset);
     spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, meta);
     spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, alloc_id(c));
 
@@ -5770,9 +5773,6 @@ static UINT32 ensure_wide_buffer_srv(struct spv_ctx *c, bool non_uniform, bool g
     /* A nonzero typed class also occupies the top two bits of wide. */
     usable = emit_binop(c, SpvOpULessThan, c->t_bool,
             emit_binop(c, SpvOpISub, c->t_u32, wide, const_u32(c, 1)), const_u32(c, XS_DESC_WIDE_SLOTS));
-    aligned = emit_binop(c, SpvOpIEqual, c->t_bool,
-            emit_binop(c, SpvOpBitwiseAnd, c->t_u32, offset, const_u32(c, 15)), const_u32(c, 0));
-    usable = emit_binop(c, SpvOpLogicalAnd, c->t_bool, usable, aligned);
     spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
     spv_put(&c->sec_body, fallback); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
     spv_op(&c->sec_body, SpvOpBranchConditional, 4);
@@ -5782,19 +5782,24 @@ static UINT32 ensure_wide_buffer_srv(struct spv_ctx *c, bool non_uniform, bool g
     index = emit_binop(c, SpvOpIAdd, c->t_u32, wide, const_u32(c, XS_DESC_TYPED_BASE + XS_DESC_WIDE_BASE - 1));
     img = emit_wide_buffer_srv_view(c, array, index, non_uniform);
     size = robust ? 0 : emit_unop(c, SpvOpImageQuerySize, c->t_u32, img);
-    row = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, offset, const_u32(c, 4));
+    /* A wide slot has a 16-byte-aligned stride and zero sub-dword offset.
+     * Mask the row coordinate to preserve guest 32-bit byte-address wrap. */
+    stride = emit_triop(c, SpvOpBitFieldUExtract, c->t_u32, meta, const_u32(c, 4), const_u32(c, 10));
+    row = emit_binop(c, SpvOpIMul, c->t_u32, elem, stride);
+    row = emit_binop(c, SpvOpIAdd, c->t_u32, row, row_offset);
+    row = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, row, const_u32(c, UINT32_MAX >> 4));
     if (!robust)
     {
         index = row;
         if (grouped)
         {
             /* A wrapping group needs the scalar path on this device. */
-            index = emit_binop(c, SpvOpShiftRightLogical, c->t_u32,
-                    emit_binop(c, SpvOpIAdd, c->t_u32, offset, const_u32(c, 16 * (count - 1))), const_u32(c, 4));
-            aligned = emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, index, row);
+            index = emit_binop(c, SpvOpIAdd, c->t_u32, row, const_u32(c, count - 1));
+            index = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, index, const_u32(c, UINT32_MAX >> 4));
         }
         usable = emit_binop(c, SpvOpULessThan, c->t_bool, index, size);
-        if (grouped) usable = emit_binop(c, SpvOpLogicalAnd, c->t_bool, usable, aligned);
+        if (grouped) usable = emit_binop(c, SpvOpLogicalAnd, c->t_bool, usable,
+                emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, index, row));
         spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
         spv_put(&c->sec_body, short_label); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
         spv_op(&c->sec_body, SpvOpBranchConditional, 4);
@@ -5818,6 +5823,12 @@ static UINT32 ensure_wide_buffer_srv(struct spv_ctx *c, bool non_uniform, bool g
     }
 
     spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, fallback);
+    stride = emit_stride_from_meta(c, meta);
+    sub_off = emit_triop(c, SpvOpBitFieldUExtract, c->t_u32, meta, const_u32(c, 14), const_u32(c, 2));
+    offset = emit_binop(c, SpvOpIMul, c->t_u32, elem, stride);
+    offset = emit_binop(c, SpvOpIAdd, c->t_u32, offset,
+            emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, row_offset, const_u32(c, 4)));
+    offset = emit_binop(c, SpvOpIAdd, c->t_u32, offset, sub_off);
     img = emit_wide_buffer_srv_view(c, array, slot, non_uniform);
     for (i = 0; i < count; ++i)
     {
@@ -10731,6 +10742,9 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
          * (e.g. rsrc1_stride=192 in CS_ScreenProbes_ActivateProbes), CBVs, and root descriptors skip typed twins. */
         bool can_be_typed = (bp && (bp->kind == PROV_HEAP_SRV || bp->kind == PROV_HEAP_UAV || bp->kind == PROV_DESC_TABLE))
                 && (static_stride == 0 || static_stride <= 16u);
+        bool indexed_rows = in->enc == GFX10_ENC_MUBUF && in->op == 0x0eu && in->idxen && !in->offen
+                && !(in->offset & 15) && bp && !bp->has_addr_offset
+                && (in->soffset == 128u || in->soffset == GFX10_OP_NULL);
         UINT32 slot_meta = 0, stride_id = 0, raw_idx = 0, extra_bo = const_u32(c, (UINT32)in->offset);
         bool has_extra = (in->offset != 0);
         UINT32 byte_off, elem_idx = 0;
@@ -10739,6 +10753,32 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
                 || ((is_mubuf_fmt_load || is_mubuf_fmt_store) && can_be_typed)
                 || in->enc == GFX10_ENC_MTBUF)
             slot_meta = emit_heap_slot_meta(c, in->sbase);
+
+        if ((c->a8_rt_mask & XS_SHADER_WIDE_BUFFER_SRV) && indexed_rows && slot_meta)
+        {
+            enum prov_kind kind;
+            UINT32 slot = emit_heap_desc_idx(c, in->sbase, &kind);
+
+            if (slot && kind == PROV_HEAP_SRV)
+            {
+                bool non_uniform = bp->dyn_idx_var && !get_fixed_desc_idx(c, in->sbase);
+                bool grouped = can_group_buffer_rows(in, remaining);
+                UINT32 fn = ensure_wide_buffer_srv(c, non_uniform, grouped);
+                UINT32 row_offset = const_u32(c, (UINT32)in->offset >> 4);
+                UINT32 args[] = {slot, rd_v_u32(c, in->vaddr), row_offset, slot_meta};
+                UINT32 count = grouped ? 3 : 1, i, k, result;
+
+                result = emit_fn_call_n(c, grouped ? c->t_wide_buffer_rows : c->t_v4u32, fn, ARRAY_SIZE(args), args);
+                for (i = 0; i < count; ++i)
+                {
+                    UINT32 row = grouped ? emit_extract(c, c->t_v4u32, result, i) : result;
+
+                    c->cur_pc = in[i].pc_dword;
+                    for (k = 0; k < 4; ++k) wr_v_u32(c, in[i].vdata + k, emit_extract(c, c->t_u32, row, k));
+                }
+                return count;
+            }
+        }
 
         if (bp && bp->has_addr_offset)
         {
@@ -10865,41 +10905,12 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
         }
         else if (in->op >= 0x0cu && in->op <= 0x0fu)
         {
-            UINT32 words[4], k, n = 1, wide_slot = 0;
-            enum prov_kind kind = PROV_NONE;
-            bool indexed_rows;
+            UINT32 words[4], k, n = 1;
 
             if (in->op == 0x0du) n = 2;
             else if (in->op == 0x0fu) n = 3;
             else if (in->op == 0x0eu) n = 4;
-            indexed_rows = n == 4 && in->idxen && !in->offen && !(in->offset & 15) && bp && !bp->has_addr_offset
-                    && (in->soffset == 128u || in->soffset == GFX10_OP_NULL);
-            if ((c->a8_rt_mask & XS_SHADER_WIDE_BUFFER_SRV) && indexed_rows && slot_meta)
-                wide_slot = emit_heap_desc_idx(c, in->sbase, &kind);
-            if (wide_slot && kind == PROV_HEAP_SRV)
-            {
-                bool non_uniform = bp->dyn_idx_var && !get_fixed_desc_idx(c, in->sbase);
-                bool grouped = can_group_buffer_rows(in, remaining);
-                UINT32 args[3] = {wide_slot, byte_off, slot_meta};
-                UINT32 fn = ensure_wide_buffer_srv(c, non_uniform, grouped);
-                UINT32 result = emit_fn_call_n(c, grouped ? c->t_wide_buffer_rows : c->t_v4u32, fn, 3, args);
-
-                if (grouped)
-                {
-                    UINT32 i;
-
-                    for (i = 0; i < 3; ++i)
-                    {
-                        UINT32 row = emit_extract(c, c->t_v4u32, result, i);
-
-                        c->cur_pc = in[i].pc_dword;
-                        for (k = 0; k < 4; ++k) wr_v_u32(c, in[i].vdata + k, emit_extract(c, c->t_u32, row, k));
-                    }
-                    return 3;
-                }
-                for (k = 0; k < 4; ++k) words[k] = emit_extract(c, c->t_u32, result, k);
-            }
-            else if (c->prog->stage == XS_STAGE_CS && indexed_rows && can_group_buffer_rows(in, remaining)
+            if (c->prog->stage == XS_STAGE_CS && indexed_rows && can_group_buffer_rows(in, remaining)
                     && (bp->kind == PROV_HEAP_SRV || (bp->kind == PROV_DESC_TABLE
                     && resolve_table_desc_kind_impl(c, bp->root_slot, bp->static_offset_descs, true) == PROV_HEAP_SRV)))
             {

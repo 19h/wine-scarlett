@@ -1674,16 +1674,18 @@ static bool xs_sparse_upload_tiles(struct xs_device *dev, ID3D12GraphicsCommandL
     return true;
 }
 
-bool xs_sparse_prepare(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, bool *recorded)
+bool xs_sparse_prepare(struct xs_upload_recording *upload, bool *recorded)
 {
+    struct xs_cmd_queue *q = upload->queue;
+    ID3D12GraphicsCommandList *list = upload->list;
     struct xs_device *dev = q->dev;
     struct xs_sparse_state *state = dev->sparse;
     struct xs_sparse_mapping **entry, *map;
     struct xs_sparse_bank *bank;
     struct xs_sparse_upload_batch batch = {0};
     struct xs_sparse_upload_jobs jobs;
-    bool success = false, rebuild, selected, plan;
-    UINT32 i, scanned = 0, dirty_pages = 0;
+    bool success = false, rebuild = false, selected, plan;
+    UINT32 i, scanned = 0, dirty_pages;
     UINT64 safe_epoch, compared = 0;
 
     if (!state) return true;
@@ -1703,9 +1705,15 @@ bool xs_sparse_prepare(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, 
             xs_sparse_drop_mapping(state, map);
         }
     }
+refresh:
     if (!xs_sparse_update_bindings(q)) goto done;
 
-    if ((rebuild = state->sources_changed)) xs_sparse_refresh_legacy_sources(state);
+    if (state->sources_changed)
+    {
+        xs_sparse_refresh_legacy_sources(state);
+        rebuild = true;
+    }
+    dirty_pages = 0;
     selected = state->views && xs_sparse_select_dirty(state, &dirty_pages);
     jobs.parallel = selected && dirty_pages >= XS_SPARSE_PARALLEL_MIN_BYTES / XS_SPARSE_CPU_PAGE
             && xs_watch_parallel_enabled();
@@ -1719,6 +1727,17 @@ bool xs_sparse_prepare(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, 
         {
             UINT64 dirty = bank->dirty[i], tiles = selected ? bank->scan[i] | dirty : bank->active[i];
 
+            if (tiles && !list && !(list = xs_try_get_upload_list(upload)))
+            {
+                if (upload->attempted) goto done;
+                /* The first tile needs a busy slot. Recheck aliases and
+                 * collect from the same upload epoch after waiting, since
+                 * writers and remaps can proceed during the wait. */
+                LeaveCriticalSection(&state->lock);
+                if (!(list = xs_get_upload_list(upload))) return false;
+                EnterCriticalSection(&state->lock);
+                goto refresh;
+            }
             while (tiles)
             {
                 UINT32 bit = __builtin_ctzll(tiles), pages = XS_SPARSE_ALL_PAGES;

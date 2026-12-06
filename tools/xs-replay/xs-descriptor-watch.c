@@ -8,6 +8,8 @@
  * --keep-payload or --revoke-payload to vary the distinct-view workload.
  * --paged-history-limit checks descriptor reuse above the base history capacity.
  * --paged-history-stream checks the same pages in a single submit.
+ * --paged-va-dense alternates changed and unchanged inline views during
+ * distant VA churn. --paged-va-dense-local churns within the same region.
  * --api-writes, --api-writes-identity and --api-writes-paged time the
  * out-of-line CBV API and CPU submit. --distinct writes each slot once.
  * --copy-records uses CopyDescriptorsSimple with inline CBV sources. */
@@ -1428,16 +1430,18 @@ int main(int argc, char **argv)
     const bool va_burst = va_gap_burst || (argc == 2 && !strcmp(argv[1], "--paged-va-burst"));
     const bool va_partial_burst = argc == 2 && !strcmp(argv[1], "--paged-va-partial-burst");
     const bool va_partial = va_partial_burst || (argc == 2 && !strcmp(argv[1], "--paged-va-partial"));
-    const bool va_churn = va_gap || va_burst || (argc == 2 && !strcmp(argv[1], "--paged-va-churn"));
+    const bool va_dense_local = argc == 2 && !strcmp(argv[1], "--paged-va-dense-local");
+    const bool va_dense = va_dense_local || (argc == 2 && !strcmp(argv[1], "--paged-va-dense"));
+    const bool va_churn = va_dense || va_gap || va_burst || (argc == 2 && !strcmp(argv[1], "--paged-va-churn"));
     const UINT32 region_size = 1u << XS_VA_REGION_SHIFT;
-    const UINT32 churn_offset = va_gap || va_burst || va_partial_burst ? region_size : WIDTH;
+    const UINT32 churn_offset = va_gap || va_burst || va_partial_burst || (va_dense && !va_dense_local) ? region_size : WIDTH;
     const bool staged_rewrite = staged_distinct || (argc == 2 && !strcmp(argv[1], "--paged-staged-rewrite"));
     const bool staged = staged_rewrite || (argc == 2 && !strcmp(argv[1], "--paged-staged"));
     const bool scattered = argc == 2 && !strcmp(argv[1], "--paged-scattered");
     const bool history_stream = argc == 2 && !strcmp(argv[1], "--paged-history-stream");
     const bool at_history_limit = history_stream || (argc == 2 && !strcmp(argv[1], "--paged-history-limit"));
     const bool overflow = at_history_limit || (argc == 2 && !strcmp(argv[1], "--paged-overflow"));
-    const bool rewrite = paged_rewrite || staged_rewrite || (argc == 2 && !strcmp(argv[1], "--rewrite"));
+    const bool rewrite = va_dense || paged_rewrite || staged_rewrite || (argc == 2 && !strcmp(argv[1], "--rewrite"));
     const bool paged = api_paged || va_churn || va_partial || paged_rewrite || scattered || overflow || staged
             || (argc == 2 && !strcmp(argv[1], "--paged-timing"));
     const bool timing = rewrite || paged || (argc == 2 && !strcmp(argv[1], "--timing"));
@@ -1486,8 +1490,8 @@ int main(int argc, char **argv)
     const UINT32 distant_count = va_gap_many ? 4 : va_gap || va_partial ? 1 : 0;
     const UINT32 far_offset = va_partial && !va_partial_burst ? WIDTH : 2 * churn_offset;
     const SIZE_T guest_bytes = WIDTH + (staged_distinct ? 2 * staged_stride * (end_slot - first_slot)
-            : (1 + distant_count + (va_gap || va_burst || va_partial_burst)) * churn_offset)
-            + (va_partial ? region_size : 0);
+            : (1 + distant_count + (va_dense || va_gap || va_burst || va_partial_burst)) * churn_offset)
+            + (va_dense || va_partial ? region_size : 0);
     const D3D12_RESOURCE_DESC resource_desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = WIDTH,
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
             .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
@@ -1550,7 +1554,7 @@ int main(int argc, char **argv)
     EXPECT((data = VirtualAlloc(NULL, guest_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
     va = (UINT_PTR)data;
     if (va_gap || va_burst) va = (va + churn_offset) & ~((UINT64)churn_offset - 1);
-    if (va_partial) va = (va + region_size) & ~((UINT64)region_size - 1);
+    if (va_dense || va_partial) va = (va + region_size) & ~((UINT64)region_size - 1);
     CHECK(METHOD(device, 44, placed_fn)(device, va, &resource_desc, D3D12_RESOURCE_STATE_COMMON,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&first));
     for (slot = 0; slot < distant_count; ++slot)
@@ -1593,7 +1597,7 @@ int main(int argc, char **argv)
     {
         for (pass = 0; pass <= (history_stream ? 0 : PASSES); ++pass)
         {
-            unsigned int variant = (paged && !rewrite ? pass / 2 : pass) % 2;
+            unsigned int variant = ((paged && !rewrite) || va_dense ? pass / 2 : pass) % 2;
             bool revoked = revoke_payload && pass == WARMUP + 2;
             DWORD protection;
             BYTE marker = 0x80 + pass;
@@ -1635,7 +1639,7 @@ int main(int argc, char **argv)
                     memset((BYTE *)data + WIDTH + 2 * staged_stride * (slot - first_slot), marker, 2 * staged_stride * count);
                 for (i = 0; i < count; ++i)
                     write_view_sized(heap, slot + i, staged ? staged_view_va(va, slot + i - first_slot, variant, staged_distinct, staged_stride)
-                            : va + ((slot + i) % ACTIVE + variant) * 256, !paged && i % 2, staged_width);
+                            : va + ((slot + i) % ACTIVE + variant) * 256, (!paged || va_dense) && i % 2, staged_width);
             }
             device->dbg_present_count = 50 * pass;
             if (bound) QueryPerformanceCounter(&before);
@@ -1667,6 +1671,16 @@ int main(int argc, char **argv)
                 }
             }
             else EXPECT(heap->entries[first_slot].staged_host_va == first->host_va + (first_slot % ACTIVE + variant) * 256);
+            if (va_dense)
+            {
+                for (page = 0; page < page_count; ++page)
+                {
+                    unsigned int start = page_slot(first_slot, page, false), i;
+
+                    for (i = 0; i < ACTIVE; ++i)
+                        EXPECT(heap->entries[start + i].staged_host_va == first->host_va + ((start + i) % ACTIVE + variant) * 256);
+                }
+            }
             if (va_gap)
                 EXPECT(heap->entries[first_slot + 2].staged_host_va == distant[0]->host_va + ((first_slot + 2) % ACTIVE) * 256);
             if (va_partial)
@@ -1802,6 +1816,22 @@ int main(int argc, char **argv)
             EXPECT(heap->entries[first_slot].staged_host_va == first->host_va + (first_slot % ACTIVE) * 256);
             EXPECT(heap->entries[first_slot + 1].staged_host_va == first->host_va + ((first_slot + 1) % ACTIVE) * 256);
             puts("watched paged SRV and CBV followed VA replacement after journal wrap and restored alias after removal");
+        }
+        if (va_dense)
+        {
+            CHECK(METHOD(device, 44, placed_fn)(device, va, &resource_desc, D3D12_RESOURCE_STATE_COMMON,
+                    NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&second));
+            EXPECT(second->host_va != first->host_va);
+            write_view(heap, first_slot, va + (first_slot % ACTIVE) * 256, false);
+            if (submit(queue, list, fence, done, PASSES + 4)) return 2;
+            EXPECT(heap->entries[first_slot].staged_host_va == second->host_va + (first_slot % ACTIVE) * 256);
+            EXPECT(heap->entries[first_slot + 1].staged_host_va == second->host_va + ((first_slot + 1) % ACTIVE) * 256);
+            IUnknown_Release((IUnknown *)second);
+            write_view(heap, first_slot, va + (first_slot % ACTIVE) * 256, false);
+            if (submit(queue, list, fence, done, PASSES + 5)) return 2;
+            EXPECT(heap->entries[first_slot].staged_host_va == first->host_va + (first_slot % ACTIVE) * 256);
+            EXPECT(heap->entries[first_slot + 1].staged_host_va == first->host_va + ((first_slot + 1) % ACTIVE) * 256);
+            puts("watched paged SRV and CBV followed a single overlapping mutation and its removal");
         }
         if (va_gap)
         {

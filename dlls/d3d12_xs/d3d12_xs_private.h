@@ -983,6 +983,9 @@ struct xs_device
     bool indirect_initializer_enabled, indirect_initializer_attempted;
     HRESULT (CDECL *add_mesh_merge_view)(ID3D12GraphicsCommandList *, UINT64, UINT64, UINT *);
     UINT mesh_merge_draw_limit;
+    HRESULT (CDECL *create_mesh_address_root)(ID3D12Device *, const D3D12_ROOT_SIGNATURE_DESC *, ID3D12RootSignature **, UINT *);
+    HRESULT (CDECL *get_mesh_address)(ID3D12GraphicsCommandList *, UINT64, UINT *);
+    HRESULT (CDECL *bind_mesh_address)(ID3D12GraphicsCommandList *, UINT64, UINT);
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);
@@ -1238,6 +1241,8 @@ struct xs_root_sig
     bool                       compute_batch_cbv;
     UINT16                     compute_batch_max_records;
     bool                       mesh_merge_shared_srv;
+    bool                       mesh_merge_addresses;
+    UINT                       mesh_merge_address_offset;
 };
 
 struct xs_shader_blob

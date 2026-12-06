@@ -1990,6 +1990,7 @@ static void d3d12_command_allocator_free_resources(struct d3d12_command_allocato
 
     while (allocator->indirect_copy_resource_count)
         vkd3d_resource_decref(allocator->indirect_copy_resources[--allocator->indirect_copy_resource_count]);
+    memset(allocator->mesh_batch_address_resources, 0, sizeof(allocator->mesh_batch_address_resources));
 
     for (i = 0; i < allocator->buffer_view_count; ++i)
     {
@@ -2334,6 +2335,7 @@ static HRESULT d3d12_command_allocator_init(struct d3d12_command_allocator *allo
     allocator->indirect_copy_resources = NULL;
     allocator->indirect_copy_resources_size = 0;
     allocator->indirect_copy_resource_count = 0;
+    memset(allocator->mesh_batch_address_resources, 0, sizeof(allocator->mesh_batch_address_resources));
 
     allocator->command_buffers = NULL;
     allocator->command_buffers_size = 0;
@@ -8043,6 +8045,88 @@ static VkDeviceAddress vkd3d_get_bound_buffer_address(struct d3d12_device *devic
         __atomic_store_n(&resource->bound_buffer_address, address, __ATOMIC_RELAXED);
     }
     return address;
+}
+
+static bool d3d12_command_allocator_retain_mesh_address(struct d3d12_command_allocator *allocator,
+        struct d3d12_resource *resource)
+{
+    uintptr_t hash = ((uintptr_t)resource >> 4) ^ ((uintptr_t)resource >> 12);
+    unsigned int slot = hash % ARRAY_SIZE(allocator->mesh_batch_address_resources);
+    ID3D12Resource *iface = (ID3D12Resource *)&resource->ID3D12Resource2_iface;
+
+    if (allocator->mesh_batch_address_resources[slot] == resource) return true;
+    if (!vkd3d_array_reserve((void **)&allocator->indirect_copy_resources, &allocator->indirect_copy_resources_size,
+            allocator->indirect_copy_resource_count + 1, sizeof(*allocator->indirect_copy_resources)))
+        return false;
+    vkd3d_resource_incref(iface);
+    allocator->indirect_copy_resources[allocator->indirect_copy_resource_count++] = iface;
+    allocator->mesh_batch_address_resources[slot] = resource;
+    return true;
+}
+
+static HRESULT d3d12_command_list_get_mesh_address(struct d3d12_command_list *list,
+        UINT64 va, UINT record_size, UINT *record)
+{
+    struct d3d12_device *device = list->device;
+    struct d3d12_resource *resource;
+    VkDeviceAddress address;
+    UINT64 offset, extent;
+
+    if (!list->is_recording || !list->allocator || !device->vk_info.mesh_batch_addresses || !record)
+        return E_INVALIDARG;
+    if (!va && !record_size)
+    {
+        memset(record, 0, WINE_D3D12_MESH_BATCH_ADDRESS_DWORDS * sizeof(*record));
+        return S_OK;
+    }
+    if (!va || (va & 3) || !(resource = vkd3d_gpu_va_allocator_dereference(&device->gpu_va_allocator, va))
+            || !(address = vkd3d_get_bound_buffer_address(device, resource)))
+        return E_INVALIDARG;
+    offset = va - resource->gpu_address;
+    if (offset >= resource->desc.Width || address > UINT64_MAX - offset || ((address + offset) & 3))
+        return E_INVALIDARG;
+    extent = resource->desc.Width - offset;
+    if (record_size)
+    {
+        if (extent < record_size) return E_INVALIDARG;
+    }
+    else
+    {
+        /* Match the visible tail and alignment of the counted raw SRV. */
+        if (extent < 4 || !vkd3d_supports_raw_buffer_srv_range((ID3D12Device *)&device->ID3D12Device9_iface,
+                resource->buffer_offset + offset, 4)) return E_INVALIDARG;
+        extent = min(extent, (UINT64)device->vk_info.device_limits.maxTexelBufferElements * 4);
+    }
+    if (!d3d12_command_allocator_retain_mesh_address(list->allocator, resource)) return E_OUTOFMEMORY;
+    address += offset;
+    record[0] = address;
+    record[1] = address >> 32;
+    if (!record_size) record[2] = extent / 4;
+    return S_OK;
+}
+
+HRESULT vkd3d_get_mesh_batch_address(ID3D12GraphicsCommandList *iface, UINT64 va, UINT *record)
+{
+    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList6((ID3D12GraphicsCommandList6 *)iface);
+
+    return d3d12_command_list_get_mesh_address(list, va, 0, record);
+}
+
+HRESULT vkd3d_bind_mesh_address_batch(ID3D12GraphicsCommandList *iface, UINT64 records_va, UINT record_size)
+{
+    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList6((ID3D12GraphicsCommandList6 *)iface);
+    const struct d3d12_root_signature *root = list->pipeline_bindings[VKD3D_PIPELINE_BIND_POINT_GRAPHICS].root_signature;
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    UINT address[2];
+    HRESULT hr;
+
+    if (!root || root->mesh_batch_address_offset == UINT_MAX || !record_size || (record_size & 3))
+        return E_INVALIDARG;
+    if (FAILED(hr = d3d12_command_list_get_mesh_address(list, records_va, record_size, address))) return hr;
+    VK_CALL(vkCmdPushConstants(list->vk_command_buffer, root->vk_pipeline_layout,
+            root->push_constant_ranges[0].stageFlags, root->mesh_batch_address_offset, sizeof(address), address));
+    TRACE("Bound mesh address batch.\n");
+    return S_OK;
 }
 
 static void vkd3d_record_indirect_buffer_copy(struct d3d12_command_list *list,

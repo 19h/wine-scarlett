@@ -594,6 +594,7 @@ static const struct vkd3d_debug_option vkd3d_config_options[] =
     {"virtual_heaps", VKD3D_CONFIG_FLAG_VIRTUAL_HEAPS}, /* always use virtual descriptor heaps */
     {"vk_debug", VKD3D_CONFIG_FLAG_VULKAN_DEBUG}, /* enable Vulkan debug extensions */
     {"indirect_buffer_copies", VKD3D_CONFIG_FLAG_INDIRECT_BUFFER_COPIES},
+    {"mesh_batch_addresses", VKD3D_CONFIG_FLAG_MESH_BATCH_ADDRESSES},
 };
 
 static uint64_t vkd3d_init_config_flags(void)
@@ -2597,6 +2598,9 @@ static HRESULT vkd3d_create_vk_device(struct d3d12_device *device,
             || (device->vk_info.KHR_copy_memory_indirect && !device->vk_procs.vkCmdCopyMemoryIndirectKHR)
             || (device->vk_info.NV_copy_memory_indirect && !device->vk_procs.vkCmdCopyMemoryIndirectNV))
         device->vk_info.indirect_copy_queues = 0;
+    device->vk_info.mesh_batch_addresses = device->vk_info.mesh_batch && device->vk_info.KHR_buffer_device_address
+            && device->vk_procs.vkGetBufferDeviceAddressKHR
+            && (device->vkd3d_instance->config_flags & VKD3D_CONFIG_FLAG_MESH_BATCH_ADDRESSES);
 
     if (FAILED(hr = d3d12_device_create_vkd3d_queues(device, &device_queue_info)))
     {

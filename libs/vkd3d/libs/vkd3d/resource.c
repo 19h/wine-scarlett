@@ -2900,8 +2900,6 @@ static inline void d3d12_desc_replace(struct d3d12_desc *dst, void *view, struct
 
 struct descriptor_writes
 {
-    VkDescriptorBufferInfo null_vk_cbv_info;
-    VkBufferView null_vk_buffer_view;
     VkDescriptorImageInfo vk_image_infos[VKD3D_DESCRIPTOR_WRITE_REF_LIMIT];
     VkDescriptorBufferInfo vk_buffer_infos[VKD3D_DESCRIPTOR_WRITE_REF_LIMIT];
     VkBufferView vk_texel_buffer_views[VKD3D_DESCRIPTOR_WRITE_REF_LIMIT];
@@ -2952,18 +2950,59 @@ static void d3d12_desc_write_vk_heap_null_descriptor(struct d3d12_descriptor_hea
         uint32_t dst_array_element, struct descriptor_writes *writes, struct d3d12_device *device,
         VkDescriptorType type)
 {
-    static const VkDescriptorImageInfo sampled = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    static const VkDescriptorImageInfo storage = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL};
+    static const VkDescriptorBufferInfo buffers[VKD3D_DESCRIPTOR_WRITE_REF_LIMIT] =
+    {
+        [0 ... VKD3D_DESCRIPTOR_WRITE_REF_LIMIT - 1] = {VK_NULL_HANDLE, 0, VK_WHOLE_SIZE},
+    };
+    static const VkDescriptorImageInfo sampled[VKD3D_DESCRIPTOR_WRITE_REF_LIMIT] =
+    {
+        [0 ... VKD3D_DESCRIPTOR_WRITE_REF_LIMIT - 1] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+    };
+    static const VkDescriptorImageInfo storage[VKD3D_DESCRIPTOR_WRITE_REF_LIMIT] =
+    {
+        [0 ... VKD3D_DESCRIPTOR_WRITE_REF_LIMIT - 1] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL},
+    };
+    static const VkBufferView texels[VKD3D_DESCRIPTOR_WRITE_REF_LIMIT];
     struct d3d12_descriptor_heap_vk_set *descriptor_set;
-    enum vkd3d_vk_descriptor_set_index set;
-    unsigned int i = writes->count;
+    enum vkd3d_vk_descriptor_set_index first = VKD3D_SET_INDEX_UNIFORM_BUFFER, last = VKD3D_SET_INDEX_STORAGE_IMAGE, set;
+    unsigned int i = writes->count, set_count;
 
     /* Binding a shader with the wrong null descriptor type works in Windows.
      * To support that here we must write one to all applicable Vulkan sets. */
-    for (set = VKD3D_SET_INDEX_UNIFORM_BUFFER; set <= VKD3D_SET_INDEX_STORAGE_IMAGE; ++set)
+    if (device->vk_info.EXT_mutable_descriptor_type)
+        first = last = vkd3d_vk_descriptor_set_index_from_vk_descriptor_type(type);
+    set_count = last - first + 1;
+
+    if (i >= set_count)
     {
-        if (device->vk_info.EXT_mutable_descriptor_type)
-            set = vkd3d_vk_descriptor_set_index_from_vk_descriptor_type(type);
+        VkWriteDescriptorSet *previous = &writes->vk_descriptor_writes[i - set_count];
+        const struct d3d12_descriptor_heap_vk_set *vk_set = &descriptor_heap->vk_descriptor_sets[first];
+
+        /* Null records always point at these immutable arrays, including
+         * when one slot clears all five non-mutable sets together. */
+        if ((previous->pBufferInfo == buffers || previous->pImageInfo == sampled
+                || previous->pImageInfo == storage || previous->pTexelBufferView == texels)
+                && previous->dstSet == vk_set->vk_set && previous->descriptorType == vk_set->vk_type
+                && previous->descriptorCount < VKD3D_DESCRIPTOR_WRITE_REF_LIMIT
+                && (previous->dstArrayElement == dst_array_element + 1
+                        || previous->dstArrayElement + previous->descriptorCount == dst_array_element))
+        {
+            for (; previous != &writes->vk_descriptor_writes[i]; ++previous)
+            {
+                previous->dstArrayElement = min(previous->dstArrayElement, dst_array_element);
+                ++previous->descriptorCount;
+            }
+            return;
+        }
+    }
+
+    if (i + set_count >= ARRAY_SIZE(writes->vk_descriptor_writes) - 1)
+    {
+        descriptor_writes_flush(writes, device);
+        i = 0;
+    }
+    for (set = first; set <= last; ++set)
+    {
         descriptor_set = &descriptor_heap->vk_descriptor_sets[set];
         writes->vk_descriptor_writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes->vk_descriptor_writes[i].pNext = NULL;
@@ -2976,12 +3015,12 @@ static void d3d12_desc_write_vk_heap_null_descriptor(struct d3d12_descriptor_hea
         {
             case VKD3D_SET_INDEX_UNIFORM_BUFFER:
                 writes->vk_descriptor_writes[i].pImageInfo = NULL;
-                writes->vk_descriptor_writes[i].pBufferInfo = &writes->null_vk_cbv_info;
+                writes->vk_descriptor_writes[i].pBufferInfo = buffers;
                 writes->vk_descriptor_writes[i].pTexelBufferView = NULL;
                 break;
             case VKD3D_SET_INDEX_SAMPLED_IMAGE:
             case VKD3D_SET_INDEX_STORAGE_IMAGE:
-                writes->vk_descriptor_writes[i].pImageInfo = set == VKD3D_SET_INDEX_STORAGE_IMAGE ? &storage : &sampled;
+                writes->vk_descriptor_writes[i].pImageInfo = set == VKD3D_SET_INDEX_STORAGE_IMAGE ? storage : sampled;
                 writes->vk_descriptor_writes[i].pBufferInfo = NULL;
                 writes->vk_descriptor_writes[i].pTexelBufferView = NULL;
                 break;
@@ -2989,20 +3028,13 @@ static void d3d12_desc_write_vk_heap_null_descriptor(struct d3d12_descriptor_hea
             case VKD3D_SET_INDEX_STORAGE_TEXEL_BUFFER:
                 writes->vk_descriptor_writes[i].pImageInfo = NULL;
                 writes->vk_descriptor_writes[i].pBufferInfo = NULL;
-                writes->vk_descriptor_writes[i].pTexelBufferView = &writes->null_vk_buffer_view;
+                writes->vk_descriptor_writes[i].pTexelBufferView = texels;
                 break;
             default:
                 VKD3D_ASSERT(false);
                 break;
         }
-        if (++i >= ARRAY_SIZE(writes->vk_descriptor_writes) - 1)
-        {
-            writes->count = i;
-            descriptor_writes_flush(writes, device);
-            i = 0;
-        }
-        if (device->vk_info.EXT_mutable_descriptor_type)
-            break;
+        ++i;
     }
 
     writes->count = i;
@@ -3114,7 +3146,14 @@ static void d3d12_desc_write_vk_heap(struct d3d12_descriptor_heap *descriptor_he
             break;
     }
     if (is_null && device->vk_info.EXT_robustness2)
-        return d3d12_desc_write_vk_heap_null_descriptor(descriptor_heap, dst_array_element, writes, device, type);
+    {
+        /* The null write uses immutable payloads, so this object need not
+         * occupy a reference slot until the pending Vulkan update. */
+        --writes->held_ref_count;
+        vkd3d_view_decref(object, device);
+        d3d12_desc_write_vk_heap_null_descriptor(descriptor_heap, dst_array_element, writes, device, type);
+        return;
+    }
 
     ++i;
     if (u.header->magic == VKD3D_DESCRIPTOR_MAGIC_UAV && u.view->v.vk_counter_view)
@@ -3145,10 +3184,6 @@ void d3d12_desc_flush_vk_heap_updates_locked(struct d3d12_descriptor_heap *descr
     if ((i = vkd3d_atomic_exchange_u32(&descriptor_heap->dirty_list_head, UINT_MAX)) == UINT_MAX)
         return;
 
-    writes.null_vk_cbv_info.buffer = VK_NULL_HANDLE;
-    writes.null_vk_cbv_info.offset = 0;
-    writes.null_vk_cbv_info.range = VK_WHOLE_SIZE;
-    writes.null_vk_buffer_view = VK_NULL_HANDLE;
     writes.count = 0;
     writes.held_ref_count = 0;
 

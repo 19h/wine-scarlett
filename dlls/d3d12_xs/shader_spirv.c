@@ -17115,6 +17115,274 @@ bool xs_spirv_build_indirect_clamp_cs(struct xs_spirv_result *out)
     return ic_build_cs(out, IC_INDIRECT_CLAMP);
 }
 
+static void initializer_label(struct spv_ctx *c, UINT32 label)
+{
+    spv_op(&c->sec_body, SpvOpLabel, 2);
+    spv_put(&c->sec_body, label);
+}
+
+static void initializer_branch(struct spv_ctx *c, UINT32 label)
+{
+    spv_op(&c->sec_body, SpvOpBranch, 2);
+    spv_put(&c->sec_body, label);
+}
+
+static void initializer_cond(struct spv_ctx *c, UINT32 cond, UINT32 yes, UINT32 no)
+{
+    spv_op(&c->sec_body, SpvOpBranchConditional, 4);
+    spv_put(&c->sec_body, cond);
+    spv_put(&c->sec_body, yes);
+    spv_put(&c->sec_body, no);
+}
+
+static void initializer_if(struct spv_ctx *c, UINT32 cond, UINT32 yes, UINT32 no)
+{
+    spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
+    spv_put(&c->sec_body, no);
+    spv_put(&c->sec_body, SpvSelectionControlMaskNone);
+    initializer_cond(c, cond, yes, no);
+}
+
+static void initializer_loop(struct spv_ctx *c, UINT32 cond, UINT32 body, UINT32 next, UINT32 end)
+{
+    spv_op(&c->sec_body, SpvOpLoopMerge, 4);
+    spv_put(&c->sec_body, end);
+    spv_put(&c->sec_body, next);
+    spv_put(&c->sec_body, SpvLoopControlMaskNone);
+    initializer_cond(c, cond, body, end);
+}
+
+static UINT32 initializer_fetch(struct spv_ctx *c, UINT32 image, UINT32 word)
+{
+    return emit_extract(c, c->t_u32, emit_binop(c, SpvOpImageFetch,
+            c->t_v4u32, image, emit_bitcast(c, c->t_i32, word)), 0);
+}
+
+static void initializer_write(struct spv_ctx *c, UINT32 image, UINT32 word, UINT32 data)
+{
+    UINT32 value = alloc_id(c), zero = const_u32(c, 0), coord = emit_bitcast(c, c->t_i32, word);
+
+    spv_op(&c->sec_body, SpvOpCompositeConstruct, 7);
+    spv_put(&c->sec_body, c->t_v4u32); spv_put(&c->sec_body, value);
+    spv_put(&c->sec_body, data); spv_put(&c->sec_body, zero);
+    spv_put(&c->sec_body, zero); spv_put(&c->sec_body, zero);
+    spv_op(&c->sec_body, SpvOpImageWrite, 4);
+    spv_put(&c->sec_body, image); spv_put(&c->sec_body, coord); spv_put(&c->sec_body, value);
+}
+
+/* The helper has one raw SRV and UAV in set zero and uses the ordinary
+ * paged heap. Its root constants carry source and scratch dword offsets,
+ * the guest record stride and the guest UAV slot. */
+bool xs_spirv_build_indirect_initializer_cs(struct xs_spirv_result *out)
+{
+    static const struct xs_root_sig layout = {.total_pc_const_bytes = 16};
+    struct spv_buf header = {0};
+    UINT32 zero, one, limit, wrap, main, local, lane, scope, ptr, image, size, src, dst, slot, array;
+    UINT32 byte_stride, stride, supported, records, quotient, remainder, phase, record;
+    UINT32 x, y, z, xy, bad, denom, nonempty, stride_ok, count, step, rem_step, period, first, last;
+    UINT32 init, initialized, phase_head, phase_body, phase_next, record_head, record_body, record_next, record_end, done;
+    UINT32 q, r, current, word, coord, carry, data, i, *words;
+    const struct spv_buf *sections[6];
+    struct spv_ctx *c;
+    SIZE_T total, pos;
+
+    memset(out, 0, sizeof(*out));
+    if (!(c = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*c)))) return false;
+    c->next_id = 1;
+    c->glsl_ext_id = alloc_id(c);
+    c->rs = &layout;
+    c->mutable_heap_set = 3;
+    init_core_types(c);
+    zero = const_u32(c, 0);
+    one = const_u32(c, 1);
+    limit = const_u32(c, 1u << 20);
+    wrap = const_u32(c, 1u << 30);
+    main = alloc_id(c);
+    local = add_global_var(c, c->t_ptr_in_u32, SpvStorageClassInput);
+    add_decor1(c, local, SpvDecorationBuiltIn, SpvBuiltInLocalInvocationIndex);
+    ptr = alloc_id(c);
+    spv_op(&c->sec_types, SpvOpTypePointer, 4);
+    spv_put(&c->sec_types, ptr); spv_put(&c->sec_types, SpvStorageClassWorkgroup); spv_put(&c->sec_types, c->t_u32);
+    records = add_global_var(c, ptr, SpvStorageClassWorkgroup);
+    quotient = alloc_fn_var(c, c->t_ptr_fn_u32, zero);
+    remainder = alloc_fn_var(c, c->t_ptr_fn_u32, zero);
+    phase = alloc_fn_var(c, c->t_ptr_fn_u32, zero);
+    record = alloc_fn_var(c, c->t_ptr_fn_u32, zero);
+
+    src = load_pc_u32(c, 0);
+    dst = load_pc_u32(c, 1);
+    byte_stride = load_pc_u32(c, 2);
+    slot = translate_heap_idx_impl(c, load_pc_u32(c, 3));
+    ensure_img_buf_uav_type(c);
+    array = ensure_heap_array(c, &c->var_heap_buf_uav, c->t_img_buf_uav, c->mutable_heap_set);
+    ptr = emit_binop(c, SpvOpAccessChain, c->t_ptr_uc_img_buf_uav, array, slot);
+    image = emit_load(c, c->t_img_buf_uav, ptr);
+    size = emit_unop(c, SpvOpImageQuerySize, c->t_u32, image);
+    lane = emit_load(c, c->t_u32, local);
+
+    stride_ok = emit_binop(c, SpvOpIEqual, c->t_bool,
+            emit_binop(c, SpvOpBitwiseAnd, c->t_u32, byte_stride, const_u32(c, 15)), zero);
+    supported = emit_binop(c, SpvOpLogicalAnd, c->t_bool, stride_ok,
+            emit_binop(c, SpvOpULessThanEqual, c->t_bool,
+                    emit_binop(c, SpvOpISub, c->t_u32, byte_stride, const_u32(c, 16)), const_u32(c, 1024 - 16)));
+    supported = emit_binop(c, SpvOpLogicalAnd, c->t_bool, supported,
+            emit_binop(c, SpvOpULessThanEqual, c->t_bool, size, const_u32(c, 8192)));
+
+    init = alloc_id(c); initialized = alloc_id(c); done = alloc_id(c);
+    initializer_if(c, emit_binop(c, SpvOpIEqual, c->t_bool, lane, zero), init, initialized);
+    initializer_label(c, init);
+    /* Match the ordinary indirect clamp, including zero axes and the X cap. */
+    ptr = emit_load(c, c->t_img_buf_srv, get_root_var(c, 0, 0));
+    x = initializer_fetch(c, ptr, src);
+    y = initializer_fetch(c, ptr, emit_binop(c, SpvOpIAdd, c->t_u32, src, one));
+    z = initializer_fetch(c, ptr, emit_binop(c, SpvOpIAdd, c->t_u32, src, const_u32(c, 2)));
+    x = emit_triop(c, SpvOpSelect, c->t_u32,
+            emit_binop(c, SpvOpULessThanEqual, c->t_bool, x, limit), x, const_u32(c, 65535));
+    y = emit_glsl2(c, GLSLstd450UMin, c->t_u32, y, const_u32(c, 65535));
+    z = emit_glsl2(c, GLSLstd450UMin, c->t_u32, z, const_u32(c, 65535));
+    denom = emit_glsl2(c, GLSLstd450UMax, c->t_u32, y, one);
+    bad = emit_binop(c, SpvOpUGreaterThan, c->t_bool, x, emit_binop(c, SpvOpUDiv, c->t_u32, limit, denom));
+    xy = emit_binop(c, SpvOpIMul, c->t_u32, x, y);
+    denom = emit_glsl2(c, GLSLstd450UMax, c->t_u32, z, one);
+    bad = emit_binop(c, SpvOpLogicalOr, c->t_bool, bad,
+            emit_binop(c, SpvOpUGreaterThan, c->t_bool, xy, emit_binop(c, SpvOpUDiv, c->t_u32, limit, denom)));
+    nonempty = emit_binop(c, SpvOpLogicalAnd, c->t_bool,
+            emit_binop(c, SpvOpINotEqual, c->t_bool, y, zero), emit_binop(c, SpvOpINotEqual, c->t_bool, z, zero));
+    nonempty = emit_binop(c, SpvOpLogicalAnd, c->t_bool, nonempty, emit_unop(c, SpvOpLogicalNot, c->t_bool, bad));
+    count = emit_triop(c, SpvOpSelect, c->t_u32, nonempty,
+            emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, x, const_u32(c, 6)), zero);
+    emit_store(c, records, count);
+    bad = emit_binop(c, SpvOpLogicalOr, c->t_bool, bad, supported);
+    ptr = emit_load(c, c->t_img_buf_uav, get_root_var(c, 1, 1));
+    initializer_write(c, ptr, dst, emit_triop(c, SpvOpSelect, c->t_u32, bad, zero, x));
+    initializer_write(c, ptr, emit_binop(c, SpvOpIAdd, c->t_u32, dst, one),
+            emit_triop(c, SpvOpSelect, c->t_u32, bad, zero, y));
+    initializer_write(c, ptr, emit_binop(c, SpvOpIAdd, c->t_u32, dst, const_u32(c, 2)),
+            emit_triop(c, SpvOpSelect, c->t_u32, bad, zero, z));
+    initializer_branch(c, initialized);
+    initializer_label(c, initialized);
+    /* Freeze the source triple before any stores through a possibly aliased view. */
+    scope = const_u32(c, SpvScopeWorkgroup);
+    spv_op(&c->sec_body, SpvOpControlBarrier, 4);
+    spv_put(&c->sec_body, scope); spv_put(&c->sec_body, scope);
+    spv_put(&c->sec_body, const_u32(c, SpvMemorySemanticsAcquireReleaseMask | SpvMemorySemanticsWorkgroupMemoryMask));
+    count = emit_load(c, c->t_u32, records);
+    stride = emit_glsl2(c, GLSLstd450UMax, c->t_u32, one,
+            emit_binop(c, SpvOpShiftRightLogical, c->t_u32, byte_stride, const_u32(c, 2)));
+    step = emit_binop(c, SpvOpUDiv, c->t_u32, wrap, stride);
+    rem_step = emit_binop(c, SpvOpUMod, c->t_u32, wrap, stride);
+    period = emit_binop(c, SpvOpUDiv, c->t_u32, stride,
+            emit_binop(c, SpvOpBitwiseAnd, c->t_u32, stride, emit_binop(c, SpvOpISub, c->t_u32, zero, stride)));
+
+    phase_head = alloc_id(c); phase_body = alloc_id(c); phase_next = alloc_id(c);
+    record_head = alloc_id(c); record_body = alloc_id(c); record_next = alloc_id(c); record_end = alloc_id(c);
+    initializer_branch(c, phase_head);
+    initializer_label(c, phase_head);
+    /* Enumerate only records that land inside the view after each 32-bit
+     * byte-address wrap. Aligned records cannot straddle the boundary.
+     * Stop when the residues begin to repeat so lanes never overlap. */
+    q = emit_load(c, c->t_u32, quotient);
+    r = emit_load(c, c->t_u32, remainder);
+    first = emit_binop(c, SpvOpIAdd, c->t_u32, q, emit_triop(c, SpvOpSelect, c->t_u32,
+            emit_binop(c, SpvOpINotEqual, c->t_bool, r, zero), one, zero));
+    current = emit_load(c, c->t_u32, phase);
+    nonempty = emit_binop(c, SpvOpLogicalAnd, c->t_bool,
+            emit_binop(c, SpvOpULessThan, c->t_bool, current, period),
+            emit_binop(c, SpvOpULessThan, c->t_bool, first, count));
+    initializer_loop(c, emit_binop(c, SpvOpLogicalAnd, c->t_bool, supported, nonempty), phase_body, phase_next, done);
+    initializer_label(c, phase_body);
+    last = emit_binop(c, SpvOpIAdd, c->t_u32, r, size);
+    last = emit_binop(c, SpvOpIAdd, c->t_u32, last, emit_binop(c, SpvOpISub, c->t_u32, stride, one));
+    last = emit_binop(c, SpvOpIAdd, c->t_u32, q, emit_binop(c, SpvOpUDiv, c->t_u32, last, stride));
+    last = emit_glsl2(c, GLSLstd450UMin, c->t_u32, last, count);
+    emit_store(c, record, emit_binop(c, SpvOpIAdd, c->t_u32, first, lane));
+    initializer_branch(c, record_head);
+    initializer_label(c, record_head);
+    data = emit_load(c, c->t_u32, record);
+    initializer_loop(c, emit_binop(c, SpvOpULessThan, c->t_bool, data, last), record_body, record_next, record_end);
+    initializer_label(c, record_body);
+    word = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, emit_binop(c, SpvOpIMul, c->t_u32, data, stride),
+            const_u32(c, (1u << 30) - 1));
+    for (i = 0; i < 4; ++i)
+    {
+        UINT32 put = alloc_id(c), next = alloc_id(c);
+
+        coord = emit_binop(c, SpvOpIAdd, c->t_u32, word, const_u32(c, i));
+        initializer_if(c, emit_binop(c, SpvOpULessThan, c->t_bool, coord, size), put, next);
+        initializer_label(c, put);
+        initializer_write(c, image, coord, i == 1 || i == 2 ? one : zero);
+        initializer_branch(c, next);
+        initializer_label(c, next);
+    }
+    initializer_branch(c, record_next);
+    initializer_label(c, record_next);
+    emit_store(c, record, emit_binop(c, SpvOpIAdd, c->t_u32, data, const_u32(c, 64)));
+    initializer_branch(c, record_head);
+    initializer_label(c, record_end);
+    initializer_branch(c, phase_next);
+    initializer_label(c, phase_next);
+    r = emit_binop(c, SpvOpIAdd, c->t_u32, r, rem_step);
+    carry = emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, r, stride);
+    emit_store(c, remainder, emit_triop(c, SpvOpSelect, c->t_u32, carry,
+            emit_binop(c, SpvOpISub, c->t_u32, r, stride), r));
+    q = emit_binop(c, SpvOpIAdd, c->t_u32, q, step);
+    emit_store(c, quotient, emit_binop(c, SpvOpIAdd, c->t_u32, q, emit_triop(c, SpvOpSelect, c->t_u32, carry, one, zero)));
+    emit_store(c, phase, emit_binop(c, SpvOpIAdd, c->t_u32, current, one));
+    initializer_branch(c, phase_head);
+    initializer_label(c, done);
+    spv_op(&c->sec_body, SpvOpReturn, 1);
+    spv_op(&c->sec_body, SpvOpFunctionEnd, 1);
+
+    add_cap(c, SpvCapabilityShader);
+    add_cap(c, SpvCapabilitySampledBuffer);
+    add_cap(c, SpvCapabilityImageBuffer);
+    add_cap(c, SpvCapabilityImageQuery);
+    add_cap(c, SpvCapabilityRuntimeDescriptorArray);
+    add_cap(c, SpvCapabilityUniformTexelBufferArrayDynamicIndexing);
+    add_cap(c, SpvCapabilityStorageTexelBufferArrayDynamicIndexing);
+    add_ext(c, "SPV_EXT_descriptor_indexing");
+    spv_op_str(&c->sec_entry, SpvOpExtInstImport, 1, &c->glsl_ext_id, "GLSL.std.450");
+    spv_op(&c->sec_entry, SpvOpMemoryModel, 3);
+    spv_put(&c->sec_entry, SpvAddressingModelLogical); spv_put(&c->sec_entry, SpvMemoryModelGLSL450);
+    spv_op(&c->sec_entry, SpvOpEntryPoint, 6);
+    spv_put(&c->sec_entry, SpvExecutionModelGLCompute); spv_put(&c->sec_entry, main);
+    spv_put(&c->sec_entry, 0x6e69616du); spv_put(&c->sec_entry, 0); spv_put(&c->sec_entry, local);
+    spv_op(&c->sec_entry, SpvOpExecutionMode, 6);
+    spv_put(&c->sec_entry, main); spv_put(&c->sec_entry, SpvExecutionModeLocalSize);
+    spv_put(&c->sec_entry, 64); spv_put(&c->sec_entry, 1); spv_put(&c->sec_entry, 1);
+    spv_op(&header, SpvOpFunction, 5);
+    spv_put(&header, c->t_void); spv_put(&header, main); spv_put(&header, 0); spv_put(&header, c->t_fn_void);
+    spv_op(&header, SpvOpLabel, 2); spv_put(&header, alloc_id(c));
+
+    sections[0] = &c->sec_caps; sections[1] = &c->sec_entry; sections[2] = &c->sec_decor;
+    sections[3] = &c->sec_types; sections[4] = &c->sec_locals; sections[5] = &c->sec_body;
+    total = 5 + header.count;
+    for (i = 0; i < ARRAY_SIZE(sections); ++i) total += sections[i]->count;
+    if ((words = HeapAlloc(GetProcessHeap(), 0, total * sizeof(*words))))
+    {
+        words[0] = 0x07230203u; words[1] = 0x00010300u; words[2] = 0x58534331u;
+        words[3] = c->next_id; words[4] = 0;
+        pos = 5;
+        for (i = 0; i < ARRAY_SIZE(sections); ++i)
+        {
+            if (i == 4)
+            {
+                memcpy(words + pos, header.data, header.count * sizeof(*words));
+                pos += header.count;
+            }
+            memcpy(words + pos, sections[i]->data, sections[i]->count * sizeof(*words));
+            pos += sections[i]->count;
+        }
+        out->words = words;
+        out->word_count = pos;
+    }
+    spv_buf_free(&header);
+    spv_buf_free(&c->sec_caps); spv_buf_free(&c->sec_entry); spv_buf_free(&c->sec_decor);
+    spv_buf_free(&c->sec_types); spv_buf_free(&c->sec_locals); spv_buf_free(&c->sec_body);
+    HeapFree(GetProcessHeap(), 0, c);
+    return out->words != NULL;
+}
+
 bool xs_spirv_build_indirect_job_cs(struct xs_spirv_result *out, bool two_sources)
 {
     return ic_build_cs(out, two_sources ? IC_INDIRECT_TWO_SOURCE_JOB : IC_INDIRECT_JOB);

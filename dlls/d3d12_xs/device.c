@@ -983,6 +983,11 @@ static void xs_pso_classify(struct xs_pso *p)
         0x37, 0xb4, 0x5f, 0xdc, 0xc9, 0x4a, 0x33, 0xf6, 0xa1, 0x37, 0xac, 0xc7, 0xd9, 0x16, 0xef, 0x4b,
         0x73, 0xcb, 0x35, 0x9f, 0x13, 0x10, 0x5d, 0xeb, 0x38, 0xeb, 0xe0, 0xcb, 0xd1, 0xeb, 0x2b, 0xde,
     };
+    static const BYTE initializer_digest[32] =
+    {
+        0x3b, 0xe4, 0x27, 0x79, 0x83, 0x98, 0x1c, 0xfd, 0x5b, 0x4f, 0xdd, 0x05, 0x50, 0x5c, 0xf4, 0x4e,
+        0x3a, 0x91, 0xb7, 0x14, 0x9b, 0xe7, 0x35, 0xfc, 0x2f, 0x02, 0x43, 0xe4, 0xcb, 0x21, 0x29, 0x26,
+    };
     const BYTE *m;
     if (!p->is_compute || !p->cs.data) return;
     if (p->rs && p->rs->blob_hash == UINT64_C(0x6d18428f5b1ad696) && p->cs.size == 768
@@ -992,6 +997,15 @@ static void xs_pso_classify(struct xs_pso *p)
 
         xs_sha256(p->cs.data, p->cs.size, digest);
         p->volatile_buffer_clear = !memcmp(digest, clear_digest, sizeof(digest));
+    }
+    if (p->dev->indirect_initializer_enabled && p->rs && p->rs->blob_hash == UINT64_C(0xd287378b8c828fdb)
+            && p->cs.size == 772 && !xs_shader_diag_enabled(xs_blob_tag(&p->cs)))
+    {
+        BYTE digest[32];
+
+        /* CS_BatchCullInitArgs_1a720ef8_Wrapped: linear four-word stores through table zero. */
+        xs_sha256(p->cs.data, p->cs.size, digest);
+        p->indirect_initializer = !memcmp(digest, initializer_digest, sizeof(digest));
     }
     if (!p->is_bvh_builder && xs_blob_find(&p->cs, "\\XboxBvhBuilder\\"))
         p->is_bvh_builder = true;
@@ -1753,6 +1767,9 @@ static void xs_device_init_compute_batch(struct xs_device *dev)
             && !XS_GETENV("XS_OP_TIMING") && !XS_GETENV("XS_CHECKPOINTS") && !XS_GETENV("XS_BREADCRUMB");
     option = XS_GETENV("XS_VOLATILE_BUFFER_CLEAR");
     dev->volatile_buffer_clear = dev->compute_batch_enabled && option && !strcmp(option, "1") && !XS_GETENV("XS_CUT");
+    option = XS_GETENV("XS_FUSE_INDIRECT_INITIALIZER");
+    dev->indirect_initializer_enabled = option && !strcmp(option, "1") && dev->set_scarlett_descriptor_table
+            && !XS_GETENV("XS_OP_TIMING") && !XS_GETENV("XS_CHECKPOINTS") && !XS_GETENV("XS_BREADCRUMB");
 }
 
 static bool xs_indirect_stage_read_only(const void *code, SIZE_T bytes)
@@ -2527,6 +2544,50 @@ static bool xs_device_enqueue_ring(struct xs_device *dev, struct xs_pso *p, UINT
         WakeConditionVariable(&dev->precompile_cv);
     LeaveCriticalSection(&dev->precompile_lock);
     return true;
+}
+
+static void xs_device_init_indirect_initializer(struct xs_device *dev)
+{
+    const D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 1, 0, 0};
+    const D3D12_ROOT_PARAMETER params[] =
+    {
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants.Num32BitValues = 4},
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV},
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV},
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {1, &range}},
+    };
+    const D3D12_ROOT_SIGNATURE_DESC root = {ARRAY_SIZE(params), params};
+    struct xs_spirv_result spv;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {0};
+    ID3DBlob *blob;
+    HRESULT hr;
+
+    if (FAILED(xs_host_D3D12SerializeRootSignature(&root, D3D_ROOT_SIGNATURE_VERSION_1_0, &blob, NULL))) return;
+    hr = ID3D12Device2_CreateRootSignature(dev->host_dev, 0, ID3D10Blob_GetBufferPointer(blob),
+            ID3D10Blob_GetBufferSize(blob), &IID_ID3D12RootSignature, (void **)&dev->indirect_initializer_rs);
+    ID3D10Blob_Release(blob);
+    if (FAILED(hr) || !xs_spirv_build_indirect_initializer_cs(&spv)) return;
+    desc.pRootSignature = dev->indirect_initializer_rs;
+    desc.CS = (D3D12_SHADER_BYTECODE){spv.words, spv.word_count * sizeof(UINT32)};
+    hr = ID3D12Device2_CreateComputePipelineState(dev->host_dev, &desc,
+            &IID_ID3D12PipelineState, (void **)&dev->indirect_initializer_pso);
+    HeapFree(GetProcessHeap(), 0, spv.words);
+    if (FAILED(hr)) WARN("Indirect initializer pipeline creation failed hr=%#x.\n", (unsigned)hr);
+}
+
+bool xs_device_ensure_indirect_initializer(struct xs_device *dev)
+{
+    if (__atomic_load_n(&dev->indirect_initializer_attempted, __ATOMIC_ACQUIRE))
+        return dev->indirect_initializer_pso != NULL;
+
+    xs_dev_lock_enter(&dev->lock);
+    if (!dev->indirect_initializer_attempted)
+    {
+        xs_device_init_indirect_initializer(dev);
+        __atomic_store_n(&dev->indirect_initializer_attempted, true, __ATOMIC_RELEASE);
+    }
+    LeaveCriticalSection(&dev->lock);
+    return dev->indirect_initializer_pso != NULL;
 }
 
 bool xs_device_ensure_indirect_clamp(struct xs_device *dev)
@@ -3464,6 +3525,8 @@ void xs_device_release(struct xs_device *dev)
         if (dev->null_uav_buf) ID3D12Resource_Release(dev->null_uav_buf);
         if (dev->zero_gpu_buf) ID3D12Resource_Release(dev->zero_gpu_buf);
         if (dev->indirect_clamp_pso) ID3D12PipelineState_Release(dev->indirect_clamp_pso);
+        if (dev->indirect_initializer_pso) ID3D12PipelineState_Release(dev->indirect_initializer_pso);
+        if (dev->indirect_initializer_rs) ID3D12RootSignature_Release(dev->indirect_initializer_rs);
         if (dev->indirect_batch_pso) ID3D12PipelineState_Release(dev->indirect_batch_pso);
         if (dev->indirect_two_source_pso) ID3D12PipelineState_Release(dev->indirect_two_source_pso);
         if (dev->indirect_two_source_rs) ID3D12RootSignature_Release(dev->indirect_two_source_rs);

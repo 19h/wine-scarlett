@@ -2615,8 +2615,8 @@ static bool xs_linear_checksum(void *dst, const void *src, UINT64 size, UINT64 *
     return true;
 }
 
-/* Fast sampled 64-bit checksum for tiled BC/GPU texture mips (at most 64 word reads per mip -> < 2 us/texture). */
-static UINT64 quick_tiled_mip_checksum(const void *ptr, UINT64 size)
+/* Sample a large texture span without reading all of its cache lines. */
+static UINT64 xs_sample_texture_checksum(const void *ptr, UINT64 size)
 {
     const BYTE *b = (const BYTE *)ptr;
     UINT64 h0 = 0x9e3779b97f4a7c15ull ^ size;
@@ -2948,6 +2948,16 @@ static bool ensure_resource_xg_layout(struct xs_resource *res)
         res->xg_sub_len[sub] = len;
     }
 
+    if (!res->is_tiled && layout->Planes == 1 && sub_cnt == 1 && !res->host_base_mip
+            && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && res->desc.SampleDesc.Count == 1
+            && !(res->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            && (res->desc.Format == DXGI_FORMAT_R8_UNORM || res->desc.Format == DXGI_FORMAT_A8_UNORM)
+            && pl->MipLayout[0].WidthElements == res->desc.Width
+            && pl->MipLayout[0].HeightElements == res->desc.Height
+            && pl->MipLayout[0].PitchBytes == pl->MipLayout[0].PaddedWidthElements
+            && (UINT64)pl->MipLayout[0].PitchBytes * res->desc.Height <= res->xg_sub_len[0])
+        res->xg_linear_plane_pitch = pl->MipLayout[0].PitchBytes;
+
     HeapFree(GetProcessHeap(), 0, layout);
     return true;
 }
@@ -3087,6 +3097,34 @@ static bool xs_try_addref_locked(struct xs_unknown_hdr *hdr)
     return true;
 }
 
+#define XS_TEXTURE_CHECKSUM_SEED 14695981039346656037ull
+
+static UINT64 xs_texture_fold_checksum(UINT64 checksum, UINT64 span)
+{
+    return checksum ^ (span + 0x9e3779b97f4a7c15ull + (checksum << 6) + (checksum >> 2));
+}
+
+static UINT64 xs_texture_finish_checksum(UINT64 checksum, UINT64 mask, UINT32 count)
+{
+    return checksum ^ (mask * 0x517cc1b727220a95ull) ^ ((UINT64)count << 48);
+}
+
+static bool xs_probe_linear_texture(const struct xs_resource *res, UINT64 *probe)
+{
+    volatile bool complete = true;
+
+    __TRY
+    {
+        *probe = xs_sample_texture_checksum((const BYTE *)res->cpu_ptr + res->xg_sub_off[0], res->xg_sub_len[0]);
+    }
+    __EXCEPT_PAGE_FAULT
+    {
+        complete = false;
+    }
+    __ENDTRY
+    return complete;
+}
+
 /* Collection is serialized and each worker owns its current texture's scan
  * state. Guard the data reads even when the protection stamp is current. */
 static bool xs_texture_scan_contents(const struct xs_resource *res, UINT32 start_sub, UINT64 readable_prefix,
@@ -3115,7 +3153,7 @@ static bool xs_texture_scan_contents(const struct xs_resource *res, UINT32 start
                         || is_memory_readable(src, size);
                 if (span_readable)
                 {
-                    if (res->is_tiled) span_checksum = quick_tiled_mip_checksum(src, size);
+                    if (res->is_tiled) span_checksum = xs_sample_texture_checksum(src, size);
                     else if (!xs_linear_checksum(NULL, src, size, &span_checksum))
                     {
                         complete = false;
@@ -3134,7 +3172,7 @@ static bool xs_texture_scan_contents(const struct xs_resource *res, UINT32 start
                 if (sub < 64) *mask |= 1ull << sub;
                 ++*count;
             }
-            *checksum ^= span_checksum + 0x9e3779b97f4a7c15ull + (*checksum << 6) + (*checksum >> 2);
+            *checksum = xs_texture_fold_checksum(*checksum, span_checksum);
         }
     }
     __EXCEPT_PAGE_FAULT
@@ -3149,10 +3187,10 @@ static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG 
         bool is_hot, bool in_cold_win, struct xs_dirty_tex_item *out_texs, UINT32 *n_dirty, UINT32 cap)
 {
     UINT32 start_sub;
-    bool whole_readable;
+    bool whole_readable, defer_checksum = false;
     UINT64 readable_mask = 0;
     UINT32 readable_count = 0;
-    UINT64 combined_csum = 14695981039346656037ull;
+    UINT64 combined_csum = XS_TEXTURE_CHECKSUM_SEED, upload_probe = 0;
     UINT64 readable_prefix = 0;
     UINT32 sub;
 
@@ -3220,7 +3258,14 @@ static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG 
         readable_count = res->xg_sub_count;
         readable_mask = (res->xg_sub_count >= 64) ? ~0ull : ((1ull << res->xg_sub_count) - 1ull);
     }
-    if (!xs_texture_scan_contents(res, start_sub, readable_prefix, whole_readable,
+    /* A sampled difference only selects the packing path. A full
+     * checksum remains necessary even when the probe matches. */
+    if (whole_readable && res->xg_linear_plane_pitch && res->xg_sub_len[0] >= 65536
+            && res->xg_sub_off[0] <= readable_prefix && res->xg_sub_len[0] <= readable_prefix - res->xg_sub_off[0]
+            && xs_probe_linear_texture(res, &upload_probe))
+        defer_checksum = __atomic_load_n(&res->cpu_dirty, __ATOMIC_ACQUIRE)
+                || upload_probe != __atomic_load_n(&res->texture_upload_probe, __ATOMIC_RELAXED);
+    if (!defer_checksum && !xs_texture_scan_contents(res, start_sub, readable_prefix, whole_readable,
             &readable_mask, &readable_count, &combined_csum)) return;
 
     if (!readable_count)
@@ -3229,8 +3274,8 @@ static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG 
         return;
     }
 
-    combined_csum ^= readable_mask * 0x517cc1b727220a95ull ^ ((UINT64)readable_count << 48);
-    if (!__atomic_load_n(&res->cpu_dirty, __ATOMIC_ACQUIRE) && combined_csum == res->last_upload_checksum
+    combined_csum = xs_texture_finish_checksum(combined_csum, readable_mask, readable_count);
+    if (!defer_checksum && !__atomic_load_n(&res->cpu_dirty, __ATOMIC_ACQUIRE) && combined_csum == res->last_upload_checksum
             && readable_mask == res->uploaded_subres_mask
             && readable_count == res->uploaded_subres_count)
     {
@@ -3272,6 +3317,8 @@ static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG 
     out_texs[*n_dirty].readable_mask = readable_mask;
     out_texs[*n_dirty].readable_count = readable_count;
     out_texs[*n_dirty].whole_readable = whole_readable;
+    out_texs[*n_dirty].defer_checksum = defer_checksum;
+    out_texs[*n_dirty].upload_probe = upload_probe;
     out_texs[*n_dirty].read_epoch = whole_readable ? res->texture_read_epoch : (struct gameos_read_epoch){0};
     (*n_dirty)++;
 }
@@ -6590,6 +6637,7 @@ static bool xs_prepare_gpu_detile(struct xs_cmd_queue *q,
 
 struct xs_texture_upload_status
 {
+    UINT64 checksum;
     bool started, refreshed, failed, compared, unchanged;
 };
 
@@ -6627,7 +6675,7 @@ struct xs_texture_upload
     UINT32 sub, rows, band_span_count;
     LONG rows_failed;
     bool gpu_detile, copied, unchanged, captured, try_delta, try_bands, band_capture, partial;
-    bool suspend_bands;
+    bool suspend_bands, defer_checksum, linear_copy, force_upload;
 };
 
 struct xs_texture_footprint
@@ -6708,7 +6756,7 @@ static bool xs_reserve_texture_upload(struct xs_device *dev, struct xs_texture_u
     struct xs_upload_chunk *chunk;
     UINT64 offset;
 
-    if (!(chunk = xs_reserve_upload(dev, job->bytes, 512, &offset))) return false;
+    if (!(chunk = xs_reserve_upload(dev, job->linear_copy ? job->src_size : job->bytes, 512, &offset))) return false;
     job->footprint.Offset = offset;
     job->mapped = chunk->ptr + offset;
     job->buffer = chunk->buf;
@@ -6924,6 +6972,27 @@ static bool xs_pack_texture(struct xs_texture_pack *pack, struct xs_texture_uplo
         struct xs_texture_snapshot *snapshot)
 {
     struct xs_texture_band_history *bands = job->try_bands ? xs_texture_bands(pack, job) : NULL;
+
+    if (job->defer_checksum)
+    {
+        const struct xs_resource *res = job->res;
+        const BYTE *src = (const BYTE *)res->cpu_ptr + job->src_offset;
+        UINT64 checksum;
+
+        /* Look at the same bytes we publish when the two layouts agree.
+         * The staging chunk retains the snapshot through the queue fence. */
+        if (!xs_linear_checksum(job->linear_copy ? job->mapped : NULL, src, job->src_size, &checksum))
+            return false;
+        job->status->checksum = xs_texture_finish_checksum(xs_texture_fold_checksum(XS_TEXTURE_CHECKSUM_SEED, checksum), 1, 1);
+        job->unchanged = !job->force_upload && job->status->checksum == res->last_upload_checksum
+                && res->uploaded_subres_mask == 1 && res->uploaded_subres_count == 1;
+        if (job->linear_copy)
+        {
+            TRACE("Packed linear texture span %#I64x into its upload footprint.\n", job->src_size);
+            return true;
+        }
+        if (job->unchanged) return true;
+    }
 
     if (bands) return xs_pack_texture_bands(pack, job, bands, snapshot);
     if (!job->mapped)
@@ -7314,6 +7383,9 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
 
             row_size = xs_get_texture_upload_footprint(dev, &clean, &job);
             if (!job.bytes) continue;
+            job.defer_checksum = texs[ti].defer_checksum;
+            job.linear_copy = job.defer_checksum && row_size == clean.Width && job.rows == clean.Height
+                    && job.footprint.Footprint.RowPitch == res->xg_linear_plane_pitch && job.bytes <= job.src_size;
 
             /* Raw read-only views have no guest resource handle through
              * which a copy or render can replace these host image contents. */
@@ -7334,7 +7406,7 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
              * A writer during packing can then request another upload. */
             if (!status[ti].started)
             {
-                (void)__atomic_exchange_n(&res->cpu_dirty, false, __ATOMIC_ACQ_REL);
+                job.force_upload = __atomic_exchange_n(&res->cpu_dirty, false, __ATOMIC_ACQ_REL);
                 status[ti].started = true;
             }
 
@@ -7371,7 +7443,7 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
                     status[ti].failed = true;
                     break;
                 }
-                batch.cpu_bytes += job.bytes;
+                batch.cpu_bytes += job.linear_copy ? job.src_size : job.bytes;
             }
             batch.jobs[batch.count++] = job;
         }
@@ -7390,7 +7462,9 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
             /* A texture that keeps changing every eligible mip gets the
              * direct pack path until its readable mip set changes. */
             if (status[ti].compared && !status[ti].unchanged) res->xg_upload_all_mips = true;
-            res->last_upload_checksum = texs[ti].csum;
+            res->last_upload_checksum = texs[ti].defer_checksum ? status[ti].checksum : texs[ti].csum;
+            if (texs[ti].defer_checksum)
+                __atomic_store_n(&res->texture_upload_probe, texs[ti].upload_probe, __ATOMIC_RELAXED);
             res->uploaded_subres_mask = texs[ti].readable_mask;
             res->uploaded_subres_count = texs[ti].readable_count;
             res->last_scan_ms = now_ms;

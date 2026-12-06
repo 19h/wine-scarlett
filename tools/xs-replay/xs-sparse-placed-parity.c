@@ -35,7 +35,7 @@ enum sparse_view_remap
 };
 
 static int watch_timing(HMODULE dll, struct xs_device *device, HANDLE finished,
-        bool remap, bool relevant_remap, bool many_leases, bool dense, enum sparse_view_remap view_mode)
+        bool remap, bool relevant_remap, bool many_leases, bool dense, bool clean, enum sparse_view_remap view_mode)
 {
     enum { FRAMES = 256, ALIASES = 4096, MEASURED = 64, WARMUP = 8, SAMPLES = 32,
             VIEWS = 512, OVERLAP_VIEWS = 160, OVERLAP_TILES = 128, OVERLAP_FRAMES = 3072,
@@ -190,6 +190,12 @@ static int watch_timing(HMODULE dll, struct xs_device *device, HANDLE finished,
             for (i = 0; i < ALIASES; ++i)
                 *(UINT32 *)(aliases + (2 * i + 1) * PAGE - CPU_PAGE) = pass;
         }
+        else if (clean)
+        {
+            if (pass == 1)
+                for (i = 0; i < SAMPLES; ++i)
+                    *(UINT32 *)(data + (FRAMES / SAMPLES * i + 1) * PAGE - CPU_PAGE) = 1;
+        }
         else if (pass == 2)
         {
             /* The contiguous source yields more dirty pages than one GameOS result. */
@@ -211,7 +217,7 @@ static int watch_timing(HMODULE dll, struct xs_device *device, HANDLE finished,
         CHECK(METHOD(queue, 16, signal_fn)(queue, fence, pass));
         CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass, finished));
         EXPECT(WaitForSingleObject(finished, 5000) == WAIT_OBJECT_0);
-        for (i = 0; i < SAMPLES; ++i) EXPECT(values[i] == pass);
+        for (i = 0; i < SAMPLES; ++i) EXPECT(values[i] == (clean ? 1 : pass));
         if (lease_rebind) EXPECT(values[SAMPLES] == 0x81000000u + pass && values[SAMPLES + 1] == 0x82000000u + pass);
     }
     if (view_remap)
@@ -223,7 +229,7 @@ static int watch_timing(HMODULE dll, struct xs_device *device, HANDLE finished,
     else
         printf("%u scattered aliases, %u leases and %u fenced readbacks per pass, %.3f ms/submit%s\n",
                 ALIASES, 1 + (many_leases ? VIEWS : 0), SAMPLES, 1000.0 * ticks / frequency.QuadPart / MEASURED,
-                dense ? " with every alias dirty" : relevant_remap ? " with tracked remaps"
+                clean ? " with no further writes" : dense ? " with every alias dirty" : relevant_remap ? " with tracked remaps"
                 : remap ? " with unrelated remaps" : "");
     ID3D12Resource_Unmap(result, 0, NULL);
     ID3D12Resource_Release(result);
@@ -263,20 +269,124 @@ static int check_idle_copy(HMODULE dll, struct xs_cmd_queue *queue, void *alloca
     return 0;
 }
 
+struct sparse_upload_probe
+{
+    ID3D12Fence *fence;
+    HANDLE release;
+    BYTE *alias_va, *new_bytes;
+    ULONG_PTR frame;
+    UINT64 value;
+    LONG released;
+};
+
+static DWORD WINAPI release_sparse_upload_slot(void *arg)
+{
+    struct sparse_upload_probe *probe = arg;
+    bool mapped = true;
+
+    WaitForSingleObject(probe->release, 125);
+    if (probe->new_bytes)
+    {
+        memset(probe->new_bytes, 0x6e, 4);
+        mapped = MapUserPhysicalPages(probe->alias_va, 1, &probe->frame);
+    }
+    InterlockedExchange(&probe->released, 1);
+    return FAILED(ID3D12Fence_Signal(probe->fence, probe->value)) || !mapped;
+}
+
+static int check_sparse_upload_slot(HMODULE dll, struct xs_cmd_queue *queue, void *allocator,
+        struct xs_resource *alias, BYTE *alias_va, BYTE *writer, BYTE *next, ULONG_PTR *frames,
+        ID3D12Resource *readback, ID3D12Fence *fence, HANDLE finished, bool eager)
+{
+    struct sparse_upload_probe probe = {.alias_va = alias_va, .frame = frames[1]};
+    ID3D12Fence *saved_fence;
+    struct xs_cmd_list *list;
+    UINT64 saved_value, saved_next;
+    UINT32 slot, saved_epoch, pass;
+    bool waited[2];
+    BYTE *data;
+
+    EXPECT(MapUserPhysicalPages(alias_va, 1, frames));
+    CHECK(METHOD(queue->dev, 12, list_fn)(queue->dev, 0, queue->m_Type, allocator,
+            NULL, GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&list));
+    ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, 0, alias->host_res, 0, 4);
+    CHECK(METHOD(list, 9, close_fn)(list));
+    METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
+    CHECK(METHOD(queue, 16, signal_fn)(queue, fence, 1));
+    CHECK(ID3D12Fence_SetEventOnCompletion(fence, 1, finished));
+    EXPECT(WaitForSingleObject(finished, 5000) == WAIT_OBJECT_0);
+    CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&data));
+    EXPECT(data[0] == 0x11 && data[3] == 0x11);
+
+    CHECK(ID3D12Device2_CreateFence(queue->dev->host_dev, 0, D3D12_FENCE_FLAG_NONE,
+            GUID_EXPORT(IID_ID3D12Fence), (void **)&probe.fence));
+    EXPECT((probe.release = CreateEventW(NULL, FALSE, FALSE, NULL)));
+    slot = queue->upload_slot;
+    saved_fence = queue->upload_fence;
+    saved_value = queue->upload_slot_fence_val[slot];
+    saved_next = queue->upload_fence_val;
+    saved_epoch = queue->upload_epoch_slots & (1u << slot);
+    queue->upload_fence = probe.fence;
+    queue->upload_fence_val = 2;
+    queue->upload_epoch_slots &= ~(1u << slot);
+    for (pass = 0; pass < ARRAYSIZE(waited); ++pass)
+    {
+        DWORD status;
+        HANDLE thread;
+
+        if (pass)
+        {
+            writer[PREFIX] = 0x5c;
+            probe.new_bytes = next + PREFIX;
+        }
+        EXPECT(queue->upload_slot == slot);
+        queue->upload_slot_fence_val[slot] = probe.value = pass + 1;
+        probe.released = 0;
+        EXPECT((thread = CreateThread(NULL, 0, release_sparse_upload_slot, &probe, 0, NULL)));
+        METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
+        waited[pass] = InterlockedCompareExchange(&probe.released, 0, 0) != 0;
+        EXPECT(SetEvent(probe.release));
+        EXPECT(WaitForSingleObject(thread, 1000) == WAIT_OBJECT_0 && GetExitCodeThread(thread, &status) && !status);
+        CloseHandle(thread);
+        ResetEvent(probe.release);
+        CHECK(ID3D12Device2_GetDeviceRemovedReason(queue->dev->host_dev));
+        CHECK(METHOD(queue, 16, signal_fn)(queue, fence, pass + 2));
+        CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass + 2, finished));
+        EXPECT(WaitForSingleObject(finished, 5000) == WAIT_OBJECT_0);
+        EXPECT(data[0] == (pass ? 0x6e : 0x11) && data[3] == data[0]);
+    }
+    queue->upload_fence = saved_fence;
+    queue->upload_fence_val = saved_next;
+    queue->upload_slot_fence_val[slot] = saved_value;
+    queue->upload_epoch_slots = (queue->upload_epoch_slots & ~(1u << slot)) | saved_epoch;
+    CloseHandle(probe.release);
+    ID3D12Fence_Release(probe.fence);
+    ID3D12Resource_Unmap(readback, 0, NULL);
+    IUnknown_Release((IUnknown *)list);
+    printf("Sparse upload slot wait: clean %u, dirty %u. The fenced read matched a remap during the wait.\n",
+            waited[0], waited[1]);
+    EXPECT(waited[0] == eager && waited[1]);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
     HANDLE finished = CreateEventW(NULL, FALSE, FALSE, NULL);
     const bool wide = argc == 2 && !strcmp(argv[1], "--bank-boundary");
     const bool empty_first = argc == 2 && !strcmp(argv[1], "--empty-first");
+    const bool eager_slot = argc == 2 && !strcmp(argv[1], "--upload-idle-slot-eager");
+    const bool idle_slot = eager_slot || (argc == 2 && !strcmp(argv[1], "--upload-idle-slot"));
     const bool many_leases = argc == 2 && !strcmp(argv[1], "--watch-many-leases");
     const bool relevant_remap = argc == 2 && !strcmp(argv[1], "--watch-tracked-remap");
     const bool remap = many_leases || relevant_remap || (argc == 2 && !strcmp(argv[1], "--watch-unrelated-remap"));
     const bool dense = argc == 2 && !strcmp(argv[1], "--watch-dense");
+    const bool clean = argc == 2 && !strcmp(argv[1], "--watch-clean");
     const bool view_remap = argc == 2 && !strcmp(argv[1], "--fragmented-view-remap");
     const bool lease_rebind = argc == 2 && !strcmp(argv[1], "--overlapping-view-remap");
     const bool short_views = argc == 2 && !strcmp(argv[1], "--many-overlapping-view-remap");
-    const bool timing = remap || dense || view_remap || lease_rebind || short_views || (argc == 2 && !strcmp(argv[1], "--watch-timing"));
+    const bool timing = remap || dense || clean || view_remap || lease_rebind || short_views
+            || (argc == 2 && !strcmp(argv[1], "--watch-timing"));
     const UINT32 first = wide ? BANK_TILES - 1 : 0;
     const UINT64 boundary = (UINT64)(first + 1) * PAGE;
     const ULONG_PTR physical_count = first + 3;
@@ -300,7 +410,7 @@ int main(int argc, char **argv)
     BYTE *data, *guest, *alias_va, *writer, *fallback_va;
     unsigned int pass, i;
 
-    EXPECT((argc == 1 || wide || empty_first || timing) && dll && finished);
+    EXPECT((argc == 1 || wide || empty_first || idle_slot || timing) && dll && finished);
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
     EXPECT(device->sparse);
@@ -308,7 +418,7 @@ int main(int argc, char **argv)
     {
         enum sparse_view_remap view_mode = view_remap ? SPARSE_VIEW_FRAGMENTED
                 : lease_rebind ? SPARSE_VIEW_WITH_OVERLAP : short_views ? SPARSE_VIEW_WITH_MANY_OVERLAPS : SPARSE_VIEW_STABLE;
-        int status = watch_timing(dll, device, finished, remap, relevant_remap, many_leases, dense, view_mode);
+        int status = watch_timing(dll, device, finished, remap, relevant_remap, many_leases, dense, clean, view_mode);
 
         IUnknown_Release((IUnknown *)device);
         CloseHandle(finished);
@@ -355,6 +465,13 @@ int main(int argc, char **argv)
     desc.Width = (physical_count - 1) * PAGE;
     CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)guest, &desc, D3D12_RESOURCE_STATE_COMMON,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&source));
+    if (idle_slot)
+    {
+        EXPECT(source->sparse && alias->sparse);
+        if (check_sparse_upload_slot(dll, queue[0], allocator[0], alias, alias_va, writer, guest + PAGE,
+                pfns, readback, fence, finished, eager_slot)) return 2;
+        goto release_sparse;
+    }
     desc.Width = FALLBACK_WIDTH;
     CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)fallback_va, &desc, D3D12_RESOURCE_STATE_COMMON,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&fallback));
@@ -471,6 +588,7 @@ int main(int argc, char **argv)
     }
     ID3D12Resource_Unmap(readback, 0, NULL);
     IUnknown_Release((IUnknown *)fallback);
+release_sparse:
     IUnknown_Release((IUnknown *)alias);
     IUnknown_Release((IUnknown *)source);
     if (empty_first)
@@ -494,8 +612,11 @@ int main(int argc, char **argv)
     EXPECT(VirtualFree(guest, 0, MEM_RELEASE) && VirtualFree(alias_va, 0, MEM_RELEASE)
             && VirtualFree(writer, 0, MEM_RELEASE) && VirtualFree(fallback_va, 0, MEM_RELEASE));
     CloseHandle(finished);
-    puts("7,680 XS placed-buffer bytes matched across shared backing, holes, dormant GPU writes and PFN reuse");
-    puts("Legacy watched buffer matched writes on both sides of a decommitted page");
-    puts("First-use zero fill and CPU uploads matched through the three-byte buffer tail");
+    if (!idle_slot)
+    {
+        puts("7,680 XS placed-buffer bytes matched across shared backing, holes, dormant GPU writes and PFN reuse");
+        puts("Legacy watched buffer matched writes on both sides of a decommitted page");
+        puts("First-use zero fill and CPU uploads matched through the three-byte buffer tail");
+    }
     return 0;
 }

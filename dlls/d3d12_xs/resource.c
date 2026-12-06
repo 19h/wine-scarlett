@@ -3859,6 +3859,7 @@ static void xs_record_watch_copy(ID3D12GraphicsCommandList *list, ID3D12Resource
                     || last->dstOffset + last->size > dst_offset)
                 xs_flush_watch_copies(batch);
         }
+        if (!batch->count) batch->list = list;
         batch->dst = dst;
         batch->src = src;
         batch->regions[batch->count++] = (VkBufferCopy){src_offset, dst_offset, size};
@@ -3915,16 +3916,16 @@ bool xs_stage_sparse_upload_runs(struct xs_device *dev, ID3D12GraphicsCommandLis
     return true;
 }
 
-bool xs_record_sparse_uploads(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, bool *recorded)
+bool xs_record_sparse_uploads(struct xs_upload_recording *upload, bool *recorded)
 {
-    struct xs_watch_copy_batch copies = {.list = list};
+    struct xs_watch_copy_batch copies = {0};
     bool success;
 
     copies.copy_regions = xs_watch_copy_regions_fn();
     copies.regions = copies.inline_regions;
     copies.capacity = ARRAY_SIZE(copies.inline_regions);
     if (copies.copy_regions) xs_watch_copies = &copies;
-    success = xs_sparse_prepare(q, list, recorded);
+    success = xs_sparse_prepare(upload, recorded);
     xs_watch_copies = NULL;
     return success;
 }
@@ -3972,7 +3973,6 @@ static void xs_uav_flush_uploads(struct xs_device *dev, struct xs_upload_recordi
         batch->size = 0;
         return;
     }
-    if (xs_watch_copies) xs_watch_copies->list = host_cl;
     if (!snapshot)
     {
         BYTE *gather = chunk->ptr + aligned;
@@ -5549,7 +5549,6 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
     xs_watch_count_traffic = traffic && nbufs && dev->in_3d_world >= 2 && !(dev->dbg_present_count % 50);
     copies.count = 0;
     copies.commands = copies.regions_recorded = copies.dispatches = copies.blocks = 0;
-    copies.list = upload ? upload->list : NULL;
     copies.copy_regions = nbufs ? xs_watch_copy_regions_fn() : NULL;
     copies.device = sync_bufs && dev->watch_scatter
             && (cl_type == D3D12_COMMAND_LIST_TYPE_DIRECT || cl_type == D3D12_COMMAND_LIST_TYPE_COMPUTE) ? dev : NULL;

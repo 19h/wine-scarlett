@@ -1427,6 +1427,8 @@ struct d3d12_command_list
     bool is_recording;
     bool is_valid;
     VkCommandBuffer vk_command_buffer;
+    VkBuffer transfer_scratch;
+    VkDeviceSize transfer_scratch_size;
     struct
     {
         VkDescriptorSet set;

@@ -2968,6 +2968,8 @@ static void d3d12_command_list_reset_state(struct d3d12_command_list *list,
     list->is_predicated = false;
 
     list->current_framebuffer = VK_NULL_HANDLE;
+    list->transfer_scratch = VK_NULL_HANDLE;
+    list->transfer_scratch_size = 0;
     list->mesh_batch.set = VK_NULL_HANDLE;
     list->graphics_pipeline_state = NULL;
     memset(list->bound_pipelines, 0, sizeof(list->bound_pipelines));
@@ -4060,6 +4062,24 @@ static void STDMETHODCALLTYPE d3d12_command_list_Dispatch(ID3D12GraphicsCommandL
 static HRESULT d3d12_command_list_allocate_transfer_buffer(struct d3d12_command_list *list,
         VkDeviceSize size, struct vkd3d_buffer *buffer);
 
+static HRESULT d3d12_command_list_get_transfer_scratch(struct d3d12_command_list *list,
+        VkDeviceSize size, VkBuffer *vk_buffer)
+{
+    struct vkd3d_buffer buffer;
+    HRESULT hr;
+
+    if (!list->transfer_scratch || size > list->transfer_scratch_size)
+    {
+        /* The allocator retains every buffer referenced by this recording,
+         * including a previous scratch buffer replaced by a larger one. */
+        if (FAILED(hr = d3d12_command_list_allocate_transfer_buffer(list, size, &buffer))) return hr;
+        list->transfer_scratch = buffer.vk_buffer;
+        list->transfer_scratch_size = buffer.size;
+    }
+    *vk_buffer = list->transfer_scratch;
+    return S_OK;
+}
+
 static void d3d12_command_list_copy_buffer(struct d3d12_command_list *list,
         struct d3d12_resource *dst, struct d3d12_resource *src, const VkBufferCopy *copy)
 {
@@ -4071,22 +4091,22 @@ static void d3d12_command_list_copy_buffer(struct d3d12_command_list *list,
                 VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                 VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
         const VkBufferCopy first = {copy->srcOffset, 0, copy->size}, second = {0, copy->dstOffset, copy->size};
-        struct vkd3d_buffer scratch;
+        VkBuffer scratch;
         HRESULT hr;
 
         /* Bindings can change after the list is recorded. Snapshot the source
          * before touching a destination that can share its physical memory. */
-        if (FAILED(hr = d3d12_command_list_allocate_transfer_buffer(list, copy->size, &scratch)))
+        if (FAILED(hr = d3d12_command_list_get_transfer_scratch(list, copy->size, &scratch)))
         {
             d3d12_device_mark_as_removed(list->device, hr, "Failed to stage aliased buffer copy.");
             return;
         }
         VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL));
-        VK_CALL(vkCmdCopyBuffer(list->vk_command_buffer, src->u.vk_buffer, scratch.vk_buffer, 1, &first));
+        VK_CALL(vkCmdCopyBuffer(list->vk_command_buffer, src->u.vk_buffer, scratch, 1, &first));
         VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL));
-        VK_CALL(vkCmdCopyBuffer(list->vk_command_buffer, scratch.vk_buffer, dst->u.vk_buffer, 1, &second));
+        VK_CALL(vkCmdCopyBuffer(list->vk_command_buffer, scratch, dst->u.vk_buffer, 1, &second));
     }
     else
     {
@@ -4403,7 +4423,7 @@ static void d3d12_command_list_copy_incompatible_texture_region(struct d3d12_com
     const D3D12_RESOURCE_DESC1 *src_desc = &src_resource->desc;
     VkImageSubresourceLayers src_sub, dst_sub;
     unsigned int src_plane_bytes, dst_plane_bytes;
-    struct vkd3d_buffer transfer_buffer;
+    VkBuffer transfer_buffer;
     VkBufferImageCopy buffer_image_copy;
     VkBufferMemoryBarrier vk_barrier;
     VkDeviceSize buffer_size;
@@ -4468,25 +4488,31 @@ static void d3d12_command_list_copy_incompatible_texture_region(struct d3d12_com
 
     buffer_size = (VkDeviceSize)src_plane_bytes * buffer_image_copy.imageExtent.width *
             buffer_image_copy.imageExtent.height * buffer_image_copy.imageExtent.depth * layer_count;
-    if (FAILED(hr = d3d12_command_list_allocate_transfer_buffer(list, buffer_size, &transfer_buffer)))
+    if (FAILED(hr = d3d12_command_list_get_transfer_scratch(list, buffer_size, &transfer_buffer)))
     {
         ERR("Failed to allocate transfer buffer, hr %s.\n", debugstr_hresult(hr));
         return;
     }
 
-    VK_CALL(vkCmdCopyImageToBuffer(list->vk_command_buffer,
-            src_resource->u.vk_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            transfer_buffer.vk_buffer, 1, &buffer_image_copy));
-
     vk_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
     vk_barrier.pNext = NULL;
-    vk_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    vk_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vk_barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    vk_barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     vk_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     vk_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    vk_barrier.buffer = transfer_buffer.vk_buffer;
+    vk_barrier.buffer = transfer_buffer;
     vk_barrier.offset = 0;
-    vk_barrier.size = VK_WHOLE_SIZE;
+    vk_barrier.size = buffer_size;
+    /* A prior copy or a prior execution of this list may still read it. */
+    VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+            0, NULL, 1, &vk_barrier, 0, NULL));
+    VK_CALL(vkCmdCopyImageToBuffer(list->vk_command_buffer,
+            src_resource->u.vk_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            transfer_buffer, 1, &buffer_image_copy));
+
+    vk_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vk_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
     VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
             0, NULL, 1, &vk_barrier, 0, NULL));
@@ -4498,7 +4524,7 @@ static void d3d12_command_list_copy_incompatible_texture_region(struct d3d12_com
     buffer_image_copy.imageOffset.z = dst_z;
 
     VK_CALL(vkCmdCopyBufferToImage(list->vk_command_buffer,
-            transfer_buffer.vk_buffer, dst_resource->u.vk_image,
+            transfer_buffer, dst_resource->u.vk_image,
             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &buffer_image_copy));
 }
 

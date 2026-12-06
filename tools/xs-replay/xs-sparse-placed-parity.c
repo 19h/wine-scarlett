@@ -25,6 +25,7 @@ typedef HRESULT (WINAPI *signal_fn)(void *, void *, UINT64);
 
 enum { PAGE = 65536, WINDOW = 1024, PREFIX = PAGE - WINDOW / 2, PASSES = 10, POOL_FRAMES = 262144, BANK_TILES = 1024 };
 enum { CPU_PAGE = 4096, FALLBACK_WIDTH = 3 * CPU_PAGE + 3, RESULT_STRIDE = WINDOW + 16 };
+enum { SCRATCH_COPY_FIRST = 128, SCRATCH_COPY_WORDS = 64, SCRATCH_COPIES = 512 };
 
 enum sparse_view_remap
 {
@@ -392,6 +393,7 @@ int main(int argc, char **argv)
     HANDLE finished = CreateEventW(NULL, FALSE, FALSE, NULL);
     const bool wide = argc == 2 && !strcmp(argv[1], "--bank-boundary");
     const bool empty_first = argc == 2 && !strcmp(argv[1], "--empty-first");
+    const bool copy_scratch = argc == 2 && !strcmp(argv[1], "--copy-scratch");
     const bool eager_slot = argc == 2 && !strcmp(argv[1], "--upload-idle-slot-eager");
     const bool wait_on_equal = eager_slot || (argc == 2 && !strcmp(argv[1], "--upload-idle-slot-before-compare"));
     const bool idle_slot = wait_on_equal || (argc == 2 && !strcmp(argv[1], "--upload-idle-slot"));
@@ -429,7 +431,7 @@ int main(int argc, char **argv)
     BYTE *data, *guest, *alias_va, *writer, *fallback_va;
     unsigned int pass, i;
 
-    EXPECT((argc == 1 || wide || empty_first || idle_slot || timing) && dll && finished);
+    EXPECT((argc == 1 || wide || empty_first || idle_slot || timing || copy_scratch) && dll && finished);
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
     EXPECT(device->sparse);
@@ -511,10 +513,25 @@ int main(int argc, char **argv)
         }
         if (pass == 3)
         {
+            LARGE_INTEGER start, end, frequency;
+            UINT32 copy;
+
             ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, alias->host_res,
                     WINDOW / 2 - 3, source->host_res, boundary - 4, 4);
             barrier.Aliasing = (D3D12_RESOURCE_ALIASING_BARRIER){alias->host_res, source->host_res};
             ID3D12GraphicsCommandList6_ResourceBarrier(list->host_cl, 1, &barrier);
+            if (copy_scratch)
+            {
+                QueryPerformanceFrequency(&frequency);
+                QueryPerformanceCounter(&start);
+                for (copy = 0; copy < SCRATCH_COPIES; ++copy)
+                    ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, source->host_res,
+                            boundary - WINDOW / 2 + SCRATCH_COPY_FIRST + (copy % SCRATCH_COPY_WORDS) * 4,
+                            alias->host_res, WINDOW / 2 - 3, 4);
+                QueryPerformanceCounter(&end);
+                printf("Recorded %u dependent sparse copies in %.3f ms.\n", SCRATCH_COPIES,
+                        1000.0 * (end.QuadPart - start.QuadPart) / frequency.QuadPart);
+            }
         }
         ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, pass * RESULT_STRIDE,
                 alias->host_res, 0, resident[pass] ? WINDOW : WINDOW / 2);
@@ -602,6 +619,8 @@ int main(int argc, char **argv)
             if (pass >= 5 && i == WINDOW / 2 - 8) expected = 0x57;
             if ((pass == 3 || pass == 6) && i == WINDOW / 2) expected = 0xa5;
             if (pass == 6 && i == WINDOW / 2 + 13) expected = 0xd2;
+            if (copy_scratch && pass >= 3 && i >= SCRATCH_COPY_FIRST
+                    && i < SCRATCH_COPY_FIRST + SCRATCH_COPY_WORDS * 4) expected = 0xa5;
             EXPECT(sample[i] == expected);
         }
     }

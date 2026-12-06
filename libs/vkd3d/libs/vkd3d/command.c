@@ -4346,12 +4346,52 @@ static unsigned int vk_image_subresource_layers_for_plane_copy(VkImageSubresourc
     return format->byte_count;
 }
 
-/* In Vulkan, each depth/stencil format is only compatible with itself.
- * This means that we are not allowed to copy texture regions directly between
- * depth/stencil and color formats.
- *
- * FIXME: Implement color <-> depth/stencil blits in shaders.
- */
+static bool d3d12_command_list_can_copy_depth_stencil_plane(const struct d3d12_command_list *list,
+        const struct d3d12_resource *src, VkImageAspectFlags src_aspect,
+        const struct d3d12_resource *dst, VkImageAspectFlags dst_aspect)
+{
+    VkImageAspectFlags plane;
+    VkFormat color, depth_stencil;
+
+    if (!list->device->vk_info.KHR_maintenance8 || !(list->vk_queue_flags & VK_QUEUE_GRAPHICS_BIT)
+            || src->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || dst->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || src->desc.SampleDesc.Count != 1 || dst->desc.SampleDesc.Count != 1
+            || !src->heap || !dst->heap)
+        return false;
+
+    /* A buffer relay can also handle images that alias placed memory. */
+    if (src->heap == dst->heap && (src->heap_offset <= dst->heap_offset
+            ? dst->heap_offset - src->heap_offset < src->heap_size
+            : src->heap_offset - dst->heap_offset < dst->heap_size))
+        return false;
+
+    if (dst_aspect == VK_IMAGE_ASPECT_COLOR_BIT)
+    {
+        color = dst->format->vk_format;
+        depth_stencil = src->format->vk_format;
+        plane = src_aspect;
+    }
+    else if (src_aspect == VK_IMAGE_ASPECT_COLOR_BIT)
+    {
+        color = src->format->vk_format;
+        depth_stencil = dst->format->vk_format;
+        plane = dst_aspect;
+    }
+    else
+        return false;
+
+    if (plane == VK_IMAGE_ASPECT_STENCIL_BIT)
+        return (depth_stencil == VK_FORMAT_S8_UINT || depth_stencil == VK_FORMAT_D16_UNORM_S8_UINT
+                || depth_stencil == VK_FORMAT_D24_UNORM_S8_UINT || depth_stencil == VK_FORMAT_D32_SFLOAT_S8_UINT)
+                && (color == VK_FORMAT_R8_UNORM || color == VK_FORMAT_R8_SNORM
+                || color == VK_FORMAT_R8_UINT || color == VK_FORMAT_R8_SINT);
+    return plane == VK_IMAGE_ASPECT_DEPTH_BIT
+            && (depth_stencil == VK_FORMAT_D16_UNORM || depth_stencil == VK_FORMAT_D16_UNORM_S8_UINT)
+            && (color == VK_FORMAT_R16_UNORM || color == VK_FORMAT_R16_SNORM || color == VK_FORMAT_R16_SFLOAT
+            || color == VK_FORMAT_R16_UINT || color == VK_FORMAT_R16_SINT);
+}
+
 static void d3d12_command_list_copy_incompatible_texture_region(struct d3d12_command_list *list,
         struct d3d12_resource *dst_resource, unsigned int dst_sub_resource_idx,
         const struct vkd3d_format *dst_format, unsigned int dst_x, unsigned int dst_y, unsigned int dst_z,
@@ -4411,6 +4451,19 @@ static void d3d12_command_list_copy_incompatible_texture_region(struct d3d12_com
         buffer_image_copy.imageOffset.y = 0;
         buffer_image_copy.imageOffset.z = 0;
         vk_extent_3d_from_d3d12_miplevel(&buffer_image_copy.imageExtent, src_desc, src_sub.mipLevel);
+    }
+
+    if (d3d12_command_list_can_copy_depth_stencil_plane(list, src_resource, src_sub.aspectMask,
+            dst_resource, dst_sub.aspectMask))
+    {
+        VkImageCopy copy = {.srcSubresource = src_sub, .dstSubresource = dst_sub,
+                .srcOffset = buffer_image_copy.imageOffset, .dstOffset = {dst_x, dst_y, dst_z},
+                .extent = buffer_image_copy.imageExtent};
+
+        copy.srcSubresource.layerCount = copy.dstSubresource.layerCount = layer_count;
+        VK_CALL(vkCmdCopyImage(list->vk_command_buffer, src_resource->u.vk_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                dst_resource->u.vk_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy));
+        return;
     }
 
     buffer_size = (VkDeviceSize)src_plane_bytes * buffer_image_copy.imageExtent.width *

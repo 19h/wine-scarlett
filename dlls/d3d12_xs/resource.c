@@ -7352,22 +7352,30 @@ static D3D12_PLACED_SUBRESOURCE_FOOTPRINT xs_texture_span_footprint(const struct
     return footprint;
 }
 
-static bool xs_record_texture_regions(struct xs_texture_upload_batch *batch, UINT32 first, UINT32 end)
+static bool xs_record_texture_regions(struct xs_texture_upload_batch *batch, UINT32 first, UINT32 *end)
 {
     struct vkd3d_texture_upload_region regions[VKD3D_TEXTURE_UPLOAD_BATCH_SIZE];
     UINT32 dst_rows[VKD3D_TEXTURE_UPLOAD_BATCH_SIZE];
     bool partial = false;
     UINT32 i, count = 0;
 
+    *end = batch->count;
     if (!batch->copy_uploads) return false;
-    for (i = first; i < end; ++i)
+    for (i = first; i < batch->count; ++i)
     {
         const struct xs_texture_upload *job = &batch->jobs[i];
         const struct xs_resource *res = job->res;
         UINT32 j, spans = max(job->band_span_count, 1);
 
-        if (job->unchanged) continue;
-        if (!job->copied || spans > ARRAY_SIZE(regions) - count) return false;
+        if (!job->copied || job->unchanged) continue;
+        /* Bound the host batch by copies. A mip may contribute several
+         * regions or none, and all its copies must precede the next mip. */
+        if (spans > ARRAY_SIZE(regions) - count || (job->partial && !batch->copy_upload_rows))
+        {
+            *end = count ? i : i + 1;
+            if (!count) return false;
+            break;
+        }
         partial |= job->partial;
         /* These images own distinct host allocations even when their guest
          * bytes alias. The collector groups each texture's mips together. */
@@ -7375,17 +7383,17 @@ static bool xs_record_texture_regions(struct xs_texture_upload_batch *batch, UIN
             regions[count] = (struct vkd3d_texture_upload_region){res->host_res, job->buffer,
                     xs_texture_span_footprint(job, j, &dst_rows[count]), res->current_state, job->sub - res->host_base_mip};
     }
-    if (count < 2 || (partial && !batch->copy_upload_rows)) return false;
+    if (count < 2) return false;
     xs_texture_upload_target(batch, NULL);
     return SUCCEEDED(partial ? batch->copy_upload_rows(batch->list, count, regions, dst_rows)
             : batch->copy_uploads(batch->list, count, regions));
 }
 
-static void xs_record_texture_uploads(struct xs_device *dev, struct xs_texture_upload_batch *batch,
-        UINT32 first, UINT32 end, bool dump)
+static UINT32 xs_record_texture_uploads(struct xs_device *dev, struct xs_texture_upload_batch *batch,
+        UINT32 first, bool dump)
 {
-    bool batched = xs_record_texture_regions(batch, first, end);
-    UINT32 i;
+    UINT32 i, end;
+    bool batched = xs_record_texture_regions(batch, first, &end);
 
     for (i = first; i < end; ++i)
     {
@@ -7441,6 +7449,7 @@ static void xs_record_texture_uploads(struct xs_device *dev, struct xs_texture_u
                 dev->dbg_present_count, res, res->desc.Width, res->desc.Height, (UINT)res->desc.Format, job->sub);
         batch->recorded = true;
     }
+    return end;
 }
 
 static void xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_upload_batch *batch)
@@ -7515,8 +7524,8 @@ static void xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_up
         __atomic_fetch_add(&xs_ft_ticks[XS_FT_UP_TEX_GPU], xs_ft_now() - recorded_at, __ATOMIC_RELAXED);
         ID3D12GraphicsCommandList_ResourceBarrier(batch->list, 1, &scratch);
     }
-    for (i = 0; i < batch->count; i += VKD3D_TEXTURE_UPLOAD_BATCH_SIZE)
-        xs_record_texture_uploads(dev, batch, i, min(batch->count, i + VKD3D_TEXTURE_UPLOAD_BATCH_SIZE), dump);
+    for (i = 0; i < batch->count; )
+        i = xs_record_texture_uploads(dev, batch, i, dump);
     if (batch->detile_bytes)
     {
         scratch.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;

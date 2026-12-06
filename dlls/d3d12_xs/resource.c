@@ -5467,7 +5467,7 @@ static void xs_rebuild_placed_watch_cache(struct xs_device *dev, struct xs_resou
 }
 
 bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_recording *upload,
-        D3D12_COMMAND_LIST_TYPE cl_type)
+        D3D12_COMMAND_LIST_TYPE cl_type, bool sync_watches)
 {
     static void (CDECL *begin_descriptor_batch)(ID3D12Device *, struct vkd3d_descriptor_write_batch *);
     static void (CDECL *end_descriptor_batch)(struct vkd3d_descriptor_write_batch *);
@@ -5528,6 +5528,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
         gpu_work = xs_drain_pending_zero_bufs(dev, upload);
         if (upload->attempted && !upload->list) return false;
     }
+    if (!sync_watches) return gpu_work;
 
     xs_dev_lock_enter(&dev->lock);
     deferred_heap = dev->deferred_view_heap;

@@ -308,6 +308,7 @@ static int upload_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
 {
     enum { RUN = 64, WARMUP = 4, PASSES = 24 };
     const bool dense = !strcmp(mode, "--upload-contiguous");
+    const bool large_fragments = !strcmp(mode, "--upload-fragments-large");
     const bool single = !strcmp(mode, "--upload-single");
     const bool idle_slot = !strcmp(mode, "--upload-idle-slot");
     const bool more_page_tails = !strcmp(mode, "--upload-page-tails-dense");
@@ -315,7 +316,9 @@ static int upload_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     const bool full_scan = !strcmp(mode, "--upload-fullscan");
     const bool mixed = !strcmp(mode, "--upload-scatter-mixed");
     const bool windowed = !strncmp(mode, "--upload-scatter-", strlen("--upload-scatter-"));
+    /* Include more than one kernel page result and a partial final page. */
     const UINT bytes = full_scan ? 24 * 1024 * 1024 + RUN : dense ? 5 * 1024 * 1024
+            : large_fragments ? 9 * 1024 * 1024 + RUN
             : windowed && !mixed ? 512 * 1024 : more_page_tails ? 2 * 1024 * 1024 : 1024 * 1024;
     const UINT stride = full_scan ? 521 * PAGE : page_tails ? PAGE : dense ? RUN
             : mixed ? 16 * RUN : windowed ? 4 * RUN : 2 * RUN;
@@ -1462,6 +1465,7 @@ int main(int argc, char **argv)
             || !strcmp(argv[1], "--upload-fullscan-batch-holes")
             || !strcmp(argv[1], "--upload-fullscan-batch-tail"));
     const bool upload = argc == 2 && (!strcmp(argv[1], "--upload-fragments") || !strcmp(argv[1], "--upload-contiguous")
+            || !strcmp(argv[1], "--upload-fragments-large")
             || !strcmp(argv[1], "--upload-single") || !strcmp(argv[1], "--upload-idle-slot") || !strcmp(argv[1], "--upload-page-tails")
             || !strcmp(argv[1], "--upload-page-tails-dense")
             || !strcmp(argv[1], "--upload-fullscan") || !strcmp(argv[1], "--upload-scatter-windows")

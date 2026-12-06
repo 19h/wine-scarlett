@@ -3961,7 +3961,7 @@ static bool xs_cl_emit_mesh_merge(struct xs_cmd_list *cl, ID3D12PipelineState *p
     UINT32 *count, *records;
     ID3D12Resource *upload;
     UINT64 va, token, srv = 0;
-    UINT limit = XS_INDIRECT_BATCH_RECORDS - slot;
+    UINT limit = min(XS_INDIRECT_BATCH_RECORDS - slot, WINE_D3D12_MESH_BATCH_VIEW_COUNT);
     UINT count_offset, i;
     HRESULT hr;
 
@@ -3985,6 +3985,7 @@ static bool xs_cl_emit_mesh_merge(struct xs_cmd_list *cl, ID3D12PipelineState *p
     /* Active batches take graphics root arguments from the shadow state.
      * The ordinary arguments stay clobbered until a draw needs them. */
     if (cl->mesh_merge.count && cl->mesh_merge.job == job && cl->mesh_merge.pso == pso
+            && cl->mesh_merge.draws < WINE_D3D12_MESH_BATCH_VIEW_COUNT
             && slot == cl->mesh_merge.first_slot + cl->mesh_merge.draws
             && (rs->mesh_merge_srv == UINT_MAX || SUCCEEDED(cl->dev->set_mesh_merge_view(
             (ID3D12GraphicsCommandList *)cl->host_cl, cl->mesh_merge.token, cl->mesh_merge.draws, srv))))

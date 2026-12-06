@@ -1280,7 +1280,7 @@ struct xs_fence
     UINT64               *gpu_va_mem;
 };
 
-#define XS_INDIRECT_BATCH_RECORDS 64u
+#define XS_INDIRECT_BATCH_RECORDS 256u
 #define XS_INDIRECT_BATCH_STRIDE 32u
 #define XS_MESH_MERGE_MAX_DWORDS 64u
 

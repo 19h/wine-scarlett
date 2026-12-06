@@ -601,7 +601,7 @@ static void xs_va_register(struct xs_device *dev, struct xs_resource *res)
         xs_va_set_upload_candidate(dev, dev->va_count, res->is_placed_x && res->cpu_ptr && res->host_res
                 && !(res->desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
                 && (res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || res->mapped_upload_ptr));
-        dev->va_count++;
+        res->va_registry_slot = ++dev->va_count;
         if ((res->placed_watch_registered = xs_needs_placed_watch(res)))
             xs_change_placed_watch_membership(dev, res, true);
     }
@@ -610,29 +610,29 @@ static void xs_va_register(struct xs_device *dev, struct xs_resource *res)
 
 static void xs_va_unregister_locked(struct xs_device *dev, struct xs_resource *res)
 {
-    UINT32 i;
+    UINT32 i = res->va_registry_slot - 1, last;
+    struct xs_va_node *node;
 
-    for (i = 0; i < dev->va_count; ++i)
+    if (!res->va_registry_slot) return;
+    node = &dev->va_nodes[i];
+    AcquireSRWLockExclusive(&dev->va_index.lock);
+    xs_vai_remove(&dev->va_index, node->base, node->size, res, node->seq, &dev->va_history);
+    ReleaseSRWLockExclusive(&dev->va_index.lock);
+    last = --dev->va_count;
+    if (i != last)
     {
-        if (dev->va_nodes[i].res == res)
-        {
-            UINT32 last = dev->va_count - 1;
-            bool candidate = (xs_va_upload_mask(dev)[last / 64] >> (last % 64)) & 1;
+        bool candidate = (xs_va_upload_mask(dev)[last / 64] >> (last % 64)) & 1;
 
-            AcquireSRWLockExclusive(&dev->va_index.lock);
-            xs_vai_remove(&dev->va_index, dev->va_nodes[i].base, dev->va_nodes[i].size, res, dev->va_nodes[i].seq,
-                    &dev->va_history);
-            ReleaseSRWLockExclusive(&dev->va_index.lock);
-            dev->va_nodes[i] = dev->va_nodes[--dev->va_count];
-            xs_va_set_upload_candidate(dev, i, candidate);
-            xs_va_set_upload_candidate(dev, last, false);
-            if (res->placed_watch_registered)
-            {
-                xs_change_placed_watch_membership(dev, res, false);
-                res->placed_watch_registered = false;
-            }
-            break;
-        }
+        *node = dev->va_nodes[last];
+        node->res->va_registry_slot = i + 1;
+        xs_va_set_upload_candidate(dev, i, candidate);
+    }
+    xs_va_set_upload_candidate(dev, last, false);
+    res->va_registry_slot = 0;
+    if (res->placed_watch_registered)
+    {
+        xs_change_placed_watch_membership(dev, res, false);
+        res->placed_watch_registered = false;
     }
 }
 

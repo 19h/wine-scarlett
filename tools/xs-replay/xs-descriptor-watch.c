@@ -3,6 +3,7 @@
  * XS_WATCH_TIMING=1 enables per-submit timing for the descriptor timing modes.
  * Append --bound to --paged-rewrite or --paged-staged-distinct to include
  * the backend's flush of a bound heap in the fenced submit timing.
+ * Append --write-payload to --paged-staged-distinct to refresh distinct mirrors.
  * --paged-history-limit checks descriptor reuse above the base history capacity.
  * --paged-history-stream checks the same pages in a single submit.
  * --api-writes, --api-writes-identity and --api-writes-paged time the
@@ -1109,6 +1110,7 @@ int main(int argc, char **argv)
     const bool bound = argc == 3 && !strcmp(argv[2], "--bound");
     const bool paged_rewrite = argc >= 2 && !strcmp(argv[1], "--paged-rewrite");
     const bool staged_distinct = argc >= 2 && !strcmp(argv[1], "--paged-staged-distinct");
+    const bool write_payload = staged_distinct && argc == 3 && !strcmp(argv[2], "--write-payload");
     const bool va_gap_burst = argc == 2 && !strcmp(argv[1], "--paged-va-gap-burst");
     const bool va_gap_many = argc == 2 && !strcmp(argv[1], "--paged-va-gap-many");
     const bool va_gap_stable = argc == 2 && !strcmp(argv[1], "--paged-va-gap-stable");
@@ -1191,7 +1193,8 @@ int main(int argc, char **argv)
         return watch_index_parity();
     if (argc == 2 && !strcmp(argv[1], "--watch-groups"))
         return grouped_watch_parity();
-    EXPECT(argc <= 2 || api_copy || (argc == 3 && api_distinct) || (bound && (paged_rewrite || staged_distinct)));
+    EXPECT(argc <= 2 || api_copy || (argc == 3 && api_distinct) || (bound && (paged_rewrite || staged_distinct))
+            || write_payload);
     dll = LoadLibraryA("d3d12_xs.dll");
     done = CreateEventW(NULL, FALSE, FALSE, NULL);
     EXPECT((argc == 1 || api_writes || timing || placed || overlap || remap || upload || full_scan_batch) && dll && done);
@@ -1304,6 +1307,8 @@ int main(int argc, char **argv)
 
                 slot = page_slot(first_slot, page, scattered);
 
+                if (write_payload)
+                    memset((BYTE *)data + WIDTH + 32 * (slot - first_slot), marker, 32 * count);
                 for (i = 0; i < count; ++i)
                     write_view(heap, slot + i, staged ? staged_view_va(va, slot + i - first_slot, variant, staged_distinct)
                             : va + ((slot + i) % ACTIVE + variant) * 256, !paged && i % 2);
@@ -1324,7 +1329,7 @@ int main(int argc, char **argv)
                 EXPECT(entry->gpu_va == staged_view_va(va, 0, variant, staged_distinct) && entry->staged_host_sz == 16);
                 EXPECT(!entry->native_buffer_va_generation);
                 EXPECT(offset < device->transient_size);
-                if (staged_rewrite && !staged_distinct)
+                if ((staged_rewrite && !staged_distinct) || write_payload)
                 {
                     BYTE expected[16];
 
@@ -1374,6 +1379,26 @@ int main(int argc, char **argv)
                 }
             }
             if (pass == WARMUP) puts("descriptor watch warmup complete");
+        }
+        if (write_payload)
+        {
+            BYTE expected[16];
+
+            memset(expected, 0x80 + PASSES, sizeof(expected));
+            for (page = 0; page < page_count; ++page)
+            {
+                unsigned int start = page_slot(first_slot, page, false);
+
+                for (slot = start; slot < start + ACTIVE; ++slot)
+                {
+                    const struct xs_desc_entry *entry = &heap->entries[slot];
+                    UINT64 offset = entry->staged_host_va - device->transient_gpu_va;
+
+                    EXPECT(entry->staged_host_sz == sizeof(expected) && offset <= device->transient_size - sizeof(expected));
+                    EXPECT(!memcmp((const BYTE *)device->transient_ptr + offset, expected, sizeof(expected)));
+                }
+            }
+            printf("Verified updated bytes in %u distinct staged views after the fence\n", page_count * ACTIVE);
         }
         if (overflow) printf("Watched %u pages, retained %u of %u committed history blocks\n",
                 page_count, heap->watch_pages_used, heap->watch_page_count);

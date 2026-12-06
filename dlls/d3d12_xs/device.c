@@ -626,7 +626,7 @@ static void xs_root_sig_init_compute_batch(struct xs_root_sig *rs, const void *b
     D3D12_ROOT_PARAMETER params[64];
     D3D12_ROOT_SIGNATURE_DESC desc;
     const struct wine_d3d12_uniform_buffer_limits *limits = &rs->dev->host_uniform_buffer_limits;
-    UINT words, aligned_words, cbv_size;
+    UINT words, aligned_words, cbv_size, cbv_records = 0;
     bool cbv;
     ID3DBlob *serialized;
 
@@ -637,12 +637,14 @@ static void xs_root_sig_init_compute_batch(struct xs_root_sig *rs, const void *b
     if (words > 63 || FAILED(xs_host_D3D12CreateVersionedRootSignatureDeserializer(blob, size,
             &IID_ID3D12VersionedRootSignatureDeserializer, (void **)&deserializer))) return;
     aligned_words = (words + 3) & ~3u;
-    cbv_size = XS_COMPUTE_BATCH_GROUPS * (1 + aligned_words) * sizeof(UINT32);
-    /* Each dispatch may use as little as one group. Fit the largest batch
-     * at that stride, so switching views never lowers the batch capacity. */
-    cbv = words > 1 && rs->dev->host_push_root_cbv && limits->offset_alignment
+    cbv_size = min(limits->max_range, D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16u);
+    /* Keep the full group map even if the remaining range holds fewer
+     * dispatch records. A multi-group dispatch still uses just one record. */
+    if (words > 1 && rs->dev->host_push_root_cbv && limits->offset_alignment
             && !(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT % limits->offset_alignment)
-            && cbv_size <= min(limits->max_range, D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16u);
+            && cbv_size > XS_COMPUTE_BATCH_GROUPS * sizeof(UINT32))
+        cbv_records = (cbv_size / sizeof(UINT32) - XS_COMPUTE_BATCH_GROUPS) / aligned_words;
+    cbv = cbv_records > 1;
     if (SUCCEEDED(ID3D12VersionedRootSignatureDeserializer_GetRootSignatureDescAtVersion(
             deserializer, D3D_ROOT_SIGNATURE_VERSION_1_0, &source)))
     {
@@ -660,6 +662,8 @@ static void xs_root_sig_init_compute_batch(struct xs_root_sig *rs, const void *b
             {
                 rs->compute_batch_cbv = cbv;
                 rs->compute_batch_dwords = cbv ? aligned_words : words;
+                rs->compute_batch_max_records = cbv ? min(cbv_records, XS_COMPUTE_BATCH_GROUPS)
+                        : XS_COMPUTE_BATCH_GROUPS;
             }
             ID3D10Blob_Release(serialized);
         }

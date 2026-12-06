@@ -310,17 +310,8 @@ HRESULT xs_fence_create(struct xs_device *dev, UINT64 init_val, D3D12_FENCE_FLAG
 
 #define XS_INDIRECT_UPLOAD_SIZE (16u * 1024u)
 
-struct xs_indirect_upload
-{
-    struct xs_indirect_upload *next;
-    ID3D12Resource *resource;
-    BYTE *data;
-    UINT64 va;
-    UINT size;
-};
-
 /* Closed lists and their replay keep using these pages until the allocator
- * is reset. Resetting a command list alone cannot reclaim its job records. */
+ * is reset. Resetting a command list alone cannot reclaim its uploads. */
 void *xs_cmd_alloc_indirect_upload(struct xs_cmd_alloc *alloc, UINT size, UINT page_size, UINT64 *va,
         ID3D12Resource **resource, UINT *resource_offset)
 {
@@ -445,6 +436,7 @@ static ULONG WINAPI xs_ca_Release(struct xs_cmd_alloc *a)
         if (a->host_alloc) ID3D12CommandAllocator_Release(a->host_alloc);
         xs_cmd_alloc_release_indirect_sources(a);
         if (a->indirect_sources) HeapFree(GetProcessHeap(), 0, a->indirect_sources);
+        if (a->ia_snapshot.data) HeapFree(GetProcessHeap(), 0, a->ia_snapshot.data);
         if (a->scratch_pool) VirtualFree(a->scratch_pool, 0, MEM_RELEASE);
         xs_priv_destroy(&a->priv);
         xs_device_release(a->dev);
@@ -466,6 +458,7 @@ static HRESULT WINAPI xs_ca_Reset(struct xs_cmd_alloc *a)
     {
         a->indirect_upload = a->indirect_uploads;
         a->indirect_upload_offset = 0;
+        a->ia_snapshot.size = 0;
         xs_cmd_alloc_release_indirect_sources(a);
     }
     return hr;

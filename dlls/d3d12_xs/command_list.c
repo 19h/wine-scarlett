@@ -3818,7 +3818,7 @@ static void WINAPI xs_cl_IASetIndexBuffer(struct xs_cmd_list *cl, const D3D12_IN
     if (v)
     {
         D3D12_INDEX_BUFFER_VIEW hv = *v;
-        hv.BufferLocation = xs_va_to_host_sized(cl->dev, v->BufferLocation, v->SizeInBytes);
+        hv.BufferLocation = xs_va_to_host_ia(cl, v->BufferLocation, v->SizeInBytes);
         cl->cur_ib_xbox_va = v->BufferLocation;
         cl->cur_ib_fmt = v->Format;
         if (v != &cl->cur_ib_view) cl->cur_ib_view = *v;
@@ -3856,7 +3856,7 @@ static void WINAPI xs_cl_IASetVertexBuffers(struct xs_cmd_list *cl, UINT start, 
     for (i = 0; i < num; ++i)
     {
         hv[i] = views[i];
-        hv[i].BufferLocation = xs_va_to_host_sized(cl->dev, views[i].BufferLocation, views[i].SizeInBytes);
+        hv[i].BufferLocation = xs_va_to_host_ia(cl, views[i].BufferLocation, views[i].SizeInBytes);
         if (xs_cl_should_dump(cl))
         {
             UINT64 off = 0;

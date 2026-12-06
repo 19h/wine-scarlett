@@ -14,10 +14,12 @@ typedef HRESULT (WINAPI *allocator_fn)(void *, D3D12_COMMAND_LIST_TYPE, REFIID, 
 typedef HRESULT (WINAPI *list_fn)(void *, UINT, D3D12_COMMAND_LIST_TYPE, void *, void *, REFIID, void **);
 typedef HRESULT (WINAPI *queue_fn)(void *, const D3D12_COMMAND_QUEUE_DESC *, REFIID, void **);
 typedef HRESULT (WINAPI *close_fn)(void *);
+typedef HRESULT (WINAPI *reset_fn)(void *, void *, void *);
 typedef void (WINAPI *submit_fn)(void *, UINT, void **);
 typedef HRESULT (WINAPI *fence_fn)(void *, UINT64, D3D12_FENCE_FLAGS, REFIID, void **);
 typedef HRESULT (WINAPI *signal_fn)(void *, void *, UINT64);
 typedef void (WINAPI *bind_fn)(void *, UINT, UINT, const D3D12_VERTEX_BUFFER_VIEW *);
+typedef void (WINAPI *bind_index_fn)(void *, const D3D12_INDEX_BUFFER_VIEW *);
 
 enum { WORKERS = 4, BINDS = 12, SOURCE_BYTES = 1152 * 1024, SOURCE_STEP = 64 };
 
@@ -26,9 +28,9 @@ struct worker
     struct xs_cmd_list *list;
     HANDLE start;
     const BYTE *source;
-    UINT64 offsets[BINDS];
+    UINT64 addresses[BINDS];
     unsigned int count;
-    bool repeat;
+    bool repeat, reverse;
 };
 
 static UINT64 bind_snapshot(struct xs_cmd_list *list, const BYTE *source, UINT32 size)
@@ -36,7 +38,31 @@ static UINT64 bind_snapshot(struct xs_cmd_list *list, const BYTE *source, UINT32
     const D3D12_VERTEX_BUFFER_VIEW view = {(UINT_PTR)source, size, 16};
 
     METHOD(list, 48, bind_fn)(list, 0, 1, &view);
-    return list->cur_vbs[0].BufferLocation - list->dev->transient_gpu_va;
+    return list->cur_vbs[0].BufferLocation;
+}
+
+static const BYTE *snapshot_data(const struct xs_cmd_list *list, UINT64 va, UINT size,
+        ID3D12Resource **resource, UINT64 *offset)
+{
+    const struct xs_indirect_upload *page;
+    const struct xs_device *dev = list->dev;
+
+    *offset = va - dev->transient_gpu_va;
+    if (dev->transient_buf && *offset < dev->transient_size && size <= dev->transient_size - *offset)
+    {
+        *resource = dev->transient_buf;
+        return dev->transient_ptr + *offset;
+    }
+    for (page = list->alloc->indirect_uploads; page; page = page->next)
+    {
+        *offset = va - page->va;
+        if (*offset < page->size && size <= page->size - *offset)
+        {
+            *resource = page->resource;
+            return page->data + *offset;
+        }
+    }
+    return NULL;
 }
 
 static DWORD WINAPI record_snapshots(void *arg)
@@ -47,14 +73,14 @@ static DWORD WINAPI record_snapshots(void *arg)
     if (WaitForSingleObject(worker->start, 5000) != WAIT_OBJECT_0) return 1;
     for (i = 0; i < worker->count; ++i)
     {
-        UINT32 skip = worker->repeat ? 0 : i * SOURCE_STEP;
+        UINT32 skip = worker->repeat ? 0 : (worker->reverse ? worker->count - 1 - i : i) * SOURCE_STEP;
 
-        worker->offsets[i] = bind_snapshot(worker->list, worker->source + skip, SOURCE_BYTES - skip);
+        worker->addresses[i] = bind_snapshot(worker->list, worker->source + skip, SOURCE_BYTES - skip);
     }
     return 0;
 }
 
-static int read_snapshot(HMODULE dll, struct xs_cmd_list *list, const BYTE *source, UINT64 offset)
+static int read_snapshot(HMODULE dll, struct xs_cmd_list *list, const BYTE *source, UINT64 va)
 {
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {D3D12_COMMAND_LIST_TYPE_DIRECT};
     const D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
@@ -62,30 +88,35 @@ static int read_snapshot(HMODULE dll, struct xs_cmd_list *list, const BYTE *sour
             DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, 0};
     struct xs_device *device = list->dev;
     struct xs_cmd_queue *queue;
-    ID3D12Resource *result;
+    ID3D12Resource *result, *upload;
     ID3D12Fence *fence;
     void *bytes, *command = list;
     HANDLE done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    UINT64 offset, value;
 
     EXPECT(done);
+    EXPECT(snapshot_data(list, va, desc.Width, &upload, &offset));
     CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
     CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
     CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &heap, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&result));
-    ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, 0, device->transient_buf, offset, desc.Width);
+    ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, 0, upload, offset, desc.Width);
     CHECK(METHOD(list, 9, close_fn)(list));
-    METHOD(queue, 10, submit_fn)(queue, 1, &command);
-    CHECK(METHOD(queue, 16, signal_fn)(queue, fence, 1));
-    CHECK(ID3D12Fence_SetEventOnCompletion(fence, 1, done));
-    EXPECT(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
-    CHECK(ID3D12Resource_Map(result, 0, NULL, &bytes));
-    EXPECT(!memcmp(bytes, source, (SIZE_T)desc.Width));
-    ID3D12Resource_Unmap(result, 0, NULL);
+    for (value = 1; value <= 2; ++value)
+    {
+        METHOD(queue, 10, submit_fn)(queue, 1, &command);
+        CHECK(METHOD(queue, 16, signal_fn)(queue, fence, value));
+        CHECK(ID3D12Fence_SetEventOnCompletion(fence, value, done));
+        EXPECT(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
+        CHECK(ID3D12Resource_Map(result, 0, NULL, &bytes));
+        EXPECT(!memcmp(bytes, source, (SIZE_T)desc.Width));
+        ID3D12Resource_Unmap(result, 0, NULL);
+    }
     ID3D12Resource_Release(result);
     ID3D12Fence_Release(fence);
     IUnknown_Release((IUnknown *)queue);
     CloseHandle(done);
-    puts("Fenced readback matched the recorded snapshot.");
+    puts("Fenced readbacks matched the recorded snapshot on both submissions.");
     return 0;
 }
 
@@ -93,6 +124,8 @@ int main(void)
 {
     const unsigned int num_workers = getenv("XS_TEST_STAGE_SERIAL") ? 1 : WORKERS;
     const bool repeat = !!getenv("XS_TEST_STAGE_REPEAT"), wrap = !!getenv("XS_TEST_STAGE_WRAP");
+    const bool owned = !!getenv("XS_TEST_STAGE_OWNER");
+    const bool reverse = !!getenv("XS_TEST_STAGE_REVERSE");
     struct worker work[WORKERS];
     struct xs_device *device;
     void *allocators[WORKERS];
@@ -100,7 +133,7 @@ int main(void)
     LARGE_INTEGER before, after, frequency;
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
     BYTE *data;
-    UINT64 init_offset, quarter_size = 0;
+    UINT64 init_offset, ring_head, quarter_size = 0;
     UINT32 generation = 0;
     unsigned int i, j;
     DWORD status;
@@ -119,17 +152,35 @@ int main(void)
         CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocators[i], NULL,
                 GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&list));
         work[i] = (struct worker){.list = list, .start = start, .source = source,
-                .count = wrap ? 1 : BINDS, .repeat = repeat};
+                .count = wrap ? 1 : BINDS, .repeat = repeat, .reverse = reverse};
     }
 
     init_offset = bind_snapshot(work[0].list, data, 256);
+    init_offset -= device->transient_gpu_va;
     EXPECT(device->transient_buf && init_offset >= 4096 && init_offset < device->transient_size);
+    ring_head = device->transient_head;
     if (getenv("XS_TEST_STAGE_WARM"))
     {
         UINT64 bytes = num_workers * (repeat ? 1 : BINDS) * SOURCE_BYTES;
 
         EXPECT(!wrap && device->transient_head + bytes < device->transient_size / 4);
-        memset(device->transient_ptr + device->transient_head, 0, (SIZE_T)bytes);
+        if (owned)
+        {
+            for (i = 0; i < num_workers; ++i)
+            {
+                for (j = 0; j < (reverse ? BINDS : 1); ++j)
+                {
+                    UINT skip = reverse ? (BINDS - 1 - j) * SOURCE_STEP : 0;
+
+                    EXPECT(bind_snapshot(work[i].list, work[i].source + skip, SOURCE_BYTES - skip));
+                }
+                CHECK(METHOD(work[i].list, 9, close_fn)(work[i].list));
+                CHECK(METHOD(allocators[i], 8, close_fn)(allocators[i]));
+                CHECK(METHOD(work[i].list, 10, reset_fn)(work[i].list, allocators[i], NULL));
+            }
+        }
+        else
+            memset(device->transient_ptr + device->transient_head, 0, (SIZE_T)bytes);
     }
     if (wrap)
     {
@@ -149,7 +200,7 @@ int main(void)
     {
         bool held;
 
-        EXPECT(WaitForSingleObject(threads[0], 150) == WAIT_TIMEOUT);
+        EXPECT(WaitForSingleObject(threads[0], owned ? 500 : 150) == (owned ? WAIT_OBJECT_0 : WAIT_TIMEOUT));
         AcquireSRWLockExclusive(&device->stage_lock);
         held = device->transient_head == quarter_size - 256 && device->transient_q_gen[1] == generation;
         device->transient_writes[1] = 0;
@@ -166,40 +217,115 @@ int main(void)
         CloseHandle(threads[i]);
         for (j = 0; j < work[i].count; ++j)
         {
-            UINT32 skip = repeat ? 0 : j * SOURCE_STEP;
-            UINT64 offset = work[i].offsets[j];
+            UINT32 skip = repeat ? 0 : (reverse ? work[i].count - 1 - j : j) * SOURCE_STEP;
+            ID3D12Resource *resource;
+            UINT64 offset;
+            const BYTE *snapshot = snapshot_data(work[i].list, work[i].addresses[j], SOURCE_BYTES - skip,
+                    &resource, &offset);
 
-            EXPECT(offset >= 4096 && offset <= device->transient_size - (SOURCE_BYTES - skip));
-            EXPECT(!memcmp(device->transient_ptr + offset, work[i].source + skip, SOURCE_BYTES - skip));
-            if (repeat) EXPECT(offset == work[i].offsets[0]);
+            EXPECT(snapshot && !memcmp(snapshot, work[i].source + skip, SOURCE_BYTES - skip));
+            if (owned) EXPECT(resource != device->transient_buf);
+            if ((owned && !reverse) || repeat) EXPECT(work[i].addresses[j] == work[i].addresses[0] + skip);
         }
     }
     if (wrap)
     {
-        EXPECT(work[0].offsets[0] == quarter_size && device->transient_q_gen[1] != generation);
-        puts("Ring wrap waited for the pending writer and preserved the snapshot.");
+        if (owned)
+        {
+            EXPECT(device->transient_head == quarter_size - 256 && device->transient_q_gen[1] == generation);
+            puts("The allocator upload completed while the shared ring had a pending writer.");
+        }
+        else
+        {
+            EXPECT(work[0].addresses[0] == device->transient_gpu_va + quarter_size && device->transient_q_gen[1] != generation);
+            puts("Ring wrap waited for the pending writer and preserved the snapshot.");
+        }
     }
     else
-        printf("%u threads staged %u snapshots in %.3f ms (%s)\n", num_workers, num_workers * BINDS,
-                1000.0 * (after.QuadPart - before.QuadPart) / frequency.QuadPart, repeat ? "repeated" : "suffixes");
+    {
+        UINT64 bytes = device->transient_head - ring_head;
+
+        if (owned)
+        {
+            EXPECT(!bytes);
+            for (i = 0; i < num_workers; ++i)
+            {
+                const struct xs_indirect_upload *page;
+
+                EXPECT(work[i].list->alloc->indirect_uploads);
+                if (!reverse) EXPECT(!work[i].list->alloc->indirect_uploads->next);
+                for (page = work[i].list->alloc->indirect_uploads; page; page = page->next)
+                    bytes += page == work[i].list->alloc->indirect_upload ? work[i].list->alloc->indirect_upload_offset : page->size;
+            }
+        }
+        printf("%u threads bound %u snapshots in %.3f ms (%s), %llu upload bytes reserved.\n",
+                num_workers, num_workers * BINDS, 1000.0 * (after.QuadPart - before.QuadPart) / frequency.QuadPart,
+                repeat ? "repeated" : reverse ? "reverse suffixes" : "suffixes", (unsigned long long)bytes);
+    }
 
     if (getenv("XS_TEST_STAGE_READBACK"))
     {
         static const BYTE zeros[4096];
-        UINT64 old = work[0].offsets[0], updated, partial;
+        const BYTE *old, *updated, *partial;
+        UINT64 va, offset;
+        ID3D12Resource *resource;
         BYTE *source = (BYTE *)work[0].source;
         DWORD protect;
 
+        old = snapshot_data(work[0].list, work[0].addresses[0], SOURCE_BYTES, &resource, &offset);
+        EXPECT(old);
         source[0] ^= 0x80;
-        updated = bind_snapshot(work[0].list, source, SOURCE_BYTES);
-        EXPECT(updated != old && device->transient_ptr[updated] != device->transient_ptr[old]);
-        EXPECT(!memcmp(device->transient_ptr + updated, source, SOURCE_BYTES));
+        va = bind_snapshot(work[0].list, source, SOURCE_BYTES);
+        updated = snapshot_data(work[0].list, va, SOURCE_BYTES, &resource, &offset);
+        EXPECT(updated && updated != old && updated[0] != old[0]);
+        EXPECT(!memcmp(updated, source, SOURCE_BYTES));
         EXPECT(VirtualProtect(source + SOURCE_BYTES - sizeof(zeros), sizeof(zeros), PAGE_NOACCESS, &protect));
-        partial = bind_snapshot(work[0].list, source, SOURCE_BYTES);
-        EXPECT(!memcmp(device->transient_ptr + partial, source, SOURCE_BYTES - sizeof(zeros)));
-        EXPECT(!memcmp(device->transient_ptr + partial + SOURCE_BYTES - sizeof(zeros), zeros, sizeof(zeros)));
+        partial = snapshot_data(work[0].list, bind_snapshot(work[0].list, source, SOURCE_BYTES), SOURCE_BYTES,
+                &resource, &offset);
+        EXPECT(partial && !memcmp(partial, source, SOURCE_BYTES - sizeof(zeros)));
+        EXPECT(!memcmp(partial + SOURCE_BYTES - sizeof(zeros), zeros, sizeof(zeros)));
         EXPECT(VirtualProtect(source + SOURCE_BYTES - sizeof(zeros), sizeof(zeros), protect, &protect));
-        if (read_snapshot(dll, work[0].list, source, updated)) return 3;
+        if (owned)
+        {
+            struct xs_cmd_list *list = work[0].list;
+            D3D12_INDEX_BUFFER_VIEW view = {(UINT_PTR)source + 16, SOURCE_BYTES - 16, DXGI_FORMAT_R32_UINT};
+            const BYTE *indexed;
+
+            METHOD(list, 47, bind_index_fn)(list, &view);
+            indexed = snapshot_data(list, list->alloc->ia_snapshot.va, view.SizeInBytes, &resource, &offset);
+            EXPECT(list->host_ib_set && list->alloc->ia_snapshot.source == view.BufferLocation);
+            EXPECT(indexed && !memcmp(indexed, source + 16, view.SizeInBytes));
+            /* Force the shared ring through all quarters before the old upload
+             * is first submitted. Each allocation dirties only a small page. */
+            for (i = 0; i < 4; ++i)
+            {
+                UINT64 quarter = device->transient_head / (device->transient_size / 4);
+
+                device->transient_head = (quarter + 1) * (device->transient_size / 4) - 256;
+                data[0]++;
+                EXPECT(bind_snapshot(work[0].list, data, 512));
+            }
+            EXPECT(!memcmp(updated, source, SOURCE_BYTES));
+        }
+        if (read_snapshot(dll, work[0].list, source, va)) return 3;
+        if (owned)
+        {
+            struct xs_cmd_list *list = work[0].list;
+            const BYTE *replacement;
+
+            source[0] ^= 0x40;
+            CHECK(METHOD(list, 10, reset_fn)(list, allocators[0], NULL));
+            EXPECT(bind_snapshot(list, source, SOURCE_BYTES) != va);
+            EXPECT(updated[0] != source[0]);
+            CHECK(METHOD(list, 9, close_fn)(list));
+            CHECK(METHOD(allocators[0], 8, close_fn)(allocators[0]));
+            CHECK(METHOD(list, 10, reset_fn)(list, allocators[0], NULL));
+            va = bind_snapshot(list, source, SOURCE_BYTES);
+            EXPECT(va == work[0].addresses[0]);
+            replacement = snapshot_data(list, va, SOURCE_BYTES, &resource, &offset);
+            EXPECT(replacement && !memcmp(replacement, source, SOURCE_BYTES));
+            puts("The command allocator reused its upload pages after reset.");
+        }
     }
 
     for (i = 0; i < num_workers; ++i)

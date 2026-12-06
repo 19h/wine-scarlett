@@ -2527,21 +2527,105 @@ static struct xs_resource *xs_find_or_create_raw_va(struct xs_device *dev,
     return xs_va_lookup(dev, va, offset);
 }
 
-/* Title memory that no host buffer stands for: a snapshot of this moment, or (mirror: the buffers behind descriptor
- * heap slots) the shared slot of the range, see "Mirror slots". */
-static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_title_bytes(struct xs_device *dev, bool mirror,
+typedef SIZE_T (*xs_uav_clean_prefix_fn)(const BYTE *, const BYTE *, SIZE_T);
+static xs_uav_clean_prefix_fn xs_uav_full_scan_prefix(void);
+static inline bool xs_shadow_equal(const BYTE *a, const BYTE *b, SIZE_T size, SIZE_T *prefix);
+
+/* A raw IA view records an immutable snapshot. Keep the upload
+ * with the allocator across list cuts, delayed submits and replay. */
+static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_ia_bytes(struct xs_cmd_alloc *alloc, const void *src, UINT size)
+{
+    struct xs_ia_snapshot *snapshot = &alloc->ia_snapshot;
+    UINT_PTR delta = (UINT_PTR)src - snapshot->source;
+    UINT readable = readable_bytes_at(src, size);
+    D3D12_GPU_VIRTUAL_ADDRESS va;
+    volatile bool copied = true;
+    BYTE *upload, *data;
+
+    /* Check overlapping views against a CPU copy. Reading mapped upload
+     * memory can be expensive on discrete GPUs. Preserve IA alignment and
+     * require the same readable prefix and zero tail for a shared slice. */
+    if (delta < snapshot->size && !(delta & 15) && size <= snapshot->size - delta
+            && readable == (delta < snapshot->readable ? min(size, snapshot->readable - delta) : 0))
+    {
+        xs_uav_clean_prefix_fn clean_prefix = xs_uav_full_scan_prefix();
+        volatile bool equal = false;
+
+        __TRY
+        {
+            if (!readable) equal = true;
+            else if (clean_prefix) equal = clean_prefix(src, snapshot->data + delta, readable) == readable;
+            else equal = xs_shadow_equal(src, snapshot->data + delta, readable, NULL);
+        }
+        __EXCEPT_PAGE_FAULT
+        {
+        }
+        __ENDTRY
+        if (equal) return snapshot->va + delta;
+    }
+
+    if (readable > snapshot->capacity)
+    {
+        UINT capacity = (readable + 65535) & ~65535u;
+
+        if (snapshot->data)
+            data = HeapReAlloc(GetProcessHeap(), 0, snapshot->data, capacity);
+        else
+            data = HeapAlloc(GetProcessHeap(), 0, capacity);
+        if (!data) return 0;
+        snapshot->data = data;
+        snapshot->capacity = capacity;
+    }
+    if (!(upload = xs_cmd_alloc_indirect_upload(alloc, size, 1024 * 1024, &va, NULL, NULL))) return 0;
+
+    __TRY
+    {
+        if (readable) memcpy(snapshot->data, src, readable);
+    }
+    __EXCEPT_PAGE_FAULT
+    {
+        copied = false;
+    }
+    __ENDTRY
+    if (!copied)
+    {
+        snapshot->size = 0;
+        memset(upload, 0, size);
+        return va;
+    }
+    /* Publish the same bytes used to certify future overlaps. */
+    if (readable) memcpy(upload, snapshot->data, readable);
+    if (readable < size) memset(upload + readable, 0, size - readable);
+    snapshot->source = (UINT_PTR)src;
+    snapshot->va = va;
+    snapshot->size = size;
+    snapshot->readable = readable;
+    return va;
+}
+
+/* Raw memory can need an immutable IA snapshot, a transient root binding,
+ * or a mirror behind a descriptor slot. */
+static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_title_bytes(struct xs_device *dev, struct xs_cmd_alloc *alloc, bool mirror,
         D3D12_GPU_VIRTUAL_ADDRESS key_va, const void *src_ptr, UINT64 byte_size)
 {
+    if (alloc && byte_size >= XS_STAGE_LARGE_SNAPSHOT && byte_size <= 8 * 1024 * 1024 && !xs_stage_check_mode())
+    {
+        LONG64 ft0 = xs_stage_timing_begin();
+        D3D12_GPU_VIRTUAL_ADDRESS va = xs_stage_ia_bytes(alloc, src_ptr, byte_size);
+
+        xs_ft_sample_end(XS_FT_STAGE, ft0);
+        if (va) return va;
+    }
     return mirror ? xs_stage_mirror(dev, key_va, src_ptr, byte_size)
             : xs_stage_va_to_transient_ring(dev, key_va, src_ptr, byte_size);
 }
 
 static D3D12_GPU_VIRTUAL_ADDRESS xs_resolve_buffer_va(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
-        struct xs_resource *res, UINT64 off, UINT64 byte_size, bool mirror, struct xs_resource **native_res,
-        UINT64 *native_offset);
+        struct xs_resource *res, UINT64 off, UINT64 byte_size, struct xs_cmd_alloc *alloc, bool mirror,
+        struct xs_resource **native_res, UINT64 *native_offset);
 
 static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized_i(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
-        UINT64 byte_size, bool mirror, struct xs_resource **native_res, UINT64 *native_offset)
+        UINT64 byte_size, struct xs_cmd_alloc *alloc, bool mirror, struct xs_resource **native_res, UINT64 *native_offset)
 {
     struct xs_resource *res;
     UINT64 off = 0;
@@ -2549,19 +2633,19 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized_i(struct xs_device *dev, D3
     if (!xbox_va || !dev) return 0;
     if (xbox_va == dev->m_NullConstantBufferAddress) return xbox_va;
     res = xs_va_lookup(dev, xbox_va, &off);
-    return xs_resolve_buffer_va(dev, xbox_va, res, off, byte_size, mirror, native_res, native_offset);
+    return xs_resolve_buffer_va(dev, xbox_va, res, off, byte_size, alloc, mirror, native_res, native_offset);
 }
 
-D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size)
+D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_ia(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size)
 {
-    return xs_va_to_host_sized_i(dev, xbox_va, byte_size, false, NULL, NULL);
+    return xs_va_to_host_sized_i(cl->dev, xbox_va, byte_size, cl->alloc, false, NULL, NULL);
 }
 
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized_mirror(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
         UINT64 byte_size, struct xs_resource **native_res, UINT64 *native_offset)
 {
     *native_res = NULL;
-    return xs_va_to_host_sized_i(dev, xbox_va, byte_size, true, native_res, native_offset);
+    return xs_va_to_host_sized_i(dev, xbox_va, byte_size, NULL, true, native_res, native_offset);
 }
 
 bool xs_placed_buffer_needs_mirror(const struct xs_resource *res,
@@ -2577,8 +2661,8 @@ bool xs_placed_buffer_needs_mirror(const struct xs_resource *res,
 }
 
 static D3D12_GPU_VIRTUAL_ADDRESS xs_resolve_buffer_va(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
-        struct xs_resource *res, UINT64 off, UINT64 byte_size, bool mirror, struct xs_resource **native_res,
-        UINT64 *native_offset)
+        struct xs_resource *res, UINT64 off, UINT64 byte_size, struct xs_cmd_alloc *alloc, bool mirror,
+        struct xs_resource **native_res, UINT64 *native_offset)
 {
     /* The host buffer stands for the first desc.Width bytes of the resource's address range only. An address past
      * it has no host bytes: host_va + off would point outside the buffer (an index buffer bound that way made the
@@ -2598,13 +2682,13 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_resolve_buffer_va(struct xs_device *dev, D3D
         /* An address-based SRV can extend across the end of an overlapping placed buffer.
          * Mirror its complete readable XMem range when the host buffer cannot contain it. */
         if (mirror && xs_placed_buffer_needs_mirror(res, xbox_va, byte_size))
-            return xs_stage_title_bytes(dev, true, xbox_va, (const BYTE *)res->cpu_ptr + off, byte_size);
+            return xs_stage_mirror(dev, xbox_va, (const BYTE *)res->cpu_ptr + off, byte_size);
         /* Placed DEFAULT/UAV buffers with uav_buf_shadow are synced directly into res->host_res
          * at 64B cache-line granularity before every GPU submit (preserving GPU UAV writes!). */
         if (res->is_placed_x && res->cpu_ptr && !res->mapped_upload_ptr && !res->uav_buf_shadow && !res->sparse
                 && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
         {
-            return xs_stage_title_bytes(dev, mirror, xbox_va, (const BYTE *)res->cpu_ptr + off, byte_size);
+            return xs_stage_title_bytes(dev, alloc, mirror, xbox_va, (const BYTE *)res->cpu_ptr + off, byte_size);
         }
         if (res->is_placed_x && res->mapped_upload_ptr && res->cpu_ptr
                 && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && off < res->desc.Width)
@@ -2626,7 +2710,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_resolve_buffer_va(struct xs_device *dev, D3D
         return res->host_va + off;
     }
 
-    return xs_stage_title_bytes(dev, mirror, xbox_va, (const void *)(ULONG_PTR)xbox_va, byte_size);
+    return xs_stage_title_bytes(dev, alloc, mirror, xbox_va, (const void *)(ULONG_PTR)xbox_va, byte_size);
 }
 
 /* A Scarlett CBV is 16-byte aligned. Use a host buffer at its supported
@@ -2720,7 +2804,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_i(struct xs_device *dev, D3D1
             UINT64 sz = byte_size ? byte_size : 65536;
             if (rem && sz > rem) sz = rem;
             if (sz > 65536) sz = 65536;
-            return xs_stage_title_bytes(dev, mirror, xbox_va, (const BYTE *)res->cpu_ptr + off, sz);
+            return xs_stage_title_bytes(dev, NULL, mirror, xbox_va, (const BYTE *)res->cpu_ptr + off, sz);
         }
         if (res->mapped_upload_ptr && off < res->desc.Width)
         {
@@ -2728,7 +2812,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_i(struct xs_device *dev, D3D1
             UINT64 sz = byte_size ? byte_size : 65536;
             if (sz > rem) sz = rem;
             if (sz > 65536) sz = 65536;
-            return xs_stage_title_bytes(dev, mirror, xbox_va, (const BYTE *)res->mapped_upload_ptr + off, sz);
+            return xs_stage_title_bytes(dev, NULL, mirror, xbox_va, (const BYTE *)res->mapped_upload_ptr + off, sz);
         }
     }
 
@@ -2739,12 +2823,12 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_i(struct xs_device *dev, D3D1
             TRACE("Unaligned raw Scarlett CBV #%ld va=%#I64x sz=%I64u -> staging 256B-aligned\n",
                     (long)s_unaligned_raw_cbv, xbox_va, byte_size);
     }
-    return xs_stage_title_bytes(dev, mirror, xbox_va, (const void *)(ULONG_PTR)xbox_va, byte_size ? byte_size : 65536);
+    return xs_stage_title_bytes(dev, NULL, mirror, xbox_va, (const void *)(ULONG_PTR)xbox_va, byte_size ? byte_size : 65536);
 }
 
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va)
 {
-    return xs_va_to_host_sized(dev, xbox_va, 0);
+    return xs_va_to_host_sized_i(dev, xbox_va, 0, NULL, false, NULL, NULL);
 }
 
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_root_view(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, bool writable)
@@ -2758,7 +2842,7 @@ D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_root_view(struct xs_device *dev, D3D12_G
             && (res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || off < res->desc.Width))
         return res->host_va + off;
     if (xbox_va == dev->m_NullConstantBufferAddress) return xbox_va;
-    return xs_resolve_buffer_va(dev, xbox_va, res, off, writable ? 65536 : 0, false, NULL, NULL);
+    return xs_resolve_buffer_va(dev, xbox_va, res, off, writable ? 65536 : 0, NULL, false, NULL, NULL);
 }
 
 /* Sampled checksums miss isolated writes in vertex and index data. Hash every
@@ -4503,8 +4587,6 @@ static inline bool xs_shadow_equal(const BYTE *a, const BYTE *b, SIZE_T size, SI
     if (prefix) *prefix = total - size;
     return !size || !memcmp(a, b, size);
 }
-
-typedef SIZE_T (*xs_uav_clean_prefix_fn)(const BYTE *, const BYTE *, SIZE_T);
 
 #if defined(__x86_64__) && !defined(__arm64ec__)
 /* The full-scan path often compares several MiB with only a few dirty

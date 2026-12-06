@@ -1234,6 +1234,7 @@ struct xs_root_sig
     ID3D12RootSignature        *compute_batch_rs;
     UINT                       compute_batch_dwords;
     bool                       compute_batch_cbv;
+    UINT16                     compute_batch_max_records;
 };
 
 struct xs_shader_blob

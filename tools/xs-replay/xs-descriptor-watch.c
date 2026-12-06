@@ -854,9 +854,10 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     const bool interleaved_gap = !strcmp(mode, "--placed-interleaved-gap-churn");
     const bool interleaved_residency = !strcmp(mode, "--placed-interleaved-residency-churn");
     const bool interleaved_membership = !strcmp(mode, "--placed-interleaved-membership-churn");
+    const bool changing_count = !strcmp(mode, "--placed-changing-count");
     const bool layout_overlap = !strcmp(mode, "--placed-layout-burst-overlap");
     const bool layout_burst = layout_overlap || !strcmp(mode, "--placed-layout-burst");
-    const bool interleaved = interleaved_gap || interleaved_residency || interleaved_membership
+    const bool interleaved = interleaved_gap || interleaved_residency || interleaved_membership || changing_count
             || !strcmp(mode, "--placed-interleaved");
     const bool gap_churn = interleaved_gap || !strcmp(mode, "--placed-gap-churn");
     const bool residency_churn = layout_overlap || interleaved_residency || !strcmp(mode, "--placed-residency-churn");
@@ -1019,9 +1020,15 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
         if (resource_churn)
             CHECK(METHOD(device, 27, committed_fn)(device, &upload, 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
                     NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&unrelated));
-        if (interleaved_membership)
-            CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)(data + count * stride), &desc, D3D12_RESOURCE_STATE_COMMON,
-                    NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&unrelated));
+        if (interleaved_membership || (changing_count && (i & 1)))
+        {
+            /* Alternate an appended buffer with a view that sorts into a
+             * complete group. Only the latter should disturb earlier groups. */
+            UINT index = changing_count && (i & 2) ? count / 2 - 1 : count;
+
+            CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)(data + index * stride), &desc,
+                    D3D12_RESOURCE_STATE_COMMON, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&unrelated));
+        }
         if (publish)
             for (j = 0; j < count; ++j)
                 *(UINT32 *)(data + j * stride + (small_shadows ? resources[j]->desc.Width - sizeof(*actual) : 0))
@@ -1077,6 +1084,7 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     printf("%u %splaced buffers, %.3f ms/submit%s", count + overlapping, interleaved ? "interleaved " : "",
             1000.0 * ticks / frequency.QuadPart / MEASURED,
             resource_churn ? " with resource churn" : interleaved_membership ? " with membership churn"
+            : changing_count ? " with changing membership count"
             : layout_overlap ? " with overlapping layout churn and journal wrap"
             : layout_burst ? " with disjoint layout churn and journal wrap"
             : protection_churn ? " with protection churn"
@@ -1367,6 +1375,7 @@ int main(int argc, char **argv)
             || !strcmp(argv[1], "--placed-covered-churn") || !strcmp(argv[1], "--placed-residency-churn")
             || !strcmp(argv[1], "--placed-interleaved-gap-churn") || !strcmp(argv[1], "--placed-interleaved-residency-churn")
             || !strcmp(argv[1], "--placed-interleaved-membership-churn") || !strcmp(argv[1], "--placed-interleaved")
+            || !strcmp(argv[1], "--placed-changing-count")
             || !strcmp(argv[1], "--placed-overlapping") || !strcmp(argv[1], "--placed-fragmented")
             || !strcmp(argv[1], "--placed-small-shadows") || !strcmp(argv[1], "--placed-snapshot-retire")
             || !strcmp(argv[1], "--placed-separated") || !strcmp(argv[1], "--placed-separated-dense")

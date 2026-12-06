@@ -440,6 +440,7 @@ struct spv_ctx
     bool   ever_modifies_exec;
     bool   exec_init_partial;
     bool   bb_cache_active;
+    UINT32 bb_cache_generation;
     UINT32 bb_lane_id;
     UINT32 bb_exec_b[2];
     bool track_exec_constants;
@@ -522,6 +523,7 @@ struct spv_ctx
     struct spv_table_slot
     {
         UINT32 table, offset, id, code, meta_id, meta_code;
+        UINT32 meta_local, meta_generation;
     } table_slots[MAX_FIXED_TABLE_SLOTS];
     struct
     {
@@ -1107,6 +1109,7 @@ static UINT32 copy_desc_idx_var(struct spv_ctx *c, UINT32 dst, UINT32 src)
 
 static void bb_cache_reset(struct spv_ctx *c)
 {
+    ++c->bb_cache_generation;
     memset(c->bb_s_id, 0, sizeof(c->bb_s_id));
     memset(c->bb_s_f32, 0, sizeof(c->bb_s_f32));
     memset(c->bb_s_dirty, 0, sizeof(c->bb_s_dirty));
@@ -5491,14 +5494,22 @@ static UINT32 emit_fixed_slot_metadata(struct spv_ctx *c, UINT32 index)
         if (slot->id != index) continue;
         if (slot->meta_id)
         {
+            if (c->bb_cache_active && slot->meta_generation == c->bb_cache_generation)
+                return slot->meta_local;
             c->table_slot_code[slot->code].shared = true;
             c->table_slot_code[slot->meta_code].shared = true;
-            return slot->meta_id;
+            /* Keep each block's consumers on a local SSA value. A shared
+             * metadata result can otherwise feed thousands of operations. */
+            slot->meta_local = emit_unop(c, SpvOpCopyObject, c->t_u32, slot->meta_id);
         }
-        start = c->sec_body.count;
-        slot->meta_id = emit_heap_metadata(c, index);
-        slot->meta_code = record_table_slot_code(c, start, false);
-        return slot->meta_id;
+        else
+        {
+            start = c->sec_body.count;
+            slot->meta_id = slot->meta_local = emit_heap_metadata(c, index);
+            slot->meta_code = record_table_slot_code(c, start, false);
+        }
+        slot->meta_generation = c->bb_cache_active ? c->bb_cache_generation : 0;
+        return slot->meta_local;
     }
     return emit_heap_metadata(c, index);
 }

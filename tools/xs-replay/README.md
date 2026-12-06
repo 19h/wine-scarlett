@@ -28,6 +28,8 @@ count and draw records from upload pages retained by the command allocator.
 The host backend publishes all views for a batch together at the next mesh
 bind or when closing the list. Draws with different root offsets can share
 a whole-resource view where the host's texel buffer limits permit it.
+Draw records grow within the allocator page. The host draw-count limit
+and the number of available root views bound each group independently.
 Graphics state changes and ordering commands end the group. The option
 requires native mutable descriptor heaps, mesh shaders with draw parameters,
 and indirect count support. It remains opt-in pending native timing.
@@ -40,15 +42,17 @@ use `--guest-records` for the counted pair. Pass the counted mesh and pixel modu
 changes the scissor between draws. `--guest-control` takes the same arguments
 and runs with `XS_EI_BATCH=1 XS_EI_WINDOW=0` and merge disabled. Each mode
 checks fenced readbacks after changing a source argument on resubmission.
-`--guest-full` uses the same arguments as `--guest` and checks draws on both
-sides of the 64-record boundary. To measure just descriptor recording and
+`--guest-full` uses the same arguments as `--guest` and checks 65 draws.
+`--guest-wide` checks the clamp table boundary with 257 draws, and
+`--guest-unique-views` checks the descriptor limit with 65 distinct root views.
+To measure just descriptor recording and
 publication, pass the two modules from the default translator mode followed
 by `--time-views`. This times recording and closing lists with 64 batches
 of 64 views each, without submitting them or timing allocator resets.
 `--time-guest` takes the same arguments as `--guest` and measures guest
 recording and close without submitting the list. `--guest-offset-views`
 checks two root offsets in one buffer. `--guest-offset-view-oob` reads past
-the second root's tail. `--time-guest-offset-views` times 64 offsets per batch.
+the second root's tail. `--time-guest-offset-views` cycles through 64 root offsets.
 `--time-guest-offset-fence` submits every recorded draw and measures fence time.
 `--guest-fallback`
 follows a counted group with a direct mesh draw using partial constant

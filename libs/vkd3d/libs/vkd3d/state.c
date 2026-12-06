@@ -2006,6 +2006,13 @@ HRESULT vkd3d_create_compute_root_signature(ID3D12Device *iface,
     return S_OK;
 }
 
+UINT vkd3d_get_mesh_batch_draw_limit(ID3D12Device *iface)
+{
+    const struct d3d12_device *device = unsafe_impl_from_ID3D12Device9((ID3D12Device9 *)iface);
+
+    return device && device->vk_info.mesh_batch ? device->vk_info.device_limits.maxDrawIndirectCount : 0;
+}
+
 HRESULT vkd3d_create_mesh_batch_root_signature(ID3D12Device *iface,
         const D3D12_ROOT_SIGNATURE_DESC *desc, ID3D12RootSignature **signature, UINT *set_index)
 {

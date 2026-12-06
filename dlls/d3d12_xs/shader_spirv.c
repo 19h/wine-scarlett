@@ -12228,8 +12228,112 @@ static bool uses_lane_local_fp(const struct xs_gfx10_inst *in)
             || op == 0x2bu || op == 0x2cu;
 }
 
+static UINT32 emit_exec_buffer_run(struct spv_ctx *c, const struct xs_gfx10_inst *in, UINT32 remaining)
+{
+    UINT32 types[MAX_VGPRS] = {0}, before[MAX_VGPRS], after[MAX_VGPRS];
+    UINT32 i, j, end, fp_count = 0, exec, active, inactive, active_end, merge, first_id, buffer_count;
+    const struct sgpr_prov *prov;
+
+    if (in->enc != GFX10_ENC_MUBUF || in->op != 0x0eu || !in->idxen || in->offen || (in->offset & 15)
+            || (in->soffset != 128u && in->soffset != GFX10_OP_NULL) || in->sbase >= MAX_SGPRS
+            || !can_group_buffer_rows(in, remaining)) return 0;
+    prov = &c->prov[in->sbase];
+    if (prov->has_addr_offset || (prov->kind != PROV_HEAP_SRV && (prov->kind != PROV_DESC_TABLE
+            || resolve_table_desc_kind_impl(c, prov->root_slot, prov->static_offset_descs, true) != PROV_HEAP_SRV)))
+        return 0;
+
+    for (i = 0; i < 3; ++i)
+    {
+        if (in[i].vdata + 4u > MAX_VGPRS) return 0;
+        for (j = 0; j < 4; ++j) types[in[i].vdata + j] = c->t_u32;
+    }
+    for (end = 3; end < remaining; ++end)
+    {
+        if (uses_lane_local_fp(&in[end]) && (UINT32)(in[end].dst - GFX10_OP_VGPR0) < MAX_VGPRS)
+        {
+            types[in[end].dst - GFX10_OP_VGPR0] = c->t_f32;
+            ++fp_count;
+        }
+        else if (in[end].enc != GFX10_ENC_SOPP || in[end].op != 0x0cu) break; /* s_waitcnt */
+    }
+    if (fp_count < 8 || (exec = load_exec_bool(c)) == c->c_true) return 0;
+
+    /* Each instruction is lane-local and leaves EXEC unchanged. Only
+     * the VGPRs written by the active branch need a merge value. */
+    flush_fp_masks(c);
+    for (i = 0; i < MAX_VGPRS; ++i)
+        if (types[i]) before[i] = types[i] == c->t_u32 ? rd_v_u32(c, i) : rd_v_f32(c, i);
+    first_id = c->next_id;
+    buffer_count = c->bb_buf_cache_cnt;
+    active = alloc_id(c);
+    inactive = alloc_id(c);
+    active_end = alloc_id(c);
+    merge = alloc_id(c);
+    spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
+    spv_put(&c->sec_body, merge); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
+    spv_op(&c->sec_body, SpvOpBranchConditional, 4);
+    spv_put(&c->sec_body, exec); spv_put(&c->sec_body, active); spv_put(&c->sec_body, inactive);
+    spv_op(&c->sec_body, SpvOpLabel, 2);
+    spv_put(&c->sec_body, active);
+    c->bb_exec_b[0] = c->c_true;
+    for (i = 0; i < end; ) i += emit_inst_one(c, &in[i], end - i);
+    for (i = 0; i < MAX_VGPRS; ++i)
+        if (types[i]) after[i] = types[i] == c->t_u32 ? rd_v_u32(c, i) : rd_v_f32(c, i);
+    /* A buffer helper can emit its own control flow. End the active
+     * region at a known predecessor of the merge. */
+    spv_op(&c->sec_body, SpvOpBranch, 2);
+    spv_put(&c->sec_body, active_end);
+    spv_op(&c->sec_body, SpvOpLabel, 2);
+    spv_put(&c->sec_body, active_end);
+    spv_op(&c->sec_body, SpvOpBranch, 2);
+    spv_put(&c->sec_body, merge);
+    spv_op(&c->sec_body, SpvOpLabel, 2);
+    spv_put(&c->sec_body, inactive);
+    spv_op(&c->sec_body, SpvOpBranch, 2);
+    spv_put(&c->sec_body, merge);
+    spv_op(&c->sec_body, SpvOpLabel, 2);
+    spv_put(&c->sec_body, merge);
+
+    /* Retain dominating values. Loads and casts first cached in the
+     * active branch must be created again when read after the merge. */
+    for (i = 0; i < MAX_SGPRS; ++i)
+    {
+        if (c->bb_s_id[i] >= first_id) c->bb_s_id[i] = 0;
+        if (c->bb_s_f32[i] >= first_id) c->bb_s_f32[i] = 0;
+    }
+    if (c->bb_lane_id >= first_id) c->bb_lane_id = 0;
+    c->bb_buf_cache_cnt = buffer_count;
+    ++c->bb_cache_generation;
+    c->bb_exec_b[0] = exec;
+    for (i = 0; i < MAX_VGPRS; ++i)
+    {
+        if (types[i])
+        {
+            UINT32 value = alloc_id(c);
+
+            spv_op(&c->sec_body, SpvOpPhi, 7);
+            spv_put(&c->sec_body, types[i]); spv_put(&c->sec_body, value);
+            spv_put(&c->sec_body, after[i]); spv_put(&c->sec_body, active_end);
+            spv_put(&c->sec_body, before[i]); spv_put(&c->sec_body, inactive);
+            if (types[i] == c->t_u32) wr_v_u32_unmasked(c, i, value);
+            else wr_v_f32_unmasked(c, i, value);
+        }
+        else
+        {
+            if (c->bb_v_id[0][i] >= first_id) c->bb_v_id[0][i] = 0;
+            if (c->bb_v_f32[0][i] >= first_id) c->bb_v_f32[0][i] = 0;
+        }
+    }
+    return end;
+}
+
 static UINT32 emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in, UINT32 remaining)
 {
+    UINT32 count;
+
+    if ((c->a8_rt_mask & XS_SHADER_BUFFER_EXEC_GUARD) && c->prog->stage == XS_STAGE_CS && c->bb_cache_active
+            && !c->w64_folded && !c->diag_on && (count = emit_exec_buffer_run(c, in, remaining)))
+        return count;
     if (c->prog->stage == XS_STAGE_CS && c->bb_cache_active && !c->w64_folded && !c->diag_on
             && uses_lane_local_fp(in))
     {

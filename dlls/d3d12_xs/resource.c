@@ -4976,12 +4976,23 @@ static struct xs_watch_plan *xs_query_watch_plan(struct xs_device *dev, xs_direc
         dev->watch_plan = plan;
     }
 
-    /* Group state follows the active slice area, inside the reserved output
-     * storage. A count change moves that boundary and resets every group. */
+    /* Group state follows the active slices. A count change moves that
+     * boundary, but complete groups still have the same slice offsets. */
     groups = (struct gameos_watch_group *)(plan->slices + (SIZE_T)3 * count);
     grouped = count >= 4 * GAMEOS_WATCH_GROUP_SIZE && !ReadAcquire(&grouped_unsupported);
     changed = plan->count != count || plan->grouped != grouped;
-    if (grouped && changed) memset(groups, 0, groups_size);
+    if (grouped && changed)
+    {
+        SIZE_T complete = plan->grouped ? min(count, plan->count) / GAMEOS_WATCH_GROUP_SIZE : 0;
+
+        if (complete)
+        {
+            const struct gameos_watch_group *old_groups
+                    = (const struct gameos_watch_group *)(plan->slices + (SIZE_T)3 * plan->count);
+            memmove(groups, old_groups, complete * sizeof(*groups));
+        }
+        memset(groups + complete, 0, groups_size - complete * sizeof(*groups));
+    }
     /* The generation catches resources replaced at the same address. The
      * snapshot can also skip an object whose last reference is being released. */
     if (changed || plan->buffer_generation != buffer_generation || memcmp(plan->resources, bufs, count * sizeof(*bufs)))

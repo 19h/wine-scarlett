@@ -1756,6 +1756,19 @@ struct xs_resource *xs_va_lookup(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRES
 bool xs_va_compare_history(const struct xs_device *dev, const struct xs_va_range *range,
         UINT64 previous, UINT64 current);
 
+static inline bool xs_va_region_unchanged(const struct xs_device *dev, UINT64 va, UINT64 previous, UINT64 current)
+{
+    const struct xs_va_history *history = &dev->va_history;
+    UINT32 region = (va >> XS_VA_REGION_SHIFT) % XS_VA_REGION_COUNT;
+
+    if ((current & 1) || current <= previous
+            || __atomic_load_n(&history->regions[region], __ATOMIC_RELAXED) > previous
+            || __atomic_load_n(&history->wide_change, __ATOMIC_RELAXED) > previous)
+        return false;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return current == ReadNoFence64(&dev->va_index.change);
+}
+
 static inline bool xs_va_range_unchanged(const struct xs_device *dev, const struct xs_va_range *range,
         UINT64 previous, UINT64 current)
 {

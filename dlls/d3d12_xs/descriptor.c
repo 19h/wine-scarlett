@@ -1360,6 +1360,27 @@ static bool xs_desc_has_sparse_srv(const struct xs_desc_entry *entry)
             && entry->staged_host_va == res->host_va + offset;
 }
 
+/* A certified inline descriptor occupies one registered host buffer and
+ * needs no CPU staging. Its backing is selected at the first guest byte. */
+static inline bool xs_desc_reuse_native_buffer(const struct xs_device *dev, struct xs_desc_entry *entry)
+{
+    UINT32 previous = entry->native_buffer_va_generation;
+    UINT64 current = ReadAcquire64(&dev->va_index.change);
+
+    if (previous == current) return true;
+    if (current > UINT_MAX || current < previous || (current & 1)) return false;
+    if (!xs_va_region_unchanged(dev, entry->gpu_va, previous, current))
+    {
+        const struct xs_va_range address = {entry->gpu_va, entry->gpu_va};
+
+        /* Nearby allocations can share a region. Bound the exact test
+         * to a single registration and removal before resolving again. */
+        if (current - previous > 4 || !xs_va_compare_history(dev, &address, previous, current)) return false;
+    }
+    entry->native_buffer_va_generation = current;
+    return true;
+}
+
 static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_heap *dst_heap, UINT32 idx,
         const UINT32 *dw, bool restage_live, UINT32 host_idx, bool *immutable_texture)
 {
@@ -1407,7 +1428,7 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
         {
             if (de->native_buffer_va_generation)
             {
-                if (de->native_buffer_va_generation == ReadAcquire64(&dev->va_index.change)) return;
+                if (xs_desc_reuse_native_buffer(dev, de)) return;
             }
             else if (!restage_live && !persistent) return;
             if (de->res && de->res->sparse) return;
@@ -1522,7 +1543,7 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
 
         if (same && de->native_buffer_va_generation && de->staged_host_idx == host_idx
                 && cur_pool_gen && de->staged_pool_gen == cur_pool_gen
-                && de->native_buffer_va_generation == ReadAcquire64(&dev->va_index.change)) return;
+                && xs_desc_reuse_native_buffer(dev, de)) return;
         if (same_cbv && !restage_live && !de->native_buffer_va_generation)
             return;
         if (cbv_va && cbv_sz)

@@ -1351,8 +1351,9 @@ static bool xs_sparse_upload_pages(struct xs_device *dev, ID3D12GraphicsCommandL
 
 struct xs_sparse_upload_diff
 {
-    UINT32 run_count, packed_size;
-    struct xs_sparse_upload_run runs[128];
+    UINT32 run_count, packed_size, run_capacity;
+    struct xs_sparse_upload_run *runs;
+    struct xs_sparse_upload_run inline_runs[128];
     BYTE snapshot[XS_SPARSE_TILE];
 };
 
@@ -1369,6 +1370,25 @@ struct xs_sparse_upload_jobs
     LONG next;
     UINT32 count, bytes;
 };
+
+static bool xs_sparse_grow_upload_runs(struct xs_sparse_upload_diff *diff)
+{
+    struct xs_sparse_upload_run *runs;
+    UINT32 capacity = min(diff->run_capacity * 2, XS_SPARSE_TILE / 2);
+    SIZE_T size = (SIZE_T)capacity * sizeof(*runs);
+
+    /* A tile has at most one run per pair of changed and clean bytes. */
+    if (capacity == diff->run_capacity) return false;
+    if (diff->runs == diff->inline_runs)
+    {
+        if (!(runs = HeapAlloc(GetProcessHeap(), 0, size))) return false;
+        memcpy(runs, diff->inline_runs, sizeof(diff->inline_runs));
+    }
+    else if (!(runs = HeapReAlloc(GetProcessHeap(), 0, diff->runs, size))) return false;
+    diff->runs = runs;
+    diff->run_capacity = capacity;
+    return true;
+}
 
 static void CALLBACK xs_sparse_compare_uploads(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
 {
@@ -1390,6 +1410,11 @@ static void CALLBACK xs_sparse_compare_uploads(PTP_CALLBACK_INSTANCE instance, v
         }
         diff->run_count = 0;
         diff->packed_size = 0;
+        if (!diff->runs)
+        {
+            diff->runs = diff->inline_runs;
+            diff->run_capacity = ARRAY_SIZE(diff->inline_runs);
+        }
         while (pages)
         {
             UINT32 offset, size = xs_sparse_next_page_run(&pages, &offset);
@@ -1400,7 +1425,7 @@ static void CALLBACK xs_sparse_compare_uploads(PTP_CALLBACK_INSTANCE instance, v
             memcpy(snapshot, source + offset, size);
             while ((start = xs_sparse_run_end(snapshot, shadow + offset, end, size, true)) < size)
             {
-                if (diff->run_count == ARRAY_SIZE(diff->runs))
+                if (diff->run_count == diff->run_capacity && !xs_sparse_grow_upload_runs(diff))
                 {
                     diff->run_count = ~0u;
                     pages = 0;
@@ -1534,7 +1559,8 @@ static bool xs_sparse_upload_tiles(struct xs_device *dev, ID3D12GraphicsCommandL
     if (jobs->count > 1 && jobs->bytes >= XS_SPARSE_PARALLEL_MIN_BYTES)
     {
         if (!state->upload_diffs)
-            state->upload_diffs = HeapAlloc(GetProcessHeap(), 0, sizeof(*state->upload_diffs) * ARRAY_SIZE(jobs->inputs));
+            state->upload_diffs = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                    sizeof(*state->upload_diffs) * ARRAY_SIZE(jobs->inputs));
         if (state->upload_diffs && !jobs->work)
             jobs->work = CreateThreadpoolWork(xs_sparse_compare_uploads, jobs, NULL);
         if ((parallel = jobs->work != NULL))
@@ -1745,7 +1771,18 @@ void xs_sparse_destroy(struct xs_device *dev)
     free(state->watch_coverage);
     free(state->watch_coverage_scratch);
     free(state->writes);
-    if (state->upload_diffs) HeapFree(GetProcessHeap(), 0, state->upload_diffs);
+    if (state->upload_diffs)
+    {
+        UINT32 i;
+
+        for (i = 0; i < XS_SPARSE_UPLOAD_TILES; ++i)
+        {
+            struct xs_sparse_upload_diff *diff = &state->upload_diffs[i];
+
+            if (diff->runs && diff->runs != diff->inline_runs) HeapFree(GetProcessHeap(), 0, diff->runs);
+        }
+        HeapFree(GetProcessHeap(), 0, state->upload_diffs);
+    }
     if (state->scatter_pipeline) ID3D12PipelineState_Release(state->scatter_pipeline);
     if (state->scatter_root) ID3D12RootSignature_Release(state->scatter_root);
     HeapFree(GetProcessHeap(), 0, state->frames);

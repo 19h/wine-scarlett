@@ -1,6 +1,9 @@
 #include "d3d12_xs_private.h"
 #include <stdio.h>
 
+DECLSPEC_IMPORT BOOL WINAPI AllocateUserPhysicalPages(HANDLE process, ULONG_PTR *count, ULONG_PTR *pages);
+DECLSPEC_IMPORT BOOL WINAPI FreeUserPhysicalPages(HANDLE process, ULONG_PTR *count, ULONG_PTR *pages);
+
 #define EXPECT(expr) do { if (!(expr)) { fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
 #define CHECK(expr) do { HRESULT hr = (expr); if (FAILED(hr)) { \
     fprintf(stderr, "line %d: %s returned %#lx\n", __LINE__, #expr, (unsigned long)hr); return 1; } } while (0)
@@ -35,6 +38,48 @@ typedef void (WINAPI *set_srv_fn)(void *, UINT, UINT64);
 typedef void (WINAPI *set_scissor_fn)(void *, UINT, const D3D12_RECT *);
 typedef void (WINAPI *indirect_fn)(void *, void *, UINT, void *, UINT64, void *, UINT64);
 typedef void (WINAPI *dispatch_mesh_fn)(void *, UINT, UINT, UINT);
+typedef HRESULT (WINAPI *guest_queue_fn)(void *, const D3D12_COMMAND_QUEUE_DESC *, REFIID, void **);
+typedef HRESULT (WINAPI *guest_fence_fn)(void *, UINT64, D3D12_FENCE_FLAGS, REFIID, void **);
+typedef void (WINAPI *guest_submit_fn)(void *, UINT, void **);
+typedef HRESULT (WINAPI *guest_signal_fn)(void *, void *, UINT64);
+typedef HRESULT (WINAPI *placed_fn)(void *, UINT64, const D3D12_RESOURCE_DESC *,
+        D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE *, REFIID, void **);
+
+enum { SPARSE_TILE_BYTES = 65536, SPARSE_MESH_DRAWS = 66 };
+
+struct sparse_mesh_root
+{
+    struct xs_resource *resource;
+    ULONG_PTR frames[2];
+    BYTE *data, *alias;
+};
+
+static int init_sparse_mesh_root(HMODULE xs, struct xs_device *device, struct sparse_mesh_root *root)
+{
+    const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = SPARSE_TILE_BYTES,
+            .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+            .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    ULONG_PTR count = ARRAYSIZE(root->frames);
+
+    EXPECT(AllocateUserPhysicalPages(GetCurrentProcess(), &count, root->frames) && count == ARRAYSIZE(root->frames));
+    EXPECT((root->data = VirtualAlloc(NULL, SPARSE_TILE_BYTES, MEM_RESERVE | MEM_PHYSICAL, PAGE_READWRITE)));
+    EXPECT((root->alias = VirtualAlloc(NULL, count * SPARSE_TILE_BYTES, MEM_RESERVE, PAGE_READWRITE)));
+    EXPECT(MapUserPhysicalPages(root->alias, count, root->frames));
+    EXPECT(MapUserPhysicalPages(root->data, 1, root->frames));
+    for (unsigned int i = 0; i < count; ++i)
+    {
+        UINT32 *colour = (UINT32 *)(root->alias + i * SPARSE_TILE_BYTES + 256 + 20);
+
+        colour[0] = 0;
+        colour[1] = i ? 0 : 0x3f800000;
+        colour[2] = i ? 0x3f800000 : 0;
+        colour[3] = 0x3f800000;
+    }
+    CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)root->data, &desc, D3D12_RESOURCE_STATE_COMMON,
+            NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&root->resource));
+    EXPECT(root->resource->sparse);
+    return 0;
+}
 
 static D3D12_SHADER_BYTECODE read_blob(const char *path)
 {
@@ -167,7 +212,7 @@ static int check_mesh_pipeline_readiness(ID3D12Device9 *device, struct xs_cmd_li
     host_vtable = device->lpVtbl;
     vtable = *host_vtable;
     vtable.CreatePipelineState = pause_counted_pipeline;
-    paused_root = pipeline->rs->mesh_merge_rs;
+    paused_root = pipeline->rs->mesh_merge.host_rs;
     fail_counted_pipeline = fail;
     device->lpVtbl = &vtable;
     METHOD(list, 25, set_root_fn)(list, pipeline);
@@ -176,6 +221,8 @@ static int check_mesh_pipeline_readiness(ID3D12Device9 *device, struct xs_cmd_li
     ordinary_ready = entered && WaitForSingleObject(recorder, 1000) == WAIT_OBJECT_0
             && list->bound_host_pso && list->bound_host_pso == pipeline->host_pso && pipeline->indirect_read_only
             && !ReadPointerAcquire((void *const volatile *)&pipeline->mesh_merge_pso);
+    if (pipeline->rs->mesh_merge_texel.host_rs)
+        ordinary_ready = ordinary_ready && !!ReadPointerAcquire((void *const volatile *)&pipeline->mesh_merge_texel_pso);
     SetEvent(compile_continue);
     EXPECT(WaitForSingleObject(recorder, 5000) == WAIT_OBJECT_0);
     EXPECT(entered && WaitForSingleObject(compile_returning, 5000) == WAIT_OBJECT_0);
@@ -230,6 +277,8 @@ int main(int argc, char **argv)
     const bool shared_oob = argc == 6 && !strcmp(argv[3], "--guest-offset-view-oob");
     const bool null_root = argc == 6 && !strcmp(argv[3], "--guest-null-root");
     const bool reject_address = argc == 6 && !strcmp(argv[3], "--guest-address-fallback");
+    const bool sparse_control = argc == 8 && !strcmp(argv[3], "--guest-sparse-mix-control");
+    const bool sparse_mix = sparse_control || (argc == 8 && !strcmp(argv[3], "--guest-sparse-mix"));
     const bool shared_view = shared_oob || (argc == 6 && !strcmp(argv[3], "--guest-offset-views"));
     const bool short_groups = argc == 6 && !strcmp(argv[3], "--time-guest-short-groups");
     const bool time_guest = time_rate || time_offsets || short_groups || (argc == 6 && !strcmp(argv[3], "--time-guest"));
@@ -237,7 +286,7 @@ int main(int argc, char **argv)
     const bool default_rate = time_rate || forward_rate || (argc == 6 && !strcmp(argv[3], "--guest-rate-default"));
     const bool coarse_rate = argc == 6 && !strcmp(argv[3], "--guest-rate-coarse");
     const bool rate_combiner = argc == 6 && !strcmp(argv[3], "--guest-rate-combiner");
-    const bool guest = full || fallback || time_guest || shared_view || null_root || reject_address
+    const bool guest = full || fallback || time_guest || shared_view || null_root || reject_address || sparse_mix
             || default_rate || coarse_rate || rate_combiner
             || (argc == 6 && (!strcmp(argv[3], "--guest") || !strcmp(argv[3], "--guest-split")
             || !strcmp(argv[3], "--guest-control")));
@@ -259,7 +308,7 @@ int main(int argc, char **argv)
     const D3D12_HEAP_PROPERTIES gpu = {D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1};
     const D3D12_HEAP_PROPERTIES rb = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
     D3D12_RESOURCE_DESC buffer = {D3D12_RESOURCE_DIMENSION_BUFFER, 0,
-        time_offsets ? 32768 : wide ? 8192 : full || time_guest ? 2048 : 1024,
+        time_offsets ? 32768 : wide ? 8192 : sparse_mix ? 4096 : full || time_guest ? 2048 : 1024,
         1, 1, 1, 0, {1, 0},
         D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     const D3D12_RESOURCE_DESC image = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 4, 2, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -301,6 +350,8 @@ int main(int argc, char **argv)
     struct xs_pso guest_pso = {.is_mesh = true, .indirect_read_only = true};
     struct xs_cmd_alloc *guest_allocator;
     struct xs_cmd_list *guest_list = NULL;
+    struct xs_cmd_queue *guest_queue = NULL;
+    struct sparse_mesh_root sparse_root = {0};
     struct xs_desc_heap *guest_heap = NULL;
     struct xs_cmd_sig *guest_indirect;
     struct xs_resource *guest_records, *alternate_records = NULL, *guest_buffers[2];
@@ -308,7 +359,7 @@ int main(int argc, char **argv)
     ID3D12Device2 *device;
     ID3D12RootSignature *root;
     ID3D12PipelineState *pso;
-    ID3D12CommandQueue *queue;
+    ID3D12CommandQueue *queue = NULL;
     ID3D12CommandAllocator *allocator;
     ID3D12GraphicsCommandList6 *list;
     ID3D12DescriptorHeap *rtv_heap;
@@ -347,8 +398,8 @@ int main(int argc, char **argv)
         EXPECT(root_blob.pShaderBytecode && stream.mesh.value.pShaderBytecode && stream.pixel.value.pShaderBytecode);
         CHECK(METHOD(scarlett, 16, root_fn)(scarlett, 0, root_blob.pShaderBytecode, root_blob.BytecodeLength,
                 GUID_EXPORT(IID_ID3D12RootSignature), (void **)&guest_root));
-        EXPECT(guest_root->mesh_merge_rs);
-        if (address_pipeline) EXPECT(guest_root->mesh_merge_addresses);
+        EXPECT(guest_root->mesh_merge.host_rs);
+        if (address_pipeline) EXPECT(guest_root->mesh_merge.addresses);
         stream.root.value = (ID3D12RootSignature *)guest_root;
         CHECK(METHOD(scarlett, 86, stream_pso_fn)(scarlett, &stream_desc, GUID_EXPORT(IID_ID3D12PipelineState),
                 (void **)&pipeline));
@@ -381,15 +432,16 @@ int main(int argc, char **argv)
         ID3D10Blob_Release(blob);
         guest_pso.dev = scarlett;
         guest_pso.rs = guest_root;
-        EXPECT(!!guest_root->mesh_merge_rs == !control);
-        if (reject_address) EXPECT(guest_root->mesh_merge_addresses && get_mesh_address);
+        EXPECT(!!guest_root->mesh_merge.host_rs == !control);
+        if (reject_address) EXPECT(guest_root->mesh_merge.addresses && get_mesh_address);
+        if (sparse_mix) EXPECT(guest_root->mesh_merge.addresses && guest_root->mesh_merge_texel.host_rs);
     }
     if (!control)
     {
         if (guest)
         {
-            root = guest_root->mesh_merge_rs;
-            set = guest_root->mesh_merge_set;
+            root = guest_root->mesh_merge.host_rs;
+            set = guest_root->mesh_merge.descriptor_set;
         }
         else CHECK(create_batch_root((ID3D12Device *)device, &sig, &root, &set));
         stream.root.value = root;
@@ -401,6 +453,16 @@ int main(int argc, char **argv)
     if (guest)
     {
         if (!control) guest_pso.mesh_merge_pso = pso;
+        if (sparse_mix && !sparse_control)
+        {
+            stream.root.value = guest_root->mesh_merge_texel.host_rs;
+            set = guest_root->mesh_merge_texel.descriptor_set;
+            stream.mesh.value = read_shader(argv[6], set);
+            stream.pixel.value = read_shader(argv[7], set);
+            EXPECT(stream.mesh.value.pShaderBytecode && stream.pixel.value.pShaderBytecode);
+            CHECK(ID3D12Device2_CreatePipelineState(device, &stream_desc, GUID_EXPORT(IID_ID3D12PipelineState),
+                    (void **)&guest_pso.mesh_merge_texel_pso));
+        }
         stream.root.value = guest_root->host_rs;
         stream.mesh.value = read_shader(argv[4], UINT_MAX);
         stream.pixel.value = read_shader(argv[5], UINT_MAX);
@@ -409,7 +471,18 @@ int main(int argc, char **argv)
         CHECK(ID3D12Device2_CreatePipelineState(device, &stream_desc, GUID_EXPORT(IID_ID3D12PipelineState), (void **)&pso));
         guest_pso.host_pso = pso;
     }
-    CHECK(ID3D12Device2_CreateCommandQueue(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
+    if (sparse_mix)
+    {
+        CHECK(METHOD(scarlett, 8, guest_queue_fn)(scarlett, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue),
+                (void **)&guest_queue));
+        CHECK(METHOD(scarlett, 36, guest_fence_fn)(scarlett, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
+        if (init_sparse_mesh_root(xs, scarlett, &sparse_root)) return 1;
+    }
+    else
+    {
+        CHECK(ID3D12Device2_CreateCommandQueue(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
+        CHECK(ID3D12Device2_CreateFence(device, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
+    }
     if (guest)
     {
         CHECK(METHOD(scarlett, 9, allocator_fn)(scarlett, 0, GUID_EXPORT(IID_ID3D12CommandAllocator),
@@ -438,7 +511,6 @@ int main(int argc, char **argv)
         CHECK(ID3D12Device2_CreateCommittedResource(device, &up, 0, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ,
                 NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&records));
     }
-    CHECK(ID3D12Device2_CreateFence(device, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
     CHECK(ID3D12Device2_CreateCommittedResource(device, &gpu, 0, &image, D3D12_RESOURCE_STATE_RENDER_TARGET,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&target));
     CHECK(ID3D12Device2_CreateCommittedResource(device, &rb, 0, &buffer, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -471,6 +543,9 @@ int main(int argc, char **argv)
     }
     if (time_fence)
         for (unsigned i = 0; i < WINE_D3D12_MESH_BATCH_VIEW_COUNT; ++i)
+            mapped[64 + 6 * i] = mapped[65 + 6 * i] = mapped[66 + 6 * i] = 1;
+    if (sparse_mix)
+        for (unsigned int i = 0; i < SPARSE_MESH_DRAWS; ++i)
             mapped[64 + 6 * i] = mapped[65 + 6 * i] = mapped[66 + 6 * i] = 1;
     if (table) mapped[76] = mapped[77] = mapped[78] = 1;
     for (unsigned i = 0; i < 2; ++i)
@@ -573,12 +648,12 @@ int main(int argc, char **argv)
                 rate_combiner ? D3D12_SHADING_RATE_COMBINER_MAX : D3D12_SHADING_RATE_COMBINER_PASSTHROUGH};
         const unsigned warmup = 8 * WINE_D3D12_MESH_BATCH_VIEW_COUNT;
         const unsigned timed = (time_rate || time_fence ? 32 : 256) * WINE_D3D12_MESH_BATCH_VIEW_COUNT;
-        const unsigned draws = time_guest ? warmup + timed : full ? full_draws : 2;
+        const unsigned draws = time_guest ? warmup + timed : full ? full_draws : sparse_mix ? SPARSE_MESH_DRAWS : 2;
         unsigned limit = WINE_D3D12_MESH_BATCH_VIEW_COUNT, group_size, full_groups;
         LARGE_INTEGER start, end, frequency;
 
         query_draw_limit = (void *)GetProcAddress(backend, "vkd3d_get_mesh_batch_draw_limit");
-        if ((guest_root->mesh_merge_addresses || (guest_root->mesh_merge_shared_srv && !unique)) && query_draw_limit)
+        if ((guest_root->mesh_merge.addresses || (guest_root->mesh_merge.shared_srv && !unique)) && query_draw_limit)
             limit = min(XS_INDIRECT_BATCH_RECORDS, query_draw_limit((ID3D12Device *)device));
         EXPECT(limit);
         group_size = rate_boundary ? 1 : short_groups ? 4 : limit;
@@ -587,7 +662,9 @@ int main(int argc, char **argv)
         if (time_guest) EXPECT(QueryPerformanceFrequency(&frequency));
         for (unsigned i = 0; i < draws; ++i)
         {
-            unsigned colour = full ? (i == full_draws - 1 ? 2 : i == full_draws - 2 ? 1 : 0) : (i & 1);
+            bool sparse_draw = sparse_mix && i && i < draws - 1;
+            unsigned colour = full ? (i == full_draws - 1 ? 2 : i == full_draws - 2 ? 1 : 0)
+                    : sparse_mix ? sparse_draw : (i & 1);
             unsigned arg = time_guest ? i % WINE_D3D12_MESH_BATCH_VIEW_COUNT : i;
 
             if (time_guest && i == warmup) QueryPerformanceCounter(&start);
@@ -601,6 +678,7 @@ int main(int argc, char **argv)
                     shared_oob && colour == 1 ? out_of_bounds : constants[colour], 0);
             METHOD(guest_list, 44, set_srv_fn)(guest_list, 0,
                     null_root && colour == 1 ? 0
+                    : sparse_draw ? sparse_root.resource->xbox_va + 256
                     : unique ? unique_buffers[i]->xbox_va + 256
                     : time_offsets ? guest_buffers[0]->xbox_va + 256 * (arg + 1)
                     : shared_view ? guest_buffers[0]->xbox_va + 256 * (colour + 1)
@@ -614,6 +692,9 @@ int main(int argc, char **argv)
             METHOD(guest_list, 61, indirect_fn)(guest_list, guest_indirect, 1,
                     two_sources && (i & 1) ? alternate_records : guest_records, 256 + arg * 24, NULL, 0);
             if (reject_address) scarlett->get_mesh_address = get_mesh_address;
+            if (sparse_mix)
+                EXPECT(guest_list->gfx_counted_root == (sparse_draw
+                        ? sparse_control ? NULL : guest_root->mesh_merge_texel.host_rs : guest_root->mesh_merge.host_rs));
         }
         if (time_guest)
         {
@@ -645,7 +726,12 @@ int main(int argc, char **argv)
             return 0;
         }
         printf("Scarlett recorded %u counted draws and %u appends\n", guest_list->mesh_merge_runs, guest_list->mesh_merge_appended);
-        if (two_sources)
+        if (sparse_mix)
+        {
+            EXPECT(guest_list->mesh_merge_runs == (sparse_control ? 2 : 3));
+            EXPECT(guest_list->mesh_merge_appended == (sparse_control ? 0 : SPARSE_MESH_DRAWS - 3));
+        }
+        else if (two_sources)
         {
             EXPECT(guest_list->mesh_merge_runs >= full_groups);
             EXPECT(guest_list->mesh_merge_runs + guest_list->mesh_merge_appended == full_draws);
@@ -659,7 +745,7 @@ int main(int argc, char **argv)
         if (wide) printf("%ld clamp passes served %u counted mesh draws\n", scarlett->ei_clamped[3], full_draws);
         if (reject_address) EXPECT(!guest_list->mesh_merge.count && !guest_list->gfx_roots_clobbered);
         else if (!control) EXPECT((published_count = guest_list->mesh_merge.count));
-        last_count = full ? (full_draws - 1) % limit + 1 : split || rate_boundary || reject_address ? 1 : 2;
+        last_count = full ? (full_draws - 1) % limit + 1 : split || rate_boundary || reject_address || sparse_mix ? 1 : 2;
         if (fallback)
         {
             METHOD(guest_list, 34, set_root_fn)(guest_list, guest_root);
@@ -729,7 +815,12 @@ int main(int argc, char **argv)
         UINT32 right = full ? (i == 2 ? 0 : colours[2 - i]) : fallback && !table ? colours[2]
                 : i || shared_oob || null_root ? 0 : colours[1];
 
-        if (full)
+        if (sparse_mix)
+        {
+            if (i) EXPECT(MapUserPhysicalPages(sparse_root.data, 1, sparse_root.frames + 1));
+            right = colours[1 + i];
+        }
+        else if (full)
         {
             (two_sources ? alternate_mapped : mapped)[64 + 6 * (full_draws - 2)] = i < 2;
             mapped[64 + 6 * (full_draws - 1)] = !i;
@@ -740,14 +831,22 @@ int main(int argc, char **argv)
             if (guest) mapped[70] = !i;
             if (i == 2) mapped[5] = 1024;
         }
-        ID3D12CommandQueue_ExecuteCommandLists(queue, 1, (ID3D12CommandList *const *)&list);
-        CHECK(ID3D12CommandQueue_Signal(queue, fence, i + 1));
+        if (guest_queue)
+        {
+            METHOD(guest_queue, 10, guest_submit_fn)(guest_queue, 1, (void **)&guest_list);
+            CHECK(METHOD(guest_queue, 16, guest_signal_fn)(guest_queue, fence, i + 1));
+        }
+        else
+        {
+            ID3D12CommandQueue_ExecuteCommandLists(queue, 1, (ID3D12CommandList *const *)&list);
+            CHECK(ID3D12CommandQueue_Signal(queue, fence, i + 1));
+        }
         CHECK(ID3D12Fence_SetEventOnCompletion(fence, i + 1, event));
         EXPECT(WaitForSingleObject(event, 5000) == WAIT_OBJECT_0);
         CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&words));
         printf("Mesh submission %u yielded %#x and %#x\n", i + 1, words[0], words[3]);
         if (guest && !two_sources) EXPECT(words[128] == 1 && words[129] == 1 && words[130] == 1
-                && words[136] == (!i && !full));
+                && words[136] == (sparse_mix || (!i && !full)));
         EXPECT(words[0] == colours[0] && words[3] == right);
         if (guest) EXPECT(words[64] == colours[0] && words[67] == (table ? colours[2] : split ? 0 : right));
         ID3D12Resource_Unmap(readback, 0, NULL);
@@ -761,6 +860,15 @@ int main(int argc, char **argv)
         if (!source_pinned) EXPECT(!IUnknown_Release((IUnknown *)alternate_records));
     }
     else CHECK(ID3D12CommandAllocator_Reset(allocator));
+    if (sparse_mix)
+    {
+        ULONG_PTR count = ARRAYSIZE(sparse_root.frames);
+
+        IUnknown_Release((IUnknown *)sparse_root.resource);
+        EXPECT(MapUserPhysicalPages(sparse_root.data, 1, NULL) && MapUserPhysicalPages(sparse_root.alias, count, NULL));
+        EXPECT(FreeUserPhysicalPages(GetCurrentProcess(), &count, sparse_root.frames));
+        EXPECT(VirtualFree(sparse_root.alias, 0, MEM_RELEASE) && VirtualFree(sparse_root.data, 0, MEM_RELEASE));
+    }
     if (unique)
         for (unsigned i = 0; i < full_draws; ++i) IUnknown_Release((IUnknown *)unique_buffers[i]);
     return 0;

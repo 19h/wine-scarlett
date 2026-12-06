@@ -3015,6 +3015,7 @@ struct descriptor_writes
     VkWriteDescriptorSet vk_descriptor_writes[VKD3D_DESCRIPTOR_WRITE_BUFFER_SIZE];
     void *held_refs[VKD3D_DESCRIPTOR_WRITE_REF_LIMIT];
     unsigned int count;
+    unsigned int slot_count;
     unsigned int held_ref_count;
 };
 
@@ -3032,7 +3033,7 @@ static void descriptor_writes_flush(struct descriptor_writes *writes, struct d3d
     }
     for (i = 0; i < writes->held_ref_count; ++i)
         vkd3d_view_decref(writes->held_refs[i], device);
-    writes->held_ref_count = 0;
+    writes->slot_count = writes->held_ref_count = 0;
 }
 
 static enum vkd3d_vk_descriptor_set_index vkd3d_vk_descriptor_set_index_from_vk_descriptor_type(
@@ -3158,9 +3159,9 @@ static VkDescriptorImageInfo d3d12_desc_get_image_info(const struct vkd3d_view *
 }
 
 static void d3d12_desc_write_vk_heap(struct d3d12_descriptor_heap *descriptor_heap, unsigned int dst_array_element,
-        struct descriptor_writes *writes, void *object, struct d3d12_device *device)
+        struct descriptor_writes *writes, void *object, bool retained, struct d3d12_device *device)
 {
-    unsigned int first = ARRAY_SIZE(writes->held_refs) - writes->held_ref_count;
+    unsigned int first = ARRAY_SIZE(writes->vk_image_infos) - writes->slot_count;
     VkDescriptorImageInfo *image_info = &writes->vk_image_infos[first];
     struct d3d12_descriptor_heap_vk_set *descriptor_set;
     union d3d12_desc_object u = {object};
@@ -3260,8 +3261,12 @@ static void d3d12_desc_write_vk_heap(struct d3d12_descriptor_heap *descriptor_he
     {
         /* The null write uses immutable payloads, so this object need not
          * occupy a reference slot until the pending Vulkan update. */
-        --writes->held_ref_count;
-        vkd3d_view_decref(object, device);
+        --writes->slot_count;
+        if (retained)
+        {
+            --writes->held_ref_count;
+            vkd3d_view_decref(object, device);
+        }
         d3d12_desc_write_vk_heap_null_descriptor(descriptor_heap, dst_array_element, writes, device, type);
         return;
     }
@@ -3288,20 +3293,28 @@ static void d3d12_desc_write_vk_heap(struct d3d12_descriptor_heap *descriptor_he
 static inline void d3d12_desc_flush_vk_slot(struct d3d12_descriptor_heap *heap, unsigned int index,
         struct descriptor_writes *writes, struct d3d12_device *device)
 {
-    struct d3d12_desc *descriptors = (struct d3d12_desc *)heap->descriptors;
-    void *object = d3d12_desc_get_object_ref(&descriptors[index], device);
+    const struct d3d12_desc *desc = (const struct d3d12_desc *)heap->descriptors + index;
+    void *object = writes->held_ref_count ? writes->held_refs[writes->held_ref_count - 1] : NULL;
+    bool retained = !object || object != __atomic_load_n(&desc->s.u.object, __ATOMIC_ACQUIRE);
 
-    if (!object)
+    /* A retained object cannot be recycled, even if a writer replaces
+     * this slot after the atomic load. Its immutable payload can share
+     * the previous reference until the Vulkan update returns. */
+    if (retained)
     {
-        if (device->vk_info.EXT_robustness2)
-            d3d12_desc_write_vk_heap_null_descriptor(heap, index, writes, device, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
-        return;
+        if (!(object = d3d12_desc_get_object_ref(desc, device)))
+        {
+            if (device->vk_info.EXT_robustness2)
+                d3d12_desc_write_vk_heap_null_descriptor(heap, index, writes, device, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+            return;
+        }
+        writes->held_refs[writes->held_ref_count++] = object;
     }
 
-    writes->held_refs[writes->held_ref_count++] = object;
-    d3d12_desc_write_vk_heap(heap, index, writes, object, device);
+    ++writes->slot_count;
+    d3d12_desc_write_vk_heap(heap, index, writes, object, retained, device);
     if (writes->count >= ARRAY_SIZE(writes->vk_descriptor_writes) - 1
-            || writes->held_ref_count == ARRAY_SIZE(writes->held_refs))
+            || writes->slot_count == ARRAY_SIZE(writes->vk_image_infos))
         descriptor_writes_flush(writes, device);
 }
 
@@ -3317,7 +3330,7 @@ void d3d12_desc_flush_vk_heap_updates_locked(struct d3d12_descriptor_heap *descr
         return;
 
     writes.count = 0;
-    writes.held_ref_count = 0;
+    writes.slot_count = writes.held_ref_count = 0;
 
     if (descriptor_heap->dirty_groups)
     {

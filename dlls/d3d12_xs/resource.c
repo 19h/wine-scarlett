@@ -1833,11 +1833,12 @@ static bool xs_stage_publish_locked(struct xs_device *dev, const struct xs_stage
 static bool xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *v, const UINT64 *safe_epoch, UINT64 avail,
         const struct xs_h128 *observed, struct gameos_read_epoch *epoch, struct xs_stage_sync_stats *stats)
 {
+    bool queried_layout = avail == ~0ull;
     struct xs_h128 h;
     bool have_h = false, complete;
     UINT64 safe;
 
-    if (avail == ~0ull) avail = xs_mirror_readable_bytes_at(v->src, v->size, epoch);
+    if (queried_layout) avail = xs_mirror_readable_bytes_at(v->src, v->size, epoch);
     if (!avail) return false; /* unmapped: the slot keeps what the GPU last saw */
     if (v->hashed && avail == v->avail)
     {
@@ -1858,6 +1859,15 @@ static bool xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *
     safe = safe_epoch ? *safe_epoch : v->sync_epoch ? xs_device_gpu_safe_epoch(dev) : 0;
     xs_stage_lock(dev);
     complete = xs_stage_publish_locked(dev, v, safe, avail, have_h ? &h : NULL, stats);
+    /* A changed range already owns the publish lock. Retain its new
+     * layout proof so the next view lookup can use the bounded read. */
+    if (complete && queried_layout && epoch && avail == v->size && xs_read_epoch_current(epoch))
+    {
+        struct xs_stage_ent *s = &dev->stage_ents[v->ent];
+
+        s->read_epoch = *epoch;
+        s->readable = avail;
+    }
     xs_stage_unlock(dev);
     return complete;
 }
@@ -1868,6 +1878,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
         struct xs_stage_ref *dead, struct xs_stage_ref *cached, struct xs_stage_watch_entry *watched,
         struct xs_stage_sync_stats *watch_stats, D3D12_GPU_VIRTUAL_ADDRESS key_va, const BYTE *src, UINT32 size)
 {
+    enum { WATCH_CAPTURE_LIMIT = 128 };
     D3D12_GPU_VIRTUAL_ADDRESS out_va;
     struct gameos_read_epoch epoch = {0};
     struct xs_stage_view v;
@@ -1974,13 +1985,15 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
         return out_va;
     }
     /* A watched view with a current layout proof only needs a bounded
-     * read. Use the same bytes to compare and refresh while this entry
-     * still owns the ring slot. Longer reads use the unlocked path. */
-    if (watched && size <= sizeof(struct xs_h128) && s->readable == size && xs_read_epoch_current(&s->read_epoch))
+     * read. Capture the bytes and their comparison value together while
+     * the entry still owns the ring slot. Longer reads use the unlocked path. */
+    if (watched && size <= WATCH_CAPTURE_LIMIT && s->readable == size && xs_read_epoch_current(&s->read_epoch))
     {
+        BYTE snapshot[WATCH_CAPTURE_LIMIT];
         struct xs_h128 content;
+        BYTE *capture = size > sizeof(content) ? snapshot : NULL;
 
-        if (xs_stage_content_guarded(NULL, src, size, &content))
+        if (xs_stage_content_guarded(capture, src, size, &content))
         {
             UINT64 sync_epoch = 0;
 
@@ -1989,7 +2002,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
                 ++stats->same;
             else
             {
-                memcpy(dev->transient_ptr + s->ring_off, &content, size);
+                memcpy(dev->transient_ptr + s->ring_off, capture ? capture : (const void *)&content, size);
                 s->h_lo = content.lo;
                 s->h_hi = content.hi;
                 s->avail = size;

@@ -325,7 +325,8 @@ static bool xs_cl_record_volatile_clear(struct xs_cmd_list *cl)
     UINT table_offset, params_offset, table, i, j, group = 0, bytes, offset;
     UINT64 va;
 
-    if (!cl->compute_batch.pso->volatile_buffer_clear || count < 4 || count > ARRAY_SIZE(spans)
+    if (!cl->compute_batch.pso->volatile_buffer_clear || cl->compute_batch.pso->compute_batch_xyz
+            || count < 4 || count > ARRAY_SIZE(spans)
             || !cl->host_recording || !cl->bound_srv_heap || !cl->bound_srv_heap->ring_pt
             || !rs || rs->num_params != 2 || !InitOnceExecuteOnce(&init, init_volatile_clear, NULL, NULL)
             || !volatile_clear_size || !record_volatile_clear || !prepare_volatile_clear
@@ -2166,13 +2167,16 @@ static bool xs_cl_emit_compute_batch(struct xs_cmd_list *cl, UINT x, UINT y, UIN
     const struct xs_root_sig *rs = cl->cur_cmp_rs;
     UINT32 snapshot[64] = {0}, *group_map;
     ID3D12PipelineState *pipeline;
-    UINT i, stride, group, record, size, grown_size;
+    UINT i, stride, groups, record, size, grown_size;
     UINT64 va;
 
     if (!cl->dev->compute_batch_enabled || !pso || !pso->is_compute || !rs || pso->rs != rs || !cl->alloc
             || (pso->pass_class & XS_PASS_PROBE_RESOLVE)
-            || !x || x > XS_COMPUTE_BATCH_GROUPS || y != 1 || z != 1 || cl->indirect_predicated
+            || !x || x > XS_COMPUTE_BATCH_GROUPS || cl->indirect_predicated
             || !(pipeline = ReadPointerAcquire((void *const volatile *)&pso->compute_batch_pso))) return false;
+    if ((y != 1 || z != 1) && (!pso->compute_batch_xyz || !y || !z
+            || y > XS_COMPUTE_BATCH_GROUPS / x || z > XS_COMPUTE_BATCH_GROUPS / (x * y))) return false;
+    groups = x * y * z;
     stride = rs->compute_batch_dwords;
     for (i = 0; i < rs->num_params; ++i)
     {
@@ -2195,7 +2199,7 @@ static bool xs_cl_emit_compute_batch(struct xs_cmd_list *cl, UINT x, UINT y, UIN
     size = header + cl->compute_batch.dispatches * stride * sizeof(UINT32);
     grown_size = (size + stride * sizeof(UINT32) + 255) & ~255u;
     size = (size + 255) & ~255u;
-    if (!group_map || cl->compute_batch.pso != pso || x > XS_COMPUTE_BATCH_GROUPS - cl->compute_batch.groups
+    if (!group_map || cl->compute_batch.pso != pso || groups > XS_COMPUTE_BATCH_GROUPS - cl->compute_batch.groups
             || (size != grown_size && !xs_cmd_grow_indirect_upload(cl->alloc, group_map, size, grown_size)))
     {
         xs_cl_close_compute_batch(cl);
@@ -2222,18 +2226,41 @@ static bool xs_cl_emit_compute_batch(struct xs_cmd_list *cl, UINT x, UINT y, UIN
         cl->bound_host_pso = pipeline;
         cl->compute_batch.pso = pso;
         cl->compute_batch.groups = cl->compute_batch.dispatches = 0;
-        TRACE("Started compute dispatch batch with %u groups.\n", x);
+        TRACE("Started compute dispatch batch with %u groups.\n", groups);
     }
-    else TRACE("Appended %u groups to compute dispatch at %u.\n", x, cl->compute_batch.groups);
+    else TRACE("Appended %u groups to compute dispatch at %u.\n", groups, cl->compute_batch.groups);
 
-    /* Each group names a dispatch's root record and carries its guest X
-     * coordinate. Keep the records after the fixed-size group map. */
+    /* Each group names a dispatch's root record after the fixed-size map. */
     group_map = cl->compute_batch.group_map + cl->compute_batch.groups;
     record = XS_COMPUTE_BATCH_GROUPS + cl->compute_batch.dispatches * stride;
     memcpy(cl->compute_batch.group_map + record, snapshot, stride * sizeof(UINT32));
-    for (group = 0; group < x; ++group)
-        group_map[group] = (record << XS_COMPUTE_BATCH_GROUP_BITS) | group;
-    cl->compute_batch.groups += x;
+    if (pso->compute_batch_xyz)
+    {
+        UINT width_x = x > 1 ? 32u - __builtin_clz(x - 1) : 0;
+        UINT width_y = y > 1 ? 32u - __builtin_clz(y - 1) : 0;
+        UINT packed = cl->compute_batch.dispatches << XS_COMPUTE_BATCH_RECORD_SHIFT
+                | width_x << XS_COMPUTE_BATCH_COORD_BITS
+                | width_y << (XS_COMPUTE_BATCH_COORD_BITS + XS_COMPUTE_BATCH_WIDTH_BITS);
+        UINT gx, gy, gz;
+
+        /* Rounding the three axes to powers of two adds at most two
+         * bits to log2(2048). X and Y widths delimit the coordinates. */
+        for (gz = 0; gz < z; ++gz)
+            for (gy = 0; gy < y; ++gy)
+            {
+                UINT row = packed | (gz << (width_x + width_y)) | (gy << width_x);
+
+                for (gx = 0; gx < x; ++gx) *group_map++ = row | gx;
+            }
+    }
+    else
+    {
+        UINT group;
+
+        for (group = 0; group < x; ++group)
+            group_map[group] = (record << XS_COMPUTE_BATCH_GROUP_BITS) | group;
+    }
+    cl->compute_batch.groups += groups;
     ++cl->compute_batch.dispatches;
     return true;
 }

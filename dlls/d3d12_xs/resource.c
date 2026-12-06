@@ -6510,10 +6510,16 @@ static bool xs_safe_copy_placed_subresource(PFN_XS_XG_COPY_FROM pCopyFrom, void 
  * the buffer is always left in UAV state, including across command lists. */
 #define XS_GPU_DETILE_SCRATCH (8u * 1024u * 1024u)
 
-static bool xs_record_gpu_detile(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *cl,
+struct xs_gpu_detile
+{
+    D3D12_GPU_VIRTUAL_ADDRESS input;
+    UINT32 constants[8];
+};
+
+static bool xs_prepare_gpu_detile(struct xs_cmd_queue *q,
         const struct xs_resource *res, UINT64 offset, UINT64 length, UINT64 row_size,
-        UINT64 footprint_size, UINT rows, D3D12_PLACED_SUBRESOURCE_FOOTPRINT *fp,
-        ID3D12Resource **linear)
+        UINT64 footprint_size, UINT rows, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *fp,
+        struct xs_gpu_detile *detile)
 {
     typedef BOOL (__cdecl *get_params_fn)(void *, struct xg_detile_params *);
     D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1 };
@@ -6522,7 +6528,7 @@ static bool xs_record_gpu_detile(struct xs_cmd_queue *q, ID3D12GraphicsCommandLi
     struct xs_upload_chunk *input;
     struct xs_device *dev = q->dev;
     get_params_fn get_params;
-    UINT32 constants[8];
+    UINT32 *constants = detile->constants;
     UINT64 input_offset, input_bytes;
     LONG64 t0;
     HMODULE xg;
@@ -6576,16 +6582,7 @@ static bool xs_record_gpu_detile(struct xs_cmd_queue *q, ID3D12GraphicsCommandLi
     constants[5] = __builtin_ctz(layout.tile_h);
     constants[6] = layout.tile_log2 - 2;
     constants[7] = layout.pitch_tiles;
-    ID3D12GraphicsCommandList_SetComputeRootSignature(cl, dev->detile_rs);
-    ID3D12GraphicsCommandList_SetPipelineState(cl, dev->detile_pso);
-    ID3D12GraphicsCommandList_SetComputeRoot32BitConstants(cl, 0, ARRAY_SIZE(constants), constants, 0);
-    ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(cl, 1,
-            ID3D12Resource_GetGPUVirtualAddress(input->buf) + input_offset);
-    ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(cl, 2,
-            ID3D12Resource_GetGPUVirtualAddress(q->detile_scratch));
-    ID3D12GraphicsCommandList_Dispatch(cl, (constants[0] + 15) / 16, (rows + 3) / 4, 1);
-    fp->Offset = 0;
-    *linear = q->detile_scratch;
+    detile->input = ID3D12Resource_GetGPUVirtualAddress(input->buf) + input_offset;
     __atomic_fetch_add(&dev->upload_tex_bytes, (LONG64)input_bytes, __ATOMIC_RELAXED);
     xs_ft_add(XS_FT_UP_TEX_GPU, t0);
     return true;
@@ -6623,6 +6620,7 @@ struct xs_texture_upload
     struct xs_texture_footprint *source;
     struct xs_h128 digest;
     struct xs_h128 band_digests[XS_TEXTURE_MAX_BANDS];
+    struct xs_gpu_detile detile;
     struct xs_texture_band_span band_spans[(XS_TEXTURE_MAX_BANDS + 1) / 2];
     BYTE *mapped;
     UINT64 src_offset, src_size, bytes, band_bytes;
@@ -6680,7 +6678,8 @@ struct xs_texture_upload_batch
     xg_copy_texture_band_fn copy_band;
     xg_copy_texture_rows_fn copy_rows;
     struct xs_texture_upload *jobs;
-    UINT64 cpu_bytes;
+    ID3D12Resource *detile_scratch;
+    UINT64 cpu_bytes, detile_bytes;
     UINT32 count, capacity;
     bool recorded;
 };
@@ -7032,7 +7031,7 @@ static bool xs_record_texture_regions(struct xs_texture_upload_batch *batch, UIN
         UINT32 j, spans = max(job->band_span_count, 1);
 
         if (job->unchanged) continue;
-        if (!job->copied || job->gpu_detile || spans > ARRAY_SIZE(regions) - count) return false;
+        if (!job->copied || spans > ARRAY_SIZE(regions) - count) return false;
         partial |= job->partial;
         /* These images own distinct host allocations even when their guest
          * bytes alias. The collector groups each texture's mips together. */
@@ -7074,23 +7073,13 @@ static void xs_record_texture_uploads(struct xs_device *dev, struct xs_texture_u
                     .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = job->footprint};
             D3D12_TEXTURE_COPY_LOCATION dst = {.pResource = res->host_res,
                     .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = job->sub - res->host_base_mip};
-            D3D12_RESOURCE_BARRIER scratch = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                    .Transition = {job->buffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE}};
             UINT32 j, dst_y;
 
-            if (job->gpu_detile) ID3D12GraphicsCommandList_ResourceBarrier(batch->list, 1, &scratch);
             xs_texture_upload_target(batch, res);
             for (j = 0; j < max(job->band_span_count, 1); ++j)
             {
                 src.PlacedFootprint = xs_texture_span_footprint(job, j, &dst_y);
                 ID3D12GraphicsCommandList_CopyTextureRegion(batch->list, &dst, 0, dst_y, 0, &src, NULL);
-            }
-            if (job->gpu_detile)
-            {
-                scratch.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-                scratch.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-                ID3D12GraphicsCommandList_ResourceBarrier(batch->list, 1, &scratch);
             }
         }
         if (job->source)
@@ -7123,6 +7112,9 @@ static void xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_up
     struct xs_texture_pack_task tasks[XS_TEXTURE_PACK_BATCH_SIZE * XS_TEXTURE_PACK_WORKERS];
     struct xs_texture_pack pack = {.dev = dev, .jobs = batch->jobs, .tasks = tasks, .copy_span = batch->copy_span,
             .get_bands = batch->get_bands, .copy_band = batch->copy_band, .reserve_lock = SRWLOCK_INIT};
+    D3D12_RESOURCE_BARRIER scratch = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            .Transition = {batch->detile_scratch, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE}};
     PTP_WORK work = NULL;
     UINT32 i;
     bool dump;
@@ -7163,8 +7155,39 @@ static void xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_up
 
     TRACE("Prepared %u texture subresources in %u CPU tasks.\n", batch->count, pack.count);
     dump = XS_GETENV("XS_DUMP_FRAME") && dev->dbg_present_count >= 798 && dev->dbg_present_count <= 812;
+    if (batch->detile_bytes)
+    {
+        D3D12_GPU_VIRTUAL_ADDRESS output = ID3D12Resource_GetGPUVirtualAddress(batch->detile_scratch);
+        LONG64 recorded_at = xs_ft_now();
+
+        /* Dispatches read upload snapshots and write disjoint scratch ranges.
+         * One transition makes every range visible to the ordered copies. */
+        ID3D12GraphicsCommandList_SetComputeRootSignature(batch->list, dev->detile_rs);
+        ID3D12GraphicsCommandList_SetPipelineState(batch->list, dev->detile_pso);
+        for (i = 0; i < batch->count; ++i)
+        {
+            const struct xs_texture_upload *job = &batch->jobs[i];
+
+            if (!job->gpu_detile) continue;
+            ID3D12GraphicsCommandList_SetComputeRoot32BitConstants(batch->list, 0,
+                    ARRAY_SIZE(job->detile.constants), job->detile.constants, 0);
+            ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(batch->list, 1, job->detile.input);
+            ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(batch->list, 2, output + job->footprint.Offset);
+            ID3D12GraphicsCommandList_Dispatch(batch->list, (job->detile.constants[0] + 15) / 16, (job->rows + 3) / 4, 1);
+        }
+        /* Preparation already counted these dispatches. Add only recording time. */
+        __atomic_fetch_add(&xs_ft_ticks[XS_FT_UP_TEX_GPU], xs_ft_now() - recorded_at, __ATOMIC_RELAXED);
+        ID3D12GraphicsCommandList_ResourceBarrier(batch->list, 1, &scratch);
+    }
     for (i = 0; i < batch->count; i += VKD3D_TEXTURE_UPLOAD_BATCH_SIZE)
         xs_record_texture_uploads(dev, batch, i, min(batch->count, i + VKD3D_TEXTURE_UPLOAD_BATCH_SIZE), dump);
+    if (batch->detile_bytes)
+    {
+        scratch.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        scratch.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        ID3D12GraphicsCommandList_ResourceBarrier(batch->list, 1, &scratch);
+        batch->detile_bytes = 0;
+    }
     batch->count = 0;
     batch->cpu_bytes = 0;
 }
@@ -7315,27 +7338,6 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
                 status[ti].started = true;
             }
 
-            if (try_gpu && !sub && !res->host_base_mip && whole_readable)
-            {
-                /* The GPU path records a dispatch immediately and reuses a
-                 * single scratch buffer, so retire it in command order. */
-                xs_flush_texture_uploads(dev, &batch);
-                if (xs_record_gpu_detile(q, host_cl, res, job.src_offset, job.src_size, row_size, job.bytes,
-                        job.rows, &job.footprint, &job.buffer))
-                {
-                    job.gpu_detile = job.copied = true;
-                    batch.jobs[batch.count++] = job;
-                    xs_flush_texture_uploads(dev, &batch);
-                    continue;
-                }
-            }
-
-            if (!((job.try_delta || job.try_bands) && job.source->captured && !job.source->unsupported)
-                    && !xs_reserve_texture_upload(dev, &job))
-            {
-                status[ti].failed = true;
-                break;
-            }
             /* CPU packing can overlap work across several host copy batches. */
             if (batch.count == batch.capacity && batch.jobs == inline_jobs)
             {
@@ -7350,7 +7352,27 @@ bool xs_device_upload_placed_textures(struct xs_cmd_queue *q, ID3D12GraphicsComm
                 }
             }
             if (batch.count == batch.capacity) xs_flush_texture_uploads(dev, &batch);
-            batch.cpu_bytes += job.bytes;
+            if (try_gpu && !sub && !res->host_base_mip && whole_readable
+                    && xs_prepare_gpu_detile(q, res, job.src_offset, job.src_size, row_size, job.bytes,
+                            job.rows, &job.footprint, &job.detile))
+            {
+                if (job.bytes > XS_GPU_DETILE_SCRATCH - batch.detile_bytes)
+                    xs_flush_texture_uploads(dev, &batch);
+                job.footprint.Offset = batch.detile_bytes;
+                batch.detile_bytes += (job.bytes + 511) & ~(UINT64)511;
+                job.buffer = batch.detile_scratch = q->detile_scratch;
+                job.gpu_detile = job.copied = true;
+            }
+            else
+            {
+                if (!((job.try_delta || job.try_bands) && job.source->captured && !job.source->unsupported)
+                        && !xs_reserve_texture_upload(dev, &job))
+                {
+                    status[ti].failed = true;
+                    break;
+                }
+                batch.cpu_bytes += job.bytes;
+            }
             batch.jobs[batch.count++] = job;
         }
     }

@@ -940,7 +940,7 @@ struct xs_device
     ID3D12PipelineState *indirect_batch_pso;
     UINT indirect_batch_source_size;
     ID3D12CommandSignature *mesh_merge_signature;
-    ID3D12CommandSignature *compute_batch_signature;
+    bool compute_batch_enabled;
     HRESULT (CDECL *create_mesh_merge_root)(ID3D12Device *, const D3D12_ROOT_SIGNATURE_DESC *, ID3D12RootSignature **, UINT *);
     HRESULT (CDECL *bind_mesh_merge)(ID3D12GraphicsCommandList *, UINT64, UINT64 *);
     HRESULT (CDECL *set_mesh_merge_view)(ID3D12GraphicsCommandList *, UINT64, UINT, UINT64);
@@ -1507,7 +1507,6 @@ struct xs_cmd_list
     UINT                         mesh_merge_runs, mesh_merge_appended;
     struct
     {
-        D3D12_DISPATCH_ARGUMENTS *args;
         UINT32 *group_map;
         const struct xs_pso *pso;
         UINT groups, dispatches;

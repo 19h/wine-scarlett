@@ -280,13 +280,15 @@ static inline void xs_cl_close_indirect_windows(struct xs_cmd_list *cl)
 
 static inline void xs_cl_close_compute_batch(struct xs_cmd_list *cl)
 {
-    if (cl->compute_batch.args)
-    {
-        /* The upload page can be write-combined. Keep the running count
-         * in command-list memory and publish it once before submission. */
-        cl->compute_batch.args->ThreadGroupCountX = cl->compute_batch.groups;
-        cl->compute_batch.args = NULL;
-    }
+    if (!cl->compute_batch.group_map) return;
+
+    /* The batch owns the host compute bindings until this boundary.
+     * Its group count is final and can be recorded directly. */
+    ID3D12GraphicsCommandList6_Dispatch(cl->host_cl, cl->compute_batch.groups, 1, 1);
+    ID3D12GraphicsCommandList6_SetComputeRootSignature(cl->host_cl, cl->cur_cmp_rs->host_rs);
+    cl->bound_host_pso = NULL;
+    cl->compute_batch.group_map = NULL;
+    TRACE("Dispatched compute batch of %u groups.\n", cl->compute_batch.groups);
 }
 
 static inline void xs_cl_eiw_close(struct xs_cmd_list *cl)
@@ -731,7 +733,7 @@ static bool ensure_host_pso_bound(struct xs_cmd_list *cl)
     hp = quad_mask < 0xf ? xs_pso_materialize_quad(cl->cur_pso, want_rect, quad_mask) : NULL;
     if (!hp) hp = want_rect ? xs_pso_materialize_rect(cl->cur_pso) : xs_pso_materialize(cl->cur_pso);
     if (!hp) return false;
-    if (cl->bound_host_pso != hp)
+    if (cl->bound_host_pso != hp && !cl->compute_batch.group_map)
     {
         ID3D12GraphicsCommandList6_SetPipelineState(cl->host_cl, hp);
         cl->bound_host_pso = hp;
@@ -1990,17 +1992,15 @@ static bool xs_cl_skip_sky_miss(const struct xs_cmd_list *cl)
 
 static bool xs_cl_emit_compute_batch(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
 {
-    const UINT header = 256 + XS_COMPUTE_BATCH_GROUPS * sizeof(UINT32);
+    const UINT header = XS_COMPUTE_BATCH_GROUPS * sizeof(UINT32);
     const struct xs_pso *pso = cl->cur_pso;
     const struct xs_root_sig *rs = cl->cur_cmp_rs;
     UINT32 snapshot[64] = {0}, *group_map;
-    D3D12_DISPATCH_ARGUMENTS *args;
     ID3D12PipelineState *pipeline;
-    ID3D12Resource *upload;
-    UINT i, stride, group, offset, record, size, grown_size;
+    UINT i, stride, group, record, size, grown_size;
     UINT64 va;
 
-    if (!cl->dev->compute_batch_signature || !pso || !pso->is_compute || !rs || pso->rs != rs || !cl->alloc
+    if (!cl->dev->compute_batch_enabled || !pso || !pso->is_compute || !rs || pso->rs != rs || !cl->alloc
             || (pso->pass_class & XS_PASS_PROBE_RESOLVE)
             || !x || x > XS_COMPUTE_BATCH_GROUPS || y != 1 || z != 1 || cl->indirect_predicated
             || !(pipeline = ReadPointerAcquire((void *const volatile *)&pso->compute_batch_pso))) return false;
@@ -2022,19 +2022,18 @@ static bool xs_cl_emit_compute_batch(struct xs_cmd_list *cl, UINT x, UINT y, UIN
         }
     }
 
-    args = cl->compute_batch.args;
+    group_map = cl->compute_batch.group_map;
     size = header + cl->compute_batch.dispatches * stride * sizeof(UINT32);
     grown_size = (size + stride * sizeof(UINT32) + 255) & ~255u;
     size = (size + 255) & ~255u;
-    if (!args || cl->compute_batch.pso != pso || x > XS_COMPUTE_BATCH_GROUPS - cl->compute_batch.groups
-            || (size != grown_size && !xs_cmd_grow_indirect_upload(cl->alloc, args, size, grown_size)))
+    if (!group_map || cl->compute_batch.pso != pso || x > XS_COMPUTE_BATCH_GROUPS - cl->compute_batch.groups
+            || (size != grown_size && !xs_cmd_grow_indirect_upload(cl->alloc, group_map, size, grown_size)))
     {
         xs_cl_close_compute_batch(cl);
-        if (!(args = xs_cmd_alloc_indirect_upload(cl->alloc, header + stride * sizeof(UINT32),
+        if (!(group_map = xs_cmd_alloc_indirect_upload(cl->alloc, header + stride * sizeof(UINT32),
                 header + XS_COMPUTE_BATCH_GROUPS * stride * sizeof(UINT32),
-                &va, &upload, &offset))) return false;
-        *args = (D3D12_DISPATCH_ARGUMENTS){x, 1, 1};
-        cl->compute_batch.group_map = (UINT32 *)((BYTE *)args + 256);
+                &va, NULL, NULL))) return false;
+        cl->compute_batch.group_map = group_map;
         ID3D12GraphicsCommandList6_SetComputeRootSignature(cl->host_cl, rs->compute_batch_rs);
         for (i = 0; i < rs->num_params; ++i)
         {
@@ -2044,14 +2043,11 @@ static bool xs_cl_emit_compute_batch(struct xs_cmd_list *cl, UINT x, UINT y, UIN
                 xs_cl_set_host_table(cl, TRUE, i, handle, cl->cmp_user_data[rs->params[i].user_data_offset]);
             }
         }
-        ID3D12GraphicsCommandList6_SetComputeRootShaderResourceView(cl->host_cl, rs->num_params, va + 256);
+        ID3D12GraphicsCommandList6_SetComputeRootShaderResourceView(cl->host_cl, rs->num_params, va);
         ID3D12GraphicsCommandList6_SetPipelineState(cl->host_cl, pipeline);
-        ID3D12GraphicsCommandList6_ExecuteIndirect(cl->host_cl, cl->dev->compute_batch_signature, 1, upload, offset, NULL, 0);
-        ID3D12GraphicsCommandList6_SetComputeRootSignature(cl->host_cl, rs->host_rs);
         cl->cmp_roots_clobbered = true;
         if (cl->cur_gfx_rs) cl->gfx_roots_clobbered = true;
-        cl->bound_host_pso = NULL;
-        cl->compute_batch.args = args;
+        cl->bound_host_pso = pipeline;
         cl->compute_batch.pso = pso;
         cl->compute_batch.groups = cl->compute_batch.dispatches = 0;
         TRACE("Started compute dispatch batch with %u groups.\n", x);
@@ -2154,7 +2150,7 @@ static void xs_cl_Dispatch_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
     }
     /* Appending uses the guest shadow state. Restore the ordinary root
      * arguments only if this dispatch falls back to the host path. */
-    if (!cl->compute_batch.args) xs_cl_prepare_compute_roots(cl);
+    if (!cl->compute_batch.group_map) xs_cl_prepare_compute_roots(cl);
     if (ensure_host_pso_bound(cl))
     {
         if (cl->dev && cl->dev->in_3d_world && cl->cur_pso && cl->cur_pso->cs.data && cl->cur_pso->cs.size >= 8 && XS_GETENV("XS_LOG_RUN_CS"))
@@ -2234,7 +2230,8 @@ static void xs_cl_Dispatch_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
         {
             xs_cl_close_compute_batch(cl);
             if (cl->cmp_roots_clobbered) xs_cl_prepare_compute_roots(cl);
-            ID3D12GraphicsCommandList6_Dispatch(cl->host_cl, x, y, z);
+            if (cl->bound_host_pso || ensure_host_pso_bound(cl))
+                ID3D12GraphicsCommandList6_Dispatch(cl->host_cl, x, y, z);
         }
     }
     /* An explicit diagnostic fill can also run when the title's pipeline is pending. */
@@ -2550,6 +2547,7 @@ static void WINAPI xs_cl_SetPipelineState(struct xs_cmd_list *cl, struct xs_pso 
         xs_cl_close_mesh_merge(cl);
         xs_cl_close_compute_batch(cl);
     }
+    else if (cl->compute_batch.group_map) return;
     cl->cur_pso = pso;
     cl->bound_host_pso = NULL;
     if (cl->host_cl && pso && pso->host_pso
@@ -3237,15 +3235,15 @@ static void WINAPI xs_cl_SetComputeRootSignature(struct xs_cmd_list *cl, struct 
 {
     if (cl->cur_cmp_rs == rs)
     {
-        if (cl->cmp_roots_clobbered && !cl->compute_batch.args)
+        if (cl->cmp_roots_clobbered && !cl->compute_batch.group_map)
         {
             xs_cl_restore_compute_root_state(cl);
             cl->cmp_roots_clobbered = false;
         }
         return;
     }
-    cl->cur_cmp_rs = rs;
     xs_cl_close_compute_batch(cl);
+    cl->cur_cmp_rs = rs;
     cl->compute_batch_tables = 0;
     memset(cl->cmp_root_kind, 0, sizeof(cl->cmp_root_kind));
     memset(cl->cmp_root_val, 0, sizeof(cl->cmp_root_val));
@@ -3315,7 +3313,7 @@ static void WINAPI xs_cl_SetComputeRootDescriptorTable(struct xs_cmd_list *cl, U
             cl->cmp_root_val[idx] = hh.ptr;
             if (guest_index != UINT_MAX) cl->cmp_guest_tables |= 1ull << idx;
             else cl->cmp_guest_tables &= ~(1ull << idx);
-            if (cl->dev->compute_batch_signature)
+            if (cl->dev->compute_batch_enabled)
             {
                 if (guest_index != UINT_MAX && dh == cl->bound_srv_heap)
                     cl->compute_batch_tables |= UINT64_C(1) << idx;
@@ -3323,7 +3321,7 @@ static void WINAPI xs_cl_SetComputeRootDescriptorTable(struct xs_cmd_list *cl, U
                     cl->compute_batch_tables &= ~(UINT64_C(1) << idx);
             }
         }
-        if (cl->host_cl && !cl->compute_batch.args)
+        if (cl->host_cl && !cl->compute_batch.group_map)
             xs_cl_set_host_table(cl, TRUE, idx, hh, guest_index);
     }
 }
@@ -3490,7 +3488,7 @@ static void WINAPI xs_cl_SetComputeRoot32BitConstant(struct xs_cmd_list *cl, UIN
     record_user_data_const(cl->cur_cmp_rs, cl->cmp_user_data, &cl->cmp_ud_dirty, idx, off, 1, &data);
     if (idx < 64) cl->cmp_root_kind[idx] = 2;
     if (cl->cur_gfx_rs) cl->gfx_roots_clobbered = true;
-    if (cl->host_cl && !cl->compute_batch.args)
+    if (cl->host_cl && !cl->compute_batch.group_map)
         ID3D12GraphicsCommandList6_SetComputeRoot32BitConstant(cl->host_cl, idx, data, off);
 }
 
@@ -3509,7 +3507,7 @@ static void WINAPI xs_cl_SetComputeRoot32BitConstants(struct xs_cmd_list *cl, UI
     record_user_data_const(cl->cur_cmp_rs, cl->cmp_user_data, &cl->cmp_ud_dirty, idx, off, n, (const UINT32 *)d);
     if (idx < 64) cl->cmp_root_kind[idx] = 2;
     if (cl->cur_gfx_rs) cl->gfx_roots_clobbered = true;
-    if (cl->host_cl && !cl->compute_batch.args)
+    if (cl->host_cl && !cl->compute_batch.group_map)
         ID3D12GraphicsCommandList6_SetComputeRoot32BitConstants(cl->host_cl, idx, n, d, off);
 }
 
@@ -3526,6 +3524,7 @@ static void WINAPI xs_cl_SetGraphicsRoot32BitConstants(struct xs_cmd_list *cl, U
 static void WINAPI xs_cl_SetComputeRootCBV(struct xs_cmd_list *cl, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va)
 {
     D3D12_GPU_VIRTUAL_ADDRESS hva = xs_va_to_host_cbv(cl->dev, va, 65536);
+    xs_cl_close_compute_batch(cl);
     xs_rec_cl = cl;
     record_user_data_u64(cl->cur_cmp_rs, cl->cmp_user_data, &cl->cmp_ud_dirty, idx, hva);
     if (idx < 64) { cl->cmp_root_kind[idx] = 3; cl->cmp_root_val[idx] = hva; }
@@ -3548,6 +3547,7 @@ static void WINAPI xs_cl_SetComputeRootSRV(struct xs_cmd_list *cl, UINT idx, D3D
 {
     D3D12_GPU_VIRTUAL_ADDRESS hva;
     if (xs_cl_left_out_builder_bound(cl)) return;
+    xs_cl_close_compute_batch(cl);
     hva = xs_va_to_host_root_view(cl->dev, va, false);
     xs_rec_cl = cl;
     record_user_data_u64(cl->cur_cmp_rs, cl->cmp_user_data, &cl->cmp_ud_dirty, idx, hva);
@@ -3592,6 +3592,7 @@ static void WINAPI xs_cl_SetComputeRootUAV(struct xs_cmd_list *cl, UINT idx, D3D
 {
     D3D12_GPU_VIRTUAL_ADDRESS hva;
     if (xs_cl_left_out_builder_bound(cl)) return;
+    xs_cl_close_compute_batch(cl);
     hva = xs_va_to_host_root_view(cl->dev, va, true);
     xs_rec_cl = cl;
     record_user_data_u64(cl->cur_cmp_rs, cl->cmp_user_data, &cl->cmp_ud_dirty, idx, hva);

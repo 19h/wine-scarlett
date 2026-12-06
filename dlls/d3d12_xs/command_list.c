@@ -5203,15 +5203,43 @@ static void WINAPI xs_cl_nop_void(struct xs_cmd_list *cl) {}
  * earlier pipeline work and flush caches. A title that tells the console not to synchronise by itself issues these
  * between a pass that writes and the pass that reads, and they are then the only ordering point; the host orders
  * nothing between two dispatches unless told. One global unordered-access barrier does that on the host. */
-static void WINAPI xs_cl_SyncPipeX(struct xs_cmd_list *cl, UINT sync_flags, UINT control_flags,
-        D3D12_GPU_VIRTUAL_ADDRESS base, SIZE_T size)
+static HRESULT (CDECL *sync_compute_shader_writes)(ID3D12GraphicsCommandList *list);
+
+static BOOL WINAPI init_scoped_pipe_sync(INIT_ONCE *once, void *param, void **context)
 {
+    sync_compute_shader_writes = (void *)GetProcAddress(GetModuleHandleW(L"wined3d.dll"),
+            "vkd3d_sync_compute_shader_writes");
+    return TRUE;
+}
+
+static void xs_cl_sync_pipe(struct xs_cmd_list *cl, bool compute_only)
+{
+    static INIT_ONCE init = INIT_ONCE_STATIC_INIT;
     D3D12_RESOURCE_BARRIER b;
+
     xs_cl_cmd_mark(cl, "SyncPipeX");
     if (!cl->host_cl) return;
+    if (compute_only && InitOnceExecuteOnce(&init, init_scoped_pipe_sync, NULL, NULL)
+            && sync_compute_shader_writes
+            && SUCCEEDED(sync_compute_shader_writes((ID3D12GraphicsCommandList *)cl->host_cl)))
+        return;
     memset(&b, 0, sizeof(b));
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, 1, &b);
+}
+
+static void WINAPI xs_cl_SyncTopOfPipeX(struct xs_cmd_list *cl, UINT sync_flags, UINT control_flags,
+        D3D12_GPU_VIRTUAL_ADDRESS base, SIZE_T size)
+{
+    xs_cl_sync_pipe(cl, false);
+}
+
+static void WINAPI xs_cl_SyncBottomOfPipeX(struct xs_cmd_list *cl, UINT sync_flags, UINT control_flags,
+        D3D12_GPU_VIRTUAL_ADDRESS base, SIZE_T size)
+{
+    /* Scarlett D3D12XBOX_SYNC_FLAG_CS_PARTIAL_FLUSH with
+     * D3D12XBOX_FLUSH_RANGE_ALL. Other flags may include graphics writers. */
+    xs_cl_sync_pipe(cl, sync_flags == 0x00100000 && !control_flags && !base && size == 0xffffffffff00ull);
 }
 static UINT64 WINAPI xs_cl_nop_u64(struct xs_cmd_list *cl) { return 0; }
 static HRESULT WINAPI xs_cl_nop_hr(struct xs_cmd_list *cl) { return S_OK; }
@@ -5505,8 +5533,8 @@ static const void * const g_xs_gfx_cl_vtbl[150] =
     xs_cl_nop_void,                        /* [128] RSSetShadingRateX */
     xs_cl_DispatchMesh,                    /* [129] +0x408 */
     xs_cl_nop_void,                        /* [130] BuildRaytracingASBatchedX */
-    xs_cl_SyncPipeX,                       /* [131] SyncTopOfPipeX */
-    xs_cl_SyncPipeX,                       /* [132] SyncBottomOfPipeX */
+    xs_cl_SyncTopOfPipeX,                  /* [131] SyncTopOfPipeX */
+    xs_cl_SyncBottomOfPipeX,               /* [132] SyncBottomOfPipeX */
     xs_cl_nop_void,                        /* [133] BuildRaytracingASBatched2X */
     xs_cl_nop_void,                        /* [134] DispatchRaysX */
     xs_cl_nop_void,                        /* [135] PrefetchMemoryX */

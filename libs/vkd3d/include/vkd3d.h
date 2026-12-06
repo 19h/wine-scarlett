@@ -512,6 +512,7 @@ VKD3D_API HRESULT vkd3d_copy_texture_upload_rows(ID3D12GraphicsCommandList *list
 #define VKD3D_BUFFER_UPLOAD_BATCH_SIZE 128
 VKD3D_API HRESULT vkd3d_publish_buffer_uploads(ID3D12GraphicsCommandList *list, unsigned int count,
         ID3D12Resource *const *buffers);
+VKD3D_API HRESULT vkd3d_sync_compute_shader_writes(ID3D12GraphicsCommandList *list);
 struct vkd3d_raw_buffer_range
 {
     ID3D12Resource *resource;

@@ -1739,6 +1739,15 @@ static void xs_stage_add_sync_stats(struct xs_device *dev, const struct xs_stage
     if (stats->bytes) __atomic_fetch_add(&dev->stage_copy_bytes, stats->bytes, __ATOMIC_SEQ_CST);
 }
 
+static inline void xs_stage_set_contents(struct xs_stage_ent *s, UINT32 avail, const struct xs_h128 *hash)
+{
+    s->h_lo = hash->lo;
+    s->h_hi = hash->hi;
+    s->avail = avail;
+    s->hashed = 1;
+    s->content_generation += s->content_generation != UINT32_MAX;
+}
+
 /* dev->stage_lock held. While s->hashed, the digest describes the first s->avail bytes and the tail is zero.
  * A fresh slot starts with ring garbage and leaves here fully initialized. */
 static void xs_stage_store_locked(struct xs_device *dev, struct xs_stage_ent *s, UINT64 avail, bool fresh,
@@ -1752,10 +1761,7 @@ static void xs_stage_store_locked(struct xs_device *dev, struct xs_stage_ent *s,
     {
         if (avail < s->size && !(s->hashed && s->avail == (UINT32)avail))
             memset(dst + avail, 0, (SIZE_T)(s->size - avail));
-        s->h_lo = h.lo;
-        s->h_hi = h.hi;
-        s->avail = (UINT32)avail;
-        s->hashed = 1;
+        xs_stage_set_contents(s, avail, &h);
         if (!fresh) ++stats->copied;
         stats->bytes += avail;
         return;
@@ -1764,6 +1770,7 @@ static void xs_stage_store_locked(struct xs_device *dev, struct xs_stage_ent *s,
     {
         /* the memory went away while it was copied: the slot is part new, part old, and no hash describes it */
         s->hashed = 0;
+        s->content_generation += s->content_generation != UINT32_MAX;
         ++stats->fault;
     }
     /* nothing readable: a slot that was filled before keeps what the GPU last saw, a fresh one reads as zero */
@@ -1780,7 +1787,7 @@ struct xs_stage_view
     UINT64      key_va;
     const BYTE *src;
     UINT64      ring_off, h_lo, h_hi, sync_epoch;
-    UINT32      size, avail, q_gen, ent, hashed;
+    UINT32      size, avail, q_gen, ent, hashed, content_generation;
     struct gameos_read_epoch read_epoch;
     UINT64      readable;
 };
@@ -1798,6 +1805,7 @@ static inline void xs_stage_view_locked(const struct xs_stage_ent *s, UINT32 e, 
     v->q_gen = s->q_gen;
     v->ent = e;
     v->hashed = s->hashed;
+    v->content_generation = s->content_generation;
     v->read_epoch = s->read_epoch;
     v->readable = s->readable;
 }
@@ -1809,17 +1817,33 @@ static inline bool xs_stage_view_matches(const struct xs_stage_view *v, const st
 }
 
 static bool xs_stage_publish_locked(struct xs_device *dev, const struct xs_stage_view *v, UINT64 safe_epoch,
-        UINT64 avail, const struct xs_h128 *observed, struct xs_stage_sync_stats *stats)
+        UINT64 avail, const struct xs_h128 *observed, const BYTE *snapshot,
+        const struct gameos_read_epoch *epoch, struct xs_stage_sync_stats *stats)
 {
     struct xs_stage_ent *s = &dev->stage_ents[v->ent];
 
     if (!xs_stage_view_matches(v, s)) return false;
+    /* A copy made outside the lock must not replace a newer publication
+     * or use the bytes of a mapping whose readability has since changed. */
+    if (snapshot && (s->content_generation != v->content_generation
+            || s->content_generation == UINT32_MAX || !xs_read_epoch_current(epoch)))
+    {
+        snapshot = NULL;
+        observed = NULL;
+    }
     if (observed && s->hashed && s->avail == avail && s->h_lo == observed->lo && s->h_hi == observed->hi)
         ++stats->same; /* another thread already published these bytes */
     else
     {
         stats->pending += v->sync_epoch > safe_epoch;
-        xs_stage_store_locked(dev, s, avail, false, stats);
+        if (snapshot)
+        {
+            memcpy(dev->transient_ptr + s->ring_off, snapshot, avail);
+            xs_stage_set_contents(s, avail, observed);
+            ++stats->copied;
+            stats->bytes += avail;
+        }
+        else xs_stage_store_locked(dev, s, avail, false, stats);
     }
     return s->hashed && s->avail == s->size;
 }
@@ -1833,6 +1857,7 @@ static bool xs_stage_publish_locked(struct xs_device *dev, const struct xs_stage
 static bool xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *v, const UINT64 *safe_epoch, UINT64 avail,
         const struct xs_h128 *observed, struct gameos_read_epoch *epoch, struct xs_stage_sync_stats *stats)
 {
+    BYTE snapshot[2048], *capture = NULL;
     bool queried_layout = avail == ~0ull;
     struct xs_h128 h;
     bool have_h = false, complete;
@@ -1847,7 +1872,13 @@ static bool xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *
             h = *observed;
             have_h = true;
         }
-        else have_h = xs_stage_content_guarded(NULL, v->src, avail, &h);
+        else
+        {
+            if (epoch && epoch->sequence && avail == v->size && avail <= sizeof(snapshot)
+                    && v->content_generation != UINT32_MAX)
+                capture = snapshot;
+            have_h = xs_stage_content_guarded(capture, v->src, avail, &h);
+        }
         if (have_h && h.lo == v->h_lo && h.hi == v->h_hi)
         {
             ++stats->same;
@@ -1858,7 +1889,8 @@ static bool xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *
      * it will read the new bytes. Counted, to tell whether addresses baked into host lists could share slots too. */
     safe = safe_epoch ? *safe_epoch : v->sync_epoch ? xs_device_gpu_safe_epoch(dev) : 0;
     xs_stage_lock(dev);
-    complete = xs_stage_publish_locked(dev, v, safe, avail, have_h ? &h : NULL, stats);
+    complete = xs_stage_publish_locked(dev, v, safe, avail, have_h ? &h : NULL,
+            have_h ? capture : NULL, epoch, stats);
     /* A changed range already owns the publish lock. Retain its new
      * layout proof so the next view lookup can use the bounded read. */
     if (complete && queried_layout && epoch && avail == v->size && xs_read_epoch_current(epoch))
@@ -2003,10 +2035,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
             else
             {
                 memcpy(dev->transient_ptr + s->ring_off, capture ? capture : (const void *)&content, size);
-                s->h_lo = content.lo;
-                s->h_hi = content.hi;
-                s->avail = size;
-                s->hashed = 1;
+                xs_stage_set_contents(s, size, &content);
                 sync_epoch = s->sync_epoch;
                 ++stats->copied;
                 stats->bytes += size;
@@ -2186,7 +2215,7 @@ static void xs_stage_publish_views(struct xs_device *dev, const struct xs_stage_
         }
         if (!count) xs_stage_lock(dev);
         xs_stage_publish_locked(dev, view, safe_epoch, avail,
-                view->hashed && avail == view->avail ? &reads[i].hash : NULL, stats);
+                view->hashed && avail == view->avail ? &reads[i].hash : NULL, NULL, NULL, stats);
         bytes += view->size;
         ++count;
     }
@@ -2228,7 +2257,7 @@ static void xs_stage_query_layout(struct xs_device *dev, struct xs_stage_view *v
 
             v->readable = ranges[i].readable;
             v->read_epoch = epochs[i];
-            if (v->read_epoch.sequence && xs_stage_view_matches(v, s))
+            if (v->read_epoch.sequence && v->readable <= v->size && xs_stage_view_matches(v, s))
             {
                 s->read_epoch = v->read_epoch;
                 s->readable = v->readable;

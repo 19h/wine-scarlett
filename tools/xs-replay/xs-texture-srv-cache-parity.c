@@ -549,11 +549,29 @@ int main(int argc, char **argv)
     ID3D12Device_CreateUnorderedAccessView(device, gpu, NULL, &view_desc, uav);
     if (!buffer) write_srv(xs_device, xs_image, 0, (D3D12_CPU_DESCRIPTOR_HANDLE){0});
 
-    for (pass = 0; pass <= (buffer ? 1 : raw_scratch ? 17 : 16); ++pass)
+    for (pass = 0; pass <= (buffer ? 2 : raw_scratch ? 17 : 16); ++pass)
     {
         unsigned int target = pass % ARRAYSIZE(pattern);
         struct xs_cmd_list *xs_list = NULL;
 
+        if (buffer && pass == 2)
+        {
+            const D3D12_SHADER_RESOURCE_VIEW_DESC replacement = {.Format = DXGI_FORMAT_R32_TYPELESS,
+                    .ViewDimension = D3D12_SRV_DIMENSION_BUFFER, .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    .Buffer = {.NumElements = 4, .Flags = D3D12_BUFFER_SRV_FLAG_RAW}};
+            D3D12_CPU_DESCRIPTOR_HANDLE held = {xs_heap->host_cpu_start.ptr + 2 * xs_heap->host_inc};
+            UINT32 *replacement_data;
+
+            /* The previous readback fence completed. Keep descriptors to
+             * the old buffer alive while replacing the first exact view. */
+            ID3D12Resource_Release(upload);
+            CHECK(ID3D12Device_CreateCommittedResource(device, &upload_heap, 0, &upload_desc, D3D12_RESOURCE_STATE_GENERIC_READ,
+                    NULL, &IID_ID3D12Resource, (void **)&upload));
+            CHECK(ID3D12Resource_Map(upload, 0, NULL, (void **)&replacement_data));
+            replacement_data[3] = pattern[target];
+            ID3D12Resource_Unmap(upload, 0, NULL);
+            ID3D12Device_CreateShaderResourceView(device, upload, &replacement, held);
+        }
         if (!buffer) write_srv(xs_device, xs_image, (target + 1) % ARRAYSIZE(pattern), srv);
         if (submit_xs)
         {
@@ -609,7 +627,7 @@ int main(int argc, char **argv)
             CHECK(ID3D12GraphicsCommandList_Close(list));
             if (buffer)
             {
-                D3D12_CPU_DESCRIPTOR_HANDLE held = {xs_heap->host_cpu_start.ptr + (2 + 2 * pass) * xs_heap->host_inc};
+                D3D12_CPU_DESCRIPTOR_HANDLE held = {xs_heap->host_cpu_start.ptr + (pass == 1 ? 4 : 2) * xs_heap->host_inc};
 
                 ID3D12Device_CopyDescriptorsSimple(device, 1, xs_heap->host_cpu_start, held, heap_desc.Type);
             }
@@ -691,8 +709,8 @@ int main(int argc, char **argv)
     CloseHandle(event);
     if (write) puts("Texture SRVs created after Close matched all 17 fenced shader readbacks.");
     else if (copy) puts("Texture SRVs copied after Close matched all 17 fenced shader readbacks after source replacement.");
-    else if (retained) puts("Reused an unbound buffer view and matched both fenced readbacks after cache eviction.");
-    else if (buffer) puts("Buffer descriptors kept through size and offset eviction matched both fenced readbacks.");
+    else if (retained) puts("Reused an unbound buffer view and matched fenced readbacks after cache eviction and resource replacement.");
+    else if (buffer) puts("Buffer descriptors kept through size and offset eviction matched fenced readbacks after resource replacement.");
     else if (raw_scratch) puts("All 18 fenced readbacks matched through scratch overwrite and detached ring reuse.");
     else puts("Six texture slices overwritten after Close and a descriptor kept through cache eviction matched all 17 fenced readbacks.");
     return 0;

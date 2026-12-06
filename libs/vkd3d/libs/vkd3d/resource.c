@@ -3385,15 +3385,14 @@ void d3d12_desc_flush_vk_heap_updates_locked(struct d3d12_descriptor_heap *descr
     descriptor_writes_flush(&writes, device);
 }
 
-static void d3d12_desc_mark_group_as_modified(struct d3d12_descriptor_heap *heap, unsigned int index,
+static void d3d12_desc_mark_group_mask(struct d3d12_descriptor_heap *heap, unsigned int i, uint32_t mask,
         struct d3d12_device *device)
 {
-    unsigned int i = index / VKD3D_DESCRIPTOR_DIRTY_GROUP_SIZE, head;
     struct d3d12_descriptor_dirty_group *group = &heap->dirty_groups[i];
-    uint64_t bit = UINT64_C(1) << (index % VKD3D_DESCRIPTOR_DIRTY_GROUP_SIZE);
     uint64_t state;
+    unsigned int head;
 
-    if (__atomic_fetch_or(&group->state, bit, __ATOMIC_ACQ_REL) & VKD3D_DESCRIPTOR_GROUP_LINKED)
+    if (__atomic_fetch_or(&group->state, mask, __ATOMIC_ACQ_REL) & VKD3D_DESCRIPTOR_GROUP_LINKED)
         return;
 
     /* A completed write must be visible to a submit even if another
@@ -3414,6 +3413,13 @@ static void d3d12_desc_mark_group_as_modified(struct d3d12_descriptor_heap *heap
 
     if (head == UINT_MAX)
         d3d12_device_notify_descriptor_write(device);
+}
+
+static inline void d3d12_desc_mark_group_as_modified(struct d3d12_descriptor_heap *heap, unsigned int index,
+        struct d3d12_device *device)
+{
+    d3d12_desc_mark_group_mask(heap, index / VKD3D_DESCRIPTOR_DIRTY_GROUP_SIZE,
+            1u << (index % VKD3D_DESCRIPTOR_DIRTY_GROUP_SIZE), device);
 }
 
 static void d3d12_desc_mark_as_modified(struct d3d12_desc *dst, struct d3d12_descriptor_heap *descriptor_heap,
@@ -3466,17 +3472,96 @@ static void d3d12_desc_destroy(struct d3d12_desc *descriptor, struct d3d12_devic
     d3d12_desc_replace(descriptor, NULL, device);
 }
 
-/* This is a major performance bottleneck for some games, so do not load the device
- * pointer from dst_heap. In some cases device will not be used. */
-void d3d12_desc_copy(struct d3d12_desc *dst, const struct d3d12_desc *src, struct d3d12_descriptor_heap *dst_heap,
-        struct d3d12_device *device)
+static bool d3d12_desc_copy_shared_group(struct d3d12_desc *dst, const struct d3d12_desc *src,
+        unsigned int count, struct d3d12_device *device, uint32_t *mask)
 {
-    struct d3d12_desc tmp;
+    union d3d12_desc_object u;
+    uint32_t changed = 0, remaining;
+    unsigned int i, refs;
+    void *common;
 
-    VKD3D_ASSERT(dst != src);
+    if (count < 2 || !(common = __atomic_load_n(&src->s.u.object, __ATOMIC_ACQUIRE))
+            || common != __atomic_load_n(&src[count - 1].s.u.object, __ATOMIC_ACQUIRE))
+        return false;
+    for (i = 0; i < count; ++i)
+    {
+        if (__atomic_load_n(&src[i].s.u.object, __ATOMIC_ACQUIRE) != common) return false;
+        if (__atomic_load_n(&dst[i].s.u.object, __ATOMIC_ACQUIRE) != common) break;
+    }
+    if (i == count)
+    {
+        *mask = 0;
+        return true;
+    }
 
-    tmp.s.u.object = d3d12_desc_get_object_ref(src, device);
-    descriptor_heap_write_atomic(dst_heap, dst, &tmp, device);
+    if (!(u.object = d3d12_desc_get_object_ref(&src[i], device))) return false;
+    for (; i < count; ++i)
+    {
+        if (__atomic_load_n(&src[i].s.u.object, __ATOMIC_ACQUIRE) != u.object)
+        {
+            vkd3d_view_decref(u.object, device);
+            return false;
+        }
+        if (__atomic_load_n(&dst[i].s.u.object, __ATOMIC_ACQUIRE) != u.object)
+            changed |= 1u << i;
+    }
+
+    /* Each changed slot takes a reference. The first acquisition keeps
+     * the shared payload live while we sample the rest of the group. */
+    if (!(refs = vkd3d_popcount(changed))) vkd3d_view_decref(u.object, device);
+    else if (refs > 1) vkd3d_atomic_add_fetch_u32(&u.header->refcount, refs - 1);
+    for (remaining = changed; remaining; remaining &= remaining - 1)
+        d3d12_desc_replace(&dst[vkd3d_log2i(remaining & -remaining)], u.object, device);
+    *mask = changed;
+    return true;
+}
+
+void d3d12_desc_copy_range(struct d3d12_desc *dst, const struct d3d12_desc *src, unsigned int count,
+        struct d3d12_descriptor_heap *dst_heap, struct d3d12_device *device)
+{
+    unsigned int i;
+
+    if (!dst_heap->dirty_groups || count < 8)
+    {
+        for (i = 0; i < count; ++i)
+        {
+            struct d3d12_desc tmp;
+
+            if (__atomic_load_n(&dst[i].s.u.object, __ATOMIC_ACQUIRE)
+                    == __atomic_load_n(&src[i].s.u.object, __ATOMIC_ACQUIRE))
+                continue;
+            tmp.s.u.object = d3d12_desc_get_object_ref(&src[i], device);
+            descriptor_heap_write_atomic(dst_heap, &dst[i], &tmp, device);
+        }
+        return;
+    }
+
+    /* Once this copy returns, a submit can flush all changed slots.
+     * Claim the group's dirty bits after its destination objects are installed. */
+    while (count)
+    {
+        unsigned int group_offset = dst->index % VKD3D_DESCRIPTOR_DIRTY_GROUP_SIZE;
+        unsigned int length = min(count, VKD3D_DESCRIPTOR_DIRTY_GROUP_SIZE - group_offset);
+        uint32_t mask = 0;
+
+        if (!d3d12_desc_copy_shared_group(dst, src, length, device, &mask))
+        {
+            for (i = 0; i < length; ++i)
+            {
+                if (__atomic_load_n(&dst[i].s.u.object, __ATOMIC_ACQUIRE)
+                        == __atomic_load_n(&src[i].s.u.object, __ATOMIC_ACQUIRE))
+                    continue;
+                d3d12_desc_replace(&dst[i], d3d12_desc_get_object_ref(&src[i], device), device);
+                mask |= 1u << i;
+            }
+        }
+        if (mask)
+            d3d12_desc_mark_group_mask(dst_heap, dst->index / VKD3D_DESCRIPTOR_DIRTY_GROUP_SIZE,
+                    mask << group_offset, device);
+        dst += length;
+        src += length;
+        count -= length;
+    }
 }
 
 static VkDeviceSize vkd3d_get_required_texel_buffer_alignment(const struct d3d12_device *device,

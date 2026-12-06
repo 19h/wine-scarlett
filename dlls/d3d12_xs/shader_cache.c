@@ -25,7 +25,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x58534367u /* Simplify legacy FP32 multiply and output clamp. */
+#define SHADER_CACHE_VERSION 0x58534368u /* Emit direct branches for forward compute regions. */
 #define MEM_CACHE_BUCKETS    1024u
 #define CACHE_DIR_CHARS (MAX_PATH - (ARRAY_SIZE(L"\\00000000000000000000000000000000.spv") - 1))
 

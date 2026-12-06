@@ -179,6 +179,7 @@ struct vkd3d_vulkan_info
     bool uav_read_without_format;
     bool packed_b5_uav;
     bool scarlett_packed_float16;
+    bool scarlett_robust_texel_reads;
 
     bool vertex_attrib_zero_divisor;
     unsigned int max_vertex_attrib_divisor;

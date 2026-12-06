@@ -4242,6 +4242,15 @@ BOOL CDECL vkd3d_scarlett_create_wide_buffer_srv(ID3D12Device *iface, ID3D12Reso
             || size / 16 > device->vk_info.device_limits.maxTexelBufferElements
             || (offset + resource->buffer_offset) % vkd3d_get_required_texel_buffer_alignment(device, format))
         return FALSE;
+    if (device->vk_info.scarlett_robust_texel_reads)
+    {
+        const struct vkd3d_format *raw = vkd3d_get_format(device, DXGI_FORMAT_R32_UINT, false);
+
+        /* The native bounds path needs both views over the same byte range. */
+        if (!raw || size / 4 > device->vk_info.device_limits.maxTexelBufferElements
+                || (offset + resource->buffer_offset) % vkd3d_get_required_texel_buffer_alignment(device, raw))
+            return FALSE;
+    }
     if (!vkd3d_create_buffer_view_for_resource(device, VKD3D_DESCRIPTOR_MAGIC_SRV, resource, format->dxgi_format,
             offset / 16, size / 16, 0, 0, &tmp.s.u.view))
         return FALSE;

@@ -756,6 +756,7 @@ static void xs_desc_init_wide_buffer_srv(const struct xs_device *dev, ID3D12Reso
 {
     if (dev->create_wide_buffer_srv && stride && !(stride & 15) && stride <= 0x3fff
             && !(offset & 15) && bytes >= 16 && bytes / 16 <= UINT_MAX
+            && (!dev->wide_buffer_robust_reads || !(bytes & 15))
             && mapping == D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING)
     {
         *view = (struct xs_typed_view){resource, offset / 16, bytes / 16, DXGI_FORMAT_R32G32B32A32_UINT, mapping};

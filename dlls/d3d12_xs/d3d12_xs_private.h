@@ -960,6 +960,7 @@ struct xs_device
     ID3D12PipelineState *indirect_two_source_pso;
     bool placed_watch_snapshot_active; /* dev->lock, at most one upload scan */
     struct xs_resource *placed_watch_retired; /* final releases during the borrowed scan */
+    bool wide_buffer_robust_reads;
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);
@@ -1216,6 +1217,7 @@ struct xs_shader_blob
 /* Shader translation options carried alongside the A8 render-target mask. */
 #define XS_SHADER_QUAD_MASK_SHIFT 8
 #define XS_SHADER_QUAD_MASK_FLAGS (0xfu << XS_SHADER_QUAD_MASK_SHIFT)
+#define XS_SHADER_WIDE_BUFFER_ROBUST_READS (1u << 22)
 #define XS_SHADER_BUFFER_EXEC_GUARD (1u << 23)
 #define XS_SHADER_PACKED_FLOAT16 (1u << 24)
 #define XS_SHADER_WIDE_BUFFER_SRV (1u << 25)

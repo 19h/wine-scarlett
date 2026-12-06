@@ -1426,23 +1426,23 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
                  * a sparse buffer and keep their individual offsets. */
                 if (!registered && dev->sparse)
                     stable = xs_resource_get_or_create_sparse_srv(dev, va, size, true);
+                if (!stable && !registered && stride)
+                    stable = xs_resource_get_or_create_static_upload_window(dev, va, size);
                 if (!stable) stable = xs_persistent_buffer_view(dev, va, size);
             }
         }
         if (stable)
         {
             D3D12_SHADER_RESOURCE_VIEW_DESC view = {0};
-            UINT64 offset = 0;
+            UINT64 offset = va - stable->xbox_va;
             if (stride) xs_resource_track_static_upload(stable);
             view.Format = DXGI_FORMAT_R32_TYPELESS;
             view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
             view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             view.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
             view.Buffer.NumElements = size / 4;
-            if (stable->sparse)
-                offset = va - stable->xbox_va;
-            else if (stable->host_pool_idx == XS_MEM_POOL_RAW_SRV)
-                offset = stable->host_pool_off;
+            if (stable->host_pool_idx == XS_MEM_POOL_RAW_SRV)
+                offset += stable->host_pool_off;
             view.Buffer.FirstElement = offset / 4;
             /* With the same backing, there is no publication for another
              * table sharing this descriptor page to observe. */
@@ -1453,7 +1453,7 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
             }
             else if (de->native_buffer_va_generation)
                 xs_desc_invalidate_table_slot(dst_heap, idx);
-            staged = stable->host_va + (stable->sparse ? offset : 0);
+            staged = stable->host_va + (va - stable->xbox_va);
             staged_size = size;
             xs_desc_init_wide_buffer_srv(dev, stable->host_res, offset, size, stride,
                     D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, &typed_view, &tclass);
@@ -4403,6 +4403,7 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
                  * typed alternate. Other offsets use the aligned mirror. */
                 if (dev->sparse && !(va & 15))
                     stable = xs_resource_get_or_create_sparse_srv(dev, va, size, true);
+                if (!stable) stable = xs_resource_get_or_create_static_upload_window(dev, va, size);
                 if (!stable) stable = xs_persistent_buffer_view(dev, va, size);
                 if (stable)
                 {

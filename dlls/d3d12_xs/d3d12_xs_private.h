@@ -962,6 +962,7 @@ struct xs_device
     struct xs_resource *placed_watch_retired; /* final releases during the borrowed scan */
     bool wide_buffer_robust_reads;
     bool host_push_root_cbv;
+    BOOL (CDECL *supports_static_upload_srv_range)(ID3D12Device *, UINT64, UINT64);
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);
@@ -1054,6 +1055,7 @@ struct xs_resource
     struct gameos_read_epoch  static_upload_watch_epoch; /* upload_lock, covers watch eligibility */
     UINT64                    static_upload_watch_base;
     UINT64                    static_upload_watch_generation;
+    bool                      static_upload_window;
 };
 
 static inline void xs_resource_mark_cpu_dirty(struct xs_resource *res)
@@ -1693,6 +1695,7 @@ HRESULT xs_resource_create_placed(struct xs_device *dev, struct xs_heap *heap, U
 struct xs_resource *xs_resource_get_or_create_raw(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va,
         const D3D12_RESOURCE_DESC *rdesc, DXGI_FORMAT view_fmt, UINT32 req_base_mip);
 struct xs_resource *xs_resource_get_or_create_sparse_srv(struct xs_device *dev, UINT64 va, UINT64 size, bool whole_tiles);
+struct xs_resource *xs_resource_get_or_create_static_upload_window(struct xs_device *dev, UINT64 va, UINT32 size);
 void xs_device_release_raw_placed_resources(struct xs_device *dev);
 void xs_device_sweep_host_copies(struct xs_device *dev);
 void xs_device_stop_host_sweep(struct xs_device *dev);

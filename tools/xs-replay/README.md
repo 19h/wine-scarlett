@@ -347,6 +347,12 @@ compare upload and present time, frame-time percentiles and captured output.
 The [backport validation record](victory-backport-validation.md) lists the
 verified coverage and outstanding rollout gates.
 
+On supported backends, static structured and R16 buffer views can share an
+upload mirror for a readable 4 KiB guest page once several views use it.
+Each descriptor retains its original byte range. Set `XS_STATIC_UPLOAD_WINDOWS=0`
+to compare against individual mirrors. Sparse backing, where available and
+enabled, takes precedence.
+
 The private watch trial needs Linux asynchronous write watch in the matching
 Unix NTDLL. `XS_AUDIT_STATIC_PRIVATE_WATCH=1` also compares views that the dirty
 pass skipped every 50th world frame. `raced` counts changed views whose

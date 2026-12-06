@@ -334,7 +334,8 @@ struct gameos_watch_group
 {
     UINT64 validated_generation;
     UINT64 first_page, end_page;
-    UINT32 slice_count, reserved;
+    UINT32 slice_count;
+    UINT32 changed; /* Set by GameOS when the slices change, cleared by the caller. */
 };
 
 #endif

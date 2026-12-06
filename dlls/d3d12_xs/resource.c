@@ -2152,29 +2152,45 @@ static UINT64 xs_stage_view_readable(const struct xs_stage_view *view)
     return !view->read_epoch.sequence || xs_read_epoch_current(&view->read_epoch) ? view->readable : ~0ull;
 }
 
-/* Most mirrors still hold the submitted bytes. Compare a window with one
- * exception frame. If a mapping disappears during the read, discard these
- * observations and let the individual guarded refreshes handle it. */
-static bool xs_stage_compare_views(const struct xs_stage_view *views, UINT32 count,
-        struct xs_stage_read *reads, UINT64 *same)
+static FORCEINLINE bool xs_stage_read_matches(const struct xs_stage_view *view, struct xs_stage_read *read, UINT64 avail)
+{
+    read->avail = avail;
+    if (!view->hashed || !avail || avail != view->avail) return false;
+    read->hash = xs_stage_content(NULL, view->src, avail);
+    return read->hash.lo == view->h_lo && read->hash.hi == view->h_hi;
+}
+
+/* Compare the ranges with a current layout proof before querying the VM.
+ * The retry covers only ranges whose proof was missing or expired. */
+static bool xs_stage_compare_views(const struct xs_stage_view *views, UINT64 pending,
+        struct xs_stage_read *reads, UINT64 *same, UINT64 *unproved)
 {
     volatile bool ok = true;
 
     __TRY
     {
-        UINT64 matched = 0;
-        UINT32 i;
+        UINT64 matched = *same;
 
-        for (i = 0; i < count; ++i)
+        if (unproved)
         {
-            const struct xs_stage_view *view = &views[i];
-            struct xs_stage_read *read = &reads[i];
+            UINT32 i, count = 64 - __builtin_clzll(pending);
 
-            read->avail = xs_stage_view_readable(view);
-            if (!view->hashed || !read->avail || read->avail != view->avail) continue;
-            read->hash = xs_stage_content(NULL, view->src, read->avail);
-            if (read->hash.lo == view->h_lo && read->hash.hi == view->h_hi) matched |= (UINT64)1 << i;
+            for (i = 0; i < count; ++i)
+            {
+                const struct xs_stage_view *view = &views[i];
+
+                if (!xs_read_epoch_current(&view->read_epoch)) *unproved |= (UINT64)1 << i;
+                else if (xs_stage_read_matches(view, &reads[i], view->readable)) matched |= (UINT64)1 << i;
+            }
         }
+        else
+            for (; pending; pending &= pending - 1)
+            {
+                UINT32 i = __builtin_ctzll(pending);
+                const struct xs_stage_view *view = &views[i];
+
+                if (xs_stage_read_matches(view, &reads[i], xs_stage_view_readable(view))) matched |= (UINT64)1 << i;
+            }
         *same = matched;
     }
     __EXCEPT_PAGE_FAULT
@@ -2224,7 +2240,7 @@ static void xs_stage_publish_views(struct xs_device *dev, const struct xs_stage_
 
 /* Cache layout only. A matching epoch still requires comparing the title's
  * bytes at submission, including writes through a different VA. */
-static void xs_stage_query_layout(struct xs_device *dev, struct xs_stage_view *views, UINT32 count)
+static void xs_stage_query_layout(struct xs_device *dev, struct xs_stage_view *views, UINT64 pending)
 {
     struct gameos_read_range ranges[XS_STAGE_SYNC_BATCH];
     struct gameos_read_epoch epochs[XS_STAGE_SYNC_BATCH];
@@ -2233,13 +2249,12 @@ static void xs_stage_query_layout(struct xs_device *dev, struct xs_stage_view *v
     static LONG batch_unavailable;
     LONG status = STATUS_NOT_SUPPORTED;
 
-    for (i = 0; i < count; ++i)
+    for (; pending; pending &= pending - 1)
     {
-        if (xs_read_epoch_current(&views[i].read_epoch)) continue;
+        i = __builtin_ctzll(pending);
         ranges[needed] = (struct gameos_read_range){(UINT_PTR)views[i].src, views[i].size};
         indices[needed++] = i;
     }
-    if (!needed) return;
 
     if ((needed == 1 || !ReadAcquire(&batch_unavailable)) && (call = xs_watch_graphics_call()))
     {
@@ -2314,7 +2329,7 @@ void xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists
         struct xs_stage_read reads[XS_STAGE_SYNC_BATCH];
         UINT32 budget = ARRAY_SIZE(views), used = 0;
         UINT32 quarters = 0;
-        UINT64 same = 0;
+        UINT64 pending, same = 0, unproved = 0;
         bool compared;
 
         xs_stage_lock(dev);
@@ -2361,11 +2376,26 @@ void xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists
         xs_transient_touch_mask(dev, quarters);
         xs_stage_unlock(dev);
         if (!used) continue;
-        xs_stage_query_layout(dev, views, used);
-        compared = xs_stage_compare_views(views, used, reads, &same);
+        pending = UINT64_MAX >> (64u - used);
+        compared = xs_stage_compare_views(views, pending, reads, &same, &unproved);
+        if (!compared)
+        {
+            UINT32 k;
+
+            /* The fault may have interrupted the layout checks. Complete
+             * them before the guarded per-range fallback. */
+            for (k = 0; k < used; ++k)
+                if (!xs_read_epoch_current(&views[k].read_epoch)) unproved |= (UINT64)1 << k;
+        }
+        if (unproved)
+        {
+            xs_stage_query_layout(dev, views, unproved);
+            if (compared) compared = xs_stage_compare_views(views, unproved, reads, &same, NULL);
+        }
+        /* Discard the whole window after a fault in either comparison. */
+        if (!compared) same = 0;
         stats.same += __builtin_popcountll(same);
-        xs_stage_publish_views(dev, views, compared ? reads : NULL,
-                (UINT64_MAX >> (64u - used)) & ~same, safe_epoch, &stats);
+        xs_stage_publish_views(dev, views, compared ? reads : NULL, pending & ~same, safe_epoch, &stats);
     }
     xs_stage_add_sync_stats(dev, &stats);
     xs_ft_add(XS_FT_STAGE_SYNC, ft0);

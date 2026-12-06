@@ -1363,8 +1363,10 @@ struct xs_sparse_upload_diff
 
 struct xs_sparse_patch
 {
-    UINT32 word, mask, value;
+    UINT32 word_and_mask, value;
 };
+C_ASSERT(sizeof(struct xs_sparse_patch) == 2 * sizeof(UINT32));
+C_ASSERT(XS_SPARSE_BANK_SIZE / sizeof(UINT32) <= (1u << XS_SPARSE_PATCH_WORD_BITS));
 
 struct xs_sparse_upload_jobs
 {
@@ -1444,10 +1446,21 @@ static void CALLBACK xs_sparse_compare_uploads(PTP_CALLBACK_INSTANCE instance, v
     }
 }
 
+static inline struct xs_sparse_patch xs_sparse_patch_word(const BYTE *snapshot,
+        UINT32 tile_word, UINT32 word, UINT32 mask)
+{
+    struct xs_sparse_patch patch;
+
+    patch.word_and_mask = (tile_word + word) | (mask << XS_SPARSE_PATCH_WORD_BITS);
+    memcpy(&patch.value, snapshot + word * sizeof(UINT32), sizeof(patch.value));
+    return patch;
+}
+
 static UINT32 xs_sparse_pack_patches(const struct xs_sparse_upload_diff *diff,
         UINT32 tile_offset, struct xs_sparse_patch *patches)
 {
     UINT32 i, count = 0, word = ~0u, mask = 0;
+    UINT32 tile_word = tile_offset / sizeof(UINT32);
 
     /* Runs are ordered and disjoint. Merge changes to the same dword
      * before writing the record to write-combined upload memory. */
@@ -1463,27 +1476,17 @@ static UINT32 xs_sparse_pack_patches(const struct xs_sparse_upload_diff *diff,
             if (word != next)
             {
                 if (mask)
-                {
-                    UINT32 value;
-
-                    memcpy(&value, diff->snapshot + word * 4, sizeof(value));
-                    patches[count++] = (struct xs_sparse_patch){tile_offset / 4 + word, mask, value & mask};
-                }
+                    patches[count++] = xs_sparse_patch_word(diff->snapshot, tile_word, word, mask);
                 word = next;
                 mask = 0;
             }
-            mask |= (~0u >> (8 * (4 - size))) << (8 * byte);
+            mask |= ((1u << size) - 1) << byte;
             offset += size;
             remaining -= size;
         }
     }
     if (mask)
-    {
-        UINT32 value;
-
-        memcpy(&value, diff->snapshot + word * 4, sizeof(value));
-        patches[count++] = (struct xs_sparse_patch){tile_offset / 4 + word, mask, value & mask};
-    }
+        patches[count++] = xs_sparse_patch_word(diff->snapshot, tile_word, word, mask);
     return count;
 }
 

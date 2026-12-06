@@ -2851,14 +2851,15 @@ struct xs_watch_scatter
     VkBufferCopy regions[XS_WATCH_SCATTER_REGIONS];
 };
 
-static ID3D12PipelineState *xs_create_watch_scatter_pipeline(struct xs_device *dev, ID3D12RootSignature *root, bool vector)
+static ID3D12PipelineState *xs_create_watch_scatter_pipeline(struct xs_device *dev, ID3D12RootSignature *root,
+        bool vector, bool pairs)
 {
     D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {.pRootSignature = root};
     ID3D12PipelineState *pipeline = NULL;
     struct xs_spirv_result shader;
     HRESULT hr;
 
-    if (!xs_spirv_build_watch_scatter_cs(&shader, vector)) return NULL;
+    if (!xs_spirv_build_watch_scatter_cs(&shader, vector, pairs)) return NULL;
     desc.CS = (D3D12_SHADER_BYTECODE){shader.words, shader.word_count * sizeof(*shader.words)};
     hr = ID3D12Device2_CreateComputePipelineState(dev->host_dev, &desc, &IID_ID3D12PipelineState, (void **)&pipeline);
     HeapFree(GetProcessHeap(), 0, shader.words);
@@ -2886,10 +2887,17 @@ void xs_device_init_watch_scatter(struct xs_device *dev)
         return;
     if ((scatter->dispatch = (void *)GetProcAddress(backend, "vkd3d_dispatch_buffer_upload"))
             && SUCCEEDED(create_root(dev->host_dev0, &root_desc, &scatter->root))
-            && (scatter->pipeline = xs_create_watch_scatter_pipeline(dev, scatter->root, false)))
+            && (scatter->pipeline = xs_create_watch_scatter_pipeline(dev, scatter->root, false, false)))
     {
-        scatter->vector_dispatch = (void *)GetProcAddress(backend, "vkd3d_dispatch_vector_buffer_upload");
-        if (scatter->vector_dispatch) scatter->vector_pipeline = xs_create_watch_scatter_pipeline(dev, scatter->root, true);
+        scatter->vector_dispatch = (void *)GetProcAddress(backend, "vkd3d_dispatch_vector_buffer_upload_pairs");
+        if (scatter->vector_dispatch)
+        {
+            scatter->vector_pipeline = xs_create_watch_scatter_pipeline(dev, scatter->root, true, true);
+            if (scatter->vector_pipeline) TRACE("Enabled paired indices for vector upload scatter.\n");
+        }
+        if (!scatter->vector_pipeline && (scatter->vector_dispatch = (void *)GetProcAddress(backend,
+                "vkd3d_dispatch_vector_buffer_upload")))
+            scatter->vector_pipeline = xs_create_watch_scatter_pipeline(dev, scatter->root, true, false);
         dev->watch_scatter = scatter;
         return;
     }

@@ -1756,6 +1756,7 @@ static void xs_device_init_mesh_merge(struct xs_device *dev)
 {
     const D3D12_INDIRECT_ARGUMENT_DESC arg = {.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH};
     const D3D12_COMMAND_SIGNATURE_DESC sig = {XS_INDIRECT_BATCH_STRIDE, 1, &arg};
+    UINT (CDECL *draw_limit)(ID3D12Device *);
     HMODULE backend;
 
     if (!xs_mesh_merge_enabled() || !dev->set_scarlett_descriptor_table
@@ -1764,6 +1765,8 @@ static void xs_device_init_mesh_merge(struct xs_device *dev)
     dev->bind_mesh_merge = (void *)GetProcAddress(backend, "vkd3d_bind_mesh_batch");
     dev->set_mesh_merge_view = (void *)GetProcAddress(backend, "vkd3d_set_mesh_batch_view");
     dev->add_mesh_merge_view = (void *)GetProcAddress(backend, "vkd3d_add_mesh_batch_view");
+    draw_limit = (void *)GetProcAddress(backend, "vkd3d_get_mesh_batch_draw_limit");
+    dev->mesh_merge_draw_limit = draw_limit ? draw_limit(dev->host_dev0) : WINE_D3D12_MESH_BATCH_VIEW_COUNT;
     if (dev->create_mesh_merge_root && dev->bind_mesh_merge && dev->set_mesh_merge_view)
         ID3D12Device2_CreateCommandSignature(dev->host_dev, &sig, NULL,
                 &IID_ID3D12CommandSignature, (void **)&dev->mesh_merge_signature);

@@ -211,7 +211,8 @@ int main(int argc, char **argv)
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {1, &range}}};
     const bool two_sources = argc == 6 && !strcmp(argv[3], "--guest-two-sources");
     const bool wide = two_sources || (argc == 6 && !strcmp(argv[3], "--guest-wide"));
-    const bool full = wide || (argc == 6 && !strcmp(argv[3], "--guest-full"));
+    const bool unique = argc == 6 && !strcmp(argv[3], "--guest-unique-views");
+    const bool full = wide || unique || (argc == 6 && !strcmp(argv[3], "--guest-full"));
     const unsigned full_draws = wide ? 257 : 65;
     const bool paged_split = argc == 6 && !strcmp(argv[3], "--guest-paged-table-split");
     const bool paged = paged_split || (argc == 6 && !strcmp(argv[3], "--guest-paged-table"));
@@ -293,6 +294,7 @@ int main(int argc, char **argv)
     struct xs_desc_heap *guest_heap = NULL;
     struct xs_cmd_sig *guest_indirect;
     struct xs_resource *guest_records, *alternate_records = NULL, *guest_buffers[2];
+    struct xs_resource *unique_buffers[WINE_D3D12_MESH_BATCH_VIEW_COUNT + 1];
     ID3D12Device2 *device;
     ID3D12RootSignature *root;
     ID3D12PipelineState *pso;
@@ -492,6 +494,27 @@ int main(int argc, char **argv)
         words[134] = words[136] = 0x3f800000;
         ID3D12Resource_Unmap(root_buffers[0], 0, NULL);
     }
+    if (unique)
+    {
+        D3D12_RESOURCE_DESC view_buffer = buffer;
+
+        view_buffer.Width = 512;
+        EXPECT(full_draws == ARRAYSIZE(unique_buffers));
+        for (unsigned i = 0; i < full_draws; ++i)
+        {
+            CHECK(METHOD(scarlett, 27, committed_fn)(scarlett, &up, 0, &view_buffer, D3D12_RESOURCE_STATE_GENERIC_READ,
+                    NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&unique_buffers[i]));
+            CHECK(ID3D12Resource_Map(unique_buffers[i]->host_res, 0, NULL, (void **)&words));
+            for (unsigned component = 0; component < 3; ++component)
+            {
+                UINT32 *colour = &words[65 + 4 * component];
+
+                memset(colour, 0, 3 * sizeof(*colour));
+                colour[component] = colour[3] = 0x3f800000;
+            }
+            ID3D12Resource_Unmap(unique_buffers[i]->host_res, 0, NULL);
+        }
+    }
     if (table)
     {
         const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -531,15 +554,21 @@ int main(int argc, char **argv)
         static const UINT32 constants[][2] = {{0, 4}, {1, 20}, {1, 36}};
         static const UINT32 out_of_bounds[] = {1, 512};
         typedef void (WINAPI *set_rate_fn)(void *, D3D12_SHADING_RATE, const D3D12_SHADING_RATE_COMBINER *);
+        UINT (CDECL *query_draw_limit)(ID3D12Device *);
         const D3D12_SHADING_RATE_COMBINER combiners[] = {D3D12_SHADING_RATE_COMBINER_PASSTHROUGH,
                 rate_combiner ? D3D12_SHADING_RATE_COMBINER_MAX : D3D12_SHADING_RATE_COMBINER_PASSTHROUGH};
         const unsigned warmup = 8 * WINE_D3D12_MESH_BATCH_VIEW_COUNT;
         const unsigned timed = (time_rate || time_fence ? 32 : 256) * WINE_D3D12_MESH_BATCH_VIEW_COUNT;
-        const unsigned group_size = rate_boundary ? 1 : short_groups ? 4 : WINE_D3D12_MESH_BATCH_VIEW_COUNT;
         const unsigned draws = time_guest ? warmup + timed : full ? full_draws : 2;
-        const unsigned full_groups = (full_draws + WINE_D3D12_MESH_BATCH_VIEW_COUNT - 1) / WINE_D3D12_MESH_BATCH_VIEW_COUNT;
+        unsigned limit = WINE_D3D12_MESH_BATCH_VIEW_COUNT, group_size, full_groups;
         LARGE_INTEGER start, end, frequency;
 
+        query_draw_limit = (void *)GetProcAddress(backend, "vkd3d_get_mesh_batch_draw_limit");
+        if (guest_root->mesh_merge_shared_srv && query_draw_limit && !unique)
+            limit = min(XS_INDIRECT_BATCH_RECORDS, query_draw_limit((ID3D12Device *)device));
+        EXPECT(limit);
+        group_size = rate_boundary ? 1 : short_groups ? 4 : limit;
+        full_groups = (full_draws + limit - 1) / limit;
         METHOD(guest_list, 25, set_root_fn)(guest_list, &guest_pso);
         if (time_guest) EXPECT(QueryPerformanceFrequency(&frequency));
         for (unsigned i = 0; i < draws; ++i)
@@ -557,7 +586,8 @@ int main(int argc, char **argv)
             METHOD(guest_list, 40, set_constants_fn)(guest_list, 1, 2,
                     shared_oob && colour == 1 ? out_of_bounds : constants[colour], 0);
             METHOD(guest_list, 44, set_srv_fn)(guest_list, 0,
-                    time_offsets ? guest_buffers[0]->xbox_va + 256 * (arg + 1)
+                    unique ? unique_buffers[i]->xbox_va + 256
+                    : time_offsets ? guest_buffers[0]->xbox_va + 256 * (arg + 1)
                     : shared_view ? guest_buffers[0]->xbox_va + 256 * (colour + 1)
                     : guest_buffers[!!colour]->xbox_va + 256);
             if (table) METHOD(guest_list, 36, set_table_fn)(guest_list, 2, tables[colour]);
@@ -568,7 +598,8 @@ int main(int argc, char **argv)
         {
             CHECK(METHOD(guest_list, 9, close_fn)(guest_list));
             QueryPerformanceCounter(&end);
-            EXPECT(guest_list->mesh_merge_runs == draws / group_size);
+            EXPECT(guest_list->mesh_merge_runs >= (draws + group_size - 1) / group_size);
+            if (rate_boundary || short_groups) EXPECT(guest_list->mesh_merge_runs == draws / group_size);
             EXPECT(guest_list->mesh_merge_appended == draws - guest_list->mesh_merge_runs);
             printf("Recorded and closed %u guest mesh draws in %.3f ms (%u batches including warmup)\n", timed,
                     (double)(end.QuadPart - start.QuadPart) * 1000 / frequency.QuadPart, guest_list->mesh_merge_runs);
@@ -706,5 +737,7 @@ int main(int argc, char **argv)
         if (!source_pinned) EXPECT(!IUnknown_Release((IUnknown *)alternate_records));
     }
     else CHECK(ID3D12CommandAllocator_Reset(allocator));
+    if (unique)
+        for (unsigned i = 0; i < full_draws; ++i) IUnknown_Release((IUnknown *)unique_buffers[i]);
     return 0;
 }

@@ -1344,7 +1344,22 @@ struct xs_indirect_source
     UINT64 base;
 };
 
-struct xs_indirect_upload;
+struct xs_indirect_upload
+{
+    struct xs_indirect_upload *next;
+    ID3D12Resource *resource;
+    BYTE *data;
+    UINT64 va;
+    UINT size;
+};
+
+struct xs_ia_snapshot
+{
+    UINT_PTR source;
+    BYTE *data;
+    UINT size, readable, capacity;
+    D3D12_GPU_VIRTUAL_ADDRESS va;
+};
 
 struct xs_cmd_alloc
 {
@@ -1360,6 +1375,7 @@ struct xs_cmd_alloc
     UINT32                  indirect_upload_offset;
     struct xs_resource    **indirect_sources;
     UINT32                  indirect_source_count, indirect_source_capacity;
+    struct xs_ia_snapshot   ia_snapshot;
 };
 
 /* kind: 0 = store val; 1 = store the GPU clock, 2 = store the system clock (D3D12XBOX_WRITE_VALUE_BOP_FLAG_*
@@ -1759,7 +1775,7 @@ bool xs_shader_report_mode(void);
 int xs_shader_strict_mode(void);
 UINT32 xs_cl_dbg_read_breadcrumb(struct xs_cmd_list *cl);
 void xs_cl_dbg_poison_breadcrumb(struct xs_cmd_list *cl);
-D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_sized(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size);
+D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_ia(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size);
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size);
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va);
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_root_view(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, bool writable);

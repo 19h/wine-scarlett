@@ -1788,6 +1788,22 @@ static inline bool xs_stage_view_matches(const struct xs_stage_view *v, const st
             && s->ring_off == v->ring_off && s->q_gen == v->q_gen;
 }
 
+static bool xs_stage_publish_locked(struct xs_device *dev, const struct xs_stage_view *v, UINT64 safe_epoch,
+        UINT64 avail, const struct xs_h128 *observed, struct xs_stage_sync_stats *stats)
+{
+    struct xs_stage_ent *s = &dev->stage_ents[v->ent];
+
+    if (!xs_stage_view_matches(v, s)) return false;
+    if (observed && s->hashed && s->avail == avail && s->h_lo == observed->lo && s->h_hi == observed->hi)
+        ++stats->same; /* another thread already published these bytes */
+    else
+    {
+        stats->pending += v->sync_epoch > safe_epoch;
+        xs_stage_store_locked(dev, s, avail, false, stats);
+    }
+    return s->hashed && s->avail == s->size;
+}
+
 /* dev->lock NOT held. Make the slot of the entry seen as v equal to title memory.
  * The memory is probed and compared by hash without the device lock: that is the usual outcome, and it must neither
  * hold up the recording threads nor be able to fault with the lock held. Only when the bytes differ is the lock
@@ -1797,9 +1813,9 @@ static inline bool xs_stage_view_matches(const struct xs_stage_view *v, const st
 static bool xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *v, const UINT64 *safe_epoch, UINT64 avail,
         const struct xs_h128 *observed, struct gameos_read_epoch *epoch, struct xs_stage_sync_stats *stats)
 {
-    struct xs_stage_ent *s;
     struct xs_h128 h;
-    bool have_h = false, complete = false, pending;
+    bool have_h = false, complete;
+    UINT64 safe;
 
     if (avail == ~0ull) avail = xs_mirror_readable_bytes_at(v->src, v->size, epoch);
     if (!avail) return false; /* unmapped: the slot keeps what the GPU last saw */
@@ -1819,23 +1835,9 @@ static bool xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *
     }
     /* A list this slot was brought up to date for may not have run yet (its submit epoch is not below sync_epoch):
      * it will read the new bytes. Counted, to tell whether addresses baked into host lists could share slots too. */
-    pending = v->sync_epoch && v->sync_epoch > (safe_epoch ? *safe_epoch : xs_device_gpu_safe_epoch(dev));
+    safe = safe_epoch ? *safe_epoch : v->sync_epoch ? xs_device_gpu_safe_epoch(dev) : 0;
     xs_stage_lock(dev);
-    s = &dev->stage_ents[v->ent];
-    if (xs_stage_view_matches(v, s))
-    {
-        if (have_h && s->hashed && s->avail == (UINT32)avail && s->h_lo == h.lo && s->h_hi == h.hi)
-        {
-            /* another thread (a submission on another queue) stored these very bytes in the meantime */
-            ++stats->same;
-        }
-        else
-        {
-            stats->pending += pending;
-            xs_stage_store_locked(dev, s, avail, false, stats);
-        }
-        complete = s->hashed && s->avail == s->size;
-    }
+    complete = xs_stage_publish_locked(dev, v, safe, avail, have_h ? &h : NULL, stats);
     xs_stage_unlock(dev);
     return complete;
 }
@@ -2117,6 +2119,43 @@ static bool xs_stage_compare_views(const struct xs_stage_view *views, UINT32 cou
     return ok;
 }
 
+static void xs_stage_publish_views(struct xs_device *dev, const struct xs_stage_view *views,
+        const struct xs_stage_read *reads, UINT64 pending, UINT64 safe_epoch, struct xs_stage_sync_stats *stats)
+{
+    const UINT32 byte_limit = 16 * 1024, view_limit = 8;
+    UINT32 bytes = 0, count = 0;
+
+    for (; pending; pending &= pending - 1)
+    {
+        UINT32 i = __builtin_ctzll(pending);
+        const struct xs_stage_view *view = &views[i];
+        UINT64 avail = reads ? reads[i].avail : xs_stage_view_readable(view);
+
+        if (!avail) continue;
+        if (!reads || avail == ~0ull || view->size > byte_limit)
+        {
+            if (count) xs_stage_unlock(dev);
+            count = bytes = 0;
+            xs_stage_refresh(dev, view, &safe_epoch, avail,
+                    reads && view->hashed && avail == view->avail ? &reads[i].hash : NULL, NULL, stats);
+            continue;
+        }
+        /* Bound the lock hold by the whole slot, including any tail that
+         * needs clearing. The guest read still has a per-slot fault guard. */
+        if (count == view_limit || bytes + view->size > byte_limit)
+        {
+            xs_stage_unlock(dev);
+            count = bytes = 0;
+        }
+        if (!count) xs_stage_lock(dev);
+        xs_stage_publish_locked(dev, view, safe_epoch, avail,
+                view->hashed && avail == view->avail ? &reads[i].hash : NULL, stats);
+        bytes += view->size;
+        ++count;
+    }
+    if (count) xs_stage_unlock(dev);
+}
+
 /* Cache layout only. A matching epoch still requires comparing the title's
  * bytes at submission, including writes through a different VA. */
 static void xs_stage_query_layout(struct xs_device *dev, struct xs_stage_view *views, UINT32 count)
@@ -2209,7 +2248,7 @@ void xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists
         struct xs_stage_read reads[XS_STAGE_SYNC_BATCH];
         UINT32 budget = ARRAY_SIZE(views), used = 0;
         UINT32 quarters = 0;
-        UINT64 same = 0, pending;
+        UINT64 same = 0;
         bool compared;
 
         xs_stage_lock(dev);
@@ -2259,17 +2298,8 @@ void xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists
         xs_stage_query_layout(dev, views, used);
         compared = xs_stage_compare_views(views, used, reads, &same);
         stats.same += __builtin_popcountll(same);
-        for (pending = (UINT64_MAX >> (64u - used)) & ~same; pending; pending &= pending - 1)
-        {
-            UINT32 k = __builtin_ctzll(pending);
-            const struct xs_stage_view *view = &views[k];
-            const struct xs_h128 *observed = NULL;
-            UINT64 readable;
-
-            readable = compared ? reads[k].avail : xs_stage_view_readable(view);
-            if (compared && view->hashed && readable && readable == view->avail) observed = &reads[k].hash;
-            xs_stage_refresh(dev, view, &safe_epoch, readable, observed, NULL, &stats);
-        }
+        xs_stage_publish_views(dev, views, compared ? reads : NULL,
+                (UINT64_MAX >> (64u - used)) & ~same, safe_epoch, &stats);
     }
     xs_stage_add_sync_stats(dev, &stats);
     xs_ft_add(XS_FT_STAGE_SYNC, ft0);

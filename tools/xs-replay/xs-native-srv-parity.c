@@ -919,10 +919,12 @@ int main(int argc, char **argv)
     const bool submit_split_churn = argc == 2 && !strcmp(argv[1], "--submit-layout-lists-churn");
     const bool submit_split = submit_split_churn || (argc == 2 && !strcmp(argv[1], "--submit-layout-lists"));
     const bool submit_layout_churn = submit_split_churn || (argc == 2 && !strcmp(argv[1], "--submit-layout-churn"));
+    const bool submit_layout_short_writes = argc == 2 && !strcmp(argv[1], "--submit-layout-short-writes");
     const bool submit_layout_writes = argc == 2 && !strcmp(argv[1], "--submit-layout-writes");
     const bool submit_layout_fault = argc == 2 && !strcmp(argv[1], "--submit-layout-fault");
     const bool submit_layout_wide = submit_layout_fault || submit_layout_writes || (argc == 2 && !strcmp(argv[1], "--submit-layout-wide"));
-    const bool submit_layout = submit_split || submit_layout_churn || submit_layout_wide || (argc == 2 && !strcmp(argv[1], "--submit-layout"));
+    const bool submit_layout = submit_split || submit_layout_churn || submit_layout_wide || submit_layout_short_writes
+            || (argc == 2 && !strcmp(argv[1], "--submit-layout"));
     const bool mirror = shared_mirror || mirror_capacity || mirror_overflow || mirror_regions
             || (argc == 2 && !strcmp(argv[1], "--mirror-timing"));
     const bool va_gap_burst = argc == 2 && !strcmp(argv[1], "--va-gap-burst");
@@ -1013,7 +1015,8 @@ int main(int argc, char **argv)
     if (submit_layout)
     {
         int status = check_submit_layout(dll, list, heap, allocator, root,
-                submit_layout_churn, submit_layout_wide, submit_layout_writes, submit_split, submit_layout_fault);
+                submit_layout_churn, submit_layout_wide, submit_layout_writes || submit_layout_short_writes,
+                submit_split, submit_layout_fault);
 
         IUnknown_Release((IUnknown *)list);
         IUnknown_Release((IUnknown *)root);

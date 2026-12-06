@@ -25,6 +25,12 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
+/* SPV_KHR_fma constants for the older bundled SPIR-V header. */
+#ifndef SpvCapabilityFMAKHR
+#define SpvCapabilityFMAKHR 6030u
+#define SpvOpFmaKHR 4427u
+#endif
+
 /* SPV_EXT_mesh_shader constants (in case spirv.h predates EXT_mesh_shader) */
 #ifndef SpvCapabilityMeshShadingEXT
 #define SpvCapabilityMeshShadingEXT 5283u
@@ -267,6 +273,8 @@ struct spv_ctx
     UINT32 t_v2f32, t_v3f32, t_v4f32, t_v2u32, t_v3u32, t_v4u32, t_v4i32;
     UINT32 t_f16, t_v2f16;
     bool packed_float16;
+    bool packed_float16_fma;
+    bool used_fma_khr;
     UINT32 t_st_u32x2, t_st_i32x2;
     UINT32 t_ptr_fn_u32, t_ptr_fn_bool;
     UINT32 t_ptr_in_f32, t_ptr_in_v4f32, t_ptr_in_u32, t_ptr_in_v3u32, t_ptr_in_v4u32, t_ptr_in_v4i32, t_ptr_in_bool;
@@ -1949,21 +1957,22 @@ static UINT32 f16_inline_constant(struct spv_ctx *c, UINT16 op)
     return 0;
 }
 
-static UINT32 unpack_f16_half(struct spv_ctx *c, UINT32 raw, bool hi)
+static UINT32 unpack_f16_half(struct spv_ctx *c, UINT32 raw, bool hi, bool native)
 {
     if (c->packed_float16)
     {
         UINT32 pair = emit_bitcast(c, ensure_v2f16_type(c), raw);
+        UINT32 half = emit_extract(c, c->t_f16, pair, hi);
 
-        return emit_unop(c, SpvOpFConvert, c->t_f32, emit_extract(c, c->t_f16, pair, hi));
+        return native ? half : emit_unop(c, SpvOpFConvert, c->t_f32, half);
     }
     return emit_extract(c, c->t_f32, emit_glsl1(c, GLSLstd450UnpackHalf2x16, c->t_v2f32, raw), hi);
 }
 
-static UINT32 apply_f16_src_modifiers(struct spv_ctx *c, UINT32 f, bool abs_f, bool neg_f)
+static UINT32 apply_f16_src_modifiers(struct spv_ctx *c, UINT32 type, UINT32 f, bool abs_f, bool neg_f)
 {
-    if (abs_f) f = emit_glsl1(c, GLSLstd450FAbs, c->t_f32, f);
-    if (neg_f) f = emit_unop(c, SpvOpFNegate, c->t_f32, f);
+    if (abs_f) f = emit_glsl1(c, GLSLstd450FAbs, type, f);
+    if (neg_f) f = emit_unop(c, SpvOpFNegate, type, f);
     return f;
 }
 
@@ -1972,15 +1981,15 @@ static UINT32 rd_op_f16(struct spv_ctx *c, UINT16 op, UINT32 lit, bool hi, bool 
 {
     UINT32 f = f16_inline_constant(c, op);
 
-    if (!f) f = unpack_f16_half(c, rd_op_u32(c, op, lit), hi);
-    return apply_f16_src_modifiers(c, f, abs_f, neg_f);
+    if (!f) f = unpack_f16_half(c, rd_op_u32(c, op, lit), hi, false);
+    return apply_f16_src_modifiers(c, c->t_f32, f, abs_f, neg_f);
 }
 
-static UINT32 emit_f32_pair(struct spv_ctx *c, UINT32 lo, UINT32 hi)
+static UINT32 emit_float_pair(struct spv_ctx *c, UINT32 type, UINT32 lo, UINT32 hi)
 {
     UINT32 v2 = alloc_id(c);
     spv_op(&c->sec_body, SpvOpCompositeConstruct, 5);
-    spv_put(&c->sec_body, c->t_v2f32);
+    spv_put(&c->sec_body, type);
     spv_put(&c->sec_body, v2);
     spv_put(&c->sec_body, lo);
     spv_put(&c->sec_body, hi);
@@ -1990,10 +1999,10 @@ static UINT32 emit_f32_pair(struct spv_ctx *c, UINT32 lo, UINT32 hi)
 /* Pack two f32 values into a single u32 holding packed FP16x2 via PackHalf2x16 */
 static UINT32 pack_f16x2(struct spv_ctx *c, UINT32 flo, UINT32 fhi)
 {
-    return emit_glsl1(c, GLSLstd450PackHalf2x16, c->t_u32, emit_f32_pair(c, flo, fhi));
+    return emit_glsl1(c, GLSLstd450PackHalf2x16, c->t_u32, emit_float_pair(c, c->t_v2f32, flo, fhi));
 }
 
-static UINT32 rd_op_f16x2(struct spv_ctx *c, const struct xs_gfx10_inst *in, UINT16 op, UINT32 bit)
+static UINT32 rd_op_f16x2(struct spv_ctx *c, const struct xs_gfx10_inst *in, UINT16 op, UINT32 bit, UINT32 type)
 {
     UINT32 lo = !!(in->op_sel & bit), hi = !!(in->op_sel_hi & bit);
     bool neg_lo = !!(in->neg_mask & bit), neg_hi = !!(in->abs_mask & bit);
@@ -2001,7 +2010,8 @@ static UINT32 rd_op_f16x2(struct spv_ctx *c, const struct xs_gfx10_inst *in, UIN
 
     if (f)
     {
-        pair = emit_f32_pair(c, f, f);
+        pair = emit_float_pair(c, c->t_v2f32, f, f);
+        if (type != c->t_v2f32) pair = emit_unop(c, SpvOpFConvert, type, pair);
         lo = 0;
         hi = 1;
     }
@@ -2010,20 +2020,23 @@ static UINT32 rd_op_f16x2(struct spv_ctx *c, const struct xs_gfx10_inst *in, UIN
         UINT32 raw = rd_op_u32(c, op, in->literal);
 
         if (c->packed_float16)
-            pair = emit_unop(c, SpvOpFConvert, c->t_v2f32, emit_bitcast(c, ensure_v2f16_type(c), raw));
+        {
+            pair = emit_bitcast(c, ensure_v2f16_type(c), raw);
+            if (type == c->t_v2f32) pair = emit_unop(c, SpvOpFConvert, type, pair);
+        }
         else
             pair = emit_glsl1(c, GLSLstd450UnpackHalf2x16, c->t_v2f32, raw);
     }
 
     other = pair;
     if (neg_lo || neg_hi)
-        other = emit_unop(c, SpvOpFNegate, c->t_v2f32, pair);
+        other = emit_unop(c, SpvOpFNegate, type, pair);
     if (!lo && hi && neg_lo == neg_hi)
         return other;
 
     result = alloc_id(c);
     spv_op(&c->sec_body, SpvOpVectorShuffle, 7);
-    spv_put(&c->sec_body, c->t_v2f32);
+    spv_put(&c->sec_body, type);
     spv_put(&c->sec_body, result);
     spv_put(&c->sec_body, pair);
     spv_put(&c->sec_body, other);
@@ -2050,12 +2063,12 @@ static void wr_v_f16_half(struct spv_ctx *c, UINT32 dst_v, UINT32 fval, bool dst
     wr_v_u32(c, dst_v, res);
 }
 
-static UINT32 emit_binary_f16(struct spv_ctx *c, UINT16 op, UINT32 a, UINT32 b)
+static UINT32 emit_binary_f16(struct spv_ctx *c, UINT16 op, UINT32 type, UINT32 a, UINT32 b)
 {
-    if (op == 0x32u) return emit_binop(c, SpvOpFAdd, c->t_f32, a, b);
-    if (op == 0x33u) return emit_binop(c, SpvOpFSub, c->t_f32, a, b);
-    if (op == 0x34u) return emit_binop(c, SpvOpFSub, c->t_f32, b, a);
-    return emit_binop(c, SpvOpFMul, c->t_f32, a, b);
+    if (op == 0x32u) return emit_binop(c, SpvOpFAdd, type, a, b);
+    if (op == 0x33u) return emit_binop(c, SpvOpFSub, type, a, b);
+    if (op == 0x34u) return emit_binop(c, SpvOpFSub, type, b, a);
+    return emit_binop(c, SpvOpFMul, type, a, b);
 }
 
 /* Write a scalar u16/i16 (low 16 bits of val_u32) into low or high 16-bit half of VGPR dst_v, preserving the other half */
@@ -6514,7 +6527,8 @@ static void emit_vop2_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sd
     case 0x35u: /* v_mul_f16 */
         fa = rd_op_f16(c, src0, lit, !!(op_sel & 1), !!(abs_m & 1), !!(neg_m & 1));
         fb = rd_op_f16(c, src1, lit, !!(op_sel & 2), !!(abs_m & 2), !!(neg_m & 2));
-        wr_v_f16_half(c, dst_v, apply_f32_omod_clamp(c, emit_binary_f16(c, op, fa, fb), omod, clamp), !!(op_sel & 8));
+        wr_v_f16_half(c, dst_v, apply_f32_omod_clamp(c, emit_binary_f16(c, op, c->t_f32, fa, fb),
+                omod, clamp), !!(op_sel & 8));
         break;
     case 0x36u: /* v_fmac_f16 */
         fa = rd_op_f16(c, src0, lit, !!(op_sel & 1), !!(abs_m & 1), !!(neg_m & 1));
@@ -8052,12 +8066,23 @@ static void emit_vop_sdwa(struct spv_ctx *c, const struct xs_gfx10_inst *in, boo
             && in->sdwa_src0_sel >= 4u && in->sdwa_src0_sel <= 6u
             && in->sdwa_src1_sel >= 4u && in->sdwa_src1_sel <= 6u)
     {
-        UINT32 a = unpack_f16_half(c, rd_op_u32(c, in->src0, in->literal), in->sdwa_src0_sel == 5u);
-        UINT32 b = unpack_f16_half(c, rd_op_u32(c, in->src1, in->literal), in->sdwa_src1_sel == 5u);
+        bool native = c->packed_float16_fma && !in->omod && !in->clamp;
+        UINT32 a = unpack_f16_half(c, rd_op_u32(c, in->src0, in->literal), in->sdwa_src0_sel == 5u, native);
+        UINT32 b = unpack_f16_half(c, rd_op_u32(c, in->src1, in->literal), in->sdwa_src1_sel == 5u, native);
+        UINT32 type = native ? c->t_f16 : c->t_f32;
 
-        a = apply_f16_src_modifiers(c, a, in->abs_mask & 1, in->neg_mask & 1);
-        b = apply_f16_src_modifiers(c, b, in->abs_mask & 2, in->neg_mask & 2);
-        res = apply_f32_omod_clamp(c, emit_binary_f16(c, in->op, a, b), in->omod, in->clamp);
+        a = apply_f16_src_modifiers(c, type, a, in->abs_mask & 1, in->neg_mask & 1);
+        b = apply_f16_src_modifiers(c, type, b, in->abs_mask & 2, in->neg_mask & 2);
+        res = emit_binary_f16(c, in->op, type, a, b);
+        if (native)
+        {
+            UINT32 zero = const_insert(c, type, 0);
+            UINT32 pair = emit_float_pair(c, c->t_v2f16, res, zero);
+
+            wr_v_sdwa(c, dst, emit_bitcast(c, c->t_u32, pair), sel == 5u ? 5u : 4u, in->sdwa_dst_unused);
+            return;
+        }
+        res = apply_f32_omod_clamp(c, res, in->omod, in->clamp);
         if (in->sdwa_dst_unused == 2u)
             wr_v_f16_half(c, dst, res, sel == 5u);
         else
@@ -10206,21 +10231,39 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
         case 0x0fu: /* v_pk_add_f16 */
         case 0x10u: /* v_pk_mul_f16 */
         {
-            UINT32 a = rd_op_f16x2(c, in, in->src0, 1);
-            UINT32 b = rd_op_f16x2(c, in, in->src1, 2);
+            bool fma = in->op == 0x0eu;
+            /* Keep mixed packed arithmetic on one width. The native path
+             * needs an FMA with a single rounding at FP16 precision.
+             * The inline inverse of 2 pi retains its existing FP32 value. */
+            bool native = c->packed_float16_fma && !in->clamp && in->src0 != 248 && in->src1 != 248
+                    && (!fma || in->src2 != 248);
+            UINT32 type = native ? ensure_v2f16_type(c) : c->t_v2f32;
+            UINT32 a = rd_op_f16x2(c, in, in->src0, 1, type);
+            UINT32 b = rd_op_f16x2(c, in, in->src1, 2, type);
             UINT32 r;
 
-            if (in->op == 0x0eu)
-                r = emit_glsl3(c, GLSLstd450Fma, c->t_v2f32, a, b, rd_op_f16x2(c, in, in->src2, 4));
+            if (fma)
+            {
+                UINT32 d = rd_op_f16x2(c, in, in->src2, 4, type);
+
+                if (native)
+                {
+                    c->used_fma_khr = true;
+                    r = emit_triop(c, SpvOpFmaKHR, type, a, b, d);
+                }
+                else r = emit_glsl3(c, GLSLstd450Fma, type, a, b, d);
+            }
             else
-                r = emit_binop(c, in->op == 0x0fu ? SpvOpFAdd : SpvOpFMul, c->t_v2f32, a, b);
+                r = emit_binop(c, in->op == 0x0fu ? SpvOpFAdd : SpvOpFMul, type, a, b);
             if (in->clamp)
             {
                 UINT32 lo = apply_f32_omod_clamp(c, emit_extract(c, c->t_f32, r, 0), 0, true);
                 UINT32 hi = apply_f32_omod_clamp(c, emit_extract(c, c->t_f32, r, 1), 0, true);
-                r = emit_f32_pair(c, lo, hi);
+                r = emit_float_pair(c, c->t_v2f32, lo, hi);
             }
-            if (c->packed_float16)
+            if (native)
+                r = emit_bitcast(c, c->t_u32, r);
+            else if (c->packed_float16)
                 r = emit_bitcast(c, c->t_u32, emit_unop(c, SpvOpFConvert, ensure_v2f16_type(c), r));
             else
                 r = emit_glsl1(c, GLSLstd450PackHalf2x16, c->t_u32, r);
@@ -15085,6 +15128,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
     c->is_multi_block = (num_bbs > 1);
     c->cs_mask_mode = (prog->stage == XS_STAGE_CS);
     c->packed_float16 = c->cs_mask_mode && (a8_rt_mask & XS_SHADER_PACKED_FLOAT16);
+    c->packed_float16_fma = c->packed_float16 && (a8_rt_mask & XS_SHADER_PACKED_FLOAT16_FMA);
     c->w64_folded = false;
     c->vgpr_limit = prog->num_vgprs && prog->num_vgprs < MAX_VGPRS ? prog->num_vgprs : MAX_VGPRS;
     c->packed_b5_uav = (a8_rt_mask & XS_SHADER_PACKED_B5_UAV) != 0;
@@ -15438,6 +15482,8 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
         add_cap(c, SpvCapabilityDenormPreserve);
         add_cap(c, SpvCapabilityRoundingModeRTE);
     }
+    if (c->used_fma_khr)
+        add_cap(c, SpvCapabilityFMAKHR);
     if (c->var_clip_distance)
         add_cap(c, SpvCapabilityClipDistance);
     if (c->var_cull_distance)
@@ -15484,6 +15530,8 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
         add_ext(c, "SPV_EXT_shader_image_int64");
     }
     add_ext(c, "SPV_KHR_float_controls");
+    if (c->used_fma_khr)
+        add_ext(c, "SPV_KHR_fma");
     if (c->var_barycentric)
         add_ext(c, "SPV_KHR_fragment_shader_barycentric");
     if (c->used_descriptor_indexing)

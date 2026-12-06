@@ -593,6 +593,9 @@ struct vkd3d_descriptor_write_batch
  * Queue submission can still flush any of these writes before the batch ends. */
 VKD3D_API void vkd3d_begin_descriptor_write_batch(ID3D12Device *device, struct vkd3d_descriptor_write_batch *batch);
 VKD3D_API void vkd3d_end_descriptor_write_batch(struct vkd3d_descriptor_write_batch *batch);
+/* Coalesce Vulkan dirty masks on a private heap during pre-submit conversion.
+ * Pass NULL to publish the final mask before the caller can submit this heap. */
+VKD3D_API void vkd3d_set_descriptor_group_batch(ID3D12DescriptorHeap *heap);
 VKD3D_API void vkd3d_enable_transient_buffer_srv_cache(ID3D12Resource *resource);
 
 VKD3D_API HRESULT vkd3d_serialize_root_signature(const D3D12_ROOT_SIGNATURE_DESC *desc,

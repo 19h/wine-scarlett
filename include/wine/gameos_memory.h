@@ -271,6 +271,18 @@ struct gameos_watch_range
     UINT64 allocation_base;
 };
 
+/* Optional GAMEOS_QUERY_PRIVATE_WATCH result for each requested range.
+ * Zero generation on the first query. On a repeat with the previous
+ * generation and allocation_base, unchanged certifies that no layout
+ * mutation overlapped the range since that query. */
+struct gameos_private_watch_epoch
+{
+    struct gameos_read_epoch layout;
+    UINT64 generation;
+    UINT32 unchanged;
+    UINT32 reserved;
+};
+
 /* A result of zero slices describes an inaccessible range. ~0u means the
  * range needs the caller's ordinary query path, including when the output
  * array cannot hold all its slices. Slices never span allocation boundaries. */

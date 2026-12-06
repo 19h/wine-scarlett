@@ -2,7 +2,11 @@
 #include <windows.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include "wine/gameos_memory.h"
+
+DECLSPEC_IMPORT BOOL WINAPI AllocateUserPhysicalPages(HANDLE process, ULONG_PTR *count, ULONG_PTR *pages);
+DECLSPEC_IMPORT BOOL WINAPI FreeUserPhysicalPages(HANDLE process, ULONG_PTR *count, ULONG_PTR *pages);
 
 #define PAGE_BYTES 4096
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
@@ -15,12 +19,25 @@ static void set_interval(struct gameos_watch_interval *iv, BYTE *base, UINT star
     iv->end = (UINT_PTR)(base + end * PAGE_BYTES);
 }
 
-int main(void)
+static BOOL epoch_current(const struct gameos_read_epoch *epoch)
 {
+    UINT64 region, global;
+
+    if (!epoch->sequence) return FALSE;
+    region = __atomic_load_n((const UINT64 *)(UINT_PTR)epoch->region_address, __ATOMIC_ACQUIRE);
+    global = __atomic_load_n((const UINT64 *)(UINT_PTR)epoch->global_address, __ATOMIC_ACQUIRE);
+    return max(region, global) == epoch->sequence;
+}
+
+int main(int argc, char **argv)
+{
+    const BOOL test_epochs = argc > 1 && !strcmp(argv[1], "--epochs");
+    const SIZE_T remap_offset = test_epochs ? 4 * 1024 * 1024 : 0;
     graphics_call call = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
     BYTE *base = VirtualAlloc(NULL, 16 * PAGE_BYTES, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
     struct gameos_watch_batch batch = {0};
     struct gameos_watch_range ranges[6] = {0};
+    struct gameos_private_watch_epoch epoch = {0};
     ULONG_PTR count;
     void *dirty[8];
     DWORD gran, old;
@@ -77,6 +94,34 @@ int main(void)
     ranges[0] = (struct gameos_watch_range){ (UINT_PTR)base + 4, PAGE_BYTES, 0 };
     CHECK(!call(GAMEOS_QUERY_PRIVATE_WATCH, ranges, sizeof(ranges[0]), NULL, 0)
             && ranges[0].allocation_base == (UINT_PTR)base);
+    if (test_epochs)
+    {
+        unsigned int i;
+
+        CHECK(call(GAMEOS_QUERY_PRIVATE_WATCH, ranges, sizeof(ranges[0]), &epoch, sizeof(epoch) - 1));
+        CHECK(!call(GAMEOS_QUERY_PRIVATE_WATCH, ranges, sizeof(ranges[0]), &epoch, sizeof(epoch)));
+        CHECK(epoch_current(&epoch.layout));
+        base[5] = 7;
+        CHECK(epoch_current(&epoch.layout));
+        CHECK(VirtualProtect(base + 3 * PAGE_BYTES, PAGE_BYTES, PAGE_READONLY, &old));
+        CHECK(!epoch_current(&epoch.layout));
+        CHECK(!call(GAMEOS_QUERY_PRIVATE_WATCH, ranges, sizeof(ranges[0]), &epoch, sizeof(epoch)));
+        CHECK(epoch.unchanged && epoch_current(&epoch.layout));
+        CHECK(VirtualProtect(base, 2 * PAGE_BYTES, PAGE_READONLY, &old) && !epoch_current(&epoch.layout));
+        CHECK(!call(GAMEOS_QUERY_PRIVATE_WATCH, ranges, sizeof(ranges[0]), &epoch, sizeof(epoch)));
+        CHECK(!epoch.unchanged && epoch_current(&epoch.layout));
+        CHECK(VirtualProtect(base, PAGE_BYTES, PAGE_READWRITE, &old));
+        CHECK(VirtualProtect(base + PAGE_BYTES, PAGE_BYTES, PAGE_READWRITE, &old));
+        CHECK(!call(GAMEOS_QUERY_PRIVATE_WATCH, ranges, sizeof(ranges[0]), &epoch, sizeof(epoch)));
+        CHECK(epoch_current(&epoch.layout));
+        CHECK(VirtualAlloc(base, PAGE_BYTES, MEM_RESET, PAGE_READWRITE) == base && !epoch_current(&epoch.layout));
+        CHECK(!call(GAMEOS_QUERY_PRIVATE_WATCH, ranges, sizeof(ranges[0]), &epoch, sizeof(epoch)));
+        CHECK(!epoch.unchanged && epoch_current(&epoch.layout));
+        for (i = 0; i < 270; ++i)
+            CHECK(VirtualProtect(base + 3 * PAGE_BYTES, PAGE_BYTES, (i & 1) ? PAGE_READONLY : PAGE_READWRITE, &old));
+        CHECK(!call(GAMEOS_QUERY_PRIVATE_WATCH, ranges, sizeof(ranges[0]), &epoch, sizeof(epoch)));
+        CHECK(!epoch.unchanged && epoch_current(&epoch.layout));
+    }
     CHECK(!ResetWriteWatch(base, 16 * PAGE_BYTES));
     CHECK(CreatePipe(&read_pipe, &write_pipe, NULL, 0));
     CHECK(WriteFile(write_pipe, "dirty", 5, &old, NULL) && old == 5);
@@ -103,21 +148,29 @@ int main(void)
 
     count = 2;
     CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == 2 && !(pfns[0] % 16));
-    read_view = VirtualAlloc(NULL, 16 * PAGE_BYTES, MEM_RESERVE, PAGE_READWRITE);
+    read_view = VirtualAlloc(NULL, remap_offset + 16 * PAGE_BYTES, MEM_RESERVE | (test_epochs ? MEM_COMMIT : 0), PAGE_READWRITE);
     write_view = VirtualAlloc(NULL, 16 * PAGE_BYTES, MEM_RESERVE, PAGE_READWRITE);
     CHECK(read_view && write_view);
     enable[0] = (UINT_PTR)read_view;
     enable[1] = PAGE_BYTES;
     CHECK(!call(GAMEOS_ENABLE_PRIVATE_WATCH, enable, sizeof(enable), NULL, 0));
-    CHECK(MapUserPhysicalPages(read_view, 1, pfns) && MapUserPhysicalPages(write_view, 1, pfns));
+    if (test_epochs)
+    {
+        ranges[0] = (struct gameos_watch_range){ (UINT_PTR)read_view, PAGE_BYTES, 0 };
+        CHECK(!call(GAMEOS_QUERY_PRIVATE_WATCH, ranges, sizeof(ranges[0]), &epoch, sizeof(epoch)));
+        CHECK(epoch_current(&epoch.layout));
+    }
+    CHECK(MapUserPhysicalPages(read_view + remap_offset, 1, pfns) && MapUserPhysicalPages(write_view, 1, pfns));
+    if (test_epochs) CHECK(!epoch_current(&epoch.layout));
     write_view[0] = 38;
-    CHECK(read_view[0] == 38);
+    CHECK(read_view[remap_offset] == 38);
     ranges[0] = (struct gameos_watch_range){ (UINT_PTR)read_view, PAGE_BYTES, 0 };
     CHECK(!call(GAMEOS_QUERY_PRIVATE_WATCH, ranges, sizeof(ranges[0]), NULL, 0) && !ranges[0].allocation_base);
     CHECK(call(GAMEOS_ENABLE_PRIVATE_WATCH, enable, sizeof(enable), NULL, 0));
-    CHECK(MapUserPhysicalPages(read_view, 1, NULL) && MapUserPhysicalPages(write_view, 1, NULL));
+    CHECK(MapUserPhysicalPages(read_view + remap_offset, 1, NULL) && MapUserPhysicalPages(write_view, 1, NULL));
     CHECK(VirtualFree(read_view, 0, MEM_RELEASE) && VirtualFree(write_view, 0, MEM_RELEASE));
     CHECK(FreeUserPhysicalPages(GetCurrentProcess(), &count, pfns));
+    if (test_epochs) puts("Private watch epochs rejected protection, reset and disjoint physical alias changes");
     puts("Private CPU and file writes, guard, recommit and section and physical alias rejection passed");
     return 0;
 }

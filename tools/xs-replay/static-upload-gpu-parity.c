@@ -25,6 +25,8 @@ enum { PAGE = 4096 };
 int main(int argc, char **argv)
 {
     const bool wide = argc > 1 && !strcmp(argv[1], "--wide");
+    const bool reset_small = argc > 1 && !strcmp(argv[1], "--reset-small");
+    const unsigned int submissions = reset_small ? 7 : 6;
     const UINT32 width = (wide ? 16 : 2) * PAGE, first_offset = wide ? 16 : 0;
     const UINT32 overlap_offset = (wide ? 4 : 1) * PAGE;
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
@@ -79,7 +81,7 @@ int main(int argc, char **argv)
     EXPECT(views[0]->static_upload_watch == (watch && !strcmp(watch, "1")));
     EXPECT(views[1]->static_upload_watch == views[0]->static_upload_watch);
 
-    for (pass = 1; pass <= 6; ++pass)
+    for (pass = 1; pass <= submissions; ++pass)
     {
         CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL, GUID_EXPORT(IID_ID3D12GraphicsCommandList),
                 (void **)&list));
@@ -98,12 +100,16 @@ int main(int argc, char **argv)
                 data[10 * PAGE + 31] = 0xed;
                 data[width + first_offset - 1] = 0xfe;
             }
-            if (pass == 4)
-            {
-                EXPECT(VirtualFree(data + 9 * PAGE, PAGE, MEM_DECOMMIT));
-                EXPECT(VirtualAlloc(data + 9 * PAGE, PAGE, MEM_COMMIT, PAGE_READWRITE) == data + 9 * PAGE);
-            }
         }
+        if (pass == 4 && (wide || reset_small))
+        {
+            BYTE *page = data + (wide ? 9 : 1) * PAGE;
+
+            EXPECT(VirtualFree(page, PAGE, MEM_DECOMMIT));
+            EXPECT(VirtualAlloc(page, PAGE, MEM_COMMIT, PAGE_READWRITE) == page);
+        }
+        if (pass == 6 && reset_small)
+            EXPECT(VirtualAlloc(data, PAGE, MEM_RESET, PAGE_READWRITE) == data);
         METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
         CHECK(METHOD(queue, 16, signal_fn)(queue, fence, pass));
         CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass, finished));
@@ -125,6 +131,6 @@ int main(int argc, char **argv)
     IUnknown_Release((IUnknown *)device);
     CloseHandle(finished);
     VirtualFree(data, 0, MEM_RELEASE);
-    puts("Fenced GPU readback matched both overlapping typed views on all six submissions");
+    printf("Fenced GPU readback matched both overlapping typed views on all %u submissions\n", submissions);
     return 0;
 }

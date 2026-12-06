@@ -782,6 +782,7 @@ extern ULONG_PTR gameos_query_physical_page_count( HANDLE section );
 extern NTSTATUS gameos_copy_page_mappings( const void *ops, ULONG op_count );
 extern NTSTATUS gameos_enable_write_watch( void *base, SIZE_T size, BOOL private_only );
 struct gameos_watch_range;
+struct gameos_private_watch_epoch;
 struct gameos_watch_batch;
 struct gameos_watch_sliced_range;
 struct gameos_watch_slice;
@@ -789,7 +790,8 @@ struct gameos_watch_plan;
 struct gameos_watch_span;
 struct gameos_watch_group;
 extern NTSTATUS gameos_collect_write_watch( struct gameos_watch_batch *batch, BOOL physical, BOOL probe_writes );
-extern NTSTATUS gameos_query_watch_allocations( struct gameos_watch_range *ranges, ULONG count, ULONG query );
+extern NTSTATUS gameos_query_watch_allocations( struct gameos_watch_range *ranges, ULONG count, ULONG query,
+        struct gameos_private_watch_epoch *epochs );
 extern NTSTATUS gameos_query_watch_slices( struct gameos_watch_sliced_range *ranges, ULONG count,
         struct gameos_watch_slice *slices, ULONG capacity, struct gameos_watch_plan *plan,
         const struct gameos_watch_span *spans, ULONG span_count );

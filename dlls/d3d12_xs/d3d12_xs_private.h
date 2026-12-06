@@ -1051,6 +1051,9 @@ struct xs_resource
     struct gameos_read_epoch  static_upload_read_epoch; /* upload_lock, covers a complete private mirror */
     bool                      placed_watch_registered;
     struct xs_resource       *placed_watch_retired_next;
+    struct gameos_read_epoch  static_upload_watch_epoch; /* upload_lock, covers watch eligibility */
+    UINT64                    static_upload_watch_base;
+    UINT64                    static_upload_watch_generation;
 };
 
 static inline void xs_resource_mark_cpu_dirty(struct xs_resource *res)

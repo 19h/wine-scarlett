@@ -2145,6 +2145,8 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
         features->robustBufferAccess = VK_FALSE;
         physical_device_info->robustness2_features.robustBufferAccess2 = VK_FALSE;
     }
+    vulkan_info->scarlett_robust_texel_reads = vulkan_info->EXT_robustness2
+            && physical_device_info->robustness2_features.robustBufferAccess2;
 
     /* Select descriptor heap implementation. Forcing virtual heaps may be useful if
      * a client allocates descriptor heaps too large for the Vulkan device, or the
@@ -3883,16 +3885,23 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CheckFeatureSupport(ID3D12Device9 
     if (feature == WINE_D3D12_FEATURE_SCARLETT_WIDE_BUFFER_SRV)
     {
         wine_d3d12_create_wide_buffer_srv *create_view = feature_data;
+        struct wine_d3d12_wide_buffer_srv_support *support = feature_data;
         const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
         const VkFormatFeatureFlags required = VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT
                 | VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT;
         VkFormatProperties properties;
 
-        if (!create_view || feature_data_size != sizeof(*create_view)) return E_INVALIDARG;
+        if (!feature_data || (feature_data_size != sizeof(*create_view) && feature_data_size != sizeof(*support)))
+            return E_INVALIDARG;
         if (!device->use_vk_heaps) return E_NOTIMPL;
         VK_CALL(vkGetPhysicalDeviceFormatProperties(device->vk_physical_device, VK_FORMAT_R32G32B32A32_UINT, &properties));
         if ((properties.bufferFeatures & required) != required) return E_NOTIMPL;
-        *create_view = vkd3d_scarlett_create_wide_buffer_srv;
+        if (feature_data_size == sizeof(*support))
+        {
+            support->create_view = vkd3d_scarlett_create_wide_buffer_srv;
+            support->robust_reads = device->vk_info.scarlett_robust_texel_reads;
+        }
+        else *create_view = vkd3d_scarlett_create_wide_buffer_srv;
         return S_OK;
     }
     if (feature == WINE_D3D12_FEATURE_SCARLETT_PACKED_FLOAT16)

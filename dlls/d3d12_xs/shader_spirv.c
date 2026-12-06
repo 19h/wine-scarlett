@@ -402,7 +402,7 @@ struct spv_ctx
     UINT32 ps_out_comp_type[8]; /* XS_COMP_* */
     UINT32 ps_out_type_id[8];
     UINT32 a8_rt_mask;          /* bitmask of MRTs backed by DXGI_FORMAT_A8_UNORM (VK_FORMAT_R8_UNORM) */
-    UINT32 t_wide_buffer_rows, t_fn_wide_buffer_srv[2], fn_wide_buffer_srv[2][2]; /* single or grouped, fixed or nonuniform */
+    UINT32 t_wide_buffer_rows, t_fn_wide_buffer_rows, fn_wide_buffer_srv[2][2]; /* single or grouped, fixed or nonuniform */
 
     /* EntryPoint interface list */
     UINT32 iface_vars[MAX_SPV_IFACE];
@@ -5592,16 +5592,17 @@ static void emit_wide_buffer_srv_return(struct spv_ctx *c, const UINT32 *values,
 
 static UINT32 ensure_wide_buffer_srv(struct spv_ctx *c, bool non_uniform, bool grouped)
 {
+    bool robust = !!(c->a8_rt_mask & XS_SHADER_WIDE_BUFFER_ROBUST_READS);
     UINT32 fn, array, slot, offset, meta, wide, aligned, usable, img, row, size, index, i, j;
-    UINT32 wide_label, fetch_label, short_label, fallback, values[3];
+    UINT32 wide_label, fetch_label = 0, short_label = 0, fallback, values[3];
     UINT32 count = grouped ? ARRAY_SIZE(values) : 1, return_type;
-    UINT32 *fn_type = &c->t_fn_wide_buffer_srv[grouped];
+    UINT32 *fn_type = grouped ? &c->t_fn_wide_buffer_rows : &c->t_fn_buf_load4[1];
     struct spv_buf saved;
 
     if (c->fn_wide_buffer_srv[grouped][non_uniform]) return c->fn_wide_buffer_srv[grouped][non_uniform];
     ensure_img_buf_srv_type(c);
     array = ensure_heap_array(c, &c->var_heap_buf_srv, c->t_img_buf_srv, c->mutable_heap_set);
-    c->used_image_query = true;
+    c->used_image_query |= !robust;
     fn = c->fn_wide_buffer_srv[grouped][non_uniform] = alloc_id(c);
     if (grouped && !c->t_wide_buffer_rows)
     {
@@ -5623,7 +5624,11 @@ static UINT32 ensure_wide_buffer_srv(struct spv_ctx *c, bool non_uniform, bool g
     c->sec_body = c->sec_funcs;
     slot = alloc_id(c); offset = alloc_id(c); meta = alloc_id(c);
     wide_label = alloc_id(c); fallback = alloc_id(c);
-    fetch_label = alloc_id(c); short_label = alloc_id(c);
+    if (!robust)
+    {
+        fetch_label = alloc_id(c);
+        short_label = alloc_id(c);
+    }
     spv_op(&c->sec_body, SpvOpFunction, 5);
     spv_put(&c->sec_body, return_type); spv_put(&c->sec_body, fn);
     spv_put(&c->sec_body, SpvFunctionControlDontInlineMask); spv_put(&c->sec_body, *fn_type);
@@ -5647,33 +5652,41 @@ static UINT32 ensure_wide_buffer_srv(struct spv_ctx *c, bool non_uniform, bool g
     spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, wide_label);
     index = emit_binop(c, SpvOpIAdd, c->t_u32, wide, const_u32(c, XS_DESC_TYPED_BASE + XS_DESC_WIDE_BASE - 1));
     img = emit_wide_buffer_srv_view(c, array, index, non_uniform);
-    size = emit_unop(c, SpvOpImageQuerySize, c->t_u32, img);
+    size = robust ? 0 : emit_unop(c, SpvOpImageQuerySize, c->t_u32, img);
     row = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, offset, const_u32(c, 4));
-    index = row;
-    if (grouped)
+    if (!robust)
     {
-        /* The guest byte offsets wrap at 32 bits. If the last row wraps,
-         * use the ordinary per-dword offsets for the entire group. */
-        index = emit_binop(c, SpvOpShiftRightLogical, c->t_u32,
-                emit_binop(c, SpvOpIAdd, c->t_u32, offset, const_u32(c, 16 * (count - 1))), const_u32(c, 4));
-        aligned = emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, index, row);
-    }
-    usable = emit_binop(c, SpvOpULessThan, c->t_bool, index, size);
-    if (grouped) usable = emit_binop(c, SpvOpLogicalAnd, c->t_bool, usable, aligned);
-    spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
-    spv_put(&c->sec_body, short_label); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
-    spv_op(&c->sec_body, SpvOpBranchConditional, 4);
-    spv_put(&c->sec_body, usable); spv_put(&c->sec_body, fetch_label); spv_put(&c->sec_body, short_label);
+        index = row;
+        if (grouped)
+        {
+            /* A wrapping group needs the scalar path on this device. */
+            index = emit_binop(c, SpvOpShiftRightLogical, c->t_u32,
+                    emit_binop(c, SpvOpIAdd, c->t_u32, offset, const_u32(c, 16 * (count - 1))), const_u32(c, 4));
+            aligned = emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, index, row);
+        }
+        usable = emit_binop(c, SpvOpULessThan, c->t_bool, index, size);
+        if (grouped) usable = emit_binop(c, SpvOpLogicalAnd, c->t_bool, usable, aligned);
+        spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
+        spv_put(&c->sec_body, short_label); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
+        spv_op(&c->sec_body, SpvOpBranchConditional, 4);
+        spv_put(&c->sec_body, usable); spv_put(&c->sec_body, fetch_label); spv_put(&c->sec_body, short_label);
 
-    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, fetch_label);
+        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, fetch_label);
+    }
     for (i = 0; i < count; ++i)
     {
         index = i ? emit_binop(c, SpvOpIAdd, c->t_u32, row, const_u32(c, i)) : row;
+        /* Native bounds checks cover each row. Retain the 28 bits of the
+         * texel coordinate corresponding to the wrapped 32-bit byte offset. */
+        if (robust && i) index = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, index, const_u32(c, UINT32_MAX >> 4));
         values[i] = emit_binop(c, SpvOpImageFetch, c->t_v4u32, img, emit_bitcast(c, c->t_i32, index));
     }
     emit_wide_buffer_srv_return(c, values, count);
-    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, short_label);
-    spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, fallback);
+    if (!robust)
+    {
+        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, short_label);
+        spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, fallback);
+    }
 
     spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, fallback);
     img = emit_wide_buffer_srv_view(c, array, slot, non_uniform);

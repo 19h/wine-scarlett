@@ -37,6 +37,12 @@ typedef void (CDECL *wine_d3d12_set_scarlett_descriptor_table)(ID3D12GraphicsCom
 typedef BOOL (CDECL *wine_d3d12_create_wide_buffer_srv)(ID3D12Device *device, ID3D12Resource *resource,
         UINT64 offset, UINT64 size, D3D12_CPU_DESCRIPTOR_HANDLE destination);
 
+struct wine_d3d12_wide_buffer_srv_support
+{
+    wine_d3d12_create_wide_buffer_srv create_view;
+    BOOL robust_reads;
+};
+
 #define WINE_D3D12_SCARLETT_SPIRV_GENERATOR 0x58534332u /* XSC2 */
 #define WINE_D3D12_SCARLETT_HOST_TABLE_BASE_SPEC_ID 0x5853u
 #define WINE_D3D12_MESH_BATCH_VIEW_COUNT 64u

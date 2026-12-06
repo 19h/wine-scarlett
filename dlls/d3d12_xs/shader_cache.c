@@ -94,7 +94,7 @@ static void compute_shader_key(const void *bytecode, SIZE_T size, enum xs_hw_sta
     SIZE_T i;
 
     if (rs && rs->has_inline_sampler_slots) h1 ^= 0x3c2393aba97aa12bull;
-    if (a8_rt_mask & XS_SHADER_RAW_WINDOW) h1 ^= 0x5853524157520002ull;
+    if (a8_rt_mask & XS_SHADER_RAW_WINDOW) h1 ^= 0x5853524157520003ull;
     if (a8_rt_mask & XS_SHADER_WIDE_BUFFER_SRV) h1 ^= 0x5853524f57530003ull; /* Wide SRV row addressing. */
     if (a8_rt_mask & XS_SHADER_BUFFER_EXEC_GUARD) h1 ^= 0x5853424558454301ull; /* Guard fused load and arithmetic regions. */
     if (a8_rt_mask)

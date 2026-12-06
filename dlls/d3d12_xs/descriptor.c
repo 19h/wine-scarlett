@@ -791,6 +791,7 @@ static UINT32 xs_desc_install_twin_locked(struct xs_device *dev, struct xs_desc_
     if (typed_tclass == XS_TCLASS_PACKED_B5)
         return XS_SLOT_META_PACKED_B5;
     if (raw_window && (!dev->create_raw_window_srv || !dst_heap->stride_buf || !view->resource
+            || (dev->create_raw_metadata_view && !dst_heap->raw_metadata_view)
             || elem_stride != 4 || sub_off))
         return XS_SLOT_META_RAW(elem_stride, sub_off, false);
     /* A wide slot lets the shader address the view in 16-byte rows. */
@@ -4037,6 +4038,13 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
     if (h->host_heap && h->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
             && (h->desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) && h->host_num_descs)
         xs_desc_heap_null_fill(dev, h);
+    if (h->stride_buf && dev->create_raw_metadata_view)
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE dst = {h->host_cpu_start.ptr + (SIZE_T)XS_DESC_RAW_METADATA_SLOT * h->host_inc};
+
+        h->raw_metadata_view = dev->create_raw_metadata_view(dev->host_dev0, h->stride_buf, 0,
+                XS_DESC_RAW_RANGE_ELEMS * sizeof(UINT32), dst);
+    }
     if (h->ring_pt && XS_GETENV("XS_DIAG_TAGS"))
         xs_desc_diag_attach(dev, h);
 

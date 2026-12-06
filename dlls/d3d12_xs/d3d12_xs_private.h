@@ -401,6 +401,7 @@ struct xs_desc_entry
 
 #define XS_DESC_HEAP_HOST_MAX 999936u
 #define XS_DESC_STRIDE_SLOT   999935u
+#define XS_DESC_RAW_METADATA_SLOT (XS_DESC_STRIDE_SLOT - 2u)
 /* Alternate hardware views in large shader-visible heaps. This pool holds typed VkBufferViews
  * for raw buffer slots and R64_UINT storage views for paired-word image atomics. */
 #define XS_DESC_TYPED_BASE       868352u
@@ -447,7 +448,7 @@ struct xs_retired_wide_twin
 #define XS_DESC_REV_BASE      (XS_DESC_STRIDE_SLOT + XS_DESC_MAX_XBOX_PAGES)
 #define XS_DESC_RECORDS_BASE  (XS_DESC_REV_BASE + XS_DESC_POOL_PAGES + 1u)
 #define XS_DESC_STRIDE_ELEMS  (XS_DESC_RECORDS_BASE + XS_DESC_TYPED_BASE)
-#define XS_DESC_RAW_RANGE_BASE XS_DESC_STRIDE_ELEMS
+#define XS_DESC_RAW_RANGE_BASE ((XS_DESC_STRIDE_ELEMS + 3u) & ~3u)
 #define XS_DESC_RAW_RANGE_ELEMS (XS_DESC_RAW_RANGE_BASE + 2u * XS_DESC_WIDE_BASE)
 
 /* Where a descriptor entry that names a host copy of a raw title texture lives: a slot the title addresses directly
@@ -972,6 +973,7 @@ struct xs_device
     struct xs_pool_fit *pool_fits[XS_MEM_POOL_COUNT];
     SRWLOCK pool_growth[XS_MEM_POOL_COUNT];
     CONDITION_VARIABLE transient_write_idle;
+    wine_d3d12_create_wide_buffer_srv create_raw_metadata_view;
     UINT32 transient_writes[4];
     volatile LONG sparse_legacy_watch_intervals; /* number of intervals in the last legacy watch scan */
     SRWLOCK epoch_queues_lock;
@@ -1195,6 +1197,7 @@ struct xs_desc_heap
     struct xs_detached_ring    *detached_ring;
     struct xs_retired_wide_twin *retired_wide_twins;
     UINT32                      retired_wide_twin_count;
+    bool                        raw_metadata_view;
 };
 
 struct xs_root_table_range
@@ -1280,6 +1283,7 @@ struct xs_shader_blob
 /* Shader translation options carried alongside the A8 render-target mask. */
 #define XS_SHADER_QUAD_MASK_SHIFT 8
 #define XS_SHADER_QUAD_MASK_FLAGS (0xfu << XS_SHADER_QUAD_MASK_SHIFT)
+#define XS_SHADER_VECTOR_RAW_METADATA (1u << 19)
 #define XS_SHADER_RAW_WINDOW (1u << 20)
 #define XS_SHADER_PACKED_FLOAT16_FMA (1u << 21)
 #define XS_SHADER_WIDE_BUFFER_ROBUST_READS (1u << 22)

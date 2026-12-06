@@ -1622,6 +1622,7 @@ static bool xs_pso_compile_stage(struct xs_pso *p, const void *data, SIZE_T size
     if (p->dev->packed_b5_uav)
         a8_rt_mask |= XS_SHADER_PACKED_B5_UAV;
     if (p->dev->create_raw_window_srv) a8_rt_mask |= XS_SHADER_RAW_WINDOW;
+    if (p->dev->create_raw_metadata_view) a8_rt_mask |= XS_SHADER_VECTOR_RAW_METADATA;
     if (stage == XS_STAGE_CS)
     {
         if (p->dev->packed_float16) a8_rt_mask |= XS_SHADER_PACKED_FLOAT16;
@@ -1809,6 +1810,7 @@ static bool xs_compile_mesh_merge_stage(struct xs_pso *p, const struct xs_shader
     if (!blob->size) return true;
     if (p->dev->packed_b5_uav) a8_rt_mask |= XS_SHADER_PACKED_B5_UAV;
     if (p->dev->create_raw_window_srv) a8_rt_mask |= XS_SHADER_RAW_WINDOW;
+    if (p->dev->create_raw_metadata_view) a8_rt_mask |= XS_SHADER_VECTOR_RAW_METADATA;
     if (xs_host_has_image_atomic64(p->dev->host_dev)) a8_rt_mask |= XS_SHADER_IMAGE_ATOMIC64;
     if (stage == XS_STAGE_PS && p->dev->fragment_shader_barycentric
             && p->gfx_desc.RasterizerState.FillMode == D3D12_FILL_MODE_SOLID)
@@ -1835,6 +1837,7 @@ static void xs_pso_build_compute_batch(struct xs_pso *p)
     if (p->dev->packed_float16_fma) flags |= XS_SHADER_PACKED_FLOAT16_FMA;
     if (p->dev->create_wide_buffer_srv) flags |= XS_SHADER_WIDE_BUFFER_SRV;
     if (p->dev->create_raw_window_srv) flags |= XS_SHADER_RAW_WINDOW;
+    if (p->dev->create_raw_metadata_view) flags |= XS_SHADER_VECTOR_RAW_METADATA;
     if (p->dev->wide_buffer_robust_reads) flags |= XS_SHADER_WIDE_BUFFER_ROBUST_READS;
     if (xs_host_has_image_atomic64(p->dev->host_dev)) flags |= XS_SHADER_IMAGE_ATOMIC64;
     if (xs_shader_compile_compute_batch(p->cs.data, p->cs.size, p->rs, flags, &spirv, &size, &xyz))
@@ -4788,6 +4791,7 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     }
     {
         const char *windows = XS_GETENV("XS_RAW_WINDOW_SRV");
+        const char *vector_metadata = XS_GETENV("XS_RAW_WINDOW_VECTOR_META");
         HMODULE backend = GetModuleHandleW(L"wined3d.dll");
 
         if (backend && windows && !strcmp(windows, "1"))
@@ -4795,6 +4799,9 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
         if (dev->create_raw_window_srv && !dev->create_raw_window_srv(dev->host_dev0, NULL, 0,
                 XS_DESC_RAW_RANGE_ELEMS * sizeof(UINT32), (D3D12_CPU_DESCRIPTOR_HANDLE){0}))
             dev->create_raw_window_srv = NULL;
+        if (dev->create_raw_window_srv && vector_metadata && !strcmp(vector_metadata, "1"))
+            ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_SCARLETT_WIDE_BUFFER_SRV,
+                    &dev->create_raw_metadata_view, sizeof(dev->create_raw_metadata_view));
     }
     xs_device_init_mesh_merge(dev);
     xs_device_init_compute_batch(dev);

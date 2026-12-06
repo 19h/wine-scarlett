@@ -1837,6 +1837,7 @@ static void xs_pso_build_compute_batch(struct xs_pso *p)
     void *spirv;
     SIZE_T size;
     UINT32 flags = 0;
+    bool xyz;
     HRESULT hr;
 
     if (p->unsafe || xs_water_light_variant(p->cs.data, p->cs.size) || xs_irradiance_variant(p->cs.data, p->cs.size)) return;
@@ -1846,7 +1847,7 @@ static void xs_pso_build_compute_batch(struct xs_pso *p)
     if (p->dev->create_wide_buffer_srv) flags |= XS_SHADER_WIDE_BUFFER_SRV;
     if (p->dev->wide_buffer_robust_reads) flags |= XS_SHADER_WIDE_BUFFER_ROBUST_READS;
     if (xs_host_has_image_atomic64(p->dev->host_dev)) flags |= XS_SHADER_IMAGE_ATOMIC64;
-    if (xs_shader_compile_compute_batch(p->cs.data, p->cs.size, p->rs, flags, &spirv, &size))
+    if (xs_shader_compile_compute_batch(p->cs.data, p->cs.size, p->rs, flags, &spirv, &size, &xyz))
     {
         bool heavy, giant;
 
@@ -1861,7 +1862,11 @@ static void xs_pso_build_compute_batch(struct xs_pso *p)
                 &IID_ID3D12PipelineState, (void **)&pipeline);
         if (heavy && p->dev->pso_host_sem) ReleaseSemaphore(p->dev->pso_host_sem, 1, NULL);
         if (giant && p->dev->pso_giant_sem) ReleaseSemaphore(p->dev->pso_giant_sem, 1, NULL);
-        if (SUCCEEDED(hr)) InterlockedExchangePointer((void * volatile *)&p->compute_batch_pso, pipeline);
+        if (SUCCEEDED(hr))
+        {
+            p->compute_batch_xyz = xyz;
+            InterlockedExchangePointer((void * volatile *)&p->compute_batch_pso, pipeline);
+        }
         HeapFree(GetProcessHeap(), 0, spirv);
     }
 }

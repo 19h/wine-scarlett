@@ -611,19 +611,22 @@ bool xs_shader_compile_stage(const void *bytecode, SIZE_T size, enum xs_hw_stage
 }
 
 bool xs_shader_compile_compute_batch(const void *bytecode, SIZE_T size, const struct xs_root_sig *rs,
-        UINT32 flags, void **spirv_out, SIZE_T *spirv_size_out)
+        UINT32 flags, void **spirv_out, SIZE_T *spirv_size_out, bool *xyz_out)
 {
     const BYTE *bytes = bytecode;
     struct xs_spirv_result result = {0};
     struct xs_fssm_program program;
     UINT64 h0, h1;
-    bool reuse, ok;
+    bool reuse, ok, xyz;
 
     *spirv_out = NULL;
     *spirv_size_out = 0;
     if (!bytecode || size < 8 || !rs || !rs->compute_batch_dwords) return false;
     xs_cur_shader_tag = ((UINT32)bytes[4] << 24) | ((UINT32)bytes[5] << 16) | ((UINT32)bytes[6] << 8) | bytes[7];
     if (xs_shader_diag_enabled(xs_cur_shader_tag)) return false;
+    if (!xs_dxbc_parse_fssm(bytecode, size, XS_STAGE_CS, &program)) return false;
+    xyz = !!(program.cs_rsrc2 & XS_COMPUTE_GROUP_ID_YZ);
+    if (xyz_out) *xyz_out = xyz;
 
     /* A file open can cost more than translating a small batch shader. */
     reuse = size >= 2048 && !xs_shader_report_mode() && !xs_shader_strict_mode()
@@ -632,17 +635,18 @@ bool xs_shader_compile_compute_batch(const void *bytecode, SIZE_T size, const st
     {
         ensure_cache_init();
         compute_shader_key(bytecode, size, XS_STAGE_CS, rs, flags, &h0, &h1);
-        /* Batch modules have a separate layout for root-record SRV and CBV bindings. */
+        /* Identify the root-record binding and the packed coordinate layout. */
         h1 ^= 0x5853434241544300ull | rs->compute_batch_dwords;
         if (rs->compute_batch_cbv) h1 ^= 0xad642ee886ae1a7bull;
+        if (xyz) h1 ^= 0xb60c3392e17a453full;
         if (cache_disk_lookup(h0, h1, spirv_out, spirv_size_out))
         {
+            xs_fssm_free(&program);
             TRACE("Compute batch shader disk-cache HIT %016I64x%016I64x (%Iu B)\n", h0, h1, *spirv_size_out);
             return true;
         }
     }
 
-    if (!xs_dxbc_parse_fssm(bytecode, size, XS_STAGE_CS, &program)) return false;
     ok = xs_spirv_compile_compute_batch(&program, rs, flags, &result) && !result.unhandled_total;
     xs_fssm_free(&program);
     if (!ok)

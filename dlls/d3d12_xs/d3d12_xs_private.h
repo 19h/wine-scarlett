@@ -1308,6 +1308,7 @@ struct xs_pso
     ID3D12PipelineState             *compute_batch_pso;
     bool                             volatile_buffer_clear;
     bool                             indirect_initializer;
+    bool                             compute_batch_xyz;
 };
 C_ASSERT(offsetof(struct xs_pso, m_Packet) == 0x10);
 

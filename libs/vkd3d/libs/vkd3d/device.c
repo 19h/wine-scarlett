@@ -6357,6 +6357,7 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
 
     vkd3d_mutex_init(&device->buffer_view_cache_mutex);
     device->buffer_view_cache = vkd3d_calloc(VKD3D_BUFFER_VIEW_CACHE_SIZE, sizeof(*device->buffer_view_cache));
+    device->live_buffer_views = vkd3d_calloc(VKD3D_BUFFER_VIEW_CACHE_SIZE, sizeof(*device->live_buffer_views));
     vkd3d_image_allocation_cache_init(device);
 
     vkd3d_desc_object_cache_init(&device->view_desc_cache, sizeof(struct vkd3d_view));

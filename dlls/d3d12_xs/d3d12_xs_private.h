@@ -961,6 +961,7 @@ struct xs_device
     bool placed_watch_snapshot_active; /* dev->lock, at most one upload scan */
     struct xs_resource *placed_watch_retired; /* final releases during the borrowed scan */
     bool wide_buffer_robust_reads;
+    bool host_push_root_cbv;
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);
@@ -1206,6 +1207,7 @@ struct xs_root_sig
     UINT                       mesh_merge_set, mesh_merge_srv, mesh_merge_dwords;
     ID3D12RootSignature        *compute_batch_rs;
     UINT                       compute_batch_dwords;
+    bool                       compute_batch_cbv;
 };
 
 struct xs_shader_blob

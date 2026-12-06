@@ -2212,7 +2212,10 @@ static bool xs_cl_emit_compute_batch(struct xs_cmd_list *cl, UINT x, UINT y, UIN
                 xs_cl_set_host_table(cl, TRUE, i, handle, cl->cmp_user_data[rs->params[i].user_data_offset]);
             }
         }
-        ID3D12GraphicsCommandList6_SetComputeRootShaderResourceView(cl->host_cl, rs->num_params, va);
+        if (rs->compute_batch_cbv)
+            ID3D12GraphicsCommandList6_SetComputeRootConstantBufferView(cl->host_cl, rs->num_params, va);
+        else
+            ID3D12GraphicsCommandList6_SetComputeRootShaderResourceView(cl->host_cl, rs->num_params, va);
         ID3D12GraphicsCommandList6_SetPipelineState(cl->host_cl, pipeline);
         cl->cmp_roots_clobbered = true;
         if (cl->cur_gfx_rs) cl->gfx_roots_clobbered = true;

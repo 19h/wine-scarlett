@@ -958,6 +958,8 @@ struct xs_device
     struct xs_texture_upload *texture_upload_jobs; /* reused under upload_lock */
     ID3D12RootSignature *indirect_two_source_rs;
     ID3D12PipelineState *indirect_two_source_pso;
+    bool placed_watch_snapshot_active; /* dev->lock, at most one upload scan */
+    struct xs_resource *placed_watch_retired; /* final releases during the borrowed scan */
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);
@@ -1045,6 +1047,8 @@ struct xs_resource
     struct gameos_read_epoch  texture_read_epoch; /* collection lock, covers cpu_ptr through size_bytes */
     UINT64                    texture_readable;
     struct gameos_read_epoch  static_upload_read_epoch; /* upload_lock, covers a complete private mirror */
+    bool                      placed_watch_registered;
+    struct xs_resource       *placed_watch_retired_next;
 };
 
 static inline void xs_resource_mark_cpu_dirty(struct xs_resource *res)

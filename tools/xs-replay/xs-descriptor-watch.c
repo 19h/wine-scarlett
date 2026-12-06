@@ -778,11 +778,69 @@ static int placed_zero_parity(HMODULE dll, struct xs_device *device, struct xs_c
     return 0;
 }
 
+struct placed_snapshot_probe
+{
+    struct xs_cmd_queue *queue;
+    struct xs_cmd_list *list;
+    ID3D12Fence *fence;
+    HANDLE done;
+    UINT64 first;
+};
+
+static DWORD WINAPI submit_placed_snapshot_probe(void *argument)
+{
+    const struct placed_snapshot_probe *probe = argument;
+    unsigned int i;
+
+    for (i = 0; i < 32; ++i)
+        if (submit(probe->queue, probe->list, probe->fence, probe->done, probe->first + i)) return 1;
+    return 0;
+}
+
+static int placed_snapshot_retirement(struct xs_device *device, struct xs_cmd_queue *queue, struct xs_cmd_list *list,
+        ID3D12Fence *fence, HANDLE done, UINT64 first, struct xs_resource **victim)
+{
+    struct placed_snapshot_probe probe = {queue, list, fence, done, first};
+    ULONGLONG deadline = GetTickCount64() + 5000;
+    HANDLE thread;
+    DWORD status;
+    bool verified = false;
+
+    EXPECT((thread = CreateThread(NULL, 0, submit_placed_snapshot_probe, &probe, 0, NULL)));
+    while (GetTickCount64() < deadline && WaitForSingleObject(thread, 0) == WAIT_TIMEOUT)
+    {
+        if (TryEnterCriticalSection(&device->lock))
+        {
+            if (device->placed_watch_snapshot_active)
+            {
+                struct xs_resource *retiring = *victim;
+                UINT64 generation = device->placed_watch_generation;
+                ULONG refs = IUnknown_Release((IUnknown *)retiring);
+
+                *victim = NULL;
+                verified = !refs && device->placed_watch_retired == retiring && retiring->uav_buf_shadow
+                        && retiring->host_res && !retiring->placed_watch_registered
+                        && device->placed_watch_generation == generation + 1;
+            }
+            LeaveCriticalSection(&device->lock);
+            if (!*victim) break;
+        }
+        SwitchToThread();
+    }
+    EXPECT(WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0);
+    EXPECT(GetExitCodeThread(thread, &status));
+    CloseHandle(thread);
+    EXPECT(verified && !status && !device->placed_watch_retired && !device->placed_watch_snapshot_active);
+    puts("A last release unregistered the buffer while its snapshot still held the backing through scan completion.");
+    return 0;
+}
+
 static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue, struct xs_cmd_list *list,
-        ID3D12Fence *fence, HANDLE done, const char *mode)
+        struct xs_cmd_alloc *allocator, ID3D12Fence *fence, HANDLE done, const char *mode)
 {
     enum { BUFFERS = 2048, MEASURED = 64, FIRST = 8, SAMPLES = 8, BURST_OFFSET = 128 * 1024 * 1024 };
     const bool idle = !strcmp(mode, "--placed-idle");
+    const bool retire_snapshot = !strcmp(mode, "--placed-snapshot-retire");
     const bool protection_churn = !strcmp(mode, "--placed-churn");
     const bool resource_churn = !strcmp(mode, "--placed-resource-churn");
     const bool overlapping = !strcmp(mode, "--placed-overlapping");
@@ -804,7 +862,7 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     const bool burst = !strcmp(mode, "--placed-publish-burst");
     const bool publish = compute || burst || small_shadows || !strcmp(mode, "--placed-publish")
             || !strcmp(mode, "--placed-publish-copy");
-    const unsigned int count = small_shadows ? BUFFERS : burst ? 35 : publish ? 144 : BUFFERS;
+    const unsigned int count = retire_snapshot ? 512 : small_shadows ? BUFFERS : burst ? 35 : publish ? 144 : BUFFERS;
     const UINT32 stride = separated ? 512 * 1024 : fragmented ? 2 * PAGE : PAGE;
     const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = PAGE,
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
@@ -1039,10 +1097,28 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
         }
         puts("covered page retained its GPU contents while protected and published fresh bytes after reopening");
     }
+    if (retire_snapshot)
+    {
+        const UINT32 replacement = 0x5ca11e77;
+
+        if (placed_snapshot_retirement(device, queue, list, fence, done,
+                FIRST + MEASURED + 3, &resources[0])) return 2;
+        EXPECT(actual[0] == FIRST + MEASURED - 1);
+        CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)data, &desc, D3D12_RESOURCE_STATE_COMMON,
+                NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&resources[0]));
+        CHECK(METHOD(list, 10, reset_fn)(list, allocator, NULL));
+        ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, 0, resources[0]->host_res, 0, sizeof(*actual));
+        CHECK(METHOD(list, 9, close_fn)(list));
+        *(UINT32 *)data = replacement;
+        if (submit(queue, list, fence, done, FIRST + MEASURED + 35)) return 2;
+        EXPECT(actual[0] == replacement);
+        puts("The next scan published the write to the replacement at the same guest address.");
+    }
     ID3D12Resource_Unmap(result, 0, NULL);
     ID3D12Resource_Release(result);
     if (cover) IUnknown_Release((IUnknown *)cover);
-    for (i = 0; i < count; ++i) IUnknown_Release((IUnknown *)resources[i]);
+    for (i = 0; i < count; ++i)
+        if (resources[i]) IUnknown_Release((IUnknown *)resources[i]);
     if (separated)
     {
         for (i = 0; i < count; ++i) EXPECT(VirtualFree(data + (SIZE_T)i * stride, 0, MEM_RELEASE));
@@ -1281,7 +1357,7 @@ int main(int argc, char **argv)
             || !strcmp(argv[1], "--placed-interleaved-gap-churn") || !strcmp(argv[1], "--placed-interleaved-residency-churn")
             || !strcmp(argv[1], "--placed-interleaved-membership-churn") || !strcmp(argv[1], "--placed-interleaved")
             || !strcmp(argv[1], "--placed-overlapping") || !strcmp(argv[1], "--placed-fragmented")
-            || !strcmp(argv[1], "--placed-small-shadows")
+            || !strcmp(argv[1], "--placed-small-shadows") || !strcmp(argv[1], "--placed-snapshot-retire")
             || !strcmp(argv[1], "--placed-separated") || !strcmp(argv[1], "--placed-separated-dense")
             || !strcmp(argv[1], "--placed-timing") || !strcmp(argv[1], "--placed-idle") || !strcmp(argv[1], "--placed-publish")
             || !strcmp(argv[1], "--placed-publish-burst") || !strcmp(argv[1], "--placed-publish-copy")
@@ -1353,7 +1429,7 @@ int main(int argc, char **argv)
     CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
     if (placed || placed_zero || overlap || remap || upload || full_scan_batch)
     {
-        int status = placed ? placed_timing(dll, device, queue, list, fence, done, argv[1])
+        int status = placed ? placed_timing(dll, device, queue, list, allocator, fence, done, argv[1])
                 : placed_zero ? placed_zero_parity(dll, device, queue, list, fence, done)
                 : remap ? remap_parity(dll, device, queue, list, fence, done, argv[1])
                 : upload ? upload_parity(dll, device, queue, list, allocator, fence, done, argv[1])

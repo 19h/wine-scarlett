@@ -523,17 +523,15 @@ static void xs_va_register(struct xs_device *dev, struct xs_resource *res)
                 && !(res->desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
                 && (res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || res->mapped_upload_ptr));
         dev->va_count++;
-        if (xs_needs_placed_watch(res)) ++dev->placed_watch_generation;
+        if ((res->placed_watch_registered = xs_needs_placed_watch(res))) ++dev->placed_watch_generation;
     }
     LeaveCriticalSection(&dev->lock);
 }
 
-static void xs_va_unregister(struct xs_device *dev, struct xs_resource *res)
+static void xs_va_unregister_locked(struct xs_device *dev, struct xs_resource *res)
 {
     UINT32 i;
-    if (!dev || !res) return;
 
-    xs_dev_lock_enter(&dev->lock);
     for (i = 0; i < dev->va_count; ++i)
     {
         if (dev->va_nodes[i].res == res)
@@ -548,10 +546,22 @@ static void xs_va_unregister(struct xs_device *dev, struct xs_resource *res)
             dev->va_nodes[i] = dev->va_nodes[--dev->va_count];
             xs_va_set_upload_candidate(dev, i, candidate);
             xs_va_set_upload_candidate(dev, last, false);
-            if (xs_needs_placed_watch(res)) ++dev->placed_watch_generation;
+            if (res->placed_watch_registered)
+            {
+                ++dev->placed_watch_generation;
+                res->placed_watch_registered = false;
+            }
             break;
         }
     }
+}
+
+static void xs_va_unregister(struct xs_device *dev, struct xs_resource *res)
+{
+    if (!dev || !res) return;
+
+    xs_dev_lock_enter(&dev->lock);
+    xs_va_unregister_locked(dev, res);
     LeaveCriticalSection(&dev->lock);
 }
 
@@ -5481,6 +5491,40 @@ static int __cdecl xs_compare_placed_watch_address(const void *left, const void 
     return (va > vb) - (va < vb);
 }
 
+static void xs_resource_free_body(struct xs_resource *r, bool release_dev, bool unregistered);
+
+static void xs_end_placed_watch_snapshot(struct xs_device *dev)
+{
+    struct xs_resource *retired, *next;
+
+    xs_dev_lock_enter(&dev->lock);
+    dev->placed_watch_snapshot_active = false;
+    retired = dev->placed_watch_retired;
+    dev->placed_watch_retired = NULL;
+    LeaveCriticalSection(&dev->lock);
+
+    for (; retired; retired = next)
+    {
+        next = retired->placed_watch_retired_next;
+        xs_resource_free_body(retired, true, true);
+    }
+}
+
+static bool xs_reserve_placed_watch_cache(struct xs_device *dev, UINT32 needed)
+{
+    struct xs_resource **grown;
+    UINT64 bytes = 2ull * needed * (sizeof(*grown) + sizeof(bool));
+
+    if (needed <= dev->wbuf_cap) return true;
+    if (needed > UINT_MAX / 2 || bytes != (SIZE_T)bytes) return false;
+    grown = dev->wbuf_cache ? HeapReAlloc(GetProcessHeap(), 0, dev->wbuf_cache, (SIZE_T)bytes)
+            : HeapAlloc(GetProcessHeap(), 0, (SIZE_T)bytes);
+    if (!grown) return false;
+    dev->wbuf_cache = grown;
+    dev->wbuf_cap = needed * 2;
+    return true;
+}
+
 static void xs_rebuild_placed_watch_cache(struct xs_device *dev, struct xs_resource **bufs, UINT32 count,
         UINT64 generation)
 {
@@ -5495,26 +5539,12 @@ static void xs_rebuild_placed_watch_cache(struct xs_device *dev, struct xs_resou
     }
 
     xs_dev_lock_enter(&dev->lock);
-    if (dev->placed_watch_generation == generation)
+    if (!dev->placed_watch_snapshot_active && dev->placed_watch_generation == generation
+            && xs_reserve_placed_watch_cache(dev, count))
     {
-        if (count > dev->wbuf_cap)
-        {
-            SIZE_T bytes = (SIZE_T)count * 2 * sizeof(*bufs);
-            struct xs_resource **grown = dev->wbuf_cache
-                    ? HeapReAlloc(GetProcessHeap(), 0, dev->wbuf_cache, bytes) : HeapAlloc(GetProcessHeap(), 0, bytes);
-
-            if (grown)
-            {
-                dev->wbuf_cache = grown;
-                dev->wbuf_cap = count * 2;
-            }
-        }
-        if (count <= dev->wbuf_cap)
-        {
-            if (count) memcpy(dev->wbuf_cache, bufs, (SIZE_T)count * sizeof(*bufs));
-            dev->wbuf_count = count;
-            dev->wbuf_generation = generation;
-        }
+        if (count) memcpy(dev->wbuf_cache, bufs, (SIZE_T)count * sizeof(*bufs));
+        dev->wbuf_count = count;
+        dev->wbuf_generation = generation;
     }
     LeaveCriticalSection(&dev->lock);
 }
@@ -5547,7 +5577,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
     UINT32 slot_count, placed_walk, walk, watch_intervals = 0;
     UINT64 buffer_generation;
     bool gpu_work = false;
-    bool use_prepared, cached_placed, rebuild_placed_cache = false;
+    bool use_prepared, cached_placed, borrowed_placed = false, rebuild_placed_cache = false;
     bool sync_bufs = (upload && dev && dev->placed_uav_buf_count > 0);
     static int verify = -1;
     static int traffic = -1;
@@ -5605,7 +5635,20 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
     cached_placed = sync_bufs && dev->wbuf_cache && dev->wbuf_generation == buffer_generation;
     slot_count = dev->static_upload_watch_count;
     if (sync_bufs) slot_count += cached_placed ? dev->wbuf_count : dev->va_count;
-    if (slot_count > cap)
+    if (cached_placed && dev->wbuf_count >= 64 && !dev->placed_watch_snapshot_active
+            && xs_reserve_placed_watch_cache(dev, slot_count))
+    {
+        /* upload_lock keeps the array private to this scan. A last COM
+         * Release unlinks the VA under dev->lock and retires the wrapper
+         * here, without taking a temporary reference to every buffer. */
+        borrowed_placed = dev->placed_watch_snapshot_active = true;
+        bufs = dev->wbuf_cache;
+        cap = dev->wbuf_cap;
+        dirty_flags = (bool *)(bufs + cap);
+        nbufs = dev->wbuf_count;
+        memset(dirty_flags, 0, (SIZE_T)nbufs * sizeof(*dirty_flags));
+    }
+    else if (slot_count > cap)
     {
         struct xs_resource **dyn = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)slot_count * sizeof(*dyn));
         bool *ddir = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)slot_count * sizeof(*ddir));
@@ -5621,7 +5664,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
             if (ddir) HeapFree(GetProcessHeap(), 0, ddir);
         }
     }
-    if (sync_bufs)
+    if (sync_bufs && !borrowed_placed)
     {
         if (cached_placed && dev->wbuf_count <= cap)
         {
@@ -6292,7 +6335,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
 
     for (i = 0; i < nheaps; ++i)
         xs_desc_heap_release(heaps[i]);
-    for (i = 0; i < nbufs; ++i)
+    for (i = borrowed_placed && !xs_watch_count_traffic ? nplaced : 0; i < nbufs; ++i)
     {
         struct xs_resource *res = bufs[i];
         if (xs_watch_count_traffic && (res->dbg_watch_compared || res->dbg_watch_uploaded))
@@ -6302,11 +6345,13 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                     res->dbg_watch_compared, res->dbg_watch_uploaded, res->dbg_watch_copies);
             res->dbg_watch_compared = res->dbg_watch_uploaded = res->dbg_watch_copies = 0;
         }
-        if (i >= nplaced || !res->is_raw_placed)
+        if (i >= nplaced || (!borrowed_placed && !res->is_raw_placed))
             IUnknown_Release((IUnknown *)res);
     }
     xs_watch_count_traffic = false;
-    if (bufs != stack_bufs)
+    if (borrowed_placed)
+        xs_end_placed_watch_snapshot(dev);
+    else if (bufs != stack_bufs)
     {
         HeapFree(GetProcessHeap(), 0, bufs);
         HeapFree(GetProcessHeap(), 0, dirty_flags);
@@ -8174,11 +8219,11 @@ static HRESULT xs_alloc_title_resource(struct xs_device *dev, struct xs_resource
     return hr;
 }
 
-static void xs_resource_free_body(struct xs_resource *r, bool release_dev)
+static void xs_resource_free_body(struct xs_resource *r, bool release_dev, bool unregistered)
 {
     if (r->texture_views) xs_release_texture_views(r);
     if (r->vram_bytes && r->dev) { InterlockedAdd64(&r->dev->vram_placed_bytes, -(LONG64)r->vram_bytes); r->vram_bytes = 0; }
-    if (!r->is_raw_placed) xs_va_unregister(r->dev, r);   /* host copies of raw views are never registered */
+    if (!unregistered && !r->is_raw_placed) xs_va_unregister(r->dev, r);
     if (r->xg_comp)
     {
         void *const *vt = *(void *const *const *)r->xg_comp;
@@ -8302,10 +8347,36 @@ static void xs_resource_free_body(struct xs_resource *r, bool release_dev)
 
 static ULONG WINAPI xs_res_Release(struct xs_resource *r)
 {
-    ULONG ref = (ULONG)InterlockedDecrement(&r->hdr.m_RefCount);
-    if (!ref)
-        xs_resource_free_body(r, !r->is_raw_placed);
-    return ref;
+    struct xs_device *dev = r->dev;
+    LONG refs;
+    bool retired;
+
+    if (!r->placed_watch_registered)
+    {
+        refs = InterlockedDecrement(&r->hdr.m_RefCount);
+        if (!refs) xs_resource_free_body(r, !r->is_raw_placed, false);
+        return refs;
+    }
+
+    /* A last release and borrowing a cache generation serialize with VA
+     * registration. Keep ordinary releases off the device lock. */
+    for (refs = ReadAcquire(&r->hdr.m_RefCount); refs > 1; refs = ReadAcquire(&r->hdr.m_RefCount))
+        if (InterlockedCompareExchange(&r->hdr.m_RefCount, refs - 1, refs) == refs) return refs - 1;
+    xs_dev_lock_enter(&dev->lock);
+    refs = InterlockedDecrement(&r->hdr.m_RefCount);
+    retired = false;
+    if (!refs)
+    {
+        xs_va_unregister_locked(dev, r);
+        if ((retired = dev->placed_watch_snapshot_active))
+        {
+            r->placed_watch_retired_next = dev->placed_watch_retired;
+            dev->placed_watch_retired = r;
+        }
+    }
+    LeaveCriticalSection(&dev->lock);
+    if (!refs && !retired) xs_resource_free_body(r, true, true);
+    return refs;
 }
 
 /* ---- Host copies of raw title textures: when they go again -----------------------------------------------------
@@ -9478,7 +9549,7 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
     {
         if (!xs_sparse_create_buffer(r, &clean))
         {
-            xs_resource_free_body(r, false);
+            xs_resource_free_body(r, false, false);
             return NULL;
         }
         r->current_state = D3D12_RESOURCE_STATE_COMMON;
@@ -9491,7 +9562,7 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
         UINT64 available = readable_bytes_at(r->cpu_ptr, norm.Width);
         if (available < norm.Width)
         {
-            xs_resource_free_body(r, false);
+            xs_resource_free_body(r, false, false);
             return NULL;
         }
         hp.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -9522,7 +9593,7 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
                 xs_audit_typed_upload(r, "create", true);
             }
         }
-        if (FAILED(hr)) { xs_resource_free_body(r, false); return NULL; }
+        if (FAILED(hr)) { xs_resource_free_body(r, false, false); return NULL; }
     }
     else hr = xs_pool_alloc_placed(dev, r, &clean, r->current_state, NULL, XS_POOL_DEFAULT, NULL);
     if (FAILED(hr) || !r->host_res)
@@ -9542,7 +9613,7 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
         WARN("Raw placed texture host backing failed (dim=%u fmt=%u view_fmt=%u %llux%ux%u mips=%u layout=%#x va=%#llx) hr=%#x\n",
                 clean.Dimension, clean.Format, view_fmt, (unsigned long long)clean.Width, clean.Height,
                 clean.DepthOrArraySize, clean.MipLevels, (unsigned)norm.Layout, (unsigned long long)va, (unsigned)hr);
-        xs_resource_free_body(r, false);
+        xs_resource_free_body(r, false, false);
         return NULL;
     }
 
@@ -9573,7 +9644,7 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
     if (dev->raw_placed_count == dev->raw_placed_cap)
     {
         LeaveCriticalSection(&dev->lock);
-        xs_resource_free_body(r, false);
+        xs_resource_free_body(r, false, false);
         return NULL;
     }
     r->raw_index = dev->raw_placed_count;
@@ -9694,7 +9765,7 @@ void xs_device_release_raw_placed_resources(struct xs_device *dev)
         for (i = 0; i < dev->raw_placed_count; ++i)
         {
             if (dev->raw_placed_res[i])
-                xs_resource_free_body(dev->raw_placed_res[i], false);
+                xs_resource_free_body(dev->raw_placed_res[i], false, false);
         }
         HeapFree(GetProcessHeap(), 0, dev->raw_placed_res);
         dev->raw_placed_res = NULL;

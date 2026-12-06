@@ -262,7 +262,7 @@ struct spv_ctx
     /* Cached helper function types & IDs (emitted lazily into sec_funcs) */
     UINT32 t_fn_f32_2, t_fn_f32_3, t_fn_buf_load1[2], t_fn_buf_load4[2], t_fn_buf_store;
     UINT32 t_fn_img_load, t_fn_img_store;
-    UINT32 fn_mul_legacy, fn_min_f32, fn_max_f32, fn_med3_f32;
+    UINT32 fn_mul_legacy[3], fn_min_f32, fn_max_f32, fn_med3_f32, fn_clamp_f32;
     UINT32 fn_buf_load1[2][2][2][2]; /* SRV/UAV, D16 flag, index-only, non-uniform */
     UINT32 fn_buf_load4[2][2][3][2][2]; /* SRV/UAV, D16 flag, component count minus two, index-only, non-uniform */
     UINT32 fn_buf_store[2][4]; /* D16 flag, component count minus one */
@@ -647,7 +647,7 @@ static UINT32 const_f32_bits(struct spv_ctx *c, UINT32 bits)
     return const_insert(c, c->t_f32, bits);
 }
 
-static bool find_const_u32(const struct spv_ctx *c, UINT32 id, UINT32 *out)
+static bool find_const_bits(const struct spv_ctx *c, UINT32 id, UINT32 type, UINT32 *out)
 {
     UINT32 ih = (id * 2654435761u) & SPV_CONST_HASH_MASK;
     while (c->const_id_hash[ih])
@@ -655,7 +655,7 @@ static bool find_const_u32(const struct spv_ctx *c, UINT32 id, UINT32 *out)
         UINT32 idx = c->const_id_hash[ih] - 1u;
         if (c->consts[idx].id == id)
         {
-            if (c->consts[idx].type_id == c->t_u32)
+            if (c->consts[idx].type_id == type)
             {
                 *out = c->consts[idx].val;
                 return true;
@@ -665,6 +665,11 @@ static bool find_const_u32(const struct spv_ctx *c, UINT32 id, UINT32 *out)
         ih = (ih + 1u) & SPV_CONST_HASH_MASK;
     }
     return false;
+}
+
+static bool find_const_u32(const struct spv_ctx *c, UINT32 id, UINT32 *out)
+{
+    return find_const_bits(c, id, c->t_u32, out);
 }
 
 /* A conditional alignment fact is valid only for the enabled lanes of its EXEC predicate. */
@@ -1639,11 +1644,15 @@ static UINT32 emit_f32_is_nan(struct spv_ctx *c, UINT32 f)
     return emit_binop(c, SpvOpUGreaterThan, c->t_bool, mag, const_u32(c, 0x7f800000u));
 }
 
-static UINT32 emit_f32_is_zero(struct spv_ctx *c, UINT32 f)
+static UINT32 emit_f32_magnitude_bits(struct spv_ctx *c, UINT32 f)
 {
     UINT32 bits = emit_bitcast(c, c->t_u32, f);
-    UINT32 mag = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, bits, const_u32(c, 0x7fffffffu));
-    return emit_binop(c, SpvOpIEqual, c->t_bool, mag, const_u32(c, 0));
+    return emit_binop(c, SpvOpBitwiseAnd, c->t_u32, bits, const_u32(c, 0x7fffffffu));
+}
+
+static UINT32 emit_f32_is_zero(struct spv_ctx *c, UINT32 f)
+{
+    return emit_binop(c, SpvOpIEqual, c->t_bool, emit_f32_magnitude_bits(c, f), const_u32(c, 0));
 }
 
 static UINT32 ensure_t_fn_f32_2(struct spv_ctx *c)
@@ -1660,9 +1669,18 @@ static UINT32 ensure_t_fn_f32_2(struct spv_ctx *c)
     return c->t_fn_f32_2;
 }
 
-static UINT32 ensure_fn_mul_legacy(struct spv_ctx *c)
+enum legacy_mul_nonzero
 {
-    if (!c->fn_mul_legacy)
+    LEGACY_MUL_UNKNOWN,
+    LEGACY_MUL_FIRST_NONZERO,
+    LEGACY_MUL_SECOND_NONZERO,
+};
+
+static UINT32 ensure_fn_mul_legacy(struct spv_ctx *c, enum legacy_mul_nonzero nonzero)
+{
+    UINT32 *cached = &c->fn_mul_legacy[nonzero];
+
+    if (!*cached)
     {
         UINT32 ft = ensure_t_fn_f32_2(c);
         struct spv_buf saved = c->sec_body;
@@ -1675,16 +1693,24 @@ static UINT32 ensure_fn_mul_legacy(struct spv_ctx *c)
         spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_f32); spv_put(&c->sec_body, pa);
         spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_f32); spv_put(&c->sec_body, pb);
         spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl);
-        z = emit_binop(c, SpvOpLogicalOr, c->t_bool, emit_f32_is_zero(c, pa), emit_f32_is_zero(c, pb));
+        if (nonzero != LEGACY_MUL_UNKNOWN)
+            z = emit_f32_is_zero(c, nonzero == LEGACY_MUL_FIRST_NONZERO ? pb : pa);
+        else
+        {
+            UINT32 mag_a = emit_f32_magnitude_bits(c, pa), mag_b = emit_f32_magnitude_bits(c, pb);
+            UINT32 smallest = emit_glsl2(c, GLSLstd450UMin, c->t_u32, mag_a, mag_b);
+
+            z = emit_binop(c, SpvOpIEqual, c->t_bool, smallest, const_u32(c, 0));
+        }
         prod = emit_binop(c, SpvOpFMul, c->t_f32, pa, pb);
         res = emit_triop(c, SpvOpSelect, c->t_f32, z, const_f32_bits(c, 0u), prod);
         spv_op(&c->sec_body, SpvOpReturnValue, 2); spv_put(&c->sec_body, res);
         spv_op(&c->sec_body, SpvOpFunctionEnd, 1);
         c->sec_funcs = c->sec_body;
         c->sec_body = saved;
-        c->fn_mul_legacy = fn;
+        *cached = fn;
     }
-    return c->fn_mul_legacy;
+    return *cached;
 }
 
 static UINT32 ensure_fn_min_f32(struct spv_ctx *c)
@@ -1762,9 +1788,19 @@ static UINT32 ensure_fn_max_f32(struct spv_ctx *c)
 /* RDNA2 legacy multiply: 0 * anything (including Inf and NaN) == +0.0 */
 static UINT32 emit_f32_mul_legacy(struct spv_ctx *c, UINT32 a, UINT32 b)
 {
-    UINT32 args[2];
-    args[0] = a; args[1] = b;
-    return emit_fn_call_n(c, c->t_f32, ensure_fn_mul_legacy(c), 2, args);
+    UINT32 args[2] = {a, b}, bits_a, bits_b;
+    enum legacy_mul_nonzero nonzero;
+    bool const_a, const_b;
+
+    /* Multiplying a value by itself already gives positive zero for either zero sign. */
+    if (a == b) return emit_binop(c, SpvOpFMul, c->t_f32, a, b);
+    const_a = find_const_bits(c, a, c->t_f32, &bits_a);
+    const_b = find_const_bits(c, b, c->t_f32, &bits_b);
+    if ((const_a && !(bits_a & 0x7fffffffu)) || (const_b && !(bits_b & 0x7fffffffu)))
+        return const_f32_bits(c, 0);
+    if (const_a && const_b) return emit_binop(c, SpvOpFMul, c->t_f32, a, b);
+    nonzero = const_a ? LEGACY_MUL_FIRST_NONZERO : const_b ? LEGACY_MUL_SECOND_NONZERO : LEGACY_MUL_UNKNOWN;
+    return emit_fn_call_n(c, c->t_f32, ensure_fn_mul_legacy(c, nonzero), 2, args);
 }
 
 /* RDNA2 v_min_f32 / v_max_f32: returns the non-NaN operand if one is NaN, and orders -0.0 < +0.0 */
@@ -1884,13 +1920,45 @@ static UINT32 emit_div_fixup_f32(struct spv_ctx *c, UINT32 quotient, UINT32 deno
     return emit_bitcast(c, c->t_f32, q);
 }
 
+static UINT32 emit_f32_clamp01(struct spv_ctx *c, UINT32 f)
+{
+    if (!c->fn_clamp_f32)
+    {
+        UINT32 type = alloc_id(c), fn = alloc_id(c), param = alloc_id(c), label = alloc_id(c);
+        struct spv_buf saved = c->sec_body;
+        UINT32 bits, zero, capped;
+
+        spv_op(&c->sec_types, SpvOpTypeFunction, 4);
+        spv_put(&c->sec_types, type); spv_put(&c->sec_types, c->t_f32); spv_put(&c->sec_types, c->t_f32);
+        c->sec_body = c->sec_funcs;
+        spv_op(&c->sec_body, SpvOpFunction, 5);
+        spv_put(&c->sec_body, c->t_f32); spv_put(&c->sec_body, fn);
+        spv_put(&c->sec_body, SpvFunctionControlMaskNone); spv_put(&c->sec_body, type);
+        spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_f32); spv_put(&c->sec_body, param);
+        spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, label);
+
+        /* Above positive infinity in unsigned order are positive NaNs
+         * and every negative value, including negative zero. */
+        bits = emit_bitcast(c, c->t_u32, param);
+        zero = emit_binop(c, SpvOpUGreaterThan, c->t_bool, bits, const_u32(c, 0x7f800000u));
+        param = emit_triop(c, SpvOpSelect, c->t_f32, zero, const_f32_bits(c, 0), param);
+        /* Keep the floating-point min for the host's FP32 denormal handling. */
+        capped = emit_glsl2(c, GLSLstd450NMin, c->t_f32, param, const_f32_bits(c, 0x3f800000u));
+        spv_op(&c->sec_body, SpvOpReturnValue, 2); spv_put(&c->sec_body, capped);
+        spv_op(&c->sec_body, SpvOpFunctionEnd, 1);
+        c->sec_funcs = c->sec_body;
+        c->sec_body = saved;
+        c->fn_clamp_f32 = fn;
+    }
+    return emit_fn_call_n(c, c->t_f32, c->fn_clamp_f32, 1, &f);
+}
+
 static UINT32 apply_f32_omod_clamp(struct spv_ctx *c, UINT32 f, UINT8 omod, bool clamp)
 {
     if (omod == 1) f = emit_binop(c, SpvOpFMul, c->t_f32, f, const_f32_bits(c, 0x40000000u));
     else if (omod == 2) f = emit_binop(c, SpvOpFMul, c->t_f32, f, const_f32_bits(c, 0x40800000u));
     else if (omod == 3) f = emit_binop(c, SpvOpFMul, c->t_f32, f, const_f32_bits(c, 0x3f000000u));
-    if (clamp) f = emit_f32_min(c, emit_f32_max(c, f, const_f32_bits(c, 0u)), const_f32_bits(c, 0x3f800000u));
-    return f;
+    return clamp ? emit_f32_clamp01(c, f) : f;
 }
 
 static void note_gap(struct spv_ctx *c, enum xs_spirv_gap_kind kind, UINT32 enc, UINT32 op)
@@ -6292,7 +6360,10 @@ static void emit_vop2_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sd
     case 0x07u: /* v_mul_legacy_f32 */
         fa = rd_op_f32(c, src0, lit, !!(abs_m & 1), !!(neg_m & 1));
         fb = rd_op_f32(c, src1, lit, !!(abs_m & 2), !!(neg_m & 2));
-        wr_v_f32(c, dst_v, apply_f32_omod_clamp(c, emit_f32_mul_legacy(c, fa, fb), omod, clamp));
+        /* A zero operand in a plain product can yield signed zero or NaN.
+         * The output multiplier is positive and the clamp maps both to +0. */
+        fr = clamp ? emit_binop(c, SpvOpFMul, c->t_f32, fa, fb) : emit_f32_mul_legacy(c, fa, fb);
+        wr_v_f32(c, dst_v, apply_f32_omod_clamp(c, fr, omod, clamp));
         break;
     case 0x08u: /* v_mul_f32 */
         fa = rd_op_f32(c, src0, lit, !!(abs_m & 1), !!(neg_m & 1));

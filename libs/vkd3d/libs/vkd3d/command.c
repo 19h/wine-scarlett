@@ -2331,6 +2331,9 @@ static HRESULT d3d12_command_allocator_init(struct d3d12_command_allocator *allo
     allocator->transfer_buffers = NULL;
     allocator->transfer_buffers_size = 0;
     allocator->transfer_buffer_count = 0;
+    allocator->indirect_copy_resources = NULL;
+    allocator->indirect_copy_resources_size = 0;
+    allocator->indirect_copy_resource_count = 0;
 
     allocator->command_buffers = NULL;
     allocator->command_buffers_size = 0;
@@ -7816,15 +7819,19 @@ HRESULT vkd3d_dispatch_vector_buffer_upload(ID3D12GraphicsCommandList *list, ID3
     return vkd3d_dispatch_buffer_upload_format(list, root, pipeline, blocks, ranges, true);
 }
 
+static struct d3d12_command_list *vkd3d_get_indirect_copy_list(ID3D12GraphicsCommandList *iface)
+{
+    struct d3d12_command_list *list;
+
+    if (!iface || iface->lpVtbl != (const ID3D12GraphicsCommandListVtbl *)&d3d12_command_list_vtbl)
+        return NULL;
+    list = unsafe_impl_from_ID3D12CommandList((ID3D12CommandList *)iface);
+    return list->is_recording && (list->vk_queue_flags & list->device->vk_info.indirect_copy_queues) ? list : NULL;
+}
+
 unsigned int vkd3d_indirect_zero_buffer_arguments_size(ID3D12GraphicsCommandList *iface, unsigned int count)
 {
-    const struct d3d12_command_list *list;
-
-    if (!iface || iface->lpVtbl != (const ID3D12GraphicsCommandListVtbl *)&d3d12_command_list_vtbl
-            || !count || count > VKD3D_INDIRECT_ZERO_MAX_RANGES)
-        return 0;
-    list = unsafe_impl_from_ID3D12CommandList((ID3D12CommandList *)iface);
-    if (!list->is_recording || !(list->vk_queue_flags & list->device->vk_info.indirect_copy_queues))
+    if (!count || count > VKD3D_INDIRECT_ZERO_MAX_RANGES || !vkd3d_get_indirect_copy_list(iface))
         return 0;
     return count * sizeof(VkCopyMemoryIndirectCommandKHR);
 }
@@ -7845,6 +7852,198 @@ static VkDeviceAddress vkd3d_get_bound_buffer_address(struct d3d12_device *devic
     return address ? address + resource->buffer_offset : 0;
 }
 
+static void vkd3d_record_indirect_buffer_copy(struct d3d12_command_list *list,
+        VkDeviceAddress address, unsigned int count)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    const unsigned int stride = sizeof(VkCopyMemoryIndirectCommandKHR);
+
+    if (list->device->vk_info.KHR_copy_memory_indirect)
+    {
+        const VkCopyMemoryIndirectInfoKHR info = {VK_STRUCTURE_TYPE_COPY_MEMORY_INDIRECT_INFO_KHR,
+                NULL, 0, 0, count, {address, count * stride, stride}};
+
+        VK_CALL(vkCmdCopyMemoryIndirectKHR(list->vk_command_buffer, &info));
+    }
+    else
+    {
+        VK_CALL(vkCmdCopyMemoryIndirectNV(list->vk_command_buffer, address, count, stride));
+    }
+}
+
+struct vkd3d_volatile_clear_arguments
+{
+    VkDispatchIndirectCommand dispatch;
+    uint32_t padding;
+    VkCopyMemoryIndirectCommandKHR copies[VKD3D_VOLATILE_CLEAR_MAX_RANGES];
+};
+
+unsigned int vkd3d_volatile_buffer_clear_scratch_size(ID3D12GraphicsCommandList *iface, unsigned int count)
+{
+    const struct d3d12_command_list *list;
+    if (!count || count > VKD3D_VOLATILE_CLEAR_MAX_RANGES || !(list = vkd3d_get_indirect_copy_list(iface))
+            || !list->device->null_resources.clear_source_address
+            || d3d12_device_get_vkd3d_queue(list->device, list->allocator->type) != list->device->direct_queue)
+        return 0;
+    return offsetof(struct vkd3d_volatile_clear_arguments, copies)
+            + count * (sizeof(VkCopyMemoryIndirectCommandKHR) + sizeof(uint32_t));
+}
+
+static VkDeviceAddress vkd3d_volatile_clear_scratch(struct d3d12_command_list *list,
+        const struct vkd3d_volatile_buffer_clear *clear, struct d3d12_resource **scratch)
+{
+    unsigned int size = vkd3d_volatile_buffer_clear_scratch_size(
+            (ID3D12GraphicsCommandList *)&list->ID3D12GraphicsCommandList6_iface, clear->count);
+    VkDeviceAddress address;
+
+    *scratch = unsafe_impl_from_ID3D12Resource(clear->scratch);
+    if (!size || !clear->fallback_groups || (clear->scratch_offset & 7)
+            || !(address = vkd3d_get_bound_buffer_address(list->device, *scratch))
+            || (*scratch)->buffer_offset || (*scratch)->heap->desc.Properties.Type != D3D12_HEAP_TYPE_UPLOAD
+            || !(*scratch)->heap->map_ptr
+            || !(list->device->memory_properties.memoryTypes[(*scratch)->heap->vk_memory_type].propertyFlags
+                    & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+            || clear->scratch_offset > (*scratch)->desc.Width || size > (*scratch)->desc.Width - clear->scratch_offset)
+        return 0;
+    return address + clear->scratch_offset;
+}
+
+static bool vkd3d_volatile_clear_retain_resources(struct d3d12_command_allocator *allocator,
+        ID3D12Resource *scratch, ID3D12Resource *target)
+{
+    if (!vkd3d_array_reserve((void **)&allocator->indirect_copy_resources, &allocator->indirect_copy_resources_size,
+            allocator->indirect_copy_resource_count + 1 + !!target, sizeof(*allocator->indirect_copy_resources)))
+        return false;
+    vkd3d_resource_incref(scratch);
+    allocator->indirect_copy_resources[allocator->indirect_copy_resource_count++] = scratch;
+    if (target)
+    {
+        vkd3d_resource_incref(target);
+        allocator->indirect_copy_resources[allocator->indirect_copy_resource_count++] = target;
+    }
+    return true;
+}
+
+static void vkd3d_volatile_clear_dependency(struct d3d12_command_list *list)
+{
+    const VkMemoryBarrier memory = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+            VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+            VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+
+    /* TRANSFER alone does not include the KHR indirect-copy stage in legacy synchronization. */
+    VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &memory, 0, NULL, 0, NULL));
+}
+
+HRESULT vkd3d_record_volatile_buffer_clear(ID3D12GraphicsCommandList *iface,
+        const struct vkd3d_volatile_buffer_clear *clear)
+{
+    const unsigned int copy_offset = offsetof(struct vkd3d_volatile_clear_arguments, copies);
+    struct vkd3d_volatile_clear_arguments args = {0};
+    const struct vkd3d_vk_device_procs *vk_procs;
+    VkDeviceAddress address, zero, discard;
+    struct d3d12_resource *scratch;
+    struct d3d12_command_list *list;
+    unsigned int bytes, i;
+
+    if (!clear || !vkd3d_volatile_buffer_clear_scratch_size(iface, clear->count))
+        return DXGI_ERROR_UNSUPPORTED;
+    list = unsafe_impl_from_ID3D12CommandList((ID3D12CommandList *)iface);
+    if (list->is_predicated || !(list->vk_queue_flags & VK_QUEUE_COMPUTE_BIT)
+            || !(address = vkd3d_volatile_clear_scratch(list, clear, &scratch))
+            || !(zero = list->device->null_resources.clear_source_address))
+        return E_INVALIDARG;
+    if (!vkd3d_volatile_clear_retain_resources(list->allocator, clear->scratch, NULL))
+        return E_OUTOFMEMORY;
+    if (!d3d12_command_list_update_compute_state(list))
+        return E_FAIL;
+
+    bytes = copy_offset + clear->count * sizeof(args.copies[0]);
+    discard = address + bytes;
+    args.dispatch = (VkDispatchIndirectCommand){clear->fallback_groups, 1, 1};
+    for (i = 0; i < clear->count; ++i)
+        args.copies[i] = (VkCopyMemoryIndirectCommandKHR){zero, discard + i * sizeof(uint32_t), sizeof(uint32_t)};
+    memcpy((uint8_t *)scratch->heap->map_ptr + scratch->heap_offset + clear->scratch_offset, &args, bytes);
+    d3d12_command_list_track_resource_usage(list, scratch);
+    vk_procs = &list->device->vk_procs;
+    vkd3d_volatile_clear_dependency(list);
+    vkd3d_record_indirect_buffer_copy(list, address + copy_offset, clear->count);
+    VK_CALL(vkCmdDispatchIndirect(list->vk_command_buffer, scratch->u.vk_buffer, clear->scratch_offset));
+    vkd3d_volatile_clear_dependency(list);
+    /* Each execution restores the fallback for a subsequent submit that
+     * cannot resolve the current descriptor or record a preparation list. */
+    VK_CALL(vkCmdUpdateBuffer(list->vk_command_buffer, scratch->u.vk_buffer, clear->scratch_offset, bytes, &args));
+    return S_OK;
+}
+
+HRESULT vkd3d_prepare_volatile_buffer_clear(ID3D12GraphicsCommandList *iface,
+        const struct vkd3d_volatile_buffer_clear *clear, ID3D12DescriptorHeap *heap_iface, unsigned int index,
+        ID3D12Resource *target, const struct vkd3d_buffer_clear_span *spans)
+{
+    const unsigned int copy_offset = offsetof(struct vkd3d_volatile_clear_arguments, copies);
+    struct vkd3d_volatile_clear_arguments args = {.dispatch = {0, 1, 1}};
+    const struct vkd3d_vk_device_procs *vk_procs;
+    struct d3d12_descriptor_heap *heap;
+    struct d3d12_resource *scratch, *resource;
+    struct d3d12_command_list *list;
+    VkDeviceAddress base, zero;
+    struct d3d12_device *device;
+    struct vkd3d_view *view;
+    VkDeviceSize previous = 0;
+    unsigned int i;
+
+    if (!clear || !heap_iface || !spans || !vkd3d_volatile_buffer_clear_scratch_size(iface, clear->count))
+        return E_INVALIDARG;
+    list = unsafe_impl_from_ID3D12CommandList((ID3D12CommandList *)iface);
+    device = list->device;
+    heap = unsafe_impl_from_ID3D12DescriptorHeap(heap_iface);
+    resource = unsafe_impl_from_ID3D12Resource(target);
+    if (!heap || heap->device != device || heap->desc.Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+            || index >= heap->desc.NumDescriptors || !vkd3d_volatile_clear_scratch(list, clear, &scratch)
+            || !(base = vkd3d_get_bound_buffer_address(device, resource))
+            || resource->heap->vk_memory == scratch->heap->vk_memory
+            || !(zero = device->null_resources.clear_source_address))
+        return E_INVALIDARG;
+    if (!(view = d3d12_desc_get_object_ref(((const struct d3d12_desc *)heap->descriptors) + index, device)))
+        return E_INVALIDARG;
+    if (view->h.magic != VKD3D_DESCRIPTOR_MAGIC_UAV
+            || view->h.vk_descriptor_type != VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
+            || view->v.type != VKD3D_VIEW_TYPE_BUFFER || !view->v.u.vk_buffer_view || view->v.vk_counter_view
+            || view->v.format->vk_format != VK_FORMAT_R16G16B16A16_UINT
+            || view->v.info.buffer.vk_buffer != resource->u.vk_buffer
+            || view->v.info.buffer.serial != resource->view_serial)
+        goto failed;
+    base += view->v.info.buffer.offset - resource->buffer_offset;
+    for (i = 0; i < clear->count; ++i)
+    {
+        const struct vkd3d_buffer_clear_span *span = &spans[i];
+
+        if (!span->size || span->size > VKD3D_VOLATILE_CLEAR_MAX_SPAN || ((span->offset | span->size) & 7)
+                || span->offset < previous || span->offset > view->v.info.buffer.size
+                || span->size > view->v.info.buffer.size - span->offset)
+            goto failed;
+        args.copies[i] = (VkCopyMemoryIndirectCommandKHR){zero, base + span->offset, span->size};
+        previous = (VkDeviceSize)span->offset + span->size;
+    }
+    vkd3d_view_decref(view, device);
+    if (!vkd3d_volatile_clear_retain_resources(list->allocator, clear->scratch, target))
+        return E_OUTOFMEMORY;
+    vk_procs = &device->vk_procs;
+    d3d12_command_list_end_current_render_pass(list);
+    d3d12_command_list_track_resource_usage(list, scratch);
+    /* A preceding execution of the recorded list may have restored this
+     * range. Order the new records after that write on the same queue. */
+    vkd3d_volatile_clear_dependency(list);
+    VK_CALL(vkCmdUpdateBuffer(list->vk_command_buffer, scratch->u.vk_buffer, clear->scratch_offset,
+            copy_offset + clear->count * sizeof(args.copies[0]), &args));
+    return S_OK;
+
+failed:
+    vkd3d_view_decref(view, device);
+    return E_INVALIDARG;
+}
+
 HRESULT vkd3d_indirect_zero_buffer_ranges(ID3D12GraphicsCommandList *iface, unsigned int count,
         const struct vkd3d_buffer_zero_range *ranges, ID3D12Resource *scratch,
         uint64_t scratch_offset, unsigned int zero_size)
@@ -7855,7 +8054,6 @@ HRESULT vkd3d_indirect_zero_buffer_ranges(ID3D12GraphicsCommandList *iface, unsi
     VkCopyMemoryIndirectCommandKHR records[VKD3D_INDIRECT_ZERO_MAX_RANGES];
     struct d3d12_resource *resources[VKD3D_INDIRECT_ZERO_MAX_RANGES];
     uint64_t heap_offsets[VKD3D_INDIRECT_ZERO_MAX_RANGES];
-    VkCopyMemoryIndirectInfoKHR info = {VK_STRUCTURE_TYPE_COPY_MEMORY_INDIRECT_INFO_KHR};
     VkDeviceAddress scratch_address, zero_address, addr;
     struct d3d12_command_allocator *allocator;
     struct d3d12_resource *source, *resource;
@@ -7922,18 +8120,7 @@ HRESULT vkd3d_indirect_zero_buffer_ranges(ID3D12GraphicsCommandList *iface, unsi
     memcpy(map, records, arguments_size);
     memset(map + arguments_size, 0, zero_size);
     vk_procs = &device->vk_procs;
-    if (device->vk_info.KHR_copy_memory_indirect)
-    {
-        info.copyCount = count;
-        info.copyAddressRange.address = scratch_address;
-        info.copyAddressRange.size = arguments_size;
-        info.copyAddressRange.stride = sizeof(records[0]);
-        VK_CALL(vkCmdCopyMemoryIndirectKHR(list->vk_command_buffer, &info));
-    }
-    else
-    {
-        VK_CALL(vkCmdCopyMemoryIndirectNV(list->vk_command_buffer, scratch_address, count, sizeof(records[0])));
-    }
+    vkd3d_record_indirect_buffer_copy(list, scratch_address, count);
     /* Indirect copies use a dedicated stage in synchronization2. Include it
      * with ALL_COMMANDS in the legacy barrier before later guest uploads. */
     VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,

@@ -542,6 +542,32 @@ VKD3D_API unsigned int vkd3d_indirect_zero_buffer_arguments_size(ID3D12GraphicsC
 VKD3D_API HRESULT vkd3d_indirect_zero_buffer_ranges(ID3D12GraphicsCommandList *list, unsigned int count,
         const struct vkd3d_buffer_zero_range *ranges, ID3D12Resource *scratch,
         uint64_t scratch_offset, unsigned int zero_size);
+
+struct vkd3d_buffer_clear_span
+{
+    unsigned int offset, size;
+};
+
+#define VKD3D_VOLATILE_CLEAR_MAX_SPAN (64u * 1024u)
+#define VKD3D_VOLATILE_CLEAR_MAX_RANGES 128u
+
+struct vkd3d_volatile_buffer_clear
+{
+    ID3D12Resource *scratch;
+    uint64_t scratch_offset;
+    unsigned int count, fallback_groups;
+};
+
+/* The caller owns a distinct upload range per recorded clear. Preparation
+ * writes that range from a preceding command list on the same queue. Without
+ * preparation, the recording dispatches the bound compute pipeline. */
+VKD3D_API unsigned int vkd3d_volatile_buffer_clear_scratch_size(ID3D12GraphicsCommandList *list,
+        unsigned int count);
+VKD3D_API HRESULT vkd3d_record_volatile_buffer_clear(ID3D12GraphicsCommandList *list,
+        const struct vkd3d_volatile_buffer_clear *clear);
+VKD3D_API HRESULT vkd3d_prepare_volatile_buffer_clear(ID3D12GraphicsCommandList *list,
+        const struct vkd3d_volatile_buffer_clear *clear, ID3D12DescriptorHeap *heap, unsigned int index,
+        ID3D12Resource *target, const struct vkd3d_buffer_clear_span *spans);
 VKD3D_API ULONG vkd3d_resource_decref(ID3D12Resource *resource);
 VKD3D_API ULONG vkd3d_resource_incref(ID3D12Resource *resource);
 /* Prepare an SRV without a destination. Publish consumes the prepared

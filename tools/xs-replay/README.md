@@ -339,6 +339,7 @@ configuration as the game.
 | `XS_SPARSE_SCATTER=1` | Apply fragmented CPU writes to shared physical buffer backing in a masked compute dispatch per bank and batch. Requires `XS_SPARSE_BUFFERS=1` and host texel views spanning the bank. | `Scattered … upload runs` with `WINEDEBUG=+d3d12_xs` |
 | `XS_WATCH_SCATTER=1` | Dispatch watched buffer uploads from fenced staging on graphics and compute queues when at least 256 ranges fit one pair of views. The matching backend handles 64–512 byte multiples of 64 at 16-byte alignment with four words per lane. The scalar path handles 64- and 128-byte ranges aligned to four bytes. Other ranges use ordinary copies. | `WATCH_SCATTER` with `XS_WATCH_TRAFFIC=1` |
 | `VKD3D_CONFIG=indirect_buffer_copies` | Exercise Vulkan device addresses and indirect copies during placed-buffer initialization. Eligible non-overlapping ranges of up to 64 KiB use one copy per group of 16–64 ranges on a supported queue. Other ranges use the existing zero fills. | `Zeroed … buffer ranges with one indirect copy` with `VKD3D_DEBUG=trace` |
+| `XS_VOLATILE_BUFFER_CLEAR=1` | Replace eligible batches of the archived `CS_ZeroOperation` shader with indirect copies from device-local zero storage. Requires `XS_COMPUTE_BATCH=1` and `VKD3D_CONFIG=indirect_buffer_copies`. A submission checks the current 8-byte UINT storage view and the full clear extent. Other batches retain the compute dispatch. | `Prepared … volatile buffer clears` with `WINEDEBUG=+d3d12_xs` |
 | `XS_COALESCE_ORDER_POINTS=1` | Let the shared host queue batch deferred lists, signals and label writes within `XS_COALESCE_MS` (4 ms by default). Present drains its dependencies. | `FRAME_T uploads`, `sig_held`, and `still` |
 
 Use independent runs with each switch toggled and a shared warmed cache to
@@ -364,6 +365,15 @@ bytes before the first XS submission, then checks every byte after zeroing
 and late guest writes. `XS_COMPACT_PLACED_BUFFERS=1` exercises distinct
 suballocations of the same heap. The final buffer exercises the partial
 dword fallback.
+
+Build `xs-volatile-buffer-clear.c` with the same headers as the XS DLL. Pass the
+exact `CS_ZeroOperation` container, its root-signature blob, and a whitespace
+separated schedule with one row per dispatch. The columns are event, contiguous
+run, group counts X/Y/Z, the two root constants, and the captured table base.
+Append `late` to alternate two views of different placed allocations after
+recording, including a view too short for transfer substitution. The test
+checks both full readbacks on every execution. Run with the trial enabled and
+disabled on the software runner.
 
 Build the private watch fixture from the Wine source directory. Use an isolated
 test prefix with the same Wine build as the title run.

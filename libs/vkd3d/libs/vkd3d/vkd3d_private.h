@@ -1648,6 +1648,10 @@ struct d3d12_command_signature *unsafe_impl_from_ID3D12CommandSignature(ID3D12Co
 /* NULL resources */
 struct vkd3d_null_resources
 {
+    VkBuffer vk_clear_source;
+    VkDeviceMemory vk_clear_source_memory;
+    VkDeviceAddress clear_source_address;
+
     VkBuffer vk_buffer;
     VkDeviceMemory vk_buffer_memory;
 

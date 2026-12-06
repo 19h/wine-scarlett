@@ -3173,7 +3173,9 @@ static void d3d12_desc_write_vk_heap(struct d3d12_descriptor_heap *descriptor_he
                 previous->pBufferInfo = info;
                 return;
             }
-            if (type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER && u.view->v.u.vk_buffer_view
+            if ((type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+                    || (type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER && !u.view->v.vk_counter_view))
+                    && u.view->v.u.vk_buffer_view
                     && *previous->pTexelBufferView)
             {
                 VkBufferView *views = &writes->vk_texel_buffer_views[first];

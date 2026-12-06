@@ -4850,15 +4850,14 @@ static void STDMETHODCALLTYPE d3d12_device_CreateShaderResourceView(ID3D12Device
         D3D12_CPU_DESCRIPTOR_HANDLE descriptor)
 {
     struct d3d12_device *device = impl_from_ID3D12Device9(iface);
+    struct d3d12_desc *dst = d3d12_desc_from_cpu_handle(descriptor);
     struct d3d12_desc tmp = {0};
 
     TRACE("iface %p, resource %p, desc %p, descriptor %s.\n",
             iface, resource, desc, debug_cpu_handle(descriptor));
 
-    vkd3d_view_dest = d3d12_desc_from_cpu_handle(descriptor);
-    d3d12_desc_create_srv(&tmp, device, unsafe_impl_from_ID3D12Resource(resource), desc, false);
-    vkd3d_view_dest = NULL;
-    d3d12_desc_write_atomic(d3d12_desc_from_cpu_handle(descriptor), &tmp, device);
+    d3d12_desc_create_srv(&tmp, device, unsafe_impl_from_ID3D12Resource(resource), desc, false, dst);
+    d3d12_desc_write_atomic(dst, &tmp, device);
 }
 
 static void STDMETHODCALLTYPE d3d12_device_CreateUnorderedAccessView(ID3D12Device9 *iface,
@@ -4866,18 +4865,15 @@ static void STDMETHODCALLTYPE d3d12_device_CreateUnorderedAccessView(ID3D12Devic
         const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE descriptor)
 {
     struct d3d12_device *device = impl_from_ID3D12Device9(iface);
+    struct d3d12_desc *dst = d3d12_desc_from_cpu_handle(descriptor);
     struct d3d12_desc tmp = {0};
 
     TRACE("iface %p, resource %p, counter_resource %p, desc %p, descriptor %s.\n",
             iface, resource, counter_resource, desc, debug_cpu_handle(descriptor));
 
-    /* a counter view would be attached to a kept view: only without one */
-    if (!counter_resource)
-        vkd3d_view_dest = d3d12_desc_from_cpu_handle(descriptor);
     d3d12_desc_create_uav(&tmp, device, unsafe_impl_from_ID3D12Resource(resource),
-            unsafe_impl_from_ID3D12Resource(counter_resource), desc);
-    vkd3d_view_dest = NULL;
-    d3d12_desc_write_atomic(d3d12_desc_from_cpu_handle(descriptor), &tmp, device);
+            unsafe_impl_from_ID3D12Resource(counter_resource), desc, dst);
+    d3d12_desc_write_atomic(dst, &tmp, device);
 }
 
 static void STDMETHODCALLTYPE d3d12_device_CreateRenderTargetView(ID3D12Device9 *iface,
@@ -6215,7 +6211,7 @@ void *vkd3d_prepare_cached_texture_srv(ID3D12Device *iface, ID3D12Resource *reso
     device = impl_from_ID3D12Device9(iface9);
     image = unsafe_impl_from_ID3D12Resource(resource);
     if (image->device != device || d3d12_resource_is_buffer(image)) return NULL;
-    d3d12_desc_create_srv(&prepared, device, image, desc, true);
+    d3d12_desc_create_srv(&prepared, device, image, desc, true, NULL);
     return prepared.s.u.view;
 }
 

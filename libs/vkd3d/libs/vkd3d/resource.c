@@ -2931,8 +2931,6 @@ static struct vkd3d_view *vkd3d_view_create(uint32_t magic, VkDescriptorType vk_
 
 static bool vkd3d_buffer_view_cache_put(struct d3d12_device *device, const struct vkd3d_view *view);
 
-__thread const struct d3d12_desc *vkd3d_view_dest;
-
 /* Recently created buffer views by key (a view's memory is recycled, never freed while the device lives, so a
  * stale entry is only checked after a successful incref; see vkd3d_create_buffer_view_for_resource). */
 static struct vkd3d_view *vkd3d_live_buffer_views[VKD3D_BUFFER_VIEW_CACHE_SIZE];
@@ -3638,7 +3636,7 @@ uint64_t d3d12_resource_get_buffer_view_serial(struct d3d12_resource *resource)
 static bool vkd3d_create_buffer_view_for_resource(struct d3d12_device *device,
         uint32_t magic, struct d3d12_resource *resource, DXGI_FORMAT view_format,
         unsigned int offset, unsigned int size, unsigned int structure_stride,
-        unsigned int flags, struct vkd3d_view **view)
+        unsigned int flags, const struct d3d12_desc *dst, struct vkd3d_view **view)
 {
     struct vkd3d_transient_srv_cache *transient_cache;
     const struct vkd3d_format *format;
@@ -3684,9 +3682,9 @@ static bool vkd3d_create_buffer_view_for_resource(struct d3d12_device *device,
         d3d12_resource_get_buffer_view_serial(resource);
         /* The descriptor being written already holds this very view (the same descriptor written again):
          * keep it. The serial tells this resource's buffer from a later one with the same handle. */
-        if (vkd3d_view_dest)
+        if (dst)
         {
-            void *object = d3d12_desc_get_object_ref(vkd3d_view_dest, device);
+            void *object = d3d12_desc_get_object_ref(dst, device);
             struct vkd3d_view *cur = object;
             if (cur && cur->h.magic == magic && cur->v.type == VKD3D_VIEW_TYPE_BUFFER && cur->v.format == format
                     && cur->v.info.buffer.vk_buffer == resource->u.vk_buffer
@@ -3706,7 +3704,7 @@ static bool vkd3d_create_buffer_view_for_resource(struct d3d12_device *device,
         /* An identical view alive in any other descriptor is shared: descriptors of one buffer range are
          * written over and over into ever-changing slots (rings), each creation a driver allocation. Only while
          * a destination is set (no counter view gets attached to the result). */
-        if (vkd3d_view_dest)
+        if (dst)
         {
             unsigned int slot = vkd3d_buffer_view_cache_slot((VkBuffer)resource->view_serial, format->vk_format,
                     byte_off, byte_size) ^ (magic & 1);
@@ -4205,7 +4203,7 @@ static void vkd3d_create_null_srv(struct d3d12_desc *descriptor,
 
 static void vkd3d_create_buffer_srv(struct d3d12_desc *descriptor,
         struct d3d12_device *device, struct d3d12_resource *resource,
-        const D3D12_SHADER_RESOURCE_VIEW_DESC *desc)
+        const D3D12_SHADER_RESOURCE_VIEW_DESC *desc, const struct d3d12_desc *dst)
 {
     unsigned int flags;
 
@@ -4224,7 +4222,7 @@ static void vkd3d_create_buffer_srv(struct d3d12_desc *descriptor,
     flags = vkd3d_view_flags_from_d3d12_buffer_srv_flags(desc->u.Buffer.Flags);
     vkd3d_create_buffer_view_for_resource(device, VKD3D_DESCRIPTOR_MAGIC_SRV, resource, desc->Format,
             desc->u.Buffer.FirstElement, desc->u.Buffer.NumElements,
-            desc->u.Buffer.StructureByteStride, flags, &descriptor->s.u.view);
+            desc->u.Buffer.StructureByteStride, flags, dst, &descriptor->s.u.view);
 }
 
 BOOL CDECL vkd3d_scarlett_create_wide_buffer_srv(ID3D12Device *iface, ID3D12Resource *resource_iface,
@@ -4252,7 +4250,7 @@ BOOL CDECL vkd3d_scarlett_create_wide_buffer_srv(ID3D12Device *iface, ID3D12Reso
             return FALSE;
     }
     if (!vkd3d_create_buffer_view_for_resource(device, VKD3D_DESCRIPTOR_MAGIC_SRV, resource, format->dxgi_format,
-            offset / 16, size / 16, 0, 0, &tmp.s.u.view))
+            offset / 16, size / 16, 0, 0, NULL, &tmp.s.u.view))
         return FALSE;
     d3d12_desc_write_atomic(d3d12_desc_from_cpu_handle(destination), &tmp, device);
     return TRUE;
@@ -4344,7 +4342,7 @@ static void vkd3d_create_cached_texture_srv(struct d3d12_device *device, struct 
 
 void d3d12_desc_create_srv(struct d3d12_desc *descriptor,
         struct d3d12_device *device, struct d3d12_resource *resource,
-        const D3D12_SHADER_RESOURCE_VIEW_DESC *desc, bool cache_texture)
+        const D3D12_SHADER_RESOURCE_VIEW_DESC *desc, bool cache_texture, const struct d3d12_desc *dst)
 {
     struct vkd3d_texture_view_desc vkd3d_desc;
 
@@ -4356,7 +4354,7 @@ void d3d12_desc_create_srv(struct d3d12_desc *descriptor,
 
     if (d3d12_resource_is_buffer(resource))
     {
-        vkd3d_create_buffer_srv(descriptor, device, resource, desc);
+        vkd3d_create_buffer_srv(descriptor, device, resource, desc, dst);
         return;
     }
 
@@ -4530,7 +4528,7 @@ static void vkd3d_create_null_uav(struct d3d12_desc *descriptor,
 
 static void vkd3d_create_buffer_uav(struct d3d12_desc *descriptor, struct d3d12_device *device,
         struct d3d12_resource *resource, struct d3d12_resource *counter_resource,
-        const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc)
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc, const struct d3d12_desc *dst)
 {
     struct vkd3d_view *view;
     unsigned int flags;
@@ -4548,9 +4546,10 @@ static void vkd3d_create_buffer_uav(struct d3d12_desc *descriptor, struct d3d12_
     }
 
     flags = vkd3d_view_flags_from_d3d12_buffer_uav_flags(desc->u.Buffer.Flags);
+    /* A counter is attached to the new view and needs a separate object. */
     if (!vkd3d_create_buffer_view_for_resource(device, VKD3D_DESCRIPTOR_MAGIC_UAV, resource, desc->Format,
             desc->u.Buffer.FirstElement, desc->u.Buffer.NumElements,
-            desc->u.Buffer.StructureByteStride, flags, &view))
+            desc->u.Buffer.StructureByteStride, flags, counter_resource ? NULL : dst, &view))
         return;
 
     if (counter_resource)
@@ -4675,7 +4674,7 @@ static void vkd3d_create_texture_uav(struct d3d12_desc *descriptor,
 
 void d3d12_desc_create_uav(struct d3d12_desc *descriptor, struct d3d12_device *device,
         struct d3d12_resource *resource, struct d3d12_resource *counter_resource,
-        const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc)
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc, const struct d3d12_desc *dst)
 {
     if (!resource)
     {
@@ -4687,7 +4686,7 @@ void d3d12_desc_create_uav(struct d3d12_desc *descriptor, struct d3d12_device *d
 
     if (d3d12_resource_is_buffer(resource))
     {
-        vkd3d_create_buffer_uav(descriptor, device, resource, counter_resource, desc);
+        vkd3d_create_buffer_uav(descriptor, device, resource, counter_resource, desc, dst);
     }
     else
     {

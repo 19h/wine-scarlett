@@ -1956,7 +1956,7 @@ static bool xs_desc_table_reuse_mirrors(const struct xs_desc_table_binding *bind
 {
     const struct xs_desc_table_mirror *mirrors = binding->mirror_count > ARRAY_SIZE(binding->mirrors)
             ? binding->large_mirrors : binding->mirrors;
-    struct xs_cmd_list *cl = xs_stage_cl;
+    struct xs_cmd_list *cl = xs_stage_context.list;
     UINT64 certificate = binding->mirror_certificate;
     UINT64 *noted;
     UINT32 i;
@@ -2040,7 +2040,7 @@ static enum xs_desc_table_result xs_desc_table_reuse(struct xs_desc_heap *h, str
         else if (binding->live_count)
         {
             result = XS_DESC_TABLE_REFRESH;
-            if (binding->mirror_count && xs_stage_cl && xs_desc_table_matches(h, binding,
+            if (binding->mirror_count && xs_stage_context.list && xs_desc_table_matches(h, binding,
                     first >> XS_DESC_PAGE_SHIFT, (first + count - 1) >> XS_DESC_PAGE_SHIFT, true))
                 result = XS_DESC_TABLE_REUSE;
         }
@@ -2099,10 +2099,11 @@ static UINT32 xs_desc_table_capture_mirrors(struct xs_desc_heap *h, UINT32 first
         const BYTE *records, const UINT64 *live_slots, struct xs_desc_table_mirror *mirrors, struct xs_desc_va_dependency *va)
 {
     struct xs_desc_va_dependency dependency = *va;
+    struct xs_cmd_list *cl = xs_stage_context.list;
     UINT8 index[2 * XS_DESC_TABLE_MIRRORS] = {0};
     UINT32 word, mirror_count = 0;
 
-    if (!xs_stage_cl) return 0;
+    if (!cl) return 0;
     for (word = 0; word <= (count - 1) / 64; ++word)
     {
         UINT64 mask = live_slots[word];
@@ -2136,7 +2137,7 @@ static UINT32 xs_desc_table_capture_mirrors(struct xs_desc_heap *h, UINT32 first
             {
                 if (mirror_count == XS_DESC_TABLE_MIRRORS) return 0;
                 mirrors[mirror_count].epoch = (struct gameos_read_epoch){0};
-                if (!xs_stage_capture_view(xs_stage_cl, entry->gpu_va, entry->staged_host_sz, entry->staged_host_va,
+                if (!xs_stage_capture_view(cl, entry->gpu_va, entry->staged_host_sz, entry->staged_host_va,
                         &mirrors[mirror_count].ref, srv ? &mirrors[mirror_count].epoch : NULL)) return 0;
                 xs_desc_add_va(&dependency.range, &dependency.regions, entry->gpu_va);
                 index[slot] = ++mirror_count;

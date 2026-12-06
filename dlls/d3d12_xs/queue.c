@@ -385,8 +385,8 @@ ID3D12GraphicsCommandList *xs_try_get_upload_list(struct xs_upload_recording *up
 
 /* Flush dirty XMem placed resources prior to submitting command lists.
  * The allocator slot and its staging chunks remain live through GPU completion on this queue. */
-static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool *locked_out, UINT32 *slot_out,
-        struct xs_dirty_tex_item *held_texs, UINT32 held_cap, UINT32 *n_held_out)
+static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool sync_watches, bool *locked_out,
+        UINT32 *slot_out, struct xs_dirty_tex_item *held_texs, UINT32 held_cap, UINT32 *n_held_out)
 {
     struct xs_upload_recording upload = {.queue = q};
     D3D12_COMMAND_LIST_TYPE cl_type;
@@ -401,7 +401,7 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
     cl_type = q->dev->sparse ? D3D12_COMMAND_LIST_TYPE_DIRECT
             : ((UINT)q->m_Type >= 4) ? D3D12_COMMAND_LIST_TYPE_COPY : q->m_Type;
 
-    /* Single-pass sync of CPU-mapped buffers + collect dirty textures (DIRECT queues only can transition SRVs) */
+    /* Only direct queues can upload dirty textures and transition them to SRVs. */
     if (cl_type == D3D12_COMMAND_LIST_TYPE_DIRECT && has_uav_bufs)
         async = xs_ac_start(q->dev, held_texs, held_cap);
     if (!async)
@@ -425,7 +425,7 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
     if (!has_uav_bufs) XS_AC_JOIN();
     if (!n_dirty && !has_uav_bufs)
     {
-        xs_device_sync_watched_gpu_memory(q->dev, NULL, cl_type);
+        xs_device_sync_watched_gpu_memory(q->dev, NULL, cl_type, sync_watches);
         LeaveCriticalSection(&q->dev->upload_lock);
         return NULL;
     }
@@ -433,7 +433,7 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
     slot = q->upload_slot % XS_UPLOAD_SLOTS;
     upload.slot = slot;
     upload.type = cl_type;
-    recorded |= xs_device_sync_watched_gpu_memory(q->dev, &upload, cl_type);
+    recorded |= xs_device_sync_watched_gpu_memory(q->dev, &upload, cl_type, sync_watches);
     XS_AC_JOIN();
     if (upload.attempted && !upload.list) goto failed;
     if (n_dirty)
@@ -978,7 +978,7 @@ static BOOL CALLBACK xs_get_execute_and_signal(INIT_ONCE *once, void *param, voi
 
 static UINT64 xs_cq_execute_with_epoch(struct xs_cmd_queue *q, UINT count,
         ID3D12CommandList *const *lists, UINT chunk_size, LONG64 started,
-        struct vkd3d_queue_fence_signal *guest)
+        struct vkd3d_queue_fence_signal *guest, bool *transient_used)
 {
     static INIT_ONCE init = INIT_ONCE_STATIC_INIT;
     static PFN_vkd3d_queue_execute_and_signal backend_execute;
@@ -995,6 +995,7 @@ static UINT64 xs_cq_execute_with_epoch(struct xs_cmd_queue *q, UINT count,
     epoch = q->epoch_fence && (execute || chunk_size) ? xs_cq_reserve_epoch(q) : 0;
     if ((transient = execute ? xs_device_prepare_transient_signal(q->dev, &value) : NULL))
         signals[signal_count++] = (struct vkd3d_queue_fence_signal){transient, value};
+    if (transient_used) *transient_used = !execute || transient;
     /* A long plain run shares its upload prelude and retirement point.
      * Keep the driver batches bounded and signal only after the last one. */
     while (chunk_size && count > chunk_size)
@@ -1401,35 +1402,33 @@ static int xs_waits_met(struct xs_device *dev, const struct xs_gpu_wait *w, UINT
     return how;
 }
 
-static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool *locked_out, UINT32 *slot_out,
-        struct xs_dirty_tex_item *held_texs, UINT32 held_cap, UINT32 *n_held_out);
-
 /* Send host lists to the host queue: the sync of title memory that must be in front of them (unless !sync: one
  * made for the same batch of lists precedes them already), the lists, the epoch, and the completion record that
- * lands what they write. dev->sched_lock is held. */
-static void xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *u, UINT n, bool sync,
+ * lands what they write. A successful submission without transient retirement can share its watch scan.
+ * dev->sched_lock is held. */
+static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *u, UINT n, bool sync,
         UINT chunk_size, struct vkd3d_queue_fence_signal *guest)
 {
     ID3D12CommandList *stack_cls[40], **host_cls = stack_cls;
     ID3D12CommandList *upload_cl;
     struct xs_dirty_tex_item held_texs[XS_PLACED_TEXTURES_PER_SUBMIT];
-    bool upload_locked = false;
+    bool upload_locked = false, transient_used = false;
     UINT32 upload_slot = 0, n_held = 0, dw_total = 0, rb_total = 0, dk = 0, rk = 0;
     UINT64 epoch = 0;
     UINT i, k = 0;
     LONG64 gp_t0, ft0 = xs_ft_now();
 
-    if (!q->host_queue || !n) return;
+    if (!q->host_queue || !n) return false;
     if (n >= ARRAY_SIZE(stack_cls) && !(host_cls = HeapAlloc(GetProcessHeap(), 0, ((SIZE_T)n + 1) * sizeof(*host_cls))))
-        return;
-    upload_cl = (sync || q->dev->sparse) ? record_pre_submit_uploads(q, &upload_locked, &upload_slot, held_texs, ARRAY_SIZE(held_texs),
-            &n_held) : NULL;
+        return false;
+    upload_cl = (sync || q->dev->sparse) ? record_pre_submit_uploads(q, sync, &upload_locked, &upload_slot,
+            held_texs, ARRAY_SIZE(held_texs), &n_held) : NULL;
     if (xs_sparse_failed(q->dev))
     {
         if (host_cls != stack_cls) HeapFree(GetProcessHeap(), 0, host_cls);
-        return;
+        return false;
     }
-    if (sync) xs_ft_add(XS_FT_UPLOADS, ft0);
+    if (sync || q->dev->sparse) xs_ft_add(XS_FT_UPLOADS, ft0);
     gp_t0 = xs_ft_now();
     if (upload_cl) host_cls[k++] = upload_cl;
     for (i = 0; i < n; ++i)
@@ -1439,7 +1438,7 @@ static void xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
         rb_total += u[i].rb_count;
     }
     if (k) epoch = xs_cq_execute_with_epoch(q, k, host_cls, chunk_size ? chunk_size + !!upload_cl : 0,
-            gp_t0, dw_total || rb_total ? NULL : guest);
+            gp_t0, dw_total || rb_total ? NULL : guest, &transient_used);
     if (dw_total || rb_total)
     {
         struct xs_dwrite *w = q->dw_fence ? HeapAlloc(GetProcessHeap(), 0,
@@ -1460,6 +1459,7 @@ static void xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
     if (upload_locked) LeaveCriticalSection(&q->dev->upload_lock);
     if (n_held) xs_device_release_dirty_tex_refs(held_texs, n_held);
     if (host_cls != stack_cls) HeapFree(GetProcessHeap(), 0, host_cls);
+    return epoch && !transient_used;
 }
 
 static void xs_cq_submit_units(struct xs_cmd_queue *q, const struct xs_unit *u, UINT n)
@@ -1607,6 +1607,7 @@ static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs
             : (LONG)ARRAY_SIZE(dev->epoch_queues);
     ULONGLONG now = GetTickCount64(), max_ms = xs_hold_max_ms(), coalesce_ms = xs_coalesce_ms();
     struct xs_unit *extended_run = NULL;
+    ID3D12CommandQueue *watch_queue = NULL;
     /* Everything sent here was given before this call, so one sync of title memory serves it all: 1 = made,
      * 2 = made on a direct queue (only that one uploads textures). Without coalescing, each batch syncs. */
     UINT synced = 0;
@@ -1633,6 +1634,7 @@ static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs
 
                 if (h->kind == XS_HELD_SIGNAL)
                 {
+                    watch_queue = NULL;
                     if (q->host_queue && h->host_fence)
                         ID3D12CommandQueue_Signal(q->host_queue, h->host_fence, h->fence_val);
                     xs_cq_held_pop(q);
@@ -1641,6 +1643,7 @@ static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs
                 }
                 if (h->kind == XS_HELD_FENCE_WAIT)
                 {
+                    watch_queue = NULL;
                     if (!forced_present && !forced_age && h->host_fence && !xs_sched_fence_ready(dev, h))
                         break;
                     xs_cq_held_pop(q);
@@ -1649,11 +1652,11 @@ static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs
                 }
                 for (e = h; e && e->kind == XS_HELD_PART && n < MAX_PLAIN_UNITS; e = e->next)
                 {
+                    bool ordered = e->wait_count || e->dw_count || e->rb_count;
                     int met;
                     /* deferred lists wait for an ordering point, or until they are old */
                     if (e->deferred && !force_all && !presenting && now - e->since_ms < coalesce_ms) break;
-                    plain = plain && !e->wait_count && !e->dw_count && !e->rb_count;
-                    if (n >= STACK_UNITS && !plain) break;
+                    if (n >= STACK_UNITS && (!plain || ordered)) break;
                     if (n == STACK_UNITS)
                     {
                         /* Plain sparse lists can share an expensive fragmented
@@ -1692,6 +1695,7 @@ static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs
                     run[n].wait_count = e->wait_count;
                     run[n].dw_count = e->dw_count;
                     run[n].rb_count = e->rb_count;
+                    plain = plain && !ordered;
                     ++n;
                 }
                 if (!n) break;
@@ -1700,8 +1704,15 @@ static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs
                     guest = (struct vkd3d_queue_fence_signal){e->host_fence, e->fence_val};
                     tail_signal = &guest;
                 }
-                sync = !coalesce_ms || (!(synced & 2) && !(synced && !direct));
-                xs_cq_submit_units_ex(q, run, n, sync, n > STACK_UNITS ? STACK_UNITS : 0, tail_signal);
+                /* Consecutive plain runs on the same host queue can share a
+                 * watch scan. Keep per-run sparse binds, clears and texture
+                 * discovery. Notifications and transient retirement end reuse. */
+                sync = dev->sparse ? !plain || watch_queue != q->host_queue
+                        : !coalesce_ms || (!(synced & 2) && !(synced && !direct));
+                if (xs_cq_submit_units_ex(q, run, n, sync, n > STACK_UNITS ? STACK_UNITS : 0, tail_signal)
+                        && plain && !tail_signal)
+                    watch_queue = q->host_queue;
+                else watch_queue = NULL;
                 if (sync) synced |= direct ? 3 : 1;
                 for (i = 0; i < n; ++i) xs_cq_held_pop(q);
                 if (tail_signal && !guest.fence) xs_cq_held_pop(q);
@@ -1817,7 +1828,7 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
         return;
     {
         LONG64 ft0 = xs_ft_now();
-        upload_cl = record_pre_submit_uploads(q, &upload_locked, &upload_slot, held_texs, ARRAY_SIZE(held_texs), &n_held);
+        upload_cl = record_pre_submit_uploads(q, true, &upload_locked, &upload_slot, held_texs, ARRAY_SIZE(held_texs), &n_held);
         xs_ft_add(XS_FT_UPLOADS, ft0);
     }
     if (xs_sparse_failed(q->dev))
@@ -1940,7 +1951,7 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
         }
         else
         {
-            epoch = xs_cq_execute_with_epoch(q, n, host_cls, 0, gp_t0, NULL);
+            epoch = xs_cq_execute_with_epoch(q, n, host_cls, 0, gp_t0, NULL, NULL);
             if (q->dev->in_3d_world && XS_GETENV("XS_REC_OPS"))
             {
                 static int s_dumped_devlost = 0;

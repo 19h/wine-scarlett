@@ -22,6 +22,7 @@
 #include <math.h>
 #include "d3d12_xs_private.h"
 #include "shader_private.h"
+#include "vkd3d.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
@@ -278,13 +279,179 @@ static inline void xs_cl_close_indirect_windows(struct xs_cmd_list *cl)
     xs_cl_close_mesh_merge(cl);
 }
 
+struct xs_volatile_clear
+{
+    struct xs_volatile_clear *next;
+    struct xs_desc_heap *heap;
+    UINT table;
+    struct vkd3d_volatile_buffer_clear arguments;
+    struct vkd3d_buffer_clear_span spans[];
+};
+
+static unsigned int (CDECL *volatile_clear_size)(ID3D12GraphicsCommandList *, unsigned int);
+static HRESULT (CDECL *record_volatile_clear)(ID3D12GraphicsCommandList *,
+        const struct vkd3d_volatile_buffer_clear *);
+static HRESULT (CDECL *prepare_volatile_clear)(ID3D12GraphicsCommandList *,
+        const struct vkd3d_volatile_buffer_clear *, ID3D12DescriptorHeap *, unsigned int,
+        ID3D12Resource *, const struct vkd3d_buffer_clear_span *);
+
+static BOOL WINAPI init_volatile_clear(INIT_ONCE *once, void *param, void **context)
+{
+    HMODULE backend = GetModuleHandleW(L"wined3d.dll");
+
+    volatile_clear_size = (void *)GetProcAddress(backend, "vkd3d_volatile_buffer_clear_scratch_size");
+    record_volatile_clear = (void *)GetProcAddress(backend, "vkd3d_record_volatile_buffer_clear");
+    prepare_volatile_clear = (void *)GetProcAddress(backend, "vkd3d_prepare_volatile_buffer_clear");
+    return TRUE;
+}
+
+static int volatile_clear_span_compare(const void *a, const void *b)
+{
+    unsigned int ao = ((const struct vkd3d_buffer_clear_span *)a)->offset;
+    unsigned int bo = ((const struct vkd3d_buffer_clear_span *)b)->offset;
+
+    return ao < bo ? -1 : ao > bo;
+}
+
+static bool xs_cl_record_volatile_clear(struct xs_cmd_list *cl)
+{
+    static INIT_ONCE init = INIT_ONCE_STATIC_INIT;
+    struct vkd3d_buffer_clear_span spans[VKD3D_VOLATILE_CLEAR_MAX_RANGES];
+    struct xs_volatile_clear *pending;
+    const struct xs_root_sig *rs = cl->cur_cmp_rs;
+    ID3D12GraphicsCommandList *list = (ID3D12GraphicsCommandList *)cl->host_cl;
+    const UINT *map = cl->compute_batch.group_map;
+    UINT count = cl->compute_batch.dispatches, groups = cl->compute_batch.groups;
+    UINT table_offset, params_offset, table, i, j, group = 0, bytes, offset;
+    UINT64 va;
+
+    if (!cl->compute_batch.pso->volatile_buffer_clear || count < 4 || count > ARRAY_SIZE(spans)
+            || !cl->host_recording || !cl->bound_srv_heap || !cl->bound_srv_heap->ring_pt
+            || !rs || rs->num_params != 2 || !InitOnceExecuteOnce(&init, init_volatile_clear, NULL, NULL)
+            || !volatile_clear_size || !record_volatile_clear || !prepare_volatile_clear
+            || !volatile_clear_size(list, 1))
+        return false;
+    params_offset = rs->params[1].pc_offset / sizeof(UINT32);
+    table_offset = rs->desc_table_pc_offset / sizeof(UINT32) + rs->params[0].table_idx;
+    if (params_offset + 1 >= rs->compute_batch_dwords || table_offset >= rs->compute_batch_dwords)
+        return false;
+    table = map[XS_COMPUTE_BATCH_GROUPS + table_offset];
+    if (table >= cl->bound_srv_heap->desc.NumDescriptors)
+        return false;
+
+    for (i = 0; i < count; ++i)
+    {
+        const UINT record = XS_COMPUTE_BATCH_GROUPS + i * rs->compute_batch_dwords;
+        const UINT64 first = 2ull * map[record + params_offset];
+        const UINT size = map[record + params_offset + 1];
+        UINT start = group;
+
+        while (group < groups && (map[group] >> XS_COMPUTE_BATCH_GROUP_BITS) == record) ++group;
+        if (map[record + table_offset] != table || !size || size > (group - start) * 64
+                || size > VKD3D_VOLATILE_CLEAR_MAX_SPAN / 8 || (first + size) * 8 > UINT_MAX)
+            return false;
+        spans[i] = (struct vkd3d_buffer_clear_span){first * 8, size * 8};
+    }
+    if (group != groups) return false;
+    qsort(spans, count, sizeof(spans[0]), volatile_clear_span_compare);
+    for (i = 1, j = 0; i < count; ++i)
+    {
+        UINT end = spans[j].offset + spans[j].size;
+
+        if (spans[i].offset <= end)
+        {
+            end = max(end, spans[i].offset + spans[i].size);
+            if (end - spans[j].offset > VKD3D_VOLATILE_CLEAR_MAX_SPAN) return false;
+            spans[j].size = end - spans[j].offset;
+        }
+        else
+            spans[++j] = spans[i];
+    }
+    count = j + 1;
+    if (!(bytes = volatile_clear_size(list, count))
+            || !(pending = HeapAlloc(GetProcessHeap(), 0, offsetof(struct xs_volatile_clear, spans)
+                    + count * sizeof(spans[0]))))
+        return false;
+    pending->arguments = (struct vkd3d_volatile_buffer_clear){.count = count, .fallback_groups = groups};
+    if (!xs_cmd_alloc_indirect_upload(cl->alloc, bytes, 0, &va, &pending->arguments.scratch, &offset))
+        goto failed;
+    pending->arguments.scratch_offset = offset;
+    if (FAILED(record_volatile_clear(list, &pending->arguments))) goto failed;
+    memcpy(pending->spans, spans, count * sizeof(spans[0]));
+    pending->heap = cl->bound_srv_heap;
+    IUnknown_AddRef((IUnknown *)pending->heap);
+    pending->table = table;
+    pending->next = cl->host_recording->volatile_clears;
+    cl->host_recording->volatile_clears = pending;
+    return true;
+
+failed:
+    HeapFree(GetProcessHeap(), 0, pending);
+    return false;
+}
+
+void xs_host_list_free_clears(struct xs_host_list *recording)
+{
+    struct xs_volatile_clear *clear = recording->volatile_clears, *next;
+
+    recording->volatile_clears = NULL;
+    while (clear)
+    {
+        next = clear->next;
+        IUnknown_Release((IUnknown *)clear->heap);
+        HeapFree(GetProcessHeap(), 0, clear);
+        clear = next;
+    }
+}
+
+bool xs_host_list_prepare_clears(struct xs_host_list *recording, struct xs_upload_recording *upload)
+{
+    struct xs_volatile_clear *clear;
+    struct xs_device *dev = upload->queue->dev;
+    unsigned int prepared = 0;
+
+    if (!recording || !recording->volatile_clears || !xs_try_get_upload_list(upload))
+        return false;
+    EnterCriticalSection(&dev->desc_lock);
+    for (clear = recording->volatile_clears; clear; clear = clear->next)
+    {
+        struct xs_desc_heap *heap = clear->heap;
+        UINT index = clear->table, word, twin;
+        const struct xs_typed_view *view;
+
+        if (!heap->stride_ptr || !heap->typed_twins) continue;
+        if (index >= XS_DESC_RING_BASE)
+        {
+            UINT page = index >> XS_DESC_PAGE_SHIFT;
+
+            if (page >= XS_DESC_MAX_XBOX_PAGES) continue;
+            index = (heap->stride_ptr[XS_DESC_STRIDE_SLOT + page] << XS_DESC_PAGE_SHIFT) | (index & 255);
+        }
+        if (index >= XS_DESC_TYPED_BASE) continue;
+        word = heap->stride_ptr[index];
+        twin = ((word >> 16) & 0x3fff) | ((word & 0x3800) << 3);
+        if (!twin || word != XS_SLOT_META_TYPED(8, 0, twin, XS_TCLASS_UINT)
+                || !heap->typed_twin_slot || heap->typed_twin_slot[index] != twin)
+            continue;
+        view = &heap->typed_twins[twin].view;
+        if (view->format == DXGI_FORMAT_R16G16B16A16_UINT && view->component_mapping == UINT_MAX
+                && view->resource && SUCCEEDED(prepare_volatile_clear(upload->list, &clear->arguments,
+                heap->host_heap, XS_DESC_TYPED_BASE + twin - 1, view->resource, clear->spans)))
+            ++prepared;
+    }
+    LeaveCriticalSection(&dev->desc_lock);
+    if (prepared) TRACE("Prepared %u volatile buffer clears.\n", prepared);
+    return prepared != 0;
+}
+
 static inline void xs_cl_close_compute_batch(struct xs_cmd_list *cl)
 {
     if (!cl->compute_batch.group_map) return;
 
     /* The batch owns the host compute bindings until this boundary.
      * Its group count is final and can be recorded directly. */
-    ID3D12GraphicsCommandList6_Dispatch(cl->host_cl, cl->compute_batch.groups, 1, 1);
+    if (!xs_cl_record_volatile_clear(cl))
+        ID3D12GraphicsCommandList6_Dispatch(cl->host_cl, cl->compute_batch.groups, 1, 1);
     ID3D12GraphicsCommandList6_SetComputeRootSignature(cl->host_cl, cl->cur_cmp_rs->host_rs);
     cl->bound_host_pso = NULL;
     cl->compute_batch.group_map = NULL;

@@ -941,6 +941,7 @@ struct xs_device
     UINT indirect_batch_source_size;
     ID3D12CommandSignature *mesh_merge_signature;
     bool compute_batch_enabled;
+    bool volatile_buffer_clear;
     HRESULT (CDECL *create_mesh_merge_root)(ID3D12Device *, const D3D12_ROOT_SIGNATURE_DESC *, ID3D12RootSignature **, UINT *);
     HRESULT (CDECL *bind_mesh_merge)(ID3D12GraphicsCommandList *, UINT64, UINT64 *);
     HRESULT (CDECL *set_mesh_merge_view)(ID3D12GraphicsCommandList *, UINT64, UINT, UINT64);
@@ -1270,6 +1271,7 @@ struct xs_pso
     bool                             indirect_read_only;
     ID3D12PipelineState             *mesh_merge_pso;
     ID3D12PipelineState             *compute_batch_pso;
+    bool                             volatile_buffer_clear;
 };
 C_ASSERT(offsetof(struct xs_pso, m_Packet) == 0x10);
 
@@ -1329,11 +1331,13 @@ struct xs_dwrite { UINT64 va; UINT64 val; UINT32 size; UINT32 kind; };
 struct xs_gpu_wait { UINT64 va; UINT64 ref; UINT64 mask; UINT8 func; UINT8 size; };
 
 /* A closed recording can belong to both the guest list and deferred submissions. */
+struct xs_volatile_clear;
 struct xs_host_list
 {
     ID3D12GraphicsCommandList6 *list;
     LONG refcount;
     D3D12_COMMAND_LIST_TYPE type;
+    struct xs_volatile_clear *volatile_clears;
 };
 
 /* An earlier piece of a list that was cut at a wait: its own host list, the waits standing before it and the end of
@@ -1749,6 +1753,8 @@ struct xs_upload_recording
     UINT32 slot;
     bool attempted;
 };
+void xs_host_list_free_clears(struct xs_host_list *recording);
+bool xs_host_list_prepare_clears(struct xs_host_list *recording, struct xs_upload_recording *upload);
 ID3D12GraphicsCommandList *xs_get_upload_list(struct xs_upload_recording *upload);
 ID3D12GraphicsCommandList *xs_try_get_upload_list(struct xs_upload_recording *upload);
 bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_recording *upload,

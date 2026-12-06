@@ -22,6 +22,7 @@
 #include "d3d12_xs_private.h"
 #include "winternl.h"
 #include "shader_private.h"
+#include "sha256.h"
 #include "spirv.h"
 #include "vkd3d.h"
 #include "wine/d3d12_private.h"
@@ -964,8 +965,21 @@ static const BYTE *xs_blob_find(const struct xs_shader_blob *b, const char *need
  * - CS_ScreenProbes_TemporalResolve writes the per-pixel indirect light: the stand-in follows it. */
 static void xs_pso_classify(struct xs_pso *p)
 {
+    static const BYTE clear_digest[32] =
+    {
+        0x37, 0xb4, 0x5f, 0xdc, 0xc9, 0x4a, 0x33, 0xf6, 0xa1, 0x37, 0xac, 0xc7, 0xd9, 0x16, 0xef, 0x4b,
+        0x73, 0xcb, 0x35, 0x9f, 0x13, 0x10, 0x5d, 0xeb, 0x38, 0xeb, 0xe0, 0xcb, 0xd1, 0xeb, 0x2b, 0xde,
+    };
     const BYTE *m;
     if (!p->is_compute || !p->cs.data) return;
+    if (p->rs && p->rs->blob_hash == UINT64_C(0x6d18428f5b1ad696) && p->cs.size == 768
+            && p->dev->volatile_buffer_clear)
+    {
+        BYTE digest[32];
+
+        xs_sha256(p->cs.data, p->cs.size, digest);
+        p->volatile_buffer_clear = !memcmp(digest, clear_digest, sizeof(digest));
+    }
     if (!p->is_bvh_builder && xs_blob_find(&p->cs, "\\XboxBvhBuilder\\"))
         p->is_bvh_builder = true;
     if (xs_blob_find(&p->cs, "CS_RaytracingResolve") || xs_blob_find(&p->cs, "CS_DefragHeap_ComputeRelocations"))
@@ -1722,6 +1736,8 @@ static void xs_device_init_compute_batch(struct xs_device *dev)
 
     dev->compute_batch_enabled = option && !strcmp(option, "1") && dev->set_scarlett_descriptor_table
             && !XS_GETENV("XS_OP_TIMING") && !XS_GETENV("XS_CHECKPOINTS") && !XS_GETENV("XS_BREADCRUMB");
+    option = XS_GETENV("XS_VOLATILE_BUFFER_CLEAR");
+    dev->volatile_buffer_clear = dev->compute_batch_enabled && option && !strcmp(option, "1") && !XS_GETENV("XS_CUT");
 }
 
 static bool xs_indirect_stage_read_only(const void *code, SIZE_T bytes)

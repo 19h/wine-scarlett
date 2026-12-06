@@ -5881,6 +5881,11 @@ static HRESULT vkd3d_init_null_resources_data(struct vkd3d_null_resources *null_
         goto done;
     }
 
+    if (null_resource->vk_clear_source)
+        VK_CALL(vkCmdFillBuffer(vk_command_buffer, null_resource->vk_clear_source, 0, VK_WHOLE_SIZE, 0));
+    if (!null_resource->vk_buffer)
+        goto end_recording;
+
     /* fill buffer */
     VK_CALL(vkCmdFillBuffer(vk_command_buffer, null_resource->vk_buffer, 0, VK_WHOLE_SIZE, 0x00000000));
 
@@ -5962,6 +5967,15 @@ static HRESULT vkd3d_init_null_resources_data(struct vkd3d_null_resources *null_
             VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
             0, NULL, 0, NULL, 1, &barrier));
 
+end_recording:
+    if (null_resource->vk_clear_source)
+    {
+        const VkMemoryBarrier memory = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT};
+
+        VK_CALL(vkCmdPipelineBarrier(vk_command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &memory, 0, NULL, 0, NULL));
+    }
     if ((vr = VK_CALL(vkEndCommandBuffer(vk_command_buffer))) < 0)
     {
         WARN("Failed to end command buffer, vr %d.\n", vr);
@@ -5995,10 +6009,13 @@ static HRESULT vkd3d_init_null_resources_data(struct vkd3d_null_resources *null_
         goto done;
     }
 
-    if ((vr = VK_CALL(vkQueueSubmit(vk_queue, 1, &submit_info, vk_fence))) < 0)
-        ERR("Failed to submit, vr %d.\n", vr);
-
+    vr = VK_CALL(vkQueueSubmit(vk_queue, 1, &submit_info, vk_fence));
     vkd3d_queue_release(queue);
+    if (vr < 0)
+    {
+        ERR("Failed to submit, vr %d.\n", vr);
+        goto done;
+    }
 
     vr = VK_CALL(vkWaitForFences(device->vk_device, 1, &vk_fence, VK_FALSE, ~(uint64_t)0));
     if (vr != VK_SUCCESS)
@@ -6015,6 +6032,7 @@ HRESULT vkd3d_init_null_resources(struct vkd3d_null_resources *null_resources,
         struct d3d12_device *device)
 {
     const bool use_sparse_resources = device->vk_info.sparse_properties.residencyNonResidentStrict;
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     D3D12_HEAP_PROPERTIES heap_properties;
     D3D12_RESOURCE_DESC1 resource_desc;
     HRESULT hr;
@@ -6022,9 +6040,6 @@ HRESULT vkd3d_init_null_resources(struct vkd3d_null_resources *null_resources,
     TRACE("Creating resources for NULL views.\n");
 
     memset(null_resources, 0, sizeof(*null_resources));
-
-    if (device->vk_info.EXT_robustness2)
-        return S_OK;
 
     memset(&heap_properties, 0, sizeof(heap_properties));
     heap_properties.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -6042,6 +6057,31 @@ HRESULT vkd3d_init_null_resources(struct vkd3d_null_resources *null_resources,
     resource_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     resource_desc.Flags = D3D12_RESOURCE_FLAG_NONE;
     memset(&resource_desc.SamplerFeedbackMipRegion, 0, sizeof(resource_desc.SamplerFeedbackMipRegion));
+
+    if (device->vk_info.indirect_copy_queues)
+    {
+        VkBufferDeviceAddressInfo info = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+
+        resource_desc.Width = VKD3D_VOLATILE_CLEAR_MAX_SPAN;
+        if (SUCCEEDED(vkd3d_create_buffer(device, &heap_properties, D3D12_HEAP_FLAG_NONE,
+                &resource_desc, &null_resources->vk_clear_source)))
+        {
+            if (SUCCEEDED(vkd3d_allocate_buffer_memory(device, null_resources->vk_clear_source,
+                    &heap_properties, D3D12_HEAP_FLAG_NONE, &null_resources->vk_clear_source_memory, NULL, NULL)))
+            {
+                info.buffer = null_resources->vk_clear_source;
+                null_resources->clear_source_address = VK_CALL(vkGetBufferDeviceAddressKHR(device->vk_device, &info));
+            }
+            else
+            {
+                VK_CALL(vkDestroyBuffer(device->vk_device, null_resources->vk_clear_source, NULL));
+                null_resources->vk_clear_source = VK_NULL_HANDLE;
+            }
+        }
+        resource_desc.Width = VKD3D_NULL_BUFFER_SIZE;
+    }
+
+    if (device->vk_info.EXT_robustness2) goto init_data;
 
     if (FAILED(hr = vkd3d_create_buffer(device, &heap_properties, D3D12_HEAP_FLAG_NONE,
             &resource_desc, &null_resources->vk_buffer)))
@@ -6122,7 +6162,11 @@ HRESULT vkd3d_init_null_resources(struct vkd3d_null_resources *null_resources,
                 VK_DEBUG_REPORT_OBJECT_TYPE_DEVICE_MEMORY_EXT, "NULL 2D UAV memory");
     }
 
-    return vkd3d_init_null_resources_data(null_resources, device);
+init_data:
+    if (!null_resources->vk_buffer && !null_resources->vk_clear_source)
+        return S_OK;
+    if (SUCCEEDED(hr = vkd3d_init_null_resources_data(null_resources, device)))
+        return S_OK;
 
 fail:
     ERR("Failed to initialise NULL resources, hr %s.\n", debugstr_hresult(hr));
@@ -6135,6 +6179,8 @@ void vkd3d_destroy_null_resources(struct vkd3d_null_resources *null_resources,
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
 
+    VK_CALL(vkDestroyBuffer(device->vk_device, null_resources->vk_clear_source, NULL));
+    VK_CALL(vkFreeMemory(device->vk_device, null_resources->vk_clear_source_memory, NULL));
     VK_CALL(vkDestroyBuffer(device->vk_device, null_resources->vk_buffer, NULL));
     VK_CALL(vkFreeMemory(device->vk_device, null_resources->vk_buffer_memory, NULL));
 

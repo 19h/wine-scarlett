@@ -383,14 +383,32 @@ ID3D12GraphicsCommandList *xs_try_get_upload_list(struct xs_upload_recording *up
     return xs_get_upload_list_ex(upload, false);
 }
 
+/* One host list on its way to the host queue, with what stands before it and what it carries. */
+struct xs_unit
+{
+    struct xs_host_list        *recording;
+    const struct xs_gpu_wait   *waits;
+    const struct xs_dwrite     *dw;
+    const struct xs_readback   *rb;
+    UINT32                      wait_count, dw_count, rb_count;
+};
+
+static struct xs_host_list *xs_submit_recording(const struct xs_unit *units,
+        struct xs_cmd_list *const *lists, UINT index)
+{
+    if (units) return units[index].recording;
+    return lists && lists[index] ? lists[index]->host_recording : NULL;
+}
+
 /* Flush dirty XMem placed resources prior to submitting command lists.
  * The allocator slot and its staging chunks remain live through GPU completion on this queue. */
 static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool sync_watches, bool *locked_out,
-        UINT32 *slot_out, struct xs_dirty_tex_item *held_texs, UINT32 held_cap, UINT32 *n_held_out)
+        UINT32 *slot_out, struct xs_dirty_tex_item *held_texs, UINT32 held_cap, UINT32 *n_held_out,
+        const struct xs_unit *units, struct xs_cmd_list *const *lists, UINT count)
 {
     struct xs_upload_recording upload = {.queue = q};
     D3D12_COMMAND_LIST_TYPE cl_type;
-    UINT32 n_dirty = 0, slot;
+    UINT32 n_dirty = 0, slot, first_clear = count, i;
     bool recorded = false, async = false;
     bool has_uav_bufs = (q->dev->placed_uav_buf_count > 0 || q->dev->sparse);
 
@@ -400,6 +418,17 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
 
     cl_type = q->dev->sparse ? D3D12_COMMAND_LIST_TYPE_DIRECT
             : ((UINT)q->m_Type >= 4) ? D3D12_COMMAND_LIST_TYPE_COPY : q->m_Type;
+    if (q->dev->volatile_buffer_clear && cl_type != D3D12_COMMAND_LIST_TYPE_COPY)
+        for (i = 0; i < count; ++i)
+        {
+            const struct xs_host_list *recording = xs_submit_recording(units, lists, i);
+
+            if (recording && recording->volatile_clears)
+            {
+                first_clear = i;
+                break;
+            }
+        }
 
     /* Only direct queues can upload dirty textures and transition them to SRVs. */
     if (cl_type == D3D12_COMMAND_LIST_TYPE_DIRECT && has_uav_bufs)
@@ -423,7 +452,7 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
     }
     has_uav_bufs = (q->dev->placed_uav_buf_count > 0 || q->dev->sparse);
     if (!has_uav_bufs) XS_AC_JOIN();
-    if (!n_dirty && !has_uav_bufs)
+    if (!n_dirty && !has_uav_bufs && first_clear == count)
     {
         xs_device_sync_watched_gpu_memory(q->dev, NULL, cl_type, sync_watches);
         LeaveCriticalSection(&q->dev->upload_lock);
@@ -454,6 +483,9 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
         xs_device_retire_uploads(q->dev, NULL, 0);
         goto failed;
     }
+
+    for (i = first_clear; i < count; ++i)
+        recorded |= xs_host_list_prepare_clears(xs_submit_recording(units, lists, i), &upload);
 
     if (upload.list && FAILED(ID3D12GraphicsCommandList_Close(upload.list)))
     {
@@ -1221,16 +1253,6 @@ struct xs_held
     UINT64                      since_frame;
 };
 
-/* one host list on its way to the host queue, with what stands before it and what it carries */
-struct xs_unit
-{
-    struct xs_host_list        *recording;
-    const struct xs_gpu_wait   *waits;
-    const struct xs_dwrite     *dw;
-    const struct xs_readback   *rb;
-    UINT32                      wait_count, dw_count, rb_count;
-};
-
 bool xs_waits_enabled(void)
 {
     static int on = -1;
@@ -1249,6 +1271,7 @@ static UINT xs_cl_pool_index(D3D12_COMMAND_LIST_TYPE t)
 
 static void xs_host_list_destroy(struct xs_host_list *recording)
 {
+    xs_host_list_free_clears(recording);
     ID3D12GraphicsCommandList6_Release(recording->list);
     HeapFree(GetProcessHeap(), 0, recording);
 }
@@ -1272,7 +1295,7 @@ HRESULT xs_device_get_host_list(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE h
     }
     if (!recording)
     {
-        if (!(recording = HeapAlloc(GetProcessHeap(), 0, sizeof(*recording)))) return E_OUTOFMEMORY;
+        if (!(recording = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*recording)))) return E_OUTOFMEMORY;
         hr = ID3D12Device2_CreateCommandList(dev->host_dev, 0, host_type, alloc, pso,
                 &IID_ID3D12GraphicsCommandList6, (void **)&recording->list);
         if (FAILED(hr))
@@ -1294,6 +1317,7 @@ HRESULT xs_device_get_host_list(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE h
 void xs_device_put_host_list(struct xs_device *dev, struct xs_host_list *recording)
 {
     if (!recording || InterlockedDecrement(&recording->refcount)) return;
+    xs_host_list_free_clears(recording);
     if (dev)
     {
         UINT t = xs_cl_pool_index(recording->type);
@@ -1422,7 +1446,7 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
     if (n >= ARRAY_SIZE(stack_cls) && !(host_cls = HeapAlloc(GetProcessHeap(), 0, ((SIZE_T)n + 1) * sizeof(*host_cls))))
         return false;
     upload_cl = (sync || q->dev->sparse) ? record_pre_submit_uploads(q, sync, &upload_locked, &upload_slot,
-            held_texs, ARRAY_SIZE(held_texs), &n_held) : NULL;
+            held_texs, ARRAY_SIZE(held_texs), &n_held, u, NULL, n) : NULL;
     if (xs_sparse_failed(q->dev))
     {
         if (host_cls != stack_cls) HeapFree(GetProcessHeap(), 0, host_cls);
@@ -1828,7 +1852,8 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
         return;
     {
         LONG64 ft0 = xs_ft_now();
-        upload_cl = record_pre_submit_uploads(q, true, &upload_locked, &upload_slot, held_texs, ARRAY_SIZE(held_texs), &n_held);
+        upload_cl = record_pre_submit_uploads(q, true, &upload_locked, &upload_slot,
+                held_texs, ARRAY_SIZE(held_texs), &n_held, NULL, lists, count);
         xs_ft_add(XS_FT_UPLOADS, ft0);
     }
     if (xs_sparse_failed(q->dev))

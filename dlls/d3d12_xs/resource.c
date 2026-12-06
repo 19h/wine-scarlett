@@ -973,9 +973,9 @@ void xs_device_mark_transient_submitted(struct xs_device *dev, ID3D12CommandQueu
 
 /* [stage-shared-begin] Table of the mirror slots (see "Mirror slots" below) and the ring allocator. */
 
-static inline UINT32 xs_stage_bucket(UINT64 key_va, UINT32 size)
+static inline UINT32 xs_stage_bucket(UINT64 key_va, UINT32 size, UINT32 bits)
 {
-    return (UINT32)(((key_va ^ ((UINT64)size << 40)) * 0x9e3779b97f4a7c15ull) >> (64u - XS_STAGE_HASH_BITS));
+    return (UINT32)(((key_va ^ ((UINT64)size << 40)) * 0x9e3779b97f4a7c15ull) >> (64u - bits));
 }
 
 /* dev->stage_lock held. Entries that can be found here are always live: xs_stage_drop_quarter_locked() unlinks them
@@ -984,12 +984,32 @@ static UINT32 xs_stage_find_locked(struct xs_device *dev, UINT64 key_va, const B
 {
     UINT32 e;
     if (!dev->stage_heads) return 0;
-    for (e = dev->stage_heads[xs_stage_bucket(key_va, size)]; e; e = dev->stage_ents[e].hash_next)
+    for (e = dev->stage_heads[xs_stage_bucket(key_va, size, dev->stage_hash_bits)]; e; e = dev->stage_ents[e].hash_next)
     {
         const struct xs_stage_ent *s = &dev->stage_ents[e];
         if (s->key_va == key_va && s->size == size && s->src == src) return e;
     }
     return 0;
+}
+
+static void xs_stage_grow_hash_locked(struct xs_device *dev, UINT32 bits)
+{
+    UINT32 *heads, e;
+
+    if (!(heads = VirtualAlloc(NULL, sizeof(*heads) << bits, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))) return;
+    /* Growth runs only when the free list is empty. Keep the entries
+     * and their quarter links in place for recorded command lists. */
+    for (e = 1; e < dev->stage_ent_count; ++e)
+    {
+        struct xs_stage_ent *s = &dev->stage_ents[e];
+        UINT32 b = xs_stage_bucket(s->key_va, s->size, bits);
+
+        s->hash_next = heads[b];
+        heads[b] = e;
+    }
+    VirtualFree(dev->stage_heads, 0, MEM_RELEASE);
+    dev->stage_heads = heads;
+    dev->stage_hash_bits = bits;
 }
 
 /* dev->stage_lock held. Returns 0 when no entry can be had. */
@@ -1001,7 +1021,7 @@ static UINT32 xs_stage_insert_locked(struct xs_device *dev, UINT64 key_va, const
 
     if (!dev->stage_ents)
     {
-        UINT32 *heads = VirtualAlloc(NULL, sizeof(UINT32) << XS_STAGE_HASH_BITS, MEM_RESERVE | MEM_COMMIT,
+        UINT32 *heads = VirtualAlloc(NULL, sizeof(UINT32) << XS_STAGE_HASH_INITIAL_BITS, MEM_RESERVE | MEM_COMMIT,
                 PAGE_READWRITE);
         struct xs_stage_ent *ents = VirtualAlloc(NULL, (SIZE_T)XS_STAGE_MAX_ENTS * sizeof(*ents), MEM_RESERVE,
                 PAGE_READWRITE);
@@ -1012,6 +1032,7 @@ static UINT32 xs_stage_insert_locked(struct xs_device *dev, UINT64 key_va, const
             return 0;
         }
         dev->stage_heads = heads;
+        dev->stage_hash_bits = XS_STAGE_HASH_INITIAL_BITS;
         dev->stage_ents = ents;
         dev->stage_ent_count = 1; /* index 0 ends the chains */
         dev->stage_ent_commit = 0;
@@ -1022,6 +1043,9 @@ static UINT32 xs_stage_insert_locked(struct xs_device *dev, UINT64 key_va, const
     else
     {
         if (dev->stage_ent_count >= XS_STAGE_MAX_ENTS) return 0;
+        if (!(dev->stage_ent_count & (dev->stage_ent_count - 1))
+                && dev->stage_ent_count >= (1u << (dev->stage_hash_bits - 1)))
+            xs_stage_grow_hash_locked(dev, __builtin_ctz(dev->stage_ent_count) + 2);
         if (dev->stage_ent_count >= dev->stage_ent_commit)
         {
             if (!VirtualAlloc(dev->stage_ents + dev->stage_ent_commit, 4096 * sizeof(*dev->stage_ents),
@@ -1039,7 +1063,7 @@ static UINT32 xs_stage_insert_locked(struct xs_device *dev, UINT64 key_va, const
     s->ring_off = ring_off;
     s->quarter = quarter;
     s->q_gen = q_gen;
-    b = xs_stage_bucket(key_va, size);
+    b = xs_stage_bucket(key_va, size, dev->stage_hash_bits);
     s->hash_next = dev->stage_heads[b];
     dev->stage_heads[b] = e;
     s->q_next = dev->stage_q_head[quarter];
@@ -1056,7 +1080,7 @@ static void xs_stage_drop_quarter_locked(struct xs_device *dev, UINT32 q)
     for (e = dev->stage_q_head[q]; e; e = next)
     {
         struct xs_stage_ent *s = &dev->stage_ents[e];
-        UINT32 *link = &dev->stage_heads[xs_stage_bucket(s->key_va, s->size)];
+        UINT32 *link = &dev->stage_heads[xs_stage_bucket(s->key_va, s->size, dev->stage_hash_bits)];
         next = s->q_next;
         while (*link && *link != e) link = &dev->stage_ents[*link].hash_next;
         if (*link == e) *link = s->hash_next;

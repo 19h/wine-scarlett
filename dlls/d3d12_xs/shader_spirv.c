@@ -16404,7 +16404,7 @@ static void ic_emit_sparse_scatter(struct ic_builder *b, UINT32 var_gid, UINT32 
         UINT32 var_src, UINT32 var_dst, UINT32 t_img_srv, UINT32 t_img_uav)
 {
     UINT32 entry = ic_id(b), active = ic_id(b), exit = ic_id(b);
-    UINT32 index, count, record, src, dst, word, mask, value, old, updated;
+    UINT32 index, count, record, src, dst, packed, word, mask, value, old, updated;
 
     ic_label(b, entry);
     index = ic_extract(b, b->t_u32, ic_load_var(b, b->t_v3u32, var_gid), 0);
@@ -16414,10 +16414,16 @@ static void ic_emit_sparse_scatter(struct ic_builder *b, UINT32 var_gid, UINT32 
     ic_label(b, active);
     src = ic_load_var(b, t_img_srv, var_src);
     dst = ic_load_var(b, t_img_uav, var_dst);
-    record = ic_op2(b, SpvOpIMul, b->t_u32, index, ic_const_u32(b, 3));
-    word = ic_fetch_u32(b, src, record);
-    mask = ic_fetch_u32(b, src, ic_op2(b, SpvOpIAdd, b->t_u32, record, ic_const_u32(b, 1)));
-    value = ic_fetch_u32(b, src, ic_op2(b, SpvOpIAdd, b->t_u32, record, ic_const_u32(b, 2)));
+    record = ic_op2(b, SpvOpShiftLeftLogical, b->t_u32, index, ic_const_u32(b, 1));
+    packed = ic_fetch_u32(b, src, record);
+    value = ic_fetch_u32(b, src, ic_op2(b, SpvOpIAdd, b->t_u32, record, ic_const_u32(b, 1)));
+    word = ic_op2(b, SpvOpBitwiseAnd, b->t_u32, packed, ic_const_u32(b, (1u << XS_SPARSE_PATCH_WORD_BITS) - 1));
+    mask = ic_op2(b, SpvOpShiftRightLogical, b->t_u32, packed, ic_const_u32(b, XS_SPARSE_PATCH_WORD_BITS));
+    /* Multiplication copies the four flags at seven-bit intervals. Keep
+     * the flag aligning with each byte and expand it to a byte mask. */
+    mask = ic_op2(b, SpvOpIMul, b->t_u32, mask, ic_const_u32(b, 0x00204081u));
+    mask = ic_op2(b, SpvOpBitwiseAnd, b->t_u32, mask, ic_const_u32(b, 0x01010101u));
+    mask = ic_op2(b, SpvOpIMul, b->t_u32, mask, ic_const_u32(b, 0xffu));
     /* Each invocation owns one destination word. Preserve bytes the CPU
      * did not change, including bytes last written through a GPU alias. */
     old = ic_id(b);
@@ -16427,8 +16433,8 @@ static void ic_emit_sparse_scatter(struct ic_builder *b, UINT32 var_gid, UINT32 
     spv_put(&b->sec_body, dst);
     spv_put(&b->sec_body, word);
     old = ic_extract(b, b->t_u32, old, 0);
-    mask = ic_op2(b, SpvOpBitwiseXor, b->t_u32, mask, ic_const_u32(b, ~0u));
-    updated = ic_op2(b, SpvOpBitwiseOr, b->t_u32, ic_op2(b, SpvOpBitwiseAnd, b->t_u32, old, mask), value);
+    updated = ic_op2(b, SpvOpBitwiseXor, b->t_u32, old, ic_op2(b, SpvOpBitwiseAnd, b->t_u32,
+            ic_op2(b, SpvOpBitwiseXor, b->t_u32, old, value), mask));
     ic_write_u32(b, dst, word, updated);
     ic_branch(b, exit);
     ic_label(b, exit);

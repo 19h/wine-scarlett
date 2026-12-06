@@ -42,6 +42,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 #define XS_SPARSE_PARALLEL_MIN_BYTES (512u * 1024)
 #define XS_SPARSE_SCATTER_MIN_RUNS 128u
 #define XS_SPARSE_SCATTER_ALIGNMENT 256u
+#define XS_SPARSE_SCATTER_MAX_PATCHES (XS_SPARSE_UPLOAD_TILES * XS_SPARSE_TILE / sizeof(UINT32))
 #define XS_SPARSE_REFRESH_TILES 64u
 #define XS_SPARSE_REFRESH_MIN_VIEW 128u
 
@@ -1176,6 +1177,9 @@ static const BYTE xs_sparse_zero_tile[XS_SPARSE_TILE];
 struct xs_sparse_upload_batch
 {
     UINT64 uploaded, zeroed;
+    struct xs_upload_address_span scatter_span;
+    ID3D12Resource *scatter_buffer;
+    UINT32 scatter_count;
     UINT32 zero_count;
     struct vkd3d_buffer_zero_range zeros[64];
 };
@@ -1504,6 +1508,16 @@ static void xs_sparse_dispatch_patches(struct xs_sparse_state *state, ID3D12Grap
     xs_sparse_barrier(list, buffer, view);
 }
 
+static void xs_sparse_flush_scatter(struct xs_sparse_state *state, ID3D12GraphicsCommandList *list,
+        ID3D12Resource *view, struct xs_sparse_upload_batch *batch)
+{
+    if (!batch->scatter_count) return;
+    xs_sparse_dispatch_patches(state, list, view, batch->scatter_buffer, batch->scatter_span.address, batch->scatter_count);
+    TRACE("Dispatched %u sparse patches.\n", batch->scatter_count);
+    batch->scatter_count = 0;
+    batch->scatter_buffer = NULL;
+}
+
 static bool xs_sparse_scatter_uploads(struct xs_device *dev, ID3D12GraphicsCommandList *list,
         ID3D12Resource *view, const struct xs_sparse_upload_jobs *jobs,
         struct xs_sparse_upload_batch *batch, UINT64 *scattered)
@@ -1515,9 +1529,8 @@ static bool xs_sparse_scatter_uploads(struct xs_device *dev, ID3D12GraphicsComma
     for (first = 0; first < jobs->count; first = end)
     {
         struct xs_sparse_bank *bank = jobs->inputs[first].slot->bank;
-        UINT32 runs = 0, bytes = 0, count = 0;
-        D3D12_GPU_VIRTUAL_ADDRESS address;
-        struct xs_sparse_patch *patches;
+        UINT32 runs = 0, bytes = 0, count = 0, capacity;
+        struct xs_sparse_patch *patches = NULL;
         UINT64 tiles = 0;
 
         for (end = first; end < jobs->count && jobs->inputs[end].slot->bank == bank; ++end)
@@ -1533,17 +1546,28 @@ static bool xs_sparse_scatter_uploads(struct xs_device *dev, ID3D12GraphicsComma
             }
         }
         if (runs < XS_SPARSE_SCATTER_MIN_RUNS) continue;
-        /* There can be at most one patch record per changed byte. */
-        if (!(patches = xs_reserve_upload_address(dev, bytes * sizeof(*patches),
-                XS_SPARSE_SCATTER_ALIGNMENT, &address))) continue;
         if (!xs_sparse_flush_zero_ranges(dev, list, batch)) return false;
+
+        /* Disjoint tiles in the same bank can share a dispatch while the
+         * patch array remains at the tail of the fenced upload chunk. */
+        capacity = min(bytes, __builtin_popcountll(tiles) * (XS_SPARSE_TILE / sizeof(UINT32)));
+        if (batch->scatter_buffer == bank->buffer && batch->scatter_count + capacity <= XS_SPARSE_SCATTER_MAX_PATCHES)
+            patches = xs_resize_upload_address(dev, &batch->scatter_span, (batch->scatter_count + capacity) * sizeof(*patches));
+        if (!patches)
+        {
+            xs_sparse_flush_scatter(jobs->state, list, view, batch);
+            if (!(patches = xs_reserve_upload_address(dev, capacity * sizeof(*patches),
+                    XS_SPARSE_SCATTER_ALIGNMENT, &batch->scatter_span))) continue;
+            batch->scatter_buffer = bank->buffer;
+        }
         for (i = first; i < end; ++i)
             if (tiles & (1ull << i))
                 count += xs_sparse_pack_patches(&jobs->state->upload_diffs[i],
-                        jobs->inputs[i].slot->offset, patches + count);
-        xs_sparse_dispatch_patches(jobs->state, list, view, bank->buffer, address, count);
+                        jobs->inputs[i].slot->offset, patches + batch->scatter_count + count);
+        batch->scatter_count += count;
+        xs_resize_upload_address(dev, &batch->scatter_span, batch->scatter_count * sizeof(*patches));
         *scattered |= tiles;
-        TRACE("Scattered %u bytes in %u patches from %u upload runs.\n", bytes, count, runs);
+        TRACE("Prepared %u bytes in %u sparse patches from %u upload runs.\n", bytes, count, runs);
     }
     return true;
 }
@@ -1593,6 +1617,7 @@ static bool xs_sparse_upload_tiles(struct xs_device *dev, ID3D12GraphicsCommandL
 
         if (!diff || diff->run_count == ~0u)
         {
+            xs_sparse_flush_scatter(state, list, view, batch);
             if (!xs_sparse_upload_pages(dev, list, slot, view, pages, batch, compared)) return false;
             continue;
         }
@@ -1603,6 +1628,7 @@ static bool xs_sparse_upload_tiles(struct xs_device *dev, ID3D12GraphicsCommandL
 
             if (!(scattered & (1ull << i)))
             {
+                xs_sparse_flush_scatter(state, list, view, batch);
                 if (!batch->uploaded && !batch->zeroed && !batch->zero_count)
                     xs_sparse_barrier(list, slot->bank->buffer, view);
                 if (!xs_stage_sparse_upload_runs(dev, list, slot->bank->buffer, slot->offset,
@@ -1699,6 +1725,7 @@ bool xs_sparse_prepare(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, 
             }
         }
     if (jobs.count && !xs_sparse_upload_tiles(dev, list, state->views->host, &jobs, &batch, &compared)) goto done;
+    if (batch.scatter_count) xs_sparse_flush_scatter(state, list, state->views->host, &batch);
     if (!xs_sparse_flush_zero_ranges(dev, list, &batch)) goto done;
     if (batch.uploaded || batch.zeroed)
     {

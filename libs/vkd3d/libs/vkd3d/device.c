@@ -4972,6 +4972,8 @@ static void STDMETHODCALLTYPE d3d12_device_CopyDescriptors(ID3D12Device9 *iface,
     src_range_idx = src_idx = 0;
     while (dst_range_idx < dst_descriptor_range_count && src_range_idx < src_descriptor_range_count)
     {
+        unsigned int count;
+
         dst_range_size = dst_descriptor_range_sizes ? dst_descriptor_range_sizes[dst_range_idx] : 1;
         src_range_size = src_descriptor_range_sizes ? src_descriptor_range_sizes[src_range_idx] : 1;
 
@@ -4979,12 +4981,10 @@ static void STDMETHODCALLTYPE d3d12_device_CopyDescriptors(ID3D12Device9 *iface,
         dst_heap = d3d12_desc_get_descriptor_heap(dst);
         src = d3d12_desc_from_cpu_handle(src_descriptor_range_offsets[src_range_idx]);
 
-        for (; dst_idx < dst_range_size && src_idx < src_range_size; ++dst_idx, ++src_idx)
-        {
-            if (dst[dst_idx].s.u.object == src[src_idx].s.u.object)
-                continue;
-            d3d12_desc_copy(&dst[dst_idx], &src[src_idx], dst_heap, device);
-        }
+        count = min(dst_range_size - dst_idx, src_range_size - src_idx);
+        d3d12_desc_copy_range(dst + dst_idx, src + src_idx, count, dst_heap, device);
+        dst_idx += count;
+        src_idx += count;
 
         if (dst_idx >= dst_range_size)
         {

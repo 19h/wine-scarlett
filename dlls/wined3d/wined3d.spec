@@ -388,6 +388,7 @@
 @ cdecl vkd3d_bind_mesh_batch(ptr int64 ptr)
 @ cdecl vkd3d_set_mesh_batch_view(ptr int64 long int64)
 @ cdecl vkd3d_add_mesh_batch_view(ptr int64 int64 ptr)
+@ cdecl vkd3d_get_mesh_batch_draw_limit(ptr)
 @ cdecl vkd3d_create_sparse_buffer(ptr int64 ptr ptr)
 @ cdecl vkd3d_create_sparse_buffer_window(ptr int64 int64 ptr ptr)
 @ cdecl vkd3d_prepare_compact_buffer(ptr ptr long ptr ptr)

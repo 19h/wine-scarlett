@@ -372,6 +372,7 @@ struct spv_ctx
     UINT32 compute_batch_group_id;
     UINT32 draw_index, draw_index_var, draw_index_pointer;
     UINT32 draw_record_base, draw_record_image, draw_record_words[64];
+    UINT32 compute_batch_ubo, t_ptr_compute_batch_vec;
     UINT32 draw_root_image, draw_root_size;
     bool draw_record_invalid;
     UINT32 var_mesh_out[XS_MAX_SIG_ELEMS];
@@ -3038,6 +3039,17 @@ static UINT32 fetch_draw_record_word(struct spv_ctx *c, UINT32 offset)
     return emit_extract(c, c->t_u32, texel, 0);
 }
 
+static UINT32 fetch_compute_batch_vec(struct spv_ctx *c, UINT32 index)
+{
+    UINT32 ptr = alloc_id(c);
+
+    spv_op(&c->sec_body, SpvOpAccessChain, 6);
+    spv_put(&c->sec_body, c->t_ptr_compute_batch_vec); spv_put(&c->sec_body, ptr);
+    spv_put(&c->sec_body, c->compute_batch_ubo); spv_put(&c->sec_body, const_u32(c, 0));
+    spv_put(&c->sec_body, index);
+    return emit_load(c, c->t_v4u32, ptr);
+}
+
 static UINT32 load_draw_record_word(struct spv_ctx *c, UINT32 word_idx)
 {
     struct spv_buf saved;
@@ -3053,13 +3065,26 @@ static UINT32 load_draw_record_word(struct spv_ctx *c, UINT32 word_idx)
 
     saved = c->sec_body;
     c->sec_body = c->sec_draw_record;
-    if (!c->draw_record_image)
+    if (c->compute_batch_ubo)
     {
-        init_draw_record_image(c);
-        c->draw_record_base = emit_binop(c, SpvOpIMul, c->t_u32, c->draw_index, const_u32(c, dwords));
+        UINT32 first = word_idx & ~3u;
+        UINT32 vec, i;
+
+        offset = emit_binop(c, SpvOpIAdd, c->t_u32, c->draw_record_base, const_u32(c, first / 4));
+        vec = fetch_compute_batch_vec(c, offset);
+        for (i = 0; i < 4; ++i)
+            c->draw_record_words[first + i] = emit_extract(c, c->t_u32, vec, i);
     }
-    offset = emit_binop(c, SpvOpIAdd, c->t_u32, c->draw_record_base, const_u32(c, word_idx));
-    c->draw_record_words[word_idx] = fetch_draw_record_word(c, offset);
+    else
+    {
+        if (!c->draw_record_image)
+        {
+            init_draw_record_image(c);
+            c->draw_record_base = emit_binop(c, SpvOpIMul, c->t_u32, c->draw_index, const_u32(c, dwords));
+        }
+        offset = emit_binop(c, SpvOpIAdd, c->t_u32, c->draw_record_base, const_u32(c, word_idx));
+        c->draw_record_words[word_idx] = fetch_draw_record_word(c, offset);
+    }
     c->sec_draw_record = c->sec_body;
     c->sec_body = saved;
     return c->draw_record_words[word_idx];
@@ -12614,16 +12639,37 @@ static void init_mesh_draw_index_output(struct spv_ctx *c, UINT32 max_prims)
 static void init_compute_dispatch_record(struct spv_ctx *c)
 {
     struct spv_buf saved = c->sec_body;
-    UINT32 physical_id, record;
+    UINT32 physical_id, group, record;
+    bool cbv = c->rs->compute_batch_cbv;
 
     c->var_workgroup_id = add_global_var(c, c->t_ptr_in_v3u32, SpvStorageClassInput);
     add_decor1(c, c->var_workgroup_id, SpvDecorationBuiltIn, SpvBuiltInWorkgroupId);
     c->sec_body = c->sec_draw_record;
     physical_id = emit_load(c, c->t_v3u32, c->var_workgroup_id);
-    init_draw_record_image(c);
-    record = fetch_draw_record_word(c, emit_extract(c, c->t_u32, physical_id, 0));
+    if (cbv)
+    {
+        UINT32 vec, lane;
+
+        ensure_cbv_type(c);
+        c->t_ptr_compute_batch_vec = alloc_id(c);
+        spv_op(&c->sec_types, SpvOpTypePointer, 4);
+        spv_put(&c->sec_types, c->t_ptr_compute_batch_vec);
+        spv_put(&c->sec_types, SpvStorageClassUniform); spv_put(&c->sec_types, c->t_v4u32);
+        c->compute_batch_ubo = add_global_var(c, c->t_ptr_unif_cbv, SpvStorageClassUniform);
+        add_decor1(c, c->compute_batch_ubo, SpvDecorationDescriptorSet, 0);
+        add_decor1(c, c->compute_batch_ubo, SpvDecorationBinding, 0);
+        group = emit_extract(c, c->t_u32, physical_id, 0);
+        vec = fetch_compute_batch_vec(c, emit_binop(c, SpvOpShiftRightLogical, c->t_u32, group, const_u32(c, 2)));
+        lane = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, group, const_u32(c, 3));
+        record = emit_binop(c, SpvOpVectorExtractDynamic, c->t_u32, vec, lane);
+    }
+    else
+    {
+        init_draw_record_image(c);
+        record = fetch_draw_record_word(c, emit_extract(c, c->t_u32, physical_id, 0));
+    }
     c->draw_record_base = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, record,
-            const_u32(c, XS_COMPUTE_BATCH_GROUP_BITS));
+            const_u32(c, XS_COMPUTE_BATCH_GROUP_BITS + (cbv ? 2 : 0)));
     c->compute_batch_group_id = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, record,
             const_u32(c, XS_COMPUTE_BATCH_GROUPS - 1));
     c->sec_draw_record = c->sec_body;

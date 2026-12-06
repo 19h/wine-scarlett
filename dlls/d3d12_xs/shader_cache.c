@@ -632,8 +632,9 @@ bool xs_shader_compile_compute_batch(const void *bytecode, SIZE_T size, const st
     {
         ensure_cache_init();
         compute_shader_key(bytecode, size, XS_STAGE_CS, rs, flags, &h0, &h1);
-        /* Batch modules use a root-record SRV in a different pipeline layout. */
+        /* Batch modules have a separate layout for root-record SRV and CBV bindings. */
         h1 ^= 0x5853434241544300ull | rs->compute_batch_dwords;
+        if (rs->compute_batch_cbv) h1 ^= 0xad642ee886ae1a7bull;
         if (cache_disk_lookup(h0, h1, spirv_out, spirv_size_out))
         {
             TRACE("Compute batch shader disk-cache HIT %016I64x%016I64x (%Iu B)\n", h0, h1, *spirv_size_out);

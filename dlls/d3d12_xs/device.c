@@ -625,7 +625,9 @@ static void xs_root_sig_init_compute_batch(struct xs_root_sig *rs, const void *b
     const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *source;
     D3D12_ROOT_PARAMETER params[64];
     D3D12_ROOT_SIGNATURE_DESC desc;
-    UINT words;
+    const struct wine_d3d12_uniform_buffer_limits *limits = &rs->dev->host_uniform_buffer_limits;
+    UINT words, aligned_words, cbv_size;
+    bool cbv;
     ID3DBlob *serialized;
 
     if (!rs->dev->compute_batch_enabled || rs->has_root_descs || !rs->num_desc_tables || !rs->params
@@ -634,12 +636,20 @@ static void xs_root_sig_init_compute_batch(struct xs_root_sig *rs, const void *b
     words = rs->desc_table_pc_offset / sizeof(UINT32) + rs->num_desc_tables;
     if (words > 63 || FAILED(xs_host_D3D12CreateVersionedRootSignatureDeserializer(blob, size,
             &IID_ID3D12VersionedRootSignatureDeserializer, (void **)&deserializer))) return;
+    aligned_words = (words + 3) & ~3u;
+    cbv_size = XS_COMPUTE_BATCH_GROUPS * (1 + aligned_words) * sizeof(UINT32);
+    /* Each dispatch may use as little as one group. Fit the largest batch
+     * at that stride, so switching views never lowers the batch capacity. */
+    cbv = words > 1 && rs->dev->host_push_root_cbv && limits->offset_alignment
+            && !(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT % limits->offset_alignment)
+            && cbv_size <= min(limits->max_range, D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16u);
     if (SUCCEEDED(ID3D12VersionedRootSignatureDeserializer_GetRootSignatureDescAtVersion(
             deserializer, D3D_ROOT_SIGNATURE_VERSION_1_0, &source)))
     {
         desc = source->Desc_1_0;
         memcpy(params, desc.pParameters, desc.NumParameters * sizeof(*params));
-        params[desc.NumParameters++] = (D3D12_ROOT_PARAMETER){.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV,
+        params[desc.NumParameters++] = (D3D12_ROOT_PARAMETER){
+                .ParameterType = cbv ? D3D12_ROOT_PARAMETER_TYPE_CBV : D3D12_ROOT_PARAMETER_TYPE_SRV,
                 .Descriptor = {0, 0x7fff0000}, .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL};
         desc.pParameters = params;
         if (SUCCEEDED(xs_host_D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &serialized, NULL)))
@@ -647,7 +657,10 @@ static void xs_root_sig_init_compute_batch(struct xs_root_sig *rs, const void *b
             if (SUCCEEDED(ID3D12Device2_CreateRootSignature(rs->dev->host_dev, 0,
                     ID3D10Blob_GetBufferPointer(serialized), ID3D10Blob_GetBufferSize(serialized),
                     &IID_ID3D12RootSignature, (void **)&rs->compute_batch_rs)))
-                rs->compute_batch_dwords = words;
+            {
+                rs->compute_batch_cbv = cbv;
+                rs->compute_batch_dwords = cbv ? aligned_words : words;
+            }
             ID3D10Blob_Release(serialized);
         }
     }
@@ -4675,12 +4688,19 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     }
     dev->host_dev = host_dev;
     ID3D12Device2_QueryInterface(host_dev, &IID_ID3D12Device, (void **)&dev->host_dev0);
-    dev->host_uniform_buffer_limits = (struct wine_d3d12_uniform_buffer_limits){
-            D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16u};
-    ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_UNIFORM_BUFFER_LIMITS,
-            &dev->host_uniform_buffer_limits, sizeof(dev->host_uniform_buffer_limits));
     ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_SCARLETT_DESCRIPTOR_TABLES,
             &dev->set_scarlett_descriptor_table, sizeof(dev->set_scarlett_descriptor_table));
+    {
+        BOOL push_cbv;
+
+        dev->host_uniform_buffer_limits = (struct wine_d3d12_uniform_buffer_limits){
+                D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16u};
+        if (SUCCEEDED(ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_UNIFORM_BUFFER_LIMITS,
+                &dev->host_uniform_buffer_limits, sizeof(dev->host_uniform_buffer_limits)))
+                && SUCCEEDED(ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_SCARLETT_PUSH_ROOT_CBV,
+                &push_cbv, sizeof(push_cbv))))
+            dev->host_push_root_cbv = push_cbv;
+    }
     {
         D3D12_FEATURE_DATA_D3D12_OPTIONS6 options;
 

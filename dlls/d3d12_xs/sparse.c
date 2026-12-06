@@ -1369,6 +1369,7 @@ struct xs_sparse_upload_jobs
     PTP_WORK work;
     LONG next;
     UINT32 count, bytes;
+    bool parallel;
 };
 
 static bool xs_sparse_grow_upload_runs(struct xs_sparse_upload_diff *diff)
@@ -1552,36 +1553,43 @@ static bool xs_sparse_upload_tiles(struct xs_device *dev, ID3D12GraphicsCommandL
         struct xs_sparse_upload_batch *batch, UINT64 *compared)
 {
     struct xs_sparse_state *state = jobs->state;
-    bool parallel = false;
+    bool parallel = jobs->parallel && jobs->count > 1 && jobs->bytes >= XS_SPARSE_PARALLEL_MIN_BYTES;
+    bool prepared = false;
     UINT64 scattered = 0;
     UINT32 i;
 
-    if (jobs->count > 1 && jobs->bytes >= XS_SPARSE_PARALLEL_MIN_BYTES)
+    if (parallel || (state->scatter_pipeline && jobs->bytes))
     {
+        PTP_WORK work = NULL;
+
         if (!state->upload_diffs)
             state->upload_diffs = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
                     sizeof(*state->upload_diffs) * ARRAY_SIZE(jobs->inputs));
-        if (state->upload_diffs && !jobs->work)
-            jobs->work = CreateThreadpoolWork(xs_sparse_compare_uploads, jobs, NULL);
-        if ((parallel = jobs->work != NULL))
+        if (state->upload_diffs && parallel)
+        {
+            if (!jobs->work) jobs->work = CreateThreadpoolWork(xs_sparse_compare_uploads, jobs, NULL);
+            work = jobs->work;
+        }
+        if (state->upload_diffs && (work || state->scatter_pipeline))
         {
             /* The frame view stays mapped independently of guest VA aliases.
              * The caller holds the sparse lock until both readers are done.
              * Only the submit thread records and advances the upload shadow. */
             jobs->next = 0;
-            SubmitThreadpoolWork(jobs->work);
+            if (work) SubmitThreadpoolWork(work);
             xs_sparse_compare_uploads(NULL, jobs, NULL);
-            WaitForThreadpoolWorkCallbacks(jobs->work, TRUE);
-            TRACE("Batched sparse upload planning for %u tiles.\n", jobs->count);
+            if (work) WaitForThreadpoolWorkCallbacks(work, TRUE);
+            prepared = true;
+            TRACE("Batched sparse upload planning for %u tiles (%s).\n", jobs->count, work ? "parallel" : "inline");
         }
     }
-    if (parallel && state->scatter_pipeline && !xs_sparse_scatter_uploads(dev, list, view, jobs, batch, &scattered))
+    if (prepared && state->scatter_pipeline && !xs_sparse_scatter_uploads(dev, list, view, jobs, batch, &scattered))
         return false;
     for (i = 0; i < jobs->count; ++i)
     {
         struct xs_sparse_slot *slot = jobs->inputs[i].slot;
         UINT32 pages = jobs->inputs[i].pages;
-        const struct xs_sparse_upload_diff *diff = parallel ? &state->upload_diffs[i] : NULL;
+        const struct xs_sparse_upload_diff *diff = prepared ? &state->upload_diffs[i] : NULL;
 
         if (!diff || diff->run_count == ~0u)
         {
@@ -1628,7 +1636,7 @@ bool xs_sparse_prepare(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, 
     struct xs_sparse_bank *bank;
     struct xs_sparse_upload_batch batch = {0};
     struct xs_sparse_upload_jobs jobs;
-    bool success = false, rebuild, selected, parallel;
+    bool success = false, rebuild, selected, plan;
     UINT32 i, scanned = 0, dirty_pages = 0;
     UINT64 safe_epoch, compared = 0;
 
@@ -1653,8 +1661,11 @@ bool xs_sparse_prepare(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, 
 
     if ((rebuild = state->sources_changed)) xs_sparse_refresh_legacy_sources(state);
     selected = state->views && xs_sparse_select_dirty(state, &dirty_pages);
-    parallel = selected && dirty_pages >= XS_SPARSE_PARALLEL_MIN_BYTES / XS_SPARSE_CPU_PAGE
-            && state->frame_view && xs_watch_parallel_enabled();
+    jobs.parallel = selected && dirty_pages >= XS_SPARSE_PARALLEL_MIN_BYTES / XS_SPARSE_CPU_PAGE
+            && xs_watch_parallel_enabled();
+    /* A few dirty pages can contain enough short runs for scatter even
+     * when there is too little data to justify starting a worker. */
+    plan = selected && state->frame_view && (jobs.parallel || (state->scatter_pipeline && dirty_pages));
 
     /* Visit only selected tiles, in bank offset order to batch copies. */
     for (bank = state->banks; bank; bank = bank->next)
@@ -1672,7 +1683,7 @@ bool xs_sparse_prepare(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *list, 
                     pages = slot->unwatched;
                     if (dirty & (1ull << bit)) pages |= slot->dirty;
                 }
-                if (parallel)
+                if (plan)
                 {
                     jobs.inputs[jobs.count].slot = slot;
                     jobs.inputs[jobs.count++].pages = pages;

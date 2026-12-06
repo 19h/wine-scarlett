@@ -4656,6 +4656,17 @@ bool vkd3d_create_raw_buffer_view(struct d3d12_device *device,
     return vkd3d_create_vk_buffer_view(device, view->buffer, format, view->offset, view->range, vk_buffer_view);
 }
 
+bool vkd3d_create_typed_root_buffer_view(struct d3d12_device *device, const struct vkd3d_raw_buffer_view *view,
+        DXGI_FORMAT dxgi_format, VkBufferView *vk_buffer_view)
+{
+    const struct vkd3d_format *format = vkd3d_get_format(device, dxgi_format, false);
+
+    return format && view->range && !(view->offset % vkd3d_get_required_texel_buffer_alignment(device, format))
+            && !(view->range % format->byte_count)
+            && view->range / format->byte_count <= device->vk_info.device_limits.maxTexelBufferElements
+            && vkd3d_create_vk_buffer_view(device, view->buffer, format, view->offset, view->range, vk_buffer_view);
+}
+
 /* samplers */
 
 static VkSamplerReductionModeEXT vk_reduction_mode_from_d3d12(D3D12_FILTER_REDUCTION_TYPE mode)

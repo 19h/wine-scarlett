@@ -2629,16 +2629,33 @@ struct xs_upload_chunk
 #define XS_WATCH_SCATTER_REGIONS 4096u
 #define XS_WATCH_SCATTER_MIN_RANGES 256u
 #define XS_WATCH_SCATTER_BLOCK 64u
+#define XS_WATCH_SCATTER_MAX_COPY (8 * XS_WATCH_SCATTER_BLOCK)
 #define XS_WATCH_SCATTER_WINDOW (64ull << 20)
+
+typedef HRESULT (CDECL *xs_dispatch_buffer_upload_fn)(ID3D12GraphicsCommandList *, ID3D12RootSignature *,
+        ID3D12PipelineState *, unsigned int, const struct vkd3d_raw_buffer_range *);
 
 struct xs_watch_scatter
 {
-    HRESULT (CDECL *dispatch)(ID3D12GraphicsCommandList *, ID3D12RootSignature *,
-            ID3D12PipelineState *, unsigned int, const struct vkd3d_raw_buffer_range *);
+    xs_dispatch_buffer_upload_fn dispatch, vector_dispatch;
     ID3D12RootSignature *root;
-    ID3D12PipelineState *pipeline;
+    ID3D12PipelineState *pipeline, *vector_pipeline;
     VkBufferCopy regions[XS_WATCH_SCATTER_REGIONS];
 };
+
+static ID3D12PipelineState *xs_create_watch_scatter_pipeline(struct xs_device *dev, ID3D12RootSignature *root, bool vector)
+{
+    D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {.pRootSignature = root};
+    ID3D12PipelineState *pipeline = NULL;
+    struct xs_spirv_result shader;
+    HRESULT hr;
+
+    if (!xs_spirv_build_watch_scatter_cs(&shader, vector)) return NULL;
+    desc.CS = (D3D12_SHADER_BYTECODE){shader.words, shader.word_count * sizeof(*shader.words)};
+    hr = ID3D12Device2_CreateComputePipelineState(dev->host_dev, &desc, &IID_ID3D12PipelineState, (void **)&pipeline);
+    HeapFree(GetProcessHeap(), 0, shader.words);
+    return SUCCEEDED(hr) ? pipeline : NULL;
+}
 
 void xs_device_init_watch_scatter(struct xs_device *dev)
 {
@@ -2651,12 +2668,9 @@ void xs_device_init_watch_scatter(struct xs_device *dev)
     };
     const D3D12_ROOT_SIGNATURE_DESC root_desc = {.NumParameters = ARRAY_SIZE(parameters), .pParameters = parameters};
     HRESULT (CDECL *create_root)(ID3D12Device *, const D3D12_ROOT_SIGNATURE_DESC *, ID3D12RootSignature **);
-    D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline = {0};
     const char *option = XS_GETENV("XS_WATCH_SCATTER");
     struct xs_watch_scatter *scatter;
-    struct xs_spirv_result shader;
     HMODULE backend;
-    HRESULT hr;
 
     if (!option || strcmp(option, "1") || !(backend = GetModuleHandleW(L"wined3d.dll"))
             || !(create_root = (void *)GetProcAddress(backend, "vkd3d_create_compute_root_signature"))
@@ -2664,18 +2678,12 @@ void xs_device_init_watch_scatter(struct xs_device *dev)
         return;
     if ((scatter->dispatch = (void *)GetProcAddress(backend, "vkd3d_dispatch_buffer_upload"))
             && SUCCEEDED(create_root(dev->host_dev0, &root_desc, &scatter->root))
-            && xs_spirv_build_watch_scatter_cs(&shader))
+            && (scatter->pipeline = xs_create_watch_scatter_pipeline(dev, scatter->root, false)))
     {
-        pipeline.pRootSignature = scatter->root;
-        pipeline.CS = (D3D12_SHADER_BYTECODE){shader.words, shader.word_count * sizeof(*shader.words)};
-        hr = ID3D12Device2_CreateComputePipelineState(dev->host_dev, &pipeline,
-                &IID_ID3D12PipelineState, (void **)&scatter->pipeline);
-        HeapFree(GetProcessHeap(), 0, shader.words);
-        if (SUCCEEDED(hr))
-        {
-            dev->watch_scatter = scatter;
-            return;
-        }
+        scatter->vector_dispatch = (void *)GetProcAddress(backend, "vkd3d_dispatch_vector_buffer_upload");
+        if (scatter->vector_dispatch) scatter->vector_pipeline = xs_create_watch_scatter_pipeline(dev, scatter->root, true);
+        dev->watch_scatter = scatter;
+        return;
     }
     if (scatter->root) ID3D12RootSignature_Release(scatter->root);
     free(scatter);
@@ -2790,6 +2798,7 @@ void xs_device_destroy_uploads(struct xs_device *dev)
     if (dev->watch_scatter)
     {
         ID3D12PipelineState_Release(dev->watch_scatter->pipeline);
+        if (dev->watch_scatter->vector_pipeline) ID3D12PipelineState_Release(dev->watch_scatter->vector_pipeline);
         ID3D12RootSignature_Release(dev->watch_scatter->root);
         free(dev->watch_scatter);
     }
@@ -3720,21 +3729,26 @@ static xs_copy_regions_fn xs_watch_copy_regions_fn(void)
     return fn;
 }
 
-static bool xs_watch_scatter_range(const VkBufferCopy *region)
+static bool xs_watch_scatter_range(const VkBufferCopy *region, bool vector)
 {
-    return (region->size == XS_WATCH_SCATTER_BLOCK || region->size == 2 * XS_WATCH_SCATTER_BLOCK)
-            && !((region->dstOffset | region->srcOffset) & 3)
+    return region->size && region->size <= (vector ? XS_WATCH_SCATTER_MAX_COPY : 2 * XS_WATCH_SCATTER_BLOCK)
+            && !(region->size % XS_WATCH_SCATTER_BLOCK)
+            && !((region->dstOffset | region->srcOffset) & (vector ? 15 : 3))
             && (region->dstOffset % XS_WATCH_SCATTER_WINDOW) + region->size <= XS_WATCH_SCATTER_WINDOW
             && (region->srcOffset % XS_WATCH_SCATTER_WINDOW) + region->size <= XS_WATCH_SCATTER_WINDOW;
 }
 
-static void xs_dispatch_watch_uploads(struct xs_watch_copy_batch *batch)
+static void xs_dispatch_watch_uploads(struct xs_watch_copy_batch *batch, bool vector)
 {
     struct xs_watch_scatter *scatter = batch->device->watch_scatter;
+    xs_dispatch_buffer_upload_fn dispatch = vector ? scatter->vector_dispatch : scatter->dispatch;
+    ID3D12PipelineState *pipeline = vector ? scatter->vector_pipeline : scatter->pipeline;
+    UINT32 texel_shift = vector ? 4 : 2;
+    UINT64 texel_mask = (1u << texel_shift) - 1;
     D3D12_RESOURCE_DESC src_desc, dst_desc;
     UINT32 first, end, i, out;
 
-    if (batch->count < XS_WATCH_SCATTER_MIN_RANGES) return;
+    if (!pipeline || batch->count < XS_WATCH_SCATTER_MIN_RANGES) return;
     dst_desc = ID3D12Resource_GetDesc(batch->dst);
     if (!(dst_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) return;
     src_desc = ID3D12Resource_GetDesc(batch->src);
@@ -3754,7 +3768,7 @@ static void xs_dispatch_watch_uploads(struct xs_watch_copy_batch *batch)
             if (region->dstOffset - dst >= XS_WATCH_SCATTER_WINDOW
                     || region->srcOffset - src >= XS_WATCH_SCATTER_WINDOW)
                 break;
-            if (!xs_watch_scatter_range(region)) continue;
+            if (!xs_watch_scatter_range(region, vector)) continue;
             ++eligible;
             blocks += region->size / XS_WATCH_SCATTER_BLOCK;
         }
@@ -3768,26 +3782,26 @@ static void xs_dispatch_watch_uploads(struct xs_watch_copy_batch *batch)
             UINT32 j;
 
             region = &batch->regions[i];
-            if (!xs_watch_scatter_range(region)) continue;
+            if (!xs_watch_scatter_range(region, vector)) continue;
             for (j = 0; j < region->size; j += XS_WATCH_SCATTER_BLOCK)
             {
-                *index++ = (region->srcOffset - src + j) / sizeof(*index);
-                *index++ = (region->dstOffset - dst + j) / sizeof(*index);
+                *index++ = (region->srcOffset - src + j) >> texel_shift;
+                *index++ = (region->dstOffset - dst + j) >> texel_shift;
             }
         }
         views[0] = (struct vkd3d_raw_buffer_range){batch->src, src,
-                min(src_desc.Width - src, XS_WATCH_SCATTER_WINDOW) & ~3ull};
+                min(src_desc.Width - src, XS_WATCH_SCATTER_WINDOW) & ~texel_mask};
         views[1] = (struct vkd3d_raw_buffer_range){batch->dst, dst,
-                min(dst_desc.Width - dst, XS_WATCH_SCATTER_WINDOW) & ~3ull};
+                min(dst_desc.Width - dst, XS_WATCH_SCATTER_WINDOW) & ~texel_mask};
         views[2] = (struct vkd3d_raw_buffer_range){table->buf, offset, bytes};
         /* The pending ranges are disjoint, so the remaining copies can
          * follow this dispatch without changing the last writer. */
-        if (FAILED(scatter->dispatch(batch->list, scatter->root, scatter->pipeline, blocks, views))) continue;
+        if (FAILED(dispatch(batch->list, scatter->root, pipeline, blocks, views))) continue;
 
         ++batch->dispatches;
         batch->blocks += blocks;
         for (i = first; i < end; ++i)
-            if (xs_watch_scatter_range(&batch->regions[i])) batch->regions[i].size = 0;
+            if (xs_watch_scatter_range(&batch->regions[i], vector)) batch->regions[i].size = 0;
     }
     for (i = 0, out = 0; i < batch->count; ++i)
         if (batch->regions[i].size) batch->regions[out++] = batch->regions[i];
@@ -3800,7 +3814,11 @@ static void xs_flush_watch_copies(struct xs_watch_copy_batch *batch)
 
     if (!batch->count) return;
     batch->regions_recorded += batch->count;
-    if (batch->device) xs_dispatch_watch_uploads(batch);
+    if (batch->device)
+    {
+        xs_dispatch_watch_uploads(batch, true);
+        xs_dispatch_watch_uploads(batch, false);
+    }
     for (first = 0; first < batch->count; first += n)
     {
         n = min(batch->count - first, XS_WATCH_COPY_REGIONS);

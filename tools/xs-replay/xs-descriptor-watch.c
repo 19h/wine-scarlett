@@ -306,10 +306,12 @@ static int upload_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     const bool more_page_tails = !strcmp(mode, "--upload-page-tails-dense");
     const bool page_tails = more_page_tails || !strcmp(mode, "--upload-page-tails");
     const bool full_scan = !strcmp(mode, "--upload-fullscan");
+    const bool mixed = !strcmp(mode, "--upload-scatter-mixed");
     const bool windowed = !strncmp(mode, "--upload-scatter-", strlen("--upload-scatter-"));
     const UINT bytes = full_scan ? 24 * 1024 * 1024 + RUN : dense ? 5 * 1024 * 1024
-            : windowed ? 512 * 1024 : more_page_tails ? 2 * 1024 * 1024 : 1024 * 1024;
-    const UINT stride = full_scan ? 521 * PAGE : page_tails ? PAGE : dense ? RUN : windowed ? 4 * RUN : 2 * RUN;
+            : windowed && !mixed ? 512 * 1024 : more_page_tails ? 2 * 1024 * 1024 : 1024 * 1024;
+    const UINT stride = full_scan ? 521 * PAGE : page_tails ? PAGE : dense ? RUN
+            : mixed ? 16 * RUN : windowed ? 4 * RUN : 2 * RUN;
     const UINT offset = windowed ? (64u << 20) - bytes / 2 : 0;
     const D3D12_HEAP_PROPERTIES up = {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1};
     const D3D12_HEAP_PROPERTIES rb = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
@@ -384,6 +386,12 @@ static int upload_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
             unsigned int write_size = windowed ? RUN * (1 + off / stride % 3) : RUN;
 
             if (windowed && off == bytes / 2) continue;
+            if (mixed)
+            {
+                static const unsigned int blocks[] = {1, 2, 1, 5, 1, 2, 3, 4, 1, 6, 2, 7, 1, 8, 1, 9};
+
+                write_size = RUN * blocks[off / stride % ARRAYSIZE(blocks)];
+            }
             if (page_tails && (off & PAGE))
             {
                 /* Resetting write watch observes this store, but the GPU's
@@ -391,8 +399,18 @@ static int upload_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
                 memset(data + off, 0, RUN);
                 continue;
             }
-            memset(data + off, pass, write_size);
-            memset(expected + off, pass, write_size);
+            if (mixed)
+            {
+                unsigned int i;
+
+                for (i = 0; i < write_size; ++i)
+                    data[off + i] = expected[off + i] = (BYTE)(pass * 131 + off / stride + i * 19);
+            }
+            else
+            {
+                memset(data + off, pass, write_size);
+                memset(expected + off, pass, write_size);
+            }
         }
         if (windowed)
         {
@@ -1152,7 +1170,8 @@ int main(int argc, char **argv)
             || !strcmp(argv[1], "--upload-single") || !strcmp(argv[1], "--upload-idle-slot") || !strcmp(argv[1], "--upload-page-tails")
             || !strcmp(argv[1], "--upload-page-tails-dense")
             || !strcmp(argv[1], "--upload-fullscan") || !strcmp(argv[1], "--upload-scatter-windows")
-            || !strcmp(argv[1], "--upload-scatter-copy") || !strcmp(argv[1], "--upload-scatter-compute"));
+            || !strcmp(argv[1], "--upload-scatter-copy") || !strcmp(argv[1], "--upload-scatter-compute")
+            || !strcmp(argv[1], "--upload-scatter-mixed"));
     HMODULE dll;
     HANDLE done;
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {.Type = copy_queue ? D3D12_COMMAND_LIST_TYPE_COPY

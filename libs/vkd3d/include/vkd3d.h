@@ -516,6 +516,8 @@ struct vkd3d_raw_buffer_range
  * before any dispatch is recorded so failures can fall back to buffer copies. */
 VKD3D_API HRESULT vkd3d_dispatch_buffer_upload(ID3D12GraphicsCommandList *list, ID3D12RootSignature *root,
         ID3D12PipelineState *pipeline, unsigned int blocks, const struct vkd3d_raw_buffer_range *ranges);
+VKD3D_API HRESULT vkd3d_dispatch_vector_buffer_upload(ID3D12GraphicsCommandList *list, ID3D12RootSignature *root,
+        ID3D12PipelineState *pipeline, unsigned int blocks, const struct vkd3d_raw_buffer_range *ranges);
 struct vkd3d_buffer_zero_range
 {
     ID3D12Resource *resource;

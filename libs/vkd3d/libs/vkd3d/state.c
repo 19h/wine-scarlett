@@ -1711,8 +1711,32 @@ static HRESULT d3d12_root_signature_init_mesh_batch(struct d3d12_root_signature 
             &info, NULL, &root_signature->mesh_batch_layout)));
 }
 
+enum vkd3d_mesh_batch_layout
+{
+    VKD3D_MESH_BATCH_NONE,
+    VKD3D_MESH_BATCH_TEXEL,
+    VKD3D_MESH_BATCH_ADDRESS,
+};
+
+static HRESULT d3d12_root_signature_init_mesh_address_batch(struct d3d12_root_signature *root_signature)
+{
+    VkPushConstantRange *range = &root_signature->push_constant_ranges[0];
+    const unsigned int size = 2 * sizeof(uint32_t);
+    const unsigned int limit = root_signature->device->vk_info.device_limits.maxPushConstantsSize;
+
+    /* Keep the table offsets already assigned by the common layout. */
+    if (root_signature->push_constant_range_count > 1 || limit < size || range->size > limit - size)
+        return E_NOTIMPL;
+    root_signature->mesh_batch_address_offset = range->size;
+    range->size += size;
+    range->stageFlags |= VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    root_signature->push_constant_range_count = 1;
+    return S_OK;
+}
+
 static HRESULT d3d12_root_signature_init(struct d3d12_root_signature *root_signature,
-        struct d3d12_device *device, const D3D12_ROOT_SIGNATURE_DESC *desc, bool compute_only, bool mesh_batch)
+        struct d3d12_device *device, const D3D12_ROOT_SIGNATURE_DESC *desc, bool compute_only,
+        enum vkd3d_mesh_batch_layout mesh_batch)
 {
     VkDescriptorSetLayout vk_layouts[VKD3D_MAX_DESCRIPTOR_SETS];
     const struct vkd3d_vulkan_info *vk_info = &device->vk_info;
@@ -1812,6 +1836,7 @@ static HRESULT d3d12_root_signature_init(struct d3d12_root_signature *root_signa
     root_signature->internal_compute_only = compute_only;
     root_signature->mesh_batch_layout = VK_NULL_HANDLE;
     root_signature->mesh_batch_set_index = 0;
+    root_signature->mesh_batch_address_offset = UINT_MAX;
     root_signature->parameters = NULL;
     root_signature->flags = desc->Flags;
     root_signature->descriptor_mapping = NULL;
@@ -1908,7 +1933,7 @@ static HRESULT d3d12_root_signature_init(struct d3d12_root_signature *root_signa
     descriptor_set_context_cleanup(&context);
 
     i = d3d12_root_signature_copy_descriptor_set_layouts(root_signature, vk_layouts);
-    if (mesh_batch)
+    if (mesh_batch == VKD3D_MESH_BATCH_TEXEL)
     {
         if (i >= ARRAY_SIZE(vk_layouts) || i >= vk_info->device_limits.maxBoundDescriptorSets)
         {
@@ -1920,6 +1945,9 @@ static HRESULT d3d12_root_signature_init(struct d3d12_root_signature *root_signa
         root_signature->mesh_batch_set_index = i;
         vk_layouts[i++] = root_signature->mesh_batch_layout;
     }
+    else if (mesh_batch == VKD3D_MESH_BATCH_ADDRESS
+            && FAILED(hr = d3d12_root_signature_init_mesh_address_batch(root_signature)))
+        goto fail;
     if (FAILED(hr = vkd3d_create_pipeline_layout(device, i,
             vk_layouts, root_signature->push_constant_range_count,
             root_signature->push_constant_ranges, &root_signature->vk_pipeline_layout)))
@@ -1963,7 +1991,7 @@ HRESULT d3d12_root_signature_create(struct d3d12_device *device,
         return E_OUTOFMEMORY;
     }
 
-    hr = d3d12_root_signature_init(object, device, &root_signature_desc.d3d12.u.Desc_1_0, false, false);
+    hr = d3d12_root_signature_init(object, device, &root_signature_desc.d3d12.u.Desc_1_0, false, VKD3D_MESH_BATCH_NONE);
     vkd3d_shader_free_root_signature(&root_signature_desc.vkd3d);
     if (FAILED(hr))
     {
@@ -1997,7 +2025,7 @@ HRESULT vkd3d_create_compute_root_signature(ID3D12Device *iface,
 
     device = unsafe_impl_from_ID3D12Device9((ID3D12Device9 *)iface);
     if (!(object = vkd3d_malloc(sizeof(*object)))) return E_OUTOFMEMORY;
-    if (FAILED(hr = d3d12_root_signature_init(object, device, desc, true, false)))
+    if (FAILED(hr = d3d12_root_signature_init(object, device, desc, true, VKD3D_MESH_BATCH_NONE)))
     {
         vkd3d_free(object);
         return hr;
@@ -2013,27 +2041,40 @@ UINT vkd3d_get_mesh_batch_draw_limit(ID3D12Device *iface)
     return device && device->vk_info.mesh_batch ? device->vk_info.device_limits.maxDrawIndirectCount : 0;
 }
 
-HRESULT vkd3d_create_mesh_batch_root_signature(ID3D12Device *iface,
-        const D3D12_ROOT_SIGNATURE_DESC *desc, ID3D12RootSignature **signature, UINT *set_index)
+static HRESULT vkd3d_create_mesh_batch_signature(ID3D12Device *iface, const D3D12_ROOT_SIGNATURE_DESC *desc,
+        enum vkd3d_mesh_batch_layout layout, ID3D12RootSignature **signature, UINT *index)
 {
     struct d3d12_root_signature *object;
     struct d3d12_device *device;
     HRESULT hr;
 
-    if (!signature || !set_index) return E_POINTER;
+    if (!signature || !index) return E_POINTER;
     *signature = NULL;
     if (!iface || !desc) return E_INVALIDARG;
     device = unsafe_impl_from_ID3D12Device9((ID3D12Device9 *)iface);
-    if (!device->vk_info.mesh_batch) return E_NOTIMPL;
+    if (!device->vk_info.mesh_batch || (layout == VKD3D_MESH_BATCH_ADDRESS && !device->vk_info.mesh_batch_addresses))
+        return E_NOTIMPL;
     if (!(object = vkd3d_malloc(sizeof(*object)))) return E_OUTOFMEMORY;
-    if (FAILED(hr = d3d12_root_signature_init(object, device, desc, false, true)))
+    if (FAILED(hr = d3d12_root_signature_init(object, device, desc, false, layout)))
     {
         vkd3d_free(object);
         return hr;
     }
     *signature = &object->ID3D12RootSignature_iface;
-    *set_index = object->mesh_batch_set_index;
+    *index = layout == VKD3D_MESH_BATCH_ADDRESS ? object->mesh_batch_address_offset : object->mesh_batch_set_index;
     return S_OK;
+}
+
+HRESULT vkd3d_create_mesh_batch_root_signature(ID3D12Device *iface,
+        const D3D12_ROOT_SIGNATURE_DESC *desc, ID3D12RootSignature **signature, UINT *set_index)
+{
+    return vkd3d_create_mesh_batch_signature(iface, desc, VKD3D_MESH_BATCH_TEXEL, signature, set_index);
+}
+
+HRESULT vkd3d_create_mesh_address_batch_root_signature(ID3D12Device *iface,
+        const D3D12_ROOT_SIGNATURE_DESC *desc, ID3D12RootSignature **signature, UINT *address_offset)
+{
+    return vkd3d_create_mesh_batch_signature(iface, desc, VKD3D_MESH_BATCH_ADDRESS, signature, address_offset);
 }
 
 /* vkd3d_render_pass_cache */

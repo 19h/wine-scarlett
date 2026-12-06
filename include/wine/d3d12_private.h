@@ -49,6 +49,7 @@ struct wine_d3d12_wide_buffer_srv_support
 #define WINE_D3D12_SCARLETT_HOST_TABLE_BASE_SPEC_ID 0x5853u
 #define WINE_D3D12_MESH_BATCH_VIEW_BITS 6u
 #define WINE_D3D12_MESH_BATCH_VIEW_COUNT (1u << WINE_D3D12_MESH_BATCH_VIEW_BITS)
+#define WINE_D3D12_MESH_BATCH_ADDRESS_DWORDS 3u /* Address low/high, then the visible word count. */
 
 struct wine_d3d12_uniform_buffer_limits
 {

@@ -127,6 +127,7 @@ struct vkd3d_vulkan_info
     bool KHR_buffer_device_address;
     bool KHR_copy_memory_indirect;
     bool mesh_batch;
+    bool mesh_batch_addresses;
     bool KHR_external_memory;
     bool KHR_dedicated_allocation;
     bool KHR_draw_indirect_count;
@@ -210,6 +211,7 @@ enum vkd3d_config_flags
     VKD3D_CONFIG_FLAG_VULKAN_DEBUG = 0x00000001,
     VKD3D_CONFIG_FLAG_VIRTUAL_HEAPS = 0x00000002,
     VKD3D_CONFIG_FLAG_INDIRECT_BUFFER_COPIES = 0x00000004,
+    VKD3D_CONFIG_FLAG_MESH_BATCH_ADDRESSES = 0x00000008,
 };
 
 struct vkd3d_instance
@@ -1089,6 +1091,7 @@ struct d3d12_root_signature
     bool internal_compute_only;
     VkDescriptorSetLayout mesh_batch_layout;
     unsigned int mesh_batch_set_index;
+    unsigned int mesh_batch_address_offset;
 
     struct d3d12_root_parameter *parameters;
     unsigned int parameter_count;
@@ -1343,6 +1346,7 @@ struct d3d12_command_allocator
     ID3D12Resource **indirect_copy_resources;
     size_t indirect_copy_resources_size;
     size_t indirect_copy_resource_count;
+    struct d3d12_resource *mesh_batch_address_resources[64]; /* Borrowed from the retained resource list. */
 
     VkCommandBuffer *command_buffers;
     size_t command_buffers_size;

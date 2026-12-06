@@ -4155,7 +4155,7 @@ static bool xs_cl_ensure_indirect_scratch(struct xs_cmd_list *cl, UINT64 need_by
 static HRESULT xs_cl_set_mesh_merge_view(struct xs_cmd_list *cl, const struct xs_root_sig *rs,
         UINT64 token, UINT index, UINT64 srv, UINT32 *snapshot)
 {
-    if (rs->mesh_merge_srv == UINT_MAX) return S_OK;
+    if (rs->mesh_merge_srv == UINT_MAX || rs->mesh_merge_addresses) return S_OK;
     if (rs->mesh_merge_shared_srv)
         return cl->dev->add_mesh_merge_view((ID3D12GraphicsCommandList *)cl->host_cl,
                 token, srv, &snapshot[rs->mesh_merge_dwords - 1]);
@@ -4191,8 +4191,20 @@ static bool xs_cl_emit_mesh_merge(struct xs_cmd_list *cl, ID3D12PipelineState *p
     }
     if (rs->mesh_merge_srv != UINT_MAX && cl->gfx_root_kind[rs->mesh_merge_srv] == 4)
         srv = cl->gfx_root_val[rs->mesh_merge_srv];
-    if (rs->mesh_merge_srv != UINT_MAX && !rs->mesh_merge_shared_srv)
-        limit = min(limit, WINE_D3D12_MESH_BATCH_VIEW_COUNT);
+    if (rs->mesh_merge_srv != UINT_MAX)
+    {
+        if (rs->mesh_merge_addresses)
+        {
+            if (FAILED(cl->dev->get_mesh_address((ID3D12GraphicsCommandList *)cl->host_cl,
+                    srv, snapshot + rs->mesh_merge_dwords - WINE_D3D12_MESH_BATCH_ADDRESS_DWORDS)))
+            {
+                xs_cl_close_mesh_merge(cl);
+                return false;
+            }
+        }
+        else if (!rs->mesh_merge_shared_srv)
+            limit = min(limit, WINE_D3D12_MESH_BATCH_VIEW_COUNT);
+    }
 
     /* Active batches take graphics root arguments from the shadow state.
      * The ordinary arguments stay clobbered until a draw needs them. */
@@ -4230,7 +4242,11 @@ static bool xs_cl_emit_mesh_merge(struct xs_cmd_list *cl, ID3D12PipelineState *p
                     ? cl->gfx_user_data[rs->params[i].user_data_offset] : UINT_MAX);
         }
     }
-    hr = cl->dev->bind_mesh_merge((ID3D12GraphicsCommandList *)cl->host_cl, va + 256, &token);
+    token = 0;
+    if (rs->mesh_merge_addresses)
+        hr = cl->dev->bind_mesh_address((ID3D12GraphicsCommandList *)cl->host_cl, va + 256, stride);
+    else
+        hr = cl->dev->bind_mesh_merge((ID3D12GraphicsCommandList *)cl->host_cl, va + 256, &token);
     if (SUCCEEDED(hr))
         hr = xs_cl_set_mesh_merge_view(cl, rs, token, 0, srv, snapshot);
     if (SUCCEEDED(hr))

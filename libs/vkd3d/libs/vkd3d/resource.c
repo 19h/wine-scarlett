@@ -173,7 +173,7 @@ static HRESULT vkd3d_allocate_device_memory(struct d3d12_device *device,
 
     allocate_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     allocate_info.pNext = dedicated_allocate_info;
-    if ((buffer_address = buffer_address && device->vk_info.indirect_copy_queues))
+    if ((buffer_address = buffer_address && (device->vk_info.indirect_copy_queues || device->vk_info.mesh_batch_addresses)))
     {
         flags_info.pNext = allocate_info.pNext;
         flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
@@ -843,7 +843,7 @@ static HRESULT vkd3d_create_buffer_ex(struct d3d12_device *device,
             | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
             | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
 
-    if (device->vk_info.indirect_copy_queues && !import_host
+    if ((device->vk_info.indirect_copy_queues || device->vk_info.mesh_batch_addresses) && !import_host
             && !(buffer_info.flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT))
         buffer_info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 

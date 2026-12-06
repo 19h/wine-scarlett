@@ -405,13 +405,15 @@ struct xs_primitive_probe
 
 /* A mesh pipeline without a task stage. Record words use the ordinary
  * host push-constant layout, including descriptor-table bases. The raw
- * root SRV at binding zero comes from the per-draw view array. */
+ * root SRV at binding zero comes from the per-draw view or bounded address. */
 struct xs_mesh_batch_shader
 {
     UINT32 descriptor_set;
     UINT32 index_location;
     UINT32 record_dwords;
     bool shared_root_view;
+    bool addresses;
+    UINT32 address_offset;
 };
 
 bool xs_spirv_compile_mesh_batch(const struct xs_fssm_program *prog, const struct xs_root_sig *rs,

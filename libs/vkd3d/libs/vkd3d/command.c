@@ -7663,6 +7663,26 @@ HRESULT vkd3d_sync_compute_shader_writes(ID3D12GraphicsCommandList *iface)
     return S_OK;
 }
 
+HRESULT vkd3d_full_memory_barrier(ID3D12GraphicsCommandList *iface)
+{
+    VkMemoryBarrier barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    const struct vkd3d_vk_device_procs *vk_procs;
+    struct d3d12_command_list *list;
+
+    if (!iface || iface->lpVtbl != (const ID3D12GraphicsCommandListVtbl *)&d3d12_command_list_vtbl)
+        return E_NOINTERFACE;
+    list = unsafe_impl_from_ID3D12CommandList((ID3D12CommandList *)iface);
+    if (!list->is_recording)
+        return E_INVALIDARG;
+    vk_procs = &list->device->vk_procs;
+    d3d12_command_list_end_current_render_pass(list);
+    barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, NULL, 0, NULL));
+    return S_OK;
+}
+
 HRESULT vkd3d_copy_buffer_regions(ID3D12GraphicsCommandList *iface, ID3D12Resource *dst,
         ID3D12Resource *src, unsigned int count, const VkBufferCopy *regions)
 {

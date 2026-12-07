@@ -3456,6 +3456,66 @@ static bool xs_mark_remapped_index(struct xs_device *dev, const struct xs_va_ind
     return true;
 }
 
+/* XS_ALIAS_TRACE=1 (debug): name every placed texture whose title bytes a GPU-timeline write (fill, memory copy,
+ * label) covers, and every GPU-writable texture uploaded from title memory. The GPU copy of such a write goes to
+ * the newest resource at the address only, while every alias on the console sees it; another alias picks the
+ * bytes up through a whole-texture upload of title memory at a later submission. One line per event, capped. */
+bool xs_alias_trace_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) on = XS_GETENV("XS_ALIAS_TRACE") ? 1 : 0;
+    return on;
+}
+
+static bool xs_alias_trace_take(void)
+{
+    static LONG lines;
+    return InterlockedIncrement(&lines) <= 200000;
+}
+
+static void xs_alias_trace_bucket(struct xs_device *dev, const struct xs_va_index *ix, UINT32 head, UINT64 start,
+        UINT64 end, UINT64 page, UINT32 shift, const struct xs_resource *target, const char *what)
+{
+    while (head)
+    {
+        const struct xs_va_index_ent *entry = &ix->ents[head];
+        const struct xs_resource *res = entry->res;
+
+        if (res && res != target && res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+                && xs_va_overlaps(entry->base, entry->size, start, end)
+                && (!shift || (max(entry->base, start) >> shift) == page) && xs_alias_trace_take())
+            ERR("ALIAS_WRITE f=%I64u %s va=%#I64x size=%#I64x tex=%#I64x tex_size=%#I64x fmt=%u %I64ux%u mips=%u "
+                    "flags=%#x covers=%u target=%s\n", dev->dbg_present_count, what, start, end - start,
+                    entry->base, entry->size, res->desc.Format, res->desc.Width, res->desc.Height,
+                    res->desc.MipLevels, res->desc.Flags, start <= entry->base && end - entry->base >= entry->size,
+                    !target ? "none" : target->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? "buffer" : "texture");
+        head = entry->next;
+    }
+}
+
+void xs_trace_timeline_write(struct xs_device *dev, UINT64 va, UINT64 size, const struct xs_resource *target,
+        const char *what)
+{
+    struct xs_va_index *ix;
+    UINT64 page, end;
+
+    if (!dev || !va || !size || size > UINT64_MAX - va || !xs_alias_trace_enabled()) return;
+    ix = &dev->va_index;
+    end = va + size;
+    AcquireSRWLockShared(&ix->lock);
+    if (ix->small_heads && size <= (8ull << 20))
+    {
+        for (page = va >> 16; page <= (end - 1) >> 16; ++page)
+            xs_alias_trace_bucket(dev, ix, ix->small_heads[xs_vai_hash(page, XS_VAI_SMALL_BITS)], va, end, page, 16,
+                    target, what);
+        for (page = va >> 24; page <= (end - 1) >> 24; ++page)
+            xs_alias_trace_bucket(dev, ix, ix->large_heads[xs_vai_hash(page, XS_VAI_LARGE_BITS)], va, end, page, 24,
+                    target, what);
+        xs_alias_trace_bucket(dev, ix, ix->huge_head, va, end, 0, 0, target, what);
+    }
+    ReleaseSRWLockShared(&ix->lock);
+}
+
 void xs_device_mark_va_range_dirty(struct xs_device *dev, UINT64 dst_va, UINT64 len_bytes)
 {
     UINT32 i;
@@ -3712,6 +3772,13 @@ static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG 
             return;
         }
     }
+
+    if (xs_alias_trace_enabled() && (res->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            && xs_alias_trace_take())
+        ERR("ALIAS_TEX_UPLOAD f=%I64u tex=%#I64x size=%#I64x fmt=%u %I64ux%u mips=%u tiled=%u cpu_dirty=%u count=%u\n",
+                res->dev->dbg_present_count, res->xbox_va, res->size_bytes, res->desc.Format, res->desc.Width,
+                res->desc.Height, res->desc.MipLevels, res->is_tiled, __atomic_load_n(&res->cpu_dirty, __ATOMIC_RELAXED),
+                readable_count);
 
     /* host copies of raw views too: the sweep (xs_device_sweep_host_copies) drops none that an upload holds */
     if (!xs_try_addref_locked(&res->hdr)) return;
@@ -4571,6 +4638,56 @@ struct xs_uav_upload_batch
     UINT32 count;
 };
 
+/* Send only the dwords title memory changed since the shadow last took them (XS_UAV_DWORD_UPLOAD=0: whole runs).
+ * The shadow does not follow GPU writes: in a GPU-written buffer, a dword the CPU left alone holds whatever the GPU
+ * wrote last, and the console keeps it. A 64-byte block upload put the stale title bytes of its unchanged dwords over
+ * the GPU's values (counters, appended lists and skinned vertices next to a CPU-written word). */
+static bool xs_uav_dword_uploads(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *option = XS_GETENV("XS_UAV_DWORD_UPLOAD");
+        on = !option || strcmp(option, "0");
+    }
+    return on;
+}
+
+static void xs_uav_record_changed_dwords(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
+        struct xs_resource *res, const struct xs_uav_upload_run *run, const BYTE *snapshot, ID3D12Resource *src,
+        UINT64 aligned)
+{
+    const BYTE *cpu = snapshot + run->offset;
+    BYTE *shadow = res->uav_buf_shadow + run->start;
+    UINT64 pos = 0, start;
+
+    while (pos < run->size)
+    {
+        UINT64 step = min(4, run->size - pos);
+
+        if (!memcmp(cpu + pos, shadow + pos, (SIZE_T)step))
+        {
+            pos += step;
+            continue;
+        }
+        start = pos;
+        do
+        {
+            pos += step;
+            step = min(4, run->size - pos);
+        }
+        while (pos < run->size && memcmp(cpu + pos, shadow + pos, (SIZE_T)step));
+        memcpy(shadow + start, cpu + start, (SIZE_T)(pos - start));
+        xs_record_watch_copy(host_cl, res->host_res, run->start + start, src, aligned + run->offset + start,
+                pos - start);
+        if (xs_watch_count_traffic)
+        {
+            res->dbg_watch_uploaded += pos - start;
+            ++res->dbg_watch_copies;
+        }
+    }
+}
+
 static void xs_uav_flush_uploads(struct xs_device *dev, struct xs_upload_recording *upload,
         struct xs_resource *res, struct xs_uav_upload_batch *batch, bool *buf_dirty, bool *gpu_work,
         const BYTE *packed)
@@ -4625,6 +4742,11 @@ static void xs_uav_flush_uploads(struct xs_device *dev, struct xs_upload_recordi
     {
         const struct xs_uav_upload_run *run = &batch->runs[i];
 
+        if (xs_uav_dword_uploads())
+        {
+            xs_uav_record_changed_dwords(dev, host_cl, res, run, snapshot, chunk->buf, aligned);
+            continue;
+        }
         /* Inline the common single-block shadow update. */
         if (run->size == 64)
             memcpy(res->uav_buf_shadow + run->start, snapshot + run->offset, 64);

@@ -340,6 +340,24 @@ bool xs_upload_slot_ready(const struct xs_upload_recording *upload)
     return fence && ID3D12Fence_GetCompletedValue(fence) >= pending;
 }
 
+/* XS_BARRIER_ALL=1 (diagnostic): every host list (title pieces and upload lists) starts with a full memory
+ * dependency on all earlier work of its queue, which removes overlap and visibility hazards between lists. */
+static void xs_barrier_all_diag(ID3D12GraphicsCommandList *list)
+{
+    static HRESULT (CDECL *full_barrier)(ID3D12GraphicsCommandList *);
+    static LONG resolved;
+
+    if (!resolved)
+    {
+        HMODULE backend = GetModuleHandleW(L"wined3d.dll");
+
+        if (XS_GETENV("XS_BARRIER_ALL") && backend)
+            full_barrier = (void *)GetProcAddress(backend, "vkd3d_full_memory_barrier");
+        InterlockedExchange(&resolved, 1);
+    }
+    if (full_barrier) full_barrier(list);
+}
+
 static ID3D12GraphicsCommandList *xs_get_upload_list_ex(struct xs_upload_recording *upload, bool wait)
 {
     struct xs_cmd_queue *q = upload->queue;
@@ -376,6 +394,7 @@ static ID3D12GraphicsCommandList *xs_get_upload_list_ex(struct xs_upload_recordi
             || FAILED(ID3D12GraphicsCommandList_Reset(q->upload_cl[slot], q->upload_alloc[slot], NULL)))
         return NULL;
 
+    xs_barrier_all_diag(q->upload_cl[slot]);
     return upload->list = q->upload_cl[slot];
 }
 
@@ -592,7 +611,10 @@ static ULONG WINAPI xs_cq_Release(struct xs_cmd_queue *q)
             destroy_swapchain_locked(q);
             if (q->present_cl) ID3D12GraphicsCommandList_Release(q->present_cl);
             for (i = 0; i < ARRAY_SIZE(q->present_slots); ++i)
+            {
                 if (q->present_slots[i].allocator) ID3D12CommandAllocator_Release(q->present_slots[i].allocator);
+                if (q->overlay_buffers[i]) ID3D12Resource_Release(q->overlay_buffers[i]);
+            }
             if (q->present_fence) ID3D12Fence_Release(q->present_fence);
             if (q->present_event) CloseHandle(q->present_event);
         }
@@ -813,7 +835,7 @@ static void xs_frame_stat(struct xs_cmd_queue *pq)
 {
     static const char *const names[XS_FT_COUNT] = { "exec", "uploads", "fence_wait", "transient_wait", "present", "close", "draw", "sync_wait", "pso_wait", "pso_compile", "pso_host",
             "up_collect", "up_lock", "up_heaps", "up_fullscan", "up_ww", "up_tex", "devlock_wait", "stage", "stage_sync",
-            "sweep", "sweep_scan", "sweep_desc_wait", "gfx_root_skip", "up_tex_gpu" };
+            "sweep", "sweep_scan", "sweep_desc_wait", "gfx_root_skip", "up_tex_gpu", "pr_pump", "pr_swap" };
     static LONG64 s_last;
     static UINT64 s_last_frame;
     struct xs_device *dev = pq->dev;
@@ -888,6 +910,12 @@ static void xs_frame_stat(struct xs_cmd_queue *pq)
                     (double)__atomic_exchange_n(&dev->stage_copy_bytes, 0, __ATOMIC_SEQ_CST) / 1048576.0,
                     (long)InterlockedExchange(&dev->stage_n_stale, 0), (long)InterlockedExchange(&dev->stage_n_recycle, 0),
                     (long)InterlockedExchange(&dev->stage_n_pending, 0), (long)InterlockedExchange(&dev->stage_n_fault, 0));
+        if (o < (int)sizeof(buf) - 60)
+            o += snprintf(buf + o, sizeof(buf) - o, " snap_refresh=%ld tbl_resync/changed=%ld/%ld desc_evict/old=%ld/%ld",
+                    (long)InterlockedExchange(&dev->stage_n_refresh, 0),
+                    (long)InterlockedExchange(&dev->tbl_n_resync, 0), (long)InterlockedExchange(&dev->tbl_n_changed, 0),
+                    (long)InterlockedExchange(&dev->desc_evictions, 0),
+                    (long)InterlockedExchange(&dev->desc_evictions_old, 0));
         if (o < (int)sizeof(buf) - 120 && (dev->ws_waits || dev->sched_held))
             o += snprintf(buf + o, sizeof(buf) - o, " waits=%ld cuts=%ld held=%ld rel_value/flight/present/age=%ld/%ld/%ld/%ld sig_held=%ld still=%ld",
                     (long)InterlockedExchange(&dev->ws_waits, 0), (long)InterlockedExchange(&dev->ws_cuts, 0),
@@ -1255,6 +1283,7 @@ struct xs_held
     struct xs_dwrite           *dw;
     struct xs_readback         *rb;
     ID3D12Fence                *host_fence;  /* signal / fence wait: a reference is held */
+    struct xs_fence            *guest_fence; /* signal: its title-visible value lands when the signal is sent */
     HANDLE                      fence_event; /* armed completion callback's wake target */
     LONG                        fence_reached;
     UINT64                      fence_val;
@@ -1282,6 +1311,7 @@ static void xs_host_list_destroy(struct xs_host_list *recording)
 {
     xs_host_list_free_clears(recording);
     ID3D12GraphicsCommandList6_Release(recording->list);
+    HeapFree(GetProcessHeap(), 0, recording->pages);
     HeapFree(GetProcessHeap(), 0, recording);
 }
 
@@ -1318,8 +1348,135 @@ HRESULT xs_device_get_host_list(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE h
         recording->type = host_type;
     }
     recording->refcount = 1;
+    recording->page_heap = NULL;
+    recording->page_count = 0;
+    xs_barrier_all_diag((ID3D12GraphicsCommandList *)recording->list);
     *out = recording;
     return S_OK;
+}
+
+/* Map and touch the bound pages again at submission (XS_SUBMIT_PAGE_REFRESH=0 disables). A bind touches its
+ * pages with the device epoch current at recording time, and a page may be evicted once the GPU has completed any
+ * later epoch, so without this only the frame-age rule protects a list that executes after other work (held by
+ * the scheduler, submitted late, or queued behind a busy GPU); with about 200 evictions per frame its tables
+ * could then read another page's descriptors. Touched here, before the submission's epoch is reserved (the queue
+ * is marked busy first), the pages stay until that submission completes. Run 15's pool exhaustion with this on
+ * came from page notes that accumulated across list resets (fixed in xs_cl_Reset); bind ages are now 0-1 frames. */
+bool xs_submit_page_refresh_enabled(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *option = XS_GETENV("XS_SUBMIT_PAGE_REFRESH");
+        on = !option || strcmp(option, "0");
+    }
+    return on;
+}
+
+static bool xs_page_submit_check_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) on = XS_GETENV("XS_PAGE_SUBMIT_CHECK") ? 1 : 0;
+    return on;
+}
+
+/* Note the paged-ring pages of a bound table range with their current host pages. Called on the list's
+ * recording thread after the bind's own sync. */
+void xs_note_table_pages(struct xs_host_list *recording, struct xs_desc_heap *h, UINT32 first, UINT32 count)
+{
+    UINT32 page, last;
+
+    if (!recording || !h || !h->ring_pt || !count || first + count <= XS_DESC_RING_BASE) return;
+    /* the tables of a list name one shader-visible heap; a second one is not tracked */
+    if (recording->page_heap && recording->page_heap != h) return;
+    if (!recording->page_heap)
+    {
+        recording->page_heap = h;
+        recording->page_frame = h->dev->dbg_present_count;
+    }
+    page = max(first, XS_DESC_RING_BASE) >> XS_DESC_PAGE_SHIFT;
+    last = (first + count - 1) >> XS_DESC_PAGE_SHIFT;
+    for (; page <= last && page < XS_DESC_MAX_XBOX_PAGES; ++page)
+    {
+        UINT32 host = __atomic_load_n(&h->ring_pt[page], __ATOMIC_ACQUIRE);
+        UINT32 i, recent = recording->page_count > 8 ? recording->page_count - 8 : 0;
+
+        /* consecutive binds mostly repeat a page: keep the mapping of the latest bind */
+        for (i = recording->page_count; i > recent; --i)
+            if ((recording->pages[i - 1] >> 16) == page) break;
+        if (i > recent)
+        {
+            recording->pages[i - 1] = page << 16 | host;
+            continue;
+        }
+        if (recording->page_count == recording->page_cap)
+        {
+            UINT32 cap = recording->page_cap ? recording->page_cap * 2 : 64;
+            UINT32 *pages = recording->pages
+                    ? HeapReAlloc(GetProcessHeap(), 0, recording->pages, cap * sizeof(*pages))
+                    : HeapAlloc(GetProcessHeap(), 0, cap * sizeof(*pages));
+            if (!pages) return;
+            recording->pages = pages;
+            recording->page_cap = cap;
+        }
+        recording->pages[recording->page_count++] = page << 16 | host;
+    }
+}
+
+/* Before host lists are sent: map every page their tables bound again. A piece may be submitted frames after
+ * its table binds (the title records ahead, and held pieces wait), long enough for an idle page to be evicted.
+ * The shaders resolve a table through the page table when they run, so an evicted page would read as null
+ * descriptors and a moved one would read through a page cleared for repopulation. xs_desc_host_index() maps
+ * and touches each page (protecting it from eviction for this submission), and the population is flushed
+ * here so that lists sent without an upload sync are covered too.
+ * XS_PAGE_SUBMIT_CHECK=1 logs how many pages had changed and how old the binds were (one line per frame). */
+static void xs_refresh_submit_pages(struct xs_device *dev, const struct xs_unit *u,
+        struct xs_cmd_list *const *lists, UINT n)
+{
+    static LONG frame_checked, frame_evicted, frame_moved, frame_age[4], logs;
+    static UINT64 frame_of;
+    struct xs_desc_heap *flush = NULL;
+    UINT64 frame = dev->dbg_present_count;
+    bool check = xs_page_submit_check_enabled();
+    UINT i, k;
+
+    if (check && frame != frame_of)
+    {
+        LONG c = InterlockedExchange(&frame_checked, 0), e = InterlockedExchange(&frame_evicted, 0),
+                m = InterlockedExchange(&frame_moved, 0), a[4];
+        for (k = 0; k < 4; ++k) a[k] = InterlockedExchange(&frame_age[k], 0);
+        if ((e || m || !(frame_of % 100)) && c)
+            WARN("PAGE_SUBMIT f=%I64u checked=%ld evicted=%ld moved=%ld bind_age(0/1/2/3+)=%ld/%ld/%ld/%ld\n",
+                    frame_of, (long)c, (long)e, (long)m, (long)a[0], (long)a[1], (long)a[2], (long)a[3]);
+        frame_of = frame;
+    }
+    for (i = 0; i < n; ++i)
+    {
+        const struct xs_host_list *r = xs_submit_recording(u, lists, i);
+
+        if (!r || !r->page_heap) continue;
+        if (check) InterlockedIncrement(&frame_age[min(frame - r->page_frame, 3)]);
+        for (k = 0; k < r->page_count; ++k)
+        {
+            UINT32 page = r->pages[k] >> 16, bound = r->pages[k] & 0xffff, now;
+
+            now = __atomic_load_n(&r->page_heap->ring_pt[page], __ATOMIC_ACQUIRE);
+            if (now != bound) flush = r->page_heap;
+            if (check)
+            {
+                InterlockedIncrement(&frame_checked);
+                if (now != bound)
+                {
+                    InterlockedIncrement(now ? &frame_moved : &frame_evicted);
+                    if (InterlockedIncrement(&logs) <= 20)
+                        WARN("PAGE_SUBMIT_STALE f=%I64u xbox page %u bound at host page %u, now %u (bound f=%I64u)\n",
+                                frame, page, bound, now, r->page_frame);
+                }
+            }
+            if (xs_submit_page_refresh_enabled()) xs_desc_host_index(r->page_heap, page << XS_DESC_PAGE_SHIFT);
+        }
+    }
+    if (flush && xs_submit_page_refresh_enabled()) xs_desc_flush_pending_pages(dev, flush);
 }
 
 /* Recycle closed lists after the guest recording and the deferred submissions release them. */
@@ -1454,6 +1611,7 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
     if (!q->host_queue || !n) return false;
     if (n >= ARRAY_SIZE(stack_cls) && !(host_cls = HeapAlloc(GetProcessHeap(), 0, ((SIZE_T)n + 1) * sizeof(*host_cls))))
         return false;
+    xs_refresh_submit_pages(q->dev, u, NULL, n);
     upload_cl = (sync || q->dev->sparse) ? record_pre_submit_uploads(q, sync, &upload_locked, &upload_slot,
             held_texs, ARRAY_SIZE(held_texs), &n_held, u, NULL, n) : NULL;
     if (xs_sparse_failed(q->dev))
@@ -1488,6 +1646,8 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
         }
         if (w) xs_queue_defer_owned(q, w, dw_total, rb, rb_total, epoch);
     }
+    for (i = 0; i < n_held; ++i) xs_texture_publish_epoch(held_texs[i].res, epoch);
+    xs_desc_publish_pending_textures(q->dev);
     if (upload_cl) xs_cq_retire_uploads(q, upload_slot, epoch);
     if (upload_locked) LeaveCriticalSection(&q->dev->upload_lock);
     if (n_held) xs_device_release_dirty_tex_refs(held_texs, n_held);
@@ -1558,7 +1718,17 @@ static void xs_cq_held_pop(struct xs_cmd_queue *q)
     if (h->recording) xs_device_put_host_list(q->dev, h->recording);
     if (h->fence_event) xs_set_fence_callback(h->host_fence, h->fence_val, h, xs_sched_fence_completed, FALSE);
     if (h->host_fence) ID3D12Fence_Release(h->host_fence);
+    if (h->guest_fence) IUnknown_Release((IUnknown *)h->guest_fence);
     HeapFree(GetProcessHeap(), 0, h);
+}
+
+/* A held queue signal reaches the host queue: from now on the work in front of it is on the host queue too, so the
+ * value may become visible at the fence's GPU address (where GPU waits of other queues read it). */
+static void xs_held_land_signal(const struct xs_held *h)
+{
+    if (h && h->kind == XS_HELD_SIGNAL && h->guest_fence && h->guest_fence->gpu_va_mem
+            && *h->guest_fence->gpu_va_mem < h->fence_val)
+        *h->guest_fence->gpu_va_mem = h->fence_val;
 }
 
 static bool xs_cq_hold_unit(struct xs_cmd_queue *q, const struct xs_unit *u, bool deferred)
@@ -1592,6 +1762,11 @@ static bool xs_cq_hold_fence(struct xs_cmd_queue *q, UINT8 kind, struct xs_fence
     h->host_fence = f->host_fence;
     ID3D12Fence_AddRef(h->host_fence);
     h->fence_val = val;
+    if (kind == XS_HELD_SIGNAL)
+    {
+        h->guest_fence = f;
+        IUnknown_AddRef((IUnknown *)f);
+    }
     xs_cq_held_append(q, h);
     return true;
 }
@@ -1628,7 +1803,7 @@ static bool xs_coalesce_order_points(const struct xs_device *dev)
 {
     const char *option = XS_GETENV("XS_COALESCE_ORDER_POINTS");
 
-    return dev->sched_thread && option && !strcmp(option, "1");
+    return dev->sched_thread && (!option || strcmp(option, "0"));
 }
 
 /* Send what can go. presenting: the queue that presents now (its line and everything held for a whole frame is
@@ -1670,6 +1845,7 @@ static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs
                     watch_queue = NULL;
                     if (q->host_queue && h->host_fence)
                         ID3D12CommandQueue_Signal(q->host_queue, h->host_fence, h->fence_val);
+                    xs_held_land_signal(h);
                     xs_cq_held_pop(q);
                     progress = true;
                     continue;
@@ -1748,7 +1924,11 @@ static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs
                 else watch_queue = NULL;
                 if (sync) synced |= direct ? 3 : 1;
                 for (i = 0; i < n; ++i) xs_cq_held_pop(q);
-                if (tail_signal && !guest.fence) xs_cq_held_pop(q);
+                if (tail_signal && !guest.fence)
+                {
+                    xs_held_land_signal(q->held_head);
+                    xs_cq_held_pop(q);
+                }
                 progress = true;
             }
         }
@@ -1859,6 +2039,7 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
 
     if (count >= ARRAY_SIZE(stack_cls) && !(host_cls = HeapAlloc(GetProcessHeap(), 0, ((SIZE_T)count + 1) * sizeof(*host_cls))))
         return;
+    xs_refresh_submit_pages(q->dev, NULL, lists, count);
     {
         LONG64 ft0 = xs_ft_now();
         upload_cl = record_pre_submit_uploads(q, true, &upload_locked, &upload_slot,
@@ -2015,6 +2196,8 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
             }
         }
     }
+    for (i = 0; i < n_held; ++i) xs_texture_publish_epoch(held_texs[i].res, epoch);
+    xs_desc_publish_pending_textures(q->dev);
     if (lists) xs_queue_defer_writes(q, lists, count, epoch);
     if (lists) xs_queue_stage_check(q->dev, lists, count);
     if (upload_cl) xs_cq_retire_uploads(q, upload_slot, epoch);
@@ -2135,6 +2318,8 @@ static void WINAPI xs_cq_ExecuteCommandLists(struct xs_cmd_queue *q, UINT count,
      * their host lists reach the host queue (xs_cq_exec_inner, or xs_cq_submit_units for the pieces of lists that
      * were cut at GPU waits, which another thread may send later): the notes belong to the title's list, and from
      * this moment on the console GPU could read the memory. */
+    if (q->dev && lists) xs_cl_resync_tables(q->dev, lists, count);
+    if (q->dev && lists) xs_stage_refresh_snapshots(q->dev, lists, count);
     if (q->dev && lists) xs_stage_sync_lists(q->dev, lists, count);
     xs_cq_exec_ordered(q, count, lists);
     xs_ft_add(XS_FT_EXEC, ft0);
@@ -2151,11 +2336,17 @@ static HRESULT WINAPI xs_cq_Signal(struct xs_cmd_queue *q, struct xs_fence *f, U
     HRESULT hr;
     if (!f) return E_INVALIDARG;
     f->shadow_val = val;
-    if (f->gpu_va_mem) *f->gpu_va_mem = val;
-    if (!q->host_queue || !f->host_fence) return S_OK;
+    if (!q->host_queue || !f->host_fence)
+    {
+        if (f->gpu_va_mem) *f->gpu_va_mem = val;
+        return S_OK;
+    }
     if (q->dev && q->shares_host_queue && xs_waits_enabled())
     {
-        /* a signal follows the work the queue was given before it, also the work that still waits */
+        /* a signal follows the work the queue was given before it, also the work that still waits. Its value
+         * appears at the fence's GPU address only once that work is on the host queue: a GPU wait of another
+         * queue reading it earlier would let the waiting work overtake the work it waits for (it was written
+         * here before, held or not). */
         EnterCriticalSection(&q->dev->sched_lock);
         if (q->held_head && xs_cq_hold_fence(q, XS_HELD_SIGNAL, f, val))
         {
@@ -2163,7 +2354,10 @@ static HRESULT WINAPI xs_cq_Signal(struct xs_cmd_queue *q, struct xs_fence *f, U
             hr = S_OK;
         }
         else
+        {
             hr = ID3D12CommandQueue_Signal(q->host_queue, f->host_fence, val);
+            if (f->gpu_va_mem && *f->gpu_va_mem < val) *f->gpu_va_mem = val;
+        }
         if (xs_coalesce_ms())
         {
             if (xs_coalesce_order_points(q->dev)) xs_sched_kick_locked(q->dev);
@@ -2172,7 +2366,9 @@ static HRESULT WINAPI xs_cq_Signal(struct xs_cmd_queue *q, struct xs_fence *f, U
         LeaveCriticalSection(&q->dev->sched_lock);
         return hr;
     }
-    return ID3D12CommandQueue_Signal(q->host_queue, f->host_fence, val);
+    hr = ID3D12CommandQueue_Signal(q->host_queue, f->host_fence, val);
+    if (f->gpu_va_mem && *f->gpu_va_mem < val) *f->gpu_va_mem = val;
+    return hr;
 }
 
 static HRESULT WINAPI xs_cq_Wait(struct xs_cmd_queue *q, struct xs_fence *f, UINT64 val)
@@ -2422,6 +2618,32 @@ static bool xs_dump_frame_wanted(struct xs_device *dev, UINT64 frame)
     if (!first_3d && dev->in_3d_world >= 2) first_3d = frame;
     for (i = 0; i < n; ++i)
         if (rel[i] ? (first_3d && frames[i] == frame - first_3d) : (frames[i] == frame)) return true;
+    {
+        /* XS_DUMP_TRIGGER=<Windows path> (debug, with XS_DUMP_TARGETS set): when the file appears, dump this frame
+         * and the next one, and delete the file, to catch a state that is seen live. Looked for every frame: broken
+         * frames come in runs of 6-8 frames (about one second). */
+        static WCHAR trigger[MAX_PATH];
+        static int have_trigger = -1;
+        static UINT64 second;
+
+        if (have_trigger < 0)
+        {
+            const char *e = XS_GETENV("XS_DUMP_TRIGGER");
+            have_trigger = e && MultiByteToWideChar(CP_ACP, 0, e, -1, trigger, ARRAY_SIZE(trigger)) > 0;
+        }
+        if (second && frame == second)
+        {
+            second = 0;
+            return true;
+        }
+        if (have_trigger && GetFileAttributesW(trigger) != INVALID_FILE_ATTRIBUTES)
+        {
+            DeleteFileW(trigger);
+            WARN("DUMP_TRIGGER at frame %I64u\n", frame);
+            second = frame + 1;
+            return true;
+        }
+    }
     return false;
 }
 
@@ -2603,6 +2825,131 @@ done:
     HeapFree(GetProcessHeap(), 0, it);
 }
 
+/* ---- XS_PSO_OVERLAY=1 (debug) -----------------------------------------------------------------------------------
+ * Pipeline compile progress drawn into the top-left corner of every presented image: ready/requested pipelines of
+ * the screen, world, heavy and giant compile rings, the precompile rings, and the draws and dispatches the frame
+ * dropped because their pipeline was not ready. The strip is copied into the swapchain buffer after the title's
+ * image, so it never reaches the title's own resources; while it is on, XS_DIRECT_PRESENT is not used. Only 8-bit
+ * RGBA/BGRA swapchains get the strip (white on black, so the channel order does not matter). */
+#define XS_OVERLAY_SCALE  3
+#define XS_OVERLAY_CHARS  84
+#define XS_OVERLAY_WIDTH  1536   /* 4-byte pixels: a 6144-byte row is already 256-byte aligned */
+#define XS_OVERLAY_HEIGHT 40
+#define XS_OVERLAY_MARGIN 16
+
+static bool xs_pso_overlay_enabled(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *option = XS_GETENV("XS_PSO_OVERLAY");
+        on = !option || strcmp(option, "0"); /* on unless XS_PSO_OVERLAY=0 (2026-12-07, user request) */
+    }
+    return on;
+}
+
+/* 5x7 glyphs, one byte per row, bit 4 = leftmost column */
+static const char xs_overlay_charset[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ/:%-.";
+static const BYTE xs_overlay_glyphs[][7] =
+{
+    {0x0e,0x11,0x13,0x15,0x19,0x11,0x0e}, {0x04,0x0c,0x04,0x04,0x04,0x04,0x0e}, {0x0e,0x11,0x01,0x02,0x04,0x08,0x1f},
+    {0x1f,0x02,0x04,0x02,0x01,0x11,0x0e}, {0x02,0x06,0x0a,0x12,0x1f,0x02,0x02}, {0x1f,0x10,0x1e,0x01,0x01,0x11,0x0e},
+    {0x06,0x08,0x10,0x1e,0x11,0x11,0x0e}, {0x1f,0x01,0x02,0x04,0x08,0x08,0x08}, {0x0e,0x11,0x11,0x0e,0x11,0x11,0x0e},
+    {0x0e,0x11,0x11,0x0f,0x01,0x02,0x0c}, {0x0e,0x11,0x11,0x1f,0x11,0x11,0x11}, {0x1e,0x11,0x11,0x1e,0x11,0x11,0x1e},
+    {0x0e,0x11,0x10,0x10,0x10,0x11,0x0e}, {0x1c,0x12,0x11,0x11,0x11,0x12,0x1c}, {0x1f,0x10,0x10,0x1e,0x10,0x10,0x1f},
+    {0x1f,0x10,0x10,0x1e,0x10,0x10,0x10}, {0x0e,0x11,0x10,0x17,0x11,0x11,0x0f}, {0x11,0x11,0x11,0x1f,0x11,0x11,0x11},
+    {0x0e,0x04,0x04,0x04,0x04,0x04,0x0e}, {0x07,0x02,0x02,0x02,0x02,0x12,0x0c}, {0x11,0x12,0x14,0x18,0x14,0x12,0x11},
+    {0x10,0x10,0x10,0x10,0x10,0x10,0x1f}, {0x11,0x1b,0x15,0x15,0x11,0x11,0x11}, {0x11,0x11,0x19,0x15,0x13,0x11,0x11},
+    {0x0e,0x11,0x11,0x11,0x11,0x11,0x0e}, {0x1e,0x11,0x11,0x1e,0x10,0x10,0x10}, {0x0e,0x11,0x11,0x11,0x15,0x12,0x0d},
+    {0x1e,0x11,0x11,0x1e,0x14,0x12,0x11}, {0x0f,0x10,0x10,0x0e,0x01,0x01,0x1e}, {0x1f,0x04,0x04,0x04,0x04,0x04,0x04},
+    {0x11,0x11,0x11,0x11,0x11,0x11,0x0e}, {0x11,0x11,0x11,0x11,0x11,0x0a,0x04}, {0x11,0x11,0x11,0x15,0x15,0x15,0x0a},
+    {0x11,0x11,0x0a,0x04,0x0a,0x11,0x11}, {0x11,0x11,0x11,0x0a,0x04,0x04,0x04}, {0x1f,0x01,0x02,0x04,0x08,0x10,0x1f},
+    {0x01,0x01,0x02,0x04,0x08,0x10,0x10}, {0x00,0x0c,0x0c,0x00,0x0c,0x0c,0x00}, {0x18,0x19,0x02,0x04,0x08,0x13,0x03},
+    {0x00,0x00,0x00,0x1f,0x00,0x00,0x00}, {0x00,0x00,0x00,0x00,0x00,0x0c,0x0c},
+};
+C_ASSERT(ARRAY_SIZE(xs_overlay_glyphs) == sizeof(xs_overlay_charset) - 1);
+
+static void xs_overlay_render_text(BYTE *pixels, const char *text)
+{
+    const UINT32 pitch = XS_OVERLAY_WIDTH * 4, top = (XS_OVERLAY_HEIGHT - 7 * XS_OVERLAY_SCALE) / 2;
+    UINT32 i, row, col, x, y;
+
+    for (y = 0; y < XS_OVERLAY_HEIGHT; ++y)
+        for (x = 0; x < XS_OVERLAY_WIDTH; ++x)
+        {
+            BYTE *p = pixels + y * pitch + x * 4;
+            p[0] = p[1] = p[2] = 0;
+            p[3] = 0xff;
+        }
+    for (i = 0; text[i] && i < XS_OVERLAY_CHARS; ++i)
+    {
+        const char *found = strchr(xs_overlay_charset, text[i]);
+        const UINT32 left = 6 + i * 6 * XS_OVERLAY_SCALE;
+
+        if (text[i] == ' ' || !found) continue;
+        for (row = 0; row < 7; ++row)
+            for (col = 0; col < 5; ++col)
+            {
+                if (!(xs_overlay_glyphs[found - xs_overlay_charset][row] & (0x10 >> col))) continue;
+                for (y = 0; y < XS_OVERLAY_SCALE; ++y)
+                    memset(pixels + (top + row * XS_OVERLAY_SCALE + y) * pitch
+                            + (left + col * XS_OVERLAY_SCALE) * 4, 0xff, XS_OVERLAY_SCALE * 4);
+            }
+    }
+}
+
+/* Records the copy of the progress strip into bb, which must be in the COPY_DEST state. Called with sc_lock held,
+ * after begin_present_copy_locked has waited for the slot's previous presentation, so its buffer is free. */
+static void xs_pso_overlay_record_locked(struct xs_cmd_queue *q, UINT bb_idx, ID3D12Resource *bb,
+        DXGI_FORMAT sc_fmt)
+{
+    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1};
+    D3D12_TEXTURE_COPY_LOCATION dst = {0}, src = {0};
+    D3D12_RESOURCE_DESC desc = {0};
+    D3D12_BOX box = {0, 0, 0, XS_OVERLAY_WIDTH, XS_OVERLAY_HEIGHT, 1};
+    const volatile LONG *done = q->dev->precompile_done, *enq = q->dev->precompile_enq;
+    char text[XS_OVERLAY_CHARS + 32];
+
+    if (sc_fmt != DXGI_FORMAT_R8G8B8A8_UNORM && sc_fmt != DXGI_FORMAT_B8G8R8A8_UNORM) return;
+    if (q->sc_width < XS_OVERLAY_MARGIN + XS_OVERLAY_WIDTH || q->sc_height < XS_OVERLAY_MARGIN + XS_OVERLAY_HEIGHT)
+        return;
+    if (!q->overlay_buffers[bb_idx])
+    {
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = (UINT64)XS_OVERLAY_WIDTH * 4 * XS_OVERLAY_HEIGHT;
+        desc.Height = 1;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(ID3D12Device2_CreateCommittedResource(q->dev->host_dev, &heap, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&q->overlay_buffers[bb_idx])))
+            return;
+        if (FAILED(ID3D12Resource_Map(q->overlay_buffers[bb_idx], 0, NULL, (void **)&q->overlay_data[bb_idx])))
+        {
+            ID3D12Resource_Release(q->overlay_buffers[bb_idx]);
+            q->overlay_buffers[bb_idx] = NULL;
+            return;
+        }
+    }
+
+    snprintf(text, sizeof(text), "PSO SCR %ld/%ld WORLD %ld/%ld HEAVY %ld/%ld GIANT %ld/%ld PRE %ld/%ld DROP %ld",
+            done[0], enq[0], done[1], enq[1], done[4], enq[4], done[5], enq[5],
+            done[2] + done[3], enq[2] + enq[3], (long)q->overlay_drops);
+    xs_overlay_render_text(q->overlay_data[bb_idx], text);
+
+    dst.pResource = bb;
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    src.pResource = q->overlay_buffers[bb_idx];
+    src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    src.PlacedFootprint.Footprint.Format = sc_fmt;
+    src.PlacedFootprint.Footprint.Width = XS_OVERLAY_WIDTH;
+    src.PlacedFootprint.Footprint.Height = XS_OVERLAY_HEIGHT;
+    src.PlacedFootprint.Footprint.Depth = 1;
+    src.PlacedFootprint.Footprint.RowPitch = XS_OVERLAY_WIDTH * 4;
+    ID3D12GraphicsCommandList_CopyTextureRegion(q->present_cl, &dst, XS_OVERLAY_MARGIN, XS_OVERLAY_MARGIN, 0, &src, &box);
+}
+
 static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
         const D3D12XBOX_PRESENT_PLANE_PARAMETERS *planes, const D3D12XBOX_PRESENT_PARAMETERS *params)
 {
@@ -2625,10 +2972,12 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
     if (q->dev)
     {
         q->dev->dbg_present_count = q->present_count;
-        xs_device_on_frame_present(q->dev);
+        q->overlay_drops = xs_device_on_frame_present(q->dev);
     }
     if (q->dev && q->dev->sched_held)
     {
+        LONG64 pump_t0 = xs_ft_now();
+
         /* the frame is over: what this queue still holds belongs to it, and so does what has waited a whole frame */
         EnterCriticalSection(&q->dev->sched_lock);
         /* other queues' deferred lists first, in one sync: a forced fence wait of this queue must not overtake
@@ -2636,6 +2985,7 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
         if (xs_coalesce_ms()) xs_sched_flush_locked(q->dev);
         xs_sched_pump_locked(q->dev, 0, q);
         LeaveCriticalSection(&q->dev->sched_lock);
+        xs_ft_add(XS_FT_PRESENT_PUMP, pump_t0);
     }
     if (q->dev && (q->dev->dump_collect || XS_GETENV("XS_DUMP_TARGETS")))
     {
@@ -2682,7 +3032,8 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
     if ((q->present_count % 50ull) == 0ull) xs_dbg_alloc_dump();
 
     direct_option = XS_GETENV("XS_DIRECT_PRESENT");
-    direct_present = direct_option && !strcmp(direct_option, "1") && sc_fmt == DXGI_FORMAT_R8G8B8A8_UNORM;
+    direct_present = (!direct_option || strcmp(direct_option, "0")) && sc_fmt == DXGI_FORMAT_R8G8B8A8_UNORM
+            && !xs_pso_overlay_enabled();
 
     EnterCriticalSection(&q->sc_lock);
     if (!ensure_present_resources_locked(q, hwnd, w, h, sc_fmt, direct_present))
@@ -2757,6 +3108,7 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
             sloc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
             ID3D12GraphicsCommandList_CopyTextureRegion(q->present_cl, &dloc, 0, 0, 0, &sloc, &box);
         }
+        if (xs_pso_overlay_enabled()) xs_pso_overlay_record_locked(q, bb_idx, bb, sc_fmt);
 
         nb = 0;
         barriers[nb].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -2784,8 +3136,12 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
                 WARN("PRESENTX f=%I64u planes=%u rcnt=%u src=%p state=%#x bb=%u %ux%u fmt=%u\n",
                         q->present_count, plane_count, planes[0].ResourceCount, src,
                         (UINT)orig_src_state, bb_idx, w, h, (UINT)src->desc.Format);
+            LONG64 swap_t0;
+
             ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, 1, &cl_ptr);
+            swap_t0 = xs_ft_now();
             hr = IDXGISwapChain3_Present(q->swapchain, sync_interval, 0);
+            xs_ft_add(XS_FT_PRESENT_SWAP, swap_t0);
             mark_present_source_locked(q, slot, src);
         }
     }

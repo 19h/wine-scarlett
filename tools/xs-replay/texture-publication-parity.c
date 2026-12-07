@@ -1,0 +1,182 @@
+/* Lifecycle test: an occupied texture descriptor retains its old view until the replacement upload is safe. */
+#include "d3d12_xs_private.h"
+
+#include <stdio.h>
+
+#define METHOD(object, slot, type) ((type)(*(void ***)(object))[slot])
+#define GUID_EXPORT(name) ((const GUID *)GetProcAddress(dll, #name))
+#define CHECK(call) do { HRESULT hr = (call); if (FAILED(hr)) { \
+    fprintf(stderr, "line %d: %s returned %#lx\n", __LINE__, #call, (unsigned long)hr); return 1; } } while (0)
+#define EXPECT(expr) do { if (!(expr)) { fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return 2; } } while (0)
+
+typedef HRESULT (WINAPI *device_fn)(void *, void *, REFIID, void **);
+typedef HRESULT (WINAPI *queue_fn)(void *, const D3D12_COMMAND_QUEUE_DESC *, REFIID, void **);
+typedef HRESULT (WINAPI *allocator_fn)(void *, D3D12_COMMAND_LIST_TYPE, REFIID, void **);
+typedef HRESULT (WINAPI *list_fn)(void *, UINT, D3D12_COMMAND_LIST_TYPE, void *, void *, REFIID, void **);
+typedef HRESULT (WINAPI *committed_fn)(void *, const D3D12_HEAP_PROPERTIES *, D3D12_HEAP_FLAGS,
+        const D3D12_RESOURCE_DESC *, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE *, REFIID, void **);
+typedef HRESULT (WINAPI *heap_fn)(void *, const D3D12_DESCRIPTOR_HEAP_DESC *, REFIID, void **);
+typedef void (WINAPI *srv_fn)(void *, void *, const D3D12_SHADER_RESOURCE_VIEW_DESC *, D3D12_CPU_DESCRIPTOR_HANDLE);
+typedef void (WINAPI *copy_desc_fn)(void *, UINT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE,
+        D3D12_DESCRIPTOR_HEAP_TYPE);
+typedef void (WINAPI *set_table_fn)(void *, UINT, D3D12_GPU_DESCRIPTOR_HANDLE);
+typedef HRESULT (WINAPI *root_fn)(void *, UINT, const void *, SIZE_T, REFIID, void **);
+typedef void (WINAPI *set_heaps_fn)(void *, UINT, void *const *);
+typedef void (WINAPI *set_root_fn)(void *, void *);
+typedef HRESULT (CDECL *serialize_fn)(const D3D12_ROOT_SIGNATURE_DESC *, D3D_ROOT_SIGNATURE_VERSION,
+        ID3DBlob **, ID3DBlob **);
+typedef HRESULT (WINAPI *close_fn)(void *);
+typedef HRESULT (WINAPI *reset_fn)(void *, void *, void *);
+typedef void (WINAPI *submit_fn)(void *, UINT, void **);
+typedef HRESULT (WINAPI *fence_fn)(void *, UINT64, D3D12_FENCE_FLAGS, REFIID, void **);
+typedef HRESULT (WINAPI *signal_fn)(void *, void *, UINT64);
+
+static int create_texture_token(HMODULE dll, struct xs_device *device, struct xs_resource **texture, UINT32 *token)
+{
+    const D3D12_RESOURCE_DESC desc = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 4, 4, 1, 1,
+            DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, 0};
+    const D3D12_HEAP_PROPERTIES props = {D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1};
+    const D3D12_SHADER_RESOURCE_VIEW_DESC view = {.Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+            .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
+            .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            .Texture2D.MipLevels = 1};
+    static BYTE upload_marker;
+
+    CHECK(METHOD(device, 27, committed_fn)(device, &props, 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
+            NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)texture));
+    METHOD(device, 18, srv_fn)(device, *texture, &view, (D3D12_CPU_DESCRIPTOR_HANDLE){(SIZE_T)token});
+    EXPECT(token[0] == XS_DESC_TOKEN_MAGIC && token[3]);
+
+    /* Only the epoch and CPU-backed flags affect this lifecycle check. No upload is required to exercise them. */
+    (*texture)->is_placed_x = true;
+    (*texture)->cpu_ptr = &upload_marker;
+    (*texture)->xg_comp = &upload_marker;
+    (*texture)->last_scan_ms = 0;
+    (*texture)->texture_upload_epoch = UINT64_MAX;
+    return 0;
+}
+
+static void *host_view(const struct xs_desc_heap *heap)
+{
+    void *view;
+    memcpy(&view, (const void *)heap->host_cpu_start.ptr, sizeof(view));
+    return view;
+}
+
+int main(int argc, char **argv)
+{
+    const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
+    const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    const BOOL hold = argc == 2 && !strcmp(argv[1], "--hold");
+    HMODULE dll = LoadLibraryA("d3d12_xs.dll");
+    struct xs_device *device;
+    struct xs_cmd_queue *queue;
+    struct xs_cmd_alloc *allocator;
+    struct xs_cmd_list *list;
+    struct xs_desc_heap *heap;
+    struct xs_resource *textures[3];
+    UINT32 tokens[3][XS_DESC_INC_CBV_SRV_UAV / sizeof(UINT32)] = {{0}};
+    const D3D12_DESCRIPTOR_RANGE root_range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
+    const D3D12_ROOT_PARAMETER root_param = {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            .DescriptorTable = {1, &root_range}};
+    const D3D12_ROOT_SIGNATURE_DESC root_desc = {1, &root_param};
+    ID3DBlob *blob;
+    void *root;
+    ID3D12Fence *fence;
+    HANDLE done;
+    void *old_view;
+    UINT i;
+
+    EXPECT((argc == 1 || hold) && dll);
+    CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
+            NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
+    CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
+    CHECK(METHOD(device, 9, allocator_fn)(device, 0, GUID_EXPORT(IID_ID3D12CommandAllocator), (void **)&allocator));
+    CHECK(METHOD(device, 14, heap_fn)(device, &heap_desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&heap));
+    CHECK(METHOD(device, 36, fence_fn)(device, 0, D3D12_FENCE_FLAG_NONE, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
+    CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL,
+            GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&list));
+    done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    EXPECT(done);
+    {
+        serialize_fn serialize = (serialize_fn)GetProcAddress(GetModuleHandleA("wined3d.dll"), "vkd3d_serialize_root_signature");
+        EXPECT(serialize);
+        CHECK(serialize(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, NULL));
+        CHECK(METHOD(device, 16, root_fn)(device, 0, ID3D10Blob_GetBufferPointer(blob), ID3D10Blob_GetBufferSize(blob),
+                GUID_EXPORT(IID_ID3D12RootSignature), &root));
+        ID3D10Blob_Release(blob);
+    }
+    METHOD(list, 32, set_heaps_fn)(list, 1, (void *const *)&heap);
+    METHOD(list, 33, set_root_fn)(list, root);
+    for (i = 0; i < 3; ++i)
+        EXPECT(!create_texture_token(dll, device, &textures[i], tokens[i]));
+
+    /* Install the original texture, then request a compatible replacement through CopyDescriptorsSimple. */
+    memcpy(heap->shadow_cpu, tokens[0], sizeof(tokens[0]));
+    METHOD(list, 35, set_table_fn)(list, 0, (D3D12_GPU_DESCRIPTOR_HANDLE){(UINT_PTR)heap->shadow_cpu});
+    old_view = host_view(heap);
+    EXPECT(old_view && heap->entries[0].res == textures[0]);
+    memcpy(heap->shadow_cpu, tokens[1], sizeof(tokens[1]));
+    METHOD(device, 24, copy_desc_fn)(device, 1,
+            (D3D12_CPU_DESCRIPTOR_HANDLE){(UINT_PTR)heap->shadow_cpu},
+            (D3D12_CPU_DESCRIPTOR_HANDLE){(SIZE_T)tokens[1]}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    METHOD(list, 35, set_table_fn)(list, 0, (D3D12_GPU_DESCRIPTOR_HANDLE){(UINT_PTR)heap->shadow_cpu});
+    if (hold)
+        EXPECT(heap->pending_textures && heap->entries[0].res == textures[0] && host_view(heap) == old_view);
+    else
+        EXPECT(heap->entries[0].res == textures[1] && host_view(heap) != old_view);
+
+    /* Supersede the first replacement before it becomes ready. The older two resources still stay retained. */
+    memcpy(heap->shadow_cpu, tokens[2], sizeof(tokens[2]));
+    METHOD(device, 24, copy_desc_fn)(device, 1,
+            (D3D12_CPU_DESCRIPTOR_HANDLE){(UINT_PTR)heap->shadow_cpu},
+            (D3D12_CPU_DESCRIPTOR_HANDLE){(SIZE_T)tokens[2]}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    METHOD(list, 35, set_table_fn)(list, 0, (D3D12_GPU_DESCRIPTOR_HANDLE){(UINT_PTR)heap->shadow_cpu});
+    if (hold)
+        EXPECT(heap->pending_textures && heap->pending_textures->src_gen == tokens[2][3]
+                && heap->entries[0].res == textures[0] && host_view(heap) == old_view);
+    else
+        EXPECT(heap->entries[0].res == textures[2] && host_view(heap) != old_view);
+
+    /* The guest token remains the pending request. It cannot publish while its submission is incomplete. */
+    textures[2]->texture_upload_epoch = UINT64_MAX;
+    METHOD(list, 35, set_table_fn)(list, 0, (D3D12_GPU_DESCRIPTOR_HANDLE){(UINT_PTR)heap->shadow_cpu});
+    if (hold)
+        EXPECT(heap->pending_textures && heap->entries[0].res == textures[0] && host_view(heap) == old_view);
+    else
+        EXPECT(heap->entries[0].res == textures[2] && host_view(heap) != old_view);
+
+    for (i = 0; i < 3; ++i)
+    {
+        textures[i]->is_placed_x = false;
+        textures[i]->cpu_ptr = NULL;
+        textures[i]->xg_comp = NULL;
+    }
+    CHECK(METHOD(list, 9, close_fn)(list));
+    METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
+    CHECK(METHOD(queue, 16, signal_fn)(queue, fence, 1));
+    CHECK(ID3D12Fence_SetEventOnCompletion(fence, 1, done));
+    EXPECT(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
+
+    /* Once the upload is ready, the same guest token promotes through the normal publication path. */
+    textures[2]->texture_upload_epoch = 1;
+    CHECK(METHOD(list, 10, reset_fn)(list, allocator, NULL));
+    METHOD(list, 32, set_heaps_fn)(list, 1, (void *const *)&heap);
+    METHOD(list, 33, set_root_fn)(list, root);
+    METHOD(list, 35, set_table_fn)(list, 0, (D3D12_GPU_DESCRIPTOR_HANDLE){(UINT_PTR)heap->shadow_cpu});
+    EXPECT(!heap->pending_textures && heap->entries[0].res == textures[2] && host_view(heap) != old_view);
+
+    CHECK(METHOD(list, 9, close_fn)(list));
+    IUnknown_Release((IUnknown *)list);
+    IUnknown_Release((IUnknown *)fence);
+    IUnknown_Release((IUnknown *)heap);
+    IUnknown_Release((IUnknown *)allocator);
+    IUnknown_Release((IUnknown *)root);
+    IUnknown_Release((IUnknown *)queue);
+    IUnknown_Release((IUnknown *)device);
+    CloseHandle(done);
+    for (i = 0; i < 3; ++i) IUnknown_Release((IUnknown *)textures[i]);
+    printf("%s: texture descriptor lifecycle matched\n", hold ? "Hold" : "Immediate");
+    return 0;
+}

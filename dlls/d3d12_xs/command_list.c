@@ -1161,6 +1161,7 @@ static ULONG WINAPI xs_cl_Release(struct xs_cmd_list *cl)
         if (cl->parts) HeapFree(GetProcessHeap(), 0, cl->parts);
         if (cl->waits) HeapFree(GetProcessHeap(), 0, cl->waits);
         if (cl->stg) HeapFree(GetProcessHeap(), 0, cl->stg);
+        if (cl->tbl) HeapFree(GetProcessHeap(), 0, cl->tbl);
         if (cl->sref) HeapFree(GetProcessHeap(), 0, cl->sref);
         if (cl->sref_idx) HeapFree(GetProcessHeap(), 0, cl->sref_idx);
         xs_device_put_host_list(cl->is_recording ? NULL : cl->dev, cl->host_recording);
@@ -1284,6 +1285,7 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
     cl->dw_count = 0;
     cl->rb_count = 0;
     cl->stg_count = 0;
+    cl->tbl_count = 0;
     xs_cl_sref_reset(cl);
     xs_rec_cl = cl;
     cl->dbg_ts_count = 0;
@@ -1326,7 +1328,12 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
         xs_device_put_host_list(cl->dev, old);
     }
     else
+    {
+        /* the recording starts over: so do the ring pages its tables bind */
+        cl->host_recording->page_heap = NULL;
+        cl->host_recording->page_count = 0;
         hr = ID3D12GraphicsCommandList6_Reset(cl->host_cl, alloc->host_alloc, host_pso);
+    }
     if (SUCCEEDED(hr)) cl->is_recording = true;
     else
     {
@@ -3487,6 +3494,71 @@ static void WINAPI xs_cl_SetGraphicsRootSignature(struct xs_cmd_list *cl, struct
     cl->gfx_roots_clobbered = false;
 }
 
+/* Descriptor tables are synced from title memory when they are bound, but the console GPU reads the descriptors when
+ * the list executes, and the title may write them in between (observed: the UAV of the hair-resolve passes was absent
+ * at the bind in the frames whose hair tiles came out black or stale, 2026-12-07 run 29). A list keeps the ranges it
+ * bound, and ExecuteCommandLists syncs them again.
+ * XS_TABLE_RESYNC=1 (experiment, off): run 30 resynced ~11,190 ranges per frame, none took the table cache's reuse
+ * path, frames went from ~150 to 160-290 ms, and the hair tiles still flickered. The missing UAV turned out to be
+ * missing in good frames too (a transient resource), so the premise above is unproven. */
+static bool xs_table_resync_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) on = XS_GETENV("XS_TABLE_RESYNC") ? 1 : 0;
+    return on;
+}
+
+void xs_cl_note_table(struct xs_cmd_list *cl, struct xs_desc_heap *heap, UINT32 start, UINT32 count)
+{
+    struct xs_tbl_note *n;
+    UINT32 i, recent;
+
+    if (!cl || !heap || !count || !xs_table_resync_enabled()) return;
+    /* binds repeat a few tables: look back over the latest notes */
+    recent = cl->tbl_count > 16 ? cl->tbl_count - 16 : 0;
+    for (i = cl->tbl_count; i > recent; --i)
+    {
+        n = &cl->tbl[i - 1];
+        if (n->heap == heap && n->start == start && n->count >= count) return;
+    }
+    if (cl->tbl_count == cl->tbl_cap)
+    {
+        UINT32 cap = cl->tbl_cap ? cl->tbl_cap * 2 : 64;
+        struct xs_tbl_note *grown = cl->tbl ? HeapReAlloc(GetProcessHeap(), 0, cl->tbl, cap * sizeof(*grown))
+                : HeapAlloc(GetProcessHeap(), 0, cap * sizeof(*grown));
+        if (!grown) return;
+        cl->tbl = grown;
+        cl->tbl_cap = cap;
+    }
+    n = &cl->tbl[cl->tbl_count++];
+    n->heap = heap;
+    n->start = start;
+    n->count = count;
+}
+
+/* At ExecuteCommandLists, before the mirror sync (the mirrors a changed slot needs are noted in the list). Returns the
+ * number of ranges that were not found unchanged. */
+LONG xs_cl_resync_tables(struct xs_device *dev, struct xs_cmd_list *const *lists, UINT count)
+{
+    LONG changed = 0, total = 0;
+    UINT i, j;
+
+    if (!dev || !lists || !xs_table_resync_enabled()) return 0;
+    for (i = 0; i < count; ++i)
+    {
+        struct xs_cmd_list *cl = lists[i];
+        if (!cl || !cl->tbl_count) continue;
+        xs_stage_context.list = cl;
+        for (j = 0; j < cl->tbl_count; ++j)
+            changed += xs_desc_sync_range(dev, cl->tbl[j].heap, cl->tbl[j].start, cl->tbl[j].count);
+        xs_stage_context.list = NULL;
+        total += cl->tbl_count;
+    }
+    if (total) InterlockedExchangeAdd(&dev->tbl_n_resync, total);
+    if (changed) InterlockedExchangeAdd(&dev->tbl_n_changed, changed);
+    return changed;
+}
+
 static void WINAPI xs_cl_SetComputeRootDescriptorTable(struct xs_cmd_list *cl, UINT idx, D3D12_GPU_DESCRIPTOR_HANDLE h)
 {
     struct xs_desc_heap *dh = NULL;
@@ -3505,6 +3577,8 @@ static void WINAPI xs_cl_SetComputeRootDescriptorTable(struct xs_cmd_list *cl, U
             xs_stage_context.list = cl;
             xs_desc_sync_range(cl->dev, dh, desc_idx, sync_cnt);
             xs_stage_context.list = NULL;
+            xs_note_table_pages(cl->host_recording, dh, desc_idx, sync_cnt);
+            xs_cl_note_table(cl, dh, desc_idx, sync_cnt);
         }
         record_user_data_const(cl->cur_cmp_rs, cl->cmp_user_data, &cl->cmp_ud_dirty, idx, 0, 1, &desc_idx /* Xbox index: shaders translate paged heaps */);
         if (idx < 64)
@@ -3544,6 +3618,8 @@ static void WINAPI xs_cl_SetGraphicsRootDescriptorTable(struct xs_cmd_list *cl, 
             xs_stage_context.list = cl;
             xs_desc_sync_range(cl->dev, dh, desc_idx, root_table_sync_count(cl->cur_gfx_rs, idx, 128));
             xs_stage_context.list = NULL;
+            xs_note_table_pages(cl->host_recording, dh, desc_idx, root_table_sync_count(cl->cur_gfx_rs, idx, 128));
+            xs_cl_note_table(cl, dh, desc_idx, root_table_sync_count(cl->cur_gfx_rs, idx, 128));
         }
         if (dh && XS_GETENV("XS_RED_PROBE") && (desc_idx + 1) < dh->desc.NumDescriptors)
         {
@@ -5526,6 +5602,24 @@ static void xs_cl_wait_value(struct xs_cmd_list *cl, UINT64 va, UINT func, UINT6
     cl->waits[cl->wait_count].func = (UINT8)func;
     cl->waits[cl->wait_count].size = (UINT8)size;
     cl->wait_count++;
+    {
+        /* The scheduler can release this piece once the producing write is merely queued ahead of it on the
+         * shared host queue (xs_wait_in_flight). Submission order alone does not finish that work or make its
+         * writes visible, while the console wait does both, so the piece starts with a full dependency on all
+         * earlier work. XS_WAIT_BARRIER=0 leaves it out. */
+        static HRESULT (CDECL *full_barrier)(ID3D12GraphicsCommandList *);
+        static LONG resolved;
+        if (!resolved)
+        {
+            const char *option = XS_GETENV("XS_WAIT_BARRIER");
+            HMODULE backend = GetModuleHandleW(L"wined3d.dll");
+
+            if ((!option || strcmp(option, "0")) && backend)
+                full_barrier = (void *)GetProcAddress(backend, "vkd3d_full_memory_barrier");
+            InterlockedExchange(&resolved, 1);
+        }
+        if (full_barrier) full_barrier((ID3D12GraphicsCommandList *)cl->host_cl);
+    }
 }
 
 static void WINAPI xs_cl_Wait32BitValueX(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADDRESS va, UINT func, UINT ref,

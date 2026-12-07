@@ -1131,7 +1131,8 @@ static void xs_apply_dwrite(struct xs_device *dev, const struct xs_dwrite *d)
         QueryPerformanceCounter(&t);
         val = (UINT64)t.QuadPart;
     }
-    xs_apply_va_write(dev, d->va, val, d->size);
+    /* timestamps take their value only now; what the list streamed was the recorded placeholder */
+    xs_apply_va_write(dev, d->va, val, d->size, d->kind == 0);
 }
 
 /* Deferred GPU-timeline writes (see record_va_write): applied in submission order after GPU completion. */

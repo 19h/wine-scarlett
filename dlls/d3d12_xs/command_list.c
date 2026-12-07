@@ -68,14 +68,18 @@ static UINT xs_cl_guest_table_index(const struct xs_cmd_list *cl, const struct x
     return UINT_MAX;
 }
 
+/* Write bytes to the host buffer in stream order. update_shadow: the title memory already holds the same bytes (a
+ * fill or memory copy writes both at record time), so the upload diff must not see them as a CPU change. A label
+ * reaches title memory only when the list completes; its shadow follows then (xs_apply_va_write), because a shadow
+ * ahead of title memory made every upload scan in between send the old value over the new one on the GPU. */
 static void cl_sync_gpu_buf_write(struct xs_cmd_list *cl, struct xs_resource *res, UINT64 off,
-        const void *data, UINT64 size_bytes)
+        const void *data, UINT64 size_bytes, bool update_shadow)
 {
     if (!cl || !cl->host_cl || !res || !res->host_res || res->mapped_upload_ptr
             || res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
             || !size_bytes || off + size_bytes > res->desc.Width)
         return;
-    if (res->uav_buf_shadow && off + size_bytes <= res->desc.Width)
+    if (update_shadow && res->uav_buf_shadow && off + size_bytes <= res->desc.Width)
         memcpy(res->uav_buf_shadow + off, data, (SIZE_T)size_bytes);
     if (size_bytes <= 16ull * 1024 * 1024)
     {
@@ -90,8 +94,10 @@ static void cl_sync_gpu_buf_write(struct xs_cmd_list *cl, struct xs_resource *re
 }
 
 /* Apply a Scarlett GPU-timeline memory write (fence/label) to title memory and its upload mirror. Called by the
- * queue's completion worker once the GPU has executed the command list that recorded it. */
-void xs_apply_va_write(struct xs_device *dev, UINT64 va, UINT64 val, UINT32 size)
+ * queue's completion worker once the GPU has executed the command list that recorded it. streamed: the list also
+ * wrote the value into the host buffer (cl_sync_gpu_buf_write), so the upload shadow takes it here and the next
+ * upload scan has nothing to send; otherwise the scan uploads it from title memory. */
+void xs_apply_va_write(struct xs_device *dev, UINT64 va, UINT64 val, UINT32 size, bool streamed)
 {
     UINT64 off = 0;
     struct xs_resource *res;
@@ -102,6 +108,9 @@ void xs_apply_va_write(struct xs_device *dev, UINT64 va, UINT64 val, UINT32 size
         memcpy((BYTE *)res->cpu_ptr + off, &val, size);
         if (res->mapped_upload_ptr && off + size <= res->desc.Width)
             memcpy((BYTE *)res->mapped_upload_ptr + off, &val, size);
+        else if (streamed && res->uav_buf_shadow && res->host_res
+                && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && off + size <= res->desc.Width)
+            memcpy(res->uav_buf_shadow + off, &val, size);
         xs_resource_mark_cpu_dirty(res);
     }
     else if (va >= 0x10000ull && va < 0x0000800000000000ull)
@@ -131,16 +140,17 @@ static void record_va_write_kind(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADDRE
     if (!va || !dev) return;
     cl->part_work = true; /* another queue may wait for this value: a wait after it cuts the list */
     if (immediate < 0) immediate = XS_GETENV("XS_IMMEDIATE_LABELS") ? 1 : 0;
-    if (immediate) { xs_apply_va_write(dev, va, val, size); return; }
+    if (immediate) { xs_apply_va_write(dev, va, val, size, false); return; }
     res = xs_va_lookup(dev, va, &off);
+    xs_trace_timeline_write(dev, va, size, res, "label");
     if (res && res->cpu_ptr && off + size <= res->size_bytes && !(res->mapped_upload_ptr && off + size <= res->desc.Width))
-        cl_sync_gpu_buf_write(cl, res, off, &val, size);
+        cl_sync_gpu_buf_write(cl, res, off, &val, size, false);
     if (cl->dw_count == cl->dw_cap)
     {
         UINT32 nc = cl->dw_cap ? cl->dw_cap * 2 : 64;
         struct xs_dwrite *n = cl->dw ? HeapReAlloc(GetProcessHeap(), 0, cl->dw, nc * sizeof(*n))
                 : HeapAlloc(GetProcessHeap(), 0, nc * sizeof(*n));
-        if (!n) { xs_apply_va_write(dev, va, val, size); return; }
+        if (!n) { xs_apply_va_write(dev, va, val, size, true); return; }
         cl->dw = n;
         cl->dw_cap = nc;
     }
@@ -4888,6 +4898,7 @@ static void WINAPI xs_cl_CopyMemoryToMemoryX(struct xs_cmd_list *cl, D3D12_GPU_V
     dst_r = xs_va_lookup(cl->dev, dst_va, &dst_off);
     src_r = xs_va_lookup(cl->dev, src_va, &src_off);
     xs_dbg_gpu_write_probe(cl, dst_va, size_bytes, "CopyMemoryToMemoryX", dst_r != NULL);
+    xs_trace_timeline_write(cl->dev, dst_va, size_bytes, dst_r, "CopyMemoryToMemoryX");
 
     if (cl->host_cl && dst_r && dst_r->host_res && src_r && src_r->host_res
             && dst_r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
@@ -4919,6 +4930,7 @@ static void WINAPI xs_cl_FillMemoryWith32BitValueX(struct xs_cmd_list *cl, D3D12
     if (!dst_va || size_bytes < 4) return;
     dst_r = xs_va_lookup(cl->dev, dst_va, &off);
     xs_dbg_gpu_write_probe(cl, dst_va, size_bytes, "FillMemoryWith32BitValueX", dst_r != NULL);
+    xs_trace_timeline_write(cl->dev, dst_va, size_bytes, dst_r, "FillMemoryWith32BitValueX");
     if (dst_r && dst_r->cpu_ptr && off + size_bytes <= dst_r->size_bytes)
     {
         UINT32 *p = (UINT32 *)((BYTE *)dst_r->cpu_ptr + off);
@@ -4926,7 +4938,7 @@ static void WINAPI xs_cl_FillMemoryWith32BitValueX(struct xs_cmd_list *cl, D3D12
         if (dst_r->mapped_upload_ptr && off + size_bytes <= dst_r->desc.Width)
             memcpy((BYTE *)dst_r->mapped_upload_ptr + off, p, (SIZE_T)size_bytes);
         else
-            cl_sync_gpu_buf_write(cl, dst_r, off, p, size_bytes);
+            cl_sync_gpu_buf_write(cl, dst_r, off, p, size_bytes, true);
         xs_resource_mark_cpu_dirty(dst_r);
     }
 }
@@ -4940,6 +4952,7 @@ static void WINAPI xs_cl_FillMemoryWith64BitValueX(struct xs_cmd_list *cl, D3D12
     if (!dst_va || size_bytes < 8) return;
     dst_r = xs_va_lookup(cl->dev, dst_va, &off);
     xs_dbg_gpu_write_probe(cl, dst_va, size_bytes, "FillMemoryWith64BitValueX", dst_r != NULL);
+    xs_trace_timeline_write(cl->dev, dst_va, size_bytes, dst_r, "FillMemoryWith64BitValueX");
     if (dst_r && dst_r->cpu_ptr && off + size_bytes <= dst_r->size_bytes)
     {
         UINT64 *p = (UINT64 *)((BYTE *)dst_r->cpu_ptr + off);
@@ -4947,7 +4960,7 @@ static void WINAPI xs_cl_FillMemoryWith64BitValueX(struct xs_cmd_list *cl, D3D12
         if (dst_r->mapped_upload_ptr && off + size_bytes <= dst_r->desc.Width)
             memcpy((BYTE *)dst_r->mapped_upload_ptr + off, p, (SIZE_T)size_bytes);
         else
-            cl_sync_gpu_buf_write(cl, dst_r, off, p, size_bytes);
+            cl_sync_gpu_buf_write(cl, dst_r, off, p, size_bytes, true);
         xs_resource_mark_cpu_dirty(dst_r);
     }
 }
@@ -4961,6 +4974,7 @@ static void WINAPI xs_cl_FillMemoryWith128BitValueX(struct xs_cmd_list *cl, D3D1
     if (!dst_va || !val || size_bytes < 16) return;
     dst_r = xs_va_lookup(cl->dev, dst_va, &off);
     xs_dbg_gpu_write_probe(cl, dst_va, size_bytes, "FillMemoryWith128BitValueX", dst_r != NULL);
+    xs_trace_timeline_write(cl->dev, dst_va, size_bytes, dst_r, "FillMemoryWith128BitValueX");
     if (dst_r && dst_r->cpu_ptr && off + size_bytes <= dst_r->size_bytes)
     {
         UINT32 *p = (UINT32 *)((BYTE *)dst_r->cpu_ptr + off);
@@ -4974,7 +4988,7 @@ static void WINAPI xs_cl_FillMemoryWith128BitValueX(struct xs_cmd_list *cl, D3D1
         if (dst_r->mapped_upload_ptr && off + size_bytes <= dst_r->desc.Width)
             memcpy((BYTE *)dst_r->mapped_upload_ptr + off, p, (SIZE_T)size_bytes);
         else
-            cl_sync_gpu_buf_write(cl, dst_r, off, p, size_bytes);
+            cl_sync_gpu_buf_write(cl, dst_r, off, p, size_bytes, true);
         xs_resource_mark_cpu_dirty(dst_r);
     }
 }

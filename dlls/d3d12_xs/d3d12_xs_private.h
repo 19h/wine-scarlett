@@ -1545,7 +1545,7 @@ struct xs_dwrite_batch
     ID3D12Fence *epoch_fence;
 };
 void xs_apply_readback(struct xs_device *dev, const struct xs_readback *r);
-void xs_apply_va_write(struct xs_device *dev, UINT64 va, UINT64 val, UINT32 size);
+void xs_apply_va_write(struct xs_device *dev, UINT64 va, UINT64 val, UINT32 size, bool streamed);
 
 struct xs_cmd_list
 {
@@ -1859,6 +1859,9 @@ void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all);
 void xs_device_destroy_mem_pools(struct xs_device *dev);
 HRESULT xs_heap_create(struct xs_device *dev, const D3D12_HEAP_DESC *desc, REFIID riid, void **out);
 struct xs_resource *xs_va_lookup(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va, UINT64 *offset_out);
+bool xs_alias_trace_enabled(void);
+void xs_trace_timeline_write(struct xs_device *dev, UINT64 va, UINT64 size, const struct xs_resource *target,
+        const char *what);
 bool xs_va_compare_history(const struct xs_device *dev, const struct xs_va_range *range,
         UINT64 previous, UINT64 current);
 

@@ -630,19 +630,28 @@ static uint64_t vkd3d_watch_va(void)
 static VkBool32 VKAPI_PTR vkd3d_watch_va_callback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
         VkDebugUtilsMessageTypeFlagsEXT types, const VkDebugUtilsMessengerCallbackDataEXT *data, void *user)
 {
+    /* A FAULT_PDE means no mapping in the whole directory span around the address, so report the ranges that
+     * cover it ("hit") and their neighbours within 32 MiB ("near"); the first events and every 50000th show that
+     * the driver reports at all. */
+    static const uint64_t near_span = 32ull << 20;
     static unsigned int binds;
     const VkDeviceAddressBindingCallbackDataEXT *b;
     const VkBaseInStructure *s;
-    uint64_t va = vkd3d_watch_va();
+    uint64_t va = vkd3d_watch_va(), end;
+    const char *what;
 
     for (s = data ? data->pNext : NULL; s; s = s->pNext)
     {
         if (s->sType != VK_STRUCTURE_TYPE_DEVICE_ADDRESS_BINDING_CALLBACK_DATA_EXT) continue;
         b = (const VkDeviceAddressBindingCallbackDataEXT *)s;
         ++binds;
-        if (va < b->baseAddress || va - b->baseAddress >= b->size) continue;
-        ERR("VA_WATCH %s base %#"PRIx64" size %#"PRIx64" flags %#x object type %d handle %#"PRIx64
-                " (binding event %u)\n", b->bindingType == VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT ? "bind" : "unbind",
+        end = b->baseAddress + b->size;
+        if (va >= b->baseAddress && va < end) what = "hit";
+        else if (end + near_span > va && b->baseAddress < va + near_span) what = "near";
+        else if (binds <= 4 || !(binds % 50000)) what = "sample";
+        else continue;
+        ERR("VA_WATCH %s %s base %#"PRIx64" size %#"PRIx64" flags %#x object type %d handle %#"PRIx64
+                " (binding event %u)\n", what, b->bindingType == VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT ? "bind" : "unbind",
                 (uint64_t)b->baseAddress, (uint64_t)b->size, b->flags,
                 data->objectCount ? (int)data->pObjects[0].objectType : -1,
                 data->objectCount ? (uint64_t)data->pObjects[0].objectHandle : 0, binds);

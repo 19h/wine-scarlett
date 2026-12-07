@@ -2967,6 +2967,53 @@ static LONG xs_pso_outstanding(struct xs_device *dev)
  * - nobody waits once 20 s have passed since the last present, so that a frame always ends.
  * Only then is the work dropped (and counted). XS_PSO_WAIT_MS / XS_PSO_WAIT_COMPUTE_MS override the two
  * steady-state budgets. */
+/* Work whose result outlives the frame. The title runs passes exactly once or reads their output in later frames
+ * (lighting and BRDF tables, bakes, probe and light caches, temporal history, hair state): compute, and graphics
+ * without a depth test (full-screen, bake and resolve passes). A dropped draw of depth-tested scene geometry is
+ * gone for one frame only. Two cold runs left hair, sky and light caches wrong for minutes while a warm run was
+ * right (OceanDrive pipeline/make.rs), so lasting work waits for its pipeline, giant ones included; the title's
+ * own GPU watchdog is disarmed (xs_disarm_title_watchdog). XS_PSO_LASTING_WAIT=0 restores the frame budgets. */
+static bool xs_pso_lasting(const struct xs_pso *p)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *option = getenv("XS_PSO_LASTING_WAIT");
+        on = !option || strcmp(option, "0");
+    }
+    return on && (p->is_compute || !p->gfx_desc.DepthStencilState.DepthEnable);
+}
+
+static bool xs_pso_wait_lasting(struct xs_device *dev, struct xs_pso *p, void * volatile *host_slot,
+        volatile LONG *done_flag)
+{
+    const struct xs_shader_blob *b0 = p->is_compute ? &p->cs : p->is_mesh ? &p->ms : &p->vs;
+    const BYTE *d0 = b0->size >= 8 ? b0->data : NULL;
+    ULONGLONG t0 = GetTickCount64(), now;
+    LONG64 ft0 = xs_ft_now();
+    static LONG logs;
+
+    EnterCriticalSection(&dev->pso_ready_lock);
+    while (!*host_slot && !InterlockedCompareExchange(done_flag, 0, 0))
+    {
+        /* a safety net for a compile that never finishes; the worker wakes every waiter when one completes */
+        now = GetTickCount64();
+        if (now - t0 >= 900000) break;
+        SleepConditionVariableCS(&dev->pso_ready_cv, &dev->pso_ready_lock, 1000);
+    }
+    LeaveCriticalSection(&dev->pso_ready_lock);
+    xs_ft_add(XS_FT_PSO_WAIT, ft0);
+    now = GetTickCount64();
+    if (p->is_compute)
+        InterlockedExchangeAdd(&dev->frame_compute_wait_ms, (LONG)(now - t0));
+    if ((now - t0 >= 1000 || !*host_slot) && InterlockedIncrement(&logs) <= 500)
+        ERR("PSO_BLOCK %Iums kind=%s h0=%02x%02x%02x%02x giant=%ld ready=%u f=%I64u in3d=%ld\n", (SIZE_T)(now - t0),
+                p->is_compute ? "cs" : p->is_mesh ? "mesh" : "gfx", d0 ? d0[4] : 0, d0 ? d0[5] : 0, d0 ? d0[6] : 0,
+                d0 ? d0[7] : 0, InterlockedCompareExchange(&p->is_giant, 0, 0), !!*host_slot,
+                dev->dbg_present_count, InterlockedCompareExchange(&dev->in_3d_world, 0, 0));
+    return *host_slot || InterlockedCompareExchange(done_flag, 0, 0);
+}
+
 static bool xs_pso_wait_ready(struct xs_device *dev, struct xs_pso *p, void * volatile *host_slot,
         volatile LONG *done_flag, bool in_3d)
 {
@@ -2976,6 +3023,8 @@ static bool xs_pso_wait_ready(struct xs_device *dev, struct xs_pso *p, void * vo
     bool loading;
 
     (void)in_3d;
+    if (xs_pso_lasting(p))
+        return xs_pso_wait_lasting(dev, p, host_slot, done_flag);
     if (InterlockedCompareExchange(&p->is_giant, 0, 0))
         return false;
     if (s_budget_gfx < 0)

@@ -614,6 +614,42 @@ static uint64_t vkd3d_init_config_flags(void)
 /* TICKSPERSEC from Wine */
 #define VKD3D_DEFAULT_HOST_TICKS_PER_SECOND 10000000
 
+/* VKD3D_WATCH_VA=<hex GPU address> (debug): report through VK_EXT_device_address_binding_report every driver
+ * binding and unbinding of a GPU address range that contains the address, with the object, so that a recurring
+ * MMU fault address (kernel Xid 31) can be tied to the object that lived there. */
+static uint64_t vkd3d_watch_va(void)
+{
+    static uint64_t va = ~(uint64_t)0;
+    const char *e;
+
+    if (va == ~(uint64_t)0)
+        va = (e = getenv("VKD3D_WATCH_VA")) ? strtoull(e, NULL, 16) : 0;
+    return va;
+}
+
+static VkBool32 VKAPI_PTR vkd3d_watch_va_callback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+        VkDebugUtilsMessageTypeFlagsEXT types, const VkDebugUtilsMessengerCallbackDataEXT *data, void *user)
+{
+    static unsigned int binds;
+    const VkDeviceAddressBindingCallbackDataEXT *b;
+    const VkBaseInStructure *s;
+    uint64_t va = vkd3d_watch_va();
+
+    for (s = data ? data->pNext : NULL; s; s = s->pNext)
+    {
+        if (s->sType != VK_STRUCTURE_TYPE_DEVICE_ADDRESS_BINDING_CALLBACK_DATA_EXT) continue;
+        b = (const VkDeviceAddressBindingCallbackDataEXT *)s;
+        ++binds;
+        if (va < b->baseAddress || va - b->baseAddress >= b->size) continue;
+        ERR("VA_WATCH %s base %#"PRIx64" size %#"PRIx64" flags %#x object type %d handle %#"PRIx64
+                " (binding event %u)\n", b->bindingType == VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT ? "bind" : "unbind",
+                (uint64_t)b->baseAddress, (uint64_t)b->size, b->flags,
+                data->objectCount ? (int)data->pObjects[0].objectType : -1,
+                data->objectCount ? (uint64_t)data->pObjects[0].objectHandle : 0, binds);
+    }
+    return VK_FALSE;
+}
+
 static HRESULT vkd3d_instance_init(struct vkd3d_instance *instance,
         const struct vkd3d_instance_create_info *create_info)
 {
@@ -713,7 +749,7 @@ static HRESULT vkd3d_instance_init(struct vkd3d_instance *instance,
     TRACE("Application: %s.\n", debugstr_a(application_info.pApplicationName));
     TRACE("vkd3d API version: %u.\n", instance->api_version);
 
-    if (!(extensions = vkd3d_calloc(extension_count, sizeof(*extensions))))
+    if (!(extensions = vkd3d_calloc(extension_count + 1, sizeof(*extensions))))
     {
         if (instance->libvulkan)
             vkd3d_dlclose(instance->libvulkan);
@@ -737,6 +773,8 @@ static HRESULT vkd3d_instance_init(struct vkd3d_instance *instance,
             user_extension_supported, &instance->vk_info);
     instance_info.ppEnabledExtensionNames = extensions;
     vkd3d_free(user_extension_supported);
+    if (vkd3d_watch_va())
+        extensions[instance_info.enabledExtensionCount++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
 
     vr = vk_global_procs->vkCreateInstance(&instance_info, NULL, &vk_instance);
     vkd3d_free(extensions);
@@ -772,6 +810,23 @@ static HRESULT vkd3d_instance_init(struct vkd3d_instance *instance,
     instance->vk_debug_callback = VK_NULL_HANDLE;
     if (instance->vk_info.EXT_debug_report)
         vkd3d_init_debug_report(instance);
+
+    if (vkd3d_watch_va())
+    {
+        PFN_vkCreateDebugUtilsMessengerEXT create_messenger = (PFN_vkCreateDebugUtilsMessengerEXT)
+                vk_global_procs->vkGetInstanceProcAddr(vk_instance, "vkCreateDebugUtilsMessengerEXT");
+        VkDebugUtilsMessengerCreateInfoEXT messenger_info = {VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
+        VkDebugUtilsMessengerEXT messenger; /* lives as long as the instance: a debug aid */
+
+        messenger_info.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT
+                | VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT
+                | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+        messenger_info.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_DEVICE_ADDRESS_BINDING_BIT_EXT;
+        messenger_info.pfnUserCallback = vkd3d_watch_va_callback;
+        vr = create_messenger ? create_messenger(vk_instance, &messenger_info, NULL, &messenger)
+                : VK_ERROR_EXTENSION_NOT_PRESENT;
+        ERR("VA_WATCH %#"PRIx64": address binding messenger vr %d.\n", vkd3d_watch_va(), vr);
+    }
 
     return S_OK;
 }
@@ -2537,7 +2592,7 @@ static HRESULT vkd3d_create_vk_device(struct d3d12_device *device,
             &extension_count, &user_extension_supported)))
         return hr;
 
-    if (!(extensions = vkd3d_calloc(extension_count, sizeof(*extensions))))
+    if (!(extensions = vkd3d_calloc(extension_count + 1, sizeof(*extensions))))
     {
         vkd3d_free(user_extension_supported);
         return E_OUTOFMEMORY;
@@ -2575,6 +2630,19 @@ static HRESULT vkd3d_create_vk_device(struct d3d12_device *device,
     device_info.ppEnabledExtensionNames = extensions;
     device_info.pEnabledFeatures = &physical_device_info.features2.features;
     vkd3d_free(user_extension_supported);
+    {
+        /* VKD3D_WATCH_VA: the driver reports address bindings to the instance's messenger */
+        static VkPhysicalDeviceAddressBindingReportFeaturesEXT report;
+
+        if (vkd3d_watch_va())
+        {
+            report.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT;
+            report.pNext = (void *)device_info.pNext;
+            report.reportAddressBinding = VK_TRUE;
+            device_info.pNext = &report;
+            extensions[device_info.enabledExtensionCount++] = VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME;
+        }
+    }
 
     vr = VK_CALL(vkCreateDevice(physical_device, &device_info, NULL, &vk_device));
     vkd3d_free(extensions);

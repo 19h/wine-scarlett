@@ -492,6 +492,9 @@ VKD3D_API BOOL vkd3d_queue_supports_sparse_buffers(ID3D12CommandQueue *queue);
  * A submission error after enqueue marks the device removed. */
 VKD3D_API HRESULT vkd3d_queue_bind_sparse_buffers(ID3D12CommandQueue *queue, unsigned int count,
         const VkSparseBufferMemoryBindInfo *buffers);
+/* Record a dependency from every earlier command and memory write in submission order on the list's queue to
+ * every later command: the work before a guest GPU wait may still run when the waiting work is released. */
+VKD3D_API HRESULT vkd3d_full_memory_barrier(ID3D12GraphicsCommandList *list);
 /* Record a batch from separate backing allocations with disjoint destinations. */
 VKD3D_API HRESULT vkd3d_copy_buffer_regions(ID3D12GraphicsCommandList *list, ID3D12Resource *dst,
         ID3D12Resource *src, unsigned int count, const VkBufferCopy *regions);

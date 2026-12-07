@@ -250,7 +250,8 @@ static void WINAPI xs_fence_GetDevice(struct xs_fence *f, REFIID riid, void **ou
 static UINT64 WINAPI xs_fence_GetCompletedValue(struct xs_fence *f)
 {
     UINT64 v = f->host_fence ? ID3D12Fence_GetCompletedValue(f->host_fence) : f->shadow_val;
-    if (f->gpu_va_mem) *f->gpu_va_mem = v;
+    /* never move the GPU-address copy backwards: a queue signal may have published a value still in flight */
+    if (f->gpu_va_mem && *f->gpu_va_mem < v) *f->gpu_va_mem = v;
     return v;
 }
 static HRESULT WINAPI xs_fence_SetEventOnCompletion(struct xs_fence *f, UINT64 val, HANDLE ev)
@@ -1754,13 +1755,13 @@ static HRESULT xs_host_create_graphics(struct xs_pso *p, const D3D12_GRAPHICS_PI
 static bool xs_mesh_merge_enabled(void)
 {
     const char *option = XS_GETENV("XS_EI_MERGE");
-    return option && !strcmp(option, "1");
+    return !option || strcmp(option, "0");
 }
 
 bool xs_indirect_batch_enabled(void)
 {
     const char *option = XS_GETENV("XS_EI_BATCH");
-    return (option && !strcmp(option, "1")) || xs_mesh_merge_enabled();
+    return !option || strcmp(option, "0") || xs_mesh_merge_enabled();
 }
 
 static void xs_device_init_mesh_merge(struct xs_device *dev)
@@ -1791,12 +1792,12 @@ static void xs_device_init_compute_batch(struct xs_device *dev)
 {
     const char *option = XS_GETENV("XS_COMPUTE_BATCH");
 
-    dev->compute_batch_enabled = option && !strcmp(option, "1") && dev->set_scarlett_descriptor_table
+    dev->compute_batch_enabled = (!option || strcmp(option, "0")) && dev->set_scarlett_descriptor_table
             && !XS_GETENV("XS_OP_TIMING") && !XS_GETENV("XS_CHECKPOINTS") && !XS_GETENV("XS_BREADCRUMB");
     option = XS_GETENV("XS_VOLATILE_BUFFER_CLEAR");
-    dev->volatile_buffer_clear = dev->compute_batch_enabled && option && !strcmp(option, "1") && !XS_GETENV("XS_CUT");
+    dev->volatile_buffer_clear = dev->compute_batch_enabled && (!option || strcmp(option, "0")) && !XS_GETENV("XS_CUT");
     option = XS_GETENV("XS_FUSE_INDIRECT_INITIALIZER");
-    dev->indirect_initializer_enabled = option && !strcmp(option, "1") && dev->set_scarlett_descriptor_table
+    dev->indirect_initializer_enabled = (!option || strcmp(option, "0")) && dev->set_scarlett_descriptor_table
             && !XS_GETENV("XS_OP_TIMING") && !XS_GETENV("XS_CHECKPOINTS") && !XS_GETENV("XS_BREADCRUMB");
 }
 
@@ -2908,10 +2909,11 @@ ID3D12PipelineState *xs_device_get_depth_copy_pso(struct xs_device *dev, bool is
     return pso;
 }
 
-void xs_device_on_frame_present(struct xs_device *dev)
+/* Returns the number of draws and dispatches the ending frame dropped while their pipelines compiled. */
+LONG xs_device_on_frame_present(struct xs_device *dev)
 {
     LONG drops, left_out;
-    if (!dev) return;
+    if (!dev) return 0;
     InterlockedExchange(&dev->frame_world_wait_ms, 0);
     InterlockedExchange(&dev->frame_screen_wait_ms, 0);
     InterlockedExchange(&dev->frame_compute_wait_ms, 0);
@@ -2933,6 +2935,7 @@ void xs_device_on_frame_present(struct xs_device *dev)
                     dev->precompile_done[5], dev->precompile_enq[5]);
         }
     }
+    return drops;
 }
 
 /* Wait for an asynchronously compiled pipeline.
@@ -3522,6 +3525,7 @@ void xs_device_release(struct xs_device *dev)
         }
         if (dev->texture_upload_jobs) HeapFree(GetProcessHeap(), 0, dev->texture_upload_jobs);
         if (dev->null_uav_buf) ID3D12Resource_Release(dev->null_uav_buf);
+        if (dev->pair_lock_buf) ID3D12Resource_Release(dev->pair_lock_buf);
         if (dev->zero_gpu_buf) ID3D12Resource_Release(dev->zero_gpu_buf);
         if (dev->indirect_clamp_pso) ID3D12PipelineState_Release(dev->indirect_clamp_pso);
         if (dev->indirect_initializer_pso) ID3D12PipelineState_Release(dev->indirect_initializer_pso);
@@ -4775,7 +4779,7 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     {
         const char *wide = XS_GETENV("XS_WIDE_BUFFER_SRV");
 
-        if (wide && !strcmp(wide, "1"))
+        if (!wide || strcmp(wide, "0"))
         {
             struct wine_d3d12_wide_buffer_srv_support support = {0};
 
@@ -4794,12 +4798,12 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
         const char *vector_metadata = XS_GETENV("XS_RAW_WINDOW_VECTOR_META");
         HMODULE backend = GetModuleHandleW(L"wined3d.dll");
 
-        if (backend && windows && !strcmp(windows, "1"))
+        if (backend && (!windows || strcmp(windows, "0")))
             dev->create_raw_window_srv = (void *)GetProcAddress(backend, "vkd3d_scarlett_raw_window_srv");
         if (dev->create_raw_window_srv && !dev->create_raw_window_srv(dev->host_dev0, NULL, 0,
                 XS_DESC_RAW_RANGE_ELEMS * sizeof(UINT32), (D3D12_CPU_DESCRIPTOR_HANDLE){0}))
             dev->create_raw_window_srv = NULL;
-        if (dev->create_raw_window_srv && vector_metadata && !strcmp(vector_metadata, "1"))
+        if (dev->create_raw_window_srv && (!vector_metadata || strcmp(vector_metadata, "0")))
             ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_SCARLETT_WIDE_BUFFER_SRV,
                     &dev->create_raw_metadata_view, sizeof(dev->create_raw_metadata_view));
     }

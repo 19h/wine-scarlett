@@ -1249,6 +1249,8 @@ static UINT32 xs_desc_map_page(struct xs_desc_heap *h, UINT32 xpage)
     if (h->pool_owner[best])
     {
         UINT32 old = h->pool_owner[best] - 1u;
+        InterlockedIncrement(&h->dev->desc_evictions);
+        if (frame - h->pool_touch[best] > 60) InterlockedIncrement(&h->dev->desc_evictions_old);
         if (old >= 1920u && old < 1940u)
             ERR("PAGE_TRACE evict xpage=%u from pool %u at f=%u epoch=%I64u safe=%I64u touch_f=%u touch_e=%I64u\n", old, best,
                     frame, (UINT64)h->dev->submit_epoch, safe_epoch, h->pool_touch[best], h->pool_touch_epoch[best]);
@@ -1430,7 +1432,8 @@ void xs_desc_flush_pending_pages(struct xs_device *dev, struct xs_desc_heap *h)
 /* Map an Xbox descriptor index into the bounded host Vulkan descriptor heap (see XS_DESC_RING_BASE). */
 static inline UINT32 xs_desc_identity_slots(const struct xs_desc_heap *h)
 {
-    return h->ring_pt ? XS_DESC_RING_BASE : h->stride_buf ? XS_DESC_STRIDE_SLOT : h->host_num_descs;
+    /* Pair-lock, diag, and raw-metadata slots sit in [PAIR_LOCK, STRIDE). */
+    return h->ring_pt ? XS_DESC_RING_BASE : h->stride_buf ? XS_DESC_PAIR_LOCK_SLOT : h->host_num_descs;
 }
 
 UINT32 xs_desc_host_index(struct xs_desc_heap *h, UINT32 xbox_idx)
@@ -1460,7 +1463,7 @@ UINT32 xs_desc_host_index(struct xs_desc_heap *h, UINT32 xbox_idx)
         if (!pp) pp = xs_desc_map_page(h, xpage);
         return (pp << XS_DESC_PAGE_SHIFT) | (xbox_idx & ((1u << XS_DESC_PAGE_SHIFT) - 1u));
     }
-    usable = h->stride_buf ? XS_DESC_STRIDE_SLOT : h->host_num_descs;
+    usable = h->stride_buf ? XS_DESC_PAIR_LOCK_SLOT : h->host_num_descs;
     if (xbox_idx < usable) return xbox_idx;
     return xbox_idx % usable;
 }
@@ -1572,12 +1575,185 @@ static inline bool xs_desc_reuse_native_buffer(const struct xs_device *dev, stru
     return true;
 }
 
+static bool xs_texture_hold_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) on = XS_GETENV("XS_TEXTURE_PUBLISH_HOLD") != NULL;
+    return on;
+}
+
+static void xs_desc_free_texture_pending(struct xs_desc_texture_pending *pending)
+{
+    if (pending->old_res) IUnknown_Release((IUnknown *)pending->old_res);
+    if (pending->new_res) IUnknown_Release((IUnknown *)pending->new_res);
+    if (pending->old_heap) xs_desc_heap_release(pending->old_heap);
+    HeapFree(GetProcessHeap(), 0, pending);
+}
+
+static void xs_desc_drop_texture_pending(struct xs_desc_heap *heap, UINT32 idx)
+{
+    struct xs_desc_texture_pending **link = &heap->pending_textures;
+
+    while (*link)
+    {
+        struct xs_desc_texture_pending *pending = *link;
+        if (pending->index != idx)
+        {
+            link = &pending->next;
+            continue;
+        }
+        *link = pending->next;
+        xs_desc_free_texture_pending(pending);
+        return;
+    }
+}
+
+static UINT64 xs_desc_texture_epoch(const struct xs_resource *res)
+{
+    UINT64 epoch;
+
+    if (!res || !(res->is_raw_placed || res->is_placed_x) || !res->cpu_ptr || !res->xg_comp) return 0;
+    epoch = __atomic_load_n(&res->texture_upload_epoch, __ATOMIC_ACQUIRE);
+    /* Zero means that the first upload has not been selected yet. The epoch is armed before packing starts. */
+    return epoch ? epoch : UINT64_MAX;
+}
+
+static bool xs_desc_same_texture_shape(const struct xs_desc_entry *old, const struct xs_desc_entry *next)
+{
+    const D3D12_RESOURCE_DESC *a, *b;
+
+    if (old->kind != XS_DESC_SRV || old->is_buf_srv || next->kind != old->kind || next->is_buf_srv
+            || !old->res || old->res == next->res || !next->res || old->format != next->format
+            || old->srv_comp_map != next->srv_comp_map || old->typed_tclass != next->typed_tclass
+            || old->slot_meta != next->slot_meta || old->elem_stride != next->elem_stride) return false;
+    a = &old->res->desc;
+    b = &next->res->desc;
+    return a->Dimension == b->Dimension && a->Width == b->Width && a->Height == b->Height
+            && a->DepthOrArraySize == b->DepthOrArraySize && a->MipLevels == b->MipLevels
+            && a->Format == b->Format && a->SampleDesc.Count == b->SampleDesc.Count
+            && a->SampleDesc.Quality == b->SampleDesc.Quality;
+}
+
+/* This records a deferred transition to dw's immutable or detached texture view. The caller has not changed the
+ * destination yet, so its old native descriptor remains usable by lists already on the host queue. */
+static bool xs_desc_hold_texture_locked(struct xs_device *dev, struct xs_desc_heap *heap, UINT32 idx,
+        const struct xs_desc_entry *old, const struct xs_desc_entry *next,
+        UINT32 src_hid, UINT32 src_idx, UINT32 src_gen, struct xs_desc_heap *prepared_old_heap)
+{
+    struct xs_desc_texture_pending *pending;
+    UINT64 epoch;
+
+    if (!xs_texture_hold_enabled() || !xs_desc_same_texture_shape(old, next)) return false;
+    epoch = xs_desc_texture_epoch(next->res);
+    if (!epoch || xs_device_gpu_safe_epoch(dev) >= epoch) return false;
+    for (pending = heap->pending_textures; pending; pending = pending->next)
+        if (pending->index == idx) break;
+    if (pending && pending->src_heap == src_hid && pending->src_idx == src_idx
+            && pending->src_gen == src_gen)
+    {
+        pending->epoch = epoch;
+        return true;
+    }
+    xs_desc_drop_texture_pending(heap, idx);
+    if (!(pending = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*pending)))) return false;
+    pending->index = idx;
+    pending->src_heap = src_hid;
+    pending->src_idx = src_idx;
+    pending->src_gen = src_gen;
+    pending->epoch = epoch;
+    pending->old_res = old->res;
+    pending->new_res = next->res;
+    pending->old_entry = *old;
+    pending->old_heap = prepared_old_heap;
+    if (old->res) IUnknown_AddRef((IUnknown *)old->res);
+    if (next->res) IUnknown_AddRef((IUnknown *)next->res);
+    pending->next = heap->pending_textures;
+    heap->pending_textures = pending;
+    return true;
+}
+
+static bool xs_desc_texture_pending_matches(const struct xs_desc_heap *heap, UINT32 idx,
+        UINT32 src_hid, UINT32 src_idx, UINT32 src_gen)
+{
+    const struct xs_desc_texture_pending *pending;
+
+    for (pending = heap->pending_textures; pending; pending = pending->next)
+        if (pending->index == idx && pending->src_heap == src_hid && pending->src_idx == src_idx
+                && pending->src_gen == src_gen) return true;
+    return false;
+}
+
+static void xs_desc_publish_textures_locked(struct xs_device *dev, struct xs_desc_heap *heap)
+{
+    struct xs_desc_texture_pending **link;
+    UINT64 safe;
+
+    if (!heap->pending_textures || heap->publishing_textures) return;
+    heap->publishing_textures = true;
+    safe = xs_device_gpu_safe_epoch(dev);
+    link = &heap->pending_textures;
+    while (*link)
+    {
+        struct xs_desc_texture_pending *pending = *link;
+        const UINT32 *guest = (const UINT32 *)(heap->shadow_cpu + (SIZE_T)pending->index * heap->xbox_inc);
+
+        if (guest[0] != XS_DESC_TOKEN_MAGIC || guest[1] != pending->src_heap || guest[2] != pending->src_idx
+                || guest[3] != pending->src_gen)
+        {
+            *link = pending->next;
+            xs_desc_free_texture_pending(pending);
+            continue;
+        }
+        {
+            struct xs_desc_heap *source = (pending->src_heap == heap->heap_id) ? heap
+                    : find_heap_by_id(dev, pending->src_heap);
+
+            if (source && pending->src_idx < source->desc.NumDescriptors
+                    && source->entries[pending->src_idx].gen == pending->src_gen
+                    && source->entries[pending->src_idx].res == pending->new_res)
+                pending->epoch = xs_desc_texture_epoch(pending->new_res);
+            else
+            {
+                /* Never publish whatever a recycled source slot happens to contain now. */
+                *link = pending->next;
+                xs_desc_free_texture_pending(pending);
+                continue;
+            }
+        }
+        if (!pending->epoch || safe + 1 >= pending->epoch)
+        {
+            *link = pending->next;
+            xs_desc_sync_slot_at_locked(dev, heap, pending->index, guest, false, ~0u, NULL);
+            xs_desc_free_texture_pending(pending);
+            continue;
+        }
+        link = &pending->next;
+    }
+    heap->publishing_textures = false;
+}
+
+void xs_desc_publish_pending_textures(struct xs_device *dev)
+{
+    struct xs_desc_heap *const *heaps;
+    UINT32 i, count;
+    bool locked;
+
+    if (!dev || !xs_texture_hold_enabled()) return;
+    heaps = desc_heap_list(dev, &count, &locked);
+    EnterCriticalSection(&dev->desc_lock);
+    for (i = 0; i < count; ++i) xs_desc_publish_textures_locked(dev, heaps[i]);
+    LeaveCriticalSection(&dev->desc_lock);
+    if (locked) LeaveCriticalSection(&dev->lock);
+}
+
 static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_heap *dst_heap, UINT32 idx,
         const UINT32 *dw, bool restage_live, UINT32 host_idx, bool *immutable_texture)
 {
     struct xs_desc_entry *entry = &dst_heap->entries[idx];
     UINT32 cur_pool_gen;
     bool folded;
+
+    if (dst_heap->pending_textures) xs_desc_publish_textures_locked(dev, dst_heap);
 
     if (entry->needs_population)
     {
@@ -1819,6 +1995,8 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
         UINT32 src_hid = dw[1], src_idx = dw[2], src_gen = dw[3];
         struct xs_desc_entry *de = &dst_heap->entries[idx];
         bool paged = dst_heap->ring_pt && idx >= XS_DESC_RING_BASE;
+
+        if (xs_desc_texture_pending_matches(dst_heap, idx, src_hid, src_idx, src_gen)) return;
         bool same_tok = (!folded && !paged && de->mirrored_src_heap_id == src_hid && de->mirrored_src_idx == src_idx
                 && de->mirrored_src_gen == src_gen);
 
@@ -1890,6 +2068,9 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
                 bool slot_host_valid = (cur_pool_gen != 0 && de->staged_host_idx == host_idx
                         && de->staged_pool_gen == cur_pool_gen);
                 bool sparse_srv = xs_desc_has_sparse_srv(se);
+
+                if (se->gen == src_gen && xs_desc_hold_texture_locked(dev, dst_heap, idx, de, se,
+                        src_hid, src_idx, src_gen, NULL)) return;
                 xs_desc_invalidate_table_slot(dst_heap, idx);
                 if (se->gen != src_gen)
                 {
@@ -2571,14 +2752,15 @@ static bool xs_desc_sync_table_locked(struct xs_desc_heap *h, struct xs_desc_tab
 
 /* Mirror any CPU-memcpy'd Scarlett descriptors (or raw AMD V# buffer descriptors)
  * from shadow_cpu into the host Vulkan descriptor heap before GPU draw/dispatch! */
-void xs_desc_sync_range(struct xs_device *dev, struct xs_desc_heap *dst_heap, UINT32 start_idx, UINT32 count)
+/* Returns false when the range was found unchanged since its last sync (or there is nothing to sync). */
+bool xs_desc_sync_range(struct xs_device *dev, struct xs_desc_heap *dst_heap, UINT32 start_idx, UINT32 count)
 {
     static int restage = -1;
     struct xs_desc_table_binding *binding = NULL;
     enum xs_desc_table_result result = XS_DESC_TABLE_MISS;
     UINT32 k;
-    if (!dev || !dst_heap || !dst_heap->shadow_cpu || !dst_heap->host_heap) return;
-    if (start_idx >= dst_heap->desc.NumDescriptors) return;
+    if (!dev || !dst_heap || !dst_heap->shadow_cpu || !dst_heap->host_heap) return false;
+    if (start_idx >= dst_heap->desc.NumDescriptors) return false;
     count = min(count, dst_heap->desc.NumDescriptors - start_idx);
     if (dst_heap->table_cache && count && count <= XS_DESC_MAX_SYNC_SLOTS
             && start_idx + count <= (dst_heap->ring_pt ? XS_DESC_MAX_XBOX_PAGES << XS_DESC_PAGE_SHIFT
@@ -2590,7 +2772,7 @@ void xs_desc_sync_range(struct xs_device *dev, struct xs_desc_heap *dst_heap, UI
         if (result == XS_DESC_TABLE_REUSE)
         {
             xs_desc_flush_pending_pages(dev, dst_heap);
-            return;
+            return false;
         }
         if (result == XS_DESC_TABLE_LIVE) binding = NULL;
     }
@@ -2610,6 +2792,7 @@ void xs_desc_sync_range(struct xs_device *dev, struct xs_desc_heap *dst_heap, UI
     LeaveCriticalSection(&dev->desc_lock);
     /* Pages first mapped by this table bind must be populated before the command list can execute */
     xs_desc_flush_pending_pages(dev, dst_heap);
+    return true;
 }
 
 static bool xs_desc_commit_watch_pages(struct xs_desc_heap *h, UINT32 count)
@@ -3429,6 +3612,13 @@ static ULONG WINAPI xs_dh_Release(struct xs_desc_heap *h)
         if (h->pool_owner) HeapFree(GetProcessHeap(), 0, h->pool_owner);
         if (h->pool_touch) HeapFree(GetProcessHeap(), 0, h->pool_touch);
         if (h->pending_pages) HeapFree(GetProcessHeap(), 0, h->pending_pages);
+        while (h->pending_textures)
+        {
+            struct xs_desc_texture_pending *pending = h->pending_textures;
+            h->pending_textures = pending->next;
+            if (pending->old_res) IUnknown_Release((IUnknown *)pending->old_res);
+            HeapFree(GetProcessHeap(), 0, pending);
+        }
         if (h->eviction) HeapFree(GetProcessHeap(), 0, h->eviction);
         if (h->null_page_src) ID3D12DescriptorHeap_Release(h->null_page_src);
         if (h->pool_touch_epoch) HeapFree(GetProcessHeap(), 0, h->pool_touch_epoch);
@@ -3503,6 +3693,50 @@ static const void * const g_xs_desc_heap_vtbl[12] =
     xs_dh_GetSamplerBorderColorTableX,
 };
 
+
+/* Device-global R32 lock for buffer_atomic_*_x2. The mutable heap set already
+ * in the pipeline layout carries this slot, and the dword is queued for the
+ * same zero-fill as other cleared buffers before GPU use. */
+static void xs_desc_pair_lock_attach(struct xs_device *dev, struct xs_desc_heap *h)
+{
+    D3D12_CPU_DESCRIPTOR_HANDLE dst;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav;
+
+    if (!dev->host_dev || !h->host_heap || !h->host_cpu_start.ptr || h->host_num_descs <= XS_DESC_PAIR_LOCK_SLOT)
+        return;
+    if (!dev->pair_lock_buf)
+    {
+        D3D12_HEAP_PROPERTIES hp;
+        D3D12_RESOURCE_DESC rd;
+
+        memset(&hp, 0, sizeof(hp));
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        memset(&rd, 0, sizeof(rd));
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = 256;
+        rd.Height = 1;
+        rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1;
+        rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        if (FAILED(ID3D12Device2_CreateCommittedResource(dev->host_dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+                D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void **)&dev->pair_lock_buf))
+                || !dev->pair_lock_buf)
+        {
+            dev->pair_lock_buf = NULL;
+            return;
+        }
+        xs_enqueue_zero_buf(dev, dev->pair_lock_buf, rd.Width);
+    }
+    memset(&uav, 0, sizeof(uav));
+    uav.Format = DXGI_FORMAT_R32_UINT;
+    uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    uav.Buffer.FirstElement = 0;
+    uav.Buffer.NumElements = 1;
+    dst.ptr = h->host_cpu_start.ptr + (SIZE_T)XS_DESC_PAIR_LOCK_SLOT * h->host_inc;
+    ID3D12Device2_CreateUnorderedAccessView(dev->host_dev, dev->pair_lock_buf, NULL, &uav, dst);
+}
 
 /* XS_DIAG_TAGS (debug): device-wide CPU-readable UAV ring written by instrumented shaders */
 static void xs_desc_diag_attach(struct xs_device *dev, struct xs_desc_heap *h)
@@ -3657,6 +3891,51 @@ void xs_diag_dump(struct xs_device *dev)
         dev->diag_read = n;
         return;
     }
+    if (XS_GETENV("XS_NULL_PAGE_PROBE"))
+    {
+        /* One line per frame with null-page lookups: how many, how many named a slot the title had filled,
+         * and the shader tags and Xbox pages involved (first few). */
+        struct { UINT32 tag, page, count, filled, mapped_now; } top[6];
+        UINT32 ntop = 0, total = 0, filled = 0, lost = 0, j;
+        char line[400];
+        int o = 0;
+
+        start = (n - dev->diag_read > cap) ? n - cap : dev->diag_read;
+        lost = start - dev->diag_read;
+        for (i = start; i != n; ++i)
+        {
+            const volatile UINT32 *r = dev->diag_ptr + 1 + (i % cap) * 3;
+            UINT32 x = r[1], tag = r[2], page;
+            bool full;
+
+            if (r[0] != XS_NULL_PAGE_MARKER || x >= h->desc.NumDescriptors) continue;
+            page = x >> XS_DESC_PAGE_SHIFT;
+            full = h->entries[x].kind != XS_DESC_EMPTY;
+            ++total;
+            filled += full;
+            for (j = 0; j < ntop && (top[j].tag != tag || top[j].page != page); ++j) {}
+            if (j == ntop && ntop < ARRAY_SIZE(top))
+            {
+                top[ntop].tag = tag;
+                top[ntop].page = page;
+                top[ntop].count = top[ntop].filled = 0;
+                top[ntop++].mapped_now = page < XS_DESC_MAX_XBOX_PAGES ? h->ring_pt[page] : 0;
+            }
+            if (j < ntop)
+            {
+                ++top[j].count;
+                top[j].filled += full;
+            }
+        }
+        for (j = 0; j < ntop && o < (int)sizeof(line) - 64; ++j)
+            o += snprintf(line + o, sizeof(line) - o, " %08x:p%u:%u/%u:now%u", top[j].tag, top[j].page,
+                    top[j].filled, top[j].count, top[j].mapped_now);
+        if (total)
+            ERR("NULL_PAGE f=%I64u lookups=%u filled=%u lost=%u%s\n", dev->dbg_present_count, total, filled,
+                    lost, line);
+        dev->diag_read = n;
+        return;
+    }
     start = (n - dev->diag_read > WINDOW) ? n - WINDOW : dev->diag_read;
     for (i = start; i != n && printed < MAXP; ++i)
     {
@@ -3758,11 +4037,18 @@ static void xs_desc_heap_null_fill(struct xs_device *dev, struct xs_desc_heap *h
     for (done = 0; done < total; done += CHUNK)
     {
         UINT32 n = (total - done < CHUNK) ? total - done : CHUNK;
-        if (h->stride_buf && done <= XS_DESC_STRIDE_SLOT && XS_DESC_STRIDE_SLOT < done + n)
-            n = XS_DESC_STRIDE_SLOT - done; /* keep the runtime stride-table SRV */
+        /* Stop before the pair-lock UAV and the stride-table SRV. Both sit below
+         * the heap end and are published after this fill. */
+        if (h->stride_buf && done <= XS_DESC_PAIR_LOCK_SLOT && XS_DESC_PAIR_LOCK_SLOT < done + n)
+            n = XS_DESC_PAIR_LOCK_SLOT - done;
+        else if (h->stride_buf && done <= XS_DESC_STRIDE_SLOT && XS_DESC_STRIDE_SLOT < done + n)
+            n = XS_DESC_STRIDE_SLOT - done;
         dst.ptr = h->host_cpu_start.ptr + (SIZE_T)done * h->host_inc;
         if (n) ID3D12Device2_CopyDescriptorsSimple(dev->host_dev, n, dst, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        if (n < CHUNK && done + n == XS_DESC_STRIDE_SLOT) done = XS_DESC_STRIDE_SLOT + 1 - CHUNK;
+        if (n < CHUNK && done + n == XS_DESC_PAIR_LOCK_SLOT)
+            done = XS_DESC_PAIR_LOCK_SLOT + 1 - CHUNK;
+        else if (n < CHUNK && done + n == XS_DESC_STRIDE_SLOT)
+            done = XS_DESC_STRIDE_SLOT + 1 - CHUNK;
     }
     ID3D12DescriptorHeap_Release(staging);
     TRACE("null-filled %u descriptors in %I64u ms\n", total, GetTickCount64() - t0);
@@ -4038,6 +4324,10 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
     if (h->host_heap && h->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
             && (h->desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) && h->host_num_descs)
         xs_desc_heap_null_fill(dev, h);
+    /* After the null fill, same as the raw-metadata and diag views. The fill
+     * skips this slot; attaching first would let that copy replace the UAV. */
+    if (h->stride_buf)
+        xs_desc_pair_lock_attach(dev, h);
     if (h->stride_buf && dev->create_raw_metadata_view)
     {
         D3D12_CPU_DESCRIPTOR_HANDLE dst = {h->host_cpu_start.ptr + (SIZE_T)XS_DESC_RAW_METADATA_SLOT * h->host_inc};
@@ -4045,7 +4335,7 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
         h->raw_metadata_view = dev->create_raw_metadata_view(dev->host_dev0, h->stride_buf, 0,
                 XS_DESC_RAW_RANGE_ELEMS * sizeof(UINT32), dst);
     }
-    if (h->ring_pt && XS_GETENV("XS_DIAG_TAGS"))
+    if (h->ring_pt && (XS_GETENV("XS_DIAG_TAGS") || XS_GETENV("XS_NULL_PAGE_PROBE")))
         xs_desc_diag_attach(dev, h);
 
     if (desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
@@ -4540,6 +4830,8 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
     const struct xs_desc_token *immutable = NULL;
     struct xs_raw_srv_snapshot *raw_snapshot = NULL;
     struct xs_resource *stable = NULL;
+    struct xs_desc_entry old_entry;
+    struct xs_desc_heap *prepared_old_heap = NULL;
     void *view = NULL;
 
     if (placed_va && desc && desc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER
@@ -4603,6 +4895,19 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
         snap_h = xs_desc_get_detached_heap(dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
     EnterCriticalSection(&dev->desc_lock);
+    old_entry = h->entries[idx];
+    if (!h->immutable_views && old_entry.kind == XS_DESC_SRV && old_entry.res && xs_texture_hold_enabled())
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE from = {h->host_cpu_start.ptr + (SIZE_T)host_idx * h->host_inc};
+
+        prepared_old_heap = xs_alloc_detached_heap(dev, h->desc.Type, 1);
+        if (prepared_old_heap)
+        {
+            prepared_old_heap->entries[0] = old_entry;
+            ID3D12Device2_CopyDescriptorsSimple(dev->host_dev, 1,
+                    prepared_old_heap->host_cpu_start, from, h->desc.Type);
+        }
+    }
     xs_desc_invalidate_table_slot(h, idx);
     h->entries[idx].is_buf_srv = false;
     h->entries[idx].persistent_raw_srv = false;
@@ -4835,6 +5140,19 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
 
         *raw_snapshot = (struct xs_raw_srv_snapshot){res, res->host_res, *pdesc, *token, ticket};
     }
+    if (!h->immutable_views && h->entries[idx].mirrored_src_heap_id
+            && xs_desc_hold_texture_locked(dev, h, idx, &old_entry, &h->entries[idx],
+                    h->entries[idx].mirrored_src_heap_id, h->entries[idx].mirrored_src_idx,
+                    h->entries[idx].mirrored_src_gen, prepared_old_heap))
+    {
+        /* Restore exactly what occupied this destination before creation, never what its mutable token now names. */
+        ID3D12Device2_CopyDescriptorsSimple(dev->host_dev, 1,
+                (D3D12_CPU_DESCRIPTOR_HANDLE){h->host_cpu_start.ptr + (SIZE_T)host_idx * h->host_inc},
+                prepared_old_heap->host_cpu_start, h->desc.Type);
+        h->entries[idx] = old_entry;
+        prepared_old_heap = NULL; /* the pending request owns it now */
+    }
+    if (prepared_old_heap) xs_desc_heap_release(prepared_old_heap);
     if (stable) IUnknown_Release((IUnknown *)stable);
     LeaveCriticalSection(&dev->desc_lock);
 }
@@ -5701,6 +6019,17 @@ void xs_desc_copy_simple(struct xs_device *dev, UINT count,
             for (page = di >> XS_DESC_PAGE_SHIFT; page <= last_page; ++page)
                 xs_desc_invalidate_table_slot(dh, page << XS_DESC_PAGE_SHIFT);
         }
+        if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && xs_texture_hold_enabled())
+        {
+            memcpy(dh->shadow_cpu + (SIZE_T)di * dh->xbox_inc,
+                    sh->shadow_cpu + (SIZE_T)si * sh->xbox_inc,
+                    (SIZE_T)count * dh->xbox_inc);
+            for (k = 0; k < count; ++k)
+                xs_desc_sync_slot_at_locked(dev, dh, di + k,
+                        (const UINT32 *)(dh->shadow_cpu + (SIZE_T)(di + k) * dh->xbox_inc), false, ~0u, NULL);
+            LeaveCriticalSection(&dev->desc_lock);
+            return;
+        }
         {
             /* Host slots are only contiguous below XS_DESC_RING_BASE in paged heaps */
             UINT32 d_usable = xs_desc_identity_slots(dh), s_usable = xs_desc_identity_slots(sh);
@@ -5824,6 +6153,16 @@ void xs_desc_copy_simple(struct xs_device *dev, UINT count,
             {
                 UINT32 host_idx = (hd.ptr - dkh->host_cpu_start.ptr) / dkh->host_inc;
                 EnterCriticalSection(&dev->desc_lock);
+                if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && xs_texture_hold_enabled())
+                {
+                    memcpy(dkh->shadow_cpu + (SIZE_T)dki * dkh->xbox_inc,
+                            skh->shadow_cpu + (SIZE_T)ski * skh->xbox_inc, dkh->xbox_inc);
+                    xs_desc_sync_slot_at_locked(dev, dkh, dki,
+                            (const UINT32 *)(dkh->shadow_cpu + (SIZE_T)dki * dkh->xbox_inc),
+                            false, host_idx, NULL);
+                    LeaveCriticalSection(&dev->desc_lock);
+                    continue;
+                }
                 xs_desc_invalidate_table_slot(dkh, dki);
                 ID3D12Device2_CopyDescriptorsSimple(dev->host_dev, 1, hd, hs, type);
                 dkh->entries[dki] = skh->entries[ski];

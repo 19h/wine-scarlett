@@ -27,7 +27,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x58534369u /* Emit direct compute loop latches. */
+#define SHADER_CACHE_VERSION 0x58534370u /* 64-bit buffer lock is the zeroed mutable-heap UAV slot. */
 #define MEM_CACHE_BUCKETS    1024u
 #define CACHE_DIR_CHARS (MAX_PATH - (ARRAY_SIZE(L"\\00000000000000000000000000000000.spv") - 1))
 
@@ -437,7 +437,7 @@ static UINT32 xs_compute_shader_env_flags(void)
 {
     const char *guard = getenv("XS_BUFFER_EXEC_GUARD");
 
-    return guard && !strcmp(guard, "1") ? XS_SHADER_BUFFER_EXEC_GUARD : 0;
+    return !guard || strcmp(guard, "0") ? XS_SHADER_BUFFER_EXEC_GUARD : 0;
 }
 
 bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_stage stage,
@@ -543,7 +543,8 @@ bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_
 
     xs_cur_shader_tag = (size >= 8) ? (((UINT32)((const BYTE *)bytecode)[4] << 24) | ((UINT32)((const BYTE *)bytecode)[5] << 16)
             | ((UINT32)((const BYTE *)bytecode)[6] << 8) | ((const BYTE *)bytecode)[7]) : 0;
-    diagnostic = probe || xs_shader_diag_enabled(xs_cur_shader_tag);
+    diagnostic = probe || xs_shader_diag_enabled(xs_cur_shader_tag)
+            || (stage == XS_STAGE_PS && xs_null_page_probe_enabled());
     reuse = !diagnostic && !xs_shader_report_mode() && !xs_shader_strict_mode();
     if (reuse && cache_mem_lookup(h0, h1, spirv_out, spirv_size_out))
     {
@@ -724,7 +725,8 @@ bool xs_shader_compile_mesh_batch(const void *bytecode, SIZE_T size, enum xs_hw_
             && !getenv("XS_DIAG_TAGS") && !getenv("XS_DUMP_BBS") && !getenv("XS_CUT")
             && !getenv("XS_LOOP_LIMIT") && !getenv("XS_PROBE") && !getenv("XS_SDWA_GENERIC")
             && !getenv("XS_MS_W64_VOTE") && !getenv("XS_MS_NOPRIM_TAGS") && !getenv("XS_MS_SANITIZE_POS")
-            && !getenv("XS_MS_DENSE_LOC") && !getenv("XS_MS_EMPTY_TAGS");
+            && !getenv("XS_MS_DENSE_LOC") && !getenv("XS_MS_EMPTY_TAGS")
+            && !(stage == XS_STAGE_PS && xs_null_page_probe_enabled());
     if (reuse)
     {
         const UINT32 layout[] = {batch->descriptor_set, batch->index_location, batch->record_dwords,

@@ -397,6 +397,7 @@ struct xs_spirv_result
 
 extern __thread UINT32 xs_cur_shader_tag; /* container bytes 4..7 of the shader being translated */
 bool xs_shader_diag_enabled(UINT32 tag);
+bool xs_null_page_probe_enabled(void);
 struct xs_primitive_probe
 {
     UINT32 base_sgpr;

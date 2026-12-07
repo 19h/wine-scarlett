@@ -1311,10 +1311,27 @@ bool xs_stage_check_mode(void)
     if (on < 0) on = XS_GETENV("XS_STAGE_CHECK") ? 1 : 0;
     return on;
 }
-static void xs_stage_note(UINT64 ring_off, const void *src, UINT64 size)
+/* Record-time snapshots are refreshed when the title hands the lists over (XS_STAGE_REFRESH=0 disables). The console
+ * GPU reads such memory when the list executes, and the title may write it after recording a list that reads it:
+ * observed, last frame's constants in some of the lists recorded on worker threads (a G-buffer pass whose geometry
+ * no longer matched the depth prepass, 2026-12-07). */
+bool xs_stage_refresh_enabled(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *option = XS_GETENV("XS_STAGE_REFRESH");
+        on = !option || strcmp(option, "0");
+    }
+    return on;
+}
+
+static void xs_stage_note(UINT64 ring_off, const void *src, UINT64 size, UINT64 key_va, UINT64 copy_sz,
+        UINT32 quarter, UINT32 q_gen)
 {
     struct xs_cmd_list *cl = xs_rec_cl;
-    if (!cl || !xs_stage_check_mode() || !size) return;
+    struct xs_stg_rec *r;
+    if (!cl || !size || (!xs_stage_check_mode() && !xs_stage_refresh_enabled())) return;
     if (cl->stg_count == cl->stg_cap)
     {
         UINT32 nc = cl->stg_cap ? cl->stg_cap * 2 : 256;
@@ -1322,10 +1339,75 @@ static void xs_stage_note(UINT64 ring_off, const void *src, UINT64 size)
         if (!n) return;
         cl->stg = n; cl->stg_cap = nc;
     }
-    cl->stg[cl->stg_count].ring_off = ring_off;
-    cl->stg[cl->stg_count].src = src;
-    cl->stg[cl->stg_count].size = (UINT32)(size > 65536 ? 65536 : size);
-    cl->stg_count++;
+    r = &cl->stg[cl->stg_count++];
+    r->ring_off = ring_off;
+    r->src = src;
+    r->size = (UINT32)size;
+    r->key_va = key_va;
+    r->copy_sz = (UINT32)copy_sz;
+    r->quarter = quarter;
+    r->q_gen = q_gen;
+}
+
+/* Compare title memory with a snapshot, and (dst != NULL) copy it over the snapshot. False: the memory went away. */
+static bool xs_stage_compare_guarded(const BYTE *snap, const void *src, UINT32 size, BYTE *dst, bool *differs)
+{
+    volatile bool ok = true;
+    __TRY
+    {
+        if (dst) memcpy(dst, src, size);
+        else *differs = memcmp(snap, src, size) != 0;
+    }
+    __EXCEPT_PAGE_FAULT
+    {
+        ok = false;
+    }
+    __ENDTRY
+    return ok;
+}
+
+/* At ExecuteCommandLists: bring the record-time snapshots of these lists up to date with title memory. A snapshot is
+ * only rewritten while its ring quarter has the generation it was made in (else the bytes belong to another
+ * allocation now), and the dedup entry that names it is dropped, since its hash no longer describes the bytes. */
+void xs_stage_refresh_snapshots(struct xs_device *dev, struct xs_cmd_list *const *lists, UINT count)
+{
+    LONG refreshed = 0;
+    UINT i, j, w;
+
+    if (!dev || !lists || !xs_stage_refresh_enabled()) return;
+    for (i = 0; i < count; ++i)
+    {
+        const struct xs_cmd_list *cl = lists[i];
+        if (!cl) continue;
+        for (j = 0; j < cl->stg_count; ++j)
+        {
+            const struct xs_stg_rec *r = &cl->stg[j];
+            bool differs = false;
+            UINT32 cache_slot;
+            BYTE *snap;
+
+            if (r->quarter >= 4 || !dev->transient_ptr) continue;
+            snap = dev->transient_ptr + r->ring_off;
+            if (dev->transient_q_gen[r->quarter] != r->q_gen) continue;
+            if (!xs_stage_compare_guarded(snap, r->src, r->size, NULL, &differs) || !differs) continue;
+            xs_stage_lock(dev);
+            if (dev->transient_q_gen[r->quarter] == r->q_gen
+                    && xs_stage_compare_guarded(snap, r->src, r->size, snap, &differs))
+            {
+                cache_slot = (UINT32)((((r->key_va >> 6) ^ (r->key_va >> 16) ^ (r->copy_sz >> 4))
+                        & ((XS_STAGE_CACHE_SIZE / 4u) - 1u)) * 4u);
+                for (w = 0; w < 4u; ++w)
+                {
+                    struct xs_stage_cache_entry *ce = &dev->stage_cache[cache_slot + w];
+                    if (ce->host_va == dev->transient_gpu_va + r->ring_off) ce->quarter = 4;
+                }
+                xs_transient_touch(dev, r->quarter);
+                ++refreshed;
+            }
+            xs_stage_unlock(dev);
+        }
+    }
+    if (refreshed) InterlockedExchangeAdd(&dev->stage_n_refresh, refreshed);
 }
 
 /* XS_STAGE_CHECK: at submission, compare every staged snapshot recorded by these lists with the current title memory */
@@ -1477,11 +1559,12 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_devic
                     && ce->hash_lo == hash.lo && ce->hash_hi == hash.hi)
             {
                 D3D12_GPU_VIRTUAL_ADDRESS hit_va = ce->host_va;
+                UINT32 hit_quarter = ce->quarter, hit_gen = ce->wrap_gen;
                 xs_transient_touch(dev, ce->quarter);
                 ce->epoch = dev->stage_epoch;
                 xs_stage_unlock(dev);
                 InterlockedIncrement(&dev->stage_hits_hash);
-                xs_stage_note(hit_va - dev->transient_gpu_va, src_ptr, avail);
+                xs_stage_note(hit_va - dev->transient_gpu_va, src_ptr, avail, key_va, copy_sz, hit_quarter, hit_gen);
                 return hit_va;
             }
         }
@@ -1559,7 +1642,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_devic
         xs_stage_unlock(dev);
         InterlockedIncrement(&dev->stage_misses);
         __atomic_fetch_add(&dev->stage_miss_bytes, (LONG64)alloc_sz, __ATOMIC_SEQ_CST);
-        xs_stage_note(dst_off, src_ptr, avail);
+        xs_stage_note(dst_off, src_ptr, avail, key_va, copy_sz, q, q_gen);
         return out_va;
     }
 }
@@ -2980,7 +3063,7 @@ void xs_device_init_watch_scatter(struct xs_device *dev)
     struct xs_watch_scatter *scatter;
     HMODULE backend;
 
-    if (!option || strcmp(option, "1") || !(backend = GetModuleHandleW(L"wined3d.dll"))
+    if ((option && !strcmp(option, "0")) || !(backend = GetModuleHandleW(L"wined3d.dll"))
             || !(create_root = (void *)GetProcAddress(backend, "vkd3d_create_compute_root_signature"))
             || !(scatter = calloc(1, sizeof(*scatter))))
         return;
@@ -3333,6 +3416,7 @@ static void xs_mark_remapped_resource(struct xs_device *dev, struct xs_resource 
     xs_resource_mark_cpu_dirty(res);
     res->last_scan_ms = 0;
     res->last_change_ms = now_ms;
+    __atomic_store_n(&res->texture_upload_epoch, 0, __ATOMIC_RELEASE);
     if (res->is_raw_placed) xs_raw_enqueue_dirty_locked(dev, res);
 }
 
@@ -3695,7 +3779,7 @@ void xs_resource_track_static_upload(struct xs_resource *r)
         struct xs_resource **head;
         UINT64 range[2] = {(UINT_PTR)r->cpu_ptr, r->desc.Width};
 
-        if (watch && !strcmp(watch, "1") && call
+        if ((!watch || strcmp(watch, "0")) && call
                 && !call(GAMEOS_ENABLE_PRIVATE_WATCH, range, sizeof(range), NULL, 0))
         {
             r->static_upload_watch = true;
@@ -5819,7 +5903,7 @@ static bool append_watched_slices(struct xs_watched_item **arr, UINT32 *count, U
  * same transient GPU ring buffer as dynamic vertex/constant buffers; running ONE merged
  * GetWriteWatch(WRITE_WATCH_FLAG_RESET) per overlapping interval guarantees dirty pages are
  * dispatched to BOTH subsystems and never stolen by one from the other. */
-static void xs_enqueue_zero_buf(struct xs_device *dev, ID3D12Resource *host_res, UINT64 size)
+void xs_enqueue_zero_buf(struct xs_device *dev, ID3D12Resource *host_res, UINT64 size)
 {
     if (!dev || !host_res || !size) return;
     xs_dev_lock_enter(&dev->lock);
@@ -6591,7 +6675,11 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
         LONG64 query_ticks = 0, desc_ticks = 0, sorted;
         void *local_pages[2048];
         if (audit == -1) audit = XS_GETENV("XS_AUDIT_WATCH") != NULL;
-        if (batching == -1) batching = XS_GETENV("XS_BATCH_WATCH") != NULL;
+        if (batching == -1)
+        {
+            const char *option = XS_GETENV("XS_BATCH_WATCH");
+            batching = !option || strcmp(option, "0");
+        }
         use_batch = batching && query_ranges && sizeof(void *) == sizeof(UINT64);
         batch.completed = 0;
         if (use_prepared)
@@ -7640,6 +7728,8 @@ static UINT32 xs_record_texture_uploads(struct xs_device *dev, struct xs_texture
                 job->source->bands->capture_mask = job->source->bands->last_changed = 0;
             continue;
         }
+        if (!__atomic_load_n(&res->texture_upload_epoch, __ATOMIC_RELAXED))
+            __atomic_store_n(&res->texture_upload_epoch, UINT64_MAX, __ATOMIC_RELEASE);
         if (!batched)
         {
             D3D12_TEXTURE_COPY_LOCATION src = {.pResource = job->buffer,
@@ -7909,6 +7999,8 @@ static bool xs_process_placed_textures(struct xs_upload_recording *upload,
 
             row_size = xs_get_texture_upload_footprint(dev, &clean, &job);
             if (!job.bytes) continue;
+            if (!__atomic_load_n(&res->texture_upload_epoch, __ATOMIC_RELAXED))
+                __atomic_store_n(&res->texture_upload_epoch, UINT64_MAX, __ATOMIC_RELEASE);
             job.defer_checksum = texs[ti].defer_checksum;
             job.linear_copy = job.defer_checksum && row_size == clean.Width && job.rows == clean.Height
                     && job.footprint.Footprint.RowPitch == res->xg_linear_plane_pitch && job.bytes <= job.src_size;
@@ -8056,6 +8148,13 @@ void xs_device_retry_placed_textures(struct xs_device *dev, const struct xs_dirt
         if (res->is_raw_placed) xs_raw_enqueue_dirty_locked(dev, res);
     }
     LeaveCriticalSection(&dev->lock);
+}
+
+void xs_texture_publish_epoch(struct xs_resource *res, UINT64 epoch)
+{
+    if (res && epoch)
+        __atomic_compare_exchange_n(&res->texture_upload_epoch, &(UINT64){UINT64_MAX}, epoch,
+                false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
 }
 
 void xs_device_release_dirty_tex_refs(const struct xs_dirty_tex_item *texs, UINT32 count)
@@ -8926,7 +9025,7 @@ static HRESULT xs_alloc_compact_placed_buffer(struct xs_device *dev, struct xs_r
         const char *option = XS_GETENV("XS_COMPACT_PLACED_BUFFERS");
         HMODULE module = GetModuleHandleW(L"wined3d.dll");
 
-        if (option && !strcmp(option, "1") && module)
+        if ((!option || strcmp(option, "0")) && module)
         {
             prepare = (void *)GetProcAddress(module, "vkd3d_prepare_compact_buffer");
             bind = (void *)GetProcAddress(module, "vkd3d_bind_compact_buffer");

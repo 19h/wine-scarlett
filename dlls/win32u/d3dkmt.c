@@ -35,6 +35,7 @@
 #include <d3d10.h>
 #include <d3d11.h>
 #include <d3d12.h>
+#include <d3dkmdt.h>
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3dkmt);
 
@@ -863,6 +864,40 @@ NTSTATUS WINAPI NtGdiDdDDIQueryAdapterInfo( D3DKMT_QUERYADAPTERINFO *desc )
         memset( node, 0, desc->PrivateDriverDataSize );
         //NodeData.EngineType = DXGK_ENGINE_TYPE_3D
         node[1] = 1;
+        return STATUS_SUCCESS;
+    }
+    case KMTQAITYPE_WDDM_2_7_CAPS:
+    {
+        /* Host GPU drivers schedule submissions on the device, which is what
+         * Windows reports as hardware-accelerated GPU scheduling. NVIDIA
+         * Streamline requires it for DLSS frame generation. */
+        D3DKMT_WDDM_2_7_CAPS *caps = desc->pPrivateDriverData;
+        struct d3dkmt_adapter *adapter;
+
+        if (desc->PrivateDriverDataSize < sizeof(*caps))
+            return STATUS_INVALID_PARAMETER;
+        if (!(adapter = get_d3dkmt_adapter( desc->hAdapter )) || !adapter->physical_device)
+            return STATUS_NOT_IMPLEMENTED;
+
+        caps->Value = 0;
+        caps->HwSchSupported = 1;
+        caps->HwSchEnabled = 1;
+        caps->HwSchEnabledByDefault = 1;
+        return STATUS_SUCCESS;
+    }
+    case KMTQAITYPE_WDDM_2_9_CAPS:
+    {
+        D3DKMT_WDDM_2_9_CAPS *caps = desc->pPrivateDriverData;
+        struct d3dkmt_adapter *adapter;
+
+        if (desc->PrivateDriverDataSize < sizeof(*caps))
+            return STATUS_INVALID_PARAMETER;
+        if (!(adapter = get_d3dkmt_adapter( desc->hAdapter )) || !adapter->physical_device)
+            return STATUS_NOT_IMPLEMENTED;
+
+        caps->Value = 0;
+        caps->HwSchSupportState = DXGK_FEATURE_SUPPORT_STABLE;
+        caps->HwSchEnabled = 1;
         return STATUS_SUCCESS;
     }
     default:

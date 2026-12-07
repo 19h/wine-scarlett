@@ -78,7 +78,7 @@ int main(int argc, char **argv)
     METHOD(device, 46, srv_fn)(device, NULL, &srv, handle);
     views[1] = heap->entries[1].res;
     EXPECT(views[0] && views[1] && views[0] != views[1]);
-    EXPECT(views[0]->static_upload_watch == (watch && !strcmp(watch, "1")));
+    EXPECT(views[0]->static_upload_watch == (!watch || strcmp(watch, "0")));
     EXPECT(views[1]->static_upload_watch == views[0]->static_upload_watch);
 
     for (pass = 1; pass <= submissions; ++pass)

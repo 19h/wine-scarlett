@@ -378,6 +378,15 @@ configuration as the game.
 | `XS_FUSE_INDIRECT_INITIALIZER=1` | Fuse single-record indirect argument clamping and the exact archived `CS_BatchCullInitArgs_1a720ef8_Wrapped` initializer for paged UAVs. The helper uses the GPU's current storage view. Views above 32 KiB and strides outside 16–1,024 bytes in 16-byte multiples use the original dispatch with normalized arguments. | `Recorded bounded indirect initializer` with `WINEDEBUG=+d3d12_xs` |
 | `XS_COALESCE_ORDER_POINTS=1` | Let the shared host queue batch deferred lists, signals and label writes within `XS_COALESCE_MS` (4 ms by default). Present drains its dependencies. | `FRAME_T uploads`, `sig_held`, and `still` |
 
+Since 2026-12-07 these are on by default and `=0` turns one off:
+`XS_WIDE_BUFFER_SRV`, `XS_RAW_WINDOW_SRV`, `XS_RAW_WINDOW_VECTOR_META`,
+`XS_BUFFER_EXEC_GUARD`, `XS_STATIC_PRIVATE_WATCH`, `XS_WATCH_SCATTER`,
+`XS_VOLATILE_BUFFER_CLEAR`, `XS_FUSE_INDIRECT_INITIALIZER`,
+`XS_COALESCE_ORDER_POINTS`, and outside this table `XS_BATCH_WATCH`,
+`XS_COMPACT_PLACED_BUFFERS`, `XS_COMPUTE_BATCH`, `XS_EI_BATCH`, `XS_EI_MERGE`
+and `XS_DIRECT_PRESENT`. Any other value keeps a switch on. The remaining rows
+stay opt-in with `=1`; `XS_SPARSE_BUFFERS` removed the device in the title.
+
 Use independent runs with each switch toggled and a shared warmed cache to
 compare upload and present time, frame-time percentiles and captured output.
 The [backport validation record](victory-backport-validation.md) lists the
@@ -458,6 +467,16 @@ XS_GPU_DETILE=1 "$wine_build/wine" "$scene/detile-parity.exe" 28 0x119 0
 XS_GPU_DETILE=1 XS_TEST_DETILE_RETRY=1 \
     "$wine_build/wine" "$scene/detile-parity.exe" 28 0x105 0
 ```
+
+`texture-publication-parity.c` checks the experimental compatible-texture
+publication guard (`XS_TEXTURE_PUBLISH_HOLD=1`). A replacement immutable
+texture records its upload epoch; the previous native view and its resource
+stay in place while that copy is queued and all earlier submissions complete.
+The test drives unsafe replacements through table binding and
+`CopyDescriptorsSimple`, then changes one to ready and checks promotion through
+the same token. Build it like the detile fixture and run with `0` for immediate
+behavior or `0 --hold` for the guard. The lifecycle test does not replace
+image-content validation or occupied-creation coverage.
 
 `xs-texture-srv-cache-parity.c` creates SRVs through the Scarlett device
 and verifies the resulting host descriptors through fenced shader readback.

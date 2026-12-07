@@ -314,50 +314,131 @@ static void write_file_once(const char *path, const void *data, SIZE_T size)
     CloseHandle(f);
 }
 
-void xs_capture_used_compute(struct xs_pso *p)
+static void capture_one_blob(const char *dir, const void *data, SIZE_T size, char hex[65])
 {
-    const struct xs_root_sig *rs = p->rs;
-    char hex[65], path[MAX_PATH], line[256];
-    const char *dir;
-    DWORD written;
+    char path[MAX_PATH];
+
+    hex[0] = 0;
+    if (!data || !size) return;
+    xs_sha256_hex(data, size, hex);
+    snprintf(path, sizeof(path), "%s\\blobs\\%s.bin", dir, hex);
+    write_file_once(path, data, size);
+}
+
+static void capture_append_line(const char *path, const char *line, int len)
+{
     HANDLE f;
-    int len;
+    DWORD written;
 
-    if (!p->dev->capture_used_compute || InterlockedCompareExchange(&p->used_compute_captured, 0, 0)) return;
-    dir = XS_GETENV("XS_CORPUS_DIR");
-    if (!dir || !*dir || strlen(dir) + 77 >= sizeof(path)
-            || !p->cs.data || !p->cs.size || InterlockedCompareExchange(&p->used_compute_captured, 1, 0))
+    f = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE)
+    {
+        WARN("Could not open capture manifest %s.\n", debugstr_a(path));
         return;
+    }
+    if (!WriteFile(f, line, len, &written, NULL) || written != (DWORD)len)
+        WARN("Could not write capture record to %s.\n", debugstr_a(path));
+    CloseHandle(f);
+}
 
-    xs_sha256_hex(p->cs.data, p->cs.size, hex);
-    len = snprintf(line, sizeof(line),
-            "{\"sha256\":\"%s\",\"rs\":\"%016I64x\",\"node_mask\":%u,\"flags\":%u,\"has_root\":%s}\n",
-            hex, rs ? rs->blob_hash : 0ull, p->cmp_desc.NodeMask, (UINT)p->cmp_desc.Flags, rs ? "true" : "false");
-    if (len <= 0 || len >= sizeof(line)) return;
+static void capture_prepare_dirs(const char *dir)
+{
+    char path[MAX_PATH];
 
-    EnterCriticalSection(&report_cs);
     CreateDirectoryA(dir, NULL);
     snprintf(path, sizeof(path), "%s\\blobs", dir);
     CreateDirectoryA(path, NULL);
-    snprintf(path, sizeof(path), "%s\\blobs\\%s.bin", dir, hex);
-    write_file_once(path, p->cs.data, p->cs.size);
+    snprintf(path, sizeof(path), "%s\\rs", dir);
+    CreateDirectoryA(path, NULL);
+    snprintf(path, sizeof(path), "%s\\state", dir);
+    CreateDirectoryA(path, NULL);
+}
+
+/* XS_CORPUS_DIR: record a compute or mesh pipeline the worker actually builds.
+ * used-pso.jsonl is the replay manifest. used-compute.jsonl stays the compute subset. */
+void xs_capture_observed_pso(struct xs_pso *p)
+{
+    const struct xs_root_sig *rs;
+    struct xs_observed_gfx_state state;
+    char cs_hex[65], ms_hex[65], ps_hex[65], state_hex[65], path[MAX_PATH], line[640];
+    const char *dir;
+    int len;
+
+    if (!p || !p->dev || !p->dev->capture_used_compute) return;
+    if (!p->is_compute && !p->is_mesh) return;
+    dir = XS_GETENV("XS_CORPUS_DIR");
+    if (!dir || !*dir || strlen(dir) + 80 >= sizeof(path)) return;
+    if (p->is_compute && (!p->cs.data || !p->cs.size)) return;
+    if (p->is_mesh && (!p->ms.data || !p->ms.size)) return;
+    if (InterlockedCompareExchange(&p->used_compute_captured, 1, 0)) return;
+
+    rs = p->rs;
+    EnterCriticalSection(&report_cs);
+    capture_prepare_dirs(dir);
     if (rs && rs->orig_blob && rs->orig_blob_size)
     {
-        snprintf(path, sizeof(path), "%s\\rs", dir);
-        CreateDirectoryA(path, NULL);
         snprintf(path, sizeof(path), "%s\\rs\\%016I64x.bin", dir, rs->blob_hash);
         write_file_once(path, rs->orig_blob, rs->orig_blob_size);
     }
-    snprintf(path, sizeof(path), "%s\\used-compute.jsonl", dir);
-    f = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, 0, NULL);
-    if (f != INVALID_HANDLE_VALUE)
+    if (p->is_compute)
     {
-        if (!WriteFile(f, line, len, &written, NULL) || written != len)
-            WARN("Could not write used-compute record to %s.\n", debugstr_a(path));
-        CloseHandle(f);
+        capture_one_blob(dir, p->cs.data, p->cs.size, cs_hex);
+        len = snprintf(line, sizeof(line),
+                "{\"sha256\":\"%s\",\"rs\":\"%016I64x\",\"node_mask\":%u,\"flags\":%u,\"has_root\":%s}\n",
+                cs_hex, rs ? rs->blob_hash : 0ull, p->cmp_desc.NodeMask, (UINT)p->cmp_desc.Flags,
+                rs ? "true" : "false");
+        if (len > 0 && len < (int)sizeof(line))
+        {
+            snprintf(path, sizeof(path), "%s\\used-compute.jsonl", dir);
+            capture_append_line(path, line, len);
+        }
+        len = snprintf(line, sizeof(line),
+                "{\"kind\":\"cs\",\"cs\":\"%s\",\"rs\":\"%016I64x\",\"node_mask\":%u,\"flags\":%u,"
+                "\"has_root\":%s,\"replay\":true}\n",
+                cs_hex, rs ? rs->blob_hash : 0ull, p->cmp_desc.NodeMask, (UINT)p->cmp_desc.Flags,
+                rs ? "true" : "false");
     }
-    else WARN("Could not open used-compute manifest %s.\n", debugstr_a(path));
+    else
+    {
+        BOOL replay = p->num_input_elems == 0;
+        capture_one_blob(dir, p->ms.data, p->ms.size, ms_hex);
+        capture_one_blob(dir, p->ps.data, p->ps.size, ps_hex);
+        memset(&state, 0, sizeof(state));
+        state.version = XS_OBSERVED_GFX_VERSION;
+        state.depth_bounds = p->depth_bounds_enable ? 1u : 0u;
+        state.sample_mask = p->gfx_desc.SampleMask;
+        state.num_render_targets = p->gfx_desc.NumRenderTargets;
+        state.ib_strip_cut = (UINT32)p->gfx_desc.IBStripCutValue;
+        state.topology = (UINT32)p->gfx_desc.PrimitiveTopologyType;
+        state.dsv_format = (UINT32)p->gfx_desc.DSVFormat;
+        state.sample_count = p->gfx_desc.SampleDesc.Count;
+        state.sample_quality = p->gfx_desc.SampleDesc.Quality;
+        state.node_mask = p->gfx_desc.NodeMask;
+        state.flags = (UINT32)p->gfx_desc.Flags;
+        memcpy(state.rtv_formats, p->gfx_desc.RTVFormats, sizeof(state.rtv_formats));
+        state.blend = p->gfx_desc.BlendState;
+        state.rasterizer = p->gfx_desc.RasterizerState;
+        state.depth = p->gfx_desc.DepthStencilState;
+        xs_sha256_hex(&state, sizeof(state), state_hex);
+        snprintf(path, sizeof(path), "%s\\state\\%s.bin", dir, state_hex);
+        write_file_once(path, &state, sizeof(state));
+        len = snprintf(line, sizeof(line),
+                "{\"kind\":\"mesh\",\"ms\":\"%s\",\"ps\":\"%s\",\"rs\":\"%016I64x\",\"state\":\"%s\","
+                "\"has_root\":%s,\"input_elems\":%u,\"replay\":%s}\n",
+                ms_hex, ps_hex, rs ? rs->blob_hash : 0ull, state_hex,
+                rs ? "true" : "false", p->num_input_elems, replay ? "true" : "false");
+    }
+    if (len > 0 && len < (int)sizeof(line))
+    {
+        snprintf(path, sizeof(path), "%s\\used-pso.jsonl", dir);
+        capture_append_line(path, line, len);
+    }
     LeaveCriticalSection(&report_cs);
+}
+
+void xs_capture_used_compute(struct xs_pso *p)
+{
+    xs_capture_observed_pso(p);
 }
 
 /* XS_CORPUS_DIR=<dir>: capture every distinct (shader blob, stage, a8 mask, root signature) so the

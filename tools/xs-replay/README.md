@@ -474,6 +474,16 @@ for watch in 0 1; do
 done
 ```
 
+`uav-dword-upload-parity.c` writes one dword of a placed UAV buffer on the host
+GPU only, then changes a neighbouring dword in title memory. The next
+submission must upload the CPU dword and keep the GPU dword: the upload diff
+compares title memory with a shadow that never sees GPU writes, so a 64-byte
+block upload put stale title bytes over the GPU's value.
+`XS_UAV_DWORD_UPLOAD=0` restores block uploads and shows the clobber. Build it
+like the fixture above. The software runner's native-only `wined3d` override
+refuses a Wine-builtin PE, so pass a test copy whose DOS-stub builtin marker is
+changed, and the current `ntdll.so` through `XS_FIXTURE_NTDLL`.
+
 The detile parity fixture stages a guest-swizzled texture through the ordinary
 upload queue and compares each payload byte of the GPU readback with the
 original linear texture. Build it against the same Wine tree as the DLLs.

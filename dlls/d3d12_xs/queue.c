@@ -1548,29 +1548,38 @@ static bool xs_wait_read(struct xs_device *dev, const struct xs_gpu_wait *w, UIN
     return ok;
 }
 
-/* Will a piece that is already on the host queue write a value the wait accepts? */
-static bool xs_wait_in_flight(struct xs_device *dev, const struct xs_gpu_wait *w)
+/* The value the last label write already on the shared host queue leaves at the wait's address. A piece released
+ * now runs after every one of those writes, so that value, not title memory (which receives them only at
+ * completion), is what the console's wait would see: a reset the title queued for this frame must hold the wait
+ * even while memory still shows last frame's value. Batches on the shared queue are ordered by submit epoch. */
+static bool xs_wait_pending_value(struct xs_device *dev, const struct xs_gpu_wait *w, UINT64 *out)
 {
     LONG qi, nq = dev->epoch_queue_count < (LONG)ARRAY_SIZE(dev->epoch_queues) ? dev->epoch_queue_count
             : (LONG)ARRAY_SIZE(dev->epoch_queues);
+    UINT64 best_epoch = 0;
     bool found = false;
-    for (qi = 0; qi < nq && !found; ++qi)
+    for (qi = 0; qi < nq; ++qi)
     {
         struct xs_cmd_queue *q = dev->epoch_queues[qi];
         UINT32 b, i;
         if (!q || !q->shares_host_queue) continue;
         EnterCriticalSection(&q->dw_lock);
-        for (b = 0; b < q->dw_batch_count && !found; ++b)
+        for (b = 0; b < q->dw_batch_count; ++b)
         {
-            const struct xs_dwrite *d = q->dw_batches[b].w;
-            for (i = 0; i < q->dw_batches[b].n && !found; ++i)
+            const struct xs_dwrite_batch *batch = &q->dw_batches[b];
+            const struct xs_dwrite *d = batch->w;
+            UINT64 epoch = batch->epoch_fence ? batch->fence_value : 0;
+            if (found && epoch < best_epoch) continue;
+            for (i = 0; i < batch->n; ++i)
             {
                 UINT64 v;
                 if (d[i].kind) continue;
                 if (d[i].va == w->va && d[i].size >= w->size) v = d[i].val;
                 else if (d[i].size == 8 && w->size == 4 && d[i].va + 4 == w->va) v = d[i].val >> 32;
                 else continue;
-                if (xs_wait_cmp(v, w)) found = true;
+                *out = v;
+                best_epoch = epoch;
+                found = true;
             }
         }
         LeaveCriticalSection(&q->dw_lock);
@@ -1581,13 +1590,36 @@ static bool xs_wait_in_flight(struct xs_device *dev, const struct xs_gpu_wait *w
 /* 0: some wait does not hold; 1: all hold in memory (or there are none); 2: all hold, some through a write in flight */
 static int xs_waits_met(struct xs_device *dev, const struct xs_gpu_wait *w, UINT32 n)
 {
+    /* XS_WAIT_PENDING=0: the previous order (title memory first, a write in flight only to accept) as a control */
+    static int pending_first = -1;
     int how = 1;
     UINT32 i;
+    if (pending_first < 0)
+    {
+        const char *e = XS_GETENV("XS_WAIT_PENDING");
+        pending_first = !e || strcmp(e, "0");
+    }
     for (i = 0; i < n; ++i)
     {
         UINT64 v;
-        if (!w[i].va || !xs_wait_read(dev, &w[i], &v) || xs_wait_cmp(v, &w[i])) continue;
-        if (!xs_wait_in_flight(dev, &w[i])) return 0;
+        if (!w[i].va) continue;
+        if (pending_first && xs_wait_pending_value(dev, &w[i], &v))
+        {
+            if (!xs_wait_cmp(v, &w[i]))
+            {
+                static LONG logged;
+                UINT64 mem;
+                /* the case the memory-first order released early */
+                if (xs_wait_read(dev, &w[i], &mem) && xs_wait_cmp(mem, &w[i]) && InterlockedIncrement(&logged) <= 50)
+                    WARN("WAIT_PENDING_HOLD f=%I64u va=%#I64x func=%u ref=%#I64x mask=%#I64x memory=%#I64x pending=%#I64x\n",
+                            dev->dbg_present_count, w[i].va, w[i].func, w[i].ref, w[i].mask, mem, v);
+                return 0;
+            }
+            how = 2;
+            continue;
+        }
+        if (!xs_wait_read(dev, &w[i], &v) || xs_wait_cmp(v, &w[i])) continue;
+        if (pending_first || !xs_wait_pending_value(dev, &w[i], &v) || !xs_wait_cmp(v, &w[i])) return 0;
         how = 2;
     }
     return how;

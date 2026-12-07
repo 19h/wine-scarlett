@@ -1327,6 +1327,28 @@ static inline UINT32 xs_blob_tag(const struct xs_shader_blob *b)
     return ((UINT32)p[4] << 24) | ((UINT32)p[5] << 16) | ((UINT32)p[6] << 8) | p[7];
 }
 
+/* POD graphics state saved with an observed mesh pipeline. Shaders and the root
+ * signature live beside it. Version 1 has no input layout and no stream output. */
+#define XS_OBSERVED_GFX_VERSION 1u
+struct xs_observed_gfx_state
+{
+    UINT32 version;
+    UINT32 depth_bounds;
+    UINT32 sample_mask;
+    UINT32 num_render_targets;
+    UINT32 ib_strip_cut;
+    UINT32 topology;
+    UINT32 dsv_format;
+    UINT32 sample_count;
+    UINT32 sample_quality;
+    UINT32 node_mask;
+    UINT32 flags;
+    UINT32 rtv_formats[8];
+    D3D12_BLEND_DESC blend;
+    D3D12_RASTERIZER_DESC rasterizer;
+    D3D12_DEPTH_STENCIL_DESC depth;
+};
+
 struct xs_pso
 {
     struct xs_unknown_hdr            hdr;            /* +0x00 */

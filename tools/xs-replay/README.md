@@ -359,6 +359,30 @@ mask and flags. Repeat `--only SHA256_PREFIX` to warm a selected group before
 processing the full capture. Run it on the target GPU and driver with the same Wine
 configuration as the game.
 
+The same `XS_CORPUS_DIR` capture also writes `used-pso.jsonl` for every compute
+or mesh pipeline the compile worker starts, including one the draw stops waiting
+for. Each record points at the shader blobs, the root-signature blob, and, for
+mesh, a `state/<sha256>.bin` graphics description. A mesh pipeline with an input
+layout is dumped and marked `replay:false`; the helper does not guess those
+elements. Build `warm-observed.c` the same way as `warm-compute.c` and replay
+the dump into a pipeline cache:
+
+```sh
+x86_64-w64-mingw32-gcc -D_UCRT -D__WINESRC__ -D__WINE_PE_BUILD \
+    -mlong-double-64 -mcx16 -I"$wine_build/include" -I"$wine_src/include" \
+    -I"$wine_src/include/msvcrt" -I"$wine_src/dlls/d3d12_xs" \
+    "$wine_src/tools/xs-replay/warm-observed.c" -lucrtbase -o "$scene/warm-observed.exe"
+
+python3 tools/xs-replay/prewarm-observed.py \
+    --wine "$wine_build/wine" --warmer "$scene/warm-observed.exe" \
+    --cache "$scene/wine-pipelines.cache" "$scene/used-pso-corpus"
+```
+
+`--tag ef64f7ce` limits the replay to a container whose bytes 4–7 match that
+tag, which is the `h0=` value in `PSO_SLOW`. Repeat the option to name several.
+Launch the game with `XS_VK_PIPELINE_CACHE=1` and `XS_VK_PIPELINE_CACHE_PATH`
+pointing at the cache this wrote, and leave `XS_CORPUS_DIR` unset while measuring.
+
 ### Rendering performance trials
 
 | Environment | Scope | Frame log counter |

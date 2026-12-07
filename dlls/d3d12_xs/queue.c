@@ -2834,8 +2834,11 @@ done:
 #define XS_OVERLAY_SCALE  3
 #define XS_OVERLAY_CHARS  84
 #define XS_OVERLAY_WIDTH  1536   /* 4-byte pixels: a 6144-byte row is already 256-byte aligned */
-#define XS_OVERLAY_HEIGHT 40
-#define XS_OVERLAY_MARGIN 16
+#define XS_OVERLAY_HEIGHT 76
+#define XS_OVERLAY_MARGIN 24
+#define XS_OVERLAY_BAR_Y  58
+#define XS_OVERLAY_BAR_H  12
+#define XS_OVERLAY_LINGER_MS 5000
 
 static bool xs_pso_overlay_enabled(void)
 {
@@ -2869,10 +2872,41 @@ static const BYTE xs_overlay_glyphs[][7] =
 };
 C_ASSERT(ARRAY_SIZE(xs_overlay_glyphs) == sizeof(xs_overlay_charset) - 1);
 
-static void xs_overlay_render_text(BYTE *pixels, const char *text)
+/* One class on the bar. The track is the same hue, dimmed, and the bright part is how much of
+ * that class is finished. Green keeps its channel under an RGBA/BGRA swap; the others stay
+ * distinct from it and from each other either way. */
+static void xs_overlay_segment(BYTE *pixels, UINT32 x0, UINT32 x1, LONG finished, LONG queued,
+        BYTE r, BYTE g, BYTE b)
 {
-    const UINT32 pitch = XS_OVERLAY_WIDTH * 4, top = (XS_OVERLAY_HEIGHT - 7 * XS_OVERLAY_SCALE) / 2;
-    UINT32 i, row, col, x, y;
+    const UINT32 pitch = XS_OVERLAY_WIDTH * 4;
+    UINT32 x, y, fill, y0 = XS_OVERLAY_BAR_Y, y1 = XS_OVERLAY_BAR_Y + XS_OVERLAY_BAR_H;
+    BYTE tr = r / 5, tg = g / 5, tb = b / 5;
+
+    if (x1 > XS_OVERLAY_WIDTH) x1 = XS_OVERLAY_WIDTH;
+    if (y1 > XS_OVERLAY_HEIGHT) y1 = XS_OVERLAY_HEIGHT;
+    if (x0 >= x1) return;
+    for (y = y0; y < y1; ++y)
+        for (x = x0; x < x1; ++x)
+        {
+            BYTE *p = pixels + y * pitch + x * 4;
+            p[0] = tr; p[1] = tg; p[2] = tb; p[3] = 0xff;
+        }
+    if (queued <= 0 || finished <= 0) return;
+    if (finished > queued) finished = queued;
+    fill = x0 + (UINT32)(((UINT64)(x1 - x0) * (UINT64)finished) / (UINT64)queued);
+    if (fill <= x0) return;
+    for (y = y0; y < y1; ++y)
+        for (x = x0; x < fill; ++x)
+        {
+            BYTE *p = pixels + y * pitch + x * 4;
+            p[0] = r; p[1] = g; p[2] = b; p[3] = 0xff;
+        }
+}
+
+static void xs_overlay_clear(BYTE *pixels)
+{
+    const UINT32 pitch = XS_OVERLAY_WIDTH * 4;
+    UINT32 x, y;
 
     for (y = 0; y < XS_OVERLAY_HEIGHT; ++y)
         for (x = 0; x < XS_OVERLAY_WIDTH; ++x)
@@ -2881,19 +2915,28 @@ static void xs_overlay_render_text(BYTE *pixels, const char *text)
             p[0] = p[1] = p[2] = 0;
             p[3] = 0xff;
         }
-    for (i = 0; text[i] && i < XS_OVERLAY_CHARS; ++i)
+}
+
+static void xs_overlay_render_text(BYTE *pixels, UINT32 top, UINT32 scale, const char *text)
+{
+    const UINT32 pitch = XS_OVERLAY_WIDTH * 4;
+    UINT32 i, row, col, y, limit;
+
+    if (!scale) scale = 1;
+    limit = (XS_OVERLAY_WIDTH - 12) / (6 * scale);
+    for (i = 0; text[i] && i < limit; ++i)
     {
         const char *found = strchr(xs_overlay_charset, text[i]);
-        const UINT32 left = 6 + i * 6 * XS_OVERLAY_SCALE;
+        const UINT32 left = 6 + i * 6 * scale;
 
         if (text[i] == ' ' || !found) continue;
         for (row = 0; row < 7; ++row)
             for (col = 0; col < 5; ++col)
             {
                 if (!(xs_overlay_glyphs[found - xs_overlay_charset][row] & (0x10 >> col))) continue;
-                for (y = 0; y < XS_OVERLAY_SCALE; ++y)
-                    memset(pixels + (top + row * XS_OVERLAY_SCALE + y) * pitch
-                            + (left + col * XS_OVERLAY_SCALE) * 4, 0xff, XS_OVERLAY_SCALE * 4);
+                for (y = 0; y < scale; ++y)
+                    memset(pixels + (top + row * scale + y) * pitch
+                            + (left + col * scale) * 4, 0xff, scale * 4);
             }
     }
 }
@@ -2908,7 +2951,19 @@ static void xs_pso_overlay_record_locked(struct xs_cmd_queue *q, UINT bb_idx, ID
     D3D12_RESOURCE_DESC desc = {0};
     D3D12_BOX box = {0, 0, 0, XS_OVERLAY_WIDTH, XS_OVERLAY_HEIGHT, 1};
     const volatile LONG *done = q->dev->precompile_done, *enq = q->dev->precompile_enq;
-    char text[XS_OVERLAY_CHARS + 32];
+    char title[64], detail[160];
+    LONG made = 0, total = 0, i;
+    UINT32 seg, gap, x, nseg;
+    ULONGLONG now;
+    static ULONGLONG linger_until;
+    static const BYTE seg_rgb[5][3] = {
+        {255, 255, 255}, /* screen: small, urgent */
+        {168, 168, 168}, /* world */
+        {255, 72, 72},   /* heavy */
+        {255, 196, 32},  /* giant */
+        {48, 210, 64},   /* precompile, mesh and compute */
+    };
+    LONG seg_done[5], seg_enq[5];
 
     if (sc_fmt != DXGI_FORMAT_R8G8B8A8_UNORM && sc_fmt != DXGI_FORMAT_B8G8R8A8_UNORM) return;
     if (q->sc_width < XS_OVERLAY_MARGIN + XS_OVERLAY_WIDTH || q->sc_height < XS_OVERLAY_MARGIN + XS_OVERLAY_HEIGHT)
@@ -2933,10 +2988,43 @@ static void xs_pso_overlay_record_locked(struct xs_cmd_queue *q, UINT bb_idx, ID
         }
     }
 
-    snprintf(text, sizeof(text), "PSO SCR %ld/%ld WORLD %ld/%ld HEAVY %ld/%ld GIANT %ld/%ld PRE %ld/%ld DROP %ld",
+    for (i = 0; i < 6; ++i)
+    {
+        made += done[i];
+        total += enq[i];
+    }
+    now = GetTickCount64();
+    /* Stay up after the queue drains so the finished small/heavy/giant counts can be read. */
+    if (total > made || q->overlay_drops > 0)
+        linger_until = now + XS_OVERLAY_LINGER_MS;
+    else if (!linger_until || now >= linger_until)
+        return;
+    snprintf(title, sizeof(title), "COMPILING %ld/%ld", (long)made, (long)total);
+    snprintf(detail, sizeof(detail),
+            "SCR %ld/%ld WORLD %ld/%ld HEAVY %ld/%ld GIANT %ld/%ld PRE %ld/%ld DROP %ld",
             done[0], enq[0], done[1], enq[1], done[4], enq[4], done[5], enq[5],
             done[2] + done[3], enq[2] + enq[3], (long)q->overlay_drops);
-    xs_overlay_render_text(q->overlay_data[bb_idx], text);
+    seg_done[0] = done[0]; seg_enq[0] = enq[0];
+    seg_done[1] = done[1]; seg_enq[1] = enq[1];
+    seg_done[2] = done[4]; seg_enq[2] = enq[4];
+    seg_done[3] = done[5]; seg_enq[3] = enq[5];
+    seg_done[4] = done[2] + done[3]; seg_enq[4] = enq[2] + enq[3];
+    xs_overlay_clear(q->overlay_data[bb_idx]);
+    xs_overlay_render_text(q->overlay_data[bb_idx], 4, XS_OVERLAY_SCALE, title);
+    xs_overlay_render_text(q->overlay_data[bb_idx], 30, 2, detail);
+    /* Five equal slots, same order as the line above: screen, world, heavy, giant, precompile.
+     * Width is the class, not the count, so one giant is not a pixel beside thousands of screen shaders.
+     * The bright fraction of a slot is how many of that class are finished. */
+    nseg = 5;
+    gap = 6;
+    seg = (XS_OVERLAY_WIDTH - 16 - gap * (nseg - 1)) / nseg;
+    x = 8;
+    for (i = 0; i < (LONG)nseg; ++i)
+    {
+        xs_overlay_segment(q->overlay_data[bb_idx], x, x + seg, seg_done[i], seg_enq[i],
+                seg_rgb[i][0], seg_rgb[i][1], seg_rgb[i][2]);
+        x += seg + gap;
+    }
 
     dst.pResource = bb;
     dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;

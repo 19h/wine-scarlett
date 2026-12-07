@@ -14213,6 +14213,9 @@ static void seed_stage_and_abi(struct spv_ctx *c)
     {
         c->var_gl_position = add_global_var(c, c->t_ptr_out_v4f32, SpvStorageClassOutput);
         add_decor1(c, c->var_gl_position, SpvDecorationBuiltIn, SpvBuiltInPosition);
+        /* The console runs the same instructions for a position in every pass, so a depth prepass and a later
+         * EQUAL-tested pass agree bit for bit; the host compiler may schedule the two pipelines differently. */
+        add_decor(c, c->var_gl_position, SpvDecorationInvariant);
         declare_vs_distance_outputs(c);
 
         /* VertexIndex -> v0, InstanceIndex -> v3 */
@@ -14643,6 +14646,11 @@ static void seed_stage_and_abi(struct spv_ctx *c)
         spv_put(&c->sec_types, t_pv_st); spv_put(&c->sec_types, c->t_v4f32);
         add_decor(c, t_pv_st, SpvDecorationBlock);
         add_mem_decor1(c, t_pv_st, 0, SpvDecorationBuiltIn, SpvBuiltInPosition);
+        /* invariant position across pipelines, as for vertex shaders */
+        spv_op(&c->sec_decor, SpvOpMemberDecorate, 4);
+        spv_put(&c->sec_decor, t_pv_st);
+        spv_put(&c->sec_decor, 0);
+        spv_put(&c->sec_decor, SpvDecorationInvariant);
 
         t_pv_arr = alloc_id(c);
         spv_op(&c->sec_types, SpvOpTypeArray, 4);

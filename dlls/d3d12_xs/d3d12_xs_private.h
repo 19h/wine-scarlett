@@ -638,6 +638,7 @@ struct xs_desc_token
 struct xs_retired_host_res
 {
     ID3D12Resource *res;
+    IUnknown       *obj;    /* another host object (a pipeline) released after the same GPU-safe point */
     struct xs_sparse_view *sparse;
     bool            unmap;
     bool            is_pooled;
@@ -1855,6 +1856,7 @@ void xs_device_stop_host_sweep(struct xs_device *dev);
 void xs_device_stop_scheduler(struct xs_device *dev);
 void xs_device_mark_va_range_dirty(struct xs_device *dev, UINT64 dst_va, UINT64 len_bytes);
 void xs_device_retire_host_res(struct xs_device *dev, ID3D12Resource *res);
+void xs_device_retire_host_object(struct xs_device *dev, IUnknown *obj);
 void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all);
 void xs_device_destroy_mem_pools(struct xs_device *dev);
 HRESULT xs_heap_create(struct xs_device *dev, const D3D12_HEAP_DESC *desc, REFIID riid, void **out);

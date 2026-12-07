@@ -8918,18 +8918,19 @@ static bool xs_retired_in_order(const struct xs_retired_host_res *prev, const st
             && prev->retire_frame <= next->retire_frame;
 }
 
-static void xs_device_defer_release_host_res_ex(struct xs_device *dev, ID3D12Resource *res, bool unmap,
+static void xs_device_defer_release_host_ex(struct xs_device *dev, ID3D12Resource *res, IUnknown *obj, bool unmap,
         bool is_pooled, UINT8 pool_idx, UINT32 pool_block, UINT64 pool_off, UINT64 pool_size,
         struct xs_sparse_view *sparse)
 {
     struct xs_retired_host_res *entry, *arr;
     UINT32 nc, tail;
 
-    if (!res) return;
+    if (!res && !obj) return;
     if (!dev)
     {
-        if (unmap) ID3D12Resource_Unmap(res, 0, NULL);
-        ID3D12Resource_Release(res);
+        if (res && unmap) ID3D12Resource_Unmap(res, 0, NULL);
+        if (res) ID3D12Resource_Release(res);
+        if (obj) IUnknown_Release(obj);
         return;
     }
 
@@ -8961,6 +8962,8 @@ static void xs_device_defer_release_host_res_ex(struct xs_device *dev, ID3D12Res
         {
             LeaveCriticalSection(&dev->lock);
             if (sparse) return; /* XS still owns the detached view until device teardown. */
+            /* Out of memory for the queue: keep a pipeline alive (a leak) rather than free code the GPU runs. */
+            if (obj) return;
             if (unmap) ID3D12Resource_Unmap(res, 0, NULL);
             ID3D12Resource_Release(res);
             if (is_pooled) xs_pool_free_slice(dev, pool_idx, pool_block, pool_off, pool_size);
@@ -8968,7 +8971,7 @@ static void xs_device_defer_release_host_res_ex(struct xs_device *dev, ID3D12Res
         }
     }
     entry = &dev->retired_res[tail];
-    *entry = (struct xs_retired_host_res){.res = res, .sparse = sparse, .unmap = unmap,
+    *entry = (struct xs_retired_host_res){.res = res, .obj = obj, .sparse = sparse, .unmap = unmap,
             .is_pooled = is_pooled, .pool_idx = pool_idx, .pool_block = pool_block,
             .pool_off = pool_off, .pool_size = pool_size, .retire_ms = GetTickCount64(),
             .retire_frame = dev->dbg_present_count, .retire_epoch = (UINT64)dev->submit_epoch};
@@ -8976,6 +8979,15 @@ static void xs_device_defer_release_host_res_ex(struct xs_device *dev, ID3D12Res
         dev->retired_unordered = true;
     dev->retired_count++;
     LeaveCriticalSection(&dev->lock);
+}
+
+static void xs_device_defer_release_host_res_ex(struct xs_device *dev, ID3D12Resource *res, bool unmap,
+        bool is_pooled, UINT8 pool_idx, UINT32 pool_block, UINT64 pool_off, UINT64 pool_size,
+        struct xs_sparse_view *sparse)
+{
+    if (!res) return;
+    xs_device_defer_release_host_ex(dev, res, NULL, unmap, is_pooled, pool_idx, pool_block, pool_off, pool_size,
+            sparse);
 }
 
 static void xs_device_defer_release_host_res(struct xs_device *dev, ID3D12Resource *res, bool unmap)
@@ -8986,6 +8998,16 @@ static void xs_device_defer_release_host_res(struct xs_device *dev, ID3D12Resour
 void xs_device_retire_host_res(struct xs_device *dev, ID3D12Resource *res)
 {
     xs_device_defer_release_host_res(dev, res, false);
+}
+
+/* vkd3d destroys a VkPipeline as soon as its last reference goes, and the driver then unmaps its code and constant
+ * banks. Guest work can still reach the host queue after the title releases a pipeline on its own timeline (held
+ * pieces, re-executed lists), and a draw or dispatch using freed code faults the GPU's constant/instruction
+ * cache (Xid 31 FAULT_PDE, GPCCLIENT_GCC, at a driver-internal VA). Release host pipelines like host resources:
+ * after the GPU has completed everything submitted before the release, plus the retire grace. */
+void xs_device_retire_host_object(struct xs_device *dev, IUnknown *obj)
+{
+    xs_device_defer_release_host_ex(dev, NULL, obj, false, false, 0, 0, 0, 0, NULL);
 }
 
 static bool xs_retired_due(const struct xs_retired_host_res *entry, ULONGLONG now_ms,
@@ -9103,6 +9125,10 @@ void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all)
 
     for (i = 0; i < due_cnt; ++i)
     {
+        if (due[i].obj)
+            IUnknown_Release(due[i].obj);
+        if (!due[i].res)
+            continue;
         if (due[i].unmap)
             ID3D12Resource_Unmap(due[i].res, 0, NULL);
         ID3D12Resource_Release(due[i].res);

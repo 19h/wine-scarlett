@@ -778,12 +778,13 @@ static ULONG WINAPI xs_pso_Release(struct xs_pso *p)
     ULONG r = (ULONG)InterlockedDecrement(&p->hdr.m_RefCount);
     if (!r)
     {
+        ID3D12PipelineState *host[5] = {p->host_pso, p->host_rect_pso, p->mesh_merge_pso,
+                p->mesh_merge_texel_pso, p->compute_batch_pso};
         UINT i;
-        if (p->host_pso) ID3D12PipelineState_Release(p->host_pso);
-        if (p->host_rect_pso) ID3D12PipelineState_Release(p->host_rect_pso);
-        if (p->mesh_merge_pso) ID3D12PipelineState_Release(p->mesh_merge_pso);
-        if (p->mesh_merge_texel_pso) ID3D12PipelineState_Release(p->mesh_merge_texel_pso);
-        if (p->compute_batch_pso) ID3D12PipelineState_Release(p->compute_batch_pso);
+
+        /* host work recorded with these pipelines may still be queued or running */
+        for (i = 0; i < ARRAY_SIZE(host); ++i)
+            if (host[i]) xs_device_retire_host_object(p->dev, (IUnknown *)host[i]);
         for (i = 0; i < ARRAY_SIZE(p->quad_variants); ++i)
             if (p->quad_variants[i]) xs_pso_Release(p->quad_variants[i]);
         if (p->rs) xs_rs_Release(p->rs);

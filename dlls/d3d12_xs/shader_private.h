@@ -451,6 +451,7 @@ bool xs_spirv_build_depth_plane_ps(bool is_u16, struct xs_spirv_result *out);
 
 /* High-level cached compiler entry points used by xs_pso_materialize() */
 void xs_capture_used_compute(struct xs_pso *pso);
+void xs_capture_observed_pso(struct xs_pso *pso);
 bool xs_shader_compile_stage(const void *bytecode, SIZE_T size, enum xs_hw_stage stage,
         const struct xs_root_sig *rs, void **spirv_out, SIZE_T *spirv_size_out);
 bool xs_shader_compile_stage_ex(const void *bytecode, SIZE_T size, enum xs_hw_stage stage,

@@ -2137,6 +2137,10 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
     LONG64 ft0, fth = 0, host_ticks = 0;
     if (defer_ring_out) *defer_ring_out = 0u;
     if (!p) return NULL;
+    /* Dump the guest bytes before the host compile, including a compile the
+     * draw gives up on. Only pipelines that reach this worker are recorded. */
+    if (p->is_compute || p->is_mesh)
+        xs_capture_observed_pso(p);
     if (p->host_pso) return p->host_pso;
     lk = xs_pso_lock_for(p);
     EnterCriticalSection(lk);
@@ -2938,20 +2942,38 @@ LONG xs_device_on_frame_present(struct xs_device *dev)
     return drops;
 }
 
+/* Pipelines still on a worker ring. The loading screen stays on the present thread, so a burst
+ * must not hold that thread for the steady-state budget. */
+static LONG xs_pso_outstanding(struct xs_device *dev)
+{
+    LONG n = 0;
+    UINT i;
+
+    for (i = 0; i < ARRAY_SIZE(dev->precompile_enq); ++i)
+        n += dev->precompile_enq[i] - dev->precompile_done[i];
+    return n > 0 ? n : 0;
+}
+
 /* Wait for an asynchronously compiled pipeline.
  * The title runs many passes exactly once (lighting tables at the world's first frame, bakes, compute passes at
  * scene changes); a pass dropped while its pipeline compiles is never repeated and the result stays wrong for the
  * scene. So draws and dispatches WAIT:
- * - a compute dispatch waits until its pipeline exists, up to 3 s of such waits per frame, then 500 ms each;
+ * - before the world, and while more than a handful of pipelines are still queued, every waiter in the frame
+ *   shares one 16 ms deadline. The loading screen records the draws whose pipelines are ready and presents;
+ *   the rest stay queued and the progress strip advances with the next present;
+ * - after that, a compute dispatch waits until its pipeline exists, up to 3 s of such waits per frame, then
+ *   500 ms each;
  * - graphics draws share one deadline per frame, 10 s after the first waiter (all recording threads together);
  * - nobody waits once 20 s have passed since the last present, so that a frame always ends.
- * Only then is the work dropped (and counted). XS_PSO_WAIT_MS / XS_PSO_WAIT_COMPUTE_MS override the two budgets. */
+ * Only then is the work dropped (and counted). XS_PSO_WAIT_MS / XS_PSO_WAIT_COMPUTE_MS override the two
+ * steady-state budgets. */
 static bool xs_pso_wait_ready(struct xs_device *dev, struct xs_pso *p, void * volatile *host_slot,
         volatile LONG *done_flag, bool in_3d)
 {
     ULONGLONG now = GetTickCount64(), deadline, t0;
     LONG64 dl, ft0, last_present;
     static int s_budget_gfx = -1, s_budget_cmp = -1;
+    bool loading;
 
     (void)in_3d;
     if (InterlockedCompareExchange(&p->is_giant, 0, 0))
@@ -2962,7 +2984,22 @@ static bool xs_pso_wait_ready(struct xs_device *dev, struct xs_pso *p, void * vo
         s_budget_gfx = e ? atoi(e) : 10000;
         s_budget_cmp = c ? atoi(c) : 3000;
     }
-    if (p->is_compute)
+    loading = InterlockedCompareExchange(&dev->in_3d_world, 0, 0) < 2 || xs_pso_outstanding(dev) > 16;
+    if (loading)
+    {
+        dl = __atomic_load_n(&dev->frame_pso_deadline, __ATOMIC_SEQ_CST);
+        if (!dl)
+        {
+            LONG64 want = (LONG64)now + 16, expect = 0;
+            if (__atomic_compare_exchange_n(&dev->frame_pso_deadline, &expect, want, false,
+                    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                dl = want;
+            else
+                dl = expect;
+        }
+        deadline = (ULONGLONG)dl;
+    }
+    else if (p->is_compute)
     {
         LONG used = InterlockedCompareExchange(&dev->frame_compute_wait_ms, 0, 0);
         deadline = now + (ULONGLONG)(used < s_budget_cmp ? s_budget_cmp - used : 500);

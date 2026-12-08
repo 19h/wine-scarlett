@@ -1970,7 +1970,7 @@ static ULONGLONG xs_coalesce_ms(void)
     if (ms < 0)
     {
         const char *e = XS_GETENV("XS_COALESCE_MS");
-        ms = e ? atoi(e) : 4;
+        ms = e ? atoi(e) : 16;
         if (ms < 0) ms = 0;
     }
     return (ULONGLONG)ms;
@@ -2147,7 +2147,7 @@ static void xs_sched_release_queue(struct xs_cmd_queue *q)
 
 static DWORD xs_sched_timeout_locked(struct xs_device *dev)
 {
-    ULONGLONG now = GetTickCount64(), max_ms = xs_hold_max_ms();
+    ULONGLONG now = GetTickCount64(), max_ms = xs_hold_max_ms(), coalesce_ms = xs_coalesce_ms();
     DWORD timeout = INFINITE;
     LONG i;
 
@@ -2157,8 +2157,13 @@ static DWORD xs_sched_timeout_locked(struct xs_device *dev)
         ULONGLONG elapsed;
 
         if (!q || !q->held_head) continue;
-        if (!q->held_head->fence_event) return 1;
         elapsed = now - q->held_head->since_ms;
+        if (q->held_head->kind == XS_HELD_PART && q->held_head->deferred && coalesce_ms)
+        {
+            timeout = min(timeout, elapsed < coalesce_ms ? (DWORD)(coalesce_ms - elapsed) : 1);
+            continue;
+        }
+        if (!q->held_head->fence_event) return 1;
         timeout = min(timeout, elapsed < max_ms ? (DWORD)(max_ms - elapsed) : 1);
     }
     return timeout;
@@ -2200,6 +2205,14 @@ void xs_device_stop_scheduler(struct xs_device *dev)
         CloseHandle(dev->sched_thread);
     }
     if (dev->sched_event) CloseHandle(dev->sched_event);
+}
+
+void xs_device_flush_deferred(struct xs_device *dev)
+{
+    if (!dev || !dev->sched_held) return;
+    EnterCriticalSection(&dev->sched_lock);
+    xs_sched_flush_locked(dev);
+    LeaveCriticalSection(&dev->sched_lock);
 }
 
 /* something is held: make sure somebody looks at the lines again. dev->sched_lock is held. */

@@ -256,7 +256,12 @@ static UINT64 WINAPI xs_fence_GetCompletedValue(struct xs_fence *f)
 }
 static HRESULT WINAPI xs_fence_SetEventOnCompletion(struct xs_fence *f, UINT64 val, HANDLE ev)
 {
-    if (f->host_fence) return ID3D12Fence_SetEventOnCompletion(f->host_fence, val, ev);
+    if (f->host_fence)
+    {
+        if (f->dev && f->dev->sched_held && ID3D12Fence_GetCompletedValue(f->host_fence) < val)
+            xs_device_flush_deferred(f->dev);
+        return ID3D12Fence_SetEventOnCompletion(f->host_fence, val, ev);
+    }
     if (ev) SetEvent(ev);
     return S_OK;
 }

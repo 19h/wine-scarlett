@@ -830,6 +830,21 @@ static void xs_gp_submitted(struct xs_cmd_queue *q, UINT64 epoch, LONG64 t_submi
     SetEvent(q->gp_event);
 }
 
+static struct
+{
+    LONG64 sched_wait, refresh_pages, vk_exec, exec_inner, pump_in_exec, pump_in_thread, pub_tex, retire;
+    LONG   sched_wait_n, refresh_pages_n, vk_exec_n, exec_inner_n, pump_in_exec_n, pump_in_thread_n;
+    LONG64 qtype_ticks[6];
+    LONG   qtype_n[6];
+} g_exec_prof;
+
+static inline bool xs_exec_prof_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = XS_GETENV("XS_EXEC_PROF"); on = (e && e[0] && e[0] != '0') ? 1 : 0; }
+    return on != 0;
+}
+
 /* One FRAME_T line per frame in the 3D world (per 50 frames before): wall time since the previous report, time
  * inside our entry points (summed over all title threads, so it can exceed wall), GPU busy time per queue. */
 static void xs_frame_stat(struct xs_cmd_queue *pq)
@@ -927,6 +942,38 @@ static void xs_frame_stat(struct xs_cmd_queue *pq)
         buf[o] = 0;
         WARN("FRAME_T f=%I64u frames=%I64u in3d=%ld wall=%.1fms%s\n", pq->present_count, pq->present_count - s_last_frame,
                 (long)dev->in_3d_world, (double)(now - s_last) * ms, buf);
+        if (xs_exec_prof_enabled() && dev->in_3d_world >= 2)
+        {
+            LONG64 sw = __atomic_exchange_n(&g_exec_prof.sched_wait, 0, __ATOMIC_RELAXED);
+            LONG64 rp = __atomic_exchange_n(&g_exec_prof.refresh_pages, 0, __ATOMIC_RELAXED);
+            LONG64 ve = __atomic_exchange_n(&g_exec_prof.vk_exec, 0, __ATOMIC_RELAXED);
+            LONG64 ei = __atomic_exchange_n(&g_exec_prof.exec_inner, 0, __ATOMIC_RELAXED);
+            LONG64 pe = __atomic_exchange_n(&g_exec_prof.pump_in_exec, 0, __ATOMIC_RELAXED);
+            LONG64 pt = __atomic_exchange_n(&g_exec_prof.pump_in_thread, 0, __ATOMIC_RELAXED);
+            LONG64 px = __atomic_exchange_n(&g_exec_prof.pub_tex, 0, __ATOMIC_RELAXED);
+            LONG64 rt = __atomic_exchange_n(&g_exec_prof.retire, 0, __ATOMIC_RELAXED);
+            LONG swn = InterlockedExchange(&g_exec_prof.sched_wait_n, 0);
+            LONG rpn = InterlockedExchange(&g_exec_prof.refresh_pages_n, 0);
+            LONG ven = InterlockedExchange(&g_exec_prof.vk_exec_n, 0);
+            LONG ein = InterlockedExchange(&g_exec_prof.exec_inner_n, 0);
+            LONG pen = InterlockedExchange(&g_exec_prof.pump_in_exec_n, 0);
+            LONG ptn = InterlockedExchange(&g_exec_prof.pump_in_thread_n, 0);
+            LONG64 q0 = __atomic_exchange_n(&g_exec_prof.qtype_ticks[0], 0, __ATOMIC_RELAXED);
+            LONG64 q2 = __atomic_exchange_n(&g_exec_prof.qtype_ticks[2], 0, __ATOMIC_RELAXED);
+            LONG64 q3 = __atomic_exchange_n(&g_exec_prof.qtype_ticks[3], 0, __ATOMIC_RELAXED);
+            LONG64 qo = __atomic_exchange_n(&g_exec_prof.qtype_ticks[5], 0, __ATOMIC_RELAXED);
+            LONG q0n = InterlockedExchange(&g_exec_prof.qtype_n[0], 0);
+            LONG q2n = InterlockedExchange(&g_exec_prof.qtype_n[2], 0);
+            LONG q3n = InterlockedExchange(&g_exec_prof.qtype_n[3], 0);
+            LONG qon = InterlockedExchange(&g_exec_prof.qtype_n[5], 0);
+            WARN("EXEC_PROF f=%I64u sched_wait=%.1f(%ld) refresh_pg=%.1f(%ld) vk_exec=%.1f(%ld) inner=%.1f(%ld) pump_exec=%.1f(%ld) pump_thr=%.1f(%ld) pub_tex=%.1f retire=%.1f q[dir=%.1f(%ld) cmp=%.1f(%ld) cpy=%.1f(%ld) oth=%.1f(%ld)]\n",
+                    pq->present_count, (double)sw * ms, (long)swn, (double)rp * ms, (long)rpn,
+                    (double)ve * ms, (long)ven, (double)ei * ms, (long)ein,
+                    (double)pe * ms, (long)pen, (double)pt * ms, (long)ptn,
+                    (double)px * ms, (double)rt * ms,
+                    (double)q0 * ms, (long)q0n, (double)q2 * ms, (long)q2n,
+                    (double)q3 * ms, (long)q3n, (double)qo * ms, (long)qon);
+        }
     }
     else
     {
@@ -1645,7 +1692,15 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
     if (!q->host_queue || !n) return false;
     if (n >= ARRAY_SIZE(stack_cls) && !(host_cls = HeapAlloc(GetProcessHeap(), 0, ((SIZE_T)n + 1) * sizeof(*host_cls))))
         return false;
-    xs_refresh_submit_pages(q->dev, u, NULL, n);
+    {
+        LONG64 ep_t0 = xs_exec_prof_enabled() ? xs_ft_now() : 0;
+        xs_refresh_submit_pages(q->dev, u, NULL, n);
+        if (ep_t0)
+        {
+            __atomic_fetch_add(&g_exec_prof.refresh_pages, xs_ft_now() - ep_t0, __ATOMIC_RELAXED);
+            InterlockedIncrement(&g_exec_prof.refresh_pages_n);
+        }
+    }
     upload_cl = (sync || q->dev->sparse) ? record_pre_submit_uploads(q, sync, &upload_locked, &upload_slot,
             held_texs, ARRAY_SIZE(held_texs), &n_held, u, NULL, n) : NULL;
     if (xs_sparse_failed(q->dev))
@@ -1662,8 +1717,17 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
         dw_total += u[i].dw_count;
         rb_total += u[i].rb_count;
     }
-    if (k) epoch = xs_cq_execute_with_epoch(q, k, host_cls, chunk_size ? chunk_size + !!upload_cl : 0,
-            gp_t0, dw_total || rb_total ? NULL : guest, &transient_used);
+    if (k)
+    {
+        LONG64 ep_t0 = xs_exec_prof_enabled() ? xs_ft_now() : 0;
+        epoch = xs_cq_execute_with_epoch(q, k, host_cls, chunk_size ? chunk_size + !!upload_cl : 0,
+                gp_t0, dw_total || rb_total ? NULL : guest, &transient_used);
+        if (ep_t0)
+        {
+            __atomic_fetch_add(&g_exec_prof.vk_exec, xs_ft_now() - ep_t0, __ATOMIC_RELAXED);
+            InterlockedIncrement(&g_exec_prof.vk_exec_n);
+        }
+    }
     if (dw_total || rb_total)
     {
         struct xs_dwrite *w = q->dw_fence ? HeapAlloc(GetProcessHeap(), 0,
@@ -1681,8 +1745,17 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
         if (w) xs_queue_defer_owned(q, w, dw_total, rb, rb_total, epoch);
     }
     for (i = 0; i < n_held; ++i) xs_texture_publish_epoch(held_texs[i].res, epoch);
-    xs_desc_publish_pending_textures(q->dev);
-    if (upload_cl) xs_cq_retire_uploads(q, upload_slot, epoch);
+    {
+        LONG64 ep_t0 = xs_exec_prof_enabled() ? xs_ft_now() : 0;
+        xs_desc_publish_pending_textures(q->dev);
+        if (ep_t0) __atomic_fetch_add(&g_exec_prof.pub_tex, xs_ft_now() - ep_t0, __ATOMIC_RELAXED);
+    }
+    if (upload_cl)
+    {
+        LONG64 ep_t0 = xs_exec_prof_enabled() ? xs_ft_now() : 0;
+        xs_cq_retire_uploads(q, upload_slot, epoch);
+        if (ep_t0) __atomic_fetch_add(&g_exec_prof.retire, xs_ft_now() - ep_t0, __ATOMIC_RELAXED);
+    }
     if (upload_locked) LeaveCriticalSection(&q->dev->upload_lock);
     if (n_held) xs_device_release_dirty_tex_refs(held_texs, n_held);
     if (host_cls != stack_cls) HeapFree(GetProcessHeap(), 0, host_cls);
@@ -2028,7 +2101,16 @@ static DWORD WINAPI xs_sched_thread_proc(void *arg)
         WaitForSingleObject(dev->sched_event, timeout);
         if (ReadAcquire(&dev->sched_stop)) break;
         EnterCriticalSection(&dev->sched_lock);
-        if (dev->sched_held) xs_sched_pump_locked(dev, 0, NULL);
+        if (dev->sched_held)
+        {
+            LONG64 ep_t0 = xs_exec_prof_enabled() ? xs_ft_now() : 0;
+            xs_sched_pump_locked(dev, 0, NULL);
+            if (ep_t0)
+            {
+                __atomic_fetch_add(&g_exec_prof.pump_in_thread, xs_ft_now() - ep_t0, __ATOMIC_RELAXED);
+                InterlockedIncrement(&g_exec_prof.pump_in_thread_n);
+            }
+        }
         timeout = dev->sched_held ? xs_sched_timeout_locked(dev) : INFINITE;
         LeaveCriticalSection(&dev->sched_lock);
     }
@@ -2252,10 +2334,24 @@ static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd
 
     if (!dev || !lists || !q->shares_host_queue || !xs_waits_enabled())
     {
+        LONG64 ep_t0 = xs_exec_prof_enabled() ? xs_ft_now() : 0;
         xs_cq_exec_inner(q, count, lists);
+        if (ep_t0)
+        {
+            __atomic_fetch_add(&g_exec_prof.exec_inner, xs_ft_now() - ep_t0, __ATOMIC_RELAXED);
+            InterlockedIncrement(&g_exec_prof.exec_inner_n);
+        }
         return;
     }
-    EnterCriticalSection(&dev->sched_lock);
+    {
+        LONG64 ep_t0 = xs_exec_prof_enabled() ? xs_ft_now() : 0;
+        EnterCriticalSection(&dev->sched_lock);
+        if (ep_t0)
+        {
+            __atomic_fetch_add(&g_exec_prof.sched_wait, xs_ft_now() - ep_t0, __ATOMIC_RELAXED);
+            InterlockedIncrement(&g_exec_prof.sched_wait_n);
+        }
+    }
     plain = !q->held_head && !defer;
     for (i = 0; i < count; ++i)
     {
@@ -2337,7 +2433,15 @@ static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd
                 break;
             }
     /* the pieces just sent may carry the values held pieces stand at (of this queue or of others) */
-    xs_sched_pump_locked(dev, 0, NULL);
+    {
+        LONG64 ep_t0 = xs_exec_prof_enabled() ? xs_ft_now() : 0;
+        xs_sched_pump_locked(dev, 0, NULL);
+        if (ep_t0)
+        {
+            __atomic_fetch_add(&g_exec_prof.pump_in_exec, xs_ft_now() - ep_t0, __ATOMIC_RELAXED);
+            InterlockedIncrement(&g_exec_prof.pump_in_exec_n);
+        }
+    }
     xs_sched_kick_locked(dev);
     LeaveCriticalSection(&dev->sched_lock);
     if (units != stack_units) HeapFree(GetProcessHeap(), 0, units);
@@ -2356,6 +2460,12 @@ static void WINAPI xs_cq_ExecuteCommandLists(struct xs_cmd_queue *q, UINT count,
     if (q->dev && lists) xs_stage_refresh_snapshots(q->dev, lists, count);
     if (q->dev && lists) xs_stage_sync_lists(q->dev, lists, count);
     xs_cq_exec_ordered(q, count, lists);
+    if (xs_exec_prof_enabled())
+    {
+        UINT qt = (UINT)q->m_Type <= 3u ? (UINT)q->m_Type : 5u;
+        __atomic_fetch_add(&g_exec_prof.qtype_ticks[qt], xs_ft_now() - ft0, __ATOMIC_RELAXED);
+        InterlockedIncrement(&g_exec_prof.qtype_n[qt]);
+    }
     xs_ft_add(XS_FT_EXEC, ft0);
 }
 

@@ -1932,6 +1932,7 @@ void vkd3d_format_copy_data(const struct vkd3d_format *format, const uint8_t *sr
 const struct vkd3d_format *vkd3d_get_format(const struct d3d12_device *device,
         DXGI_FORMAT dxgi_format, bool depth_stencil);
 const struct vkd3d_format *vkd3d_find_uint_format(const struct d3d12_device *device, DXGI_FORMAT dxgi_format);
+DXGI_FORMAT vkd3d_get_typeless_format(DXGI_FORMAT dxgi_format);
 
 HRESULT vkd3d_init_format_info(struct d3d12_device *device);
 void vkd3d_cleanup_format_info(struct d3d12_device *device);

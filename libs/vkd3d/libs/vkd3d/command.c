@@ -6255,7 +6255,10 @@ static void STDMETHODCALLTYPE d3d12_command_list_OMSetRenderTargets(ID3D12Graphi
     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList6(iface);
     const struct d3d12_rtv_desc *rtv_desc;
     const struct d3d12_dsv_desc *dsv_desc;
+    VkImageView prev_rtvs[ARRAY_SIZE(list->rtvs)];
+    VkImageView prev_dsv;
     VkFormat prev_dsv_format;
+    uint32_t prev_fb_width, prev_fb_height, prev_fb_layer_count;
     struct vkd3d_view *view;
     unsigned int i;
 
@@ -6270,6 +6273,13 @@ static void STDMETHODCALLTYPE d3d12_command_list_OMSetRenderTargets(ID3D12Graphi
                 render_target_descriptor_count, ARRAY_SIZE(list->rtvs));
         render_target_descriptor_count = ARRAY_SIZE(list->rtvs);
     }
+
+    memcpy(prev_rtvs, list->rtvs, sizeof(prev_rtvs));
+    prev_dsv = list->dsv;
+    prev_dsv_format = list->dsv_format;
+    prev_fb_width = list->fb_width;
+    prev_fb_height = list->fb_height;
+    prev_fb_layer_count = list->fb_layer_count;
 
     list->fb_width = 0;
     list->fb_height = 0;
@@ -6309,9 +6319,14 @@ static void STDMETHODCALLTYPE d3d12_command_list_OMSetRenderTargets(ID3D12Graphi
         list->fb_height = max(list->fb_height, rtv_desc->height);
         list->fb_layer_count = max(list->fb_layer_count, rtv_desc->layer_count);
     }
+    for (; i < ARRAY_SIZE(list->rtvs); ++i)
+    {
+        list->rtvs[i] = VK_NULL_HANDLE;
+        list->rtv_resources[i] = NULL;
+    }
 
-    prev_dsv_format = list->dsv_format;
     list->dsv = VK_NULL_HANDLE;
+    list->dsv_resource = NULL;
     list->dsv_format = VK_FORMAT_UNDEFINED;
     if (depth_stencil_descriptor)
     {
@@ -6345,8 +6360,14 @@ static void STDMETHODCALLTYPE d3d12_command_list_OMSetRenderTargets(ID3D12Graphi
     if (prev_dsv_format != list->dsv_format)
         list->graphics_pipeline_state = NULL;
 
-    d3d12_command_list_invalidate_current_framebuffer(list);
-    d3d12_command_list_invalidate_current_render_pass(list);
+    if (prev_dsv != list->dsv || prev_dsv_format != list->dsv_format
+            || prev_fb_width != list->fb_width || prev_fb_height != list->fb_height
+            || prev_fb_layer_count != list->fb_layer_count
+            || memcmp(prev_rtvs, list->rtvs, sizeof(prev_rtvs)))
+    {
+        d3d12_command_list_invalidate_current_framebuffer(list);
+        d3d12_command_list_invalidate_current_render_pass(list);
+    }
 }
 
 static void d3d12_command_list_clear(struct d3d12_command_list *list,

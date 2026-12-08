@@ -139,6 +139,7 @@ static void record_va_write_kind(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADDRE
     static int immediate = -1;
     if (!va || !dev) return;
     cl->part_work = true; /* another queue may wait for this value: a wait after it cuts the list */
+    cl->part_wait_barrier = false;
     if (immediate < 0) immediate = XS_GETENV("XS_IMMEDIATE_LABELS") ? 1 : 0;
     if (immediate) { xs_apply_va_write(dev, va, val, size, false); return; }
     res = xs_va_lookup(dev, va, &off);
@@ -490,7 +491,7 @@ static void xs_cl_cmd_mark(struct xs_cmd_list *cl, const char *name)
             && (!strcmp(name, "BeginQuery") || !strcmp(name, "EndQuery") || !strcmp(name, "SetPredication")))
         xs_cl_close_indirect_batch(cl);
     if (cl && cl->mesh_merge.count && strcmp(name, "SetGraphicsRootSRV")) xs_cl_close_mesh_merge(cl);
-    if (cl) cl->part_work = true; /* every caller records work (copies, clears, barriers, writes): see xs_cl_wait_value */
+    if (cl) { cl->part_work = true; cl->part_wait_barrier = false; } /* every caller records work (copies, clears, barriers, writes): see xs_cl_wait_value */
     if (!cl || !xs_checkpoints_path() || !cl->host_cl) return;
     marker = ((UINT64)cl->ckpt_serial << 32) | ++cl->ckpt_count;
     ID3D12GraphicsCommandList6_SetMarker(cl->host_cl, 0, &marker, sizeof(marker));
@@ -1291,6 +1292,7 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
     cl->wait_count = 0;
     cl->cur_wait_begin = 0;
     cl->part_work = false;
+    cl->part_wait_barrier = false;
     cl->dbg_op_count = 0;
     cl->dw_count = 0;
     cl->rb_count = 0;
@@ -1575,7 +1577,7 @@ static void dbg_ts_mark(struct xs_cmd_list *cl, UINT32 idx)
 static void dbg_record_op(struct xs_cmd_list *cl, char kind, UINT32 a, UINT32 b, UINT32 c_arg)
 {
     static int s_sync = -1;
-    if (cl) { cl->ckpt_args[0] = a; cl->ckpt_args[1] = b; cl->ckpt_args[2] = c_arg; cl->part_work = true; }
+    if (cl) { cl->ckpt_args[0] = a; cl->ckpt_args[1] = b; cl->ckpt_args[2] = c_arg; cl->part_work = true; cl->part_wait_barrier = false; }
     if (s_sync < 0) s_sync = (XS_GETENV("XS_SYNC_CL") || XS_GETENV("XS_CUT_DIRECT") || XS_GETENV("XS_REC_OPS")) ? 1 : 0;
     if (!s_sync || !cl || cl->dbg_op_count >= ARRAY_SIZE(cl->dbg_ops)) return;
     {
@@ -4686,7 +4688,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                 else if (arg->is_placed_x)
                 {
                     pre_b[pre_n].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-                    pre_b[pre_n].UAV.pResource = NULL;
+                    pre_b[pre_n].UAV.pResource = arg->host_res;
                     ++pre_n;
                 }
                 if (cnt && cnt->host_res && cnt->host_res != arg->host_res
@@ -5398,7 +5400,7 @@ static void WINAPI xs_cl_Barrier(struct xs_cmd_list *cl, UINT32 num_groups, cons
                 sb = xs_barrier_layout_to_state(tb->LayoutBefore);
                 sa = xs_barrier_layout_to_state(tb->LayoutAfter);
                 twin = xr->uav_depth_twin || xr->uav_stencil_twin;
-                if (count && (twin || sb == sa))
+                if (count && (twin || (sb == sa && count == ARRAY_SIZE(barriers))))
                 {
                     ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, count, barriers);
                     count = 0;
@@ -5421,10 +5423,13 @@ static void WINAPI xs_cl_Barrier(struct xs_cmd_list *cl, UINT32 num_groups, cons
                 }
                 else
                 {
-                    D3D12_RESOURCE_BARRIER uav = {.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    barriers[count++] = (D3D12_RESOURCE_BARRIER){.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV,
                             .UAV.pResource = twin ? NULL : xr->host_res};
-
-                    ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, 1, &uav);
+                    if (count == ARRAY_SIZE(barriers))
+                    {
+                        ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, count, barriers);
+                        count = 0;
+                    }
                 }
             }
             if (count) ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, count, barriers);
@@ -5626,6 +5631,7 @@ static bool xs_cl_cut(struct xs_cmd_list *cl)
     cl->host_cl = next->list;
     cl->cur_wait_begin = cl->wait_count;
     cl->part_work = false;
+    cl->part_wait_barrier = false;
     InterlockedIncrement(&cl->dev->ws_cuts);
     xs_cl_replay_state(cl);
     return true;
@@ -5678,7 +5684,11 @@ static void xs_cl_wait_value(struct xs_cmd_list *cl, UINT64 va, UINT func, UINT6
                 full_barrier = (void *)GetProcAddress(backend, "vkd3d_full_memory_barrier");
             InterlockedExchange(&resolved, 1);
         }
-        if (full_barrier) full_barrier((ID3D12GraphicsCommandList *)cl->host_cl);
+        if (full_barrier && !cl->part_wait_barrier)
+        {
+            full_barrier((ID3D12GraphicsCommandList *)cl->host_cl);
+            cl->part_wait_barrier = true;
+        }
     }
 }
 
@@ -5915,7 +5925,7 @@ HRESULT xs_cmd_list_create(struct xs_device *dev, UINT node_mask, D3D12_COMMAND_
     cl->alloc = alloc;
     cl->cur_pso = init_pso;
     cl->host_type = host_type;
-    cl->gfx_root_dedup = dedup && !strcmp(dedup, "1");
+    cl->gfx_root_dedup = !dedup || strcmp(dedup, "0");
 
     if (alloc && alloc->host_alloc)
     {

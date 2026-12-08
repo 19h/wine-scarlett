@@ -959,18 +959,58 @@ static bool vkd3d_is_linear_tiling_supported(const struct d3d12_device *device, 
             && (image_info->samples & properties.sampleCounts);
 }
 
+static bool vkd3d_vk_format_needs_extended_uav_usage(VkFormat vk_format)
+{
+    switch (vk_format)
+    {
+    case VK_FORMAT_R8G8B8A8_SRGB:
+    case VK_FORMAT_B8G8R8A8_SRGB:
+    case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+    case VK_FORMAT_BC2_SRGB_BLOCK:
+    case VK_FORMAT_BC3_SRGB_BLOCK:
+    case VK_FORMAT_BC7_SRGB_BLOCK:
+    case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+    case VK_FORMAT_A1R5G5B5_UNORM_PACK16:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void vkd3d_append_unique_vk_format(VkFormat *formats, uint32_t *count, uint32_t cap, VkFormat fmt)
+{
+    uint32_t i;
+
+    if (fmt == VK_FORMAT_UNDEFINED || *count >= cap)
+        return;
+    for (i = 0; i < *count; ++i)
+    {
+        if (formats[i] == fmt)
+            return;
+    }
+    formats[(*count)++] = fmt;
+}
+
 static HRESULT vkd3d_create_image(struct d3d12_device *device,
         const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
         const D3D12_RESOURCE_DESC1 *desc, struct d3d12_resource *resource, VkImage *vk_image)
 {
+    static int uav_format_list_enabled = -1;
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     const struct vkd3d_format_compatibility_list *compat_list;
     const bool sparse_resource = !heap_properties;
     VkImageFormatListCreateInfoKHR format_list;
+    VkFormat uav_formats[VKD3D_MAX_COMPATIBLE_FORMAT_COUNT + 2];
     const struct vkd3d_format *format;
     VkImageCreateInfo image_info;
     uint32_t count;
     VkResult vr;
+
+    if (uav_format_list_enabled == -1)
+    {
+        const char *e = getenv("VKD3D_UAV_FORMAT_LIST");
+        uav_format_list_enabled = !e || strcmp(e, "0");
+    }
 
     if (resource)
     {
@@ -987,10 +1027,58 @@ static HRESULT vkd3d_create_image(struct d3d12_device *device,
     image_info.flags = 0;
     if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
     {
-        /* Format compatibility rules are more relaxed for UAVs (including R32_UINT <-> R9G9B9E5_SHAREDEXP). */
-        image_info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
-        if (device->vk_info.packed_b5_uav && format->vk_format == VK_FORMAT_A1R5G5B5_UNORM_PACK16)
-            image_info.flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+        if (uav_format_list_enabled && device->vk_info.KHR_image_format_list
+                && !(desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+        {
+            DXGI_FORMAT typeless = format->type == VKD3D_FORMAT_TYPE_TYPELESS
+                    ? desc->Format : vkd3d_get_typeless_format(desc->Format);
+            uint32_t n = 0, i;
+            bool ext_usage = false;
+
+            if (typeless && (compat_list = vkd3d_get_format_compatibility_list(device, typeless)))
+            {
+                for (i = 0; i < compat_list->format_count; ++i)
+                    vkd3d_append_unique_vk_format(uav_formats, &n, ARRAY_SIZE(uav_formats), compat_list->vk_formats[i]);
+            }
+            vkd3d_append_unique_vk_format(uav_formats, &n, ARRAY_SIZE(uav_formats), format->vk_format);
+            if (typeless == DXGI_FORMAT_R32_TYPELESS || desc->Format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP)
+                vkd3d_append_unique_vk_format(uav_formats, &n, ARRAY_SIZE(uav_formats), VK_FORMAT_E5B9G9R9_UFLOAT_PACK32);
+            if (typeless == DXGI_FORMAT_R32G32_TYPELESS && device->vk_info.EXT_shader_image_atomic_int64)
+                vkd3d_append_unique_vk_format(uav_formats, &n, ARRAY_SIZE(uav_formats), VK_FORMAT_R64_UINT);
+            if (device->vk_info.packed_b5_uav && format->vk_format == VK_FORMAT_A1R5G5B5_UNORM_PACK16)
+                vkd3d_append_unique_vk_format(uav_formats, &n, ARRAY_SIZE(uav_formats), VK_FORMAT_R16_UINT);
+
+            for (i = 0; i < n; ++i)
+            {
+                if (vkd3d_vk_format_needs_extended_uav_usage(uav_formats[i]))
+                {
+                    ext_usage = true;
+                    break;
+                }
+            }
+            if (n > 1)
+            {
+                image_info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+                if (ext_usage)
+                    image_info.flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+                format_list.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO_KHR;
+                format_list.pNext = NULL;
+                format_list.viewFormatCount = n;
+                format_list.pViewFormats = uav_formats;
+                image_info.pNext = &format_list;
+            }
+            else if (ext_usage)
+            {
+                image_info.flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+            }
+        }
+        else
+        {
+            /* Format compatibility rules are more relaxed for UAVs (including R32_UINT <-> R9G9B9E5_SHAREDEXP). */
+            image_info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+            if (device->vk_info.packed_b5_uav && format->vk_format == VK_FORMAT_A1R5G5B5_UNORM_PACK16)
+                image_info.flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+        }
     }
     else if (!(desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && format->type == VKD3D_FORMAT_TYPE_TYPELESS)
     {
@@ -4413,7 +4501,8 @@ bool vkd3d_create_texture_view(struct d3d12_device *device, uint32_t magic, VkIm
 
         if ((vr = VK_CALL(vkCreateImageView(device->vk_device, &view_desc, NULL, &vk_view))) < 0)
         {
-            WARN("Failed to create Vulkan image view, vr %d.\n", vr);
+            WARN("Failed to create Vulkan image view, vr %d (vk_fmt %u dxgi_fmt %#x usage %#x type %u).\n",
+                    vr, view_desc.format, format->dxgi_format, desc->usage, desc->view_type);
             return false;
         }
     }

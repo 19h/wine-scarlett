@@ -456,6 +456,22 @@ const struct vkd3d_format *vkd3d_get_format(const struct d3d12_device *device,
     return NULL;
 }
 
+DXGI_FORMAT vkd3d_get_typeless_format(DXGI_FORMAT dxgi_format)
+{
+    unsigned int i;
+
+    if (dxgi_format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP)
+        return DXGI_FORMAT_R32_TYPELESS;
+
+    for (i = 0; i < ARRAY_SIZE(vkd3d_format_compatibility_info); ++i)
+    {
+        if (vkd3d_format_compatibility_info[i].format == dxgi_format)
+            return vkd3d_format_compatibility_info[i].typeless_format;
+    }
+
+    return DXGI_FORMAT_UNKNOWN;
+}
+
 const struct vkd3d_format *vkd3d_find_uint_format(const struct d3d12_device *device, DXGI_FORMAT dxgi_format)
 {
     DXGI_FORMAT typeless_format = DXGI_FORMAT_UNKNOWN;

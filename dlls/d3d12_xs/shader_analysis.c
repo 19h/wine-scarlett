@@ -1344,21 +1344,30 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
         }
     }
 
-    /* Scan for workgroup barriers, atomics, sub-dword RMW stores, or explicit glc/slc ops:
-     * only shaders with cross-invocation visibility requirements need Coherent on UAVs. */
+    /* Scan for workgroup barriers, atomics, sub-dword RMW stores, or explicit glc/slc/dlc or
+     * cache-invalidation ops: only shaders with cross-invocation visibility requirements
+     * need Coherent on UAVs (RDNA2 DXC sets glc/slc/dlc or emits s_barrier/atomics). */
     out->uav_needs_coherent = false;
     for (i = 0; i < num_insts; ++i)
     {
         const struct xs_gfx10_inst *in = &insts[i];
         if ((in->enc == GFX10_ENC_SOPP && in->op == 0x0au) /* s_barrier */
                 || (in->enc == GFX10_ENC_MUBUF && (in->glc || ((in->raw[1] >> 22) & 1u)
-                        || in->op == 0x18u || in->op == 0x1au /* byte/short RMW store */
+                        || ((in->raw[0] >> 15) & 1u) /* dlc */
+                        || in->op == 0x18u || in->op == 0x19u || in->op == 0x1au || in->op == 0x1bu
+                        || in->op == 0x84u || in->op == 0x86u /* sub-dword / d16 RMW store */
+                        || in->op == 0x71u || in->op == 0x72u /* buffer_gl0/gl1_inv */
                         || (in->op >= 0x30u && in->op <= 0x5bu)))
-                || (in->enc == GFX10_ENC_MTBUF && (in->glc || ((in->raw[1] >> 22) & 1u)))
+                || (in->enc == GFX10_ENC_MTBUF && (in->glc || ((in->raw[1] >> 22) & 1u)
+                        || ((in->raw[0] >> 15) & 1u)))
                 || (in->enc == GFX10_ENC_MIMG && (in->glc || ((in->raw[0] >> 25) & 1u)
-                        || (in->op >= 0x10u && in->op <= 0x1bu)))
+                        || ((in->raw[0] >> 14) & 1u) /* dlc */
+                        || (in->op >= 0x0fu && in->op <= 0x1bu))) /* image_atomic_swap..dec */
                 || (in->enc == GFX10_ENC_FLAT && (in->glc || ((in->raw[0] >> 17) & 1u)
-                        || in->op >= 0x30u)))
+                        || ((in->raw[0] >> 12) & 1u) /* dlc */
+                        || in->op >= 0x30u))
+                || (in->enc == GFX10_ENC_SMEM && (in->glc || ((in->raw[0] >> 14) & 1u)
+                        || in->op == 0x1fu || in->op == 0x20u))) /* s_gl1_inv / s_dcache_inv */
         {
             out->uav_needs_coherent = true;
             break;

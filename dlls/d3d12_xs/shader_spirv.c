@@ -17290,15 +17290,18 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
     c->main_fn_id = alloc_id(c);
     c->opt_all_stage_fp16     = xs_spv_feature_on("XS_SPV_ALL_STAGE_FP16");
     c->opt_all_stage_wide_srv = xs_spv_feature_on("XS_SPV_ALL_STAGE_WIDE_SRV");
-    c->opt_cfg_forward        = xs_spv_feature_on("XS_SPV_CFG_FORWARD");
+    /* Keep CFG_FORWARD, DL_NONCS, and HOIST_DESC opt-in: enabling direct forward
+     * branches/direct-latch loops on PS/MS/barrier/w64_folded shaders triggered
+     * Xid 13 Class 0000c997 SM Warp MMU faults in 3D frames. */
+    c->opt_cfg_forward        = xs_spv_feature_opt_in("XS_SPV_CFG_FORWARD");
     c->opt_direct_latch       = xs_spv_feature_on("XS_SPV_DIRECT_LATCH");
     c->opt_dl_w64             = c->opt_direct_latch && xs_spv_feature_on("XS_SPV_DL_W64");
-    c->opt_dl_noncs           = c->opt_direct_latch && xs_spv_feature_on("XS_SPV_DL_NONCS");
+    c->opt_dl_noncs           = c->opt_direct_latch && xs_spv_feature_opt_in("XS_SPV_DL_NONCS");
     c->opt_dl_step            = c->opt_direct_latch && xs_spv_feature_on("XS_SPV_DL_STEP");
     c->opt_dl_uncapped        = c->opt_direct_latch && xs_spv_feature_on("XS_SPV_DL_UNCAPPED");
     c->opt_uncapped_loops     = xs_spv_feature_on("XS_SPV_UNCAPPED_LOOPS");
     c->opt_w64_smart          = xs_spv_feature_on("XS_SPV_W64_SMART");
-    c->opt_hoist_desc         = xs_spv_feature_on("XS_SPV_HOIST_DESC") && (num_insts <= 16384u);
+    c->opt_hoist_desc         = xs_spv_feature_opt_in("XS_SPV_HOIST_DESC") && (num_insts <= 16384u);
     c->opt_emit_simplify      = xs_spv_feature_on("XS_SPV_EMIT_SIMPLIFY");
     if (num_insts > 16384u)
         c->opt_cfg_forward = false;
@@ -17513,7 +17516,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
                 c->cs_mask_mode, c->exec_init_partial, c->ever_modifies_exec, allow_u, &ana))
         {
             c->ana = &ana;
-            c->uav_noncoherent = xs_spv_feature_on("XS_UAV_NONCOHERENT") && !ana.uav_needs_coherent;
+            c->uav_noncoherent = xs_spv_feature_opt_in("XS_UAV_NONCOHERENT") && !ana.uav_needs_coherent;
         }
         c->cur_bb_idx = 0;
         /* Fast straight-line path (single basic block -> zero loop/switch overhead!) */
@@ -17637,7 +17640,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
                     c->cs_mask_mode, c->exec_init_partial, c->ever_modifies_exec, allow_u, &ana))
             {
                 c->ana = &ana;
-                c->uav_noncoherent = xs_spv_feature_on("XS_UAV_NONCOHERENT") && !ana.uav_needs_coherent;
+                c->uav_noncoherent = xs_spv_feature_opt_in("XS_UAV_NONCOHERENT") && !ana.uav_needs_coherent;
             }
             c->cur_inst_flags = 0x0fu;
             emit_cfg_region(c, &cfg, 0, num_bbs, false, 0);

@@ -4660,7 +4660,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                     ? (cnt->host_va ? cnt->host_va : ID3D12Resource_GetGPUVirtualAddress(cnt->host_res)) : 0;
             UINT64 dst_off, src_base, dst_base, cnt_base;
             UINT32 pc[8];
-            D3D12_RESOURCE_BARRIER pre_b[2], post_b;
+            D3D12_RESOURCE_BARRIER pre_b[4], post_b;
             UINT pre_n = 0;
             bool try_merge = mesh_merge && table;
 
@@ -4674,11 +4674,36 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                 dst_off = cl->indirect_scratch_used;
                 cl->indirect_scratch_used += aligned_need;
 
-                /* Ensure prior shader writes to arg/cnt are visible to compute clamp pass */
+                /* Ensure prior shader writes to the indirect input buffer(s) are visible
+                 * to the compute clamp pass without forcing a global all-resource UAV stall. */
                 memset(pre_b, 0, sizeof(pre_b));
-                pre_b[pre_n].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-                pre_b[pre_n].UAV.pResource = NULL;
-                ++pre_n;
+                if (arg->host_res && (arg->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+                {
+                    pre_b[pre_n].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                    pre_b[pre_n].UAV.pResource = arg->host_res;
+                    ++pre_n;
+                }
+                else if (arg->is_placed_x)
+                {
+                    pre_b[pre_n].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                    pre_b[pre_n].UAV.pResource = NULL;
+                    ++pre_n;
+                }
+                if (cnt && cnt->host_res && cnt->host_res != arg->host_res
+                        && (cnt->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+                {
+                    pre_b[pre_n].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                    pre_b[pre_n].UAV.pResource = cnt->host_res;
+                    ++pre_n;
+                }
+                if (secondary.host && secondary.resource
+                        && secondary.host != arg->host_res && (!cnt || secondary.host != cnt->host_res)
+                        && (secondary.resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+                {
+                    pre_b[pre_n].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                    pre_b[pre_n].UAV.pResource = secondary.host;
+                    ++pre_n;
+                }
                 if (cl->indirect_scratch_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
                 {
                     pre_b[pre_n].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -4688,7 +4713,8 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                     pre_b[pre_n].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                     ++pre_n;
                 }
-                ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, pre_n, pre_b);
+                if (pre_n)
+                    ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, pre_n, pre_b);
                 cl->indirect_scratch_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 
                 src_base = table ? batch_base : aoff & ~255ull;

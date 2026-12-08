@@ -1037,6 +1037,7 @@ struct xs_device
     struct xs_uav_full_scan_ctx *full_scan_ctx;
     PTP_WORK ww_diff_work;
     struct xs_ww_diff_ctx *ww_diff_ctx;
+    struct xs_stage_watch_cache *stage_watch_cache;
     CRITICAL_SECTION submit_lock; /* serializes host queue submissions outside sched_lock (order: submit_lock -> sched_lock) */
     UINT64 sched_enq_seq; /* monotonic sequence for held items under sched_lock */
 };

@@ -1726,7 +1726,7 @@ __thread struct xs_stage_context xs_stage_context;
 static __thread struct
 {
     UINT64 device_id;
-    struct xs_stage_ref refs[512];
+    struct xs_stage_ref refs[2048];
 } xs_stage_record_cache;
 
 struct xs_stage_sync_stats
@@ -1739,11 +1739,13 @@ struct xs_stage_watch_cache
 {
     struct xs_device *device;
     struct xs_stage_sync_stats stats;
+    UINT32 pass_gen;
     struct xs_stage_watch_entry
     {
         struct xs_stage_ref ref;
         struct gameos_read_epoch epoch;
-    } entries[64];
+        UINT32 gen;
+    } entries[1024];
     UINT64 lookup_hint; /* low VA bits and next mirror entry */
 };
 
@@ -2124,7 +2126,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
         struct xs_stage_ref *dead, struct xs_stage_ref *cached, struct xs_stage_watch_entry *watched,
         struct xs_stage_watch_cache *watch, D3D12_GPU_VIRTUAL_ADDRESS key_va, const BYTE *src, UINT32 size)
 {
-    enum { WATCH_CAPTURE_LIMIT = 128 };
+    enum { WATCH_CAPTURE_LIMIT = 1024 };
     D3D12_GPU_VIRTUAL_ADDRESS out_va;
     struct gameos_read_epoch epoch = {0};
     struct xs_stage_view v;
@@ -2218,6 +2220,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
         {
             watched->ref = ref;
             watched->epoch.sequence = 0;
+            watched->gen = watch->pass_gen;
         }
     }
     if (created)
@@ -2347,7 +2350,8 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror(struct xs_device *dev,
         watched = &watch->entries[slot];
         /* Lists already handed to the queue share the first complete
          * snapshot. A new watch pass starts with an empty cache. */
-        if (saved->key_va == key_va && saved->src == src_ptr && saved->size == size
+        if (watched->gen == watch->pass_gen
+                && saved->key_va == key_va && saved->src == src_ptr && saved->size == size
                 && xs_read_epoch_current(&watched->epoch)
                 && saved->q_gen == __atomic_load_n(&dev->transient_q_gen[saved->quarter], __ATOMIC_RELAXED))
         {
@@ -5231,6 +5235,11 @@ static void xs_watch_workers_cleanup(struct xs_device *dev)
         HeapFree(GetProcessHeap(), 0, dev->ww_diff_ctx);
         dev->ww_diff_ctx = NULL;
     }
+    if (dev->stage_watch_cache)
+    {
+        HeapFree(GetProcessHeap(), 0, dev->stage_watch_cache);
+        dev->stage_watch_cache = NULL;
+    }
 }
 
 static bool xs_uav_find_scan_extents(struct xs_uav_full_scan_job *job)
@@ -5387,11 +5396,18 @@ static void xs_uav_flush_full_scan_batch(struct xs_uav_full_scan_batch *batch, s
                 ctx->batch = batch;
                 ctx->task_count = ti;
                 ctx->next_task = 0;
-                workers = min(XS_FULL_SCAN_MAX_WORKERS, max(2u, (ti + 1u) / 2u));
-                for (w = 1; w < workers; ++w)
-                    SubmitThreadpoolWork(dev->full_scan_work);
-                xs_uav_compare_full_scan_tasks(NULL, ctx, NULL);
-                WaitForThreadpoolWorkCallbacks(dev->full_scan_work, FALSE);
+                if (ti >= 16u)
+                {
+                    workers = min(XS_FULL_SCAN_MAX_WORKERS, max(2u, ti / 8u));
+                    for (w = 1; w < workers; ++w)
+                        SubmitThreadpoolWork(dev->full_scan_work);
+                    xs_uav_compare_full_scan_tasks(NULL, ctx, NULL);
+                    WaitForThreadpoolWorkCallbacks(dev->full_scan_work, FALSE);
+                }
+                else
+                {
+                    xs_uav_compare_full_scan_tasks(NULL, ctx, NULL);
+                }
             }
             else ready = 0;
         }
@@ -7194,7 +7210,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
         static int audit = -1;
         struct xs_watch_union *combined = NULL;
         const struct xs_watched_item *items = watched;
-        struct xs_stage_watch_cache stage_watch;
+        struct xs_stage_watch_cache *stage_watch = NULL;
         bool have_stage_watch = false;
         UINT32 wi = 0;
         struct gameos_watch_batch batch;
@@ -7378,11 +7394,23 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
 
                             if (!have_stage_watch)
                             {
-                                memset(&stage_watch, 0, sizeof(stage_watch));
-                                stage_watch.device = dev;
-                                have_stage_watch = true;
+                                if (!dev->stage_watch_cache)
+                                    dev->stage_watch_cache = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*stage_watch));
+                                stage_watch = dev->stage_watch_cache;
+                                if (stage_watch)
+                                {
+                                    stage_watch->device = dev;
+                                    memset(&stage_watch->stats, 0, sizeof(stage_watch->stats));
+                                    stage_watch->lookup_hint = 0;
+                                    if (!++stage_watch->pass_gen)
+                                    {
+                                        memset(stage_watch->entries, 0, sizeof(stage_watch->entries));
+                                        stage_watch->pass_gen = 1;
+                                    }
+                                    have_stage_watch = true;
+                                }
                             }
-                            xs_stage_context.watch = &stage_watch;
+                            if (stage_watch) xs_stage_context.watch = stage_watch;
                             xs_desc_sync_heap_page_list(dev, heaps[item->item_idx], dirty_pages, cnt, gran);
                             xs_stage_context.watch = previous;
                             if (start) desc_ticks += xs_ft_now() - start;
@@ -7620,7 +7648,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
         }
         watch_intervals = iv_index;
         if (use_pre) xs_ww_collect_free(&pre);
-        if (have_stage_watch) xs_stage_add_sync_stats(dev, &stage_watch.stats);
+        if (have_stage_watch && stage_watch) xs_stage_add_sync_stats(dev, &stage_watch->stats);
         if (profile && dev->in_3d_world >= 2 && !(dev->dbg_present_count % 50))
         {
             LARGE_INTEGER freq;

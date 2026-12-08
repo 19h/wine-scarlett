@@ -22,6 +22,9 @@
 #include "vkd3d.h"
 #include "wine/exception.h"
 #include "wine/gameos_memory.h"
+#if defined(__x86_64__) && !defined(__arm64ec__)
+#include <immintrin.h>
+#endif
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
@@ -96,7 +99,7 @@ struct xs_desc_table_mirror
 
 struct xs_desc_va_regions
 {
-    UINT16 slots[4];
+    UINT16 slots[16];
     UINT8 count;
 };
 
@@ -1525,9 +1528,18 @@ UINT32 xs_desc_host_index(struct xs_desc_heap *h, UINT32 xbox_idx)
  * (heap folding aliasing). Only tracks the shared region [491520, XS_DESC_STRIDE_SLOT). */
 static void xs_dbg_alias_check(struct xs_device *dev, struct xs_desc_heap *h, UINT32 idx, UINT32 host_idx)
 {
+    static int s_alias_enabled = -1;
     static UINT32 *owner, *owner_frame;
     static LONG n_alias;
-    UINT32 frame = (UINT32)dev->dbg_present_count, rel;
+    UINT32 frame, rel;
+
+    if (s_alias_enabled < 0)
+    {
+        const char *e = XS_GETENV("XS_DBG_DESC_ALIAS");
+        s_alias_enabled = (e && !strcmp(e, "1")) ? 1 : 0;
+    }
+    if (!s_alias_enabled) return;
+    frame = (UINT32)dev->dbg_present_count;
     if (h->desc.NumDescriptors <= XS_DESC_STRIDE_SLOT || host_idx < 491520u || host_idx >= XS_DESC_TYPED_BASE) return;
     if (!owner)
     {
@@ -3046,7 +3058,8 @@ static FORCEINLINE enum xs_desc_watch_state xs_desc_scan_slot_locked(struct xs_d
         {
             if (de->native_buffer_va_generation)
             {
-                if (track && de->native_buffer_va_generation == generation) skip_sync = true;
+                if (!track && !generation) generation = ReadAcquire64(&dev->va_index.change);
+                if (de->native_buffer_va_generation == generation) skip_sync = true;
             }
             else if (!persistent && de->staged_host_va) skip_sync = true;
             else if (de->res && de->res->sparse) skip_sync = true;
@@ -3248,6 +3261,49 @@ static DECLSPEC_NOINLINE struct xs_desc_watch_page *xs_desc_admit_watch_page(str
     return page;
 }
 
+#if defined(__x86_64__) && !defined(__arm64ec__)
+static bool xs_desc_has_avx2(void)
+{
+    static int avx2_available = -1;
+    int available = __atomic_load_n(&avx2_available, __ATOMIC_RELAXED);
+
+    if (available < 0)
+    {
+        available = IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE)
+                && (GetEnabledXStateFeatures() & XSTATE_MASK_AVX);
+        __atomic_store_n(&avx2_available, available, __ATOMIC_RELAXED);
+    }
+    return available;
+}
+
+/* Compute exact mismatch bitmasks for a 128-slot (4 KiB) block in one SIMD pass. */
+static void __attribute__((target("avx2"))) xs_desc_diff_block_avx2(
+        const UINT32 (*records)[XS_DESC_INC_CBV_SRV_UAV / sizeof(UINT32)],
+        const UINT32 (*cached)[XS_DESC_INC_CBV_SRV_UAV / sizeof(UINT32)],
+        UINT64 diff_out[2])
+{
+    UINT64 m0 = 0, m1 = 0;
+    UINT32 i;
+
+    for (i = 0; i < 64u; ++i)
+    {
+        __m256i a = _mm256_loadu_si256((const __m256i *)records[i]);
+        __m256i b = _mm256_loadu_si256((const __m256i *)cached[i]);
+        __m256i x = _mm256_xor_si256(a, b);
+        if (!_mm256_testz_si256(x, x)) m0 |= 1ull << i;
+    }
+    for (i = 0; i < 64u; ++i)
+    {
+        __m256i a = _mm256_loadu_si256((const __m256i *)records[64u + i]);
+        __m256i b = _mm256_loadu_si256((const __m256i *)cached[64u + i]);
+        __m256i x = _mm256_xor_si256(a, b);
+        if (!_mm256_testz_si256(x, x)) m1 |= 1ull << i;
+    }
+    diff_out[0] = m0;
+    diff_out[1] = m1;
+}
+#endif
+
 /* Take the bytes once. A guest write after the snapshot remains armed for
  * the next write-watch collection, and the cache describes only the records
  * this scan has actually consumed. */
@@ -3261,7 +3317,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
     UINT32 n = end - idx, start = idx - first;
     UINT32 xpage = idx >> XS_DESC_PAGE_SHIFT, host_page = xpage, pool_generation = 1;
     bool paged = h->ring_pt && idx >= XS_DESC_RING_BASE, remapped = false;
-    UINT32 i, host_first, reused = 0;
+    UINT32 i, host_first;
     static int skip_unmapped = -1;
 
     if (skip_unmapped == -1)
@@ -3271,11 +3327,11 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
     }
     /* An unmapped ring page is not bound by any submitted table yet; when a table
      * later binds it, xs_desc_map_page + xs_desc_flush_pending_pages will populate
-     * all 256 slots directly from shadow_cpu. Skipping it avoids evicting live pool pages. */
+     * all 256 slots directly from shadow_cpu. Skipping it locklessly avoids both
+     * page_lock contention and evicting live pool pages. */
     if (paged && skip_unmapped)
     {
-        UINT32 dummy_gen = 0;
-        if (!xs_desc_watch_host_page(h, xpage, false, false, &dummy_gen))
+        if (xpage >= XS_DESC_MAX_XBOX_PAGES || !__atomic_load_n(&h->ring_pt[xpage], __ATOMIC_ACQUIRE))
             return;
     }
     if (!xs_desc_read_records(records, h->shadow_cpu + (SIZE_T)idx * h->xbox_inc, n * sizeof(records[0])))
@@ -3299,22 +3355,6 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
         memset(page->accepted, 0, sizeof(page->accepted));
         memset(page->mapped, 0, sizeof(page->mapped));
     }
-    if (page->bypass)
-    {
-        pool_generation = 0;
-        host_page = paged ? xs_desc_watch_host_page(h, xpage, true, true, &pool_generation) : 0;
-        host_first = (host_page << XS_DESC_PAGE_SHIFT) + (idx & ((1u << XS_DESC_PAGE_SHIFT) - 1));
-        --page->bypass;
-        for (i = 0; i < n; ++i)
-            xs_desc_scan_slot_locked(dev, h, idx + i, records[i], 0, false, host_first + i, pool_generation);
-        if (host_page)
-        {
-            AcquireSRWLockExclusive(&h->page_lock);
-            h->populating_page = 0;
-            ReleaseSRWLockExclusive(&h->page_lock);
-        }
-        return;
-    }
     if (paged)
     {
         host_page = xs_desc_watch_host_page(h, xpage,
@@ -3335,46 +3375,81 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
     }
     page->va_generation = generation;
 
-    for (i = 0; i < n; )
+#if defined(__x86_64__) && !defined(__arm64ec__)
+    if (n == XS_DESC_WATCH_SLOTS && xs_desc_has_avx2())
     {
-        UINT32 slot = start + i, word = slot / 64;
-        UINT64 bit = 1ull << (slot % 64);
-        enum xs_desc_watch_state state;
+        UINT64 diff[2];
+        UINT32 w;
 
-        /* Compare a complete accepted word first, then narrow the search
-         * to groups of eight and individual records. */
-        if (!(slot % 64) && n - i >= 64 && page->accepted[word] == ~0ull
-                && !memcmp(records[i], page->records[slot], 64 * sizeof(records[0])))
+        xs_desc_diff_block_avx2(records, page->records, diff);
+        for (w = 0; w < 2u; ++w)
         {
-            reused += 64;
-            i += 64;
-            continue;
-        }
-        if (!(slot % 8) && n - i >= 8 && ((page->accepted[word] >> (slot % 64)) & 0xff) == 0xff
-                && !memcmp(records[i], page->records[slot], 8 * sizeof(records[0])))
-        {
-            reused += 8;
-            i += 8;
-            continue;
-        }
-        if (!(page->accepted[word] & bit) || memcmp(records[i], page->records[slot], sizeof(records[0])))
-        {
-            state = xs_desc_scan_slot_locked(dev, h, idx + i, records[i], generation, true, host_first + i, pool_generation);
-            page->accepted[word] &= ~bit;
-            page->mapped[word] &= ~bit;
-            if (state != XS_DESC_WATCH_RECHECK)
+            UINT64 todo = diff[w] | ~page->accepted[w];
+
+            while (todo)
             {
-                memcpy(page->records[slot], records[i], sizeof(records[0]));
-                page->accepted[word] |= bit;
-                if (state == XS_DESC_WATCH_MAPPED)
+                UINT32 bit_idx = __builtin_ctzll(todo);
+                UINT64 bit = 1ull << bit_idx;
+                UINT32 slot = w * 64u + bit_idx;
+                enum xs_desc_watch_state state;
+
+                todo &= todo - 1;
+                state = xs_desc_scan_slot_locked(dev, h, first + slot, records[slot], generation,
+                        true, host_first + slot, pool_generation);
+                page->accepted[w] &= ~bit;
+                page->mapped[w] &= ~bit;
+                if (state != XS_DESC_WATCH_RECHECK)
                 {
-                    page->mapped[word] |= bit;
-                    xs_desc_add_va(&page->va_range, &page->va_regions, h->entries[first + slot].gpu_va);
+                    memcpy(page->records[slot], records[slot], sizeof(records[0]));
+                    page->accepted[w] |= bit;
+                    if (state == XS_DESC_WATCH_MAPPED)
+                    {
+                        page->mapped[w] |= bit;
+                        xs_desc_add_va(&page->va_range, &page->va_regions, h->entries[first + slot].gpu_va);
+                    }
                 }
             }
         }
-        else ++reused;
-        ++i;
+    }
+    else
+#endif
+    {
+        for (i = 0; i < n; )
+        {
+            UINT32 slot = start + i, word = slot / 64;
+            UINT64 bit = 1ull << (slot % 64);
+            enum xs_desc_watch_state state;
+
+            if (!(slot % 64) && n - i >= 64 && page->accepted[word] == ~0ull
+                    && !memcmp(records[i], page->records[slot], 64 * sizeof(records[0])))
+            {
+                i += 64;
+                continue;
+            }
+            if (!(slot % 8) && n - i >= 8 && ((page->accepted[word] >> (slot % 64)) & 0xff) == 0xff
+                    && !memcmp(records[i], page->records[slot], 8 * sizeof(records[0])))
+            {
+                i += 8;
+                continue;
+            }
+            if (!(page->accepted[word] & bit) || memcmp(records[i], page->records[slot], sizeof(records[0])))
+            {
+                state = xs_desc_scan_slot_locked(dev, h, idx + i, records[i], generation, true, host_first + i, pool_generation);
+                page->accepted[word] &= ~bit;
+                page->mapped[word] &= ~bit;
+                if (state != XS_DESC_WATCH_RECHECK)
+                {
+                    memcpy(page->records[slot], records[i], sizeof(records[0]));
+                    page->accepted[word] |= bit;
+                    if (state == XS_DESC_WATCH_MAPPED)
+                    {
+                        page->mapped[word] |= bit;
+                        xs_desc_add_va(&page->va_range, &page->va_regions, h->entries[first + slot].gpu_va);
+                    }
+                }
+            }
+            ++i;
+        }
     }
 
     /* Resource registration and page assignment use their own locks.
@@ -3401,21 +3476,6 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
                 page->accepted[word] &= ~bit;
             }
         }
-    }
-    if (n == XS_DESC_WATCH_SLOTS)
-    {
-        /* Dense rewrites already need the ordinary publication path. Give
-         * those pages a window without the comparison and sample again. */
-        if (page->primed && reused < XS_DESC_WATCH_SLOTS / 2)
-        {
-            page->bypass = XS_DESC_WATCH_RETRY;
-            page->primed = false;
-            page->va_range = (struct xs_va_range){0};
-            page->va_regions.count = 0;
-            memset(page->accepted, 0, sizeof(page->accepted));
-            memset(page->mapped, 0, sizeof(page->mapped));
-        }
-        else page->primed = true;
     }
 }
 

@@ -3334,11 +3334,13 @@ static inline void d3d12_desc_flush_vk_slot(struct d3d12_descriptor_heap *heap, 
 
 #define VKD3D_DESCRIPTOR_GROUP_LINKED (UINT64_C(1) << VKD3D_DESCRIPTOR_DIRTY_GROUP_SIZE)
 
+#define VKD3D_DESCRIPTOR_GROUP_BATCH_SLOTS 4u
+
 static __thread struct
 {
     struct d3d12_descriptor_heap *heap;
-    unsigned int group;
-    uint32_t mask;
+    unsigned int group[VKD3D_DESCRIPTOR_GROUP_BATCH_SLOTS];
+    uint32_t mask[VKD3D_DESCRIPTOR_GROUP_BATCH_SLOTS];
 } descriptor_group_batch;
 
 static void d3d12_desc_publish_group_batch(void);
@@ -3429,11 +3431,17 @@ static void d3d12_desc_mark_group_mask(struct d3d12_descriptor_heap *heap, unsig
 static void d3d12_desc_publish_group_batch(void)
 {
     struct d3d12_descriptor_heap *heap = descriptor_group_batch.heap;
-    uint32_t mask = descriptor_group_batch.mask;
+    unsigned int s;
 
-    if (!mask) return;
-    descriptor_group_batch.mask = 0;
-    d3d12_desc_mark_group_mask(heap, descriptor_group_batch.group, mask, heap->device);
+    if (!heap) return;
+    for (s = 0; s < VKD3D_DESCRIPTOR_GROUP_BATCH_SLOTS; ++s)
+    {
+        uint32_t mask = descriptor_group_batch.mask[s];
+
+        if (!mask) continue;
+        descriptor_group_batch.mask[s] = 0;
+        d3d12_desc_mark_group_mask(heap, descriptor_group_batch.group[s], mask, heap->device);
+    }
 }
 
 static inline void d3d12_desc_mark_group_as_modified(struct d3d12_descriptor_heap *heap, unsigned int index,
@@ -3446,12 +3454,17 @@ static inline void d3d12_desc_mark_group_as_modified(struct d3d12_descriptor_hea
         d3d12_desc_mark_group_mask(heap, group, mask, device);
     else
     {
-        if (descriptor_group_batch.group != group)
+        unsigned int slot = group & (VKD3D_DESCRIPTOR_GROUP_BATCH_SLOTS - 1u);
+
+        if (descriptor_group_batch.mask[slot] && descriptor_group_batch.group[slot] != group)
         {
-            d3d12_desc_publish_group_batch();
-            descriptor_group_batch.group = group;
+            uint32_t old_mask = descriptor_group_batch.mask[slot];
+
+            descriptor_group_batch.mask[slot] = 0;
+            d3d12_desc_mark_group_mask(heap, descriptor_group_batch.group[slot], old_mask, device);
         }
-        descriptor_group_batch.mask |= mask;
+        descriptor_group_batch.group[slot] = group;
+        descriptor_group_batch.mask[slot] |= mask;
     }
 }
 

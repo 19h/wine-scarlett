@@ -3018,8 +3018,8 @@ static inline void d3d12_desc_replace(struct d3d12_desc *dst, void *view, struct
         vkd3d_view_decref(view, device);
 }
 
-#define VKD3D_DESCRIPTOR_WRITE_BUFFER_SIZE 24
-#define VKD3D_DESCRIPTOR_WRITE_REF_LIMIT 96
+#define VKD3D_DESCRIPTOR_WRITE_BUFFER_SIZE 128
+#define VKD3D_DESCRIPTOR_WRITE_REF_LIMIT 256
 
 struct descriptor_writes
 {

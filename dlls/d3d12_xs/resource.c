@@ -6919,10 +6919,12 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
             }
         }
         sorted = profile ? xs_ft_now() : 0;
-        if (!use_batch && query_ranges && sizeof(void *) == sizeof(UINT64) && xs_watch_parallel_enabled())
+        if (query_ranges && sizeof(void *) == sizeof(UINT64) && xs_watch_parallel_enabled()
+                && (!use_batch || nwatched >= 128u))
         {
             LONG64 start = profile ? xs_ft_now() : 0;
             use_pre = xs_ww_collect_all(&pre, query_ranges, items, nwatched, combined);
+            if (use_pre) use_batch = false;
             if (profile)
             {
                 query_ticks += xs_ft_now() - start;

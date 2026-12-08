@@ -1037,6 +1037,8 @@ struct xs_device
     struct xs_uav_full_scan_ctx *full_scan_ctx;
     PTP_WORK ww_diff_work;
     struct xs_ww_diff_ctx *ww_diff_ctx;
+    CRITICAL_SECTION submit_lock; /* serializes host queue submissions outside sched_lock (order: submit_lock -> sched_lock) */
+    UINT64 sched_enq_seq; /* monotonic sequence for held items under sched_lock */
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);
@@ -1784,6 +1786,7 @@ struct xs_cmd_queue
     ID3D12Resource            *overlay_buffers[3];
     BYTE                      *overlay_data[3];
     LONG                       overlay_drops;
+    bool                       submitting; /* host submission popped from held_head is in flight (dev->sched_lock) */
 };
 C_ASSERT(offsetof(struct xs_cmd_queue, m_Type) == 0x10);
 

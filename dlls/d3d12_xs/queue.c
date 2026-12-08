@@ -1114,7 +1114,7 @@ UINT64 xs_device_gpu_safe_epoch(struct xs_device *dev)
 }
 
 
-static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs_cmd_queue *presenting);
+static void xs_sched_pump(struct xs_device *dev, int force_all, struct xs_cmd_queue *presenting, bool flush_deferred);
 
 /* Mark the queue busy before advancing the device-wide index, so a
  * concurrent sweep cannot count an epoch that has yet to reach the host. */
@@ -1295,11 +1295,16 @@ static DWORD WINAPI xs_dw_worker_proc(void *arg)
         if (b.epoch_fence) ID3D12Fence_Release(b.epoch_fence);
         HeapFree(GetProcessHeap(), 0, b.w);
         /* a value another queue stands at may have landed */
-        if (q->dev->sched_held)
+        if (ReadAcquire(&q->dev->sched_held))
         {
-            EnterCriticalSection(&q->dev->sched_lock);
-            xs_sched_pump_locked(q->dev, 0, NULL);
-            LeaveCriticalSection(&q->dev->sched_lock);
+            if (q->dev->sched_thread && q->dev->sched_event)
+                SetEvent(q->dev->sched_event);
+            else
+            {
+                EnterCriticalSection(&q->dev->submit_lock);
+                xs_sched_pump(q->dev, 0, NULL, false);
+                LeaveCriticalSection(&q->dev->submit_lock);
+            }
         }
     }
     return 0;
@@ -1410,6 +1415,7 @@ struct xs_held
     UINT64                      fence_val;
     ULONGLONG                   since_ms;
     UINT64                      since_frame;
+    UINT64                      enq_seq;
 };
 
 bool xs_waits_enabled(void)
@@ -1844,6 +1850,7 @@ static void xs_cq_held_append(struct xs_cmd_queue *q, struct xs_held *h)
 {
     h->since_ms = GetTickCount64();
     h->since_frame = q->dev->dbg_present_count;
+    h->enq_seq = ++q->dev->sched_enq_seq;
     h->next = NULL;
     if (q->held_tail) q->held_tail->next = h;
     else q->held_head = h;
@@ -1887,19 +1894,33 @@ static bool xs_sched_fence_ready(struct xs_device *dev, struct xs_held *h)
     return ID3D12Fence_GetCompletedValue(h->host_fence) >= h->fence_val;
 }
 
-static void xs_cq_held_pop(struct xs_cmd_queue *q)
+static void xs_held_free(struct xs_device *dev, struct xs_held *h)
 {
-    struct xs_held *h = q->held_head;
     if (!h) return;
-    q->held_head = h->next;
-    if (!q->held_head) q->held_tail = NULL;
-    q->held_count--;
-    InterlockedDecrement(&q->dev->sched_held);
-    if (h->recording) xs_device_put_host_list(q->dev, h->recording);
+    if (h->recording) xs_device_put_host_list(dev, h->recording);
     if (h->fence_event) xs_set_fence_callback(h->host_fence, h->fence_val, h, xs_sched_fence_completed, FALSE);
     if (h->host_fence) ID3D12Fence_Release(h->host_fence);
     if (h->guest_fence) IUnknown_Release((IUnknown *)h->guest_fence);
     HeapFree(GetProcessHeap(), 0, h);
+}
+
+static struct xs_held *xs_cq_held_unlink_head(struct xs_cmd_queue *q)
+{
+    struct xs_held *h = q->held_head;
+    if (!h) return NULL;
+    q->held_head = h->next;
+    if (!q->held_head) q->held_tail = NULL;
+    h->next = NULL;
+    q->held_count--;
+    return h;
+}
+
+static void xs_cq_held_pop(struct xs_cmd_queue *q)
+{
+    struct xs_held *h = xs_cq_held_unlink_head(q);
+    if (!h) return;
+    InterlockedDecrement(&q->dev->sched_held);
+    xs_held_free(q->dev, h);
 }
 
 /* A held queue signal reaches the host queue: from now on the work in front of it is on the host queue too, so the
@@ -1987,21 +2008,38 @@ static bool xs_coalesce_order_points(const struct xs_device *dev)
 }
 
 /* Send what can go. presenting: the queue that presents now (its line and everything held for a whole frame is
- * sent whatever its waits say), NULL otherwise. force_all: empty every line. dev->sched_lock is held. */
-static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs_cmd_queue *presenting)
+ * sent whatever its waits say), NULL otherwise. force_all: empty every line. flush_deferred: clear deferred flags
+ * across all queues before pumping so a single sync serves them.
+ * Caller holds dev->submit_lock and does NOT hold dev->sched_lock (strict order: submit_lock -> sched_lock). */
+static void xs_sched_pump(struct xs_device *dev, int force_all, struct xs_cmd_queue *presenting, bool flush_deferred)
 {
     enum { STACK_UNITS = 64, MAX_PLAIN_UNITS = 256, MIN_FRAGMENTED_WATCH_INTERVALS = 1024 };
-    LONG qi, nq = dev->epoch_queue_count < (LONG)ARRAY_SIZE(dev->epoch_queues) ? dev->epoch_queue_count
-            : (LONG)ARRAY_SIZE(dev->epoch_queues);
-    ULONGLONG now = GetTickCount64(), max_ms = xs_hold_max_ms(), coalesce_ms = xs_coalesce_ms();
+    ULONGLONG now, max_ms = xs_hold_max_ms(), coalesce_ms = xs_coalesce_ms();
     struct xs_unit *extended_run = NULL;
+    struct xs_held **extended_popped = NULL;
     ID3D12CommandQueue *watch_queue = NULL;
-    /* Everything sent here was given before this call, so one sync of title memory serves it all: 1 = made,
+    /* Everything sent here that was enqueued before the last sync shares it: 1 = made,
      * 2 = made on a direct queue (only that one uploads textures). Without coalescing, each batch syncs. */
     UINT synced = 0;
-    bool progress;
+    UINT64 synced_seq = 0;
+    bool progress, allow_force_present = force_all != 0;
+
+    EnterCriticalSection(&dev->sched_lock);
+    if (flush_deferred && dev->sched_held)
+    {
+        LONG qi, nq = dev->epoch_queue_count < (LONG)ARRAY_SIZE(dev->epoch_queues) ? dev->epoch_queue_count
+                : (LONG)ARRAY_SIZE(dev->epoch_queues);
+        struct xs_held *h;
+
+        for (qi = 0; qi < nq; ++qi)
+            if (dev->epoch_queues[qi])
+                for (h = dev->epoch_queues[qi]->held_head; h; h = h->next) h->deferred = false;
+    }
     do
     {
+        LONG qi, nq = dev->epoch_queue_count < (LONG)ARRAY_SIZE(dev->epoch_queues) ? dev->epoch_queue_count
+                : (LONG)ARRAY_SIZE(dev->epoch_queues);
+        now = GetTickCount64();
         progress = false;
         for (qi = 0; qi < nq; ++qi)
         {
@@ -2009,16 +2047,18 @@ static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs
             if (!q) continue;
             while (q->held_head)
             {
-                struct xs_held *h = q->held_head, *e;
-                struct vkd3d_queue_fence_signal guest, *tail_signal = NULL;
+                struct xs_held *h = q->held_head, *e, *tail_sig_node = NULL;
+                struct vkd3d_queue_fence_signal guest = {0}, *tail_signal = NULL;
                 struct xs_unit stack_run[STACK_UNITS], *run = stack_run;
+                struct xs_held *stack_popped[STACK_UNITS], **popped = stack_popped;
                 UINT n = 0, i;
-                bool direct = q->m_Type == D3D12_COMMAND_LIST_TYPE_DIRECT, sync;
+                UINT64 batch_max_seq = 0, sync_watermark = 0;
+                bool direct = q->m_Type == D3D12_COMMAND_LIST_TYPE_DIRECT, sync, reuse_ok;
                 bool plain = coalesce_ms && dev->sparse
                         && ReadAcquire(&dev->sparse_legacy_watch_intervals) >= MIN_FRAGMENTED_WATCH_INTERVALS;
-                bool forced_present = force_all || (presenting && (q == presenting
+                bool forced_present = force_all || (allow_force_present && presenting && (q == presenting
                         || h->since_frame + 1 < dev->dbg_present_count));
-                bool forced_age = !forced_present && now - h->since_ms >= max_ms;
+                bool forced_age = !forced_present && now >= h->since_ms && now - h->since_ms >= max_ms;
 
                 if (h->kind == XS_HELD_SIGNAL)
                 {
@@ -2044,7 +2084,7 @@ static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs
                     bool ordered = e->wait_count || e->dw_count || e->rb_count;
                     int met;
                     /* deferred lists wait for an ordering point, or until they are old */
-                    if (e->deferred && !force_all && !presenting && now - e->since_ms < coalesce_ms) break;
+                    if (e->deferred && !force_all && !presenting && (now < e->since_ms || now - e->since_ms < coalesce_ms)) break;
                     if (n >= STACK_UNITS && (!plain || ordered)) break;
                     if (n == STACK_UNITS)
                     {
@@ -2052,8 +2092,12 @@ static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs
                          * scan without delaying a CPU or guest queue notification. */
                         if (!extended_run && !(extended_run = HeapAlloc(GetProcessHeap(), 0,
                                 MAX_PLAIN_UNITS * sizeof(*extended_run)))) break;
+                        if (!extended_popped && !(extended_popped = HeapAlloc(GetProcessHeap(), 0,
+                                MAX_PLAIN_UNITS * sizeof(*extended_popped)))) break;
                         memcpy(extended_run, stack_run, sizeof(stack_run));
+                        memcpy(extended_popped, stack_popped, sizeof(stack_popped));
                         run = extended_run;
+                        popped = extended_popped;
                     }
                     met = xs_waits_met(dev, e->waits, e->wait_count);
                     if (!met)
@@ -2069,7 +2113,7 @@ static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs
                             if (e->wait_count) xs_wait_read(dev, &e->waits[0], &v);
                             if (c <= 16 || !(c & (c - 1)))
                                 WARN("HELD_TOO_LONG #%ld queue %p (type %u): sent after %I64u ms; first of %u waits: %u-bit value at %#I64x is %#I64x, func %u ref %#I64x mask %#I64x\n",
-                                        (long)c, q, (UINT)q->m_Type, now - e->since_ms, e->wait_count,
+                                        (long)c, q, (UINT)q->m_Type, now >= e->since_ms ? now - e->since_ms : 0ull, e->wait_count,
                                         e->wait_count ? e->waits[0].size * 8u : 0u, e->wait_count ? e->waits[0].va : 0ull, v,
                                         e->wait_count ? (UINT)e->waits[0].func : 0u, e->wait_count ? e->waits[0].ref : 0ull,
                                         e->wait_count ? e->waits[0].mask : 0ull);
@@ -2084,65 +2128,93 @@ static void xs_sched_pump_locked(struct xs_device *dev, int force_all, struct xs
                     run[n].wait_count = e->wait_count;
                     run[n].dw_count = e->dw_count;
                     run[n].rb_count = e->rb_count;
+                    if (e->enq_seq > batch_max_seq) batch_max_seq = e->enq_seq;
                     plain = plain && !ordered;
                     ++n;
                 }
                 if (!n) break;
-                if (e && e->kind == XS_HELD_SIGNAL && e->host_fence)
+                for (i = 0; i < n; ++i) popped[i] = xs_cq_held_unlink_head(q);
+                if (q->held_head && q->held_head->kind == XS_HELD_SIGNAL && q->held_head->host_fence)
                 {
-                    guest = (struct vkd3d_queue_fence_signal){e->host_fence, e->fence_val};
+                    tail_sig_node = xs_cq_held_unlink_head(q);
+                    guest = (struct vkd3d_queue_fence_signal){tail_sig_node->host_fence, tail_sig_node->fence_val};
                     tail_signal = &guest;
                 }
-                /* Consecutive plain runs on the same host queue can share a
-                 * watch scan. Keep per-run sparse binds, clears and texture
-                 * discovery. Notifications and transient retirement end reuse. */
+                /* Only reuse an earlier sync for pieces already enqueued before that sync started. */
+                if (batch_max_seq > synced_seq)
+                {
+                    synced = 0;
+                    watch_queue = NULL;
+                }
                 sync = dev->sparse ? !plain || watch_queue != q->host_queue
                         : !coalesce_ms || (!(synced & 2) && !(synced && !direct));
-                if (xs_cq_submit_units_ex(q, run, n, sync, n > STACK_UNITS ? STACK_UNITS : 0, tail_signal)
-                        && plain && !tail_signal)
+                if (sync) sync_watermark = dev->sched_enq_seq;
+                /* Keep q->submitting=true and dev->sched_held elevated while submitting outside sched_lock,
+                 * so concurrent ExecuteCommandLists/Signal/Wait append to held_tail without blocking on uploads. */
+                q->submitting = true;
+                LeaveCriticalSection(&dev->sched_lock);
+
+                reuse_ok = xs_cq_submit_units_ex(q, run, n, sync, n > STACK_UNITS ? STACK_UNITS : 0, tail_signal);
+                for (i = 0; i < n; ++i) xs_held_free(dev, popped[i]);
+
+                EnterCriticalSection(&dev->sched_lock);
+                now = GetTickCount64();
+                q->submitting = false;
+                InterlockedExchangeAdd(&dev->sched_held, -(LONG)n);
+                if (tail_sig_node)
+                {
+                    if (!guest.fence)
+                    {
+                        xs_held_land_signal(tail_sig_node);
+                        InterlockedDecrement(&dev->sched_held);
+                        xs_held_free(dev, tail_sig_node);
+                    }
+                    else
+                    {
+                        tail_sig_node->next = q->held_head;
+                        q->held_head = tail_sig_node;
+                        if (!q->held_tail) q->held_tail = tail_sig_node;
+                        q->held_count++;
+                    }
+                }
+                if (reuse_ok && plain && !tail_signal)
                     watch_queue = q->host_queue;
                 else watch_queue = NULL;
-                if (sync) synced |= direct ? 3 : 1;
-                for (i = 0; i < n; ++i) xs_cq_held_pop(q);
-                if (tail_signal && !guest.fence)
+                if (sync)
                 {
-                    xs_held_land_signal(q->held_head);
-                    xs_cq_held_pop(q);
+                    synced |= direct ? 3 : 1;
+                    synced_seq = sync_watermark;
                 }
                 progress = true;
             }
         }
+        if (!progress && presenting && !allow_force_present)
+        {
+            allow_force_present = true;
+            progress = true;
+        }
     } while (progress);
+    LeaveCriticalSection(&dev->sched_lock);
+    if (extended_popped) HeapFree(GetProcessHeap(), 0, extended_popped);
     if (extended_run) HeapFree(GetProcessHeap(), 0, extended_run);
-}
-
-/* An ordering point: whatever ExecuteCommandLists deferred on any queue may go now, in one sync where it can.
- * dev->sched_lock is held. */
-static void xs_sched_flush_locked(struct xs_device *dev)
-{
-    LONG qi, nq = dev->epoch_queue_count < (LONG)ARRAY_SIZE(dev->epoch_queues) ? dev->epoch_queue_count
-            : (LONG)ARRAY_SIZE(dev->epoch_queues);
-    struct xs_held *h;
-
-    if (!dev->sched_held) return;
-    for (qi = 0; qi < nq; ++qi)
-        if (dev->epoch_queues[qi])
-            for (h = dev->epoch_queues[qi]->held_head; h; h = h->next) h->deferred = false;
-    xs_sched_pump_locked(dev, 0, NULL);
 }
 
 static void xs_sched_release_queue(struct xs_cmd_queue *q)
 {
     struct xs_held *h;
 
+    EnterCriticalSection(&q->dev->submit_lock);
     EnterCriticalSection(&q->dev->sched_lock);
     if (q->held_head)
     {
         for (h = q->held_head; h; h = h->next) h->deferred = false;
-        xs_sched_pump_locked(q->dev, 0, NULL);
+        LeaveCriticalSection(&q->dev->sched_lock);
+        xs_sched_pump(q->dev, 0, NULL, false);
+        EnterCriticalSection(&q->dev->sched_lock);
         while (q->held_head) xs_cq_held_pop(q);
     }
     LeaveCriticalSection(&q->dev->sched_lock);
+    LeaveCriticalSection(&q->dev->submit_lock);
 }
 
 static DWORD xs_sched_timeout_locked(struct xs_device *dev)
@@ -2157,7 +2229,7 @@ static DWORD xs_sched_timeout_locked(struct xs_device *dev)
         ULONGLONG elapsed;
 
         if (!q || !q->held_head) continue;
-        elapsed = now - q->held_head->since_ms;
+        elapsed = now >= q->held_head->since_ms ? now - q->held_head->since_ms : 0;
         if (q->held_head->kind == XS_HELD_PART && q->held_head->deferred && coalesce_ms)
         {
             timeout = min(timeout, elapsed < coalesce_ms ? (DWORD)(coalesce_ms - elapsed) : 1);
@@ -2178,17 +2250,19 @@ static DWORD WINAPI xs_sched_thread_proc(void *arg)
     {
         WaitForSingleObject(dev->sched_event, timeout);
         if (ReadAcquire(&dev->sched_stop)) break;
-        EnterCriticalSection(&dev->sched_lock);
-        if (dev->sched_held)
+        if (ReadAcquire(&dev->sched_held))
         {
             LONG64 ep_t0 = xs_exec_prof_enabled() ? xs_ft_now() : 0;
-            xs_sched_pump_locked(dev, 0, NULL);
+            EnterCriticalSection(&dev->submit_lock);
+            xs_sched_pump(dev, 0, NULL, false);
+            LeaveCriticalSection(&dev->submit_lock);
             if (ep_t0)
             {
                 __atomic_fetch_add(&g_exec_prof.pump_in_thread, xs_ft_now() - ep_t0, __ATOMIC_RELAXED);
                 InterlockedIncrement(&g_exec_prof.pump_in_thread_n);
             }
         }
+        EnterCriticalSection(&dev->sched_lock);
         timeout = dev->sched_held ? xs_sched_timeout_locked(dev) : INFINITE;
         LeaveCriticalSection(&dev->sched_lock);
     }
@@ -2209,20 +2283,23 @@ void xs_device_stop_scheduler(struct xs_device *dev)
 
 void xs_device_flush_deferred(struct xs_device *dev)
 {
-    if (!dev || !dev->sched_held) return;
-    EnterCriticalSection(&dev->sched_lock);
-    xs_sched_flush_locked(dev);
-    LeaveCriticalSection(&dev->sched_lock);
+    if (!dev || !ReadAcquire(&dev->sched_held)) return;
+    EnterCriticalSection(&dev->submit_lock);
+    xs_sched_pump(dev, 0, NULL, true);
+    LeaveCriticalSection(&dev->submit_lock);
 }
 
 /* something is held: make sure somebody looks at the lines again. dev->sched_lock is held. */
-static void xs_sched_kick_locked(struct xs_device *dev)
+static void xs_sched_kick_locked(struct xs_device *dev, bool wake_event)
 {
     if (!dev->sched_held) return;
     if (!dev->sched_event) dev->sched_event = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (!dev->sched_thread && dev->sched_event)
+    {
         dev->sched_thread = CreateThread(NULL, 0, xs_sched_thread_proc, dev, 0, NULL);
-    if (dev->sched_event) SetEvent(dev->sched_event);
+        wake_event = true;
+    }
+    if (wake_event && dev->sched_event) SetEvent(dev->sched_event);
 }
 
 static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_list *const *lists)
@@ -2418,7 +2495,8 @@ static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd
     struct xs_device *dev = q->dev;
     struct xs_unit stack_units[64], *units = stack_units;
     UINT i, n = 0, total = 0, k = 0;
-    bool plain, defer = xs_coalesce_ms() != 0;
+    bool plain, defer = xs_coalesce_ms() != 0, need_flush = false, hold_failed = false;
+    LONG prev_held;
 
     if (!dev || !lists || !q->shares_host_queue || !xs_waits_enabled())
     {
@@ -2431,6 +2509,7 @@ static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd
         }
         return;
     }
+    if (!defer) EnterCriticalSection(&dev->submit_lock);
     {
         LONG64 ep_t0 = xs_exec_prof_enabled() ? xs_ft_now() : 0;
         EnterCriticalSection(&dev->sched_lock);
@@ -2440,7 +2519,7 @@ static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd
             InterlockedIncrement(&g_exec_prof.sched_wait_n);
         }
     }
-    plain = !q->held_head && !defer;
+    plain = !q->held_head && !q->submitting && !defer;
     for (i = 0; i < count; ++i)
     {
         if (!lists[i]) continue;
@@ -2450,15 +2529,17 @@ static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd
     if (plain)
     {
         /* nothing waits and nothing is in front: straight to the host queue */
-        xs_cq_exec_inner(q, count, lists);
-        if (dev->sched_held) xs_sched_pump_locked(dev, 0, NULL);
         LeaveCriticalSection(&dev->sched_lock);
+        xs_cq_exec_inner(q, count, lists);
+        if (ReadAcquire(&dev->sched_held)) xs_sched_pump(dev, 0, NULL, false);
+        LeaveCriticalSection(&dev->submit_lock);
         return;
     }
     if (total > ARRAY_SIZE(stack_units) && !(units = HeapAlloc(GetProcessHeap(), 0, total * sizeof(*units))))
     {
         ERR("no memory for %u pieces: submission dropped\n", total);
         LeaveCriticalSection(&dev->sched_lock);
+        if (!defer) LeaveCriticalSection(&dev->submit_lock);
         return;
     }
     for (i = 0; i < count; ++i)
@@ -2491,7 +2572,7 @@ static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd
     }
     /* what can go at once: everything up to the first piece whose waits do not hold (coalescing: nothing, the
      * next ordering point sends it) */
-    if (!q->held_head && !defer)
+    if (!q->held_head && !q->submitting && !defer)
     {
         while (k < n)
         {
@@ -2501,37 +2582,64 @@ static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd
             ++k;
         }
     }
-    if (k) xs_cq_submit_units(q, units, k);
+    if (k)
+    {
+        q->submitting = true;
+        LeaveCriticalSection(&dev->sched_lock);
+        xs_cq_submit_units(q, units, k);
+        EnterCriticalSection(&dev->sched_lock);
+        q->submitting = false;
+    }
+    prev_held = dev->sched_held;
     for (i = k; i < n; ++i)
     {
         if (!units[i].recording) continue;
         if (!xs_cq_hold_unit(q, &units[i], defer))
         {
-            /* cannot keep it: send it now rather than lose it */
-            xs_cq_submit_units(q, &units[i], 1);
+            hold_failed = true;
+            break;
         }
     }
+    if (hold_failed)
+    {
+        LeaveCriticalSection(&dev->sched_lock);
+        if (defer) EnterCriticalSection(&dev->submit_lock);
+        for (; i < n; ++i)
+            if (units[i].recording) xs_cq_submit_units(q, &units[i], 1);
+        xs_sched_pump(dev, 0, NULL, false);
+        LeaveCriticalSection(&dev->submit_lock);
+        if (units != stack_units) HeapFree(GetProcessHeap(), 0, units);
+        return;
+    }
+    /* Ensure the background scheduler exists before checking xs_coalesce_order_points(). */
+    xs_sched_kick_locked(dev, !defer || prev_held == 0);
     /* The CPU can poll labels and readbacks. Flush before returning unless
      * the scheduler owns the bounded submission window. */
     if (defer && !xs_coalesce_order_points(dev))
         for (i = 0; i < n; ++i)
             if (units[i].dw_count || units[i].rb_count)
             {
-                xs_sched_flush_locked(dev);
+                need_flush = true;
                 break;
             }
-    /* the pieces just sent may carry the values held pieces stand at (of this queue or of others) */
+    LeaveCriticalSection(&dev->sched_lock);
+    if (!defer)
     {
         LONG64 ep_t0 = xs_exec_prof_enabled() ? xs_ft_now() : 0;
-        xs_sched_pump_locked(dev, 0, NULL);
+        xs_sched_pump(dev, 0, NULL, false);
         if (ep_t0)
         {
             __atomic_fetch_add(&g_exec_prof.pump_in_exec, xs_ft_now() - ep_t0, __ATOMIC_RELAXED);
             InterlockedIncrement(&g_exec_prof.pump_in_exec_n);
         }
+        LeaveCriticalSection(&dev->submit_lock);
     }
-    xs_sched_kick_locked(dev);
-    LeaveCriticalSection(&dev->sched_lock);
+    else if (need_flush)
+    {
+        EnterCriticalSection(&dev->submit_lock);
+        xs_sched_pump(dev, 0, NULL, true);
+        LeaveCriticalSection(&dev->submit_lock);
+    }
     if (units != stack_units) HeapFree(GetProcessHeap(), 0, units);
 }
 
@@ -2579,8 +2687,9 @@ static HRESULT WINAPI xs_cq_Signal(struct xs_cmd_queue *q, struct xs_fence *f, U
          * appears at the fence's GPU address only once that work is on the host queue: a GPU wait of another
          * queue reading it earlier would let the waiting work overtake the work it waits for (it was written
          * here before, held or not). */
+        bool need_flush = false;
         EnterCriticalSection(&q->dev->sched_lock);
-        if (q->held_head && xs_cq_hold_fence(q, XS_HELD_SIGNAL, f, val))
+        if ((q->held_head || q->submitting) && xs_cq_hold_fence(q, XS_HELD_SIGNAL, f, val))
         {
             InterlockedIncrement(&q->dev->ws_signals_held);
             hr = S_OK;
@@ -2592,10 +2701,16 @@ static HRESULT WINAPI xs_cq_Signal(struct xs_cmd_queue *q, struct xs_fence *f, U
         }
         if (xs_coalesce_ms())
         {
-            if (xs_coalesce_order_points(q->dev)) xs_sched_kick_locked(q->dev);
-            else xs_sched_flush_locked(q->dev);
+            if (xs_coalesce_order_points(q->dev)) xs_sched_kick_locked(q->dev, true);
+            else need_flush = true;
         }
         LeaveCriticalSection(&q->dev->sched_lock);
+        if (need_flush)
+        {
+            EnterCriticalSection(&q->dev->submit_lock);
+            xs_sched_pump(q->dev, 0, NULL, true);
+            LeaveCriticalSection(&q->dev->submit_lock);
+        }
         return hr;
     }
     hr = ID3D12CommandQueue_Signal(q->host_queue, f->host_fence, val);
@@ -2617,10 +2732,10 @@ static HRESULT WINAPI xs_cq_Wait(struct xs_cmd_queue *q, struct xs_fence *f, UIN
     {
         /* only this title queue stands; a host queue wait would stop all of them (they share the host queue) */
         EnterCriticalSection(&q->dev->sched_lock);
-        if (q->held_head || ID3D12Fence_GetCompletedValue(f->host_fence) < val)
+        if (q->held_head || q->submitting || ID3D12Fence_GetCompletedValue(f->host_fence) < val)
         {
             xs_cq_hold_fence(q, XS_HELD_FENCE_WAIT, f, val);
-            xs_sched_kick_locked(q->dev);
+            xs_sched_kick_locked(q->dev, true);
         }
         LeaveCriticalSection(&q->dev->sched_lock);
         return S_OK;
@@ -2926,8 +3041,8 @@ static void xs_dump_targets(struct xs_cmd_queue *q)
             || FAILED(ID3D12Device2_CreateFence(dev->host_dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&fence)))
         goto done;
     /* Queue all readbacks before a subsequent submission can clear or reuse the
-     * targets. Release the scheduler before waiting for the GPU or writing files. */
-    EnterCriticalSection(&dev->sched_lock);
+     * targets. Release the submission lock before waiting for the GPU or writing files. */
+    EnterCriticalSection(&dev->submit_lock);
     for (i = 0; i < n; ++i)
     {
         struct xs_resource *res = dev->dump_set[i];
@@ -3001,7 +3116,7 @@ static void xs_dump_targets(struct xs_cmd_queue *q)
         ID3D12CommandList *one = (ID3D12CommandList *)cl;
         ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, 1, &one);
         ID3D12CommandQueue_Signal(q->host_queue, fence, 1);
-        LeaveCriticalSection(&dev->sched_lock);
+        LeaveCriticalSection(&dev->submit_lock);
         if ((ev = CreateEventW(NULL, FALSE, FALSE, NULL)))
         {
             if (SUCCEEDED(ID3D12Fence_SetEventOnCompletion(fence, 1, ev))) WaitForSingleObject(ev, 180000);
@@ -3047,7 +3162,7 @@ static void xs_dump_targets(struct xs_cmd_queue *q)
             ID3D12Resource_Unmap(t->buf, 0, NULL);
         }
     }
-    else LeaveCriticalSection(&dev->sched_lock);
+    else LeaveCriticalSection(&dev->submit_lock);
     WARN("DUMP_TARGETS f=%I64u: %ld of %ld textures written to %s\n", q->present_count, (long)written, (long)n, dir ? dir : ".");
 done:
     for (i = 0; i < k; ++i) if (it[i].buf) ID3D12Resource_Release(it[i].buf);
@@ -3416,17 +3531,14 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
         q->dev->dbg_present_count = q->present_count;
         q->overlay_drops = xs_device_on_frame_present(q->dev);
     }
-    if (q->dev && q->dev->sched_held)
+    if (q->dev && ReadAcquire(&q->dev->sched_held))
     {
         LONG64 pump_t0 = xs_ft_now();
 
-        /* the frame is over: what this queue still holds belongs to it, and so does what has waited a whole frame */
-        EnterCriticalSection(&q->dev->sched_lock);
-        /* other queues' deferred lists first, in one sync: a forced fence wait of this queue must not overtake
-         * the work it waits for */
-        if (xs_coalesce_ms()) xs_sched_flush_locked(q->dev);
-        xs_sched_pump_locked(q->dev, 0, q);
-        LeaveCriticalSection(&q->dev->sched_lock);
+        /* the frame is over: flush deferred lists on all queues and drain this queue in ONE shared sync */
+        EnterCriticalSection(&q->dev->submit_lock);
+        xs_sched_pump(q->dev, 0, q, xs_coalesce_ms() != 0);
+        LeaveCriticalSection(&q->dev->submit_lock);
         xs_ft_add(XS_FT_PRESENT_PUMP, pump_t0);
     }
     if (q->dev && (q->dev->dump_collect || XS_GETENV("XS_DUMP_TARGETS")))

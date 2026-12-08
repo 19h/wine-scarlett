@@ -397,6 +397,12 @@ static inline bool xs_spv_feature_on(const char *env_name)
     return !xs_spv_legacy_emit();
 }
 
+static inline bool xs_spv_feature_opt_in(const char *env_name)
+{
+    const char *e = getenv(env_name);
+    return e && e[0] && strcmp(e, "0") != 0;
+}
+
 /* ============================================================================
  * SPIR-V 1.6 Emitter & Persistent Shader Cache
  * ============================================================================ */

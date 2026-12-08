@@ -219,7 +219,7 @@ static bool inst_is_cross_lane_or_mem(const struct xs_gfx10_inst *in)
 
 /* Classify exact register uses and unconditional kills (defs) for one instruction.
  * Soundness rule: any unknown/complex opcode over-approximates `use` and under-approximates `def`. */
-static void inst_use_def(const struct xs_gfx10_inst *in, bool wave32, bool exec_all_active,
+static void inst_use_def(const struct xs_gfx10_inst *in, bool wave32, bool cs_mask_mode, bool exec_all_active,
         struct xs_reg_live *use, struct xs_reg_live *def, bool *writes_scc, bool *writes_vcc_carry,
         UINT16 *carry_sdst, bool *writes_vgpr_dst, UINT32 *vgpr_dst)
 {
@@ -294,7 +294,9 @@ static void inst_use_def(const struct xs_gfx10_inst *in, bool wave32, bool exec_
         bool wide_s0 = (in->op == 0x0bu || (in->op >= 0x0fu && in->op <= 0x1du && (in->op & 1u))
                 || in->op == 0x1fu || in->op == 0x21u || in->op == 0x23u);
         bool wide_s1 = (in->op == 0x0bu || (in->op >= 0x0fu && in->op <= 0x1du && (in->op & 1u)));
-        bool wide_dst = (wide_s0 || in->op == 0x25u);
+        /* In !cs_mask_mode, 64-bit mask ops (0x0b, odd 0x0f..0x1d) leave dst+1 untouched; in cs_mask_mode they write both halves. */
+        bool wide_dst = ((cs_mask_mode ? wide_s0 : (in->op == 0x1fu || in->op == 0x21u || in->op == 0x23u))
+                || in->op == 0x25u);
         mask_add_op(use, in->src0, wide_s0);
         mask_add_op(use, in->src1, wide_s1);
         if (in->op == 0x04u || in->op == 0x05u || in->op == 0x0au || in->op == 0x0bu)
@@ -413,12 +415,12 @@ static void inst_use_def(const struct xs_gfx10_inst *in, bool wave32, bool exec_
         }
         else
         {
-            bool wide_src = (in->op == 0x06u || in->op == 0x07u || in->op == 0x0fu
-                    || in->op == 0x10u || in->op == 0x15u || in->op == 0x1au
-                    || in->op == 0x1bu || in->op == 0x1cu || in->op == 0x1du
-                    || in->op == 0x2fu || in->op == 0x30u || in->op == 0x31u
-                    || in->op == 0x38u || in->op == 0x39u || in->op == 0x3au);
+            bool wide_src = (in->op == 0x04u || in->op == 0x06u || in->op == 0x07u || in->op == 0x0fu
+                    || in->op == 0x10u || in->op == 0x15u || (in->op >= 0x16u && in->op <= 0x1du)
+                    || in->op == 0x2fu || in->op == 0x30u || in->op == 0x31u || in->op == 0x34u
+                    || in->op == 0x38u || in->op == 0x39u || in->op == 0x3au || in->op == 0x3du || in->op == 0x3eu);
             bool preserves_dst = in->sdwa_valid || in->dpp_mode != 0
+                    || in->op == 0x0au /* v_cvt_f16_f32 (wr_v_f16_half) */
                     || (in->op >= 0x50u && in->op <= 0x67u); /* 16-bit half-preserving ops */
             UINT32 dv = in->dst >= GFX10_OP_VGPR0 ? in->dst - GFX10_OP_VGPR0 : 0u;
             mask_add_op(use, in->src0, wide_src);
@@ -438,7 +440,9 @@ static void inst_use_def(const struct xs_gfx10_inst *in, bool wave32, bool exec_
     case GFX10_ENC_VOP2:
     {
         UINT32 dv = in->dst >= GFX10_OP_VGPR0 ? in->dst - GFX10_OP_VGPR0 : 0u;
-        bool reads_dst = (in->op == 0x2bu || in->op == 0x36u); /* v_fmac_f32, v_fmac_f16 */
+        bool reads_dst = (in->op == 0x02u || in->op == 0x06u || in->op == 0x0du
+                || in->op == 0x1fu || in->op == 0x2bu || in->op == 0x36u
+                || in->op == 0x3cu); /* dot2c/mac_legacy/dot4c/mac/fmac_f32/fmac_f16/pk_fmac_f16 */
         bool partial_dst = in->sdwa_valid || in->dpp_mode != 0
                 || (in->op >= 0x32u && in->op <= 0x3bu); /* f16 half-preserving ops */
         mask_add_op(use, in->src0, false);
@@ -506,17 +510,31 @@ static void inst_use_def(const struct xs_gfx10_inst *in, bool wave32, bool exec_
             bool is_carry_out = (in->op == 0x128u || in->op == 0x129u || in->op == 0x12au
                     || in->op == 0x30fu || in->op == 0x310u || in->op == 0x319u
                     || in->op == 0x16du || in->op == 0x16eu || in->op == 0x176u || in->op == 0x177u);
-            bool wide_op = (in->op == 0x176u || in->op == 0x177u || in->op == 0x16du || in->op == 0x16eu
+            bool wide_op = (in->op == 0x160u || in->op == 0x170u
+                    || in->op == 0x176u || in->op == 0x177u || in->op == 0x16du || in->op == 0x16eu
+                    || in->op == 0x183u || in->op == 0x186u || in->op == 0x187u
+                    || in->op == 0x18fu || in->op == 0x190u || in->op == 0x195u
+                    || (in->op >= 0x197u && in->op <= 0x19au)
+                    || in->op == 0x1afu || in->op == 0x1b1u || in->op == 0x1b4u
+                    || in->op == 0x1b8u || in->op == 0x1bcu || in->op == 0x1bdu
+                    || in->op == 0x252u || (in->op >= 0x264u && in->op <= 0x268u)
                     || in->op == 0x285u || in->op == 0x286u || in->op == 0x287u
                     || (in->op >= 0x289u && in->op <= 0x291u)
-                    || in->op == 0x186u || in->op == 0x187u || in->op == 0x18fu || in->op == 0x190u);
-            bool reads_dst = (in->op == 0x12bu || in->op == 0x136u); /* v_fmac_f32/f16 */
+                    || (in->op >= 0x2ffu && in->op <= 0x301u));
+            bool reads_dst = (in->op == 0x102u || in->op == 0x106u || in->op == 0x10du
+                    || in->op == 0x11fu || in->op == 0x12bu || in->op == 0x136u
+                    || in->op == 0x13cu); /* dot2c/mac_legacy/dot4c/mac/fmac_f32/fmac_f16/pk_fmac_f16 */
             bool preserves_dst = wide_op
+                    || in->op == 0x18au /* v_cvt_f16_f32 */
                     || (in->op >= 0x132u && in->op <= 0x13bu)
                     || (in->op >= 0x1d0u && in->op <= 0x1e7u)
                     || (in->op >= 0x303u && in->op <= 0x30eu)
+                    || in->op == 0x314u /* v_lshlrev_b16 */
+                    || in->op == 0x340u || in->op == 0x342u || in->op == 0x343u /* mad_u16, interp_p1*_f16 no-op */
                     || in->op == 0x344u || in->op == 0x345u || in->op == 0x346u
-                    || in->op == 0x35bu || in->op == 0x35cu || in->op == 0x35du
+                    || in->op == 0x34bu || in->op == 0x351u || in->op == 0x354u
+                    || in->op == 0x357u || in->op == 0x35au || in->op == 0x35bu
+                    || in->op == 0x35cu || in->op == 0x35du || in->op == 0x35eu || in->op == 0x35fu
                     || in->op == 0x377u || in->op == 0x378u;
             mask_add_op(use, in->src0, wide_op);
             mask_add_op(use, in->src1, wide_op);
@@ -544,14 +562,15 @@ static void inst_use_def(const struct xs_gfx10_inst *in, bool wave32, bool exec_
     {
         UINT32 dv = in->dst >= GFX10_OP_VGPR0 ? in->dst - GFX10_OP_VGPR0 : 0u;
         bool reads_dst = (in->op == 0x3cu); /* v_pk_fmac_f16 */
+        bool preserves_dst = (in->op == 0x21u || in->op == 0x22u); /* v_fma_mixlo_f16, v_fma_mixhi_f16 */
         mask_add_op(use, in->src0, false);
         mask_add_op(use, in->src1, false);
         mask_add_op(use, in->src2, false);
-        if (reads_dst) mask_set_v(use, dv);
+        if (reads_dst || preserves_dst) mask_set_v(use, dv);
         if (!exec_all_active) use->spec |= SPEC_EXEC_LO | (wave32 ? 0u : SPEC_EXEC_HI);
-        if (exec_all_active && in->dst >= GFX10_OP_VGPR0)
+        if (exec_all_active && !preserves_dst && in->dst >= GFX10_OP_VGPR0)
             mask_set_v(def, dv);
-        if (in->dst >= GFX10_OP_VGPR0)
+        if (!preserves_dst && in->dst >= GFX10_OP_VGPR0)
         {
             *writes_vgpr_dst = true;
             *vgpr_dst = dv;
@@ -580,11 +599,13 @@ static void inst_use_def(const struct xs_gfx10_inst *in, bool wave32, bool exec_
             mask_set_v(use, in->vaddr);
             if (in->idxen && in->offen) mask_set_v(use, in->vaddr + 1u);
         }
-        /* Conservatively mark vdata[0..3] used on stores/atomics (or glc return) */
+        /* Conservatively mark vdata[0..3] used on stores/atomics (or d16_hi RMW loads) */
         if (in->enc == GFX10_ENC_MUBUF && ((in->op >= 0x04u && in->op <= 0x07u)
                 || (in->op >= 0x18u && in->op <= 0x1fu)
                 || (in->op >= 0x30u && in->op <= 0x6fu)
-                || (in->op >= 0x74u && in->op <= 0x77u)))
+                || (in->op >= 0x74u && in->op <= 0x77u)
+                || in->op == 0x81u /* buffer_load_format_d16_hi_x preserves low 16 bits */
+                || (in->op >= 0x84u && in->op <= 0x87u)))
         {
             for (k = 0; k < 4u; ++k) mask_set_v(use, in->vdata + k);
         }
@@ -609,7 +630,7 @@ static void inst_use_def(const struct xs_gfx10_inst *in, bool wave32, bool exec_
                 mask_set_v(use, in->vaddr + k);
         }
         /* Image stores and atomics read vdata[0..3] */
-        if ((in->op >= 0x08u && in->op <= 0x0bu) || (in->op >= 0x10u && in->op <= 0x1cu))
+        if ((in->op >= 0x08u && in->op <= 0x0bu) || (in->op >= 0x0fu && in->op <= 0x1cu))
         {
             for (k = 0; k < 4u; ++k) mask_set_v(use, in->vdata + k);
         }
@@ -620,6 +641,8 @@ static void inst_use_def(const struct xs_gfx10_inst *in, bool wave32, bool exec_
         mask_set_v(use, in->vaddr);
         for (k = 0; k < 4u; ++k) mask_set_v(use, in->vdata + k);
         for (k = 0; k < 4u; ++k) mask_set_v(use, in->vdata2 + k);
+        if (in->op >= 0xa4u && in->op <= 0xa7u) /* ds_read_*_d16_hi preserves low 16 bits of dst */
+            mask_set_v(use, in->dst >= GFX10_OP_VGPR0 ? in->dst - GFX10_OP_VGPR0 : in->dst);
         use->spec |= SPEC_M0 | SPEC_EXEC_LO | (wave32 ? 0u : SPEC_EXEC_HI);
         break;
 
@@ -636,9 +659,17 @@ static void inst_use_def(const struct xs_gfx10_inst *in, bool wave32, bool exec_
         break;
 
     case GFX10_ENC_EXP:
-        for (k = 0; k < 4u; ++k)
-            if (in->exp_en & (1u << k))
-                mask_set_v(use, in->exp_vsrc[k]);
+        if (in->exp_compr)
+        {
+            if (in->exp_en & 0x3u) mask_set_v(use, in->exp_vsrc[0]);
+            if (in->exp_en & 0xcu) mask_set_v(use, in->exp_vsrc[1]);
+        }
+        else
+        {
+            for (k = 0; k < 4u; ++k)
+                if (in->exp_en & (1u << k))
+                    mask_set_v(use, in->exp_vsrc[k]);
+        }
         use->spec |= SPEC_EXEC_LO | (wave32 ? 0u : SPEC_EXEC_HI);
         break;
 
@@ -697,7 +728,7 @@ static bool s_mask_op_varying(const UINT64 s_var[2], bool cs_mask_mode, UINT16 o
     }
     if (op == GFX10_OP_VCC_LO || op == GFX10_OP_VCC_HI || op == GFX10_OP_EXEC_LO || op == GFX10_OP_EXEC_HI)
         return !cs_mask_mode;
-    if (op >= GFX10_OP_VGPR0) return true;
+    if (op == GFX10_OP_M0 || op >= GFX10_OP_VGPR0) return true;
     return false;
 }
 
@@ -774,7 +805,7 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
     }
     else
     {
-        for (iter = 0; iter < 64u; ++iter)
+        for (iter = 0; iter < 256u; ++iter)
         {
             changed = false;
             for (b = 0; b < num_bbs; ++b)
@@ -790,7 +821,8 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
                     if (inst_modifies_exec(in))
                     {
                         /* Literal s_mov_b32/b64 exec, -1 (inline const 193 = -1) restores full EXEC */
-                        if (in->enc == GFX10_ENC_SOP1 && (in->op == 0x03u || in->op == 0x04u)
+                        if (in->enc == GFX10_ENC_SOP1
+                                && (in->op == 0x04u || (in->op == 0x03u && prog->wave32))
                                 && in->dst == GFX10_OP_EXEC_LO && in->src0 == 193u && !exec_init_partial)
                             partial = false;
                         else
@@ -815,23 +847,27 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
             }
             if (!changed) break;
         }
-        /* Record per-instruction XS_INST_EXEC_ALL */
-        for (b = 0; b < num_bbs; ++b)
+        /* Record per-instruction XS_INST_EXEC_ALL (only if fixpoint converged) */
+        if (!changed)
         {
-            UINT32 succ[2], nsucc, term_idx;
-            bool partial = ex_reached[b] ? ex_in_partial[b] : true;
-            term_idx = ana_block_succs(insts, bb_pcs, bb_first, bb_end, num_bbs, b, succ, &nsucc, NULL);
-            for (i = bb_first[b]; i < term_idx; ++i)
+            for (b = 0; b < num_bbs; ++b)
             {
-                const struct xs_gfx10_inst *in = &insts[i];
-                if (!partial) out->inst_flags[i] |= XS_INST_EXEC_ALL;
-                if (inst_modifies_exec(in))
+                UINT32 succ[2], nsucc, term_idx;
+                bool partial = ex_reached[b] ? ex_in_partial[b] : true;
+                term_idx = ana_block_succs(insts, bb_pcs, bb_first, bb_end, num_bbs, b, succ, &nsucc, NULL);
+                for (i = bb_first[b]; i < term_idx; ++i)
                 {
-                    if (in->enc == GFX10_ENC_SOP1 && (in->op == 0x03u || in->op == 0x04u)
-                            && in->dst == GFX10_OP_EXEC_LO && in->src0 == 193u && !exec_init_partial)
-                        partial = false;
-                    else
-                        partial = true;
+                    const struct xs_gfx10_inst *in = &insts[i];
+                    if (!partial) out->inst_flags[i] |= XS_INST_EXEC_ALL;
+                    if (inst_modifies_exec(in))
+                    {
+                        if (in->enc == GFX10_ENC_SOP1
+                                && (in->op == 0x04u || (in->op == 0x03u && prog->wave32))
+                                && in->dst == GFX10_OP_EXEC_LO && in->src0 == 193u && !exec_init_partial)
+                            partial = false;
+                        else
+                            partial = true;
+                    }
                 }
             }
         }
@@ -852,7 +888,7 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
             UINT16 csdst;
             UINT32 vdst;
             if (i > term_idx) break;
-            inst_use_def(&insts[i], prog->wave32, !!(out->inst_flags[i] & XS_INST_EXEC_ALL),
+            inst_use_def(&insts[i], prog->wave32, cs_mask_mode, !!(out->inst_flags[i] & XS_INST_EXEC_ALL),
                     &iu, &id, &wscc, &wvcc, &csdst, &wvgpr, &vdst);
             /* bu |= (iu & ~bd) */
             bu.s[0] |= iu.s[0] & ~bd.s[0];
@@ -869,7 +905,7 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
         bb_def[b] = bd;
     }
 
-    for (iter = 0; iter < 128u; ++iter)
+    for (iter = 0; iter < 512u; ++iter)
     {
         changed = false;
         for (b = num_bbs; b-- > 0;)
@@ -897,6 +933,15 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
         }
         if (!changed) break;
     }
+    if (changed)
+    {
+        /* Fixpoint did not converge: fall back conservatively to all-live. */
+        for (b = 0; b < num_bbs; ++b)
+        {
+            mask_set_all(&bb_out[b]);
+            mask_set_all(&bb_in[b]);
+        }
+    }
 
     /* Per-instruction backward walk within each block to compute XS_LIVE_SCC, XS_LIVE_VCC,
      * XS_LIVE_DST, and exact XS_LIVE_OLD_DST (whether inactive lanes can observe old VGPR). */
@@ -920,7 +965,7 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
             UINT32 vdst;
             UINT8 fl = out->inst_flags[i];
 
-            inst_use_def(in, prog->wave32, !!(fl & XS_INST_EXEC_ALL),
+            inst_use_def(in, prog->wave32, cs_mask_mode, !!(fl & XS_INST_EXEC_ALL),
                     &iu, &id, &wscc, &wvcc, &csdst, &wvgpr, &vdst);
 
             if (wscc && (live.spec & SPEC_SCC)) fl |= XS_LIVE_SCC;
@@ -974,12 +1019,13 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
         }
     }
 
-    /* ---- Pass C: Forward Sound Wave-Uniformity Analysis ----
-     * Tracks which SGPRs are guaranteed dynamically uniform across the host subgroup. */
-    if (allow_uniform_desc)
+    /* ---- Pass C: Forward Wave-Uniformity Analysis (opt-in via XS_SPV_ANA_UNIFORM=1) ----
+     * Keep opt-in: stripping NonUniform from waterfall/divergent bindless RT megakernels
+     * (e.g. dba59a0d) collapses per-ray material descriptors to lane 0 on SM 8.9 ITS. */
+    if (allow_uniform_desc && xs_spv_feature_opt_in("XS_SPV_ANA_UNIFORM"))
     {
         u_reached[0] = true;
-        for (iter = 0; iter < 64u; ++iter)
+        for (iter = 0; iter < 256u; ++iter)
         {
             changed = false;
             for (b = 0; b < num_bbs; ++b)
@@ -1003,18 +1049,22 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
                     case GFX10_ENC_SOP1:
                     {
                         bool wide = (in->op == 0x04u || in->op == 0x06u || in->op == 0x08u || in->op == 0x0au
-                                || in->op == 0x1fu || (in->op >= 0x24u && in->op <= 0x2bu)
+                                || in->op == 0x0cu || in->op == 0x10u || in->op == 0x14u || in->op == 0x16u
+                                || in->op == 0x1cu || in->op == 0x1eu || in->op == 0x1fu
+                                || (in->op >= 0x24u && in->op <= 0x2bu)
                                 || (in->op >= 0x37u && in->op <= 0x3au));
                         bool v;
                         if (in->op == 0x1fu) v = cf_div; /* s_getpc_b64 */
-                        else if (in->op == 0x2eu || in->op == 0x2fu || in->op == 0x30u || in->op == 0x31u || in->op == 0x49u)
+                        else if (in->op == 0x20u || in->op == 0x21u || in->op == 0x2eu || in->op == 0x2fu
+                                || in->op == 0x30u || in->op == 0x31u || in->op == 0x49u)
                         {
-                            sv[0] = ~0ull; sv[1] = ~0ull; scc_v = true; break;
+                            sv[0] = ~0ull; sv[1] = ~0ull; scc_v = true; cf_div = true; break;
                         }
                         else
                         {
                             v = cf_div || s_mask_op_varying(sv, cs_mask_mode, in->src0, wide);
-                            if (in->op == 0x05u || in->op == 0x06u)
+                            if (in->op == 0x05u || in->op == 0x06u
+                                    || (in->op >= 0x1bu && in->op <= 0x1eu)) /* cmov / bitset0/1 RMW dst */
                                 v = v || scc_v || s_mask_op_varying(sv, cs_mask_mode, in->dst, wide);
                             if ((in->op >= 0x24u && in->op <= 0x2bu) || (in->op >= 0x37u && in->op <= 0x3au)
                                     || (in->op >= 0x3cu && in->op <= 0x47u))
@@ -1023,7 +1073,7 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
                         s_mask_set_var(sv, in->dst, wide || in->op == 0x3bu, v);
                         if (in->op == 0x07u || in->op == 0x08u || (in->op >= 0x24u && in->op <= 0x2bu)
                                 || (in->op >= 0x37u && in->op <= 0x3au) || (in->op >= 0x3cu && in->op <= 0x47u))
-                            scc_v = cf_div; /* uses set_scc_any_nz / subgroup vote when !cs_mask_mode */
+                            scc_v = cs_mask_mode ? v : cf_div; /* uses set_scc_any_nz / subgroup vote when !cs_mask_mode */
                         else if (in->op == 0x09u || in->op == 0x0au || in->op == 0x0fu || in->op == 0x10u)
                             scc_v = v;
                         break;
@@ -1057,6 +1107,7 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
                             if (in->op == 0x0fu) scc_v = v;
                         }
                         else if (in->op == 0x12u) s_mask_set_var(sv, in->dst, false, true);
+                        else if (in->op == 0x16u) { sv[0] = ~0ull; sv[1] = ~0ull; scc_v = true; cf_div = true; }
                         break;
                     case GFX10_ENC_SOPC:
                     {
@@ -1096,8 +1147,8 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
                             s_mask_set_var(sv, in->dst, !prog->wave32, cf_div || !cs_mask_mode);
                         else if (in->op == 0x182u) /* v_readfirstlane_b32 */
                             s_mask_set_var(sv, in->dst >= GFX10_OP_VGPR0 ? in->dst - GFX10_OP_VGPR0 : in->dst, false, cf_div);
-                        else if (in->op == 0x360u) /* v_readlane_b32: uniform iff lane index is uniform under uniform CF */
-                            s_mask_set_var(sv, in->dst, false, cf_div || s_mask_op_varying(sv, cs_mask_mode, in->src1, false));
+                        else if (in->op == 0x360u) /* v_readlane_b32: may restore spilled per-lane desc_idx_var without broadcast */
+                            s_mask_set_var(sv, in->dst, false, true);
                         else if (in->op == 0x128u || in->op == 0x129u || in->op == 0x12au || in->op == 0x30fu
                                 || in->op == 0x310u || in->op == 0x319u || in->op == 0x16du || in->op == 0x16eu
                                 || in->op == 0x176u || in->op == 0x177u)
@@ -1114,8 +1165,10 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
                     UINT16 bop = insts[term_idx].op;
                     if (bop == 0x04u || bop == 0x05u) /* s_cbranch_scc0/1 */
                         br_div = cf_div || scc_v;
+                    else if (cs_mask_mode && (bop == 0x06u || bop == 0x07u || bop == 0x08u || bop == 0x09u))
+                        br_div = true; /* cs_mask_mode branches directly on vcc/exec without subgroup vote */
                     else
-                        br_div = cf_div; /* execz/execnz/vccz/vccnz use subgroup votes/ballots */
+                        br_div = cf_div; /* !cs_mask_mode uses subgroup votes/ballots */
                 }
                 else br_div = cf_div;
 
@@ -1148,7 +1201,8 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
             if (!changed) break;
         }
 
-        /* Mark XS_INST_SBASE_UNIFORM and XS_INST_SSAMP_UNIFORM per memory instruction */
+        /* Mark XS_INST_SBASE_UNIFORM and XS_INST_SSAMP_UNIFORM per memory instruction (only if converged) */
+        if (!changed)
         for (b = 0; b < num_bbs; ++b)
         {
             UINT64 sv[2];
@@ -1188,7 +1242,9 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
                 case GFX10_ENC_SOP1:
                 {
                     bool wide = (in->op == 0x04u || in->op == 0x06u || in->op == 0x08u || in->op == 0x0au
-                            || in->op == 0x1fu || (in->op >= 0x24u && in->op <= 0x2bu)
+                            || in->op == 0x0cu || in->op == 0x10u || in->op == 0x14u || in->op == 0x16u
+                            || in->op == 0x1cu || in->op == 0x1eu || in->op == 0x1fu
+                            || (in->op >= 0x24u && in->op <= 0x2bu)
                             || (in->op >= 0x37u && in->op <= 0x3au));
                     bool v;
                     if (in->op == 0x1fu) v = cf_div;
@@ -1197,7 +1253,8 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
                     else
                     {
                         v = cf_div || s_mask_op_varying(sv, cs_mask_mode, in->src0, wide);
-                        if (in->op == 0x05u || in->op == 0x06u)
+                        if (in->op == 0x05u || in->op == 0x06u
+                                || (in->op >= 0x1bu && in->op <= 0x1eu)) /* cmov / bitset0/1 RMW dst */
                             v = v || scc_v || s_mask_op_varying(sv, cs_mask_mode, in->dst, wide);
                         if ((in->op >= 0x24u && in->op <= 0x2bu) || (in->op >= 0x37u && in->op <= 0x3au)
                                 || (in->op >= 0x3cu && in->op <= 0x47u))
@@ -1206,7 +1263,7 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
                     s_mask_set_var(sv, in->dst, wide || in->op == 0x3bu, v);
                     if (in->op == 0x07u || in->op == 0x08u || (in->op >= 0x24u && in->op <= 0x2bu)
                             || (in->op >= 0x37u && in->op <= 0x3au) || (in->op >= 0x3cu && in->op <= 0x47u))
-                        scc_v = cf_div;
+                        scc_v = cs_mask_mode ? v : cf_div;
                     else if (in->op == 0x09u || in->op == 0x0au || in->op == 0x0fu || in->op == 0x10u)
                         scc_v = v;
                     break;
@@ -1274,7 +1331,7 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
                     else if (in->op == 0x182u)
                         s_mask_set_var(sv, in->dst >= GFX10_OP_VGPR0 ? in->dst - GFX10_OP_VGPR0 : in->dst, false, cf_div);
                     else if (in->op == 0x360u)
-                        s_mask_set_var(sv, in->dst, false, cf_div || s_mask_op_varying(sv, cs_mask_mode, in->src1, false));
+                        s_mask_set_var(sv, in->dst, false, true);
                     else if (in->op == 0x128u || in->op == 0x129u || in->op == 0x12au || in->op == 0x30fu
                             || in->op == 0x310u || in->op == 0x319u || in->op == 0x16du || in->op == 0x16eu
                             || in->op == 0x176u || in->op == 0x177u)

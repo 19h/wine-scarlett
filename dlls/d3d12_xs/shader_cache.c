@@ -27,7 +27,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x58534377u /* Block-local giant-CFG SSA/GVN, BitFieldUExtract lane test, giant hoist cap. */
+#define SHADER_CACHE_VERSION 0x5853437cu /* Fix w64_folded LDS barrier/v_val_id/u64 bounds, bb_buf_cache is_nu, ANA SOP2/M0/d16_hi/exec. */
 #define MEM_CACHE_BUCKETS    1024u
 #define CACHE_DIR_CHARS (MAX_PATH - (ARRAY_SIZE(L"\\00000000000000000000000000000000.spv") - 1))
 
@@ -113,7 +113,7 @@ static void compute_shader_key(const void *bytecode, SIZE_T size, enum xs_hw_sta
             "XS_SPV_CFG_FORWARD", "XS_SPV_DIRECT_LATCH", "XS_SPV_UNCAPPED_LOOPS",
             "XS_SPV_DL_W64", "XS_SPV_DL_NONCS", "XS_SPV_DL_STEP", "XS_SPV_DL_UNCAPPED",
             "XS_SPV_W64_SMART", "XS_SPV_HOIST_DESC", "XS_SPV_EMIT_SIMPLIFY",
-            "XS_SPV_OPT_MEM2REG_MAX_BB",
+            "XS_SPV_OPT_MEM2REG_MAX_BB", "XS_SPV_ANA_UNIFORM",
         };
         UINT32 ei;
         for (ei = 0; ei < ARRAY_SIZE(opt_envs); ++ei)

@@ -1913,7 +1913,7 @@ static bool fn_mem2reg(struct spv_mod *m, struct opt_fn *fn)
                 if (op == OP_Load && w[3] < m->id_cap && id_to_var[w[3]] >= 0)
                 {
                     UINT32 vi = (UINT32)id_to_var[w[3]];
-                    if (vars[vi].single_bb == UINT32_MAX && seen_def_bb[vi] != bi && seen_use_bb[vi] != bi)
+                    if (seen_def_bb[vi] != bi && seen_use_bb[vi] != bi)
                     {
                         seen_use_bb[vi] = bi;
                         if (list_cnt >= list_cap)
@@ -1940,7 +1940,7 @@ static bool fn_mem2reg(struct spv_mod *m, struct opt_fn *fn)
                 else if (op == OP_Store && w[1] < m->id_cap && id_to_var[w[1]] >= 0)
                 {
                     UINT32 vi = (UINT32)id_to_var[w[1]];
-                    if (vars[vi].single_bb == UINT32_MAX && seen_def_bb[vi] != bi)
+                    if (seen_def_bb[vi] != bi)
                     {
                         seen_def_bb[vi] = bi;
                         if (list_cnt >= list_cap)
@@ -1972,7 +1972,8 @@ static bool fn_mem2reg(struct spv_mod *m, struct opt_fn *fn)
         {
             UINT32 e, qh, qt;
             if (!vars[i].promotable || vars[i].load_cnt == 0 || vars[i].store_cnt == 0) continue;
-            if (vars[i].single_bb != UINT32_MAX) continue; /* single-block needs zero phis */
+            /* Do not skip single_bb variables: a single BB inside a loop with an
+             * upward-exposed load requires an OpPhi at the enclosing loop header. */
 
             gen++;
             /* Mark def blocks */
@@ -3453,15 +3454,21 @@ static bool fn_gvn_facts_simplify(struct spv_mod *m, struct opt_fn *fn, bool loc
                 bool mutated = false;
                 nxt = in->next;
 
-                /* 1. Remap operands via global rep[] and scoped fact_val[] */
+                /* 1. Remap operands via global rep[] and scoped fact_val[].
+                 * Never substitute branch facts into cross-lane, quad-derivative, or
+                 * implicit-LOD ops whose neighbor/helper lanes may not satisfy the branch. */
                 if (in->op != OP_Phi)
                 {
+                    bool allow_facts = !((in->op >= OP_GroupNonUniformAll && in->op <= OP_GroupNonUniformQuadSwap)
+                            || (in->op >= OP_DPdx && in->op <= OP_FwidthCoarse)
+                            || in->op == OP_ImageSampleImplicitLod || in->op == OP_ImageSampleDrefImplicit
+                            || in->op == OP_ImageSampleProjImplicit);
                     for (k = 1; k < wc; ++k)
                     {
                         if (is_id_operand(w, wc, k, false) && w[k] < rep_cap)
                         {
                             UINT32 v = resolve_rep(rep, rep_cap, w[k]);
-                            if (v < rep_cap && fact_val[v]) v = fact_val[v];
+                            if (allow_facts && v < rep_cap && fact_val[v]) v = fact_val[v];
                             if (v != w[k]) { w[k] = v; *changed_out = true; }
                         }
                     }

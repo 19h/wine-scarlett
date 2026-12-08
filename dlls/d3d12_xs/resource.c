@@ -10609,38 +10609,28 @@ static struct xs_raw_sweep *xs_collect_raw_sweep(struct xs_device *dev)
     }
     LeaveCriticalSection(&dev->lock);
 
-    /* 2. Scan heaps one at a time under dev->desc_lock so recording and watch threads
-     * are not stalled for 10+ ms across all heaps. AddRef each heap before releasing lock. */
+    /* 2. Every descriptor entry is read under a single atomic dev->desc_lock hold:
+     * no entry can move between heaps mid-scan, and no heap goes away while scanning. */
     wait_start = xs_ft_now();
+    EnterCriticalSection(&dev->desc_lock);
+    sweep->st.scan_desc_wait_ticks = xs_ft_now() - wait_start;
+    xs_ft_add(XS_FT_SWEEP_DESC_WAIT, wait_start);
     xs_dev_lock_enter(&dev->lock);
     n_heaps = dev->desc_heap_count;
     heaps = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)(n_heaps ? n_heaps : 1u) * sizeof(*heaps));
-    if (heaps && n_heaps)
-    {
-        UINT32 kept = 0;
-        for (i = 0; i < n_heaps; ++i)
-        {
-            struct xs_desc_heap *h = dev->desc_heaps[i];
-            if (h && h->entries && xs_try_addref_locked(&h->hdr))
-                heaps[kept++] = h;
-        }
-        n_heaps = kept;
-    }
+    if (heaps && n_heaps) memcpy(heaps, dev->desc_heaps, n_heaps * sizeof(*heaps));
     LeaveCriticalSection(&dev->lock);
-    if (!heaps) goto fail;
-    sweep->st.scan_desc_wait_ticks = 0;
+    if (!heaps)
+    {
+        LeaveCriticalSection(&dev->desc_lock);
+        goto fail;
+    }
     for (i = 0; i < n_heaps; ++i)
     {
-        struct xs_desc_heap *h = heaps[i];
-        wait_start = xs_ft_now();
-        EnterCriticalSection(&dev->desc_lock);
-        sweep->st.scan_desc_wait_ticks += xs_ft_now() - wait_start;
-        xs_ft_add(XS_FT_SWEEP_DESC_WAIT, wait_start);
-        if (h->entries)
-            xs_sweep_scan_heap(sweep->tab, mask, h, &sweep->st.scan);
-        LeaveCriticalSection(&dev->desc_lock);
-        xs_desc_heap_release(h);
+        if (heaps[i] && heaps[i]->entries)
+            xs_sweep_scan_heap(sweep->tab, mask, heaps[i], &sweep->st.scan);
     }
+    LeaveCriticalSection(&dev->desc_lock);
     HeapFree(GetProcessHeap(), 0, heaps);
 
     /* A named copy that was not a candidate already has zero_sweeps clear.

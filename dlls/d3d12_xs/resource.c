@@ -10770,7 +10770,7 @@ void xs_device_sweep_host_copies(struct xs_device *dev)
     if (now - dev->raw_sweep_ms < XS_RAW_SWEEP_MS)
         goto done;
     dev->raw_sweep_ms = now;
-    if (!async || strcmp(async, "0"))
+    if (async && !strcmp(async, "1"))
     {
         if (!dev->raw_sweep_work)
             dev->raw_sweep_work = CreateThreadpoolWork(xs_collect_raw_sweep_worker, dev, NULL);

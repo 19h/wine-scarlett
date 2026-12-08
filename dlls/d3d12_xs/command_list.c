@@ -4688,7 +4688,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                 else if (arg->is_placed_x)
                 {
                     pre_b[pre_n].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-                    pre_b[pre_n].UAV.pResource = arg->host_res;
+                    pre_b[pre_n].UAV.pResource = NULL;
                     ++pre_n;
                 }
                 if (cnt && cnt->host_res && cnt->host_res != arg->host_res
@@ -4752,7 +4752,10 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                     /* The helper can also write through the guest UAV. Keep
                      * those writes ordered with the following shader work. */
                     if (!xs_cl_sync_compute(cl))
-                        ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, 1, pre_b);
+                    {
+                        D3D12_RESOURCE_BARRIER uav = {.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV};
+                        ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, 1, &uav);
+                    }
                     TRACE("Recorded bounded indirect initializer for guest slot %u, stride %u.\n",
                             initializer_slot, initializer_stride);
                 }

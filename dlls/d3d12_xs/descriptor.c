@@ -5444,6 +5444,7 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
                 (D3D12_CPU_DESCRIPTOR_HANDLE){h->host_cpu_start.ptr + (SIZE_T)host_idx * h->host_inc},
                 prepared_old_heap->host_cpu_start, h->desc.Type);
         h->entries[idx] = old_entry;
+        xs_desc_track_sweep_slot(h, idx);
         prepared_old_heap = NULL; /* the pending request owns it now */
     }
     if (prepared_old_heap) xs_desc_heap_release(prepared_old_heap);
@@ -6602,6 +6603,7 @@ bool xs_desc_flush_stride_bufs(struct xs_device *dev, struct xs_upload_recording
             xs_dh_Release(h);
             continue;
         }
+        AcquireSRWLockShared(&h->page_lock);
         __atomic_store_n(&h->stride_dirty_any, 0, __ATOMIC_SEQ_CST);
         for (w = 0; w < n_words; ++w)
         {
@@ -6610,6 +6612,7 @@ bool xs_desc_flush_stride_bufs(struct xs_device *dev, struct xs_upload_recording
         }
         if (!any)
         {
+            ReleaseSRWLockShared(&h->page_lock);
             xs_dh_Release(h);
             continue;
         }
@@ -6654,6 +6657,7 @@ bool xs_desc_flush_stride_bufs(struct xs_device *dev, struct xs_upload_recording
                 }
             }
         }
+        ReleaseSRWLockShared(&h->page_lock);
 
         b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
         b.Transition.StateAfter = shader_state;

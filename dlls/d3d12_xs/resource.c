@@ -4976,23 +4976,28 @@ static void xs_uav_compare_slice(struct xs_device *dev, struct xs_upload_recordi
     batch.size = 0;
     if (xs_watch_count_traffic) res->dbg_watch_compared += slice_end - slice_start;
 #if defined(__x86_64__) && !defined(__arm64ec__)
-    if (slice_end - slice_start == 4096 && dev->uav_upload_snapshot && xs_uav_has_avx2())
+    if (!clean_prefix && !((slice_end - slice_start) & 4095) && dev->uav_upload_snapshot && xs_uav_has_avx2())
     {
         /* upload_lock keeps the packed bytes live through the staging and shadow copies. */
         BYTE *snapshot = dev->uav_upload_snapshot;
-        UINT64 dirty = xs_uav_dirty_page_avx2(cpu + slice_start, shd + slice_start, snapshot);
-
-        while (dirty)
+        for (cur = slice_start; cur < slice_end; cur += 4096)
         {
-            UINT32 first = __builtin_ctzll(dirty), end;
-            UINT64 clean = ~dirty & (~0ull << first);
+            UINT64 dirty = xs_uav_dirty_page_avx2(cpu + cur, shd + cur, snapshot);
+            if (!dirty) continue;
+            batch.count = 0;
+            batch.size = 0;
+            while (dirty)
+            {
+                UINT32 first = __builtin_ctzll(dirty), end;
+                UINT64 clean = ~dirty & (~0ull << first);
 
-            end = clean ? __builtin_ctzll(clean) : 64;
-            batch.runs[batch.count++] = (struct xs_uav_upload_run){slice_start + first * 64, (end - first) * 64, batch.size};
-            batch.size += (end - first) * 64;
-            dirty = end < 64 ? dirty & (~0ull << end) : 0;
+                end = clean ? __builtin_ctzll(clean) : 64;
+                batch.runs[batch.count++] = (struct xs_uav_upload_run){cur + first * 64, (end - first) * 64, batch.size};
+                batch.size += (end - first) * 64;
+                dirty = end < 64 ? dirty & (~0ull << end) : 0;
+            }
+            xs_uav_flush_uploads(dev, upload, res, &batch, buf_dirty, gpu_work, snapshot);
         }
-        xs_uav_flush_uploads(dev, upload, res, &batch, buf_dirty, gpu_work, snapshot);
         return;
     }
 #endif
@@ -7142,6 +7147,12 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                                 UINT64 p0 = (UINT_PTR)dirty_pages[d], p1 = p0 + gran;
                                 if (p0 >= item->pend || p0 >= b1) break;
                                 if (p1 <= b0) continue;
+                                while (d + 1 < cnt && (UINT_PTR)dirty_pages[d + 1] == p1
+                                        && p1 < item->pend && p1 < b1)
+                                {
+                                    ++d;
+                                    p1 += gran;
+                                }
                                 xs_uav_diff_and_upload_slice(dev, upload, res,
                                         max(p0, b0) - b0, min(p1, b1) - b0,
                                         &dirty_flags[item->item_idx], &gpu_work, NULL);

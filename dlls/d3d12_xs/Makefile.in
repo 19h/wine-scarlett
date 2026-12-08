@@ -11,8 +11,10 @@ SOURCES = \
 	resource.c \
 	rootsig.c \
 	sha256.c \
+	shader_analysis.c \
 	shader_cache.c \
 	shader_dxbc.c \
 	shader_gfx10.c \
 	shader_spirv.c \
+	shader_spv_opt.c \
 	sparse.c

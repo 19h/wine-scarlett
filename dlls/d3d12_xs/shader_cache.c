@@ -27,7 +27,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x58534371u /* Vertex and mesh positions are Invariant. */
+#define SHADER_CACHE_VERSION 0x58534372u /* Machine dataflow, ReBAR metadata, all-stage wide SRV, and pure-C SPIR-V SSA optimizer. */
 #define MEM_CACHE_BUCKETS    1024u
 #define CACHE_DIR_CHARS (MAX_PATH - (ARRAY_SIZE(L"\\00000000000000000000000000000000.spv") - 1))
 
@@ -101,6 +101,31 @@ static void compute_shader_key(const void *bytecode, SIZE_T size, enum xs_hw_sta
     {
         h0 ^= ((UINT64)a8_rt_mask << 48) ^ 0xa8a8a8a8ull;
         h1 ^= ((UINT64)a8_rt_mask * 0xbf58476d1ce4e5b9ull);
+    }
+    /* Mix all compiler-affecting environment switches into the cache key so toggling
+     * any optimization or debug switch never collides with a cached SPIR-V module. */
+    {
+        static const char * const opt_envs[] =
+        {
+            "XS_SPV_ANA", "XS_SPV_OPT", "XS_UAV_NONCOHERENT", "XS_CUT",
+            "XS_LOOP_LIMIT", "XS_SDWA_GENERIC", "XS_MS_W64_VOTE", "XS_MS_SANITIZE_POS",
+        };
+        UINT32 ei;
+        for (ei = 0; ei < ARRAY_SIZE(opt_envs); ++ei)
+        {
+            const char *ev = getenv(opt_envs[ei]);
+            if (ev && ev[0])
+            {
+                const unsigned char *p = (const unsigned char *)ev;
+                h0 ^= (UINT64)(ei + 1u) * 0x9e3779b97f4a7c15ull;
+                while (*p)
+                {
+                    h0 = (h0 ^ *p) * 1099511628211ull;
+                    h1 ^= ((UINT64)*p << ((ei & 7u) * 8u)) + 0x9e3779b97f4a7c15ull + (h1 << 6) + (h1 >> 2);
+                    p++;
+                }
+            }
+        }
     }
 
     for (i = 0; i < size; ++i)

@@ -1,0 +1,4415 @@
+/*
+ * Xbox Series X|S Scarlett Pure-C In-Tree SPIR-V SSA Optimizer
+ *
+ * Operates on assembled SPIR-V 1.3/1.4 modules produced by shader_spirv.c:
+ *   1. CFG construction, Cooper-Harvey-Kennedy dominator tree & Euler tour
+ *   2. Pruned SSA promotion (mem2reg) of non-address-taken Function variables
+ *   3. Exact integer/bitwise/bool/bitcast/select/composite simplification
+ *   4. Scoped dominator-tree GVN/CSE + branch-fact propagation (FACTS)
+ *   5. Structured-safe natural-loop LICM for pure ALU & immutable metadata/CBV loads
+ *   6. Structured-safe constant branch folding, block merging, mark-sweep DCE
+ *      (including dead globals/functions/decorations) and dense ID compaction
+ *
+ * Preserves 100% bit-exact RDNA2 semantics: never folds/reassociates FP ops,
+ * never strips SignedZeroInfNanPreserve / DenormPreserve / NoContraction on
+ * live ops, never treats OpSpecConstant as constant, and never speculates
+ * subgroup, derivative, barrier, or writable-memory operations.
+ *
+ * Copyright 2026 Wine GameOS contributors
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+#include "shader_private.h"
+#include <string.h>
+#include <stdlib.h>
+
+/* ============================================================================
+ * SPIR-V Opcode Constants & Operand Introspection
+ * ============================================================================ */
+
+enum
+{
+    OP_Extension               = 10,
+    OP_ExtInstImport           = 11,
+    OP_ExtInst                 = 12,
+    OP_MemoryModel             = 14,
+    OP_EntryPoint              = 15,
+    OP_ExecutionMode           = 16,
+    OP_Capability              = 17,
+    OP_TypeVoid                = 19,
+    OP_TypeBool                = 20,
+    OP_TypeInt                 = 21,
+    OP_TypeFloat               = 22,
+    OP_TypeVector              = 23,
+    OP_TypeMatrix              = 24,
+    OP_TypeImage               = 25,
+    OP_TypeSampler             = 26,
+    OP_TypeSampledImage        = 27,
+    OP_TypeArray               = 28,
+    OP_TypeRuntimeArray        = 29,
+    OP_TypeStruct              = 30,
+    OP_TypePointer             = 32,
+    OP_TypeFunction            = 33,
+    OP_ConstantTrue            = 41,
+    OP_ConstantFalse           = 42,
+    OP_Constant                = 43,
+    OP_ConstantComposite       = 44,
+    OP_Undef                   = 1,
+    OP_SpecConstantTrue        = 48,
+    OP_SpecConstantFalse       = 49,
+    OP_SpecConstant            = 50,
+    OP_SpecConstantComposite   = 51,
+    OP_Function                = 54,
+    OP_FunctionParameter       = 55,
+    OP_FunctionEnd             = 56,
+    OP_FunctionCall            = 57,
+    OP_Variable                = 59,
+    OP_ImageTexelPointer       = 60,
+    OP_Load                    = 61,
+    OP_Store                   = 62,
+    OP_AccessChain             = 65,
+    OP_Decorate                = 71,
+    OP_MemberDecorate          = 72,
+    OP_VectorShuffle           = 79,
+    OP_CompositeConstruct      = 80,
+    OP_CompositeExtract        = 81,
+    OP_CompositeInsert         = 82,
+    OP_CopyObject              = 83,
+    OP_SampledImage            = 86,
+    OP_ImageSampleImplicitLod  = 87,
+    OP_ImageSampleExplicitLod  = 88,
+    OP_ImageSampleDrefImplicit = 89,
+    OP_ImageSampleDrefExplicit = 90,
+    OP_ImageSampleProjImplicit = 91,
+    OP_ImageSampleProjExplicit = 92,
+    OP_ImageFetch              = 95,
+    OP_ImageGather             = 96,
+    OP_ImageDrefGather         = 97,
+    OP_ImageRead               = 98,
+    OP_ImageWrite              = 99,
+    OP_Image                   = 100,
+    OP_ImageQuerySizeLod       = 103,
+    OP_ImageQuerySize          = 104,
+    OP_ImageQueryLod           = 105,
+    OP_ImageQueryLevels        = 106,
+    OP_ImageQuerySamples       = 107,
+    OP_ConvertFToU             = 109,
+    OP_ConvertFToS             = 110,
+    OP_ConvertSToF             = 111,
+    OP_ConvertUToF             = 112,
+    OP_UConvert                = 113,
+    OP_SConvert                = 114,
+    OP_FConvert                = 115,
+    OP_Bitcast                 = 124,
+    OP_SNegate                 = 126,
+    OP_FNegate                 = 127,
+    OP_IAdd                    = 128,
+    OP_FAdd                    = 129,
+    OP_ISub                    = 130,
+    OP_FSub                    = 131,
+    OP_IMul                    = 132,
+    OP_FMul                    = 133,
+    OP_UDiv                    = 134,
+    OP_SDiv                    = 135,
+    OP_FDiv                    = 136,
+    OP_UMod                    = 137,
+    OP_FRem                    = 140,
+    OP_FMod                    = 141,
+    OP_IAddCarry               = 149,
+    OP_ISubBorrow              = 150,
+    OP_UMulExtended            = 151,
+    OP_SMulExtended            = 152,
+    OP_IsNan                   = 156,
+    OP_IsInf                   = 157,
+    OP_LogicalEqual            = 164,
+    OP_LogicalNotEqual         = 165,
+    OP_LogicalOr               = 166,
+    OP_LogicalAnd              = 167,
+    OP_LogicalNot              = 168,
+    OP_Select                  = 169,
+    OP_IEqual                  = 170,
+    OP_INotEqual               = 171,
+    OP_UGreaterThan            = 172,
+    OP_SGreaterThan            = 173,
+    OP_UGreaterThanEqual       = 174,
+    OP_SGreaterThanEqual       = 175,
+    OP_ULessThan               = 176,
+    OP_SLessThan               = 177,
+    OP_ULessThanEqual          = 178,
+    OP_SLessThanEqual          = 179,
+    OP_FOrdEqual               = 180,
+    OP_FUnordEqual             = 181,
+    OP_FOrdNotEqual            = 182,
+    OP_FUnordNotEqual          = 183,
+    OP_FOrdLessThan            = 184,
+    OP_FUnordLessThan          = 185,
+    OP_FOrdGreaterThan         = 186,
+    OP_FUnordGreaterThan       = 187,
+    OP_FOrdLessThanEqual       = 188,
+    OP_FUnordLessThanEqual     = 189,
+    OP_FOrdGreaterThanEqual    = 190,
+    OP_FUnordGreaterThanEqual  = 191,
+    OP_ShiftRightLogical       = 194,
+    OP_ShiftRightArithmetic    = 195,
+    OP_ShiftLeftLogical        = 196,
+    OP_BitwiseOr               = 197,
+    OP_BitwiseXor              = 198,
+    OP_BitwiseAnd              = 199,
+    OP_Not                     = 200,
+    OP_BitFieldInsert          = 201,
+    OP_BitFieldSExtract        = 202,
+    OP_BitFieldUExtract        = 203,
+    OP_BitReverse              = 204,
+    OP_BitCount                = 205,
+    OP_DPdx                    = 207,
+    OP_DPdy                    = 208,
+    OP_Fwidth                  = 209,
+    OP_DPdxFine                = 210,
+    OP_DPdyFine                = 211,
+    OP_FwidthFine              = 212,
+    OP_DPdxCoarse              = 213,
+    OP_DPdyCoarse              = 214,
+    OP_FwidthCoarse            = 215,
+    OP_ControlBarrier          = 224,
+    OP_MemoryBarrier           = 225,
+    OP_AtomicLoad              = 227,
+    OP_AtomicStore             = 228,
+    OP_AtomicExchange          = 229,
+    OP_AtomicCompareExchange   = 230,
+    OP_AtomicIAdd              = 234,
+    OP_AtomicISub              = 235,
+    OP_AtomicSMin              = 236,
+    OP_AtomicUMin              = 237,
+    OP_AtomicSMax              = 238,
+    OP_AtomicUMax              = 239,
+    OP_AtomicAnd               = 240,
+    OP_AtomicOr                = 241,
+    OP_AtomicXor               = 242,
+    OP_Phi                     = 245,
+    OP_LoopMerge               = 246,
+    OP_SelectionMerge          = 247,
+    OP_Label                   = 248,
+    OP_Branch                  = 249,
+    OP_BranchConditional       = 250,
+    OP_Switch                  = 251,
+    OP_Kill                    = 252,
+    OP_Return                  = 253,
+    OP_ReturnValue             = 254,
+    OP_Unreachable             = 255,
+    OP_ExecutionModeId         = 331,
+    OP_GroupNonUniformAll      = 334,
+    OP_GroupNonUniformAny      = 335,
+    OP_GroupNonUniformBroadcast = 337,
+    OP_GroupNonUniformBroadcastFirst = 338,
+    OP_GroupNonUniformBallot   = 339,
+    OP_GroupNonUniformInverseBallot = 340,
+    OP_GroupNonUniformBallotBitExtract = 341,
+    OP_GroupNonUniformBallotBitCount = 342,
+    OP_GroupNonUniformBallotFindLSB = 343,
+    OP_GroupNonUniformBallotFindMSB = 344,
+    OP_GroupNonUniformShuffle  = 345,
+    OP_GroupNonUniformShuffleXor = 346,
+    OP_GroupNonUniformShuffleUp = 347,
+    OP_GroupNonUniformShuffleDown = 348,
+    OP_GroupNonUniformQuadBroadcast = 365,
+    OP_GroupNonUniformQuadSwap = 366,
+    OP_EmitMeshTasksEXT        = 5294,
+    OP_SetMeshOutputsEXT       = 5295,
+
+    /* GLSL.std.450 opcodes we fold (verified against GLSL.std.450.h) */
+    GLSL_SAbs      = 5,
+    GLSL_UMin      = 38,
+    GLSL_SMin      = 39,
+    GLSL_UMax      = 41,
+    GLSL_SMax      = 42,
+    GLSL_UClamp    = 44,
+    GLSL_SClamp    = 45,
+    GLSL_FindILsb  = 73,
+    GLSL_FindSMsb  = 74,
+    GLSL_FindUMsb  = 75,
+
+    /* Storage classes */
+    SC_UniformConstant = 0,
+    SC_Input           = 1,
+    SC_Uniform         = 2,
+    SC_Output          = 3,
+    SC_Workgroup       = 4,
+    SC_Private         = 6,
+    SC_Function        = 7,
+    SC_PushConstant    = 9,
+    SC_Image           = 11,
+    SC_StorageBuffer   = 12,
+    SC_PhysicalStorageBuffer = 5349,
+
+    /* Decorations */
+    DEC_SpecId         = 1,
+    DEC_BuiltIn        = 11,
+    DEC_Coherent       = 23,
+    DEC_NoContraction  = 42,
+    DEC_NonUniform     = 5300,
+};
+
+/* Per-ID metadata flags */
+#define IDF_CONST_U32      0x0001u
+#define IDF_CONST_I32      0x0002u
+#define IDF_CONST_F32      0x0004u
+#define IDF_CONST_BOOL     0x0008u
+#define IDF_UNDEF          0x0010u
+#define IDF_NONUNIFORM     0x0020u
+#define IDF_NOCONTRACT     0x0040u
+#define IDF_OTHER_DECOR    0x0080u
+#define IDF_PURE_META_IMG  0x0100u /* OpLoad of XS_DESC_STRIDE_SLOT / XS_DESC_RAW_METADATA_SLOT */
+#define IDF_READONLY_VAR   0x0200u /* Uniform CBV / UniformConstant Sampled==1 / PushConstant / Input */
+#define IDF_PURE_FN        0x0400u /* Helper function with no side effects & only pure/immutable loads */
+#define IDF_SPEC_CONST     0x0800u
+
+/* ============================================================================
+ * Instruction Layout Helpers (100% Exact ID vs Literal Classification)
+ * ============================================================================ */
+
+static void inst_res_layout(UINT16 op, bool *has_type, bool *has_res)
+{
+    switch (op)
+    {
+    case OP_Extension:
+    case OP_MemoryModel:
+    case OP_EntryPoint:
+    case OP_ExecutionMode:
+    case OP_ExecutionModeId:
+    case OP_Capability:
+    case OP_FunctionEnd:
+    case OP_Store:
+    case OP_Decorate:
+    case OP_MemberDecorate:
+    case OP_ImageWrite:
+    case OP_ControlBarrier:
+    case OP_MemoryBarrier:
+    case OP_AtomicStore:
+    case OP_LoopMerge:
+    case OP_SelectionMerge:
+    case OP_Branch:
+    case OP_BranchConditional:
+    case OP_Switch:
+    case OP_Kill:
+    case OP_Return:
+    case OP_ReturnValue:
+    case OP_Unreachable:
+    case OP_EmitMeshTasksEXT:
+    case OP_SetMeshOutputsEXT:
+        *has_type = false;
+        *has_res = false;
+        return;
+
+    case OP_ExtInstImport:
+    case OP_TypeVoid:
+    case OP_TypeBool:
+    case OP_TypeInt:
+    case OP_TypeFloat:
+    case OP_TypeVector:
+    case OP_TypeMatrix:
+    case OP_TypeImage:
+    case OP_TypeSampler:
+    case OP_TypeSampledImage:
+    case OP_TypeArray:
+    case OP_TypeRuntimeArray:
+    case OP_TypeStruct:
+    case OP_TypePointer:
+    case OP_TypeFunction:
+    case OP_Label:
+        *has_type = false;
+        *has_res = true;
+        return;
+
+    default:
+        *has_type = true;
+        *has_res = true;
+        return;
+    }
+}
+
+static UINT32 inst_res_id(const UINT32 *w)
+{
+    UINT16 op = (UINT16)(w[0] & 0xffffu);
+    bool ht, hr;
+    inst_res_layout(op, &ht, &hr);
+    if (!hr) return 0;
+    return ht ? w[2] : w[1];
+}
+
+static UINT32 inst_res_type(const UINT32 *w)
+{
+    UINT16 op = (UINT16)(w[0] & 0xffffu);
+    bool ht, hr;
+    inst_res_layout(op, &ht, &hr);
+    return ht ? w[1] : 0;
+}
+
+/* Return whether word index k (1 <= k < wc) is an SSA ID operand (NOT result ID, NOT literal).
+ * Note: for result-bearing instructions, result type (w[1]) IS also visited when include_res_type=true. */
+static bool is_id_operand(const UINT32 *w, UINT32 wc, UINT32 k, bool include_res_type)
+{
+    UINT16 op = (UINT16)(w[0] & 0xffffu);
+    bool ht, hr;
+
+    if (k == 0 || k >= wc) return false;
+    inst_res_layout(op, &ht, &hr);
+    if (hr)
+    {
+        if (ht)
+        {
+            if (k == 1) return include_res_type;
+            if (k == 2) return false; /* result ID */
+        }
+        else
+        {
+            if (k == 1) return false; /* result ID */
+        }
+    }
+
+    switch (op)
+    {
+    case OP_Capability:
+    case OP_Extension:
+    case OP_ExtInstImport:
+    case OP_MemoryModel:
+    case OP_TypeVoid:
+    case OP_TypeBool:
+    case OP_TypeInt:
+    case OP_TypeFloat:
+    case OP_TypeSampler:
+    case OP_ConstantTrue:
+    case OP_ConstantFalse:
+    case OP_Constant:
+    case OP_Undef:
+    case OP_SpecConstantTrue:
+    case OP_SpecConstantFalse:
+    case OP_SpecConstant:
+    case OP_FunctionParameter:
+    case OP_FunctionEnd:
+    case OP_Label:
+    case OP_Kill:
+    case OP_Return:
+    case OP_Unreachable:
+        return false;
+
+    case OP_EntryPoint:
+    {
+        /* w[1]=ExecModel(lit), w[2]=EntryID, w[3..name_end]=string, rest=interface IDs */
+        UINT32 pos;
+        if (k == 1) return false;
+        if (k == 2) return true;
+        pos = 3;
+        while (pos < wc)
+        {
+            UINT32 word = w[pos++];
+            if (((word & 0xffu) == 0) || (((word >> 8) & 0xffu) == 0)
+                    || (((word >> 16) & 0xffu) == 0) || (((word >> 24) & 0xffu) == 0))
+                break;
+        }
+        return k >= pos;
+    }
+
+    case OP_ExecutionMode:
+        return k == 1;
+    case OP_ExecutionModeId:
+        return k == 1 || k >= 3;
+    case OP_Decorate:
+    case OP_MemberDecorate:
+        return k == 1;
+
+    case OP_TypeVector:
+    case OP_TypeMatrix:
+    case OP_TypeImage:
+    case OP_TypeSampledImage:
+    case OP_TypeRuntimeArray:
+        return k == 2;
+    case OP_TypeArray:
+        return k == 2 || k == 3;
+    case OP_TypeStruct:
+    case OP_TypeFunction:
+        return k >= 2;
+    case OP_TypePointer:
+        return k == 3;
+
+    case OP_Function:
+        return k == 4; /* w[3] is FunctionControl literal */
+    case OP_Variable:
+        return k == 4; /* w[3] is StorageClass literal; optional w[4] is initializer ID */
+    case OP_ExtInst:
+        return k == 3 || k >= 5; /* w[4] is ext opcode literal */
+    case OP_Load:
+        return k == 3; /* w[4..] are MemoryAccess literals */
+    case OP_Store:
+        return k == 1 || k == 2; /* w[3..] are MemoryAccess literals */
+    case OP_VectorShuffle:
+        return k == 3 || k == 4; /* w[5..] are component literals */
+    case OP_CompositeExtract:
+        return k == 3; /* w[4..] are index literals */
+    case OP_CompositeInsert:
+        return k == 3 || k == 4; /* w[5..] are index literals */
+
+    case OP_ImageSampleImplicitLod:
+    case OP_ImageSampleExplicitLod:
+    case OP_ImageSampleProjImplicit:
+    case OP_ImageSampleProjExplicit:
+    case OP_ImageFetch:
+    case OP_ImageRead:
+        return k == 3 || k == 4 || k >= 6; /* w[5] is ImageOperands bitmask literal */
+    case OP_ImageSampleDrefImplicit:
+    case OP_ImageSampleDrefExplicit:
+    case OP_ImageGather:
+    case OP_ImageDrefGather:
+        return k == 3 || k == 4 || k == 5 || k >= 7; /* w[6] is ImageOperands bitmask literal */
+    case OP_ImageWrite:
+        return k == 1 || k == 2 || k == 3 || k >= 5; /* w[4] is ImageOperands bitmask literal */
+
+    case OP_LoopMerge:
+        return k == 1 || k == 2; /* w[3..] are LoopControl literals */
+    case OP_SelectionMerge:
+        return k == 1; /* w[2] is SelectionControl literal */
+    case OP_Branch:
+        return k == 1;
+    case OP_BranchConditional:
+        return k <= 3; /* w[4..] are optional branch weight literals */
+    case OP_Switch:
+        return k == 1 || k == 2 || (k >= 4 && ((k & 1u) == 0)); /* (lit, label) pairs from w[3] */
+    case OP_ReturnValue:
+        return k == 1;
+
+    case OP_GroupNonUniformBallotBitCount:
+        return k == 3 || k == 5; /* w[4] is GroupOperation literal */
+
+    default:
+        /* All ALU, bitwise, compare, select, bitcast, access chain, phi, atomic,
+         * subgroup, composite construct, copy object, mesh output instructions:
+         * every word after result_id (or w[1..] if no result) is an SSA ID! */
+        return true;
+    }
+}
+
+/* ============================================================================
+ * Arena & Module IR Data Structures
+ * ============================================================================ */
+
+struct word_pool
+{
+    UINT32 *data;
+    UINT32  count;
+    UINT32  cap;
+};
+
+static bool wp_reserve(struct word_pool *p, UINT32 extra)
+{
+    UINT32 need = p->count + extra;
+    UINT32 ncap, *nd;
+    if (need <= p->cap) return true;
+    ncap = p->cap ? p->cap : 4096u;
+    while (ncap < need) ncap *= 2u;
+    nd = p->data ? HeapReAlloc(GetProcessHeap(), 0, p->data, ncap * sizeof(UINT32))
+                 : HeapAlloc(GetProcessHeap(), 0, ncap * sizeof(UINT32));
+    if (!nd) return false;
+    p->data = nd;
+    p->cap = ncap;
+    return true;
+}
+
+static UINT32 wp_alloc(struct word_pool *p, const UINT32 *src, UINT32 wc)
+{
+    UINT32 off = p->count;
+    if (!wp_reserve(p, wc)) return UINT32_MAX;
+    if (src) memcpy(p->data + off, src, wc * sizeof(UINT32));
+    p->count += wc;
+    return off;
+}
+
+struct opt_inst
+{
+    UINT16 op;
+    UINT16 wc;
+    UINT32 w_off;
+    INT32  prev;
+    INT32  next;
+    UINT32 bb;
+    UINT8  dead;
+};
+
+struct opt_bb
+{
+    UINT32 label_id;
+    INT32  first;
+    INT32  last;
+    UINT32 pred_off, pred_cnt;
+    UINT32 succ_off, succ_cnt;
+    UINT32 merge_bb;   /* UINT32_MAX if none */
+    UINT32 cont_bb;    /* UINT32_MAX if none */
+    UINT32 idom;       /* UINT32_MAX if unreachable */
+    UINT32 rpo_idx;    /* UINT32_MAX if unreachable */
+    UINT32 dom_in;
+    UINT32 dom_out;
+    UINT8  is_merge_target;
+    UINT8  is_cont_target;
+    UINT8  is_loop_hdr;
+};
+
+struct opt_fn
+{
+    UINT32 fn_id;
+    UINT32 fn_ctrl;
+    UINT32 fn_ret_type;
+    UINT32 fn_type;
+    UINT32 param_off, param_cnt; /* indices into mod->ginsts or own word pool */
+    UINT32 *param_words;
+    UINT32  param_wc;
+
+    struct opt_inst *insts;
+    UINT32           inst_cnt, inst_cap;
+    struct opt_bb   *bbs;
+    UINT32           bb_cnt, bb_cap;
+    UINT32          *rpo;
+    UINT32           rpo_cnt;
+
+    /* Flat edge pools rebuilt on CFG build */
+    UINT32 *preds;
+    UINT32 *succs;
+    UINT32  edge_cap;
+
+    /* Dominator tree children */
+    UINT32 *dom_child_head;
+    UINT32 *dom_child_next;
+
+    bool is_entry;
+    bool is_pure;
+    bool dead;
+};
+
+struct opt_ginst
+{
+    UINT16 op;
+    UINT16 wc;
+    UINT32 w_off;
+    UINT8  sec; /* 0=caps/entry/modes, 1=decor, 2=types/consts/vars */
+    UINT8  dead;
+};
+
+struct spv_mod
+{
+    UINT32 magic, version, generator, bound, schema;
+    UINT32 next_id;
+    UINT32 id_cap;
+
+    struct word_pool wp;
+    struct opt_ginst *ginsts;
+    UINT32            ginst_cnt, ginst_cap;
+
+    struct opt_fn *fns;
+    UINT32         fn_cnt, fn_cap;
+
+    UINT32 entry_fn_id;
+    UINT32 glsl_ext_id;
+
+    /* Core types discovered from module */
+    UINT32 t_bool, t_u32, t_i32, t_f32;
+    UINT32 c_true, c_false;
+
+    /* Per-ID metadata arrays (indexed by SSA ID < id_cap) */
+    UINT16 *id_flags;
+    UINT32 *id_type;
+    UINT32 *id_const_val;
+    INT32  *id_gdef;      /* index into ginsts, or -1 */
+    INT32  *id_fdef_fn;   /* function index, or -1 */
+    INT32  *id_fdef_inst; /* index into fn->insts, or -1 */
+
+    /* Open-addressed constant lookup table: (type_id, val) -> const_id */
+    struct
+    {
+        UINT32 tid, val, id;
+    } *const_ht;
+    UINT32 const_ht_mask;
+
+    /* Per-type OpUndef cache */
+    struct
+    {
+        UINT32 tid, id;
+    } undef_cache[16];
+    UINT32 undef_cnt;
+};
+
+static bool mod_ensure_id_cap(struct spv_mod *m, UINT32 need)
+{
+    UINT32 ncap;
+    UINT16 *nf;
+    UINT32 *nt, *nv;
+    INT32 *ng, *nff, *nfi;
+    if (need <= m->id_cap) return true;
+    ncap = m->id_cap ? m->id_cap : 1024u;
+    while (ncap < need) ncap *= 2u;
+
+    nf  = m->id_flags     ? HeapReAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, m->id_flags,     ncap * sizeof(*nf))
+                          : HeapAlloc(GetProcessHeap(),   HEAP_ZERO_MEMORY, ncap * sizeof(*nf));
+    nt  = m->id_type      ? HeapReAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, m->id_type,      ncap * sizeof(*nt))
+                          : HeapAlloc(GetProcessHeap(),   HEAP_ZERO_MEMORY, ncap * sizeof(*nt));
+    nv  = m->id_const_val ? HeapReAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, m->id_const_val, ncap * sizeof(*nv))
+                          : HeapAlloc(GetProcessHeap(),   HEAP_ZERO_MEMORY, ncap * sizeof(*nv));
+    ng  = m->id_gdef      ? HeapReAlloc(GetProcessHeap(), 0, m->id_gdef,      ncap * sizeof(*ng))
+                          : HeapAlloc(GetProcessHeap(),   0, ncap * sizeof(*ng));
+    nff = m->id_fdef_fn   ? HeapReAlloc(GetProcessHeap(), 0, m->id_fdef_fn,   ncap * sizeof(*nff))
+                          : HeapAlloc(GetProcessHeap(),   0, ncap * sizeof(*nff));
+    nfi = m->id_fdef_inst ? HeapReAlloc(GetProcessHeap(), 0, m->id_fdef_inst, ncap * sizeof(*nfi))
+                          : HeapAlloc(GetProcessHeap(),   0, ncap * sizeof(*nfi));
+    if (!nf || !nt || !nv || !ng || !nff || !nfi)
+    {
+        if (nf)  m->id_flags = nf;
+        if (nt)  m->id_type = nt;
+        if (nv)  m->id_const_val = nv;
+        if (ng)  m->id_gdef = ng;
+        if (nff) m->id_fdef_fn = nff;
+        if (nfi) m->id_fdef_inst = nfi;
+        return false;
+    }
+    memset(ng + m->id_cap, 0xff, (ncap - m->id_cap) * sizeof(INT32));
+    memset(nff + m->id_cap, 0xff, (ncap - m->id_cap) * sizeof(INT32));
+    memset(nfi + m->id_cap, 0xff, (ncap - m->id_cap) * sizeof(INT32));
+    m->id_flags = nf;
+    m->id_type = nt;
+    m->id_const_val = nv;
+    m->id_gdef = ng;
+    m->id_fdef_fn = nff;
+    m->id_fdef_inst = nfi;
+    m->id_cap = ncap;
+    return true;
+}
+
+static UINT32 mod_alloc_id(struct spv_mod *m)
+{
+    UINT32 id = m->next_id++;
+    if (!mod_ensure_id_cap(m, id + 1u)) return 0;
+    return id;
+}
+
+static INT32 mod_add_ginst(struct spv_mod *m, UINT8 sec, const UINT32 *w, UINT32 wc)
+{
+    UINT32 off;
+    INT32 idx;
+    if (m->ginst_cnt >= m->ginst_cap)
+    {
+        UINT32 ncap = m->ginst_cap ? m->ginst_cap * 2u : 1024u;
+        struct opt_ginst *ng = m->ginsts
+                ? HeapReAlloc(GetProcessHeap(), 0, m->ginsts, ncap * sizeof(*ng))
+                : HeapAlloc(GetProcessHeap(), 0, ncap * sizeof(*ng));
+        if (!ng) return -1;
+        m->ginsts = ng;
+        m->ginst_cap = ncap;
+    }
+    off = wp_alloc(&m->wp, w, wc);
+    if (off == UINT32_MAX) return -1;
+    idx = (INT32)m->ginst_cnt++;
+    m->ginsts[idx].op = (UINT16)(w[0] & 0xffffu);
+    m->ginsts[idx].wc = (UINT16)wc;
+    m->ginsts[idx].w_off = off;
+    m->ginsts[idx].sec = sec;
+    m->ginsts[idx].dead = 0;
+    return idx;
+}
+
+static bool const_ht_init(struct spv_mod *m, UINT32 hint)
+{
+    UINT32 sz = 1024u;
+    while (sz < hint * 4u) sz *= 2u;
+    m->const_ht = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sz * sizeof(*m->const_ht));
+    if (!m->const_ht) return false;
+    m->const_ht_mask = sz - 1u;
+    return true;
+}
+
+static void const_ht_insert(struct spv_mod *m, UINT32 tid, UINT32 val, UINT32 id)
+{
+    UINT32 h = ((tid * 2654435761u) ^ (val * 2246822519u)) & m->const_ht_mask;
+    UINT32 probes = 0;
+    while (m->const_ht[h].id && probes <= m->const_ht_mask)
+    {
+        if (m->const_ht[h].tid == tid && m->const_ht[h].val == val) return;
+        h = (h + 1u) & m->const_ht_mask;
+        probes++;
+    }
+    if (probes <= m->const_ht_mask)
+    {
+        m->const_ht[h].tid = tid;
+        m->const_ht[h].val = val;
+        m->const_ht[h].id = id;
+    }
+}
+
+static UINT32 mod_get_const32(struct spv_mod *m, UINT32 tid, UINT32 val)
+{
+    UINT32 h, probes = 0, id, w[4];
+    INT32 gi;
+    if (!tid) return 0;
+    if (m->const_ht)
+    {
+        h = ((tid * 2654435761u) ^ (val * 2246822519u)) & m->const_ht_mask;
+        while (m->const_ht[h].id && probes <= m->const_ht_mask)
+        {
+            if (m->const_ht[h].tid == tid && m->const_ht[h].val == val)
+            {
+                id = m->const_ht[h].id;
+                if (id < m->id_cap && m->id_gdef[id] >= 0)
+                    m->ginsts[m->id_gdef[id]].dead = 0;
+                return id;
+            }
+            h = (h + 1u) & m->const_ht_mask;
+            probes++;
+        }
+    }
+    id = mod_alloc_id(m);
+    if (!id) return 0;
+    w[0] = (4u << 16) | OP_Constant;
+    w[1] = tid;
+    w[2] = id;
+    w[3] = val;
+    gi = mod_add_ginst(m, 2, w, 4);
+    if (gi < 0) return 0;
+    m->id_gdef[id] = gi;
+    m->id_type[id] = tid;
+    m->id_const_val[id] = val;
+    if (tid == m->t_u32) m->id_flags[id] |= IDF_CONST_U32;
+    else if (tid == m->t_i32) m->id_flags[id] |= IDF_CONST_I32;
+    else if (tid == m->t_f32) m->id_flags[id] |= IDF_CONST_F32;
+    if (m->const_ht) const_ht_insert(m, tid, val, id);
+    return id;
+}
+
+static UINT32 mod_get_const_bool(struct spv_mod *m, bool v)
+{
+    UINT32 *slot = v ? &m->c_true : &m->c_false;
+    UINT32 id, w[3];
+    INT32 gi;
+    if (*slot)
+    {
+        if (*slot < m->id_cap && m->id_gdef[*slot] >= 0)
+            m->ginsts[m->id_gdef[*slot]].dead = 0;
+        return *slot;
+    }
+    if (!m->t_bool) return 0;
+    id = mod_alloc_id(m);
+    if (!id) return 0;
+    w[0] = (3u << 16) | (v ? OP_ConstantTrue : OP_ConstantFalse);
+    w[1] = m->t_bool;
+    w[2] = id;
+    gi = mod_add_ginst(m, 2, w, 3);
+    if (gi < 0) return 0;
+    m->id_gdef[id] = gi;
+    m->id_type[id] = m->t_bool;
+    m->id_const_val[id] = v ? 1u : 0u;
+    m->id_flags[id] |= IDF_CONST_BOOL;
+    *slot = id;
+    return id;
+}
+
+static UINT32 mod_get_undef(struct spv_mod *m, UINT32 tid)
+{
+    UINT32 i, id, w[3];
+    INT32 gi;
+    for (i = 0; i < m->undef_cnt; ++i)
+        if (m->undef_cache[i].tid == tid)
+        {
+            id = m->undef_cache[i].id;
+            if (id < m->id_cap && m->id_gdef[id] >= 0)
+                m->ginsts[m->id_gdef[id]].dead = 0;
+            return id;
+        }
+    id = mod_alloc_id(m);
+    if (!id) return 0;
+    w[0] = (3u << 16) | OP_Undef;
+    w[1] = tid;
+    w[2] = id;
+    gi = mod_add_ginst(m, 2, w, 3);
+    if (gi < 0) return 0;
+    m->id_gdef[id] = gi;
+    m->id_type[id] = tid;
+    m->id_flags[id] |= IDF_UNDEF;
+    if (m->undef_cnt < ARRAY_SIZE(m->undef_cache))
+    {
+        m->undef_cache[m->undef_cnt].tid = tid;
+        m->undef_cache[m->undef_cnt].id = id;
+        m->undef_cnt++;
+    }
+    return id;
+}
+
+static void mod_add_decor(struct spv_mod *m, UINT32 target, UINT32 decor)
+{
+    UINT32 w[3];
+    if (decor == DEC_NonUniform && (m->id_flags[target] & IDF_NONUNIFORM)) return;
+    w[0] = (3u << 16) | OP_Decorate;
+    w[1] = target;
+    w[2] = decor;
+    if (mod_add_ginst(m, 1, w, 3) >= 0)
+    {
+        if (decor == DEC_NonUniform) m->id_flags[target] |= IDF_NONUNIFORM;
+        else if (decor == DEC_NoContraction) m->id_flags[target] |= IDF_NOCONTRACT;
+        else m->id_flags[target] |= IDF_OTHER_DECOR;
+    }
+}
+
+static INT32 fn_new_inst(struct spv_mod *m, struct opt_fn *fn, const UINT32 *w, UINT32 wc, UINT32 bb)
+{
+    UINT32 off;
+    INT32 idx;
+    if (fn->inst_cnt >= fn->inst_cap)
+    {
+        UINT32 ncap = fn->inst_cap ? fn->inst_cap * 2u : 512u;
+        struct opt_inst *ni = fn->insts
+                ? HeapReAlloc(GetProcessHeap(), 0, fn->insts, ncap * sizeof(*ni))
+                : HeapAlloc(GetProcessHeap(), 0, ncap * sizeof(*ni));
+        if (!ni) return -1;
+        fn->insts = ni;
+        fn->inst_cap = ncap;
+    }
+    off = wp_alloc(&m->wp, w, wc);
+    if (off == UINT32_MAX) return -1;
+    idx = (INT32)fn->inst_cnt++;
+    fn->insts[idx].op = (UINT16)(w[0] & 0xffffu);
+    fn->insts[idx].wc = (UINT16)wc;
+    fn->insts[idx].w_off = off;
+    fn->insts[idx].prev = -1;
+    fn->insts[idx].next = -1;
+    fn->insts[idx].bb = bb;
+    fn->insts[idx].dead = 0;
+    return idx;
+}
+
+static void bb_append_inst(struct opt_fn *fn, UINT32 b, INT32 ii)
+{
+    struct opt_bb *bb = &fn->bbs[b];
+    fn->insts[ii].bb = b;
+    fn->insts[ii].prev = bb->last;
+    fn->insts[ii].next = -1;
+    if (bb->last >= 0) fn->insts[bb->last].next = ii;
+    else bb->first = ii;
+    bb->last = ii;
+}
+
+static void bb_prepend_inst(struct opt_fn *fn, UINT32 b, INT32 ii)
+{
+    struct opt_bb *bb = &fn->bbs[b];
+    fn->insts[ii].bb = b;
+    fn->insts[ii].prev = -1;
+    fn->insts[ii].next = bb->first;
+    if (bb->first >= 0) fn->insts[bb->first].prev = ii;
+    else bb->last = ii;
+    bb->first = ii;
+}
+
+static void bb_insert_before(struct opt_fn *fn, UINT32 b, INT32 before, INT32 ii)
+{
+    struct opt_bb *bb = &fn->bbs[b];
+    if (before < 0)
+    {
+        bb_append_inst(fn, b, ii);
+        return;
+    }
+    fn->insts[ii].bb = b;
+    fn->insts[ii].next = before;
+    fn->insts[ii].prev = fn->insts[before].prev;
+    if (fn->insts[before].prev >= 0) fn->insts[fn->insts[before].prev].next = ii;
+    else bb->first = ii;
+    fn->insts[before].prev = ii;
+}
+
+static void bb_unlink_inst(struct opt_fn *fn, INT32 ii)
+{
+    struct opt_inst *in = &fn->insts[ii];
+    struct opt_bb *bb = &fn->bbs[in->bb];
+    if (in->prev >= 0) fn->insts[in->prev].next = in->next;
+    else bb->first = in->next;
+    if (in->next >= 0) fn->insts[in->next].prev = in->prev;
+    else bb->last = in->prev;
+    in->prev = -1;
+    in->next = -1;
+}
+
+static bool is_terminator_op(UINT16 op)
+{
+    return op == OP_Branch || op == OP_BranchConditional || op == OP_Switch
+            || op == OP_Kill || op == OP_Return || op == OP_ReturnValue || op == OP_Unreachable;
+}
+
+/* Return insertion point right before a block's merge/terminator instruction */
+static INT32 bb_term_insert_point(const struct opt_fn *fn, UINT32 b)
+{
+    INT32 ii = fn->bbs[b].last;
+    if (ii >= 0 && is_terminator_op(fn->insts[ii].op))
+    {
+        INT32 p = fn->insts[ii].prev;
+        if (p >= 0 && (fn->insts[p].op == OP_SelectionMerge || fn->insts[p].op == OP_LoopMerge))
+            return p;
+        return ii;
+    }
+    return -1;
+}
+
+/* ============================================================================
+ * Module Parser
+ * ============================================================================ */
+
+static void mod_free(struct spv_mod *m)
+{
+    UINT32 i;
+    if (!m) return;
+    for (i = 0; i < m->fn_cnt; ++i)
+    {
+        HeapFree(GetProcessHeap(), 0, m->fns[i].param_words);
+        HeapFree(GetProcessHeap(), 0, m->fns[i].insts);
+        HeapFree(GetProcessHeap(), 0, m->fns[i].bbs);
+        HeapFree(GetProcessHeap(), 0, m->fns[i].rpo);
+        HeapFree(GetProcessHeap(), 0, m->fns[i].preds);
+        HeapFree(GetProcessHeap(), 0, m->fns[i].succs);
+        HeapFree(GetProcessHeap(), 0, m->fns[i].dom_child_head);
+        HeapFree(GetProcessHeap(), 0, m->fns[i].dom_child_next);
+    }
+    HeapFree(GetProcessHeap(), 0, m->fns);
+    HeapFree(GetProcessHeap(), 0, m->ginsts);
+    HeapFree(GetProcessHeap(), 0, m->wp.data);
+    HeapFree(GetProcessHeap(), 0, m->id_flags);
+    HeapFree(GetProcessHeap(), 0, m->id_type);
+    HeapFree(GetProcessHeap(), 0, m->id_const_val);
+    HeapFree(GetProcessHeap(), 0, m->id_gdef);
+    HeapFree(GetProcessHeap(), 0, m->id_fdef_fn);
+    HeapFree(GetProcessHeap(), 0, m->id_fdef_inst);
+    HeapFree(GetProcessHeap(), 0, m->const_ht);
+    memset(m, 0, sizeof(*m));
+}
+
+static bool mod_parse(struct spv_mod *m, const UINT32 *words, UINT32 wc_total)
+{
+    UINT32 pos = 5, const_cnt = 0;
+    struct opt_fn *cur_fn = NULL;
+    UINT32 cur_bb = UINT32_MAX;
+
+    memset(m, 0, sizeof(*m));
+    if (wc_total < 5 || words[0] != 0x07230203u) return false;
+    m->magic = words[0];
+    m->version = words[1];
+    m->generator = words[2];
+    m->bound = words[3];
+    m->schema = words[4];
+    m->next_id = m->bound;
+
+    if (!wp_reserve(&m->wp, wc_total + 1024u)) return false;
+    if (!mod_ensure_id_cap(m, m->bound + 256u)) return false;
+
+    while (pos < wc_total)
+    {
+        UINT32 head = words[pos];
+        UINT16 op = (UINT16)(head & 0xffffu);
+        UINT32 wc = head >> 16;
+        const UINT32 *w = words + pos;
+        if (wc == 0 || pos + wc > wc_total) return false;
+        pos += wc;
+
+        if (op == OP_Function)
+        {
+            if (m->fn_cnt >= m->fn_cap)
+            {
+                UINT32 ncap = m->fn_cap ? m->fn_cap * 2u : 16u;
+                struct opt_fn *nf = m->fns
+                        ? HeapReAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, m->fns, ncap * sizeof(*nf))
+                        : HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, ncap * sizeof(*nf));
+                if (!nf) return false;
+                m->fns = nf;
+                m->fn_cap = ncap;
+            }
+            cur_fn = &m->fns[m->fn_cnt++];
+            memset(cur_fn, 0, sizeof(*cur_fn));
+            cur_fn->fn_ret_type = w[1];
+            cur_fn->fn_id = w[2];
+            cur_fn->fn_ctrl = w[3];
+            cur_fn->fn_type = w[4];
+            cur_fn->is_entry = (cur_fn->fn_id == m->entry_fn_id);
+            cur_bb = UINT32_MAX;
+            if (cur_fn->fn_id < m->id_cap)
+            {
+                m->id_type[cur_fn->fn_id] = cur_fn->fn_ret_type;
+                m->id_fdef_fn[cur_fn->fn_id] = (INT32)(m->fn_cnt - 1u);
+            }
+            continue;
+        }
+        if (op == OP_FunctionEnd)
+        {
+            cur_fn = NULL;
+            cur_bb = UINT32_MAX;
+            continue;
+        }
+
+        if (cur_fn)
+        {
+            if (op == OP_FunctionParameter)
+            {
+                UINT32 *np = cur_fn->param_words
+                        ? HeapReAlloc(GetProcessHeap(), 0, cur_fn->param_words, (cur_fn->param_wc + wc) * sizeof(UINT32))
+                        : HeapAlloc(GetProcessHeap(), 0, (cur_fn->param_wc + wc) * sizeof(UINT32));
+                if (!np) return false;
+                memcpy(np + cur_fn->param_wc, w, wc * sizeof(UINT32));
+                cur_fn->param_words = np;
+                cur_fn->param_wc += wc;
+                cur_fn->param_cnt++;
+                if (w[2] < m->id_cap)
+                {
+                    m->id_type[w[2]] = w[1];
+                    m->id_fdef_fn[w[2]] = (INT32)(m->fn_cnt - 1u);
+                }
+                continue;
+            }
+            if (op == OP_Label)
+            {
+                struct opt_bb *bb;
+                if (cur_fn->bb_cnt >= cur_fn->bb_cap)
+                {
+                    UINT32 ncap = cur_fn->bb_cap ? cur_fn->bb_cap * 2u : 64u;
+                    struct opt_bb *nb = cur_fn->bbs
+                            ? HeapReAlloc(GetProcessHeap(), 0, cur_fn->bbs, ncap * sizeof(*nb))
+                            : HeapAlloc(GetProcessHeap(), 0, ncap * sizeof(*nb));
+                    if (!nb) return false;
+                    cur_fn->bbs = nb;
+                    cur_fn->bb_cap = ncap;
+                }
+                cur_bb = cur_fn->bb_cnt++;
+                bb = &cur_fn->bbs[cur_bb];
+                memset(bb, 0, sizeof(*bb));
+                bb->label_id = w[1];
+                bb->first = -1;
+                bb->last = -1;
+                bb->merge_bb = UINT32_MAX;
+                bb->cont_bb = UINT32_MAX;
+                bb->idom = UINT32_MAX;
+                bb->rpo_idx = UINT32_MAX;
+                if (w[1] < m->id_cap)
+                    m->id_fdef_fn[w[1]] = (INT32)(m->fn_cnt - 1u);
+                continue;
+            }
+            if (cur_bb != UINT32_MAX)
+            {
+                INT32 ii = fn_new_inst(m, cur_fn, w, wc, cur_bb);
+                UINT32 rid, rtid;
+                if (ii < 0) return false;
+                bb_append_inst(cur_fn, cur_bb, ii);
+                rid = inst_res_id(w);
+                rtid = inst_res_type(w);
+                if (rid && rid < m->id_cap)
+                {
+                    m->id_type[rid] = rtid;
+                    m->id_fdef_fn[rid] = (INT32)(m->fn_cnt - 1u);
+                    m->id_fdef_inst[rid] = ii;
+                }
+                continue;
+            }
+            return false;
+        }
+        else
+        {
+            UINT8 sec;
+            INT32 gi;
+            UINT32 rid, rtid;
+            if (op == OP_Decorate || op == OP_MemberDecorate) sec = 1;
+            else if (op == OP_Capability || op == OP_Extension || op == OP_ExtInstImport
+                    || op == OP_MemoryModel || op == OP_EntryPoint
+                    || op == OP_ExecutionMode || op == OP_ExecutionModeId)
+                sec = 0;
+            else
+                sec = 2;
+
+            gi = mod_add_ginst(m, sec, w, wc);
+            if (gi < 0) return false;
+
+            if (op == OP_EntryPoint && wc >= 3) m->entry_fn_id = w[2];
+            else if (op == OP_ExtInstImport && wc >= 3)
+            {
+                if (!strcmp((const char *)(w + 2), "GLSL.std.450"))
+                    m->glsl_ext_id = w[1];
+            }
+            else if (op == OP_Decorate && wc >= 3 && w[1] < m->id_cap)
+            {
+                if (w[2] == DEC_NonUniform) m->id_flags[w[1]] |= IDF_NONUNIFORM;
+                else if (w[2] == DEC_NoContraction) m->id_flags[w[1]] |= IDF_NOCONTRACT;
+                else m->id_flags[w[1]] |= IDF_OTHER_DECOR;
+            }
+            else if (op == OP_TypeBool && wc >= 2) m->t_bool = w[1];
+            else if (op == OP_TypeInt && wc >= 4 && w[2] == 32)
+            {
+                if (w[3] == 0 && !m->t_u32) m->t_u32 = w[1];
+                else if (w[3] == 1 && !m->t_i32) m->t_i32 = w[1];
+            }
+            else if (op == OP_TypeFloat && wc >= 3 && w[2] == 32 && !m->t_f32) m->t_f32 = w[1];
+            else if (op == OP_ConstantTrue && wc >= 3)
+            {
+                m->c_true = w[2];
+                m->id_flags[w[2]] |= IDF_CONST_BOOL;
+                m->id_const_val[w[2]] = 1u;
+            }
+            else if (op == OP_ConstantFalse && wc >= 3)
+            {
+                m->c_false = w[2];
+                m->id_flags[w[2]] |= IDF_CONST_BOOL;
+                m->id_const_val[w[2]] = 0u;
+            }
+            else if (op == OP_Constant && wc == 4)
+            {
+                const_cnt++;
+                m->id_const_val[w[2]] = w[3];
+                if (w[1] == m->t_u32) m->id_flags[w[2]] |= IDF_CONST_U32;
+                else if (w[1] == m->t_i32) m->id_flags[w[2]] |= IDF_CONST_I32;
+                else if (w[1] == m->t_f32) m->id_flags[w[2]] |= IDF_CONST_F32;
+            }
+            else if (op == OP_SpecConstant || op == OP_SpecConstantTrue
+                    || op == OP_SpecConstantFalse || op == OP_SpecConstantComposite)
+            {
+                if (wc >= 3 && w[2] < m->id_cap) m->id_flags[w[2]] |= IDF_SPEC_CONST;
+            }
+            else if (op == OP_Undef && wc >= 3 && w[2] < m->id_cap)
+            {
+                m->id_flags[w[2]] |= IDF_UNDEF;
+                if (m->undef_cnt < ARRAY_SIZE(m->undef_cache))
+                {
+                    m->undef_cache[m->undef_cnt].tid = w[1];
+                    m->undef_cache[m->undef_cnt].id = w[2];
+                    m->undef_cnt++;
+                }
+            }
+
+            rid = inst_res_id(w);
+            rtid = inst_res_type(w);
+            if (rid && rid < m->id_cap)
+            {
+                m->id_gdef[rid] = gi;
+                m->id_type[rid] = rtid;
+            }
+        }
+    }
+
+    /* Populate constant hash table & mark read-only global variables */
+    if (!const_ht_init(m, const_cnt + 256u)) return false;
+    for (pos = 0; pos < m->ginst_cnt; ++pos)
+    {
+        const struct opt_ginst *gi = &m->ginsts[pos];
+        const UINT32 *w = m->wp.data + gi->w_off;
+        if (gi->op == OP_Constant && gi->wc == 4)
+            const_ht_insert(m, w[1], w[3], w[2]);
+        else if (gi->op == OP_Variable && gi->wc >= 4)
+        {
+            UINT32 sc = w[3], vid = w[2];
+            if (sc == SC_PushConstant || sc == SC_Input || sc == SC_Uniform || sc == SC_UniformConstant)
+                m->id_flags[vid] |= IDF_READONLY_VAR;
+        }
+    }
+
+    /* Tag immutable metadata image handles (XS_DESC_STRIDE_SLOT / XS_DESC_RAW_METADATA_SLOT) */
+    for (pos = 0; pos < m->fn_cnt; ++pos)
+    {
+        struct opt_fn *fn = &m->fns[pos];
+        UINT32 bi;
+        for (bi = 0; bi < fn->bb_cnt; ++bi)
+        {
+            INT32 ii;
+            for (ii = fn->bbs[bi].first; ii >= 0; ii = fn->insts[ii].next)
+            {
+                const UINT32 *w = m->wp.data + fn->insts[ii].w_off;
+                if (fn->insts[ii].op == OP_Load && fn->insts[ii].wc >= 4)
+                {
+                    UINT32 ptr = w[3];
+                    INT32 pfn = (ptr < m->id_cap) ? m->id_fdef_fn[ptr] : -1;
+                    INT32 pii = (ptr < m->id_cap) ? m->id_fdef_inst[ptr] : -1;
+                    if (pfn == (INT32)pos && pii >= 0 && fn->insts[pii].op == OP_AccessChain && fn->insts[pii].wc == 5)
+                    {
+                        const UINT32 *pw = m->wp.data + fn->insts[pii].w_off;
+                        UINT32 idx_id = pw[4];
+                        if (idx_id < m->id_cap && (m->id_flags[idx_id] & IDF_CONST_U32))
+                        {
+                            UINT32 slot = m->id_const_val[idx_id];
+                            if (slot == XS_DESC_STRIDE_SLOT || slot == XS_DESC_RAW_METADATA_SLOT)
+                                m->id_flags[w[2]] |= IDF_PURE_META_IMG;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* Tag pure read-only helper functions (e.g. fn_translate_heap_idx, fn_raw_window_binding) */
+    for (pos = 0; pos < m->fn_cnt; ++pos)
+    {
+        struct opt_fn *fn = &m->fns[pos];
+        bool pure = !fn->is_entry;
+        UINT32 bi;
+        for (bi = 0; pure && bi < fn->bb_cnt; ++bi)
+        {
+            INT32 ii;
+            for (ii = fn->bbs[bi].first; pure && ii >= 0; ii = fn->insts[ii].next)
+            {
+                UINT16 op = fn->insts[ii].op;
+                const UINT32 *w = m->wp.data + fn->insts[ii].w_off;
+                if (op == OP_Store || op == OP_ImageWrite || op == OP_ControlBarrier
+                        || op == OP_MemoryBarrier || op == OP_Kill || op == OP_FunctionCall
+                        || op == OP_ImageRead || op == OP_SetMeshOutputsEXT || op == OP_EmitMeshTasksEXT
+                        || (op >= OP_AtomicLoad && op <= OP_AtomicXor)
+                        || (op >= OP_GroupNonUniformAll && op <= OP_GroupNonUniformQuadSwap)
+                        || (op >= OP_DPdx && op <= OP_DPdyCoarse)
+                        || op == OP_ImageSampleImplicitLod || op == OP_ImageSampleDrefImplicit
+                        || op == OP_ImageSampleProjImplicit)
+                    pure = false;
+                else if (op == OP_ImageFetch)
+                {
+                    if (!(w[3] < m->id_cap && (m->id_flags[w[3]] & IDF_PURE_META_IMG)))
+                        pure = false;
+                }
+                else if (op == OP_Load)
+                {
+                    UINT32 ptr = w[3];
+                    INT32 pfn = (ptr < m->id_cap) ? m->id_fdef_fn[ptr] : -1;
+                    INT32 pii = (ptr < m->id_cap) ? m->id_fdef_inst[ptr] : -1;
+                    UINT32 base = ptr;
+                    if (pfn == (INT32)pos && pii >= 0 && fn->insts[pii].op == OP_AccessChain)
+                        base = m->wp.data[fn->insts[pii].w_off + 3];
+                    if (!(base < m->id_cap && (m->id_flags[base] & IDF_READONLY_VAR)))
+                        pure = false;
+                }
+            }
+        }
+        fn->is_pure = pure;
+        if (pure && fn->fn_id < m->id_cap)
+            m->id_flags[fn->fn_id] |= IDF_PURE_FN;
+    }
+
+    return true;
+}
+
+/* ============================================================================
+ * Pass 1: CFG, RPO, Cooper-Harvey-Kennedy Dominators & Euler Tour
+ * ============================================================================ */
+
+static UINT32 find_bb_by_label(const UINT32 *lbl_to_bb, UINT32 id_cap, UINT32 lbl)
+{
+    return (lbl < id_cap) ? lbl_to_bb[lbl] : UINT32_MAX;
+}
+
+static UINT32 intersect_dom(const struct opt_fn *fn, UINT32 b1, UINT32 b2)
+{
+    while (b1 != b2)
+    {
+        while (fn->bbs[b1].rpo_idx > fn->bbs[b2].rpo_idx) b1 = fn->bbs[b1].idom;
+        while (fn->bbs[b2].rpo_idx > fn->bbs[b1].rpo_idx) b2 = fn->bbs[b2].idom;
+    }
+    return b1;
+}
+
+static bool fn_build_cfg_dom(struct spv_mod *m, struct opt_fn *fn)
+{
+    UINT32 n = fn->bb_cnt, b, i, total_edges = 0;
+    UINT32 *lbl_to_bb = NULL, *tmp_succ = NULL, *tmp_pred_cnt = NULL;
+    UINT32 *dfs_blk = NULL, *dfs_idx = NULL, dfs_sp = 0, post_cnt = 0;
+    UINT8  *visited = NULL;
+    bool changed;
+
+    if (n == 0) return true;
+
+    lbl_to_bb    = HeapAlloc(GetProcessHeap(), 0, m->id_cap * sizeof(UINT32));
+    tmp_pred_cnt = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, n * sizeof(UINT32));
+    visited      = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, n * sizeof(UINT8));
+    dfs_blk      = HeapAlloc(GetProcessHeap(), 0, n * sizeof(UINT32));
+    dfs_idx      = HeapAlloc(GetProcessHeap(), 0, n * sizeof(UINT32));
+    if (!lbl_to_bb || !tmp_pred_cnt || !visited || !dfs_blk || !dfs_idx)
+        goto fail;
+
+    memset(lbl_to_bb, 0xff, m->id_cap * sizeof(UINT32));
+    for (b = 0; b < n; ++b)
+    {
+        fn->bbs[b].pred_off = fn->bbs[b].pred_cnt = 0;
+        fn->bbs[b].succ_off = fn->bbs[b].succ_cnt = 0;
+        fn->bbs[b].merge_bb = UINT32_MAX;
+        fn->bbs[b].cont_bb = UINT32_MAX;
+        fn->bbs[b].idom = UINT32_MAX;
+        fn->bbs[b].rpo_idx = UINT32_MAX;
+        fn->bbs[b].dom_in = fn->bbs[b].dom_out = 0;
+        fn->bbs[b].is_merge_target = 0;
+        fn->bbs[b].is_cont_target = 0;
+        fn->bbs[b].is_loop_hdr = 0;
+        if (fn->bbs[b].label_id < m->id_cap)
+            lbl_to_bb[fn->bbs[b].label_id] = b;
+    }
+
+    /* Pass 1a: count unique successors per block & record merge/continue targets */
+    for (b = 0; b < n; ++b)
+    {
+        INT32 last = fn->bbs[b].last;
+        INT32 prev = (last >= 0) ? fn->insts[last].prev : -1;
+        if (prev >= 0)
+        {
+            const UINT32 *pw = m->wp.data + fn->insts[prev].w_off;
+            if (fn->insts[prev].op == OP_SelectionMerge)
+            {
+                UINT32 mb = find_bb_by_label(lbl_to_bb, m->id_cap, pw[1]);
+                fn->bbs[b].merge_bb = mb;
+                if (mb < n) fn->bbs[mb].is_merge_target = 1;
+            }
+            else if (fn->insts[prev].op == OP_LoopMerge)
+            {
+                UINT32 mb = find_bb_by_label(lbl_to_bb, m->id_cap, pw[1]);
+                UINT32 cb = find_bb_by_label(lbl_to_bb, m->id_cap, pw[2]);
+                fn->bbs[b].merge_bb = mb;
+                fn->bbs[b].cont_bb = cb;
+                fn->bbs[b].is_loop_hdr = 1;
+                if (mb < n) fn->bbs[mb].is_merge_target = 1;
+                if (cb < n) fn->bbs[cb].is_cont_target = 1;
+            }
+        }
+        if (last >= 0)
+        {
+            UINT16 op = fn->insts[last].op;
+            UINT32 wc = fn->insts[last].wc;
+            if (op == OP_Branch) total_edges += 1u;
+            else if (op == OP_BranchConditional) total_edges += 2u;
+            else if (op == OP_Switch && wc >= 3) total_edges += 1u + (wc - 3u) / 2u;
+        }
+    }
+
+    if (total_edges + 4u > fn->edge_cap)
+    {
+        UINT32 ncap = total_edges + 64u;
+        UINT32 *np = fn->preds ? HeapReAlloc(GetProcessHeap(), 0, fn->preds, ncap * sizeof(UINT32))
+                               : HeapAlloc(GetProcessHeap(), 0, ncap * sizeof(UINT32));
+        UINT32 *ns = fn->succs ? HeapReAlloc(GetProcessHeap(), 0, fn->succs, ncap * sizeof(UINT32))
+                               : HeapAlloc(GetProcessHeap(), 0, ncap * sizeof(UINT32));
+        if (!np || !ns)
+        {
+            if (np) fn->preds = np;
+            if (ns) fn->succs = ns;
+            goto fail;
+        }
+        fn->preds = np;
+        fn->succs = ns;
+        fn->edge_cap = ncap;
+    }
+
+    /* Populate deduplicated successor lists */
+    {
+        UINT32 soff = 0;
+        for (b = 0; b < n; ++b)
+        {
+            INT32 last = fn->bbs[b].last;
+            UINT32 sc = 0;
+            fn->bbs[b].succ_off = soff;
+            if (last >= 0)
+            {
+                UINT16 op = fn->insts[last].op;
+                const UINT32 *w = m->wp.data + fn->insts[last].w_off;
+                UINT32 wc = fn->insts[last].wc;
+                if (op == OP_Branch)
+                {
+                    UINT32 t = find_bb_by_label(lbl_to_bb, m->id_cap, w[1]);
+                    if (t < n) fn->succs[soff + sc++] = t;
+                }
+                else if (op == OP_BranchConditional)
+                {
+                    UINT32 t1 = find_bb_by_label(lbl_to_bb, m->id_cap, w[2]);
+                    UINT32 t2 = find_bb_by_label(lbl_to_bb, m->id_cap, w[3]);
+                    if (t1 < n) fn->succs[soff + sc++] = t1;
+                    if (t2 < n && t2 != t1) fn->succs[soff + sc++] = t2;
+                }
+                else if (op == OP_Switch && wc >= 3)
+                {
+                    UINT32 k;
+                    UINT32 d = find_bb_by_label(lbl_to_bb, m->id_cap, w[2]);
+                    if (d < n) fn->succs[soff + sc++] = d;
+                    for (k = 4; k < wc; k += 2)
+                    {
+                        UINT32 t = find_bb_by_label(lbl_to_bb, m->id_cap, w[k]);
+                        UINT32 j;
+                        bool dup = false;
+                        if (t >= n) continue;
+                        for (j = 0; j < sc; ++j) if (fn->succs[soff + j] == t) { dup = true; break; }
+                        if (!dup) fn->succs[soff + sc++] = t;
+                    }
+                }
+            }
+            fn->bbs[b].succ_cnt = sc;
+            soff += sc;
+        }
+    }
+
+    /* Iterative DFS from bb 0 to compute RPO (reachable blocks only) */
+    if (!fn->rpo || fn->rpo_cnt < n)
+    {
+        UINT32 *nr = fn->rpo ? HeapReAlloc(GetProcessHeap(), 0, fn->rpo, n * sizeof(UINT32))
+                             : HeapAlloc(GetProcessHeap(), 0, n * sizeof(UINT32));
+        if (!nr) goto fail;
+        fn->rpo = nr;
+    }
+
+    visited[0] = 1;
+    dfs_blk[0] = 0;
+    dfs_idx[0] = 0;
+    dfs_sp = 1;
+    while (dfs_sp > 0)
+    {
+        UINT32 cur = dfs_blk[dfs_sp - 1u];
+        UINT32 si = dfs_idx[dfs_sp - 1u];
+        if (si < fn->bbs[cur].succ_cnt)
+        {
+            UINT32 nxt = fn->succs[fn->bbs[cur].succ_off + si];
+            dfs_idx[dfs_sp - 1u] = si + 1u;
+            if (!visited[nxt])
+            {
+                visited[nxt] = 1;
+                dfs_blk[dfs_sp] = nxt;
+                dfs_idx[dfs_sp] = 0;
+                dfs_sp++;
+            }
+        }
+        else
+        {
+            dfs_sp--;
+            fn->rpo[post_cnt++] = cur;
+        }
+    }
+    fn->rpo_cnt = post_cnt;
+    for (i = 0; i < post_cnt / 2u; ++i)
+    {
+        UINT32 t = fn->rpo[i];
+        fn->rpo[i] = fn->rpo[post_cnt - 1u - i];
+        fn->rpo[post_cnt - 1u - i] = t;
+    }
+    for (i = 0; i < post_cnt; ++i)
+        fn->bbs[fn->rpo[i]].rpo_idx = i;
+
+    /* Build predecessor lists (only from reachable predecessors!) */
+    for (i = 0; i < post_cnt; ++i)
+    {
+        UINT32 u = fn->rpo[i], k;
+        for (k = 0; k < fn->bbs[u].succ_cnt; ++k)
+            tmp_pred_cnt[fn->succs[fn->bbs[u].succ_off + k]]++;
+    }
+    {
+        UINT32 poff = 0;
+        for (b = 0; b < n; ++b)
+        {
+            fn->bbs[b].pred_off = poff;
+            fn->bbs[b].pred_cnt = 0;
+            poff += tmp_pred_cnt[b];
+        }
+        for (i = 0; i < post_cnt; ++i)
+        {
+            UINT32 u = fn->rpo[i], k;
+            for (k = 0; k < fn->bbs[u].succ_cnt; ++k)
+            {
+                UINT32 v = fn->succs[fn->bbs[u].succ_off + k];
+                fn->preds[fn->bbs[v].pred_off + fn->bbs[v].pred_cnt++] = u;
+            }
+        }
+    }
+
+    /* Cooper-Harvey-Kennedy iterative dominators */
+    fn->bbs[0].idom = 0;
+    changed = true;
+    while (changed)
+    {
+        changed = false;
+        for (i = 1; i < post_cnt; ++i)
+        {
+            UINT32 u = fn->rpo[i];
+            UINT32 new_idom = UINT32_MAX, k;
+            for (k = 0; k < fn->bbs[u].pred_cnt; ++k)
+            {
+                UINT32 p = fn->preds[fn->bbs[u].pred_off + k];
+                if (fn->bbs[p].idom != UINT32_MAX)
+                {
+                    if (new_idom == UINT32_MAX) new_idom = p;
+                    else new_idom = intersect_dom(fn, p, new_idom);
+                }
+            }
+            if (new_idom != UINT32_MAX && fn->bbs[u].idom != new_idom)
+            {
+                fn->bbs[u].idom = new_idom;
+                changed = true;
+            }
+        }
+    }
+
+    /* Build dominator tree children + Euler tour for O(1) dominance queries */
+    {
+        UINT32 *ch_h = fn->dom_child_head ? HeapReAlloc(GetProcessHeap(), 0, fn->dom_child_head, n * sizeof(UINT32))
+                                          : HeapAlloc(GetProcessHeap(), 0, n * sizeof(UINT32));
+        UINT32 *ch_n = fn->dom_child_next ? HeapReAlloc(GetProcessHeap(), 0, fn->dom_child_next, n * sizeof(UINT32))
+                                          : HeapAlloc(GetProcessHeap(), 0, n * sizeof(UINT32));
+        UINT32 timer = 1;
+        if (!ch_h || !ch_n)
+        {
+            if (ch_h) fn->dom_child_head = ch_h;
+            if (ch_n) fn->dom_child_next = ch_n;
+            goto fail;
+        }
+        fn->dom_child_head = ch_h;
+        fn->dom_child_next = ch_n;
+        memset(ch_h, 0xff, n * sizeof(UINT32));
+        memset(ch_n, 0xff, n * sizeof(UINT32));
+        for (i = 1; i < post_cnt; ++i)
+        {
+            UINT32 u = fn->rpo[i], d = fn->bbs[u].idom;
+            if (d < n && d != u)
+            {
+                ch_n[u] = ch_h[d];
+                ch_h[d] = u;
+            }
+        }
+        dfs_blk[0] = 0;
+        dfs_idx[0] = ch_h[0];
+        fn->bbs[0].dom_in = timer++;
+        dfs_sp = 1;
+        while (dfs_sp > 0)
+        {
+            UINT32 cur = dfs_blk[dfs_sp - 1u];
+            UINT32 child = dfs_idx[dfs_sp - 1u];
+            if (child != UINT32_MAX)
+            {
+                dfs_idx[dfs_sp - 1u] = ch_n[child];
+                fn->bbs[child].dom_in = timer++;
+                dfs_blk[dfs_sp] = child;
+                dfs_idx[dfs_sp] = ch_h[child];
+                dfs_sp++;
+            }
+            else
+            {
+                fn->bbs[cur].dom_out = timer++;
+                dfs_sp--;
+            }
+        }
+    }
+
+    HeapFree(GetProcessHeap(), 0, lbl_to_bb);
+    HeapFree(GetProcessHeap(), 0, tmp_pred_cnt);
+    HeapFree(GetProcessHeap(), 0, visited);
+    HeapFree(GetProcessHeap(), 0, dfs_blk);
+    HeapFree(GetProcessHeap(), 0, dfs_idx);
+    HeapFree(GetProcessHeap(), 0, tmp_succ);
+    return true;
+
+fail:
+    HeapFree(GetProcessHeap(), 0, lbl_to_bb);
+    HeapFree(GetProcessHeap(), 0, tmp_pred_cnt);
+    HeapFree(GetProcessHeap(), 0, visited);
+    HeapFree(GetProcessHeap(), 0, dfs_blk);
+    HeapFree(GetProcessHeap(), 0, dfs_idx);
+    HeapFree(GetProcessHeap(), 0, tmp_succ);
+    return false;
+}
+
+static inline bool bb_dominates(const struct opt_fn *fn, UINT32 a, UINT32 b)
+{
+    return fn->bbs[a].dom_in != 0 && fn->bbs[b].dom_in != 0
+            && fn->bbs[a].dom_in <= fn->bbs[b].dom_in
+            && fn->bbs[b].dom_out <= fn->bbs[a].dom_out;
+}
+
+/* ============================================================================
+ * Pass 2: Pruned SSA Promotion (mem2reg) of Function Scalar Variables
+ * ============================================================================ */
+
+struct m2r_var
+{
+    UINT32 var_id;
+    UINT32 val_type;
+    UINT32 init_id;
+    INT32  var_inst;
+    UINT32 load_cnt;
+    UINT32 store_cnt;
+    UINT32 single_bb; /* UINT32_MAX if multi-block, UINT32_MAX-1 if unset */
+    bool   promotable;
+};
+
+struct m2r_phi_rec
+{
+    INT32  inst_idx;
+    UINT32 var_idx;
+    UINT32 bb;
+    UINT32 next_in_bb;
+};
+
+static bool is_promotable_pointee_type(const struct spv_mod *m, UINT32 ptr_tid, UINT32 *val_tid_out)
+{
+    INT32 pgi, vgi;
+    const UINT32 *pw;
+    UINT32 vtid;
+    if (ptr_tid >= m->id_cap) return false;
+    pgi = m->id_gdef[ptr_tid];
+    if (pgi < 0) return false;
+    pw = m->wp.data + m->ginsts[pgi].w_off;
+    if (m->ginsts[pgi].op != OP_TypePointer || pw[2] != SC_Function) return false;
+    vtid = pw[3];
+    if (vtid >= m->id_cap) return false;
+    vgi = m->id_gdef[vtid];
+    if (vgi < 0) return false;
+    /* Scalar or vector value types only */
+    if (m->ginsts[vgi].op == OP_TypeBool || m->ginsts[vgi].op == OP_TypeInt
+            || m->ginsts[vgi].op == OP_TypeFloat || m->ginsts[vgi].op == OP_TypeVector)
+    {
+        *val_tid_out = vtid;
+        return true;
+    }
+    return false;
+}
+
+static void propagate_decor_on_replace(struct spv_mod *m, UINT32 old_id, UINT32 new_id)
+{
+    if (old_id >= m->id_cap || new_id >= m->id_cap) return;
+    if (m->id_flags[old_id] & IDF_NONUNIFORM)
+    {
+        /* Constants are always uniform; spirv-val forbids NonUniform on OpConstant */
+        if (!(m->id_flags[new_id] & (IDF_CONST_U32 | IDF_CONST_I32 | IDF_CONST_F32 | IDF_CONST_BOOL | IDF_SPEC_CONST)))
+            mod_add_decor(m, new_id, DEC_NonUniform);
+    }
+}
+
+static UINT32 resolve_rep(UINT32 *rep, UINT32 id_cap, UINT32 id)
+{
+    UINT32 cur = id, next;
+    while (cur < id_cap && rep[cur] && rep[cur] != cur)
+        cur = rep[cur];
+    /* Path compression */
+    while (id < id_cap && rep[id] && rep[id] != cur)
+    {
+        next = rep[id];
+        rep[id] = cur;
+        id = next;
+    }
+    return cur;
+}
+
+static bool fn_mem2reg(struct spv_mod *m, struct opt_fn *fn)
+{
+    UINT32 n = fn->bb_cnt, b, i, var_cnt = 0, promo_cnt = 0;
+    INT32 *id_to_var = NULL;
+    struct m2r_var *vars = NULL;
+    UINT32 var_cap = 0;
+
+    /* Dominance frontier compact adjacency list */
+    UINT32 *df_head = NULL, *df_to = NULL, *df_next = NULL;
+    UINT32 df_cnt = 0, df_cap = 0;
+
+    /* Generation-stamped per-BB work arrays */
+    UINT32 *st_def = NULL, *st_use = NULL, *st_live = NULL, *st_phi = NULL, *st_work = NULL;
+    UINT32 *def_list = NULL, *use_list = NULL, *q_buf = NULL;
+    UINT32 gen = 0;
+
+    /* Phi placement records */
+    struct m2r_phi_rec *phis = NULL;
+    UINT32 phi_cnt = 0, phi_cap = 0;
+    UINT32 *bb_phi_head = NULL;
+
+    /* Rename pass state */
+    UINT32 *cur_val = NULL;
+    UINT32 *rep = NULL;
+    UINT32 rep_cap = 0;
+    struct { UINT32 var_idx, prev_val; } *undo = NULL;
+    UINT32 undo_cnt = 0, undo_cap = 0;
+    UINT32 *stk_bb = NULL, *stk_child = NULL, *stk_undo_mark = NULL, sp = 0;
+
+    if (n == 0) return true;
+
+    /* 1. Collect Function-scope OpVariable candidates from entry block bb 0 */
+    {
+        INT32 ii;
+        for (ii = fn->bbs[0].first; ii >= 0; ii = fn->insts[ii].next)
+        {
+            const UINT32 *w = m->wp.data + fn->insts[ii].w_off;
+            UINT32 vtid = 0;
+            if (fn->insts[ii].op != OP_Variable) break;
+            if (fn->insts[ii].wc >= 4 && w[3] == SC_Function && is_promotable_pointee_type(m, w[1], &vtid))
+            {
+                struct m2r_var *v;
+                if (var_cnt >= var_cap)
+                {
+                    UINT32 nc = var_cap ? var_cap * 2u : 64u;
+                    struct m2r_var *nv = vars ? HeapReAlloc(GetProcessHeap(), 0, vars, nc * sizeof(*nv))
+                                              : HeapAlloc(GetProcessHeap(), 0, nc * sizeof(*nv));
+                    if (!nv) goto fail;
+                    vars = nv;
+                    var_cap = nc;
+                }
+                v = &vars[var_cnt++];
+                v->var_id = w[2];
+                v->val_type = vtid;
+                v->init_id = (fn->insts[ii].wc >= 5) ? w[4] : 0;
+                v->var_inst = ii;
+                v->load_cnt = 0;
+                v->store_cnt = 0;
+                v->single_bb = UINT32_MAX - 1u;
+                v->promotable = true;
+            }
+        }
+    }
+    if (var_cnt == 0) return true;
+
+    id_to_var = HeapAlloc(GetProcessHeap(), 0, m->id_cap * sizeof(INT32));
+    if (!id_to_var) goto fail;
+    memset(id_to_var, 0xff, m->id_cap * sizeof(INT32));
+    for (i = 0; i < var_cnt; ++i)
+        if (vars[i].var_id < m->id_cap) id_to_var[vars[i].var_id] = (INT32)i;
+
+    /* 2. Scan all reachable instructions to verify every use is plain Load/Store */
+    for (i = 0; i < fn->rpo_cnt; ++i)
+    {
+        UINT32 bi = fn->rpo[i];
+        INT32 ii;
+        for (ii = fn->bbs[bi].first; ii >= 0; ii = fn->insts[ii].next)
+        {
+            const UINT32 *w = m->wp.data + fn->insts[ii].w_off;
+            UINT16 op = fn->insts[ii].op;
+            UINT32 wc = fn->insts[ii].wc;
+            if (op == OP_Load && wc == 4 && w[3] < m->id_cap && id_to_var[w[3]] >= 0)
+            {
+                struct m2r_var *v = &vars[id_to_var[w[3]]];
+                /* Don't promote if Load result carries exotic decorations other than NonUniform */
+                if (w[2] < m->id_cap && (m->id_flags[w[2]] & (IDF_NOCONTRACT | IDF_OTHER_DECOR)))
+                    v->promotable = false;
+                v->load_cnt++;
+                if (v->single_bb == UINT32_MAX - 1u) v->single_bb = bi;
+                else if (v->single_bb != bi) v->single_bb = UINT32_MAX;
+            }
+            else if (op == OP_Store && wc == 3 && w[1] < m->id_cap && id_to_var[w[1]] >= 0)
+            {
+                struct m2r_var *v = &vars[id_to_var[w[1]]];
+                v->store_cnt++;
+                if (v->single_bb == UINT32_MAX - 1u) v->single_bb = bi;
+                else if (v->single_bb != bi) v->single_bb = UINT32_MAX;
+                /* Check if stored value itself is somehow a Function var pointer (impossible, but sound) */
+                if (w[2] < m->id_cap && id_to_var[w[2]] >= 0)
+                    vars[id_to_var[w[2]]].promotable = false;
+            }
+            else
+            {
+                UINT32 k;
+                for (k = 1; k < wc; ++k)
+                {
+                    if (is_id_operand(w, wc, k, false) && w[k] < m->id_cap && id_to_var[w[k]] >= 0)
+                        vars[id_to_var[w[k]]].promotable = false;
+                }
+            }
+        }
+    }
+
+    for (i = 0; i < var_cnt; ++i)
+    {
+        if (vars[i].promotable)
+        {
+            if (!vars[i].init_id && vars[i].load_cnt > 0)
+            {
+                vars[i].init_id = mod_get_undef(m, vars[i].val_type);
+                if (!vars[i].init_id) goto fail;
+            }
+            promo_cnt++;
+        }
+        else if (vars[i].var_id < m->id_cap)
+        {
+            id_to_var[vars[i].var_id] = -1;
+        }
+    }
+    if (promo_cnt == 0) goto cleanup_ok;
+
+    /* 3. Compute Dominance Frontiers (Cooper-Harvey-Kennedy O(E + sum|DF|)) */
+    df_head = HeapAlloc(GetProcessHeap(), 0, n * sizeof(UINT32));
+    if (!df_head) goto fail;
+    memset(df_head, 0xff, n * sizeof(UINT32));
+    df_cap = n * 2u + 64u;
+    df_to = HeapAlloc(GetProcessHeap(), 0, df_cap * sizeof(UINT32));
+    df_next = HeapAlloc(GetProcessHeap(), 0, df_cap * sizeof(UINT32));
+    if (!df_to || !df_next) goto fail;
+
+    for (i = 0; i < fn->rpo_cnt; ++i)
+    {
+        UINT32 bi = fn->rpo[i], k;
+        if (fn->bbs[bi].pred_cnt < 2u) continue;
+        for (k = 0; k < fn->bbs[bi].pred_cnt; ++k)
+        {
+            UINT32 runner = fn->preds[fn->bbs[bi].pred_off + k];
+            while (runner != fn->bbs[bi].idom && runner < n)
+            {
+                UINT32 e;
+                bool exists = false;
+                for (e = df_head[runner]; e != UINT32_MAX; e = df_next[e])
+                    if (df_to[e] == bi) { exists = true; break; }
+                if (!exists)
+                {
+                    if (df_cnt >= df_cap)
+                    {
+                        UINT32 nc = df_cap * 2u;
+                        UINT32 *nt = HeapReAlloc(GetProcessHeap(), 0, df_to, nc * sizeof(UINT32));
+                        UINT32 *nn = HeapReAlloc(GetProcessHeap(), 0, df_next, nc * sizeof(UINT32));
+                        if (!nt || !nn) { if (nt) df_to = nt; if (nn) df_next = nn; goto fail; }
+                        df_to = nt; df_next = nn; df_cap = nc;
+                    }
+                    df_to[df_cnt] = bi;
+                    df_next[df_cnt] = df_head[runner];
+                    df_head[runner] = df_cnt++;
+                }
+                runner = fn->bbs[runner].idom;
+            }
+        }
+    }
+
+    /* 4. Per-variable upward-exposed liveness + pruned OpPhi placement */
+    st_def   = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, n * sizeof(UINT32));
+    st_use   = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, n * sizeof(UINT32));
+    st_live  = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, n * sizeof(UINT32));
+    st_phi   = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, n * sizeof(UINT32));
+    st_work  = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, n * sizeof(UINT32));
+    def_list = HeapAlloc(GetProcessHeap(), 0, n * sizeof(UINT32));
+    use_list = HeapAlloc(GetProcessHeap(), 0, n * sizeof(UINT32));
+    q_buf    = HeapAlloc(GetProcessHeap(), 0, n * sizeof(UINT32));
+    bb_phi_head = HeapAlloc(GetProcessHeap(), 0, n * sizeof(UINT32));
+    if (!st_def || !st_use || !st_live || !st_phi || !st_work || !def_list || !use_list || !q_buf || !bb_phi_head)
+        goto fail;
+    memset(bb_phi_head, 0xff, n * sizeof(UINT32));
+
+    /* Collect per-variable def/use blocks in one single pass over reachable blocks */
+    {
+        UINT32 *var_def_head = HeapAlloc(GetProcessHeap(), 0, var_cnt * sizeof(UINT32));
+        UINT32 *var_use_head = HeapAlloc(GetProcessHeap(), 0, var_cnt * sizeof(UINT32));
+        UINT32 *list_bb = NULL, *list_next = NULL, list_cnt = 0, list_cap = 4096u;
+        UINT32 *seen_def_bb = HeapAlloc(GetProcessHeap(), 0, var_cnt * sizeof(UINT32));
+        UINT32 *seen_use_bb = HeapAlloc(GetProcessHeap(), 0, var_cnt * sizeof(UINT32));
+        list_bb = HeapAlloc(GetProcessHeap(), 0, list_cap * sizeof(UINT32));
+        list_next = HeapAlloc(GetProcessHeap(), 0, list_cap * sizeof(UINT32));
+        if (!var_def_head || !var_use_head || !list_bb || !list_next || !seen_def_bb || !seen_use_bb)
+        {
+            HeapFree(GetProcessHeap(), 0, var_def_head); HeapFree(GetProcessHeap(), 0, var_use_head);
+            HeapFree(GetProcessHeap(), 0, list_bb); HeapFree(GetProcessHeap(), 0, list_next);
+            HeapFree(GetProcessHeap(), 0, seen_def_bb); HeapFree(GetProcessHeap(), 0, seen_use_bb);
+            goto fail;
+        }
+        memset(var_def_head, 0xff, var_cnt * sizeof(UINT32));
+        memset(var_use_head, 0xff, var_cnt * sizeof(UINT32));
+        memset(seen_def_bb, 0xff, var_cnt * sizeof(UINT32));
+        memset(seen_use_bb, 0xff, var_cnt * sizeof(UINT32));
+
+        for (i = 0; i < fn->rpo_cnt; ++i)
+        {
+            UINT32 bi = fn->rpo[i];
+            INT32 ii;
+            for (ii = fn->bbs[bi].first; ii >= 0; ii = fn->insts[ii].next)
+            {
+                const UINT32 *w = m->wp.data + fn->insts[ii].w_off;
+                UINT16 op = fn->insts[ii].op;
+                if (op == OP_Load && w[3] < m->id_cap && id_to_var[w[3]] >= 0)
+                {
+                    UINT32 vi = (UINT32)id_to_var[w[3]];
+                    if (vars[vi].single_bb == UINT32_MAX && seen_def_bb[vi] != bi && seen_use_bb[vi] != bi)
+                    {
+                        seen_use_bb[vi] = bi;
+                        if (list_cnt >= list_cap)
+                        {
+                            UINT32 nc = list_cap * 2u;
+                            UINT32 *nb = HeapReAlloc(GetProcessHeap(), 0, list_bb, nc * sizeof(UINT32));
+                            UINT32 *nn = HeapReAlloc(GetProcessHeap(), 0, list_next, nc * sizeof(UINT32));
+                            if (!nb || !nn)
+                            {
+                                if (nb) list_bb = nb;
+                                if (nn) list_next = nn;
+                                HeapFree(GetProcessHeap(), 0, var_def_head); HeapFree(GetProcessHeap(), 0, var_use_head);
+                                HeapFree(GetProcessHeap(), 0, list_bb); HeapFree(GetProcessHeap(), 0, list_next);
+                                HeapFree(GetProcessHeap(), 0, seen_def_bb); HeapFree(GetProcessHeap(), 0, seen_use_bb);
+                                goto fail;
+                            }
+                            list_bb = nb; list_next = nn; list_cap = nc;
+                        }
+                        list_bb[list_cnt] = bi;
+                        list_next[list_cnt] = var_use_head[vi];
+                        var_use_head[vi] = list_cnt++;
+                    }
+                }
+                else if (op == OP_Store && w[1] < m->id_cap && id_to_var[w[1]] >= 0)
+                {
+                    UINT32 vi = (UINT32)id_to_var[w[1]];
+                    if (vars[vi].single_bb == UINT32_MAX && seen_def_bb[vi] != bi)
+                    {
+                        seen_def_bb[vi] = bi;
+                        if (list_cnt >= list_cap)
+                        {
+                            UINT32 nc = list_cap * 2u;
+                            UINT32 *nb = HeapReAlloc(GetProcessHeap(), 0, list_bb, nc * sizeof(UINT32));
+                            UINT32 *nn = HeapReAlloc(GetProcessHeap(), 0, list_next, nc * sizeof(UINT32));
+                            if (!nb || !nn)
+                            {
+                                if (nb) list_bb = nb;
+                                if (nn) list_next = nn;
+                                HeapFree(GetProcessHeap(), 0, var_def_head); HeapFree(GetProcessHeap(), 0, var_use_head);
+                                HeapFree(GetProcessHeap(), 0, list_bb); HeapFree(GetProcessHeap(), 0, list_next);
+                                HeapFree(GetProcessHeap(), 0, seen_def_bb); HeapFree(GetProcessHeap(), 0, seen_use_bb);
+                                goto fail;
+                            }
+                            list_bb = nb; list_next = nn; list_cap = nc;
+                        }
+                        list_bb[list_cnt] = bi;
+                        list_next[list_cnt] = var_def_head[vi];
+                        var_def_head[vi] = list_cnt++;
+                    }
+                }
+            }
+        }
+
+        /* Place pruned OpPhi nodes for each multi-block promotable variable */
+        for (i = 0; i < var_cnt; ++i)
+        {
+            UINT32 e, qh, qt;
+            if (!vars[i].promotable || vars[i].load_cnt == 0 || vars[i].store_cnt == 0) continue;
+            if (vars[i].single_bb != UINT32_MAX) continue; /* single-block needs zero phis */
+
+            gen++;
+            /* Mark def blocks */
+            for (e = var_def_head[i]; e != UINT32_MAX; e = list_next[e])
+                st_def[list_bb[e]] = gen;
+
+            /* Exact backward liveness from upward-exposed use blocks */
+            qh = qt = 0;
+            for (e = var_use_head[i]; e != UINT32_MAX; e = list_next[e])
+            {
+                UINT32 u = list_bb[e];
+                if (st_live[u] != gen)
+                {
+                    st_live[u] = gen;
+                    q_buf[qt++] = u;
+                }
+            }
+            while (qh < qt)
+            {
+                UINT32 u = q_buf[qh++], k;
+                for (k = 0; k < fn->bbs[u].pred_cnt; ++k)
+                {
+                    UINT32 p = fn->preds[fn->bbs[u].pred_off + k];
+                    if (st_def[p] != gen && st_live[p] != gen)
+                    {
+                        st_live[p] = gen;
+                        q_buf[qt++] = p;
+                    }
+                }
+            }
+
+            /* Iterated dominance frontier filtered by live_in */
+            qh = qt = 0;
+            for (e = var_def_head[i]; e != UINT32_MAX; e = list_next[e])
+            {
+                UINT32 d = list_bb[e];
+                if (st_work[d] != gen)
+                {
+                    st_work[d] = gen;
+                    q_buf[qt++] = d;
+                }
+            }
+            while (qh < qt)
+            {
+                UINT32 x = q_buf[qh++];
+                for (e = df_head[x]; e != UINT32_MAX; e = df_next[e])
+                {
+                    UINT32 y = df_to[e];
+                    if (y == 0 || fn->bbs[y].pred_cnt == 0) continue;
+                    if (st_live[y] == gen && st_phi[y] != gen)
+                    {
+                        UINT32 phi_id = mod_alloc_id(m);
+                        UINT32 pwc = 3u + 2u * fn->bbs[y].pred_cnt;
+                        UINT32 *pw_tmp;
+                        INT32 pi;
+                        if (!phi_id)
+                        {
+                            HeapFree(GetProcessHeap(), 0, var_def_head); HeapFree(GetProcessHeap(), 0, var_use_head);
+                            HeapFree(GetProcessHeap(), 0, list_bb); HeapFree(GetProcessHeap(), 0, list_next);
+                            HeapFree(GetProcessHeap(), 0, seen_def_bb); HeapFree(GetProcessHeap(), 0, seen_use_bb);
+                            goto fail;
+                        }
+                        pw_tmp = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, pwc * sizeof(UINT32));
+                        if (!pw_tmp)
+                        {
+                            HeapFree(GetProcessHeap(), 0, var_def_head); HeapFree(GetProcessHeap(), 0, var_use_head);
+                            HeapFree(GetProcessHeap(), 0, list_bb); HeapFree(GetProcessHeap(), 0, list_next);
+                            HeapFree(GetProcessHeap(), 0, seen_def_bb); HeapFree(GetProcessHeap(), 0, seen_use_bb);
+                            goto fail;
+                        }
+                        pw_tmp[0] = (pwc << 16) | OP_Phi;
+                        pw_tmp[1] = vars[i].val_type;
+                        pw_tmp[2] = phi_id;
+                        pi = fn_new_inst(m, fn, pw_tmp, pwc, y);
+                        HeapFree(GetProcessHeap(), 0, pw_tmp);
+                        if (pi < 0)
+                        {
+                            HeapFree(GetProcessHeap(), 0, var_def_head); HeapFree(GetProcessHeap(), 0, var_use_head);
+                            HeapFree(GetProcessHeap(), 0, list_bb); HeapFree(GetProcessHeap(), 0, list_next);
+                            HeapFree(GetProcessHeap(), 0, seen_def_bb); HeapFree(GetProcessHeap(), 0, seen_use_bb);
+                            goto fail;
+                        }
+                        bb_prepend_inst(fn, y, pi);
+                        m->id_type[phi_id] = vars[i].val_type;
+                        m->id_fdef_fn[phi_id] = (INT32)(fn - m->fns);
+                        m->id_fdef_inst[phi_id] = pi;
+
+                        if (phi_cnt >= phi_cap)
+                        {
+                            UINT32 nc = phi_cap ? phi_cap * 2u : 256u;
+                            struct m2r_phi_rec *np = phis ? HeapReAlloc(GetProcessHeap(), 0, phis, nc * sizeof(*np))
+                                                          : HeapAlloc(GetProcessHeap(), 0, nc * sizeof(*np));
+                            if (!np)
+                            {
+                                HeapFree(GetProcessHeap(), 0, var_def_head); HeapFree(GetProcessHeap(), 0, var_use_head);
+                                HeapFree(GetProcessHeap(), 0, list_bb); HeapFree(GetProcessHeap(), 0, list_next);
+                                HeapFree(GetProcessHeap(), 0, seen_def_bb); HeapFree(GetProcessHeap(), 0, seen_use_bb);
+                                goto fail;
+                            }
+                            phis = np; phi_cap = nc;
+                        }
+                        phis[phi_cnt].inst_idx = pi;
+                        phis[phi_cnt].var_idx = i;
+                        phis[phi_cnt].bb = y;
+                        phis[phi_cnt].next_in_bb = bb_phi_head[y];
+                        bb_phi_head[y] = phi_cnt++;
+
+                        st_phi[y] = gen;
+                        if (st_work[y] != gen)
+                        {
+                            st_work[y] = gen;
+                            q_buf[qt++] = y;
+                        }
+                    }
+                }
+            }
+        }
+
+        HeapFree(GetProcessHeap(), 0, var_def_head);
+        HeapFree(GetProcessHeap(), 0, var_use_head);
+        HeapFree(GetProcessHeap(), 0, list_bb);
+        HeapFree(GetProcessHeap(), 0, list_next);
+        HeapFree(GetProcessHeap(), 0, seen_def_bb);
+        HeapFree(GetProcessHeap(), 0, seen_use_bb);
+    }
+
+    /* 5. Iterative Dominator-Tree DFS Rename Pass */
+    rep_cap = m->id_cap;
+    rep = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, rep_cap * sizeof(UINT32));
+    cur_val = HeapAlloc(GetProcessHeap(), 0, var_cnt * sizeof(UINT32));
+    stk_bb = HeapAlloc(GetProcessHeap(), 0, n * sizeof(UINT32));
+    stk_child = HeapAlloc(GetProcessHeap(), 0, n * sizeof(UINT32));
+    stk_undo_mark = HeapAlloc(GetProcessHeap(), 0, n * sizeof(UINT32));
+    undo_cap = 1024u;
+    undo = HeapAlloc(GetProcessHeap(), 0, undo_cap * sizeof(*undo));
+    if (!rep || !cur_val || !stk_bb || !stk_child || !stk_undo_mark || !undo) goto fail;
+
+    for (i = 0; i < var_cnt; ++i)
+        cur_val[i] = vars[i].init_id;
+
+    /* Helper macro to push a cur_val change onto undo log */
+#define M2R_SET_VAL(VI, NV) do { \
+        if (undo_cnt >= undo_cap) { \
+            UINT32 _nc = undo_cap * 2u; \
+            void *_nu = HeapReAlloc(GetProcessHeap(), 0, undo, _nc * sizeof(*undo)); \
+            if (!_nu) goto fail; \
+            undo = _nu; undo_cap = _nc; \
+        } \
+        undo[undo_cnt].var_idx = (VI); \
+        undo[undo_cnt].prev_val = cur_val[(VI)]; \
+        undo_cnt++; \
+        cur_val[(VI)] = (NV); \
+    } while (0)
+
+    stk_bb[0] = 0;
+    stk_child[0] = UINT32_MAX - 1u; /* sentinel: block not yet entered */
+    stk_undo_mark[0] = 0;
+    sp = 1;
+
+    while (sp > 0)
+    {
+        UINT32 bi = stk_bb[sp - 1u];
+        if (stk_child[sp - 1u] == UINT32_MAX - 1u)
+        {
+            UINT32 pe, k;
+            INT32 ii, nxt;
+            stk_undo_mark[sp - 1u] = undo_cnt;
+
+            /* Apply inserted phis at head of block */
+            for (pe = bb_phi_head[bi]; pe != UINT32_MAX; pe = phis[pe].next_in_bb)
+            {
+                UINT32 pid = m->wp.data[fn->insts[phis[pe].inst_idx].w_off + 2];
+                M2R_SET_VAL(phis[pe].var_idx, pid);
+            }
+
+            /* Walk instructions of bi: rewrite loads/stores & remap operands */
+            for (ii = fn->bbs[bi].first; ii >= 0; ii = nxt)
+            {
+                UINT32 *w = m->wp.data + fn->insts[ii].w_off;
+                UINT16 op = fn->insts[ii].op;
+                UINT32 wc = fn->insts[ii].wc;
+                nxt = fn->insts[ii].next;
+
+                if (op == OP_Load && wc == 4 && w[3] < m->id_cap && id_to_var[w[3]] >= 0)
+                {
+                    UINT32 vi = (UINT32)id_to_var[w[3]];
+                    UINT32 old_id = w[2];
+                    UINT32 new_id = resolve_rep(rep, rep_cap, cur_val[vi]);
+                    if (old_id < rep_cap) rep[old_id] = new_id;
+                    propagate_decor_on_replace(m, old_id, new_id);
+                    fn->insts[ii].dead = 1;
+                    bb_unlink_inst(fn, ii);
+                    continue;
+                }
+                if (op == OP_Store && wc == 3 && w[1] < m->id_cap && id_to_var[w[1]] >= 0)
+                {
+                    UINT32 vi = (UINT32)id_to_var[w[1]];
+                    UINT32 val_id = resolve_rep(rep, rep_cap, w[2]);
+                    M2R_SET_VAL(vi, val_id);
+                    fn->insts[ii].dead = 1;
+                    bb_unlink_inst(fn, ii);
+                    continue;
+                }
+                if (op == OP_Phi) continue; /* operands remapped after DFS finishes */
+
+                for (k = 1; k < wc; ++k)
+                {
+                    if (is_id_operand(w, wc, k, false) && w[k] < rep_cap && rep[w[k]])
+                        w[k] = resolve_rep(rep, rep_cap, w[k]);
+                }
+            }
+
+            /* Populate incoming (val, label) pairs in successor blocks' inserted phis */
+            for (k = 0; k < fn->bbs[bi].succ_cnt; ++k)
+            {
+                UINT32 succ = fn->succs[fn->bbs[bi].succ_off + k];
+                /* Find predecessor slot index of bi in succ->preds */
+                UINT32 pslot = UINT32_MAX, pk;
+                for (pk = 0; pk < fn->bbs[succ].pred_cnt; ++pk)
+                {
+                    if (fn->preds[fn->bbs[succ].pred_off + pk] == bi) { pslot = pk; break; }
+                }
+                if (pslot == UINT32_MAX) continue;
+                for (pe = bb_phi_head[succ]; pe != UINT32_MAX; pe = phis[pe].next_in_bb)
+                {
+                    UINT32 *pw = m->wp.data + fn->insts[phis[pe].inst_idx].w_off;
+                    pw[3u + 2u * pslot] = resolve_rep(rep, rep_cap, cur_val[phis[pe].var_idx]);
+                    pw[4u + 2u * pslot] = fn->bbs[bi].label_id;
+                }
+            }
+
+            stk_child[sp - 1u] = fn->dom_child_head[bi];
+        }
+        else
+        {
+            UINT32 ch = stk_child[sp - 1u];
+            if (ch != UINT32_MAX)
+            {
+                stk_child[sp - 1u] = fn->dom_child_next[ch];
+                stk_bb[sp] = ch;
+                stk_child[sp] = UINT32_MAX - 1u;
+                sp++;
+            }
+            else
+            {
+                UINT32 mark = stk_undo_mark[sp - 1u];
+                while (undo_cnt > mark)
+                {
+                    undo_cnt--;
+                    cur_val[undo[undo_cnt].var_idx] = undo[undo_cnt].prev_val;
+                }
+                sp--;
+            }
+        }
+    }
+#undef M2R_SET_VAL
+
+    /* Delete promoted OpVariable declarations from bb 0 */
+    for (i = 0; i < var_cnt; ++i)
+    {
+        if (vars[i].promotable)
+        {
+            fn->insts[vars[i].var_inst].dead = 1;
+            bb_unlink_inst(fn, vars[i].var_inst);
+        }
+    }
+
+    /* Remap any pre-existing OpPhi operands (or cross-backedge uses) */
+    for (b = 0; b < fn->rpo_cnt; ++b)
+    {
+        UINT32 bi = fn->rpo[b];
+        INT32 ii;
+        for (ii = fn->bbs[bi].first; ii >= 0; ii = fn->insts[ii].next)
+        {
+            UINT32 *w = m->wp.data + fn->insts[ii].w_off;
+            UINT32 wc = fn->insts[ii].wc, k;
+            if (fn->insts[ii].op != OP_Phi) break;
+            for (k = 3; k < wc; k += 2)
+                if (w[k] < rep_cap && rep[w[k]])
+                    w[k] = resolve_rep(rep, rep_cap, w[k]);
+        }
+    }
+
+cleanup_ok:
+    HeapFree(GetProcessHeap(), 0, id_to_var);
+    HeapFree(GetProcessHeap(), 0, vars);
+    HeapFree(GetProcessHeap(), 0, df_head);
+    HeapFree(GetProcessHeap(), 0, df_to);
+    HeapFree(GetProcessHeap(), 0, df_next);
+    HeapFree(GetProcessHeap(), 0, st_def);
+    HeapFree(GetProcessHeap(), 0, st_use);
+    HeapFree(GetProcessHeap(), 0, st_live);
+    HeapFree(GetProcessHeap(), 0, st_phi);
+    HeapFree(GetProcessHeap(), 0, st_work);
+    HeapFree(GetProcessHeap(), 0, def_list);
+    HeapFree(GetProcessHeap(), 0, use_list);
+    HeapFree(GetProcessHeap(), 0, q_buf);
+    HeapFree(GetProcessHeap(), 0, phis);
+    HeapFree(GetProcessHeap(), 0, bb_phi_head);
+    HeapFree(GetProcessHeap(), 0, cur_val);
+    HeapFree(GetProcessHeap(), 0, rep);
+    HeapFree(GetProcessHeap(), 0, undo);
+    HeapFree(GetProcessHeap(), 0, stk_bb);
+    HeapFree(GetProcessHeap(), 0, stk_child);
+    HeapFree(GetProcessHeap(), 0, stk_undo_mark);
+    return true;
+
+fail:
+    HeapFree(GetProcessHeap(), 0, id_to_var);
+    HeapFree(GetProcessHeap(), 0, vars);
+    HeapFree(GetProcessHeap(), 0, df_head);
+    HeapFree(GetProcessHeap(), 0, df_to);
+    HeapFree(GetProcessHeap(), 0, df_next);
+    HeapFree(GetProcessHeap(), 0, st_def);
+    HeapFree(GetProcessHeap(), 0, st_use);
+    HeapFree(GetProcessHeap(), 0, st_live);
+    HeapFree(GetProcessHeap(), 0, st_phi);
+    HeapFree(GetProcessHeap(), 0, st_work);
+    HeapFree(GetProcessHeap(), 0, def_list);
+    HeapFree(GetProcessHeap(), 0, use_list);
+    HeapFree(GetProcessHeap(), 0, q_buf);
+    HeapFree(GetProcessHeap(), 0, phis);
+    HeapFree(GetProcessHeap(), 0, bb_phi_head);
+    HeapFree(GetProcessHeap(), 0, cur_val);
+    HeapFree(GetProcessHeap(), 0, rep);
+    HeapFree(GetProcessHeap(), 0, undo);
+    HeapFree(GetProcessHeap(), 0, stk_bb);
+    HeapFree(GetProcessHeap(), 0, stk_child);
+    HeapFree(GetProcessHeap(), 0, stk_undo_mark);
+    return false;
+}
+
+/* ============================================================================
+ * Pass 3 & 4: Exact Simplification + Scoped Dom-Tree GVN/CSE + Branch Facts
+ * ============================================================================ */
+
+static inline bool is_const32(const struct spv_mod *m, UINT32 id, UINT32 *val_out)
+{
+    if (id < m->id_cap && (m->id_flags[id] & (IDF_CONST_U32 | IDF_CONST_I32 | IDF_CONST_F32)))
+    {
+        if (val_out) *val_out = m->id_const_val[id];
+        return true;
+    }
+    return false;
+}
+
+static inline bool is_const_bool(const struct spv_mod *m, UINT32 id, bool *val_out)
+{
+    if (id < m->id_cap && (m->id_flags[id] & IDF_CONST_BOOL))
+    {
+        if (val_out) *val_out = (m->id_const_val[id] != 0);
+        return true;
+    }
+    return false;
+}
+
+static inline const UINT32 *get_fn_def(const struct spv_mod *m, const struct opt_fn *fn, UINT32 id, UINT16 *op_out, UINT32 *wc_out)
+{
+    INT32 fi = (INT32)(fn - m->fns);
+    INT32 ii;
+    if (id >= m->id_cap || m->id_fdef_fn[id] != fi) return NULL;
+    ii = m->id_fdef_inst[id];
+    if (ii < 0 || fn->insts[ii].dead) return NULL;
+    if (op_out) *op_out = fn->insts[ii].op;
+    if (wc_out) *wc_out = fn->insts[ii].wc;
+    return m->wp.data + fn->insts[ii].w_off;
+}
+
+static bool is_commutative_int_op(UINT16 op)
+{
+    switch (op)
+    {
+    case OP_IAdd:
+    case OP_IMul:
+    case OP_BitwiseAnd:
+    case OP_BitwiseOr:
+    case OP_BitwiseXor:
+    case OP_IEqual:
+    case OP_INotEqual:
+    case OP_LogicalAnd:
+    case OP_LogicalOr:
+    case OP_LogicalEqual:
+    case OP_LogicalNotEqual:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool is_gvn_pure_inst(const struct spv_mod *m, const struct opt_fn *fn, const struct opt_inst *in)
+{
+    const UINT32 *w = m->wp.data + in->w_off;
+    UINT16 op = in->op;
+
+    if (op == OP_ExtInst)
+    {
+        /* Only GLSL.std.450 pure math/int ops */
+        if (w[3] != m->glsl_ext_id) return false;
+        return true; /* All GLSL.std.450 ops emitted by shader_spirv.c are pure */
+    }
+    if (op == OP_Load)
+    {
+        UINT32 ptr = w[3];
+        UINT32 base = ptr;
+        UINT16 pop = 0;
+        const UINT32 *pw = get_fn_def(m, fn, ptr, &pop, NULL);
+        if (pw && pop == OP_AccessChain) base = pw[3];
+        /* Immutable PushConstant, Input, Uniform (CBV), or UniformConstant (descriptor handle) */
+        return base < m->id_cap && (m->id_flags[base] & IDF_READONLY_VAR) != 0;
+    }
+    if (op == OP_ImageFetch)
+    {
+        /* Immutable metadata/stride/page-table fetches (XS_DESC_STRIDE_SLOT / XS_DESC_RAW_METADATA_SLOT) */
+        return w[3] < m->id_cap && (m->id_flags[w[3]] & IDF_PURE_META_IMG) != 0;
+    }
+    if (op == OP_FunctionCall)
+    {
+        return w[3] < m->id_cap && (m->id_flags[w[3]] & IDF_PURE_FN) != 0;
+    }
+
+    switch (op)
+    {
+    case OP_AccessChain:
+    case OP_VectorShuffle:
+    case OP_CompositeConstruct:
+    case OP_CompositeExtract:
+    case OP_CompositeInsert:
+    case OP_CopyObject:
+    case OP_Image:
+    case OP_ImageQuerySizeLod:
+    case OP_ImageQuerySize:
+    case OP_ImageQueryLevels:
+    case OP_ImageQuerySamples:
+    case OP_ConvertFToU:
+    case OP_ConvertFToS:
+    case OP_ConvertSToF:
+    case OP_ConvertUToF:
+    case OP_UConvert:
+    case OP_SConvert:
+    case OP_FConvert:
+    case OP_Bitcast:
+    case OP_SNegate:
+    case OP_FNegate:
+    case OP_IAdd:
+    case OP_FAdd:
+    case OP_ISub:
+    case OP_FSub:
+    case OP_IMul:
+    case OP_FMul:
+    case OP_UDiv:
+    case OP_SDiv:
+    case OP_FDiv:
+    case OP_UMod:
+    case OP_FRem:
+    case OP_FMod:
+    case OP_IAddCarry:
+    case OP_ISubBorrow:
+    case OP_UMulExtended:
+    case OP_SMulExtended:
+    case OP_IsNan:
+    case OP_IsInf:
+    case OP_LogicalEqual:
+    case OP_LogicalNotEqual:
+    case OP_LogicalOr:
+    case OP_LogicalAnd:
+    case OP_LogicalNot:
+    case OP_Select:
+    case OP_IEqual:
+    case OP_INotEqual:
+    case OP_UGreaterThan:
+    case OP_SGreaterThan:
+    case OP_UGreaterThanEqual:
+    case OP_SGreaterThanEqual:
+    case OP_ULessThan:
+    case OP_SLessThan:
+    case OP_ULessThanEqual:
+    case OP_SLessThanEqual:
+    case OP_FOrdEqual:
+    case OP_FUnordEqual:
+    case OP_FOrdNotEqual:
+    case OP_FUnordNotEqual:
+    case OP_FOrdLessThan:
+    case OP_FUnordLessThan:
+    case OP_FOrdGreaterThan:
+    case OP_FUnordGreaterThan:
+    case OP_FOrdLessThanEqual:
+    case OP_FUnordLessThanEqual:
+    case OP_FOrdGreaterThanEqual:
+    case OP_FUnordGreaterThanEqual:
+    case OP_ShiftRightLogical:
+    case OP_ShiftRightArithmetic:
+    case OP_ShiftLeftLogical:
+    case OP_BitwiseOr:
+    case OP_BitwiseXor:
+    case OP_BitwiseAnd:
+    case OP_Not:
+    case OP_BitFieldInsert:
+    case OP_BitFieldSExtract:
+    case OP_BitFieldUExtract:
+    case OP_BitReverse:
+    case OP_BitCount:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* Try to simplify a single instruction in-place or return a replacement SSA ID (0 = no replacement).
+ * May also mutate instruction words in place (e.g. Select(Not(c), a, b) -> Select(c, b, a)). */
+static UINT32 try_simplify_inst(struct spv_mod *m, struct opt_fn *fn, struct opt_inst *in, bool *mutated_out)
+{
+    UINT32 *w = m->wp.data + in->w_off;
+    UINT16 op = in->op;
+    UINT32 wc = in->wc;
+
+    /* Same-block duplicate OpPhi deduplication */
+    if (op == OP_Phi && wc >= 5)
+    {
+        INT32 prev_i;
+        for (prev_i = in->prev; prev_i >= 0; prev_i = fn->insts[prev_i].prev)
+        {
+            const struct opt_inst *pin = &fn->insts[prev_i];
+            if (pin->op != OP_Phi) break;
+            if (pin->wc == wc)
+            {
+                const UINT32 *pw = m->wp.data + pin->w_off;
+                if (pw[1] == w[1] && memcmp(pw + 3, w + 3, (wc - 3u) * sizeof(UINT32)) == 0)
+                    return pw[2];
+            }
+        }
+    }
+
+    /* 1. Trivial OpPhi */
+    if (op == OP_Phi && wc >= 5)
+    {
+        UINT32 rid = w[2], cand = 0, k;
+        for (k = 3; k < wc; k += 2)
+        {
+            UINT32 v = w[k];
+            if (v == rid) continue;
+            if (!cand) cand = v;
+            else if (cand != v) return 0;
+        }
+        return cand;
+    }
+
+    /* 2. OpCopyObject */
+    if (op == OP_CopyObject && wc == 4)
+    {
+        /* Only elide if CopyObject has no special decorations that src lacks */
+        if (w[2] < m->id_cap && (m->id_flags[w[2]] & (IDF_NOCONTRACT | IDF_OTHER_DECOR)))
+            return 0;
+        return w[3];
+    }
+
+    /* 3. OpBitcast */
+    if (op == OP_Bitcast && wc == 4)
+    {
+        UINT32 dst_t = w[1], src = w[3], bits = 0;
+        UINT16 sop = 0;
+        const UINT32 *sw;
+        if (src < m->id_cap && m->id_type[src] == dst_t) return src;
+        if ((dst_t == m->t_u32 || dst_t == m->t_i32 || dst_t == m->t_f32) && is_const32(m, src, &bits))
+            return mod_get_const32(m, dst_t, bits);
+        sw = get_fn_def(m, fn, src, &sop, NULL);
+        if (sw && sop == OP_Bitcast)
+        {
+            UINT32 inner = sw[3];
+            if (inner < m->id_cap && m->id_type[inner] == dst_t) return inner;
+            /* Collapse Bitcast(T, Bitcast(U, x)) -> Bitcast(T, x) */
+            w[3] = inner;
+            *mutated_out = true;
+            return 0;
+        }
+        /* Bitcast(T, Select(c, Bitcast(U, a), Bitcast(U, b))) where type(a)==type(b)==T -> Select(c, a, b) */
+        if (sw && sop == OP_Select && (dst_t == m->t_u32 || dst_t == m->t_i32 || dst_t == m->t_f32))
+        {
+            UINT32 rid_save = w[2], cond = sw[3], va = sw[4], vb = sw[5], na = 0, nb = 0, ba = 0, bb_v = 0;
+            bool ca_const = false, cb_const = false;
+            UINT16 aop = 0, bop = 0;
+            const UINT32 *aw = get_fn_def(m, fn, va, &aop, NULL);
+            const UINT32 *bw = get_fn_def(m, fn, vb, &bop, NULL);
+            if (aw && aop == OP_Bitcast && aw[3] < m->id_cap && m->id_type[aw[3]] == dst_t) na = aw[3];
+            else ca_const = is_const32(m, va, &ba);
+            if (bw && bop == OP_Bitcast && bw[3] < m->id_cap && m->id_type[bw[3]] == dst_t) nb = bw[3];
+            else cb_const = is_const32(m, vb, &bb_v);
+            if ((na || ca_const) && (nb || cb_const))
+            {
+                if (!na) na = mod_get_const32(m, dst_t, ba);
+                if (!nb) nb = mod_get_const32(m, dst_t, bb_v);
+            }
+            if (na && nb)
+            {
+                /* Rewrite in place into OpSelect (alloc fresh words in pool) */
+                UINT32 nw[6];
+                UINT32 noff;
+                nw[0] = (6u << 16) | OP_Select;
+                nw[1] = dst_t;
+                nw[2] = rid_save;
+                nw[3] = cond;
+                nw[4] = na;
+                nw[5] = nb;
+                noff = wp_alloc(&m->wp, nw, 6);
+                if (noff != UINT32_MAX)
+                {
+                    in->op = OP_Select;
+                    in->wc = 6;
+                    in->w_off = noff;
+                    *mutated_out = true;
+                    return 0;
+                }
+            }
+        }
+        return 0;
+    }
+
+    /* 4. OpCompositeExtract of OpCompositeConstruct */
+    if (op == OP_CompositeExtract && wc == 5)
+    {
+        UINT16 cop = 0;
+        UINT32 cwc = 0;
+        const UINT32 *cw = get_fn_def(m, fn, w[3], &cop, &cwc);
+        if (cw && cop == OP_CompositeConstruct && 3u + w[4] < cwc)
+            return cw[3u + w[4]];
+        return 0;
+    }
+
+    /* 5. Boolean operations */
+    if (op == OP_LogicalNot && wc == 4)
+    {
+        bool bv = false;
+        UINT16 sop = 0;
+        const UINT32 *sw;
+        if (is_const_bool(m, w[3], &bv)) return mod_get_const_bool(m, !bv);
+        sw = get_fn_def(m, fn, w[3], &sop, NULL);
+        if (sw && sop == OP_LogicalNot) return sw[3];
+        /* Invert exact integer comparison in place (NEVER FP comparisons!) */
+        if (sw && (sop == OP_IEqual || sop == OP_INotEqual || sop == OP_ULessThan || sop == OP_UGreaterThanEqual
+                || sop == OP_UGreaterThan || sop == OP_ULessThanEqual || sop == OP_SLessThan
+                || sop == OP_SGreaterThanEqual || sop == OP_SGreaterThan || sop == OP_SLessThanEqual))
+        {
+            UINT16 inv = 0;
+            UINT32 nw[5], noff;
+            switch (sop)
+            {
+            case OP_IEqual:            inv = OP_INotEqual; break;
+            case OP_INotEqual:         inv = OP_IEqual; break;
+            case OP_ULessThan:         inv = OP_UGreaterThanEqual; break;
+            case OP_UGreaterThanEqual: inv = OP_ULessThan; break;
+            case OP_UGreaterThan:      inv = OP_ULessThanEqual; break;
+            case OP_ULessThanEqual:    inv = OP_UGreaterThan; break;
+            case OP_SLessThan:         inv = OP_SGreaterThanEqual; break;
+            case OP_SGreaterThanEqual: inv = OP_SLessThan; break;
+            case OP_SGreaterThan:      inv = OP_SLessThanEqual; break;
+            case OP_SLessThanEqual:    inv = OP_SGreaterThan; break;
+            default: break;
+            }
+            if (inv)
+            {
+                nw[0] = (5u << 16) | inv;
+                nw[1] = w[1];
+                nw[2] = w[2];
+                nw[3] = sw[3];
+                nw[4] = sw[4];
+                noff = wp_alloc(&m->wp, nw, 5);
+                if (noff != UINT32_MAX)
+                {
+                    in->op = inv;
+                    in->wc = 5;
+                    in->w_off = noff;
+                    *mutated_out = true;
+                    return 0;
+                }
+            }
+        }
+        return 0;
+    }
+
+    if ((op == OP_LogicalAnd || op == OP_LogicalOr || op == OP_LogicalEqual || op == OP_LogicalNotEqual) && wc == 5)
+    {
+        UINT32 a = w[3], b = w[4];
+        bool ca, cb, va = false, vb = false;
+        UINT16 aop = 0, bop = 0;
+        const UINT32 *aw, *bw;
+        ca = is_const_bool(m, a, &va);
+        cb = is_const_bool(m, b, &vb);
+        if (ca && cb)
+        {
+            bool r = (op == OP_LogicalAnd) ? (va && vb)
+                   : (op == OP_LogicalOr)  ? (va || vb)
+                   : (op == OP_LogicalEqual) ? (va == vb) : (va != vb);
+            return mod_get_const_bool(m, r);
+        }
+        if (op == OP_LogicalAnd)
+        {
+            if (ca) return va ? b : mod_get_const_bool(m, false);
+            if (cb) return vb ? a : mod_get_const_bool(m, false);
+            if (a == b) return a;
+            aw = get_fn_def(m, fn, a, &aop, NULL);
+            if (aw && aop == OP_LogicalNot && aw[3] == b) return mod_get_const_bool(m, false);
+            bw = get_fn_def(m, fn, b, &bop, NULL);
+            if (bw && bop == OP_LogicalNot && bw[3] == a) return mod_get_const_bool(m, false);
+        }
+        else if (op == OP_LogicalOr)
+        {
+            if (ca) return va ? mod_get_const_bool(m, true) : b;
+            if (cb) return vb ? mod_get_const_bool(m, true) : a;
+            if (a == b) return a;
+            aw = get_fn_def(m, fn, a, &aop, NULL);
+            if (aw && aop == OP_LogicalNot && aw[3] == b) return mod_get_const_bool(m, true);
+            bw = get_fn_def(m, fn, b, &bop, NULL);
+            if (bw && bop == OP_LogicalNot && bw[3] == a) return mod_get_const_bool(m, true);
+        }
+        else if (op == OP_LogicalEqual)
+        {
+            if (a == b) return mod_get_const_bool(m, true);
+            if (ca && va) return b;
+            if (cb && vb) return a;
+        }
+        else if (op == OP_LogicalNotEqual)
+        {
+            if (a == b) return mod_get_const_bool(m, false);
+            if (ca && !va) return b;
+            if (cb && !vb) return a;
+        }
+        return 0;
+    }
+
+    /* 6. OpSelect exact simplifications */
+    if (op == OP_Select && wc == 6)
+    {
+        UINT32 cond = w[3], a = w[4], b = w[5];
+        bool cv = false, av = false, bv = false;
+        UINT16 cop = 0, aop = 0, bop = 0;
+        const UINT32 *cw, *aw, *bw;
+
+        if (is_const_bool(m, cond, &cv)) return cv ? a : b;
+        if (a == b) return a;
+        if (w[1] == m->t_bool)
+        {
+            bool ca = is_const_bool(m, a, &av), cb = is_const_bool(m, b, &bv);
+            if (ca && cb)
+            {
+                if (av && !bv) return cond;
+                if (!av && bv)
+                {
+                    /* Select(c, false, true) -> LogicalNot(c) */
+                    UINT32 nw[4], noff;
+                    nw[0] = (4u << 16) | OP_LogicalNot;
+                    nw[1] = m->t_bool;
+                    nw[2] = w[2];
+                    nw[3] = cond;
+                    noff = wp_alloc(&m->wp, nw, 4);
+                    if (noff != UINT32_MAX) { in->op = OP_LogicalNot; in->wc = 4; in->w_off = noff; *mutated_out = true; return 0; }
+                }
+            }
+            if (ca && av) /* Select(c, true, b) -> LogicalOr(c, b) */
+            {
+                UINT32 nw[5], noff;
+                nw[0] = (5u << 16) | OP_LogicalOr; nw[1] = m->t_bool; nw[2] = w[2]; nw[3] = cond; nw[4] = b;
+                noff = wp_alloc(&m->wp, nw, 5);
+                if (noff != UINT32_MAX) { in->op = OP_LogicalOr; in->wc = 5; in->w_off = noff; *mutated_out = true; return 0; }
+            }
+            if (cb && !bv) /* Select(c, a, false) -> LogicalAnd(c, a) */
+            {
+                UINT32 nw[5], noff;
+                nw[0] = (5u << 16) | OP_LogicalAnd; nw[1] = m->t_bool; nw[2] = w[2]; nw[3] = cond; nw[4] = a;
+                noff = wp_alloc(&m->wp, nw, 5);
+                if (noff != UINT32_MAX) { in->op = OP_LogicalAnd; in->wc = 5; in->w_off = noff; *mutated_out = true; return 0; }
+            }
+        }
+        /* Select(Not(c), a, b) -> Select(c, b, a) */
+        cw = get_fn_def(m, fn, cond, &cop, NULL);
+        if (cw && cop == OP_LogicalNot)
+        {
+            w[3] = cw[3];
+            w[4] = b;
+            w[5] = a;
+            *mutated_out = true;
+            return 0;
+        }
+        /* Nested Select(c, Select(c, x, y), z) -> Select(c, x, z) */
+        aw = get_fn_def(m, fn, a, &aop, NULL);
+        if (aw && aop == OP_Select)
+        {
+            if (aw[3] == cond) { w[4] = aw[4]; *mutated_out = true; return 0; }
+            if (cw && cop == OP_LogicalAnd && (cw[3] == aw[3] || cw[4] == aw[3]))
+            {
+                w[4] = aw[4];
+                *mutated_out = true;
+                return 0;
+            }
+        }
+        /* Nested Select(c, x, Select(c, y, z)) -> Select(c, x, z) */
+        bw = get_fn_def(m, fn, b, &bop, NULL);
+        if (bw && bop == OP_Select && bw[3] == cond)
+        {
+            w[5] = bw[5];
+            *mutated_out = true;
+            return 0;
+        }
+        return 0;
+    }
+
+    /* 7. Integer comparisons */
+    if ((op == OP_IEqual || op == OP_INotEqual || op == OP_ULessThan || op == OP_ULessThanEqual
+            || op == OP_UGreaterThan || op == OP_UGreaterThanEqual || op == OP_SLessThan
+            || op == OP_SLessThanEqual || op == OP_SGreaterThan || op == OP_SGreaterThanEqual) && wc == 5)
+    {
+        UINT32 a = w[3], b = w[4], va = 0, vb = 0;
+        bool ca = is_const32(m, a, &va), cb = is_const32(m, b, &vb);
+        if (a == b)
+        {
+            bool eq_true = (op == OP_IEqual || op == OP_ULessThanEqual || op == OP_UGreaterThanEqual
+                    || op == OP_SLessThanEqual || op == OP_SGreaterThanEqual);
+            return mod_get_const_bool(m, eq_true);
+        }
+        if (ca && cb)
+        {
+            bool r = false;
+            switch (op)
+            {
+            case OP_IEqual:            r = (va == vb); break;
+            case OP_INotEqual:         r = (va != vb); break;
+            case OP_ULessThan:         r = (va < vb); break;
+            case OP_ULessThanEqual:    r = (va <= vb); break;
+            case OP_UGreaterThan:      r = (va > vb); break;
+            case OP_UGreaterThanEqual: r = (va >= vb); break;
+            case OP_SLessThan:         r = ((INT32)va < (INT32)vb); break;
+            case OP_SLessThanEqual:    r = ((INT32)va <= (INT32)vb); break;
+            case OP_SGreaterThan:      r = ((INT32)va > (INT32)vb); break;
+            case OP_SGreaterThanEqual: r = ((INT32)va >= (INT32)vb); break;
+            default: break;
+            }
+            return mod_get_const_bool(m, r);
+        }
+        if (op == OP_ULessThan && cb && vb == 0u) return mod_get_const_bool(m, false);
+        if (op == OP_UGreaterThanEqual && cb && vb == 0u) return mod_get_const_bool(m, true);
+        if (op == OP_UGreaterThan && cb && vb == UINT32_MAX) return mod_get_const_bool(m, false);
+        if (op == OP_ULessThanEqual && cb && vb == UINT32_MAX) return mod_get_const_bool(m, true);
+
+        /* IEqual/INotEqual(Select(c, K1, K2), K) -> exact bool! (collapses pc_var checks!) */
+        if ((op == OP_IEqual || op == OP_INotEqual) && (ca ^ cb))
+        {
+            UINT32 sel = ca ? b : a, kval = ca ? va : vb;
+            UINT16 sop = 0;
+            const UINT32 *sw = get_fn_def(m, fn, sel, &sop, NULL);
+            if (sw && sop == OP_Select)
+            {
+                UINT32 k1 = 0, k2 = 0;
+                if (is_const32(m, sw[4], &k1) && is_const32(m, sw[5], &k2))
+                {
+                    bool m1 = (op == OP_IEqual) ? (k1 == kval) : (k1 != kval);
+                    bool m2 = (op == OP_IEqual) ? (k2 == kval) : (k2 != kval);
+                    if (m1 && m2) return mod_get_const_bool(m, true);
+                    if (!m1 && !m2) return mod_get_const_bool(m, false);
+                    if (m1 && !m2) return sw[3];
+                    /* !m1 && m2 -> LogicalNot(sw[3]) */
+                    {
+                        UINT32 nw[4], noff;
+                        nw[0] = (4u << 16) | OP_LogicalNot; nw[1] = m->t_bool; nw[2] = w[2]; nw[3] = sw[3];
+                        noff = wp_alloc(&m->wp, nw, 4);
+                        if (noff != UINT32_MAX) { in->op = OP_LogicalNot; in->wc = 4; in->w_off = noff; *mutated_out = true; return 0; }
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
+    /* 8. Integer unary / binary / shift / bitfield ops (32-bit exact) */
+    if ((w[1] == m->t_u32 || w[1] == m->t_i32))
+    {
+        UINT32 tid = w[1];
+        if ((op == OP_Not || op == OP_SNegate || op == OP_BitReverse || op == OP_BitCount) && wc == 4)
+        {
+            UINT32 va = 0;
+            UINT16 aop = 0;
+            const UINT32 *aw;
+            if (is_const32(m, w[3], &va))
+            {
+                if (op == OP_Not) return mod_get_const32(m, tid, ~va);
+                if (op == OP_SNegate) return mod_get_const32(m, tid, (UINT32)(-(INT32)va));
+                if (op == OP_BitCount)
+                {
+                    UINT32 c = 0, x = va;
+                    while (x) { x &= x - 1u; c++; }
+                    return mod_get_const32(m, tid, c);
+                }
+                if (op == OP_BitReverse)
+                {
+                    UINT32 r = 0, k;
+                    for (k = 0; k < 32u; ++k) if ((va >> k) & 1u) r |= (1u << (31u - k));
+                    return mod_get_const32(m, tid, r);
+                }
+            }
+            aw = get_fn_def(m, fn, w[3], &aop, NULL);
+            if (aw && aop == op && (op == OP_Not || op == OP_SNegate || op == OP_BitReverse))
+                return aw[3];
+            return 0;
+        }
+
+        if (wc == 5 && (op == OP_IAdd || op == OP_ISub || op == OP_IMul || op == OP_UDiv || op == OP_UMod
+                || op == OP_BitwiseAnd || op == OP_BitwiseOr || op == OP_BitwiseXor
+                || op == OP_ShiftLeftLogical || op == OP_ShiftRightLogical || op == OP_ShiftRightArithmetic))
+        {
+            UINT32 a = w[3], b = w[4], va = 0, vb = 0;
+            bool ca = is_const32(m, a, &va), cb = is_const32(m, b, &vb);
+            if (ca && cb)
+            {
+                switch (op)
+                {
+                case OP_IAdd:        return mod_get_const32(m, tid, va + vb);
+                case OP_ISub:        return mod_get_const32(m, tid, va - vb);
+                case OP_IMul:        return mod_get_const32(m, tid, va * vb);
+                case OP_UDiv:        if (vb) return mod_get_const32(m, tid, va / vb); break;
+                case OP_UMod:        if (vb) return mod_get_const32(m, tid, va % vb); break;
+                case OP_BitwiseAnd:  return mod_get_const32(m, tid, va & vb);
+                case OP_BitwiseOr:   return mod_get_const32(m, tid, va | vb);
+                case OP_BitwiseXor:  return mod_get_const32(m, tid, va ^ vb);
+                case OP_ShiftLeftLogical:     if (vb < 32u) return mod_get_const32(m, tid, va << vb); break;
+                case OP_ShiftRightLogical:    if (vb < 32u) return mod_get_const32(m, tid, va >> vb); break;
+                case OP_ShiftRightArithmetic: if (vb < 32u) return mod_get_const32(m, tid, (UINT32)((INT32)va >> vb)); break;
+                default: break;
+                }
+                return 0;
+            }
+            switch (op)
+            {
+            case OP_IAdd:
+                if (cb && vb == 0u) return a;
+                if (ca && va == 0u) return b;
+                /* (x + C1) + C2 -> x + (C1 + C2) */
+                if (cb)
+                {
+                    UINT16 aop = 0;
+                    const UINT32 *aw = get_fn_def(m, fn, a, &aop, NULL);
+                    UINT32 c1 = 0;
+                    if (aw && aop == OP_IAdd && is_const32(m, aw[4], &c1))
+                    {
+                        UINT32 x = aw[3], nc = mod_get_const32(m, tid, c1 + vb);
+                        if (nc) { w = m->wp.data + in->w_off; w[3] = x; w[4] = nc; *mutated_out = true; }
+                        return 0;
+                    }
+                }
+                break;
+            case OP_ISub:
+                if (cb && vb == 0u) return a;
+                if (a == b) return mod_get_const32(m, tid, 0u);
+                break;
+            case OP_IMul:
+                if ((cb && vb == 0u) || (ca && va == 0u)) return mod_get_const32(m, tid, 0u);
+                if (cb && vb == 1u) return a;
+                if (ca && va == 1u) return b;
+                break;
+            case OP_UDiv:
+                if (cb && vb == 1u) return a;
+                break;
+            case OP_BitwiseAnd:
+                if ((cb && vb == 0u) || (ca && va == 0u)) return mod_get_const32(m, tid, 0u);
+                if (cb && vb == UINT32_MAX) return a;
+                if (ca && va == UINT32_MAX) return b;
+                if (a == b) return a;
+                if (cb)
+                {
+                    UINT16 aop = 0;
+                    const UINT32 *aw = get_fn_def(m, fn, a, &aop, NULL);
+                    UINT32 c1 = 0;
+                    if (aw && aop == OP_BitwiseAnd && is_const32(m, aw[4], &c1))
+                    {
+                        UINT32 x = aw[3], nc = mod_get_const32(m, tid, c1 & vb);
+                        if (nc) { w = m->wp.data + in->w_off; w[3] = x; w[4] = nc; *mutated_out = true; }
+                        return 0;
+                    }
+                }
+                break;
+            case OP_BitwiseOr:
+                if (cb && vb == 0u) return a;
+                if (ca && va == 0u) return b;
+                if ((cb && vb == UINT32_MAX) || (ca && va == UINT32_MAX)) return mod_get_const32(m, tid, UINT32_MAX);
+                if (a == b) return a;
+                if (cb)
+                {
+                    UINT16 aop = 0;
+                    const UINT32 *aw = get_fn_def(m, fn, a, &aop, NULL);
+                    UINT32 c1 = 0;
+                    if (aw && aop == OP_BitwiseOr && is_const32(m, aw[4], &c1))
+                    {
+                        UINT32 x = aw[3], nc = mod_get_const32(m, tid, c1 | vb);
+                        if (nc) { w = m->wp.data + in->w_off; w[3] = x; w[4] = nc; *mutated_out = true; }
+                        return 0;
+                    }
+                }
+                break;
+            case OP_BitwiseXor:
+                if (cb && vb == 0u) return a;
+                if (ca && va == 0u) return b;
+                if (a == b) return mod_get_const32(m, tid, 0u);
+                break;
+            case OP_ShiftLeftLogical:
+            case OP_ShiftRightLogical:
+            case OP_ShiftRightArithmetic:
+                if (cb && vb == 0u) return a;
+                if (ca && va == 0u) return mod_get_const32(m, tid, 0u);
+                break;
+            default:
+                break;
+            }
+            return 0;
+        }
+
+        if ((op == OP_BitFieldUExtract || op == OP_BitFieldSExtract) && wc == 6)
+        {
+            UINT32 base = 0, off = 0, cnt = 0;
+            if (is_const32(m, w[4], &off) && is_const32(m, w[5], &cnt))
+            {
+                if (cnt == 0u) return mod_get_const32(m, tid, 0u);
+                if (off == 0u && cnt == 32u) return w[3];
+                if (is_const32(m, w[3], &base) && off + cnt <= 32u)
+                {
+                    UINT32 mask = (cnt == 32u) ? UINT32_MAX : ((1u << cnt) - 1u);
+                    UINT32 v = (base >> off) & mask;
+                    if (op == OP_BitFieldSExtract && cnt < 32u && (v & (1u << (cnt - 1u))))
+                        v |= ~mask;
+                    return mod_get_const32(m, tid, v);
+                }
+            }
+            return 0;
+        }
+
+        if (op == OP_ExtInst && wc >= 7 && w[3] == m->glsl_ext_id)
+        {
+            UINT32 gop = w[4], va = 0, vb = 0;
+            if ((gop == GLSL_UMin || gop == GLSL_UMax || gop == GLSL_SMin || gop == GLSL_SMax) && wc == 7)
+            {
+                if (w[5] == w[6]) return w[5];
+                if (is_const32(m, w[5], &va) && is_const32(m, w[6], &vb))
+                {
+                    UINT32 r = (gop == GLSL_UMin) ? (va < vb ? va : vb)
+                             : (gop == GLSL_UMax) ? (va > vb ? va : vb)
+                             : (gop == GLSL_SMin) ? ((INT32)va < (INT32)vb ? va : vb)
+                             : ((INT32)va > (INT32)vb ? va : vb);
+                    return mod_get_const32(m, tid, r);
+                }
+            }
+        }
+    }
+
+    return 0;
+}
+
+/* Scoped GVN/CSE hash table + Branch-Fact propagation over dominator tree */
+struct gvn_entry
+{
+    UINT32 hash;
+    INT32  inst_idx; /* -1 = empty */
+    UINT32 res_id;
+};
+
+struct gvn_undo
+{
+    UINT32 slot;
+    struct gvn_entry prev;
+};
+
+struct fact_undo
+{
+    UINT32 id;
+    UINT32 prev_fact;
+};
+
+static UINT32 hash_inst(const struct spv_mod *m, const struct opt_inst *in)
+{
+    const UINT32 *w = m->wp.data + in->w_off;
+    UINT32 h = ((UINT32)in->op * 2654435761u) ^ (w[1] * 2246822519u);
+    UINT32 rid = w[2];
+    UINT32 decor = (rid < m->id_cap) ? (m->id_flags[rid] & (IDF_NONUNIFORM | IDF_NOCONTRACT | IDF_OTHER_DECOR)) : 0u;
+    UINT32 k;
+    h ^= decor * 3266489917u;
+    if (is_commutative_int_op(in->op) && in->wc == 5)
+    {
+        UINT32 a = w[3], b = w[4];
+        if (a > b) { UINT32 t = a; a = b; b = t; }
+        h = (h * 16777619u) ^ a;
+        h = (h * 16777619u) ^ b;
+    }
+    else
+    {
+        for (k = 3; k < in->wc; ++k)
+            h = (h * 16777619u) ^ w[k];
+    }
+    return h ? h : 1u;
+}
+
+static bool inst_gvn_equal(const struct spv_mod *m, const struct opt_inst *a, const struct opt_inst *b)
+{
+    const UINT32 *wa = m->wp.data + a->w_off;
+    const UINT32 *wb = m->wp.data + b->w_off;
+    UINT32 da, db, k;
+    if (a->op != b->op || a->wc != b->wc || wa[1] != wb[1]) return false;
+    da = (wa[2] < m->id_cap) ? (m->id_flags[wa[2]] & (IDF_NONUNIFORM | IDF_NOCONTRACT | IDF_OTHER_DECOR)) : 0u;
+    db = (wb[2] < m->id_cap) ? (m->id_flags[wb[2]] & (IDF_NONUNIFORM | IDF_NOCONTRACT | IDF_OTHER_DECOR)) : 0u;
+    if (da != db) return false;
+    if (is_commutative_int_op(a->op) && a->wc == 5)
+    {
+        return (wa[3] == wb[3] && wa[4] == wb[4]) || (wa[3] == wb[4] && wa[4] == wb[3]);
+    }
+    for (k = 3; k < a->wc; ++k)
+        if (wa[k] != wb[k]) return false;
+    return true;
+}
+
+static bool fn_gvn_facts_simplify(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
+{
+    UINT32 n = fn->bb_cnt, ht_size = 2048u, ht_mask;
+    struct gvn_entry *ht = NULL;
+    struct gvn_undo *gundo = NULL;
+    UINT32 gundo_cnt = 0, gundo_cap = 1024u;
+    UINT32 *fact_val = NULL;
+    struct fact_undo *fundo = NULL;
+    UINT32 fundo_cnt = 0, fundo_cap = 256u;
+    UINT32 *rep = NULL, rep_cap = m->id_cap;
+    UINT32 *stk_bb = NULL, *stk_child = NULL, *stk_gmark = NULL, *stk_fmark = NULL, sp = 0;
+
+    if (n == 0 || fn->rpo_cnt == 0) return true;
+
+    while (ht_size < fn->inst_cnt * 2u && ht_size < (1u << 20)) ht_size *= 2u;
+    ht_mask = ht_size - 1u;
+
+    ht        = HeapAlloc(GetProcessHeap(), 0, ht_size * sizeof(*ht));
+    gundo     = HeapAlloc(GetProcessHeap(), 0, gundo_cap * sizeof(*gundo));
+    fact_val  = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, rep_cap * sizeof(UINT32));
+    fundo     = HeapAlloc(GetProcessHeap(), 0, fundo_cap * sizeof(*fundo));
+    rep       = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, rep_cap * sizeof(UINT32));
+    stk_bb    = HeapAlloc(GetProcessHeap(), 0, n * sizeof(UINT32));
+    stk_child = HeapAlloc(GetProcessHeap(), 0, n * sizeof(UINT32));
+    stk_gmark = HeapAlloc(GetProcessHeap(), 0, n * sizeof(UINT32));
+    stk_fmark = HeapAlloc(GetProcessHeap(), 0, n * sizeof(UINT32));
+    if (!ht || !gundo || !fact_val || !fundo || !rep || !stk_bb || !stk_child || !stk_gmark || !stk_fmark)
+        goto fail;
+
+    {
+        UINT32 i;
+        for (i = 0; i < ht_size; ++i) { ht[i].hash = 0; ht[i].inst_idx = -1; ht[i].res_id = 0; }
+    }
+
+#define SET_FACT(ID, VAL) do { \
+        UINT32 _fid = (ID), _fval = (VAL); \
+        if (_fid < rep_cap && _fval && fact_val[_fid] != _fval) { \
+            if (fundo_cnt >= fundo_cap) { \
+                UINT32 _nc = fundo_cap * 2u; \
+                struct fact_undo *_nf = HeapReAlloc(GetProcessHeap(), 0, fundo, _nc * sizeof(*fundo)); \
+                if (!_nf) goto fail; \
+                fundo = _nf; fundo_cap = _nc; \
+            } \
+            fundo[fundo_cnt].id = _fid; \
+            fundo[fundo_cnt].prev_fact = fact_val[_fid]; \
+            fundo_cnt++; \
+            fact_val[_fid] = _fval; \
+        } \
+    } while (0)
+
+    stk_bb[0] = 0;
+    stk_child[0] = UINT32_MAX - 1u;
+    sp = 1;
+
+    while (sp > 0)
+    {
+        UINT32 bi = stk_bb[sp - 1u];
+        if (stk_child[sp - 1u] == UINT32_MAX - 1u)
+        {
+            INT32 ii, nxt;
+            stk_gmark[sp - 1u] = gundo_cnt;
+            stk_fmark[sp - 1u] = fundo_cnt;
+
+            /* Record branch facts if bi has a single predecessor ending in BranchConditional */
+            if (fn->bbs[bi].pred_cnt == 1u)
+            {
+                UINT32 p = fn->preds[fn->bbs[bi].pred_off];
+                INT32 plast = fn->bbs[p].last;
+                if (plast >= 0 && fn->insts[plast].op == OP_BranchConditional)
+                {
+                    const UINT32 *pw = m->wp.data + fn->insts[plast].w_off;
+                    UINT32 cond = resolve_rep(rep, rep_cap, pw[1]);
+                    UINT32 tlbl = pw[2], flbl = pw[3];
+                    if (tlbl != flbl && (fn->bbs[bi].label_id == tlbl || fn->bbs[bi].label_id == flbl))
+                    {
+                        bool is_true = (fn->bbs[bi].label_id == tlbl);
+                        UINT32 cbool = mod_get_const_bool(m, is_true);
+                        UINT16 cop = 0;
+                        const UINT32 *cw;
+                        SET_FACT(cond, cbool);
+                        cw = get_fn_def(m, fn, cond, &cop, NULL);
+                        if (cw)
+                        {
+                            if (cop == OP_LogicalNot)
+                            {
+                                UINT32 inner = cw[3];
+                                SET_FACT(inner, mod_get_const_bool(m, !is_true));
+                            }
+                            else if (is_true && cop == OP_LogicalAnd)
+                            {
+                                SET_FACT(cw[3], cbool);
+                                SET_FACT(cw[4], cbool);
+                            }
+                            else if (!is_true && cop == OP_LogicalOr)
+                            {
+                                SET_FACT(cw[3], cbool);
+                                SET_FACT(cw[4], cbool);
+                            }
+                            else if ((is_true && cop == OP_IEqual) || (!is_true && cop == OP_INotEqual))
+                            {
+                                UINT32 dummy = 0;
+                                if (is_const32(m, cw[4], &dummy)) SET_FACT(cw[3], cw[4]);
+                                else if (is_const32(m, cw[3], &dummy)) SET_FACT(cw[4], cw[3]);
+                            }
+                        }
+                    }
+                }
+            }
+
+            /* Visit instructions in bi */
+            for (ii = fn->bbs[bi].first; ii >= 0; ii = nxt)
+            {
+                struct opt_inst *in = &fn->insts[ii];
+                UINT32 *w = m->wp.data + in->w_off;
+                UINT32 wc = in->wc, k;
+                UINT32 rid, simpl;
+                bool mutated = false;
+                nxt = in->next;
+
+                /* 1. Remap operands via global rep[] and scoped fact_val[] */
+                if (in->op != OP_Phi)
+                {
+                    for (k = 1; k < wc; ++k)
+                    {
+                        if (is_id_operand(w, wc, k, false) && w[k] < rep_cap)
+                        {
+                            UINT32 v = resolve_rep(rep, rep_cap, w[k]);
+                            if (v < rep_cap && fact_val[v]) v = fact_val[v];
+                            if (v != w[k]) { w[k] = v; *changed_out = true; }
+                        }
+                    }
+                }
+                else
+                {
+                    for (k = 3; k < wc; k += 2)
+                    {
+                        if (w[k] < rep_cap && rep[w[k]])
+                        {
+                            UINT32 v = resolve_rep(rep, rep_cap, w[k]);
+                            if (v != w[k]) { w[k] = v; *changed_out = true; }
+                        }
+                    }
+                }
+
+                /* 2. Exact algebraic/const/bitcast/select/phi simplification */
+                rid = inst_res_id(w);
+                simpl = try_simplify_inst(m, fn, in, &mutated);
+                if (mutated)
+                {
+                    *changed_out = true;
+                    /* Re-try once if mutation exposed another simplification */
+                    w = m->wp.data + in->w_off;
+                    simpl = try_simplify_inst(m, fn, in, &mutated);
+                }
+                if (simpl && rid && rid != simpl)
+                {
+                    if (rid < rep_cap) rep[rid] = simpl;
+                    propagate_decor_on_replace(m, rid, simpl);
+                    in->dead = 1;
+                    bb_unlink_inst(fn, ii);
+                    *changed_out = true;
+                    continue;
+                }
+
+                /* 3. Scoped GVN/CSE for pure instructions */
+                if (rid && is_gvn_pure_inst(m, fn, in))
+                {
+                    UINT32 h = hash_inst(m, in);
+                    UINT32 slot = h & ht_mask, probes = 0;
+                    bool found = false;
+                    while (ht[slot].inst_idx >= 0 && probes < 16u)
+                    {
+                        if (ht[slot].hash == h && inst_gvn_equal(m, in, &fn->insts[ht[slot].inst_idx]))
+                        {
+                            UINT32 existing = ht[slot].res_id;
+                            if (rid < rep_cap) rep[rid] = existing;
+                            in->dead = 1;
+                            bb_unlink_inst(fn, ii);
+                            *changed_out = true;
+                            found = true;
+                            break;
+                        }
+                        slot = (slot + 1u) & ht_mask;
+                        probes++;
+                    }
+                    if (!found && probes < 16u)
+                    {
+                        if (gundo_cnt >= gundo_cap)
+                        {
+                            UINT32 nc = gundo_cap * 2u;
+                            struct gvn_undo *ng = HeapReAlloc(GetProcessHeap(), 0, gundo, nc * sizeof(*gundo));
+                            if (!ng) goto fail;
+                            gundo = ng; gundo_cap = nc;
+                        }
+                        gundo[gundo_cnt].slot = slot;
+                        gundo[gundo_cnt].prev = ht[slot];
+                        gundo_cnt++;
+                        ht[slot].hash = h;
+                        ht[slot].inst_idx = ii;
+                        ht[slot].res_id = rid;
+                    }
+                }
+            }
+
+            stk_child[sp - 1u] = fn->dom_child_head[bi];
+        }
+        else
+        {
+            UINT32 ch = stk_child[sp - 1u];
+            if (ch != UINT32_MAX)
+            {
+                stk_child[sp - 1u] = fn->dom_child_next[ch];
+                stk_bb[sp] = ch;
+                stk_child[sp] = UINT32_MAX - 1u;
+                sp++;
+            }
+            else
+            {
+                UINT32 gm = stk_gmark[sp - 1u], fm = stk_fmark[sp - 1u];
+                while (gundo_cnt > gm)
+                {
+                    gundo_cnt--;
+                    ht[gundo[gundo_cnt].slot] = gundo[gundo_cnt].prev;
+                }
+                while (fundo_cnt > fm)
+                {
+                    fundo_cnt--;
+                    fact_val[fundo[fundo_cnt].id] = fundo[fundo_cnt].prev_fact;
+                }
+                sp--;
+            }
+        }
+    }
+#undef SET_FACT
+
+    /* Final fixup for backedge OpPhi operands referencing IDs replaced later in RPO */
+    {
+        UINT32 i;
+        for (i = 0; i < fn->rpo_cnt; ++i)
+        {
+            UINT32 bi = fn->rpo[i];
+            INT32 ii;
+            for (ii = fn->bbs[bi].first; ii >= 0; ii = fn->insts[ii].next)
+            {
+                UINT32 *w = m->wp.data + fn->insts[ii].w_off;
+                UINT32 wc = fn->insts[ii].wc, k;
+                if (fn->insts[ii].op != OP_Phi) break;
+                for (k = 3; k < wc; k += 2)
+                {
+                    if (w[k] < rep_cap && rep[w[k]])
+                    {
+                        UINT32 v = resolve_rep(rep, rep_cap, w[k]);
+                        if (v != w[k]) { w[k] = v; *changed_out = true; }
+                    }
+                }
+            }
+        }
+    }
+
+    HeapFree(GetProcessHeap(), 0, ht);
+    HeapFree(GetProcessHeap(), 0, gundo);
+    HeapFree(GetProcessHeap(), 0, fact_val);
+    HeapFree(GetProcessHeap(), 0, fundo);
+    HeapFree(GetProcessHeap(), 0, rep);
+    HeapFree(GetProcessHeap(), 0, stk_bb);
+    HeapFree(GetProcessHeap(), 0, stk_child);
+    HeapFree(GetProcessHeap(), 0, stk_gmark);
+    HeapFree(GetProcessHeap(), 0, stk_fmark);
+    return true;
+
+fail:
+    HeapFree(GetProcessHeap(), 0, ht);
+    HeapFree(GetProcessHeap(), 0, gundo);
+    HeapFree(GetProcessHeap(), 0, fact_val);
+    HeapFree(GetProcessHeap(), 0, fundo);
+    HeapFree(GetProcessHeap(), 0, rep);
+    HeapFree(GetProcessHeap(), 0, stk_bb);
+    HeapFree(GetProcessHeap(), 0, stk_child);
+    HeapFree(GetProcessHeap(), 0, stk_gmark);
+    HeapFree(GetProcessHeap(), 0, stk_fmark);
+    return false;
+}
+
+/* ============================================================================
+ * Pass 5: Natural-Loop LICM (Loop-Invariant Code Motion)
+ * ============================================================================ */
+
+static bool is_licm_safe_inst(const struct spv_mod *m, const struct opt_fn *fn,
+        const struct opt_inst *in, bool unconditional_in_loop)
+{
+    const UINT32 *w = m->wp.data + in->w_off;
+    UINT16 op = in->op;
+
+    /* Never hoist divisions (potential div-by-zero if conditional) or side-effecting ops */
+    if (op == OP_UDiv || op == OP_SDiv || op == OP_UMod) return false;
+    if (op == OP_Load)
+    {
+        UINT32 ptr = w[3], base = ptr;
+        UINT16 pop = 0;
+        const UINT32 *pw = get_fn_def(m, fn, ptr, &pop, NULL);
+        if (pw && pop == OP_AccessChain) base = pw[3];
+        if (!(base < m->id_cap && (m->id_flags[base] & IDF_READONLY_VAR))) return false;
+        /* Only hoist memory loads from blocks executed unconditionally per loop entry,
+         * OR PushConstant/Input loads which are always valid */
+        if (!unconditional_in_loop)
+        {
+            INT32 gi = m->id_gdef[base];
+            if (gi < 0) return false;
+            if (m->wp.data[m->ginsts[gi].w_off + 3] != SC_PushConstant
+                    && m->wp.data[m->ginsts[gi].w_off + 3] != SC_Input)
+                return false;
+        }
+        return true;
+    }
+    if (op == OP_ImageFetch)
+    {
+        return unconditional_in_loop && w[3] < m->id_cap && (m->id_flags[w[3]] & IDF_PURE_META_IMG) != 0;
+    }
+    if (op == OP_FunctionCall)
+    {
+        return unconditional_in_loop && w[3] < m->id_cap && (m->id_flags[w[3]] & IDF_PURE_FN) != 0;
+    }
+    if (op == OP_Phi || op == OP_Variable || op == OP_CopyObject) return false;
+    /* Never hoist NonUniform-decorated ops out of conditional blocks */
+    if (!unconditional_in_loop && w[2] < m->id_cap && (m->id_flags[w[2]] & IDF_NONUNIFORM))
+        return false;
+    return is_gvn_pure_inst(m, fn, in);
+}
+
+static bool fn_licm(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
+{
+    UINT32 i;
+    INT32 fi = (INT32)(fn - m->fns);
+
+    /* Iterate RPO in reverse (innermost loops first so values can cascade outwards!) */
+    for (i = fn->rpo_cnt; i-- > 0; )
+    {
+        UINT32 hdr = fn->rpo[i];
+        UINT32 merge, pre = UINT32_MAX, k, out_preds = 0, j;
+        bool moved = true;
+
+        if (!fn->bbs[hdr].is_loop_hdr) continue;
+        merge = fn->bbs[hdr].merge_bb;
+
+        /* Find unique outside-loop preheader predecessor ending in unconditional OpBranch hdr */
+        for (k = 0; k < fn->bbs[hdr].pred_cnt; ++k)
+        {
+            UINT32 p = fn->preds[fn->bbs[hdr].pred_off + k];
+            if (!bb_dominates(fn, hdr, p))
+            {
+                pre = p;
+                out_preds++;
+            }
+        }
+        if (out_preds != 1u || pre >= fn->bb_cnt) continue;
+        if (fn->bbs[pre].last < 0 || fn->insts[fn->bbs[pre].last].op != OP_Branch) continue;
+        /* Never hoist into a preheader whose branch is itself a merge header */
+        {
+            INT32 pprev = fn->insts[fn->bbs[pre].last].prev;
+            if (pprev >= 0 && (fn->insts[pprev].op == OP_SelectionMerge || fn->insts[pprev].op == OP_LoopMerge))
+                continue;
+        }
+
+        /* Hoist invariant instructions from blocks in natural loop(hdr) */
+        while (moved)
+        {
+            moved = false;
+            for (j = i; j < fn->rpo_cnt; ++j)
+            {
+                UINT32 bi = fn->rpo[j];
+                bool uncond;
+                INT32 ii, nxt;
+                if (bi == merge || !bb_dominates(fn, hdr, bi)) continue;
+                if (merge < fn->bb_cnt && bb_dominates(fn, merge, bi)) continue;
+
+                uncond = (bi == hdr);
+                for (ii = fn->bbs[bi].first; ii >= 0; ii = nxt)
+                {
+                    struct opt_inst *in = &fn->insts[ii];
+                    const UINT32 *w = m->wp.data + in->w_off;
+                    UINT32 wc = in->wc, rid;
+                    bool inv = true;
+                    nxt = in->next;
+
+                    rid = inst_res_id(w);
+                    if (!rid || !is_licm_safe_inst(m, fn, in, uncond)) continue;
+
+                    for (k = 1; k < wc; ++k)
+                    {
+                        UINT32 op_id;
+                        if (!is_id_operand(w, wc, k, false)) continue;
+                        op_id = w[k];
+                        if (op_id < m->id_cap && m->id_fdef_fn[op_id] == fi && m->id_fdef_inst[op_id] >= 0)
+                        {
+                            UINT32 def_bb = fn->insts[m->id_fdef_inst[op_id]].bb;
+                            if (!bb_dominates(fn, def_bb, pre)) { inv = false; break; }
+                        }
+                    }
+                    if (inv)
+                    {
+                        INT32 ins_pt = bb_term_insert_point(fn, pre);
+                        bb_unlink_inst(fn, ii);
+                        bb_insert_before(fn, pre, ins_pt, ii);
+                        moved = true;
+                        *changed_out = true;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+/* ============================================================================
+ * Pass 5b: Backward Guarded-Demand OpSelect Unwrapping (100% Bit-Exact)
+ *
+ * When a trap-free pure value x = OpSelect(c, a, b) is ONLY observed by pure
+ * consumers that are themselves guarded by the exact same boolean c (e.g.
+ * chains of EXEC-guarded VGPR updates within a divergent block), x is
+ * observationally identical to a across all 2^32 bit patterns (including NaN,
+ * -0.0, +/-Inf). Unwrapping eliminates millions of intermediate OpSelects.
+ * ============================================================================ */
+
+static bool is_trap_free_pure_op(const struct spv_mod *m, const struct opt_inst *in)
+{
+    UINT16 op = in->op;
+    if (op == OP_ExtInst)
+        return m->wp.data[in->w_off + 3] == m->glsl_ext_id;
+    switch (op)
+    {
+    case OP_VectorShuffle:
+    case OP_CompositeConstruct:
+    case OP_CompositeExtract:
+    case OP_CompositeInsert:
+    case OP_CopyObject:
+    case OP_ConvertFToU:
+    case OP_ConvertFToS:
+    case OP_ConvertSToF:
+    case OP_ConvertUToF:
+    case OP_UConvert:
+    case OP_SConvert:
+    case OP_FConvert:
+    case OP_Bitcast:
+    case OP_SNegate:
+    case OP_FNegate:
+    case OP_IAdd:
+    case OP_FAdd:
+    case OP_ISub:
+    case OP_FSub:
+    case OP_IMul:
+    case OP_FMul:
+    case OP_FDiv:
+    case OP_FRem:
+    case OP_FMod:
+    case OP_IAddCarry:
+    case OP_ISubBorrow:
+    case OP_UMulExtended:
+    case OP_SMulExtended:
+    case OP_IsNan:
+    case OP_IsInf:
+    case OP_LogicalEqual:
+    case OP_LogicalNotEqual:
+    case OP_LogicalOr:
+    case OP_LogicalAnd:
+    case OP_LogicalNot:
+    case OP_IEqual:
+    case OP_INotEqual:
+    case OP_UGreaterThan:
+    case OP_SGreaterThan:
+    case OP_UGreaterThanEqual:
+    case OP_SGreaterThanEqual:
+    case OP_ULessThan:
+    case OP_SLessThan:
+    case OP_ULessThanEqual:
+    case OP_SLessThanEqual:
+    case OP_FOrdEqual:
+    case OP_FUnordEqual:
+    case OP_FOrdNotEqual:
+    case OP_FUnordNotEqual:
+    case OP_FOrdLessThan:
+    case OP_FUnordLessThan:
+    case OP_FOrdGreaterThan:
+    case OP_FUnordGreaterThan:
+    case OP_FOrdLessThanEqual:
+    case OP_FUnordLessThanEqual:
+    case OP_FOrdGreaterThanEqual:
+    case OP_FUnordGreaterThanEqual:
+    case OP_ShiftRightLogical:
+    case OP_ShiftRightArithmetic:
+    case OP_ShiftLeftLogical:
+    case OP_BitwiseOr:
+    case OP_BitwiseXor:
+    case OP_BitwiseAnd:
+    case OP_Not:
+    case OP_BitFieldInsert:
+    case OP_BitFieldSExtract:
+    case OP_BitFieldUExtract:
+    case OP_BitReverse:
+    case OP_BitCount:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool is_side_effect_inst(const struct spv_mod *m, const struct opt_inst *in);
+
+static bool fn_unwrap_guarded_selects(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
+{
+    UINT32 cap = m->id_cap, i;
+    UINT32 *guard = NULL, *rep = NULL;
+    bool unwrapped = false;
+
+    if (fn->rpo_cnt == 0) return true;
+    guard = HeapAlloc(GetProcessHeap(), 0, cap * sizeof(UINT32));
+    if (!guard) return false;
+    memset(guard, 0xff, cap * sizeof(UINT32)); /* UINT32_MAX = unseen; 0 = unguarded */
+
+#define MERGE_GUARD(ID, G) do { \
+        UINT32 _gid = (ID), _gv = (G); \
+        if (_gid < cap) { \
+            if (guard[_gid] == UINT32_MAX) guard[_gid] = _gv; \
+            else if (guard[_gid] != _gv) guard[_gid] = 0; \
+        } \
+    } while (0)
+
+    /* Pre-mark all OpPhi operands as unguarded so loop backedges are 100% sound */
+    for (i = 0; i < fn->rpo_cnt; ++i)
+    {
+        UINT32 bi = fn->rpo[i];
+        INT32 ii;
+        for (ii = fn->bbs[bi].first; ii >= 0; ii = fn->insts[ii].next)
+        {
+            const UINT32 *w;
+            UINT32 wc, k;
+            if (fn->insts[ii].op != OP_Phi) break;
+            w = m->wp.data + fn->insts[ii].w_off;
+            wc = fn->insts[ii].wc;
+            for (k = 3; k < wc; k += 2) MERGE_GUARD(w[k], 0);
+        }
+    }
+
+    /* Backward demand propagation in reverse RPO order */
+    for (i = fn->rpo_cnt; i-- > 0; )
+    {
+        UINT32 bi = fn->rpo[i];
+        INT32 ii;
+        for (ii = fn->bbs[bi].last; ii >= 0; ii = fn->insts[ii].prev)
+        {
+            const struct opt_inst *in = &fn->insts[ii];
+            const UINT32 *w = m->wp.data + in->w_off;
+            UINT32 wc = in->wc, rid = inst_res_id(w), k;
+            UINT32 g_self = (rid && rid < cap) ? guard[rid] : 0;
+
+            if (in->op == OP_Phi) continue; /* already marked */
+            if (rid && g_self == UINT32_MAX && !is_side_effect_inst(m, in))
+                continue; /* dead instruction imposes no demand */
+
+            if (in->op == OP_Select && wc == 6 && w[3] < cap && m->id_type[w[3]] == m->t_bool)
+            {
+                UINT32 cond = w[3], a = w[4], b = w[5];
+                if (g_self == cond)
+                {
+                    /* Every consumer of this Select only observes it when cond==true!
+                     * Only propagate cond-demand to 'a' (b and cond become dead!). */
+                    MERGE_GUARD(a, cond);
+                }
+                else
+                {
+                    /* a is only observed when cond==true; cond & b are unguarded */
+                    MERGE_GUARD(cond, 0);
+                    MERGE_GUARD(a, cond);
+                    MERGE_GUARD(b, 0);
+                }
+            }
+            else if (rid && g_self > 0 && g_self != UINT32_MAX && is_trap_free_pure_op(m, in))
+            {
+                for (k = 1; k < wc; ++k)
+                    if (is_id_operand(w, wc, k, false)) MERGE_GUARD(w[k], g_self);
+            }
+            else
+            {
+                for (k = 1; k < wc; ++k)
+                    if (is_id_operand(w, wc, k, false)) MERGE_GUARD(w[k], 0);
+            }
+        }
+    }
+#undef MERGE_GUARD
+
+    /* Apply replacements for all OpSelect(c, a, b) with guard[rid] == c */
+    for (i = 0; i < fn->rpo_cnt; ++i)
+    {
+        UINT32 bi = fn->rpo[i];
+        INT32 ii, nxt;
+        for (ii = fn->bbs[bi].first; ii >= 0; ii = nxt)
+        {
+            struct opt_inst *in = &fn->insts[ii];
+            const UINT32 *w = m->wp.data + in->w_off;
+            nxt = in->next;
+            if (in->op == OP_Select && in->wc == 6 && w[3] < cap && m->id_type[w[3]] == m->t_bool)
+            {
+                UINT32 rid = w[2], cond = w[3], a = w[4];
+                if (rid < cap && guard[rid] == cond && rid != a)
+                {
+                    if (!rep)
+                    {
+                        rep = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, cap * sizeof(UINT32));
+                        if (!rep) { HeapFree(GetProcessHeap(), 0, guard); return false; }
+                    }
+                    rep[rid] = a;
+                    propagate_decor_on_replace(m, rid, a);
+                    in->dead = 1;
+                    bb_unlink_inst(fn, ii);
+                    unwrapped = true;
+                }
+            }
+        }
+    }
+
+    if (unwrapped)
+    {
+        *changed_out = true;
+        for (i = 0; i < fn->rpo_cnt; ++i)
+        {
+            UINT32 bi = fn->rpo[i];
+            INT32 ii;
+            for (ii = fn->bbs[bi].first; ii >= 0; ii = fn->insts[ii].next)
+            {
+                UINT32 *w = m->wp.data + fn->insts[ii].w_off;
+                UINT32 wc = fn->insts[ii].wc, k;
+                for (k = 1; k < wc; ++k)
+                {
+                    if (is_id_operand(w, wc, k, false) && w[k] < cap && rep[w[k]])
+                        w[k] = resolve_rep(rep, cap, w[k]);
+                }
+            }
+        }
+    }
+
+    HeapFree(GetProcessHeap(), 0, rep);
+    HeapFree(GetProcessHeap(), 0, guard);
+    return true;
+}
+
+/* ============================================================================
+ * Pass 5c: Intra-Block Consecutive Identical OpControlBarrier Deduplication
+ * ============================================================================ */
+
+static void fn_dedup_barriers(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
+{
+    UINT32 i;
+    for (i = 0; i < fn->rpo_cnt; ++i)
+    {
+        UINT32 bi = fn->rpo[i];
+        INT32 ii, nxt;
+        bool have_bar = false;
+        UINT32 bar_w[4] = {0};
+        for (ii = fn->bbs[bi].first; ii >= 0; ii = nxt)
+        {
+            struct opt_inst *in = &fn->insts[ii];
+            const UINT32 *w = m->wp.data + in->w_off;
+            nxt = in->next;
+            if (in->op == OP_ControlBarrier && in->wc == 4)
+            {
+                if (have_bar && bar_w[1] == w[1] && bar_w[2] == w[2] && bar_w[3] == w[3])
+                {
+                    in->dead = 1;
+                    bb_unlink_inst(fn, ii);
+                    *changed_out = true;
+                }
+                else
+                {
+                    have_bar = true;
+                    bar_w[1] = w[1]; bar_w[2] = w[2]; bar_w[3] = w[3];
+                }
+            }
+            else if (in->op == OP_Store || in->op == OP_Load || in->op == OP_ImageWrite
+                    || in->op == OP_ImageRead || in->op == OP_ImageFetch
+                    || in->op == OP_MemoryBarrier || in->op == OP_FunctionCall
+                    || (in->op >= OP_AtomicLoad && in->op <= OP_AtomicXor)
+                    || (in->op >= OP_GroupNonUniformAll && in->op <= OP_GroupNonUniformQuadSwap))
+            {
+                have_bar = false;
+            }
+        }
+    }
+}
+
+/* ============================================================================
+ * Pass 6a: Structured-Safe Constant Branch Folding & Block Cleanup
+ * ============================================================================ */
+
+static bool fn_simplify_cfg(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
+{
+    UINT32 i;
+    bool cfg_changed = false;
+
+    for (i = 0; i < fn->rpo_cnt; ++i)
+    {
+        UINT32 bi = fn->rpo[i];
+        INT32 last = fn->bbs[bi].last;
+        INT32 prev;
+        UINT32 *w;
+        if (last < 0 || fn->insts[last].op != OP_BranchConditional) continue;
+        w = m->wp.data + fn->insts[last].w_off;
+        prev = fn->insts[last].prev;
+
+        /* Case A: OpBranchConditional %c %T %T -> OpBranch %T */
+        if (w[2] == w[3])
+        {
+            if (prev >= 0 && fn->insts[prev].op == OP_SelectionMerge)
+            {
+                fn->insts[prev].dead = 1;
+                bb_unlink_inst(fn, prev);
+            }
+            w[0] = (2u << 16) | OP_Branch;
+            w[1] = w[2];
+            fn->insts[last].op = OP_Branch;
+            fn->insts[last].wc = 2;
+            cfg_changed = true;
+            *changed_out = true;
+            continue;
+        }
+
+        /* Case B: Constant condition on simple selection diamond */
+        {
+            bool cv = false;
+            if (is_const_bool(m, w[1], &cv))
+            {
+                UINT32 taken_lbl = cv ? w[2] : w[3];
+                UINT32 skip_lbl  = cv ? w[3] : w[2];
+                bool can_fold = false;
+
+                if (prev < 0 || (fn->insts[prev].op != OP_SelectionMerge && fn->insts[prev].op != OP_LoopMerge))
+                {
+                    can_fold = true;
+                }
+                else if (fn->insts[prev].op == OP_SelectionMerge)
+                {
+                    UINT32 mlbl = m->wp.data[fn->insts[prev].w_off + 1];
+                    if (taken_lbl == mlbl)
+                    {
+                        /* Always skips straight to merge block */
+                        can_fold = true;
+                    }
+                    else if (skip_lbl == mlbl)
+                    {
+                        /* Taken arm is a single block jumping straight to merge block (no nested breaks) */
+                        UINT32 tb = UINT32_MAX, sk;
+                        for (sk = 0; sk < fn->bbs[bi].succ_cnt; ++sk)
+                        {
+                            UINT32 s = fn->succs[fn->bbs[bi].succ_off + sk];
+                            if (fn->bbs[s].label_id == taken_lbl) { tb = s; break; }
+                        }
+                        if (tb < fn->bb_cnt && fn->bbs[tb].last >= 0
+                                && fn->insts[fn->bbs[tb].last].op == OP_Branch
+                                && m->wp.data[fn->insts[fn->bbs[tb].last].w_off + 1] == mlbl)
+                        {
+                            INT32 tprev = fn->insts[fn->bbs[tb].last].prev;
+                            if (tprev < 0 || (fn->insts[tprev].op != OP_SelectionMerge && fn->insts[tprev].op != OP_LoopMerge))
+                                can_fold = true;
+                        }
+                    }
+                }
+
+                if (can_fold)
+                {
+                    if (prev >= 0 && fn->insts[prev].op == OP_SelectionMerge)
+                    {
+                        fn->insts[prev].dead = 1;
+                        bb_unlink_inst(fn, prev);
+                    }
+                    w[0] = (2u << 16) | OP_Branch;
+                    w[1] = taken_lbl;
+                    fn->insts[last].op = OP_Branch;
+                    fn->insts[last].wc = 2;
+                    cfg_changed = true;
+                    *changed_out = true;
+                }
+            }
+        }
+    }
+
+    if (cfg_changed)
+    {
+        if (!fn_build_cfg_dom(m, fn)) return false;
+
+        /* Strip unreachable predecessors from surviving OpPhi instructions */
+        for (i = 0; i < fn->rpo_cnt; ++i)
+        {
+            UINT32 bi = fn->rpo[i];
+            INT32 ii;
+            for (ii = fn->bbs[bi].first; ii >= 0; ii = fn->insts[ii].next)
+            {
+                UINT32 *w = m->wp.data + fn->insts[ii].w_off;
+                UINT32 wc = fn->insts[ii].wc, k, nwc = 3u;
+                if (fn->insts[ii].op != OP_Phi) break;
+                for (k = 3; k < wc; k += 2)
+                {
+                    UINT32 plbl = w[k + 1], pk;
+                    bool alive = false;
+                    for (pk = 0; pk < fn->bbs[bi].pred_cnt; ++pk)
+                        if (fn->bbs[fn->preds[fn->bbs[bi].pred_off + pk]].label_id == plbl)
+                            { alive = true; break; }
+                    if (alive)
+                    {
+                        w[nwc] = w[k];
+                        w[nwc + 1] = plbl;
+                        nwc += 2u;
+                    }
+                }
+                if (nwc != wc)
+                {
+                    w[0] = (nwc << 16) | OP_Phi;
+                    fn->insts[ii].wc = (UINT16)nwc;
+                }
+            }
+        }
+    }
+
+    /* Trivial fallthrough block merge: A -> B where A ends in plain OpBranch B,
+     * B has sole pred A, B is not a merge/continue target, and B has no OpPhi. */
+    {
+        bool merged = false;
+        for (i = 0; i < fn->rpo_cnt; ++i)
+        {
+            UINT32 a = fn->rpo[i], b;
+            INT32 alast = fn->bbs[a].last, aprev;
+            if (alast < 0 || fn->insts[alast].op != OP_Branch) continue;
+            aprev = fn->insts[alast].prev;
+            if (aprev >= 0 && (fn->insts[aprev].op == OP_SelectionMerge || fn->insts[aprev].op == OP_LoopMerge))
+                continue;
+            if (fn->bbs[a].succ_cnt != 1u) continue;
+            b = fn->succs[fn->bbs[a].succ_off];
+            if (b == 0 || b == a || fn->bbs[b].pred_cnt != 1u) continue;
+            if (fn->bbs[b].is_merge_target || fn->bbs[b].is_cont_target || fn->bbs[b].is_loop_hdr) continue;
+            if (fn->bbs[b].first >= 0 && fn->insts[fn->bbs[b].first].op == OP_Phi) continue;
+            /* Also check no OpPhi in any successor of b references b's label! */
+            {
+                UINT32 k;
+                bool phi_ref = false;
+                for (k = 0; k < fn->bbs[b].succ_cnt; ++k)
+                {
+                    UINT32 s = fn->succs[fn->bbs[b].succ_off + k];
+                    if (fn->bbs[s].first >= 0 && fn->insts[fn->bbs[s].first].op == OP_Phi)
+                        { phi_ref = true; break; }
+                }
+                if (phi_ref) continue;
+            }
+            /* Merge b into a */
+            fn->insts[alast].dead = 1;
+            bb_unlink_inst(fn, alast);
+            while (fn->bbs[b].first >= 0)
+            {
+                INT32 bi_inst = fn->bbs[b].first;
+                bb_unlink_inst(fn, bi_inst);
+                bb_append_inst(fn, a, bi_inst);
+            }
+            merged = true;
+            *changed_out = true;
+        }
+        if (merged)
+        {
+            if (!fn_build_cfg_dom(m, fn)) return false;
+        }
+    }
+
+    return true;
+}
+
+/* ============================================================================
+ * Pass 6b: Mark-Sweep DCE (Instructions, Functions, Globals, Decorations)
+ * ============================================================================ */
+
+static bool is_side_effect_inst(const struct spv_mod *m, const struct opt_inst *in)
+{
+    UINT16 op = in->op;
+    if (is_terminator_op(op) || op == OP_SelectionMerge || op == OP_LoopMerge
+            || op == OP_Store || op == OP_ImageWrite || op == OP_ControlBarrier
+            || op == OP_MemoryBarrier || op == OP_AtomicStore
+            || op == OP_EmitMeshTasksEXT || op == OP_SetMeshOutputsEXT
+            || (op >= OP_AtomicExchange && op <= OP_AtomicXor))
+        return true;
+    if (op == OP_FunctionCall)
+    {
+        UINT32 fid = m->wp.data[in->w_off + 3];
+        if (!(fid < m->id_cap && (m->id_flags[fid] & IDF_PURE_FN)))
+            return true;
+    }
+    return false;
+}
+
+static bool mod_dce(struct spv_mod *m)
+{
+    UINT8 *live_id = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, m->id_cap);
+    UINT32 *wl = HeapAlloc(GetProcessHeap(), 0, m->id_cap * sizeof(UINT32));
+    UINT32 wh = 0, wt = 0, fi, bi, gi;
+    if (!live_id || !wl)
+    {
+        HeapFree(GetProcessHeap(), 0, live_id);
+        HeapFree(GetProcessHeap(), 0, wl);
+        return false;
+    }
+
+#define MARK_ID(ID) do { \
+        UINT32 _id = (ID); \
+        if (_id > 0 && _id < m->id_cap && !live_id[_id]) { \
+            live_id[_id] = 1; \
+            wl[wt++] = _id; \
+        } \
+    } while (0)
+
+    /* Seed roots: EntryPoint, ExecutionMode, Capability/Extension/MemoryModel, ExtInstImport */
+    for (gi = 0; gi < m->ginst_cnt; ++gi)
+    {
+        const struct opt_ginst *g = &m->ginsts[gi];
+        const UINT32 *w;
+        UINT32 k;
+        if (g->dead || g->sec != 0) continue;
+        w = m->wp.data + g->w_off;
+        if (g->op == OP_ExtInstImport) MARK_ID(w[1]);
+        for (k = 1; k < g->wc; ++k)
+            if (is_id_operand(w, g->wc, k, true)) MARK_ID(w[k]);
+    }
+
+    /* Mark entry function and its side-effecting instructions */
+    for (fi = 0; fi < m->fn_cnt; ++fi)
+    {
+        struct opt_fn *fn = &m->fns[fi];
+        if (!fn->is_entry) continue;
+        MARK_ID(fn->fn_id);
+        MARK_ID(fn->fn_ret_type);
+        MARK_ID(fn->fn_type);
+        for (bi = 0; bi < fn->rpo_cnt; ++bi)
+        {
+            UINT32 b = fn->rpo[bi];
+            INT32 ii;
+            MARK_ID(fn->bbs[b].label_id);
+            for (ii = fn->bbs[b].first; ii >= 0; ii = fn->insts[ii].next)
+            {
+                if (is_side_effect_inst(m, &fn->insts[ii]))
+                {
+                    const UINT32 *w = m->wp.data + fn->insts[ii].w_off;
+                    UINT32 rid = inst_res_id(w), k;
+                    if (rid) MARK_ID(rid);
+                    for (k = 1; k < fn->insts[ii].wc; ++k)
+                        if (is_id_operand(w, fn->insts[ii].wc, k, true)) MARK_ID(w[k]);
+                }
+            }
+        }
+    }
+
+    /* Worklist transitive closure */
+    while (wh < wt)
+    {
+        UINT32 id = wl[wh++];
+        INT32 gidx = m->id_gdef[id];
+        INT32 fidx = m->id_fdef_fn[id];
+        INT32 iidx = m->id_fdef_inst[id];
+
+        if (gidx >= 0 && !m->ginsts[gidx].dead)
+        {
+            const UINT32 *w = m->wp.data + m->ginsts[gidx].w_off;
+            UINT32 wc = m->ginsts[gidx].wc, k;
+            for (k = 1; k < wc; ++k)
+                if (is_id_operand(w, wc, k, true)) MARK_ID(w[k]);
+        }
+        else if (fidx >= 0)
+        {
+            struct opt_fn *fn = &m->fns[fidx];
+            if (iidx >= 0 && !fn->insts[iidx].dead)
+            {
+                const UINT32 *w = m->wp.data + fn->insts[iidx].w_off;
+                UINT32 wc = fn->insts[iidx].wc, k;
+                for (k = 1; k < wc; ++k)
+                    if (is_id_operand(w, wc, k, true)) MARK_ID(w[k]);
+            }
+            else if (id == fn->fn_id)
+            {
+                /* Helper function became live: mark its type, params, and side-effect/return roots */
+                UINT32 p = 0;
+                MARK_ID(fn->fn_ret_type);
+                MARK_ID(fn->fn_type);
+                while (p < fn->param_wc)
+                {
+                    UINT32 pwc = fn->param_words[p] >> 16;
+                    MARK_ID(fn->param_words[p + 1]);
+                    MARK_ID(fn->param_words[p + 2]);
+                    p += pwc;
+                }
+                for (bi = 0; bi < fn->rpo_cnt; ++bi)
+                {
+                    UINT32 b = fn->rpo[bi];
+                    INT32 ii;
+                    MARK_ID(fn->bbs[b].label_id);
+                    for (ii = fn->bbs[b].first; ii >= 0; ii = fn->insts[ii].next)
+                    {
+                        if (is_side_effect_inst(m, &fn->insts[ii]))
+                        {
+                            const UINT32 *w = m->wp.data + fn->insts[ii].w_off;
+                            UINT32 rid = inst_res_id(w), k;
+                            if (rid) MARK_ID(rid);
+                            for (k = 1; k < fn->insts[ii].wc; ++k)
+                                if (is_id_operand(w, fn->insts[ii].wc, k, true)) MARK_ID(w[k]);
+                        }
+                    }
+                }
+            }
+            else if (m->id_type[id])
+            {
+                MARK_ID(m->id_type[id]);
+            }
+        }
+    }
+#undef MARK_ID
+
+    /* Sweep dead functions & instructions */
+    for (fi = 0; fi < m->fn_cnt; ++fi)
+    {
+        struct opt_fn *fn = &m->fns[fi];
+        if (!live_id[fn->fn_id])
+        {
+            fn->dead = true;
+            continue;
+        }
+        for (bi = 0; bi < fn->rpo_cnt; ++bi)
+        {
+            UINT32 b = fn->rpo[bi];
+            INT32 ii, nxt;
+            for (ii = fn->bbs[b].first; ii >= 0; ii = nxt)
+            {
+                const UINT32 *w = m->wp.data + fn->insts[ii].w_off;
+                UINT32 rid = inst_res_id(w);
+                nxt = fn->insts[ii].next;
+                if (rid && !live_id[rid] && !is_side_effect_inst(m, &fn->insts[ii]))
+                {
+                    fn->insts[ii].dead = 1;
+                    bb_unlink_inst(fn, ii);
+                }
+            }
+        }
+    }
+
+    /* Sweep dead global declarations & orphaned decorations */
+    for (gi = 0; gi < m->ginst_cnt; ++gi)
+    {
+        struct opt_ginst *g = &m->ginsts[gi];
+        const UINT32 *w;
+        if (g->dead || g->sec == 0) continue;
+        w = m->wp.data + g->w_off;
+        if (g->sec == 1)
+        {
+            if (w[1] >= m->id_cap || !live_id[w[1]])
+                g->dead = 1;
+        }
+        else
+        {
+            UINT32 rid = inst_res_id(w);
+            if (rid && (rid >= m->id_cap || !live_id[rid]))
+                g->dead = 1;
+        }
+    }
+
+    HeapFree(GetProcessHeap(), 0, live_id);
+    HeapFree(GetProcessHeap(), 0, wl);
+    return true;
+}
+
+/* ============================================================================
+ * Pass 6c: Dense ID Compaction & SPIR-V Binary Emission
+ * ============================================================================ */
+
+static bool mod_emit_compact(struct spv_mod *m, UINT32 **words_out, UINT32 *wc_out)
+{
+    UINT32 *id_map = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, m->id_cap * sizeof(UINT32));
+    UINT32 next_id = 1, gi, fi, bi, total = 5u, pos = 0;
+    UINT32 *out = NULL;
+    UINT8 sec;
+
+    if (!id_map) return false;
+
+#define ASSIGN_ID(OLD) do { \
+        UINT32 _o = (OLD); \
+        if (_o > 0 && _o < m->id_cap && !id_map[_o]) id_map[_o] = next_id++; \
+    } while (0)
+
+    /* Assign compact IDs in logical SPIR-V definition order */
+    for (gi = 0; gi < m->ginst_cnt; ++gi)
+    {
+        const struct opt_ginst *g = &m->ginsts[gi];
+        UINT32 rid;
+        if (g->dead) continue;
+        total += g->wc;
+        rid = inst_res_id(m->wp.data + g->w_off);
+        if (rid) ASSIGN_ID(rid);
+    }
+
+    for (fi = 0; fi < m->fn_cnt; ++fi)
+    {
+        struct opt_fn *fn = &m->fns[fi];
+        UINT32 p = 0;
+        if (fn->dead) continue;
+        ASSIGN_ID(fn->fn_id);
+        total += 5u + fn->param_wc + 1u; /* OpFunction + params + OpFunctionEnd */
+        while (p < fn->param_wc)
+        {
+            UINT32 pwc = fn->param_words[p] >> 16;
+            ASSIGN_ID(fn->param_words[p + 2]);
+            p += pwc;
+        }
+        /* Emit reachable blocks in RPO order + any unreachable structural merge targets */
+        for (bi = 0; bi < fn->rpo_cnt; ++bi)
+        {
+            UINT32 b = fn->rpo[bi];
+            INT32 ii;
+            ASSIGN_ID(fn->bbs[b].label_id);
+            total += 2u; /* OpLabel */
+            for (ii = fn->bbs[b].first; ii >= 0; ii = fn->insts[ii].next)
+            {
+                UINT32 rid = inst_res_id(m->wp.data + fn->insts[ii].w_off);
+                if (rid) ASSIGN_ID(rid);
+                total += fn->insts[ii].wc;
+            }
+        }
+        /* Keep any unreachable merge/continue target referenced by a live merge inst */
+        for (bi = 0; bi < fn->bb_cnt; ++bi)
+        {
+            if (fn->bbs[bi].rpo_idx == UINT32_MAX && (fn->bbs[bi].is_merge_target || fn->bbs[bi].is_cont_target))
+            {
+                /* Check if any reachable block actually references this label as merge/cont */
+                UINT32 r;
+                bool referenced = false;
+                for (r = 0; r < fn->rpo_cnt; ++r)
+                {
+                    UINT32 rb = fn->rpo[r];
+                    if (fn->bbs[rb].merge_bb == bi || fn->bbs[rb].cont_bb == bi) { referenced = true; break; }
+                }
+                if (referenced)
+                {
+                    ASSIGN_ID(fn->bbs[bi].label_id);
+                    total += 3u; /* OpLabel (2) + OpUnreachable (1) */
+                }
+            }
+        }
+    }
+#undef ASSIGN_ID
+
+    out = HeapAlloc(GetProcessHeap(), 0, total * sizeof(UINT32));
+    if (!out)
+    {
+        HeapFree(GetProcessHeap(), 0, id_map);
+        return false;
+    }
+
+    out[pos++] = m->magic;
+    out[pos++] = m->version;
+    out[pos++] = m->generator;
+    out[pos++] = next_id;
+    out[pos++] = m->schema;
+
+    /* Helper macro to emit one instruction with remapped IDs */
+#define EMIT_INST_MAPPED(SRC, WC) do { \
+        const UINT32 *_sw = (SRC); \
+        UINT32 _wc = (WC), _k; \
+        bool _ht, _hr; \
+        inst_res_layout((UINT16)(_sw[0] & 0xffffu), &_ht, &_hr); \
+        out[pos] = _sw[0]; \
+        for (_k = 1; _k < _wc; ++_k) { \
+            UINT32 _v = _sw[_k]; \
+            bool _is_res = (_hr && ((_ht && _k == 2) || (!_ht && _k == 1))); \
+            if (_is_res || is_id_operand(_sw, _wc, _k, true)) \
+                _v = (_v < m->id_cap && id_map[_v]) ? id_map[_v] : _v; \
+            out[pos + _k] = _v; \
+        } \
+        pos += _wc; \
+    } while (0)
+
+    /* Emit global sections in exact SPIR-V order: 0 (caps/entry/modes), 1 (decor), 2 (types/consts/vars) */
+    for (sec = 0; sec < 3; ++sec)
+    {
+        for (gi = 0; gi < m->ginst_cnt; ++gi)
+        {
+            const struct opt_ginst *g = &m->ginsts[gi];
+            if (g->dead || g->sec != sec) continue;
+            EMIT_INST_MAPPED(m->wp.data + g->w_off, g->wc);
+        }
+    }
+
+    /* Emit non-entry helper functions first, then entry function (matching SPIR-V convention) */
+    {
+        int pass;
+        for (pass = 0; pass < 2; ++pass)
+        {
+            for (fi = 0; fi < m->fn_cnt; ++fi)
+            {
+                struct opt_fn *fn = &m->fns[fi];
+                UINT32 p = 0, fnw[5];
+                if (fn->dead) continue;
+                if ((pass == 0) == fn->is_entry) continue;
+
+                fnw[0] = (5u << 16) | OP_Function;
+                fnw[1] = fn->fn_ret_type;
+                fnw[2] = fn->fn_id;
+                fnw[3] = fn->fn_ctrl;
+                fnw[4] = fn->fn_type;
+                EMIT_INST_MAPPED(fnw, 5u);
+
+                while (p < fn->param_wc)
+                {
+                    UINT32 pwc = fn->param_words[p] >> 16;
+                    EMIT_INST_MAPPED(fn->param_words + p, pwc);
+                    p += pwc;
+                }
+
+                for (bi = 0; bi < fn->rpo_cnt; ++bi)
+                {
+                    UINT32 b = fn->rpo[bi];
+                    UINT32 lw[2];
+                    INT32 ii;
+                    lw[0] = (2u << 16) | OP_Label;
+                    lw[1] = fn->bbs[b].label_id;
+                    EMIT_INST_MAPPED(lw, 2u);
+                    for (ii = fn->bbs[b].first; ii >= 0; ii = fn->insts[ii].next)
+                        EMIT_INST_MAPPED(m->wp.data + fn->insts[ii].w_off, fn->insts[ii].wc);
+                }
+
+                for (bi = 0; bi < fn->bb_cnt; ++bi)
+                {
+                    if (fn->bbs[bi].rpo_idx == UINT32_MAX && (fn->bbs[bi].is_merge_target || fn->bbs[bi].is_cont_target))
+                    {
+                        UINT32 r;
+                        bool referenced = false;
+                        for (r = 0; r < fn->rpo_cnt; ++r)
+                        {
+                            UINT32 rb = fn->rpo[r];
+                            if (fn->bbs[rb].merge_bb == bi || fn->bbs[rb].cont_bb == bi) { referenced = true; break; }
+                        }
+                        if (referenced)
+                        {
+                            UINT32 lw[2];
+                            lw[0] = (2u << 16) | OP_Label;
+                            lw[1] = fn->bbs[bi].label_id;
+                            EMIT_INST_MAPPED(lw, 2u);
+                            out[pos++] = (1u << 16) | OP_Unreachable;
+                        }
+                    }
+                }
+
+                out[pos++] = (1u << 16) | OP_FunctionEnd;
+            }
+        }
+    }
+#undef EMIT_INST_MAPPED
+
+    HeapFree(GetProcessHeap(), 0, id_map);
+    *words_out = out;
+    *wc_out = pos;
+    return true;
+}
+
+/* ============================================================================
+ * Public Entry Point
+ * ============================================================================ */
+
+bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout)
+{
+    const char *env = getenv("XS_SPV_OPT");
+    struct spv_mod m;
+    UINT32 fi, round;
+    UINT32 *new_words = NULL, new_wc = 0;
+
+    if (env && !strcmp(env, "0")) return true;
+    if (!words_inout || !*words_inout || !word_count_inout || *word_count_inout < 5)
+        return true;
+
+    if (!mod_parse(&m, *words_inout, *word_count_inout))
+    {
+        mod_free(&m);
+        return false;
+    }
+
+    /* Step 1: Build CFG + Dominators and run pruned mem2reg on every function */
+    for (fi = 0; fi < m.fn_cnt; ++fi)
+    {
+        if (!fn_build_cfg_dom(&m, &m.fns[fi])) { mod_free(&m); return false; }
+        /* Simplify CondBr(c, T, T) before mem2reg so OpPhi never sees duplicate preds */
+        {
+            bool dummy = false;
+            if (!fn_simplify_cfg(&m, &m.fns[fi], &dummy)) { mod_free(&m); return false; }
+        }
+        if (!fn_mem2reg(&m, &m.fns[fi])) { mod_free(&m); return false; }
+    }
+    if (!mod_dce(&m)) { mod_free(&m); return false; }
+
+    /* Step 2: Iterate exact simplification + GVN/CSE + branch facts + LICM + CFG cleanup */
+    for (round = 0; round < 4u; ++round)
+    {
+        bool any_changed = false;
+        for (fi = 0; fi < m.fn_cnt; ++fi)
+        {
+            struct opt_fn *fn = &m.fns[fi];
+            if (fn->dead) continue;
+            if (!fn_gvn_facts_simplify(&m, fn, &any_changed)) { mod_free(&m); return false; }
+            if (!fn_unwrap_guarded_selects(&m, fn, &any_changed)) { mod_free(&m); return false; }
+            if (round < 2u)
+            {
+                if (!fn_licm(&m, fn, &any_changed)) { mod_free(&m); return false; }
+            }
+            fn_dedup_barriers(&m, fn, &any_changed);
+            if (!fn_simplify_cfg(&m, fn, &any_changed)) { mod_free(&m); return false; }
+        }
+        if (!mod_dce(&m)) { mod_free(&m); return false; }
+        if (!any_changed) break;
+    }
+
+    /* Step 3: Dense ID compaction & emission */
+    if (!mod_emit_compact(&m, &new_words, &new_wc))
+    {
+        mod_free(&m);
+        return false;
+    }
+
+    mod_free(&m);
+    HeapFree(GetProcessHeap(), 0, *words_inout);
+    *words_inout = new_words;
+    *word_count_inout = new_wc;
+    return true;
+}

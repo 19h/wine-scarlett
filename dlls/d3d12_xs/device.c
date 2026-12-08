@@ -3688,6 +3688,7 @@ void xs_device_release(struct xs_device *dev)
         DeleteCriticalSection(&dev->pool_lock);
         DeleteCriticalSection(&dev->desc_lock);
         DeleteCriticalSection(&dev->upload_lock);
+        DeleteCriticalSection(&dev->submit_lock);
         DeleteCriticalSection(&dev->sched_lock);
         DeleteCriticalSection(&dev->lock);
         HeapFree(GetProcessHeap(), 0, dev);
@@ -4830,6 +4831,7 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     xs_priv_init(&dev->priv);
     InitializeCriticalSection(&dev->lock);
     InitializeCriticalSection(&dev->upload_lock);
+    InitializeCriticalSection(&dev->submit_lock);
     InitializeCriticalSection(&dev->sched_lock);
     InitializeSRWLock(&dev->epoch_queues_lock);
     InitializeCriticalSection(&dev->desc_lock);

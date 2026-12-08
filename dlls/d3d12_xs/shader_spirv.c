@@ -1140,16 +1140,12 @@ static UINT32 emit_ballot_u32(struct spv_ctx *c, UINT32 pred_b)
 static UINT32 test_lane_bit(struct spv_ctx *c, UINT32 mask_u32)
 {
     UINT32 lane = load_subgroup_lane_id(c);
-    if (c->opt_emit_simplify)
-    {
-        UINT32 bit = emit_triop(c, SpvOpBitFieldUExtract, c->t_u32, mask_u32, lane, const_u32(c, 1));
-        return emit_binop(c, SpvOpINotEqual, c->t_bool, bit, const_u32(c, 0));
-    }
-    {
-        UINT32 sh  = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, mask_u32, lane);
-        UINT32 bit = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, sh, const_u32(c, 1));
-        return emit_binop(c, SpvOpINotEqual, c->t_bool, bit, const_u32(c, 0));
-    }
+    /* Always use ShiftRightLogical + BitwiseAnd instead of OpBitFieldUExtract(mask, lane, 1):
+     * NVIDIA SM 8.9 miscompiles OpBitFieldUExtract with dynamic SubgroupLocalInvocationId
+     * offset on Wave64 EXEC/VCC ballot masks (corrupting MaterialTiles & GenerateMaterialMasks). */
+    UINT32 sh  = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, mask_u32, lane);
+    UINT32 bit = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, sh, const_u32(c, 1));
+    return emit_binop(c, SpvOpINotEqual, c->t_bool, bit, const_u32(c, 0));
 }
 
 static inline bool cur_scc_live(const struct spv_ctx *c)

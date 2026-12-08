@@ -1357,12 +1357,23 @@ bool xs_stage_refresh_enabled(void)
     return on;
 }
 
+static inline struct xs_h128 xs_stage_snapshot_key(struct xs_h128 hash, UINT64 avail, UINT64 size);
+static bool xs_hash128_guarded(void *dst, const void *src, UINT64 len, struct xs_h128 *out);
+
 static void xs_stage_note(UINT64 ring_off, const void *src, UINT64 size, UINT64 key_va, UINT64 copy_sz,
-        UINT32 quarter, UINT32 q_gen)
+        UINT32 quarter, UINT32 q_gen, struct xs_h128 hash)
 {
     struct xs_cmd_list *cl = xs_rec_cl;
     struct xs_stg_rec *r;
+    UINT32 i, recent;
     if (!cl || !size || (!xs_stage_check_mode() && !xs_stage_refresh_enabled())) return;
+    recent = cl->stg_count > 16 ? cl->stg_count - 16 : 0;
+    for (i = cl->stg_count; i > recent; --i)
+    {
+        r = &cl->stg[i - 1];
+        if (r->ring_off == ring_off && r->q_gen == q_gen && r->src == src && r->size == (UINT32)size)
+            return;
+    }
     if (cl->stg_count == cl->stg_cap)
     {
         UINT32 nc = cl->stg_cap ? cl->stg_cap * 2 : 256;
@@ -1372,22 +1383,23 @@ static void xs_stage_note(UINT64 ring_off, const void *src, UINT64 size, UINT64 
     }
     r = &cl->stg[cl->stg_count++];
     r->ring_off = ring_off;
+    r->key_va = key_va;
+    r->hash_lo = hash.lo;
+    r->hash_hi = hash.hi;
     r->src = src;
     r->size = (UINT32)size;
-    r->key_va = key_va;
     r->copy_sz = (UINT32)copy_sz;
     r->quarter = quarter;
     r->q_gen = q_gen;
 }
 
-/* Compare title memory with a snapshot, and (dst != NULL) copy it over the snapshot. False: the memory went away. */
-static bool xs_stage_compare_guarded(const BYTE *snap, const void *src, UINT32 size, BYTE *dst, bool *differs)
+/* Copy title memory over a snapshot (write-only into WC transient memory). False: the memory went away. */
+static bool xs_stage_copy_guarded(BYTE *dst, const void *src, UINT32 size)
 {
     volatile bool ok = true;
     __TRY
     {
-        if (dst) memcpy(dst, src, size);
-        else *differs = memcmp(snap, src, size) != 0;
+        memcpy(dst, src, size);
     }
     __EXCEPT_PAGE_FAULT
     {
@@ -1397,15 +1409,16 @@ static bool xs_stage_compare_guarded(const BYTE *snap, const void *src, UINT32 s
     return ok;
 }
 
-/* At ExecuteCommandLists: bring the record-time snapshots of these lists up to date with title memory. A snapshot is
- * only rewritten while its ring quarter has the generation it was made in (else the bytes belong to another
- * allocation now), and the dedup entry that names it is dropped, since its hash no longer describes the bytes. */
+/* At ExecuteCommandLists: bring the record-time snapshots of these lists up to date with title memory.
+ * Compare cached guest RAM via 128-bit hash instead of reading back from write-combined transient_ptr! */
 void xs_stage_refresh_snapshots(struct xs_device *dev, struct xs_cmd_list *const *lists, UINT count)
 {
     LONG refreshed = 0;
     UINT i, j, w;
+    UINT64 seen_off[32];
+    UINT32 seen_gen[32], seen_n = 0;
 
-    if (!dev || !lists || !xs_stage_refresh_enabled()) return;
+    if (!dev || !lists || !xs_stage_refresh_enabled() || !dev->transient_ptr) return;
     for (i = 0; i < count; ++i)
     {
         const struct xs_cmd_list *cl = lists[i];
@@ -1413,17 +1426,29 @@ void xs_stage_refresh_snapshots(struct xs_device *dev, struct xs_cmd_list *const
         for (j = 0; j < cl->stg_count; ++j)
         {
             const struct xs_stg_rec *r = &cl->stg[j];
-            bool differs = false;
-            UINT32 cache_slot;
+            struct xs_h128 cur_hash;
+            UINT32 cache_slot, s;
+            bool already = false;
             BYTE *snap;
 
-            if (r->quarter >= 4 || !dev->transient_ptr) continue;
-            snap = dev->transient_ptr + r->ring_off;
+            if (r->quarter >= 4) continue;
             if (dev->transient_q_gen[r->quarter] != r->q_gen) continue;
-            if (!xs_stage_compare_guarded(snap, r->src, r->size, NULL, &differs) || !differs) continue;
+            for (s = 0; s < seen_n; ++s)
+                if (seen_off[s] == r->ring_off && seen_gen[s] == r->q_gen) { already = true; break; }
+            if (already) continue;
+            if (seen_n < ARRAY_SIZE(seen_off))
+            {
+                seen_off[seen_n] = r->ring_off;
+                seen_gen[seen_n] = r->q_gen;
+                ++seen_n;
+            }
+            if (!xs_hash128_guarded(NULL, r->src, r->size, &cur_hash)) continue;
+            cur_hash = xs_stage_snapshot_key(cur_hash, r->size, r->copy_sz);
+            if (cur_hash.lo == r->hash_lo && cur_hash.hi == r->hash_hi) continue;
+            snap = dev->transient_ptr + r->ring_off;
             xs_stage_lock(dev);
             if (dev->transient_q_gen[r->quarter] == r->q_gen
-                    && xs_stage_compare_guarded(snap, r->src, r->size, snap, &differs))
+                    && xs_stage_copy_guarded(snap, r->src, r->size))
             {
                 cache_slot = (UINT32)((((r->key_va >> 6) ^ (r->key_va >> 16) ^ (r->copy_sz >> 4))
                         & ((XS_STAGE_CACHE_SIZE / 4u) - 1u)) * 4u);
@@ -1595,7 +1620,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_devic
                 ce->epoch = dev->stage_epoch;
                 xs_stage_unlock(dev);
                 InterlockedIncrement(&dev->stage_hits_hash);
-                xs_stage_note(hit_va - dev->transient_gpu_va, src_ptr, avail, key_va, copy_sz, hit_quarter, hit_gen);
+                xs_stage_note(hit_va - dev->transient_gpu_va, src_ptr, avail, key_va, copy_sz, hit_quarter, hit_gen, hash);
                 return hit_va;
             }
         }
@@ -1673,7 +1698,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_devic
         xs_stage_unlock(dev);
         InterlockedIncrement(&dev->stage_misses);
         __atomic_fetch_add(&dev->stage_miss_bytes, (LONG64)alloc_sz, __ATOMIC_SEQ_CST);
-        xs_stage_note(dst_off, src_ptr, avail, key_va, copy_sz, q, q_gen);
+        xs_stage_note(dst_off, src_ptr, avail, key_va, copy_sz, q, q_gen, hash);
         return out_va;
     }
 }
@@ -4685,35 +4710,53 @@ static bool xs_uav_dword_uploads(void)
 }
 
 static void xs_uav_record_changed_dwords(struct xs_device *dev, ID3D12GraphicsCommandList *host_cl,
-        struct xs_resource *res, const struct xs_uav_upload_run *run, const BYTE *snapshot, ID3D12Resource *src,
-        UINT64 aligned)
+        struct xs_resource *res, const struct xs_uav_upload_run *run, const BYTE *snapshot,
+        BYTE *chunk_dst, ID3D12Resource *src, UINT64 aligned)
 {
     const BYTE *cpu = snapshot + run->offset;
     BYTE *shadow = res->uav_buf_shadow + run->start;
-    UINT64 pos = 0, start;
+    UINT64 pos = 0, size = run->size, aligned_end = size & ~3ull, start;
 
-    while (pos < run->size)
+    while (pos < aligned_end)
     {
-        UINT64 step = min(4, run->size - pos);
-
-        if (!memcmp(cpu + pos, shadow + pos, (SIZE_T)step))
+        /* Fast 64-bit skip over unchanged regions in cached system RAM */
+        while (pos + 8 <= aligned_end
+                && *(const UINT64 *)(cpu + pos) == *(const UINT64 *)(shadow + pos))
+            pos += 8;
+        if (pos + 4 <= aligned_end
+                && *(const UINT32 *)(cpu + pos) == *(const UINT32 *)(shadow + pos))
         {
-            pos += step;
+            pos += 4;
             continue;
         }
+        if (pos >= aligned_end) break;
         start = pos;
-        do
-        {
-            pos += step;
-            step = min(4, run->size - pos);
-        }
-        while (pos < run->size && memcmp(cpu + pos, shadow + pos, (SIZE_T)step));
+        pos += 4;
+        while (pos < aligned_end
+                && *(const UINT32 *)(cpu + pos) != *(const UINT32 *)(shadow + pos))
+            pos += 4;
         memcpy(shadow + start, cpu + start, (SIZE_T)(pos - start));
+        if (chunk_dst)
+            memcpy(chunk_dst + run->offset + start, cpu + start, (SIZE_T)(pos - start));
         xs_record_watch_copy(host_cl, res->host_res, run->start + start, src, aligned + run->offset + start,
                 pos - start);
         if (xs_watch_count_traffic)
         {
             res->dbg_watch_uploaded += pos - start;
+            ++res->dbg_watch_copies;
+        }
+    }
+    if (aligned_end < size && memcmp(cpu + aligned_end, shadow + aligned_end, (SIZE_T)(size - aligned_end)))
+    {
+        SIZE_T rem = (SIZE_T)(size - aligned_end);
+        memcpy(shadow + aligned_end, cpu + aligned_end, rem);
+        if (chunk_dst)
+            memcpy(chunk_dst + run->offset + aligned_end, cpu + aligned_end, rem);
+        xs_record_watch_copy(host_cl, res->host_res, run->start + aligned_end, src,
+                aligned + run->offset + aligned_end, rem);
+        if (xs_watch_count_traffic)
+        {
+            res->dbg_watch_uploaded += rem;
             ++res->dbg_watch_copies;
         }
     }
@@ -4728,6 +4771,7 @@ static void xs_uav_flush_uploads(struct xs_device *dev, struct xs_upload_recordi
     UINT64 aligned;
     static int cpu_snapshot = -1;
     const BYTE *snapshot = packed;
+    bool dword_mode = xs_uav_dword_uploads();
     UINT32 i;
 
     if (!batch->count) return;
@@ -4767,15 +4811,18 @@ static void xs_uav_flush_uploads(struct xs_device *dev, struct xs_upload_recordi
         }
         snapshot = gather;
     }
-    if (snapshot != chunk->ptr + aligned)
+    /* In dword mode, write only changed dword spans into WC chunk->ptr instead of copying unchanged bytes. */
+    if (!dword_mode && snapshot != chunk->ptr + aligned)
         memcpy(chunk->ptr + aligned, snapshot, (SIZE_T)batch->size);
     for (i = 0; i < batch->count; ++i)
     {
         const struct xs_uav_upload_run *run = &batch->runs[i];
 
-        if (xs_uav_dword_uploads())
+        if (dword_mode)
         {
-            xs_uav_record_changed_dwords(dev, host_cl, res, run, snapshot, chunk->buf, aligned);
+            xs_uav_record_changed_dwords(dev, host_cl, res, run, snapshot,
+                    snapshot != chunk->ptr + aligned ? chunk->ptr + aligned : NULL,
+                    chunk->buf, aligned);
             continue;
         }
         /* Inline the common single-block shadow update. */

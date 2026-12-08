@@ -1511,7 +1511,7 @@ UINT64 xs_gpu_clock_now(struct xs_device *dev);
 void xs_dump_note_target(struct xs_device *dev, struct xs_resource *res, char kind, bool selected);
 /* A record-time snapshot of title memory in the transient ring (xs_stage_va_to_transient_ring): size = bytes copied
  * from src, copy_sz = the snapshot's extent (its dedup key with key_va), quarter/q_gen = the ring quarter it lives in. */
-struct xs_stg_rec { UINT64 ring_off; const void *src; UINT32 size; UINT64 key_va; UINT32 copy_sz, quarter, q_gen; };
+struct xs_stg_rec { UINT64 ring_off, key_va, hash_lo, hash_hi; const void *src; UINT32 size, copy_sz, quarter, q_gen; };
 bool xs_stage_refresh_enabled(void);
 void xs_stage_refresh_snapshots(struct xs_device *dev, struct xs_cmd_list *const *lists, UINT count);
 extern __thread struct xs_cmd_list *xs_rec_cl;

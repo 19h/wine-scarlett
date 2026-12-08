@@ -3024,6 +3024,13 @@ static FORCEINLINE enum xs_desc_watch_state xs_desc_scan_slot_locked(struct xs_d
             xs_desc_sync_slot_at_locked(dev, h, idx, dw, false, target, NULL);
         if (track && de->kind == XS_DESC_EMPTY) return XS_DESC_WATCH_ACCEPTED;
     }
+    else if (track)
+    {
+        /* Non-convertible descriptor words (e.g. raw T# or padding) are a no-op in watch scans;
+         * accept their 32-byte snapshot so unchanged slots skip page->bypass thrashing while any
+         * subsequent overwrite still fails memcmp and gets synced. */
+        return XS_DESC_WATCH_ACCEPTED;
+    }
     return XS_DESC_WATCH_RECHECK;
 }
 

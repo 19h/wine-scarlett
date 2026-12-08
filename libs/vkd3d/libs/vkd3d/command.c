@@ -2018,6 +2018,7 @@ static void d3d12_command_allocator_free_resources(struct d3d12_command_allocato
         VK_CALL(vkDestroyFramebuffer(device->vk_device, allocator->framebuffers[i], NULL));
     }
     allocator->framebuffer_count = 0;
+    memset(allocator->fb_cache, 0, sizeof(allocator->fb_cache));
 
     for (i = 0; i < allocator->pass_count; ++i)
     {
@@ -2313,6 +2314,7 @@ static HRESULT d3d12_command_allocator_init(struct d3d12_command_allocator *allo
     allocator->framebuffers = NULL;
     allocator->framebuffers_size = 0;
     allocator->framebuffer_count = 0;
+    memset(allocator->fb_cache, 0, sizeof(allocator->fb_cache));
 
     for (i = 0; i < ARRAY_SIZE(allocator->descriptor_pools); ++i)
     {
@@ -3096,22 +3098,48 @@ static bool d3d12_command_list_update_current_framebuffer(struct d3d12_command_l
     fb_desc.attachmentCount = view_count;
     fb_desc.pAttachments = views;
     d3d12_command_list_get_fb_extent(list, &fb_desc.width, &fb_desc.height, &fb_desc.layers);
-    if ((vr = VK_CALL(vkCreateFramebuffer(device->vk_device, &fb_desc, NULL, &vk_framebuffer))) < 0)
+
     {
-        WARN("Failed to create Vulkan framebuffer, vr %d.\n", vr);
-        return false;
+        uint64_t h = ((uint64_t)(uintptr_t)fb_desc.renderPass >> 4) ^ ((uint64_t)fb_desc.width << 16)
+                ^ ((uint64_t)fb_desc.height << 32) ^ ((uint64_t)fb_desc.layers << 48) ^ view_count;
+        struct vkd3d_fb_cache_entry *ce;
+
+        for (i = 0; i < view_count; ++i)
+            h = h * 0x9e3779b97f4a7c15ull ^ (uint64_t)(uintptr_t)views[i];
+        ce = &list->allocator->fb_cache[(h ^ (h >> 32)) & (VKD3D_FB_CACHE_SIZE - 1u)];
+        if (ce->framebuffer && ce->render_pass == fb_desc.renderPass
+                && ce->width == fb_desc.width && ce->height == fb_desc.height
+                && ce->layers == fb_desc.layers && ce->view_count == view_count
+                && (!view_count || !memcmp(ce->views, views, view_count * sizeof(*views))))
+        {
+            list->current_framebuffer = ce->framebuffer;
+            return true;
+        }
+
+        if ((vr = VK_CALL(vkCreateFramebuffer(device->vk_device, &fb_desc, NULL, &vk_framebuffer))) < 0)
+        {
+            WARN("Failed to create Vulkan framebuffer, vr %d.\n", vr);
+            return false;
+        }
+
+        if (!d3d12_command_allocator_add_framebuffer(list->allocator, vk_framebuffer))
+        {
+            WARN("Failed to add framebuffer.\n");
+            VK_CALL(vkDestroyFramebuffer(device->vk_device, vk_framebuffer, NULL));
+            return false;
+        }
+
+        ce->render_pass = fb_desc.renderPass;
+        ce->framebuffer = vk_framebuffer;
+        ce->width = fb_desc.width;
+        ce->height = fb_desc.height;
+        ce->layers = fb_desc.layers;
+        ce->view_count = view_count;
+        if (view_count)
+            memcpy(ce->views, views, view_count * sizeof(*views));
+        list->current_framebuffer = vk_framebuffer;
+        return true;
     }
-
-    if (!d3d12_command_allocator_add_framebuffer(list->allocator, vk_framebuffer))
-    {
-        WARN("Failed to add framebuffer.\n");
-        VK_CALL(vkDestroyFramebuffer(device->vk_device, vk_framebuffer, NULL));
-        return false;
-    }
-
-    list->current_framebuffer = vk_framebuffer;
-
-    return true;
 }
 
 static bool d3d12_command_list_update_compute_pipeline(struct d3d12_command_list *list)
@@ -3642,12 +3670,13 @@ static void d3d12_command_list_update_descriptor_tables(struct d3d12_command_lis
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
     const struct d3d12_root_signature *rs = bindings->root_signature;
     unsigned int offsets[D3D12_MAX_ROOT_COST];
-    unsigned int i, j;
+    uint64_t mask = rs->descriptor_table_mask;
+    unsigned int j = 0;
 
-    for (i = 0, j = 0; i < ARRAY_SIZE(bindings->descriptor_tables); ++i)
+    while (mask)
     {
-        if (!(rs->descriptor_table_mask & ((uint64_t)1 << i)))
-            continue;
+        unsigned int i = __builtin_ctzll(mask);
+        mask &= mask - 1;
         offsets[j] = d3d12_command_list_bind_descriptor_table(list, bindings, i,
                 cbv_srv_uav_heap, sampler_heap);
         if (bindings->scarlett_descriptor_tables && bindings->guest_descriptor_tables[i])
@@ -7234,8 +7263,6 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(ID3D12GraphicsC
         return;
     }
 
-    d3d12_command_signature_incref(sig_impl);
-
     if (arg_impl)
         arg_buffer_offset += arg_impl->buffer_offset;
     if (count_impl)
@@ -7299,7 +7326,6 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(ID3D12GraphicsC
                 if (!d3d12_command_list_update_compute_state(list))
                 {
                     WARN("Failed to update compute state, ignoring dispatch.\n");
-                    d3d12_command_signature_decref(sig_impl);
                     return;
                 }
 
@@ -7336,8 +7362,6 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(ID3D12GraphicsC
                 break;
         }
     }
-
-    d3d12_command_signature_decref(sig_impl);
 }
 
 static void STDMETHODCALLTYPE d3d12_command_list_AtomicCopyBufferUINT(ID3D12GraphicsCommandList6 *iface,

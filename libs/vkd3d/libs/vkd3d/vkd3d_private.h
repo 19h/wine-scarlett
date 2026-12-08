@@ -1173,6 +1173,7 @@ struct d3d12_graphics_pipeline_state
     const struct d3d12_root_signature *root_signature;
 
     struct list compiled_pipelines;
+    struct vkd3d_compiled_pipeline *fast_pipeline;
 
     bool xfb_enabled;
     bool is_mesh_pipeline;
@@ -1299,6 +1300,16 @@ struct vkd3d_vk_descriptor_pool_array
     size_t capacity, count;
 };
 
+#define VKD3D_FB_CACHE_SIZE 64u
+
+struct vkd3d_fb_cache_entry
+{
+    VkRenderPass render_pass;
+    VkFramebuffer framebuffer;
+    uint32_t width, height, layers, view_count;
+    VkImageView views[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1];
+};
+
 /* ID3D12CommandAllocator */
 struct d3d12_command_allocator
 {
@@ -1321,6 +1332,7 @@ struct d3d12_command_allocator
     VkFramebuffer *framebuffers;
     size_t framebuffers_size;
     size_t framebuffer_count;
+    struct vkd3d_fb_cache_entry fb_cache[VKD3D_FB_CACHE_SIZE];
 
     struct vkd3d_vk_descriptor_pool_array descriptor_pools[VKD3D_SHADER_DESCRIPTOR_TYPE_COUNT];
     unsigned int vk_pool_sizes[VKD3D_SHADER_DESCRIPTOR_TYPE_COUNT];

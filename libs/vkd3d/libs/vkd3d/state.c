@@ -4233,6 +4233,7 @@ static HRESULT d3d12_pipeline_state_init_graphics(struct d3d12_pipeline_state *s
     graphics->root_signature = root_signature;
 
     list_init(&graphics->compiled_pipelines);
+    graphics->fast_pipeline = NULL;
 
     if (FAILED(hr = vkd3d_private_store_init(&state->private_store)))
         goto fail;
@@ -4437,9 +4438,16 @@ static VkPipeline d3d12_pipeline_state_find_compiled_pipeline(const struct d3d12
     const struct d3d12_graphics_pipeline_state *graphics = &state->u.graphics;
     struct d3d12_device *device = state->device;
     VkPipeline vk_pipeline = VK_NULL_HANDLE;
-    struct vkd3d_compiled_pipeline *current;
+    struct vkd3d_compiled_pipeline *current, *fast;
 
     *vk_render_pass = VK_NULL_HANDLE;
+
+    fast = __atomic_load_n(&graphics->fast_pipeline, __ATOMIC_ACQUIRE);
+    if (fast && !memcmp(&fast->key, key, sizeof(*key)))
+    {
+        *vk_render_pass = fast->vk_render_pass;
+        return fast->vk_pipeline;
+    }
 
     vkd3d_mutex_lock(&device->pipeline_cache_mutex);
 
@@ -4485,7 +4493,11 @@ static bool d3d12_pipeline_state_put_pipeline_to_cache(struct d3d12_pipeline_sta
     }
 
     if (compiled_pipeline)
+    {
         list_add_tail(&graphics->compiled_pipelines, &compiled_pipeline->entry);
+        if (!graphics->fast_pipeline)
+            __atomic_store_n(&graphics->fast_pipeline, compiled_pipeline, __ATOMIC_RELEASE);
+    }
 
     vkd3d_mutex_unlock(&device->pipeline_cache_mutex);
     return compiled_pipeline;
@@ -4540,6 +4552,21 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
     use_dynamic_stride = device->vk_info.EXT_extended_dynamic_state
             && device->vk_procs.vkCmdBindVertexBuffers2EXT
             && !graphics->is_mesh_pipeline && graphics->attribute_count > 0;
+
+    /* Lock-free fast path when strides are dynamic or absent (mesh / attribute-less / EDS):
+     * all strides in pipeline_key are 0, so topology + dsv_format uniquely identify the variant. */
+    if (graphics->is_mesh_pipeline || !graphics->attribute_count || use_dynamic_stride)
+    {
+        struct vkd3d_compiled_pipeline *fast = __atomic_load_n(&graphics->fast_pipeline, __ATOMIC_ACQUIRE);
+        D3D12_PRIMITIVE_TOPOLOGY key_topo = graphics->is_mesh_pipeline ? D3D_PRIMITIVE_TOPOLOGY_UNDEFINED : topology;
+        VkFormat key_dsv = graphics->render_pass ? VK_FORMAT_UNDEFINED : dsv_format;
+
+        if (fast && fast->key.topology == key_topo && fast->key.dsv_format == key_dsv)
+        {
+            *vk_render_pass = fast->vk_render_pass;
+            return fast->vk_pipeline;
+        }
+    }
 
     dynamic_desc.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
     dynamic_desc.pNext = NULL;

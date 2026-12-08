@@ -492,6 +492,7 @@ struct spv_ctx
         UINT32 dyn_idx_var;
         UINT32 static_off;
         UINT32 res_id;
+        bool   is_nu;
         struct raw_window_range raw_range;
     } bb_buf_cache[16];
     UINT32 bb_buf_cache_cnt;
@@ -4256,7 +4257,8 @@ static void resolve_buffer_read_source(struct spv_ctx *c, struct buffer_read_sou
             {
                 if (c->bb_buf_cache[ci].eff_kind == (UINT32)eff_kind
                         && c->bb_buf_cache[ci].dyn_idx_var == p->dyn_idx_var
-                        && c->bb_buf_cache[ci].static_off == cache_off)
+                        && c->bb_buf_cache[ci].static_off == cache_off
+                        && c->bb_buf_cache[ci].is_nu == is_nu)
                 {
                     cached = c->bb_buf_cache[ci].res_id;
                     break;
@@ -4287,6 +4289,7 @@ static void resolve_buffer_read_source(struct spv_ctx *c, struct buffer_read_sou
                 c->bb_buf_cache[ci].dyn_idx_var = p->dyn_idx_var;
                 c->bb_buf_cache[ci].static_off = cache_off;
                 c->bb_buf_cache[ci].res_id = heap_idx;
+                c->bb_buf_cache[ci].is_nu = is_nu;
             }
             *source = (struct buffer_read_source){BUFFER_READ_CBV, arr, heap_idx, is_nu};
         }
@@ -4314,6 +4317,7 @@ static void resolve_buffer_read_source(struct spv_ctx *c, struct buffer_read_sou
                     c->bb_buf_cache[ci].dyn_idx_var = p->dyn_idx_var;
                     c->bb_buf_cache[ci].static_off = cache_off;
                     c->bb_buf_cache[ci].res_id = img;
+                    c->bb_buf_cache[ci].is_nu = is_nu;
                 }
             }
             *source = (struct buffer_read_source){BUFFER_READ_UAV, img};
@@ -4342,6 +4346,7 @@ static void resolve_buffer_read_source(struct spv_ctx *c, struct buffer_read_sou
                     c->bb_buf_cache[ci].dyn_idx_var = p->dyn_idx_var;
                     c->bb_buf_cache[ci].static_off = cache_off;
                     c->bb_buf_cache[ci].res_id = img;
+                    c->bb_buf_cache[ci].is_nu = is_nu;
                 }
             }
             *source = (struct buffer_read_source){BUFFER_READ_SRV, img};
@@ -5827,6 +5832,7 @@ static void emit_buffer_write_dwords(struct spv_ctx *c, UINT8 sbase, UINT32 byte
     {
         UINT32 fixed = get_fixed_desc_idx(c, sbase);
         bool is_dyn = p->dyn_idx_var && !fixed;
+        bool is_nu = is_dyn && !cur_sbase_uniform(c);
         bool can_cache = (c->bb_cache_active && p->kind != PROV_DESC_TABLE);
         UINT32 cache_off = is_dyn ? 0u : p->static_offset_descs;
         UINT32 ci;
@@ -5836,7 +5842,8 @@ static void emit_buffer_write_dwords(struct spv_ctx *c, UINT8 sbase, UINT32 byte
             {
                 if (c->bb_buf_cache[ci].eff_kind == (UINT32)PROV_HEAP_UAV
                         && c->bb_buf_cache[ci].dyn_idx_var == p->dyn_idx_var
-                        && c->bb_buf_cache[ci].static_off == cache_off)
+                        && c->bb_buf_cache[ci].static_off == cache_off
+                        && c->bb_buf_cache[ci].is_nu == is_nu)
                 {
                     img = c->bb_buf_cache[ci].res_id;
                     break;
@@ -5846,7 +5853,6 @@ static void emit_buffer_write_dwords(struct spv_ctx *c, UINT8 sbase, UINT32 byte
         if (!img)
         {
             UINT32 arr, ptr, heap_idx;
-            bool is_nu = is_dyn && !cur_sbase_uniform(c);
             if (p->kind == PROV_DESC_TABLE)
             {
                 heap_idx = table_slot_to_host(c, p->pc_table_idx, p->static_offset_descs, count > 1);
@@ -5874,6 +5880,7 @@ static void emit_buffer_write_dwords(struct spv_ctx *c, UINT8 sbase, UINT32 byte
                 c->bb_buf_cache[ci].dyn_idx_var = p->dyn_idx_var;
                 c->bb_buf_cache[ci].static_off = cache_off;
                 c->bb_buf_cache[ci].res_id = img;
+                c->bb_buf_cache[ci].is_nu = is_nu;
             }
         }
     }
@@ -9664,34 +9671,34 @@ static void lds_load_u64(struct spv_ctx *c, UINT32 byte_addr, UINT32 *lo, UINT32
 {
     UINT32 dw = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, byte_addr, const_u32(c, 2));
     UINT32 hi_dw = emit_binop(c, SpvOpIAdd, c->t_u32, dw, const_u32(c, 1));
+    UINT32 lim = const_u32(c, c->lds_dwords ? c->lds_dwords - 1u : 0u);
 
-    /* Same u32 words ds_read_b32 loads. A separate uint64 array stays zero there. */
-    *lo = lds_load_word(c, dw);
-    *hi = lds_load_word(c, hi_dw);
+    /* Same u32 words ds_read_b32 loads. Clamp OOB addresses like lds_read_dw. */
+    *lo = lds_load_word(c, emit_glsl2(c, GLSLstd450UMin, c->t_u32, dw, lim));
+    *hi = lds_load_word(c, emit_glsl2(c, GLSLstd450UMin, c->t_u32, hi_dw, lim));
 }
 
 static void lds_store_u64(struct spv_ctx *c, UINT32 byte_addr, UINT32 lo, UINT32 hi)
 {
+    UINT32 dw = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, byte_addr, const_u32(c, 2));
+    UINT32 hi_dw = emit_binop(c, SpvOpIAdd, c->t_u32, dw, const_u32(c, 1));
     UINT32 ex = load_exec_bool(c);
+    UINT32 in_b = emit_binop(c, SpvOpULessThan, c->t_bool, hi_dw, const_u32(c, c->lds_dwords));
+    UINT32 cond = emit_binop(c, SpvOpLogicalAnd, c->t_bool, ex, in_b);
     UINT32 yes = alloc_id(c), end = alloc_id(c);
 
-    /* Inactive lanes keep the previous LDS word, same as lds_write_dw. */
+    /* Inactive or OOB lanes keep the previous LDS word, same as lds_write_dw. */
     spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
     spv_put(&c->sec_body, end);
     spv_put(&c->sec_body, SpvSelectionControlMaskNone);
     spv_op(&c->sec_body, SpvOpBranchConditional, 4);
-    spv_put(&c->sec_body, ex);
+    spv_put(&c->sec_body, cond);
     spv_put(&c->sec_body, yes);
     spv_put(&c->sec_body, end);
     spv_op(&c->sec_body, SpvOpLabel, 2);
     spv_put(&c->sec_body, yes);
-    {
-        UINT32 dw = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, byte_addr, const_u32(c, 2));
-        UINT32 hi_dw = emit_binop(c, SpvOpIAdd, c->t_u32, dw, const_u32(c, 1));
-
-        lds_store_word(c, dw, lo);
-        lds_store_word(c, hi_dw, hi);
-    }
+    lds_store_word(c, dw, lo);
+    lds_store_word(c, hi_dw, hi);
     spv_op(&c->sec_body, SpvOpBranch, 2);
     spv_put(&c->sec_body, end);
     spv_op(&c->sec_body, SpvOpLabel, 2);
@@ -10492,7 +10499,8 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
             UINT32 sh32 = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, sh, const_u32(c, 31));
             UINT32 is_big = emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, sh, const_u32(c, 32));
             UINT32 is_zero = emit_binop(c, SpvOpIEqual, c->t_bool, sh32, const_u32(c, 0));
-            UINT32 inv = emit_binop(c, SpvOpISub, c->t_u32, const_u32(c, 32), sh32);
+            UINT32 inv = emit_binop(c, SpvOpBitwiseAnd, c->t_u32,
+                    emit_binop(c, SpvOpISub, c->t_u32, const_u32(c, 32), sh32), const_u32(c, 31));
             UINT32 lo_s = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, a, sh32);
             UINT32 hi_s = emit_triop(c, SpvOpSelect, c->t_u32, is_zero, hi,
                     emit_binop(c, SpvOpBitwiseOr, c->t_u32,
@@ -10518,7 +10526,8 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
             UINT32 sh32 = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, sh, const_u32(c, 31));
             UINT32 is_big = emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, sh, const_u32(c, 32));
             UINT32 is_zero = emit_binop(c, SpvOpIEqual, c->t_bool, sh32, const_u32(c, 0));
-            UINT32 inv = emit_binop(c, SpvOpISub, c->t_u32, const_u32(c, 32), sh32);
+            UINT32 inv = emit_binop(c, SpvOpBitwiseAnd, c->t_u32,
+                    emit_binop(c, SpvOpISub, c->t_u32, const_u32(c, 32), sh32), const_u32(c, 31));
             UINT32 hi_s = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, hi, sh32);
             UINT32 lo_s = emit_triop(c, SpvOpSelect, c->t_u32, is_zero, a,
                     emit_binop(c, SpvOpBitwiseOr, c->t_u32,
@@ -10545,7 +10554,8 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
             UINT32 sh32 = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, sh, const_u32(c, 31));
             UINT32 is_big = emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, sh, const_u32(c, 32));
             UINT32 is_zero = emit_binop(c, SpvOpIEqual, c->t_bool, sh32, const_u32(c, 0));
-            UINT32 inv = emit_binop(c, SpvOpISub, c->t_u32, const_u32(c, 32), sh32);
+            UINT32 inv = emit_binop(c, SpvOpBitwiseAnd, c->t_u32,
+                    emit_binop(c, SpvOpISub, c->t_u32, const_u32(c, 32), sh32), const_u32(c, 31));
             UINT32 hi_s = emit_bitcast(c, c->t_u32, emit_binop(c, SpvOpShiftRightArithmetic, c->t_i32,
                     emit_bitcast(c, c->t_i32, hi), sh32));
             UINT32 sign = emit_bitcast(c, c->t_u32, emit_binop(c, SpvOpShiftRightArithmetic, c->t_i32,
@@ -13956,7 +13966,15 @@ static UINT32 emit_exec_buffer_run(struct spv_ctx *c, const struct xs_gfx10_inst
     spv_op(&c->sec_body, SpvOpLabel, 2);
     spv_put(&c->sec_body, active);
     c->bb_exec_b[0] = c->c_true;
-    for (i = 0; i < end; ) i += emit_inst_one(c, &in[i], end - i);
+    {
+        UINT8 saved_flags = c->cur_inst_flags;
+        for (i = 0; i < end; )
+        {
+            if (i > 0u) c->cur_inst_flags = XS_LIVE_SCC | XS_LIVE_VCC | XS_LIVE_DST | XS_LIVE_OLD_DST;
+            i += emit_inst_one(c, &in[i], end - i);
+        }
+        c->cur_inst_flags = saved_flags;
+    }
     for (i = 0; i < MAX_VGPRS; ++i)
         if (types[i]) after[i] = types[i] == c->t_u32 ? rd_v_u32(c, i) : rd_v_f32(c, i);
     /* A buffer helper can emit its own control flow. End the active
@@ -14304,13 +14322,30 @@ static UINT32 emit_inst(struct spv_ctx *c, const struct xs_gfx10_inst *in, UINT3
         if (run_twice)
         {
             UINT64 saved_vcode[4], saved_vint[4];
+            UINT32 saved_vval[MAX_VGPRS];
+            bool is_ds_write = (in->enc == GFX10_ENC_DS
+                    && !(in->op >= 0x35u && in->op <= 0x3cu)
+                    && !(in->op >= 0x76u && in->op <= 0x78u)
+                    && !(in->op >= 0xa4u && in->op <= 0xa7u)
+                    && in->op != 0xb3u && in->op != 0xfeu && in->op != 0xffu);
             memcpy(saved_vcode, c->v_code_pc, sizeof(saved_vcode));
             memcpy(saved_vint, c->v_int_packed, sizeof(saved_vint));
+            memcpy(saved_vval, c->v_val_id, sizeof(saved_vval));
             c->w64_half = 0; emit_inst_one(c, in, 1);
             memcpy(c->v_code_pc, saved_vcode, sizeof(saved_vcode));
             memcpy(c->v_int_packed, saved_vint, sizeof(saved_vint));
+            memcpy(c->v_val_id, saved_vval, sizeof(saved_vval));
             c->w64_half = 1; emit_inst_one(c, in, 1);
             c->w64_half = 0;
+            if (is_ds_write)
+            {
+                /* Reconverge folded Wave64 subgroup and make LDS writes visible across both
+                 * halves on SM 8.9 ITS even when Xbox compiler elided s_barrier. */
+                spv_op(&c->sec_body, SpvOpControlBarrier, 4);
+                spv_put(&c->sec_body, const_u32(c, SpvScopeSubgroup));
+                spv_put(&c->sec_body, const_u32(c, SpvScopeWorkgroup));
+                spv_put(&c->sec_body, const_u32(c, SpvMemorySemanticsWorkgroupMemoryMask | SpvMemorySemanticsAcquireReleaseMask));
+            }
             return 1;
         }
     }
@@ -16955,7 +16990,8 @@ static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
                 else
                 {
                     UINT32 step, counter = cfg_direct_latch_counter(c, cfg, L, R, &step);
-                    if (counter < MAX_SGPRS)
+                    UINT64 abs_step = (step <= 65536u) ? (UINT64)step : (UINT64)(0u - step);
+                    if (counter < MAX_SGPRS && (UINT64)pass_cap * abs_step < (1ull << 32))
                     {
                         emit_cfg_direct_latch(c, cfg, L, R, counter, pass_cap * step, false);
                         cur = R + 1u;
@@ -17334,13 +17370,15 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
             c->track_lds_alignment = true;
         if (in->dst == GFX10_OP_EXEC_LO || in->dst == GFX10_OP_EXEC_HI
                 || in->sdst == GFX10_OP_EXEC_LO || in->sdst == GFX10_OP_EXEC_HI
-                || (in->enc == GFX10_ENC_SOP1 && in->op >= 0x1cu && in->op <= 0x3fu)
+                || (in->enc == GFX10_ENC_SOP1 && in->op >= 0x1cu && in->op <= 0x47u)
                 || (in->enc == GFX10_ENC_VOPC && (in->op & 0x10u) != 0)
                 || (in->enc == GFX10_ENC_VOP3 && in->op < 0x100u && (in->op & 0x10u) != 0))
             c->ever_modifies_exec = true;
         if (prog->stage == XS_STAGE_CS && !prog->wave32)
         {
             if ((!c->opt_w64_smart && c->is_multi_block)
+                    || prog->lds_bytes > 0 /* 8x8 Wave64 relies on lockstep wave-sync LDS without s_barrier */
+                    || (prog->cs_rsrc2 & (1u << 10)) /* TG_SIZE_EN: wave-id / num_waves assumes 64 lanes/wave */
                     || (in->enc == GFX10_ENC_SOPP && (in->op == 0x0au || (c->opt_w64_smart && in->op >= 0x06u && in->op <= 0x09u))) /* s_barrier / vcc/exec branches */
                     || in->dpp_mode != 0
                     || (in->enc == GFX10_ENC_VOPC && (in->op & 0x10u)) /* v_cmpx */
@@ -17348,9 +17386,12 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
                     || (in->enc == GFX10_ENC_VOP3 && (in->op == 0x182u || in->op == 0x360u || in->op == 0x361u
                             || in->op == 0x365u || in->op == 0x366u || in->op == 0x377u || in->op == 0x378u
                             || (in->op < 0x100u && (in->op & 0x10u))))
-                    || (in->enc == GFX10_ENC_DS && in->op == 0xb3u) /* ds_bpermute_b32 */
-                    || (in->enc == GFX10_ENC_SOP1 && (in->op == 0x05u || in->op == 0x07u || in->op == 0x10u
-                            || in->op == 0x14u || in->op == 0x16u || (in->op >= 0x24u && in->op <= 0x2bu)
+                    || in->enc == GFX10_ENC_DS /* LDS / ds_bpermute / ds_swizzle */
+                    || (in->enc == GFX10_ENC_SOP1 && (in->op == 0x04u || in->op == 0x06u || in->op == 0x08u
+                            || in->op == 0x0au || in->op == 0x0cu || in->op == 0x0eu || in->op == 0x10u
+                            || in->op == 0x12u || in->op == 0x14u || in->op == 0x16u
+                            || in->op == 0x1cu || in->op == 0x1eu
+                            || (in->op >= 0x24u && in->op <= 0x2bu)
                             || (in->op >= 0x37u && in->op <= 0x3au)))
                     || (in->enc == GFX10_ENC_SOP2 && (in->op == 0x0bu || (in->op >= 0x0fu && in->op <= 0x1du && (in->op & 1u))
                             || in->op == 0x1fu || in->op == 0x21u || in->op == 0x23u || in->op == 0x25u))

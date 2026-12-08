@@ -314,7 +314,7 @@ HRESULT xs_fence_create(struct xs_device *dev, UINT64 init_val, D3D12_FENCE_FLAG
  * ID3D12CommandAllocator (10-slot Scarlett Monolithic Table)
  * ============================================================================ */
 
-#define XS_INDIRECT_UPLOAD_SIZE (16u * 1024u)
+#define XS_INDIRECT_UPLOAD_SIZE (128u * 1024u)
 
 /* Closed lists and their replay keep using these pages until the allocator
  * is reset. Resetting a command list alone cannot reclaim its uploads. */
@@ -328,8 +328,20 @@ void *xs_cmd_alloc_indirect_upload(struct xs_cmd_alloc *alloc, UINT size, UINT p
     if (!page || offset + size > page->size)
     {
         struct xs_indirect_upload **next = page ? &page->next : &alloc->indirect_uploads;
+        struct xs_indirect_upload **cand = next;
 
-        if (!*next || (*next)->size < size)
+        /* Scan forward through this allocator's own remaining pages before
+         * creating a new committed resource (avoids per-frame vkAllocateMemory). */
+        while (*cand && (*cand)->size < size)
+            cand = &(*cand)->next;
+        if (*cand && cand != next)
+        {
+            struct xs_indirect_upload *found = *cand;
+            *cand = found->next;
+            found->next = *next;
+            *next = found;
+        }
+        if (!*next)
         {
             const D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_UPLOAD, .CreationNodeMask = 1, .VisibleNodeMask = 1};
             const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,

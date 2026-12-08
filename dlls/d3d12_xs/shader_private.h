@@ -346,6 +346,40 @@ struct xs_gfx10_inst
 /* Decode a single instruction at code[pc] (returns number of dwords consumed, >= 1) */
 UINT32 xs_gfx10_decode(const UINT32 *code, UINT32 code_dwords, UINT32 pc, struct xs_gfx10_inst *out);
 
+/* Machine-level dataflow analysis results over decoded GFX10.3 instructions */
+#define XS_LIVE_SCC           0x01u
+#define XS_LIVE_VCC           0x02u
+#define XS_LIVE_DST           0x04u
+#define XS_LIVE_OLD_DST       0x08u
+#define XS_INST_EXEC_ALL      0x10u
+#define XS_INST_SBASE_UNIFORM 0x20u
+#define XS_INST_SSAMP_UNIFORM 0x40u
+
+struct xs_reg_live
+{
+    UINT64 s[2]; /* SGPR 0..105 */
+    UINT64 v[4]; /* VGPR 0..255 */
+    UINT32 spec; /* SCC, VCC_LO/HI, EXEC_LO/HI, M0 */
+};
+
+struct xs_analysis
+{
+    UINT8              *inst_flags;  /* [num_insts] XS_LIVE_* | XS_INST_* */
+    struct xs_reg_live *bb_live_out; /* [num_bbs] registers live on exit from block b */
+    UINT32              num_insts;
+    UINT32              num_bbs;
+    bool                uav_needs_coherent; /* true if barriers, atomics, or glc/slc memory ops exist */
+};
+
+bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx10_inst *insts,
+        UINT32 num_insts, const UINT32 *bb_pcs, const UINT32 *bb_first, const UINT32 *bb_end,
+        UINT32 num_bbs, bool cs_mask_mode, bool exec_init_partial, bool ever_modifies_exec,
+        bool allow_uniform_desc, struct xs_analysis *out);
+void xs_analysis_free(struct xs_analysis *a);
+
+/* Pure-C in-tree SPIR-V SSA optimizer (Phase 5: mem2reg, GVN/CSE, facts, LICM, DCE, compaction) */
+bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout);
+
 /* ============================================================================
  * SPIR-V 1.6 Emitter & Persistent Shader Cache
  * ============================================================================ */

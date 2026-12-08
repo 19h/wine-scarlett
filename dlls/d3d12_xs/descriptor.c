@@ -4230,7 +4230,7 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
             && h->host_num_descs == XS_DESC_HEAP_HOST_MAX)
     {
         const char *option = XS_GETENV("XS_LOCAL_DESC_METADATA");
-        bool try_local = option && !strcmp(option, "1");
+        bool try_local = !(option && !strcmp(option, "0"));
         UINT32 metadata_elems = dev->create_raw_window_srv ? XS_DESC_RAW_RANGE_ELEMS : XS_DESC_STRIDE_ELEMS;
         bool local;
         D3D12_RESOURCE_DESC rd = {0};
@@ -4243,7 +4243,8 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
         rd.SampleDesc.Count = 1;
         rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         /* Lookup results feed subsequent shader resource loads. Keep this table
-         * near the GPU while retaining in-place publication by the CPU. */
+         * near the GPU (ReBAR VRAM) while retaining in-place publication by the CPU,
+         * with automatic fallback to system UPLOAD memory if unavailable. */
         local = try_local && xs_create_shader_upload(dev, &rd, true, &h->stride_buf, &mapped);
         if (local || xs_create_shader_upload(dev, &rd, false, &h->stride_buf, &mapped))
         {
@@ -4251,8 +4252,10 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
             D3D12_CPU_DESCRIPTOR_HANDLE shdst;
             UINT32 si;
             h->stride_ptr = mapped;
-            if (try_local)
+            if (option)
                 WARN("Shader descriptor metadata uses %s memory.\n", local ? "CPU-mapped device-local" : "system");
+            else
+                TRACE("Shader descriptor metadata uses %s memory.\n", local ? "CPU-mapped device-local" : "system");
             for (si = 0; si < XS_DESC_STRIDE_SLOT; ++si)
                 h->stride_ptr[si] = 4u;
             for (si = 0; si < XS_DESC_MAX_XBOX_PAGES; ++si)

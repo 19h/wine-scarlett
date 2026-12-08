@@ -3316,7 +3316,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
     UINT64 generation = ReadAcquire64(&dev->va_index.change);
     UINT32 n = end - idx, start = idx - first;
     UINT32 xpage = idx >> XS_DESC_PAGE_SHIFT, host_page = xpage, pool_generation = 1;
-    bool paged = h->ring_pt && idx >= XS_DESC_RING_BASE, remapped = false;
+    bool paged = h->ring_pt && idx >= XS_DESC_RING_BASE, remapped = false, any_scanned = false;
     UINT32 i, host_first;
     static int skip_unmapped = -1;
 
@@ -3394,6 +3394,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
                 enum xs_desc_watch_state state;
 
                 todo &= todo - 1;
+                any_scanned = true;
                 state = xs_desc_scan_slot_locked(dev, h, first + slot, records[slot], generation,
                         true, host_first + slot, pool_generation);
                 page->accepted[w] &= ~bit;
@@ -3434,6 +3435,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
             }
             if (!(page->accepted[word] & bit) || memcmp(records[i], page->records[slot], sizeof(records[0])))
             {
+                any_scanned = true;
                 state = xs_desc_scan_slot_locked(dev, h, idx + i, records[i], generation, true, host_first + i, pool_generation);
                 page->accepted[word] &= ~bit;
                 page->mapped[word] &= ~bit;
@@ -3453,7 +3455,9 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
     }
 
     /* Resource registration and page assignment use their own locks.
-     * Revisit any view whose backing changed during the comparison. */
+     * Revisit any view whose backing changed during the comparison.
+     * When zero slots were scanned, no lock-dropped translation occurred. */
+    if (!any_scanned) return;
     remapped = false;
     if (paged && (page->mapped[0] || page->mapped[1]))
     {

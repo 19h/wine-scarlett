@@ -1991,7 +1991,7 @@ static ULONGLONG xs_coalesce_ms(void)
     if (ms < 0)
     {
         const char *e = XS_GETENV("XS_COALESCE_MS");
-        ms = e ? atoi(e) : 16;
+        ms = e ? atoi(e) : 4;
         if (ms < 0) ms = 0;
     }
     return (ULONGLONG)ms;

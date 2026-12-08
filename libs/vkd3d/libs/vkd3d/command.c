@@ -7954,10 +7954,7 @@ static HRESULT vkd3d_dispatch_buffer_upload_format(ID3D12GraphicsCommandList *if
     {
         D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_PARAMETER_TYPE_SRV,
     };
-    const VkMemoryBarrier before = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
-            VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
-    const VkMemoryBarrier after = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
-            VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+    VkBufferMemoryBarrier before, after;
     const struct d3d12_root_signature *signature;
     const struct d3d12_pipeline_state *state;
     const struct vkd3d_vk_device_procs *vk_procs;
@@ -8018,16 +8015,32 @@ static HRESULT vkd3d_dispatch_buffer_upload_format(ID3D12GraphicsCommandList *if
         return E_FAIL;
     for (i = 0; i < ARRAY_SIZE(types); ++i)
         d3d12_command_list_track_resource_usage(list, resources[i]);
-    /* A preceding upload or alias may have used transfer or shader writes.
-     * Publish the dispatch before subsequent copies and guest consumers. */
-    VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &before, 0, NULL, 0, NULL));
+    /* Scope upload scatter synchronization to the destination buffer instead of
+     * stalling all unrelated GPU work across the queue. */
+    before.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    before.pNext = NULL;
+    before.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    before.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    before.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    before.buffer = resources[1]->u.vk_buffer;
+    before.offset = resources[1]->buffer_offset + ranges[1].offset;
+    before.size = ranges[1].size;
+    after = before;
+    after.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    after.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT
+            | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer,
+            VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+            | ((list->vk_queue_flags & VK_QUEUE_GRAPHICS_BIT) ? VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT : 0),
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 1, &before, 0, NULL));
     ID3D12GraphicsCommandList_SetComputeRoot32BitConstant(iface, 0, blocks, 0);
     VK_CALL(vkCmdPushDescriptorSetKHR(list->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
             signature->vk_pipeline_layout, 0, ARRAY_SIZE(writes), writes));
     VK_CALL(vkCmdDispatch(list->vk_command_buffer, (blocks - 1) / blocks_per_group + 1, 1, 1));
     VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &after, 0, NULL, 0, NULL));
+            VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0, 0, NULL, 1, &after, 0, NULL));
     return S_OK;
 }
 

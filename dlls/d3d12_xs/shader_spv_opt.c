@@ -2306,6 +2306,252 @@ fail:
 }
 
 /* ============================================================================
+ * Pass 2b: Block-Local Store-to-Load Forwarding & Dead-Store Elimination
+ *
+ * Used for massive CFGs (>4096 reachable BBs, e.g. 20k-32k-BB megakernels)
+ * where full multi-block mem2reg would insert 36k-90k OpPhis. Strictly
+ * intra-block: inserts zero OpPhis and extends zero SSA live ranges across
+ * basic blocks, while forwarding every intra-block load of VGPR/SGPR/EXEC/VCC
+ * Function variables, deleting overwritten/redundant stores, and removing
+ * globally store-only dead Function variables.
+ * ============================================================================ */
+
+static bool fn_local_mem2reg(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
+{
+    UINT32 n = fn->bb_cnt, b, i, var_cnt = 0, promo_cnt = 0;
+    INT32 *id_to_var = NULL;
+    struct m2r_var *vars = NULL;
+    UINT32 var_cap = 0;
+    UINT32 *cur_val = NULL;
+    INT32 *last_store = NULL;
+    UINT32 *rep = NULL, rep_cap = m->id_cap;
+
+    if (n == 0 || fn->rpo_cnt == 0) return true;
+
+    /* 1. Collect Function-scope scalar/vector OpVariable candidates in bb 0 */
+    {
+        INT32 ii;
+        for (ii = fn->bbs[0].first; ii >= 0; ii = fn->insts[ii].next)
+        {
+            const UINT32 *w = m->wp.data + fn->insts[ii].w_off;
+            UINT32 vtid = 0;
+            if (fn->insts[ii].op != OP_Variable) break;
+            if (fn->insts[ii].wc >= 4 && w[3] == SC_Function && is_promotable_pointee_type(m, w[1], &vtid))
+            {
+                struct m2r_var *v;
+                if (var_cnt >= var_cap)
+                {
+                    UINT32 nc = var_cap ? var_cap * 2u : 64u;
+                    struct m2r_var *nv = vars ? HeapReAlloc(GetProcessHeap(), 0, vars, nc * sizeof(*nv))
+                                              : HeapAlloc(GetProcessHeap(), 0, nc * sizeof(*nv));
+                    if (!nv) goto fail;
+                    vars = nv;
+                    var_cap = nc;
+                }
+                v = &vars[var_cnt++];
+                v->var_id = w[2];
+                v->val_type = vtid;
+                v->init_id = (fn->insts[ii].wc >= 5) ? w[4] : 0;
+                v->var_inst = ii;
+                v->load_cnt = 0;
+                v->store_cnt = 0;
+                v->single_bb = UINT32_MAX - 1u;
+                v->promotable = true;
+            }
+        }
+    }
+    if (var_cnt == 0) return true;
+
+    id_to_var = HeapAlloc(GetProcessHeap(), 0, m->id_cap * sizeof(INT32));
+    if (!id_to_var) goto fail;
+    memset(id_to_var, 0xff, m->id_cap * sizeof(INT32));
+    for (i = 0; i < var_cnt; ++i)
+        if (vars[i].var_id < m->id_cap) id_to_var[vars[i].var_id] = (INT32)i;
+
+    /* 2. Verify every use of each candidate variable is plain Load/Store */
+    for (i = 0; i < fn->rpo_cnt; ++i)
+    {
+        UINT32 bi = fn->rpo[i];
+        INT32 ii;
+        for (ii = fn->bbs[bi].first; ii >= 0; ii = fn->insts[ii].next)
+        {
+            const UINT32 *w = m->wp.data + fn->insts[ii].w_off;
+            UINT16 op = fn->insts[ii].op;
+            UINT32 wc = fn->insts[ii].wc;
+            if (op == OP_Load && wc == 4 && w[3] < m->id_cap && id_to_var[w[3]] >= 0)
+            {
+                struct m2r_var *v = &vars[id_to_var[w[3]]];
+                if (w[2] < m->id_cap && (m->id_flags[w[2]] & (IDF_NOCONTRACT | IDF_OTHER_DECOR)))
+                    v->promotable = false;
+                v->load_cnt++;
+            }
+            else if (op == OP_Store && wc == 3 && w[1] < m->id_cap && id_to_var[w[1]] >= 0)
+            {
+                vars[id_to_var[w[1]]].store_cnt++;
+                if (w[2] < m->id_cap && id_to_var[w[2]] >= 0)
+                    vars[id_to_var[w[2]]].promotable = false;
+            }
+            else
+            {
+                UINT32 k;
+                for (k = 1; k < wc; ++k)
+                {
+                    if (is_id_operand(w, wc, k, false) && w[k] < m->id_cap && id_to_var[w[k]] >= 0)
+                        vars[id_to_var[w[k]]].promotable = false;
+                }
+            }
+        }
+    }
+
+    for (i = 0; i < var_cnt; ++i)
+    {
+        if (vars[i].promotable) promo_cnt++;
+        else if (vars[i].var_id < m->id_cap) id_to_var[vars[i].var_id] = -1;
+    }
+    if (promo_cnt == 0) goto cleanup_ok;
+
+    cur_val    = HeapAlloc(GetProcessHeap(), 0, var_cnt * sizeof(UINT32));
+    last_store = HeapAlloc(GetProcessHeap(), 0, var_cnt * sizeof(INT32));
+    rep        = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, rep_cap * sizeof(UINT32));
+    if (!cur_val || !last_store || !rep) goto fail;
+
+    /* 3. Strictly intra-block forwarding & dead-store elimination */
+    for (b = 0; b < fn->rpo_cnt; ++b)
+    {
+        UINT32 bi = fn->rpo[b];
+        INT32 ii, nxt;
+        memset(cur_val, 0, var_cnt * sizeof(UINT32));
+        memset(last_store, 0xff, var_cnt * sizeof(INT32));
+        /* At entry block bb 0, variables start at their initializer */
+        if (bi == 0)
+        {
+            for (i = 0; i < var_cnt; ++i)
+                if (vars[i].promotable && vars[i].init_id)
+                    cur_val[i] = vars[i].init_id;
+        }
+        for (ii = fn->bbs[bi].first; ii >= 0; ii = nxt)
+        {
+            UINT32 *w = m->wp.data + fn->insts[ii].w_off;
+            UINT16 op = fn->insts[ii].op;
+            UINT32 wc = fn->insts[ii].wc, k;
+            nxt = fn->insts[ii].next;
+
+            if (op == OP_Phi) continue;
+
+            for (k = 1; k < wc; ++k)
+            {
+                if (is_id_operand(w, wc, k, false) && w[k] < rep_cap && rep[w[k]])
+                {
+                    UINT32 nv = resolve_rep(rep, rep_cap, w[k]);
+                    if (nv != w[k]) { w[k] = nv; *changed_out = true; }
+                }
+            }
+
+            if (op == OP_Load && wc == 4 && w[3] < m->id_cap && id_to_var[w[3]] >= 0)
+            {
+                UINT32 vi = (UINT32)id_to_var[w[3]];
+                UINT32 lid = w[2];
+                if (vars[vi].store_cnt == 0 && vars[vi].init_id)
+                {
+                    if (lid < rep_cap) rep[lid] = vars[vi].init_id;
+                    propagate_decor_on_replace(m, lid, vars[vi].init_id);
+                    fn->insts[ii].dead = 1;
+                    bb_unlink_inst(fn, ii);
+                    *changed_out = true;
+                }
+                else if (cur_val[vi])
+                {
+                    UINT32 nv = resolve_rep(rep, rep_cap, cur_val[vi]);
+                    if (lid < rep_cap) rep[lid] = nv;
+                    propagate_decor_on_replace(m, lid, nv);
+                    fn->insts[ii].dead = 1;
+                    bb_unlink_inst(fn, ii);
+                    *changed_out = true;
+                }
+                else
+                {
+                    cur_val[vi] = lid;
+                }
+            }
+            else if (op == OP_Store && wc == 3 && w[1] < m->id_cap && id_to_var[w[1]] >= 0)
+            {
+                UINT32 vi = (UINT32)id_to_var[w[1]];
+                UINT32 val = (w[2] < rep_cap && rep[w[2]]) ? resolve_rep(rep, rep_cap, w[2]) : w[2];
+                if (vars[vi].load_cnt == 0)
+                {
+                    fn->insts[ii].dead = 1;
+                    bb_unlink_inst(fn, ii);
+                    *changed_out = true;
+                    continue;
+                }
+                if (cur_val[vi] == val)
+                {
+                    /* Storing back the exact value already in this variable in this BB */
+                    fn->insts[ii].dead = 1;
+                    bb_unlink_inst(fn, ii);
+                    *changed_out = true;
+                    continue;
+                }
+                if (last_store[vi] >= 0)
+                {
+                    fn->insts[last_store[vi]].dead = 1;
+                    bb_unlink_inst(fn, last_store[vi]);
+                    *changed_out = true;
+                }
+                cur_val[vi] = val;
+                last_store[vi] = ii;
+            }
+        }
+    }
+
+    /* 4. Delete globally dead (load_cnt == 0 or store_cnt == 0 with init) variables */
+    for (i = 0; i < var_cnt; ++i)
+    {
+        if (vars[i].promotable && (vars[i].load_cnt == 0 || (vars[i].store_cnt == 0 && vars[i].init_id)))
+        {
+            fn->insts[vars[i].var_inst].dead = 1;
+            bb_unlink_inst(fn, vars[i].var_inst);
+            *changed_out = true;
+        }
+    }
+
+    /* 5. Remap any OpPhi operands referencing forwarded loads */
+    for (b = 0; b < fn->rpo_cnt; ++b)
+    {
+        UINT32 bi = fn->rpo[b];
+        INT32 ii;
+        for (ii = fn->bbs[bi].first; ii >= 0; ii = fn->insts[ii].next)
+        {
+            UINT32 *w = m->wp.data + fn->insts[ii].w_off;
+            UINT32 wc = fn->insts[ii].wc, k;
+            if (fn->insts[ii].op != OP_Phi) break;
+            for (k = 3; k < wc; k += 2)
+                if (w[k] < rep_cap && rep[w[k]])
+                {
+                    UINT32 nv = resolve_rep(rep, rep_cap, w[k]);
+                    if (nv != w[k]) { w[k] = nv; *changed_out = true; }
+                }
+        }
+    }
+
+cleanup_ok:
+    HeapFree(GetProcessHeap(), 0, id_to_var);
+    HeapFree(GetProcessHeap(), 0, vars);
+    HeapFree(GetProcessHeap(), 0, cur_val);
+    HeapFree(GetProcessHeap(), 0, last_store);
+    HeapFree(GetProcessHeap(), 0, rep);
+    return true;
+
+fail:
+    HeapFree(GetProcessHeap(), 0, id_to_var);
+    HeapFree(GetProcessHeap(), 0, vars);
+    HeapFree(GetProcessHeap(), 0, cur_val);
+    HeapFree(GetProcessHeap(), 0, last_store);
+    HeapFree(GetProcessHeap(), 0, rep);
+    return false;
+}
+
+/* ============================================================================
  * Pass 3 & 4: Exact Simplification + Scoped Dom-Tree GVN/CSE + Branch Facts
  * ============================================================================ */
 
@@ -3085,7 +3331,7 @@ static bool inst_gvn_equal(const struct spv_mod *m, const struct opt_inst *a, co
     return true;
 }
 
-static bool fn_gvn_facts_simplify(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
+static bool fn_gvn_facts_simplify(struct spv_mod *m, struct opt_fn *fn, bool local_only, bool *changed_out)
 {
     UINT32 n = fn->bb_cnt, ht_size = 2048u, ht_mask;
     struct gvn_entry *ht = NULL;
@@ -3099,7 +3345,10 @@ static bool fn_gvn_facts_simplify(struct spv_mod *m, struct opt_fn *fn, bool *ch
 
     if (n == 0 || fn->rpo_cnt == 0) return true;
 
-    while (ht_size < fn->inst_cnt * 2u && ht_size < (1u << 20)) ht_size *= 2u;
+    if (local_only)
+        ht_size = 4096u;
+    else
+        while (ht_size < fn->inst_cnt * 2u && ht_size < (1u << 20)) ht_size *= 2u;
     ht_mask = ht_size - 1u;
 
     ht        = HeapAlloc(GetProcessHeap(), 0, ht_size * sizeof(*ht));
@@ -3286,6 +3535,21 @@ static bool fn_gvn_facts_simplify(struct spv_mod *m, struct opt_fn *fn, bool *ch
                         ht[slot].inst_idx = ii;
                         ht[slot].res_id = rid;
                     }
+                }
+            }
+
+            if (local_only)
+            {
+                UINT32 gm = stk_gmark[sp - 1u], fm = stk_fmark[sp - 1u];
+                while (gundo_cnt > gm)
+                {
+                    gundo_cnt--;
+                    ht[gundo[gundo_cnt].slot] = gundo[gundo_cnt].prev;
+                }
+                while (fundo_cnt > fm)
+                {
+                    fundo_cnt--;
+                    fact_val[fundo[fundo_cnt].id] = fundo[fundo_cnt].prev_fact;
                 }
             }
 
@@ -4387,6 +4651,11 @@ bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout)
             {
                 if (!fn_mem2reg(&m, &m.fns[fi])) { mod_free(&m); return false; }
             }
+            else
+            {
+                bool dummy = false;
+                if (!fn_local_mem2reg(&m, &m.fns[fi], &dummy)) { mod_free(&m); return false; }
+            }
         }
         if (!mod_dce(&m)) { mod_free(&m); return false; }
 
@@ -4397,13 +4666,15 @@ bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout)
             for (fi = 0; fi < m.fn_cnt; ++fi)
             {
                 struct opt_fn *fn = &m.fns[fi];
+                bool giant_fn = (fn->rpo_cnt > max_bb);
                 if (fn->dead) continue;
-                if (fn->rpo_cnt <= max_bb)
+                if (giant_fn && round > 0u)
                 {
-                    if (!fn_gvn_facts_simplify(&m, fn, &any_changed)) { mod_free(&m); return false; }
+                    if (!fn_local_mem2reg(&m, fn, &any_changed)) { mod_free(&m); return false; }
                 }
+                if (!fn_gvn_facts_simplify(&m, fn, giant_fn, &any_changed)) { mod_free(&m); return false; }
                 if (!fn_unwrap_guarded_selects(&m, fn, &any_changed)) { mod_free(&m); return false; }
-                if (round < 2u && fn->rpo_cnt <= max_bb)
+                if (round < 2u && !giant_fn)
                 {
                     if (!fn_licm(&m, fn, &any_changed)) { mod_free(&m); return false; }
                 }

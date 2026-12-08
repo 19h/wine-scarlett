@@ -4230,7 +4230,8 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
             && h->host_num_descs == XS_DESC_HEAP_HOST_MAX)
     {
         const char *option = XS_GETENV("XS_LOCAL_DESC_METADATA");
-        bool try_local = !(option && !strcmp(option, "0"));
+        const char *legacy = XS_GETENV("XS_SPV_LEGACY_EMIT");
+        bool try_local = option ? (strcmp(option, "0") != 0) : !(legacy && !strcmp(legacy, "1"));
         UINT32 metadata_elems = dev->create_raw_window_srv ? XS_DESC_RAW_RANGE_ELEMS : XS_DESC_STRIDE_ELEMS;
         bool local;
         D3D12_RESOURCE_DESC rd = {0};

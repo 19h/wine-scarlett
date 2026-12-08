@@ -27,7 +27,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x58534372u /* Machine dataflow, ReBAR metadata, all-stage wide SRV, and pure-C SPIR-V SSA optimizer. */
+#define SHADER_CACHE_VERSION 0x58534375u /* Post-Phase-7 fixes, granular XS_SPV_* switches, giant-CFG live-range/phi cap. */
 #define MEM_CACHE_BUCKETS    1024u
 #define CACHE_DIR_CHARS (MAX_PATH - (ARRAY_SIZE(L"\\00000000000000000000000000000000.spv") - 1))
 
@@ -109,6 +109,11 @@ static void compute_shader_key(const void *bytecode, SIZE_T size, enum xs_hw_sta
         {
             "XS_SPV_ANA", "XS_SPV_OPT", "XS_UAV_NONCOHERENT", "XS_CUT",
             "XS_LOOP_LIMIT", "XS_SDWA_GENERIC", "XS_MS_W64_VOTE", "XS_MS_SANITIZE_POS",
+            "XS_SPV_LEGACY_EMIT", "XS_SPV_ALL_STAGE_FP16", "XS_SPV_ALL_STAGE_WIDE_SRV",
+            "XS_SPV_CFG_FORWARD", "XS_SPV_DIRECT_LATCH", "XS_SPV_UNCAPPED_LOOPS",
+            "XS_SPV_DL_W64", "XS_SPV_DL_NONCS", "XS_SPV_DL_STEP", "XS_SPV_DL_UNCAPPED",
+            "XS_SPV_W64_SMART", "XS_SPV_HOIST_DESC", "XS_SPV_EMIT_SIMPLIFY",
+            "XS_SPV_OPT_MEM2REG_MAX_BB",
         };
         UINT32 ei;
         for (ei = 0; ei < ARRAY_SIZE(opt_envs); ++ei)

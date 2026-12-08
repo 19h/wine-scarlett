@@ -604,6 +604,7 @@ static ULONG WINAPI xs_cq_Release(struct xs_cmd_queue *q)
             xs_dump_end_collection(q->dev);
             xs_dump_release_targets(q->dev);
         }
+        if (q->dev->present_queue == q) q->dev->present_queue = NULL;
         ReleaseSRWLockExclusive(&q->dev->dump_present_lock);
         EnterCriticalSection(&q->sc_lock);
         if (wait_queue_fence(q->present_fence, q->present_fence_val, q->present_event))
@@ -3071,6 +3072,129 @@ static void xs_pso_overlay_record_locked(struct xs_cmd_queue *q, UINT bb_idx, ID
     ID3D12GraphicsCommandList_CopyTextureRegion(q->present_cl, &dst, XS_OVERLAY_MARGIN, XS_OVERLAY_MARGIN, 0, &src, &box);
 }
 
+/* Record into the reset present list: the title image src into backbuffer bb, the compile strip over it, and the
+ * states back. Closes the list; false if it cannot be closed. */
+static bool record_present_copy_locked(struct xs_cmd_queue *q, UINT bb_idx, ID3D12Resource *bb,
+        struct xs_resource *src, DXGI_FORMAT sc_fmt)
+{
+    D3D12_RESOURCE_STATES orig_src_state = src->current_state;
+    D3D12_RESOURCE_BARRIER barriers[2];
+    UINT nb = 0;
+
+    memset(barriers, 0, sizeof(barriers));
+    barriers[nb].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barriers[nb].Transition.pResource = bb;
+    barriers[nb].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barriers[nb].Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+    barriers[nb].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    nb++;
+    if (orig_src_state != D3D12_RESOURCE_STATE_COPY_SOURCE)
+    {
+        barriers[nb].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barriers[nb].Transition.pResource = src->host_res;
+        barriers[nb].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barriers[nb].Transition.StateBefore = orig_src_state;
+        barriers[nb].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        nb++;
+    }
+    ID3D12GraphicsCommandList_ResourceBarrier(q->present_cl, nb, barriers);
+
+    /* Copy plane 0 into swapchain backbuffer */
+    if (src->desc.Width == q->sc_width && src->desc.Height == q->sc_height && src->desc.SampleDesc.Count <= 1)
+    {
+        ID3D12GraphicsCommandList_CopyResource(q->present_cl, bb, src->host_res);
+    }
+    else
+    {
+        D3D12_TEXTURE_COPY_LOCATION dloc = {0}, sloc = {0};
+        D3D12_BOX box = { 0, 0, 0,
+                (UINT)(src->desc.Width < q->sc_width ? src->desc.Width : q->sc_width),
+                (UINT)(src->desc.Height < q->sc_height ? src->desc.Height : q->sc_height), 1 };
+        dloc.pResource = bb;
+        dloc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        sloc.pResource = src->host_res;
+        sloc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        ID3D12GraphicsCommandList_CopyTextureRegion(q->present_cl, &dloc, 0, 0, 0, &sloc, &box);
+    }
+    if (xs_pso_overlay_enabled()) xs_pso_overlay_record_locked(q, bb_idx, bb, sc_fmt);
+
+    nb = 0;
+    barriers[nb].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barriers[nb].Transition.pResource = bb;
+    barriers[nb].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barriers[nb].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    barriers[nb].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+    nb++;
+    if (orig_src_state != D3D12_RESOURCE_STATE_COPY_SOURCE)
+    {
+        barriers[nb].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barriers[nb].Transition.pResource = src->host_res;
+        barriers[nb].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barriers[nb].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        barriers[nb].Transition.StateAfter = orig_src_state;
+        nb++;
+    }
+    ID3D12GraphicsCommandList_ResourceBarrier(q->present_cl, nb, barriers);
+    return SUCCEEDED(ID3D12GraphicsCommandList_Close(q->present_cl));
+}
+
+/* A title thread is held inside a pipeline wait (xs_pso_wait_lasting) and nothing has been presented for a while:
+ * show the last presented image again with a current compile strip, so the window stays live and the strip moves.
+ * The present counter, frame statistics and title resources are untouched. */
+void xs_device_present_keepalive(struct xs_device *dev)
+{
+    struct xs_present_slot *slot, *last = NULL;
+    struct xs_cmd_queue *q;
+    struct xs_resource *src;
+    UINT i, bb_idx;
+
+    if (!dev || !xs_pso_overlay_enabled()) return;
+    AcquireSRWLockShared(&dev->dump_present_lock);
+    q = dev->present_queue;
+    if (q)
+    {
+        /* xs_cq_Release clears present_queue under this lock after the count reached zero: take a reference only
+         * from a live count */
+        LONG refs;
+        do
+        {
+            if ((refs = q->hdr.m_RefCount) <= 0) break;
+        } while (InterlockedCompareExchange(&q->hdr.m_RefCount, refs + 1, refs) != refs);
+        if (refs <= 0) q = NULL;
+    }
+    ReleaseSRWLockShared(&dev->dump_present_lock);
+    if (!q) return;
+
+    EnterCriticalSection(&q->sc_lock);
+    if (!q->swapchain) goto done;
+    for (i = 0; i < ARRAY_SIZE(q->present_slots); ++i)
+        if (q->present_slots[i].source && (!last || q->present_slots[i].fence_value > last->fence_value))
+            last = &q->present_slots[i];
+    if (!last) goto done;
+    src = last->source;
+    IUnknown_AddRef((IUnknown *)src);
+    bb_idx = IDXGISwapChain3_GetCurrentBackBufferIndex(q->swapchain);
+    if (bb_idx < ARRAY_SIZE(q->present_slots))
+    {
+        slot = &q->present_slots[bb_idx];
+        if ((slot->buffer || SUCCEEDED(IDXGISwapChain3_GetBuffer(q->swapchain, bb_idx,
+                &IID_ID3D12Resource, (void **)&slot->buffer)))
+                && begin_present_copy_locked(q, slot)
+                && record_present_copy_locked(q, bb_idx, slot->buffer, src, q->sc_format))
+        {
+            ID3D12CommandList *cl_ptr = (ID3D12CommandList *)q->present_cl;
+
+            ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, 1, &cl_ptr);
+            IDXGISwapChain3_Present(q->swapchain, 0, 0);
+            mark_present_source_locked(q, slot, src);
+        }
+    }
+    IUnknown_Release((IUnknown *)src);
+done:
+    LeaveCriticalSection(&q->sc_lock);
+    xs_cq_Release(q);
+}
+
 static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
         const D3D12XBOX_PRESENT_PLANE_PARAMETERS *planes, const D3D12XBOX_PRESENT_PARAMETERS *params)
 {
@@ -3083,8 +3207,7 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
     DXGI_FORMAT sc_fmt;
     UINT bb_idx;
     ID3D12Resource *bb;
-    D3D12_RESOURCE_BARRIER barriers[2];
-    UINT nb = 0, sync_interval;
+    UINT sync_interval;
     bool direct_present;
     HRESULT hr = S_OK;
 
@@ -3188,83 +3311,23 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
     if (!slot->buffer && FAILED(hr = IDXGISwapChain3_GetBuffer(q->swapchain, bb_idx,
             &IID_ID3D12Resource, (void **)&slot->buffer))) goto done;
     bb = slot->buffer;
-    if (begin_present_copy_locked(q, slot))
+    if (begin_present_copy_locked(q, slot) && record_present_copy_locked(q, bb_idx, bb, src, sc_fmt))
     {
-        D3D12_RESOURCE_STATES orig_src_state = src->current_state;
+        ID3D12CommandList *cl_ptr = (ID3D12CommandList *)q->present_cl;
+        LONG64 swap_t0;
 
-        memset(barriers, 0, sizeof(barriers));
-        barriers[nb].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barriers[nb].Transition.pResource = bb;
-        barriers[nb].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        barriers[nb].Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
-        barriers[nb].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-        nb++;
-
-        if (orig_src_state != D3D12_RESOURCE_STATE_COPY_SOURCE)
-        {
-            barriers[nb].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            barriers[nb].Transition.pResource = src->host_res;
-            barriers[nb].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            barriers[nb].Transition.StateBefore = orig_src_state;
-            barriers[nb].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-            nb++;
-        }
-        ID3D12GraphicsCommandList_ResourceBarrier(q->present_cl, nb, barriers);
-
-        /* Copy plane 0 into swapchain backbuffer */
-        if (src->desc.Width == q->sc_width && src->desc.Height == q->sc_height
-                && src->desc.SampleDesc.Count <= 1)
-        {
-            ID3D12GraphicsCommandList_CopyResource(q->present_cl, bb, src->host_res);
-        }
-        else
-        {
-            D3D12_TEXTURE_COPY_LOCATION dloc = {0}, sloc = {0};
-            D3D12_BOX box = { 0, 0, 0,
-                    (UINT)(src->desc.Width < q->sc_width ? src->desc.Width : q->sc_width),
-                    (UINT)(src->desc.Height < q->sc_height ? src->desc.Height : q->sc_height), 1 };
-            dloc.pResource = bb;
-            dloc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            sloc.pResource = src->host_res;
-            sloc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            ID3D12GraphicsCommandList_CopyTextureRegion(q->present_cl, &dloc, 0, 0, 0, &sloc, &box);
-        }
-        if (xs_pso_overlay_enabled()) xs_pso_overlay_record_locked(q, bb_idx, bb, sc_fmt);
-
-        nb = 0;
-        barriers[nb].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barriers[nb].Transition.pResource = bb;
-        barriers[nb].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        barriers[nb].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-        barriers[nb].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
-        nb++;
-
-        if (orig_src_state != D3D12_RESOURCE_STATE_COPY_SOURCE)
-        {
-            barriers[nb].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            barriers[nb].Transition.pResource = src->host_res;
-            barriers[nb].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            barriers[nb].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-            barriers[nb].Transition.StateAfter = orig_src_state;
-            nb++;
-        }
-        ID3D12GraphicsCommandList_ResourceBarrier(q->present_cl, nb, barriers);
-
-        if (SUCCEEDED(ID3D12GraphicsCommandList_Close(q->present_cl)))
-        {
-            ID3D12CommandList *cl_ptr = (ID3D12CommandList *)q->present_cl;
-            if (XS_GETENV("XS_DUMP_FRAME") && q->present_count >= 795 && q->present_count <= 820)
-                WARN("PRESENTX f=%I64u planes=%u rcnt=%u src=%p state=%#x bb=%u %ux%u fmt=%u\n",
-                        q->present_count, plane_count, planes[0].ResourceCount, src,
-                        (UINT)orig_src_state, bb_idx, w, h, (UINT)src->desc.Format);
-            LONG64 swap_t0;
-
-            ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, 1, &cl_ptr);
-            swap_t0 = xs_ft_now();
-            hr = IDXGISwapChain3_Present(q->swapchain, sync_interval, 0);
-            xs_ft_add(XS_FT_PRESENT_SWAP, swap_t0);
-            mark_present_source_locked(q, slot, src);
-        }
+        if (XS_GETENV("XS_DUMP_FRAME") && q->present_count >= 795 && q->present_count <= 820)
+            WARN("PRESENTX f=%I64u planes=%u rcnt=%u src=%p state=%#x bb=%u %ux%u fmt=%u\n",
+                    q->present_count, plane_count, planes[0].ResourceCount, src,
+                    (UINT)src->current_state, bb_idx, w, h, (UINT)src->desc.Format);
+        ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, 1, &cl_ptr);
+        swap_t0 = xs_ft_now();
+        hr = IDXGISwapChain3_Present(q->swapchain, sync_interval, 0);
+        xs_ft_add(XS_FT_PRESENT_SWAP, swap_t0);
+        mark_present_source_locked(q, slot, src);
+        AcquireSRWLockExclusive(&q->dev->dump_present_lock);
+        q->dev->present_queue = q;
+        ReleaseSRWLockExclusive(&q->dev->dump_present_lock);
     }
 done:
     LeaveCriticalSection(&q->sc_lock);

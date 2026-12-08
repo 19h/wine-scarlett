@@ -76,7 +76,7 @@ static LONG g_next_heap_id = 0;
 #define XS_DESC_WATCH_SLOTS 128u
 #define XS_DESC_WATCH_INITIAL_PAGES 512u
 #define XS_DESC_WATCH_BASE_PAGES 2048u
-#define XS_DESC_WATCH_MAX_PAGES 4096u
+#define XS_DESC_WATCH_MAX_PAGES 12288u
 /* watch_page_map uses zero for unseen blocks and one-based retained indices. */
 #define XS_DESC_WATCH_EVICTED UINT16_MAX
 #define XS_DESC_WATCH_RETRY 16u
@@ -3136,6 +3136,14 @@ static UINT32 xs_desc_watch_host_page(struct xs_desc_heap *h, UINT32 xpage, bool
 
     *generation = 0;
     if (xpage >= XS_DESC_MAX_XBOX_PAGES) return 0;
+    if (!touch && !pin)
+    {
+        AcquireSRWLockShared(&h->page_lock);
+        if ((host_page = h->ring_pt[xpage]))
+            *generation = xs_desc_host_pool_gen(h, host_page << XS_DESC_PAGE_SHIFT);
+        ReleaseSRWLockShared(&h->page_lock);
+        return host_page;
+    }
     AcquireSRWLockExclusive(&h->page_lock);
     if ((!pin || !h->populating_page) && (host_page = h->ring_pt[xpage]))
     {
@@ -3156,7 +3164,7 @@ static DECLSPEC_NOINLINE bool xs_desc_keep_watch_mappings(struct xs_device *dev,
     const struct xs_va_history *history = &dev->va_history;
     UINT64 previous = page->va_generation, kept[ARRAY_SIZE(page->mapped)] = {0};
     struct xs_desc_va_regions regions = {0};
-    struct xs_va_range recent[8], range = {0};
+    struct xs_va_range recent[32], range = {0};
     UINT32 i, count = 0;
 
     if (!previous || previous >= current || ((previous | current) & 1)) return false;
@@ -3554,7 +3562,8 @@ void xs_desc_sync_heap_page_list(struct xs_device *dev, struct xs_desc_heap *h,
         UINT64 p0 = (UINT64)(ULONG_PTR)pages[d];
         UINT64 p1 = p0 + gran;
         UINT32 idx_s, idx_e;
-        if (p1 <= base_va || p0 >= end_va) continue;
+        if (p1 <= base_va) continue;
+        if (p0 >= end_va) break;
         idx_s = (p0 > base_va) ? (UINT32)((p0 - base_va) / inc) : 0u;
         idx_e = (p1 < end_va) ? (UINT32)((p1 - base_va + inc - 1u) / inc) : total;
         if (idx_e > total) idx_e = total;

@@ -575,6 +575,36 @@ static void xs_va_set_upload_candidate(struct xs_device *dev, UINT32 index, bool
     *word = (*word & ~bit) | (candidate ? bit : 0);
 }
 
+/* XS_TRACE_OVERLAP=1 (debug): a new registration takes over addresses an older, GPU-writable resource covers.
+ * Lookups by address then resolve to the new resource and its own host copy (seeded from title memory), while on
+ * the console the bytes the GPU wrote stay. One line per case in the world (first 4000). */
+static void xs_trace_registration_overlap(struct xs_device *dev, const struct xs_resource *res, UINT64 size)
+{
+    static int on = -1;
+    static LONG n;
+    const struct xs_resource *old;
+    UINT64 probes[3], off = 0;
+    UINT32 i;
+
+    if (on < 0) on = XS_GETENV("XS_TRACE_OVERLAP") ? 1 : 0;
+    if (!on || dev->in_3d_world < 2) return;
+    probes[0] = res->xbox_va;
+    probes[1] = res->xbox_va + size / 2;
+    probes[2] = res->xbox_va + size - 1;
+    for (i = 0; i < ARRAY_SIZE(probes); ++i)
+    {
+        if (!(old = xs_vai_find(dev, probes[i], &off)) || old == res) continue;
+        if (!(old->desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))) continue;
+        if (InterlockedIncrement(&n) > 4000) return;
+        WARN("VA_OVERLAP f=%I64u new=%#I64x+%I64u dim=%u flags=%#x fmt=%u old=%#I64x+%I64u dim=%u flags=%#x fmt=%u "
+                "at=%#I64x\n", dev->dbg_present_count, res->xbox_va, size, res->desc.Dimension, res->desc.Flags,
+                res->desc.Format, old->xbox_va, old->size_bytes, old->desc.Dimension, old->desc.Flags,
+                old->desc.Format, probes[i]);
+        return;
+    }
+}
+
 static void xs_va_register(struct xs_device *dev, struct xs_resource *res)
 {
     UINT64 size;
@@ -584,6 +614,7 @@ static void xs_va_register(struct xs_device *dev, struct xs_resource *res)
     size = res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? res->desc.Width : res->size_bytes;
     if (!size) return;
 
+    xs_trace_registration_overlap(dev, res, size);
     xs_dev_lock_enter(&dev->lock);
     if (dev->va_count == dev->va_cap)
     {
@@ -5892,7 +5923,8 @@ static void xs_ww_collect_free(struct xs_ww_collect *c)
 static void xs_audit_watched_pages(const struct xs_watched_item *items, UINT32 count,
         struct xs_resource **bufs, UINT32 nplaced)
 {
-    static LONG pass, total_missed, total_checked, total_changed;
+    static LONG pass, total_missed, total_checked, total_changed, detail;
+    static UINT64 detail_frame;
     UINT32 seq = InterlockedIncrement(&pass), seed = seq * 2654435761u;
     unsigned int i, checked = 0, changed = 0, missed = 0;
     for (i = 0; i < 128; ++i)
@@ -5927,8 +5959,45 @@ static void xs_audit_watched_pages(const struct xs_watched_item *items, UINT32 c
         if (!differs) continue;
         ++changed;
         if (GetWriteWatch(0, (void *)(UINT_PTR)page, 4096, &dirty, &found, &gran) || found) continue;
-        if (!missed++ && (seq < 128 || !(seq % 128)))
-            WARN("WATCH_MISS va=%#I64x offset=%#I64x width=%I64u\n", res->xbox_va, lo - base, res->desc.Width);
+        if (res->dev && res->dev->dbg_present_count != detail_frame)
+        {
+            detail_frame = res->dev->dbg_present_count;
+            detail = 0;
+        }
+        if (!missed++ && (seq < 128 || !(seq % 128) || InterlockedIncrement(&detail) <= 3))
+        {
+            /* where the bytes differ and how: a few label-sized words point at completion writes the shadow
+             * took at record time, whole lines at writes the watch did not see */
+            const BYTE *c = (const BYTE *)(UINT_PTR)lo, *s = res->uav_buf_shadow + (lo - base);
+            UINT64 first = ~0ull, last = 0, cv = 0, sv = 0, k, ndiff = 0;
+            const struct xs_resource *owner;
+            __TRY
+            {
+                for (k = 0; k < hi - lo; ++k)
+                {
+                    if (c[k] == s[k]) continue;
+                    if (first == ~0ull) first = k;
+                    last = k;
+                    ++ndiff;
+                }
+                if (first != ~0ull)
+                {
+                    memcpy(&cv, c + (first & ~7ull), min(8, hi - lo - (first & ~7ull)));
+                    memcpy(&sv, s + (first & ~7ull), min(8, hi - lo - (first & ~7ull)));
+                }
+            }
+            __EXCEPT_PAGE_FAULT
+            {
+            }
+            __ENDTRY
+            /* the newest registration at the page: another resource whose scan resets the shared watch */
+            owner = res->dev ? xs_va_lookup(res->dev, res->xbox_va + (lo - base), NULL) : NULL;
+            WARN("WATCH_MISS f=%I64u va=%#I64x offset=%#I64x width=%I64u flags=%#x diff=[%#I64x,%#I64x] n=%I64u "
+                    "cpu=%#I64x shadow=%#I64x owner=%s:%#I64x+%I64u\n", res->dev ? res->dev->dbg_present_count : 0,
+                    res->xbox_va, lo - base, res->desc.Width, res->desc.Flags, first, last, ndiff, cv, sv,
+                    owner == res ? "self" : owner ? "other" : "none", owner ? owner->xbox_va : 0,
+                    owner ? owner->desc.Width : 0);
+        }
     }
     InterlockedExchangeAdd(&total_checked, checked);
     InterlockedExchangeAdd(&total_changed, changed);

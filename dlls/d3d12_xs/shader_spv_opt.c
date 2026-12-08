@@ -4351,12 +4351,11 @@ static bool mod_emit_compact(struct spv_mod *m, UINT32 **words_out, UINT32 *wc_o
 
 bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout)
 {
-    const char *env = getenv("XS_SPV_OPT");
     struct spv_mod m;
     UINT32 fi, round;
     UINT32 *new_words = NULL, new_wc = 0;
 
-    if (env && !strcmp(env, "0")) return true;
+    if (!xs_spv_feature_on("XS_SPV_OPT")) return true;
     if (!words_inout || !*words_inout || !word_count_inout || *word_count_inout < 5)
         return true;
 
@@ -4366,38 +4365,54 @@ bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout)
         return false;
     }
 
-    /* Step 1: Build CFG + Dominators and run pruned mem2reg on every function */
-    for (fi = 0; fi < m.fn_cnt; ++fi)
+    /* Step 1: Build CFG + Dominators and run pruned mem2reg on every function.
+     * On massive CFGs (>4096 reachable BBs, e.g. 20k-32k-BB megakernels), skip
+     * multi-block SSA promotion, cross-BB GVN/CSE, and LICM so we neither emit
+     * 36k-90k OpPhis nor stretch thousands of SSA live ranges across 20k blocks
+     * (which blows up NVIDIA's register allocator compile time >2x). */
     {
-        if (!fn_build_cfg_dom(&m, &m.fns[fi])) { mod_free(&m); return false; }
-        /* Simplify CondBr(c, T, T) before mem2reg so OpPhi never sees duplicate preds */
-        {
-            bool dummy = false;
-            if (!fn_simplify_cfg(&m, &m.fns[fi], &dummy)) { mod_free(&m); return false; }
-        }
-        if (!fn_mem2reg(&m, &m.fns[fi])) { mod_free(&m); return false; }
-    }
-    if (!mod_dce(&m)) { mod_free(&m); return false; }
+        UINT32 max_bb = 4096u;
+        const char *env_bb = getenv("XS_SPV_OPT_MEM2REG_MAX_BB");
+        if (env_bb && env_bb[0]) max_bb = (UINT32)strtoul(env_bb, NULL, 10);
 
-    /* Step 2: Iterate exact simplification + GVN/CSE + branch facts + LICM + CFG cleanup */
-    for (round = 0; round < 4u; ++round)
-    {
-        bool any_changed = false;
         for (fi = 0; fi < m.fn_cnt; ++fi)
         {
-            struct opt_fn *fn = &m.fns[fi];
-            if (fn->dead) continue;
-            if (!fn_gvn_facts_simplify(&m, fn, &any_changed)) { mod_free(&m); return false; }
-            if (!fn_unwrap_guarded_selects(&m, fn, &any_changed)) { mod_free(&m); return false; }
-            if (round < 2u)
+            if (!fn_build_cfg_dom(&m, &m.fns[fi])) { mod_free(&m); return false; }
+            /* Simplify CondBr(c, T, T) before mem2reg so OpPhi never sees duplicate preds */
             {
-                if (!fn_licm(&m, fn, &any_changed)) { mod_free(&m); return false; }
+                bool dummy = false;
+                if (!fn_simplify_cfg(&m, &m.fns[fi], &dummy)) { mod_free(&m); return false; }
             }
-            fn_dedup_barriers(&m, fn, &any_changed);
-            if (!fn_simplify_cfg(&m, fn, &any_changed)) { mod_free(&m); return false; }
+            if (m.fns[fi].rpo_cnt <= max_bb)
+            {
+                if (!fn_mem2reg(&m, &m.fns[fi])) { mod_free(&m); return false; }
+            }
         }
         if (!mod_dce(&m)) { mod_free(&m); return false; }
-        if (!any_changed) break;
+
+        /* Step 2: Iterate exact simplification + GVN/CSE + branch facts + LICM + CFG cleanup */
+        for (round = 0; round < 4u; ++round)
+        {
+            bool any_changed = false;
+            for (fi = 0; fi < m.fn_cnt; ++fi)
+            {
+                struct opt_fn *fn = &m.fns[fi];
+                if (fn->dead) continue;
+                if (fn->rpo_cnt <= max_bb)
+                {
+                    if (!fn_gvn_facts_simplify(&m, fn, &any_changed)) { mod_free(&m); return false; }
+                }
+                if (!fn_unwrap_guarded_selects(&m, fn, &any_changed)) { mod_free(&m); return false; }
+                if (round < 2u && fn->rpo_cnt <= max_bb)
+                {
+                    if (!fn_licm(&m, fn, &any_changed)) { mod_free(&m); return false; }
+                }
+                fn_dedup_barriers(&m, fn, &any_changed);
+                if (!fn_simplify_cfg(&m, fn, &any_changed)) { mod_free(&m); return false; }
+            }
+            if (!mod_dce(&m)) { mod_free(&m); return false; }
+            if (!any_changed) break;
+        }
     }
 
     /* Step 3: Dense ID compaction & emission */

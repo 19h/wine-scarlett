@@ -1002,9 +1002,10 @@ static bool ensure_transient_ring_locked(struct xs_device *dev)
     rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 
     /* Root buffers backed by the ring can be read on the card after one CPU
-     * write through ReBAR. Guest memory and the existing queue epochs still
-     * control when each slot is filled and when it can be reused. */
-    if (local_ring && !strcmp(local_ring, "1"))
+     * write through ReBAR. Guest memory, queue epochs, and the sfence before
+     * ExecuteCommandLists order writes before GPU consumption. Default ON;
+     * set XS_LOCAL_SHADER_RING=0 to force system UPLOAD memory. */
+    if (!local_ring || strcmp(local_ring, "0"))
     {
         device_local = xs_create_shader_upload(dev, &rd, true, &dev->transient_buf, &mapped);
     }
@@ -1022,8 +1023,8 @@ static bool ensure_transient_ring_locked(struct xs_device *dev)
         }
     }
 
-    if (local_ring && !strcmp(local_ring, "1"))
-        WARN("Transient shader ring uses %s memory.\n", device_local ? "CPU-mapped device-local" : "system");
+    WARN("Transient shader ring uses %s memory (%u MiB).\n",
+            device_local ? "CPU-mapped device-local" : "system", (UINT)(rd.Width >> 20));
 
     if ((wined3d = GetModuleHandleA("wined3d.dll"))
             && (enable_srv_cache = (void *)GetProcAddress(wined3d, "vkd3d_enable_transient_buffer_srv_cache")))

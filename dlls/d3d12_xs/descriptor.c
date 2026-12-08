@@ -724,11 +724,49 @@ static inline bool xs_desc_raw_window_meta(UINT32 meta)
     return (meta & XS_SLOT_META_RAW_WINDOW_MASK) == XS_SLOT_META_RAW_WINDOW_TAG;
 }
 
+static inline void xs_stride_mark_dirty(struct xs_desc_heap *h, UINT32 elem)
+{
+    if (!h->stride_vram) return;
+    {
+        UINT32 page = elem >> 10; /* 1024 UINT32s = 4096 bytes */
+        UINT32 word = page >> 6;
+        UINT64 bit = 1ull << (page & 63u);
+        if (word < ARRAY_SIZE(h->stride_dirty_pages))
+        {
+            __atomic_fetch_or(&h->stride_dirty_pages[word], bit, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&h->stride_dirty_any, 1, __ATOMIC_RELEASE);
+        }
+    }
+}
+
+static inline void xs_stride_mark_dirty_range(struct xs_desc_heap *h, UINT32 first, UINT32 count)
+{
+    UINT32 p0, p1, p;
+
+    if (!h->stride_vram || !count) return;
+    p0 = first >> 10;
+    p1 = (first + count - 1u) >> 10;
+    for (p = p0; p <= p1; )
+    {
+        UINT32 word = p >> 6;
+        UINT32 lo = p & 63u;
+        UINT32 hi = (p1 >> 6) == word ? (p1 & 63u) : 63u;
+        UINT64 mask = (~0ull >> (63u - (hi - lo))) << lo;
+        if (word < ARRAY_SIZE(h->stride_dirty_pages))
+            __atomic_fetch_or(&h->stride_dirty_pages[word], mask, __ATOMIC_SEQ_CST);
+        p = (word + 1u) << 6;
+    }
+    __atomic_store_n(&h->stride_dirty_any, 1, __ATOMIC_RELEASE);
+}
+
 static void xs_desc_unpublish_raw_window(struct xs_desc_heap *h, UINT32 host_idx, UINT32 replacement)
 {
     if (h->dev->create_raw_window_srv && xs_desc_raw_window_meta(h->stride_ptr[host_idx]))
+    {
         /* Remove the selector before sampling the retirement epoch. */
         InterlockedExchange((LONG *)&h->stride_ptr[host_idx], replacement);
+        xs_stride_mark_dirty(h, host_idx);
+    }
 }
 
 static UINT32 xs_desc_find_twin(const struct xs_desc_heap *h, const struct xs_typed_view *view, bool wide, UINT32 bucket)
@@ -863,6 +901,7 @@ static UINT32 xs_desc_install_twin_locked(struct xs_device *dev, struct xs_desc_
             }
             dst_heap->stride_ptr[index] = window;
             dst_heap->stride_ptr[index + 1] = first | ((view->count - 1u) << 16);
+            xs_stride_mark_dirty_range(dst_heap, index, 2u);
         }
         else if (wide)
         {
@@ -1105,9 +1144,17 @@ static inline void xs_desc_set_slot_meta(struct xs_desc_heap *h, UINT32 idx, UIN
             xs_desc_drop_twin(h, host_idx);
             ReleaseSRWLockExclusive(&h->page_lock);
         }
-        __atomic_store_n(&h->stride_ptr[host_idx], meta, __ATOMIC_RELEASE);
-        if (host_idx < (XS_DESC_NULL_PAGE << XS_DESC_PAGE_SHIFT))
+        if (__atomic_load_n(&h->stride_ptr[host_idx], __ATOMIC_RELAXED) != meta)
+        {
+            __atomic_store_n(&h->stride_ptr[host_idx], meta, __ATOMIC_RELEASE);
+            xs_stride_mark_dirty(h, host_idx);
+        }
+        if (host_idx < (XS_DESC_NULL_PAGE << XS_DESC_PAGE_SHIFT)
+                && h->stride_ptr[XS_DESC_RECORDS_BASE + host_idx] != records)
+        {
             h->stride_ptr[XS_DESC_RECORDS_BASE + host_idx] = records;
+            xs_stride_mark_dirty(h, XS_DESC_RECORDS_BASE + host_idx);
+        }
     }
 }
 
@@ -1257,6 +1304,7 @@ static UINT32 xs_desc_map_page(struct xs_desc_heap *h, UINT32 xpage)
                     frame, (UINT64)h->dev->submit_epoch, safe_epoch, h->pool_touch[best], h->pool_touch_epoch[best]);
         __atomic_store_n(&h->ring_pt[old], 0, __ATOMIC_RELEASE);
         h->stride_ptr[XS_DESC_STRIDE_SLOT + old] = XS_DESC_NULL_PAGE;
+        xs_stride_mark_dirty(h, XS_DESC_STRIDE_SLOT + old);
     }
     pp = XS_DESC_RING_PAGE0 + best;
     h->pool_owner[best] = (UINT16)(xpage + 1u);
@@ -1284,9 +1332,13 @@ static UINT32 xs_desc_map_page(struct xs_desc_heap *h, UINT32 xpage)
             h->stride_ptr[base + k] = 4u;
             h->stride_ptr[XS_DESC_RECORDS_BASE + base + k] = 0;
         }
+        xs_stride_mark_dirty_range(h, base, 1u << XS_DESC_PAGE_SHIFT);
+        xs_stride_mark_dirty_range(h, XS_DESC_RECORDS_BASE + base, 1u << XS_DESC_PAGE_SHIFT);
     }
     h->stride_ptr[XS_DESC_STRIDE_SLOT + xpage] = pp;
     h->stride_ptr[XS_DESC_REV_BASE + best] = xpage;
+    xs_stride_mark_dirty(h, XS_DESC_STRIDE_SLOT + xpage);
+    xs_stride_mark_dirty(h, XS_DESC_REV_BASE + best);
     xs_desc_queue_pending_page(h, best);
     __atomic_store_n(&h->ring_pt[xpage], (UINT16)pp, __ATOMIC_RELEASE);
     ReleaseSRWLockExclusive(&h->page_lock);
@@ -3711,7 +3763,15 @@ static ULONG WINAPI xs_dh_Release(struct xs_desc_heap *h)
         LeaveCriticalSection(&h->dev->desc_lock);
         if (h->stride_buf)
         {
-            ID3D12Resource_Unmap(h->stride_buf, 0, NULL);
+            if (h->stride_vram)
+            {
+                if (h->stride_ptr) VirtualFree(h->stride_ptr, 0, MEM_RELEASE);
+                h->stride_ptr = NULL;
+            }
+            else
+            {
+                ID3D12Resource_Unmap(h->stride_buf, 0, NULL);
+            }
             ID3D12Resource_Release(h->stride_buf);
         }
         if (h->host_heap) ID3D12DescriptorHeap_Release(h->host_heap);
@@ -4355,15 +4415,18 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
             && h->host_num_descs == XS_DESC_HEAP_HOST_MAX)
     {
         const char *option = XS_GETENV("XS_LOCAL_DESC_METADATA");
-        /* Keep device-local (ReBAR WC) metadata opt-in: stride_ptr receives
-         * unfenced in-place page-table/metadata writes and CPU reads/atomics,
-         * which reorder/stall in x86 WC buffers and trigger SM Warp MMU faults
-         * (Xid 13) in 3D frames. Default to coherent system UPLOAD memory. */
+        const char *vram_opt = XS_GETENV("XS_VRAM_STRIDE_BUF");
+        /* Default to a D3D12_HEAP_TYPE_DEFAULT device-local VRAM buffer backed
+         * by a cached host RAM mirror + 4 KiB dirty-page bitmap DMA-copied on
+         * submit (937 GB/s GPU reads, cached CPU reads/writes, zero WC hazards).
+         * Set XS_VRAM_STRIDE_BUF=0 to fall back to system UPLOAD memory, or
+         * XS_LOCAL_DESC_METADATA=1 for direct ReBAR WC mapping. */
         bool try_local = option && !strcmp(option, "1");
+        bool try_vram = !try_local && (!vram_opt || strcmp(vram_opt, "0"));
         UINT32 metadata_elems = dev->create_raw_window_srv ? XS_DESC_RAW_RANGE_ELEMS : XS_DESC_STRIDE_ELEMS;
-        bool local;
+        bool local = false, vram_ok = false;
         D3D12_RESOURCE_DESC rd = {0};
-        void *mapped;
+        void *mapped = NULL;
         rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
         rd.Width = (UINT64)metadata_elems * 4ull;
         rd.Height = 1;
@@ -4374,15 +4437,41 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
         /* Lookup results feed subsequent shader resource loads. Opt-in ReBAR
          * VRAM placement via XS_LOCAL_DESC_METADATA=1; default to system UPLOAD
          * memory for coherent CPU publication. */
-        local = try_local && xs_create_shader_upload(dev, &rd, true, &h->stride_buf, &mapped);
-        if (local || xs_create_shader_upload(dev, &rd, false, &h->stride_buf, &mapped))
+        if (try_vram && (((metadata_elems + 1023u) >> 10) <= ARRAY_SIZE(h->stride_dirty_pages) * 64u))
+        {
+            static const D3D12_HEAP_PROPERTIES hp_def = {D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1};
+            void *cpu_mirror = VirtualAlloc(NULL, (SIZE_T)rd.Width, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (cpu_mirror)
+            {
+                if (SUCCEEDED(ID3D12Device2_CreateCommittedResource(dev->host_dev, &hp_def,
+                        D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, NULL,
+                        &IID_ID3D12Resource, (void **)&h->stride_buf))
+                        && h->stride_buf)
+                {
+                    mapped = cpu_mirror;
+                    vram_ok = true;
+                    h->stride_vram = true;
+                    h->stride_elems = metadata_elems;
+                    dev->has_vram_stride_buf = true;
+                }
+                else
+                {
+                    VirtualFree(cpu_mirror, 0, MEM_RELEASE);
+                }
+            }
+        }
+        if (!vram_ok)
+            local = try_local && xs_create_shader_upload(dev, &rd, true, &h->stride_buf, &mapped);
+        if (vram_ok || local || xs_create_shader_upload(dev, &rd, false, &h->stride_buf, &mapped))
         {
             D3D12_SHADER_RESOURCE_VIEW_DESC ssrv;
             D3D12_CPU_DESCRIPTOR_HANDLE shdst;
             UINT32 si;
             h->stride_ptr = mapped;
-            if (try_local)
-                WARN("Shader descriptor metadata uses %s memory.\n", local ? "CPU-mapped device-local" : "system");
+            h->stride_elems = metadata_elems;
+            WARN("Shader descriptor metadata uses %s memory (%u KiB).\n",
+                    vram_ok ? "device-local VRAM (DMA-updated)" : local ? "CPU-mapped device-local" : "system",
+                    (UINT)(rd.Width >> 10));
             for (si = 0; si < XS_DESC_STRIDE_SLOT; ++si)
                 h->stride_ptr[si] = 4u;
             for (si = 0; si < XS_DESC_MAX_XBOX_PAGES; ++si)
@@ -4390,6 +4479,8 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
             for (si = 0; si <= XS_DESC_POOL_PAGES; ++si)
                 h->stride_ptr[XS_DESC_REV_BASE + si] = XS_DESC_MAX_XBOX_PAGES - 1u; /* -> NULL page */
             memset(h->stride_ptr + XS_DESC_RECORDS_BASE, 0, XS_DESC_TYPED_BASE * sizeof(*h->stride_ptr));
+            if (vram_ok)
+                xs_stride_mark_dirty_range(h, 0, metadata_elems);
             h->ring_pt = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, XS_DESC_MAX_XBOX_PAGES * sizeof(*h->ring_pt));
             h->pool_owner = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, XS_DESC_POOL_PAGES * sizeof(*h->pool_owner));
             h->pool_touch = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, XS_DESC_POOL_PAGES * sizeof(*h->pool_touch));
@@ -6360,4 +6451,146 @@ void xs_desc_copy(struct xs_device *dev,
         if (d_off >= (dst_sizes ? dst_sizes[di_r] : 1u)) { di_r++; d_off = 0; }
         if (s_off >= (src_sizes ? src_sizes[si_r] : 1u)) { si_r++; s_off = 0; }
     }
+}
+
+bool xs_desc_has_dirty_stride(struct xs_device *dev)
+{
+    struct xs_desc_heap *const *heaps;
+    UINT32 i, count;
+    bool locked, dirty = false;
+
+    if (!dev || !dev->has_vram_stride_buf) return false;
+    heaps = desc_heap_list(dev, &count, &locked);
+    for (i = 0; i < count; ++i)
+    {
+        struct xs_desc_heap *h = heaps[i];
+        if (h && h->stride_vram && __atomic_load_n(&h->stride_dirty_any, __ATOMIC_ACQUIRE))
+        {
+            dirty = true;
+            break;
+        }
+    }
+    if (locked) LeaveCriticalSection(&dev->lock);
+    return dirty;
+}
+
+bool xs_desc_flush_stride_bufs(struct xs_device *dev, struct xs_upload_recording *upload, bool *recorded)
+{
+    struct xs_desc_heap *dirty_heaps[16];
+    struct xs_desc_heap *const *heaps;
+    UINT32 i, count, n_dirty = 0;
+    bool locked, ok = true;
+    D3D12_RESOURCE_STATES shader_state;
+
+    if (!dev || !dev->has_vram_stride_buf || !upload || upload->type == D3D12_COMMAND_LIST_TYPE_COPY)
+        return true;
+
+    EnterCriticalSection(&dev->desc_lock);
+    heaps = desc_heap_list(dev, &count, &locked);
+    for (i = 0; i < count && n_dirty < ARRAY_SIZE(dirty_heaps); ++i)
+    {
+        struct xs_desc_heap *h = heaps[i];
+        if (h && h->stride_vram && h->stride_buf && h->stride_ptr
+                && __atomic_load_n(&h->stride_dirty_any, __ATOMIC_ACQUIRE))
+        {
+            InterlockedIncrement(&h->hdr.m_RefCount);
+            dirty_heaps[n_dirty++] = h;
+        }
+    }
+    if (locked) LeaveCriticalSection(&dev->lock);
+    LeaveCriticalSection(&dev->desc_lock);
+
+    if (!n_dirty) return true;
+
+    shader_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+            | (upload->type == D3D12_COMMAND_LIST_TYPE_DIRECT ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : 0);
+
+    for (i = 0; i < n_dirty; ++i)
+    {
+        struct xs_desc_heap *h = dirty_heaps[i];
+        UINT32 n_pages = (h->stride_elems + 1023u) >> 10;
+        UINT32 n_words = (n_pages + 63u) >> 6;
+        UINT64 total_bytes = (UINT64)h->stride_elems * sizeof(UINT32);
+        UINT64 masks[40];
+        UINT32 w, any = 0;
+        ID3D12GraphicsCommandList *list;
+        D3D12_RESOURCE_BARRIER b = {0};
+
+        if (n_words > ARRAY_SIZE(masks)) n_words = ARRAY_SIZE(masks);
+        if (!ok)
+        {
+            xs_dh_Release(h);
+            continue;
+        }
+        list = xs_get_upload_list(upload);
+        if (!list)
+        {
+            ok = false;
+            xs_dh_Release(h);
+            continue;
+        }
+        __atomic_store_n(&h->stride_dirty_any, 0, __ATOMIC_SEQ_CST);
+        for (w = 0; w < n_words; ++w)
+        {
+            masks[w] = __atomic_exchange_n(&h->stride_dirty_pages[w], 0, __ATOMIC_SEQ_CST);
+            if (masks[w]) any = 1;
+        }
+        if (!any)
+        {
+            xs_dh_Release(h);
+            continue;
+        }
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = h->stride_buf;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = h->stride_gpu_init ? shader_state : D3D12_RESOURCE_STATE_COMMON;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+        ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &b);
+
+        {
+            UINT32 p = 0;
+            while (p < n_pages)
+            {
+                UINT32 run_start, run_end;
+                UINT64 byte_off, byte_len;
+
+                while (p < n_pages && !(masks[p >> 6] & (1ull << (p & 63u))))
+                {
+                    if ((p & 63u) == 0 && !masks[p >> 6]) p += 64u;
+                    else ++p;
+                }
+                if (p >= n_pages) break;
+                run_start = p;
+                while (p < n_pages && (p - run_start) < 256u && (masks[p >> 6] & (1ull << (p & 63u))))
+                    ++p;
+                run_end = p;
+                byte_off = (UINT64)run_start * 4096ull;
+                byte_len = (UINT64)(run_end - run_start) * 4096ull;
+                if (byte_off >= total_bytes) break;
+                if (byte_off + byte_len > total_bytes) byte_len = total_bytes - byte_off;
+                if (!xs_stage_sparse_upload(dev, list, h->stride_buf, byte_off,
+                        (const BYTE *)h->stride_ptr + byte_off, (SIZE_T)byte_len))
+                {
+                    UINT32 rp;
+                    for (rp = run_start; rp < n_pages; ++rp)
+                        if (masks[rp >> 6] & (1ull << (rp & 63u)))
+                            __atomic_fetch_or(&h->stride_dirty_pages[rp >> 6], 1ull << (rp & 63u), __ATOMIC_SEQ_CST);
+                    __atomic_store_n(&h->stride_dirty_any, 1, __ATOMIC_RELEASE);
+                    ok = false;
+                    break;
+                }
+            }
+        }
+
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        b.Transition.StateAfter = shader_state;
+        ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &b);
+        if (ok)
+        {
+            h->stride_gpu_init = true;
+            *recorded = true;
+        }
+        xs_dh_Release(h);
+    }
+    return ok;
 }

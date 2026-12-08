@@ -455,7 +455,57 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
             }
         }
 
-    /* Only direct queues can upload dirty textures and transition them to SRVs. */
+    /* Only direct queues can upload dirty textures and transition them to SRVs.
+     * When sync_watches is false (and not sparse), this submit only needs to
+     * flush VRAM stride_buf pages and volatile clears — skip texture collection
+     * and write-watch scans completely. */
+    if (!sync_watches && !q->dev->sparse)
+    {
+        if (first_clear == count
+                && (cl_type == D3D12_COMMAND_LIST_TYPE_COPY || !xs_desc_has_dirty_stride(q->dev)))
+            return NULL;
+        {
+            LONG64 ft0 = xs_ft_now();
+            EnterCriticalSection(&q->dev->upload_lock);
+            xs_ft_add(XS_FT_UP_LOCK, ft0);
+        }
+        slot = q->upload_slot % XS_UPLOAD_SLOTS;
+        upload.slot = slot;
+        upload.type = cl_type;
+        for (i = first_clear; i < count; ++i)
+            recorded |= xs_host_list_prepare_clears(xs_submit_recording(units, lists, i), &upload);
+        if (cl_type != D3D12_COMMAND_LIST_TYPE_COPY && !xs_desc_flush_stride_bufs(q->dev, &upload, &recorded))
+        {
+            if (upload.list)
+            {
+                ID3D12GraphicsCommandList_Release(upload.list);
+                q->upload_cl[slot] = NULL;
+            }
+            xs_device_retire_uploads(q->dev, NULL, 0);
+            LeaveCriticalSection(&q->dev->upload_lock);
+            return NULL;
+        }
+        if (upload.list && FAILED(ID3D12GraphicsCommandList_Close(upload.list)))
+        {
+            ID3D12GraphicsCommandList_Release(q->upload_cl[slot]);
+            q->upload_cl[slot] = NULL;
+            xs_device_retire_uploads(q->dev, NULL, 0);
+            LeaveCriticalSection(&q->dev->upload_lock);
+            return NULL;
+        }
+        if (recorded)
+        {
+            q->upload_slot = (slot + 1u) % XS_UPLOAD_SLOTS;
+            if (locked_out) *locked_out = true;
+            if (slot_out) *slot_out = slot;
+            if (n_held_out) *n_held_out = 0;
+            return (ID3D12CommandList *)upload.list;
+        }
+        xs_device_retire_uploads(q->dev, NULL, 0);
+        LeaveCriticalSection(&q->dev->upload_lock);
+        return NULL;
+    }
+
     if (cl_type == D3D12_COMMAND_LIST_TYPE_DIRECT && has_uav_bufs)
         async = xs_ac_start(q->dev, held_texs, held_cap);
     if (!async)
@@ -477,7 +527,8 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
     }
     has_uav_bufs = (q->dev->placed_uav_buf_count > 0 || q->dev->sparse);
     if (!has_uav_bufs) XS_AC_JOIN();
-    if (!n_dirty && !has_uav_bufs && first_clear == count)
+    if (!n_dirty && !has_uav_bufs && first_clear == count
+            && (cl_type == D3D12_COMMAND_LIST_TYPE_COPY || !xs_desc_has_dirty_stride(q->dev)))
     {
         xs_device_sync_watched_gpu_memory(q->dev, NULL, cl_type, sync_watches);
         LeaveCriticalSection(&q->dev->upload_lock);
@@ -514,6 +565,17 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
 
     for (i = first_clear; i < count; ++i)
         recorded |= xs_host_list_prepare_clears(xs_submit_recording(units, lists, i), &upload);
+
+    if (cl_type != D3D12_COMMAND_LIST_TYPE_COPY && !xs_desc_flush_stride_bufs(q->dev, &upload, &recorded))
+    {
+        if (upload.list)
+        {
+            ID3D12GraphicsCommandList_Release(upload.list);
+            q->upload_cl[slot] = NULL;
+        }
+        xs_device_retire_uploads(q->dev, NULL, 0);
+        goto failed;
+    }
 
     if (upload.list && FAILED(ID3D12GraphicsCommandList_Close(upload.list)))
     {
@@ -1093,6 +1155,15 @@ static BOOL CALLBACK xs_get_execute_and_signal(INIT_ONCE *once, void *param, voi
     return TRUE;
 }
 
+static inline void xs_wc_fence(void)
+{
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("sfence" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+}
+
 static UINT64 xs_cq_execute_with_epoch(struct xs_cmd_queue *q, UINT count,
         ID3D12CommandList *const *lists, UINT chunk_size, LONG64 started,
         struct vkd3d_queue_fence_signal *guest, bool *transient_used)
@@ -1106,6 +1177,7 @@ static UINT64 xs_cq_execute_with_epoch(struct xs_cmd_queue *q, UINT count,
     UINT64 epoch, value;
     HRESULT hr;
 
+    xs_wc_fence();
     if (q->shares_host_queue && q->epoch_fence
             && InitOnceExecuteOnce(&init, xs_get_execute_and_signal, &backend_execute, NULL))
         execute = backend_execute;
@@ -1701,7 +1773,8 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
             InterlockedIncrement(&g_exec_prof.refresh_pages_n);
         }
     }
-    upload_cl = (sync || q->dev->sparse) ? record_pre_submit_uploads(q, sync, &upload_locked, &upload_slot,
+    upload_cl = (sync || q->dev->sparse || xs_desc_has_dirty_stride(q->dev))
+            ? record_pre_submit_uploads(q, sync, &upload_locked, &upload_slot,
             held_texs, ARRAY_SIZE(held_texs), &n_held, u, NULL, n) : NULL;
     if (xs_sparse_failed(q->dev))
     {
@@ -2212,6 +2285,7 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
             if (s_serial < 0) s_serial = XS_GETENV("XS_SERIAL_CL") ? 1 : 0;
             if (upload_cl)
             {
+                xs_wc_fence();
                 ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, 1, &upload_cl);
             }
             for (i = 0; i < count && lists; ++i)
@@ -2223,6 +2297,7 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
                 if (s_serial) AcquireSRWLockExclusive(&s_serial_lock);
                 xs_cl_dbg_poison_breadcrumb(lists[i]);
                 one = (ID3D12CommandList *)lists[i]->host_cl;
+                xs_wc_fence();
                 ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, 1, &one);
                 if (q->sync_fence && q->sync_event)
                 {

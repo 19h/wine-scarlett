@@ -896,6 +896,7 @@ struct xs_device
     CRITICAL_SECTION           pool_lock;
     struct xs_mem_pool         mem_pools[XS_MEM_POOL_COUNT];
     CRITICAL_SECTION           pso_locks[64];
+    bool                       has_vram_stride_buf;
 
     /* Async PSO compilation & background precompile pool (16 workers).
      * Rings: [0]=URGENT_SCREEN, [1]=URGENT_WORLD, [2]=PRECOMPILE_MESH, [3]=PRECOMPILE_CS,
@@ -1190,6 +1191,11 @@ struct xs_desc_heap
     D3D12_GPU_DESCRIPTOR_HANDLE host_gpu_start;
     ID3D12Resource             *stride_buf;
     UINT32                     *stride_ptr;
+    UINT32                      stride_elems;
+    bool                        stride_vram;
+    bool                        stride_gpu_init;
+    volatile LONG               stride_dirty_any;
+    UINT64                      stride_dirty_pages[40]; /* 1 bit per 4 KiB page (1024 UINT32s), covers 10 MiB */
     UINT16                     *ring_pt;          /* xbox page -> host page (0 = unmapped), paged heaps only */
     UINT16                     *pool_owner;       /* pool page -> xbox page + 1 (0 = free) */
     UINT32                     *pool_touch;       /* pool page -> last frame touched */
@@ -2031,6 +2037,8 @@ HRESULT xs_host_D3D12CreateVersionedRootSignatureDeserializer(const void *src, S
 void xs_root_sig_sanitize(BYTE *buf, SIZE_T size, D3D12_ROOT_SIGNATURE_FLAGS *orig_flags_out);
 void xs_root_sig_parse(struct xs_root_sig *rs, const BYTE *sanitized, SIZE_T size);
 void xs_desc_flush_pending_pages(struct xs_device *dev, struct xs_desc_heap *h);
+bool xs_desc_has_dirty_stride(struct xs_device *dev);
+bool xs_desc_flush_stride_bufs(struct xs_device *dev, struct xs_upload_recording *upload, bool *recorded);
 UINT64 xs_device_gpu_safe_epoch(struct xs_device *dev);
 UINT64 xs_vram_budget(void);
 void xs_sparse_init(struct xs_device *dev);

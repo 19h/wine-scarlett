@@ -27,7 +27,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x5853437cu /* Fix w64_folded LDS barrier/v_val_id/u64 bounds, bb_buf_cache is_nu, ANA SOP2/M0/d16_hi/exec. */
+#define SHADER_CACHE_VERSION 0x5853437du /* Avoid OpBitFieldUExtract with dynamic lane offset in test_lane_bit (NVIDIA SM 8.9 miscompile). */
 #define MEM_CACHE_BUCKETS    1024u
 #define CACHE_DIR_CHARS (MAX_PATH - (ARRAY_SIZE(L"\\00000000000000000000000000000000.spv") - 1))
 

@@ -4886,6 +4886,22 @@ static void xs_dbg_gpu_write_probe(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADD
     }
 }
 
+/* XS_TRACE_MEMOPS=1 (debug): one line per GPU-timeline fill or memory copy (first 4000), with the resources the
+ * addresses resolve to, to see what the record-time CPU side of these commands touches. */
+static void xs_trace_memop(struct xs_cmd_list *cl, const char *what, UINT64 dst_va, UINT64 size,
+        const struct xs_resource *dst_r, UINT64 src_va, const struct xs_resource *src_r)
+{
+    static int on = -1;
+    static LONG n;
+    if (on < 0) on = XS_GETENV("XS_TRACE_MEMOPS") ? 1 : 0;
+    if (!on || InterlockedIncrement(&n) > 4000) return;
+    WARN("MEMOP f=%I64u cl=%#x %s dst=%#I64x size=%I64u res=%#I64x+%I64u flags=%#x upload=%u shadow=%u raw=%u "
+            "src=%#I64x src_res=%#I64x+%I64u src_flags=%#x\n", cl->dev->dbg_present_count, cl->ckpt_serial, what, dst_va,
+            size, dst_r ? dst_r->xbox_va : 0, dst_r ? dst_r->desc.Width : 0, dst_r ? dst_r->desc.Flags : 0,
+            dst_r && dst_r->mapped_upload_ptr, dst_r && dst_r->uav_buf_shadow, dst_r && dst_r->is_raw_placed, src_va,
+            src_r ? src_r->xbox_va : 0, src_r ? src_r->desc.Width : 0, src_r ? src_r->desc.Flags : 0);
+}
+
 static void WINAPI xs_cl_CopyMemoryToMemoryX(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADDRESS dst_va,
         D3D12_GPU_VIRTUAL_ADDRESS src_va, UINT64 size_bytes, UINT flags)
 {
@@ -4899,6 +4915,7 @@ static void WINAPI xs_cl_CopyMemoryToMemoryX(struct xs_cmd_list *cl, D3D12_GPU_V
     src_r = xs_va_lookup(cl->dev, src_va, &src_off);
     xs_dbg_gpu_write_probe(cl, dst_va, size_bytes, "CopyMemoryToMemoryX", dst_r != NULL);
     xs_trace_timeline_write(cl->dev, dst_va, size_bytes, dst_r, "CopyMemoryToMemoryX");
+    xs_trace_memop(cl, "copy", dst_va, size_bytes, dst_r, src_va, src_r);
 
     if (cl->host_cl && dst_r && dst_r->host_res && src_r && src_r->host_res
             && dst_r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
@@ -4931,6 +4948,7 @@ static void WINAPI xs_cl_FillMemoryWith32BitValueX(struct xs_cmd_list *cl, D3D12
     dst_r = xs_va_lookup(cl->dev, dst_va, &off);
     xs_dbg_gpu_write_probe(cl, dst_va, size_bytes, "FillMemoryWith32BitValueX", dst_r != NULL);
     xs_trace_timeline_write(cl->dev, dst_va, size_bytes, dst_r, "FillMemoryWith32BitValueX");
+    xs_trace_memop(cl, "fill32", dst_va, size_bytes, dst_r, val, NULL);
     if (dst_r && dst_r->cpu_ptr && off + size_bytes <= dst_r->size_bytes)
     {
         UINT32 *p = (UINT32 *)((BYTE *)dst_r->cpu_ptr + off);
@@ -4953,6 +4971,7 @@ static void WINAPI xs_cl_FillMemoryWith64BitValueX(struct xs_cmd_list *cl, D3D12
     dst_r = xs_va_lookup(cl->dev, dst_va, &off);
     xs_dbg_gpu_write_probe(cl, dst_va, size_bytes, "FillMemoryWith64BitValueX", dst_r != NULL);
     xs_trace_timeline_write(cl->dev, dst_va, size_bytes, dst_r, "FillMemoryWith64BitValueX");
+    xs_trace_memop(cl, "fill64", dst_va, size_bytes, dst_r, val, NULL);
     if (dst_r && dst_r->cpu_ptr && off + size_bytes <= dst_r->size_bytes)
     {
         UINT64 *p = (UINT64 *)((BYTE *)dst_r->cpu_ptr + off);
@@ -4975,6 +4994,7 @@ static void WINAPI xs_cl_FillMemoryWith128BitValueX(struct xs_cmd_list *cl, D3D1
     dst_r = xs_va_lookup(cl->dev, dst_va, &off);
     xs_dbg_gpu_write_probe(cl, dst_va, size_bytes, "FillMemoryWith128BitValueX", dst_r != NULL);
     xs_trace_timeline_write(cl->dev, dst_va, size_bytes, dst_r, "FillMemoryWith128BitValueX");
+    xs_trace_memop(cl, "fill128", dst_va, size_bytes, dst_r, val[0], NULL);
     if (dst_r && dst_r->cpu_ptr && off + size_bytes <= dst_r->size_bytes)
     {
         UINT32 *p = (UINT32 *)((BYTE *)dst_r->cpu_ptr + off);

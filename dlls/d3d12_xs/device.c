@@ -1625,10 +1625,16 @@ static bool xs_pso_compile_stage(struct xs_pso *p, const void *data, SIZE_T size
         a8_rt_mask |= XS_SHADER_PACKED_B5_UAV;
     if (p->dev->create_raw_window_srv) a8_rt_mask |= XS_SHADER_RAW_WINDOW;
     if (p->dev->create_raw_metadata_view) a8_rt_mask |= XS_SHADER_VECTOR_RAW_METADATA;
-    if (p->dev->packed_float16) a8_rt_mask |= XS_SHADER_PACKED_FLOAT16;
-    if (p->dev->packed_float16_fma) a8_rt_mask |= XS_SHADER_PACKED_FLOAT16_FMA;
-    if (p->dev->create_wide_buffer_srv) a8_rt_mask |= XS_SHADER_WIDE_BUFFER_SRV;
-    if (p->dev->wide_buffer_robust_reads) a8_rt_mask |= XS_SHADER_WIDE_BUFFER_ROBUST_READS;
+    if (stage == XS_STAGE_CS || xs_spv_feature_on("XS_SPV_ALL_STAGE_FP16"))
+    {
+        if (p->dev->packed_float16) a8_rt_mask |= XS_SHADER_PACKED_FLOAT16;
+        if (p->dev->packed_float16_fma) a8_rt_mask |= XS_SHADER_PACKED_FLOAT16_FMA;
+    }
+    if (stage == XS_STAGE_CS || xs_spv_feature_on("XS_SPV_ALL_STAGE_WIDE_SRV"))
+    {
+        if (p->dev->create_wide_buffer_srv) a8_rt_mask |= XS_SHADER_WIDE_BUFFER_SRV;
+        if (p->dev->wide_buffer_robust_reads) a8_rt_mask |= XS_SHADER_WIDE_BUFFER_ROBUST_READS;
+    }
     if (stage == XS_STAGE_CS)
     {
         if (p->dev->shader_subgroup_32 && p->dev->shader_float64 && xs_water_light_variant(data, size))
@@ -3000,7 +3006,15 @@ static bool xs_pso_wait_lasting(struct xs_device *dev, struct xs_pso *p, void * 
         /* a safety net for a compile that never finishes; the worker wakes every waiter when one completes */
         now = GetTickCount64();
         if (now - t0 >= 900000) break;
-        SleepConditionVariableCS(&dev->pso_ready_cv, &dev->pso_ready_lock, 1000);
+        /* The waiting thread is usually the one that presents: keep the window and the compile strip moving. */
+        if (now - t0 >= 500)
+        {
+            LeaveCriticalSection(&dev->pso_ready_lock);
+            xs_device_present_keepalive(dev);
+            EnterCriticalSection(&dev->pso_ready_lock);
+            if (*host_slot || InterlockedCompareExchange(done_flag, 0, 0)) break;
+        }
+        SleepConditionVariableCS(&dev->pso_ready_cv, &dev->pso_ready_lock, 250);
     }
     LeaveCriticalSection(&dev->pso_ready_lock);
     xs_ft_add(XS_FT_PSO_WAIT, ft0);

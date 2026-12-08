@@ -380,6 +380,23 @@ void xs_analysis_free(struct xs_analysis *a);
 /* Pure-C in-tree SPIR-V SSA optimizer (Phase 5: mem2reg, GVN/CSE, facts, LICM, DCE, compaction) */
 bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout);
 
+/* Master legacy switch (XS_SPV_LEGACY_EMIT=1) and per-feature opt-out switches.
+ * When XS_SPV_LEGACY_EMIT=1, every new optimization defaults to OFF unless that
+ * specific switch is explicitly set to "1". Otherwise each switch defaults to ON
+ * unless explicitly set to "0". */
+static inline bool xs_spv_legacy_emit(void)
+{
+    const char *e = getenv("XS_SPV_LEGACY_EMIT");
+    return e && !strcmp(e, "1");
+}
+
+static inline bool xs_spv_feature_on(const char *env_name)
+{
+    const char *e = getenv(env_name);
+    if (e && e[0]) return strcmp(e, "0") != 0;
+    return !xs_spv_legacy_emit();
+}
+
 /* ============================================================================
  * SPIR-V 1.6 Emitter & Persistent Shader Cache
  * ============================================================================ */

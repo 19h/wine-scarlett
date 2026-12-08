@@ -587,6 +587,20 @@ struct spv_ctx
     const struct xs_analysis *ana;
     UINT8  cur_inst_flags;
     UINT32 cur_bb_idx;
+
+    /* Per-feature optimization switches (all default ON; disabled by XS_SPV_LEGACY_EMIT=1 or =0) */
+    bool opt_all_stage_fp16;
+    bool opt_all_stage_wide_srv;
+    bool opt_cfg_forward;
+    bool opt_direct_latch;
+    bool opt_dl_w64;
+    bool opt_dl_noncs;
+    bool opt_dl_step;
+    bool opt_dl_uncapped;
+    bool opt_uncapped_loops;
+    bool opt_w64_smart;
+    bool opt_hoist_desc;
+    bool opt_emit_simplify;
 };
 
 static UINT32 alloc_id(struct spv_ctx *c) { return c->next_id++; }
@@ -813,10 +827,10 @@ static UINT32 emit_binop(struct spv_ctx *c, UINT32 op, UINT32 tid, UINT32 a, UIN
         }
         else if (op == SpvOpIEqual || op == SpvOpINotEqual
                 || op == SpvOpULessThan || op == SpvOpUGreaterThanEqual
-                || op == SpvOpUGreaterThan || op == SpvOpULessThanEqual)
+                || (c->opt_emit_simplify && (op == SpvOpUGreaterThan || op == SpvOpULessThanEqual)))
         {
             UINT32 va, vb;
-            if (a == b)
+            if (c->opt_emit_simplify && a == b)
                 return (op == SpvOpIEqual || op == SpvOpUGreaterThanEqual || op == SpvOpULessThanEqual)
                         ? c->c_true : c->c_false;
             if (find_const_u32(c, a, &va) && find_const_u32(c, b, &vb))
@@ -911,7 +925,8 @@ static UINT32 emit_binop(struct spv_ctx *c, UINT32 op, UINT32 tid, UINT32 a, UIN
     }
     /* Each native arithmetic instruction rounds before its result can be reused.
      * The fused guest opcodes use GLSLstd450Fma explicitly. FDiv cannot contract. */
-    if (op == SpvOpFAdd || op == SpvOpFSub || op == SpvOpFMul)
+    if (op == SpvOpFAdd || op == SpvOpFSub || op == SpvOpFMul
+            || (!c->opt_emit_simplify && op == SpvOpFDiv))
         add_decor(c, id, SpvDecorationNoContraction);
     record_id_tid(c, id, tid);
     return id;
@@ -1048,6 +1063,8 @@ static UINT32 emit_extract(struct spv_ctx *c, UINT32 tid, UINT32 comp, UINT32 id
 static UINT32 emit_bitcast(struct spv_ctx *c, UINT32 tid, UINT32 val)
 {
     UINT32 bits = 0, ctid = 0, src_tid, i, res;
+    if (!c->opt_emit_simplify)
+        return emit_unop(c, SpvOpBitcast, tid, val);
     if ((tid == c->t_u32 || tid == c->t_i32 || tid == c->t_f32) && find_any_const_32(c, val, &bits, &ctid))
         return (ctid == tid) ? val : const_insert(c, tid, bits);
     if (c->bb_cache_active && c->sec_body.is_main_body && !c->in_hoistable_slice && c->bb_bcast_gen != cur_bcast_gen(c))
@@ -1999,6 +2016,11 @@ static UINT32 emit_f32_min(struct spv_ctx *c, UINT32 a, UINT32 b)
     UINT32 args[2], ba = 0, bb = 0;
     bool ca, cb;
 
+    if (!c->opt_emit_simplify)
+    {
+        args[0] = a; args[1] = b;
+        return emit_fn_call_n(c, c->t_f32, ensure_fn_min_f32(c), 2, args);
+    }
     if (a == b) return a;
     ca = find_const_bits(c, a, c->t_f32, &ba);
     cb = find_const_bits(c, b, c->t_f32, &bb);
@@ -2037,6 +2059,11 @@ static UINT32 emit_f32_max(struct spv_ctx *c, UINT32 a, UINT32 b)
     UINT32 args[2], ba = 0, bb = 0;
     bool ca, cb;
 
+    if (!c->opt_emit_simplify)
+    {
+        args[0] = a; args[1] = b;
+        return emit_fn_call_n(c, c->t_f32, ensure_fn_max_f32(c), 2, args);
+    }
     if (a == b) return a;
     ca = find_const_bits(c, a, c->t_f32, &ba);
     cb = find_const_bits(c, b, c->t_f32, &bb);
@@ -2119,9 +2146,16 @@ static UINT32 ensure_fn_med3_f32(struct spv_ctx *c)
 static UINT32 emit_f32_med3(struct spv_ctx *c, UINT32 a, UINT32 b, UINT32 d)
 {
     UINT32 args[3], ba = 0, bb = 0, bd = 0;
-    bool ca = find_const_bits(c, a, c->t_f32, &ba) && !f32_bits_is_nan(ba);
-    bool cb = find_const_bits(c, b, c->t_f32, &bb) && !f32_bits_is_nan(bb);
-    bool cd = find_const_bits(c, d, c->t_f32, &bd) && !f32_bits_is_nan(bd);
+    bool ca, cb, cd;
+
+    if (!c->opt_emit_simplify)
+    {
+        args[0] = a; args[1] = b; args[2] = d;
+        return emit_fn_call_n(c, c->t_f32, ensure_fn_med3_f32(c), 3, args);
+    }
+    ca = find_const_bits(c, a, c->t_f32, &ba) && !f32_bits_is_nan(ba);
+    cb = find_const_bits(c, b, c->t_f32, &bb) && !f32_bits_is_nan(bb);
+    cd = find_const_bits(c, d, c->t_f32, &bd) && !f32_bits_is_nan(bd);
 
     /* When at least two operands are non-NaN constants (c_lo <= c_hi),
      * min(max(x, c_lo), c_hi) is 100% bit-exact even when x is NaN (returns c_lo)! */
@@ -3919,7 +3953,7 @@ static UINT32 ensure_fn_translate_heap_idx(struct spv_ctx *c)
 /* Xbox heap index -> host heap index (mirrors xs_desc_host_index) */
 static UINT32 translate_heap_idx_impl(struct spv_ctx *c, UINT32 x)
 {
-    if (!c->null_page_probe)
+    if (c->opt_hoist_desc && !c->null_page_probe)
     {
         UINT32 fn = ensure_fn_translate_heap_idx(c);
         UINT32 res = alloc_id(c);
@@ -4043,10 +4077,10 @@ static UINT32 table_slot_to_host(struct spv_ctx *c, UINT32 table, UINT32 offset,
                 c->table_slot_cap = new_cap;
             }
         }
-        if (c->table_slot_count < c->table_slot_cap)
+        if (c->table_slot_count < c->table_slot_cap && (c->opt_hoist_desc || c->table_slot_count < MAX_FIXED_TABLE_SLOTS))
         {
             /* Hoist multiword accesses and any fixed lookup inside a loop out of guest control flow. */
-            code = record_table_slot_code(c, start, multiword || c->cur_loop_depth > 0);
+            code = record_table_slot_code(c, start, multiword || (c->opt_hoist_desc && c->cur_loop_depth > 0));
             if (code != UINT32_MAX)
             {
                 i = c->table_slot_count++;
@@ -6279,7 +6313,7 @@ static UINT32 ensure_stride_buf_img(struct spv_ctx *c, UINT32 slot)
 
     ensure_img_buf_srv_type(c);
     arr = ensure_heap_array(c, &c->var_heap_buf_srv, c->t_img_buf_srv, c->mutable_heap_set);
-    if (c->sec_body.is_main_body && (slot == XS_DESC_STRIDE_SLOT || slot == XS_DESC_RAW_METADATA_SLOT))
+    if (c->opt_hoist_desc && c->sec_body.is_main_body && (slot == XS_DESC_STRIDE_SLOT || slot == XS_DESC_RAW_METADATA_SLOT))
     {
         UINT32 *cached = (slot == XS_DESC_STRIDE_SLOT) ? &c->stride_buf_img : &c->raw_meta_img;
         if (!*cached)
@@ -6344,7 +6378,7 @@ static UINT32 emit_fixed_slot_metadata(struct spv_ctx *c, UINT32 index)
         else
         {
             bool saved_hoist = c->in_hoistable_slice;
-            bool hoist_now = (c->cur_loop_depth > 0);
+            bool hoist_now = c->opt_hoist_desc && (c->cur_loop_depth > 0);
             if (c->sec_body.is_main_body) c->in_hoistable_slice = true;
             start = c->sec_body.count;
             slot->meta_id = slot->meta_local = emit_heap_metadata(c, index);
@@ -7539,6 +7573,17 @@ static UINT32 read_relative_vgpr(struct spv_ctx *c, UINT32 base, UINT32 offset)
     UINT32 vals[MAX_VGPRS];
     UINT32 count = (base < c->vgpr_limit) ? (c->vgpr_limit - base) : 0u;
     UINT32 i, bit = 0, out_of_range, res;
+
+    if (!c->opt_emit_simplify)
+    {
+        UINT32 value = rd_v_u32(c, base), reg;
+        for (reg = base + 1; reg < c->vgpr_limit; ++reg)
+        {
+            UINT32 matches = emit_binop(c, SpvOpIEqual, c->t_bool, offset, const_u32(c, reg - base));
+            value = emit_triop(c, SpvOpSelect, c->t_u32, matches, rd_v_u32(c, reg), value);
+        }
+        return value;
+    }
 
     if (count == 0u) return rd_v_u32(c, base);
     if (count == 1u) return rd_v_u32(c, base);
@@ -12471,7 +12516,8 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
             if (in->op == 0x0du) n = 2;
             else if (in->op == 0x0fu) n = 3;
             else if (in->op == 0x0eu) n = 4;
-            if (indexed_rows && can_group_buffer_rows(in, remaining)
+            if ((c->prog->stage == XS_STAGE_CS || c->opt_all_stage_wide_srv)
+                    && indexed_rows && can_group_buffer_rows(in, remaining)
                     && (bp->kind == PROV_HEAP_SRV || (bp->kind == PROV_DESC_TABLE
                     && resolve_table_desc_kind_impl(c, bp->root_slot, bp->static_offset_descs, true) == PROV_HEAP_SRV)))
             {
@@ -16694,7 +16740,7 @@ static bool cfg_loop_has_direct_latch(const struct spv_cfg_ctx *cfg, UINT32 lo, 
     return count == 2 && successors[0] == lo && successors[1] == hi + 1;
 }
 
-static UINT32 cfg_direct_latch_counter(const struct spv_cfg_ctx *cfg, UINT32 lo, UINT32 hi, UINT32 *step)
+static UINT32 cfg_direct_latch_counter(const struct spv_ctx *c, const struct spv_cfg_ctx *cfg, UINT32 lo, UINT32 hi, UINT32 *step)
 {
     UINT32 successors[2], count, i;
     UINT32 latch_end = cfg_block_succs(cfg, hi, successors, &count);
@@ -16706,8 +16752,12 @@ static UINT32 cfg_direct_latch_counter(const struct spv_cfg_ctx *cfg, UINT32 lo,
 
         if (in->enc != GFX10_ENC_SOP2 || reg >= MAX_SGPRS
                 || classify_sgpr_write(in, reg, &src, &delta) != SGPR_WR_ADD
-                || src != reg || delta == 0u
-                || (delta > 65536u && delta < 0xffff0000u)) continue;
+                || src != reg) continue;
+        if (c->opt_dl_step)
+        {
+            if (delta == 0u || (delta > 65536u && delta < 0xffff0000u)) continue;
+        }
+        else if (delta != 1u && delta != UINT32_MAX) continue;
 
         /* There must be exactly one write to this SGPR per pass. The
          * latch executes on every pass of this proven forward span. */
@@ -16877,16 +16927,19 @@ static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
             bool proven_const_trips = false;
             UINT32 pass_cap = loop_pass_cap(c, cfg, L, R, depth, &proven_const_trips);
             bool wg_bar_loop = cfg_span_has_wg_barrier(c, cfg, L, R);
-            bool uncapped = proven_const_trips && !wg_bar_loop && !c->diag_on;
+            bool uncapped = c->opt_uncapped_loops && proven_const_trips && !wg_bar_loop && !c->diag_on;
             /* Block zero's initial EXEC assumption is only safe at shader entry. */
             bool header_entry = L && L != R && !wg_bar_loop && cfg->forward
+                    && (c->opt_cfg_forward || c->prog->stage == XS_STAGE_CS)
                     && cfg_loop_pass_starts_at_header(cfg, L, R);
 
             c->num_loops++;
             if (L && (L == R || header_entry) && cfg->forward
+                    && ((c->prog->stage == XS_STAGE_CS && (!c->w64_folded || c->opt_dl_w64))
+                            || (c->prog->stage != XS_STAGE_CS && c->opt_dl_noncs))
                     && !c->diag_on && !wg_bar_loop && cfg_loop_has_direct_latch(cfg, L, R))
             {
-                if (uncapped)
+                if (uncapped && c->opt_dl_uncapped)
                 {
                     emit_cfg_direct_latch(c, cfg, L, R, 0, 0, true);
                     cur = R + 1u;
@@ -16894,7 +16947,7 @@ static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
                 }
                 else
                 {
-                    UINT32 step, counter = cfg_direct_latch_counter(cfg, L, R, &step);
+                    UINT32 step, counter = cfg_direct_latch_counter(c, cfg, L, R, &step);
                     if (counter < MAX_SGPRS)
                     {
                         emit_cfg_direct_latch(c, cfg, L, R, counter, pass_cap * step, false);
@@ -17228,9 +17281,21 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
     c->next_id = 1;
     c->glsl_ext_id = alloc_id(c);
     c->main_fn_id = alloc_id(c);
+    c->opt_all_stage_fp16     = xs_spv_feature_on("XS_SPV_ALL_STAGE_FP16");
+    c->opt_all_stage_wide_srv = xs_spv_feature_on("XS_SPV_ALL_STAGE_WIDE_SRV");
+    c->opt_cfg_forward        = xs_spv_feature_on("XS_SPV_CFG_FORWARD");
+    c->opt_direct_latch       = xs_spv_feature_on("XS_SPV_DIRECT_LATCH");
+    c->opt_dl_w64             = c->opt_direct_latch && xs_spv_feature_on("XS_SPV_DL_W64");
+    c->opt_dl_noncs           = c->opt_direct_latch && xs_spv_feature_on("XS_SPV_DL_NONCS");
+    c->opt_dl_step            = c->opt_direct_latch && xs_spv_feature_on("XS_SPV_DL_STEP");
+    c->opt_dl_uncapped        = c->opt_direct_latch && xs_spv_feature_on("XS_SPV_DL_UNCAPPED");
+    c->opt_uncapped_loops     = xs_spv_feature_on("XS_SPV_UNCAPPED_LOOPS");
+    c->opt_w64_smart          = xs_spv_feature_on("XS_SPV_W64_SMART");
+    c->opt_hoist_desc         = xs_spv_feature_on("XS_SPV_HOIST_DESC");
+    c->opt_emit_simplify      = xs_spv_feature_on("XS_SPV_EMIT_SIMPLIFY");
     c->is_multi_block = (num_bbs > 1);
     c->cs_mask_mode = (prog->stage == XS_STAGE_CS);
-    c->packed_float16 = (a8_rt_mask & XS_SHADER_PACKED_FLOAT16) != 0;
+    c->packed_float16 = (c->cs_mask_mode || c->opt_all_stage_fp16) && (a8_rt_mask & XS_SHADER_PACKED_FLOAT16);
     c->packed_float16_fma = c->packed_float16 && (a8_rt_mask & XS_SHADER_PACKED_FLOAT16_FMA);
     c->w64_folded = false;
     c->vgpr_limit = prog->num_vgprs && prog->num_vgprs < MAX_VGPRS ? prog->num_vgprs : MAX_VGPRS;
@@ -17263,7 +17328,8 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
             c->ever_modifies_exec = true;
         if (prog->stage == XS_STAGE_CS && !prog->wave32)
         {
-            if ((in->enc == GFX10_ENC_SOPP && (in->op == 0x0au || (in->op >= 0x06u && in->op <= 0x09u))) /* s_barrier / vcc/exec branches */
+            if ((!c->opt_w64_smart && c->is_multi_block)
+                    || (in->enc == GFX10_ENC_SOPP && (in->op == 0x0au || (c->opt_w64_smart && in->op >= 0x06u && in->op <= 0x09u))) /* s_barrier / vcc/exec branches */
                     || in->dpp_mode != 0
                     || (in->enc == GFX10_ENC_VOPC && (in->op & 0x10u)) /* v_cmpx */
                     || (in->enc == GFX10_ENC_VOP1 && in->op == 0x02u) /* v_readfirstlane_b32 */
@@ -17431,16 +17497,14 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
     {
         struct xs_analysis ana;
         UINT32 bb_pc0 = 0, bb_first0 = 0, bb_end0 = num_insts;
-        const char *ana_env = getenv("XS_SPV_ANA");
-        bool use_ana = !(ana_env && !strcmp(ana_env, "0")) && !c->diag_on;
+        bool use_ana = xs_spv_feature_on("XS_SPV_ANA") && !c->diag_on;
         bool allow_u = !batch && !compute_batch_dwords;
         memset(&ana, 0, sizeof(ana));
         if (use_ana && xs_analyze_program(prog, insts, num_insts, &bb_pc0, &bb_first0, &bb_end0, 1u,
                 c->cs_mask_mode, c->exec_init_partial, c->ever_modifies_exec, allow_u, &ana))
         {
-            const char *nc_env = getenv("XS_UAV_NONCOHERENT");
             c->ana = &ana;
-            c->uav_noncoherent = !(nc_env && !strcmp(nc_env, "0")) && !ana.uav_needs_coherent;
+            c->uav_noncoherent = xs_spv_feature_on("XS_UAV_NONCOHERENT") && !ana.uav_needs_coherent;
         }
         c->cur_bb_idx = 0;
         /* Fast straight-line path (single basic block -> zero loop/switch overhead!) */
@@ -17540,22 +17604,31 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
         cfg.bb_in_prov = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)num_bbs * MAX_SGPRS * sizeof(struct sgpr_prov));
         cfg.bb_in_vcode = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)num_bbs * 4u * sizeof(UINT64));
         cfg.bb_reached = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)num_bbs * sizeof(bool));
-        cfg.forward = !c->diag_on ? cfg_find_forward_regions(c, &cfg, true) : NULL;
+        if (c->opt_cfg_forward)
+        {
+            cfg.forward = !c->diag_on ? cfg_find_forward_regions(c, &cfg, true) : NULL;
+        }
+        else
+        {
+            bool compute_forward = (prog->stage == XS_STAGE_CS);
+            for (b = 0; compute_forward && b < num_insts; ++b)
+                if (insts[b].enc == GFX10_ENC_SOPP && insts[b].op == 0x0au) compute_forward = false;
+            cfg.forward = (compute_forward || prog->stage == XS_STAGE_PS || (!num_bes && prog->stage == XS_STAGE_MS && !c->lds_var))
+                    ? cfg_find_forward_regions(c, &cfg, compute_forward && !c->w64_folded && !c->diag_on) : NULL;
+        }
         if (cfg.bb_in_prov && cfg.bb_reached)
             compute_cfg_provenance(c, &cfg);
 
         {
             struct xs_analysis ana;
-            const char *ana_env = getenv("XS_SPV_ANA");
-            bool use_ana = !(ana_env && !strcmp(ana_env, "0")) && !c->diag_on;
+            bool use_ana = xs_spv_feature_on("XS_SPV_ANA") && !c->diag_on;
             bool allow_u = !batch && !compute_batch_dwords;
             memset(&ana, 0, sizeof(ana));
             if (use_ana && xs_analyze_program(prog, insts, num_insts, bb_pcs, bb_first, bb_end, num_bbs,
                     c->cs_mask_mode, c->exec_init_partial, c->ever_modifies_exec, allow_u, &ana))
             {
-                const char *nc_env = getenv("XS_UAV_NONCOHERENT");
                 c->ana = &ana;
-                c->uav_noncoherent = !(nc_env && !strcmp(nc_env, "0")) && !ana.uav_needs_coherent;
+                c->uav_noncoherent = xs_spv_feature_on("XS_UAV_NONCOHERENT") && !ana.uav_needs_coherent;
             }
             c->cur_inst_flags = 0x0fu;
             emit_cfg_region(c, &cfg, 0, num_bbs, false, 0);

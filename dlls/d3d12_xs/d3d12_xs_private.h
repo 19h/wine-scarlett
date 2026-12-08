@@ -928,6 +928,7 @@ struct xs_device
     LONG64                     frame_pso_deadline;   /* tick (ms) until which draws of this frame may wait for pipelines; 0 = unset */
     volatile LONG              frame_compute_wait_ms; /* time dispatches of this frame already waited for their pipelines */
     LONG64                     last_present_ms;      /* tick of the last present (pipeline waits stop when it is too old) */
+    struct xs_cmd_queue       *present_queue;        /* queue of the last present (dump_present_lock), for keep-alive presents */
     volatile LONG              frame_left_out;       /* dispatches of left-out passes this frame (not drops) */
     volatile LONG              precompile_enq[6];
     volatile LONG              precompile_done[6];
@@ -2007,6 +2008,7 @@ ID3D12PipelineState *xs_pso_materialize(struct xs_pso *pso);
 ID3D12PipelineState *xs_pso_materialize_rect(struct xs_pso *pso);
 ID3D12PipelineState *xs_pso_materialize_quad(struct xs_pso *pso, bool rect, UINT32 quad_mask);
 LONG xs_device_on_frame_present(struct xs_device *dev);
+void xs_device_present_keepalive(struct xs_device *dev);
 bool xs_device_ensure_indirect_clamp(struct xs_device *dev);
 bool xs_device_ensure_indirect_initializer(struct xs_device *dev);
 bool xs_indirect_batch_enabled(void);

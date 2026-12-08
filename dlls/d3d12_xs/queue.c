@@ -1002,8 +1002,19 @@ static void xs_frame_stat(struct xs_cmd_queue *pq)
                     (long)InterlockedExchange(&dev->ws_rel_age, 0), (long)InterlockedExchange(&dev->ws_signals_held, 0),
                     (long)dev->sched_held);
         buf[o] = 0;
-        WARN("FRAME_T f=%I64u frames=%I64u in3d=%ld wall=%.1fms%s\n", pq->present_count, pq->present_count - s_last_frame,
-                (long)dev->in_3d_world, (double)(now - s_last) * ms, buf);
+        if (o <= 860)
+        {
+            WARN("FRAME_T f=%I64u frames=%I64u in3d=%ld wall=%.1fms%s\n", pq->present_count, pq->present_count - s_last_frame,
+                    (long)dev->in_3d_world, (double)(now - s_last) * ms, buf);
+        }
+        else
+        {
+            int split = 860;
+            while (split > 400 && buf[split] != ' ') --split;
+            WARN("FRAME_T f=%I64u frames=%I64u in3d=%ld wall=%.1fms%.*s\n", pq->present_count, pq->present_count - s_last_frame,
+                    (long)dev->in_3d_world, (double)(now - s_last) * ms, split, buf);
+            WARN("FRAME_T2 f=%I64u%s\n", pq->present_count, buf + split);
+        }
         if (xs_exec_prof_enabled() && dev->in_3d_world >= 2)
         {
             LONG64 sw = __atomic_exchange_n(&g_exec_prof.sched_wait, 0, __ATOMIC_RELAXED);

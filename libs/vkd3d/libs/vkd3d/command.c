@@ -5162,6 +5162,26 @@ static bool d3d12_image_barriers_are_independent(const struct d3d12_image_barrie
     return true;
 }
 
+struct d3d12_buffer_barrier_batch
+{
+    VkBufferMemoryBarrier barriers[64];
+    VkPipelineStageFlags src_stages;
+    VkPipelineStageFlags dst_stages;
+    unsigned int count;
+};
+
+static void d3d12_command_list_flush_buffer_barriers(struct d3d12_command_list *list,
+        struct d3d12_buffer_barrier_batch *batch)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+
+    if (!batch->count)
+        return;
+    VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, batch->src_stages, batch->dst_stages, 0,
+            0, NULL, batch->count, batch->barriers, 0, NULL));
+    batch->count = 0;
+}
+
 static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(ID3D12GraphicsCommandList6 *iface,
         UINT barrier_count, const D3D12_RESOURCE_BARRIER *barriers)
 {
@@ -5170,6 +5190,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(ID3D12GraphicsC
     const struct vkd3d_vk_device_procs *vk_procs;
     const struct vkd3d_vulkan_info *vk_info;
     struct d3d12_image_barrier_batch images;
+    struct d3d12_buffer_barrier_batch buf_barriers;
     bool *multiplanar_handled = NULL;
     unsigned int i;
 
@@ -5184,6 +5205,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(ID3D12GraphicsC
         return;
 
     images.count = 0;
+    buf_barriers.count = 0;
     for (i = 0; i < barrier_count; ++i)
     {
         unsigned int sub_resource_idx = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
@@ -5199,7 +5221,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(ID3D12GraphicsC
 
         if (i + 1 < barrier_count && current[0].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV
                 && current[1].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV
-                && (batched = d3d12_command_list_batch_uav_buffer_barriers(list, barrier_count - i, current)))
+                && (d3d12_command_list_flush_buffer_barriers(list, &buf_barriers),
+                    (batched = d3d12_command_list_batch_uav_buffer_barriers(list, barrier_count - i, current))))
         {
             i += batched - 1;
             continue;
@@ -5353,6 +5376,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(ID3D12GraphicsC
         {
             VkMemoryBarrier vk_barrier;
 
+            d3d12_command_list_flush_buffer_barriers(list, &buf_barriers);
             vk_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
             vk_barrier.pNext = NULL;
             vk_barrier.srcAccessMask = src_access_mask;
@@ -5375,12 +5399,19 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(ID3D12GraphicsC
             vk_barrier.offset = 0;
             vk_barrier.size = VK_WHOLE_SIZE;
 
-            VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, src_stage_mask, dst_stage_mask, 0,
-                    0, NULL, 1, &vk_barrier, 0, NULL));
+            if (buf_barriers.count && (buf_barriers.count == ARRAY_SIZE(buf_barriers.barriers)
+                    || buf_barriers.src_stages != src_stage_mask
+                    || buf_barriers.dst_stages != dst_stage_mask))
+                d3d12_command_list_flush_buffer_barriers(list, &buf_barriers);
+            buf_barriers.src_stages = src_stage_mask;
+            buf_barriers.dst_stages = dst_stage_mask;
+            buf_barriers.barriers[buf_barriers.count++] = vk_barrier;
         }
         else
         {
             VkImageMemoryBarrier vk_barrier;
+
+            d3d12_command_list_flush_buffer_barriers(list, &buf_barriers);
 
             vk_barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
             vk_barrier.pNext = NULL;
@@ -5438,6 +5469,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(ID3D12GraphicsC
     }
     if (images.count)
         d3d12_command_list_flush_image_barriers(list, &images);
+    if (buf_barriers.count)
+        d3d12_command_list_flush_buffer_barriers(list, &buf_barriers);
 
     vkd3d_free(multiplanar_handled);
 

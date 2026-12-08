@@ -1861,6 +1861,7 @@ void xs_device_release_raw_placed_resources(struct xs_device *dev);
 void xs_device_sweep_host_copies(struct xs_device *dev);
 void xs_device_stop_host_sweep(struct xs_device *dev);
 void xs_device_stop_scheduler(struct xs_device *dev);
+void xs_device_flush_deferred(struct xs_device *dev);
 void xs_device_mark_va_range_dirty(struct xs_device *dev, UINT64 dst_va, UINT64 len_bytes);
 void xs_device_retire_host_res(struct xs_device *dev, ID3D12Resource *res);
 void xs_device_retire_host_object(struct xs_device *dev, IUnknown *obj);

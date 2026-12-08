@@ -1032,6 +1032,11 @@ struct xs_device
     HRESULT (CDECL *create_mesh_address_root)(ID3D12Device *, const D3D12_ROOT_SIGNATURE_DESC *, ID3D12RootSignature **, UINT *);
     HRESULT (CDECL *get_mesh_address)(ID3D12GraphicsCommandList *, UINT64, UINT *);
     HRESULT (CDECL *bind_mesh_address)(ID3D12GraphicsCommandList *, UINT64, UINT);
+    /* Persistent threadpool work & scratch state for multi-core watch/full-scan diffing (upload_lock) */
+    PTP_WORK full_scan_work;
+    struct xs_uav_full_scan_ctx *full_scan_ctx;
+    PTP_WORK ww_diff_work;
+    struct xs_ww_diff_ctx *ww_diff_ctx;
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);

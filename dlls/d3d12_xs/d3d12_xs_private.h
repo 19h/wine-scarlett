@@ -1652,6 +1652,7 @@ struct xs_cmd_list
     struct xs_cl_part          *parts;       /* closed earlier pieces (the list was cut at a wait) */
     UINT32                      part_count, part_cap;
     bool                        part_work;   /* the piece being recorded has work in it (not only state) */
+    bool                        part_wait_barrier; /* piece already emitted its Wait*BitValueX full barrier */
     /* XS_DUMP_TARGETS: what the list draws into, and the last pass that was logged */
     struct xs_resource         *dump_rt[8], *dump_ds;
     UINT32                      dump_nrt, dump_rt_gen, dump_logged_rt_gen;

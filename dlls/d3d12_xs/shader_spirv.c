@@ -1139,9 +1139,16 @@ static UINT32 emit_ballot_u32(struct spv_ctx *c, UINT32 pred_b)
 static UINT32 test_lane_bit(struct spv_ctx *c, UINT32 mask_u32)
 {
     UINT32 lane = load_subgroup_lane_id(c);
-    UINT32 sh   = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, mask_u32, lane);
-    UINT32 bit  = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, sh, const_u32(c, 1));
-    return emit_binop(c, SpvOpINotEqual, c->t_bool, bit, const_u32(c, 0));
+    if (c->opt_emit_simplify)
+    {
+        UINT32 bit = emit_triop(c, SpvOpBitFieldUExtract, c->t_u32, mask_u32, lane, const_u32(c, 1));
+        return emit_binop(c, SpvOpINotEqual, c->t_bool, bit, const_u32(c, 0));
+    }
+    {
+        UINT32 sh  = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, mask_u32, lane);
+        UINT32 bit = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, sh, const_u32(c, 1));
+        return emit_binop(c, SpvOpINotEqual, c->t_bool, bit, const_u32(c, 0));
+    }
 }
 
 static inline bool cur_scc_live(const struct spv_ctx *c)
@@ -17291,8 +17298,10 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
     c->opt_dl_uncapped        = c->opt_direct_latch && xs_spv_feature_on("XS_SPV_DL_UNCAPPED");
     c->opt_uncapped_loops     = xs_spv_feature_on("XS_SPV_UNCAPPED_LOOPS");
     c->opt_w64_smart          = xs_spv_feature_on("XS_SPV_W64_SMART");
-    c->opt_hoist_desc         = xs_spv_feature_on("XS_SPV_HOIST_DESC");
+    c->opt_hoist_desc         = xs_spv_feature_on("XS_SPV_HOIST_DESC") && (num_insts <= 16384u);
     c->opt_emit_simplify      = xs_spv_feature_on("XS_SPV_EMIT_SIMPLIFY");
+    if (num_insts > 16384u)
+        c->opt_cfg_forward = false;
     c->is_multi_block = (num_bbs > 1);
     c->cs_mask_mode = (prog->stage == XS_STAGE_CS);
     c->packed_float16 = (c->cs_mask_mode || c->opt_all_stage_fp16) && (a8_rt_mask & XS_SHADER_PACKED_FLOAT16);

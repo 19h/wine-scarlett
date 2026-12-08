@@ -27,7 +27,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x58534375u /* Post-Phase-7 fixes, granular XS_SPV_* switches, giant-CFG live-range/phi cap. */
+#define SHADER_CACHE_VERSION 0x58534376u /* Block-local giant-CFG SSA/GVN, BitFieldUExtract lane test, giant hoist cap. */
 #define MEM_CACHE_BUCKETS    1024u
 #define CACHE_DIR_CHARS (MAX_PATH - (ARRAY_SIZE(L"\\00000000000000000000000000000000.spv") - 1))
 

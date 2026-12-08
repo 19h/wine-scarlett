@@ -2455,7 +2455,8 @@ built:
         xs_pso_build_mesh_merge(p, &mesh_merge_stream, mesh_offset, pixel_offset, mesh_merge_a8_rt_mask,
                 &p->rs->mesh_merge, &p->mesh_merge_pso);
     }
-    if (p->is_compute && p->host_pso && p->rs && p->rs->compute_batch_rs)
+    if (p->is_compute && p->host_pso && p->rs && p->rs->compute_batch_rs
+            && !InterlockedCompareExchange(&p->is_giant, 0, 0))
         xs_pso_build_compute_batch(p);
     return p->host_pso;
 }

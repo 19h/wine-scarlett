@@ -4230,8 +4230,11 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
             && h->host_num_descs == XS_DESC_HEAP_HOST_MAX)
     {
         const char *option = XS_GETENV("XS_LOCAL_DESC_METADATA");
-        const char *legacy = XS_GETENV("XS_SPV_LEGACY_EMIT");
-        bool try_local = option ? (strcmp(option, "0") != 0) : !(legacy && !strcmp(legacy, "1"));
+        /* Keep device-local (ReBAR WC) metadata opt-in: stride_ptr receives
+         * unfenced in-place page-table/metadata writes and CPU reads/atomics,
+         * which reorder/stall in x86 WC buffers and trigger SM Warp MMU faults
+         * (Xid 13) in 3D frames. Default to coherent system UPLOAD memory. */
+        bool try_local = option && !strcmp(option, "1");
         UINT32 metadata_elems = dev->create_raw_window_srv ? XS_DESC_RAW_RANGE_ELEMS : XS_DESC_STRIDE_ELEMS;
         bool local;
         D3D12_RESOURCE_DESC rd = {0};
@@ -4243,9 +4246,9 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
         rd.MipLevels = 1;
         rd.SampleDesc.Count = 1;
         rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        /* Lookup results feed subsequent shader resource loads. Keep this table
-         * near the GPU (ReBAR VRAM) while retaining in-place publication by the CPU,
-         * with automatic fallback to system UPLOAD memory if unavailable. */
+        /* Lookup results feed subsequent shader resource loads. Opt-in ReBAR
+         * VRAM placement via XS_LOCAL_DESC_METADATA=1; default to system UPLOAD
+         * memory for coherent CPU publication. */
         local = try_local && xs_create_shader_upload(dev, &rd, true, &h->stride_buf, &mapped);
         if (local || xs_create_shader_upload(dev, &rd, false, &h->stride_buf, &mapped))
         {
@@ -4253,10 +4256,8 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
             D3D12_CPU_DESCRIPTOR_HANDLE shdst;
             UINT32 si;
             h->stride_ptr = mapped;
-            if (option)
+            if (try_local)
                 WARN("Shader descriptor metadata uses %s memory.\n", local ? "CPU-mapped device-local" : "system");
-            else
-                TRACE("Shader descriptor metadata uses %s memory.\n", local ? "CPU-mapped device-local" : "system");
             for (si = 0; si < XS_DESC_STRIDE_SLOT; ++si)
                 h->stride_ptr[si] = 4u;
             for (si = 0; si < XS_DESC_MAX_XBOX_PAGES; ++si)

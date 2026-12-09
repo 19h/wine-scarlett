@@ -5087,7 +5087,7 @@ static unsigned int d3d12_command_list_batch_uav_buffer_barriers(struct d3d12_co
     VkBufferMemoryBarrier buffers[32];
     VkPipelineStageFlags stages;
     VkAccessFlags access;
-    unsigned int n;
+    unsigned int n, i;
 
     vk_barrier_parameters_from_d3d12_resource_state(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 0,
             NULL, list->vk_queue_flags, &list->device->vk_info, &access, &stages, NULL, list->device);
@@ -5102,16 +5102,20 @@ static unsigned int d3d12_command_list_batch_uav_buffer_barriers(struct d3d12_co
             break;
 
         buffers[n] = (VkBufferMemoryBarrier){VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, NULL,
-                access, access, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
                 resource->u.vk_buffer, 0, VK_WHOLE_SIZE};
     }
     if (n < 2) return 0;
 
+    for (i = 0; i < n; ++i)
+        d3d12_command_list_track_resource_usage(list, unsafe_impl_from_ID3D12Resource(barriers[i].u.UAV.pResource));
+
     /* Each dependency has the same access and stage scopes. Keep the
      * dependency per buffer and leave any layout transition to the caller. */
     TRACE("Combining %u UAV buffer dependencies on list %p.\n", n, list);
-    VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, stages, stages, 0,
-            0, NULL, n, buffers, 0, NULL));
+    VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, n, buffers, 0, NULL));
     return n;
 }
 
@@ -5331,8 +5335,12 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(ID3D12GraphicsC
                 vk_barrier_parameters_from_d3d12_resource_state(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 0,
                         resource, list->vk_queue_flags, vk_info, &access_mask,
                         &stage_mask, &image_layout, list->device);
-                src_access_mask = dst_access_mask = access_mask;
-                src_stage_mask = dst_stage_mask = stage_mask;
+                /* Scarlett FlushPipelineX, SyncTopOfPipeX, SyncBottomOfPipeX, Enhanced
+                 * Barriers, and global UAV barriers synchronize ROP/color, depth/stencil,
+                 * transfer, indirect-arg, vertex-input, and shader writes/reads alike. */
+                src_access_mask = VK_ACCESS_MEMORY_WRITE_BIT;
+                dst_access_mask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+                src_stage_mask = dst_stage_mask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
                 layout_before = layout_after = image_layout;
 
                 TRACE("UAV barrier (resource %p).\n", resource);
@@ -7733,8 +7741,20 @@ HRESULT vkd3d_sync_compute_shader_writes(ID3D12GraphicsCommandList *iface)
             NULL, list->vk_queue_flags, &list->device->vk_info, &barrier.dstAccessMask, &shader_stages, NULL,
             list->device);
     /* Finish earlier compute accesses and publish their writes to any
-     * later shader, including graphics on a shared queue. */
+     * later shader, indirect draw, vertex/index input, uniform, transfer, or
+     * attachment consumer on the shared queue. */
     barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    shader_stages |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    barrier.dstAccessMask |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT
+            | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    if (list->vk_queue_flags & VK_QUEUE_GRAPHICS_BIT)
+    {
+        shader_stages |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+                | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        barrier.dstAccessMask |= VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT
+                | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+                | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    }
     TRACE("Publishing compute writes to stages %#x on list %p.\n", shader_stages, list);
     VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             shader_stages, 0, 1, &barrier, 0, NULL, 0, NULL));

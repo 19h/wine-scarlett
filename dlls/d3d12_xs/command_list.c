@@ -1127,28 +1127,15 @@ static void xs_cl_sync_bound_tables(struct xs_cmd_list *cl, bool is_compute)
         if (!s_floor && pso && pso->is_compute == is_compute && pso->table_slots_known)
         {
             UINT32 max_slot = pso->table_slot_max[i];
+            UINT32 pin_cnt = root_table_sync_count(rs, i, 128);
+            if (pin_cnt)
+                xs_note_table_pages(cl->host_recording, dh, desc_idx, pin_cnt);
             if (!max_slot) continue;
             xs_stage_context.list = cl;
             xs_desc_sync_mask(cl->dev, dh, desc_idx, pso->table_slot_mask[i], max_slot);
             xs_stage_context.list = NULL;
-            {
-                UINT32 w, last_page = ~0u;
-                for (w = 0; w < XS_PSO_SLOT_WORDS && w * 64u < max_slot; ++w)
-                {
-                    UINT64 bits = pso->table_slot_mask[i][w];
-                    while (bits)
-                    {
-                        UINT32 slot = w * 64u + (UINT32)__builtin_ctzll(bits);
-                        UINT32 page = (desc_idx + slot) >> XS_DESC_PAGE_SHIFT;
-                        bits &= bits - 1ull;
-                        if (page != last_page)
-                        {
-                            xs_note_table_pages(cl->host_recording, dh, desc_idx + slot, 1);
-                            last_page = page;
-                        }
-                    }
-                }
-            }
+            if (max_slot > pin_cnt)
+                xs_note_table_pages(cl->host_recording, dh, desc_idx, max_slot);
             xs_cl_note_table(cl, dh, desc_idx, max_slot);
         }
         else

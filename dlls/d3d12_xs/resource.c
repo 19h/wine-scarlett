@@ -1745,7 +1745,7 @@ struct xs_stage_watch_cache
         struct xs_stage_ref ref;
         struct gameos_read_epoch epoch;
         UINT32 gen;
-    } entries[1024];
+    } entries[4096];
     UINT64 lookup_hint; /* low VA bits and next mirror entry */
 };
 
@@ -3076,7 +3076,7 @@ struct xs_upload_chunk
     } pending;
 };
 
-#define XS_WATCH_COPY_REGIONS 128u
+#define XS_WATCH_COPY_REGIONS 256u
 #define XS_WATCH_SCATTER_REGIONS 4096u
 #define XS_WATCH_SCATTER_MIN_RANGES 256u
 #define XS_WATCH_SCATTER_BLOCK 64u
@@ -4726,7 +4726,7 @@ struct xs_watch_copy_batch
     struct xs_device *device;
     ID3D12GraphicsCommandList *list;
     ID3D12Resource *dst, *src;
-    UINT32 count, capacity, commands, regions_recorded, dispatches, blocks;
+    UINT32 count, capacity, commands, regions_recorded, dispatches, blocks, eligible_64b;
     VkBufferCopy *regions;
     VkBufferCopy inline_regions[XS_WATCH_COPY_REGIONS];
 };
@@ -4832,7 +4832,7 @@ static void xs_flush_watch_copies(struct xs_watch_copy_batch *batch)
 
     if (!batch->count) return;
     batch->regions_recorded += batch->count;
-    if (batch->device)
+    if (batch->device && batch->eligible_64b >= XS_WATCH_SCATTER_MIN_RANGES)
     {
         xs_dispatch_watch_uploads(batch, true);
         xs_dispatch_watch_uploads(batch, false);
@@ -4855,6 +4855,7 @@ static void xs_flush_watch_copies(struct xs_watch_copy_batch *batch)
         batch->commands += n;
     }
     batch->count = 0;
+    batch->eligible_64b = 0;
 }
 
 static void xs_record_watch_copy(ID3D12GraphicsCommandList *list, ID3D12Resource *dst, UINT64 dst_offset,
@@ -4870,7 +4871,14 @@ static void xs_record_watch_copy(ID3D12GraphicsCommandList *list, ID3D12Resource
             if (batch->dst == dst && batch->src == src && last->dstOffset + last->size == dst_offset
                     && last->srcOffset + last->size == src_offset)
             {
+                bool was_el = (last->size >= XS_WATCH_SCATTER_BLOCK && last->size <= XS_WATCH_SCATTER_MAX_COPY
+                        && !(last->size % XS_WATCH_SCATTER_BLOCK));
+                bool now_el;
                 last->size += size;
+                now_el = (last->size >= XS_WATCH_SCATTER_BLOCK && last->size <= XS_WATCH_SCATTER_MAX_COPY
+                        && !(last->size % XS_WATCH_SCATTER_BLOCK));
+                if (!was_el && now_el) ++batch->eligible_64b;
+                else if (was_el && !now_el && batch->eligible_64b) --batch->eligible_64b;
                 return;
             }
             if (batch->dst != dst || batch->src != src || batch->count == batch->capacity
@@ -4880,6 +4888,8 @@ static void xs_record_watch_copy(ID3D12GraphicsCommandList *list, ID3D12Resource
         if (!batch->count) batch->list = list;
         batch->dst = dst;
         batch->src = src;
+        if (size >= XS_WATCH_SCATTER_BLOCK && size <= XS_WATCH_SCATTER_MAX_COPY && !(size % XS_WATCH_SCATTER_BLOCK))
+            ++batch->eligible_64b;
         batch->regions[batch->count++] = (VkBufferCopy){src_offset, dst_offset, size};
     }
     else ID3D12GraphicsCommandList_CopyBufferRegion(list, dst, dst_offset, src, src_offset, size);
@@ -5391,10 +5401,11 @@ static void xs_uav_full_scan_buf(struct xs_device *dev, struct xs_upload_recordi
 #define XS_UAV_FULL_SCAN_BATCH 32u
 #define XS_UAV_FULL_SCAN_CHUNK (64u * 1024)
 #define XS_FULL_SCAN_TASK_CHUNK (256u * 1024)
-#define XS_FULL_SCAN_MAX_WORKERS 8u
-#define XS_WW_DIFF_MAX_WORKERS 8u
-#define XS_WW_WORKER_SNAP_BYTES (2u * 1024u * 1024u)
-#define XS_WW_WORKER_MAX_RUNS 4096u
+#define XS_FULL_SCAN_MAX_WORKERS 16u
+#define XS_WW_DIFF_MAX_WORKERS 16u
+#define XS_WW_DIFF_SLICE_CHUNK (256u << 10)
+#define XS_WW_WORKER_SNAP_BYTES (4u * 1024u * 1024u)
+#define XS_WW_WORKER_MAX_RUNS 16384u
 
 struct xs_uav_full_scan_extent
 {
@@ -5448,7 +5459,9 @@ struct xs_ww_diff_slice
     UINT8  wid;
     bool   faulted;
     bool   overflow;
+    bool   shadow_updated;
     UINT32 snap_base;
+    UINT32 snap_bytes;
     UINT32 run_first;
     UINT32 run_count;
 };
@@ -5466,6 +5479,7 @@ struct xs_ww_diff_ctx
     struct xs_ww_diff_slice *slices;
     UINT32 slice_count;
     UINT32 slice_cap;
+    bool   dword_mode;
     volatile LONG next_wid;
     volatile LONG next_slice;
     struct xs_ww_diff_worker workers[XS_WW_DIFF_MAX_WORKERS];
@@ -5752,11 +5766,134 @@ static void xs_uav_flush_full_scan_batch(struct xs_uav_full_scan_batch *batch, s
 }
 
 #if defined(__x86_64__) && !defined(__arm64ec__)
+static inline void xs_ww_append_run(struct xs_ww_diff_worker *w, UINT32 run_first,
+        UINT64 rstart, UINT64 rsize, UINT32 slice_snap)
+{
+    if (w->run_used > run_first
+            && w->runs[w->run_used - 1].start + w->runs[w->run_used - 1].size == rstart
+            && w->runs[w->run_used - 1].offset + w->runs[w->run_used - 1].size == slice_snap)
+        w->runs[w->run_used - 1].size += rsize;
+    else
+        w->runs[w->run_used++] = (struct xs_uav_upload_run){rstart, rsize, slice_snap};
+}
+
+static bool xs_ww_diff_edge_bytes(struct xs_ww_diff_worker *w, UINT32 snap_base, UINT32 run_first,
+        UINT32 *slice_snap_io, const BYTE *cpu, const BYTE *shd, UINT64 pos, UINT64 end)
+{
+    UINT32 slice_snap = *slice_snap_io;
+    UINT64 aligned_end = pos + ((end - pos) & ~3ull);
+
+    while (pos < aligned_end)
+    {
+        UINT32 cv = *(const UINT32 *)(cpu + pos);
+        UINT32 sv = *(const UINT32 *)(shd + pos);
+        if (cv != sv)
+        {
+            if (snap_base + slice_snap + 4u > XS_WW_WORKER_SNAP_BYTES || w->run_used + 1u > XS_WW_WORKER_MAX_RUNS)
+                return false;
+            memcpy(w->snap + snap_base + slice_snap, &cv, 4);
+            xs_ww_append_run(w, run_first, pos, 4u, slice_snap);
+            slice_snap += 4u;
+        }
+        pos += 4u;
+    }
+    if (pos < end)
+    {
+        SIZE_T rem = (SIZE_T)(end - pos);
+        BYTE tmp[4];
+        memcpy(tmp, cpu + pos, rem);
+        if (memcmp(tmp, shd + pos, rem))
+        {
+            if (snap_base + slice_snap + rem > XS_WW_WORKER_SNAP_BYTES || w->run_used + 1u > XS_WW_WORKER_MAX_RUNS)
+                return false;
+            memcpy(w->snap + snap_base + slice_snap, tmp, rem);
+            xs_ww_append_run(w, run_first, pos, rem, slice_snap);
+            slice_snap += (UINT32)rem;
+        }
+    }
+    *slice_snap_io = slice_snap;
+    return true;
+}
+
+static bool __attribute__((target("avx2"))) xs_ww_diff_slice_avx2(struct xs_ww_diff_worker *w,
+        UINT32 snap_base, UINT32 run_first, UINT32 *slice_snap_io,
+        const BYTE *cpu, const BYTE *shd, UINT64 slice_start, UINT64 slice_end, bool dword_mode)
+{
+    UINT32 slice_snap = *slice_snap_io;
+    UINT64 cur = slice_start;
+    UINT64 avx_start = (cur + 63ull) & ~63ull;
+    UINT64 avx_end = slice_end & ~63ull;
+
+    if (avx_start > avx_end)
+    {
+        if (!xs_ww_diff_edge_bytes(w, snap_base, run_first, &slice_snap, cpu, shd, slice_start, slice_end))
+            return false;
+    }
+    else
+    {
+        if (cur < avx_start
+                && !xs_ww_diff_edge_bytes(w, snap_base, run_first, &slice_snap, cpu, shd, cur, avx_start))
+            return false;
+
+        for (cur = avx_start; cur < avx_end; cur += 64)
+        {
+            __m256i a0 = _mm256_loadu_si256((const __m256i *)(cpu + cur));
+            __m256i b0 = _mm256_loadu_si256((const __m256i *)(shd + cur));
+            __m256i a1 = _mm256_loadu_si256((const __m256i *)(cpu + cur + 32));
+            __m256i b1 = _mm256_loadu_si256((const __m256i *)(shd + cur + 32));
+            UINT32 eq0 = (UINT32)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(a0, b0)));
+            UINT32 eq1 = (UINT32)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(a1, b1)));
+            UINT32 dmask = (~(eq0 | (eq1 << 8))) & 0xffffu;
+
+            if (!dmask) continue;
+            if (!dword_mode) dmask = 0xffffu;
+            if (snap_base + slice_snap + 64u > XS_WW_WORKER_SNAP_BYTES
+                    || w->run_used + 8u > XS_WW_WORKER_MAX_RUNS)
+                return false;
+            if (dmask == 0xffffu)
+            {
+                _mm256_storeu_si256((__m256i *)(w->snap + snap_base + slice_snap), a0);
+                _mm256_storeu_si256((__m256i *)(w->snap + snap_base + slice_snap + 32), a1);
+                xs_ww_append_run(w, run_first, cur, 64u, slice_snap);
+                slice_snap += 64u;
+            }
+            else
+            {
+                BYTE line[64];
+                _mm256_storeu_si256((__m256i *)line, a0);
+                _mm256_storeu_si256((__m256i *)(line + 32), a1);
+                while (dmask)
+                {
+                    UINT32 first = (UINT32)__builtin_ctz(dmask);
+                    UINT32 clean = (~dmask) & (~0u << first);
+                    UINT32 end = clean ? (UINT32)__builtin_ctz(clean) : 16u;
+                    UINT64 rstart, rsize;
+
+                    if (end > 16u) end = 16u;
+                    rstart = cur + (UINT64)first * 4u;
+                    rsize = (UINT64)(end - first) * 4u;
+                    memcpy(w->snap + snap_base + slice_snap, line + first * 4u, (SIZE_T)rsize);
+                    xs_ww_append_run(w, run_first, rstart, rsize, slice_snap);
+                    slice_snap += (UINT32)rsize;
+                    dmask = (end < 16u) ? (dmask & (~0u << end)) : 0u;
+                }
+            }
+        }
+
+        if (avx_end < slice_end
+                && !xs_ww_diff_edge_bytes(w, snap_base, run_first, &slice_snap, cpu, shd, avx_end, slice_end))
+            return false;
+    }
+    *slice_snap_io = slice_snap;
+    return true;
+}
+
 static void CALLBACK xs_ww_diff_worker_proc(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
 {
     struct xs_ww_diff_ctx *ctx = context;
     UINT32 wid = (UINT32)(InterlockedIncrement(&ctx->next_wid) - 1);
     struct xs_ww_diff_worker *w;
+    bool dword_mode = ctx->dword_mode;
     UINT32 s;
 
     (void)instance;
@@ -5779,10 +5916,12 @@ static void CALLBACK xs_ww_diff_worker_proc(PTP_CALLBACK_INSTANCE instance, void
         sl->wid = (UINT8)wid;
         sl->faulted = false;
         sl->overflow = false;
+        sl->shadow_updated = false;
         sl->run_first = 0;
         sl->run_count = 0;
+        sl->snap_bytes = 0;
         if (slice_start >= slice_end) continue;
-        if (!w->snap || !w->runs || ((slice_end - slice_start) & 4095ull))
+        if (!w->snap || !w->runs)
         {
             sl->overflow = true;
             continue;
@@ -5794,41 +5933,9 @@ static void CALLBACK xs_ww_diff_worker_proc(PTP_CALLBACK_INSTANCE instance, void
 
         __TRY
         {
-            const BYTE *cpu = (const BYTE *)res->cpu_ptr;
-            const BYTE *shd = res->uav_buf_shadow;
-            UINT64 cur;
-
-            for (cur = slice_start; cur < slice_end; cur += 4096)
-            {
-                UINT64 dirty;
-
-                if (snap_base + slice_snap + 4096u > XS_WW_WORKER_SNAP_BYTES
-                        || w->run_used + 32u > XS_WW_WORKER_MAX_RUNS)
-                {
-                    overflow = true;
-                    break;
-                }
-                dirty = xs_uav_dirty_page_avx2(cpu + cur, shd + cur, w->snap + snap_base + slice_snap);
-                if (!dirty) continue;
-                while (dirty)
-                {
-                    UINT32 first = __builtin_ctzll(dirty), end;
-                    UINT64 clean = ~dirty & (~0ull << first);
-                    UINT64 rstart, rsize;
-
-                    end = clean ? __builtin_ctzll(clean) : 64;
-                    rstart = cur + (UINT64)first * 64u;
-                    rsize = (UINT64)(end - first) * 64u;
-                    if (w->run_used > run_first
-                            && w->runs[w->run_used - 1].start + w->runs[w->run_used - 1].size == rstart
-                            && w->runs[w->run_used - 1].offset + w->runs[w->run_used - 1].size == slice_snap)
-                        w->runs[w->run_used - 1].size += rsize;
-                    else
-                        w->runs[w->run_used++] = (struct xs_uav_upload_run){rstart, rsize, slice_snap};
-                    slice_snap += (UINT32)rsize;
-                    dirty = end < 64 ? dirty & (~0ull << end) : 0;
-                }
-            }
+            if (!xs_ww_diff_slice_avx2(w, snap_base, run_first, &slice_snap,
+                    (const BYTE *)res->cpu_ptr, res->uav_buf_shadow, slice_start, slice_end, dword_mode))
+                overflow = true;
         }
         __EXCEPT_CTX(xs_guest_read_fault, res)
         {
@@ -5845,10 +5952,147 @@ static void CALLBACK xs_ww_diff_worker_proc(PTP_CALLBACK_INSTANCE instance, void
         }
         else if (!sl->faulted)
         {
+            UINT32 ri;
+            BYTE *shd = res->uav_buf_shadow;
+
+            for (ri = run_first; ri < w->run_used; ++ri)
+            {
+                const struct xs_uav_upload_run *rn = &w->runs[ri];
+                memcpy(shd + rn->start, w->snap + snap_base + rn->offset, (SIZE_T)rn->size);
+            }
+            sl->shadow_updated = true;
             sl->run_count = w->run_used - run_first;
+            sl->snap_bytes = slice_snap;
             w->snap_used = snap_base + slice_snap;
         }
     }
+}
+
+static void xs_ww_run_and_flush_par_slices(struct xs_device *dev, struct xs_upload_recording *upload,
+        struct xs_ww_diff_ctx *wctx, UINT64 total_slice_bytes, bool *dirty_flags, bool *gpu_work)
+{
+    UINT32 s;
+
+    if (!wctx || !wctx->slice_count) return;
+    if (total_slice_bytes >= (64u << 10) && wctx->slice_count >= 2u)
+    {
+        UINT32 workers = min(XS_WW_DIFF_MAX_WORKERS,
+                min(wctx->slice_count, max(2u, (UINT32)(total_slice_bytes / (64u << 10)))));
+        UINT32 wi_idx;
+        ID3D12GraphicsCommandList *host_cl = NULL;
+
+        wctx->dword_mode = xs_uav_dword_uploads();
+        wctx->next_wid = 0;
+        wctx->next_slice = 0;
+        for (wi_idx = 0; wi_idx < workers; ++wi_idx)
+        {
+            wctx->workers[wi_idx].snap_used = 0;
+            wctx->workers[wi_idx].run_used = 0;
+        }
+        for (wi_idx = 1; wi_idx < workers; ++wi_idx)
+            SubmitThreadpoolWork(dev->ww_diff_work);
+        xs_ww_diff_worker_proc(NULL, wctx, NULL);
+        WaitForThreadpoolWorkCallbacks(dev->ww_diff_work, FALSE);
+
+        s = 0;
+        while (s < wctx->slice_count)
+        {
+            const struct xs_ww_diff_slice *sl = &wctx->slices[s];
+            struct xs_resource *res = sl->res;
+
+            if (sl->faulted)
+            {
+                res->uav_watch_initial = true;
+                xs_invalidate_watch_items(dev);
+                ++s;
+                continue;
+            }
+            if (sl->overflow)
+            {
+                xs_uav_diff_and_upload_slice(dev, upload, res, sl->start, sl->end,
+                        &dirty_flags[sl->buf_idx], gpu_work, NULL);
+                ++s;
+                continue;
+            }
+            if (xs_watch_count_traffic && sl->end > sl->start)
+                res->dbg_watch_compared += min(sl->end, res->desc.Width) - sl->start;
+            if (!sl->run_count)
+            {
+                ++s;
+                continue;
+            }
+            /* Coalesce consecutive prepacked slices of the same resource into ONE
+             * contiguous Write-Combining upload reservation + bulk memcpy. */
+            {
+                UINT32 grp_end = s + 1u;
+                UINT64 grp_bytes = sl->snap_bytes;
+                struct xs_upload_chunk *chunk;
+                UINT64 aligned, dst_off = 0;
+                UINT32 k;
+
+                while (grp_end < wctx->slice_count)
+                {
+                    const struct xs_ww_diff_slice *nsl = &wctx->slices[grp_end];
+                    if (nsl->res != res || nsl->faulted || nsl->overflow || !nsl->run_count) break;
+                    if (grp_bytes + nsl->snap_bytes > XS_UAV_UPLOAD_RUN_MAX) break;
+                    if (xs_watch_count_traffic && nsl->end > nsl->start)
+                        res->dbg_watch_compared += min(nsl->end, res->desc.Width) - nsl->start;
+                    grp_bytes += nsl->snap_bytes;
+                    ++grp_end;
+                }
+                if (!host_cl) host_cl = upload->list ? upload->list : xs_get_upload_list(upload);
+                if (!host_cl || !(chunk = xs_reserve_upload(dev, grp_bytes, 16, &aligned)))
+                {
+                    /* Roll back shadow mismatch markers so the next pass re-uploads cleanly. */
+                    for (k = s; k < grp_end; ++k)
+                    {
+                        const struct xs_ww_diff_slice *ksl = &wctx->slices[k];
+                        const struct xs_ww_diff_worker *wk = &wctx->workers[ksl->wid];
+                        UINT32 r;
+                        for (r = 0; r < ksl->run_count; ++r)
+                            res->uav_buf_shadow[wk->runs[ksl->run_first + r].start] ^= 0xffu;
+                    }
+                    res->uav_watch_initial = true;
+                    xs_invalidate_watch_items(dev);
+                    s = grp_end;
+                    continue;
+                }
+                for (k = s; k < grp_end; ++k)
+                {
+                    const struct xs_ww_diff_slice *ksl = &wctx->slices[k];
+                    const struct xs_ww_diff_worker *wk = &wctx->workers[ksl->wid];
+                    UINT32 r;
+
+                    memcpy(chunk->ptr + aligned + dst_off, wk->snap + ksl->snap_base, ksl->snap_bytes);
+                    for (r = 0; r < ksl->run_count; ++r)
+                    {
+                        const struct xs_uav_upload_run *rn = &wk->runs[ksl->run_first + r];
+                        xs_record_watch_copy(host_cl, res->host_res, rn->start, chunk->buf,
+                                aligned + dst_off + rn->offset, rn->size);
+                        if (xs_watch_count_traffic)
+                        {
+                            res->dbg_watch_uploaded += rn->size;
+                            ++res->dbg_watch_copies;
+                        }
+                    }
+                    dst_off += ksl->snap_bytes;
+                }
+                dirty_flags[sl->buf_idx] = true;
+                *gpu_work = true;
+                s = grp_end;
+            }
+        }
+    }
+    else
+    {
+        for (s = 0; s < wctx->slice_count; ++s)
+        {
+            const struct xs_ww_diff_slice *sl = &wctx->slices[s];
+            xs_uav_diff_and_upload_slice(dev, upload, sl->res, sl->start, sl->end,
+                    &dirty_flags[sl->buf_idx], gpu_work, NULL);
+        }
+    }
+    wctx->slice_count = 0;
 }
 #endif
 
@@ -6466,7 +6710,7 @@ static void xs_ww_dispatch(struct xs_ww_collect *c, bool parallel)
     c->chunk_size = c->n >= (c->journal_only ? 256u : 512u) ? XS_WW_LARGE_CHUNK : XS_WW_CHUNK;
     chunks = (c->n + c->chunk_size - 1) / c->chunk_size;
     if (parallel && chunks > 1 && (work = CreateThreadpoolWork(xs_ww_collect_proc, c, NULL)))
-        for (i = 1; i < min(chunks, 8u); ++i) SubmitThreadpoolWork(work);
+        for (i = 1; i < min(chunks, 16u); ++i) SubmitThreadpoolWork(work);
     xs_ww_collect_proc(NULL, c, NULL);
     if (work)
     {
@@ -7200,7 +7444,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
 
     xs_watch_count_traffic = traffic && nbufs && dev->in_3d_world >= 2 && !(dev->dbg_present_count % 50);
     copies.count = 0;
-    copies.commands = copies.regions_recorded = copies.dispatches = copies.blocks = 0;
+    copies.commands = copies.regions_recorded = copies.dispatches = copies.blocks = copies.eligible_64b = 0;
     copies.copy_regions = nbufs ? xs_watch_copy_regions_fn() : NULL;
     copies.device = sync_bufs && dev->watch_scatter
             && (cl_type == D3D12_COMMAND_LIST_TYPE_DIRECT || cl_type == D3D12_COMMAND_LIST_TYPE_COMPUTE) ? dev : NULL;
@@ -7648,31 +7892,40 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                             s1 = min(p1, b1) - b0;
                             if (collect_par)
                             {
-                                if (wctx->slice_count == wctx->slice_cap)
+                                UINT64 c0 = s0;
+                                while (c0 < s1 && collect_par)
                                 {
-                                    UINT32 ncap = wctx->slice_cap ? wctx->slice_cap * 2u : 256u;
-                                    struct xs_ww_diff_slice *ns = HeapAlloc(GetProcessHeap(), 0,
-                                            (SIZE_T)ncap * sizeof(*ns));
-                                    if (ns)
+                                    UINT64 c1 = ((s1 - c0) > XS_WW_DIFF_SLICE_CHUNK)
+                                            ? ((c0 + XS_WW_DIFF_SLICE_CHUNK) & ~4095ull) : s1;
+                                    if (c1 <= c0) c1 = s1;
+                                    if (wctx->slice_count == wctx->slice_cap)
                                     {
-                                        if (wctx->slices)
+                                        UINT32 ncap = wctx->slice_cap ? wctx->slice_cap * 2u : 256u;
+                                        struct xs_ww_diff_slice *ns = HeapAlloc(GetProcessHeap(), 0,
+                                                (SIZE_T)ncap * sizeof(*ns));
+                                        if (ns)
                                         {
-                                            memcpy(ns, wctx->slices, (SIZE_T)wctx->slice_count * sizeof(*ns));
-                                            HeapFree(GetProcessHeap(), 0, wctx->slices);
+                                            if (wctx->slices)
+                                            {
+                                                memcpy(ns, wctx->slices, (SIZE_T)wctx->slice_count * sizeof(*ns));
+                                                HeapFree(GetProcessHeap(), 0, wctx->slices);
+                                            }
+                                            wctx->slices = ns;
+                                            wctx->slice_cap = ncap;
                                         }
-                                        wctx->slices = ns;
-                                        wctx->slice_cap = ncap;
+                                        else collect_par = false;
                                     }
-                                    else collect_par = false;
+                                    if (collect_par)
+                                    {
+                                        wctx->slices[wctx->slice_count++] = (struct xs_ww_diff_slice){
+                                            .res = res, .buf_idx = item->item_idx, .start = c0, .end = c1
+                                        };
+                                        total_slice_bytes += c1 - c0;
+                                        c0 = c1;
+                                    }
                                 }
-                                if (collect_par)
-                                {
-                                    wctx->slices[wctx->slice_count++] = (struct xs_ww_diff_slice){
-                                        .res = res, .buf_idx = item->item_idx, .start = s0, .end = s1
-                                    };
-                                    total_slice_bytes += s1 - s0;
-                                    continue;
-                                }
+                                if (collect_par) continue;
+                                s0 = c0;
                             }
                             xs_uav_diff_and_upload_slice(dev, upload, res, s0, s1,
                                     &dirty_flags[item->item_idx], &gpu_work, NULL);
@@ -7681,88 +7934,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                 }
             }
 #if defined(__x86_64__) && !defined(__arm64ec__)
-            if (wctx && wctx->slice_count)
-            {
-                UINT32 s;
-                if (total_slice_bytes >= (128u << 10) && wctx->slice_count >= 4u)
-                {
-                    UINT32 workers = min(XS_WW_DIFF_MAX_WORKERS,
-                            max(2u, (UINT32)(total_slice_bytes / (96u << 10))));
-                    UINT32 wi_idx;
-
-                    wctx->next_wid = 0;
-                    wctx->next_slice = 0;
-                    for (wi_idx = 0; wi_idx < workers; ++wi_idx)
-                    {
-                        wctx->workers[wi_idx].snap_used = 0;
-                        wctx->workers[wi_idx].run_used = 0;
-                    }
-                    for (wi_idx = 1; wi_idx < workers; ++wi_idx)
-                        SubmitThreadpoolWork(dev->ww_diff_work);
-                    xs_ww_diff_worker_proc(NULL, wctx, NULL);
-                    WaitForThreadpoolWorkCallbacks(dev->ww_diff_work, FALSE);
-
-                    for (s = 0; s < wctx->slice_count; ++s)
-                    {
-                        const struct xs_ww_diff_slice *sl = &wctx->slices[s];
-                        struct xs_resource *res = sl->res;
-
-                        if (sl->faulted)
-                        {
-                            res->uav_watch_initial = true;
-                            xs_invalidate_watch_items(dev);
-                        }
-                        else if (sl->overflow)
-                        {
-                            xs_uav_diff_and_upload_slice(dev, upload, res, sl->start, sl->end,
-                                    &dirty_flags[sl->buf_idx], &gpu_work, NULL);
-                        }
-                        else
-                        {
-                            if (xs_watch_count_traffic && sl->end > sl->start)
-                                res->dbg_watch_compared += min(sl->end, res->desc.Width) - sl->start;
-                            if (sl->run_count)
-                            {
-                                const struct xs_ww_diff_worker *wk = &wctx->workers[sl->wid];
-                                UINT32 r = 0;
-
-                                while (r < sl->run_count)
-                                {
-                                    struct xs_uav_upload_batch b;
-                                    UINT64 base_off = wk->runs[sl->run_first + r].offset;
-                                    const BYTE *packed = wk->snap + sl->snap_base + base_off;
-
-                                    b.count = 0;
-                                    b.size = 0;
-                                    while (r < sl->run_count && b.count < ARRAY_SIZE(b.runs))
-                                    {
-                                        const struct xs_uav_upload_run *src_r = &wk->runs[sl->run_first + r];
-                                        if (b.count && b.size + src_r->size > XS_UAV_UPLOAD_RUN_MAX)
-                                            break;
-                                        b.runs[b.count++] = (struct xs_uav_upload_run){
-                                            src_r->start, src_r->size, src_r->offset - base_off
-                                        };
-                                        b.size += src_r->size;
-                                        ++r;
-                                    }
-                                    xs_uav_flush_uploads(dev, upload, res, &b,
-                                            &dirty_flags[sl->buf_idx], &gpu_work, packed);
-                                }
-                            }
-                        }
-                    }
-                }
-                else
-                {
-                    for (s = 0; s < wctx->slice_count; ++s)
-                    {
-                        const struct xs_ww_diff_slice *sl = &wctx->slices[s];
-                        xs_uav_diff_and_upload_slice(dev, upload, sl->res, sl->start, sl->end,
-                                &dirty_flags[sl->buf_idx], &gpu_work, NULL);
-                    }
-                }
-                wctx->slice_count = 0;
-            }
+            xs_ww_run_and_flush_par_slices(dev, upload, wctx, total_slice_bytes, dirty_flags, &gpu_work);
 #endif
             if (buf_start) buf_ticks += xs_ft_now() - buf_start;
         }
@@ -8002,88 +8174,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                         }
 
 #if defined(__x86_64__) && !defined(__arm64ec__)
-                        if (wctx && wctx->slice_count)
-                        {
-                            UINT32 s;
-                            if (total_slice_bytes >= (256u << 10) && wctx->slice_count >= 4u)
-                            {
-                                UINT32 workers = min(XS_WW_DIFF_MAX_WORKERS,
-                                        max(2u, (UINT32)(total_slice_bytes / (128u << 10))));
-                                UINT32 wi_idx;
-
-                                wctx->next_wid = 0;
-                                wctx->next_slice = 0;
-                                for (wi_idx = 0; wi_idx < workers; ++wi_idx)
-                                {
-                                    wctx->workers[wi_idx].snap_used = 0;
-                                    wctx->workers[wi_idx].run_used = 0;
-                                }
-                                for (wi_idx = 1; wi_idx < workers; ++wi_idx)
-                                    SubmitThreadpoolWork(dev->ww_diff_work);
-                                xs_ww_diff_worker_proc(NULL, wctx, NULL);
-                                WaitForThreadpoolWorkCallbacks(dev->ww_diff_work, FALSE);
-
-                                for (s = 0; s < wctx->slice_count; ++s)
-                                {
-                                    const struct xs_ww_diff_slice *sl = &wctx->slices[s];
-                                    struct xs_resource *res = sl->res;
-
-                                    if (sl->faulted)
-                                    {
-                                        res->uav_watch_initial = true;
-                                        xs_invalidate_watch_items(dev);
-                                    }
-                                    else if (sl->overflow)
-                                    {
-                                        xs_uav_diff_and_upload_slice(dev, upload, res, sl->start, sl->end,
-                                                &dirty_flags[sl->buf_idx], &gpu_work, NULL);
-                                    }
-                                    else
-                                    {
-                                        if (xs_watch_count_traffic && sl->end > sl->start)
-                                            res->dbg_watch_compared += min(sl->end, res->desc.Width) - sl->start;
-                                        if (sl->run_count)
-                                        {
-                                            const struct xs_ww_diff_worker *wk = &wctx->workers[sl->wid];
-                                            UINT32 r = 0;
-
-                                            while (r < sl->run_count)
-                                            {
-                                                struct xs_uav_upload_batch b;
-                                                UINT64 base_off = wk->runs[sl->run_first + r].offset;
-                                                const BYTE *packed = wk->snap + sl->snap_base + base_off;
-
-                                                b.count = 0;
-                                                b.size = 0;
-                                                while (r < sl->run_count && b.count < ARRAY_SIZE(b.runs))
-                                                {
-                                                    const struct xs_uav_upload_run *src_r = &wk->runs[sl->run_first + r];
-                                                    if (b.count && b.size + src_r->size > XS_UAV_UPLOAD_RUN_MAX)
-                                                        break;
-                                                    b.runs[b.count++] = (struct xs_uav_upload_run){
-                                                        src_r->start, src_r->size, src_r->offset - base_off
-                                                    };
-                                                    b.size += src_r->size;
-                                                    ++r;
-                                                }
-                                                xs_uav_flush_uploads(dev, upload, res, &b,
-                                                        &dirty_flags[sl->buf_idx], &gpu_work, packed);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            else
-                            {
-                                for (s = 0; s < wctx->slice_count; ++s)
-                                {
-                                    const struct xs_ww_diff_slice *sl = &wctx->slices[s];
-                                    xs_uav_diff_and_upload_slice(dev, upload, sl->res, sl->start, sl->end,
-                                            &dirty_flags[sl->buf_idx], &gpu_work, NULL);
-                                }
-                            }
-                            wctx->slice_count = 0;
-                        }
+                        xs_ww_run_and_flush_par_slices(dev, upload, wctx, total_slice_bytes, dirty_flags, &gpu_work);
 #endif
                     }
 

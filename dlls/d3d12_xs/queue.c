@@ -358,6 +358,23 @@ static void xs_barrier_all_diag(ID3D12GraphicsCommandList *list)
     if (full_barrier) full_barrier(list);
 }
 
+static void xs_upload_pre_barrier(ID3D12GraphicsCommandList *list)
+{
+    static HRESULT (CDECL *full_barrier)(ID3D12GraphicsCommandList *);
+    static LONG resolved;
+
+    if (!resolved)
+    {
+        const char *option = XS_GETENV("XS_UPLOAD_PRE_BARRIER");
+        HMODULE backend = GetModuleHandleW(L"wined3d.dll");
+
+        if ((!option || strcmp(option, "0")) && backend)
+            full_barrier = (void *)GetProcAddress(backend, "vkd3d_full_memory_barrier");
+        InterlockedExchange(&resolved, 1);
+    }
+    if (full_barrier) full_barrier(list);
+}
+
 static ID3D12GraphicsCommandList *xs_get_upload_list_ex(struct xs_upload_recording *upload, bool wait)
 {
     struct xs_cmd_queue *q = upload->queue;
@@ -394,7 +411,12 @@ static ID3D12GraphicsCommandList *xs_get_upload_list_ex(struct xs_upload_recordi
             || FAILED(ID3D12GraphicsCommandList_Reset(q->upload_cl[slot], q->upload_alloc[slot], NULL)))
         return NULL;
 
-    xs_barrier_all_diag(q->upload_cl[slot]);
+    /* Serialize watched buffer/texture uploads (vkCmdCopyBuffer) after prior
+     * submissions' shader reads/writes on this queue to prevent WAR/WAW races. */
+    if (upload->type != D3D12_COMMAND_LIST_TYPE_COPY)
+        xs_upload_pre_barrier(q->upload_cl[slot]);
+    else
+        xs_barrier_all_diag(q->upload_cl[slot]);
     return upload->list = q->upload_cl[slot];
 }
 
@@ -2201,13 +2223,56 @@ static void xs_sched_pump(struct xs_device *dev, int force_all, struct xs_cmd_qu
     }
     do
     {
-        LONG qi, nq = dev->epoch_queue_count < (LONG)ARRAY_SIZE(dev->epoch_queues) ? dev->epoch_queue_count
+        LONG oi, nq = dev->epoch_queue_count < (LONG)ARRAY_SIZE(dev->epoch_queues) ? dev->epoch_queue_count
                 : (LONG)ARRAY_SIZE(dev->epoch_queues);
+        LONG order[ARRAY_SIZE(dev->epoch_queues)];
+        UINT64 ready_seq = 0;
         now = GetTickCount64();
         progress = false;
-        for (qi = 0; qi < nq; ++qi)
+        /* If any queue has a ready (un-deferred or coalesce-expired) head piece,
+         * clear deferred on earlier-enqueued pieces across all queues and pump in
+         * ascending enq_seq order so earlier async compute producers submit before
+         * later direct consumers without ever blocking or deadlocking waits. */
+        for (oi = 0; oi < nq; ++oi)
         {
-            struct xs_cmd_queue *q = dev->epoch_queues[qi];
+            struct xs_cmd_queue *q = dev->epoch_queues[oi];
+            struct xs_held *h = q ? q->held_head : NULL;
+            if (!h) continue;
+            if (h->kind != XS_HELD_PART || !h->deferred || force_all || presenting
+                    || (now >= h->since_ms && now - h->since_ms >= coalesce_ms))
+                if (h->enq_seq > ready_seq) ready_seq = h->enq_seq;
+        }
+        if (ready_seq)
+        {
+            for (oi = 0; oi < nq; ++oi)
+            {
+                struct xs_cmd_queue *q = dev->epoch_queues[oi];
+                struct xs_held *h;
+                if (!q) continue;
+                for (h = q->held_head; h && h->enq_seq <= ready_seq; h = h->next)
+                    if (h->kind == XS_HELD_PART) h->deferred = false;
+            }
+        }
+        for (oi = 0; oi < nq; ++oi) order[oi] = oi;
+        for (oi = 1; oi < nq; ++oi)
+        {
+            LONG idx = order[oi], j = oi;
+            UINT64 key = (dev->epoch_queues[idx] && dev->epoch_queues[idx]->held_head)
+                    ? dev->epoch_queues[idx]->held_head->enq_seq : UINT64_MAX;
+            while (j > 0)
+            {
+                LONG prev = order[j - 1];
+                UINT64 pkey = (dev->epoch_queues[prev] && dev->epoch_queues[prev]->held_head)
+                        ? dev->epoch_queues[prev]->held_head->enq_seq : UINT64_MAX;
+                if (pkey <= key) break;
+                order[j] = prev;
+                --j;
+            }
+            order[j] = idx;
+        }
+        for (oi = 0; oi < nq; ++oi)
+        {
+            struct xs_cmd_queue *q = dev->epoch_queues[order[oi]];
             if (!q) continue;
             while (q->held_head)
             {
@@ -2479,6 +2544,7 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
     ID3D12CommandList *upload_cl;
     struct xs_dirty_tex_item held_texs[XS_PLACED_TEXTURES_PER_SUBMIT];
     bool upload_locked = false;
+    bool sync_shared = q->dev && q->dev->shared_host_queue && q->host_queue != q->dev->shared_host_queue;
     UINT32 upload_slot = 0, n_held = 0;
     UINT64 epoch = 0;
     UINT i, n = 0;
@@ -2489,6 +2555,7 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
     if ((SIZE_T)count + 1 > ARRAY_SIZE(stack_cls)
             && !(host_cls = HeapAlloc(GetProcessHeap(), 0, ((SIZE_T)count + 1) * sizeof(*host_cls))))
         return;
+    if (sync_shared) EnterCriticalSection(&q->dev->submit_lock);
     xs_refresh_submit_pages(q->dev, NULL, lists, count);
     {
         LONG64 ft0 = xs_ft_now();
@@ -2498,6 +2565,8 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
     }
     if (xs_sparse_failed(q->dev))
     {
+        if (upload_locked) LeaveCriticalSection(&q->dev->upload_lock);
+        if (sync_shared) LeaveCriticalSection(&q->dev->submit_lock);
         if (host_cls != stack_cls) HeapFree(GetProcessHeap(), 0, host_cls);
         return;
     }
@@ -2650,9 +2719,12 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
     xs_desc_publish_pending_textures(q->dev);
     if (lists) xs_queue_defer_writes(q, lists, count, epoch);
     if (lists) xs_queue_stage_check(q->dev, lists, count);
+    if (upload_cl && sync_shared && q->epoch_fence && epoch)
+        ID3D12CommandQueue_Wait(q->dev->shared_host_queue, q->epoch_fence, epoch);
     if (upload_cl) xs_cq_retire_uploads(q, upload_slot, epoch);
     if (upload_locked)
         LeaveCriticalSection(&q->dev->upload_lock);
+    if (sync_shared) LeaveCriticalSection(&q->dev->submit_lock);
     if (n_held) xs_device_release_dirty_tex_refs(held_texs, n_held);
 
     if (host_cls != stack_cls) HeapFree(GetProcessHeap(), 0, host_cls);

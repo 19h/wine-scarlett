@@ -3741,6 +3741,7 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
         ReleaseSRWLockExclusive(&q->dev->dump_present_lock);
     }
     xs_device_sweep_host_copies(q->dev);
+    xs_device_drain_texture_events(q->dev);
     xs_device_drain_retired_resources(q->dev, false);
     if (!plane_count || !planes || !planes[0].ResourceCount || !planes[0].ppResources)
         return S_OK;

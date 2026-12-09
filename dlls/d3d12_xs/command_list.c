@@ -2693,7 +2693,12 @@ static void WINAPI xs_cl_CopyTextureRegion(struct xs_cmd_list *cl, const D3D12_T
     if (s.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
         s.PlacedFootprint.Footprint.Format = xs_sanitize_format(s.PlacedFootprint.Footprint.Format);
     if (d.pResource)
-        d.pResource = ((struct xs_resource *)d.pResource)->host_res;
+    {
+        struct xs_resource *dr = (struct xs_resource *)d.pResource;
+        if (dr->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+            __atomic_store_n(&dr->gpu_written, true, __ATOMIC_RELEASE);
+        d.pResource = dr->host_res;
+    }
     if (s.pResource)
         s.pResource = ((struct xs_resource *)s.pResource)->host_res;
     if (d.pResource && s.pResource)
@@ -2744,7 +2749,11 @@ static void WINAPI xs_cl_CopyResource(struct xs_cmd_list *cl, struct xs_resource
     xs_cl_cmd_mark(cl, "CopyResource");
     dbg_bc_site(cl, 7);
     if (cl->host_cl && dst && dst->host_res && src && src->host_res)
+    {
+        if (dst->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+            __atomic_store_n(&dst->gpu_written, true, __ATOMIC_RELEASE);
         ID3D12GraphicsCommandList6_CopyResource(cl->host_cl, dst->host_res, src->host_res);
+    }
 }
 
 static void WINAPI xs_cl_CopyTiles(struct xs_cmd_list *cl, struct xs_resource *r, const D3D12_TILED_RESOURCE_COORDINATE *c,
@@ -2757,7 +2766,11 @@ static void WINAPI xs_cl_ResolveSubresource(struct xs_cmd_list *cl, struct xs_re
     xs_cl_cmd_mark(cl, "CopyTiles");
     dbg_bc_site(cl, 8);
     if (cl->host_cl && dst && dst->host_res && src && src->host_res)
+    {
+        if (dst->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+            __atomic_store_n(&dst->gpu_written, true, __ATOMIC_RELEASE);
         ID3D12GraphicsCommandList6_ResolveSubresource(cl->host_cl, dst->host_res, ds, src->host_res, ss, xs_sanitize_format(fmt));
+    }
 }
 
 static void WINAPI xs_cl_IASetPrimitiveTopology(struct xs_cmd_list *cl, D3D12_PRIMITIVE_TOPOLOGY topo)
@@ -4116,6 +4129,11 @@ static void WINAPI xs_cl_OMSetRenderTargets(struct xs_cmd_list *cl, UINT num_rt,
             else if (xs_desc_resolve_cpu(cl->dev, rts[i], &rh, &ri, &tmp) && rh && ri < rh->desc.NumDescriptors)
                 new_rts[i] = rh->entries[ri].res;
         }
+        if (dr && dr->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+            __atomic_store_n(&dr->gpu_written, true, __ATOMIC_RELEASE);
+        for (i = 0; i < num_rt; ++i)
+            if (new_rts[i] && new_rts[i]->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+                __atomic_store_n(&new_rts[i]->gpu_written, true, __ATOMIC_RELEASE);
         if (cl->dev->dump_collect || xs_dump_targets_wanted())
         {
             if (dr) xs_dump_note_target(cl->dev, dr, 'D', false);
@@ -4183,6 +4201,9 @@ static void WINAPI xs_cl_ClearDSV(struct xs_cmd_list *cl, D3D12_CPU_DESCRIPTOR_H
         WARN("FDUMP[%I64u] ClearDSV fl=%#x depth=%.2f stencil=%u nr=%u\n", cl->dev->dbg_present_count, (UINT)fl, depth, (UINT)stencil, nr);
     if (cl->host_cl && xs_desc_resolve_cpu(cl->dev, dsv, &dh, &di, &hd))
     {
+        if (dh && di < dh->desc.NumDescriptors && dh->entries[di].res
+                && dh->entries[di].res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+            __atomic_store_n(&dh->entries[di].res->gpu_written, true, __ATOMIC_RELEASE);
         if (!nr && dh && di < dh->desc.NumDescriptors)
         {
             struct xs_resource *dr = dh->entries[di].res;
@@ -4209,6 +4230,9 @@ static void WINAPI xs_cl_ClearRTV(struct xs_cmd_list *cl, D3D12_CPU_DESCRIPTOR_H
                 rgba ? rgba[0] : 0.f, rgba ? rgba[1] : 0.f, rgba ? rgba[2] : 0.f, rgba ? rgba[3] : 0.f, nr);
     if (cl->host_cl && xs_desc_resolve_cpu(cl->dev, rtv, &dh, &idx, &hr))
     {
+        if (dh && idx < dh->desc.NumDescriptors && dh->entries[idx].res
+                && dh->entries[idx].res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+            __atomic_store_n(&dh->entries[idx].res->gpu_written, true, __ATOMIC_RELEASE);
         if (rgba && dh && idx < dh->desc.NumDescriptors && dh->entries[idx].format == DXGI_FORMAT_A8_UNORM)
         {
             FLOAT a8_c[4] = { rgba[3], rgba[3], rgba[3], rgba[3] };
@@ -4253,6 +4277,8 @@ static void WINAPI xs_cl_ClearUAVUint(struct xs_cmd_list *cl, D3D12_GPU_DESCRIPT
         hres = xs_uav_clear_host_res(r, cdh, cidx, gdh, gidx);
         if (hres)
         {
+            if (r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+                __atomic_store_n(&r->gpu_written, true, __ATOMIC_RELEASE);
             ID3D12GraphicsCommandList6_ClearUnorderedAccessViewUint(cl->host_cl, hg, hc, hres, v, nr, rects);
             if (hres == r->uav_depth_twin) InterlockedOr(&r->uav_twin_dirty, 1);
             else if (hres == r->uav_stencil_twin) InterlockedOr(&r->uav_twin_dirty, 2);
@@ -4282,6 +4308,8 @@ static void WINAPI xs_cl_ClearUAVFloat(struct xs_cmd_list *cl, D3D12_GPU_DESCRIP
         hres = xs_uav_clear_host_res(r, cdh, cidx, gdh, gidx);
         if (hres)
         {
+            if (r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+                __atomic_store_n(&r->gpu_written, true, __ATOMIC_RELEASE);
             ID3D12GraphicsCommandList6_ClearUnorderedAccessViewFloat(cl->host_cl, hg, hc, hres, v, nr, rects);
             if (hres == r->uav_depth_twin) InterlockedOr(&r->uav_twin_dirty, 1);
             else if (hres == r->uav_stencil_twin) InterlockedOr(&r->uav_twin_dirty, 2);
@@ -5349,6 +5377,8 @@ static void WINAPI xs_cl_ResolveSubresourceRegion(struct xs_cmd_list *cl, struct
 {
     if (cl->host_cl && dst && dst->host_res && src && src->host_res)
     {
+        if (dst->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+            __atomic_store_n(&dst->gpu_written, true, __ATOMIC_RELEASE);
         xs_cl_cmd_mark(cl, "ResolveSubresourceRegion");
         ID3D12GraphicsCommandList6_ResolveSubresourceRegion(cl->host_cl, dst->host_res, ds, dx, dy,
                 src->host_res, ss, srect, xs_sanitize_format(fmt), mode);

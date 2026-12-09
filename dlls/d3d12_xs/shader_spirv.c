@@ -308,7 +308,7 @@ struct spv_ctx
     UINT32 t_img_dim_uav_u32_unk[8], t_ptr_uc_img_dim_uav_u32_unk[8];
     UINT32 t_img_dim_uav_i32_unk[8], t_ptr_uc_img_dim_uav_i32_unk[8];
     UINT32 t_sampler, t_ptr_uc_sampler;
-    UINT32 t_cbv_struct, t_ptr_unif_cbv, t_ptr_unif_u32;
+    UINT32 t_cbv_struct, t_ptr_unif_cbv, t_ptr_unif_u32, t_ptr_unif_v4u32;
 
     /* Runtime descriptor arrays (mutable heap + sampler heap, created lazily) */
     UINT32 var_heap_cbv;
@@ -3019,6 +3019,12 @@ static void ensure_cbv_type(struct spv_ctx *c)
     spv_put(&c->sec_types, c->t_ptr_unif_u32);
     spv_put(&c->sec_types, SpvStorageClassUniform);
     spv_put(&c->sec_types, c->t_u32);
+
+    c->t_ptr_unif_v4u32 = alloc_id(c);
+    spv_op(&c->sec_types, SpvOpTypePointer, 4);
+    spv_put(&c->sec_types, c->t_ptr_unif_v4u32);
+    spv_put(&c->sec_types, SpvStorageClassUniform);
+    spv_put(&c->sec_types, c->t_v4u32);
 }
 
 static UINT32 ensure_heap_cbv_array(struct spv_ctx *c)
@@ -4415,13 +4421,56 @@ static UINT32 emit_buffer_read_u32(struct spv_ctx *c, UINT8 sbase, UINT32 byte_o
 static void emit_buffer_read_dwords_from_source(struct spv_ctx *c, struct buffer_read_source *source,
         UINT8 sbase, UINT32 byte_offset, UINT32 count, UINT32 *values)
 {
-    UINT32 k;
+    UINT32 k, c_off;
 
+    if (source->kind == BUFFER_READ_UNKNOWN) resolve_buffer_read_source(c, source, sbase, count > 1);
+    if (source->kind == BUFFER_READ_UNKNOWN)
+    {
+        for (k = 0; k < count; ++k) values[k] = const_u32(c, 0);
+        return;
+    }
+    if (source->kind == BUFFER_READ_CBV && count >= 2 && find_const_bits(c, byte_offset, c->t_u32, &c_off))
+    {
+        UINT32 cur_vec = ~0u, cur_v4 = 0;
+
+        for (k = 0; k < count; ++k)
+        {
+            UINT32 off = c_off + k * 4u;
+            UINT32 vec = off >> 4;
+            UINT32 lane = (off >> 2) & 3u;
+
+            if (vec != cur_vec)
+            {
+                if (k + 1u < count && ((c_off + (k + 1u) * 4u) >> 4) == vec)
+                {
+                    UINT32 ptr = alloc_id(c);
+
+                    spv_op(&c->sec_body, SpvOpAccessChain, source->heap_index ? 7 : 6);
+                    spv_put(&c->sec_body, c->t_ptr_unif_v4u32);
+                    spv_put(&c->sec_body, ptr);
+                    spv_put(&c->sec_body, source->resource);
+                    if (source->heap_index) spv_put(&c->sec_body, source->heap_index);
+                    spv_put(&c->sec_body, const_u32(c, 0));
+                    spv_put(&c->sec_body, const_u32(c, vec));
+                    if (source->non_uniform) add_decor(c, ptr, SpvDecorationNonUniform);
+                    cur_v4 = emit_load(c, c->t_v4u32, ptr);
+                    cur_vec = vec;
+                }
+                else
+                {
+                    values[k] = emit_buffer_read_word(c, source, const_u32(c, off));
+                    continue;
+                }
+            }
+            values[k] = emit_extract(c, c->t_u32, cur_v4, lane);
+        }
+        return;
+    }
     for (k = 0; k < count; ++k)
     {
         UINT32 offset = k ? emit_binop(c, SpvOpIAdd, c->t_u32, byte_offset, const_u32(c, k * 4)) : byte_offset;
 
-        values[k] = emit_buffer_read(c, source, sbase, offset, count > 1);
+        values[k] = emit_buffer_read_word(c, source, offset);
     }
 }
 
@@ -6323,7 +6372,7 @@ static UINT32 ensure_stride_buf_img(struct spv_ctx *c, UINT32 slot)
 
     ensure_img_buf_srv_type(c);
     arr = ensure_heap_array(c, &c->var_heap_buf_srv, c->t_img_buf_srv, c->mutable_heap_set);
-    if (c->opt_hoist_desc && c->sec_body.is_main_body && (slot == XS_DESC_STRIDE_SLOT || slot == XS_DESC_RAW_METADATA_SLOT))
+    if (c->sec_body.is_main_body && (slot == XS_DESC_STRIDE_SLOT || slot == XS_DESC_RAW_METADATA_SLOT))
     {
         UINT32 *cached = (slot == XS_DESC_STRIDE_SLOT) ? &c->stride_buf_img : &c->raw_meta_img;
         if (!*cached)
@@ -17553,7 +17602,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
                 c->cs_mask_mode, c->exec_init_partial, c->ever_modifies_exec, allow_u, &ana))
         {
             c->ana = &ana;
-            c->uav_noncoherent = xs_spv_feature_opt_in("XS_UAV_NONCOHERENT") && !ana.uav_needs_coherent;
+            c->uav_noncoherent = xs_spv_feature_on("XS_UAV_NONCOHERENT") && !ana.uav_needs_coherent;
         }
         c->cur_bb_idx = 0;
         /* Fast straight-line path (single basic block -> zero loop/switch overhead!) */
@@ -17677,7 +17726,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
                     c->cs_mask_mode, c->exec_init_partial, c->ever_modifies_exec, allow_u, &ana))
             {
                 c->ana = &ana;
-                c->uav_noncoherent = xs_spv_feature_opt_in("XS_UAV_NONCOHERENT") && !ana.uav_needs_coherent;
+                c->uav_noncoherent = xs_spv_feature_on("XS_UAV_NONCOHERENT") && !ana.uav_needs_coherent;
             }
             c->cur_inst_flags = 0x0fu;
             emit_cfg_region(c, &cfg, 0, num_bbs, false, 0);

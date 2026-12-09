@@ -39,6 +39,50 @@
 #endif
 #include "wine/wined3d.h"
 #include "wine/winedxgi.h"
+#include "wine/vulkan.h"
+
+DEFINE_GUID(IID_IDXGIVkInteropFactory,  0x4c5e1b0d, 0xb0c8, 0x4131, 0xbf, 0xd8, 0x9b, 0x24, 0x76, 0xf7, 0xf4, 0x08);
+DEFINE_GUID(IID_IDXGIVkInteropFactory1, 0x2a289dbd, 0x2d0a, 0x4a51, 0x89, 0xf7, 0xf2, 0xad, 0xce, 0x46, 0x5c, 0xd6);
+DEFINE_GUID(IID_IDXGIVkInteropAdapter,  0x3a6d8f2c, 0xb0e8, 0x4ab4, 0xb4, 0xdc, 0x4f, 0xd2, 0x48, 0x91, 0xbf, 0xa5);
+
+typedef struct IDXGIVkInteropFactory1 IDXGIVkInteropFactory1;
+typedef struct IDXGIVkInteropFactory1Vtbl
+{
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(IDXGIVkInteropFactory1 *iface, REFIID riid, void **out);
+    ULONG (STDMETHODCALLTYPE *AddRef)(IDXGIVkInteropFactory1 *iface);
+    ULONG (STDMETHODCALLTYPE *Release)(IDXGIVkInteropFactory1 *iface);
+    void (STDMETHODCALLTYPE *GetVulkanInstance)(IDXGIVkInteropFactory1 *iface,
+            VkInstance *instance, PFN_vkGetInstanceProcAddr *vk_get_instance_proc_addr);
+    HRESULT (STDMETHODCALLTYPE *GetGlobalHDRState)(IDXGIVkInteropFactory1 *iface,
+            DXGI_COLOR_SPACE_TYPE *color_space, DXGI_HDR_METADATA_HDR10 *metadata);
+    HRESULT (STDMETHODCALLTYPE *SetGlobalHDRState)(IDXGIVkInteropFactory1 *iface,
+            DXGI_COLOR_SPACE_TYPE color_space, const DXGI_HDR_METADATA_HDR10 *metadata);
+} IDXGIVkInteropFactory1Vtbl;
+
+struct IDXGIVkInteropFactory1
+{
+    const IDXGIVkInteropFactory1Vtbl *lpVtbl;
+};
+
+typedef struct IDXGIVkInteropAdapter IDXGIVkInteropAdapter;
+typedef struct IDXGIVkInteropAdapterVtbl
+{
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(IDXGIVkInteropAdapter *iface, REFIID riid, void **out);
+    ULONG (STDMETHODCALLTYPE *AddRef)(IDXGIVkInteropAdapter *iface);
+    ULONG (STDMETHODCALLTYPE *Release)(IDXGIVkInteropAdapter *iface);
+    void (STDMETHODCALLTYPE *GetVulkanHandles)(IDXGIVkInteropAdapter *iface,
+            VkInstance *instance, VkPhysicalDevice *physical_device);
+} IDXGIVkInteropAdapterVtbl;
+
+struct IDXGIVkInteropAdapter
+{
+    const IDXGIVkInteropAdapterVtbl *lpVtbl;
+};
+
+struct dxgi_factory;
+BOOL dxgi_vulkan_interop_enabled(void);
+BOOL dxgi_factory_get_vulkan_instance(struct dxgi_factory *factory,
+        VkInstance *instance, PFN_vkGetInstanceProcAddr *vk_get_instance_proc_addr);
 
 enum dxgi_frame_latency
 {
@@ -114,11 +158,18 @@ HRESULT dxgi_set_private_data_interface(struct wined3d_private_store *store,
 struct dxgi_factory
 {
     IWineDXGIFactory IWineDXGIFactory_iface;
+    IDXGIVkInteropFactory1 IDXGIVkInteropFactory1_iface;
     LONG refcount;
     struct wined3d_private_store private_store;
     struct wined3d *wined3d;
     BOOL extended;
     HWND device_window;
+    HMODULE vk_module;
+    PFN_vkGetInstanceProcAddr vk_get_instance_proc_addr;
+    VkInstance vk_instance;
+    DXGI_COLOR_SPACE_TYPE hdr_color_space;
+    DXGI_HDR_METADATA_HDR10 hdr_metadata;
+    BOOL hdr_metadata_valid;
 };
 
 HRESULT dxgi_factory_create(REFIID riid, void **factory, BOOL extended);
@@ -160,11 +211,13 @@ struct dxgi_output *unsafe_impl_from_IDXGIOutput(IDXGIOutput *iface);
 struct dxgi_adapter
 {
     IWineDXGIAdapter IWineDXGIAdapter_iface;
+    IDXGIVkInteropAdapter IDXGIVkInteropAdapter_iface;
     LONG refcount;
     struct wined3d_adapter *wined3d_adapter;
     struct wined3d_private_store private_store;
     UINT ordinal;
     struct dxgi_factory *factory;
+    VkPhysicalDevice vk_physical_device;
 };
 
 HRESULT dxgi_adapter_create(struct dxgi_factory *factory, UINT ordinal,

@@ -1070,6 +1070,11 @@ struct xs_device
     struct xs_stage_watch_cache *stage_watch_cache;
     CRITICAL_SECTION submit_lock; /* serializes host queue submissions outside sched_lock (order: submit_lock -> sched_lock) */
     UINT64 sched_enq_seq; /* monotonic sequence for held items under sched_lock */
+    /* Per-frame execution counters for the top-right metrics HUD (flushed on CL Close / ExecuteCommandLists) */
+    volatile LONG hud_draws, hud_dispatches, hud_meshes, hud_indirects;
+    volatile LONG hud_pso_binds, hud_barriers, hud_copies;
+    volatile LONG hud_q_submits[4], hud_q_cls;
+    volatile LONG last_frame_left_out;
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);
@@ -1760,6 +1765,9 @@ struct xs_cmd_list
     struct xs_pso              *cmp_synced_pso;
     UINT32                      gfx_tbl_dirty_mask;
     UINT32                      cmp_tbl_dirty_mask;
+    /* Per-command-list execution counts flushed to dev on Close for the realtime metrics HUD */
+    UINT32                      hud_draws, hud_dispatches, hud_meshes, hud_indirects;
+    UINT32                      hud_pso_binds, hud_barriers, hud_copies;
 };
 C_ASSERT(offsetof(struct xs_cmd_list, m_Type) == 0x10);
 C_ASSERT(offsetof(struct xs_cmd_list, m_InlineBlock) == 0x18);
@@ -1834,6 +1842,10 @@ struct xs_cmd_queue
     BYTE                      *overlay_data[3];
     LONG                       overlay_drops;
     bool                       submitting; /* host submission popped from held_head is in flight (dev->sched_lock) */
+    /* XS_HUD: realtime top-right FPS & shader/runtime debugging overlay (all guarded by sc_lock) */
+    struct xs_hud_state       *hud;
+    ID3D12Resource            *hud_buffers[3];
+    BYTE                      *hud_data[3];
 };
 C_ASSERT(offsetof(struct xs_cmd_queue, m_Type) == 0x10);
 
@@ -2141,6 +2153,42 @@ void xs_sparse_accept_readback(struct xs_resource *res, UINT64 offset, const voi
 void xs_diag_dump(struct xs_device *dev);
 void xs_dbg_alloc_dump(void);
 HRESULT xs_host_D3D12GetDebugInterface(REFIID riid, void **out);
+
+/* Shader cache/translator cumulative counters (shader_cache.c) */
+extern volatile LONG   xs_shader_stat_mem_hits;
+extern volatile LONG   xs_shader_stat_disk_hits;
+extern volatile LONG   xs_shader_stat_translated;
+extern volatile LONG   xs_shader_stat_failed;
+extern volatile LONG   xs_shader_stat_unhandled;
+extern volatile LONG64 xs_shader_stat_spv_bytes;
+
+/* Per-frame metrics snapshot consumed by the top-right realtime HUD (hud.c) */
+struct xs_hud_frame
+{
+    UINT64 frame_num;
+    double wall_ms;
+    double ft_ms[XS_FT_COUNT];
+    LONG   ft_calls[XS_FT_COUNT];
+    double gpu_busy_ms;
+    LONG   gpu_subs, gpu_pending;
+    bool   gpu_prof_active;
+    UINT64 upload_bytes, upload_tex_bytes, stage_miss_bytes, stage_copy_bytes;
+    LONG   ei_clamped[4], ei_windowed;
+    LONG   stage_hits_fast, stage_hits_hash, stage_misses;
+    LONG   stage_n_memo, stage_n_shared, stage_n_new, stage_n_same, stage_n_copy;
+    LONG   stage_n_stale, stage_n_recycle, stage_n_pending, stage_n_fault, stage_n_refresh;
+    LONG   tbl_n_resync, tbl_n_changed, desc_evictions, desc_evictions_old;
+    LONG   ws_waits, ws_cuts, ws_held, ws_rel_value, ws_rel_flight, ws_rel_present, ws_rel_age, ws_signals_held;
+    LONG   draws, dispatches, meshes, indirects, pso_binds, barriers, copies;
+    LONG   q_submits[4], q_cls;
+    LONG   pso_drops, pso_left_out;
+};
+
+bool xs_hud_enabled(void);
+void xs_hud_on_frame(struct xs_cmd_queue *q, const struct xs_hud_frame *frame);
+void xs_hud_record_locked(struct xs_cmd_queue *q, UINT bb_idx, ID3D12Resource *bb,
+        DXGI_FORMAT sc_fmt, bool keepalive);
+void xs_hud_destroy_locked(struct xs_cmd_queue *q);
 
 /* xg_xs imports used for detiling placed textures */
 HRESULT CDECL XGCreateTextureComputer(const void *desc, void **out);

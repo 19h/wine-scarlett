@@ -741,6 +741,7 @@ static ULONG WINAPI xs_cq_Release(struct xs_cmd_queue *q)
                 if (q->present_slots[i].allocator) ID3D12CommandAllocator_Release(q->present_slots[i].allocator);
                 if (q->overlay_buffers[i]) ID3D12Resource_Release(q->overlay_buffers[i]);
             }
+            xs_hud_destroy_locked(q);
             if (q->present_fence) ID3D12Fence_Release(q->present_fence);
             if (q->present_event) CloseHandle(q->present_event);
         }
@@ -971,72 +972,217 @@ static inline bool xs_exec_prof_enabled(void)
 }
 
 /* One FRAME_T line per frame in the 3D world (per 50 frames before): wall time since the previous report, time
- * inside our entry points (summed over all title threads, so it can exceed wall), GPU busy time per queue. */
+ * inside our entry points (summed over all title threads, so it can exceed wall), GPU busy time per queue.
+ * Counters are harvested every frame so the realtime HUD stays current even before entering the 3D world, and
+ * accumulated until the next FRAME_T checkpoint so log output is unchanged. */
 static void xs_frame_stat(struct xs_cmd_queue *pq)
 {
     static const char *const names[XS_FT_COUNT] = { "exec", "uploads", "fence_wait", "transient_wait", "present", "close", "draw", "sync_wait", "pso_wait", "pso_compile", "pso_host",
             "up_collect", "up_lock", "up_heaps", "up_fullscan", "up_ww", "up_tex", "devlock_wait", "stage", "stage_sync",
             "sweep", "sweep_scan", "sweep_desc_wait", "gfx_root_skip", "up_tex_gpu", "pr_pump", "pr_swap" };
-    static LONG64 s_last;
+    static struct
+    {
+        LONG64 ft_ticks[XS_FT_COUNT];
+        LONG   ft_calls[XS_FT_COUNT];
+        LONG64 gp_busy[16];
+        LONG   gp_subs[16];
+        LONG   gp_pending[16];
+        UINT   gp_type[16];
+        bool   gp_active[16];
+        LONG   gp_count;
+        LONG64 upload_bytes, upload_tex_bytes, stage_miss_bytes, stage_copy_bytes;
+        LONG   ei_clamped[4], ei_windowed;
+        LONG   stage_hits_fast, stage_hits_hash, stage_misses;
+        LONG   stage_n_memo, stage_n_shared, stage_n_new, stage_n_same, stage_n_copy;
+        LONG   stage_n_stale, stage_n_recycle, stage_n_pending, stage_n_fault, stage_n_refresh;
+        LONG   tbl_n_resync, tbl_n_changed, desc_evictions, desc_evictions_old;
+        LONG   ws_waits, ws_cuts, ws_held, ws_rel_value, ws_rel_flight, ws_rel_present, ws_rel_age, ws_signals_held;
+    } acc;
+    static LONG64 s_last, s_last_hud;
     static UINT64 s_last_frame;
     struct xs_device *dev = pq->dev;
+    struct xs_hud_frame hf;
     LARGE_INTEGER fq;
     LONG64 now;
     char buf[1536];
     int o = 0, k;
     LONG64 t;
-    LONG c;
-    LONG i, n;
+    LONG c, i, n;
     double ms;
+    bool log_now;
 
     if (!dev) return;
     xs_opt_frame_dump(dev);
-    if (!dev->in_3d_world && (pq->present_count % 50ull)) return;
+    log_now = dev->in_3d_world || !(pq->present_count % 50ull);
+    if (!log_now && !xs_hud_enabled()) return;
+
     now = xs_ft_now();
     QueryPerformanceFrequency(&fq);
     ms = 1000.0 / (double)fq.QuadPart;
+
+    memset(&hf, 0, sizeof(hf));
+    hf.frame_num = pq->present_count;
+    hf.wall_ms = s_last_hud ? (double)(now - s_last_hud) * ms : 0.0;
+    s_last_hud = now;
+
+    for (k = 0; k < XS_FT_COUNT; ++k)
+    {
+        xs_ft_take(k, &t, &c);
+        hf.ft_ms[k] = (double)t * ms;
+        hf.ft_calls[k] = c;
+        acc.ft_ticks[k] += t;
+        acc.ft_calls[k] += c;
+    }
+
+    AcquireSRWLockShared(&dev->epoch_queues_lock);
+    n = dev->epoch_queue_count;
+    if (n > 16) n = 16;
+    if (n > acc.gp_count) acc.gp_count = n;
+    for (i = 0; i < n; ++i)
+    {
+        struct xs_cmd_queue *q = dev->epoch_queues[i];
+        LONG64 b;
+        LONG s, p;
+        if (!q || !q->gp_thread) continue;
+        b = __atomic_exchange_n(&q->gp_busy_ticks, 0, __ATOMIC_SEQ_CST);
+        s = InterlockedExchange(&q->gp_subs, 0);
+        p = q->gp_pending;
+        acc.gp_active[i] = true;
+        acc.gp_type[i] = (UINT)q->m_Type;
+        acc.gp_busy[i] += b;
+        acc.gp_subs[i] += s;
+        acc.gp_pending[i] = p;
+        hf.gpu_prof_active = true;
+        hf.gpu_busy_ms += (double)b * ms;
+        hf.gpu_subs += s;
+        hf.gpu_pending += p;
+    }
+    ReleaseSRWLockShared(&dev->epoch_queues_lock);
+
+    hf.upload_bytes      = (UINT64)__atomic_exchange_n(&dev->upload_bytes, 0, __ATOMIC_SEQ_CST);
+    hf.upload_tex_bytes  = (UINT64)__atomic_exchange_n(&dev->upload_tex_bytes, 0, __ATOMIC_SEQ_CST);
+    hf.stage_miss_bytes  = (UINT64)__atomic_exchange_n(&dev->stage_miss_bytes, 0, __ATOMIC_SEQ_CST);
+    hf.stage_copy_bytes  = (UINT64)__atomic_exchange_n(&dev->stage_copy_bytes, 0, __ATOMIC_SEQ_CST);
+    acc.upload_bytes     += (LONG64)hf.upload_bytes;
+    acc.upload_tex_bytes += (LONG64)hf.upload_tex_bytes;
+    acc.stage_miss_bytes += (LONG64)hf.stage_miss_bytes;
+    acc.stage_copy_bytes += (LONG64)hf.stage_copy_bytes;
+
+    for (k = 0; k < 4; ++k)
+    {
+        hf.ei_clamped[k] = InterlockedExchange(&dev->ei_clamped[k], 0);
+        acc.ei_clamped[k] += hf.ei_clamped[k];
+    }
+    hf.ei_windowed     = InterlockedExchange(&dev->ei_windowed, 0);
+    hf.stage_hits_fast = InterlockedExchange(&dev->stage_hits_fast, 0);
+    hf.stage_hits_hash = InterlockedExchange(&dev->stage_hits_hash, 0);
+    hf.stage_misses    = InterlockedExchange(&dev->stage_misses, 0);
+    acc.ei_windowed     += hf.ei_windowed;
+    acc.stage_hits_fast += hf.stage_hits_fast;
+    acc.stage_hits_hash += hf.stage_hits_hash;
+    acc.stage_misses    += hf.stage_misses;
+
+    if (dev->stage_ents)
+    {
+        hf.stage_n_memo    = InterlockedExchange(&dev->stage_n_memo, 0);
+        hf.stage_n_shared  = InterlockedExchange(&dev->stage_n_shared, 0);
+        hf.stage_n_new     = InterlockedExchange(&dev->stage_n_new, 0);
+        hf.stage_n_same    = InterlockedExchange(&dev->stage_n_same, 0);
+        hf.stage_n_copy    = InterlockedExchange(&dev->stage_n_copy, 0);
+        hf.stage_n_stale   = InterlockedExchange(&dev->stage_n_stale, 0);
+        hf.stage_n_recycle = InterlockedExchange(&dev->stage_n_recycle, 0);
+        hf.stage_n_pending = InterlockedExchange(&dev->stage_n_pending, 0);
+        hf.stage_n_fault   = InterlockedExchange(&dev->stage_n_fault, 0);
+        acc.stage_n_memo    += hf.stage_n_memo;
+        acc.stage_n_shared  += hf.stage_n_shared;
+        acc.stage_n_new     += hf.stage_n_new;
+        acc.stage_n_same    += hf.stage_n_same;
+        acc.stage_n_copy    += hf.stage_n_copy;
+        acc.stage_n_stale   += hf.stage_n_stale;
+        acc.stage_n_recycle += hf.stage_n_recycle;
+        acc.stage_n_pending += hf.stage_n_pending;
+        acc.stage_n_fault   += hf.stage_n_fault;
+    }
+
+    hf.stage_n_refresh    = InterlockedExchange(&dev->stage_n_refresh, 0);
+    hf.tbl_n_resync       = InterlockedExchange(&dev->tbl_n_resync, 0);
+    hf.tbl_n_changed      = InterlockedExchange(&dev->tbl_n_changed, 0);
+    hf.desc_evictions     = InterlockedExchange(&dev->desc_evictions, 0);
+    hf.desc_evictions_old = InterlockedExchange(&dev->desc_evictions_old, 0);
+    acc.stage_n_refresh    += hf.stage_n_refresh;
+    acc.tbl_n_resync       += hf.tbl_n_resync;
+    acc.tbl_n_changed      += hf.tbl_n_changed;
+    acc.desc_evictions     += hf.desc_evictions;
+    acc.desc_evictions_old += hf.desc_evictions_old;
+
+    hf.ws_waits        = InterlockedExchange(&dev->ws_waits, 0);
+    hf.ws_cuts         = InterlockedExchange(&dev->ws_cuts, 0);
+    hf.ws_held         = InterlockedExchange(&dev->ws_held, 0);
+    hf.ws_rel_value    = InterlockedExchange(&dev->ws_rel_value, 0);
+    hf.ws_rel_flight   = InterlockedExchange(&dev->ws_rel_flight, 0);
+    hf.ws_rel_present  = InterlockedExchange(&dev->ws_rel_present, 0);
+    hf.ws_rel_age      = InterlockedExchange(&dev->ws_rel_age, 0);
+    hf.ws_signals_held = InterlockedExchange(&dev->ws_signals_held, 0);
+    acc.ws_waits        += hf.ws_waits;
+    acc.ws_cuts         += hf.ws_cuts;
+    acc.ws_held         += hf.ws_held;
+    acc.ws_rel_value    += hf.ws_rel_value;
+    acc.ws_rel_flight   += hf.ws_rel_flight;
+    acc.ws_rel_present  += hf.ws_rel_present;
+    acc.ws_rel_age      += hf.ws_rel_age;
+    acc.ws_signals_held += hf.ws_signals_held;
+
+    /* Per-frame execution counters for the HUD */
+    hf.draws      = __atomic_exchange_n(&dev->hud_draws, 0, __ATOMIC_RELAXED);
+    hf.dispatches = __atomic_exchange_n(&dev->hud_dispatches, 0, __ATOMIC_RELAXED);
+    hf.meshes     = __atomic_exchange_n(&dev->hud_meshes, 0, __ATOMIC_RELAXED);
+    hf.indirects  = __atomic_exchange_n(&dev->hud_indirects, 0, __ATOMIC_RELAXED);
+    hf.pso_binds  = __atomic_exchange_n(&dev->hud_pso_binds, 0, __ATOMIC_RELAXED);
+    hf.barriers   = __atomic_exchange_n(&dev->hud_barriers, 0, __ATOMIC_RELAXED);
+    hf.copies     = __atomic_exchange_n(&dev->hud_copies, 0, __ATOMIC_RELAXED);
+    for (k = 0; k < 4; ++k)
+        hf.q_submits[k] = __atomic_exchange_n(&dev->hud_q_submits[k], 0, __ATOMIC_RELAXED);
+    hf.q_cls        = __atomic_exchange_n(&dev->hud_q_cls, 0, __ATOMIC_RELAXED);
+    hf.pso_drops    = pq->overlay_drops;
+    hf.pso_left_out = __atomic_load_n(&dev->last_frame_left_out, __ATOMIC_RELAXED);
+
+    xs_hud_on_frame(pq, &hf);
+
+    if (!log_now) return;
     if (s_last)
     {
         for (k = 0; k < XS_FT_COUNT && o < (int)sizeof(buf) - 64; ++k)
         {
-            xs_ft_take(k, &t, &c);
-            if (c)
+            if (acc.ft_calls[k])
             {
                 UINT32 period = k == XS_FT_DRAW || k == XS_FT_STAGE ? xs_ft_sample_period(k) : 1u;
 
-                o += snprintf(buf + o, sizeof(buf) - o, " %s=%.1f(%ld)", names[k], (double)t * ms, (long)c);
+                o += snprintf(buf + o, sizeof(buf) - o, " %s=%.1f(%ld)", names[k], (double)acc.ft_ticks[k] * ms, (long)acc.ft_calls[k]);
                 if (period > 1)
                     o += snprintf(buf + o, sizeof(buf) - o, " %s_sample=%u", names[k], period);
             }
         }
-        AcquireSRWLockShared(&dev->epoch_queues_lock);
-        n = dev->epoch_queue_count;
-        for (i = 0; i < n && o < (int)sizeof(buf) - 64; ++i)
+        for (i = 0; i < acc.gp_count && o < (int)sizeof(buf) - 64; ++i)
         {
-            struct xs_cmd_queue *q = dev->epoch_queues[i];
-            LONG64 b;
-            LONG s;
-            if (!q || !q->gp_thread) continue;
-            b = __atomic_exchange_n(&q->gp_busy_ticks, 0, __ATOMIC_SEQ_CST);
-            s = InterlockedExchange(&q->gp_subs, 0);
-            if (s || b) o += snprintf(buf + o, sizeof(buf) - o, " gpu_q%ld[t%u]=%.1f(%ld,pend %ld)", (long)i, (UINT)q->m_Type,
-                    (double)b * ms, (long)s, (long)q->gp_pending);
+            if (!acc.gp_active[i]) continue;
+            if (acc.gp_subs[i] || acc.gp_busy[i])
+                o += snprintf(buf + o, sizeof(buf) - o, " gpu_q%ld[t%u]=%.1f(%ld,pend %ld)", (long)i, acc.gp_type[i],
+                        (double)acc.gp_busy[i] * ms, (long)acc.gp_subs[i], (long)acc.gp_pending[i]);
         }
-        ReleaseSRWLockShared(&dev->epoch_queues_lock);
         /* Bytes staged for host -> GPU copies; indirect executes clamped by their own dispatch (draw, indexed,
          * dispatch, mesh) / served from a clamp window (command_list.c, "Indirect clamp windows") */
         if (o < (int)sizeof(buf) - 64)
             o += snprintf(buf + o, sizeof(buf) - o, " upload=%.1fMiB(tex %.1f) ei_clamp=%ld/%ld/%ld/%ld ei_window=%ld",
-                    (double)__atomic_exchange_n(&dev->upload_bytes, 0, __ATOMIC_SEQ_CST) / 1048576.0,
-                    (double)__atomic_exchange_n(&dev->upload_tex_bytes, 0, __ATOMIC_SEQ_CST) / 1048576.0,
-                    (long)InterlockedExchange(&dev->ei_clamped[0], 0), (long)InterlockedExchange(&dev->ei_clamped[1], 0),
-                    (long)InterlockedExchange(&dev->ei_clamped[2], 0), (long)InterlockedExchange(&dev->ei_clamped[3], 0),
-                    (long)InterlockedExchange(&dev->ei_windowed, 0));
+                    (double)acc.upload_bytes / 1048576.0,
+                    (double)acc.upload_tex_bytes / 1048576.0,
+                    (long)acc.ei_clamped[0], (long)acc.ei_clamped[1],
+                    (long)acc.ei_clamped[2], (long)acc.ei_clamped[3],
+                    (long)acc.ei_windowed);
         if (o < (int)sizeof(buf) - 96)
             o += snprintf(buf + o, sizeof(buf) - o, " stage_fast/hash/miss=%ld/%ld/%ld(%.1fMiB)",
-                    (long)InterlockedExchange(&dev->stage_hits_fast, 0), (long)InterlockedExchange(&dev->stage_hits_hash, 0),
-                    (long)InterlockedExchange(&dev->stage_misses, 0),
-                    (double)__atomic_exchange_n(&dev->stage_miss_bytes, 0, __ATOMIC_SEQ_CST) / 1048576.0);
+                    (long)acc.stage_hits_fast, (long)acc.stage_hits_hash,
+                    (long)acc.stage_misses,
+                    (double)acc.stage_miss_bytes / 1048576.0);
         /* Mirror slots (resource.c): binds answered from the list's own notes / by a slot that existed / by a new
          * slot; slots found unchanged / rewritten in place when brought up to date (MiB copied, new slots included);
          * notes whose slot was recycled before their list was given to a queue, next to the ring quarters recycled
@@ -1045,24 +1191,24 @@ static void xs_frame_stat(struct xs_cmd_queue *pq)
         if (dev->stage_ents && o < (int)sizeof(buf) - 200)
             o += snprintf(buf + o, sizeof(buf) - o,
                     " mirror_memo/shared/new=%ld/%ld/%ld sync_same/changed=%ld/%ld(%.1fMiB) stale=%ld recycle=%ld pend_rw=%ld fault=%ld",
-                    (long)InterlockedExchange(&dev->stage_n_memo, 0), (long)InterlockedExchange(&dev->stage_n_shared, 0),
-                    (long)InterlockedExchange(&dev->stage_n_new, 0), (long)InterlockedExchange(&dev->stage_n_same, 0),
-                    (long)InterlockedExchange(&dev->stage_n_copy, 0),
-                    (double)__atomic_exchange_n(&dev->stage_copy_bytes, 0, __ATOMIC_SEQ_CST) / 1048576.0,
-                    (long)InterlockedExchange(&dev->stage_n_stale, 0), (long)InterlockedExchange(&dev->stage_n_recycle, 0),
-                    (long)InterlockedExchange(&dev->stage_n_pending, 0), (long)InterlockedExchange(&dev->stage_n_fault, 0));
+                    (long)acc.stage_n_memo, (long)acc.stage_n_shared,
+                    (long)acc.stage_n_new, (long)acc.stage_n_same,
+                    (long)acc.stage_n_copy,
+                    (double)acc.stage_copy_bytes / 1048576.0,
+                    (long)acc.stage_n_stale, (long)acc.stage_n_recycle,
+                    (long)acc.stage_n_pending, (long)acc.stage_n_fault);
         if (o < (int)sizeof(buf) - 60)
             o += snprintf(buf + o, sizeof(buf) - o, " snap_refresh=%ld tbl_resync/changed=%ld/%ld desc_evict/old=%ld/%ld",
-                    (long)InterlockedExchange(&dev->stage_n_refresh, 0),
-                    (long)InterlockedExchange(&dev->tbl_n_resync, 0), (long)InterlockedExchange(&dev->tbl_n_changed, 0),
-                    (long)InterlockedExchange(&dev->desc_evictions, 0),
-                    (long)InterlockedExchange(&dev->desc_evictions_old, 0));
-        if (o < (int)sizeof(buf) - 120 && (dev->ws_waits || dev->sched_held))
+                    (long)acc.stage_n_refresh,
+                    (long)acc.tbl_n_resync, (long)acc.tbl_n_changed,
+                    (long)acc.desc_evictions,
+                    (long)acc.desc_evictions_old);
+        if (o < (int)sizeof(buf) - 120 && (acc.ws_waits || dev->sched_held))
             o += snprintf(buf + o, sizeof(buf) - o, " waits=%ld cuts=%ld held=%ld rel_value/flight/present/age=%ld/%ld/%ld/%ld sig_held=%ld still=%ld",
-                    (long)InterlockedExchange(&dev->ws_waits, 0), (long)InterlockedExchange(&dev->ws_cuts, 0),
-                    (long)InterlockedExchange(&dev->ws_held, 0), (long)InterlockedExchange(&dev->ws_rel_value, 0),
-                    (long)InterlockedExchange(&dev->ws_rel_flight, 0), (long)InterlockedExchange(&dev->ws_rel_present, 0),
-                    (long)InterlockedExchange(&dev->ws_rel_age, 0), (long)InterlockedExchange(&dev->ws_signals_held, 0),
+                    (long)acc.ws_waits, (long)acc.ws_cuts,
+                    (long)acc.ws_held, (long)acc.ws_rel_value,
+                    (long)acc.ws_rel_flight, (long)acc.ws_rel_present,
+                    (long)acc.ws_rel_age, (long)acc.ws_signals_held,
                     (long)dev->sched_held);
         buf[o] = 0;
         if (o <= 860)
@@ -1111,10 +1257,7 @@ static void xs_frame_stat(struct xs_cmd_queue *pq)
                     (double)q3 * ms, (long)q3n, (double)qo * ms, (long)qon);
         }
     }
-    else
-    {
-        for (k = 0; k < XS_FT_COUNT; ++k) xs_ft_take(k, &t, &c);
-    }
+    memset(&acc, 0, sizeof(acc));
     s_last = now;
     s_last_frame = pq->present_count;
 }
@@ -3002,6 +3145,12 @@ static void WINAPI xs_cq_ExecuteCommandLists(struct xs_cmd_queue *q, UINT count,
     if (q->dev && lists) xs_stage_refresh_snapshots(q->dev, lists, count);
     if (q->dev && lists) stage_seq = xs_stage_sync_lists(q->dev, lists, count);
     xs_cq_exec_ordered(q, count, lists, stage_seq);
+    if (q->dev)
+    {
+        UINT qt = (UINT)q->m_Type <= 3u ? (UINT)q->m_Type : 1u;
+        __atomic_fetch_add(&q->dev->hud_q_submits[qt], 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&q->dev->hud_q_cls, (LONG)count, __ATOMIC_RELAXED);
+    }
     if (xs_exec_prof_enabled())
     {
         UINT qt = (UINT)q->m_Type <= 3u ? (UINT)q->m_Type : 5u;
@@ -3734,7 +3883,7 @@ static void xs_pso_overlay_record_locked(struct xs_cmd_queue *q, UINT bb_idx, ID
 /* Record into the reset present list: the title image src into backbuffer bb, the compile strip over it, and the
  * states back. Closes the list; false if it cannot be closed. */
 static bool record_present_copy_locked(struct xs_cmd_queue *q, UINT bb_idx, ID3D12Resource *bb,
-        struct xs_resource *src, DXGI_FORMAT sc_fmt)
+        struct xs_resource *src, DXGI_FORMAT sc_fmt, bool keepalive)
 {
     D3D12_RESOURCE_STATES orig_src_state = src->current_state;
     D3D12_RESOURCE_BARRIER barriers[2];
@@ -3776,6 +3925,7 @@ static bool record_present_copy_locked(struct xs_cmd_queue *q, UINT bb_idx, ID3D
         ID3D12GraphicsCommandList_CopyTextureRegion(q->present_cl, &dloc, 0, 0, 0, &sloc, &box);
     }
     if (xs_pso_overlay_enabled()) xs_pso_overlay_record_locked(q, bb_idx, bb, sc_fmt);
+    if (xs_hud_enabled()) xs_hud_record_locked(q, bb_idx, bb, sc_fmt, keepalive);
 
     nb = 0;
     barriers[nb].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -3807,7 +3957,7 @@ void xs_device_present_keepalive(struct xs_device *dev)
     struct xs_resource *src;
     UINT i, bb_idx;
 
-    if (!dev || !xs_pso_overlay_enabled()) return;
+    if (!dev || (!xs_pso_overlay_enabled() && !xs_hud_enabled())) return;
     AcquireSRWLockShared(&dev->dump_present_lock);
     q = dev->present_queue;
     if (q)
@@ -3839,7 +3989,7 @@ void xs_device_present_keepalive(struct xs_device *dev)
         if ((slot->buffer || SUCCEEDED(IDXGISwapChain3_GetBuffer(q->swapchain, bb_idx,
                 &IID_ID3D12Resource, (void **)&slot->buffer)))
                 && begin_present_copy_locked(q, slot)
-                && record_present_copy_locked(q, bb_idx, slot->buffer, src, q->sc_format))
+                && record_present_copy_locked(q, bb_idx, slot->buffer, src, q->sc_format, true))
         {
             ID3D12CommandList *cl_ptr = (ID3D12CommandList *)q->present_cl;
 
@@ -3951,7 +4101,7 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
 
     direct_option = XS_GETENV("XS_DIRECT_PRESENT");
     direct_present = (!direct_option || strcmp(direct_option, "0")) && sc_fmt == DXGI_FORMAT_R8G8B8A8_UNORM
-            && !xs_pso_overlay_enabled();
+            && !xs_pso_overlay_enabled() && !xs_hud_enabled();
 
     EnterCriticalSection(&q->sc_lock);
     if (!ensure_present_resources_locked(q, hwnd, w, h, sc_fmt, direct_present))
@@ -3986,7 +4136,7 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
     if (!slot->buffer && FAILED(hr = IDXGISwapChain3_GetBuffer(q->swapchain, bb_idx,
             &IID_ID3D12Resource, (void **)&slot->buffer))) goto done;
     bb = slot->buffer;
-    if (begin_present_copy_locked(q, slot) && record_present_copy_locked(q, bb_idx, bb, src, sc_fmt))
+    if (begin_present_copy_locked(q, slot) && record_present_copy_locked(q, bb_idx, bb, src, sc_fmt, false))
     {
         ID3D12CommandList *cl_ptr = (ID3D12CommandList *)q->present_cl;
         LONG64 swap_t0;

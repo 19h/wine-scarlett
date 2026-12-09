@@ -173,7 +173,9 @@ static HRESULT vkd3d_allocate_device_memory(struct d3d12_device *device,
 
     allocate_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     allocate_info.pNext = dedicated_allocate_info;
-    if ((buffer_address = buffer_address && (device->vk_info.indirect_copy_queues || device->vk_info.mesh_batch_addresses)))
+    if ((buffer_address = buffer_address && (device->vk_info.indirect_copy_queues
+            || device->vk_info.mesh_batch_addresses
+            || (device->cuda_interop_mode != VKD3D_CUDA_INTEROP_OFF && device->vk_info.KHR_buffer_device_address))))
     {
         flags_info.pNext = allocate_info.pNext;
         flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
@@ -843,8 +845,9 @@ static HRESULT vkd3d_create_buffer_ex(struct d3d12_device *device,
             | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
             | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
 
-    if ((device->vk_info.indirect_copy_queues || device->vk_info.mesh_batch_addresses) && !import_host
-            && !(buffer_info.flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT))
+    if ((device->vk_info.indirect_copy_queues || device->vk_info.mesh_batch_addresses
+            || (device->cuda_interop_mode != VKD3D_CUDA_INTEROP_OFF && device->vk_info.KHR_buffer_device_address))
+            && !import_host && !(buffer_info.flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT))
         buffer_info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 
     if (device->vk_info.EXT_conditional_rendering)
@@ -1409,7 +1412,12 @@ static void d3d12_resource_destroy(struct d3d12_resource *resource, struct d3d12
     }
 
     if (resource->gpu_address)
-        vkd3d_gpu_va_allocator_free(&device->gpu_va_allocator, resource->gpu_address);
+    {
+        if (resource->flags & VKD3D_RESOURCE_NATIVE_GPU_VA)
+            vkd3d_gpu_va_allocator_unregister_native(&device->gpu_va_allocator, resource->gpu_address);
+        else
+            vkd3d_gpu_va_allocator_free(&device->gpu_va_allocator, resource->gpu_address);
+    }
 
     if (d3d12_resource_is_buffer(resource))
         VK_CALL(vkDestroyBuffer(device->vk_device, resource->u.vk_buffer, NULL));
@@ -2566,6 +2574,21 @@ HRESULT d3d12_committed_resource_create(struct d3d12_device *device,
     {
         d3d12_resource_Release(&object->ID3D12Resource2_iface);
         return hr;
+    }
+
+    if (device->cuda_interop_mode != VKD3D_CUDA_INTEROP_OFF && device->vk_info.KHR_buffer_device_address
+            && d3d12_resource_is_buffer(object) && !object->host_allocation
+            && !(object->flags & (VKD3D_RESOURCE_EXTERNAL | VKD3D_RESOURCE_SPARSE_BUFFER)))
+    {
+        VkDeviceAddress native_va = vkd3d_get_bound_buffer_address_ext(device, object);
+        if (native_va && vkd3d_gpu_va_allocator_register_native(&device->gpu_va_allocator,
+                native_va, object->desc.Width, object))
+        {
+            if (object->gpu_address)
+                vkd3d_gpu_va_allocator_free(&device->gpu_va_allocator, object->gpu_address);
+            object->gpu_address = native_va;
+            object->flags |= VKD3D_RESOURCE_NATIVE_GPU_VA;
+        }
     }
 
     TRACE("Created committed resource %p.\n", object);

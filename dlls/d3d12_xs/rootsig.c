@@ -100,22 +100,34 @@ void xs_root_sig_parse(struct xs_root_sig *rs, const BYTE *sanitized, SIZE_T siz
                     }
                     else if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
                     {
-                        UINT32 r, run_off = 0, nran = p->DescriptorTable.NumDescriptorRanges;
+                        UINT32 r, run_off = 0, total_ranges = p->DescriptorTable.NumDescriptorRanges, max_end = 0;
                         rs->params[i].num_dwords = 1;
                         rs->params[i].table_idx = tbl_idx++;
-                        if (nran > XS_MAX_TABLE_RANGES) nran = XS_MAX_TABLE_RANGES;
-                        rs->params[i].num_ranges = nran;
-                        for (r = 0; r < nran && p->DescriptorTable.pDescriptorRanges; ++r)
+                        rs->params[i].num_ranges = total_ranges > XS_MAX_TABLE_RANGES ? XS_MAX_TABLE_RANGES : total_ranges;
+                        for (r = 0; r < total_ranges && p->DescriptorTable.pDescriptorRanges; ++r)
                         {
                             const D3D12_DESCRIPTOR_RANGE *dr = &p->DescriptorTable.pDescriptorRanges[r];
+                            UINT32 end;
                             if (dr->OffsetInDescriptorsFromTableStart != D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND)
                                 run_off = dr->OffsetInDescriptorsFromTableStart;
-                            rs->params[i].ranges[r].range_type = dr->RangeType;
-                            rs->params[i].ranges[r].offset_in_descs = run_off;
-                            rs->params[i].ranges[r].num_descs = dr->NumDescriptors;
+                            if (r < XS_MAX_TABLE_RANGES)
+                            {
+                                rs->params[i].ranges[r].range_type = dr->RangeType;
+                                rs->params[i].ranges[r].offset_in_descs = run_off;
+                                rs->params[i].ranges[r].num_descs = dr->NumDescriptors;
+                            }
                             if (dr->NumDescriptors != UINT_MAX)
+                            {
+                                end = run_off + dr->NumDescriptors;
                                 run_off += dr->NumDescriptors;
+                            }
+                            else
+                            {
+                                end = run_off + 64u;
+                            }
+                            if (end > max_end) max_end = end;
                         }
+                        rs->params[i].table_sync_end = max_end;
                     }
                     else
                     {

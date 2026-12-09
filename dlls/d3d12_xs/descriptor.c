@@ -601,7 +601,7 @@ static void xs_desc_retire_twin(struct xs_desc_heap *h, UINT32 off)
     struct xs_twin_range *range = &h->twin_range[wide];
     struct xs_typed_twin *twin = &h->typed_twins[off];
 
-    twin->retire_epoch = __atomic_load_n(&h->dev->submit_epoch, __ATOMIC_RELAXED);
+    twin->retire_epoch = (UINT64)__atomic_load_n(&h->dev->submit_epoch, __ATOMIC_RELAXED) + 1u;
     if (wide)
     {
         /* Keep the same immutable view available through its hash key.
@@ -1186,8 +1186,12 @@ static UINT32 xs_desc_evict_age(void)
 static void xs_desc_touch_page_locked(struct xs_desc_heap *h, UINT32 page)
 {
     UINT32 index = page - XS_DESC_RING_PAGE0;
+    /* Stamp submit_epoch + 1u: a page touched during recording or pre-submit refresh
+     * belongs to a submission whose epoch has not yet been reserved, so it must never
+     * look older than safe_epoch before its command list finishes on the GPU. */
+    UINT64 touch_epoch = (UINT64)__atomic_load_n(&h->dev->submit_epoch, __ATOMIC_ACQUIRE) + 1u;
     __atomic_store_n(&h->pool_touch[index], (UINT32)h->dev->dbg_present_count, __ATOMIC_RELEASE);
-    __atomic_store_n(&h->pool_touch_epoch[index], (UINT64)h->dev->submit_epoch, __ATOMIC_RELEASE);
+    __atomic_store_n(&h->pool_touch_epoch[index], touch_epoch, __ATOMIC_RELEASE);
 }
 
 static void xs_desc_unlink_pending_page(struct xs_desc_heap *h, struct xs_desc_pending_page *page)
@@ -1274,8 +1278,11 @@ static UINT32 xs_desc_choose_pool_page(struct xs_desc_heap *h, UINT32 frame, UIN
 static UINT32 xs_desc_map_page(struct xs_desc_heap *h, UINT32 xpage)
 {
     UINT32 frame, i, best, best_age, pp;
-    UINT64 safe_epoch = xs_device_gpu_safe_epoch(h->dev);
+    UINT64 safe_epoch;
+    bool waited = false;
 
+retry:
+    safe_epoch = xs_device_gpu_safe_epoch(h->dev);
     AcquireSRWLockExclusive(&h->page_lock);
     if ((pp = h->ring_pt[xpage]))
     {
@@ -1287,15 +1294,43 @@ static UINT32 xs_desc_map_page(struct xs_desc_heap *h, UINT32 xpage)
     best = xs_desc_choose_pool_page(h, frame, safe_epoch);
     if (best == ~0u)
     {
-        static LONG warned;
-        if (InterlockedIncrement(&warned) <= 5)
-            ERR("descriptor page pool exhausted (heap %u, xbox page %u); reusing oldest page\n", h->heap_id, xpage);
+        /* First prefer any non-pinned page whose GPU epoch has already completed, ignoring age_limit. */
         for (i = 0, best_age = 0; i < XS_DESC_POOL_PAGES; ++i)
-            if (XS_DESC_RING_PAGE0 + i != h->populating_page && (best == ~0u || frame - h->pool_touch[i] > best_age))
+            if (XS_DESC_RING_PAGE0 + i != h->populating_page && h->pool_touch_epoch[i] <= safe_epoch
+                    && (best == ~0u || frame - h->pool_touch[i] > best_age))
             {
                 best = i;
                 best_age = frame - h->pool_touch[i];
             }
+        if (best == ~0u && !waited)
+        {
+            UINT64 min_epoch = ~0ull;
+            for (i = 0; i < XS_DESC_POOL_PAGES; ++i)
+                if (XS_DESC_RING_PAGE0 + i != h->populating_page && h->pool_touch_epoch[i] < min_epoch)
+                    min_epoch = h->pool_touch_epoch[i];
+            if (min_epoch != ~0ull)
+            {
+                ReleaseSRWLockExclusive(&h->page_lock);
+                xs_device_wait_safe_epoch(h->dev, min_epoch, 500);
+                waited = true;
+                goto retry;
+            }
+        }
+        if (best == ~0u)
+        {
+            static LONG warned;
+            LONG w = InterlockedIncrement(&warned);
+            if (w <= 32 || !(w & (w - 1)))
+                ERR("descriptor page pool exhausted #%ld (heap %u, xbox page %u, f=%u, safe=%I64u); reusing oldest page\n",
+                        (long)w, h->heap_id, xpage, frame, safe_epoch);
+            for (i = 0, best_age = 0; i < XS_DESC_POOL_PAGES; ++i)
+                if (XS_DESC_RING_PAGE0 + i != h->populating_page
+                        && (best == ~0u || frame - h->pool_touch[i] > best_age))
+                {
+                    best = i;
+                    best_age = frame - h->pool_touch[i];
+                }
+        }
     }
     if (h->pool_owner[best])
     {
@@ -1508,7 +1543,7 @@ UINT32 xs_desc_host_index(struct xs_desc_heap *h, UINT32 xbox_idx)
         if (pp && __atomic_load_n(&h->pool_touch[pp - XS_DESC_RING_PAGE0], __ATOMIC_ACQUIRE)
                     == (UINT32)h->dev->dbg_present_count
                 && __atomic_load_n(&h->pool_touch_epoch[pp - XS_DESC_RING_PAGE0], __ATOMIC_ACQUIRE)
-                    == (UINT64)h->dev->submit_epoch
+                    >= (UINT64)__atomic_load_n(&h->dev->submit_epoch, __ATOMIC_ACQUIRE) + 1u
                 && pp == __atomic_load_n(&h->ring_pt[xpage], __ATOMIC_ACQUIRE))
             return (pp << XS_DESC_PAGE_SHIFT) | (xbox_idx & ((1u << XS_DESC_PAGE_SHIFT) - 1u));
         /* Reserve this mapping while its owner is still protected from eviction. */
@@ -2935,6 +2970,83 @@ bool xs_desc_sync_range(struct xs_device *dev, struct xs_desc_heap *dst_heap, UI
     return true;
 }
 
+bool xs_desc_sync_mask(struct xs_device *dev, struct xs_desc_heap *dst_heap, UINT32 start_idx,
+        const UINT64 *mask, UINT32 max_slot)
+{
+    static int restage = -1;
+    static void (CDECL *begin_descriptor_batch)(ID3D12Device *, struct vkd3d_descriptor_write_batch *);
+    static void (CDECL *end_descriptor_batch)(struct vkd3d_descriptor_write_batch *);
+    static void (CDECL *set_group_batch)(ID3D12DescriptorHeap *);
+    static INIT_ONCE desc_batch_init = INIT_ONCE_STATIC_INIT;
+    struct vkd3d_descriptor_write_batch desc_batch;
+    bool desc_batch_active = false;
+    BOOL pending;
+    UINT32 limit, w, first_slot = ~0u, last_slot = 0, n_bits = 0;
+
+    if (!dev || !dst_heap || !dst_heap->shadow_cpu || !dst_heap->host_heap || !mask || !max_slot)
+        return false;
+    if (start_idx >= dst_heap->desc.NumDescriptors) return false;
+    limit = min(max_slot, dst_heap->desc.NumDescriptors - start_idx);
+    if (limit > XS_PSO_SLOT_WORDS * 64u) limit = XS_PSO_SLOT_WORDS * 64u;
+
+    for (w = 0; w < XS_PSO_SLOT_WORDS && w * 64u < limit; ++w)
+    {
+        UINT64 bits = mask[w];
+        UINT32 rem = limit - w * 64u;
+        if (rem < 64u) bits &= (1ull << rem) - 1ull;
+        if (!bits) continue;
+        if (first_slot == ~0u) first_slot = w * 64u + (UINT32)__builtin_ctzll(bits);
+        last_slot = w * 64u + (63u - (UINT32)__builtin_clzll(bits));
+        n_bits += (UINT32)__builtin_popcountll(bits);
+    }
+    if (!n_bits) return false;
+
+    /* Single contiguous span: delegate to xs_desc_sync_range for lock-free table_cache reuse. */
+    if (last_slot - first_slot + 1u == n_bits)
+        return xs_desc_sync_range(dev, dst_heap, start_idx + first_slot, n_bits);
+
+    if (restage < 0)
+    {
+        restage = XS_GETENV("XS_NO_RESTAGE") ? 0 : 1;
+        SetCriticalSectionSpinCount(&dev->desc_lock, 4000);
+    }
+    if (InitOnceBeginInitialize(&desc_batch_init, 0, &pending, NULL) && pending)
+    {
+        HMODULE module = GetModuleHandleW(L"wined3d.dll");
+        if (module)
+        {
+            begin_descriptor_batch = (void *)GetProcAddress(module, "vkd3d_begin_descriptor_write_batch");
+            end_descriptor_batch = (void *)GetProcAddress(module, "vkd3d_end_descriptor_write_batch");
+            set_group_batch = (void *)GetProcAddress(module, "vkd3d_set_descriptor_group_batch");
+        }
+        InitOnceComplete(&desc_batch_init, 0, NULL);
+    }
+    if (begin_descriptor_batch && end_descriptor_batch)
+    {
+        begin_descriptor_batch((ID3D12Device *)dev->host_dev, &desc_batch);
+        desc_batch_active = true;
+    }
+    EnterCriticalSection(&dev->desc_lock);
+    if (set_group_batch) set_group_batch(dst_heap->host_heap);
+    for (w = 0; w < XS_PSO_SLOT_WORDS && w * 64u < limit; ++w)
+    {
+        UINT64 bits = mask[w];
+        UINT32 rem = limit - w * 64u;
+        if (rem < 64u) bits &= (1ull << rem) - 1ull;
+        while (bits)
+        {
+            UINT32 slot = w * 64u + (UINT32)__builtin_ctzll(bits);
+            bits &= bits - 1ull;
+            xs_desc_sync_slot_locked(dev, dst_heap, start_idx + slot, restage != 0);
+        }
+    }
+    if (set_group_batch) set_group_batch(NULL);
+    LeaveCriticalSection(&dev->desc_lock);
+    if (desc_batch_active) end_descriptor_batch(&desc_batch);
+    xs_desc_flush_pending_pages(dev, dst_heap);
+    return true;
+}
+
 static bool xs_desc_commit_watch_pages(struct xs_desc_heap *h, UINT32 count)
 {
     if (!VirtualAlloc(h->watch_pages + h->watch_page_count,
@@ -3372,8 +3484,17 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
         page->pool_generation = pool_generation;
     }
     host_first = (host_page << XS_DESC_PAGE_SHIFT) + (idx & ((1u << XS_DESC_PAGE_SHIFT) - 1));
-    if (remapped || (!xs_desc_va_unchanged(dev, &page->va_range, &page->va_regions, page->va_generation, generation)
-            && !xs_desc_keep_watch_mappings(dev, h, page, first, generation)))
+    if (remapped)
+    {
+        /* A remapped pool page was freshly zeroed on the host: every slot (buffer, texture
+         * token, or sampler) must be re-mirrored, not only previously VA-mapped buffer slots. */
+        memset(page->accepted, 0, sizeof(page->accepted));
+        memset(page->mapped, 0, sizeof(page->mapped));
+        page->va_range = (struct xs_va_range){0};
+        page->va_regions.count = 0;
+    }
+    else if (!xs_desc_va_unchanged(dev, &page->va_range, &page->va_regions, page->va_generation, generation)
+            && !xs_desc_keep_watch_mappings(dev, h, page, first, generation))
     {
         for (i = 0; i < ARRAY_SIZE(page->mapped); ++i)
             page->accepted[i] &= ~page->mapped[i];
@@ -6603,6 +6724,7 @@ bool xs_desc_flush_stride_bufs(struct xs_device *dev, struct xs_upload_recording
             xs_dh_Release(h);
             continue;
         }
+        EnterCriticalSection(&dev->desc_lock);
         AcquireSRWLockShared(&h->page_lock);
         __atomic_store_n(&h->stride_dirty_any, 0, __ATOMIC_SEQ_CST);
         for (w = 0; w < n_words; ++w)
@@ -6613,6 +6735,7 @@ bool xs_desc_flush_stride_bufs(struct xs_device *dev, struct xs_upload_recording
         if (!any)
         {
             ReleaseSRWLockShared(&h->page_lock);
+            LeaveCriticalSection(&dev->desc_lock);
             xs_dh_Release(h);
             continue;
         }
@@ -6658,6 +6781,7 @@ bool xs_desc_flush_stride_bufs(struct xs_device *dev, struct xs_upload_recording
             }
         }
         ReleaseSRWLockShared(&h->page_lock);
+        LeaveCriticalSection(&dev->desc_lock);
 
         b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
         b.Transition.StateAfter = shader_state;

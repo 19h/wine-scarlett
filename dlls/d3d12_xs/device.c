@@ -341,7 +341,7 @@ void *xs_cmd_alloc_indirect_upload(struct xs_cmd_alloc *alloc, UINT size, UINT p
             found->next = *next;
             *next = found;
         }
-        if (!*next)
+        if (!*next || (*next)->size < size)
         {
             const D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_UPLOAD, .CreationNodeMask = 1, .VisibleNodeMask = 1};
             const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -906,6 +906,65 @@ static void copy_input_layout(struct xs_pso *p, const D3D12_INPUT_LAYOUT_DESC *i
     }
 }
 
+static void xs_pso_scan_stage_tables(struct xs_pso *p, const struct xs_shader_blob *blob,
+        enum xs_hw_stage stage, bool *all_ok)
+{
+    struct xs_fssm_program prog;
+    UINT32 i;
+
+    if (!blob || !blob->data || !blob->size) return;
+    if (!xs_dxbc_parse_fssm(blob->data, blob->size, stage, &prog))
+    {
+        *all_ok = false;
+        return;
+    }
+    if (prog.is_pc_dxbc || prog.is_raw_spirv)
+    {
+        *all_ok = false;
+        xs_fssm_free(&prog);
+        return;
+    }
+    for (i = 0; i < prog.used_res_count; ++i)
+    {
+        const struct xs_fssm_used_res *u = &prog.used_res[i];
+        UINT32 div, slot;
+        if (u->root_type != XS_ROOT_TABLE) continue;
+        div = (u->res_type == XS_RES_SAMPLER) ? 4u : 8u;
+        slot = u->table_offset_dwords / div;
+        if (u->root_slot >= XS_PSO_MAX_TABLES || slot >= XS_PSO_SLOT_WORDS * 64u)
+        {
+            *all_ok = false;
+            continue;
+        }
+        p->table_slot_mask[u->root_slot][slot >> 6] |= 1ull << (slot & 63u);
+        if (slot + 1u > p->table_slot_max[u->root_slot])
+            p->table_slot_max[u->root_slot] = slot + 1u;
+    }
+    xs_fssm_free(&prog);
+}
+
+static void xs_pso_scan_table_slots(struct xs_pso *p)
+{
+    bool all_ok = true;
+    if (!p) return;
+    memset(p->table_slot_max, 0, sizeof(p->table_slot_max));
+    memset(p->table_slot_mask, 0, sizeof(p->table_slot_mask));
+    p->table_slots_known = false;
+    if (p->is_compute)
+        xs_pso_scan_stage_tables(p, &p->cs, XS_STAGE_CS, &all_ok);
+    else
+    {
+        xs_pso_scan_stage_tables(p, &p->vs, XS_STAGE_VS, &all_ok);
+        xs_pso_scan_stage_tables(p, &p->ps, XS_STAGE_PS, &all_ok);
+        xs_pso_scan_stage_tables(p, &p->hs, XS_STAGE_HS, &all_ok);
+        xs_pso_scan_stage_tables(p, &p->ds, XS_STAGE_DS, &all_ok);
+        xs_pso_scan_stage_tables(p, &p->gs, XS_STAGE_GS, &all_ok);
+        xs_pso_scan_stage_tables(p, &p->ms, XS_STAGE_MS, &all_ok);
+        xs_pso_scan_stage_tables(p, &p->as, XS_STAGE_AS, &all_ok);
+    }
+    p->table_slots_known = all_ok;
+}
+
 static void xs_device_enqueue_precompile(struct xs_device *dev, struct xs_pso *p);
 
 /* A coverage variant goes through the same workers as an ordinary pipeline. Own its inputs
@@ -921,6 +980,9 @@ static struct xs_pso *xs_pso_create_quad_variant(struct xs_pso *p, UINT32 mask)
     v->depth_bounds_enable = p->depth_bounds_enable;
     v->gfx_desc = p->gfx_desc;
     v->quad_pixel_mask = mask;
+    v->table_slots_known = p->table_slots_known;
+    memcpy(v->table_slot_max, p->table_slot_max, sizeof(v->table_slot_max));
+    memcpy(v->table_slot_mask, p->table_slot_mask, sizeof(v->table_slot_mask));
     if (p->num_input_elems)
     {
         D3D12_INPUT_LAYOUT_DESC layout = {p->input_elems, p->num_input_elems};
@@ -964,6 +1026,7 @@ HRESULT xs_pso_create_graphics(struct xs_device *dev, const D3D12_GRAPHICS_PIPEL
     copy_shader_blob(&desc->HS, &p->hs);
     copy_shader_blob(&desc->DS, &p->ds);
     copy_shader_blob(&desc->GS, &p->gs);
+    xs_pso_scan_table_slots(p);
     xs_device_enqueue_precompile(dev, p);
     *out = p;
     return S_OK;
@@ -1137,6 +1200,7 @@ HRESULT xs_pso_create_compute(struct xs_device *dev, const D3D12_COMPUTE_PIPELIN
     if (xs_addr_in_module(desc->CS.pShaderBytecode, L"XboxBvhBuilder.dll"))
         p->is_bvh_builder = true;
     copy_shader_blob(&desc->CS, &p->cs);
+    xs_pso_scan_table_slots(p);
     xs_pso_classify(p);
     if (xs_pso_left_out(p))
     {
@@ -1370,6 +1434,7 @@ HRESULT xs_pso_create_stream(struct xs_device *dev, const D3D12_PIPELINE_STATE_S
         if (xs_addr_in_module(p->cmp_desc.CS.pShaderBytecode, L"XboxBvhBuilder.dll")) p->is_bvh_builder = true;
         xs_pso_classify(p);
     }
+    xs_pso_scan_table_slots(p);
     if (!xs_pso_left_out(p))
         xs_device_enqueue_precompile(dev, p);
     *out = p;

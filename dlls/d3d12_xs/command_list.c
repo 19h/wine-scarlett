@@ -1312,6 +1312,16 @@ static HRESULT WINAPI xs_cl_Close(struct xs_cmd_list *cl)
         InterlockedExchangeAdd(&xs_ft_calls[XS_FT_GFX_ROOT_SKIP], cl->gfx_host_writes_skipped);
         cl->gfx_host_writes_skipped = 0;
     }
+    if (cl->dev)
+    {
+        if (cl->hud_draws)      { __atomic_fetch_add(&cl->dev->hud_draws,      (LONG)cl->hud_draws,      __ATOMIC_RELAXED); cl->hud_draws = 0; }
+        if (cl->hud_dispatches) { __atomic_fetch_add(&cl->dev->hud_dispatches, (LONG)cl->hud_dispatches, __ATOMIC_RELAXED); cl->hud_dispatches = 0; }
+        if (cl->hud_meshes)     { __atomic_fetch_add(&cl->dev->hud_meshes,     (LONG)cl->hud_meshes,     __ATOMIC_RELAXED); cl->hud_meshes = 0; }
+        if (cl->hud_indirects)  { __atomic_fetch_add(&cl->dev->hud_indirects,  (LONG)cl->hud_indirects,  __ATOMIC_RELAXED); cl->hud_indirects = 0; }
+        if (cl->hud_pso_binds)  { __atomic_fetch_add(&cl->dev->hud_pso_binds,  (LONG)cl->hud_pso_binds,  __ATOMIC_RELAXED); cl->hud_pso_binds = 0; }
+        if (cl->hud_barriers)   { __atomic_fetch_add(&cl->dev->hud_barriers,   (LONG)cl->hud_barriers,   __ATOMIC_RELAXED); cl->hud_barriers = 0; }
+        if (cl->hud_copies)     { __atomic_fetch_add(&cl->dev->hud_copies,     (LONG)cl->hud_copies,     __ATOMIC_RELAXED); cl->hud_copies = 0; }
+    }
     return r;
 }
 
@@ -1371,6 +1381,13 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
     xs_rec_cl = cl;
     cl->dbg_ts_count = 0;
     cl->twin_last_res = NULL;
+    cl->hud_draws = 0;
+    cl->hud_dispatches = 0;
+    cl->hud_meshes = 0;
+    cl->hud_indirects = 0;
+    cl->hud_pso_binds = 0;
+    cl->hud_barriers = 0;
+    cl->hud_copies = 0;
     {
         static LONG ckpt_serial;
         cl->ckpt_serial = (UINT32)InterlockedIncrement(&ckpt_serial);
@@ -1760,6 +1777,7 @@ static inline LONG64 xs_draw_timing_begin(void)
 static void WINAPI xs_cl_DrawInstanced(struct xs_cmd_list *cl, UINT vc, UINT ic, UINT sv, UINT si)
 {
     LONG64 ft0 = xs_draw_timing_begin();
+    cl->hud_draws++;
     xs_cl_DrawInstanced_i(cl, vc, ic, sv, si);
     xs_ft_sample_end(XS_FT_DRAW, ft0);
 }
@@ -1921,6 +1939,7 @@ static void xs_cl_DrawIndexedInstanced_i(struct xs_cmd_list *cl, UINT ic, UINT i
 static void WINAPI xs_cl_DrawIndexedInstanced(struct xs_cmd_list *cl, UINT ic, UINT inst, UINT si, INT bv, UINT sinst)
 {
     LONG64 ft0 = xs_draw_timing_begin();
+    cl->hud_draws++;
     xs_cl_DrawIndexedInstanced_i(cl, ic, inst, si, bv, sinst);
     xs_ft_sample_end(XS_FT_DRAW, ft0);
 }
@@ -2525,6 +2544,7 @@ static void xs_cl_Dispatch_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
 static void WINAPI xs_cl_Dispatch(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
 {
     LONG64 ft0 = xs_draw_timing_begin();
+    cl->hud_dispatches++;
     xs_cl_Dispatch_i(cl, x, y, z);
     xs_ft_sample_end(XS_FT_DRAW, ft0);
 }
@@ -2535,7 +2555,10 @@ static void WINAPI xs_cl_CopyBufferRegion(struct xs_cmd_list *cl, struct xs_reso
     xs_cl_cmd_mark(cl, "CopyBufferRegion");
     dbg_bc_site(cl, 5);
     if (cl->host_cl && dst && dst->host_res && src && src->host_res && bytes)
+    {
+        cl->hud_copies++;
         ID3D12GraphicsCommandList6_CopyBufferRegion(cl->host_cl, dst->host_res, doff, src->host_res, soff, bytes);
+    }
 }
 
 /* Put what a GPU copy wrote into a title buffer at the title's address when the list has run.
@@ -2674,6 +2697,7 @@ static void WINAPI xs_cl_CopyTextureRegion(struct xs_cmd_list *cl, const D3D12_T
     xs_cl_cmd_mark(cl, "CopyTextureRegion");
     dbg_bc_site(cl, 6);
     if (!cl->host_cl || !dst || !src) return;
+    cl->hud_copies++;
     d = *dst;
     s = *src;
     if (InterlockedIncrement(&s_ctr_log) <= 40)
@@ -2747,6 +2771,7 @@ static void WINAPI xs_cl_CopyResource(struct xs_cmd_list *cl, struct xs_resource
     dbg_bc_site(cl, 7);
     if (cl->host_cl && dst && dst->host_res && src && src->host_res)
     {
+        cl->hud_copies++;
         if (dst->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
             __atomic_store_n(&dst->gpu_written, true, __ATOMIC_RELEASE);
         ID3D12GraphicsCommandList6_CopyResource(cl->host_cl, dst->host_res, src->host_res);
@@ -2764,6 +2789,7 @@ static void WINAPI xs_cl_ResolveSubresource(struct xs_cmd_list *cl, struct xs_re
     dbg_bc_site(cl, 8);
     if (cl->host_cl && dst && dst->host_res && src && src->host_res)
     {
+        cl->hud_copies++;
         if (dst->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
             __atomic_store_n(&dst->gpu_written, true, __ATOMIC_RELEASE);
         ID3D12GraphicsCommandList6_ResolveSubresource(cl->host_cl, dst->host_res, ds, src->host_res, ss, xs_sanitize_format(fmt));
@@ -2849,6 +2875,7 @@ static void WINAPI xs_cl_SetPipelineState(struct xs_cmd_list *cl, struct xs_pso 
 {
     if (cl->cur_pso != pso)
     {
+        cl->hud_pso_binds++;
         xs_cl_close_mesh_merge(cl);
         xs_cl_close_compute_batch(cl);
     }
@@ -3304,6 +3331,7 @@ static UINT32 WINAPI xs_cl_ResourceBarrier(struct xs_cmd_list *cl, UINT num, con
 
     xs_cl_eiw_close(cl);
     if (!cl->host_cl || !num || !barriers) return 0;
+    cl->hud_barriers += num;
     if (num > 16)
     {
         hb = HeapAlloc(GetProcessHeap(), 0, num * sizeof(*hb));
@@ -5002,6 +5030,7 @@ static void WINAPI xs_cl_ExecuteIndirect(struct xs_cmd_list *cl, struct xs_cmd_s
         struct xs_resource *arg, UINT64 aoff, struct xs_resource *cnt, UINT64 coff)
 {
     LONG64 ft0 = xs_draw_timing_begin();
+    cl->hud_indirects++;
     xs_cl_ExecuteIndirect_i(cl, sig, max_cnt, arg, aoff, cnt, coff);
     xs_cl_invalidate_gfx_root_args(cl);
     xs_ft_sample_end(XS_FT_DRAW, ft0);
@@ -5368,6 +5397,7 @@ static void WINAPI xs_cl_CopyResourceX(struct xs_cmd_list *cl, struct xs_resourc
 
 static void WINAPI xs_cl_DispatchMeshX(struct xs_cmd_list *cl, UINT x, UINT64 fl, UINT64 ind, UINT64 pay)
 {
+    cl->hud_meshes++;
     if (cl->dev && !cl->dev->in_3d_world)
         InterlockedExchange(&cl->dev->in_3d_world, 1);
     dbg_record_op(cl, 'X', x, 1, 1);
@@ -5406,6 +5436,7 @@ static void WINAPI xs_cl_ResolveSubresourceRegion(struct xs_cmd_list *cl, struct
 {
     if (cl->host_cl && dst && dst->host_res && src && src->host_res)
     {
+        cl->hud_copies++;
         if (dst->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
             __atomic_store_n(&dst->gpu_written, true, __ATOMIC_RELEASE);
         xs_cl_cmd_mark(cl, "ResolveSubresourceRegion");
@@ -5504,6 +5535,7 @@ static void xs_cl_DispatchMesh_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
 static void WINAPI xs_cl_DispatchMesh(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
 {
     LONG64 ft0 = xs_draw_timing_begin();
+    cl->hud_meshes++;
     xs_cl_DispatchMesh_i(cl, x, y, z);
     xs_ft_sample_end(XS_FT_DRAW, ft0);
 }
@@ -5528,6 +5560,7 @@ static void WINAPI xs_cl_Barrier(struct xs_cmd_list *cl, UINT32 num_groups, cons
     xs_cl_cmd_mark(cl, "Barrier");
     dbg_bc_site(cl, 2);
     if (!cl->host_cl || !num_groups || !groups) return;
+    cl->hud_barriers += num_groups;
 
     for (g = 0; g < num_groups; ++g)
     {

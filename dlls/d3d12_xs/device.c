@@ -3015,6 +3015,7 @@ LONG xs_device_on_frame_present(struct xs_device *dev)
     __atomic_store_n(&dev->last_present_ms, (LONG64)GetTickCount64(), __ATOMIC_SEQ_CST);
     drops = InterlockedExchange(&dev->frame_pso_drops, 0);
     left_out = InterlockedExchange(&dev->frame_left_out, 0);
+    __atomic_store_n(&dev->last_frame_left_out, left_out, __ATOMIC_RELAXED);
     if (drops > 0)
     {
         static UINT64 last_log_frame = 0;

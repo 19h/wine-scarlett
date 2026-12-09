@@ -652,10 +652,22 @@ void xs_hud_record_locked(struct xs_cmd_queue *q, UINT bb_idx, ID3D12Resource *b
     }
     else
     {
-        snprintf(buf, sizeof(buf), "%5.1f FPS", roll_fps);
-        x = hud_draw_text(&c, pad, y + scale, scale + 1u, hud_fps_color(sc_fmt, roll_fps), buf);
-        snprintf(buf, sizeof(buf), " %5.1fms", inst_ms);
-        hud_draw_text(&c, x, y + 4u * scale, scale, hud_ms_color(sc_fmt, inst_ms), buf);
+        UINT32 fg_mult = xs_dlssg_get_hud_mult(dev);
+        if (fg_mult > 1u)
+        {
+            double disp_fps = roll_fps * (double)fg_mult;
+            snprintf(buf, sizeof(buf), "%5.1f FPS", disp_fps);
+            x = hud_draw_text(&c, pad, y + scale, scale + 1u, hud_fps_color(sc_fmt, disp_fps), buf);
+            snprintf(buf, sizeof(buf), " FG%ux(%.1f)", fg_mult, roll_fps);
+            hud_draw_text(&c, x, y + 4u * scale, scale, col_cyan, buf);
+        }
+        else
+        {
+            snprintf(buf, sizeof(buf), "%5.1f FPS", roll_fps);
+            x = hud_draw_text(&c, pad, y + scale, scale + 1u, hud_fps_color(sc_fmt, roll_fps), buf);
+            snprintf(buf, sizeof(buf), " %5.1fms", inst_ms);
+            hud_draw_text(&c, x, y + 4u * scale, scale, hud_ms_color(sc_fmt, inst_ms), buf);
+        }
     }
     /* Right column of header: 2 stacked lines */
     {

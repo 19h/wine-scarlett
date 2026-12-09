@@ -1764,7 +1764,11 @@ static void xs_cl_DrawInstanced_i(struct xs_cmd_list *cl, UINT vc, UINT ic, UINT
     dbg_record_op(cl, 'D', vc, ic, sv);
     xs_cl_prepare_graphics_roots(cl);
     if (ensure_host_pso_bound(cl))
+    {
         ID3D12GraphicsCommandList6_DrawInstanced(cl->host_cl, vc, ic, sv, si);
+        if (cl->dev->dlssg && cl->cur_pso && cl->cur_pso->is_dlssg_hudless_pso)
+            xs_dlssg_on_hudless_draw(cl);
+    }
 }
 
 static inline LONG64 xs_draw_timing_begin(void)
@@ -1933,7 +1937,11 @@ static void xs_cl_DrawIndexedInstanced_i(struct xs_cmd_list *cl, UINT ic, UINT i
     }
     xs_cl_prepare_graphics_roots(cl);
     if (ensure_host_pso_bound(cl))
+    {
         ID3D12GraphicsCommandList6_DrawIndexedInstanced(cl->host_cl, ic, inst, si, bv, sinst);
+        if (cl->dev->dlssg && cl->cur_pso && cl->cur_pso->is_dlssg_hudless_pso)
+            xs_dlssg_on_hudless_draw(cl);
+    }
 }
 
 static void WINAPI xs_cl_DrawIndexedInstanced(struct xs_cmd_list *cl, UINT ic, UINT inst, UINT si, INT bv, UINT sinst)
@@ -2532,6 +2540,8 @@ static void xs_cl_Dispatch_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
         {
             xs_cl_close_compute_batch(cl);
             if (cl->cmp_roots_clobbered) xs_cl_prepare_compute_roots(cl);
+            if (cl->dev->dlssg && cl->cur_pso && cl->cur_pso->is_dlssg_mv_pso && x && y && z)
+                xs_dlssg_on_mv_dispatch(cl);
             if (cl->bound_host_pso || ensure_host_pso_bound(cl))
                 ID3D12GraphicsCommandList6_Dispatch(cl->host_cl, x, y, z);
         }
@@ -4159,6 +4169,8 @@ static void WINAPI xs_cl_OMSetRenderTargets(struct xs_cmd_list *cl, UINT num_rt,
         for (i = 0; i < num_rt; ++i)
             if (new_rts[i] && new_rts[i]->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
                 __atomic_store_n(&new_rts[i]->gpu_written, true, __ATOMIC_RELEASE);
+        if (cl->dev->dlssg)
+            cl->dlssg_rt0 = num_rt ? new_rts[0] : NULL;
         if (cl->dev->dump_collect || xs_dump_targets_wanted())
         {
             if (dr) xs_dump_note_target(cl->dev, dr, 'D', false);

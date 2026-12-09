@@ -1997,6 +1997,68 @@ static void xs_stage_store_locked(struct xs_device *dev, struct xs_stage_ent *s,
     }
 }
 
+/* Queue a GPU-ordered CopyBufferRegion update for an in-flight transient mirror slot
+ * instead of overwriting WC transient_ptr in place while prior GPU work is still reading it.
+ * Caller holds dev->stage_lock. Returns false only on OOM (caller falls back to direct copy). */
+static bool xs_stage_queue_gpu_copy_locked(struct xs_device *dev, struct xs_stage_ent *s, UINT64 avail,
+        const BYTE *snapshot, const struct xs_h128 *observed, UINT64 copy_seq,
+        struct xs_stage_sync_stats *stats)
+{
+    struct xs_h128 h = {0, 0};
+    BYTE *copy_buf = NULL;
+    UINT32 batch;
+
+    if (avail > s->size) avail = s->size;
+    if (avail)
+    {
+        if (!(copy_buf = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)avail))) return false;
+        if (snapshot && observed)
+        {
+            memcpy(copy_buf, snapshot, (SIZE_T)avail);
+            h = *observed;
+        }
+        else if (!xs_stage_content_guarded(copy_buf, s->src, avail, &h))
+        {
+            HeapFree(GetProcessHeap(), 0, copy_buf);
+            s->hashed = 0;
+            s->content_generation += s->content_generation != UINT32_MAX;
+            ++stats->fault;
+            return true; /* guest memory vanished mid-read; slot stays as GPU last saw it */
+        }
+    }
+    if (dev->stage_gpu_copy_count == dev->stage_gpu_copy_cap)
+    {
+        UINT32 nc = dev->stage_gpu_copy_cap ? dev->stage_gpu_copy_cap * 2u : 32u;
+        struct xs_stage_gpu_copy *arr = dev->stage_gpu_copies
+                ? HeapReAlloc(GetProcessHeap(), 0, dev->stage_gpu_copies, (SIZE_T)nc * sizeof(*arr))
+                : HeapAlloc(GetProcessHeap(), 0, (SIZE_T)nc * sizeof(*arr));
+        if (!arr)
+        {
+            if (copy_buf) HeapFree(GetProcessHeap(), 0, copy_buf);
+            return false;
+        }
+        dev->stage_gpu_copies = arr;
+        dev->stage_gpu_copy_cap = nc;
+    }
+    if (!dev->stage_gpu_copy_batch) dev->stage_gpu_copy_batch = 1u;
+    batch = dev->stage_gpu_copy_batch;
+    dev->stage_gpu_copies[dev->stage_gpu_copy_count++] = (struct xs_stage_gpu_copy){
+        .dst_off = s->ring_off,
+        .seq = copy_seq,
+        .size = s->size,
+        .avail = (UINT32)avail,
+        .data = copy_buf,
+        .quarter = s->quarter,
+        .q_gen = s->q_gen,
+    };
+    s->gpu_copy_batch = batch;
+    xs_stage_set_contents(s, (UINT32)avail, &h);
+    ++stats->copied;
+    stats->bytes += avail;
+    __atomic_store_n(&dev->stage_gpu_copy_pending, 1, __ATOMIC_RELEASE);
+    return true;
+}
+
 /* What the compare outside the device lock needs to know about an entry. */
 struct xs_stage_view
 {
@@ -2034,7 +2096,7 @@ static inline bool xs_stage_view_matches(const struct xs_stage_view *v, const st
 
 static bool xs_stage_publish_locked(struct xs_device *dev, const struct xs_stage_view *v, UINT64 safe_epoch,
         UINT64 avail, const struct xs_h128 *observed, const BYTE *snapshot,
-        const struct gameos_read_epoch *epoch, struct xs_stage_sync_stats *stats)
+        const struct gameos_read_epoch *epoch, UINT64 copy_seq, struct xs_stage_sync_stats *stats)
 {
     struct xs_stage_ent *s = &dev->stage_ents[v->ent];
 
@@ -2051,8 +2113,15 @@ static bool xs_stage_publish_locked(struct xs_device *dev, const struct xs_stage
         ++stats->same; /* another thread already published these bytes */
     else
     {
-        stats->pending += v->sync_epoch > safe_epoch;
-        if (snapshot)
+        bool in_flight = v->sync_epoch > safe_epoch;
+        bool defer_gpu = in_flight || (dev->stage_gpu_copy_batch && s->gpu_copy_batch == dev->stage_gpu_copy_batch);
+
+        stats->pending += in_flight;
+        if (defer_gpu && xs_stage_queue_gpu_copy_locked(dev, s, avail, snapshot, observed, copy_seq, stats))
+        {
+            /* Ordered via GPU CopyBufferRegion in pre-submit upload_cl after xs_upload_pre_barrier. */
+        }
+        else if (snapshot)
         {
             memcpy(dev->transient_ptr + s->ring_off, snapshot, avail);
             xs_stage_set_contents(s, avail, observed);
@@ -2071,7 +2140,8 @@ static bool xs_stage_publish_locked(struct xs_device *dev, const struct xs_stage
  * stored with the value they had, so a list that still reads the slot sees those as before.
  * safe_epoch: xs_device_gpu_safe_epoch() read by the caller, or NULL to read it when it is needed. */
 static bool xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *v, const UINT64 *safe_epoch, UINT64 avail,
-        const struct xs_h128 *observed, struct gameos_read_epoch *epoch, struct xs_stage_sync_stats *stats)
+        const struct xs_h128 *observed, struct gameos_read_epoch *epoch, UINT64 copy_seq,
+        struct xs_stage_sync_stats *stats)
 {
     BYTE snapshot[2048], *capture = NULL;
     bool queried_layout = avail == ~0ull;
@@ -2106,7 +2176,7 @@ static bool xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *
     safe = safe_epoch ? *safe_epoch : v->sync_epoch ? xs_device_gpu_safe_epoch(dev) : 0;
     xs_stage_lock(dev);
     complete = xs_stage_publish_locked(dev, v, safe, avail, have_h ? &h : NULL,
-            have_h ? capture : NULL, epoch, stats);
+            have_h ? capture : NULL, epoch, copy_seq, stats);
     /* A changed range already owns the publish lock. Retain its new
      * layout proof so the next view lookup can use the bounded read. */
     if (complete && queried_layout && epoch && avail == v->size && xs_read_epoch_current(epoch))
@@ -2255,21 +2325,27 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
 
         if (xs_stage_content_guarded(capture, src, size, &content))
         {
-            UINT64 sync_epoch = 0;
-
             watched->epoch = s->read_epoch;
             if (s->hashed && s->avail == size && s->h_lo == content.lo && s->h_hi == content.hi)
                 ++stats->same;
             else
             {
-                memcpy(dev->transient_ptr + s->ring_off, capture ? capture : (const void *)&content, size);
-                xs_stage_set_contents(s, size, &content);
-                sync_epoch = s->sync_epoch;
-                ++stats->copied;
-                stats->bytes += size;
+                UINT64 safe = s->sync_epoch ? xs_device_gpu_safe_epoch(dev) : 0;
+                bool in_flight = s->sync_epoch > safe;
+                bool defer_gpu = in_flight
+                        || (dev->stage_gpu_copy_batch && s->gpu_copy_batch == dev->stage_gpu_copy_batch);
+                const BYTE *src_bytes = capture ? capture : (const BYTE *)&content;
+
+                if (in_flight) ++stats->pending;
+                if (!defer_gpu || !xs_stage_queue_gpu_copy_locked(dev, s, size, src_bytes, &content, 0, stats))
+                {
+                    memcpy(dev->transient_ptr + s->ring_off, src_bytes, size);
+                    xs_stage_set_contents(s, size, &content);
+                    ++stats->copied;
+                    stats->bytes += size;
+                }
             }
             xs_stage_unlock(dev);
-            if (sync_epoch) stats->pending += sync_epoch > xs_device_gpu_safe_epoch(dev);
             return out_va;
         }
     }
@@ -2289,7 +2365,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
         epoch.sequence = 0;
         avail = ~0ull;
     }
-    if (xs_stage_refresh(dev, &v, NULL, avail, NULL, watched ? &epoch : NULL, stats) && watched) watched->epoch = epoch;
+    if (xs_stage_refresh(dev, &v, NULL, avail, NULL, watched ? &epoch : NULL, 0, stats) && watched) watched->epoch = epoch;
     if (!watched) xs_stage_add_sync_stats(dev, stats);
     return out_va;
 }
@@ -2429,7 +2505,8 @@ static bool xs_stage_compare_views(const struct xs_stage_view *views, UINT64 pen
 }
 
 static void xs_stage_publish_views(struct xs_device *dev, const struct xs_stage_view *views,
-        const struct xs_stage_read *reads, UINT64 pending, UINT64 safe_epoch, struct xs_stage_sync_stats *stats)
+        const struct xs_stage_read *reads, UINT64 pending, UINT64 safe_epoch, UINT64 copy_seq,
+        struct xs_stage_sync_stats *stats)
 {
     const UINT32 byte_limit = 16 * 1024, view_limit = 8;
     UINT32 bytes = 0, count = 0;
@@ -2446,7 +2523,7 @@ static void xs_stage_publish_views(struct xs_device *dev, const struct xs_stage_
             if (count) xs_stage_unlock(dev);
             count = bytes = 0;
             xs_stage_refresh(dev, view, &safe_epoch, avail,
-                    reads && view->hashed && avail == view->avail ? &reads[i].hash : NULL, NULL, stats);
+                    reads && view->hashed && avail == view->avail ? &reads[i].hash : NULL, NULL, copy_seq, stats);
             continue;
         }
         /* Bound the lock hold by the whole slot, including any tail that
@@ -2458,7 +2535,7 @@ static void xs_stage_publish_views(struct xs_device *dev, const struct xs_stage_
         }
         if (!count) xs_stage_lock(dev);
         xs_stage_publish_locked(dev, view, safe_epoch, avail,
-                view->hashed && avail == view->avail ? &reads[i].hash : NULL, NULL, NULL, stats);
+                view->hashed && avail == view->avail ? &reads[i].hash : NULL, NULL, NULL, copy_seq, stats);
         bytes += view->size;
         ++count;
     }
@@ -2521,17 +2598,17 @@ static void xs_stage_query_layout(struct xs_device *dev, struct xs_stage_view *v
 /* Bring every mirror slot noted by these lists up to date with title memory. Called at the start of
  * ExecuteCommandLists, when the title hands the lists over: from then on the console GPU could read the memory, so
  * the title must have finished writing whatever these lists read. */
-void xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists, UINT count)
+UINT64 xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists, UINT count)
 {
     struct xs_stage_sync_stats stats = {0};
-    UINT64 safe_epoch, pass_epoch;
+    UINT64 safe_epoch, pass_epoch, sync_seq;
     bool have_refs = false;
     LONG serial, hits = 0;
     UINT32 j;
     LONG64 ft0;
     UINT i;
 
-    if (!dev || !lists) return;
+    if (!dev || !lists) return 0;
     for (i = 0; i < count; ++i)
     {
         if (!lists[i]) continue;
@@ -2540,12 +2617,18 @@ void xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists
         lists[i]->sref_hits = 0;
     }
     if (hits) InterlockedExchangeAdd(&dev->stage_n_memo, hits);
-    if (!have_refs) return;
+    if (!have_refs) return 0;
 
     ft0 = xs_ft_now();
     safe_epoch = xs_device_gpu_safe_epoch(dev);
-    /* the lists get a submit epoch above the current one when they reach the host queue */
-    pass_epoch = (UINT64)__atomic_load_n(&dev->submit_epoch, __ATOMIC_RELAXED) + 1u;
+    sync_seq = (UINT64)__atomic_add_fetch(&dev->stage_gpu_copy_seq, 1, __ATOMIC_ACQ_REL);
+    {
+        LONG held = __atomic_load_n(&dev->sched_held, __ATOMIC_ACQUIRE);
+        /* The lists get a submit epoch above the current one (and any currently held lists)
+         * when they reach the host queue. */
+        pass_epoch = (UINT64)__atomic_load_n(&dev->submit_epoch, __ATOMIC_RELAXED) + 1u
+                + (held > 0 ? (UINT64)held : 0ull);
+    }
     serial = InterlockedIncrement(&dev->stage_sync_serial);
     if (!serial) serial = InterlockedIncrement(&dev->stage_sync_serial); /* 0 means never looked at */
     /* A submission can contain many short lists. Fill each bounded refresh
@@ -2622,10 +2705,11 @@ void xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists
         /* Discard the whole window after a fault in either comparison. */
         if (!compared) same = 0;
         stats.same += __builtin_popcountll(same);
-        xs_stage_publish_views(dev, views, compared ? reads : NULL, pending & ~same, safe_epoch, &stats);
+        xs_stage_publish_views(dev, views, compared ? reads : NULL, pending & ~same, safe_epoch, sync_seq, &stats);
     }
     xs_stage_add_sync_stats(dev, &stats);
     xs_ft_add(XS_FT_STAGE_SYNC, ft0);
+    return sync_seq;
 }
 /* [stage-shared-end] */
 
@@ -3470,7 +3554,8 @@ static void xs_raw_enqueue_dirty_locked(struct xs_device *dev, struct xs_resourc
         dev->raw_dirty_list = arr;
         dev->raw_dirty_cap = nc;
     }
-    dev->raw_dirty_list[dev->raw_dirty_count++] = res;
+    dev->raw_dirty_list[dev->raw_dirty_count] = res;
+    __atomic_store_n(&dev->raw_dirty_count, dev->raw_dirty_count + 1u, __ATOMIC_RELEASE);
     res->in_raw_dirty_list = true;
 }
 
@@ -4600,7 +4685,7 @@ static UINT32 xs_device_collect_dirty_placed_resources_inner(struct xs_device *d
         if (consumed < dev->raw_dirty_count)
             memmove(&dev->raw_dirty_list[0], &dev->raw_dirty_list[consumed],
                     (dev->raw_dirty_count - consumed) * sizeof(dev->raw_dirty_list[0]));
-        dev->raw_dirty_count -= consumed;
+        __atomic_store_n(&dev->raw_dirty_count, dev->raw_dirty_count - consumed, __ATOMIC_RELEASE);
     }
 
     /* Background round-robin sweep over raw_placed_res (256 slots/submit) to catch late-mapped textures */
@@ -4619,6 +4704,95 @@ static UINT32 xs_device_collect_dirty_placed_resources_inner(struct xs_device *d
         dev->raw_cold_cursor = (rstart + rsweep) % rn;
     }
 
+    LeaveCriticalSection(&dev->lock);
+
+    if (n_cand)
+    {
+        struct xs_resource *overflow_buf[512];
+        PTP_WORK work = NULL;
+        UINT32 helpers = min(n_cand / 32, 7);
+        InitializeSRWLock(&check.lock);
+        check.count = n_cand;
+        check.now_ms = now_ms;
+        check.out = out_texs;
+        check.n_dirty = n_dirty;
+        check.cap = cap;
+        check.overflow = overflow_buf;
+        check.n_overflow = 0;
+        check.overflow_cap = ARRAY_SIZE(overflow_buf);
+        if (helpers && (work = CreateThreadpoolWork(xs_texture_check_proc, &check, NULL)))
+            for (i = 0; i < helpers; ++i) SubmitThreadpoolWork(work);
+        xs_texture_check_proc(NULL, &check, NULL);
+        if (work)
+        {
+            WaitForThreadpoolWorkCallbacks(work, FALSE);
+            CloseThreadpoolWork(work);
+        }
+        n_dirty = check.n_dirty;
+        if (check.n_overflow)
+        {
+            xs_dev_lock_enter(&dev->lock);
+            for (i = 0; i < check.n_overflow; ++i)
+            {
+                struct xs_resource *r = overflow_buf[i];
+                if (!r) continue;
+                __atomic_store_n(&r->stream_dirty, true, __ATOMIC_RELEASE);
+                if (r->is_raw_placed && r->raw_index < dev->raw_placed_count
+                        && dev->raw_placed_res[r->raw_index] == r)
+                    xs_raw_enqueue_dirty_locked(dev, r);
+            }
+            LeaveCriticalSection(&dev->lock);
+            for (i = 0; i < check.n_overflow; ++i)
+                if (overflow_buf[i]) IUnknown_Release((IUnknown *)overflow_buf[i]);
+        }
+        for (i = 0; i < n_cand; ++i) IUnknown_Release((IUnknown *)check.cand[i]);
+    }
+    if (check.cand) HeapFree(GetProcessHeap(), 0, check.cand);
+    return n_dirty;
+}
+
+/* Drain newly created raw placed textures (e.g. from descriptor watch sync, pending-page population,
+ * or stride-buffer flush) that entered raw_dirty_list after the initial pre-submit collection. */
+UINT32 xs_device_collect_raw_dirty_textures(struct xs_device *dev,
+        struct xs_dirty_tex_item *out_texs, UINT32 start, UINT32 cap)
+{
+    struct xs_texture_check check;
+    UINT64 now_ms;
+    UINT32 i, n_dirty = start, n_cand = 0, cand_cap = 0, gen;
+
+    if (!dev || !out_texs || start >= cap
+            || !__atomic_load_n(&dev->raw_dirty_count, __ATOMIC_ACQUIRE))
+        return start;
+
+    now_ms = GetTickCount64();
+    memset(&check, 0, sizeof(check));
+
+    xs_dev_lock_enter(&dev->lock);
+    if (dev->raw_dirty_count)
+    {
+        UINT32 consumed = 0, limit = dev->raw_dirty_count;
+        if (limit > 512u) limit = 512u;
+        gen = ++dev->collect_gen;
+        if ((check.cand = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)limit * (sizeof(*check.cand) + 1))))
+        {
+            check.hot = (bool *)(check.cand + limit);
+            cand_cap = limit;
+        }
+        for (i = 0; i < limit && n_dirty < cap; ++i)
+        {
+            struct xs_resource *res = dev->raw_dirty_list[i];
+            consumed = i + 1u;
+            if (!res) continue;
+            res->in_raw_dirty_list = false;
+            if (res->collect_gen == gen) continue;
+            if (!xs_collect_add_locked(&check, &n_cand, cand_cap, res, true, gen))
+                xs_check_dirty_placed_tex_locked(res, now_ms, true, true, out_texs, &n_dirty, cap);
+        }
+        if (consumed < dev->raw_dirty_count)
+            memmove(&dev->raw_dirty_list[0], &dev->raw_dirty_list[consumed],
+                    (dev->raw_dirty_count - consumed) * sizeof(dev->raw_dirty_list[0]));
+        __atomic_store_n(&dev->raw_dirty_count, dev->raw_dirty_count - consumed, __ATOMIC_RELEASE);
+    }
     LeaveCriticalSection(&dev->lock);
 
     if (n_cand)
@@ -4979,17 +5153,17 @@ struct xs_uav_upload_batch
     UINT32 count;
 };
 
-/* Send only the dwords title memory changed since the shadow last took them (XS_UAV_DWORD_UPLOAD=0: whole runs).
- * The shadow does not follow GPU writes: in a GPU-written buffer, a dword the CPU left alone holds whatever the GPU
- * wrote last, and the console keeps it. A 64-byte block upload put the stale title bytes of its unchanged dwords over
- * the GPU's values (counters, appended lists and skinned vertices next to a CPU-written word). */
+/* Default off (XS_UAV_DWORD_UPLOAD=1 enables per-dword uploads): uploading whole dirty 64-byte cache lines
+ * avoids the 4-byte ABA hazard where a CPU reset writes the shadow's old value (e.g. 0) back over a GPU-written
+ * dword in a double-buffered arena and per-dword diffing drops the write, leaving stale GPU state latched on one
+ * frame parity. Whole-line uploads also cut up_ww CPU and copy-region overhead by ~30%. */
 static bool xs_uav_dword_uploads(void)
 {
     static int on = -1;
     if (on < 0)
     {
         const char *option = XS_GETENV("XS_UAV_DWORD_UPLOAD");
-        on = !option || strcmp(option, "0");
+        on = option && !strcmp(option, "1");
     }
     return on;
 }
@@ -6050,7 +6224,14 @@ static void xs_ww_run_and_flush_par_slices(struct xs_device *dev, struct xs_uplo
                         const struct xs_ww_diff_worker *wk = &wctx->workers[ksl->wid];
                         UINT32 r;
                         for (r = 0; r < ksl->run_count; ++r)
-                            res->uav_buf_shadow[wk->runs[ksl->run_first + r].start] ^= 0xffu;
+                        {
+                            const struct xs_uav_upload_run *rn = &wk->runs[ksl->run_first + r];
+                            UINT64 off;
+                            for (off = 0; off < rn->size; off += 64)
+                                res->uav_buf_shadow[rn->start + off] ^= 0xffu;
+                            if (rn->size > 1)
+                                res->uav_buf_shadow[rn->start + rn->size - 1] ^= 0xffu;
+                        }
                     }
                     res->uav_watch_initial = true;
                     xs_invalidate_watch_items(dev);
@@ -7184,6 +7365,108 @@ static void xs_publish_buffer_uploads(ID3D12GraphicsCommandList *list, D3D12_COM
         barriers[1].UAV.pResource = buffers[i];
         ID3D12GraphicsCommandList_ResourceBarrier(list, 1 + (type == D3D12_COMMAND_LIST_TYPE_DIRECT), barriers);
     }
+}
+
+/* Flush queued GPU-ordered transient mirror copies with seq <= max_stage_seq into upload_cl.
+ * Copies tagged for later held submissions stay queued until their submission reaches the host queue.
+ * Caller holds dev->upload_lock. */
+bool xs_stage_flush_gpu_copies(struct xs_device *dev, struct xs_upload_recording *upload,
+        bool *recorded, UINT64 max_stage_seq)
+{
+    struct xs_stage_gpu_copy stack_ready[64], *ready = stack_ready;
+    UINT32 ready_count = 0, kept_count = 0, i;
+    ID3D12GraphicsCommandList *host_cl = NULL;
+    bool any_gpu = false;
+
+    if (!dev || !__atomic_load_n(&dev->stage_gpu_copy_pending, __ATOMIC_ACQUIRE))
+        return true;
+
+    xs_stage_lock(dev);
+    if (dev->stage_gpu_copies && dev->stage_gpu_copy_count)
+    {
+        UINT32 n = dev->stage_gpu_copy_count, n_ready = 0;
+        for (i = 0; i < n; ++i)
+            if (dev->stage_gpu_copies[i].seq <= max_stage_seq) ++n_ready;
+        if (n_ready)
+        {
+            if (n_ready > ARRAY_SIZE(stack_ready))
+                ready = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)n_ready * sizeof(*ready));
+            if (ready)
+            {
+                for (i = 0; i < n; ++i)
+                {
+                    if (dev->stage_gpu_copies[i].seq <= max_stage_seq)
+                        ready[ready_count++] = dev->stage_gpu_copies[i];
+                    else
+                        dev->stage_gpu_copies[kept_count++] = dev->stage_gpu_copies[i];
+                }
+                dev->stage_gpu_copy_count = kept_count;
+                if (!kept_count)
+                {
+                    dev->stage_gpu_copy_batch = (dev->stage_gpu_copy_batch + 1u)
+                            ? (dev->stage_gpu_copy_batch + 1u) : 1u;
+                    __atomic_store_n(&dev->stage_gpu_copy_pending, 0, __ATOMIC_RELEASE);
+                }
+            }
+        }
+    }
+    xs_stage_unlock(dev);
+
+    if (!ready_count)
+        return true;
+
+    for (i = 0; i < ready_count; ++i)
+    {
+        const struct xs_stage_gpu_copy *c = &ready[i];
+        if (dev->transient_buf && c->size
+                && c->q_gen == __atomic_load_n(&dev->transient_q_gen[c->quarter], __ATOMIC_RELAXED))
+        {
+            struct xs_upload_chunk *chunk;
+            UINT64 aligned = 0;
+
+            if (!host_cl) host_cl = upload->list ? upload->list : xs_get_upload_list(upload);
+            if (host_cl && (chunk = xs_reserve_upload(dev, c->size, 16, &aligned)))
+            {
+                if (c->avail && c->data)
+                    memcpy(chunk->ptr + aligned, c->data, c->avail);
+                if (c->avail < c->size)
+                    memset(chunk->ptr + aligned + c->avail, 0, c->size - c->avail);
+                ID3D12GraphicsCommandList_CopyBufferRegion(host_cl, dev->transient_buf, c->dst_off,
+                        chunk->buf, aligned, c->size);
+                any_gpu = true;
+            }
+            else if (dev->transient_ptr)
+            {
+                if (c->avail && c->data)
+                    memcpy(dev->transient_ptr + c->dst_off, c->data, c->avail);
+                if (c->avail < c->size)
+                    memset(dev->transient_ptr + c->dst_off + c->avail, 0, c->size - c->avail);
+            }
+        }
+        if (c->data) HeapFree(GetProcessHeap(), 0, c->data);
+    }
+    if (ready != stack_ready) HeapFree(GetProcessHeap(), 0, ready);
+
+    if (any_gpu && host_cl)
+    {
+        if (upload->type != D3D12_COMMAND_LIST_TYPE_COPY)
+            xs_publish_buffer_uploads(host_cl, upload->type, 1, &dev->transient_buf);
+        *recorded = true;
+    }
+    return true;
+}
+
+void xs_stage_free_gpu_copies(struct xs_device *dev)
+{
+    UINT32 i;
+    if (!dev || !dev->stage_gpu_copies) return;
+    for (i = 0; i < dev->stage_gpu_copy_count; ++i)
+        if (dev->stage_gpu_copies[i].data) HeapFree(GetProcessHeap(), 0, dev->stage_gpu_copies[i].data);
+    HeapFree(GetProcessHeap(), 0, dev->stage_gpu_copies);
+    dev->stage_gpu_copies = NULL;
+    dev->stage_gpu_copy_count = 0;
+    dev->stage_gpu_copy_cap = 0;
+    __atomic_store_n(&dev->stage_gpu_copy_pending, 0, __ATOMIC_RELEASE);
 }
 
 static int __cdecl xs_compare_placed_watch_address(const void *left, const void *right)
@@ -10319,7 +10602,7 @@ UINT64 xs_vram_budget(void)
                 IDXGIFactory4_Release(factory);
             }
             if (adapter_mb >= 20000)
-                mb = min(adapter_mb - 6500, 18000ull);
+                mb = min(adapter_mb - 8000, 16500ull);
             else
                 mb = 11000ull;
             WARN("VRAM_BUDGET %I64u MiB (adapter %I64u MiB)\n", mb, adapter_mb);
@@ -10835,7 +11118,7 @@ static void xs_raw_unlink_locked(struct xs_device *dev, struct xs_resource *r)
             {
                 memmove(&dev->raw_dirty_list[i], &dev->raw_dirty_list[i + 1],
                         (dev->raw_dirty_count - i - 1u) * sizeof(dev->raw_dirty_list[0]));
-                dev->raw_dirty_count--;
+                __atomic_store_n(&dev->raw_dirty_count, dev->raw_dirty_count - 1u, __ATOMIC_RELEASE);
                 break;
             }
         r->in_raw_dirty_list = false;

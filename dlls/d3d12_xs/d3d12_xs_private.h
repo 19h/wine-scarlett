@@ -359,6 +359,7 @@ struct xs_desc_entry
     UINT32              staged_host_sz;  /* byte size currently installed in host descriptor */
     UINT32              staged_host_idx; /* host_idx where staged_host_va was written */
     UINT32              staged_pool_gen; /* pool_gen (or 1 for static slots) when written */
+    UINT32              staged_q_gen;    /* dev->transient_q_gen[q] when staged_host_va is in transient_buf */
 };
 
 struct xs_desc_texture_pending
@@ -619,6 +620,18 @@ struct xs_stage_ent
     struct gameos_read_epoch read_epoch;
     UINT32      readable;   /* readable extent certified by read_epoch, at most size */
     UINT32      content_generation; /* advances whenever CPU staging changes the slot */
+    UINT32      gpu_copy_batch; /* non-zero when an unflushed GPU CopyBufferRegion targets this slot */
+};
+
+struct xs_stage_gpu_copy
+{
+    UINT64      dst_off;
+    UINT64      seq;
+    UINT32      size;
+    UINT32      avail;
+    BYTE       *data;
+    UINT32      quarter;
+    UINT32      q_gen;
 };
 /* A command list's note of a mirror slot it bound since Reset; valid while the quarter generation still matches. */
 struct xs_stage_ref { UINT64 key_va; const BYTE *src; UINT64 ring_off; UINT32 size, ent, q_gen, quarter; };
@@ -865,6 +878,10 @@ struct xs_device
     UINT32                     stage_ent_count, stage_ent_commit, stage_free, stage_hash_bits;
     UINT32                    *stage_heads;          /* 1 << stage_hash_bits bucket heads */
     UINT32                     stage_q_head[4];      /* per ring quarter: the entries whose slot lies in it */
+    struct xs_stage_gpu_copy  *stage_gpu_copies;     /* GPU-ordered updates for in-flight mirror slots (stage_lock) */
+    UINT32                     stage_gpu_copy_count, stage_gpu_copy_cap, stage_gpu_copy_batch;
+    UINT64                     stage_gpu_copy_seq;
+    volatile LONG              stage_gpu_copy_pending;
     volatile LONG              stage_sync_serial;
     volatile LONG              stage_n_memo, stage_n_shared, stage_n_new, stage_n_same, stage_n_copy, stage_n_stale,
                                stage_n_recycle, stage_n_pending, stage_n_fault,   /* per frame, printed by FRAME_T */
@@ -1568,7 +1585,7 @@ bool xs_read_epoch_current(const struct gameos_read_epoch *epoch);
 bool xs_stage_capture_view(struct xs_cmd_list *cl, UINT64 va, UINT32 size, UINT64 host_va,
         struct xs_stage_ref *ref, struct gameos_read_epoch *epoch);
 bool xs_stage_reuse_view(struct xs_cmd_list *cl, const struct xs_stage_ref *ref);
-void xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists, UINT count);
+UINT64 xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists, UINT count);
 void xs_cl_sref_reset(struct xs_cmd_list *cl);
 void xs_cl_sref_merge(struct xs_cmd_list *cl, const struct xs_cmd_list *bundle);
 /* A GPU copy into title memory (texture-to-buffer copy): the host copies into the device's read-back ring at rb_off,
@@ -1978,6 +1995,9 @@ void xs_device_mark_transient_submitted(struct xs_device *dev, ID3D12CommandQueu
 ID3D12Fence *xs_device_prepare_transient_signal(struct xs_device *dev, UINT64 *value);
 void xs_resource_track_static_upload(struct xs_resource *res);
 UINT32 xs_device_collect_dirty_placed_resources(struct xs_device *dev, struct xs_dirty_tex_item *out_texs, UINT32 cap);
+UINT32 xs_device_collect_raw_dirty_textures(struct xs_device *dev, struct xs_dirty_tex_item *out_texs,
+        UINT32 start, UINT32 cap);
+void xs_stage_free_gpu_copies(struct xs_device *dev);
 void xs_diag_typed_upload(struct xs_resource *res, UINT32 index);
 struct xs_upload_recording
 {
@@ -2004,6 +2024,8 @@ void xs_device_destroy_uploads(struct xs_device *dev);
 void xs_device_init_watch_scatter(struct xs_device *dev);
 bool xs_device_upload_placed_textures(struct xs_upload_recording *upload,
         const struct xs_dirty_tex_item *texs, UINT32 count, bool *recorded);
+bool xs_stage_flush_gpu_copies(struct xs_device *dev, struct xs_upload_recording *upload,
+        bool *recorded, UINT64 max_stage_seq);
 void xs_device_retry_placed_textures(struct xs_device *dev, const struct xs_dirty_tex_item *texs, UINT32 count);
 void xs_device_release_dirty_tex_refs(const struct xs_dirty_tex_item *texs, UINT32 count);
 

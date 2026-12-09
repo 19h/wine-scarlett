@@ -3753,6 +3753,7 @@ void xs_device_release(struct xs_device *dev)
         if (dev->va_index.ents) HeapFree(GetProcessHeap(), 0, dev->va_index.ents);
         if (dev->va_index.small_heads) VirtualFree(dev->va_index.small_heads, 0, MEM_RELEASE);
         if (dev->va_index.large_heads) VirtualFree(dev->va_index.large_heads, 0, MEM_RELEASE);
+        xs_stage_free_gpu_copies(dev);
         if (dev->stage_ents) VirtualFree(dev->stage_ents, 0, MEM_RELEASE);   /* mirror slots of title memory */
         if (dev->stage_heads) VirtualFree(dev->stage_heads, 0, MEM_RELEASE);
         if (dev->desc_heaps) HeapFree(GetProcessHeap(), 0, dev->desc_heaps);

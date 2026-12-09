@@ -448,9 +448,9 @@ static HRESULT ds_read_file_all( HANDLE fh, UINT64 offset, BYTE *dst, UINT32 len
     return S_OK;
 }
 
-static void notify_storage_write( const BYTE *ptr, SIZE_T size )
+static void notify_storage_write( const BYTE *ptr, SIZE_T size, BOOL is_page_dst )
 {
-    UINT64 args[2] = { (UINT_PTR)ptr, size };
+    UINT64 args[3] = { (UINT_PTR)ptr, size, is_page_dst ? 1 : 0 };
     NtDirectGraphicsCall( GAMEOS_NOTIFY_STORAGE_WRITE, args, sizeof(args), NULL, 0 );
 }
 
@@ -640,7 +640,7 @@ static HRESULT execute_read_item( struct ds_queue_item *item, struct ds_worker_c
     }
 
     if (!fallback_out)
-        notify_storage_write( out_ptr, !is_zlib && !bc_mode ? min( src_len, item->dst_size ) : item->dst_size );
+        notify_storage_write( out_ptr, !is_zlib && !bc_mode ? min( src_len, item->dst_size ) : item->dst_size, is_page_dst );
 
     /* Unmap or scatter-copy physical pages */
     if (is_page_dst)
@@ -670,7 +670,7 @@ static HRESULT execute_read_item( struct ds_queue_item *item, struct ds_worker_c
                     if (pages_copy[i] && pfn_xmem_map_phys( one_page, 1, &pages_copy[i] ))
                     {
                         memcpy( (BYTE *)one_page + pg_off, fallback_out + src_off, chunk );
-                        notify_storage_write( (BYTE *)one_page + pg_off, chunk );
+                        notify_storage_write( (BYTE *)one_page + pg_off, chunk, TRUE );
                         pfn_xmem_map_phys( one_page, 1, NULL );
                     }
                     src_off += chunk;

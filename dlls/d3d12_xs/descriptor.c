@@ -5881,6 +5881,9 @@ static void xs_desc_create_uav_ex(struct xs_device *dev, struct xs_resource *res
     if (!h->is_detached && !(h->desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))
         snap_h = xs_desc_get_detached_heap(dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
+    if (res && res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+        __atomic_store_n(&res->gpu_written, true, __ATOMIC_RELEASE);
+
     if (desc)
     {
         clean = *desc;
@@ -6241,6 +6244,9 @@ void xs_desc_create_rtv(struct xs_device *dev, struct xs_resource *res,
             &h, &idx, &host_dst, &detached_ptr))
         return;
 
+    if (res && res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+        __atomic_store_n(&res->gpu_written, true, __ATOMIC_RELEASE);
+
     if (desc)
     {
         clean = *desc;
@@ -6272,6 +6278,9 @@ void xs_desc_create_dsv(struct xs_device *dev, struct xs_resource *res,
     if (!xs_desc_resolve_or_alloc_cpu(dev, dst, D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
             &h, &idx, &host_dst, &detached_ptr))
         return;
+
+    if (res && res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+        __atomic_store_n(&res->gpu_written, true, __ATOMIC_RELEASE);
 
     if (desc)
     {

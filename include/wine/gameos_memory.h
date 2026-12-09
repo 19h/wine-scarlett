@@ -33,6 +33,9 @@
 #define GAMEOS_REFRESH_PHYSICAL_TILES_BY_FRAME 0x58530019u
 #define GAMEOS_VALIDATE_PHYSICAL_WATCH_COVERAGE 0x5853001au
 #define GAMEOS_COLLECT_PHYSICAL_WRITE_PROBES 0x5853001bu
+#define GAMEOS_DRAIN_TEXTURE_EVENTS    0x5853001cu
+#define GAMEOS_TEX_EVENT_STORAGE       1u
+#define GAMEOS_TEX_EVENT_MAP           2u
 #define GAMEOS_WATCH_GROUP_SIZE 128u
 #define GAMEOS_PHYSICAL_MAX_FRAMES 262144u
 /* Distinct from an aligned allocation base or zero (mixed/unknown). */
@@ -336,6 +339,21 @@ struct gameos_watch_group
     UINT64 first_page, end_page;
     UINT32 slice_count;
     UINT32 changed; /* Set by GameOS when the slices change, cleared by the caller. */
+};
+
+struct gameos_texture_event
+{
+    UINT64 start;
+    UINT64 end;
+    UINT32 kind;
+    UINT32 pad;
+};
+
+struct gameos_texture_event_batch
+{
+    UINT32 count;
+    UINT32 overflow;
+    struct gameos_texture_event events[];
 };
 
 #endif

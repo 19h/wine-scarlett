@@ -737,9 +737,15 @@ NTSTATUS WINAPI NtDirectGraphicsCall( ULONG code, void *in_buf, ULONG in_len,
     case GAMEOS_NOTIFY_STORAGE_WRITE:
     {
         const UINT64 *args = in_buf;
-        if (!args || in_len != 2 * sizeof(*args)) return STATUS_INVALID_PARAMETER;
-        return gameos_notify_storage_write( args[0], args[1] );
+        if (!args || (in_len != 2 * sizeof(*args) && in_len != 3 * sizeof(*args)))
+            return STATUS_INVALID_PARAMETER;
+        return gameos_notify_storage_write( args[0], args[1],
+                in_len >= 3 * sizeof(*args) && args[2] != 0 );
     }
+    case GAMEOS_DRAIN_TEXTURE_EVENTS:
+        if (!out_buf || out_len < sizeof(struct gameos_texture_event_batch))
+            return STATUS_INVALID_PARAMETER;
+        return gameos_drain_texture_events( out_buf, out_len );
     case GAMEOS_ENABLE_WRITE_WATCH:
     case GAMEOS_ENABLE_PRIVATE_WATCH:
     {

@@ -17602,7 +17602,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
                 c->cs_mask_mode, c->exec_init_partial, c->ever_modifies_exec, allow_u, &ana))
         {
             c->ana = &ana;
-            c->uav_noncoherent = xs_spv_feature_on("XS_UAV_NONCOHERENT") && !ana.uav_needs_coherent;
+            c->uav_noncoherent = xs_spv_feature_opt_in("XS_UAV_NONCOHERENT") && !ana.uav_needs_coherent;
         }
         c->cur_bb_idx = 0;
         /* Fast straight-line path (single basic block -> zero loop/switch overhead!) */
@@ -17726,7 +17726,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
                     c->cs_mask_mode, c->exec_init_partial, c->ever_modifies_exec, allow_u, &ana))
             {
                 c->ana = &ana;
-                c->uav_noncoherent = xs_spv_feature_on("XS_UAV_NONCOHERENT") && !ana.uav_needs_coherent;
+                c->uav_noncoherent = xs_spv_feature_opt_in("XS_UAV_NONCOHERENT") && !ana.uav_needs_coherent;
             }
             c->cur_inst_flags = 0x0fu;
             emit_cfg_region(c, &cfg, 0, num_bbs, false, 0);

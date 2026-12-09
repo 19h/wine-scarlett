@@ -797,7 +797,9 @@ extern NTSTATUS gameos_query_watch_slices( struct gameos_watch_sliced_range *ran
         const struct gameos_watch_span *spans, ULONG span_count );
 extern NTSTATUS gameos_query_grouped_watch_plan( struct gameos_watch_plan *plan, ULONG count,
         struct gameos_watch_slice *slices, struct gameos_watch_group *groups );
-extern NTSTATUS gameos_notify_storage_write( UINT_PTR address, SIZE_T size );
+struct gameos_texture_event_batch;
+extern NTSTATUS gameos_notify_storage_write( UINT_PTR address, SIZE_T size, BOOL is_page_dst );
+extern NTSTATUS gameos_drain_texture_events( struct gameos_texture_event_batch *batch, ULONG out_len );
 extern NTSTATUS gameos_try_open_device( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
                                         IO_STATUS_BLOCK *io, ULONG disposition, ULONG options );
 extern NTSTATUS gameos_device_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_context,

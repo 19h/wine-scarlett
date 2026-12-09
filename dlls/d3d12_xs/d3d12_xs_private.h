@@ -1126,12 +1126,16 @@ struct xs_resource
     ULONGLONG                 raw_touch_ms;       /* when it was made or last asked for (dev->lock) */
     UINT64                    raw_use_generation; /* changes when a caller obtains the cached copy (dev->lock) */
     UINT64                    raw_host_bytes;     /* host memory it takes */
+    UINT64                    raw_index_size;     /* exact size passed to xs_vai_insert(raw_range_index) */
     bool                      is_tiled;
     bool                      owns_cpu_mem;
     bool                      cpu_dirty;
+    bool                      stream_dirty;       /* frame-boundary streamed/remapped texture recheck */
+    bool                      gpu_written;        /* GPU wrote this texture (RT/DS/UAV/Copy/Resolve): never overwrite from CPU */
     UINT64                    uploaded_subres_mask;
     UINT32                    uploaded_subres_count;
     UINT64                    last_upload_checksum;
+    UINT64                    last_full_checksum; /* full-content checksum for tiled stream rechecks */
     ULONGLONG                 last_scan_ms;
     ULONGLONG                 last_change_ms;
     UINT32                    collect_gen;    /* collection that last took it as a candidate */
@@ -1893,6 +1897,7 @@ struct xs_resource *xs_resource_get_or_create_sparse_srv(struct xs_device *dev, 
 struct xs_resource *xs_resource_get_or_create_static_upload_window(struct xs_device *dev, UINT64 va, UINT32 size);
 void xs_device_release_raw_placed_resources(struct xs_device *dev);
 void xs_device_sweep_host_copies(struct xs_device *dev);
+void xs_device_drain_texture_events(struct xs_device *dev);
 void xs_device_stop_host_sweep(struct xs_device *dev);
 void xs_device_stop_scheduler(struct xs_device *dev);
 void xs_device_flush_deferred(struct xs_device *dev);

@@ -3580,6 +3580,157 @@ void xs_trace_timeline_write(struct xs_device *dev, UINT64 va, UINT64 size, cons
     ReleaseSRWLockShared(&ix->lock);
 }
 
+static bool xs_tex_is_gpu_owned(const struct xs_resource *res)
+{
+    if (!res || res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return true;
+    if (res->desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+            | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+            | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+        return true;
+    return __atomic_load_n(&res->gpu_written, __ATOMIC_ACQUIRE);
+}
+
+static bool xs_va_bucket_has_gpu_tex(const struct xs_va_index *ix, UINT32 head, UINT64 va)
+{
+    for (; head; head = ix->ents[head].next)
+    {
+        const struct xs_va_index_ent *e = &ix->ents[head];
+        const struct xs_resource *r = e->res;
+        if (r && r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+                && va >= e->base && va < e->base + e->size && xs_tex_is_gpu_owned(r))
+            return true;
+    }
+    return false;
+}
+
+static bool xs_va_has_gpu_tex_locked(const struct xs_device *dev, UINT64 va)
+{
+    const struct xs_va_index *ix = &dev->va_index;
+    UINT32 i;
+    if (!va) return false;
+    if (ix->small_heads && !dev->va_range_incomplete)
+    {
+        if (xs_va_bucket_has_gpu_tex(ix, ix->small_heads[xs_vai_hash(va >> 16, XS_VAI_SMALL_BITS)], va)) return true;
+        if (xs_va_bucket_has_gpu_tex(ix, ix->large_heads[xs_vai_hash(va >> 24, XS_VAI_LARGE_BITS)], va)) return true;
+        return xs_va_bucket_has_gpu_tex(ix, ix->huge_head, va);
+    }
+    for (i = 0; i < dev->va_count; ++i)
+    {
+        const struct xs_va_node *n = &dev->va_nodes[i];
+        if (n->res && n->res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+                && va >= n->base && va < n->base + n->size && xs_tex_is_gpu_owned(n->res))
+            return true;
+    }
+    return false;
+}
+
+static void xs_mark_stream_dirty_resource_locked(struct xs_device *dev, struct xs_resource *res, UINT32 kind)
+{
+    if (!res || res->sparse || xs_tex_is_gpu_owned(res)) return;
+    if (kind == GAMEOS_TEX_EVENT_MAP && res->is_raw_placed && xs_va_has_gpu_tex_locked(dev, res->xbox_va))
+        return;
+    __atomic_store_n(&res->stream_dirty, true, __ATOMIC_RELEASE);
+    res->last_scan_ms = 0;
+    if (res->is_raw_placed) xs_raw_enqueue_dirty_locked(dev, res);
+}
+
+static void xs_mark_stream_dirty_bucket(struct xs_device *dev, const struct xs_va_index *ix, UINT32 head,
+        UINT64 start, UINT64 end, UINT64 page, UINT32 shift, UINT32 kind)
+{
+    while (head)
+    {
+        const struct xs_va_index_ent *entry = &ix->ents[head];
+        if (entry->res && xs_va_overlaps(entry->base, entry->size, start, end)
+                && (!shift || (max(entry->base, start) >> shift) == page))
+            xs_mark_stream_dirty_resource_locked(dev, entry->res, kind);
+        head = entry->next;
+    }
+}
+
+static bool xs_mark_stream_dirty_index(struct xs_device *dev, const struct xs_va_index *ix,
+        UINT64 start, UINT64 end, UINT32 kind)
+{
+    UINT64 page;
+    if (!ix->small_heads || end - start > (8ull << 20)) return false;
+    for (page = start >> 16; page <= (end - 1) >> 16; ++page)
+        xs_mark_stream_dirty_bucket(dev, ix, ix->small_heads[xs_vai_hash(page, XS_VAI_SMALL_BITS)], start, end, page, 16, kind);
+    for (page = start >> 24; page <= (end - 1) >> 24; ++page)
+        xs_mark_stream_dirty_bucket(dev, ix, ix->large_heads[xs_vai_hash(page, XS_VAI_LARGE_BITS)], start, end, page, 24, kind);
+    xs_mark_stream_dirty_bucket(dev, ix, ix->huge_head, start, end, 0, 0, kind);
+    return true;
+}
+
+static xs_direct_graphics_call xs_watch_graphics_call(void);
+
+void xs_device_drain_texture_events(struct xs_device *dev)
+{
+    static int s_off = -1;
+    struct
+    {
+        struct gameos_texture_event_batch hdr;
+        struct gameos_texture_event events[4096];
+    } *buf;
+    xs_direct_graphics_call call;
+    UINT32 e, i;
+
+    if (!dev) return;
+    if (s_off < 0) s_off = XS_GETENV("XS_NO_TEX_EVENTS") ? 1 : 0;
+    if (s_off) return;
+    call = xs_watch_graphics_call();
+    if (!call) return;
+    buf = HeapAlloc(GetProcessHeap(), 0, sizeof(*buf));
+    if (!buf) return;
+    buf->hdr.count = 0;
+    buf->hdr.overflow = 0;
+    if (call(GAMEOS_DRAIN_TEXTURE_EVENTS, NULL, 0, buf, sizeof(*buf)) != 0
+            || (!buf->hdr.count && !buf->hdr.overflow))
+    {
+        HeapFree(GetProcessHeap(), 0, buf);
+        return;
+    }
+
+    xs_dev_lock_enter(&dev->lock);
+    for (e = 0; e < buf->hdr.count; ++e)
+    {
+        UINT64 start = buf->events[e].start, end = buf->events[e].end;
+        UINT32 kind = buf->events[e].kind;
+        if (end <= start) continue;
+        if (dev->va_range_incomplete || !xs_mark_stream_dirty_index(dev, &dev->va_index, start, end, kind))
+        {
+            for (i = 0; i < dev->va_count; ++i)
+            {
+                const struct xs_va_node *node = &dev->va_nodes[i];
+                if (node->res && xs_va_overlaps(node->base, node->size, start, end))
+                    xs_mark_stream_dirty_resource_locked(dev, node->res, kind);
+            }
+        }
+        if (dev->raw_placed_count && end > dev->raw_va_min && start < dev->raw_va_max
+                && (dev->raw_range_incomplete || !xs_mark_stream_dirty_index(dev, &dev->raw_range_index, start, end, kind)))
+        {
+            for (i = 0; i < dev->raw_placed_count; ++i)
+            {
+                struct xs_resource *res = dev->raw_placed_res[i];
+                if (res && xs_va_overlaps(res->xbox_va, res->size_bytes, start, end))
+                    xs_mark_stream_dirty_resource_locked(dev, res, kind);
+            }
+        }
+    }
+    if (buf->hdr.overflow && dev->raw_placed_count)
+    {
+        UINT32 rn = dev->raw_placed_count;
+        UINT32 rstart = dev->raw_cold_cursor % rn;
+        UINT32 burst = rn < 512u ? rn : 512u;
+        for (i = 0; i < burst; ++i)
+        {
+            struct xs_resource *res = dev->raw_placed_res[(rstart + i) % rn];
+            if (res && !res->sparse && !xs_tex_is_gpu_owned(res))
+                xs_raw_enqueue_dirty_locked(dev, res);
+        }
+    }
+    LeaveCriticalSection(&dev->lock);
+    HeapFree(GetProcessHeap(), 0, buf);
+}
+
 void xs_device_mark_va_range_dirty(struct xs_device *dev, UINT64 dst_va, UINT64 len_bytes)
 {
     UINT32 i;
@@ -3710,11 +3861,57 @@ static bool xs_texture_scan_contents(const struct xs_resource *res, UINT32 start
     return complete;
 }
 
+static bool xs_texture_scan_full_checksum(const struct xs_resource *res, UINT32 start_sub, UINT64 readable_prefix,
+        bool whole_readable, UINT64 readable_mask, UINT64 *full_out, bool *all_zero_out)
+{
+    UINT64 previous_offset = 0, previous_size = 0, csum = XS_TEXTURE_CHECKSUM_SEED;
+    volatile bool complete = true;
+    bool all_zero = true;
+    UINT32 sub;
+
+    __TRY
+    {
+        for (sub = start_sub; sub < res->xg_sub_count; ++sub)
+        {
+            UINT64 offset = res->xg_sub_off[sub], size = res->xg_sub_len[sub], span_csum = 0;
+            const BYTE *src;
+            if (!size) continue;
+            if (!whole_readable)
+            {
+                if (sub < 64) { if (!(readable_mask & (1ull << sub))) continue; }
+                else if (!is_memory_readable((const BYTE *)res->cpu_ptr + offset, size)) continue;
+            }
+            if (offset == previous_offset && size == previous_size) continue;
+            previous_offset = offset;
+            previous_size = size;
+            src = (const BYTE *)res->cpu_ptr + offset;
+            if (all_zero && !is_mem_all_zero(src, size)) all_zero = false;
+            if (!xs_linear_checksum(NULL, src, size, &span_csum))
+            {
+                complete = false;
+                break;
+            }
+            csum = xs_texture_fold_checksum(csum, span_csum);
+        }
+    }
+    __EXCEPT_PAGE_FAULT
+    {
+        complete = false;
+    }
+    __ENDTRY
+    if (complete)
+    {
+        *full_out = csum;
+        *all_zero_out = all_zero;
+    }
+    return complete;
+}
+
 static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG now_ms,
         bool is_hot, bool in_cold_win, struct xs_dirty_tex_item *out_texs, UINT32 *n_dirty, UINT32 cap)
 {
     UINT32 start_sub;
-    bool whole_readable, defer_checksum = false;
+    bool whole_readable, defer_checksum = false, stream_recheck = false;
     UINT64 readable_mask = 0;
     UINT32 readable_count = 0;
     UINT64 combined_csum = XS_TEXTURE_CHECKSUM_SEED, upload_probe = 0;
@@ -3740,15 +3937,19 @@ static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG 
     }
     if (res->desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
         return;
+    if (__atomic_load_n(&res->gpu_written, __ATOMIC_ACQUIRE))
+        return;
     if (!out_texs || *n_dirty >= cap) return;
 
-    /* Placed texture: Bink2 1-mip linear video planes always check immediately;
-     * other hot textures throttle to 16ms (linear) / 64ms (tiled); cold textures run in the round-robin sweep. */
+    stream_recheck = __atomic_exchange_n(&res->stream_dirty, false, __ATOMIC_ACQ_REL);
+
+    /* Placed texture: Bink2 1-mip linear video planes and frame-boundary streamed/remapped textures
+     * check immediately; other hot textures throttle to 16ms (linear) / 64ms (tiled). */
     {
         bool is_video_plane = (!res->is_tiled && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
                 && res->desc.MipLevels == 1 && res->desc.DepthOrArraySize == 1
                 && (res->desc.Format == DXGI_FORMAT_R8_UNORM || res->desc.Format == DXGI_FORMAT_A8_UNORM));
-        if (!is_video_plane && !__atomic_load_n(&res->cpu_dirty, __ATOMIC_ACQUIRE))
+        if (!is_video_plane && !stream_recheck && !__atomic_load_n(&res->cpu_dirty, __ATOMIC_ACQUIRE))
         {
             if (!is_hot)
             {
@@ -3806,8 +4007,45 @@ static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG 
             && readable_mask == res->uploaded_subres_mask
             && readable_count == res->uploaded_subres_count)
     {
-        res->last_scan_ms = now_ms;
-        return;
+        if (stream_recheck && res->is_tiled)
+        {
+            UINT64 full_csum = 0;
+            bool all_zero = false;
+            if (!xs_texture_scan_full_checksum(res, start_sub, readable_prefix, whole_readable,
+                    readable_mask, &full_csum, &all_zero))
+                return;
+            if (all_zero && res->last_upload_checksum != 0)
+            {
+                res->last_scan_ms = now_ms;
+                return;
+            }
+            if (full_csum == res->last_full_checksum)
+            {
+                res->last_scan_ms = now_ms;
+                return;
+            }
+            res->last_full_checksum = full_csum;
+        }
+        else
+        {
+            res->last_scan_ms = now_ms;
+            return;
+        }
+    }
+    else if (stream_recheck && res->last_upload_checksum != 0)
+    {
+        /* Guard against re-uploading freshly zeroed/unpopulated pages over a live texture. */
+        UINT64 full_csum = 0;
+        bool all_zero = false;
+        if (!xs_texture_scan_full_checksum(res, start_sub, readable_prefix, whole_readable,
+                readable_mask, &full_csum, &all_zero))
+            return;
+        if (all_zero)
+        {
+            res->last_scan_ms = now_ms;
+            return;
+        }
+        res->last_full_checksum = full_csum;
     }
 
     /* Never upload all-zero CPU memory over GPU-written UAV textures (checked ONLY when dirty/changed!) */
@@ -4174,11 +4412,14 @@ static void xs_sync_static_upload_views(struct xs_device *dev, struct xs_resourc
 static bool xs_texture_check_due(const struct xs_resource *res, ULONGLONG now_ms, bool is_hot, bool in_cold_win)
 {
     if (res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return false;
+    if (__atomic_load_n(&res->gpu_written, __ATOMIC_ACQUIRE)) return false;
     if (!res->is_tiled && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && res->desc.MipLevels == 1
             && res->desc.DepthOrArraySize == 1
             && (res->desc.Format == DXGI_FORMAT_R8_UNORM || res->desc.Format == DXGI_FORMAT_A8_UNORM))
         return true;
-    if (__atomic_load_n(&res->cpu_dirty, __ATOMIC_ACQUIRE)) return true;
+    if (__atomic_load_n(&res->cpu_dirty, __ATOMIC_ACQUIRE)
+            || __atomic_load_n(&res->stream_dirty, __ATOMIC_ACQUIRE))
+        return true;
     if (!is_hot) return in_cold_win;
     return !res->last_scan_ms || now_ms - res->last_scan_ms >= (res->is_tiled ? 64u : 16u);
 }
@@ -4194,6 +4435,8 @@ struct xs_texture_check
     ULONGLONG now_ms;
     struct xs_dirty_tex_item *out;
     UINT32 n_dirty, cap;
+    struct xs_resource **overflow;
+    UINT32 n_overflow, overflow_cap;
 };
 
 static void CALLBACK xs_texture_check_proc(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
@@ -4222,8 +4465,12 @@ static void CALLBACK xs_texture_check_proc(PTP_CALLBACK_INSTANCE instance, void 
             c->out[c->n_dirty++] = item;
             n = 0;
         }
+        else if (c->overflow && c->n_overflow < c->overflow_cap)
+        {
+            c->overflow[c->n_overflow++] = item.res;
+            n = 0;
+        }
         ReleaseSRWLockExclusive(&c->lock);
-        /* no room this time: it is still dirty at the next sync */
         if (n) IUnknown_Release((IUnknown *)item.res);
     }
 }
@@ -4376,6 +4623,7 @@ static UINT32 xs_device_collect_dirty_placed_resources_inner(struct xs_device *d
 
     if (n_cand)
     {
+        struct xs_resource *overflow_buf[512];
         PTP_WORK work = NULL;
         UINT32 helpers = min(n_cand / 32, 7);
         InitializeSRWLock(&check.lock);
@@ -4384,6 +4632,9 @@ static UINT32 xs_device_collect_dirty_placed_resources_inner(struct xs_device *d
         check.out = out_texs;
         check.n_dirty = n_dirty;
         check.cap = cap;
+        check.overflow = overflow_buf;
+        check.n_overflow = 0;
+        check.overflow_cap = ARRAY_SIZE(overflow_buf);
         if (helpers && (work = CreateThreadpoolWork(xs_texture_check_proc, &check, NULL)))
             for (i = 0; i < helpers; ++i) SubmitThreadpoolWork(work);
         xs_texture_check_proc(NULL, &check, NULL);
@@ -4393,6 +4644,22 @@ static UINT32 xs_device_collect_dirty_placed_resources_inner(struct xs_device *d
             CloseThreadpoolWork(work);
         }
         n_dirty = check.n_dirty;
+        if (check.n_overflow)
+        {
+            xs_dev_lock_enter(&dev->lock);
+            for (i = 0; i < check.n_overflow; ++i)
+            {
+                struct xs_resource *r = overflow_buf[i];
+                if (!r) continue;
+                __atomic_store_n(&r->stream_dirty, true, __ATOMIC_RELEASE);
+                if (r->is_raw_placed && r->raw_index < dev->raw_placed_count
+                        && dev->raw_placed_res[r->raw_index] == r)
+                    xs_raw_enqueue_dirty_locked(dev, r);
+            }
+            LeaveCriticalSection(&dev->lock);
+            for (i = 0; i < check.n_overflow; ++i)
+                if (overflow_buf[i]) IUnknown_Release((IUnknown *)overflow_buf[i]);
+        }
         for (i = 0; i < n_cand; ++i) IUnknown_Release((IUnknown *)check.cand[i]);
     }
     if (check.cand) HeapFree(GetProcessHeap(), 0, check.cand);
@@ -10455,7 +10722,7 @@ static void xs_raw_unlink_locked(struct xs_device *dev, struct xs_resource *r)
             ++dev->static_upload_generation;
         }
     }
-    xs_vai_remove(&dev->raw_range_index, r->xbox_va, r->size_bytes, r, 0, NULL);
+    xs_vai_remove(&dev->raw_range_index, r->xbox_va, r->raw_index_size ? r->raw_index_size : r->size_bytes, r, 0, NULL);
 
     i = r->raw_index;
     if (i < dev->raw_placed_count && dev->raw_placed_res[i] == r)
@@ -11531,7 +11798,8 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
     }
     r->raw_index = dev->raw_placed_count;
     dev->raw_placed_res[dev->raw_placed_count++] = r;
-    if (!xs_vai_insert(&dev->raw_range_index, va, r->size_bytes, r, 0, NULL))
+    r->raw_index_size = r->size_bytes;
+    if (!xs_vai_insert(&dev->raw_range_index, va, r->raw_index_size, r, 0, NULL))
         dev->raw_range_incomplete = true;
     dev->raw_host_bytes[r->raw_host_sysmem ? 1u : 0u] += r->raw_host_bytes;
     if (dev->raw_va_buckets)

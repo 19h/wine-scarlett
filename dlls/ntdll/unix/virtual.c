@@ -8964,6 +8964,8 @@ NTSTATUS WINAPI NtFreeUserPhysicalPages( HANDLE process, ULONG_PTR *count, ULONG
     return gameos_free_physical_pages( NULL, count, pfns );
 }
 
+static void gameos_record_texture_event_locked( UINT64 start, UINT64 end, UINT32 kind );
+
 static NTSTATUS map_user_physical_pages( void *addr, ULONG_PTR count, ULONG_PTR *pfns, ULONG_PTR *mapped )
 {
     sigset_t sigset;
@@ -9075,6 +9077,8 @@ static NTSTATUS map_user_physical_pages( void *addr, ULONG_PTR count, ULONG_PTR 
                     set_view_physical_mapping( view );
                     for (k = 0; k < run_len; k++)
                         phys_va_map_set_locked( va + k * frame_size, (run_start + k) * pfn_stride );
+                    gameos_record_texture_event_locked( (UINT64)(UINT_PTR)va,
+                            (UINT64)(UINT_PTR)va + (UINT64)run_len * frame_size, GAMEOS_TEX_EVENT_MAP );
                     i += run_len;
                 }
             }
@@ -9237,19 +9241,74 @@ NTSTATUS gameos_copy_page_mappings( const void *ops_in, ULONG op_count )
     return status;
 }
 
+#define GAMEOS_TEX_EVENT_RING_CAP 4096u
+static struct gameos_texture_event gameos_tex_events[GAMEOS_TEX_EVENT_RING_CAP];
+static UINT32 gameos_tex_event_count;
+static UINT32 gameos_tex_event_overflow;
+
+static void gameos_record_texture_event_locked( UINT64 start, UINT64 end, UINT32 kind )
+{
+    if (end <= start) return;
+    if (gameos_tex_event_count)
+    {
+        struct gameos_texture_event *prev = &gameos_tex_events[gameos_tex_event_count - 1];
+        if (prev->kind == kind && start <= prev->end && end >= prev->start)
+        {
+            if (start < prev->start) prev->start = start;
+            if (end > prev->end) prev->end = end;
+            return;
+        }
+    }
+    if (gameos_tex_event_count >= GAMEOS_TEX_EVENT_RING_CAP)
+    {
+        gameos_tex_event_overflow = 1;
+        return;
+    }
+    gameos_tex_events[gameos_tex_event_count].start = start;
+    gameos_tex_events[gameos_tex_event_count].end = end;
+    gameos_tex_events[gameos_tex_event_count].kind = kind;
+    gameos_tex_events[gameos_tex_event_count].pad = 0;
+    gameos_tex_event_count++;
+}
+
+NTSTATUS gameos_drain_texture_events( struct gameos_texture_event_batch *batch, ULONG out_len )
+{
+    ULONG cap;
+    UINT32 n;
+    sigset_t sigset;
+
+    if (!batch || out_len < sizeof(*batch)) return STATUS_INVALID_PARAMETER;
+    cap = (out_len - sizeof(*batch)) / sizeof(batch->events[0]);
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    n = gameos_tex_event_count;
+    if (n > cap)
+    {
+        n = cap;
+        gameos_tex_event_overflow = 1;
+    }
+    if (n) memcpy( batch->events, gameos_tex_events, n * sizeof(batch->events[0]) );
+    batch->count = n;
+    batch->overflow = gameos_tex_event_overflow;
+    gameos_tex_event_count = 0;
+    gameos_tex_event_overflow = 0;
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return STATUS_SUCCESS;
+}
+
 /* A storage worker may write through a temporary mapping of a physical frame.
  * The kernel tracks writes per PTE. Expose changed pages through each watched
- * mapping before the worker signals completion. */
-NTSTATUS gameos_notify_storage_write( UINT_PTR address, SIZE_T size )
+ * mapping before the worker signals completion, and record byte/page ranges for
+ * frame-boundary texture refresh. */
+NTSTATUS gameos_notify_storage_write( UINT_PTR address, SIZE_T size, BOOL is_page_dst )
 {
-#ifdef USE_UFFD_WRITEWATCH
     UINT_PTR end = address + size, frame, mask;
     sigset_t sigset;
     NTSTATUS status = STATUS_SUCCESS;
 
     if (!size || end < address) return STATUS_INVALID_PARAMETER;
-    if (!use_kernel_writewatch) return STATUS_NOT_SUPPORTED;
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if (!is_page_dst)
+        gameos_record_texture_event_locked( (UINT64)address, (UINT64)end, GAMEOS_TEX_EVENT_STORAGE );
     if (!phys_pool.va_map) goto done;
     mask = phys_pool.frame_size - 1;
     for (frame = address & ~mask; frame < end; )
@@ -9270,14 +9329,20 @@ NTSTATUS gameos_notify_storage_write( UINT_PTR address, SIZE_T size )
                 unsigned int first = __builtin_ctz( bits ), n = __builtin_ctz( ~(bits >> first) );
                 UINT_PTR begin = alias + first * page_size;
                 SIZE_T len = n * page_size;
-                struct file_view *view = find_view( (void *)begin, len );
-                if (view && (view->protect & VPROT_WRITEWATCH))
+                gameos_record_texture_event_locked( (UINT64)begin, (UINT64)begin + len, GAMEOS_TEX_EVENT_STORAGE );
+#ifdef USE_UFFD_WRITEWATCH
+                if (use_kernel_writewatch)
                 {
-                    struct uffdio_writeprotect wp = { .range = { begin & ~host_page_mask,
-                            ROUND_SIZE( begin, len, host_page_mask ) } };
-                    if (ioctl( uffd_fd, UFFDIO_WRITEPROTECT, &wp ) < 0)
-                        status = STATUS_UNSUCCESSFUL;
+                    struct file_view *view = find_view( (void *)begin, len );
+                    if (view && (view->protect & VPROT_WRITEWATCH))
+                    {
+                        struct uffdio_writeprotect wp = { .range = { begin & ~host_page_mask,
+                                ROUND_SIZE( begin, len, host_page_mask ) } };
+                        if (ioctl( uffd_fd, UFFDIO_WRITEPROTECT, &wp ) < 0)
+                            status = STATUS_UNSUCCESSFUL;
+                    }
                 }
+#endif
                 bits &= ~(((1u << n) - 1) << first);
             }
             key = entry->next_alias;
@@ -9288,9 +9353,6 @@ NTSTATUS gameos_notify_storage_write( UINT_PTR address, SIZE_T size )
 done:
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return status;
-#else
-    return STATUS_NOT_SUPPORTED;
-#endif
 }
 
 /* virtual_mutex held. Zero epochs are left for ranges spanning more than

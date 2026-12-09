@@ -10605,7 +10605,10 @@ UINT64 xs_vram_budget(void)
                 mb = min(adapter_mb - 8000, 16500ull);
             else
                 mb = 11000ull;
-            WARN("VRAM_BUDGET %I64u MiB (adapter %I64u MiB)\n", mb, adapter_mb);
+            if (xs_dlssg_enabled() && mb > 1300ull)
+                mb -= 1300ull;
+            WARN("VRAM_BUDGET %I64u MiB (adapter %I64u MiB%s)\n", mb, adapter_mb,
+                    xs_dlssg_enabled() ? ", DLSS-G headroom -1300 MiB" : "");
         }
         budget = mb << 20;
     }

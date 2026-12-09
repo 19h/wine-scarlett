@@ -1075,6 +1075,8 @@ struct xs_device
     volatile LONG hud_pso_binds, hud_barriers, hud_copies;
     volatile LONG hud_q_submits[4], hud_q_cls;
     volatile LONG last_frame_left_out;
+    /* Opt-in Streamline 2.14.16 DLSS-G state (NULL when XS_DLSSG is off) */
+    struct xs_dlssg_state *dlssg;
 };
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);
@@ -1455,6 +1457,8 @@ struct xs_pso
 #define XS_PSO_MAX_TABLES 8u
 #define XS_PSO_SLOT_WORDS 8u /* 512 descriptor slots per root table */
     bool                             table_slots_known;
+    bool                             is_dlssg_mv_pso;
+    bool                             is_dlssg_hudless_pso;
     UINT32                           table_slot_max[XS_PSO_MAX_TABLES];
     UINT64                           table_slot_mask[XS_PSO_MAX_TABLES][XS_PSO_SLOT_WORDS];
 };
@@ -1700,6 +1704,7 @@ struct xs_cmd_list
     bool                        part_wait_barrier; /* piece already emitted its Wait*BitValueX full barrier */
     /* XS_DUMP_TARGETS: what the list draws into, and the last pass that was logged */
     struct xs_resource         *dump_rt[8], *dump_ds;
+    struct xs_resource         *dlssg_rt0;
     UINT32                      dump_nrt, dump_rt_gen, dump_logged_rt_gen;
     const struct xs_pso        *dump_logged_pso;
     D3D12_COMMAND_LIST_TYPE     host_type;
@@ -2118,6 +2123,26 @@ bool xs_desc_flush_stride_bufs(struct xs_device *dev, struct xs_upload_recording
 UINT64 xs_device_gpu_safe_epoch(struct xs_device *dev);
 bool xs_device_wait_safe_epoch(struct xs_device *dev, UINT64 target, DWORD timeout_ms);
 UINT64 xs_vram_budget(void);
+
+/* Opt-in Streamline 2.14.16 DLSS 4.5 Frame Generation (dlssg.c) */
+bool xs_dlssg_enabled(void);
+bool xs_dlssg_is_active(const struct xs_device *dev);
+struct xs_dlssg_state *xs_dlssg_pre_device_init(void);
+bool xs_dlssg_post_device_init(struct xs_device *dev);
+void xs_dlssg_shutdown(struct xs_device *dev);
+HRESULT xs_dlssg_create_shared_queue(struct xs_device *dev, const D3D12_COMMAND_QUEUE_DESC *desc,
+        ID3D12CommandQueue **out_native_queue);
+ID3D12Device *xs_dlssg_device_for_present(struct xs_device *dev);
+ID3D12CommandQueue *xs_dlssg_queue_for_present(struct xs_cmd_queue *q);
+bool xs_dlssg_upgrade_factory(struct xs_device *dev, IDXGIFactory4 **factory);
+void xs_dlssg_classify_pso(struct xs_pso *p);
+void xs_dlssg_on_mv_dispatch(struct xs_cmd_list *cl);
+void xs_dlssg_on_hudless_draw(struct xs_cmd_list *cl);
+void xs_dlssg_pre_present(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *present_cl,
+        UINT32 color_w, UINT32 color_h, DXGI_FORMAT color_fmt);
+void xs_dlssg_before_swapchain_present(struct xs_cmd_queue *q);
+void xs_dlssg_post_present(struct xs_cmd_queue *q);
+UINT32 xs_dlssg_get_hud_mult(const struct xs_device *dev);
 void xs_sparse_init(struct xs_device *dev);
 bool xs_sparse_finish(struct xs_device *dev);
 void xs_sparse_destroy(struct xs_device *dev);

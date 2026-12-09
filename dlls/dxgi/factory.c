@@ -26,6 +26,176 @@ static inline struct dxgi_factory *impl_from_IWineDXGIFactory(IWineDXGIFactory *
     return CONTAINING_RECORD(iface, struct dxgi_factory, IWineDXGIFactory_iface);
 }
 
+static inline struct dxgi_factory *impl_from_IDXGIVkInteropFactory1(IDXGIVkInteropFactory1 *iface)
+{
+    return CONTAINING_RECORD(iface, struct dxgi_factory, IDXGIVkInteropFactory1_iface);
+}
+
+BOOL dxgi_vulkan_interop_enabled(void)
+{
+    char buf[16];
+    DWORD len = GetEnvironmentVariableA("WINE_DXGI_VULKAN_INTEROP", buf, sizeof(buf));
+    return len > 0 && len < sizeof(buf) && strcmp(buf, "0") != 0;
+}
+
+static BOOL dxgi_vk_has_instance_ext(const VkExtensionProperties *props, uint32_t count, const char *name)
+{
+    uint32_t i;
+    for (i = 0; i < count; ++i)
+    {
+        if (!strcmp(props[i].extensionName, name))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+BOOL dxgi_factory_get_vulkan_instance(struct dxgi_factory *factory,
+        VkInstance *instance, PFN_vkGetInstanceProcAddr *vk_get_instance_proc_addr)
+{
+    PFN_vkEnumerateInstanceExtensionProperties p_enum_ext;
+    PFN_vkCreateInstance p_create_instance;
+    VkExtensionProperties *ext_props = NULL;
+    const char *enabled_exts[4];
+    uint32_t ext_count = 0, enabled_count = 0;
+    VkApplicationInfo app_info;
+    VkInstanceCreateInfo create_info;
+    VkResult vr;
+
+    if (instance) *instance = VK_NULL_HANDLE;
+    if (vk_get_instance_proc_addr) *vk_get_instance_proc_addr = NULL;
+
+    wined3d_mutex_lock();
+    if (!factory->vk_instance)
+    {
+        if (!factory->vk_module)
+            factory->vk_module = LoadLibraryW(L"vulkan-1.dll");
+        if (factory->vk_module && !factory->vk_get_instance_proc_addr)
+            factory->vk_get_instance_proc_addr = (void *)GetProcAddress(factory->vk_module, "vkGetInstanceProcAddr");
+        if (!factory->vk_get_instance_proc_addr)
+        {
+            WARN("Failed to resolve vkGetInstanceProcAddr from vulkan-1.dll.\n");
+            wined3d_mutex_unlock();
+            return FALSE;
+        }
+
+        p_enum_ext = (void *)factory->vk_get_instance_proc_addr(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties");
+        p_create_instance = (void *)factory->vk_get_instance_proc_addr(VK_NULL_HANDLE, "vkCreateInstance");
+        if (!p_create_instance)
+        {
+            WARN("Failed to resolve vkCreateInstance.\n");
+            wined3d_mutex_unlock();
+            return FALSE;
+        }
+
+        if (p_enum_ext && p_enum_ext(NULL, &ext_count, NULL) == VK_SUCCESS && ext_count)
+        {
+            if ((ext_props = calloc(ext_count, sizeof(*ext_props)))
+                    && p_enum_ext(NULL, &ext_count, ext_props) == VK_SUCCESS)
+            {
+                if (dxgi_vk_has_instance_ext(ext_props, ext_count, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME))
+                    enabled_exts[enabled_count++] = VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME;
+                if (dxgi_vk_has_instance_ext(ext_props, ext_count, VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME))
+                    enabled_exts[enabled_count++] = VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME;
+            }
+            free(ext_props);
+        }
+
+        memset(&app_info, 0, sizeof(app_info));
+        app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        app_info.pApplicationName = "Wine DXGI";
+        app_info.pEngineName = "Wine";
+        app_info.apiVersion = VK_API_VERSION_1_1;
+
+        memset(&create_info, 0, sizeof(create_info));
+        create_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        create_info.pApplicationInfo = &app_info;
+        create_info.enabledExtensionCount = enabled_count;
+        create_info.ppEnabledExtensionNames = enabled_count ? enabled_exts : NULL;
+
+        vr = p_create_instance(&create_info, NULL, &factory->vk_instance);
+        if (vr != VK_SUCCESS)
+        {
+            WARN("vkCreateInstance for DXGI Vulkan interop failed, vr %d.\n", vr);
+            factory->vk_instance = VK_NULL_HANDLE;
+            wined3d_mutex_unlock();
+            return FALSE;
+        }
+    }
+
+    if (instance) *instance = factory->vk_instance;
+    if (vk_get_instance_proc_addr) *vk_get_instance_proc_addr = factory->vk_get_instance_proc_addr;
+    wined3d_mutex_unlock();
+    return TRUE;
+}
+
+static HRESULT STDMETHODCALLTYPE dxgi_vk_factory_QueryInterface(IDXGIVkInteropFactory1 *iface, REFIID iid, void **out)
+{
+    struct dxgi_factory *factory = impl_from_IDXGIVkInteropFactory1(iface);
+    return IWineDXGIFactory_QueryInterface(&factory->IWineDXGIFactory_iface, iid, out);
+}
+
+static ULONG STDMETHODCALLTYPE dxgi_vk_factory_AddRef(IDXGIVkInteropFactory1 *iface)
+{
+    struct dxgi_factory *factory = impl_from_IDXGIVkInteropFactory1(iface);
+    return IWineDXGIFactory_AddRef(&factory->IWineDXGIFactory_iface);
+}
+
+static ULONG STDMETHODCALLTYPE dxgi_vk_factory_Release(IDXGIVkInteropFactory1 *iface)
+{
+    struct dxgi_factory *factory = impl_from_IDXGIVkInteropFactory1(iface);
+    return IWineDXGIFactory_Release(&factory->IWineDXGIFactory_iface);
+}
+
+static void STDMETHODCALLTYPE dxgi_vk_factory_GetVulkanInstance(IDXGIVkInteropFactory1 *iface,
+        VkInstance *instance, PFN_vkGetInstanceProcAddr *vk_get_instance_proc_addr)
+{
+    struct dxgi_factory *factory = impl_from_IDXGIVkInteropFactory1(iface);
+    dxgi_factory_get_vulkan_instance(factory, instance, vk_get_instance_proc_addr);
+}
+
+static HRESULT STDMETHODCALLTYPE dxgi_vk_factory_GetGlobalHDRState(IDXGIVkInteropFactory1 *iface,
+        DXGI_COLOR_SPACE_TYPE *color_space, DXGI_HDR_METADATA_HDR10 *metadata)
+{
+    struct dxgi_factory *factory = impl_from_IDXGIVkInteropFactory1(iface);
+    if (color_space)
+        *color_space = factory->hdr_color_space;
+    if (metadata)
+    {
+        if (factory->hdr_metadata_valid)
+            *metadata = factory->hdr_metadata;
+        else
+            memset(metadata, 0, sizeof(*metadata));
+    }
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE dxgi_vk_factory_SetGlobalHDRState(IDXGIVkInteropFactory1 *iface,
+        DXGI_COLOR_SPACE_TYPE color_space, const DXGI_HDR_METADATA_HDR10 *metadata)
+{
+    struct dxgi_factory *factory = impl_from_IDXGIVkInteropFactory1(iface);
+    factory->hdr_color_space = color_space;
+    if (metadata)
+    {
+        factory->hdr_metadata = *metadata;
+        factory->hdr_metadata_valid = TRUE;
+    }
+    else
+    {
+        factory->hdr_metadata_valid = FALSE;
+    }
+    return S_OK;
+}
+
+static const IDXGIVkInteropFactory1Vtbl dxgi_vk_factory_vtbl =
+{
+    dxgi_vk_factory_QueryInterface,
+    dxgi_vk_factory_AddRef,
+    dxgi_vk_factory_Release,
+    dxgi_vk_factory_GetVulkanInstance,
+    dxgi_vk_factory_GetGlobalHDRState,
+    dxgi_vk_factory_SetGlobalHDRState,
+};
+
 static HRESULT STDMETHODCALLTYPE dxgi_factory_QueryInterface(IWineDXGIFactory *iface, REFIID iid, void **out)
 {
     struct dxgi_factory *factory = impl_from_IWineDXGIFactory(iface);
@@ -46,6 +216,15 @@ static HRESULT STDMETHODCALLTYPE dxgi_factory_QueryInterface(IWineDXGIFactory *i
     {
         IUnknown_AddRef(iface);
         *out = iface;
+        return S_OK;
+    }
+
+    if (dxgi_vulkan_interop_enabled()
+            && (IsEqualGUID(iid, &IID_IDXGIVkInteropFactory)
+                || IsEqualGUID(iid, &IID_IDXGIVkInteropFactory1)))
+    {
+        IUnknown_AddRef(iface);
+        *out = &factory->IDXGIVkInteropFactory1_iface;
         return S_OK;
     }
 
@@ -74,6 +253,19 @@ static ULONG STDMETHODCALLTYPE dxgi_factory_Release(IWineDXGIFactory *iface)
 
     if (!refcount)
     {
+        if (factory->vk_instance && factory->vk_get_instance_proc_addr)
+        {
+            PFN_vkDestroyInstance p_destroy = (void *)factory->vk_get_instance_proc_addr(
+                    factory->vk_instance, "vkDestroyInstance");
+            if (p_destroy)
+                p_destroy(factory->vk_instance, NULL);
+            factory->vk_instance = VK_NULL_HANDLE;
+        }
+        if (factory->vk_module)
+        {
+            FreeLibrary(factory->vk_module);
+            factory->vk_module = NULL;
+        }
         if (factory->device_window)
             DestroyWindow(factory->device_window);
 
@@ -608,6 +800,8 @@ struct dxgi_factory *unsafe_impl_from_IDXGIFactory(IDXGIFactory *iface)
 static HRESULT dxgi_factory_init(struct dxgi_factory *factory, BOOL extended)
 {
     factory->IWineDXGIFactory_iface.lpVtbl = &dxgi_factory_vtbl;
+    factory->IDXGIVkInteropFactory1_iface.lpVtbl = &dxgi_vk_factory_vtbl;
+    factory->hdr_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     factory->refcount = 1;
     wined3d_private_store_init(&factory->private_store);
 

@@ -35,6 +35,156 @@ static inline struct dxgi_adapter *impl_from_IWineDXGIAdapter(IWineDXGIAdapter *
     return CONTAINING_RECORD(iface, struct dxgi_adapter, IWineDXGIAdapter_iface);
 }
 
+static inline struct dxgi_adapter *impl_from_IDXGIVkInteropAdapter(IDXGIVkInteropAdapter *iface)
+{
+    return CONTAINING_RECORD(iface, struct dxgi_adapter, IDXGIVkInteropAdapter_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE dxgi_adapter_get_adapter_info(IWineDXGIAdapter *iface,
+        struct wine_dxgi_adapter_info *info);
+
+static VkPhysicalDevice dxgi_adapter_resolve_vk_physical_device(struct dxgi_adapter *adapter,
+        VkInstance instance, PFN_vkGetInstanceProcAddr vk_get_instance_proc_addr)
+{
+    PFN_vkEnumeratePhysicalDevices p_enum_devs;
+    PFN_vkGetPhysicalDeviceProperties p_get_props;
+    PFN_vkGetPhysicalDeviceProperties2 p_get_props2;
+    struct wine_dxgi_adapter_info info;
+    VkPhysicalDevice *devs = NULL;
+    VkPhysicalDevice matched = VK_NULL_HANDLE;
+    uint32_t count = 0, i;
+    BOOL have_info;
+
+    p_enum_devs = (void *)vk_get_instance_proc_addr(instance, "vkEnumeratePhysicalDevices");
+    p_get_props = (void *)vk_get_instance_proc_addr(instance, "vkGetPhysicalDeviceProperties");
+    p_get_props2 = (void *)vk_get_instance_proc_addr(instance, "vkGetPhysicalDeviceProperties2");
+    if (!p_get_props2)
+        p_get_props2 = (void *)vk_get_instance_proc_addr(instance, "vkGetPhysicalDeviceProperties2KHR");
+    if (!p_enum_devs || !p_get_props)
+        return VK_NULL_HANDLE;
+
+    if (p_enum_devs(instance, &count, NULL) != VK_SUCCESS || !count)
+        return VK_NULL_HANDLE;
+    if (!(devs = calloc(count, sizeof(*devs))))
+        return VK_NULL_HANDLE;
+    if (p_enum_devs(instance, &count, devs) != VK_SUCCESS)
+    {
+        free(devs);
+        return VK_NULL_HANDLE;
+    }
+
+    memset(&info, 0, sizeof(info));
+    have_info = SUCCEEDED(dxgi_adapter_get_adapter_info(&adapter->IWineDXGIAdapter_iface, &info));
+
+    if (have_info && p_get_props2 && (info.luid.LowPart || info.luid.HighPart))
+    {
+        for (i = 0; i < count; ++i)
+        {
+            VkPhysicalDeviceIDProperties id_props;
+            VkPhysicalDeviceProperties2 props2;
+            memset(&id_props, 0, sizeof(id_props));
+            memset(&props2, 0, sizeof(props2));
+            id_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+            props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            props2.pNext = &id_props;
+            p_get_props2(devs[i], &props2);
+            if (id_props.deviceLUIDValid && !memcmp(id_props.deviceLUID, &info.luid, sizeof(info.luid)))
+            {
+                matched = devs[i];
+                break;
+            }
+        }
+    }
+
+    if (!matched && have_info && p_get_props2 && !IsEqualGUID(&info.driver_uuid, &GUID_NULL))
+    {
+        for (i = 0; i < count; ++i)
+        {
+            VkPhysicalDeviceIDProperties id_props;
+            VkPhysicalDeviceProperties2 props2;
+            memset(&id_props, 0, sizeof(id_props));
+            memset(&props2, 0, sizeof(props2));
+            id_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+            props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            props2.pNext = &id_props;
+            p_get_props2(devs[i], &props2);
+            if (!memcmp(id_props.driverUUID, &info.driver_uuid, VK_UUID_SIZE)
+                    && !memcmp(id_props.deviceUUID, &info.device_uuid, VK_UUID_SIZE))
+            {
+                matched = devs[i];
+                break;
+            }
+        }
+    }
+
+    if (!matched && have_info)
+    {
+        for (i = 0; i < count; ++i)
+        {
+            VkPhysicalDeviceProperties props;
+            p_get_props(devs[i], &props);
+            if (props.vendorID == info.vendor_id && props.deviceID == info.device_id)
+            {
+                matched = devs[i];
+                break;
+            }
+        }
+    }
+
+    if (!matched)
+        matched = devs[adapter->ordinal < count ? adapter->ordinal : 0];
+
+    free(devs);
+    return matched;
+}
+
+static HRESULT STDMETHODCALLTYPE dxgi_vk_adapter_QueryInterface(IDXGIVkInteropAdapter *iface, REFIID iid, void **out)
+{
+    struct dxgi_adapter *adapter = impl_from_IDXGIVkInteropAdapter(iface);
+    return IWineDXGIAdapter_QueryInterface(&adapter->IWineDXGIAdapter_iface, iid, out);
+}
+
+static ULONG STDMETHODCALLTYPE dxgi_vk_adapter_AddRef(IDXGIVkInteropAdapter *iface)
+{
+    struct dxgi_adapter *adapter = impl_from_IDXGIVkInteropAdapter(iface);
+    return IWineDXGIAdapter_AddRef(&adapter->IWineDXGIAdapter_iface);
+}
+
+static ULONG STDMETHODCALLTYPE dxgi_vk_adapter_Release(IDXGIVkInteropAdapter *iface)
+{
+    struct dxgi_adapter *adapter = impl_from_IDXGIVkInteropAdapter(iface);
+    return IWineDXGIAdapter_Release(&adapter->IWineDXGIAdapter_iface);
+}
+
+static void STDMETHODCALLTYPE dxgi_vk_adapter_GetVulkanHandles(IDXGIVkInteropAdapter *iface,
+        VkInstance *instance, VkPhysicalDevice *physical_device)
+{
+    struct dxgi_adapter *adapter = impl_from_IDXGIVkInteropAdapter(iface);
+    VkInstance vk_instance = VK_NULL_HANDLE;
+    PFN_vkGetInstanceProcAddr vk_gipa = NULL;
+
+    if (instance) *instance = VK_NULL_HANDLE;
+    if (physical_device) *physical_device = VK_NULL_HANDLE;
+
+    if (!dxgi_factory_get_vulkan_instance(adapter->factory, &vk_instance, &vk_gipa))
+        return;
+
+    wined3d_mutex_lock();
+    if (!adapter->vk_physical_device)
+        adapter->vk_physical_device = dxgi_adapter_resolve_vk_physical_device(adapter, vk_instance, vk_gipa);
+    if (instance) *instance = vk_instance;
+    if (physical_device) *physical_device = adapter->vk_physical_device;
+    wined3d_mutex_unlock();
+}
+
+static const IDXGIVkInteropAdapterVtbl dxgi_vk_adapter_vtbl =
+{
+    dxgi_vk_adapter_QueryInterface,
+    dxgi_vk_adapter_AddRef,
+    dxgi_vk_adapter_Release,
+    dxgi_vk_adapter_GetVulkanHandles,
+};
+
 static HRESULT STDMETHODCALLTYPE dxgi_adapter_QueryInterface(IWineDXGIAdapter *iface, REFIID iid, void **out)
 {
     TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
@@ -50,6 +200,14 @@ static HRESULT STDMETHODCALLTYPE dxgi_adapter_QueryInterface(IWineDXGIAdapter *i
     {
         IUnknown_AddRef(iface);
         *out = iface;
+        return S_OK;
+    }
+
+    if (dxgi_vulkan_interop_enabled() && IsEqualGUID(iid, &IID_IDXGIVkInteropAdapter))
+    {
+        struct dxgi_adapter *adapter = impl_from_IWineDXGIAdapter(iface);
+        IUnknown_AddRef(iface);
+        *out = &adapter->IDXGIVkInteropAdapter_iface;
         return S_OK;
     }
 
@@ -437,6 +595,7 @@ struct dxgi_adapter *unsafe_impl_from_IDXGIAdapter(IDXGIAdapter *iface)
 static void dxgi_adapter_init(struct dxgi_adapter *adapter, struct dxgi_factory *factory, UINT ordinal)
 {
     adapter->IWineDXGIAdapter_iface.lpVtbl = &dxgi_adapter_vtbl;
+    adapter->IDXGIVkInteropAdapter_iface.lpVtbl = &dxgi_vk_adapter_vtbl;
     adapter->refcount = 1;
     adapter->wined3d_adapter = wined3d_get_adapter(factory->wined3d, ordinal);
     wined3d_private_store_init(&adapter->private_store);
@@ -447,7 +606,7 @@ static void dxgi_adapter_init(struct dxgi_adapter *adapter, struct dxgi_factory 
 
 HRESULT dxgi_adapter_create(struct dxgi_factory *factory, UINT ordinal, struct dxgi_adapter **adapter)
 {
-    if (!(*adapter = malloc(sizeof(**adapter))))
+    if (!(*adapter = calloc(1, sizeof(**adapter))))
         return E_OUTOFMEMORY;
 
     dxgi_adapter_init(*adapter, factory, ordinal);

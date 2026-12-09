@@ -1027,6 +1027,7 @@ HRESULT xs_pso_create_graphics(struct xs_device *dev, const D3D12_GRAPHICS_PIPEL
     copy_shader_blob(&desc->DS, &p->ds);
     copy_shader_blob(&desc->GS, &p->gs);
     xs_pso_scan_table_slots(p);
+    xs_dlssg_classify_pso(p);
     xs_device_enqueue_precompile(dev, p);
     *out = p;
     return S_OK;
@@ -1202,6 +1203,7 @@ HRESULT xs_pso_create_compute(struct xs_device *dev, const D3D12_COMPUTE_PIPELIN
     copy_shader_blob(&desc->CS, &p->cs);
     xs_pso_scan_table_slots(p);
     xs_pso_classify(p);
+    xs_dlssg_classify_pso(p);
     if (xs_pso_left_out(p))
     {
         *out = p;
@@ -1435,6 +1437,7 @@ HRESULT xs_pso_create_stream(struct xs_device *dev, const D3D12_PIPELINE_STATE_S
         xs_pso_classify(p);
     }
     xs_pso_scan_table_slots(p);
+    xs_dlssg_classify_pso(p);
     if (!xs_pso_left_out(p))
         xs_device_enqueue_precompile(dev, p);
     *out = p;
@@ -3663,6 +3666,7 @@ void xs_device_release(struct xs_device *dev)
     if (!r)
     {
         xs_device_stop_scheduler(dev);
+        xs_dlssg_shutdown(dev);
         InterlockedExchange(&dev->precompile_stop, 1);
         EnterCriticalSection(&dev->precompile_lock);
         WakeAllConditionVariable(&dev->precompile_cv);
@@ -4877,6 +4881,7 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
 {
     static LONG64 next_stage_device_id;
     struct xs_device *dev;
+    struct xs_dlssg_state *dlssg = NULL;
     ID3D12Device2 *host_dev = NULL;
     ULONG mode;
     bool lockhart;
@@ -4884,12 +4889,16 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
 
     if (!out) return E_POINTER;
 
+    if (xs_dlssg_enabled())
+        dlssg = xs_dlssg_pre_device_init();
+
     hr = xs_host_D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_12_0, &IID_ID3D12Device2, (void **)&host_dev);
     if (FAILED(hr))
         hr = xs_host_D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device2, (void **)&host_dev);
     if (FAILED(hr))
     {
         ERR("Host D3D12CreateDevice failed hr=%#x\n", (unsigned)hr);
+        if (dlssg) { struct xs_device tmp = {0}; tmp.dlssg = dlssg; xs_dlssg_shutdown(&tmp); }
         return hr;
     }
 
@@ -4897,8 +4906,10 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     if (!dev)
     {
         ID3D12Device2_Release(host_dev);
+        if (dlssg) { struct xs_device tmp = {0}; tmp.dlssg = dlssg; xs_dlssg_shutdown(&tmp); }
         return E_OUTOFMEMORY;
     }
+    dev->dlssg = dlssg;
 
     dev->hdr.m_pFunction = g_xs_device_vtbl;
     dev->hdr.m_RefCount = 1;
@@ -4944,6 +4955,8 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     }
     dev->host_dev = host_dev;
     ID3D12Device2_QueryInterface(host_dev, &IID_ID3D12Device, (void **)&dev->host_dev0);
+    if (dev->dlssg)
+        xs_dlssg_post_device_init(dev);
     ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_SCARLETT_DESCRIPTOR_TABLES,
             &dev->set_scarlett_descriptor_table, sizeof(dev->set_scarlett_descriptor_table));
     {

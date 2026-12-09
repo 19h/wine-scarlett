@@ -176,6 +176,8 @@ static bool ensure_present_resources_locked(struct xs_cmd_queue *q, HWND hwnd,
         WARN("CreateDXGIFactory1(IDXGIFactory4) failed hr=%#x\n", (unsigned)hr);
         return false;
     }
+    if (xs_dlssg_is_active(q->dev))
+        xs_dlssg_upgrade_factory(q->dev, &factory);
 
     memset(&scd, 0, sizeof(scd));
     scd.Width = width;
@@ -193,12 +195,14 @@ static bool ensure_present_resources_locked(struct xs_cmd_queue *q, HWND hwnd,
     if (create_source)
         hr = create_source(factory, q->host_queue, hwnd, &scd, &sc1);
     else
-        hr = IDXGIFactory4_CreateSwapChainForHwnd(factory, (IUnknown *)q->host_queue, hwnd, &scd, NULL, NULL, &sc1);
+        hr = IDXGIFactory4_CreateSwapChainForHwnd(factory, (IUnknown *)xs_dlssg_queue_for_present(q),
+                hwnd, &scd, NULL, NULL, &sc1);
     if (FAILED(hr) && sc_fmt != DXGI_FORMAT_R8G8B8A8_UNORM)
     {
         scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         sc_fmt = scd.Format;
-        hr = IDXGIFactory4_CreateSwapChainForHwnd(factory, (IUnknown *)q->host_queue, hwnd, &scd, NULL, NULL, &sc1);
+        hr = IDXGIFactory4_CreateSwapChainForHwnd(factory, (IUnknown *)xs_dlssg_queue_for_present(q),
+                hwnd, &scd, NULL, NULL, &sc1);
     }
     IDXGIFactory4_Release(factory);
 
@@ -246,15 +250,19 @@ static bool begin_present_copy_locked(struct xs_cmd_queue *q, struct xs_present_
     }
     if (!slot->allocator)
     {
-        if (FAILED(ID3D12Device2_CreateCommandAllocator(q->dev->host_dev, D3D12_COMMAND_LIST_TYPE_DIRECT,
+        ID3D12Device *pdev = xs_dlssg_device_for_present(q->dev);
+        if (FAILED(ID3D12Device_CreateCommandAllocator(pdev, D3D12_COMMAND_LIST_TYPE_DIRECT,
                 &IID_ID3D12CommandAllocator, (void **)&slot->allocator))) return false;
     }
     else if (FAILED(ID3D12CommandAllocator_Reset(slot->allocator))) return false;
 
     if (q->present_cl)
         return SUCCEEDED(ID3D12GraphicsCommandList_Reset(q->present_cl, slot->allocator, NULL));
-    return SUCCEEDED(ID3D12Device2_CreateCommandList(q->dev->host_dev, 0, D3D12_COMMAND_LIST_TYPE_DIRECT,
-            slot->allocator, NULL, &IID_ID3D12GraphicsCommandList, (void **)&q->present_cl));
+    {
+        ID3D12Device *pdev = xs_dlssg_device_for_present(q->dev);
+        return SUCCEEDED(ID3D12Device_CreateCommandList(pdev, 0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                slot->allocator, NULL, &IID_ID3D12GraphicsCommandList, (void **)&q->present_cl));
+    }
 }
 
 static void mark_present_source_locked(struct xs_cmd_queue *q, struct xs_present_slot *slot, struct xs_resource *source)
@@ -263,7 +271,7 @@ static void mark_present_source_locked(struct xs_cmd_queue *q, struct xs_present
     if (slot->source) IUnknown_Release((IUnknown *)slot->source);
     slot->source = source;
     slot->fence_value = ++q->present_fence_val;
-    if (FAILED(ID3D12CommandQueue_Signal(q->host_queue, q->present_fence, slot->fence_value)))
+    if (FAILED(ID3D12CommandQueue_Signal(xs_dlssg_queue_for_present(q), q->present_fence, slot->fence_value)))
         WARN("Failed to signal presentation fence value %I64u.\n", slot->fence_value);
 }
 
@@ -933,7 +941,8 @@ static DWORD WINAPI xs_gp_worker_proc(void *arg)
         }
         now = xs_ft_now();
         start = r.t_submit > q->gp_last_done ? r.t_submit : q->gp_last_done;
-        if (now > start) __atomic_fetch_add(&q->gp_busy_ticks, now - start, __ATOMIC_SEQ_CST);
+        if (now > start)
+            __atomic_fetch_add(&q->gp_busy_ticks, now - start, __ATOMIC_SEQ_CST);
         q->gp_last_done = now;
         InterlockedDecrement(&q->gp_pending);
     }
@@ -946,8 +955,9 @@ static void xs_gp_submitted(struct xs_cmd_queue *q, UINT64 epoch, LONG64 t_submi
     EnterCriticalSection(&q->gp_lock);
     if (q->gp_tail - q->gp_head < XS_GP_RING)
     {
-        q->gp_ring[q->gp_tail % XS_GP_RING].epoch = epoch;
-        q->gp_ring[q->gp_tail % XS_GP_RING].t_submit = t_submit;
+        struct xs_gp_rec *gr = &q->gp_ring[q->gp_tail % XS_GP_RING];
+        gr->epoch = epoch;
+        gr->t_submit = t_submit;
         q->gp_tail++;
         InterlockedIncrement(&q->gp_pending);
         InterlockedIncrement(&q->gp_subs);
@@ -3944,6 +3954,8 @@ static bool record_present_copy_locked(struct xs_cmd_queue *q, UINT bb_idx, ID3D
         nb++;
     }
     ID3D12GraphicsCommandList_ResourceBarrier(q->present_cl, nb, barriers);
+    if (!keepalive && xs_dlssg_is_active(q->dev))
+        xs_dlssg_pre_present(q, q->present_cl, q->sc_width, q->sc_height, sc_fmt);
     return SUCCEEDED(ID3D12GraphicsCommandList_Close(q->present_cl));
 }
 
@@ -3993,7 +4005,7 @@ void xs_device_present_keepalive(struct xs_device *dev)
         {
             ID3D12CommandList *cl_ptr = (ID3D12CommandList *)q->present_cl;
 
-            ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, 1, &cl_ptr);
+            ID3D12CommandQueue_ExecuteCommandLists(xs_dlssg_queue_for_present(q), 1, &cl_ptr);
             IDXGISwapChain3_Present(q->swapchain, 0, 0);
             mark_present_source_locked(q, slot, src);
         }
@@ -4101,7 +4113,7 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
 
     direct_option = XS_GETENV("XS_DIRECT_PRESENT");
     direct_present = (!direct_option || strcmp(direct_option, "0")) && sc_fmt == DXGI_FORMAT_R8G8B8A8_UNORM
-            && !xs_pso_overlay_enabled() && !xs_hud_enabled();
+            && !xs_pso_overlay_enabled() && !xs_hud_enabled() && !xs_dlssg_is_active(q->dev);
 
     EnterCriticalSection(&q->sc_lock);
     if (!ensure_present_resources_locked(q, hwnd, w, h, sc_fmt, direct_present))
@@ -4118,7 +4130,7 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
     }
     slot = &q->present_slots[bb_idx];
     sync_option = XS_GETENV("XS_PRESENT_SYNC");
-    sync_interval = sync_option ? atoi(sync_option) : 1;
+    sync_interval = sync_option ? atoi(sync_option) : (xs_dlssg_is_active(q->dev) ? 0 : 1);
 
     if (direct_present && plane_count == 1 && planes[0].ResourceCount == 1
             && (present_source = (void *)GetProcAddress(GetModuleHandleW(L"dxgi.dll"), "WineDXGIPresentSource")))
@@ -4145,9 +4157,11 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
             WARN("PRESENTX f=%I64u planes=%u rcnt=%u src=%p state=%#x bb=%u %ux%u fmt=%u\n",
                     q->present_count, plane_count, planes[0].ResourceCount, src,
                     (UINT)src->current_state, bb_idx, w, h, (UINT)src->desc.Format);
-        ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, 1, &cl_ptr);
+        ID3D12CommandQueue_ExecuteCommandLists(xs_dlssg_queue_for_present(q), 1, &cl_ptr);
         swap_t0 = xs_ft_now();
+        xs_dlssg_before_swapchain_present(q);
         hr = IDXGISwapChain3_Present(q->swapchain, sync_interval, 0);
+        xs_dlssg_post_present(q);
         xs_ft_add(XS_FT_PRESENT_SWAP, swap_t0);
         mark_present_source_locked(q, slot, src);
         presented_val = slot->fence_value;
@@ -4318,8 +4332,13 @@ HRESULT xs_cmd_queue_create(struct xs_device *dev, const D3D12_COMMAND_QUEUE_DES
         hr = S_OK;
         EnterCriticalSection(&dev->sched_lock);
         if (!dev->shared_host_queue)
-            hr = ID3D12Device2_CreateCommandQueue(dev->host_dev, &host_desc, &IID_ID3D12CommandQueue,
-                    (void **)&dev->shared_host_queue);
+        {
+            if (xs_dlssg_is_active(dev))
+                hr = xs_dlssg_create_shared_queue(dev, &host_desc, &dev->shared_host_queue);
+            else
+                hr = ID3D12Device2_CreateCommandQueue(dev->host_dev, &host_desc, &IID_ID3D12CommandQueue,
+                        (void **)&dev->shared_host_queue);
+        }
         if (SUCCEEDED(hr) && dev->shared_host_queue)
         {
             q->host_queue = dev->shared_host_queue;

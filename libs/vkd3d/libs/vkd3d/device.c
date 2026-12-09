@@ -138,6 +138,8 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
     VK_EXTENSION(NV_COPY_MEMORY_INDIRECT, NV_copy_memory_indirect),
     VK_EXTENSION(NV_DEVICE_DIAGNOSTIC_CHECKPOINTS, NV_device_diagnostic_checkpoints),
     VK_EXTENSION(NV_DEVICE_DIAGNOSTICS_CONFIG, NV_device_diagnostics_config),
+    VK_EXTENSION(NVX_BINARY_IMPORT, NVX_binary_import),
+    VK_EXTENSION(NVX_IMAGE_VIEW_HANDLE, NVX_image_view_handle),
 };
 
 static HRESULT vkd3d_create_vk_descriptor_heap_layout(struct d3d12_device *device, unsigned int index)
@@ -2129,6 +2131,12 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
         vulkan_info->NV_device_diagnostic_checkpoints = false;
     if (vulkan_info->NV_device_diagnostics_config && !getenv("XS_NV_DIAG_CONFIG"))
         vulkan_info->NV_device_diagnostics_config = false;
+    /* Opt-in CUDA/NVX interop for Streamline DLSS-G. */
+    if (device->cuda_interop_mode == VKD3D_CUDA_INTEROP_OFF)
+    {
+        vulkan_info->NVX_binary_import = false;
+        vulkan_info->NVX_image_view_handle = false;
+    }
 
     if (!physical_device_info->subgroup_size_control_features.subgroupSizeControl)
         vulkan_info->EXT_subgroup_size_control = false;
@@ -3033,10 +3041,114 @@ static void *vkd3d_gpu_va_allocator_dereference_fallback(struct vkd3d_gpu_va_all
     return allocation ? allocation->ptr : NULL;
 }
 
+static void *vkd3d_gpu_va_allocator_dereference_native(struct vkd3d_gpu_va_allocator *allocator,
+        D3D12_GPU_VIRTUAL_ADDRESS address)
+{
+    struct vkd3d_gpu_va_allocation *allocation;
+
+    allocation = bsearch(&address, allocator->native_allocations, allocator->native_allocation_count,
+            sizeof(*allocation), vkd3d_gpu_va_allocation_compare);
+
+    return allocation ? allocation->ptr : NULL;
+}
+
+bool vkd3d_gpu_va_allocator_register_native(struct vkd3d_gpu_va_allocator *allocator,
+        D3D12_GPU_VIRTUAL_ADDRESS base, uint64_t size, void *ptr)
+{
+    size_t lo, hi, mid;
+    D3D12_GPU_VIRTUAL_ADDRESS end;
+
+    if (!base || !size)
+        return false;
+
+    end = base + size;
+    vkd3d_mutex_lock(&allocator->mutex);
+
+    if (!vkd3d_array_reserve((void **)&allocator->native_allocations, &allocator->native_allocations_size,
+            allocator->native_allocation_count + 1, sizeof(*allocator->native_allocations)))
+    {
+        vkd3d_mutex_unlock(&allocator->mutex);
+        return false;
+    }
+
+    lo = 0;
+    hi = allocator->native_allocation_count;
+    while (lo < hi)
+    {
+        mid = lo + (hi - lo) / 2;
+        if (allocator->native_allocations[mid].base < base)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+
+    if (lo < allocator->native_allocation_count)
+        memmove(&allocator->native_allocations[lo + 1], &allocator->native_allocations[lo],
+                (allocator->native_allocation_count - lo) * sizeof(*allocator->native_allocations));
+
+    allocator->native_allocations[lo].base = base;
+    allocator->native_allocations[lo].size = size;
+    allocator->native_allocations[lo].ptr = ptr;
+    ++allocator->native_allocation_count;
+
+    if (!allocator->native_min || base < allocator->native_min)
+        __atomic_store_n(&allocator->native_min, base, __ATOMIC_RELEASE);
+    if (end > allocator->native_max)
+        __atomic_store_n(&allocator->native_max, end, __ATOMIC_RELEASE);
+    __atomic_store_n(&allocator->has_native_allocations, true, __ATOMIC_RELEASE);
+
+    vkd3d_mutex_unlock(&allocator->mutex);
+    return true;
+}
+
+void vkd3d_gpu_va_allocator_unregister_native(struct vkd3d_gpu_va_allocator *allocator,
+        D3D12_GPU_VIRTUAL_ADDRESS address)
+{
+    struct vkd3d_gpu_va_allocation *allocation;
+    size_t index;
+
+    vkd3d_mutex_lock(&allocator->mutex);
+
+    allocation = bsearch(&address, allocator->native_allocations, allocator->native_allocation_count,
+            sizeof(*allocation), vkd3d_gpu_va_allocation_compare);
+    if (!allocation || allocation->base != address)
+    {
+        WARN("Native address %#"PRIx64" does not match any allocation.\n", address);
+        vkd3d_mutex_unlock(&allocator->mutex);
+        return;
+    }
+
+    index = allocation - allocator->native_allocations;
+    --allocator->native_allocation_count;
+    if (index != allocator->native_allocation_count)
+        memmove(&allocator->native_allocations[index], &allocator->native_allocations[index + 1],
+                (allocator->native_allocation_count - index) * sizeof(*allocator->native_allocations));
+
+    if (!allocator->native_allocation_count)
+    {
+        __atomic_store_n(&allocator->has_native_allocations, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&allocator->native_min, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&allocator->native_max, 0, __ATOMIC_RELEASE);
+    }
+
+    vkd3d_mutex_unlock(&allocator->mutex);
+}
+
 void *vkd3d_gpu_va_allocator_dereference(struct vkd3d_gpu_va_allocator *allocator,
         D3D12_GPU_VIRTUAL_ADDRESS address)
 {
     void *ret;
+
+    if (__atomic_load_n(&allocator->has_native_allocations, __ATOMIC_ACQUIRE)
+            && address >= __atomic_load_n(&allocator->native_min, __ATOMIC_ACQUIRE)
+            && address < __atomic_load_n(&allocator->native_max, __ATOMIC_ACQUIRE))
+    {
+        vkd3d_mutex_lock(&allocator->mutex);
+        ret = vkd3d_gpu_va_allocator_dereference_native(allocator, address);
+        vkd3d_mutex_unlock(&allocator->mutex);
+        if (ret)
+            return ret;
+    }
 
     /* If we land in the non-fallback region, dereferencing VA is lock-less.
      * The base pointer is immutable, and the only way we can have a data race
@@ -3044,7 +3156,7 @@ void *vkd3d_gpu_va_allocator_dereference(struct vkd3d_gpu_va_allocator *allocato
      * slab_mem_allocation[base_index] block. This can only happen if someone
      * is trying to free the entry while we're dereferencing it, which would
      * be a serious application bug. */
-    if (address < VKD3D_VA_FALLBACK_BASE)
+    if (address >= VKD3D_VA_SLAB_BASE && address < VKD3D_VA_FALLBACK_BASE)
         return vkd3d_gpu_va_allocator_dereference_slab(allocator, address);
 
     /* Slow fallback. */
@@ -3151,6 +3263,7 @@ static void vkd3d_gpu_va_allocator_cleanup(struct vkd3d_gpu_va_allocator *alloca
     vkd3d_mutex_lock(&allocator->mutex);
     vkd3d_free(allocator->slabs);
     vkd3d_free(allocator->fallback_allocations);
+    vkd3d_free(allocator->native_allocations);
     vkd3d_mutex_unlock(&allocator->mutex);
     vkd3d_mutex_destroy(&allocator->mutex);
 }
@@ -3542,6 +3655,414 @@ error:
     return hr;
 }
 
+static const GUID IID_ID3D12DeviceExt_vkd3d  = {0x11ea7a1a, 0x0f6a, 0x49bf, {0xb6, 0x12, 0x3e, 0x30, 0xf8, 0xe2, 0x01, 0xdd}};
+static const GUID IID_ID3D12DeviceExt1_vkd3d = {0x099a73fd, 0x2199, 0x4f45, {0xbf, 0x48, 0x0e, 0xb8, 0x6f, 0x6f, 0xdb, 0x65}};
+static const GUID IID_ID3D12DeviceExt2_vkd3d = {0xe859c4ac, 0xba8f, 0x41c4, {0x8e, 0xac, 0x11, 0x37, 0xfd, 0xe6, 0x15, 0x8d}};
+
+static __thread struct vkd3d_d3d12_uav_info *vkd3d_tls_uav_capture_info;
+
+static enum vkd3d_cuda_interop_mode vkd3d_get_cuda_interop_mode(void)
+{
+    const char *env = getenv("WINE_D3D12_CUDA_INTEROP");
+    if (!env || !env[0] || !strcmp(env, "0"))
+        return VKD3D_CUDA_INTEROP_OFF;
+    if (!strcmp(env, "probe"))
+        return VKD3D_CUDA_INTEROP_PROBE;
+    return VKD3D_CUDA_INTEROP_ON;
+}
+
+void vkd3d_cubin_decref(struct vkd3d_cubin_data_handle *cubin)
+{
+    if (!cubin)
+        return;
+    if (!vkd3d_atomic_decrement_u32(&cubin->refcount))
+    {
+        struct d3d12_device *device = cubin->device;
+        const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+        if (cubin->vkCuFunction && vk_procs->vkDestroyCuFunctionNVX)
+            VK_CALL(vkDestroyCuFunctionNVX(device->vk_device, cubin->vkCuFunction, NULL));
+        if (cubin->vkCuModule && vk_procs->vkDestroyCuModuleNVX)
+            VK_CALL(vkDestroyCuModuleNVX(device->vk_device, cubin->vkCuModule, NULL));
+        vkd3d_free(cubin);
+    }
+}
+
+static inline struct d3d12_device *impl_from_ID3D12DeviceExt2(vkd3d_d3d12_device_ext *iface)
+{
+    return CONTAINING_RECORD(iface, struct d3d12_device, ID3D12DeviceExt2_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE d3d12_device_ext_QueryInterface(vkd3d_d3d12_device_ext *iface,
+        REFIID riid, void **object)
+{
+    struct d3d12_device *device = impl_from_ID3D12DeviceExt2(iface);
+    return ID3D12Device9_QueryInterface(&device->ID3D12Device9_iface, riid, object);
+}
+
+static ULONG STDMETHODCALLTYPE d3d12_device_ext_AddRef(vkd3d_d3d12_device_ext *iface)
+{
+    struct d3d12_device *device = impl_from_ID3D12DeviceExt2(iface);
+    return ID3D12Device9_AddRef(&device->ID3D12Device9_iface);
+}
+
+static ULONG STDMETHODCALLTYPE d3d12_device_ext_Release(vkd3d_d3d12_device_ext *iface)
+{
+    struct d3d12_device *device = impl_from_ID3D12DeviceExt2(iface);
+    return ID3D12Device9_Release(&device->ID3D12Device9_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE d3d12_device_ext_GetVulkanHandles(vkd3d_d3d12_device_ext *iface,
+        VkInstance *vk_instance, VkPhysicalDevice *vk_physical_device, VkDevice *vk_device)
+{
+    struct d3d12_device *device = impl_from_ID3D12DeviceExt2(iface);
+    if (vk_instance) *vk_instance = device->vkd3d_instance->vk_instance;
+    if (vk_physical_device) *vk_physical_device = device->vk_physical_device;
+    if (vk_device) *vk_device = device->vk_device;
+    return S_OK;
+}
+
+static BOOL STDMETHODCALLTYPE d3d12_device_ext_GetExtensionSupport(vkd3d_d3d12_device_ext *iface,
+        UINT32 extension)
+{
+    struct d3d12_device *device = impl_from_ID3D12DeviceExt2(iface);
+    switch (extension)
+    {
+        case 1: /* D3D12_VK_NVX_BINARY_IMPORT */
+            return device->vk_info.NVX_binary_import
+                    && device->vk_procs.vkCreateCuModuleNVX
+                    && device->vk_procs.vkCreateCuFunctionNVX
+                    && device->vk_procs.vkDestroyCuModuleNVX
+                    && device->vk_procs.vkDestroyCuFunctionNVX
+                    && device->vk_procs.vkCmdCuLaunchKernelNVX;
+        case 2: /* D3D12_VK_NVX_IMAGE_VIEW_HANDLE */
+            return device->vk_info.NVX_image_view_handle
+                    && device->vk_procs.vkGetImageViewHandleNVX;
+        default:
+            return FALSE;
+    }
+}
+
+static HRESULT d3d12_device_create_cubin_internal(struct d3d12_device *device,
+        const void *cubin_data, UINT32 cubin_size, UINT32 block_x, UINT32 block_y, UINT32 block_z,
+        const char *shader_name, bool use_64bit_texturing, struct vkd3d_cubin_data_handle **out_handle)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    VkCuModuleTexturingModeCreateInfoNVX tex_mode;
+    VkCuModuleCreateInfoNVX mod_info;
+    VkCuFunctionCreateInfoNVX fn_info;
+    struct vkd3d_cubin_data_handle *cubin;
+    VkResult vr;
+
+    if (!cubin_data || !cubin_size || !shader_name || !out_handle)
+        return E_INVALIDARG;
+    if (!device->vk_info.NVX_binary_import || !vk_procs->vkCreateCuModuleNVX || !vk_procs->vkCreateCuFunctionNVX)
+        return E_NOTIMPL;
+
+    if (!(cubin = vkd3d_calloc(1, sizeof(*cubin))))
+        return E_OUTOFMEMORY;
+
+    memset(&mod_info, 0, sizeof(mod_info));
+    mod_info.sType = VK_STRUCTURE_TYPE_CU_MODULE_CREATE_INFO_NVX;
+    mod_info.dataSize = cubin_size;
+    mod_info.pData = cubin_data;
+    if (use_64bit_texturing)
+    {
+        memset(&tex_mode, 0, sizeof(tex_mode));
+        tex_mode.sType = VK_STRUCTURE_TYPE_CU_MODULE_TEXTURING_MODE_CREATE_INFO_NVX;
+        tex_mode.use64bitTexturing = VK_TRUE;
+        mod_info.pNext = &tex_mode;
+    }
+
+    vr = VK_CALL(vkCreateCuModuleNVX(device->vk_device, &mod_info, NULL, &cubin->vkCuModule));
+    if (vr != VK_SUCCESS)
+    {
+        WARN("vkCreateCuModuleNVX(%s, size=%u) failed, vr %d.\n", shader_name, cubin_size, vr);
+        vkd3d_free(cubin);
+        return hresult_from_vk_result(vr);
+    }
+
+    memset(&fn_info, 0, sizeof(fn_info));
+    fn_info.sType = VK_STRUCTURE_TYPE_CU_FUNCTION_CREATE_INFO_NVX;
+    fn_info.module = cubin->vkCuModule;
+    fn_info.pName = shader_name;
+
+    vr = VK_CALL(vkCreateCuFunctionNVX(device->vk_device, &fn_info, NULL, &cubin->vkCuFunction));
+    if (vr != VK_SUCCESS)
+    {
+        WARN("vkCreateCuFunctionNVX(%s) failed, vr %d.\n", shader_name, vr);
+        VK_CALL(vkDestroyCuModuleNVX(device->vk_device, cubin->vkCuModule, NULL));
+        vkd3d_free(cubin);
+        return hresult_from_vk_result(vr);
+    }
+
+    cubin->blockX = block_x;
+    cubin->blockY = block_y;
+    cubin->blockZ = block_z;
+    cubin->refcount = 1;
+    cubin->device = device;
+    *out_handle = cubin;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d3d12_device_ext_CreateCubinComputeShaderWithName(
+        vkd3d_d3d12_device_ext *iface, const void *cubin_data, UINT32 cubin_size,
+        UINT32 block_x, UINT32 block_y, UINT32 block_z, const char *shader_name,
+        struct vkd3d_cubin_data_handle **handle)
+{
+    struct d3d12_device *device = impl_from_ID3D12DeviceExt2(iface);
+    return d3d12_device_create_cubin_internal(device, cubin_data, cubin_size,
+            block_x, block_y, block_z, shader_name, false, handle);
+}
+
+static HRESULT STDMETHODCALLTYPE d3d12_device_ext_DestroyCubinComputeShader(
+        vkd3d_d3d12_device_ext *iface, struct vkd3d_cubin_data_handle *handle)
+{
+    if (!handle)
+        return E_INVALIDARG;
+    vkd3d_cubin_decref(handle);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d3d12_device_ext_GetCudaTextureObject(
+        vkd3d_d3d12_device_ext *iface, D3D12_CPU_DESCRIPTOR_HANDLE srv_handle,
+        D3D12_CPU_DESCRIPTOR_HANDLE sampler_handle, UINT32 *cuda_texture_handle)
+{
+    struct d3d12_device *device = impl_from_ID3D12DeviceExt2(iface);
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    struct vkd3d_view *srv_view = NULL, *smp_view = NULL;
+    VkImageViewHandleInfoNVX info;
+
+    if (!cuda_texture_handle || !srv_handle.ptr)
+        return E_INVALIDARG;
+    if (!device->vk_info.NVX_image_view_handle || !vk_procs->vkGetImageViewHandleNVX)
+        return E_NOTIMPL;
+
+    srv_view = d3d12_desc_get_object_ref(d3d12_desc_from_cpu_handle(srv_handle), device);
+    if (!srv_view || srv_view->v.type != VKD3D_VIEW_TYPE_IMAGE || !srv_view->v.u.vk_image_view)
+    {
+        if (srv_view) vkd3d_view_decref(srv_view, device);
+        return E_INVALIDARG;
+    }
+    if (sampler_handle.ptr)
+    {
+        smp_view = d3d12_desc_get_object_ref(d3d12_desc_from_cpu_handle(sampler_handle), device);
+        if (smp_view && smp_view->v.type != VKD3D_VIEW_TYPE_SAMPLER)
+        {
+            vkd3d_view_decref(smp_view, device);
+            smp_view = NULL;
+        }
+    }
+
+    memset(&info, 0, sizeof(info));
+    info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_HANDLE_INFO_NVX;
+    info.imageView = srv_view->v.u.vk_image_view;
+    info.descriptorType = smp_view ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    info.sampler = smp_view ? smp_view->v.u.vk_sampler : VK_NULL_HANDLE;
+
+    *cuda_texture_handle = VK_CALL(vkGetImageViewHandleNVX(device->vk_device, &info));
+
+    if (smp_view) vkd3d_view_decref(smp_view, device);
+    vkd3d_view_decref(srv_view, device);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d3d12_device_ext_GetCudaSurfaceObject(
+        vkd3d_d3d12_device_ext *iface, D3D12_CPU_DESCRIPTOR_HANDLE uav_handle,
+        UINT32 *cuda_surface_handle)
+{
+    struct d3d12_device *device = impl_from_ID3D12DeviceExt2(iface);
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    struct vkd3d_view *uav_view;
+    VkImageViewHandleInfoNVX info;
+
+    if (!cuda_surface_handle || !uav_handle.ptr)
+        return E_INVALIDARG;
+    if (!device->vk_info.NVX_image_view_handle || !vk_procs->vkGetImageViewHandleNVX)
+        return E_NOTIMPL;
+
+    uav_view = d3d12_desc_get_object_ref(d3d12_desc_from_cpu_handle(uav_handle), device);
+    if (!uav_view || uav_view->v.type != VKD3D_VIEW_TYPE_IMAGE || !uav_view->v.u.vk_image_view)
+    {
+        if (uav_view) vkd3d_view_decref(uav_view, device);
+        return E_INVALIDARG;
+    }
+
+    memset(&info, 0, sizeof(info));
+    info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_HANDLE_INFO_NVX;
+    info.imageView = uav_view->v.u.vk_image_view;
+    info.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+
+    *cuda_surface_handle = VK_CALL(vkGetImageViewHandleNVX(device->vk_device, &info));
+    vkd3d_view_decref(uav_view, device);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d3d12_device_ext_CaptureUAVInfo(
+        vkd3d_d3d12_device_ext *iface, struct vkd3d_d3d12_uav_info *uav_info)
+{
+    vkd3d_tls_uav_capture_info = uav_info;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d3d12_device_ext_CreateResourceFromBorrowedHandle(
+        vkd3d_d3d12_device_ext *iface, const D3D12_RESOURCE_DESC1 *desc,
+        UINT64 vk_handle, ID3D12Resource **resource)
+{
+    return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE d3d12_device_ext_GetVulkanQueueInfoEx(
+        vkd3d_d3d12_device_ext *iface, ID3D12CommandQueue *queue,
+        VkQueue *vk_queue, UINT32 *vk_queue_index, UINT32 *vk_queue_flags, UINT32 *vk_queue_family)
+{
+    return E_NOTIMPL;
+}
+
+static BOOL STDMETHODCALLTYPE d3d12_device_ext_SupportsCubin64bit(vkd3d_d3d12_device_ext *iface)
+{
+    struct d3d12_device *device = impl_from_ID3D12DeviceExt2(iface);
+    return device->vk_info.NVX_binary_import && device->vk_info.NVX_image_view_handle
+            && device->vk_procs.vkGetImageViewHandle64NVX != NULL;
+}
+
+static HRESULT STDMETHODCALLTYPE d3d12_device_ext_CreateCubinComputeShaderExV2(
+        vkd3d_d3d12_device_ext *iface, struct vkd3d_d3d12_create_cubin_shader_params *params)
+{
+    struct d3d12_device *device = impl_from_ID3D12DeviceExt2(iface);
+    if (!params)
+        return E_INVALIDARG;
+    return d3d12_device_create_cubin_internal(device, params->pCubin, params->size,
+            params->blockX, params->blockY, params->blockZ, params->pShaderName,
+            (params->flags & 1u) != 0, &params->hShader);
+}
+
+static HRESULT STDMETHODCALLTYPE d3d12_device_ext_GetCudaMergedTextureSamplerObject(
+        vkd3d_d3d12_device_ext *iface, struct vkd3d_d3d12_get_cuda_merged_tex_smp_params *params)
+{
+    struct d3d12_device *device = impl_from_ID3D12DeviceExt2(iface);
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    struct vkd3d_view *srv_view = NULL, *smp_view = NULL;
+    D3D12_CPU_DESCRIPTOR_HANDLE srv_h, smp_h;
+    VkImageViewHandleInfoNVX info;
+
+    if (!params || !params->texDesc)
+        return E_INVALIDARG;
+    if (!device->vk_info.NVX_image_view_handle || !vk_procs->vkGetImageViewHandle64NVX)
+        return E_NOTIMPL;
+
+    srv_h.ptr = params->texDesc;
+    smp_h.ptr = params->smpDesc;
+    srv_view = d3d12_desc_get_object_ref(d3d12_desc_from_cpu_handle(srv_h), device);
+    if (!srv_view || srv_view->v.type != VKD3D_VIEW_TYPE_IMAGE || !srv_view->v.u.vk_image_view)
+    {
+        if (srv_view) vkd3d_view_decref(srv_view, device);
+        return E_INVALIDARG;
+    }
+    if (smp_h.ptr)
+    {
+        smp_view = d3d12_desc_get_object_ref(d3d12_desc_from_cpu_handle(smp_h), device);
+        if (smp_view && smp_view->v.type != VKD3D_VIEW_TYPE_SAMPLER)
+        {
+            vkd3d_view_decref(smp_view, device);
+            smp_view = NULL;
+        }
+    }
+
+    memset(&info, 0, sizeof(info));
+    info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_HANDLE_INFO_NVX;
+    info.imageView = srv_view->v.u.vk_image_view;
+    info.descriptorType = smp_view ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    info.sampler = smp_view ? smp_view->v.u.vk_sampler : VK_NULL_HANDLE;
+
+    params->textureHandle = VK_CALL(vkGetImageViewHandle64NVX(device->vk_device, &info));
+
+    if (smp_view) vkd3d_view_decref(smp_view, device);
+    vkd3d_view_decref(srv_view, device);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d3d12_device_ext_GetCudaIndependentDescriptorObject(
+        vkd3d_d3d12_device_ext *iface, struct vkd3d_d3d12_get_cuda_independent_desc_params *params)
+{
+    struct d3d12_device *device = impl_from_ID3D12DeviceExt2(iface);
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    struct vkd3d_view *view;
+    D3D12_CPU_DESCRIPTOR_HANDLE h;
+    VkImageViewHandleInfoNVX info;
+
+    if (!params || !params->desc)
+        return E_INVALIDARG;
+    if (!device->vk_info.NVX_image_view_handle || !vk_procs->vkGetImageViewHandle64NVX)
+        return E_NOTIMPL;
+
+    h.ptr = params->desc;
+    view = d3d12_desc_get_object_ref(d3d12_desc_from_cpu_handle(h), device);
+    if (!view)
+        return E_INVALIDARG;
+
+    memset(&info, 0, sizeof(info));
+    info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_HANDLE_INFO_NVX;
+    if (params->type == 0) /* SURFACE */
+    {
+        if (view->v.type != VKD3D_VIEW_TYPE_IMAGE || !view->v.u.vk_image_view)
+        {
+            vkd3d_view_decref(view, device);
+            return E_INVALIDARG;
+        }
+        info.imageView = view->v.u.vk_image_view;
+        info.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    }
+    else if (params->type == 1) /* TEXTURE */
+    {
+        if (view->v.type != VKD3D_VIEW_TYPE_IMAGE || !view->v.u.vk_image_view)
+        {
+            vkd3d_view_decref(view, device);
+            return E_INVALIDARG;
+        }
+        info.imageView = view->v.u.vk_image_view;
+        info.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    }
+    else if (params->type == 2) /* SAMPLER */
+    {
+        if (view->v.type != VKD3D_VIEW_TYPE_SAMPLER || !view->v.u.vk_sampler)
+        {
+            vkd3d_view_decref(view, device);
+            return E_INVALIDARG;
+        }
+        info.sampler = view->v.u.vk_sampler;
+        info.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+    }
+    else
+    {
+        vkd3d_view_decref(view, device);
+        return E_INVALIDARG;
+    }
+
+    params->handle = VK_CALL(vkGetImageViewHandle64NVX(device->vk_device, &info));
+    vkd3d_view_decref(view, device);
+    return S_OK;
+}
+
+static const vkd3d_d3d12_device_ext_vtbl d3d12_device_ext_vtbl =
+{
+    d3d12_device_ext_QueryInterface,
+    d3d12_device_ext_AddRef,
+    d3d12_device_ext_Release,
+    d3d12_device_ext_GetVulkanHandles,
+    d3d12_device_ext_GetExtensionSupport,
+    d3d12_device_ext_CreateCubinComputeShaderWithName,
+    d3d12_device_ext_DestroyCubinComputeShader,
+    d3d12_device_ext_GetCudaTextureObject,
+    d3d12_device_ext_GetCudaSurfaceObject,
+    d3d12_device_ext_CaptureUAVInfo,
+    d3d12_device_ext_CreateResourceFromBorrowedHandle,
+    d3d12_device_ext_GetVulkanQueueInfoEx,
+    d3d12_device_ext_SupportsCubin64bit,
+    d3d12_device_ext_CreateCubinComputeShaderExV2,
+    d3d12_device_ext_GetCudaMergedTextureSamplerObject,
+    d3d12_device_ext_GetCudaIndependentDescriptorObject,
+};
+
 /* ID3D12Device */
 static inline struct d3d12_device *impl_from_ID3D12Device9(ID3D12Device9 *iface)
 {
@@ -3568,6 +4089,17 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_QueryInterface(ID3D12Device9 *ifac
     {
         ID3D12Device9_AddRef(iface);
         *object = iface;
+        return S_OK;
+    }
+
+    if (impl_from_ID3D12Device9(iface)->cuda_interop_mode != VKD3D_CUDA_INTEROP_OFF
+            && (IsEqualGUID(riid, &IID_ID3D12DeviceExt_vkd3d)
+                || IsEqualGUID(riid, &IID_ID3D12DeviceExt1_vkd3d)
+                || IsEqualGUID(riid, &IID_ID3D12DeviceExt2_vkd3d)))
+    {
+        struct d3d12_device *device = impl_from_ID3D12Device9(iface);
+        ID3D12Device9_AddRef(iface);
+        *object = &device->ID3D12DeviceExt2_iface;
         return S_OK;
     }
 
@@ -4963,19 +5495,74 @@ static void STDMETHODCALLTYPE d3d12_device_CreateShaderResourceView(ID3D12Device
     d3d12_desc_write_atomic(dst, &tmp, device);
 }
 
+static void d3d12_device_fill_captured_uav_info(struct d3d12_device *device,
+        struct d3d12_resource *res, struct vkd3d_view *view, struct vkd3d_d3d12_uav_info *info)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    bool is_v2 = (info->version >> 16) >= 2;
+
+    info->surfaceHandle = 0;
+    info->gpuVAStart = 0;
+    info->gpuVASize = 0;
+    if (is_v2)
+        ((struct vkd3d_d3d12_uav_info_v2 *)info)->flags = 0;
+
+    if (!view)
+        return;
+
+    if (view->v.type == VKD3D_VIEW_TYPE_BUFFER && res)
+    {
+        VkDeviceAddress base = vkd3d_get_bound_buffer_address_ext(device, res);
+        if (base)
+        {
+            info->gpuVAStart = base + (view->v.info.buffer.offset - res->buffer_offset);
+            info->gpuVASize = view->v.info.buffer.size;
+        }
+    }
+    else if (view->v.type == VKD3D_VIEW_TYPE_IMAGE && view->v.u.vk_image_view
+            && device->vk_info.NVX_image_view_handle && vk_procs->vkGetImageViewHandleNVX)
+    {
+        VkImageViewHandleInfoNVX handle_info;
+        memset(&handle_info, 0, sizeof(handle_info));
+        handle_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_HANDLE_INFO_NVX;
+        handle_info.imageView = view->v.u.vk_image_view;
+        handle_info.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        info->surfaceHandle = VK_CALL(vkGetImageViewHandleNVX(device->vk_device, &handle_info));
+
+        if (vk_procs->vkGetImageViewAddressNVX)
+        {
+            VkImageViewAddressPropertiesNVX addr_props;
+            memset(&addr_props, 0, sizeof(addr_props));
+            addr_props.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_ADDRESS_PROPERTIES_NVX;
+            if (VK_CALL(vkGetImageViewAddressNVX(device->vk_device, view->v.u.vk_image_view, &addr_props)) == VK_SUCCESS)
+            {
+                info->gpuVAStart = addr_props.deviceAddress;
+                info->gpuVASize = addr_props.size;
+            }
+        }
+    }
+}
+
 static void STDMETHODCALLTYPE d3d12_device_CreateUnorderedAccessView(ID3D12Device9 *iface,
         ID3D12Resource *resource, ID3D12Resource *counter_resource,
         const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE descriptor)
 {
     struct d3d12_device *device = impl_from_ID3D12Device9(iface);
+    struct d3d12_resource *res = unsafe_impl_from_ID3D12Resource(resource);
     struct d3d12_desc *dst = d3d12_desc_from_cpu_handle(descriptor);
     struct d3d12_desc tmp = {0};
 
     TRACE("iface %p, resource %p, counter_resource %p, desc %p, descriptor %s.\n",
             iface, resource, counter_resource, desc, debug_cpu_handle(descriptor));
 
-    d3d12_desc_create_uav(&tmp, device, unsafe_impl_from_ID3D12Resource(resource),
+    d3d12_desc_create_uav(&tmp, device, res,
             unsafe_impl_from_ID3D12Resource(counter_resource), desc, dst);
+    if (device->cuda_interop_mode != VKD3D_CUDA_INTEROP_OFF && vkd3d_tls_uav_capture_info)
+    {
+        struct vkd3d_d3d12_uav_info *capture = vkd3d_tls_uav_capture_info;
+        vkd3d_tls_uav_capture_info = NULL;
+        d3d12_device_fill_captured_uav_info(device, res, tmp.s.u.view, capture);
+    }
     d3d12_desc_write_atomic(dst, &tmp, device);
 }
 
@@ -6381,6 +6968,8 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
     HRESULT hr;
 
     device->ID3D12Device9_iface.lpVtbl = &d3d12_device_vtbl;
+    device->ID3D12DeviceExt2_iface.lpVtbl = &d3d12_device_ext_vtbl;
+    device->cuda_interop_mode = vkd3d_get_cuda_interop_mode();
     device->refcount = 1;
 
     vkd3d_instance_incref(device->vkd3d_instance = instance);

@@ -2005,6 +2005,12 @@ static void d3d12_command_allocator_free_resources(struct d3d12_command_allocato
     }
     allocator->view_count = 0;
 
+    for (i = 0; i < allocator->cubin_count; ++i)
+    {
+        vkd3d_cubin_decref(allocator->cubins[i]);
+    }
+    allocator->cubin_count = 0;
+
     for (i = 0; i < ARRAY_SIZE(allocator->descriptor_pools); ++i)
     {
         vkd3d_vk_descriptor_pool_array_destroy_pools(&allocator->descriptor_pools[i], device);
@@ -2092,6 +2098,7 @@ static ULONG STDMETHODCALLTYPE d3d12_command_allocator_Release(ID3D12CommandAllo
         vkd3d_free(allocator->indirect_copy_resources);
         vkd3d_free(allocator->buffer_views);
         vkd3d_free(allocator->views);
+        vkd3d_free(allocator->cubins);
         for (i = 0; i < ARRAY_SIZE(allocator->free_descriptor_pools); ++i)
         {
             vkd3d_vk_descriptor_pool_array_cleanup(&allocator->descriptor_pools[i]);
@@ -2325,6 +2332,10 @@ static HRESULT d3d12_command_allocator_init(struct d3d12_command_allocator *allo
     allocator->views = NULL;
     allocator->views_size = 0;
     allocator->view_count = 0;
+
+    allocator->cubins = NULL;
+    allocator->cubins_size = 0;
+    allocator->cubin_count = 0;
 
     allocator->buffer_views = NULL;
     allocator->buffer_views_size = 0;
@@ -2764,6 +2775,123 @@ static void d3d12_command_list_track_resource_usage(struct d3d12_command_list *l
     }
 }
 
+static const GUID IID_ID3D12GraphicsCommandListExt_vkd3d  = {0x77a86b09, 0x2bea, 0x4801, {0xb8, 0x9a, 0x37, 0x64, 0x8e, 0x10, 0x4a, 0xf1}};
+static const GUID IID_ID3D12GraphicsCommandListExt1_vkd3d = {0xd53b0028, 0xafb4, 0x4b65, {0xa4, 0xf1, 0x7b, 0x0d, 0xaa, 0xa6, 0x5b, 0x4f}};
+
+static inline struct d3d12_command_list *impl_from_ID3D12GraphicsCommandListExt1(
+        vkd3d_d3d12_command_list_ext *iface)
+{
+    return CONTAINING_RECORD(iface, struct d3d12_command_list, ID3D12GraphicsCommandListExt1_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE d3d12_command_list_ext_QueryInterface(
+        vkd3d_d3d12_command_list_ext *iface, REFIID iid, void **object)
+{
+    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandListExt1(iface);
+    return ID3D12GraphicsCommandList6_QueryInterface(&list->ID3D12GraphicsCommandList6_iface, iid, object);
+}
+
+static ULONG STDMETHODCALLTYPE d3d12_command_list_ext_AddRef(vkd3d_d3d12_command_list_ext *iface)
+{
+    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandListExt1(iface);
+    return ID3D12GraphicsCommandList6_AddRef(&list->ID3D12GraphicsCommandList6_iface);
+}
+
+static ULONG STDMETHODCALLTYPE d3d12_command_list_ext_Release(vkd3d_d3d12_command_list_ext *iface)
+{
+    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandListExt1(iface);
+    return ID3D12GraphicsCommandList6_Release(&list->ID3D12GraphicsCommandList6_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE d3d12_command_list_ext_GetVulkanHandle(
+        vkd3d_d3d12_command_list_ext *iface, VkCommandBuffer *vk_cmd)
+{
+    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandListExt1(iface);
+    if (!vk_cmd)
+        return E_INVALIDARG;
+    *vk_cmd = list->vk_command_buffer;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d3d12_command_list_ext_LaunchCubinShaderEx(
+        vkd3d_d3d12_command_list_ext *iface, struct vkd3d_cubin_data_handle *handle,
+        UINT32 grid_x, UINT32 grid_y, UINT32 grid_z, UINT32 smem_size,
+        const void *params, UINT32 param_size, const void *raw_params, UINT32 raw_params_count)
+{
+    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandListExt1(iface);
+    struct d3d12_device *device = list->device;
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    VkCuLaunchInfoNVX launch_info;
+    size_t param_size_val;
+    const void *extras[5];
+
+    if (!handle || !handle->vkCuFunction || !list->is_recording)
+        return E_INVALIDARG;
+    if (!device->vk_info.NVX_binary_import || !vk_procs->vkCmdCuLaunchKernelNVX)
+        return E_NOTIMPL;
+
+    d3d12_command_list_end_current_render_pass(list);
+
+    if (device->cuda_interop_mode == VKD3D_CUDA_INTEROP_PROBE)
+        return S_OK;
+
+    if (list->allocator && vkd3d_array_reserve((void **)&list->allocator->cubins, &list->allocator->cubins_size,
+            list->allocator->cubin_count + 1, sizeof(*list->allocator->cubins)))
+    {
+        vkd3d_atomic_increment_u32(&handle->refcount);
+        list->allocator->cubins[list->allocator->cubin_count++] = handle;
+    }
+
+    memset(&launch_info, 0, sizeof(launch_info));
+    launch_info.sType = VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX;
+    launch_info.function = handle->vkCuFunction;
+    launch_info.gridDimX = grid_x;
+    launch_info.gridDimY = grid_y;
+    launch_info.gridDimZ = grid_z;
+    launch_info.blockDimX = handle->blockX;
+    launch_info.blockDimY = handle->blockY;
+    launch_info.blockDimZ = handle->blockZ;
+    launch_info.sharedMemBytes = smem_size;
+
+    if (raw_params && raw_params_count)
+    {
+        launch_info.paramCount = raw_params_count;
+        launch_info.pParams = (const void * const *)raw_params;
+    }
+    if (params && param_size)
+    {
+        param_size_val = param_size;
+        extras[0] = (const void *)(uintptr_t)0x01; /* CU_LAUNCH_PARAM_BUFFER_POINTER */
+        extras[1] = params;
+        extras[2] = (const void *)(uintptr_t)0x02; /* CU_LAUNCH_PARAM_BUFFER_SIZE */
+        extras[3] = &param_size_val;
+        extras[4] = (const void *)(uintptr_t)0x00; /* CU_LAUNCH_PARAM_END */
+        launch_info.extraCount = 5;
+        launch_info.pExtras = extras;
+    }
+
+    VK_CALL(vkCmdCuLaunchKernelNVX(list->vk_command_buffer, &launch_info));
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d3d12_command_list_ext_LaunchCubinShader(
+        vkd3d_d3d12_command_list_ext *iface, struct vkd3d_cubin_data_handle *handle,
+        UINT32 grid_x, UINT32 grid_y, UINT32 grid_z, const void *params, UINT32 param_size)
+{
+    return d3d12_command_list_ext_LaunchCubinShaderEx(iface, handle, grid_x, grid_y, grid_z,
+            0, params, param_size, NULL, 0);
+}
+
+static const vkd3d_d3d12_command_list_ext_vtbl d3d12_command_list_ext_vtbl =
+{
+    d3d12_command_list_ext_QueryInterface,
+    d3d12_command_list_ext_AddRef,
+    d3d12_command_list_ext_Release,
+    d3d12_command_list_ext_GetVulkanHandle,
+    d3d12_command_list_ext_LaunchCubinShader,
+    d3d12_command_list_ext_LaunchCubinShaderEx,
+};
+
 static HRESULT STDMETHODCALLTYPE d3d12_command_list_QueryInterface(ID3D12GraphicsCommandList6 *iface,
         REFIID iid, void **object)
 {
@@ -2783,6 +2911,16 @@ static HRESULT STDMETHODCALLTYPE d3d12_command_list_QueryInterface(ID3D12Graphic
     {
         ID3D12GraphicsCommandList6_AddRef(iface);
         *object = iface;
+        return S_OK;
+    }
+
+    if (impl_from_ID3D12GraphicsCommandList6(iface)->device->cuda_interop_mode != VKD3D_CUDA_INTEROP_OFF
+            && (IsEqualGUID(iid, &IID_ID3D12GraphicsCommandListExt_vkd3d)
+                || IsEqualGUID(iid, &IID_ID3D12GraphicsCommandListExt1_vkd3d)))
+    {
+        struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList6(iface);
+        ID3D12GraphicsCommandList6_AddRef(iface);
+        *object = &list->ID3D12GraphicsCommandListExt1_iface;
         return S_OK;
     }
 
@@ -8190,6 +8328,12 @@ static VkDeviceAddress vkd3d_get_bound_buffer_address(struct d3d12_device *devic
     return address;
 }
 
+VkDeviceAddress vkd3d_get_bound_buffer_address_ext(struct d3d12_device *device,
+        struct d3d12_resource *resource)
+{
+    return vkd3d_get_bound_buffer_address(device, resource);
+}
+
 static bool d3d12_command_allocator_retain_mesh_address(struct d3d12_command_allocator *allocator,
         struct d3d12_resource *resource)
 {
@@ -8620,6 +8764,7 @@ static HRESULT d3d12_command_list_init(struct d3d12_command_list *list,
     HRESULT hr;
 
     list->ID3D12GraphicsCommandList6_iface.lpVtbl = &d3d12_command_list_vtbl;
+    list->ID3D12GraphicsCommandListExt1_iface.lpVtbl = &d3d12_command_list_ext_vtbl;
     list->refcount = 1;
 
     list->type = type;

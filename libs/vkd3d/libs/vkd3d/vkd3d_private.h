@@ -162,6 +162,8 @@ struct vkd3d_vulkan_info
     bool NV_copy_memory_indirect;
     bool NV_device_diagnostic_checkpoints;
     bool NV_device_diagnostics_config;
+    bool NVX_binary_import;
+    bool NVX_image_view_handle;
     bool EXT_mutable_descriptor_type;
     bool EXT_robustness2;
     bool EXT_sampler_filter_minmax;
@@ -300,12 +302,23 @@ struct vkd3d_gpu_va_allocator
     size_t fallback_allocations_size;
     size_t fallback_allocation_count;
 
+    struct vkd3d_gpu_va_allocation *native_allocations;
+    size_t native_allocations_size;
+    size_t native_allocation_count;
+    bool has_native_allocations;
+    D3D12_GPU_VIRTUAL_ADDRESS native_min;
+    D3D12_GPU_VIRTUAL_ADDRESS native_max;
+
     struct vkd3d_gpu_va_slab *slabs;
     struct vkd3d_gpu_va_slab *free_slab;
 };
 
 D3D12_GPU_VIRTUAL_ADDRESS vkd3d_gpu_va_allocator_allocate(struct vkd3d_gpu_va_allocator *allocator,
         size_t alignment, uint64_t size, void *ptr);
+bool vkd3d_gpu_va_allocator_register_native(struct vkd3d_gpu_va_allocator *allocator,
+        D3D12_GPU_VIRTUAL_ADDRESS base, uint64_t size, void *ptr);
+void vkd3d_gpu_va_allocator_unregister_native(struct vkd3d_gpu_va_allocator *allocator,
+        D3D12_GPU_VIRTUAL_ADDRESS address);
 void *vkd3d_gpu_va_allocator_dereference(struct vkd3d_gpu_va_allocator *allocator, D3D12_GPU_VIRTUAL_ADDRESS address);
 void vkd3d_gpu_va_allocator_free(struct vkd3d_gpu_va_allocator *allocator, D3D12_GPU_VIRTUAL_ADDRESS address);
 
@@ -500,6 +513,139 @@ struct d3d12_heap *unsafe_impl_from_ID3D12Heap(ID3D12Heap *iface);
 #define VKD3D_RESOURCE_LINEAR_TILING  0x00000010
 #define VKD3D_RESOURCE_SPARSE_BUFFER  0x00000040
 #define VKD3D_RESOURCE_COMPACT_BUFFER 0x00000080
+#define VKD3D_RESOURCE_NATIVE_GPU_VA  0x00000100
+
+enum vkd3d_cuda_interop_mode
+{
+    VKD3D_CUDA_INTEROP_OFF = 0,
+    VKD3D_CUDA_INTEROP_ON = 1,
+    VKD3D_CUDA_INTEROP_PROBE = 2,
+};
+
+struct vkd3d_cubin_data_handle
+{
+    VkCuFunctionNVX vkCuFunction;
+    VkCuModuleNVX vkCuModule;
+    UINT32 blockX;
+    UINT32 blockY;
+    UINT32 blockZ;
+    unsigned int refcount;
+    struct d3d12_device *device;
+};
+
+struct vkd3d_d3d12_uav_info
+{
+    UINT32 version;
+    UINT32 surfaceHandle;
+    UINT64 gpuVAStart;
+    UINT64 gpuVASize;
+};
+
+struct vkd3d_d3d12_uav_info_v2
+{
+    UINT32 version;
+    UINT32 surfaceHandle;
+    UINT64 gpuVAStart;
+    UINT64 gpuVASize;
+    UINT64 flags;
+};
+
+struct vkd3d_d3d12_create_cubin_shader_params
+{
+    void *pNext;
+    const void *pCubin;
+    UINT32 size;
+    UINT32 blockX;
+    UINT32 blockY;
+    UINT32 blockZ;
+    UINT32 dynSharedMemBytes;
+    const char *pShaderName;
+    UINT32 flags;
+    struct vkd3d_cubin_data_handle *hShader;
+};
+
+struct vkd3d_d3d12_get_cuda_merged_tex_smp_params
+{
+    void *pNext;
+    SIZE_T texDesc;
+    SIZE_T smpDesc;
+    UINT64 textureHandle;
+};
+
+struct vkd3d_d3d12_get_cuda_independent_desc_params
+{
+    void *pNext;
+    UINT32 type;
+    SIZE_T desc;
+    UINT64 handle;
+};
+
+typedef struct vkd3d_d3d12_device_ext vkd3d_d3d12_device_ext;
+typedef struct vkd3d_d3d12_device_ext_vtbl
+{
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(vkd3d_d3d12_device_ext *iface, REFIID riid, void **object);
+    ULONG (STDMETHODCALLTYPE *AddRef)(vkd3d_d3d12_device_ext *iface);
+    ULONG (STDMETHODCALLTYPE *Release)(vkd3d_d3d12_device_ext *iface);
+    HRESULT (STDMETHODCALLTYPE *GetVulkanHandles)(vkd3d_d3d12_device_ext *iface,
+            VkInstance *vk_instance, VkPhysicalDevice *vk_physical_device, VkDevice *vk_device);
+    BOOL (STDMETHODCALLTYPE *GetExtensionSupport)(vkd3d_d3d12_device_ext *iface, UINT32 extension);
+    HRESULT (STDMETHODCALLTYPE *CreateCubinComputeShaderWithName)(vkd3d_d3d12_device_ext *iface,
+            const void *cubin_data, UINT32 cubin_size, UINT32 block_x, UINT32 block_y, UINT32 block_z,
+            const char *shader_name, struct vkd3d_cubin_data_handle **handle);
+    HRESULT (STDMETHODCALLTYPE *DestroyCubinComputeShader)(vkd3d_d3d12_device_ext *iface,
+            struct vkd3d_cubin_data_handle *handle);
+    HRESULT (STDMETHODCALLTYPE *GetCudaTextureObject)(vkd3d_d3d12_device_ext *iface,
+            D3D12_CPU_DESCRIPTOR_HANDLE srv_handle, D3D12_CPU_DESCRIPTOR_HANDLE sampler_handle,
+            UINT32 *cuda_texture_handle);
+    HRESULT (STDMETHODCALLTYPE *GetCudaSurfaceObject)(vkd3d_d3d12_device_ext *iface,
+            D3D12_CPU_DESCRIPTOR_HANDLE uav_handle, UINT32 *cuda_surface_handle);
+    HRESULT (STDMETHODCALLTYPE *CaptureUAVInfo)(vkd3d_d3d12_device_ext *iface,
+            struct vkd3d_d3d12_uav_info *uav_info);
+    /* ID3D12DeviceExt1 */
+    HRESULT (STDMETHODCALLTYPE *CreateResourceFromBorrowedHandle)(vkd3d_d3d12_device_ext *iface,
+            const D3D12_RESOURCE_DESC1 *desc, UINT64 vk_handle, ID3D12Resource **resource);
+    HRESULT (STDMETHODCALLTYPE *GetVulkanQueueInfoEx)(vkd3d_d3d12_device_ext *iface,
+            ID3D12CommandQueue *queue, VkQueue *vk_queue, UINT32 *vk_queue_index,
+            UINT32 *vk_queue_flags, UINT32 *vk_queue_family);
+    /* ID3D12DeviceExt2 */
+    BOOL (STDMETHODCALLTYPE *SupportsCubin64bit)(vkd3d_d3d12_device_ext *iface);
+    HRESULT (STDMETHODCALLTYPE *CreateCubinComputeShaderExV2)(vkd3d_d3d12_device_ext *iface,
+            struct vkd3d_d3d12_create_cubin_shader_params *params);
+    HRESULT (STDMETHODCALLTYPE *GetCudaMergedTextureSamplerObject)(vkd3d_d3d12_device_ext *iface,
+            struct vkd3d_d3d12_get_cuda_merged_tex_smp_params *params);
+    HRESULT (STDMETHODCALLTYPE *GetCudaIndependentDescriptorObject)(vkd3d_d3d12_device_ext *iface,
+            struct vkd3d_d3d12_get_cuda_independent_desc_params *params);
+} vkd3d_d3d12_device_ext_vtbl;
+
+struct vkd3d_d3d12_device_ext
+{
+    const vkd3d_d3d12_device_ext_vtbl *lpVtbl;
+};
+
+typedef struct vkd3d_d3d12_command_list_ext vkd3d_d3d12_command_list_ext;
+typedef struct vkd3d_d3d12_command_list_ext_vtbl
+{
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(vkd3d_d3d12_command_list_ext *iface, REFIID riid, void **object);
+    ULONG (STDMETHODCALLTYPE *AddRef)(vkd3d_d3d12_command_list_ext *iface);
+    ULONG (STDMETHODCALLTYPE *Release)(vkd3d_d3d12_command_list_ext *iface);
+    HRESULT (STDMETHODCALLTYPE *GetVulkanHandle)(vkd3d_d3d12_command_list_ext *iface, VkCommandBuffer *vk_cmd);
+    HRESULT (STDMETHODCALLTYPE *LaunchCubinShader)(vkd3d_d3d12_command_list_ext *iface,
+            struct vkd3d_cubin_data_handle *handle, UINT32 block_x, UINT32 block_y, UINT32 block_z,
+            const void *params, UINT32 param_size);
+    /* ID3D12GraphicsCommandListExt1 */
+    HRESULT (STDMETHODCALLTYPE *LaunchCubinShaderEx)(vkd3d_d3d12_command_list_ext *iface,
+            struct vkd3d_cubin_data_handle *handle, UINT32 block_x, UINT32 block_y, UINT32 block_z,
+            UINT32 smem_size, const void *params, UINT32 param_size,
+            const void *raw_params, UINT32 raw_params_count);
+} vkd3d_d3d12_command_list_ext_vtbl;
+
+struct vkd3d_d3d12_command_list_ext
+{
+    const vkd3d_d3d12_command_list_ext_vtbl *lpVtbl;
+};
+
+void vkd3d_cubin_decref(struct vkd3d_cubin_data_handle *cubin);
+VkDeviceAddress vkd3d_get_bound_buffer_address_ext(struct d3d12_device *device, struct d3d12_resource *resource);
 
 struct vkd3d_tiled_region_extent
 {
@@ -1346,6 +1492,10 @@ struct d3d12_command_allocator
     size_t views_size;
     size_t view_count;
 
+    struct vkd3d_cubin_data_handle **cubins;
+    size_t cubins_size;
+    size_t cubin_count;
+
     VkBufferView *buffer_views;
     size_t buffer_views_size;
     size_t buffer_view_count;
@@ -1438,6 +1588,7 @@ struct vkd3d_resource_list
 struct d3d12_command_list
 {
     ID3D12GraphicsCommandList6 ID3D12GraphicsCommandList6_iface;
+    vkd3d_d3d12_command_list_ext ID3D12GraphicsCommandListExt1_iface;
     unsigned int refcount;
 
     D3D12_COMMAND_LIST_TYPE type;
@@ -1763,7 +1914,9 @@ void vkd3d_device_dump_checkpoints(const struct d3d12_device *device);
 struct d3d12_device
 {
     ID3D12Device9 ID3D12Device9_iface;
+    vkd3d_d3d12_device_ext ID3D12DeviceExt2_iface;
     unsigned int refcount;
+    enum vkd3d_cuda_interop_mode cuda_interop_mode;
 
     VkDevice vk_device;
     VkPhysicalDevice vk_physical_device;

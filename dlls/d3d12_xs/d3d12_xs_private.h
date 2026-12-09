@@ -744,6 +744,18 @@ struct xs_texture_snapshot
     SIZE_T capacity;
 };
 
+struct xs_dw_queue
+{
+    struct xs_device        *dev;
+    ID3D12CommandQueue      *host_queue;
+    ID3D12Fence             *fence;
+    UINT64                   val;
+    CRITICAL_SECTION         lock;
+    struct xs_dwrite_batch  *batches;
+    UINT32                   batch_count, batch_cap;
+    HANDLE                   thread, work_event;
+};
+
 struct xs_device
 {
     struct xs_unknown_hdr hdr;                        /* +0x00 */
@@ -832,6 +844,7 @@ struct xs_device
     /* Queue order (queue.c): one lock orders every submission, hold and release of all title queues */
     CRITICAL_SECTION           sched_lock;
     ID3D12CommandQueue        *shared_host_queue;    /* the one host queue all direct/compute title queues submit to */
+    struct xs_dw_queue         shared_dw;            /* single epoch-ordered deferred-write worker for shared_host_queue */
     HANDLE                     sched_thread, sched_event;
     volatile LONG              sched_held;           /* held entries on all queues */
     volatile LONG              sched_stop;
@@ -1262,6 +1275,7 @@ struct xs_root_param
     UINT32                     pc_offset;    /* byte offset in PushConstant for 32BIT_CONSTANTS */
     UINT32                     table_idx;    /* sequential descriptor table index (0, 1, ...) */
     UINT32                     num_ranges;
+    UINT32                     table_sync_end; /* max (offset + count) across ALL declared ranges */
     struct xs_root_table_range ranges[XS_MAX_TABLE_RANGES];
 };
 
@@ -1412,6 +1426,11 @@ struct xs_pso
     bool                             volatile_buffer_clear;
     bool                             indirect_initializer;
     bool                             compute_batch_xyz;
+#define XS_PSO_MAX_TABLES 8u
+#define XS_PSO_SLOT_WORDS 8u /* 512 descriptor slots per root table */
+    bool                             table_slots_known;
+    UINT32                           table_slot_max[XS_PSO_MAX_TABLES];
+    UINT64                           table_slot_mask[XS_PSO_MAX_TABLES][XS_PSO_SLOT_WORDS];
 };
 C_ASSERT(offsetof(struct xs_pso, m_Packet) == 0x10);
 
@@ -1479,7 +1498,7 @@ struct xs_cmd_alloc
 
 /* kind: 0 = store val; 1 = store the GPU clock, 2 = store the system clock (D3D12XBOX_WRITE_VALUE_BOP_FLAG_*
  * timestamps: the value is the time at which the GPU got there) */
-struct xs_dwrite { UINT64 va; UINT64 val; UINT32 size; UINT32 kind; };
+struct xs_dwrite { UINT64 va; UINT64 val; UINT32 size; UINT32 kind; struct xs_fence *fence; };
 
 /* Wait32BitValueX / Wait64BitValueX: the queue runs a list up to here and then stands until the value at the
  * address compares true: (memory & mask) FUNC ref, FUNC = D3D12_COMPARISON_FUNC. The title orders the work of its
@@ -1712,6 +1731,14 @@ struct xs_cmd_list
     struct xs_host_list         *host_recording; /* owns host_cl */
     struct xs_indirect_source   indirect_recent_sources[2];
     struct xs_indirect_source   indirect_batch_secondary;
+    struct xs_desc_heap        *gfx_tbl_heap[XS_PSO_MAX_TABLES];
+    UINT32                      gfx_tbl_idx[XS_PSO_MAX_TABLES];
+    struct xs_desc_heap        *cmp_tbl_heap[XS_PSO_MAX_TABLES];
+    UINT32                      cmp_tbl_idx[XS_PSO_MAX_TABLES];
+    struct xs_pso              *gfx_synced_pso;
+    struct xs_pso              *cmp_synced_pso;
+    UINT32                      gfx_tbl_dirty_mask;
+    UINT32                      cmp_tbl_dirty_mask;
 };
 C_ASSERT(offsetof(struct xs_cmd_list, m_Type) == 0x10);
 C_ASSERT(offsetof(struct xs_cmd_list, m_InlineBlock) == 0x18);
@@ -1751,12 +1778,9 @@ struct xs_cmd_queue
     struct xs_held             *held_head, *held_tail; /* work given to this queue that waits (dev->sched_lock) */
     UINT32                      held_count;
     bool                        shares_host_queue; /* host_queue is the device's one queue for all title queues */
-    ID3D12Fence                *dw_fence;    /* deferred GPU-timeline writes: completion fence */
-    UINT64                      dw_val;
-    CRITICAL_SECTION            dw_lock;
-    struct xs_dwrite_batch     *dw_batches;
-    UINT32                      dw_batch_count, dw_batch_cap;
-    HANDLE                      dw_thread, dw_work_event;
+    struct xs_dw_queue          own_dw;            /* deferred GPU-timeline writes for dedicated host queues */
+    struct xs_dw_queue         *dw;                /* points to &dev->shared_dw when shares_host_queue, else &q->own_dw */
+    ID3D12Fence                *dw_fence;          /* convenience pointer to dw->fence */
     /* GPU busy-time accounting (XS_GPU_PROF): one record per submission, completed by a waiter thread */
     struct xs_gp_rec           *gp_ring;
     UINT32                      gp_head, gp_tail;   /* ring indices (mod XS_GP_RING) */
@@ -1988,6 +2012,8 @@ bool xs_desc_resolve_cpu(struct xs_device *dev, D3D12_CPU_DESCRIPTOR_HANDLE h,
 bool xs_desc_resolve_gpu(struct xs_device *dev, D3D12_GPU_DESCRIPTOR_HANDLE h,
         struct xs_desc_heap **heap_out, UINT32 *idx_out, D3D12_GPU_DESCRIPTOR_HANDLE *host_out);
 bool xs_desc_sync_range(struct xs_device *dev, struct xs_desc_heap *dst_heap, UINT32 start_idx, UINT32 count);
+bool xs_desc_sync_mask(struct xs_device *dev, struct xs_desc_heap *dst_heap, UINT32 start_idx,
+        const UINT64 *mask, UINT32 max_slot);
 void xs_desc_publish_pending_textures(struct xs_device *dev);
 void xs_desc_sync_heap_full(struct xs_device *dev, struct xs_desc_heap *h);
 void xs_desc_sync_heap_page_list(struct xs_device *dev, struct xs_desc_heap *h,
@@ -2051,6 +2077,7 @@ void xs_desc_flush_pending_pages(struct xs_device *dev, struct xs_desc_heap *h);
 bool xs_desc_has_dirty_stride(struct xs_device *dev);
 bool xs_desc_flush_stride_bufs(struct xs_device *dev, struct xs_upload_recording *upload, bool *recorded);
 UINT64 xs_device_gpu_safe_epoch(struct xs_device *dev);
+bool xs_device_wait_safe_epoch(struct xs_device *dev, UINT64 target, DWORD timeout_ms);
 UINT64 xs_vram_budget(void);
 void xs_sparse_init(struct xs_device *dev);
 bool xs_sparse_finish(struct xs_device *dev);

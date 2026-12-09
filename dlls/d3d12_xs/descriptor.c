@@ -1296,7 +1296,7 @@ retry:
     {
         /* First prefer any non-pinned page whose GPU epoch has already completed, ignoring age_limit. */
         for (i = 0, best_age = 0; i < XS_DESC_POOL_PAGES; ++i)
-            if (XS_DESC_RING_PAGE0 + i != h->populating_page && h->pool_touch_epoch[i] <= safe_epoch
+            if (XS_DESC_RING_PAGE0 + i != h->populating_page && h->pool_touch_epoch[i] < safe_epoch
                     && (best == ~0u || frame - h->pool_touch[i] > best_age))
             {
                 best = i;
@@ -6733,8 +6733,18 @@ bool xs_desc_flush_stride_bufs(struct xs_device *dev, struct xs_upload_recording
             xs_dh_Release(h);
             continue;
         }
-        EnterCriticalSection(&dev->desc_lock);
-        AcquireSRWLockShared(&h->page_lock);
+        /* Populate any newly mapped pages before publishing stride_ptr's page table
+         * to the GPU so shaders never observe a mapping to a still-null host page. */
+        for (;;)
+        {
+            if (__atomic_load_n(&h->pending_count, __ATOMIC_ACQUIRE))
+                xs_desc_flush_pending_pages(dev, h);
+            EnterCriticalSection(&dev->desc_lock);
+            AcquireSRWLockShared(&h->page_lock);
+            if (!h->pending_head) break;
+            ReleaseSRWLockShared(&h->page_lock);
+            LeaveCriticalSection(&dev->desc_lock);
+        }
         __atomic_store_n(&h->stride_dirty_any, 0, __ATOMIC_SEQ_CST);
         for (w = 0; w < n_words; ++w)
         {

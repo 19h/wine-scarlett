@@ -105,12 +105,15 @@ void xs_apply_va_write(struct xs_device *dev, UINT64 va, UINT64 val, UINT32 size
     res = xs_va_lookup(dev, va, &off);
     if (res && res->cpu_ptr && off + size <= res->size_bytes)
     {
+        bool sync_shadow = streamed && res->uav_buf_shadow && !res->mapped_upload_ptr && res->host_res
+                && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && off + size <= res->desc.Width;
+        if (sync_shadow) EnterCriticalSection(&dev->upload_lock);
         memcpy((BYTE *)res->cpu_ptr + off, &val, size);
         if (res->mapped_upload_ptr && off + size <= res->desc.Width)
             memcpy((BYTE *)res->mapped_upload_ptr + off, &val, size);
-        else if (streamed && res->uav_buf_shadow && res->host_res
-                && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && off + size <= res->desc.Width)
+        else if (sync_shadow)
             memcpy(res->uav_buf_shadow + off, &val, size);
+        if (sync_shadow) LeaveCriticalSection(&dev->upload_lock);
         xs_resource_mark_cpu_dirty(res);
     }
     else if (va >= 0x10000ull && va < 0x0000800000000000ull)
@@ -2566,12 +2569,19 @@ void xs_apply_readback(struct xs_device *dev, const struct xs_readback *r)
         xs_sparse_accept_readback(res, off, dev->rb_ptr + r->rb_off, r->bytes);
         return;
     }
-    memcpy((BYTE *)res->cpu_ptr + off, dev->rb_ptr + r->rb_off, r->bytes);
-    /* keep our own copies in step, so that the next CPU-to-GPU sync finds nothing to push */
-    if (res->mapped_upload_ptr && off + r->bytes <= res->desc.Width)
-        memcpy((BYTE *)res->mapped_upload_ptr + off, dev->rb_ptr + r->rb_off, r->bytes);
-    if (res->uav_buf_shadow && off + r->bytes <= res->desc.Width)
-        memcpy(res->uav_buf_shadow + off, dev->rb_ptr + r->rb_off, r->bytes);
+    {
+        bool sync_shadow = res->uav_buf_shadow && off + r->bytes <= res->desc.Width;
+        if (sync_shadow) EnterCriticalSection(&dev->upload_lock);
+        memcpy((BYTE *)res->cpu_ptr + off, dev->rb_ptr + r->rb_off, r->bytes);
+        /* keep our own copies in step, so that the next CPU-to-GPU sync finds nothing to push */
+        if (res->mapped_upload_ptr && off + r->bytes <= res->desc.Width)
+            memcpy((BYTE *)res->mapped_upload_ptr + off, dev->rb_ptr + r->rb_off, r->bytes);
+        if (sync_shadow)
+        {
+            memcpy(res->uav_buf_shadow + off, dev->rb_ptr + r->rb_off, r->bytes);
+            LeaveCriticalSection(&dev->upload_lock);
+        }
+    }
 }
 
 static UINT xs_copy_format_bytes(DXGI_FORMAT f)
@@ -5100,9 +5110,14 @@ static void WINAPI xs_cl_CopyMemoryToMemoryX(struct xs_cmd_list *cl, D3D12_GPU_V
             && dst_off + size_bytes <= dst_r->size_bytes
             && src_off + size_bytes <= src_r->size_bytes)
     {
+        bool sync_shadow = dst_r->uav_buf_shadow && dst_off + size_bytes <= dst_r->desc.Width;
+        if (sync_shadow) EnterCriticalSection(&cl->dev->upload_lock);
         memcpy((BYTE *)dst_r->cpu_ptr + dst_off, (const BYTE *)src_r->cpu_ptr + src_off, (SIZE_T)size_bytes);
-        if (dst_r->uav_buf_shadow && dst_off + size_bytes <= dst_r->desc.Width)
+        if (sync_shadow)
+        {
             memcpy(dst_r->uav_buf_shadow + dst_off, (const BYTE *)src_r->cpu_ptr + src_off, (SIZE_T)size_bytes);
+            LeaveCriticalSection(&cl->dev->upload_lock);
+        }
         xs_resource_mark_cpu_dirty(dst_r);
     }
 }
@@ -5121,11 +5136,20 @@ static void WINAPI xs_cl_FillMemoryWith32BitValueX(struct xs_cmd_list *cl, D3D12
     if (dst_r && dst_r->cpu_ptr && off + size_bytes <= dst_r->size_bytes)
     {
         UINT32 *p = (UINT32 *)((BYTE *)dst_r->cpu_ptr + off);
+        bool sync_shadow = !dst_r->mapped_upload_ptr && dst_r->uav_buf_shadow && off + size_bytes <= dst_r->desc.Width;
+        if (sync_shadow) EnterCriticalSection(&cl->dev->upload_lock);
         for (i = 0; i < size_bytes / 4; ++i) p[i] = val;
         if (dst_r->mapped_upload_ptr && off + size_bytes <= dst_r->desc.Width)
             memcpy((BYTE *)dst_r->mapped_upload_ptr + off, p, (SIZE_T)size_bytes);
         else
-            cl_sync_gpu_buf_write(cl, dst_r, off, p, size_bytes, true);
+        {
+            if (sync_shadow)
+            {
+                memcpy(dst_r->uav_buf_shadow + off, p, (SIZE_T)size_bytes);
+                LeaveCriticalSection(&cl->dev->upload_lock);
+            }
+            cl_sync_gpu_buf_write(cl, dst_r, off, p, size_bytes, false);
+        }
         xs_resource_mark_cpu_dirty(dst_r);
     }
 }
@@ -5144,11 +5168,20 @@ static void WINAPI xs_cl_FillMemoryWith64BitValueX(struct xs_cmd_list *cl, D3D12
     if (dst_r && dst_r->cpu_ptr && off + size_bytes <= dst_r->size_bytes)
     {
         UINT64 *p = (UINT64 *)((BYTE *)dst_r->cpu_ptr + off);
+        bool sync_shadow = !dst_r->mapped_upload_ptr && dst_r->uav_buf_shadow && off + size_bytes <= dst_r->desc.Width;
+        if (sync_shadow) EnterCriticalSection(&cl->dev->upload_lock);
         for (i = 0; i < size_bytes / 8; ++i) p[i] = val;
         if (dst_r->mapped_upload_ptr && off + size_bytes <= dst_r->desc.Width)
             memcpy((BYTE *)dst_r->mapped_upload_ptr + off, p, (SIZE_T)size_bytes);
         else
-            cl_sync_gpu_buf_write(cl, dst_r, off, p, size_bytes, true);
+        {
+            if (sync_shadow)
+            {
+                memcpy(dst_r->uav_buf_shadow + off, p, (SIZE_T)size_bytes);
+                LeaveCriticalSection(&cl->dev->upload_lock);
+            }
+            cl_sync_gpu_buf_write(cl, dst_r, off, p, size_bytes, false);
+        }
         xs_resource_mark_cpu_dirty(dst_r);
     }
 }
@@ -5167,6 +5200,8 @@ static void WINAPI xs_cl_FillMemoryWith128BitValueX(struct xs_cmd_list *cl, D3D1
     if (dst_r && dst_r->cpu_ptr && off + size_bytes <= dst_r->size_bytes)
     {
         UINT32 *p = (UINT32 *)((BYTE *)dst_r->cpu_ptr + off);
+        bool sync_shadow = !dst_r->mapped_upload_ptr && dst_r->uav_buf_shadow && off + size_bytes <= dst_r->desc.Width;
+        if (sync_shadow) EnterCriticalSection(&cl->dev->upload_lock);
         for (i = 0; i < size_bytes / 16; ++i)
         {
             p[i * 4 + 0] = val[0];
@@ -5177,7 +5212,14 @@ static void WINAPI xs_cl_FillMemoryWith128BitValueX(struct xs_cmd_list *cl, D3D1
         if (dst_r->mapped_upload_ptr && off + size_bytes <= dst_r->desc.Width)
             memcpy((BYTE *)dst_r->mapped_upload_ptr + off, p, (SIZE_T)size_bytes);
         else
-            cl_sync_gpu_buf_write(cl, dst_r, off, p, size_bytes, true);
+        {
+            if (sync_shadow)
+            {
+                memcpy(dst_r->uav_buf_shadow + off, p, (SIZE_T)size_bytes);
+                LeaveCriticalSection(&cl->dev->upload_lock);
+            }
+            cl_sync_gpu_buf_write(cl, dst_r, off, p, size_bytes, false);
+        }
         xs_resource_mark_cpu_dirty(dst_r);
     }
 }

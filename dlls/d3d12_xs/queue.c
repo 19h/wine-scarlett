@@ -451,7 +451,7 @@ static struct xs_host_list *xs_submit_recording(const struct xs_unit *units,
  * The allocator slot and its staging chunks remain live through GPU completion on this queue. */
 static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool sync_watches, bool *locked_out,
         UINT32 *slot_out, struct xs_dirty_tex_item *held_texs, UINT32 held_cap, UINT32 *n_held_out,
-        const struct xs_unit *units, struct xs_cmd_list *const *lists, UINT count)
+        const struct xs_unit *units, struct xs_cmd_list *const *lists, UINT count, UINT64 max_stage_seq)
 {
     struct xs_upload_recording upload = {.queue = q};
     D3D12_COMMAND_LIST_TYPE cl_type;
@@ -478,14 +478,16 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
             }
         }
 
-    /* Only direct queues can upload dirty textures and transition them to SRVs.
-     * When sync_watches is false (and not sparse), this submit only needs to
-     * flush VRAM stride_buf pages and volatile clears — skip texture collection
-     * and write-watch scans completely. */
+    /* Only direct host command lists can upload dirty textures and transition them to SRVs.
+     * When sync_watches is false (and not sparse), this submit only needs to flush VRAM
+     * stride_buf pages, volatile clears, and any newly created raw textures from page refresh. */
     if (!sync_watches && !q->dev->sparse)
     {
         if (first_clear == count
-                && (cl_type == D3D12_COMMAND_LIST_TYPE_COPY || !xs_desc_has_dirty_stride(q->dev)))
+                && (cl_type == D3D12_COMMAND_LIST_TYPE_COPY || !xs_desc_has_dirty_stride(q->dev))
+                && !__atomic_load_n(&q->dev->stage_gpu_copy_pending, __ATOMIC_ACQUIRE)
+                && (cl_type != D3D12_COMMAND_LIST_TYPE_DIRECT
+                    || !__atomic_load_n(&q->dev->raw_dirty_count, __ATOMIC_ACQUIRE)))
             return NULL;
         {
             LONG64 ft0 = xs_ft_now();
@@ -495,6 +497,7 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
         slot = q->upload_slot % XS_UPLOAD_SLOTS;
         upload.slot = slot;
         upload.type = cl_type;
+        xs_stage_flush_gpu_copies(q->dev, &upload, &recorded, max_stage_seq);
         for (i = first_clear; i < count; ++i)
             recorded |= xs_host_list_prepare_clears(xs_submit_recording(units, lists, i), &upload);
         if (cl_type != D3D12_COMMAND_LIST_TYPE_COPY && !xs_desc_flush_stride_bufs(q->dev, &upload, &recorded))
@@ -508,12 +511,37 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
             LeaveCriticalSection(&q->dev->upload_lock);
             return NULL;
         }
+        if (cl_type == D3D12_COMMAND_LIST_TYPE_DIRECT
+                && __atomic_load_n(&q->dev->raw_dirty_count, __ATOMIC_ACQUIRE))
+        {
+            n_dirty = xs_device_collect_raw_dirty_textures(q->dev, held_texs, 0, held_cap);
+            if (n_dirty)
+            {
+                LONG64 ft0 = xs_ft_now();
+                if (!xs_device_upload_placed_textures(&upload, held_texs, n_dirty, &recorded))
+                {
+                    if (upload.list)
+                    {
+                        ID3D12GraphicsCommandList_Release(upload.list);
+                        q->upload_cl[slot] = NULL;
+                    }
+                    xs_device_retire_uploads(q->dev, NULL, 0);
+                    xs_device_retry_placed_textures(q->dev, held_texs, n_dirty);
+                    LeaveCriticalSection(&q->dev->upload_lock);
+                    xs_device_release_dirty_tex_refs(held_texs, n_dirty);
+                    return NULL;
+                }
+                xs_ft_add(XS_FT_UP_TEX, ft0);
+            }
+        }
         if (upload.list && FAILED(ID3D12GraphicsCommandList_Close(upload.list)))
         {
             ID3D12GraphicsCommandList_Release(q->upload_cl[slot]);
             q->upload_cl[slot] = NULL;
             xs_device_retire_uploads(q->dev, NULL, 0);
+            xs_device_retry_placed_textures(q->dev, held_texs, n_dirty);
             LeaveCriticalSection(&q->dev->upload_lock);
+            xs_device_release_dirty_tex_refs(held_texs, n_dirty);
             return NULL;
         }
         if (recorded)
@@ -521,21 +549,22 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
             q->upload_slot = (slot + 1u) % XS_UPLOAD_SLOTS;
             if (locked_out) *locked_out = true;
             if (slot_out) *slot_out = slot;
-            if (n_held_out) *n_held_out = 0;
+            if (n_held_out) *n_held_out = n_dirty;
             return (ID3D12CommandList *)upload.list;
         }
         xs_device_retire_uploads(q->dev, NULL, 0);
         LeaveCriticalSection(&q->dev->upload_lock);
+        xs_device_release_dirty_tex_refs(held_texs, n_dirty);
         return NULL;
     }
 
-    if (q->m_Type == D3D12_COMMAND_LIST_TYPE_DIRECT && has_uav_bufs)
+    if (cl_type == D3D12_COMMAND_LIST_TYPE_DIRECT && has_uav_bufs)
         async = xs_ac_start(q->dev, held_texs, held_cap);
     if (!async)
     {
         LONG64 ft0 = xs_ft_now();
         n_dirty = xs_device_collect_dirty_placed_resources(q->dev,
-                (q->m_Type == D3D12_COMMAND_LIST_TYPE_DIRECT) ? held_texs : NULL,
+                (cl_type == D3D12_COMMAND_LIST_TYPE_DIRECT) ? held_texs : NULL,
                 held_cap);
         xs_ft_add(XS_FT_UP_COLLECT, ft0);
     }
@@ -551,7 +580,10 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
     has_uav_bufs = (q->dev->placed_uav_buf_count > 0 || q->dev->sparse);
     if (!has_uav_bufs) XS_AC_JOIN();
     if (!n_dirty && !has_uav_bufs && first_clear == count
-            && (cl_type == D3D12_COMMAND_LIST_TYPE_COPY || !xs_desc_has_dirty_stride(q->dev)))
+            && (cl_type == D3D12_COMMAND_LIST_TYPE_COPY || !xs_desc_has_dirty_stride(q->dev))
+            && !__atomic_load_n(&q->dev->stage_gpu_copy_pending, __ATOMIC_ACQUIRE)
+            && (cl_type != D3D12_COMMAND_LIST_TYPE_DIRECT
+                || !__atomic_load_n(&q->dev->raw_dirty_count, __ATOMIC_ACQUIRE)))
     {
         xs_device_sync_watched_gpu_memory(q->dev, NULL, cl_type, sync_watches);
         LeaveCriticalSection(&q->dev->upload_lock);
@@ -564,6 +596,25 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
     recorded |= xs_device_sync_watched_gpu_memory(q->dev, &upload, cl_type, sync_watches);
     XS_AC_JOIN();
     if (upload.attempted && !upload.list) goto failed;
+    /* Flush GPU-ordered transient mirror updates (in-flight pend_rw slots) after
+     * watch sync and before shaders consume them on this submission. */
+    xs_stage_flush_gpu_copies(q->dev, &upload, &recorded, max_stage_seq);
+    /* Flush stride_buf (and drain any pending descriptor pages) BEFORE collecting late
+     * raw_dirty_list textures and uploading placed textures, so on-demand raw textures
+     * created during watch sync or page population are uploaded before shaders sample them. */
+    if (cl_type != D3D12_COMMAND_LIST_TYPE_COPY && !xs_desc_flush_stride_bufs(q->dev, &upload, &recorded))
+    {
+        if (upload.list)
+        {
+            ID3D12GraphicsCommandList_Release(upload.list);
+            q->upload_cl[slot] = NULL;
+        }
+        xs_device_retire_uploads(q->dev, NULL, 0);
+        goto failed;
+    }
+    if (cl_type == D3D12_COMMAND_LIST_TYPE_DIRECT
+            && __atomic_load_n(&q->dev->raw_dirty_count, __ATOMIC_ACQUIRE))
+        n_dirty = xs_device_collect_raw_dirty_textures(q->dev, held_texs, n_dirty, held_cap);
     if (n_dirty)
     {
         LONG64 ft0 = xs_ft_now();
@@ -588,17 +639,6 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
 
     for (i = first_clear; i < count; ++i)
         recorded |= xs_host_list_prepare_clears(xs_submit_recording(units, lists, i), &upload);
-
-    if (cl_type != D3D12_COMMAND_LIST_TYPE_COPY && !xs_desc_flush_stride_bufs(q->dev, &upload, &recorded))
-    {
-        if (upload.list)
-        {
-            ID3D12GraphicsCommandList_Release(upload.list);
-            q->upload_cl[slot] = NULL;
-        }
-        xs_device_retire_uploads(q->dev, NULL, 0);
-        goto failed;
-    }
 
     if (upload.list && FAILED(ID3D12GraphicsCommandList_Close(upload.list)))
     {
@@ -1597,6 +1637,7 @@ struct xs_held
     ULONGLONG                   since_ms;
     UINT64                      since_frame;
     UINT64                      enq_seq;
+    UINT64                      stage_seq;
 };
 
 bool xs_waits_enabled(void)
@@ -1893,8 +1934,55 @@ static bool xs_wait_pending_value(struct xs_device *dev, const struct xs_gpu_wai
     return found;
 }
 
+/* Return true if an earlier held piece (enq_seq < before_seq) on another queue carries a deferred
+ * GPU-timeline label write to w->va. That write is not in dev->shared_dw yet; releasing a waiter now
+ * could observe stale title memory (e.g. from 2 frames ago on a ping-pong sync label) and run ahead
+ * of the earlier queue's reset/producer. Also clears deferred on the blocking prefix so xs_sched_pump
+ * dispatches it immediately. Caller holds dev->sched_lock. */
+static bool xs_wait_held_dw_blocks_locked(struct xs_device *dev, const struct xs_cmd_queue *waiter_q,
+        UINT64 before_seq, const struct xs_gpu_wait *w)
+{
+    UINT32 qi, nq = (UINT32)ReadAcquire(&dev->epoch_queue_count);
+    for (qi = 0; qi < nq; ++qi)
+    {
+        struct xs_cmd_queue *oq = dev->epoch_queues[qi];
+        struct xs_held *h;
+        if (!oq || oq == waiter_q) continue;
+        for (h = oq->held_head; h; h = h->next)
+        {
+            UINT32 i;
+            if (h->kind != XS_HELD_PART) continue;
+            if (h->enq_seq >= before_seq) break;
+            for (i = 0; i < h->dw_count; ++i)
+            {
+                const struct xs_dwrite *d = &h->dw[i];
+                if (d->kind && d->kind != 3) continue;
+                if ((d->va == w->va && d->size >= w->size)
+                        || (d->size == 8 && w->size == 4 && d->va + 4 == w->va))
+                {
+                    struct xs_held *p;
+                    static LONG s_logs;
+                    LONG c = InterlockedIncrement(&s_logs);
+                    for (p = oq->held_head; p; p = p->next)
+                    {
+                        p->deferred = false;
+                        if (p == h) break;
+                    }
+                    if (c <= 20 || !(c & (c - 1)))
+                        TRACE("HELD_DW_BLOCK #%ld f=%I64u waiter_q=%u prod_q=%u va=%#I64x val=%#I64x ref=%#I64x seq=%I64u<%I64u\n",
+                                (long)c, dev->dbg_present_count, waiter_q ? (UINT)waiter_q->m_Type : 9u,
+                                (UINT)oq->m_Type, w->va, d->val, w->ref, h->enq_seq, before_seq);
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 /* 0: some wait does not hold; 1: all hold in memory (or there are none); 2: all hold, some through a write in flight */
-static int xs_waits_met(struct xs_device *dev, const struct xs_gpu_wait *w, UINT32 n)
+static int xs_waits_met(struct xs_device *dev, const struct xs_cmd_queue *waiter_q, UINT64 before_seq,
+        const struct xs_gpu_wait *w, UINT32 n)
 {
     /* XS_WAIT_PENDING=0: the previous order (title memory first, a write in flight only to accept) as a control */
     static int pending_first = -1;
@@ -1909,6 +1997,8 @@ static int xs_waits_met(struct xs_device *dev, const struct xs_gpu_wait *w, UINT
     {
         UINT64 v;
         if (!w[i].va) continue;
+        if (pending_first && xs_wait_held_dw_blocks_locked(dev, waiter_q, before_seq, &w[i]))
+            return 0;
         if (pending_first && xs_wait_pending_value(dev, &w[i], &v))
         {
             if (!xs_wait_cmp(v, &w[i]))
@@ -1936,7 +2026,7 @@ static int xs_waits_met(struct xs_device *dev, const struct xs_gpu_wait *w, UINT
  * lands what they write. A successful submission without transient retirement can share its watch scan.
  * dev->sched_lock is held. */
 static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *u, UINT n, bool sync,
-        UINT chunk_size, struct vkd3d_queue_fence_signal *guest)
+        UINT chunk_size, struct vkd3d_queue_fence_signal *guest, UINT64 max_stage_seq)
 {
     ID3D12CommandList *stack_cls[65], **host_cls = stack_cls;
     ID3D12CommandList *upload_cl;
@@ -1960,9 +2050,11 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
             InterlockedIncrement(&g_exec_prof.refresh_pages_n);
         }
     }
-    upload_cl = (sync || q->dev->sparse || xs_desc_has_dirty_stride(q->dev))
+    upload_cl = (sync || q->dev->sparse || xs_desc_has_dirty_stride(q->dev)
+            || __atomic_load_n(&q->dev->stage_gpu_copy_pending, __ATOMIC_ACQUIRE)
+            || __atomic_load_n(&q->dev->raw_dirty_count, __ATOMIC_ACQUIRE))
             ? record_pre_submit_uploads(q, sync, &upload_locked, &upload_slot,
-            held_texs, ARRAY_SIZE(held_texs), &n_held, u, NULL, n) : NULL;
+            held_texs, ARRAY_SIZE(held_texs), &n_held, u, NULL, n, max_stage_seq) : NULL;
     if (xs_sparse_failed(q->dev))
     {
         if (host_cls != stack_cls) HeapFree(GetProcessHeap(), 0, host_cls);
@@ -2027,9 +2119,9 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
     return epoch && !transient_used;
 }
 
-static void xs_cq_submit_units(struct xs_cmd_queue *q, const struct xs_unit *u, UINT n)
+static void xs_cq_submit_units(struct xs_cmd_queue *q, const struct xs_unit *u, UINT n, UINT64 max_stage_seq)
 {
-    xs_cq_submit_units_ex(q, u, n, true, 0, NULL);
+    xs_cq_submit_units_ex(q, u, n, true, 0, NULL, max_stage_seq);
 }
 
 static void xs_cq_held_append(struct xs_cmd_queue *q, struct xs_held *h)
@@ -2118,13 +2210,14 @@ static void xs_held_land_signal(struct xs_cmd_queue *q, const struct xs_held *h)
         xs_queue_defer_fence_gpu_va(q, h->guest_fence, h->fence_val);
 }
 
-static bool xs_cq_hold_unit(struct xs_cmd_queue *q, const struct xs_unit *u, bool deferred)
+static bool xs_cq_hold_unit(struct xs_cmd_queue *q, const struct xs_unit *u, bool deferred, UINT64 stage_seq)
 {
     struct xs_held *h = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*h) + u->wait_count * sizeof(*h->waits)
             + u->dw_count * sizeof(*h->dw) + u->rb_count * sizeof(*h->rb));
     if (!h) return false;
     h->kind = XS_HELD_PART;
     h->deferred = deferred;
+    h->stage_seq = stage_seq;
     h->recording = u->recording;
     InterlockedIncrement(&h->recording->refcount);
     h->waits = (struct xs_gpu_wait *)(h + 1);
@@ -2281,7 +2374,7 @@ static void xs_sched_pump(struct xs_device *dev, int force_all, struct xs_cmd_qu
                 struct xs_unit stack_run[STACK_UNITS], *run = stack_run;
                 struct xs_held *stack_popped[STACK_UNITS], **popped = stack_popped;
                 UINT n = 0, i;
-                UINT64 batch_max_seq = 0, sync_watermark = 0;
+                UINT64 batch_max_seq = 0, batch_max_stage_seq = 0, sync_watermark = 0;
                 bool direct = q->m_Type == D3D12_COMMAND_LIST_TYPE_DIRECT, sync, reuse_ok;
                 bool plain = coalesce_ms && dev->sparse
                         && ReadAcquire(&dev->sparse_legacy_watch_intervals) >= MIN_FRAGMENTED_WATCH_INTERVALS;
@@ -2333,7 +2426,7 @@ static void xs_sched_pump(struct xs_device *dev, int force_all, struct xs_cmd_qu
                      * a sync label to 0), submit those first so xs_waits_met observes them in shared_dw
                      * instead of reading last frame's stale label from title memory. */
                     if (e->wait_count && batch_has_dw) break;
-                    met = xs_waits_met(dev, e->waits, e->wait_count);
+                    met = xs_waits_met(dev, q, e->enq_seq, e->waits, e->wait_count);
                     if (!met)
                     {
                         /* only the head of a line is forced: what follows it is then looked at afresh */
@@ -2363,6 +2456,7 @@ static void xs_sched_pump(struct xs_device *dev, int force_all, struct xs_cmd_qu
                     run[n].dw_count = e->dw_count;
                     run[n].rb_count = e->rb_count;
                     if (e->enq_seq > batch_max_seq) batch_max_seq = e->enq_seq;
+                    if (e->stage_seq > batch_max_stage_seq) batch_max_stage_seq = e->stage_seq;
                     if (e->dw_count) batch_has_dw = true;
                     plain = plain && !ordered;
                     ++n;
@@ -2389,7 +2483,7 @@ static void xs_sched_pump(struct xs_device *dev, int force_all, struct xs_cmd_qu
                 q->submitting = true;
                 LeaveCriticalSection(&dev->sched_lock);
 
-                reuse_ok = xs_cq_submit_units_ex(q, run, n, sync, n > STACK_UNITS ? STACK_UNITS : 0, tail_signal);
+                reuse_ok = xs_cq_submit_units_ex(q, run, n, sync, n > STACK_UNITS ? STACK_UNITS : 0, tail_signal, batch_max_stage_seq);
                 for (i = 0; i < n; ++i) xs_held_free(dev, popped[i]);
 
                 EnterCriticalSection(&dev->sched_lock);
@@ -2560,7 +2654,7 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
     {
         LONG64 ft0 = xs_ft_now();
         upload_cl = record_pre_submit_uploads(q, true, &upload_locked, &upload_slot,
-                held_texs, ARRAY_SIZE(held_texs), &n_held, NULL, lists, count);
+                held_texs, ARRAY_SIZE(held_texs), &n_held, NULL, lists, count, UINT64_MAX);
         xs_ft_add(XS_FT_UPLOADS, ft0);
     }
     if (xs_sparse_failed(q->dev))
@@ -2731,7 +2825,7 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
 }
 
 /* ExecuteCommandLists with the queue order of "Queue order" above. */
-static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd_list *const *lists)
+static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd_list *const *lists, UINT64 stage_seq)
 {
     struct xs_device *dev = q->dev;
     struct xs_unit stack_units[64], *units = stack_units;
@@ -2826,7 +2920,7 @@ static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd
         {
             int met;
             if (units[k].wait_count && batch_has_dw) break;
-            met = xs_waits_met(dev, units[k].waits, units[k].wait_count);
+            met = xs_waits_met(dev, q, UINT64_MAX, units[k].waits, units[k].wait_count);
             if (!met) break;
             if (units[k].wait_count) InterlockedIncrement(met == 2 ? &dev->ws_rel_flight : &dev->ws_rel_value);
             if (units[k].dw_count) batch_has_dw = true;
@@ -2837,7 +2931,7 @@ static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd
     {
         q->submitting = true;
         LeaveCriticalSection(&dev->sched_lock);
-        xs_cq_submit_units(q, units, k);
+        xs_cq_submit_units(q, units, k, stage_seq);
         EnterCriticalSection(&dev->sched_lock);
         q->submitting = false;
     }
@@ -2845,7 +2939,7 @@ static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd
     for (i = k; i < n; ++i)
     {
         if (!units[i].recording) continue;
-        if (!xs_cq_hold_unit(q, &units[i], defer))
+        if (!xs_cq_hold_unit(q, &units[i], defer, stage_seq))
         {
             hold_failed = true;
             break;
@@ -2856,7 +2950,7 @@ static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd
         LeaveCriticalSection(&dev->sched_lock);
         if (defer) EnterCriticalSection(&dev->submit_lock);
         for (; i < n; ++i)
-            if (units[i].recording) xs_cq_submit_units(q, &units[i], 1);
+            if (units[i].recording) xs_cq_submit_units(q, &units[i], 1, stage_seq);
         xs_sched_pump(dev, 0, NULL, false);
         LeaveCriticalSection(&dev->submit_lock);
         if (units != stack_units) HeapFree(GetProcessHeap(), 0, units);
@@ -2897,6 +2991,7 @@ static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd
 static void WINAPI xs_cq_ExecuteCommandLists(struct xs_cmd_queue *q, UINT count, struct xs_cmd_list *const *lists)
 {
     LONG64 ft0 = xs_ft_now();
+    UINT64 stage_seq = 0;
     /* a submission ends the validity of staged snapshots of title memory (see xs_stage_va_to_transient_ring) */
     if (q->dev) InterlockedIncrement(&q->dev->stage_epoch);
     /* Mirror slots of title memory are brought up to date here, where the title hands the lists over, and not where
@@ -2905,8 +3000,8 @@ static void WINAPI xs_cq_ExecuteCommandLists(struct xs_cmd_queue *q, UINT count,
      * this moment on the console GPU could read the memory. */
     if (q->dev && lists) xs_cl_resync_tables(q->dev, lists, count);
     if (q->dev && lists) xs_stage_refresh_snapshots(q->dev, lists, count);
-    if (q->dev && lists) xs_stage_sync_lists(q->dev, lists, count);
-    xs_cq_exec_ordered(q, count, lists);
+    if (q->dev && lists) stage_seq = xs_stage_sync_lists(q->dev, lists, count);
+    xs_cq_exec_ordered(q, count, lists, stage_seq);
     if (xs_exec_prof_enabled())
     {
         UINT qt = (UINT)q->m_Type <= 3u ? (UINT)q->m_Type : 5u;
@@ -3759,6 +3854,22 @@ done:
     xs_cq_Release(q);
 }
 
+/* Limit frames in flight on the host queue so a brief GPU slip cannot stack two full frames
+ * simultaneously and trigger overlapping-frame upload/GPU hazards.
+ * Default 1: wait for F - 1 after presenting F (0.0ms when CPU wall > GPU time; preserves full
+ * 1-frame CPU/GPU pipelining). Set XS_MAX_INFLIGHT=0 to disable. */
+static UINT xs_max_inflight(void)
+{
+    static int val = -1;
+    if (val < 0)
+    {
+        const char *e = XS_GETENV("XS_MAX_INFLIGHT");
+        val = e ? atoi(e) : 1;
+        if (val < 0) val = 0;
+    }
+    return (UINT)val;
+}
+
 static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
         const D3D12XBOX_PRESENT_PLANE_PARAMETERS *planes, const D3D12XBOX_PRESENT_PARAMETERS *params)
 {
@@ -3772,6 +3883,7 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
     UINT bb_idx;
     ID3D12Resource *bb;
     UINT sync_interval;
+    UINT64 presented_val = 0;
     bool direct_present;
     HRESULT hr = S_OK;
 
@@ -3865,6 +3977,7 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
         if (SUCCEEDED(hr = present_source(q->swapchain, sync_interval, src->host_res, src->current_state)))
         {
             mark_present_source_locked(q, slot, src);
+            presented_val = slot->fence_value;
             TRACE("Presented source directly for frame %I64u.\n", q->present_count);
             goto done;
         }
@@ -3887,11 +4000,18 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
         hr = IDXGISwapChain3_Present(q->swapchain, sync_interval, 0);
         xs_ft_add(XS_FT_PRESENT_SWAP, swap_t0);
         mark_present_source_locked(q, slot, src);
+        presented_val = slot->fence_value;
         AcquireSRWLockExclusive(&q->dev->dump_present_lock);
         q->dev->present_queue = q;
         ReleaseSRWLockExclusive(&q->dev->dump_present_lock);
     }
 done:
+    if (presented_val)
+    {
+        UINT max_inflight = xs_max_inflight();
+        if (max_inflight && presented_val > max_inflight)
+            wait_queue_fence(q->present_fence, presented_val - max_inflight, q->present_event);
+    }
     LeaveCriticalSection(&q->sc_lock);
 
     if (q->present_count <= 5 || (q->present_count % 120) == 0)

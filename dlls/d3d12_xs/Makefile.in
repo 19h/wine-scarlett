@@ -7,6 +7,7 @@ SOURCES = \
 	d3d12_xs.c \
 	descriptor.c \
 	device.c \
+	hud.c \
 	queue.c \
 	resource.c \
 	rootsig.c \

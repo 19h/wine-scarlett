@@ -46,6 +46,13 @@ static struct mem_cache_entry *g_buckets[MEM_CACHE_BUCKETS];
 static WCHAR                  g_cache_dir[MAX_PATH];
 static bool                   g_cache_dir_ready;
 
+volatile LONG   xs_shader_stat_mem_hits;
+volatile LONG   xs_shader_stat_disk_hits;
+volatile LONG   xs_shader_stat_translated;
+volatile LONG   xs_shader_stat_failed;
+volatile LONG   xs_shader_stat_unhandled;
+volatile LONG64 xs_shader_stat_spv_bytes;
+
 static void ensure_cache_init(void)
 {
     if (InterlockedCompareExchange(&g_cache_init, 1, 0) == 0)
@@ -659,11 +666,14 @@ bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_
     reuse = !diagnostic && !xs_shader_report_mode() && !xs_shader_strict_mode();
     if (reuse && cache_mem_lookup(h0, h1, spirv_out, spirv_size_out))
     {
+        __atomic_fetch_add(&xs_shader_stat_mem_hits, 1, __ATOMIC_RELAXED);
         TRACE("Shader mem-cache HIT %016I64x%016I64x (%Iu B)\n", h0, h1, *spirv_size_out);
         return true;
     }
     if (reuse && cache_disk_lookup(h0, h1, spirv_out, spirv_size_out))
     {
+        __atomic_fetch_add(&xs_shader_stat_disk_hits, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&xs_shader_stat_spv_bytes, (LONG64)*spirv_size_out, __ATOMIC_RELAXED);
         TRACE("Shader disk-cache HIT %016I64x%016I64x (%Iu B)\n", h0, h1, *spirv_size_out);
         cache_mem_store(h0, h1, *spirv_out, *spirv_size_out);
         return true;
@@ -671,6 +681,7 @@ bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_
 
     if (!xs_dxbc_parse_fssm(bytecode, size, stage, &prog))
     {
+        __atomic_fetch_add(&xs_shader_stat_failed, 1, __ATOMIC_RELAXED);
         WARN("Failed to parse Scarlett shader container (stage=%u, size=%Iu)\n", stage, size);
         return false;
     }
@@ -689,11 +700,16 @@ bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_
 
     if (!xs_spirv_compile_fssm_probe(&prog, rs, a8_rt_mask, probe, &res))
     {
+        __atomic_fetch_add(&xs_shader_stat_failed, 1, __ATOMIC_RELAXED);
         WARN("FSSM -> SPIR-V compile failed (stage=%u)\n", prog.stage);
         xs_fssm_free(&prog);
         return false;
     }
     xs_fssm_free(&prog);
+    __atomic_fetch_add(&xs_shader_stat_translated, 1, __ATOMIC_RELAXED);
+    if (res.unhandled_total)
+        __atomic_fetch_add(&xs_shader_stat_unhandled, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&xs_shader_stat_spv_bytes, (LONG64)((SIZE_T)res.word_count * sizeof(UINT32)), __ATOMIC_RELAXED);
 
     if (info)
     {
@@ -761,6 +777,8 @@ bool xs_shader_compile_compute_batch(const void *bytecode, SIZE_T size, const st
         if (xyz) h1 ^= 0xb60c3392e17a453full;
         if (cache_disk_lookup(h0, h1, spirv_out, spirv_size_out))
         {
+            __atomic_fetch_add(&xs_shader_stat_disk_hits, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&xs_shader_stat_spv_bytes, (LONG64)*spirv_size_out, __ATOMIC_RELAXED);
             xs_fssm_free(&program);
             TRACE("Compute batch shader disk-cache HIT %016I64x%016I64x (%Iu B)\n", h0, h1, *spirv_size_out);
             return true;
@@ -771,11 +789,14 @@ bool xs_shader_compile_compute_batch(const void *bytecode, SIZE_T size, const st
     xs_fssm_free(&program);
     if (!ok)
     {
+        __atomic_fetch_add(&xs_shader_stat_failed, 1, __ATOMIC_RELAXED);
         HeapFree(GetProcessHeap(), 0, result.words);
         return false;
     }
     *spirv_out = result.words;
     *spirv_size_out = (SIZE_T)result.word_count * sizeof(UINT32);
+    __atomic_fetch_add(&xs_shader_stat_translated, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&xs_shader_stat_spv_bytes, (LONG64)*spirv_size_out, __ATOMIC_RELAXED);
     if (reuse) cache_disk_store(h0, h1, *spirv_out, *spirv_size_out);
     return true;
 }
@@ -858,6 +879,8 @@ bool xs_shader_compile_mesh_batch(const void *bytecode, SIZE_T size, enum xs_hw_
             if (((const UINT32 *)cached)[2] == WINE_D3D12_SCARLETT_SPIRV_GENERATOR
                     && xs_indirect_stage_read_only(cached, bytes, batch->addresses))
             {
+                __atomic_fetch_add(&xs_shader_stat_disk_hits, 1, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&xs_shader_stat_spv_bytes, (LONG64)bytes, __ATOMIC_RELAXED);
                 TRACE("Mesh batch shader disk-cache HIT %016I64x%016I64x (stage %u, addresses %u, %Iu B)\n",
                         h0, h1, stage, batch->addresses, bytes);
                 *spirv_out = cached;
@@ -879,6 +902,8 @@ bool xs_shader_compile_mesh_batch(const void *bytecode, SIZE_T size, enum xs_hw_
         HeapFree(GetProcessHeap(), 0, result.words);
         return false;
     }
+    __atomic_fetch_add(&xs_shader_stat_translated, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&xs_shader_stat_spv_bytes, (LONG64)bytes, __ATOMIC_RELAXED);
     if (reuse)
     {
         cache_disk_store(h0, h1, result.words, bytes);

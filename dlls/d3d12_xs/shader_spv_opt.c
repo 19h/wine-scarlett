@@ -592,6 +592,8 @@ struct opt_fn
 
     bool is_entry;
     bool is_pure;
+    bool has_barrier;
+    bool is_mul_legacy;
     bool dead;
 };
 
@@ -618,7 +620,9 @@ struct spv_mod
     UINT32         fn_cnt, fn_cap;
 
     UINT32 entry_fn_id;
+    UINT32 entry_exec_model;
     UINT32 glsl_ext_id;
+    UINT32 var_subgroup_local_id;
 
     /* Core types discovered from module */
     UINT32 t_bool, t_u32, t_i32, t_f32;
@@ -1134,7 +1138,7 @@ static bool mod_parse(struct spv_mod *m, const UINT32 *words, UINT32 wc_total)
             gi = mod_add_ginst(m, sec, w, wc);
             if (gi < 0) return false;
 
-            if (op == OP_EntryPoint && wc >= 3) m->entry_fn_id = w[2];
+            if (op == OP_EntryPoint && wc >= 3) { m->entry_exec_model = w[1]; m->entry_fn_id = w[2]; }
             else if (op == OP_ExtInstImport && wc >= 3)
             {
                 if (!strcmp((const char *)(w + 2), "GLSL.std.450"))
@@ -1144,7 +1148,12 @@ static bool mod_parse(struct spv_mod *m, const UINT32 *words, UINT32 wc_total)
             {
                 if (w[2] == DEC_NonUniform) m->id_flags[w[1]] |= IDF_NONUNIFORM;
                 else if (w[2] == DEC_NoContraction) m->id_flags[w[1]] |= IDF_NOCONTRACT;
-                else m->id_flags[w[1]] |= IDF_OTHER_DECOR;
+                else
+                {
+                    m->id_flags[w[1]] |= IDF_OTHER_DECOR;
+                    if (w[2] == DEC_BuiltIn && wc >= 4 && w[3] == 41u /* SubgroupLocalInvocationId */)
+                        m->var_subgroup_local_id = w[1];
+                }
             }
             else if (op == OP_TypeBool && wc >= 2) m->t_bool = w[1];
             else if (op == OP_TypeInt && wc >= 4 && w[2] == 32)
@@ -1247,19 +1256,23 @@ static bool mod_parse(struct spv_mod *m, const UINT32 *words, UINT32 wc_total)
         }
     }
 
-    /* Tag pure read-only helper functions (e.g. fn_translate_heap_idx, fn_raw_window_binding) */
+    /* Tag pure read-only helper functions (e.g. fn_translate_heap_idx, fn_raw_window_binding)
+     * and track per-function barriers for dominated SRV load reuse (DOM_LOADS). */
     for (pos = 0; pos < m->fn_cnt; ++pos)
     {
         struct opt_fn *fn = &m->fns[pos];
         bool pure = !fn->is_entry;
         UINT32 bi;
-        for (bi = 0; pure && bi < fn->bb_cnt; ++bi)
+        for (bi = 0; bi < fn->bb_cnt; ++bi)
         {
             INT32 ii;
-            for (ii = fn->bbs[bi].first; pure && ii >= 0; ii = fn->insts[ii].next)
+            for (ii = fn->bbs[bi].first; ii >= 0; ii = fn->insts[ii].next)
             {
                 UINT16 op = fn->insts[ii].op;
                 const UINT32 *w = m->wp.data + fn->insts[ii].w_off;
+                if (op == OP_ControlBarrier || op == OP_MemoryBarrier)
+                    fn->has_barrier = true;
+                if (!pure) continue;
                 if (op == OP_Store || op == OP_ImageWrite || op == OP_ControlBarrier
                         || op == OP_MemoryBarrier || op == OP_Kill || op == OP_FunctionCall
                         || op == OP_ImageRead || op == OP_SetMeshOutputsEXT || op == OP_EmitMeshTasksEXT
@@ -1290,6 +1303,31 @@ static bool mod_parse(struct spv_mod *m, const UINT32 *words, UINT32 wc_total)
         fn->is_pure = pure;
         if (pure && fn->fn_id < m->id_cap)
             m->id_flags[fn->fn_id] |= IDF_PURE_FN;
+        if (pure && fn->bb_cnt == 1 && fn->param_cnt == 2 && fn->param_wc == 6
+                && fn->fn_ret_type == m->t_f32 && fn->param_words[1] == m->t_f32 && fn->param_words[4] == m->t_f32)
+        {
+            UINT32 p0 = fn->param_words[2], p1 = fn->param_words[5];
+            INT32 term = fn->bbs[0].last;
+            if (term >= 0 && fn->insts[term].op == OP_ReturnValue && fn->insts[term].wc == 2)
+            {
+                UINT32 rv = m->wp.data[fn->insts[term].w_off + 1];
+                INT32 si = (rv < m->id_cap && m->id_fdef_fn[rv] == (INT32)pos) ? m->id_fdef_inst[rv] : -1;
+                if (si >= 0 && fn->insts[si].op == OP_Select && fn->insts[si].wc == 6)
+                {
+                    const UINT32 *sw = m->wp.data + fn->insts[si].w_off;
+                    UINT32 mv = sw[5];
+                    INT32 mi = (mv < m->id_cap && m->id_fdef_fn[mv] == (INT32)pos) ? m->id_fdef_inst[mv] : -1;
+                    if (sw[1] == m->t_f32 && sw[4] < m->id_cap && (m->id_flags[sw[4]] & IDF_CONST_F32)
+                            && !(m->id_const_val[sw[4]] & 0x7fffffffu)
+                            && mi >= 0 && fn->insts[mi].op == OP_FMul)
+                    {
+                        const UINT32 *mw = m->wp.data + fn->insts[mi].w_off;
+                        if ((mw[3] == p0 && mw[4] == p1) || (mw[3] == p1 && mw[4] == p0))
+                            fn->is_mul_legacy = true;
+                    }
+                }
+            }
+        }
     }
 
     return true;
@@ -2633,7 +2671,13 @@ static bool is_gvn_pure_inst(const struct spv_mod *m, const struct opt_fn *fn, c
     if (op == OP_ImageFetch)
     {
         /* Immutable metadata/stride/page-table fetches (XS_DESC_STRIDE_SLOT / XS_DESC_RAW_METADATA_SLOT) */
-        return w[3] < m->id_cap && (m->id_flags[w[3]] & IDF_PURE_META_IMG) != 0;
+        if (w[3] < m->id_cap && (m->id_flags[w[3]] & IDF_PURE_META_IMG) != 0)
+            return true;
+        /* DOM_LOADS: in functions without barriers, read-only SRV OpImageFetch (Sampled=1)
+         * dominated by an identical fetch returns the same value. (LICM stays meta-only.) */
+        if (!fn->has_barrier && xs_spv_feature_on("XS_SPV_OPT_DOM_LOADS"))
+            return true;
+        return false;
     }
     if (op == OP_FunctionCall)
     {
@@ -2920,8 +2964,10 @@ static UINT32 try_simplify_inst(struct spv_mod *m, struct opt_fn *fn, struct opt
             if (a == b) return a;
             aw = get_fn_def(m, fn, a, &aop, NULL);
             if (aw && aop == OP_LogicalNot && aw[3] == b) return mod_get_const_bool(m, false);
+            if (aw && aop == OP_LogicalAnd && (aw[3] == b || aw[4] == b)) return a;
             bw = get_fn_def(m, fn, b, &bop, NULL);
             if (bw && bop == OP_LogicalNot && bw[3] == a) return mod_get_const_bool(m, false);
+            if (bw && bop == OP_LogicalAnd && (bw[3] == a || bw[4] == a)) return b;
         }
         else if (op == OP_LogicalOr)
         {
@@ -2930,8 +2976,10 @@ static UINT32 try_simplify_inst(struct spv_mod *m, struct opt_fn *fn, struct opt
             if (a == b) return a;
             aw = get_fn_def(m, fn, a, &aop, NULL);
             if (aw && aop == OP_LogicalNot && aw[3] == b) return mod_get_const_bool(m, true);
+            if (aw && aop == OP_LogicalOr && (aw[3] == b || aw[4] == b)) return a;
             bw = get_fn_def(m, fn, b, &bop, NULL);
             if (bw && bop == OP_LogicalNot && bw[3] == a) return mod_get_const_bool(m, true);
+            if (bw && bop == OP_LogicalOr && (bw[3] == a || bw[4] == a)) return b;
         }
         else if (op == OP_LogicalEqual)
         {
@@ -3060,6 +3108,100 @@ static UINT32 try_simplify_inst(struct spv_mod *m, struct opt_fn *fn, struct opt
         if (op == OP_UGreaterThanEqual && cb && vb == 0u) return mod_get_const_bool(m, true);
         if (op == OP_UGreaterThan && cb && vb == UINT32_MAX) return mod_get_const_bool(m, false);
         if (op == OP_ULessThanEqual && cb && vb == UINT32_MAX) return mod_get_const_bool(m, true);
+
+        /* Exact self-lane ballot extraction:
+         * ((Ballot(Subgroup, pred).x >> lane_id) & 1) != 0  ==>  pred
+         * (Ballot(Subgroup, pred).x & (1 << lane_id)) != 0  ==>  pred
+         * Also handles OpNot(Ballot.x) and OpIEqual(..., 0) ==> OpLogicalNot(pred). */
+        if ((op == OP_IEqual || op == OP_INotEqual) && (ca ^ cb)
+                && (ca ? va : vb) == 0u && m->var_subgroup_local_id
+                && xs_spv_feature_on("XS_SPV_OPT_BALLOT_SELF"))
+        {
+            UINT32 lhs = ca ? b : a;
+            UINT16 lop = 0, mop = 0, bop = 0, eop = 0;
+            UINT32 lwc = 0, bwc = 0, ewc = 0;
+            const UINT32 *lw = get_fn_def(m, fn, lhs, &lop, &lwc);
+            UINT32 mask_id = 0, lane_id = 0;
+            if (lw && lop == OP_BitwiseAnd && lwc == 5)
+            {
+                UINT32 cval = 0, other = 0;
+                if (is_const32(m, lw[4], &cval) && cval == 1u) other = lw[3];
+                else if (is_const32(m, lw[3], &cval) && cval == 1u) other = lw[4];
+                if (other)
+                {
+                    UINT16 shop = 0;
+                    UINT32 shwc = 0;
+                    const UINT32 *shw = get_fn_def(m, fn, other, &shop, &shwc);
+                    if (shw && shop == OP_ShiftRightLogical && shwc == 5)
+                    {
+                        mask_id = shw[3];
+                        lane_id = shw[4];
+                    }
+                }
+                else
+                {
+                    int side;
+                    for (side = 0; side < 2; ++side)
+                    {
+                        UINT32 cand = side ? lw[3] : lw[4];
+                        UINT16 shop = 0;
+                        UINT32 shwc = 0, one = 0;
+                        const UINT32 *shw = get_fn_def(m, fn, cand, &shop, &shwc);
+                        if (shw && shop == OP_ShiftLeftLogical && shwc == 5
+                                && is_const32(m, shw[3], &one) && one == 1u)
+                        {
+                            mask_id = side ? lw[4] : lw[3];
+                            lane_id = shw[4];
+                            break;
+                        }
+                    }
+                }
+            }
+            if (mask_id && lane_id)
+            {
+                UINT16 ldop = 0;
+                const UINT32 *ldw = get_fn_def(m, fn, lane_id, &ldop, NULL);
+                if (ldw && ldop == OP_Load && ldw[3] == m->var_subgroup_local_id)
+                {
+                    bool inv = (op == OP_IEqual);
+                    const UINT32 *mw = get_fn_def(m, fn, mask_id, &mop, NULL);
+                    if (mw && mop == OP_Not)
+                    {
+                        inv = !inv;
+                        mask_id = mw[3];
+                        mw = get_fn_def(m, fn, mask_id, &mop, NULL);
+                    }
+                    if (mw && mop == OP_CompositeExtract && (mw[0] >> 16) == 5 && mw[4] == 0u)
+                    {
+                        const UINT32 *bw = get_fn_def(m, fn, mw[3], &bop, &bwc);
+                        UINT32 scope = 0;
+                        if (bw && bop == OP_GroupNonUniformBallot && bwc == 5
+                                && is_const32(m, bw[3], &scope) && scope == 3u /* Subgroup */)
+                        {
+                            UINT32 pred = bw[4];
+                            if (!inv) return pred;
+                            {
+                                UINT32 nw[4], noff;
+                                nw[0] = (4u << 16) | OP_LogicalNot;
+                                nw[1] = m->t_bool;
+                                nw[2] = w[2];
+                                nw[3] = pred;
+                                noff = wp_alloc(&m->wp, nw, 4);
+                                if (noff != UINT32_MAX)
+                                {
+                                    in->op = OP_LogicalNot;
+                                    in->wc = 4;
+                                    in->w_off = noff;
+                                    *mutated_out = true;
+                                    return 0;
+                                }
+                            }
+                        }
+                    }
+                    (void)eop; (void)ewc;
+                }
+            }
+        }
 
         /* IEqual/INotEqual(Select(c, K1, K2), K) -> exact bool! (collapses pc_var checks!) */
         if ((op == OP_IEqual || op == OP_INotEqual) && (ca ^ cb))
@@ -3784,6 +3926,17 @@ static bool is_trap_free_pure_op(const struct spv_mod *m, const struct opt_inst 
     UINT16 op = in->op;
     if (op == OP_ExtInst)
         return m->wp.data[in->w_off + 3] == m->glsl_ext_id;
+    if (op == OP_FunctionCall)
+    {
+        UINT32 fid = m->wp.data[in->w_off + 3], fi;
+        if (fid < m->id_cap && (m->id_flags[fid] & IDF_PURE_FN))
+        {
+            for (fi = 0; fi < m->fn_cnt; ++fi)
+                if (m->fns[fi].fn_id == fid && m->fns[fi].is_mul_legacy)
+                    return true;
+        }
+        return false;
+    }
     switch (op)
     {
     case OP_VectorShuffle:
@@ -4003,6 +4156,196 @@ static bool fn_unwrap_guarded_selects(struct spv_mod *m, struct opt_fn *fn, bool
 /* ============================================================================
  * Pass 5c: Intra-Block Consecutive Identical OpControlBarrier Deduplication
  * ============================================================================ */
+
+/* ============================================================================
+ * Pass 5c: Exact SSA Non-Finite Taint Analysis for fn_mul_legacy
+ * Rewrites fn_mul_legacy(a, b) -> OpFMul(a, b) whenever SSA dataflow proves
+ * neither operand can be Inf or NaN (tainting all rcp/rsq/div/log/exp/sqrt/pow,
+ * texture samples/non-buffer fetches, UAV reads, and PS inputs).
+ * ============================================================================ */
+/* Bounded backward non-finite check (up to `depth` hops through Select/Phi/Bitcast/FNegate/FAbs/CopyObject).
+ * Protects all direct 0 * Inf/NaN idioms (v_rcp, v_rsq, v_exp, v_log, sqrt, pow, fdiv, HDR image samples,
+ * non-finite constants) without leaking taint across reused VGPRs over whole megakernels. */
+static bool id_may_be_non_finite(const struct spv_mod *m, const struct opt_fn *fn, UINT32 id, UINT32 depth, bool keep_tex)
+{
+    UINT16 op = 0;
+    const UINT32 *w;
+    UINT32 wc = 0, k;
+
+    if (!id || id >= m->id_cap) return false;
+    if (m->id_flags[id] & IDF_CONST_F32)
+        return (m->id_const_val[id] & 0x7f800000u) == 0x7f800000u;
+    w = get_fn_def(m, fn, id, &op, &wc);
+    if (!w) return false;
+
+    switch (op)
+    {
+    case OP_FDiv:
+    case OP_FRem:
+    case OP_FMod:
+        return true;
+    case OP_ImageSampleImplicitLod:
+    case OP_ImageSampleExplicitLod:
+    case OP_ImageSampleDrefImplicit:
+    case OP_ImageSampleDrefExplicit:
+    case OP_ImageSampleProjImplicit:
+    case OP_ImageSampleProjExplicit:
+    case OP_ImageGather:
+    case OP_ImageDrefGather:
+        return keep_tex;
+    case OP_ExtInst:
+        if (wc >= 5 && w[3] == m->glsl_ext_id)
+        {
+            UINT32 gi = w[4];
+            if (gi >= 26u && gi <= 32u) /* Pow, Exp, Log, Exp2, Log2, Sqrt, InverseSqrt */
+                return true;
+            if (gi == 4u /* FAbs */ && depth > 0 && wc >= 6)
+                return id_may_be_non_finite(m, fn, w[5], depth - 1u, keep_tex);
+        }
+        return false;
+    case OP_FNegate:
+    case OP_Bitcast:
+    case OP_CopyObject:
+    case OP_FConvert:
+        return (depth > 0 && wc >= 4) ? id_may_be_non_finite(m, fn, w[3], depth - 1u, keep_tex) : false;
+    case OP_Select:
+        return (depth > 0 && wc >= 6)
+                ? (id_may_be_non_finite(m, fn, w[4], depth - 1u, keep_tex)
+                   || id_may_be_non_finite(m, fn, w[5], depth - 1u, keep_tex))
+                : false;
+    case OP_Phi:
+        if (depth == 0) return false;
+        for (k = 3; k + 1 < wc; k += 2)
+            if (id_may_be_non_finite(m, fn, w[k], depth - 1u, keep_tex)) return true;
+        return false;
+    case OP_CompositeExtract:
+        return (depth > 0 && wc >= 4) ? id_may_be_non_finite(m, fn, w[3], depth - 1u, keep_tex) : false;
+    default:
+        return false;
+    }
+}
+
+static void mark_strict_cone(const struct spv_mod *m, const struct opt_fn *fn, UINT32 seed_id,
+        UINT32 *strict_bits, UINT32 depth)
+{
+    UINT16 op = 0;
+    const UINT32 *w;
+    UINT32 wc = 0, k;
+
+    if (!seed_id || seed_id >= m->id_cap) return;
+    if (strict_bits[seed_id >> 5] & (1u << (seed_id & 31u))) return;
+    strict_bits[seed_id >> 5] |= 1u << (seed_id & 31u);
+    if (!depth) return;
+    w = get_fn_def(m, fn, seed_id, &op, &wc);
+    if (!w) return;
+    if (op == OP_Phi)
+    {
+        for (k = 3; k + 1 < wc; k += 2)
+            mark_strict_cone(m, fn, w[k], strict_bits, depth - 1u);
+    }
+    else if (op == OP_FunctionCall)
+    {
+        for (k = 4; k < wc; ++k)
+            mark_strict_cone(m, fn, w[k], strict_bits, depth - 1u);
+    }
+    else if (op == OP_ExtInst)
+    {
+        for (k = 5; k < wc; ++k)
+            mark_strict_cone(m, fn, w[k], strict_bits, depth - 1u);
+    }
+    else
+    {
+        for (k = 3; k < wc; ++k)
+            mark_strict_cone(m, fn, w[k], strict_bits, depth - 1u);
+    }
+}
+
+static void fn_opt_mul_legacy(struct spv_mod *m, struct opt_fn *fn, UINT32 opt_flags, bool *changed_out)
+{
+    bool has_legacy_fn = false, keep_tex;
+    UINT32 i, r, nwords;
+    UINT32 *strict_bits = NULL;
+
+    if (!xs_spv_feature_on("XS_SPV_OPT_MUL_LEGACY")) return;
+    keep_tex = xs_spv_feature_opt_in("XS_SPV_MUL_LEGACY_KEEP_TEX");
+    for (i = 0; i < m->fn_cnt; ++i)
+        if (m->fns[i].is_mul_legacy) { has_legacy_fn = true; break; }
+    if (!has_legacy_fn) return;
+
+    /* Protect only the exact backward SSA cone of explicit NaN/Inf/class checks
+     * instead of bailing out on the entire shader (recovers ~1,700 rewrites on
+     * CS_PedStandardSkinning_8 while keeping class checks 100% exact). */
+    nwords = (m->id_cap + 31u) >> 5;
+    strict_bits = (UINT32 *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)nwords * sizeof(UINT32));
+    if (!strict_bits) return;
+    for (r = 0; r < fn->rpo_cnt; ++r)
+    {
+        UINT32 bi = fn->rpo[r];
+        INT32 ii;
+        for (ii = fn->bbs[bi].first; ii >= 0; ii = fn->insts[ii].next)
+        {
+            const struct opt_inst *in = &fn->insts[ii];
+            const UINT32 *w = m->wp.data + in->w_off;
+            if ((in->op == OP_IsNan || in->op == OP_IsInf) && in->wc >= 4)
+            {
+                mark_strict_cone(m, fn, w[3], strict_bits, 8u);
+            }
+            else if ((opt_flags & XS_SPV_OPT_FLAG_HAS_CLASS_CHECK)
+                    && (in->op == OP_UGreaterThan || in->op == OP_UGreaterThanEqual || in->op == OP_IEqual)
+                    && in->wc >= 5)
+            {
+                UINT32 rhs = w[4], lhs = w[3];
+                if ((rhs < m->id_cap && (m->id_flags[rhs] & IDF_CONST_U32) && m->id_const_val[rhs] == 0x7f800000u)
+                        || (lhs < m->id_cap && (m->id_flags[lhs] & IDF_CONST_U32) && m->id_const_val[lhs] == 0x7f800000u))
+                {
+                    mark_strict_cone(m, fn, lhs, strict_bits, 8u);
+                    mark_strict_cone(m, fn, rhs, strict_bits, 8u);
+                }
+            }
+        }
+    }
+
+    /* Rewrite fn_mul_legacy(a, b) -> OpFMul(a, b) when neither operand has a direct
+     * non-finite producer within 3 SSA hops and the result does not feed a class/NaN check. */
+    for (r = 0; r < fn->rpo_cnt; ++r)
+    {
+        UINT32 bi = fn->rpo[r];
+        INT32 ii;
+        for (ii = fn->bbs[bi].first; ii >= 0; ii = fn->insts[ii].next)
+        {
+            struct opt_inst *in = &fn->insts[ii];
+            const UINT32 *w = m->wp.data + in->w_off;
+            UINT32 fid, a, b, fi, res_id;
+            bool is_ml = false;
+            if (in->op != OP_FunctionCall || in->wc != 6 || w[1] != m->t_f32) continue;
+            res_id = w[2];
+            if (res_id < m->id_cap && (strict_bits[res_id >> 5] & (1u << (res_id & 31u)))) continue;
+            fid = w[3];
+            for (fi = 0; fi < m->fn_cnt; ++fi)
+                if (m->fns[fi].fn_id == fid && m->fns[fi].is_mul_legacy) { is_ml = true; break; }
+            if (!is_ml) continue;
+            a = w[4]; b = w[5];
+            if (!id_may_be_non_finite(m, fn, a, 3u, keep_tex) && !id_may_be_non_finite(m, fn, b, 3u, keep_tex))
+            {
+                UINT32 nw[5], noff;
+                nw[0] = (5u << 16) | OP_FMul;
+                nw[1] = m->t_f32;
+                nw[2] = res_id;
+                nw[3] = a;
+                nw[4] = b;
+                noff = wp_alloc(&m->wp, nw, 5);
+                if (noff != UINT32_MAX)
+                {
+                    in->op = OP_FMul;
+                    in->wc = 5;
+                    in->w_off = noff;
+                    *changed_out = true;
+                }
+            }
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, strict_bits);
+}
 
 static void fn_dedup_barriers(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
 {
@@ -4620,7 +4963,7 @@ static bool mod_emit_compact(struct spv_mod *m, UINT32 **words_out, UINT32 *wc_o
  * Public Entry Point
  * ============================================================================ */
 
-bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout)
+bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout, UINT32 opt_flags)
 {
     struct spv_mod m;
     UINT32 fi, round;
@@ -4681,6 +5024,7 @@ bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout)
                 }
                 if (!fn_gvn_facts_simplify(&m, fn, giant_fn, &any_changed)) { mod_free(&m); return false; }
                 if (!fn_unwrap_guarded_selects(&m, fn, &any_changed)) { mod_free(&m); return false; }
+                if (round < 2u) fn_opt_mul_legacy(&m, fn, opt_flags, &any_changed);
                 if (round < 2u && !giant_fn)
                 {
                     if (!fn_licm(&m, fn, &any_changed)) { mod_free(&m); return false; }

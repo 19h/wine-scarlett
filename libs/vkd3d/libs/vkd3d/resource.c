@@ -1157,7 +1157,10 @@ static HRESULT vkd3d_create_image(struct d3d12_device *device,
     image_info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
         image_info.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+    if ((desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+            || (image_info.tiling == VK_IMAGE_TILING_OPTIMAL
+                && (format->vk_format == VK_FORMAT_D32_SFLOAT
+                    || format->vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT)))
         image_info.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     if ((desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
             && !(format->vk_aspect_mask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)))

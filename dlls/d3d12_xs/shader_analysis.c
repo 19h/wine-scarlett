@@ -1138,14 +1138,16 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
                         s_mask_set_var(sv, in->dst, !prog->wave32, cf_div || !cs_mask_mode);
                         break;
                     case GFX10_ENC_VOP1:
-                        if (in->op == 0x02u) /* v_readfirstlane_b32: waterfall/partial-EXEC lane0 broadcast is varying across lanes */
-                            s_mask_set_var(sv, in->dst - GFX10_OP_VGPR0, false, true);
+                        if (in->op == 0x02u) /* v_readfirstlane_b32: uniform under full-wave uniform CF, varying under partial EXEC / waterfall */
+                            s_mask_set_var(sv, in->dst - GFX10_OP_VGPR0, false,
+                                    cf_div || !(out->inst_flags[i] & XS_INST_EXEC_ALL));
                         break;
                     case GFX10_ENC_VOP3:
                         if (in->op < 0x100u)
                             s_mask_set_var(sv, in->dst, !prog->wave32, cf_div || !cs_mask_mode);
-                        else if (in->op == 0x182u) /* v_readfirstlane_b32: waterfall/partial-EXEC lane0 broadcast is varying across lanes */
-                            s_mask_set_var(sv, in->dst >= GFX10_OP_VGPR0 ? in->dst - GFX10_OP_VGPR0 : in->dst, false, true);
+                        else if (in->op == 0x182u) /* v_readfirstlane_b32: uniform under full-wave uniform CF, varying under partial EXEC / waterfall */
+                            s_mask_set_var(sv, in->dst >= GFX10_OP_VGPR0 ? in->dst - GFX10_OP_VGPR0 : in->dst, false,
+                                    cf_div || !(out->inst_flags[i] & XS_INST_EXEC_ALL));
                         else if (in->op == 0x360u) /* v_readlane_b32: may restore spilled per-lane desc_idx_var without broadcast */
                             s_mask_set_var(sv, in->dst, false, true);
                         else if (in->op == 0x128u || in->op == 0x129u || in->op == 0x12au || in->op == 0x30fu
@@ -1218,8 +1220,10 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
             for (i = bb_first[b]; i < term_idx; ++i)
             {
                 const struct xs_gfx10_inst *in = &insts[i];
-                if (!cf_div && (in->enc == GFX10_ENC_SMEM || in->enc == GFX10_ENC_MUBUF
-                        || in->enc == GFX10_ENC_MTBUF || in->enc == GFX10_ENC_MIMG))
+                /* An SGPR proved uniform (never written inside a divergent region or loop)
+                 * holds the same value across all active lanes even when read under cf_div. */
+                if (in->enc == GFX10_ENC_SMEM || in->enc == GFX10_ENC_MUBUF
+                        || in->enc == GFX10_ENC_MTBUF || in->enc == GFX10_ENC_MIMG)
                 {
                     bool sb_var = false;
                     UINT32 sb_cnt = (in->enc == GFX10_ENC_MIMG) ? 8u : 4u;
@@ -1322,13 +1326,16 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
                     s_mask_set_var(sv, in->dst, !prog->wave32, cf_div || !cs_mask_mode);
                     break;
                 case GFX10_ENC_VOP1:
-                    if (in->op == 0x02u) s_mask_set_var(sv, in->dst - GFX10_OP_VGPR0, false, true);
+                    if (in->op == 0x02u)
+                        s_mask_set_var(sv, in->dst - GFX10_OP_VGPR0, false,
+                                cf_div || !(out->inst_flags[i] & XS_INST_EXEC_ALL));
                     break;
                 case GFX10_ENC_VOP3:
                     if (in->op < 0x100u)
                         s_mask_set_var(sv, in->dst, !prog->wave32, cf_div || !cs_mask_mode);
                     else if (in->op == 0x182u)
-                        s_mask_set_var(sv, in->dst >= GFX10_OP_VGPR0 ? in->dst - GFX10_OP_VGPR0 : in->dst, false, true);
+                        s_mask_set_var(sv, in->dst >= GFX10_OP_VGPR0 ? in->dst - GFX10_OP_VGPR0 : in->dst, false,
+                                cf_div || !(out->inst_flags[i] & XS_INST_EXEC_ALL));
                     else if (in->op == 0x360u)
                         s_mask_set_var(sv, in->dst, false, true);
                     else if (in->op == 0x128u || in->op == 0x129u || in->op == 0x12au || in->op == 0x30fu
@@ -1471,15 +1478,14 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
             out->inst_flags[i] |= XS_INST_MIMG_FLOAT_ONLY;
     }
 
-    /* Scan for workgroup barriers, atomics, sub-dword RMW stores, or explicit glc/slc/dlc or
-     * cache-invalidation ops: only shaders with cross-invocation visibility requirements
-     * need Coherent on UAVs (RDNA2 DXC sets glc/slc/dlc or emits s_barrier/atomics). */
+    /* Scan for atomics, sub-dword RMW stores, or explicit glc/slc/dlc or cache-invalidation ops:
+     * only shaders with explicit cross-invocation UAV visibility requirements need Coherent on UAVs.
+     * s_barrier alone synchronizes LDS workgroup traffic and must not force L1 bypass on all UAVs. */
     out->uav_needs_coherent = false;
     for (i = 0; i < num_insts; ++i)
     {
         const struct xs_gfx10_inst *in = &insts[i];
-        if ((in->enc == GFX10_ENC_SOPP && in->op == 0x0au) /* s_barrier */
-                || (in->enc == GFX10_ENC_MUBUF && (in->glc || ((in->raw[1] >> 22) & 1u)
+        if ((in->enc == GFX10_ENC_MUBUF && (in->glc || ((in->raw[1] >> 22) & 1u)
                         || ((in->raw[0] >> 15) & 1u) /* dlc */
                         || in->op == 0x18u || in->op == 0x19u || in->op == 0x1au || in->op == 0x1bu
                         || in->op == 0x84u || in->op == 0x86u /* sub-dword / d16 RMW store */

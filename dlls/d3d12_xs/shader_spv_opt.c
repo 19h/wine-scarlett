@@ -258,6 +258,7 @@ enum
     DEC_SpecId         = 1,
     DEC_BuiltIn        = 11,
     DEC_Coherent       = 23,
+    DEC_NonWritable    = 24,
     DEC_NoContraction  = 42,
     DEC_NonUniform     = 5300,
 };
@@ -275,6 +276,7 @@ enum
 #define IDF_READONLY_VAR   0x0200u /* Uniform CBV / UniformConstant Sampled==1 / PushConstant / Input */
 #define IDF_PURE_FN        0x0400u /* Helper function with no side effects & only pure/immutable loads */
 #define IDF_SPEC_CONST     0x0800u
+#define IDF_NONWRITABLE_SSBO 0x1000u /* NonWritable StorageBuffer (read-only SRV SSBO) */
 
 /* ============================================================================
  * Instruction Layout Helpers (100% Exact ID vs Literal Classification)
@@ -593,6 +595,7 @@ struct opt_fn
     bool is_entry;
     bool is_pure;
     bool has_barrier;
+    bool has_mem_write;
     bool is_mul_legacy;
     bool dead;
 };
@@ -1148,12 +1151,20 @@ static bool mod_parse(struct spv_mod *m, const UINT32 *words, UINT32 wc_total)
             {
                 if (w[2] == DEC_NonUniform) m->id_flags[w[1]] |= IDF_NONUNIFORM;
                 else if (w[2] == DEC_NoContraction) m->id_flags[w[1]] |= IDF_NOCONTRACT;
+                else if (w[2] == DEC_NonWritable)
+                {
+                    m->id_flags[w[1]] |= IDF_NONWRITABLE_SSBO | IDF_OTHER_DECOR;
+                }
                 else
                 {
                     m->id_flags[w[1]] |= IDF_OTHER_DECOR;
                     if (w[2] == DEC_BuiltIn && wc >= 4 && w[3] == 41u /* SubgroupLocalInvocationId */)
                         m->var_subgroup_local_id = w[1];
                 }
+            }
+            else if (op == OP_MemberDecorate && wc >= 4 && w[1] < m->id_cap)
+            {
+                if (w[3] == DEC_NonWritable) m->id_flags[w[1]] |= IDF_NONWRITABLE_SSBO;
             }
             else if (op == OP_TypeBool && wc >= 2) m->t_bool = w[1];
             else if (op == OP_TypeInt && wc >= 4 && w[2] == 32)
@@ -1221,6 +1232,24 @@ static bool mod_parse(struct spv_mod *m, const UINT32 *words, UINT32 wc_total)
             UINT32 sc = w[3], vid = w[2];
             if (sc == SC_PushConstant || sc == SC_Input || sc == SC_Uniform || sc == SC_UniformConstant)
                 m->id_flags[vid] |= IDF_READONLY_VAR;
+            else if (sc == SC_StorageBuffer && vid < m->id_cap)
+            {
+                bool nw = (m->id_flags[vid] & IDF_NONWRITABLE_SSBO) != 0;
+                UINT32 pt = w[1];
+                if (!nw && pt < m->id_cap && m->id_gdef[pt] >= 0)
+                {
+                    const UINT32 *pw = m->wp.data + m->ginsts[m->id_gdef[pt]].w_off;
+                    UINT32 elem = (m->ginsts[m->id_gdef[pt]].op == OP_TypePointer && m->ginsts[m->id_gdef[pt]].wc >= 4) ? pw[3] : 0;
+                    if (elem < m->id_cap && (m->id_flags[elem] & IDF_NONWRITABLE_SSBO)) nw = true;
+                    else if (elem < m->id_cap && m->id_gdef[elem] >= 0)
+                    {
+                        const UINT32 *ew = m->wp.data + m->ginsts[m->id_gdef[elem]].w_off;
+                        UINT32 inner = (m->ginsts[m->id_gdef[elem]].op == OP_TypeRuntimeArray && m->ginsts[m->id_gdef[elem]].wc >= 3) ? ew[2] : 0;
+                        if (inner < m->id_cap && (m->id_flags[inner] & IDF_NONWRITABLE_SSBO)) nw = true;
+                    }
+                }
+                if (nw) m->id_flags[vid] |= IDF_NONWRITABLE_SSBO;
+            }
         }
     }
 
@@ -1272,6 +1301,29 @@ static bool mod_parse(struct spv_mod *m, const UINT32 *words, UINT32 wc_total)
                 const UINT32 *w = m->wp.data + fn->insts[ii].w_off;
                 if (op == OP_ControlBarrier || op == OP_MemoryBarrier)
                     fn->has_barrier = true;
+                if (op == OP_ImageWrite)
+                    fn->has_mem_write = true;
+                else if (op == OP_Store || (op >= OP_AtomicStore && op <= OP_AtomicXor))
+                {
+                    UINT32 ptr = (op == OP_Store || op == OP_AtomicStore) ? w[1] : w[3];
+                    UINT32 base = ptr;
+                    INT32 pfn = (ptr < m->id_cap) ? m->id_fdef_fn[ptr] : -1;
+                    INT32 pii = (ptr < m->id_cap) ? m->id_fdef_inst[ptr] : -1;
+                    if (pfn == (INT32)pos && pii >= 0 && fn->insts[pii].op == OP_AccessChain)
+                        base = m->wp.data[fn->insts[pii].w_off + 3];
+                    if (base < m->id_cap && m->id_gdef[base] >= 0)
+                    {
+                        const struct opt_ginst *bg = &m->ginsts[m->id_gdef[base]];
+                        if (bg->op == OP_Variable && bg->wc >= 4)
+                        {
+                            UINT32 bsc = m->wp.data[bg->w_off + 3];
+                            if (bsc == SC_StorageBuffer || bsc == SC_PhysicalStorageBuffer || bsc == SC_Image)
+                                fn->has_mem_write = true;
+                        }
+                    }
+                    else if (op >= OP_AtomicStore && op <= OP_AtomicXor)
+                        fn->has_mem_write = true;
+                }
                 if (!pure) continue;
                 if (op == OP_Store || op == OP_ImageWrite || op == OP_ControlBarrier
                         || op == OP_MemoryBarrier || op == OP_Kill || op == OP_FunctionCall
@@ -2666,7 +2718,8 @@ static bool is_gvn_pure_inst(const struct spv_mod *m, const struct opt_fn *fn, c
         const UINT32 *pw = get_fn_def(m, fn, ptr, &pop, NULL);
         if (pw && pop == OP_AccessChain) base = pw[3];
         /* Immutable PushConstant, Input, Uniform (CBV), or UniformConstant (descriptor handle) */
-        return base < m->id_cap && (m->id_flags[base] & IDF_READONLY_VAR) != 0;
+        return base < m->id_cap && ((m->id_flags[base] & IDF_READONLY_VAR) != 0
+                || ((m->id_flags[base] & IDF_NONWRITABLE_SSBO) != 0 && !fn->has_mem_write));
     }
     if (op == OP_ImageFetch)
     {
@@ -3799,7 +3852,8 @@ static bool is_licm_safe_inst(const struct spv_mod *m, const struct opt_fn *fn,
         UINT16 pop = 0;
         const UINT32 *pw = get_fn_def(m, fn, ptr, &pop, NULL);
         if (pw && pop == OP_AccessChain) base = pw[3];
-        if (!(base < m->id_cap && (m->id_flags[base] & IDF_READONLY_VAR))) return false;
+        if (!(base < m->id_cap && ((m->id_flags[base] & IDF_READONLY_VAR) != 0
+                || ((m->id_flags[base] & IDF_NONWRITABLE_SSBO) != 0 && !fn->has_mem_write)))) return false;
         /* Only hoist memory loads from blocks executed unconditionally per loop entry,
          * OR PushConstant/Input loads which are always valid */
         if (!unconditional_in_loop)
@@ -4963,6 +5017,85 @@ static bool mod_emit_compact(struct spv_mod *m, UINT32 **words_out, UINT32 *wc_o
  * Public Entry Point
  * ============================================================================ */
 
+/* Strip redundant NonUniform decorations revealed by mem2reg/const-fold:
+ * 1. OpAccessChain whose index operands are all compile-time constants (IDF_CONST_U32)
+ * 2. OpLoad whose pointer is an OpAccessChain without IDF_NONUNIFORM
+ * 3. OpSampledImage whose Image and Sampler operands both lack IDF_NONUNIFORM
+ * Clearing IDF_NONUNIFORM also unblocks fn_licm hoisting of uniform descriptor loads. */
+static void mod_strip_const_nonuniform(struct spv_mod *m, bool *changed_out)
+{
+    UINT32 fi, bi, gi;
+    bool cleared_any = false;
+
+    for (fi = 0; fi < m->fn_cnt; ++fi)
+    {
+        struct opt_fn *fn = &m->fns[fi];
+        if (fn->dead) continue;
+        for (bi = 0; bi < fn->rpo_cnt; ++bi)
+        {
+            INT32 ii;
+            for (ii = fn->bbs[fn->rpo[bi]].first; ii >= 0; ii = fn->insts[ii].next)
+            {
+                struct opt_inst *in = &fn->insts[ii];
+                UINT32 *w = m->wp.data + in->w_off;
+                UINT16 op = in->op;
+                UINT32 rid;
+                if (op != OP_AccessChain && op != OP_Load && op != OP_SampledImage) continue;
+                rid = w[2];
+                if (rid >= m->id_cap || !(m->id_flags[rid] & IDF_NONUNIFORM)) continue;
+                if (op == OP_AccessChain)
+                {
+                    UINT32 k;
+                    bool all_const = (in->wc >= 5u);
+                    for (k = 4u; k < in->wc; ++k)
+                    {
+                        if (w[k] >= m->id_cap || !(m->id_flags[w[k]] & IDF_CONST_U32))
+                        {
+                            all_const = false;
+                            break;
+                        }
+                    }
+                    if (all_const)
+                    {
+                        m->id_flags[rid] &= ~IDF_NONUNIFORM;
+                        cleared_any = true;
+                    }
+                }
+                else if (op == OP_Load && in->wc >= 4u && w[3] < m->id_cap)
+                {
+                    UINT32 ptr_id = w[3];
+                    INT32 pfn = m->id_fdef_fn[ptr_id], pii = m->id_fdef_inst[ptr_id];
+                    if (pfn == (INT32)fi && pii >= 0 && fn->insts[pii].op == OP_AccessChain
+                            && !(m->id_flags[ptr_id] & IDF_NONUNIFORM))
+                    {
+                        m->id_flags[rid] &= ~IDF_NONUNIFORM;
+                        cleared_any = true;
+                    }
+                }
+                else if (op == OP_SampledImage && in->wc >= 5u && w[3] < m->id_cap && w[4] < m->id_cap)
+                {
+                    if (!(m->id_flags[w[3]] & IDF_NONUNIFORM) && !(m->id_flags[w[4]] & IDF_NONUNIFORM))
+                    {
+                        m->id_flags[rid] &= ~IDF_NONUNIFORM;
+                        cleared_any = true;
+                    }
+                }
+            }
+        }
+    }
+    if (!cleared_any) return;
+    for (gi = 0; gi < m->ginst_cnt; ++gi)
+    {
+        struct opt_ginst *g = &m->ginsts[gi];
+        const UINT32 *w;
+        if (g->dead || g->sec != 1 || g->op != OP_Decorate || g->wc < 3u) continue;
+        w = m->wp.data + g->w_off;
+        if (w[2] == DEC_NonUniform && w[1] < m->id_cap && !(m->id_flags[w[1]] & IDF_NONUNIFORM))
+            g->dead = true;
+    }
+    if (changed_out) *changed_out = true;
+}
+
 bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout, UINT32 opt_flags)
 {
     struct spv_mod m;
@@ -5025,6 +5158,7 @@ bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout, UINT32 op
                 if (!fn_gvn_facts_simplify(&m, fn, giant_fn, &any_changed)) { mod_free(&m); return false; }
                 if (!fn_unwrap_guarded_selects(&m, fn, &any_changed)) { mod_free(&m); return false; }
                 if (round < 2u) fn_opt_mul_legacy(&m, fn, opt_flags, &any_changed);
+                if (round < 2u) mod_strip_const_nonuniform(&m, &any_changed);
                 if (round < 2u && !giant_fn)
                 {
                     if (!fn_licm(&m, fn, &any_changed)) { mod_free(&m); return false; }

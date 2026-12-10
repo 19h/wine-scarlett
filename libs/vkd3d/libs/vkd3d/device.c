@@ -160,6 +160,7 @@ static HRESULT vkd3d_create_vk_descriptor_heap_layout(struct d3d12_device *devic
         VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
         VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
     };
 
     if (device->vk_info.EXT_mutable_descriptor_type
@@ -194,7 +195,8 @@ static HRESULT vkd3d_create_vk_descriptor_heap_layout(struct d3d12_device *devic
 
     if (binding.descriptorType == VK_DESCRIPTOR_TYPE_MUTABLE_EXT)
     {
-        type_list.descriptorTypeCount = ARRAY_SIZE(descriptor_types);
+        type_list.descriptorTypeCount = device->vk_info.scarlett_ssbo_srv
+                ? ARRAY_SIZE(descriptor_types) : ARRAY_SIZE(descriptor_types) - 1;
         type_list.pDescriptorTypes = descriptor_types;
         mutable_info.sType = VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT;
         mutable_info.pNext = NULL;
@@ -2218,10 +2220,12 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
     descriptor_indexing->shaderInputAttachmentArrayDynamicIndexing = VK_FALSE;
     descriptor_indexing->shaderInputAttachmentArrayNonUniformIndexing = VK_FALSE;
 
-    /* We do not use storage buffers currently. */
-    features->shaderStorageBufferArrayDynamicIndexing = VK_FALSE;
-    descriptor_indexing->shaderStorageBufferArrayNonUniformIndexing = VK_FALSE;
-    descriptor_indexing->descriptorBindingStorageBufferUpdateAfterBind = VK_FALSE;
+    if (!vulkan_info->EXT_mutable_descriptor_type)
+    {
+        features->shaderStorageBufferArrayDynamicIndexing = VK_FALSE;
+        descriptor_indexing->shaderStorageBufferArrayNonUniformIndexing = VK_FALSE;
+        descriptor_indexing->descriptorBindingStorageBufferUpdateAfterBind = VK_FALSE;
+    }
 
     if (vulkan_info->EXT_descriptor_indexing && descriptor_indexing
             && (descriptor_indexing->descriptorBindingUniformBufferUpdateAfterBind
@@ -2236,6 +2240,17 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
     }
     vulkan_info->scarlett_robust_texel_reads = vulkan_info->EXT_robustness2
             && physical_device_info->robustness2_features.robustBufferAccess2;
+    vulkan_info->scarlett_ssbo_srv = vulkan_info->EXT_mutable_descriptor_type
+            && vulkan_info->scarlett_robust_texel_reads
+            && features->shaderStorageBufferArrayDynamicIndexing
+            && descriptor_indexing->shaderStorageBufferArrayNonUniformIndexing
+            && descriptor_indexing->descriptorBindingStorageBufferUpdateAfterBind
+            && physical_device_info->descriptor_indexing_properties.maxDescriptorSetUpdateAfterBindStorageBuffers
+                    >= VKD3D_MAX_DESCRIPTOR_SET_CBVS_SRVS_UAVS
+            && physical_device_info->descriptor_indexing_properties.maxPerStageDescriptorUpdateAfterBindStorageBuffers
+                    >= VKD3D_MAX_DESCRIPTOR_SET_CBVS_SRVS_UAVS
+            && vulkan_info->device_limits.minStorageBufferOffsetAlignment <= 16
+            && vulkan_info->device_limits.maxStorageBufferRange >= 0x40000000u;
 
     /* Select descriptor heap implementation. Forcing virtual heaps may be useful if
      * a client allocates descriptor heaps too large for the Vulkan device, or the
@@ -3358,8 +3373,10 @@ static void device_init_descriptor_pool_sizes(struct d3d12_device *device)
 
 static void vkd3d_desc_object_cache_init(struct vkd3d_desc_object_cache *cache, size_t size)
 {
+    static uint64_t s_next_cache_id;
     memset(cache, 0, sizeof(*cache));
     cache->size = size;
+    cache->id = __atomic_add_fetch(&s_next_cache_id, 1, __ATOMIC_RELAXED);
 }
 
 static void vkd3d_desc_object_cache_cleanup(struct vkd3d_desc_object_cache *cache)
@@ -7075,6 +7092,11 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
 
     vkd3d_desc_object_cache_init(&device->view_desc_cache, sizeof(struct vkd3d_view));
     vkd3d_desc_object_cache_init(&device->cbuffer_desc_cache, sizeof(struct vkd3d_cbuffer_desc));
+    if (getenv("WINE_SYNC_PROF"))
+        ERR("VKD3D_LOCKS dev=%p bv_cache=%p view_cache=%p cb_cache=%p worker=%p wake=%p blocked=%p xfer=%p\n",
+                device, &device->buffer_view_cache_mutex, &device->view_desc_cache,
+                &device->cbuffer_desc_cache, &device->worker_mutex, &device->worker_wake_mutex,
+                &device->blocked_queues_mutex, &device->transfer_pool_mutex);
 
     device_init_descriptor_pool_sizes(device);
 
@@ -7169,10 +7191,12 @@ void vkd3d_begin_descriptor_write_batch(ID3D12Device *device, struct vkd3d_descr
 
 static void d3d12_device_wake_descriptor_worker(struct d3d12_device *device)
 {
+    if (__atomic_load_n(&device->worker_pending, __ATOMIC_ACQUIRE))
+        return;
     vkd3d_mutex_lock(&device->worker_wake_mutex);
     if (!device->worker_pending)
     {
-        device->worker_pending = true;
+        __atomic_store_n(&device->worker_pending, true, __ATOMIC_RELEASE);
         vkd3d_cond_signal(&device->worker_cond);
     }
     vkd3d_mutex_unlock(&device->worker_wake_mutex);

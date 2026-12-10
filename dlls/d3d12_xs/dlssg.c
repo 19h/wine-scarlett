@@ -41,6 +41,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
 #define SL_DLSSG_MODE_OFF 0u
 #define SL_DLSSG_MODE_ON  1u
+#define SL_DLSSG_FLAG_RETAIN_RESOURCES_WHEN_OFF (1u << 3)
 
 #define SL_REFLEX_MODE_OFF         0u
 #define SL_REFLEX_MODE_LOW_LATENCY 1u
@@ -263,8 +264,17 @@ static const struct sl_struct_type SL_GUID_DLSSG_OPTIONS  = { 0xfac5f1cb, 0x2dfd
 static const struct sl_struct_type SL_GUID_DLSSG_STATE    = { 0xcc8ac8e1, 0xa179, 0x44f5, { 0x97, 0xfa, 0xe7, 0x41, 0x12, 0xf9, 0xbc, 0x61 } };
 static const struct sl_struct_type SL_GUID_REFLEX_OPTIONS = { 0xf03af81a, 0x6d0b, 0x4902, { 0xa6, 0x51, 0xc4, 0x96, 0x5e, 0x21, 0x54, 0x34 } };
 
-#define XS_DLSSG_SLOTS 3u
+#define XS_DLSSG_POOL_SLOTS 6u
+#define XS_DLSSG_FIFO_CAP   8u
 #define XS_DLSSG_READABLE_STATE (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+
+enum xs_dlssg_slot_state
+{
+    XS_DLSSG_SLOT_FREE      = 0,
+    XS_DLSSG_SLOT_RECORDED  = 1,
+    XS_DLSSG_SLOT_SUBMITTED = 2,
+    XS_DLSSG_SLOT_PRESENTED = 3,
+};
 
 struct xs_dlssg_snap_tex
 {
@@ -276,16 +286,27 @@ struct xs_dlssg_snap_tex
     D3D12_RESOURCE_FLAGS flags;
 };
 
-struct xs_dlssg_slot
+struct xs_dlssg_mv_slot
 {
     struct xs_dlssg_snap_tex depth;
     struct xs_dlssg_snap_tex mvec;
+    UINT8  state;
+    UINT32 present_frame;
+    ID3D12Fence *sl_fence;
+    UINT64 sl_fence_val;
+    ID3D12Fence *pr_fence;
+    UINT64 pr_fence_val;
+};
+
+struct xs_dlssg_hl_slot
+{
     struct xs_dlssg_snap_tex hudless;
-    bool   has_depth;
-    bool   has_mvec;
-    bool   has_hudless;
-    ID3D12Fence *input_fence;
-    UINT64 input_fence_val;
+    UINT8  state;
+    UINT32 present_frame;
+    ID3D12Fence *sl_fence;
+    UINT64 sl_fence_val;
+    ID3D12Fence *pr_fence;
+    UINT64 pr_fence_val;
 };
 
 struct xs_dlssg_state
@@ -305,13 +326,26 @@ struct xs_dlssg_state
     float            mv_scale_x;
     float            mv_scale_y;
     UINT32           frame_index;
-    UINT32           write_slot;
-    UINT32           active_present_slot;
+    UINT32           mv_cursor;
+    UINT32           hl_cursor;
+    INT8             active_mv_slot;
+    INT8             active_hl_slot;
+    UINT32           missed_mv_frames;
+    INT8             mv_fifo[XS_DLSSG_FIFO_CAP];
+    UINT32           mv_fifo_head;
+    UINT32           mv_fifo_count;
+    INT8             hl_fifo[XS_DLSSG_FIFO_CAP];
+    UINT32           hl_fifo_head;
+    UINT32           hl_fifo_count;
     void            *cur_token;
     LONG64           last_present_qpc;
     LONG64           qpc_freq;
     UINT64           stat_presented_total;
     UINT64           stat_real_frames;
+    UINT64           stat_mv_miss;
+    UINT64           stat_hl_miss;
+    UINT64           stat_pool_full;
+    UINT64           stat_fifo_drop;
     UINT32           last_status;
     UINT32           last_presented;
     bool             reflex_configured;
@@ -321,7 +355,8 @@ struct xs_dlssg_state
     ID3D12CommandQueue *sl_queue;
     HANDLE              fence_event;
 
-    struct xs_dlssg_slot slots[XS_DLSSG_SLOTS];
+    struct xs_dlssg_mv_slot mv_pool[XS_DLSSG_POOL_SLOTS];
+    struct xs_dlssg_hl_slot hl_pool[XS_DLSSG_POOL_SLOTS];
 
     /* Resolved Streamline entry points */
     pfn_slInit               slInit;
@@ -459,6 +494,8 @@ struct xs_dlssg_state *xs_dlssg_pre_device_init(void)
     s = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*s));
     if (!s) return NULL;
     InitializeCriticalSection(&s->lock);
+    s->active_mv_slot = -1;
+    s->active_hl_slot = -1;
     s->requested_gen = xs_dlssg_parse_requested_gen();
     s->debug = (env = XS_GETENV("XS_DLSSG_DEBUG")) && strcmp(env, "0");
     s->depth_inverted = !((env = XS_GETENV("XS_DLSSG_DEPTH_INV")) && !strcmp(env, "0"));
@@ -696,11 +733,11 @@ void xs_dlssg_shutdown(struct xs_device *dev)
         struct sl_viewport_handle vp = { { NULL, SL_GUID_VIEWPORT, 1 }, 0 };
         s->slFreeResources(SL_FEATURE_DLSS_G, &vp);
     }
-    for (i = 0; i < XS_DLSSG_SLOTS; ++i)
+    for (i = 0; i < XS_DLSSG_POOL_SLOTS; ++i)
     {
-        xs_dlssg_release_snap_tex(&s->slots[i].depth);
-        xs_dlssg_release_snap_tex(&s->slots[i].mvec);
-        xs_dlssg_release_snap_tex(&s->slots[i].hudless);
+        xs_dlssg_release_snap_tex(&s->mv_pool[i].depth);
+        xs_dlssg_release_snap_tex(&s->mv_pool[i].mvec);
+        xs_dlssg_release_snap_tex(&s->hl_pool[i].hudless);
     }
     if (s->sl_queue)
     {
@@ -978,16 +1015,132 @@ static void xs_dlssg_copy_subresource0(ID3D12GraphicsCommandList6 *cl,
     ID3D12GraphicsCommandList6_ResourceBarrier(cl, nb, b);
 }
 
+static bool xs_dlssg_fences_done(ID3D12Fence *sl_fence, UINT64 sl_val,
+        ID3D12Fence *pr_fence, UINT64 pr_val, UINT32 cur_frame, UINT32 present_frame)
+{
+    if (sl_fence && sl_val)
+    {
+        if (ID3D12Fence_GetCompletedValue(sl_fence) < sl_val)
+            return false;
+    }
+    if (pr_fence && pr_val)
+    {
+        if (ID3D12Fence_GetCompletedValue(pr_fence) < pr_val)
+            return false;
+    }
+    /* Keep at least 2 presented frames of separation when fences are absent/already signaled */
+    if (!sl_fence && !pr_fence && (cur_frame - present_frame) < 3u)
+        return false;
+    return true;
+}
+
+static void xs_dlssg_reclaim_locked(struct xs_dlssg_state *s)
+{
+    UINT i;
+    for (i = 0; i < XS_DLSSG_POOL_SLOTS; ++i)
+    {
+        struct xs_dlssg_mv_slot *m = &s->mv_pool[i];
+        if (m->state == XS_DLSSG_SLOT_PRESENTED
+                && xs_dlssg_fences_done(m->sl_fence, m->sl_fence_val, m->pr_fence, m->pr_fence_val,
+                        s->frame_index, m->present_frame))
+        {
+            m->sl_fence = NULL;
+            m->sl_fence_val = 0;
+            m->pr_fence = NULL;
+            m->pr_fence_val = 0;
+            m->state = XS_DLSSG_SLOT_FREE;
+        }
+        if (s->hl_pool[i].state == XS_DLSSG_SLOT_PRESENTED
+                && xs_dlssg_fences_done(s->hl_pool[i].sl_fence, s->hl_pool[i].sl_fence_val,
+                        s->hl_pool[i].pr_fence, s->hl_pool[i].pr_fence_val,
+                        s->frame_index, s->hl_pool[i].present_frame))
+        {
+            s->hl_pool[i].sl_fence = NULL;
+            s->hl_pool[i].sl_fence_val = 0;
+            s->hl_pool[i].pr_fence = NULL;
+            s->hl_pool[i].pr_fence_val = 0;
+            s->hl_pool[i].state = XS_DLSSG_SLOT_FREE;
+        }
+    }
+}
+
+static INT8 xs_dlssg_alloc_mv_slot_locked(struct xs_dlssg_state *s)
+{
+    UINT i;
+    xs_dlssg_reclaim_locked(s);
+    for (i = 0; i < XS_DLSSG_POOL_SLOTS; ++i)
+    {
+        UINT idx = (s->mv_cursor + i) % XS_DLSSG_POOL_SLOTS;
+        if (s->mv_pool[idx].state == XS_DLSSG_SLOT_FREE)
+        {
+            s->mv_cursor = (idx + 1u) % XS_DLSSG_POOL_SLOTS;
+            s->mv_pool[idx].state = XS_DLSSG_SLOT_RECORDED;
+            return (INT8)idx;
+        }
+    }
+    s->stat_pool_full++;
+    return -1;
+}
+
+static INT8 xs_dlssg_alloc_hl_slot_locked(struct xs_dlssg_state *s)
+{
+    UINT i;
+    xs_dlssg_reclaim_locked(s);
+    for (i = 0; i < XS_DLSSG_POOL_SLOTS; ++i)
+    {
+        UINT idx = (s->hl_cursor + i) % XS_DLSSG_POOL_SLOTS;
+        if (s->hl_pool[idx].state == XS_DLSSG_SLOT_FREE)
+        {
+            s->hl_cursor = (idx + 1u) % XS_DLSSG_POOL_SLOTS;
+            s->hl_pool[idx].state = XS_DLSSG_SLOT_RECORDED;
+            return (INT8)idx;
+        }
+    }
+    s->stat_pool_full++;
+    return -1;
+}
+
+static void xs_dlssg_fifo_push(INT8 *fifo, UINT32 *head, UINT32 *count, INT8 idx,
+        struct xs_dlssg_state *s, bool is_mv)
+{
+    /* Bound queued captures to 3 frames so loading/unpresented frames cannot build stale lag */
+    while (*count >= 3u)
+    {
+        INT8 old = fifo[*head];
+        *head = (*head + 1u) % XS_DLSSG_FIFO_CAP;
+        (*count)--;
+        if (old >= 0 && (UINT)old < XS_DLSSG_POOL_SLOTS)
+        {
+            if (is_mv) s->mv_pool[old].state = XS_DLSSG_SLOT_FREE;
+            else       s->hl_pool[old].state = XS_DLSSG_SLOT_FREE;
+        }
+        s->stat_fifo_drop++;
+    }
+    fifo[(*head + *count) % XS_DLSSG_FIFO_CAP] = idx;
+    (*count)++;
+}
+
+static INT8 xs_dlssg_fifo_pop(INT8 *fifo, UINT32 *head, UINT32 *count)
+{
+    INT8 idx;
+    if (!*count) return -1;
+    idx = fifo[*head];
+    *head = (*head + 1u) % XS_DLSSG_FIFO_CAP;
+    (*count)--;
+    return idx;
+}
+
 void xs_dlssg_on_mv_dispatch(struct xs_cmd_list *cl)
 {
     struct xs_dlssg_state *s;
     struct xs_desc_heap *h;
     struct xs_resource *depth_res = NULL, *mvec_res = NULL;
     UINT32 base;
-    struct xs_dlssg_slot *slot;
+    INT8 idx;
+    struct xs_dlssg_mv_slot *slot;
     static LONG dbg_logged;
 
-    if (!cl || !cl->dev || !cl->dev->dlssg || !cl->host_cl)
+    if (!cl || !cl->dev || !cl->dev->dlssg || !cl->host_cl || !cl->host_recording)
         return;
     s = cl->dev->dlssg;
     if (!s->active)
@@ -1008,7 +1161,18 @@ void xs_dlssg_on_mv_dispatch(struct xs_cmd_list *cl)
         return;
 
     EnterCriticalSection(&s->lock);
-    slot = &s->slots[s->write_slot];
+    idx = cl->host_recording->dlssg_mv_slot;
+    if (idx < 0 || (UINT)idx >= XS_DLSSG_POOL_SLOTS || s->mv_pool[idx].state != XS_DLSSG_SLOT_RECORDED)
+    {
+        idx = xs_dlssg_alloc_mv_slot_locked(s);
+        if (idx < 0)
+        {
+            LeaveCriticalSection(&s->lock);
+            return;
+        }
+        cl->host_recording->dlssg_mv_slot = idx;
+    }
+    slot = &s->mv_pool[idx];
     if (xs_dlssg_ensure_snap_tex_locked(s, &slot->depth, depth_res->host_res)
             && xs_dlssg_ensure_snap_tex_locked(s, &slot->mvec, mvec_res->host_res))
     {
@@ -1016,14 +1180,17 @@ void xs_dlssg_on_mv_dispatch(struct xs_cmd_list *cl)
                 depth_res->current_state);
         xs_dlssg_copy_subresource0(cl->host_cl, slot->mvec.native_res, mvec_res->host_res,
                 mvec_res->current_state);
-        slot->has_depth = true;
-        slot->has_mvec = true;
 
         if (s->debug && InterlockedIncrement(&dbg_logged) <= 5)
-            WARN("XS_DLSSG: captured MV/Depth slot=%u depth=%ux%u(fmt=%u st=%#x) mv=%ux%u(fmt=%u st=%#x)\n",
-                    s->write_slot, slot->depth.width, slot->depth.height, (UINT)slot->depth.format,
+            WARN("XS_DLSSG: captured MV/Depth slot=%d depth=%ux%u(fmt=%u st=%#x) mv=%ux%u(fmt=%u st=%#x)\n",
+                    (int)idx, slot->depth.width, slot->depth.height, (UINT)slot->depth.format,
                     (UINT)depth_res->current_state, slot->mvec.width, slot->mvec.height,
                     (UINT)slot->mvec.format, (UINT)mvec_res->current_state);
+    }
+    else
+    {
+        slot->state = XS_DLSSG_SLOT_FREE;
+        cl->host_recording->dlssg_mv_slot = -1;
     }
     LeaveCriticalSection(&s->lock);
 }
@@ -1032,10 +1199,11 @@ void xs_dlssg_on_hudless_draw(struct xs_cmd_list *cl)
 {
     struct xs_dlssg_state *s;
     struct xs_resource *rt0;
-    struct xs_dlssg_slot *slot;
+    INT8 idx;
+    struct xs_dlssg_hl_slot *slot;
     static LONG dbg_logged;
 
-    if (!cl || !cl->dev || !cl->dev->dlssg || !cl->host_cl)
+    if (!cl || !cl->dev || !cl->dev->dlssg || !cl->host_cl || !cl->host_recording)
         return;
     s = cl->dev->dlssg;
     if (!s->active)
@@ -1047,25 +1215,146 @@ void xs_dlssg_on_hudless_draw(struct xs_cmd_list *cl)
         return;
 
     EnterCriticalSection(&s->lock);
-    slot = &s->slots[s->write_slot];
+    idx = cl->host_recording->dlssg_hl_slot;
+    if (idx < 0 || (UINT)idx >= XS_DLSSG_POOL_SLOTS || s->hl_pool[idx].state != XS_DLSSG_SLOT_RECORDED)
+    {
+        idx = xs_dlssg_alloc_hl_slot_locked(s);
+        if (idx < 0)
+        {
+            LeaveCriticalSection(&s->lock);
+            return;
+        }
+        cl->host_recording->dlssg_hl_slot = idx;
+    }
+    slot = &s->hl_pool[idx];
     if (xs_dlssg_ensure_snap_tex_locked(s, &slot->hudless, rt0->host_res))
     {
         /* rt0 is currently bound as RTV on cl->host_cl -> state is RENDER_TARGET */
         xs_dlssg_copy_subresource0(cl->host_cl, slot->hudless.native_res, rt0->host_res,
                 D3D12_RESOURCE_STATE_RENDER_TARGET);
-        slot->has_hudless = true;
         if (s->debug && InterlockedIncrement(&dbg_logged) <= 5)
-            WARN("XS_DLSSG: captured HUDLess slot=%u %ux%u(fmt=%u)\n",
-                    s->write_slot, slot->hudless.width, slot->hudless.height, (UINT)slot->hudless.format);
+            WARN("XS_DLSSG: captured HUDLess slot=%d %ux%u(fmt=%u)\n",
+                    (int)idx, slot->hudless.width, slot->hudless.height, (UINT)slot->hudless.format);
+    }
+    else
+    {
+        slot->state = XS_DLSSG_SLOT_FREE;
+        cl->host_recording->dlssg_hl_slot = -1;
     }
     LeaveCriticalSection(&s->lock);
+}
+
+void xs_dlssg_on_recording_submitted(struct xs_device *dev, struct xs_host_list *rec)
+{
+    struct xs_dlssg_state *s;
+    INT8 mv_idx, hl_idx;
+
+    if (!dev || !dev->dlssg || !rec)
+        return;
+    if (rec->dlssg_mv_slot < 0 && rec->dlssg_hl_slot < 0)
+        return;
+    s = dev->dlssg;
+    if (!s->active)
+        return;
+
+    EnterCriticalSection(&s->lock);
+    mv_idx = rec->dlssg_mv_slot;
+    hl_idx = rec->dlssg_hl_slot;
+    rec->dlssg_mv_slot = -1;
+    rec->dlssg_hl_slot = -1;
+
+    if (mv_idx >= 0 && (UINT)mv_idx < XS_DLSSG_POOL_SLOTS && s->mv_pool[mv_idx].state == XS_DLSSG_SLOT_RECORDED)
+    {
+        s->mv_pool[mv_idx].state = XS_DLSSG_SLOT_SUBMITTED;
+        xs_dlssg_fifo_push(s->mv_fifo, &s->mv_fifo_head, &s->mv_fifo_count, mv_idx, s, true);
+    }
+    if (hl_idx >= 0 && (UINT)hl_idx < XS_DLSSG_POOL_SLOTS && s->hl_pool[hl_idx].state == XS_DLSSG_SLOT_RECORDED)
+    {
+        s->hl_pool[hl_idx].state = XS_DLSSG_SLOT_SUBMITTED;
+        xs_dlssg_fifo_push(s->hl_fifo, &s->hl_fifo_head, &s->hl_fifo_count, hl_idx, s, false);
+    }
+    LeaveCriticalSection(&s->lock);
+}
+
+void xs_dlssg_on_recording_reset(struct xs_device *dev, struct xs_host_list *rec)
+{
+    struct xs_dlssg_state *s;
+    INT8 mv_idx, hl_idx;
+
+    if (!dev || !dev->dlssg || !rec)
+        return;
+    if (rec->dlssg_mv_slot < 0 && rec->dlssg_hl_slot < 0)
+        return;
+    s = dev->dlssg;
+
+    EnterCriticalSection(&s->lock);
+    mv_idx = rec->dlssg_mv_slot;
+    hl_idx = rec->dlssg_hl_slot;
+    rec->dlssg_mv_slot = -1;
+    rec->dlssg_hl_slot = -1;
+
+    if (mv_idx >= 0 && (UINT)mv_idx < XS_DLSSG_POOL_SLOTS && s->mv_pool[mv_idx].state == XS_DLSSG_SLOT_RECORDED)
+        s->mv_pool[mv_idx].state = XS_DLSSG_SLOT_FREE;
+    if (hl_idx >= 0 && (UINT)hl_idx < XS_DLSSG_POOL_SLOTS && s->hl_pool[hl_idx].state == XS_DLSSG_SLOT_RECORDED)
+        s->hl_pool[hl_idx].state = XS_DLSSG_SLOT_FREE;
+    LeaveCriticalSection(&s->lock);
+}
+
+static void xs_dlssg_fill_sl_resource(struct sl_resource *r, const struct xs_dlssg_snap_tex *t)
+{
+    r->base.structType = SL_GUID_RESOURCE;
+    r->base.structVersion = 1;
+    r->type = SL_RES_TEX2D;
+    r->native = t->sl_res;
+    r->state = XS_DLSSG_READABLE_STATE;
+    r->width = t->width;
+    r->height = t->height;
+    r->nativeFormat = (UINT32)t->format;
+    r->mipLevels = 1;
+    r->arrayLayers = 1;
+    r->flags = (UINT32)t->flags;
+}
+
+static void xs_dlssg_build_projection(float view_to_clip[16], float clip_to_view[16],
+        float near_z, float far_z, float fov_y, float aspect, bool depth_inverted)
+{
+    float sy = 1.0f / tanf(fov_y * 0.5f);
+    float sx = sy / (aspect > 0.01f ? aspect : (16.0f / 9.0f));
+    float a, b;
+
+    memset(view_to_clip, 0, 16 * sizeof(float));
+    memset(clip_to_view, 0, 16 * sizeof(float));
+    if (depth_inverted)
+    {
+        a = near_z / (far_z - near_z);
+        b = (near_z * far_z) / (far_z - near_z);
+    }
+    else
+    {
+        a = far_z / (near_z - far_z);
+        b = (near_z * far_z) / (near_z - far_z);
+    }
+    /* Row-major RH perspective matching Darner/OceanDrive convention */
+    view_to_clip[0]  = sx;
+    view_to_clip[5]  = sy;
+    view_to_clip[10] = a;
+    view_to_clip[11] = -1.0f;
+    view_to_clip[14] = b;
+
+    clip_to_view[0]  = 1.0f / sx;
+    clip_to_view[5]  = 1.0f / sy;
+    clip_to_view[11] = 1.0f / b;
+    clip_to_view[14] = -1.0f;
+    clip_to_view[15] = a / b;
 }
 
 void xs_dlssg_pre_present(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *present_cl,
         UINT32 color_w, UINT32 color_h, DXGI_FORMAT color_fmt)
 {
     struct xs_dlssg_state *s;
-    struct xs_dlssg_slot *slot, *next_slot;
+    struct xs_dlssg_mv_slot *mv_slot = NULL;
+    struct xs_dlssg_hl_slot *hl_slot = NULL;
+    INT8 mv_idx = -1, hl_idx = -1;
     struct sl_viewport_handle vp;
     struct sl_constants consts;
     struct sl_dlssg_options fg_opts;
@@ -1074,9 +1363,10 @@ void xs_dlssg_pre_present(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *pre
     UINT32 ntags = 0;
     UINT32 frame_id;
     void *token = NULL;
-    bool want_fg, need_reset;
+    bool want_fg, need_reset, in_3d;
     LARGE_INTEGER now;
     double gap_ms = 0.0;
+    float aspect;
     int r;
 
     if (!q || !q->dev || !q->dev->dlssg || !q->dev->dlssg->active)
@@ -1084,27 +1374,58 @@ void xs_dlssg_pre_present(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *pre
     s = q->dev->dlssg;
 
     EnterCriticalSection(&s->lock);
-    s->active_present_slot = s->write_slot;
-    slot = &s->slots[s->active_present_slot];
-    s->write_slot = (s->write_slot + 1u) % XS_DLSSG_SLOTS;
-    next_slot = &s->slots[s->write_slot];
+    xs_dlssg_reclaim_locked(s);
 
-    /* Wait for DLSS-G to finish reading next_slot's previous inputs before title threads overwrite it */
-    if (next_slot->input_fence && next_slot->input_fence_val)
+    in_3d = (q->dev->in_3d_world != 0) && color_w >= 640 && color_h >= 360;
+    if (in_3d)
     {
-        UINT64 done = ID3D12Fence_GetCompletedValue(next_slot->input_fence);
-        if (done < next_slot->input_fence_val && s->fence_event)
+        mv_idx = xs_dlssg_fifo_pop(s->mv_fifo, &s->mv_fifo_head, &s->mv_fifo_count);
+        hl_idx = xs_dlssg_fifo_pop(s->hl_fifo, &s->hl_fifo_head, &s->hl_fifo_count);
+        if (mv_idx >= 0 && (UINT)mv_idx < XS_DLSSG_POOL_SLOTS && s->mv_pool[mv_idx].depth.sl_res
+                && s->mv_pool[mv_idx].mvec.sl_res)
         {
-            if (SUCCEEDED(ID3D12Fence_SetEventOnCompletion(next_slot->input_fence,
-                    next_slot->input_fence_val, s->fence_event)))
-                WaitForSingleObject(s->fence_event, 2000);
+            mv_slot = &s->mv_pool[mv_idx];
+            s->missed_mv_frames = 0;
         }
-        next_slot->input_fence = NULL;
-        next_slot->input_fence_val = 0;
+        else
+        {
+            if (mv_idx >= 0 && (UINT)mv_idx < XS_DLSSG_POOL_SLOTS)
+                s->mv_pool[mv_idx].state = XS_DLSSG_SLOT_FREE;
+            mv_idx = -1;
+            if (s->fg_currently_on) s->stat_mv_miss++;
+        }
+        if (hl_idx >= 0 && (UINT)hl_idx < XS_DLSSG_POOL_SLOTS && s->hl_pool[hl_idx].hudless.sl_res)
+        {
+            hl_slot = &s->hl_pool[hl_idx];
+        }
+        else
+        {
+            if (hl_idx >= 0 && (UINT)hl_idx < XS_DLSSG_POOL_SLOTS)
+                s->hl_pool[hl_idx].state = XS_DLSSG_SLOT_FREE;
+            hl_idx = -1;
+            if (s->fg_currently_on) s->stat_hl_miss++;
+        }
     }
-    next_slot->has_depth = false;
-    next_slot->has_mvec = false;
-    next_slot->has_hudless = false;
+    else
+    {
+        /* Outside 3D (menus/loading): drain any leftover captures cleanly */
+        while (s->mv_fifo_count)
+        {
+            INT8 drop = xs_dlssg_fifo_pop(s->mv_fifo, &s->mv_fifo_head, &s->mv_fifo_count);
+            if (drop >= 0 && (UINT)drop < XS_DLSSG_POOL_SLOTS)
+                s->mv_pool[drop].state = XS_DLSSG_SLOT_FREE;
+        }
+        while (s->hl_fifo_count)
+        {
+            INT8 drop = xs_dlssg_fifo_pop(s->hl_fifo, &s->hl_fifo_head, &s->hl_fifo_count);
+            if (drop >= 0 && (UINT)drop < XS_DLSSG_POOL_SLOTS)
+                s->hl_pool[drop].state = XS_DLSSG_SLOT_FREE;
+        }
+        s->missed_mv_frames = 0;
+    }
+
+    s->active_mv_slot = mv_idx;
+    s->active_hl_slot = hl_idx;
 
     if (!s->reflex_configured)
     {
@@ -1135,29 +1456,45 @@ void xs_dlssg_pre_present(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *pre
         gap_ms = (double)(now.QuadPart - s->last_present_qpc) * 1000.0 / (double)s->qpc_freq;
     s->last_present_qpc = now.QuadPart;
 
-    want_fg = (q->dev->in_3d_world != 0) && slot->has_depth && slot->has_mvec
-            && color_w >= 640 && color_h >= 360;
-    need_reset = (!s->prev_fg_on && want_fg) || (gap_ms > 500.0);
+    /* Hold DLSS-G stably ON across a transient 1-2 frame MV gap inside 3D to avoid
+     * mode=OFF/ON thrashing and Streamline sync/async present mutex skips. */
+    if (in_3d && mv_slot)
+    {
+        want_fg = true;
+    }
+    else if (in_3d && s->fg_currently_on && s->missed_mv_frames < 3u)
+    {
+        s->missed_mv_frames++;
+        want_fg = true;
+    }
+    else
+    {
+        want_fg = false;
+    }
+    need_reset = (!s->prev_fg_on && want_fg) || (gap_ms > 500.0) || (want_fg && !mv_slot);
 
     memset(&vp, 0, sizeof(vp));
     vp.base.structType = SL_GUID_VIEWPORT;
     vp.base.structVersion = 1;
     vp.value = 0;
 
+    aspect = color_h ? ((float)color_w / (float)color_h) : (16.0f / 9.0f);
+
     /* Populate sl::Constants */
     memset(&consts, 0, sizeof(consts));
     consts.base.structType = SL_GUID_CONSTANTS;
     consts.base.structVersion = 2;
-    consts.cameraViewToClip[0] = consts.cameraViewToClip[5] = consts.cameraViewToClip[10] = consts.cameraViewToClip[15] = 1.0f;
-    consts.clipToCameraView[0] = consts.clipToCameraView[5] = consts.clipToCameraView[10] = consts.clipToCameraView[15] = 1.0f;
-    consts.clipToPrevClip[0]   = consts.clipToPrevClip[5]   = consts.clipToPrevClip[10]   = consts.clipToPrevClip[15]   = 1.0f;
-    consts.prevClipToClip[0]   = consts.prevClipToClip[5]   = consts.prevClipToClip[10]   = consts.prevClipToClip[15]   = 1.0f;
+    xs_dlssg_build_projection(consts.cameraViewToClip, consts.clipToCameraView,
+            0.1f, 10000.0f, 1.04719755f, aspect, s->depth_inverted);
+    consts.clipToLensClip[0] = consts.clipToLensClip[5] = consts.clipToLensClip[10] = consts.clipToLensClip[15] = 1.0f;
+    consts.clipToPrevClip[0] = consts.clipToPrevClip[5] = consts.clipToPrevClip[10] = consts.clipToPrevClip[15] = 1.0f;
+    consts.prevClipToClip[0] = consts.prevClipToClip[5] = consts.prevClipToClip[10] = consts.prevClipToClip[15] = 1.0f;
     consts.jitterOffset[0] = 0.0f;
     consts.jitterOffset[1] = 0.0f;
-    if (slot->has_mvec && slot->mvec.width && slot->mvec.height)
+    if (mv_slot && mv_slot->mvec.width && mv_slot->mvec.height)
     {
-        consts.mvecScale[0] = s->mv_scale_x / (float)slot->mvec.width;
-        consts.mvecScale[1] = s->mv_scale_y / (float)slot->mvec.height;
+        consts.mvecScale[0] = s->mv_scale_x / (float)mv_slot->mvec.width;
+        consts.mvecScale[1] = s->mv_scale_y / (float)mv_slot->mvec.height;
     }
     else
     {
@@ -1173,8 +1510,8 @@ void xs_dlssg_pre_present(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *pre
     consts.cameraNear = 0.1f;
     consts.cameraFar = 10000.0f;
     consts.cameraFOV = 1.04719755f;
-    consts.cameraAspectRatio = color_h ? ((float)color_w / (float)color_h) : (16.0f / 9.0f);
-    consts.motionVectorsInvalidValue = -10000.0f;
+    consts.cameraAspectRatio = aspect;
+    consts.motionVectorsInvalidValue = SL_INVALID_FLOAT;
     consts.depthInverted = s->depth_inverted ? SL_BOOL_TRUE : SL_BOOL_FALSE;
     consts.cameraMotionIncluded = SL_BOOL_TRUE;
     consts.motionVectors3D = SL_BOOL_FALSE;
@@ -1195,28 +1532,28 @@ void xs_dlssg_pre_present(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *pre
         fg_opts.base.structVersion = 5;
         fg_opts.mode = want_fg ? SL_DLSSG_MODE_ON : SL_DLSSG_MODE_OFF;
         fg_opts.numFramesToGenerate = s->requested_gen;
+        fg_opts.flags = SL_DLSSG_FLAG_RETAIN_RESOURCES_WHEN_OFF;
         fg_opts.numBackBuffers = ARRAY_SIZE(q->present_slots);
         fg_opts.colorWidth = color_w;
         fg_opts.colorHeight = color_h;
         fg_opts.colorBufferFormat = (UINT32)color_fmt;
-        if (slot->has_depth)
+        if (mv_slot)
         {
-            fg_opts.mvecDepthWidth = slot->depth.width;
-            fg_opts.mvecDepthHeight = slot->depth.height;
-            fg_opts.depthBufferFormat = (UINT32)slot->depth.format;
+            fg_opts.mvecDepthWidth = mv_slot->depth.width;
+            fg_opts.mvecDepthHeight = mv_slot->depth.height;
+            fg_opts.depthBufferFormat = (UINT32)mv_slot->depth.format;
+            fg_opts.mvecBufferFormat = (UINT32)mv_slot->mvec.format;
         }
-        if (slot->has_mvec)
-            fg_opts.mvecBufferFormat = (UINT32)slot->mvec.format;
-        if (slot->has_hudless)
-            fg_opts.hudLessBufferFormat = (UINT32)slot->hudless.format;
+        if (hl_slot)
+            fg_opts.hudLessBufferFormat = (UINT32)hl_slot->hudless.format;
         fg_opts.bReserved15 = SL_BOOL_INVALID;
         fg_opts.enableUserInterfaceRecomposition = SL_BOOL_FALSE;
 
         r = s->slDLSSGSetOptions(&vp, &fg_opts);
         WARN("XS_DLSSG: slDLSSGSetOptions(mode=%s gen=%u color=%ux%u mv=%ux%u hl=%d) -> %d\n",
                 want_fg ? "ON" : "OFF", s->requested_gen, color_w, color_h,
-                slot->has_mvec ? slot->mvec.width : 0u, slot->has_mvec ? slot->mvec.height : 0u,
-                (int)slot->has_hudless, r);
+                mv_slot ? mv_slot->mvec.width : 0u, mv_slot ? mv_slot->mvec.height : 0u,
+                hl_slot ? 1 : 0, r);
         s->fg_currently_on = want_fg;
     }
 
@@ -1225,52 +1562,38 @@ void xs_dlssg_pre_present(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *pre
         memset(sl_res, 0, sizeof(sl_res));
         memset(tags, 0, sizeof(tags));
 
-        if (slot->has_depth && slot->depth.sl_res)
+        if (mv_slot)
         {
-            sl_res[ntags].base.structType = SL_GUID_RESOURCE;
-            sl_res[ntags].base.structVersion = 1;
-            sl_res[ntags].type = SL_RES_TEX2D;
-            sl_res[ntags].native = slot->depth.sl_res;
-            sl_res[ntags].state = XS_DLSSG_READABLE_STATE;
+            xs_dlssg_fill_sl_resource(&sl_res[ntags], &mv_slot->depth);
             tags[ntags].base.structType = SL_GUID_RESOURCE_TAG;
             tags[ntags].base.structVersion = 1;
             tags[ntags].resource = &sl_res[ntags];
             tags[ntags].type = SL_BUF_DEPTH;
             tags[ntags].lifecycle = SL_LIFE_VALID_UNTIL_PRESENT;
-            tags[ntags].extent.width = slot->depth.width;
-            tags[ntags].extent.height = slot->depth.height;
+            tags[ntags].extent.width = mv_slot->depth.width;
+            tags[ntags].extent.height = mv_slot->depth.height;
             ntags++;
-        }
-        if (slot->has_mvec && slot->mvec.sl_res)
-        {
-            sl_res[ntags].base.structType = SL_GUID_RESOURCE;
-            sl_res[ntags].base.structVersion = 1;
-            sl_res[ntags].type = SL_RES_TEX2D;
-            sl_res[ntags].native = slot->mvec.sl_res;
-            sl_res[ntags].state = XS_DLSSG_READABLE_STATE;
+
+            xs_dlssg_fill_sl_resource(&sl_res[ntags], &mv_slot->mvec);
             tags[ntags].base.structType = SL_GUID_RESOURCE_TAG;
             tags[ntags].base.structVersion = 1;
             tags[ntags].resource = &sl_res[ntags];
             tags[ntags].type = SL_BUF_MOTION_VECTORS;
             tags[ntags].lifecycle = SL_LIFE_VALID_UNTIL_PRESENT;
-            tags[ntags].extent.width = slot->mvec.width;
-            tags[ntags].extent.height = slot->mvec.height;
+            tags[ntags].extent.width = mv_slot->mvec.width;
+            tags[ntags].extent.height = mv_slot->mvec.height;
             ntags++;
         }
-        if (slot->has_hudless && slot->hudless.sl_res)
+        if (hl_slot)
         {
-            sl_res[ntags].base.structType = SL_GUID_RESOURCE;
-            sl_res[ntags].base.structVersion = 1;
-            sl_res[ntags].type = SL_RES_TEX2D;
-            sl_res[ntags].native = slot->hudless.sl_res;
-            sl_res[ntags].state = XS_DLSSG_READABLE_STATE;
+            xs_dlssg_fill_sl_resource(&sl_res[ntags], &hl_slot->hudless);
             tags[ntags].base.structType = SL_GUID_RESOURCE_TAG;
             tags[ntags].base.structVersion = 1;
             tags[ntags].resource = &sl_res[ntags];
             tags[ntags].type = SL_BUF_HUDLESS_COLOR;
             tags[ntags].lifecycle = SL_LIFE_VALID_UNTIL_PRESENT;
-            tags[ntags].extent.width = slot->hudless.width;
-            tags[ntags].extent.height = slot->hudless.height;
+            tags[ntags].extent.width = hl_slot->hudless.width;
+            tags[ntags].extent.height = hl_slot->hudless.height;
             ntags++;
         }
 
@@ -1304,7 +1627,8 @@ void xs_dlssg_post_present(struct xs_cmd_queue *q)
     struct xs_dlssg_state *s;
     struct sl_viewport_handle vp;
     struct sl_dlssg_state fg_state;
-    struct xs_dlssg_slot *slot;
+    ID3D12Fence *sl_fence = NULL;
+    UINT64 sl_fence_val = 0;
     int r;
 
     if (!q || !q->dev || !q->dev->dlssg || !q->dev->dlssg->active)
@@ -1330,9 +1654,8 @@ void xs_dlssg_post_present(struct xs_cmd_queue *q)
     r = s->slDLSSGGetState(&vp, &fg_state, NULL);
     if (r == 0)
     {
-        slot = &s->slots[s->active_present_slot];
-        slot->input_fence = (ID3D12Fence *)fg_state.inputsProcessingCompletionFence;
-        slot->input_fence_val = fg_state.lastPresentInputsProcessingCompletionFenceValue;
+        sl_fence = (ID3D12Fence *)fg_state.inputsProcessingCompletionFence;
+        sl_fence_val = fg_state.lastPresentInputsProcessingCompletionFenceValue;
         s->stat_real_frames++;
         s->stat_presented_total += fg_state.numFramesActuallyPresented;
         __atomic_store_n(&s->last_presented,
@@ -1343,12 +1666,36 @@ void xs_dlssg_post_present(struct xs_cmd_queue *q)
         if (fg_state.status != s->last_status || (s->stat_real_frames % 60ull) == 0ull
                 || (s->fg_currently_on && (s->debug ? (s->stat_real_frames % 5ull) == 0ull : s->stat_real_frames <= 10)))
         {
-            WARN("DLSSG_STAT f=%I64u fg=%d status=%#x presented=%u total_pres=%I64u/%I64u vram_mb=%I64u max_gen=%u\n",
+            WARN("DLSSG_STAT f=%I64u fg=%d status=%#x presented=%u total_pres=%I64u/%I64u mv_q=%u hl_q=%u miss=%I64u/%I64u full=%I64u drop=%I64u max_gen=%u\n",
                     q->present_count, (int)s->fg_currently_on, fg_state.status,
                     fg_state.numFramesActuallyPresented, s->stat_presented_total, s->stat_real_frames,
-                    fg_state.estimatedVRAMUsageInBytes >> 20, fg_state.numFramesToGenerateMax);
+                    s->mv_fifo_count, s->hl_fifo_count, s->stat_mv_miss, s->stat_hl_miss,
+                    s->stat_pool_full, s->stat_fifo_drop, fg_state.numFramesToGenerateMax);
             s->last_status = fg_state.status;
         }
+    }
+
+    if (s->active_mv_slot >= 0 && (UINT)s->active_mv_slot < XS_DLSSG_POOL_SLOTS)
+    {
+        struct xs_dlssg_mv_slot *m = &s->mv_pool[s->active_mv_slot];
+        m->sl_fence = sl_fence;
+        m->sl_fence_val = sl_fence_val;
+        m->pr_fence = q->present_fence;
+        m->pr_fence_val = q->present_fence_val;
+        m->present_frame = s->frame_index;
+        m->state = XS_DLSSG_SLOT_PRESENTED;
+        s->active_mv_slot = -1;
+    }
+    if (s->active_hl_slot >= 0 && (UINT)s->active_hl_slot < XS_DLSSG_POOL_SLOTS)
+    {
+        struct xs_dlssg_hl_slot *h = &s->hl_pool[s->active_hl_slot];
+        h->sl_fence = sl_fence;
+        h->sl_fence_val = sl_fence_val;
+        h->pr_fence = q->present_fence;
+        h->pr_fence_val = q->present_fence_val;
+        h->present_frame = s->frame_index;
+        h->state = XS_DLSSG_SLOT_PRESENTED;
+        s->active_hl_slot = -1;
     }
     LeaveCriticalSection(&s->lock);
 }

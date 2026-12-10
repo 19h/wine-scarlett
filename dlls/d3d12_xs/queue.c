@@ -1873,6 +1873,8 @@ HRESULT xs_device_get_host_list(struct xs_device *dev, D3D12_COMMAND_LIST_TYPE h
     recording->refcount = 1;
     recording->page_heap = NULL;
     recording->page_count = 0;
+    recording->dlssg_mv_slot = -1;
+    recording->dlssg_hl_slot = -1;
     xs_barrier_all_diag((ID3D12GraphicsCommandList *)recording->list);
     *out = recording;
     return S_OK;
@@ -2014,6 +2016,7 @@ static void xs_refresh_submit_pages(struct xs_device *dev, const struct xs_unit 
 void xs_device_put_host_list(struct xs_device *dev, struct xs_host_list *recording)
 {
     if (!recording || InterlockedDecrement(&recording->refcount)) return;
+    if (dev && dev->dlssg) xs_dlssg_on_recording_reset(dev, recording);
     xs_host_list_free_clears(recording);
     if (dev)
     {
@@ -2357,6 +2360,12 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
                 }
             }
         }
+        if (q->dev && q->dev->dlssg)
+        {
+            for (i = 0; i < n; ++i)
+                if (u[i].recording)
+                    xs_dlssg_on_recording_submitted(q->dev, u[i].recording);
+        }
     }
     if (dw_total || rb_total)
     {
@@ -2543,7 +2552,7 @@ static ULONGLONG xs_coalesce_ms(void)
     if (ms < 0)
     {
         const char *e = XS_GETENV("XS_COALESCE_MS");
-        ms = e ? atoi(e) : 8;
+        ms = e ? atoi(e) : 3;
         if (ms < 0) ms = 0;
     }
     return (ULONGLONG)ms;
@@ -3118,6 +3127,12 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
         }
     }
     for (i = 0; i < n_held; ++i) xs_texture_publish_epoch(held_texs[i].res, epoch);
+    if (q->dev && q->dev->dlssg && lists)
+    {
+        for (i = 0; i < count; ++i)
+            if (lists[i] && lists[i]->host_recording)
+                xs_dlssg_on_recording_submitted(q->dev, lists[i]->host_recording);
+    }
     xs_desc_publish_pending_textures(q->dev);
     if (lists) xs_queue_defer_writes(q, lists, count, epoch);
     if (lists) xs_queue_stage_check(q->dev, lists, count);
@@ -4318,9 +4333,9 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
         swap_t0 = xs_ft_now();
         xs_dlssg_before_swapchain_present(q);
         hr = IDXGISwapChain3_Present(q->swapchain, sync_interval, 0);
+        mark_present_source_locked(q, slot, src);
         xs_dlssg_post_present(q);
         xs_ft_add(XS_FT_PRESENT_SWAP, swap_t0);
-        mark_present_source_locked(q, slot, src);
         presented_val = slot->fence_value;
         AcquireSRWLockExclusive(&q->dev->dump_present_lock);
         q->dev->present_queue = q;

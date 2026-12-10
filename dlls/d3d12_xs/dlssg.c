@@ -1456,22 +1456,19 @@ void xs_dlssg_pre_present(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *pre
         gap_ms = (double)(now.QuadPart - s->last_present_qpc) * 1000.0 / (double)s->qpc_freq;
     s->last_present_qpc = now.QuadPart;
 
-    /* Hold DLSS-G stably ON across a transient 1-2 frame MV gap inside 3D to avoid
-     * mode=OFF/ON thrashing and Streamline sync/async present mutex skips. */
+    /* Enable DLSS-G only when valid MV+Depth inputs are available for this frame;
+     * SL_DLSSG_FLAG_RETAIN_RESOURCES_WHEN_OFF makes brief OFF transitions cheap
+     * without triggering missing-tag errors inside Streamline. */
     if (in_3d && mv_slot)
     {
         want_fg = true;
     }
-    else if (in_3d && s->fg_currently_on && s->missed_mv_frames < 3u)
-    {
-        s->missed_mv_frames++;
-        want_fg = true;
-    }
     else
     {
+        if (in_3d && s->fg_currently_on) s->missed_mv_frames++;
         want_fg = false;
     }
-    need_reset = (!s->prev_fg_on && want_fg) || (gap_ms > 500.0) || (want_fg && !mv_slot);
+    need_reset = (!s->prev_fg_on && want_fg) || (gap_ms > 500.0);
 
     memset(&vp, 0, sizeof(vp));
     vp.base.structType = SL_GUID_VIEWPORT;

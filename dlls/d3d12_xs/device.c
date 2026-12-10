@@ -314,7 +314,130 @@ HRESULT xs_fence_create(struct xs_device *dev, UINT64 init_val, D3D12_FENCE_FLAG
  * ID3D12CommandAllocator (10-slot Scarlett Monolithic Table)
  * ============================================================================ */
 
-#define XS_INDIRECT_UPLOAD_SIZE (128u * 1024u)
+#define XS_INDIRECT_UPLOAD_SIZE      (128u * 1024u)
+#define XS_INDIRECT_UPLOAD_POOL_PAGE (1024u * 1024u)
+#define XS_INDIRECT_UPLOAD_SLAB_SIZE (32ull * 1024u * 1024u)
+#define XS_INDIRECT_UPLOAD_FREE_MAX  256u
+
+static struct xs_indirect_upload *xs_device_alloc_indirect_upload_page(struct xs_device *dev, UINT alloc_size)
+{
+    struct xs_indirect_upload *page = NULL;
+    const D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_UPLOAD, .CreationNodeMask = 1, .VisibleNodeMask = 1};
+    D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
+            .Width = alloc_size, .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1,
+            .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    ID3D12Heap *slab = NULL;
+    UINT64 slab_off = 0;
+
+    if (alloc_size <= XS_INDIRECT_UPLOAD_POOL_PAGE)
+    {
+        UINT pool_sz = XS_INDIRECT_UPLOAD_POOL_PAGE;
+        AcquireSRWLockExclusive(&dev->indirect_upload_lock);
+        if (dev->indirect_upload_free)
+        {
+            page = dev->indirect_upload_free;
+            dev->indirect_upload_free = page->next;
+            --dev->indirect_upload_free_count;
+            page->next = NULL;
+            ReleaseSRWLockExclusive(&dev->indirect_upload_lock);
+            return page;
+        }
+        /* Suballocate 1 MiB placed buffer from a 32 MiB UPLOAD heap slab (1 vkAllocateMemory per 32 pages). */
+        if (!dev->indirect_upload_slab_count || dev->indirect_upload_slab_off + pool_sz > XS_INDIRECT_UPLOAD_SLAB_SIZE)
+        {
+            D3D12_HEAP_DESC hd = {0};
+            ID3D12Heap *new_slab = NULL;
+            hd.SizeInBytes = XS_INDIRECT_UPLOAD_SLAB_SIZE;
+            hd.Properties = heap;
+            hd.Alignment = 65536;
+            hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+            if (SUCCEEDED(ID3D12Device2_CreateHeap(dev->host_dev, &hd, &IID_ID3D12Heap, (void **)&new_slab)))
+            {
+                if (dev->indirect_upload_slab_count == dev->indirect_upload_slab_cap)
+                {
+                    UINT32 nc = dev->indirect_upload_slab_cap ? dev->indirect_upload_slab_cap * 2 : 8;
+                    ID3D12Heap **ns = dev->indirect_upload_slabs
+                            ? HeapReAlloc(GetProcessHeap(), 0, dev->indirect_upload_slabs, nc * sizeof(*ns))
+                            : HeapAlloc(GetProcessHeap(), 0, nc * sizeof(*ns));
+                    if (ns)
+                    {
+                        dev->indirect_upload_slabs = ns;
+                        dev->indirect_upload_slab_cap = nc;
+                    }
+                    else
+                    {
+                        ID3D12Heap_Release(new_slab);
+                        new_slab = NULL;
+                    }
+                }
+                if (new_slab)
+                {
+                    dev->indirect_upload_slabs[dev->indirect_upload_slab_count++] = new_slab;
+                    dev->indirect_upload_slab_off = 0;
+                }
+            }
+        }
+        if (dev->indirect_upload_slab_count && dev->indirect_upload_slab_off + pool_sz <= XS_INDIRECT_UPLOAD_SLAB_SIZE)
+        {
+            slab = dev->indirect_upload_slabs[dev->indirect_upload_slab_count - 1];
+            ID3D12Heap_AddRef(slab);
+            slab_off = dev->indirect_upload_slab_off;
+            dev->indirect_upload_slab_off += pool_sz;
+            desc.Width = pool_sz;
+        }
+        ReleaseSRWLockExclusive(&dev->indirect_upload_lock);
+    }
+
+    if (!(page = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*page))))
+    {
+        if (slab) ID3D12Heap_Release(slab);
+        return NULL;
+    }
+    if (slab)
+    {
+        HRESULT hr = ID3D12Device2_CreatePlacedResource(dev->host_dev, slab, slab_off, &desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&page->resource);
+        ID3D12Heap_Release(slab);
+        if (FAILED(hr) || FAILED(ID3D12Resource_Map(page->resource, 0, NULL, (void **)&page->data)))
+        {
+            if (page->resource) ID3D12Resource_Release(page->resource);
+            HeapFree(GetProcessHeap(), 0, page);
+            return NULL;
+        }
+    }
+    else if (FAILED(ID3D12Device2_CreateCommittedResource(dev->host_dev, &heap, D3D12_HEAP_FLAG_NONE,
+            &desc, D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&page->resource))
+            || FAILED(ID3D12Resource_Map(page->resource, 0, NULL, (void **)&page->data)))
+    {
+        if (page->resource) ID3D12Resource_Release(page->resource);
+        HeapFree(GetProcessHeap(), 0, page);
+        return NULL;
+    }
+    page->va = ID3D12Resource_GetGPUVirtualAddress(page->resource);
+    page->size = desc.Width;
+    TRACE("Created %u-byte indirect upload page.\n", page->size);
+    return page;
+}
+
+static void xs_device_recycle_indirect_upload_page(struct xs_device *dev, struct xs_indirect_upload *page)
+{
+    if (page->size == XS_INDIRECT_UPLOAD_POOL_PAGE)
+    {
+        AcquireSRWLockExclusive(&dev->indirect_upload_lock);
+        if (dev->indirect_upload_free_count < XS_INDIRECT_UPLOAD_FREE_MAX)
+        {
+            page->next = dev->indirect_upload_free;
+            dev->indirect_upload_free = page;
+            ++dev->indirect_upload_free_count;
+            ReleaseSRWLockExclusive(&dev->indirect_upload_lock);
+            return;
+        }
+        ReleaseSRWLockExclusive(&dev->indirect_upload_lock);
+    }
+    ID3D12Resource_Unmap(page->resource, 0, NULL);
+    ID3D12Resource_Release(page->resource);
+    HeapFree(GetProcessHeap(), 0, page);
+}
 
 /* Closed lists and their replay keep using these pages until the allocator
  * is reset. Resetting a command list alone cannot reclaim its uploads. */
@@ -331,7 +454,7 @@ void *xs_cmd_alloc_indirect_upload(struct xs_cmd_alloc *alloc, UINT size, UINT p
         struct xs_indirect_upload **cand = next;
 
         /* Scan forward through this allocator's own remaining pages before
-         * creating a new committed resource (avoids per-frame vkAllocateMemory). */
+         * creating a new resource (avoids per-frame vkAllocateMemory). */
         while (*cand && (*cand)->size < size)
             cand = &(*cand)->next;
         if (*cand && cand != next)
@@ -343,26 +466,11 @@ void *xs_cmd_alloc_indirect_upload(struct xs_cmd_alloc *alloc, UINT size, UINT p
         }
         if (!*next || (*next)->size < size)
         {
-            const D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_UPLOAD, .CreationNodeMask = 1, .VisibleNodeMask = 1};
-            const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
-                    .Width = max(XS_INDIRECT_UPLOAD_SIZE, max(size, page_size)), .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1,
-                    .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
-
-            if (!(page = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*page))))
+            UINT alloc_size = max(XS_INDIRECT_UPLOAD_SIZE, max(size, page_size));
+            if (!(page = xs_device_alloc_indirect_upload_page(alloc->dev, alloc_size)))
                 return NULL;
-            if (FAILED(ID3D12Device2_CreateCommittedResource(alloc->dev->host_dev, &heap, D3D12_HEAP_FLAG_NONE,
-                    &desc, D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&page->resource))
-                    || FAILED(ID3D12Resource_Map(page->resource, 0, NULL, (void **)&page->data)))
-            {
-                if (page->resource) ID3D12Resource_Release(page->resource);
-                HeapFree(GetProcessHeap(), 0, page);
-                return NULL;
-            }
-            page->va = ID3D12Resource_GetGPUVirtualAddress(page->resource);
-            page->size = desc.Width;
             page->next = *next;
             *next = page;
-            TRACE("Created %u-byte indirect upload page.\n", page->size);
         }
         page = *next;
         offset = 0;
@@ -447,9 +555,7 @@ static ULONG WINAPI xs_ca_Release(struct xs_cmd_alloc *a)
             struct xs_indirect_upload *page = a->indirect_uploads;
 
             a->indirect_uploads = page->next;
-            ID3D12Resource_Unmap(page->resource, 0, NULL);
-            ID3D12Resource_Release(page->resource);
-            HeapFree(GetProcessHeap(), 0, page);
+            xs_device_recycle_indirect_upload_page(a->dev, page);
         }
         if (a->host_alloc) ID3D12CommandAllocator_Release(a->host_alloc);
         xs_cmd_alloc_release_indirect_sources(a);
@@ -735,8 +841,21 @@ HRESULT xs_root_sig_create(struct xs_device *dev, UINT node_mask, const void *bl
         /* Record Scarlett parameter layout for command-list user-data packing */
         xs_root_sig_parse(rs, sanitized, size);
 
-        hr = ID3D12Device2_CreateRootSignature(dev->host_dev, node_mask, sanitized, size,
-                &IID_ID3D12RootSignature, (void **)&rs->host_rs);
+        if (dev->create_ssbo_root_sig && rs->has_root_srv)
+        {
+            hr = dev->create_ssbo_root_sig(dev->host_dev0, sanitized, size,
+                    &IID_ID3D12RootSignature, (void **)&rs->host_rs);
+            if (SUCCEEDED(hr))
+                rs->ssbo_root_srv = true;
+            else
+                hr = ID3D12Device2_CreateRootSignature(dev->host_dev, node_mask, sanitized, size,
+                        &IID_ID3D12RootSignature, (void **)&rs->host_rs);
+        }
+        else
+        {
+            hr = ID3D12Device2_CreateRootSignature(dev->host_dev, node_mask, sanitized, size,
+                    &IID_ID3D12RootSignature, (void **)&rs->host_rs);
+        }
         if (SUCCEEDED(hr))
         {
             xs_root_sig_init_mesh_merge(rs, sanitized, size);
@@ -1711,13 +1830,17 @@ static bool xs_pso_compile_stage(struct xs_pso *p, const void *data, SIZE_T size
     if (p->dev->packed_b5_uav)
         a8_rt_mask |= XS_SHADER_PACKED_B5_UAV;
     if (p->dev->create_raw_window_srv) a8_rt_mask |= XS_SHADER_RAW_WINDOW;
+    if (p->dev->create_ssbo_srv) a8_rt_mask |= XS_SHADER_SSBO_BUF_SRV;
+    if (p->dev->create_ssbo_uav) a8_rt_mask |= XS_SHADER_SSBO_BUF_UAV;
+    if (p->rs && p->rs->ssbo_root_srv) a8_rt_mask |= XS_SHADER_SSBO_ROOT_SRV | XS_SHADER_SSBO_ROOT_UAV;
     if (p->dev->create_raw_metadata_view) a8_rt_mask |= XS_SHADER_VECTOR_RAW_METADATA;
     if (stage == XS_STAGE_CS || xs_spv_feature_on("XS_SPV_ALL_STAGE_FP16"))
     {
         if (p->dev->packed_float16) a8_rt_mask |= XS_SHADER_PACKED_FLOAT16;
         if (p->dev->packed_float16_fma) a8_rt_mask |= XS_SHADER_PACKED_FLOAT16_FMA;
     }
-    if (stage == XS_STAGE_CS || xs_spv_feature_on("XS_SPV_ALL_STAGE_WIDE_SRV"))
+    if (!p->dev->create_ssbo_srv
+            && (stage == XS_STAGE_CS || xs_spv_feature_on("XS_SPV_ALL_STAGE_WIDE_SRV")))
     {
         if (p->dev->create_wide_buffer_srv) a8_rt_mask |= XS_SHADER_WIDE_BUFFER_SRV;
         if (p->dev->wide_buffer_robust_reads) a8_rt_mask |= XS_SHADER_WIDE_BUFFER_ROBUST_READS;
@@ -1849,7 +1972,9 @@ static HRESULT xs_host_create_graphics(struct xs_pso *p, const D3D12_GRAPHICS_PI
 static bool xs_mesh_merge_enabled(void)
 {
     const char *option = XS_GETENV("XS_EI_MERGE");
-    return !option || strcmp(option, "0");
+    /* Default OFF: mesh_merge_texel allocates ~1800 VkDescriptorSets/frame and breaks
+     * pipeline binding coherence (~3400 vkCmdBindPipeline/frame) for net negative CPU+GPU. */
+    return option && !strcmp(option, "1");
 }
 
 bool xs_indirect_batch_enabled(void)
@@ -1892,7 +2017,7 @@ static void xs_device_init_compute_batch(struct xs_device *dev)
     dev->volatile_buffer_clear = dev->compute_batch_enabled && (!option || strcmp(option, "0")) && !XS_GETENV("XS_CUT");
     option = XS_GETENV("XS_FUSE_INDIRECT_INITIALIZER");
     dev->indirect_initializer_enabled = (!option || strcmp(option, "0")) && dev->set_scarlett_descriptor_table
-            && !XS_GETENV("XS_OP_TIMING") && !XS_GETENV("XS_CHECKPOINTS") && !XS_GETENV("XS_BREADCRUMB");
+            && !dev->create_ssbo_uav && !XS_GETENV("XS_OP_TIMING") && !XS_GETENV("XS_CHECKPOINTS") && !XS_GETENV("XS_BREADCRUMB");
 }
 
 static bool xs_compile_mesh_merge_stage(struct xs_pso *p, const struct xs_shader_blob *blob,
@@ -1905,6 +2030,9 @@ static bool xs_compile_mesh_merge_stage(struct xs_pso *p, const struct xs_shader
     if (!blob->size) return true;
     if (p->dev->packed_b5_uav) a8_rt_mask |= XS_SHADER_PACKED_B5_UAV;
     if (p->dev->create_raw_window_srv) a8_rt_mask |= XS_SHADER_RAW_WINDOW;
+    if (p->dev->create_ssbo_srv) a8_rt_mask |= XS_SHADER_SSBO_BUF_SRV;
+    if (p->dev->create_ssbo_uav) a8_rt_mask |= XS_SHADER_SSBO_BUF_UAV;
+    if (p->rs && p->rs->ssbo_root_srv) a8_rt_mask |= XS_SHADER_SSBO_ROOT_SRV | XS_SHADER_SSBO_ROOT_UAV;
     if (p->dev->create_raw_metadata_view) a8_rt_mask |= XS_SHADER_VECTOR_RAW_METADATA;
     if (xs_host_has_image_atomic64(p->dev->host_dev)) a8_rt_mask |= XS_SHADER_IMAGE_ATOMIC64;
     if (stage == XS_STAGE_PS && p->dev->fragment_shader_barycentric
@@ -1930,10 +2058,16 @@ static void xs_pso_build_compute_batch(struct xs_pso *p)
     if (p->dev->packed_b5_uav) flags |= XS_SHADER_PACKED_B5_UAV;
     if (p->dev->packed_float16) flags |= XS_SHADER_PACKED_FLOAT16;
     if (p->dev->packed_float16_fma) flags |= XS_SHADER_PACKED_FLOAT16_FMA;
-    if (p->dev->create_wide_buffer_srv) flags |= XS_SHADER_WIDE_BUFFER_SRV;
-    if (p->dev->create_raw_window_srv) flags |= XS_SHADER_RAW_WINDOW;
-    if (p->dev->create_raw_metadata_view) flags |= XS_SHADER_VECTOR_RAW_METADATA;
-    if (p->dev->wide_buffer_robust_reads) flags |= XS_SHADER_WIDE_BUFFER_ROBUST_READS;
+    if (!p->dev->create_ssbo_srv)
+    {
+        if (p->dev->create_wide_buffer_srv) flags |= XS_SHADER_WIDE_BUFFER_SRV;
+        if (p->dev->create_raw_window_srv) flags |= XS_SHADER_RAW_WINDOW;
+        if (p->dev->create_raw_metadata_view) flags |= XS_SHADER_VECTOR_RAW_METADATA;
+        if (p->dev->wide_buffer_robust_reads) flags |= XS_SHADER_WIDE_BUFFER_ROBUST_READS;
+    }
+    if (p->dev->create_ssbo_srv) flags |= XS_SHADER_SSBO_BUF_SRV;
+    if (p->dev->create_ssbo_uav) flags |= XS_SHADER_SSBO_BUF_UAV;
+    if (p->rs && p->rs->ssbo_root_srv) flags |= XS_SHADER_SSBO_ROOT_SRV | XS_SHADER_SSBO_ROOT_UAV;
     if (xs_host_has_image_atomic64(p->dev->host_dev)) flags |= XS_SHADER_IMAGE_ATOMIC64;
     if (xs_shader_compile_compute_batch(p->cs.data, p->cs.size, p->rs, flags, &spirv, &size, &xyz))
     {
@@ -3231,7 +3365,7 @@ void xs_device_enter_3d_world(struct xs_device *dev, LONG level)
         if (InterlockedCompareExchange(&dev->in_3d_world, level, prev) == prev)
             break;
     }
-    if (xs_wait_precompile_3d_enabled() && InterlockedCompareExchange(&dev->precompile_inflight, 0, 0) > 0)
+    if (prev < level && xs_wait_precompile_3d_enabled() && InterlockedCompareExchange(&dev->precompile_inflight, 0, 0) > 0)
         xs_device_wait_precompile_3d(dev, level);
 }
 
@@ -3979,6 +4113,22 @@ void xs_device_release(struct xs_device *dev)
         if (dev->transient_fence) ID3D12Fence_Release(dev->transient_fence);
         if (dev->direct_heap_rs) ID3D12RootSignature_Release(dev->direct_heap_rs);
         if (dev->null_cbv_res) ID3D12Resource_Release(dev->null_cbv_res);
+        xs_desc_flush_pool_destroy(dev);
+        while (dev->indirect_upload_free)
+        {
+            struct xs_indirect_upload *page = dev->indirect_upload_free;
+            dev->indirect_upload_free = page->next;
+            ID3D12Resource_Unmap(page->resource, 0, NULL);
+            ID3D12Resource_Release(page->resource);
+            HeapFree(GetProcessHeap(), 0, page);
+        }
+        if (dev->indirect_upload_slabs)
+        {
+            UINT32 si;
+            for (si = 0; si < dev->indirect_upload_slab_count; ++si)
+                ID3D12Heap_Release(dev->indirect_upload_slabs[si]);
+            HeapFree(GetProcessHeap(), 0, dev->indirect_upload_slabs);
+        }
         xs_device_destroy_host_list_pool(dev);
         if (dev->host_dev) ID3D12Device2_Release(dev->host_dev);
         if (dev->host_dev0) ID3D12Device_Release(dev->host_dev0);
@@ -5151,12 +5301,14 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     InitializeCriticalSection(&dev->submit_lock);
     InitializeCriticalSection(&dev->sched_lock);
     InitializeSRWLock(&dev->epoch_queues_lock);
+    InitializeSRWLock(&dev->indirect_upload_lock);
     InitializeSRWLock(&dev->desc_global_lock);
+    InitializeSRWLock(&dev->raw_va_lock);
     {
         UINT si;
         const char *stripe_env = XS_GETENV("XS_DESC_STRIPE_LOCK");
         for (si = 0; si < XS_DESC_STRIPE_COUNT; ++si)
-            InitializeSRWLock(&dev->desc_stripe_locks[si]);
+            InitializeSRWLock(&dev->desc_stripe_locks[si].lock);
         dev->desc_stripe_enabled = !(stripe_env && stripe_env[0] == '0' && !stripe_env[1])
                 && XS_GETENV("XS_TEXTURE_PUBLISH_HOLD") == NULL;
     }
@@ -5242,6 +5394,32 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
         if (dev->create_raw_window_srv && (!vector_metadata || strcmp(vector_metadata, "0")))
             ID3D12Device2_CheckFeatureSupport(host_dev, WINE_D3D12_FEATURE_SCARLETT_WIDE_BUFFER_SRV,
                     &dev->create_raw_metadata_view, sizeof(dev->create_raw_metadata_view));
+    }
+    {
+        const char *ssbo_env = XS_GETENV("XS_SSBO_BUF_SRV");
+        HMODULE backend = GetModuleHandleW(L"wined3d.dll");
+
+        if (backend && (!ssbo_env || strcmp(ssbo_env, "0")))
+            dev->create_ssbo_srv = (void *)GetProcAddress(backend, "vkd3d_scarlett_create_ssbo_srv");
+        if (dev->create_ssbo_srv && !dev->create_ssbo_srv(dev->host_dev0, NULL, 0, 0, (D3D12_CPU_DESCRIPTOR_HANDLE){0}))
+            dev->create_ssbo_srv = NULL;
+        if (dev->create_ssbo_srv)
+        {
+            const char *root_ssbo_env = XS_GETENV("XS_SSBO_ROOT_SRV");
+            const char *uav_ssbo_env = XS_GETENV("XS_SSBO_BUF_UAV");
+            if (!root_ssbo_env || strcmp(root_ssbo_env, "0"))
+                dev->create_ssbo_root_sig = (void *)GetProcAddress(backend, "vkd3d_scarlett_create_ssbo_root_signature");
+            if (!uav_ssbo_env || strcmp(uav_ssbo_env, "0"))
+                dev->create_ssbo_uav = (void *)GetProcAddress(backend, "vkd3d_scarlett_create_ssbo_uav");
+            if (dev->create_ssbo_uav && !dev->create_ssbo_uav(dev->host_dev0, NULL, 0, 0, (D3D12_CPU_DESCRIPTOR_HANDLE){0}))
+                dev->create_ssbo_uav = NULL;
+            /* Mutable SSBO SRVs replace raw_window & wide_raw with zero VkBufferView allocations. */
+            dev->create_raw_window_srv = NULL;
+            dev->create_raw_metadata_view = NULL;
+            dev->create_wide_buffer_srv = NULL;
+            WARN("Mutable SSBO buffer SRVs/UAVs enabled (VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; uav_ssbo=%d root_ssbo=%d).\n",
+                    dev->create_ssbo_uav != NULL, dev->create_ssbo_root_sig != NULL);
+        }
     }
     xs_device_init_mesh_merge(dev);
     xs_device_init_compute_batch(dev);

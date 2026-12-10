@@ -1488,6 +1488,9 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
     cl->cur_wait_begin = 0;
     cl->part_work = false;
     cl->part_wait_barrier = false;
+    if (cl->dbg_ts_count && cl->dbg_ts_buf && XS_GETENV("XS_OP_TIMING_ASYNC"))
+        xs_opt_collect_async_cl(cl);
+    cl->dbg_ts_count = 0;
     cl->dbg_op_count = 0;
     cl->dw_count = 0;
     cl->rb_count = 0;
@@ -1495,7 +1498,6 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
     cl->tbl_count = 0;
     xs_cl_sref_reset(cl);
     xs_rec_cl = cl;
-    cl->dbg_ts_count = 0;
     cl->twin_last_res = NULL;
     cl->hud_draws = 0;
     cl->hud_dispatches = 0;
@@ -1754,9 +1756,11 @@ UINT32 xs_cl_dbg_read_breadcrumb(struct xs_cmd_list *cl)
 
 static void dbg_ts_mark(struct xs_cmd_list *cl, UINT32 idx)
 {
-    static int s_ts = -1;
+    static int s_ts = -1, s_ts_async = -1;
         if (s_ts < 0) s_ts = XS_GETENV("XS_OP_TIMING") ? 1 : 0;
-        if (s_ts && cl->host_cl && cl->dev->host_dev && cl->m_Type != D3D12_COMMAND_LIST_TYPE_COPY
+        if (s_ts_async < 0) { const char *e = XS_GETENV("XS_OP_TIMING_ASYNC"); s_ts_async = e ? atoi(e) : 0; }
+        if ((s_ts || (s_ts_async > 0 && cl->dev && cl->dev->dbg_present_count >= (UINT64)s_ts_async))
+                && cl->host_cl && cl->dev->host_dev && cl->m_Type != D3D12_COMMAND_LIST_TYPE_COPY
                 && idx == cl->dbg_ts_count)
         {
             if (!cl->dbg_ts_heap)
@@ -1804,7 +1808,7 @@ static void dbg_record_op(struct xs_cmd_list *cl, char kind, UINT32 a, UINT32 b,
         else
             cl->bar_seen_gfx = true;
     }
-    if (s_sync < 0) s_sync = (XS_GETENV("XS_SYNC_CL") || XS_GETENV("XS_CUT_DIRECT") || XS_GETENV("XS_REC_OPS")) ? 1 : 0;
+    if (s_sync < 0) s_sync = (XS_GETENV("XS_SYNC_CL") || XS_GETENV("XS_CUT_DIRECT") || XS_GETENV("XS_REC_OPS") || XS_GETENV("XS_OP_TIMING_ASYNC")) ? 1 : 0;
     if (!s_sync || !cl || cl->dbg_op_count >= ARRAY_SIZE(cl->dbg_ops)) return;
     {
         UINT32 idx = cl->dbg_op_count++;
@@ -3491,7 +3495,7 @@ static void xs_cl_flush_deferred_barriers(struct xs_cmd_list *cl)
         if (s_scope < 0)
         {
             const char *e = XS_GETENV("XS_SCOPE_COMPUTE_BARRIER");
-            s_scope = (e && e[0] == '1') ? 1 : 0;
+            s_scope = (e && e[0] == '0') ? 0 : 1;
         }
         if (s_scope && !img_n)
         {
@@ -3572,7 +3576,10 @@ static void xs_cl_defer_img_barrier(struct xs_cmd_list *cl, const struct vkd3d_e
         {
             for (k = 0; k < cl->defer_img_n; ++k)
             {
-                if (imgs[k].resource == ib->resource)
+                if (imgs[k].resource == ib->resource
+                        && (imgs[k].subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+                            || ib->subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+                            || imgs[k].subresource == ib->subresource))
                 {
                     xs_cl_flush_deferred_barriers(cl);
                     break;
@@ -3975,8 +3982,10 @@ static UINT32 WINAPI xs_cl_ResourceBarrier(struct xs_cmd_list *cl, UINT num, con
         {
             if (has_uav)
             {
+                UINT32 stage = (cl->m_Type == D3D12_COMMAND_LIST_TYPE_COMPUTE
+                        || (!cl->bar_seen_gfx && cl->bar_seen_cmp)) ? 0x80u : 0x1000u;
                 InterlockedIncrement(&xs_defer_bar_in_cnt);
-                xs_cl_defer_mem_barrier(cl, 0x1000u, 0x1000u, 0x10u, 0x10u);
+                xs_cl_defer_mem_barrier(cl, stage, stage, 0x10u, 0x10u);
             }
             return 0;
         }
@@ -5352,9 +5361,9 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
         if (s_indirect_clamp < 0)
         {
             const char *e = XS_GETENV("XS_INDIRECT_CLAMP");
-            if (e && e[0] == '0' && !e[1]) s_indirect_clamp = 0;
-            else if (e && e[0] == '1' && !e[1]) s_indirect_clamp = 1;
-            else s_indirect_clamp = 2;
+            if (e && e[0] == '1' && !e[1]) s_indirect_clamp = 1;
+            else if (e && e[0] == '2' && !e[1]) s_indirect_clamp = 2;
+            else s_indirect_clamp = 0;
         }
         if (s_indirect_clamp && (s_indirect_clamp == 1 ? clamp_kind <= 3u : clamp_kind == 3u)
                 && cl->m_Type != D3D12_COMMAND_LIST_TYPE_COPY && (UINT)cl->m_Type < 4u
@@ -6362,6 +6371,34 @@ static void WINAPI xs_cl_Barrier(struct xs_cmd_list *cl, UINT32 num_groups, cons
 
                     if (sb != sa)
                     {
+                        UINT subres = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                        /* Pure read-only SRV-stage switches (PS <-> non-PS) map to the same
+                         * VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL with zero write hazard. */
+                        if (!twin
+                                && sb && sa
+                                && !(sb & ~D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE)
+                                && !(sa & ~D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE)
+                                && xs_barrier_is_read_only_access(tb->AccessBefore)
+                                && xs_barrier_is_read_only_access(tb->AccessAfter))
+                        {
+                            xr->current_state = sa;
+                            continue;
+                        }
+                        if (xr->desc.MipLevels > 0)
+                        {
+                            UINT total_sub = xr->desc.MipLevels * (xr->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                                    ? 1u : (xr->desc.DepthOrArraySize ? xr->desc.DepthOrArraySize : 1u));
+                            if (tb->Subresources.NumMipLevels == 0
+                                    && tb->Subresources.IndexOrFirstMipLevel < total_sub)
+                                subres = tb->Subresources.IndexOrFirstMipLevel;
+                            else if (tb->Subresources.NumMipLevels == 1 && tb->Subresources.NumArraySlices == 1
+                                    && tb->Subresources.IndexOrFirstMipLevel < xr->desc.MipLevels)
+                            {
+                                UINT sidx = tb->Subresources.IndexOrFirstMipLevel
+                                        + tb->Subresources.FirstArraySlice * xr->desc.MipLevels;
+                                if (sidx < total_sub) subres = sidx;
+                            }
+                        }
                         if (twin)
                         {
                             if (defer)
@@ -6382,7 +6419,7 @@ static void WINAPI xs_cl_Barrier(struct xs_cmd_list *cl, UINT32 num_groups, cons
                         {
                             struct vkd3d_enhanced_image_barrier ib;
                             ib.resource = xr->host_res;
-                            ib.subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                            ib.subresource = subres;
                             ib.layout_state_before = sb;
                             ib.layout_state_after = sa;
                             ib.sync_before = (UINT32)tb->SyncBefore;
@@ -6402,7 +6439,7 @@ static void WINAPI xs_cl_Barrier(struct xs_cmd_list *cl, UINT32 num_groups, cons
                                 img_n = 0;
                             }
                             imgs[img_n].resource = xr->host_res;
-                            imgs[img_n].subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                            imgs[img_n].subresource = subres;
                             imgs[img_n].layout_state_before = sb;
                             imgs[img_n].layout_state_after = sa;
                             imgs[img_n].sync_before = (UINT32)tb->SyncBefore;
@@ -6626,7 +6663,7 @@ static bool xs_narrow_sync_enabled(void)
     if (cached < 0)
     {
         const char *v = XS_GETENV("XS_NARROW_SYNC");
-        cached = (v && !strcmp(v, "1")) ? 1 : 0;
+        cached = (v && !strcmp(v, "0")) ? 0 : 1;
     }
     return cached != 0;
 }

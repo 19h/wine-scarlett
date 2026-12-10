@@ -1359,6 +1359,8 @@ static ULONG WINAPI xs_cl_Release(struct xs_cmd_list *cl)
         if (cl->sref) HeapFree(GetProcessHeap(), 0, cl->sref);
         if (cl->sref_idx) HeapFree(GetProcessHeap(), 0, cl->sref_idx);
         if (cl->defer_imgs) HeapFree(GetProcessHeap(), 0, cl->defer_imgs);
+        if (cl->dev && cl->dev->dlssg && cl->host_recording)
+            xs_dlssg_on_recording_reset(cl->dev, cl->host_recording);
         xs_device_put_host_list(cl->is_recording ? NULL : cl->dev, cl->host_recording);
         xs_priv_destroy(&cl->priv);
         xs_device_release(cl->dev);
@@ -1556,6 +1558,8 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
         /* the recording starts over: so do the ring pages its tables bind */
         cl->host_recording->page_heap = NULL;
         cl->host_recording->page_count = 0;
+        if (cl->dev && cl->dev->dlssg)
+            xs_dlssg_on_recording_reset(cl->dev, cl->host_recording);
         hr = ID3D12GraphicsCommandList6_Reset(cl->host_cl, alloc->host_alloc, host_pso);
     }
     if (SUCCEEDED(hr)) cl->is_recording = true;

@@ -3868,19 +3868,6 @@ static bool contains_heap(struct d3d12_descriptor_heap **heap_array, unsigned in
     return false;
 }
 
-static void command_list_flush_vk_heap_updates(struct d3d12_command_list *list)
-{
-    struct d3d12_device *device = list->device;
-    unsigned int i;
-
-    for (i = 0; i < list->descriptor_heap_count; ++i)
-    {
-        vkd3d_mutex_lock(&list->descriptor_heaps[i]->vk_sets_mutex);
-        d3d12_desc_flush_vk_heap_updates_locked(list->descriptor_heaps[i], device);
-        vkd3d_mutex_unlock(&list->descriptor_heaps[i]->vk_sets_mutex);
-    }
-}
-
 static void command_list_add_descriptor_heap(struct d3d12_command_list *list, struct d3d12_descriptor_heap *heap)
 {
     if (!list->device->use_vk_heaps)
@@ -10127,6 +10114,8 @@ static HRESULT d3d12_command_queue_enqueue_execute(struct d3d12_command_queue *q
         unsigned int signal_count, const struct vkd3d_queue_fence_signal *signals)
 {
     struct vkd3d_cs_op_data ops[1 + VKD3D_MAX_EXECUTE_SIGNALS];
+    struct d3d12_descriptor_heap *flushed_heaps[8];
+    unsigned int flushed_heap_count = 0, j;
     struct d3d12_command_list *cmd_list;
     VkCommandBuffer *buffers;
     bool start, flushed = false;
@@ -10159,7 +10148,20 @@ static HRESULT d3d12_command_queue_enqueue_execute(struct d3d12_command_queue *q
             return DXGI_ERROR_INVALID_CALL;
         }
 
-        command_list_flush_vk_heap_updates(cmd_list);
+        for (j = 0; j < cmd_list->descriptor_heap_count; ++j)
+        {
+            struct d3d12_descriptor_heap *heap = cmd_list->descriptor_heaps[j];
+            unsigned int k;
+
+            for (k = 0; k < flushed_heap_count; ++k)
+                if (flushed_heaps[k] == heap) break;
+            if (k < flushed_heap_count) continue;
+            if (flushed_heap_count < ARRAY_SIZE(flushed_heaps))
+                flushed_heaps[flushed_heap_count++] = heap;
+            vkd3d_mutex_lock(&heap->vk_sets_mutex);
+            d3d12_desc_flush_vk_heap_updates_locked(heap, queue->device);
+            vkd3d_mutex_unlock(&heap->vk_sets_mutex);
+        }
 
         buffers[i] = cmd_list->vk_command_buffer;
     }

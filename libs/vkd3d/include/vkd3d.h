@@ -385,7 +385,8 @@ struct vkd3d_image_resource_create_info
 # define VKD3D_API VKD3D_IMPORT
 #endif
 
-#define VKD3D_MAX_EXECUTE_SIGNALS 3
+#define VKD3D_MAX_EXECUTE_SIGNALS 8
+#define VKD3D_MAX_EXECUTE_WAITS   4
 struct vkd3d_queue_fence_signal
 {
     ID3D12Fence *fence;
@@ -481,6 +482,12 @@ VKD3D_API BOOL vkd3d_supports_raw_buffer_srv_range(ID3D12Device *device, uint64_
 /* A null resource queries support for a window size and alignment. */
 VKD3D_API BOOL CDECL vkd3d_scarlett_raw_window_srv(ID3D12Device *device, ID3D12Resource *resource,
         UINT64 offset, UINT64 size, D3D12_CPU_DESCRIPTOR_HANDLE destination);
+VKD3D_API BOOL CDECL vkd3d_scarlett_create_ssbo_srv(ID3D12Device *device, ID3D12Resource *resource,
+        UINT64 offset, UINT64 size, D3D12_CPU_DESCRIPTOR_HANDLE destination);
+VKD3D_API BOOL CDECL vkd3d_scarlett_create_ssbo_uav(ID3D12Device *device, ID3D12Resource *resource,
+        UINT64 offset, UINT64 size, D3D12_CPU_DESCRIPTOR_HANDLE destination);
+VKD3D_API HRESULT CDECL vkd3d_scarlett_create_ssbo_root_signature(ID3D12Device *device,
+        const void *bytecode, SIZE_T bytecode_length, REFIID iid, void **out);
 /* Query the actual backing of a placed buffer at the start of a device-local
  * heap. The caller retains the placed buffer while aliases use that memory. */
 VKD3D_API HRESULT vkd3d_get_sparse_buffer_memory(ID3D12Resource *buffer, uint32_t memory_type_bits,
@@ -618,6 +625,7 @@ VKD3D_API void vkd3d_end_descriptor_write_batch(struct vkd3d_descriptor_write_ba
  * Pass NULL to publish the final mask before the caller can submit this heap. */
 VKD3D_API void vkd3d_set_descriptor_group_batch(ID3D12DescriptorHeap *heap);
 VKD3D_API void vkd3d_enable_transient_buffer_srv_cache(ID3D12Resource *resource);
+VKD3D_API void vkd3d_mark_descriptor_immortal(uintptr_t destination);
 
 VKD3D_API HRESULT vkd3d_serialize_root_signature(const D3D12_ROOT_SIGNATURE_DESC *desc,
         D3D_ROOT_SIGNATURE_VERSION version, ID3DBlob **blob, ID3DBlob **error_blob);
@@ -689,6 +697,10 @@ VKD3D_API HRESULT vkd3d_queue_signal_on_cpu(ID3D12CommandQueue *queue,
 /* Wine's command submission with GPU timeline signals. Failure leaves the queue unchanged. */
 VKD3D_API HRESULT vkd3d_queue_execute_and_signal(ID3D12CommandQueue *queue, unsigned int list_count,
         ID3D12CommandList *const *lists, unsigned int signal_count, const struct vkd3d_queue_fence_signal *signals);
+/* Wine's command submission with optional GPU timeline waits and signals in one vkQueueSubmit. */
+VKD3D_API HRESULT vkd3d_queue_execute_sync(ID3D12CommandQueue *queue, unsigned int wait_count,
+        const struct vkd3d_queue_fence_signal *waits, unsigned int list_count,
+        ID3D12CommandList *const *lists, unsigned int signal_count, const struct vkd3d_queue_fence_signal *signals);
 
 /* Private fence notification. S_FALSE means the threshold was already reached.
  * Removing a notification waits for its callback, which must not call back into the fence. */
@@ -751,6 +763,9 @@ typedef void (*PFN_vkd3d_set_log_callback)(PFN_vkd3d_log callback);
 typedef HRESULT (*PFN_vkd3d_queue_signal_on_cpu)(ID3D12CommandQueue *queue,
         ID3D12Fence *fence, uint64_t value);
 typedef HRESULT (*PFN_vkd3d_queue_execute_and_signal)(ID3D12CommandQueue *queue, unsigned int list_count,
+        ID3D12CommandList *const *lists, unsigned int signal_count, const struct vkd3d_queue_fence_signal *signals);
+typedef HRESULT (*PFN_vkd3d_queue_execute_sync)(ID3D12CommandQueue *queue, unsigned int wait_count,
+        const struct vkd3d_queue_fence_signal *waits, unsigned int list_count,
         ID3D12CommandList *const *lists, unsigned int signal_count, const struct vkd3d_queue_fence_signal *signals);
 typedef HRESULT (*PFN_vkd3d_fence_set_completion_callback)(ID3D12Fence *fence, uint64_t value,
         HANDLE data, PFN_vkd3d_signal_event callback, BOOL enable);

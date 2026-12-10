@@ -1118,6 +1118,7 @@ struct xs_device
     PTP_WORK full_scan_work;
     struct xs_uav_full_scan_ctx *full_scan_ctx;
     PTP_WORK ww_diff_work;
+    PTP_WORK ww_copy_work;
     struct xs_ww_diff_ctx *ww_diff_ctx;
     PTP_WORK tex_detile_work;
     void *tex_detile_pack;
@@ -1917,6 +1918,10 @@ struct xs_cmd_queue
     SRWLOCK                     epoch_lock;  /* serialises epoch increment + Signal (timeline must not go backwards) */
     struct xs_held             *held_head, *held_tail; /* work given to this queue that waits (dev->sched_lock) */
     UINT32                      held_count;
+    volatile LONG               held_present_count;
+    volatile LONG64             present_enq_seq;
+    volatile LONG64             present_done_seq;
+    HANDLE                      present_done_event;
     bool                        shares_host_queue; /* host_queue is shared (direct or async_compute_host_queue) */
     bool                        is_async_compute_host; /* host_queue is dev->async_compute_host_queue (q1..q4) */
     struct xs_dw_queue          own_dw;            /* deferred GPU-timeline writes for dedicated host queues */

@@ -965,6 +965,7 @@ struct vkd3d_physical_device_info
     VkPhysicalDeviceShaderDrawParametersFeatures shader_draw_parameters_features;
     VkPhysicalDeviceMeshShaderFeaturesEXT mesh_shader_features;
     VkPhysicalDeviceSubgroupSizeControlFeaturesEXT subgroup_size_control_features;
+    VkPhysicalDeviceSubgroupSizeControlPropertiesEXT subgroup_size_control_properties;
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT extended_dynamic_state_features;
 
     VkPhysicalDeviceFeatures2 features2;
@@ -1046,6 +1047,8 @@ static void vkd3d_chain_physical_device_info_structures(struct vkd3d_physical_de
         vk_prepend_struct(&info->properties2, &info->descriptor_indexing_properties);
     if (vulkan_info->EXT_sampler_filter_minmax)
         vk_prepend_struct(&info->properties2, &info->filter_minmax_properties);
+    if (vulkan_info->EXT_subgroup_size_control)
+        vk_prepend_struct(&info->properties2, &info->subgroup_size_control_properties);
     if (vulkan_info->EXT_texel_buffer_alignment)
         vk_prepend_struct(&info->properties2, &info->texel_buffer_alignment_properties);
     if (vulkan_info->EXT_transform_feedback)
@@ -1091,6 +1094,7 @@ static void vkd3d_physical_device_info_init(struct vkd3d_physical_device_info *i
     info->mesh_shader_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
     info->shader_draw_parameters_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
     info->subgroup_size_control_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT;
+    info->subgroup_size_control_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES_EXT;
     info->extended_dynamic_state_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT;
 
     info->properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
@@ -2142,6 +2146,13 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
 
     if (!physical_device_info->subgroup_size_control_features.subgroupSizeControl)
         vulkan_info->EXT_subgroup_size_control = false;
+    if (vulkan_info->EXT_subgroup_size_control)
+    {
+        const VkPhysicalDeviceSubgroupSizeControlPropertiesEXT *properties =
+                &physical_device_info->subgroup_size_control_properties;
+        device->scarlett_can_require_wave32_compute = (properties->requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT)
+                && properties->minSubgroupSize <= 32 && properties->maxSubgroupSize >= 32;
+    }
     if (!physical_device_info->extended_dynamic_state_features.extendedDynamicState)
         vulkan_info->EXT_extended_dynamic_state = false;
 

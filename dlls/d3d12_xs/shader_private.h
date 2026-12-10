@@ -379,6 +379,7 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
 void xs_analysis_free(struct xs_analysis *a);
 
 #define XS_SPV_OPT_FLAG_HAS_CLASS_CHECK (1u << 0)
+#define XS_SPV_OPT_FLAG_PRESERVE_FP (1u << 1)
 
 /* Pure-C in-tree SPIR-V SSA optimizer (Phase 5: mem2reg, GVN/CSE, facts, LICM, DCE, compaction) */
 bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout, UINT32 opt_flags);

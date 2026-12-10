@@ -67,6 +67,7 @@ enum
     OP_ConstantFalse           = 42,
     OP_Constant                = 43,
     OP_ConstantComposite       = 44,
+    OP_ConstantNull            = 46,
     OP_Undef                   = 1,
     OP_SpecConstantTrue        = 48,
     OP_SpecConstantFalse       = 49,
@@ -83,6 +84,7 @@ enum
     OP_AccessChain             = 65,
     OP_Decorate                = 71,
     OP_MemberDecorate          = 72,
+    OP_VectorExtractDynamic    = 77,
     OP_VectorShuffle           = 79,
     OP_CompositeConstruct      = 80,
     OP_CompositeExtract        = 81,
@@ -277,6 +279,8 @@ enum
 #define IDF_PURE_FN        0x0400u /* Helper function with no side effects & only pure/immutable loads */
 #define IDF_SPEC_CONST     0x0800u
 #define IDF_NONWRITABLE_SSBO 0x1000u /* NonWritable StorageBuffer (read-only SRV SSBO) */
+#define IDF_UNIFORM_BUILTIN  0x2000u /* WorkgroupId / NumWorkgroups / DrawIndex / BaseVertex / BaseInstance */
+#define IDF_WAVE_UNIFORM     0x4000u /* Provably identical across all active invocations in a subgroup */
 
 /* ============================================================================
  * Instruction Layout Helpers (100% Exact ID vs Literal Classification)
@@ -456,6 +460,7 @@ static bool is_id_operand(const UINT32 *w, UINT32 wc, UINT32 k, bool include_res
         return k == 3; /* w[4..] are MemoryAccess literals */
     case OP_Store:
         return k == 1 || k == 2; /* w[3..] are MemoryAccess literals */
+    case OP_VectorExtractDynamic:
     case OP_VectorShuffle:
         return k == 3 || k == 4; /* w[5..] are component literals */
     case OP_CompositeExtract:
@@ -1158,8 +1163,15 @@ static bool mod_parse(struct spv_mod *m, const UINT32 *words, UINT32 wc_total)
                 else
                 {
                     m->id_flags[w[1]] |= IDF_OTHER_DECOR;
-                    if (w[2] == DEC_BuiltIn && wc >= 4 && w[3] == 41u /* SubgroupLocalInvocationId */)
-                        m->var_subgroup_local_id = w[1];
+                    if (w[2] == DEC_BuiltIn && wc >= 4)
+                    {
+                        if (w[3] == 41u /* SubgroupLocalInvocationId */)
+                            m->var_subgroup_local_id = w[1];
+                        else if (w[3] == 24u /* NumWorkgroups */ || w[3] == 26u /* WorkgroupId */
+                                || w[3] == 4424u /* BaseVertex */ || w[3] == 4425u /* BaseInstance */
+                                || w[3] == 4426u /* DrawIndex */)
+                            m->id_flags[w[1]] |= IDF_UNIFORM_BUILTIN;
+                    }
                 }
             }
             else if (op == OP_MemberDecorate && wc >= 4 && w[1] < m->id_cap)
@@ -1281,6 +1293,15 @@ static bool mod_parse(struct spv_mod *m, const UINT32 *words, UINT32 wc_total)
                         }
                     }
                 }
+                else if (fn->insts[ii].op == OP_AccessChain && fn->insts[ii].wc == 7)
+                {
+                    UINT32 base = w[3], slot_id = w[4];
+                    if (base < m->id_cap && (m->id_flags[base] & IDF_NONWRITABLE_SSBO)
+                            && slot_id < m->id_cap && (m->id_flags[slot_id] & IDF_CONST_U32)
+                            && m->id_const_val[slot_id] == XS_DESC_STRIDE_SLOT
+                            && w[2] < m->id_cap)
+                        m->id_flags[w[2]] |= IDF_PURE_META_IMG;
+                }
             }
         }
     }
@@ -1347,7 +1368,8 @@ static bool mod_parse(struct spv_mod *m, const UINT32 *words, UINT32 wc_total)
                     UINT32 base = ptr;
                     if (pfn == (INT32)pos && pii >= 0 && fn->insts[pii].op == OP_AccessChain)
                         base = m->wp.data[fn->insts[pii].w_off + 3];
-                    if (!(base < m->id_cap && (m->id_flags[base] & IDF_READONLY_VAR)))
+                    if (!(ptr < m->id_cap && (m->id_flags[ptr] & IDF_PURE_META_IMG))
+                            && !(base < m->id_cap && (m->id_flags[base] & IDF_READONLY_VAR)))
                         pure = false;
                 }
             }
@@ -2717,9 +2739,10 @@ static bool is_gvn_pure_inst(const struct spv_mod *m, const struct opt_fn *fn, c
         UINT16 pop = 0;
         const UINT32 *pw = get_fn_def(m, fn, ptr, &pop, NULL);
         if (pw && pop == OP_AccessChain) base = pw[3];
-        /* Immutable PushConstant, Input, Uniform (CBV), or UniformConstant (descriptor handle) */
-        return base < m->id_cap && ((m->id_flags[base] & IDF_READONLY_VAR) != 0
-                || ((m->id_flags[base] & IDF_NONWRITABLE_SSBO) != 0 && !fn->has_mem_write));
+        /* Immutable PushConstant, Input, Uniform (CBV), UniformConstant, or XS_DESC_STRIDE_SLOT SSBO */
+        return (ptr < m->id_cap && (m->id_flags[ptr] & IDF_PURE_META_IMG) != 0)
+                || (base < m->id_cap && ((m->id_flags[base] & IDF_READONLY_VAR) != 0
+                || ((m->id_flags[base] & IDF_NONWRITABLE_SSBO) != 0 && !fn->has_mem_write)));
     }
     if (op == OP_ImageFetch)
     {
@@ -2740,6 +2763,7 @@ static bool is_gvn_pure_inst(const struct spv_mod *m, const struct opt_fn *fn, c
     switch (op)
     {
     case OP_AccessChain:
+    case OP_VectorExtractDynamic:
     case OP_VectorShuffle:
     case OP_CompositeConstruct:
     case OP_CompositeExtract:
@@ -2933,14 +2957,19 @@ static UINT32 try_simplify_inst(struct spv_mod *m, struct opt_fn *fn, struct opt
         return 0;
     }
 
-    /* 4. OpCompositeExtract of OpCompositeConstruct */
+    /* 4. Scalar extracts of known vector components */
     if (op == OP_CompositeExtract && wc == 5)
     {
         UINT16 cop = 0;
         UINT32 cwc = 0;
         const UINT32 *cw = get_fn_def(m, fn, w[3], &cop, &cwc);
+        bool pred;
+
         if (cw && cop == OP_CompositeConstruct && 3u + w[4] < cwc)
             return cw[3u + w[4]];
+        if (cw && cop == OP_GroupNonUniformBallot && cwc == 5 && w[4] < 4u
+                && is_const_bool(m, cw[4], &pred) && !pred)
+            return mod_get_const32(m, w[1], 0);
         return 0;
     }
 
@@ -3852,11 +3881,16 @@ static bool is_licm_safe_inst(const struct spv_mod *m, const struct opt_fn *fn,
         UINT16 pop = 0;
         const UINT32 *pw = get_fn_def(m, fn, ptr, &pop, NULL);
         if (pw && pop == OP_AccessChain) base = pw[3];
-        if (!(base < m->id_cap && ((m->id_flags[base] & IDF_READONLY_VAR) != 0
+        if (!(ptr < m->id_cap && (m->id_flags[ptr] & IDF_PURE_META_IMG))
+                && !(base < m->id_cap && ((m->id_flags[base] & IDF_READONLY_VAR) != 0
                 || ((m->id_flags[base] & IDF_NONWRITABLE_SSBO) != 0 && !fn->has_mem_write)))) return false;
-        /* Only hoist memory loads from blocks executed unconditionally per loop entry,
-         * OR PushConstant/Input loads which are always valid */
-        if (!unconditional_in_loop)
+        /* Never hoist NonUniform loads speculatively out of loop bodies. */
+        if ((w[2] < m->id_cap && (m->id_flags[w[2]] & IDF_NONUNIFORM))
+                || (ptr < m->id_cap && (m->id_flags[ptr] & IDF_NONUNIFORM)))
+            return false;
+        /* Only hoist memory loads from blocks executed unconditionally per loop entry
+         * (or PushConstant/Input/PURE_META_IMG loads which are always fault-free). */
+        if (!unconditional_in_loop && !(ptr < m->id_cap && (m->id_flags[ptr] & IDF_PURE_META_IMG)))
         {
             INT32 gi = m->id_gdef[base];
             if (gi < 0) return false;
@@ -3868,11 +3902,18 @@ static bool is_licm_safe_inst(const struct spv_mod *m, const struct opt_fn *fn,
     }
     if (op == OP_ImageFetch)
     {
-        return unconditional_in_loop && w[3] < m->id_cap && (m->id_flags[w[3]] & IDF_PURE_META_IMG) != 0;
+        if (w[3] >= m->id_cap || !(m->id_flags[w[3]] & IDF_PURE_META_IMG)) return false;
+        if ((w[2] < m->id_cap && (m->id_flags[w[2]] & IDF_NONUNIFORM))
+                || (w[3] < m->id_cap && (m->id_flags[w[3]] & IDF_NONUNIFORM)))
+            return false;
+        return unconditional_in_loop;
     }
     if (op == OP_FunctionCall)
     {
-        return unconditional_in_loop && w[3] < m->id_cap && (m->id_flags[w[3]] & IDF_PURE_FN) != 0;
+        /* Pure metadata helpers (e.g. fn_translate_heap_idx) clamp indices on the always-resident
+         * stride buffer and cannot fault, so they can safely hoist once operands are loop-invariant. */
+        return w[3] < m->id_cap && (m->id_flags[w[3]] & IDF_PURE_FN) != 0
+                && !(w[2] < m->id_cap && (m->id_flags[w[2]] & IDF_NONUNIFORM));
     }
     if (op == OP_Phi || op == OP_Variable || op == OP_CopyObject) return false;
     /* Never hoist NonUniform-decorated ops out of conditional blocks */
@@ -3890,11 +3931,12 @@ static bool fn_licm(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
     for (i = fn->rpo_cnt; i-- > 0; )
     {
         UINT32 hdr = fn->rpo[i];
-        UINT32 merge, pre = UINT32_MAX, k, out_preds = 0, j;
+        UINT32 merge, cont, pre = UINT32_MAX, k, out_preds = 0, j;
         bool moved = true;
 
         if (!fn->bbs[hdr].is_loop_hdr) continue;
         merge = fn->bbs[hdr].merge_bb;
+        cont = fn->bbs[hdr].cont_bb;
 
         /* Find unique outside-loop preheader predecessor ending in unconditional OpBranch hdr */
         for (k = 0; k < fn->bbs[hdr].pred_cnt; ++k)
@@ -3927,7 +3969,7 @@ static bool fn_licm(struct spv_mod *m, struct opt_fn *fn, bool *changed_out)
                 if (bi == merge || !bb_dominates(fn, hdr, bi)) continue;
                 if (merge < fn->bb_cnt && bb_dominates(fn, merge, bi)) continue;
 
-                uncond = (bi == hdr);
+                uncond = (bi == hdr) || (cont < fn->bb_cnt && bb_dominates(fn, bi, cont));
                 for (ii = fn->bbs[bi].first; ii >= 0; ii = nxt)
                 {
                     struct opt_inst *in = &fn->insts[ii];
@@ -3993,6 +4035,7 @@ static bool is_trap_free_pure_op(const struct spv_mod *m, const struct opt_inst 
     }
     switch (op)
     {
+    case OP_VectorExtractDynamic:
     case OP_VectorShuffle:
     case OP_CompositeConstruct:
     case OP_CompositeExtract:
@@ -4379,21 +4422,31 @@ static void fn_opt_mul_legacy(struct spv_mod *m, struct opt_fn *fn, UINT32 opt_f
                 if (m->fns[fi].fn_id == fid && m->fns[fi].is_mul_legacy) { is_ml = true; break; }
             if (!is_ml) continue;
             a = w[4]; b = w[5];
-            if (!id_may_be_non_finite(m, fn, a, 3u, keep_tex) && !id_may_be_non_finite(m, fn, b, 3u, keep_tex))
             {
-                UINT32 nw[5], noff;
-                nw[0] = (5u << 16) | OP_FMul;
-                nw[1] = m->t_f32;
-                nw[2] = res_id;
-                nw[3] = a;
-                nw[4] = b;
-                noff = wp_alloc(&m->wp, nw, 5);
-                if (noff != UINT32_MAX)
+                bool a_fin_nz = (a < m->id_cap && (m->id_flags[a] & IDF_CONST_F32)
+                        && (m->id_const_val[a] & 0x7fffffffu) != 0u
+                        && (m->id_const_val[a] & 0x7f800000u) != 0x7f800000u);
+                bool b_fin_nz = (b < m->id_cap && (m->id_flags[b] & IDF_CONST_F32)
+                        && (m->id_const_val[b] & 0x7fffffffu) != 0u
+                        && (m->id_const_val[b] & 0x7f800000u) != 0x7f800000u);
+                if (a == b || a_fin_nz || b_fin_nz
+                        || (!id_may_be_non_finite(m, fn, a, 3u, keep_tex)
+                            && !id_may_be_non_finite(m, fn, b, 3u, keep_tex)))
                 {
-                    in->op = OP_FMul;
-                    in->wc = 5;
-                    in->w_off = noff;
-                    *changed_out = true;
+                    UINT32 nw[5], noff;
+                    nw[0] = (5u << 16) | OP_FMul;
+                    nw[1] = m->t_f32;
+                    nw[2] = res_id;
+                    nw[3] = a;
+                    nw[4] = b;
+                    noff = wp_alloc(&m->wp, nw, 5);
+                    if (noff != UINT32_MAX)
+                    {
+                        in->op = OP_FMul;
+                        in->wc = 5;
+                        in->w_off = noff;
+                        *changed_out = true;
+                    }
                 }
             }
         }
@@ -5017,15 +5070,325 @@ static bool mod_emit_compact(struct spv_mod *m, UINT32 **words_out, UINT32 *wc_o
  * Public Entry Point
  * ============================================================================ */
 
-/* Strip redundant NonUniform decorations revealed by mem2reg/const-fold:
- * 1. OpAccessChain whose index operands are all compile-time constants (IDF_CONST_U32)
- * 2. OpLoad whose pointer is an OpAccessChain without IDF_NONUNIFORM
- * 3. OpSampledImage whose Image and Sampler operands both lack IDF_NONUNIFORM
- * Clearing IDF_NONUNIFORM also unblocks fn_licm hoisting of uniform descriptor loads. */
+/* Helper: returns true if an instruction produces a wave-uniform value whenever all its
+ * operand IDs (from first_op..wc-1) are wave-uniform. */
+static bool is_wave_uniform_pure_op(UINT16 op)
+{
+    switch (op)
+    {
+    case OP_VectorExtractDynamic:
+    case OP_VectorShuffle:
+    case OP_CompositeConstruct:
+    case OP_CompositeExtract:
+    case OP_CompositeInsert:
+    case OP_CopyObject:
+    case OP_ConvertFToU: case OP_ConvertFToS: case OP_ConvertSToF: case OP_ConvertUToF:
+    case OP_UConvert: case OP_SConvert: case OP_FConvert: case OP_Bitcast:
+    case OP_SNegate: case OP_FNegate:
+    case OP_IAdd: case OP_FAdd: case OP_ISub: case OP_FSub:
+    case OP_IMul: case OP_FMul: case OP_UDiv: case OP_SDiv: case OP_FDiv:
+    case OP_UMod: case OP_FRem: case OP_FMod:
+    case OP_IAddCarry: case OP_ISubBorrow: case OP_UMulExtended: case OP_SMulExtended:
+    case OP_IsNan: case OP_IsInf:
+    case OP_LogicalEqual: case OP_LogicalNotEqual: case OP_LogicalOr: case OP_LogicalAnd: case OP_LogicalNot:
+    case OP_Select:
+    case OP_IEqual: case OP_INotEqual:
+    case OP_UGreaterThan: case OP_SGreaterThan: case OP_UGreaterThanEqual: case OP_SGreaterThanEqual:
+    case OP_ULessThan: case OP_SLessThan: case OP_ULessThanEqual: case OP_SLessThanEqual:
+    case OP_FOrdEqual: case OP_FUnordEqual: case OP_FOrdNotEqual: case OP_FUnordNotEqual:
+    case OP_FOrdLessThan: case OP_FUnordLessThan: case OP_FOrdGreaterThan: case OP_FUnordGreaterThan:
+    case OP_FOrdLessThanEqual: case OP_FUnordLessThanEqual: case OP_FOrdGreaterThanEqual: case OP_FUnordGreaterThanEqual:
+    case OP_ShiftRightLogical: case OP_ShiftRightArithmetic: case OP_ShiftLeftLogical:
+    case OP_BitwiseOr: case OP_BitwiseXor: case OP_BitwiseAnd: case OP_Not:
+    case OP_BitFieldInsert: case OP_BitFieldSExtract: case OP_BitFieldUExtract:
+    case OP_BitReverse: case OP_BitCount:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool id_is_uniform(const struct spv_mod *m, UINT32 id)
+{
+    return id < m->id_cap && (m->id_flags[id] & (IDF_CONST_U32 | IDF_CONST_I32 | IDF_CONST_F32
+            | IDF_CONST_BOOL | IDF_SPEC_CONST | IDF_UNDEF | IDF_WAVE_UNIFORM)) != 0;
+}
+
+static bool var_is_desc_array_storage(const struct spv_mod *m, UINT32 var_id)
+{
+    INT32 gi;
+    UINT32 sc;
+    if (var_id >= m->id_cap || (gi = m->id_gdef[var_id]) < 0) return false;
+    if (m->ginsts[gi].op != OP_Variable || m->ginsts[gi].wc < 4u) return false;
+    sc = m->wp.data[m->ginsts[gi].w_off + 3];
+    return sc == SC_StorageBuffer || sc == SC_Uniform || sc == SC_UniformConstant;
+}
+
+/* Strip redundant NonUniform decorations revealed by mem2reg/const-fold AND SSA wave-uniformity:
+ * 1. Propagate IDF_WAVE_UNIFORM from constants, PushConstants, uniform BuiltIns, subgroup
+ *    broadcasts/votes, pure ops, pure helper calls (e.g. translate_heap_idx), and immutable loads.
+ * 2. Any ID itself marked IDF_WAVE_UNIFORM needs no NonUniform decoration.
+ * 3. Any descriptor-array OpAccessChain whose descriptor index (w[4]) is IDF_WAVE_UNIFORM needs
+ *    no NonUniform decoration even when buffer element offsets (w[6]) vary per lane.
+ * 4. OpLoad / OpSampledImage inheriting from non-NonUniform operands clear NonUniform.
+ * Clearing IDF_NONUNIFORM removes NVIDIA Ada waterfall loops and unblocks fn_licm hoisting. */
 static void mod_strip_const_nonuniform(struct spv_mod *m, bool *changed_out)
 {
-    UINT32 fi, bi, gi;
-    bool cleared_any = false;
+    UINT32 fi, bi, gi, pass;
+    bool cleared_any = false, u_changed;
+
+    /* Clear transient IDF_WAVE_UNIFORM before recomputing from current SSA graph */
+    for (gi = 0; gi < m->id_cap; ++gi)
+        m->id_flags[gi] &= ~IDF_WAVE_UNIFORM;
+
+    /* Phase A: Seed global wave-uniform constants and immutable global variables */
+    for (gi = 0; gi < m->ginst_cnt; ++gi)
+    {
+        const struct opt_ginst *g = &m->ginsts[gi];
+        const UINT32 *w;
+        UINT32 rid;
+        if (g->dead) continue;
+        w = m->wp.data + g->w_off;
+        if (g->op == OP_Constant || g->op == OP_ConstantTrue || g->op == OP_ConstantFalse
+                || g->op == OP_ConstantComposite || g->op == OP_ConstantNull
+                || g->op == OP_SpecConstant || g->op == OP_SpecConstantTrue
+                || g->op == OP_SpecConstantFalse || g->op == OP_SpecConstantComposite
+                || g->op == OP_Undef)
+        {
+            rid = (g->wc >= 3u) ? w[2] : 0u;
+            if (rid && rid < m->id_cap) m->id_flags[rid] |= IDF_WAVE_UNIFORM;
+        }
+        else if (g->op == OP_Variable && g->wc >= 4u)
+        {
+            UINT32 vid = w[2], sc = w[3];
+            if (vid < m->id_cap)
+            {
+                if (sc == SC_PushConstant || sc == SC_Uniform || sc == SC_UniformConstant
+                        || (sc == SC_StorageBuffer && (m->id_flags[vid] & IDF_NONWRITABLE_SSBO))
+                        || (sc == SC_Input && (m->id_flags[vid] & IDF_UNIFORM_BUILTIN)))
+                    m->id_flags[vid] |= IDF_WAVE_UNIFORM;
+            }
+        }
+    }
+
+    /* Phase B: Fixed-point SSA wave-uniformity propagation across all functions */
+    for (pass = 0; pass < 6u; ++pass)
+    {
+        u_changed = false;
+
+        /* Propagate uniform arguments into non-entry helper parameters if EVERY live call site passes uniform */
+        for (fi = 0; fi < m->fn_cnt; ++fi)
+        {
+            struct opt_fn *callee = &m->fns[fi];
+            UINT32 p_idx, p_word_off, n_calls = 0;
+            UINT32 all_u_mask = 0;
+            if (callee->dead || callee->is_entry || !callee->param_cnt || callee->param_cnt > 16u) continue;
+            all_u_mask = (1u << callee->param_cnt) - 1u;
+            for (gi = 0; gi < m->fn_cnt && all_u_mask; ++gi)
+            {
+                struct opt_fn *caller = &m->fns[gi];
+                if (caller->dead) continue;
+                for (bi = 0; bi < caller->rpo_cnt && all_u_mask; ++bi)
+                {
+                    INT32 ii;
+                    for (ii = caller->bbs[caller->rpo[bi]].first; ii >= 0 && all_u_mask; ii = caller->insts[ii].next)
+                    {
+                        const struct opt_inst *in = &caller->insts[ii];
+                        const UINT32 *w = m->wp.data + in->w_off;
+                        if (in->op != OP_FunctionCall || in->wc < 4u || w[3] != callee->fn_id) continue;
+                        n_calls++;
+                        for (p_idx = 0; p_idx < callee->param_cnt; ++p_idx)
+                        {
+                            if (4u + p_idx >= in->wc || !id_is_uniform(m, w[4u + p_idx]))
+                                all_u_mask &= ~(1u << p_idx);
+                        }
+                    }
+                }
+            }
+            if (!n_calls || !all_u_mask) continue;
+            for (p_idx = 0, p_word_off = 0; p_idx < callee->param_cnt && p_word_off + 2u < callee->param_wc; ++p_idx)
+            {
+                UINT32 pwc = callee->param_words[p_word_off] >> 16;
+                UINT32 pid = callee->param_words[p_word_off + 2u];
+                if ((all_u_mask & (1u << p_idx)) && pid < m->id_cap && !(m->id_flags[pid] & IDF_WAVE_UNIFORM))
+                {
+                    m->id_flags[pid] |= IDF_WAVE_UNIFORM;
+                    u_changed = true;
+                }
+                if (!pwc) break;
+                p_word_off += pwc;
+            }
+        }
+
+        /* Propagate within each function body in RPO order */
+        for (fi = 0; fi < m->fn_cnt; ++fi)
+        {
+            struct opt_fn *fn = &m->fns[fi];
+            UINT8 *bb_u = NULL;
+            if (fn->dead) continue;
+            if (fn->bb_cnt)
+                bb_u = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, fn->bb_cnt);
+            for (bi = 0; bi < fn->rpo_cnt; ++bi)
+            {
+                UINT32 cur_bb = fn->rpo[bi];
+                INT32 ii;
+                if (bb_u)
+                {
+                    if (bi == 0u) bb_u[cur_bb] = 1u;
+                    else
+                    {
+                        UINT32 pk;
+                        bool all_p_u = (fn->bbs[cur_bb].pred_cnt > 0u);
+                        for (pk = 0; pk < fn->bbs[cur_bb].pred_cnt && all_p_u; ++pk)
+                        {
+                            UINT32 p = fn->preds[fn->bbs[cur_bb].pred_off + pk];
+                            INT32 pterm;
+                            if (!bb_u[p]) { all_p_u = false; break; }
+                            pterm = fn->bbs[p].last;
+                            if (pterm >= 0)
+                            {
+                                UINT16 pop = fn->insts[pterm].op;
+                                const UINT32 *pw = m->wp.data + fn->insts[pterm].w_off;
+                                if (pop == OP_BranchConditional && fn->insts[pterm].wc >= 2u)
+                                {
+                                    if (!id_is_uniform(m, pw[1])) all_p_u = false;
+                                }
+                                else if (pop == OP_Switch && fn->insts[pterm].wc >= 2u)
+                                {
+                                    if (!id_is_uniform(m, pw[1])) all_p_u = false;
+                                }
+                                else if (pop != OP_Branch)
+                                    all_p_u = false;
+                            }
+                        }
+                        if (all_p_u) bb_u[cur_bb] = 1u;
+                    }
+                }
+                for (ii = fn->bbs[cur_bb].first; ii >= 0; ii = fn->insts[ii].next)
+                {
+                    const struct opt_inst *in = &fn->insts[ii];
+                    const UINT32 *w = m->wp.data + in->w_off;
+                    UINT16 op = in->op;
+                    UINT32 rid, k;
+                    bool res_u = false;
+
+                    if (in->wc < 3u) continue;
+                    rid = inst_res_id(w);
+                    if (!rid || rid >= m->id_cap || (m->id_flags[rid] & IDF_WAVE_UNIFORM)) continue;
+
+                    if (op == OP_GroupNonUniformBroadcastFirst || op == OP_GroupNonUniformBroadcast
+                            || op == OP_GroupNonUniformAll || op == OP_GroupNonUniformAny
+                            || op == OP_GroupNonUniformBallot)
+                    {
+                        /* Subgroup/Workgroup scope broadcast/vote/ballot yields a wave-uniform value */
+                        if (in->wc >= 4u && w[3] < m->id_cap && (m->id_flags[w[3]] & IDF_CONST_U32))
+                        {
+                            UINT32 sc = m->id_const_val[w[3]];
+                            if (sc == 2u /* Workgroup */ || sc == 3u /* Subgroup */)
+                                res_u = true;
+                        }
+                    }
+                    else if (is_wave_uniform_pure_op(op))
+                    {
+                        UINT32 first_op = 3u, end_op = in->wc;
+                        if (op == OP_CompositeExtract || op == OP_VectorShuffle)
+                            end_op = (op == OP_VectorShuffle) ? 5u : 4u;
+                        else if (op == OP_CompositeInsert)
+                            end_op = 5u;
+                        res_u = (end_op <= in->wc);
+                        for (k = first_op; k < end_op && res_u; ++k)
+                            if (!id_is_uniform(m, w[k])) res_u = false;
+                    }
+                    else if (op == OP_ExtInst && in->wc >= 6u && w[3] == m->glsl_ext_id)
+                    {
+                        res_u = true;
+                        for (k = 5u; k < in->wc; ++k)
+                            if (!id_is_uniform(m, w[k])) { res_u = false; break; }
+                    }
+                    else if (op == OP_AccessChain && in->wc >= 5u)
+                    {
+                        res_u = id_is_uniform(m, w[3]);
+                        for (k = 4u; k < in->wc && res_u; ++k)
+                            if (!id_is_uniform(m, w[k])) res_u = false;
+                    }
+                    else if (op == OP_Load && in->wc >= 4u && id_is_uniform(m, w[3]))
+                    {
+                        UINT32 ptr = w[3], base = ptr;
+                        INT32 pfn = (ptr < m->id_cap) ? m->id_fdef_fn[ptr] : -1;
+                        INT32 pii = (ptr < m->id_cap) ? m->id_fdef_inst[ptr] : -1;
+                        if (pfn == (INT32)fi && pii >= 0 && fn->insts[pii].op == OP_AccessChain)
+                            base = m->wp.data[fn->insts[pii].w_off + 3];
+                        if (ptr < m->id_cap && (m->id_flags[ptr] & IDF_PURE_META_IMG))
+                            res_u = true;
+                        else if (base < m->id_cap && id_is_uniform(m, base) && m->id_gdef[base] >= 0)
+                        {
+                            const struct opt_ginst *bg = &m->ginsts[m->id_gdef[base]];
+                            if (bg->op == OP_Variable && bg->wc >= 4u)
+                            {
+                                UINT32 bsc = m->wp.data[bg->w_off + 3];
+                                if (bsc == SC_PushConstant || bsc == SC_Uniform || bsc == SC_UniformConstant
+                                        || (bsc == SC_Input && (m->id_flags[base] & IDF_UNIFORM_BUILTIN))
+                                        || (bsc == SC_StorageBuffer && (m->id_flags[base] & IDF_NONWRITABLE_SSBO) && !fn->has_mem_write))
+                                    res_u = true;
+                            }
+                        }
+                    }
+                    else if (op == OP_ImageFetch && in->wc >= 5u)
+                    {
+                        if (w[3] < m->id_cap && (m->id_flags[w[3]] & IDF_PURE_META_IMG) && id_is_uniform(m, w[4]))
+                            res_u = true;
+                    }
+                    else if (op == OP_FunctionCall && in->wc >= 4u)
+                    {
+                        if (w[3] < m->id_cap && (m->id_flags[w[3]] & IDF_PURE_FN))
+                        {
+                            res_u = true;
+                            for (k = 4u; k < in->wc; ++k)
+                                if (!id_is_uniform(m, w[k])) { res_u = false; break; }
+                        }
+                    }
+                    else if (op == OP_Phi && in->wc >= 5u)
+                    {
+                        /* Uniform if either (a) block control flow is provably wave-uniform and all
+                         * incoming values are wave-uniform (e.g. table_base_to_xbox / heap_page_lookup),
+                         * or (b) every incoming value is the exact same uniform ID. */
+                        UINT32 first_v = w[3];
+                        if (bb_u && bb_u[cur_bb])
+                        {
+                            res_u = true;
+                            for (k = 3u; k + 1u < in->wc; k += 2u)
+                                if (!id_is_uniform(m, w[k])) { res_u = false; break; }
+                        }
+                        else if (id_is_uniform(m, first_v))
+                        {
+                            res_u = true;
+                            for (k = 5u; k + 1u < in->wc; k += 2u)
+                                if (w[k] != first_v) { res_u = false; break; }
+                        }
+                    }
+
+                    if (res_u)
+                    {
+                        m->id_flags[rid] |= IDF_WAVE_UNIFORM;
+                        u_changed = true;
+                    }
+                }
+            }
+            if (bb_u) HeapFree(GetProcessHeap(), 0, bb_u);
+        }
+        if (!u_changed) break;
+    }
+
+    /* Phase C: Strip NonUniform on wave-uniform IDs, uniform descriptor-array AccessChains,
+     * and downstream OpLoad / OpSampledImage */
+    for (gi = 0; gi < m->id_cap; ++gi)
+    {
+        if ((m->id_flags[gi] & (IDF_NONUNIFORM | IDF_WAVE_UNIFORM)) == (IDF_NONUNIFORM | IDF_WAVE_UNIFORM))
+        {
+            m->id_flags[gi] &= ~IDF_NONUNIFORM;
+            cleared_any = true;
+        }
+    }
 
     for (fi = 0; fi < m->fn_cnt; ++fi)
     {
@@ -5045,20 +5408,26 @@ static void mod_strip_const_nonuniform(struct spv_mod *m, bool *changed_out)
                 if (rid >= m->id_cap || !(m->id_flags[rid] & IDF_NONUNIFORM)) continue;
                 if (op == OP_AccessChain)
                 {
-                    UINT32 k;
-                    bool all_const = (in->wc >= 5u);
-                    for (k = 4u; k < in->wc; ++k)
-                    {
-                        if (w[k] >= m->id_cap || !(m->id_flags[w[k]] & IDF_CONST_U32))
-                        {
-                            all_const = false;
-                            break;
-                        }
-                    }
-                    if (all_const)
+                    /* For descriptor arrays (StorageBuffer/Uniform/UniformConstant), only w[4]
+                     * indexes the descriptor array; inner struct/element offsets may vary per lane. */
+                    if (in->wc >= 5u && var_is_desc_array_storage(m, w[3]) && id_is_uniform(m, w[4]))
                     {
                         m->id_flags[rid] &= ~IDF_NONUNIFORM;
                         cleared_any = true;
+                    }
+                    else
+                    {
+                        UINT32 k;
+                        bool all_u = (in->wc >= 5u);
+                        for (k = 4u; k < in->wc; ++k)
+                        {
+                            if (!id_is_uniform(m, w[k])) { all_u = false; break; }
+                        }
+                        if (all_u)
+                        {
+                            m->id_flags[rid] &= ~IDF_NONUNIFORM;
+                            cleared_any = true;
+                        }
                     }
                 }
                 else if (op == OP_Load && in->wc >= 4u && w[3] < m->id_cap)
@@ -5083,17 +5452,29 @@ static void mod_strip_const_nonuniform(struct spv_mod *m, bool *changed_out)
             }
         }
     }
-    if (!cleared_any) return;
-    for (gi = 0; gi < m->ginst_cnt; ++gi)
+    /* Also deduplicate any repeated OpDecorate %id NonUniform (illegal per spirv-val) */
     {
-        struct opt_ginst *g = &m->ginsts[gi];
-        const UINT32 *w;
-        if (g->dead || g->sec != 1 || g->op != OP_Decorate || g->wc < 3u) continue;
-        w = m->wp.data + g->w_off;
-        if (w[2] == DEC_NonUniform && w[1] < m->id_cap && !(m->id_flags[w[1]] & IDF_NONUNIFORM))
-            g->dead = true;
+        UINT8 *seen_nu = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, m->id_cap);
+        for (gi = 0; gi < m->ginst_cnt; ++gi)
+        {
+            struct opt_ginst *g = &m->ginsts[gi];
+            const UINT32 *w;
+            if (g->dead || g->sec != 1 || g->op != OP_Decorate || g->wc < 3u) continue;
+            w = m->wp.data + g->w_off;
+            if (w[2] == DEC_NonUniform && w[1] < m->id_cap)
+            {
+                if (!(m->id_flags[w[1]] & IDF_NONUNIFORM) || (seen_nu && seen_nu[w[1]]))
+                {
+                    g->dead = true;
+                    cleared_any = true;
+                }
+                else if (seen_nu)
+                    seen_nu[w[1]] = 1u;
+            }
+        }
+        if (seen_nu) HeapFree(GetProcessHeap(), 0, seen_nu);
     }
-    if (changed_out) *changed_out = true;
+    if (cleared_any && changed_out) *changed_out = true;
 }
 
 bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout, UINT32 opt_flags)
@@ -5146,6 +5527,7 @@ bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout, UINT32 op
         for (round = 0; round < 4u; ++round)
         {
             bool any_changed = false;
+            if (round < 2u) mod_strip_const_nonuniform(&m, &any_changed);
             for (fi = 0; fi < m.fn_cnt; ++fi)
             {
                 struct opt_fn *fn = &m.fns[fi];
@@ -5158,7 +5540,6 @@ bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout, UINT32 op
                 if (!fn_gvn_facts_simplify(&m, fn, giant_fn, &any_changed)) { mod_free(&m); return false; }
                 if (!fn_unwrap_guarded_selects(&m, fn, &any_changed)) { mod_free(&m); return false; }
                 if (round < 2u) fn_opt_mul_legacy(&m, fn, opt_flags, &any_changed);
-                if (round < 2u) mod_strip_const_nonuniform(&m, &any_changed);
                 if (round < 2u && !giant_fn)
                 {
                     if (!fn_licm(&m, fn, &any_changed)) { mod_free(&m); return false; }
@@ -5166,6 +5547,7 @@ bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout, UINT32 op
                 fn_dedup_barriers(&m, fn, &any_changed);
                 if (!fn_simplify_cfg(&m, fn, &any_changed)) { mod_free(&m); return false; }
             }
+            if (round == 0u) mod_strip_const_nonuniform(&m, &any_changed);
             if (!mod_dce(&m)) { mod_free(&m); return false; }
             if (!any_changed) break;
         }

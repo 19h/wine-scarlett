@@ -2498,7 +2498,8 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
         }
         if (!probed)
         {
-            xs_pso_compile_stage(p, p->ms.data, p->ms.size, XS_STAGE_MS, 0, &ms_spv, &ms_sz, NULL);
+            UINT32 ms_flags = (!p->ps.data || !p->ps.size) ? XS_SHADER_MS_NO_PS : 0u;
+            xs_pso_compile_stage(p, p->ms.data, p->ms.size, XS_STAGE_MS, ms_flags, &ms_spv, &ms_sz, NULL);
             if (p->ps.data && p->ps.size)
                 xs_pso_compile_stage(p, p->ps.data, p->ps.size, XS_STAGE_PS, a8_rt_mask, &ps_spv, &ps_sz, NULL);
             if (getenv("XS_DUMP_MESH_IDS") && rtf.NumRenderTargets >= 3 && rtf.RTFormats[1] == DXGI_FORMAT_R8G8B8A8_UNORM)

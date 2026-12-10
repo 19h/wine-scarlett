@@ -344,7 +344,7 @@ bool xs_upload_slot_ready(const struct xs_upload_recording *upload)
     ID3D12Fence *fence;
 
     if (!pending) return true;
-    fence = q->upload_epoch_slots & (1u << upload->slot) ? q->epoch_fence : q->upload_fence;
+    fence = (q->upload_epoch_slots & (1ull << upload->slot)) ? q->epoch_fence : q->upload_fence;
     return fence && ID3D12Fence_GetCompletedValue(fence) >= pending;
 }
 
@@ -368,7 +368,7 @@ static void xs_barrier_all_diag(ID3D12GraphicsCommandList *list)
 
 static void xs_upload_pre_barrier(ID3D12GraphicsCommandList *list)
 {
-    static HRESULT (CDECL *full_barrier)(ID3D12GraphicsCommandList *);
+    static HRESULT (CDECL *pre_barrier)(ID3D12GraphicsCommandList *);
     static LONG resolved;
 
     if (!resolved)
@@ -377,10 +377,19 @@ static void xs_upload_pre_barrier(ID3D12GraphicsCommandList *list)
         HMODULE backend = GetModuleHandleW(L"wined3d.dll");
 
         if ((!option || strcmp(option, "0")) && backend)
-            full_barrier = (void *)GetProcAddress(backend, "vkd3d_full_memory_barrier");
+        {
+            if (option && !strcmp(option, "full"))
+                pre_barrier = (void *)GetProcAddress(backend, "vkd3d_full_memory_barrier");
+            else
+            {
+                pre_barrier = (void *)GetProcAddress(backend, "vkd3d_upload_pre_barrier");
+                if (!pre_barrier)
+                    pre_barrier = (void *)GetProcAddress(backend, "vkd3d_full_memory_barrier");
+            }
+        }
         InterlockedExchange(&resolved, 1);
     }
-    if (full_barrier) full_barrier(list);
+    if (pre_barrier) pre_barrier(list);
 }
 
 static ID3D12GraphicsCommandList *xs_get_upload_list_ex(struct xs_upload_recording *upload, bool wait)
@@ -388,7 +397,7 @@ static ID3D12GraphicsCommandList *xs_get_upload_list_ex(struct xs_upload_recordi
     struct xs_cmd_queue *q = upload->queue;
     UINT32 slot = upload->slot;
     UINT64 pending = q->upload_slot_fence_val[slot];
-    bool epoch = q->upload_epoch_slots & (1u << slot);
+    bool epoch = (q->upload_epoch_slots & (1ull << slot)) != 0;
 
     if (upload->attempted) return upload->list;
     if (!wait && !xs_upload_slot_ready(upload)) return NULL;
@@ -1607,13 +1616,13 @@ static void xs_cq_retire_uploads(struct xs_cmd_queue *q, UINT32 slot, UINT64 epo
     {
         fence = q->epoch_fence;
         value = q->upload_epoch_val = epoch;
-        q->upload_epoch_slots |= 1u << slot;
+        q->upload_epoch_slots |= 1ull << slot;
     }
     else
     {
         fence = q->upload_fence;
         value = ++q->upload_fence_val;
-        q->upload_epoch_slots &= ~(1u << slot);
+        q->upload_epoch_slots &= ~(1ull << slot);
         ID3D12CommandQueue_Signal(q->host_queue, fence, value);
     }
     q->upload_slot_fence_val[slot] = value;
@@ -2318,7 +2327,7 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
         if (host_cls != stack_cls) HeapFree(GetProcessHeap(), 0, host_cls);
         return false;
     }
-    if (sync || q->dev->sparse) xs_ft_add(XS_FT_UPLOADS, ft0);
+    if (sync || q->dev->sparse || upload_cl) xs_ft_add(XS_FT_UPLOADS, ft0);
     gp_t0 = xs_ft_now();
     {
         struct xs_device *dev = q->dev;
@@ -2711,9 +2720,10 @@ static void xs_sched_pump(struct xs_device *dev, int force_all, struct xs_cmd_qu
     struct xs_held **extended_popped = NULL;
     ID3D12CommandQueue *watch_queue = NULL;
     /* Everything sent here that was enqueued before the last sync shares it: 1 = made,
-     * 2 = made on a direct queue (only that one uploads textures). Without coalescing, each batch syncs. */
-    UINT synced = 0;
-    UINT64 synced_seq = 0;
+     * 2 = made on a direct queue (only that one uploads textures). Persist across pump calls
+     * under submit_lock so yielding for Present never forces a duplicate write-watch sync. */
+    UINT synced = (coalesce_ms && !dev->sparse) ? dev->last_watch_sync_flags : 0;
+    UINT64 synced_seq = (coalesce_ms && !dev->sparse) ? dev->last_watch_sync_seq : 0;
     bool progress, allow_force_present = force_all != 0;
 
     EnterCriticalSection(&dev->sched_lock);
@@ -2744,8 +2754,9 @@ static void xs_sched_pump(struct xs_device *dev, int force_all, struct xs_cmd_qu
             struct xs_cmd_queue *q = dev->epoch_queues[oi];
             struct xs_held *h = q ? q->held_head : NULL;
             if (!h) continue;
-            if (h->kind != XS_HELD_PART || !h->deferred || force_all || presenting
-                    || (now >= h->since_ms && now - h->since_ms >= coalesce_ms))
+            if ((h->kind == XS_HELD_PART && (!h->deferred || force_all || presenting
+                        || (now >= h->since_ms && now - h->since_ms >= coalesce_ms)))
+                    || (h->kind == XS_HELD_FENCE_WAIT && h->host_fence && !xs_sched_fence_ready(dev, h)))
                 if (h->enq_seq > ready_seq) ready_seq = h->enq_seq;
         }
         if (ready_seq)
@@ -2889,6 +2900,7 @@ static void xs_sched_pump(struct xs_device *dev, int force_all, struct xs_cmd_qu
                 {
                     synced = 0;
                     watch_queue = NULL;
+                    if (!dev->sparse) dev->last_watch_sync_flags = 0;
                 }
                 sync = dev->sparse ? !plain || watch_queue != q->host_queue
                         : !coalesce_ms || (!(synced & 2) && !(synced && !direct));
@@ -2928,10 +2940,17 @@ static void xs_sched_pump(struct xs_device *dev, int force_all, struct xs_cmd_qu
                 {
                     synced |= direct ? 3 : 1;
                     synced_seq = sync_watermark;
+                    if (!dev->sparse)
+                    {
+                        dev->last_watch_sync_flags = synced;
+                        dev->last_watch_sync_seq = synced_seq;
+                    }
                 }
                 progress = true;
             }
         }
+        if (!presenting && !force_all && ReadAcquire(&dev->present_waiting) > 0)
+            break;
         if (!progress && presenting && !allow_force_present)
         {
             allow_force_present = true;
@@ -4330,7 +4349,9 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
         LONG64 pump_t0 = xs_ft_now();
 
         /* the frame is over: flush deferred lists on all queues and drain this queue in ONE shared sync */
+        InterlockedIncrement(&q->dev->present_waiting);
         EnterCriticalSection(&q->dev->submit_lock);
+        InterlockedDecrement(&q->dev->present_waiting);
         xs_sched_pump(q->dev, 0, q, xs_coalesce_ms() != 0);
         if (q->dev->async_compute_host_queue && q->dev->cmp_sync_fence && q->dev->cmp_sync_val && q->host_queue)
             ID3D12CommandQueue_Wait(q->host_queue, q->dev->cmp_sync_fence, q->dev->cmp_sync_val);

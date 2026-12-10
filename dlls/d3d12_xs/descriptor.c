@@ -186,7 +186,12 @@ static inline void xs_desc_track_sweep_slot(struct xs_desc_heap *h, UINT32 idx)
         {
             __atomic_fetch_or(word, bit, __ATOMIC_RELAXED);
             if (entry->res)
+            {
                 __atomic_fetch_add(&entry->res->raw_use_generation, 1, __ATOMIC_RELEASE);
+                if (__atomic_load_n(&entry->res->raw_deferred_remap, __ATOMIC_ACQUIRE)
+                        || __atomic_load_n(&entry->res->raw_deferred_dirty, __ATOMIC_ACQUIRE))
+                    xs_raw_replay_deferred_dirty(h->dev, entry->res);
+            }
         }
         else
             __atomic_fetch_and(word, ~bit, __ATOMIC_RELAXED);
@@ -1145,6 +1150,9 @@ static bool xs_create_staged_buf_srv(struct xs_desc_heap *heap, UINT32 idx, UINT
     return true;
 }
 
+static __thread const struct xs_desc_heap *xs_desc_watch_scan_heap;
+static __thread UINT32 xs_desc_watch_scan_idx = ~0u;
+
 static inline void xs_desc_set_slot_meta(struct xs_desc_heap *h, UINT32 idx, UINT32 host_idx,
         UINT32 meta, UINT32 records)
 {
@@ -1167,7 +1175,8 @@ static inline void xs_desc_set_slot_meta(struct xs_desc_heap *h, UINT32 idx, UIN
         if (!ReadAcquire64(epoch)) InterlockedAdd64(epoch, 2);
     }
     xs_desc_track_sweep_slot(h, idx);
-    xs_desc_invalidate_watch_slot(h, idx);
+    if (!(xs_desc_watch_scan_heap == h && xs_desc_watch_scan_idx == idx))
+        xs_desc_invalidate_watch_slot(h, idx);
     if (h && h->stride_ptr && host_idx < XS_DESC_STRIDE_SLOT)
     {
         if (!(meta & 0x3fffu) && !xs_desc_raw_window_meta(meta)) meta |= 4u;
@@ -1661,7 +1670,7 @@ struct xs_desc_flush_pool
 };
 
 static void xs_desc_flush_run_items(struct xs_device *dev, struct xs_desc_heap *h,
-        const struct xs_desc_flush_item *items, UINT32 count, volatile LONG *next_idx, bool own_batch)
+        const struct xs_desc_flush_item *items, UINT32 count, volatile LONG *next_idx, bool open_write_batch)
 {
     static void (CDECL *begin_write_batch)(ID3D12Device *, struct vkd3d_descriptor_write_batch *);
     static void (CDECL *end_write_batch)(struct vkd3d_descriptor_write_batch *);
@@ -1684,12 +1693,12 @@ static void xs_desc_flush_run_items(struct xs_device *dev, struct xs_desc_heap *
         }
         InitOnceComplete(&batch_init, 0, NULL);
     }
-    if (own_batch && begin_write_batch && end_write_batch)
+    if (open_write_batch && begin_write_batch && end_write_batch)
     {
         begin_write_batch((ID3D12Device *)dev->host_dev, &wb);
         wb_active = true;
     }
-    if (own_batch && set_group_batch) set_group_batch(h->host_heap);
+    if (set_group_batch) set_group_batch(h->host_heap);
 
     while ((idx = InterlockedIncrement(next_idx) - 1) < (LONG)count)
     {
@@ -1701,7 +1710,7 @@ static void xs_desc_flush_run_items(struct xs_device *dev, struct xs_desc_heap *
         xs_desc_unlock_pages(dev, &guard);
     }
 
-    if (own_batch && set_group_batch) set_group_batch(NULL);
+    if (set_group_batch) set_group_batch(NULL);
     if (wb_active) end_write_batch(&wb);
 }
 
@@ -1845,7 +1854,8 @@ void xs_desc_audit_heap_usage(struct xs_device *dev)
  * Recording threads call with blocking=false so they never convoy behind another
  * thread's page population; submission paths call with blocking=true to ensure
  * every newly mapped page is populated before the GPU sees it. */
-static void xs_desc_flush_pending_pages_impl(struct xs_device *dev, struct xs_desc_heap *h, bool blocking)
+static void xs_desc_flush_pending_pages_impl(struct xs_device *dev, struct xs_desc_heap *h,
+        bool blocking, bool caller_has_batch)
 {
     struct { UINT32 pool, generation; } pending[256];
     struct xs_desc_flush_item work[256];
@@ -1911,7 +1921,7 @@ static void xs_desc_flush_pending_pages_impl(struct xs_device *dev, struct xs_de
                 WakeAllConditionVariable(&pool_thr->start_cv);
                 ReleaseSRWLockExclusive(&pool_thr->lock);
 
-                xs_desc_flush_run_items(dev, h, work, m, &pool_thr->next_idx, !blocking);
+                xs_desc_flush_run_items(dev, h, work, m, &pool_thr->next_idx, !caller_has_batch);
 
                 AcquireSRWLockExclusive(&pool_thr->lock);
                 while (pool_thr->remaining_workers > 0)
@@ -1921,7 +1931,7 @@ static void xs_desc_flush_pending_pages_impl(struct xs_device *dev, struct xs_de
             else
             {
                 volatile LONG single_idx = 0;
-                xs_desc_flush_run_items(dev, h, work, m, &single_idx, !blocking);
+                xs_desc_flush_run_items(dev, h, work, m, &single_idx, !caller_has_batch);
             }
             AcquireSRWLockExclusive(&h->page_lock);
             for (i = 0; i < m; ++i)
@@ -1940,7 +1950,12 @@ static void xs_desc_flush_pending_pages_impl(struct xs_device *dev, struct xs_de
 
 void xs_desc_flush_pending_pages(struct xs_device *dev, struct xs_desc_heap *h)
 {
-    xs_desc_flush_pending_pages_impl(dev, h, true);
+    xs_desc_flush_pending_pages_impl(dev, h, true, false);
+}
+
+void xs_desc_flush_pending_pages_batched(struct xs_device *dev, struct xs_desc_heap *h)
+{
+    xs_desc_flush_pending_pages_impl(dev, h, true, true);
 }
 
 static inline void xs_desc_flush_pending_pages_try(struct xs_device *dev, struct xs_desc_heap *h)
@@ -1955,7 +1970,7 @@ static inline void xs_desc_flush_pending_pages_try(struct xs_device *dev, struct
     /* Batch at least 8 pending pages before opportunistically flushing on a recording thread
      * so the 4-worker parallel flush pool runs at full parallelism instead of 1-page serial calls. */
     if (!h || __atomic_load_n(&h->pending_count, __ATOMIC_ACQUIRE) < 8u) return;
-    xs_desc_flush_pending_pages_impl(dev, h, false);
+    xs_desc_flush_pending_pages_impl(dev, h, false, false);
 }
 
 /* Map an Xbox descriptor index into the bounded host Vulkan descriptor heap (see XS_DESC_RING_BASE). */
@@ -2308,6 +2323,7 @@ static inline void xs_desc_note_synced_watch_slot_locked(struct xs_device *dev, 
     bool mapped = false;
 
     if (!h || !h->watch_pages || !dw || idx >= h->desc.NumDescriptors) return;
+    if (xs_desc_watch_scan_heap == h && xs_desc_watch_scan_idx == idx) return;
     block = idx / XS_DESC_WATCH_SLOTS;
     page = xs_desc_find_watch_page(h, block);
     if (!page || page->page_id != block + 1 || page->bypass) return;
@@ -2465,15 +2481,19 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
                 same ? de->staged_host_va : 0, de->staged_host_sz,
                 &unchanged, &staged, &staged_size, &native_va_generation))
         {
-            D3D12_SHADER_RESOURCE_VIEW_DESC null_view = {0};
-            null_view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-            null_view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            null_view.Format = DXGI_FORMAT_R32_TYPELESS;
-            null_view.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-            null_view.Buffer.NumElements = 1;
-            xs_desc_invalidate_table_slot(dst_heap, idx);
-            if (!dev->create_ssbo_srv || !dev->create_ssbo_srv(dev->host_dev0, NULL, 0, 0, dst))
-                ID3D12Device2_CreateShaderResourceView(dev->host_dev, NULL, &null_view, dst);
+            if (same && !de->res && !de->staged_host_va && !de->native_buffer_va_generation)
+                return;
+            {
+                D3D12_SHADER_RESOURCE_VIEW_DESC null_view = {0};
+                null_view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                null_view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                null_view.Format = DXGI_FORMAT_R32_TYPELESS;
+                null_view.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+                null_view.Buffer.NumElements = 1;
+                xs_desc_invalidate_table_slot(dst_heap, idx);
+                if (!dev->create_ssbo_srv || !dev->create_ssbo_srv(dev->host_dev0, NULL, 0, 0, dst))
+                    ID3D12Device2_CreateShaderResourceView(dev->host_dev, NULL, &null_view, dst);
+            }
         }
         if (unchanged)
         {
@@ -4669,8 +4689,12 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
                         continue;
                     }
                 }
+                xs_desc_watch_scan_heap = h;
+                xs_desc_watch_scan_idx = first + slot;
                 state = xs_desc_scan_slot_locked(dev, h, first + slot, records[slot], generation,
                         true, host_first + slot, pool_generation);
+                xs_desc_watch_scan_heap = NULL;
+                xs_desc_watch_scan_idx = ~0u;
                 page->accepted[w] &= ~bit;
                 page->mapped[w] &= ~bit;
                 if (state != XS_DESC_WATCH_RECHECK)
@@ -4712,7 +4736,11 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
             if (!(page->accepted[word] & bit) || memcmp(records[i], page->records[slot], sizeof(records[0])))
             {
                 any_scanned = true;
+                xs_desc_watch_scan_heap = h;
+                xs_desc_watch_scan_idx = idx + i;
                 state = xs_desc_scan_slot_locked(dev, h, idx + i, records[i], generation, true, host_first + i, pool_generation);
+                xs_desc_watch_scan_heap = NULL;
+                xs_desc_watch_scan_idx = ~0u;
                 page->accepted[word] &= ~bit;
                 page->mapped[word] &= ~bit;
                 if (state != XS_DESC_WATCH_RECHECK)
@@ -6112,7 +6140,9 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
             ssrv.Buffer.FirstElement = 0;
             ssrv.Buffer.NumElements = metadata_elems;
             shdst.ptr = h->host_cpu_start.ptr + (SIZE_T)XS_DESC_STRIDE_SLOT * h->host_inc;
-            ID3D12Device2_CreateShaderResourceView(dev->host_dev, h->stride_buf, &ssrv, shdst);
+            if (!dev->create_ssbo_srv || !dev->create_ssbo_srv(dev->host_dev0, h->stride_buf,
+                    0, (UINT64)metadata_elems * 4ull, shdst))
+                ID3D12Device2_CreateShaderResourceView(dev->host_dev, h->stride_buf, &ssrv, shdst);
         }
     }
 

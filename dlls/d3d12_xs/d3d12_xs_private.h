@@ -666,6 +666,7 @@ struct xs_retired_host_res
     struct xs_sparse_view *sparse;
     bool            unmap;
     bool            is_pooled;
+    bool            swept_raw;
     UINT8           pool_idx;
     UINT32          pool_block;
     UINT64          pool_off;
@@ -1042,6 +1043,7 @@ struct xs_device
     LONG                        placed_uav_buf_count;
     UINT64                      last_shadow_verify_frame;
     volatile UINT64             dbg_present_count;
+    volatile LONG               present_waiting;
     struct xs_sparse_state     *sparse;
     struct wine_d3d12_uniform_buffer_limits host_uniform_buffer_limits;
     struct xs_watch_plan       *watch_plan;
@@ -1198,11 +1200,15 @@ struct xs_resource
     bool                      static_upload_partial; /* whole-view checksum predates a page refresh */
     UINT8                     static_upload_clean_streak; /* consecutive unchanged full-hash scans */
     /* host copy of a raw title texture (is_raw_placed), see xs_device_sweep_host_copies in resource.c */
+    UINT32                    wbuf_idx;           /* slot in dev->wbuf_cache[] (dev->lock) */
     UINT32                    raw_index;          /* slot in dev->raw_placed_res[], ~0u = not listed (dev->lock) */
     UINT8                     raw_zero_sweeps;    /* the last sweep found no descriptor entry naming it and nobody
                                                    * asked for it since (dev->lock) */
     bool                      raw_host_sysmem;    /* its host memory is in a system-memory pool block */
     bool                      defer_host_release; /* xs_resource_free_body: the host image leaves through the retire queue */
+    bool                      swept_raw_release;  /* dropped by RAW_SWEEP (0 descriptor refs verified across 2 sweeps) */
+    bool                      raw_deferred_dirty; /* stream_dirty arrived while raw_zero_sweeps != 0; replay on reuse */
+    bool                      raw_deferred_remap; /* remap arrived while raw_zero_sweeps != 0; replay on reuse */
     ULONGLONG                 raw_touch_ms;       /* when it was made or last asked for (dev->lock) */
     UINT64                    raw_use_generation; /* changes when a caller obtains the cached copy (dev->lock) */
     UINT64                    raw_host_bytes;     /* host memory it takes */
@@ -1445,6 +1451,7 @@ struct xs_shader_blob
 #define XS_SHADER_IMAGE_ATOMIC64 (1u << 28)
 #define XS_SHADER_PACKED_B5_UAV (1u << 29)
 #define XS_SHADER_FRAGMENT_BARYCENTRIC (1u << 30)
+#define XS_SHADER_MS_NO_PS (1u << 31)
 
 static inline UINT32 xs_blob_tag(const struct xs_shader_blob *b)
 {
@@ -1927,7 +1934,7 @@ struct xs_cmd_queue
     HANDLE                   present_event;
     UINT64                   present_count;
     /* Pre-submit XMem placed texture/buffer upload state (per-queue ring: zero cross-queue fence deadlocks!) */
-#define XS_UPLOAD_SLOTS 32
+#define XS_UPLOAD_SLOTS 64
     ID3D12CommandAllocator    *upload_alloc[XS_UPLOAD_SLOTS];
     ID3D12GraphicsCommandList *upload_cl[XS_UPLOAD_SLOTS];
     UINT64                     upload_slot_fence_val[XS_UPLOAD_SLOTS];
@@ -1941,7 +1948,7 @@ struct xs_cmd_queue
     UINT64                     sync_fence_val;
     HANDLE                     sync_event;
     UINT64                     upload_epoch_val;
-    UINT32                     upload_epoch_slots; /* slots retired by epoch_fence instead of upload_fence */
+    UINT64                     upload_epoch_slots; /* slots retired by epoch_fence instead of upload_fence */
     /* XS_PSO_OVERLAY: one mapped upload buffer per present slot (sc_lock), and the drops of the last frame */
     ID3D12Resource            *overlay_buffers[3];
     BYTE                      *overlay_data[3];
@@ -2112,6 +2119,7 @@ struct xs_dirty_tex_item
 void xs_device_mark_transient_submitted(struct xs_device *dev, ID3D12CommandQueue *host_queue);
 ID3D12Fence *xs_device_prepare_transient_signal(struct xs_device *dev, UINT64 *value);
 void xs_resource_track_static_upload(struct xs_resource *res);
+void xs_raw_replay_deferred_dirty(struct xs_device *dev, struct xs_resource *r);
 UINT32 xs_device_collect_dirty_placed_resources(struct xs_device *dev, struct xs_dirty_tex_item *out_texs, UINT32 cap);
 UINT32 xs_device_collect_raw_dirty_textures(struct xs_device *dev, struct xs_dirty_tex_item *out_texs,
         UINT32 start, UINT32 cap);
@@ -2328,6 +2336,7 @@ static inline void xs_desc_unlock_pages(struct xs_device *dev, const struct xs_d
 }
 
 void xs_desc_flush_pending_pages(struct xs_device *dev, struct xs_desc_heap *h);
+void xs_desc_flush_pending_pages_batched(struct xs_device *dev, struct xs_desc_heap *h);
 void xs_desc_flush_pool_destroy(struct xs_device *dev);
 void xs_desc_audit_heap_usage(struct xs_device *dev);
 bool xs_desc_has_dirty_stride(struct xs_device *dev);

@@ -27,7 +27,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x58534380u /* Keep UAV Coherent by default; retain entry-hoisted metadata and v4u32 CBV loads. */
+#define SHADER_CACHE_VERSION 0x58534384u /* Wave 8B: w64 CS unfolding, direct f32 image_load SRV, fast FP (med3/trig/fract), relax FP mode, targeted mul_legacy, cs_mask_mode uniformity fix. */
 #define MEM_CACHE_BUCKETS    1024u
 #define CACHE_DIR_CHARS (MAX_PATH - (ARRAY_SIZE(L"\\00000000000000000000000000000000.spv") - 1))
 
@@ -45,6 +45,167 @@ static LONG                   g_cache_init;
 static struct mem_cache_entry *g_buckets[MEM_CACHE_BUCKETS];
 static WCHAR                  g_cache_dir[MAX_PATH];
 static bool                   g_cache_dir_ready;
+
+struct xs_u128_entry
+{
+    UINT64 h0;
+    UINT64 h1;
+};
+
+struct xs_u128_set
+{
+    struct xs_u128_entry *slots;
+    UINT32                cap;   /* power of 2 */
+    UINT32                count;
+};
+
+static SRWLOCK            g_used_pso_lock = SRWLOCK_INIT;
+static struct xs_u128_set g_used_pso_set;
+static struct xs_u128_set g_disk_spv_set;
+static bool               g_used_pso_loaded;
+static HANDLE             g_used_pso_file = INVALID_HANDLE_VALUE;
+
+static bool u128_set_grow(struct xs_u128_set *s, UINT32 new_cap)
+{
+    struct xs_u128_entry *ns;
+    UINT32 i, mask;
+
+    ns = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, new_cap * sizeof(*ns));
+    if (!ns) return false;
+    mask = new_cap - 1u;
+    for (i = 0; i < s->cap; ++i)
+    {
+        if (!s->slots[i].h0 && !s->slots[i].h1) continue;
+        {
+            UINT32 pos = (UINT32)(s->slots[i].h0 ^ (s->slots[i].h1 >> 32)) & mask;
+            while (ns[pos].h0 || ns[pos].h1)
+                pos = (pos + 1u) & mask;
+            ns[pos] = s->slots[i];
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, s->slots);
+    s->slots = ns;
+    s->cap = new_cap;
+    return true;
+}
+
+static bool u128_set_contains(const struct xs_u128_set *s, UINT64 h0, UINT64 h1)
+{
+    UINT32 mask, pos;
+
+    if (!s->slots || !s->cap) return false;
+    if (!h0 && !h1) h0 = 1u;
+    mask = s->cap - 1u;
+    pos = (UINT32)(h0 ^ (h1 >> 32)) & mask;
+    for (;;)
+    {
+        UINT64 e0 = s->slots[pos].h0, e1 = s->slots[pos].h1;
+        if (!e0 && !e1) return false;
+        if (e0 == h0 && e1 == h1) return true;
+        pos = (pos + 1u) & mask;
+    }
+}
+
+static bool u128_set_insert(struct xs_u128_set *s, UINT64 h0, UINT64 h1)
+{
+    UINT32 mask, pos;
+
+    if (!h0 && !h1) h0 = 1u;
+    if (!s->cap)
+    {
+        if (!u128_set_grow(s, 8192u)) return false;
+    }
+    else if ((s->count + 1u) * 10u >= s->cap * 7u)
+    {
+        if (!u128_set_grow(s, s->cap * 2u)) return false;
+    }
+    mask = s->cap - 1u;
+    pos = (UINT32)(h0 ^ (h1 >> 32)) & mask;
+    for (;;)
+    {
+        UINT64 e0 = s->slots[pos].h0, e1 = s->slots[pos].h1;
+        if (!e0 && !e1)
+        {
+            s->slots[pos].h0 = h0;
+            s->slots[pos].h1 = h1;
+            s->count++;
+            return true;
+        }
+        if (e0 == h0 && e1 == h1) return false;
+        pos = (pos + 1u) & mask;
+    }
+}
+
+static bool parse_hex64(const WCHAR *s, UINT64 *out)
+{
+    UINT64 v = 0;
+    UINT i;
+
+    for (i = 0; i < 16; ++i)
+    {
+        WCHAR c = s[i];
+        UINT d;
+        if (c >= '0' && c <= '9') d = (UINT)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (UINT)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (UINT)(c - 'A' + 10);
+        else return false;
+        v = (v << 4) | d;
+    }
+    *out = v;
+    return true;
+}
+
+static void init_preload_indices(void)
+{
+    WCHAR path[MAX_PATH];
+    HANDLE fh;
+
+    if (!g_cache_dir_ready) return;
+
+    swprintf(path, MAX_PATH, L"%ls\\used_psos.idx", g_cache_dir);
+    fh = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (fh != INVALID_HANDLE_VALUE)
+    {
+        BYTE hdr[8];
+        DWORD rd = 0;
+        if (ReadFile(fh, hdr, 8, &rd, NULL) && rd == 8 && !memcmp(hdr, "XSPSO1\0\0", 8))
+        {
+            struct xs_u128_entry chunk[256];
+            while (ReadFile(fh, chunk, sizeof(chunk), &rd, NULL) && rd >= sizeof(chunk[0]))
+            {
+                UINT32 n = rd / sizeof(chunk[0]), i;
+                for (i = 0; i < n; ++i)
+                    u128_set_insert(&g_used_pso_set, chunk[i].h0, chunk[i].h1);
+            }
+            if (g_used_pso_set.count > 0)
+                g_used_pso_loaded = true;
+        }
+        CloseHandle(fh);
+    }
+
+    if (!g_used_pso_loaded)
+    {
+        WIN32_FIND_DATAW fd;
+        HANDLE sh;
+        swprintf(path, MAX_PATH, L"%ls\\*.spv", g_cache_dir);
+        sh = FindFirstFileW(path, &fd);
+        if (sh != INVALID_HANDLE_VALUE)
+        {
+            do
+            {
+                UINT64 h0, h1;
+                if (wcslen(fd.cFileName) == 36
+                        && parse_hex64(fd.cFileName, &h0)
+                        && parse_hex64(fd.cFileName + 16, &h1))
+                    u128_set_insert(&g_disk_spv_set, h0, h1);
+            } while (FindNextFileW(sh, &fd));
+            FindClose(sh);
+        }
+    }
+    WARN("PRELOAD_IDX used_psos=%u disk_spv=%u dir_ready=%u\n",
+            g_used_pso_set.count, g_disk_spv_set.count, g_cache_dir_ready ? 1u : 0u);
+}
 
 volatile LONG   xs_shader_stat_mem_hits;
 volatile LONG   xs_shader_stat_disk_hits;
@@ -82,6 +243,7 @@ static void ensure_cache_init(void)
         }
         if (!g_cache_dir_ready && getenv("XS_SHADER_CACHE_DIR"))
             WARN("Cannot use XS_SHADER_CACHE_DIR, caching shaders in memory only.\n");
+        init_preload_indices();
         InterlockedExchange(&g_cache_init, 2);
     }
     else
@@ -120,7 +282,8 @@ static void compute_shader_key(const void *bytecode, SIZE_T size, enum xs_hw_sta
             "XS_SPV_CFG_FORWARD", "XS_SPV_DIRECT_LATCH", "XS_SPV_UNCAPPED_LOOPS",
             "XS_SPV_DL_W64", "XS_SPV_DL_NONCS", "XS_SPV_DL_STEP", "XS_SPV_DL_UNCAPPED",
             "XS_SPV_W64_SMART", "XS_SPV_HOIST_DESC", "XS_SPV_EMIT_SIMPLIFY",
-            "XS_SPV_OPT_MEM2REG_MAX_BB", "XS_SPV_ANA_UNIFORM",
+            "XS_SPV_OPT_MEM2REG_MAX_BB", "XS_SPV_ANA_UNIFORM", "XS_SPV_NO_NOCONTRACT",
+            "XS_SPV_INLINE_HELPERS", "XS_SPV_RDNA_FLOAT", "XS_SPV_FAST_MUL_LEGACY",
         };
         UINT32 ei;
         for (ei = 0; ei < ARRAY_SIZE(opt_envs); ++ei)
@@ -968,4 +1131,76 @@ bool xs_shader_build_rectlist_gs(const void *vs_bytecode, SIZE_T vs_size,
     cache_mem_store(h0, h1, *gs_spirv_out, *gs_spirv_size_out);
     cache_disk_store(h0, h1, *gs_spirv_out, *gs_spirv_size_out);
     return true;
+}
+
+bool xs_used_pso_has_index(void)
+{
+    ensure_cache_init();
+    return g_used_pso_loaded;
+}
+
+bool xs_used_pso_lookup(UINT64 k0, UINT64 k1)
+{
+    bool found;
+
+    ensure_cache_init();
+    if (!g_used_pso_loaded) return false;
+    AcquireSRWLockShared(&g_used_pso_lock);
+    found = u128_set_contains(&g_used_pso_set, k0, k1);
+    ReleaseSRWLockShared(&g_used_pso_lock);
+    return found;
+}
+
+void xs_used_pso_record(UINT64 k0, UINT64 k1)
+{
+    struct xs_u128_entry rec;
+    DWORD wr = 0;
+
+    ensure_cache_init();
+    if (!k0 && !k1) k0 = 1u;
+    AcquireSRWLockShared(&g_used_pso_lock);
+    if (u128_set_contains(&g_used_pso_set, k0, k1))
+    {
+        ReleaseSRWLockShared(&g_used_pso_lock);
+        return;
+    }
+    ReleaseSRWLockShared(&g_used_pso_lock);
+
+    AcquireSRWLockExclusive(&g_used_pso_lock);
+    if (u128_set_insert(&g_used_pso_set, k0, k1) && g_cache_dir_ready)
+    {
+        if (g_used_pso_file == INVALID_HANDLE_VALUE)
+        {
+            WCHAR path[MAX_PATH];
+            LARGE_INTEGER fsz = {0};
+            swprintf(path, MAX_PATH, L"%ls\\used_psos.idx", g_cache_dir);
+            g_used_pso_file = CreateFileW(path, FILE_APPEND_DATA | GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (g_used_pso_file != INVALID_HANDLE_VALUE
+                    && GetFileSizeEx(g_used_pso_file, &fsz) && fsz.QuadPart == 0)
+            {
+                static const BYTE hdr[8] = "XSPSO1\0\0";
+                WriteFile(g_used_pso_file, hdr, 8, &wr, NULL);
+            }
+        }
+        if (g_used_pso_file != INVALID_HANDLE_VALUE)
+        {
+            rec.h0 = k0;
+            rec.h1 = k1;
+            WriteFile(g_used_pso_file, &rec, sizeof(rec), &wr, NULL);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_used_pso_lock);
+}
+
+bool xs_shader_disk_cache_has(const void *bytecode, SIZE_T size, enum xs_hw_stage stage,
+        const struct xs_root_sig *rs, UINT32 a8_rt_mask)
+{
+    UINT64 h0, h1;
+
+    if (!bytecode || !size) return false;
+    ensure_cache_init();
+    if (!g_disk_spv_set.count) return false;
+    compute_shader_key(bytecode, size, stage, rs, a8_rt_mask, &h0, &h1);
+    return u128_set_contains(&g_disk_spv_set, h0, h1);
 }

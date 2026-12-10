@@ -352,8 +352,9 @@ UINT32 xs_gfx10_decode(const UINT32 *code, UINT32 code_dwords, UINT32 pc, struct
 #define XS_LIVE_DST           0x04u
 #define XS_LIVE_OLD_DST       0x08u
 #define XS_INST_EXEC_ALL      0x10u
-#define XS_INST_SBASE_UNIFORM 0x20u
-#define XS_INST_SSAMP_UNIFORM 0x40u
+#define XS_INST_SBASE_UNIFORM   0x20u
+#define XS_INST_SSAMP_UNIFORM   0x40u
+#define XS_INST_MIMG_FLOAT_ONLY 0x80u
 
 struct xs_reg_live
 {
@@ -377,8 +378,10 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
         bool allow_uniform_desc, struct xs_analysis *out);
 void xs_analysis_free(struct xs_analysis *a);
 
+#define XS_SPV_OPT_FLAG_HAS_CLASS_CHECK (1u << 0)
+
 /* Pure-C in-tree SPIR-V SSA optimizer (Phase 5: mem2reg, GVN/CSE, facts, LICM, DCE, compaction) */
-bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout);
+bool xs_spirv_optimize(UINT32 **words_inout, UINT32 *word_count_inout, UINT32 opt_flags);
 
 /* Master legacy switch (XS_SPV_LEGACY_EMIT=1) and per-feature opt-out switches.
  * When XS_SPV_LEGACY_EMIT=1, every new optimization defaults to OFF unless that
@@ -538,5 +541,12 @@ bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_
 
 bool xs_shader_build_rectlist_gs(const void *vs_bytecode, SIZE_T vs_size,
         const void *ps_bytecode, SIZE_T ps_size, void **gs_spirv_out, SIZE_T *gs_spirv_size_out);
+
+/* Used-PSO preload index & disk shader cache probe (shader_cache.c) */
+bool xs_used_pso_has_index(void);
+bool xs_used_pso_lookup(UINT64 k0, UINT64 k1);
+void xs_used_pso_record(UINT64 k0, UINT64 k1);
+bool xs_shader_disk_cache_has(const void *bytecode, SIZE_T size, enum xs_hw_stage stage,
+        const struct xs_root_sig *rs, UINT32 a8_rt_mask);
 
 #endif /* __WINE_D3D12_XS_SHADER_PRIVATE_H */

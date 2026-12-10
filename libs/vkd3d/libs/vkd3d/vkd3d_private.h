@@ -1501,6 +1501,10 @@ struct d3d12_command_allocator
     size_t buffer_view_count;
     struct vkd3d_root_buffer_view root_buffer_views[128];
 
+    VkImageView *raw_image_views;
+    size_t raw_image_views_size;
+    size_t raw_image_view_count;
+
     struct vkd3d_buffer *transfer_buffers;
     size_t transfer_buffers_size;
     size_t transfer_buffer_count;
@@ -1630,6 +1634,11 @@ struct d3d12_command_list
     bool has_depth_bounds;
     bool is_predicated;
 
+    VkViewport cached_viewports[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+    VkRect2D cached_scissors[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+    bool has_cached_viewports;
+    bool has_cached_scissors;
+
     VkFramebuffer current_framebuffer;
     /* Graphics variant selected for the last graphics PSO, topology,
      * vertex strides and depth format. Compute binds leave it live. */
@@ -1692,7 +1701,7 @@ struct vkd3d_queue
 };
 
 VkQueue vkd3d_queue_acquire(struct vkd3d_queue *queue);
-HRESULT vkd3d_queue_create(struct d3d12_device *device, uint32_t family_index,
+HRESULT vkd3d_queue_create(struct d3d12_device *device, uint32_t family_index, uint32_t queue_index,
         const VkQueueFamilyProperties *properties, struct vkd3d_queue **queue);
 void vkd3d_queue_destroy(struct vkd3d_queue *queue, struct d3d12_device *device);
 void vkd3d_queue_release(struct vkd3d_queue *queue);
@@ -1944,6 +1953,7 @@ struct d3d12_device
     struct vkd3d_cond worker_cond;
     bool worker_pending;
     bool worker_should_exit;
+    unsigned int worker_notify_count;
 
     struct vkd3d_mutex pipeline_cache_mutex;
     struct vkd3d_render_pass_cache render_pass_cache;
@@ -1970,6 +1980,7 @@ struct d3d12_device
     struct vkd3d_vulkan_info vk_info;
 
     struct vkd3d_queue *direct_queue;
+    struct vkd3d_queue *async_direct_queue;
     struct vkd3d_queue *compute_queue;
     struct vkd3d_queue *copy_queue;
     uint32_t queue_family_indices[VKD3D_MAX_QUEUE_FAMILY_COUNT];
@@ -1988,6 +1999,17 @@ struct d3d12_device
     size_t transfer_pool_size;
     size_t transfer_pool_count;
     VkDeviceSize transfer_pool_bytes;
+
+    struct
+    {
+        struct vkd3d_mutex mutex;
+        VkDescriptorSetLayout set_layout;
+        VkPipelineLayout pipeline_layout;
+        VkRenderPass render_pass[2]; /* 0: D32_SFLOAT, 1: D32_SFLOAT_S8_UINT */
+        VkPipeline pipeline[2];      /* 0: D32, 1: D32S8(d) */
+        bool initialized;
+        bool failed;
+    } depth_copy_meta;
 
     struct vkd3d_mutex blocked_queues_mutex;
     struct d3d12_command_queue *blocked_queues[VKD3D_MAX_DEVICE_BLOCKED_QUEUES];

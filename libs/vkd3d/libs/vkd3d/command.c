@@ -113,7 +113,7 @@ HRESULT vkd3d_signal_null_event(HANDLE h)
 }
 
 HRESULT vkd3d_queue_create(struct d3d12_device *device,
-        uint32_t family_index, const VkQueueFamilyProperties *properties, struct vkd3d_queue **queue)
+        uint32_t family_index, uint32_t queue_index, const VkQueueFamilyProperties *properties, struct vkd3d_queue **queue)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     struct vkd3d_queue *object;
@@ -142,9 +142,9 @@ HRESULT vkd3d_queue_create(struct d3d12_device *device,
 
     memset(object->old_vk_semaphores, 0, sizeof(object->old_vk_semaphores));
 
-    VK_CALL(vkGetDeviceQueue(device->vk_device, family_index, 0, &object->vk_queue));
+    VK_CALL(vkGetDeviceQueue(device->vk_device, family_index, queue_index, &object->vk_queue));
 
-    TRACE("Created queue %p for queue family index %u.\n", object, family_index);
+    TRACE("Created queue %p for queue family index %u, queue index %u.\n", object, family_index, queue_index);
 
     *queue = object;
 
@@ -1614,6 +1614,8 @@ static HRESULT d3d12_command_list_begin_command_buffer(struct d3d12_command_list
         WARN("Failed to begin command buffer, vr %d.\n", vr);
         return hresult_from_vk_result(vr);
     }
+    extern void vkd3d_xfer_diag_begin_cb(VkCommandBuffer cb);
+    vkd3d_xfer_diag_begin_cb(buffer);
 
     list->vk_command_buffer = buffer;
     list->is_recording = true;
@@ -1730,6 +1732,18 @@ static bool d3d12_command_allocator_add_buffer_view(struct d3d12_command_allocat
         return false;
 
     allocator->buffer_views[allocator->buffer_view_count++] = view;
+
+    return true;
+}
+
+static bool d3d12_command_allocator_add_raw_image_view(struct d3d12_command_allocator *allocator,
+        VkImageView view)
+{
+    if (!vkd3d_array_reserve((void **)&allocator->raw_image_views, &allocator->raw_image_views_size,
+            allocator->raw_image_view_count + 1, sizeof(*allocator->raw_image_views)))
+        return false;
+
+    allocator->raw_image_views[allocator->raw_image_view_count++] = view;
 
     return true;
 }
@@ -2026,6 +2040,12 @@ static void d3d12_command_allocator_free_resources(struct d3d12_command_allocato
     allocator->framebuffer_count = 0;
     memset(allocator->fb_cache, 0, sizeof(allocator->fb_cache));
 
+    for (i = 0; i < allocator->raw_image_view_count; ++i)
+    {
+        VK_CALL(vkDestroyImageView(device->vk_device, allocator->raw_image_views[i], NULL));
+    }
+    allocator->raw_image_view_count = 0;
+
     for (i = 0; i < allocator->pass_count; ++i)
     {
         VK_CALL(vkDestroyRenderPass(device->vk_device, allocator->passes[i], NULL));
@@ -2097,6 +2117,7 @@ static ULONG STDMETHODCALLTYPE d3d12_command_allocator_Release(ID3D12CommandAllo
         vkd3d_free(allocator->transfer_buffers);
         vkd3d_free(allocator->indirect_copy_resources);
         vkd3d_free(allocator->buffer_views);
+        vkd3d_free(allocator->raw_image_views);
         vkd3d_free(allocator->views);
         vkd3d_free(allocator->cubins);
         for (i = 0; i < ARRAY_SIZE(allocator->free_descriptor_pools); ++i)
@@ -2341,6 +2362,10 @@ static HRESULT d3d12_command_allocator_init(struct d3d12_command_allocator *allo
     allocator->buffer_views_size = 0;
     allocator->buffer_view_count = 0;
     memset(allocator->root_buffer_views, 0, sizeof(allocator->root_buffer_views));
+
+    allocator->raw_image_views = NULL;
+    allocator->raw_image_views_size = 0;
+    allocator->raw_image_view_count = 0;
 
     allocator->transfer_buffers = NULL;
     allocator->transfer_buffers_size = 0;
@@ -2695,8 +2720,10 @@ static bool vk_barrier_parameters_from_d3d12_resource_state(unsigned int state, 
 
     if (state & D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT) /* D3D12_RESOURCE_STATE_PREDICATION */
     {
-        *access_mask |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+        *access_mask |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
         *stage_flags |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+        if (vk_queue_flags & VK_QUEUE_COMPUTE_BIT)
+            *stage_flags |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         if (vk_info->EXT_conditional_rendering)
         {
             *access_mask |= VK_ACCESS_CONDITIONAL_RENDERING_READ_BIT_EXT;
@@ -3108,6 +3135,8 @@ static void d3d12_command_list_reset_state(struct d3d12_command_list *list,
     list->xfb_enabled = false;
     list->has_depth_bounds = false;
     list->is_predicated = false;
+    list->has_cached_viewports = false;
+    list->has_cached_scissors = false;
 
     list->current_framebuffer = VK_NULL_HANDLE;
     list->transfer_scratch = VK_NULL_HANDLE;
@@ -4249,6 +4278,138 @@ static HRESULT d3d12_command_list_get_transfer_scratch(struct d3d12_command_list
     return S_OK;
 }
 
+static struct
+{
+    int enabled;
+    LONG64 cpy_buf1_n, cpy_buf1_b;
+    LONG64 cpy_alias_n, cpy_alias_b;
+    LONG64 cpy_reg_n, cpy_reg_r, cpy_reg_b;
+    LONG64 cpy_b2i_n, cpy_i2b_n, cpy_i2i_n, cpy_rows_n, cpy_rows_r;
+    LONG64 cpy_incompat_n, cpy_res_i2i_n, cpy_qry_n;
+    LONG64 buf1_hist[5], reg_hist[5]; /* <=512, <=4K, <=16K, <=64K, >64K */
+    LONG64 fill_n, fill_b;
+    LONG64 upd_n, upd_b;
+    LONG64 indir_n, indir_c;
+    LONG64 sub_n;
+    LONG   dumped_29, dumped_up;
+} vkd3d_xfer_diag = { -1 };
+
+struct vkd3d_cb_xfer_op { const char *tag; uint64_t a, b, c; };
+struct vkd3d_cb_xfer_slot { VkCommandBuffer cb; unsigned int n, total; struct vkd3d_cb_xfer_op ops[24]; };
+static struct vkd3d_cb_xfer_slot vkd3d_cb_xfer_tab[4096];
+
+static inline bool vkd3d_xfer_diag_on(void)
+{
+    if (vkd3d_xfer_diag.enabled < 0)
+    {
+        const char *e = getenv("VKD3D_DIAG_TRANSFER");
+        vkd3d_xfer_diag.enabled = (e && e[0] == '1') ? 1 : 0;
+    }
+    return vkd3d_xfer_diag.enabled != 0;
+}
+
+static inline unsigned int vkd3d_cb_hash(VkCommandBuffer cb)
+{
+    uintptr_t v = (uintptr_t)cb;
+    return (unsigned int)(((v >> 4) ^ (v >> 16)) & 4095u);
+}
+
+static inline int vkd3d_sz_bucket(uint64_t sz)
+{
+    if (sz <= 512) return 0;
+    if (sz <= 4096) return 1;
+    if (sz <= 16384) return 2;
+    if (sz <= 65536) return 3;
+    return 4;
+}
+
+void vkd3d_xfer_diag_begin_cb(VkCommandBuffer cb)
+{
+    struct vkd3d_cb_xfer_slot *s;
+    if (!vkd3d_xfer_diag_on()) return;
+    s = &vkd3d_cb_xfer_tab[vkd3d_cb_hash(cb)];
+    s->cb = cb;
+    s->n = 0;
+    s->total = 0;
+}
+
+static void vkd3d_xfer_diag_op(VkCommandBuffer cb, const char *tag, uint64_t a, uint64_t b, uint64_t c)
+{
+    struct vkd3d_cb_xfer_slot *s;
+    if (!vkd3d_xfer_diag_on()) return;
+    s = &vkd3d_cb_xfer_tab[vkd3d_cb_hash(cb)];
+    if (s->cb != cb) { s->cb = cb; s->n = 0; s->total = 0; }
+    s->total++;
+    if (s->n < 24) { s->ops[s->n++] = (struct vkd3d_cb_xfer_op){tag, a, b, c}; }
+}
+
+static void vkd3d_xfer_diag_tick(unsigned int buf_count, const VkCommandBuffer *bufs)
+{
+    LONG64 n;
+    if (!vkd3d_xfer_diag_on()) return;
+    n = __atomic_add_fetch(&vkd3d_xfer_diag.sub_n, 1, __ATOMIC_RELAXED);
+    if (n >= 15000 && n <= 15035)
+    {
+        unsigned int i, j;
+        bool any = false;
+        for (i = 0; i < buf_count; ++i)
+        {
+            struct vkd3d_cb_xfer_slot *s = &vkd3d_cb_xfer_tab[vkd3d_cb_hash(bufs[i])];
+            if (s->cb == bufs[i] && s->total) { any = true; break; }
+        }
+        if (any)
+        {
+            fprintf(stderr, "VKD3D_XFER_FRAME sub=%lld count=%u\n", (long long)n, buf_count);
+            for (i = 0; i < buf_count; ++i)
+            {
+                struct vkd3d_cb_xfer_slot *s = &vkd3d_cb_xfer_tab[vkd3d_cb_hash(bufs[i])];
+                if (s->cb == bufs[i] && s->total)
+                {
+                    fprintf(stderr, "  CB[%2u] total=%u:", i, s->total);
+                    for (j = 0; j < s->n && j < 12; ++j)
+                        fprintf(stderr, " %s(%llu,%llu,%llu)", s->ops[j].tag,
+                                (unsigned long long)s->ops[j].a, (unsigned long long)s->ops[j].b, (unsigned long long)s->ops[j].c);
+                    fprintf(stderr, "\n");
+                }
+            }
+        }
+    }
+    if ((n % 300) == 0)
+    {
+        LONG64 b1n = __atomic_exchange_n(&vkd3d_xfer_diag.cpy_buf1_n, 0, __ATOMIC_RELAXED);
+        LONG64 b1b = __atomic_exchange_n(&vkd3d_xfer_diag.cpy_buf1_b, 0, __ATOMIC_RELAXED);
+        LONG64 aln = __atomic_exchange_n(&vkd3d_xfer_diag.cpy_alias_n, 0, __ATOMIC_RELAXED);
+        LONG64 alb = __atomic_exchange_n(&vkd3d_xfer_diag.cpy_alias_b, 0, __ATOMIC_RELAXED);
+        LONG64 rgn = __atomic_exchange_n(&vkd3d_xfer_diag.cpy_reg_n, 0, __ATOMIC_RELAXED);
+        LONG64 rgr = __atomic_exchange_n(&vkd3d_xfer_diag.cpy_reg_r, 0, __ATOMIC_RELAXED);
+        LONG64 rgb = __atomic_exchange_n(&vkd3d_xfer_diag.cpy_reg_b, 0, __ATOMIC_RELAXED);
+        LONG64 b2i = __atomic_exchange_n(&vkd3d_xfer_diag.cpy_b2i_n, 0, __ATOMIC_RELAXED);
+        LONG64 i2b = __atomic_exchange_n(&vkd3d_xfer_diag.cpy_i2b_n, 0, __ATOMIC_RELAXED);
+        LONG64 i2i = __atomic_exchange_n(&vkd3d_xfer_diag.cpy_i2i_n, 0, __ATOMIC_RELAXED);
+        LONG64 incmp = __atomic_exchange_n(&vkd3d_xfer_diag.cpy_incompat_n, 0, __ATOMIC_RELAXED);
+        LONG64 resi = __atomic_exchange_n(&vkd3d_xfer_diag.cpy_res_i2i_n, 0, __ATOMIC_RELAXED);
+        LONG64 qryn = __atomic_exchange_n(&vkd3d_xfer_diag.cpy_qry_n, 0, __ATOMIC_RELAXED);
+        LONG64 rwn = __atomic_exchange_n(&vkd3d_xfer_diag.cpy_rows_n, 0, __ATOMIC_RELAXED);
+        LONG64 rwr = __atomic_exchange_n(&vkd3d_xfer_diag.cpy_rows_r, 0, __ATOMIC_RELAXED);
+        LONG64 fln = __atomic_exchange_n(&vkd3d_xfer_diag.fill_n, 0, __ATOMIC_RELAXED);
+        LONG64 flb = __atomic_exchange_n(&vkd3d_xfer_diag.fill_b, 0, __ATOMIC_RELAXED);
+        LONG64 bh[5], rh[5];
+        int k;
+        for (k = 0; k < 5; ++k) {
+            bh[k] = __atomic_exchange_n(&vkd3d_xfer_diag.buf1_hist[k], 0, __ATOMIC_RELAXED);
+            rh[k] = __atomic_exchange_n(&vkd3d_xfer_diag.reg_hist[k], 0, __ATOMIC_RELAXED);
+        }
+        fprintf(stderr, "VKD3D_XFER sub=%lld buf1=%lld(%.1fM)[%lld,%lld,%lld,%lld,%lld] reg=%lld/%lld(%.1fM)[%lld,%lld,%lld,%lld,%lld] b2i=%lld i2b=%lld i2i=%lld incmp=%lld res_i2i=%lld rows=%lld/%lld qry=%lld fill=%lld(%.1fM)\n",
+                (long long)n, (long long)b1n, b1b / 1048576.0,
+                (long long)bh[0], (long long)bh[1], (long long)bh[2], (long long)bh[3], (long long)bh[4],
+                (long long)rgn, (long long)rgr, rgb / 1048576.0,
+                (long long)rh[0], (long long)rh[1], (long long)rh[2], (long long)rh[3], (long long)rh[4],
+                (long long)b2i, (long long)i2b, (long long)i2i, (long long)incmp, (long long)resi,
+                (long long)rwn, (long long)rwr, (long long)qryn, (long long)fln, flb / 1048576.0);
+        (void)aln; (void)alb;
+    }
+}
+
 static void d3d12_command_list_copy_buffer(struct d3d12_command_list *list,
         struct d3d12_resource *dst, struct d3d12_resource *src, const VkBufferCopy *copy)
 {
@@ -4276,10 +4437,18 @@ static void d3d12_command_list_copy_buffer(struct d3d12_command_list *list,
         VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL));
         VK_CALL(vkCmdCopyBuffer(list->vk_command_buffer, scratch, dst->u.vk_buffer, 1, &second));
+        if (vkd3d_xfer_diag_on()) { __atomic_add_fetch(&vkd3d_xfer_diag.cpy_alias_n, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&vkd3d_xfer_diag.cpy_alias_b, copy->size, __ATOMIC_RELAXED); }
     }
     else
     {
         VK_CALL(vkCmdCopyBuffer(list->vk_command_buffer, src->u.vk_buffer, dst->u.vk_buffer, 1, copy));
+        if (vkd3d_xfer_diag_on())
+        {
+            __atomic_add_fetch(&vkd3d_xfer_diag.cpy_buf1_n, 1, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&vkd3d_xfer_diag.cpy_buf1_b, copy->size, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&vkd3d_xfer_diag.buf1_hist[vkd3d_sz_bucket(copy->size)], 1, __ATOMIC_RELAXED);
+            vkd3d_xfer_diag_op(list->vk_command_buffer, "B1", copy->size, src->flags, dst->flags);
+        }
     }
 }
 
@@ -4582,6 +4751,385 @@ static bool d3d12_command_list_can_copy_depth_stencil_plane(const struct d3d12_c
             || color == VK_FORMAT_R16_UINT || color == VK_FORMAT_R16_SINT);
 }
 
+/* Fullscreen triangle VS (gl_VertexIndex -> NDC triangle) + depth texelFetch FS (gl_FragDepth).
+ * Compiled with glslangValidator -V and validated with spirv-val. */
+static const uint32_t vkd3d_vs_depth_copy_spv[280] = {
+    0x07230203u, 0x00010000u, 0x0008000bu, 0x0000002au, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+    0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+    0x0007000fu, 0x00000000u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000cu, 0x00000021u, 0x00030003u,
+    0x00000002u, 0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00030005u, 0x00000009u,
+    0x00000070u, 0x00060005u, 0x0000000cu, 0x565f6c67u, 0x65747265u, 0x646e4978u, 0x00007865u, 0x00060005u,
+    0x0000001fu, 0x505f6c67u, 0x65567265u, 0x78657472u, 0x00000000u, 0x00060006u, 0x0000001fu, 0x00000000u,
+    0x505f6c67u, 0x7469736fu, 0x006e6f69u, 0x00070006u, 0x0000001fu, 0x00000001u, 0x505f6c67u, 0x746e696fu,
+    0x657a6953u, 0x00000000u, 0x00070006u, 0x0000001fu, 0x00000002u, 0x435f6c67u, 0x4470696cu, 0x61747369u,
+    0x0065636eu, 0x00070006u, 0x0000001fu, 0x00000003u, 0x435f6c67u, 0x446c6c75u, 0x61747369u, 0x0065636eu,
+    0x00030005u, 0x00000021u, 0x00000000u, 0x00040047u, 0x0000000cu, 0x0000000bu, 0x0000002au, 0x00030047u,
+    0x0000001fu, 0x00000002u, 0x00050048u, 0x0000001fu, 0x00000000u, 0x0000000bu, 0x00000000u, 0x00050048u,
+    0x0000001fu, 0x00000001u, 0x0000000bu, 0x00000001u, 0x00050048u, 0x0000001fu, 0x00000002u, 0x0000000bu,
+    0x00000003u, 0x00050048u, 0x0000001fu, 0x00000003u, 0x0000000bu, 0x00000004u, 0x00020013u, 0x00000002u,
+    0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u, 0x00000020u, 0x00040017u, 0x00000007u,
+    0x00000006u, 0x00000002u, 0x00040020u, 0x00000008u, 0x00000007u, 0x00000007u, 0x00040015u, 0x0000000au,
+    0x00000020u, 0x00000001u, 0x00040020u, 0x0000000bu, 0x00000001u, 0x0000000au, 0x0004003bu, 0x0000000bu,
+    0x0000000cu, 0x00000001u, 0x0004002bu, 0x0000000au, 0x0000000eu, 0x00000001u, 0x0004002bu, 0x0000000au,
+    0x00000010u, 0x00000002u, 0x0004002bu, 0x00000006u, 0x00000018u, 0x3f800000u, 0x00040017u, 0x0000001bu,
+    0x00000006u, 0x00000004u, 0x00040015u, 0x0000001cu, 0x00000020u, 0x00000000u, 0x0004002bu, 0x0000001cu,
+    0x0000001du, 0x00000001u, 0x0004001cu, 0x0000001eu, 0x00000006u, 0x0000001du, 0x0006001eu, 0x0000001fu,
+    0x0000001bu, 0x00000006u, 0x0000001eu, 0x0000001eu, 0x00040020u, 0x00000020u, 0x00000003u, 0x0000001fu,
+    0x0004003bu, 0x00000020u, 0x00000021u, 0x00000003u, 0x0004002bu, 0x0000000au, 0x00000022u, 0x00000000u,
+    0x0004002bu, 0x00000006u, 0x00000024u, 0x00000000u, 0x00040020u, 0x00000028u, 0x00000003u, 0x0000001bu,
+    0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x0004003bu,
+    0x00000008u, 0x00000009u, 0x00000007u, 0x0004003du, 0x0000000au, 0x0000000du, 0x0000000cu, 0x000500c7u,
+    0x0000000au, 0x0000000fu, 0x0000000du, 0x0000000eu, 0x000500c4u, 0x0000000au, 0x00000011u, 0x0000000fu,
+    0x00000010u, 0x0004006fu, 0x00000006u, 0x00000012u, 0x00000011u, 0x0004003du, 0x0000000au, 0x00000013u,
+    0x0000000cu, 0x000500c7u, 0x0000000au, 0x00000014u, 0x00000013u, 0x00000010u, 0x000500c4u, 0x0000000au,
+    0x00000015u, 0x00000014u, 0x0000000eu, 0x0004006fu, 0x00000006u, 0x00000016u, 0x00000015u, 0x00050050u,
+    0x00000007u, 0x00000017u, 0x00000012u, 0x00000016u, 0x00050050u, 0x00000007u, 0x00000019u, 0x00000018u,
+    0x00000018u, 0x00050083u, 0x00000007u, 0x0000001au, 0x00000017u, 0x00000019u, 0x0003003eu, 0x00000009u,
+    0x0000001au, 0x0004003du, 0x00000007u, 0x00000023u, 0x00000009u, 0x00050051u, 0x00000006u, 0x00000025u,
+    0x00000023u, 0x00000000u, 0x00050051u, 0x00000006u, 0x00000026u, 0x00000023u, 0x00000001u, 0x00070050u,
+    0x0000001bu, 0x00000027u, 0x00000025u, 0x00000026u, 0x00000024u, 0x00000018u, 0x00050041u, 0x00000028u,
+    0x00000029u, 0x00000021u, 0x00000022u, 0x0003003eu, 0x00000029u, 0x00000027u, 0x000100fdu, 0x00010038u,
+};
+
+static const uint32_t vkd3d_fs_depth_copy_spv[192] = {
+    0x07230203u, 0x00010000u, 0x0008000bu, 0x0000001bu, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+    0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+    0x0007000fu, 0x00000004u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00000008u, 0x0000000fu, 0x00030010u,
+    0x00000004u, 0x00000007u, 0x00030010u, 0x00000004u, 0x0000000cu, 0x00030003u, 0x00000002u, 0x000001c2u,
+    0x000b0004u, 0x455f4c47u, 0x735f5458u, 0x6c706d61u, 0x656c7265u, 0x745f7373u, 0x75747865u, 0x665f6572u,
+    0x74636e75u, 0x736e6f69u, 0x00000000u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00060005u,
+    0x00000008u, 0x465f6c67u, 0x44676172u, 0x68747065u, 0x00000000u, 0x00050005u, 0x0000000bu, 0x5f637273u,
+    0x74706564u, 0x00000068u, 0x00060005u, 0x0000000fu, 0x465f6c67u, 0x43676172u, 0x64726f6fu, 0x00000000u,
+    0x00040047u, 0x00000008u, 0x0000000bu, 0x00000016u, 0x00040047u, 0x0000000bu, 0x00000021u, 0x00000000u,
+    0x00040047u, 0x0000000bu, 0x00000022u, 0x00000000u, 0x00040047u, 0x0000000fu, 0x0000000bu, 0x0000000fu,
+    0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u, 0x00000020u,
+    0x00040020u, 0x00000007u, 0x00000003u, 0x00000006u, 0x0004003bu, 0x00000007u, 0x00000008u, 0x00000003u,
+    0x00090019u, 0x00000009u, 0x00000006u, 0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000001u,
+    0x00000000u, 0x00040020u, 0x0000000au, 0x00000000u, 0x00000009u, 0x0004003bu, 0x0000000au, 0x0000000bu,
+    0x00000000u, 0x00040017u, 0x0000000du, 0x00000006u, 0x00000004u, 0x00040020u, 0x0000000eu, 0x00000001u,
+    0x0000000du, 0x0004003bu, 0x0000000eu, 0x0000000fu, 0x00000001u, 0x00040017u, 0x00000010u, 0x00000006u,
+    0x00000002u, 0x00040015u, 0x00000013u, 0x00000020u, 0x00000001u, 0x00040017u, 0x00000014u, 0x00000013u,
+    0x00000002u, 0x0004002bu, 0x00000013u, 0x00000016u, 0x00000000u, 0x00040015u, 0x00000018u, 0x00000020u,
+    0x00000000u, 0x0004002bu, 0x00000018u, 0x00000019u, 0x00000000u, 0x00050036u, 0x00000002u, 0x00000004u,
+    0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x0004003du, 0x00000009u, 0x0000000cu, 0x0000000bu,
+    0x0004003du, 0x0000000du, 0x00000011u, 0x0000000fu, 0x0007004fu, 0x00000010u, 0x00000012u, 0x00000011u,
+    0x00000011u, 0x00000000u, 0x00000001u, 0x0004006eu, 0x00000014u, 0x00000015u, 0x00000012u, 0x0007005fu,
+    0x0000000du, 0x00000017u, 0x0000000cu, 0x00000015u, 0x00000002u, 0x00000016u, 0x00050051u, 0x00000006u,
+    0x0000001au, 0x00000017u, 0x00000000u, 0x0003003eu, 0x00000008u, 0x0000001au, 0x000100fdu, 0x00010038u,
+};
+
+static bool d3d12_device_ensure_depth_copy_meta(struct d3d12_device *device)
+{
+    static const VkFormat formats[2] = { VK_FORMAT_D32_SFLOAT, VK_FORMAT_D32_SFLOAT_S8_UINT };
+    static const VkDynamicState dyn_states[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    VkShaderModule vs_mod = VK_NULL_HANDLE, fs_mod = VK_NULL_HANDLE;
+    VkDescriptorSetLayoutBinding binding = { 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL };
+    VkDescriptorSetLayoutCreateInfo set_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    VkPipelineLayoutCreateInfo pl_info = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    VkShaderModuleCreateInfo sm_info = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+    VkPipelineShaderStageCreateInfo stages[2];
+    VkPipelineVertexInputStateCreateInfo vi = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+    VkPipelineInputAssemblyStateCreateInfo ia = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
+    VkPipelineViewportStateCreateInfo vp = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+    VkPipelineRasterizationStateCreateInfo rs = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+    VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+    VkPipelineDepthStencilStateCreateInfo ds = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+    VkPipelineColorBlendStateCreateInfo cb = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+    VkPipelineDynamicStateCreateInfo dyn = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+    VkGraphicsPipelineCreateInfo gp = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+    unsigned int i;
+    bool ok = false;
+
+    if (__atomic_load_n(&device->depth_copy_meta.initialized, __ATOMIC_ACQUIRE))
+        return !device->depth_copy_meta.failed;
+
+    vkd3d_mutex_lock(&device->depth_copy_meta.mutex);
+    if (device->depth_copy_meta.initialized)
+    {
+        ok = !device->depth_copy_meta.failed;
+        vkd3d_mutex_unlock(&device->depth_copy_meta.mutex);
+        return ok;
+    }
+
+    set_info.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+    set_info.bindingCount = 1;
+    set_info.pBindings = &binding;
+    if (VK_CALL(vkCreateDescriptorSetLayout(device->vk_device, &set_info, NULL, &device->depth_copy_meta.set_layout)) < 0)
+        goto fail;
+
+    pl_info.setLayoutCount = 1;
+    pl_info.pSetLayouts = &device->depth_copy_meta.set_layout;
+    if (VK_CALL(vkCreatePipelineLayout(device->vk_device, &pl_info, NULL, &device->depth_copy_meta.pipeline_layout)) < 0)
+        goto fail;
+
+    sm_info.codeSize = sizeof(vkd3d_vs_depth_copy_spv);
+    sm_info.pCode = vkd3d_vs_depth_copy_spv;
+    if (VK_CALL(vkCreateShaderModule(device->vk_device, &sm_info, NULL, &vs_mod)) < 0)
+        goto fail;
+
+    sm_info.codeSize = sizeof(vkd3d_fs_depth_copy_spv);
+    sm_info.pCode = vkd3d_fs_depth_copy_spv;
+    if (VK_CALL(vkCreateShaderModule(device->vk_device, &sm_info, NULL, &fs_mod)) < 0)
+        goto fail;
+
+    memset(stages, 0, sizeof(stages));
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vs_mod;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fs_mod;
+    stages[1].pName = "main";
+
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    vp.viewportCount = 1;
+    vp.scissorCount = 1;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    ds.depthTestEnable = VK_TRUE;
+    ds.depthWriteEnable = VK_TRUE;
+    ds.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+    ds.stencilTestEnable = VK_FALSE;
+    dyn.dynamicStateCount = ARRAY_SIZE(dyn_states);
+    dyn.pDynamicStates = dyn_states;
+
+    gp.stageCount = 2;
+    gp.pStages = stages;
+    gp.pVertexInputState = &vi;
+    gp.pInputAssemblyState = &ia;
+    gp.pViewportState = &vp;
+    gp.pRasterizationState = &rs;
+    gp.pMultisampleState = &ms;
+    gp.pDepthStencilState = &ds;
+    gp.pColorBlendState = &cb;
+    gp.pDynamicState = &dyn;
+    gp.layout = device->depth_copy_meta.pipeline_layout;
+
+    /* [0]: D32_SFLOAT depth copy, [1]: D32_SFLOAT_S8_UINT depth copy */
+    for (i = 0; i < 2; ++i)
+    {
+        VkAttachmentDescription att = {0};
+        VkAttachmentReference ds_ref = { 0, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+        VkSubpassDescription subpass = {0};
+        VkRenderPassCreateInfo rp_info = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
+
+        att.format = formats[i];
+        att.samples = VK_SAMPLE_COUNT_1_BIT;
+        att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        att.stencilLoadOp = (i == 1) ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att.stencilStoreOp = (i == 1) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att.initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        att.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpass.pDepthStencilAttachment = &ds_ref;
+
+        rp_info.attachmentCount = 1;
+        rp_info.pAttachments = &att;
+        rp_info.subpassCount = 1;
+        rp_info.pSubpasses = &subpass;
+
+        if (VK_CALL(vkCreateRenderPass(device->vk_device, &rp_info, NULL, &device->depth_copy_meta.render_pass[i])) < 0)
+            goto fail;
+        gp.renderPass = device->depth_copy_meta.render_pass[i];
+        if (VK_CALL(vkCreateGraphicsPipelines(device->vk_device, device->vk_pipeline_cache, 1, &gp, NULL,
+                &device->depth_copy_meta.pipeline[i])) < 0)
+            goto fail;
+    }
+
+    ok = true;
+fail:
+    if (fs_mod) VK_CALL(vkDestroyShaderModule(device->vk_device, fs_mod, NULL));
+    if (vs_mod) VK_CALL(vkDestroyShaderModule(device->vk_device, vs_mod, NULL));
+    device->depth_copy_meta.failed = !ok;
+    __atomic_store_n(&device->depth_copy_meta.initialized, true, __ATOMIC_RELEASE);
+    vkd3d_mutex_unlock(&device->depth_copy_meta.mutex);
+    return ok;
+}
+
+static bool d3d12_command_list_copy_depth_plane_meta(struct d3d12_command_list *list,
+        struct d3d12_resource *dst_resource, const VkImageSubresourceLayers *dst_sub,
+        const struct vkd3d_format *dst_format, unsigned int dst_x, unsigned int dst_y,
+        struct d3d12_resource *src_resource, const VkImageSubresourceLayers *src_sub,
+        const struct vkd3d_format *src_format, unsigned int src_x, unsigned int src_y,
+        const VkExtent3D *extent)
+{
+    static int depth_enabled = -1;
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    struct d3d12_device *device = list->device;
+    VkImageViewCreateInfo view_info = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+    VkFramebufferCreateInfo fb_info = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+    VkRenderPassBeginInfo rp_begin = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+    VkImageMemoryBarrier barriers[2];
+    VkDescriptorImageInfo desc_img = {0};
+    VkWriteDescriptorSet write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+    VkViewport vp;
+    VkRect2D sc;
+    VkExtent3D dst_mip_ext;
+    VkImageView src_view = VK_NULL_HANDLE, dst_view = VK_NULL_HANDLE;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    int idx;
+
+    if (depth_enabled < 0)
+    {
+        const char *e = getenv("VKD3D_DEPTH_COPY_META");
+        depth_enabled = (!e || strcmp(e, "0")) ? 1 : 0;
+    }
+    if (!depth_enabled || !device->vk_info.KHR_push_descriptor || !(list->vk_queue_flags & VK_QUEUE_GRAPHICS_BIT)
+            || src_x != dst_x || src_y != dst_y
+            || src_sub->aspectMask != VK_IMAGE_ASPECT_DEPTH_BIT
+            || dst_sub->aspectMask != VK_IMAGE_ASPECT_DEPTH_BIT
+            || (src_format->vk_format != VK_FORMAT_D32_SFLOAT && src_format->vk_format != VK_FORMAT_D32_SFLOAT_S8_UINT)
+            || (dst_format->vk_format != VK_FORMAT_D32_SFLOAT && dst_format->vk_format != VK_FORMAT_D32_SFLOAT_S8_UINT)
+            || src_resource->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || dst_resource->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || src_resource->desc.SampleDesc.Count != 1 || dst_resource->desc.SampleDesc.Count != 1
+            || src_resource->desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN
+            || dst_resource->desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN
+            || (src_resource->desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+            || !d3d12_image_bindings_disjoint(src_resource, dst_resource))
+        return false;
+
+    idx = (dst_format->vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT) ? 1 : 0;
+    if (!d3d12_device_ensure_depth_copy_meta(device) || !device->depth_copy_meta.pipeline[idx])
+        return false;
+
+    vk_extent_3d_from_d3d12_miplevel(&dst_mip_ext, &dst_resource->desc, dst_sub->mipLevel);
+
+    view_info.image = src_resource->u.vk_image;
+    view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view_info.format = src_format->vk_format;
+    view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+    view_info.subresourceRange.baseMipLevel = src_sub->mipLevel;
+    view_info.subresourceRange.levelCount = 1;
+    view_info.subresourceRange.baseArrayLayer = src_sub->baseArrayLayer;
+    view_info.subresourceRange.layerCount = 1;
+    if (VK_CALL(vkCreateImageView(device->vk_device, &view_info, NULL, &src_view)) < 0)
+        return false;
+    if (!d3d12_command_allocator_add_raw_image_view(list->allocator, src_view))
+    {
+        VK_CALL(vkDestroyImageView(device->vk_device, src_view, NULL));
+        return false;
+    }
+
+    view_info.image = dst_resource->u.vk_image;
+    view_info.format = dst_format->vk_format;
+    view_info.subresourceRange.aspectMask = dst_format->vk_aspect_mask;
+    view_info.subresourceRange.baseMipLevel = dst_sub->mipLevel;
+    view_info.subresourceRange.baseArrayLayer = dst_sub->baseArrayLayer;
+    if (VK_CALL(vkCreateImageView(device->vk_device, &view_info, NULL, &dst_view)) < 0)
+        return false;
+    if (!d3d12_command_allocator_add_raw_image_view(list->allocator, dst_view))
+    {
+        VK_CALL(vkDestroyImageView(device->vk_device, dst_view, NULL));
+        return false;
+    }
+
+    fb_info.renderPass = device->depth_copy_meta.render_pass[idx];
+    fb_info.attachmentCount = 1;
+    fb_info.pAttachments = &dst_view;
+    fb_info.width = dst_mip_ext.width;
+    fb_info.height = dst_mip_ext.height;
+    fb_info.layers = 1;
+    if (VK_CALL(vkCreateFramebuffer(device->vk_device, &fb_info, NULL, &fb)) < 0)
+        return false;
+    if (!d3d12_command_allocator_add_framebuffer(list->allocator, fb))
+    {
+        VK_CALL(vkDestroyFramebuffer(device->vk_device, fb, NULL));
+        return false;
+    }
+
+    memset(barriers, 0, sizeof(barriers));
+    barriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barriers[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    barriers[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    barriers[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    barriers[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barriers[0].image = src_resource->u.vk_image;
+    barriers[0].subresourceRange = (VkImageSubresourceRange){ src_format->vk_aspect_mask,
+            src_sub->mipLevel, 1, src_sub->baseArrayLayer, 1 };
+
+    barriers[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barriers[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barriers[1].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    barriers[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barriers[1].newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    barriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barriers[1].image = dst_resource->u.vk_image;
+    barriers[1].subresourceRange = (VkImageSubresourceRange){ dst_format->vk_aspect_mask,
+            dst_sub->mipLevel, 1, dst_sub->baseArrayLayer, 1 };
+
+    VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT
+                | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+            0, 0, NULL, 0, NULL, 2, barriers));
+
+    rp_begin.renderPass = device->depth_copy_meta.render_pass[idx];
+    rp_begin.framebuffer = fb;
+    rp_begin.renderArea.offset.x = dst_x;
+    rp_begin.renderArea.offset.y = dst_y;
+    rp_begin.renderArea.extent.width = extent->width;
+    rp_begin.renderArea.extent.height = extent->height;
+    VK_CALL(vkCmdBeginRenderPass(list->vk_command_buffer, &rp_begin, VK_SUBPASS_CONTENTS_INLINE));
+
+    VK_CALL(vkCmdBindPipeline(list->vk_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+            device->depth_copy_meta.pipeline[idx]));
+
+    vp = (VkViewport){ 0.0f, 0.0f, (float)dst_mip_ext.width, (float)dst_mip_ext.height, 0.0f, 1.0f };
+    sc = (VkRect2D){ { (int32_t)dst_x, (int32_t)dst_y }, { extent->width, extent->height } };
+    VK_CALL(vkCmdSetViewport(list->vk_command_buffer, 0, 1, &vp));
+    VK_CALL(vkCmdSetScissor(list->vk_command_buffer, 0, 1, &sc));
+
+    desc_img.imageView = src_view;
+    desc_img.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    write.dstBinding = 0;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    write.pImageInfo = &desc_img;
+    VK_CALL(vkCmdPushDescriptorSetKHR(list->vk_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+            device->depth_copy_meta.pipeline_layout, 0, 1, &write));
+
+    VK_CALL(vkCmdDraw(list->vk_command_buffer, 3, 1, 0, 0));
+    VK_CALL(vkCmdEndRenderPass(list->vk_command_buffer));
+
+    barriers[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    barriers[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    barriers[0].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    barriers[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+
+    barriers[1].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    barriers[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barriers[1].oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    barriers[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+
+    VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT
+                | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 0, NULL, 0, NULL, 2, barriers));
+
+    list->bound_pipelines[VKD3D_PIPELINE_BIND_POINT_GRAPHICS] = VK_NULL_HANDLE;
+    d3d12_command_list_invalidate_root_parameters(list, VKD3D_PIPELINE_BIND_POINT_GRAPHICS);
+    if (list->has_cached_viewports)
+        VK_CALL(vkCmdSetViewport(list->vk_command_buffer, 0, ARRAY_SIZE(list->cached_viewports), list->cached_viewports));
+    if (list->has_cached_scissors)
+        VK_CALL(vkCmdSetScissor(list->vk_command_buffer, 0, ARRAY_SIZE(list->cached_scissors), list->cached_scissors));
+
+    if (vkd3d_xfer_diag_on())
+        vkd3d_xfer_diag_op(list->vk_command_buffer, "META_D32", extent->width, extent->height, idx);
+    return true;
+}
+
 static void d3d12_command_list_copy_incompatible_texture_region(struct d3d12_command_list *list,
         struct d3d12_resource *dst_resource, unsigned int dst_sub_resource_idx,
         const struct vkd3d_format *dst_format, unsigned int dst_x, unsigned int dst_y, unsigned int dst_z,
@@ -4645,6 +5193,13 @@ static void d3d12_command_list_copy_incompatible_texture_region(struct d3d12_com
         vk_extent_3d_from_d3d12_miplevel(&buffer_image_copy.imageExtent, src_desc, src_sub.mipLevel);
     }
 
+    if (layer_count == 1 && d3d12_command_list_copy_depth_plane_meta(list,
+            dst_resource, &dst_sub, dst_format, dst_x, dst_y,
+            src_resource, &src_sub, src_format,
+            buffer_image_copy.imageOffset.x, buffer_image_copy.imageOffset.y,
+            &buffer_image_copy.imageExtent))
+        return;
+
     if (d3d12_command_list_can_copy_depth_stencil_plane(list, src_resource, src_sub.aspectMask,
             dst_resource, dst_sub.aspectMask))
     {
@@ -4655,6 +5210,14 @@ static void d3d12_command_list_copy_incompatible_texture_region(struct d3d12_com
         copy.srcSubresource.layerCount = copy.dstSubresource.layerCount = layer_count;
         VK_CALL(vkCmdCopyImage(list->vk_command_buffer, src_resource->u.vk_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 dst_resource->u.vk_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy));
+        if (vkd3d_xfer_diag_on())
+        {
+            __atomic_add_fetch(&vkd3d_xfer_diag.cpy_incompat_n, 1, __ATOMIC_RELAXED);
+            vkd3d_xfer_diag_op(list->vk_command_buffer, "DS_IMG",
+                    ((uint64_t)copy.extent.width << 16) | copy.extent.height,
+                    ((uint64_t)src_format->vk_format << 8) | src_sub.aspectMask,
+                    ((uint64_t)dst_format->vk_format << 8) | dst_sub.aspectMask);
+        }
         return;
     }
 
@@ -4718,6 +5281,7 @@ static void d3d12_command_list_copy_incompatible_texture_region(struct d3d12_com
         VK_CALL(vkCmdCopyBufferToImage(list->vk_command_buffer,
                 transfer_buffer, dst_resource->u.vk_image,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &dst_copy));
+        if (vkd3d_xfer_diag_on()) { __atomic_add_fetch(&vkd3d_xfer_diag.cpy_incompat_n, 1, __ATOMIC_RELAXED); vkd3d_xfer_diag_op(list->vk_command_buffer, "INCOMPAT", ((uint64_t)dst_copy.imageExtent.width << 16) | dst_copy.imageExtent.height, src_format->vk_format, dst_format->vk_format); }
     }
 }
 
@@ -4787,6 +5351,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTextureRegion(ID3D12Graphic
         VK_CALL(vkCmdCopyImageToBuffer(list->vk_command_buffer,
                 src_resource->u.vk_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 dst_resource->u.vk_buffer, 1, &buffer_image_copy));
+        if (vkd3d_xfer_diag_on()) { __atomic_add_fetch(&vkd3d_xfer_diag.cpy_i2b_n, 1, __ATOMIC_RELAXED); vkd3d_xfer_diag_op(list->vk_command_buffer, "I2B", buffer_image_copy.imageExtent.width, buffer_image_copy.imageExtent.height, dst_format->dxgi_format); }
     }
     else if (src->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT
             && dst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX)
@@ -4817,6 +5382,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTextureRegion(ID3D12Graphic
         VK_CALL(vkCmdCopyBufferToImage(list->vk_command_buffer,
                 src_resource->u.vk_buffer, dst_resource->u.vk_image,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &buffer_image_copy));
+        if (vkd3d_xfer_diag_on()) { __atomic_add_fetch(&vkd3d_xfer_diag.cpy_b2i_n, 1, __ATOMIC_RELAXED); vkd3d_xfer_diag_op(list->vk_command_buffer, "B2I", buffer_image_copy.imageExtent.width, buffer_image_copy.imageExtent.height, src_format->dxgi_format); }
     }
     else if (src->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX
             && dst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX)
@@ -4849,6 +5415,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTextureRegion(ID3D12Graphic
         VK_CALL(vkCmdCopyImage(list->vk_command_buffer, src_resource->u.vk_image,
                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_resource->u.vk_image,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &image_copy));
+        if (vkd3d_xfer_diag_on()) { __atomic_add_fetch(&vkd3d_xfer_diag.cpy_i2i_n, 1, __ATOMIC_RELAXED); vkd3d_xfer_diag_op(list->vk_command_buffer, "I2I", image_copy.extent.width, image_copy.extent.height, src_format->dxgi_format); }
     }
     else
     {
@@ -4928,6 +5495,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyResource(ID3D12GraphicsComm
             VK_CALL(vkCmdCopyImage(list->vk_command_buffer, src_resource->u.vk_image,
                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_resource->u.vk_image,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &vk_image_copy));
+            if (vkd3d_xfer_diag_on()) { __atomic_add_fetch(&vkd3d_xfer_diag.cpy_res_i2i_n, 1, __ATOMIC_RELAXED); vkd3d_xfer_diag_op(list->vk_command_buffer, "RES_I2I", vk_image_copy.extent.width, vk_image_copy.extent.height, layer_count); }
         }
     }
 }
@@ -5067,6 +5635,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_RSSetViewports(ID3D12GraphicsCo
     }
 
     vk_procs = &list->device->vk_procs;
+    memcpy(list->cached_viewports, vk_viewports, sizeof(vk_viewports));
+    list->has_cached_viewports = true;
     VK_CALL(vkCmdSetViewport(list->vk_command_buffer, 0, ARRAY_SIZE(vk_viewports), vk_viewports));
 }
 
@@ -5096,6 +5666,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_RSSetScissorRects(ID3D12Graphic
     }
 
     vk_procs = &list->device->vk_procs;
+    memcpy(list->cached_scissors, vk_rects, sizeof(vk_rects));
+    list->has_cached_scissors = true;
     VK_CALL(vkCmdSetScissor(list->vk_command_buffer, 0, ARRAY_SIZE(vk_rects), vk_rects));
 }
 
@@ -5240,7 +5812,7 @@ static unsigned int d3d12_command_list_batch_uav_buffer_barriers(struct d3d12_co
             break;
 
         buffers[n] = (VkBufferMemoryBarrier){VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, NULL,
-                VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                 VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
                 resource->u.vk_buffer, 0, VK_WHOLE_SIZE};
     }
@@ -5252,8 +5824,8 @@ static unsigned int d3d12_command_list_batch_uav_buffer_barriers(struct d3d12_co
     /* Each dependency has the same access and stage scopes. Keep the
      * dependency per buffer and leave any layout transition to the caller. */
     TRACE("Combining %u UAV buffer dependencies on list %p.\n", n, list);
-    VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, n, buffers, 0, NULL));
+    VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, stages,
+            stages, 0, 0, NULL, n, buffers, 0, NULL));
     return n;
 }
 
@@ -5468,17 +6040,29 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(ID3D12GraphicsC
                 VkPipelineStageFlags stage_mask;
                 VkImageLayout image_layout;
                 VkAccessFlags access_mask;
+                static int legacy_uav = -1;
 
+                if (legacy_uav < 0)
+                {
+                    const char *e = getenv("XS_LEGACY_UAV_BARRIER");
+                    legacy_uav = (e && e[0] == '1' && !e[1]) ? 1 : 0;
+                }
                 resource = unsafe_impl_from_ID3D12Resource(uav->pResource);
                 vk_barrier_parameters_from_d3d12_resource_state(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 0,
                         resource, list->vk_queue_flags, vk_info, &access_mask,
                         &stage_mask, &image_layout, list->device);
-                /* Scarlett FlushPipelineX, SyncTopOfPipeX, SyncBottomOfPipeX, Enhanced
-                 * Barriers, and global UAV barriers synchronize ROP/color, depth/stencil,
-                 * transfer, indirect-arg, vertex-input, and shader writes/reads alike. */
-                src_access_mask = VK_ACCESS_MEMORY_WRITE_BIT;
-                dst_access_mask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-                src_stage_mask = dst_stage_mask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+                if (legacy_uav)
+                {
+                    src_access_mask = VK_ACCESS_MEMORY_WRITE_BIT;
+                    dst_access_mask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+                    src_stage_mask = dst_stage_mask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+                }
+                else
+                {
+                    src_access_mask = VK_ACCESS_SHADER_WRITE_BIT;
+                    dst_access_mask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                    src_stage_mask = dst_stage_mask = stage_mask ? stage_mask : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+                }
                 layout_before = layout_after = image_layout;
 
                 TRACE("UAV barrier (resource %p).\n", resource);
@@ -7273,6 +7857,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResolveQueryData(ID3D12Graphics
                 VK_CALL(vkCmdCopyQueryPoolResults(list->vk_command_buffer,
                         query_heap->vk_query_pool, first, count, buffer->u.vk_buffer,
                         offset, stride, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+                if (vkd3d_xfer_diag_on()) { __atomic_add_fetch(&vkd3d_xfer_diag.cpy_qry_n, 1, __ATOMIC_RELAXED); vkd3d_xfer_diag_op(list->vk_command_buffer, "QRY", first, count, stride); }
             }
             count = 0;
             first = start_index + i;
@@ -7297,6 +7882,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResolveQueryData(ID3D12Graphics
         VK_CALL(vkCmdCopyQueryPoolResults(list->vk_command_buffer,
                 query_heap->vk_query_pool, first, count, buffer->u.vk_buffer,
                 offset, stride, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+        if (vkd3d_xfer_diag_on()) { __atomic_add_fetch(&vkd3d_xfer_diag.cpy_qry_n, 1, __ATOMIC_RELAXED); vkd3d_xfer_diag_op(list->vk_command_buffer, "QRY", first, count, stride); }
     }
 }
 
@@ -7919,6 +8505,221 @@ HRESULT vkd3d_full_memory_barrier(ID3D12GraphicsCommandList *iface)
     return S_OK;
 }
 
+static VkPipelineStageFlags vk_stage_from_d3d12_barrier_sync(UINT32 sync,
+        VkQueueFlags qflags, const struct vkd3d_vulkan_info *vk_info)
+{
+    VkPipelineStageFlags gfx_shaders = 0, stages = 0;
+    UINT32 known = 0x1u | 0x2u | 0x4u | 0x8u | 0x10u | 0x20u | 0x40u | 0x80u | 0x100u
+            | 0x200u | 0x400u | 0x800u | 0x1000u | 0x2000u | 0x800000u
+            | VKD3D_BARRIER_SYNC_DRAW_INDIRECT_ONLY;
+
+    if (!sync)
+        return 0;
+    if ((sync & 0x1u) || (sync & ~known))
+        return VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+
+    if (qflags & VK_QUEUE_GRAPHICS_BIT)
+    {
+        gfx_shaders |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        if (vk_info->geometry_shaders)
+            gfx_shaders |= VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
+        if (vk_info->tessellation_shaders)
+            gfx_shaders |= VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT
+                    | VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT;
+        if (vk_info->EXT_mesh_shader)
+            gfx_shaders |= VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT;
+
+        if (sync & 0x2u) /* DRAW */
+            stages |= VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+        if (sync & 0x4u) /* INDEX_INPUT */
+            stages |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+        if (sync & 0x8u) /* VERTEX_SHADING */
+            stages |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | (gfx_shaders & ~VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        if (sync & 0x10u) /* PIXEL_SHADING */
+            stages |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        if (sync & 0x20u) /* DEPTH_STENCIL */
+            stages |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        if (sync & 0x40u) /* RENDER_TARGET */
+            stages |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        if (sync & 0x1000u) /* ALL_SHADING */
+            stages |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | gfx_shaders;
+        if (sync & 0x2000u) /* NON_PIXEL_SHADING */
+            stages |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | (gfx_shaders & ~VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    }
+    if (qflags & VK_QUEUE_COMPUTE_BIT)
+    {
+        if (sync & (0x80u | 0x100u | 0x1000u | 0x2000u | 0x800000u))
+            stages |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        if (sync & 0x800u) /* EXECUTE_INDIRECT: widen for compute indirect clamp */
+            stages |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    }
+    if (sync & (0x200u | 0x400u | 0x800000u)) /* COPY | RESOLVE | CLEAR_UAV */
+        stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+    if (sync & 0x800u) /* EXECUTE_INDIRECT */
+    {
+        stages |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+        if (vk_info->EXT_conditional_rendering && (qflags & VK_QUEUE_GRAPHICS_BIT))
+            stages |= VK_PIPELINE_STAGE_CONDITIONAL_RENDERING_BIT_EXT;
+    }
+    if (sync & VKD3D_BARRIER_SYNC_DRAW_INDIRECT_ONLY)
+        stages |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+
+    return stages;
+}
+
+static VkAccessFlags vk_access_from_d3d12_barrier_access(UINT32 access, UINT32 sync, bool is_before)
+{
+    VkAccessFlags vk = 0;
+
+    if (!sync || access == 0x80000000u) /* SYNC_NONE or NO_ACCESS */
+        return 0;
+    if (!access || (access & 0x40000000u)) /* ACCESS_COMMON */
+        return is_before ? VK_ACCESS_MEMORY_WRITE_BIT : (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+
+    if (access & 0x8u) /* RENDER_TARGET */
+        vk |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | (is_before ? 0 : VK_ACCESS_COLOR_ATTACHMENT_READ_BIT);
+    if (access & 0x10u) /* UNORDERED_ACCESS */
+        vk |= VK_ACCESS_SHADER_WRITE_BIT | (is_before ? 0 : VK_ACCESS_SHADER_READ_BIT);
+    if (access & 0x20u) /* DEPTH_STENCIL_WRITE */
+        vk |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+                | (is_before ? 0 : VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
+    if (access & (0x400u | 0x1000u)) /* COPY_DEST | RESOLVE_DEST */
+        vk |= VK_ACCESS_TRANSFER_WRITE_BIT;
+    if (access & (0x4000u | 0x8000u)) /* STREAM_OUTPUT | RT_AS_WRITE */
+        vk |= VK_ACCESS_MEMORY_WRITE_BIT;
+
+    if (!is_before)
+    {
+        if (access & 0x1u) /* VERTEX_BUFFER */
+            vk |= VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+        if (access & 0x2u) /* CONSTANT_BUFFER (may be read as SSBO in Scarlett shaders) */
+            vk |= VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+        if (access & 0x4u) /* INDEX_BUFFER */
+            vk |= VK_ACCESS_INDEX_READ_BIT;
+        if (access & 0x40u) /* DEPTH_STENCIL_READ */
+            vk |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+        if (access & (0x80u | 0x10000u)) /* SHADER_RESOURCE | SHADING_RATE_SOURCE */
+            vk |= VK_ACCESS_SHADER_READ_BIT;
+        if (access & 0x200u) /* INDIRECT_ARGUMENT */
+        {
+            vk |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+            if (!(sync & VKD3D_BARRIER_SYNC_DRAW_INDIRECT_ONLY))
+                vk |= VK_ACCESS_SHADER_READ_BIT;
+        }
+        if (access & (0x800u | 0x2000u)) /* COPY_SOURCE | RESOLVE_SOURCE */
+            vk |= VK_ACCESS_TRANSFER_READ_BIT;
+    }
+
+    return vk;
+}
+
+HRESULT vkd3d_enhanced_barrier(ID3D12GraphicsCommandList *iface,
+        UINT32 mem_sync_before, UINT32 mem_sync_after,
+        UINT32 mem_access_before, UINT32 mem_access_after,
+        UINT32 image_count, const struct vkd3d_enhanced_image_barrier *images)
+{
+    const struct vkd3d_vk_device_procs *vk_procs;
+    const struct vkd3d_vulkan_info *vk_info;
+    struct d3d12_command_list *list;
+    VkPipelineStageFlags src_stage = 0, dst_stage = 0;
+    VkMemoryBarrier mem_barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    VkImageMemoryBarrier img_barriers[64];
+    UINT32 out_imgs = 0, i;
+    bool has_mem = false;
+
+    if (!iface || iface->lpVtbl != (const ID3D12GraphicsCommandListVtbl *)&d3d12_command_list_vtbl)
+        return E_NOINTERFACE;
+    list = unsafe_impl_from_ID3D12CommandList((ID3D12CommandList *)iface);
+    if (!list->is_recording)
+        return E_INVALIDARG;
+    if (!mem_sync_before && !mem_sync_after && !image_count)
+        return S_OK;
+
+    vk_procs = &list->device->vk_procs;
+    vk_info = &list->device->vk_info;
+
+    if (mem_sync_before && mem_sync_after)
+    {
+        VkPipelineStageFlags ms = vk_stage_from_d3d12_barrier_sync(mem_sync_before, list->vk_queue_flags, vk_info);
+        VkPipelineStageFlags md = vk_stage_from_d3d12_barrier_sync(mem_sync_after, list->vk_queue_flags, vk_info);
+        if (ms && md)
+        {
+            src_stage |= ms;
+            dst_stage |= md;
+            mem_barrier.srcAccessMask = vk_access_from_d3d12_barrier_access(mem_access_before, mem_sync_before, true);
+            mem_barrier.dstAccessMask = mem_barrier.srcAccessMask
+                    ? vk_access_from_d3d12_barrier_access(mem_access_after, mem_sync_after, false) : 0;
+            has_mem = (mem_barrier.srcAccessMask != 0);
+        }
+    }
+
+    for (i = 0; i < image_count && out_imgs < ARRAY_SIZE(img_barriers); ++i)
+    {
+        const struct vkd3d_enhanced_image_barrier *ib = &images[i];
+        struct d3d12_resource *res = unsafe_impl_from_ID3D12Resource(ib->resource);
+        VkAccessFlags dummy_a;
+        VkPipelineStageFlags dummy_s, isrc, idst;
+        VkImageLayout old_lay = VK_IMAGE_LAYOUT_GENERAL, new_lay = VK_IMAGE_LAYOUT_GENERAL;
+        VkImageMemoryBarrier *vb;
+
+        if (!res || d3d12_resource_is_buffer(res))
+            continue;
+        vk_barrier_parameters_from_d3d12_resource_state(ib->layout_state_before, 0,
+                res, list->vk_queue_flags, vk_info, &dummy_a, &dummy_s, &old_lay, list->device);
+        vk_barrier_parameters_from_d3d12_resource_state(ib->layout_state_after, 0,
+                res, list->vk_queue_flags, vk_info, &dummy_a, &dummy_s, &new_lay, list->device);
+
+        {
+            VkAccessFlags img_src_access = vk_access_from_d3d12_barrier_access(ib->access_before, ib->sync_before, true);
+            if (old_lay == new_lay && !img_src_access)
+                continue;
+            isrc = vk_stage_from_d3d12_barrier_sync(ib->sync_before, list->vk_queue_flags, vk_info);
+            idst = vk_stage_from_d3d12_barrier_sync(ib->sync_after, list->vk_queue_flags, vk_info);
+            src_stage |= isrc ? isrc : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+            dst_stage |= idst ? idst : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+
+            d3d12_command_list_track_resource_usage(list, res);
+            vb = &img_barriers[out_imgs++];
+            vb->sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            vb->pNext = NULL;
+            vb->srcAccessMask = img_src_access;
+            vb->dstAccessMask = (old_lay != new_lay || img_src_access)
+                    ? vk_access_from_d3d12_barrier_access(ib->access_after, ib->sync_after, false) : 0;
+        }
+        vb->oldLayout = old_lay;
+        vb->newLayout = new_lay;
+        vb->srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        vb->dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        vb->image = res->u.vk_image;
+        vb->subresourceRange.aspectMask = res->format->vk_aspect_mask;
+        if (ib->subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
+        {
+            vb->subresourceRange.baseMipLevel = 0;
+            vb->subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS;
+            vb->subresourceRange.baseArrayLayer = 0;
+            vb->subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
+        }
+        else
+        {
+            vb->subresourceRange.baseMipLevel = ib->subresource % res->desc.MipLevels;
+            vb->subresourceRange.levelCount = 1;
+            vb->subresourceRange.baseArrayLayer = ib->subresource / res->desc.MipLevels;
+            vb->subresourceRange.layerCount = 1;
+        }
+    }
+
+    if (!src_stage && !dst_stage && !out_imgs)
+        return S_OK;
+    if (!src_stage) src_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    if (!dst_stage) dst_stage = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+
+    d3d12_command_list_end_current_render_pass(list);
+    VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, src_stage, dst_stage, 0,
+            has_mem ? 1 : 0, has_mem ? &mem_barrier : NULL,
+            0, NULL, out_imgs, out_imgs ? img_barriers : NULL));
+    return S_OK;
+}
+
 HRESULT vkd3d_copy_buffer_regions(ID3D12GraphicsCommandList *iface, ID3D12Resource *dst,
         ID3D12Resource *src, unsigned int count, const VkBufferCopy *regions)
 {
@@ -7957,6 +8758,20 @@ HRESULT vkd3d_copy_buffer_regions(ID3D12GraphicsCommandList *iface, ID3D12Resour
     d3d12_command_list_end_current_render_pass(list);
     vk_procs = &list->device->vk_procs;
     VK_CALL(vkCmdCopyBuffer(list->vk_command_buffer, src_resource->u.vk_buffer, dst_resource->u.vk_buffer, count, regions));
+    if (vkd3d_xfer_diag_on())
+    {
+        unsigned int xi;
+        LONG64 xb = 0;
+        for (xi = 0; xi < count; ++xi)
+        {
+            xb += regions[xi].size;
+            __atomic_add_fetch(&vkd3d_xfer_diag.reg_hist[vkd3d_sz_bucket(regions[xi].size)], 1, __ATOMIC_RELAXED);
+        }
+        __atomic_add_fetch(&vkd3d_xfer_diag.cpy_reg_n, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&vkd3d_xfer_diag.cpy_reg_r, count, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&vkd3d_xfer_diag.cpy_reg_b, xb, __ATOMIC_RELAXED);
+        vkd3d_xfer_diag_op(list->vk_command_buffer, "REG", count, xb, 0);
+    }
     if (adjusted)
         vkd3d_free(adjusted);
     return S_OK;
@@ -8076,6 +8891,12 @@ HRESULT vkd3d_copy_texture_upload_rows(ID3D12GraphicsCommandList *iface, unsigne
 
         VK_CALL(vkCmdCopyBufferToImage(list->vk_command_buffer, commands[i].src->u.vk_buffer, commands[i].dst->u.vk_image,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, end - first, copies + first));
+        if (vkd3d_xfer_diag_on())
+        {
+            __atomic_add_fetch(&vkd3d_xfer_diag.cpy_rows_n, 1, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&vkd3d_xfer_diag.cpy_rows_r, end - first, __ATOMIC_RELAXED);
+            vkd3d_xfer_diag_op(list->vk_command_buffer, "ROWS", end - first, copies[first].imageExtent.width, copies[first].imageExtent.height);
+        }
     }
     for (i = 0; i < barrier_count; ++i)
     {
@@ -8422,6 +9243,7 @@ static void vkd3d_record_indirect_buffer_copy(struct d3d12_command_list *list,
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
     const unsigned int stride = sizeof(VkCopyMemoryIndirectCommandKHR);
 
+    if (vkd3d_xfer_diag_on()) { __atomic_add_fetch(&vkd3d_xfer_diag.indir_n, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&vkd3d_xfer_diag.indir_c, count, __ATOMIC_RELAXED); }
     if (list->device->vk_info.KHR_copy_memory_indirect)
     {
         const VkCopyMemoryIndirectInfoKHR info = {VK_STRUCTURE_TYPE_COPY_MEMORY_INDIRECT_INFO_KHR,
@@ -8538,6 +9360,7 @@ HRESULT vkd3d_record_volatile_buffer_clear(ID3D12GraphicsCommandList *iface,
     /* Each execution restores the fallback for a subsequent submit that
      * cannot resolve the current descriptor or record a preparation list. */
     VK_CALL(vkCmdUpdateBuffer(list->vk_command_buffer, scratch->u.vk_buffer, clear->scratch_offset, bytes, &args));
+    if (vkd3d_xfer_diag_on()) { __atomic_add_fetch(&vkd3d_xfer_diag.upd_n, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&vkd3d_xfer_diag.upd_b, bytes, __ATOMIC_RELAXED); }
     return S_OK;
 }
 
@@ -8744,7 +9567,11 @@ HRESULT vkd3d_zero_buffer_ranges(ID3D12GraphicsCommandList *iface, unsigned int 
         resource = unsafe_impl_from_ID3D12Resource(range->resource);
         offset = resource->buffer_offset + range->offset;
         d3d12_command_list_track_resource_usage(list, resource);
-        if (size) VK_CALL(vkCmdFillBuffer(list->vk_command_buffer, resource->u.vk_buffer, offset, size, 0));
+        if (size)
+        {
+            VK_CALL(vkCmdFillBuffer(list->vk_command_buffer, resource->u.vk_buffer, offset, size, 0));
+            if (vkd3d_xfer_diag_on()) { __atomic_add_fetch(&vkd3d_xfer_diag.fill_n, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&vkd3d_xfer_diag.fill_b, size, __ATOMIC_RELAXED); }
+        }
         if (tail)
         {
             const VkBufferCopy copy = {source->buffer_offset + source_offset, offset + size, tail};
@@ -9220,6 +10047,7 @@ static unsigned int d3d12_command_queue_execute(struct d3d12_command_queue *comm
     HRESULT hr;
 
     vk_queue = vkd3d_queue_lock(vkd3d_queue);
+    vkd3d_xfer_diag_tick(execute->buffer_count, execute->buffers);
     if (vkd3d_queue->sparse_failed)
     {
         vkd3d_queue_release(vkd3d_queue);
@@ -10446,6 +11274,25 @@ HRESULT vkd3d_queue_bind_sparse_buffers(ID3D12CommandQueue *iface, unsigned int 
     vkd3d_mutex_unlock(&queue->op_mutex);
 
     return S_OK;
+}
+
+HRESULT vkd3d_create_async_direct_queue(ID3D12Device *iface,
+        const D3D12_COMMAND_QUEUE_DESC *desc, REFIID iid, void **out)
+{
+    struct d3d12_device *device = unsafe_impl_from_ID3D12Device9((ID3D12Device9 *)iface);
+    struct d3d12_command_queue *object;
+    D3D12_COMMAND_QUEUE_DESC direct_desc;
+    HRESULT hr;
+
+    if (!device || !desc || !out)
+        return E_INVALIDARG;
+    direct_desc = *desc;
+    direct_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    if (FAILED(hr = d3d12_command_queue_create(device, &direct_desc, &object)))
+        return hr;
+    if (device->async_direct_queue)
+        object->vkd3d_queue = device->async_direct_queue;
+    return return_interface(&object->ID3D12CommandQueue_iface, &IID_ID3D12CommandQueue, iid, out);
 }
 
 /* ID3D12CommandSignature */

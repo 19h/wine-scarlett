@@ -1019,10 +1019,9 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
         }
     }
 
-    /* ---- Pass C: Forward Wave-Uniformity Analysis (opt-in via XS_SPV_ANA_UNIFORM=1) ----
-     * Keep opt-in: stripping NonUniform from waterfall/divergent bindless RT megakernels
-     * (e.g. dba59a0d) collapses per-ray material descriptors to lane 0 on SM 8.9 ITS. */
-    if (allow_uniform_desc && xs_spv_feature_opt_in("XS_SPV_ANA_UNIFORM"))
+    /* ---- Pass C: Forward Wave-Uniformity Analysis (XS_SPV_ANA_UNIFORM, default ON, kill-switch =0) ----
+     * v_readfirstlane_b32 marks its scalar dst non-uniform so waterfall loops keep NonUniform. */
+    if (allow_uniform_desc && xs_spv_feature_on("XS_SPV_ANA_UNIFORM"))
     {
         u_reached[0] = true;
         for (iter = 0; iter < 256u; ++iter)
@@ -1139,14 +1138,14 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
                         s_mask_set_var(sv, in->dst, !prog->wave32, cf_div || !cs_mask_mode);
                         break;
                     case GFX10_ENC_VOP1:
-                        if (in->op == 0x02u) /* v_readfirstlane_b32: subgroup broadcast -> uniform under uniform CF */
-                            s_mask_set_var(sv, in->dst - GFX10_OP_VGPR0, false, cf_div);
+                        if (in->op == 0x02u) /* v_readfirstlane_b32: waterfall/partial-EXEC lane0 broadcast is varying across lanes */
+                            s_mask_set_var(sv, in->dst - GFX10_OP_VGPR0, false, true);
                         break;
                     case GFX10_ENC_VOP3:
                         if (in->op < 0x100u)
                             s_mask_set_var(sv, in->dst, !prog->wave32, cf_div || !cs_mask_mode);
-                        else if (in->op == 0x182u) /* v_readfirstlane_b32 */
-                            s_mask_set_var(sv, in->dst >= GFX10_OP_VGPR0 ? in->dst - GFX10_OP_VGPR0 : in->dst, false, cf_div);
+                        else if (in->op == 0x182u) /* v_readfirstlane_b32: waterfall/partial-EXEC lane0 broadcast is varying across lanes */
+                            s_mask_set_var(sv, in->dst >= GFX10_OP_VGPR0 ? in->dst - GFX10_OP_VGPR0 : in->dst, false, true);
                         else if (in->op == 0x360u) /* v_readlane_b32: may restore spilled per-lane desc_idx_var without broadcast */
                             s_mask_set_var(sv, in->dst, false, true);
                         else if (in->op == 0x128u || in->op == 0x129u || in->op == 0x12au || in->op == 0x30fu
@@ -1166,7 +1165,7 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
                     if (bop == 0x04u || bop == 0x05u) /* s_cbranch_scc0/1 */
                         br_div = cf_div || scc_v;
                     else if (cs_mask_mode && (bop == 0x06u || bop == 0x07u || bop == 0x08u || bop == 0x09u))
-                        br_div = true; /* cs_mask_mode branches directly on vcc/exec without subgroup vote */
+                        br_div = cf_div; /* cs_mask_mode vcc/exec are subgroup ballots: uniform under uniform CF */
                     else
                         br_div = cf_div; /* !cs_mask_mode uses subgroup votes/ballots */
                 }
@@ -1323,13 +1322,13 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
                     s_mask_set_var(sv, in->dst, !prog->wave32, cf_div || !cs_mask_mode);
                     break;
                 case GFX10_ENC_VOP1:
-                    if (in->op == 0x02u) s_mask_set_var(sv, in->dst - GFX10_OP_VGPR0, false, cf_div);
+                    if (in->op == 0x02u) s_mask_set_var(sv, in->dst - GFX10_OP_VGPR0, false, true);
                     break;
                 case GFX10_ENC_VOP3:
                     if (in->op < 0x100u)
                         s_mask_set_var(sv, in->dst, !prog->wave32, cf_div || !cs_mask_mode);
                     else if (in->op == 0x182u)
-                        s_mask_set_var(sv, in->dst >= GFX10_OP_VGPR0 ? in->dst - GFX10_OP_VGPR0 : in->dst, false, cf_div);
+                        s_mask_set_var(sv, in->dst >= GFX10_OP_VGPR0 ? in->dst - GFX10_OP_VGPR0 : in->dst, false, true);
                     else if (in->op == 0x360u)
                         s_mask_set_var(sv, in->dst, false, true);
                     else if (in->op == 0x128u || in->op == 0x129u || in->op == 0x12au || in->op == 0x30fu
@@ -1342,6 +1341,134 @@ bool xs_analyze_program(const struct xs_fssm_program *prog, const struct xs_gfx1
                 }
             }
         }
+    }
+
+    /* Pass D: Classify !d16 MIMG image_load* instructions whose outputs are strictly consumed
+     * by FP32/FP16 float arithmetic/compare ops (enables direct f32 OpImageFetch without slot_meta
+     * or 3-way OpSwitch on SRVs). */
+    for (i = 0; i < num_insts; ++i)
+    {
+        const struct xs_gfx10_inst *in = &insts[i];
+        UINT64 tracked[4] = {0, 0, 0, 0};
+        UINT32 ncomp = 0, k, j, end_j;
+        bool saw_float = false, unsafe = false;
+
+        if (in->enc != GFX10_ENC_MIMG || in->d16 || !(in->op <= 0x05u || in->op == 0x80u))
+            continue;
+        for (k = 0; k < 4u; ++k)
+            if (in->dmask & (1u << k)) ncomp++;
+        if (!ncomp) continue;
+        for (k = 0; k < ncomp && (UINT32)in->vdata + k < 256u; ++k)
+        {
+            UINT32 v = (UINT32)in->vdata + k;
+            tracked[v >> 6] |= 1ull << (v & 63u);
+        }
+        end_j = i + 128u;
+        if (end_j > num_insts) end_j = num_insts;
+        for (j = i + 1u; j < end_j && !unsafe; ++j)
+        {
+            const struct xs_gfx10_inst *inj = &insts[j];
+            struct xs_reg_live iu, id;
+            bool wscc, wvcc, wvgpr;
+            UINT16 csdst;
+            UINT32 vdst;
+            bool reads_tracked;
+
+            if (!(tracked[0] | tracked[1] | tracked[2] | tracked[3])) break;
+            if (inj->enc == GFX10_ENC_SOPP && (inj->op == 0x01u || inj->op == 0x02u || (inj->op >= 0x04u && inj->op <= 0x09u)) && inj->simm16 < 0)
+            {
+                /* Backward branch while tracked VGPR still live: stop conservatively. */
+                if (!saw_float) unsafe = true;
+                break;
+            }
+            inst_use_def(inj, prog->wave32, cs_mask_mode, true, &iu, &id, &wscc, &wvcc, &csdst, &wvgpr, &vdst);
+            reads_tracked = ((iu.v[0] & tracked[0]) | (iu.v[1] & tracked[1])
+                    | (iu.v[2] & tracked[2]) | (iu.v[3] & tracked[3])) != 0;
+            if (reads_tracked)
+            {
+                bool is_flt = false, is_pass = false;
+                UINT16 op = inj->op;
+                if (inj->enc == GFX10_ENC_VOP2)
+                {
+                    if (op == 0x01u && !inj->sdwa_valid && !inj->abs_mask && !inj->neg_mask && !inj->omod && !inj->clamp)
+                        is_pass = true;
+                    else if (op == 0x03u || op == 0x04u || op == 0x05u || op == 0x07u || op == 0x08u
+                            || op == 0x0fu || op == 0x10u || op == 0x2bu || op == 0x2cu || op == 0x2du || op == 0x2fu)
+                        is_flt = true;
+                }
+                else if (inj->enc == GFX10_ENC_VOP1)
+                {
+                    if (op == 0x01u && !inj->sdwa_valid)
+                    {
+                        if (inj->abs_mask || inj->neg_mask || inj->omod || inj->clamp) is_flt = true;
+                        else is_pass = true;
+                    }
+                    else if (op == 0x07u || op == 0x08u || op == 0x0au || op == 0x0cu || op == 0x0du
+                            || (op >= 0x20u && op <= 0x25u) || op == 0x27u || op == 0x2au || op == 0x2bu
+                            || op == 0x2eu || op == 0x33u || op == 0x35u || op == 0x36u)
+                        is_flt = true;
+                }
+                else if (inj->enc == GFX10_ENC_VOPC)
+                {
+                    if (op <= 0x1fu || (op >= 0x40u && op <= 0x5fu))
+                        is_flt = true;
+                }
+                else if (inj->enc == GFX10_ENC_VOP3)
+                {
+                    if (op < 0x100u)
+                    {
+                        if (op <= 0x1fu || (op >= 0x40u && op <= 0x5fu)) is_flt = true;
+                    }
+                    else if (op == 0x101u || op == 0x181u)
+                    {
+                        if (inj->abs_mask || inj->neg_mask || inj->omod || inj->clamp) is_flt = true;
+                        else is_pass = true;
+                    }
+                    else if (op >= 0x100u && op <= 0x13fu)
+                    {
+                        UINT16 b2 = op - 0x100u;
+                        if (b2 == 0x03u || b2 == 0x04u || b2 == 0x05u || b2 == 0x07u || b2 == 0x08u
+                                || b2 == 0x0fu || b2 == 0x10u || b2 == 0x2bu || b2 == 0x2cu || b2 == 0x2du || b2 == 0x2fu)
+                            is_flt = true;
+                    }
+                    else if (op >= 0x180u && op <= 0x1ffu)
+                    {
+                        UINT16 b1 = op - 0x180u;
+                        if (b1 == 0x07u || b1 == 0x08u || b1 == 0x0au || b1 == 0x0cu || b1 == 0x0du
+                                || (b1 >= 0x20u && b1 <= 0x25u) || b1 == 0x27u || b1 == 0x2au || b1 == 0x2bu
+                                || b1 == 0x2eu || b1 == 0x33u || b1 == 0x35u || b1 == 0x36u)
+                            is_flt = true;
+                    }
+                    else if (op == 0x140u || op == 0x141u || op == 0x14bu || op == 0x151u
+                            || op == 0x154u || op == 0x157u || op == 0x34bu)
+                        is_flt = true;
+                }
+                else if (inj->enc == GFX10_ENC_VOP3P)
+                {
+                    if (op == 0x20u || op == 0x21u || op == 0x22u)
+                        is_flt = true;
+                }
+
+                if (is_flt)
+                    saw_float = true;
+                else if (is_pass && wvgpr && vdst < 256u)
+                    tracked[vdst >> 6] |= 1ull << (vdst & 63u);
+                else
+                    unsafe = true;
+            }
+            if (!unsafe && !(reads_tracked && wvgpr && vdst < 256u && ((tracked[vdst >> 6] >> (vdst & 63u)) & 1ull)
+                    && ((inj->enc == GFX10_ENC_VOP1 && inj->op == 0x01u)
+                        || (inj->enc == GFX10_ENC_VOP2 && inj->op == 0x01u)
+                        || (inj->enc == GFX10_ENC_VOP3 && (inj->op == 0x101u || inj->op == 0x181u)))))
+            {
+                tracked[0] &= ~id.v[0];
+                tracked[1] &= ~id.v[1];
+                tracked[2] &= ~id.v[2];
+                tracked[3] &= ~id.v[3];
+            }
+        }
+        if (saw_float && !unsafe)
+            out->inst_flags[i] |= XS_INST_MIMG_FLOAT_ONLY;
     }
 
     /* Scan for workgroup barriers, atomics, sub-dword RMW stores, or explicit glc/slc/dlc or

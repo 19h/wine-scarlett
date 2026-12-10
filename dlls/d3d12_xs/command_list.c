@@ -327,19 +327,19 @@ static int volatile_clear_span_compare(const void *a, const void *b)
     return ao < bo ? -1 : ao > bo;
 }
 
-static bool xs_cl_record_volatile_clear(struct xs_cmd_list *cl)
+static bool xs_cl_record_volatile_clear(struct xs_cmd_list *cl, const struct xs_compute_batch_slot *slot)
 {
     static INIT_ONCE init = INIT_ONCE_STATIC_INIT;
     struct vkd3d_buffer_clear_span spans[VKD3D_VOLATILE_CLEAR_MAX_RANGES];
     struct xs_volatile_clear *pending;
-    const struct xs_root_sig *rs = cl->cur_cmp_rs;
+    const struct xs_root_sig *rs = slot->rs;
     ID3D12GraphicsCommandList *list = (ID3D12GraphicsCommandList *)cl->host_cl;
-    const UINT *map = cl->compute_batch.group_map;
-    UINT count = cl->compute_batch.dispatches, groups = cl->compute_batch.groups;
+    const UINT *map = slot->group_map;
+    UINT count = slot->dispatches, groups = slot->groups;
     UINT table_offset, params_offset, table, i, j, group = 0, bytes, offset;
     UINT64 va;
 
-    if (!cl->compute_batch.pso->volatile_buffer_clear || cl->compute_batch.pso->compute_batch_xyz
+    if (!slot->pso->volatile_buffer_clear || slot->pso->compute_batch_xyz
             || count < 4 || count > ARRAY_SIZE(spans)
             || !cl->host_recording || !cl->bound_srv_heap || !cl->bound_srv_heap->ring_pt
             || !rs || rs->num_params != 2 || !InitOnceExecuteOnce(&init, init_volatile_clear, NULL, NULL)
@@ -427,7 +427,7 @@ bool xs_host_list_prepare_clears(struct xs_host_list *recording, struct xs_uploa
 
     if (!recording || !recording->volatile_clears || !xs_try_get_upload_list(upload))
         return false;
-    EnterCriticalSection(&dev->desc_lock);
+    xs_desc_lock_global(dev);
     for (clear = recording->volatile_clears; clear; clear = clear->next)
     {
         struct xs_desc_heap *heap = clear->heap;
@@ -454,23 +454,71 @@ bool xs_host_list_prepare_clears(struct xs_host_list *recording, struct xs_uploa
                 heap->host_heap, XS_DESC_TYPED_BASE + twin - 1, view->resource, clear->spans)))
             ++prepared;
     }
-    LeaveCriticalSection(&dev->desc_lock);
+    xs_desc_unlock_global(dev);
     if (prepared) TRACE("Prepared %u volatile buffer clears.\n", prepared);
     return prepared != 0;
 }
 
+static void xs_cl_set_host_table(struct xs_cmd_list *cl, BOOL compute, UINT idx,
+        D3D12_GPU_DESCRIPTOR_HANDLE handle, UINT guest_index);
+
+static inline bool xs_compute_multi_batch_enabled(void)
+{
+    static int s_on = -1;
+    if (s_on < 0)
+    {
+        const char *e = XS_GETENV("XS_COMPUTE_MULTI_BATCH");
+        s_on = (e && e[0] == '1') ? 1 : 0;
+    }
+    return s_on != 0;
+}
+
+static void xs_cl_flush_compute_slot(struct xs_cmd_list *cl, struct xs_compute_batch_slot *b,
+        const struct xs_root_sig **bound_rs)
+{
+    const struct xs_root_sig *rs = b->rs;
+    UINT i;
+
+    if (!b->group_map || !b->groups) return;
+    if (*bound_rs != rs)
+    {
+        ID3D12GraphicsCommandList6_SetComputeRootSignature(cl->host_cl, rs->compute_batch_rs);
+        *bound_rs = rs;
+    }
+    for (i = 0; i < rs->num_params && i < XS_PSO_MAX_TABLES; ++i)
+    {
+        if (b->table_mask & (1u << i))
+        {
+            D3D12_GPU_DESCRIPTOR_HANDLE handle = {b->table_vals[i]};
+            xs_cl_set_host_table(cl, TRUE, i, handle, b->table_slots[i]);
+        }
+    }
+    if (rs->compute_batch_cbv)
+        ID3D12GraphicsCommandList6_SetComputeRootConstantBufferView(cl->host_cl, rs->num_params, b->map_va);
+    else
+        ID3D12GraphicsCommandList6_SetComputeRootShaderResourceView(cl->host_cl, rs->num_params, b->map_va);
+    ID3D12GraphicsCommandList6_SetPipelineState(cl->host_cl, b->pipeline);
+    if (!xs_cl_record_volatile_clear(cl, b))
+        ID3D12GraphicsCommandList6_Dispatch(cl->host_cl, b->groups, 1, 1);
+    TRACE("Dispatched compute batch of %u groups (%u dispatches).\n", b->groups, b->dispatches);
+    b->group_map = NULL;
+    b->groups = b->dispatches = 0;
+}
+
 static inline void xs_cl_close_compute_batch(struct xs_cmd_list *cl)
 {
-    if (!cl->compute_batch.group_map) return;
+    const struct xs_root_sig *bound_rs = NULL;
+    UINT bi;
 
-    /* The batch owns the host compute bindings until this boundary.
-     * Its group count is final and can be recorded directly. */
-    if (!xs_cl_record_volatile_clear(cl))
-        ID3D12GraphicsCommandList6_Dispatch(cl->host_cl, cl->compute_batch.groups, 1, 1);
-    ID3D12GraphicsCommandList6_SetComputeRootSignature(cl->host_cl, cl->cur_cmp_rs->host_rs);
+    if (!cl->compute_batch_count) return;
+    for (bi = 0; bi < cl->compute_batch_count; ++bi)
+        xs_cl_flush_compute_slot(cl, &cl->compute_batches[bi], &bound_rs);
+    if (cl->cur_cmp_rs && cl->cur_cmp_rs->host_rs)
+        ID3D12GraphicsCommandList6_SetComputeRootSignature(cl->host_cl, cl->cur_cmp_rs->host_rs);
+    cl->cmp_roots_clobbered = true;
+    if (cl->cur_gfx_rs) cl->gfx_roots_clobbered = true;
     cl->bound_host_pso = NULL;
-    cl->compute_batch.group_map = NULL;
-    TRACE("Dispatched compute batch of %u groups.\n", cl->compute_batch.groups);
+    cl->compute_batch_count = 0;
 }
 
 static inline void xs_cl_eiw_close(struct xs_cmd_list *cl)
@@ -479,13 +527,21 @@ static inline void xs_cl_eiw_close(struct xs_cmd_list *cl)
     xs_cl_close_compute_batch(cl);
 }
 
+static void xs_diag_cb_close(struct xs_cmd_list *cl, UINT32 reason);
+
+static void xs_cl_flush_deferred_barriers(struct xs_cmd_list *cl);
+
 /* XS_CHECKPOINTS: marker for a non-draw command (kind 'X'), so hangs between draws can be attributed */
 static void xs_cl_cmd_mark(struct xs_cmd_list *cl, const char *name)
 {
     UINT64 marker;
     char line[400];
     int len;
-    if (cl) xs_cl_close_compute_batch(cl);
+    if (cl)
+    {
+        xs_diag_cb_close(cl, (!strcmp(name, "Barrier") || !strcmp(name, "ResourceBarrierX") || !strcmp(name, "SyncPipeX")) ? 1u : 2u);
+        xs_cl_close_compute_batch(cl);
+    }
     /* Commands that neither write memory nor order work leave a clamp window open */
     if (cl && strcmp(name, "SetGraphicsRootSRV") && strcmp(name, "BeginQuery") && strcmp(name, "EndQuery")
             && strcmp(name, "BeginRenderPass") && strcmp(name, "EndRenderPass") && strcmp(name, "SetPredication"))
@@ -495,6 +551,15 @@ static void xs_cl_cmd_mark(struct xs_cmd_list *cl, const char *name)
         xs_cl_close_indirect_batch(cl);
     if (cl && cl->mesh_merge.count && strcmp(name, "SetGraphicsRootSRV")) xs_cl_close_mesh_merge(cl);
     if (cl) { cl->part_work = true; cl->part_wait_barrier = false; } /* every caller records work (copies, clears, barriers, writes): see xs_cl_wait_value */
+    if (cl && strcmp(name, "SetGraphicsRootSRV") && strcmp(name, "ResourceBarrierX") && strcmp(name, "Barrier")
+            && strcmp(name, "SyncPipeX") && strcmp(name, "FlushPipelineX"))
+    {
+        xs_cl_flush_deferred_barriers(cl);
+        cl->uav_barrier_clean = false;
+        cl->uav_barrier_sb = 0;
+        cl->uav_barrier_sa = 0;
+        cl->bar_seen_gfx = true;
+    }
     if (!cl || !xs_checkpoints_path() || !cl->host_cl) return;
     marker = ((UINT64)cl->ckpt_serial << 32) | ++cl->ckpt_count;
     ID3D12GraphicsCommandList6_SetMarker(cl->host_cl, 0, &marker, sizeof(marker));
@@ -915,7 +980,7 @@ static bool ensure_host_pso_bound(struct xs_cmd_list *cl)
     hp = quad_mask < 0xf ? xs_pso_materialize_quad(cl->cur_pso, want_rect, quad_mask) : NULL;
     if (!hp) hp = want_rect ? xs_pso_materialize_rect(cl->cur_pso) : xs_pso_materialize(cl->cur_pso);
     if (!hp) return false;
-    if (cl->bound_host_pso != hp && !cl->compute_batch.group_map)
+    if (cl->bound_host_pso != hp && !cl->compute_batch_count && !cl->mesh_merge.count)
     {
         ID3D12GraphicsCommandList6_SetPipelineState(cl->host_cl, hp);
         cl->bound_host_pso = hp;
@@ -1090,8 +1155,9 @@ static void xs_cl_restore_compute_root_state(struct xs_cmd_list *cl)
 
 static bool xs_cl_indirect_read_only(const struct xs_cmd_list *cl)
 {
-    return cl->cur_pso && !cl->cur_pso->is_compute && cl->bound_host_pso
-            && cl->bound_host_pso == __atomic_load_n(&cl->cur_pso->host_pso, __ATOMIC_RELAXED)
+    return cl->cur_pso && !cl->cur_pso->is_compute
+            && (cl->mesh_merge.count || (cl->bound_host_pso
+                    && cl->bound_host_pso == __atomic_load_n(&cl->cur_pso->host_pso, __ATOMIC_RELAXED)))
             && cl->cur_pso->indirect_read_only;
 }
 
@@ -1099,58 +1165,112 @@ static UINT32 root_table_sync_count(const struct xs_root_sig *rs, UINT param_idx
 
 static void xs_cl_sync_bound_tables(struct xs_cmd_list *cl, bool is_compute)
 {
-    static int s_floor = -1;
+    static int s_floor = -1, s_memo = -1;
     const struct xs_root_sig *rs = is_compute ? cl->cur_cmp_rs : cl->cur_gfx_rs;
     struct xs_pso *pso = cl->cur_pso;
     struct xs_desc_heap **tbl_heap = is_compute ? cl->cmp_tbl_heap : cl->gfx_tbl_heap;
     const UINT32 *tbl_idx = is_compute ? cl->cmp_tbl_idx : cl->gfx_tbl_idx;
+    struct xs_desc_heap **synced_dh = is_compute ? cl->cmp_synced_dh : cl->gfx_synced_dh;
+    UINT32 *synced_idx = is_compute ? cl->cmp_synced_idx : cl->gfx_synced_idx;
+    UINT64 (*synced_mask)[XS_PSO_SLOT_WORDS] = is_compute ? cl->cmp_synced_mask : cl->gfx_synced_mask;
     struct xs_pso **synced_pso = is_compute ? &cl->cmp_synced_pso : &cl->gfx_synced_pso;
     UINT32 *dirty_mask = is_compute ? &cl->cmp_tbl_dirty_mask : &cl->gfx_tbl_dirty_mask;
     UINT32 i, limit;
-    bool pso_changed;
+    bool pso_changed, dp;
+    LONG64 t_st0;
 
     if (!cl || !rs) return;
     if (s_floor < 0) s_floor = XS_GETENV("XS_TABLE_SYNC_FLOOR") ? 1 : 0;
+    if (s_memo < 0)
+    {
+        const char *e = XS_GETENV("XS_CL_TABLE_MEMO");
+        s_memo = (e && e[0] == '0' && !e[1]) ? 0 : 1;
+    }
     pso_changed = (pso != *synced_pso);
     if (!pso_changed && !*dirty_mask) return;
+    dp = xs_draw_prof_enabled();
+    t_st0 = dp ? xs_ft_now() : 0;
 
     limit = rs->num_params < XS_PSO_MAX_TABLES ? rs->num_params : XS_PSO_MAX_TABLES;
     for (i = 0; i < limit; ++i)
     {
         struct xs_desc_heap *dh = tbl_heap[i];
         UINT32 desc_idx;
+        bool is_dirty = (*dirty_mask & (1u << i)) != 0;
 
         if (!dh || rs->params[i].type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) continue;
-        if (!pso_changed && !(*dirty_mask & (1u << i))) continue;
+        if (!pso_changed && !is_dirty) continue;
         desc_idx = tbl_idx[i];
 
         if (!s_floor && pso && pso->is_compute == is_compute && pso->table_slots_known)
         {
             UINT32 max_slot = pso->table_slot_max[i];
             UINT32 pin_cnt = root_table_sync_count(rs, i, 128);
-            if (pin_cnt)
-                xs_note_table_pages(cl->host_recording, dh, desc_idx, pin_cnt);
-            if (!max_slot) continue;
+            UINT64 delta_mask[XS_PSO_SLOT_WORDS];
+            const UINT64 *sync_mask = pso->table_slot_mask[i];
+            UINT32 w;
+            bool any_delta = false;
+
+            if (s_memo && !is_dirty && synced_dh[i] == dh && synced_idx[i] == desc_idx)
+            {
+                if (!max_slot) continue;
+                for (w = 0; w < XS_PSO_SLOT_WORDS; ++w)
+                {
+                    delta_mask[w] = pso->table_slot_mask[i][w] & ~synced_mask[i][w];
+                    if (delta_mask[w]) any_delta = true;
+                }
+                if (!any_delta)
+                {
+                    if (dp) __atomic_fetch_add(&xs_dp_calls[7], 1, __ATOMIC_RELAXED);
+                    continue;
+                }
+                sync_mask = delta_mask;
+            }
+            else
+            {
+                if (pin_cnt)
+                {
+                    LONG64 t_np = dp ? xs_ft_now() : 0;
+                    xs_note_table_pages(cl->host_recording, dh, desc_idx, pin_cnt);
+                    if (dp) __atomic_fetch_add(&xs_dp_ticks[4], xs_ft_now() - t_np, __ATOMIC_RELAXED);
+                }
+                synced_dh[i] = dh;
+                synced_idx[i] = desc_idx;
+                memset(synced_mask[i], 0, sizeof(synced_mask[i]));
+                if (!max_slot) continue;
+            }
             xs_stage_context.list = cl;
-            xs_desc_sync_mask(cl->dev, dh, desc_idx, pso->table_slot_mask[i], max_slot);
+            xs_desc_sync_mask(cl->dev, dh, desc_idx, sync_mask, max_slot);
             xs_stage_context.list = NULL;
+            for (w = 0; w < XS_PSO_SLOT_WORDS; ++w)
+                synced_mask[i][w] |= pso->table_slot_mask[i][w];
             if (max_slot > pin_cnt)
                 xs_note_table_pages(cl->host_recording, dh, desc_idx, max_slot);
             xs_cl_note_table(cl, dh, desc_idx, max_slot);
         }
         else
         {
-            UINT32 sync_cnt = root_table_sync_count(rs, i, 128);
+            UINT32 sync_cnt = root_table_sync_count(rs, i, 128), k;
             if (!sync_cnt) continue;
             xs_stage_context.list = cl;
             xs_desc_sync_range(cl->dev, dh, desc_idx, sync_cnt);
             xs_stage_context.list = NULL;
             xs_note_table_pages(cl->host_recording, dh, desc_idx, sync_cnt);
             xs_cl_note_table(cl, dh, desc_idx, sync_cnt);
+            synced_dh[i] = dh;
+            synced_idx[i] = desc_idx;
+            memset(synced_mask[i], 0, sizeof(synced_mask[i]));
+            for (k = 0; k < min(sync_cnt, XS_PSO_SLOT_WORDS * 64u); ++k)
+                synced_mask[i][k / 64u] |= 1ull << (k % 64u);
         }
     }
     *synced_pso = pso;
     *dirty_mask = 0;
+    if (dp)
+    {
+        __atomic_fetch_add(&xs_dp_ticks[0], xs_ft_now() - t_st0, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&xs_dp_calls[0], 1, __ATOMIC_RELAXED);
+    }
 }
 
 static void xs_cl_prepare_graphics_roots(struct xs_cmd_list *cl)
@@ -1238,6 +1358,7 @@ static ULONG WINAPI xs_cl_Release(struct xs_cmd_list *cl)
         if (cl->tbl) HeapFree(GetProcessHeap(), 0, cl->tbl);
         if (cl->sref) HeapFree(GetProcessHeap(), 0, cl->sref);
         if (cl->sref_idx) HeapFree(GetProcessHeap(), 0, cl->sref_idx);
+        if (cl->defer_imgs) HeapFree(GetProcessHeap(), 0, cl->defer_imgs);
         xs_device_put_host_list(cl->is_recording ? NULL : cl->dev, cl->host_recording);
         xs_priv_destroy(&cl->priv);
         xs_device_release(cl->dev);
@@ -1258,25 +1379,16 @@ static D3D12_COMMAND_LIST_TYPE WINAPI xs_cl_GetType(struct xs_cmd_list *cl) { re
  * ============================================================================ */
 
 static void dbg_bc_mark(struct xs_cmd_list *cl, UINT32 idx);
+static void xs_cl_leave_scratch(struct xs_cmd_list *cl);
 /* XS_BREADCRUMB sub-marker: 0x10000 + current_op*16 + site */
 #define dbg_bc_site(cl, site) do { if ((cl)->dbg_bc_buf) dbg_bc_mark((cl), 0x10000u + ((cl)->dbg_op_count & 0x3ffu) * 16u + (site)); } while (0)
 
 static HRESULT xs_cl_Close_i(struct xs_cmd_list *cl)
 {
     xs_cl_eiw_close(cl);
+    xs_cl_flush_deferred_barriers(cl);
     memset(cl->indirect_recent_sources, 0, sizeof(cl->indirect_recent_sources));
-    if (cl->host_cl && cl->indirect_scratch && cl->indirect_scratch_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
-    {
-        D3D12_RESOURCE_BARRIER b;
-        memset(&b, 0, sizeof(b));
-        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b.Transition.pResource = cl->indirect_scratch;
-        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        b.Transition.StateBefore = cl->indirect_scratch_state;
-        b.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, 1, &b);
-        cl->indirect_scratch_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    }
+    xs_cl_leave_scratch(cl);
     if (cl->dbg_op_count) dbg_bc_mark(cl, cl->dbg_op_count);
     if (cl->host_cl && cl->dbg_ts_count && cl->dbg_ts_heap && cl->dbg_ts_buf)
     {
@@ -1351,6 +1463,8 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
     cl->cur_has_host_dsv = false;
     memset(cl->gfx_tbl_heap, 0, sizeof(cl->gfx_tbl_heap));
     memset(cl->cmp_tbl_heap, 0, sizeof(cl->cmp_tbl_heap));
+    memset(cl->gfx_synced_dh, 0, sizeof(cl->gfx_synced_dh));
+    memset(cl->cmp_synced_dh, 0, sizeof(cl->cmp_synced_dh));
     cl->gfx_synced_pso = NULL;
     cl->cmp_synced_pso = NULL;
     cl->gfx_tbl_dirty_mask = 0;
@@ -1388,6 +1502,15 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
     cl->hud_pso_binds = 0;
     cl->hud_barriers = 0;
     cl->hud_copies = 0;
+    cl->uav_barrier_clean = false;
+    cl->uav_barrier_sb = 0;
+    cl->uav_barrier_sa = 0;
+    cl->defer_bar_active = false;
+    cl->defer_mem_sb = 0;
+    cl->defer_mem_sa = 0;
+    cl->defer_mem_ab = 0x80000000u;
+    cl->defer_mem_aa = 0x80000000u;
+    cl->defer_img_n = 0;
     {
         static LONG ckpt_serial;
         cl->ckpt_serial = (UINT32)InterlockedIncrement(&ckpt_serial);
@@ -1403,6 +1526,9 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
     memset(cl->cmp_user_data, 0, sizeof(cl->cmp_user_data));
     cl->gfx_guest_tables = cl->cmp_guest_tables = 0;
     cl->compute_paged_tables = 0;
+    cl->compute_batch_count = 0;
+    cl->bar_seen_gfx = true;
+    cl->bar_seen_cmp = true;
     cl->mesh_merge_tables = 0;
     cl->mesh_merge_heap_mask = 0;
     cl->mesh_merge_runs = cl->mesh_merge_appended = 0;
@@ -1446,6 +1572,7 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
 static void WINAPI xs_cl_ClearState(struct xs_cmd_list *cl, struct xs_pso *pso)
 {
     xs_cl_eiw_close(cl);
+    xs_cl_flush_deferred_barriers(cl);
     if (cl->gfx_counted_root && cl->host_cl && cl->cur_gfx_rs)
         ID3D12GraphicsCommandList6_SetGraphicsRootSignature(cl->host_cl, cl->cur_gfx_rs->host_rs);
     cl->gfx_counted_root = NULL;
@@ -1462,6 +1589,9 @@ static void WINAPI xs_cl_ClearState(struct xs_cmd_list *cl, struct xs_pso *pso)
     cl->cmp_roots_clobbered = false;
     cl->gfx_guest_tables = cl->cmp_guest_tables = 0;
     cl->compute_paged_tables = 0;
+    cl->compute_batch_count = 0;
+    cl->bar_seen_gfx = true;
+    cl->bar_seen_cmp = true;
     cl->mesh_merge_tables = 0;
     cl->mesh_merge_heap_mask = 0;
     memset(cl->gfx_root_kind, 0, sizeof(cl->gfx_root_kind));
@@ -1470,6 +1600,8 @@ static void WINAPI xs_cl_ClearState(struct xs_cmd_list *cl, struct xs_pso *pso)
     memset(cl->cmp_root_val, 0, sizeof(cl->cmp_root_val));
     memset(cl->gfx_tbl_heap, 0, sizeof(cl->gfx_tbl_heap));
     memset(cl->cmp_tbl_heap, 0, sizeof(cl->cmp_tbl_heap));
+    memset(cl->gfx_synced_dh, 0, sizeof(cl->gfx_synced_dh));
+    memset(cl->cmp_synced_dh, 0, sizeof(cl->cmp_synced_dh));
     cl->gfx_synced_pso = NULL;
     cl->cmp_synced_pso = NULL;
     cl->gfx_tbl_dirty_mask = 0;
@@ -1657,7 +1789,17 @@ static void dbg_ts_mark(struct xs_cmd_list *cl, UINT32 idx)
 static void dbg_record_op(struct xs_cmd_list *cl, char kind, UINT32 a, UINT32 b, UINT32 c_arg)
 {
     static int s_sync = -1;
-    if (cl) { cl->ckpt_args[0] = a; cl->ckpt_args[1] = b; cl->ckpt_args[2] = c_arg; cl->part_work = true; cl->part_wait_barrier = false; }
+    if (cl)
+    {
+        xs_cl_flush_deferred_barriers(cl);
+        cl->ckpt_args[0] = a; cl->ckpt_args[1] = b; cl->ckpt_args[2] = c_arg;
+        cl->part_work = true; cl->part_wait_barrier = false;
+        cl->uav_barrier_clean = false; cl->uav_barrier_sb = 0; cl->uav_barrier_sa = 0;
+        if (kind == 'C' || (kind == 'E' && cl->cur_pso && cl->cur_pso->is_compute))
+            cl->bar_seen_cmp = true;
+        else
+            cl->bar_seen_gfx = true;
+    }
     if (s_sync < 0) s_sync = (XS_GETENV("XS_SYNC_CL") || XS_GETENV("XS_CUT_DIRECT") || XS_GETENV("XS_REC_OPS")) ? 1 : 0;
     if (!s_sync || !cl || cl->dbg_op_count >= ARRAY_SIZE(cl->dbg_ops)) return;
     {
@@ -2269,22 +2411,187 @@ static bool xs_cl_skip_sky_miss(const struct xs_cmd_list *cl)
     return false;
 }
 
+static bool xs_diag_gpu_enabled(void)
+{
+    static int s_on = -1;
+    if (s_on < 0)
+    {
+        const char *e = XS_GETENV("XS_DIAG_GPU");
+        s_on = (e && e[0] == '1' && !e[1]) ? 1 : 0;
+    }
+    return s_on != 0;
+}
+
+struct xs_cb_diag_ent
+{
+    UINT32 h0;
+    UINT32 hits, misses;
+    UINT64 groups;
+    UINT32 reason_mask;
+    UINT32 rs_params;
+    UINT32 has_root_descs;
+};
+static struct xs_cb_diag_ent g_cb_diag[256];
+static UINT32 g_cb_diag_n;
+static LONG g_cb_batches_emitted, g_cb_dispatches_batched, g_cb_dispatches_missed;
+static LONG g_cb_close_reason[8]; /* 0:SetPSO 1:Barrier/RB 2:CmdMark 3:Full/Switch 4:EI/Root 5:Close 6:DispatchMiss 7:Other */
+struct xs_bar_hist_ent { UINT32 sb, sa, ab, aa, has_img; UINT32 cnt; };
+static struct xs_bar_hist_ent g_bar_hist[128];
+static UINT32 g_bar_hist_n;
+static LONG g_bar_diag[10]; /* 0:SyncTop 1:SyncBot_cs 2:SyncBot_all 3:Bar_buf 4:Bar_tex 5:Defer_out 6:EI_clamp 7:EI_close 8:Legacy 9:Close_cb */
+static LONG64 g_copy_diag[16]; /* 0:CpyBuf 1:CpyBufB 2:CpyTex 3:CpyRes 4:CpyMem 5:CpyMemB 6:FillMem 7:FillMemB 8:ClrUAV 9:ClrRTV 10:ClrDSV 11:ResQ 12:ResQCnt 13:VolClr 14:VolSpans 15:Rb */
+static inline void xs_diag_copy_add(struct xs_cmd_list *cl, UINT32 idx, LONG64 delta)
+{
+    if (xs_diag_gpu_enabled() && cl && cl->dev
+            && cl->dev->dbg_present_count >= 1850 && cl->dev->dbg_present_count <= 1950 && idx < 16u)
+        __atomic_fetch_add(&g_copy_diag[idx], delta, __ATOMIC_RELAXED);
+}
+static SRWLOCK g_cb_diag_lock = SRWLOCK_INIT;
+static LONG g_cb_diag_dumped;
+
+static void xs_diag_record_bar_tuple(struct xs_device *dev, UINT32 sb, UINT32 sa, UINT32 ab, UINT32 aa, UINT32 img_n)
+{
+    UINT32 i, hi = img_n ? 1u : 0u;
+    if (!dev || dev->dbg_present_count < 1850 || dev->dbg_present_count > 1950) return;
+    AcquireSRWLockExclusive(&g_cb_diag_lock);
+    for (i = 0; i < g_bar_hist_n; ++i)
+        if (g_bar_hist[i].sb == sb && g_bar_hist[i].sa == sa && g_bar_hist[i].ab == ab
+                && g_bar_hist[i].aa == aa && g_bar_hist[i].has_img == hi)
+            break;
+    if (i == g_bar_hist_n && g_bar_hist_n < ARRAY_SIZE(g_bar_hist))
+    {
+        g_bar_hist[i] = (struct xs_bar_hist_ent){sb, sa, ab, aa, hi, 0};
+        ++g_bar_hist_n;
+    }
+    if (i < g_bar_hist_n) ++g_bar_hist[i].cnt;
+    ReleaseSRWLockExclusive(&g_cb_diag_lock);
+}
+
+static void xs_diag_cb_close(struct xs_cmd_list *cl, UINT32 reason)
+{
+    if (!xs_diag_gpu_enabled() || !cl || !cl->dev || !cl->compute_batch_count) return;
+    if (cl->dev->dbg_present_count >= 1850 && cl->dev->dbg_present_count <= 1950 && reason < 8u)
+        InterlockedIncrement(&g_cb_close_reason[reason]);
+}
+
+static void xs_diag_cb_record(struct xs_device *dev, const struct xs_pso *pso, const struct xs_root_sig *rs,
+        UINT64 groups, bool hit, UINT32 reason_bit)
+{
+    UINT32 h0 = pso ? xs_blob_tag(&pso->cs) : 0;
+    UINT32 i;
+    if (!dev || dev->dbg_present_count < 1850 || dev->dbg_present_count > 1950)
+    {
+        if (dev && dev->dbg_present_count > 1950 && !InterlockedCompareExchange(&g_cb_diag_dumped, 1, 0))
+        {
+            AcquireSRWLockExclusive(&g_cb_diag_lock);
+            WARN("DIAG_GPU f=1850..1950 (101 frames): cb_batched=%ld cb_batches=%ld (avg=%.2f/batch) cb_missed=%ld | CB_CLOSE/f: SetPSO=%.1f Bar=%.1f CmdMark=%.1f Full=%.1f Root/EI=%.1f Close=%.1f Miss=%.1f | BAR/f: BarBuf=%.1f BarTex=%.1f DeferOut=%.1f EIClamp=%.1f EIClose=%.1f\n",
+                    (long)g_cb_dispatches_batched, (long)g_cb_batches_emitted,
+                    g_cb_batches_emitted ? (double)g_cb_dispatches_batched / g_cb_batches_emitted : 0.0,
+                    (long)g_cb_dispatches_missed,
+                    g_cb_close_reason[0] / 101.0, g_cb_close_reason[1] / 101.0, g_cb_close_reason[2] / 101.0,
+                    g_cb_close_reason[3] / 101.0, g_cb_close_reason[4] / 101.0, g_cb_close_reason[5] / 101.0,
+                    g_cb_close_reason[6] / 101.0,
+                    g_bar_diag[3] / 101.0, g_bar_diag[4] / 101.0, g_bar_diag[5] / 101.0,
+                    g_bar_diag[6] / 101.0, g_bar_diag[7] / 101.0);
+            WARN("DIAG_COPY f=1850..1950/f: CpyBuf=%.1f(%.2fM) CpyTex=%.1f(rb=%.1f) CpyRes=%.1f CpyMem=%.1f(%.2fM) FillMem=%.1f(%.2fM) ClrUAV=%.1f ClrRTV=%.1f ClrDSV=%.1f ResQ=%.1f(n=%.1f) VolClr=%.1f(sp=%.1f)\n",
+                    g_copy_diag[0] / 101.0, g_copy_diag[1] / (101.0 * 1048576.0),
+                    g_copy_diag[2] / 101.0, g_copy_diag[15] / 101.0,
+                    g_copy_diag[3] / 101.0,
+                    g_copy_diag[4] / 101.0, g_copy_diag[5] / (101.0 * 1048576.0),
+                    g_copy_diag[6] / 101.0, g_copy_diag[7] / (101.0 * 1048576.0),
+                    g_copy_diag[8] / 101.0, g_copy_diag[9] / 101.0, g_copy_diag[10] / 101.0,
+                    g_copy_diag[11] / 101.0, g_copy_diag[12] / 101.0,
+                    g_copy_diag[13] / 101.0, g_copy_diag[14] / 101.0);
+            for (i = 0; i < g_bar_hist_n; ++i)
+            {
+                UINT32 j, best = i;
+                for (j = i + 1; j < g_bar_hist_n; ++j)
+                    if (g_bar_hist[j].cnt > g_bar_hist[best].cnt) best = j;
+                if (best != i) { struct xs_bar_hist_ent t = g_bar_hist[i]; g_bar_hist[i] = g_bar_hist[best]; g_bar_hist[best] = t; }
+                if (i < 16)
+                    WARN("  DIAG_BAR[%2u] %.1f/f img=%u sb=%#x sa=%#x ab=%#x aa=%#x\n",
+                            i, g_bar_hist[i].cnt / 101.0, g_bar_hist[i].has_img,
+                            g_bar_hist[i].sb, g_bar_hist[i].sa, g_bar_hist[i].ab, g_bar_hist[i].aa);
+            }
+            for (i = 0; i < g_cb_diag_n; ++i)
+            {
+                UINT32 j, best = i;
+                for (j = i + 1; j < g_cb_diag_n; ++j)
+                    if (g_cb_diag[j].misses + g_cb_diag[j].hits > g_cb_diag[best].misses + g_cb_diag[best].hits)
+                        best = j;
+                if (best != i) { struct xs_cb_diag_ent tmp = g_cb_diag[i]; g_cb_diag[i] = g_cb_diag[best]; g_cb_diag[best] = tmp; }
+                if (i < 16)
+                    WARN("  DIAG_CB[%2u] h0=%08x hits=%.1f/f miss=%.1f/f avg_grp=%.1f rmask=%#x np=%u rdesc=%u\n",
+                            i, g_cb_diag[i].h0, g_cb_diag[i].hits / 101.0, g_cb_diag[i].misses / 101.0,
+                            (g_cb_diag[i].hits + g_cb_diag[i].misses)
+                                    ? (double)g_cb_diag[i].groups / (g_cb_diag[i].hits + g_cb_diag[i].misses) : 0.0,
+                            g_cb_diag[i].reason_mask, g_cb_diag[i].rs_params, g_cb_diag[i].has_root_descs);
+            }
+            ReleaseSRWLockExclusive(&g_cb_diag_lock);
+        }
+        return;
+    }
+    if (hit) InterlockedIncrement(&g_cb_dispatches_batched);
+    else InterlockedIncrement(&g_cb_dispatches_missed);
+    AcquireSRWLockExclusive(&g_cb_diag_lock);
+    for (i = 0; i < g_cb_diag_n; ++i)
+        if (g_cb_diag[i].h0 == h0) break;
+    if (i == g_cb_diag_n && g_cb_diag_n < ARRAY_SIZE(g_cb_diag))
+    {
+        g_cb_diag[i].h0 = h0;
+        g_cb_diag[i].rs_params = rs ? rs->num_params : 0;
+        g_cb_diag[i].has_root_descs = rs ? (rs->has_root_descs ? 1u : 0u) : 0;
+        ++g_cb_diag_n;
+    }
+    if (i < g_cb_diag_n)
+    {
+        if (hit) ++g_cb_diag[i].hits;
+        else { ++g_cb_diag[i].misses; g_cb_diag[i].reason_mask |= reason_bit; }
+        g_cb_diag[i].groups += groups;
+    }
+    ReleaseSRWLockExclusive(&g_cb_diag_lock);
+}
+
 static bool xs_cl_emit_compute_batch(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
 {
     const UINT header = XS_COMPUTE_BATCH_GROUPS * sizeof(UINT32);
     const struct xs_pso *pso = cl->cur_pso;
     const struct xs_root_sig *rs = cl->cur_cmp_rs;
     UINT32 snapshot[64] = {0}, *group_map;
-    ID3D12PipelineState *pipeline;
-    UINT i, stride, groups, record, size, grown_size;
+    ID3D12PipelineState *pipeline = NULL;
+    UINT64 table_vals[XS_PSO_MAX_TABLES] = {0};
+    UINT32 table_slots[XS_PSO_MAX_TABLES] = {0};
+    UINT32 table_mask = 0;
+    UINT i, bi, stride, groups, record, need_bytes, max_bytes, max_buckets;
     UINT64 va;
+    struct xs_compute_batch_slot *b = NULL;
+    bool diag = xs_diag_gpu_enabled();
+    bool multi = xs_compute_multi_batch_enabled();
 
     if (!cl->dev->compute_batch_enabled || !pso || !pso->is_compute || !rs || pso->rs != rs || !cl->alloc
             || (pso->pass_class & XS_PASS_PROBE_RESOLVE)
             || !x || x > XS_COMPUTE_BATCH_GROUPS || cl->indirect_predicated
-            || !(pipeline = ReadPointerAcquire((void *const volatile *)&pso->compute_batch_pso))) return false;
+            || !(pipeline = ReadPointerAcquire((void *const volatile *)&pso->compute_batch_pso)))
+    {
+        if (diag)
+        {
+            UINT32 rm = 0;
+            if (!rs || pso->rs != rs) rm |= 1u;
+            else if (rs->has_root_descs) rm |= 2u;
+            else if (!rs->compute_batch_rs) rm |= 4u;
+            if (!pipeline) rm |= 8u;
+            if (x > XS_COMPUTE_BATCH_GROUPS) rm |= 16u;
+            if (cl->indirect_predicated) rm |= 32u;
+            xs_diag_cb_record(cl->dev, pso, rs, (UINT64)x * y * z, false, rm);
+        }
+        return false;
+    }
     if ((y != 1 || z != 1) && (!pso->compute_batch_xyz || !y || !z
-            || y > XS_COMPUTE_BATCH_GROUPS / x || z > XS_COMPUTE_BATCH_GROUPS / (x * y))) return false;
+            || y > XS_COMPUTE_BATCH_GROUPS / x || z > XS_COMPUTE_BATCH_GROUPS / (x * y)))
+    {
+        if (diag) xs_diag_cb_record(cl->dev, pso, rs, (UINT64)x * y * z, false, 64u);
+        return false;
+    }
     groups = x * y * z;
     stride = rs->compute_batch_dwords;
     for (i = 0; i < rs->num_params; ++i)
@@ -2293,7 +2600,14 @@ static bool xs_cl_emit_compute_batch(struct xs_cmd_list *cl, UINT x, UINT y, UIN
 
         if (param->type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
         {
-            if (!(cl->compute_paged_tables & (UINT64_C(1) << i))) return false;
+            if (i >= XS_PSO_MAX_TABLES || !(cl->compute_paged_tables & (UINT64_C(1) << i)))
+            {
+                if (diag) xs_diag_cb_record(cl->dev, pso, rs, groups, false, 128u);
+                return false;
+            }
+            table_mask |= 1u << i;
+            table_vals[i] = cl->cmp_root_val[i];
+            table_slots[i] = cl->cmp_user_data[param->user_data_offset];
             snapshot[rs->desc_table_pc_offset / sizeof(UINT32) + param->table_idx] =
                     cl->cmp_user_data[param->user_data_offset];
         }
@@ -2304,51 +2618,72 @@ static bool xs_cl_emit_compute_batch(struct xs_cmd_list *cl, UINT x, UINT y, UIN
         }
     }
 
-    group_map = cl->compute_batch.group_map;
-    size = header + cl->compute_batch.dispatches * stride * sizeof(UINT32);
-    grown_size = (size + stride * sizeof(UINT32) + 255) & ~255u;
-    size = (size + 255) & ~255u;
-    if (!group_map || cl->compute_batch.pso != pso || groups > XS_COMPUTE_BATCH_GROUPS - cl->compute_batch.groups
-            || cl->compute_batch.dispatches == rs->compute_batch_max_records
-            || (size != grown_size && !xs_cmd_grow_indirect_upload(cl->alloc, group_map, size, grown_size)))
+    max_bytes = (header + rs->compute_batch_max_records * stride * sizeof(UINT32) + 255u) & ~255u;
+    max_buckets = multi ? XS_COMPUTE_BATCH_BUCKETS : 1u;
+    for (bi = 0; bi < cl->compute_batch_count; ++bi)
     {
-        xs_cl_close_compute_batch(cl);
-        if (!(group_map = xs_cmd_alloc_indirect_upload(cl->alloc, header + stride * sizeof(UINT32),
-                header + rs->compute_batch_max_records * stride * sizeof(UINT32),
-                &va, NULL, NULL))) return false;
-        cl->compute_batch.group_map = group_map;
-        ID3D12GraphicsCommandList6_SetComputeRootSignature(cl->host_cl, rs->compute_batch_rs);
-        for (i = 0; i < rs->num_params; ++i)
+        struct xs_compute_batch_slot *cand = &cl->compute_batches[bi];
+        if (cand->pso != pso || cand->rs != rs || cand->table_mask != table_mask)
+            continue;
+        if (groups > XS_COMPUTE_BATCH_GROUPS - cand->groups || cand->dispatches >= rs->compute_batch_max_records)
+            continue;
+        need_bytes = (header + (cand->dispatches + 1u) * stride * sizeof(UINT32) + 255u) & ~255u;
+        if (need_bytes > cand->map_cap_bytes)
         {
-            if (rs->params[i].type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
+            if (xs_cmd_grow_indirect_upload(cl->alloc, cand->group_map, cand->map_cap_bytes, need_bytes))
+                cand->map_cap_bytes = need_bytes;
+            else
             {
-                D3D12_GPU_DESCRIPTOR_HANDLE handle = {cl->cmp_root_val[i]};
-                xs_cl_set_host_table(cl, TRUE, i, handle, cl->cmp_user_data[rs->params[i].user_data_offset]);
+                UINT new_cap = min(max_bytes, max(need_bytes, cand->map_cap_bytes * 2u));
+                UINT32 *new_map = xs_cmd_alloc_indirect_upload(cl->alloc, new_cap, max_bytes, &va, NULL, NULL);
+                if (!new_map) continue;
+                memcpy(new_map, cand->group_map, header + cand->dispatches * stride * sizeof(UINT32));
+                cand->group_map = new_map;
+                cand->map_va = va;
+                cand->map_cap_bytes = new_cap;
             }
         }
-        if (rs->compute_batch_cbv)
-            ID3D12GraphicsCommandList6_SetComputeRootConstantBufferView(cl->host_cl, rs->num_params, va);
-        else
-            ID3D12GraphicsCommandList6_SetComputeRootShaderResourceView(cl->host_cl, rs->num_params, va);
-        ID3D12GraphicsCommandList6_SetPipelineState(cl->host_cl, pipeline);
+        b = cand;
+        break;
+    }
+
+    if (!b)
+    {
+        UINT init_recs = multi ? min(rs->compute_batch_max_records, 32u) : 1u;
+        UINT init_bytes = (header + init_recs * stride * sizeof(UINT32) + 255u) & ~255u;
+        if (cl->compute_batch_count >= max_buckets)
+        {
+            xs_diag_cb_close(cl, 3u);
+            xs_cl_close_compute_batch(cl);
+        }
+        if (!(group_map = xs_cmd_alloc_indirect_upload(cl->alloc, init_bytes, max_bytes, &va, NULL, NULL)))
+            return false;
+        b = &cl->compute_batches[cl->compute_batch_count++];
+        b->group_map = group_map;
+        b->map_va = va;
+        b->map_cap_bytes = init_bytes;
+        b->pso = pso;
+        b->rs = rs;
+        b->pipeline = pipeline;
+        b->table_mask = table_mask;
+        memcpy(b->table_vals, table_vals, sizeof(table_vals));
+        memcpy(b->table_slots, table_slots, sizeof(table_slots));
+        b->groups = b->dispatches = 0;
         cl->cmp_roots_clobbered = true;
         if (cl->cur_gfx_rs) cl->gfx_roots_clobbered = true;
-        cl->bound_host_pso = pipeline;
-        cl->compute_batch.pso = pso;
-        cl->compute_batch.groups = cl->compute_batch.dispatches = 0;
-        TRACE("Started compute dispatch batch with %u groups.\n", groups);
+        TRACE("Opened compute dispatch bucket #%u with %u groups.\n", cl->compute_batch_count, groups);
     }
-    else TRACE("Appended %u groups to compute dispatch at %u.\n", groups, cl->compute_batch.groups);
+    else TRACE("Appended %u groups to compute dispatch bucket at %u.\n", groups, b->groups);
 
     /* Each group names a dispatch's root record after the fixed-size map. */
-    group_map = cl->compute_batch.group_map + cl->compute_batch.groups;
-    record = XS_COMPUTE_BATCH_GROUPS + cl->compute_batch.dispatches * stride;
-    memcpy(cl->compute_batch.group_map + record, snapshot, stride * sizeof(UINT32));
+    group_map = b->group_map + b->groups;
+    record = XS_COMPUTE_BATCH_GROUPS + b->dispatches * stride;
+    memcpy(b->group_map + record, snapshot, stride * sizeof(UINT32));
     if (pso->compute_batch_xyz)
     {
         UINT width_x = x > 1 ? 32u - __builtin_clz(x - 1) : 0;
         UINT width_y = y > 1 ? 32u - __builtin_clz(y - 1) : 0;
-        UINT packed = cl->compute_batch.dispatches << XS_COMPUTE_BATCH_RECORD_SHIFT
+        UINT packed = b->dispatches << XS_COMPUTE_BATCH_RECORD_SHIFT
                 | width_x << XS_COMPUTE_BATCH_COORD_BITS
                 | width_y << (XS_COMPUTE_BATCH_COORD_BITS + XS_COMPUTE_BATCH_WIDTH_BITS);
         UINT gx, gy, gz;
@@ -2370,8 +2705,14 @@ static bool xs_cl_emit_compute_batch(struct xs_cmd_list *cl, UINT x, UINT y, UIN
         for (group = 0; group < x; ++group)
             group_map[group] = (record << XS_COMPUTE_BATCH_GROUP_BITS) | group;
     }
-    cl->compute_batch.groups += groups;
-    ++cl->compute_batch.dispatches;
+    b->groups += groups;
+    ++b->dispatches;
+    if (diag)
+    {
+        if (b->dispatches == 1 && cl->dev->dbg_present_count >= 1850 && cl->dev->dbg_present_count <= 1950)
+            InterlockedIncrement(&g_cb_batches_emitted);
+        xs_diag_cb_record(cl->dev, pso, rs, groups, true, 0u);
+    }
     return true;
 }
 
@@ -2460,7 +2801,7 @@ static void xs_cl_Dispatch_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
     /* Appending uses the guest shadow state. Sync the PSO's exact descriptor slots
      * before either batched or ordinary dispatch; restore host roots only if not batching. */
     xs_cl_sync_bound_tables(cl, true);
-    if (!cl->compute_batch.group_map) xs_cl_prepare_compute_roots(cl);
+    if (!cl->compute_batch_count) xs_cl_prepare_compute_roots(cl);
     if (ensure_host_pso_bound(cl))
     {
         if (cl->dev && cl->dev->in_3d_world && cl->cur_pso && cl->cur_pso->cs.data && cl->cur_pso->cs.size >= 8 && XS_GETENV("XS_LOG_RUN_CS"))
@@ -2498,8 +2839,8 @@ static void xs_cl_Dispatch_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
             if (tag == 0xe006fc6eu)
             {
                 static LONG s_exec_e0 = 0;
-                if (cl->dev && cl->dev->in_3d_world < 2)
-                    InterlockedExchange(&cl->dev->in_3d_world, 2);
+                if (cl->dev && (cl->dev->in_3d_world < 2 || cl->dev->precompile_gate_waiters))
+                    xs_device_enter_3d_world(cl->dev, 2);
                 if (InterlockedIncrement(&s_exec_e0) == 1 && cl->bound_srv_heap)
                 {
                     static const UINT32 t0_offs[] = {2,13,15,22,24,31,42,46,52,54,61,73,83,94,109,110,124,125,127,146,158,164,172,174,177,178};
@@ -2567,6 +2908,7 @@ static void WINAPI xs_cl_CopyBufferRegion(struct xs_cmd_list *cl, struct xs_reso
     if (cl->host_cl && dst && dst->host_res && src && src->host_res && bytes)
     {
         cl->hud_copies++;
+        xs_diag_copy_add(cl, 0, 1); xs_diag_copy_add(cl, 1, (LONG64)bytes);
         ID3D12GraphicsCommandList6_CopyBufferRegion(cl->host_cl, dst->host_res, doff, src->host_res, soff, bytes);
     }
 }
@@ -2733,7 +3075,10 @@ static void WINAPI xs_cl_CopyTextureRegion(struct xs_cmd_list *cl, const D3D12_T
     if (s.pResource)
         s.pResource = ((struct xs_resource *)s.pResource)->host_res;
     if (d.pResource && s.pResource)
+    {
+        xs_diag_copy_add(cl, 2, 1);
         ID3D12GraphicsCommandList6_CopyTextureRegion(cl->host_cl, &d, x, y, z, &s, box);
+    }
     {
         /* texture -> title-memory buffer: the title reads the result at its own address (XS_NO_READBACK=1: as before) */
         struct xs_resource *dr = (struct xs_resource *)dst->pResource, *sr = (struct xs_resource *)src->pResource;
@@ -2771,7 +3116,10 @@ static void WINAPI xs_cl_CopyTextureRegion(struct xs_cmd_list *cl, const D3D12_T
                 && dr->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
                 && sr->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
                 && dst->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
+        {
+            xs_diag_copy_add(cl, 15, 1);
             xs_cl_note_readback(cl, dr, dst, x, y, z, &s, sr, box);
+        }
     }
 }
 
@@ -2782,6 +3130,7 @@ static void WINAPI xs_cl_CopyResource(struct xs_cmd_list *cl, struct xs_resource
     if (cl->host_cl && dst && dst->host_res && src && src->host_res)
     {
         cl->hud_copies++;
+        xs_diag_copy_add(cl, 3, 1);
         if (dst->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
             __atomic_store_n(&dst->gpu_written, true, __ATOMIC_RELEASE);
         ID3D12GraphicsCommandList6_CopyResource(cl->host_cl, dst->host_res, src->host_res);
@@ -2800,6 +3149,7 @@ static void WINAPI xs_cl_ResolveSubresource(struct xs_cmd_list *cl, struct xs_re
     if (cl->host_cl && dst && dst->host_res && src && src->host_res)
     {
         cl->hud_copies++;
+        xs_diag_copy_add(cl, 3, 1);
         if (dst->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
             __atomic_store_n(&dst->gpu_written, true, __ATOMIC_RELEASE);
         ID3D12GraphicsCommandList6_ResolveSubresource(cl->host_cl, dst->host_res, ds, src->host_res, ss, xs_sanitize_format(fmt));
@@ -2883,15 +3233,26 @@ static void WINAPI xs_cl_OMSetStencilRef(struct xs_cmd_list *cl, UINT ref)
 
 static void WINAPI xs_cl_SetPipelineState(struct xs_cmd_list *cl, struct xs_pso *pso)
 {
+    bool multi = xs_compute_multi_batch_enabled();
     if (cl->cur_pso != pso)
     {
         cl->hud_pso_binds++;
         xs_cl_close_mesh_merge(cl);
-        xs_cl_close_compute_batch(cl);
+        if (!multi || !pso || !pso->is_compute)
+        {
+            xs_diag_cb_close(cl, 0u);
+            xs_cl_close_compute_batch(cl);
+        }
     }
-    else if (cl->compute_batch.group_map) return;
+    else if (cl->compute_batch_count || cl->mesh_merge.count) return;
+    else if (pso && pso->host_pso && cl->bound_host_pso == pso->host_pso
+            && !(cl->cur_topology == 17u && !pso->is_compute && !pso->is_mesh && !pso->has_rect_gs && !pso->gs.data))
+        return;
     cl->cur_pso = pso;
     cl->bound_host_pso = NULL;
+    if (multi && cl->compute_batch_count && pso && pso->is_compute
+            && ReadPointerAcquire((void *const volatile *)&pso->compute_batch_pso))
+        return;
     if (cl->host_cl && pso && pso->host_pso
             && !(cl->cur_topology == 17u && !pso->is_compute && !pso->is_mesh && !pso->has_rect_gs && !pso->gs.data))
     {
@@ -2957,7 +3318,7 @@ static bool xs_ensure_depth_twin_heaps(struct xs_device *dev, struct xs_resource
     if (!dev || !dev->host_dev || !xr->uav_depth_twin || !xr->host_res || !count)
         return false;
 
-    EnterCriticalSection(&dev->desc_lock);
+    xs_desc_lock_global(dev);
     if (!xr->uav_depth_twin_srv_heap)
     {
         D3D12_DESCRIPTOR_HEAP_DESC hd;
@@ -3025,8 +3386,225 @@ static bool xs_ensure_depth_twin_heaps(struct xs_device *dev, struct xs_resource
             xr->uav_depth_dsv_heap = heap;
         }
     }
-    LeaveCriticalSection(&dev->desc_lock);
+    xs_desc_unlock_global(dev);
     return (xr->uav_depth_twin_srv_heap && xr->uav_depth_dsv_heap);
+}
+
+static HRESULT (CDECL *xs_vkd3d_enhanced_barrier)(ID3D12GraphicsCommandList *list,
+        UINT32 mem_sync_before, UINT32 mem_sync_after,
+        UINT32 mem_access_before, UINT32 mem_access_after,
+        UINT32 image_count, const struct vkd3d_enhanced_image_barrier *images);
+static HRESULT (CDECL *xs_vkd3d_full_barrier)(ID3D12GraphicsCommandList *list);
+static INIT_ONCE xs_barrier_procs_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL WINAPI xs_init_barrier_procs(INIT_ONCE *once, void *param, void **context)
+{
+    HMODULE mod = GetModuleHandleW(L"wined3d.dll");
+    if (mod)
+    {
+        xs_vkd3d_enhanced_barrier = (void *)GetProcAddress(mod, "vkd3d_enhanced_barrier");
+        xs_vkd3d_full_barrier = (void *)GetProcAddress(mod, "vkd3d_full_memory_barrier");
+    }
+    return TRUE;
+}
+
+static inline bool xs_enhanced_barrier_ready(void)
+{
+    static int enabled = -1;
+    if (enabled < 0)
+    {
+        const char *e = XS_GETENV("XS_ENHANCED_BARRIER");
+        enabled = !(e && e[0] == '0' && !e[1]);
+    }
+    if (!enabled) return false;
+    InitOnceExecuteOnce(&xs_barrier_procs_once, xs_init_barrier_procs, NULL, NULL);
+    return xs_vkd3d_enhanced_barrier != NULL;
+}
+
+#define XS_DEFER_MAX_IMGS 64u
+
+static inline void xs_barrier_merge_access(UINT32 *dst, UINT32 src)
+{
+    if (src == 0x80000000u) return; /* NO_ACCESS */
+    *dst &= ~0x80000000u;
+    if (!src) *dst |= 0x40000000u; /* ACCESS_COMMON */
+    else *dst |= (src & ~0x80000000u);
+}
+
+static inline bool xs_barrier_is_read_only_access(UINT32 access)
+{
+    const UINT32 write_bits = 0x8u | 0x10u | 0x20u | 0x400u | 0x1000u | 0x4000u | 0x8000u;
+    if (access == 0x80000000u) return true; /* NO_ACCESS */
+    if (!access) return false; /* ACCESS_COMMON may include writes */
+    return (access & write_bits) == 0;
+}
+
+static inline bool xs_barrier_coalesce_enabled(void)
+{
+    static int s_on = -1;
+    if (s_on < 0)
+    {
+        const char *e = XS_GETENV("XS_BARRIER_COALESCE");
+        s_on = (!e || e[0] != '0') ? 1 : 0;
+    }
+    return s_on != 0;
+}
+
+static inline bool xs_defer_barriers_enabled(void)
+{
+    static int s_on = -1;
+    if (s_on < 0)
+    {
+        const char *e = XS_GETENV("XS_DEFER_BARRIERS");
+        s_on = (!e || e[0] != '0') ? 1 : 0;
+    }
+    return s_on != 0;
+}
+
+static LONG xs_defer_bar_in_cnt, xs_defer_bar_out_cnt;
+
+static void xs_cl_flush_deferred_barriers(struct xs_cmd_list *cl)
+{
+    UINT32 sb, sa, ab, aa, img_n;
+    const struct vkd3d_enhanced_image_barrier *imgs;
+    LONG out_n;
+    if (!cl || !cl->defer_bar_active) return;
+    sb = cl->defer_mem_sb;
+    sa = cl->defer_mem_sa;
+    ab = cl->defer_mem_ab;
+    aa = cl->defer_mem_aa;
+    img_n = cl->defer_img_n;
+    imgs = (const struct vkd3d_enhanced_image_barrier *)cl->defer_imgs;
+    cl->defer_bar_active = false;
+    cl->defer_mem_sb = 0;
+    cl->defer_mem_sa = 0;
+    cl->defer_mem_ab = 0x80000000u;
+    cl->defer_mem_aa = 0x80000000u;
+    cl->defer_img_n = 0;
+    if (!cl->host_cl || (!sb && !sa && !img_n)) return;
+    {
+        static int s_scope = -1;
+        if (s_scope < 0)
+        {
+            const char *e = XS_GETENV("XS_SCOPE_COMPUTE_BARRIER");
+            s_scope = (e && e[0] == '1') ? 1 : 0;
+        }
+        if (s_scope && !img_n)
+        {
+            if (cl->m_Type == D3D12_COMMAND_LIST_TYPE_COMPUTE)
+            {
+                if (sb & (0x1000u | 0x2000u)) sb = (sb & ~(0x1000u | 0x2000u)) | 0x80u;
+                if (sa & (0x1000u | 0x2000u)) sa = (sa & ~(0x1000u | 0x2000u)) | 0x80u;
+            }
+            else if (!cl->bar_seen_gfx && cl->bar_seen_cmp)
+            {
+                if (sb & (0x1000u | 0x2000u)) sb = (sb & ~(0x1000u | 0x2000u)) | 0x80u;
+            }
+        }
+    }
+    if (xs_barrier_coalesce_enabled() && !img_n && cl->uav_barrier_clean
+            && (sb & ~cl->uav_barrier_sb) == 0 && (sa & ~cl->uav_barrier_sa) == 0)
+        return;
+    out_n = InterlockedIncrement(&xs_defer_bar_out_cnt);
+    (void)out_n;
+    if (xs_diag_gpu_enabled() && cl->dev && cl->dev->dbg_present_count >= 1850 && cl->dev->dbg_present_count <= 1950)
+    {
+        InterlockedIncrement(&g_bar_diag[5]);
+        xs_diag_record_bar_tuple(cl->dev, sb, sa, ab, aa, img_n);
+    }
+    xs_vkd3d_enhanced_barrier((ID3D12GraphicsCommandList *)cl->host_cl,
+            sb, sa, ab, aa, img_n, img_n ? imgs : NULL);
+    if (sb & (0x1u | 0x2u | 0x1000u)) cl->bar_seen_gfx = false;
+    if (sb & (0x1u | 0x80u | 0x1000u)) cl->bar_seen_cmp = false;
+    if (!img_n && ((ab & 0x40000010u) != 0) && ((aa & 0x40000010u) != 0))
+    {
+        cl->uav_barrier_clean = true;
+        cl->uav_barrier_sb |= sb;
+        cl->uav_barrier_sa |= sa;
+    }
+}
+
+static void xs_cl_defer_mem_barrier(struct xs_cmd_list *cl, UINT32 sb, UINT32 sa, UINT32 ab, UINT32 aa)
+{
+    cl->part_work = true;
+    cl->part_wait_barrier = false;
+    if (!cl->defer_bar_active)
+    {
+        cl->defer_bar_active = true;
+        cl->defer_mem_sb = 0;
+        cl->defer_mem_sa = 0;
+        cl->defer_mem_ab = 0x80000000u;
+        cl->defer_mem_aa = 0x80000000u;
+        cl->defer_img_n = 0;
+    }
+    cl->defer_mem_sb |= sb;
+    cl->defer_mem_sa |= sa;
+    xs_barrier_merge_access(&cl->defer_mem_ab, ab);
+    xs_barrier_merge_access(&cl->defer_mem_aa, aa);
+}
+
+static void xs_cl_defer_img_barrier(struct xs_cmd_list *cl, const struct vkd3d_enhanced_image_barrier *ib)
+{
+    struct vkd3d_enhanced_image_barrier *imgs = (struct vkd3d_enhanced_image_barrier *)cl->defer_imgs;
+    UINT32 k;
+    cl->part_work = true;
+    cl->part_wait_barrier = false;
+    if (!imgs)
+    {
+        imgs = HeapAlloc(GetProcessHeap(), 0, XS_DEFER_MAX_IMGS * sizeof(*imgs));
+        if (!imgs)
+        {
+            xs_cl_flush_deferred_barriers(cl);
+            xs_vkd3d_enhanced_barrier((ID3D12GraphicsCommandList *)cl->host_cl, 0, 0, 0x80000000u, 0x80000000u, 1, ib);
+            return;
+        }
+        cl->defer_imgs = imgs;
+    }
+    if (cl->defer_bar_active)
+    {
+        if (cl->defer_img_n >= XS_DEFER_MAX_IMGS)
+            xs_cl_flush_deferred_barriers(cl);
+        else
+        {
+            for (k = 0; k < cl->defer_img_n; ++k)
+            {
+                if (imgs[k].resource == ib->resource)
+                {
+                    xs_cl_flush_deferred_barriers(cl);
+                    break;
+                }
+            }
+        }
+    }
+    if (!cl->defer_bar_active)
+    {
+        cl->defer_bar_active = true;
+        cl->defer_mem_sb = 0;
+        cl->defer_mem_sa = 0;
+        cl->defer_mem_ab = 0x80000000u;
+        cl->defer_mem_aa = 0x80000000u;
+        cl->defer_img_n = 0;
+    }
+    imgs[cl->defer_img_n++] = *ib;
+}
+
+static inline void xs_cl_emit_full_barrier(struct xs_cmd_list *cl)
+{
+    if (xs_defer_barriers_enabled() && xs_enhanced_barrier_ready())
+    {
+        InterlockedIncrement(&xs_defer_bar_in_cnt);
+        xs_cl_defer_mem_barrier(cl, 0x1u, 0x1u, 0u, 0u);
+        return;
+    }
+    xs_cl_flush_deferred_barriers(cl);
+    InitOnceExecuteOnce(&xs_barrier_procs_once, xs_init_barrier_procs, NULL, NULL);
+    if (xs_vkd3d_full_barrier
+            && SUCCEEDED(xs_vkd3d_full_barrier((ID3D12GraphicsCommandList *)cl->host_cl)))
+        return;
+    {
+        D3D12_RESOURCE_BARRIER uav = {.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV};
+        ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, 1, &uav);
+    }
 }
 
 static void xs_cl_emit_transition(ID3D12GraphicsCommandList6 *hcl, ID3D12Resource *res,
@@ -3070,10 +3648,20 @@ static void xs_cl_sync_depth_twins_to_host(struct xs_cmd_list *cl, struct xs_res
     plane_stride = mips * slices;
 
     /* Ensure prior UAV shader writes to twins are visible before copying/sampling */
-    memset(&uav_b, 0, sizeof(uav_b));
-    uav_b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    uav_b.UAV.pResource = NULL;
-    ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, 1, &uav_b);
+    if (xs_enhanced_barrier_ready())
+    {
+        xs_vkd3d_enhanced_barrier((ID3D12GraphicsCommandList *)cl->host_cl,
+                0x1000u /* ALL_SHADING */, 0x210u /* COPY | PIXEL_SHADING */,
+                0x10u /* UNORDERED_ACCESS */, 0x880u /* COPY_SOURCE | SHADER_RESOURCE */,
+                0, NULL);
+    }
+    else
+    {
+        memset(&uav_b, 0, sizeof(uav_b));
+        uav_b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        uav_b.UAV.pResource = NULL;
+        ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, 1, &uav_b);
+    }
 
     /* 1) Stencil twin (R8_TYPELESS) -> host_res stencil plane (plane 1) via CopyTextureRegion */
     if (xr->uav_stencil_twin && has_stencil)
@@ -3337,11 +3925,59 @@ static UINT32 WINAPI xs_cl_ResourceBarrier(struct xs_cmd_list *cl, UINT num, con
     D3D12_RESOURCE_BARRIER stack_b[16];
     D3D12_RESOURCE_BARRIER *hb = stack_b;
     UINT i, out_n = 0;
+    bool coalesce = xs_barrier_coalesce_enabled();
+    bool emitted_global_uav = false;
+    const D3D12_RESOURCE_STATES buf_write_states =
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_COPY_DEST |
+            D3D12_RESOURCE_STATE_STREAM_OUT | D3D12_RESOURCE_STATE_RENDER_TARGET |
+            D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_RESOLVE_DEST;
     dbg_bc_site(cl, 1);
 
     xs_cl_eiw_close(cl);
+    if (cl->mesh_merge.count) xs_cl_close_mesh_merge(cl);
     if (!cl->host_cl || !num || !barriers) return 0;
     cl->hud_barriers += num;
+    if (xs_defer_barriers_enabled() && xs_enhanced_barrier_ready())
+    {
+        bool only_uav_or_noop = true, has_uav = false;
+        for (i = 0; i < num; ++i)
+        {
+            const D3D12_RESOURCE_BARRIER *b = &barriers[i];
+            if (b->Type == D3D12_RESOURCE_BARRIER_TYPE_UAV)
+                has_uav = true;
+            else if (b->Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+            {
+                struct xs_resource *xr = (struct xs_resource *)b->Transition.pResource;
+                D3D12_RESOURCE_STATES sb = b->Transition.StateBefore & 0x00ffffffu;
+                D3D12_RESOURCE_STATES sa = b->Transition.StateAfter & 0x00ffffffu;
+                if (!xr || !xr->host_res || sb == sa) continue;
+                if (coalesce && xr->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+                        && sb != D3D12_RESOURCE_STATE_COMMON && sa != D3D12_RESOURCE_STATE_COMMON
+                        && !(sb & buf_write_states) && !(sa & buf_write_states))
+                {
+                    xr->current_state = sa;
+                    continue;
+                }
+                only_uav_or_noop = false;
+                break;
+            }
+            else
+            {
+                only_uav_or_noop = false;
+                break;
+            }
+        }
+        if (only_uav_or_noop)
+        {
+            if (has_uav)
+            {
+                InterlockedIncrement(&xs_defer_bar_in_cnt);
+                xs_cl_defer_mem_barrier(cl, 0x1000u, 0x1000u, 0x10u, 0x10u);
+            }
+            return 0;
+        }
+    }
+    xs_cl_flush_deferred_barriers(cl);
     if (num > 16)
     {
         hb = HeapAlloc(GetProcessHeap(), 0, num * sizeof(*hb));
@@ -3359,6 +3995,16 @@ static UINT32 WINAPI xs_cl_ResourceBarrier(struct xs_cmd_list *cl, UINT num, con
             b.Transition.StateBefore &= 0x00ffffffu;
             b.Transition.StateAfter  &= 0x00ffffffu;
             if (b.Transition.StateBefore == b.Transition.StateAfter) continue;
+            /* Buffers have no Vulkan image layout: pure read-to-read transitions carry zero hazard. */
+            if (coalesce && xr->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+                    && b.Transition.StateBefore != D3D12_RESOURCE_STATE_COMMON
+                    && b.Transition.StateAfter != D3D12_RESOURCE_STATE_COMMON
+                    && !(b.Transition.StateBefore & buf_write_states)
+                    && !(b.Transition.StateAfter & buf_write_states))
+            {
+                xr->current_state = b.Transition.StateAfter;
+                continue;
+            }
             if (xr->uav_depth_twin || xr->uav_stencil_twin)
             {
                 if (out_n) { ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, out_n, hb); out_n = 0; }
@@ -3375,10 +4021,13 @@ static UINT32 WINAPI xs_cl_ResourceBarrier(struct xs_cmd_list *cl, UINT num, con
         else if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV)
         {
             struct xs_resource *xr = (struct xs_resource *)b.UAV.pResource;
+            if (coalesce && (cl->uav_barrier_clean || emitted_global_uav))
+                continue;
             if (xr && (xr->uav_depth_twin || xr->uav_stencil_twin || xr->is_placed_x))
                 b.UAV.pResource = NULL;
             else
                 b.UAV.pResource = xr ? xr->host_res : NULL;
+            if (!b.UAV.pResource) emitted_global_uav = true;
             hb[out_n++] = b;
         }
         else if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING)
@@ -3391,6 +4040,12 @@ static UINT32 WINAPI xs_cl_ResourceBarrier(struct xs_cmd_list *cl, UINT num, con
         }
     }
     if (out_n) ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, out_n, hb);
+    if (emitted_global_uav)
+    {
+        cl->uav_barrier_clean = true;
+        cl->uav_barrier_sb = 0xffffffffu;
+        cl->uav_barrier_sa = 0xffffffffu;
+    }
     if (hb != stack_b) HeapFree(GetProcessHeap(), 0, hb);
     return 0;
 }
@@ -3440,6 +4095,7 @@ static void WINAPI xs_cl_ResolveQueryData(struct xs_cmd_list *cl, struct xs_quer
     static LONG s_logs;
     UINT64 val, stride = 8, i;
     xs_cl_cmd_mark(cl, "ResolveQueryData");
+    xs_diag_copy_add(cl, 11, 1); xs_diag_copy_add(cl, 12, (LONG64)cnt);
     if (xs_host_queries())
     {
         if (cl->host_cl && qh && qh->host_qh && dst && dst->host_res)
@@ -3578,14 +4234,15 @@ static void WINAPI xs_cl_SetComputeRootSignature(struct xs_cmd_list *cl, struct 
 {
     if (cl->cur_cmp_rs == rs)
     {
-        if (cl->cmp_roots_clobbered && !cl->compute_batch.group_map)
+        if (cl->cmp_roots_clobbered && !cl->compute_batch_count)
         {
             xs_cl_restore_compute_root_state(cl);
             cl->cmp_roots_clobbered = false;
         }
         return;
     }
-    xs_cl_close_compute_batch(cl);
+    if (!xs_compute_multi_batch_enabled())
+        xs_cl_close_compute_batch(cl);
     cl->cur_cmp_rs = rs;
     cl->compute_paged_tables = 0;
     memset(cl->cmp_root_kind, 0, sizeof(cl->cmp_root_kind));
@@ -3593,14 +4250,15 @@ static void WINAPI xs_cl_SetComputeRootSignature(struct xs_cmd_list *cl, struct 
     memset(cl->cmp_user_data, 0, sizeof(cl->cmp_user_data));
     cl->cmp_guest_tables = 0;
     memset(cl->cmp_tbl_heap, 0, sizeof(cl->cmp_tbl_heap));
+    memset(cl->cmp_synced_dh, 0, sizeof(cl->cmp_synced_dh));
     cl->cmp_synced_pso = NULL;
     cl->cmp_tbl_dirty_mask = 0;
-    if (cl->host_cl && rs && rs->host_rs)
+    if (cl->host_cl && !cl->compute_batch_count && rs && rs->host_rs)
     {
         ID3D12GraphicsCommandList6_SetComputeRootSignature(cl->host_cl, rs->host_rs);
         xs_cl_null_root_descs(cl, true);
     }
-    cl->cmp_roots_clobbered = false;
+    cl->cmp_roots_clobbered = cl->compute_batch_count != 0;
 }
 
 static void WINAPI xs_cl_SetGraphicsRootSignature(struct xs_cmd_list *cl, struct xs_root_sig *rs)
@@ -3626,6 +4284,7 @@ static void WINAPI xs_cl_SetGraphicsRootSignature(struct xs_cmd_list *cl, struct
     memset(cl->gfx_user_data, 0, sizeof(cl->gfx_user_data));
     cl->gfx_guest_tables = 0;
     memset(cl->gfx_tbl_heap, 0, sizeof(cl->gfx_tbl_heap));
+    memset(cl->gfx_synced_dh, 0, sizeof(cl->gfx_synced_dh));
     cl->gfx_synced_pso = NULL;
     cl->gfx_tbl_dirty_mask = 0;
     if (cl->host_cl && rs && rs->host_rs)
@@ -3744,7 +4403,7 @@ static void WINAPI xs_cl_SetComputeRootDescriptorTable(struct xs_cmd_list *cl, U
                     cl->compute_paged_tables &= ~(UINT64_C(1) << idx);
             }
         }
-        if (cl->host_cl && !cl->compute_batch.group_map)
+        if (cl->host_cl && !cl->compute_batch_count)
             xs_cl_set_host_table(cl, TRUE, idx, hh, guest_index);
     }
 }
@@ -3923,7 +4582,7 @@ static void WINAPI xs_cl_SetComputeRoot32BitConstant(struct xs_cmd_list *cl, UIN
     record_user_data_const(cl->cur_cmp_rs, cl->cmp_user_data, &cl->cmp_ud_dirty, idx, off, 1, &data);
     if (idx < 64) cl->cmp_root_kind[idx] = 2;
     if (cl->cur_gfx_rs) cl->gfx_roots_clobbered = true;
-    if (cl->host_cl && !cl->compute_batch.group_map)
+    if (cl->host_cl && !cl->compute_batch_count)
         ID3D12GraphicsCommandList6_SetComputeRoot32BitConstant(cl->host_cl, idx, data, off);
 }
 
@@ -3942,7 +4601,7 @@ static void WINAPI xs_cl_SetComputeRoot32BitConstants(struct xs_cmd_list *cl, UI
     record_user_data_const(cl->cur_cmp_rs, cl->cmp_user_data, &cl->cmp_ud_dirty, idx, off, n, (const UINT32 *)d);
     if (idx < 64) cl->cmp_root_kind[idx] = 2;
     if (cl->cur_gfx_rs) cl->gfx_roots_clobbered = true;
-    if (cl->host_cl && !cl->compute_batch.group_map)
+    if (cl->host_cl && !cl->compute_batch_count)
         ID3D12GraphicsCommandList6_SetComputeRoot32BitConstants(cl->host_cl, idx, n, d, off);
 }
 
@@ -4250,6 +4909,7 @@ static void WINAPI xs_cl_ClearDSV(struct xs_cmd_list *cl, D3D12_CPU_DESCRIPTOR_H
                 if (clr) InterlockedAnd(&dr->uav_twin_dirty, ~clr);
             }
         }
+        xs_diag_copy_add(cl, 10, 1);
         ID3D12GraphicsCommandList6_ClearDepthStencilView(cl->host_cl, hd, fl, depth, stencil, nr, r);
     }
 }
@@ -4270,6 +4930,7 @@ static void WINAPI xs_cl_ClearRTV(struct xs_cmd_list *cl, D3D12_CPU_DESCRIPTOR_H
         if (dh && idx < dh->desc.NumDescriptors && dh->entries[idx].res
                 && dh->entries[idx].res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
             __atomic_store_n(&dh->entries[idx].res->gpu_written, true, __ATOMIC_RELEASE);
+        xs_diag_copy_add(cl, 9, 1);
         if (rgba && dh && idx < dh->desc.NumDescriptors && dh->entries[idx].format == DXGI_FORMAT_A8_UNORM)
         {
             FLOAT a8_c[4] = { rgba[3], rgba[3], rgba[3], rgba[3] };
@@ -4316,6 +4977,7 @@ static void WINAPI xs_cl_ClearUAVUint(struct xs_cmd_list *cl, D3D12_GPU_DESCRIPT
         {
             if (r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
                 __atomic_store_n(&r->gpu_written, true, __ATOMIC_RELEASE);
+            xs_diag_copy_add(cl, 8, 1);
             ID3D12GraphicsCommandList6_ClearUnorderedAccessViewUint(cl->host_cl, hg, hc, hres, v, nr, rects);
             if (hres == r->uav_depth_twin) InterlockedOr(&r->uav_twin_dirty, 1);
             else if (hres == r->uav_stencil_twin) InterlockedOr(&r->uav_twin_dirty, 2);
@@ -4347,6 +5009,7 @@ static void WINAPI xs_cl_ClearUAVFloat(struct xs_cmd_list *cl, D3D12_GPU_DESCRIP
         {
             if (r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
                 __atomic_store_n(&r->gpu_written, true, __ATOMIC_RELEASE);
+            xs_diag_copy_add(cl, 8, 1);
             ID3D12GraphicsCommandList6_ClearUnorderedAccessViewFloat(cl->host_cl, hg, hc, hres, v, nr, rects);
             if (hres == r->uav_depth_twin) InterlockedOr(&r->uav_twin_dirty, 1);
             else if (hres == r->uav_stencil_twin) InterlockedOr(&r->uav_twin_dirty, 2);
@@ -4602,8 +5265,9 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
         return;
     }
 
-    if (sig && sig->first_arg_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH && cl->dev && !cl->dev->in_3d_world)
-        InterlockedExchange(&cl->dev->in_3d_world, 1);
+    if (sig && sig->first_arg_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH && cl->dev
+            && (!cl->dev->in_3d_world || cl->dev->precompile_gate_waiters))
+        xs_device_enter_3d_world(cl->dev, 1);
     if (xs_cut_q2_op(cl, true, sig ? sig->first_arg_type : 99u)) return;
     dbg_record_op(cl, 'E', max_cnt, sig ? sig->desc.ByteStride : 0, cnt ? 1 : 0);
     if (cl->dev && cl->dev->in_3d_world && arg)
@@ -4679,9 +5343,19 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
         if (max_cnt > records) max_cnt = records;
     }
 
-    if (clamp_kind <= 3u && cl->m_Type != D3D12_COMMAND_LIST_TYPE_COPY && (UINT)cl->m_Type < 4u
-            && xs_device_ensure_indirect_clamp(cl->dev))
     {
+        static int s_indirect_clamp = -1;
+        if (s_indirect_clamp < 0)
+        {
+            const char *e = XS_GETENV("XS_INDIRECT_CLAMP");
+            if (e && e[0] == '0' && !e[1]) s_indirect_clamp = 0;
+            else if (e && e[0] == '1' && !e[1]) s_indirect_clamp = 1;
+            else s_indirect_clamp = 2;
+        }
+        if (s_indirect_clamp && (s_indirect_clamp == 1 ? clamp_kind <= 3u : clamp_kind == 3u)
+                && cl->m_Type != D3D12_COMMAND_LIST_TYPE_COPY && (UINT)cl->m_Type < 4u
+                && xs_device_ensure_indirect_clamp(cl->dev))
+        {
         struct xs_indirect_job_table *table = NULL;
         struct xs_indirect_source secondary = {0};
         ID3D12PipelineState *mesh_merge_pso = NULL, *mesh_merge_texel_pso = NULL;
@@ -4780,6 +5454,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                         | (use_secondary ? XS_INDIRECT_JOB_SECOND_SOURCE : 0);
                 if (mesh_merge && xs_cl_emit_mesh_merge(cl, mesh_merge_pso, mesh_merge_texel_pso, slot, offset)) return;
                 xs_cl_prepare_graphics_roots(cl);
+                if (!ensure_host_pso_bound(cl)) return;
                 ID3D12GraphicsCommandList6_ExecuteIndirect(cl->host_cl, sig->host_sig, 1,
                         cl->indirect_scratch, offset, NULL, 0);
                 return;
@@ -4837,62 +5512,85 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
 
             if (arg_va)
             {
+                static int ei_opt = -1;
+                bool use_ei_opt, wrapped = false;
+                if (ei_opt < 0)
+                {
+                    const char *e = XS_GETENV("XS_EI_OPT");
+                    ei_opt = !(e && e[0] == '0' && !e[1]);
+                }
+                use_ei_opt = ei_opt && xs_enhanced_barrier_ready();
+
                 if (cl->indirect_scratch_used + aligned_need > cl->indirect_scratch_size)
                 {
                     cl->indirect_scratch_used = 0;
                     cl->eiw_res = NULL; /* its records get overwritten */
+                    wrapped = true;
                 }
                 dst_off = cl->indirect_scratch_used;
                 cl->indirect_scratch_used += aligned_need;
 
-                /* Ensure prior shader writes to the indirect input buffer(s) are visible
-                 * to the compute clamp pass. Placed resources can be written through an
-                 * aliased VkBuffer handle, so emit a global UAV barrier when any indirect
-                 * input is placed_x; scope to specific handles only for non-placed inputs. */
-                memset(pre_b, 0, sizeof(pre_b));
-                if (arg->is_placed_x || (cnt && cnt->is_placed_x)
-                        || (secondary.resource && secondary.resource->is_placed_x))
+                if (use_ei_opt)
                 {
-                    pre_b[pre_n].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-                    pre_b[pre_n].UAV.pResource = NULL;
-                    ++pre_n;
+                    /* Title barriers for EXECUTE_INDIRECT / INDIRECT_ARGUMENT are widened to
+                     * include COMPUTE_SHADER + SHADER_READ, so prior writes to indirect arg/count
+                     * buffers are already visible to the clamp shader. Only order scratch reuse
+                     * when the monotonic scratch ring wraps back to offset 0. */
+                    if (wrapped)
+                        xs_vkd3d_enhanced_barrier((ID3D12GraphicsCommandList *)cl->host_cl,
+                                VKD3D_BARRIER_SYNC_DRAW_INDIRECT_ONLY, 0x80u /* COMPUTE_SHADING */,
+                                0x80000000u /* NO_ACCESS (execution barrier only) */, 0x80000000u,
+                                0, NULL);
+                    cl->indirect_scratch_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                 }
                 else
                 {
-                    if (arg->host_res && (arg->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+                    /* Legacy fallback (XS_EI_OPT=0) */
+                    memset(pre_b, 0, sizeof(pre_b));
+                    if (arg->is_placed_x || (cnt && cnt->is_placed_x)
+                            || (secondary.resource && secondary.resource->is_placed_x))
                     {
                         pre_b[pre_n].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-                        pre_b[pre_n].UAV.pResource = arg->host_res;
+                        pre_b[pre_n].UAV.pResource = NULL;
                         ++pre_n;
                     }
-                    if (cnt && cnt->host_res && cnt->host_res != arg->host_res
-                            && (cnt->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+                    else
                     {
-                        pre_b[pre_n].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-                        pre_b[pre_n].UAV.pResource = cnt->host_res;
-                        ++pre_n;
+                        if (arg->host_res && (arg->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+                        {
+                            pre_b[pre_n].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                            pre_b[pre_n].UAV.pResource = arg->host_res;
+                            ++pre_n;
+                        }
+                        if (cnt && cnt->host_res && cnt->host_res != arg->host_res
+                                && (cnt->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+                        {
+                            pre_b[pre_n].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                            pre_b[pre_n].UAV.pResource = cnt->host_res;
+                            ++pre_n;
+                        }
+                        if (secondary.host && secondary.resource
+                                && secondary.host != arg->host_res && (!cnt || secondary.host != cnt->host_res)
+                                && (secondary.resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+                        {
+                            pre_b[pre_n].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                            pre_b[pre_n].UAV.pResource = secondary.host;
+                            ++pre_n;
+                        }
                     }
-                    if (secondary.host && secondary.resource
-                            && secondary.host != arg->host_res && (!cnt || secondary.host != cnt->host_res)
-                            && (secondary.resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+                    if (cl->indirect_scratch_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
                     {
-                        pre_b[pre_n].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-                        pre_b[pre_n].UAV.pResource = secondary.host;
+                        pre_b[pre_n].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        pre_b[pre_n].Transition.pResource = cl->indirect_scratch;
+                        pre_b[pre_n].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                        pre_b[pre_n].Transition.StateBefore = cl->indirect_scratch_state;
+                        pre_b[pre_n].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                         ++pre_n;
                     }
+                    if (pre_n)
+                        ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, pre_n, pre_b);
+                    cl->indirect_scratch_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                 }
-                if (cl->indirect_scratch_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
-                {
-                    pre_b[pre_n].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    pre_b[pre_n].Transition.pResource = cl->indirect_scratch;
-                    pre_b[pre_n].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                    pre_b[pre_n].Transition.StateBefore = cl->indirect_scratch_state;
-                    pre_b[pre_n].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-                    ++pre_n;
-                }
-                if (pre_n)
-                    ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, pre_n, pre_b);
-                cl->indirect_scratch_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 
                 src_base = table ? batch_base : aoff & ~255ull;
                 dst_base = dst_off & ~255ull;
@@ -4957,14 +5655,27 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                     ID3D12GraphicsCommandList6_Dispatch(cl->host_cl, (eff_max + 63u) / 64u, 1u, 1u);
                 }
 
-                memset(&post_b, 0, sizeof(post_b));
-                post_b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                post_b.Transition.pResource = cl->indirect_scratch;
-                post_b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                post_b.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-                post_b.Transition.StateAfter = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
-                ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, 1, &post_b);
-                cl->indirect_scratch_state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+                if (use_ei_opt)
+                {
+                    if (xs_diag_gpu_enabled() && cl->dev && cl->dev->dbg_present_count >= 1850 && cl->dev->dbg_present_count <= 1950)
+                        InterlockedIncrement(&g_bar_diag[6]);
+                    xs_vkd3d_enhanced_barrier((ID3D12GraphicsCommandList *)cl->host_cl,
+                            0x80u /* COMPUTE_SHADING */, VKD3D_BARRIER_SYNC_DRAW_INDIRECT_ONLY,
+                            0x10u /* UNORDERED_ACCESS */, 0x200u /* INDIRECT_ARGUMENT */,
+                            0, NULL);
+                    cl->indirect_scratch_state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+                }
+                else
+                {
+                    memset(&post_b, 0, sizeof(post_b));
+                    post_b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    post_b.Transition.pResource = cl->indirect_scratch;
+                    post_b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    post_b.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                    post_b.Transition.StateAfter = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+                    ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, 1, &post_b);
+                    cl->indirect_scratch_state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+                }
 
                 if (cl->cur_cmp_rs && cl->cur_cmp_rs->host_rs)
                     ID3D12GraphicsCommandList6_SetComputeRootSignature(cl->host_cl, cl->cur_cmp_rs->host_rs);
@@ -5000,6 +5711,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                     {
                         if (xs_cl_emit_mesh_merge(cl, mesh_merge_pso, mesh_merge_texel_pso, 0, dst_off)) return;
                         xs_cl_prepare_graphics_roots(cl);
+                        if (!ensure_host_pso_bound(cl)) return;
                     }
                 }
                 else if (win_spacing)
@@ -5027,6 +5739,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                 return;
             }
         }
+        }
     }
 
     xs_cl_close_indirect_batch(cl);
@@ -5044,7 +5757,8 @@ static void WINAPI xs_cl_ExecuteIndirect(struct xs_cmd_list *cl, struct xs_cmd_s
     LONG64 ft0 = xs_draw_timing_begin();
     cl->hud_indirects++;
     xs_cl_ExecuteIndirect_i(cl, sig, max_cnt, arg, aoff, cnt, coff);
-    xs_cl_invalidate_gfx_root_args(cl);
+    if (!sig || sig->desc.NumArgumentDescs > 1)
+        xs_cl_invalidate_gfx_root_args(cl);
     xs_ft_sample_end(XS_FT_DRAW, ft0);
 }
 
@@ -5052,13 +5766,7 @@ static void WINAPI xs_cl_FlushPipelineX(struct xs_cmd_list *cl, UINT flush_flags
 {
     xs_cl_cmd_mark(cl, "FlushPipelineX");
     if (cl && cl->host_cl)
-    {
-        D3D12_RESOURCE_BARRIER uav;
-        memset(&uav, 0, sizeof(uav));
-        uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-        uav.UAV.pResource = NULL;
-        ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, 1, &uav);
-    }
+        xs_cl_emit_full_barrier(cl);
 }
 
 /* ============================================================================
@@ -5130,6 +5838,7 @@ static void WINAPI xs_cl_CopyMemoryToMemoryX(struct xs_cmd_list *cl, D3D12_GPU_V
             && dst_off + size_bytes <= dst_r->desc.Width
             && src_off + size_bytes <= src_r->desc.Width)
     {
+        xs_diag_copy_add(cl, 4, 1); xs_diag_copy_add(cl, 5, (LONG64)size_bytes);
         ID3D12GraphicsCommandList6_CopyBufferRegion(cl->host_cl,
                 dst_r->host_res, dst_off, src_r->host_res, src_off, size_bytes);
     }
@@ -5156,6 +5865,7 @@ static void WINAPI xs_cl_FillMemoryWith32BitValueX(struct xs_cmd_list *cl, D3D12
     UINT64 off = 0, i;
     struct xs_resource *dst_r;
     xs_cl_cmd_mark(cl, "FillMemoryWith32BitValueX");
+    xs_diag_copy_add(cl, 6, 1); xs_diag_copy_add(cl, 7, (LONG64)size_bytes);
     if (!dst_va || size_bytes < 4) return;
     dst_r = xs_va_lookup(cl->dev, dst_va, &off);
     xs_dbg_gpu_write_probe(cl, dst_va, size_bytes, "FillMemoryWith32BitValueX", dst_r != NULL);
@@ -5410,8 +6120,8 @@ static void WINAPI xs_cl_CopyResourceX(struct xs_cmd_list *cl, struct xs_resourc
 static void WINAPI xs_cl_DispatchMeshX(struct xs_cmd_list *cl, UINT x, UINT64 fl, UINT64 ind, UINT64 pay)
 {
     cl->hud_meshes++;
-    if (cl->dev && !cl->dev->in_3d_world)
-        InterlockedExchange(&cl->dev->in_3d_world, 1);
+    if (cl->dev && (!cl->dev->in_3d_world || cl->dev->precompile_gate_waiters))
+        xs_device_enter_3d_world(cl->dev, 1);
     dbg_record_op(cl, 'X', x, 1, 1);
     xs_cl_prepare_graphics_roots(cl);
     if (ensure_host_pso_bound(cl))
@@ -5449,6 +6159,7 @@ static void WINAPI xs_cl_ResolveSubresourceRegion(struct xs_cmd_list *cl, struct
     if (cl->host_cl && dst && dst->host_res && src && src->host_res)
     {
         cl->hud_copies++;
+        xs_diag_copy_add(cl, 3, 1);
         if (dst->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
             __atomic_store_n(&dst->gpu_written, true, __ATOMIC_RELEASE);
         xs_cl_cmd_mark(cl, "ResolveSubresourceRegion");
@@ -5526,8 +6237,8 @@ static void WINAPI xs_cl_RSSetShadingRateImage(struct xs_cmd_list *cl, struct xs
 static void xs_cl_DispatchMesh_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
 {
     xs_rec_cl = cl;
-    if (cl->dev && !cl->dev->in_3d_world)
-        InterlockedExchange(&cl->dev->in_3d_world, 1);
+    if (cl->dev && (!cl->dev->in_3d_world || cl->dev->precompile_gate_waiters))
+        xs_device_enter_3d_world(cl->dev, 1);
     dbg_record_op(cl, 'M', x, y, z);
     if ((UINT64)x * y * z > 65535u || x > 65535u || y > 65535u || z > 65535u)
     {
@@ -5565,7 +6276,8 @@ static void WINAPI xs_cl_ResourceBarrierX(struct xs_cmd_list *cl, UINT n, const 
     if (act) memset(act, 0, 16);
 }
 
-/* [146] Enhanced Barriers -> Legacy Transition + UAV barriers for host vkd3d */
+/* [146] Enhanced Barriers -> Native scoped Vulkan barriers via vkd3d_enhanced_barrier
+ * (fallback to legacy ResourceBarrier when XS_ENHANCED_BARRIER=0). */
 static void WINAPI xs_cl_Barrier(struct xs_cmd_list *cl, UINT32 num_groups, const D3D12_BARRIER_GROUP *groups)
 {
     UINT32 g, i;
@@ -5573,6 +6285,179 @@ static void WINAPI xs_cl_Barrier(struct xs_cmd_list *cl, UINT32 num_groups, cons
     dbg_bc_site(cl, 2);
     if (!cl->host_cl || !num_groups || !groups) return;
     cl->hud_barriers += num_groups;
+
+    if (xs_enhanced_barrier_ready())
+    {
+        bool defer = xs_defer_barriers_enabled();
+        UINT32 mem_sb = 0, mem_sa = 0;
+        UINT32 mem_ab = 0x80000000u, mem_aa = 0x80000000u;
+        struct vkd3d_enhanced_image_barrier imgs[64];
+        UINT32 img_n = 0;
+
+        for (g = 0; g < num_groups; ++g)
+        {
+            if (groups[g].Type == D3D12_BARRIER_TYPE_GLOBAL && groups[g].pGlobalBarriers)
+            {
+                for (i = 0; i < groups[g].NumBarriers; ++i)
+                {
+                    const D3D12_GLOBAL_BARRIER *gb = &groups[g].pGlobalBarriers[i];
+                    if (!gb->SyncBefore || !gb->SyncAfter) continue;
+                    if (xs_barrier_is_read_only_access(gb->AccessBefore)
+                            && xs_barrier_is_read_only_access(gb->AccessAfter))
+                        continue;
+                    if (defer)
+                    {
+                        xs_cl_defer_mem_barrier(cl, (UINT32)gb->SyncBefore, (UINT32)gb->SyncAfter,
+                                (UINT32)gb->AccessBefore, (UINT32)gb->AccessAfter);
+                    }
+                    else
+                    {
+                        mem_sb |= (UINT32)gb->SyncBefore;
+                        mem_sa |= (UINT32)gb->SyncAfter;
+                        xs_barrier_merge_access(&mem_ab, (UINT32)gb->AccessBefore);
+                        xs_barrier_merge_access(&mem_aa, (UINT32)gb->AccessAfter);
+                    }
+                }
+            }
+            else if (groups[g].Type == D3D12_BARRIER_TYPE_BUFFER && groups[g].pBufferBarriers)
+            {
+                for (i = 0; i < groups[g].NumBarriers; ++i)
+                {
+                    const D3D12_BUFFER_BARRIER *bb = &groups[g].pBufferBarriers[i];
+                    if (!bb->SyncBefore || !bb->SyncAfter) continue;
+                    if (xs_barrier_is_read_only_access(bb->AccessBefore)
+                            && xs_barrier_is_read_only_access(bb->AccessAfter))
+                        continue;
+                    if (defer)
+                    {
+                        xs_cl_defer_mem_barrier(cl, (UINT32)bb->SyncBefore, (UINT32)bb->SyncAfter,
+                                (UINT32)bb->AccessBefore, (UINT32)bb->AccessAfter);
+                    }
+                    else
+                    {
+                        mem_sb |= (UINT32)bb->SyncBefore;
+                        mem_sa |= (UINT32)bb->SyncAfter;
+                        xs_barrier_merge_access(&mem_ab, (UINT32)bb->AccessBefore);
+                        xs_barrier_merge_access(&mem_aa, (UINT32)bb->AccessAfter);
+                    }
+                }
+            }
+            else if (groups[g].Type == D3D12_BARRIER_TYPE_TEXTURE && groups[g].pTextureBarriers)
+            {
+                for (i = 0; i < groups[g].NumBarriers; ++i)
+                {
+                    const D3D12_TEXTURE_BARRIER *tb = &groups[g].pTextureBarriers[i];
+                    struct xs_resource *xr = (struct xs_resource *)tb->pResource;
+                    bool twin;
+                    D3D12_RESOURCE_STATES sb, sa;
+
+                    if (!xr || !xr->host_res) continue;
+                    sb = xs_barrier_layout_to_state(tb->LayoutBefore);
+                    sa = xs_barrier_layout_to_state(tb->LayoutAfter);
+                    twin = xr->uav_depth_twin || xr->uav_stencil_twin;
+
+                    if (sb != sa)
+                    {
+                        if (twin)
+                        {
+                            if (defer)
+                                xs_cl_flush_deferred_barriers(cl);
+                            else if (mem_sb || mem_sa || img_n)
+                            {
+                                xs_vkd3d_enhanced_barrier((ID3D12GraphicsCommandList *)cl->host_cl,
+                                        mem_sb, mem_sa, mem_ab, mem_aa, img_n, imgs);
+                                mem_sb = mem_sa = 0;
+                                mem_ab = mem_aa = 0x80000000u;
+                                img_n = 0;
+                            }
+                            if (xs_cl_twin_transition(cl, xr,
+                                    tb->Subresources.IndexOrFirstMipLevel == 0xffffffffu, sb, sa))
+                                continue;
+                        }
+                        if (defer)
+                        {
+                            struct vkd3d_enhanced_image_barrier ib;
+                            ib.resource = xr->host_res;
+                            ib.subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                            ib.layout_state_before = sb;
+                            ib.layout_state_after = sa;
+                            ib.sync_before = (UINT32)tb->SyncBefore;
+                            ib.sync_after = (UINT32)tb->SyncAfter;
+                            ib.access_before = (UINT32)tb->AccessBefore;
+                            ib.access_after = (UINT32)tb->AccessAfter;
+                            xs_cl_defer_img_barrier(cl, &ib);
+                        }
+                        else
+                        {
+                            if (img_n == ARRAY_SIZE(imgs))
+                            {
+                                xs_vkd3d_enhanced_barrier((ID3D12GraphicsCommandList *)cl->host_cl,
+                                        mem_sb, mem_sa, mem_ab, mem_aa, img_n, imgs);
+                                mem_sb = mem_sa = 0;
+                                mem_ab = mem_aa = 0x80000000u;
+                                img_n = 0;
+                            }
+                            imgs[img_n].resource = xr->host_res;
+                            imgs[img_n].subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                            imgs[img_n].layout_state_before = sb;
+                            imgs[img_n].layout_state_after = sa;
+                            imgs[img_n].sync_before = (UINT32)tb->SyncBefore;
+                            imgs[img_n].sync_after = (UINT32)tb->SyncAfter;
+                            imgs[img_n].access_before = (UINT32)tb->AccessBefore;
+                            imgs[img_n].access_after = (UINT32)tb->AccessAfter;
+                            ++img_n;
+                        }
+                        if (cl->dev->dump_collect && ((sb | sa) & D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+                            xs_dump_note_target(cl->dev, xr, 'U', false);
+                        xr->current_state = sa;
+                    }
+                    else
+                    {
+                        if (!tb->SyncBefore || !tb->SyncAfter) continue;
+                        if (xs_barrier_is_read_only_access(tb->AccessBefore)
+                                && xs_barrier_is_read_only_access(tb->AccessAfter))
+                            continue;
+                        if (defer)
+                        {
+                            xs_cl_defer_mem_barrier(cl, (UINT32)tb->SyncBefore, (UINT32)tb->SyncAfter,
+                                    (UINT32)tb->AccessBefore, (UINT32)tb->AccessAfter);
+                        }
+                        else
+                        {
+                            mem_sb |= (UINT32)tb->SyncBefore;
+                            mem_sa |= (UINT32)tb->SyncAfter;
+                            xs_barrier_merge_access(&mem_ab, (UINT32)tb->AccessBefore);
+                            xs_barrier_merge_access(&mem_aa, (UINT32)tb->AccessAfter);
+                        }
+                    }
+                }
+            }
+        }
+        if (defer)
+        {
+            if (cl->defer_bar_active) InterlockedIncrement(&xs_defer_bar_in_cnt);
+            if (xs_diag_gpu_enabled() && cl->dev && cl->dev->dbg_present_count >= 1850 && cl->dev->dbg_present_count <= 1950)
+                InterlockedIncrement(&g_bar_diag[cl->defer_img_n ? 4 : 3]);
+            return;
+        }
+        if (mem_sb || mem_sa || img_n)
+        {
+            if (xs_barrier_coalesce_enabled() && !img_n && cl->uav_barrier_clean
+                    && (mem_sb & ~cl->uav_barrier_sb) == 0 && (mem_sa & ~cl->uav_barrier_sa) == 0)
+                return;
+            xs_vkd3d_enhanced_barrier((ID3D12GraphicsCommandList *)cl->host_cl,
+                    mem_sb, mem_sa, mem_ab, mem_aa, img_n, imgs);
+            if (!img_n && ((mem_ab & 0x40000010u) != 0) && ((mem_aa & 0x40000010u) != 0))
+            {
+                cl->uav_barrier_clean = true;
+                cl->uav_barrier_sb |= mem_sb;
+                cl->uav_barrier_sa |= mem_sa;
+            }
+        }
+        return;
+    }
+
+    xs_cl_flush_deferred_barriers(cl);
 
     for (g = 0; g < num_groups; ++g)
     {
@@ -5731,30 +6616,73 @@ static bool xs_cl_sync_compute(struct xs_cmd_list *cl)
             && SUCCEEDED(sync_compute_shader_writes((ID3D12GraphicsCommandList *)cl->host_cl));
 }
 
-static void xs_cl_sync_pipe(struct xs_cmd_list *cl, bool compute_only)
+static bool xs_narrow_sync_enabled(void)
 {
-    D3D12_RESOURCE_BARRIER b;
+    static int cached = -1;
+    if (cached < 0)
+    {
+        const char *v = XS_GETENV("XS_NARROW_SYNC");
+        cached = (v && !strcmp(v, "1")) ? 1 : 0;
+    }
+    return cached != 0;
+}
 
+static void xs_cl_sync_pipe_scoped(struct xs_cmd_list *cl, UINT32 sb, UINT32 sa, UINT32 ab, UINT32 aa, bool compute_only)
+{
     xs_cl_cmd_mark(cl, "SyncPipeX");
     if (!cl->host_cl) return;
+    if (xs_defer_barriers_enabled() && xs_enhanced_barrier_ready())
+    {
+        InterlockedIncrement(&xs_defer_bar_in_cnt);
+        xs_cl_defer_mem_barrier(cl, sb, sa, ab, aa);
+        return;
+    }
+    xs_cl_flush_deferred_barriers(cl);
     if (compute_only && xs_cl_sync_compute(cl)) return;
-    memset(&b, 0, sizeof(b));
-    b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, 1, &b);
+    xs_cl_emit_full_barrier(cl);
 }
 
 static void WINAPI xs_cl_SyncTopOfPipeX(struct xs_cmd_list *cl, UINT sync_flags, UINT control_flags,
         D3D12_GPU_VIRTUAL_ADDRESS base, SIZE_T size)
 {
-    xs_cl_sync_pipe(cl, false);
+    /* Scarlett SyncTopOfPipeX (vt+0x418): top-of-pipe cache writeback/invalidate.
+     * Pure cache-invalidate/PFP flags do not wait for earlier shaders (the host's
+     * barriers already enforce cache visibility). Only wait if IDLE, SYNC_CPDMA,
+     * CB/DB coherency, or sync_flags==0 is requested. */
+    if (xs_narrow_sync_enabled() && sync_flags
+            && !(sync_flags & (0x80000000u | 0x00020000u | 0x40000000u | 0x20000000u)))
+        return;
+    if (xs_diag_gpu_enabled() && cl->dev && cl->dev->dbg_present_count >= 1850 && cl->dev->dbg_present_count <= 1950)
+        InterlockedIncrement(&g_bar_diag[0]);
+    xs_cl_sync_pipe_scoped(cl, 0x1u, 0x1u, 0u, 0u, false);
 }
 
 static void WINAPI xs_cl_SyncBottomOfPipeX(struct xs_cmd_list *cl, UINT sync_flags, UINT control_flags,
         D3D12_GPU_VIRTUAL_ADDRESS base, SIZE_T size)
 {
-    /* Scarlett D3D12XBOX_SYNC_FLAG_CS_PARTIAL_FLUSH with
-     * D3D12XBOX_FLUSH_RANGE_ALL. Other flags may include graphics writers. */
-    xs_cl_sync_pipe(cl, sync_flags == 0x00100000 && !control_flags && !base && size == 0xffffffffff00ull);
+    /* Scarlett SyncBottomOfPipeX (vt+0x420): wait for specified bottom-of-pipe
+     * producers (CS/VS/PS partial flushes, CB/DB flushes) and flush caches. */
+    bool cs_only = (sync_flags == 0x00100000u && !control_flags && !base && size == 0xffffffffff00ull);
+    if (xs_diag_gpu_enabled() && cl->dev && cl->dev->dbg_present_count >= 1850 && cl->dev->dbg_present_count <= 1950)
+        InterlockedIncrement(&g_bar_diag[cs_only ? 1 : 2]);
+    if (xs_narrow_sync_enabled() && sync_flags && !(sync_flags & (0x80000000u | 0x00020000u | 0x00800000u)))
+    {
+        UINT32 sb = 0, ab = 0;
+        if (sync_flags & 0x00100000u) { sb |= 0x80u; ab |= 0x10u; }  /* CS_PARTIAL_FLUSH -> COMPUTE_SHADING */
+        if (sync_flags & 0x00200000u) { sb |= 0x8u;  ab |= 0x10u; }  /* VS_PARTIAL_FLUSH -> VERTEX_SHADING */
+        if (sync_flags & 0x00400000u) { sb |= 0x10u; ab |= 0x10u; }  /* PS_PARTIAL_FLUSH -> PIXEL_SHADING */
+        if (sync_flags & (0x00040000u | 0x08000000u | 0x40000000u)) { sb |= 0x40u; ab |= 0x8u; }  /* COLOR_BLOCK */
+        if (sync_flags & (0x00080000u | 0x10000000u | 0x20000000u)) { sb |= 0x20u; ab |= 0x20u; } /* DEPTH_BLOCK */
+        if (sb)
+        {
+            xs_cl_sync_pipe_scoped(cl, sb, 0x1u, ab, 0u, sb == 0x80u);
+            return;
+        }
+    }
+    if (cs_only)
+        xs_cl_sync_pipe_scoped(cl, 0x80u, 0x1u, 0x10u, 0u, true);
+    else
+        xs_cl_sync_pipe_scoped(cl, 0x1u, 0x1u, 0u, 0u, false);
 }
 static UINT64 WINAPI xs_cl_nop_u64(struct xs_cmd_list *cl) { return 0; }
 static HRESULT WINAPI xs_cl_nop_hr(struct xs_cmd_list *cl) { return S_OK; }
@@ -5814,14 +6742,32 @@ static void xs_cl_leave_scratch(struct xs_cmd_list *cl)
 {
     if (cl->host_cl && cl->indirect_scratch && cl->indirect_scratch_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
     {
-        D3D12_RESOURCE_BARRIER b;
-        memset(&b, 0, sizeof(b));
-        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b.Transition.pResource = cl->indirect_scratch;
-        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        b.Transition.StateBefore = cl->indirect_scratch_state;
-        b.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, 1, &b);
+        static int ei_close_opt = -1;
+        if (ei_close_opt < 0)
+        {
+            const char *e = XS_GETENV("XS_EI_OPT");
+            ei_close_opt = !(e && e[0] == '0' && !e[1]);
+        }
+        if (ei_close_opt && xs_enhanced_barrier_ready())
+        {
+            if (xs_diag_gpu_enabled() && cl->dev && cl->dev->dbg_present_count >= 1850 && cl->dev->dbg_present_count <= 1950)
+                InterlockedIncrement(&g_bar_diag[7]);
+            xs_vkd3d_enhanced_barrier((ID3D12GraphicsCommandList *)cl->host_cl,
+                    VKD3D_BARRIER_SYNC_DRAW_INDIRECT_ONLY, 0x80u /* COMPUTE_SHADING */,
+                    0x80000000u /* NO_ACCESS (execution barrier only) */, 0x80000000u,
+                    0, NULL);
+        }
+        else
+        {
+            D3D12_RESOURCE_BARRIER b;
+            memset(&b, 0, sizeof(b));
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition.pResource = cl->indirect_scratch;
+            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            b.Transition.StateBefore = cl->indirect_scratch_state;
+            b.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, 1, &b);
+        }
         cl->indirect_scratch_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     }
 }
@@ -5842,6 +6788,7 @@ static bool xs_cl_cut(struct xs_cmd_list *cl)
         cl->parts = np;
         cl->part_cap = nc;
     }
+    xs_cl_flush_deferred_barriers(cl);
     xs_cl_leave_scratch(cl);
     hr = ID3D12GraphicsCommandList6_Close(cl->host_cl);
     if (FAILED(hr)) ERR("piece %u of list %p did not close: hr=%#x\n", cl->part_count, cl, (unsigned)hr);
@@ -5867,6 +6814,8 @@ static bool xs_cl_cut(struct xs_cmd_list *cl)
     cl->part_wait_barrier = false;
     InterlockedIncrement(&cl->dev->ws_cuts);
     xs_cl_replay_state(cl);
+    memset(cl->gfx_synced_dh, 0, sizeof(cl->gfx_synced_dh));
+    memset(cl->cmp_synced_dh, 0, sizeof(cl->cmp_synced_dh));
     cl->gfx_tbl_dirty_mask = (1u << XS_PSO_MAX_TABLES) - 1u;
     cl->cmp_tbl_dirty_mask = (1u << XS_PSO_MAX_TABLES) - 1u;
     return true;

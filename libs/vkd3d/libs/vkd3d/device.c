@@ -2397,6 +2397,8 @@ static void d3d12_device_destroy_vkd3d_queues(struct d3d12_device *device)
 {
     if (device->direct_queue)
         vkd3d_queue_destroy(device->direct_queue, device);
+    if (device->async_direct_queue && device->async_direct_queue != device->direct_queue)
+        vkd3d_queue_destroy(device->async_direct_queue, device);
     if (device->compute_queue && device->compute_queue != device->direct_queue)
         vkd3d_queue_destroy(device->compute_queue, device);
     if (device->copy_queue && device->copy_queue != device->direct_queue
@@ -2404,6 +2406,7 @@ static void d3d12_device_destroy_vkd3d_queues(struct d3d12_device *device)
         vkd3d_queue_destroy(device->copy_queue, device);
 
     device->direct_queue = NULL;
+    device->async_direct_queue = NULL;
     device->compute_queue = NULL;
     device->copy_queue = NULL;
 }
@@ -2417,21 +2420,31 @@ static HRESULT d3d12_device_create_vkd3d_queues(struct d3d12_device *device,
     HRESULT hr;
 
     device->direct_queue = NULL;
+    device->async_direct_queue = NULL;
     device->compute_queue = NULL;
     device->copy_queue = NULL;
 
     device->queue_family_count = 0;
     memset(device->queue_family_indices, 0, sizeof(device->queue_family_indices));
 
-    if (SUCCEEDED((hr = vkd3d_queue_create(device, direct_family_index,
+    if (SUCCEEDED((hr = vkd3d_queue_create(device, direct_family_index, 0,
             &queue_info->vk_properties[VKD3D_QUEUE_FAMILY_DIRECT], &device->direct_queue))))
         device->queue_family_indices[device->queue_family_count++] = direct_family_index;
     else
         goto out_destroy_queues;
 
+    if (queue_info->vk_properties[VKD3D_QUEUE_FAMILY_DIRECT].queueCount >= 2)
+    {
+        if (FAILED(vkd3d_queue_create(device, direct_family_index, 1,
+                &queue_info->vk_properties[VKD3D_QUEUE_FAMILY_DIRECT], &device->async_direct_queue)))
+            device->async_direct_queue = device->direct_queue;
+    }
+    else
+        device->async_direct_queue = device->direct_queue;
+
     if (compute_family_index == direct_family_index)
         device->compute_queue = device->direct_queue;
-    else if (SUCCEEDED(hr = vkd3d_queue_create(device, compute_family_index,
+    else if (SUCCEEDED(hr = vkd3d_queue_create(device, compute_family_index, 0,
             &queue_info->vk_properties[VKD3D_QUEUE_FAMILY_COMPUTE], &device->compute_queue)))
         device->queue_family_indices[device->queue_family_count++] = compute_family_index;
     else
@@ -2441,7 +2454,7 @@ static HRESULT d3d12_device_create_vkd3d_queues(struct d3d12_device *device,
         device->copy_queue = device->direct_queue;
     else if (transfer_family_index == compute_family_index)
         device->copy_queue = device->compute_queue;
-    else if (SUCCEEDED(hr = vkd3d_queue_create(device, transfer_family_index,
+    else if (SUCCEEDED(hr = vkd3d_queue_create(device, transfer_family_index, 0,
             &queue_info->vk_properties[VKD3D_QUEUE_FAMILY_TRANSFER], &device->copy_queue)))
         device->queue_family_indices[device->queue_family_count++] = transfer_family_index;
     else
@@ -2456,7 +2469,7 @@ out_destroy_queues:
     return hr;
 }
 
-static float queue_priorities[] = {1.0f};
+static float queue_priorities[] = {1.0f, 1.0f};
 
 static HRESULT vkd3d_select_queues(const struct vkd3d_instance *vkd3d_instance,
         VkPhysicalDevice physical_device, struct vkd3d_device_queue_info *info)
@@ -2506,7 +2519,7 @@ static HRESULT vkd3d_select_queues(const struct vkd3d_instance *vkd3d_instance,
         queue_info->pNext = NULL;
         queue_info->flags = 0;
         queue_info->queueFamilyIndex = i;
-        queue_info->queueCount = 1; /* FIXME: Use multiple queues. */
+        queue_info->queueCount = (vkd3d_family == VKD3D_QUEUE_FAMILY_DIRECT && queue_properties[i].queueCount >= 2) ? 2 : 1;
         queue_info->pQueuePriorities = queue_priorities;
     }
 
@@ -4171,6 +4184,19 @@ static ULONG STDMETHODCALLTYPE d3d12_device_Release(ID3D12Device9 *iface)
         }
         vkd3d_free(device->transfer_pool);
         vkd3d_mutex_destroy(&device->transfer_pool_mutex);
+
+        for (i = 0; i < ARRAY_SIZE(device->depth_copy_meta.pipeline); ++i)
+        {
+            if (device->depth_copy_meta.pipeline[i])
+                VK_CALL(vkDestroyPipeline(device->vk_device, device->depth_copy_meta.pipeline[i], NULL));
+            if (device->depth_copy_meta.render_pass[i])
+                VK_CALL(vkDestroyRenderPass(device->vk_device, device->depth_copy_meta.render_pass[i], NULL));
+        }
+        if (device->depth_copy_meta.pipeline_layout)
+            VK_CALL(vkDestroyPipelineLayout(device->vk_device, device->depth_copy_meta.pipeline_layout, NULL));
+        if (device->depth_copy_meta.set_layout)
+            VK_CALL(vkDestroyDescriptorSetLayout(device->vk_device, device->depth_copy_meta.set_layout, NULL));
+        vkd3d_mutex_destroy(&device->depth_copy_meta.mutex);
 
         vkd3d_private_store_destroy(&device->private_store);
 
@@ -7039,6 +7065,8 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
     device->transfer_pool_count = 0;
     device->transfer_pool_bytes = 0;
     vkd3d_mutex_init(&device->transfer_pool_mutex);
+    memset(&device->depth_copy_meta, 0, sizeof(device->depth_copy_meta));
+    vkd3d_mutex_init(&device->depth_copy_meta.mutex);
 
     vkd3d_mutex_init(&device->buffer_view_cache_mutex);
     device->buffer_view_cache = vkd3d_calloc(VKD3D_BUFFER_VIEW_CACHE_SIZE, sizeof(*device->buffer_view_cache));
@@ -7139,17 +7167,42 @@ void vkd3d_begin_descriptor_write_batch(ID3D12Device *device, struct vkd3d_descr
     descriptor_write_batch = batch;
 }
 
+static void d3d12_device_wake_descriptor_worker(struct d3d12_device *device)
+{
+    vkd3d_mutex_lock(&device->worker_wake_mutex);
+    if (!device->worker_pending)
+    {
+        device->worker_pending = true;
+        vkd3d_cond_signal(&device->worker_cond);
+    }
+    vkd3d_mutex_unlock(&device->worker_wake_mutex);
+}
+
 void vkd3d_end_descriptor_write_batch(struct vkd3d_descriptor_write_batch *batch)
 {
     VKD3D_ASSERT(batch == descriptor_write_batch);
     descriptor_write_batch = batch->previous;
     if (!descriptor_write_batch) vkd3d_end_cbuffer_batch();
     if (batch->pending)
-        d3d12_device_notify_descriptor_write(unsafe_impl_from_ID3D12Device9((ID3D12Device9 *)batch->device));
+    {
+        struct d3d12_device *device = unsafe_impl_from_ID3D12Device9((ID3D12Device9 *)batch->device);
+        struct vkd3d_descriptor_write_batch *outer;
+
+        for (outer = descriptor_write_batch; outer; outer = outer->previous)
+        {
+            if (outer->device == batch->device)
+            {
+                outer->pending = TRUE;
+                return;
+            }
+        }
+        d3d12_device_wake_descriptor_worker(device);
+    }
 }
 
 void d3d12_device_notify_descriptor_write(struct d3d12_device *device)
 {
+    static int s_worker_batch = -1;
     struct vkd3d_descriptor_write_batch *batch;
 
     for (batch = descriptor_write_batch; batch; batch = batch->previous)
@@ -7161,13 +7214,20 @@ void d3d12_device_notify_descriptor_write(struct d3d12_device *device)
         }
     }
 
-    vkd3d_mutex_lock(&device->worker_wake_mutex);
-    if (!device->worker_pending)
+    if (s_worker_batch < 0)
     {
-        device->worker_pending = true;
-        vkd3d_cond_signal(&device->worker_cond);
+        const char *env = getenv("VKD3D_DESC_WORKER_BATCH");
+        int v = env && *env ? atoi(env) : 8;
+        s_worker_batch = v > 0 ? v : 1;
     }
-    vkd3d_mutex_unlock(&device->worker_wake_mutex);
+    if (s_worker_batch > 1)
+    {
+        unsigned int n = __atomic_add_fetch(&device->worker_notify_count, 1, __ATOMIC_RELAXED);
+        if (n % (unsigned int)s_worker_batch)
+            return;
+    }
+
+    d3d12_device_wake_descriptor_worker(device);
 }
 
 void d3d12_device_remove_descriptor_heap(struct d3d12_device *device, struct d3d12_descriptor_heap *heap)

@@ -495,6 +495,24 @@ VKD3D_API HRESULT vkd3d_queue_bind_sparse_buffers(ID3D12CommandQueue *queue, uns
 /* Record a dependency from every earlier command and memory write in submission order on the list's queue to
  * every later command: the work before a guest GPU wait may still run when the waiting work is released. */
 VKD3D_API HRESULT vkd3d_full_memory_barrier(ID3D12GraphicsCommandList *list);
+#define VKD3D_BARRIER_SYNC_DRAW_INDIRECT_ONLY 0x20000000u
+struct vkd3d_enhanced_image_barrier
+{
+    ID3D12Resource *resource;
+    UINT subresource;
+    D3D12_RESOURCE_STATES layout_state_before;
+    D3D12_RESOURCE_STATES layout_state_after;
+    UINT32 sync_before;
+    UINT32 sync_after;
+    UINT32 access_before;
+    UINT32 access_after;
+};
+VKD3D_API HRESULT vkd3d_enhanced_barrier(ID3D12GraphicsCommandList *list,
+        UINT32 mem_sync_before, UINT32 mem_sync_after,
+        UINT32 mem_access_before, UINT32 mem_access_after,
+        UINT32 image_count, const struct vkd3d_enhanced_image_barrier *images);
+VKD3D_API HRESULT vkd3d_create_async_direct_queue(ID3D12Device *device,
+        const D3D12_COMMAND_QUEUE_DESC *desc, REFIID iid, void **queue);
 /* Record a batch from separate backing allocations with disjoint destinations. */
 VKD3D_API HRESULT vkd3d_copy_buffer_regions(ID3D12GraphicsCommandList *list, ID3D12Resource *dst,
         ID3D12Resource *src, unsigned int count, const VkBufferCopy *regions);

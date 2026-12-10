@@ -471,7 +471,8 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
     if (slot_out) *slot_out = 0;
     if (n_held_out) *n_held_out = 0;
 
-    cl_type = (q->dev->sparse || (q->dev->shared_host_queue && q->host_queue == q->dev->shared_host_queue))
+    cl_type = (q->dev->sparse || q->shares_host_queue
+            || (q->dev->shared_host_queue && q->host_queue == q->dev->shared_host_queue))
             ? D3D12_COMMAND_LIST_TYPE_DIRECT
             : ((UINT)q->m_Type >= 4) ? D3D12_COMMAND_LIST_TYPE_COPY : q->m_Type;
     if (q->dev->volatile_buffer_clear && cl_type != D3D12_COMMAND_LIST_TYPE_COPY)
@@ -816,6 +817,17 @@ static void WINAPI xs_cq_CopyTileMappings(struct xs_cmd_queue *q, struct xs_reso
  * Separate host queues with those waits unimplemented ran such passes at once, against half-drawn targets. In one
  * stream, submission order satisfies the waits whose producer was submitted first (the usual case).
  * XS_MULTI_QUEUE=1: separate host queues, as before. */
+static bool xs_async_compute_q_enabled(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = XS_GETENV("XS_ASYNC_COMPUTE_Q");
+        on = (e && e[0] == '1' && !e[1]) ? 1 : 0;
+    }
+    return on != 0;
+}
+
 bool xs_single_queue_mode(void)
 {
     static int mode = -1;
@@ -985,6 +997,15 @@ static inline bool xs_exec_prof_enabled(void)
  * inside our entry points (summed over all title threads, so it can exceed wall), GPU busy time per queue.
  * Counters are harvested every frame so the realtime HUD stays current even before entering the 3D world, and
  * accumulated until the next FRAME_T checkpoint so log output is unchanged. */
+LONG64 xs_dp_ticks[16];
+LONG   xs_dp_calls[16];
+bool xs_draw_prof_enabled(void)
+{
+    static int s = -1;
+    if (s < 0) { const char *e = XS_GETENV("XS_DRAW_PROF"); s = (e && e[0] && e[0] != '0') ? 1 : 0; }
+    return s != 0;
+}
+
 static void xs_frame_stat(struct xs_cmd_queue *pq)
 {
     static const char *const names[XS_FT_COUNT] = { "exec", "uploads", "fence_wait", "transient_wait", "present", "close", "draw", "sync_wait", "pso_wait", "pso_compile", "pso_host",
@@ -2063,27 +2084,37 @@ static bool xs_wait_read(struct xs_device *dev, const struct xs_gpu_wait *w, UIN
  * even while memory still shows last frame's value. Batches on dev->shared_dw are strictly FIFO-ordered by epoch. */
 static bool xs_wait_pending_value(struct xs_device *dev, const struct xs_gpu_wait *w, UINT64 *out)
 {
-    struct xs_dw_queue *dw = &dev->shared_dw;
-    UINT32 b, i;
+    struct xs_dw_queue *dws[2] = { &dev->shared_dw, &dev->async_cmp_dw };
+    UINT64 best_epoch = 0;
     bool found = false;
-    if (!dw->fence) return false;
-    EnterCriticalSection(&dw->lock);
-    for (b = 0; b < dw->batch_count; ++b)
+    UINT qi, b, i;
+
+    for (qi = 0; qi < 2u; ++qi)
     {
-        const struct xs_dwrite_batch *batch = &dw->batches[b];
-        const struct xs_dwrite *d = batch->w;
-        for (i = 0; i < batch->n; ++i)
+        struct xs_dw_queue *dw = dws[qi];
+        if (!dw->fence) continue;
+        EnterCriticalSection(&dw->lock);
+        for (b = 0; b < dw->batch_count; ++b)
         {
-            UINT64 v;
-            if (d[i].kind && d[i].kind != 3) continue;
-            if (d[i].va == w->va && d[i].size >= w->size) v = d[i].val;
-            else if (d[i].size == 8 && w->size == 4 && d[i].va + 4 == w->va) v = d[i].val >> 32;
-            else continue;
-            *out = v;
-            found = true;
+            const struct xs_dwrite_batch *batch = &dw->batches[b];
+            const struct xs_dwrite *d = batch->w;
+            for (i = 0; i < batch->n; ++i)
+            {
+                UINT64 v;
+                if (d[i].kind && d[i].kind != 3) continue;
+                if (d[i].va == w->va && d[i].size >= w->size) v = d[i].val;
+                else if (d[i].size == 8 && w->size == 4 && d[i].va + 4 == w->va) v = d[i].val >> 32;
+                else continue;
+                if (!found || batch->fence_value >= best_epoch)
+                {
+                    best_epoch = batch->fence_value;
+                    *out = v;
+                    found = true;
+                }
+            }
         }
+        LeaveCriticalSection(&dw->lock);
     }
-    LeaveCriticalSection(&dw->lock);
     return found;
 }
 
@@ -2215,27 +2246,116 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
     }
     if (sync || q->dev->sparse) xs_ft_add(XS_FT_UPLOADS, ft0);
     gp_t0 = xs_ft_now();
-    if (upload_cl)
     {
-        host_cls[k++] = upload_cl;
-        if (adj_chunk) adj_chunk++;
-    }
-    for (i = 0; i < n; ++i)
-    {
-        if (u[i].recording)
-            host_cls[k++] = (ID3D12CommandList *)u[i].recording->list;
-        dw_total += u[i].dw_count;
-        rb_total += u[i].rb_count;
-    }
-    if (k)
-    {
-        LONG64 ep_t0 = xs_exec_prof_enabled() ? xs_ft_now() : 0;
-        epoch = xs_cq_execute_with_epoch(q, k, host_cls, adj_chunk,
-                gp_t0, dw_total || rb_total ? NULL : guest, &transient_used);
-        if (ep_t0)
+        struct xs_device *dev = q->dev;
+        bool two_q = dev && dev->async_compute_host_queue && dev->gfx_sync_fence && dev->cmp_sync_fence
+                && q->shares_host_queue;
+        bool is_cmp = q->is_async_compute_host;
+        bool has_waits = false;
+
+        static int s_fold_dw_sig = -1;
+        bool fold_guest;
+        if (s_fold_dw_sig < 0)
         {
-            __atomic_fetch_add(&g_exec_prof.vk_exec, xs_ft_now() - ep_t0, __ATOMIC_RELAXED);
-            InterlockedIncrement(&g_exec_prof.vk_exec_n);
+            const char *e = XS_GETENV("XS_FOLD_DW_SIGNAL");
+            s_fold_dw_sig = (e && e[0] == '1' && !e[1]) ? 1 : 0;
+        }
+        for (i = 0; i < n; ++i)
+        {
+            if (u[i].wait_count) has_waits = true;
+            dw_total += u[i].dw_count;
+            rb_total += u[i].rb_count;
+        }
+        fold_guest = s_fold_dw_sig ? !rb_total : (!dw_total && !rb_total);
+        if (two_q)
+        {
+            ID3D12Fence *this_f = is_cmp ? dev->cmp_sync_fence : dev->gfx_sync_fence;
+            ID3D12Fence *other_f = is_cmp ? dev->gfx_sync_fence : dev->cmp_sync_fence;
+            UINT64 *this_v = is_cmp ? &dev->cmp_sync_val : &dev->gfx_sync_val;
+            UINT64 other_v = is_cmp ? dev->gfx_sync_val : dev->cmp_sync_val;
+            UINT64 other_dw = is_cmp ? dev->gfx_dw_val : dev->cmp_dw_val;
+            UINT64 *waited_dw = is_cmp ? &dev->cmp_waited_gfx_dw : &dev->gfx_waited_cmp_dw;
+            UINT64 *waited_up = is_cmp ? &dev->cmp_waited_upload : &dev->gfx_waited_upload;
+
+            if (upload_cl)
+            {
+                /* Wait for the other host queue before running uploads that can overwrite shared buffers/stride_buf,
+                 * then signal right after upload_cl so the other queue can wait on the upload WITHOUT waiting on our
+                 * main command lists — allowing graphics and async compute to overlap concurrently! */
+                if (other_v)
+                    ID3D12CommandQueue_Wait(q->host_queue, other_f, other_v);
+                xs_wc_fence();
+                ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, 1, &upload_cl);
+                ++(*this_v);
+                ID3D12CommandQueue_Signal(q->host_queue, this_f, *this_v);
+                dev->upload_on_cmp = is_cmp;
+                dev->upload_sync_val = *this_v;
+                *waited_up = *this_v;
+                if (other_dw > *waited_dw) *waited_dw = other_dw;
+            }
+            else
+            {
+                UINT64 need_other = 0;
+                if (dev->upload_on_cmp != is_cmp && dev->upload_sync_val > *waited_up)
+                {
+                    need_other = max(need_other, dev->upload_sync_val);
+                    *waited_up = dev->upload_sync_val;
+                }
+                if (has_waits && other_dw > *waited_dw)
+                {
+                    need_other = max(need_other, other_dw);
+                    *waited_dw = other_dw;
+                }
+                if (need_other)
+                    ID3D12CommandQueue_Wait(q->host_queue, other_f, need_other);
+            }
+            for (i = 0; i < n; ++i)
+                if (u[i].recording)
+                    host_cls[k++] = (ID3D12CommandList *)u[i].recording->list;
+            if (k)
+            {
+                LONG64 ep_t0 = xs_exec_prof_enabled() ? xs_ft_now() : 0;
+                epoch = xs_cq_execute_with_epoch(q, k, host_cls, adj_chunk,
+                        gp_t0, fold_guest ? guest : NULL, &transient_used);
+                ++(*this_v);
+                ID3D12CommandQueue_Signal(q->host_queue, this_f, *this_v);
+                if (dw_total)
+                {
+                    if (is_cmp) dev->cmp_dw_val = *this_v;
+                    else dev->gfx_dw_val = *this_v;
+                }
+                if (ep_t0)
+                {
+                    __atomic_fetch_add(&g_exec_prof.vk_exec, xs_ft_now() - ep_t0, __ATOMIC_RELAXED);
+                    InterlockedIncrement(&g_exec_prof.vk_exec_n);
+                }
+            }
+            else if (upload_cl)
+            {
+                epoch = xs_cq_signal_epoch(q, gp_t0);
+            }
+        }
+        else
+        {
+            if (upload_cl)
+            {
+                host_cls[k++] = upload_cl;
+                if (adj_chunk) adj_chunk++;
+            }
+            for (i = 0; i < n; ++i)
+                if (u[i].recording)
+                    host_cls[k++] = (ID3D12CommandList *)u[i].recording->list;
+            if (k)
+            {
+                LONG64 ep_t0 = xs_exec_prof_enabled() ? xs_ft_now() : 0;
+                epoch = xs_cq_execute_with_epoch(q, k, host_cls, adj_chunk,
+                        gp_t0, fold_guest ? guest : NULL, &transient_used);
+                if (ep_t0)
+                {
+                    __atomic_fetch_add(&g_exec_prof.vk_exec, xs_ft_now() - ep_t0, __ATOMIC_RELAXED);
+                    InterlockedIncrement(&g_exec_prof.vk_exec_n);
+                }
+            }
         }
     }
     if (dw_total || rb_total)
@@ -2423,7 +2543,7 @@ static ULONGLONG xs_coalesce_ms(void)
     if (ms < 0)
     {
         const char *e = XS_GETENV("XS_COALESCE_MS");
-        ms = e ? atoi(e) : 4;
+        ms = e ? atoi(e) : 8;
         if (ms < 0) ms = 0;
     }
     return (ULONGLONG)ms;
@@ -2439,6 +2559,39 @@ static bool xs_coalesce_order_points(const struct xs_device *dev)
     return dev->sched_thread && (!option || strcmp(option, "0"));
 }
 
+static bool xs_coalesce_adaptive_enabled(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = XS_GETENV("XS_COALESCE_ADAPTIVE");
+        on = (e && !strcmp(e, "1")) ? 1 : 0;
+    }
+    return on != 0;
+}
+
+static ULONGLONG xs_effective_coalesce_ms(const struct xs_device *dev, ULONGLONG base_ms)
+{
+    LONG i, nq;
+    if (!base_ms || !dev || !xs_coalesce_adaptive_enabled()) return base_ms;
+    nq = dev->epoch_queue_count < (LONG)ARRAY_SIZE(dev->epoch_queues)
+            ? dev->epoch_queue_count : (LONG)ARRAY_SIZE(dev->epoch_queues);
+    for (i = 0; i < nq; ++i)
+    {
+        struct xs_cmd_queue *q = dev->epoch_queues[i];
+        UINT64 last, done;
+        if (!q || q->m_Type != D3D12_COMMAND_LIST_TYPE_DIRECT || !q->epoch_fence) continue;
+        last = __atomic_load_n(&q->epoch_last, __ATOMIC_ACQUIRE);
+        if (!last) return 0;
+        done = ID3D12Fence_GetCompletedValue(q->epoch_fence);
+        /* If the GPU has <= 1 batch in flight on the primary direct queue, flush immediately
+         * instead of holding ready lists for 8 ms and starving the GPU! */
+        if (last <= done + 1u) return 0;
+        break;
+    }
+    return base_ms;
+}
+
 /* Send what can go. presenting: the queue that presents now (its line and everything held for a whole frame is
  * sent whatever its waits say), NULL otherwise. force_all: empty every line. flush_deferred: clear deferred flags
  * across all queues before pumping so a single sync serves them.
@@ -2446,7 +2599,7 @@ static bool xs_coalesce_order_points(const struct xs_device *dev)
 static void xs_sched_pump(struct xs_device *dev, int force_all, struct xs_cmd_queue *presenting, bool flush_deferred)
 {
     enum { STACK_UNITS = 64, MAX_PLAIN_UNITS = 256, MIN_FRAGMENTED_WATCH_INTERVALS = 1024 };
-    ULONGLONG now, max_ms = xs_hold_max_ms(), coalesce_ms = xs_coalesce_ms();
+    ULONGLONG now, max_ms = xs_hold_max_ms(), coalesce_ms = xs_effective_coalesce_ms(dev, xs_coalesce_ms());
     struct xs_unit *extended_run = NULL;
     struct xs_held **extended_popped = NULL;
     ID3D12CommandQueue *watch_queue = NULL;
@@ -2551,6 +2704,8 @@ static void xs_sched_pump(struct xs_device *dev, int force_all, struct xs_cmd_qu
                     watch_queue = NULL;
                     if (!forced_present && !forced_age && h->host_fence && !xs_sched_fence_ready(dev, h))
                         break;
+                    if (dev->async_compute_host_queue && q->host_queue && h->host_fence)
+                        ID3D12CommandQueue_Wait(q->host_queue, h->host_fence, h->fence_val);
                     xs_cq_held_pop(q);
                     progress = true;
                     continue;
@@ -2701,7 +2856,7 @@ static void xs_sched_release_queue(struct xs_cmd_queue *q)
 
 static DWORD xs_sched_timeout_locked(struct xs_device *dev)
 {
-    ULONGLONG now = GetTickCount64(), max_ms = xs_hold_max_ms(), coalesce_ms = xs_coalesce_ms();
+    ULONGLONG now = GetTickCount64(), max_ms = xs_hold_max_ms(), coalesce_ms = xs_effective_coalesce_ms(dev, xs_coalesce_ms());
     DWORD timeout = INFINITE;
     LONG i;
 
@@ -4063,6 +4218,8 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
         /* the frame is over: flush deferred lists on all queues and drain this queue in ONE shared sync */
         EnterCriticalSection(&q->dev->submit_lock);
         xs_sched_pump(q->dev, 0, q, xs_coalesce_ms() != 0);
+        if (q->dev->async_compute_host_queue && q->dev->cmp_sync_fence && q->dev->cmp_sync_val && q->host_queue)
+            ID3D12CommandQueue_Wait(q->host_queue, q->dev->cmp_sync_fence, q->dev->cmp_sync_val);
         LeaveCriticalSection(&q->dev->submit_lock);
         xs_ft_add(XS_FT_PRESENT_PUMP, pump_t0);
     }
@@ -4191,6 +4348,32 @@ static HRESULT WINAPI xs_cq_PresentX(struct xs_cmd_queue *q, UINT plane_count,
     HRESULT hr = xs_cq_present_inner(q, plane_count, planes, params);
     xs_ft_add(XS_FT_PRESENT, ft0);
     xs_frame_stat(q);
+    if (xs_draw_prof_enabled() && q->dev->in_3d_world >= 2 && (q->present_count % 15) == 0)
+    {
+        LARGE_INTEGER fq;
+        double inv;
+        LONG64 dt[16];
+        LONG dc[16];
+        int di;
+        QueryPerformanceFrequency(&fq);
+        inv = 1000.0 / (double)fq.QuadPart;
+        for (di = 0; di < 16; ++di)
+        {
+            dt[di] = __atomic_exchange_n(&xs_dp_ticks[di], 0, __ATOMIC_RELAXED);
+            dc[di] = __atomic_exchange_n(&xs_dp_calls[di], 0, __ATOMIC_RELAXED);
+        }
+        WARN("DRAW_PROF f=%I64u (15f avg/f): sync_tbl=%.1f(%ld) dlock_wait=%.1f(%ld) dlock_hold=%.1f pend_flush=%.1f(%ld) note_pg=%.1f | reuse mask=%ld range=%ld memo=%ld | miss mask=%ld range=%ld | glob=%ld srv=%ld uav=%ld cpy=%ld pglob=%ld notc=%ld\n",
+                q->present_count,
+                (double)dt[0]*inv/15.0, (long)(dc[0]/15),
+                (double)dt[1]*inv/15.0, (long)(dc[1]/15),
+                (double)dt[2]*inv/15.0,
+                (double)dt[3]*inv/15.0, (long)(dc[3]/15),
+                (double)dt[4]*inv/15.0,
+                (long)(dc[5]/15), (long)(dc[6]/15), (long)(dc[7]/15),
+                (long)(dc[8]/15), (long)(dc[9]/15),
+                (long)(dc[10]/15), (long)(dc[11]/15), (long)(dc[12]/15),
+                (long)(dc[13]/15), (long)(dc[14]/15), (long)(dc[15]/15));
+    }
     {
         /* Debug aids for frame-capture tools (off by default):
          * XS_POKE=<rva>:<byte>[,...]  write bytes into the title image once at the first present, e.g. to set the
@@ -4328,22 +4511,54 @@ HRESULT xs_cmd_queue_create(struct xs_device *dev, const D3D12_COMMAND_QUEUE_DES
 
     if (xs_single_queue_mode() && host_desc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT)
     {
-        /* one host queue for all direct and compute title queues: what is sent first runs first (see "Queue order") */
+        bool want_async_cmp = (desc->Type == D3D12_COMMAND_LIST_TYPE_COMPUTE) && xs_async_compute_q_enabled();
         hr = S_OK;
         EnterCriticalSection(&dev->sched_lock);
-        if (!dev->shared_host_queue)
+        if (want_async_cmp)
         {
-            if (xs_dlssg_is_active(dev))
-                hr = xs_dlssg_create_shared_queue(dev, &host_desc, &dev->shared_host_queue);
-            else
-                hr = ID3D12Device2_CreateCommandQueue(dev->host_dev, &host_desc, &IID_ID3D12CommandQueue,
-                        (void **)&dev->shared_host_queue);
+            if (!dev->async_compute_host_queue)
+            {
+                HRESULT (CDECL *create_async_q)(ID3D12Device *, const D3D12_COMMAND_QUEUE_DESC *, REFIID, void **);
+                HMODULE w3d = GetModuleHandleW(L"wined3d.dll");
+                create_async_q = w3d ? (void *)GetProcAddress(w3d, "vkd3d_create_async_direct_queue") : NULL;
+                if (create_async_q)
+                    hr = create_async_q(dev->host_dev0, &host_desc, &IID_ID3D12CommandQueue,
+                            (void **)&dev->async_compute_host_queue);
+                if (SUCCEEDED(hr) && dev->async_compute_host_queue)
+                {
+                    if (!dev->gfx_sync_fence)
+                        ID3D12Device2_CreateFence(dev->host_dev, 0, D3D12_FENCE_FLAG_NONE,
+                                &IID_ID3D12Fence, (void **)&dev->gfx_sync_fence);
+                    if (!dev->cmp_sync_fence)
+                        ID3D12Device2_CreateFence(dev->host_dev, 0, D3D12_FENCE_FLAG_NONE,
+                                &IID_ID3D12Fence, (void **)&dev->cmp_sync_fence);
+                    WARN("ASYNC_COMPUTE_Q enabled: q1..q4 compute queues use dedicated 2nd Direct-family VkQueue\n");
+                }
+            }
+            if (SUCCEEDED(hr) && dev->async_compute_host_queue)
+            {
+                q->host_queue = dev->async_compute_host_queue;
+                ID3D12CommandQueue_AddRef(q->host_queue);
+                q->shares_host_queue = true;
+                q->is_async_compute_host = true;
+            }
         }
-        if (SUCCEEDED(hr) && dev->shared_host_queue)
+        if (!q->host_queue)
         {
-            q->host_queue = dev->shared_host_queue;
-            ID3D12CommandQueue_AddRef(q->host_queue);
-            q->shares_host_queue = true;
+            if (!dev->shared_host_queue)
+            {
+                if (xs_dlssg_is_active(dev))
+                    hr = xs_dlssg_create_shared_queue(dev, &host_desc, &dev->shared_host_queue);
+                else
+                    hr = ID3D12Device2_CreateCommandQueue(dev->host_dev, &host_desc, &IID_ID3D12CommandQueue,
+                            (void **)&dev->shared_host_queue);
+            }
+            if (SUCCEEDED(hr) && dev->shared_host_queue)
+            {
+                q->host_queue = dev->shared_host_queue;
+                ID3D12CommandQueue_AddRef(q->host_queue);
+                q->shares_host_queue = true;
+            }
         }
         LeaveCriticalSection(&dev->sched_lock);
     }
@@ -4357,11 +4572,12 @@ HRESULT xs_cmd_queue_create(struct xs_device *dev, const D3D12_COMMAND_QUEUE_DES
     }
     if (q->shares_host_queue)
     {
+        struct xs_dw_queue *target_dw = q->is_async_compute_host ? &dev->async_cmp_dw : &dev->shared_dw;
         EnterCriticalSection(&dev->sched_lock);
-        if (!dev->shared_dw.fence)
-            xs_dw_queue_init(&dev->shared_dw, dev, dev->shared_host_queue);
-        q->dw = &dev->shared_dw;
-        q->dw_fence = dev->shared_dw.fence;
+        if (!target_dw->fence)
+            xs_dw_queue_init(target_dw, dev, q->host_queue);
+        q->dw = target_dw;
+        q->dw_fence = target_dw->fence;
         LeaveCriticalSection(&dev->sched_lock);
     }
     else

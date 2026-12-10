@@ -287,6 +287,32 @@ unsigned int server_call_unlocked( void *req_ptr )
     struct thread_data *data = get_thread_data();
     struct __server_request_info * const req = req_ptr;
     unsigned int ret;
+    static int s_prof = -1;
+    static LONG64 s_req_cnt[REQ_NB_REQUESTS];
+    static LONG64 s_req_tot;
+
+    if (s_prof < 0)
+    {
+        const char *e = getenv("WINE_SERVER_PROF");
+        s_prof = (e && e[0] == '1') ? 1 : 0;
+    }
+    if (s_prof)
+    {
+        unsigned int rnum = req->u.req.request_header.req;
+        if (rnum < REQ_NB_REQUESTS) __atomic_fetch_add(&s_req_cnt[rnum], 1, __ATOMIC_RELAXED);
+        if ((__atomic_fetch_add(&s_req_tot, 1, __ATOMIC_RELAXED) & 0x1ffff) == 0x1ffff)
+        {
+            unsigned int ri;
+            char buf[512];
+            int pos = snprintf(buf, sizeof(buf), "SRV_PROF tot=%lld", (long long)s_req_tot);
+            for (ri = 0; ri < REQ_NB_REQUESTS && pos < (int)sizeof(buf) - 32; ++ri)
+            {
+                LONG64 c = __atomic_load_n(&s_req_cnt[ri], __ATOMIC_RELAXED);
+                if (c >= 2000) pos += snprintf(buf + pos, sizeof(buf) - pos, " r%u=%lld", ri, (long long)c);
+            }
+            fprintf(stderr, "%s\n", buf);
+        }
+    }
 
     if ((ret = send_request( data->request_fd, req ))) return ret;
     return wait_reply( data->reply_fd, req );
@@ -1896,6 +1922,10 @@ NTSTATUS WINAPI NtDuplicateObject( HANDLE source_process, HANDLE source, HANDLE 
     /* hold fd_cache_mutex to prevent the fd from being added again between the
      * call to remove_fd_from_cache and close_handle */
     server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
+
+    /* Demote any in-process fast-sync handle before duplicating so both handles stay coherent on wineserver. */
+    if (source_process == NtCurrentProcess())
+        fast_sync_demote( source );
 
     /* always remove the cached fd; if the server request fails we'll just
      * retrieve it again */

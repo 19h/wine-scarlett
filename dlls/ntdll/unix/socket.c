@@ -1711,6 +1711,8 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
                 return status;
             if (needs_close) close( fd );
 
+            if (reset_event) fast_sync_demote( reset_event );
+
             SERVER_START_REQ( socket_get_events )
             {
                 req->handle = wine_server_obj_handle( handle );

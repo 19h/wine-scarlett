@@ -5332,98 +5332,80 @@ static void mod_strip_const_nonuniform(struct spv_mod *m, bool *changed_out)
             }
         }
 
-        /* Propagate within each function body in RPO order */
+        /* Propagate within each function body using optimistic (greatest fixed-point)
+         * divergence analysis so uniform loop-carried indices and reconvergent
+         * OpSelectionMerge blocks (e.g. after per-lane if(exec) guards) stay uniform. */
         for (fi = 0; fi < m->fn_cnt; ++fi)
         {
             struct opt_fn *fn = &m->fns[fi];
-            UINT8 *bb_u = NULL;
-            if (fn->dead) continue;
-            if (fn->bb_cnt)
-                bb_u = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, fn->bb_cnt);
+            UINT8 *is_div = NULL, *bb_div = NULL, *phi_div = NULL;
+            UINT32 *merge_hdr = NULL;
+            bool d_changed;
+            UINT32 d_iter;
+            if (fn->dead || !fn->rpo_cnt) continue;
+            is_div = HeapAlloc(GetProcessHeap(), 0, m->id_cap);
+            bb_div = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, fn->bb_cnt);
+            phi_div = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, fn->bb_cnt);
+            merge_hdr = HeapAlloc(GetProcessHeap(), 0, fn->bb_cnt * sizeof(UINT32));
+            if (!is_div || !bb_div || !phi_div || !merge_hdr)
+            {
+                HeapFree(GetProcessHeap(), 0, is_div);
+                HeapFree(GetProcessHeap(), 0, bb_div);
+                HeapFree(GetProcessHeap(), 0, phi_div);
+                HeapFree(GetProcessHeap(), 0, merge_hdr);
+                continue;
+            }
+            /* Default all IDs to divergent, then optimistically clear globals/uniforms
+             * and uniform-capable instructions defined inside this function. */
+            memset(is_div, 1, m->id_cap);
+            for (gi = 0; gi < m->id_cap; ++gi)
+                if (id_is_uniform(m, gi)) is_div[gi] = 0u;
+            for (bi = 0; bi < fn->bb_cnt; ++bi)
+                merge_hdr[bi] = UINT32_MAX;
             for (bi = 0; bi < fn->rpo_cnt; ++bi)
             {
                 UINT32 cur_bb = fn->rpo[bi];
+                UINT32 mb = fn->bbs[cur_bb].merge_bb;
                 INT32 ii;
-                if (bb_u)
+                if (mb < fn->bb_cnt && bb_dominates(fn, cur_bb, mb))
                 {
-                    if (bi == 0u) bb_u[cur_bb] = 1u;
-                    else
-                    {
-                        UINT32 pk;
-                        bool all_p_u = (fn->bbs[cur_bb].pred_cnt > 0u);
-                        for (pk = 0; pk < fn->bbs[cur_bb].pred_cnt && all_p_u; ++pk)
-                        {
-                            UINT32 p = fn->preds[fn->bbs[cur_bb].pred_off + pk];
-                            INT32 pterm;
-                            if (!bb_u[p]) { all_p_u = false; break; }
-                            pterm = fn->bbs[p].last;
-                            if (pterm >= 0)
-                            {
-                                UINT16 pop = fn->insts[pterm].op;
-                                const UINT32 *pw = m->wp.data + fn->insts[pterm].w_off;
-                                if (pop == OP_BranchConditional && fn->insts[pterm].wc >= 2u)
-                                {
-                                    if (!id_is_uniform(m, pw[1])) all_p_u = false;
-                                }
-                                else if (pop == OP_Switch && fn->insts[pterm].wc >= 2u)
-                                {
-                                    if (!id_is_uniform(m, pw[1])) all_p_u = false;
-                                }
-                                else if (pop != OP_Branch)
-                                    all_p_u = false;
-                            }
-                        }
-                        if (all_p_u) bb_u[cur_bb] = 1u;
-                    }
+                    if (merge_hdr[mb] == UINT32_MAX) merge_hdr[mb] = cur_bb;
+                    else merge_hdr[mb] = UINT32_MAX - 1u; /* non-unique */
                 }
                 for (ii = fn->bbs[cur_bb].first; ii >= 0; ii = fn->insts[ii].next)
                 {
                     const struct opt_inst *in = &fn->insts[ii];
                     const UINT32 *w = m->wp.data + in->w_off;
                     UINT16 op = in->op;
-                    UINT32 rid, k;
-                    bool res_u = false;
+                    UINT32 rid;
+                    bool capable = false;
 
                     if (in->wc < 3u) continue;
                     rid = inst_res_id(w);
-                    if (!rid || rid >= m->id_cap || (m->id_flags[rid] & IDF_WAVE_UNIFORM)) continue;
-
+                    if (!rid || rid >= m->id_cap) continue;
                     if (op == OP_GroupNonUniformBroadcastFirst || op == OP_GroupNonUniformBroadcast
                             || op == OP_GroupNonUniformAll || op == OP_GroupNonUniformAny
-                            || op == OP_GroupNonUniformBallot)
+                            || op == OP_GroupNonUniformBallot
+                            || (op == OP_GroupNonUniformShuffle && in->wc >= 6u))
                     {
-                        /* Subgroup/Workgroup scope broadcast/vote/ballot yields a wave-uniform value */
                         if (in->wc >= 4u && w[3] < m->id_cap && (m->id_flags[w[3]] & IDF_CONST_U32))
                         {
                             UINT32 sc = m->id_const_val[w[3]];
-                            if (sc == 2u /* Workgroup */ || sc == 3u /* Subgroup */)
-                                res_u = true;
+                            if (sc == 2u /* Workgroup */ || sc == 3u /* Subgroup */) capable = true;
                         }
                     }
+                    else if (op == OP_GroupNonUniformBallotBitExtract || op == OP_GroupNonUniformBallotBitCount
+                            || op == OP_GroupNonUniformBallotFindLSB || op == OP_GroupNonUniformBallotFindMSB)
+                    {
+                        capable = true;
+                    }
                     else if (is_wave_uniform_pure_op(op))
-                    {
-                        UINT32 first_op = 3u, end_op = in->wc;
-                        if (op == OP_CompositeExtract || op == OP_VectorShuffle)
-                            end_op = (op == OP_VectorShuffle) ? 5u : 4u;
-                        else if (op == OP_CompositeInsert)
-                            end_op = 5u;
-                        res_u = (end_op <= in->wc);
-                        for (k = first_op; k < end_op && res_u; ++k)
-                            if (!id_is_uniform(m, w[k])) res_u = false;
-                    }
+                        capable = true;
                     else if (op == OP_ExtInst && in->wc >= 6u && w[3] == m->glsl_ext_id)
-                    {
-                        res_u = true;
-                        for (k = 5u; k < in->wc; ++k)
-                            if (!id_is_uniform(m, w[k])) { res_u = false; break; }
-                    }
+                        capable = true;
                     else if (op == OP_AccessChain && in->wc >= 5u)
-                    {
-                        res_u = id_is_uniform(m, w[3]);
-                        for (k = 4u; k < in->wc && res_u; ++k)
-                            if (!id_is_uniform(m, w[k])) res_u = false;
-                    }
-                    else if (op == OP_Load && in->wc >= 4u && id_is_uniform(m, w[3]))
+                        capable = true;
+                    else if (op == OP_Load && in->wc >= 4u)
                     {
                         UINT32 ptr = w[3], base = ptr;
                         INT32 pfn = (ptr < m->id_cap) ? m->id_fdef_fn[ptr] : -1;
@@ -5431,8 +5413,8 @@ static void mod_strip_const_nonuniform(struct spv_mod *m, bool *changed_out)
                         if (pfn == (INT32)fi && pii >= 0 && fn->insts[pii].op == OP_AccessChain)
                             base = m->wp.data[fn->insts[pii].w_off + 3];
                         if (ptr < m->id_cap && (m->id_flags[ptr] & IDF_PURE_META_IMG))
-                            res_u = true;
-                        else if (base < m->id_cap && id_is_uniform(m, base) && m->id_gdef[base] >= 0)
+                            capable = true;
+                        else if (base < m->id_cap && m->id_gdef[base] >= 0)
                         {
                             const struct opt_ginst *bg = &m->ginsts[m->id_gdef[base]];
                             if (bg->op == OP_Variable && bg->wc >= 4u)
@@ -5441,52 +5423,199 @@ static void mod_strip_const_nonuniform(struct spv_mod *m, bool *changed_out)
                                 if (bsc == SC_PushConstant || bsc == SC_Uniform || bsc == SC_UniformConstant
                                         || (bsc == SC_Input && (m->id_flags[base] & IDF_UNIFORM_BUILTIN))
                                         || (bsc == SC_StorageBuffer && (m->id_flags[base] & IDF_NONWRITABLE_SSBO) && !fn->has_mem_write))
-                                    res_u = true;
+                                    capable = true;
                             }
                         }
                     }
                     else if (op == OP_ImageFetch && in->wc >= 5u)
                     {
-                        if (w[3] < m->id_cap && (m->id_flags[w[3]] & IDF_PURE_META_IMG) && id_is_uniform(m, w[4]))
-                            res_u = true;
+                        capable = true;
                     }
                     else if (op == OP_FunctionCall && in->wc >= 4u)
                     {
-                        if (w[3] < m->id_cap && (m->id_flags[w[3]] & IDF_PURE_FN))
-                        {
-                            res_u = true;
-                            for (k = 4u; k < in->wc; ++k)
-                                if (!id_is_uniform(m, w[k])) { res_u = false; break; }
-                        }
+                        if (w[3] < m->id_cap && (m->id_flags[w[3]] & IDF_PURE_FN)) capable = true;
                     }
                     else if (op == OP_Phi && in->wc >= 5u)
+                        capable = true;
+
+                    if (capable) is_div[rid] = 0u;
+                }
+            }
+
+            /* Monotone 0 -> 1 divergence propagation */
+            for (d_iter = 0; d_iter < 64u; ++d_iter)
+            {
+                d_changed = false;
+                for (bi = 0; bi < fn->rpo_cnt; ++bi)
+                {
+                    UINT32 cur_bb = fn->rpo[bi];
+                    INT32 term = fn->bbs[cur_bb].last;
+                    bool term_div = false;
+                    UINT32 sk;
+                    INT32 ii;
+
+                    if (term >= 0)
                     {
-                        /* Uniform if either (a) block control flow is provably wave-uniform and all
-                         * incoming values are wave-uniform (e.g. table_base_to_xbox / heap_page_lookup),
-                         * or (b) every incoming value is the exact same uniform ID. */
-                        UINT32 first_v = w[3];
-                        if (bb_u && bb_u[cur_bb])
+                        UINT16 top = fn->insts[term].op;
+                        const UINT32 *tw = m->wp.data + fn->insts[term].w_off;
+                        if ((top == OP_BranchConditional || top == OP_Switch) && fn->insts[term].wc >= 2u)
                         {
-                            res_u = true;
-                            for (k = 3u; k + 1u < in->wc; k += 2u)
-                                if (!id_is_uniform(m, w[k])) { res_u = false; break; }
+                            if (tw[1] >= m->id_cap || is_div[tw[1]]) term_div = true;
                         }
-                        else if (id_is_uniform(m, first_v))
+                    }
+                    if (bb_div[cur_bb] || term_div)
+                    {
+                        for (sk = 0; sk < fn->bbs[cur_bb].succ_cnt; ++sk)
                         {
-                            res_u = true;
-                            for (k = 5u; k + 1u < in->wc; k += 2u)
-                                if (w[k] != first_v) { res_u = false; break; }
+                            UINT32 s = fn->succs[fn->bbs[cur_bb].succ_off + sk];
+                            UINT32 mh;
+                            if (s >= fn->bb_cnt) continue;
+                            if (!phi_div[s]) { phi_div[s] = 1u; d_changed = true; }
+                            mh = merge_hdr[s];
+                            /* If a divergent branch exits a loop directly to its merge block,
+                             * taint the loop header too so remaining iterations aren't assumed uniform. */
+                            if (mh < fn->bb_cnt && fn->bbs[mh].is_loop_hdr)
+                            {
+                                if (!bb_div[mh]) { bb_div[mh] = 1u; d_changed = true; }
+                                if (!phi_div[mh]) { phi_div[mh] = 1u; d_changed = true; }
+                            }
+                            /* Reconverge only at a unique dominating non-loop OpSelectionMerge
+                             * header that is itself wave-uniform and actually merges >= 2 paths. */
+                            if (!(mh < fn->bb_cnt && !fn->bbs[mh].is_loop_hdr
+                                    && !bb_div[mh] && fn->bbs[s].pred_cnt >= 2u))
+                            {
+                                if (!bb_div[s]) { bb_div[s] = 1u; d_changed = true; }
+                            }
                         }
                     }
 
-                    if (res_u)
+                    for (ii = fn->bbs[cur_bb].first; ii >= 0; ii = fn->insts[ii].next)
                     {
-                        m->id_flags[rid] |= IDF_WAVE_UNIFORM;
-                        u_changed = true;
+                        const struct opt_inst *in = &fn->insts[ii];
+                        const UINT32 *w = m->wp.data + in->w_off;
+                        UINT16 op = in->op;
+                        UINT32 rid, k;
+                        bool now_div = false;
+
+                        if (in->wc < 3u) continue;
+                        rid = inst_res_id(w);
+                        if (!rid || rid >= m->id_cap || is_div[rid]) continue;
+
+                        if (op == OP_GroupNonUniformBroadcastFirst || op == OP_GroupNonUniformBroadcast
+                                || op == OP_GroupNonUniformAll || op == OP_GroupNonUniformAny
+                                || op == OP_GroupNonUniformBallot)
+                        {
+                            if (bb_div[cur_bb]) now_div = true;
+                        }
+                        else if (op == OP_GroupNonUniformShuffle)
+                        {
+                            /* Uniform iff executed uniformly and all lanes read the same uniform lane index w[5] */
+                            if (bb_div[cur_bb] || in->wc < 6u || w[5] >= m->id_cap || is_div[w[5]])
+                                now_div = true;
+                        }
+                        else if (op == OP_GroupNonUniformBallotBitExtract || op == OP_GroupNonUniformBallotFindLSB
+                                || op == OP_GroupNonUniformBallotFindMSB)
+                        {
+                            for (k = 4u; k < in->wc; ++k)
+                                if (w[k] >= m->id_cap || is_div[w[k]]) { now_div = true; break; }
+                        }
+                        else if (op == OP_GroupNonUniformBallotBitCount)
+                        {
+                            /* w[3]=scope, w[4]=GroupOperation literal, w[5]=ballot value */
+                            if (in->wc < 6u || w[5] >= m->id_cap || is_div[w[5]]) now_div = true;
+                        }
+                        else if (is_wave_uniform_pure_op(op))
+                        {
+                            UINT32 end_op = in->wc;
+                            if (op == OP_CompositeExtract || op == OP_VectorShuffle)
+                                end_op = (op == OP_VectorShuffle) ? 5u : 4u;
+                            else if (op == OP_CompositeInsert)
+                                end_op = 5u;
+                            if (end_op > in->wc) now_div = true;
+                            for (k = 3u; k < end_op && !now_div; ++k)
+                                if (w[k] >= m->id_cap || is_div[w[k]]) now_div = true;
+                        }
+                        else if (op == OP_ExtInst)
+                        {
+                            for (k = 5u; k < in->wc; ++k)
+                                if (w[k] >= m->id_cap || is_div[w[k]]) { now_div = true; break; }
+                        }
+                        else if (op == OP_AccessChain)
+                        {
+                            for (k = 3u; k < in->wc; ++k)
+                                if (w[k] >= m->id_cap || is_div[w[k]]) { now_div = true; break; }
+                        }
+                        else if (op == OP_Load)
+                        {
+                            if (w[3] >= m->id_cap || is_div[w[3]]) now_div = true;
+                        }
+                        else if (op == OP_ImageFetch)
+                        {
+                            /* Uniform iff executed uniformly with uniform image handle w[3],
+                             * uniform coordinate w[4], and uniform optional image operands w[6..]. */
+                            if (bb_div[cur_bb] || w[3] >= m->id_cap || is_div[w[3]]
+                                    || w[4] >= m->id_cap || is_div[w[4]])
+                                now_div = true;
+                            for (k = 6u; k < in->wc && !now_div; ++k)
+                                if (w[k] >= m->id_cap || is_div[w[k]]) now_div = true;
+                        }
+                        else if (op == OP_FunctionCall)
+                        {
+                            for (k = 4u; k < in->wc; ++k)
+                                if (w[k] >= m->id_cap || is_div[w[k]]) { now_div = true; break; }
+                        }
+                        else if (op == OP_Phi)
+                        {
+                            UINT32 first_v = w[3];
+                            if (phi_div[cur_bb])
+                            {
+                                if (first_v >= m->id_cap || is_div[first_v]) now_div = true;
+                                else
+                                {
+                                    for (k = 5u; k + 1u < in->wc; k += 2u)
+                                        if (w[k] != first_v) { now_div = true; break; }
+                                }
+                            }
+                            else
+                            {
+                                for (k = 3u; k + 1u < in->wc; k += 2u)
+                                    if (w[k] >= m->id_cap || is_div[w[k]]) { now_div = true; break; }
+                            }
+                        }
+
+                        if (now_div)
+                        {
+                            is_div[rid] = 1u;
+                            d_changed = true;
+                        }
+                    }
+                }
+                if (!d_changed) break;
+            }
+            /* Only commit results if divergence fixed point actually converged! */
+            if (!d_changed)
+            {
+                for (bi = 0; bi < fn->rpo_cnt; ++bi)
+                {
+                    INT32 ii;
+                    for (ii = fn->bbs[fn->rpo[bi]].first; ii >= 0; ii = fn->insts[ii].next)
+                    {
+                        const struct opt_inst *in = &fn->insts[ii];
+                        UINT32 rid;
+                        if (in->wc < 3u) continue;
+                        rid = inst_res_id(m->wp.data + in->w_off);
+                        if (rid && rid < m->id_cap && !is_div[rid] && !(m->id_flags[rid] & IDF_WAVE_UNIFORM))
+                        {
+                            m->id_flags[rid] |= IDF_WAVE_UNIFORM;
+                            u_changed = true;
+                        }
                     }
                 }
             }
-            if (bb_u) HeapFree(GetProcessHeap(), 0, bb_u);
+            HeapFree(GetProcessHeap(), 0, is_div);
+            HeapFree(GetProcessHeap(), 0, bb_div);
+            HeapFree(GetProcessHeap(), 0, phi_div);
+            HeapFree(GetProcessHeap(), 0, merge_hdr);
         }
         if (!u_changed) break;
     }

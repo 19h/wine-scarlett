@@ -762,6 +762,7 @@ static ULONG WINAPI xs_cq_Release(struct xs_cmd_queue *q)
             xs_hud_destroy_locked(q);
             if (q->present_fence) ID3D12Fence_Release(q->present_fence);
             if (q->present_event) CloseHandle(q->present_event);
+            if (q->present_done_event) CloseHandle(q->present_done_event);
         }
         else WARN("Retaining presentation resources after the queue failed to retire.\n");
         wait_queue_fence(q->upload_fence, q->upload_fence_val, q->upload_event);
@@ -1871,7 +1872,7 @@ static void xs_queue_defer_writes(struct xs_cmd_queue *q, struct xs_cmd_list *co
  * and what other queues have held for a whole frame, and anything held longer than XS_HOLD_MAX_MS (default 1000)
  * is sent. The counts are on the FRAME_T line (waits, cuts, held, released by value / flight / present / age).
  * XS_NO_WAITS=1: waits are ignored, as before. */
-enum { XS_HELD_PART, XS_HELD_SIGNAL, XS_HELD_FENCE_WAIT };
+enum { XS_HELD_PART, XS_HELD_SIGNAL, XS_HELD_FENCE_WAIT, XS_HELD_PRESENT };
 
 struct xs_held
 {
@@ -1892,6 +1893,11 @@ struct xs_held
     UINT64                      since_frame;
     UINT64                      enq_seq;
     UINT64                      stage_seq;
+    struct xs_resource         *present_src; /* XS_HELD_PRESENT: retained swapchain source */
+    UINT32                      present_w, present_h;
+    DXGI_FORMAT                 present_fmt;
+    UINT                        present_sync;
+    LONG64                      present_seq;
 };
 
 bool xs_waits_enabled(void)
@@ -2568,6 +2574,7 @@ static void xs_held_free(struct xs_device *dev, struct xs_held *h)
     if (h->fence_event) xs_set_fence_callback(h->host_fence, h->fence_val, h, xs_sched_fence_completed, FALSE);
     if (h->host_fence) ID3D12Fence_Release(h->host_fence);
     if (h->guest_fence) IUnknown_Release((IUnknown *)h->guest_fence);
+    if (h->present_src) IUnknown_Release((IUnknown *)h->present_src);
     HeapFree(GetProcessHeap(), 0, h);
 }
 
@@ -2586,6 +2593,12 @@ static void xs_cq_held_pop(struct xs_cmd_queue *q)
 {
     struct xs_held *h = xs_cq_held_unlink_head(q);
     if (!h) return;
+    if (h->kind == XS_HELD_PRESENT)
+    {
+        InterlockedDecrement(&q->held_present_count);
+        __atomic_store_n(&q->present_done_seq, h->present_seq, __ATOMIC_RELEASE);
+        if (q->present_done_event) SetEvent(q->present_done_event);
+    }
     InterlockedDecrement(&q->dev->sched_held);
     xs_held_free(q->dev, h);
 }
@@ -2708,6 +2721,8 @@ static ULONGLONG xs_effective_coalesce_ms(const struct xs_device *dev, ULONGLONG
     return base_ms;
 }
 
+static void xs_cq_exec_present_from_sched(struct xs_cmd_queue *q, struct xs_held *h);
+
 /* Send what can go. presenting: the queue that presents now (its line and everything held for a whole frame is
  * sent whatever its waits say), NULL otherwise. force_all: empty every line. flush_deferred: clear deferred flags
  * across all queues before pumping so a single sync serves them.
@@ -2743,8 +2758,26 @@ static void xs_sched_pump(struct xs_device *dev, int force_all, struct xs_cmd_qu
                 : (LONG)ARRAY_SIZE(dev->epoch_queues);
         LONG order[ARRAY_SIZE(dev->epoch_queues)];
         UINT64 ready_seq = 0;
+        struct xs_cmd_queue *eff_presenting = presenting;
         now = GetTickCount64();
         progress = false;
+        /* If any queue has a queued XS_HELD_PRESENT, flush all work enqueued up to it
+         * immediately (no coalesce wait) and treat that queue as presenting for wait release. */
+        for (oi = 0; oi < nq; ++oi)
+        {
+            struct xs_cmd_queue *q = dev->epoch_queues[oi];
+            if (q && ReadAcquire(&q->held_present_count) > 0)
+            {
+                struct xs_held *hp;
+                if (!eff_presenting) eff_presenting = q;
+                for (hp = q->held_head; hp; hp = hp->next)
+                    if (hp->kind == XS_HELD_PRESENT)
+                    {
+                        if (hp->enq_seq > ready_seq) ready_seq = hp->enq_seq;
+                        break;
+                    }
+            }
+        }
         /* If any queue has a ready (un-deferred or coalesce-expired) head piece,
          * clear deferred on earlier-enqueued pieces across all queues and pump in
          * ascending enq_seq order so earlier async compute producers submit before
@@ -2754,9 +2787,10 @@ static void xs_sched_pump(struct xs_device *dev, int force_all, struct xs_cmd_qu
             struct xs_cmd_queue *q = dev->epoch_queues[oi];
             struct xs_held *h = q ? q->held_head : NULL;
             if (!h) continue;
-            if ((h->kind == XS_HELD_PART && (!h->deferred || force_all || presenting
+            if ((h->kind == XS_HELD_PART && (!h->deferred || force_all || eff_presenting
                         || (now >= h->since_ms && now - h->since_ms >= coalesce_ms)))
-                    || (h->kind == XS_HELD_FENCE_WAIT && h->host_fence && !xs_sched_fence_ready(dev, h)))
+                    || (h->kind == XS_HELD_FENCE_WAIT && h->host_fence && !xs_sched_fence_ready(dev, h))
+                    || h->kind == XS_HELD_PRESENT)
                 if (h->enq_seq > ready_seq) ready_seq = h->enq_seq;
         }
         if (ready_seq)
@@ -2802,11 +2836,28 @@ static void xs_sched_pump(struct xs_device *dev, int force_all, struct xs_cmd_qu
                 bool direct = q->m_Type == D3D12_COMMAND_LIST_TYPE_DIRECT, sync, reuse_ok;
                 bool plain = coalesce_ms && dev->sparse
                         && ReadAcquire(&dev->sparse_legacy_watch_intervals) >= MIN_FRAGMENTED_WATCH_INTERVALS;
-                bool forced_present = force_all || (allow_force_present && presenting && (q == presenting
+                bool forced_present = force_all || (allow_force_present && eff_presenting && (q == eff_presenting
                         || h->since_frame + 1 < dev->dbg_present_count));
                 bool forced_age = !forced_present && now >= h->since_ms && now - h->since_ms >= max_ms;
                 bool batch_has_dw = false;
 
+                if (h->kind == XS_HELD_PRESENT)
+                {
+                    struct xs_held *ph = xs_cq_held_unlink_head(q);
+                    watch_queue = NULL;
+                    q->submitting = true;
+                    LeaveCriticalSection(&dev->sched_lock);
+                    xs_cq_exec_present_from_sched(q, ph);
+                    xs_held_free(dev, ph);
+                    EnterCriticalSection(&dev->sched_lock);
+                    now = GetTickCount64();
+                    q->submitting = false;
+                    InterlockedDecrement(&q->held_present_count);
+                    InterlockedDecrement(&dev->sched_held);
+                    allow_force_present = force_all != 0;
+                    progress = true;
+                    break; /* re-evaluate cross-queue order for the next frame */
+                }
                 if (h->kind == XS_HELD_SIGNAL)
                 {
                     watch_queue = NULL;
@@ -2951,7 +3002,7 @@ static void xs_sched_pump(struct xs_device *dev, int force_all, struct xs_cmd_qu
         }
         if (!presenting && !force_all && ReadAcquire(&dev->present_waiting) > 0)
             break;
-        if (!progress && presenting && !allow_force_present)
+        if (!progress && eff_presenting && !allow_force_present)
         {
             allow_force_present = true;
             progress = true;
@@ -2992,6 +3043,7 @@ static DWORD xs_sched_timeout_locked(struct xs_device *dev)
         ULONGLONG elapsed;
 
         if (!q || !q->held_head) continue;
+        if (q->held_head->kind == XS_HELD_PRESENT || ReadAcquire(&q->held_present_count) > 0) return 0;
         elapsed = now >= q->held_head->since_ms ? now - q->held_head->since_ms : 0;
         if (q->held_head->kind == XS_HELD_PART && q->held_head->deferred && coalesce_ms)
         {
@@ -4319,6 +4371,78 @@ static UINT xs_max_inflight(void)
     return (UINT)val;
 }
 
+static void xs_cq_exec_present_from_sched(struct xs_cmd_queue *q, struct xs_held *h)
+{
+    struct xs_resource *src = h->present_src;
+    UINT bb_idx;
+    struct xs_present_slot *slot;
+    ID3D12Resource *bb;
+
+    if (q->dev->async_compute_host_queue && q->dev->cmp_sync_fence && q->dev->cmp_sync_val && q->host_queue)
+        ID3D12CommandQueue_Wait(q->host_queue, q->dev->cmp_sync_fence, q->dev->cmp_sync_val);
+
+    EnterCriticalSection(&q->sc_lock);
+    if (q->swapchain && src && src->host_res && q->sc_width == h->present_w
+            && q->sc_height == h->present_h && q->sc_format == h->present_fmt)
+    {
+        bb_idx = IDXGISwapChain3_GetCurrentBackBufferIndex(q->swapchain);
+        if (bb_idx < ARRAY_SIZE(q->present_slots))
+        {
+            slot = &q->present_slots[bb_idx];
+            if (slot->buffer || SUCCEEDED(IDXGISwapChain3_GetBuffer(q->swapchain, bb_idx,
+                    &IID_ID3D12Resource, (void **)&slot->buffer)))
+            {
+                bb = slot->buffer;
+                if (begin_present_copy_locked(q, slot)
+                        && record_present_copy_locked(q, bb_idx, bb, src, h->present_fmt, false))
+                {
+                    ID3D12CommandList *cl_ptr = (ID3D12CommandList *)q->present_cl;
+                    LONG64 swap_t0;
+
+                    ID3D12CommandQueue_ExecuteCommandLists(xs_dlssg_queue_for_present(q), 1, &cl_ptr);
+                    swap_t0 = xs_ft_now();
+                    IDXGISwapChain3_Present(q->swapchain, h->present_sync, 0);
+                    mark_present_source_locked(q, slot, src);
+                    xs_ft_add(XS_FT_PRESENT_SWAP, swap_t0);
+                    AcquireSRWLockExclusive(&q->dev->dump_present_lock);
+                    q->dev->present_queue = q;
+                    ReleaseSRWLockExclusive(&q->dev->dump_present_lock);
+                }
+            }
+        }
+    }
+    LeaveCriticalSection(&q->sc_lock);
+    __atomic_store_n(&q->present_done_seq, h->present_seq, __ATOMIC_RELEASE);
+    if (q->present_done_event) SetEvent(q->present_done_event);
+}
+
+static bool xs_async_present_enabled(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = XS_GETENV("XS_ASYNC_PRESENT");
+        on = (e && !strcmp(e, "0")) ? 0 : 1;
+    }
+    return on != 0;
+}
+
+static void xs_cq_wait_async_present(struct xs_cmd_queue *q, LONG64 target_seq)
+{
+    LONG64 ft0 = xs_ft_now();
+    bool waited = false;
+
+    while (__atomic_load_n(&q->present_done_seq, __ATOMIC_ACQUIRE) < target_seq)
+    {
+        waited = true;
+        if (q->present_done_event)
+            WaitForSingleObject(q->present_done_event, 50);
+        else
+            Sleep(1);
+    }
+    if (waited) xs_ft_add(XS_FT_PRESENT_PUMP, ft0);
+}
+
 static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
         const D3D12XBOX_PRESENT_PLANE_PARAMETERS *planes, const D3D12XBOX_PRESENT_PARAMETERS *params)
 {
@@ -4333,7 +4457,7 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
     ID3D12Resource *bb;
     UINT sync_interval;
     UINT64 presented_val = 0;
-    bool direct_present;
+    bool direct_present, can_async = false;
     HRESULT hr = S_OK;
 
     q->present_count++;
@@ -4344,6 +4468,86 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
         if (q->present_count == 760) xs_desc_audit_heap_usage(q->dev);
         q->overlay_drops = xs_device_on_frame_present(q->dev);
     }
+
+    if (plane_count && planes && planes[0].ResourceCount && planes[0].ppResources)
+        src = planes[0].ppResources[0];
+    if (src && src->host_res && q->dev && q->dev->sched_thread && xs_async_present_enabled()
+            && !xs_dlssg_is_active(q->dev) && !q->dev->dump_collect
+            && !XS_GETENV("XS_DUMP_TARGETS") && !XS_GETENV("XS_DUMP_FRAME"))
+    {
+        w = (UINT32)(src->desc.Width ? src->desc.Width : 1280);
+        h = src->desc.Height ? src->desc.Height : 720;
+        sc_fmt = pick_swapchain_format(src->desc.Format);
+        direct_option = XS_GETENV("XS_DIRECT_PRESENT");
+        direct_present = (!direct_option || strcmp(direct_option, "0")) && sc_fmt == DXGI_FORMAT_R8G8B8A8_UNORM
+                && !xs_pso_overlay_enabled() && !xs_hud_enabled();
+        if (!direct_present && q->swapchain && q->sc_width == w && q->sc_height == h && q->sc_format == sc_fmt)
+            can_async = true;
+    }
+
+    if (can_async)
+    {
+        struct xs_held *ph;
+        LONG64 seq;
+        UINT max_inflight = xs_max_inflight();
+        UINT64 pfv;
+
+        sync_option = XS_GETENV("XS_PRESENT_SYNC");
+        sync_interval = sync_option ? atoi(sync_option) : 1;
+        if (q->dev->in_3d_world || (q->present_count % 100ull) == 0ull)
+            WARN("PRESENT_HB f=%I64u in3d=%ld (%ux%u fmt=%u)\n",
+                    q->present_count, (long)q->dev->in_3d_world, w, h, (UINT)src->desc.Format);
+        if ((q->present_count % 50ull) == 0ull) xs_dbg_alloc_dump();
+
+        if (!q->present_done_event)
+            q->present_done_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+        /* Keep at most 1 queued present ahead of 034c so Frame N+1 recording overlaps
+         * Frame N's tail uploads + swapchain present without reusing swapchain RTs early. */
+        if (q->present_enq_seq > 0)
+            xs_cq_wait_async_present(q, q->present_enq_seq);
+        pfv = __atomic_load_n(&q->present_fence_val, __ATOMIC_ACQUIRE);
+        if (max_inflight && pfv > max_inflight)
+            wait_queue_fence(q->present_fence, pfv - max_inflight, q->present_event);
+
+        ph = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*ph));
+        if (ph)
+        {
+            LONG qi, nq;
+            struct xs_held *it;
+
+            seq = ++q->present_enq_seq;
+            ph->kind = XS_HELD_PRESENT;
+            ph->present_src = src;
+            IUnknown_AddRef((IUnknown *)src);
+            ph->present_w = w;
+            ph->present_h = h;
+            ph->present_fmt = sc_fmt;
+            ph->present_sync = sync_interval;
+            ph->present_seq = seq;
+
+            EnterCriticalSection(&q->dev->sched_lock);
+            xs_cq_held_append(q, ph);
+            InterlockedIncrement(&q->held_present_count);
+            nq = q->dev->epoch_queue_count < (LONG)ARRAY_SIZE(q->dev->epoch_queues)
+                    ? q->dev->epoch_queue_count : (LONG)ARRAY_SIZE(q->dev->epoch_queues);
+            for (qi = 0; qi < nq; ++qi)
+                if (q->dev->epoch_queues[qi])
+                    for (it = q->dev->epoch_queues[qi]->held_head; it && it->enq_seq <= ph->enq_seq; it = it->next)
+                        if (it->kind == XS_HELD_PART) it->deferred = false;
+            LeaveCriticalSection(&q->dev->sched_lock);
+            SetEvent(q->dev->sched_event);
+
+            /* Run housekeeping AFTER waking 034c so 034c pumps tail uploads in parallel! */
+            xs_device_sweep_host_copies(q->dev);
+            xs_device_drain_texture_events(q->dev);
+            xs_device_drain_retired_resources(q->dev, false);
+            return S_OK;
+        }
+    }
+
+    if (q->present_enq_seq > 0)
+        xs_cq_wait_async_present(q, q->present_enq_seq);
+
     if (q->dev && ReadAcquire(&q->dev->sched_held))
     {
         LONG64 pump_t0 = xs_ft_now();

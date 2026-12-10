@@ -6898,7 +6898,7 @@ static void xs_cl_wait_value(struct xs_cmd_list *cl, UINT64 va, UINT func, UINT6
          * shared host queue (xs_wait_in_flight). Submission order alone does not finish that work or make its
          * writes visible, while the console wait does both, so the piece starts with a full dependency on all
          * earlier work. XS_WAIT_BARRIER=0 leaves it out. */
-        static HRESULT (CDECL *full_barrier)(ID3D12GraphicsCommandList *);
+        static HRESULT (CDECL *wait_barrier)(ID3D12GraphicsCommandList *);
         static LONG resolved;
         if (!resolved)
         {
@@ -6906,12 +6906,21 @@ static void xs_cl_wait_value(struct xs_cmd_list *cl, UINT64 va, UINT func, UINT6
             HMODULE backend = GetModuleHandleW(L"wined3d.dll");
 
             if ((!option || strcmp(option, "0")) && backend)
-                full_barrier = (void *)GetProcAddress(backend, "vkd3d_full_memory_barrier");
+            {
+                if (option && !strcmp(option, "full"))
+                    wait_barrier = (void *)GetProcAddress(backend, "vkd3d_full_memory_barrier");
+                else
+                {
+                    wait_barrier = (void *)GetProcAddress(backend, "vkd3d_wait_memory_barrier");
+                    if (!wait_barrier)
+                        wait_barrier = (void *)GetProcAddress(backend, "vkd3d_full_memory_barrier");
+                }
+            }
             InterlockedExchange(&resolved, 1);
         }
-        if (full_barrier && !cl->part_wait_barrier)
+        if (wait_barrier && !cl->part_wait_barrier)
         {
-            full_barrier((ID3D12GraphicsCommandList *)cl->host_cl);
+            wait_barrier((ID3D12GraphicsCommandList *)cl->host_cl);
             cl->part_wait_barrier = true;
         }
     }

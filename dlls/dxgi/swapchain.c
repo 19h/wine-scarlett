@@ -2257,7 +2257,23 @@ static HRESULT d3d12_swapchain_set_sync_interval(struct d3d12_swapchain *swapcha
     switch (sync_interval)
     {
         case 0:
-            present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+            if (swapchain->present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR
+                    || swapchain->present_mode == VK_PRESENT_MODE_MAILBOX_KHR)
+                return S_OK;
+            if (d3d12_swapchain_is_present_mode_supported(swapchain, VK_PRESENT_MODE_IMMEDIATE_KHR))
+                present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+            else if (d3d12_swapchain_is_present_mode_supported(swapchain, VK_PRESENT_MODE_MAILBOX_KHR))
+                present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
+            else
+            {
+                static BOOL warned;
+                if (!warned)
+                {
+                    FIXME("Vulkan present modes IMMEDIATE and MAILBOX are not supported; falling back to FIFO.\n");
+                    warned = TRUE;
+                }
+                present_mode = VK_PRESENT_MODE_FIFO_KHR;
+            }
             break;
         default:
             FIXME("Unsupported sync interval %u.\n", sync_interval);
@@ -2410,7 +2426,7 @@ static HRESULT d3d12_swapchain_present(struct d3d12_swapchain *swapchain,
         return DXGI_ERROR_INVALID_CALL;
     }
 
-    if (flags & ~DXGI_PRESENT_TEST)
+    if (flags & ~(DXGI_PRESENT_TEST | DXGI_PRESENT_ALLOW_TEARING))
         FIXME("Unimplemented flags %#x.\n", flags);
     if (flags & DXGI_PRESENT_TEST)
     {

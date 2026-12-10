@@ -974,7 +974,7 @@ static UINT32 xs_desc_install_twin_locked(struct xs_device *dev, struct xs_desc_
 static void xs_desc_init_wide_buffer_srv(const struct xs_device *dev, ID3D12Resource *resource, UINT64 offset,
         UINT64 bytes, UINT32 stride, UINT32 mapping, struct xs_typed_view *view, UINT8 *type)
 {
-    if (dev->create_wide_buffer_srv && stride <= 0x3fff
+    if (dev->create_wide_buffer_srv && stride && !(stride & 15) && stride <= 0x3fff
             && !(offset & 15) && bytes >= 16 && bytes / 16 <= UINT_MAX
             && (!dev->wide_buffer_robust_reads || !(bytes & 15))
             && mapping == D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING)
@@ -1115,15 +1115,9 @@ static bool xs_create_staged_buf_srv(struct xs_desc_heap *heap, UINT32 idx, UINT
             xs_desc_init_wide_buffer_srv(dev, backing, staged_off, byte_len, stride, comp_map, out_view, out_tclass);
         /* Transient snapshots turn over at submission rate. Keep a single
          * exact publication for those slots while legacy loads need it. */
-        else if (backing != dev->transient_buf)
-        {
-            if (!res->sparse)
-                xs_desc_init_raw_window(heap, backing, staged_off, byte_len, buf_flags,
-                        sdesc.Shader4ComponentMapping, out_view, out_tclass);
-            if (*out_tclass == XS_TCLASS_RAW)
-                xs_desc_init_wide_buffer_srv(dev, backing, staged_off, byte_len, 0,
-                        sdesc.Shader4ComponentMapping, out_view, out_tclass);
-        }
+        else if (backing != dev->transient_buf && (!res || !res->sparse))
+            xs_desc_init_raw_window(heap, backing, staged_off, byte_len, buf_flags,
+                    sdesc.Shader4ComponentMapping, out_view, out_tclass);
     }
     return true;
 }
@@ -2249,9 +2243,10 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
         UINT32 src_hid = dw[1], src_idx = dw[2], src_gen = dw[3];
         struct xs_desc_entry *de = &dst_heap->entries[idx];
         bool paged = dst_heap->ring_pt && idx >= XS_DESC_RING_BASE;
+        bool same_tok;
 
         if (xs_desc_texture_pending_matches(dst_heap, idx, src_hid, src_idx, src_gen)) return;
-        bool same_tok = (!folded && !paged && de->mirrored_src_heap_id == src_hid && de->mirrored_src_idx == src_idx
+        same_tok = (!folded && !paged && de->mirrored_src_heap_id == src_hid && de->mirrored_src_idx == src_idx
                 && de->mirrored_src_gen == src_gen);
 
         if (same_tok)

@@ -1584,6 +1584,8 @@ struct xs_host_list
     UINT32 *pages;
     UINT32 page_count, page_cap;
     UINT64 page_frame;
+    INT8 dlssg_mv_slot; /* XS_DLSSG: mv_pool index recorded on this piece, or -1 */
+    INT8 dlssg_hl_slot; /* XS_DLSSG: hl_pool index recorded on this piece, or -1 */
 };
 bool xs_submit_page_refresh_enabled(void);
 void xs_note_table_pages(struct xs_host_list *recording, struct xs_desc_heap *h, UINT32 first, UINT32 count);
@@ -2302,6 +2304,8 @@ bool xs_dlssg_upgrade_factory(struct xs_device *dev, IDXGIFactory4 **factory);
 void xs_dlssg_classify_pso(struct xs_pso *p);
 void xs_dlssg_on_mv_dispatch(struct xs_cmd_list *cl);
 void xs_dlssg_on_hudless_draw(struct xs_cmd_list *cl);
+void xs_dlssg_on_recording_submitted(struct xs_device *dev, struct xs_host_list *rec);
+void xs_dlssg_on_recording_reset(struct xs_device *dev, struct xs_host_list *rec);
 void xs_dlssg_pre_present(struct xs_cmd_queue *q, ID3D12GraphicsCommandList *present_cl,
         UINT32 color_w, UINT32 color_h, DXGI_FORMAT color_fmt);
 void xs_dlssg_before_swapchain_present(struct xs_cmd_queue *q);

@@ -6761,8 +6761,7 @@ static UINT32 ensure_wide_buffer_srv_fb(struct spv_ctx *c, bool non_uniform, boo
     slot = alloc_id(c); elem = alloc_id(c); row_offset = alloc_id(c); meta = alloc_id(c);
     spv_op(&c->sec_body, SpvOpFunction, 5);
     spv_put(&c->sec_body, return_type); spv_put(&c->sec_body, fn);
-    spv_put(&c->sec_body, c->opt_inline_helpers ? SpvFunctionControlMaskNone : SpvFunctionControlDontInlineMask);
-    spv_put(&c->sec_body, fn_type);
+    spv_put(&c->sec_body, SpvFunctionControlDontInlineMask); spv_put(&c->sec_body, fn_type);
     spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, slot);
     spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, elem);
     spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, row_offset);
@@ -6995,8 +6994,7 @@ static UINT32 ensure_wide_buffer_srv_byte_fb(struct spv_ctx *c, bool non_uniform
     slot = alloc_id(c); byte_off = alloc_id(c); meta = alloc_id(c);
     spv_op(&c->sec_body, SpvOpFunction, 5);
     spv_put(&c->sec_body, return_type); spv_put(&c->sec_body, fn);
-    spv_put(&c->sec_body, c->opt_inline_helpers ? SpvFunctionControlMaskNone : SpvFunctionControlDontInlineMask);
-    spv_put(&c->sec_body, fn_type);
+    spv_put(&c->sec_body, SpvFunctionControlDontInlineMask); spv_put(&c->sec_body, fn_type);
     spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, slot);
     spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, byte_off);
     spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, meta);
@@ -17891,7 +17889,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
     c->opt_inline_wide_srv    = xs_spv_feature_on("XS_SPV_INLINE_WIDE_SRV") && (num_insts <= 16384u);
     {
         const char *wb = XS_GETENV("XS_SPV_WIDE_BYTE_SRV");
-        c->opt_wide_byte_srv = (num_insts <= 16384u) ? (wb ? atoi(wb) : 1) : 0;
+        c->opt_wide_byte_srv = (wb && num_insts <= 16384u) ? atoi(wb) : 0;
     }
     {
         const char *oh = XS_GETENV("XS_SPV_OUTLINE_HEAP_IDX");

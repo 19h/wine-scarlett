@@ -641,6 +641,8 @@ NTSTATUS WINAPI NtNotifyChangeMultipleKeys( HANDLE key, ULONG count, OBJECT_ATTR
         if (ret) return ret;
     }
 
+    if (event) fast_sync_demote( event );
+
     SERVER_START_REQ( set_registry_notification )
     {
         req->hkey    = wine_server_obj_handle( key );

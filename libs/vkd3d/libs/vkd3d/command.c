@@ -3477,6 +3477,11 @@ static bool vk_write_descriptor_set_from_d3d12_desc(VkWriteDescriptorSet *vk_des
              * See d3d12_root_signature_init(). For unbounded ranges the
              * descriptors exist in two consecutive sets, otherwise they occur
              * as consecutive ranges within a set. */
+            if (vk_descriptor_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+            {
+                vk_descriptor_write->pBufferInfo = &u.cb_desc->vk_cbv_info;
+                break;
+            }
             if (vk_descriptor_type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
                     || vk_descriptor_type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
             {
@@ -3561,7 +3566,8 @@ static void d3d12_command_list_update_descriptor_table(struct d3d12_command_list
             union d3d12_desc_object u = descriptor->s.u;
             VkBufferView vk_counter_view;
 
-            vk_counter_view = (u.header && u.header->magic == VKD3D_DESCRIPTOR_MAGIC_UAV)
+            vk_counter_view = (u.header && u.header->magic == VKD3D_DESCRIPTOR_MAGIC_UAV
+                    && u.header->vk_descriptor_type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
                     ? u.view->v.vk_counter_view : VK_NULL_HANDLE;
 
             /* Track UAV counters. */
@@ -3618,10 +3624,12 @@ static bool vk_write_descriptor_set_from_root_descriptor(VkWriteDescriptorSet *v
             vk_descriptor_write->descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
             break;
         case D3D12_ROOT_PARAMETER_TYPE_SRV:
-            vk_descriptor_write->descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+            vk_descriptor_write->descriptorType = vk_buffer_info
+                    ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
             break;
         case D3D12_ROOT_PARAMETER_TYPE_UAV:
-            vk_descriptor_write->descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+            vk_descriptor_write->descriptorType = vk_buffer_info
+                    ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
             break;
         default:
             ERR("Invalid root descriptor %#x.\n", root_parameter->parameter_type);
@@ -3670,7 +3678,10 @@ static void d3d12_command_list_update_push_descriptors(struct d3d12_command_list
         root_parameter = root_signature_get_root_descriptor(root_signature, i);
         push_descriptor = &bindings->push_descriptors[i];
 
-        if (root_parameter->parameter_type == D3D12_ROOT_PARAMETER_TYPE_CBV)
+        if (root_parameter->parameter_type == D3D12_ROOT_PARAMETER_TYPE_CBV
+                || ((root_parameter->parameter_type == D3D12_ROOT_PARAMETER_TYPE_SRV
+                        || root_parameter->parameter_type == D3D12_ROOT_PARAMETER_TYPE_UAV)
+                    && root_signature->ssbo_root_srv))
         {
             vk_buffer_view = NULL;
             vk_buffer_info = &buffer_infos[descriptor_count];
@@ -3912,7 +3923,8 @@ static void d3d12_command_list_bind_descriptor_heap(struct d3d12_command_list *l
         bindings->sampler_heap_id = heap->serial_id;
     }
 
-    vkd3d_mutex_lock(&heap->vk_sets_mutex);
+    if (!list->device->vk_info.EXT_descriptor_indexing)
+        vkd3d_mutex_lock(&heap->vk_sets_mutex);
 
     for (set = 0; set < ARRAY_SIZE(heap->vk_descriptor_sets); ++set)
     {
@@ -3926,7 +3938,8 @@ static void d3d12_command_list_bind_descriptor_heap(struct d3d12_command_list *l
                 rs->vk_set_count + set, 1, &vk_descriptor_set, 0, NULL));
     }
 
-    vkd3d_mutex_unlock(&heap->vk_sets_mutex);
+    if (!list->device->vk_info.EXT_descriptor_indexing)
+        vkd3d_mutex_unlock(&heap->vk_sets_mutex);
 }
 
 static void d3d12_command_list_update_heap_descriptors(struct d3d12_command_list *list,
@@ -6525,6 +6538,24 @@ static bool d3d12_command_allocator_get_root_buffer_view(struct d3d12_command_al
 {
     struct vkd3d_raw_buffer_view view;
 
+    if (address)
+    {
+        static int on = -1;
+        static long long r_srv, r_srv_un16, r_uav;
+        if (on < 0) { const char *e = getenv("XS_BV_PROF"); on = (e && e[0] == '1') ? 1 : 0; }
+        if (on)
+        {
+            if (type == D3D12_ROOT_PARAMETER_TYPE_SRV)
+            {
+                long long v = __atomic_add_fetch(&r_srv, 1, __ATOMIC_RELAXED);
+                if (address & 15) __atomic_add_fetch(&r_srv_un16, 1, __ATOMIC_RELAXED);
+                if ((v & 0x3ffff) == 0)
+                    ERR("ROOT_BV_PROF srv=%lld un16=%lld uav=%lld\n", r_srv, r_srv_un16, r_uav);
+            }
+            else if (type == D3D12_ROOT_PARAMETER_TYPE_UAV)
+                __atomic_add_fetch(&r_uav, 1, __ATOMIC_RELAXED);
+        }
+    }
     vkd3d_get_raw_buffer_view(allocator->device, address, type, &view);
     return d3d12_command_allocator_get_raw_buffer_view(allocator, &view, handle);
 }
@@ -6716,6 +6747,72 @@ static void d3d12_command_list_set_root_descriptor(struct d3d12_command_list *li
 
     root_parameter = root_signature_get_root_descriptor(root_signature, index);
     VKD3D_ASSERT(root_parameter->parameter_type != D3D12_ROOT_PARAMETER_TYPE_CBV);
+
+    if ((root_parameter->parameter_type == D3D12_ROOT_PARAMETER_TYPE_SRV
+                || root_parameter->parameter_type == D3D12_ROOT_PARAMETER_TYPE_UAV)
+            && root_signature->ssbo_root_srv)
+    {
+        bool is_uav = (root_parameter->parameter_type == D3D12_ROOT_PARAMETER_TYPE_UAV);
+        struct VkDescriptorBufferInfo buffer_info;
+        struct d3d12_resource *resource = gpu_address ? vkd3d_gpu_va_allocator_dereference(
+                &list->device->gpu_va_allocator, gpu_address) : NULL;
+
+        if (resource)
+        {
+            VkDeviceSize offset = gpu_address - resource->gpu_address;
+            VkDeviceSize remaining = resource->desc.Width > offset ? resource->desc.Width - offset : 0;
+
+            if (remaining >= 4)
+            {
+                buffer_info.buffer = resource->u.vk_buffer;
+                buffer_info.offset = resource->buffer_offset + offset;
+                buffer_info.range = min(remaining, vk_info->device_limits.maxStorageBufferRange);
+                if (buffer_info.offset & 15)
+                {
+                    static unsigned int logged;
+                    if (logged++ < 8)
+                        ERR("Unaligned SSBO root %s offset %#"PRIx64" (va %#"PRIx64").\n",
+                                is_uav ? "UAV" : "SRV", buffer_info.offset, gpu_address);
+                    buffer_info.offset &= ~(VkDeviceSize)15;
+                }
+            }
+            else
+            {
+                buffer_info.buffer = (!is_uav && vk_info->EXT_robustness2)
+                        ? VK_NULL_HANDLE : list->device->null_resources.vk_storage_buffer;
+                buffer_info.offset = 0;
+                buffer_info.range = VK_WHOLE_SIZE;
+            }
+        }
+        else
+        {
+            buffer_info.buffer = (!is_uav && vk_info->EXT_robustness2)
+                    ? VK_NULL_HANDLE : list->device->null_resources.vk_storage_buffer;
+            buffer_info.offset = 0;
+            buffer_info.range = VK_WHOLE_SIZE;
+        }
+
+        if (vk_info->KHR_push_descriptor)
+        {
+            vk_write_descriptor_set_from_root_descriptor(&descriptor_write, root_parameter, NULL, NULL, &buffer_info);
+            VK_CALL(vkCmdPushDescriptorSetKHR(list->vk_command_buffer, bindings->vk_bind_point,
+                    root_signature->vk_pipeline_layout, 0, 1, &descriptor_write));
+        }
+        else
+        {
+            d3d12_command_list_prepare_descriptors(list, bind_point);
+            vk_write_descriptor_set_from_root_descriptor(&descriptor_write,
+                    root_parameter, bindings->descriptor_sets, NULL, &buffer_info);
+            VK_CALL(vkUpdateDescriptorSets(vk_device, 1, &descriptor_write, 0, NULL));
+
+            VKD3D_ASSERT(index < ARRAY_SIZE(bindings->push_descriptors));
+            bindings->push_descriptors[index].u.cbv.vk_buffer = buffer_info.buffer;
+            bindings->push_descriptors[index].u.cbv.offset = buffer_info.offset;
+            bindings->push_descriptor_dirty_mask |= 1u << index;
+            bindings->push_descriptor_active_mask |= 1u << index;
+        }
+        return;
+    }
 
     if (!d3d12_command_allocator_get_root_buffer_view(list->allocator, gpu_address,
             root_parameter->parameter_type, &vk_buffer_view))
@@ -7639,6 +7736,24 @@ static void STDMETHODCALLTYPE d3d12_command_list_ClearUnorderedAccessViewUint(ID
             iface, debug_gpu_handle(gpu_handle), debug_cpu_handle(cpu_handle), resource, values, rect_count, rects);
 
     resource_impl = unsafe_impl_from_ID3D12Resource(resource);
+    {
+        struct d3d12_desc *d = d3d12_desc_from_cpu_handle(cpu_handle);
+        if (d->s.u.header && d->s.u.header->vk_descriptor_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        {
+            const struct vkd3d_cbuffer_desc *cb = d->s.u.cb_desc;
+            const VkDescriptorBufferInfo *bi = &cb->vk_cbv_info;
+            const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+            VkDeviceSize off = bi->offset + cb->ssbo_pad;
+            VkDeviceSize len = (bi->range != VK_WHOLE_SIZE && bi->range > cb->ssbo_pad)
+                    ? ((bi->range - cb->ssbo_pad) & ~(VkDeviceSize)3) : 0;
+            if (bi->buffer != VK_NULL_HANDLE && bi->buffer != device->null_resources.vk_storage_buffer && len >= 4)
+            {
+                d3d12_command_list_end_current_render_pass(list);
+                VK_CALL(vkCmdFillBuffer(list->vk_command_buffer, bi->buffer, off, len, values[0]));
+            }
+            return;
+        }
+    }
     if (!(descriptor = d3d12_desc_from_cpu_handle(cpu_handle)->s.u.view))
         return;
     view = &descriptor->v;
@@ -7675,6 +7790,26 @@ static void STDMETHODCALLTYPE d3d12_command_list_ClearUnorderedAccessViewFloat(I
             iface, debug_gpu_handle(gpu_handle), debug_cpu_handle(cpu_handle), resource, values, rect_count, rects);
 
     resource_impl = unsafe_impl_from_ID3D12Resource(resource);
+    {
+        struct d3d12_desc *d = d3d12_desc_from_cpu_handle(cpu_handle);
+        if (d->s.u.header && d->s.u.header->vk_descriptor_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        {
+            const struct vkd3d_cbuffer_desc *cb = d->s.u.cb_desc;
+            const VkDescriptorBufferInfo *bi = &cb->vk_cbv_info;
+            const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+            VkDeviceSize off = bi->offset + cb->ssbo_pad;
+            VkDeviceSize len = (bi->range != VK_WHOLE_SIZE && bi->range > cb->ssbo_pad)
+                    ? ((bi->range - cb->ssbo_pad) & ~(VkDeviceSize)3) : 0;
+            if (bi->buffer != VK_NULL_HANDLE && bi->buffer != device->null_resources.vk_storage_buffer && len >= 4)
+            {
+                uint32_t fill_u32;
+                memcpy(&fill_u32, &values[0], sizeof(fill_u32));
+                d3d12_command_list_end_current_render_pass(list);
+                VK_CALL(vkCmdFillBuffer(list->vk_command_buffer, bi->buffer, off, len, fill_u32));
+            }
+            return;
+        }
+    }
     if (!(descriptor = d3d12_desc_from_cpu_handle(cpu_handle)->s.u.view))
         return;
     view = &descriptor->v;
@@ -7755,17 +7890,36 @@ static void STDMETHODCALLTYPE d3d12_command_list_EndQuery(ID3D12GraphicsCommandL
 
     vk_procs = &list->device->vk_procs;
 
-    d3d12_command_list_end_current_render_pass(list);
-
-    d3d12_query_heap_mark_result_as_available(query_heap, index);
-
     if (type == D3D12_QUERY_TYPE_TIMESTAMP)
     {
+        static int no_rp_split = -1;
+        if (no_rp_split < 0)
+        {
+            const char *e = getenv("XS_TS_NO_RP_SPLIT");
+            no_rp_split = (e && atoi(e) > 0) ? 1 : 0;
+        }
+        d3d12_query_heap_mark_result_as_available(query_heap, index);
+        if (no_rp_split)
+        {
+            if (index == 0)
+            {
+                d3d12_command_list_end_current_render_pass(list);
+                VK_CALL(vkCmdResetQueryPool(list->vk_command_buffer, query_heap->vk_query_pool, 0, query_heap->count));
+            }
+            VK_CALL(vkCmdWriteTimestamp(list->vk_command_buffer,
+                    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, query_heap->vk_query_pool, index));
+            return;
+        }
+        d3d12_command_list_end_current_render_pass(list);
         VK_CALL(vkCmdResetQueryPool(list->vk_command_buffer, query_heap->vk_query_pool, index, 1));
         VK_CALL(vkCmdWriteTimestamp(list->vk_command_buffer,
                 VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, query_heap->vk_query_pool, index));
         return;
     }
+
+    d3d12_command_list_end_current_render_pass(list);
+
+    d3d12_query_heap_mark_result_as_available(query_heap, index);
 
     if (D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 <= type && type <= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3)
     {
@@ -8535,9 +8689,15 @@ static VkPipelineStageFlags vk_stage_from_d3d12_barrier_sync(UINT32 sync,
     }
     if (qflags & VK_QUEUE_COMPUTE_BIT)
     {
+        static int s_indirect_clamp = -1;
+        if (s_indirect_clamp < 0)
+        {
+            const char *e = getenv("XS_INDIRECT_CLAMP");
+            s_indirect_clamp = (e && e[0] && e[0] != '0') ? 1 : 0;
+        }
         if (sync & (0x80u | 0x100u | 0x1000u | 0x2000u | 0x800000u))
             stages |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-        if (sync & 0x800u) /* EXECUTE_INDIRECT: widen for compute indirect clamp */
+        if ((sync & 0x800u) && s_indirect_clamp) /* EXECUTE_INDIRECT: widen only when compute indirect clamp is active */
             stages |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     }
     if (sync & (0x200u | 0x400u | 0x800000u)) /* COPY | RESOLVE | CLEAR_UAV */
@@ -8704,6 +8864,28 @@ HRESULT vkd3d_enhanced_barrier(ID3D12GraphicsCommandList *iface,
     VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, src_stage, dst_stage, 0,
             has_mem ? 1 : 0, has_mem ? &mem_barrier : NULL,
             0, NULL, out_imgs, out_imgs ? img_barriers : NULL));
+    if (has_mem)
+    {
+        const VkPipelineStageFlags color_stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+                | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        const VkPipelineStageFlags ds_stages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT
+                | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
+                | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        if ((src_stage & color_stages) && (dst_stage & color_stages)
+                && (mem_barrier.srcAccessMask & (VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT))
+                && ((mem_barrier.dstAccessMask & (VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT))
+                    == (VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
+                    || (mem_barrier.dstAccessMask & (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT))
+                    == (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT)))
+            vkd3d_resource_list_clear(&list->rtv_resources_since_last_barrier);
+        if ((src_stage & ds_stages) && (dst_stage & ds_stages)
+                && (mem_barrier.srcAccessMask & (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT))
+                && ((mem_barrier.dstAccessMask & (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT))
+                    == (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
+                    || (mem_barrier.dstAccessMask & (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT))
+                    == (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT)))
+            vkd3d_resource_list_clear(&list->dsv_resources_since_last_barrier);
+    }
     return S_OK;
 }
 
@@ -10019,8 +10201,13 @@ static DECLSPEC_NOINLINE VkResult vkd3d_queue_execute_after_sparse(struct vkd3d_
 }
 
 static unsigned int d3d12_command_queue_execute(struct d3d12_command_queue *command_queue,
-        const struct vkd3d_cs_execute *execute, const struct vkd3d_cs_op_data *signals)
+        const struct vkd3d_cs_execute *execute, const struct vkd3d_cs_op_data *signals,
+        unsigned int wait_count, const VkSemaphore *wait_semaphores, const uint64_t *wait_values)
 {
+    static const VkPipelineStageFlags wait_stages[VKD3D_MAX_EXECUTE_WAITS] = {
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+    };
     const struct vkd3d_vk_device_procs *vk_procs = &command_queue->device->vk_procs;
     struct vkd3d_queue *vkd3d_queue = command_queue->vkd3d_queue;
     VkTimelineSemaphoreSubmitInfo timeline = {.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
@@ -10041,6 +10228,15 @@ static unsigned int d3d12_command_queue_execute(struct d3d12_command_queue *comm
         return execute->signal_count;
     }
 
+    if (wait_count && vkd3d_queue->sparse_wait_pending)
+    {
+        if (!vkd3d_queue_submit_sparse_wait(vkd3d_queue))
+        {
+            vkd3d_queue_release(vkd3d_queue);
+            return execute->signal_count;
+        }
+    }
+
     /* A signal in the same submission covers these commands and all earlier
      * work on this Vulkan queue. Assign the physical values under its lock. */
     for (count = 0; count < execute->signal_count; ++count)
@@ -10053,6 +10249,15 @@ static unsigned int d3d12_command_queue_execute(struct d3d12_command_queue *comm
     }
     submit_desc.commandBufferCount = execute->buffer_count;
     submit_desc.pCommandBuffers = execute->buffers;
+    if (wait_count)
+    {
+        timeline.waitSemaphoreValueCount = wait_count;
+        timeline.pWaitSemaphoreValues = wait_values;
+        submit_desc.pNext = &timeline;
+        submit_desc.waitSemaphoreCount = wait_count;
+        submit_desc.pWaitSemaphores = wait_semaphores;
+        submit_desc.pWaitDstStageMask = wait_stages;
+    }
     if (count)
     {
         timeline.signalSemaphoreValueCount = count;
@@ -10109,17 +10314,18 @@ static void d3d12_command_queue_submit_locked(struct d3d12_command_queue *queue)
     }
 }
 
-static HRESULT d3d12_command_queue_enqueue_execute(struct d3d12_command_queue *queue,
+static HRESULT d3d12_command_queue_enqueue_execute_sync(struct d3d12_command_queue *queue,
+        unsigned int wait_count, const struct vkd3d_queue_fence_signal *waits,
         UINT command_list_count, ID3D12CommandList *const *command_lists,
         unsigned int signal_count, const struct vkd3d_queue_fence_signal *signals)
 {
-    struct vkd3d_cs_op_data ops[1 + VKD3D_MAX_EXECUTE_SIGNALS];
+    struct vkd3d_cs_op_data ops[VKD3D_MAX_EXECUTE_WAITS + 1 + VKD3D_MAX_EXECUTE_SIGNALS];
     struct d3d12_descriptor_heap *flushed_heaps[8];
     unsigned int flushed_heap_count = 0, j;
     struct d3d12_command_list *cmd_list;
     VkCommandBuffer *buffers;
     bool start, flushed = false;
-    unsigned int i;
+    unsigned int i, total_ops = wait_count + 1 + signal_count;
     HRESULT hr;
 
     if (!(buffers = vkd3d_calloc(command_list_count, sizeof(*buffers))))
@@ -10166,29 +10372,44 @@ static HRESULT d3d12_command_queue_enqueue_execute(struct d3d12_command_queue *q
         buffers[i] = cmd_list->vk_command_buffer;
     }
 
-    ops[0].opcode = VKD3D_CS_OP_EXECUTE;
-    ops[0].u.execute = (struct vkd3d_cs_execute){buffers, command_list_count, signal_count};
+    for (i = 0; i < wait_count; ++i)
+    {
+        ops[i].opcode = VKD3D_CS_OP_WAIT;
+        ops[i].u.wait = (struct vkd3d_cs_wait){unsafe_impl_from_ID3D12Fence(waits[i].fence), waits[i].value};
+    }
+    ops[wait_count].opcode = VKD3D_CS_OP_EXECUTE;
+    ops[wait_count].u.execute = (struct vkd3d_cs_execute){buffers, command_list_count, signal_count};
     for (i = 0; i < signal_count; ++i)
     {
-        ops[i + 1].opcode = VKD3D_CS_OP_SIGNAL;
-        ops[i + 1].u.signal = (struct vkd3d_cs_signal){unsafe_impl_from_ID3D12Fence(signals[i].fence), signals[i].value};
+        ops[wait_count + 1 + i].opcode = VKD3D_CS_OP_SIGNAL;
+        ops[wait_count + 1 + i].u.signal = (struct vkd3d_cs_signal){unsafe_impl_from_ID3D12Fence(signals[i].fence), signals[i].value};
     }
 
     vkd3d_mutex_lock(&queue->op_mutex);
     start = !queue->op_queue.count && !queue->is_flushing;
-    if (!d3d12_command_queue_op_array_append(&queue->op_queue, signal_count + 1, ops))
+    if (!d3d12_command_queue_op_array_append(&queue->op_queue, total_ops, ops))
     {
         vkd3d_mutex_unlock(&queue->op_mutex);
         vkd3d_free(buffers);
         ERR("Failed to add op.\n");
         return E_OUTOFMEMORY;
     }
+    for (i = 0; i < wait_count; ++i)
+        d3d12_fence_incref(ops[i].u.wait.fence);
     for (i = 0; i < signal_count; ++i)
-        d3d12_fence_incref(ops[i + 1].u.signal.fence);
+        d3d12_fence_incref(ops[wait_count + 1 + i].u.signal.fence);
     if (start && FAILED(hr = d3d12_command_queue_flush_ops_locked(queue, &flushed)))
         ERR("Failed to flush queue, hr %s.\n", debugstr_hresult(hr));
     vkd3d_mutex_unlock(&queue->op_mutex);
     return S_OK;
+}
+
+static HRESULT d3d12_command_queue_enqueue_execute(struct d3d12_command_queue *queue,
+        UINT command_list_count, ID3D12CommandList *const *command_lists,
+        unsigned int signal_count, const struct vkd3d_queue_fence_signal *signals)
+{
+    return d3d12_command_queue_enqueue_execute_sync(queue, 0, NULL, command_list_count, command_lists,
+            signal_count, signals);
 }
 
 static void STDMETHODCALLTYPE d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQueue *iface,
@@ -10946,6 +11167,19 @@ static HRESULT d3d12_command_queue_flush_ops_locked(struct d3d12_command_queue *
                     }
                     if (wait_on_cpu)
                         vkd3d_mutex_unlock(&fence->mutex);
+                    else if (queue->device->vk_info.KHR_timeline_semaphore
+                            && i + 1 < queue->aux_op_queue.count
+                            && queue->aux_op_queue.ops[i + 1].opcode == VKD3D_CS_OP_EXECUTE)
+                    {
+                        VkSemaphore wait_sem = fence->timeline_semaphore;
+                        uint64_t wait_val = d3d12_fence_get_timeline_wait_value_locked(fence, value);
+                        struct vkd3d_cs_op_data *exec_op = &queue->aux_op_queue.ops[i + 1];
+
+                        vkd3d_mutex_unlock(&fence->mutex);
+                        /* Combine this timeline wait with the immediately following Execute + Signals into 1 vkQueueSubmit! */
+                        signalled = 1 + d3d12_command_queue_execute(queue, &exec_op->u.execute, exec_op + 1,
+                                1, &wait_sem, &wait_val);
+                    }
                     else
                         d3d12_command_queue_wait_locked(queue, fence, value);
                     break;
@@ -10961,7 +11195,7 @@ static HRESULT d3d12_command_queue_flush_ops_locked(struct d3d12_command_queue *
                     break;
 
                 case VKD3D_CS_OP_EXECUTE:
-                    signalled = d3d12_command_queue_execute(queue, &op->u.execute, op + 1);
+                    signalled = d3d12_command_queue_execute(queue, &op->u.execute, op + 1, 0, NULL, NULL);
                     break;
 
                 case VKD3D_CS_OP_UPDATE_MAPPINGS:
@@ -11168,6 +11402,38 @@ HRESULT vkd3d_queue_execute_and_signal(ID3D12CommandQueue *iface, unsigned int l
             if (signals[i].fence == signals[j].fence) return E_INVALIDARG;
     }
     return d3d12_command_queue_enqueue_execute(queue, list_count, lists, signal_count, signals);
+}
+
+HRESULT vkd3d_queue_execute_sync(ID3D12CommandQueue *iface, unsigned int wait_count,
+        const struct vkd3d_queue_fence_signal *waits, unsigned int list_count,
+        ID3D12CommandList *const *lists, unsigned int signal_count, const struct vkd3d_queue_fence_signal *signals)
+{
+    struct d3d12_command_queue *queue;
+    unsigned int i, j;
+
+    if (!iface || iface->lpVtbl != &d3d12_command_queue_vtbl) return E_NOTIMPL;
+    queue = impl_from_ID3D12CommandQueue(iface);
+    if (!queue->device->vk_info.KHR_timeline_semaphore) return E_NOTIMPL;
+    if (!list_count || !lists || wait_count > VKD3D_MAX_EXECUTE_WAITS || (wait_count && !waits)
+            || signal_count > VKD3D_MAX_EXECUTE_SIGNALS || (signal_count && !signals))
+        return E_INVALIDARG;
+    for (i = 0; i < wait_count; ++i)
+    {
+        ID3D12Fence1 *iface1 = (ID3D12Fence1 *)waits[i].fence;
+
+        if (!iface1 || iface1->lpVtbl != &d3d12_fence_vtbl
+                || impl_from_ID3D12Fence1(iface1)->device != queue->device) return E_INVALIDARG;
+    }
+    for (i = 0; i < signal_count; ++i)
+    {
+        ID3D12Fence1 *iface1 = (ID3D12Fence1 *)signals[i].fence;
+
+        if (!iface1 || iface1->lpVtbl != &d3d12_fence_vtbl
+                || impl_from_ID3D12Fence1(iface1)->device != queue->device) return E_INVALIDARG;
+        for (j = 0; j < i; ++j)
+            if (signals[i].fence == signals[j].fence) return E_INVALIDARG;
+    }
+    return d3d12_command_queue_enqueue_execute_sync(queue, wait_count, waits, list_count, lists, signal_count, signals);
 }
 
 /* Reserve a position in the D3D12 queue for a Vulkan presentation blit.

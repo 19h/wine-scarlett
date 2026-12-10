@@ -185,6 +185,7 @@ struct vkd3d_vulkan_info
     bool packed_b5_uav;
     bool scarlett_packed_float16;
     bool scarlett_robust_texel_reads;
+    bool scarlett_ssbo_srv;
 
     bool vertex_attrib_zero_divisor;
     unsigned int max_vertex_attrib_divisor;
@@ -873,6 +874,7 @@ struct vkd3d_cbuffer_desc
 {
     struct vkd3d_desc_header h;
     VkDescriptorBufferInfo vk_cbv_info;
+    uint8_t ssbo_pad;
 };
 
 void vkd3d_begin_cbuffer_batch(struct d3d12_device *device);
@@ -894,6 +896,8 @@ struct d3d12_desc
     unsigned int next;
 };
 
+#define VKD3D_VIEW_REFCOUNT_IMMORTAL 0x7fffffffu
+
 void vkd3d_view_decref(void *view, struct d3d12_device *device);
 
 static inline bool vkd3d_view_incref(void *desc)
@@ -904,6 +908,8 @@ static inline bool vkd3d_view_incref(void *desc)
     do
     {
         refcount = __atomic_load_n(&h->refcount, __ATOMIC_RELAXED);
+        if (refcount == VKD3D_VIEW_REFCOUNT_IMMORTAL)
+            return true;
         /* Avoid incrementing a freed object. Reading the value is safe because objects are recycled. */
         if (refcount <= 0)
             return false;
@@ -1138,6 +1144,7 @@ struct d3d12_query_heap
     unsigned int refcount;
 
     VkQueryPool vk_query_pool;
+    unsigned int count;
 
     struct d3d12_device *device;
 
@@ -1235,6 +1242,7 @@ struct d3d12_root_signature
     uint32_t vk_set_count;
     bool use_descriptor_arrays;
     bool internal_compute_only;
+    bool ssbo_root_srv;
     VkDescriptorSetLayout mesh_batch_layout;
     unsigned int mesh_batch_set_index;
     unsigned int mesh_batch_address_offset;
@@ -1915,6 +1923,7 @@ struct vkd3d_desc_object_cache
     unsigned int next_index;
     unsigned int free_count;
     size_t size;
+    uint64_t id;
 };
 
 /* ID3D12Device */

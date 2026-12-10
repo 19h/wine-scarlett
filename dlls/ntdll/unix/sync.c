@@ -759,11 +759,753 @@ extern NTSTATUS check_signal_access( struct inproc_sync *sync )
     return STATUS_OBJECT_TYPE_MISMATCH;
 }
 
+#ifdef USE_FUTEX
+
+/* ============================================================================
+ * In-process Linux futex fast-path for unnamed single-process Events & Semaphores
+ * Used automatically when /dev/ntsync is unavailable (WINE_FAST_SYNC=0 to disable).
+ * Eliminates blocking wineserver pipe IPC (anon_pipe_read) on hot SetEvent /
+ * ResetEvent / ReleaseSemaphore / WaitForSingleObject / WaitForMultipleObjects.
+ * Any handle passed to async I/O, NtDuplicateObject, WaitAll, alertable waits,
+ * or mixed fast+server waits is seamlessly demoted with exact state handoff.
+ * ============================================================================ */
+
+#define FAST_SYNC_BLOCK_SIZE  1024u
+#define FAST_SYNC_BLOCKS      256u
+#define FAST_SYNC_MAX_HANDLES (FAST_SYNC_BLOCK_SIZE * FAST_SYNC_BLOCKS)
+
+enum fast_sync_kind
+{
+    FAST_SYNC_NONE = 0,
+    FAST_SYNC_EVENT_MANUAL = 1,
+    FAST_SYNC_EVENT_AUTO = 2,
+    FAST_SYNC_SEMAPHORE = 3,
+};
+
+struct fast_sync_waiter
+{
+    LONG futex;
+    LONG claimed;
+    LONG recheck;
+    LONG in_wake;
+    int  won_idx;
+};
+
+struct fast_sync_link
+{
+    struct fast_sync_waiter *w;
+    struct fast_sync_link *prev;
+    struct fast_sync_link *next;
+    int idx;
+    int linked;
+};
+
+struct fast_sync_obj
+{
+    LONG refcount;       /* >0 when slot is active in table; 0 = free */
+    LONG demoted;        /* 1 = demoted/closed, callers must fall back to wineserver */
+    LONG kind;           /* enum fast_sync_kind */
+    LONG state;          /* Event: 0/1; Semaphore: current count [0..max_count] */
+    LONG max_count;      /* Semaphore max count */
+    LONG server_initial; /* Initial state/count on wineserver for exact demote handoff */
+    LONG waiters_cnt;    /* Active threads in slow-path wait */
+    HANDLE handle;
+    pthread_mutex_t lock;
+    struct fast_sync_link *w_head;
+    struct fast_sync_link *w_tail;
+};
+
+static LONGLONG get_absolute_timeout( const LARGE_INTEGER *timeout );
+static LONGLONG update_timeout( ULONGLONG end );
+
+static struct fast_sync_obj *fast_sync_blocks[FAST_SYNC_BLOCKS];
+static pthread_mutex_t fast_sync_alloc_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int fast_sync_opt = -1;
+
+static inline BOOL fast_sync_enabled(void)
+{
+    int v = __atomic_load_n( &fast_sync_opt, __ATOMIC_RELAXED );
+    if (v < 0)
+    {
+        const char *e = getenv( "WINE_FAST_SYNC" );
+        v = (e && e[0] == '0' && !e[1]) ? 0 : 1;
+        __atomic_store_n( &fast_sync_opt, v, __ATOMIC_RELAXED );
+    }
+    return v != 0 && inproc_device_fd < 0;
+}
+
+static inline struct fast_sync_obj *fast_sync_slot( HANDLE handle )
+{
+    ULONG_PTR raw = (ULONG_PTR)handle;
+    unsigned int idx, blk;
+    struct fast_sync_obj *block;
+
+    if (!raw || (raw & 3)) return NULL;
+    idx = (unsigned int)((raw >> 2) - 1u);
+    if (idx >= FAST_SYNC_MAX_HANDLES) return NULL;
+    blk = idx / FAST_SYNC_BLOCK_SIZE;
+    block = __atomic_load_n( &fast_sync_blocks[blk], __ATOMIC_ACQUIRE );
+    if (!block) return NULL;
+    return &block[idx % FAST_SYNC_BLOCK_SIZE];
+}
+
+static inline void fast_sync_release_ref( struct fast_sync_obj *obj )
+{
+    __atomic_fetch_sub( &obj->refcount, 1, __ATOMIC_ACQ_REL );
+}
+
+static inline struct fast_sync_obj *fast_sync_acquire_ref( HANDLE handle )
+{
+    struct fast_sync_obj *obj = fast_sync_slot( handle );
+    LONG r;
+
+    if (!obj) return NULL;
+    r = __atomic_load_n( &obj->refcount, __ATOMIC_ACQUIRE );
+    while (r > 0)
+    {
+        if (__atomic_compare_exchange_n( &obj->refcount, &r, r + 1, TRUE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ))
+        {
+            if (__atomic_load_n( &obj->demoted, __ATOMIC_ACQUIRE ))
+            {
+                fast_sync_release_ref( obj );
+                return NULL;
+            }
+            return obj;
+        }
+    }
+    return NULL;
+}
+
+static void fast_sync_register( HANDLE handle, enum fast_sync_kind kind, LONG initial, LONG max_count )
+{
+    ULONG_PTR raw = (ULONG_PTR)handle;
+    unsigned int idx, blk, i;
+    struct fast_sync_obj *block, *obj;
+
+    if (!fast_sync_enabled() || !raw || (raw & 3)) return;
+    idx = (unsigned int)((raw >> 2) - 1u);
+    if (idx >= FAST_SYNC_MAX_HANDLES) return;
+    blk = idx / FAST_SYNC_BLOCK_SIZE;
+    block = __atomic_load_n( &fast_sync_blocks[blk], __ATOMIC_ACQUIRE );
+    if (!block)
+    {
+        pthread_mutex_lock( &fast_sync_alloc_mutex );
+        block = __atomic_load_n( &fast_sync_blocks[blk], __ATOMIC_RELAXED );
+        if (!block)
+        {
+            block = calloc( FAST_SYNC_BLOCK_SIZE, sizeof(*block) );
+            if (block)
+            {
+                for (i = 0; i < FAST_SYNC_BLOCK_SIZE; ++i)
+                    pthread_mutex_init( &block[i].lock, NULL );
+                __atomic_store_n( &fast_sync_blocks[blk], block, __ATOMIC_RELEASE );
+            }
+        }
+        pthread_mutex_unlock( &fast_sync_alloc_mutex );
+        if (!block) return;
+    }
+    obj = &block[idx % FAST_SYNC_BLOCK_SIZE];
+    if (__atomic_load_n( &obj->refcount, __ATOMIC_ACQUIRE ) != 0) return;
+
+    pthread_mutex_lock( &obj->lock );
+    if (__atomic_load_n( &obj->refcount, __ATOMIC_ACQUIRE ) != 0)
+    {
+        pthread_mutex_unlock( &obj->lock );
+        return;
+    }
+    obj->kind = kind;
+    obj->state = initial;
+    obj->max_count = max_count;
+    obj->server_initial = initial;
+    obj->waiters_cnt = 0;
+    obj->handle = handle;
+    obj->w_head = obj->w_tail = NULL;
+    __atomic_store_n( &obj->demoted, 0, __ATOMIC_RELEASE );
+    __atomic_store_n( &obj->refcount, 1, __ATOMIC_RELEASE );
+    pthread_mutex_unlock( &obj->lock );
+}
+
+static inline void fast_link_remove_locked( struct fast_sync_obj *obj, struct fast_sync_link *l )
+{
+    if (!l->linked) return;
+    if (l->prev) l->prev->next = l->next;
+    else obj->w_head = l->next;
+    if (l->next) l->next->prev = l->prev;
+    else obj->w_tail = l->prev;
+    l->prev = l->next = NULL;
+    l->linked = 0;
+}
+
+static BOOL fast_wake_one_locked( struct fast_sync_obj *obj )
+{
+    while (obj->w_head)
+    {
+        struct fast_sync_link *l = obj->w_head;
+        struct fast_sync_waiter *w = l->w;
+        int idx = l->idx;
+
+        fast_link_remove_locked( obj, l );
+        if (__atomic_exchange_n( &w->claimed, 1, __ATOMIC_ACQ_REL ) == 0)
+        {
+            w->won_idx = idx;
+            __atomic_fetch_add( &w->in_wake, 1, __ATOMIC_ACQ_REL );
+            __atomic_store_n( &w->futex, 1, __ATOMIC_RELEASE );
+            futex_wake_one( &w->futex );
+            __atomic_fetch_sub( &w->in_wake, 1, __ATOMIC_RELEASE );
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static void fast_wake_all_locked( struct fast_sync_obj *obj, BOOL recheck )
+{
+    while (obj->w_head)
+    {
+        struct fast_sync_link *l = obj->w_head;
+        struct fast_sync_waiter *w = l->w;
+        int idx = l->idx;
+
+        fast_link_remove_locked( obj, l );
+        if (__atomic_exchange_n( &w->claimed, 1, __ATOMIC_ACQ_REL ) == 0)
+        {
+            if (recheck) w->recheck = 1;
+            else w->won_idx = idx;
+            __atomic_fetch_add( &w->in_wake, 1, __ATOMIC_ACQ_REL );
+            __atomic_store_n( &w->futex, 1, __ATOMIC_RELEASE );
+            futex_wake_one( &w->futex );
+            __atomic_fetch_sub( &w->in_wake, 1, __ATOMIC_RELEASE );
+        }
+    }
+}
+
+static inline BOOL fast_try_acquire( struct fast_sync_obj *obj )
+{
+    LONG kind = obj->kind;
+
+    if (kind == FAST_SYNC_EVENT_MANUAL)
+        return __atomic_load_n( &obj->state, __ATOMIC_ACQUIRE ) != 0;
+    if (kind == FAST_SYNC_EVENT_AUTO)
+    {
+        LONG one = 1;
+        return __atomic_compare_exchange_n( &obj->state, &one, 0, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED );
+    }
+    if (kind == FAST_SYNC_SEMAPHORE)
+    {
+        LONG s = __atomic_load_n( &obj->state, __ATOMIC_ACQUIRE );
+        while (s > 0)
+        {
+            if (__atomic_compare_exchange_n( &obj->state, &s, s - 1, TRUE, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ))
+                return TRUE;
+        }
+        return FALSE;
+    }
+    return FALSE;
+}
+
+void fast_sync_demote( HANDLE handle )
+{
+    struct fast_sync_obj *obj = fast_sync_slot( handle );
+    LONG r, kind, state, srv_init;
+
+    if (!obj) return;
+    r = __atomic_load_n( &obj->refcount, __ATOMIC_ACQUIRE );
+    while (r > 0)
+    {
+        if (__atomic_compare_exchange_n( &obj->refcount, &r, r + 1, TRUE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ))
+            break;
+    }
+    if (r <= 0) return;
+
+    pthread_mutex_lock( &obj->lock );
+    if (__atomic_exchange_n( &obj->demoted, 1, __ATOMIC_SEQ_CST ))
+    {
+        pthread_mutex_unlock( &obj->lock );
+        fast_sync_release_ref( obj );
+        return;
+    }
+    kind = obj->kind;
+    state = __atomic_load_n( &obj->state, __ATOMIC_SEQ_CST );
+    srv_init = obj->server_initial;
+    fast_wake_all_locked( obj, TRUE );
+    pthread_mutex_unlock( &obj->lock );
+
+    /* Synchronize the fast-path state back to wineserver before returning. */
+    if (kind == FAST_SYNC_EVENT_MANUAL || kind == FAST_SYNC_EVENT_AUTO)
+    {
+        if (state != srv_init)
+        {
+            SERVER_START_REQ( event_op )
+            {
+                req->handle = wine_server_obj_handle( handle );
+                req->op = state ? SET_EVENT : RESET_EVENT;
+                wine_server_call( req );
+            }
+            SERVER_END_REQ;
+        }
+    }
+    else if (kind == FAST_SYNC_SEMAPHORE)
+    {
+        if (state > srv_init)
+        {
+            SERVER_START_REQ( release_semaphore )
+            {
+                req->handle = wine_server_obj_handle( handle );
+                req->count = (ULONG)(state - srv_init);
+                wine_server_call( req );
+            }
+            SERVER_END_REQ;
+        }
+        else if (state < srv_init)
+        {
+            LARGE_INTEGER zero = {{0}};
+            union select_op op;
+            LONG i;
+            op.wait.op = SELECT_WAIT;
+            op.wait.handles[0] = wine_server_obj_handle( handle );
+            for (i = state; i < srv_init; ++i)
+                server_wait( &op, offsetof( union select_op, wait.handles[1] ), SELECT_INTERRUPTIBLE, &zero );
+        }
+    }
+    fast_sync_release_ref( obj );
+}
+
+static void fast_sync_close( HANDLE handle )
+{
+    struct fast_sync_obj *obj = fast_sync_slot( handle );
+    LONG r;
+
+    if (!obj) return;
+    r = __atomic_load_n( &obj->refcount, __ATOMIC_ACQUIRE );
+    while (r > 0)
+    {
+        if (__atomic_compare_exchange_n( &obj->refcount, &r, r + 1, TRUE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ))
+            break;
+    }
+    if (r <= 0) return;
+
+    pthread_mutex_lock( &obj->lock );
+    if (!__atomic_exchange_n( &obj->demoted, 1, __ATOMIC_SEQ_CST ))
+        fast_wake_all_locked( obj, TRUE );
+    pthread_mutex_unlock( &obj->lock );
+
+    /* Drop our temporary ref AND the table's initial ref. */
+    fast_sync_release_ref( obj );
+    fast_sync_release_ref( obj );
+}
+
+static NTSTATUS fast_set_event( HANDLE handle, LONG *prev_state )
+{
+    struct fast_sync_obj *obj = fast_sync_acquire_ref( handle );
+    LONG prev;
+
+    if (!obj) return STATUS_NOT_IMPLEMENTED;
+    if (obj->kind != FAST_SYNC_EVENT_MANUAL && obj->kind != FAST_SYNC_EVENT_AUTO)
+    {
+        fast_sync_release_ref( obj );
+        return STATUS_OBJECT_TYPE_MISMATCH;
+    }
+    prev = __atomic_exchange_n( &obj->state, 1, __ATOMIC_SEQ_CST );
+    if (__atomic_load_n( &obj->waiters_cnt, __ATOMIC_SEQ_CST ) > 0)
+    {
+        pthread_mutex_lock( &obj->lock );
+        if (!__atomic_load_n( &obj->demoted, __ATOMIC_ACQUIRE ))
+        {
+            if (obj->kind == FAST_SYNC_EVENT_MANUAL)
+                fast_wake_all_locked( obj, FALSE );
+            else if (obj->w_head)
+            {
+                LONG one = 1;
+                if (__atomic_compare_exchange_n( &obj->state, &one, 0, FALSE, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
+                {
+                    if (!fast_wake_one_locked( obj ))
+                        __atomic_store_n( &obj->state, 1, __ATOMIC_SEQ_CST );
+                }
+            }
+        }
+        pthread_mutex_unlock( &obj->lock );
+    }
+    if (prev_state) *prev_state = prev;
+    fast_sync_release_ref( obj );
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS fast_reset_event( HANDLE handle, LONG *prev_state )
+{
+    struct fast_sync_obj *obj = fast_sync_acquire_ref( handle );
+    LONG prev;
+
+    if (!obj) return STATUS_NOT_IMPLEMENTED;
+    if (obj->kind != FAST_SYNC_EVENT_MANUAL && obj->kind != FAST_SYNC_EVENT_AUTO)
+    {
+        fast_sync_release_ref( obj );
+        return STATUS_OBJECT_TYPE_MISMATCH;
+    }
+    prev = __atomic_exchange_n( &obj->state, 0, __ATOMIC_SEQ_CST );
+    if (prev_state) *prev_state = prev;
+    fast_sync_release_ref( obj );
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS fast_pulse_event( HANDLE handle, LONG *prev_state )
+{
+    struct fast_sync_obj *obj = fast_sync_acquire_ref( handle );
+    LONG prev;
+
+    if (!obj) return STATUS_NOT_IMPLEMENTED;
+    if (obj->kind != FAST_SYNC_EVENT_MANUAL && obj->kind != FAST_SYNC_EVENT_AUTO)
+    {
+        fast_sync_release_ref( obj );
+        return STATUS_OBJECT_TYPE_MISMATCH;
+    }
+    pthread_mutex_lock( &obj->lock );
+    prev = __atomic_exchange_n( &obj->state, 0, __ATOMIC_SEQ_CST );
+    if (!__atomic_load_n( &obj->demoted, __ATOMIC_ACQUIRE ))
+    {
+        if (obj->kind == FAST_SYNC_EVENT_MANUAL) fast_wake_all_locked( obj, FALSE );
+        else fast_wake_one_locked( obj );
+    }
+    pthread_mutex_unlock( &obj->lock );
+    if (prev_state) *prev_state = prev;
+    fast_sync_release_ref( obj );
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS fast_query_event( HANDLE handle, EVENT_BASIC_INFORMATION *info )
+{
+    struct fast_sync_obj *obj = fast_sync_acquire_ref( handle );
+
+    if (!obj) return STATUS_NOT_IMPLEMENTED;
+    if (obj->kind != FAST_SYNC_EVENT_MANUAL && obj->kind != FAST_SYNC_EVENT_AUTO)
+    {
+        fast_sync_release_ref( obj );
+        return STATUS_OBJECT_TYPE_MISMATCH;
+    }
+    info->EventType = (obj->kind == FAST_SYNC_EVENT_MANUAL) ? NotificationEvent : SynchronizationEvent;
+    info->EventState = __atomic_load_n( &obj->state, __ATOMIC_ACQUIRE );
+    fast_sync_release_ref( obj );
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS fast_release_semaphore( HANDLE handle, ULONG count, ULONG *prev_count )
+{
+    struct fast_sync_obj *obj = fast_sync_acquire_ref( handle );
+    LONG cur, next;
+
+    if (!obj) return STATUS_NOT_IMPLEMENTED;
+    if (obj->kind != FAST_SYNC_SEMAPHORE)
+    {
+        fast_sync_release_ref( obj );
+        return STATUS_OBJECT_TYPE_MISMATCH;
+    }
+    cur = __atomic_load_n( &obj->state, __ATOMIC_ACQUIRE );
+    for (;;)
+    {
+        if ((LONGLONG)cur + (LONGLONG)count > (LONGLONG)obj->max_count)
+        {
+            fast_sync_release_ref( obj );
+            return STATUS_SEMAPHORE_LIMIT_EXCEEDED;
+        }
+        next = cur + (LONG)count;
+        if (__atomic_compare_exchange_n( &obj->state, &cur, next, TRUE, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE ))
+            break;
+    }
+    if (__atomic_load_n( &obj->waiters_cnt, __ATOMIC_SEQ_CST ) > 0)
+    {
+        pthread_mutex_lock( &obj->lock );
+        if (!__atomic_load_n( &obj->demoted, __ATOMIC_ACQUIRE ))
+        {
+            while (obj->w_head && fast_try_acquire( obj ))
+            {
+                if (!fast_wake_one_locked( obj ))
+                {
+                    __atomic_fetch_add( &obj->state, 1, __ATOMIC_SEQ_CST );
+                    break;
+                }
+            }
+        }
+        pthread_mutex_unlock( &obj->lock );
+    }
+    if (prev_count) *prev_count = (ULONG)cur;
+    fast_sync_release_ref( obj );
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS fast_query_semaphore( HANDLE handle, SEMAPHORE_BASIC_INFORMATION *info )
+{
+    struct fast_sync_obj *obj = fast_sync_acquire_ref( handle );
+
+    if (!obj) return STATUS_NOT_IMPLEMENTED;
+    if (obj->kind != FAST_SYNC_SEMAPHORE)
+    {
+        fast_sync_release_ref( obj );
+        return STATUS_OBJECT_TYPE_MISMATCH;
+    }
+    info->CurrentCount = __atomic_load_n( &obj->state, __ATOMIC_ACQUIRE );
+    info->MaximumCount = obj->max_count;
+    fast_sync_release_ref( obj );
+    return STATUS_SUCCESS;
+}
+
+static LONG64 g_fast_wait_fast, g_fast_wait_sleep, g_alert_wait_sleep;
+static LONG64 g_sync_prof_tick;
+#define SYNC_PROF_SLOTS 256
+static const void *g_alert_addrs[SYNC_PROF_SLOTS];
+static LONG64 g_alert_addr_cnt[SYNC_PROF_SLOTS];
+
+static void sync_prof_note_alert(const void *addr)
+{
+    static int on = -1;
+    unsigned int h, k;
+    if (on < 0) { const char *e = getenv("WINE_SYNC_PROF"); on = (e && e[0] == '1') ? 1 : 0; }
+    if (!on) return;
+    h = (unsigned int)((ULONG_PTR)addr * 2654435761u >> 4) & (SYNC_PROF_SLOTS - 1);
+    for (k = 0; k < 32; ++k)
+    {
+        unsigned int i = (h + k) & (SYNC_PROF_SLOTS - 1);
+        const void *cur = __atomic_load_n(&g_alert_addrs[i], __ATOMIC_RELAXED);
+        if (cur == addr) { __atomic_fetch_add(&g_alert_addr_cnt[i], 1, __ATOMIC_RELAXED); return; }
+        if (!cur)
+        {
+            const void *exp = NULL;
+            if (__atomic_compare_exchange_n(&g_alert_addrs[i], &exp, addr, FALSE, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            {
+                __atomic_fetch_add(&g_alert_addr_cnt[i], 1, __ATOMIC_RELAXED);
+                return;
+            }
+            if (exp == addr) { __atomic_fetch_add(&g_alert_addr_cnt[i], 1, __ATOMIC_RELAXED); return; }
+        }
+    }
+}
+
+static void sync_prof_maybe_dump(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("WINE_SYNC_PROF"); on = (e && e[0] == '1') ? 1 : 0; }
+    if (!on) return;
+    if ((__atomic_fetch_add(&g_sync_prof_tick, 1, __ATOMIC_RELAXED) & 0x1ffff) == 0x1ffff)
+    {
+        int i, pos;
+        char buf[1024];
+        pos = snprintf(buf, sizeof(buf), "SYNC_PROF fast_hit=%lld fast_sleep=%lld alert_sleep=%lld",
+                (long long)__atomic_load_n(&g_fast_wait_fast, __ATOMIC_RELAXED),
+                (long long)__atomic_load_n(&g_fast_wait_sleep, __ATOMIC_RELAXED),
+                (long long)__atomic_load_n(&g_alert_wait_sleep, __ATOMIC_RELAXED));
+        for (i = 0; i < SYNC_PROF_SLOTS; ++i)
+        {
+            LONG64 c = __atomic_exchange_n(&g_alert_addr_cnt[i], 0, __ATOMIC_RELAXED);
+            const void *a = __atomic_exchange_n(&g_alert_addrs[i], NULL, __ATOMIC_RELAXED);
+            if (c >= 500 && pos < (int)sizeof(buf) - 40)
+                pos += snprintf(buf + pos, sizeof(buf) - pos, " %p=%lld", a, (long long)c);
+        }
+        fprintf(stderr, "%s\n", buf);
+    }
+}
+
+static NTSTATUS fast_wait_objs( DWORD count, const HANDLE *handles, WAIT_TYPE type,
+                                BOOLEAN alertable, const LARGE_INTEGER *timeout )
+{
+    static __thread struct fast_sync_waiter tls_w;
+    static __thread struct fast_sync_link tls_links[MAXIMUM_WAIT_OBJECTS];
+    struct fast_sync_obj *objs[MAXIMUM_WAIT_OBJECTS];
+    DWORD i, j, enq = 0;
+    ULONGLONG end = 0;
+    BOOL has_timeout = FALSE, all_fast = TRUE;
+
+    if (!fast_sync_enabled() || !count || count > MAXIMUM_WAIT_OBJECTS)
+        return STATUS_NOT_IMPLEMENTED;
+
+    /* For alertable waits or WaitAll, demote any fast handles and use wineserver. */
+    if (alertable || (type == WaitAll && count > 1))
+    {
+        for (i = 0; i < count; ++i)
+            fast_sync_demote( handles[i] );
+        return STATUS_NOT_IMPLEMENTED;
+    }
+
+    for (i = 0; i < count; ++i)
+    {
+        objs[i] = fast_sync_acquire_ref( handles[i] );
+        if (!objs[i]) all_fast = FALSE;
+    }
+    if (!all_fast)
+    {
+        for (i = 0; i < count; ++i)
+        {
+            if (objs[i])
+            {
+                fast_sync_release_ref( objs[i] );
+                fast_sync_demote( handles[i] );
+            }
+        }
+        return STATUS_NOT_IMPLEMENTED;
+    }
+
+    /* Fast path: zero locks, zero syscalls when already signaled! */
+    for (i = 0; i < count; ++i)
+    {
+        if (fast_try_acquire( objs[i] ))
+        {
+            __atomic_fetch_add(&g_fast_wait_fast, 1, __ATOMIC_RELAXED);
+            sync_prof_maybe_dump();
+            for (j = 0; j < count; ++j) fast_sync_release_ref( objs[j] );
+            return STATUS_WAIT_0 + i;
+        }
+    }
+
+    if (timeout)
+    {
+        if (timeout->QuadPart == 0)
+        {
+            for (j = 0; j < count; ++j) fast_sync_release_ref( objs[j] );
+            return STATUS_TIMEOUT;
+        }
+        if (timeout->QuadPart != TIMEOUT_INFINITE)
+        {
+            has_timeout = TRUE;
+            end = get_absolute_timeout( timeout );
+        }
+    }
+
+    /* Ensure any previous waker has exited futex_wake_one on tls_w. */
+    while (__atomic_load_n( &tls_w.in_wake, __ATOMIC_ACQUIRE ) != 0)
+        __builtin_ia32_pause();
+
+    tls_w.futex = 0;
+    tls_w.claimed = 0;
+    tls_w.recheck = 0;
+    tls_w.won_idx = -1;
+
+    /* Enqueue onto each unique object in order. */
+    for (i = 0; i < count; ++i)
+    {
+        BOOL dup = FALSE;
+        tls_links[i].linked = 0;
+        for (j = 0; j < i; ++j)
+            if (objs[j] == objs[i]) { dup = TRUE; break; }
+        if (dup) continue;
+
+        __atomic_fetch_add( &objs[i]->waiters_cnt, 1, __ATOMIC_SEQ_CST );
+        enq = i + 1;
+        pthread_mutex_lock( &objs[i]->lock );
+        if (__atomic_load_n( &objs[i]->demoted, __ATOMIC_ACQUIRE ))
+        {
+            pthread_mutex_unlock( &objs[i]->lock );
+            if (__atomic_exchange_n( &tls_w.claimed, 1, __ATOMIC_ACQ_REL ) == 0)
+                tls_w.recheck = 1;
+            break;
+        }
+        if (__atomic_load_n( &tls_w.claimed, __ATOMIC_ACQUIRE ))
+        {
+            pthread_mutex_unlock( &objs[i]->lock );
+            break;
+        }
+        if (fast_try_acquire( objs[i] ))
+        {
+            if (__atomic_exchange_n( &tls_w.claimed, 1, __ATOMIC_ACQ_REL ) == 0)
+            {
+                tls_w.won_idx = (int)i;
+                pthread_mutex_unlock( &objs[i]->lock );
+                break;
+            }
+            /* Another handle won concurrently: return the acquired token. */
+            if (objs[i]->kind == FAST_SYNC_EVENT_AUTO)
+            {
+                if (!fast_wake_one_locked( objs[i] ))
+                    __atomic_store_n( &objs[i]->state, 1, __ATOMIC_SEQ_CST );
+            }
+            else if (objs[i]->kind == FAST_SYNC_SEMAPHORE)
+            {
+                if (!fast_wake_one_locked( objs[i] ))
+                    __atomic_fetch_add( &objs[i]->state, 1, __ATOMIC_SEQ_CST );
+            }
+            pthread_mutex_unlock( &objs[i]->lock );
+            break;
+        }
+        tls_links[i].w = &tls_w;
+        tls_links[i].idx = (int)i;
+        tls_links[i].prev = objs[i]->w_tail;
+        tls_links[i].next = NULL;
+        tls_links[i].linked = 1;
+        if (objs[i]->w_tail) objs[i]->w_tail->next = &tls_links[i];
+        else objs[i]->w_head = &tls_links[i];
+        objs[i]->w_tail = &tls_links[i];
+        pthread_mutex_unlock( &objs[i]->lock );
+    }
+
+    /* Sleep in Linux futex until woken or timed out. */
+    if (!__atomic_load_n( &tls_w.claimed, __ATOMIC_ACQUIRE ))
+    {
+        __atomic_fetch_add(&g_fast_wait_sleep, 1, __ATOMIC_RELAXED);
+        sync_prof_maybe_dump();
+        while (__atomic_load_n( &tls_w.futex, __ATOMIC_ACQUIRE ) == 0)
+        {
+            int ret;
+            if (has_timeout)
+            {
+                LONGLONG timeleft = update_timeout( end );
+                struct timespec ts;
+                if (timeleft <= 0)
+                {
+                    if (__atomic_exchange_n( &tls_w.claimed, 1, __ATOMIC_ACQ_REL ) == 0)
+                        break;
+                    continue;
+                }
+                ts.tv_sec = timeleft / (ULONGLONG)TICKSPERSEC;
+                ts.tv_nsec = (timeleft % TICKSPERSEC) * 100;
+                ret = futex_wait( &tls_w.futex, 0, &ts );
+            }
+            else
+                ret = futex_wait( &tls_w.futex, 0, NULL );
+
+            if (ret == -1 && errno == ETIMEDOUT)
+            {
+                if (__atomic_exchange_n( &tls_w.claimed, 1, __ATOMIC_ACQ_REL ) == 0)
+                    break;
+            }
+        }
+    }
+
+    /* Unlink from any remaining waiter lists and release waiters_cnt. */
+    for (i = 0; i < enq; ++i)
+    {
+        BOOL dup = FALSE;
+        for (j = 0; j < i; ++j)
+            if (objs[j] == objs[i]) { dup = TRUE; break; }
+        if (dup) continue;
+
+        pthread_mutex_lock( &objs[i]->lock );
+        fast_link_remove_locked( objs[i], &tls_links[i] );
+        pthread_mutex_unlock( &objs[i]->lock );
+        __atomic_fetch_sub( &objs[i]->waiters_cnt, 1, __ATOMIC_SEQ_CST );
+    }
+
+    while (__atomic_load_n( &tls_w.in_wake, __ATOMIC_ACQUIRE ) != 0)
+        __builtin_ia32_pause();
+
+    for (j = 0; j < count; ++j) fast_sync_release_ref( objs[j] );
+
+    if (tls_w.recheck)
+    {
+        for (i = 0; i < count; ++i) fast_sync_demote( handles[i] );
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    if (tls_w.won_idx >= 0) return STATUS_WAIT_0 + tls_w.won_idx;
+    return STATUS_TIMEOUT;
+}
+
+#else
+void fast_sync_demote( HANDLE handle ) {}
+static inline void fast_sync_register( HANDLE h, int kind, LONG initial, LONG max_count ) {}
+static inline void fast_sync_close( HANDLE h ) {}
+#endif
+
 /* caller must hold fd_cache_mutex */
 void close_inproc_sync( HANDLE handle )
 {
     struct inproc_sync *cache;
 
+    fast_sync_close( handle );
     if (inproc_device_fd < 0) return;
     if ((cache = get_cached_inproc_sync( handle )))
     {
@@ -779,7 +1521,11 @@ static NTSTATUS inproc_release_semaphore( HANDLE handle, ULONG count, ULONG *pre
     struct inproc_sync stack, *sync;
     NTSTATUS ret;
 
+#ifdef USE_FUTEX
+    if (inproc_device_fd < 0) return fast_release_semaphore( handle, count, prev_count );
+#else
     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
+#endif
     if ((ret = get_inproc_sync( handle, INPROC_SYNC_SEMAPHORE, SEMAPHORE_MODIFY_STATE, &stack, &sync ))) return ret;
     ret = linux_release_semaphore_obj( sync->fd, count, prev_count );
     release_inproc_sync( sync );
@@ -791,7 +1537,11 @@ static NTSTATUS inproc_query_semaphore( HANDLE handle, SEMAPHORE_BASIC_INFORMATI
     struct inproc_sync stack, *sync;
     NTSTATUS ret;
 
+#ifdef USE_FUTEX
+    if (inproc_device_fd < 0) return fast_query_semaphore( handle, info );
+#else
     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
+#endif
     if ((ret = get_inproc_sync( handle, INPROC_SYNC_SEMAPHORE, SEMAPHORE_QUERY_STATE, &stack, &sync ))) return ret;
     ret = linux_query_semaphore_obj( sync->fd, info );
     release_inproc_sync( sync );
@@ -803,7 +1553,11 @@ static NTSTATUS inproc_set_event( HANDLE handle, LONG *prev_state )
     struct inproc_sync stack, *sync;
     NTSTATUS ret;
 
+#ifdef USE_FUTEX
+    if (inproc_device_fd < 0) return fast_set_event( handle, prev_state );
+#else
     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
+#endif
     if ((ret = get_inproc_sync( handle, INPROC_SYNC_EVENT, EVENT_MODIFY_STATE, &stack, &sync ))) return ret;
     ret = linux_set_event_obj( sync->fd, prev_state );
     release_inproc_sync( sync );
@@ -815,7 +1569,11 @@ static NTSTATUS inproc_reset_event( HANDLE handle, LONG *prev_state )
     struct inproc_sync stack, *sync;
     NTSTATUS ret;
 
+#ifdef USE_FUTEX
+    if (inproc_device_fd < 0) return fast_reset_event( handle, prev_state );
+#else
     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
+#endif
     if ((ret = get_inproc_sync( handle, INPROC_SYNC_EVENT, EVENT_MODIFY_STATE, &stack, &sync ))) return ret;
     ret = linux_reset_event_obj( sync->fd, prev_state );
     release_inproc_sync( sync );
@@ -827,7 +1585,11 @@ static NTSTATUS inproc_pulse_event( HANDLE handle, LONG *prev_state )
     struct inproc_sync stack, *sync;
     NTSTATUS ret;
 
+#ifdef USE_FUTEX
+    if (inproc_device_fd < 0) return fast_pulse_event( handle, prev_state );
+#else
     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
+#endif
     if ((ret = get_inproc_sync( handle, INPROC_SYNC_EVENT, EVENT_MODIFY_STATE, &stack, &sync ))) return ret;
     ret = linux_pulse_event_obj( sync->fd, prev_state );
     release_inproc_sync( sync );
@@ -839,7 +1601,11 @@ static NTSTATUS inproc_query_event( HANDLE handle, EVENT_BASIC_INFORMATION *info
     struct inproc_sync stack, *sync;
     NTSTATUS ret;
 
+#ifdef USE_FUTEX
+    if (inproc_device_fd < 0) return fast_query_event( handle, info );
+#else
     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
+#endif
     if ((ret = get_inproc_sync( handle, INPROC_SYNC_EVENT, EVENT_QUERY_STATE, &stack, &sync ))) return ret;
     ret = linux_query_event_obj( sync->fd, info );
     release_inproc_sync( sync );
@@ -904,7 +1670,11 @@ static NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
     int objs[ARRAY_SIZE(syncs)], alert_fd = 0;
     NTSTATUS ret;
 
+#ifdef USE_FUTEX
+    if (inproc_device_fd < 0) return fast_wait_objs( count, handles, type, alertable, timeout );
+#else
     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
+#endif
 
     assert( count <= ARRAY_SIZE(syncs) );
     objs[0] = -1;  /* make gcc happy, otherwise it thinks objs is not initialized */
@@ -932,7 +1702,41 @@ static NTSTATUS inproc_signal_and_wait( HANDLE signal, HANDLE wait,
     int alert_fd = 0;
     NTSTATUS ret;
 
+#ifdef USE_FUTEX
+    if (inproc_device_fd < 0)
+    {
+        if (!alertable && fast_sync_enabled())
+        {
+            struct fast_sync_obj *so = fast_sync_acquire_ref( signal );
+            struct fast_sync_obj *wo = fast_sync_acquire_ref( wait );
+            if (so && wo)
+            {
+                LONG skind = so->kind;
+                fast_sync_release_ref( so );
+                fast_sync_release_ref( wo );
+                if (skind == FAST_SYNC_EVENT_MANUAL || skind == FAST_SYNC_EVENT_AUTO)
+                    ret = fast_set_event( signal, NULL );
+                else if (skind == FAST_SYNC_SEMAPHORE)
+                    ret = fast_release_semaphore( signal, 1, NULL );
+                else
+                    ret = STATUS_OBJECT_TYPE_MISMATCH;
+                if (!ret)
+                    ret = fast_wait_objs( 1, &wait, WaitAny, FALSE, timeout );
+                if (ret != STATUS_NOT_IMPLEMENTED) return ret;
+            }
+            else
+            {
+                if (so) fast_sync_release_ref( so );
+                if (wo) fast_sync_release_ref( wo );
+            }
+        }
+        fast_sync_demote( signal );
+        fast_sync_demote( wait );
+        return STATUS_NOT_IMPLEMENTED;
+    }
+#else
     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
+#endif
 
     if ((ret = get_inproc_sync( signal, INPROC_SYNC_UNKNOWN, 0, &stack_signal, &signal_sync ))) return ret;
     if ((ret = check_signal_access( signal_sync ))) goto done;
@@ -989,6 +1793,8 @@ NTSTATUS WINAPI NtCreateSemaphore( HANDLE *handle, ACCESS_MASK access, const OBJ
     SERVER_END_REQ;
 
     free( objattr );
+    if (!ret && *handle && (!attr || ((!attr->ObjectName || !attr->ObjectName->Length) && !(attr->Attributes & OBJ_INHERIT))))
+        fast_sync_register( *handle, FAST_SYNC_SEMAPHORE, initial, max );
     return ret;
 }
 
@@ -1118,6 +1924,8 @@ NTSTATUS WINAPI NtCreateEvent( HANDLE *handle, ACCESS_MASK access, const OBJECT_
     SERVER_END_REQ;
 
     free( objattr );
+    if (!ret && *handle && (!attr || ((!attr->ObjectName || !attr->ObjectName->Length) && !(attr->Attributes & OBJ_INHERIT))))
+        fast_sync_register( *handle, type == NotificationEvent ? FAST_SYNC_EVENT_MANUAL : FAST_SYNC_EVENT_AUTO, state ? 1 : 0, 1 );
     return ret;
 }
 
@@ -3625,6 +4433,9 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
 
         while (!InterlockedExchange( futex, 0 ))
         {
+            __atomic_fetch_add(&g_alert_wait_sleep, 1, __ATOMIC_RELAXED);
+            sync_prof_note_alert(address);
+            sync_prof_maybe_dump();
             if (timeout)
             {
                 LONGLONG timeleft = update_timeout( end );

@@ -2848,6 +2848,51 @@ static bool is_gvn_pure_inst(const struct spv_mod *m, const struct opt_fn *fn, c
     }
 }
 
+static UINT32 get_self_ballot_predicate(const struct spv_mod *m, const struct opt_fn *fn, UINT32 id)
+{
+    UINT16 op;
+    UINT32 wc, scope;
+    const UINT32 *w = get_fn_def(m, fn, id, &op, &wc);
+
+    if (!w || op != OP_CompositeExtract || wc != 5 || w[4] != 0u) return 0;
+    w = get_fn_def(m, fn, w[3], &op, &wc);
+    if (!w || op != OP_GroupNonUniformBallot || wc != 5 || !is_const32(m, w[3], &scope) || scope != 3u)
+        return 0;
+    return w[4];
+}
+
+static bool id_is_uniform(const struct spv_mod *m, UINT32 id);
+
+static UINT32 get_nonempty_mask(const struct spv_mod *m, const struct opt_fn *fn, const struct opt_inst *in)
+{
+    const struct opt_bb *bb = &fn->bbs[in->bb], *pred;
+    const UINT32 *branch, *test, *mask_words;
+    UINT32 value, mask, ballot;
+    UINT16 op;
+
+    if (bb->pred_cnt != 1) return 0;
+    pred = &fn->bbs[fn->preds[bb->pred_off]];
+    if (pred->last < 0 || fn->insts[pred->last].op != OP_BranchConditional) return 0;
+    branch = m->wp.data + fn->insts[pred->last].w_off;
+    test = get_fn_def(m, fn, branch[1], &op, NULL);
+    if (!test || (op != OP_IEqual && op != OP_INotEqual) || branch[2] == branch[3]
+            || bb->label_id != branch[op == OP_IEqual ? 3 : 2])
+        return 0;
+    if (is_const32(m, test[4], &value) && !value) mask = test[3];
+    else if (is_const32(m, test[3], &value) && !value) mask = test[4];
+    else return 0;
+    if (!get_self_ballot_predicate(m, fn, mask)) return 0;
+    mask_words = get_fn_def(m, fn, mask, &op, NULL);
+    ballot = mask_words[3];
+
+    /* A nonempty ballot branch is subgroup-uniform. Requiring the ballot
+     * in the predecessor also rules out divergent control between the
+     * ballot and the shuffle's block. */
+    if (m->id_fdef_inst[ballot] >= 0 && fn->insts[m->id_fdef_inst[ballot]].bb == (UINT32)(pred - fn->bbs))
+        return mask;
+    return 0;
+}
+
 /* Try to simplify a single instruction in-place or return a replacement SSA ID (0 = no replacement).
  * May also mutate instruction words in place (e.g. Select(Not(c), a, b) -> Select(c, b, a)). */
 static UINT32 try_simplify_inst(struct spv_mod *m, struct opt_fn *fn, struct opt_inst *in, bool *mutated_out)
@@ -2855,6 +2900,47 @@ static UINT32 try_simplify_inst(struct spv_mod *m, struct opt_fn *fn, struct opt
     UINT32 *w = m->wp.data + in->w_off;
     UINT16 op = in->op;
     UINT32 wc = in->wc;
+
+    if (op == OP_GroupNonUniformShuffle && wc == 6 && m->entry_exec_model == 5u /* GLCompute */)
+    {
+        UINT32 mask, scope, zero;
+
+        if (is_const32(m, w[3], &scope) && scope == 3u && (mask = get_nonempty_mask(m, fn, in)))
+        {
+            UINT16 lane_op, src_op;
+            const UINT32 *lane = get_fn_def(m, fn, w[5], &lane_op, NULL);
+            const UINT32 *src = get_fn_def(m, fn, w[4], &src_op, NULL);
+            bool bitcast = src && src_op == OP_Bitcast;
+
+            if (lane && lane_op == OP_Select && is_const32(m, lane[5], &zero) && !zero)
+            {
+                UINT16 cond_op;
+                const UINT32 *cond = get_fn_def(m, fn, lane[3], &cond_op, NULL);
+                bool taken;
+
+                if (is_const_bool(m, lane[3], &taken) && taken)
+                    lane = get_fn_def(m, fn, lane[4], &lane_op, NULL);
+                else if (cond && cond_op == OP_INotEqual && cond[3] == mask
+                        && is_const32(m, cond[4], &zero) && !zero)
+                    lane = get_fn_def(m, fn, lane[4], &lane_op, NULL);
+            }
+            if (bitcast) src = get_fn_def(m, fn, src[3], &src_op, NULL);
+            if (lane && lane_op == OP_ExtInst && (lane[0] >> 16) == 6 && lane[3] == m->glsl_ext_id
+                    && lane[4] == GLSL_FindILsb && lane[5] == mask && src && src_op == OP_Select
+                    && src[3] == get_self_ballot_predicate(m, fn, mask) && id_is_uniform(m, src[4]))
+            {
+                /* The first set bit names a participating lane that took
+                 * the true arm, whose value is identical in all lanes. */
+                if (!bitcast) return src[4];
+                w[0] = (4u << 16) | OP_Bitcast;
+                w[3] = src[4];
+                in->op = OP_Bitcast;
+                in->wc = 4;
+                *mutated_out = true;
+                return 0;
+            }
+        }
+    }
 
     /* Same-block duplicate OpPhi deduplication */
     if (op == OP_Phi && wc >= 5)
@@ -3200,8 +3286,8 @@ static UINT32 try_simplify_inst(struct spv_mod *m, struct opt_fn *fn, struct opt
                 && xs_spv_feature_on("XS_SPV_OPT_BALLOT_SELF"))
         {
             UINT32 lhs = ca ? b : a;
-            UINT16 lop = 0, mop = 0, bop = 0, eop = 0;
-            UINT32 lwc = 0, bwc = 0, ewc = 0;
+            UINT16 lop = 0, mop = 0;
+            UINT32 lwc = 0;
             const UINT32 *lw = get_fn_def(m, fn, lhs, &lop, &lwc);
             UINT32 mask_id = 0, lane_id = 0;
             if (lw && lop == OP_BitwiseAnd && lwc == 5)
@@ -3247,40 +3333,48 @@ static UINT32 try_simplify_inst(struct spv_mod *m, struct opt_fn *fn, struct opt
                 {
                     bool inv = (op == OP_IEqual);
                     const UINT32 *mw = get_fn_def(m, fn, mask_id, &mop, NULL);
+                    UINT32 pred;
                     if (mw && mop == OP_Not)
                     {
                         inv = !inv;
                         mask_id = mw[3];
                         mw = get_fn_def(m, fn, mask_id, &mop, NULL);
                     }
-                    if (mw && mop == OP_CompositeExtract && (mw[0] >> 16) == 5 && mw[4] == 0u)
+                    if ((pred = get_self_ballot_predicate(m, fn, mask_id)))
                     {
-                        const UINT32 *bw = get_fn_def(m, fn, mw[3], &bop, &bwc);
-                        UINT32 scope = 0;
-                        if (bw && bop == OP_GroupNonUniformBallot && bwc == 5
-                                && is_const32(m, bw[3], &scope) && scope == 3u /* Subgroup */)
+                        UINT32 nw[4] = {(4u << 16) | OP_LogicalNot, m->t_bool, w[2], pred}, noff;
+
+                        if (!inv) return pred;
+                        if ((noff = wp_alloc(&m->wp, nw, ARRAY_SIZE(nw))) != UINT32_MAX)
                         {
-                            UINT32 pred = bw[4];
-                            if (!inv) return pred;
-                            {
-                                UINT32 nw[4], noff;
-                                nw[0] = (4u << 16) | OP_LogicalNot;
-                                nw[1] = m->t_bool;
-                                nw[2] = w[2];
-                                nw[3] = pred;
-                                noff = wp_alloc(&m->wp, nw, 4);
-                                if (noff != UINT32_MAX)
-                                {
-                                    in->op = OP_LogicalNot;
-                                    in->wc = 4;
-                                    in->w_off = noff;
-                                    *mutated_out = true;
-                                    return 0;
-                                }
-                            }
+                            in->op = OP_LogicalNot;
+                            in->wc = ARRAY_SIZE(nw);
+                            in->w_off = noff;
+                            *mutated_out = true;
+                            return 0;
                         }
                     }
-                    (void)eop; (void)ewc;
+                    /* Each ballot's SSA definition dominates this use, so
+                     * the lane contributed to both ballots. Other lanes'
+                     * bits cannot affect the bit being queried here. */
+                    if (mw && (mw[0] >> 16) == 5 && m->entry_exec_model == 5u /* GLCompute */
+                            && ((!inv && (mop == OP_BitwiseAnd || mop == OP_BitwiseOr)) || mop == OP_BitwiseXor))
+                    {
+                        UINT32 p0 = get_self_ballot_predicate(m, fn, mw[3]);
+                        UINT32 p1 = get_self_ballot_predicate(m, fn, mw[4]);
+
+                        if (p0 && p1)
+                        {
+                            UINT16 bool_op = mop == OP_BitwiseAnd ? OP_LogicalAnd : mop == OP_BitwiseOr ?
+                                    OP_LogicalOr : inv ? OP_LogicalEqual : OP_LogicalNotEqual;
+                            w[0] = (5u << 16) | bool_op;
+                            w[3] = p0;
+                            w[4] = p1;
+                            in->op = bool_op;
+                            *mutated_out = true;
+                            return 0;
+                        }
+                    }
                 }
             }
         }
@@ -3692,7 +3786,25 @@ static bool fn_gvn_facts_simplify(struct spv_mod *m, struct opt_fn *fn, bool loc
                         if (is_id_operand(w, wc, k, false) && w[k] < rep_cap)
                         {
                             UINT32 v = resolve_rep(rep, rep_cap, w[k]);
-                            if (allow_facts && v < rep_cap && fact_val[v]) v = fact_val[v];
+                            while (allow_facts && v < rep_cap)
+                            {
+                                const UINT32 *select;
+                                UINT16 select_op;
+                                UINT32 cond;
+                                bool taken;
+
+                                if (fact_val[v])
+                                {
+                                    v = fact_val[v];
+                                    break;
+                                }
+                                select = get_fn_def(m, fn, v, &select_op, NULL);
+                                if (!select || select_op != OP_Select) break;
+                                cond = resolve_rep(rep, rep_cap, select[3]);
+                                if (cond < rep_cap && fact_val[cond]) cond = fact_val[cond];
+                                if (!is_const_bool(m, cond, &taken)) break;
+                                v = resolve_rep(rep, rep_cap, select[taken ? 4 : 5]);
+                            }
                             if (v != w[k]) { w[k] = v; *changed_out = true; }
                         }
                     }
@@ -4363,7 +4475,7 @@ static void fn_opt_mul_legacy(struct spv_mod *m, struct opt_fn *fn, UINT32 opt_f
     UINT32 i, r, nwords;
     UINT32 *strict_bits = NULL;
 
-    if (!xs_spv_feature_on("XS_SPV_OPT_MUL_LEGACY")) return;
+    if ((opt_flags & XS_SPV_OPT_FLAG_PRESERVE_FP) || !xs_spv_feature_on("XS_SPV_OPT_MUL_LEGACY")) return;
     keep_tex = xs_spv_feature_opt_in("XS_SPV_MUL_LEGACY_KEEP_TEX");
     for (i = 0; i < m->fn_cnt; ++i)
         if (m->fns[i].is_mul_legacy) { has_legacy_fn = true; break; }

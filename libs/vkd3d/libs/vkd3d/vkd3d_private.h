@@ -1965,6 +1965,7 @@ struct d3d12_device
     struct vkd3d_vk_descriptor_heap_layout vk_descriptor_heap_layouts[VKD3D_SET_INDEX_COUNT];
     bool use_vk_heaps;
     bool scarlett_descriptor_tables;
+    bool scarlett_can_require_wave32_compute;
 
     struct d3d12_descriptor_heap **heaps;
     size_t heap_capacity;

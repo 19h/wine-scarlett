@@ -22,6 +22,7 @@
 #include "wine/d3d12_private.h"
 #include "vkd3d_shaders.h"
 #include "vkd3d_shader_utils.h"
+#include "vulkan/spirv.h"
 
 /* ID3D12RootSignature */
 static inline struct d3d12_root_signature *impl_from_ID3D12RootSignature(ID3D12RootSignature *iface)
@@ -2754,6 +2755,23 @@ static bool uses_scarlett_descriptor_tables(const D3D12_SHADER_BYTECODE *code)
             && ((const uint32_t *)code->pShaderBytecode)[2] == WINE_D3D12_SCARLETT_SPIRV_GENERATOR;
 }
 
+static bool scarlett_compute_requires_wave32(const D3D12_SHADER_BYTECODE *code)
+{
+    const uint32_t *words = code->pShaderBytecode;
+    size_t i, count = code->BytecodeLength / sizeof(*words);
+
+    if (!is_spirv_bytecode(code) || (words[2] != WINE_D3D12_SCARLETT_SPIRV_GENERATOR
+            && words[2] != WINE_D3D12_SCARLETT_HOST_ONLY_SPIRV_GENERATOR))
+        return false;
+
+    /* The translator uses 32-bit ballots and lane indices both for guest
+     * Wave32 and for each half of a folded guest Wave64. */
+    for (i = 5; i + 1 < count && words[i] == ((2u << 16) | SpvOpCapability); i += 2)
+        if (words[i + 1] == SpvCapabilityGroupNonUniform)
+            return true;
+    return false;
+}
+
 static const VkBool32 scarlett_host_table_base = VK_FALSE;
 static const VkSpecializationMapEntry scarlett_table_base_entry =
         {WINE_D3D12_SCARLETT_HOST_TABLE_BASE_SPEC_ID, 0, sizeof(scarlett_host_table_base)};
@@ -2914,9 +2932,18 @@ static HRESULT vkd3d_create_compute_pipeline(struct d3d12_device *device,
         const struct compile_option_overrides *overrides, bool scarlett_descriptor_tables)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT subgroup_size;
     VkComputePipelineCreateInfo pipeline_info;
+    bool require_wave32 = scarlett_compute_requires_wave32(code);
     VkResult vr;
     HRESULT hr;
+
+    if (require_wave32 && !device->scarlett_can_require_wave32_compute && device->feature_options1.WaveLaneCountMin != 32)
+    {
+        WARN("Scarlett compute shader requires a subgroup size of 32; default is %u.\n",
+                device->feature_options1.WaveLaneCountMin);
+        return DXGI_ERROR_UNSUPPORTED;
+    }
 
     pipeline_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
     pipeline_info.pNext = NULL;
@@ -2926,6 +2953,14 @@ static HRESULT vkd3d_create_compute_pipeline(struct d3d12_device *device,
         return hr;
     if (scarlett_descriptor_tables)
         pipeline_info.stage.pSpecializationInfo = &scarlett_table_base_specialization;
+    if (require_wave32 && device->scarlett_can_require_wave32_compute)
+    {
+        TRACE("Requesting a subgroup size of 32 for the Scarlett compute stage.\n");
+        subgroup_size.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT;
+        subgroup_size.pNext = pipeline_info.stage.pNext;
+        subgroup_size.requiredSubgroupSize = 32;
+        pipeline_info.stage.pNext = &subgroup_size;
+    }
     pipeline_info.layout = vk_pipeline_layout;
     pipeline_info.basePipelineHandle = VK_NULL_HANDLE;
     pipeline_info.basePipelineIndex = -1;

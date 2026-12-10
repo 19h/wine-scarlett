@@ -27,7 +27,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x5853438du /* EXEC-guarded compute fetch batching and compute SSA simplifications. */
+#define SHADER_CACHE_VERSION 0x5853438eu /* Compute mask limits, explicit sample guards and SSA simplification. */
 #define MEM_CACHE_BUCKETS    1024u
 #define CACHE_DIR_CHARS (MAX_PATH - (ARRAY_SIZE(L"\\00000000000000000000000000000000.spv") - 1))
 
@@ -406,7 +406,8 @@ static void compute_shader_key(const void *bytecode, SIZE_T size, enum xs_hw_sta
             "XS_SPV_W64_SMART", "XS_SPV_HOIST_DESC", "XS_SPV_EMIT_SIMPLIFY",
             "XS_SPV_OPT_MEM2REG_MAX_BB", "XS_SPV_ANA_UNIFORM", "XS_SPV_NO_NOCONTRACT",
             "XS_SPV_INLINE_HELPERS", "XS_SPV_RDNA_FLOAT", "XS_SPV_FAST_MUL_LEGACY",
-            "XS_MS_DYNAMIC_OUT", "XS_SPV_CS_TILE_OPT",
+            "XS_MS_DYNAMIC_OUT", "XS_SPV_CS_TILE_OPT", "XS_SPV_RELAX_FP_MODE",
+            "XS_SPV_OPT_BALLOT_SELF", "XS_SPV_FINITE_MUL_LEGACY", "XS_SPV_OPT_MUL_LEGACY",
         };
         UINT32 ei;
         for (ei = 0; ei < ARRAY_SIZE(opt_envs); ++ei)

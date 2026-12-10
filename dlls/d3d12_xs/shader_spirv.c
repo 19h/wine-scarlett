@@ -1981,7 +1981,7 @@ static UINT32 ensure_fn_mul_legacy(struct spv_ctx *c, enum legacy_mul_nonzero no
         spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_f32); spv_put(&c->sec_body, pa);
         spv_op(&c->sec_body, SpvOpFunctionParameter, 3); spv_put(&c->sec_body, c->t_f32); spv_put(&c->sec_body, pb);
         spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, lbl);
-        if (c->opt_rdna_float)
+        if (c->opt_rdna_float && c->opt_relax_fp_mode)
         {
             if (nonzero != LEGACY_MUL_UNKNOWN)
                 z = emit_binop(c, SpvOpFOrdEqual, c->t_bool,
@@ -2096,19 +2096,20 @@ static UINT32 emit_f32_mul_legacy(struct spv_ctx *c, UINT32 a, UINT32 b)
     bool const_a, const_b;
 
     /* Multiplying a value by itself already gives positive zero for either zero sign. */
-    if (a == b || c->opt_fast_mul_legacy) return emit_binop(c, SpvOpFMul, c->t_f32, a, b);
+    if (a == b || (c->opt_relax_fp_mode && c->opt_fast_mul_legacy))
+        return emit_binop(c, SpvOpFMul, c->t_f32, a, b);
     const_a = find_const_bits(c, a, c->t_f32, &bits_a);
     const_b = find_const_bits(c, b, c->t_f32, &bits_b);
     if ((const_a && !(bits_a & 0x7fffffffu)) || (const_b && !(bits_b & 0x7fffffffu)))
         return const_f32_bits(c, 0);
     if (const_a && const_b) return emit_binop(c, SpvOpFMul, c->t_f32, a, b);
     /* A finite non-zero constant can never trigger 0 * Inf/NaN -> 0 (only -0.0 sign can differ). */
-    if (c->opt_rdna_float && ((const_a && (bits_a & 0x7fffffffu) < 0x7f800000u)
+    if (c->opt_rdna_float && c->opt_relax_fp_mode && ((const_a && (bits_a & 0x7fffffffu) < 0x7f800000u)
             || (const_b && (bits_b & 0x7fffffffu) < 0x7f800000u)))
         return emit_binop(c, SpvOpFMul, c->t_f32, a, b);
     /* Exact finite-operand tracking: two finite operands can never produce 0 * Inf/NaN;
      * one finite operand only needs a zero check on itself (1 compare vs 4 instructions). */
-    if (c->opt_rdna_float && c->opt_finite_mul_legacy)
+    if (c->opt_rdna_float && c->opt_relax_fp_mode && c->opt_finite_mul_legacy)
     {
         bool fin_a = is_ssa_finite(c, a);
         bool fin_b = is_ssa_finite(c, b);
@@ -9252,7 +9253,7 @@ static void emit_vop1_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sr
     }
     case 0x07u: /* v_cvt_u32_f32 (RDNA2 saturates [0, 0xffffffff] and maps NaN -> 0) */
     {
-        UINT32 is_nan, lo_oob, hi_oob, safe_f;
+        UINT32 hi_oob, safe_f;
         UINT32 h = c->w64_folded && c->w64_half, reg = src0 - GFX10_OP_VGPR0;
         bool from_uint = c->opt_cs_tile && c->bb_cache_active && (!in || !in->dpp_mode) && !c->dpp_lane_mask && !c->fp_mask_exec
                 && !((abs_m | neg_m) & 1) && reg < MAX_VGPRS && c->bb_v_f32[h][reg]
@@ -9265,21 +9266,25 @@ static void emit_vop1_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sr
              * destination is written. Keep the 2^32 check for u32 inputs
              * that round up to that value. */
             fa = c->bb_v_utof[h][reg].converted;
-            lo_oob = c->c_false;
+            hi_oob = emit_binop(c, SpvOpFOrdGreaterThanEqual, c->t_bool, fa, const_f32_bits(c, 0x4f800000u));
+            safe_f = emit_triop(c, SpvOpSelect, c->t_f32, hi_oob, const_f32_bits(c, 0), fa);
         }
         else
         {
+            UINT32 bits, invalid;
+
             fa = rd_op_f32(c, src0, lit, !!(abs_m & 1), !!(neg_m & 1));
-            is_nan = emit_f32_is_nan(c, fa);
-            lo_oob = emit_binop(c, SpvOpLogicalOr, c->t_bool, is_nan,
-                    emit_binop(c, SpvOpFOrdLessThanEqual, c->t_bool, fa, const_f32_bits(c, 0u)));
+            bits = emit_bitcast(c, c->t_u32, fa);
+            /* In unsigned bit order, negative values and positive NaNs are
+             * all above +Inf. Replace them with +0 before the range check. */
+            invalid = emit_binop(c, SpvOpUGreaterThan, c->t_bool, bits, const_u32(c, 0x7f800000u));
+            bits = emit_triop(c, SpvOpSelect, c->t_u32, invalid, const_u32(c, 0), bits);
+            hi_oob = emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, bits, const_u32(c, 0x4f800000u));
+            safe_f = emit_bitcast(c, c->t_f32, emit_glsl2(c, GLSLstd450UMin, c->t_u32,
+                    bits, const_u32(c, 0x4f7fffffu))); /* Largest float below 2^32. */
         }
-        hi_oob = emit_binop(c, SpvOpFOrdGreaterThanEqual, c->t_bool, fa, const_f32_bits(c, 0x4f800000u));
-        safe_f = emit_triop(c, SpvOpSelect, c->t_f32,
-                emit_binop(c, SpvOpLogicalOr, c->t_bool, lo_oob, hi_oob), const_f32_bits(c, 0u), fa);
         r = emit_unop(c, SpvOpConvertFToU, c->t_u32, safe_f);
         r = emit_triop(c, SpvOpSelect, c->t_u32, hi_oob, const_u32(c, 0xffffffffu), r);
-        if (!from_uint) r = emit_triop(c, SpvOpSelect, c->t_u32, lo_oob, const_u32(c, 0u), r);
         if (sdwa) wr_v_sdwa(c, dst_v, r, in->sdwa_dst_sel, in->sdwa_dst_unused); else wr_v_u32(c, dst_v, r);
         break;
     }
@@ -9287,7 +9292,7 @@ static void emit_vop1_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sr
     case 0x0cu: /* v_cvt_rpi_i32_f32 */
     case 0x0du: /* v_cvt_flr_i32_f32 */
     {
-        UINT32 is_nan, lo_oob, hi_oob, safe_f;
+        UINT32 bits, magnitude, is_nan, in_range, negative, saturated, safe_f;
         fa = rd_op_f32(c, src0, lit, !!(abs_m & 1), !!(neg_m & 1));
         if (op == 0x0du)
             fa = emit_glsl1(c, GLSLstd450Floor, c->t_f32, fa);
@@ -9299,16 +9304,18 @@ static void emit_vop1_core(struct spv_ctx *c, UINT16 op, UINT16 dst_v, UINT16 sr
             UINT32 up = emit_binop(c, SpvOpFOrdGreaterThanEqual, c->t_bool, fr, const_f32_bits(c, 0x3f000000u));
             fa = emit_triop(c, SpvOpSelect, c->t_f32, up, emit_binop(c, SpvOpFAdd, c->t_f32, fl, const_f32_bits(c, 0x3f800000u)), fl);
         }
-        is_nan = emit_f32_is_nan(c, fa);
-        lo_oob = emit_binop(c, SpvOpFOrdLessThanEqual, c->t_bool, fa, const_f32_bits(c, 0xcf000000u));
-        hi_oob = emit_binop(c, SpvOpFOrdGreaterThanEqual, c->t_bool, fa, const_f32_bits(c, 0x4f000000u));
-        safe_f = emit_triop(c, SpvOpSelect, c->t_f32,
-                emit_binop(c, SpvOpLogicalOr, c->t_bool, is_nan, emit_binop(c, SpvOpLogicalOr, c->t_bool, lo_oob, hi_oob)),
-                const_f32_bits(c, 0u), fa);
+        /* Both endpoints have magnitude 2^31. Handle -2^31 through the
+         * saturation arm too, so the conversion only sees in-range inputs. */
+        bits = emit_bitcast(c, c->t_u32, fa);
+        magnitude = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, bits, const_u32(c, 0x7fffffffu));
+        in_range = emit_binop(c, SpvOpULessThan, c->t_bool, magnitude, const_u32(c, 0x4f000000u));
+        is_nan = emit_binop(c, SpvOpUGreaterThan, c->t_bool, magnitude, const_u32(c, 0x7f800000u));
+        negative = emit_binop(c, SpvOpUGreaterThanEqual, c->t_bool, bits, const_u32(c, 0x80000000u));
+        saturated = emit_triop(c, SpvOpSelect, c->t_u32, negative, const_u32(c, 0x80000000u), const_u32(c, 0x7fffffffu));
+        saturated = emit_triop(c, SpvOpSelect, c->t_u32, is_nan, const_u32(c, 0u), saturated);
+        safe_f = emit_triop(c, SpvOpSelect, c->t_f32, in_range, fa, const_f32_bits(c, 0u));
         r = emit_bitcast(c, c->t_u32, emit_unop(c, SpvOpConvertFToS, c->t_i32, safe_f));
-        r = emit_triop(c, SpvOpSelect, c->t_u32, hi_oob, const_u32(c, 0x7fffffffu), r);
-        r = emit_triop(c, SpvOpSelect, c->t_u32, lo_oob, const_u32(c, 0x80000000u), r);
-        r = emit_triop(c, SpvOpSelect, c->t_u32, is_nan, const_u32(c, 0u), r);
+        r = emit_triop(c, SpvOpSelect, c->t_u32, in_range, r, saturated);
         if (sdwa) wr_v_sdwa(c, dst_v, r, in->sdwa_dst_sel, in->sdwa_dst_unused); else wr_v_u32(c, dst_v, r);
         break;
     }
@@ -14596,6 +14603,8 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
             UINT32 bias = 0, zref = 0, lod = 0;
             UINT32 dx[3] = {0}, dy[3] = {0}, coords[3] = {0};
             UINT32 tarr, tptr, img, smp, simg, coord_vec, res, k;
+            UINT32 active = 0, inactive = 0, merge = 0, old[4];
+            bool raw_result = in->d16 || (has_l && !has_c);
             bool smp_dyn = false;
             UINT32 vals[4], ncomp = 0;
 
@@ -14616,9 +14625,6 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
             if (img_dyn) add_decor(c, img, SpvDecorationNonUniform);
 
             smp = emit_image_sampler(c, sp, in->ssamp, has_c, &smp_dyn);
-
-            simg = emit_binop(c, SpvOpSampledImage, c->t_sampled_img_dim[eff_dim], img, smp);
-            if (img_dyn || smp_dyn) add_decor(c, simg, SpvDecorationNonUniform);
 
             /* Parse GFX10 vaddr components in strict hardware order */
             if (has_o) (void)mimg_rd_u32(c, in, &slot); /* Vulkan forbids dynamic Offset */
@@ -14676,6 +14682,37 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
                 }
             }
 
+            if (c->opt_cs_tile && !c->diag_on)
+            {
+                UINT32 exec = load_exec_bool(c);
+
+                /* Compute uses explicit LOD or gradients. Inactive lane
+                 * coordinates may hold unrelated VGPR bits. */
+                if (exec != c->c_true)
+                {
+                    UINT32 count = __builtin_popcount(in->dmask);
+
+                    if (in->d16) count = (count + 1) / 2;
+                    for (k = 0; k < count; ++k)
+                    {
+                        if (cur_old_dst_live(c))
+                            old[k] = raw_result ? rd_v_u32(c, in->vdata + k) : rd_v_f32(c, in->vdata + k);
+                        else
+                            old[k] = raw_result ? const_u32(c, 0) : const_f32_bits(c, 0);
+                    }
+                    active = alloc_id(c);
+                    inactive = alloc_id(c);
+                    merge = alloc_id(c);
+                    spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
+                    spv_put(&c->sec_body, merge); spv_put(&c->sec_body, SpvSelectionControlMaskNone);
+                    spv_op(&c->sec_body, SpvOpBranchConditional, 4);
+                    spv_put(&c->sec_body, exec); spv_put(&c->sec_body, active); spv_put(&c->sec_body, inactive);
+                    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, active);
+                }
+            }
+
+            simg = emit_binop(c, SpvOpSampledImage, c->t_sampled_img_dim[eff_dim], img, smp);
+            if (img_dyn || smp_dyn) add_decor(c, simg, SpvDecorationNonUniform);
             if (in->op == 0x60u)
             {
                 /* LOD derivatives use only the spatial coordinates, excluding the array layer. */
@@ -14763,7 +14800,41 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
             for (k = 0; k < 4; ++k)
                 if (in->dmask & (1u << k))
                     vals[ncomp++] = has_c ? ((k == 0) ? res : const_f32_bits(c, 0)) : emit_extract(c, c->t_f32, res, k);
-            if (has_l && !has_c && !in->d16)
+            if (merge)
+            {
+                UINT32 type = raw_result ? c->t_u32 : c->t_f32;
+
+                if (in->d16)
+                {
+                    for (k = 0; k < ncomp; k += 2)
+                        vals[k / 2] = pack_f16x2(c, vals[k], k + 1 < ncomp ? vals[k + 1] : const_f32_bits(c, 0));
+                    ncomp = (ncomp + 1) / 2;
+                }
+                else if (raw_result)
+                    for (k = 0; k < ncomp; ++k)
+                        vals[k] = emit_bitcast(c, c->t_u32, vals[k]);
+
+                spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, merge);
+                spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, inactive);
+                spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, merge);
+                spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, merge);
+                for (k = 0; k < ncomp; ++k)
+                {
+                    UINT32 result = alloc_id(c);
+
+                    spv_op(&c->sec_body, SpvOpPhi, 7);
+                    spv_put(&c->sec_body, type); spv_put(&c->sec_body, result);
+                    spv_put(&c->sec_body, vals[k]); spv_put(&c->sec_body, active);
+                    spv_put(&c->sec_body, old[k]); spv_put(&c->sec_body, inactive);
+                    vals[k] = result;
+                }
+                for (k = 0; k < ncomp; ++k)
+                {
+                    if (raw_result) wr_v_u32_unmasked(c, in->vdata + k, vals[k]);
+                    else wr_v_f32_unmasked(c, in->vdata + k, vals[k]);
+                }
+            }
+            else if (has_l && !has_c && !in->d16)
             {
                 /* Carry sampled bits across the guest EXEC merge. */
                 for (k = 0; k < ncomp; ++k)
@@ -15857,8 +15928,7 @@ static UINT32 emit_cs_2d_fetch_batch(struct spv_ctx *c, const struct xs_gfx10_in
     UINT32 count, index, meta, i, j, arrays[3], types[3], ptr_types[3];
     UINT8 saved_flags = c->cur_inst_flags;
 
-    if (in->op != 0 || in->dim != 1 || in->sbase >= MAX_SGPRS
-            || (c->opt_img_load_direct && (saved_flags & XS_INST_MIMG_FLOAT_ONLY))) return 0;
+    if (in->op != 0 || in->dim != 1 || in->sbase >= MAX_SGPRS) return 0;
     prov = &c->prov[in->sbase];
     index = get_fixed_desc_idx(c, in->sbase);
     if (prov->kind != PROV_HEAP_SRV || (prov->dyn_idx_var && !index)) return 0;
@@ -18612,21 +18682,13 @@ static bool loop_cmp(UINT32 cmp, UINT32 a, UINT32 b)
     }
 }
 
-/* The latch of span [L, R] in its plain shape: block R ends in s_cbranch_scc0/1 back to L, and the SCC it tests was
- * set by a 32-bit compare of one SGPR with an immediate, with nothing after it in the block that may write SCC. */
-static bool cfg_loop_find_latch(const struct spv_cfg_ctx *cfg, UINT32 L, UINT32 R, struct loop_counter *lc)
+/* Find a scalar compare reaching an SCC consumer in the same block. */
+static bool cfg_loop_find_compare(const struct spv_cfg_ctx *cfg, UINT32 R, UINT32 consumer,
+        struct loop_counter *lc)
 {
-    UINT32 succ[2], nsucc, t, i;
-    const struct xs_gfx10_inst *br;
+    UINT32 i;
 
-    t = cfg_block_succs(cfg, R, succ, &nsucc);
-    if (t >= cfg->bb_end_inst[R]) return false;
-    br = &cfg->insts[t];
-    if (br->enc != GFX10_ENC_SOPP || (br->op != 0x04u && br->op != 0x05u) || !nsucc || succ[0] != L)
-        return false;
-    lc->back_scc = (br->op == 0x05u);
-
-    for (i = t; i-- > cfg->bb_first_inst[R];)
+    for (i = consumer; i-- > cfg->bb_first_inst[R];)
     {
         const struct xs_gfx10_inst *in = &cfg->insts[i];
 
@@ -18675,25 +18737,85 @@ static bool cfg_loop_find_latch(const struct spv_cfg_ctx *cfg, UINT32 L, UINT32 
     return false;
 }
 
+/* A masked Wave32 latch can OR a guest loop limit into the completed-lane
+ * mask, then subtract those lanes from the remaining mask. Even though a
+ * scalar trip count alone cannot prove all lanes are gone, budget enough
+ * host passes for that guest limit to take effect. */
+static bool cfg_loop_find_mask_limit(const struct spv_cfg_ctx *cfg, UINT32 R, UINT32 t,
+        struct loop_counter *lc)
+{
+    const struct xs_gfx10_inst *insts = cfg->insts;
+    const struct xs_gfx10_inst *remove, *apply, *combine, *select;
+    UINT32 i, zero;
+
+    if (t - cfg->bb_first_inst[R] < 4u) return false;
+    remove = &insts[t - 1];
+    apply = &insts[t - 2];
+    combine = &insts[t - 3];
+    if (remove->enc != GFX10_ENC_SOP2 || remove->op != 0x14u /* s_andn2_b32 */
+            || remove->dst != remove->src0 || remove->dst >= MAX_SGPRS
+            || remove->src1 != GFX10_OP_EXEC_LO
+            || apply->enc != GFX10_ENC_SOP1 || apply->op != 0x3cu /* s_and_saveexec_b32 */
+            || apply->dst >= MAX_SGPRS || apply->src0 != combine->dst
+            || combine->enc != GFX10_ENC_SOP2 || combine->op != 0x10u /* s_or_b32 */
+            || combine->dst >= MAX_SGPRS || combine->dst == remove->dst)
+        return false;
+
+    for (i = t - 3; i-- > cfg->bb_first_inst[R];)
+    {
+        select = &insts[i];
+        if (select->enc == GFX10_ENC_VOP2 && select->op == 0x01u) /* v_cndmask_b32 */
+            continue;
+        if (select->enc != GFX10_ENC_SOP2 || select->op != 0x0au /* s_cselect_b32 */
+                || select->dst >= MAX_SGPRS || select->dst == remove->dst
+                || (select->dst != combine->src0 && select->dst != combine->src1)
+                || select->src0 != GFX10_OP_EXEC_LO
+                || !eval_imm_u32(select->src1, select->literal, &zero) || zero)
+            return false;
+        lc->back_scc = false; /* The select marks every active lane complete when SCC is true. */
+        return cfg_loop_find_compare(cfg, R, i, lc);
+    }
+    return false;
+}
+
 /* Sum of the constant additions to the counter from the top of block L to each block of the span. It has to be the
  * same on every path (st[] holds it per block), or the count per pass is not fixed. False when the register is
  * written in any other way inside the span, when there is a second branch back to L, or when some block can be
  * reached with two different sums (an addition under a condition, or inside an inner loop). On success *pre is the
  * sum at the latch compare and *step the sum over one whole pass. */
 static bool cfg_loop_counter_steps(const struct spv_cfg_ctx *cfg, UINT32 L, UINT32 R, const struct loop_counter *lc,
-        struct loop_bb_val *st, UINT32 *pre, UINT32 *step)
+        struct loop_bb_val *st, UINT32 *pending, UINT32 *pre, UINT32 *step, bool side_entry)
 {
-    UINT32 b, i, k, succ[2], nsucc, t;
+    UINT32 b, i, k, succ[2], nsucc, t, head = 0, tail = 0;
     bool have_pre = false, have_step = false;
 
-    for (b = L; b <= R; ++b) st[b].kind = LOOP_VAL_NONE;
+    for (b = L; b <= R; ++b) st[b] = (struct loop_bb_val){0};
     st[L].kind = LOOP_VAL_CONST;
-    st[L].val = 0;
-    for (b = L; b <= R; ++b)
+    pending[tail++] = L;
+    if (side_entry)
     {
-        bool reached = (st[b].kind == LOOP_VAL_CONST);
-        UINT32 sum = st[b].val, imm = 0;
+        for (b = 0; b < cfg->num_bbs; ++b)
+        {
+            if (b >= L && b <= R) continue;
+            cfg_block_succs(cfg, b, succ, &nsucc);
+            for (k = 0; k < nsucc; ++k)
+            {
+                UINT32 s = succ[k];
+                if (s < L || s > R || st[s].kind != LOOP_VAL_NONE) continue;
+                st[s].kind = LOOP_VAL_CONST;
+                pending[tail++] = s;
+            }
+        }
+    }
 
+    /* A nested loop can enter below its header. Follow the actual edges
+     * and accept a back edge only if it preserves the counter offset. */
+    while (head < tail)
+    {
+        UINT32 sum, imm = 0;
+
+        b = pending[head++];
+        sum = st[b].val;
         t = cfg_block_succs(cfg, b, succ, &nsucc);
         for (i = cfg->bb_first_inst[b]; i < t; ++i)
         {
@@ -18701,7 +18823,7 @@ static bool cfg_loop_counter_steps(const struct spv_cfg_ctx *cfg, UINT32 L, UINT
             if (b == R && i == lc->cmp_idx)
             {
                 *pre = sum;
-                have_pre = reached;
+                have_pre = true;
             }
             switch (classify_sgpr_write(&cfg->insts[i], lc->reg, &src, &imm))
             {
@@ -18713,9 +18835,6 @@ static bool cfg_loop_counter_steps(const struct spv_cfg_ctx *cfg, UINT32 L, UINT
             default:           return false;
             }
         }
-        /* A block no path from L gets to (every edge into a reached block is checked below, so "not reached" is
-         * final once its turn comes) only had its writes looked at. */
-        if (!reached) continue;
         for (k = 0; k < nsucc; ++k)
         {
             UINT32 s = succ[k];
@@ -18729,9 +18848,9 @@ static bool cfg_loop_counter_steps(const struct spv_cfg_ctx *cfg, UINT32 L, UINT
             }
             else if (st[s].kind == LOOP_VAL_NONE)
             {
-                if (s <= b) return false; /* an inner loop entered below its top */
                 st[s].kind = LOOP_VAL_CONST;
                 st[s].val = sum;
+                pending[tail++] = s;
             }
             else if (st[s].val != sum)
                 return false;
@@ -18801,12 +18920,12 @@ static bool cfg_loop_counter_chain(const struct spv_cfg_ctx *cfg, UINT32 L, UINT
  * and the loop's own branch back is not an entry. False when that value is not one constant, or when the span can
  * be entered anywhere but at its top. */
 static bool cfg_loop_counter_entry(const struct spv_cfg_ctx *cfg, UINT32 L, UINT32 R, const struct loop_counter *lc,
-        struct loop_bb_val *st, UINT32 *entry)
+        struct loop_bb_val *st, UINT32 *entry, bool side_entry)
 {
     UINT32 b, i, k, round, succ[2], nsucc, t;
     bool changed = true;
 
-    for (b = 0; b < cfg->num_bbs; ++b) st[b].kind = LOOP_VAL_NONE;
+    for (b = 0; b < cfg->num_bbs; ++b) st[b] = (struct loop_bb_val){0};
     st[0].kind = LOOP_VAL_VARYING; /* registers at program start are inputs */
     for (round = 0; changed; ++round)
     {
@@ -18834,10 +18953,10 @@ static bool cfg_loop_counter_entry(const struct spv_cfg_ctx *cfg, UINT32 L, UINT
             for (k = 0; k < nsucc; ++k)
             {
                 bool to_span = (succ[k] >= L && succ[k] <= R);
-                struct loop_bb_val *dst = &st[succ[k]];
+                struct loop_bb_val *dst = &st[to_span ? L : succ[k]];
 
                 if (in_span && to_span) continue;
-                if (to_span && succ[k] != L) return false;
+                if (to_span && succ[k] != L && !side_entry) return false;
                 if (dst->kind == LOOP_VAL_NONE)
                 {
                     *dst = out;
@@ -18862,17 +18981,30 @@ static bool cfg_loop_counter_entry(const struct spv_cfg_ctx *cfg, UINT32 L, UINT
  * branch back, at the end of the span, tests a compare of the counter with an immediate. Other exits only make the
  * loop shorter. One pass of the host loop is one arrival at that compare (inner loops are host loops of their own),
  * so the count is found by running the counter. */
-static UINT32 cfg_loop_const_trips(const struct spv_cfg_ctx *cfg, UINT32 L, UINT32 R)
+static UINT32 cfg_loop_const_trips(const struct spv_cfg_ctx *cfg, UINT32 L, UINT32 R,
+        bool wave32, bool *mask_limit)
 {
+    UINT32 succ[2], nsucc, t, pre = 0, step = 0, v = 0, n, trips = 0, *pending;
+    const struct xs_gfx10_inst *br;
     struct loop_counter lc;
     struct loop_bb_val *st;
-    UINT32 pre = 0, step = 0, v = 0, n, trips = 0;
 
-    if (!cfg_loop_find_latch(cfg, L, R, &lc)) return 0;
-    if (!(st = HeapAlloc(GetProcessHeap(), 0, cfg->num_bbs * sizeof(*st)))) return 0;
-    if ((cfg_loop_counter_steps(cfg, L, R, &lc, st, &pre, &step)
-            || cfg_loop_counter_chain(cfg, L, R, &lc, st, &pre, &step)) && step
-            && cfg_loop_counter_entry(cfg, L, R, &lc, st, &v))
+    t = cfg_block_succs(cfg, R, succ, &nsucc);
+    if (t >= cfg->bb_end_inst[R]) return 0;
+    br = &cfg->insts[t];
+    if (br->enc != GFX10_ENC_SOPP || (br->op != 0x04u && br->op != 0x05u) || !nsucc || succ[0] != L)
+        return 0;
+    lc.back_scc = (br->op == 0x05u);
+    if (!cfg_loop_find_compare(cfg, R, t, &lc))
+    {
+        if (!wave32 || br->op != 0x05u || !cfg_loop_find_mask_limit(cfg, R, t, &lc)) return 0;
+        *mask_limit = true;
+    }
+    if (!(st = HeapAlloc(GetProcessHeap(), 0, cfg->num_bbs * (sizeof(*st) + sizeof(*pending))))) return 0;
+    pending = (UINT32 *)(st + cfg->num_bbs);
+    if ((cfg_loop_counter_steps(cfg, L, R, &lc, st, pending, &pre, &step, *mask_limit)
+            || (!*mask_limit && cfg_loop_counter_chain(cfg, L, R, &lc, st, &pre, &step))) && step
+            && cfg_loop_counter_entry(cfg, L, R, &lc, st, &v, *mask_limit))
     {
         /* pass n compares entry + pre + (n - 1) * step, 32-bit wrap-around included */
         v += pre;
@@ -18898,6 +19030,7 @@ static UINT32 loop_pass_cap(struct spv_ctx *c, const struct spv_cfg_ctx *cfg, UI
     static UINT32 s_override;
     static int s_init;
     UINT32 cap, trips = 0;
+    bool mask_limit = false;
 
     if (proven_const_trips) *proven_const_trips = false;
     if (!s_init)
@@ -18914,12 +19047,12 @@ static UINT32 loop_pass_cap(struct spv_ctx *c, const struct spv_cfg_ctx *cfg, UI
     /* At the last nesting depth that still gets host loops, inner back branches are passes of this loop
      * (emit_cfg_region), so its passes are not the program's count. */
     if (!s_override && depth + 1u < ARRAY_SIZE(c->loop_iter_var))
-        trips = cfg_loop_const_trips(cfg, L, R);
+        trips = cfg_loop_const_trips(cfg, L, R, c->cs_mask_mode && c->prog->wave32, &mask_limit);
     if (s_override) cap = s_override;
     else if (trips > cap) cap = trips;
-    if (trips && !s_override && proven_const_trips)
+    if (trips && !mask_limit && proven_const_trips)
         *proven_const_trips = true;
-    if (!trips)
+    if (!trips || mask_limit)
     {
         c->cur_pc = cfg->bb_pcs[L];
         note_gap(c, XS_GAP_APPROX, XS_GAP_ENC_TRANSLATOR, XS_GAP_OP_LOOP_CAP);
@@ -20563,7 +20696,8 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
         add_cap(c, SpvCapabilityClipDistance);
     if (c->var_cull_distance)
         add_cap(c, SpvCapabilityCullDistance);
-    add_cap(c, SpvCapabilitySignedZeroInfNanPreserve);
+    if (!c->opt_relax_fp_mode)
+        add_cap(c, SpvCapabilitySignedZeroInfNanPreserve);
     if (c->used_subgroup_ops)
     {
         add_cap(c, SpvCapabilityGroupNonUniform);
@@ -20616,7 +20750,8 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
         add_cap(c, SpvCapabilityInt64ImageEXT);
         add_ext(c, "SPV_EXT_shader_image_int64");
     }
-    add_ext(c, "SPV_KHR_float_controls");
+    if (!c->opt_relax_fp_mode || c->t_v2f16)
+        add_ext(c, "SPV_KHR_float_controls");
     if (c->used_fma_khr)
         add_ext(c, "SPV_KHR_fma");
     if (c->var_barycentric)
@@ -20819,7 +20954,8 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
     {
         words[pos++] = 0x07230203u;
         words[pos++] = spv_ver;
-        words[pos++] = c->host_only_table_bases ? 0x58534331u : WINE_D3D12_SCARLETT_SPIRV_GENERATOR;
+        words[pos++] = c->host_only_table_bases ? WINE_D3D12_SCARLETT_HOST_ONLY_SPIRV_GENERATOR
+                : WINE_D3D12_SCARLETT_SPIRV_GENERATOR;
         words[pos++] = c->next_id;
         words[pos++] = 0u;
 
@@ -20844,6 +20980,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
         words[pos++] = (1u << 16) | SpvOpFunctionEnd;
 
         UINT32 opt_flags = c->has_class_check ? XS_SPV_OPT_FLAG_HAS_CLASS_CHECK : 0u;
+        if (!c->opt_relax_fp_mode) opt_flags |= XS_SPV_OPT_FLAG_PRESERVE_FP;
         if (!xs_spirv_optimize(&words, &pos, opt_flags))
             WARN("xs_spirv_optimize failed on stage=%u (%u words); using unoptimized module\n", prog->stage, pos);
 

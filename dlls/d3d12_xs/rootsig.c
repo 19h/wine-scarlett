@@ -136,6 +136,9 @@ void xs_root_sig_parse(struct xs_root_sig *rs, const BYTE *sanitized, SIZE_T siz
                         rs->params[i].num_dwords = 2;
                         rs->params[i].vk_binding = rd_bind++;
                         rs->has_root_descs = true;
+                        if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_SRV
+                                || p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_UAV)
+                            rs->has_root_srv = true;
                     }
                     ud_off += rs->params[i].num_dwords;
                 }

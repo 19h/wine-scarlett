@@ -823,7 +823,7 @@ static bool xs_async_compute_q_enabled(void)
     if (on < 0)
     {
         const char *e = XS_GETENV("XS_ASYNC_COMPUTE_Q");
-        on = (e && e[0] == '1' && !e[1]) ? 1 : 0;
+        on = !(e && e[0] == '0' && !e[1]) ? 1 : 0;
     }
     return on != 0;
 }
@@ -880,6 +880,24 @@ static void xs_opt_accumulate(struct xs_cmd_queue *q, struct xs_cmd_list *cl, co
                 * ((cl->dbg_ops[k].kind == 'C' || cl->dbg_ops[k].kind == 'M') ? (cl->dbg_ops[k].c ? cl->dbg_ops[k].c : 1) : 1);
     }
     ReleaseSRWLockExclusive(&s_opt_lock);
+}
+
+void xs_opt_collect_async_cl(struct xs_cmd_list *cl)
+{
+    ID3D12CommandQueue *hq = cl && cl->dev ? cl->dev->shared_host_queue : NULL;
+    UINT64 freq = 0, *ts = NULL;
+    D3D12_RANGE rr;
+    struct xs_cmd_queue fake_q;
+
+    if (!hq || !cl->dbg_ts_count || !cl->dbg_ts_buf) return;
+    if (FAILED(ID3D12CommandQueue_GetTimestampFrequency(hq, &freq)) || !freq) return;
+    rr.Begin = 0;
+    rr.End = (cl->dbg_ts_count + 1) * sizeof(UINT64);
+    if (FAILED(ID3D12Resource_Map(cl->dbg_ts_buf, 0, &rr, (void **)&ts)) || !ts) return;
+    fake_q.m_Type = cl->m_Type;
+    xs_opt_accumulate(&fake_q, cl, ts, cl->dbg_ts_count, freq);
+    rr.End = 0;
+    ID3D12Resource_Unmap(cl->dbg_ts_buf, 0, &rr);
 }
 
 static void xs_opt_frame_dump(struct xs_device *dev)
@@ -1464,6 +1482,22 @@ static BOOL CALLBACK xs_get_execute_and_signal(INIT_ONCE *once, void *param, voi
     return TRUE;
 }
 
+static BOOL CALLBACK xs_get_execute_sync(INIT_ONCE *once, void *param, void **context)
+{
+    PFN_vkd3d_queue_execute_sync *execute = param;
+
+    *execute = (void *)GetProcAddress(GetModuleHandleW(L"wined3d.dll"), "vkd3d_queue_execute_sync");
+    return TRUE;
+}
+
+static PFN_vkd3d_queue_execute_sync xs_backend_execute_sync(void)
+{
+    static INIT_ONCE init = INIT_ONCE_STATIC_INIT;
+    static PFN_vkd3d_queue_execute_sync fn;
+
+    return InitOnceExecuteOnce(&init, xs_get_execute_sync, &fn, NULL) ? fn : NULL;
+}
+
 static inline void xs_wc_fence(void)
 {
 #if defined(__x86_64__) || defined(__i386__)
@@ -1473,58 +1507,95 @@ static inline void xs_wc_fence(void)
 #endif
 }
 
-static UINT64 xs_cq_execute_with_epoch(struct xs_cmd_queue *q, UINT count,
-        ID3D12CommandList *const *lists, UINT chunk_size, LONG64 started,
+static UINT64 xs_cq_execute_with_epoch_sync(struct xs_cmd_queue *q,
+        unsigned int wait_count, const struct vkd3d_queue_fence_signal *waits,
+        UINT count, ID3D12CommandList *const *lists, UINT chunk_size, LONG64 started,
+        const struct vkd3d_queue_fence_signal *extra_sig,
         struct vkd3d_queue_fence_signal *guest, bool *transient_used)
 {
     static INIT_ONCE init = INIT_ONCE_STATIC_INIT;
     static PFN_vkd3d_queue_execute_and_signal backend_execute;
+    PFN_vkd3d_queue_execute_sync execute_sync = NULL;
     PFN_vkd3d_queue_execute_and_signal execute = NULL;
     struct vkd3d_queue_fence_signal signals[VKD3D_MAX_EXECUTE_SIGNALS];
-    unsigned int signal_count = 0;
+    unsigned int signal_count = 0, wi;
     ID3D12Fence *transient;
     UINT64 epoch, value;
     HRESULT hr;
 
     xs_wc_fence();
-    if (q->shares_host_queue && q->epoch_fence
-            && InitOnceExecuteOnce(&init, xs_get_execute_and_signal, &backend_execute, NULL))
-        execute = backend_execute;
-    epoch = q->epoch_fence && (execute || chunk_size) ? xs_cq_reserve_epoch(q) : 0;
-    if ((transient = execute ? xs_device_prepare_transient_signal(q->dev, &value) : NULL))
+    if (q->epoch_fence)
+    {
+        execute_sync = xs_backend_execute_sync();
+        if (!execute_sync && q->shares_host_queue
+                && InitOnceExecuteOnce(&init, xs_get_execute_and_signal, &backend_execute, NULL))
+            execute = backend_execute;
+    }
+    epoch = q->epoch_fence && (execute_sync || execute || chunk_size) ? xs_cq_reserve_epoch(q) : 0;
+    if ((transient = (execute_sync || execute) ? xs_device_prepare_transient_signal(q->dev, &value) : NULL))
         signals[signal_count++] = (struct vkd3d_queue_fence_signal){transient, value};
-    if (transient_used) *transient_used = !execute || transient;
+    if (transient_used) *transient_used = (!execute_sync && !execute) || transient;
     /* A long plain run shares its upload prelude and retirement point.
      * Keep the driver batches bounded and signal only after the last one. */
+    if (wait_count && (!execute_sync || (chunk_size && count > chunk_size)))
+    {
+        for (wi = 0; wi < wait_count; ++wi)
+            ID3D12CommandQueue_Wait(q->host_queue, waits[wi].fence, waits[wi].value);
+        wait_count = 0;
+    }
     while (chunk_size && count > chunk_size)
     {
         ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, chunk_size, lists);
         count -= chunk_size;
         lists += chunk_size;
     }
-    if (!execute)
+    if (!execute_sync && !execute)
     {
         ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, count, lists);
         xs_device_mark_transient_submitted(q->dev, q->host_queue);
+        if (extra_sig && extra_sig->fence)
+            ID3D12CommandQueue_Signal(q->host_queue, extra_sig->fence, extra_sig->value);
         return epoch ? xs_cq_finish_epoch(q, epoch, started,
                 ID3D12CommandQueue_Signal(q->host_queue, q->epoch_fence, epoch)) : xs_cq_signal_epoch(q, started);
     }
     signals[signal_count++] = (struct vkd3d_queue_fence_signal){q->epoch_fence, epoch};
-    if (guest)
+    if (extra_sig && extra_sig->fence && signal_count < VKD3D_MAX_EXECUTE_SIGNALS)
+        signals[signal_count++] = *extra_sig;
+    if (guest && signal_count < VKD3D_MAX_EXECUTE_SIGNALS)
     {
         signals[signal_count] = *guest;
-        if (SUCCEEDED(hr = execute(q->host_queue, count, lists, signal_count + 1, signals)))
+        hr = execute_sync
+                ? execute_sync(q->host_queue, wait_count, waits, count, lists, signal_count + 1, signals)
+                : execute(q->host_queue, count, lists, signal_count + 1, signals);
+        if (SUCCEEDED(hr))
             guest->fence = NULL;
     }
     /* A backend with a smaller signal limit can still attach the internal fences. */
-    if ((!guest || guest->fence) && FAILED(hr = execute(q->host_queue, count, lists, signal_count, signals)))
+    if (!guest || guest->fence)
     {
-        ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, count, lists);
-        if (transient) ID3D12CommandQueue_Signal(q->host_queue, transient, value);
-        hr = ID3D12CommandQueue_Signal(q->host_queue, q->epoch_fence, epoch);
+        hr = execute_sync
+                ? execute_sync(q->host_queue, wait_count, waits, count, lists, signal_count, signals)
+                : execute(q->host_queue, count, lists, signal_count, signals);
+        if (FAILED(hr))
+        {
+            for (wi = 0; wi < wait_count; ++wi)
+                ID3D12CommandQueue_Wait(q->host_queue, waits[wi].fence, waits[wi].value);
+            ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, count, lists);
+            if (transient) ID3D12CommandQueue_Signal(q->host_queue, transient, value);
+            if (extra_sig && extra_sig->fence)
+                ID3D12CommandQueue_Signal(q->host_queue, extra_sig->fence, extra_sig->value);
+            hr = ID3D12CommandQueue_Signal(q->host_queue, q->epoch_fence, epoch);
+        }
     }
     if (transient) ID3D12Fence_Release(transient);
     return xs_cq_finish_epoch(q, epoch, started, hr);
+}
+
+static UINT64 xs_cq_execute_with_epoch(struct xs_cmd_queue *q, UINT count,
+        ID3D12CommandList *const *lists, UINT chunk_size, LONG64 started,
+        struct vkd3d_queue_fence_signal *guest, bool *transient_used)
+{
+    return xs_cq_execute_with_epoch_sync(q, 0, NULL, count, lists, chunk_size, started, NULL, guest, transient_used);
 }
 
 static void xs_cq_retire_uploads(struct xs_cmd_queue *q, UINT32 slot, UINT64 epoch)
@@ -2256,16 +2327,22 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
         bool is_cmp = q->is_async_compute_host;
         bool has_waits = false;
 
-        static int s_fold_dw_sig = -1;
-        bool fold_guest;
+        static int s_fold_dw_sig = -1, s_async_up_nowait = -1;
+        bool fold_guest, has_volatile_clears = false;
         if (s_fold_dw_sig < 0)
         {
             const char *e = XS_GETENV("XS_FOLD_DW_SIGNAL");
-            s_fold_dw_sig = (e && e[0] == '1' && !e[1]) ? 1 : 0;
+            s_fold_dw_sig = (e && e[0] == '0' && !e[1]) ? 0 : 1;
+        }
+        if (s_async_up_nowait < 0)
+        {
+            const char *e = XS_GETENV("XS_ASYNC_UPLOAD_NOWAIT");
+            s_async_up_nowait = (e && !strcmp(e, "1")) ? 1 : 0;
         }
         for (i = 0; i < n; ++i)
         {
             if (u[i].wait_count) has_waits = true;
+            if (u[i].recording && u[i].recording->volatile_clears) has_volatile_clears = true;
             dw_total += u[i].dw_count;
             rb_total += u[i].rb_count;
         }
@@ -2280,25 +2357,42 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
             UINT64 *waited_dw = is_cmp ? &dev->cmp_waited_gfx_dw : &dev->gfx_waited_cmp_dw;
             UINT64 *waited_up = is_cmp ? &dev->cmp_waited_upload : &dev->gfx_waited_upload;
 
+            UINT64 need_other = 0;
+
             if (upload_cl)
             {
-                /* Wait for the other host queue before running uploads that can overwrite shared buffers/stride_buf,
-                 * then signal right after upload_cl so the other queue can wait on the upload WITHOUT waiting on our
-                 * main command lists — allowing graphics and async compute to overlap concurrently! */
-                if (other_v)
-                    ID3D12CommandQueue_Wait(q->host_queue, other_f, other_v);
-                xs_wc_fence();
-                ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, 1, &upload_cl);
+                /* Wait for the other host queue before running uploads that can overwrite shared buffers
+                 * (sync_watches, sparse, or volatile clears). Non-sync uploads only copy to monotonic
+                 * transient ring slices, safe-epoch stride pages, and brand-new raw textures, so they
+                 * never collide with in-flight work on the other queue! */
+                PFN_vkd3d_queue_execute_sync exec_sync = xs_backend_execute_sync();
+                bool need_up_wait = (other_v != 0) && (!s_async_up_nowait || sync || dev->sparse || has_volatile_clears);
+                struct vkd3d_queue_fence_signal up_wait = {other_f, other_v};
+                struct vkd3d_queue_fence_signal up_sig;
+
                 ++(*this_v);
-                ID3D12CommandQueue_Signal(q->host_queue, this_f, *this_v);
+                up_sig = (struct vkd3d_queue_fence_signal){this_f, *this_v};
+                xs_wc_fence();
+                if (!exec_sync || FAILED(exec_sync(q->host_queue, need_up_wait ? 1 : 0, &up_wait,
+                        1, &upload_cl, 1, &up_sig)))
+                {
+                    if (need_up_wait)
+                        ID3D12CommandQueue_Wait(q->host_queue, other_f, other_v);
+                    ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, 1, &upload_cl);
+                    ID3D12CommandQueue_Signal(q->host_queue, this_f, *this_v);
+                }
                 dev->upload_on_cmp = is_cmp;
                 dev->upload_sync_val = *this_v;
                 *waited_up = *this_v;
-                if (other_dw > *waited_dw) *waited_dw = other_dw;
+                if (need_up_wait && other_dw > *waited_dw) *waited_dw = other_dw;
+                if (!need_up_wait && has_waits && other_dw > *waited_dw)
+                {
+                    need_other = max(need_other, other_dw);
+                    *waited_dw = other_dw;
+                }
             }
             else
             {
-                UINT64 need_other = 0;
                 if (dev->upload_on_cmp != is_cmp && dev->upload_sync_val > *waited_up)
                 {
                     need_other = max(need_other, dev->upload_sync_val);
@@ -2309,8 +2403,6 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
                     need_other = max(need_other, other_dw);
                     *waited_dw = other_dw;
                 }
-                if (need_other)
-                    ID3D12CommandQueue_Wait(q->host_queue, other_f, need_other);
             }
             for (i = 0; i < n; ++i)
                 if (u[i].recording)
@@ -2318,10 +2410,13 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
             if (k)
             {
                 LONG64 ep_t0 = xs_exec_prof_enabled() ? xs_ft_now() : 0;
-                epoch = xs_cq_execute_with_epoch(q, k, host_cls, adj_chunk,
-                        gp_t0, fold_guest ? guest : NULL, &transient_used);
+                struct vkd3d_queue_fence_signal main_wait = {other_f, need_other};
+                struct vkd3d_queue_fence_signal main_sig;
+
                 ++(*this_v);
-                ID3D12CommandQueue_Signal(q->host_queue, this_f, *this_v);
+                main_sig = (struct vkd3d_queue_fence_signal){this_f, *this_v};
+                epoch = xs_cq_execute_with_epoch_sync(q, need_other ? 1 : 0, &main_wait,
+                        k, host_cls, adj_chunk, gp_t0, &main_sig, fold_guest ? guest : NULL, &transient_used);
                 if (dw_total)
                 {
                     if (is_cmp) dev->cmp_dw_val = *this_v;
@@ -2333,9 +2428,12 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
                     InterlockedIncrement(&g_exec_prof.vk_exec_n);
                 }
             }
-            else if (upload_cl)
+            else
             {
-                epoch = xs_cq_signal_epoch(q, gp_t0);
+                if (need_other)
+                    ID3D12CommandQueue_Wait(q->host_queue, other_f, need_other);
+                if (upload_cl)
+                    epoch = xs_cq_signal_epoch(q, gp_t0);
             }
         }
         else
@@ -2552,7 +2650,7 @@ static ULONGLONG xs_coalesce_ms(void)
     if (ms < 0)
     {
         const char *e = XS_GETENV("XS_COALESCE_MS");
-        ms = e ? atoi(e) : 3;
+        ms = e ? atoi(e) : 6;
         if (ms < 0) ms = 0;
     }
     return (ULONGLONG)ms;
@@ -4224,6 +4322,7 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
     if (q->dev)
     {
         q->dev->dbg_present_count = q->present_count;
+        if (q->present_count == 760) xs_desc_audit_heap_usage(q->dev);
         q->overlay_drops = xs_device_on_frame_present(q->dev);
     }
     if (q->dev && ReadAcquire(&q->dev->sched_held))
@@ -4363,6 +4462,15 @@ static HRESULT WINAPI xs_cq_PresentX(struct xs_cmd_queue *q, UINT plane_count,
     HRESULT hr = xs_cq_present_inner(q, plane_count, planes, params);
     xs_ft_add(XS_FT_PRESENT, ft0);
     xs_frame_stat(q);
+    if (q->present_count == 460 && q->dev)
+    {
+        struct xs_device *d = q->dev;
+        struct xs_desc_heap *dh = (d->desc_heaps && d->desc_heap_count) ? d->desc_heaps[0] : NULL;
+        WARN("LOCK_ADDRS dev=%p lock=%p stage=%p upload=%p submit=%p sched=%p stripe0=%p va=%p dh0=%p page=%p twin=%p flush=%p\n",
+                d, &d->lock, &d->stage_lock, &d->upload_lock, &d->submit_lock, &d->sched_lock,
+                &d->desc_stripe_locks[0], &d->va_index.lock, dh,
+                dh ? &dh->page_lock : NULL, dh ? &dh->twin_lock : NULL, dh ? &dh->flush_lock : NULL);
+    }
     if (xs_draw_prof_enabled() && q->dev->in_3d_world >= 2 && (q->present_count % 15) == 0)
     {
         LARGE_INTEGER fq;

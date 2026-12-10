@@ -27,7 +27,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x58534384u /* Wave 8B: w64 CS unfolding, direct f32 image_load SRV, fast FP (med3/trig/fract), relax FP mode, targeted mul_legacy, cs_mask_mode uniformity fix. */
+#define SHADER_CACHE_VERSION 0x58534388u /* Wave 19B: SSBO heap & root buffer UAVs (VK_DESCRIPTOR_TYPE_STORAGE_BUFFER). */
 #define MEM_CACHE_BUCKETS    1024u
 #define CACHE_DIR_CHARS (MAX_PATH - (ARRAY_SIZE(L"\\00000000000000000000000000000000.spv") - 1))
 
@@ -264,6 +264,8 @@ static void compute_shader_key(const void *bytecode, SIZE_T size, enum xs_hw_sta
 
     if (rs && rs->has_inline_sampler_slots) h1 ^= 0x3c2393aba97aa12bull;
     if (a8_rt_mask & XS_SHADER_RAW_WINDOW) h1 ^= 0x5853524157520003ull;
+    if (a8_rt_mask & XS_SHADER_SSBO_BUF_SRV) h1 ^= 0x58535353424f5352ull;
+    if (a8_rt_mask & XS_SHADER_SSBO_ROOT_SRV) h1 ^= 0x5853524f4f545353ull;
     if (a8_rt_mask & XS_SHADER_WIDE_BUFFER_SRV) h1 ^= 0x5853524f57530003ull; /* Wide SRV row addressing. */
     if (a8_rt_mask & XS_SHADER_BUFFER_EXEC_GUARD) h1 ^= 0x5853424558454301ull; /* Guard fused load and arithmetic regions. */
     if (a8_rt_mask)
@@ -284,6 +286,7 @@ static void compute_shader_key(const void *bytecode, SIZE_T size, enum xs_hw_sta
             "XS_SPV_W64_SMART", "XS_SPV_HOIST_DESC", "XS_SPV_EMIT_SIMPLIFY",
             "XS_SPV_OPT_MEM2REG_MAX_BB", "XS_SPV_ANA_UNIFORM", "XS_SPV_NO_NOCONTRACT",
             "XS_SPV_INLINE_HELPERS", "XS_SPV_RDNA_FLOAT", "XS_SPV_FAST_MUL_LEGACY",
+            "XS_MS_DYNAMIC_OUT",
         };
         UINT32 ei;
         for (ei = 0; ei < ARRAY_SIZE(opt_envs); ++ei)

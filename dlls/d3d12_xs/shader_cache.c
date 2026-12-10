@@ -27,7 +27,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x58534388u /* Wave 19B: SSBO heap & root buffer UAVs (VK_DESCRIPTOR_TYPE_STORAGE_BUFFER). */
+#define SHADER_CACHE_VERSION 0x5853438du /* EXEC-guarded compute fetch batching and compute SSA simplifications. */
 #define MEM_CACHE_BUCKETS    1024u
 #define CACHE_DIR_CHARS (MAX_PATH - (ARRAY_SIZE(L"\\00000000000000000000000000000000.spv") - 1))
 
@@ -64,6 +64,8 @@ static struct xs_u128_set g_used_pso_set;
 static struct xs_u128_set g_disk_spv_set;
 static bool               g_used_pso_loaded;
 static HANDLE             g_used_pso_file = INVALID_HANDLE_VALUE;
+static WCHAR              g_used_pso_path[MAX_PATH];
+static bool               g_used_pso_path_ready;
 
 static bool u128_set_grow(struct xs_u128_set *s, UINT32 new_cap)
 {
@@ -155,17 +157,91 @@ static bool parse_hex64(const WCHAR *s, UINT64 *out)
     return true;
 }
 
-static void init_preload_indices(void)
+static void normalize_win_path(WCHAR *dst, size_t cap, const WCHAR *src)
 {
-    WCHAR path[MAX_PATH];
+    size_t di = 0, si = 0;
+
+    if (!cap) return;
+    if (!wcsncmp(src, L"\\??\\unix\\", 9) || !wcsncmp(src, L"\\\\?\\unix\\", 9))
+    {
+        if (cap > 3) { dst[di++] = L'Z'; dst[di++] = L':'; dst[di++] = L'\\'; }
+        si = 9;
+    }
+    else if (src[0] == L'/')
+    {
+        if (cap > 2) { dst[di++] = L'Z'; dst[di++] = L':'; }
+    }
+    for (; src[si] && di + 1 < cap; ++si)
+        dst[di++] = (src[si] == L'/') ? L'\\' : src[si];
+    dst[di] = 0;
+}
+
+static void ensure_parent_dirs(const WCHAR *filepath)
+{
+    WCHAR tmp[MAX_PATH];
+    size_t i, len = wcslen(filepath);
+
+    if (len >= MAX_PATH) return;
+    wcscpy(tmp, filepath);
+    for (i = 0; i < len; ++i)
+    {
+        if (tmp[i] == L'\\' && i > 2)
+        {
+            tmp[i] = 0;
+            CreateDirectoryW(tmp, NULL);
+            tmp[i] = L'\\';
+        }
+    }
+}
+
+static void resolve_used_pso_path(void)
+{
+    WCHAR raw[MAX_PATH], base[MAX_PATH];
+    DWORD len;
+
+    len = GetEnvironmentVariableW(L"XS_USED_PSOS_PATH", raw, ARRAY_SIZE(raw));
+    if (len && len < ARRAY_SIZE(raw))
+    {
+        normalize_win_path(g_used_pso_path, ARRAY_SIZE(g_used_pso_path), raw);
+        ensure_parent_dirs(g_used_pso_path);
+        g_used_pso_path_ready = true;
+        return;
+    }
+    len = GetEnvironmentVariableW(L"XDG_CACHE_HOME", raw, ARRAY_SIZE(raw));
+    if (len && len < ARRAY_SIZE(raw) - 32)
+    {
+        normalize_win_path(base, ARRAY_SIZE(base), raw);
+        swprintf(g_used_pso_path, ARRAY_SIZE(g_used_pso_path), L"%ls\\d3d12_xs\\used_psos.idx", base);
+        ensure_parent_dirs(g_used_pso_path);
+        g_used_pso_path_ready = true;
+        return;
+    }
+    len = GetEnvironmentVariableW(L"WINEHOMEDIR", raw, ARRAY_SIZE(raw));
+    if (!len || len >= ARRAY_SIZE(raw) - 40)
+        len = GetEnvironmentVariableW(L"HOME", raw, ARRAY_SIZE(raw));
+    if (len && len < ARRAY_SIZE(raw) - 40)
+    {
+        normalize_win_path(base, ARRAY_SIZE(base), raw);
+        swprintf(g_used_pso_path, ARRAY_SIZE(g_used_pso_path), L"%ls\\.cache\\d3d12_xs\\used_psos.idx", base);
+        ensure_parent_dirs(g_used_pso_path);
+        g_used_pso_path_ready = true;
+        return;
+    }
+    if (g_cache_dir_ready)
+    {
+        swprintf(g_used_pso_path, ARRAY_SIZE(g_used_pso_path), L"%ls\\used_psos.idx", g_cache_dir);
+        g_used_pso_path_ready = true;
+    }
+}
+
+static UINT32 load_used_pso_file(const WCHAR *path, bool append_to_shared)
+{
     HANDLE fh;
+    UINT32 added = 0;
 
-    if (!g_cache_dir_ready) return;
-
-    swprintf(path, MAX_PATH, L"%ls\\used_psos.idx", g_cache_dir);
     fh = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (fh != INVALID_HANDLE_VALUE)
+    if (fh == INVALID_HANDLE_VALUE) return 0;
     {
         BYTE hdr[8];
         DWORD rd = 0;
@@ -176,15 +252,57 @@ static void init_preload_indices(void)
             {
                 UINT32 n = rd / sizeof(chunk[0]), i;
                 for (i = 0; i < n; ++i)
-                    u128_set_insert(&g_used_pso_set, chunk[i].h0, chunk[i].h1);
+                {
+                    if (u128_set_insert(&g_used_pso_set, chunk[i].h0, chunk[i].h1))
+                    {
+                        added++;
+                        if (append_to_shared && g_used_pso_path_ready)
+                        {
+                            DWORD wr = 0;
+                            if (g_used_pso_file == INVALID_HANDLE_VALUE)
+                            {
+                                LARGE_INTEGER fsz = {0};
+                                g_used_pso_file = CreateFileW(g_used_pso_path, FILE_APPEND_DATA | GENERIC_READ,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                                if (g_used_pso_file != INVALID_HANDLE_VALUE
+                                        && GetFileSizeEx(g_used_pso_file, &fsz) && fsz.QuadPart == 0)
+                                {
+                                    static const BYTE out_hdr[8] = "XSPSO1\0\0";
+                                    WriteFile(g_used_pso_file, out_hdr, 8, &wr, NULL);
+                                }
+                            }
+                            if (g_used_pso_file != INVALID_HANDLE_VALUE)
+                                WriteFile(g_used_pso_file, &chunk[i], sizeof(chunk[i]), &wr, NULL);
+                        }
+                    }
+                }
             }
-            if (g_used_pso_set.count > 0)
-                g_used_pso_loaded = true;
         }
-        CloseHandle(fh);
+    }
+    CloseHandle(fh);
+    return added;
+}
+
+static void init_preload_indices(void)
+{
+    WCHAR path[MAX_PATH];
+
+    resolve_used_pso_path();
+    if (g_used_pso_path_ready)
+        load_used_pso_file(g_used_pso_path, false);
+
+    /* Seamlessly migrate any legacy per-cache-dir used_psos.idx into the shared index */
+    if (g_cache_dir_ready)
+    {
+        swprintf(path, MAX_PATH, L"%ls\\used_psos.idx", g_cache_dir);
+        if (!g_used_pso_path_ready || _wcsicmp(path, g_used_pso_path) != 0)
+            load_used_pso_file(path, true);
     }
 
-    if (!g_used_pso_loaded)
+    if (g_used_pso_set.count > 0)
+        g_used_pso_loaded = true;
+
+    if (!g_used_pso_loaded && g_cache_dir_ready)
     {
         WIN32_FIND_DATAW fd;
         HANDLE sh;
@@ -203,8 +321,9 @@ static void init_preload_indices(void)
             FindClose(sh);
         }
     }
-    WARN("PRELOAD_IDX used_psos=%u disk_spv=%u dir_ready=%u\n",
-            g_used_pso_set.count, g_disk_spv_set.count, g_cache_dir_ready ? 1u : 0u);
+    WARN("PRELOAD_IDX used_psos=%u disk_spv=%u dir_ready=%u path=%ls\n",
+            g_used_pso_set.count, g_disk_spv_set.count, g_cache_dir_ready ? 1u : 0u,
+            g_used_pso_path_ready ? g_used_pso_path : L"<none>");
 }
 
 volatile LONG   xs_shader_stat_mem_hits;
@@ -268,6 +387,7 @@ static void compute_shader_key(const void *bytecode, SIZE_T size, enum xs_hw_sta
     if (a8_rt_mask & XS_SHADER_SSBO_ROOT_SRV) h1 ^= 0x5853524f4f545353ull;
     if (a8_rt_mask & XS_SHADER_WIDE_BUFFER_SRV) h1 ^= 0x5853524f57530003ull; /* Wide SRV row addressing. */
     if (a8_rt_mask & XS_SHADER_BUFFER_EXEC_GUARD) h1 ^= 0x5853424558454301ull; /* Guard fused load and arithmetic regions. */
+    if (a8_rt_mask & XS_SHADER_MS_NO_PS) h1 ^= 0x58534d534e4f5053ull;
     if (a8_rt_mask)
     {
         h0 ^= ((UINT64)a8_rt_mask << 48) ^ 0xa8a8a8a8ull;
@@ -286,7 +406,7 @@ static void compute_shader_key(const void *bytecode, SIZE_T size, enum xs_hw_sta
             "XS_SPV_W64_SMART", "XS_SPV_HOIST_DESC", "XS_SPV_EMIT_SIMPLIFY",
             "XS_SPV_OPT_MEM2REG_MAX_BB", "XS_SPV_ANA_UNIFORM", "XS_SPV_NO_NOCONTRACT",
             "XS_SPV_INLINE_HELPERS", "XS_SPV_RDNA_FLOAT", "XS_SPV_FAST_MUL_LEGACY",
-            "XS_MS_DYNAMIC_OUT",
+            "XS_MS_DYNAMIC_OUT", "XS_SPV_CS_TILE_OPT",
         };
         UINT32 ei;
         for (ei = 0; ei < ARRAY_SIZE(opt_envs); ++ei)
@@ -1170,14 +1290,12 @@ void xs_used_pso_record(UINT64 k0, UINT64 k1)
     ReleaseSRWLockShared(&g_used_pso_lock);
 
     AcquireSRWLockExclusive(&g_used_pso_lock);
-    if (u128_set_insert(&g_used_pso_set, k0, k1) && g_cache_dir_ready)
+    if (u128_set_insert(&g_used_pso_set, k0, k1) && g_used_pso_path_ready)
     {
         if (g_used_pso_file == INVALID_HANDLE_VALUE)
         {
-            WCHAR path[MAX_PATH];
             LARGE_INTEGER fsz = {0};
-            swprintf(path, MAX_PATH, L"%ls\\used_psos.idx", g_cache_dir);
-            g_used_pso_file = CreateFileW(path, FILE_APPEND_DATA | GENERIC_READ,
+            g_used_pso_file = CreateFileW(g_used_pso_path, FILE_APPEND_DATA | GENERIC_READ,
                     FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
             if (g_used_pso_file != INVALID_HANDLE_VALUE
                     && GetFileSizeEx(g_used_pso_file, &fsz) && fsz.QuadPart == 0)

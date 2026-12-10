@@ -508,32 +508,36 @@ static bool xs_needs_placed_watch(const struct xs_resource *res)
 static bool xs_update_placed_watch_order(struct xs_device *dev, struct xs_resource *res, bool add)
 {
     struct xs_resource **bufs = dev->wbuf_cache;
-    UINT_PTR address = (UINT_PTR)res->cpu_ptr;
-    UINT32 count = dev->wbuf_count, lo = 0, hi = count;
+    UINT32 count = dev->wbuf_count;
 
     if (count < XS_PLACED_WATCH_SORT_MIN + !add || (add && count == dev->wbuf_cap))
         return false;
 
-    while (lo < hi)
-    {
-        UINT32 mid = lo + (hi - lo) / 2;
-
-        if ((UINT_PTR)bufs[mid]->cpu_ptr < address) lo = mid + 1;
-        else hi = mid;
-    }
-
+    /* O(1) append / swap-with-last keeps untouched indices stable so creating or
+     * freeing one placed buffer invalidates only 1-2 watch groups instead of
+     * shifting thousands of entries and blowing away plan->prepared. */
     if (add)
     {
-        memmove(bufs + lo + 1, bufs + lo, (count - lo) * sizeof(*bufs));
-        bufs[lo] = res;
+        bufs[count] = res;
+        res->wbuf_idx = count;
         ++dev->wbuf_count;
     }
     else
     {
-        while (lo < count && bufs[lo]->cpu_ptr == res->cpu_ptr && bufs[lo] != res) ++lo;
-        if (lo == count || bufs[lo] != res) return false;
+        UINT32 idx = res->wbuf_idx;
+        if (idx >= count || bufs[idx] != res)
+        {
+            for (idx = 0; idx < count && bufs[idx] != res; ++idx) ;
+            if (idx == count) return false;
+        }
         --dev->wbuf_count;
-        memmove(bufs + lo, bufs + lo + 1, (dev->wbuf_count - lo) * sizeof(*bufs));
+        if (idx < dev->wbuf_count)
+        {
+            struct xs_resource *last = bufs[dev->wbuf_count];
+            bufs[idx] = last;
+            last->wbuf_idx = idx;
+        }
+        res->wbuf_idx = ~0u;
     }
     return true;
 }
@@ -3728,7 +3732,16 @@ static void xs_raw_enqueue_dirty_locked(struct xs_device *dev, struct xs_resourc
 
 static void xs_mark_remapped_resource(struct xs_device *dev, struct xs_resource *res, ULONGLONG now_ms)
 {
-    if (res->is_raw_placed && res->sparse) return;
+    if (res->is_raw_placed)
+    {
+        if (res->sparse) return;
+        if (__atomic_load_n(&res->raw_zero_sweeps, __ATOMIC_ACQUIRE))
+        {
+            /* Dead/unnamed raw copy: defer dirtying until/unless a view resurrects it. */
+            __atomic_store_n(&res->raw_deferred_remap, true, __ATOMIC_RELEASE);
+            return;
+        }
+    }
     xs_resource_mark_cpu_dirty(res);
     res->last_scan_ms = 0;
     res->last_change_ms = now_ms;
@@ -3879,6 +3892,12 @@ static bool xs_va_has_gpu_tex_locked(const struct xs_device *dev, UINT64 va)
 static void xs_mark_stream_dirty_resource_locked(struct xs_device *dev, struct xs_resource *res, UINT32 kind)
 {
     if (!res || res->sparse || xs_tex_is_gpu_owned(res)) return;
+    if (res->is_raw_placed && __atomic_load_n(&res->raw_zero_sweeps, __ATOMIC_ACQUIRE))
+    {
+        /* Dead/unnamed raw copy: skip dirty enqueue unless a new view resurrects it. */
+        __atomic_store_n(&res->raw_deferred_dirty, true, __ATOMIC_RELEASE);
+        return;
+    }
     if (kind == GAMEOS_TEX_EVENT_MAP && res->is_raw_placed && xs_va_has_gpu_tex_locked(dev, res->xbox_va))
         return;
     __atomic_store_n(&res->stream_dirty, true, __ATOMIC_RELEASE);
@@ -4805,6 +4824,22 @@ static bool xs_collect_add_locked(struct xs_texture_check *c, UINT32 *n, UINT32 
     return true;
 }
 
+struct xs_tex_check_pool_slot
+{
+    PTP_WORK work;
+    struct xs_texture_check *cur;
+    LONG in_use;
+};
+
+static struct xs_tex_check_pool_slot xs_tex_check_pool[2];
+
+static void CALLBACK xs_tex_check_pool_proc(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
+{
+    struct xs_tex_check_pool_slot *slot = context;
+    struct xs_texture_check *chk = __atomic_load_n(&slot->cur, __ATOMIC_ACQUIRE);
+    if (chk) xs_texture_check_proc(instance, chk, work);
+}
+
 static SRWLOCK xs_collect_lock = SRWLOCK_INIT;
 
 static UINT32 xs_device_collect_dirty_placed_resources_inner(struct xs_device *dev,
@@ -4929,7 +4964,8 @@ static UINT32 xs_device_collect_dirty_placed_resources_inner(struct xs_device *d
         for (i = 0; i < rsweep && n_dirty < cap; ++i)
         {
             struct xs_resource *res = dev->raw_placed_res[(rstart + i) % rn];
-            if (!res || res->sparse || res->collect_gen == gen) continue;
+            if (!res || res->sparse || res->collect_gen == gen
+                    || __atomic_load_n(&res->raw_zero_sweeps, __ATOMIC_ACQUIRE)) continue;
             if (!xs_collect_add_locked(&check, &n_cand, cand_cap, res, false, gen))
                 xs_check_dirty_placed_tex_locked(res, now_ms, false, true, out_texs, &n_dirty, cap);
         }
@@ -4941,8 +4977,9 @@ static UINT32 xs_device_collect_dirty_placed_resources_inner(struct xs_device *d
     if (n_cand)
     {
         struct xs_resource *overflow_buf[512];
+        struct xs_tex_check_pool_slot *slot = NULL;
         PTP_WORK work = NULL;
-        UINT32 helpers = min(n_cand / 32, 7);
+        UINT32 helpers = min(n_cand / 32, 7), s;
         InitializeSRWLock(&check.lock);
         check.count = n_cand;
         check.now_ms = now_ms;
@@ -4952,13 +4989,42 @@ static UINT32 xs_device_collect_dirty_placed_resources_inner(struct xs_device *d
         check.overflow = overflow_buf;
         check.n_overflow = 0;
         check.overflow_cap = ARRAY_SIZE(overflow_buf);
-        if (helpers && (work = CreateThreadpoolWork(xs_texture_check_proc, &check, NULL)))
-            for (i = 0; i < helpers; ++i) SubmitThreadpoolWork(work);
+        if (helpers)
+        {
+            for (s = 0; s < ARRAY_SIZE(xs_tex_check_pool); ++s)
+            {
+                if (InterlockedCompareExchange(&xs_tex_check_pool[s].in_use, 1, 0) == 0)
+                {
+                    slot = &xs_tex_check_pool[s];
+                    if (!slot->work)
+                        slot->work = CreateThreadpoolWork(xs_tex_check_pool_proc, slot, NULL);
+                    if (slot->work)
+                    {
+                        __atomic_store_n(&slot->cur, &check, __ATOMIC_RELEASE);
+                        work = slot->work;
+                    }
+                    else
+                    {
+                        InterlockedExchange(&slot->in_use, 0);
+                        slot = NULL;
+                    }
+                    break;
+                }
+            }
+            if (!work) work = CreateThreadpoolWork(xs_texture_check_proc, &check, NULL);
+            if (work)
+                for (i = 0; i < helpers; ++i) SubmitThreadpoolWork(work);
+        }
         xs_texture_check_proc(NULL, &check, NULL);
         if (work)
         {
             WaitForThreadpoolWorkCallbacks(work, FALSE);
-            CloseThreadpoolWork(work);
+            if (slot)
+            {
+                __atomic_store_n(&slot->cur, NULL, __ATOMIC_RELEASE);
+                InterlockedExchange(&slot->in_use, 0);
+            }
+            else CloseThreadpoolWork(work);
         }
         n_dirty = check.n_dirty;
         if (check.n_overflow)
@@ -5030,8 +5096,9 @@ UINT32 xs_device_collect_raw_dirty_textures(struct xs_device *dev,
     if (n_cand)
     {
         struct xs_resource *overflow_buf[512];
+        struct xs_tex_check_pool_slot *slot = NULL;
         PTP_WORK work = NULL;
-        UINT32 helpers = min(n_cand / 32, 7);
+        UINT32 helpers = min(n_cand / 32, 7), s;
         InitializeSRWLock(&check.lock);
         check.count = n_cand;
         check.now_ms = now_ms;
@@ -5041,13 +5108,42 @@ UINT32 xs_device_collect_raw_dirty_textures(struct xs_device *dev,
         check.overflow = overflow_buf;
         check.n_overflow = 0;
         check.overflow_cap = ARRAY_SIZE(overflow_buf);
-        if (helpers && (work = CreateThreadpoolWork(xs_texture_check_proc, &check, NULL)))
-            for (i = 0; i < helpers; ++i) SubmitThreadpoolWork(work);
+        if (helpers)
+        {
+            for (s = 0; s < ARRAY_SIZE(xs_tex_check_pool); ++s)
+            {
+                if (InterlockedCompareExchange(&xs_tex_check_pool[s].in_use, 1, 0) == 0)
+                {
+                    slot = &xs_tex_check_pool[s];
+                    if (!slot->work)
+                        slot->work = CreateThreadpoolWork(xs_tex_check_pool_proc, slot, NULL);
+                    if (slot->work)
+                    {
+                        __atomic_store_n(&slot->cur, &check, __ATOMIC_RELEASE);
+                        work = slot->work;
+                    }
+                    else
+                    {
+                        InterlockedExchange(&slot->in_use, 0);
+                        slot = NULL;
+                    }
+                    break;
+                }
+            }
+            if (!work) work = CreateThreadpoolWork(xs_texture_check_proc, &check, NULL);
+            if (work)
+                for (i = 0; i < helpers; ++i) SubmitThreadpoolWork(work);
+        }
         xs_texture_check_proc(NULL, &check, NULL);
         if (work)
         {
             WaitForThreadpoolWorkCallbacks(work, FALSE);
-            CloseThreadpoolWork(work);
+            if (slot)
+            {
+                __atomic_store_n(&slot->cur, NULL, __ATOMIC_RELEASE);
+                InterlockedExchange(&slot->in_use, 0);
+            }
+            else CloseThreadpoolWork(work);
         }
         n_dirty = check.n_dirty;
         if (check.n_overflow)
@@ -5864,8 +5960,8 @@ static void xs_uav_full_scan_buf(struct xs_device *dev, struct xs_upload_recordi
 #define XS_FULL_SCAN_MAX_WORKERS 16u
 #define XS_WW_DIFF_MAX_WORKERS 16u
 #define XS_WW_DIFF_SLICE_CHUNK (256u << 10)
-#define XS_WW_WORKER_SNAP_BYTES (4u * 1024u * 1024u)
-#define XS_WW_WORKER_MAX_RUNS 16384u
+#define XS_WW_WORKER_SNAP_BYTES (16u * 1024u * 1024u)
+#define XS_WW_WORKER_MAX_RUNS 65536u
 
 struct xs_uav_full_scan_extent
 {
@@ -6345,6 +6441,27 @@ static bool __attribute__((target("avx2"))) xs_ww_diff_slice_avx2(struct xs_ww_d
                 && !xs_ww_diff_edge_bytes(w, snap_base, run_first, &slice_snap, cpu, shd, cur, avx_start))
             return false;
 
+        if (!dword_mode)
+        {
+            for (cur = avx_start; cur < avx_end; cur += 64)
+            {
+                __m256i a0 = _mm256_loadu_si256((const __m256i *)(cpu + cur));
+                __m256i b0 = _mm256_loadu_si256((const __m256i *)(shd + cur));
+                __m256i a1 = _mm256_loadu_si256((const __m256i *)(cpu + cur + 32));
+                __m256i b1 = _mm256_loadu_si256((const __m256i *)(shd + cur + 32));
+                __m256i diff = _mm256_or_si256(_mm256_xor_si256(a0, b0), _mm256_xor_si256(a1, b1));
+
+                if (_mm256_testz_si256(diff, diff)) continue;
+                if (snap_base + slice_snap + 64u > XS_WW_WORKER_SNAP_BYTES
+                        || w->run_used + 8u > XS_WW_WORKER_MAX_RUNS)
+                    return false;
+                _mm256_storeu_si256((__m256i *)(w->snap + snap_base + slice_snap), a0);
+                _mm256_storeu_si256((__m256i *)(w->snap + snap_base + slice_snap + 32), a1);
+                xs_ww_append_run(w, run_first, cur, 64u, slice_snap);
+                slice_snap += 64u;
+            }
+        }
+        else
         for (cur = avx_start; cur < avx_end; cur += 64)
         {
             __m256i a0 = _mm256_loadu_si256((const __m256i *)(cpu + cur));
@@ -6356,7 +6473,6 @@ static bool __attribute__((target("avx2"))) xs_ww_diff_slice_avx2(struct xs_ww_d
             UINT32 dmask = (~(eq0 | (eq1 << 8))) & 0xffffu;
 
             if (!dmask) continue;
-            if (!dword_mode) dmask = 0xffffu;
             if (snap_base + slice_snap + 64u > XS_WW_WORKER_SNAP_BYTES
                     || w->run_used + 8u > XS_WW_WORKER_MAX_RUNS)
                 return false;
@@ -7995,7 +8111,11 @@ static void xs_rebuild_placed_watch_cache(struct xs_device *dev, struct xs_resou
     if (!dev->placed_watch_snapshot_active && dev->placed_watch_generation == generation
             && xs_reserve_placed_watch_cache(dev, count))
     {
-        if (count) memcpy(dev->wbuf_cache, bufs, (SIZE_T)count * sizeof(*bufs));
+        if (count)
+        {
+            memcpy(dev->wbuf_cache, bufs, (SIZE_T)count * sizeof(*bufs));
+            for (i = 0; i < count; ++i) bufs[i]->wbuf_idx = i;
+        }
         dev->wbuf_count = count;
         dev->wbuf_generation = generation;
     }
@@ -8214,7 +8334,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
     {
         struct xs_desc_heap *h = heaps[i];
         UINT64 shadow_bytes = (UINT64)h->desc.NumDescriptors * h->xbox_inc;
-        xs_desc_flush_pending_pages(dev, h);
+        xs_desc_flush_pending_pages_batched(dev, h);
         if (!h->shadow_watch_active)
         {
             xs_desc_sync_heap_full(dev, h);
@@ -8989,7 +9109,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
     /* A scan can assign a new host page when a guest descriptor changed.
      * Publish the rest of that page before the queued work can read it. */
     for (i = 0; i < nheaps; ++i)
-        xs_desc_flush_pending_pages(dev, heaps[i]);
+        xs_desc_flush_pending_pages_batched(dev, heaps[i]);
     if (refresh_watch_group && watch_plan->prepared)
         xs_refresh_prepared_watch_group(watch_plan, bufs, watch_plan->layout_change_group * GAMEOS_WATCH_GROUP_SIZE);
     if (batch_active)
@@ -10830,12 +10950,13 @@ growth_done:
 
 static bool xs_retired_in_order(const struct xs_retired_host_res *prev, const struct xs_retired_host_res *next)
 {
-    return prev->retire_ms <= next->retire_ms && prev->retire_epoch <= next->retire_epoch
+    return prev->swept_raw == next->swept_raw
+            && prev->retire_ms <= next->retire_ms && prev->retire_epoch <= next->retire_epoch
             && prev->retire_frame <= next->retire_frame;
 }
 
 static void xs_device_defer_release_host_ex(struct xs_device *dev, ID3D12Resource *res, IUnknown *obj, bool unmap,
-        bool is_pooled, UINT8 pool_idx, UINT32 pool_block, UINT64 pool_off, UINT64 pool_size,
+        bool is_pooled, bool swept_raw, UINT8 pool_idx, UINT32 pool_block, UINT64 pool_off, UINT64 pool_size,
         struct xs_sparse_view *sparse)
 {
     struct xs_retired_host_res *entry, *arr;
@@ -10888,7 +11009,7 @@ static void xs_device_defer_release_host_ex(struct xs_device *dev, ID3D12Resourc
     }
     entry = &dev->retired_res[tail];
     *entry = (struct xs_retired_host_res){.res = res, .obj = obj, .sparse = sparse,
-            .unmap = unmap, .is_pooled = is_pooled, .pool_idx = pool_idx, .pool_block = pool_block,
+            .unmap = unmap, .is_pooled = is_pooled, .swept_raw = swept_raw, .pool_idx = pool_idx, .pool_block = pool_block,
             .pool_off = pool_off, .pool_size = pool_size, .retire_ms = GetTickCount64(),
             .retire_frame = dev->dbg_present_count, .retire_epoch = (UINT64)dev->submit_epoch};
     if (dev->retired_count && !xs_retired_in_order(entry - 1, entry))
@@ -10898,17 +11019,17 @@ static void xs_device_defer_release_host_ex(struct xs_device *dev, ID3D12Resourc
 }
 
 static void xs_device_defer_release_host_res_ex(struct xs_device *dev, ID3D12Resource *res, bool unmap,
-        bool is_pooled, UINT8 pool_idx, UINT32 pool_block, UINT64 pool_off, UINT64 pool_size,
+        bool is_pooled, bool swept_raw, UINT8 pool_idx, UINT32 pool_block, UINT64 pool_off, UINT64 pool_size,
         struct xs_sparse_view *sparse)
 {
     if (!res) return;
-    xs_device_defer_release_host_ex(dev, res, NULL, unmap, is_pooled, pool_idx, pool_block, pool_off, pool_size,
+    xs_device_defer_release_host_ex(dev, res, NULL, unmap, is_pooled, swept_raw, pool_idx, pool_block, pool_off, pool_size,
             sparse);
 }
 
 static void xs_device_defer_release_host_res(struct xs_device *dev, ID3D12Resource *res, bool unmap)
 {
-    xs_device_defer_release_host_res_ex(dev, res, unmap, false, 0, 0, 0, 0, NULL);
+    xs_device_defer_release_host_res_ex(dev, res, unmap, false, false, 0, 0, 0, 0, NULL);
 }
 
 void xs_device_retire_host_res(struct xs_device *dev, ID3D12Resource *res)
@@ -10923,12 +11044,18 @@ void xs_device_retire_host_res(struct xs_device *dev, ID3D12Resource *res)
  * after the GPU has completed everything submitted before the release, plus the retire grace. */
 void xs_device_retire_host_object(struct xs_device *dev, IUnknown *obj)
 {
-    xs_device_defer_release_host_ex(dev, NULL, obj, false, false, 0, 0, 0, 0, NULL);
+    xs_device_defer_release_host_ex(dev, NULL, obj, false, false, false, 0, 0, 0, 0, NULL);
 }
 
 static bool xs_retired_due(const struct xs_retired_host_res *entry, ULONGLONG now_ms,
         UINT64 safe_epoch, UINT64 now_frame, UINT64 grace_frames)
 {
+    if (entry->swept_raw)
+        /* RAW_SWEEP already verified 0 descriptor references in all heaps across two sweeps.
+         * Release after the GPU finishes all prior submissions plus a 2 s / 32-frame safety margin. */
+        return now_ms >= entry->retire_ms && now_ms - entry->retire_ms >= 2000
+                && entry->retire_epoch <= safe_epoch
+                && now_frame >= entry->retire_frame + 32;
     /* A 15 s cap on the frame grace keeps slow presents from exhausting video memory. */
     return now_ms >= entry->retire_ms && now_ms - entry->retire_ms >= 3000
             && entry->retire_epoch <= safe_epoch
@@ -10976,7 +11103,7 @@ void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all)
         if (xs_retired_due(entries, now_ms, safe_epoch, now_frame, grace_frames))
         {
             UINT32 lo = 1, hi = dev->retired_count;
-            UINT32 max_drain = dev->retired_count > 16384u ? 512u : 256u;
+            UINT32 max_drain = dev->retired_count > 4096u ? 2048u : 1024u;
 
             while (lo < hi)
             {
@@ -11002,7 +11129,7 @@ void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all)
         /* Present counts can go backwards when a different queue presents. */
         dev->retired_unordered = false;
         {
-            UINT32 max_drain = dev->retired_count > 16384u ? 512u : 256u;
+            UINT32 max_drain = dev->retired_count > 4096u ? 2048u : 1024u;
             for (i = 0; i < dev->retired_count; ++i)
             {
                 const struct xs_retired_host_res *entry = &entries[i];
@@ -11220,7 +11347,7 @@ static void xs_resource_free_body(struct xs_resource *r, bool release_dev, bool 
         bool pooled = r->host_is_pooled && r->host_res == r->upload_res;
         if ((release_dev || r->defer_host_release) && r->dev)
             xs_device_defer_release_host_res_ex(r->dev, r->upload_res, r->mapped_upload_ptr != NULL,
-                    pooled, r->host_pool_idx, r->host_pool_block, r->host_pool_off, r->host_pool_size, NULL);
+                    pooled, r->swept_raw_release, r->host_pool_idx, r->host_pool_block, r->host_pool_off, r->host_pool_size, NULL);
         else
         {
             if (r->mapped_upload_ptr)
@@ -11235,7 +11362,7 @@ static void xs_resource_free_body(struct xs_resource *r, bool release_dev, bool 
         /* also the image of a host copy the sweep dropped (xs_device_sweep_host_copies): work in flight may read it */
         if ((release_dev || r->defer_host_release || r->sparse) && r->dev)
             xs_device_defer_release_host_res_ex(r->dev, r->host_res, false,
-                    r->host_is_pooled, r->host_pool_idx, r->host_pool_block,
+                    r->host_is_pooled, r->swept_raw_release, r->host_pool_idx, r->host_pool_block,
                     r->host_pool_off, r->host_pool_size, r->sparse);
         else
         {
@@ -11558,28 +11685,68 @@ static enum xs_sweep_verdict xs_sweep_judge(const struct xs_sweep_mark *m, LONG 
 
 /* Somebody asks for a copy of the cache: it gets a reference, and the sweep starts counting anew. dev->lock is
  * held. */
-static void xs_raw_ref_locked(struct xs_resource *r, ULONGLONG now_ms)
+static void xs_raw_ref_locked(struct xs_device *dev, struct xs_resource *r, ULONGLONG now_ms)
 {
     __atomic_store_n(&r->raw_touch_ms, now_ms, __ATOMIC_RELAXED);
     __atomic_fetch_add(&r->raw_use_generation, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&r->raw_zero_sweeps, 0, __ATOMIC_RELEASE);
+    if (dev)
+    {
+        if (__atomic_exchange_n(&r->raw_deferred_remap, false, __ATOMIC_ACQ_REL))
+        {
+            __atomic_store_n(&r->raw_deferred_dirty, false, __ATOMIC_RELEASE);
+            xs_resource_mark_cpu_dirty(r);
+            r->last_scan_ms = 0;
+            r->last_change_ms = now_ms;
+            __atomic_store_n(&r->texture_upload_epoch, 0, __ATOMIC_RELEASE);
+            xs_raw_enqueue_dirty_locked(dev, r);
+        }
+        else if (__atomic_exchange_n(&r->raw_deferred_dirty, false, __ATOMIC_ACQ_REL))
+        {
+            __atomic_store_n(&r->stream_dirty, true, __ATOMIC_RELEASE);
+            r->last_scan_ms = 0;
+            xs_raw_enqueue_dirty_locked(dev, r);
+        }
+    }
     InterlockedIncrement(&r->hdr.m_RefCount);
 }
 
-/* Take a copy out of the cache: the address hash, the list, and the list of copies that wait for an upload.
- * dev->lock is held. */
-static bool xs_raw_unlink_locked(struct xs_device *dev, struct xs_resource *r, UINT64 expected_use_gen)
+void xs_raw_replay_deferred_dirty(struct xs_device *dev, struct xs_resource *r)
+{
+    ULONGLONG now_ms;
+    if (!dev || !r || !r->is_raw_placed) return;
+    xs_dev_lock_enter(&dev->lock);
+    now_ms = GetTickCount64();
+    __atomic_store_n(&r->raw_touch_ms, now_ms, __ATOMIC_RELAXED);
+    __atomic_store_n(&r->raw_zero_sweeps, 0, __ATOMIC_RELEASE);
+    if (__atomic_exchange_n(&r->raw_deferred_remap, false, __ATOMIC_ACQ_REL))
+    {
+        __atomic_store_n(&r->raw_deferred_dirty, false, __ATOMIC_RELEASE);
+        xs_resource_mark_cpu_dirty(r);
+        r->last_scan_ms = 0;
+        r->last_change_ms = now_ms;
+        __atomic_store_n(&r->texture_upload_epoch, 0, __ATOMIC_RELEASE);
+        xs_raw_enqueue_dirty_locked(dev, r);
+    }
+    else if (__atomic_exchange_n(&r->raw_deferred_dirty, false, __ATOMIC_ACQ_REL))
+    {
+        __atomic_store_n(&r->stream_dirty, true, __ATOMIC_RELEASE);
+        r->last_scan_ms = 0;
+        xs_raw_enqueue_dirty_locked(dev, r);
+    }
+    LeaveCriticalSection(&dev->lock);
+}
+
+/* Fast phase of cache unlink: dev->lock AND dev->raw_va_lock (exclusive) are held.
+ * Removes r from the VA hash and placed list so no lookup can find it. */
+static bool xs_raw_unlink_fast_locked(struct xs_device *dev, struct xs_resource *r, UINT64 expected_use_gen)
 {
     struct xs_resource **pp;
     UINT32 i;
 
-    AcquireSRWLockExclusive(&dev->raw_va_lock);
     if (__atomic_load_n(&r->raw_use_generation, __ATOMIC_ACQUIRE) != expected_use_gen
             || ReadAcquire(&r->hdr.m_RefCount) > 1)
-    {
-        ReleaseSRWLockExclusive(&dev->raw_va_lock);
         return false;
-    }
     if (dev->raw_va_buckets)
         for (pp = &dev->raw_va_buckets[xs_raw_va_hash(r->xbox_va)]; *pp; pp = &(*pp)->raw_hash_next)
             if (*pp == r)
@@ -11588,22 +11755,6 @@ static bool xs_raw_unlink_locked(struct xs_device *dev, struct xs_resource *r, U
                 break;
             }
     r->raw_hash_next = NULL;
-    ReleaseSRWLockExclusive(&dev->raw_va_lock);
-    if (r->static_upload_prev)
-    {
-        *r->static_upload_prev = r->static_upload_next;
-        if (r->static_upload_next) r->static_upload_next->static_upload_prev = r->static_upload_prev;
-        r->static_upload_prev = NULL;
-        r->static_upload_next = NULL;
-        if (r->static_upload_watch) --dev->static_upload_watch_count;
-        else
-        {
-            dev->static_upload_bytes -= r->desc.Width;
-            --dev->static_upload_count;
-            ++dev->static_upload_generation;
-        }
-    }
-    xs_vai_remove(&dev->raw_range_index, r->xbox_va, r->raw_index_size ? r->raw_index_size : r->size_bytes, r, 0, NULL);
 
     i = r->raw_index;
     if (i < dev->raw_placed_count && dev->raw_placed_res[i] == r)
@@ -11620,6 +11771,29 @@ static bool xs_raw_unlink_locked(struct xs_device *dev, struct xs_resource *r, U
                     ? dev->raw_tex_sysmem_bytes : r->raw_host_bytes;
     }
     r->raw_index = ~0u;
+    return true;
+}
+
+/* Tail phase of cache unlink: only dev->lock is held (desc_global_lock already released). */
+static void xs_raw_unlink_tail_locked(struct xs_device *dev, struct xs_resource *r)
+{
+    UINT32 i;
+
+    if (r->static_upload_prev)
+    {
+        *r->static_upload_prev = r->static_upload_next;
+        if (r->static_upload_next) r->static_upload_next->static_upload_prev = r->static_upload_prev;
+        r->static_upload_prev = NULL;
+        r->static_upload_next = NULL;
+        if (r->static_upload_watch) --dev->static_upload_watch_count;
+        else
+        {
+            dev->static_upload_bytes -= r->desc.Width;
+            --dev->static_upload_count;
+            ++dev->static_upload_generation;
+        }
+    }
+    xs_vai_remove(&dev->raw_range_index, r->xbox_va, r->raw_index_size ? r->raw_index_size : r->size_bytes, r, 0, NULL);
 
     if (r->in_raw_dirty_list)
     {
@@ -11633,6 +11807,19 @@ static bool xs_raw_unlink_locked(struct xs_device *dev, struct xs_resource *r, U
             }
         r->in_raw_dirty_list = false;
     }
+}
+
+/* Take a copy out of the cache: the address hash, the list, and the list of copies that wait for an upload.
+ * dev->lock is held. */
+static inline bool xs_raw_unlink_locked(struct xs_device *dev, struct xs_resource *r, UINT64 expected_use_gen)
+{
+    bool ok;
+
+    AcquireSRWLockExclusive(&dev->raw_va_lock);
+    ok = xs_raw_unlink_fast_locked(dev, r, expected_use_gen);
+    ReleaseSRWLockExclusive(&dev->raw_va_lock);
+    if (!ok) return false;
+    xs_raw_unlink_tail_locked(dev, r);
     return true;
 }
 
@@ -11702,16 +11889,70 @@ static void xs_raw_sweep_log(struct xs_device *dev, const struct xs_sweep_stat *
             (UINT64)dev->vram_placed_bytes >> 20, dev->retired_count);
 }
 
+#define XS_RAW_SWEEP_TOPK 2560u
+
+struct xs_sweep_drop_cand
+{
+    struct xs_resource *res;
+    UINT64              use_generation;
+    ULONGLONG           touch_ms;
+};
+
 struct xs_raw_sweep
 {
     struct xs_device *dev;
     struct xs_sweep_mark *tab;
+    struct xs_sweep_drop_cand *cands;
     struct xs_resource **drop;
     struct xs_sweep_stat st;
     UINT32 count;
+    UINT32 cand_count;
     UINT32 n_drop;
     ULONGLONG now;
 };
+
+static inline void xs_cand_heap_sift_down(struct xs_sweep_drop_cand *h, UINT32 n, UINT32 i)
+{
+    struct xs_sweep_drop_cand v = h[i];
+    for (;;)
+    {
+        UINT32 l = (i << 1) + 1u, r = l + 1u, big = i;
+        if (l < n && h[l].touch_ms > v.touch_ms) big = l;
+        if (r < n && h[r].touch_ms > (big == i ? v.touch_ms : h[big].touch_ms)) big = r;
+        if (big == i) break;
+        h[i] = h[big];
+        i = big;
+    }
+    h[i] = v;
+}
+
+static inline void xs_cand_heap_push(struct xs_sweep_drop_cand *h, UINT32 *n,
+        struct xs_sweep_drop_cand item, UINT32 *displaced_recent)
+{
+    UINT32 i;
+    if (*n < XS_RAW_SWEEP_TOPK)
+    {
+        i = (*n)++;
+        while (i > 0)
+        {
+            UINT32 p = (i - 1u) >> 1;
+            if (h[p].touch_ms >= item.touch_ms) break;
+            h[i] = h[p];
+            i = p;
+        }
+        h[i] = item;
+    }
+    else if (item.touch_ms < h[0].touch_ms)
+    {
+        (*displaced_recent)++;
+        h[0] = item;
+        xs_cand_heap_sift_down(h, *n, 0);
+    }
+    else
+    {
+        (*displaced_recent)++;
+    }
+}
 
 static enum xs_raw_at xs_sweep_named_at(const struct xs_sweep_mark *mark)
 {
@@ -11725,6 +11966,7 @@ static void xs_free_raw_sweep(struct xs_raw_sweep *sweep)
 {
     if (!sweep) return;
     if (sweep->tab) HeapFree(GetProcessHeap(), 0, sweep->tab);
+    if (sweep->cands) HeapFree(GetProcessHeap(), 0, sweep->cands);
     if (sweep->drop) HeapFree(GetProcessHeap(), 0, sweep->drop);
     HeapFree(GetProcessHeap(), 0, sweep);
 }
@@ -11751,10 +11993,10 @@ static ULONGLONG xs_raw_idle_ms(const struct xs_device *dev)
         UINT64 eff_vram = (UINT64)dev->vram_placed_bytes + (64ull << 20);
         UINT64 budget = xs_vram_budget();
         UINT64 tex_sys = dev->raw_tex_sysmem_bytes;
-        if (tex_sys < (128ull << 20) && eff_vram < (budget * 90u) / 100u)
+        if (tex_sys < (128ull << 20) && eff_vram < (budget * 93u) / 100u)
             return 15000ull;
-        if (tex_sys < (256ull << 20) && eff_vram < (budget * 95u) / 100u)
-            return 3000ull;
+        if (tex_sys < (256ull << 20) && eff_vram < (budget * 96u) / 100u)
+            return 6000ull;
     }
     if (raw_tot < (4608ull << 20) && raw_sys < (1536ull << 20))
         return 10000ull;
@@ -11812,8 +12054,9 @@ static struct xs_raw_sweep *xs_collect_raw_sweep(struct xs_device *dev)
     while (cap / 2 < n_raw) cap <<= 1;
     mask = cap - 1u;
     sweep->tab = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)cap * sizeof(*sweep->tab));
-    sweep->drop = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)n_raw * sizeof(*sweep->drop));
-    if (!sweep->tab || !sweep->drop) goto fail;
+    sweep->cands = HeapAlloc(GetProcessHeap(), 0, XS_RAW_SWEEP_TOPK * sizeof(*sweep->cands));
+    sweep->drop = HeapAlloc(GetProcessHeap(), 0, XS_RAW_SWEEP_TOPK * sizeof(*sweep->drop));
+    if (!sweep->tab || !sweep->cands || !sweep->drop) goto fail;
     {
         struct xs_resource **snap = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)n_raw * sizeof(*snap));
         UINT32 n_snap = 0;
@@ -11883,21 +12126,50 @@ static struct xs_raw_sweep *xs_collect_raw_sweep(struct xs_device *dev)
     }
     HeapFree(GetProcessHeap(), 0, heaps);
 
-    /* A named copy that was not a candidate already has zero_sweeps clear.
-     * Compact the list to the copies whose retirement state needs a verdict. */
+    /* Partition on the background worker so xs_apply_raw_sweep only touches
+     * state-changing copies (~1.7K) and the top-K oldest drop candidates (<= 2560),
+     * avoiding a ~115K random pointer chase while holding desc_global_lock + dev->lock. */
     for (i = 0; i < cap; ++i)
     {
         const struct xs_sweep_mark *mark = &sweep->tab[i];
+        struct xs_resource *r = mark->res;
         enum xs_raw_at at;
 
-        if (!mark->res) continue;
+        if (!r) continue;
         at = xs_sweep_named_at(mark);
-        if (mark->cand || at == XS_RAW_AT_COUNT)
-            sweep->tab[sweep->count++] = *mark;
-        else
+        if (!mark->cand && at != XS_RAW_AT_COUNT)
         {
             sweep->st.named[at]++;
-            sweep->st.named_bytes[at] += mark->res->raw_host_bytes;
+            sweep->st.named_bytes[at] += r->raw_host_bytes;
+        }
+        else if (mark->cand && at == XS_RAW_AT_COUNT
+                && !(r->uav_depth_twin || r->uav_stencil_twin
+                     || (r->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+                && ReadAcquire(&r->hdr.m_RefCount) == 1
+                && __atomic_load_n(&r->raw_zero_sweeps, __ATOMIC_ACQUIRE) != 0
+                && __atomic_load_n(&r->raw_use_generation, __ATOMIC_ACQUIRE) == mark->use_generation)
+        {
+            struct xs_sweep_drop_cand cand;
+            cand.res = r;
+            cand.use_generation = mark->use_generation;
+            cand.touch_ms = __atomic_load_n(&r->raw_touch_ms, __ATOMIC_RELAXED);
+            xs_cand_heap_push(sweep->cands, &sweep->cand_count, cand, &sweep->st.recent);
+        }
+        else
+        {
+            sweep->tab[sweep->count++] = *mark;
+        }
+    }
+    /* Sort the top-K max-heap into ascending touch_ms order (oldest first) via in-place heapsort. */
+    if (sweep->cand_count > 1u)
+    {
+        UINT32 end;
+        for (end = sweep->cand_count - 1u; end > 0; --end)
+        {
+            struct xs_sweep_drop_cand tmp = sweep->cands[0];
+            sweep->cands[0] = sweep->cands[end];
+            sweep->cands[end] = tmp;
+            xs_cand_heap_sift_down(sweep->cands, end, 0);
         }
     }
 
@@ -11920,6 +12192,7 @@ static void CALLBACK xs_raw_sweep_release_cb(PTP_CALLBACK_INSTANCE instance, voi
     for (i = 0; i < sweep->n_drop; ++i)
     {
         sweep->drop[i]->defer_host_release = true;   /* the host image leaves through the retire queue */
+        sweep->drop[i]->swept_raw_release = true;
         xs_res_Release(sweep->drop[i]);
     }
     xs_free_raw_sweep(sweep);
@@ -11933,16 +12206,23 @@ static void xs_apply_raw_sweep(struct xs_device *dev, struct xs_raw_sweep *sweep
     ULONGLONG now = sweep->now, eff_idle;
     UINT32 i, n_drop = 0;
     LONG64 wait_start;
+    bool under_pressure;
+    UINT32 drop_cap;
 
-    /* Revalidate under dev->lock. An entry that names a copy and was written after the scan comes from
-     * a view being created, which holds a reference or has cleared raw_zero_sweeps when it asked for the copy, or
-     * is a copy of an entry the scan saw (which then counted, or was cleared). */
+    /* Phase 1 (desc_global_lock + dev->lock): apply only state-changing entries (~1.7K)
+     * and fast-unlink up to drop_cap oldest candidates from the worker's top-K heap. */
     wait_start = xs_ft_now();
     xs_desc_lock_global(dev);
     st->apply_desc_wait_ticks = xs_ft_now() - wait_start;
     xs_ft_add(XS_FT_SWEEP_DESC_WAIT, wait_start);
     xs_dev_lock_enter(&dev->lock);
     eff_idle = xs_raw_idle_ms(dev);
+    under_pressure = ((UINT64)dev->vram_placed_bytes + (512ull << 20) >= xs_vram_budget())
+            || dev->raw_tex_sysmem_bytes > (128ull << 20);
+    drop_cap = under_pressure ? 2048u : 1024u;
+    if (drop_cap > XS_RAW_SWEEP_TOPK) drop_cap = XS_RAW_SWEEP_TOPK;
+
+    AcquireSRWLockExclusive(&dev->raw_va_lock);
     for (i = 0; i < sweep->count; ++i)
     {
         struct xs_resource *r = tab[i].res;
@@ -11956,8 +12236,6 @@ static void xs_apply_raw_sweep(struct xs_device *dev, struct xs_raw_sweep *sweep
             continue;
         }
         refs = r->hdr.m_RefCount;
-        /* Treat an active borrowed snapshot like the per-view references
-         * used by the small scan. It can still read this backing. */
         if (dev->static_upload_snapshot_active && r->static_upload_prev && !r->static_upload_watch) refs = max(refs, 2);
         age = now > r->raw_touch_ms ? now - r->raw_touch_ms : 0;
         adj_idle = age >= eff_idle ? XS_RAW_IDLE_MS : 0;
@@ -11978,17 +12256,17 @@ static void xs_apply_raw_sweep(struct xs_device *dev, struct xs_raw_sweep *sweep
             st->recent++;
             break;
         case XS_SWEEP_DROP:
-        {
-            bool under_pressure = ((UINT64)dev->vram_placed_bytes + (512ull << 20) >= xs_vram_budget())
-                    || dev->raw_tex_sysmem_bytes > (128ull << 20);
-            UINT32 drop_cap = under_pressure ? 1024u : 512u;
-            if (n_drop >= drop_cap || xs_raw_copy_holds_gpu_data(dev, r))
+            if (xs_raw_copy_holds_gpu_data(dev, r))
             {
-                if (n_drop >= drop_cap) st->recent++;
-                else st->kept_gpu++;
+                st->kept_gpu++;
                 break;
             }
-            if (!xs_raw_unlink_locked(dev, r, tab[i].use_generation))
+            if (n_drop >= drop_cap)
+            {
+                st->recent++;
+                break;
+            }
+            if (!xs_raw_unlink_fast_locked(dev, r, tab[i].use_generation))
             {
                 st->busy++;
                 break;
@@ -11997,14 +12275,58 @@ static void xs_apply_raw_sweep(struct xs_device *dev, struct xs_raw_sweep *sweep
             sweep->drop[n_drop++] = r;
             break;
         }
-        }
     }
+    for (i = 0; i < sweep->cand_count; ++i)
+    {
+        struct xs_resource *r = sweep->cands[i].res;
+        UINT64 use_gen = sweep->cands[i].use_generation;
+        ULONGLONG age;
+
+        if (n_drop >= drop_cap)
+        {
+            st->recent += sweep->cand_count - i;
+            break;
+        }
+        if (r->raw_index >= dev->raw_placed_count || dev->raw_placed_res[r->raw_index] != r
+                || __atomic_load_n(&r->raw_use_generation, __ATOMIC_ACQUIRE) != use_gen
+                || ReadAcquire(&r->hdr.m_RefCount) != 1
+                || !r->raw_zero_sweeps
+                || (dev->static_upload_snapshot_active && r->static_upload_prev && !r->static_upload_watch))
+        {
+            st->busy++;
+            continue;
+        }
+        age = now > r->raw_touch_ms ? now - r->raw_touch_ms : 0;
+        if (age < eff_idle)
+        {
+            st->recent++;
+            continue;
+        }
+        if (xs_raw_copy_holds_gpu_data(dev, r))
+        {
+            st->kept_gpu++;
+            continue;
+        }
+        if (!xs_raw_unlink_fast_locked(dev, r, use_gen))
+        {
+            st->busy++;
+            continue;
+        }
+        st->dropped_bytes[r->raw_host_sysmem ? 1 : 0] += r->raw_host_bytes;
+        sweep->drop[n_drop++] = r;
+    }
+    ReleaseSRWLockExclusive(&dev->raw_va_lock);
     st->dropped = n_drop;
     dev->raw_dropped += n_drop;
     dev->raw_dropped_bytes[0] += st->dropped_bytes[0];
     dev->raw_dropped_bytes[1] += st->dropped_bytes[1];
-    LeaveCriticalSection(&dev->lock);
+
+    /* Release desc_global_lock before Phase 2 so recording threads are unblocked
+     * during xs_vai_remove() + dirty-list cleanup (protected solely by dev->lock). */
     xs_desc_unlock_global(dev);
+    for (i = 0; i < n_drop; ++i)
+        xs_raw_unlink_tail_locked(dev, sweep->drop[i]);
+    LeaveCriticalSection(&dev->lock);
 
     xs_ft_add(XS_FT_SWEEP, t0);
     xs_raw_sweep_log(dev, st, t0);
@@ -12023,6 +12345,7 @@ static void xs_apply_raw_sweep(struct xs_device *dev, struct xs_raw_sweep *sweep
     for (i = 0; i < n_drop; ++i)
     {
         sweep->drop[i]->defer_host_release = true;   /* the host image leaves through the retire queue */
+        sweep->drop[i]->swept_raw_release = true;
         xs_res_Release(sweep->drop[i]);
     }
     xs_free_raw_sweep(sweep);
@@ -12618,7 +12941,10 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
                         && ((cand->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
                             == (norm.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))
                 {
-                    xs_raw_ref_locked(cand, GetTickCount64());
+                    if (__atomic_load_n(&cand->raw_deferred_remap, __ATOMIC_ACQUIRE)
+                            || __atomic_load_n(&cand->raw_deferred_dirty, __ATOMIC_ACQUIRE))
+                        break; /* slow path acquires dev->lock to re-enqueue deferred dirty upload */
+                    xs_raw_ref_locked(NULL, cand, GetTickCount64());
                     InterlockedIncrement(&dev->raw_stat_hit);
                     ReleaseSRWLockShared(&dev->raw_va_lock);
                     return cand;
@@ -12660,7 +12986,7 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
                 continue;
             if (cand->is_raw_placed)
             {
-                xs_raw_ref_locked(cand, GetTickCount64());
+                xs_raw_ref_locked(dev, cand, GetTickCount64());
                 InterlockedIncrement(&dev->raw_stat_hit);
             }
             else
@@ -12691,7 +13017,7 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
                     && ((cand->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
                         == (norm.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))
             {
-                xs_raw_ref_locked(cand, GetTickCount64());
+                xs_raw_ref_locked(dev, cand, GetTickCount64());
                 InterlockedIncrement(&dev->raw_stat_hit);
                 LeaveCriticalSection(&dev->lock);
                 return cand;
@@ -12875,7 +13201,7 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
     if (!dev->raw_va_min || va < dev->raw_va_min) dev->raw_va_min = va;
     if (va + r->size_bytes > dev->raw_va_max) dev->raw_va_max = va + r->size_bytes;
     xs_raw_enqueue_dirty_locked(dev, r);
-    xs_raw_ref_locked(r, GetTickCount64());
+    xs_raw_ref_locked(dev, r, GetTickCount64());
     InterlockedIncrement(&dev->raw_stat_new);
     LeaveCriticalSection(&dev->lock);
 

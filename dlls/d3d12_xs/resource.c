@@ -1726,7 +1726,7 @@ __thread struct xs_stage_context xs_stage_context;
 static __thread struct
 {
     UINT64 device_id;
-    struct xs_stage_ref refs[2048];
+    struct xs_stage_ref refs[4096];
 } xs_stage_record_cache;
 
 struct xs_stage_sync_stats
@@ -2203,9 +2203,44 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
     struct xs_stage_ent *s;
     UINT64 avail = 0, dst_off = 0, hint;
     UINT32 e, q = 0, q_gen = 0;
-    bool created = false, noted = false;
+    bool created = false, noted = false, pre_filled = false, pre_copied = false;
+    UINT64 pre_avail = 0;
+    struct xs_h128 pre_h = {0, 0};
     struct xs_stage_sync_stats local_stats = {0};
     struct xs_stage_sync_stats *stats = watch ? &watch->stats : &local_stats;
+
+    /* Fast shared-read path for recording threads: ~98% of slow-path misses hit an
+     * existing mirror entry and only need to record a CL sref note + touch quarter. */
+    if (cl && dev->transient_gpu_va && (UINT64)size + 4096u + 256u <= (dev->transient_size >> 2))
+    {
+        AcquireSRWLockShared(&dev->stage_lock);
+        if (dev->transient_gpu_va && (e = xs_stage_find_locked(dev, key_va, src, size)))
+        {
+            struct xs_stage_ref ref;
+            s = &dev->stage_ents[e];
+            out_va = dev->transient_gpu_va + s->ring_off;
+            xs_transient_touch(dev, s->quarter);
+            ref.key_va = key_va;
+            ref.src = src;
+            ref.ring_off = s->ring_off;
+            ref.size = size;
+            ref.ent = e;
+            ref.q_gen = s->q_gen;
+            ref.quarter = s->quarter;
+            *cached = ref;
+            noted = xs_cl_sref_note(cl, dead, &ref);
+            ReleaseSRWLockShared(&dev->stage_lock);
+            if (noted)
+            {
+                InterlockedIncrement(&dev->stage_n_shared);
+                return out_va;
+            }
+        }
+        else
+        {
+            ReleaseSRWLockShared(&dev->stage_lock);
+        }
+    }
 
     xs_stage_lock(dev);
     if (!ensure_transient_ring_locked(dev))
@@ -2243,27 +2278,59 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
         }
         if (!(e = xs_stage_find_locked(dev, key_va, src, size)))
         {
+            static int s_stage_unlock = -1;
+            if (s_stage_unlock < 0)
+            {
+                const char *env = XS_GETENV("XS_STAGE_UNLOCK");
+                s_stage_unlock = !(env && env[0] == '0' && !env[1]);
+            }
             /* the allocation can drop the lock while it waits for the GPU, hence the second look */
             transient_alloc_locked(dev, ((UINT64)size + 255ull) & ~255ull, &dst_off, &q, &q_gen);
             if (!(e = xs_stage_find_locked(dev, key_va, src, size)))
             {
-                if (!(e = xs_stage_insert_locked(dev, key_va, src, size, dst_off, q, q_gen)))
+                if (s_stage_unlock)
                 {
-                    /* no entry to be had: a copy of this moment that nobody shares or follows up */
-                    static LONG s_full;
+                    /* Pin quarter q via transient_writes[q], then copy & hash outside stage_lock so
+                     * cold guest page touches and large memcpys never stall sibling recording threads. */
                     BYTE *dst = dev->transient_ptr + dst_off;
-                    struct xs_h128 h;
-                    LONG n = InterlockedIncrement(&s_full);
-                    if (n <= 8 || !(n & (n - 1)))
-                        WARN("STAGE_MIRROR_FULL #%ld va=%#I64x size=%u entries=%u\n", (long)n, key_va, size,
-                                dev->stage_ent_count);
-                    if (!xs_hash128_guarded(dst, src, avail, &h)) avail = 0;
-                    if (avail < size) memset(dst + avail, 0, (SIZE_T)(size - avail));
-                    out_va = dev->transient_gpu_va + dst_off;
+                    pre_avail = avail > size ? (UINT64)size : avail;
+                    ++dev->transient_writes[q];
                     xs_stage_unlock(dev);
-                    return out_va;
+                    pre_copied = pre_avail && xs_stage_content_guarded(dst, src, pre_avail, &pre_h);
+                    if (pre_copied)
+                    {
+                        if (pre_avail < size) memset(dst + pre_avail, 0, (SIZE_T)(size - pre_avail));
+                    }
+                    else
+                        memset(dst, 0, size);
+                    xs_stage_lock(dev);
+                    xs_transient_touch(dev, q);
+                    if (!--dev->transient_writes[q]) WakeAllConditionVariable(&dev->transient_write_idle);
+                    pre_filled = true;
                 }
-                created = true;
+                if (!(e = xs_stage_find_locked(dev, key_va, src, size)))
+                {
+                    if (!(e = xs_stage_insert_locked(dev, key_va, src, size, dst_off, q, q_gen)))
+                    {
+                        /* no entry to be had: a copy of this moment that nobody shares or follows up */
+                        static LONG s_full;
+                        LONG n = InterlockedIncrement(&s_full);
+                        if (n <= 8 || !(n & (n - 1)))
+                            WARN("STAGE_MIRROR_FULL #%ld va=%#I64x size=%u entries=%u\n", (long)n, key_va, size,
+                                    dev->stage_ent_count);
+                        if (!pre_filled)
+                        {
+                            BYTE *dst = dev->transient_ptr + dst_off;
+                            struct xs_h128 h;
+                            if (!xs_hash128_guarded(dst, src, avail, &h)) avail = 0;
+                            if (avail < size) memset(dst + avail, 0, (SIZE_T)(size - avail));
+                        }
+                        out_va = dev->transient_gpu_va + dst_off;
+                        xs_stage_unlock(dev);
+                        return out_va;
+                    }
+                    created = true;
+                }
             }
         }
     }
@@ -2296,7 +2363,26 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
     if (created)
     {
         /* filled before the lock is released: a slot never shows ring garbage to anyone */
-        xs_stage_store_locked(dev, s, avail, true, stats);
+        if (pre_filled)
+        {
+            if (pre_copied)
+            {
+                xs_stage_set_contents(s, pre_avail, &pre_h);
+                stats->bytes += pre_avail;
+            }
+            else
+            {
+                if (pre_avail)
+                {
+                    s->hashed = 0;
+                    s->content_generation += s->content_generation != UINT32_MAX;
+                    ++stats->fault;
+                }
+                s->avail = 0;
+            }
+        }
+        else
+            xs_stage_store_locked(dev, s, avail, true, stats);
         s->read_epoch = epoch;
         s->readable = avail;
         if (watched && s->hashed && s->avail == s->size) watched->epoch = epoch;
@@ -4921,9 +5007,35 @@ static xs_copy_regions_fn xs_watch_copy_regions_fn(void)
     return fn;
 }
 
+static UINT32 xs_watch_scatter_min_ranges(void)
+{
+    static int val = -1;
+    if (val < 0)
+    {
+        const char *e = XS_GETENV("XS_WATCH_SCATTER_MIN");
+        int v = e ? atoi(e) : (int)XS_WATCH_SCATTER_MIN_RANGES;
+        val = (v >= 1) ? v : (int)XS_WATCH_SCATTER_MIN_RANGES;
+    }
+    return (UINT32)val;
+}
+
+static UINT64 xs_watch_scatter_max_copy(void)
+{
+    static int val = -1;
+    if (val < 0)
+    {
+        const char *e = XS_GETENV("XS_WATCH_SCATTER_MAX");
+        int v = e ? atoi(e) : (int)XS_WATCH_SCATTER_MAX_COPY;
+        if (v < (int)XS_WATCH_SCATTER_BLOCK) v = XS_WATCH_SCATTER_BLOCK;
+        val = v & ~(int)(XS_WATCH_SCATTER_BLOCK - 1);
+    }
+    return (UINT64)val;
+}
+
 static bool xs_watch_scatter_range(const VkBufferCopy *region, bool vector)
 {
-    return region->size && region->size <= (vector ? XS_WATCH_SCATTER_MAX_COPY : 2 * XS_WATCH_SCATTER_BLOCK)
+    UINT64 max_copy = vector ? xs_watch_scatter_max_copy() : 2 * XS_WATCH_SCATTER_BLOCK;
+    return region->size && region->size <= max_copy
             && !(region->size % XS_WATCH_SCATTER_BLOCK)
             && !((region->dstOffset | region->srcOffset) & (vector ? 15 : 3))
             && (region->dstOffset % XS_WATCH_SCATTER_WINDOW) + region->size <= XS_WATCH_SCATTER_WINDOW
@@ -4935,12 +5047,13 @@ static void xs_dispatch_watch_uploads(struct xs_watch_copy_batch *batch, bool ve
     struct xs_watch_scatter *scatter = batch->device->watch_scatter;
     xs_dispatch_buffer_upload_fn dispatch = vector ? scatter->vector_dispatch : scatter->dispatch;
     ID3D12PipelineState *pipeline = vector ? scatter->vector_pipeline : scatter->pipeline;
+    UINT32 min_ranges = xs_watch_scatter_min_ranges();
     UINT32 texel_shift = vector ? 4 : 2;
     UINT64 texel_mask = (1u << texel_shift) - 1;
     D3D12_RESOURCE_DESC src_desc, dst_desc;
     UINT32 first, end, i, out;
 
-    if (!pipeline || batch->count < XS_WATCH_SCATTER_MIN_RANGES) return;
+    if (!pipeline || batch->count < min_ranges) return;
     dst_desc = ID3D12Resource_GetDesc(batch->dst);
     if (!(dst_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) return;
     src_desc = ID3D12Resource_GetDesc(batch->src);
@@ -4956,17 +5069,24 @@ static void xs_dispatch_watch_uploads(struct xs_watch_copy_batch *batch, bool ve
 
         for (end = first; end < batch->count; ++end)
         {
+            UINT32 rblocks;
             region = &batch->regions[end];
             if (region->dstOffset - dst >= XS_WATCH_SCATTER_WINDOW
                     || region->srcOffset - src >= XS_WATCH_SCATTER_WINDOW)
                 break;
             if (!xs_watch_scatter_range(region, vector)) continue;
+            rblocks = (UINT32)(region->size / XS_WATCH_SCATTER_BLOCK);
+            if (blocks && blocks + rblocks > 262144u) break;
             ++eligible;
-            blocks += region->size / XS_WATCH_SCATTER_BLOCK;
+            blocks += rblocks;
         }
-        if (eligible < XS_WATCH_SCATTER_MIN_RANGES) continue;
+        if (eligible < min_ranges)
+        {
+            if (end == first) end = first + 1;
+            continue;
+        }
 
-        bytes = blocks * 2 * sizeof(*index);
+        bytes = (UINT64)blocks * 2 * sizeof(*index);
         if (!(table = xs_reserve_upload(batch->device, bytes, 256, &offset))) continue;
         index = (UINT32 *)(table->ptr + offset);
         for (i = first; i < end; ++i)
@@ -5006,7 +5126,7 @@ static void xs_flush_watch_copies(struct xs_watch_copy_batch *batch)
 
     if (!batch->count) return;
     batch->regions_recorded += batch->count;
-    if (batch->device && batch->eligible_64b >= XS_WATCH_SCATTER_MIN_RANGES)
+    if (batch->device && batch->eligible_64b >= xs_watch_scatter_min_ranges())
     {
         xs_dispatch_watch_uploads(batch, true);
         xs_dispatch_watch_uploads(batch, false);
@@ -5045,11 +5165,12 @@ static void xs_record_watch_copy(ID3D12GraphicsCommandList *list, ID3D12Resource
             if (batch->dst == dst && batch->src == src && last->dstOffset + last->size == dst_offset
                     && last->srcOffset + last->size == src_offset)
             {
-                bool was_el = (last->size >= XS_WATCH_SCATTER_BLOCK && last->size <= XS_WATCH_SCATTER_MAX_COPY
+                UINT64 max_copy = xs_watch_scatter_max_copy();
+                bool was_el = (last->size >= XS_WATCH_SCATTER_BLOCK && last->size <= max_copy
                         && !(last->size % XS_WATCH_SCATTER_BLOCK));
                 bool now_el;
                 last->size += size;
-                now_el = (last->size >= XS_WATCH_SCATTER_BLOCK && last->size <= XS_WATCH_SCATTER_MAX_COPY
+                now_el = (last->size >= XS_WATCH_SCATTER_BLOCK && last->size <= max_copy
                         && !(last->size % XS_WATCH_SCATTER_BLOCK));
                 if (!was_el && now_el) ++batch->eligible_64b;
                 else if (was_el && !now_el && batch->eligible_64b) --batch->eligible_64b;
@@ -5062,7 +5183,7 @@ static void xs_record_watch_copy(ID3D12GraphicsCommandList *list, ID3D12Resource
         if (!batch->count) batch->list = list;
         batch->dst = dst;
         batch->src = src;
-        if (size >= XS_WATCH_SCATTER_BLOCK && size <= XS_WATCH_SCATTER_MAX_COPY && !(size % XS_WATCH_SCATTER_BLOCK))
+        if (size >= XS_WATCH_SCATTER_BLOCK && size <= xs_watch_scatter_max_copy() && !(size % XS_WATCH_SCATTER_BLOCK))
             ++batch->eligible_64b;
         batch->regions[batch->count++] = (VkBufferCopy){src_offset, dst_offset, size};
     }
@@ -5079,6 +5200,25 @@ bool xs_stage_sparse_upload(struct xs_device *dev, ID3D12GraphicsCommandList *li
     memcpy(chunk->ptr + src_offset, data, size);
     xs_record_watch_copy(list, dst, offset, chunk->buf, src_offset, size);
     return true;
+}
+
+void xs_upload_batch_begin(void *storage, SIZE_T storage_size)
+{
+    struct xs_watch_copy_batch *batch = (struct xs_watch_copy_batch *)storage;
+    if (!batch || storage_size < sizeof(*batch) || xs_watch_copies) return;
+    memset(batch, 0, sizeof(*batch));
+    batch->copy_regions = xs_watch_copy_regions_fn();
+    batch->regions = batch->inline_regions;
+    batch->capacity = ARRAY_SIZE(batch->inline_regions);
+    if (batch->copy_regions) xs_watch_copies = batch;
+}
+
+void xs_upload_batch_end(void *storage)
+{
+    struct xs_watch_copy_batch *batch = (struct xs_watch_copy_batch *)storage;
+    if (!batch || xs_watch_copies != batch) return;
+    xs_flush_watch_copies(batch);
+    xs_watch_copies = NULL;
 }
 
 bool xs_stage_sparse_upload_runs(struct xs_device *dev, ID3D12GraphicsCommandList *list, ID3D12Resource *dst,
@@ -5695,6 +5835,46 @@ static void xs_watch_workers_cleanup(struct xs_device *dev)
         HeapFree(GetProcessHeap(), 0, dev->stage_watch_cache);
         dev->stage_watch_cache = NULL;
     }
+    for (i = 0; i < ARRAY_SIZE(dev->desc_worker_watches); ++i)
+    {
+        if (dev->desc_worker_watches[i])
+        {
+            HeapFree(GetProcessHeap(), 0, dev->desc_worker_watches[i]);
+            dev->desc_worker_watches[i] = NULL;
+        }
+    }
+    if (dev->desc_scan_work)
+    {
+        CloseThreadpoolWork(dev->desc_scan_work);
+        dev->desc_scan_work = NULL;
+    }
+    if (dev->desc_scan_job)
+    {
+        HeapFree(GetProcessHeap(), 0, dev->desc_scan_job);
+        dev->desc_scan_job = NULL;
+    }
+}
+
+struct xs_stage_watch_cache *xs_stage_watch_get_worker(struct xs_device *dev, UINT32 worker_idx)
+{
+    struct xs_stage_watch_cache *w;
+
+    if (!dev || worker_idx >= ARRAY_SIZE(dev->desc_worker_watches)) return NULL;
+    w = dev->desc_worker_watches[worker_idx];
+    if (!w)
+    {
+        w = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*w));
+        if (!w) return NULL;
+        w->device = dev;
+        dev->desc_worker_watches[worker_idx] = w;
+    }
+    w->lookup_hint = 0;
+    if (!++w->pass_gen)
+    {
+        memset(w->entries, 0, sizeof(w->entries));
+        w->pass_gen = 1;
+    }
+    return w;
 }
 
 static bool xs_uav_find_scan_extents(struct xs_uav_full_scan_job *job)
@@ -6542,15 +6722,70 @@ static struct xs_watch_plan *xs_query_watch_plan(struct xs_device *dev, xs_direc
     return NULL;
 }
 
-static int __cdecl cmp_watched_item(const void *a, const void *b)
+static inline int xs_cmp_watched_inline(const struct xs_watched_item *ia, const struct xs_watched_item *ib)
 {
-    const struct xs_watched_item *ia = (const struct xs_watched_item *)a;
-    const struct xs_watched_item *ib = (const struct xs_watched_item *)b;
     if (ia->alloc_base != ib->alloc_base) return (ia->alloc_base < ib->alloc_base) ? -1 : 1;
     if (ia->pstart != ib->pstart) return (ia->pstart < ib->pstart) ? -1 : 1;
     if (ia->pend != ib->pend) return (ia->pend < ib->pend) ? -1 : 1;
     if (ia->is_heap != ib->is_heap) return ia->is_heap ? -1 : 1;
     return (ia->item_idx < ib->item_idx) ? -1 : (ia->item_idx > ib->item_idx ? 1 : 0);
+}
+
+static int __cdecl cmp_watched_item(const void *a, const void *b)
+{
+    return xs_cmp_watched_inline((const struct xs_watched_item *)a, (const struct xs_watched_item *)b);
+}
+
+/* Natural merge sort: O(n) on the typical 2-4 already-sorted runs (heaps + sorted placed buffers). */
+static void xs_sort_watched_items(struct xs_watched_item *items, UINT32 n)
+{
+    struct xs_watched_item stack_tmp[256], *tmp = stack_tmp;
+    struct xs_watched_item *src, *dst;
+    UINT32 i;
+
+    if (n <= 1) return;
+    for (i = 1; i < n && xs_cmp_watched_inline(&items[i - 1], &items[i]) <= 0; ++i) ;
+    if (i == n) return;
+    if (n > ARRAY_SIZE(stack_tmp))
+    {
+        tmp = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)n * sizeof(*tmp));
+        if (!tmp) { qsort(items, n, sizeof(*items), cmp_watched_item); return; }
+    }
+    src = items;
+    dst = tmp;
+    for (;;)
+    {
+        UINT32 pos = 0, merges = 0;
+        while (pos < n)
+        {
+            UINT32 a = pos, b = a + 1, c;
+            while (b < n && xs_cmp_watched_inline(&src[b - 1], &src[b]) <= 0) ++b;
+            if (b == n)
+            {
+                if (merges) memcpy(dst + pos, src + a, (SIZE_T)(b - a) * sizeof(*src));
+                break;
+            }
+            c = b + 1;
+            while (c < n && xs_cmp_watched_inline(&src[c - 1], &src[c]) <= 0) ++c;
+            {
+                UINT32 p = a, q = b, out = a;
+                while (p < b && q < c)
+                    dst[out++] = (xs_cmp_watched_inline(&src[p], &src[q]) <= 0) ? src[p++] : src[q++];
+                if (p < b) memcpy(dst + out, src + p, (SIZE_T)(b - p) * sizeof(*src));
+                else if (q < c) memcpy(dst + out, src + q, (SIZE_T)(c - q) * sizeof(*src));
+            }
+            ++merges;
+            pos = c;
+        }
+        if (!merges) break;
+        {
+            struct xs_watched_item *sw = src;
+            src = dst;
+            dst = sw;
+        }
+    }
+    if (src != items) memcpy(items, src, (SIZE_T)n * sizeof(*items));
+    if (tmp != stack_tmp) HeapFree(GetProcessHeap(), 0, tmp);
 }
 
 static UINT32 xs_collect_prepared_watch_items(const struct xs_watch_plan *plan, struct xs_resource *const *bufs,
@@ -6580,9 +6815,7 @@ static UINT32 xs_collect_prepared_watch_items(const struct xs_watch_plan *plan, 
                     slice->allocation_base, i, false};
         }
     }
-    for (i = 1; i < item_count && cmp_watched_item(&items[i - 1], &items[i]) <= 0; ++i) ;
-    if (i < item_count)
-        qsort(items, item_count, sizeof(*items), cmp_watched_item);
+    xs_sort_watched_items(items, item_count);
     return item_count;
 }
 
@@ -6638,7 +6871,7 @@ static void xs_merge_watch_items(struct xs_watched_item *merged, struct xs_watch
 {
     UINT32 ready = 0, pending = plan->item_count, out = 0;
 
-    if (count - pending > 1) qsort(watched + pending, count - pending, sizeof(*watched), cmp_watched_item);
+    if (count - pending > 1) xs_sort_watched_items(watched + pending, count - pending);
     while (ready < plan->item_count && pending < count)
     {
         if (cmp_watched_item(&plan->items[ready], &watched[pending]) <= 0)
@@ -7415,35 +7648,101 @@ bool xs_stage_flush_gpu_copies(struct xs_device *dev, struct xs_upload_recording
     if (!ready_count)
         return true;
 
-    for (i = 0; i < ready_count; ++i)
     {
-        const struct xs_stage_gpu_copy *c = &ready[i];
-        if (dev->transient_buf && c->size
-                && c->q_gen == __atomic_load_n(&dev->transient_q_gen[c->quarter], __ATOMIC_RELAXED))
-        {
-            struct xs_upload_chunk *chunk;
-            UINT64 aligned = 0;
+        static int batch_on = -1;
+        xs_copy_regions_fn copy_regions;
+        VkBufferCopy batch_regs[256];
+        ID3D12Resource *batch_src = NULL;
+        UINT32 batch_n = 0;
 
-            if (!host_cl) host_cl = upload->list ? upload->list : xs_get_upload_list(upload);
-            if (host_cl && (chunk = xs_reserve_upload(dev, c->size, 16, &aligned)))
-            {
-                if (c->avail && c->data)
-                    memcpy(chunk->ptr + aligned, c->data, c->avail);
-                if (c->avail < c->size)
-                    memset(chunk->ptr + aligned + c->avail, 0, c->size - c->avail);
-                ID3D12GraphicsCommandList_CopyBufferRegion(host_cl, dev->transient_buf, c->dst_off,
-                        chunk->buf, aligned, c->size);
-                any_gpu = true;
-            }
-            else if (dev->transient_ptr)
-            {
-                if (c->avail && c->data)
-                    memcpy(dev->transient_ptr + c->dst_off, c->data, c->avail);
-                if (c->avail < c->size)
-                    memset(dev->transient_ptr + c->dst_off + c->avail, 0, c->size - c->avail);
-            }
+        if (batch_on < 0)
+        {
+            const char *e = XS_GETENV("XS_STAGE_COPY_BATCH");
+            batch_on = (!e || strcmp(e, "0")) ? 1 : 0;
         }
-        if (c->data) HeapFree(GetProcessHeap(), 0, c->data);
+        copy_regions = batch_on ? xs_watch_copy_regions_fn() : NULL;
+
+        for (i = 0; i < ready_count; ++i)
+        {
+            const struct xs_stage_gpu_copy *c = &ready[i];
+            if (dev->transient_buf && c->size
+                    && c->q_gen == __atomic_load_n(&dev->transient_q_gen[c->quarter], __ATOMIC_RELAXED))
+            {
+                struct xs_upload_chunk *chunk;
+                UINT64 aligned = 0;
+
+                if (!host_cl) host_cl = upload->list ? upload->list : xs_get_upload_list(upload);
+                if (host_cl && (chunk = xs_reserve_upload(dev, c->size, 16, &aligned)))
+                {
+                    if (c->avail && c->data)
+                        memcpy(chunk->ptr + aligned, c->data, c->avail);
+                    if (c->avail < c->size)
+                        memset(chunk->ptr + aligned + c->avail, 0, c->size - c->avail);
+                    if (copy_regions)
+                    {
+                        bool overlap = false;
+                        UINT32 k;
+                        if (batch_n && batch_src == chunk->buf)
+                        {
+                            /* Coalesce contiguous upload + destination ranges first. */
+                            VkBufferCopy *last = &batch_regs[batch_n - 1];
+                            if (last->srcOffset + last->size == aligned && last->dstOffset + last->size == c->dst_off)
+                            {
+                                last->size += c->size;
+                                any_gpu = true;
+                                goto free_c;
+                            }
+                            for (k = 0; k < batch_n; ++k)
+                            {
+                                if (c->dst_off < batch_regs[k].dstOffset + batch_regs[k].size
+                                        && batch_regs[k].dstOffset < c->dst_off + c->size)
+                                {
+                                    overlap = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (batch_n && (batch_src != chunk->buf || batch_n == ARRAY_SIZE(batch_regs) || overlap))
+                        {
+                            if (batch_n > 1 && SUCCEEDED(copy_regions(host_cl, dev->transient_buf, batch_src, batch_n, batch_regs)))
+                                ;
+                            else
+                                for (k = 0; k < batch_n; ++k)
+                                    ID3D12GraphicsCommandList_CopyBufferRegion(host_cl, dev->transient_buf,
+                                            batch_regs[k].dstOffset, batch_src, batch_regs[k].srcOffset, batch_regs[k].size);
+                            batch_n = 0;
+                        }
+                        batch_src = chunk->buf;
+                        batch_regs[batch_n++] = (VkBufferCopy){aligned, c->dst_off, c->size};
+                    }
+                    else
+                    {
+                        ID3D12GraphicsCommandList_CopyBufferRegion(host_cl, dev->transient_buf, c->dst_off,
+                                chunk->buf, aligned, c->size);
+                    }
+                    any_gpu = true;
+                }
+                else if (dev->transient_ptr)
+                {
+                    if (c->avail && c->data)
+                        memcpy(dev->transient_ptr + c->dst_off, c->data, c->avail);
+                    if (c->avail < c->size)
+                        memset(dev->transient_ptr + c->dst_off + c->avail, 0, c->size - c->avail);
+                }
+            }
+free_c:
+            if (c->data) HeapFree(GetProcessHeap(), 0, c->data);
+        }
+        if (batch_n && host_cl)
+        {
+            UINT32 k;
+            if (batch_n > 1 && SUCCEEDED(copy_regions(host_cl, dev->transient_buf, batch_src, batch_n, batch_regs)))
+                ;
+            else
+                for (k = 0; k < batch_n; ++k)
+                    ID3D12GraphicsCommandList_CopyBufferRegion(host_cl, dev->transient_buf,
+                            batch_regs[k].dstOffset, batch_src, batch_regs[k].srcOffset, batch_regs[k].size);
+        }
     }
     if (ready != stack_ready) HeapFree(GetProcessHeap(), 0, ready);
 
@@ -8058,7 +8357,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                         }
                     }
                     if (nwatched <= last_cap) memcpy(last_in, watched, bytes);
-                    qsort(watched, nwatched, sizeof(watched[0]), cmp_watched_item);
+                    xs_sort_watched_items(watched, nwatched);
                     if (nwatched <= last_cap)
                     {
                         memcpy(last_out, watched, bytes);
@@ -10759,7 +11058,7 @@ static void xs_resource_free_body(struct xs_resource *r, bool release_dev, bool 
         if (r->dev)
         {
             UINT32 ti;
-            EnterCriticalSection(&r->dev->desc_lock);
+            xs_desc_lock_global(r->dev);
             for (ti = 0; ti < r->dev->depth_twin_count; ++ti)
             {
                 if (r->dev->depth_twins[ti] == r)
@@ -10768,7 +11067,7 @@ static void xs_resource_free_body(struct xs_resource *r, bool release_dev, bool 
                     break;
                 }
             }
-            LeaveCriticalSection(&r->dev->desc_lock);
+            xs_desc_unlock_global(r->dev);
         }
     }
     if (r->uav_depth_twin_srv_heap)
@@ -11256,7 +11555,7 @@ static struct xs_raw_sweep *xs_collect_raw_sweep(struct xs_device *dev)
     /* 2. Every descriptor entry is read under a single atomic dev->desc_lock hold:
      * no entry can move between heaps mid-scan, and no heap goes away while scanning. */
     wait_start = xs_ft_now();
-    EnterCriticalSection(&dev->desc_lock);
+    xs_desc_lock_global(dev);
     sweep->st.scan_desc_wait_ticks = xs_ft_now() - wait_start;
     xs_ft_add(XS_FT_SWEEP_DESC_WAIT, wait_start);
     xs_dev_lock_enter(&dev->lock);
@@ -11266,7 +11565,7 @@ static struct xs_raw_sweep *xs_collect_raw_sweep(struct xs_device *dev)
     LeaveCriticalSection(&dev->lock);
     if (!heaps)
     {
-        LeaveCriticalSection(&dev->desc_lock);
+        xs_desc_unlock_global(dev);
         goto fail;
     }
     for (i = 0; i < n_heaps; ++i)
@@ -11274,7 +11573,7 @@ static struct xs_raw_sweep *xs_collect_raw_sweep(struct xs_device *dev)
         if (heaps[i] && heaps[i]->entries)
             xs_sweep_scan_heap(sweep->tab, mask, heaps[i], &sweep->st.scan);
     }
-    LeaveCriticalSection(&dev->desc_lock);
+    xs_desc_unlock_global(dev);
     HeapFree(GetProcessHeap(), 0, heaps);
 
     /* A named copy that was not a candidate already has zero_sweeps clear.
@@ -11317,7 +11616,7 @@ static void xs_apply_raw_sweep(struct xs_device *dev, struct xs_raw_sweep *sweep
      * a view being created, which holds a reference or has cleared raw_zero_sweeps when it asked for the copy, or
      * is a copy of an entry the scan saw (which then counted, or was cleared). */
     wait_start = xs_ft_now();
-    EnterCriticalSection(&dev->desc_lock);
+    xs_desc_lock_global(dev);
     st->apply_desc_wait_ticks = xs_ft_now() - wait_start;
     xs_ft_add(XS_FT_SWEEP_DESC_WAIT, wait_start);
     xs_dev_lock_enter(&dev->lock);
@@ -11370,7 +11669,7 @@ static void xs_apply_raw_sweep(struct xs_device *dev, struct xs_raw_sweep *sweep
     dev->raw_dropped_bytes[0] += st->dropped_bytes[0];
     dev->raw_dropped_bytes[1] += st->dropped_bytes[1];
     LeaveCriticalSection(&dev->lock);
-    LeaveCriticalSection(&dev->desc_lock);
+    xs_desc_unlock_global(dev);
 
     /* Nobody else can find the dropped copies any more, and the reference of the cache is their last. */
     for (i = 0; i < n_drop; ++i)
@@ -11414,7 +11713,7 @@ void xs_device_sweep_host_copies(struct xs_device *dev)
     if (now - dev->raw_sweep_ms < XS_RAW_SWEEP_MS)
         goto done;
     dev->raw_sweep_ms = now;
-    if (async && !strcmp(async, "1"))
+    if (!async || strcmp(async, "0"))
     {
         if (!dev->raw_sweep_work)
             dev->raw_sweep_work = CreateThreadpoolWork(xs_collect_raw_sweep_worker, dev, NULL);

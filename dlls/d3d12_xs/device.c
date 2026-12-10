@@ -966,6 +966,8 @@ static void xs_pso_scan_table_slots(struct xs_pso *p)
 }
 
 static void xs_device_enqueue_precompile(struct xs_device *dev, struct xs_pso *p);
+static bool xs_preload_cached_psos_enabled(void);
+static void xs_pso_fingerprint(const struct xs_pso *p, UINT64 *k0_out, UINT64 *k1_out);
 
 /* A coverage variant goes through the same workers as an ordinary pipeline. Own its inputs
  * so a worker can finish after the game releases the unmasked pipeline. */
@@ -2531,6 +2533,13 @@ built:
     WakeAllConditionVariable(&p->dev->pso_ready_cv);
     LeaveCriticalSection(&p->dev->pso_ready_lock);
 
+    if (p->host_pso && xs_preload_cached_psos_enabled())
+    {
+        UINT64 k0, k1;
+        xs_pso_fingerprint(p, &k0, &k1);
+        xs_used_pso_record(k0, k1);
+    }
+
     /* A recording thread can use the ordinary pipeline while this worker builds the variant. */
     if (mesh_merge_stream.SizeInBytes)
     {
@@ -2544,6 +2553,108 @@ built:
             && !InterlockedCompareExchange(&p->is_giant, 0, 0))
         xs_pso_build_compute_batch(p);
     return p->host_pso;
+}
+
+static bool xs_preload_cached_psos_enabled(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv("XS_PRELOAD_CACHED_PSOS");
+        on = !e || strcmp(e, "0");
+    }
+    return on != 0;
+}
+
+static bool xs_wait_precompile_3d_enabled(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv("XS_WAIT_PRECOMPILE_3D");
+        on = !e || strcmp(e, "0");
+    }
+    return on != 0;
+}
+
+static void xs_hash_mix(UINT64 *h0, UINT64 *h1, const void *data, SIZE_T len)
+{
+    const BYTE *b = (const BYTE *)data;
+    SIZE_T i;
+
+    for (i = 0; i < len; ++i)
+    {
+        *h0 = (*h0 ^ b[i]) * 1099511628211ull;
+        *h1 ^= (UINT64)b[i] + 0x9e3779b97f4a7c15ull + (*h1 << 6) + (*h1 >> 2);
+    }
+}
+
+static void xs_hash_blob(UINT64 *h0, UINT64 *h1, UINT32 tag, const struct xs_shader_blob *b)
+{
+    UINT64 sz;
+
+    if (!b || !b->data || !b->size) return;
+    sz = (UINT64)b->size;
+    xs_hash_mix(h0, h1, &tag, sizeof(tag));
+    xs_hash_mix(h0, h1, &sz, sizeof(sz));
+    /* First 64 bytes include the DXBC header + 16-byte MD5 digest; also mix the tail. */
+    xs_hash_mix(h0, h1, b->data, b->size < 64u ? b->size : 64u);
+    if (b->size > 64u)
+    {
+        SIZE_T tail = b->size > 80u ? 16u : b->size - 64u;
+        xs_hash_mix(h0, h1, (const BYTE *)b->data + b->size - tail, tail);
+    }
+}
+
+static void xs_pso_fingerprint(const struct xs_pso *p, UINT64 *k0_out, UINT64 *k1_out)
+{
+    UINT64 h0 = 14695981039346656037ull ^ ((UINT64)p->is_compute << 1) ^ ((UINT64)p->is_mesh << 2);
+    UINT64 h1 = 0x9e3779b97f4a7c15ull ^ (p->rs ? p->rs->blob_hash : 0ull);
+
+    if (p->is_compute)
+    {
+        xs_hash_blob(&h0, &h1, 1u, &p->cs);
+    }
+    else
+    {
+        UINT32 state[18];
+        UINT i;
+
+        xs_hash_blob(&h0, &h1, 2u, &p->ms);
+        xs_hash_blob(&h0, &h1, 3u, &p->as);
+        xs_hash_blob(&h0, &h1, 4u, &p->vs);
+        xs_hash_blob(&h0, &h1, 5u, &p->ps);
+        xs_hash_blob(&h0, &h1, 6u, &p->hs);
+        xs_hash_blob(&h0, &h1, 7u, &p->ds);
+        xs_hash_blob(&h0, &h1, 8u, &p->gs);
+
+        state[0] = p->gfx_desc.NumRenderTargets;
+        for (i = 0; i < 8; ++i)
+            state[1 + i] = (UINT32)p->gfx_desc.RTVFormats[i];
+        state[9]  = (UINT32)p->gfx_desc.DSVFormat;
+        state[10] = (UINT32)p->gfx_desc.DepthStencilState.DepthEnable
+                | ((UINT32)p->gfx_desc.DepthStencilState.DepthWriteMask << 1)
+                | ((UINT32)p->gfx_desc.DepthStencilState.DepthFunc << 4)
+                | ((UINT32)p->gfx_desc.DepthStencilState.StencilEnable << 8)
+                | ((UINT32)p->depth_bounds_enable << 9)
+                | ((UINT32)p->quad_pixel_mask << 10);
+        state[11] = (UINT32)p->gfx_desc.RasterizerState.CullMode
+                | ((UINT32)p->gfx_desc.RasterizerState.FillMode << 4)
+                | ((UINT32)p->gfx_desc.RasterizerState.FrontCounterClockwise << 8);
+        state[12] = (UINT32)p->gfx_desc.PrimitiveTopologyType;
+        state[13] = p->gfx_desc.SampleDesc.Count;
+        state[14] = (UINT32)p->gfx_desc.BlendState.RenderTarget[0].BlendEnable
+                | ((UINT32)p->gfx_desc.BlendState.RenderTarget[0].SrcBlend << 1)
+                | ((UINT32)p->gfx_desc.BlendState.RenderTarget[0].DestBlend << 6)
+                | ((UINT32)p->gfx_desc.BlendState.RenderTarget[0].RenderTargetWriteMask << 12);
+        state[15] = p->num_input_elems;
+        state[16] = p->gfx_desc.SampleMask;
+        state[17] = (UINT32)p->gfx_desc.BlendState.IndependentBlendEnable;
+        xs_hash_mix(&h0, &h1, state, sizeof(state));
+    }
+    if (!h0 && !h1) h0 = 1u;
+    *k0_out = h0;
+    *k1_out = h1;
 }
 
 static bool xs_pso_is_screen_pass(const struct xs_pso *p)
@@ -2564,6 +2675,7 @@ static DWORD WINAPI xs_stall_watchdog_proc(void *arg)
     for (;;)
     {
         Sleep(1000);
+        if (InterlockedCompareExchange(&dev->precompile_gate_waiters, 0, 0) > 0) { still = 0; continue; }
         if (dev->dbg_present_count != last) { last = dev->dbg_present_count; still = 0; continue; }
         if (last < 200) continue;
         if (++still == 20)
@@ -2635,6 +2747,8 @@ static bool xs_device_enqueue_ring(struct xs_device *dev, struct xs_pso *p, UINT
     dev->precompile_rings[ring_idx].items[dev->precompile_rings[ring_idx].tail] = p;
     dev->precompile_rings[ring_idx].tail = next_tail;
     InterlockedIncrement(&dev->precompile_enq[ring_idx]);
+    if (ring_idx == 0u || ring_idx == 1u || ring_idx == 4u || ring_idx == 5u)
+        InterlockedIncrement(&dev->precompile_inflight);
     if (wake_all)
         WakeAllConditionVariable(&dev->precompile_cv);
     else
@@ -3048,6 +3162,79 @@ static LONG xs_pso_outstanding(struct xs_device *dev)
     return n > 0 ? n : 0;
 }
 
+static void xs_device_wait_precompile_3d(struct xs_device *dev, LONG level)
+{
+    ULONGLONG t0, last_keepalive, now;
+    LONG initial, waiters;
+    bool is_pumper = false;
+
+    if (!dev || !xs_wait_precompile_3d_enabled()) return;
+    initial = InterlockedCompareExchange(&dev->precompile_inflight, 0, 0);
+    if (initial <= 0) return;
+
+    waiters = InterlockedIncrement(&dev->precompile_gate_waiters);
+    t0 = GetTickCount64();
+    last_keepalive = t0;
+    if (waiters == 1)
+        WARN("PRECOMPILE_GATE hold level=%ld inflight=%ld screen=%ld/%ld world=%ld/%ld heavy=%ld/%ld giant=%ld/%ld\n",
+                level, initial,
+                dev->precompile_done[0], dev->precompile_enq[0],
+                dev->precompile_done[1], dev->precompile_enq[1],
+                dev->precompile_done[4], dev->precompile_enq[4],
+                dev->precompile_done[5], dev->precompile_enq[5]);
+
+    EnterCriticalSection(&dev->pso_ready_lock);
+    while (InterlockedCompareExchange(&dev->precompile_inflight, 0, 0) > 0
+            && !InterlockedCompareExchange(&dev->precompile_stop, 0, 0))
+    {
+        now = GetTickCount64();
+        if (now - t0 >= 900000ull) break;
+        if (now - last_keepalive >= 250ull)
+        {
+            if (!is_pumper && InterlockedCompareExchange(&dev->precompile_gate_pumper, 1, 0) == 0)
+                is_pumper = true;
+            if (is_pumper)
+            {
+                last_keepalive = now;
+                LeaveCriticalSection(&dev->pso_ready_lock);
+                xs_device_present_keepalive(dev);
+                EnterCriticalSection(&dev->pso_ready_lock);
+                if (InterlockedCompareExchange(&dev->precompile_inflight, 0, 0) <= 0) break;
+                continue;
+            }
+        }
+        SleepConditionVariableCS(&dev->pso_ready_cv, &dev->pso_ready_lock, 250);
+    }
+    LeaveCriticalSection(&dev->pso_ready_lock);
+
+    if (is_pumper)
+        InterlockedExchange(&dev->precompile_gate_pumper, 0);
+    now = GetTickCount64();
+    if (InterlockedDecrement(&dev->precompile_gate_waiters) == 0)
+        WARN("PRECOMPILE_GATE release level=%ld waited=%I64ums initial=%ld remaining=%ld screen=%ld/%ld world=%ld/%ld heavy=%ld/%ld giant=%ld/%ld\n",
+                level, now - t0, initial, InterlockedCompareExchange(&dev->precompile_inflight, 0, 0),
+                dev->precompile_done[0], dev->precompile_enq[0],
+                dev->precompile_done[1], dev->precompile_enq[1],
+                dev->precompile_done[4], dev->precompile_enq[4],
+                dev->precompile_done[5], dev->precompile_enq[5]);
+}
+
+void xs_device_enter_3d_world(struct xs_device *dev, LONG level)
+{
+    LONG prev;
+
+    if (!dev) return;
+    for (;;)
+    {
+        prev = InterlockedCompareExchange(&dev->in_3d_world, 0, 0);
+        if (prev >= level) break;
+        if (InterlockedCompareExchange(&dev->in_3d_world, level, prev) == prev)
+            break;
+    }
+    if (xs_wait_precompile_3d_enabled() && InterlockedCompareExchange(&dev->precompile_inflight, 0, 0) > 0)
+        xs_device_wait_precompile_3d(dev, level);
+}
+
 /* Wait for an asynchronously compiled pipeline.
  * The title runs many passes exactly once (lighting tables at the world's first frame, bakes, compute passes at
  * scene changes); a pass dropped while its pipeline compiles is never repeated and the result stays wrong for the
@@ -3135,7 +3322,9 @@ static bool xs_pso_wait_ready(struct xs_device *dev, struct xs_pso *p, void * vo
         s_budget_gfx = e ? atoi(e) : 10000;
         s_budget_cmp = c ? atoi(c) : 3000;
     }
-    loading = InterlockedCompareExchange(&dev->in_3d_world, 0, 0) < 2 || xs_pso_outstanding(dev) > 16;
+    loading = InterlockedCompareExchange(&dev->in_3d_world, 0, 0) < 1
+            || (!xs_wait_precompile_3d_enabled()
+                && (InterlockedCompareExchange(&dev->in_3d_world, 0, 0) < 2 || xs_pso_outstanding(dev) > 16));
     if (loading)
     {
         dl = __atomic_load_n(&dev->frame_pso_deadline, __ATOMIC_SEQ_CST);
@@ -3363,8 +3552,6 @@ static DWORD WINAPI xs_precompile_worker_proc(void *arg)
 
         if (p)
         {
-            if (popped_ring <= 3u)
-                p->orig_ring = (UINT8)popped_ring;
             if (p->hdr.m_RefCount > 1 && InterlockedCompareExchange(&p->rect_urgent_queued, 0, 0)
                     && !p->host_rect_pso && !InterlockedCompareExchange(&p->rect_compile_done, 0, 0))
             {
@@ -3373,9 +3560,13 @@ static DWORD WINAPI xs_precompile_worker_proc(void *arg)
             if (p->hdr.m_RefCount > 1 && !p->host_pso && !InterlockedCompareExchange(&p->compile_done, 0, 0))
             {
                 UINT32 defer_ring = 0u;
+                if (popped_ring <= 3u)
+                    p->orig_ring = (UINT8)popped_ring;
                 xs_pso_materialize_internal(p, max_spv, &defer_ring);
                 if (defer_ring)
                 {
+                    if (popped_ring >= 4u && defer_ring != popped_ring)
+                        InterlockedIncrement(&dev->precompile_done[popped_ring]);
                     if (defer_ring == 5u)
                     {
                         InterlockedExchange(&p->is_giant, 1);
@@ -3387,7 +3578,7 @@ static DWORD WINAPI xs_precompile_worker_proc(void *arg)
                 }
                 else
                 {
-                    UINT32 orig = p->orig_ring < 4u ? (UINT32)p->orig_ring : 0u;
+                    UINT32 orig = popped_ring <= 3u ? popped_ring : (p->orig_ring < 4u ? (UINT32)p->orig_ring : 0u);
                     LONG d = InterlockedIncrement(&dev->precompile_done[orig]);
                     if (popped_ring >= 4u)
                         InterlockedIncrement(&dev->precompile_done[popped_ring]);
@@ -3405,6 +3596,19 @@ static DWORD WINAPI xs_precompile_worker_proc(void *arg)
                                 dev->precompile_done[2], dev->precompile_enq[2],
                                 dev->precompile_done[3], dev->precompile_enq[3]);
                     }
+                }
+            }
+            else
+            {
+                InterlockedIncrement(&dev->precompile_done[popped_ring]);
+            }
+            if (popped_ring == 0u || popped_ring == 1u || popped_ring == 4u || popped_ring == 5u)
+            {
+                if (InterlockedDecrement(&dev->precompile_inflight) == 0)
+                {
+                    EnterCriticalSection(&dev->pso_ready_lock);
+                    WakeAllConditionVariable(&dev->pso_ready_cv);
+                    LeaveCriticalSection(&dev->pso_ready_lock);
                 }
             }
             xs_pso_Release(p);
@@ -3434,6 +3638,30 @@ static void xs_device_enqueue_precompile(struct xs_device *dev, struct xs_pso *p
             TRACE("Queued head blend-shape mapping pipeline %p at creation.\n", p);
         }
         return;
+    }
+
+    /* Preload previously-used / disk-cached PSOs during loading so all cached shaders finish
+     * materializing before the 3D world starts (gated by xs_device_enter_3d_world). */
+    if (xs_preload_cached_psos_enabled())
+    {
+        bool preload = false;
+        if (xs_used_pso_has_index())
+        {
+            UINT64 k0, k1;
+            xs_pso_fingerprint(p, &k0, &k1);
+            preload = xs_used_pso_lookup(k0, k1);
+        }
+        else if (p->is_compute && p->cs.data && p->cs.size)
+        {
+            preload = xs_shader_disk_cache_has(p->cs.data, p->cs.size, XS_STAGE_CS, p->rs, 0u);
+        }
+        if (preload && InterlockedCompareExchange(&p->urgent_queued, 1, 0) == 0)
+        {
+            UINT32 ring = (xs_pso_is_screen_pass(p) || p->is_compute) ? 0u : 1u;
+            if (!xs_device_enqueue_ring(dev, p, ring, false))
+                InterlockedExchange(&p->urgent_queued, 0);
+            return;
+        }
     }
 
     if (on < 0) on = getenv("XS_PRECOMPILE") ? 1 : 0;
@@ -3769,7 +3997,6 @@ void xs_device_release(struct xs_device *dev)
                 DeleteCriticalSection(&dev->pso_locks[pi]);
         }
         DeleteCriticalSection(&dev->pool_lock);
-        DeleteCriticalSection(&dev->desc_lock);
         DeleteCriticalSection(&dev->upload_lock);
         DeleteCriticalSection(&dev->submit_lock);
         DeleteCriticalSection(&dev->sched_lock);
@@ -4924,7 +5151,15 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     InitializeCriticalSection(&dev->submit_lock);
     InitializeCriticalSection(&dev->sched_lock);
     InitializeSRWLock(&dev->epoch_queues_lock);
-    InitializeCriticalSection(&dev->desc_lock);
+    InitializeSRWLock(&dev->desc_global_lock);
+    {
+        UINT si;
+        const char *stripe_env = XS_GETENV("XS_DESC_STRIPE_LOCK");
+        for (si = 0; si < XS_DESC_STRIPE_COUNT; ++si)
+            InitializeSRWLock(&dev->desc_stripe_locks[si]);
+        dev->desc_stripe_enabled = !(stripe_env && stripe_env[0] == '0' && !stripe_env[1])
+                && XS_GETENV("XS_TEXTURE_PUBLISH_HOLD") == NULL;
+    }
     InitializeCriticalSection(&dev->pool_lock);
     InitializeConditionVariable(&dev->transient_write_idle);
     dev->mem_pools[0].heap_flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;

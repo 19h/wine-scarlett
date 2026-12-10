@@ -366,6 +366,8 @@
 @ cdecl vkd3d_acquire_vk_queue(ptr)
 @ cdecl vkd3d_copy_buffer_regions(ptr ptr ptr long ptr)
 @ cdecl vkd3d_full_memory_barrier(ptr)
+@ cdecl vkd3d_enhanced_barrier(ptr long long long long long ptr)
+@ cdecl vkd3d_create_async_direct_queue(ptr ptr ptr ptr)
 @ cdecl vkd3d_copy_texture_uploads(ptr long ptr)
 @ cdecl vkd3d_copy_texture_upload_rows(ptr long ptr ptr)
 @ cdecl vkd3d_publish_buffer_uploads(ptr long ptr)

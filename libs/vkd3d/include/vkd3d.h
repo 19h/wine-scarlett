@@ -502,6 +502,8 @@ VKD3D_API HRESULT vkd3d_queue_bind_sparse_buffers(ID3D12CommandQueue *queue, uns
 /* Record a dependency from every earlier command and memory write in submission order on the list's queue to
  * every later command: the work before a guest GPU wait may still run when the waiting work is released. */
 VKD3D_API HRESULT vkd3d_full_memory_barrier(ID3D12GraphicsCommandList *list);
+VKD3D_API HRESULT vkd3d_upload_pre_barrier(ID3D12GraphicsCommandList *list);
+VKD3D_API HRESULT vkd3d_wait_memory_barrier(ID3D12GraphicsCommandList *list);
 #define VKD3D_BARRIER_SYNC_DRAW_INDIRECT_ONLY 0x20000000u
 struct vkd3d_enhanced_image_barrier
 {

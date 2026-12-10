@@ -3188,6 +3188,7 @@ static void vkd3d_view_destroy(struct vkd3d_view *view, struct d3d12_device *dev
                 vkd3d_free(view->v.info.buffer.owner);
             break;
         case VKD3D_VIEW_TYPE_IMAGE:
+            d3d12_device_invalidate_fb_cache_view(device, view->v.u.vk_image_view);
             VK_CALL(vkDestroyImageView(device->vk_device, view->v.u.vk_image_view, NULL));
             break;
         case VKD3D_VIEW_TYPE_SAMPLER:

@@ -4215,6 +4215,26 @@ static ULONG STDMETHODCALLTYPE d3d12_device_Release(ID3D12Device9 *iface)
             VK_CALL(vkDestroyDescriptorSetLayout(device->vk_device, device->depth_copy_meta.set_layout, NULL));
         vkd3d_mutex_destroy(&device->depth_copy_meta.mutex);
 
+        if (device->dev_fb_cache)
+        {
+            unsigned int fbi;
+            for (fbi = 0; fbi < VKD3D_DEV_FB_CACHE_SIZE; ++fbi)
+                if (device->dev_fb_cache[fbi].framebuffer)
+                    VK_CALL(vkDestroyFramebuffer(device->vk_device, device->dev_fb_cache[fbi].framebuffer, NULL));
+            vkd3d_free(device->dev_fb_cache);
+            device->dev_fb_cache = NULL;
+        }
+        if (device->clear_rp_cache)
+        {
+            unsigned int rpi;
+            for (rpi = 0; rpi < VKD3D_CLEAR_RP_CACHE_SIZE; ++rpi)
+                if (device->clear_rp_cache[rpi].render_pass)
+                    VK_CALL(vkDestroyRenderPass(device->vk_device, device->clear_rp_cache[rpi].render_pass, NULL));
+            vkd3d_free(device->clear_rp_cache);
+            device->clear_rp_cache = NULL;
+        }
+        vkd3d_mutex_destroy(&device->fb_cache_mutex);
+
         vkd3d_private_store_destroy(&device->private_store);
 
         vkd3d_cleanup_format_info(device);
@@ -7085,6 +7105,11 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
     memset(&device->depth_copy_meta, 0, sizeof(device->depth_copy_meta));
     vkd3d_mutex_init(&device->depth_copy_meta.mutex);
 
+    vkd3d_mutex_init(&device->fb_cache_mutex);
+    device->dev_fb_cache = vkd3d_calloc(VKD3D_DEV_FB_CACHE_SIZE, sizeof(*device->dev_fb_cache));
+    device->clear_rp_cache = vkd3d_calloc(VKD3D_CLEAR_RP_CACHE_SIZE, sizeof(*device->clear_rp_cache));
+    device->dev_fb_cache_live = 0;
+
     vkd3d_mutex_init(&device->buffer_view_cache_mutex);
     device->buffer_view_cache = vkd3d_calloc(VKD3D_BUFFER_VIEW_CACHE_SIZE, sizeof(*device->buffer_view_cache));
     device->live_buffer_views = vkd3d_calloc(VKD3D_BUFFER_VIEW_CACHE_SIZE, sizeof(*device->live_buffer_views));
@@ -7145,6 +7170,34 @@ HRESULT d3d12_device_create(struct vkd3d_instance *instance,
     *device = object;
 
     return S_OK;
+}
+
+void d3d12_device_invalidate_fb_cache_view(struct d3d12_device *device, VkImageView view)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    unsigned int i, j;
+
+    if (!view || !device->dev_fb_cache || !__atomic_load_n(&device->dev_fb_cache_live, __ATOMIC_ACQUIRE))
+        return;
+
+    vkd3d_mutex_lock(&device->fb_cache_mutex);
+    for (i = 0; i < VKD3D_DEV_FB_CACHE_SIZE; ++i)
+    {
+        struct vkd3d_fb_cache_entry *ce = &device->dev_fb_cache[i];
+        if (!ce->framebuffer)
+            continue;
+        for (j = 0; j < ce->view_count; ++j)
+        {
+            if (ce->views[j] == view)
+            {
+                VK_CALL(vkDestroyFramebuffer(device->vk_device, ce->framebuffer, NULL));
+                memset(ce, 0, sizeof(*ce));
+                __atomic_sub_fetch(&device->dev_fb_cache_live, 1, __ATOMIC_RELEASE);
+                break;
+            }
+        }
+    }
+    vkd3d_mutex_unlock(&device->fb_cache_mutex);
 }
 
 void d3d12_device_mark_as_removed(struct d3d12_device *device, HRESULT reason,

@@ -1455,6 +1455,8 @@ struct vkd3d_vk_descriptor_pool_array
 };
 
 #define VKD3D_FB_CACHE_SIZE 64u
+#define VKD3D_DEV_FB_CACHE_SIZE 512u
+#define VKD3D_CLEAR_RP_CACHE_SIZE 64u
 
 struct vkd3d_fb_cache_entry
 {
@@ -1462,6 +1464,17 @@ struct vkd3d_fb_cache_entry
     VkFramebuffer framebuffer;
     uint32_t width, height, layers, view_count;
     VkImageView views[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1];
+};
+
+struct vkd3d_clear_rp_entry
+{
+    VkFormat format;
+    VkSampleCountFlagBits samples;
+    VkAttachmentLoadOp load_op, stencil_load_op;
+    VkAttachmentStoreOp store_op, stencil_store_op;
+    VkImageLayout layout;
+    bool is_depth;
+    VkRenderPass render_pass;
 };
 
 /* ID3D12CommandAllocator */
@@ -2038,7 +2051,14 @@ struct d3d12_device
     const struct vkd3d_format_compatibility_list *format_compatibility_lists;
     struct vkd3d_null_resources null_resources;
     struct vkd3d_uav_clear_state uav_clear_state;
+
+    struct vkd3d_mutex fb_cache_mutex;
+    struct vkd3d_fb_cache_entry *dev_fb_cache;
+    struct vkd3d_clear_rp_entry *clear_rp_cache;
+    uint32_t dev_fb_cache_live;
 };
+
+void d3d12_device_invalidate_fb_cache_view(struct d3d12_device *device, VkImageView view);
 
 HRESULT d3d12_device_create(struct vkd3d_instance *instance,
         const struct vkd3d_device_create_info *create_info, struct d3d12_device **device);

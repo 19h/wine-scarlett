@@ -259,8 +259,8 @@ struct gameos_watch_batch
 {
     UINT32 requested;
     UINT32 completed;
-    struct gameos_watch_interval intervals[64];
-    UINT64 pages[2048];
+    struct gameos_watch_interval intervals[256];
+    UINT64 pages[4096];
 };
 
 /* COLLECT_PHYSICAL_WRITE_PROBES also allows a read-only scan to report

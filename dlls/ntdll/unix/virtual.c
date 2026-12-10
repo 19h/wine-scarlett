@@ -9742,7 +9742,7 @@ static void gameos_probe_watches( const struct gameos_watch_batch *batch,
         struct gameos_watch_probe *probes )
 {
 #ifdef USE_UFFD_WRITEWATCH
-    struct page_region regions[128];
+    struct page_region regions[512];
     struct pm_scan_arg arg = {.size = sizeof(arg), .vec = (UINT_PTR)regions, .vec_len = ARRAY_SIZE(regions)};
     ULONG i, j;
 
@@ -9762,8 +9762,8 @@ static void gameos_probe_watches( const struct gameos_watch_batch *batch,
             BOOL same_allocation = allocations[j] == allocations[j - 1];
             BOOL checked = short_span && same_allocation;
 
-            if (iv->start < prev_end || iv->start - prev_end > (same_allocation ? GAMEOS_PHYS_PAGE_SIZE : 1024 * 1024)
-                    || iv->end - start > (checked ? 4 * 1024 * 1024 : 8 * 1024 * 1024)) break;
+            if (iv->start < prev_end || iv->start - prev_end > (2 * 1024 * 1024)
+                    || iv->end - start > (32 * 1024 * 1024)) break;
             short_span = checked;
             ++j;
         }
@@ -9832,6 +9832,11 @@ NTSTATUS gameos_collect_write_watch( struct gameos_watch_batch *batch, BOOL phys
         else valid[i] = is_write_watch_range( base, size );
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    /* For clean-only probing (!probe_writes), dirty intervals still fall through to
+     * exact kernel_get_write_watches(..., TRUE) resets, so probing from i=0 never leaves
+     * stale dirty PTEs while collapsing clean intervals into a few read-only probes. */
+    if (!probe_writes && requested >= 2)
+        gameos_probe_watches( batch, 0, 2, allocations, FALSE, probes );
     for (i = 0; i < requested && used < ARRAY_SIZE(batch->pages); ++i)
     {
         struct gameos_watch_interval *iv = &batch->intervals[i];
@@ -9839,13 +9844,13 @@ NTSTATUS gameos_collect_write_watch( struct gameos_watch_batch *batch, BOOL phys
         SIZE_T size = iv->end - iv->start;
         ULONG_PTR count = ARRAY_SIZE(batch->pages) - used;
 
-        /* Sample with exact resets so old dirty PTEs do not keep the
-         * collector in read-only mode on a stream of large writes. */
-        if (i == 2)
+        /* For probe_writes, sample with exact resets first so old dirty PTEs do not
+         * keep the collector in read-only mode on a stream of large writes. */
+        if (probe_writes && i == 2)
         {
             if (!batch->intervals[0].count || !batch->intervals[1].count)
                 gameos_probe_watches( batch, i, physical ? 2 : 3, allocations, FALSE, probes );
-            else if (probe_writes && max( batch->intervals[0].count, batch->intervals[1].count )
+            else if (max( batch->intervals[0].count, batch->intervals[1].count )
                     <= ARRAY_SIZE(probes[i].pages))
                 gameos_probe_watches( batch, i, 4, allocations, TRUE, probes );
         }

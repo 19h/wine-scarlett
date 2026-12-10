@@ -3214,17 +3214,126 @@ static void d3d12_command_list_get_fb_extent(struct d3d12_command_list *list,
     }
 }
 
-static bool d3d12_command_list_update_current_framebuffer(struct d3d12_command_list *list)
+static VkFramebuffer d3d12_command_list_get_cached_framebuffer(struct d3d12_command_list *list,
+        VkRenderPass render_pass, const VkImageView *views, unsigned int view_count,
+        uint32_t width, uint32_t height, uint32_t layers)
 {
     struct d3d12_device *device = list->device;
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    struct VkFramebufferCreateInfo fb_desc;
+    VkFramebuffer vk_framebuffer, evicted = VK_NULL_HANDLE;
+    uint64_t h;
+    unsigned int i, b0, b1;
+    VkResult vr;
+
+    if (!device->dev_fb_cache)
+    {
+        fb_desc.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fb_desc.pNext = NULL;
+        fb_desc.flags = 0;
+        fb_desc.renderPass = render_pass;
+        fb_desc.attachmentCount = view_count;
+        fb_desc.pAttachments = views;
+        fb_desc.width = width;
+        fb_desc.height = height;
+        fb_desc.layers = layers;
+        if ((vr = VK_CALL(vkCreateFramebuffer(device->vk_device, &fb_desc, NULL, &vk_framebuffer))) < 0)
+            return VK_NULL_HANDLE;
+        if (!d3d12_command_allocator_add_framebuffer(list->allocator, vk_framebuffer))
+        {
+            VK_CALL(vkDestroyFramebuffer(device->vk_device, vk_framebuffer, NULL));
+            return VK_NULL_HANDLE;
+        }
+        return vk_framebuffer;
+    }
+
+    h = ((uint64_t)(uintptr_t)render_pass >> 4) ^ ((uint64_t)width << 16)
+            ^ ((uint64_t)height << 32) ^ ((uint64_t)layers << 48) ^ view_count;
+    for (i = 0; i < view_count; ++i)
+        h = h * 0x9e3779b97f4a7c15ull ^ (uint64_t)(uintptr_t)views[i];
+    b0 = (unsigned int)((h ^ (h >> 32)) & (VKD3D_DEV_FB_CACHE_SIZE - 1u));
+    b1 = b0 ^ 1u;
+
+    vkd3d_mutex_lock(&device->fb_cache_mutex);
+    for (i = 0; i < 2; ++i)
+    {
+        struct vkd3d_fb_cache_entry *ce = &device->dev_fb_cache[i ? b1 : b0];
+        if (ce->framebuffer && ce->render_pass == render_pass
+                && ce->width == width && ce->height == height
+                && ce->layers == layers && ce->view_count == view_count
+                && (!view_count || !memcmp(ce->views, views, view_count * sizeof(*views))))
+        {
+            vk_framebuffer = ce->framebuffer;
+            vkd3d_mutex_unlock(&device->fb_cache_mutex);
+            return vk_framebuffer;
+        }
+    }
+    vkd3d_mutex_unlock(&device->fb_cache_mutex);
+
+    fb_desc.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    fb_desc.pNext = NULL;
+    fb_desc.flags = 0;
+    fb_desc.renderPass = render_pass;
+    fb_desc.attachmentCount = view_count;
+    fb_desc.pAttachments = views;
+    fb_desc.width = width;
+    fb_desc.height = height;
+    fb_desc.layers = layers;
+    if ((vr = VK_CALL(vkCreateFramebuffer(device->vk_device, &fb_desc, NULL, &vk_framebuffer))) < 0)
+    {
+        WARN("Failed to create Vulkan framebuffer, vr %d.\n", vr);
+        return VK_NULL_HANDLE;
+    }
+
+    vkd3d_mutex_lock(&device->fb_cache_mutex);
+    {
+        struct vkd3d_fb_cache_entry *ce0 = &device->dev_fb_cache[b0];
+        struct vkd3d_fb_cache_entry *ce1 = &device->dev_fb_cache[b1];
+        struct vkd3d_fb_cache_entry *dst;
+        for (i = 0; i < 2; ++i)
+        {
+            struct vkd3d_fb_cache_entry *ce = i ? ce1 : ce0;
+            if (ce->framebuffer && ce->render_pass == render_pass
+                    && ce->width == width && ce->height == height
+                    && ce->layers == layers && ce->view_count == view_count
+                    && (!view_count || !memcmp(ce->views, views, view_count * sizeof(*views))))
+            {
+                VkFramebuffer existing = ce->framebuffer;
+                vkd3d_mutex_unlock(&device->fb_cache_mutex);
+                VK_CALL(vkDestroyFramebuffer(device->vk_device, vk_framebuffer, NULL));
+                return existing;
+            }
+        }
+        dst = !ce0->framebuffer ? ce0 : !ce1->framebuffer ? ce1 : ce0;
+        if (dst->framebuffer)
+            evicted = dst->framebuffer;
+        else
+            __atomic_add_fetch(&device->dev_fb_cache_live, 1, __ATOMIC_RELEASE);
+        dst->render_pass = render_pass;
+        dst->framebuffer = vk_framebuffer;
+        dst->width = width;
+        dst->height = height;
+        dst->layers = layers;
+        dst->view_count = view_count;
+        if (view_count)
+            memcpy(dst->views, views, view_count * sizeof(*views));
+    }
+    vkd3d_mutex_unlock(&device->fb_cache_mutex);
+
+    /* Keep any evicted framebuffer alive until this allocator finishes executing. */
+    if (evicted && !d3d12_command_allocator_add_framebuffer(list->allocator, evicted))
+        VK_CALL(vkDestroyFramebuffer(device->vk_device, evicted, NULL));
+    return vk_framebuffer;
+}
+
+static bool d3d12_command_list_update_current_framebuffer(struct d3d12_command_list *list)
+{
     VkImageView views[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1];
     struct d3d12_graphics_pipeline_state *graphics;
-    struct VkFramebufferCreateInfo fb_desc;
+    uint32_t width, height, layers;
     VkFramebuffer vk_framebuffer;
     unsigned int view_count;
     unsigned int i;
-    VkResult vr;
 
     if (list->current_framebuffer != VK_NULL_HANDLE)
         return true;
@@ -3258,55 +3367,13 @@ static bool d3d12_command_list_update_current_framebuffer(struct d3d12_command_l
         }
     }
 
-    fb_desc.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-    fb_desc.pNext = NULL;
-    fb_desc.flags = 0;
-    fb_desc.renderPass = list->pso_render_pass;
-    fb_desc.attachmentCount = view_count;
-    fb_desc.pAttachments = views;
-    d3d12_command_list_get_fb_extent(list, &fb_desc.width, &fb_desc.height, &fb_desc.layers);
-
-    {
-        uint64_t h = ((uint64_t)(uintptr_t)fb_desc.renderPass >> 4) ^ ((uint64_t)fb_desc.width << 16)
-                ^ ((uint64_t)fb_desc.height << 32) ^ ((uint64_t)fb_desc.layers << 48) ^ view_count;
-        struct vkd3d_fb_cache_entry *ce;
-
-        for (i = 0; i < view_count; ++i)
-            h = h * 0x9e3779b97f4a7c15ull ^ (uint64_t)(uintptr_t)views[i];
-        ce = &list->allocator->fb_cache[(h ^ (h >> 32)) & (VKD3D_FB_CACHE_SIZE - 1u)];
-        if (ce->framebuffer && ce->render_pass == fb_desc.renderPass
-                && ce->width == fb_desc.width && ce->height == fb_desc.height
-                && ce->layers == fb_desc.layers && ce->view_count == view_count
-                && (!view_count || !memcmp(ce->views, views, view_count * sizeof(*views))))
-        {
-            list->current_framebuffer = ce->framebuffer;
-            return true;
-        }
-
-        if ((vr = VK_CALL(vkCreateFramebuffer(device->vk_device, &fb_desc, NULL, &vk_framebuffer))) < 0)
-        {
-            WARN("Failed to create Vulkan framebuffer, vr %d.\n", vr);
-            return false;
-        }
-
-        if (!d3d12_command_allocator_add_framebuffer(list->allocator, vk_framebuffer))
-        {
-            WARN("Failed to add framebuffer.\n");
-            VK_CALL(vkDestroyFramebuffer(device->vk_device, vk_framebuffer, NULL));
-            return false;
-        }
-
-        ce->render_pass = fb_desc.renderPass;
-        ce->framebuffer = vk_framebuffer;
-        ce->width = fb_desc.width;
-        ce->height = fb_desc.height;
-        ce->layers = fb_desc.layers;
-        ce->view_count = view_count;
-        if (view_count)
-            memcpy(ce->views, views, view_count * sizeof(*views));
-        list->current_framebuffer = vk_framebuffer;
-        return true;
-    }
+    d3d12_command_list_get_fb_extent(list, &width, &height, &layers);
+    vk_framebuffer = d3d12_command_list_get_cached_framebuffer(list,
+            list->pso_render_pass, views, view_count, width, height, layers);
+    if (vk_framebuffer == VK_NULL_HANDLE)
+        return false;
+    list->current_framebuffer = vk_framebuffer;
+    return true;
 }
 
 static bool d3d12_command_list_update_compute_pipeline(struct d3d12_command_list *list)
@@ -7217,32 +7284,45 @@ static void STDMETHODCALLTYPE d3d12_command_list_OMSetRenderTargets(ID3D12Graphi
     }
 }
 
-static void d3d12_command_list_clear(struct d3d12_command_list *list,
+static VkRenderPass d3d12_device_get_clear_render_pass(struct d3d12_device *device,
         const struct VkAttachmentDescription *attachment_desc,
-        const struct VkAttachmentReference *color_reference, const struct VkAttachmentReference *ds_reference,
-        struct vkd3d_view *view, size_t width, size_t height, unsigned int layer_count,
-        const union VkClearValue *clear_value, unsigned int rect_count, const D3D12_RECT *rects)
+        const struct VkAttachmentReference *color_reference,
+        const struct VkAttachmentReference *ds_reference)
 {
-    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     struct VkSubpassDescription sub_pass_desc;
     struct VkRenderPassCreateInfo pass_desc;
-    struct VkRenderPassBeginInfo begin_desc;
-    struct VkFramebufferCreateInfo fb_desc;
-    VkFramebuffer vk_framebuffer;
-    VkRenderPass vk_render_pass;
-    D3D12_RECT full_rect;
-    unsigned int i;
+    VkRenderPass vk_render_pass = VK_NULL_HANDLE;
+    bool is_depth = (ds_reference != NULL);
+    unsigned int i, free_slot = VKD3D_CLEAR_RP_CACHE_SIZE;
     VkResult vr;
 
-    if (!rect_count)
+    if (device->clear_rp_cache)
     {
-        full_rect.top = 0;
-        full_rect.left = 0;
-        full_rect.bottom = height;
-        full_rect.right = width;
-
-        rect_count = 1;
-        rects = &full_rect;
+        vkd3d_mutex_lock(&device->fb_cache_mutex);
+        for (i = 0; i < VKD3D_CLEAR_RP_CACHE_SIZE; ++i)
+        {
+            const struct vkd3d_clear_rp_entry *e = &device->clear_rp_cache[i];
+            if (!e->render_pass)
+            {
+                if (free_slot == VKD3D_CLEAR_RP_CACHE_SIZE) free_slot = i;
+                continue;
+            }
+            if (e->format == attachment_desc->format
+                    && e->samples == attachment_desc->samples
+                    && e->load_op == attachment_desc->loadOp
+                    && e->store_op == attachment_desc->storeOp
+                    && e->stencil_load_op == attachment_desc->stencilLoadOp
+                    && e->stencil_store_op == attachment_desc->stencilStoreOp
+                    && e->layout == attachment_desc->initialLayout
+                    && e->is_depth == is_depth)
+            {
+                vk_render_pass = e->render_pass;
+                vkd3d_mutex_unlock(&device->fb_cache_mutex);
+                return vk_render_pass;
+            }
+        }
+        vkd3d_mutex_unlock(&device->fb_cache_mutex);
     }
 
     sub_pass_desc.flags = 0;
@@ -7265,45 +7345,98 @@ static void d3d12_command_list_clear(struct d3d12_command_list *list,
     pass_desc.pSubpasses = &sub_pass_desc;
     pass_desc.dependencyCount = 0;
     pass_desc.pDependencies = NULL;
-    if ((vr = VK_CALL(vkCreateRenderPass(list->device->vk_device, &pass_desc, NULL, &vk_render_pass))) < 0)
+    if ((vr = VK_CALL(vkCreateRenderPass(device->vk_device, &pass_desc, NULL, &vk_render_pass))) < 0)
     {
         WARN("Failed to create Vulkan render pass, vr %d.\n", vr);
-        return;
+        return VK_NULL_HANDLE;
     }
 
-    if (!d3d12_command_allocator_add_render_pass(list->allocator, vk_render_pass))
+    if (device->clear_rp_cache)
     {
-        WARN("Failed to add render pass.\n");
-        VK_CALL(vkDestroyRenderPass(list->device->vk_device, vk_render_pass, NULL));
-        return;
+        vkd3d_mutex_lock(&device->fb_cache_mutex);
+        free_slot = VKD3D_CLEAR_RP_CACHE_SIZE;
+        for (i = 0; i < VKD3D_CLEAR_RP_CACHE_SIZE; ++i)
+        {
+            struct vkd3d_clear_rp_entry *e = &device->clear_rp_cache[i];
+            if (!e->render_pass)
+            {
+                if (free_slot == VKD3D_CLEAR_RP_CACHE_SIZE) free_slot = i;
+                continue;
+            }
+            if (e->format == attachment_desc->format
+                    && e->samples == attachment_desc->samples
+                    && e->load_op == attachment_desc->loadOp
+                    && e->store_op == attachment_desc->storeOp
+                    && e->stencil_load_op == attachment_desc->stencilLoadOp
+                    && e->stencil_store_op == attachment_desc->stencilStoreOp
+                    && e->layout == attachment_desc->initialLayout
+                    && e->is_depth == is_depth)
+            {
+                VkRenderPass existing = e->render_pass;
+                vkd3d_mutex_unlock(&device->fb_cache_mutex);
+                VK_CALL(vkDestroyRenderPass(device->vk_device, vk_render_pass, NULL));
+                return existing;
+            }
+        }
+        if (free_slot < VKD3D_CLEAR_RP_CACHE_SIZE)
+        {
+            struct vkd3d_clear_rp_entry *e = &device->clear_rp_cache[free_slot];
+            e->format = attachment_desc->format;
+            e->samples = attachment_desc->samples;
+            e->load_op = attachment_desc->loadOp;
+            e->store_op = attachment_desc->storeOp;
+            e->stencil_load_op = attachment_desc->stencilLoadOp;
+            e->stencil_store_op = attachment_desc->stencilStoreOp;
+            e->layout = attachment_desc->initialLayout;
+            e->is_depth = is_depth;
+            e->render_pass = vk_render_pass;
+            vkd3d_mutex_unlock(&device->fb_cache_mutex);
+            return vk_render_pass;
+        }
+        vkd3d_mutex_unlock(&device->fb_cache_mutex);
     }
+    return vk_render_pass;
+}
+
+static void d3d12_command_list_clear(struct d3d12_command_list *list,
+        const struct VkAttachmentDescription *attachment_desc,
+        const struct VkAttachmentReference *color_reference, const struct VkAttachmentReference *ds_reference,
+        struct vkd3d_view *view, size_t width, size_t height, unsigned int layer_count,
+        const union VkClearValue *clear_value, unsigned int rect_count, const D3D12_RECT *rects)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    struct VkRenderPassBeginInfo begin_desc;
+    VkFramebuffer vk_framebuffer;
+    VkRenderPass vk_render_pass;
+    D3D12_RECT full_rect;
+    unsigned int i;
+
+    if (!rect_count)
+    {
+        full_rect.top = 0;
+        full_rect.left = 0;
+        full_rect.bottom = height;
+        full_rect.right = width;
+
+        rect_count = 1;
+        rects = &full_rect;
+    }
+
+    vk_render_pass = d3d12_device_get_clear_render_pass(list->device,
+            attachment_desc, color_reference, ds_reference);
+    if (vk_render_pass == VK_NULL_HANDLE)
+        return;
 
     if (!d3d12_command_allocator_add_view(list->allocator, view))
     {
         WARN("Failed to add view.\n");
     }
 
-    fb_desc.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-    fb_desc.pNext = NULL;
-    fb_desc.flags = 0;
-    fb_desc.renderPass = vk_render_pass;
-    fb_desc.attachmentCount = 1;
-    fb_desc.pAttachments = &view->v.u.vk_image_view;
-    fb_desc.width = width;
-    fb_desc.height = height;
-    fb_desc.layers = layer_count;
-    if ((vr = VK_CALL(vkCreateFramebuffer(list->device->vk_device, &fb_desc, NULL, &vk_framebuffer))) < 0)
-    {
-        WARN("Failed to create Vulkan framebuffer, vr %d.\n", vr);
+    vk_framebuffer = d3d12_command_list_get_cached_framebuffer(list,
+            vk_render_pass, &view->v.u.vk_image_view, 1,
+            (uint32_t)width, (uint32_t)height, layer_count);
+    if (vk_framebuffer == VK_NULL_HANDLE)
         return;
-    }
-
-    if (!d3d12_command_allocator_add_framebuffer(list->allocator, vk_framebuffer))
-    {
-        WARN("Failed to add framebuffer.\n");
-        VK_CALL(vkDestroyFramebuffer(list->device->vk_device, vk_framebuffer, NULL));
-        return;
-    }
 
     begin_desc.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     begin_desc.pNext = NULL;
@@ -7430,6 +7563,52 @@ static void STDMETHODCALLTYPE d3d12_command_list_ClearRenderTargetView(ID3D12Gra
         clear_value.color.float32[1] = color[1];
         clear_value.color.float32[2] = color[2];
         clear_value.color.float32[3] = color[3];
+    }
+
+    if (list->current_render_pass != VK_NULL_HANDLE && list->state && !d3d12_pipeline_state_is_compute(list->state)
+            && rtv_desc->view && rtv_desc->layer_count == 1 && rect_count <= 8)
+    {
+        const struct d3d12_graphics_pipeline_state *gfx = &list->state->u.graphics;
+        unsigned int ai, color_idx = 0;
+        for (ai = 0; ai < gfx->rt_count; ++ai)
+        {
+            if (gfx->null_attachment_mask & (1u << ai))
+                continue;
+            if (list->rtvs[ai] == rtv_desc->view->v.u.vk_image_view)
+            {
+                const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+                VkClearAttachment ca = {0};
+                VkClearRect cr[8];
+                unsigned int ri, n = rect_count ? rect_count : 1;
+                ca.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                ca.colorAttachment = color_idx;
+                ca.clearValue = clear_value;
+                if (!rect_count)
+                {
+                    cr[0].rect.offset.x = 0;
+                    cr[0].rect.offset.y = 0;
+                    cr[0].rect.extent.width = rtv_desc->width;
+                    cr[0].rect.extent.height = rtv_desc->height;
+                    cr[0].baseArrayLayer = 0;
+                    cr[0].layerCount = 1;
+                }
+                else
+                {
+                    for (ri = 0; ri < rect_count; ++ri)
+                    {
+                        cr[ri].rect.offset.x = rects[ri].left;
+                        cr[ri].rect.offset.y = rects[ri].top;
+                        cr[ri].rect.extent.width = rects[ri].right - rects[ri].left;
+                        cr[ri].rect.extent.height = rects[ri].bottom - rects[ri].top;
+                        cr[ri].baseArrayLayer = 0;
+                        cr[ri].layerCount = 1;
+                    }
+                }
+                VK_CALL(vkCmdClearAttachments(list->vk_command_buffer, 1, &ca, n, cr));
+                return;
+            }
+            ++color_idx;
+        }
     }
 
     d3d12_command_list_end_current_render_pass(list);
@@ -8643,6 +8822,89 @@ HRESULT vkd3d_full_memory_barrier(ID3D12GraphicsCommandList *iface)
     barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, NULL, 0, NULL));
+    vkd3d_resource_list_clear(&list->rtv_resources_since_last_barrier);
+    vkd3d_resource_list_clear(&list->dsv_resources_since_last_barrier);
+    return S_OK;
+}
+
+HRESULT vkd3d_upload_pre_barrier(ID3D12GraphicsCommandList *iface)
+{
+    VkMemoryBarrier barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    const struct vkd3d_vk_device_procs *vk_procs;
+    struct d3d12_command_list *list;
+
+    if (!iface || iface->lpVtbl != (const ID3D12GraphicsCommandListVtbl *)&d3d12_command_list_vtbl)
+        return E_NOINTERFACE;
+    list = unsafe_impl_from_ID3D12CommandList((ID3D12CommandList *)iface);
+    if (!list->is_recording)
+        return E_INVALIDARG;
+    vk_procs = &list->device->vk_procs;
+    d3d12_command_list_end_current_render_pass(list);
+    /* Serialize subsequent upload copies (TRANSFER_WRITE) after prior work on this queue
+     * without stalling non-transfer stages or invalidating read caches across ALL_COMMANDS. */
+    barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL));
+    return S_OK;
+}
+
+HRESULT vkd3d_wait_memory_barrier(ID3D12GraphicsCommandList *iface)
+{
+    VkMemoryBarrier barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    const struct vkd3d_vk_device_procs *vk_procs;
+    const struct vkd3d_vulkan_info *vk_info;
+    struct d3d12_command_list *list;
+    VkPipelineStageFlags src_stage, dst_stage;
+    VkAccessFlags src_access;
+    VkQueueFlags qflags;
+
+    if (!iface || iface->lpVtbl != (const ID3D12GraphicsCommandListVtbl *)&d3d12_command_list_vtbl)
+        return E_NOINTERFACE;
+    list = unsafe_impl_from_ID3D12CommandList((ID3D12CommandList *)iface);
+    if (!list->is_recording)
+        return E_INVALIDARG;
+    vk_procs = &list->device->vk_procs;
+    vk_info = &list->device->vk_info;
+    qflags = list->allocator ? list->allocator->vk_queue_flags : (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT);
+    d3d12_command_list_end_current_render_pass(list);
+
+    src_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    dst_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    src_access = VK_ACCESS_TRANSFER_WRITE_BIT;
+    if (qflags & VK_QUEUE_COMPUTE_BIT)
+    {
+        src_stage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        dst_stage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+        src_access |= VK_ACCESS_SHADER_WRITE_BIT;
+    }
+    if (qflags & VK_QUEUE_GRAPHICS_BIT)
+    {
+        src_stage |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        dst_stage |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT
+                | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
+                | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        if (vk_info->EXT_mesh_shader)
+        {
+            src_stage |= VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT;
+            dst_stage |= VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT;
+        }
+        if (vk_info->geometry_shaders)
+        {
+            src_stage |= VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
+            dst_stage |= VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
+        }
+        src_access |= VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+                | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    }
+    barrier.srcAccessMask = src_access;
+    barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, src_stage, dst_stage, 0,
+            1, &barrier, 0, NULL, 0, NULL));
+    vkd3d_resource_list_clear(&list->rtv_resources_since_last_barrier);
+    vkd3d_resource_list_clear(&list->dsv_resources_since_last_barrier);
     return S_OK;
 }
 

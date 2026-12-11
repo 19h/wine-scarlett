@@ -3458,7 +3458,7 @@ static bool xs_pso_wait_ready(struct xs_device *dev, struct xs_pso *p, void * vo
         s_budget_cmp = c ? atoi(c) : 3000;
     }
     loading = InterlockedCompareExchange(&dev->in_3d_world, 0, 0) < 1
-            || (!xs_wait_precompile_3d_enabled()
+            || (!p->is_compute && !xs_wait_precompile_3d_enabled()
                 && (InterlockedCompareExchange(&dev->in_3d_world, 0, 0) < 2 || xs_pso_outstanding(dev) > 16));
     if (loading)
     {
@@ -5310,8 +5310,7 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
         const char *stripe_env = XS_GETENV("XS_DESC_STRIPE_LOCK");
         for (si = 0; si < XS_DESC_STRIPE_COUNT; ++si)
             InitializeSRWLock(&dev->desc_stripe_locks[si].lock);
-        dev->desc_stripe_enabled = !(stripe_env && stripe_env[0] == '0' && !stripe_env[1])
-                && XS_GETENV("XS_TEXTURE_PUBLISH_HOLD") == NULL;
+        dev->desc_stripe_enabled = !(stripe_env && stripe_env[0] == '0' && !stripe_env[1]);
     }
     InitializeCriticalSection(&dev->pool_lock);
     InitializeConditionVariable(&dev->transient_write_idle);

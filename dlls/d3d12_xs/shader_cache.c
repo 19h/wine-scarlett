@@ -27,7 +27,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x5853438eu /* Compute mask limits, explicit sample guards and SSA simplification. */
+#define SHADER_CACHE_VERSION 0x58534397u /* Wave 32: Fix & opt-in XS_SSBO_V4 (kills 161 branching diamonds/MS), XS_SPV_PS_FAST_MUL_LEGACY (kills 500+ fn_mul_legacy/PS), per-BB stride_buf cache, Ballot+FindILsb+Shuffle->BroadcastFirst. */
 #define MEM_CACHE_BUCKETS    1024u
 #define CACHE_DIR_CHARS (MAX_PATH - (ARRAY_SIZE(L"\\00000000000000000000000000000000.spv") - 1))
 

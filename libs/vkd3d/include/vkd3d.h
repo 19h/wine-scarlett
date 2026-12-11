@@ -551,6 +551,10 @@ struct vkd3d_raw_buffer_range
     ID3D12Resource *resource;
     uint64_t offset, size;
 };
+/* Two bounded R32_UINT views, source then destination. The source begins with
+ * the late-bound destination dword offset and length in dwords. */
+VKD3D_API HRESULT vkd3d_dispatch_linear_buffer_upload(ID3D12GraphicsCommandList *list, ID3D12RootSignature *root,
+        ID3D12PipelineState *pipeline, unsigned int words, const struct vkd3d_raw_buffer_range *ranges);
 /* Root parameters are a block count, source SRV, destination UAV and index SRV.
  * The caller supplies disjoint destination blocks. All views are prepared
  * before any dispatch is recorded so failures can fall back to buffer copies. */
@@ -572,6 +576,15 @@ struct vkd3d_buffer_zero_range
 VKD3D_API HRESULT vkd3d_zero_buffer_ranges(ID3D12GraphicsCommandList *list, unsigned int count,
         const struct vkd3d_buffer_zero_range *ranges, ID3D12Resource *zero_source, uint64_t source_offset);
 #define VKD3D_INDIRECT_ZERO_MAX_RANGES 64
+/* Reserve header plus payload in a coherent, allocator-owned upload page.
+ * The recorder initializes a private four-byte copy. Before submission the
+ * caller can fill the payload and change dst and size to a checked range in
+ * the retained destination. Both the header and payload stay immutable until
+ * allocator reset, including across command-list replay. */
+#define VKD3D_DEFERRED_COPY_HEADER_SIZE 64u
+struct vkd3d_deferred_copy_args { uint64_t src, dst, size; };
+VKD3D_API HRESULT vkd3d_record_deferred_buffer_copy(ID3D12GraphicsCommandList *list, ID3D12Resource *upload,
+        uint64_t offset, unsigned int capacity, ID3D12Resource *dst, uint64_t *dst_address);
 /* Scratch holds the copy records followed by one reusable zero range.
  * The caller reserves this upload range until the command list finishes executing. */
 VKD3D_API unsigned int vkd3d_indirect_zero_buffer_arguments_size(ID3D12GraphicsCommandList *list,

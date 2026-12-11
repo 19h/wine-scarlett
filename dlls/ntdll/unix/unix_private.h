@@ -765,6 +765,8 @@ struct gameos_physical_mappings;
 struct gameos_physical_writes;
 struct gameos_read_range;
 struct gameos_read_epoch;
+struct gameos_readback;
+extern NTSTATUS gameos_publish_readback( const struct gameos_readback *copy );
 extern NTSTATUS gameos_query_readable_ranges( struct gameos_read_range *ranges, ULONG count,
         struct gameos_read_epoch *epoch );
 extern NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args,

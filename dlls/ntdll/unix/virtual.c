@@ -5288,7 +5288,7 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
     else if (type & MEM_RESET)
     {
         if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
-        else if (!madvise( base, size, MADV_DONTNEED ) && view->gameos_write_watch)
+        else if (!madvise( base, size, MADV_DONTNEED ) && (view->gameos_write_watch || read_layout_global))
             watch_layout_changed( (UINT_PTR)base, (UINT_PTR)base + size );
     }
     else  /* commit the pages */
@@ -9439,6 +9439,50 @@ NTSTATUS gameos_query_readable_ranges( struct gameos_read_range *ranges, ULONG c
 static BOOL gameos_private_watch_view( const struct file_view *view )
 {
     return is_view_valloc( view ) && !(view->protect & VPROT_SYSTEM) && !view->has_phys_frames;
+}
+
+/* Checking a generation in the graphics worker and then writing through
+ * the VA leaves a window for a decommit or a same-address replacement.
+ * Recompute the stamp from the destination under the VM lock. Never read
+ * through the counter pointers supplied by the caller. */
+NTSTATUS gameos_publish_readback( const struct gameos_readback *copy )
+{
+    struct gameos_readback c = *copy;
+    struct gameos_read_epoch epoch = {0};
+    UINT64 size, offset;
+    struct file_view *view;
+    void *dst = (void *)(UINT_PTR)c.address;
+    const void *src = (const void *)(UINT_PTR)c.source;
+    BOOL watched = FALSE;
+    NTSTATUS status = STATUS_INVALID_USER_BUFFER;
+    sigset_t sigset;
+
+    if (!c.rows || !c.row_bytes || c.row_bytes > c.pitch || c.reserved || !c.epoch.sequence)
+        return STATUS_INVALID_PARAMETER;
+    size = (UINT64)(c.rows - 1) * c.pitch + c.row_bytes;
+    if (!dst || !src || c.address > ~(UINT_PTR)0 - host_page_mask || c.source != (UINT_PTR)src
+            || size > ~(UINT_PTR)0 - host_page_mask - c.address || size > ~(UINT_PTR)0 - c.source
+            || (c.source < c.address + size && c.address < c.source + size)
+            || ((c.address + size - 1) >> READ_LAYOUT_REGION_SHIFT) - (c.address >> READ_LAYOUT_REGION_SHIFT) > 1)
+        return STATUS_INVALID_PARAMETER;
+    if (!virtual_check_buffer_for_read( src, size )) return STATUS_INVALID_USER_BUFFER;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    gameos_read_layout_epoch( &epoch, c.address, c.address + size );
+    if (epoch.sequence != c.epoch.sequence || epoch.region_address != c.epoch.region_address
+            || epoch.global_address != c.epoch.global_address)
+        status = STATUS_RETRY;
+    else if ((view = find_view( dst, size )) && gameos_private_watch_view( view )
+            && !(view->protect & VPROT_PHYSICAL) && !(status = check_write_access( dst, size, &watched )))
+    {
+        if (c.pitch == c.row_bytes) memcpy( dst, src, size );
+        else
+            for (offset = 0; offset < size; offset += c.pitch)
+                memcpy( (char *)dst + offset, (const char *)src + offset, c.row_bytes );
+        if (watched) update_write_watches( dst, size, size );
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return status;
 }
 
 static BOOL watch_plan_current( UINT64 gen, UINT64 first_page, UINT64 end_page,

@@ -450,6 +450,17 @@ recording, including a view too short for transfer substitution. The test
 checks both full readbacks on every execution. Run with the trial enabled and
 disabled on the software runner.
 
+The readback publication fixture checks a delayed copy across two layout
+regions, including same-address replacement, decommit, reset, protection
+changes, row padding and write watch. Run it against the matching Unix NTDLL.
+
+```sh
+x86_64-w64-mingw32-gcc -O2 -Wall -idirafter include \
+    -o "$scene/readback-publication.exe" tools/xs-replay/readback-publication.c
+env -u DISPLAY WINE_GAMEOS=1 WINEPREFIX="$test_prefix" \
+    "$wine_build/wine" "$scene/readback-publication.exe"
+```
+
 Build the private watch fixture from the Wine source directory. Use an isolated
 test prefix with the same Wine build as the title run.
 

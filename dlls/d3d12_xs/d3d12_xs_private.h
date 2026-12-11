@@ -392,9 +392,16 @@ struct xs_desc_texture_pending
 #define XS_SLOT_META_PACKED_B5 ((1u << 17) | 4u)
 
 /* SSBO buffer SRV 16-byte alignment sub-dword offset (0..3 dwords) in bits 18..19
- * when tclass == 0, is_cbv == 0, packed_b5 == 0. */
+ * when tclass == 0, is_cbv == 0, packed_b5 == 0.
+ * Bit 21 (XS_SLOT_META_SSBO_V4_SAFE) is set when VkDescriptorBufferInfo.range is
+ * a non-zero multiple of 16 bytes, so aligned v4u32/v2u32 loads are 100% OOB-safe. */
+#define XS_SUB_OFF_V4_SAFE        16u
+#define XS_SLOT_META_SSBO_V4_SAFE (1u << 21)
+#define XS_SLOT_META_RAW_SSBO_EX(stride, sub_off, sub_dw, v4_safe) \
+    (XS_SLOT_META_RAW((stride), (sub_off), false) | (((UINT32)(sub_dw) & 3u) << 18) \
+     | ((v4_safe) ? XS_SLOT_META_SSBO_V4_SAFE : 0u))
 #define XS_SLOT_META_RAW_SSBO(stride, sub_off, sub_dw) \
-    (XS_SLOT_META_RAW((stride), (sub_off), false) | (((UINT32)(sub_dw) & 3u) << 18))
+    XS_SLOT_META_RAW_SSBO_EX((stride), (sub_off), (sub_dw), false)
 
 /* A raw range record fixes the stride at four bytes and the sub-offset at
  * zero. The selector uses the stride field and bits 18..20. */
@@ -415,8 +422,8 @@ struct xs_desc_texture_pending
      | (((UINT32)(twin_off) & 0x3fffu) << 16) \
      | (((UINT32)(tclass) & 3u) << 30))
 
-#define XS_DESC_HEAP_HOST_MAX 999936u
-#define XS_DESC_STRIDE_SLOT   999935u
+#define XS_DESC_HEAP_HOST_MAX 1048320u /* 4095 * 256 (fits 1,048,544 Vulkan update-after-bind limit) */
+#define XS_DESC_STRIDE_SLOT   1048319u
 #define XS_DESC_RAW_METADATA_SLOT (XS_DESC_STRIDE_SLOT - 2u)
 /* One R32_UINT UAV of a device buffer that is zeroed before use. 64-bit buffer
  * atomics lock this dword. It is a slot of the mutable heap the pipeline layout
@@ -424,10 +431,10 @@ struct xs_desc_texture_pending
 #define XS_DESC_PAIR_LOCK_SLOT (XS_DESC_STRIDE_SLOT - 4u)
 /* Alternate hardware views in large shader-visible heaps. This pool holds typed VkBufferViews
  * for raw buffer slots and R64_UINT storage views for paired-word image atomics. */
-#define XS_DESC_TYPED_BASE       978944u
-#define XS_DESC_TYPED_SLOTS      20480u
+#define XS_DESC_TYPED_BASE       1041920u /* (4095 - 1 - 24) * 256 */
+#define XS_DESC_TYPED_SLOTS      6144u    /* 24 pages: 5121 twins + 1023 wide */
 #define XS_DESC_WIDE_SHIFT       18u
-#define XS_DESC_WIDE_SLOTS       4095u
+#define XS_DESC_WIDE_SLOTS       1023u
 #define XS_DESC_WIDE_MASK        (XS_DESC_WIDE_SLOTS << XS_DESC_WIDE_SHIFT)
 #define XS_DESC_WIDE_BASE        (XS_DESC_TYPED_SLOTS - XS_DESC_WIDE_SLOTS)
 #define XS_DESC_RAW_WINDOW_SIZE  (256u * 1024u)
@@ -459,10 +466,12 @@ struct xs_retired_wide_twin
  * XS_DESC_STRIDE_SLOT + xbox_page. Unmapped pages resolve to XS_DESC_NULL_PAGE (null descriptors). */
 #define XS_DESC_PAGE_SHIFT    8u
 #define XS_DESC_MAX_SYNC_SLOTS 512u
-#define XS_DESC_RING_BASE     393216u
-#define XS_DESC_RING_PAGE0    (XS_DESC_RING_BASE >> XS_DESC_PAGE_SHIFT)            /* 1536 */
-#define XS_DESC_NULL_PAGE     ((XS_DESC_TYPED_BASE >> XS_DESC_PAGE_SHIFT) - 1u)
-#define XS_DESC_POOL_PAGES    (XS_DESC_NULL_PAGE - XS_DESC_RING_PAGE0)
+#define XS_DESC_RING_BASE     131072u
+#define XS_DESC_RING_PAGE0    (XS_DESC_RING_BASE >> XS_DESC_PAGE_SHIFT)            /* 512 */
+#define XS_DESC_STATIC_END    393216u /* bindless static region: paged on demand above RING_BASE, never evicted */
+#define XS_DESC_STATIC_PAGES  (XS_DESC_STATIC_END >> XS_DESC_PAGE_SHIFT)           /* 1536 */
+#define XS_DESC_NULL_PAGE     ((XS_DESC_TYPED_BASE >> XS_DESC_PAGE_SHIFT) - 1u)    /* 4069 */
+#define XS_DESC_POOL_PAGES    (XS_DESC_NULL_PAGE - XS_DESC_RING_PAGE0)             /* 3557 */
 #define XS_DESC_MAX_XBOX_PAGES 8192u /* covers Xbox heaps up to 2M descriptors */
 /* Slot metadata, forward and reverse page tables, then NUM_RECORDS for the primary slots. */
 #define XS_DESC_REV_BASE      (XS_DESC_STRIDE_SLOT + XS_DESC_MAX_XBOX_PAGES)
@@ -1031,6 +1040,12 @@ struct xs_device
     volatile LONG              raw_stat_new, raw_stat_hit;       /* since the last RAW_SWEEP line: copies made, and
                                                                   * requests answered by a copy that was there */
     volatile LONG              raw_stat_views[XS_RAW_AT_COUNT];  /* ... views of copies created, by place of the slot */
+    volatile LONG              pending_tex_total;
+    volatile LONG              pending_tex_held_stat;
+    volatile LONG              pending_tex_pub_stat;
+    volatile LONG              stale_gen_stat;
+    volatile LONG              raw_dirty_overflow_stat;
+    UINT64                     pool0_video_free_bytes;
 
     /* Deferred host Vulkan resource release queue (prevents GPU MMU faults when title frees placed wrappers in-flight) */
     struct xs_retired_host_res *retired_res;
@@ -1123,7 +1138,7 @@ struct xs_device
     PTP_WORK tex_detile_work;
     void *tex_detile_pack;
     struct xs_stage_watch_cache *stage_watch_cache;
-    struct xs_stage_watch_cache *desc_worker_watches[8];
+    struct xs_stage_watch_cache *desc_worker_watches[12];
     void                        *desc_scan_job;
     PTP_WORK                     desc_scan_work;
     CRITICAL_SECTION submit_lock; /* serializes host queue submissions outside sched_lock (order: submit_lock -> sched_lock) */
@@ -1322,6 +1337,8 @@ struct xs_desc_heap
     SRWLOCK                     raw_snap_lock;    /* protects raw_srv_snapshots on detached snapshot heap */
     struct xs_desc_pending_page *pending_pages;   /* one population per host assignment */
     UINT32                      pending_count;
+    SRWLOCK                     pending_tex_lock; /* leaf lock protecting pending_textures */
+    volatile LONG               pending_tex_count;
     struct xs_desc_texture_pending *pending_textures; /* compatible texture swaps held until their upload */
     bool                        publishing_textures;
     ID3D12DescriptorHeap       *null_page_src;    /* 256 null CBVs used to initialise newly mapped pages */
@@ -1942,6 +1959,8 @@ struct xs_cmd_queue
 #define XS_UPLOAD_SLOTS 64
     ID3D12CommandAllocator    *upload_alloc[XS_UPLOAD_SLOTS];
     ID3D12GraphicsCommandList *upload_cl[XS_UPLOAD_SLOTS];
+    struct xs_dirty_tex_item *held_texs;
+    UINT32                    held_texs_cap;
     UINT64                     upload_slot_fence_val[XS_UPLOAD_SLOTS];
     UINT32                     upload_slot;
     ID3D12Fence               *upload_fence;
@@ -2108,7 +2127,7 @@ D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_mirror(struct xs_device *dev, D3D12_
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_descriptor(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
         UINT64 byte_size, UINT32 *va_generation, struct xs_resource **resource);
 D3D12_GPU_VIRTUAL_ADDRESS xs_stage_cpu_bytes(struct xs_device *dev, const void *src, UINT64 byte_size);
-#define XS_PLACED_TEXTURES_PER_SUBMIT 256u
+#define XS_PLACED_TEXTURES_PER_SUBMIT 4096u
 struct xs_dirty_tex_item
 {
     struct xs_resource *res;

@@ -5159,10 +5159,26 @@ static HRESULT WINAPI xs_dev_CreatePipelineLibrary(struct xs_device *dev, const 
 static HRESULT WINAPI xs_dev_SetEventOnMultipleFenceCompletion(struct xs_device *dev, struct xs_fence *const *fences,
         const UINT64 *vals, UINT num, D3D12_MULTIPLE_FENCE_WAIT_FLAGS flags, HANDLE ev)
 {
-    if (num == 1 && fences && fences[0] && vals)
+    ID3D12Fence *local[16], **host = local;
+    HRESULT hr = E_INVALIDARG;
+    UINT i;
+
+    if (!num || !fences || !vals || (flags & ~D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY))
+        return E_INVALIDARG;
+    if (num == 1 && fences[0])
         return xs_fence_SetEventOnCompletion(fences[0], vals[0], ev);
-    if (ev) SetEvent(ev);
-    return S_OK;
+    if (num > ARRAY_SIZE(local) && !(host = malloc(num * sizeof(*host))))
+        return E_OUTOFMEMORY;
+    for (i = 0; i < num; ++i)
+    {
+        if (!fences[i] || !fences[i]->host_fence) goto done;
+        host[i] = fences[i]->host_fence;
+    }
+    if (ReadAcquire(&dev->sched_held)) xs_device_flush_deferred(dev);
+    hr = ID3D12Device2_SetEventOnMultipleFenceCompletion(dev->host_dev, host, vals, num, flags, ev);
+done:
+    if (host != local) free(host);
+    return hr;
 }
 static HRESULT WINAPI xs_dev_SetResidencyPriority(struct xs_device *dev, UINT n, void *const *o, const UINT *p) { return S_OK; }
 static HRESULT WINAPI xs_dev_CreatePipelineState(struct xs_device *dev, const D3D12_PIPELINE_STATE_STREAM_DESC *desc, REFIID riid, void **out)

@@ -838,6 +838,8 @@ static ULONG WINAPI xs_cq_Release(struct xs_cmd_queue *q)
             LeaveCriticalSection(&q->dev->sched_lock);
             ID3D12Fence_Release(q->epoch_fence);
         }
+        if (q->dw_fence && q->shares_host_queue && q->dw_fence != q->dw->fence)
+            ID3D12Fence_Release(q->dw_fence);
         if (q->host_queue) ID3D12CommandQueue_Release(q->host_queue);
         DeleteCriticalSection(&q->sc_lock);
         xs_priv_destroy(&q->priv);
@@ -2696,6 +2698,8 @@ static void xs_apply_dwrite(struct xs_device *dev, const struct xs_dwrite *d)
         {
             if (d->fence->gpu_va_mem && *d->fence->gpu_va_mem < val)
                 *d->fence->gpu_va_mem = val;
+            if (d->fence->published_fence)
+                ID3D12Fence_Signal(d->fence->published_fence, val);
             IUnknown_Release((IUnknown *)d->fence);
         }
         return;
@@ -2723,7 +2727,7 @@ static void xs_dw_queue_stop(struct xs_dw_queue *dw)
     if (!dw) return;
     EnterCriticalSection(&dw->lock);
     thread = dw->thread;
-    join = !dw->batch_count && GetThreadId(thread) != GetCurrentThreadId();
+    join = !dw->head && GetThreadId(thread) != GetCurrentThreadId();
     dw->stopping = true;
     SetEvent(dw->work_event);
     LeaveCriticalSection(&dw->lock);
@@ -2737,7 +2741,6 @@ static void xs_dw_queue_free(struct xs_dw_queue *dw)
     if (dw->fence) ID3D12Fence_Release(dw->fence);
     ID3D12CommandQueue_Release(dw->host_queue);
     DeleteCriticalSection(&dw->lock);
-    HeapFree(GetProcessHeap(), 0, dw->batches);
     HeapFree(GetProcessHeap(), 0, dw);
 }
 
@@ -2750,11 +2753,11 @@ static DWORD WINAPI xs_dw_worker_proc(void *arg)
     HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
     for (;;)
     {
-        struct xs_dwrite_batch b;
+        struct xs_dwrite_batch *b;
         ID3D12Fence *fence;
         UINT32 i;
         EnterCriticalSection(&dw->lock);
-        if (!dw->batch_count)
+        if (!(b = dw->head))
         {
             bool stopping = dw->stopping;
 
@@ -2763,28 +2766,29 @@ static DWORD WINAPI xs_dw_worker_proc(void *arg)
             WaitForSingleObject(dw->work_event, INFINITE);
             continue;
         }
-        b = dw->batches[0];
         LeaveCriticalSection(&dw->lock);
-        fence = b.epoch_fence ? b.epoch_fence : dw->fence;
-        if (ID3D12Fence_GetCompletedValue(fence) < b.fence_value)
+        fence = b->epoch_fence;
+        if (ID3D12Fence_GetCompletedValue(fence) < b->fence_value)
         {
-            if (ev && SUCCEEDED(ID3D12Fence_SetEventOnCompletion(fence, b.fence_value, ev)))
+            if (ev && SUCCEEDED(ID3D12Fence_SetEventOnCompletion(fence, b->fence_value, ev)))
                 WaitForSingleObject(ev, INFINITE);
             else
-                while (ID3D12Fence_GetCompletedValue(fence) < b.fence_value) Sleep(1);
+                while (ID3D12Fence_GetCompletedValue(fence) < b->fence_value) Sleep(1);
         }
         /* what the GPU copied into title memory lands first, then the values that tell the title the work is done */
-        for (i = 0; i < b.rb_n; ++i)
-            xs_apply_readback(dw->dev, &b.rb[i]);
-        for (i = 0; i < b.n; ++i)
-            xs_apply_dwrite(dw->dev, &b.w[i]);
+        if (b->rb_n && ID3D12Fence_GetCompletedValue(fence) != ~(UINT64)0)
+            for (i = 0; i < b->rb_n; ++i)
+                xs_apply_readback(dw->dev, &b->rb[i]);
+        xs_readbacks_release(b->rb, b->rb_n);
+        for (i = 0; i < b->n; ++i)
+            xs_apply_dwrite(dw->dev, &b->w[i]);
         /* out of the line first (xs_wait_pending_value reads the entries under the lock), then freed */
         EnterCriticalSection(&dw->lock);
-        memmove(&dw->batches[0], &dw->batches[1], (dw->batch_count - 1) * sizeof(dw->batches[0]));
-        dw->batch_count--;
+        if (!(dw->head = b->next)) dw->tail = NULL;
         LeaveCriticalSection(&dw->lock);
-        if (b.epoch_fence) ID3D12Fence_Release(b.epoch_fence);
-        HeapFree(GetProcessHeap(), 0, b.w);
+        ID3D12Fence_Release(b->epoch_fence);
+        if (b->done) InterlockedExchange(b->done, 1);
+        else HeapFree(GetProcessHeap(), 0, b);
         /* a value another queue stands at may have landed */
         if (ReadAcquire(&dw->dev->sched_held))
         {
@@ -2824,131 +2828,115 @@ static struct xs_dw_queue *xs_dw_queue_create(struct xs_device *dev, ID3D12Comma
     return NULL;
 }
 
-/* Hand one submission's completion record to the queue's worker: w (a heap block the worker frees) holds n timeline
- * writes followed by rb_n read-backs. */
-static void xs_queue_defer_owned(struct xs_cmd_queue *q, struct xs_dwrite *w, UINT32 total, struct xs_readback *rb,
-        UINT32 rb_total, UINT64 epoch)
+/* Enqueue the completion and its payload as one allocation. If allocation
+ * failed after submission, the caller lends its records until retirement.
+ * Never expose the labels early or drop a buffer still in GPU use. */
+static void xs_dw_enqueue(struct xs_cmd_queue *q, struct xs_dwrite_batch *b,
+        ID3D12Fence *fence, UINT64 value, bool borrowed)
 {
     struct xs_dw_queue *dw = q->dw;
-    struct xs_dwrite_batch *batch;
-    UINT32 i;
-    if (!dw || !dw->fence)
-    {
-        for (i = 0; i < total; ++i) xs_apply_dwrite(q->dev, &w[i]);
-        HeapFree(GetProcessHeap(), 0, w);
-        return;
-    }
-    EnterCriticalSection(&dw->lock);
-    if (dw->batch_count == dw->batch_cap)
-    {
-        UINT32 nc = dw->batch_cap ? dw->batch_cap * 2 : 64;
-        struct xs_dwrite_batch *nb = dw->batches ? HeapReAlloc(GetProcessHeap(), 0, dw->batches, nc * sizeof(*nb))
-                : HeapAlloc(GetProcessHeap(), 0, nc * sizeof(*nb));
-        if (!nb)
-        {
-            LeaveCriticalSection(&dw->lock);
-            for (i = 0; i < total; ++i) xs_apply_dwrite(q->dev, &w[i]);
-            HeapFree(GetProcessHeap(), 0, w);
-            return;
-        }
-        dw->batches = nb;
-        dw->batch_cap = nc;
-    }
+    LONG done = 0;
+
+    b->next = NULL;
+    b->done = borrowed ? &done : NULL;
+    b->epoch_fence = fence ? fence : q->dw_fence;
+    ID3D12Fence_AddRef(b->epoch_fence);
     xs_device_addref(dw->dev);
-    batch = &dw->batches[dw->batch_count++];
-    batch->fence_value = epoch ? epoch : ++dw->val;
-    batch->w = w;
-    batch->n = total;
-    batch->rb = rb;
-    batch->rb_n = rb_total;
-    batch->epoch_fence = epoch ? q->epoch_fence : NULL;
-    if (batch->epoch_fence)
-        ID3D12Fence_AddRef(batch->epoch_fence);
-    else
-        ID3D12CommandQueue_Signal(q->host_queue, dw->fence, batch->fence_value);
+    xs_readbacks_ref(b->rb, b->rb_n);
+    EnterCriticalSection(&dw->lock);
+    b->fence_value = fence ? value : ++dw->val;
+    if (!fence)
+        ID3D12CommandQueue_Signal(q->host_queue, q->dw_fence, b->fence_value);
+    if (dw->tail) dw->tail->next = b;
+    else dw->head = b;
+    dw->tail = b;
     LeaveCriticalSection(&dw->lock);
     SetEvent(dw->work_event);
+    if (borrowed)
+        while (!ReadAcquire(&done)) Sleep(1);
+}
+
+static struct xs_dwrite_batch *xs_dw_alloc(UINT32 n, UINT32 rb_n)
+{
+    return HeapAlloc(GetProcessHeap(), 0, sizeof(struct xs_dwrite_batch)
+            + n * sizeof(struct xs_dwrite) + rb_n * sizeof(struct xs_readback));
 }
 
 static void xs_queue_defer_fence_gpu_va(struct xs_cmd_queue *q, struct xs_fence *f, UINT64 val)
 {
-    struct xs_dw_queue *dw = q ? q->dw : NULL;
-    struct xs_dwrite *w;
-    struct xs_dwrite_batch *batch;
+    struct xs_dwrite_batch local, *b;
+    struct xs_dwrite w;
 
     if (!f || !f->gpu_va_mem) return;
-    if (!dw || !dw->fence || !f->host_fence
-            || !(w = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*w))))
-    {
-        if (*f->gpu_va_mem < val) *f->gpu_va_mem = val;
-        return;
-    }
-    w->va = (UINT64)(uintptr_t)f->gpu_va_mem;
-    w->val = val;
-    w->size = 8;
-    w->kind = 3;
-    w->fence = f;
+    if (!(b = xs_dw_alloc(1, 0))) b = &local;
+    w = (struct xs_dwrite){(UINT_PTR)f->gpu_va_mem, val, 8, 3, f};
     IUnknown_AddRef((IUnknown *)f);
-
-    EnterCriticalSection(&dw->lock);
-    if (dw->batch_count == dw->batch_cap)
-    {
-        UINT32 nc = dw->batch_cap ? dw->batch_cap * 2 : 64;
-        struct xs_dwrite_batch *nb = dw->batches ? HeapReAlloc(GetProcessHeap(), 0, dw->batches, nc * sizeof(*nb))
-                : HeapAlloc(GetProcessHeap(), 0, nc * sizeof(*nb));
-        if (!nb)
-        {
-            LeaveCriticalSection(&dw->lock);
-            xs_apply_dwrite(q->dev, w);
-            HeapFree(GetProcessHeap(), 0, w);
-            return;
-        }
-        dw->batches = nb;
-        dw->batch_cap = nc;
-    }
-    xs_device_addref(dw->dev);
-    batch = &dw->batches[dw->batch_count++];
-    batch->fence_value = val;
-    batch->w = w;
-    batch->n = 1;
-    batch->rb = NULL;
-    batch->rb_n = 0;
-    batch->epoch_fence = f->host_fence;
-    ID3D12Fence_AddRef(batch->epoch_fence);
-    LeaveCriticalSection(&dw->lock);
-    SetEvent(dw->work_event);
+    if (b != &local) *(struct xs_dwrite *)(b + 1) = w;
+    b->w = b == &local ? &w : (const struct xs_dwrite *)(b + 1);
+    b->n = 1;
+    b->rb = NULL;
+    b->rb_n = 0;
+    /* A guest fence can rewind before the worker gets to it. Use a
+     * separate monotonic point when it gates CPU-visible publication. */
+    xs_dw_enqueue(q, b, f->published_fence ? NULL : f->host_fence, val, b == &local);
 }
 
-static void xs_queue_defer_writes(struct xs_cmd_queue *q, struct xs_cmd_list *const *lists, UINT count, UINT64 epoch)
+static void xs_queue_defer_writes(struct xs_cmd_queue *q, const struct xs_unit *units,
+        struct xs_cmd_list *const *lists, UINT count, UINT64 epoch, UINT32 total, UINT32 rb_total)
 {
-    UINT32 total = 0, rb_total = 0, k = 0, rk = 0, i;
-    struct xs_dwrite *w;
+    ID3D12Fence *fence = epoch ? q->epoch_fence : NULL;
+    struct xs_dwrite_batch *b;
     struct xs_readback *rb;
-    for (i = 0; i < count; ++i) if (lists[i]) { total += lists[i]->dw_count; rb_total += lists[i]->rb_count; }
-    if (!total && !rb_total) return;
-    /* one allocation: the label writes, then the read-backs */
-    if (!q->dw_fence || !(w = HeapAlloc(GetProcessHeap(), 0, total * sizeof(*w) + rb_total * sizeof(*rb) + 8)))
-    {
-        /* no fence: fall back to immediate application after submission */
+    struct xs_dwrite *w;
+    UINT i;
+
+    if (lists)
         for (i = 0; i < count; ++i)
-            if (lists[i]) { UINT32 j; for (j = 0; j < lists[i]->dw_count; ++j) xs_apply_dwrite(q->dev, &lists[i]->dw[j]); }
+            if (lists[i])
+            {
+                total += lists[i]->dw_count;
+                rb_total += lists[i]->rb_count;
+            }
+    if (!total && !rb_total) return;
+    if (!(b = xs_dw_alloc(total, rb_total)))
+    {
+        struct xs_dwrite_batch local = {0};
+
+        for (i = 0; i < count; ++i)
+        {
+            if (lists && !lists[i]) continue;
+            local.rb = units ? units[i].rb : lists[i]->rb;
+            local.rb_n = units ? units[i].rb_count : lists[i]->rb_count;
+            if (local.rb_n) xs_dw_enqueue(q, &local, fence, epoch, true);
+        }
+        local.rb_n = 0;
+        for (i = 0; i < count; ++i)
+        {
+            if (lists && !lists[i]) continue;
+            local.w = units ? units[i].dw : lists[i]->dw;
+            local.n = units ? units[i].dw_count : lists[i]->dw_count;
+            if (local.n) xs_dw_enqueue(q, &local, fence, epoch, true);
+        }
         return;
     }
+    w = (struct xs_dwrite *)(b + 1);
     rb = (struct xs_readback *)(w + total);
+    b->w = w;
+    b->n = total;
+    b->rb = rb;
+    b->rb_n = rb_total;
     for (i = 0; i < count; ++i)
     {
-        if (lists[i] && lists[i]->dw_count)
-        {
-            memcpy(w + k, lists[i]->dw, lists[i]->dw_count * sizeof(*w));
-            k += lists[i]->dw_count;
-        }
-        if (lists[i] && lists[i]->rb_count)
-        {
-            memcpy(rb + rk, lists[i]->rb, lists[i]->rb_count * sizeof(*rb));
-            rk += lists[i]->rb_count;
-        }
+        UINT32 n, rb_n;
+        if (lists && !lists[i]) continue;
+        n = units ? units[i].dw_count : lists[i]->dw_count;
+        rb_n = units ? units[i].rb_count : lists[i]->rb_count;
+        if (n) memcpy(w, units ? units[i].dw : lists[i]->dw, n * sizeof(*w));
+        if (rb_n) memcpy(rb, units ? units[i].rb : lists[i]->rb, rb_n * sizeof(*rb));
+        w += n;
+        rb += rb_n;
     }
-    xs_queue_defer_owned(q, w, total, rb, rb_total, epoch);
+    xs_dw_enqueue(q, b, fence, epoch, false);
 }
 
 /* ---- Queue order ---------------------------------------------------------------------------------------------
@@ -3274,16 +3262,16 @@ static bool xs_wait_pending_value(struct xs_device *dev, const struct xs_gpu_wai
             __atomic_load_n(&dev->async_cmp_dw, __ATOMIC_ACQUIRE)};
     UINT64 best_epoch = 0;
     bool found = false;
-    UINT qi, b, i;
+    UINT qi, i;
 
     for (qi = 0; qi < 2u; ++qi)
     {
         struct xs_dw_queue *dw = dws[qi];
+        const struct xs_dwrite_batch *batch;
         if (!dw) continue;
         EnterCriticalSection(&dw->lock);
-        for (b = 0; b < dw->batch_count; ++b)
+        for (batch = dw->head; batch; batch = batch->next)
         {
-            const struct xs_dwrite_batch *batch = &dw->batches[b];
             const struct xs_dwrite *d = batch->w;
             for (i = 0; i < batch->n; ++i)
             {
@@ -3292,7 +3280,7 @@ static bool xs_wait_pending_value(struct xs_device *dev, const struct xs_gpu_wai
                 if (d[i].va == w->va && d[i].size >= w->size) v = d[i].val;
                 else if (d[i].size == 8 && w->size == 4 && d[i].va + 4 == w->va) v = d[i].val >> 32;
                 else continue;
-                if (!found || batch->fence_value >= best_epoch)
+                if (!found || (xs_linear_readback_enabled() && !dws[1]) || batch->fence_value >= best_epoch)
                 {
                     best_epoch = batch->fence_value;
                     *out = v;
@@ -3404,7 +3392,7 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
     struct xs_dirty_tex_item *held_texs;
     UINT32 held_cap = 0;
     bool upload_locked = false, transient_used = false;
-    UINT32 upload_slot = 0, n_held = 0, dw_total = 0, rb_total = 0, dk = 0, rk = 0;
+    UINT32 upload_slot = 0, n_held = 0, dw_total = 0, rb_total = 0;
     UINT64 epoch = 0;
     UINT i, k = 0, adj_chunk = chunk_size;
     LONG64 gp_t0, ft0 = xs_ft_now();
@@ -3614,22 +3602,7 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
                     xs_dlssg_on_recording_submitted(q->dev, u[i].recording);
         }
     }
-    if (dw_total || rb_total)
-    {
-        struct xs_dwrite *w = q->dw_fence ? HeapAlloc(GetProcessHeap(), 0,
-                dw_total * sizeof(*w) + rb_total * sizeof(struct xs_readback) + 8) : NULL;
-        struct xs_readback *rb = w ? (struct xs_readback *)(w + dw_total) : NULL;
-        for (i = 0; i < n; ++i)
-        {
-            UINT32 j;
-            if (!w) { for (j = 0; j < u[i].dw_count; ++j) xs_apply_dwrite(q->dev, &u[i].dw[j]); continue; }
-            if (u[i].dw_count) memcpy(w + dk, u[i].dw, u[i].dw_count * sizeof(*w));
-            if (u[i].rb_count) memcpy(rb + rk, u[i].rb, u[i].rb_count * sizeof(*rb));
-            dk += u[i].dw_count;
-            rk += u[i].rb_count;
-        }
-        if (w) xs_queue_defer_owned(q, w, dw_total, rb, rb_total, epoch);
-    }
+    xs_queue_defer_writes(q, u, NULL, n, epoch, dw_total, rb_total);
     for (i = 0; i < n_held; ++i) xs_texture_publish_epoch(held_texs[i].res, epoch);
     {
         LONG64 ep_t0 = xs_exec_prof_enabled() ? xs_ft_now() : 0;
@@ -3704,6 +3677,7 @@ static bool xs_sched_fence_ready(struct xs_device *dev, struct xs_held *h)
 static void xs_held_free(struct xs_device *dev, struct xs_held *h)
 {
     if (!h) return;
+    xs_readbacks_release(h->rb, h->rb_count);
     if (h->recording) xs_device_put_host_list(dev, h->recording);
     if (h->fence_event) xs_set_fence_callback(h->host_fence, h->fence_val, h, xs_sched_fence_completed, FALSE);
     if (h->host_fence) ID3D12Fence_Release(h->host_fence);
@@ -3770,6 +3744,7 @@ static bool xs_cq_hold_unit(struct xs_cmd_queue *q, const struct xs_unit *u, boo
     if (u->wait_count) memcpy(h->waits, u->waits, u->wait_count * sizeof(*h->waits));
     if (u->dw_count) memcpy(h->dw, u->dw, u->dw_count * sizeof(*h->dw));
     if (u->rb_count) memcpy(h->rb, u->rb, u->rb_count * sizeof(*h->rb));
+    xs_readbacks_ref(h->rb, h->rb_count);
     xs_cq_held_append(q, h);
     InterlockedIncrement(&q->dev->ws_held);
     return true;
@@ -4493,7 +4468,7 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
                 xs_dlssg_on_recording_submitted(q->dev, lists[i]->host_recording);
     }
     xs_desc_publish_pending_textures(q->dev);
-    if (lists) xs_queue_defer_writes(q, lists, count, epoch);
+    if (lists) xs_queue_defer_writes(q, NULL, lists, count, epoch, 0, 0);
     if (lists) xs_queue_stage_check(q->dev, lists, count);
     if (upload_cl && sync_shared && q->epoch_fence && epoch)
         ID3D12CommandQueue_Wait(q->dev->shared_host_queue, q->epoch_fence, epoch);
@@ -4724,6 +4699,7 @@ static HRESULT WINAPI xs_cq_Signal(struct xs_cmd_queue *q, struct xs_fence *f, U
     if (!q->host_queue || !f->host_fence)
     {
         if (f->gpu_va_mem) *f->gpu_va_mem = val;
+        if (f->published_fence) ID3D12Fence_Signal(f->published_fence, val);
         return S_OK;
     }
     if (q->dev && q->shares_host_queue && xs_waits_enabled())
@@ -6223,7 +6199,12 @@ HRESULT xs_cmd_queue_create(struct xs_device *dev, const D3D12_COMMAND_QUEUE_DES
     }
     if (q->shares_host_queue)
     {
-        struct xs_dw_queue **target = q->is_async_compute_host ? &dev->async_cmp_dw : &dev->shared_dw;
+        /* The shared scheduler only submits resolved waits. Its host queues
+         * can overlap, but CPU publication must follow their submission
+         * order. A dependent guest fence must not outrun a readback on
+         * another host queue. Dedicated queues can wait on future signals. */
+        bool ordered = xs_linear_readback_enabled() && xs_waits_enabled();
+        struct xs_dw_queue **target = q->is_async_compute_host && !ordered ? &dev->async_cmp_dw : &dev->shared_dw;
 
         EnterCriticalSection(&dev->sched_lock);
         if (!*target)
@@ -6239,6 +6220,18 @@ HRESULT xs_cmd_queue_create(struct xs_device *dev, const D3D12_COMMAND_QUEUE_DES
         return E_OUTOFMEMORY;
     }
     q->dw_fence = q->dw->fence;
+    if (q->dw->host_queue != q->host_queue)
+    {
+        /* A fallback completion point cannot share a counter across
+         * independent host queues, even with a common CPU worker. */
+        q->dw_fence = NULL;
+        if (FAILED(hr = ID3D12Device2_CreateFence(dev->host_dev, 0, D3D12_FENCE_FLAG_NONE,
+                &IID_ID3D12Fence, (void **)&q->dw_fence)))
+        {
+            xs_cq_Release(q);
+            return hr;
+        }
+    }
     if (SUCCEEDED(ID3D12Device2_CreateFence(dev->host_dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence,
             (void **)&q->epoch_fence)))
     {

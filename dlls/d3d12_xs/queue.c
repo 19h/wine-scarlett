@@ -1083,6 +1083,1011 @@ bool xs_draw_prof_enabled(void)
     return s != 0;
 }
 
+/* XS_DRAW_SIG (see d3d12_xs_private.h): the draw list of the frame being recorded, and the one before it. */
+static SRWLOCK xs_drawsig_lock = SRWLOCK_INIT;
+static struct xs_drawsig_ent *xs_drawsig_frame[2];
+static UINT32 xs_drawsig_count[2], xs_drawsig_cap[2];
+
+bool xs_drawsig_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = XS_GETENV("XS_DRAW_SIG"); on = (e && e[0] && e[0] != '0') ? 1 : 0; }
+    return on != 0;
+}
+
+void xs_drawsig_submit(struct xs_cmd_list *const *lists, UINT count)
+{
+    UINT32 j, n = 0;
+    UINT i;
+
+    for (i = 0; i < count; ++i)
+        if (lists[i]) n += lists[i]->dsig_count;
+    if (!n) return;
+    AcquireSRWLockExclusive(&xs_drawsig_lock);
+    if (xs_drawsig_count[0] + n > xs_drawsig_cap[0])
+    {
+        UINT32 cap = max(xs_drawsig_cap[0] * 2, xs_drawsig_count[0] + n + 1024);
+        struct xs_drawsig_ent *ents = xs_drawsig_frame[0]
+                ? HeapReAlloc(GetProcessHeap(), 0, xs_drawsig_frame[0], cap * sizeof(*ents))
+                : HeapAlloc(GetProcessHeap(), 0, cap * sizeof(*ents));
+        if (!ents)
+        {
+            ReleaseSRWLockExclusive(&xs_drawsig_lock);
+            return;
+        }
+        xs_drawsig_frame[0] = ents;
+        xs_drawsig_cap[0] = cap;
+    }
+    for (i = 0; i < count; ++i)
+    {
+        if (!lists[i]) continue;
+        for (j = 0; j < lists[i]->dsig_count; ++j)
+            xs_drawsig_frame[0][xs_drawsig_count[0]++] = lists[i]->dsig[j];
+    }
+    ReleaseSRWLockExclusive(&xs_drawsig_lock);
+}
+
+static int __cdecl xs_drawsig_compare(const void *a, const void *b)
+{
+    const struct xs_drawsig_ent *x = a, *y = b;
+
+    if (x->key != y->key) return x->key < y->key ? -1 : 1;
+    return (int)x->kind - (int)y->kind;
+}
+
+void xs_drawsig_present(struct xs_device *dev, UINT64 frame)
+{
+    struct xs_drawsig_ent *cur, *prev, *swap;
+    UINT32 i, j, n = 0, n_prev, cap, calls[4] = {0}, differ = 0, shown = 0;
+    UINT64 units[4] = {0};
+
+    AcquireSRWLockExclusive(&xs_drawsig_lock);
+    cur = xs_drawsig_frame[0];
+    prev = xs_drawsig_frame[1];
+    n_prev = xs_drawsig_count[1];
+    /* the lists of a frame name the same shader pairs many times: one entry per pair and kind of call */
+    if (xs_drawsig_count[0]) qsort(cur, xs_drawsig_count[0], sizeof(*cur), xs_drawsig_compare);
+    for (i = 0; i < xs_drawsig_count[0]; ++i)
+    {
+        UINT32 k = cur[i].kind == 'D' ? 0 : cur[i].kind == 'C' ? 1 : cur[i].kind == 'E' ? 2 : 3;
+
+        calls[k] += cur[i].calls;
+        units[k] += cur[i].units;
+        if (n && cur[n - 1].key == cur[i].key && cur[n - 1].kind == cur[i].kind)
+        {
+            cur[n - 1].calls += cur[i].calls;
+            cur[n - 1].units += cur[i].units;
+        }
+        else cur[n++] = cur[i];
+    }
+    if (dev->in_3d_world >= 2)
+    {
+        for (i = 0, j = 0; i < n || j < n_prev; )
+        {
+            const struct xs_drawsig_ent *c = i < n ? &cur[i] : NULL, *p = j < n_prev ? &prev[j] : NULL;
+            int order = !c ? 1 : !p ? -1 : xs_drawsig_compare(c, p);
+
+            if (!order && c->calls == p->calls && c->units == p->units)
+            {
+                ++i;
+                ++j;
+                continue;
+            }
+            ++differ;
+            if (shown++ < 24)
+                WARN("DRAWSIG_D f=%I64u %c %08x/%08x calls %u -> %u units %I64u -> %I64u\n", frame,
+                        (char)(order <= 0 ? c->kind : p->kind), (UINT)((order <= 0 ? c->key : p->key) >> 32),
+                        (UINT)(order <= 0 ? c->key : p->key), order >= 0 ? p->calls : 0, order <= 0 ? c->calls : 0,
+                        order >= 0 ? p->units : 0ull, order <= 0 ? c->units : 0ull);
+            if (order <= 0) ++i;
+            if (order >= 0) ++j;
+        }
+        WARN("DRAWSIG f=%I64u pairs=%u differ=%u draws=%u/%I64u dispatches=%u/%I64u indirects=%u/%I64u meshes=%u/%I64u\n",
+                frame, n, differ, calls[0], units[0], calls[1], units[1], calls[2], units[2], calls[3], units[3]);
+    }
+    swap = xs_drawsig_frame[1];
+    cap = xs_drawsig_cap[1];
+    xs_drawsig_frame[1] = cur;
+    xs_drawsig_cap[1] = xs_drawsig_cap[0];
+    xs_drawsig_count[1] = n;
+    xs_drawsig_frame[0] = swap;
+    xs_drawsig_cap[0] = cap;
+    xs_drawsig_count[0] = 0;
+    ReleaseSRWLockExclusive(&xs_drawsig_lock);
+}
+
+/* XS_EI_PROBE (see d3d12_xs_private.h). */
+#define XS_EIPROBE_BUFS 16
+#define XS_EIPROBE_PENDING 8
+#define XS_EIPROBE_RANGE_MAX (1u << 20)
+#define XS_EIPROBE_RECORD 32u /* bytes looked at per record: its arguments and what the title keeps after them */
+#define XS_EIPROBE_SLOTS (1u << 17)
+#define XS_EIPROBE_RING 8u              /* frames of readback kept */
+#define XS_EIPROBE_RING_BYTES (8u << 20)
+#define XS_EIPROBE_DELAY 4u             /* presents between a frame's submissions and the reading of their copies */
+#define XS_EIPROBE_RUN_MAX (256u << 10)
+#define XS_EIPROBE_KEYS 2048u
+
+/* One READBACK buffer per frame, mapped for good. A list takes a piece of the current one for each run of
+ * records it read and copies them there behind its last draw; the bytes are looked at a few presents later. */
+struct xs_eiprobe_ring
+{
+    ID3D12Resource *res;
+    BYTE *map;
+    LONG used;
+    LONG gen;
+};
+
+struct xs_eiprobe_frame
+{
+    struct xs_eiprobe_ent *ents;
+    struct xs_eiprobe_pre *pres;
+    UINT32 count, npre;
+    UINT64 frame;
+};
+
+struct xs_eiprobe_key
+{
+    UINT64 key;
+    UINT32 kind, recs, zero, hash;
+    UINT64 sum;
+};
+
+static SRWLOCK xs_eiprobe_lock = SRWLOCK_INIT;
+static struct xs_eiprobe_ent *xs_eiprobe_ents;
+static UINT32 xs_eiprobe_count, xs_eiprobe_cap;
+static struct xs_eiprobe_pre *xs_eiprobe_pres;
+static UINT32 xs_eiprobe_npre, xs_eiprobe_pre_cap;
+static struct xs_eiprobe_ring xs_eiprobe_rings[XS_EIPROBE_RING];
+static LONG xs_eiprobe_cur = -1;        /* ring in use, -1 before the first present of the world */
+static struct xs_eiprobe_frame xs_eiprobe_frames[XS_EIPROBE_DELAY];
+static UINT32 xs_eiprobe_nframes;
+static struct xs_eiprobe_key *xs_eiprobe_keys;
+
+#if 0 /* sampling at the present: superseded, the records are reset and rewritten between a draw and the present */
+struct xs_eiprobe_buf
+{
+    ID3D12Resource *readback;
+    ID3D12Resource *host;   /* the copy's source, kept until the copy has run */
+    UINT64 va, lo, size, host_off;
+    BYTE *cpu, *shadow;
+};
+
+struct xs_eiprobe_capture
+{
+    UINT64 frame;
+    ID3D12Fence *fence;
+    ID3D12CommandAllocator *alloc;
+    ID3D12GraphicsCommandList *list;
+    struct xs_eiprobe_ent *ents;
+    UINT32 count, nbufs;
+    struct xs_eiprobe_buf bufs[XS_EIPROBE_BUFS];
+};
+
+struct xs_eiprobe_last
+{
+    UINT64 rec;     /* title address of the record, 0 = free */
+    UINT32 x, frame;
+};
+
+static UINT32 xs_eiprobe_nres;
+static UINT64 xs_eiprobe_va[XS_EIPROBE_BUFS];
+static struct xs_eiprobe_capture *xs_eiprobe_pending[XS_EIPROBE_PENDING];
+static UINT32 xs_eiprobe_npending;
+static struct xs_eiprobe_last *xs_eiprobe_table;
+/* the upload shadow of each argument buffer's range at the capture before */
+static struct { UINT64 va, lo, size; BYTE *shadow; } xs_eiprobe_prev[XS_EIPROBE_BUFS];
+#endif
+
+bool xs_eiprobe_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = XS_GETENV("XS_EI_PROBE"); on = (e && e[0] && e[0] != '0') ? 1 : 0; }
+    return on != 0;
+}
+
+/* XS_EI_PROBE_PRE=<hex compute shader tag>[,..]: the shaders whose writable buffer views are read in front of their
+ * dispatches. */
+bool xs_eiprobe_pre_tag(UINT32 tag)
+{
+    static UINT32 tags[32];
+    static LONG count = -1;
+    LONG n = __atomic_load_n(&count, __ATOMIC_ACQUIRE), i;
+
+    if (n < 0)
+    {
+        const char *e = XS_GETENV("XS_EI_PROBE_PRE");
+
+        for (n = 0; e && *e && n < (LONG)ARRAY_SIZE(tags);)
+        {
+            char *end;
+            UINT32 value = strtoul(e, &end, 16);
+
+            if (end == e) break;
+            tags[n++] = value;
+            e = *end == ',' ? end + 1 : end;
+        }
+        __atomic_store_n(&count, n, __ATOMIC_RELEASE);
+    }
+    for (i = 0; i < n; ++i) if (tags[i] == tag) return true;
+    return false;
+}
+
+static struct xs_eiprobe_pre *xs_eiprobe_next_sample(struct xs_cmd_list *cl)
+{
+    struct xs_eiprobe_pre *p;
+    if (cl->eipp_count >= 2048) return NULL;
+    if (cl->eipp_count == cl->eipp_cap)
+    {
+        UINT32 cap = cl->eipp_cap ? cl->eipp_cap * 2 : 64;
+
+        p = cl->eipp ? HeapReAlloc(GetProcessHeap(), 0, cl->eipp, cap * sizeof(*p))
+                : HeapAlloc(GetProcessHeap(), 0, cap * sizeof(*p));
+        if (!p) return NULL;
+        cl->eipp = p;
+        cl->eipp_cap = cap;
+    }
+    p = &cl->eipp[cl->eipp_count];
+    memset(p, 0, sizeof(*p));
+    return p;
+}
+
+void xs_eiprobe_span(struct xs_cmd_list *cl, struct xs_resource *res, UINT64 va,
+        UINT32 size, UINT32 id, UINT32 entry)
+{
+    LONG cur = __atomic_load_n(&xs_eiprobe_cur, __ATOMIC_ACQUIRE), at;
+    struct xs_eiprobe_ring *ring;
+    struct xs_eiprobe_pre *p;
+    UINT64 base, off, width;
+
+    if (cur < 0 || !res || !res->host_res || !size || size > (1u << 20)
+            || !(ring = &xs_eiprobe_rings[cur])->res || va < res->xbox_va) return;
+    off = va - res->xbox_va;
+    if (off > res->desc.Width || size > res->desc.Width - off) return;
+    base = ID3D12Resource_GetGPUVirtualAddress(res->host_res);
+    if (res->host_va && base && res->host_va >= base) off += res->host_va - base;
+    width = ID3D12Resource_GetDesc(res->host_res).Width;
+    if (off > width || size > width - off || !(p = xs_eiprobe_next_sample(cl))) return;
+    at = InterlockedExchangeAdd(&ring->used, size);
+    if (at < 0 || (UINT32)at > XS_EIPROBE_RING_BYTES - size) return;
+    ID3D12GraphicsCommandList6_CopyBufferRegion(cl->host_cl, ring->res, at, res->host_res, off, size);
+    p->va = va;
+    p->slot = cur;
+    p->gen = ring->gen;
+    p->at = at;
+    p->span_size = size;
+    p->sample_id = id;
+    p->entry = entry;
+    ++cl->eipp_count;
+}
+
+/* In front of a dispatch that binds the address as a writable buffer view: copy what the card holds there into the
+ * probe's ring and keep what title memory holds. Where the title sets a value from the processor before each use
+ * (a counter back to zero) and the card's copy keeps what an earlier dispatch left, the two differ. */
+void xs_eiprobe_pre(struct xs_cmd_list *cl, UINT32 tag, UINT32 table, UINT32 entry, UINT64 va)
+{
+    LONG cur = __atomic_load_n(&xs_eiprobe_cur, __ATOMIC_ACQUIRE), at;
+    struct xs_eiprobe_ring *ring;
+    struct xs_eiprobe_pre *p;
+    struct xs_resource *res;
+    D3D12_GPU_VIRTUAL_ADDRESS base;
+    D3D12_RESOURCE_DESC hd;
+    volatile bool readable = false;
+    UINT64 off = 0, host_off;
+    UINT32 i, first = 1;
+
+    if (cur < 0 || !cl->host_cl || !(ring = &xs_eiprobe_rings[cur])->res || cl->eipp_count >= 2048) return;
+    if (!(res = xs_va_lookup(cl->dev, va, &off)) || !res->host_res || res->mapped_upload_ptr || !res->cpu_ptr
+            || res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || off + sizeof(p->cpu) > res->desc.Width)
+        return;
+    hd = ID3D12Resource_GetDesc(res->host_res);
+    base = ID3D12Resource_GetGPUVirtualAddress(res->host_res);
+    host_off = ((res->host_va && base && res->host_va >= base) ? res->host_va - base : 0) + off;
+    if (hd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || host_off + sizeof(p->cpu) > hd.Width) return;
+    /* the first dispatch of the list that binds the address, and one more */
+    for (i = 0; i < cl->eipp_count; ++i)
+    {
+        if (cl->eipp[i].va != va) continue;
+        if (!first) return;
+        first = 0;
+    }
+    if (!(p = xs_eiprobe_next_sample(cl))) return;
+    __TRY
+    {
+        memcpy(p->cpu, (const BYTE *)res->cpu_ptr + off, sizeof(p->cpu));
+        readable = true;
+    }
+    __EXCEPT_PAGE_FAULT
+    {
+    }
+    __ENDTRY
+    if (!readable) return;
+    at = InterlockedExchangeAdd(&ring->used, (LONG)sizeof(p->cpu));
+    if (at < 0 || (UINT32)at + sizeof(p->cpu) > XS_EIPROBE_RING_BYTES) return;
+    ID3D12GraphicsCommandList6_CopyBufferRegion(cl->host_cl, ring->res, (UINT32)at, res->host_res, host_off,
+            sizeof(p->cpu));
+    p->va = va;
+    p->tag = tag;
+    p->table = table;
+    p->entry = entry;
+    p->first = first;
+    p->slot = (UINT32)cur;
+    p->gen = (UINT32)ring->gen;
+    p->at = (UINT32)at;
+    ++cl->eipp_count;
+}
+
+/* Called when a list (or a piece of it) stops recording: copy the records its indirect executions read, as they
+ * stand behind the last of them, into the probe's ring. The host buffers are the ones those executions name, so
+ * they live as long as the list needs them. */
+void xs_eiprobe_capture(struct xs_cmd_list *cl)
+{
+    struct { ID3D12Resource *host; UINT64 lo, hi; UINT32 at; } runs[48];
+    LONG cur = __atomic_load_n(&xs_eiprobe_cur, __ATOMIC_ACQUIRE);
+    struct xs_eiprobe_ring *ring;
+    UINT32 i, r, nruns = 0;
+
+    if (cl->eip_done >= cl->eip_count) return;
+    if (cur < 0 || !cl->host_cl || !(ring = &xs_eiprobe_rings[cur])->res)
+    {
+        cl->eip_done = cl->eip_count;
+        return;
+    }
+    for (i = cl->eip_done; i < cl->eip_count; ++i)
+    {
+        struct xs_eiprobe_ent *e = &cl->eip[i];
+        UINT64 lo = e->host_off, hi = lo + XS_EIPROBE_RECORD;
+
+        e->at = ~0u;
+        if (!e->host) continue;
+        for (r = nruns; r-- > 0;)
+        {
+            if (runs[r].host != e->host || lo + 4096 < runs[r].lo || hi > runs[r].hi + 4096) continue;
+            if (max(hi, runs[r].hi) - min(lo, runs[r].lo) > XS_EIPROBE_RUN_MAX) continue;
+            runs[r].lo = min(lo, runs[r].lo);
+            runs[r].hi = max(hi, runs[r].hi);
+            break;
+        }
+        if (r == ~0u)
+        {
+            if (nruns == ARRAY_SIZE(runs)) continue;
+            r = nruns++;
+            runs[r].host = e->host;
+            runs[r].lo = lo;
+            runs[r].hi = hi;
+        }
+        e->at = r; /* the run, for now */
+    }
+    for (r = 0; r < nruns; ++r)
+    {
+        UINT32 size = (UINT32)(runs[r].hi - runs[r].lo);
+        LONG at = InterlockedExchangeAdd(&ring->used, (LONG)size);
+
+        runs[r].at = ~0u;
+        if (at < 0 || (UINT32)at + size > XS_EIPROBE_RING_BYTES) continue;
+        runs[r].at = (UINT32)at;
+        ID3D12GraphicsCommandList6_CopyBufferRegion(cl->host_cl, ring->res, (UINT32)at, runs[r].host, runs[r].lo, size);
+    }
+    for (i = cl->eip_done; i < cl->eip_count; ++i)
+    {
+        struct xs_eiprobe_ent *e = &cl->eip[i];
+
+        if (e->at == ~0u) continue;
+        r = e->at;
+        e->at = runs[r].at == ~0u ? ~0u : runs[r].at + (UINT32)(e->host_off - runs[r].lo);
+        e->slot = (UINT32)cur;
+        e->gen = (UINT32)ring->gen;
+    }
+    cl->eip_done = cl->eip_count;
+}
+
+void xs_eiprobe_submit(struct xs_cmd_list *const *lists, UINT count)
+{
+    UINT32 j, n = 0, npre = 0;
+    UINT i;
+
+    for (i = 0; i < count; ++i)
+    {
+        if (!lists[i]) continue;
+        n += lists[i]->eip_count;
+        npre += lists[i]->eipp_count;
+    }
+    if (!n && !npre) return;
+    AcquireSRWLockExclusive(&xs_eiprobe_lock);
+    if (xs_eiprobe_npre + npre > xs_eiprobe_pre_cap)
+    {
+        UINT32 cap = max(xs_eiprobe_pre_cap * 2, xs_eiprobe_npre + npre + 1024);
+        struct xs_eiprobe_pre *pres = xs_eiprobe_pres
+                ? HeapReAlloc(GetProcessHeap(), 0, xs_eiprobe_pres, cap * sizeof(*pres))
+                : HeapAlloc(GetProcessHeap(), 0, cap * sizeof(*pres));
+
+        if (pres)
+        {
+            xs_eiprobe_pres = pres;
+            xs_eiprobe_pre_cap = cap;
+        }
+    }
+    for (i = 0; i < count; ++i)
+    {
+        if (!lists[i] || xs_eiprobe_npre + lists[i]->eipp_count > xs_eiprobe_pre_cap) continue;
+        memcpy(xs_eiprobe_pres + xs_eiprobe_npre, lists[i]->eipp, lists[i]->eipp_count * sizeof(*xs_eiprobe_pres));
+        xs_eiprobe_npre += lists[i]->eipp_count;
+    }
+    if (xs_eiprobe_count + n > xs_eiprobe_cap)
+    {
+        UINT32 cap = max(xs_eiprobe_cap * 2, xs_eiprobe_count + n + 4096);
+        struct xs_eiprobe_ent *ents = xs_eiprobe_ents
+                ? HeapReAlloc(GetProcessHeap(), 0, xs_eiprobe_ents, cap * sizeof(*ents))
+                : HeapAlloc(GetProcessHeap(), 0, cap * sizeof(*ents));
+        if (!ents)
+        {
+            ReleaseSRWLockExclusive(&xs_eiprobe_lock);
+            return;
+        }
+        xs_eiprobe_ents = ents;
+        xs_eiprobe_cap = cap;
+    }
+    for (i = 0; i < count; ++i)
+    {
+        if (!lists[i]) continue;
+        for (j = 0; j < lists[i]->eip_count; ++j)
+        {
+            /* the host buffer is only compared from here on, never used */
+            xs_eiprobe_ents[xs_eiprobe_count++] = lists[i]->eip[j];
+        }
+    }
+    ReleaseSRWLockExclusive(&xs_eiprobe_lock);
+}
+
+/* What the executions of one frame read, by pipeline: records, records whose first argument is zero, the sum of
+ * the first arguments and a hash of them in the order of execution. One frame that stands out from the one
+ * before and the one after is a batch that was drawn, or left out, for that frame alone. */
+static void xs_eiprobe_read(const struct xs_eiprobe_frame *f)
+{
+    UINT32 recs = 0, untaken = 0, stale = 0, unrun = 0, zero = 0, nkeys = 0, i, k, o;
+    UINT32 pre_unrun = 0, pre_first = 0, pre_first_diff = 0, pre_later = 0, pre_later_diff = 0, pre_lines = 0;
+    static UINT64 recs_from = ~0ull, recs_to;
+    static LONG pre_total;
+    bool list_recs;
+    UINT64 sum = 0;
+    char line[900];
+
+    if (recs_from == ~0ull)
+    {
+        /* XS_EI_PROBE_RECS=<first frame>-<last frame>: every mesh dispatch record of those frames */
+        const char *e = XS_GETENV("XS_EI_PROBE_RECS"), *dash = e ? strchr(e, '-') : NULL;
+
+        recs_to = dash ? strtoul(dash + 1, NULL, 10) : 0;
+        recs_from = e ? strtoul(e, NULL, 10) : ~0ull - 1;
+    }
+    list_recs = f->frame >= recs_from && f->frame <= recs_to;
+
+    for (i = 0; i < f->npre; ++i)
+    {
+        const struct xs_eiprobe_pre *p = &f->pres[i];
+        const struct xs_eiprobe_ring *ring = &xs_eiprobe_rings[p->slot % XS_EIPROBE_RING];
+        UINT32 gpu[8];
+        bool differs;
+
+        if (!ring->map || (UINT32)ring->gen != p->gen) continue;
+        if (p->span_size)
+        {
+            const char *dir = XS_GETENV("XS_DUMP_DIR");
+            char path[MAX_PATH];
+            HANDLE file;
+            DWORD written = 0;
+            if (!dir || p->at > XS_EIPROBE_RING_BYTES - p->span_size) continue;
+            snprintf(path, sizeof(path), "%s\\cull_%05llu_%u_%u_%llx.bin", dir,
+                    (unsigned long long)f->frame, p->sample_id, p->entry, (unsigned long long)p->va);
+            if ((file = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL)) != INVALID_HANDLE_VALUE)
+            {
+                WriteFile(file, ring->map + p->at, p->span_size, &written, NULL);
+                CloseHandle(file);
+            }
+            if (written != p->span_size) WARN("Incomplete cull sample %s %lu/%u\n", path, written, p->span_size);
+            continue;
+        }
+        if (p->at + sizeof(gpu) > XS_EIPROBE_RING_BYTES) continue;
+        memcpy(gpu, ring->map + p->at, sizeof(gpu));
+        if (gpu[0] == 0xeeeeeeeeu && gpu[1] == 0xeeeeeeeeu && gpu[7] == 0xeeeeeeeeu)
+        {
+            ++pre_unrun;
+            continue;
+        }
+        differs = memcmp(gpu, p->cpu, sizeof(gpu)) != 0;
+        if (p->first)
+        {
+            ++pre_first;
+            pre_first_diff += differs;
+        }
+        else
+        {
+            ++pre_later;
+            pre_later_diff += differs;
+        }
+        if (differs && pre_lines < (p->first ? 24u : 6u) && InterlockedIncrement(&pre_total) <= 20000)
+        {
+            ++pre_lines;
+            WARN("EIPPD f=%I64u sh=%08x t%u+%u va=%#I64x first=%u cpu=%x,%x,%x,%x,%x,%x,%x,%x gpu=%x,%x,%x,%x,%x,%x,%x,%x\n",
+                    f->frame, p->tag, p->table, p->entry, p->va, p->first, p->cpu[0], p->cpu[1], p->cpu[2], p->cpu[3],
+                    p->cpu[4], p->cpu[5], p->cpu[6], p->cpu[7], gpu[0], gpu[1], gpu[2], gpu[3], gpu[4], gpu[5],
+                    gpu[6], gpu[7]);
+        }
+    }
+    if (f->npre)
+        WARN("EIPP f=%I64u samples=%u unrun=%u first=%u differing=%u later=%u differing=%u\n", f->frame, f->npre,
+                pre_unrun, pre_first, pre_first_diff, pre_later, pre_later_diff);
+
+    if (!xs_eiprobe_keys && !(xs_eiprobe_keys = HeapAlloc(GetProcessHeap(), 0, XS_EIPROBE_KEYS * sizeof(*xs_eiprobe_keys))))
+        return;
+    for (i = 0, o = 0; i < f->count; ++i)
+    {
+        const struct xs_eiprobe_ent *e = &f->ents[i];
+        const struct xs_eiprobe_ring *ring = &xs_eiprobe_rings[e->slot % XS_EIPROBE_RING];
+        static struct { UINT64 va; const void *host; UINT64 lo, hi; } bufs[64];
+        struct xs_eiprobe_key *key;
+        UINT32 g[3];
+
+        /* an argument buffer seen for the first time, or with another host buffer behind the same address */
+        for (k = 0; k < ARRAY_SIZE(bufs) && bufs[k].va && bufs[k].va != e->va; ++k) ;
+        if (k < ARRAY_SIZE(bufs) && e->host && (bufs[k].va != e->va || bufs[k].host != e->host))
+        {
+            WARN("EIP_ARGBUF f=%I64u va=%#I64x host=%p was=%p records %#I64x..%#I64x kind=%u\n", f->frame, e->va,
+                    e->host, bufs[k].va ? bufs[k].host : NULL, bufs[k].lo, bufs[k].hi, e->kind);
+            bufs[k].va = e->va;
+            bufs[k].host = e->host;
+            bufs[k].lo = ~0ull;
+            bufs[k].hi = 0;
+        }
+        if (k < ARRAY_SIZE(bufs) && bufs[k].va == e->va)
+        {
+            bufs[k].lo = min(bufs[k].lo, e->aoff);
+            bufs[k].hi = max(bufs[k].hi, e->aoff);
+        }
+
+        if (e->at == ~0u || e->at + XS_EIPROBE_RECORD > XS_EIPROBE_RING_BYTES || !ring->map)
+        {
+            ++untaken;
+            continue;
+        }
+        if ((UINT32)ring->gen != e->gen)
+        {
+            ++stale;
+            continue;
+        }
+        memcpy(g, ring->map + e->at, sizeof(g));
+        if (g[0] == 0xeeeeeeeeu && g[1] == 0xeeeeeeeeu && g[2] == 0xeeeeeeeeu)
+        {
+            ++unrun; /* the list has not run yet, or never did */
+            continue;
+        }
+        ++recs;
+        sum += g[0];
+        if (!g[0]) ++zero;
+        if (list_recs && e->kind == 10)
+        {
+            o += snprintf(line + o, sizeof(line) - o, " %08x/%08x:%x.%I64x:%u", (UINT32)(e->key >> 32),
+                    (UINT32)e->key, (UINT32)(e->va >> 12) & 0xfffff, e->aoff, g[0]);
+            if (o > sizeof(line) - 60)
+            {
+                WARN("EIPR f=%I64u%s\n", f->frame, line);
+                o = 0;
+            }
+        }
+        for (k = 0; k < nkeys; ++k) if (xs_eiprobe_keys[k].key == e->key && xs_eiprobe_keys[k].kind == e->kind) break;
+        if (k == nkeys)
+        {
+            if (nkeys == XS_EIPROBE_KEYS) continue;
+            memset(&xs_eiprobe_keys[nkeys], 0, sizeof(xs_eiprobe_keys[0]));
+            xs_eiprobe_keys[nkeys].key = e->key;
+            xs_eiprobe_keys[nkeys].kind = e->kind;
+            xs_eiprobe_keys[nkeys++].hash = 0x811c9dc5u;
+        }
+        key = &xs_eiprobe_keys[k];
+        ++key->recs;
+        key->sum += g[0];
+        if (!g[0]) ++key->zero;
+        key->hash = (key->hash ^ g[0]) * 0x01000193u;
+    }
+    if (o) WARN("EIPR f=%I64u%s\n", f->frame, line);
+    WARN("EIP f=%I64u records=%u untaken=%u stale=%u unrun=%u zero=%u sum=%I64u keys=%u\n", f->frame, recs, untaken,
+            stale, unrun, zero, sum, nkeys);
+    for (k = 0, o = 0; k < nkeys; ++k)
+    {
+        const struct xs_eiprobe_key *key = &xs_eiprobe_keys[k];
+
+        o += snprintf(line + o, sizeof(line) - o, " %u:%08x/%08x:%u:%u:%I64u:%08x", key->kind, (UINT32)(key->key >> 32),
+                (UINT32)key->key, key->recs, key->zero, key->sum, key->hash);
+        if (o > sizeof(line) - 80 || k == nkeys - 1)
+        {
+            WARN("EIPK f=%I64u%s\n", f->frame, line);
+            o = 0;
+        }
+    }
+}
+
+void xs_eiprobe_present(struct xs_cmd_queue *q)
+{
+    struct xs_device *dev = q->dev;
+    struct xs_eiprobe_frame done = {0};
+    struct xs_eiprobe_ring *ring;
+    struct xs_eiprobe_ent *ents;
+    struct xs_eiprobe_pre *pres;
+    UINT32 count, npre, next;
+
+    AcquireSRWLockExclusive(&xs_eiprobe_lock);
+    ents = xs_eiprobe_ents;
+    count = xs_eiprobe_count;
+    xs_eiprobe_ents = NULL;
+    xs_eiprobe_count = xs_eiprobe_cap = 0;
+    pres = xs_eiprobe_pres;
+    npre = xs_eiprobe_npre;
+    xs_eiprobe_pres = NULL;
+    xs_eiprobe_npre = xs_eiprobe_pre_cap = 0;
+    ReleaseSRWLockExclusive(&xs_eiprobe_lock);
+
+    if (dev->in_3d_world < 2)
+    {
+        HeapFree(GetProcessHeap(), 0, ents);
+        HeapFree(GetProcessHeap(), 0, pres);
+        return;
+    }
+    if (xs_eiprobe_nframes == XS_EIPROBE_DELAY)
+    {
+        done = xs_eiprobe_frames[0];
+        memmove(&xs_eiprobe_frames[0], &xs_eiprobe_frames[1], --xs_eiprobe_nframes * sizeof(xs_eiprobe_frames[0]));
+    }
+    xs_eiprobe_frames[xs_eiprobe_nframes].ents = ents;
+    xs_eiprobe_frames[xs_eiprobe_nframes].count = count;
+    xs_eiprobe_frames[xs_eiprobe_nframes].pres = pres;
+    xs_eiprobe_frames[xs_eiprobe_nframes].npre = npre;
+    xs_eiprobe_frames[xs_eiprobe_nframes++].frame = q->present_count;
+    if (done.ents || done.pres)
+    {
+        xs_eiprobe_read(&done);
+        HeapFree(GetProcessHeap(), 0, done.ents);
+        HeapFree(GetProcessHeap(), 0, done.pres);
+    }
+
+    /* The next frame's lists copy into the next buffer; whatever still names its old contents sees a new generation. */
+    next = (UINT32)(xs_eiprobe_cur + 1) % XS_EIPROBE_RING;
+    ring = &xs_eiprobe_rings[next];
+    if (!ring->res)
+    {
+        D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1 };
+        D3D12_RESOURCE_DESC bd;
+        void *map = NULL;
+
+        memset(&bd, 0, sizeof(bd));
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = XS_EIPROBE_RING_BYTES;
+        bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1;
+        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(ID3D12Device2_CreateCommittedResource(dev->host_dev, &hp, D3D12_HEAP_FLAG_NONE, &bd,
+                D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void **)&ring->res)) || !ring->res)
+        {
+            ring->res = NULL;
+            return;
+        }
+        if (FAILED(ID3D12Resource_Map(ring->res, 0, NULL, &map)) || !map)
+        {
+            ID3D12Resource_Release(ring->res);
+            ring->res = NULL;
+            return;
+        }
+        ring->map = map;
+    }
+    InterlockedIncrement(&ring->gen);
+    memset(ring->map, 0xee, XS_EIPROBE_RING_BYTES);
+    InterlockedExchange(&ring->used, 0);
+    __atomic_store_n(&xs_eiprobe_cur, (LONG)next, __ATOMIC_RELEASE);
+}
+
+#if 0 /* sampling at the present (see above) */
+static void xs_eiprobe_free(struct xs_eiprobe_capture *c)
+{
+    UINT32 i;
+
+    for (i = 0; i < c->nbufs; ++i)
+    {
+        if (c->bufs[i].readback) ID3D12Resource_Release(c->bufs[i].readback);
+        HeapFree(GetProcessHeap(), 0, c->bufs[i].cpu);
+        HeapFree(GetProcessHeap(), 0, c->bufs[i].shadow);
+        if (c->bufs[i].host) ID3D12Resource_Release(c->bufs[i].host);
+    }
+    if (c->list) ID3D12GraphicsCommandList_Release(c->list);
+    if (c->alloc) ID3D12CommandAllocator_Release(c->alloc);
+    if (c->fence) ID3D12Fence_Release(c->fence);
+    HeapFree(GetProcessHeap(), 0, c->ents);
+    HeapFree(GetProcessHeap(), 0, c);
+}
+
+static void xs_eiprobe_analyse(struct xs_eiprobe_capture *c)
+{
+    UINT32 recs = 0, out = 0, zero = 0, gpu_written = 0, off = 0, on = 0, off_uploaded = 0, logged = 0;
+    UINT32 lines = 0, lines_uploaded = 0, i, b;
+    const BYTE *gpu[XS_EIPROBE_BUFS] = {0};
+    const BYTE *prev_shadow[XS_EIPROBE_BUFS] = {0};
+    UINT64 prev_lo[XS_EIPROBE_BUFS] = {0}, prev_size[XS_EIPROBE_BUFS] = {0};
+
+    if (!xs_eiprobe_table && !(xs_eiprobe_table = VirtualAlloc(NULL, XS_EIPROBE_SLOTS * sizeof(*xs_eiprobe_table),
+            MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)))
+        return;
+    for (b = 0; b < c->nbufs; ++b)
+    {
+        const struct xs_eiprobe_buf *buf = &c->bufs[b];
+        void *p = NULL;
+        UINT64 lo, hi, at;
+        UINT32 k;
+
+        if (buf->readback && SUCCEEDED(ID3D12Resource_Map(buf->readback, 0, NULL, &p))) gpu[b] = p;
+        for (k = 0; k < XS_EIPROBE_BUFS; ++k) if (xs_eiprobe_prev[k].shadow && xs_eiprobe_prev[k].va == buf->va) break;
+        if (k == XS_EIPROBE_BUFS || !buf->shadow) continue;
+        prev_shadow[b] = xs_eiprobe_prev[k].shadow;
+        prev_lo[b] = xs_eiprobe_prev[k].lo;
+        prev_size[b] = xs_eiprobe_prev[k].size;
+        lo = max(buf->lo, prev_lo[b]);
+        hi = min(buf->lo + buf->size, prev_lo[b] + prev_size[b]);
+        for (at = lo; at + 64 <= hi; at += 64, ++lines)
+            if (memcmp(buf->shadow + (at - buf->lo), prev_shadow[b] + (at - prev_lo[b]), 64)) ++lines_uploaded;
+    }
+    for (i = 0; i < c->count; ++i)
+    {
+        const struct xs_eiprobe_ent *e = &c->ents[i];
+        const struct xs_eiprobe_buf *buf = &c->bufs[e->buf];
+        UINT32 g[XS_EIPROBE_RECORD / 4], t[XS_EIPROBE_RECORD / 4], slot, probes;
+        UINT64 rec = buf->va + e->aoff, line = e->aoff & ~63ull;
+        struct xs_eiprobe_last *last = NULL;
+        int uploaded = -1, line_is_title = -1;
+
+        if (e->buf >= c->nbufs || !gpu[e->buf] || !buf->cpu || e->aoff < buf->lo
+                || e->aoff + XS_EIPROBE_RECORD > buf->lo + buf->size)
+        {
+            ++out;
+            continue;
+        }
+        ++recs;
+        memcpy(g, gpu[e->buf] + (e->aoff - buf->lo), sizeof(g));
+        memcpy(t, buf->cpu + (e->aoff - buf->lo), sizeof(t));
+        if (!g[0]) ++zero;
+        if (memcmp(g, t, 12)) ++gpu_written;
+        if (line >= buf->lo && line + 64 <= buf->lo + buf->size)
+        {
+            line_is_title = !memcmp(gpu[e->buf] + (line - buf->lo), buf->cpu + (line - buf->lo), 64);
+            if (prev_shadow[e->buf] && buf->shadow && line >= prev_lo[e->buf]
+                    && line + 64 <= prev_lo[e->buf] + prev_size[e->buf])
+                uploaded = !!memcmp(buf->shadow + (line - buf->lo), prev_shadow[e->buf] + (line - prev_lo[e->buf]), 64);
+        }
+        slot = (UINT32)((rec * 0x9e3779b97f4a7c15ull) >> 47) & (XS_EIPROBE_SLOTS - 1);
+        for (probes = 0; probes < 64; ++probes, slot = (slot + 1) & (XS_EIPROBE_SLOTS - 1))
+        {
+            /* a record that was not read for a while makes room */
+            if (!xs_eiprobe_table[slot].rec || xs_eiprobe_table[slot].rec == rec
+                    || xs_eiprobe_table[slot].frame + 64 < (UINT32)c->frame)
+            {
+                last = &xs_eiprobe_table[slot];
+                break;
+            }
+        }
+        if (!last) continue;
+        if (last->rec == rec && last->frame + 4 > (UINT32)c->frame && last->frame < (UINT32)c->frame
+                && !last->x != !g[0])
+        {
+            if (g[0]) ++on;
+            else
+            {
+                ++off;
+                if (uploaded == 1) ++off_uploaded;
+            }
+            if (logged++ < 48)
+                WARN("EI_FLIP f=%I64u kind=%u sh=%08x/%08x rec=%#I64x+%#I64x x %u -> %u (frame %u) gpu=%x,%x,%x,%x,%x,%x,%x,%x "
+                        "title=%x,%x,%x,%x,%x,%x,%x,%x line_uploaded=%d line_is_title=%d\n", c->frame, e->kind,
+                        (UINT32)(e->key >> 32), (UINT32)e->key, buf->va, e->aoff, last->x, g[0], last->frame,
+                        g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7],
+                        uploaded, line_is_title);
+        }
+        last->rec = rec;
+        last->x = g[0];
+        last->frame = (UINT32)c->frame;
+    }
+    WARN("EI_PROBE f=%I64u records=%u outside=%u zero=%u gpu_written=%u went_zero=%u (line uploaded %u) left_zero=%u "
+            "lines=%u uploaded=%u bufs=%u\n", c->frame, recs, out, zero, gpu_written, off, off_uploaded, on, lines,
+            lines_uploaded, c->nbufs);
+    for (b = 0; b < c->nbufs; ++b)
+    {
+        struct xs_eiprobe_buf *buf = &c->bufs[b];
+        UINT32 k, free_slot = XS_EIPROBE_BUFS;
+
+        if (gpu[b]) ID3D12Resource_Unmap(buf->readback, 0, NULL);
+        if (!buf->shadow) continue;
+        for (k = 0; k < XS_EIPROBE_BUFS; ++k)
+        {
+            if (xs_eiprobe_prev[k].shadow && xs_eiprobe_prev[k].va == buf->va) break;
+            if (!xs_eiprobe_prev[k].shadow && free_slot == XS_EIPROBE_BUFS) free_slot = k;
+        }
+        if (k == XS_EIPROBE_BUFS && (k = free_slot) == XS_EIPROBE_BUFS) continue;
+        HeapFree(GetProcessHeap(), 0, xs_eiprobe_prev[k].shadow);
+        xs_eiprobe_prev[k].va = buf->va;
+        xs_eiprobe_prev[k].lo = buf->lo;
+        xs_eiprobe_prev[k].size = buf->size;
+        xs_eiprobe_prev[k].shadow = buf->shadow;
+        buf->shadow = NULL;
+    }
+}
+
+void xs_eiprobe_present(struct xs_cmd_queue *q)
+{
+    struct xs_device *dev = q->dev;
+    UINT64 vas[XS_EIPROBE_BUFS];
+    struct xs_eiprobe_capture *c;
+    struct xs_eiprobe_ent *ents;
+    UINT32 count, nres, i, copies = 0;
+
+    while (xs_eiprobe_npending && ID3D12Fence_GetCompletedValue(xs_eiprobe_pending[0]->fence) >= 1)
+    {
+        xs_eiprobe_analyse(xs_eiprobe_pending[0]);
+        xs_eiprobe_free(xs_eiprobe_pending[0]);
+        memmove(&xs_eiprobe_pending[0], &xs_eiprobe_pending[1], --xs_eiprobe_npending * sizeof(xs_eiprobe_pending[0]));
+    }
+
+    AcquireSRWLockExclusive(&xs_eiprobe_lock);
+    ents = xs_eiprobe_ents;
+    count = xs_eiprobe_count;
+    nres = xs_eiprobe_nres;
+    memcpy(vas, xs_eiprobe_va, nres * sizeof(vas[0]));
+    xs_eiprobe_ents = NULL;
+    xs_eiprobe_count = xs_eiprobe_cap = xs_eiprobe_nres = 0;
+    ReleaseSRWLockExclusive(&xs_eiprobe_lock);
+
+    if (!count || dev->in_3d_world < 2 || !q->host_queue || xs_eiprobe_npending == XS_EIPROBE_PENDING
+            || !(c = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*c))))
+    {
+        HeapFree(GetProcessHeap(), 0, ents);
+        return;
+    }
+    c->frame = q->present_count;
+    c->ents = ents;
+    c->count = count;
+    c->nbufs = nres;
+    for (i = 0; i < nres; ++i)
+    {
+        c->bufs[i].va = vas[i];
+        c->bufs[i].lo = ~0ull;
+    }
+    for (i = 0; i < count; ++i)
+    {
+        struct xs_eiprobe_buf *buf = &c->bufs[ents[i].buf];
+        UINT64 lo = ents[i].aoff & ~63ull, hi = (ents[i].aoff + XS_EIPROBE_RECORD + 63) & ~63ull;
+
+        if (buf->lo == ~0ull)
+        {
+            buf->lo = lo;
+            buf->size = hi - lo;
+            continue;
+        }
+        /* keep the range bounded: records far from the first ones are counted as outside */
+        if (lo < buf->lo && buf->lo + buf->size - lo <= XS_EIPROBE_RANGE_MAX)
+        {
+            buf->size += buf->lo - lo;
+            buf->lo = lo;
+        }
+        if (hi > buf->lo + buf->size && hi - buf->lo <= XS_EIPROBE_RANGE_MAX) buf->size = hi - buf->lo;
+    }
+    if (FAILED(ID3D12Device2_CreateCommandAllocator(dev->host_dev, D3D12_COMMAND_LIST_TYPE_DIRECT,
+            &IID_ID3D12CommandAllocator, (void **)&c->alloc))
+            || FAILED(ID3D12Device2_CreateCommandList(dev->host_dev, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, c->alloc, NULL,
+            &IID_ID3D12GraphicsCommandList, (void **)&c->list))
+            || FAILED(ID3D12Device2_CreateFence(dev->host_dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence,
+            (void **)&c->fence)))
+    {
+        xs_eiprobe_free(c);
+        return;
+    }
+    for (i = 0; i < nres; ++i)
+    {
+        if (c->bufs[i].lo == ~0ull) continue;
+        c->bufs[i].cpu = HeapAlloc(GetProcessHeap(), 0, c->bufs[i].size);
+        c->bufs[i].shadow = HeapAlloc(GetProcessHeap(), 0, c->bufs[i].size);
+    }
+    /* A buffer is found again by its address. Its last release takes the device lock to leave the address index
+     * before it frees anything, so what the index returns is whole while the lock is held. Only the host buffer
+     * is kept beyond that, for the copy. */
+    xs_dev_lock_enter(&dev->lock);
+    for (i = 0; i < nres; ++i)
+    {
+        struct xs_eiprobe_buf *buf = &c->bufs[i];
+        volatile bool cpu_read = false, shadow_read = false;
+        D3D12_GPU_VIRTUAL_ADDRESS base;
+        struct xs_resource *res;
+        D3D12_RESOURCE_DESC hd;
+        UINT64 offset = 0;
+
+        if (buf->lo != ~0ull && (res = xs_va_lookup(dev, buf->va, &offset)) && !offset && res->xbox_va == buf->va
+                && res->host_res && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+                && buf->lo < res->desc.Width)
+        {
+            if (buf->size > res->desc.Width - buf->lo) buf->size = res->desc.Width - buf->lo;
+            hd = ID3D12Resource_GetDesc(res->host_res);
+            base = ID3D12Resource_GetGPUVirtualAddress(res->host_res);
+            buf->host_off = (res->host_va && base && res->host_va >= base) ? res->host_va - base : 0;
+            if (buf->host_off + buf->lo + buf->size <= hd.Width)
+            {
+                ID3D12Resource_AddRef(buf->host = res->host_res);
+                __TRY
+                {
+                    const BYTE *cpu = res->cpu_ptr, *shadow = res->uav_buf_shadow;
+
+                    if (buf->cpu && cpu)
+                    {
+                        memcpy(buf->cpu, cpu + buf->lo, buf->size);
+                        cpu_read = true;
+                    }
+                    if (buf->shadow && shadow)
+                    {
+                        memcpy(buf->shadow, shadow + buf->lo, buf->size);
+                        shadow_read = true;
+                    }
+                }
+                __EXCEPT_PAGE_FAULT
+                {
+                }
+                __ENDTRY
+            }
+        }
+        if (!cpu_read)
+        {
+            HeapFree(GetProcessHeap(), 0, buf->cpu);
+            buf->cpu = NULL;
+        }
+        if (!shadow_read)
+        {
+            HeapFree(GetProcessHeap(), 0, buf->shadow);
+            buf->shadow = NULL;
+        }
+    }
+    LeaveCriticalSection(&dev->lock);
+    for (i = 0; i < nres; ++i)
+    {
+        struct xs_eiprobe_buf *buf = &c->bufs[i];
+        D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1 };
+        D3D12_RESOURCE_DESC bd;
+
+        if (!buf->host) continue;
+        memset(&bd, 0, sizeof(bd));
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = buf->size;
+        bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1;
+        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(ID3D12Device2_CreateCommittedResource(dev->host_dev, &hp, D3D12_HEAP_FLAG_NONE, &bd,
+                D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void **)&buf->readback)))
+            buf->readback = NULL;
+    }
+    /* Queue the readbacks at the present, behind everything the frame has sent to this host queue. */
+    EnterCriticalSection(&dev->submit_lock);
+    for (i = 0; i < nres; ++i)
+    {
+        if (!c->bufs[i].readback) continue;
+        ID3D12GraphicsCommandList_CopyBufferRegion(c->list, c->bufs[i].readback, 0, c->bufs[i].host,
+                c->bufs[i].host_off + c->bufs[i].lo, c->bufs[i].size);
+        ++copies;
+    }
+    if (!copies || FAILED(ID3D12GraphicsCommandList_Close(c->list)))
+    {
+        LeaveCriticalSection(&dev->submit_lock);
+        xs_eiprobe_free(c);
+        return;
+    }
+    {
+        ID3D12CommandList *one = (ID3D12CommandList *)c->list;
+
+        ID3D12CommandQueue_ExecuteCommandLists(q->host_queue, 1, &one);
+        ID3D12CommandQueue_Signal(q->host_queue, c->fence, 1);
+    }
+    LeaveCriticalSection(&dev->submit_lock);
+    xs_eiprobe_pending[xs_eiprobe_npending++] = c;
+}
+#endif
+
 static void xs_frame_stat(struct xs_cmd_queue *pq)
 {
     static const char *const names[XS_FT_COUNT] = { "exec", "uploads", "fence_wait", "transient_wait", "present", "close", "draw", "sync_wait", "pso_wait", "pso_compile", "pso_host",
@@ -1942,6 +2947,7 @@ struct xs_held
     UINT64                      since_frame;
     UINT64                      enq_seq;
     UINT64                      stage_seq;
+    struct xs_stage_late       *late;        /* XS_STAGE_LATE: the mirror notes of the piece's ExecuteCommandLists */
     struct xs_resource         *present_src; /* XS_HELD_PRESENT: retained swapchain source */
     UINT32                      present_w, present_h;
     DXGI_FORMAT                 present_fmt;
@@ -2660,6 +3666,7 @@ static void xs_held_free(struct xs_device *dev, struct xs_held *h)
     if (h->host_fence) ID3D12Fence_Release(h->host_fence);
     if (h->guest_fence) IUnknown_Release((IUnknown *)h->guest_fence);
     if (h->present_src) IUnknown_Release((IUnknown *)h->present_src);
+    xs_stage_late_release(h->late);
     HeapFree(GetProcessHeap(), 0, h);
 }
 
@@ -2697,7 +3704,8 @@ static void xs_held_land_signal(struct xs_cmd_queue *q, const struct xs_held *h)
         xs_queue_defer_fence_gpu_va(q, h->guest_fence, h->fence_val);
 }
 
-static bool xs_cq_hold_unit(struct xs_cmd_queue *q, const struct xs_unit *u, bool deferred, UINT64 stage_seq)
+static bool xs_cq_hold_unit(struct xs_cmd_queue *q, const struct xs_unit *u, bool deferred, UINT64 stage_seq,
+        struct xs_stage_late *late)
 {
     struct xs_held *h = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*h) + u->wait_count * sizeof(*h->waits)
             + u->dw_count * sizeof(*h->dw) + u->rb_count * sizeof(*h->rb));
@@ -2705,6 +3713,8 @@ static bool xs_cq_hold_unit(struct xs_cmd_queue *q, const struct xs_unit *u, boo
     h->kind = XS_HELD_PART;
     h->deferred = deferred;
     h->stage_seq = stage_seq;
+    h->late = late;
+    xs_stage_late_addref(late);
     h->recording = u->recording;
     InterlockedIncrement(&h->recording->refcount);
     h->waits = (struct xs_gpu_wait *)(h + 1);
@@ -2804,6 +3814,18 @@ static ULONGLONG xs_effective_coalesce_ms(const struct xs_device *dev, ULONGLONG
         break;
     }
     return base_ms;
+}
+
+static int xs_sync_gated_mode(void)
+{
+    static int mode = -1;
+    if (mode < 0)
+    {
+        const char *option = XS_GETENV("XS_SYNC_GATED");
+        mode = option ? atoi(option) : 0;
+        if (mode < 0 || mode > 2) mode = 0;
+    }
+    return mode;
 }
 
 static void xs_cq_exec_present_from_sched(struct xs_cmd_queue *q, struct xs_held *h);
@@ -2924,7 +3946,7 @@ static void xs_sched_pump(struct xs_device *dev, int force_all, struct xs_cmd_qu
                 bool forced_present = force_all || (allow_force_present && eff_presenting && (q == eff_presenting
                         || h->since_frame + 1 < dev->dbg_present_count));
                 bool forced_age = !forced_present && now >= h->since_ms && now - h->since_ms >= max_ms;
-                bool batch_has_dw = false;
+                bool batch_has_dw = false, batch_has_waits = false;
 
                 if (h->kind == XS_HELD_PRESENT)
                 {
@@ -3020,6 +4042,7 @@ static void xs_sched_pump(struct xs_device *dev, int force_all, struct xs_cmd_qu
                     if (e->enq_seq > batch_max_seq) batch_max_seq = e->enq_seq;
                     if (e->stage_seq > batch_max_stage_seq) batch_max_stage_seq = e->stage_seq;
                     if (e->dw_count) batch_has_dw = true;
+                    if (e->wait_count) batch_has_waits = true;
                     plain = plain && !ordered;
                     ++n;
                 }
@@ -3031,8 +4054,12 @@ static void xs_sched_pump(struct xs_device *dev, int force_all, struct xs_cmd_qu
                     guest = (struct vkd3d_queue_fence_signal){tail_sig_node->host_fence, tail_sig_node->fence_val};
                     tail_signal = &guest;
                 }
-                /* Only reuse an earlier sync for pieces already enqueued before that sync started. */
-                if (batch_max_seq > synced_seq)
+                /* Only reuse an earlier sync for pieces already enqueued before that sync started.
+                 * XS_SYNC_GATED (debug, off): a piece that stood behind a wait reads title memory when the wait
+                 * lets it run, which may be long after the sync that covered its hand-over; 1 makes a sync of its
+                 * own for every batch with such a piece, 2 for every batch. */
+                if (batch_max_seq > synced_seq || xs_sync_gated_mode() >= 2
+                        || (xs_sync_gated_mode() == 1 && batch_has_waits))
                 {
                     synced = 0;
                     watch_queue = NULL;
@@ -3046,6 +4073,28 @@ static void xs_sched_pump(struct xs_device *dev, int force_all, struct xs_cmd_qu
                 q->submitting = true;
                 LeaveCriticalSection(&dev->sched_lock);
 
+                if (xs_stage_late_mode())
+                {
+                    /* the pieces of one ExecuteCommandLists call share their notes and stand in a row */
+                    struct xs_stage_late *lates[16];
+                    UINT32 n_lates = 0, late_waits = 0;
+                    UINT64 late_seq;
+
+                    for (i = 0; i < n; ++i)
+                    {
+                        late_waits += popped[i]->wait_count;
+                        if (!popped[i]->late || (n_lates && lates[n_lates - 1] == popped[i]->late)) continue;
+                        if (n_lates == ARRAY_SIZE(lates))
+                        {
+                            late_seq = xs_stage_late_sync(dev, lates, n_lates, (UINT)q->m_Type, late_waits);
+                            if (late_seq > batch_max_stage_seq) batch_max_stage_seq = late_seq;
+                            n_lates = 0;
+                        }
+                        lates[n_lates++] = popped[i]->late;
+                    }
+                    late_seq = xs_stage_late_sync(dev, lates, n_lates, (UINT)q->m_Type, late_waits);
+                    if (late_seq > batch_max_stage_seq) batch_max_stage_seq = late_seq;
+                }
                 reuse_ok = xs_cq_submit_units_ex(q, run, n, sync, n > STACK_UNITS ? STACK_UNITS : 0, tail_signal, batch_max_stage_seq);
                 for (i = 0; i < n; ++i) xs_held_free(dev, popped[i]);
 
@@ -3408,7 +4457,8 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
 }
 
 /* ExecuteCommandLists with the queue order of "Queue order" above. */
-static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd_list *const *lists, UINT64 stage_seq)
+static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd_list *const *lists, UINT64 stage_seq,
+        struct xs_stage_late *late)
 {
     struct xs_device *dev = q->dev;
     struct xs_unit stack_units[64], *units = stack_units;
@@ -3522,7 +4572,7 @@ static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd
     for (i = k; i < n; ++i)
     {
         if (!units[i].recording) continue;
-        if (!xs_cq_hold_unit(q, &units[i], defer, stage_seq))
+        if (!xs_cq_hold_unit(q, &units[i], defer, stage_seq, late))
         {
             hold_failed = true;
             break;
@@ -3584,7 +4634,16 @@ static void WINAPI xs_cq_ExecuteCommandLists(struct xs_cmd_queue *q, UINT count,
     if (q->dev && lists) xs_cl_resync_tables(q->dev, lists, count);
     if (q->dev && lists) xs_stage_refresh_snapshots(q->dev, lists, count);
     if (q->dev && lists) stage_seq = xs_stage_sync_lists(q->dev, lists, count);
-    xs_cq_exec_ordered(q, count, lists, stage_seq);
+    if (q->dev && lists && xs_drawsig_enabled()) xs_drawsig_submit(lists, count);
+    if (q->dev && lists && xs_eiprobe_enabled()) xs_eiprobe_submit(lists, count);
+    if (q->dev && lists && xs_stage_late_mode())
+    {
+        struct xs_stage_late *late = xs_stage_late_capture(q->dev, lists, count);
+
+        xs_cq_exec_ordered(q, count, lists, stage_seq, late);
+        xs_stage_late_release(late);
+    }
+    else xs_cq_exec_ordered(q, count, lists, stage_seq, NULL);
     if (q->dev)
     {
         UINT qt = (UINT)q->m_Type <= 3u ? (UINT)q->m_Type : 1u;
@@ -3878,15 +4937,15 @@ static HRESULT WINAPI xs_cq_ClearPageMappingsX(struct xs_cmd_queue *q, UINT64 d,
  * in every run): XS_DUMP_TARGETS=+3,+60,1900. */
 static bool xs_dump_frame_wanted(struct xs_device *dev, UINT64 frame)
 {
-    static UINT64 frames[32], first_3d;
-    static bool rel[32];
+    static UINT64 frames[256], first_3d;
+    static bool rel[ARRAY_SIZE(frames)];
     static int n = -1;
     int i;
     if (n < 0)
     {
         const char *e = XS_GETENV("XS_DUMP_TARGETS");
         n = 0;
-        while (e && *e && n < 32)
+        while (e && *e && n < ARRAY_SIZE(frames))
         {
             char *end;
             UINT64 v;
@@ -3943,7 +5002,8 @@ void xs_dump_note_target(struct xs_device *dev, struct xs_resource *res, char ki
         return;
     }
     for (i = 0; i < dev->dump_count; ++i) if (dev->dump_set[i] == res) break;
-    if (i < dev->dump_count && kind == 'I') dev->dump_kind[i] = kind;
+    if (i < dev->dump_count && (kind == 'I' || kind == 'H' || (kind == 'P' && XS_GETENV("XS_DUMP_COLOR_TAPS"))))
+        dev->dump_kind[i] = kind;
     if (i == dev->dump_count && i < (LONG)ARRAY_SIZE(dev->dump_set))
     {
         IUnknown_AddRef((IUnknown *)res);
@@ -3965,9 +5025,28 @@ static void xs_dump_targets(struct xs_cmd_queue *q)
     ID3D12Fence *fence = NULL;
     HANDLE ev;
     const char *dir = XS_GETENV("XS_DUMP_DIR");
+    const char *region = XS_GETENV("XS_DUMP_RT_BOX");
+    const char *present_region = XS_GETENV("XS_DUMP_PRESENT_BOX");
+    bool color_taps = !!XS_GETENV("XS_DUMP_COLOR_TAPS");
+    D3D12_BOX box = {0}, present_box = {0};
     LONG i, n = dev->dump_count, k = 0, written = 0;
+    char trailing;
 
     if (n <= 0 || !q->host_queue) return;
+    if (present_region)
+    {
+        if (sscanf(present_region, "%u,%u,%u,%u%c", &present_box.left, &present_box.top,
+                &present_box.right, &present_box.bottom, &trailing) != 4
+                || present_box.right <= present_box.left || present_box.bottom <= present_box.top) return;
+        present_box.back = 1;
+    }
+    if (region)
+    {
+        if (sscanf(region, "%u,%u,%u,%u%c", &box.left, &box.top, &box.right, &box.bottom, &trailing) != 4
+                || box.right <= box.left || box.bottom <= box.top)
+            return;
+        box.back = 1;
+    }
     if (!(it = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, n * sizeof(*it)))) return;
     if (FAILED(ID3D12Device2_CreateCommandAllocator(dev->host_dev, D3D12_COMMAND_LIST_TYPE_DIRECT,
             &IID_ID3D12CommandAllocator, (void **)&alloc))
@@ -3987,10 +5066,63 @@ static void xs_dump_targets(struct xs_cmd_queue *q)
         D3D12_RESOURCE_BARRIER b;
         struct item *t = &it[k];
         UINT64 rowsize = 0;
+        D3D12_BOX center;
+        const D3D12_BOX *crop = dev->dump_kind[i] == 'P' && present_region ? &present_box : region ? &box : NULL;
         if (!res || !res->host_res) continue;
         hd = ID3D12Resource_GetDesc(res->host_res);
         if (hd.SampleDesc.Count > 1) continue;
-        if (XS_GETENV("XS_DUMP_MESH_IDS") && dev->dump_kind[i] != 'R') continue;
+        if (color_taps)
+        {
+            if (hd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || hd.DepthOrArraySize != 1
+                    || hd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+                continue;
+            switch (hd.Format)
+            {
+                case DXGI_FORMAT_R32G32B32A32_FLOAT:
+                case DXGI_FORMAT_R16G16B16A16_FLOAT:
+                case DXGI_FORMAT_R32G32_FLOAT:
+                case DXGI_FORMAT_R10G10B10A2_UNORM:
+                case DXGI_FORMAT_R11G11B10_FLOAT:
+                case DXGI_FORMAT_R8G8B8A8_UNORM:
+                case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+                case DXGI_FORMAT_R16G16_FLOAT:
+                case DXGI_FORMAT_R32_FLOAT:
+                case DXGI_FORMAT_R16_FLOAT:
+                case DXGI_FORMAT_R8_UNORM:
+                case DXGI_FORMAT_B8G8R8A8_UNORM:
+                    break;
+                default: continue;
+            }
+            center.left = (hd.Width - min(hd.Width, 128)) / 2;
+            center.top = (hd.Height - min(hd.Height, 80)) / 2;
+            center.right = center.left + min(hd.Width, 128);
+            center.bottom = center.top + min(hd.Height, 80);
+            center.front = 0;
+            center.back = 1;
+            if (XS_GETENV("XS_DUMP_BLOOM_CHAIN") && (dev->dump_kind[i] == 'H'
+                    || (hd.Width <= 1280 && hd.Height <= 720 && hd.Format == DXGI_FORMAT_R11G11B10_FLOAT)))
+            {
+                center.left = center.top = 0;
+                center.right = hd.Width;
+                center.bottom = hd.Height;
+            }
+            crop = &center;
+        }
+        if (XS_GETENV("XS_DUMP_MESH_IDS") && dev->dump_kind[i] != 'R' && crop != &present_box) continue;
+        /* Crop color attachments in native target coordinates; leave depth/stencil and
+         * block-compressed inputs out of this diagnostic. Only subresource zero is read. */
+        if (crop)
+        {
+            if ((!color_taps && dev->dump_kind[i] != 'R' && crop != &present_box) || hd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    || (!color_taps && crop != &present_box && !(hd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))
+                    || (hd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+                    || crop->right > hd.Width || crop->bottom > hd.Height)
+                continue;
+            hd.Width = crop->right - crop->left;
+            hd.Height = crop->bottom - crop->top;
+            hd.MipLevels = hd.DepthOrArraySize = 1;
+            hd.Alignment = 0;
+        }
         if (res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
         {
             /* the title's buffer may be a slice of a pooled host buffer: host_va tells where */
@@ -4006,6 +5138,8 @@ static void xs_dump_targets(struct xs_cmd_queue *q)
         }
         else
             ID3D12Device2_GetCopyableFootprints(dev->host_dev, &hd, 0, 1, 0, &t->fp, &t->rows, &rowsize, &t->total);
+        if (crop && t->total != ~(UINT64)0)
+            t->total = (UINT64)t->fp.Footprint.RowPitch * t->rows;
         if (!t->total || t->total > (512ull << 20)) continue;
         memset(&bd, 0, sizeof(bd));
         bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -4040,7 +5174,7 @@ static void xs_dump_targets(struct xs_cmd_queue *q)
         dloc.PlacedFootprint = t->fp;
         sloc.pResource = res->host_res;
         sloc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        ID3D12GraphicsCommandList_CopyTextureRegion(cl, &dloc, 0, 0, 0, &sloc, NULL);
+        ID3D12GraphicsCommandList_CopyTextureRegion(cl, &dloc, 0, 0, 0, &sloc, crop);
         b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
         b.Transition.StateAfter = t->st;
         if (t->st != D3D12_RESOURCE_STATE_COPY_SOURCE) ID3D12GraphicsCommandList_ResourceBarrier(cl, 1, &b);
@@ -4798,6 +5932,12 @@ static HRESULT WINAPI xs_cq_PresentX(struct xs_cmd_queue *q, UINT plane_count,
     if (q->dev) xs_desc_publish_pending_textures(q->dev);
     xs_ft_add(XS_FT_PRESENT, ft0);
     xs_frame_stat(q);
+    if (q->dev)
+    {
+        xs_stage_late_frame(q->dev, q->present_count);
+        if (xs_drawsig_enabled()) xs_drawsig_present(q->dev, q->present_count);
+        if (xs_eiprobe_enabled()) xs_eiprobe_present(q);
+    }
     if (q->dev && q->dev->in_3d_world >= 2 && (q->present_count % 100) == 0)
     {
         LONG held = __atomic_load_n(&q->dev->pending_tex_held_stat, __ATOMIC_RELAXED);

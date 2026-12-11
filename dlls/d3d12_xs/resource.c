@@ -2884,6 +2884,273 @@ UINT64 xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lis
 }
 /* [stage-shared-end] */
 
+/* ---- Late writes (XS_STAGE_LATE, off by default) ---------------------------------------------------------------
+ * Mirror slots and snapshots are brought up to date when the title hands a list over, but the scheduler may hold
+ * the list after that: behind a wait the title recorded, or for the coalescing window. The console GPU reads the
+ * memory when the list runs, so what the title writes in between still belongs to the list. The notes of the lists
+ * of one ExecuteCommandLists call are kept with the held pieces (they do not survive the title's Reset of the
+ * list) and looked at again when the pieces reach the host queue.
+ * XS_STAGE_LATE=1 counts the slots and snapshots whose title memory changed in between (STAGE_LATE lines) and
+ * changes nothing; =2 also brings them up to date again in front of the submission. */
+struct xs_stage_late
+{
+    LONG                refcount;
+    UINT32              sref_count, stg_count;
+    ULONGLONG           tick;
+    struct xs_stg_rec  *stg;
+    struct xs_stage_ref sref[1];
+};
+
+static struct
+{
+    LONG   checks, slots, changed, snaps, snap_changed, max_age, detail;
+    LONG64 bytes;
+} xs_stage_late_stats;
+
+int xs_stage_late_mode(void)
+{
+    static int mode = -1;
+    if (mode < 0)
+    {
+        const char *option = XS_GETENV("XS_STAGE_LATE");
+        mode = option ? atoi(option) : 0;
+        if (mode < 0 || mode > 2) mode = 0;
+    }
+    return mode;
+}
+
+struct xs_stage_late *xs_stage_late_capture(struct xs_device *dev, struct xs_cmd_list *const *lists, UINT count)
+{
+    struct xs_stage_late *late;
+    UINT32 nsref = 0, nstg = 0, j;
+    UINT i;
+
+    if (!dev || !lists) return NULL;
+    for (i = 0; i < count; ++i)
+    {
+        if (!lists[i]) continue;
+        nsref += lists[i]->sref_count;
+        nstg += lists[i]->stg_count;
+    }
+    if (!nsref && !nstg) return NULL;
+    if (!(late = HeapAlloc(GetProcessHeap(), 0, sizeof(*late) + nsref * sizeof(*late->sref) + nstg * sizeof(*late->stg))))
+        return NULL;
+    late->refcount = 1;
+    late->tick = GetTickCount64();
+    late->sref_count = late->stg_count = 0;
+    late->stg = (struct xs_stg_rec *)(late->sref + nsref + 1);
+    for (i = 0; i < count; ++i)
+    {
+        const struct xs_cmd_list *cl = lists[i];
+
+        if (!cl) continue;
+        if (cl->sref_count)
+        {
+            memcpy(late->sref + late->sref_count, cl->sref, cl->sref_count * sizeof(*late->sref));
+            late->sref_count += cl->sref_count;
+        }
+        for (j = 0; j < cl->stg_count; ++j)
+        {
+            struct xs_stg_rec *r = &late->stg[late->stg_count];
+            struct xs_h128 h;
+
+            *r = cl->stg[j];
+            /* the hand-over may have refreshed the snapshot: what counts is the memory as it is now */
+            if (r->quarter >= 4 || !r->size || !xs_hash128_guarded(NULL, r->src, r->size, &h)) continue;
+            h = xs_stage_snapshot_key(h, r->size, r->copy_sz);
+            r->hash_lo = h.lo;
+            r->hash_hi = h.hi;
+            ++late->stg_count;
+        }
+    }
+    return late;
+}
+
+void xs_stage_late_addref(struct xs_stage_late *late)
+{
+    if (late) InterlockedIncrement(&late->refcount);
+}
+
+void xs_stage_late_release(struct xs_stage_late *late)
+{
+    if (late && !InterlockedDecrement(&late->refcount)) HeapFree(GetProcessHeap(), 0, late);
+}
+
+/* The pieces these notes belong to reach the host queue now. Returns the sequence of the copies queued for them
+ * (0: none), which the submission's upload list must flush in front of the pieces. dev->submit_lock is held. */
+UINT64 xs_stage_late_sync(struct xs_device *dev, struct xs_stage_late *const *lates, UINT count, UINT queue_type,
+        UINT32 waits)
+{
+    const bool resync = xs_stage_late_mode() >= 2;
+    struct xs_stage_sync_stats stats = {0};
+    UINT64 safe_epoch, pass_epoch, sync_seq = 0, bytes = 0, first_va = 0;
+    UINT32 slots = 0, changed = 0, snaps = 0, snap_changed = 0, first_size = 0, j;
+    ULONGLONG now = GetTickCount64(), age = 0;
+    LONG serial;
+    UINT i;
+
+    if (!dev || !lates || !count) return 0;
+    /* What is written here must land after everything already on the host queues and in front of these pieces:
+     * an ordered copy for every slot, whatever the epoch estimate of the hand-over says about lists in flight. */
+    safe_epoch = 0;
+    pass_epoch = (UINT64)__atomic_load_n(&dev->submit_epoch, __ATOMIC_RELAXED) + 1u;
+    serial = InterlockedIncrement(&dev->stage_sync_serial);
+    if (!serial) serial = InterlockedIncrement(&dev->stage_sync_serial);
+    for (i = 0; i < count; ++i)
+    {
+        struct xs_stage_late *late = lates[i];
+
+        if (!late) continue;
+        if (now > late->tick && now - late->tick > age) age = now - late->tick;
+        for (j = 0; j < late->sref_count; )
+        {
+            struct xs_stage_view views[XS_STAGE_SYNC_BATCH];
+            struct xs_stage_read reads[XS_STAGE_SYNC_BATCH];
+            UINT32 index[XS_STAGE_SYNC_BATCH], used = 0, quarters = 0;
+            UINT64 pending, same = 0, unproved = 0, late_mask;
+            bool compared;
+
+            xs_stage_lock(dev);
+            for (; j < late->sref_count && used < ARRAY_SIZE(views); ++j)
+            {
+                const struct xs_stage_ref *r = &late->sref[j];
+                UINT32 e = r->ent;
+                struct xs_stage_ent *s = &dev->stage_ents[e];
+
+                if (!r->key_va) continue; /* reported before */
+                if (s->key_va != r->key_va || s->src != r->src || s->size != r->size
+                        || s->ring_off != r->ring_off || s->q_gen != r->q_gen)
+                {
+                    e = xs_stage_find_locked(dev, r->key_va, r->src, r->size);
+                    s = e ? &dev->stage_ents[e] : NULL;
+                }
+                if (!s || s->sync_serial == serial) continue;
+                s->sync_serial = serial;
+                index[used] = j;
+                xs_stage_view_locked(s, e, &views[used++]);
+                if (resync)
+                {
+                    quarters |= 1u << s->quarter;
+                    s->sync_epoch = pass_epoch;
+                }
+            }
+            if (quarters) xs_transient_touch_mask(dev, quarters);
+            xs_stage_unlock(dev);
+            if (!used) continue;
+            slots += used;
+            pending = UINT64_MAX >> (64u - used);
+            compared = xs_stage_compare_views(views, pending, reads, &same, &unproved);
+            if (!compared)
+            {
+                UINT32 k;
+
+                for (k = 0; k < used; ++k)
+                    if (!xs_read_epoch_current(&views[k].read_epoch)) unproved |= (UINT64)1 << k;
+            }
+            if (unproved)
+            {
+                xs_stage_query_layout(dev, views, unproved);
+                if (compared) compared = xs_stage_compare_views(views, unproved, reads, &same, NULL);
+            }
+            if (!compared)
+            {
+                /* a fault says nothing about the bytes: leave the window to the next hand-over unless asked to sync */
+                if (resync) xs_stage_publish_views(dev, views, NULL, pending, safe_epoch,
+                        sync_seq ? sync_seq : (sync_seq = (UINT64)__atomic_add_fetch(&dev->stage_gpu_copy_seq, 1,
+                        __ATOMIC_ACQ_REL)), &stats);
+                continue;
+            }
+            for (late_mask = pending & ~same; late_mask; late_mask &= late_mask - 1)
+            {
+                UINT32 k = __builtin_ctzll(late_mask);
+
+                /* a slot that never had its contents hashed, or whose memory is not there, proves nothing */
+                if (!views[k].hashed || !reads[k].avail || reads[k].avail == ~0ull) continue;
+                ++changed;
+                bytes += views[k].size;
+                if (!first_va)
+                {
+                    first_va = views[k].key_va;
+                    first_size = views[k].size;
+                }
+                late->sref[index[k]].key_va = 0;
+            }
+            if (resync && (pending & ~same))
+            {
+                if (!sync_seq)
+                    sync_seq = (UINT64)__atomic_add_fetch(&dev->stage_gpu_copy_seq, 1, __ATOMIC_ACQ_REL);
+                xs_stage_publish_views(dev, views, reads, pending & ~same, safe_epoch, sync_seq, &stats);
+            }
+        }
+        for (j = 0; j < late->stg_count; ++j)
+        {
+            struct xs_stg_rec *r = &late->stg[j];
+            struct xs_h128 h;
+
+            if (!r->size || dev->transient_q_gen[r->quarter] != r->q_gen) continue;
+            ++snaps;
+            if (!xs_hash128_guarded(NULL, r->src, r->size, &h)) continue;
+            h = xs_stage_snapshot_key(h, r->size, r->copy_sz);
+            if (h.lo == r->hash_lo && h.hi == r->hash_hi) continue;
+            ++snap_changed;
+            bytes += r->size;
+            if (!first_va)
+            {
+                first_va = r->key_va;
+                first_size = r->size;
+            }
+            r->hash_lo = h.lo;
+            r->hash_hi = h.hi;
+            if (!resync || !dev->transient_ptr) continue;
+            xs_stage_lock(dev);
+            if (dev->transient_q_gen[r->quarter] == r->q_gen
+                    && xs_stage_copy_guarded(dev->transient_ptr + r->ring_off, r->src, r->size))
+                xs_transient_touch(dev, r->quarter);
+            xs_stage_unlock(dev);
+        }
+    }
+    if (resync) xs_stage_add_sync_stats(dev, &stats);
+    InterlockedIncrement(&xs_stage_late_stats.checks);
+    InterlockedExchangeAdd(&xs_stage_late_stats.slots, (LONG)slots);
+    InterlockedExchangeAdd(&xs_stage_late_stats.snaps, (LONG)snaps);
+    if (changed || snap_changed)
+    {
+        LONG seen;
+
+        InterlockedExchangeAdd(&xs_stage_late_stats.changed, (LONG)changed);
+        InterlockedExchangeAdd(&xs_stage_late_stats.snap_changed, (LONG)snap_changed);
+        __atomic_fetch_add(&xs_stage_late_stats.bytes, (LONG64)bytes, __ATOMIC_RELAXED);
+        do seen = ReadAcquire(&xs_stage_late_stats.max_age);
+        while ((LONG)age > seen && InterlockedCompareExchange(&xs_stage_late_stats.max_age, (LONG)age, seen) != seen);
+        if (InterlockedIncrement(&xs_stage_late_stats.detail) <= 12)
+            WARN("STAGE_LATE_D f=%I64u queue type %u waits=%u held %I64u ms: slots %u snapshots %u changed"
+                    " (%I64u bytes), first %#I64x+%#x%s\n", dev->dbg_present_count, queue_type, waits, age,
+                    changed, snap_changed, bytes, first_va, first_size, resync ? ", synced" : "");
+    }
+    return sync_seq;
+}
+
+/* One line per frame, at the present. */
+void xs_stage_late_frame(struct xs_device *dev, UINT64 frame)
+{
+    LONG checks, slots, changed, snaps, snap_changed, max_age;
+    LONG64 bytes;
+
+    if (!xs_stage_late_mode()) return;
+    checks = InterlockedExchange(&xs_stage_late_stats.checks, 0);
+    slots = InterlockedExchange(&xs_stage_late_stats.slots, 0);
+    changed = InterlockedExchange(&xs_stage_late_stats.changed, 0);
+    snaps = InterlockedExchange(&xs_stage_late_stats.snaps, 0);
+    snap_changed = InterlockedExchange(&xs_stage_late_stats.snap_changed, 0);
+    max_age = InterlockedExchange(&xs_stage_late_stats.max_age, 0);
+    bytes = __atomic_exchange_n(&xs_stage_late_stats.bytes, 0, __ATOMIC_RELAXED);
+    InterlockedExchange(&xs_stage_late_stats.detail, 0);
+    if (dev && dev->in_3d_world >= 2)
+        WARN("STAGE_LATE f=%I64u mode=%d checks=%ld slots=%ld changed=%ld snapshots=%ld changed=%ld bytes=%I64d"
+                " max_held=%ld ms\n", frame, xs_stage_late_mode(), (long)checks, (long)slots, (long)changed,
+                (long)snaps, (long)snap_changed, bytes, (long)max_age);
+}
+
 
 /* Raw title memory used by GPU address without a resource object (root SRV/UAV straight at an XMem VA, as Scarlett
  * titles do): snapshotting it into the transient ring loses GPU writes (a compute pass writing counts that a later
@@ -3349,6 +3616,54 @@ struct xs_watch_scatter
     VkBufferCopy regions[XS_WATCH_SCATTER_REGIONS];
 };
 
+bool xs_record_linear_upload(struct xs_cmd_list *cl, ID3D12Resource *source, UINT offset,
+        struct xs_resource *target, UINT size)
+{
+    static const D3D12_ROOT_PARAMETER parameters[] =
+    {
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants.Num32BitValues = 1},
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV},
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV},
+    };
+    const D3D12_ROOT_SIGNATURE_DESC root = {.NumParameters = ARRAY_SIZE(parameters), .pParameters = parameters};
+    struct vkd3d_raw_buffer_range views[] =
+    {
+        {source, offset, (UINT64)size + VKD3D_DEFERRED_COPY_HEADER_SIZE},
+        {target->host_res, 0, target->desc.Width & ~(UINT64)3},
+    };
+    struct xs_device *dev = cl->dev;
+    HMODULE backend = GetModuleHandleW(L"wined3d.dll");
+    xs_dispatch_buffer_upload_fn dispatch;
+
+    if (!backend || !(dispatch = (void *)GetProcAddress(backend, "vkd3d_dispatch_linear_buffer_upload")))
+        return false;
+    if (!__atomic_load_n(&dev->linear_upload_attempted, __ATOMIC_ACQUIRE))
+    {
+        xs_dev_lock_enter(&dev->lock);
+        if (!dev->linear_upload_attempted)
+        {
+            HRESULT (CDECL *create_root)(ID3D12Device *, const D3D12_ROOT_SIGNATURE_DESC *, ID3D12RootSignature **);
+            struct xs_spirv_result shader;
+
+            create_root = (void *)GetProcAddress(backend, "vkd3d_create_compute_root_signature");
+            if (create_root && SUCCEEDED(create_root(dev->host_dev0, &root, &dev->linear_upload_root))
+                    && xs_spirv_build_linear_upload_cs(&shader))
+            {
+                D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {.pRootSignature = dev->linear_upload_root,
+                        .CS = {shader.words, shader.word_count * sizeof(*shader.words)}};
+                ID3D12Device2_CreateComputePipelineState(dev->host_dev, &desc, &IID_ID3D12PipelineState,
+                        (void **)&dev->linear_upload_pso);
+                HeapFree(GetProcessHeap(), 0, shader.words);
+            }
+            __atomic_store_n(&dev->linear_upload_attempted, true, __ATOMIC_RELEASE);
+        }
+        LeaveCriticalSection(&dev->lock);
+    }
+    return dev->linear_upload_pso && xs_cmd_alloc_keep_indirect_source(cl->alloc, target)
+            && SUCCEEDED(dispatch((ID3D12GraphicsCommandList *)cl->host_cl,
+                    dev->linear_upload_root, dev->linear_upload_pso, size / 4, views));
+}
+
 static ID3D12PipelineState *xs_create_watch_scatter_pipeline(struct xs_device *dev, ID3D12RootSignature *root,
         bool vector, bool pairs)
 {
@@ -3563,6 +3878,8 @@ void xs_device_destroy_uploads(struct xs_device *dev)
 {
     struct xs_upload_chunk *batch;
 
+    if (dev->linear_upload_pso) ID3D12PipelineState_Release(dev->linear_upload_pso);
+    if (dev->linear_upload_root) ID3D12RootSignature_Release(dev->linear_upload_root);
     if (dev->watch_scatter)
     {
         ID3D12PipelineState_Release(dev->watch_scatter->pipeline);

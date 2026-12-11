@@ -838,11 +838,27 @@ bool xs_shader_compile_stage_ex(const void *bytecode, SIZE_T size, enum xs_hw_st
     return xs_shader_compile_stage_info(bytecode, size, stage, rs, a8_rt_mask, NULL, spirv_out, spirv_size_out, NULL);
 }
 
-static UINT32 xs_compute_shader_env_flags(void)
+static UINT32 xs_compute_shader_flags(const void *bytecode, SIZE_T size, const struct xs_root_sig *rs)
 {
+    static const BYTE meter_digest[32] =
+    {
+        0xbc,0xb9,0xb3,0x0a,0x6f,0x74,0xd5,0xaf,0x48,0x04,0xf3,0x73,0x95,0xd1,0xf3,0x09,
+        0x80,0xeb,0x95,0x97,0xe8,0x9e,0x9d,0x15,0x4a,0xcb,0x41,0x15,0x98,0x05,0x3c,0x5a,
+    };
     const char *guard = getenv("XS_BUFFER_EXEC_GUARD");
+    UINT32 flags = !guard || strcmp(guard, "0") ? XS_SHADER_BUFFER_EXEC_GUARD : 0;
 
-    return !guard || strcmp(guard, "0") ? XS_SHADER_BUFFER_EXEC_GUARD : 0;
+    /* With DLSS-G active on the RTX 4090, the histogram reduction returns
+     * zero in both its exposure image and readback buffer. Keeping Coherent
+     * on its heap SSBO alone restores both outputs. Key this variant separately
+     * so other shaders and the non-interpolated path can reuse their caches. */
+    if (size == 3068 && rs && rs->blob_hash == UINT64_C(0x6ea7c688d1520842) && xs_dlssg_is_active(rs->dev))
+    {
+        BYTE digest[32];
+        xs_sha256(bytecode, size, digest);
+        if (!memcmp(digest, meter_digest, sizeof(digest))) flags |= XS_SHADER_COHERENT_HEAP_SSBO_UAV;
+    }
+    return flags;
 }
 
 bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_stage stage,
@@ -877,7 +893,7 @@ bool xs_shader_compile_stage_info(const void *bytecode, SIZE_T size, enum xs_hw_
     if (rs && rs->dev && xs_host_has_image_atomic64(rs->dev->host_dev))
         a8_rt_mask |= XS_SHADER_IMAGE_ATOMIC64;
     if (stage == XS_STAGE_CS)
-        a8_rt_mask |= xs_compute_shader_env_flags();
+        a8_rt_mask |= xs_compute_shader_flags(bytecode, size, rs);
 
     ensure_cache_init();
     compute_shader_key(bytecode, size, stage, rs, a8_rt_mask, &h0, &h1);
@@ -1049,7 +1065,7 @@ bool xs_shader_compile_compute_batch(const void *bytecode, SIZE_T size, const st
     if (!xs_dxbc_parse_fssm(bytecode, size, XS_STAGE_CS, &program)) return false;
     xyz = !!(program.cs_rsrc2 & XS_COMPUTE_GROUP_ID_YZ);
     if (xyz_out) *xyz_out = xyz;
-    flags |= xs_compute_shader_env_flags();
+    flags |= xs_compute_shader_flags(bytecode, size, rs);
 
     /* A file open can cost more than translating a small batch shader. */
     reuse = size >= 2048 && !xs_shader_report_mode() && !xs_shader_strict_mode()

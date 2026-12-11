@@ -14,6 +14,7 @@
  * out-of-line CBV API and CPU submit. --distinct writes each slot once.
  * --copy-records uses CopyDescriptorsSimple with inline CBV sources. */
 #include "d3d12_xs_private.h"
+#include "winternl.h"
 #include "ntstatus.h"
 #include "wine/gameos_memory.h"
 
@@ -1963,6 +1964,18 @@ int main(int argc, char **argv)
         if (submit(queue, list, fence, done, 5)) return 2;
         EXPECT(heap->entries[0].staged_host_va == first->host_va);
         EXPECT(heap->entries[1].staged_host_va == first->host_va + 256);
+        {
+            UINT32 raw[8] = {(UINT32)va, (UINT32)(va >> 32), 64, 1};
+            void *dst = (void *)handle(heap, PAGE_SLOTS + 1).ptr;
+
+            /* A guest slot can temporarily hold a raw V# between copies of the same texture. */
+            memcpy(dst, raw, sizeof(raw));
+            if (submit(queue, list, fence, done, 6)) return 2;
+            EXPECT(heap->entries[PAGE_SLOTS + 1].kind == XS_DESC_CBV && heap->entries[PAGE_SLOTS + 1].gpu_va == va);
+            memcpy(dst, token, sizeof(token));
+            if (submit(queue, list, fence, done, 7)) return 2;
+            EXPECT(heap->entries[PAGE_SLOTS + 1].kind == XS_DESC_SRV);
+        }
         puts("watched descriptors followed byte restoration, clearing and backing replacement");
     }
 

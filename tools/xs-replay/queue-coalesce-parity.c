@@ -206,7 +206,7 @@ static int time_recording(HMODULE dll, struct xs_cmd_queue *queue, struct xs_cmd
     printf("%u fresh recordings with checked readbacks, recording %.3f ms, CPU submit %.3f ms\n", (unsigned int)PASSES,
             1000.0 * recording_ticks / frequency.QuadPart, 1000.0 * submit_ticks / frequency.QuadPart);
     if (label) printf("%u CPU labels completed, %llu separate label fence signals\n",
-            (unsigned int)(WARMUP + PASSES), (unsigned long long)queue->dw_val);
+            (unsigned int)(WARMUP + PASSES), (unsigned long long)(queue->dw ? queue->dw->val : 0));
     if (placed)
     {
         printf("%llu separate upload fence signals\n", (unsigned long long)queue->upload_fence_val);

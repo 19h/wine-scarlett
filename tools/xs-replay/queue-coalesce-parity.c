@@ -23,6 +23,8 @@ typedef HRESULT (WINAPI *placed_fn)(void *, UINT64, const D3D12_RESOURCE_DESC *,
         const D3D12_CLEAR_VALUE *, REFIID, void **);
 typedef HRESULT (WINAPI *fence_fn)(void *, UINT64, D3D12_FENCE_FLAGS, REFIID, void **);
 typedef HRESULT (WINAPI *order_fn)(void *, void *, UINT64);
+typedef HRESULT (WINAPI *multi_fn)(void *, ID3D12Fence *const *, const UINT64 *, UINT,
+        D3D12_MULTIPLE_FENCE_WAIT_FLAGS, HANDLE);
 typedef HRESULT (WINAPI *close_fn)(void *);
 typedef HRESULT (WINAPI *reset_fn)(void *, void *, void *);
 typedef void (WINAPI *submit_fn)(void *, UINT, void **);
@@ -389,6 +391,43 @@ static int release_pending(HMODULE dll, struct xs_device *device, struct xs_cmd_
     return 0;
 }
 
+static int fence_set(HMODULE dll, struct xs_device *device)
+{
+    multi_fn wait = METHOD(device, 84, multi_fn);
+    ID3D12Fence *fences[17];
+    UINT64 values[ARRAYSIZE(fences)];
+    HANDLE any = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HANDLE all = CreateEventW(NULL, FALSE, FALSE, NULL);
+    UINT i;
+
+    EXPECT(any && all);
+    for (i = 0; i < ARRAYSIZE(fences); ++i)
+    {
+        CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&fences[i]));
+        values[i] = i + 1;
+    }
+    CHECK(wait(device, fences, values, 2, D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY, any));
+    CHECK(wait(device, fences, values, ARRAYSIZE(fences), D3D12_MULTIPLE_FENCE_WAIT_FLAG_ALL, all));
+    EXPECT(WaitForSingleObject(any, 0) == WAIT_TIMEOUT && WaitForSingleObject(all, 0) == WAIT_TIMEOUT);
+    CHECK(ID3D12Fence_Signal(fences[1], 1));
+    EXPECT(WaitForSingleObject(any, 0) == WAIT_TIMEOUT);
+    CHECK(ID3D12Fence_Signal(fences[1], 2));
+    EXPECT(WaitForSingleObject(any, 5000) == WAIT_OBJECT_0);
+    for (i = 2; i < ARRAYSIZE(fences); ++i) CHECK(ID3D12Fence_Signal(fences[i], values[i]));
+    EXPECT(WaitForSingleObject(all, 0) == WAIT_TIMEOUT);
+    CHECK(ID3D12Fence_Signal(fences[0], 1));
+    EXPECT(WaitForSingleObject(all, 5000) == WAIT_OBJECT_0);
+    EXPECT(WaitForSingleObject(any, 0) == WAIT_TIMEOUT);
+    CHECK(wait(device, fences, values, 2, D3D12_MULTIPLE_FENCE_WAIT_FLAG_ALL, NULL));
+    EXPECT(wait(device, fences, values, 0, 0, all) == E_INVALIDARG);
+    for (i = 0; i < ARRAYSIZE(fences); ++i) ID3D12Fence_Release(fences[i]);
+    CloseHandle(any);
+    CloseHandle(all);
+    IUnknown_Release((IUnknown *)device);
+    puts("Fence sets honored ANY and ALL with distinct values and completion order.");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const bool fence_wake = argc == 2 && !strcmp(argv[1], "--fence-wake-timing");
@@ -440,11 +479,18 @@ int main(int argc, char **argv)
     bool timing = completion || (argc == 2 && !strcmp(argv[1], "--timing"));
     bool blocked = argc == 2 && !strcmp(argv[1], "--blocked-host-submission");
     bool release = argc == 2 && !strcmp(argv[1], "--release-pending");
+    bool multi = argc == 2 && !strcmp(argv[1], "--fence-set");
 
-    EXPECT(dll && event && label && (fence_passes || repeat || timing || blocked || run_held || release));
+    EXPECT(dll && event && label && (fence_passes || repeat || timing || blocked || run_held || release || multi));
     if (fence_wake) EXPECT(QueryPerformanceFrequency(&frequency));
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
+    if (multi)
+    {
+        CloseHandle(event);
+        VirtualFree((void *)label, 0, MEM_RELEASE);
+        return fence_set(dll, device);
+    }
     CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&producer));
     if (release)
     {

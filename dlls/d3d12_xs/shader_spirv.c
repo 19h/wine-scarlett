@@ -4136,9 +4136,10 @@ static UINT32 ensure_push_constants(struct spv_ctx *c, UINT32 min_dwords)
     if (c->var_pc) return c->var_pc;
     if (c->rs)
     {
-        UINT32 rs_bytes = c->rs->num_desc_tables
-                ? (c->rs->desc_table_pc_offset + c->rs->num_desc_tables * 4u)
-                : c->rs->total_pc_const_bytes;
+        UINT32 rs_bytes = xs_root_push_bytes(c->rs);
+        if (c->prog->stage == XS_STAGE_PS && (c->a8_rt_mask & XS_SHADER_QUAD_MASK_FLAGS) == XS_SHADER_QUAD_MASK_FLAGS
+                && xs_quad_mask_offset(c->rs) == rs_bytes)
+            rs_bytes += sizeof(UINT32);
         rs_dwords = (rs_bytes + 3u) / 4u;
     }
     c->pc_num_dwords = rs_dwords ? rs_dwords : 32u;
@@ -10862,7 +10863,16 @@ static void emit_ps_quad_mask(struct spv_ctx *c)
     y = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, y, const_u32(c, 1));
     pixel = emit_binop(c, SpvOpIAdd, c->t_u32, x,
             emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, y, const_u32(c, 1)));
-    coverage = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, const_u32(c, mask), pixel);
+    if (mask == XS_QUAD_MASK_DYNAMIC && c->rs)
+    {
+        UINT32 word = xs_quad_mask_offset(c->rs) / sizeof(UINT32);
+
+        ensure_push_constants(c, word + 1);
+        coverage = emit_push_constant_u32(c, word);
+    }
+    else
+        coverage = const_u32(c, mask);
+    coverage = emit_binop(c, SpvOpShiftRightLogical, c->t_u32, coverage, pixel);
     coverage = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, coverage, const_u32(c, 1));
     emit_ps_kill_unless(c, emit_binop(c, SpvOpINotEqual, c->t_bool, coverage, const_u32(c, 0)));
 }

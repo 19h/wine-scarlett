@@ -18,6 +18,41 @@ Build the Vulkan layer, its JSON manifest, and the `gfxrecon-replay`, `gfxrecon-
 for replacement validation. Keep traces, screenshots, and shader corpora in
 the private runtime workspace.
 
+## Single-sample quad coverage
+
+`XS_DYNAMIC_QUAD_MASK=1` shares a masked pipeline across partial coverage
+patterns. It requires the matching wined3d backend. Both sides must agree on
+a private word in the host push constants. Prefer padding in an aligned row.
+When all rows are full, only the masked pipeline uses a larger layout. Other
+layouts and older backends keep the literal variants. A zero mask culls the
+draw, and full coverage uses the ordinary pipeline. The used-pipeline index
+can now preload a previously seen dynamic variant. A newly encountered variant
+still uses the ordinary pipeline until asynchronous compilation completes.
+
+Use the matching private header to build the fixture. The vertex shader draws
+a full-screen triangle. A synthetic Scarlett pixel shader reads a guest root
+constant. The fixture checks all 16 masks in direct and indirect draws, the
+number of variants, and whether the original layout was retained.
+
+```sh
+glslangValidator -V tools/xs-replay/xs-quad-mask.vert -o "$scene/quad.spv"
+x86_64-w64-mingw32-gcc -O2 -Wall -I dlls/d3d12_xs -I "$wine_build/include" \
+    -I include -I libs/vkd3d/include -I libs/vkd3d/include/vulkan \
+    -o "$scene/xs-quad-mask.exe" tools/xs-replay/xs-quad-mask.c
+for enabled in 0 1; do
+    for layout in "" --tables --full; do
+        env -u DISPLAY WINE_GAMEOS=1 WINEPREFIX="$test_prefix" XS_DYNAMIC_QUAD_MASK="$enabled" \
+            "$wine_build/wine" "$scene/xs-quad-mask.exe" "$scene/quad.spv" "$enabled" $layout || exit 1
+    done
+done
+```
+
+For a diagnostic run, set `XS_VARIANT_TRACE=1` and enable `warn+d3d12_xs`.
+Run `python3 tools/xs-replay/quad-variants.py run.log` to count creations and
+completions. Encoding 15 denotes dynamic coverage. Parent fingerprints are
+preload hints and may group different pipelines. Worker durations overlap,
+and the trace includes speculative preloads. Measure frame times separately.
+
 ## Counted mesh draws
 
 `XS_EI_MERGE=1` enables the private counted mesh path and implies

@@ -1128,6 +1128,8 @@ struct xs_device
     BOOL (CDECL *create_ssbo_srv)(ID3D12Device *, ID3D12Resource *, UINT64, UINT64, D3D12_CPU_DESCRIPTOR_HANDLE);
     BOOL (CDECL *create_ssbo_uav)(ID3D12Device *, ID3D12Resource *, UINT64, UINT64, D3D12_CPU_DESCRIPTOR_HANDLE);
     HRESULT (CDECL *create_ssbo_root_sig)(ID3D12Device *, const void *, SIZE_T, REFIID, void **);
+    HRESULT (CDECL *create_quad_root_sig)(ID3D12RootSignature *, const void *, SIZE_T, UINT, ID3D12RootSignature **);
+    void (CDECL *set_quad_mask)(ID3D12GraphicsCommandList *, ID3D12RootSignature *, UINT);
     UINT64 stage_device_id;
     struct xs_va_history va_history; /* published with va_index.change */
     UINT64 placed_watch_generation; /* changes when a placed buffer enters or leaves the scan (dev->lock) */
@@ -1505,10 +1507,31 @@ struct xs_root_sig
     struct xs_mesh_batch_layout mesh_merge, mesh_merge_texel;
     UINT                       mesh_merge_srv;
     ID3D12RootSignature        *compute_batch_rs;
+    INIT_ONCE                   quad_once;
+    ID3D12RootSignature        *quad_rs;
     UINT                       compute_batch_dwords;
     bool                       compute_batch_cbv;
     UINT16                     compute_batch_max_records;
 };
+
+static inline UINT32 xs_root_push_bytes(const struct xs_root_sig *rs)
+{
+    return rs->num_desc_tables ? rs->desc_table_pc_offset + rs->num_desc_tables * 4u : rs->total_pc_const_bytes;
+}
+
+static inline UINT32 xs_quad_mask_offset(const struct xs_root_sig *rs)
+{
+    UINT32 i;
+
+    for (i = 0; i < rs->num_params; ++i)
+    {
+        const struct xs_root_param *param = &rs->params[i];
+
+        if (param->type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS && param->num_dwords % 4)
+            return param->pc_offset + param->num_dwords * 4u;
+    }
+    return xs_root_push_bytes(rs);
+}
 
 struct xs_shader_blob
 {
@@ -1519,6 +1542,8 @@ struct xs_shader_blob
 /* Shader translation options carried alongside the A8 render-target mask. */
 #define XS_SHADER_QUAD_MASK_SHIFT 8
 #define XS_SHADER_QUAD_MASK_FLAGS (0xfu << XS_SHADER_QUAD_MASK_SHIFT)
+/* Full coverage uses the unmodified pipeline, leaving this encoding for dynamic coverage. */
+#define XS_QUAD_MASK_DYNAMIC 0xfu
 #define XS_SHADER_COHERENT_HEAP_SSBO_UAV (1u << 14)
 #define XS_SHADER_SSBO_ROOT_UAV (1u << 15)
 #define XS_SHADER_SSBO_BUF_UAV (1u << 16)
@@ -1607,7 +1632,7 @@ struct xs_pso
     bool                             dump_indirect_record;
     bool                             dump_record_albedo;
     SRWLOCK                          quad_variant_lock;
-    struct xs_pso                   *quad_variants[14];
+    struct xs_pso                   *quad_variants[15];
     CRITICAL_SECTION                 compile_lock;
     bool                             indirect_read_only;
     ID3D12PipelineState             *mesh_merge_pso;
@@ -1835,6 +1860,7 @@ struct xs_cmd_list
     bool                         gfx_roots_clobbered;
     bool                         cmp_roots_clobbered;
     ID3D12RootSignature          *gfx_counted_root;
+    bool                         gfx_quad;
     ID3D12Resource              *indirect_scratch;
     D3D12_GPU_VIRTUAL_ADDRESS    indirect_scratch_va;
     UINT64                       indirect_scratch_size;
@@ -2350,6 +2376,7 @@ HRESULT xs_pso_create_compute(struct xs_device *dev, const D3D12_COMPUTE_PIPELIN
 HRESULT xs_pso_create_stream(struct xs_device *dev, const D3D12_PIPELINE_STATE_STREAM_DESC *desc, REFIID riid, void **out);
 ID3D12PipelineState *xs_pso_materialize(struct xs_pso *pso);
 ID3D12PipelineState *xs_pso_materialize_rect(struct xs_pso *pso);
+bool xs_root_sig_enable_quad_mask(struct xs_root_sig *rs);
 ID3D12PipelineState *xs_pso_materialize_quad(struct xs_pso *pso, bool rect, UINT32 quad_mask);
 LONG xs_device_on_frame_present(struct xs_device *dev);
 void xs_device_enter_3d_world(struct xs_device *dev, LONG level);

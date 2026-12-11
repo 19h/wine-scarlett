@@ -652,6 +652,7 @@ static ULONG WINAPI xs_rs_Release(struct xs_root_sig *rs)
     if (!r)
     {
         if (rs->host_rs) ID3D12RootSignature_Release(rs->host_rs);
+        if (rs->quad_rs) ID3D12RootSignature_Release(rs->quad_rs);
         if (rs->mesh_merge.host_rs) ID3D12RootSignature_Release(rs->mesh_merge.host_rs);
         if (rs->mesh_merge_texel.host_rs) ID3D12RootSignature_Release(rs->mesh_merge_texel.host_rs);
         if (rs->compute_batch_rs) ID3D12RootSignature_Release(rs->compute_batch_rs);
@@ -1095,7 +1096,13 @@ static void xs_pso_scan_table_slots(struct xs_pso *p)
 
 static void xs_device_enqueue_precompile(struct xs_device *dev, struct xs_pso *p);
 static bool xs_preload_cached_psos_enabled(void);
-static void xs_pso_fingerprint(const struct xs_pso *p, UINT64 *k0_out, UINT64 *k1_out);
+static void xs_pso_fingerprint(const struct xs_pso *p, UINT32 quad_mask, UINT64 *k0_out, UINT64 *k1_out);
+
+static bool xs_variant_trace(void)
+{
+    const char *trace = XS_GETENV("XS_VARIANT_TRACE");
+    return trace && !strcmp(trace, "1");
+}
 
 /* A coverage variant goes through the same workers as an ordinary pipeline. Own its inputs
  * so a worker can finish after the game releases the unmasked pipeline. */
@@ -1130,6 +1137,14 @@ static struct xs_pso *xs_pso_create_quad_variant(struct xs_pso *p, UINT32 mask)
             copy_shader_blob(&code, dst[i]);
             if (dst[i]->size != src[i]->size) goto failed;
         }
+    }
+    if (xs_variant_trace())
+    {
+        UINT64 lo, hi;
+        xs_pso_fingerprint(p, p->quad_pixel_mask, &lo, &hi);
+        WARN("PSO_CLONE base=%p key=%016I64x%016I64x child=%p mask=%u pc=%u tables=%u\n",
+                p, lo, hi, v, mask, p->rs ? p->rs->total_pc_const_bytes : 0,
+                p->rs ? p->rs->num_desc_tables : 0);
     }
     return v;
 
@@ -2280,6 +2295,7 @@ static ID3D12PipelineState *materialize_graphics_pso(struct xs_pso *p, bool want
     if (built_rect_gs_out) *built_rect_gs_out = false;
     if (defer_ring_out) *defer_ring_out = 0u;
     gd.pRootSignature = p->rs && p->rs->host_rs ? p->rs->host_rs : p->dev->direct_heap_rs;
+    if (p->quad_pixel_mask == XS_QUAD_MASK_DYNAMIC) gd.pRootSignature = p->rs->quad_rs;
     a8_rt_mask = xs_fixup_host_blend_for_rt_formats(&gd.BlendState, gd.RTVFormats, gd.NumRenderTargets);
     a8_rt_mask |= (UINT32)p->quad_pixel_mask << XS_SHADER_QUAD_MASK_SHIFT;
 
@@ -2778,6 +2794,7 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
             xs_pso_compile_stage(p, p->as.data, p->as.size, XS_STAGE_AS, 0, &as_spv, &as_sz, NULL);
 
         host_rs = p->rs && p->rs->host_rs ? p->rs->host_rs : p->dev->direct_heap_rs;
+        if (p->quad_pixel_mask == XS_QUAD_MASK_DYNAMIC) host_rs = p->rs->quad_rs;
         PUSH_SUBOBJ(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, host_rs, __alignof__(host_rs));
 
         if (as_spv || (p->as.data && p->as.size))
@@ -2908,6 +2925,7 @@ built:
         LONG64 total = xs_ft_now() - ft0;
         LARGE_INTEGER fq;
         static LONG s_slow_logs;
+        bool trace = xs_variant_trace();
         __atomic_fetch_add(&xs_ft_ticks[XS_FT_PSO_COMPILE], total, __ATOMIC_SEQ_CST);
         InterlockedIncrement(&xs_ft_calls[XS_FT_PSO_COMPILE]);
         if (host_ticks)
@@ -2916,17 +2934,19 @@ built:
             InterlockedIncrement(&xs_ft_calls[XS_FT_PSO_HOST]);
         }
         QueryPerformanceFrequency(&fq);
-        if (total * 1000 / fq.QuadPart >= 1500 && InterlockedIncrement(&s_slow_logs) <= 200)
+        if (trace || (total * 1000 / fq.QuadPart >= 1500 && InterlockedIncrement(&s_slow_logs) <= 200))
         {
             const struct xs_shader_blob *b0 = p->is_compute ? &p->cs : p->is_mesh ? &p->ms : &p->vs;
             const BYTE *d0 = b0->data, *d1 = p->ps.data;
-            WARN("PSO_SLOW total=%I64dms host=%I64dms kind=%s h0=%02x%02x%02x%02x(%Iu) ps=%02x%02x%02x%02x(%Iu) in3d=%ld\n",
+            WARN("%s total=%I64dms host=%I64dms kind=%s h0=%02x%02x%02x%02x(%Iu) ps=%02x%02x%02x%02x(%Iu)"
+                    " in3d=%ld child=%p mask=%u ok=%u\n", trace ? "PSO_COST" : "PSO_SLOW",
                     total * 1000 / fq.QuadPart, host_ticks * 1000 / fq.QuadPart,
                     p->is_compute ? "cs" : p->is_mesh ? "mesh" : "gfx",
                     d0 && b0->size >= 8 ? d0[4] : 0, d0 && b0->size >= 8 ? d0[5] : 0, d0 && b0->size >= 8 ? d0[6] : 0,
                     d0 && b0->size >= 8 ? d0[7] : 0, b0->size,
                     d1 && p->ps.size >= 8 ? d1[4] : 0, d1 && p->ps.size >= 8 ? d1[5] : 0, d1 && p->ps.size >= 8 ? d1[6] : 0,
-                    d1 && p->ps.size >= 8 ? d1[7] : 0, p->ps.size, (long)p->dev->in_3d_world);
+                    d1 && p->ps.size >= 8 ? d1[7] : 0, p->ps.size, (long)p->dev->in_3d_world,
+                    p, p->quad_pixel_mask, !!p->host_pso);
         }
     }
     EnterCriticalSection(&p->dev->pso_ready_lock);
@@ -2936,7 +2956,7 @@ built:
     if (p->host_pso && xs_preload_cached_psos_enabled())
     {
         UINT64 k0, k1;
-        xs_pso_fingerprint(p, &k0, &k1);
+        xs_pso_fingerprint(p, p->quad_pixel_mask, &k0, &k1);
         xs_used_pso_record(k0, k1);
     }
 
@@ -3006,7 +3026,7 @@ static void xs_hash_blob(UINT64 *h0, UINT64 *h1, UINT32 tag, const struct xs_sha
     }
 }
 
-static void xs_pso_fingerprint(const struct xs_pso *p, UINT64 *k0_out, UINT64 *k1_out)
+static void xs_pso_fingerprint(const struct xs_pso *p, UINT32 quad_mask, UINT64 *k0_out, UINT64 *k1_out)
 {
     UINT64 h0 = 14695981039346656037ull ^ ((UINT64)p->is_compute << 1) ^ ((UINT64)p->is_mesh << 2);
     UINT64 h1 = 0x9e3779b97f4a7c15ull ^ (p->rs ? p->rs->blob_hash : 0ull);
@@ -3037,7 +3057,7 @@ static void xs_pso_fingerprint(const struct xs_pso *p, UINT64 *k0_out, UINT64 *k
                 | ((UINT32)p->gfx_desc.DepthStencilState.DepthFunc << 4)
                 | ((UINT32)p->gfx_desc.DepthStencilState.StencilEnable << 8)
                 | ((UINT32)p->depth_bounds_enable << 9)
-                | ((UINT32)p->quad_pixel_mask << 10);
+                | (quad_mask << 10);
         state[11] = (UINT32)p->gfx_desc.RasterizerState.CullMode
                 | ((UINT32)p->gfx_desc.RasterizerState.FillMode << 4)
                 | ((UINT32)p->gfx_desc.RasterizerState.FrontCounterClockwise << 8);
@@ -3843,6 +3863,29 @@ ID3D12PipelineState *xs_pso_materialize_rect(struct xs_pso *p)
     return NULL;
 }
 
+static BOOL CALLBACK xs_init_quad_root(INIT_ONCE *once, void *param, void **context)
+{
+    struct xs_root_sig *rs = param;
+    BYTE *blob;
+
+    /* A larger push range changes the driver pipeline key. Keep it private to
+     * masked draws, even when compute and graphics share the guest signature. */
+    if (!rs->orig_blob || !xs_root_push_bytes(rs)) return TRUE;
+    if (!(blob = HeapAlloc(GetProcessHeap(), 0, rs->orig_blob_size))) return TRUE;
+    memcpy(blob, rs->orig_blob, rs->orig_blob_size);
+    xs_root_sig_sanitize(blob, rs->orig_blob_size, NULL);
+    rs->dev->create_quad_root_sig(rs->host_rs, blob, rs->orig_blob_size,
+            xs_quad_mask_offset(rs), &rs->quad_rs);
+    HeapFree(GetProcessHeap(), 0, blob);
+    return TRUE;
+}
+
+bool xs_root_sig_enable_quad_mask(struct xs_root_sig *rs)
+{
+    return rs && rs->dev->create_quad_root_sig
+            && InitOnceExecuteOnce(&rs->quad_once, xs_init_quad_root, rs, NULL) && rs->quad_rs;
+}
+
 ID3D12PipelineState *xs_pso_materialize_quad(struct xs_pso *p, bool rect, UINT32 quad_mask)
 {
     struct xs_pso *variant;
@@ -3871,16 +3914,18 @@ ID3D12PipelineState *xs_pso_materialize_quad(struct xs_pso *p, bool rect, UINT32
         {
             if (InterlockedCompareExchange(&variant->rect_compile_done, 0, 0))
                 hp = ReadPointerAcquire((void *const volatile *)&variant->host_pso);
-            else if (!InterlockedCompareExchange(&variant->rect_urgent_queued, 1, 0))
-                xs_device_enqueue_ring(variant->dev, variant, 0u, true);
+            else if (!InterlockedCompareExchange(&variant->rect_urgent_queued, 1, 0)
+                    && !xs_device_enqueue_ring(variant->dev, variant, 0u, true))
+                InterlockedExchange(&variant->rect_urgent_queued, 0);
         }
     }
     else
     {
         hp = ReadPointerAcquire((void *const volatile *)&variant->host_pso);
         if (!hp && !InterlockedCompareExchange(&variant->compile_done, 0, 0)
-                && !InterlockedCompareExchange(&variant->urgent_queued, 1, 0))
-            xs_device_enqueue_ring(variant->dev, variant, xs_pso_is_screen_pass(variant) ? 0u : 1u, true);
+                && !InterlockedCompareExchange(&variant->urgent_queued, 1, 0)
+                && !xs_device_enqueue_ring(variant->dev, variant, xs_pso_is_screen_pass(variant) ? 0u : 1u, true))
+            InterlockedExchange(&variant->urgent_queued, 0);
     }
     return hp && variant->unsafe && xs_shader_strict_mode() ? NULL : hp;
 }
@@ -4048,8 +4093,17 @@ static void xs_device_enqueue_precompile(struct xs_device *dev, struct xs_pso *p
         if (xs_used_pso_has_index())
         {
             UINT64 k0, k1;
-            xs_pso_fingerprint(p, &k0, &k1);
+            xs_pso_fingerprint(p, p->quad_pixel_mask, &k0, &k1);
             preload = xs_used_pso_lookup(k0, k1);
+            /* Variants are implicit, so no guest CreatePipelineState call will
+             * otherwise look up their entries in the used-pipeline index. */
+            if (dev->create_quad_root_sig && !p->is_compute && p->ps.data && !p->quad_pixel_mask
+                    && p->gfx_desc.SampleDesc.Count <= 1 && !dev->in_3d_world)
+            {
+                xs_pso_fingerprint(p, XS_QUAD_MASK_DYNAMIC, &k0, &k1);
+                if (xs_used_pso_lookup(k0, k1) && xs_root_sig_enable_quad_mask(p->rs))
+                    xs_pso_materialize_quad(p, false, XS_QUAD_MASK_DYNAMIC);
+            }
         }
         else if (p->is_compute && p->cs.data && p->cs.size)
         {
@@ -5702,6 +5756,17 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
             dev->create_wide_buffer_srv = NULL;
             WARN("Mutable SSBO buffer SRVs/UAVs enabled (VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; uav_ssbo=%d root_ssbo=%d).\n",
                     dev->create_ssbo_uav != NULL, dev->create_ssbo_root_sig != NULL);
+        }
+    }
+    {
+        const char *dynamic = XS_GETENV("XS_DYNAMIC_QUAD_MASK");
+        HMODULE backend = GetModuleHandleW(L"wined3d.dll");
+
+        if (backend && dynamic && !strcmp(dynamic, "1"))
+        {
+            dev->set_quad_mask = (void *)GetProcAddress(backend, "vkd3d_scarlett_set_quad_mask");
+            if (dev->set_quad_mask)
+                dev->create_quad_root_sig = (void *)GetProcAddress(backend, "vkd3d_scarlett_create_quad_root_signature");
         }
     }
     xs_device_init_mesh_merge(dev);

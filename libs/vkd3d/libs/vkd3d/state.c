@@ -1742,7 +1742,7 @@ static HRESULT d3d12_root_signature_init_mesh_address_batch(struct d3d12_root_si
 
 static HRESULT d3d12_root_signature_init(struct d3d12_root_signature *root_signature,
         struct d3d12_device *device, const D3D12_ROOT_SIGNATURE_DESC *desc, bool compute_only,
-        bool ssbo_root_srv, enum vkd3d_mesh_batch_layout mesh_batch)
+        bool ssbo_root_srv, enum vkd3d_mesh_batch_layout mesh_batch, unsigned int quad_offset)
 {
     VkDescriptorSetLayout vk_layouts[VKD3D_MAX_DESCRIPTOR_SETS];
     const struct vkd3d_vulkan_info *vk_info = &device->vk_info;
@@ -1955,6 +1955,38 @@ static HRESULT d3d12_root_signature_init(struct d3d12_root_signature *root_signa
     else if (mesh_batch == VKD3D_MESH_BATCH_ADDRESS
             && FAILED(hr = d3d12_root_signature_init_mesh_address_batch(root_signature)))
         goto fail;
+    root_signature->quad_mask_offset = quad_offset;
+    if (quad_offset)
+    {
+        VkPushConstantRange *range = &root_signature->push_constant_ranges[0];
+
+        /* Reserve one private word after every guest constant and table index.
+         * The translator and the actual Vulkan layout must agree on its offset. */
+        if (root_signature->push_constant_range_count != 1 || range->offset
+                || range->stageFlags != VK_SHADER_STAGE_ALL || range->size != quad_offset
+                || quad_offset > vk_info->device_limits.maxPushConstantsSize - sizeof(uint32_t))
+        {
+            hr = E_NOTIMPL;
+            goto fail;
+        }
+        range->size += sizeof(uint32_t);
+    }
+    else if (root_signature->push_constant_range_count == 1
+            && root_signature->push_constant_ranges[0].stageFlags == VK_SHADER_STAGE_ALL)
+    {
+        /* Each constant parameter occupies a whole number of 16-byte rows.
+         * Its first unused word is private, even if descriptor tables follow. */
+        for (j = 0; j < root_signature->root_constant_count; ++j)
+        {
+            const struct vkd3d_shader_push_constant_buffer *c = &root_signature->root_constants[j];
+
+            if (c->size % 16)
+            {
+                root_signature->quad_mask_offset = c->offset + c->size;
+                break;
+            }
+        }
+    }
     if (FAILED(hr = vkd3d_create_pipeline_layout(device, i,
             vk_layouts, root_signature->push_constant_range_count,
             root_signature->push_constant_ranges, &root_signature->vk_pipeline_layout)))
@@ -1998,7 +2030,7 @@ HRESULT d3d12_root_signature_create(struct d3d12_device *device,
         return E_OUTOFMEMORY;
     }
 
-    hr = d3d12_root_signature_init(object, device, &root_signature_desc.d3d12.u.Desc_1_0, false, false, VKD3D_MESH_BATCH_NONE);
+    hr = d3d12_root_signature_init(object, device, &root_signature_desc.d3d12.u.Desc_1_0, false, false, VKD3D_MESH_BATCH_NONE, 0);
     vkd3d_shader_free_root_signature(&root_signature_desc.vkd3d);
     if (FAILED(hr))
     {
@@ -2013,8 +2045,8 @@ HRESULT d3d12_root_signature_create(struct d3d12_device *device,
     return S_OK;
 }
 
-HRESULT CDECL vkd3d_scarlett_create_ssbo_root_signature(ID3D12Device *iface,
-        const void *bytecode, SIZE_T bytecode_length, REFIID iid, void **out)
+static HRESULT d3d12_create_scarlett_root_signature(ID3D12Device *iface, const void *bytecode,
+        SIZE_T bytecode_length, bool ssbo, unsigned int quad_offset, REFIID iid, void **out)
 {
     struct d3d12_device *device = unsafe_impl_from_ID3D12Device9((ID3D12Device9 *)iface);
     const struct vkd3d_shader_code dxbc = {bytecode, bytecode_length};
@@ -2029,7 +2061,7 @@ HRESULT CDECL vkd3d_scarlett_create_ssbo_root_signature(ID3D12Device *iface,
 
     if (!out) return E_POINTER;
     *out = NULL;
-    if (!device || !device->vk_info.scarlett_ssbo_srv || !bytecode || !bytecode_length)
+    if (!device || (ssbo && !device->vk_info.scarlett_ssbo_srv) || !bytecode || !bytecode_length)
         return E_INVALIDARG;
     if ((ret = vkd3d_parse_root_signature_v_1_0(&dxbc, &root_signature_desc.vkd3d)) < 0)
         return hresult_from_vkd3d_result(ret);
@@ -2038,7 +2070,8 @@ HRESULT CDECL vkd3d_scarlett_create_ssbo_root_signature(ID3D12Device *iface,
         vkd3d_shader_free_root_signature(&root_signature_desc.vkd3d);
         return E_OUTOFMEMORY;
     }
-    hr = d3d12_root_signature_init(object, device, &root_signature_desc.d3d12.u.Desc_1_0, false, true, VKD3D_MESH_BATCH_NONE);
+    hr = d3d12_root_signature_init(object, device, &root_signature_desc.d3d12.u.Desc_1_0,
+            false, ssbo, VKD3D_MESH_BATCH_NONE, quad_offset);
     vkd3d_shader_free_root_signature(&root_signature_desc.vkd3d);
     if (FAILED(hr))
     {
@@ -2046,6 +2079,30 @@ HRESULT CDECL vkd3d_scarlett_create_ssbo_root_signature(ID3D12Device *iface,
         return hr;
     }
     return return_interface(&object->ID3D12RootSignature_iface, &IID_ID3D12RootSignature, iid, out);
+}
+
+HRESULT CDECL vkd3d_scarlett_create_ssbo_root_signature(ID3D12Device *iface,
+        const void *bytecode, SIZE_T bytecode_length, REFIID iid, void **out)
+{
+    return d3d12_create_scarlett_root_signature(iface, bytecode, bytecode_length, true, 0, iid, out);
+}
+
+HRESULT CDECL vkd3d_scarlett_create_quad_root_signature(ID3D12RootSignature *base,
+        const void *bytecode, SIZE_T bytecode_length, UINT offset, ID3D12RootSignature **out)
+{
+    struct d3d12_root_signature *root = unsafe_impl_from_ID3D12RootSignature(base);
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!root || !offset) return E_INVALIDARG;
+    if (root->quad_mask_offset == offset)
+    {
+        ID3D12RootSignature_AddRef(base);
+        *out = base;
+        return S_OK;
+    }
+    return d3d12_create_scarlett_root_signature((ID3D12Device *)&root->device->ID3D12Device9_iface,
+            bytecode, bytecode_length, root->ssbo_root_srv, offset, &IID_ID3D12RootSignature, (void **)out);
 }
 
 HRESULT vkd3d_create_compute_root_signature(ID3D12Device *iface,
@@ -2067,7 +2124,7 @@ HRESULT vkd3d_create_compute_root_signature(ID3D12Device *iface,
 
     device = unsafe_impl_from_ID3D12Device9((ID3D12Device9 *)iface);
     if (!(object = vkd3d_malloc(sizeof(*object)))) return E_OUTOFMEMORY;
-    if (FAILED(hr = d3d12_root_signature_init(object, device, desc, true, false, VKD3D_MESH_BATCH_NONE)))
+    if (FAILED(hr = d3d12_root_signature_init(object, device, desc, true, false, VKD3D_MESH_BATCH_NONE, 0)))
     {
         vkd3d_free(object);
         return hr;
@@ -2097,7 +2154,7 @@ static HRESULT vkd3d_create_mesh_batch_signature(ID3D12Device *iface, const D3D1
     if (!device->vk_info.mesh_batch || (layout == VKD3D_MESH_BATCH_ADDRESS && !device->vk_info.mesh_batch_addresses))
         return E_NOTIMPL;
     if (!(object = vkd3d_malloc(sizeof(*object)))) return E_OUTOFMEMORY;
-    if (FAILED(hr = d3d12_root_signature_init(object, device, desc, false, false, layout)))
+    if (FAILED(hr = d3d12_root_signature_init(object, device, desc, false, false, layout, 0)))
     {
         vkd3d_free(object);
         return hr;

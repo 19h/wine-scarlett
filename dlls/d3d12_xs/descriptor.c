@@ -1050,6 +1050,8 @@ static bool xs_create_staged_buf_srv(struct xs_desc_heap *heap, UINT32 idx, UINT
     D3D12_SHADER_RESOURCE_VIEW_DESC sdesc;
     UINT8 tclass;
     UINT64 va_generation;
+    UINT64 spill_bytes;
+    bool transient = false;
 
     if (out_sub_off) *out_sub_off = 0;
     if (out_view) *out_view = (struct xs_typed_view){0};
@@ -1071,6 +1073,12 @@ static bool xs_create_staged_buf_srv(struct xs_desc_heap *heap, UINT32 idx, UINT
         backing = dev->transient_buf;
         staged_off = staged_va - dev->transient_gpu_va;
         byte_len = min(stage_bytes, dev->transient_size - staged_off);
+        transient = true;
+    }
+    else if ((backing = xs_mirror_spill_backing(dev, staged_va, &staged_off, &spill_bytes)))
+    {
+        byte_len = min(stage_bytes, spill_bytes);
+        transient = true;
     }
     else
     {
@@ -1151,7 +1159,7 @@ static bool xs_create_staged_buf_srv(struct xs_desc_heap *heap, UINT32 idx, UINT
             xs_desc_init_wide_buffer_srv(dev, backing, staged_off, byte_len, stride, comp_map, out_view, out_tclass);
         /* Transient snapshots turn over at submission rate. Keep a single
          * exact publication for those slots while legacy loads need it. */
-        else if (backing != dev->transient_buf && (!res || !res->sparse))
+        else if (!transient && (!res || !res->sparse))
             xs_desc_init_raw_window(heap, backing, staged_off, byte_len, buf_flags,
                     sdesc.Shader4ComponentMapping, out_view, out_tclass);
     }
@@ -1567,7 +1575,8 @@ static inline bool xs_desc_staged_va_live(const struct xs_device *dev, const str
 {
     UINT64 base = dev->transient_gpu_va, sz = dev->transient_size;
     if (!de->staged_host_va) return false;
-    if (!sz || de->staged_host_va < base || de->staged_host_va >= base + sz) return true;
+    if (!sz || de->staged_host_va < base || de->staged_host_va >= base + sz)
+        return !xs_mirror_spill_backing(dev, de->staged_host_va, NULL, NULL);
     return de->staged_q_gen != 0
             && de->staged_q_gen == __atomic_load_n(&dev->transient_q_gen[(de->staged_host_va - base) / (sz >> 2)],
                     __ATOMIC_RELAXED);

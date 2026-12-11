@@ -2947,6 +2947,7 @@ struct xs_held
     UINT64                      since_frame;
     UINT64                      enq_seq;
     UINT64                      stage_seq;
+    bool                        stage_writes;
     struct xs_stage_late       *late;        /* XS_STAGE_LATE: the mirror notes of the piece's ExecuteCommandLists */
     struct xs_resource         *present_src; /* XS_HELD_PRESENT: retained swapchain source */
     UINT32                      present_w, present_h;
@@ -3705,7 +3706,7 @@ static void xs_held_land_signal(struct xs_cmd_queue *q, const struct xs_held *h)
 }
 
 static bool xs_cq_hold_unit(struct xs_cmd_queue *q, const struct xs_unit *u, bool deferred, UINT64 stage_seq,
-        struct xs_stage_late *late)
+        bool stage_writes, struct xs_stage_late *late)
 {
     struct xs_held *h = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*h) + u->wait_count * sizeof(*h->waits)
             + u->dw_count * sizeof(*h->dw) + u->rb_count * sizeof(*h->rb));
@@ -3713,6 +3714,7 @@ static bool xs_cq_hold_unit(struct xs_cmd_queue *q, const struct xs_unit *u, boo
     h->kind = XS_HELD_PART;
     h->deferred = deferred;
     h->stage_seq = stage_seq;
+    h->stage_writes = stage_writes;
     h->late = late;
     xs_stage_late_addref(late);
     h->recording = u->recording;
@@ -3990,6 +3992,10 @@ static void xs_sched_pump(struct xs_device *dev, int force_all, struct xs_cmd_qu
                 {
                     bool ordered = e->wait_count || e->dw_count || e->rb_count;
                     int met;
+                    /* Each batch installs one set of mirror bytes before any
+                     * of its command lists run. A later guest submission that
+                     * updates in-flight slots needs its own upload boundary. */
+                    if (n && e->stage_writes && e->stage_seq != batch_max_stage_seq) break;
                     /* deferred lists wait for an ordering point, or until they are old */
                     if (e->deferred && !force_all && !presenting && (now < e->since_ms || now - e->since_ms < coalesce_ms)) break;
                     if (n >= STACK_UNITS && (!plain || ordered)) break;
@@ -4458,7 +4464,7 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
 
 /* ExecuteCommandLists with the queue order of "Queue order" above. */
 static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd_list *const *lists, UINT64 stage_seq,
-        struct xs_stage_late *late)
+        bool stage_writes, struct xs_stage_late *late)
 {
     struct xs_device *dev = q->dev;
     struct xs_unit stack_units[64], *units = stack_units;
@@ -4572,7 +4578,7 @@ static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd
     for (i = k; i < n; ++i)
     {
         if (!units[i].recording) continue;
-        if (!xs_cq_hold_unit(q, &units[i], defer, stage_seq, late))
+        if (!xs_cq_hold_unit(q, &units[i], defer, stage_seq, stage_writes, late))
         {
             hold_failed = true;
             break;
@@ -4625,6 +4631,7 @@ static void WINAPI xs_cq_ExecuteCommandLists(struct xs_cmd_queue *q, UINT count,
 {
     LONG64 ft0 = xs_ft_now();
     UINT64 stage_seq = 0;
+    bool stage_writes = false;
     /* a submission ends the validity of staged snapshots of title memory (see xs_stage_va_to_transient_ring) */
     if (q->dev) InterlockedIncrement(&q->dev->stage_epoch);
     /* Mirror slots of title memory are brought up to date here, where the title hands the lists over, and not where
@@ -4633,17 +4640,17 @@ static void WINAPI xs_cq_ExecuteCommandLists(struct xs_cmd_queue *q, UINT count,
      * this moment on the console GPU could read the memory. */
     if (q->dev && lists) xs_cl_resync_tables(q->dev, lists, count);
     if (q->dev && lists) xs_stage_refresh_snapshots(q->dev, lists, count);
-    if (q->dev && lists) stage_seq = xs_stage_sync_lists(q->dev, lists, count);
+    if (q->dev && lists) stage_seq = xs_stage_sync_lists(q->dev, lists, count, &stage_writes);
     if (q->dev && lists && xs_drawsig_enabled()) xs_drawsig_submit(lists, count);
     if (q->dev && lists && xs_eiprobe_enabled()) xs_eiprobe_submit(lists, count);
     if (q->dev && lists && xs_stage_late_mode())
     {
         struct xs_stage_late *late = xs_stage_late_capture(q->dev, lists, count);
 
-        xs_cq_exec_ordered(q, count, lists, stage_seq, late);
+        xs_cq_exec_ordered(q, count, lists, stage_seq, stage_writes, late);
         xs_stage_late_release(late);
     }
-    else xs_cq_exec_ordered(q, count, lists, stage_seq, NULL);
+    else xs_cq_exec_ordered(q, count, lists, stage_seq, stage_writes, NULL);
     if (q->dev)
     {
         UINT qt = (UINT)q->m_Type <= 3u ? (UINT)q->m_Type : 1u;

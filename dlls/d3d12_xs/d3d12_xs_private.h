@@ -697,6 +697,8 @@ struct xs_stage_ent
     UINT32      readable;   /* readable extent certified by read_epoch, at most size */
     UINT32      content_generation; /* advances whenever CPU staging changes the slot */
     UINT32      gpu_copy_batch; /* non-zero when an unflushed GPU CopyBufferRegion targets this slot */
+    bool        copy_deferred; /* temporary mark while partitioning pending copies under stage_lock */
+    struct xs_mirror_spill *spill;
 };
 
 struct xs_stage_gpu_copy
@@ -708,6 +710,8 @@ struct xs_stage_gpu_copy
     BYTE       *data;
     UINT32      quarter;
     UINT32      q_gen;
+    UINT32      ent;
+    struct xs_mirror_spill *spill;
 };
 /* A command list's note of a mirror slot it bound since Reset; valid while the quarter generation still matches. */
 struct xs_stage_ref { UINT64 key_va; const BYTE *src; UINT64 ring_off; UINT32 size, ent, q_gen, quarter; };
@@ -1145,6 +1149,7 @@ struct xs_device
     CONDITION_VARIABLE transient_write_idle;
     wine_d3d12_create_wide_buffer_srv create_raw_metadata_view;
     UINT32 transient_writes[4];
+    struct xs_mirror_pages *mirror_map;
     volatile LONG sparse_legacy_watch_intervals; /* number of intervals in the last legacy watch scan */
     SRWLOCK epoch_queues_lock;
     struct xs_watch_scatter *watch_scatter;
@@ -1680,7 +1685,12 @@ struct xs_cmd_alloc
     struct xs_resource    **indirect_sources;
     UINT32                  indirect_source_count, indirect_source_capacity;
     struct xs_ia_snapshot   ia_snapshot;
+    UINT64 mirror_pages[192];
+    struct xs_mirror_spill_ref *mirror_spills;
 };
+void xs_mirror_pages_reset(struct xs_cmd_alloc *alloc);
+void xs_mirror_pages_destroy(struct xs_device *dev);
+ID3D12Resource *xs_mirror_spill_backing(const struct xs_device *dev, UINT64 va, UINT64 *offset, UINT64 *available);
 
 /* kind: 0 = store val; 1 = store the GPU clock, 2 = store the system clock (D3D12XBOX_WRITE_VALUE_BOP_FLAG_*
  * timestamps: the value is the time at which the GPU got there) */
@@ -1735,7 +1745,6 @@ void xs_dump_note_target(struct xs_device *dev, struct xs_resource *res, char ki
 struct xs_stg_rec { UINT64 ring_off, key_va, hash_lo, hash_hi; const void *src; UINT32 size, copy_sz, quarter, q_gen; };
 bool xs_stage_refresh_enabled(void);
 void xs_stage_refresh_snapshots(struct xs_device *dev, struct xs_cmd_list *const *lists, UINT count);
-extern __thread struct xs_cmd_list *xs_rec_cl;
 bool xs_stage_check_mode(void);
 void xs_queue_stage_check(struct xs_device *dev, struct xs_cmd_list *const *lists, UINT count);
 /* A binding records its mirror reads for xs_stage_sync_lists. Without a
@@ -1752,7 +1761,7 @@ bool xs_read_epoch_current(const struct gameos_read_epoch *epoch);
 bool xs_stage_capture_view(struct xs_cmd_list *cl, UINT64 va, UINT32 size, UINT64 host_va,
         struct xs_stage_ref *ref, struct gameos_read_epoch *epoch);
 bool xs_stage_reuse_view(struct xs_cmd_list *cl, const struct xs_stage_ref *ref);
-UINT64 xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists, UINT count);
+UINT64 xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists, UINT count, bool *queued_copy);
 /* XS_STAGE_LATE: title memory written between a list's hand-over and its host submission (resource.c) */
 struct xs_stage_late;
 int xs_stage_late_mode(void);
@@ -1836,6 +1845,8 @@ struct xs_cmd_list
     D3D12_VERTEX_BUFFER_VIEW     cur_vbs[16];
     D3D12_GPU_VIRTUAL_ADDRESS    cur_vb_xbox_vas[16];
     D3D12_GPU_VIRTUAL_ADDRESS    cur_ib_xbox_va;
+    const BYTE                  *ib_snapshot_source;
+    D3D12_GPU_VIRTUAL_ADDRESS    cur_ib_host_va;
     DXGI_FORMAT                  cur_ib_fmt;
     bool                         host_ib_set;      /* the host list has a usable index buffer bound */
     bool                         is_recording;
@@ -2205,10 +2216,12 @@ int xs_shader_strict_mode(void);
 UINT32 xs_cl_dbg_read_breadcrumb(struct xs_cmd_list *cl);
 void xs_cl_dbg_poison_breadcrumb(struct xs_cmd_list *cl);
 void xs_opt_collect_async_cl(struct xs_cmd_list *cl);
-D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_ia(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size);
-D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size);
+D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_ia(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
+        UINT64 byte_size, const BYTE **snapshot_source);
+bool xs_stage_draw_indices(struct xs_cmd_list *cl, UINT count, UINT first, D3D12_INDEX_BUFFER_VIEW *view);
+D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size);
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va);
-D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_root_view(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, bool writable);
+D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_root_view(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, bool writable);
 bool xs_placed_buffer_needs_mirror(const struct xs_resource *res,
         D3D12_GPU_VIRTUAL_ADDRESS xbox_va, UINT64 byte_size);
 /* The same translations for the buffers behind descriptor heap slots: title memory that has to be staged goes to a

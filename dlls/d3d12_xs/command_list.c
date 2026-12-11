@@ -1787,7 +1787,6 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
     cl->stg_count = 0;
     cl->tbl_count = 0;
     xs_cl_sref_reset(cl);
-    xs_rec_cl = cl;
     cl->twin_last_res = NULL;
     cl->dsig_count = 0;
     cl->eip_count = 0;
@@ -2167,7 +2166,6 @@ static bool xs_cut_q2_op(struct xs_cmd_list *cl, bool is_indirect, UINT indirect
 
 static void xs_cl_DrawInstanced_i(struct xs_cmd_list *cl, UINT vc, UINT ic, UINT sv, UINT si)
 {
-    xs_rec_cl = cl;
     if (xs_cl_should_dump(cl))
     {
         const struct xs_pso *p = cl->cur_pso;
@@ -2318,7 +2316,6 @@ static void WINAPI xs_cl_DrawInstanced(struct xs_cmd_list *cl, UINT vc, UINT ic,
 
 static void xs_cl_DrawIndexedInstanced_i(struct xs_cmd_list *cl, UINT ic, UINT inst, UINT si, INT bv, UINT sinst)
 {
-    xs_rec_cl = cl;
     if (XS_GETENV("XS_CUT_DRAW") && xs_cut_q2_op(cl, false, 0)) return;
     if (xs_cl_should_dump(cl))
     {
@@ -2468,7 +2465,17 @@ static void xs_cl_DrawIndexedInstanced_i(struct xs_cmd_list *cl, UINT ic, UINT i
     xs_cl_prepare_graphics_roots(cl);
     if (ensure_host_pso_bound(cl))
     {
-        ID3D12GraphicsCommandList6_DrawIndexedInstanced(cl->host_cl, ic, inst, si, bv, sinst);
+        D3D12_INDEX_BUFFER_VIEW span;
+        bool staged = cl->ib_snapshot_source && xs_stage_draw_indices(cl, ic, si, &span);
+
+        if (staged) ID3D12GraphicsCommandList6_IASetIndexBuffer(cl->host_cl, &span);
+        ID3D12GraphicsCommandList6_DrawIndexedInstanced(cl->host_cl, ic, inst, staged ? 0 : si, bv, sinst);
+        if (staged)
+        {
+            D3D12_INDEX_BUFFER_VIEW original = cl->cur_ib_view;
+            original.BufferLocation = cl->cur_ib_host_va;
+            ID3D12GraphicsCommandList6_IASetIndexBuffer(cl->host_cl, &original);
+        }
         if (cl->dev->dlssg && cl->cur_pso && cl->cur_pso->is_dlssg_hudless_pso)
             xs_dlssg_on_hudless_draw(cl);
     }
@@ -3173,7 +3180,6 @@ static void xs_cl_publish_cull_records(struct xs_cmd_list *cl, bool pack);
 
 static void xs_cl_Dispatch_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
 {
-    xs_rec_cl = cl;
     if (cl->cur_pso && cl->cur_pso->cull_setup)
     {
         xs_cl_finish_indexed_job(cl);
@@ -4852,7 +4858,6 @@ static void WINAPI xs_cl_SetComputeRootDescriptorTable(struct xs_cmd_list *cl, U
     struct xs_desc_heap *dh = NULL;
     D3D12_GPU_DESCRIPTOR_HANDLE hh;
     UINT32 desc_idx = 0;
-    xs_rec_cl = cl;
     if (xs_desc_resolve_gpu(cl->dev, h, &dh, &desc_idx, &hh))
     {
         UINT32 sync_cnt = root_table_sync_count(cl->cur_cmp_rs, idx, 128);
@@ -4900,7 +4905,6 @@ static void WINAPI xs_cl_SetGraphicsRootDescriptorTable(struct xs_cmd_list *cl, 
     struct xs_desc_heap *dh = NULL;
     D3D12_GPU_DESCRIPTOR_HANDLE hh;
     UINT32 desc_idx = 0;
-    xs_rec_cl = cl;
     if (xs_desc_resolve_gpu(cl->dev, h, &dh, &desc_idx, &hh))
     {
         UINT guest_index = xs_cl_guest_table_index(cl, cl->cur_gfx_rs, dh, idx, desc_idx);
@@ -5104,9 +5108,8 @@ static void WINAPI xs_cl_SetGraphicsRoot32BitConstants(struct xs_cmd_list *cl, U
 
 static void WINAPI xs_cl_SetComputeRootCBV(struct xs_cmd_list *cl, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va)
 {
-    D3D12_GPU_VIRTUAL_ADDRESS hva = xs_va_to_host_cbv(cl->dev, va, 65536);
+    D3D12_GPU_VIRTUAL_ADDRESS hva = xs_va_to_host_cbv(cl, va, 65536);
     xs_cl_close_compute_batch(cl);
-    xs_rec_cl = cl;
     record_user_data_u64(cl->cur_cmp_rs, cl->cmp_user_data, &cl->cmp_ud_dirty, idx, hva);
     if (idx < 64) { cl->cmp_root_kind[idx] = 3; cl->cmp_root_val[idx] = hva; }
     if (cl->host_cl) ID3D12GraphicsCommandList6_SetComputeRootConstantBufferView(cl->host_cl, idx, hva);
@@ -5114,8 +5117,7 @@ static void WINAPI xs_cl_SetComputeRootCBV(struct xs_cmd_list *cl, UINT idx, D3D
 
 static void WINAPI xs_cl_SetGraphicsRootCBV(struct xs_cmd_list *cl, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va)
 {
-    D3D12_GPU_VIRTUAL_ADDRESS hva = xs_va_to_host_cbv(cl->dev, va, 65536);
-    xs_rec_cl = cl;
+    D3D12_GPU_VIRTUAL_ADDRESS hva = xs_va_to_host_cbv(cl, va, 65536);
     record_user_data_u64(cl->cur_gfx_rs, cl->gfx_user_data, &cl->gfx_ud_dirty, idx, hva);
     if (idx < 64) { cl->gfx_root_kind[idx] = 3; cl->gfx_root_val[idx] = hva; }
     if (cl->host_cl && !cl->gfx_counted_root && !xs_cl_same_gfx_view(cl, idx, 3, hva))
@@ -5129,8 +5131,7 @@ static void WINAPI xs_cl_SetComputeRootSRV(struct xs_cmd_list *cl, UINT idx, D3D
     D3D12_GPU_VIRTUAL_ADDRESS hva;
     if (xs_cl_left_out_builder_bound(cl)) return;
     xs_cl_close_compute_batch(cl);
-    hva = xs_va_to_host_root_view(cl->dev, va, false);
-    xs_rec_cl = cl;
+    hva = xs_va_to_host_root_view(cl, va, false);
     record_user_data_u64(cl->cur_cmp_rs, cl->cmp_user_data, &cl->cmp_ud_dirty, idx, hva);
     if (idx < 64) { cl->cmp_root_kind[idx] = 4; cl->cmp_root_val[idx] = hva; }
     if (cl->host_cl) ID3D12GraphicsCommandList6_SetComputeRootShaderResourceView(cl->host_cl, idx, hva);
@@ -5139,8 +5140,7 @@ static void WINAPI xs_cl_SetComputeRootSRV(struct xs_cmd_list *cl, UINT idx, D3D
 static void WINAPI xs_cl_SetGraphicsRootSRV(struct xs_cmd_list *cl, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va)
 {
     D3D12_GPU_VIRTUAL_ADDRESS hva;
-    xs_rec_cl = cl;
-    hva = xs_va_to_host_root_view(cl->dev, va, false);
+    hva = xs_va_to_host_root_view(cl, va, false);
     xs_cl_cmd_mark(cl, "SetGraphicsRootSRV");
     if (XS_GETENV("XS_ROOTSRV_LOG"))
     {
@@ -5174,8 +5174,7 @@ static void WINAPI xs_cl_SetComputeRootUAV(struct xs_cmd_list *cl, UINT idx, D3D
     D3D12_GPU_VIRTUAL_ADDRESS hva;
     if (xs_cl_left_out_builder_bound(cl)) return;
     xs_cl_close_compute_batch(cl);
-    hva = xs_va_to_host_root_view(cl->dev, va, true);
-    xs_rec_cl = cl;
+    hva = xs_va_to_host_root_view(cl, va, true);
     record_user_data_u64(cl->cur_cmp_rs, cl->cmp_user_data, &cl->cmp_ud_dirty, idx, hva);
     if (idx < 64) { cl->cmp_root_kind[idx] = 5; cl->cmp_root_val[idx] = hva; }
     if (cl->host_cl) ID3D12GraphicsCommandList6_SetComputeRootUnorderedAccessView(cl->host_cl, idx, hva);
@@ -5184,8 +5183,7 @@ static void WINAPI xs_cl_SetComputeRootUAV(struct xs_cmd_list *cl, UINT idx, D3D
 static void WINAPI xs_cl_SetGraphicsRootUAV(struct xs_cmd_list *cl, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va)
 {
     D3D12_GPU_VIRTUAL_ADDRESS hva;
-    hva = xs_va_to_host_root_view(cl->dev, va, true);
-    xs_rec_cl = cl;
+    hva = xs_va_to_host_root_view(cl, va, true);
     record_user_data_u64(cl->cur_gfx_rs, cl->gfx_user_data, &cl->gfx_ud_dirty, idx, hva);
     if (idx < 64) { cl->gfx_root_kind[idx] = 5; cl->gfx_root_val[idx] = hva; }
     if (cl->host_cl && !cl->gfx_counted_root && !xs_cl_same_gfx_view(cl, idx, 5, hva))
@@ -5194,12 +5192,12 @@ static void WINAPI xs_cl_SetGraphicsRootUAV(struct xs_cmd_list *cl, UINT idx, D3
 
 static void WINAPI xs_cl_IASetIndexBuffer(struct xs_cmd_list *cl, const D3D12_INDEX_BUFFER_VIEW *v)
 {
-    xs_rec_cl = cl;
     if (!cl->host_cl) return;
     if (v)
     {
         D3D12_INDEX_BUFFER_VIEW hv = *v;
-        hv.BufferLocation = xs_va_to_host_ia(cl, v->BufferLocation, v->SizeInBytes);
+        hv.BufferLocation = xs_va_to_host_ia(cl, v->BufferLocation, v->SizeInBytes, &cl->ib_snapshot_source);
+        cl->cur_ib_host_va = hv.BufferLocation;
         cl->cur_ib_xbox_va = v->BufferLocation;
         cl->cur_ib_fmt = v->Format;
         if (v != &cl->cur_ib_view) cl->cur_ib_view = *v;
@@ -5221,6 +5219,7 @@ static void WINAPI xs_cl_IASetIndexBuffer(struct xs_cmd_list *cl, const D3D12_IN
         cl->cur_ib_valid = false;
         cl->host_ib_set = false;
         cl->cur_ib_xbox_va = 0;
+        cl->ib_snapshot_source = NULL;
         cl->cur_ib_fmt = DXGI_FORMAT_UNKNOWN;
         ID3D12GraphicsCommandList6_IASetIndexBuffer(cl->host_cl, NULL);
     }
@@ -5230,14 +5229,13 @@ static void WINAPI xs_cl_IASetVertexBuffers(struct xs_cmd_list *cl, UINT start, 
 {
     D3D12_VERTEX_BUFFER_VIEW hv[16];
     UINT i;
-    xs_rec_cl = cl;
     if (!cl->host_cl || !num) return;
     if (!views) { ID3D12GraphicsCommandList6_IASetVertexBuffers(cl->host_cl, start, num, NULL); return; }
     if (num > 16) num = 16;
     for (i = 0; i < num; ++i)
     {
         hv[i] = views[i];
-        hv[i].BufferLocation = xs_va_to_host_ia(cl, views[i].BufferLocation, views[i].SizeInBytes);
+        hv[i].BufferLocation = xs_va_to_host_ia(cl, views[i].BufferLocation, views[i].SizeInBytes, NULL);
         if (xs_cl_should_dump(cl))
         {
             UINT64 off = 0;
@@ -5915,6 +5913,9 @@ static void xs_cl_collect_indexed_streams(struct xs_cmd_list *cl, UINT groups)
         cl->indexed_reset.count = initial;
     }
     __ENDTRY
+    if (XS_GETENV("XS_INDEXED_JOB_TRACE"))
+        WARN("INDEX_STREAMS f=%I64u cl=%#x sh=%08x groups=%u added=%u\n", cl->dev->dbg_present_count + 1,
+                cl->ckpt_serial, xs_blob_tag(&cl->cur_pso->cs), groups, cl->indexed_reset.count - initial);
 }
 
 /* The offsets pass marks a new CPU-initialized meshlet job. Its argument table
@@ -6098,7 +6099,7 @@ static void xs_dump_index_counts_before_cull(struct xs_cmd_list *cl, UINT groups
     UINT i;
     static const UINT64 starts[] = {0x86400000, 0x87600000, 0x86500000, 0x87700000};
 
-    if ((tag != 0xc0f4a23c && tag != 0x6ac03a0d && tag != 0x9b0f7621)
+    if ((!cl->cur_pso->indexed_cull && tag != 0xc0f4a23c && tag != 0x6ac03a0d && tag != 0x9b0f7621)
             || cl->cmp_root_kind[0] != 1 || !heap || slot >= heap->desc.NumDescriptors
             || !heap->entries || heap->entries[slot].kind != XS_DESC_UAV
             || !(arena = heap->entries[slot].res) || arena->xbox_va != 0x80b00000
@@ -6142,7 +6143,6 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
     UINT clamp_kind = 99u, min_stride = 0;
     UINT32 stride;
     xs_cl_close_compute_batch(cl);
-    xs_rec_cl = cl;
     if (cl->cur_pso && (xs_pso_left_out(cl->cur_pso)
             || (sig && sig->desc.NumArgumentDescs == 1
                 && (sig->first_arg_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH || sig->first_arg_type == 105u)
@@ -7253,7 +7253,6 @@ static void WINAPI xs_cl_RSSetShadingRateImage(struct xs_cmd_list *cl, struct xs
 
 static void xs_cl_DispatchMesh_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
 {
-    xs_rec_cl = cl;
     if (cl->dev && (!cl->dev->in_3d_world || cl->dev->precompile_gate_waiters))
         xs_device_enter_3d_world(cl->dev, 1);
     dbg_record_op(cl, 'M', x, y, z);

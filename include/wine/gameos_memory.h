@@ -34,6 +34,7 @@
 #define GAMEOS_VALIDATE_PHYSICAL_WATCH_COVERAGE 0x5853001au
 #define GAMEOS_COLLECT_PHYSICAL_WRITE_PROBES 0x5853001bu
 #define GAMEOS_DRAIN_TEXTURE_EVENTS    0x5853001cu
+#define GAMEOS_PUBLISH_READBACK        0x5853001du
 #define GAMEOS_TEX_EVENT_STORAGE       1u
 #define GAMEOS_TEX_EVENT_MAP           2u
 #define GAMEOS_WATCH_GROUP_SIZE 128u
@@ -57,6 +58,20 @@ struct gameos_read_epoch
     UINT64 region_address;
     UINT64 global_address;
     UINT64 sequence;
+};
+
+/* Destination and epoch are captured together with QUERY_READABLE_RANGES.
+ * The caller owns the mapped source and serializes resource reuse through
+ * the call. A linear texture's row padding is not part of a GPU write. */
+struct gameos_readback
+{
+    struct gameos_read_epoch epoch;
+    UINT64 address;
+    UINT64 source;
+    UINT32 pitch;
+    UINT32 row_bytes;
+    UINT32 rows;
+    UINT32 reserved;
 };
 
 /* The alias retains the original physical frames through VA changes and guest

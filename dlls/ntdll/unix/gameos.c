@@ -729,6 +729,9 @@ NTSTATUS WINAPI NtDirectGraphicsCall( ULONG code, void *in_buf, ULONG in_len,
         if (out_len - slice_bytes != groups * sizeof(struct gameos_watch_group)) return STATUS_INVALID_PARAMETER;
         return gameos_query_grouped_watch_plan( plan, count, out_buf, (void *)((char *)out_buf + slice_bytes) );
     }
+    case GAMEOS_PUBLISH_READBACK:
+        if (!in_buf || in_len != sizeof(struct gameos_readback) || out_len) return STATUS_INVALID_PARAMETER;
+        return gameos_publish_readback( in_buf );
     case GAMEOS_QUERY_READABLE_RANGES:
         if (!in_buf || in_len % sizeof(struct gameos_read_range)) return STATUS_INVALID_PARAMETER;
         if (out_buf && (!in_len || out_len != in_len / sizeof(struct gameos_read_range)

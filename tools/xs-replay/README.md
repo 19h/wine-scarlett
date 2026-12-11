@@ -566,13 +566,18 @@ modes using the matching XS DLL.
 
 ```sh
 x86_64-w64-mingw32-gcc -O2 -Wall -I dlls/d3d12_xs -I "$wine_build/include" \
-    -I include -I libs/vkd3d/include/vulkan \
+    -I include -I libs/vkd3d/include -I libs/vkd3d/include/vulkan \
     -o "$scene/queue-coalesce-parity.exe" tools/xs-replay/queue-coalesce-parity.c
 for batch in 0 1; do
     env -u DISPLAY WINE_GAMEOS=1 WINEPREFIX="$test_prefix" XS_COALESCE_ORDER_POINTS="$batch" \
         "$wine_build/wine" "$scene/queue-coalesce-parity.exe"
 done
 ```
+
+Run the same executable with `--release-pending` and each of
+`XS_MULTI_QUEUE=0` and `XS_MULTI_QUEUE=1`. The test holds the host queue
+behind a CPU gate, releases the guest queue and device, then opens the gate.
+The host fence must complete and the shared or dedicated worker must exit.
 
 `XS_IRRADIANCE_EXACT=1` adds a subgroup vote at the verified forward VCC
 branches of the captured `CS_Shade` and `CS_ShadeSecondary` shaders on 32-lane

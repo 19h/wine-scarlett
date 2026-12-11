@@ -781,6 +781,7 @@ static void xs_dump_release_targets(struct xs_device *dev)
 }
 
 static void xs_sched_release_queue(struct xs_cmd_queue *q);
+static void xs_dw_queue_stop(struct xs_dw_queue *dw);
 
 static ULONG WINAPI xs_cq_Release(struct xs_cmd_queue *q)
 {
@@ -789,6 +790,7 @@ static ULONG WINAPI xs_cq_Release(struct xs_cmd_queue *q)
     {
         UINT i;
         xs_sched_release_queue(q);
+        if (!q->shares_host_queue) xs_dw_queue_stop(q->dw);
         AcquireSRWLockExclusive(&q->dev->dump_present_lock);
         if (q->dev->dump_owner == q)
         {
@@ -2709,6 +2711,36 @@ static void xs_apply_dwrite(struct xs_device *dev, const struct xs_dwrite *d)
     xs_apply_va_write(dev, d->va, val, d->size, d->kind == 0);
 }
 
+/* The last guest queue may be released while the host is waiting on a
+ * future signal. Let the worker drain independently of the wrapper. Each
+ * batch holds the device through its last scheduler access. The last such
+ * release can itself tear down the device on this thread. */
+static void xs_dw_queue_stop(struct xs_dw_queue *dw)
+{
+    HANDLE thread;
+    bool join;
+
+    if (!dw) return;
+    EnterCriticalSection(&dw->lock);
+    thread = dw->thread;
+    join = !dw->batch_count && GetThreadId(thread) != GetCurrentThreadId();
+    dw->stopping = true;
+    SetEvent(dw->work_event);
+    LeaveCriticalSection(&dw->lock);
+    if (join) WaitForSingleObject(thread, INFINITE);
+    CloseHandle(thread);
+}
+
+static void xs_dw_queue_free(struct xs_dw_queue *dw)
+{
+    if (dw->work_event) CloseHandle(dw->work_event);
+    if (dw->fence) ID3D12Fence_Release(dw->fence);
+    ID3D12CommandQueue_Release(dw->host_queue);
+    DeleteCriticalSection(&dw->lock);
+    HeapFree(GetProcessHeap(), 0, dw->batches);
+    HeapFree(GetProcessHeap(), 0, dw);
+}
+
 /* Deferred GPU-timeline writes (see record_va_write): applied in submission order after GPU completion.
  * Queues sharing dev->shared_host_queue share dev->shared_dw so label writes from q0/q2/... land in
  * strict monotonic submit-epoch order and an older queue's worker can never overwrite a newer reset. */
@@ -2724,7 +2756,10 @@ static DWORD WINAPI xs_dw_worker_proc(void *arg)
         EnterCriticalSection(&dw->lock);
         if (!dw->batch_count)
         {
+            bool stopping = dw->stopping;
+
             LeaveCriticalSection(&dw->lock);
+            if (stopping) break;
             WaitForSingleObject(dw->work_event, INFINITE);
             continue;
         }
@@ -2762,27 +2797,31 @@ static DWORD WINAPI xs_dw_worker_proc(void *arg)
                 LeaveCriticalSection(&dw->dev->submit_lock);
             }
         }
+        xs_device_release(dw->dev);
     }
+    if (ev) CloseHandle(ev);
+    xs_dw_queue_free(dw);
     return 0;
 }
 
-static bool xs_dw_queue_init(struct xs_dw_queue *dw, struct xs_device *dev, ID3D12CommandQueue *host_queue)
+static struct xs_dw_queue *xs_dw_queue_create(struct xs_device *dev, ID3D12CommandQueue *host_queue)
 {
+    struct xs_dw_queue *dw;
+
+    if (!(dw = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*dw)))) return NULL;
     dw->dev = dev;
     dw->host_queue = host_queue;
+    ID3D12CommandQueue_AddRef(host_queue);
     InitializeCriticalSection(&dw->lock);
     if (SUCCEEDED(ID3D12Device2_CreateFence(dev->host_dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence,
             (void **)&dw->fence)))
     {
         dw->work_event = CreateEventW(NULL, FALSE, FALSE, NULL);
         dw->thread = dw->work_event ? CreateThread(NULL, 0, xs_dw_worker_proc, dw, 0, NULL) : NULL;
-        if (!dw->work_event || !dw->thread)
-        {
-            ID3D12Fence_Release(dw->fence);
-            dw->fence = NULL;
-        }
+        if (dw->thread) return dw;
     }
-    return dw->fence != NULL;
+    xs_dw_queue_free(dw);
+    return NULL;
 }
 
 /* Hand one submission's completion record to the queue's worker: w (a heap block the worker frees) holds n timeline
@@ -2815,6 +2854,7 @@ static void xs_queue_defer_owned(struct xs_cmd_queue *q, struct xs_dwrite *w, UI
         dw->batches = nb;
         dw->batch_cap = nc;
     }
+    xs_device_addref(dw->dev);
     batch = &dw->batches[dw->batch_count++];
     batch->fence_value = epoch ? epoch : ++dw->val;
     batch->w = w;
@@ -2866,6 +2906,7 @@ static void xs_queue_defer_fence_gpu_va(struct xs_cmd_queue *q, struct xs_fence 
         dw->batches = nb;
         dw->batch_cap = nc;
     }
+    xs_device_addref(dw->dev);
     batch = &dw->batches[dw->batch_count++];
     batch->fence_value = val;
     batch->w = w;
@@ -3229,7 +3270,8 @@ static bool xs_wait_read(struct xs_device *dev, const struct xs_gpu_wait *w, UIN
  * even while memory still shows last frame's value. Batches on dev->shared_dw are strictly FIFO-ordered by epoch. */
 static bool xs_wait_pending_value(struct xs_device *dev, const struct xs_gpu_wait *w, UINT64 *out)
 {
-    struct xs_dw_queue *dws[2] = { &dev->shared_dw, &dev->async_cmp_dw };
+    struct xs_dw_queue *dws[2] = {__atomic_load_n(&dev->shared_dw, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&dev->async_cmp_dw, __ATOMIC_ACQUIRE)};
     UINT64 best_epoch = 0;
     bool found = false;
     UINT qi, b, i;
@@ -3237,7 +3279,7 @@ static bool xs_wait_pending_value(struct xs_device *dev, const struct xs_gpu_wai
     for (qi = 0; qi < 2u; ++qi)
     {
         struct xs_dw_queue *dw = dws[qi];
-        if (!dw->fence) continue;
+        if (!dw) continue;
         EnterCriticalSection(&dw->lock);
         for (b = 0; b < dw->batch_count; ++b)
         {
@@ -4234,6 +4276,8 @@ void xs_device_stop_scheduler(struct xs_device *dev)
         CloseHandle(dev->sched_thread);
     }
     if (dev->sched_event) CloseHandle(dev->sched_event);
+    xs_dw_queue_stop(dev->shared_dw);
+    xs_dw_queue_stop(dev->async_cmp_dw);
 }
 
 void xs_device_flush_deferred(struct xs_device *dev)
@@ -6179,20 +6223,22 @@ HRESULT xs_cmd_queue_create(struct xs_device *dev, const D3D12_COMMAND_QUEUE_DES
     }
     if (q->shares_host_queue)
     {
-        struct xs_dw_queue *target_dw = q->is_async_compute_host ? &dev->async_cmp_dw : &dev->shared_dw;
+        struct xs_dw_queue **target = q->is_async_compute_host ? &dev->async_cmp_dw : &dev->shared_dw;
+
         EnterCriticalSection(&dev->sched_lock);
-        if (!target_dw->fence)
-            xs_dw_queue_init(target_dw, dev, q->host_queue);
-        q->dw = target_dw;
-        q->dw_fence = target_dw->fence;
+        if (!*target)
+            __atomic_store_n(target, xs_dw_queue_create(dev, q->host_queue), __ATOMIC_RELEASE);
+        q->dw = *target;
         LeaveCriticalSection(&dev->sched_lock);
     }
     else
+        q->dw = xs_dw_queue_create(dev, q->host_queue);
+    if (!q->dw)
     {
-        xs_dw_queue_init(&q->own_dw, dev, q->host_queue);
-        q->dw = &q->own_dw;
-        q->dw_fence = q->own_dw.fence;
+        xs_cq_Release(q);
+        return E_OUTOFMEMORY;
     }
+    q->dw_fence = q->dw->fence;
     if (SUCCEEDED(ID3D12Device2_CreateFence(dev->host_dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence,
             (void **)&q->epoch_fence)))
     {

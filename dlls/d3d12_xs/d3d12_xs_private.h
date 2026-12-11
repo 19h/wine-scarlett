@@ -1614,6 +1614,7 @@ struct xs_pso
     bool                             indirect_initializer;
     bool                             cull_setup, cull_batch, cull_pack;
     bool                             indexed_setup, indexed_cull;
+    const BYTE                      *cloth_records;
     bool                             compute_batch_xyz;
 #define XS_PSO_MAX_TABLES 8u
 #define XS_PSO_SLOT_WORDS 8u /* 512 descriptor slots per root table */

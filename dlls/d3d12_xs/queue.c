@@ -817,10 +817,10 @@ static ULONG WINAPI xs_cq_Release(struct xs_cmd_queue *q)
         wait_queue_fence(q->epoch_fence, q->upload_epoch_val, q->upload_event);
         LeaveCriticalSection(&q->sc_lock);
 
+        if (q->held_texs) HeapFree(GetProcessHeap(), 0, q->held_texs);
         for (i = 0; i < XS_UPLOAD_SLOTS; ++i)
         {
             if (q->upload_cl[i]) ID3D12GraphicsCommandList_Release(q->upload_cl[i]);
-        if (q->held_texs) HeapFree(GetProcessHeap(), 0, q->held_texs);
             if (q->upload_alloc[i]) ID3D12CommandAllocator_Release(q->upload_alloc[i]);
         }
         if (q->detile_scratch) ID3D12Resource_Release(q->detile_scratch);

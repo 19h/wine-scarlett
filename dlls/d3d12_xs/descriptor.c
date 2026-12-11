@@ -2254,8 +2254,10 @@ static UINT64 xs_desc_texture_epoch(const struct xs_resource *res)
 {
     UINT64 epoch;
 
+    /* A new raw image gets its XG layout at its first dirty scan. */
     if (!res || !(res->is_raw_placed || res->is_placed_x) || res->sparse
-            || !res->cpu_ptr || !res->xg_comp) return 0;
+            || res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || !res->cpu_ptr
+            || (!res->is_raw_placed && !res->xg_comp)) return 0;
     if ((res->desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
             | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
             | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))

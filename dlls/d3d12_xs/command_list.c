@@ -3177,6 +3177,7 @@ static void xs_trace_meter_tables(struct xs_cmd_list *cl)
             cl->ckpt_serial, tag, line);
 }
 static void xs_cl_publish_cull_records(struct xs_cmd_list *cl, bool pack);
+static void xs_cl_publish_cloth_control(struct xs_cmd_list *cl);
 
 static void xs_cl_Dispatch_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
 {
@@ -3271,6 +3272,9 @@ static void xs_cl_Dispatch_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
     if (!cl->compute_batch_count) xs_cl_prepare_compute_roots(cl);
     if (ensure_host_pso_bound(cl))
     {
+        if (cl->cur_pso->cloth_records && x && y && z && !cl->indirect_predicated
+                && cl->cur_cmp_rs == cl->cur_pso->rs && cl->cmp_root_kind[1] == 1)
+            xs_cl_publish_cloth_control(cl);
         if (XS_GETENV("XS_METER_TABLES") && cl->cur_pso) xs_trace_meter_tables(cl);
         if (cl->dev->dump_collect) xs_dump_ei_arena(cl);
         if (cl->dev->dump_collect && XS_GETENV("XS_DUMP_INDEX_PRE")) xs_dump_index_counts_before_cull(cl, x);
@@ -4095,6 +4099,69 @@ static inline void xs_cl_emit_full_barrier(struct xs_cmd_list *cl)
     {
         D3D12_RESOURCE_BARRIER uav = {.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV};
         ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, 1, &uav);
+    }
+}
+
+/* A byte comparison with the upload shadow misses a repeated CPU constructor
+ * when intervening GPU work has overwritten the placed buffer. Publish only
+ * the live constructor's CBV and only into its installed native backing. */
+static void xs_cl_copy_cloth_control(struct xs_cmd_list *cl, struct xs_resource *res, UINT64 guest_va)
+{
+    const BYTE *row;
+    UINT64 off, base, upload_va;
+    UINT i, src_off;
+    SIZE_T read;
+    ID3D12Resource *src;
+    BYTE snapshot[80], *data;
+
+    off = guest_va - res->xbox_va;
+    if (off > res->desc.Width || res->desc.Width - off < sizeof(snapshot)) return;
+    row = cl->cur_pso->cloth_records;
+    for (i = 0; i < 1280; ++i, row += 176)
+        if (ReadAcquire64((const LONG64 *)(row + 80)) == guest_va) break;
+    if (i == 1280 || !ReadProcessMemory(GetCurrentProcess(), (BYTE *)res->cpu_ptr + off, snapshot,
+            sizeof(snapshot), &read) || read != sizeof(snapshot) || memcmp(row, snapshot, sizeof(snapshot))
+            || ReadAcquire64((const LONG64 *)(row + 80)) != guest_va) return;
+    base = ID3D12Resource_GetGPUVirtualAddress(res->host_res);
+    if (res->host_va < base || !(data = xs_cmd_alloc_indirect_upload(cl->alloc, sizeof(snapshot), 0,
+            &upload_va, &src, &src_off))) return;
+    memcpy(data, snapshot, sizeof(snapshot));
+    xs_cl_close_compute_batch(cl);
+    xs_cl_flush_deferred_barriers(cl);
+    xs_vkd3d_full_barrier((ID3D12GraphicsCommandList *)cl->host_cl);
+    ID3D12GraphicsCommandList6_CopyBufferRegion(cl->host_cl, res->host_res, res->host_va - base + off,
+            src, src_off, sizeof(snapshot));
+    xs_vkd3d_full_barrier((ID3D12GraphicsCommandList *)cl->host_cl);
+    TRACE("Published cloth control %#I64x from constructor row %u.\n", guest_va, i);
+}
+
+static void xs_cl_publish_cloth_control(struct xs_cmd_list *cl)
+{
+    const struct xs_desc_heap *heap = cl->cmp_tbl_heap[1];
+    UINT64 slot = (UINT64)cl->cmp_tbl_idx[1] + 7, guest_va;
+    const struct xs_desc_entry *entry;
+    struct xs_desc_lock_guard guard;
+    struct xs_resource *res;
+    UINT page;
+
+    if (!heap || !heap->entries || slot >= heap->desc.NumDescriptors
+            || !xs_enhanced_barrier_ready() || !xs_vkd3d_full_barrier) return;
+    page = slot >> XS_DESC_PAGE_SHIFT;
+    xs_desc_lock_pages(cl->dev, heap->heap_id, page, page, &guard);
+    entry = &heap->entries[slot];
+    res = entry->res;
+    guest_va = entry->gpu_va;
+    if (entry->kind == XS_DESC_CBV && entry->size_bytes == 80 && res && res->is_placed_x
+            && res->uav_buf_shadow && res->host_res && res->cpu_ptr && guest_va >= res->xbox_va
+            && entry->staged_host_va == res->host_va + (guest_va - res->xbox_va))
+        IUnknown_AddRef((IUnknown *)res);
+    else
+        res = NULL;
+    xs_desc_unlock_pages(cl->dev, &guard);
+    if (res)
+    {
+        xs_cl_copy_cloth_control(cl, res, guest_va);
+        IUnknown_Release((IUnknown *)res);
     }
 }
 

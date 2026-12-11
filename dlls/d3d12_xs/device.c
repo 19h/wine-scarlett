@@ -1214,6 +1214,37 @@ static bool xs_has_cull_record_constructor(void)
     return !memcmp(digest, expected, sizeof(expected));
 }
 
+/* This build's loop constructs 1,280 cloth controls. Each row retains the
+ * destination of its 80-byte CPU copy. The checked loop includes the RIP
+ * displacement to the table and both the allocation and all three stores. */
+static const BYTE *xs_get_cloth_record_table(const struct xs_pso *p)
+{
+    static const BYTE program[32] = {
+        0xdc,0x64,0xc0,0xaa,0xb1,0xa2,0x2b,0x1e,0x13,0x5f,0xff,0xac,0xf1,0xc7,0xdc,0xcc,
+        0x88,0x19,0xe4,0xe8,0xa3,0xf2,0xd6,0x7c,0xb4,0xbb,0x8e,0xbf,0xde,0x51,0x90,0xb5};
+    static const BYTE constructor[32] = {
+        0xd5,0xec,0x63,0xe1,0xf2,0x18,0x7b,0x2b,0x65,0x9b,0x1a,0xd6,0x3c,0x5d,0x54,0x70,
+        0x8e,0x74,0x1d,0x6b,0x62,0x08,0x76,0x40,0x52,0x5f,0x53,0x14,0x15,0x60,0xe6,0xf7};
+    const BYTE *base, *table;
+    MEMORY_BASIC_INFORMATION mbi;
+    BYTE code[0xa9], digest[32];
+    SIZE_T read;
+
+    if (!p->rs || p->rs->blob_hash != UINT64_C(0xee382a7c9f7f5d5e) || p->cs.size != 15848) return NULL;
+    base = (const BYTE *)GetModuleHandleW(NULL);
+    xs_sha256(p->cs.data, p->cs.size, digest);
+    if (!base || memcmp(digest, program, sizeof(digest))
+            || !ReadProcessMemory(GetCurrentProcess(), base + 0x2bd26b0, code, sizeof(code), &read)
+            || read != sizeof(code)) return NULL;
+    xs_sha256(code, sizeof(code), digest);
+    if (memcmp(digest, constructor, sizeof(digest))) return NULL;
+    table = base + 0x7be0378;
+    if (!VirtualQuery(table, &mbi, sizeof(mbi)) || mbi.AllocationBase != base || mbi.State != MEM_COMMIT
+            || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))
+            || table + 1280 * 176 > (BYTE *)mbi.BaseAddress + mbi.RegionSize) return NULL;
+    return table;
+}
+
 static bool xs_has_indexed_record_constructor(void)
 {
     static const BYTE expected[32] = {
@@ -1255,6 +1286,7 @@ static void xs_pso_classify(struct xs_pso *p)
     };
     const BYTE *m;
     if (!p->is_compute || !p->cs.data) return;
+    p->cloth_records = xs_get_cloth_record_table(p);
     if (p->rs && (!XS_GETENV("XS_CULL_JOB_PUBLISH") || strcmp(XS_GETENV("XS_CULL_JOB_PUBLISH"), "0"))
             && ((p->cs.size == 784 && p->rs->blob_hash == UINT64_C(0xd287378b8c828fdb))
             || (p->cs.size == 3856 && p->rs->blob_hash == UINT64_C(0x6ef88ada5ea579ef))

@@ -22210,6 +22210,7 @@ enum ic_compute_shader
     IC_INDIRECT_TWO_SOURCE_JOB,
     IC_DETILE,
     IC_SPARSE_SCATTER,
+    IC_LINEAR_UPLOAD,
     IC_WATCH_SCATTER,
     IC_WATCH_VECTOR_SCATTER,
     IC_WATCH_VECTOR_PAIR_SCATTER,
@@ -22300,7 +22301,8 @@ static bool ic_build_cs(struct xs_spirv_result *out, enum ic_compute_shader shad
     t_arr8_u32 = ic_id(b);
     spv_op(&b->sec_types, SpvOpTypeArray, 4);
     spv_put(&b->sec_types, t_arr8_u32); spv_put(&b->sec_types, b->t_u32);
-    spv_put(&b->sec_types, shader == IC_SPARSE_SCATTER || shader == IC_WATCH_SCATTER || watch_vector ? c_u1 : c_u8);
+    spv_put(&b->sec_types, shader == IC_SPARSE_SCATTER || shader == IC_LINEAR_UPLOAD
+            || shader == IC_WATCH_SCATTER || watch_vector ? c_u1 : c_u8);
     spv_op(&b->sec_decor, SpvOpDecorate, 4);
     spv_put(&b->sec_decor, t_arr8_u32); spv_put(&b->sec_decor, SpvDecorationArrayStride); spv_put(&b->sec_decor, 4u);
 
@@ -22421,6 +22423,28 @@ static bool ic_build_cs(struct xs_spirv_result *out, enum ic_compute_shader shad
     if (shader == IC_SPARSE_SCATTER)
     {
         ic_emit_sparse_scatter(b, var_gid, var_pc, var_src, var_dst, t_img_srv, t_img_uav);
+        goto function_end;
+    }
+    if (shader == IC_LINEAR_UPLOAD)
+    {
+        UINT32 src, dst, index, enabled, base, data, indexed, target;
+
+        ic_label(b, lbl_entry);
+        src = ic_load_var(b, t_img_srv, var_src);
+        index = ic_extract(b, b->t_u32, ic_load_var(b, b->t_v3u32, var_gid), 0);
+        enabled = ic_op2(b, SpvOpULessThan, b->t_bool, index, ic_fetch_u32(b, src, c_u1));
+        ic_sel_branch(b, enabled, lbl_active, lbl_exit, lbl_exit);
+        ic_label(b, lbl_active);
+        dst = ic_load_var(b, t_img_uav, var_dst);
+        base = ic_fetch_u32(b, src, b->c_u0);
+        data = ic_fetch_u32(b, src, ic_op2(b, SpvOpIAdd, b->t_u32, index, ic_const_u32(b, 16)));
+        /* A nonempty linear copy cannot start at the last dword index.
+         * That header identifies a list of individual dwords to zero. */
+        indexed = ic_op2(b, SpvOpIEqual, b->t_bool, base, ic_const_u32(b, UINT32_MAX));
+        target = ic_select(b, indexed, data, ic_op2(b, SpvOpIAdd, b->t_u32, base, index));
+        ic_write_u32(b, dst, target, ic_select(b, indexed, b->c_u0, data));
+        ic_branch(b, lbl_exit);
+        ic_label(b, lbl_exit);
         goto function_end;
     }
     if (shader == IC_WATCH_SCATTER || watch_vector)
@@ -22943,6 +22967,11 @@ bool xs_spirv_build_detile_cs(struct xs_spirv_result *out)
 bool xs_spirv_build_sparse_scatter_cs(struct xs_spirv_result *out)
 {
     return ic_build_cs(out, IC_SPARSE_SCATTER);
+}
+
+bool xs_spirv_build_linear_upload_cs(struct xs_spirv_result *out)
+{
+    return ic_build_cs(out, IC_LINEAR_UPLOAD);
 }
 
 bool xs_spirv_build_watch_scatter_cs(struct xs_spirv_result *out, bool vector, bool pairs)

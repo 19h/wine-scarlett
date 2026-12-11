@@ -523,6 +523,62 @@ enum xs_ft_kind
 extern LONG64 xs_ft_ticks[XS_FT_COUNT];
 extern LONG   xs_ft_calls[XS_FT_COUNT];
 extern bool   xs_draw_prof_enabled(void);
+
+/* XS_DRAW_SIG=1 (debug): the title's own draw list per frame. Every draw, dispatch and indirect execution is counted
+ * by shader pair and kind of call in its list, the lists given to a queue between two presents make up a frame, and
+ * each present logs what changed against the previous frame (DRAWSIG lines). A frame that looks different while its
+ * draw list is the same was drawn from different memory; one whose list differs was drawn differently by the title. */
+struct xs_drawsig_ent
+{
+    UINT64 key;     /* primary shader tag << 32 | pixel shader tag */
+    UINT64 units;   /* vertices x instances, thread groups, or the indirect maximum */
+    UINT32 calls;
+    UINT32 kind;    /* 'D' draw, 'C' dispatch, 'E' indirect, 'M' mesh dispatch */
+};
+extern bool   xs_drawsig_enabled(void);
+extern void   xs_drawsig_note(struct xs_cmd_list *cl, char kind, UINT64 units);
+extern void   xs_drawsig_submit(struct xs_cmd_list *const *lists, UINT count);
+extern void   xs_drawsig_present(struct xs_device *dev, UINT64 frame);
+
+/* XS_EI_PROBE=1 (debug): what the single-record indirect executions of a frame read. Each one is noted with its
+ * argument buffer, record offset and shader pair; at the present the records' range of every argument buffer is
+ * read back from the GPU next to the title's memory and the upload shadow, and when the readback has landed the
+ * records are compared with the frame before (EI_FLIP: a record whose first count went to or from zero, with the
+ * title's bytes and whether its 64-byte line was uploaded in that frame; EI_PROBE: the frame's totals). */
+struct xs_eiprobe_ent
+{
+    UINT64 va;      /* title address of the argument buffer: the probe keeps no reference to it */
+    UINT64 aoff;
+    UINT64 key;     /* primary shader tag << 32 | pixel shader tag */
+    UINT32 kind;    /* argument type of the command signature */
+    UINT32 buf;     /* index of the buffer in the frame's capture */
+    /* The record as the execution read it: the list copies it into the probe's readback ring where it stops
+     * recording (slot and generation of the ring buffer, offset in it; ~0: not taken). */
+    UINT32 slot, gen, at;
+    ID3D12Resource *host;   /* while recording: the host buffer the execution names, and the record's offset in it */
+    UINT64 host_off;
+};
+struct xs_cmd_queue;
+/* A writable buffer view as the card holds it in front of a dispatch, next to the title's own bytes. */
+struct xs_eiprobe_pre
+{
+    UINT64 va;              /* title address of the view */
+    UINT32 tag;             /* compute shader of the dispatch */
+    UINT32 table, entry;    /* where the view is bound */
+    UINT32 first;           /* first dispatch of its list that binds the address */
+    UINT32 slot, gen, at;   /* readback ring buffer, its generation, offset */
+    UINT32 cpu[8];          /* title memory when the dispatch was recorded */
+    UINT32 span_size, sample_id;
+};
+extern void xs_eiprobe_span(struct xs_cmd_list *cl, struct xs_resource *res, UINT64 va,
+        UINT32 size, UINT32 id, UINT32 entry);
+extern bool   xs_eiprobe_pre_tag(UINT32 tag);
+extern void   xs_eiprobe_pre(struct xs_cmd_list *cl, UINT32 tag, UINT32 table, UINT32 entry, UINT64 va);
+extern void   xs_eiprobe_capture(struct xs_cmd_list *cl);
+extern bool   xs_eiprobe_enabled(void);
+extern void   xs_eiprobe_note(struct xs_cmd_list *cl, struct xs_resource *arg, UINT64 aoff, UINT32 kind);
+extern void   xs_eiprobe_submit(struct xs_cmd_list *const *lists, UINT count);
+extern void   xs_eiprobe_present(struct xs_cmd_queue *q);
 extern LONG64 xs_dp_ticks[16];
 extern LONG   xs_dp_calls[16];
 /* 0=sync_tables 1=desc_lock_wait 2=desc_lock_hold 3=pend_flush 4=note_pages
@@ -1092,6 +1148,9 @@ struct xs_device
     volatile LONG sparse_legacy_watch_intervals; /* number of intervals in the last legacy watch scan */
     SRWLOCK epoch_queues_lock;
     struct xs_watch_scatter *watch_scatter;
+    ID3D12RootSignature *linear_upload_root;
+    ID3D12PipelineState *linear_upload_pso;
+    bool linear_upload_attempted;
     struct xs_texture_snapshot texture_upload_snapshots[XS_TEXTURE_PACK_WORKERS]; /* reused under upload_lock */
     struct xs_texture_upload *texture_upload_jobs; /* reused under upload_lock */
     ID3D12RootSignature *indirect_two_source_rs;
@@ -1537,6 +1596,8 @@ struct xs_pso
     ID3D12PipelineState             *host_pso;
     ID3D12PipelineState             *host_rect_pso;
     UINT8                            quad_pixel_mask;
+    bool                             dump_indirect_record;
+    bool                             dump_record_albedo;
     SRWLOCK                          quad_variant_lock;
     struct xs_pso                   *quad_variants[14];
     CRITICAL_SECTION                 compile_lock;
@@ -1546,6 +1607,8 @@ struct xs_pso
     ID3D12PipelineState             *compute_batch_pso;
     bool                             volatile_buffer_clear;
     bool                             indirect_initializer;
+    bool                             cull_setup, cull_batch, cull_pack;
+    bool                             indexed_setup, indexed_cull;
     bool                             compute_batch_xyz;
 #define XS_PSO_MAX_TABLES 8u
 #define XS_PSO_SLOT_WORDS 8u /* 512 descriptor slots per root table */
@@ -1690,6 +1753,15 @@ bool xs_stage_capture_view(struct xs_cmd_list *cl, UINT64 va, UINT32 size, UINT6
         struct xs_stage_ref *ref, struct gameos_read_epoch *epoch);
 bool xs_stage_reuse_view(struct xs_cmd_list *cl, const struct xs_stage_ref *ref);
 UINT64 xs_stage_sync_lists(struct xs_device *dev, struct xs_cmd_list *const *lists, UINT count);
+/* XS_STAGE_LATE: title memory written between a list's hand-over and its host submission (resource.c) */
+struct xs_stage_late;
+int xs_stage_late_mode(void);
+struct xs_stage_late *xs_stage_late_capture(struct xs_device *dev, struct xs_cmd_list *const *lists, UINT count);
+void xs_stage_late_addref(struct xs_stage_late *late);
+void xs_stage_late_release(struct xs_stage_late *late);
+UINT64 xs_stage_late_sync(struct xs_device *dev, struct xs_stage_late *const *lates, UINT count, UINT queue_type,
+        UINT32 waits);
+void xs_stage_late_frame(struct xs_device *dev, UINT64 frame);
 struct xs_stage_watch_cache *xs_stage_watch_get_worker(struct xs_device *dev, UINT32 worker_idx);
 void xs_cl_sref_reset(struct xs_cmd_list *cl);
 void xs_cl_sref_merge(struct xs_cmd_list *cl, const struct xs_cmd_list *bundle);
@@ -1862,6 +1934,19 @@ struct xs_cmd_list
         UINT groups, dispatches;
     } compute_batches[XS_COMPUTE_BATCH_BUCKETS];
     UINT                         compute_batch_count;
+    UINT64                       cull_offsets_va;
+    UINT64                       cull_target_address;
+    bool                         cull_compute_copy;
+    ID3D12Resource              *cull_target_buffer;
+    struct vkd3d_deferred_copy_args *cull_upload;
+    UINT32                       cull_record_count;
+    struct
+    {
+        struct xs_resource *arena;
+        UINT32 *upload;
+        struct vkd3d_buffer_clear_span *streams;
+        UINT capacity, allocated, count;
+    } indexed_reset;
     bool                         bar_seen_gfx, bar_seen_cmp;
     UINT64                       compute_paged_tables; /* tables of the currently bound paged resource heap */
     UINT64                       noted_mirror_tables[4]; /* table certificates already recorded on this list */
@@ -1885,6 +1970,14 @@ struct xs_cmd_list
     /* Per-command-list execution counts flushed to dev on Close for the realtime metrics HUD */
     UINT32                      hud_draws, hud_dispatches, hud_meshes, hud_indirects;
     UINT32                      hud_pso_binds, hud_barriers, hud_copies;
+    /* XS_DRAW_SIG (debug): what this list drew since Reset, by shader pair and kind of call */
+    struct xs_drawsig_ent      *dsig;
+    UINT32                      dsig_count, dsig_cap, dsig_last;
+    /* XS_EI_PROBE (debug): the single-record indirect executions of this list since Reset */
+    struct xs_eiprobe_ent      *eip;
+    UINT32                      eip_count, eip_cap, eip_done;
+    struct xs_eiprobe_pre      *eipp;
+    UINT32                      eipp_count, eipp_cap;
     /* Redundant back-to-back UAV/memory barrier tracking (XS_BARRIER_COALESCE, cleared on any GPU work) */
     bool                        uav_barrier_clean;
     UINT32                      uav_barrier_sb;
@@ -2172,6 +2265,8 @@ void xs_device_retire_uploads(struct xs_device *dev, ID3D12Fence *fence, UINT64 
 void xs_texture_publish_epoch(struct xs_resource *res, UINT64 epoch);
 void xs_device_destroy_uploads(struct xs_device *dev);
 void xs_device_init_watch_scatter(struct xs_device *dev);
+bool xs_record_linear_upload(struct xs_cmd_list *cl, ID3D12Resource *source, UINT offset,
+        struct xs_resource *target, UINT size);
 bool xs_device_upload_placed_textures(struct xs_upload_recording *upload,
         const struct xs_dirty_tex_item *texs, UINT32 count, bool *recorded);
 bool xs_stage_flush_gpu_copies(struct xs_device *dev, struct xs_upload_recording *upload,

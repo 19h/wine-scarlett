@@ -848,6 +848,7 @@ struct xs_dw_queue
     struct xs_dwrite_batch  *batches;
     UINT32                   batch_count, batch_cap;
     HANDLE                   thread, work_event;
+    bool                     stopping;
 };
 
 struct xs_device
@@ -951,8 +952,8 @@ struct xs_device
     UINT64                     cmp_waited_gfx_dw;
     UINT64                     gfx_waited_upload;
     UINT64                     cmp_waited_upload;
-    struct xs_dw_queue         shared_dw;            /* single epoch-ordered deferred-write worker for shared_host_queue */
-    struct xs_dw_queue         async_cmp_dw;         /* epoch-ordered deferred-write worker for async_compute_host_queue */
+    struct xs_dw_queue        *shared_dw;
+    struct xs_dw_queue        *async_cmp_dw;
     HANDLE                     sched_thread, sched_event;
     volatile LONG              sched_held;           /* held entries on all queues */
     volatile LONG              sched_stop;
@@ -2047,8 +2048,7 @@ struct xs_cmd_queue
     HANDLE                      present_done_event;
     bool                        shares_host_queue; /* host_queue is shared (direct or async_compute_host_queue) */
     bool                        is_async_compute_host; /* host_queue is dev->async_compute_host_queue (q1..q4) */
-    struct xs_dw_queue          own_dw;            /* deferred GPU-timeline writes for dedicated host queues */
-    struct xs_dw_queue         *dw;                /* points to &dev->shared_dw when shares_host_queue, else &q->own_dw */
+    struct xs_dw_queue         *dw;                /* one completion worker per host queue */
     ID3D12Fence                *dw_fence;          /* convenience pointer to dw->fence */
     /* GPU busy-time accounting (XS_GPU_PROF): one record per submission, completed by a waiter thread */
     struct xs_gp_rec           *gp_ring;

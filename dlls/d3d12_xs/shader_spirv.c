@@ -3386,7 +3386,7 @@ static UINT32 ensure_heap_ssbo_uav_array(struct spv_ctx *c)
     spv_put(&c->sec_types, SpvStorageClassStorageBuffer);
     add_decor1(c, c->var_heap_ssbo_uav, SpvDecorationDescriptorSet, c->mutable_heap_set);
     add_decor1(c, c->var_heap_ssbo_uav, SpvDecorationBinding, 0);
-    if (!c->uav_noncoherent)
+    if (!c->uav_noncoherent || (c->a8_rt_mask & XS_SHADER_COHERENT_HEAP_SSBO_UAV))
         add_decor(c, c->var_heap_ssbo_uav, SpvDecorationCoherent);
     return c->var_heap_ssbo_uav;
 }

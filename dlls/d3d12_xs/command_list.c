@@ -1199,11 +1199,13 @@ static void xs_eiprobe_note_compute(struct xs_cmd_list *cl)
             cl->cmp_user_data[2], cl->cmp_user_data[3], cl->cmp_user_data[4], cl->cmp_user_data[5], buf);
 }
 
+static void xs_cl_restore_graphics_root_state(struct xs_cmd_list *cl);
+
 static bool ensure_host_pso_bound(struct xs_cmd_list *cl)
 {
     ID3D12PipelineState *hp;
     UINT32 quad_mask = 0xf;
-    bool want_rect;
+    bool want_rect, dynamic;
     if (!cl->host_cl || !cl->cur_pso) return false;
     if (cl->dev && cl->dev->dump_collect) xs_dump_pass(cl);
     if (cl->cur_pso->is_compute && xs_eiprobe_enabled()) xs_eiprobe_note_compute(cl);
@@ -1260,7 +1262,24 @@ static bool ensure_host_pso_bound(struct xs_cmd_list *cl)
         if (!quad_mask) return false;
     }
 
-    hp = quad_mask < 0xf ? xs_pso_materialize_quad(cl->cur_pso, want_rect, quad_mask) : NULL;
+    dynamic = quad_mask < 0xf && cl->cur_pso->rs == cl->cur_gfx_rs && xs_root_sig_enable_quad_mask(cl->cur_gfx_rs);
+    hp = quad_mask < 0xf ? xs_pso_materialize_quad(cl->cur_pso, want_rect,
+            dynamic ? XS_QUAD_MASK_DYNAMIC : quad_mask) : NULL;
+    /* The ordinary pipeline remains usable while a variant is compiling. Change
+     * layouts only when the corresponding host pipeline is actually available. */
+    if (!cl->cur_pso->is_compute && (dynamic || cl->gfx_quad))
+    {
+        bool alternate = dynamic && hp && cl->cur_gfx_rs->quad_rs != cl->cur_gfx_rs->host_rs;
+
+        if (cl->gfx_quad != alternate || (alternate && cl->gfx_roots_clobbered))
+        {
+            cl->gfx_quad = alternate;
+            xs_cl_restore_graphics_root_state(cl);
+            cl->gfx_roots_clobbered = false;
+        }
+        if (dynamic && hp)
+            cl->dev->set_quad_mask((ID3D12GraphicsCommandList *)cl->host_cl, cl->cur_gfx_rs->quad_rs, quad_mask);
+    }
     if (!hp) hp = want_rect ? xs_pso_materialize_rect(cl->cur_pso) : xs_pso_materialize(cl->cur_pso);
     if (!hp) return false;
     if (cl->bound_host_pso != hp && !cl->compute_batch_count && !cl->mesh_merge.count)
@@ -1358,7 +1377,7 @@ static void xs_cl_restore_graphics_root_state(struct xs_cmd_list *cl)
     /* A repeated signature bind preserves host arguments. Force their
      * invalidation before replaying the guest state if it is still bound. */
     if (!cl->gfx_counted_root) ID3D12GraphicsCommandList6_SetGraphicsRootSignature(cl->host_cl, NULL);
-    ID3D12GraphicsCommandList6_SetGraphicsRootSignature(cl->host_cl, rs->host_rs);
+    ID3D12GraphicsCommandList6_SetGraphicsRootSignature(cl->host_cl, cl->gfx_quad ? rs->quad_rs : rs->host_rs);
     cl->gfx_counted_root = NULL;
     lim = rs->num_params < 64u ? rs->num_params : 64u;
     for (i = 0; i < lim; ++i)
@@ -1825,6 +1844,7 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
     cl->gfx_roots_clobbered = false;
     cl->cmp_roots_clobbered = false;
     cl->gfx_counted_root = NULL;
+    cl->gfx_quad = false;
     memset(cl->gfx_user_data, 0, sizeof(cl->gfx_user_data));
     memset(cl->cmp_user_data, 0, sizeof(cl->cmp_user_data));
     cl->gfx_guest_tables = cl->cmp_guest_tables = 0;
@@ -1882,6 +1902,7 @@ static void WINAPI xs_cl_ClearState(struct xs_cmd_list *cl, struct xs_pso *pso)
     if (cl->gfx_counted_root && cl->host_cl && cl->cur_gfx_rs)
         ID3D12GraphicsCommandList6_SetGraphicsRootSignature(cl->host_cl, cl->cur_gfx_rs->host_rs);
     cl->gfx_counted_root = NULL;
+    cl->gfx_quad = false;
     cl->cur_pso = pso;
     cl->cull_record_count = 0;
     cl->cur_gfx_rs = NULL;
@@ -4052,6 +4073,7 @@ static void xs_cl_restore_after_twin_pass(struct xs_cmd_list *cl)
     if (cl->cur_gfx_rs && cl->cur_gfx_rs->host_rs)
         ID3D12GraphicsCommandList6_SetGraphicsRootSignature(cl->host_cl, cl->cur_gfx_rs->host_rs);
     cl->gfx_counted_root = NULL;
+    cl->gfx_quad = false;
     if (cl->cur_gfx_rs) cl->gfx_roots_clobbered = true;
     if (cl->cur_cmp_rs) cl->cmp_roots_clobbered = true;
     cl->bound_host_pso = NULL;
@@ -5108,6 +5130,7 @@ static void WINAPI xs_cl_SetGraphicsRootSignature(struct xs_cmd_list *cl, struct
     if (cl->gfx_counted_root && cl->host_cl && (!rs || !rs->host_rs))
         ID3D12GraphicsCommandList6_SetGraphicsRootSignature(cl->host_cl, NULL);
     cl->gfx_counted_root = NULL;
+    cl->gfx_quad = false;
     cl->mesh_merge_tables = 0;
     xs_cl_invalidate_gfx_root_args(cl);
     memset(cl->gfx_root_kind, 0, sizeof(cl->gfx_root_kind));
@@ -8088,6 +8111,7 @@ static void xs_cl_replay_state(struct xs_cmd_list *cl)
     ID3D12DescriptorHeap *heaps[2];
     UINT n = 0, i;
     cl->gfx_counted_root = NULL;
+    cl->gfx_quad = false;
     if (!cl->host_cl) return;
     xs_cl_invalidate_gfx_root_args(cl);
     if (cl->bound_srv_heap && cl->bound_srv_heap->host_heap) heaps[n++] = cl->bound_srv_heap->host_heap;

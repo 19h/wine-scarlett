@@ -382,6 +382,8 @@ static void compute_shader_key(const void *bytecode, SIZE_T size, enum xs_hw_sta
     SIZE_T i;
 
     if (rs && rs->has_inline_sampler_slots) h1 ^= 0x3c2393aba97aa12bull;
+    if ((a8_rt_mask & XS_SHADER_QUAD_MASK_FLAGS) == XS_SHADER_QUAD_MASK_FLAGS && rs)
+        h1 ^= 0x5853515541440001ull ^ ((UINT64)xs_quad_mask_offset(rs) << 32);
     if (a8_rt_mask & XS_SHADER_RAW_WINDOW) h1 ^= 0x5853524157520003ull;
     if (a8_rt_mask & XS_SHADER_SSBO_BUF_SRV) h1 ^= 0x58535353424f5352ull;
     if (a8_rt_mask & XS_SHADER_SSBO_ROOT_SRV) h1 ^= 0x5853524f4f545353ull;

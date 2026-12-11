@@ -1247,6 +1247,7 @@ struct d3d12_root_signature
     VkDescriptorSetLayout mesh_batch_layout;
     unsigned int mesh_batch_set_index;
     unsigned int mesh_batch_address_offset;
+    unsigned int quad_mask_offset;
 
     struct d3d12_root_parameter *parameters;
     unsigned int parameter_count;

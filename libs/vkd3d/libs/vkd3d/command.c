@@ -6419,6 +6419,18 @@ void CDECL d3d12_command_list_set_scarlett_descriptor_table(ID3D12GraphicsComman
             index, handle, guest_index + 1);
 }
 
+void CDECL vkd3d_scarlett_set_quad_mask(ID3D12GraphicsCommandList *iface,
+        ID3D12RootSignature *signature, UINT mask)
+{
+    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList6((ID3D12GraphicsCommandList6 *)iface);
+    const struct d3d12_root_signature *root = unsafe_impl_from_ID3D12RootSignature(signature);
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+
+    if (!root || !root->quad_mask_offset || root->device != list->device) return;
+    VK_CALL(vkCmdPushConstants(list->vk_command_buffer, root->vk_pipeline_layout,
+            VK_SHADER_STAGE_ALL, root->quad_mask_offset, sizeof(mask), &mask));
+}
+
 static void d3d12_command_list_set_root_constants(struct d3d12_command_list *list,
         enum vkd3d_pipeline_bind_point bind_point, unsigned int index, unsigned int offset,
         unsigned int count, const void *data)

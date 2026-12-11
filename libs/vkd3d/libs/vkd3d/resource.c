@@ -3231,10 +3231,44 @@ void vkd3d_view_decref(void *view, struct d3d12_device *device)
         vkd3d_desc_object_cache_push(&device->cbuffer_desc_cache, u.object);
 }
 
+struct cbuffer_batch_entry
+{
+    struct vkd3d_cbuffer_desc *desc;
+    uint64_t recent;
+};
+
+static __thread struct
+{
+    struct d3d12_device *device;
+    struct cbuffer_batch_entry entries[64];
+    unsigned int replaced_count;
+    void *replaced[32];
+} cbuffer_batch;
+
+static void d3d12_desc_release_replaced(void)
+{
+    unsigned int i;
+
+    for (i = 0; i < cbuffer_batch.replaced_count; ++i)
+        vkd3d_view_decref(cbuffer_batch.replaced[i], cbuffer_batch.device);
+    cbuffer_batch.replaced_count = 0;
+}
+
 static inline bool d3d12_desc_replace(struct d3d12_desc *dst, void *view, struct d3d12_device *device)
 {
     void *old = vkd3d_atomic_exchange_ptr(&dst->s.u.object, view);
-    if (old)
+    if (old && cbuffer_batch.device == device)
+    {
+        /* Updating a table walks consecutive slots, but their old payloads
+         * can be scattered across the entire object cache. Transfer the
+         * slot's old reference to this batch until its header is hot.
+         * The new reference and the dirty bit are published as usual. */
+        __builtin_prefetch(old, 1);
+        cbuffer_batch.replaced[cbuffer_batch.replaced_count++] = old;
+        if (cbuffer_batch.replaced_count == ARRAY_SIZE(cbuffer_batch.replaced))
+            d3d12_desc_release_replaced();
+    }
+    else if (old)
         vkd3d_view_decref(old, device);
     return old != view;
 }
@@ -4720,18 +4754,6 @@ bool vkd3d_create_texture_view(struct d3d12_device *device, uint32_t magic, VkIm
     return true;
 }
 
-struct cbuffer_batch_entry
-{
-    struct vkd3d_cbuffer_desc *desc;
-    uint64_t recent;
-};
-
-static __thread struct
-{
-    struct d3d12_device *device;
-    struct cbuffer_batch_entry entries[64];
-} cbuffer_batch;
-
 void vkd3d_begin_cbuffer_batch(struct d3d12_device *device)
 {
     cbuffer_batch.device = device;
@@ -4741,6 +4763,7 @@ void vkd3d_end_cbuffer_batch(void)
 {
     unsigned int i;
 
+    d3d12_desc_release_replaced();
     for (i = 0; i < ARRAY_SIZE(cbuffer_batch.entries); ++i)
     {
         if (cbuffer_batch.entries[i].desc) vkd3d_view_decref(cbuffer_batch.entries[i].desc, cbuffer_batch.device);

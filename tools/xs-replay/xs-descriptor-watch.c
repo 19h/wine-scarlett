@@ -1,8 +1,9 @@
 /* Drive shader-visible write-watch scans through the XS submit path.
  * Run with XS_COALESCE_MS=0 to resubmit the same completed command list.
  * XS_WATCH_TIMING=1 enables per-submit timing for the descriptor timing modes.
- * Append --bound to --paged-rewrite or --paged-staged-distinct to include
+ * Append --bound to --rewrite, --paged-rewrite or --paged-staged-distinct to include
  * the backend's flush of a bound heap in the fenced submit timing.
+ * Use --rewrite for hosts whose descriptor limit is below the XS paged heap size.
  * Append --write-payload to --paged-staged-distinct to refresh distinct mirrors.
  * Pass a byte width and watched page count after --write-payload,
  * --keep-payload or --revoke-payload to vary the distinct-view workload.
@@ -1466,7 +1467,8 @@ int main(int argc, char **argv)
     const bool history_stream = argc == 2 && !strcmp(argv[1], "--paged-history-stream");
     const bool at_history_limit = history_stream || (argc == 2 && !strcmp(argv[1], "--paged-history-limit"));
     const bool overflow = at_history_limit || (argc == 2 && !strcmp(argv[1], "--paged-overflow"));
-    const bool rewrite = va_dense || paged_rewrite || staged_rewrite || (argc == 2 && !strcmp(argv[1], "--rewrite"));
+    const bool rewrite = va_dense || paged_rewrite || staged_rewrite
+            || ((argc == 2 || bound) && !strcmp(argv[1], "--rewrite"));
     const bool paged = api_paged || va_churn || va_partial || paged_rewrite || scattered || overflow || staged
             || (argc == 2 && !strcmp(argv[1], "--paged-timing"));
     const bool timing = rewrite || paged || (argc == 2 && !strcmp(argv[1], "--timing"));
@@ -1541,7 +1543,7 @@ int main(int argc, char **argv)
         return watch_index_parity();
     if (argc == 2 && !strcmp(argv[1], "--watch-groups"))
         return grouped_watch_parity();
-    EXPECT(argc <= 2 || api_copy || (argc == 3 && api_distinct) || (bound && (paged_rewrite || staged_distinct))
+    EXPECT(argc <= 2 || api_copy || (argc == 3 && api_distinct) || (bound && rewrite)
             || (argc == 3 && write_payload) || sized);
     EXPECT(staged_width && staged_width <= STAGED_MAX_WIDTH && page_count && (!sized || page_count <= PAGES));
     dll = LoadLibraryA("d3d12_xs.dll");

@@ -578,6 +578,38 @@ Run the same executable with `--release-pending` and each of
 `XS_MULTI_QUEUE=0` and `XS_MULTI_QUEUE=1`. The test holds the host queue
 behind a CPU gate, releases the guest queue and device, then opens the gate.
 The host fence must complete and the shared or dedicated worker must exit.
+Use `--fence-set` to exercise ANY and ALL with distinct completion values.
+
+### Experimental linear texture readback
+
+`XS_LINEAR_READBACK=1` publishes private, linear, single-mip, single-layer
+2D placed images after a transition from a writable state. A same-state UAV
+barrier also qualifies. The transfer is recorded at the end of the command
+piece. The scheduler's graphics and compute queues publish in submission
+order before nonshared guest fence events and deferred labels. This path
+requires the XS wait scheduler and a matching GameOS NTDLL.
+`XS_NO_READBACK=1` disables the experiment. `XS_LINEAR_TRACE=1` logs each
+attempt, including rejected mappings.
+
+Use the matching private header to build the fixture with the queue fixture's
+compiler flags. Run it on the software runner with two host queues.
+
+```sh
+x86_64-w64-mingw32-gcc -O2 -Wall -I dlls/d3d12_xs -I "$wine_build/include" \
+    -I include -I libs/vkd3d/include -I libs/vkd3d/include/vulkan \
+    -o "$scene/xs-linear-readback.exe" tools/xs-replay/xs-linear-readback.c
+for ms in 0 2; do
+    env -u DISPLAY WINE_GAMEOS=1 WINEPREFIX="$test_prefix" XS_COALESCE_MS="$ms" \
+        XS_LINEAR_READBACK=1 XS_ASYNC_COMPUTE_Q=1 "$wine_build/wine" "$scene/xs-linear-readback.exe"
+done
+```
+
+The fixture checks row padding, mapping reuse, interior aliases, registration
+changes, and a dependent compute signal while CPU publication is delayed.
+The experiment infers writes from transitions. It can copy unchanged data
+and miss stores without a barrier. It skips transfers over 4 MiB, tiled and
+physical mappings, and stale allocation epochs. It does not merge racing CPU
+stores or order independent dedicated queues. Keep it off by default.
 
 `XS_IRRADIANCE_EXACT=1` adds a subgroup vote at the verified forward VCC
 branches of the captured `CS_Shade` and `CS_ShadeSecondary` shaders on 32-lane

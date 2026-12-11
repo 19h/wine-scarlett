@@ -434,6 +434,28 @@ static bool xs_vai_find_lockless(const struct xs_device *dev, UINT64 va, UINT64 
     return false;
 }
 
+/* Caller holds dev->lock. A newer alias may lie entirely inside the
+ * destination. Walk the intervals certified by each lookup, including
+ * boundaries within a bucket. Never dereference a saved weak pointer. */
+bool xs_va_owns_range_locked(struct xs_device *dev, const struct xs_va_range *range,
+        const struct xs_resource *owner, ID3D12Resource *image)
+{
+    UINT64 va = range->first;
+
+    if (dev->va_range_incomplete || va > range->last) return false;
+    for (;;)
+    {
+        const struct xs_vai_cache_ent *ce = &xs_vai_cache[xs_vai_hash(va >> 16, 6)];
+        struct xs_resource *res;
+
+        if (!xs_vai_find_lockless(dev, va, NULL, &res) || !res || res != owner
+                || !ReadAcquire(&res->hdr.m_RefCount) || res->host_res != image)
+            return false;
+        if (ce->last >= range->last) return true;
+        va = ce->last + 1;
+    }
+}
+
 /* Newest registered range containing va (shared lock only). */
 static struct xs_resource *xs_vai_find(struct xs_device *dev, UINT64 va, UINT64 *offset_out)
 {

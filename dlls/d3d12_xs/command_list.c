@@ -531,6 +531,7 @@ static inline void xs_cl_eiw_close(struct xs_cmd_list *cl)
 static void xs_diag_cb_close(struct xs_cmd_list *cl, UINT32 reason);
 
 static void xs_cl_flush_deferred_barriers(struct xs_cmd_list *cl);
+static void xs_flush_linear_copies(struct xs_cmd_list *cl);
 
 /* XS_CHECKPOINTS: marker for a non-draw command (kind 'X'), so hangs between draws can be attributed */
 static void xs_cl_cmd_mark(struct xs_cmd_list *cl, const char *name)
@@ -1634,6 +1635,7 @@ static ULONG WINAPI xs_cl_Release(struct xs_cmd_list *cl)
         if (cl->eip) HeapFree(GetProcessHeap(), 0, cl->eip);
         if (cl->eipp) HeapFree(GetProcessHeap(), 0, cl->eipp);
         if (cl->dw) HeapFree(GetProcessHeap(), 0, cl->dw);
+        xs_readbacks_release(cl->rb, cl->rb_count);
         if (cl->rb) HeapFree(GetProcessHeap(), 0, cl->rb);
         while (cl->part_count)
             xs_device_put_host_list(cl->dev, cl->parts[--cl->part_count].recording);
@@ -1678,6 +1680,7 @@ static HRESULT xs_cl_Close_i(struct xs_cmd_list *cl)
     xs_cl_finish_indexed_job(cl);
     xs_cl_eiw_close(cl);
     xs_cl_flush_deferred_barriers(cl);
+    xs_flush_linear_copies(cl);
     memset(cl->indirect_recent_sources, 0, sizeof(cl->indirect_recent_sources));
     xs_cl_leave_scratch(cl);
     if (cl->eip_done < cl->eip_count) xs_eiprobe_capture(cl);
@@ -1783,6 +1786,7 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
     cl->dbg_ts_count = 0;
     cl->dbg_op_count = 0;
     cl->dw_count = 0;
+    xs_readbacks_release(cl->rb, cl->rb_count);
     cl->rb_count = 0;
     cl->stg_count = 0;
     cl->tbl_count = 0;
@@ -3399,6 +3403,265 @@ static void WINAPI xs_cl_CopyBufferRegion(struct xs_cmd_list *cl, struct xs_reso
     }
 }
 
+/* Hold one transfer per linear image and closed piece. A guest reset may
+ * release its reference before a deferred submission or its completion. */
+struct xs_linear_copy
+{
+    struct xs_linear_copy *next;
+    struct xs_linear_pool *pool;
+    UINT bucket;
+    LONG refs;
+    struct xs_resource *owner;
+    ID3D12Resource *image, *buffer;
+    D3D12_RESOURCE_STATES state;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
+    struct gameos_readback copy;
+    struct xs_va_range range;
+    UINT64 generation;
+};
+
+struct xs_linear_pool
+{
+    SRWLOCK lock;
+    LONG refs;
+    UINT idle;
+    struct xs_linear_copy *free_list[7];
+};
+
+static void xs_free_linear_copy(struct xs_linear_copy *c)
+{
+    ID3D12Resource_Unmap(c->buffer, 0, NULL);
+    ID3D12Resource_Release(c->buffer);
+    free(c);
+}
+
+void xs_linear_pool_release(struct xs_linear_pool *pool)
+{
+    struct xs_linear_copy *c;
+    UINT i;
+    if (!pool || InterlockedDecrement(&pool->refs)) return;
+    for (i = 0; i < ARRAY_SIZE(pool->free_list); ++i)
+        while ((c = pool->free_list[i]))
+        {
+            pool->free_list[i] = c->next;
+            xs_free_linear_copy(c);
+        }
+    free(pool);
+}
+
+static struct xs_linear_copy *xs_linear_acquire(struct xs_device *dev, UINT64 bytes)
+{
+    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
+    struct xs_linear_pool *pool = __atomic_load_n(&dev->linear_pool, __ATOMIC_ACQUIRE);
+    D3D12_RESOURCE_DESC bd = {0};
+    struct xs_linear_copy *c;
+    UINT bucket = 0;
+    void *data;
+
+    while ((65536u << bucket) < bytes && bucket + 1 < ARRAY_SIZE(pool->free_list)) ++bucket;
+    if ((65536u << bucket) < bytes) return NULL;
+    if (!pool)
+    {
+        if (!(pool = calloc(1, sizeof(*pool)))) return NULL;
+        pool->refs = 1;
+        if (InterlockedCompareExchangePointer((void **)&dev->linear_pool, pool, NULL))
+        {
+            free(pool);
+            pool = __atomic_load_n(&dev->linear_pool, __ATOMIC_ACQUIRE);
+        }
+    }
+    AcquireSRWLockExclusive(&pool->lock);
+    if ((c = pool->free_list[bucket]))
+    {
+        pool->free_list[bucket] = c->next;
+        pool->idle -= 65536u << bucket;
+    }
+    ReleaseSRWLockExclusive(&pool->lock);
+    if (!c)
+    {
+        if (!(c = calloc(1, sizeof(*c)))) return NULL;
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = 65536u << bucket;
+        bd.Height = bd.DepthOrArraySize = bd.MipLevels = bd.SampleDesc.Count = 1;
+        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(ID3D12Device2_CreateCommittedResource(dev->host_dev, &heap, 0, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
+                NULL, &IID_ID3D12Resource, (void **)&c->buffer))
+                || FAILED(ID3D12Resource_Map(c->buffer, 0, NULL, &data)))
+        {
+            if (c->buffer) ID3D12Resource_Release(c->buffer);
+            free(c);
+            return NULL;
+        }
+        c->copy.source = (UINT_PTR)data;
+        c->bucket = bucket;
+        c->pool = pool;
+    }
+    InterlockedIncrement(&pool->refs);
+    c->refs = 1;
+    return c;
+}
+
+bool xs_linear_readback_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0)
+    {
+        const char *opt = XS_GETENV("XS_LINEAR_READBACK");
+        enabled = opt && !strcmp(opt, "1") && !XS_GETENV("XS_NO_READBACK") && xs_waits_enabled();
+    }
+    return enabled;
+}
+
+void xs_readbacks_ref(const struct xs_readback *records, UINT count)
+{
+    UINT i;
+    for (i = 0; i < count; ++i)
+        if (records[i].linear) InterlockedIncrement(&records[i].linear->refs);
+}
+
+void xs_readbacks_release(const struct xs_readback *records, UINT count)
+{
+    UINT i;
+    for (i = 0; i < count; ++i)
+    {
+        struct xs_linear_copy *c = records[i].linear;
+        struct xs_linear_pool *pool;
+        if (!c || InterlockedDecrement(&c->refs)) continue;
+        ID3D12Resource_Release(c->image);
+        pool = c->pool;
+        AcquireSRWLockExclusive(&pool->lock);
+        if (pool->idle + (65536u << c->bucket) <= (64u << 20))
+        {
+            c->next = pool->free_list[c->bucket];
+            pool->free_list[c->bucket] = c;
+            pool->idle += 65536u << c->bucket;
+            c = NULL;
+        }
+        ReleaseSRWLockExclusive(&pool->lock);
+        if (c) xs_free_linear_copy(c);
+        xs_linear_pool_release(pool);
+    }
+}
+
+static LONG xs_linear_call(ULONG op, void *data, ULONG bytes, void *out, ULONG size)
+{
+    typedef LONG (WINAPI *graphics_call)(ULONG, void *, ULONG, void *, ULONG);
+    static graphics_call call;
+
+    if (!call) call = (graphics_call)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
+    return call ? call(op, data, bytes, out, size) : -1;
+}
+
+static void xs_linear_transition(struct xs_cmd_list *cl, struct xs_resource *r,
+        D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after, bool invalidate)
+{
+    const UINT writes = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+            | D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_RESOLVE_DEST;
+    D3D12_RESOURCE_DESC hd;
+    struct gameos_read_epoch epoch;
+    UINT64 generation;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp;
+    struct gameos_read_range range;
+    struct xs_linear_copy *c;
+    UINT i, rows;
+    UINT64 bytes, row_size;
+
+    if (!r->is_placed_x || r->is_tiled || r->is_raw_placed || !r->cpu_ptr || !r->xbox_va
+            || r->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || r->desc.DepthOrArraySize != 1
+            || r->desc.MipLevels != 1 || r->desc.SampleDesc.Count > 1 || r->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+            || !xs_linear_readback_enabled()) return;
+
+    for (i = cl->part_count ? cl->parts[cl->part_count - 1].rb_end : 0; i < cl->rb_count; ++i)
+        if ((c = cl->rb[i].linear) && c->image == r->host_res)
+        {
+            /* A discard or an unfinished split transition invalidates
+             * the earlier write. No transfer has been recorded yet. */
+            if (invalidate)
+            {
+                xs_readbacks_release(&cl->rb[i], 1);
+                cl->rb[i].linear = NULL;
+            }
+            else c->state = after;
+            return;
+        }
+    if (invalidate || !(before & writes)) return;
+    hd = ID3D12Resource_GetDesc(r->host_res);
+    ID3D12Device2_GetCopyableFootprints(cl->dev->host_dev, &hd, 0, 1, 0, &fp, &rows, &row_size, &bytes);
+    if (!bytes || bytes > r->size_bytes || !row_size || !rows || rows != hd.Height || fp.Offset
+            || bytes != (rows - 1ull) * fp.Footprint.RowPitch + row_size
+            || fp.Footprint.RowPitch != ((row_size + 255ull) & ~255ull)) return;
+    if (cl->rb_count == cl->rb_cap)
+    {
+        UINT cap = cl->rb_cap ? cl->rb_cap * 2 : 16;
+        struct xs_readback *rb = cl->rb ? HeapReAlloc(GetProcessHeap(), 0, cl->rb, cap * sizeof(*rb))
+                : HeapAlloc(GetProcessHeap(), 0, cap * sizeof(*rb));
+        if (!rb) return;
+        cl->rb = rb;
+        cl->rb_cap = cap;
+    }
+    generation = ReadNoFence64(&cl->dev->va_index.change);
+    range = (struct gameos_read_range){r->xbox_va, bytes};
+    if (xs_linear_call(GAMEOS_QUERY_READABLE_RANGES, &range, sizeof(range), &epoch, sizeof(epoch))
+            || range.readable != bytes || !epoch.sequence || !(c = xs_linear_acquire(cl->dev, bytes))) return;
+    c->generation = generation;
+    c->copy.epoch = epoch;
+    c->image = r->host_res;
+    ID3D12Resource_AddRef(c->image);
+    c->state = after;
+    c->owner = r;
+    c->range = (struct xs_va_range){r->xbox_va, r->xbox_va + bytes - 1};
+    c->copy.address = r->xbox_va;
+    c->copy.rows = rows;
+    c->copy.pitch = fp.Footprint.RowPitch;
+    c->copy.row_bytes = row_size;
+    c->footprint = fp;
+    cl->rb[cl->rb_count++] = (struct xs_readback){.linear = c};
+}
+
+static void xs_flush_linear_copies(struct xs_cmd_list *cl)
+{
+    UINT i;
+    for (i = cl->part_count ? cl->parts[cl->part_count - 1].rb_end : 0; i < cl->rb_count; ++i)
+    {
+        struct xs_linear_copy *c = cl->rb[i].linear;
+        D3D12_RESOURCE_BARRIER b = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+        D3D12_TEXTURE_COPY_LOCATION dst = {0}, src = {0};
+
+        if (!c) continue;
+        b.Transition.pResource = c->image;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = c->state;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        if (c->state != D3D12_RESOURCE_STATE_COPY_SOURCE)
+            ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, 1, &b);
+        dst.pResource = c->buffer;
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint = c->footprint;
+        src.pResource = c->image;
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        ID3D12GraphicsCommandList6_CopyTextureRegion(cl->host_cl, &dst, 0, 0, 0, &src, NULL);
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        b.Transition.StateAfter = c->state;
+        if (c->state != D3D12_RESOURCE_STATE_COPY_SOURCE)
+            ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, 1, &b);
+    }
+}
+
+static void xs_land_linear_copy(struct xs_device *dev, struct xs_linear_copy *c)
+{
+    struct gameos_readback copy = c->copy;
+    LONG status = -1;
+    EnterCriticalSection(&dev->lock);
+    if (xs_va_range_unchanged(dev, &c->range, c->generation, ReadNoFence64(&dev->va_index.change))
+            && xs_va_owns_range_locked(dev, &c->range, c->owner, c->image))
+        status = xs_linear_call(GAMEOS_PUBLISH_READBACK, &copy, sizeof(copy), NULL, 0);
+    LeaveCriticalSection(&dev->lock);
+    if (XS_GETENV("XS_LINEAR_TRACE"))
+        WARN("LINTEST f=%I64u va=%I64x %ux%u %u size=%I64u st=%lx\n", dev->dbg_present_count, copy.address,
+                c->footprint.Footprint.Width, copy.rows, (UINT)c->footprint.Footprint.Format,
+                c->range.last - c->range.first + 1, status);
+}
+
 /* Put what a GPU copy wrote into a title buffer at the title's address when the list has run.
  * The console shares memory: after a texture-to-buffer copy the title simply reads the bytes (it meters its
  * exposure this way every frame, from 5x1 and 1x1 float targets). Our host buffer for a placed buffer is a separate
@@ -3408,6 +3671,11 @@ void xs_apply_readback(struct xs_device *dev, const struct xs_readback *r)
 {
     UINT64 off = 0;
     struct xs_resource *res;
+    if (r->linear)
+    {
+        xs_land_linear_copy(dev, r->linear);
+        return;
+    }
     if (!dev || !dev->rb_ptr || !r->bytes || (UINT64)r->rb_off + r->bytes > dev->rb_size) return;
     res = xs_va_lookup(dev, r->title_va, &off);
     if (xs_eiprobe_enabled() && xs_eiprobe_hash_frame(dev->dbg_present_count + 1))
@@ -3524,6 +3792,7 @@ static void xs_cl_note_readback(struct xs_cmd_list *cl, struct xs_resource *dr, 
         cl->rb = nr;
         cl->rb_cap = nc;
     }
+    cl->rb[cl->rb_count].linear = NULL;
     cl->rb[cl->rb_count].title_va = dr->xbox_va + dst->PlacedFootprint.Offset + first;
     cl->rb[cl->rb_count].rb_off = (UINT32)(slot + first);
     cl->rb[cl->rb_count].bytes = (UINT32)bytes;
@@ -4554,6 +4823,8 @@ static UINT32 WINAPI xs_cl_ResourceBarrier(struct xs_cmd_list *cl, UINT num, con
             /* Strip Xbox-only extended state bits above 0x3FFFFFF */
             b.Transition.StateBefore &= 0x00ffffffu;
             b.Transition.StateAfter  &= 0x00ffffffu;
+            xs_linear_transition(cl, xr, b.Transition.StateBefore, b.Transition.StateAfter,
+                    !!(b.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY));
             if (b.Transition.StateBefore == b.Transition.StateAfter) continue;
             /* Buffers have no Vulkan image layout: pure read-to-read transitions carry zero hazard. */
             if (coalesce && xr->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
@@ -7438,6 +7709,9 @@ static void WINAPI xs_cl_Barrier(struct xs_cmd_list *cl, UINT32 num_groups, cons
                     if (!xr || !xr->host_res) continue;
                     sb = xs_barrier_layout_to_state(tb->LayoutBefore);
                     sa = xs_barrier_layout_to_state(tb->LayoutAfter);
+                    xs_linear_transition(cl, xr, sb, sa, tb->SyncAfter == D3D12_BARRIER_SYNC_SPLIT
+                            || (tb->Flags & D3D12_TEXTURE_BARRIER_FLAG_DISCARD)
+                            || tb->LayoutAfter == D3D12_BARRIER_LAYOUT_UNDEFINED);
                     twin = xr->uav_depth_twin || xr->uav_stencil_twin;
 
                     if (sb != sa)
@@ -7627,6 +7901,9 @@ static void WINAPI xs_cl_Barrier(struct xs_cmd_list *cl, UINT32 num_groups, cons
                 if (!xr || !xr->host_res) continue;
                 sb = xs_barrier_layout_to_state(tb->LayoutBefore);
                 sa = xs_barrier_layout_to_state(tb->LayoutAfter);
+                xs_linear_transition(cl, xr, sb, sa, tb->SyncAfter == D3D12_BARRIER_SYNC_SPLIT
+                        || (tb->Flags & D3D12_TEXTURE_BARRIER_FLAG_DISCARD)
+                        || tb->LayoutAfter == D3D12_BARRIER_LAYOUT_UNDEFINED);
                 twin = xr->uav_depth_twin || xr->uav_stencil_twin;
                 if (count && (twin || (sb == sa && count == ARRAY_SIZE(barriers))))
                 {
@@ -7901,6 +8178,7 @@ static bool xs_cl_cut(struct xs_cmd_list *cl)
         cl->part_cap = nc;
     }
     xs_cl_flush_deferred_barriers(cl);
+    xs_flush_linear_copies(cl);
     xs_cl_leave_scratch(cl);
     if (cl->eip_done < cl->eip_count) xs_eiprobe_capture(cl);
     hr = ID3D12GraphicsCommandList6_Close(cl->host_cl);

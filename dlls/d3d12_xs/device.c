@@ -236,6 +236,7 @@ static ULONG WINAPI xs_fence_Release(struct xs_fence *f)
     if (!r)
     {
         if (f->host_fence) ID3D12Fence_Release(f->host_fence);
+        if (f->published_fence) ID3D12Fence_Release(f->published_fence);
         if (f->gpu_va_mem) VirtualFree(f->gpu_va_mem, 0, MEM_RELEASE);
         xs_priv_destroy(&f->priv);
         xs_device_release(f->dev);
@@ -250,7 +251,8 @@ static HRESULT WINAPI xs_fence_SetName(struct xs_fence *f, LPCWSTR n) { if (f->h
 static void WINAPI xs_fence_GetDevice(struct xs_fence *f, REFIID riid, void **out) { if (out) { xs_device_addref(f->dev); *out = f->dev; } }
 static UINT64 WINAPI xs_fence_GetCompletedValue(struct xs_fence *f)
 {
-    UINT64 v = f->host_fence ? ID3D12Fence_GetCompletedValue(f->host_fence) : f->shadow_val;
+    ID3D12Fence *fence = f->published_fence ? f->published_fence : f->host_fence;
+    UINT64 v = fence ? ID3D12Fence_GetCompletedValue(fence) : f->shadow_val;
     /* never move the GPU-address copy backwards: a queue signal may have published a value still in flight */
     if (f->gpu_va_mem && *f->gpu_va_mem < v) *f->gpu_va_mem = v;
     return v;
@@ -261,7 +263,7 @@ static HRESULT WINAPI xs_fence_SetEventOnCompletion(struct xs_fence *f, UINT64 v
     {
         if (f->dev && f->dev->sched_held && ID3D12Fence_GetCompletedValue(f->host_fence) < val)
             xs_device_flush_deferred(f->dev);
-        return ID3D12Fence_SetEventOnCompletion(f->host_fence, val, ev);
+        return ID3D12Fence_SetEventOnCompletion(f->published_fence ? f->published_fence : f->host_fence, val, ev);
     }
     if (ev) SetEvent(ev);
     return S_OK;
@@ -270,6 +272,7 @@ static HRESULT WINAPI xs_fence_Signal(struct xs_fence *f, UINT64 val)
 {
     f->shadow_val = val;
     if (f->gpu_va_mem) *f->gpu_va_mem = val;
+    if (f->published_fence) ID3D12Fence_Signal(f->published_fence, val);
     return f->host_fence ? ID3D12Fence_Signal(f->host_fence, val) : S_OK;
 }
 static D3D12_FENCE_FLAGS WINAPI xs_fence_GetCreationFlags(struct xs_fence *f) { return f->flags; }
@@ -302,6 +305,8 @@ HRESULT xs_fence_create(struct xs_device *dev, UINT64 init_val, D3D12_FENCE_FLAG
     if (f->gpu_va_mem) *f->gpu_va_mem = init_val;
     hr = ID3D12Device2_CreateFence(dev->host_dev, init_val, flags & D3D12_FENCE_FLAG_SHARED,
             &IID_ID3D12Fence, (void **)&f->host_fence);
+    if (SUCCEEDED(hr) && f->gpu_va_mem && !flags && xs_linear_readback_enabled())
+        hr = ID3D12Device2_CreateFence(dev->host_dev, init_val, 0, &IID_ID3D12Fence, (void **)&f->published_fence);
     if (FAILED(hr))
     {
         xs_fence_Release(f);
@@ -4392,6 +4397,7 @@ void xs_device_release(struct xs_device *dev)
             HeapFree(GetProcessHeap(), 0, dev->indirect_upload_slabs);
         }
         xs_device_destroy_host_list_pool(dev);
+        xs_linear_pool_release(dev->linear_pool);
         if (dev->host_dev) ID3D12Device2_Release(dev->host_dev);
         if (dev->host_dev0) ID3D12Device_Release(dev->host_dev0);
         if (dev->va_nodes) HeapFree(GetProcessHeap(), 0, dev->va_nodes);
@@ -5172,7 +5178,7 @@ static HRESULT WINAPI xs_dev_SetEventOnMultipleFenceCompletion(struct xs_device 
     for (i = 0; i < num; ++i)
     {
         if (!fences[i] || !fences[i]->host_fence) goto done;
-        host[i] = fences[i]->host_fence;
+        host[i] = fences[i]->published_fence ? fences[i]->published_fence : fences[i]->host_fence;
     }
     if (ReadAcquire(&dev->sched_held)) xs_device_flush_deferred(dev);
     hr = ID3D12Device2_SetEventOnMultipleFenceCompletion(dev->host_dev, host, vals, num, flags, ev);

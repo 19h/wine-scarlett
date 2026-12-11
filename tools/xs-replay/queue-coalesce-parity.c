@@ -352,6 +352,43 @@ static int held_run(HMODULE dll, struct xs_cmd_queue *queue, void *allocator, ID
     return 0;
 }
 
+/* Retain only host objects while the last pending guest signal owns the
+ * device. The guest queue must release without waiting for our CPU gate,
+ * and its worker must drain and exit, including on the last device release. */
+static int release_pending(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue)
+{
+    struct xs_fence *gate, *done;
+    ID3D12Fence *host_gate, *host_done;
+    HANDLE worker;
+    BOOL shared = queue->shares_host_queue;
+
+    EXPECT(queue->dw && DuplicateHandle(GetCurrentProcess(), queue->dw->thread, GetCurrentProcess(),
+            &worker, SYNCHRONIZE, FALSE, 0));
+    CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&gate));
+    CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&done));
+    host_gate = gate->host_fence;
+    host_done = done->host_fence;
+    ID3D12Fence_AddRef(host_gate);
+    ID3D12Fence_AddRef(host_done);
+    CHECK(ID3D12CommandQueue_Wait(queue->host_queue, host_gate, 1));
+    CHECK(METHOD(queue, 16, order_fn)(queue, done, 7));
+    EXPECT(!ID3D12Fence_GetCompletedValue(host_done));
+    EXPECT(!IUnknown_Release((IUnknown *)queue));
+    IUnknown_Release((IUnknown *)gate);
+    IUnknown_Release((IUnknown *)done);
+    IUnknown_Release((IUnknown *)device);
+    EXPECT(WaitForSingleObject(worker, 20) == WAIT_TIMEOUT);
+    CHECK(ID3D12Fence_Signal(host_gate, 1));
+    EXPECT(WaitForSingleObject(worker, 5000) == WAIT_OBJECT_0);
+    EXPECT(ID3D12Fence_GetCompletedValue(host_done) == 7);
+    ID3D12Fence_Release(host_gate);
+    ID3D12Fence_Release(host_done);
+    CloseHandle(worker);
+    printf("The %s worker drained and exited after the guest queue and device were released.\n",
+            shared ? "shared" : "dedicated");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const bool fence_wake = argc == 2 && !strcmp(argv[1], "--fence-wake-timing");
@@ -402,12 +439,19 @@ int main(int argc, char **argv)
     bool completion = placed_upload || (argc == 2 && !strcmp(argv[1], "--completion-timing"));
     bool timing = completion || (argc == 2 && !strcmp(argv[1], "--timing"));
     bool blocked = argc == 2 && !strcmp(argv[1], "--blocked-host-submission");
+    bool release = argc == 2 && !strcmp(argv[1], "--release-pending");
 
-    EXPECT(dll && event && label && (fence_passes || repeat || timing || blocked || run_held));
+    EXPECT(dll && event && label && (fence_passes || repeat || timing || blocked || run_held || release));
     if (fence_wake) EXPECT(QueryPerformanceFrequency(&frequency));
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
     CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&producer));
+    if (release)
+    {
+        CloseHandle(event);
+        VirtualFree((void *)label, 0, MEM_RELEASE);
+        return release_pending(dll, device, producer);
+    }
     CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&consumer));
     EXPECT(producer->shares_host_queue && consumer->shares_host_queue && producer->host_queue == consumer->host_queue);
     CHECK(METHOD(device, 9, allocator_fn)(device, 0, GUID_EXPORT(IID_ID3D12CommandAllocator), &allocator));

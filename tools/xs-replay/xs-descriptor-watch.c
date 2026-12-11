@@ -9,6 +9,8 @@
  * --keep-payload or --revoke-payload to vary the distinct-view workload.
  * --paged-history-limit checks descriptor reuse above the base history capacity.
  * --paged-history-stream checks the same pages in a single submit.
+ * --paged-metadata reads back the GPU stride and record-count tables after
+ * sparse and dense edits through the guest heap mapping.
  * --paged-va-dense alternates changed and unchanged inline views during
  * distant VA churn. --paged-va-dense-local churns within the same region.
  * --api-writes, --api-writes-identity and --api-writes-paged time the
@@ -1433,6 +1435,73 @@ static int overlap_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_q
     return 0;
 }
 
+static int metadata_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue,
+        struct xs_cmd_list *list, struct xs_desc_heap *heap, ID3D12Fence *fence, HANDLE done, UINT64 va)
+{
+    const D3D12_HEAP_PROPERTIES rb = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
+    const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
+            .Width = heap->stride_elems * sizeof(UINT32), .Height = 1, .DepthOrArraySize = 1,
+            .MipLevels = 1, .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    const D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    D3D12_RESOURCE_BARRIER barrier = {0};
+    ID3D12Resource *result;
+    UINT32 *values;
+    unsigned int pass, page, i;
+
+    EXPECT(heap->stride_vram && heap->stride_buf);
+    CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &rb, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+            NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&result));
+    CHECK(ID3D12Resource_Map(result, 0, NULL, (void **)&values));
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource = heap->stride_buf;
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.StateBefore = state;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    ID3D12GraphicsCommandList6_ResourceBarrier(list->host_cl, 1, &barrier);
+    ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, 0, heap->stride_buf, 0, desc.Width);
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    barrier.Transition.StateAfter = state;
+    ID3D12GraphicsCommandList6_ResourceBarrier(list->host_cl, 1, &barrier);
+    CHECK(METHOD(list, 9, close_fn)(list));
+
+    /* Identity slots span two bitmap words. Rewrite a single watched page
+     * between parallel scans, checking untouched pages after every fence. */
+    for (pass = 1; pass <= 6; ++pass)
+    {
+        for (page = 0; page < PAGES; ++page)
+        {
+            if (!(pass % 2) && page != PAGES / 2) continue;
+            for (i = 0; i < ACTIVE; ++i)
+            {
+                UINT32 slot = page * (XS_DESC_RING_BASE / PAGES) + i;
+                UINT32 stride = 4 * (1 + (pass + i) % 4);
+                UINT32 view[] = {(UINT32)va, ((va >> 32) & 0xffffu) | (stride << 16),
+                        1 + page + pass, 0x11014fac};
+
+                memcpy((void *)handle(heap, slot).ptr, view, sizeof(view));
+            }
+        }
+        if (submit(queue, list, fence, done, pass)) return 2;
+        for (page = 0; page < PAGES; ++page)
+        {
+            UINT32 version = pass - (!(pass % 2) && page != PAGES / 2);
+
+            for (i = 0; i < ACTIVE; ++i)
+            {
+                UINT32 slot = page * (XS_DESC_RING_BASE / PAGES) + i;
+
+                EXPECT((values[slot] & 0x3fff) == 4 * (1 + (version + i) % 4));
+                EXPECT(values[XS_DESC_RECORDS_BASE + slot] == 1 + page + version);
+            }
+        }
+    }
+    ID3D12Resource_Unmap(result, 0, NULL);
+    ID3D12Resource_Release(result);
+    puts("GPU stride and record-count tables matched dense and single-page guest updates");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const bool api_identity = argc >= 2 && !strcmp(argv[1], "--api-writes-identity");
@@ -1469,7 +1538,8 @@ int main(int argc, char **argv)
     const bool overflow = at_history_limit || (argc == 2 && !strcmp(argv[1], "--paged-overflow"));
     const bool rewrite = va_dense || paged_rewrite || staged_rewrite
             || ((argc == 2 || bound) && !strcmp(argv[1], "--rewrite"));
-    const bool paged = api_paged || va_churn || va_partial || paged_rewrite || scattered || overflow || staged
+    const bool metadata = argc == 2 && !strcmp(argv[1], "--paged-metadata");
+    const bool paged = metadata || api_paged || va_churn || va_partial || paged_rewrite || scattered || overflow || staged
             || (argc == 2 && !strcmp(argv[1], "--paged-timing"));
     const bool timing = rewrite || paged || (argc == 2 && !strcmp(argv[1], "--timing"));
     const bool copy_queue = argc == 2 && (!strcmp(argv[1], "--placed-publish-copy") || !strcmp(argv[1], "--upload-scatter-copy"));
@@ -1584,6 +1654,11 @@ int main(int argc, char **argv)
     if (va_dense || va_partial) va = (va + region_size) & ~((UINT64)region_size - 1);
     CHECK(METHOD(device, 44, placed_fn)(device, va, &resource_desc, D3D12_RESOURCE_STATE_COMMON,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&first));
+    if (metadata)
+    {
+        ret = metadata_parity(dll, device, queue, list, heap, fence, done, va);
+        goto cleanup;
+    }
     for (slot = 0; slot < distant_count; ++slot)
         CHECK(METHOD(device, 44, placed_fn)(device, va + far_offset + slot * churn_offset,
                 &resource_desc, D3D12_RESOURCE_STATE_COMMON, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&distant[slot]));

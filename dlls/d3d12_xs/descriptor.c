@@ -1166,12 +1166,30 @@ static bool xs_create_staged_buf_srv(struct xs_desc_heap *heap, UINT32 idx, UINT
     return true;
 }
 
-static __thread const struct xs_desc_heap *xs_desc_watch_scan_heap;
-static __thread UINT32 xs_desc_watch_scan_idx = ~0u;
+struct xs_desc_watch_scan
+{
+    struct xs_desc_heap *heap;
+    UINT32 idx;
+    UINT64 dirty[ARRAY_SIZE(((struct xs_desc_heap *)0)->stride_dirty_pages)];
+};
+
+static __thread struct xs_desc_watch_scan *xs_desc_current_scan;
+
+static inline void xs_desc_mark_slot_dirty(struct xs_desc_heap *h, UINT32 elem, struct xs_desc_watch_scan *scan)
+{
+    UINT32 page = elem >> 10;
+
+    if (!scan)
+        xs_stride_mark_dirty(h, elem);
+    else if (h->stride_vram && page / 64 < ARRAY_SIZE(scan->dirty))
+        scan->dirty[page / 64] |= 1ull << (page % 64);
+}
 
 static inline void xs_desc_set_slot_meta(struct xs_desc_heap *h, UINT32 idx, UINT32 host_idx,
         UINT32 meta, UINT32 records)
 {
+    struct xs_desc_watch_scan *scan = xs_desc_current_scan;
+
     h->entries[idx].needs_population = false;
     if (h->table_cache && h->table_cache->published_slots && idx >= XS_DESC_RING_BASE)
     {
@@ -1191,8 +1209,11 @@ static inline void xs_desc_set_slot_meta(struct xs_desc_heap *h, UINT32 idx, UIN
         if (!ReadAcquire64(epoch)) InterlockedAdd64(epoch, 2);
     }
     xs_desc_track_sweep_slot(h, idx);
-    if (!(xs_desc_watch_scan_heap == h && xs_desc_watch_scan_idx == idx))
+    if (!scan || scan->heap != h || scan->idx != idx)
+    {
+        scan = NULL;
         xs_desc_invalidate_watch_slot(h, idx);
+    }
     if (h && h->stride_ptr && host_idx < XS_DESC_STRIDE_SLOT)
     {
         if (!(meta & 0x3fffu) && !xs_desc_raw_window_meta(meta)) meta |= 4u;
@@ -1208,13 +1229,13 @@ static inline void xs_desc_set_slot_meta(struct xs_desc_heap *h, UINT32 idx, UIN
         if (__atomic_load_n(&h->stride_ptr[host_idx], __ATOMIC_RELAXED) != meta)
         {
             __atomic_store_n(&h->stride_ptr[host_idx], meta, __ATOMIC_RELEASE);
-            xs_stride_mark_dirty(h, host_idx);
+            xs_desc_mark_slot_dirty(h, host_idx, scan);
         }
         if (host_idx < (XS_DESC_NULL_PAGE << XS_DESC_PAGE_SHIFT)
                 && h->stride_ptr[XS_DESC_RECORDS_BASE + host_idx] != records)
         {
             h->stride_ptr[XS_DESC_RECORDS_BASE + host_idx] = records;
-            xs_stride_mark_dirty(h, XS_DESC_RECORDS_BASE + host_idx);
+            xs_desc_mark_slot_dirty(h, XS_DESC_RECORDS_BASE + host_idx, scan);
         }
     }
 }
@@ -2481,7 +2502,7 @@ static inline void xs_desc_note_synced_watch_slot_locked(struct xs_device *dev, 
     bool mapped = false;
 
     if (!h || !h->watch_pages || !dw || idx >= h->desc.NumDescriptors) return;
-    if (xs_desc_watch_scan_heap == h && xs_desc_watch_scan_idx == idx) return;
+    if (xs_desc_current_scan && xs_desc_current_scan->heap == h && xs_desc_current_scan->idx == idx) return;
     block = idx / XS_DESC_WATCH_SLOTS;
     page = xs_desc_find_watch_page(h, block);
     if (!page || page->page_id != block + 1 || page->bypass) return;
@@ -4777,7 +4798,7 @@ struct xs_desc_page_scan_stats
  * the next write-watch collection, and the cache describes only the records
  * this scan has actually consumed. */
 static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_desc_heap *h,
-        UINT32 idx, UINT32 end, struct xs_desc_page_scan_stats *st)
+        UINT32 idx, UINT32 end, struct xs_desc_page_scan_stats *st, struct xs_desc_watch_scan *scan)
 {
     UINT32 records[XS_DESC_WATCH_SLOTS][XS_DESC_INC_CBV_SRV_UAV / sizeof(UINT32)];
     UINT32 block = idx / XS_DESC_WATCH_SLOTS, first = block * XS_DESC_WATCH_SLOTS;
@@ -4909,12 +4930,10 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
                         continue;
                     }
                 }
-                xs_desc_watch_scan_heap = h;
-                xs_desc_watch_scan_idx = first + slot;
+                scan->idx = first + slot;
                 state = xs_desc_scan_slot_locked(dev, h, first + slot, records[slot], generation,
                         true, host_first + slot, pool_generation);
-                xs_desc_watch_scan_heap = NULL;
-                xs_desc_watch_scan_idx = ~0u;
+                scan->idx = ~0u;
                 page->accepted[w] &= ~bit;
                 page->mapped[w] &= ~bit;
                 if (state != XS_DESC_WATCH_RECHECK)
@@ -4956,11 +4975,9 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
             if (!(page->accepted[word] & bit) || memcmp(records[i], page->records[slot], sizeof(records[0])))
             {
                 any_scanned = true;
-                xs_desc_watch_scan_heap = h;
-                xs_desc_watch_scan_idx = idx + i;
+                scan->idx = idx + i;
                 state = xs_desc_scan_slot_locked(dev, h, idx + i, records[i], generation, true, host_first + i, pool_generation);
-                xs_desc_watch_scan_heap = NULL;
-                xs_desc_watch_scan_idx = ~0u;
+                scan->idx = ~0u;
                 page->accepted[word] &= ~bit;
                 page->mapped[word] &= ~bit;
                 if (state != XS_DESC_WATCH_RECHECK)
@@ -5083,8 +5100,12 @@ static void xs_desc_sync_page_slice(const struct xs_desc_page_scan_job *job, ULO
     UINT32 inc = job->inc, total = job->total;
     UINT64 base_va = job->base_va, end_va = job->end_va, gran = job->gran;
     struct xs_desc_page_scan_stats *st = job->stats;
+    struct xs_desc_watch_scan scan = {h, ~0u}, *prev = xs_desc_current_scan;
+    bool dirty = false;
+    UINT32 w;
     ULONG_PTR d;
 
+    xs_desc_current_scan = &scan;
     for (d = d0; d < d1; ++d)
     {
         UINT64 p0 = (UINT64)(ULONG_PTR)job->pages[d];
@@ -5117,7 +5138,7 @@ static void xs_desc_sync_page_slice(const struct xs_desc_page_scan_job *job, ULO
                 need_global = (!guard.global && !xs_desc_find_watch_page(h, block));
                 if (!need_global)
                 {
-                    xs_desc_scan_watch_block_locked(dev, h, idx_s, next, st);
+                    xs_desc_scan_watch_block_locked(dev, h, idx_s, next, st, &scan);
                     xs_desc_unlock_pages(dev, &guard);
                 }
                 else
@@ -5127,7 +5148,7 @@ static void xs_desc_sync_page_slice(const struct xs_desc_page_scan_job *job, ULO
                     AcquireSRWLockExclusive(&h->watch_admit_lock);
                     if (xs_desc_find_watch_page(h, block) || h->watch_pages_used < h->watch_page_count)
                     {
-                        xs_desc_scan_watch_block_locked(dev, h, idx_s, next, st);
+                        xs_desc_scan_watch_block_locked(dev, h, idx_s, next, st, &scan);
                         ReleaseSRWLockExclusive(&h->watch_admit_lock);
                         xs_desc_unlock_pages(dev, &guard);
                     }
@@ -5137,7 +5158,7 @@ static void xs_desc_sync_page_slice(const struct xs_desc_page_scan_job *job, ULO
                         if (st) __atomic_fetch_add(&st->need_glob, 1, __ATOMIC_RELAXED);
                         xs_desc_unlock_pages(dev, &guard);
                         xs_desc_lock_global(dev);
-                        xs_desc_scan_watch_block_locked(dev, h, idx_s, next, st);
+                        xs_desc_scan_watch_block_locked(dev, h, idx_s, next, st, &scan);
                         xs_desc_unlock_global(dev);
                     }
                 }
@@ -5153,6 +5174,18 @@ static void xs_desc_sync_page_slice(const struct xs_desc_page_scan_job *job, ULO
             xs_desc_unlock_pages(dev, &guard);
         }
     }
+    xs_desc_current_scan = prev;
+
+    /* Only the page notifications are batched. The submitter holds upload_lock
+     * and joins every scan worker before draining the stride buffer. Other
+     * publishers can still set bits in these same words while we scan. */
+    for (w = 0; w < ARRAY_SIZE(scan.dirty); ++w)
+    {
+        if (!scan.dirty[w]) continue;
+        __atomic_fetch_or(&h->stride_dirty_pages[w], scan.dirty[w], __ATOMIC_SEQ_CST);
+        dirty = true;
+    }
+    if (dirty) __atomic_store_n(&h->stride_dirty_any, 1, __ATOMIC_RELEASE);
 }
 
 static void CALLBACK xs_desc_sync_page_worker(PTP_CALLBACK_INSTANCE inst, void *ctx, PTP_WORK work)

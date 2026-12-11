@@ -19,6 +19,7 @@
  */
 
 #include <ctype.h>
+#include <math.h>
 #include "d3d12_xs_private.h"
 #include "winternl.h"
 #include "shader_private.h"
@@ -447,8 +448,9 @@ void *xs_cmd_alloc_indirect_upload(struct xs_cmd_alloc *alloc, UINT size, UINT p
     struct xs_indirect_upload *page = alloc->indirect_upload;
     UINT32 offset = alloc->indirect_upload_offset;
 
+    if (!size || size > UINT_MAX - 255u) return NULL;
     size = (size + 255) & ~255u;
-    if (!page || offset + size > page->size)
+    if (!page || offset > page->size || size > page->size - offset)
     {
         struct xs_indirect_upload **next = page ? &page->next : &alloc->indirect_uploads;
         struct xs_indirect_upload **cand = next;
@@ -1188,6 +1190,45 @@ static const BYTE *xs_blob_find(const struct xs_shader_blob *b, const char *need
     return NULL;
 }
 
+/* The outside renderer reuses two GPU argument arenas. The same shaders can
+ * appear with other CPU producers, so verify this build's reset loop. */
+static bool xs_has_cull_record_constructor(void)
+{
+    static const BYTE expected[32] = {
+        0x68,0x9c,0xd7,0x91,0x2a,0x0d,0xb9,0x3d,0x0b,0x4d,0xf1,0x47,0x6a,0x06,0xc9,0x73,
+        0x37,0x87,0xd5,0x58,0x12,0x5e,0x29,0xc2,0x28,0x72,0xf0,0xa6,0x68,0x81,0xf5,0xe3};
+    const BYTE *base = (const BYTE *)GetModuleHandleW(NULL);
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+    const IMAGE_NT_HEADERS *nt;
+    BYTE code[0x130], digest[32];
+    SIZE_T read;
+    if (!base || dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    nt = (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->FileHeader.TimeDateStamp != 0x6af783d4
+            || nt->OptionalHeader.SizeOfImage != 0xb06d000
+            || !ReadProcessMemory(GetCurrentProcess(), base + 0x4e31d70, code, sizeof(code), &read)
+            || read != sizeof(code)) return false;
+    xs_sha256(code, sizeof(code), digest);
+    return !memcmp(digest, expected, sizeof(expected));
+}
+
+static bool xs_has_indexed_record_constructor(void)
+{
+    static const BYTE expected[32] = {
+        0x1a,0x28,0x03,0x80,0x33,0xb8,0xcf,0xc7,0x5a,0xd5,0x50,0xb1,0xb1,0x91,0xfb,0xf2,
+        0x4c,0x60,0xca,0xd1,0x2d,0xd1,0x39,0x78,0xae,0xbe,0xe6,0x43,0x95,0xf8,0x24,0x78};
+    const BYTE *base = (const BYTE *)GetModuleHandleW(NULL);
+    BYTE code[0x102c], digest[32];
+    SIZE_T read;
+
+    if ((XS_GETENV("XS_INDEXED_JOB_PUBLISH") && !strcmp(XS_GETENV("XS_INDEXED_JOB_PUBLISH"), "0"))
+            || !xs_has_cull_record_constructor()
+            || !ReadProcessMemory(GetCurrentProcess(), base + 0x35a3b80, code, sizeof(code), &read)
+            || read != sizeof(code)) return false;
+    xs_sha256(code, sizeof(code), digest);
+    return !memcmp(digest, expected, sizeof(expected));
+}
+
 /* Which compute programs belong to the title's ray tracing, by the names in their containers.
  * With no acceleration structures (the builder is off, see xs_bvh_builder_enabled) every ray misses, and:
  * - the hit-shading programs (CS_RaytracingResolve, about a thousand variants, each seconds to build) shade
@@ -1212,6 +1253,49 @@ static void xs_pso_classify(struct xs_pso *p)
     };
     const BYTE *m;
     if (!p->is_compute || !p->cs.data) return;
+    if (p->rs && (!XS_GETENV("XS_CULL_JOB_PUBLISH") || strcmp(XS_GETENV("XS_CULL_JOB_PUBLISH"), "0"))
+            && ((p->cs.size == 784 && p->rs->blob_hash == UINT64_C(0xd287378b8c828fdb))
+            || (p->cs.size == 3856 && p->rs->blob_hash == UINT64_C(0x6ef88ada5ea579ef))
+            || (p->cs.size == 944 && p->rs->blob_hash == UINT64_C(0x6d18428f5b1ad696)))
+            && xs_has_cull_record_constructor())
+    {
+        static const BYTE setup[32] = {
+            0xa4,0x83,0xb2,0x72,0xc6,0x43,0x77,0x29,0xbc,0x7a,0x21,0x58,0x62,0x82,0xa7,0x56,
+            0x69,0x7d,0xb2,0x8a,0x7a,0xa1,0x78,0x19,0xa2,0x3c,0xac,0x17,0x49,0xed,0x99,0xdd};
+        static const BYTE batch[32] = {
+            0x39,0x81,0xd2,0x60,0x69,0x7d,0xcb,0x77,0x5f,0x31,0xfc,0x24,0x6e,0x1a,0x40,0x61,
+            0xd1,0x40,0x04,0x00,0xca,0x44,0x58,0xeb,0x27,0x3f,0x1f,0x9b,0x01,0x1d,0x78,0x92};
+        static const BYTE pack[32] = {
+            0x00,0xdb,0xce,0x23,0xe2,0xbd,0x6b,0xda,0xe9,0xc5,0x48,0x4b,0x9a,0x81,0x1c,0x11,
+            0xa8,0xf1,0x64,0xac,0x5d,0x0d,0x9c,0xad,0x5f,0x5a,0x18,0x1d,0x67,0xb4,0x8b,0x52};
+        BYTE digest[32];
+        xs_sha256(p->cs.data, p->cs.size, digest);
+        p->cull_setup = !memcmp(digest, setup, sizeof(setup));
+        p->indexed_setup = p->cull_setup && xs_has_indexed_record_constructor();
+        p->cull_batch = !memcmp(digest, batch, sizeof(batch));
+        p->cull_pack = !memcmp(digest, pack, sizeof(pack));
+    }
+    if (p->rs && p->rs->blob_hash == UINT64_C(0xc822f96b672f69d2))
+    {
+        static const struct { UINT size; BYTE digest[32]; } cull[] =
+        {
+            {14016,{0x60,0x31,0x07,0x87,0x7d,0x4c,0xd4,0xdb,0x0e,0x50,0x4c,0xb7,0xff,0x2b,0xe8,0x2e,
+                    0xa8,0x9d,0xcd,0x45,0xdb,0x8a,0x86,0xe9,0x33,0xde,0x55,0xf8,0xa1,0x94,0xba,0x49}},
+            {16916,{0x9d,0xfb,0x61,0x22,0x7f,0x1a,0x17,0x23,0x82,0xcc,0xa8,0x48,0xb8,0xef,0x01,0x95,
+                    0x16,0x8e,0xaa,0x22,0xaf,0xfb,0xb0,0x77,0x23,0xc9,0x27,0x1a,0xe1,0xd8,0x84,0x55}},
+            {11036,{0xca,0xcd,0x38,0xe2,0x99,0x84,0x49,0xad,0xe8,0xd8,0x0d,0xa5,0x66,0xae,0x22,0x39,
+                    0xc4,0x05,0x1d,0xc5,0x6d,0x59,0x51,0xa4,0x47,0xe6,0x61,0x2a,0x6e,0xce,0x54,0x73}},
+        };
+        UINT i;
+        BYTE digest[32];
+        for (i = 0; i < ARRAY_SIZE(cull); ++i)
+        {
+            if (p->cs.size != cull[i].size) continue;
+            xs_sha256(p->cs.data, p->cs.size, digest);
+            p->indexed_cull = !memcmp(digest, cull[i].digest, sizeof(digest)) && xs_has_indexed_record_constructor();
+            break;
+        }
+    }
     if (p->rs && p->rs->blob_hash == UINT64_C(0x6d18428f5b1ad696) && p->cs.size == 768
             && p->dev->volatile_buffer_clear)
     {
@@ -2126,6 +2210,9 @@ done:
     HeapFree(GetProcessHeap(), 0, (void *)ms.pShaderBytecode);
 }
 
+static void xs_mark_albedo(struct xs_pso *p, void **code, SIZE_T *size);
+static bool xs_mark_record(struct xs_pso *p, D3D12_BLEND_DESC *blend, void **code, SIZE_T *size);
+
 static ID3D12PipelineState *materialize_graphics_pso(struct xs_pso *p, bool want_rect_gs,
         bool *built_rect_gs_out, SIZE_T max_spv_bytes, UINT32 *defer_ring_out, bool *read_only_out)
 {
@@ -2171,6 +2258,8 @@ static ID3D12PipelineState *materialize_graphics_pso(struct xs_pso *p, bool want
 
     if (p->ps.data && p->ps.size && xs_pso_compile_stage(p, p->ps.data, p->ps.size, XS_STAGE_PS, a8_rt_mask, &ps_spv, &ps_sz, NULL))
     {
+        if (XS_GETENV("XS_DUMP_ALBEDO_IDS")) xs_mark_albedo(p, &ps_spv, &ps_sz);
+        if (XS_GETENV("XS_DUMP_EI_TAG")) xs_mark_record(p, &gd.BlendState, &ps_spv, &ps_sz);
         gd.PS.pShaderBytecode = ps_spv;
         gd.PS.BytecodeLength = ps_sz;
     }
@@ -2293,20 +2382,19 @@ static ID3D12PipelineState *xs_pso_materialize_rect_internal(struct xs_pso *p)
 
 /* Pixel attribution diagnostic. Change stores to G-buffer target 1 in the private
  * PSO copy, after shader-cache lookup. Keep depth, discard and other exports. */
-static void xs_mark_mesh_pixels(const struct xs_shader_blob *ms, void **code, SIZE_T *size)
+static bool xs_mark_mesh_pixels(UINT32 value, bool albedo, void **code, SIZE_T *size)
 {
     UINT32 *words = *code, *out, *p, ids[8], nids = 0, target = 0, ptr = 0, vec = 0, f32 = 0;
-    UINT32 i, n, at = 0, bound;
+    UINT32 i, n, at = 0, bound, stores = 0;
     SIZE_T count = *size / 4;
-    const BYTE *bytes = ms->data;
-    if (!words || count < 5 || words[0] != SpvMagicNumber || ms->size < 8) return;
+    if (!words || count < 5 || words[0] != SpvMagicNumber) return false;
     for (i = 5; i < count; i += n)
     {
         UINT32 op = words[i] & 0xffff;
         n = words[i] >> 16;
-        if (!n || n > count - i) return;
+        if (!n || n > count - i) return false;
         if (op == SpvOpDecorate && n == 4 && words[i + 2] == SpvDecorationLocation
-                && words[i + 3] == 1 && nids < ARRAY_SIZE(ids))
+                && words[i + 3] == (albedo ? 0u : 1u) && nids < ARRAY_SIZE(ids))
             ids[nids++] = words[i + 1];
         if (op == SpvOpTypeFloat && n == 3 && words[i + 2] == 32)
             f32 = words[i + 1];
@@ -2322,14 +2410,70 @@ static void xs_mark_mesh_pixels(const struct xs_shader_blob *ms, void **code, SI
         }
         if (op == SpvOpFunction) { at = i; break; }
     }
-    if (!target || !at || !(out = HeapAlloc(GetProcessHeap(), 0, *size + 23 * sizeof(*out)))) return;
+    if (!target || !at) return false;
+    if (albedo)
+    {
+        UINT32 next;
+        /* Preserve material alpha and the original green sample for an independent
+         * foliage-detail measurement. Red and blue encode the draw's shader pair. */
+        for (i = at; i < count; i += n)
+        {
+            n = words[i] >> 16;
+            if (!n || n > count - i) return false;
+            if ((words[i] & 0xffff) == SpvOpStore && n >= 3 && words[i + 1] == target) ++stores;
+        }
+        if (!stores || !(out = HeapAlloc(GetProcessHeap(), 0, *size + (8 + 12 * (SIZE_T)stores) * sizeof(*out))))
+            return false;
+        memcpy(out, words, at * sizeof(*out));
+        bound = out[3];
+        out[3] += 2 * stores + 2;
+        p = out + at;
+        for (i = 0; i < 2; ++i)
+        {
+            float channel = ((value >> (i * 8)) & 255) / 255.0f;
+            if (value & 0x10000)
+                channel = channel <= 0.04045f ? channel / 12.92f : powf((channel + 0.055f) / 1.055f, 2.4f);
+            *p++ = (4u << 16) | SpvOpConstant;
+            *p++ = f32;
+            *p++ = bound + i;
+            memcpy(p++, &channel, sizeof(channel));
+        }
+        next = bound + 2;
+        for (i = at; i < count; i += n)
+        {
+            n = words[i] >> 16;
+            if ((words[i] & 0xffff) == SpvOpStore && n >= 3 && words[i + 1] == target)
+            {
+                UINT j, old = words[i + 2];
+                for (j = 0; j < 2; ++j)
+                {
+                    *p++ = (6u << 16) | SpvOpCompositeInsert;
+                    *p++ = vec;
+                    *p++ = next;
+                    *p++ = bound + j;
+                    *p++ = old;
+                    *p++ = 2 * j;
+                    old = next++;
+                }
+                memcpy(p, words + i, n * sizeof(*p));
+                p[2] = old;
+            }
+            else memcpy(p, words + i, n * sizeof(*p));
+            p += n;
+        }
+        *size = (p - out) * sizeof(*p);
+        HeapFree(GetProcessHeap(), 0, words);
+        *code = out;
+        return true;
+    }
+    if (!(out = HeapAlloc(GetProcessHeap(), 0, *size + 23 * sizeof(*out)))) return false;
     memcpy(out, words, at * sizeof(*out));
     bound = out[3];
     out[3] += 5;
     p = out + at;
     for (i = 0; i < 4; ++i)
     {
-        float channel = bytes[7 - i] / 255.0f;
+        float channel = ((value >> (8 * i)) & 255) / 255.0f;
         *p++ = (4u << 16) | SpvOpConstant;
         *p++ = f32;
         *p++ = bound + i;
@@ -2343,13 +2487,76 @@ static void xs_mark_mesh_pixels(const struct xs_shader_blob *ms, void **code, SI
     for (i = at + 23; i < count + 23; i += n)
     {
         n = out[i] >> 16;
-        if (!n || n > count + 23 - i) { HeapFree(GetProcessHeap(), 0, out); return; }
+        if (!n || n > count + 23 - i) { HeapFree(GetProcessHeap(), 0, out); return false; }
         if ((out[i] & 0xffff) == SpvOpStore && n >= 3 && out[i + 1] == target)
             out[i + 2] = bound + 4;
     }
     HeapFree(GetProcessHeap(), 0, words);
     *code = out;
     *size += 23 * sizeof(*out);
+    return true;
+}
+
+static bool xs_mark_record(struct xs_pso *p, D3D12_BLEND_DESC *blend, void **code, SIZE_T *size)
+{
+    const char *spec = XS_GETENV("XS_DUMP_EI_TAG");
+    bool albedo = !!XS_GETENV("XS_DUMP_EI_ALBEDO");
+    D3D12_RENDER_TARGET_BLEND_DESC *rt = &blend->RenderTarget[albedo ? 0 : 1];
+    UINT32 vertex, pixel, i;
+    char trailing;
+
+    if (!spec || p->gfx_desc.NumRenderTargets < 3 || p->gfx_desc.NumRenderTargets > 8
+            || p->gfx_desc.RTVFormats[1] != DXGI_FORMAT_R8G8B8A8_UNORM
+            || (albedo && (p->gfx_desc.RTVFormats[0] != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                    || rt->BlendEnable || rt->LogicOpEnable || rt->RenderTargetWriteMask != D3D12_COLOR_WRITE_ENABLE_ALL))
+            || sscanf(spec, "%x/%x%c", &vertex, &pixel, &trailing) != 2
+            || xs_blob_tag(p->is_mesh ? &p->ms : &p->vs) != vertex || xs_blob_tag(&p->ps) != pixel
+            || !xs_mark_mesh_pixels(albedo ? 0xffffu : ~0u, albedo, code, size))
+        return false;
+
+    if (!blend->IndependentBlendEnable)
+        for (i = 1; i < p->gfx_desc.NumRenderTargets; ++i) blend->RenderTarget[i] = blend->RenderTarget[0];
+    blend->IndependentBlendEnable = TRUE;
+    rt->LogicOpEnable = FALSE;
+    rt->BlendEnable = TRUE;
+    rt->RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    rt->SrcBlend = rt->SrcBlendAlpha = D3D12_BLEND_BLEND_FACTOR;
+    rt->DestBlend = rt->DestBlendAlpha = D3D12_BLEND_ZERO;
+    rt->BlendOp = rt->BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    p->dump_indirect_record = true;
+    p->dump_record_albedo = albedo;
+    return true;
+}
+
+static void xs_mark_albedo(struct xs_pso *p, void **code, SIZE_T *size)
+{
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static struct { UINT32 ms, ps; } pairs[4096];
+    static unsigned int count;
+    UINT32 mesh = xs_blob_tag(p->is_mesh ? &p->ms : &p->vs), pixel = xs_blob_tag(&p->ps);
+    DXGI_FORMAT fmt = p->gfx_desc.RTVFormats[0];
+    UINT id, color;
+
+    if (p->gfx_desc.NumRenderTargets < 3 || (fmt != DXGI_FORMAT_R8G8B8A8_UNORM
+            && fmt != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)) return;
+
+    AcquireSRWLockExclusive(&lock);
+    for (id = 1; id <= count; ++id)
+        if (pairs[id].ms == mesh && pairs[id].ps == pixel) break;
+    color = (id * 40503u + 1009u) & 65535u;
+    if (id > count && id < ARRAY_SIZE(pairs))
+    {
+        pairs[id].ms = mesh;
+        pairs[id].ps = pixel;
+        count = id;
+        WARN("ALBEDO_RB id=%u sh=%08x/%08x nrt=%u mask=%#x blend=%d\n", color,
+                mesh, pixel, p->gfx_desc.NumRenderTargets, p->gfx_desc.BlendState.RenderTarget[0].RenderTargetWriteMask,
+                p->gfx_desc.BlendState.RenderTarget[0].BlendEnable);
+    }
+    ReleaseSRWLockExclusive(&lock);
+    if (id < ARRAY_SIZE(pairs) && !xs_mark_mesh_pixels(color | (fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ? 0x10000u : 0),
+            true, code, size))
+        WARN("ALBEDO_RB skipped id=%u\n", color);
 }
 
 /* Core host PSO materialization (shared by demand Draw/Dispatch and background precompile pool) */
@@ -2455,6 +2662,7 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
         D3D12_SHADER_BYTECODE bc;
         UINT32 a8_rt_mask;
         const char *probe_spec = getenv("XS_DUMP_MESH_PRIMS");
+        const char *record_spec = getenv("XS_DUMP_EI_TAG");
         struct xs_primitive_probe probe;
         UINT32 mesh_tag, pixel_tag;
         char trailing;
@@ -2502,8 +2710,12 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
             xs_pso_compile_stage(p, p->ms.data, p->ms.size, XS_STAGE_MS, ms_flags, &ms_spv, &ms_sz, NULL);
             if (p->ps.data && p->ps.size)
                 xs_pso_compile_stage(p, p->ps.data, p->ps.size, XS_STAGE_PS, a8_rt_mask, &ps_spv, &ps_sz, NULL);
-            if (getenv("XS_DUMP_MESH_IDS") && rtf.NumRenderTargets >= 3 && rtf.RTFormats[1] == DXGI_FORMAT_R8G8B8A8_UNORM)
-                xs_mark_mesh_pixels(&p->ms, &ps_spv, &ps_sz);
+            if (rtf.NumRenderTargets >= 3 && rtf.RTFormats[1] == DXGI_FORMAT_R8G8B8A8_UNORM)
+            {
+                if (!(record_spec && xs_mark_record(p, &blend, &ps_spv, &ps_sz)) && getenv("XS_DUMP_MESH_IDS"))
+                    xs_mark_mesh_pixels(xs_blob_tag(&p->ms), false, &ps_spv, &ps_sz);
+            }
+            if (XS_GETENV("XS_DUMP_ALBEDO_IDS")) xs_mark_albedo(p, &ps_spv, &ps_sz);
         }
         if (p->quad_pixel_mask && !ps_spv)
         {
@@ -2610,7 +2822,8 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
         else
         {
             if (p->rs && p->rs->mesh_merge.host_rs && p->indirect_read_only && !p->unsafe && !p->as.size
-                    && !p->quad_pixel_mask && !probed && !getenv("XS_DUMP_MESH_IDS"))
+                    && !p->quad_pixel_mask && !probed && !p->dump_indirect_record && !getenv("XS_DUMP_MESH_IDS")
+                    && !getenv("XS_DUMP_ALBEDO_IDS"))
             {
                 mesh_merge_stream = sdesc;
                 mesh_merge_a8_rt_mask = a8_rt_mask;

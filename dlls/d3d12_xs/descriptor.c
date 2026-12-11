@@ -2514,6 +2514,28 @@ static inline void xs_desc_note_synced_watch_slot_locked(struct xs_device *dev, 
     else page->mapped[word] &= ~bit;
 }
 
+/* XS_STALE_LOG=<first>-<last> (debug): log every stale copy token of these frames. */
+static bool xs_desc_stale_log_frame(UINT64 frame)
+{
+    static UINT64 first, last;
+    static int parsed;
+
+    if (!parsed)
+    {
+        const char *e = XS_GETENV("XS_STALE_LOG");
+        unsigned int a = 0, b = 0;
+
+        if (e && sscanf(e, "%u-%u", &a, &b) == 2 && b >= a)
+        {
+            first = a;
+            last = b;
+        }
+        else first = ~0ull;
+        parsed = 1;
+    }
+    return frame >= first && frame <= last;
+}
+
 static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_heap *dst_heap, UINT32 idx,
         const UINT32 *dw, bool restage_live, UINT32 host_idx, bool *immutable_texture)
 {
@@ -2897,6 +2919,13 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
                     if (sh->immutable_views)
                     {
                         UINT32 gen = de->gen;
+                        if (xs_desc_stale_log_frame(dev->dbg_present_count))
+                            WARN("STALE_VIEW f=%I64u dst=%u[%u] src=%u[%u] tok_gen=%u cur_gen=%u kind=%u res=%p(%I64ux%u fmt=%u va=%#I64x) had=%u/%u[%u]g%u\n",
+                                    dev->dbg_present_count, dst_heap->heap_id, idx, src_hid, src_idx, src_gen, se_gen,
+                                    (UINT)se->kind, se->res, se->res ? se->res->desc.Width : 0ull,
+                                    se->res ? se->res->desc.Height : 0u, se->res ? (UINT)se->res->desc.Format : 0u,
+                                    se->res ? se->res->xbox_va : 0ull, (UINT)de->kind, de->mirrored_src_heap_id,
+                                    de->mirrored_src_idx, de->mirrored_src_gen);
                         hdst.ptr = dst_heap->host_cpu_start.ptr + (SIZE_T)host_idx * dst_heap->host_inc;
                         ID3D12Device2_CreateConstantBufferView(dev->host_dev, NULL, hdst);
                         memset(de, 0, sizeof(*de));
@@ -2909,7 +2938,7 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
                         xs_desc_set_slot_meta(dst_heap, idx, host_idx, 0, 0);
                         return;
                     }
-                    if (InterlockedIncrement(&s_stale_gen) <= 10
+                    if (InterlockedIncrement(&s_stale_gen) <= 10 || xs_desc_stale_log_frame(dev->dbg_present_count)
                             || (dev->dbg_present_count >= 700 && InterlockedIncrement(&s_stale_3d) <= 25))
                         WARN("STALE_SRC_GEN f=%I64u dst=%u[%u] src=%u[%u](det=%u) tok_gen=%u cur_gen=%u kind=%u res=%p(%I64ux%u)\n",
                                 dev->dbg_present_count, dst_heap->heap_id, idx, src_hid, src_idx,
@@ -3034,8 +3063,10 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
         {
             UINT32 aligned_sz = (byte_sz + 255u) & ~255u;
             struct xs_desc_entry *de = &dst_heap->entries[idx];
-            if (!restage_live && !folded && de->kind == XS_DESC_CBV
-                    && de->gpu_va == raw_va && de->size_bytes == aligned_sz
+            bool same = de->kind == XS_DESC_CBV && !de->mirrored_src_heap_id && de->gpu_va == raw_va
+                    && de->size_bytes == aligned_sz && de->buffer_records == num_rec
+                    && de->elem_stride == (stride ? stride : 16u);
+            if (!restage_live && !folded && same
                     && cur_pool_gen && de->staged_host_idx == host_idx && de->staged_pool_gen == cur_pool_gen
                     && xs_desc_staged_va_live(dev, de))
                 return;
@@ -3044,8 +3075,7 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
                 D3D12_CPU_DESCRIPTOR_HANDLE hdst;
                 cbv.BufferLocation = xs_va_to_host_cbv_mirror(dev, raw_va, aligned_sz);
                 cbv.SizeInBytes = aligned_sz;
-                if (cur_pool_gen != 0 && de->kind == XS_DESC_CBV
-                        && de->gpu_va == raw_va && de->size_bytes == aligned_sz
+                if (cur_pool_gen != 0 && same
                         && de->staged_host_va == cbv.BufferLocation && de->staged_host_sz == aligned_sz
                         && de->staged_host_idx == host_idx && de->staged_pool_gen == cur_pool_gen
                         && de->staged_q_gen == xs_desc_staged_q_gen(dev, cbv.BufferLocation))
@@ -3054,16 +3084,13 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
                 xs_desc_drop_texture_pending(dev, dst_heap, idx);
                 xs_desc_invalidate_table_slot(dst_heap, idx);
                 ID3D12Device2_CreateConstantBufferView(dev->host_dev, &cbv, hdst);
-                de->kind = XS_DESC_CBV;
-                de->res = NULL;
-                de->raw_copy = false;
+                /* The inline view replaces the entire descriptor. Keeping a previous
+                 * token's identity here would suppress its restoration on a later bind. */
+                *de = (struct xs_desc_entry){.kind = XS_DESC_CBV, .gen = de->gen};
                 de->gpu_va = raw_va;
                 de->size_bytes = aligned_sz;
                 de->elem_stride = stride ? stride : 16u;
-                de->typed_view = (struct xs_typed_view){0};
-                de->typed_tclass = XS_TCLASS_RAW;
                 de->slot_meta = XS_SLOT_META_RAW(de->elem_stride, 0u, true);
-                de->native_buffer_va_generation = 0;
                 de->staged_host_va = cbv.BufferLocation;
                 de->staged_host_sz = aligned_sz;
                 de->staged_host_idx = host_idx;
@@ -4471,7 +4498,9 @@ static FORCEINLINE enum xs_desc_watch_state xs_desc_scan_slot_locked(struct xs_d
         UINT32 aligned_sz = ((stride ? (dw[2] * stride) : dw[2]) + 255u) & ~255u;
         bool host_ok = !pool_generation || (de->staged_host_idx == host_idx && de->staged_pool_gen == pool_generation);
 
-        if (de->kind != XS_DESC_CBV || de->gpu_va != raw_va || de->size_bytes != aligned_sz
+        if (de->kind != XS_DESC_CBV || de->mirrored_src_heap_id || de->gpu_va != raw_va
+                || de->size_bytes != aligned_sz || de->buffer_records != dw[2]
+                || de->elem_stride != (stride ? stride : 16u)
                 || !host_ok || !xs_desc_staged_va_live(dev, de))
             xs_desc_sync_slot_at_locked(dev, h, idx, dw, false, target, NULL);
         if (track && de->kind == XS_DESC_CBV && de->gpu_va == raw_va && de->size_bytes == aligned_sz
@@ -7622,6 +7651,26 @@ static void xs_desc_create_uav_ex(struct xs_device *dev, struct xs_resource *res
 
             byte_off = va_off + clean.Buffer.FirstElement * (UINT64)elem_bytes;
             byte_len = (UINT64)clean.Buffer.NumElements * (UINT64)elem_bytes;
+            if (dev->dbg_present_count >= 792 && dev->dbg_present_count <= 835 && res->xbox_va == 0x80b00000
+                    && XS_GETENV("XS_TRACE_COUNTER_VIEW") && byte_len && byte_len <= 131072
+                    && byte_off < res->desc.Width && byte_len <= res->desc.Width - byte_off)
+            {
+                UINT64 va = res->xbox_va + byte_off;
+                if ((va < 0x87900000 && va + byte_len > 0x87700000)
+                        || (va < 0x86700000 && va + byte_len > 0x86500000))
+                {
+                    void *stack[14] = {0};
+                    UINT32 header[4] = {0};
+                    SIZE_T read = 0;
+                    USHORT count = RtlCaptureStackBackTrace(0, ARRAY_SIZE(stack), stack, NULL);
+                    void *base = GetModuleHandleW(NULL);
+                    ReadProcessMemory(GetCurrentProcess(), (void *)(UINT_PTR)va, header, sizeof(header), &read);
+                    WARN("COUNTER_VIEW f=%I64u va=%#I64x len=%I64u fmt=%u flags=%u base=%p read=%Iu first=%x,%x,%x,%x depth=%u stack=%p,%p,%p,%p,%p,%p,%p,%p,%p,%p,%p,%p,%p,%p\n",
+                            dev->dbg_present_count + 1, va, byte_len, clean.Format, clean.Buffer.Flags, base, read,
+                            header[0], header[1], header[2], header[3], count, stack[0], stack[1], stack[2], stack[3],
+                            stack[4], stack[5], stack[6], stack[7], stack[8], stack[9], stack[10], stack[11], stack[12], stack[13]);
+                }
+            }
             if (!counter)
             {
                 /* Bind every non-counter buffer UAV as raw R32_TYPELESS (VK_FORMAT_R32_UINT) to match SPIR-V. */

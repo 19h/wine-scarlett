@@ -136,7 +136,8 @@ static int blocked_host_submission(HMODULE dll, struct xs_cmd_queue *queue, void
     CHECK(ID3D12CommandQueue_Wait(queue->host_queue, gate, 1));
     CHECK(execute(queue->host_queue, 1, &host_list, ARRAYSIZE(signals), signals));
     for (i = 0; i < ARRAYSIZE(signals); ++i) EXPECT(!ID3D12Fence_GetCompletedValue(signals[i].fence));
-    CHECK(ID3D12Fence_SetEventOnCompletion(fences[3], 11, event));
+    /* This submission bypasses the XS queue and signals only host fences. */
+    CHECK(ID3D12Fence_SetEventOnCompletion(signals[2].fence, 11, event));
     EXPECT(WaitForSingleObject(event, 20) == WAIT_TIMEOUT);
     CHECK(ID3D12Fence_Signal(gate, 1));
     EXPECT(WaitForSingleObject(event, 5000) == WAIT_OBJECT_0);
@@ -601,7 +602,7 @@ int main(int argc, char **argv)
         LeaveCriticalSection(&device->sched_lock);
         producer = NULL;
         CHECK(ID3D12CommandQueue_Signal(consumer->host_queue, ((struct xs_fence *)fences[3])->host_fence, 1));
-        CHECK(ID3D12Fence_SetEventOnCompletion(fences[3], 1, event));
+        CHECK(ID3D12Fence_SetEventOnCompletion(((struct xs_fence *)fences[3])->host_fence, 1, event));
         EXPECT(WaitForSingleObject(event, 5000) == WAIT_OBJECT_0 && *dst == *src);
         IUnknown_Release((IUnknown *)write);
     }

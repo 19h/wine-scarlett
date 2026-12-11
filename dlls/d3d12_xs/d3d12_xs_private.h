@@ -845,8 +845,7 @@ struct xs_dw_queue
     ID3D12Fence             *fence;
     UINT64                   val;
     CRITICAL_SECTION         lock;
-    struct xs_dwrite_batch  *batches;
-    UINT32                   batch_count, batch_cap;
+    struct xs_dwrite_batch  *head, *tail;
     HANDLE                   thread, work_event;
     bool                     stopping;
 };
@@ -1215,7 +1214,9 @@ struct xs_device
     volatile LONG last_frame_left_out;
     /* Opt-in Streamline 2.14.16 DLSS-G state (NULL when XS_DLSSG is off) */
     struct xs_dlssg_state *dlssg;
+    struct xs_linear_pool *linear_pool;
 };
+void xs_linear_pool_release(struct xs_linear_pool *pool);
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);
 
@@ -1634,6 +1635,7 @@ struct xs_fence
     struct xs_priv_store  priv;
     struct xs_device     *dev;
     ID3D12Fence          *host_fence;
+    ID3D12Fence          *published_fence;
     D3D12_FENCE_FLAGS     flags;
     volatile UINT64       shadow_val;
     UINT64               *gpu_va_mem;
@@ -1779,13 +1781,23 @@ void xs_cl_sref_reset(struct xs_cmd_list *cl);
 void xs_cl_sref_merge(struct xs_cmd_list *cl, const struct xs_cmd_list *bundle);
 /* A GPU copy into title memory (texture-to-buffer copy): the host copies into the device's read-back ring at rb_off,
  * and the bytes are put at the title's address when the list has run (see xs_cl_note_readback). */
-struct xs_readback { UINT64 title_va; UINT32 rb_off; UINT32 bytes; };
+struct xs_readback
+{
+    UINT64 title_va;
+    UINT32 rb_off, bytes;
+    struct xs_linear_copy *linear;
+};
+void xs_readbacks_ref(const struct xs_readback *records, UINT count);
+void xs_readbacks_release(const struct xs_readback *records, UINT count);
+bool xs_linear_readback_enabled(void);
 struct xs_dwrite_batch
 {
+    struct xs_dwrite_batch *next;
+    LONG *done;
     UINT64 fence_value;
-    struct xs_dwrite *w;
+    const struct xs_dwrite *w;
     UINT32 n;
-    struct xs_readback *rb;
+    const struct xs_readback *rb;
     UINT32 rb_n;
     ID3D12Fence *epoch_fence;
 };
@@ -2048,8 +2060,8 @@ struct xs_cmd_queue
     HANDLE                      present_done_event;
     bool                        shares_host_queue; /* host_queue is shared (direct or async_compute_host_queue) */
     bool                        is_async_compute_host; /* host_queue is dev->async_compute_host_queue (q1..q4) */
-    struct xs_dw_queue         *dw;                /* one completion worker per host queue */
-    ID3D12Fence                *dw_fence;          /* convenience pointer to dw->fence */
+    struct xs_dw_queue         *dw;                /* ordered CPU publication */
+    ID3D12Fence                *dw_fence;          /* host-local fallback completion point */
     /* GPU busy-time accounting (XS_GPU_PROF): one record per submission, completed by a waiter thread */
     struct xs_gp_rec           *gp_ring;
     UINT32                      gp_head, gp_tail;   /* ring indices (mod XS_GP_RING) */
@@ -2179,6 +2191,8 @@ void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all);
 void xs_device_destroy_mem_pools(struct xs_device *dev);
 HRESULT xs_heap_create(struct xs_device *dev, const D3D12_HEAP_DESC *desc, REFIID riid, void **out);
 struct xs_resource *xs_va_lookup(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS va, UINT64 *offset_out);
+bool xs_va_owns_range_locked(struct xs_device *dev, const struct xs_va_range *range,
+        const struct xs_resource *owner, ID3D12Resource *image);
 bool xs_alias_trace_enabled(void);
 void xs_trace_timeline_write(struct xs_device *dev, UINT64 va, UINT64 size, const struct xs_resource *target,
         const char *what);

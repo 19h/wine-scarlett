@@ -428,8 +428,6 @@ static ID3D12GraphicsCommandList *xs_get_upload_list_ex(struct xs_upload_recordi
             || FAILED(ID3D12GraphicsCommandList_Reset(q->upload_cl[slot], q->upload_alloc[slot], NULL)))
         return NULL;
 
-    /* Serialize watched buffer/texture uploads (vkCmdCopyBuffer) after prior
-     * submissions' shader reads/writes on this queue to prevent WAR/WAW races. */
     if (upload->type != D3D12_COMMAND_LIST_TYPE_COPY)
         xs_upload_pre_barrier(q->upload_cl[slot]);
     else
@@ -466,6 +464,18 @@ static struct xs_host_list *xs_submit_recording(const struct xs_unit *units,
 
 /* Flush dirty XMem placed resources prior to submitting command lists.
  * The allocator slot and its staging chunks remain live through GPU completion on this queue. */
+static struct
+{
+    volatile LONG64 sync_w, stage_gpu, stride_buf, raw_col, tex_up, cl_close, clears, nosync_cnt, sync_cnt;
+} g_up_prof;
+
+static bool xs_up_prof_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = XS_GETENV("XS_UP_PROF"); on = (e && !strcmp(e, "1")) ? 1 : 0; }
+    return on != 0;
+}
+
 static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool sync_watches, bool *locked_out,
         UINT32 *slot_out, struct xs_dirty_tex_item *held_texs, UINT32 held_cap, UINT32 *n_held_out,
         const struct xs_unit *units, struct xs_cmd_list *const *lists, UINT count, UINT64 max_stage_seq)
@@ -501,6 +511,9 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
      * stride_buf pages, volatile clears, and any newly created raw textures from page refresh. */
     if (!sync_watches && !q->dev->sparse)
     {
+        bool up_p = xs_up_prof_enabled();
+        LONG64 ut0;
+        if (up_p) __atomic_fetch_add(&g_up_prof.nosync_cnt, 1, __ATOMIC_RELAXED);
         if (first_clear == count
                 && (cl_type == D3D12_COMMAND_LIST_TYPE_COPY || !xs_desc_has_dirty_stride(q->dev))
                 && !__atomic_load_n(&q->dev->stage_gpu_copy_pending, __ATOMIC_ACQUIRE)
@@ -515,11 +528,17 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
         slot = q->upload_slot % XS_UPLOAD_SLOTS;
         upload.slot = slot;
         upload.type = cl_type;
+        ut0 = up_p ? xs_ft_now() : 0;
         xs_stage_flush_gpu_copies(q->dev, &upload, &recorded, max_stage_seq);
+        if (up_p) __atomic_fetch_add(&g_up_prof.stage_gpu, xs_ft_now() - ut0, __ATOMIC_RELAXED);
+        ut0 = up_p ? xs_ft_now() : 0;
         for (i = first_clear; i < count; ++i)
             recorded |= xs_host_list_prepare_clears(xs_submit_recording(units, lists, i), &upload);
+        if (up_p) __atomic_fetch_add(&g_up_prof.clears, xs_ft_now() - ut0, __ATOMIC_RELAXED);
+        ut0 = up_p ? xs_ft_now() : 0;
         if (cl_type != D3D12_COMMAND_LIST_TYPE_COPY && !xs_desc_flush_stride_bufs(q->dev, &upload, &recorded))
         {
+            if (up_p) __atomic_fetch_add(&g_up_prof.stride_buf, xs_ft_now() - ut0, __ATOMIC_RELAXED);
             if (upload.list)
             {
                 ID3D12GraphicsCommandList_Release(upload.list);
@@ -529,10 +548,13 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
             LeaveCriticalSection(&q->dev->upload_lock);
             return NULL;
         }
+        if (up_p) __atomic_fetch_add(&g_up_prof.stride_buf, xs_ft_now() - ut0, __ATOMIC_RELAXED);
         if (cl_type == D3D12_COMMAND_LIST_TYPE_DIRECT
                 && __atomic_load_n(&q->dev->raw_dirty_count, __ATOMIC_ACQUIRE))
         {
+            ut0 = up_p ? xs_ft_now() : 0;
             n_dirty = xs_device_collect_raw_dirty_textures(q->dev, held_texs, 0, held_cap);
+            if (up_p) __atomic_fetch_add(&g_up_prof.raw_col, xs_ft_now() - ut0, __ATOMIC_RELAXED);
             if (n_dirty)
             {
                 LONG64 ft0 = xs_ft_now();
@@ -550,10 +572,13 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
                     return NULL;
                 }
                 xs_ft_add(XS_FT_UP_TEX, ft0);
+                if (up_p) __atomic_fetch_add(&g_up_prof.tex_up, xs_ft_now() - ft0, __ATOMIC_RELAXED);
             }
         }
+        ut0 = up_p ? xs_ft_now() : 0;
         if (upload.list && FAILED(ID3D12GraphicsCommandList_Close(upload.list)))
         {
+            if (up_p) __atomic_fetch_add(&g_up_prof.cl_close, xs_ft_now() - ut0, __ATOMIC_RELAXED);
             ID3D12GraphicsCommandList_Release(q->upload_cl[slot]);
             q->upload_cl[slot] = NULL;
             xs_device_retire_uploads(q->dev, NULL, 0);
@@ -562,6 +587,7 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
             xs_device_release_dirty_tex_refs(held_texs, n_dirty);
             return NULL;
         }
+        if (up_p) __atomic_fetch_add(&g_up_prof.cl_close, xs_ft_now() - ut0, __ATOMIC_RELAXED);
         if (recorded)
         {
             q->upload_slot = (slot + 1u) % XS_UPLOAD_SLOTS;
@@ -611,61 +637,83 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
     slot = q->upload_slot % XS_UPLOAD_SLOTS;
     upload.slot = slot;
     upload.type = cl_type;
-    recorded |= xs_device_sync_watched_gpu_memory(q->dev, &upload, cl_type, sync_watches);
-    XS_AC_JOIN();
-    if (upload.attempted && !upload.list) goto failed;
-    /* Flush GPU-ordered transient mirror updates (in-flight pend_rw slots) after
-     * watch sync and before shaders consume them on this submission. */
-    xs_stage_flush_gpu_copies(q->dev, &upload, &recorded, max_stage_seq);
-    /* Flush stride_buf (and drain any pending descriptor pages) BEFORE collecting late
-     * raw_dirty_list textures and uploading placed textures, so on-demand raw textures
-     * created during watch sync or page population are uploaded before shaders sample them. */
-    if (cl_type != D3D12_COMMAND_LIST_TYPE_COPY && !xs_desc_flush_stride_bufs(q->dev, &upload, &recorded))
     {
-        if (upload.list)
+        bool up_p = xs_up_prof_enabled();
+        LONG64 ut0;
+        if (up_p) __atomic_fetch_add(&g_up_prof.sync_cnt, 1, __ATOMIC_RELAXED);
+        ut0 = up_p ? xs_ft_now() : 0;
+        recorded |= xs_device_sync_watched_gpu_memory(q->dev, &upload, cl_type, sync_watches);
+        if (up_p) __atomic_fetch_add(&g_up_prof.sync_w, xs_ft_now() - ut0, __ATOMIC_RELAXED);
+        XS_AC_JOIN();
+        if (upload.attempted && !upload.list) goto failed;
+        /* Flush GPU-ordered transient mirror updates (in-flight pend_rw slots) after
+         * watch sync and before shaders consume them on this submission. */
+        ut0 = up_p ? xs_ft_now() : 0;
+        xs_stage_flush_gpu_copies(q->dev, &upload, &recorded, max_stage_seq);
+        if (up_p) __atomic_fetch_add(&g_up_prof.stage_gpu, xs_ft_now() - ut0, __ATOMIC_RELAXED);
+        /* Flush stride_buf (and drain any pending descriptor pages) BEFORE collecting late
+         * raw_dirty_list textures and uploading placed textures, so on-demand raw textures
+         * created during watch sync or page population are uploaded before shaders sample them. */
+        ut0 = up_p ? xs_ft_now() : 0;
+        if (cl_type != D3D12_COMMAND_LIST_TYPE_COPY && !xs_desc_flush_stride_bufs(q->dev, &upload, &recorded))
         {
-            ID3D12GraphicsCommandList_Release(upload.list);
-            q->upload_cl[slot] = NULL;
-        }
-        xs_device_retire_uploads(q->dev, NULL, 0);
-        goto failed;
-    }
-    if (cl_type == D3D12_COMMAND_LIST_TYPE_DIRECT
-            && __atomic_load_n(&q->dev->raw_dirty_count, __ATOMIC_ACQUIRE))
-        n_dirty = xs_device_collect_raw_dirty_textures(q->dev, held_texs, n_dirty, held_cap);
-    if (n_dirty)
-    {
-        LONG64 ft0 = xs_ft_now();
-
-        if (!xs_device_upload_placed_textures(&upload, held_texs, n_dirty, &recorded))
-        {
+            if (up_p) __atomic_fetch_add(&g_up_prof.stride_buf, xs_ft_now() - ut0, __ATOMIC_RELAXED);
+            if (upload.list)
+            {
+                ID3D12GraphicsCommandList_Release(upload.list);
+                q->upload_cl[slot] = NULL;
+            }
             xs_device_retire_uploads(q->dev, NULL, 0);
             goto failed;
         }
-        xs_ft_add(XS_FT_UP_TEX, ft0);
-    }
-    if (q->dev->sparse && !xs_record_sparse_uploads(&upload, &recorded))
-    {
-        if (upload.list)
+        if (up_p) __atomic_fetch_add(&g_up_prof.stride_buf, xs_ft_now() - ut0, __ATOMIC_RELAXED);
+        if (cl_type == D3D12_COMMAND_LIST_TYPE_DIRECT
+                && __atomic_load_n(&q->dev->raw_dirty_count, __ATOMIC_ACQUIRE))
         {
-            ID3D12GraphicsCommandList_Release(upload.list);
-            q->upload_cl[slot] = NULL;
+            ut0 = up_p ? xs_ft_now() : 0;
+            n_dirty = xs_device_collect_raw_dirty_textures(q->dev, held_texs, n_dirty, held_cap);
+            if (up_p) __atomic_fetch_add(&g_up_prof.raw_col, xs_ft_now() - ut0, __ATOMIC_RELAXED);
         }
-        xs_device_retire_uploads(q->dev, NULL, 0);
-        goto failed;
-    }
+        if (n_dirty)
+        {
+            LONG64 ft0 = xs_ft_now();
 
-    for (i = first_clear; i < count; ++i)
-        recorded |= xs_host_list_prepare_clears(xs_submit_recording(units, lists, i), &upload);
+            if (!xs_device_upload_placed_textures(&upload, held_texs, n_dirty, &recorded))
+            {
+                xs_device_retire_uploads(q->dev, NULL, 0);
+                goto failed;
+            }
+            xs_ft_add(XS_FT_UP_TEX, ft0);
+            if (up_p) __atomic_fetch_add(&g_up_prof.tex_up, xs_ft_now() - ft0, __ATOMIC_RELAXED);
+        }
+        if (q->dev->sparse && !xs_record_sparse_uploads(&upload, &recorded))
+        {
+            if (upload.list)
+            {
+                ID3D12GraphicsCommandList_Release(upload.list);
+                q->upload_cl[slot] = NULL;
+            }
+            xs_device_retire_uploads(q->dev, NULL, 0);
+            goto failed;
+        }
 
-    if (upload.list && FAILED(ID3D12GraphicsCommandList_Close(upload.list)))
-    {
-        WARN("Could not close the texture upload list, retrying texture uploads.\n");
-        if (q->detile_scratch) q->detile_failed_recording = true;
-        ID3D12GraphicsCommandList_Release(q->upload_cl[slot]);
-        q->upload_cl[slot] = NULL;
-        xs_device_retire_uploads(q->dev, NULL, 0);
-        goto failed;
+        ut0 = up_p ? xs_ft_now() : 0;
+        for (i = first_clear; i < count; ++i)
+            recorded |= xs_host_list_prepare_clears(xs_submit_recording(units, lists, i), &upload);
+        if (up_p) __atomic_fetch_add(&g_up_prof.clears, xs_ft_now() - ut0, __ATOMIC_RELAXED);
+
+        ut0 = up_p ? xs_ft_now() : 0;
+        if (upload.list && FAILED(ID3D12GraphicsCommandList_Close(upload.list)))
+        {
+            if (up_p) __atomic_fetch_add(&g_up_prof.cl_close, xs_ft_now() - ut0, __ATOMIC_RELAXED);
+            WARN("Could not close the texture upload list, retrying texture uploads.\n");
+            if (q->detile_scratch) q->detile_failed_recording = true;
+            ID3D12GraphicsCommandList_Release(q->upload_cl[slot]);
+            q->upload_cl[slot] = NULL;
+            xs_device_retire_uploads(q->dev, NULL, 0);
+            goto failed;
+        }
+        if (up_p) __atomic_fetch_add(&g_up_prof.cl_close, xs_ft_now() - ut0, __ATOMIC_RELAXED);
     }
     if (recorded)
     {
@@ -772,6 +820,7 @@ static ULONG WINAPI xs_cq_Release(struct xs_cmd_queue *q)
         for (i = 0; i < XS_UPLOAD_SLOTS; ++i)
         {
             if (q->upload_cl[i]) ID3D12GraphicsCommandList_Release(q->upload_cl[i]);
+        if (q->held_texs) HeapFree(GetProcessHeap(), 0, q->held_texs);
             if (q->upload_alloc[i]) ID3D12CommandAllocator_Release(q->upload_alloc[i]);
         }
         if (q->detile_scratch) ID3D12Resource_Release(q->detile_scratch);
@@ -2303,7 +2352,8 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
 {
     ID3D12CommandList *stack_cls[65], **host_cls = stack_cls;
     ID3D12CommandList *upload_cl;
-    struct xs_dirty_tex_item held_texs[XS_PLACED_TEXTURES_PER_SUBMIT];
+    struct xs_dirty_tex_item *held_texs;
+    UINT32 held_cap = 0;
     bool upload_locked = false, transient_used = false;
     UINT32 upload_slot = 0, n_held = 0, dw_total = 0, rb_total = 0, dk = 0, rk = 0;
     UINT64 epoch = 0;
@@ -2311,6 +2361,11 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
     LONG64 gp_t0, ft0 = xs_ft_now();
 
     if (!q->host_queue || !n) return false;
+    if (!q->held_texs && (q->held_texs = HeapAlloc(GetProcessHeap(), 0,
+            XS_PLACED_TEXTURES_PER_SUBMIT * sizeof(*q->held_texs))))
+        q->held_texs_cap = XS_PLACED_TEXTURES_PER_SUBMIT;
+    held_texs = q->held_texs;
+    held_cap = q->held_texs_cap;
     if ((SIZE_T)n + 1 > ARRAY_SIZE(stack_cls)
             && !(host_cls = HeapAlloc(GetProcessHeap(), 0, ((SIZE_T)n + 1) * sizeof(*host_cls))))
         return false;
@@ -2327,7 +2382,7 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
             || __atomic_load_n(&q->dev->stage_gpu_copy_pending, __ATOMIC_ACQUIRE)
             || __atomic_load_n(&q->dev->raw_dirty_count, __ATOMIC_ACQUIRE))
             ? record_pre_submit_uploads(q, sync, &upload_locked, &upload_slot,
-            held_texs, ARRAY_SIZE(held_texs), &n_held, u, NULL, n, max_stage_seq) : NULL;
+            held_texs, held_cap, &n_held, u, NULL, n, max_stage_seq) : NULL;
     if (xs_sparse_failed(q->dev))
     {
         if (host_cls != stack_cls) HeapFree(GetProcessHeap(), 0, host_cls);
@@ -2375,11 +2430,52 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
             UINT64 need_other = 0;
 
             if (upload_cl)
+                host_cls[k++] = upload_cl;
+            for (i = 0; i < n; ++i)
+                if (u[i].recording)
+                    host_cls[k++] = (ID3D12CommandList *)u[i].recording->list;
+
+            if (upload_cl && k > 1)
             {
-                /* Wait for the other host queue before running uploads that can overwrite shared buffers
-                 * (sync_watches, sparse, or volatile clears). Non-sync uploads only copy to monotonic
-                 * transient ring slices, safe-epoch stride pages, and brand-new raw textures, so they
-                 * never collide with in-flight work on the other queue! */
+                /* Merge [upload_cl, host_cls...] into ONE host vkQueueSubmit to halve
+                 * kernel/driver submit overhead (~66 -> ~33 submits/frame) while preserving
+                 * exact cross-queue fence ordering. */
+                LONG64 ep_t0 = xs_exec_prof_enabled() ? xs_ft_now() : 0;
+                bool need_up_wait = (other_v != 0) && (!s_async_up_nowait || sync || dev->sparse || has_volatile_clears);
+                struct vkd3d_queue_fence_signal main_wait, main_sig;
+
+                if (need_up_wait)
+                {
+                    need_other = other_v;
+                    if (other_dw > *waited_dw) *waited_dw = other_dw;
+                }
+                else if (has_waits && other_dw > *waited_dw)
+                {
+                    need_other = max(need_other, other_dw);
+                    *waited_dw = other_dw;
+                }
+                main_wait = (struct vkd3d_queue_fence_signal){other_f, need_other};
+                ++(*this_v);
+                main_sig = (struct vkd3d_queue_fence_signal){this_f, *this_v};
+                xs_wc_fence();
+                epoch = xs_cq_execute_with_epoch_sync(q, need_other ? 1 : 0, &main_wait,
+                        k, host_cls, adj_chunk, gp_t0, &main_sig, fold_guest ? guest : NULL, &transient_used);
+                dev->upload_on_cmp = is_cmp;
+                dev->upload_sync_val = *this_v;
+                *waited_up = *this_v;
+                if (dw_total)
+                {
+                    if (is_cmp) dev->cmp_dw_val = *this_v;
+                    else dev->gfx_dw_val = *this_v;
+                }
+                if (ep_t0)
+                {
+                    __atomic_fetch_add(&g_exec_prof.vk_exec, xs_ft_now() - ep_t0, __ATOMIC_RELAXED);
+                    InterlockedIncrement(&g_exec_prof.vk_exec_n);
+                }
+            }
+            else if (upload_cl)
+            {
                 PFN_vkd3d_queue_execute_sync exec_sync = xs_backend_execute_sync();
                 bool need_up_wait = (other_v != 0) && (!s_async_up_nowait || sync || dev->sparse || has_volatile_clears);
                 struct vkd3d_queue_fence_signal up_wait = {other_f, other_v};
@@ -2400,14 +2496,12 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
                 dev->upload_sync_val = *this_v;
                 *waited_up = *this_v;
                 if (need_up_wait && other_dw > *waited_dw) *waited_dw = other_dw;
-                if (!need_up_wait && has_waits && other_dw > *waited_dw)
-                {
-                    need_other = max(need_other, other_dw);
-                    *waited_dw = other_dw;
-                }
             }
-            else
+            else if (k)
             {
+                LONG64 ep_t0 = xs_exec_prof_enabled() ? xs_ft_now() : 0;
+                struct vkd3d_queue_fence_signal main_wait, main_sig;
+
                 if (dev->upload_on_cmp != is_cmp && dev->upload_sync_val > *waited_up)
                 {
                     need_other = max(need_other, dev->upload_sync_val);
@@ -2418,16 +2512,7 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
                     need_other = max(need_other, other_dw);
                     *waited_dw = other_dw;
                 }
-            }
-            for (i = 0; i < n; ++i)
-                if (u[i].recording)
-                    host_cls[k++] = (ID3D12CommandList *)u[i].recording->list;
-            if (k)
-            {
-                LONG64 ep_t0 = xs_exec_prof_enabled() ? xs_ft_now() : 0;
-                struct vkd3d_queue_fence_signal main_wait = {other_f, need_other};
-                struct vkd3d_queue_fence_signal main_sig;
-
+                main_wait = (struct vkd3d_queue_fence_signal){other_f, need_other};
                 ++(*this_v);
                 main_sig = (struct vkd3d_queue_fence_signal){this_f, *this_v};
                 epoch = xs_cq_execute_with_epoch_sync(q, need_other ? 1 : 0, &main_wait,
@@ -2672,7 +2757,7 @@ static ULONGLONG xs_coalesce_ms(void)
     if (ms < 0)
     {
         const char *e = XS_GETENV("XS_COALESCE_MS");
-        ms = e ? atoi(e) : 6;
+        ms = e ? atoi(e) : 10;
         if (ms < 0) ms = 0;
     }
     return (ULONGLONG)ms;
@@ -3122,7 +3207,8 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
     ID3D12CommandList *stack_cls[65];
     ID3D12CommandList **host_cls = stack_cls;
     ID3D12CommandList *upload_cl;
-    struct xs_dirty_tex_item held_texs[XS_PLACED_TEXTURES_PER_SUBMIT];
+    struct xs_dirty_tex_item *held_texs;
+    UINT32 held_cap = 0;
     bool upload_locked = false;
     bool sync_shared = q->dev && q->dev->shared_host_queue && q->host_queue != q->dev->shared_host_queue;
     UINT32 upload_slot = 0, n_held = 0;
@@ -3131,6 +3217,11 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
     LONG64 gp_t0 = xs_ft_now();
 
     if (!q->host_queue) return;
+    if (!q->held_texs && (q->held_texs = HeapAlloc(GetProcessHeap(), 0,
+            XS_PLACED_TEXTURES_PER_SUBMIT * sizeof(*q->held_texs))))
+        q->held_texs_cap = XS_PLACED_TEXTURES_PER_SUBMIT;
+    held_texs = q->held_texs;
+    held_cap = q->held_texs_cap;
 
     if ((SIZE_T)count + 1 > ARRAY_SIZE(stack_cls)
             && !(host_cls = HeapAlloc(GetProcessHeap(), 0, ((SIZE_T)count + 1) * sizeof(*host_cls))))
@@ -3140,7 +3231,7 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
     {
         LONG64 ft0 = xs_ft_now();
         upload_cl = record_pre_submit_uploads(q, true, &upload_locked, &upload_slot,
-                held_texs, ARRAY_SIZE(held_texs), &n_held, NULL, lists, count, UINT64_MAX);
+                held_texs, held_cap, &n_held, NULL, lists, count, UINT64_MAX);
         xs_ft_add(XS_FT_UPLOADS, ft0);
     }
     if (xs_sparse_failed(q->dev))
@@ -4422,7 +4513,7 @@ static bool xs_async_present_enabled(void)
     if (on < 0)
     {
         const char *e = XS_GETENV("XS_ASYNC_PRESENT");
-        on = (e && !strcmp(e, "0")) ? 0 : 1;
+        on = (xs_waits_enabled() && (!e || strcmp(e, "0"))) ? 1 : 0;
     }
     return on != 0;
 }
@@ -4467,6 +4558,25 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
         q->dev->dbg_present_count = q->present_count;
         if (q->present_count == 760) xs_desc_audit_heap_usage(q->dev);
         q->overlay_drops = xs_device_on_frame_present(q->dev);
+        if (xs_up_prof_enabled() && q->dev->in_3d_world >= 2)
+        {
+            LARGE_INTEGER fq;
+            double s;
+            LONG64 sw = __atomic_exchange_n(&g_up_prof.sync_w, 0, __ATOMIC_RELAXED);
+            LONG64 sg = __atomic_exchange_n(&g_up_prof.stage_gpu, 0, __ATOMIC_RELAXED);
+            LONG64 sb = __atomic_exchange_n(&g_up_prof.stride_buf, 0, __ATOMIC_RELAXED);
+            LONG64 rc = __atomic_exchange_n(&g_up_prof.raw_col, 0, __ATOMIC_RELAXED);
+            LONG64 tu = __atomic_exchange_n(&g_up_prof.tex_up, 0, __ATOMIC_RELAXED);
+            LONG64 cc = __atomic_exchange_n(&g_up_prof.cl_close, 0, __ATOMIC_RELAXED);
+            LONG64 cl = __atomic_exchange_n(&g_up_prof.clears, 0, __ATOMIC_RELAXED);
+            LONG64 sc = __atomic_exchange_n(&g_up_prof.sync_cnt, 0, __ATOMIC_RELAXED);
+            LONG64 nc = __atomic_exchange_n(&g_up_prof.nosync_cnt, 0, __ATOMIC_RELAXED);
+            QueryPerformanceFrequency(&fq);
+            s = fq.QuadPart ? 1000.0 / (double)fq.QuadPart : 0.0;
+            WARN("UP_PROF f=%I64u sync_w=%.1f(%I64d) stage_gpu=%.1f stride=%.1f raw_col=%.1f tex=%.1f close=%.1f clears=%.1f nosync=%I64d\n",
+                    q->present_count, (double)sw * s, sc, (double)sg * s, (double)sb * s,
+                    (double)rc * s, (double)tu * s, (double)cc * s, (double)cl * s, nc);
+        }
     }
 
     if (plane_count && planes && planes[0].ResourceCount && planes[0].ppResources)
@@ -4685,16 +4795,18 @@ static HRESULT WINAPI xs_cq_PresentX(struct xs_cmd_queue *q, UINT plane_count,
 {
     LONG64 ft0 = xs_ft_now();
     HRESULT hr = xs_cq_present_inner(q, plane_count, planes, params);
+    if (q->dev) xs_desc_publish_pending_textures(q->dev);
     xs_ft_add(XS_FT_PRESENT, ft0);
     xs_frame_stat(q);
-    if (q->present_count == 460 && q->dev)
+    if (q->dev && q->dev->in_3d_world >= 2 && (q->present_count % 100) == 0)
     {
-        struct xs_device *d = q->dev;
-        struct xs_desc_heap *dh = (d->desc_heaps && d->desc_heap_count) ? d->desc_heaps[0] : NULL;
-        WARN("LOCK_ADDRS dev=%p lock=%p stage=%p upload=%p submit=%p sched=%p stripe0=%p va=%p dh0=%p page=%p twin=%p flush=%p\n",
-                d, &d->lock, &d->stage_lock, &d->upload_lock, &d->submit_lock, &d->sched_lock,
-                &d->desc_stripe_locks[0], &d->va_index.lock, dh,
-                dh ? &dh->page_lock : NULL, dh ? &dh->twin_lock : NULL, dh ? &dh->flush_lock : NULL);
+        LONG held = __atomic_load_n(&q->dev->pending_tex_held_stat, __ATOMIC_RELAXED);
+        LONG pub = __atomic_load_n(&q->dev->pending_tex_pub_stat, __ATOMIC_RELAXED);
+        LONG cur = __atomic_load_n(&q->dev->pending_tex_total, __ATOMIC_RELAXED);
+        LONG stale = __atomic_load_n(&q->dev->stale_gen_stat, __ATOMIC_RELAXED);
+        LONG ovf = __atomic_load_n(&q->dev->raw_dirty_overflow_stat, __ATOMIC_RELAXED);
+        WARN("DESC_DIAG f=%I64u stale_gen=%ld raw_ovf=%ld tex_hold=%ld/%ld/%ld\n",
+                q->present_count, (long)stale, (long)ovf, (long)held, (long)pub, (long)cur);
     }
     if (xs_draw_prof_enabled() && q->dev->in_3d_world >= 2 && (q->present_count % 15) == 0)
     {

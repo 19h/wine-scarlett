@@ -3763,7 +3763,8 @@ static void xs_mark_remapped_bucket(struct xs_device *dev, const struct xs_va_in
 
         /* Each entry is present in every bucket touched by its range.
          * Mark it through the first page of the overlap, including aliases. */
-        if (xs_va_overlaps(entry->base, entry->size, start, end)
+        if (entry->res && (!entry->res->is_raw_placed || entry->res->raw_index != ~0u)
+                && xs_va_overlaps(entry->base, entry->size, start, end)
                 && (!shift || (max(entry->base, start) >> shift) == page))
             xs_mark_remapped_resource(dev, entry->res, now_ms);
         head = entry->next;
@@ -3911,7 +3912,8 @@ static void xs_mark_stream_dirty_bucket(struct xs_device *dev, const struct xs_v
     while (head)
     {
         const struct xs_va_index_ent *entry = &ix->ents[head];
-        if (entry->res && xs_va_overlaps(entry->base, entry->size, start, end)
+        if (entry->res && (!entry->res->is_raw_placed || entry->res->raw_index != ~0u)
+                && xs_va_overlaps(entry->base, entry->size, start, end)
                 && (!shift || (max(entry->base, start) >> shift) == page))
             xs_mark_stream_dirty_resource_locked(dev, entry->res, kind);
         head = entry->next;
@@ -4938,7 +4940,11 @@ static UINT32 xs_device_collect_dirty_placed_resources_inner(struct xs_device *d
     if (out_texs && n_dirty < cap && dev->raw_dirty_count)
     {
         UINT32 consumed = 0, limit = dev->raw_dirty_count;
-        if (limit > 512u) limit = 512u;
+        if (limit > cap - n_dirty)
+        {
+            InterlockedIncrement(&dev->raw_dirty_overflow_stat);
+            limit = cap - n_dirty;
+        }
         for (i = 0; i < limit && n_dirty < cap; ++i)
         {
             struct xs_resource *res = dev->raw_dirty_list[i];
@@ -4979,7 +4985,7 @@ static UINT32 xs_device_collect_dirty_placed_resources_inner(struct xs_device *d
         struct xs_resource *overflow_buf[512];
         struct xs_tex_check_pool_slot *slot = NULL;
         PTP_WORK work = NULL;
-        UINT32 helpers = min(n_cand / 32, 7), s;
+        UINT32 helpers = (n_cand >= 2u) ? min((n_cand + 1u) / 2u - 1u, 7u) : 0u, s;
         InitializeSRWLock(&check.lock);
         check.count = n_cand;
         check.now_ms = now_ms;
@@ -5058,6 +5064,10 @@ UINT32 xs_device_collect_raw_dirty_textures(struct xs_device *dev,
     UINT64 now_ms;
     UINT32 i, n_dirty = start, n_cand = 0, cand_cap = 0, gen;
 
+    struct xs_resource *stack_cand[128];
+    bool stack_hot[128];
+    bool heap_cand = false;
+
     if (!dev || !out_texs || start >= cap
             || !__atomic_load_n(&dev->raw_dirty_count, __ATOMIC_ACQUIRE))
         return start;
@@ -5069,12 +5079,23 @@ UINT32 xs_device_collect_raw_dirty_textures(struct xs_device *dev,
     if (dev->raw_dirty_count)
     {
         UINT32 consumed = 0, limit = dev->raw_dirty_count;
-        if (limit > 512u) limit = 512u;
+        if (limit > cap - start)
+        {
+            InterlockedIncrement(&dev->raw_dirty_overflow_stat);
+            limit = cap - start;
+        }
         gen = ++dev->collect_gen;
-        if ((check.cand = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)limit * (sizeof(*check.cand) + 1))))
+        if (limit <= ARRAY_SIZE(stack_cand))
+        {
+            check.cand = stack_cand;
+            check.hot = stack_hot;
+            cand_cap = limit;
+        }
+        else if ((check.cand = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)limit * (sizeof(*check.cand) + 1))))
         {
             check.hot = (bool *)(check.cand + limit);
             cand_cap = limit;
+            heap_cand = true;
         }
         for (i = 0; i < limit && n_dirty < cap; ++i)
         {
@@ -5098,7 +5119,7 @@ UINT32 xs_device_collect_raw_dirty_textures(struct xs_device *dev,
         struct xs_resource *overflow_buf[512];
         struct xs_tex_check_pool_slot *slot = NULL;
         PTP_WORK work = NULL;
-        UINT32 helpers = min(n_cand / 32, 7), s;
+        UINT32 helpers = (n_cand >= 2u) ? min((n_cand + 1u) / 2u - 1u, 7u) : 0u, s;
         InitializeSRWLock(&check.lock);
         check.count = n_cand;
         check.now_ms = now_ms;
@@ -5164,7 +5185,7 @@ UINT32 xs_device_collect_raw_dirty_textures(struct xs_device *dev,
         }
         for (i = 0; i < n_cand; ++i) IUnknown_Release((IUnknown *)check.cand[i]);
     }
-    if (check.cand) HeapFree(GetProcessHeap(), 0, check.cand);
+    if (heap_cand && check.cand) HeapFree(GetProcessHeap(), 0, check.cand);
     return n_dirty;
 }
 
@@ -8603,7 +8624,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                 res->uav_watch_retry = res->uav_watch_active ? 0 : 1;
             }
             res->uav_watch_initial = false;
-            if (!res->uav_watch_active && full_scans.compare && res->desc.Width >= (32u << 10))
+            if (!res->uav_watch_active && full_scans.compare && res->desc.Width >= (256u << 10))
             {
                 if (full_scans.count == ARRAY_SIZE(full_scans.jobs))
                     xs_uav_flush_full_scan_batch(&full_scans, dev, upload, &gpu_work);
@@ -8620,7 +8641,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
             if (res->uav_watch_initial || verify_frame)
             {
                 res->uav_watch_initial = false;
-                if (!verify_frame && full_scans.compare && res->desc.Width >= (32u << 10))
+                if (!verify_frame && full_scans.compare && res->desc.Width >= (256u << 10))
                 {
                     if (full_scans.count == ARRAY_SIZE(full_scans.jobs))
                         xs_uav_flush_full_scan_batch(&full_scans, dev, upload, &gpu_work);
@@ -10160,7 +10181,7 @@ static bool xs_process_placed_textures(struct xs_upload_recording *upload,
 {
     struct xs_cmd_queue *q = upload->queue;
     struct xs_device *dev = q->dev;
-    struct xs_texture_upload_status status[XS_PLACED_TEXTURES_PER_SUBMIT] = {0};
+    struct xs_texture_upload_status stack_status[256] = {0}, *status = stack_status;
     struct xs_texture_upload inline_jobs[VKD3D_TEXTURE_UPLOAD_BATCH_SIZE];
     struct xs_texture_upload_batch batch = {.upload = upload, .list = upload->list, .jobs = inline_jobs,
             .capacity = ARRAY_SIZE(inline_jobs), .check_only = check_only};
@@ -10175,6 +10196,10 @@ static bool xs_process_placed_textures(struct xs_upload_recording *upload,
     BOOL pending;
     UINT32 ti;
     ULONGLONG now_ms;
+
+    if (count > ARRAY_SIZE(stack_status)
+            && !(status = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)count * sizeof(*status))))
+        return false;
 
     if (InitOnceBeginInitialize(&copy_init, 0, &pending, NULL) && pending)
     {
@@ -10378,11 +10403,13 @@ static bool xs_process_placed_textures(struct xs_upload_recording *upload,
     }
 
     *recorded |= batch.recorded;
+    if (status != stack_status) HeapFree(GetProcessHeap(), 0, status);
     return true;
 
 retry:
     for (ti = 0; ti < count; ++ti)
         if (status[ti].forced) xs_resource_mark_cpu_dirty(texs[ti].res);
+    if (status != stack_status) HeapFree(GetProcessHeap(), 0, status);
     return false;
 }
 
@@ -11338,9 +11365,9 @@ UINT64 xs_vram_budget(void)
                 IDXGIFactory4_Release(factory);
             }
             if (adapter_mb >= 23000)
-                mb = min(adapter_mb - 4000, 20500ull);
+                mb = min(adapter_mb - 5000, 19500ull);
             else if (adapter_mb >= 20000)
-                mb = min(adapter_mb - 5000, 18500ull);
+                mb = min(adapter_mb - 5000, 17500ull);
             else
                 mb = 11000ull;
             if (xs_dlssg_enabled() && mb > 1300ull)
@@ -11894,8 +11921,8 @@ static bool xs_raw_unlink_fast_locked(struct xs_device *dev, struct xs_resource 
     return true;
 }
 
-/* Tail phase of cache unlink: only dev->lock is held (desc_global_lock already released). */
-static void xs_raw_unlink_tail_locked(struct xs_device *dev, struct xs_resource *r)
+/* Fast list cleanup (O(1) for static_upload, almost always empty for raw_dirty_list): dev->lock held. */
+static void xs_raw_unlink_lists_locked(struct xs_device *dev, struct xs_resource *r)
 {
     UINT32 i;
 
@@ -11913,7 +11940,6 @@ static void xs_raw_unlink_tail_locked(struct xs_device *dev, struct xs_resource 
             ++dev->static_upload_generation;
         }
     }
-    xs_vai_remove(&dev->raw_range_index, r->xbox_va, r->raw_index_size ? r->raw_index_size : r->size_bytes, r, 0, NULL);
 
     if (r->in_raw_dirty_list)
     {
@@ -11927,6 +11953,13 @@ static void xs_raw_unlink_tail_locked(struct xs_device *dev, struct xs_resource 
             }
         r->in_raw_dirty_list = false;
     }
+}
+
+/* Tail phase of cache unlink: only dev->lock is held (desc_global_lock already released). */
+static void xs_raw_unlink_tail_locked(struct xs_device *dev, struct xs_resource *r)
+{
+    xs_raw_unlink_lists_locked(dev, r);
+    xs_vai_remove(&dev->raw_range_index, r->xbox_va, r->raw_index_size ? r->raw_index_size : r->size_bytes, r, 0, NULL);
 }
 
 /* Take a copy out of the cache: the address hash, the list, and the list of copies that wait for an upload.
@@ -11966,7 +11999,6 @@ static void xs_raw_sweep_log(struct xs_device *dev, const struct xs_sweep_stat *
     UINT32 blocks[2] = {0, 0}, i;
     LARGE_INTEGER fq;
 
-    if (n > 64u && (n & 7u)) return;
     /* pool 0 holds the copies (and the title's own sampled textures); its blocks past the video-memory budget are in
      * system memory and not part of vram_placed_bytes */
     EnterCriticalSection(&dev->pool_lock);
@@ -11978,6 +12010,11 @@ static void xs_raw_sweep_log(struct xs_device *dev, const struct xs_sweep_stat *
         used[b->sysmem ? 1 : 0] += b->used;
     }
     LeaveCriticalSection(&dev->pool_lock);
+    {
+        UINT64 cap0 = (UINT64)blocks[0] * XS_POOL_BLOCK_SIZE;
+        __atomic_store_n(&dev->pool0_video_free_bytes, cap0 > used[0] ? cap0 - used[0] : 0, __ATOMIC_RELAXED);
+    }
+    if (n > 64u && (n & 7u)) return;
     QueryPerformanceFrequency(&fq);
     WARN("RAW_SWEEP #%u f=%I64u apply=%.3fms scan=%.3fms desc_wait=%.3fms (scan=%.3fms apply=%.3fms):"
             " copies=%u (%I64u+%I64u MiB video+system) named static/detached/ring=%u/%u/%u"
@@ -12110,12 +12147,16 @@ static ULONGLONG xs_raw_idle_ms(const struct xs_device *dev)
      * spills to sysmem whenever vram_placed + 64 MiB > budget). Only count actual spilled textures
      * (raw_tex_sysmem_bytes), not normal raw buffers which always live in system memory. */
     {
-        UINT64 eff_vram = (UINT64)dev->vram_placed_bytes + (64ull << 20);
+        UINT64 pool0_free = __atomic_load_n(&dev->pool0_video_free_bytes, __ATOMIC_RELAXED);
+        UINT64 placed = (UINT64)dev->vram_placed_bytes;
+        UINT64 eff_vram = (placed > pool0_free ? placed - pool0_free : 0) + (64ull << 20);
         UINT64 budget = xs_vram_budget();
         UINT64 tex_sys = dev->raw_tex_sysmem_bytes;
-        if (tex_sys < (128ull << 20) && eff_vram < (budget * 93u) / 100u)
+        if (tex_sys == 0 && pool0_free >= (512ull << 20))
             return 15000ull;
-        if (tex_sys < (256ull << 20) && eff_vram < (budget * 96u) / 100u)
+        if (tex_sys < (128ull << 20) && (eff_vram < (budget * 94u) / 100u || pool0_free >= (256ull << 20)))
+            return 12000ull;
+        if (tex_sys < (256ull << 20) && eff_vram < (budget * 97u) / 100u)
             return 6000ull;
     }
     if (raw_tot < (4608ull << 20) && raw_sys < (1536ull << 20))
@@ -12141,11 +12182,15 @@ static ULONGLONG xs_raw_sweep_interval_ms(const struct xs_device *dev)
     raw_sys = dev->raw_host_bytes[1];
     raw_tot = raw_vid + raw_sys;
     {
-        UINT64 eff_vram = (UINT64)dev->vram_placed_bytes + (64ull << 20);
+        UINT64 pool0_free = __atomic_load_n(&dev->pool0_video_free_bytes, __ATOMIC_RELAXED);
+        UINT64 placed = (UINT64)dev->vram_placed_bytes;
+        UINT64 eff_vram = (placed > pool0_free ? placed - pool0_free : 0) + (64ull << 20);
         UINT64 budget = xs_vram_budget();
         UINT64 tex_sys = dev->raw_tex_sysmem_bytes;
-        if (tex_sys < (128ull << 20) && eff_vram < (budget * 94u) / 100u)
+        if (tex_sys == 0 && pool0_free >= (512ull << 20))
             return 3000ull;
+        if (tex_sys < (128ull << 20) && (eff_vram < (budget * 94u) / 100u || pool0_free >= (256ull << 20)))
+            return 2500ull;
         if (tex_sys < (256ull << 20) && eff_vram < (budget * 98u) / 100u)
             return 2000ull;
     }
@@ -12247,37 +12292,52 @@ static struct xs_raw_sweep *xs_collect_raw_sweep(struct xs_device *dev)
     HeapFree(GetProcessHeap(), 0, heaps);
 
     /* Partition on the background worker so xs_apply_raw_sweep only touches
-     * state-changing copies (~1.7K) and the top-K oldest drop candidates (<= 2560),
-     * avoiding a ~115K random pointer chase while holding desc_global_lock + dev->lock. */
-    for (i = 0; i < cap; ++i)
+     * state-changing copies (~1.7K) and the top-K oldest eligible dead candidates
+     * (<= 2560), avoiding a ~115K random pointer chase under locks.
+     * Keep raw_touch_ms current while a copy is still named by any descriptor so
+     * its idle timer only begins after its last descriptor disappears. */
     {
-        const struct xs_sweep_mark *mark = &sweep->tab[i];
-        struct xs_resource *r = mark->res;
-        enum xs_raw_at at;
+        ULONGLONG eff_idle = xs_raw_idle_ms(dev);
+        for (i = 0; i < cap; ++i)
+        {
+            const struct xs_sweep_mark *mark = &sweep->tab[i];
+            struct xs_resource *r = mark->res;
+            enum xs_raw_at at;
 
-        if (!r) continue;
-        at = xs_sweep_named_at(mark);
-        if (!mark->cand && at != XS_RAW_AT_COUNT)
-        {
-            sweep->st.named[at]++;
-            sweep->st.named_bytes[at] += r->raw_host_bytes;
-        }
-        else if (mark->cand && at == XS_RAW_AT_COUNT
-                && !(r->uav_depth_twin || r->uav_stencil_twin
-                     || (r->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
-                && ReadAcquire(&r->hdr.m_RefCount) == 1
-                && __atomic_load_n(&r->raw_zero_sweeps, __ATOMIC_ACQUIRE) != 0
-                && __atomic_load_n(&r->raw_use_generation, __ATOMIC_ACQUIRE) == mark->use_generation)
-        {
-            struct xs_sweep_drop_cand cand;
-            cand.res = r;
-            cand.use_generation = mark->use_generation;
-            cand.touch_ms = __atomic_load_n(&r->raw_touch_ms, __ATOMIC_RELAXED);
-            xs_cand_heap_push(sweep->cands, &sweep->cand_count, cand, &sweep->st.recent);
-        }
-        else
-        {
-            sweep->tab[sweep->count++] = *mark;
+            if (!r) continue;
+            at = xs_sweep_named_at(mark);
+            if (!mark->cand && at != XS_RAW_AT_COUNT)
+            {
+                __atomic_store_n(&r->raw_touch_ms, sweep->now, __ATOMIC_RELAXED);
+                sweep->st.named[at]++;
+                sweep->st.named_bytes[at] += r->raw_host_bytes;
+            }
+            else if (mark->cand && at == XS_RAW_AT_COUNT
+                    && !(r->uav_depth_twin || r->uav_stencil_twin
+                         || (r->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+                    && ReadAcquire(&r->hdr.m_RefCount) == 1
+                    && __atomic_load_n(&r->raw_zero_sweeps, __ATOMIC_ACQUIRE) != 0
+                    && __atomic_load_n(&r->raw_use_generation, __ATOMIC_ACQUIRE) == mark->use_generation)
+            {
+                ULONGLONG touch_ms = __atomic_load_n(&r->raw_touch_ms, __ATOMIC_RELAXED);
+                ULONGLONG age = sweep->now > touch_ms ? sweep->now - touch_ms : 0;
+                if (age < eff_idle)
+                {
+                    sweep->st.recent++;
+                }
+                else
+                {
+                    struct xs_sweep_drop_cand cand;
+                    cand.res = r;
+                    cand.use_generation = mark->use_generation;
+                    cand.touch_ms = touch_ms;
+                    xs_cand_heap_push(sweep->cands, &sweep->cand_count, cand, &sweep->st.recent);
+                }
+            }
+            else
+            {
+                sweep->tab[sweep->count++] = *mark;
+            }
         }
     }
     /* Sort the top-K max-heap into ascending touch_ms order (oldest first) via in-place heapsort. */
@@ -12307,8 +12367,26 @@ static void CALLBACK xs_raw_sweep_release_cb(PTP_CALLBACK_INSTANCE instance, voi
 {
     struct xs_raw_sweep *sweep = context;
     struct xs_device *dev = sweep->dev;
-    UINT32 i;
+    UINT32 i, j;
 
+    /* Remove swept entries from dev->raw_range_index in tiny chunks so dev->lock
+     * is never monopolized by 2,048 xs_vai_remove() walks on the Present thread. */
+    if (dev)
+    {
+        for (i = 0; i < sweep->n_drop; i += 32u)
+        {
+            UINT32 end = min(i + 32u, sweep->n_drop);
+            EnterCriticalSection(&dev->lock);
+            for (j = i; j < end; ++j)
+            {
+                struct xs_resource *r = sweep->drop[j];
+                xs_vai_remove(&dev->raw_range_index, r->xbox_va,
+                        r->raw_index_size ? r->raw_index_size : r->size_bytes, r, 0, NULL);
+            }
+            LeaveCriticalSection(&dev->lock);
+            SwitchToThread();
+        }
+    }
     for (i = 0; i < sweep->n_drop; ++i)
     {
         sweep->drop[i]->defer_host_release = true;   /* the host image leaves through the retire queue */
@@ -12325,7 +12403,7 @@ static void xs_apply_raw_sweep(struct xs_device *dev, struct xs_raw_sweep *sweep
     struct xs_sweep_mark *tab = sweep->tab;
     ULONGLONG now = sweep->now, eff_idle;
     UINT32 i, n_drop = 0;
-    LONG64 wait_start;
+    LONG64 wait_start, t_dl0, t_p1_0, t_tail0, t_dl_ticks, t_p1_ticks, t_tail_ticks;
     bool under_pressure;
     UINT32 drop_cap;
 
@@ -12335,7 +12413,10 @@ static void xs_apply_raw_sweep(struct xs_device *dev, struct xs_raw_sweep *sweep
     xs_desc_lock_global(dev);
     st->apply_desc_wait_ticks = xs_ft_now() - wait_start;
     xs_ft_add(XS_FT_SWEEP_DESC_WAIT, wait_start);
+    t_dl0 = xs_ft_now();
     xs_dev_lock_enter(&dev->lock);
+    t_p1_0 = xs_ft_now();
+    t_dl_ticks = t_p1_0 - t_dl0;
     eff_idle = xs_raw_idle_ms(dev);
     under_pressure = ((UINT64)dev->vram_placed_bytes + (512ull << 20) >= xs_vram_budget())
             || dev->raw_tex_sysmem_bytes > (128ull << 20);
@@ -12362,14 +12443,18 @@ static void xs_apply_raw_sweep(struct xs_device *dev, struct xs_raw_sweep *sweep
         switch (xs_sweep_judge(&tab[i], refs, &r->raw_zero_sweeps, adj_idle))
         {
         case XS_SWEEP_NAMED:
+            __atomic_store_n(&r->raw_touch_ms, now, __ATOMIC_RELAXED);
             at = xs_sweep_named_at(&tab[i]);
             st->named[at]++;
             st->named_bytes[at] += r->raw_host_bytes;
             break;
         case XS_SWEEP_BUSY:
+            __atomic_store_n(&r->raw_touch_ms, now, __ATOMIC_RELAXED);
             st->busy++;
             break;
         case XS_SWEEP_FIRST:
+            /* Start idle grace timer from the first sweep that observes zero descriptor refs. */
+            __atomic_store_n(&r->raw_touch_ms, now, __ATOMIC_RELAXED);
             st->first++;
             break;
         case XS_SWEEP_RECENT:
@@ -12441,18 +12526,34 @@ static void xs_apply_raw_sweep(struct xs_device *dev, struct xs_raw_sweep *sweep
     dev->raw_dropped_bytes[0] += st->dropped_bytes[0];
     dev->raw_dropped_bytes[1] += st->dropped_bytes[1];
 
-    /* Release desc_global_lock before Phase 2 so recording threads are unblocked
-     * during xs_vai_remove() + dirty-list cleanup (protected solely by dev->lock). */
+    /* Release desc_global_lock before Phase 2. Only unlink static_upload + raw_dirty_list
+     * synchronously under dev->lock; xs_vai_remove(&dev->raw_range_index) is offloaded to
+     * xs_raw_sweep_release_cb in 16-item chunks so Present never freezes on 2,048 removals. */
     xs_desc_unlock_global(dev);
+    t_tail0 = xs_ft_now();
+    t_p1_ticks = t_tail0 - t_p1_0;
     for (i = 0; i < n_drop; ++i)
-        xs_raw_unlink_tail_locked(dev, sweep->drop[i]);
+        xs_raw_unlink_lists_locked(dev, sweep->drop[i]);
+    t_tail_ticks = xs_ft_now() - t_tail0;
     LeaveCriticalSection(&dev->lock);
 
     xs_ft_add(XS_FT_SWEEP, t0);
+    {
+        LARGE_INTEGER fq;
+        double tot_ms;
+        QueryPerformanceFrequency(&fq);
+        tot_ms = fq.QuadPart ? 1000.0 * (double)(xs_ft_now() - t0) / (double)fq.QuadPart : 0.0;
+        if (tot_ms > 10.0)
+            WARN("RAW_SWEEP_SLOW f=%I64u total=%.1fms devlock=%.1fms p1=%.1fms tail=%.1fms n_drop=%u count=%u cand=%u\n",
+                    dev->dbg_present_count, tot_ms,
+                    1000.0 * (double)t_dl_ticks / (double)fq.QuadPart,
+                    1000.0 * (double)t_p1_ticks / (double)fq.QuadPart,
+                    1000.0 * (double)t_tail_ticks / (double)fq.QuadPart, n_drop, sweep->count, sweep->cand_count);
+    }
     xs_raw_sweep_log(dev, st, t0);
 
     /* Nobody else can find the dropped copies any more, and the reference of the cache is their last.
-     * Offload xs_res_Release() + sweep free to a threadpool worker so Present never stalls on 512+ releases. */
+     * Offload raw_range_index removal + xs_res_Release() + sweep free to a threadpool worker. */
     sweep->dev = dev;
     sweep->n_drop = n_drop;
     if (n_drop)
@@ -12461,6 +12562,14 @@ static void xs_apply_raw_sweep(struct xs_device *dev, struct xs_raw_sweep *sweep
         if (TrySubmitThreadpoolCallback(xs_raw_sweep_release_cb, sweep, NULL))
             return;
         xs_device_release(dev);
+        EnterCriticalSection(&dev->lock);
+        for (i = 0; i < n_drop; ++i)
+        {
+            struct xs_resource *r = sweep->drop[i];
+            xs_vai_remove(&dev->raw_range_index, r->xbox_va,
+                    r->raw_index_size ? r->raw_index_size : r->size_bytes, r, 0, NULL);
+        }
+        LeaveCriticalSection(&dev->lock);
     }
     for (i = 0; i < n_drop; ++i)
     {

@@ -2942,6 +2942,59 @@ static UINT32 try_simplify_inst(struct spv_mod *m, struct opt_fn *fn, struct opt
         }
     }
 
+    /* Subgroup Shuffle(val, FindILsb(Ballot(Subgroup, true).x)) -> BroadcastFirst(val).
+     * Require ballot in the same BB so the active invocation mask is identical. */
+    if (op == OP_GroupNonUniformShuffle && wc == 6)
+    {
+        UINT32 scope, zero;
+        if (is_const32(m, w[3], &scope) && scope == 3u)
+        {
+            UINT16 lane_op;
+            const UINT32 *lane = get_fn_def(m, fn, w[5], &lane_op, NULL);
+            if (lane && lane_op == OP_Select && is_const32(m, lane[5], &zero) && !zero)
+            {
+                UINT16 cond_op;
+                const UINT32 *cond = get_fn_def(m, fn, lane[3], &cond_op, NULL);
+                bool taken;
+                if (is_const_bool(m, lane[3], &taken) && taken)
+                    lane = get_fn_def(m, fn, lane[4], &lane_op, NULL);
+                else if (cond && cond_op == OP_INotEqual && is_const32(m, cond[4], &zero) && !zero)
+                {
+                    UINT16 inner_op;
+                    const UINT32 *inner = get_fn_def(m, fn, lane[4], &inner_op, NULL);
+                    if (inner && inner_op == OP_ExtInst && (inner[0] >> 16) == 6
+                            && inner[3] == m->glsl_ext_id && inner[4] == GLSL_FindILsb
+                            && inner[5] == cond[3])
+                    {
+                        lane = inner;
+                        lane_op = inner_op;
+                    }
+                }
+            }
+            if (lane && lane_op == OP_ExtInst && (lane[0] >> 16) == 6 && lane[3] == m->glsl_ext_id
+                    && lane[4] == GLSL_FindILsb)
+            {
+                UINT32 pred_id = get_self_ballot_predicate(m, fn, lane[5]);
+                bool pred_true = false;
+                if (pred_id && is_const_bool(m, pred_id, &pred_true) && pred_true)
+                {
+                    UINT16 ex_op;
+                    const UINT32 *ex = get_fn_def(m, fn, lane[5], &ex_op, NULL);
+                    UINT32 ballot_id = ex ? ex[3] : 0;
+                    if (ballot_id && ballot_id < m->bound && m->id_fdef_inst[ballot_id] >= 0
+                            && fn->insts[m->id_fdef_inst[ballot_id]].bb == in->bb)
+                    {
+                        w[0] = (5u << 16) | OP_GroupNonUniformBroadcastFirst;
+                        in->op = OP_GroupNonUniformBroadcastFirst;
+                        in->wc = 5;
+                        *mutated_out = true;
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
+
     /* Same-block duplicate OpPhi deduplication */
     if (op == OP_Phi && wc >= 5)
     {

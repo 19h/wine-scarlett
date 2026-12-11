@@ -488,6 +488,10 @@ VKD3D_API BOOL CDECL vkd3d_scarlett_create_ssbo_uav(ID3D12Device *device, ID3D12
         UINT64 offset, UINT64 size, D3D12_CPU_DESCRIPTOR_HANDLE destination);
 VKD3D_API HRESULT CDECL vkd3d_scarlett_create_ssbo_root_signature(ID3D12Device *device,
         const void *bytecode, SIZE_T bytecode_length, REFIID iid, void **out);
+VKD3D_API HRESULT CDECL vkd3d_scarlett_create_quad_root_signature(ID3D12RootSignature *base,
+        const void *bytecode, SIZE_T bytecode_length, UINT offset, ID3D12RootSignature **out);
+VKD3D_API void CDECL vkd3d_scarlett_set_quad_mask(ID3D12GraphicsCommandList *list,
+        ID3D12RootSignature *signature, UINT mask);
 /* Query the actual backing of a placed buffer at the start of a device-local
  * heap. The caller retains the placed buffer while aliases use that memory. */
 VKD3D_API HRESULT vkd3d_get_sparse_buffer_memory(ID3D12Resource *buffer, uint32_t memory_type_bits,

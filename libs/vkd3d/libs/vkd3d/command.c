@@ -9435,7 +9435,7 @@ HRESULT vkd3d_publish_buffer_uploads(ID3D12GraphicsCommandList *iface, unsigned 
 
 static HRESULT vkd3d_dispatch_buffer_upload_format(ID3D12GraphicsCommandList *iface, ID3D12RootSignature *root,
         ID3D12PipelineState *pipeline, unsigned int blocks, const struct vkd3d_raw_buffer_range *ranges,
-        bool vector, DXGI_FORMAT index_format)
+        bool vector, DXGI_FORMAT index_format, bool linear)
 {
     static const D3D12_ROOT_PARAMETER_TYPE types[] =
     {
@@ -9449,7 +9449,7 @@ static HRESULT vkd3d_dispatch_buffer_upload_format(ID3D12GraphicsCommandList *if
     struct d3d12_resource *resources[ARRAY_SIZE(types)];
     VkBufferView views[ARRAY_SIZE(types)];
     struct d3d12_command_list *list;
-    unsigned int i, blocks_per_group = vector ? 16 : 4;
+    unsigned int i, view_count = linear ? 2 : ARRAY_SIZE(types), blocks_per_group = linear ? 64 : vector ? 16 : 4;
 
     if (!iface || iface->lpVtbl != (const ID3D12GraphicsCommandListVtbl *)&d3d12_command_list_vtbl)
         return E_NOINTERFACE;
@@ -9458,16 +9458,17 @@ static HRESULT vkd3d_dispatch_buffer_upload_format(ID3D12GraphicsCommandList *if
             || !list->device->vk_info.KHR_push_descriptor || !root || !pipeline || !blocks || !ranges)
         return E_INVALIDARG;
     if ((blocks - 1) / blocks_per_group >= list->device->vk_info.device_limits.maxComputeWorkGroupCount[0]
-            || (uint64_t)blocks * 8 > ranges[2].size)
+            || (linear ? (uint64_t)blocks * 4 + VKD3D_DEFERRED_COPY_HEADER_SIZE > ranges[0].size
+                       : (uint64_t)blocks * 8 > ranges[2].size))
         return E_INVALIDARG;
     signature = unsafe_impl_from_ID3D12RootSignature(root);
     state = unsafe_impl_from_ID3D12PipelineState(pipeline);
     if (signature->device != list->device || !signature->internal_compute_only
-            || signature->parameter_count != ARRAY_SIZE(types) + 1
+            || signature->parameter_count != view_count + 1
             || signature->parameters[0].parameter_type != D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS
             || !d3d12_pipeline_state_is_compute(state) || state->device != list->device)
         return E_INVALIDARG;
-    for (i = 0; i < ARRAY_SIZE(types); ++i)
+    for (i = 0; i < view_count; ++i)
     {
         const struct d3d12_root_parameter *parameter = &signature->parameters[i + 1];
         const struct vkd3d_raw_buffer_range *range = &ranges[i];
@@ -9492,7 +9493,7 @@ static HRESULT vkd3d_dispatch_buffer_upload_format(ID3D12GraphicsCommandList *if
             return E_FAIL;
         vk_write_descriptor_set_from_root_descriptor(&writes[i], parameter, NULL, &views[i], NULL);
     }
-    if (resources[1]->heap == resources[0]->heap || resources[1]->heap == resources[2]->heap)
+    if (resources[1]->heap == resources[0]->heap || (!linear && resources[1]->heap == resources[2]->heap))
         return E_INVALIDARG;
 
     vk_procs = &list->device->vk_procs;
@@ -9500,7 +9501,7 @@ static HRESULT vkd3d_dispatch_buffer_upload_format(ID3D12GraphicsCommandList *if
     ID3D12GraphicsCommandList_SetPipelineState(iface, pipeline);
     if (!d3d12_command_list_update_compute_state(list))
         return E_FAIL;
-    for (i = 0; i < ARRAY_SIZE(types); ++i)
+    for (i = 0; i < view_count; ++i)
         d3d12_command_list_track_resource_usage(list, resources[i]);
     /* Scope upload scatter synchronization to the destination buffer instead of
      * stalling all unrelated GPU work across the queue. Include all graphics
@@ -9535,7 +9536,7 @@ static HRESULT vkd3d_dispatch_buffer_upload_format(ID3D12GraphicsCommandList *if
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 1, &before, 0, NULL));
         ID3D12GraphicsCommandList_SetComputeRoot32BitConstant(iface, 0, blocks, 0);
         VK_CALL(vkCmdPushDescriptorSetKHR(list->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                signature->vk_pipeline_layout, 0, ARRAY_SIZE(writes), writes));
+                signature->vk_pipeline_layout, 0, view_count, writes));
         VK_CALL(vkCmdDispatch(list->vk_command_buffer, (blocks - 1) / blocks_per_group + 1, 1, 1));
         VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 rw_stages, 0, 0, NULL, 1, &after, 0, NULL));
@@ -9546,19 +9547,25 @@ static HRESULT vkd3d_dispatch_buffer_upload_format(ID3D12GraphicsCommandList *if
 HRESULT vkd3d_dispatch_buffer_upload(ID3D12GraphicsCommandList *list, ID3D12RootSignature *root,
         ID3D12PipelineState *pipeline, unsigned int blocks, const struct vkd3d_raw_buffer_range *ranges)
 {
-    return vkd3d_dispatch_buffer_upload_format(list, root, pipeline, blocks, ranges, false, DXGI_FORMAT_R32_UINT);
+    return vkd3d_dispatch_buffer_upload_format(list, root, pipeline, blocks, ranges, false, DXGI_FORMAT_R32_UINT, false);
 }
 
 HRESULT vkd3d_dispatch_vector_buffer_upload(ID3D12GraphicsCommandList *list, ID3D12RootSignature *root,
         ID3D12PipelineState *pipeline, unsigned int blocks, const struct vkd3d_raw_buffer_range *ranges)
 {
-    return vkd3d_dispatch_buffer_upload_format(list, root, pipeline, blocks, ranges, true, DXGI_FORMAT_R32_UINT);
+    return vkd3d_dispatch_buffer_upload_format(list, root, pipeline, blocks, ranges, true, DXGI_FORMAT_R32_UINT, false);
 }
 
 HRESULT vkd3d_dispatch_vector_buffer_upload_pairs(ID3D12GraphicsCommandList *list, ID3D12RootSignature *root,
         ID3D12PipelineState *pipeline, unsigned int blocks, const struct vkd3d_raw_buffer_range *ranges)
 {
-    return vkd3d_dispatch_buffer_upload_format(list, root, pipeline, blocks, ranges, true, DXGI_FORMAT_R32G32_UINT);
+    return vkd3d_dispatch_buffer_upload_format(list, root, pipeline, blocks, ranges, true, DXGI_FORMAT_R32G32_UINT, false);
+}
+
+HRESULT vkd3d_dispatch_linear_buffer_upload(ID3D12GraphicsCommandList *list, ID3D12RootSignature *root,
+        ID3D12PipelineState *pipeline, unsigned int words, const struct vkd3d_raw_buffer_range *ranges)
+{
+    return vkd3d_dispatch_buffer_upload_format(list, root, pipeline, words, ranges, false, DXGI_FORMAT_R32_UINT, true);
 }
 
 static struct d3d12_command_list *vkd3d_get_indirect_copy_list(ID3D12GraphicsCommandList *iface)
@@ -9774,6 +9781,46 @@ static void vkd3d_volatile_clear_dependency(struct d3d12_command_list *list)
     /* TRANSFER alone does not include the KHR indirect-copy stage in legacy synchronization. */
     VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &memory, 0, NULL, 0, NULL));
+}
+
+HRESULT vkd3d_record_deferred_buffer_copy(ID3D12GraphicsCommandList *iface, ID3D12Resource *upload,
+        uint64_t offset, unsigned int capacity, ID3D12Resource *dst, uint64_t *dst_address)
+{
+    struct d3d12_resource *source, *target;
+    struct d3d12_command_list *list;
+    VkCopyMemoryIndirectCommandKHR args;
+    VkDeviceAddress address, dest;
+    uint8_t *map;
+
+    STATIC_ASSERT(sizeof(struct vkd3d_deferred_copy_args) == sizeof(args));
+    if (!dst_address || !upload || !dst || (offset & 7) || !capacity || (capacity & 3))
+        return E_INVALIDARG;
+    if (!(list = vkd3d_get_indirect_copy_list(iface))) return DXGI_ERROR_UNSUPPORTED;
+    source = unsafe_impl_from_ID3D12Resource(upload);
+    target = unsafe_impl_from_ID3D12Resource(dst);
+    if (!(address = vkd3d_get_bound_buffer_address(list->device, source))
+            || !(dest = vkd3d_get_bound_buffer_address(list->device, target))
+            || source->heap->vk_memory == target->heap->vk_memory || source->buffer_offset
+            || source->heap->desc.Properties.Type != D3D12_HEAP_TYPE_UPLOAD || !source->heap->map_ptr
+            || !(list->device->memory_properties.memoryTypes[source->heap->vk_memory_type].propertyFlags
+                    & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+            || offset > source->desc.Width
+            || (uint64_t)capacity + VKD3D_DEFERRED_COPY_HEADER_SIZE > source->desc.Width - offset)
+        return E_INVALIDARG;
+    if (!vkd3d_volatile_clear_retain_resources(list->allocator, upload, dst)) return E_OUTOFMEMORY;
+    map = (uint8_t *)source->heap->map_ptr + source->heap_offset + offset;
+    address += offset;
+    args = (VkCopyMemoryIndirectCommandKHR){address + VKD3D_DEFERRED_COPY_HEADER_SIZE, address + 32, 4};
+    memcpy(map, &args, sizeof(args));
+    memset(map + VKD3D_DEFERRED_COPY_HEADER_SIZE, 0, 4);
+    d3d12_command_list_end_current_render_pass(list);
+    d3d12_command_list_track_resource_usage(list, source);
+    d3d12_command_list_track_resource_usage(list, target);
+    vkd3d_volatile_clear_dependency(list);
+    vkd3d_record_indirect_buffer_copy(list, address, 1);
+    vkd3d_volatile_clear_dependency(list);
+    *dst_address = dest;
+    return S_OK;
 }
 
 HRESULT vkd3d_record_volatile_buffer_clear(ID3D12GraphicsCommandList *iface,

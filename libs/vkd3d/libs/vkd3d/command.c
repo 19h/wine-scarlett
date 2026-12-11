@@ -3124,6 +3124,7 @@ static void d3d12_command_list_reset_state(struct d3d12_command_list *list,
     memset(list->rtvs, 0, sizeof(list->rtvs));
     list->dsv = VK_NULL_HANDLE;
     list->dsv_format = VK_FORMAT_UNDEFINED;
+    list->dsv_layout_mode = 0;
     list->fb_width = 0;
     list->fb_height = 0;
     list->fb_layer_count = 0;
@@ -3406,6 +3407,13 @@ static bool d3d12_command_list_update_graphics_pipeline(struct d3d12_command_lis
     if (!(vk_pipeline = d3d12_pipeline_state_get_or_create_pipeline(list->state,
             list->primitive_topology, list->strides, list->dsv_format, &vk_render_pass)))
         return false;
+
+    if (list->dsv_layout_mode && d3d12_command_list_has_depth_stencil_view(list))
+    {
+        if (FAILED(d3d12_graphics_pipeline_state_get_render_pass(&list->state->u.graphics,
+                list->device, list->dsv_format, list->dsv_layout_mode, &vk_render_pass)))
+            return false;
+    }
 
     /* The render pass cache ensures that we use the same Vulkan render pass
      * object for compatible render passes. */
@@ -4169,7 +4177,7 @@ static void d3d12_command_list_check_render_pass_hazards(struct d3d12_command_li
         vkd3d_resource_list_append(&list->rtv_resources_since_last_barrier, list->rtv_resources[i]);
     }
 
-    if (d3d12_command_list_has_depth_stencil_view(list) && list->dsv_resource)
+    if (d3d12_command_list_has_depth_stencil_view(list) && list->dsv_resource && list->dsv_layout_mode != 1)
         vkd3d_resource_list_append(&list->dsv_resources_since_last_barrier, list->dsv_resource);
 }
 
@@ -7172,6 +7180,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_OMSetRenderTargets(ID3D12Graphi
     VkImageView prev_rtvs[ARRAY_SIZE(list->rtvs)];
     VkImageView prev_dsv;
     VkFormat prev_dsv_format;
+    uint8_t prev_dsv_layout_mode;
     uint32_t prev_fb_width, prev_fb_height, prev_fb_layer_count;
     struct vkd3d_view *view;
     unsigned int i;
@@ -7191,6 +7200,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_OMSetRenderTargets(ID3D12Graphi
     memcpy(prev_rtvs, list->rtvs, sizeof(prev_rtvs));
     prev_dsv = list->dsv;
     prev_dsv_format = list->dsv_format;
+    prev_dsv_layout_mode = list->dsv_layout_mode;
     prev_fb_width = list->fb_width;
     prev_fb_height = list->fb_height;
     prev_fb_layer_count = list->fb_layer_count;
@@ -7242,6 +7252,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_OMSetRenderTargets(ID3D12Graphi
     list->dsv = VK_NULL_HANDLE;
     list->dsv_resource = NULL;
     list->dsv_format = VK_FORMAT_UNDEFINED;
+    list->dsv_layout_mode = 0;
     if (depth_stencil_descriptor)
     {
         if ((dsv_desc = d3d12_dsv_desc_from_cpu_handle(*depth_stencil_descriptor))
@@ -7264,6 +7275,18 @@ static void STDMETHODCALLTYPE d3d12_command_list_OMSetRenderTargets(ID3D12Graphi
             list->fb_height = max(list->fb_height, dsv_desc->height);
             list->fb_layer_count = max(list->fb_layer_count, dsv_desc->layer_count);
             list->dsv_format = dsv_desc->format->vk_format;
+            if (dsv_desc->flags)
+            {
+                bool has_stencil = !!(dsv_desc->format->vk_aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT);
+                bool ro_d = !!(dsv_desc->flags & D3D12_DSV_FLAG_READ_ONLY_DEPTH);
+                bool ro_s = !has_stencil || !!(dsv_desc->flags & D3D12_DSV_FLAG_READ_ONLY_STENCIL);
+                if (ro_d && ro_s)
+                    list->dsv_layout_mode = 1;
+                else if (ro_d)
+                    list->dsv_layout_mode = 2;
+                else if (ro_s && has_stencil)
+                    list->dsv_layout_mode = 3;
+            }
         }
         else
         {
@@ -7271,7 +7294,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_OMSetRenderTargets(ID3D12Graphi
         }
     }
 
-    if (prev_dsv_format != list->dsv_format)
+    if (prev_dsv_format != list->dsv_format || prev_dsv_layout_mode != list->dsv_layout_mode)
         list->graphics_pipeline_state = NULL;
 
     if (prev_dsv != list->dsv || prev_dsv_format != list->dsv_format

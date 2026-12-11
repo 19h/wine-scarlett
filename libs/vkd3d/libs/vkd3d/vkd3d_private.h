@@ -63,7 +63,7 @@
  * I am not sure what the "+" is supposed to mean: it probably hints that
  * implementations may have an even higher limit, but that's pretty obvious,
  * that table is for guaranteed minimum limits. */
-#define VKD3D_MAX_DESCRIPTOR_SET_CBVS_SRVS_UAVS 1000000u
+#define VKD3D_MAX_DESCRIPTOR_SET_CBVS_SRVS_UAVS 1048576u
 /* D3D12 binding tier 3 has a limit of 2048 samplers. */
 #define VKD3D_MAX_DESCRIPTOR_SET_SAMPLERS 2048u
 #define VKD3D_MAX_VIRTUAL_HEAP_DESCRIPTORS_PER_TYPE (16 * 1024u)
@@ -328,7 +328,7 @@ struct vkd3d_render_pass_key
     unsigned int attachment_count;
     bool depth_enable;
     bool stencil_enable;
-    bool depth_stencil_write;
+    uint8_t dsv_layout_mode;
     bool padding;
     unsigned int sample_count;
     VkFormat vk_formats[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1];
@@ -1018,6 +1018,7 @@ void d3d12_rtv_desc_create_rtv(struct d3d12_rtv_desc *rtv_desc, struct d3d12_dev
 struct d3d12_dsv_desc
 {
     VkSampleCountFlagBits sample_count;
+    D3D12_DSV_FLAGS flags;
     const struct vkd3d_format *format;
     uint64_t width;
     unsigned int height;
@@ -1433,6 +1434,9 @@ HRESULT d3d12_pipeline_state_create(struct d3d12_device *device,
         const D3D12_PIPELINE_STATE_STREAM_DESC *desc, struct d3d12_pipeline_state **state);
 VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_state *state,
         D3D12_PRIMITIVE_TOPOLOGY topology, const uint32_t *strides, VkFormat dsv_format, VkRenderPass *vk_render_pass);
+HRESULT d3d12_graphics_pipeline_state_get_render_pass(struct d3d12_graphics_pipeline_state *graphics,
+        struct d3d12_device *device, VkFormat dynamic_dsv_format, uint8_t dsv_layout_mode,
+        VkRenderPass *vk_render_pass);
 struct d3d12_pipeline_state *unsafe_impl_from_ID3D12PipelineState(ID3D12PipelineState *iface);
 
 struct vkd3d_buffer
@@ -1643,6 +1647,7 @@ struct d3d12_command_list
     unsigned int fb_height;
     unsigned int fb_layer_count;
     VkFormat dsv_format;
+    uint8_t dsv_layout_mode;
 
     /* Resources for views bound to d3d12 state */
     struct d3d12_resource *rtv_resources[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];

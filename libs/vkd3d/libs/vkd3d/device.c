@@ -2257,9 +2257,9 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
             && descriptor_indexing->shaderStorageBufferArrayNonUniformIndexing
             && descriptor_indexing->descriptorBindingStorageBufferUpdateAfterBind
             && physical_device_info->descriptor_indexing_properties.maxDescriptorSetUpdateAfterBindStorageBuffers
-                    >= VKD3D_MAX_DESCRIPTOR_SET_CBVS_SRVS_UAVS
+                    >= 1000000u
             && physical_device_info->descriptor_indexing_properties.maxPerStageDescriptorUpdateAfterBindStorageBuffers
-                    >= VKD3D_MAX_DESCRIPTOR_SET_CBVS_SRVS_UAVS
+                    >= 1000000u
             && vulkan_info->device_limits.minStorageBufferOffsetAlignment <= 16
             && vulkan_info->device_limits.maxStorageBufferRange >= 0x40000000u;
 
@@ -7017,11 +7017,13 @@ static void *device_worker_main(void *arg)
         vkd3d_mutex_lock(&device->worker_mutex);
         for (i = 0; i < device->heap_count; ++i)
         {
-            /* Move publication ahead of the synchronous flush at submission. */
+            /* Move publication ahead of the synchronous flush at submission,
+             * without blocking on vk_sets_mutex if the submit thread is already flushing. */
             heap = device->heaps[i];
             if (heap->dirty_list_head == UINT_MAX)
                 continue;
-            vkd3d_mutex_lock(&heap->vk_sets_mutex);
+            if (!vkd3d_mutex_trylock(&heap->vk_sets_mutex))
+                continue;
             d3d12_desc_flush_vk_heap_updates_locked(heap, device);
             vkd3d_mutex_unlock(&heap->vk_sets_mutex);
         }
@@ -7284,7 +7286,7 @@ void vkd3d_end_descriptor_write_batch(struct vkd3d_descriptor_write_batch *batch
                 return;
             }
         }
-        d3d12_device_wake_descriptor_worker(device);
+        d3d12_device_notify_descriptor_write(device);
     }
 }
 
@@ -7305,7 +7307,7 @@ void d3d12_device_notify_descriptor_write(struct d3d12_device *device)
     if (s_worker_batch < 0)
     {
         const char *env = getenv("VKD3D_DESC_WORKER_BATCH");
-        int v = env && *env ? atoi(env) : 8;
+        int v = env && *env ? atoi(env) : 32;
         s_worker_batch = v > 0 ? v : 1;
     }
     if (s_worker_batch > 1)

@@ -2184,9 +2184,23 @@ static HRESULT vkd3d_render_pass_cache_create_pass_locked(struct vkd3d_render_pa
 
     if (have_depth_stencil)
     {
-        VkImageLayout depth_layout = key->depth_stencil_write
-                ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-                : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+        VkImageLayout depth_layout;
+
+        switch (key->dsv_layout_mode)
+        {
+            case 1:
+                depth_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+                break;
+            case 2:
+                depth_layout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL_KHR;
+                break;
+            case 3:
+                depth_layout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL_KHR;
+                break;
+            default:
+                depth_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                break;
+        }
 
         attachments[attachment_index].flags = 0;
         attachments[attachment_index].format = key->vk_formats[index];
@@ -3657,9 +3671,9 @@ static unsigned int vkd3d_get_rt_format_swizzle(const struct vkd3d_format *forma
 
 STATIC_ASSERT(sizeof(struct vkd3d_shader_transform_feedback_element) == sizeof(D3D12_SO_DECLARATION_ENTRY));
 
-static HRESULT d3d12_graphics_pipeline_state_create_render_pass(
+HRESULT d3d12_graphics_pipeline_state_get_render_pass(
         struct d3d12_graphics_pipeline_state *graphics, struct d3d12_device *device,
-        VkFormat dynamic_dsv_format, VkRenderPass *vk_render_pass)
+        VkFormat dynamic_dsv_format, uint8_t dsv_layout_mode, VkRenderPass *vk_render_pass)
 {
     struct vkd3d_render_pass_key key;
     VkFormat dsv_format;
@@ -3674,20 +3688,19 @@ static HRESULT d3d12_graphics_pipeline_state_create_render_pass(
     if (dsv_format)
     {
         VKD3D_ASSERT(graphics->ds_desc.front.writeMask == graphics->ds_desc.back.writeMask);
-        /* Always LOAD/STORE depth and stencil when a DSV is bound so PSO switches toggling
-         * depthTestEnable or stencilTestEnable stay in the same VkRenderPass (avoiding
-         * spurious vkCmdEndRenderPass + vkCreateFramebuffer + RT/depth pipeline barriers). */
+        /* Always LOAD/STORE depth and stencil when a DSV is bound and key the Vulkan depth layout
+         * on the bound DSV's read-only flags (not the PSO's depthWriteEnable / stencil writeMask),
+         * so PSO toggles on a writable DSV never split the VkRenderPass or emit RT/depth barriers. */
         key.depth_enable = true;
         key.stencil_enable = true;
-        key.depth_stencil_write = graphics->ds_desc.depthWriteEnable
-                || graphics->ds_desc.front.writeMask;
+        key.dsv_layout_mode = dsv_layout_mode;
         key.vk_formats[key.attachment_count++] = dsv_format;
     }
     else
     {
         key.depth_enable = false;
         key.stencil_enable = false;
-        key.depth_stencil_write = false;
+        key.dsv_layout_mode = 0;
     }
 
     if (key.attachment_count != ARRAY_SIZE(key.vk_formats))
@@ -3699,6 +3712,13 @@ static HRESULT d3d12_graphics_pipeline_state_create_render_pass(
     key.sample_count = graphics->ms_desc.rasterizationSamples;
 
     return vkd3d_render_pass_cache_find(&device->render_pass_cache, device, &key, vk_render_pass);
+}
+
+static HRESULT d3d12_graphics_pipeline_state_create_render_pass(
+        struct d3d12_graphics_pipeline_state *graphics, struct d3d12_device *device,
+        VkFormat dynamic_dsv_format, VkRenderPass *vk_render_pass)
+{
+    return d3d12_graphics_pipeline_state_get_render_pass(graphics, device, dynamic_dsv_format, 0, vk_render_pass);
 }
 
 static VkLogicOp vk_logic_op_from_d3d12(D3D12_LOGIC_OP op)

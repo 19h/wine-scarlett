@@ -707,6 +707,15 @@ static inline void vkd3d_mutex_lock(struct vkd3d_mutex *lock)
 #endif
 }
 
+static inline bool vkd3d_mutex_trylock(struct vkd3d_mutex *lock)
+{
+#ifdef _WIN32
+    return TryEnterCriticalSection(&lock->lock) != 0;
+#else
+    return pthread_mutex_trylock(&lock->lock) == 0;
+#endif
+}
+
 static inline void vkd3d_mutex_unlock(struct vkd3d_mutex *lock)
 {
 #ifdef _WIN32

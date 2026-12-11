@@ -3239,8 +3239,8 @@ static inline bool d3d12_desc_replace(struct d3d12_desc *dst, void *view, struct
     return old != view;
 }
 
-#define VKD3D_DESCRIPTOR_WRITE_BUFFER_SIZE 128
-#define VKD3D_DESCRIPTOR_WRITE_REF_LIMIT 256
+#define VKD3D_DESCRIPTOR_WRITE_BUFFER_SIZE 512
+#define VKD3D_DESCRIPTOR_WRITE_REF_LIMIT 512
 
 struct descriptor_writes
 {
@@ -5060,6 +5060,12 @@ static BOOL vkd3d_scarlett_create_ssbo_desc(ID3D12Device *iface, ID3D12Resource 
             magic, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, ssbo_pad)))
         return FALSE;
     d3d12_desc_write_atomic(d3d12_desc_from_cpu_handle(destination), &tmp, device);
+    /* Return 2 when the Vulkan SSBO range is a non-zero multiple of 16 bytes,
+     * guaranteeing 16-byte/8-byte aligned vector SSBO loads never suffer
+     * partial-OOB zeroing under robustBufferAccess2. */
+    if (buffer_info.buffer && buffer_info.range != VK_WHOLE_SIZE
+            && buffer_info.range >= 16 && !(buffer_info.range & 15))
+        return 2;
     return TRUE;
 }
 
@@ -5960,9 +5966,11 @@ void d3d12_dsv_desc_create_dsv(struct d3d12_dsv_desc *dsv_desc, struct d3d12_dev
         return;
     }
 
+    dsv_desc->flags = D3D12_DSV_FLAG_NONE;
     if (desc)
     {
-        if (desc->Flags)
+        dsv_desc->flags = desc->Flags;
+        if (desc->Flags & ~(D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL))
             FIXME("Ignoring flags %#x.\n", desc->Flags);
 
         switch (desc->ViewDimension)

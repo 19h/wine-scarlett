@@ -90,6 +90,15 @@ in one guest list and remaps the sparse root between fenced executions.
 `--guest-sparse-mix-control` omits the counted texel variant for comparison.
 This path remains opt-in pending native validation.
 
+Build `sampler-waterfall.c` against the in-tree XS compiler to test direct
+sampler loads copied through VGPRs on complementary EXEC paths. The fixture
+checks the sampler operand of emitted SPIR-V and counts retry loops. It
+expects slot 3 and a single pass when all active lanes agree. Conflicting
+loads, partial copies, overwritten registers and changed mask logic must
+retain the retry loop. Pass an existing output directory to write the
+modules for `spirv-val --target-env vulkan1.3`. This is a translation test.
+It does not execute the negative cases, which include invalid shader inputs.
+
 Build `mesh-record-translate.c` against the in-tree XS compiler. Run it with
 `--ordinary` and `--shared-guest-records` to generate the two shader pairs for
 `mesh-root-record.c`. For a backend that lacks `vkd3d_add_mesh_batch_view`,

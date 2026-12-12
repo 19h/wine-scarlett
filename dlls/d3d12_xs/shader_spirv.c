@@ -14945,10 +14945,18 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
          * all dims 0..7 (1D/2D/3D/Cube/1DArr/2DArr/2DMS/2DMSArr), a16, g16, d16, unrm, NonUniform! */
         const struct sgpr_prov *ip = (in->sbase < MAX_SGPRS) ? &c->prov[in->sbase] : NULL;
         const struct sgpr_prov *sp = (in->ssamp < MAX_SGPRS) ? &c->prov[in->ssamp] : NULL;
+        struct sgpr_prov sampler = {0};
         UINT32 fixed = get_fixed_desc_idx(c, in->sbase);
         bool img_has_dyn = ip && ip->dyn_idx_var && !fixed;
         bool img_dyn = img_has_dyn && !cur_sbase_uniform(c);
         UINT32 heap_idx, slot = 0, half = 0;
+
+        if (in->sampler_slot)
+        {
+            sampler.kind = PROV_HEAP_SAMPLER;
+            sampler.static_offset_descs = in->sampler_slot - 1;
+            sp = &sampler;
+        }
 
         /* The register-only BVH fallback has no image descriptor to resolve. */
         if (in->op == 0xe6u || in->op == 0xe7u) /* image_bvh_intersect_ray / image_bvh64_intersect_ray */
@@ -19034,6 +19042,366 @@ static enum sgpr_wr_kind classify_sgpr_write(const struct xs_gfx10_inst *in, UIN
     }
 }
 
+/* Look for a counterexample to a candidate sampler for one arbitrary lane.
+ * The two bitsets constrain that lane's bit in aligned scalar mask pairs.
+ * Starting at an active READFIRSTLANE, walk the CFG backwards until all
+ * four VGPR words are accounted for. A conflicting write must be unreachable
+ * on this lane. Unmodelled scalar expressions only weaken constraints. */
+#define LANE_EXEC ((UINT64)1 << 63)
+#define MAX_LANE_PATHS 512
+struct lane_path
+{
+    UINT64 zero, one; /* Required lane bit for each saved mask, bit 63 for EXEC. */
+    UINT32 bb, end;
+    UINT32 need; /* Outstanding words. Zero means a conflicting write must be unreachable. */
+};
+
+static UINT64 lane_pair(UINT32 s)
+{
+    if (s == GFX10_OP_EXEC_LO) return LANE_EXEC;
+    return s < MAX_SGPRS && !(s & 1) ? (UINT64)1 << (s / 2) : 0;
+}
+
+static bool lane_queue(struct lane_path *paths, UINT32 *count, struct lane_path path)
+{
+    UINT32 j;
+    if (path.zero & path.one) return true;
+    if (!path.need && !(path.one | path.zero)) return false;
+    for (j = 0; j < *count; ++j)
+        if (paths[j].bb == path.bb && paths[j].end == path.end && paths[j].need == path.need
+                && !(paths[j].zero & ~path.zero) && !(paths[j].one & ~path.one))
+            return true;
+    if (*count >= MAX_LANE_PATHS) return false;
+    paths[(*count)++] = path;
+    return true;
+}
+
+/* Return a conservative superset of VGPR writes. Reject relative and
+ * mask-independent writes even when their encoded destination looks safe. */
+static UINT32 lane_writes(const struct xs_gfx10_inst *in, UINT32 v)
+{
+    UINT32 d = in->dst, n = 1, k, bits = 0;
+
+    switch (in->enc)
+    {
+    case GFX10_ENC_MIMG:
+        d = GFX10_OP_VGPR0 + in->vdata;
+        n = (in->op >= 0x20 && in->op <= 0x3f && in->dmask ? __builtin_popcount(in->dmask) : 4)
+                + !!(in->raw[0] & (3u << 16));
+        break;
+    case GFX10_ENC_MUBUF:
+    case GFX10_ENC_MTBUF:
+        d = GFX10_OP_VGPR0 + in->vdata;
+        n = 5;
+        break;
+    case GFX10_ENC_DS:
+    case GFX10_ENC_FLAT:
+        n = 5;
+        break;
+    case GFX10_ENC_VOP1:
+        if (in->op == 2) return 0;
+        if (in->op == 0x42 || in->op == 0x44 || in->op == 0x48) return ~0u;
+        n = (in->op <= 3 || (in->op >= 5 && in->op <= 15) || (in->op >= 17 && in->op <= 21)
+                || (in->op >= 0x20 && in->op <= 0x2e) || in->op == 0x33
+                || (in->op >= 0x35 && in->op <= 0x3b)) ? 1 : 2;
+        break;
+    case GFX10_ENC_VOP3:
+        if (in->op < 0x100 || in->op == 0x360) return 0;
+        if (in->op == 0x361 || in->op == 0x1c2 || in->op == 0x1c4 || in->op == 0x1c8) return ~0u;
+        n = (in->op <= 0x141 || in->op == 0x143 || in->op == 0x14b) ? 1 : 2;
+        break;
+    case GFX10_ENC_VOP2:
+    case GFX10_ENC_VINTRP:
+        break;
+    case GFX10_ENC_VOP3P:
+        n = (in->op >= 0x20 && in->op <= 0x22) ? 1 : 2;
+        break;
+    case GFX10_ENC_UNKNOWN:
+        return ~0u;
+    default:
+        return 0;
+    }
+    for (k = 0; k < 4; ++k)
+        if (v + k >= d && v + k < d + n) bits |= 1u << k;
+    return bits;
+}
+
+static bool lane_scalar_write(const struct xs_gfx10_inst *in, UINT32 s)
+{
+    UINT32 src, imm;
+    if (in->enc == GFX10_ENC_VOP3 && in->op == 0x182) return in->dst == s + GFX10_OP_VGPR0;
+    return classify_sgpr_write(in, s, &src, &imm) != SGPR_WR_NONE;
+}
+
+/* Only accept a direct heap, constant aligned load in the same basic
+ * block as the scalar -> vector copy, with no overlapping scalar write. */
+static int lane_source(const struct spv_cfg_ctx *cfg, UINT32 b, UINT32 i, UINT32 heap, UINT32 v)
+{
+    const struct xs_gfx10_inst *mov = &cfg->insts[i];
+    UINT32 s = mov->src0, k = mov->dst - v;
+
+    if (mov->enc != GFX10_ENC_VOP1 || mov->op != 1 || mov->sdwa_valid || mov->dpp_mode
+            || s >= MAX_SGPRS || k >= 4) return -1;
+    while (i > cfg->bb_first_inst[b])
+    {
+        const struct xs_gfx10_inst *in = &cfg->insts[--i];
+        if (!lane_scalar_write(in, s)) continue;
+        if (in->enc != GFX10_ENC_SMEM || in->op != 2 || in->sbase != heap || in->dst + k != s
+                || in->soffset != GFX10_OP_NULL || in->offset < 0 || (in->offset & 15)) return -1;
+        return in->offset / 16;
+    }
+    return -1;
+}
+
+static bool lane_prove(const struct spv_cfg_ctx *cfg, UINT32 bb, UINT32 start,
+        UINT32 v, UINT32 heap, int slot, struct lane_path *paths, UINT32 stop)
+{
+    UINT32 head = 0, count = 1, work = 0;
+    struct lane_path init = {0, LANE_EXEC, bb, start, 15};
+    paths[0] = init;
+    while (head < count)
+    {
+        struct lane_path p = paths[head++];
+        UINT32 i = p.end, b = p.bb, pred;
+        bool done = false;
+        while (i > cfg->bb_first_inst[b])
+        {
+            const struct xs_gfx10_inst *in = &cfg->insts[--i];
+            UINT32 op = in->op, dst = in->dst, k;
+            UINT64 dm = lane_pair(dst), a = lane_pair(in->src0), z = lane_pair(in->src1);
+            UINT64 known;
+            if (++work > 65536) return false;
+            if (p.need)
+            {
+                UINT32 writes = lane_writes(in, v);
+                if (writes == ~0u) return false;
+                if ((writes &= p.need) && !(p.zero & LANE_EXEC))
+                {
+                    bool good = i < stop && lane_source(cfg, b, i, heap, v) == slot;
+                    struct lane_path active = p;
+                    active.end = i;
+                    active.one |= LANE_EXEC;
+                    active.need = good ? p.need & ~writes : 0;
+                    if ((!good || active.need) && !lane_queue(paths, &count, active)) return false;
+                    if (p.one & LANE_EXEC) { done = true; break; }
+                    p.zero |= LANE_EXEC;
+                }
+            }
+
+            /* Invert the mask operation, splitting disjunctions. */
+            if (in->enc == GFX10_ENC_SOP1 && op == 0x24 && dm && dm != LANE_EXEC)
+            {
+                bool was_on = (p.one & (dm | LANE_EXEC)) != 0, was_off = (p.zero & dm) != 0;
+                p.zero &= ~(dm | LANE_EXEC);
+                p.one &= ~(dm | LANE_EXEC);
+                if (was_on) p.one |= LANE_EXEC;
+                if (was_off) p.zero |= LANE_EXEC;
+            }
+            else if (in->enc == GFX10_ENC_SOP1 && op == 4 && dm)
+            {
+                if (p.zero & dm) p.zero = (p.zero & ~dm) | a;
+                if (p.one & dm) p.one = (p.one & ~dm) | a;
+            }
+            else if (in->enc == GFX10_ENC_SOP2 && dm && ((p.one | p.zero) & dm)
+                    && (op == 0x0f || op == 0x15 || op == 0x13))
+            {
+                bool want = (p.one & dm) != 0;
+                p.one &= ~dm;
+                p.zero &= ~dm;
+                p.end = i;
+                if (op == 0x13)
+                {
+                    struct lane_path alt = p;
+                    alt.one |= a | (want ? 0 : z);
+                    alt.zero |= want ? z : 0;
+                    if (!lane_queue(paths, &count, alt)) return false;
+                    p.zero |= a | (want ? 0 : z);
+                    p.one |= want ? z : 0;
+                }
+                else if (want)
+                {
+                    p.one |= a | (op == 0x0f ? z : 0);
+                    p.zero |= op == 0x15 ? z : 0;
+                }
+                else
+                {
+                    struct lane_path alt = p;
+                    alt.zero |= a;
+                    if (!lane_queue(paths, &count, alt)) return false;
+                    if (op == 0x15) p.one |= z;
+                    else p.zero |= z;
+                }
+            }
+            else
+            {
+                known = p.zero | p.one;
+                known &= ~LANE_EXEC;
+                while (known)
+                {
+                    UINT64 bit = known & -known;
+                    k = __builtin_ctzll(known) * 2;
+                    known &= ~bit;
+                    if (lane_scalar_write(in, k) || lane_scalar_write(in, k + 1))
+                    {
+                        p.zero &= ~bit;
+                        p.one &= ~bit;
+                    }
+                }
+                if ((in->enc == GFX10_ENC_VOPC || (in->enc == GFX10_ENC_VOP3 && op < 0x100)) && (op & 16))
+                    p.zero &= ~LANE_EXEC; /* cmpx can only remove lanes */
+                else if (lane_scalar_write(in, GFX10_OP_EXEC_LO) || lane_scalar_write(in, GFX10_OP_EXEC_HI)
+                        || (in->enc == GFX10_ENC_SOP1 && ((op >= 0x24 && op <= 0x2b) || (op >= 0x37 && op <= 0x47))))
+                {
+                    p.zero &= ~LANE_EXEC;
+                    p.one &= ~LANE_EXEC;
+                }
+            }
+            if (p.one & p.zero) { done = true; break; }
+        }
+        if (done) continue;
+        if (!b) return false;
+        for (pred = 0; pred < cfg->num_bbs; ++pred)
+        {
+            struct lane_path q = p;
+            const struct xs_gfx10_inst *last = &cfg->insts[cfg->bb_end_inst[pred] - 1];
+            bool branch = last->enc == GFX10_ENC_SOPP && (last->op == 2 || (last->op >= 4 && last->op <= 9));
+            bool taken = branch && branch_target(last) == cfg->bb_pcs[b];
+            bool fall = pred + 1 == b && !(branch && last->op == 2);
+            if (!taken && !fall) continue;
+            if (branch && ((taken && !fall && last->op == 8) || (!taken && fall && last->op == 9)))
+                q.zero |= LANE_EXEC;
+            q.bb = pred;
+            q.end = cfg->bb_end_inst[pred];
+            if (!lane_queue(paths, &count, q)) return false;
+        }
+    }
+    return true;
+}
+
+/* Recognize the compiler's four-word waterfall. All comparisons must
+ * select the lanes for exactly this sample. The retry mask must equal
+ * the incoming mask XOR the lanes served by this iteration. */
+static bool sampler_waterfall(const struct xs_gfx10_inst *in, UINT32 count)
+{
+    const struct xs_gfx10_inst *lo, *hi, *both, *save, *load, *sample, *retry, *branch;
+    UINT32 i, s, v, mask;
+
+    if (count < 12 || in->dst < GFX10_OP_VGPR0 || in->src0 < GFX10_OP_VGPR0) return false;
+    s = in->dst - GFX10_OP_VGPR0;
+    v = in->src0;
+    if (s > MAX_SGPRS - 4 || v > GFX10_OP_VGPR0 + MAX_VGPRS - 4) return false;
+    for (i = 0; i < 4; ++i)
+        if (in[i].enc != GFX10_ENC_VOP1 || in[i].op != 2 || in[i].src0 != v + i
+                || in[i].dst != in->dst + i || in[i].dpp_mode || in[i].sdwa_valid)
+            return false;
+
+    lo = in + 4;
+    hi = in + 5;
+    both = in + 6;
+    save = in + 7;
+    load = in + 8;
+    sample = in + count - 3;
+    retry = sample + 1;
+    branch = retry + 1;
+    mask = save->dst;
+    if (lo->enc != GFX10_ENC_VOPC || hi->enc != GFX10_ENC_VOP3
+            || lo->op != 0xe2 || hi->op != 0xe2 || lo->sdwa_valid || lo->dpp_mode
+            || hi->abs_mask || hi->neg_mask || hi->clamp || hi->omod || hi->op_sel
+            || lo->src0 != s || lo->src1 != v || hi->src0 != s + 2 || hi->src1 != v + 2
+            || lo->dst != GFX10_OP_VCC_LO || hi->dst + 1 >= MAX_SGPRS)
+        return false;
+    if (both->enc != GFX10_ENC_SOP2 || both->op != 0x0f || both->src0 != lo->dst || both->src1 != hi->dst
+            || save->enc != GFX10_ENC_SOP1 || save->op != 0x24 || save->src0 != both->dst
+            || both->dst + 1 >= MAX_SGPRS || mask + 1 >= MAX_SGPRS)
+        return false;
+    if (load->enc != GFX10_ENC_SMEM || load->op != 3 || load->dst + 8 > MAX_SGPRS
+            || (load->dst < mask + 2 && mask < load->dst + 8))
+        return false;
+    for (i = 4; i <= 8; ++i)
+    {
+        UINT32 k;
+        for (k = 0; k < 4; ++k)
+            if (lane_scalar_write(&in[i], s + k)) return false;
+    }
+    for (i = 9; i < count - 3; ++i)
+        if (in[i].enc != GFX10_ENC_SOPP || (in[i].op && in[i].op != 0xc)) return false;
+    return sample->enc == GFX10_ENC_MIMG && sample->op >= 0x20 && sample->op <= 0x3f && sample->ssamp == s
+            && retry->enc == GFX10_ENC_SOP2 && retry->op == 0x13 && retry->dst == GFX10_OP_EXEC_LO
+            && retry->src0 == GFX10_OP_EXEC_LO && retry->src1 == mask
+            && branch->enc == GFX10_ENC_SOPP && branch->op == 9 && branch_target(branch) == in->pc_dword;
+}
+
+static void fold_sampler_waterfalls(struct spv_ctx *c, struct spv_cfg_ctx *cfg,
+        struct xs_gfx10_inst *insts, UINT32 *be_src, UINT32 *be_dst)
+{
+    struct lane_path *paths = NULL;
+    UINT32 i, b, j, k, heap, v, end, stop, first, edges = 0;
+    int slot;
+
+    if (!cfg->num_bes) return;
+    for (heap = 0; heap < MAX_SGPRS; ++heap)
+        if (c->prov[heap].kind == PROV_SMP_HEAP_BASE && !c->prov[heap].has_addr_offset) break;
+    if (heap == MAX_SGPRS) return;
+    for (b = 0; b < cfg->num_bbs; ++b)
+        if (cfg->bb_first_inst[b] == cfg->bb_end_inst[b]) return;
+
+    /* Only use the original direct-heap argument. Later reuse of its
+     * register must not reach a load via a backedge. */
+    stop = cfg->num_insts;
+    for (i = 0; i < cfg->num_insts; ++i)
+    {
+        const struct xs_gfx10_inst *in = &insts[i];
+        if (in->enc == GFX10_ENC_UNKNOWN || (in->enc == GFX10_ENC_SOP1 && (in->op == 0x20 || in->op == 0x21))
+                || (in->enc == GFX10_ENC_SOPK && in->op == 0x16)) return;
+        if (i < stop && lane_scalar_write(in, heap)) stop = i;
+        if (i >= stop && in->enc == GFX10_ENC_SOPP && (in->op == 2 || (in->op >= 4 && in->op <= 9)))
+        {
+            int target = find_block_by_pc(cfg->bb_pcs, cfg->num_bbs, branch_target(in));
+            if (target < 0 || cfg->bb_first_inst[target] < stop) return;
+        }
+    }
+
+    for (j = 0; j < cfg->num_bes; ++j)
+    {
+        b = be_src[j];
+        i = cfg->bb_first_inst[b];
+        end = cfg->bb_end_inst[b];
+        if (b == be_dst[j] && sampler_waterfall(insts + i, end - i))
+        {
+            /* The nearest load is only a guess. Check all reaching
+             * definitions of all four words before changing anything. */
+            v = insts[i].src0;
+            slot = -1;
+            for (k = b; k && slot < 0;)
+            {
+                --k;
+                for (first = cfg->bb_end_inst[k]; first > cfg->bb_first_inst[k];)
+                {
+                    if (insts[--first].dst != v) continue;
+                    if ((slot = lane_source(cfg, k, first, heap, v)) >= 0) break;
+                }
+            }
+            if (!paths) paths = HeapAlloc(GetProcessHeap(), 0, MAX_LANE_PATHS * sizeof(*paths));
+            if (paths && slot >= 0 && slot < WINE_D3D12_SCARLETT_INLINE_SAMPLER_BASE
+                    && lane_prove(cfg, b, i, v, heap, slot, paths, stop))
+            {
+                /* The first active lane's words equal every active lane's
+                 * words. Keep VCC, SCC, the scalar results and final empty
+                 * EXEC live, and discard only the impossible retry edge. */
+                insts[end - 3].sampler_slot = slot + 1;
+                insts[i + 4].src0 = insts[i + 4].src1;
+                insts[i + 5].src0 = insts[i + 5].src1;
+                insts[end - 1].op = 0; /* s_nop */
+                continue;
+            }
+        }
+        be_src[edges] = b;
+        be_dst[edges++] = be_dst[j];
+    }
+    cfg->num_bes = edges;
+    HeapFree(GetProcessHeap(), 0, paths);
+}
+
 struct loop_counter
 {
     UINT32 reg;        /* SGPR the latch compares */
@@ -20994,6 +21362,8 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
         cfg.be_src = be_src;
         cfg.be_dst = be_dst;
         cfg.num_bes = num_bes;
+        fold_sampler_waterfalls(c, &cfg, insts, be_src, be_dst);
+        num_bes = cfg.num_bes;
         cfg.bb_in_prov = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)num_bbs * MAX_SGPRS * sizeof(struct sgpr_prov));
         cfg.bb_in_vcode = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)num_bbs * 4u * sizeof(UINT64));
         cfg.bb_reached = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)num_bbs * sizeof(bool));

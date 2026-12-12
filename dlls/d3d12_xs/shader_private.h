@@ -322,6 +322,7 @@ struct xs_gfx10_inst
     /* Memory (SMEM / MUBUF / MTBUF / MIMG / DS / FLAT) */
     UINT8             sbase;       /* SGPR index of descriptor/base */
     UINT8             ssamp;       /* MIMG sampler SGPR index */
+    UINT16            sampler_slot; /* Proven direct heap slot + 1 for uniform sampler waterfalls, else 0 */
     UINT8             vaddr;       /* VGPR address/coord start */
     UINT8             vdata;       /* VGPR data start */
     UINT8             vdata2;      /* DS second data VGPR */

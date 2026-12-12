@@ -596,12 +596,14 @@ static int remap_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_que
 {
     enum { FRAME = 65536, BOUNDARY = 16 * 1024 * 1024, OTHER = 2048, REPEATS = 1024 };
     const bool fallback = !strcmp(mode, "--remap-fallback");
-    const UINT32 other_count = !strcmp(mode, "--remap-timing") ? OTHER : 0;
-    const bool timing = other_count || !strcmp(mode, "--remap-small");
-    /* Remap the first and fourth pages and leave the middle two mapped. */
-    struct page_range { UINT kind, first, count; } ranges[] = {{1, 1, 1}, {3, 0, 2}, {1, 1, 1}};
+    const bool wide = !strcmp(mode, "--remap-wide");
+    const UINT32 other_count = wide || !strcmp(mode, "--remap-timing") ? OTHER : 0;
+    const bool timing = !wide && (other_count || !strcmp(mode, "--remap-small"));
+    /* Cross a 16 MiB boundary, skip two pages and remap one more. */
+    const UINT pages = wide ? 160 : 1;
+    struct page_range { UINT kind, first, count; } ranges[] = {{1, 1, pages}, {3, 0, 2}, {1, 1, 1}};
     struct page_batch { UINT64 va; UINT count; const struct page_range *ranges; } batch = {0, ARRAYSIZE(ranges), ranges};
-    const SIZE_T offsets[] = {0, 16, FRAME, 3 * FRAME, 0};
+    const SIZE_T offsets[] = {0, (pages - 1) * FRAME + 16, pages * FRAME, (pages + 2) * FRAME, 0};
     const D3D12_HEAP_PROPERTIES up = {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1};
     const D3D12_HEAP_PROPERTIES rb = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2,
@@ -631,14 +633,14 @@ static int remap_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_que
     memset(pool + FRAME, 0x22, FRAME);
     dst = (BYTE *)(((UINT_PTR)reservation + FRAME + BOUNDARY - 1) & ~(UINT_PTR)(BOUNDARY - 1)) - FRAME;
     batch.va = (UINT_PTR)dst;
-    for (i = 0; i < 4; ++i) EXPECT(MapUserPhysicalPages(dst + i * FRAME, 1, pfns));
+    for (i = 0; i < pages + 3; ++i) EXPECT(MapUserPhysicalPages(dst + i * FRAME, 1, pfns));
 
     for (i = 0; i < other_count; ++i)
         CHECK(METHOD(device, 27, committed_fn)(device, &up, 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
                 NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&unrelated[i]));
     for (i = 0; i < ARRAYSIZE(res); ++i)
     {
-        if (i == ARRAYSIZE(res) - 1) desc.Width = 9u << 20; /* Uses 16 MiB buckets. */
+        if (i == ARRAYSIZE(res) - 1) desc.Width = (wide ? 12u : 9u) << 20; /* Uses 16 MiB buckets. */
         CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)(dst + offsets[i]), &desc,
                 D3D12_RESOURCE_STATE_COMMON, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&res[i]));
         res[i]->cpu_dirty = false;
@@ -648,10 +650,11 @@ static int remap_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_que
     METHOD(device, 70, raw_srv_fn)(device, &tex, &view, handle(heap, 0));
     EXPECT((raw = heap->entries[0].res) && raw->is_raw_placed);
     raw->cpu_dirty = false;
-    view.ResourceLocation = batch.va + FRAME;
+    view.ResourceLocation = batch.va + pages * FRAME;
     METHOD(device, 70, raw_srv_fn)(device, &tex, &view, handle(heap, 1));
     EXPECT((raw_skipped = heap->entries[1].res) && raw_skipped->is_raw_placed);
     raw_skipped->cpu_dirty = false;
+    if (wide) EXPECT(device->va_count >= OTHER && !device->va_range_incomplete && device->va_index.small_heads);
     if (fallback) device->va_range_incomplete = device->raw_range_incomplete = true;
 
     QueryPerformanceFrequency(&frequency);
@@ -665,7 +668,7 @@ static int remap_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_que
     EXPECT(res[0]->cpu_dirty && res[1]->cpu_dirty && res[3]->cpu_dirty && res[4]->cpu_dirty && raw->cpu_dirty);
     if (!timing)
     {
-        const struct page_batch tail = {batch.va + 3 * FRAME, 1, &ranges[2]};
+        const struct page_batch tail = {batch.va + offsets[3], 1, &ranges[2]};
 
         EXPECT(!res[2]->cpu_dirty && !raw_skipped->cpu_dirty);
         res[4]->cpu_dirty = false;
@@ -695,7 +698,7 @@ static int remap_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_que
         res[1]->cpu_dirty = false;
         raw->cpu_dirty = false;
         CHECK(METHOD(queue, 30, clear_mapping_fn)(queue, batch.va, 1, 0));
-        EXPECT(res[0]->cpu_dirty && res[1]->cpu_dirty && raw->cpu_dirty);
+        EXPECT(res[0]->cpu_dirty && res[1]->cpu_dirty == !wide && raw->cpu_dirty);
         EXPECT(VirtualQuery(dst, &memory, sizeof(memory)) && memory.State == MEM_RESERVE);
     }
     puts("Remap aliases and skipped pages matched fenced readback");
@@ -1561,7 +1564,7 @@ int main(int argc, char **argv)
             || !strcmp(argv[1], "--placed-publish-compute"));
     const bool overlap = argc == 2 && !strcmp(argv[1], "--overlap");
     const bool remap = argc == 2 && (!strcmp(argv[1], "--remap") || !strcmp(argv[1], "--remap-fallback")
-            || !strcmp(argv[1], "--remap-timing") || !strcmp(argv[1], "--remap-small"));
+            || !strcmp(argv[1], "--remap-timing") || !strcmp(argv[1], "--remap-small") || !strcmp(argv[1], "--remap-wide"));
     const bool full_scan_batch = argc == 2 && (!strcmp(argv[1], "--upload-fullscan-batch")
             || !strcmp(argv[1], "--upload-fullscan-batch-holes")
             || !strcmp(argv[1], "--upload-fullscan-batch-tail"));

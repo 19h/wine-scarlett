@@ -1751,6 +1751,7 @@ int main(int argc, char **argv)
         for (pass = 0; pass <= (history_stream ? 0 : PASSES); ++pass)
         {
             unsigned int variant = ((paged && !rewrite) || va_dense ? pass / 2 : pass) % 2;
+            bool use_distant = ((pass + 1) / 2) % 2;
             bool revoked = revoke_payload && pass == WARMUP + 2;
             DWORD protection;
             BYTE marker = 0x80 + pass;
@@ -1793,6 +1794,12 @@ int main(int argc, char **argv)
                 for (i = 0; i < count; ++i)
                     write_view_sized(heap, slot + i, staged ? staged_view_va(va, slot + i - first_slot, variant, staged_distinct, staged_stride)
                             : va + ((slot + i) % ACTIVE + variant) * 256, (!paged || va_dense) && i % 2, staged_width);
+                /* Switch the records on either side of the change-mask
+                 * boundary, then remap their backing without rewriting them. */
+                if (va_partial && (pass & 1))
+                    for (i = 63; i <= 64; ++i)
+                        write_view(heap, slot + i, va + (use_distant ? far_offset : 0)
+                                + ((slot + i) % ACTIVE) * 256, i % 2);
             }
             device->dbg_present_count = 50 * pass;
             if (bound) QueryPerformanceCounter(&before);
@@ -1843,7 +1850,8 @@ int main(int argc, char **argv)
 
                     for (i = 1; i < ACTIVE; ++i)
                     {
-                        struct xs_resource *backing = i == 2 || i == 3 ? (replacement ? replacement : distant[0]) : first;
+                        bool far_view = i == 2 || i == 3 || (use_distant && (i == 63 || i == 64));
+                        struct xs_resource *backing = far_view ? (replacement ? replacement : distant[0]) : first;
 
                         EXPECT(heap->entries[start + i].staged_host_va == backing->host_va + ((start + i) % ACTIVE) * 256);
                     }

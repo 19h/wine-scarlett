@@ -22,6 +22,51 @@ typedef HRESULT (WINAPI *signal_fn)(void *, void *, UINT64);
 
 enum { PAGE = 4096 };
 
+/* Keep the addresses off the 16-byte alignment required by shared upload
+ * windows. Exercise exact mirrors even when window sharing is available. */
+static int test_raw_keys(HMODULE dll, struct xs_device *device, BYTE *data)
+{
+    enum { GROUP = 128, VIEWS = 2 * GROUP };
+    const D3D12_DESCRIPTOR_HEAP_DESC desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2 * VIEWS,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    D3D12XBOX_SHADER_RESOURCE_VIEW_DESC srv = {0};
+    D3D12_CPU_DESCRIPTOR_HANDLE handle;
+    struct xs_desc_heap *heap;
+    struct xs_resource *res;
+    unsigned int tails[2] = {0}, slot, i;
+
+    CHECK(METHOD(device, 14, heap_fn)(device, &desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&heap));
+    srv.Format = DXGI_FORMAT_R16_UINT;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    for (slot = 0; slot < 2 * VIEWS; ++slot)
+    {
+        /* Vary width at one VA, then VA within the same page at one width.
+         * Repeat in reverse order in fresh descriptor slots. */
+        i = slot < VIEWS ? slot : 2 * VIEWS - 1 - slot;
+        srv.ResourceLocation = (UINT_PTR)data + 4 + (i < GROUP ? 0 : (i - GROUP + 1) * 16);
+        srv.Buffer.NumElements = i < GROUP ? (i + 1) * 8 : 8;
+        handle.ptr = (UINT_PTR)heap->shadow_cpu + slot * heap->xbox_inc;
+        METHOD(device, 46, srv_fn)(device, NULL, &srv, handle);
+        res = heap->entries[slot].res;
+        EXPECT(res && res->is_raw_placed && res->host_res);
+        EXPECT(res->xbox_va == srv.ResourceLocation && res->desc.Width == srv.Buffer.NumElements * 2);
+        if (slot >= VIEWS) EXPECT(res == heap->entries[i].res);
+    }
+    EXPECT(device->raw_placed_count == VIEWS);
+    for (i = 0; i < VIEWS; ++i)
+    {
+        res = heap->entries[i].res;
+        EXPECT(res->raw_hash_prev && *res->raw_hash_prev == res);
+        if (!res->raw_hash_next) ++tails[i / GROUP];
+    }
+    printf("Exact raw views reused, bucket tails by width %u/%u, by address %u/%u\n",
+            tails[0], GROUP, tails[1], GROUP);
+    EXPECT(tails[0] >= GROUP / 2 && tails[1] >= GROUP / 2);
+    IUnknown_Release((IUnknown *)heap);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const bool wide = argc > 1 && !strcmp(argv[1], "--wide");
@@ -56,6 +101,15 @@ int main(int argc, char **argv)
     EXPECT(dll && finished && data);
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
+    if (argc > 1 && !strcmp(argv[1], "--raw-keys"))
+    {
+        int result = test_raw_keys(dll, device, data);
+
+        IUnknown_Release((IUnknown *)device);
+        CloseHandle(finished);
+        VirtualFree(data, 0, MEM_RELEASE);
+        return result;
+    }
     CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
     CHECK(METHOD(device, 9, allocator_fn)(device, 0, GUID_EXPORT(IID_ID3D12CommandAllocator), &allocator));
     CHECK(METHOD(device, 14, heap_fn)(device, &heap_desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&heap));

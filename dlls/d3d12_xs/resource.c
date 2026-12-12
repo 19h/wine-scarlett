@@ -12729,7 +12729,7 @@ struct xs_sweep_stat
 
 /* One RAW_SWEEP line per sweep for the first 64 sweeps, then for every 8th. The dropped totals run from the start;
  * made / found / views by place run from one printed line to the next. */
-static void xs_raw_sweep_log(struct xs_device *dev, const struct xs_sweep_stat *st, LONG64 t0)
+static void xs_raw_sweep_log(struct xs_device *dev, const struct xs_sweep_stat *st, LONG64 apply_ticks)
 {
     const struct xs_desc_heap *det = dev->detached_heaps[D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV];
     const UINT32 n = ++dev->raw_sweep_count;
@@ -12761,12 +12761,12 @@ static void xs_raw_sweep_log(struct xs_device *dev, const struct xs_sweep_stat *
             " cleared=%I64u of %I64u in %u heaps | since last line: made=%ld found=%ld views static/ring/detached="
             "%ld/%ld/%ld detached_next=%ld | texture pool video %I64u/%I64u MiB in %u blocks, system %I64u/%I64u MiB"
             " in %u blocks, vram_placed=%I64u MiB, retired=%u\n",
-            n, dev->dbg_present_count, (double)(xs_ft_now() - t0) * 1000.0 / (double)fq.QuadPart,
+            n, dev->dbg_present_count, (double)apply_ticks * 1000.0 / (double)fq.QuadPart,
             (double)st->scan_ticks * 1000.0 / (double)fq.QuadPart,
             (double)(st->scan_desc_wait_ticks + st->apply_desc_wait_ticks) * 1000.0 / (double)fq.QuadPart,
             (double)st->scan_desc_wait_ticks * 1000.0 / (double)fq.QuadPart,
             (double)st->apply_desc_wait_ticks * 1000.0 / (double)fq.QuadPart,
-            st->copies - st->dropped, dev->raw_host_bytes[0] >> 20, dev->raw_host_bytes[1] >> 20,
+            st->copies, dev->raw_host_bytes[0] >> 20, dev->raw_host_bytes[1] >> 20,
             st->named[XS_RAW_AT_STATIC], st->named[XS_RAW_AT_DETACHED], st->named[XS_RAW_AT_RING],
             st->named_bytes[XS_RAW_AT_STATIC] >> 20, st->named_bytes[XS_RAW_AT_DETACHED] >> 20,
             st->named_bytes[XS_RAW_AT_RING] >> 20, st->first, st->recent, st->busy, st->kept_gpu,
@@ -12802,6 +12802,8 @@ struct xs_raw_sweep
     struct xs_sweep_stat st;
     UINT32 count;
     UINT32 cand_count;
+    UINT32 cursor;
+    LONG64 apply_ticks;
     UINT32 n_drop;
     ULONGLONG now;
 };
@@ -12821,11 +12823,11 @@ static inline void xs_cand_heap_sift_down(struct xs_sweep_drop_cand *h, UINT32 n
     h[i] = v;
 }
 
-static inline void xs_cand_heap_push(struct xs_sweep_drop_cand *h, UINT32 *n,
+static inline void xs_cand_heap_push(struct xs_sweep_drop_cand *h, UINT32 *n, UINT32 capacity,
         struct xs_sweep_drop_cand item, UINT32 *displaced_recent)
 {
     UINT32 i;
-    if (*n < XS_RAW_SWEEP_TOPK)
+    if (*n < capacity)
     {
         i = (*n)++;
         while (i > 0)
@@ -12939,25 +12941,32 @@ static ULONGLONG xs_raw_sweep_interval_ms(const struct xs_device *dev)
     return XS_RAW_SWEEP_MS;
 }
 
+static bool xs_raw_sweep_under_pressure(const struct xs_device *dev)
+{
+    return (UINT64)dev->vram_placed_bytes + (512ull << 20) >= xs_vram_budget()
+            || dev->raw_tex_sysmem_bytes > (128ull << 20);
+}
+
 /* raw_sweep_busy serializes collection and application. Only application unlinks raw copies, and device
  * destruction joins the worker before freeing them, so the snapshot keeps valid identities across presents. */
 static struct xs_raw_sweep *xs_collect_raw_sweep(struct xs_device *dev)
 {
     struct xs_desc_heap **heaps = NULL;
     struct xs_raw_sweep *sweep;
-    UINT32 n_raw, n_heaps = 0, cap = 1024, mask, i;
+    UINT32 n_raw, n_heaps = 0, cap = 1024, mask, i, capacity;
     LONG64 scan_start = xs_ft_now(), wait_start;
 
     if (!(sweep = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*sweep)))) return NULL;
     sweep->now = GetTickCount64();
     xs_dev_lock_enter(&dev->lock);
     n_raw = dev->raw_placed_count;
+    capacity = n_raw && xs_raw_sweep_under_pressure(dev) ? n_raw : XS_RAW_SWEEP_TOPK;
     LeaveCriticalSection(&dev->lock);
     if (!n_raw || n_raw > UINT32_MAX / 4u) goto fail;
     while (cap / 2 < n_raw) cap <<= 1;
     mask = cap - 1u;
     sweep->tab = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)cap * sizeof(*sweep->tab));
-    sweep->cands = HeapAlloc(GetProcessHeap(), 0, XS_RAW_SWEEP_TOPK * sizeof(*sweep->cands));
+    sweep->cands = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)capacity * sizeof(*sweep->cands));
     sweep->drop = HeapAlloc(GetProcessHeap(), 0, XS_RAW_SWEEP_TOPK * sizeof(*sweep->drop));
     if (!sweep->tab || !sweep->cands || !sweep->drop) goto fail;
     {
@@ -12977,7 +12986,6 @@ static struct xs_raw_sweep *xs_collect_raw_sweep(struct xs_device *dev)
             m->res = r;
             m->cand = __atomic_load_n(&r->raw_zero_sweeps, __ATOMIC_ACQUIRE) != 0;
             m->use_generation = __atomic_load_n(&r->raw_use_generation, __ATOMIC_ACQUIRE);
-            sweep->st.copies++;
         }
         HeapFree(GetProcessHeap(), 0, snap);
     }
@@ -13029,9 +13037,8 @@ static struct xs_raw_sweep *xs_collect_raw_sweep(struct xs_device *dev)
     }
     HeapFree(GetProcessHeap(), 0, heaps);
 
-    /* Partition on the background worker so xs_apply_raw_sweep only touches
-     * state-changing copies (~1.7K) and the top-K oldest eligible dead candidates
-     * (<= 2560), avoiding a ~115K random pointer chase under locks.
+    /* Partition on the background worker. Under pressure keep the entire
+     * eligible set, but inspect only a bounded slice at each present.
      * Keep raw_touch_ms current while a copy is still named by any descriptor so
      * its idle timer only begins after its last descriptor disappears. */
     {
@@ -13069,7 +13076,7 @@ static struct xs_raw_sweep *xs_collect_raw_sweep(struct xs_device *dev)
                     cand.res = r;
                     cand.use_generation = mark->use_generation;
                     cand.touch_ms = touch_ms;
-                    xs_cand_heap_push(sweep->cands, &sweep->cand_count, cand, &sweep->st.recent);
+                    xs_cand_heap_push(sweep->cands, &sweep->cand_count, capacity, cand, &sweep->st.recent);
                 }
             }
             else
@@ -13130,29 +13137,30 @@ static void CALLBACK xs_raw_sweep_release_cb(PTP_CALLBACK_INSTANCE instance, voi
     if (dev) xs_device_release(dev);
 }
 
-static void xs_apply_raw_sweep(struct xs_device *dev, struct xs_raw_sweep *sweep, LONG64 t0)
+static struct xs_raw_sweep *xs_apply_raw_sweep(struct xs_device *dev, struct xs_raw_sweep *sweep, LONG64 t0)
 {
     struct xs_sweep_stat *st = &sweep->st;
+    struct xs_raw_sweep *next = NULL;
+    UINT64 previous[2] = {st->dropped_bytes[0], st->dropped_bytes[1]};
     struct xs_sweep_mark *tab = sweep->tab;
     ULONGLONG now = sweep->now, eff_idle;
     UINT32 i, n_drop = 0;
     LONG64 wait_start, t_dl0, t_p1_0, t_tail0, t_dl_ticks, t_p1_ticks, t_tail_ticks;
     bool under_pressure;
-    UINT32 drop_cap;
+    UINT32 drop_cap, end;
 
     /* Phase 1 (desc_global_lock + dev->lock): apply only state-changing entries (~1.7K)
      * and fast-unlink up to drop_cap oldest candidates from the worker's top-K heap. */
     wait_start = xs_ft_now();
     xs_desc_lock_global(dev);
-    st->apply_desc_wait_ticks = xs_ft_now() - wait_start;
+    st->apply_desc_wait_ticks += xs_ft_now() - wait_start;
     xs_ft_add(XS_FT_SWEEP_DESC_WAIT, wait_start);
     t_dl0 = xs_ft_now();
     xs_dev_lock_enter(&dev->lock);
     t_p1_0 = xs_ft_now();
     t_dl_ticks = t_p1_0 - t_dl0;
     eff_idle = xs_raw_idle_ms(dev);
-    under_pressure = ((UINT64)dev->vram_placed_bytes + (512ull << 20) >= xs_vram_budget())
-            || dev->raw_tex_sysmem_bytes > (128ull << 20);
+    under_pressure = xs_raw_sweep_under_pressure(dev);
     drop_cap = under_pressure ? 2048u : 1024u;
     if (drop_cap > XS_RAW_SWEEP_TOPK) drop_cap = XS_RAW_SWEEP_TOPK;
 
@@ -13214,17 +13222,13 @@ static void xs_apply_raw_sweep(struct xs_device *dev, struct xs_raw_sweep *sweep
             break;
         }
     }
-    for (i = 0; i < sweep->cand_count; ++i)
+    end = min(sweep->cand_count, sweep->cursor + XS_RAW_SWEEP_TOPK);
+    for (i = sweep->cursor; i < end && n_drop < drop_cap; ++i)
     {
         struct xs_resource *r = sweep->cands[i].res;
         UINT64 use_gen = sweep->cands[i].use_generation;
         ULONGLONG age;
 
-        if (n_drop >= drop_cap)
-        {
-            st->recent += sweep->cand_count - i;
-            break;
-        }
         if (r->raw_index >= dev->raw_placed_count || dev->raw_placed_res[r->raw_index] != r
                 || __atomic_load_n(&r->raw_use_generation, __ATOMIC_ACQUIRE) != use_gen
                 || ReadAcquire(&r->hdr.m_RefCount) != 1
@@ -13254,10 +13258,12 @@ static void xs_apply_raw_sweep(struct xs_device *dev, struct xs_raw_sweep *sweep
         sweep->drop[n_drop++] = r;
     }
     ReleaseSRWLockExclusive(&dev->raw_va_lock);
-    st->dropped = n_drop;
+    sweep->cursor = i;
+    st->copies = dev->raw_placed_count;
+    st->dropped += n_drop;
     dev->raw_dropped += n_drop;
-    dev->raw_dropped_bytes[0] += st->dropped_bytes[0];
-    dev->raw_dropped_bytes[1] += st->dropped_bytes[1];
+    dev->raw_dropped_bytes[0] += st->dropped_bytes[0] - previous[0];
+    dev->raw_dropped_bytes[1] += st->dropped_bytes[1] - previous[1];
 
     /* Release desc_global_lock before Phase 2. Unlink static_upload and raw_dirty_list
      * synchronously under dev->lock. The release worker removes the range entries. */
@@ -13282,7 +13288,34 @@ static void xs_apply_raw_sweep(struct xs_device *dev, struct xs_raw_sweep *sweep
                     1000.0 * (double)t_p1_ticks / (double)fq.QuadPart,
                     1000.0 * (double)t_tail_ticks / (double)fq.QuadPart, n_drop, sweep->count, sweep->cand_count);
     }
-    xs_raw_sweep_log(dev, st, t0);
+    /* Only the unexamined suffix survives. Its cache references stay live
+     * while raw_sweep_busy excludes a second collection. Recheck identity,
+     * generation, ownership and age under the same locks on every slice.
+     * The release callback exclusively owns this slice's drop array. */
+    if (under_pressure && sweep->cursor < sweep->cand_count
+            && (next = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*next))))
+    {
+        if ((next->drop = HeapAlloc(GetProcessHeap(), 0, XS_RAW_SWEEP_TOPK * sizeof(*next->drop))))
+        {
+            next->now = sweep->now;
+            next->cands = sweep->cands;
+            next->cand_count = sweep->cand_count;
+            next->cursor = sweep->cursor;
+            next->st = *st;
+            next->apply_ticks = sweep->apply_ticks + xs_ft_now() - t0;
+            sweep->cands = NULL;
+        }
+        else
+        {
+            HeapFree(GetProcessHeap(), 0, next);
+            next = NULL;
+        }
+    }
+    if (!next)
+    {
+        st->recent += sweep->cand_count - sweep->cursor;
+        xs_raw_sweep_log(dev, st, sweep->apply_ticks + xs_ft_now() - t0);
+    }
 
     /* Nobody else can find the dropped copies any more, and the reference of the cache is their last.
      * Offload raw_range_index removal + xs_res_Release() + sweep free to a threadpool worker. */
@@ -13292,7 +13325,7 @@ static void xs_apply_raw_sweep(struct xs_device *dev, struct xs_raw_sweep *sweep
     {
         xs_device_addref(dev);
         if (TrySubmitThreadpoolCallback(xs_raw_sweep_release_cb, sweep, NULL))
-            return;
+            return next;
         xs_device_release(dev);
         EnterCriticalSection(&dev->lock);
         for (i = 0; i < n_drop; ++i)
@@ -13306,6 +13339,7 @@ static void xs_apply_raw_sweep(struct xs_device *dev, struct xs_raw_sweep *sweep
         xs_res_Release(sweep->drop[i]);
     }
     xs_free_raw_sweep(sweep);
+    return next;
 }
 
 static void CALLBACK xs_collect_raw_sweep_worker(TP_CALLBACK_INSTANCE *instance, void *context, TP_WORK *work)
@@ -13330,8 +13364,11 @@ void xs_device_sweep_host_copies(struct xs_device *dev)
     if (!dev || (on && !strcmp(on, "0")) || dev->dump_collect) return;
     if ((sweep = InterlockedExchangePointer((void **)&dev->raw_sweep_result, NULL)))
     {
-        xs_apply_raw_sweep(dev, sweep, xs_ft_now());
-        InterlockedExchange(&dev->raw_sweep_busy, 0);
+        if ((sweep = xs_apply_raw_sweep(dev, sweep, xs_ft_now())))
+            InterlockedExchangePointer((void **)&dev->raw_sweep_result, sweep);
+        else
+            InterlockedExchange(&dev->raw_sweep_busy, 0);
+        return;
     }
 
     if (!dev->raw_placed_count || InterlockedCompareExchange(&dev->raw_sweep_busy, 1, 0)) return;
@@ -13352,7 +13389,11 @@ void xs_device_sweep_host_copies(struct xs_device *dev)
     if ((sweep = xs_collect_raw_sweep(dev)))
     {
         t0 = xs_ft_now();
-        xs_apply_raw_sweep(dev, sweep, t0);
+        if ((sweep = xs_apply_raw_sweep(dev, sweep, t0)))
+        {
+            InterlockedExchangePointer((void **)&dev->raw_sweep_result, sweep);
+            return;
+        }
     }
 done:
     InterlockedExchange(&dev->raw_sweep_busy, 0);
@@ -13360,9 +13401,11 @@ done:
 
 void xs_device_stop_host_sweep(struct xs_device *dev)
 {
-    if (!dev->raw_sweep_work) return;
-    WaitForThreadpoolWorkCallbacks(dev->raw_sweep_work, TRUE);
-    CloseThreadpoolWork(dev->raw_sweep_work);
+    if (dev->raw_sweep_work)
+    {
+        WaitForThreadpoolWorkCallbacks(dev->raw_sweep_work, TRUE);
+        CloseThreadpoolWork(dev->raw_sweep_work);
+    }
     xs_free_raw_sweep(dev->raw_sweep_result);
 }
 

@@ -466,6 +466,81 @@ static int sweep(struct xs_device *device, struct xs_cmd_queue *queue, BOOL asyn
     return 0;
 }
 
+/* Overwrite one descriptor with more distinct views than two pressure
+ * batches. Keep the final binding and reacquire two candidates between
+ * presents, including one whose descriptor is immediately overwritten. */
+static int check_sweep_backlog(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue, BOOL async)
+{
+    enum { VIEWS = 4353 };
+    const D3D12_DESCRIPTOR_HEAP_DESC desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    D3D12XBOX_SHADER_RESOURCE_VIEW_DESC srv = {0};
+    struct xs_resource *last, *reused[2];
+    D3D12_CPU_DESCRIPTOR_HANDLE dst;
+    struct xs_desc_heap *heap;
+    BYTE *data;
+    unsigned int i, n;
+
+    data = VirtualAlloc(NULL, VIEWS * 16 + 4, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    EXPECT(data);
+    CHECK(METHOD(device, 14, heap_fn)(device, &desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&heap));
+    srv.Format = DXGI_FORMAT_R16_UINT;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Buffer.NumElements = 8;
+    dst.ptr = (UINT_PTR)heap->shadow_cpu;
+    for (i = 0; i < VIEWS; ++i)
+    {
+        srv.ResourceLocation = (UINT_PTR)data + 4 + 16 * i;
+        METHOD(device, 46, srv_fn)(device, NULL, &srv, dst);
+    }
+    last = heap->entries[0].res;
+    EXPECT(last && device->raw_placed_count == VIEWS);
+    if (sweep(device, queue, async)) return 3;
+    EXPECT(!device->raw_dropped);
+    Sleep(1050);
+    if (sweep(device, queue, async)) return 4;
+    EXPECT(device->raw_dropped == 2048 && device->raw_sweep_busy);
+    EXPECT(device->raw_placed_count == VIEWS - 2048 && device->raw_sweep_result);
+    if (getenv("XS_TEST_SWEEP_STOP"))
+    {
+        IUnknown_Release((IUnknown *)heap);
+        puts("Stopping with a pending sweep batch");
+        return 0;
+    }
+    dst.ptr += heap->xbox_inc;
+    for (i = n = 0; i < device->raw_placed_count && n < 2; ++i)
+    {
+        struct xs_resource *r = device->raw_placed_res[i];
+
+        if (r == last) continue;
+        reused[n++] = r;
+        srv.ResourceLocation = r->xbox_va;
+        METHOD(device, 46, srv_fn)(device, NULL, &srv, dst);
+        EXPECT(heap->entries[1].res == r);
+    }
+    EXPECT(n == 2);
+    CHECK(present(queue));
+    EXPECT(device->raw_dropped == 4096 && device->raw_sweep_result);
+    /* A new scan may already be due when the last batch arrives. */
+    Sleep(1050);
+    CHECK(present(queue));
+    EXPECT(device->raw_sweep_count == 2);
+    EXPECT(device->raw_dropped == VIEWS - 3 && device->raw_placed_count == 3);
+    EXPECT(!device->raw_sweep_result && !device->raw_sweep_busy);
+    for (i = 0; i < 3; ++i)
+    {
+        struct xs_resource *r = device->raw_placed_res[i];
+
+        EXPECT(r == last || r == reused[0] || r == reused[1]);
+        EXPECT(r->raw_index == i && r->raw_hash_prev && *r->raw_hash_prev == r);
+    }
+    EXPECT(heap->entries[0].res == last && heap->entries[1].res == reused[1]);
+    IUnknown_Release((IUnknown *)heap);
+    puts("Drained idle copies over three presents and retained all reactivated views");
+    return 0;
+}
+
 static int check_sweep_index(const struct xs_device *device)
 {
     UINT32 i, j;
@@ -565,6 +640,15 @@ int main(void)
         return status;
     }
     CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
+    if (getenv("XS_TEST_SWEEP_BACKLOG"))
+    {
+        int status = check_sweep_backlog(dll, device, queue, async);
+
+        IUnknown_Release((IUnknown *)queue);
+        IUnknown_Release((IUnknown *)device);
+        CloseHandle(finished);
+        return status;
+    }
     if (getenv("XS_TEST_POOL_GROWTH_RETIRE"))
     {
         int status = check_pool_growth_retire(dll, device, queue);

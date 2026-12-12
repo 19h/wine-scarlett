@@ -7615,6 +7615,8 @@ struct xs_watch_plan
     struct xs_watched_item *items;
     UINT32 *pending;
     struct xs_watch_union *combined;
+    struct xs_watched_item *order;
+    UINT32 order_count;
     UINT32 item_count, pending_count, layout_change_group;
     UINT32 replaced[16], replaced_count;
     bool retained, prepared, grouped;
@@ -7624,6 +7626,7 @@ static void xs_free_watch_plan(struct xs_watch_plan *plan)
 {
     if (!plan) return;
     if (plan->combined) HeapFree(GetProcessHeap(), 0, plan->combined);
+    if (plan->order) HeapFree(GetProcessHeap(), 0, plan->order);
     HeapFree(GetProcessHeap(), 0, plan);
 }
 
@@ -7905,7 +7908,71 @@ static void xs_sort_watched_items(struct xs_watched_item *items, UINT32 n)
     if (tmp != stack_tmp) HeapFree(GetProcessHeap(), 0, tmp);
 }
 
-static UINT32 xs_collect_prepared_watch_items(const struct xs_watch_plan *plan, struct xs_resource *const *bufs,
+/* A membership change usually appends buffers or swaps a few indices with
+ * the tail. Keep one sorted slice per placed buffer as a hint, private to
+ * this device's upload_lock. Match the complete key against this submit.
+ * Heaps, extra slices and changed ranges go through the ordinary sort. */
+static void xs_order_watch_items(struct xs_watch_plan *plan, struct xs_watched_item *items, UINT32 count)
+{
+    struct xs_watched_item *order;
+    UINT32 *rank, i, kept = 0, pending = 0, out = count;
+    BYTE *matched;
+
+    for (i = 1; i < count && xs_cmp_watched_inline(&items[i - 1], &items[i]) <= 0; ++i) ;
+    if (i >= count) return;
+    if (!plan || plan->count < XS_PLACED_WATCH_SORT_MIN || count < XS_PLACED_WATCH_SORT_MIN)
+    {
+        xs_sort_watched_items(items, count);
+        return;
+    }
+
+    if (!plan->order && !(plan->order = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+            (SIZE_T)plan->capacity * (sizeof(*order) + sizeof(*rank) + sizeof(*matched)))))
+    {
+        xs_sort_watched_items(items, count);
+        return;
+    }
+    order = plan->order;
+    rank = (UINT32 *)(order + plan->capacity);
+    matched = (BYTE *)(rank + plan->capacity);
+    memset(matched, 0, plan->order_count);
+    for (i = 0; i < count; ++i)
+    {
+        const struct xs_watched_item *item = &items[i];
+        UINT32 pos;
+
+        if (!item->is_heap && item->item_idx < plan->count
+                && (pos = rank[item->item_idx]) < plan->order_count
+                && !matched[pos] && !xs_cmp_watched_inline(item, &order[pos]))
+            matched[pos] = 1;
+        else
+            items[pending++] = *item;
+    }
+    for (i = 0; i < plan->order_count; ++i)
+        if (matched[i]) order[kept++] = order[i];
+
+    xs_sort_watched_items(items, pending);
+    while (kept)
+    {
+        if (pending && xs_cmp_watched_inline(&items[pending - 1], &order[kept - 1]) > 0)
+            items[--out] = items[--pending];
+        else
+            items[--out] = order[--kept];
+    }
+
+    plan->order_count = 0;
+    for (i = 0; i < count; ++i)
+    {
+        UINT32 idx = items[i].item_idx;
+
+        if (items[i].is_heap || idx >= plan->count) continue;
+        if (rank[idx] < plan->order_count && order[rank[idx]].item_idx == idx) continue;
+        rank[idx] = plan->order_count;
+        order[plan->order_count++] = items[i];
+    }
+}
+
+static UINT32 xs_collect_prepared_watch_items(struct xs_watch_plan *plan, struct xs_resource *const *bufs,
         UINT32 first, UINT32 end, struct xs_watched_item *items, UINT32 *pending, UINT32 *pending_count)
 {
     UINT32 i, item_count = 0;
@@ -7932,7 +7999,7 @@ static UINT32 xs_collect_prepared_watch_items(const struct xs_watch_plan *plan, 
                     slice->allocation_base, i, false};
         }
     }
-    xs_sort_watched_items(items, item_count);
+    xs_order_watch_items(plan, items, item_count);
     return item_count;
 }
 
@@ -9491,43 +9558,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
             if (!watch_plan->prepared) xs_prepare_watch_items(watch_plan, bufs);
         }
         if (audit && nplaced) xs_audit_watched_pages(items, nwatched, bufs, nplaced);
-        if (!use_prepared && nwatched > 1)
-        {
-            UINT32 k;
-            for (k = 1; k < nwatched && cmp_watched_item(&watched[k - 1], &watched[k]) <= 0; ++k) ;
-            if (k < nwatched)
-            {
-                /* The set rarely changes between passes: reuse the last order when the input is the same.
-                 * upload_lock serializes this pass. */
-                static struct xs_watched_item *last_in, *last_out;
-                static UINT32 last_n, last_cap;
-                SIZE_T bytes = (SIZE_T)nwatched * sizeof(watched[0]);
-                if (last_n == nwatched && last_in && !memcmp(last_in, watched, bytes))
-                    memcpy(watched, last_out, bytes);
-                else
-                {
-                    if (nwatched > last_cap)
-                    {
-                        struct xs_watched_item *in = HeapAlloc(GetProcessHeap(), 0, bytes * 2);
-                        if (in)
-                        {
-                            if (last_in) HeapFree(GetProcessHeap(), 0, last_in);
-                            last_in = in;
-                            last_out = in + nwatched;
-                            last_cap = nwatched;
-                        }
-                    }
-                    if (nwatched <= last_cap) memcpy(last_in, watched, bytes);
-                    xs_sort_watched_items(watched, nwatched);
-                    if (nwatched <= last_cap)
-                    {
-                        memcpy(last_out, watched, bytes);
-                        last_n = nwatched;
-                    }
-                    else last_n = 0;
-                }
-            }
-        }
+        if (!use_prepared) xs_order_watch_items(watch_plan, watched, nwatched);
         sorted = profile ? xs_ft_now() : 0;
         if (query_ranges && sizeof(void *) == sizeof(UINT64) && xs_watch_parallel_enabled()
                 && (!use_batch || nwatched >= 128u))

@@ -515,6 +515,12 @@ both ends, two skipped pages, and the next mapped range using dirty flags and
 fenced buffer reads. Use `--remap` for short spans or `--remap-fallback` to
 exercise the full scan with incomplete indexes.
 
+Run `xs-descriptor-watch --placed-publish-churn` with `XS_COALESCE_MS=0`
+to check write-watch ordering across membership changes. Each submit adds
+1–32 overlapping buffers in a different address order, writes all 2048
+original buffers after Close and checks each result through a fenced GPU
+copy before releasing the aliases.
+
 Run `xs-descriptor-watch --placed-zero-init` with both indirect-copy settings
 to check initialization. The fixture fills the host backing with nonzero
 bytes before the first XS submission, then checks every byte after zeroing

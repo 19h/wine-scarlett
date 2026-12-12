@@ -880,6 +880,7 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     const bool interleaved_residency = !strcmp(mode, "--placed-interleaved-residency-churn");
     const bool interleaved_membership = !strcmp(mode, "--placed-interleaved-membership-churn");
     const bool changing_count = !strcmp(mode, "--placed-changing-count");
+    const bool churn = !strcmp(mode, "--placed-publish-churn");
     const bool layout_overlap = !strcmp(mode, "--placed-layout-burst-overlap");
     const bool layout_burst = layout_overlap || !strcmp(mode, "--placed-layout-burst");
     const bool interleaved = interleaved_gap || interleaved_residency || interleaved_membership || changing_count
@@ -893,10 +894,10 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     const bool small_shadows = !strcmp(mode, "--placed-small-shadows");
     const bool compute = !strcmp(mode, "--placed-publish-compute");
     const bool burst = !strcmp(mode, "--placed-publish-burst");
-    const bool publish = compute || burst || small_shadows || !strcmp(mode, "--placed-publish")
+    const bool publish = compute || burst || small_shadows || churn || !strcmp(mode, "--placed-publish")
             || !strcmp(mode, "--placed-publish-copy");
     const unsigned int count = retire_overflow ? 544 : retire_cache ? 513 : retire_snapshot ? 512
-            : small_shadows ? BUFFERS : burst ? 35 : publish ? 144 : BUFFERS;
+            : small_shadows || churn ? BUFFERS : burst ? 35 : publish ? 144 : BUFFERS;
     const UINT32 stride = separated ? 512 * 1024 : fragmented ? 2 * PAGE : PAGE;
     const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = PAGE,
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
@@ -1022,6 +1023,8 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
 
     for (i = 0; i < FIRST + MEASURED; ++i)
     {
+        IUnknown *aliases[32];
+        unsigned int alias_count = churn ? 1 + (i * 13) % ARRAYSIZE(aliases) : 0;
         IUnknown *unrelated = NULL;
         unsigned int j;
         DWORD previous;
@@ -1046,6 +1049,15 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
         if (resource_churn)
             CHECK(METHOD(device, 27, committed_fn)(device, &upload, 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
                     NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&unrelated));
+        /* Append a changing, unsorted tail of overlapping ranges. Reuse
+         * indices at different addresses while the recorded list stays live. */
+        for (j = 0; j < alias_count; ++j)
+        {
+            unsigned int index = (i * 127 + j * 509) % count;
+
+            CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)(data + index * stride), &desc,
+                    D3D12_RESOURCE_STATE_COMMON, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&aliases[j]));
+        }
         if (interleaved_membership || (changing_count && (i & 1)))
         {
             /* Alternate an appended buffer with a view that sorts into a
@@ -1102,6 +1114,7 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
         else
             EXPECT(actual[0] == (idle ? 0 : i) && (!cover || actual[1] == i));
         if (covered_churn) EXPECT(actual[1] == first_value);
+        for (j = 0; j < alias_count; ++j) IUnknown_Release(aliases[j]);
         if (unrelated)
         {
             if (changing_count) QueryPerformanceCounter(&before);
@@ -1596,7 +1609,7 @@ int main(int argc, char **argv)
             || !strcmp(argv[1], "--placed-separated") || !strcmp(argv[1], "--placed-separated-dense")
             || !strcmp(argv[1], "--placed-timing") || !strcmp(argv[1], "--placed-idle") || !strcmp(argv[1], "--placed-publish")
             || !strcmp(argv[1], "--placed-publish-burst") || !strcmp(argv[1], "--placed-publish-copy")
-            || !strcmp(argv[1], "--placed-publish-compute"));
+            || !strcmp(argv[1], "--placed-publish-compute") || !strcmp(argv[1], "--placed-publish-churn"));
     const bool overlap = argc == 2 && !strcmp(argv[1], "--overlap");
     const bool remap = argc == 2 && (!strcmp(argv[1], "--remap") || !strcmp(argv[1], "--remap-fallback")
             || !strcmp(argv[1], "--remap-timing") || !strcmp(argv[1], "--remap-small") || !strcmp(argv[1], "--remap-wide"));

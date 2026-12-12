@@ -4643,7 +4643,7 @@ static UINT32 xs_desc_watch_host_page(struct xs_desc_heap *h, UINT32 xpage, bool
  * Read the exact mutations for short histories, or use the conservative
  * per-region stamps once the exact lookup would dominate the scan. */
 static DECLSPEC_NOINLINE bool xs_desc_keep_watch_mappings(struct xs_device *dev, const struct xs_desc_heap *h,
-        struct xs_desc_watch_page *page, UINT32 first, UINT64 current)
+        struct xs_desc_watch_page *page, UINT32 first, UINT64 current, const UINT64 *diff)
 {
     const struct xs_va_history *history = &dev->va_history;
     UINT64 previous = page->va_generation, kept[ARRAY_SIZE(page->mapped)] = {0};
@@ -4668,7 +4668,9 @@ static DECLSPEC_NOINLINE bool xs_desc_keep_watch_mappings(struct xs_device *dev,
 
     for (i = 0; i < ARRAY_SIZE(kept); ++i)
     {
-        UINT64 mapped = page->accepted[i] & page->mapped[i];
+        /* Changed records are always translated below. Only validate
+         * the old addresses of records we might actually retain. */
+        UINT64 mapped = page->accepted[i] & page->mapped[i] & ~diff[i];
 
         while (mapped)
         {
@@ -4814,6 +4816,10 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
     struct xs_desc_watch_page *page = xs_desc_find_watch_page(h, block);
     UINT64 generation = ReadAcquire64(&dev->va_index.change);
     UINT32 n = end - idx, start = idx - first;
+    UINT64 diff[ARRAY_SIZE(page->mapped)] = {0};
+#if defined(__x86_64__) && !defined(__arm64ec__)
+    bool full_block = n == XS_DESC_WATCH_SLOTS && xs_desc_has_avx2();
+#endif
     UINT32 xpage = idx >> XS_DESC_PAGE_SHIFT, host_page = xpage, pool_generation = 1;
     bool paged = h->ring_pt && idx >= XS_DESC_RING_BASE, remapped = false, any_scanned = false;
     UINT32 i, host_first;
@@ -4871,6 +4877,9 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
         page->pool_generation = pool_generation;
     }
     host_first = (host_page << XS_DESC_PAGE_SHIFT) + (idx & ((1u << XS_DESC_PAGE_SHIFT) - 1));
+#if defined(__x86_64__) && !defined(__arm64ec__)
+    if (full_block) xs_desc_diff_block_avx2(records, page->records, diff);
+#endif
     if (remapped)
     {
         if (st) __atomic_fetch_add(&st->remapped, 1, __ATOMIC_RELAXED);
@@ -4884,7 +4893,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
     else if (!xs_desc_va_unchanged(dev, &page->va_range, &page->va_regions, page->va_generation, generation))
     {
         if (st) __atomic_fetch_add(&st->va_miss, 1, __ATOMIC_RELAXED);
-        if (!xs_desc_keep_watch_mappings(dev, h, page, first, generation))
+        if (!xs_desc_keep_watch_mappings(dev, h, page, first, generation, diff))
         {
             if (st) __atomic_fetch_add(&st->va_drop, 1, __ATOMIC_RELAXED);
             for (i = 0; i < ARRAY_SIZE(page->mapped); ++i)
@@ -4897,12 +4906,10 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
     page->va_generation = generation;
 
 #if defined(__x86_64__) && !defined(__arm64ec__)
-    if (n == XS_DESC_WATCH_SLOTS && xs_desc_has_avx2())
+    if (full_block)
     {
-        UINT64 diff[2];
         UINT32 w;
 
-        xs_desc_diff_block_avx2(records, page->records, diff);
         for (w = 0; w < 2u; ++w)
         {
             UINT64 todo = diff[w] | ~page->accepted[w];

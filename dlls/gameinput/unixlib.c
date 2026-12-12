@@ -95,6 +95,7 @@ struct evdev_slot
 
 static pthread_mutex_t g_evdev_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct evdev_slot g_slots[GI_UNIX_MAX_PADS];
+static uint64_t pending_rumble[GI_UNIX_MAX_PADS];
 static int g_slots_inited;
 static uint64_t g_last_scan_ms;
 
@@ -272,7 +273,8 @@ static void scan_evdev_devices(void)
         if (free_slot < 0) break;
         snprintf( path, sizeof(path), "/dev/input/event%d", idx );
         if (path_already_open( path )) continue;
-        probe_evdev_device( path, &g_slots[free_slot] );
+        if (probe_evdev_device( path, &g_slots[free_slot] ))
+            __atomic_store_n( &pending_rumble[free_slot], 0, __ATOMIC_RELAXED );
     }
 }
 
@@ -405,6 +407,46 @@ static int read_slot_state( struct evdev_slot *s, struct gi_unix_pad_state *out 
     return 1;
 }
 
+/* The polling thread owns the evdev handles. Never wait for device
+ * discovery or a force-feedback ioctl on the caller's input thread.
+ * Zero motor levels are an explicit stop, distinct from no update. */
+static NTSTATUS set_rumble( void *args )
+{
+    const struct gi_unix_rumble_params *params = args;
+    uint64_t request;
+
+    if (!params || params->slot >= GI_UNIX_MAX_PADS) return STATUS_INVALID_PARAMETER;
+
+    request = (1ULL << 32) | ((uint64_t)params->low_frequency << 16) | params->high_frequency;
+    __atomic_store_n( &pending_rumble[params->slot], request, __ATOMIC_RELAXED );
+    return STATUS_SUCCESS;
+}
+
+static void flush_rumble( unsigned int slot )
+{
+    struct evdev_slot *s = &g_slots[slot];
+    struct ff_effect effect = {0};
+    struct input_event play = {0};
+    uint64_t request;
+
+    request = __atomic_exchange_n( &pending_rumble[slot], 0, __ATOMIC_RELAXED );
+    if (!request || s->fd < 0 || !s->has_rumble) return;
+
+    effect.type = FF_RUMBLE;
+    effect.id = s->ff_id;
+    effect.u.rumble.strong_magnitude = (uint16_t)(request >> 16);
+    effect.u.rumble.weak_magnitude = (uint16_t)request;
+    effect.replay.length = (uint32_t)request ? 5000 : 0;
+    if (ioctl( s->fd, EVIOCSFF, &effect ) < 0) return;
+
+    s->ff_id = effect.id;
+    play.type = EV_FF;
+    play.code = effect.id;
+    play.value = !!(uint32_t)request;
+    if (write( s->fd, &play, sizeof(play) ) < 0)
+        WARN( "Evdev rumble write failed on %s (errno=%d)\n", s->path, errno );
+}
+
 static NTSTATUS poll_gamepads( void *args )
 {
     struct gi_unix_poll_params *params = args;
@@ -416,6 +458,8 @@ static NTSTATUS poll_gamepads( void *args )
 
     pthread_mutex_lock( &g_evdev_lock );
     evdev_slots_init();
+    /* Consume even disconnected slots before reusing them for a new pad. */
+    for (i = 0; i < GI_UNIX_MAX_PADS; ++i) flush_rumble( i );
     now = monotonic_ms();
     if (g_last_scan_ms == 0 || now - g_last_scan_ms >= 500)
     {
@@ -426,43 +470,6 @@ static NTSTATUS poll_gamepads( void *args )
     {
         if (g_slots[i].fd >= 0)
             read_slot_state( &g_slots[i], &params->pads[i] );
-    }
-    pthread_mutex_unlock( &g_evdev_lock );
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS set_rumble( void *args )
-{
-    struct gi_unix_rumble_params *params = args;
-    struct evdev_slot *s;
-    struct ff_effect effect;
-    struct input_event play;
-
-    if (!params || params->slot >= GI_UNIX_MAX_PADS) return STATUS_INVALID_PARAMETER;
-
-    pthread_mutex_lock( &g_evdev_lock );
-    evdev_slots_init();
-    s = &g_slots[params->slot];
-    if (s->fd >= 0 && s->has_rumble)
-    {
-        memset( &effect, 0, sizeof(effect) );
-        effect.type = FF_RUMBLE;
-        effect.id = s->ff_id;
-        effect.u.rumble.strong_magnitude = params->low_frequency;
-        effect.u.rumble.weak_magnitude = params->high_frequency;
-        effect.replay.length = (params->low_frequency || params->high_frequency) ? 5000 : 0;
-        effect.replay.delay = 0;
-
-        if (ioctl( s->fd, EVIOCSFF, &effect ) >= 0)
-        {
-            s->ff_id = effect.id;
-            memset( &play, 0, sizeof(play) );
-            play.type = EV_FF;
-            play.code = (uint16_t)effect.id;
-            play.value = (params->low_frequency || params->high_frequency) ? 1 : 0;
-            if (write( s->fd, &play, sizeof(play) ) < 0)
-                WARN( "Evdev rumble write failed on %s (errno=%d)\n", s->path, errno );
-        }
     }
     pthread_mutex_unlock( &g_evdev_lock );
     return STATUS_SUCCESS;

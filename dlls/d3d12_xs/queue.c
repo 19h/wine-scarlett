@@ -3865,7 +3865,7 @@ static void xs_sched_pump(struct xs_device *dev, int force_all, struct xs_cmd_qu
      * under submit_lock so yielding for Present never forces a duplicate write-watch sync. */
     UINT synced = (coalesce_ms && !dev->sparse) ? dev->last_watch_sync_flags : 0;
     UINT64 synced_seq = (coalesce_ms && !dev->sparse) ? dev->last_watch_sync_seq : 0;
-    bool progress, allow_force_present = force_all != 0;
+    bool progress, allow_force = false;
 
     EnterCriticalSection(&dev->sched_lock);
     if (flush_deferred && dev->sched_held)
@@ -3885,6 +3885,7 @@ static void xs_sched_pump(struct xs_device *dev, int force_all, struct xs_cmd_qu
         LONG order[ARRAY_SIZE(dev->epoch_queues)];
         UINT64 ready_seq = 0;
         struct xs_cmd_queue *eff_presenting = presenting;
+        bool expired = false;
         now = GetTickCount64();
         progress = false;
         /* If any queue has a queued XS_HELD_PRESENT, flush all work enqueued up to it
@@ -3913,6 +3914,15 @@ static void xs_sched_pump(struct xs_device *dev, int force_all, struct xs_cmd_qu
             struct xs_cmd_queue *q = dev->epoch_queues[oi];
             struct xs_held *h = q ? q->held_head : NULL;
             if (!h) continue;
+            /* A stall can age a consumer while its producer is still in
+             * the coalescing window. Make all queued producers eligible
+             * before considering a timeout. */
+            if (now >= h->since_ms && now - h->since_ms >= max_ms)
+            {
+                expired = true;
+                ready_seq = dev->sched_enq_seq;
+                break;
+            }
             if ((h->kind == XS_HELD_PART && (!h->deferred || force_all || eff_presenting
                         || (now >= h->since_ms && now - h->since_ms >= coalesce_ms)))
                     || (h->kind == XS_HELD_FENCE_WAIT && h->host_fence && !xs_sched_fence_ready(dev, h))
@@ -3962,9 +3972,10 @@ static void xs_sched_pump(struct xs_device *dev, int force_all, struct xs_cmd_qu
                 bool direct = q->m_Type == D3D12_COMMAND_LIST_TYPE_DIRECT, sync, reuse_ok;
                 bool plain = coalesce_ms && dev->sparse
                         && ReadAcquire(&dev->sparse_legacy_watch_intervals) >= MIN_FRAGMENTED_WATCH_INTERVALS;
-                bool forced_present = force_all || (allow_force_present && eff_presenting && (q == eff_presenting
+                bool force_head = allow_force && !progress;
+                bool forced_present = force_all || (force_head && eff_presenting && (q == eff_presenting
                         || h->since_frame + 1 < dev->dbg_present_count));
-                bool forced_age = !forced_present && now >= h->since_ms && now - h->since_ms >= max_ms;
+                bool forced_age = force_head && !forced_present && now >= h->since_ms && now - h->since_ms >= max_ms;
                 bool batch_has_dw = false, batch_has_waits = false;
 
                 if (h->kind == XS_HELD_PRESENT)
@@ -3980,7 +3991,6 @@ static void xs_sched_pump(struct xs_device *dev, int force_all, struct xs_cmd_qu
                     q->submitting = false;
                     InterlockedDecrement(&q->held_present_count);
                     InterlockedDecrement(&dev->sched_held);
-                    allow_force_present = force_all != 0;
                     progress = true;
                     break; /* re-evaluate cross-queue order for the next frame */
                 }
@@ -4159,11 +4169,11 @@ static void xs_sched_pump(struct xs_device *dev, int force_all, struct xs_cmd_qu
         }
         if (!presenting && !force_all && ReadAcquire(&dev->present_waiting) > 0)
             break;
-        if (!progress && eff_presenting && !allow_force_present)
-        {
-            allow_force_present = true;
-            progress = true;
-        }
+        /* Only break a wait after a full pass without progress. Releasing
+         * one head may unblock producers on other queues, so drain normally
+         * again before breaking another wait. */
+        allow_force = !progress && !allow_force && (eff_presenting || expired);
+        if (allow_force) progress = true;
     } while (progress);
     LeaveCriticalSection(&dev->sched_lock);
     if (extended_popped) HeapFree(GetProcessHeap(), 0, extended_popped);

@@ -240,9 +240,9 @@ static void xs_vai_begin_change(struct xs_va_index *ix, struct xs_va_history *hi
 }
 
 static bool xs_vai_insert(struct xs_va_index *ix, UINT64 base, UINT64 size, struct xs_resource *res, UINT64 seq,
-        struct xs_va_history *history)
+        struct xs_va_history *history, UINT32 *raw_head)
 {
-    UINT32 *head;
+    UINT32 *head, last = 0;
     bool ok = true;
     if (!size || !xs_vai_ensure(ix)) return false;
     xs_vai_begin_change(ix, history, base, size);
@@ -257,12 +257,54 @@ static bool xs_vai_insert(struct xs_va_index *ix, UINT64 base, UINT64 size, stru
         __atomic_store_n(&ix->ents[e].base, base, __ATOMIC_RELAXED);
         __atomic_store_n(&ix->ents[e].size, size, __ATOMIC_RELAXED);
         __atomic_store_n(&ix->ents[e].res, res, __ATOMIC_RELAXED);
-        __atomic_store_n(&ix->ents[e].seq, seq, __ATOMIC_RELAXED);
+        if (raw_head)
+        {
+            /* The raw index is entirely under dev->lock. Keep its membership
+             * in bucket order, including a partial insertion on allocation
+             * failure. Only indices survive growth of the entry array. */
+            ix->ents[e].raw.prev = 0;
+            ix->ents[e].raw.next_page = 0;
+            if (*head) ix->ents[*head].raw.prev = e;
+            if (last) ix->ents[last].raw.next_page = e;
+            else *raw_head = e;
+            last = e;
+        }
+        else
+            __atomic_store_n(&ix->ents[e].seq, seq, __ATOMIC_RELAXED);
         __atomic_store_n(&ix->ents[e].next, *head, __ATOMIC_RELAXED);
         __atomic_store_n(head, e, __ATOMIC_RELAXED);
     }
     InterlockedIncrement64(&ix->change);
     return ok;
+}
+
+/* dev->lock held. The sweep may remove an old view after new aliases have
+ * been inserted. Unlink only this copy's entries, independent of bucket depth. */
+static void xs_raw_index_remove(struct xs_device *dev, struct xs_resource *res)
+{
+    struct xs_va_index *ix = &dev->raw_range_index;
+    UINT32 *head, e = res->raw_range_head;
+    UINT64 base, size;
+
+    if (!e) return;
+    base = ix->ents[e].base;
+    size = ix->ents[e].size;
+    xs_vai_begin_change(ix, NULL, base, size);
+    XS_VAI_FOR_BUCKETS(ix, base, size, head)
+    {
+        struct xs_va_index_ent *entry = &ix->ents[e];
+        UINT32 prev = entry->raw.prev, next = entry->next;
+
+        if (prev) ix->ents[prev].next = next;
+        else *head = next;
+        if (next) ix->ents[next].raw.prev = prev;
+        entry->res = NULL;
+        entry->next = ix->free_head;
+        ix->free_head = e;
+        if (!(e = entry->raw.next_page)) break;
+    }
+    res->raw_range_head = 0;
+    InterlockedIncrement64(&ix->change);
 }
 
 static void xs_vai_remove(struct xs_va_index *ix, UINT64 base, UINT64 size, struct xs_resource *res, UINT64 seq,
@@ -661,7 +703,7 @@ static void xs_va_register(struct xs_device *dev, struct xs_resource *res)
         UINT64 seq;
         AcquireSRWLockExclusive(&dev->va_index.lock);
         seq = ++dev->va_index.seq;
-        if (!xs_vai_insert(&dev->va_index, res->xbox_va, size, res, seq, &dev->va_history))
+        if (!xs_vai_insert(&dev->va_index, res->xbox_va, size, res, seq, &dev->va_history, NULL))
             dev->va_range_incomplete = true;
         ReleaseSRWLockExclusive(&dev->va_index.lock);
         dev->va_nodes[dev->va_count].base = res->xbox_va;
@@ -12566,20 +12608,18 @@ void xs_raw_replay_deferred_dirty(struct xs_device *dev, struct xs_resource *r)
  * Removes r from the VA hash and placed list so no lookup can find it. */
 static bool xs_raw_unlink_fast_locked(struct xs_device *dev, struct xs_resource *r, UINT64 expected_use_gen)
 {
-    struct xs_resource **pp;
     UINT32 i;
 
     if (__atomic_load_n(&r->raw_use_generation, __ATOMIC_ACQUIRE) != expected_use_gen
             || ReadAcquire(&r->hdr.m_RefCount) > 1)
         return false;
-    if (dev->raw_va_buckets)
-        for (pp = &dev->raw_va_buckets[xs_raw_va_hash(r->xbox_va)]; *pp; pp = &(*pp)->raw_hash_next)
-            if (*pp == r)
-            {
-                *pp = r->raw_hash_next;
-                break;
-            }
-    r->raw_hash_next = NULL;
+    if (r->raw_hash_prev)
+    {
+        *r->raw_hash_prev = r->raw_hash_next;
+        if (r->raw_hash_next) r->raw_hash_next->raw_hash_prev = r->raw_hash_prev;
+        r->raw_hash_prev = NULL;
+        r->raw_hash_next = NULL;
+    }
 
     i = r->raw_index;
     if (i < dev->raw_placed_count && dev->raw_placed_res[i] == r)
@@ -12637,7 +12677,7 @@ static void xs_raw_unlink_lists_locked(struct xs_device *dev, struct xs_resource
 static void xs_raw_unlink_tail_locked(struct xs_device *dev, struct xs_resource *r)
 {
     xs_raw_unlink_lists_locked(dev, r);
-    xs_vai_remove(&dev->raw_range_index, r->xbox_va, r->raw_index_size ? r->raw_index_size : r->size_bytes, r, 0, NULL);
+    xs_raw_index_remove(dev, r);
 }
 
 /* Take a copy out of the cache: the address hash, the list, and the list of copies that wait for an upload.
@@ -13047,8 +13087,7 @@ static void CALLBACK xs_raw_sweep_release_cb(PTP_CALLBACK_INSTANCE instance, voi
     struct xs_device *dev = sweep->dev;
     UINT32 i, j;
 
-    /* Remove swept entries from dev->raw_range_index in tiny chunks so dev->lock
-     * is never monopolized by 2,048 xs_vai_remove() walks on the Present thread. */
+    /* Bound each critical section even when many copies span multiple pages. */
     if (dev)
     {
         for (i = 0; i < sweep->n_drop; i += 32u)
@@ -13056,11 +13095,7 @@ static void CALLBACK xs_raw_sweep_release_cb(PTP_CALLBACK_INSTANCE instance, voi
             UINT32 end = min(i + 32u, sweep->n_drop);
             EnterCriticalSection(&dev->lock);
             for (j = i; j < end; ++j)
-            {
-                struct xs_resource *r = sweep->drop[j];
-                xs_vai_remove(&dev->raw_range_index, r->xbox_va,
-                        r->raw_index_size ? r->raw_index_size : r->size_bytes, r, 0, NULL);
-            }
+                xs_raw_index_remove(dev, sweep->drop[j]);
             LeaveCriticalSection(&dev->lock);
             SwitchToThread();
         }
@@ -13204,9 +13239,8 @@ static void xs_apply_raw_sweep(struct xs_device *dev, struct xs_raw_sweep *sweep
     dev->raw_dropped_bytes[0] += st->dropped_bytes[0];
     dev->raw_dropped_bytes[1] += st->dropped_bytes[1];
 
-    /* Release desc_global_lock before Phase 2. Only unlink static_upload + raw_dirty_list
-     * synchronously under dev->lock; xs_vai_remove(&dev->raw_range_index) is offloaded to
-     * xs_raw_sweep_release_cb in 16-item chunks so Present never freezes on 2,048 removals. */
+    /* Release desc_global_lock before Phase 2. Unlink static_upload and raw_dirty_list
+     * synchronously under dev->lock. The release worker removes the range entries. */
     xs_desc_unlock_global(dev);
     t_tail0 = xs_ft_now();
     t_p1_ticks = t_tail0 - t_p1_0;
@@ -13242,11 +13276,7 @@ static void xs_apply_raw_sweep(struct xs_device *dev, struct xs_raw_sweep *sweep
         xs_device_release(dev);
         EnterCriticalSection(&dev->lock);
         for (i = 0; i < n_drop; ++i)
-        {
-            struct xs_resource *r = sweep->drop[i];
-            xs_vai_remove(&dev->raw_range_index, r->xbox_va,
-                    r->raw_index_size ? r->raw_index_size : r->size_bytes, r, 0, NULL);
-        }
+            xs_raw_index_remove(dev, sweep->drop[i]);
         LeaveCriticalSection(&dev->lock);
     }
     for (i = 0; i < n_drop; ++i)
@@ -14091,8 +14121,7 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
     }
     r->raw_index = dev->raw_placed_count;
     dev->raw_placed_res[dev->raw_placed_count++] = r;
-    r->raw_index_size = r->size_bytes;
-    if (!xs_vai_insert(&dev->raw_range_index, va, r->raw_index_size, r, 0, NULL))
+    if (!xs_vai_insert(&dev->raw_range_index, va, r->size_bytes, r, 0, NULL, &r->raw_range_head))
         dev->raw_range_incomplete = true;
     dev->raw_host_bytes[r->raw_host_sysmem ? 1u : 0u] += r->raw_host_bytes;
     if (r->raw_host_sysmem && r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
@@ -14102,6 +14131,8 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
         UINT32 h = xs_raw_va_hash(va);
         AcquireSRWLockExclusive(&dev->raw_va_lock);
         r->raw_hash_next = dev->raw_va_buckets[h];
+        r->raw_hash_prev = &dev->raw_va_buckets[h];
+        if (r->raw_hash_next) r->raw_hash_next->raw_hash_prev = &r->raw_hash_next;
         dev->raw_va_buckets[h] = r;
         ReleaseSRWLockExclusive(&dev->raw_va_lock);
     }

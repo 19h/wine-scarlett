@@ -793,7 +793,15 @@ struct xs_va_index_ent
     UINT64              base;
     UINT64              size;
     struct xs_resource *res;
-    UINT64              seq;
+    union
+    {
+        UINT64 seq; /* Registration order for the lockless VA registry. */
+        struct
+        {
+            UINT32 prev;      /* Previous entry in this raw bucket, or 0 at the head. */
+            UINT32 next_page; /* Next bucket entry owned by this raw copy. */
+        } raw;
+    };
     UINT32              next;    /* 1-based entry index, 0 = end of chain */
 };
 #define XS_VAI_SMALL_BITS 20u
@@ -1278,7 +1286,7 @@ struct xs_resource
     bool                      is_raw_placed;
     bool                      in_raw_dirty_list;
     UINT32                    ei_spacing; /* learned distance between single-record indirect executes reading it */
-    struct xs_resource       *raw_hash_next;
+    struct xs_resource       *raw_hash_next, **raw_hash_prev;
     struct xs_resource       *static_upload_next, **static_upload_prev;
     bool                      static_upload_watch, static_upload_initial;
     bool                      static_upload_partial; /* whole-view checksum predates a page refresh */
@@ -1296,7 +1304,7 @@ struct xs_resource
     ULONGLONG                 raw_touch_ms;       /* when it was made or last asked for (dev->lock) */
     UINT64                    raw_use_generation; /* changes when a caller obtains the cached copy (dev->lock) */
     UINT64                    raw_host_bytes;     /* host memory it takes */
-    UINT64                    raw_index_size;     /* exact size passed to xs_vai_insert(raw_range_index) */
+    UINT32                    raw_range_head;     /* first entry in raw_range_index (dev->lock) */
     bool                      is_tiled;
     bool                      owns_cpu_mem;
     bool                      cpu_dirty;

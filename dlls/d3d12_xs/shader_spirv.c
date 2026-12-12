@@ -17872,6 +17872,7 @@ struct spv_cfg_ctx
     UINT64                     *bb_in_vcode; /* [num_bbs * 4]: VGPR code-pool bitmask */
     bool                       *bb_reached;  /* [num_bbs] */
     struct spv_cfg_forward_block *forward;
+    bool                        group_loop_arms;
 };
 
 struct spv_loop_span { UINT32 lo, hi; };
@@ -19956,11 +19957,39 @@ static void emit_cfg_direct_latch(struct spv_ctx *c, const struct spv_cfg_ctx *c
     emit_cfg_end_guard(c, entry_guard);
 }
 
+/* Find a conditional branch over one or more complete loop spans. Only
+ * the branch itself may enter the fall-through arm from outside. This
+ * also excludes a later back edge into the middle of the arm. */
+static UINT32 cfg_find_loop_arm(const struct spv_cfg_ctx *cfg, const struct spv_loop_span *spans,
+        UINT32 count, UINT32 *index, UINT32 lo, UINT32 hi, UINT32 *head)
+{
+    UINT32 b, i = *index;
+
+    for (b = lo; b < spans[i].lo; ++b)
+    {
+        UINT32 succ[2], n, end, k, last = i;
+
+        cfg_block_succs(cfg, b, succ, &n);
+        if (n != 2 || succ[1] != b + 1 || succ[0] <= spans[i].hi || succ[0] > hi) continue;
+        end = succ[0];
+        while (last + 1 < count && spans[last + 1].lo < end) ++last;
+        if (spans[last].hi >= end) continue;
+        for (k = b + 1; k < end; ++k)
+            if (cfg->forward[k].first_pred < b || cfg->forward[k].last_pred >= end)
+                break;
+        if (k != end) continue;
+        *index = last;
+        *head = b;
+        return end;
+    }
+    return 0;
+}
+
 /* Zero-OpSwitch recursive structured loop-tree CFG emitter:
  * Partitions [lo, hi) into forward-only guarded blocks and maximal nested loop intervals [L, R].
  * Eliminates the O(V * B^2) irreducible switch-loop clique in NVIDIA's SPIR-V compiler! */
 static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
-        UINT32 lo, UINT32 hi, bool is_loop_body, UINT32 depth)
+        UINT32 lo, UINT32 hi, bool is_loop_body, UINT32 depth, UINT32 arm_depth)
 {
     struct spv_loop_span stack_spans[256];
     struct spv_loop_span *spans = stack_spans;
@@ -20021,7 +20050,26 @@ static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
     for (i = 0; i < nspans; ++i)
     {
         UINT32 L = spans[i].lo, R = spans[i].hi;
-        emit_cfg_forward_blocks(c, cfg, cur, L, 0, cur == 0 && !is_loop_body);
+        UINT32 head, end;
+        bool entry = cur == lo && !is_loop_body;
+
+        /* Guard the arm once so bypassing waves need not carry the old
+         * register file through each loop. Preserve the PC at the merge
+         * for side exits and capped loops. Bound this extra recursion
+         * independently of loop nesting and its per-depth counters. */
+        if (cfg->group_loop_arms && arm_depth < 6
+                && (end = cfg_find_loop_arm(cfg, spans, nspans, &i, cur, hi, &head)))
+        {
+            UINT32 merge;
+
+            emit_cfg_forward_blocks(c, cfg, cur, head + 1, 0, entry);
+            merge = emit_cfg_pc_guard(c, head + 1);
+            emit_cfg_region(c, cfg, head + 1, end, false, depth, arm_depth + 1);
+            emit_cfg_end_guard(c, merge);
+            cur = end;
+            continue;
+        }
+        emit_cfg_forward_blocks(c, cfg, cur, L, 0, entry);
         {
             UINT32 loop_hdr = alloc_id(c), loop_body = alloc_id(c);
             UINT32 loop_cont = alloc_id(c), loop_merge = alloc_id(c);
@@ -20136,7 +20184,7 @@ static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
             else if (header_entry)
                 emit_cfg_forward_blocks(c, cfg, L, R + 1u, 0, true);
             else
-                emit_cfg_region(c, cfg, L, R + 1u, true, depth + 1u);
+                emit_cfg_region(c, cfg, L, R + 1u, true, depth + 1u, arm_depth);
             c->cur_loop_depth--;
             spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, loop_cont);
 
@@ -20192,7 +20240,7 @@ static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
         cur = R + 1u;
     }
 
-    emit_cfg_forward_blocks(c, cfg, cur, hi, 0, cur == 0 && !is_loop_body);
+    emit_cfg_forward_blocks(c, cfg, cur, hi, 0, cur == lo && !is_loop_body);
     if (spans != stack_spans)
         HeapFree(GetProcessHeap(), 0, spans);
 }
@@ -21394,7 +21442,16 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
                 c->uav_noncoherent = xs_spv_feature_on("XS_UAV_NONCOHERENT") && !ana.uav_needs_coherent;
             }
             c->cur_inst_flags = 0x0fu;
-            emit_cfg_region(c, &cfg, 0, num_bbs, false, 0);
+            /* Keep lockstep PC guards for explicit and implicit barriers.
+             * Bound predecessor scans on large graphs where the optimizer
+             * already falls back to local SSA promotion. */
+            cfg.group_loop_arms = cfg.forward && !c->diag_on && prog->stage == XS_STAGE_CS
+                    && num_bes && num_bbs <= 4096;
+            for (b = 0; cfg.group_loop_arms && b < num_insts; ++b)
+                if (insts[b].enc == GFX10_ENC_DS
+                        || (insts[b].enc == GFX10_ENC_SOPP && insts[b].op == 0x0au))
+                    cfg.group_loop_arms = false;
+            emit_cfg_region(c, &cfg, 0, num_bbs, false, 0, 0);
             c->cur_inst_flags = 0x0fu;
             c->ana = NULL;
             xs_analysis_free(&ana);

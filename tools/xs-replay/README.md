@@ -615,6 +615,13 @@ behind a CPU gate, releases the guest queue and device, then opens the gate.
 The host fence must complete and the shared or dedicated worker must exit.
 Use `--fence-set` to exercise ANY and ALL with distinct completion values.
 
+Run `--aged-producer` and `--aged-chain` with `XS_COALESCE_MS=2`,
+`XS_COALESCE_ORDER_POINTS=1` and `XS_HOLD_MAX_MS=25`. Both tests hold
+submission until the consumer and producer have aged together. The first
+must read the producer's bytes without forcing a wait. The second requires
+one timeout to release the producer, then checks the dependent copy and
+rejects any additional forced wait.
+
 ### Experimental linear texture readback
 
 `XS_LINEAR_READBACK=1` publishes private, linear, single-mip, single-layer

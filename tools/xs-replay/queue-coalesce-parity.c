@@ -429,6 +429,72 @@ static int fence_set(HMODULE dll, struct xs_device *device)
     return 0;
 }
 
+/* A host stall can age every queued part at once. The consumer is
+ * deliberately older than the runnable producer on the other queue. */
+static int aged_producer(HMODULE dll, struct xs_cmd_queue *producer, struct xs_cmd_queue *consumer,
+        void *allocator, ID3D12Resource **resources, ID3D12Fence **fences, HANDLE event,
+        volatile LONG64 *label, UINT32 *src, UINT32 *dst, bool chain)
+{
+    const char *limit = getenv("XS_HOLD_MAX_MS");
+    struct xs_device *device = producer->dev;
+    struct xs_cmd_list *write, *read, *gate = NULL;
+    DWORD timeout = limit && atoi(limit) > 0 ? atoi(limit) : 1000;
+    LONG aged = device->ws_rel_age;
+    bool queued;
+
+    *src = 0xa57e1234;
+    *dst = 0;
+    if (chain)
+    {
+        /* Only the first wait has no producer. Breaking it makes the
+         * other queue runnable, which in turn satisfies the read. */
+        CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL,
+                GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&gate));
+        METHOD(gate, 74, wait_label_fn)(gate, (UINT_PTR)(label + 2), D3D12_COMPARISON_FUNC_EQUAL, 1, 0);
+        ID3D12GraphicsCommandList6_CopyBufferRegion(gate->host_cl, resources[2], 32, resources[0], 0, sizeof(*src));
+        METHOD(gate, 72, label_fn)(gate, (UINT_PTR)(label + 1), 1, 0, 0);
+        CHECK(METHOD(gate, 9, close_fn)(gate));
+    }
+    CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL,
+            GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&read));
+    METHOD(read, 74, wait_label_fn)(read, (UINT_PTR)label, D3D12_COMPARISON_FUNC_EQUAL, 1, 0);
+    transition(read->host_cl, resources[1], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    ID3D12GraphicsCommandList6_CopyBufferRegion(read->host_cl, resources[2], 0, resources[1], 0, sizeof(*dst));
+    transition(read->host_cl, resources[1], D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    CHECK(METHOD(read, 9, close_fn)(read));
+    CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL,
+            GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&write));
+    if (chain) METHOD(write, 74, wait_label_fn)(write, (UINT_PTR)(label + 1), D3D12_COMPARISON_FUNC_EQUAL, 1, 0);
+    ID3D12GraphicsCommandList6_CopyBufferRegion(write->host_cl, resources[1], 0, resources[0], 0, sizeof(*src));
+    METHOD(write, 72, label_fn)(write, (UINT_PTR)label, 1, 0, 0);
+    CHECK(METHOD(write, 9, close_fn)(write));
+
+    EnterCriticalSection(&device->submit_lock);
+    if (gate) METHOD(consumer, 10, submit_fn)(consumer, 1, (void **)&gate);
+    METHOD(consumer, 10, submit_fn)(consumer, 1, (void **)&read);
+    METHOD(producer, 10, submit_fn)(producer, 1, (void **)&write);
+    EnterCriticalSection(&device->sched_lock);
+    queued = producer->held_head && consumer->held_head;
+    LeaveCriticalSection(&device->sched_lock);
+    Sleep(timeout + 50);
+    LeaveCriticalSection(&device->submit_lock);
+    EXPECT(queued);
+
+    CHECK(METHOD(consumer, 16, order_fn)(consumer, fences[0], 1));
+    CHECK(METHOD(producer, 16, order_fn)(producer, fences[1], 1));
+    CHECK(ID3D12Fence_SetEventOnCompletion(fences[0], 1, event));
+    EXPECT(WaitForSingleObject(event, 5000) == WAIT_OBJECT_0);
+    CHECK(ID3D12Fence_SetEventOnCompletion(fences[1], 1, event));
+    EXPECT(WaitForSingleObject(event, 5000) == WAIT_OBJECT_0);
+    printf("Aged consumer read %#x, producer wrote %#x, forced waits %ld.\n",
+            *dst, *src, device->ws_rel_age - aged);
+    EXPECT(*dst == *src && device->ws_rel_age - aged == (chain ? 1 : 0));
+    if (gate) IUnknown_Release((IUnknown *)gate);
+    IUnknown_Release((IUnknown *)read);
+    IUnknown_Release((IUnknown *)write);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const bool fence_wake = argc == 2 && !strcmp(argv[1], "--fence-wake-timing");
@@ -481,8 +547,10 @@ int main(int argc, char **argv)
     bool blocked = argc == 2 && !strcmp(argv[1], "--blocked-host-submission");
     bool release = argc == 2 && !strcmp(argv[1], "--release-pending");
     bool multi = argc == 2 && !strcmp(argv[1], "--fence-set");
+    bool chain = argc == 2 && !strcmp(argv[1], "--aged-chain");
+    bool aged = chain || (argc == 2 && !strcmp(argv[1], "--aged-producer"));
 
-    EXPECT(dll && event && label && (fence_passes || repeat || timing || blocked || run_held || release || multi));
+    EXPECT(dll && event && label && (fence_passes || repeat || timing || blocked || run_held || release || multi || aged));
     if (fence_wake) EXPECT(QueryPerformanceFrequency(&frequency));
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
@@ -510,6 +578,7 @@ int main(int argc, char **argv)
     CHECK(ID3D12Resource_Map(resources[0], 0, NULL, (void **)&src));
     CHECK(ID3D12Resource_Map(resources[2], 0, NULL, (void **)&dst));
 
+    if (aged && aged_producer(dll, producer, consumer, allocator, resources, fences, event, label, src, dst, chain)) return 1;
     if (fence_abandon)
     {
         CHECK(METHOD(producer, 17, order_fn)(producer, fences[0], 1));

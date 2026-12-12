@@ -20,6 +20,75 @@ static LONG query_plan(graphics_call call, struct gameos_watch_plan *plan, unsig
             slices, capacity * sizeof(*slices));
 }
 
+static bool region(BYTE *allocation, BYTE *start, BYTE *end, DWORD state, DWORD protection)
+{
+    MEMORY_BASIC_INFORMATION info;
+
+    return VirtualQuery(start + 37, &info, sizeof(info)) == sizeof(info)
+            && info.AllocationBase == allocation && info.BaseAddress == start
+            && info.RegionSize == (SIZE_T)(end - start) && info.State == state
+            && info.Protect == protection && info.Type == MEM_PRIVATE;
+}
+
+static int query_runs(void)
+{
+    enum { SIZE = 256 * 1024 * 1024, N = 2048 };
+    LARGE_INTEGER before, after, frequency;
+    BYTE *data, *end, *other, *split;
+    LONGLONG ticks = 0;
+    unsigned int i;
+    DWORD old;
+
+    CHECK((data = VirtualAlloc(NULL, SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    CHECK((other = VirtualAlloc(NULL, PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    end = data + SIZE;
+    split = data + SIZE / 2;
+    CHECK(region(data, split, end, MEM_COMMIT, PAGE_READWRITE));
+    QueryPerformanceFrequency(&frequency);
+    for (i = 0; i < N; ++i)
+    {
+        CHECK(VirtualProtect(other, PAGE, i % 2 ? PAGE_READWRITE : PAGE_NOACCESS, &old));
+        QueryPerformanceCounter(&before);
+        CHECK(region(data, split - i * PAGE, end, MEM_COMMIT, PAGE_READWRITE));
+        QueryPerformanceCounter(&after);
+        ticks += after.QuadPart - before.QuadPart;
+    }
+    printf("%u queries during unrelated protection changes in %.3f ms\n", N,
+            1000.0 * ticks / frequency.QuadPart);
+    CHECK(region(data, data, end, MEM_COMMIT, PAGE_READWRITE));
+    CHECK(VirtualProtect(split, PAGE, PAGE_READONLY, &old));
+    CHECK(region(data, split + PAGE, end, MEM_COMMIT, PAGE_READWRITE));
+    /* A backwards scan can end before the cached suffix, or touch it
+     * with a different protection. Neither case may merge the runs. */
+    CHECK(region(data, data, split, MEM_COMMIT, PAGE_READWRITE));
+    CHECK(region(data, split + PAGE, end, MEM_COMMIT, PAGE_READWRITE));
+    CHECK(region(data, split, split + PAGE, MEM_COMMIT, PAGE_READONLY));
+    CHECK(region(data, data, split, MEM_COMMIT, PAGE_READWRITE));
+    /* Changing only the excluded page must extend the preceding run. */
+    CHECK(VirtualProtect(split, PAGE, PAGE_READWRITE, &old));
+    CHECK(region(data, data, end, MEM_COMMIT, PAGE_READWRITE));
+    CHECK(VirtualProtect(end - PAGE, PAGE, PAGE_GUARD | PAGE_READWRITE, &old));
+    CHECK(region(data, data, end - PAGE, MEM_COMMIT, PAGE_READWRITE));
+    CHECK(region(data, end - PAGE, end, MEM_COMMIT, PAGE_GUARD | PAGE_READWRITE));
+    CHECK(VirtualProtect(data, PAGE, PAGE_NOACCESS, &old));
+    CHECK(region(data, data + PAGE, end - PAGE, MEM_COMMIT, PAGE_READWRITE));
+    CHECK(region(data, data, data + PAGE, MEM_COMMIT, PAGE_NOACCESS));
+    CHECK(region(data, data + PAGE, end - PAGE, MEM_COMMIT, PAGE_READWRITE));
+    CHECK(VirtualFree(split, PAGE, MEM_DECOMMIT));
+    for (i = 0; i < 512; ++i)
+        CHECK(VirtualProtect(other, PAGE, i % 2 ? PAGE_READWRITE : PAGE_NOACCESS, &old));
+    CHECK(region(data, data + PAGE, split, MEM_COMMIT, PAGE_READWRITE));
+    CHECK(region(data, split, split + PAGE, MEM_RESERVE, 0));
+    CHECK(VirtualAlloc(split, PAGE, MEM_COMMIT, PAGE_READWRITE) == split);
+    CHECK(region(data, data + PAGE, end - PAGE, MEM_COMMIT, PAGE_READWRITE));
+    CHECK(VirtualFree(data, 0, MEM_RELEASE));
+    CHECK(VirtualAlloc(data, SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY) == data);
+    CHECK(region(data, data + PAGE, end, MEM_COMMIT, PAGE_READONLY));
+    CHECK(VirtualFree(data, 0, MEM_RELEASE) && VirtualFree(other, 0, MEM_RELEASE));
+    puts("VirtualQuery followed run boundaries, journal wrap and allocation replacement");
+    return 0;
+}
+
 static int parity(graphics_call call, struct gameos_watch_plan *plan, struct gameos_watch_slice *slices)
 {
     ULONG_PTR count = 3;
@@ -97,7 +166,7 @@ static int parity(graphics_call call, struct gameos_watch_plan *plan, struct gam
     CHECK(plan->classified_generation != classified);
     CHECK(VirtualFree(data, 0, MEM_RELEASE));
     puts("watch plan followed enrollment, protection and same-address allocation replacement");
-    return 0;
+    return query_runs();
 }
 
 static int timing(graphics_call call, struct gameos_watch_plan *plan, struct gameos_watch_slice *out, bool retained)

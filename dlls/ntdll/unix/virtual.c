@@ -126,6 +126,7 @@ struct file_view
     char              *query_run_start;  /* first page of the cached uniform protection run */
     char              *query_run_end;    /* end of that run, NULL when the cache is empty */
     unsigned long long query_run_gen;    /* value of vprot_gen when the run was computed */
+    UINT64             query_run_layout; /* layout journal position for the same run */
     BYTE               query_run_vprot;  /* protection byte shared by every page in the run */
     BOOL               has_phys_frames;
     BOOL               gameos_write_watch;
@@ -5809,6 +5810,31 @@ static struct file_view *get_memory_region_size( char *base, char **region_start
 }
 
 
+static BOOL watch_plan_current( UINT64 gen, UINT64 first_page, UINT64 end_page,
+        const struct gameos_watch_sliced_range *ranges, ULONG count,
+        const struct gameos_watch_span *spans, ULONG span_count );
+
+/* A protection change in another allocation need not discard a long uniform
+ * run. Include the first differing page in the proof: it could now match,
+ * extending the run. Without a layout journal use the global stamp alone. */
+static BOOL query_run_current( struct file_view *view, char *base )
+{
+    struct gameos_watch_span span;
+
+    if (!view->query_run_end || base >= view->query_run_end) return FALSE;
+    if (view->query_run_gen == vprot_gen) return TRUE;
+    if (!view->query_run_layout || view->query_run_end - view->query_run_start < 256 * page_size)
+        return FALSE;
+    span.start = (UINT_PTR)view->query_run_start;
+    span.end = (UINT_PTR)view->query_run_end;
+    if (span.end < (UINT_PTR)view->base + view->size) span.end += page_size;
+    if (!watch_plan_current( view->query_run_layout, span.start, span.end, NULL, 0, &span, 1 ))
+        return FALSE;
+    view->query_run_layout = watch_layout_gen;
+    view->query_run_gen = vprot_gen;
+    return TRUE;
+}
+
 static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFORMATION *info )
 {
     char *base, *alloc_base, *alloc_end;
@@ -5852,9 +5878,10 @@ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFOR
     else
     {
         BYTE vprot;
+        BOOL current = query_run_current( view, base );
 
         info->AllocationBase = alloc_base;
-        if (view->query_run_gen == vprot_gen && base >= view->query_run_start && base < view->query_run_end)
+        if (current && base >= view->query_run_start)
         {
             /* Every page in the run shares one masked protection byte, and the run ends at
              * the same address wherever it is entered, so this is the answer the scan would
@@ -5865,7 +5892,12 @@ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFOR
         }
         else
         {
-            info->RegionSize = get_committed_size( view, base, ~(size_t)0, &vprot, ~VPROT_WRITEWATCH );
+            /* A backwards query needs only the prefix up to a known run. */
+            SIZE_T limit = current ? view->query_run_start - base : ~(size_t)0;
+
+            info->RegionSize = get_committed_size( view, base, limit, &vprot, ~VPROT_WRITEWATCH );
+            if (current && info->RegionSize == limit && !((vprot ^ view->query_run_vprot) & ~VPROT_WRITEWATCH))
+                info->RegionSize = view->query_run_end - base;
             /* SEC_RESERVE sizes come from the server and can change with no local
              * protection change, so vprot_gen cannot vouch for them. */
             if (!(view->protect & SEC_RESERVE))
@@ -5874,6 +5906,7 @@ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFOR
                 view->query_run_end   = base + info->RegionSize;
                 view->query_run_vprot = vprot;
                 view->query_run_gen   = vprot_gen;
+                view->query_run_layout = watch_layout_gen;
             }
         }
         info->State = (vprot & VPROT_COMMITTED) ? MEM_COMMIT : MEM_RESERVE;
@@ -9484,10 +9517,6 @@ NTSTATUS gameos_publish_readback( const struct gameos_readback *copy )
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return status;
 }
-
-static BOOL watch_plan_current( UINT64 gen, UINT64 first_page, UINT64 end_page,
-        const struct gameos_watch_sliced_range *ranges, ULONG count,
-        const struct gameos_watch_span *spans, ULONG span_count );
 
 /* Most GPU buffers occupy one committed extent. Check a batch under one
  * virtual_mutex acquisition. Mixed views and protections use the ordinary

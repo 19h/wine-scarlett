@@ -1047,6 +1047,14 @@ bool xs_create_shader_upload(struct xs_device *dev, const D3D12_RESOURCE_DESC *d
     return true;
 }
 
+#define XS_SPILL_HASH_BITS 12u
+
+struct xs_spill_page
+{
+    struct xs_spill_page *next;
+    struct xs_mirror_spill *spill;
+};
+
 struct xs_mirror_spill
 {
     struct xs_mirror_spill *next;
@@ -1055,6 +1063,7 @@ struct xs_mirror_spill
     UINT64 va, capacity;
     UINT users;
     bool occupied;
+    struct xs_spill_page pages[];
 };
 
 struct xs_mirror_spill_ref
@@ -1069,21 +1078,46 @@ struct xs_mirror_pages
     BYTE reserved[12288];
     SRWLOCK spill_lock;
     struct xs_mirror_spill *spills;
+    struct xs_spill_page *buckets[1u << XS_SPILL_HASH_BITS];
 };
 
-/* Buffer identities stay valid until device destruction. Only the contents and
- * their owner change when a completed allocation is reused. */
+/* stage_lock serializes insertions. Publish immutable links for every
+ * intersected 64 KiB page before returning the address to a recording.
+ * The backing survives reuse, so readers never need the allocation lock. */
+static void xs_index_mirror_spill(struct xs_mirror_pages *map, struct xs_mirror_spill *spill)
+{
+    UINT64 page = spill->va >> 16;
+    UINT64 count = ((spill->va & 65535) + spill->capacity + 65535) >> 16;
+    UINT i;
+
+    for (i = 0; i < count; ++i)
+    {
+        struct xs_spill_page **head = &map->buckets[xs_vai_hash(page + i, XS_SPILL_HASH_BITS)];
+        struct xs_spill_page *link = &spill->pages[i];
+
+        link->spill = spill;
+        link->next = __atomic_load_n(head, __ATOMIC_RELAXED);
+        __atomic_store_n(head, link, __ATOMIC_RELEASE);
+    }
+}
+
 ID3D12Resource *xs_mirror_spill_backing(const struct xs_device *dev, UINT64 va, UINT64 *offset, UINT64 *available)
 {
-    struct xs_mirror_spill *p;
+    const struct xs_spill_page *link;
+    UINT bucket = xs_vai_hash(va >> 16, XS_SPILL_HASH_BITS);
+
     if (!dev->mirror_map) return NULL;
-    for (p = __atomic_load_n(&dev->mirror_map->spills, __ATOMIC_ACQUIRE); p; p = p->next)
+    for (link = __atomic_load_n(&dev->mirror_map->buckets[bucket], __ATOMIC_ACQUIRE); link; link = link->next)
+    {
+        const struct xs_mirror_spill *p = link->spill;
+
         if (va >= p->va && va - p->va < p->capacity)
         {
             if (offset) *offset = va - p->va;
             if (available) *available = p->capacity - (va - p->va);
             return p->buffer;
         }
+    }
     return NULL;
 }
 
@@ -1099,7 +1133,9 @@ static struct xs_mirror_spill *xs_allocate_mirror_spill(struct xs_device *dev, U
     if (!best)
     {
         desc.Width = ((UINT64)size + 65535) & ~65535ull;
-        if (!(best = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*best)))) return NULL;
+        /* Reserve one extra link for a base that is not page aligned. */
+        if (!(best = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                sizeof(*best) + ((desc.Width >> 16) + 1) * sizeof(*best->pages)))) return NULL;
         if (!xs_create_shader_upload(dev, &desc, false, &best->buffer, &data))
         {
             HeapFree(GetProcessHeap(), 0, best);
@@ -1109,7 +1145,8 @@ static struct xs_mirror_spill *xs_allocate_mirror_spill(struct xs_device *dev, U
         best->va = ID3D12Resource_GetGPUVirtualAddress(best->buffer);
         best->capacity = desc.Width;
         best->next = dev->mirror_map->spills;
-        __atomic_store_n(&dev->mirror_map->spills, best, __ATOMIC_RELEASE);
+        dev->mirror_map->spills = best;
+        xs_index_mirror_spill(dev->mirror_map, best);
     }
     best->occupied = true;
     return best;

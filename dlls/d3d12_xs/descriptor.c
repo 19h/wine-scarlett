@@ -1094,7 +1094,7 @@ static bool xs_create_staged_buf_srv(struct xs_desc_heap *heap, UINT32 idx, UINT
         byte_len = min(stage_bytes, dev->transient_size - staged_off);
         transient = true;
     }
-    else if ((backing = xs_mirror_spill_backing(dev, staged_va, &staged_off, &spill_bytes)))
+    else if (!res && (backing = xs_mirror_spill_backing(dev, staged_va, &staged_off, &spill_bytes)))
     {
         byte_len = min(stage_bytes, spill_bytes);
         transient = true;

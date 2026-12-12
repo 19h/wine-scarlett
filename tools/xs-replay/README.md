@@ -138,6 +138,11 @@ Both change the guest words after Close and check the recorded GPU addresses
 by reading back copies after queue completion. The fence case also checks
 that a busy quarter did not advance its generation.
 
+Run `xs-native-srv-parity.exe --mirror-spills` to fragment all four quarters
+and force 64 multi-page views into separate overflow buffers. The test
+interleaves them with native SRVs and checks that rebinding in reverse order
+preserves each backing address and view extent.
+
 ## Raw resource sweep under memory pressure
 
 Build `raw-sweep-parity.c` with the matching private header. Set

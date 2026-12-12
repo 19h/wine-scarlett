@@ -665,6 +665,55 @@ static int read_mirror_ranges(HMODULE dll, struct xs_cmd_list *list, const struc
     return 0;
 }
 
+static int check_mirror_spills(struct xs_cmd_list *list, struct xs_desc_heap *heap,
+        D3D12_GPU_DESCRIPTOR_HANDLE table, struct xs_resource *native)
+{
+    enum { QUARTER = 4 * WIDTH, EXTENT = 3 * WIDTH, SPILLS = SLOTS / 2 };
+    struct xs_device *device = list->dev;
+    struct xs_desc_entry *entries = heap->entries;
+    BYTE *data = VirtualAlloc(NULL, EXTENT + SLOTS * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    UINT64 addresses[SPILLS];
+    UINT i, j;
+
+    EXPECT(data);
+    write_srv(heap, 0, (UINT_PTR)data, 256);
+    bind_and_consume(list, 0, table);
+    EXPECT(device->transient_size >= 4 * QUARTER);
+    device->transient_size = 4 * QUARTER;
+
+    /* A pin in the middle of each quarter forces every larger view
+     * outside the ring. Leave native SRVs interleaved with these views. */
+    for (i = 0; i < 4; ++i)
+    {
+        device->transient_head = i * QUARTER + QUARTER / 2;
+        write_srv(heap, 0, (UINT_PTR)data + (i + 1) * PAGE, 256);
+        bind_and_consume(list, 0, table);
+        EXPECT(entries[0].staged_host_va == device->transient_gpu_va + i * QUARTER + QUARTER / 2);
+    }
+    for (i = 0; i < SPILLS; ++i)
+        write_srv(heap, 2 * i, (UINT_PTR)data + i * PAGE, EXTENT);
+    bind_and_consume(list, 0, table);
+    for (i = 0; i < SPILLS; ++i)
+    {
+        addresses[i] = entries[2 * i].staged_host_va;
+        EXPECT(addresses[i] && addresses[i] - device->transient_gpu_va >= device->transient_size);
+        EXPECT(entries[2 * i].staged_host_sz == EXTENT);
+        for (j = 0; j < i; ++j) EXPECT(addresses[i] != addresses[j]);
+        write_srv(heap, 2 * i, (UINT_PTR)data + (SPILLS - 1 - i) * PAGE, EXTENT);
+    }
+    bind_and_consume(list, 0, table);
+    for (i = 0; i < SPILLS; ++i)
+    {
+        EXPECT(entries[2 * i].staged_host_va == addresses[SPILLS - 1 - i]);
+        EXPECT(entries[2 * i].staged_host_sz == EXTENT);
+        EXPECT(entries[2 * i + 1].staged_host_va == native->host_va + 64 * (2 * i + 1));
+    }
+    CHECK(METHOD(list, 9, close_fn)(list));
+    EXPECT(VirtualFree(data, 0, MEM_RELEASE));
+    puts("Rebound multi-page overflow mirrors alongside native SRVs");
+    return 0;
+}
+
 static int check_submit_layout(HMODULE dll, struct xs_cmd_list *list, struct xs_desc_heap *heap,
         void *allocator, void *root, bool churn, bool wide, bool writes, bool split, bool fault, bool mixed)
 {
@@ -1017,6 +1066,7 @@ int main(int argc, char **argv)
 {
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
     const bool snapshot_fence = argc == 2 && !strcmp(argv[1], "--snapshot-fence");
+    const bool mirror_spills = argc == 2 && !strcmp(argv[1], "--mirror-spills");
     const bool snapshots = snapshot_fence || (argc == 2 && !strcmp(argv[1], "--snapshot-pressure"));
     const bool live_contended = argc == 2 && !strcmp(argv[1], "--contended-live");
     const bool mirror_contended = argc == 2 && !strcmp(argv[1], "--contended-mirrors");
@@ -1104,7 +1154,8 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "--read-layout-batch-timing")) return read_layout_batch_timing();
     if (argc == 2 && !strcmp(argv[1], "--read-layout-pair")) return read_layout_pair(false);
     if (argc == 2 && !strcmp(argv[1], "--read-layout-write-timing")) return read_layout_pair(true);
-    EXPECT((argc == 1 || benchmark || contended || paged || layout_boundary || sparse_tables || submit_layout || snapshots)
+    EXPECT((argc == 1 || benchmark || contended || paged || layout_boundary || sparse_tables
+            || submit_layout || snapshots || mirror_spills)
             && dll && QueryPerformanceFrequency(&frequency));
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
@@ -1184,6 +1235,7 @@ int main(int argc, char **argv)
         }
     }
 
+    if (mirror_spills) return check_mirror_spills(list, heap, table, first);
     if (adjacent)
     {
         /* These ranges are adjacent in a single host descriptor page. */

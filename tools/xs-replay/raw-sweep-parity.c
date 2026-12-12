@@ -37,6 +37,10 @@ enum { TEXTURE_SIDE = 64, ROW_PITCH = TEXTURE_SIDE * 4, TEXTURE_BYTES = ROW_PITC
 static D3D12_CPU_DESCRIPTOR_HANDLE ring_descriptor(const struct xs_desc_heap *heap, unsigned int page)
 {
     D3D12_CPU_DESCRIPTOR_HANDLE dst;
+    /* The low paged region is pinned. Put the eviction candidate in the
+     * first dynamic page, and fill the displaced static slot later. */
+    if (!page) page = XS_DESC_STATIC_PAGES - XS_DESC_RING_PAGE0;
+    else if (page == XS_DESC_STATIC_PAGES - XS_DESC_RING_PAGE0) page = 0;
     dst.ptr = (UINT_PTR)heap->shadow_cpu + (XS_DESC_RING_BASE + (page << XS_DESC_PAGE_SHIFT)) * (SIZE_T)heap->xbox_inc;
     return dst;
 }
@@ -526,6 +530,7 @@ static int read_texture(HMODULE dll, struct xs_resource *texture, struct xs_cmd_
 
 int main(void)
 {
+    const BOOL alias = !!getenv("XS_TEST_SWEEP_ALIAS");
     const BOOL check_index = !!getenv("XS_TEST_SWEEP_INDEX");
     const BOOL dense = !!getenv("XS_TEST_SWEEP_DENSE");
     const BOOL uav = !!getenv("XS_TEST_UAV");
@@ -593,7 +598,7 @@ int main(void)
     CHECK(METHOD(device, 14, heap_fn)(device, &heap_desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&heap));
     EXPECT(heap->ring_pt);
     first_memory = VirtualAlloc(NULL, BACKING_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    second_memory = VirtualAlloc(NULL, BACKING_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    second_memory = VirtualAlloc(NULL, alias ? 4 * BACKING_BYTES : BACKING_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     EXPECT(first_memory && second_memory);
     for (i = 0; i < TEXTURE_BYTES; ++i)
         ((BYTE *)second_memory)[i] = (BYTE)(i * 13 + (i >> 8));
@@ -606,7 +611,11 @@ int main(void)
     srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     srv_desc.Texture2D.MipLevels = 1;
-    srv_desc.ResourceLocation = (UINT_PTR)first_memory;
+    EXPECT(!alias || !uav);
+    /* Make the older copy span several buckets, with a newer view of the
+     * same address ahead of it in both the exact and first page chains. */
+    if (alias) tex.Height = 3 * BACKING_BYTES / ROW_PITCH;
+    srv_desc.ResourceLocation = (UINT_PTR)(alias ? second_memory : first_memory);
     if (uav)
     {
         tex.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -618,15 +627,25 @@ int main(void)
     }
     else
         METHOD(device, 70, srv_fn)(device, &tex, &srv_desc, ring_descriptor(heap, 0));
-    first = heap->entries[XS_DESC_RING_BASE].res;
-    EXPECT(first && first->host_res && device->raw_placed_count == 1 && heap->ring_pt[XS_DESC_RING_PAGE0]);
+    first = heap->entries[XS_DESC_STATIC_END].res;
+    EXPECT(first && first->host_res && device->raw_placed_count == 1 && heap->ring_pt[XS_DESC_STATIC_PAGES]);
     first_host = first->host_res;
+    tex.Height = TEXTURE_SIDE;
     srv_desc.ResourceLocation = (UINT_PTR)second_memory;
     for (i = 1; i < XS_DESC_POOL_PAGES; ++i)
         METHOD(device, 70, srv_fn)(device, &tex, &srv_desc, ring_descriptor(heap, i));
     EXPECT(heap->ring_pt[XS_DESC_RING_PAGE0 + XS_DESC_POOL_PAGES - 1]);
     second = heap->entries[XS_DESC_RING_BASE + (1u << XS_DESC_PAGE_SHIFT)].res;
     EXPECT(second && second != first && device->raw_placed_count == 2);
+    if (alias)
+    {
+        const struct xs_va_index_ent *entries = device->raw_range_index.ents;
+        UINT32 e = first->raw_range_head;
+
+        EXPECT(e && second->raw_range_head && entries[e].raw.next_page);
+        EXPECT(entries[e].raw.prev == second->raw_range_head);
+        EXPECT(second->raw_hash_next == first && first->raw_hash_prev == &second->raw_hash_next);
+    }
 
     if (dense)
     {
@@ -681,13 +700,13 @@ int main(void)
     for (i = 0; i < 5; ++i)
         CHECK(present(queue));
     METHOD(device, 70, srv_fn)(device, &tex, &srv_desc, ring_descriptor(heap, XS_DESC_POOL_PAGES));
-    EXPECT(!heap->ring_pt[XS_DESC_RING_PAGE0] && heap->entries[XS_DESC_RING_BASE].res == first);
+    EXPECT(!heap->ring_pt[XS_DESC_STATIC_PAGES] && heap->entries[XS_DESC_STATIC_END].res == first);
     EXPECT(heap->ring_pt[XS_DESC_RING_PAGE0 + XS_DESC_POOL_PAGES]);
     printf("Evicted a real descriptor page after submit epoch %llu\n", (unsigned long long)device->submit_epoch);
 
     for (i = 0; i < 3; ++i)
         if (sweep(device, queue, async)) return 3;
-    EXPECT(!heap->entries[XS_DESC_RING_BASE].res);
+    EXPECT(!heap->entries[XS_DESC_STATIC_END].res);
     if (check_index) EXPECT(!check_sweep_index(device));
     if (uav)
     {
@@ -697,10 +716,39 @@ int main(void)
         if (sweep(device, queue, async)) return 4;
     }
     EXPECT(device->raw_placed_count == 1 && device->raw_placed_res[0] == second && device->raw_dropped == 1);
-    for (i = 0; i < device->retired_count; ++i)
-        if (device->retired_res[device->retired_first + i].res == first_host) break;
-    EXPECT(i < device->retired_count
-            && device->retired_res[device->retired_first + i].retire_epoch == (UINT64)device->submit_epoch);
+    /* Unlinking the cache entry precedes the asynchronous range removal
+     * and enqueue. Wait for publication under the same lock as the worker. */
+    for (i = 0; i < 500; ++i)
+    {
+        UINT32 j;
+        BOOL retired = FALSE;
+
+        EnterCriticalSection(&device->lock);
+        for (j = 0; j < device->retired_count; ++j)
+        {
+            const struct xs_retired_host_res *entry = &device->retired_res[device->retired_first + j];
+
+            if (entry->res == first_host && entry->retire_epoch == (UINT64)device->submit_epoch)
+            {
+                retired = TRUE;
+                break;
+            }
+        }
+        LeaveCriticalSection(&device->lock);
+        if (retired) break;
+        Sleep(2);
+    }
+    EXPECT(i < 500);
+    if (alias)
+    {
+        const struct xs_va_index *ix = &device->raw_range_index;
+        UINT32 e = second->raw_range_head;
+
+        EXPECT(e && ix->ents[e].res == second && !ix->ents[e].next && !ix->ents[e].raw.prev);
+        EXPECT(second->raw_hash_prev && *second->raw_hash_prev == second && !second->raw_hash_next);
+        for (i = 1; i < ix->ent_count; ++i)
+            EXPECT(!ix->ents[i].res || ix->ents[i].res == second);
+    }
     second = heap->entries[XS_DESC_RING_BASE + (1u << XS_DESC_PAGE_SHIFT)].res;
     EXPECT(second && second == device->raw_placed_res[0]);
     if (read_texture(dll, second, queue, allocator, fence, finished, 3)) return 6;

@@ -672,7 +672,7 @@ struct xs_stage_cache_entry
 };
 
 /* Mirror slots of title memory in the transient ring: one slot per (address, size) that every binder shares. A slot
- * keeps its host address until its ring quarter is recycled, and is brought up to date in place when the lists that
+ * keeps its address while pinned by any allocator and is brought up to date in place when the lists that
  * bound it are given to a queue: the console GPU reads bound memory when a list runs, not when it is bound.
  * Used for the buffers behind descriptor heap slots (xs_stage_mirror in resource.c); addresses that are baked into
  * a host list (root descriptors, vertex and index buffers) still get a snapshot per bind. */
@@ -713,7 +713,7 @@ struct xs_stage_gpu_copy
     UINT32      ent;
     struct xs_mirror_spill *spill;
 };
-/* A command list's note of a mirror slot it bound since Reset; valid while the quarter generation still matches. */
+/* A command list's note of a pinned mirror. q_gen identifies the slot's original generation. */
 struct xs_stage_ref { UINT64 key_va; const BYTE *src; UINT64 ring_off; UINT32 size, ent, q_gen, quarter; };
 /* [stage-shared-end] */
 
@@ -1784,9 +1784,16 @@ void xs_device_put_host_list(struct xs_device *dev, struct xs_host_list *recordi
 void xs_device_destroy_host_list_pool(struct xs_device *dev);
 UINT64 xs_gpu_clock_now(struct xs_device *dev);
 void xs_dump_note_target(struct xs_device *dev, struct xs_resource *res, char kind, bool selected);
-/* A record-time snapshot of title memory in the transient ring (xs_stage_va_to_transient_ring): size = bytes copied
- * from src, copy_sz = the snapshot's extent (its dedup key with key_va), quarter/q_gen = the ring quarter it lives in. */
-struct xs_stg_rec { UINT64 ring_off, key_va, hash_lo, hash_hi; const void *src; UINT32 size, copy_sz, quarter, q_gen; };
+/* A record-time snapshot of title memory. size is the number of bytes copied
+ * from src, copy_sz is the extent. Allocator-owned overflow snapshots use
+ * quarter 4, generation 0 and a GPU address relative to the ring base. */
+struct xs_stg_rec
+{
+    UINT64 ring_off, key_va, hash_lo, hash_hi;
+    const void *src;
+    BYTE *overflow;
+    UINT32 size, copy_sz, quarter, q_gen;
+};
 bool xs_stage_refresh_enabled(void);
 void xs_stage_refresh_snapshots(struct xs_device *dev, struct xs_cmd_list *const *lists, UINT count);
 bool xs_stage_check_mode(void);
@@ -2288,7 +2295,7 @@ D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_mirror(struct xs_device *dev, D3D12_
         UINT64 byte_size);
 D3D12_GPU_VIRTUAL_ADDRESS xs_va_to_host_cbv_descriptor(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
         UINT64 byte_size, UINT32 *va_generation, struct xs_resource **resource);
-D3D12_GPU_VIRTUAL_ADDRESS xs_stage_cpu_bytes(struct xs_device *dev, const void *src, UINT64 byte_size);
+ID3D12Resource *xs_stage_cpu_bytes(struct xs_cmd_list *cl, const void *src, UINT size, UINT *offset);
 #define XS_PLACED_TEXTURES_PER_SUBMIT 4096u
 struct xs_dirty_tex_item
 {

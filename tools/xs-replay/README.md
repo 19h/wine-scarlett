@@ -127,6 +127,17 @@ uses the same inputs and forces counted creation to fail after the ordinary
 bind. Neither mode submits captured shader work. Use an isolated software
 Vulkan runner for these fixtures on a desktop host.
 
+## Transient upload lifetime
+
+Run `xs-native-srv-parity.exe --snapshot-pressure` and
+`xs-native-srv-parity.exe --snapshot-fence` with the matching XS build and
+the default submit-time snapshot refresh. The first case limits the logical
+ring to one root CBV per quarter and records a fifth binding before submit.
+The second forces a wrap while the next quarter has an incomplete fence.
+Both change the guest words after Close and check the recorded GPU addresses
+by reading back copies after queue completion. The fence case also checks
+that a busy quarter did not advance its generation.
+
 ## Raw resource sweep under memory pressure
 
 Build `raw-sweep-parity.c` with the matching private header. Set

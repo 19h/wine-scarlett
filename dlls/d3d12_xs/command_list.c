@@ -84,13 +84,9 @@ static void cl_sync_gpu_buf_write(struct xs_cmd_list *cl, struct xs_resource *re
         memcpy(res->uav_buf_shadow + off, data, (SIZE_T)size_bytes);
     if (size_bytes <= 16ull * 1024 * 1024)
     {
-        D3D12_GPU_VIRTUAL_ADDRESS tva = xs_stage_cpu_bytes(cl->dev, data, size_bytes);
-        if (cl->dev->transient_buf && tva >= cl->dev->transient_gpu_va
-                && tva + size_bytes <= cl->dev->transient_gpu_va + cl->dev->transient_size)
-        {
-            ID3D12GraphicsCommandList6_CopyBufferRegion(cl->host_cl,
-                    res->host_res, off, cl->dev->transient_buf, tva - cl->dev->transient_gpu_va, size_bytes);
-        }
+        UINT offset;
+        ID3D12Resource *src = xs_stage_cpu_bytes(cl, data, size_bytes, &offset);
+        if (src) ID3D12GraphicsCommandList6_CopyBufferRegion(cl->host_cl, res->host_res, off, src, offset, size_bytes);
     }
 }
 
@@ -5059,11 +5055,10 @@ static void WINAPI xs_cl_ResolveQueryData(struct xs_cmd_list *cl, struct xs_quer
         while (done < bytes)
         {
             UINT64 n = bytes - done < sizeof(vals) ? bytes - done : sizeof(vals);
-            D3D12_GPU_VIRTUAL_ADDRESS tva = xs_stage_cpu_bytes(cl->dev, vals, n);
-            if (!cl->dev->transient_buf || tva < cl->dev->transient_gpu_va
-                    || tva + n > cl->dev->transient_gpu_va + cl->dev->transient_size) break;
-            ID3D12GraphicsCommandList6_CopyBufferRegion(cl->host_cl, dst->host_res, off + done, cl->dev->transient_buf,
-                    tva - cl->dev->transient_gpu_va, n);
+            UINT offset;
+            ID3D12Resource *src = xs_stage_cpu_bytes(cl, vals, n, &offset);
+            if (!src) break;
+            ID3D12GraphicsCommandList6_CopyBufferRegion(cl->host_cl, dst->host_res, off + done, src, offset, n);
             done += n;
         }
     }

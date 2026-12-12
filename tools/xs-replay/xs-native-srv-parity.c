@@ -1,6 +1,7 @@
 /* Exercise inline native SRVs through the XS root table path.
  * The --paged case requires the host root-signature deserializer. */
 #include "d3d12_xs_private.h"
+#include "winternl.h"
 #include "ntstatus.h"
 #include "wine/gameos_memory.h"
 
@@ -50,14 +51,20 @@ struct table_worker
     HANDLE start;
 };
 
+static void WINAPI bind_and_consume(void *list, UINT index, D3D12_GPU_DESCRIPTOR_HANDLE table)
+{
+    METHOD(list, 35, set_table_fn)(list, index, table);
+    /* XS resolves a deferred table when the root state is consumed. */
+    METHOD(list, 14, void (WINAPI *)(void *, UINT, UINT, UINT))(list, 0, 1, 1);
+}
+
 static DWORD WINAPI bind_tables(void *arg)
 {
     struct table_worker *worker = arg;
-    set_table_fn set_table = METHOD(worker->list, 35, set_table_fn);
     unsigned int i;
 
     if (WaitForSingleObject(worker->start, 5000) != WAIT_OBJECT_0) return 1;
-    for (i = 0; i < PASSES; ++i) set_table(worker->list, 0, worker->table);
+    for (i = 0; i < PASSES; ++i) bind_and_consume(worker->list, 0, worker->table);
     return 0;
 }
 
@@ -531,6 +538,97 @@ static int submit_descriptor_list(struct xs_cmd_queue *queue, struct xs_cmd_list
     return 0;
 }
 
+static int snapshot_pressure(HMODULE dll, struct xs_cmd_list *list, serialize_fn serialize, bool pending)
+{
+    const D3D12_ROOT_PARAMETER param = {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV};
+    const D3D12_ROOT_SIGNATURE_DESC layout = {1, &param};
+    const D3D12_COMMAND_QUEUE_DESC queue_desc = {D3D12_COMMAND_LIST_TYPE_DIRECT};
+    const D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
+    const UINT count = pending ? 2 : 5, stride = 65536;
+    D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = count * sizeof(UINT32),
+            .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+            .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    struct xs_device *device = list->dev;
+    struct xs_cmd_queue *queue;
+    ID3D12Resource *readback;
+    ID3D12Fence *fence;
+    ID3DBlob *blob;
+    HANDLE done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    BYTE *data = VirtualAlloc(NULL, count * stride, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    UINT32 i, gen = 0, *values;
+    void *root;
+
+    EXPECT(data && done);
+    CHECK(serialize(&layout, D3D_ROOT_SIGNATURE_VERSION_1, &blob, NULL));
+    CHECK(METHOD(device, 16, root_fn)(device, 0, ID3D10Blob_GetBufferPointer(blob),
+            ID3D10Blob_GetBufferSize(blob), GUID_EXPORT(IID_ID3D12RootSignature), &root));
+    ID3D10Blob_Release(blob);
+    METHOD(list, 33, set_root_fn)(list, root);
+    CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
+    CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
+    CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &heap, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+            NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&readback));
+    for (i = 0; i < count; ++i)
+    {
+        ID3D12Resource *src = NULL;
+        UINT64 va, off;
+
+        *(UINT32 *)(data + i * stride) = i + 1;
+        METHOD(list, 41, void (WINAPI *)(void *, UINT, UINT64))(list, 0, (UINT_PTR)(data + i * stride));
+        va = list->cmp_root_val[0];
+        EXPECT(va && device->transient_buf && device->transient_fence);
+        if (!i)
+        {
+            /* Leave room for just one full CBV per quarter. Alternatively
+             * force a wrap with an outstanding submission in quarter zero. */
+            gen = device->transient_q_gen[0];
+            if (pending)
+            {
+                device->transient_q_fence[0] = ++device->transient_fence_seq;
+                device->transient_head = device->transient_size - 256;
+            }
+            else device->transient_size = 8 * stride;
+        }
+        off = va - device->transient_gpu_va;
+        if (i + 1 < count)
+        {
+            EXPECT(off < device->transient_size && off / (device->transient_size / 4) == i);
+            src = device->transient_buf;
+        }
+        else
+        {
+            struct xs_indirect_upload *page;
+            if (pending)
+            {
+                CHECK(ID3D12Fence_Signal(device->transient_fence, device->transient_fence_seq));
+                EXPECT(device->transient_q_gen[0] == gen);
+            }
+            for (page = list->alloc->indirect_uploads; page; page = page->next)
+                if (va - page->va < page->size)
+                {
+                    off = va - page->va;
+                    src = page->resource;
+                    break;
+                }
+            EXPECT(src);
+        }
+        ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, i * sizeof(UINT32), src, off, sizeof(UINT32));
+    }
+    CHECK(METHOD(list, 9, close_fn)(list));
+    for (i = 0; i < count; ++i) *(UINT32 *)(data + i * stride) = 0xace00000 + i;
+    if (submit_descriptor_list(queue, list, fence, done, 1)) return 2;
+    CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&values));
+    for (i = 0; i < count; ++i) EXPECT(values[i] == 0xace00000 + i);
+    ID3D12Resource_Unmap(readback, 0, NULL);
+    ID3D12Resource_Release(readback);
+    ID3D12Fence_Release(fence);
+    IUnknown_Release((IUnknown *)queue);
+    CloseHandle(done);
+    EXPECT(VirtualFree(data, 0, MEM_RELEASE));
+    printf("%u root snapshots retained and refreshed across %s\n", count, pending ? "pending fence" : "ring pressure");
+    return 0;
+}
+
 static int read_mirror_ranges(HMODULE dll, struct xs_cmd_list *list, const struct xs_desc_entry *entries, UINT32 count)
 {
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {D3D12_COMMAND_LIST_TYPE_DIRECT};
@@ -918,6 +1016,8 @@ static int sparse_inline_tables(HMODULE dll, struct xs_cmd_list *list, struct xs
 int main(int argc, char **argv)
 {
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
+    const bool snapshot_fence = argc == 2 && !strcmp(argv[1], "--snapshot-fence");
+    const bool snapshots = snapshot_fence || (argc == 2 && !strcmp(argv[1], "--snapshot-pressure"));
     const bool live_contended = argc == 2 && !strcmp(argv[1], "--contended-live");
     const bool mirror_contended = argc == 2 && !strcmp(argv[1], "--contended-mirrors");
     const bool layout_boundary_timing = argc == 2 && !strcmp(argv[1], "--layout-boundary-timing");
@@ -1004,7 +1104,7 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "--read-layout-batch-timing")) return read_layout_batch_timing();
     if (argc == 2 && !strcmp(argv[1], "--read-layout-pair")) return read_layout_pair(false);
     if (argc == 2 && !strcmp(argv[1], "--read-layout-write-timing")) return read_layout_pair(true);
-    EXPECT((argc == 1 || benchmark || contended || paged || layout_boundary || sparse_tables || submit_layout)
+    EXPECT((argc == 1 || benchmark || contended || paged || layout_boundary || sparse_tables || submit_layout || snapshots)
             && dll && QueryPerformanceFrequency(&frequency));
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
@@ -1016,13 +1116,14 @@ int main(int argc, char **argv)
     EXPECT(!paged || heap->ring_pt);
     entries = heap->entries + base;
     EXPECT((serialize = (serialize_fn)GetProcAddress(GetModuleHandleA("wined3d.dll"), "vkd3d_serialize_root_signature")));
+    if (snapshots) return snapshot_pressure(dll, list, serialize, snapshot_fence);
     CHECK(serialize(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, NULL));
     CHECK(METHOD(device, 16, root_fn)(device, 0, ID3D10Blob_GetBufferPointer(blob), ID3D10Blob_GetBufferSize(blob),
             GUID_EXPORT(IID_ID3D12RootSignature), &root));
     ID3D10Blob_Release(blob);
     METHOD(list, 32, set_heaps_fn)(list, 1, (void *const *)&heap);
     METHOD(list, 33, set_root_fn)(list, root);
-    set_table = METHOD(list, 35, set_table_fn);
+    set_table = bind_and_consume;
     table.ptr = (UINT_PTR)(heap->shadow_cpu + (SIZE_T)base * heap->xbox_inc);
     next_table.ptr = table.ptr + slots * heap->xbox_inc;
 
@@ -1159,8 +1260,8 @@ int main(int argc, char **argv)
         set_table(list, 0, table);
         if (read_mirror_ranges(dll, list, entries, mirror_ranges)) return 2;
 
-        /* Warm the table again in one recording. Protection changes and
-         * a ring wrap must invalidate reuse even without guest slot writes. */
+        /* A protection change invalidates the view. A wrap around pinned
+         * pages must preserve both the address and the original note. */
         CHECK(ID3D12CommandAllocator_Reset(((struct xs_cmd_alloc *)allocator)->host_alloc));
         CHECK(METHOD(list, 10, reset_fn)(list, allocator, NULL));
         METHOD(list, 32, set_heaps_fn)(list, 1, (void *const *)&heap);
@@ -1182,10 +1283,11 @@ int main(int argc, char **argv)
         set_table(list, 0, next_table);
         EXPECT(device->transient_q_gen[0] != old_generation);
         set_table(list, 0, table);
-        EXPECT(entries[0].staged_host_va != host_va);
+        EXPECT(entries[0].staged_host_va == host_va);
         EXPECT(list->sref_count == mirror_ranges + 1);
-        for (i = 0; i < list->sref_count; ++i)
-            EXPECT(list->sref[i].q_gen == device->transient_q_gen[0]);
+        EXPECT(list->sref[0].q_gen == old_generation);
+        EXPECT(list->sref[mirror_ranges].q_gen == device->transient_q_gen[0]);
+        EXPECT(entries[slots].staged_host_va != host_va);
         CHECK(METHOD(list, 9, close_fn)(list));
         puts("same-list binds followed a protection change and a ring wrap from another table");
     }

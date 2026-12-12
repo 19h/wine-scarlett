@@ -121,6 +121,7 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
     const bool alpha_planes = !strcmp(mode, "--linear-planes-alpha");
     const bool mip_updates = !strcmp(mode, "--resident-mips");
     const bool stream = !strcmp(mode, "--stream-recheck");
+    const bool tail = !strcmp(mode, "--raw-tail");
     const bool eager_slot = !strcmp(mode, "--raw-upload-slot-eager");
     const bool busy_slot = eager_slot || !strcmp(mode, "--raw-upload-slot");
     const bool raw_bands = busy_slot || !strncmp(mode, "--raw-band-", 11);
@@ -134,7 +135,7 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
     const bool burst = !strcmp(mode, "--raw-upload-burst") || !strcmp(mode, "--raw-band-burst");
     const bool raw_partial = raw_bands || burst || !strcmp(mode, "--raw-mip-updates")
             || !strcmp(mode, "--raw-xor-updates") || large_mip_rewrite;
-    const bool raw = raw_partial || large_raw || !strcmp(mode, "--raw-all-mips");
+    const bool raw = raw_partial || large_raw || tail || !strcmp(mode, "--raw-all-mips");
     const bool small_mips = !strcmp(mode, "--small-mips");
     const bool mixed_states = !strcmp(mode, "--mixed-mips");
     const bool large = large_raw || !strncmp(mode, "--large-", 8);
@@ -150,9 +151,9 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
     const D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1 };
     const D3D12_RESOURCE_DESC guest = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             .Width = linear_planes ? (half_planes ? 960 : 1920 - alpha_planes)
-                    : compressed ? (large ? 4093 : 509) : large ? 2047 : small_mips ? 63 : 511,
+                    : compressed ? (large ? 4093 : 509) : large ? 2047 : small_mips ? 63 : tail ? 127 : 511,
             .Height = linear_planes ? (half_planes ? 544 : 1088 - alpha_planes)
-                    : compressed ? (large ? 2051 : 1027) : large ? 1031 : small_mips ? 33 : 257,
+                    : compressed ? (large ? 2051 : 1027) : large ? 1031 : small_mips ? 33 : tail ? 65 : 257,
             .DepthOrArraySize = (mip_updates || raw) && !busy_slot ? SLICES : 1,
             .MipLevels = linear_planes || busy_slot ? 1 : MIPS,
             .Format = linear_planes ? (alpha_planes ? DXGI_FORMAT_A8_UNORM : DXGI_FORMAT_R8_UNORM)
@@ -190,6 +191,8 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
     CHECK(METHOD(device, 36, fence_fn)(device, 0, D3D12_FENCE_FLAG_NONE, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
     CHECK(((create_comp_fn)GetProcAddress(xg, "XGCreateTextureComputer"))(&guest, &computer));
     CHECK(METHOD(computer, 2, layout_fn)(computer, &layout));
+    if (tail && (!layout.Plane[0].MipLayout[MIPS - 2].IsMipTail || layout.Plane[0].MipLayout[0].IsMipTail))
+        return 8;
     guest_size = (layout.SizeBytes + 65535) & ~65535ull;
     host.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     ID3D12Device2_GetCopyableFootprints(device->host_dev, &host, 0, sub_count, 0, footprints, rows, row_size, &size);
@@ -342,6 +345,7 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
                     continue;
                 }
                 if ((mip_updates || raw_partial) && pass && sub % MIPS != (raw_bands || large_mip_rewrite ? 0 : 1)) continue;
+                if (tail && pass && sub % MIPS != (pass & 1 ? MIPS - 1 : 0)) continue;
                 if (raw_bands && pass)
                 {
                     UINT64 offset;
@@ -395,6 +399,13 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
         }
         if (linear_planes && pass < PASSES && (device->upload_tex_bytes == bytes_before) != (static_planes && pass))
             return 7;
+        if (tail && timed && !(pass & 1) && device->upload_tex_bytes - bytes_before
+                != texture_count * SLICES * ((rows[0] - 1) * footprints[0].Footprint.RowPitch + row_size[0]))
+        {
+            fprintf(stderr, "Pass %u staged %I64u bytes for a base-level rewrite.\n", pass,
+                    device->upload_tex_bytes - bytes_before);
+            return 9;
+        }
         if (burst && pass < PASSES && (pass + 1) % list_count) continue;
         CHECK(METHOD(queue, 16, signal_fn)(queue, fence, pass + 2));
         CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass + 2, finished));
@@ -406,7 +417,7 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
         }
 check_output:
         if (mip_updates && !pass) queue->detile_failed_recording = false;
-        if (!linear_planes && !burst && !small_band_span && !shifting_bands && !busy_slot && !stream && pass < PASSES - 1) continue;
+        if (!linear_planes && !burst && !small_band_span && !shifting_bands && !busy_slot && !stream && !tail && pass < PASSES - 1) continue;
         first_check = pass < PASSES ? pass + 1 - list_count : pass;
         for (check = first_check; check <= pass; ++check)
         {
@@ -490,7 +501,7 @@ int main(int argc, char **argv)
 
     if (!dll || !xg || !finished) return 2;
     if (argc == 2 && (!strncmp(argv[1], "--linear-planes", 15) || !strcmp(argv[1], "--batch")
-            || !strcmp(argv[1], "--resident-mips") || !strcmp(argv[1], "--small-mips")
+            || !strcmp(argv[1], "--resident-mips") || !strcmp(argv[1], "--small-mips") || !strcmp(argv[1], "--raw-tail")
             || !strcmp(argv[1], "--raw-mip-updates") || !strcmp(argv[1], "--raw-xor-updates") || !strcmp(argv[1], "--raw-all-mips")
             || !strcmp(argv[1], "--raw-upload-burst") || !strcmp(argv[1], "--raw-band-updates")
             || !strcmp(argv[1], "--raw-upload-slot") || !strcmp(argv[1], "--raw-upload-slot-eager")

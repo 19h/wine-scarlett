@@ -4386,10 +4386,14 @@ static bool is_mem_all_zero(const void *ptr, UINT64 len)
 
 #define XS_RAW_HASH_BUCKETS 65536u
 
-static UINT32 xs_raw_va_hash(UINT64 va)
+/* Exact mirrors can share a page, or even a base address with different
+ * widths. Both lookups require the full VA and the guest width to match.
+ * Overlap queries use raw_range_index independently. */
+static UINT32 xs_raw_view_hash(UINT64 va, UINT64 width)
 {
-    UINT64 x = va >> 12;
-    x ^= x >> 17;
+    UINT64 x = va ^ (width * 0x9e3779b97f4a7c15ull);
+
+    x ^= x >> 30;
     x *= 0xbf58476d1ce4e5b9ull;
     return (UINT32)(x ^ (x >> 31)) & (XS_RAW_HASH_BUCKETS - 1u);
 }
@@ -13850,7 +13854,7 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
     D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
     struct xs_resource *r = NULL;
     struct xs_resource *exact[32];
-    UINT32 i, n_exact;
+    UINT32 i, n_exact, bucket;
     HRESULT hr;
 
     if (!dev || !va || !rdesc)
@@ -13869,6 +13873,7 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
     norm.SampleDesc.Quality = rdesc->SampleDesc.Quality;
     norm.Layout           = rdesc->Layout;
     norm.Flags            = rdesc->Flags;
+    bucket = xs_raw_view_hash(va, norm.Width);
 
     /* Fast lockless/shared-lock lookup when no non-raw placed texture aliases this VA:
      * ~99% of streamed raw texture hits avoid dev->lock completely! */
@@ -13879,7 +13884,7 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
         AcquireSRWLockShared(&dev->raw_va_lock);
         if (dev->raw_va_buckets)
         {
-            for (cand = dev->raw_va_buckets[xs_raw_va_hash(va)]; cand; cand = cand->raw_hash_next)
+            for (cand = dev->raw_va_buckets[bucket]; cand; cand = cand->raw_hash_next)
             {
                 if (cand->xbox_va != va || !!cand->sparse != sparse_srv || cand->static_upload_window != upload_window) continue;
                 if (cand->host_base_mip > req_base_mip) continue;
@@ -13955,7 +13960,7 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
     if (dev->raw_va_buckets)
     {
         struct xs_resource *cand;
-        for (cand = dev->raw_va_buckets[xs_raw_va_hash(va)]; cand; cand = cand->raw_hash_next)
+        for (cand = dev->raw_va_buckets[bucket]; cand; cand = cand->raw_hash_next)
         {
             if (cand->xbox_va != va || !!cand->sparse != sparse_srv || cand->static_upload_window != upload_window) continue;
             if (cand->host_base_mip > req_base_mip) continue;
@@ -14144,12 +14149,11 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
         dev->raw_tex_sysmem_bytes += r->raw_host_bytes;
     if (dev->raw_va_buckets)
     {
-        UINT32 h = xs_raw_va_hash(va);
         AcquireSRWLockExclusive(&dev->raw_va_lock);
-        r->raw_hash_next = dev->raw_va_buckets[h];
-        r->raw_hash_prev = &dev->raw_va_buckets[h];
+        r->raw_hash_next = dev->raw_va_buckets[bucket];
+        r->raw_hash_prev = &dev->raw_va_buckets[bucket];
         if (r->raw_hash_next) r->raw_hash_next->raw_hash_prev = &r->raw_hash_next;
-        dev->raw_va_buckets[h] = r;
+        dev->raw_va_buckets[bucket] = r;
         ReleaseSRWLockExclusive(&dev->raw_va_lock);
     }
     if (!dev->raw_va_min || va < dev->raw_va_min) dev->raw_va_min = va;

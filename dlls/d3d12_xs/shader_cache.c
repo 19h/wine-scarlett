@@ -27,7 +27,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12_xs);
 
-#define SHADER_CACHE_VERSION 0x58534398u /* Preserve direct sampler slots through uniform waterfalls. */
+#define SHADER_CACHE_VERSION 0x58534399u /* Guard single-entry compute regions spanning loops. */
 #define MEM_CACHE_BUCKETS    1024u
 #define CACHE_DIR_CHARS (MAX_PATH - (ARRAY_SIZE(L"\\00000000000000000000000000000000.spv") - 1))
 

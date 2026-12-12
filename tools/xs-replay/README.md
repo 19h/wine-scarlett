@@ -657,7 +657,9 @@ Use `--raw-tail` with CPU detiling to alternate writes to the base level
 and the last mip of each array slice. Several levels share a single tiled
 source span. The fixture checks every row on every pass and verifies that
 a base-only rewrite stages just the base level after warmup. Build both
-`xg_xs` and `d3d12_xs` from the tree under test.
+`xg_xs` and `d3d12_xs` from the tree under test. Use `--raw-tail-batch`
+to repeat this check with 128 arrays. The 1,280 subresources cross both
+CPU packing and host copy batch boundaries, including a split within an array.
 
 Use `--stream-recheck` to alternate stream notifications and ordinary
 uploads on a five-mip tiled texture. A notification changes a texel outside

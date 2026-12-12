@@ -10257,7 +10257,7 @@ struct xs_texture_upload_status
 
 #define XS_TEXTURE_MAX_BANDS 16u
 #define XS_TEXTURE_SNAPSHOT_LIMIT (2u << 20)
-#define XS_TEXTURE_PACK_BATCH_SIZE (4 * VKD3D_TEXTURE_UPLOAD_BATCH_SIZE)
+#define XS_TEXTURE_PACK_BATCH_SIZE (12 * VKD3D_TEXTURE_UPLOAD_BATCH_SIZE)
 
 struct xs_texture_band_history
 {
@@ -10342,6 +10342,7 @@ struct xs_texture_upload_batch
     xg_copy_texture_band_fn copy_band;
     xg_copy_texture_rows_fn copy_rows;
     struct xs_texture_upload *jobs;
+    struct xs_texture_pack_task *tasks;
     ID3D12Resource *detile_scratch;
     UINT64 cpu_bytes, detile_bytes;
     UINT32 count, capacity;
@@ -10354,6 +10355,14 @@ struct xs_texture_pack_task
     UINT32 first_row, end_row;
 };
 C_ASSERT(XS_TEXTURE_PACK_BATCH_SIZE <= UINT16_MAX);
+
+/* One CPU worker join can cover many ordered host copy batches. Keep
+ * the row tasks with their jobs so only the small fallback uses the stack. */
+struct xs_texture_upload_storage
+{
+    struct xs_texture_upload jobs[XS_TEXTURE_PACK_BATCH_SIZE];
+    struct xs_texture_pack_task tasks[XS_TEXTURE_PACK_BATCH_SIZE * XS_TEXTURE_PACK_WORKERS];
+};
 
 struct xs_texture_pack
 {
@@ -10882,8 +10891,7 @@ static UINT32 xs_record_texture_uploads(struct xs_device *dev, struct xs_texture
 
 static bool xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_upload_batch *batch)
 {
-    struct xs_texture_pack_task tasks[XS_TEXTURE_PACK_BATCH_SIZE * XS_TEXTURE_PACK_WORKERS];
-    struct xs_texture_pack pack = {.dev = dev, .jobs = batch->jobs, .tasks = tasks, .copy_span = batch->copy_span,
+    struct xs_texture_pack pack = {.dev = dev, .jobs = batch->jobs, .tasks = batch->tasks, .copy_span = batch->copy_span,
             .get_bands = batch->get_bands, .copy_band = batch->copy_band, .reserve_lock = SRWLOCK_INIT,
             .check_only = batch->check_only};
     D3D12_RESOURCE_BARRIER scratch = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
@@ -11022,8 +11030,11 @@ static bool xs_process_placed_textures(struct xs_upload_recording *upload,
     struct xs_device *dev = q->dev;
     struct xs_texture_upload_status stack_status[256] = {0}, *status = stack_status;
     struct xs_texture_upload inline_jobs[VKD3D_TEXTURE_UPLOAD_BATCH_SIZE];
+    struct xs_texture_pack_task inline_tasks[VKD3D_TEXTURE_UPLOAD_BATCH_SIZE * XS_TEXTURE_PACK_WORKERS];
     struct xs_texture_upload_batch batch = {.upload = upload, .list = upload->list, .jobs = inline_jobs,
-            .capacity = ARRAY_SIZE(inline_jobs), .check_only = check_only};
+            .tasks = inline_tasks, .capacity = ARRAY_SIZE(inline_jobs), .check_only = check_only};
+    struct xs_texture_upload_storage *storage = dev->texture_upload_storage;
+    bool grow = !storage;
     static xs_copy_texture_uploads_fn copy_uploads;
     static xs_copy_texture_upload_rows_fn copy_upload_rows;
     static xs_copy_texture_span_fn copy_span;
@@ -11035,6 +11046,13 @@ static bool xs_process_placed_textures(struct xs_upload_recording *upload,
     BOOL pending;
     UINT32 ti;
     ULONGLONG now_ms;
+
+    if (storage)
+    {
+        batch.jobs = storage->jobs;
+        batch.tasks = storage->tasks;
+        batch.capacity = ARRAY_SIZE(storage->jobs);
+    }
 
     if (count > ARRAY_SIZE(stack_status)
             && !(status = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)count * sizeof(*status))))
@@ -11173,17 +11191,18 @@ static bool xs_process_placed_textures(struct xs_upload_recording *upload,
                 status[ti].started = true;
             }
 
-            /* CPU packing can overlap work across several host copy batches. */
-            if (batch.count == batch.capacity && batch.jobs == inline_jobs)
+            /* Grow only on overflow. A failed allocation leaves both
+             * inline arrays usable for the remainder of this upload. */
+            if (batch.count == batch.capacity && grow)
             {
-                if (!dev->texture_upload_jobs)
-                    dev->texture_upload_jobs = HeapAlloc(GetProcessHeap(), 0,
-                            XS_TEXTURE_PACK_BATCH_SIZE * sizeof(*dev->texture_upload_jobs));
-                if (dev->texture_upload_jobs)
+                grow = false;
+                if ((storage = HeapAlloc(GetProcessHeap(), 0, sizeof(*storage))))
                 {
-                    memcpy(dev->texture_upload_jobs, inline_jobs, sizeof(inline_jobs));
-                    batch.jobs = dev->texture_upload_jobs;
-                    batch.capacity = XS_TEXTURE_PACK_BATCH_SIZE;
+                    dev->texture_upload_storage = storage;
+                    memcpy(storage->jobs, inline_jobs, sizeof(inline_jobs));
+                    batch.jobs = storage->jobs;
+                    batch.tasks = storage->tasks;
+                    batch.capacity = ARRAY_SIZE(storage->jobs);
                 }
             }
             if (batch.count == batch.capacity && !xs_flush_texture_uploads(dev, &batch)) goto retry;

@@ -1172,7 +1172,7 @@ struct xs_device
     ID3D12PipelineState *linear_upload_pso;
     bool linear_upload_attempted;
     struct xs_texture_snapshot texture_upload_snapshots[XS_TEXTURE_PACK_WORKERS]; /* reused under upload_lock */
-    struct xs_texture_upload *texture_upload_jobs; /* reused under upload_lock */
+    struct xs_texture_upload_storage *texture_upload_storage; /* reused under upload_lock */
     ID3D12RootSignature *indirect_two_source_rs;
     ID3D12PipelineState *indirect_two_source_pso;
     bool placed_watch_snapshot_active; /* dev->lock, at most one upload scan */

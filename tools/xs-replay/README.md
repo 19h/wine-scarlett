@@ -127,6 +127,22 @@ uses the same inputs and forces counted creation to fail after the ordinary
 bind. Neither mode submits captured shader work. Use an isolated software
 Vulkan runner for these fixtures on a desktop host.
 
+## Raw resource sweep under memory pressure
+
+Build `raw-sweep-parity.c` with the matching private header. Set
+`XS_TEST_SWEEP_BACKLOG=1 XS_VRAM_BUDGET_MB=256 XS_RAW_IDLE_MS=2000 XS_RAW_SWEEP_MS=1000`
+and run once each with `XS_RAW_SWEEP_ASYNC=0` and `=1`. The two-slot heap
+exercises 4,353 raw views without a large native descriptor set. A single
+scan confirms the idle set after the first observation. Three presents
+drain it while retaining both views reused after the first batch and the
+original live binding. Add `XS_TEST_SWEEP_STOP=1` to exit with a pending batch.
+
+Under pressure each present examines at most 2,560 previously confirmed
+candidates and removes at most 2,048 copies. The next present rechecks the
+remaining candidates against current ownership, generation and age. The
+host retirement fence and grace period still apply. The `RAW_SWEEP` line
+reports the completed scan and cumulative application time across batches.
+
 ## GameInput evdev regression test
 
 The Linux fixture links the built Unix backend with simulated device I/O.

@@ -2294,6 +2294,7 @@ struct xs_dirty_tex_item
 {
     struct xs_resource *res;
     UINT64              csum;
+    UINT64              full_checksum; /* zero unless verified for this upload */
     UINT64              readable_mask;
     UINT32              readable_count;
     bool                whole_readable;

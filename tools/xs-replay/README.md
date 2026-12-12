@@ -602,6 +602,13 @@ expect GPU detiling. Use `--resident-mips` to update mip one in both slices
 of 16 texture arrays while mip zero is inaccessible. The fixture checks
 all ten subresources per texture across loss and restoration of CPU access.
 
+Use `--stream-recheck` to alternate stream notifications and ordinary
+uploads on a five-mip tiled texture. A notification changes a texel outside
+the sampled bytes, an ordinary upload restores it, and a second notification
+repeats the change. The fenced readback must reflect each update. A subsequent
+all-zero mapping must preserve the previous image until data arrives.
+The test also checks every mip after losing and restoring CPU access.
+
 ```sh
 x86_64-w64-mingw32-gcc -O2 -I dlls/d3d12_xs -I "$wine_build/include" \
     -I include -I libs/vkd3d/include/vulkan \

@@ -10568,7 +10568,7 @@ static bool xs_pack_texture_bands(struct xs_texture_pack *pack, struct xs_textur
     }
 
     /* Keep capture history for the large-mip path, where a second hash of
-     * a band is more expensive and the worker retains its scratch space. */
+     * a band is more expensive. */
     if (!job->try_delta) job->changed_bands = changed;
     job->partial = changed != all_bands;
     job->bytes = 0;
@@ -10711,32 +10711,24 @@ static void xs_pack_texture_mips(struct xs_texture_pack *pack, struct xs_texture
 static void CALLBACK xs_detile_uploads(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
 {
     struct xs_texture_pack *pack = context;
-    struct xs_texture_snapshot temporary = {0}, *large = NULL;
+    struct xs_texture_snapshot *snapshot;
     UINT32 i;
 
+    /* Each callback owns one scratch slot until the batch joins. Only
+     * the detiled upload, never the scratch bytes, outlives a task. */
+    snapshot = &pack->dev->texture_upload_snapshots[InterlockedIncrement(&pack->next_worker) - 1];
     while ((i = InterlockedIncrement(&pack->next) - 1) < pack->count)
     {
         const struct xs_texture_pack_task *task = &pack->tasks[i];
         struct xs_texture_upload *job = &pack->jobs[task->job];
 
         if (task->mip_count)
-            xs_pack_texture_mips(pack, job, task->mip_count, &temporary);
+            xs_pack_texture_mips(pack, job, task->mip_count, snapshot);
         else if (!task->end_row)
-        {
-            struct xs_texture_snapshot *snapshot = &temporary;
-
-            if (!pack->check_only && job->try_bands && !job->try_delta)
-            {
-                /* Each worker borrows one slot until the batch joins. */
-                if (!large) large = &pack->dev->texture_upload_snapshots[InterlockedIncrement(&pack->next_worker) - 1];
-                snapshot = large;
-            }
             job->copied = xs_pack_texture(pack, job, snapshot);
-        }
         else if (!xs_pack_texture_rows(pack->copy_rows, job, task->first_row, task->end_row))
             InterlockedExchange(&job->rows_failed, 1);
     }
-    if (temporary.data) HeapFree(GetProcessHeap(), 0, temporary.data);
 }
 
 static void xs_texture_upload_target(struct xs_texture_upload_batch *batch, struct xs_resource *res)

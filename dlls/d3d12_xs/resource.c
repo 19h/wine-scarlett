@@ -4834,7 +4834,9 @@ static bool xs_texture_scan_contents(const struct xs_resource *res, UINT32 start
     return complete;
 }
 
-static bool xs_texture_scan_full_checksum(const struct xs_resource *res, UINT32 start_sub, UINT64 readable_prefix,
+/* A changed sample already requires packing. In that case only reject
+ * unpopulated pages, without hashing the entire mip chain a second time. */
+static bool xs_texture_check_stream(const struct xs_resource *res, UINT32 start_sub,
         bool whole_readable, UINT64 readable_mask, UINT64 *full_out, bool *all_zero_out)
 {
     UINT64 previous_offset = 0, previous_size = 0, csum = XS_TEXTURE_CHECKSUM_SEED;
@@ -4859,6 +4861,11 @@ static bool xs_texture_scan_full_checksum(const struct xs_resource *res, UINT32 
             previous_size = size;
             src = (const BYTE *)res->cpu_ptr + offset;
             if (all_zero && !is_mem_all_zero(src, size)) all_zero = false;
+            if (!full_out)
+            {
+                if (!all_zero) break;
+                continue;
+            }
             if (!xs_linear_checksum(NULL, src, size, &span_csum))
             {
                 complete = false;
@@ -4874,7 +4881,7 @@ static bool xs_texture_scan_full_checksum(const struct xs_resource *res, UINT32 
     __ENDTRY
     if (complete)
     {
-        *full_out = csum;
+        if (full_out) *full_out = csum;
         *all_zero_out = all_zero;
     }
     return complete;
@@ -4887,7 +4894,7 @@ static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG 
     bool whole_readable, defer_checksum = false, stream_recheck = false;
     UINT64 readable_mask = 0;
     UINT32 readable_count = 0;
-    UINT64 combined_csum = XS_TEXTURE_CHECKSUM_SEED, upload_probe = 0;
+    UINT64 combined_csum = XS_TEXTURE_CHECKSUM_SEED, upload_probe = 0, full_csum = 0;
     UINT64 readable_prefix = 0;
     UINT32 sub;
 
@@ -4982,9 +4989,8 @@ static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG 
     {
         if (stream_recheck && res->is_tiled)
         {
-            UINT64 full_csum = 0;
             bool all_zero = false;
-            if (!xs_texture_scan_full_checksum(res, start_sub, readable_prefix, whole_readable,
+            if (!xs_texture_check_stream(res, start_sub, whole_readable,
                     readable_mask, &full_csum, &all_zero))
                 return;
             if (all_zero && res->last_upload_checksum != 0)
@@ -4992,12 +4998,11 @@ static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG 
                 res->last_scan_ms = now_ms;
                 return;
             }
-            if (full_csum == res->last_full_checksum)
+            if (full_csum && full_csum == res->last_full_checksum)
             {
                 res->last_scan_ms = now_ms;
                 return;
             }
-            res->last_full_checksum = full_csum;
         }
         else
         {
@@ -5008,17 +5013,14 @@ static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG 
     else if (stream_recheck && res->last_upload_checksum != 0)
     {
         /* Guard against re-uploading freshly zeroed/unpopulated pages over a live texture. */
-        UINT64 full_csum = 0;
         bool all_zero = false;
-        if (!xs_texture_scan_full_checksum(res, start_sub, readable_prefix, whole_readable,
-                readable_mask, &full_csum, &all_zero))
+        if (!xs_texture_check_stream(res, start_sub, whole_readable, readable_mask, NULL, &all_zero))
             return;
         if (all_zero)
         {
             res->last_scan_ms = now_ms;
             return;
         }
-        res->last_full_checksum = full_csum;
     }
 
     /* Never upload all-zero CPU memory over GPU-written UAV textures (checked ONLY when dirty/changed!) */
@@ -5040,6 +5042,7 @@ static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG 
         if (!any_nonzero)
         {
             res->last_upload_checksum = combined_csum;
+            res->last_full_checksum = 0;
             res->uploaded_subres_mask = readable_mask;
             res->uploaded_subres_count = readable_count;
             __atomic_store_n(&res->cpu_dirty, false, __ATOMIC_RELAXED);
@@ -5059,6 +5062,7 @@ static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG 
     if (!xs_try_addref_locked(&res->hdr)) return;
     out_texs[*n_dirty].res = res;
     out_texs[*n_dirty].csum = combined_csum;
+    out_texs[*n_dirty].full_checksum = full_csum;
     out_texs[*n_dirty].readable_mask = readable_mask;
     out_texs[*n_dirty].readable_count = readable_count;
     out_texs[*n_dirty].whole_readable = whole_readable;
@@ -11133,6 +11137,9 @@ static bool xs_process_placed_textures(struct xs_upload_recording *upload,
              * direct pack path until its readable mip set changes. */
             if (status[ti].compared && !status[ti].unchanged) res->xg_upload_all_mips = true;
             res->last_upload_checksum = texs[ti].defer_checksum ? status[ti].checksum : texs[ti].csum;
+            /* The full digest belongs to the same upload as the sample.
+             * An intervening ordinary upload can change unsampled bytes. */
+            res->last_full_checksum = texs[ti].full_checksum;
             if (texs[ti].defer_checksum)
                 __atomic_store_n(&res->texture_upload_probe, texs[ti].upload_probe, __ATOMIC_RELAXED);
             res->uploaded_subres_mask = texs[ti].readable_mask;
@@ -11180,6 +11187,7 @@ void xs_device_retry_placed_textures(struct xs_device *dev, const struct xs_dirt
         struct xs_resource *res = texs[i].res;
         UINT32 sub;
         if (!res) continue;
+        res->last_full_checksum = 0;
         if (res->xg_host_footprints)
             for (sub = res->host_base_mip; sub < res->xg_sub_count; ++sub)
             {

@@ -120,6 +120,7 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
     const bool static_planes = !strcmp(mode, "--linear-planes-clean");
     const bool alpha_planes = !strcmp(mode, "--linear-planes-alpha");
     const bool mip_updates = !strcmp(mode, "--resident-mips");
+    const bool stream = !strcmp(mode, "--stream-recheck");
     const bool eager_slot = !strcmp(mode, "--raw-upload-slot-eager");
     const bool busy_slot = eager_slot || !strcmp(mode, "--raw-upload-slot");
     const bool raw_bands = busy_slot || !strncmp(mode, "--raw-band-", 11);
@@ -143,7 +144,7 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
     const bool bc7 = !strcmp(mode, "--raw-band-large-bc7");
     const bool compressed = bc1 || bc3 || bc7;
     const UINT texture_count = linear_planes ? (half_planes ? 4 : 2)
-            : large || busy_slot ? 1 : small_mips ? SMALL_TEXTURES : bc3 ? 4 : TEXTURES;
+            : large || busy_slot || stream ? 1 : small_mips ? SMALL_TEXTURES : bc3 ? 4 : TEXTURES;
     const UINT list_count = burst ? BURST : 1;
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
     const D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1 };
@@ -310,6 +311,24 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
         {
             if (pass == PASSES && !i) continue;
             if (static_planes && pass) continue;
+            if (stream && pass && pass <= 4)
+            {
+                /* An event changes an unsampled texel. An ordinary upload restores
+                 * its old value, then another event repeats the first change. */
+                UINT64 offset = METHOD(computer, 6, texel_offset_fn)(computer, 0, 0, 6, 0, 0, 0, NULL);
+
+                if (offset < 8 || offset >= guest_size) return 4;
+                if (pass == 4)
+                    memset(tiled[i], 0, guest_size);
+                else
+                {
+                    linear[footprints[0].Offset + 6 * 4] ^= update;
+                    tiled[i][offset] ^= update;
+                }
+                textures[i]->stream_dirty = pass != 2;
+                textures[i]->cpu_dirty = pass == 2;
+                continue;
+            }
             for (sub = 0; sub < sub_count && !(busy_slot && (pass == 1 || pass == 3)); ++sub)
             {
                 BYTE *base = linear + i * stride + footprints[sub].Offset;
@@ -350,7 +369,8 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
                 }
                 CHECK(METHOD(computer, 8, tile_fn)(computer, tiled[i], 0, sub, base, pitch, 0));
             }
-            if (!linear_planes || pass == PASSES + 1) textures[i]->cpu_dirty = true;
+            if (stream && pass && pass < PASSES) textures[i]->stream_dirty = true;
+            else if (!linear_planes || pass == PASSES + 1) textures[i]->cpu_dirty = true;
         }
         if (busy_slot && (pass == 1 || pass == 2))
         {
@@ -386,7 +406,7 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
         }
 check_output:
         if (mip_updates && !pass) queue->detile_failed_recording = false;
-        if (!linear_planes && !burst && !small_band_span && !shifting_bands && !busy_slot && pass < PASSES - 1) continue;
+        if (!linear_planes && !burst && !small_band_span && !shifting_bands && !busy_slot && !stream && pass < PASSES - 1) continue;
         first_check = pass < PASSES ? pass + 1 - list_count : pass;
         for (check = first_check; check <= pass; ++check)
         {
@@ -481,7 +501,7 @@ int main(int argc, char **argv)
             || !strcmp(argv[1], "--raw-band-large-xor") || !strcmp(argv[1], "--raw-band-large-bc3")
             || !strcmp(argv[1], "--raw-band-large-bc1") || !strcmp(argv[1], "--raw-band-large-bc7")
             || !strcmp(argv[1], "--raw-large-all-mips") || !strcmp(argv[1], "--raw-large-mip-rewrites")
-            || !strcmp(argv[1], "--mixed-mips")
+            || !strcmp(argv[1], "--mixed-mips") || !strcmp(argv[1], "--stream-recheck")
             || !strcmp(argv[1], "--large-rgba8") || !strcmp(argv[1], "--large-xor") || !strcmp(argv[1], "--large-bc3")))
     {
         int result = batch_parity(dll, xg, finished, argv[1]);

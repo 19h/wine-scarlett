@@ -193,7 +193,7 @@ static inline void xs_desc_track_sweep_slot(struct xs_desc_heap *h, UINT32 idx)
                     xs_raw_replay_deferred_dirty(h->dev, entry->res);
             }
         }
-        else
+        else if (__atomic_load_n(word, __ATOMIC_RELAXED) & bit)
             __atomic_fetch_and(word, ~bit, __ATOMIC_RELAXED);
     }
 }
@@ -760,6 +760,23 @@ static inline UINT32 xs_desc_extract_sub16(UINT32 slot_meta)
     return sub_b | (sub_dw << 2);
 }
 
+/* Recording threads write unrelated tables covered by the same dirty
+ * bitmap word. Spread their notifications over independent bitmaps. A
+ * collision is harmless, and no thread owns a bitmap or has to flush it. */
+static inline struct xs_stride_dirty *xs_stride_writer(struct xs_desc_heap *h)
+{
+    return &h->stride_dirty[(GetCurrentThreadId() >> 2) % ARRAY_SIZE(h->stride_dirty)];
+}
+
+static bool xs_stride_pending(const struct xs_desc_heap *h)
+{
+    UINT32 i;
+
+    for (i = 0; i < ARRAY_SIZE(h->stride_dirty); ++i)
+        if (__atomic_load_n(&h->stride_dirty[i].pending, __ATOMIC_ACQUIRE)) return true;
+    return false;
+}
+
 static inline void xs_stride_mark_dirty(struct xs_desc_heap *h, UINT32 elem)
 {
     if (!h->stride_vram) return;
@@ -767,19 +784,22 @@ static inline void xs_stride_mark_dirty(struct xs_desc_heap *h, UINT32 elem)
         UINT32 page = elem >> 10; /* 1024 UINT32s = 4096 bytes */
         UINT32 word = page >> 6;
         UINT64 bit = 1ull << (page & 63u);
-        if (word < ARRAY_SIZE(h->stride_dirty_pages))
+        struct xs_stride_dirty *dirty = xs_stride_writer(h);
+        if (word < ARRAY_SIZE(dirty->pages))
         {
-            __atomic_fetch_or(&h->stride_dirty_pages[word], bit, __ATOMIC_SEQ_CST);
-            __atomic_store_n(&h->stride_dirty_any, 1, __ATOMIC_RELEASE);
+            __atomic_fetch_or(&dirty->pages[word], bit, __ATOMIC_RELEASE);
+            __atomic_store_n(&dirty->pending, 1, __ATOMIC_RELEASE);
         }
     }
 }
 
 static inline void xs_stride_mark_dirty_range(struct xs_desc_heap *h, UINT32 first, UINT32 count)
 {
+    struct xs_stride_dirty *dirty;
     UINT32 p0, p1, p;
 
     if (!h->stride_vram || !count) return;
+    dirty = xs_stride_writer(h);
     p0 = first >> 10;
     p1 = (first + count - 1u) >> 10;
     for (p = p0; p <= p1; )
@@ -788,11 +808,11 @@ static inline void xs_stride_mark_dirty_range(struct xs_desc_heap *h, UINT32 fir
         UINT32 lo = p & 63u;
         UINT32 hi = (p1 >> 6) == word ? (p1 & 63u) : 63u;
         UINT64 mask = (~0ull >> (63u - (hi - lo))) << lo;
-        if (word < ARRAY_SIZE(h->stride_dirty_pages))
-            __atomic_fetch_or(&h->stride_dirty_pages[word], mask, __ATOMIC_SEQ_CST);
+        if (word < ARRAY_SIZE(dirty->pages))
+            __atomic_fetch_or(&dirty->pages[word], mask, __ATOMIC_RELEASE);
         p = (word + 1u) << 6;
     }
-    __atomic_store_n(&h->stride_dirty_any, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&dirty->pending, 1, __ATOMIC_RELEASE);
 }
 
 static void xs_desc_unpublish_raw_window(struct xs_desc_heap *h, UINT32 host_idx, UINT32 replacement)
@@ -1170,7 +1190,7 @@ struct xs_desc_watch_scan
 {
     struct xs_desc_heap *heap;
     UINT32 idx;
-    UINT64 dirty[ARRAY_SIZE(((struct xs_desc_heap *)0)->stride_dirty_pages)];
+    UINT64 dirty[ARRAY_SIZE(((struct xs_stride_dirty *)0)->pages)];
 };
 
 static __thread struct xs_desc_watch_scan *xs_desc_current_scan;
@@ -5101,7 +5121,8 @@ static void xs_desc_sync_page_slice(const struct xs_desc_page_scan_job *job, ULO
     UINT64 base_va = job->base_va, end_va = job->end_va, gran = job->gran;
     struct xs_desc_page_scan_stats *st = job->stats;
     struct xs_desc_watch_scan scan = {h, ~0u}, *prev = xs_desc_current_scan;
-    bool dirty = false;
+    struct xs_stride_dirty *dirty = xs_stride_writer(h);
+    bool changed = false;
     UINT32 w;
     ULONG_PTR d;
 
@@ -5182,10 +5203,10 @@ static void xs_desc_sync_page_slice(const struct xs_desc_page_scan_job *job, ULO
     for (w = 0; w < ARRAY_SIZE(scan.dirty); ++w)
     {
         if (!scan.dirty[w]) continue;
-        __atomic_fetch_or(&h->stride_dirty_pages[w], scan.dirty[w], __ATOMIC_SEQ_CST);
-        dirty = true;
+        __atomic_fetch_or(&dirty->pages[w], scan.dirty[w], __ATOMIC_RELEASE);
+        changed = true;
     }
-    if (dirty) __atomic_store_n(&h->stride_dirty_any, 1, __ATOMIC_RELEASE);
+    if (changed) __atomic_store_n(&dirty->pending, 1, __ATOMIC_RELEASE);
 }
 
 static void CALLBACK xs_desc_sync_page_worker(PTP_CALLBACK_INSTANCE inst, void *ctx, PTP_WORK work)
@@ -6287,7 +6308,7 @@ HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_D
         /* Lookup results feed subsequent shader resource loads. Opt-in ReBAR
          * VRAM placement via XS_LOCAL_DESC_METADATA=1; default to system UPLOAD
          * memory for coherent CPU publication. */
-        if (try_vram && (((metadata_elems + 1023u) >> 10) <= ARRAY_SIZE(h->stride_dirty_pages) * 64u))
+        if (try_vram && (((metadata_elems + 1023u) >> 10) <= ARRAY_SIZE(h->stride_dirty[0].pages) * 64u))
         {
             static const D3D12_HEAP_PROPERTIES hp_def = {D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1};
             void *cpu_mirror = VirtualAlloc(NULL, (SIZE_T)rd.Width, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -8531,7 +8552,7 @@ bool xs_desc_has_dirty_stride(struct xs_device *dev)
     for (i = 0; i < count; ++i)
     {
         struct xs_desc_heap *h = heaps[i];
-        if (h && h->stride_vram && __atomic_load_n(&h->stride_dirty_any, __ATOMIC_ACQUIRE))
+        if (h && h->stride_vram && xs_stride_pending(h))
         {
             dirty = true;
             break;
@@ -8558,7 +8579,7 @@ bool xs_desc_flush_stride_bufs(struct xs_device *dev, struct xs_upload_recording
     {
         struct xs_desc_heap *h = heaps[i];
         if (h && h->stride_vram && h->stride_buf && h->stride_ptr
-                && __atomic_load_n(&h->stride_dirty_any, __ATOMIC_ACQUIRE))
+                && xs_stride_pending(h))
         {
             InterlockedIncrement(&h->hdr.m_RefCount);
             dirty_heaps[n_dirty++] = h;
@@ -8578,8 +8599,8 @@ bool xs_desc_flush_stride_bufs(struct xs_device *dev, struct xs_upload_recording
         UINT32 n_pages = (h->stride_elems + 1023u) >> 10;
         UINT32 n_words = (n_pages + 63u) >> 6;
         UINT64 total_bytes = (UINT64)h->stride_elems * sizeof(UINT32);
-        UINT64 masks[40];
-        UINT32 w, any = 0;
+        UINT64 masks[ARRAY_SIZE(h->stride_dirty[0].pages)] = {0};
+        UINT32 j, w, any = 0;
         ID3D12GraphicsCommandList *list;
         D3D12_RESOURCE_BARRIER b = {0};
 
@@ -8610,11 +8631,19 @@ bool xs_desc_flush_stride_bufs(struct xs_device *dev, struct xs_upload_recording
         }
         if (h->stride_vram && h->stride_buf && h->stride_ptr)
         {
-            __atomic_store_n(&h->stride_dirty_any, 0, __ATOMIC_SEQ_CST);
-            for (w = 0; w < n_words; ++w)
+            /* Claim the notification before draining the pages. A writer
+             * racing a page exchange is either included or leaves a new
+             * notification for the next submit. Merge before copying. */
+            for (j = 0; j < ARRAY_SIZE(h->stride_dirty); ++j)
             {
-                masks[w] = __atomic_exchange_n(&h->stride_dirty_pages[w], 0, __ATOMIC_SEQ_CST);
-                if (masks[w]) any = 1;
+                struct xs_stride_dirty *dirty = &h->stride_dirty[j];
+
+                if (!__atomic_exchange_n(&dirty->pending, 0, __ATOMIC_ACQUIRE)) continue;
+                for (w = 0; w < n_words; ++w)
+                {
+                    masks[w] |= __atomic_exchange_n(&dirty->pages[w], 0, __ATOMIC_ACQUIRE);
+                    if (masks[w]) any = 1;
+                }
             }
         }
         if (!any)
@@ -8660,8 +8689,7 @@ bool xs_desc_flush_stride_bufs(struct xs_device *dev, struct xs_upload_recording
                         UINT32 rp;
                         for (rp = run_start; rp < n_pages; ++rp)
                             if (masks[rp >> 6] & (1ull << (rp & 63u)))
-                                __atomic_fetch_or(&h->stride_dirty_pages[rp >> 6], 1ull << (rp & 63u), __ATOMIC_SEQ_CST);
-                        __atomic_store_n(&h->stride_dirty_any, 1, __ATOMIC_RELEASE);
+                                xs_stride_mark_dirty(h, rp << 10);
                         ok = false;
                         break;
                     }

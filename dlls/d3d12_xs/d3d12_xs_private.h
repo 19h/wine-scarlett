@@ -1372,6 +1372,12 @@ struct xs_desc_pending_page
     UINT16 newer, older; /* one-based host pool indices */
 };
 
+struct xs_stride_dirty
+{
+    UINT64 pages[40]; /* one bit per 4 KiB page, covers 10 MiB */
+    LONG pending;
+};
+
 struct xs_desc_heap
 {
     struct xs_unknown_hdr       hdr;
@@ -1399,8 +1405,7 @@ struct xs_desc_heap
     UINT32                      stride_elems;
     bool                        stride_vram;
     bool                        stride_gpu_init;
-    volatile LONG               stride_dirty_any;
-    UINT64                      stride_dirty_pages[40]; /* 1 bit per 4 KiB page (1024 UINT32s), covers 10 MiB */
+    struct xs_stride_dirty      stride_dirty[8];
     UINT16                     *ring_pt;          /* xbox page -> host page (0 = unmapped), paged heaps only */
     UINT16                     *pool_owner;       /* pool page -> xbox page + 1 (0 = free) */
     UINT32                     *pool_touch;       /* pool page -> last frame touched */

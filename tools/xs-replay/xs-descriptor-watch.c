@@ -10,7 +10,8 @@
  * --paged-history-limit checks descriptor reuse above the base history capacity.
  * --paged-history-stream checks the same pages in a single submit.
  * --paged-metadata reads back the GPU stride and record-count tables after
- * sparse and dense edits through the guest heap mapping.
+ * sparse and dense edits through the guest heap mapping and concurrent
+ * API writes to paged slots after Close.
  * --paged-va-dense alternates changed and unchanged inline views during
  * distant VA churn. --paged-va-dense-local churns within the same region.
  * --api-writes, --api-writes-identity and --api-writes-paged time the
@@ -110,6 +111,7 @@ struct api_writer
     UINT64 va;
     unsigned int base, rounds, pass;
     bool copy_records;
+    UINT32 cbv_size;
 };
 
 static DWORD WINAPI write_inline_cbvs(void *arg)
@@ -122,7 +124,8 @@ static DWORD WINAPI write_inline_cbvs(void *arg)
     if (WaitForSingleObject(writer->start, 5000) != WAIT_OBJECT_0) return 1;
     for (round = 0; round < writer->rounds; ++round)
     {
-        const D3D12_CONSTANT_BUFFER_VIEW_DESC desc = {writer->va + 256 * ((writer->pass + round) & 1), 256};
+        const D3D12_CONSTANT_BUFFER_VIEW_DESC desc = {writer->va + 256 * ((writer->pass + round) & 1),
+                writer->cbv_size ? writer->cbv_size : 256};
         D3D12_CPU_DESCRIPTOR_HANDLE source = handle(writer->heap,
                 writer->heap->desc.NumDescriptors - 2 + ((writer->pass + round) & 1));
 
@@ -1452,6 +1455,9 @@ static int metadata_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_
     UINT32 *values;
     unsigned int pass, page, i;
 
+    enum { WRITERS = 12 };
+    struct api_writer writers[WRITERS];
+    HANDLE threads[WRITERS], start;
     EXPECT(heap->stride_vram && heap->stride_buf);
     CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &rb, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&result));
@@ -1468,6 +1474,7 @@ static int metadata_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_
     ID3D12GraphicsCommandList6_ResourceBarrier(list->host_cl, 1, &barrier);
     CHECK(METHOD(list, 9, close_fn)(list));
 
+    EXPECT((start = CreateEventW(NULL, TRUE, FALSE, NULL)));
     /* Identity slots span two bitmap words. Rewrite a single watched page
      * between parallel scans, checking untouched pages after every fence. */
     for (pass = 1; pass <= 6; ++pass)
@@ -1485,7 +1492,34 @@ static int metadata_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_
                 memcpy((void *)handle(heap, slot).ptr, view, sizeof(view));
             }
         }
+        /* More publishers than dirty maps. Adjacent pairs write different
+         * slots on the same metadata page, others write different pages. */
+        EXPECT(ResetEvent(start));
+        for (i = 0; i < WRITERS; ++i)
+        {
+            writers[i] = (struct api_writer){device, heap, start, va,
+                    XS_DESC_RING_BASE + i * API_SLOTS, 1, pass, false, 256 * (pass + i)};
+            EXPECT((threads[i] = CreateThread(NULL, 0, write_inline_cbvs, &writers[i], 0, NULL)));
+        }
+        EXPECT(SetEvent(start));
+        EXPECT(WaitForMultipleObjects(WRITERS, threads, TRUE, 5000) == WAIT_OBJECT_0);
+        for (i = 0; i < WRITERS; ++i)
+        {
+            DWORD status;
+
+            EXPECT(GetExitCodeThread(threads[i], &status) && !status);
+            CloseHandle(threads[i]);
+        }
         if (submit(queue, list, fence, done, pass)) return 2;
+        for (i = 0; i < WRITERS * API_SLOTS; ++i)
+        {
+            UINT32 slot = XS_DESC_RING_BASE + i;
+            UINT32 host = heap->entries[slot].staged_host_idx;
+
+            EXPECT(host >= XS_DESC_RING_BASE && host < (XS_DESC_NULL_PAGE << XS_DESC_PAGE_SHIFT));
+            EXPECT((values[host] & 0x3fff) == 16);
+            EXPECT(values[XS_DESC_RECORDS_BASE + host] == writers[i / API_SLOTS].cbv_size / 16);
+        }
         for (page = 0; page < PAGES; ++page)
         {
             UINT32 version = pass - (!(pass % 2) && page != PAGES / 2);
@@ -1501,7 +1535,8 @@ static int metadata_parity(HMODULE dll, struct xs_device *device, struct xs_cmd_
     }
     ID3D12Resource_Unmap(result, 0, NULL);
     ID3D12Resource_Release(result);
-    puts("GPU stride and record-count tables matched dense and single-page guest updates");
+    CloseHandle(start);
+    puts("GPU stride and record-count tables matched dense, single-page and concurrent API updates");
     return 0;
 }
 

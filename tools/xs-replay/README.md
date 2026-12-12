@@ -469,6 +469,14 @@ and longer runs use buffer copies. Software fixtures cover alias visibility
 and mixed copy and compute batches. Hardware frame time still needs a
 matched title run on an isolated test GPU.
 
+Run `xs-descriptor-watch --paged-metadata` with `XS_COALESCE_MS=0` to check
+the GPU stride and record-count tables after each fence. Twelve API writers
+update paged slots after Close while the test also changes dense and sparse
+parts of the guest heap. Repeat with `XS_DESC_PAR_SCAN=0` for serial scans.
+On software drivers whose Vulkan set cannot hold the full XS heap, use
+`VKD3D_CONFIG=virtual_heaps` for this buffer readback test. It checks metadata
+publication independently of shader-visible Vulkan descriptor set updates.
+
 Run `xs-descriptor-watch --remap-wide` to check a 10 MiB page mapping across
 a 16 MiB index boundary with 2,048 unrelated resources. The fixture checks
 both ends, two skipped pages, and the next mapped range using dirty flags and

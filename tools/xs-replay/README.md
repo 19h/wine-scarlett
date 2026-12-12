@@ -53,6 +53,16 @@ completions. Encoding 15 denotes dynamic coverage. Parent fingerprints are
 preload hints and may group different pipelines. Worker durations overlap,
 and the trace includes speculative preloads. Measure frame times separately.
 
+The `mesh` summary includes ordinary and masked jobs, grouped by the phase at
+completion. With `+timestamp`, `estimated_pair_overlap_ms` reports worker
+milliseconds beyond the union of host compile intervals for each mesh and
+pixel shader pair. It estimates each start from the logged completion and
+host duration. Records without a leading timestamp count toward total work
+and appear separately as untimed jobs. Only timed jobs contribute to overlap.
+Compare runs with the same cache inputs, job counts and
+failure counts. Distinct pipeline states can share a pair. The scheduler
+keeps their builds separate and lets the first worker warm the driver cache.
+
 ## Counted mesh draws
 
 `XS_EI_MERGE=1` enables the private counted mesh path and implies

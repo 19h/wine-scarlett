@@ -4429,7 +4429,7 @@ void xs_device_release(struct xs_device *dev)
                 if (dev->texture_upload_snapshots[i].data)
                     HeapFree(GetProcessHeap(), 0, dev->texture_upload_snapshots[i].data);
         }
-        if (dev->texture_upload_jobs) HeapFree(GetProcessHeap(), 0, dev->texture_upload_jobs);
+        if (dev->texture_upload_storage) HeapFree(GetProcessHeap(), 0, dev->texture_upload_storage);
         if (dev->null_uav_buf) ID3D12Resource_Release(dev->null_uav_buf);
         if (dev->pair_lock_buf) ID3D12Resource_Release(dev->pair_lock_buf);
         if (dev->zero_gpu_buf) ID3D12Resource_Release(dev->zero_gpu_buf);

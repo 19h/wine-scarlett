@@ -121,7 +121,8 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
     const bool alpha_planes = !strcmp(mode, "--linear-planes-alpha");
     const bool mip_updates = !strcmp(mode, "--resident-mips");
     const bool stream = !strcmp(mode, "--stream-recheck");
-    const bool tail = !strcmp(mode, "--raw-tail");
+    const bool tail_batch = !strcmp(mode, "--raw-tail-batch");
+    const bool tail = tail_batch || !strcmp(mode, "--raw-tail");
     const bool eager_slot = !strcmp(mode, "--raw-upload-slot-eager");
     const bool busy_slot = eager_slot || !strcmp(mode, "--raw-upload-slot");
     const bool raw_bands = busy_slot || !strncmp(mode, "--raw-band-", 11);
@@ -145,7 +146,7 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
     const bool bc7 = !strcmp(mode, "--raw-band-large-bc7");
     const bool compressed = bc1 || bc3 || bc7;
     const UINT texture_count = linear_planes ? (half_planes ? 4 : 2)
-            : large || busy_slot || stream ? 1 : small_mips ? SMALL_TEXTURES : bc3 ? 4 : TEXTURES;
+            : large || busy_slot || stream ? 1 : small_mips || tail_batch ? SMALL_TEXTURES : bc3 ? 4 : TEXTURES;
     const UINT list_count = burst ? BURST : 1;
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
     const D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1 };
@@ -502,6 +503,7 @@ int main(int argc, char **argv)
     if (!dll || !xg || !finished) return 2;
     if (argc == 2 && (!strncmp(argv[1], "--linear-planes", 15) || !strcmp(argv[1], "--batch")
             || !strcmp(argv[1], "--resident-mips") || !strcmp(argv[1], "--small-mips") || !strcmp(argv[1], "--raw-tail")
+            || !strcmp(argv[1], "--raw-tail-batch")
             || !strcmp(argv[1], "--raw-mip-updates") || !strcmp(argv[1], "--raw-xor-updates") || !strcmp(argv[1], "--raw-all-mips")
             || !strcmp(argv[1], "--raw-upload-burst") || !strcmp(argv[1], "--raw-band-updates")
             || !strcmp(argv[1], "--raw-upload-slot") || !strcmp(argv[1], "--raw-upload-slot-eager")

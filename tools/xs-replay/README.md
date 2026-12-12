@@ -469,6 +469,12 @@ and longer runs use buffer copies. Software fixtures cover alias visibility
 and mixed copy and compute batches. Hardware frame time still needs a
 matched title run on an isolated test GPU.
 
+Run `xs-descriptor-watch --remap-wide` to check a 10 MiB page mapping across
+a 16 MiB index boundary with 2,048 unrelated resources. The fixture checks
+both ends, two skipped pages, and the next mapped range using dirty flags and
+fenced buffer reads. Use `--remap` for short spans or `--remap-fallback` to
+exercise the full scan with incomplete indexes.
+
 Run `xs-descriptor-watch --placed-zero-init` with both indirect-copy settings
 to check initialization. The fixture fills the host backing with nonzero
 bytes before the first XS submission, then checks every byte after zeroing

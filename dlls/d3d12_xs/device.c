@@ -3930,29 +3930,51 @@ ID3D12PipelineState *xs_pso_materialize_quad(struct xs_pso *p, bool rect, UINT32
     return hp && variant->unsafe && xs_shader_strict_mode() ? NULL : hp;
 }
 
+/* Different fixed-function states can require the same cold mesh and pixel
+ * shaders. Let the first driver compile populate its cache before starting
+ * another such job. Tags only affect scheduling, never pipeline identity. */
+static UINT64 xs_precompile_mesh_pair(const struct xs_pso *p)
+{
+    return p->is_mesh ? ((UINT64)xs_blob_tag(&p->ms) << 32) | xs_blob_tag(&p->ps) : 0;
+}
+
 static struct xs_pso *xs_precompile_pop_ring(struct xs_device *dev, UINT32 ring_idx)
 {
-    UINT32 head = dev->precompile_rings[ring_idx].head;
-    if (head == dev->precompile_rings[ring_idx].tail)
-        return NULL;
+    struct xs_pso **items = dev->precompile_rings[ring_idx].items;
+    UINT32 head = dev->precompile_rings[ring_idx].head, pos = head;
+    UINT32 mask = dev->precompile_rings[ring_idx].cap - 1;
+    UINT32 i, count;
+
+    /* Bound work under precompile_lock. Leave skipped jobs at the front
+     * in their original order, including across ring wraparound. */
+    for (count = 0; count < 128 && pos != dev->precompile_rings[ring_idx].tail; ++count, pos = (pos + 1) & mask)
     {
-        struct xs_pso *p = dev->precompile_rings[ring_idx].items[head];
-        dev->precompile_rings[ring_idx].items[head] = NULL;
-        dev->precompile_rings[ring_idx].head = (head + 1u) & (dev->precompile_rings[ring_idx].cap - 1u);
+        struct xs_pso *p = items[pos];
+        UINT64 pair = xs_precompile_mesh_pair(p);
+
+        if (pair)
+        {
+            for (i = 0; i < ARRAY_SIZE(dev->precompile_args); ++i)
+                if (dev->precompile_args[i].mesh_pair == pair) break;
+            if (i < ARRAY_SIZE(dev->precompile_args)) continue;
+        }
+        for (; pos != head; pos = (pos - 1) & mask)
+            items[pos] = items[(pos - 1) & mask];
+        items[head] = NULL;
+        dev->precompile_rings[ring_idx].head = (head + 1) & mask;
         return p;
     }
+    if (count) dev->precompile_pair_wait = true;
+    return NULL;
 }
 
 static DWORD WINAPI xs_precompile_worker_proc(void *arg)
 {
-    struct xs_device *dev;
-    UINT32 role;
+    struct xs_precompile_worker *worker = arg;
+    struct xs_device *dev = worker->dev;
+    UINT32 role = worker->role;
     SIZE_T max_spv;
-    {
-        const struct { struct xs_device *dev; UINT32 role; } *wa = arg;
-        dev = wa->dev;
-        role = wa->role;
-    }
+
     if (role == 4u) max_spv = ~(SIZE_T)0;
     else if (role == 3u) max_spv = XS_PSO_GIANT_SPV_BYTES;
     else max_spv = XS_PSO_HEAVY_SPV_BYTES;
@@ -3990,6 +4012,7 @@ static DWORD WINAPI xs_precompile_worker_proc(void *arg)
 
             SleepConditionVariableCS(&dev->precompile_cv, &dev->precompile_lock, INFINITE);
         }
+        if (p) worker->mesh_pair = xs_precompile_mesh_pair(p);
         LeaveCriticalSection(&dev->precompile_lock);
 
         if (InterlockedCompareExchange(&dev->precompile_stop, 0, 0) && !p)
@@ -4046,6 +4069,18 @@ static DWORD WINAPI xs_precompile_worker_proc(void *arg)
             else
             {
                 InterlockedIncrement(&dev->precompile_done[popped_ring]);
+            }
+            /* A deferred job can be waiting in a different worker class. */
+            if (worker->mesh_pair)
+            {
+                EnterCriticalSection(&dev->precompile_lock);
+                worker->mesh_pair = 0;
+                if (dev->precompile_pair_wait)
+                {
+                    dev->precompile_pair_wait = false;
+                    WakeAllConditionVariable(&dev->precompile_cv);
+                }
+                LeaveCriticalSection(&dev->precompile_lock);
             }
             if (popped_ring == 0u || popped_ring == 1u || popped_ring == 4u || popped_ring == 5u)
             {

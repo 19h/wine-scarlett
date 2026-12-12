@@ -858,6 +858,13 @@ struct xs_dw_queue
     bool                     stopping;
 };
 
+struct xs_precompile_worker
+{
+    struct xs_device *dev;
+    UINT32 role; /* 0=fast-urgent, 1=fast+precompile, 3=heavy(1..4M), 4=giant(>=4M) */
+    UINT64 mesh_pair; /* protected by precompile_lock */
+};
+
 struct xs_device
 {
     struct xs_unknown_hdr hdr;                        /* +0x00 */
@@ -1050,10 +1057,8 @@ struct xs_device
         UINT32                 tail;
         UINT32                 cap;
     } precompile_rings[6];
-    struct {
-        struct xs_device      *dev;
-        UINT32                 role; /* 0=fast-urgent, 1=fast+precompile, 3=heavy(1..4M), 4=giant(>=4M) */
-    } precompile_args[16];
+    struct xs_precompile_worker precompile_args[16];
+    bool                       precompile_pair_wait;
     HANDLE                     precompile_threads[16];
     UINT32                     precompile_thread_count;
     HANDLE                     pso_host_sem;   /* caps concurrent heavy (1..4 MiB SPV) compiles to bound peak RSS */

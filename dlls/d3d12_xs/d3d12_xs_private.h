@@ -1227,6 +1227,7 @@ struct xs_device
     struct xs_linear_pool *linear_pool;
 };
 void xs_linear_pool_release(struct xs_linear_pool *pool);
+void xs_linear_invalidate_locked(struct xs_device *dev, UINT64 base, UINT64 size);
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);
 

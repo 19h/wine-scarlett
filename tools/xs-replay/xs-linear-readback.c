@@ -189,6 +189,81 @@ static int run(HMODULE dll, struct xs_device *device, void *queue, ID3D12Fence *
     return 0;
 }
 
+/* Cross several batches, with a different payload per image and some
+ * images already in COPY_SOURCE when the piece ends. */
+static int run_batch(HMODULE dll, struct xs_device *device, void *queue, ID3D12Fence *fence, UINT value)
+{
+    enum { COUNT = 67, STRIDE = 65536, ROWS = 8, ROW = 256, SIZE = ROWS * ROW };
+    D3D12_RESOURCE_DESC image = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 19, ROWS, 1, 1,
+            DXGI_FORMAT_R32_UINT, {1, 0}, (D3D12_TEXTURE_LAYOUT)0x100, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    D3D12_RESOURCE_DESC buf = {D3D12_RESOURCE_DIMENSION_BUFFER, 0, COUNT * SIZE, 1, 1, 1,
+            DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1};
+    D3D12_TEXTURE_COPY_LOCATION src = {0}, dst = {0};
+    struct xs_resource *textures[COUNT], *alias;
+    struct xs_cmd_list *list;
+    ID3D12Resource *upload;
+    BYTE *data, *guest;
+    void *allocator;
+    HANDLE event;
+    UINT i, j;
+
+    EXPECT((guest = VirtualAlloc(NULL, COUNT * STRIDE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    memset(guest, 0xa5, COUNT * STRIDE);
+    CHECK(METHOD(device, 9, alloc_fn)(device, 0, IID_XS(CommandAllocator), &allocator));
+    CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL, IID_XS(GraphicsCommandList), (void **)&list));
+    CHECK(METHOD(device, 27, committed_fn)(device, &heap, 0, &buf, D3D12_RESOURCE_STATE_GENERIC_READ,
+            NULL, IID_XS(Resource), (void **)&upload));
+    CHECK(ID3D12Resource_Map(upload, 0, NULL, (void **)&data));
+    for (i = 0; i < COUNT; ++i) memset(data + i * SIZE, i + 1, SIZE);
+    ID3D12Resource_Unmap(upload, 0, NULL);
+    src.pResource = upload;
+    src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    src.PlacedFootprint.Footprint = (D3D12_SUBRESOURCE_FOOTPRINT){image.Format, image.Width, ROWS, 1, ROW};
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    for (i = 0; i < COUNT; ++i)
+    {
+        D3D12_RESOURCE_BARRIER barrier = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+
+        CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)(guest + i * STRIDE), &image,
+                D3D12_RESOURCE_STATE_COPY_DEST, NULL, IID_XS(Resource), (void **)&textures[i]));
+        src.PlacedFootprint.Offset = i * SIZE;
+        dst.pResource = (ID3D12Resource *)textures[i];
+        METHOD(list, 16, copy_fn)(list, &dst, 0, 0, 0, &src, NULL);
+        barrier.Transition.pResource = dst.pResource;
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        barrier.Transition.StateAfter = i % 5 ? D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_COPY_SOURCE;
+        METHOD(list, 26, legacy_fn)(list, 1, &barrier);
+        if (i == 2)
+        {
+            /* An alias added and removed before the VA journal wraps
+             * still invalidates this image, but none of its neighbors. */
+            CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)(guest + i * STRIDE), &image, D3D12_RESOURCE_STATE_COPY_DEST,
+                    NULL, IID_XS(Resource), (void **)&alias));
+            IUnknown_Release((IUnknown *)alias);
+        }
+    }
+    CHECK(METHOD(list, 9, close_fn)(list));
+    EXPECT((event = CreateEventW(NULL, FALSE, FALSE, NULL)));
+    METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
+    CHECK(METHOD(queue, 16, signal_fn)(queue, fence, value));
+    IUnknown_Release((IUnknown *)list);
+    CHECK(ID3D12Fence_SetEventOnCompletion(fence, value, event));
+    EXPECT(WaitForSingleObject(event, 5000) == WAIT_OBJECT_0);
+    EXPECT(ID3D12Fence_GetCompletedValue(fence) == value);
+    for (i = 0; i < COUNT; ++i)
+    {
+        for (j = 0; j < STRIDE; ++j)
+            EXPECT(guest[i * STRIDE + j] == (i != 2 && j < SIZE && j % ROW < image.Width * 4 ? i + 1 : 0xa5));
+        IUnknown_Release((IUnknown *)textures[i]);
+    }
+    CloseHandle(event);
+    ID3D12Resource_Release(upload);
+    IUnknown_Release((IUnknown *)allocator);
+    EXPECT(VirtualFree(guest, 0, MEM_RELEASE));
+    return 0;
+}
+
 int main(void)
 {
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
@@ -203,6 +278,7 @@ int main(void)
     CHECK(METHOD(device, 8, queue_fn)(device, &desc, IID_XS(CommandQueue), &queue));
     CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, IID_XS(Fence), (void **)&fence));
     for (pass = 1; pass <= 9; ++pass) EXPECT(!run(dll, device, queue, fence, pass));
+    EXPECT(!run_batch(dll, device, queue, fence, pass));
     ID3D12Fence_Release(fence);
     IUnknown_Release((IUnknown *)queue);
     IUnknown_Release((IUnknown *)device);

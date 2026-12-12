@@ -3428,7 +3428,7 @@ static void WINAPI xs_cl_CopyBufferRegion(struct xs_cmd_list *cl, struct xs_reso
  * release its reference before a deferred submission or its completion. */
 struct xs_linear_copy
 {
-    struct xs_linear_copy *next;
+    struct xs_linear_copy *next, **prev;
     struct xs_linear_pool *pool;
     UINT bucket;
     LONG refs;
@@ -3438,7 +3438,7 @@ struct xs_linear_copy
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
     struct gameos_readback copy;
     struct xs_va_range range;
-    UINT64 generation;
+    bool invalid;
 };
 
 struct xs_linear_pool
@@ -3447,7 +3447,45 @@ struct xs_linear_pool
     LONG refs;
     UINT idle;
     struct xs_linear_copy *free_list[7];
+    struct xs_linear_copy *active[XS_VA_REGION_COUNT];
 };
+
+/* A command list can outlive the VA change journal. Track live destinations
+ * by the region of their first byte, including until the last replay. A
+ * transient alias must invalidate a copy even if it is gone at completion.
+ * The device lock serializes changes with publication. The pool lock also
+ * protects membership against concurrent recording and final release. */
+void xs_linear_invalidate_locked(struct xs_device *dev, UINT64 base, UINT64 size)
+{
+    struct xs_linear_pool *pool = __atomic_load_n(&dev->linear_pool, __ATOMIC_ACQUIRE);
+    const UINT64 reach = (65536ull << (ARRAY_SIZE(pool->free_list) - 1)) - 1;
+    struct xs_linear_copy *c;
+    UINT64 first, last, end, i;
+
+    if (!pool || !size) return;
+    end = base + min(size - 1, UINT64_MAX - base);
+    first = (base - min(base, reach)) >> XS_VA_REGION_SHIFT;
+    last = min(end >> XS_VA_REGION_SHIFT, first + ARRAY_SIZE(pool->active) - 1);
+    AcquireSRWLockExclusive(&pool->lock);
+    for (i = first; i <= last; ++i)
+        for (c = pool->active[i % ARRAY_SIZE(pool->active)]; c; c = c->next)
+            if (c->range.first <= end && c->range.last >= base) c->invalid = true;
+    ReleaseSRWLockExclusive(&pool->lock);
+}
+
+static void xs_linear_track(struct xs_device *dev, struct xs_linear_copy *c, UINT64 generation)
+{
+    struct xs_linear_pool *pool = c->pool;
+    UINT slot = (c->range.first >> XS_VA_REGION_SHIFT) % ARRAY_SIZE(pool->active);
+
+    AcquireSRWLockExclusive(&pool->lock);
+    /* Cover changes during acquisition, before the copy joined the list. */
+    c->invalid = !xs_va_range_unchanged(dev, &c->range, generation, ReadAcquire64(&dev->va_index.change));
+    c->prev = &pool->active[slot];
+    if ((c->next = *c->prev)) c->next->prev = &c->next;
+    *c->prev = c;
+    ReleaseSRWLockExclusive(&pool->lock);
+}
 
 static void xs_free_linear_copy(struct xs_linear_copy *c)
 {
@@ -3551,6 +3589,8 @@ void xs_readbacks_release(const struct xs_readback *records, UINT count)
         ID3D12Resource_Release(c->image);
         pool = c->pool;
         AcquireSRWLockExclusive(&pool->lock);
+        *c->prev = c->next;
+        if (c->next) c->next->prev = c->prev;
         if (pool->idle + (65536u << c->bucket) <= (64u << 20))
         {
             c->next = pool->free_list[c->bucket];
@@ -3624,7 +3664,6 @@ static void xs_linear_transition(struct xs_cmd_list *cl, struct xs_resource *r,
     range = (struct gameos_read_range){r->xbox_va, bytes};
     if (xs_linear_call(GAMEOS_QUERY_READABLE_RANGES, &range, sizeof(range), &epoch, sizeof(epoch))
             || range.readable != bytes || !epoch.sequence || !(c = xs_linear_acquire(cl->dev, bytes))) return;
-    c->generation = generation;
     c->copy.epoch = epoch;
     c->image = r->host_res;
     ID3D12Resource_AddRef(c->image);
@@ -3636,36 +3675,70 @@ static void xs_linear_transition(struct xs_cmd_list *cl, struct xs_resource *r,
     c->copy.pitch = fp.Footprint.RowPitch;
     c->copy.row_bytes = row_size;
     c->footprint = fp;
+    xs_linear_track(cl->dev, c, generation);
     cl->rb[cl->rb_count++] = (struct xs_readback){.linear = c};
+}
+
+enum { XS_LINEAR_COPY_BATCH = 32 };
+
+static void xs_record_linear_copies(struct xs_cmd_list *cl, struct xs_linear_copy **copies, UINT count)
+{
+    D3D12_RESOURCE_BARRIER barriers[XS_LINEAR_COPY_BATCH];
+    D3D12_TEXTURE_COPY_LOCATION dst = {0}, src = {0};
+    UINT i, n = 0;
+
+    for (i = 0; i < count; ++i)
+    {
+        struct xs_linear_copy *c = copies[i];
+        D3D12_RESOURCE_BARRIER *b;
+
+        if (c->state == D3D12_RESOURCE_STATE_COPY_SOURCE) continue;
+        b = &barriers[n++];
+        b->Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b->Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        b->Transition.pResource = c->image;
+        b->Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b->Transition.StateBefore = c->state;
+        b->Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    }
+    if (n) ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, n, barriers);
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    for (i = 0; i < count; ++i)
+    {
+        dst.pResource = copies[i]->buffer;
+        dst.PlacedFootprint = copies[i]->footprint;
+        src.pResource = copies[i]->image;
+        ID3D12GraphicsCommandList6_CopyTextureRegion(cl->host_cl, &dst, 0, 0, 0, &src, NULL);
+    }
+    for (i = 0; i < n; ++i)
+    {
+        barriers[i].Transition.StateAfter = barriers[i].Transition.StateBefore;
+        barriers[i].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    }
+    if (n) ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, n, barriers);
 }
 
 static void xs_flush_linear_copies(struct xs_cmd_list *cl)
 {
-    UINT i;
+    struct xs_linear_copy *copies[XS_LINEAR_COPY_BATCH];
+    UINT i, count = 0;
+
+    /* xs_linear_transition keeps one record per host image per piece.
+     * Each image has its own committed allocation or pool slice. Group
+     * the transitions without moving copies across a cut or reordering
+     * the records published to guest memory on completion. */
     for (i = cl->part_count ? cl->parts[cl->part_count - 1].rb_end : 0; i < cl->rb_count; ++i)
     {
-        struct xs_linear_copy *c = cl->rb[i].linear;
-        D3D12_RESOURCE_BARRIER b = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
-        D3D12_TEXTURE_COPY_LOCATION dst = {0}, src = {0};
-
-        if (!c) continue;
-        b.Transition.pResource = c->image;
-        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        b.Transition.StateBefore = c->state;
-        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-        if (c->state != D3D12_RESOURCE_STATE_COPY_SOURCE)
-            ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, 1, &b);
-        dst.pResource = c->buffer;
-        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        dst.PlacedFootprint = c->footprint;
-        src.pResource = c->image;
-        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        ID3D12GraphicsCommandList6_CopyTextureRegion(cl->host_cl, &dst, 0, 0, 0, &src, NULL);
-        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-        b.Transition.StateAfter = c->state;
-        if (c->state != D3D12_RESOURCE_STATE_COPY_SOURCE)
-            ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, 1, &b);
+        if (!cl->rb[i].linear) continue;
+        copies[count++] = cl->rb[i].linear;
+        if (count == ARRAY_SIZE(copies))
+        {
+            xs_record_linear_copies(cl, copies, count);
+            count = 0;
+        }
     }
+    if (count) xs_record_linear_copies(cl, copies, count);
 }
 
 static void xs_land_linear_copy(struct xs_device *dev, struct xs_linear_copy *c)
@@ -3673,8 +3746,7 @@ static void xs_land_linear_copy(struct xs_device *dev, struct xs_linear_copy *c)
     struct gameos_readback copy = c->copy;
     LONG status = -1;
     EnterCriticalSection(&dev->lock);
-    if (xs_va_range_unchanged(dev, &c->range, c->generation, ReadNoFence64(&dev->va_index.change))
-            && xs_va_owns_range_locked(dev, &c->range, c->owner, c->image))
+    if (!c->invalid && xs_va_owns_range_locked(dev, &c->range, c->owner, c->image))
         status = xs_linear_call(GAMEOS_PUBLISH_READBACK, &copy, sizeof(copy), NULL, 0);
     LeaveCriticalSection(&dev->lock);
     if (XS_GETENV("XS_LINEAR_TRACE"))

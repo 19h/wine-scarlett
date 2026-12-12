@@ -632,8 +632,11 @@ rejects any additional forced wait.
 
 `XS_LINEAR_READBACK=1` publishes private, linear, single-mip, single-layer
 2D placed images after a transition from a writable state. A same-state UAV
-barrier also qualifies. The transfer is recorded at the end of the command
-piece. The scheduler's graphics and compute queues publish in submission
+barrier also qualifies. The end of each command piece groups transitions
+around copies of independent images. Until the last recording or submission
+reference is released, changes to overlapping VA registrations invalidate
+the pending bytes even if the alias disappears before publication.
+The scheduler's graphics and compute queues publish in submission
 order before nonshared guest fence events and deferred labels. This path
 requires the XS wait scheduler and a matching GameOS NTDLL.
 `XS_NO_READBACK=1` disables the experiment. `XS_LINEAR_TRACE=1` logs each
@@ -641,6 +644,9 @@ attempt, including rejected mappings.
 
 Use the matching private header to build the fixture with the queue fixture's
 compiler flags. Run it on the software runner with two host queues.
+The 67-image case crosses the VA journal and multiple transfer batches.
+It checks row padding, images already in copy-source state, and a temporary
+alias that must suppress exactly one publication.
 
 ```sh
 x86_64-w64-mingw32-gcc -O2 -Wall -I dlls/d3d12_xs -I "$wine_build/include" \

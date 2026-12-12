@@ -706,6 +706,7 @@ static void xs_va_register(struct xs_device *dev, struct xs_resource *res)
         if (!xs_vai_insert(&dev->va_index, res->xbox_va, size, res, seq, &dev->va_history, NULL))
             dev->va_range_incomplete = true;
         ReleaseSRWLockExclusive(&dev->va_index.lock);
+        xs_linear_invalidate_locked(dev, res->xbox_va, size);
         dev->va_nodes[dev->va_count].base = res->xbox_va;
         dev->va_nodes[dev->va_count].size = size;
         dev->va_nodes[dev->va_count].res = res;
@@ -732,6 +733,7 @@ static void xs_va_unregister_locked(struct xs_device *dev, struct xs_resource *r
     AcquireSRWLockExclusive(&dev->va_index.lock);
     xs_vai_remove(&dev->va_index, node->base, node->size, res, node->seq, &dev->va_history);
     ReleaseSRWLockExclusive(&dev->va_index.lock);
+    xs_linear_invalidate_locked(dev, node->base, node->size);
     last = --dev->va_count;
     if (i != last)
     {

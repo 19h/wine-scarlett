@@ -127,6 +127,22 @@ uses the same inputs and forces counted creation to fail after the ordinary
 bind. Neither mode submits captured shader work. Use an isolated software
 Vulkan runner for these fixtures on a desktop host.
 
+## GameInput evdev regression test
+
+The Linux fixture links the built Unix backend with simulated device I/O.
+It holds discovery open until the caller has submitted two motor updates,
+then checks coalescing, explicit stop and slot replacement. A five-second
+alarm catches deadlock. Run from the configured build directory with
+`src` set to the Wine source directory, using Bash for brace expansion.
+
+```bash
+make dlls/gameinput/gameinput.so
+cc -O2 -Wall -DWINE_UNIX_LIB -D__WINESRC__ -Iinclude -I"$src/include" \
+    "$src/tools/xs-replay/gameinput-evdev.c" dlls/gameinput/unixlib.o \
+    -pthread -Wl,--wrap={clock_gettime,open,read,write,close,ioctl} -o gameinput-evdev
+./gameinput-evdev
+```
+
 ## Capture
 
 Compile the optional file trigger in the private workspace.

@@ -129,7 +129,6 @@ struct xs_desc_table_binding
     UINT64 mirror_certificate;
     struct gameos_read_epoch mirror_epochs[4];
     UINT32 mirror_epoch_count;
-    UINT32 mirror_q_gen[4];
     BYTE *records;
 };
 
@@ -3322,8 +3321,8 @@ static FORCEINLINE bool xs_desc_va_unchanged(const struct xs_device *dev, const 
     return current == ReadAcquire64(&dev->va_index.change);
 }
 
-/* A published mirror still needs a note on every recording list. Reuse its
- * view only while both the ring quarter and any SRV read-layout proof hold. */
+/* Each recording must pin the published mirrors. Check SRV readability
+ * again even when this list already owns all the pins. */
 static bool xs_desc_table_reuse_mirrors(const struct xs_desc_table_binding *binding)
 {
     const struct xs_desc_table_mirror *mirrors = binding->mirror_count > ARRAY_SIZE(binding->mirrors)
@@ -3337,12 +3336,6 @@ static bool xs_desc_table_reuse_mirrors(const struct xs_desc_table_binding *bind
     noted = &cl->noted_mirror_tables[certificate & (ARRAY_SIZE(cl->noted_mirror_tables) - 1)];
     if (certificate && *noted == certificate)
     {
-        /* A list replaces a note only after its old quarter is recycled.
-         * While these generations match, its original notes still apply. */
-        for (i = 0; i < ARRAY_SIZE(binding->mirror_q_gen); ++i)
-            if (binding->mirror_q_gen[i] && binding->mirror_q_gen[i]
-                    != __atomic_load_n(&cl->dev->transient_q_gen[i], __ATOMIC_RELAXED)) return false;
-
         if (binding->mirror_epoch_count <= ARRAY_SIZE(binding->mirror_epochs))
         {
             for (i = 0; i < binding->mirror_epoch_count; ++i)
@@ -3652,15 +3645,11 @@ static void xs_desc_table_store_mirrors(struct xs_desc_table_binding *binding,
     binding->mirror_certificate = 0;
     if (count <= ARRAY_SIZE(binding->mirrors)) return;
 
-    memset(binding->mirror_q_gen, 0, sizeof(binding->mirror_q_gen));
     for (i = 0; i < count; ++i)
     {
         const struct xs_desc_table_mirror *mirror = &mirrors[i];
-        UINT32 *generation = &binding->mirror_q_gen[mirror->ref.quarter];
         UINT32 j;
 
-        if (*generation && *generation != mirror->ref.q_gen) return;
-        *generation = mirror->ref.q_gen;
         if (!mirror->epoch.sequence || epoch_count > ARRAY_SIZE(binding->mirror_epochs)) continue;
         for (j = 0; j < epoch_count; ++j)
         {

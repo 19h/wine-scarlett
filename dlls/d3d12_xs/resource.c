@@ -4451,13 +4451,27 @@ static void xs_mark_remapped_bucket(struct xs_device *dev, const struct xs_va_in
     }
 }
 
+/* The 8 MiB cutoff for inserting a resource in the small buckets need
+ * not limit the span of a query. Keep the short walk for small spans.
+ * For wider ones, budget one scattered bucket probe per cache line of
+ * pointers a linear scan would read, at most one table's worth. */
+static bool xs_va_use_range_index(const struct xs_device *dev, const struct xs_va_index *ix,
+        UINT64 start, UINT64 end)
+{
+    UINT32 count = ix == &dev->raw_range_index ? dev->raw_placed_count : dev->va_count;
+    UINT64 pages = ((end - 1) >> 16) - (start >> 16) + 1;
+
+    return ix->small_heads && (end - start <= (8ull << 20)
+            || (pages <= count / 8 && pages <= (1u << XS_VAI_SMALL_BITS)));
+}
+
 /* The device lock protects both indexes and the lifetime of their entries. */
 static bool xs_mark_remapped_index(struct xs_device *dev, const struct xs_va_index *ix,
         UINT64 start, UINT64 end, ULONGLONG now_ms)
 {
     UINT64 page;
 
-    if (!ix->small_heads || end - start > (8ull << 20)) return false;
+    if (!xs_va_use_range_index(dev, ix, start, end)) return false;
     for (page = start >> 16; page <= (end - 1) >> 16; ++page)
         xs_mark_remapped_bucket(dev, ix, ix->small_heads[xs_vai_hash(page, XS_VAI_SMALL_BITS)], start, end, page, 16, now_ms);
     for (page = start >> 24; page <= (end - 1) >> 24; ++page)
@@ -4604,7 +4618,7 @@ static bool xs_mark_stream_dirty_index(struct xs_device *dev, const struct xs_va
         UINT64 start, UINT64 end, UINT32 kind)
 {
     UINT64 page;
-    if (!ix->small_heads || end - start > (8ull << 20)) return false;
+    if (!xs_va_use_range_index(dev, ix, start, end)) return false;
     for (page = start >> 16; page <= (end - 1) >> 16; ++page)
         xs_mark_stream_dirty_bucket(dev, ix, ix->small_heads[xs_vai_hash(page, XS_VAI_SMALL_BITS)], start, end, page, 16, kind);
     for (page = start >> 24; page <= (end - 1) >> 24; ++page)

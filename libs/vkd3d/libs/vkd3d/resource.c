@@ -3667,6 +3667,7 @@ static void d3d12_desc_mark_group_mask(struct d3d12_descriptor_heap *heap, unsig
         struct d3d12_device *device)
 {
     struct d3d12_descriptor_dirty_group *group = &heap->dirty_groups[i];
+    bool linked = false;
     uint64_t state;
     unsigned int head;
 
@@ -3677,7 +3678,6 @@ static void d3d12_desc_mark_group_mask(struct d3d12_descriptor_heap *heap, unsig
      * thread set the first dirty bit and has yet to enqueue the group. */
     vkd3d_mutex_lock(&heap->dirty_group_mutex);
     state = __atomic_load_n(&group->state, __ATOMIC_ACQUIRE);
-    head = 0;
     if (state && !(state & VKD3D_DESCRIPTOR_GROUP_LINKED))
     {
         do
@@ -3686,10 +3686,14 @@ static void d3d12_desc_mark_group_mask(struct d3d12_descriptor_heap *heap, unsig
             group->next = head;
         } while (!vkd3d_atomic_compare_exchange_u32(&heap->dirty_list_head, head, i));
         __atomic_fetch_or(&group->state, VKD3D_DESCRIPTOR_GROUP_LINKED, __ATOMIC_RELEASE);
+        linked = true;
     }
     vkd3d_mutex_unlock(&heap->dirty_group_mutex);
 
-    if (head == UINT_MAX)
+    /* Count newly queued groups, not just empty-to-nonempty transitions.
+     * The device coalesces notifications within a write batch and across
+     * batches. A skipped first wake must not silence an entire heap. */
+    if (linked)
         d3d12_device_notify_descriptor_write(device);
 }
 

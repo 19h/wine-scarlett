@@ -259,11 +259,31 @@ HRESULT CDECL XGWineCopyTextureBand(struct xg_computer *c, void *linear_data, UI
 HRESULT CDECL XGWineCopyTextureSpan(struct xg_computer *c, void *linear_data, UINT32 subresource,
         const void *tiled_data, UINT64 origin, UINT64 size, UINT32 row_pitch, UINT32 rows)
 {
+    const struct xg_plane_swizzle *swiz = &c->swiz[0];
+    const XG_MIPLEVEL_LAYOUT *mip;
     UINT32 band_rows, block_height;
+    UINT32 level, slice;
     UINT64 band_bytes;
 
-    if (FAILED(XGWineGetTextureBandLayout(c, subresource, origin, size, rows, &band_rows, &block_height, &band_bytes))
-            || row_pitch < (UINT64)c->layout.Plane[0].MipLayout[subresource % c->swiz[0].mips].WidthElements * c->swiz[0].bpe)
+    if (!swiz->mips) return E_INVALIDARG;
+    level = subresource % swiz->mips;
+    slice = subresource / swiz->mips;
+    mip = &c->layout.Plane[0].MipLayout[level];
+    if (row_pitch < (UINT64)mip->WidthElements * swiz->bpe) return E_INVALIDARG;
+    if (mip->IsMipTail)
+    {
+        /* Tail levels share the first tile of the slice. Their X/Y offsets
+         * select elements within that tile, not separately based bands. */
+        if (c->layout.Planes != 1 || swiz->dim != XG_RESOURCE_DIMENSION_TEXTURE2D
+                || !swiz->block_log2 || swiz->thick || swiz->samples != 1 || slice >= swiz->depth_or_array
+                || !rows || rows != mip->HeightElements || !mip->WidthElements
+                || origin != swiz->base_offset + (UINT64)slice * swiz->slice_size
+                || size < (UINT64_C(1) << swiz->block_log2)
+                || (UINT64)swiz->mip_tail_x[level] + mip->WidthElements > swiz->tile_w
+                || (UINT64)swiz->mip_tail_y[level] + rows > swiz->tile_h)
+            return E_INVALIDARG;
+    }
+    else if (FAILED(XGWineGetTextureBandLayout(c, subresource, origin, size, rows, &band_rows, &block_height, &band_bytes)))
         return E_INVALIDARG;
     return xg_copy_subresource(&c->layout.Plane[0], &c->swiz[0], (void *)tiled_data, subresource, linear_data,
             row_pitch, 0, true, 0, rows, 0, origin, size);

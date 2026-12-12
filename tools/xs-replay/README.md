@@ -624,6 +624,12 @@ expect GPU detiling. Use `--resident-mips` to update mip one in both slices
 of 16 texture arrays while mip zero is inaccessible. The fixture checks
 all ten subresources per texture across loss and restoration of CPU access.
 
+Use `--raw-tail` with CPU detiling to alternate writes to the base level
+and the last mip of each array slice. Several levels share a single tiled
+source span. The fixture checks every row on every pass and verifies that
+a base-only rewrite stages just the base level after warmup. Build both
+`xg_xs` and `d3d12_xs` from the tree under test.
+
 Use `--stream-recheck` to alternate stream notifications and ordinary
 uploads on a five-mip tiled texture. A notification changes a texel outside
 the sampled bytes, an ordinary upload restores it, and a second notification

@@ -10350,8 +10350,10 @@ struct xs_texture_upload_batch
 
 struct xs_texture_pack_task
 {
-    UINT32 job, first_row, end_row;
+    UINT16 job, mip_count;
+    UINT32 first_row, end_row;
 };
+C_ASSERT(XS_TEXTURE_PACK_BATCH_SIZE <= UINT16_MAX);
 
 struct xs_texture_pack
 {
@@ -10423,15 +10425,9 @@ static bool xs_reserve_texture_snapshot(struct xs_texture_snapshot *snapshot, SI
     return true;
 }
 
-static bool xs_pack_texture_span(xs_copy_texture_span_fn copy_span, struct xs_texture_upload *job,
+static bool xs_detile_texture_snapshot(xs_copy_texture_span_fn copy_span, struct xs_texture_upload *job,
         struct xs_texture_snapshot *snapshot)
 {
-    const BYTE *src = (const BYTE *)job->res->cpu_ptr + job->src_offset;
-
-    if (!xs_reserve_texture_snapshot(snapshot, job->src_size)) return false;
-    /* Detile the same immutable bytes the digest describes. A later guest
-     * write can only affect the next comparison, including through an alias. */
-    if (!xs_hash128_guarded(snapshot->data, src, job->src_size, &job->digest)) return false;
     if (FAILED(copy_span(job->res->xg_comp, job->mapped, job->sub, snapshot->data, job->src_offset,
             job->src_size, job->footprint.Footprint.RowPitch, job->rows)))
     {
@@ -10440,6 +10436,18 @@ static bool xs_pack_texture_span(xs_copy_texture_span_fn copy_span, struct xs_te
     }
     job->captured = true;
     return true;
+}
+
+static bool xs_pack_texture_span(xs_copy_texture_span_fn copy_span, struct xs_texture_upload *job,
+        struct xs_texture_snapshot *snapshot)
+{
+    const BYTE *src = (const BYTE *)job->res->cpu_ptr + job->src_offset;
+
+    /* Detile the same immutable bytes the digest describes. A later guest
+     * write can only affect the next comparison, including through an alias. */
+    return xs_reserve_texture_snapshot(snapshot, job->src_size)
+            && xs_hash128_guarded(snapshot->data, src, job->src_size, &job->digest)
+            && xs_detile_texture_snapshot(copy_span, job, snapshot);
 }
 
 static bool xs_ensure_texture_upload(struct xs_texture_pack *pack, struct xs_texture_upload *job)
@@ -10671,6 +10679,35 @@ static bool xs_pack_texture(struct xs_texture_pack *pack, struct xs_texture_uplo
             && xs_pack_texture_span(pack->copy_span, job, snapshot)) || xs_pack_texture_subresource(job);
 }
 
+/* Several small mips can occupy the same tile in a slice. Capture the tile
+ * once, but check each host mip against its own last successful copy. */
+static void xs_pack_texture_mips(struct xs_texture_pack *pack, struct xs_texture_upload *job,
+        UINT32 count, struct xs_texture_snapshot *snapshot)
+{
+    const BYTE *src = (const BYTE *)job->res->cpu_ptr + job->src_offset;
+    struct xs_h128 digest;
+    bool captured;
+
+    captured = (pack->check_only || xs_reserve_texture_snapshot(snapshot, job->src_size))
+            && xs_hash128_guarded(pack->check_only ? NULL : snapshot->data, src, job->src_size, &digest);
+    for (; count; --count, ++job)
+    {
+        if (captured && job->source->captured && job->source->digest.lo == digest.lo
+                && job->source->digest.hi == digest.hi)
+        {
+            job->copied = job->unchanged = true;
+            continue;
+        }
+        if (pack->check_only || !xs_ensure_texture_upload(pack, job)) continue;
+        if (captured)
+        {
+            job->digest = digest;
+            if ((job->copied = xs_detile_texture_snapshot(pack->copy_span, job, snapshot))) continue;
+        }
+        job->copied = xs_pack_texture_subresource(job);
+    }
+}
+
 static void CALLBACK xs_detile_uploads(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
 {
     struct xs_texture_pack *pack = context;
@@ -10682,7 +10719,9 @@ static void CALLBACK xs_detile_uploads(PTP_CALLBACK_INSTANCE instance, void *con
         const struct xs_texture_pack_task *task = &pack->tasks[i];
         struct xs_texture_upload *job = &pack->jobs[task->job];
 
-        if (!task->end_row)
+        if (task->mip_count)
+            xs_pack_texture_mips(pack, job, task->mip_count, &temporary);
+        else if (!task->end_row)
         {
             struct xs_texture_snapshot *snapshot = &temporary;
 
@@ -10870,6 +10909,22 @@ static bool xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_up
         UINT32 part;
 
         if (job->gpu_detile) continue;
+        if (job->try_delta && job->src_size < 65536 && !job->source->unsupported)
+        {
+            UINT32 first = i;
+
+            while (i + 1 < batch->count)
+            {
+                const struct xs_texture_upload *next = &batch->jobs[i + 1];
+
+                if (next->res != job->res || next->src_offset != job->src_offset || next->src_size != job->src_size
+                        || next->gpu_detile || !next->try_delta || next->source->unsupported)
+                    break;
+                ++i;
+            }
+            pack.tasks[pack.count++] = (struct xs_texture_pack_task){.job = first, .mip_count = i - first + 1};
+            continue;
+        }
         if (!job->mapped || job->try_bands || !pack.copy_rows || !job->res->is_tiled
                 || job->res->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
                 || job->rows < 64 || job->bytes < (256u << 10))
@@ -10878,7 +10933,7 @@ static bool xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_up
             continue;
         }
         for (part = 0; part < XS_TEXTURE_PACK_WORKERS; ++part)
-            pack.tasks[pack.count++] = (struct xs_texture_pack_task){i,
+            pack.tasks[pack.count++] = (struct xs_texture_pack_task){i, 0,
                     part * job->rows / XS_TEXTURE_PACK_WORKERS, (part + 1) * job->rows / XS_TEXTURE_PACK_WORKERS};
         job->copied = true;
     }
@@ -11106,7 +11161,7 @@ static bool xs_process_placed_textures(struct xs_upload_recording *upload,
             if (batch.copy_span && res->is_raw_placed && res->is_tiled
                     && res->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
                     && !(res->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-                    && res->xg_host_footprints && job.src_size >= 65536
+                    && res->xg_host_footprints && (job.src_size >= 65536 || res->xg_mips > 1)
                     && (small_snapshot || (band_uploads && job.src_size <= XS_TEXTURE_MAX_BANDS * XS_TEXTURE_SNAPSHOT_LIMIT)))
                 job.source = &res->xg_host_footprints[sub - res->host_base_mip];
             if (job.source && readable_set_changed && job.source->bands)
@@ -11115,8 +11170,8 @@ static bool xs_process_placed_textures(struct xs_upload_recording *upload,
                 job.source->bands->capture_mask = job.source->bands->last_changed = 0;
             }
             job.try_delta = job.source && try_delta && small_snapshot;
-            job.try_bands = job.source && try_delta && job.rows && band_uploads && !job.source->no_bands
-                    && (!job.source->bands || !job.source->bands->suspended);
+            job.try_bands = job.source && try_delta && job.src_size >= 65536 && job.rows && band_uploads
+                    && !job.source->no_bands && (!job.source->bands || !job.source->bands->suspended);
 
             /* Consume the dirty mark before any worker reads guest bytes.
              * A writer during packing can then request another upload. */

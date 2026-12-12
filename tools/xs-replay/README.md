@@ -491,6 +491,18 @@ recording, including a view too short for transfer substitution. The test
 checks both full readbacks on every execution. Run with the trial enabled and
 disabled on the software runner.
 
+Run the watch layout fixture without arguments to check both retained plans
+and VirtualQuery results. It changes unrelated protections between backwards
+queries, restores a boundary page, wraps the layout journal after decommit,
+and replaces an allocation at the same address. Query time is informational.
+
+```sh
+x86_64-w64-mingw32-gcc -O2 -Wall -idirafter include \
+    -o "$scene/xs-watch-layout.exe" tools/xs-replay/xs-watch-layout.c
+env -u DISPLAY WINE_GAMEOS=1 WINEPREFIX="$test_prefix" \
+    "$wine_build/wine" "$scene/xs-watch-layout.exe"
+```
+
 The readback publication fixture checks a delayed copy across two layout
 regions, including same-address replacement, decommit, reset, protection
 changes, row padding and write watch. Run it against the matching Unix NTDLL.

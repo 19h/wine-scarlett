@@ -4806,9 +4806,9 @@ static void __attribute__((target("avx2"))) xs_desc_diff_block_avx2(
 
 struct xs_desc_page_scan_stats
 {
-    volatile LONG skip_unmap, need_glob, admit_empty, admit_new, remapped, va_miss, va_drop;
-    volatile LONG slots_scanned, slots_diff, slots_recheck;
-    volatile LONG kind_cbv, kind_bsrv, kind_tok, kind_zero, kind_other;
+    LONG skip_unmap, need_glob, admit_empty, admit_new, remapped, va_miss, va_drop;
+    LONG slots_scanned, slots_diff, slots_recheck;
+    LONG kind_cbv, kind_bsrv, kind_tok, kind_zero, kind_other;
 };
 
 /* Take the bytes once. A guest write after the snapshot remains armed for
@@ -4844,7 +4844,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
     {
         if (xpage >= XS_DESC_MAX_XBOX_PAGES || !__atomic_load_n(&h->ring_pt[xpage], __ATOMIC_ACQUIRE))
         {
-            if (st) __atomic_fetch_add(&st->skip_unmap, 1, __ATOMIC_RELAXED);
+            if (st) ++st->skip_unmap;
             return;
         }
     }
@@ -4860,12 +4860,12 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
     }
     if (!page && !(page = xs_desc_admit_watch_page(dev, h, idx, end, records)))
     {
-        if (st) __atomic_fetch_add(&st->admit_empty, 1, __ATOMIC_RELAXED);
+        if (st) ++st->admit_empty;
         return;
     }
     if (page->page_id != block + 1)
     {
-        if (st) __atomic_fetch_add(&st->admit_new, 1, __ATOMIC_RELAXED);
+        if (st) ++st->admit_new;
         page->page_id = block + 1;
         page->bypass = 0;
         page->primed = false;
@@ -4888,7 +4888,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
 #endif
     if (remapped)
     {
-        if (st) __atomic_fetch_add(&st->remapped, 1, __ATOMIC_RELAXED);
+        if (st) ++st->remapped;
         /* A remapped pool page was freshly zeroed on the host: every slot (buffer, texture
          * token, or sampler) must be re-mirrored, not only previously VA-mapped buffer slots. */
         memset(page->accepted, 0, sizeof(page->accepted));
@@ -4898,10 +4898,10 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
     }
     else if (!xs_desc_va_unchanged(dev, &page->va_range, &page->va_regions, page->va_generation, generation))
     {
-        if (st) __atomic_fetch_add(&st->va_miss, 1, __ATOMIC_RELAXED);
+        if (st) ++st->va_miss;
         if (!xs_desc_keep_watch_mappings(dev, page, generation, diff))
         {
-            if (st) __atomic_fetch_add(&st->va_drop, 1, __ATOMIC_RELAXED);
+            if (st) ++st->va_drop;
             for (i = 0; i < ARRAY_SIZE(page->mapped); ++i)
                 page->accepted[i] &= ~page->mapped[i];
             memset(page->mapped, 0, sizeof(page->mapped));
@@ -4932,13 +4932,13 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
                 if (st)
                 {
                     const UINT32 *dw = records[slot];
-                    __atomic_fetch_add(&st->slots_scanned, 1, __ATOMIC_RELAXED);
-                    if (diff[w] & bit) __atomic_fetch_add(&st->slots_diff, 1, __ATOMIC_RELAXED);
-                    if (dw[0] == XS_DESC_TOKEN_MAGIC) __atomic_fetch_add(&st->kind_tok, 1, __ATOMIC_RELAXED);
-                    else if (xs_is_cbv(dw)) __atomic_fetch_add(&st->kind_cbv, 1, __ATOMIC_RELAXED);
-                    else if (xs_is_buffer_srv(dw)) __atomic_fetch_add(&st->kind_bsrv, 1, __ATOMIC_RELAXED);
-                    else if (!(dw[0]|dw[1]|dw[2]|dw[3]|dw[4]|dw[5]|dw[6]|dw[7])) __atomic_fetch_add(&st->kind_zero, 1, __ATOMIC_RELAXED);
-                    else __atomic_fetch_add(&st->kind_other, 1, __ATOMIC_RELAXED);
+                    ++st->slots_scanned;
+                    if (diff[w] & bit) ++st->slots_diff;
+                    if (dw[0] == XS_DESC_TOKEN_MAGIC) ++st->kind_tok;
+                    else if (xs_is_cbv(dw)) ++st->kind_cbv;
+                    else if (xs_is_buffer_srv(dw)) ++st->kind_bsrv;
+                    else if (!(dw[0]|dw[1]|dw[2]|dw[3]|dw[4]|dw[5]|dw[6]|dw[7])) ++st->kind_zero;
+                    else ++st->kind_other;
                 }
                 {
                     const UINT32 *dw = records[slot];
@@ -4966,7 +4966,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
                         xs_desc_watch_map_slot(page, slot, h->entries[first + slot].gpu_va);
                 }
                 else if (st)
-                    __atomic_fetch_add(&st->slots_recheck, 1, __ATOMIC_RELAXED);
+                    ++st->slots_recheck;
             }
         }
     }
@@ -5109,13 +5109,13 @@ struct xs_desc_page_scan_job
     volatile LONG worker_seq;
 };
 
-static void xs_desc_sync_page_slice(const struct xs_desc_page_scan_job *job, ULONG_PTR d0, ULONG_PTR d1)
+static void xs_desc_sync_page_slice(const struct xs_desc_page_scan_job *job, ULONG_PTR d0, ULONG_PTR d1,
+        struct xs_desc_page_scan_stats *st)
 {
     struct xs_device *dev = job->dev;
     struct xs_desc_heap *h = job->h;
     UINT32 inc = job->inc, total = job->total;
     UINT64 base_va = job->base_va, end_va = job->end_va, gran = job->gran;
-    struct xs_desc_page_scan_stats *st = job->stats;
     struct xs_desc_watch_scan scan = {h, ~0u}, *prev = xs_desc_current_scan;
     struct xs_stride_dirty *dirty = xs_stride_writer(h);
     bool changed = false;
@@ -5147,7 +5147,7 @@ static void xs_desc_sync_page_slice(const struct xs_desc_page_scan_job *job, ULO
                         && (xpage >= XS_DESC_MAX_XBOX_PAGES
                             || !__atomic_load_n(&h->ring_pt[xpage], __ATOMIC_ACQUIRE)))
                 {
-                    if (st) __atomic_fetch_add(&st->skip_unmap, 1, __ATOMIC_RELAXED);
+                    if (st) ++st->skip_unmap;
                     idx_s = next;
                     continue;
                 }
@@ -5172,7 +5172,7 @@ static void xs_desc_sync_page_slice(const struct xs_desc_page_scan_job *job, ULO
                     else
                     {
                         ReleaseSRWLockExclusive(&h->watch_admit_lock);
-                        if (st) __atomic_fetch_add(&st->need_glob, 1, __ATOMIC_RELAXED);
+                        if (st) ++st->need_glob;
                         xs_desc_unlock_pages(dev, &guard);
                         xs_desc_lock_global(dev);
                         xs_desc_scan_watch_block_locked(dev, h, idx_s, next, st, &scan);
@@ -5208,6 +5208,7 @@ static void xs_desc_sync_page_slice(const struct xs_desc_page_scan_job *job, ULO
 static void CALLBACK xs_desc_sync_page_worker(PTP_CALLBACK_INSTANCE inst, void *ctx, PTP_WORK work)
 {
     struct xs_desc_page_scan_job *job = ctx;
+    struct xs_desc_page_scan_stats local = {0};
     struct vkd3d_descriptor_write_batch wb;
     struct xs_stage_watch_cache *prev_watch = xs_stage_context.watch;
     bool wb_active = false;
@@ -5231,11 +5232,34 @@ static void CALLBACK xs_desc_sync_page_worker(PTP_CALLBACK_INSTANCE inst, void *
         if (first < 0 || (ULONG_PTR)first >= job->count) break;
         d0 = (ULONG_PTR)first;
         d1 = min(d0 + 16u, job->count);
-        xs_desc_sync_page_slice(job, d0, d1);
+        xs_desc_sync_page_slice(job, d0, d1, job->stats ? &local : NULL);
     }
     if (job->set_group_batch) job->set_group_batch(NULL);
     if (wb_active) job->end_write_batch(&wb);
     xs_stage_context.watch = prev_watch;
+
+    /* Count locally so profiling a large dirty heap does not serialize
+     * the scan workers on the same cache line for every descriptor. */
+    if (job->stats)
+    {
+#define ADD_STAT(field) __atomic_fetch_add(&job->stats->field, local.field, __ATOMIC_RELAXED)
+        ADD_STAT(skip_unmap);
+        ADD_STAT(admit_empty);
+        ADD_STAT(admit_new);
+        ADD_STAT(remapped);
+        ADD_STAT(va_miss);
+        ADD_STAT(va_drop);
+        ADD_STAT(slots_scanned);
+        ADD_STAT(slots_diff);
+        ADD_STAT(kind_tok);
+        ADD_STAT(kind_cbv);
+        ADD_STAT(kind_bsrv);
+        ADD_STAT(kind_zero);
+        ADD_STAT(kind_other);
+        ADD_STAT(slots_recheck);
+        ADD_STAT(need_glob);
+#undef ADD_STAT
+    }
 }
 
 void xs_desc_sync_heap_page_list(struct xs_device *dev, struct xs_desc_heap *h,
@@ -5353,7 +5377,7 @@ void xs_desc_sync_heap_page_list(struct xs_device *dev, struct xs_desc_heap *h,
     }
     /* Single-threaded path for small dirty sets or fallback. */
     if (set_group_batch) set_group_batch(h->host_heap);
-    xs_desc_sync_page_slice(&job, 0, job.count);
+    xs_desc_sync_page_slice(&job, 0, job.count, job.stats);
     if (set_group_batch) set_group_batch(NULL);
 
 done:

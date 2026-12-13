@@ -18,6 +18,53 @@ Build the Vulkan layer, its JSON manifest, and the `gfxrecon-replay`, `gfxrecon-
 for replacement validation. Keep traces, screenshots, and shader corpora in
 the private runtime workspace.
 
+## Queue checkpoints after a GPU stall
+
+Set `VKD3D_QUEUE_CHECKPOINTS=1` on a device with
+`VK_NV_device_diagnostic_checkpoints`. Leave `XS_CHECKPOINTS` unset.
+The latter selects the older per-operation markers and changes XS batching.
+The queue mode adds two driver markers per host command list recording and
+keeps the most recent 1,024 attempted list executions per physical queue.
+This costs recording time, driver tracking and a short history lock per
+batch. Use an uninstrumented control for performance measurements.
+
+Collect vkd3d error output from one process. Run
+`python3 tools/xs-replay/resolve-queue-checkpoints.py run.log` for JSON lines.
+The timeline wait watchdog can report CPU history after 15 seconds. Only
+confirmed Vulkan device loss permits a driver query. Each stage reports a
+recording boundary. The odd marker is the end and the preceding even marker
+is the beginning. An attempted batch can fail to submit. Replays share a
+recording ID and a reset can reuse the host list pointer. Check the retained
+matches, eviction count and window completeness before attributing work.
+A stage marker alone cannot identify a faulting instruction or prove that
+the entire list completed.
+
+Build the software fixture with a configured Wine build and Wine source
+tree. Run it under a disposable Wine prefix with the matching wined3d,
+Vulkan validation and a CPU Vulkan implementation with one queue family.
+It injects the NV extension, an optional second queue and synthetic submit
+failures in process. The CPU driver sees the successful submissions only.
+
+```sh
+x86_64-w64-mingw32-gcc -O2 -D_UCRT -D__WINESRC__ -D__WINE_PE_BUILD \
+    -I"$build/include" -I"$src/include" -I"$src/include/msvcrt" \
+    -I"$src/libs/vkd3d/include" -I"$src/libs/vkd3d/include/vulkan" \
+    -o queue-checkpoints.exe "$src/tools/xs-replay/queue-checkpoints.c" -lucrt -luuid
+unset XS_CHECKPOINTS VKD3D_QUEUE_CHECKPOINTS
+"$build/wine" queue-checkpoints.exe
+export VKD3D_QUEUE_CHECKPOINTS=1
+"$build/wine" queue-checkpoints.exe --enabled
+"$build/wine" queue-checkpoints.exe --wrap
+"$build/wine" queue-checkpoints.exe --unsupported
+XS_CHECKPOINTS=1 "$build/wine" queue-checkpoints.exe --ops
+```
+
+In the enabled run expect two timeout reports and two loss reports. The
+first loss has one direct match. The second has an ambiguous direct queue
+replay and an unresolved null async marker.
+With `--wrap`, each direct loss report retains 1,023 matching attempts and
+the first attempt of the new recording. Both synthetic devices must pass.
+
 ## Single-sample quad coverage
 
 `XS_DYNAMIC_QUAD_MASK=1` shares a masked pipeline across partial coverage

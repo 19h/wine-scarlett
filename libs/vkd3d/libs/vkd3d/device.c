@@ -2134,7 +2134,12 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
 
     /* GPU hang diagnostics: only when explicitly requested, the driver tracks checkpoints at a cost. */
     if (vulkan_info->NV_device_diagnostic_checkpoints && !getenv("XS_CHECKPOINTS"))
-        vulkan_info->NV_device_diagnostic_checkpoints = false;
+    {
+        const char *option = getenv("VKD3D_QUEUE_CHECKPOINTS");
+
+        device->queue_checkpoints = option && !strcmp(option, "1");
+        vulkan_info->NV_device_diagnostic_checkpoints = device->queue_checkpoints;
+    }
     if (vulkan_info->NV_device_diagnostics_config && !getenv("XS_NV_DIAG_CONFIG"))
         vulkan_info->NV_device_diagnostics_config = false;
     /* Opt-in CUDA/NVX interop for Streamline DLSS-G. */
@@ -4298,7 +4303,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_SetPrivateData(ID3D12Device9 *ifac
 
     if (guid && !memcmp(guid, &xs_dump_checkpoints_guid, sizeof(*guid)))
     {
-        vkd3d_device_dump_checkpoints(device);
+        vkd3d_device_report_checkpoints(device, VK_TIMEOUT);
         return S_OK;
     }
 
@@ -7057,6 +7062,10 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
 
     device->adapter_luid = create_info->adapter_luid;
     device->removed_reason = S_OK;
+    device->queue_checkpoints = false;
+    device->checkpoint_serial = 0;
+    device->checkpoint_timeout_reported = 0;
+    device->checkpoint_loss_reported = 0;
 
     device->vk_device = VK_NULL_HANDLE;
 

@@ -112,6 +112,45 @@ HRESULT vkd3d_signal_null_event(HANDLE h)
     return S_OK;
 }
 
+/* A recording may be executed more than once, even in a single submission.
+ * Snapshot its identity with the command buffer, never the mutable list at
+ * submit time. The history describes attempts, not GPU completions. */
+struct vkd3d_checkpoint_recording
+{
+    uintptr_t id, list;
+};
+
+struct vkd3d_checkpoint_entry
+{
+    struct vkd3d_checkpoint_recording recording;
+    uint64_t batch;
+    unsigned int index, count;
+};
+
+struct vkd3d_checkpoint_history
+{
+    /* A blocked driver call can own the queue mutex during a watchdog dump. */
+    struct vkd3d_mutex mutex;
+    uint64_t batch, total;
+    struct vkd3d_checkpoint_entry entries[1024];
+};
+
+static void vkd3d_queue_record_checkpoints(struct vkd3d_queue *queue, const struct vkd3d_cs_execute *execute)
+{
+    struct vkd3d_checkpoint_history *history = queue->checkpoint_history;
+    const struct vkd3d_checkpoint_recording *recordings;
+    unsigned int i;
+
+    if (!history) return;
+    recordings = (const struct vkd3d_checkpoint_recording *)&execute->buffers[execute->buffer_count];
+    vkd3d_mutex_lock(&history->mutex);
+    ++history->batch;
+    for (i = 0; i < execute->buffer_count; ++i)
+        history->entries[history->total++ % ARRAY_SIZE(history->entries)] =
+                (struct vkd3d_checkpoint_entry){recordings[i], history->batch, i, execute->buffer_count};
+    vkd3d_mutex_unlock(&history->mutex);
+}
+
 HRESULT vkd3d_queue_create(struct d3d12_device *device,
         uint32_t family_index, uint32_t queue_index, const VkQueueFamilyProperties *properties, struct vkd3d_queue **queue)
 {
@@ -122,6 +161,14 @@ HRESULT vkd3d_queue_create(struct d3d12_device *device,
         return E_OUTOFMEMORY;
 
     vkd3d_mutex_init(&object->mutex);
+    object->checkpoint_history = NULL;
+    if (device->queue_checkpoints)
+    {
+        if ((object->checkpoint_history = vkd3d_calloc(1, sizeof(*object->checkpoint_history))))
+            vkd3d_mutex_init(&object->checkpoint_history->mutex);
+        else
+            WARN("Failed to allocate queue checkpoint history.\n");
+    }
 
     object->completed_sequence_number = 0;
     object->submitted_sequence_number = 0;
@@ -174,6 +221,11 @@ void vkd3d_queue_destroy(struct vkd3d_queue *queue, struct d3d12_device *device)
         VK_CALL(vkDestroySemaphore(device->vk_device, queue->semaphores[i].vk_semaphore, NULL));
 
     vkd3d_free(queue->semaphores);
+    if (queue->checkpoint_history)
+    {
+        vkd3d_mutex_destroy(&queue->checkpoint_history->mutex);
+        vkd3d_free(queue->checkpoint_history);
+    }
 
     for (i = 0; i < ARRAY_SIZE(queue->old_vk_semaphores); ++i)
     {
@@ -225,6 +277,7 @@ static bool vkd3d_queue_submit_sparse_wait(struct vkd3d_queue *queue)
     if ((vr = VK_CALL(vkQueueSubmit(queue->vk_queue, 1, &submit, VK_NULL_HANDLE))) < 0)
     {
         queue->sparse_failed = true;
+        vkd3d_device_report_checkpoints(queue->device, vr);
         d3d12_device_mark_as_removed(queue->device, hresult_from_vk_result(vr),
                 "Failed to order queue work after a sparse bind, vr %d.", vr);
         return false;
@@ -417,12 +470,10 @@ static HRESULT vkd3d_enqueue_gpu_fence(struct vkd3d_fence_worker *worker,
     return S_OK;
 }
 
-void vkd3d_device_dump_checkpoints(const struct d3d12_device *device);
-
 static void vkd3d_wait_for_gpu_timeline_semaphore(struct vkd3d_fence_worker *worker,
         const struct vkd3d_waiting_fence *waiting_fence)
 {
-    const struct d3d12_device *device = worker->device;
+    struct d3d12_device *device = worker->device;
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     VkSemaphoreWaitInfoKHR wait_info;
     VkResult vr;
@@ -436,17 +487,12 @@ static void vkd3d_wait_for_gpu_timeline_semaphore(struct vkd3d_fence_worker *wor
 
     if (device->vk_info.NV_device_diagnostic_checkpoints)
     {
-        /* Watchdog: a GPU fault on one channel may stall without ever reporting device loss; dump the
-         * checkpoints once if a wait exceeds ~15 s so the stuck command can be identified. */
-        static unsigned int dumped;
+        /* Timeouts can report CPU history, but only device loss permits an NV query. */
         unsigned int n;
         for (n = 0; (vr = VK_CALL(vkWaitSemaphoresKHR(device->vk_device, &wait_info, 5000000000ull))) == VK_TIMEOUT; ++n)
         {
-            if (n == 2 && !vkd3d_atomic_exchange_u32(&dumped, 1))
-            {
-                ERR("GPU wait exceeded 15 s (value %#"PRIx64"); dumping checkpoints.\n", waiting_fence->value);
-                vkd3d_device_dump_checkpoints(device);
-            }
+            if (n == 2)
+                vkd3d_device_report_checkpoints(device, vr);
         }
     }
     else
@@ -456,8 +502,7 @@ static void vkd3d_wait_for_gpu_timeline_semaphore(struct vkd3d_fence_worker *wor
     if (vr != VK_SUCCESS)
     {
         ERR("Failed to wait for Vulkan timeline semaphore, vr %d.\n", vr);
-        if (vr == VK_ERROR_DEVICE_LOST)
-            vkd3d_device_dump_checkpoints(device);
+        vkd3d_device_report_checkpoints(device, vr);
         return;
     }
 
@@ -481,6 +526,7 @@ static void vkd3d_wait_for_gpu_fence(struct vkd3d_fence_worker *worker,
     if (vr != VK_SUCCESS)
     {
         ERR("Failed to wait for Vulkan fence, vr %d.\n", vr);
+        vkd3d_device_report_checkpoints(device, vr);
         return;
     }
 
@@ -1617,6 +1663,13 @@ static HRESULT d3d12_command_list_begin_command_buffer(struct d3d12_command_list
     extern void vkd3d_xfer_diag_begin_cb(VkCommandBuffer cb);
     vkd3d_xfer_diag_begin_cb(buffer);
 
+    if (device->queue_checkpoints)
+    {
+        do
+            list->checkpoint_id = (uintptr_t)vkd3d_atomic_increment_u64(&device->checkpoint_serial) << 1;
+        while (!list->checkpoint_id);
+        VK_CALL(vkCmdSetCheckpointNV(buffer, (const void *)list->checkpoint_id));
+    }
     list->vk_command_buffer = buffer;
     list->is_recording = true;
     list->is_valid = true;
@@ -3084,6 +3137,8 @@ static HRESULT STDMETHODCALLTYPE d3d12_command_list_Close(ID3D12GraphicsCommandL
     if (list->is_predicated)
         VK_CALL(vkCmdEndConditionalRenderingEXT(list->vk_command_buffer));
 
+    if (list->device->queue_checkpoints)
+        VK_CALL(vkCmdSetCheckpointNV(list->vk_command_buffer, (const void *)(list->checkpoint_id | 1)));
     if ((vr = VK_CALL(vkEndCommandBuffer(list->vk_command_buffer))) < 0)
     {
         WARN("Failed to end command buffer, vr %d.\n", vr);
@@ -8324,43 +8379,102 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetMarker(ID3D12GraphicsCommand
 
     /* With VK_NV_device_diagnostic_checkpoints a marker becomes a GPU checkpoint whose last
      * reached value per pipeline stage is reported after a device loss. */
-    if (!list->device->vk_info.NV_device_diagnostic_checkpoints || !data || !size)
+    if (!list->device->vk_info.NV_device_diagnostic_checkpoints || list->device->queue_checkpoints || !data || !size)
         return;
     memcpy(&marker, data, min(size, sizeof(marker)));
     VK_CALL(vkCmdSetCheckpointNV(list->vk_command_buffer, (const void *)(uintptr_t)marker));
 }
 
-/* After a device loss, report the last checkpoint each queue reached in each pipeline stage. */
-void vkd3d_device_dump_checkpoints(const struct d3d12_device *device)
+static void vkd3d_queue_report_history(struct vkd3d_queue *queue, const char *name, uint32_t report)
+{
+    struct vkd3d_checkpoint_history *history = queue->checkpoint_history;
+    struct vkd3d_checkpoint_entry *entries;
+    unsigned int count, i;
+    uint64_t first;
+
+    if (!history || !(entries = vkd3d_malloc(sizeof(history->entries))))
+    {
+        ERR("Missing queue history for %s on device %p.\n", name, queue->device);
+        return;
+    }
+    vkd3d_mutex_lock(&history->mutex);
+    count = min(history->total, ARRAY_SIZE(history->entries));
+    first = history->total - count;
+    for (i = 0; i < count; ++i)
+        entries[i] = history->entries[(first + i) % ARRAY_SIZE(history->entries)];
+    vkd3d_mutex_unlock(&history->mutex);
+
+    ERR("QUEUE_WINDOW queue=%s report=%u first=%"PRIu64" count=%u\n", name, report, first, count);
+    for (i = 0; i < count; ++i)
+        ERR("QUEUE_HISTORY queue=%s report=%u pos=%"PRIu64" batch=%"PRIu64" index=%u/%u list=%p begin=%#"PRIx64"\n",
+                name, report, first + i, entries[i].batch, entries[i].index, entries[i].count,
+                (void *)entries[i].recording.list, (uint64_t)entries[i].recording.id);
+    vkd3d_free(entries);
+}
+
+void vkd3d_device_report_checkpoints(struct d3d12_device *device, VkResult reason)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
-    struct vkd3d_queue *queues[3];
-    static const char * const names[3] = {"direct", "compute", "copy"};
-    static uint32_t dumped;
+    static const char * const names[] = {"direct", "async_direct", "compute", "copy"};
+    static uint32_t report_serial;
+    struct vkd3d_queue *queues[ARRAY_SIZE(names)];
+    uint32_t report;
     unsigned int q, i;
 
-    if (!device->vk_info.NV_device_diagnostic_checkpoints || vkd3d_atomic_increment_u32(&dumped) != 1)
+    if (!device->vk_info.NV_device_diagnostic_checkpoints)
         return;
+    if (reason == VK_TIMEOUT)
+    {
+        if (vkd3d_atomic_exchange_u32(&device->checkpoint_timeout_reported, 1)) return;
+        ERR("GPU timeout on device %p. No device loss confirmed, skipping NV query.\n", device);
+    }
+    else if (reason != VK_ERROR_DEVICE_LOST || vkd3d_atomic_exchange_u32(&device->checkpoint_loss_reported, 1))
+        return;
+
+    report = vkd3d_atomic_increment_u32(&report_serial);
+    ERR("QUEUE_REPORT report=%u device=%p reason=%d mode=%s\n", report, device, reason,
+            device->queue_checkpoints ? "list" : "op");
     queues[0] = device->direct_queue;
-    queues[1] = device->compute_queue;
-    queues[2] = device->copy_queue;
-    for (q = 0; q < 3; ++q)
+    queues[1] = device->async_direct_queue;
+    queues[2] = device->compute_queue;
+    queues[3] = device->copy_queue;
+    for (q = 0; q < ARRAY_SIZE(queues); ++q)
     {
         VkCheckpointDataNV *data;
         uint32_t count = 0;
 
-        if (!queues[q] || (q && queues[q] == queues[0]))
+        for (i = 0; i < q && queues[i] != queues[q]; ++i) {}
+        if (!queues[q] || i != q)
+        {
+            queues[q] = NULL;
             continue;
+        }
+        /* VUID-vkGetQueueCheckpointDataNV-queue-02025 requires device loss. */
+        if (reason != VK_ERROR_DEVICE_LOST) continue;
         VK_CALL(vkGetQueueCheckpointDataNV(queues[q]->vk_queue, &count, NULL));
-        if (!count || !(data = vkd3d_calloc(count, sizeof(*data))))
+        if (!count)
+        {
+            ERR("No checkpoint markers for %s on device %p.\n", names[q], device);
             continue;
+        }
+        if (!(data = vkd3d_calloc(count, sizeof(*data))))
+        {
+            ERR("Failed to allocate %u checkpoints for %s on device %p.\n", count, names[q], device);
+            continue;
+        }
         for (i = 0; i < count; ++i)
             data[i].sType = VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV;
         VK_CALL(vkGetQueueCheckpointDataNV(queues[q]->vk_queue, &count, data));
         for (i = 0; i < count; ++i)
-            ERR("CHECKPOINT queue=%s stage=%#x marker=%#"PRIx64"\n", names[q], data[i].stage,
-                    (uint64_t)(uintptr_t)data[i].pCheckpointMarker);
+            ERR("CHECKPOINT queue=%s stage=%#x marker=%#"PRIx64" report=%u mode=%s\n", names[q], data[i].stage,
+                    (uint64_t)(uintptr_t)data[i].pCheckpointMarker, report,
+                    device->queue_checkpoints ? "list" : "op");
         vkd3d_free(data);
+    }
+    if (device->queue_checkpoints)
+    {
+        for (q = 0; q < ARRAY_SIZE(queues); ++q)
+            if (queues[q]) vkd3d_queue_report_history(queues[q], names[q], report);
     }
 }
 
@@ -10610,6 +10724,7 @@ static unsigned int d3d12_command_queue_execute(struct d3d12_command_queue *comm
         submit_desc.signalSemaphoreCount = count;
         submit_desc.pSignalSemaphores = semaphores;
     }
+    vkd3d_queue_record_checkpoints(vkd3d_queue, execute);
     if ((sparse_wait = vkd3d_queue->sparse_wait_pending))
         vr = vkd3d_queue_execute_after_sparse(vkd3d_queue, &submit_desc, &timeline);
     else
@@ -10621,8 +10736,7 @@ static unsigned int d3d12_command_queue_execute(struct d3d12_command_queue *comm
         if (sparse_wait) vkd3d_queue->sparse_failed = true;
         vkd3d_queue_release(vkd3d_queue);
         ERR("Failed to submit queue(s), vr %d.\n", vr);
-        if (vr == VK_ERROR_DEVICE_LOST)
-            vkd3d_device_dump_checkpoints(command_queue->device);
+        vkd3d_device_report_checkpoints(command_queue->device, vr);
         if (execute->signal_count || sparse_wait)
             d3d12_device_mark_as_removed(command_queue->device, hresult_from_vk_result(vr),
                     "Failed to submit command lists with completion signals, vr %d.", vr);
@@ -10672,7 +10786,8 @@ static HRESULT d3d12_command_queue_enqueue_execute_sync(struct d3d12_command_que
     unsigned int i, total_ops = wait_count + 1 + signal_count;
     HRESULT hr;
 
-    if (!(buffers = vkd3d_calloc(command_list_count, sizeof(*buffers))))
+    if (!(buffers = vkd3d_calloc(command_list_count, sizeof(*buffers)
+            + (queue->device->queue_checkpoints ? sizeof(struct vkd3d_checkpoint_recording) : 0))))
     {
         ERR("Failed to allocate command buffer array.\n");
         return E_OUTOFMEMORY;
@@ -10714,6 +10829,11 @@ static HRESULT d3d12_command_queue_enqueue_execute_sync(struct d3d12_command_que
         }
 
         buffers[i] = cmd_list->vk_command_buffer;
+        if (queue->device->queue_checkpoints)
+        {
+            struct vkd3d_checkpoint_recording *recordings = (struct vkd3d_checkpoint_recording *)&buffers[command_list_count];
+            recordings[i] = (struct vkd3d_checkpoint_recording){cmd_list->checkpoint_id, (uintptr_t)command_lists[i]};
+        }
     }
 
     for (i = 0; i < wait_count; ++i)
@@ -10946,6 +11066,7 @@ static HRESULT d3d12_command_queue_signal(struct d3d12_command_queue *command_qu
     if (vr < 0)
     {
         WARN("Failed to submit signal operation, vr %d.\n", vr);
+        vkd3d_device_report_checkpoints(device, vr);
         goto fail_vkresult;
     }
 
@@ -11092,6 +11213,7 @@ static HRESULT d3d12_command_queue_wait_binary_semaphore_locked(struct d3d12_com
     if (vr < 0)
     {
         WARN("Failed to submit wait operation, vr %d.\n", vr);
+        vkd3d_device_report_checkpoints(command_queue->device, vr);
         hr = hresult_from_vk_result(vr);
         goto fail;
     }
@@ -11159,6 +11281,7 @@ static HRESULT d3d12_command_queue_wait_locked(struct d3d12_command_queue *comma
     if (vr < 0)
     {
         WARN("Failed to submit wait operation, vr %d.\n", vr);
+        vkd3d_device_report_checkpoints(command_queue->device, vr);
         return hresult_from_vk_result(vr);
     }
 
@@ -11441,6 +11564,7 @@ static void d3d12_command_queue_bind_sparse_buffers(struct d3d12_command_queue *
 
 failed:
     queue->sparse_failed = true;
+    vkd3d_device_report_checkpoints(device, vr);
     d3d12_device_mark_as_removed(device, hresult_from_vk_result(vr), "Sparse buffer binding failed, vr %d.", vr);
 done:
     vkd3d_queue_release(queue);

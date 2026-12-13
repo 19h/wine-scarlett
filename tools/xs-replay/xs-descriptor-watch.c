@@ -5,6 +5,7 @@
  * the backend's flush of a bound heap in the fenced submit timing.
  * Use --rewrite for hosts whose descriptor limit is below the XS paged heap size.
  * Append --write-payload to --paged-staged-distinct to refresh distinct mirrors.
+ * --paged-staged-wrap forces ring reuse between watched views in one submit.
  * Pass a byte width and watched page count after --write-payload,
  * --keep-payload or --revoke-payload to vary the distinct-view workload.
  * --paged-history-limit checks descriptor reuse across a large dirty range.
@@ -1578,7 +1579,8 @@ int main(int argc, char **argv)
             || (argc == 4 && api_distinct && !strcmp(argv[3], "--copy-records")));
     const bool bound = argc == 3 && !strcmp(argv[2], "--bound");
     const bool paged_rewrite = argc >= 2 && !strcmp(argv[1], "--paged-rewrite");
-    const bool staged_distinct = argc >= 2 && !strcmp(argv[1], "--paged-staged-distinct");
+    const bool staged_wrap = argc == 2 && !strcmp(argv[1], "--paged-staged-wrap");
+    const bool staged_distinct = staged_wrap || (argc >= 2 && !strcmp(argv[1], "--paged-staged-distinct"));
     const bool revoke_payload = staged_distinct && argc == 5 && !strcmp(argv[2], "--revoke-payload");
     const bool write_payload = revoke_payload || (staged_distinct && argc >= 3 && !strcmp(argv[2], "--write-payload"));
     const bool sized = staged_distinct && argc == 5 && (write_payload || !strcmp(argv[2], "--keep-payload"));
@@ -1648,8 +1650,8 @@ int main(int argc, char **argv)
                     : paged ? XS_DESC_HEAP_HOST_MAX + 1 : api_writes ? API_THREADS * API_SLOTS + (api_copy ? 2 : 0)
                     : timing ? PAGES * PAGE_SLOTS : 2 * PAGE_SLOTS,
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
-    /* Pages below the static boundary are permanently resident once mapped. */
-    const unsigned int first_slot = evict ? XS_DESC_STATIC_END
+    /* Static pages stay resident and can give raw views persistent backing. */
+    const unsigned int first_slot = (evict || staged) ? XS_DESC_STATIC_END
             : paged ? XS_DESC_RING_BASE + 20 * (1u << XS_DESC_PAGE_SHIFT) : 0;
     const unsigned int page_count = sized ? strtoul(argv[4], NULL, 0)
             : at_history_limit ? 2304 : overflow ? 640 : timing ? PAGES : 2;
@@ -1739,6 +1741,46 @@ int main(int argc, char **argv)
         METHOD(list, 32, set_heaps_fn)(list, 1, &heap);
     }
     CHECK(METHOD(list, 9, close_fn)(list));
+
+    if (staged_wrap)
+    {
+        /* First prime three adjacent slots. Then move the second view to
+         * the first descriptor and force the next two allocations to wrap
+         * into its quarter. All records change on every pass. After the
+         * fence, fresh views must be able to reclaim the original page. */
+        static const UINT indices[][3] = {{0, 1, 2}, {1, 3, 4}, {5, 6, 7}};
+        UINT64 original = 0;
+        UINT32 generation = 0;
+
+        for (pass = 0; pass < ARRAY_SIZE(indices); ++pass)
+        {
+            for (slot = 0; slot < ARRAY_SIZE(indices[pass]); ++slot)
+            {
+                UINT64 address = va + WIDTH + 256 * indices[pass][slot];
+
+                memset((void *)(UINT_PTR)address, 0x40 + 4 * pass + slot, 256);
+                write_view_sized(heap, first_slot + slot, address, false, 256);
+            }
+            if (pass) device->transient_head = device->transient_size - 256;
+            if (submit(queue, list, fence, done, pass + 1)) return 2;
+            EXPECT(device->transient_q_gen[0] != generation);
+            generation = device->transient_q_gen[0];
+            for (slot = 0; slot < ARRAY_SIZE(indices[pass]); ++slot)
+            {
+                const struct xs_desc_entry *entry = &heap->entries[first_slot + slot];
+                UINT64 offset = entry->staged_host_va - device->transient_gpu_va;
+                UINT64 address = va + WIDTH + 256 * indices[pass][slot];
+
+                EXPECT(entry->gpu_va == address && entry->staged_host_sz == 256);
+                EXPECT(offset < device->transient_size && device->transient_size - offset >= 256);
+                EXPECT(!memcmp((const BYTE *)device->transient_ptr + offset, (const void *)(UINT_PTR)address, 256));
+                if (!pass && !slot) original = offset;
+                if (pass == 2 && !slot) EXPECT(offset == original);
+            }
+        }
+        puts("Watched mirrors survived wrap within a submit and retired after its fence");
+        goto cleanup;
+    }
 
     if (api_writes)
     {

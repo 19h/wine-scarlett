@@ -1720,6 +1720,31 @@ static void init_logical_proc_info(void)
     numa_info.HighestNodeNumber = numa_node_count - 1;
 }
 
+/* Return the preferred class only if the topology actually distinguishes
+ * two classes and the entire machine fits in the supported group. */
+ULONG_PTR get_performance_core_mask(void)
+{
+    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *p;
+    ULONG_PTR fast = 0, other = 0;
+
+    if (cpu_count > sizeof(ULONG_PTR) * 8) return 0;
+    pthread_once( &logical_proc_init_once, init_logical_proc_info );
+    if (!logical_proc_info_ex) return 0;
+    p = logical_proc_info_ex;
+    while ((char *)p - (char *)logical_proc_info_ex < logical_proc_info_ex_size)
+    {
+        if (p->Relationship == RelationProcessorCore)
+        {
+            if (p->Processor.GroupCount != 1 || p->Processor.GroupMask[0].Group) return 0;
+            if (p->Processor.EfficiencyClass) fast |= p->Processor.GroupMask[0].Mask;
+            else other |= p->Processor.GroupMask[0].Mask;
+        }
+        p = (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)((char *)p + p->Size);
+    }
+    if (!other || (fast & other) || (fast | other) != get_system_affinity_mask()) return 0;
+    return fast;
+}
+
 static void read_dev_urandom( void *buf, ULONG len )
 {
     int fd = open( "/dev/urandom", O_RDONLY );

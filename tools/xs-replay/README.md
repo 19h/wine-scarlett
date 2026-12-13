@@ -334,6 +334,26 @@ remaining candidates against current ownership, generation and age. The
 host retirement fence and grace period still apply. The `RAW_SWEEP` line
 reports the completed scan and cumulative application time across batches.
 
+## GameOS worker placement on hybrid Linux CPUs
+
+On a host with separate performance and efficiency cores, adjacent console
+processor numbers can place an entire worker pool on just a few physical
+cores. Set `WINE_GAMEOS_FAST_CORES=1` for an opt-in trial. Wine can then
+expand a pool's affinity to all performance CPUs allowed at startup and
+by the current process mask. Affinity queries return the expanded mask.
+Leave the setting unset for applications that rely on disjoint pools.
+
+Only multi-CPU requests contained in the preferred class on the same
+process qualify. Single-CPU pins, mixed requests and normal Windows
+processes keep their usual behavior. The policy requires a complete
+single-group topology with both CPU classes.
+
+Build `gameos-worker-affinity.c` with a 64-bit MinGW compiler. Pass the
+expected performance CPU mask in hexadecimal with GameOS and the option
+enabled, or pass 0 for a control. Allow at least four performance CPUs.
+The test narrows its own process mask and checks the effective affinity
+of both its own thread and a suspended worker.
+
 ## GameInput evdev regression test
 
 The Linux fixture links the built Unix backend with simulated device I/O.

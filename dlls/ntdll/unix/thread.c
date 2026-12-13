@@ -2518,6 +2518,50 @@ NTSTATUS WINAPI NtQueryInformationThread( HANDLE handle, THREADINFOCLASS class,
     }
 }
 
+/* An opt-in placement policy for GameOS worker pools. Adjacent console
+ * processors can otherwise confine a whole pool to host SMT siblings.
+ * Preserve explicit single-processor pins, foreign threads and requests
+ * outside the preferred class. Queries report the effective affinity. */
+static ULONG_PTR gameos_worker_affinity( HANDLE handle, ULONG_PTR mask )
+{
+    ULONG_PTR allowed;
+    THREAD_BASIC_INFORMATION info;
+
+    if (!gameos_worker_mask || !(mask & (mask - 1)) || (mask & ~gameos_worker_mask)
+            || mask == gameos_worker_mask)
+        return mask;
+    if (handle != GetCurrentThread() && (NtQueryInformationThread( handle, ThreadBasicInformation,
+            &info, sizeof(info), NULL ) || HandleToULong( info.ClientId.UniqueProcess ) != pid))
+        return mask;
+    if (NtQueryInformationProcess( NtCurrentProcess(), ProcessAffinityMask, &allowed, sizeof(allowed), NULL )
+            || (mask & ~allowed))
+        return mask;
+    return gameos_worker_mask & allowed;
+}
+
+static NTSTATUS set_thread_affinity( HANDLE handle, ULONG_PTR mask, unsigned int flags )
+{
+    ULONG_PTR affinity = gameos_worker_affinity( handle, mask );
+    NTSTATUS status;
+
+    for (;;)
+    {
+        SERVER_START_REQ( set_thread_info )
+        {
+            req->handle = wine_server_obj_handle( handle );
+            req->affinity = affinity;
+            req->system_affinity = get_system_affinity_mask();
+            /* A group request can widen the process mask. Validate a placement
+             * override against the current process mask in the server instead. */
+            req->mask = affinity == mask ? flags : SET_THREAD_INFO_AFFINITY;
+            status = wine_server_call( req );
+        }
+        SERVER_END_REQ;
+        if (affinity == mask || status != STATUS_INVALID_PARAMETER) return status;
+        affinity = mask;
+    }
+}
+
 
 /******************************************************************************
  *              NtSetInformationThread  (NTDLL.@)
@@ -2588,23 +2632,8 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
     }
 
     case ThreadAffinityMask:
-    {
-        ULONG_PTR req_aff;
-
         if (length != sizeof(ULONG_PTR)) return STATUS_INVALID_PARAMETER;
-        req_aff = *(const ULONG_PTR *)data;
-
-        SERVER_START_REQ( set_thread_info )
-        {
-            req->handle   = wine_server_obj_handle( handle );
-            req->affinity = req_aff;
-            req->system_affinity = get_system_affinity_mask();
-            req->mask     = SET_THREAD_INFO_AFFINITY;
-            status = wine_server_call( req );
-        }
-        SERVER_END_REQ;
-        return status;
-    }
+        return set_thread_affinity( handle, *(const ULONG_PTR *)data, SET_THREAD_INFO_AFFINITY );
 
     case ThreadHideFromDebugger:
         if (length) return STATUS_INFO_LENGTH_MISMATCH;
@@ -2635,7 +2664,6 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
     case ThreadGroupInformation:
     {
         const GROUP_AFFINITY *req_aff;
-        ULONG_PTR affinity_mask;
 
         if (length != sizeof(*req_aff)) return STATUS_INVALID_PARAMETER;
         if (!data) return STATUS_ACCESS_VIOLATION;
@@ -2647,17 +2675,7 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
 
         /* Wine only supports max 64 processors */
         if (req_aff->Group) return STATUS_INVALID_PARAMETER;
-        affinity_mask = req_aff->Mask;
-        SERVER_START_REQ( set_thread_info )
-        {
-            req->handle   = wine_server_obj_handle( handle );
-            req->affinity = affinity_mask;
-            req->system_affinity = get_system_affinity_mask();
-            req->mask     = SET_THREAD_INFO_GROUP_AFFINITY;
-            status = wine_server_call( req );
-        }
-        SERVER_END_REQ;
-        return status;
+        return set_thread_affinity( handle, req_aff->Mask, SET_THREAD_INFO_GROUP_AFFINITY );
     }
 
     case ThreadNameInformation:

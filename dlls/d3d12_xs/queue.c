@@ -2268,6 +2268,10 @@ static void xs_frame_stat(struct xs_cmd_queue *pq)
     if (!log_now) return;
     if (s_last)
     {
+        /* Identify the measured interval, independent of when the log line
+         * reaches stderr. Retain the counter precision near a frame deadline. */
+        if (XS_GETENV("XS_FRAME_CLOCK"))
+            o += snprintf(buf + o, sizeof(buf) - o, " qpc=%I64d..%I64d@%I64d", s_last, now, fq.QuadPart);
         for (k = 0; k < XS_FT_COUNT && o < (int)sizeof(buf) - 64; ++k)
         {
             if (acc.ft_calls[k])

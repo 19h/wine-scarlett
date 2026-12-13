@@ -791,6 +791,34 @@ Run native benchmarks only on a GPU isolated from the desktop. The
 software frame event fixture accepts `--60hz` with
 `XS_FRAME_INTERVAL_US=16667` to check the clock without starting the title.
 
+### Check a moving interval against a frame budget
+
+Select an inclusive range of `FRAME_T` numbers from one run. Verify movement
+and the route separately. Set `XS_FRAME_CLOCK=1` during recording for exact
+counter boundaries. It adds the existing start, end and frequency to each
+timing line as `qpc=start..end@hz`. The usual one-decimal wall time cannot
+distinguish 33.32 ms from 33.34 ms.
+
+```sh
+python3 tools/xs-replay/frame-budget.py "$log" --frames 850 1209 --fps 30 --check
+```
+
+The JSON includes every selected frame, including capture and compile stalls,
+in its statistics. It checks each interval between PresentX calls and each
+rolling group of 30 frames against one second at the selected 30 FPS target.
+These are application timings. Scanout, image quality and GPU health need
+separate checks. Without counter data, the report allows for rounding by
+0.05 ms per frame and flags ambiguous deadlines. With `--check`, a missed
+or ambiguous frame returns status 1. Incomplete ranges, duplicate frames,
+multi-frame samples, non-world records and discontinuous clocks fail with
+status 2. Use at least one full group of frames.
+
+For diagnostic builds that also log `CPUZONE name start end` in the same
+counter domain, add `--zone show` or another recorded name. The tool merges
+overlapping spans before clipping them to each frame. Overlap measures
+concurrency only. It cannot establish how much faster a frame would be
+without that work.
+
 The queue coalescing fixture holds a producer behind a CPU fence, queues a
 dependent copy on another Scarlett queue, then releases the producer. It
 checks both the GPU readback and the CPU-visible label. Run both scheduler

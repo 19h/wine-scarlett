@@ -247,8 +247,17 @@ struct raw_window_range
     UINT32 first, last, row_view;
 };
 
+struct structure_load
+{
+    UINT32 pc, source, offset, lane_pc;
+    UINT32 table, slot, active;
+    bool bound;
+};
+
 struct spv_ctx
 {
+    struct structure_load structure_loads[32];
+    UINT32 structure_count;
     UINT32 table_acc[64], table_acc_count; /* see xs_spirv_result.table_acc */
     const struct xs_fssm_program *prog;
     const struct xs_root_sig     *rs;
@@ -11850,6 +11859,88 @@ static void emit_lds_atomic_u64(struct spv_ctx *c, UINT32 byte_addr, enum u64_at
     }
 }
 
+/* A missing view has no storage-buffer descriptor to dereference. The
+ * records plane is cleared when a table slot is empty or non-buffer.
+ * Branch before the load, including the mutable descriptor lookup. */
+static bool emit_structure_load(struct spv_ctx *c, const struct xs_gfx10_inst *in, UINT32 count)
+{
+    struct buffer_read_source source = {0};
+    const struct structure_load *p;
+    UINT32 i, slot, meta, records, valid, index, yes, no, merge, values[16], k, raw;
+
+    for (i = 0; i < c->structure_count; ++i)
+        if (c->structure_loads[i].pc == in->pc_dword) break;
+    if (i == c->structure_count) return false;
+    p = &c->structure_loads[i];
+    if (!p->bound || (p->lane_pc && !p->active)) return false;
+
+    slot = table_slot_to_host(c, p->table, p->slot, true);
+    index = emit_glsl2(c, GLSLstd450UMin, c->t_u32, slot, const_u32(c, XS_DESC_TYPED_BASE - 1));
+    records = emit_heap_metadata(c, emit_binop(c, SpvOpIAdd, c->t_u32, index, const_u32(c, XS_DESC_RECORDS_BASE)));
+    meta = emit_fixed_slot_metadata(c, slot);
+    /* Reject typed views, sub-dword offsets, packed formats and CBVs.
+     * The upper alias bits include the SSBO bias in dwords. */
+    raw = emit_binop(c, SpvOpIEqual, c->t_bool,
+            emit_binop(c, SpvOpBitwiseAnd, c->t_u32, meta, const_u32(c, 0xc003ffff)), const_u32(c, 4));
+    if (c->a8_rt_mask & XS_SHADER_RAW_WINDOW)
+        raw = emit_binop(c, SpvOpLogicalOr, c->t_bool, raw, emit_is_raw_window(c, meta));
+    valid = emit_binop(c, SpvOpLogicalAnd, c->t_bool, raw,
+            emit_binop(c, SpvOpINotEqual, c->t_bool, records, const_u32(c, 0)));
+    valid = emit_binop(c, SpvOpLogicalAnd, c->t_bool, valid,
+            emit_binop(c, SpvOpULessThan, c->t_bool, slot, const_u32(c, XS_DESC_NULL_PAGE << XS_DESC_PAGE_SHIFT)));
+    if (p->active) valid = emit_binop(c, SpvOpLogicalAnd, c->t_bool, valid, p->active);
+
+    yes = alloc_id(c);
+    no = alloc_id(c);
+    merge = alloc_id(c);
+    spv_op(&c->sec_body, SpvOpSelectionMerge, 3);
+    spv_put(&c->sec_body, merge); spv_put(&c->sec_body, 0);
+    spv_op(&c->sec_body, SpvOpBranchConditional, 4);
+    spv_put(&c->sec_body, valid); spv_put(&c->sec_body, yes); spv_put(&c->sec_body, no);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, yes);
+    if (c->a8_rt_mask & XS_SHADER_SSBO_BUF_SRV)
+    {
+        source.kind = BUFFER_READ_HEAP_SRV;
+        source.heap_index = slot;
+        source.slot_meta = meta;
+    }
+    else
+    {
+        UINT32 array;
+
+        source.kind = BUFFER_READ_SRV;
+        ensure_img_buf_srv_type(c);
+        array = ensure_heap_array(c, &c->var_heap_buf_srv, c->t_img_buf_srv, c->mutable_heap_set);
+        if (c->a8_rt_mask & XS_SHADER_RAW_WINDOW)
+            source.raw_range = emit_raw_window_binding(c, meta, &slot);
+        source.resource = emit_heap_img_load(c, array, c->t_ptr_uc_img_buf_srv, c->t_img_buf_srv, slot, false);
+    }
+    for (k = 0; k < count; ++k)
+        values[k] = emit_buffer_read_word(c, &source, const_u32(c, p->offset + 4 * k));
+    spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, merge);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, no);
+    spv_op(&c->sec_body, SpvOpBranch, 2); spv_put(&c->sec_body, merge);
+    spv_op(&c->sec_body, SpvOpLabel, 2); spv_put(&c->sec_body, merge);
+    for (k = 0; k < count; ++k)
+    {
+        UINT32 value = alloc_id(c);
+
+        spv_op(&c->sec_body, SpvOpPhi, 7);
+        spv_put(&c->sec_body, c->t_u32); spv_put(&c->sec_body, value);
+        spv_put(&c->sec_body, values[k]); spv_put(&c->sec_body, yes);
+        spv_put(&c->sec_body, const_u32(c, 0)); spv_put(&c->sec_body, no);
+        values[k] = value;
+    }
+    for (k = 0; k < count && in->dst + k < MAX_SGPRS; ++k)
+    {
+        memset(&c->prov[in->dst + k], 0, sizeof(c->prov[0]));
+        c->s_const_valid[in->dst + k] = false;
+        c->s_rsrc1_bits[in->dst + k] = 0;
+        wr_s_u32(c, in->dst + k, values[k]);
+    }
+    return true;
+}
+
 static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, UINT32 remaining)
 {
     UINT32 a, b, d, r, fa, fb, fc;
@@ -13483,6 +13574,18 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
                 UINT32 scope = const_u32(c, SpvScopeSubgroup);
                 UINT32 lane_raw = rd_op_u32(c, in->src1, in->literal);
                 UINT32 lane = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, lane_raw, const_u32(c, 31));
+                UINT32 li;
+
+                for (li = 0; li < c->structure_count; ++li)
+                {
+                    struct structure_load *p = &c->structure_loads[li];
+                    UINT32 bit;
+
+                    if (p->lane_pc != in->pc_dword + 1) continue;
+                    bit = emit_binop(c, SpvOpShiftLeftLogical, c->t_u32, const_u32(c, 1), lane);
+                    bit = emit_binop(c, SpvOpBitwiseAnd, c->t_u32, rd_op_u32(c, GFX10_OP_EXEC_LO, 0), bit);
+                    p->active = emit_binop(c, SpvOpINotEqual, c->t_bool, bit, const_u32(c, 0));
+                }
                 c->used_subgroup_ops = true;
                 if (c->w64_folded)
                 {
@@ -14183,6 +14286,7 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
         {
             const struct sgpr_prov *bp = (in->sbase < MAX_SGPRS) ? &c->prov[in->sbase] : NULL;
             UINT32 off_id = const_u32(c, (UINT32)in->offset);
+            if (c->structure_count && emit_structure_load(c, in, nwords)) break;
             if (in->soffset != GFX10_OP_NULL && in->soffset < MAX_SGPRS)
                 off_id = emit_binop(c, SpvOpIAdd, c->t_u32, off_id, rd_s_u32(c, in->soffset));
             if (bp && bp->has_addr_offset)
@@ -14286,6 +14390,27 @@ static UINT32 emit_inst_one(struct spv_ctx *c, const struct xs_gfx10_inst *in, U
                         dst_kind = resolve_table_desc_kind(c, base.root_slot, static_desc_off0 + dk, nwords == 4);
                     if (fixed_slot)
                     {
+                        for (k = 0; k < c->structure_count; ++k)
+                        {
+                            struct structure_load *p = &c->structure_loads[k];
+                            UINT32 u;
+
+                            if (p->source != in->pc_dword || dst_kind != PROV_HEAP_SRV || base.has_addr_offset) continue;
+                            /* Do not turn the default SRV guess for an unlisted
+                             * slot into permission to read an arbitrary view. */
+                            for (u = 0; u < c->prog->used_res_count; ++u)
+                            {
+                                const struct xs_fssm_used_res *res = &c->prog->used_res[u];
+
+                                if (res->root_type == XS_ROOT_TABLE && res->root_slot == base.root_slot
+                                        && res->table_offset_dwords == static_desc_off0 * 8
+                                        && res->res_type == XS_RES_SRV && res->desc_dwords == 4) break;
+                            }
+                            if (u == c->prog->used_res_count) continue;
+                            p->table = base.pc_table_idx;
+                            p->slot = base.static_offset_descs + (literal_offset >> stride_shift) + dk;
+                            p->bound = true;
+                        }
                         hidx = table_slot_to_host(c, base.pc_table_idx,
                                 base.static_offset_descs + (literal_offset >> stride_shift) + dk, false);
                     }
@@ -19189,6 +19314,206 @@ static bool lane_scalar_write(const struct xs_gfx10_inst *in, UINT32 s)
     return classify_sgpr_write(in, s, &src, &imm) != SGPR_WR_NONE;
 }
 
+/* A buffer address can be split into 256-byte units, passed through
+ * scalar copies and expanded back into a byte address. Only treat it as
+ * a structure base when the same value also feeds an intersection.
+ * Track this separately from descriptor provenance: an integer SGPR
+ * can be reused while the descriptor remains live elsewhere. */
+enum view_form
+{
+    VIEW_UNKNOWN, VIEW_LO, VIEW_HI, VIEW_PACKED, VIEW_BYTE_LO, VIEW_BYTE_HI,
+    VIEW_ZERO, VIEW_ZERO_BYTE
+};
+
+struct view_part
+{
+    UINT32 origin, lane_pc;
+    UINT16 form, bias;
+};
+
+struct view_state
+{
+    struct view_part s[MAX_SGPRS];
+    bool reached;
+};
+
+static void view_step(const struct spv_cfg_ctx *cfg, UINT32 i, UINT32 start, struct view_part *s)
+{
+    const struct xs_gfx10_inst *in = &cfg->insts[i];
+    UINT32 d = in->dst, a = in->src0, b = in->src1, imm, k;
+    struct view_part lo = {0}, hi = {0};
+    bool pair = false;
+
+    if (in->enc == GFX10_ENC_SMEM && in->op == 2 && !(in->offset & 31)
+            && in->offset >= 0 && in->soffset == GFX10_OP_NULL)
+    {
+        lo = (struct view_part){i + 1, 0, VIEW_LO};
+        hi = (struct view_part){i + 1, 0, VIEW_HI};
+        pair = true;
+    }
+    else if (in->enc == GFX10_ENC_SOP1 && in->op == 3)
+    {
+        if (a < MAX_SGPRS) lo = s[a];
+        else if (eval_imm_u32(a, in->literal, &imm) && !(imm & 255))
+            lo.form = imm ? VIEW_ZERO_BYTE : VIEW_ZERO;
+    }
+    else if (in->enc == GFX10_ENC_SOP1 && in->op == 0x0b
+            && eval_imm_u32(a, in->literal, &imm) && !(imm >> 24))
+        lo.form = VIEW_ZERO_BYTE;
+    else if (in->enc == GFX10_ENC_SOP2 && a < MAX_SGPRS && eval_imm_u32(b, in->literal, &imm))
+    {
+        if (in->op == 0x0e && (imm & 255) == 255 && s[a].form == VIEW_HI)
+            lo = s[a];
+        else if (in->op == 0x21 && (imm & 63) == 8 && a + 1 < MAX_SGPRS
+                && s[a].form == VIEW_LO && s[a + 1].form == VIEW_HI && s[a].origin == s[a + 1].origin)
+            lo = (struct view_part){s[a].origin, 0, VIEW_PACKED};
+        else if (in->op == 0x1f && (imm & 63) == 8 && a + 1 < MAX_SGPRS
+                && s[a].form == VIEW_PACKED && s[a + 1].form == VIEW_ZERO)
+        {
+            lo = (struct view_part){s[a].origin, s[a].lane_pc, VIEW_BYTE_LO};
+            hi = (struct view_part){s[a].origin, s[a].lane_pc, VIEW_BYTE_HI};
+            pair = true;
+        }
+        else if ((in->op == 0x10 || in->op == 0) && s[a].form == VIEW_BYTE_LO && imm <= 255)
+        {
+            lo = s[a];
+            if (in->op == 0x10) lo.bias |= imm;
+            else if ((lo.bias += imm) > 255) lo.form = VIEW_UNKNOWN;
+        }
+    }
+    else if (in->enc == GFX10_ENC_VOP3 && in->op == 0x360 && i > start)
+    {
+        /* Look through independent vector instructions only. The selected
+         * lane must be active at the move, tested at the read below. */
+        for (k = i; k > start; )
+        {
+            const struct xs_gfx10_inst *mov = &cfg->insts[--k];
+
+            if (mov->enc == GFX10_ENC_VOP3 && mov->op == 0x361 && mov->dst != a) continue;
+            if (mov->enc == GFX10_ENC_VOP2 && mov->dst != a && mov->op != 1
+                    && !mov->dpp_mode && !mov->sdwa_valid) continue;
+            if (mov->enc == GFX10_ENC_VOP1 && mov->op == 1 && !mov->dpp_mode && !mov->sdwa_valid
+                    && mov->dst == a && mov->src0 < MAX_SGPRS && s[mov->src0].form == VIEW_PACKED
+                    && !s[mov->src0].lane_pc)
+            {
+                lo = s[mov->src0];
+                lo.lane_pc = in->pc_dword + 1;
+            }
+            break;
+        }
+    }
+    /* A readlane overwrites just its scalar destination. The conservative
+     * mask-pair classifier would also discard the adjacent high word. */
+    for (k = 0; k < MAX_SGPRS; ++k)
+        if (s[k].form && ((in->enc == GFX10_ENC_VOP3 && in->op == 0x360) ? d == k : lane_scalar_write(in, k)))
+            s[k] = (struct view_part){0};
+    if (d < MAX_SGPRS && lo.form) s[d] = lo;
+    if (pair && d + 1 < MAX_SGPRS) s[d + 1] = hi;
+}
+
+/* Follow the fall-through path to the first node test. A loop may switch
+ * to another base on the back edge. The scalar load itself must have the
+ * same origin on every incoming edge, including back edges. */
+static bool uses_structure_base(const struct spv_cfg_ctx *cfg, UINT32 i, const struct view_part *input,
+        const struct view_part *base)
+{
+    UINT32 start = i;
+    struct view_part s[MAX_SGPRS];
+
+    memcpy(s, input, sizeof(s));
+    for (; i < cfg->num_insts && i - start < 256; ++i)
+    {
+        const struct xs_gfx10_inst *in = &cfg->insts[i];
+        UINT32 r = in->sbase;
+
+        if (in->enc == GFX10_ENC_SOPP && (in->op == 1 || in->op == 2 || in->op == 0x1f
+                || in->op == 0x1b || in->op == 0x1e)) break;
+        if (in->enc == GFX10_ENC_MIMG && (in->op == 0xe6 || in->op == 0xe7))
+            return r + 1 < MAX_SGPRS && s[r].form == VIEW_PACKED && s[r].origin == base->origin
+                    && s[r].lane_pc == base->lane_pc && (s[r + 1].form == VIEW_ZERO_BYTE || s[r + 1].form == VIEW_ZERO);
+        view_step(cfg, i, start, s);
+    }
+    return false;
+}
+
+static void find_structure_loads(struct spv_ctx *c, const struct spv_cfg_ctx *cfg)
+{
+    UINT32 i, j, b, k, pass, nb = cfg->num_bbs;
+    struct view_state *entries;
+    struct view_part s[MAX_SGPRS];
+    bool changed = true;
+
+    for (i = 0; i < cfg->num_insts; ++i)
+        if (cfg->insts[i].enc == GFX10_ENC_MIMG && (cfg->insts[i].op == 0xe6 || cfg->insts[i].op == 0xe7)) break;
+    if (i == cfg->num_insts || !nb) return;
+    for (i = 0; i < cfg->num_insts; ++i)
+    {
+        const struct xs_gfx10_inst *in = &cfg->insts[i];
+
+        if (in->enc == GFX10_ENC_UNKNOWN || (in->enc == GFX10_ENC_SOP1 && (in->op == 0x20 || in->op == 0x21))
+                || (in->enc == GFX10_ENC_SOPK && in->op == 0x16)) return;
+    }
+    if (!(entries = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, nb * sizeof(*entries)))) return;
+    entries[0].reached = true;
+    for (pass = 0; changed && pass < 32; ++pass)
+    {
+        changed = false;
+        for (b = 0; b < nb; ++b)
+        {
+            UINT32 succ[2], n;
+
+            if (!entries[b].reached) continue;
+            memcpy(s, entries[b].s, sizeof(s));
+            for (i = cfg->bb_first_inst[b]; i < cfg->bb_end_inst[b]; ++i)
+                view_step(cfg, i, cfg->bb_first_inst[b], s);
+            cfg_block_succs(cfg, b, succ, &n);
+            for (j = 0; j < n; ++j)
+            {
+                struct view_state *next = entries + succ[j];
+
+                if (!next->reached)
+                {
+                    next->reached = changed = true;
+                    memcpy(next->s, s, sizeof(s));
+                }
+                else for (k = 0; k < MAX_SGPRS; ++k)
+                {
+                    if (!next->s[k].form || !memcmp(&s[k], &next->s[k], sizeof(s[k]))) continue;
+                    next->s[k] = (struct view_part){0};
+                    changed = true;
+                }
+            }
+        }
+    }
+    for (b = 0; !changed && b < nb; ++b)
+    {
+        if (!entries[b].reached) continue;
+        memcpy(s, entries[b].s, sizeof(s));
+        for (i = cfg->bb_first_inst[b]; i < cfg->bb_end_inst[b]; ++i)
+        {
+            const struct xs_gfx10_inst *in = &cfg->insts[i];
+            UINT32 r = in->sbase;
+
+            if (r + 1 < MAX_SGPRS && in->enc == GFX10_ENC_SMEM && in->op < 5
+                    && in->offset >= 0 && in->soffset == GFX10_OP_NULL && s[r].form == VIEW_BYTE_LO
+                    && s[r + 1].form == VIEW_BYTE_HI && s[r].origin == s[r + 1].origin
+                    && s[r].lane_pc == s[r + 1].lane_pc && !((s[r].bias + in->offset) & 3)
+                    && (!s[r].lane_pc || (c->prog->wave32 && c->cs_mask_mode && s[r].lane_pc > cfg->bb_pcs[b]))
+                    && c->structure_count < ARRAY_SIZE(c->structure_loads) && uses_structure_base(cfg, i, s, &s[r]))
+            {
+                struct structure_load *p = &c->structure_loads[c->structure_count++];
+
+                p->source = cfg->insts[s[r].origin - 1].pc_dword;
+                p->pc = in->pc_dword;
+                p->lane_pc = s[r].lane_pc;
+                p->offset = s[r].bias + in->offset;
+            }
+            view_step(cfg, i, cfg->bb_first_inst[b], s);
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, entries);
+}
+
 /* Only accept a direct heap, constant aligned load in the same basic
  * block as the scalar -> vector copy, with no overlapping scalar write. */
 static int lane_source(const struct spv_cfg_ctx *cfg, UINT32 b, UINT32 i, UINT32 heap, UINT32 v)
@@ -21358,8 +21683,10 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
     {
         struct xs_analysis ana;
         UINT32 bb_pc0 = 0, bb_first0 = 0, bb_end0 = num_insts;
+        struct spv_cfg_ctx single = {insts, num_insts, &bb_pc0, 1, &bb_first0, &bb_end0};
         bool use_ana = xs_spv_feature_on("XS_SPV_ANA") && !c->diag_on;
         bool allow_u = !(batch && prog->stage == XS_STAGE_PS);
+        find_structure_loads(c, &single);
         memset(&ana, 0, sizeof(ana));
         if (use_ana && xs_analyze_program(prog, insts, num_insts, &bb_pc0, &bb_first0, &bb_end0, 1u,
                 c->cs_mask_mode, c->exec_init_partial, c->ever_modifies_exec, allow_u, &ana))
@@ -21466,6 +21793,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
         cfg.be_dst = be_dst;
         cfg.num_bes = num_bes;
         fold_sampler_waterfalls(c, &cfg, insts, be_src, be_dst);
+        find_structure_loads(c, &cfg);
         num_bes = cfg.num_bes;
         cfg.bb_in_prov = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)num_bbs * MAX_SGPRS * sizeof(struct sgpr_prov));
         cfg.bb_in_vcode = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)num_bbs * 4u * sizeof(UINT64));

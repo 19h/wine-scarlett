@@ -1061,6 +1061,7 @@ struct xs_mirror_spill
     ID3D12Resource *buffer;
     BYTE *data;
     UINT64 va, capacity;
+    UINT64 pending_signal;
     UINT users;
     bool occupied;
     struct xs_spill_page pages[];
@@ -1076,6 +1077,7 @@ struct xs_mirror_pages
 {
     LONG users[12288];
     BYTE reserved[12288];
+    UINT64 pending_signal[12288];
     SRWLOCK spill_lock;
     struct xs_mirror_spill *spills;
     struct xs_spill_page *buckets[1u << XS_SPILL_HASH_BITS];
@@ -1292,6 +1294,31 @@ static inline void xs_transient_touch(struct xs_device *dev, UINT32 quarter)
     xs_transient_touch_mask(dev, 1u << quarter);
 }
 
+/* A descriptor scan has no command allocator to pin its mirrors. The
+ * previous quarter fence may already be complete, but another allocation
+ * can wrap the ring before this scan even finishes. Bridge that interval
+ * to xs_device_prepare_transient_signal(), which installs the new fence
+ * under the same lock. Shared readers all publish the same sequence. */
+static void xs_stage_hold_for_submit(struct xs_device *dev, UINT64 offset, UINT64 size, struct xs_mirror_spill *spill)
+{
+    UINT64 signal = dev->transient_fence_seq + 1;
+    UINT32 i, end;
+
+    if (spill)
+    {
+        __atomic_store_n(&spill->pending_signal, signal, __ATOMIC_RELAXED);
+        return;
+    }
+
+    end = (offset + size + 65535) >> 16;
+    for (i = offset >> 16; i < end; ++i)
+    {
+        UINT64 *pending = &dev->mirror_map->pending_signal[i];
+        if (__atomic_load_n(pending, __ATOMIC_RELAXED) != signal)
+            __atomic_store_n(pending, signal, __ATOMIC_RELAXED);
+    }
+}
+
 ID3D12Fence *xs_device_prepare_transient_signal(struct xs_device *dev, UINT64 *value)
 {
     UINT32 dirty, qi;
@@ -1473,7 +1500,8 @@ static void xs_stage_drop_quarter_locked(struct xs_device *dev, UINT32 q)
         UINT32 *link = &dev->stage_heads[xs_stage_bucket(s->key_va, s->size, dev->stage_hash_bits)];
         next = s->q_next;
         if (dev->mirror_map && (s->spill
-                ? s->spill->users || (s->sync_epoch && s->sync_epoch > xs_device_gpu_safe_epoch(dev))
+                ? s->spill->users || s->spill->pending_signal > dev->transient_fence_seq
+                    || (s->sync_epoch && s->sync_epoch > xs_device_gpu_safe_epoch(dev))
                     || (s->gpu_copy_batch && dev->stage_gpu_copy_batch == s->gpu_copy_batch)
                 : xs_mirror_fully_reserved(dev, s->ring_off, s->size)))
         {
@@ -1551,7 +1579,8 @@ static bool transient_alloc_locked(struct xs_device *dev, UINT64 alloc_sz,
 
                 if (searched++ == 4) return false;
                 for (p = next_q * pages; p < (next_q + 1) * pages; ++p)
-                    dev->mirror_map->reserved[p] = !!ReadAcquire(&dev->mirror_map->users[p]);
+                    dev->mirror_map->reserved[p] = ReadAcquire(&dev->mirror_map->users[p])
+                            || dev->mirror_map->pending_signal[p] > dev->transient_fence_seq;
             }
             dev->transient_head = (next_q == 0) ? 4096 : ((UINT64)next_q * q_sz);
             {
@@ -1818,6 +1847,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_devic
                 {
                     D3D12_GPU_VIRTUAL_ADDRESS hit_va = ce->host_va;
                     if (cl) xs_pin_transient_range(cl->alloc, hit_va - dev->transient_gpu_va, copy_sz);
+                    else xs_stage_hold_for_submit(dev, hit_va - dev->transient_gpu_va, copy_sz, NULL);
                     xs_transient_touch(dev, ce->quarter);
                     xs_stage_unlock(dev);
                     InterlockedIncrement(&dev->stage_hits_fast);
@@ -1880,6 +1910,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_devic
                 D3D12_GPU_VIRTUAL_ADDRESS hit_va = ce->host_va;
                 UINT32 hit_quarter = ce->quarter, hit_gen = ce->wrap_gen;
                 if (cl) xs_pin_transient_range(cl->alloc, hit_va - dev->transient_gpu_va, copy_sz);
+                else xs_stage_hold_for_submit(dev, hit_va - dev->transient_gpu_va, copy_sz, NULL);
                 xs_transient_touch(dev, ce->quarter);
                 ce->epoch = dev->stage_epoch;
                 xs_stage_unlock(dev);
@@ -1922,6 +1953,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_devic
     }
     if (avail > alloc_sz) avail = alloc_sz;
     if (cl) xs_pin_transient_range(cl->alloc, dst_off, alloc_sz);
+    else xs_stage_hold_for_submit(dev, dst_off, alloc_sz, NULL);
     if (large)
     {
         BYTE *dst = dev->transient_ptr + dst_off;
@@ -2602,6 +2634,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
                 s = &dev->stage_ents[e];
                 if (watch) watch->lookup_hint = (key_va << 32) | (e + 1);
                 out_va = dev->transient_gpu_va + s->ring_off;
+                xs_stage_hold_for_submit(dev, s->ring_off, s->size, s->spill);
                 xs_transient_touch(dev, s->quarter);
                 if (watched)
                 {
@@ -2741,6 +2774,8 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
                             if (avail < size) memset(dst + avail, 0, (SIZE_T)(size - avail));
                         }
                         out_va = dev->transient_gpu_va + dst_off;
+                        if (cl) xs_pin_transient_range(cl->alloc, dst_off, size);
+                        else xs_stage_hold_for_submit(dev, dst_off, size, NULL);
                         xs_stage_unlock(dev);
                         return out_va;
                     }
@@ -2752,6 +2787,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
     s = &dev->stage_ents[e];
     if (watch) watch->lookup_hint = (key_va << 32) | (e + 1);
     out_va = dev->transient_gpu_va + s->ring_off;
+    if (!cl) xs_stage_hold_for_submit(dev, s->ring_off, s->size, s->spill);
     xs_transient_touch(dev, s->quarter);
     if (cl || watched)
     {

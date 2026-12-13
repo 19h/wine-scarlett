@@ -2137,7 +2137,8 @@ UINT vkd3d_get_mesh_batch_draw_limit(ID3D12Device *iface)
 {
     const struct d3d12_device *device = unsafe_impl_from_ID3D12Device9((ID3D12Device9 *)iface);
 
-    return device && device->vk_info.mesh_batch ? device->vk_info.device_limits.maxDrawIndirectCount : 0;
+    return device && (device->vk_info.mesh_batch || device->vk_info.mesh_batch_addresses)
+            ? device->vk_info.device_limits.maxDrawIndirectCount : 0;
 }
 
 static HRESULT vkd3d_create_mesh_batch_signature(ID3D12Device *iface, const D3D12_ROOT_SIGNATURE_DESC *desc,
@@ -2151,7 +2152,7 @@ static HRESULT vkd3d_create_mesh_batch_signature(ID3D12Device *iface, const D3D1
     *signature = NULL;
     if (!iface || !desc) return E_INVALIDARG;
     device = unsafe_impl_from_ID3D12Device9((ID3D12Device9 *)iface);
-    if (!device->vk_info.mesh_batch || (layout == VKD3D_MESH_BATCH_ADDRESS && !device->vk_info.mesh_batch_addresses))
+    if (layout == VKD3D_MESH_BATCH_ADDRESS ? !device->vk_info.mesh_batch_addresses : !device->vk_info.mesh_batch)
         return E_NOTIMPL;
     if (!(object = vkd3d_malloc(sizeof(*object)))) return E_OUTOFMEMORY;
     if (FAILED(hr = d3d12_root_signature_init(object, device, desc, false, false, layout, 0)))

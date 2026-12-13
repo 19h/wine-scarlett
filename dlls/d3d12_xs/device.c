@@ -745,7 +745,8 @@ static void xs_root_sig_init_mesh_merge(struct xs_root_sig *rs, const void *blob
             deserializer, D3D_ROOT_SIGNATURE_VERSION_1_0, &desc)))
     {
         address_words = rs->mesh_merge_srv == UINT_MAX ? 0 : WINE_D3D12_MESH_BATCH_ADDRESS_DWORDS;
-        if (dev->create_mesh_address_root && words + address_words <= XS_MESH_MERGE_MAX_DWORDS
+        if (dev->create_mesh_address_root && (!address_words || rs->ssbo_root_srv == !!dev->create_ssbo_root_sig)
+                && words + address_words <= XS_MESH_MERGE_MAX_DWORDS
                 && SUCCEEDED(dev->create_mesh_address_root((ID3D12Device *)dev->host_dev, &desc->Desc_1_0,
                 &rs->mesh_merge.host_rs, &rs->mesh_merge.address_offset)))
         {
@@ -754,7 +755,7 @@ static void xs_root_sig_init_mesh_merge(struct xs_root_sig *rs, const void *blob
         }
         /* Physical reads cannot replace texel views for our sparse windows.
          * Keep both counted layouts when this device can place sparse buffers. */
-        if (!rs->mesh_merge.addresses || (dev->sparse && address_words))
+        if (!rs->ssbo_root_srv && (!rs->mesh_merge.addresses || (dev->sparse && address_words)))
         {
             texel = rs->mesh_merge.addresses ? &rs->mesh_merge_texel : &rs->mesh_merge;
             texel->shared_srv = address_words && dev->add_mesh_merge_view && words < XS_MESH_MERGE_MAX_DWORDS;
@@ -1968,13 +1969,9 @@ static UINT32 xs_fixup_host_blend_for_rt_formats(D3D12_BLEND_DESC *blend,
 }
 
 
-/* Compile one PSO stage and remember whether its translation dropped instructions (XS_STRICT) */
-static bool xs_pso_compile_stage(struct xs_pso *p, const void *data, SIZE_T size, enum xs_hw_stage stage,
-        UINT32 a8_rt_mask, void **spirv_out, SIZE_T *spirv_size_out, const struct xs_primitive_probe *probe)
+/* A counted draw changes the source of root data, not the shader's arithmetic or exports. */
+static UINT32 xs_pso_stage_flags(const struct xs_pso *p, enum xs_hw_stage stage, UINT32 a8_rt_mask)
 {
-    struct xs_shader_info info;
-    bool ok;
-
     if (stage == XS_STAGE_PS && p->dev->fragment_shader_barycentric
             && p->gfx_desc.RasterizerState.FillMode == D3D12_FILL_MODE_SOLID)
         a8_rt_mask |= XS_SHADER_FRAGMENT_BARYCENTRIC;
@@ -1996,6 +1993,17 @@ static bool xs_pso_compile_stage(struct xs_pso *p, const void *data, SIZE_T size
         if (p->dev->create_wide_buffer_srv) a8_rt_mask |= XS_SHADER_WIDE_BUFFER_SRV;
         if (p->dev->wide_buffer_robust_reads) a8_rt_mask |= XS_SHADER_WIDE_BUFFER_ROBUST_READS;
     }
+    return a8_rt_mask;
+}
+
+/* Compile one PSO stage and remember whether its translation dropped instructions (XS_STRICT) */
+static bool xs_pso_compile_stage(struct xs_pso *p, const void *data, SIZE_T size, enum xs_hw_stage stage,
+        UINT32 a8_rt_mask, void **spirv_out, SIZE_T *spirv_size_out, const struct xs_primitive_probe *probe)
+{
+    struct xs_shader_info info;
+    bool ok;
+
+    a8_rt_mask = xs_pso_stage_flags(p, stage, a8_rt_mask);
     if (stage == XS_STAGE_CS)
     {
         if (p->dev->shader_subgroup_32 && p->dev->shader_float64 && xs_water_light_variant(data, size))
@@ -2147,7 +2155,8 @@ static void xs_device_init_mesh_merge(struct xs_device *dev)
     dev->bind_mesh_merge = (void *)GetProcAddress(backend, "vkd3d_bind_mesh_batch");
     dev->set_mesh_merge_view = (void *)GetProcAddress(backend, "vkd3d_set_mesh_batch_view");
     dev->add_mesh_merge_view = (void *)GetProcAddress(backend, "vkd3d_add_mesh_batch_view");
-    dev->get_mesh_address = (void *)GetProcAddress(backend, "vkd3d_get_mesh_batch_address");
+    dev->get_mesh_address = (void *)GetProcAddress(backend, dev->create_ssbo_root_sig
+            ? "vkd3d_get_mesh_batch_ssbo_address" : "vkd3d_get_mesh_batch_address");
     dev->bind_mesh_address = (void *)GetProcAddress(backend, "vkd3d_bind_mesh_address_batch");
     if (dev->get_mesh_address && dev->bind_mesh_address)
         dev->create_mesh_address_root = (void *)GetProcAddress(backend, "vkd3d_create_mesh_address_batch_root_signature");
@@ -2179,16 +2188,8 @@ static bool xs_compile_mesh_merge_stage(struct xs_pso *p, const struct xs_shader
     SIZE_T size;
 
     if (!blob->size) return true;
-    if (p->dev->packed_b5_uav) a8_rt_mask |= XS_SHADER_PACKED_B5_UAV;
-    if (p->dev->create_raw_window_srv) a8_rt_mask |= XS_SHADER_RAW_WINDOW;
-    if (p->dev->create_ssbo_srv) a8_rt_mask |= XS_SHADER_SSBO_BUF_SRV;
-    if (p->dev->create_ssbo_uav) a8_rt_mask |= XS_SHADER_SSBO_BUF_UAV;
-    if (p->rs && p->rs->ssbo_root_srv) a8_rt_mask |= XS_SHADER_SSBO_ROOT_SRV | XS_SHADER_SSBO_ROOT_UAV;
-    if (p->dev->create_raw_metadata_view) a8_rt_mask |= XS_SHADER_VECTOR_RAW_METADATA;
+    a8_rt_mask = xs_pso_stage_flags(p, stage, a8_rt_mask);
     if (xs_host_has_image_atomic64(p->dev->host_dev)) a8_rt_mask |= XS_SHADER_IMAGE_ATOMIC64;
-    if (stage == XS_STAGE_PS && p->dev->fragment_shader_barycentric
-            && p->gfx_desc.RasterizerState.FillMode == D3D12_FILL_MODE_SOLID)
-        a8_rt_mask |= XS_SHADER_FRAGMENT_BARYCENTRIC;
     if (!xs_shader_compile_mesh_batch(blob->data, blob->size, stage, p->rs, a8_rt_mask, batch, &spirv, &size))
         return false;
     *code = (D3D12_SHADER_BYTECODE){spirv, size};
@@ -2257,7 +2258,7 @@ static void xs_pso_build_mesh_merge(struct xs_pso *p, D3D12_PIPELINE_STATE_STREA
     bool giant, heavy;
     HRESULT hr;
 
-    if (!xs_compile_mesh_merge_stage(p, &p->ms, XS_STAGE_MS, 0, &batch, &ms)
+    if (!xs_compile_mesh_merge_stage(p, &p->ms, XS_STAGE_MS, p->ps.size ? 0 : XS_SHADER_MS_NO_PS, &batch, &ms)
             || !xs_compile_mesh_merge_stage(p, &p->ps, XS_STAGE_PS, a8_rt_mask, &batch, &ps)) goto done;
 
     memcpy(stream + sizeof(void *), &layout->host_rs, sizeof(layout->host_rs));
@@ -2398,11 +2399,11 @@ static ID3D12PipelineState *materialize_graphics_pso(struct xs_pso *p, bool want
 done:
     if (read_only_out && SUCCEEDED(hr) && xs_indirect_batch_enabled())
         *read_only_out = !gd.StreamOutput.NumEntries
-                && xs_indirect_stage_read_only(gd.VS.pShaderBytecode, gd.VS.BytecodeLength, false)
-                && xs_indirect_stage_read_only(gd.PS.pShaderBytecode, gd.PS.BytecodeLength, false)
-                && xs_indirect_stage_read_only(gd.GS.pShaderBytecode, gd.GS.BytecodeLength, false)
-                && xs_indirect_stage_read_only(gd.HS.pShaderBytecode, gd.HS.BytecodeLength, false)
-                && xs_indirect_stage_read_only(gd.DS.pShaderBytecode, gd.DS.BytecodeLength, false);
+                && xs_indirect_stage_read_only(gd.VS.pShaderBytecode, gd.VS.BytecodeLength, XS_INDIRECT_TEXEL)
+                && xs_indirect_stage_read_only(gd.PS.pShaderBytecode, gd.PS.BytecodeLength, XS_INDIRECT_TEXEL)
+                && xs_indirect_stage_read_only(gd.GS.pShaderBytecode, gd.GS.BytecodeLength, XS_INDIRECT_TEXEL)
+                && xs_indirect_stage_read_only(gd.HS.pShaderBytecode, gd.HS.BytecodeLength, XS_INDIRECT_TEXEL)
+                && xs_indirect_stage_read_only(gd.DS.pShaderBytecode, gd.DS.BytecodeLength, XS_INDIRECT_TEXEL);
     if (FAILED(hr) && (!p->quad_pixel_mask || ps_spv))
         WARN("Lazy graphics PSO host compile failed hr=%#x (rect_gs=%u)\n", (unsigned)hr, want_rect_gs ? 1u : 0u);
     if (vs_spv) HeapFree(GetProcessHeap(), 0, vs_spv);
@@ -2876,9 +2877,14 @@ static ID3D12PipelineState *xs_pso_materialize_internal(struct xs_pso *p, SIZE_T
         }
         host_ticks = xs_ft_now() - fth;
         if (SUCCEEDED(hr) && xs_indirect_batch_enabled())
-            p->indirect_read_only = xs_indirect_stage_read_only(ms_spv ? ms_spv : p->ms.data, ms_spv ? ms_sz : p->ms.size, false)
-                    && xs_indirect_stage_read_only(ps_spv ? ps_spv : p->ps.data, ps_spv ? ps_sz : p->ps.size, false)
-                    && xs_indirect_stage_read_only(as_spv ? as_spv : p->as.data, as_spv ? as_sz : p->as.size, false);
+        {
+            enum xs_indirect_access access = p->rs && p->rs->mesh_merge.addresses && !p->as.size
+                    ? XS_INDIRECT_SSBO : XS_INDIRECT_TEXEL;
+
+            p->indirect_read_only = xs_indirect_stage_read_only(ms_spv ? ms_spv : p->ms.data, ms_spv ? ms_sz : p->ms.size, access)
+                    && xs_indirect_stage_read_only(ps_spv ? ps_spv : p->ps.data, ps_spv ? ps_sz : p->ps.size, access)
+                    && xs_indirect_stage_read_only(as_spv ? as_spv : p->as.data, as_spv ? as_sz : p->as.size, access);
+        }
         if (ms_spv) HeapFree(GetProcessHeap(), 0, ms_spv);
         if (ps_spv) HeapFree(GetProcessHeap(), 0, ps_spv);
         if (as_spv) HeapFree(GetProcessHeap(), 0, as_spv);

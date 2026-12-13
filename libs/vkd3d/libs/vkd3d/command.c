@@ -9900,7 +9900,7 @@ static bool d3d12_command_allocator_retain_mesh_address(struct d3d12_command_all
 }
 
 static HRESULT d3d12_command_list_get_mesh_address(struct d3d12_command_list *list,
-        UINT64 va, UINT record_size, UINT *record)
+        UINT64 va, UINT record_size, bool ssbo, UINT *record)
 {
     struct d3d12_device *device = list->device;
     struct d3d12_resource *resource;
@@ -9925,6 +9925,14 @@ static HRESULT d3d12_command_list_get_mesh_address(struct d3d12_command_list *li
     {
         if (extent < record_size) return E_INVALIDARG;
     }
+    else if (ssbo)
+    {
+        /* Use the same byte range as the ordinary storage-buffer root.
+         * Decline misaligned views instead of rebasing the physical load. */
+        if (!device->vk_info.scarlett_ssbo_srv || extent < 4 || ((resource->buffer_offset + offset) & 15))
+            return E_INVALIDARG;
+        extent = min(extent, device->vk_info.device_limits.maxStorageBufferRange);
+    }
     else
     {
         /* Match the visible tail and alignment of the counted raw SRV. */
@@ -9944,7 +9952,14 @@ HRESULT vkd3d_get_mesh_batch_address(ID3D12GraphicsCommandList *iface, UINT64 va
 {
     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList6((ID3D12GraphicsCommandList6 *)iface);
 
-    return d3d12_command_list_get_mesh_address(list, va, 0, record);
+    return d3d12_command_list_get_mesh_address(list, va, 0, false, record);
+}
+
+HRESULT vkd3d_get_mesh_batch_ssbo_address(ID3D12GraphicsCommandList *iface, UINT64 va, UINT *record)
+{
+    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList6((ID3D12GraphicsCommandList6 *)iface);
+
+    return d3d12_command_list_get_mesh_address(list, va, 0, true, record);
 }
 
 HRESULT vkd3d_bind_mesh_address_batch(ID3D12GraphicsCommandList *iface, UINT64 records_va, UINT record_size)
@@ -9957,7 +9972,7 @@ HRESULT vkd3d_bind_mesh_address_batch(ID3D12GraphicsCommandList *iface, UINT64 r
 
     if (!root || root->mesh_batch_address_offset == UINT_MAX || !record_size || (record_size & 3))
         return E_INVALIDARG;
-    if (FAILED(hr = d3d12_command_list_get_mesh_address(list, records_va, record_size, address))) return hr;
+    if (FAILED(hr = d3d12_command_list_get_mesh_address(list, records_va, record_size, false, address))) return hr;
     VK_CALL(vkCmdPushConstants(list->vk_command_buffer, root->vk_pipeline_layout,
             root->push_constant_ranges[0].stageFlags, root->mesh_batch_address_offset, sizeof(address), address));
     TRACE("Bound mesh address batch.\n");

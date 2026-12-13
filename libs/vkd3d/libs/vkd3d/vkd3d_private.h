@@ -875,6 +875,7 @@ struct vkd3d_cbuffer_desc
     struct vkd3d_desc_header h;
     VkDescriptorBufferInfo vk_cbv_info;
     uint8_t ssbo_pad;
+    uint64_t serial;
 };
 
 void vkd3d_begin_cbuffer_batch(struct d3d12_device *device);

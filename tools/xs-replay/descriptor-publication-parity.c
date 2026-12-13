@@ -69,6 +69,7 @@ struct writer
 {
     struct test_device *d;
     D3D12_CPU_DESCRIPTOR_HANDLE dst_view, dst_sampler, views[3], samplers[2];
+    D3D12_GPU_VIRTUAL_ADDRESS constants;
     UINT pass, first, stride;
     BOOL ordered;
 };
@@ -83,9 +84,16 @@ static DWORD WINAPI write_descriptors(void *arg)
         UINT logical = w->ordered ? i : (41 * i) % SLOTS, slot = heap_slot(logical);
         D3D12_CPU_DESCRIPTOR_HANDLE view = {w->dst_view.ptr + slot * w->d->view_inc};
         D3D12_CPU_DESCRIPTOR_HANDLE sampler = {w->dst_sampler.ptr + logical * w->d->sampler_inc};
+        D3D12_CPU_DESCRIPTOR_HANDLE cbv = {w->dst_view.ptr + (SLOTS + logical) * w->d->view_inc};
+        D3D12_CONSTANT_BUFFER_VIEW_DESC desc = {w->constants + 256 * ((logical + w->pass) % 4), 256};
+        struct descriptor_write_batch batch;
         UINT variant = (logical / 4 + w->pass) % 2, filter = (logical + w->pass) % 2;
 
         if (w->pass && logical == RETAIN_SLOT) continue;
+        /* Nested on ordered passes and independent on shuffled passes. */
+        w->d->begin_batch(w->d->device, &batch);
+        ID3D12Device_CreateConstantBufferView(w->d->device, &desc, cbv);
+        w->d->end_batch(&batch);
         if (logical == NULL_SLOT) variant = 2;
         ID3D12Device_CopyDescriptorsSimple(w->d->device, 1, view, w->views[variant], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         ID3D12Device_CopyDescriptorsSimple(w->d->device, 1, sampler, w->samplers[filter], D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
@@ -117,21 +125,25 @@ static int publish_views(struct writer *writers, UINT pass)
     return 0;
 }
 
-static int test_publication(struct test_device *d, ID3D12Resource *const *textures, BOOL before_recording)
+static int test_publication(struct test_device *d, ID3D12Resource *const *textures,
+        ID3D12Resource *upload, BOOL before_recording)
 {
     static const char code[] = "Texture2D<float> tex : register(t0); SamplerState s : register(s0);\n"
             "cbuffer Params : register(b0) { uint index; }; RWByteAddressBuffer result : register(u0);\n"
-            "[numthreads(1,1,1)] void main() { result.Store(index * 4, asuint(tex.SampleLevel(s, float2(-1, .5), 0))); }\n";
+            "cbuffer Marker : register(b1) { float tag; };\n"
+            "[numthreads(1,1,1)] void main() { result.Store(index * 4, asuint(tag + tex.SampleLevel(s, float2(-1, .5), 0))); }\n";
     const D3D12_SHADER_RESOURCE_VIEW_DESC view = {.Format = DXGI_FORMAT_R32_FLOAT,
             .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D, .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
             .Texture2D.MipLevels = 1};
     const D3D12_DESCRIPTOR_RANGE ranges[] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0},
-            {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 0, 0, 0}};
+            {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 0, 0, 0},
+            {D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 1, 0, 0}};
     const D3D12_ROOT_PARAMETER params[] = {
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {1, &ranges[0]}},
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {1, &ranges[1]}},
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants = {0, 0, 1}},
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV, .Descriptor = {0, 0}},
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {1, &ranges[2]}},
     };
     const D3D12_ROOT_SIGNATURE_DESC root_desc = {ARRAYSIZE(params), params};
     const D3D12_HEAP_PROPERTIES local = {D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1};
@@ -180,6 +192,11 @@ static int test_publication(struct test_device *d, ID3D12Resource *const *textur
         sampler.AddressU = i ? D3D12_TEXTURE_ADDRESS_MODE_BORDER : D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
         ID3D12Device_CreateSampler(d->device, &sampler, writers[0].samplers[i]);
     }
+    /* The texture uploads have completed. Reuse their buffer as four CBVs. */
+    CHECK(ID3D12Resource_Map(upload, 0, NULL, (void **)&result));
+    for (i = 0; i < 4; ++i) result[i * 256 / sizeof(float)] = i + 1;
+    ID3D12Resource_Unmap(upload, 0, NULL);
+    writers[0].constants = ID3D12Resource_GetGPUVirtualAddress(upload);
     writers[1] = writers[0];
     writers[1].first = 1;
 
@@ -204,6 +221,8 @@ static int test_publication(struct test_device *d, ID3D12Resource *const *textur
                     (D3D12_GPU_DESCRIPTOR_HANDLE){table.ptr + heap_slot(i) * d->view_inc});
             ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(d->list, 1,
                     (D3D12_GPU_DESCRIPTOR_HANDLE){table_sampler.ptr + i * d->sampler_inc});
+            ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(d->list, 4,
+                    (D3D12_GPU_DESCRIPTOR_HANDLE){table.ptr + (SLOTS + i) * d->view_inc});
             ID3D12GraphicsCommandList_SetComputeRoot32BitConstant(d->list, 2, i, 0);
             ID3D12GraphicsCommandList_Dispatch(d->list, 1, 1, 1);
         }
@@ -224,6 +243,7 @@ static int test_publication(struct test_device *d, ID3D12Resource *const *textur
             UINT version = i == RETAIN_SLOT ? 0 : pass;
             float expected = i == NULL_SLOT || (i + version) % 2 ? 0.0f : (i / 4 + version) % 2 ? 0.25f : 0.5f;
 
+            expected += 1 + (i + version) % 4;
             if (result[i] != expected)
             {
                 fprintf(stderr, "Pass %u slot %u returned %f, expected %f\n", pass, i, result[i], expected);
@@ -233,7 +253,7 @@ static int test_publication(struct test_device *d, ID3D12Resource *const *textur
         ID3D12Resource_Unmap(readback, 0, NULL);
     }
 
-    printf("%u image and sampler slots matched across %u ordered and shuffled fenced updates, including a null and an untouched slot.\n",
+    printf("%u image, sampler and CBV slots matched across %u ordered and shuffled fenced updates, including a null and an untouched slot.\n",
             SLOTS, pass);
     ID3D12PipelineState_Release(pipeline);
     ID3D12RootSignature_Release(root);
@@ -458,7 +478,7 @@ int main(int argc, char **argv)
     ID3D12CommandQueue_ExecuteCommandLists(d.queue, 1, (ID3D12CommandList *const *)&d.list);
     if (finish_submit(&d)) return 3;
     status = argc > 1 && !before_recording ? time_publication(&d, textures, argv[1], argc > 2 ? atoi(argv[2]) : 8192)
-            : test_publication(&d, textures, before_recording);
+            : test_publication(&d, textures, upload, before_recording);
     ID3D12GraphicsCommandList_Release(d.list);
     ID3D12CommandAllocator_Release(d.allocator);
     ID3D12Resource_Release(upload);

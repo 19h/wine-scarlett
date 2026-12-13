@@ -3141,7 +3141,6 @@ static struct vkd3d_cbuffer_desc *vkd3d_buffer_desc_create(struct d3d12_device *
     desc->h.magic = magic;
     desc->h.vk_descriptor_type = vk_descriptor_type;
     __atomic_store_n(&desc->h.buffer_offset_key, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&desc->h.refcount, 1, __ATOMIC_RELEASE);
 
     return desc;
 }
@@ -3234,13 +3233,14 @@ void vkd3d_view_decref(void *view, struct d3d12_device *device)
 struct cbuffer_batch_entry
 {
     struct vkd3d_cbuffer_desc *desc;
-    uint64_t recent;
+    uint64_t key;
 };
 
 static __thread struct
 {
     struct d3d12_device *device;
-    struct cbuffer_batch_entry entries[64];
+    uint64_t id;
+    struct cbuffer_batch_entry entries[256];
     unsigned int replaced_count;
     void *replaced[32];
 } cbuffer_batch;
@@ -4764,80 +4764,71 @@ bool vkd3d_create_texture_view(struct d3d12_device *device, uint32_t magic, VkIm
 
 void vkd3d_begin_cbuffer_batch(struct d3d12_device *device)
 {
+    /* The device owns all recycled objects. A later device may occupy
+     * the same address, but has a distinct object cache id. */
+    if (cbuffer_batch.id != device->cbuffer_desc_cache.id)
+    {
+        memset(cbuffer_batch.entries, 0, sizeof(cbuffer_batch.entries));
+        cbuffer_batch.id = device->cbuffer_desc_cache.id;
+    }
     cbuffer_batch.device = device;
 }
 
 void vkd3d_end_cbuffer_batch(void)
 {
-    unsigned int i;
-
     d3d12_desc_release_replaced();
-    for (i = 0; i < ARRAY_SIZE(cbuffer_batch.entries); ++i)
-    {
-        if (cbuffer_batch.entries[i].desc) vkd3d_view_decref(cbuffer_batch.entries[i].desc, cbuffer_batch.device);
-    }
-    memset(&cbuffer_batch, 0, sizeof(cbuffer_batch));
+    cbuffer_batch.device = NULL;
 }
 
-static struct vkd3d_cbuffer_desc *vkd3d_get_buffer_desc_pad(struct d3d12_device *device,
-        const VkDescriptorBufferInfo *info, uint32_t magic, VkDescriptorType type, uint8_t ssbo_pad)
+static struct vkd3d_cbuffer_desc *vkd3d_get_buffer_desc(struct d3d12_device *device,
+        struct d3d12_resource *resource, const VkDescriptorBufferInfo *info,
+        uint32_t magic, VkDescriptorType type, uint8_t ssbo_pad)
 {
-    struct vkd3d_cbuffer_desc *desc;
     struct cbuffer_batch_entry *entry = NULL;
+    struct vkd3d_cbuffer_desc *desc;
+    uint64_t key = 0, serial = 0;
 
     if (device == cbuffer_batch.device)
     {
-        uint64_t key = (uintptr_t)info->buffer ^ (info->offset >> 4) ^ (info->range << 9)
+        /* Reusing a Vulkan handle must still dirty the destination slot
+         * when the resource behind it has changed. */
+        if (resource) serial = d3d12_resource_get_buffer_view_serial(resource);
+        key = serial ^ (info->offset >> 4) ^ (info->range << 9)
                 ^ ((uint64_t)type << 56) ^ ((uint64_t)ssbo_pad << 52);
-        unsigned int index = (key * UINT64_C(0x9e3779b97f4a7c15)) >> 58;
+        entry = &cbuffer_batch.entries[(key * UINT64_C(0x9e3779b97f4a7c15)) >> 56];
 
-        entry = &cbuffer_batch.entries[index];
-        if ((desc = entry->desc) && desc->h.vk_descriptor_type == type && desc->h.magic == magic
-                && desc->ssbo_pad == ssbo_pad
-                && desc->vk_cbv_info.buffer == info->buffer
-                && desc->vk_cbv_info.offset == info->offset && desc->vk_cbv_info.range == info->range)
+        /* As in d3d12_desc_get_object_ref(), the storage stays valid but
+         * a slot may have dropped the last reference. Pin before reading
+         * the payload and check every field in case it was recycled. */
+        if (entry->key == key && (desc = entry->desc) && vkd3d_view_incref(desc))
         {
-            vkd3d_view_incref(desc);
-            return desc;
-        }
-        /* A one-off range can keep its slot reference without displacing
-         * a description that other slots may still need in this batch. */
-        if (entry->recent != key)
-        {
-            entry->recent = key;
-            entry = NULL;
+            if (desc->serial == serial && desc->h.vk_descriptor_type == type && desc->h.magic == magic
+                    && desc->ssbo_pad == ssbo_pad && desc->vk_cbv_info.buffer == info->buffer
+                    && desc->vk_cbv_info.offset == info->offset && desc->vk_cbv_info.range == info->range)
+                return desc;
+            vkd3d_view_decref(desc, device);
         }
     }
 
     if (!(desc = vkd3d_buffer_desc_create(device, magic, type))) return NULL;
     desc->vk_cbv_info = *info;
     desc->ssbo_pad = ssbo_pad;
+    desc->serial = serial;
+    /* Publish the entire immutable payload to weak readers. */
+    __atomic_store_n(&desc->h.refcount, 1, __ATOMIC_RELEASE);
     if (entry)
     {
-        if (entry->desc) vkd3d_view_decref(entry->desc, device);
-        vkd3d_view_incref(desc);
+        entry->key = key;
         entry->desc = desc;
     }
     return desc;
-}
-
-static struct vkd3d_cbuffer_desc *vkd3d_get_buffer_desc(struct d3d12_device *device,
-        const VkDescriptorBufferInfo *info, uint32_t magic, VkDescriptorType type)
-{
-    return vkd3d_get_buffer_desc_pad(device, info, magic, type, 0);
-}
-
-static struct vkd3d_cbuffer_desc *vkd3d_get_cbuffer_desc(struct d3d12_device *device,
-        const VkDescriptorBufferInfo *info)
-{
-    return vkd3d_get_buffer_desc(device, info, VKD3D_DESCRIPTOR_MAGIC_CBV, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
 }
 
 void d3d12_desc_create_cbv(struct d3d12_desc *descriptor,
         struct d3d12_device *device, const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc)
 {
     VkDescriptorBufferInfo buffer_info;
-    struct d3d12_resource *resource;
+    struct d3d12_resource *resource = NULL;
     static const D3D12_CONSTANT_BUFFER_VIEW_DESC null_desc;
 
     /* A NULL desc creates a null CBV in D3D12; leaving the descriptor untouched keeps stale (possibly freed or
@@ -4867,7 +4858,8 @@ void d3d12_desc_create_cbv(struct d3d12_desc *descriptor,
         buffer_info.range = VK_WHOLE_SIZE;
     }
 
-    if (!(descriptor->s.u.cb_desc = vkd3d_get_cbuffer_desc(device, &buffer_info)))
+    if (!(descriptor->s.u.cb_desc = vkd3d_get_buffer_desc(device, resource, &buffer_info,
+            VKD3D_DESCRIPTOR_MAGIC_CBV, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0)))
         ERR("Failed to allocate descriptor object.\n");
 }
 
@@ -5035,7 +5027,7 @@ static BOOL vkd3d_scarlett_create_ssbo_desc(ID3D12Device *iface, ID3D12Resource 
 {
     struct d3d12_device *device = unsafe_impl_from_ID3D12Device9((ID3D12Device9 *)iface);
     VkDescriptorBufferInfo buffer_info;
-    struct d3d12_resource *resource;
+    struct d3d12_resource *resource = NULL;
     struct d3d12_desc tmp = {0};
     uint8_t ssbo_pad = 0;
 
@@ -5087,7 +5079,7 @@ static BOOL vkd3d_scarlett_create_ssbo_desc(ID3D12Device *iface, ID3D12Resource 
         }
     }
 
-    if (!(tmp.s.u.cb_desc = vkd3d_get_buffer_desc_pad(device, &buffer_info,
+    if (!(tmp.s.u.cb_desc = vkd3d_get_buffer_desc(device, resource, &buffer_info,
             magic, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, ssbo_pad)))
         return FALSE;
     d3d12_desc_write_atomic(d3d12_desc_from_cpu_handle(destination), &tmp, device);

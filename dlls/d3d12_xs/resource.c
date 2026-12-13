@@ -10301,7 +10301,7 @@ struct xs_texture_footprint
     struct xs_h128 digest;
     struct xs_texture_band_history *bands;
     bool no_bands;
-    bool captured, unsupported;
+    bool captured, initial, unsupported;
 };
 
 /* Resource geometry stays fixed even as guest mips become readable or
@@ -10862,7 +10862,11 @@ static UINT32 xs_record_texture_uploads(struct xs_device *dev, struct xs_texture
         }
         if (job->source)
         {
-            job->status->compared |= (job->captured || job->band_capture) && job->source->captured;
+            /* The first rewrite may replace every mip of a freshly allocated
+             * image. Do not use it to predict subsequent full rewrites. */
+            job->status->compared |= (job->captured || job->band_capture)
+                    && job->source->captured && !job->source->initial;
+            job->source->initial = !res->uploaded_subres_count;
             job->status->unchanged |= job->partial;
             job->source->captured = job->captured || job->band_capture;
             if (job->captured) job->source->digest = job->digest;
@@ -11179,8 +11183,11 @@ static bool xs_process_placed_textures(struct xs_upload_recording *upload,
                 job.source->bands->full_refresh = job.source->bands->suspended = false;
                 job.source->bands->capture_mask = job.source->bands->last_changed = 0;
             }
-            job.try_delta = job.source && try_delta && small_snapshot;
-            job.try_bands = job.source && try_delta && job.src_size >= 65536 && job.rows && band_uploads
+            /* Capture bounded, read-only mips on their first upload so that
+             * the next dirty notification can already compare against the
+             * bytes actually detiled. Keep large first uploads split by row. */
+            job.try_delta = job.source && small_snapshot && (try_delta || !res->uploaded_subres_count);
+            job.try_bands = job.source && (try_delta || job.try_delta) && job.src_size >= 65536 && job.rows && band_uploads
                     && !job.source->no_bands && (!job.source->bands || !job.source->bands->suspended);
 
             /* Consume the dirty mark before any worker reads guest bytes.

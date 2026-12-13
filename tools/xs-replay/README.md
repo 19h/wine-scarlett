@@ -833,6 +833,12 @@ a base-only rewrite stages just the base level after warmup. Build both
 to repeat this check with 128 arrays. The 1,280 subresources cross both
 CPU packing and host copy batch boundaries, including a split within an array.
 
+Use `--raw-first-refresh` with CPU detiling to force a refresh of unchanged
+raw texture arrays immediately after the initial upload. It must reserve
+and transfer zero bytes. The fixture then edits one texel per slice and
+checks every mip after each submission, including loss and restoration
+of CPU access.
+
 Use `--stream-recheck` to alternate stream notifications and ordinary
 uploads on a five-mip tiled texture. A notification changes a texel outside
 the sampled bytes, an ordinary upload restores it, and a second notification

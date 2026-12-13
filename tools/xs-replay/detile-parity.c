@@ -125,7 +125,8 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
     const bool tail = tail_batch || !strcmp(mode, "--raw-tail");
     const bool eager_slot = !strcmp(mode, "--raw-upload-slot-eager");
     const bool busy_slot = eager_slot || !strcmp(mode, "--raw-upload-slot");
-    const bool raw_bands = busy_slot || !strncmp(mode, "--raw-band-", 11);
+    const bool first_refresh = !strcmp(mode, "--raw-first-refresh");
+    const bool raw_bands = busy_slot || first_refresh || !strncmp(mode, "--raw-band-", 11);
     const bool shifting_bands = !strcmp(mode, "--raw-band-large-switch");
     const bool small_band_span = !strcmp(mode, "--raw-band-span") || !strcmp(mode, "--raw-band-xor-span")
             || !strcmp(mode, "--raw-band-bc3-span");
@@ -217,6 +218,11 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
         D3D12_RESOURCE_STATES state = states[mixed_states ? i % ARRAYSIZE(states) : 0];
 
         if (!(tiled[i] = VirtualAlloc(NULL, guest_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))) return 3;
+        if (first_refresh)
+        {
+            memset(tiled[i], i + 1, guest_size);
+            memset(linear + i * stride, i + 1, stride);
+        }
         if (raw)
         {
             const D3D12XBOX_SHADER_RESOURCE_VIEW_DESC srv = {.Format = guest.Format,
@@ -333,6 +339,12 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
                 textures[i]->cpu_dirty = pass == 2;
                 continue;
             }
+            if (first_refresh && !pass)
+            {
+                /* Force a refresh without modifying the initial upload. */
+                textures[i]->cpu_dirty = true;
+                continue;
+            }
             for (sub = 0; sub < sub_count && !(busy_slot && (pass == 1 || pass == 3)); ++sub)
             {
                 BYTE *base = linear + i * stride + footprints[sub].Offset;
@@ -392,6 +404,11 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
         METHOD(queue, 10, submit_fn)(queue, 1, (void **)&lists[pass % list_count]);
         QueryPerformanceCounter(&after);
         if (busy_slot && pass == 3 && !!queue->upload_alloc[slot] != eager_slot) return 7;
+        if (first_refresh && !pass && (device->upload_tex_bytes != bytes_before || device->upload_bytes != reserved_before))
+        {
+            fprintf(stderr, "Unchanged initial refresh used staging memory.\n");
+            return 9;
+        }
         if (timed)
         {
             ticks += after.QuadPart - before.QuadPart;
@@ -418,7 +435,8 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
         }
 check_output:
         if (mip_updates && !pass) queue->detile_failed_recording = false;
-        if (!linear_planes && !burst && !small_band_span && !shifting_bands && !busy_slot && !stream && !tail && pass < PASSES - 1) continue;
+        if (!linear_planes && !burst && !small_band_span && !shifting_bands && !busy_slot && !stream && !tail
+                && !first_refresh && pass < PASSES - 1) continue;
         first_check = pass < PASSES ? pass + 1 - list_count : pass;
         for (check = first_check; check <= pass; ++check)
         {
@@ -503,7 +521,7 @@ int main(int argc, char **argv)
     if (!dll || !xg || !finished) return 2;
     if (argc == 2 && (!strncmp(argv[1], "--linear-planes", 15) || !strcmp(argv[1], "--batch")
             || !strcmp(argv[1], "--resident-mips") || !strcmp(argv[1], "--small-mips") || !strcmp(argv[1], "--raw-tail")
-            || !strcmp(argv[1], "--raw-tail-batch")
+            || !strcmp(argv[1], "--raw-tail-batch") || !strcmp(argv[1], "--raw-first-refresh")
             || !strcmp(argv[1], "--raw-mip-updates") || !strcmp(argv[1], "--raw-xor-updates") || !strcmp(argv[1], "--raw-all-mips")
             || !strcmp(argv[1], "--raw-upload-burst") || !strcmp(argv[1], "--raw-band-updates")
             || !strcmp(argv[1], "--raw-upload-slot") || !strcmp(argv[1], "--raw-upload-slot-eager")

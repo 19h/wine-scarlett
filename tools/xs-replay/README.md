@@ -244,6 +244,21 @@ dynamic heap index. The test requires exactly one `NonUniform` decoration
 on the shared index and on each access chain. Pass an optional output
 filename and check the module with `spirv-val --target-env vulkan1.3`.
 
+Build `structure-address.c` against the in-tree XS compiler and pass an
+existing directory for the 16 modules. Run `spirv-val --target-env vulkan1.3`
+on each. The fixture checks the word stored to the UAV through the guarded
+read in both texel and storage buffer modes. It covers scalar copies, a
+selected lane, an inactive source lane and an agreeing branch. A conflicting
+high word, nonzero upper address, unrelated node test or overwritten vector
+must prevent recovery.
+
+For execution, bind a storage texel buffer at set 0 binding 0, a heap at set
+3 binding 0 and a table index in push constant word 0. Put a raw view at
+table index + 2, with a different value in the first table entry. The
+direct, lane and diamond cases should copy the word at byte 24 to the first
+word of every 32-byte output record in a group of 32. An absent view or the
+inactive case should yield zero. The conflicting cases test analysis only.
+
 Build `sampler-waterfall.c` against the in-tree XS compiler to test direct
 sampler loads copied through VGPRs on complementary EXEC paths. The fixture
 checks the sampler operand of emitted SPIR-V and counts retry loops. It

@@ -3844,11 +3844,15 @@ void d3d12_desc_copy_range(struct d3d12_desc *dst, const struct d3d12_desc *src,
     {
         for (i = 0; i < count; ++i)
         {
+            void *old = __atomic_load_n(&dst[i].s.u.object, __ATOMIC_ACQUIRE);
             struct d3d12_desc tmp;
 
-            if (__atomic_load_n(&dst[i].s.u.object, __ATOMIC_ACQUIRE)
-                    == __atomic_load_n(&src[i].s.u.object, __ATOMIC_ACQUIRE))
+            if (old == __atomic_load_n(&src[i].s.u.object, __ATOMIC_ACQUIRE))
                 continue;
+            /* Overlap fetching the displaced header with taking the new
+             * reference. Only the atomic exchange can transfer ownership. */
+            if (old)
+                __builtin_prefetch(old, 0);
             tmp.s.u.object = d3d12_desc_get_object_ref(&src[i], device);
             descriptor_heap_write_atomic(dst_heap, &dst[i], &tmp, device);
         }

@@ -1154,20 +1154,33 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     if (interleaved_residency)
     {
         UINT32 *last = (UINT32 *)(data + (count - 1) * stride);
+        IUnknown *tail[GAMEOS_WATCH_GROUP_SIZE + 1];
+        UINT32 last_value = FIRST + MEASURED - 1;
         DWORD previous;
 
-        EXPECT(VirtualProtect(data, PAGE, PAGE_NOACCESS, &previous));
-        EXPECT(VirtualProtect(last, PAGE, PAGE_NOACCESS, &previous));
-        if (submit(queue, list, fence, done, FIRST + MEASURED + 1)) return 2;
-        EXPECT(actual[0] == FIRST + MEASURED - 1 && actual[1] == first_value);
+        /* Repeat the same protection transitions with a complete and a
+         * partial watch group added together, then removed on reopening. */
+        for (i = 0; i < 2; ++i)
+        {
+            unsigned int j, aliases = i ? ARRAY_SIZE(tail) : 0;
 
-        EXPECT(VirtualProtect(data, PAGE, PAGE_READWRITE, &previous));
-        EXPECT(VirtualProtect(last, PAGE, PAGE_READWRITE, &previous));
-        *(UINT32 *)data = 0x28bea71c;
-        *last = 0x612ed503;
-        if (submit(queue, list, fence, done, FIRST + MEASURED + 2)) return 2;
-        EXPECT(actual[0] == *last && actual[1] == *(UINT32 *)data);
-        puts("Fenced readback matched protection and reopening in two distant watch groups.");
+            for (j = 0; j < aliases; ++j)
+                CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)(data + (j + 1) * stride), &desc,
+                        D3D12_RESOURCE_STATE_COMMON, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&tail[j]));
+            EXPECT(VirtualProtect(data, PAGE, PAGE_NOACCESS, &previous));
+            EXPECT(VirtualProtect(last, PAGE, PAGE_NOACCESS, &previous));
+            if (submit(queue, list, fence, done, FIRST + MEASURED + 2 * i + 1)) return 2;
+            EXPECT(actual[0] == last_value && actual[1] == first_value);
+
+            for (j = aliases; j; --j) IUnknown_Release(tail[j - 1]);
+            EXPECT(VirtualProtect(data, PAGE, PAGE_READWRITE, &previous));
+            EXPECT(VirtualProtect(last, PAGE, PAGE_READWRITE, &previous));
+            *(UINT32 *)data = first_value = 0x28bea71c + i;
+            *last = last_value = 0x612ed503 + i;
+            if (submit(queue, list, fence, done, FIRST + MEASURED + 2 * i + 2)) return 2;
+            EXPECT(actual[0] == last_value && actual[1] == first_value);
+        }
+        puts("Fenced readback matched two distant watch groups with and without membership changes.");
     }
     if (interleaved_membership)
     {
@@ -1225,8 +1238,10 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
         EXPECT(actual[0] == FIRST + MEASURED - 1);
         if (retire_cache)
         {
-            EXPECT(device->wbuf_count == count - retired_count && device->wbuf_generation == device->placed_watch_generation
-                    && device->wbuf_cache[0] == resources[retired_count]);
+            EXPECT(device->wbuf_count == count - retired_count && device->wbuf_generation == device->placed_watch_generation);
+            for (i = retired_count; i < count; ++i)
+                EXPECT(resources[i]->wbuf_idx < device->wbuf_count
+                        && device->wbuf_cache[resources[i]->wbuf_idx] == resources[i]);
             puts("The borrowed scan updated the cached membership before returning.");
         }
         if (retire_overflow)

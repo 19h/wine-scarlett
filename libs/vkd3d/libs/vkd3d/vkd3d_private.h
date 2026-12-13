@@ -1627,6 +1627,7 @@ struct d3d12_command_list
     bool is_recording;
     bool is_valid;
     VkCommandBuffer vk_command_buffer;
+    uintptr_t checkpoint_id;
     VkBuffer transfer_scratch;
     VkDeviceSize transfer_scratch_size;
     struct
@@ -1702,6 +1703,7 @@ struct vkd3d_queue
 {
     /* Access to VkQueue must be externally synchronized. */
     struct vkd3d_mutex mutex;
+    struct vkd3d_checkpoint_history *checkpoint_history;
 
     struct d3d12_device *device;
     VkQueue vk_queue;
@@ -1946,7 +1948,7 @@ struct vkd3d_desc_object_cache
 };
 
 /* ID3D12Device */
-void vkd3d_device_dump_checkpoints(const struct d3d12_device *device);
+void vkd3d_device_report_checkpoints(struct d3d12_device *device, VkResult reason);
 
 struct d3d12_device
 {
@@ -2052,6 +2054,10 @@ struct d3d12_device
     struct vkd3d_private_store private_store;
 
     HRESULT removed_reason;
+    bool queue_checkpoints;
+    uint64_t checkpoint_serial;
+    uint32_t checkpoint_timeout_reported;
+    uint32_t checkpoint_loss_reported;
 
     const struct vkd3d_format *depth_stencil_formats;
     unsigned int format_compatibility_list_count;

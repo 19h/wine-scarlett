@@ -221,6 +221,14 @@ preserves each backing address and view extent.
 
 ## Raw resource sweep under memory pressure
 
+For descriptor page reactivation, build `raw-sweep-parity.c` with the matching
+private header and set `XS_TEST_RAW_REACTIVATE=1 XS_TEST_SWEEP_INDEX=1
+XS_RAW_SWEEP=1 XS_RAW_SWEEP_MS=1000 XS_RAW_IDLE_MS=2000`. Run with
+`XS_RAW_SWEEP_ASYNC=0` and `=1`. After one idle sweep a write to a neighbouring
+slot repopulates the page. The fixture checks the original texture by fenced
+readback before and after a storage write. Repeat with `XS_TEST_RAW_DEFERRED=1`
+to include a storage write while the page is still absent.
+
 For a concurrent cache miss, build `raw-sweep-parity.c` with the matching
 private header and set `XS_TEST_RAW_PUBLICATION=1 XS_TEST_SWEEP_INDEX=1
 XS_RAW_SWEEP=1 XS_RAW_SWEEP_MS=1000 XS_RAW_IDLE_MS=2000`. Run with

@@ -2318,7 +2318,7 @@ struct xs_dirty_tex_item
 void xs_device_mark_transient_submitted(struct xs_device *dev, ID3D12CommandQueue *host_queue);
 ID3D12Fence *xs_device_prepare_transient_signal(struct xs_device *dev, UINT64 *value);
 void xs_resource_track_static_upload(struct xs_resource *res);
-void xs_raw_replay_deferred_dirty(struct xs_device *dev, struct xs_resource *r);
+void xs_raw_reactivate(struct xs_device *dev, struct xs_resource *r);
 UINT32 xs_device_collect_dirty_placed_resources(struct xs_device *dev, struct xs_dirty_tex_item *out_texs, UINT32 cap);
 UINT32 xs_device_collect_raw_dirty_textures(struct xs_device *dev, struct xs_dirty_tex_item *out_texs,
         UINT32 start, UINT32 cap);

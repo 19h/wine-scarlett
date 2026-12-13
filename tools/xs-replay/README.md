@@ -221,6 +221,18 @@ preserves each backing address and view extent.
 
 ## Raw resource sweep under memory pressure
 
+For a concurrent cache miss, build `raw-sweep-parity.c` with the matching
+private header and set `XS_TEST_RAW_PUBLICATION=1 XS_TEST_SWEEP_INDEX=1
+XS_RAW_SWEEP=1 XS_RAW_SWEEP_MS=1000 XS_RAW_IDLE_MS=2000`. Run with
+`XS_RAW_SWEEP_ASYNC=0` and `=1`. Two callers create views of one address in
+different descriptor pages. The fixture blocks both at pool allocation and
+checks that they share a single cache entry and one live pool slice. It
+reads the shared texture back before eviction, then checks the surviving
+texture across eviction and retirement. Repeat separately with
+`XS_TEST_UAV=1` for writable views or `XS_TEST_SWEEP_ALIAS=1` for a second
+shape at the same address. Those variants check the shared backing by
+identity and read back only the surviving texture.
+
 Build `raw-sweep-parity.c` with the matching private header. Set
 `XS_TEST_SWEEP_BACKLOG=1 XS_VRAM_BUDGET_MB=256 XS_RAW_IDLE_MS=2000 XS_RAW_SWEEP_MS=1000`
 and run once each with `XS_RAW_SWEEP_ASYNC=0` and `=1`. The two-slot heap

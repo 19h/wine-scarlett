@@ -2138,6 +2138,8 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
         const char *option = getenv("VKD3D_QUEUE_CHECKPOINTS");
 
         device->queue_checkpoints = option && !strcmp(option, "1");
+        if (option && !strcmp(option, "2"))
+            device->queue_checkpoints = 2;
         vulkan_info->NV_device_diagnostic_checkpoints = device->queue_checkpoints;
     }
     if (vulkan_info->NV_device_diagnostics_config && !getenv("XS_NV_DIAG_CONFIG"))
@@ -4208,6 +4210,7 @@ static ULONG STDMETHODCALLTYPE d3d12_device_Release(ID3D12Device9 *iface)
         if (device->use_vk_heaps)
             device_worker_stop(device);
 
+        vkd3d_checkpoint_ops_cleanup(device);
         vkd3d_mutex_destroy(&device->blocked_queues_mutex);
 
         for (i = 0; i < device->transfer_pool_count; ++i)
@@ -7062,7 +7065,8 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
 
     device->adapter_luid = create_info->adapter_luid;
     device->removed_reason = S_OK;
-    device->queue_checkpoints = false;
+    device->queue_checkpoints = 0;
+    device->checkpoint_ops = NULL;
     device->checkpoint_serial = 0;
     device->checkpoint_timeout_reported = 0;
     device->checkpoint_loss_reported = 0;
@@ -7146,6 +7150,8 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
                 &device->blocked_queues_mutex, &device->transfer_pool_mutex);
 
     device_init_descriptor_pool_sizes(device);
+    if (device->queue_checkpoints == 2)
+        vkd3d_checkpoint_ops_init(device);
 
     if ((device->parent = create_info->parent))
         IUnknown_AddRef(device->parent);

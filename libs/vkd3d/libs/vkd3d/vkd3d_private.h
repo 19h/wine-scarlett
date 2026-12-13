@@ -1368,6 +1368,8 @@ struct d3d12_pipeline_state
     } u;
     VkPipelineBindPoint vk_bind_point;
     bool scarlett_descriptor_tables;
+    uint64_t checkpoint_shader, checkpoint_ps;
+    size_t checkpoint_shader_size, checkpoint_ps_size;
 
     struct d3d12_pipeline_uav_counter_state uav_counters;
 
@@ -1628,6 +1630,7 @@ struct d3d12_command_list
     bool is_valid;
     VkCommandBuffer vk_command_buffer;
     uintptr_t checkpoint_id;
+    unsigned int checkpoint_operations;
     VkBuffer transfer_scratch;
     VkDeviceSize transfer_scratch_size;
     struct
@@ -1949,6 +1952,8 @@ struct vkd3d_desc_object_cache
 
 /* ID3D12Device */
 void vkd3d_device_report_checkpoints(struct d3d12_device *device, VkResult reason);
+void vkd3d_checkpoint_ops_init(struct d3d12_device *device);
+void vkd3d_checkpoint_ops_cleanup(struct d3d12_device *device);
 
 struct d3d12_device
 {
@@ -2054,7 +2059,8 @@ struct d3d12_device
     struct vkd3d_private_store private_store;
 
     HRESULT removed_reason;
-    bool queue_checkpoints;
+    unsigned int queue_checkpoints;
+    struct vkd3d_checkpoint_ops *checkpoint_ops;
     uint64_t checkpoint_serial;
     uint32_t checkpoint_timeout_reported;
     uint32_t checkpoint_loss_reported;

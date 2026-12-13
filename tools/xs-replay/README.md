@@ -39,6 +39,43 @@ matches, eviction count and window completeness before attributing work.
 A stage marker alone cannot identify a faulting instruction or prove that
 the entire list completed.
 
+On a 64-bit build, set `VKD3D_QUEUE_CHECKPOINTS=2` to bracket Vulkan draws,
+dispatches, copies, resolves, fills and attachment clears within those same
+recordings. Leave `XS_CHECKPOINTS` unset. This preserves batching, including
+indirect draws, and adds two markers per tracked command. It adds a device
+lock during recording, driver overhead and a bounded metadata ring. Use it
+for fault isolation and keep it out of performance comparisons. An unsupported
+extension disables queue checkpoints. Failure to allocate the ring or a
+32-bit host falls back to list boundaries.
+
+Run `python3 tools/xs-replay/resolve-queue-checkpoints.py run.log --shader-dir /path/to/run-cache`
+after the run. The optional lookup compares byte count and 64-bit FNV-1a
+of each submitted stage with the top-level `*.spv` files. It lists all
+matching filenames and their SHA-256 digests. A missing file, specialization,
+or a pipeline created from other bytecode can leave the list empty. The
+fingerprints cover CS or the primary MS/VS and PS, without root state,
+other stages or specialization data. Internal Vulkan work can have no
+application stage attached.
+
+The `operation` field identifies the one-based tracked command within the
+recording. Its `boundary` describes the driver marker immediately before or
+after that command. The device retains details for 131,072 recent commands.
+An evicted entry retains its recording and ordinal. Ordinals saturate at
+8,388,607 with `detail=overflow`. Commands such as barriers between markers
+are outside this count. The three logged arguments have these meanings.
+
+| Vulkan work | Arguments |
+| --- | --- |
+| Direct dispatch or mesh tasks | X, Y, Z group counts |
+| Direct draw | Vertex or index count, instance count, first vertex or index |
+| Indirect draw or mesh tasks | Argument byte offset, maximum count, stride |
+| Indirect dispatch | Effective argument byte offset, 1, 0 for each submitted record |
+| Single buffer copy | Source offset, destination offset, bytes |
+| Batched or image copy and resolve | Region count, 0, 0 |
+| Indirect memory copy | Address, count, stride |
+| Query result copy | First query, count, destination offset |
+| Fill or attachment clear | Offset, bytes, value or attachment count, rectangle count, 0 |
+
 Build the software fixture with a configured Wine build and Wine source
 tree. Run it under a disposable Wine prefix with the matching wined3d,
 Vulkan validation and a CPU Vulkan implementation with one queue family.
@@ -57,6 +94,10 @@ export VKD3D_QUEUE_CHECKPOINTS=1
 "$build/wine" queue-checkpoints.exe --wrap
 "$build/wine" queue-checkpoints.exe --unsupported
 XS_CHECKPOINTS=1 "$build/wine" queue-checkpoints.exe --ops
+export VKD3D_QUEUE_CHECKPOINTS=2
+"$build/wine" queue-checkpoints.exe --work >work.log 2>&1
+"$build/wine" queue-checkpoints.exe --evict >evict.log 2>&1
+python3 "$src/tools/xs-replay/check-work-checkpoints.py" work.log evict.log
 ```
 
 In the enabled run expect two timeout reports and two loss reports. The
@@ -64,6 +105,10 @@ first loss has one direct match. The second has an ambiguous direct queue
 replay and an unresolved null async marker.
 With `--wrap`, each direct loss report retains 1,023 matching attempts and
 the first attempt of the new recording. Both synthetic devices must pass.
+The command tests use a real compute pipeline, two direct dispatches and
+two indirect records at offsets 8 and 24. They exercise reset, release,
+replay, eviction and cache aliases. The eviction case intercepts additional
+dispatches before they reach the CPU driver.
 
 ## Single-sample quad coverage
 

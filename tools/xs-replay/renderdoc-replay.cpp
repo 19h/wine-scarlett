@@ -1,6 +1,8 @@
 #include "renderdoc_replay.h"
 
+#include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -394,6 +396,139 @@ static bool print_events(IReplayController *controller, std::map<uint64_t, bool>
     return ok;
 }
 
+struct WorkAction
+{
+    const char *kind;
+    uint64_t offset;
+    std::map<GPUCounter, uint64_t> counts;
+    double seconds = -1;
+};
+
+static void collect_work(const rdcarray<ActionDescription> &actions, std::map<uint32_t, WorkAction> &work)
+{
+    for (const auto &action : actions)
+    {
+        if (!action.children.empty())
+        {
+            collect_work(action.children, work);
+            continue;
+        }
+        const char *kind;
+        if ((action.flags & ActionFlags::MeshDispatch) != ActionFlags::NoFlags)
+            kind = "mesh";
+        else if ((action.flags & ActionFlags::Dispatch) != ActionFlags::NoFlags)
+            kind = "compute";
+        else if ((action.flags & ActionFlags::Drawcall) != ActionFlags::NoFlags)
+            kind = "draw";
+        else
+            continue;
+        work.emplace(action.eventId, WorkAction{kind, action.events.empty() ? 0 : action.events.back().fileOffset, {}});
+    }
+}
+
+static bool profile_work(IReplayController *controller, uint32_t passes)
+{
+    static constexpr GPUCounter fields[] = {GPUCounter::VSInvocations, GPUCounter::MSInvocations,
+            GPUCounter::RasterizedPrimitives, GPUCounter::PSInvocations, GPUCounter::SamplesPassed,
+            GPUCounter::CSInvocations};
+    std::map<uint32_t, WorkAction> work;
+    collect_work(controller->GetRootActions(), work);
+    if (work.empty())
+    {
+        std::fprintf(stderr, "No draw or dispatch actions found\n");
+        return false;
+    }
+
+    const auto available = controller->EnumerateCounters();
+    rdcarray<GPUCounter> counters;
+    for (auto counter : fields)
+        if (std::find(available.begin(), available.end(), counter) != available.end())
+            counters.push_back(counter);
+
+    // RenderDoc's Vulkan backend needs the mesh statistics pool even for fragment
+    // counts from a mesh draw. A missing pool can otherwise look like zero work.
+    for (const auto &[id, action] : work)
+    {
+        if (!std::strcmp(action.kind, "mesh")
+                && std::find(counters.begin(), counters.end(), GPUCounter::MSInvocations) == counters.end())
+        {
+            std::fprintf(stderr, "Mesh statistics unavailable for event %u\n", id);
+            return false;
+        }
+    }
+    if (counters.empty() || std::find(available.begin(), available.end(), GPUCounter::EventGPUDuration)
+            == available.end())
+    {
+        std::fprintf(stderr, "Work counters or GPU timestamps unavailable\n");
+        return false;
+    }
+
+    std::puts("pass\tevent\tkind\toffset\tvs\tms\tprimitives\tps\tsamples\tcs\tseparate_time_ns");
+    for (uint32_t pass = 0; pass < passes; ++pass)
+    {
+        // Pipeline statistics and precise occlusion queries can dominate short draws.
+        // Fetch timestamps in their own replay, never from the statistics pass.
+        for (const auto &result : controller->FetchCounters(counters))
+        {
+            auto it = work.find(result.eventId);
+            if (it == work.end())
+                continue;
+            if (std::find(counters.begin(), counters.end(), result.counter) == counters.end()
+                    || !it->second.counts.emplace(result.counter, result.value.u64).second)
+            {
+                std::fprintf(stderr, "Unexpected or duplicate counter at event %u\n", result.eventId);
+                return false;
+            }
+        }
+        if (auto status = controller->GetFatalErrorStatus(); !status.OK())
+        {
+            report("FetchCounters", status);
+            return false;
+        }
+        for (const auto &result : controller->FetchCounters({GPUCounter::EventGPUDuration}))
+        {
+            auto it = work.find(result.eventId);
+            if (it == work.end())
+                continue;
+            if (it->second.seconds >= 0 || result.counter != GPUCounter::EventGPUDuration
+                    || !std::isfinite(result.value.d) || result.value.d < 0)
+            {
+                std::fprintf(stderr, "Invalid or duplicate timestamp at event %u\n", result.eventId);
+                return false;
+            }
+            it->second.seconds = result.value.d;
+        }
+        if (auto status = controller->GetFatalErrorStatus(); !status.OK())
+        {
+            report("FetchCounters", status);
+            return false;
+        }
+        for (auto &[id, action] : work)
+        {
+            if (action.seconds < 0 || action.counts.size() != counters.size())
+            {
+                std::fprintf(stderr, "Incomplete counters at event %u in pass %u\n", id, pass);
+                return false;
+            }
+            std::printf("%u\t%u\t%s\t%llu", pass, id, action.kind, static_cast<unsigned long long>(action.offset));
+            for (auto counter : fields)
+            {
+                const auto it = action.counts.find(counter);
+                if (it == action.counts.end())
+                    std::printf("\t-");
+                else
+                    std::printf("\t%llu", static_cast<unsigned long long>(it->second));
+            }
+            std::printf("\t%.0f\n", action.seconds * 1e9);
+            action.seconds = -1;
+            action.counts.clear();
+        }
+        if (std::fflush(stdout) || std::ferror(stdout))
+            return false;
+    }
+    return true;
+}
+
 static VulkanShaderStage parse_stage(std::string_view value)
 {
     for (const auto &entry : {std::pair{"vertex", &VKPipe::State::vertexShader},
@@ -420,7 +555,9 @@ int main(int argc, char **argv)
     const bool compare = mode == "--compare";
     const bool compare_map = mode == "--compare-map";
     const bool events = mode == "--events";
-    const bool inspect = list || texture_mode || shader || events;
+    const bool profile = mode == "--work-profile";
+    const bool inspect = list || texture_mode || shader || events || profile;
+    uint32_t passes = 0;
     uint32_t event = 0;
     const auto stage = shader && argc == 6 ? parse_stage(argv[4]) : nullptr;
     std::vector<TextureRequest> textures;
@@ -452,6 +589,7 @@ int main(int argc, char **argv)
     }
     if ((!inspect && !compare && !compare_map && argc != 3 && argc != 5)
             || (list && argc != 3)
+            || (profile && (argc != 4 || !parse_number(argv[3], passes) || !passes))
             || (events && offsets.empty())
             || (texture_mode && (textures.empty()
                     || textures.size() != static_cast<size_t>((argc - first_texture) / texture_arg_count)))
@@ -461,6 +599,7 @@ int main(int argc, char **argv)
     {
         std::fprintf(stderr, "usage: replay-headless capture.rdc output.png [original.spv replacement.spv]\n"
                 "       replay-headless capture.rdc --inventory\n"
+                "       replay-headless capture.rdc --work-profile passes\n"
                 "       replay-headless capture.rdc --events offset [...]\n"
                 "       replay-headless capture.rdc --texture [--replace original.spv replacement.spv]"
                 " event index output.{raw,png,exr} [...]\n"
@@ -514,6 +653,8 @@ int main(int argc, char **argv)
             inventory(controller);
             ok = !std::ferror(stdout);
         }
+        else if (profile)
+            ok = profile_work(controller, passes);
         else if (texture_mode)
             ok = extract_textures(controller, textures);
         else if (events)

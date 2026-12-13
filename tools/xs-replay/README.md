@@ -1108,6 +1108,31 @@ can appear in more than one replay event when a command buffer is reused.
 The TSV includes the containing action event for API events such as barriers.
 The command fails if any requested offset has no replay event.
 
+Use `--work-profile` to check whether a replay optimization changes the
+workload. It works on captures without a present. Run it in the same capped
+replay environment as the image comparison.
+
+```sh
+"$scene/renderdoc-replay" "$capture" --work-profile 5 > "$scene/work.tsv"
+```
+
+Each zero-based pass runs two replays. The first collects invocation counts
+for vertex, mesh, pixel and compute shaders (`vs`, `ms`, `ps`, `cs`), rasterized
+primitives and samples passing the tests. The second collects only event
+timestamps (`separate_time_ns`). Pipeline statistics and precise occlusion
+queries can substantially increase the duration of short draws. The rows
+cover leaf draws, mesh dispatches and compute dispatches. A dash means the
+counter was unavailable. Mesh draws require mesh statistics support because
+RenderDoc uses the mesh query pool for fragment counts on those draws.
+
+Join by event ID within the same capture. The offset is the last API event
+in the action, or zero if absent. Multiple actions can share an offset.
+Retain the first pass to check warm-up and compare subsequent passes for
+stable counts and coverage. Indirect work can change between replays,
+including between the count and timing runs. Exclude unstable events from
+matched comparisons. Event durations can overlap and include instrumentation
+cost. Measure frame time separately during live play.
+
 Start the application under `renderdoccmd capture`. For a Wine launch wrapper,
 enable child hooks and expose the layer manifest via
 `VK_ADD_IMPLICIT_LAYER_PATH`. Set `XS_HOLD_MAX_MS=180000` in the Wine launch

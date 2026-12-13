@@ -254,6 +254,23 @@ static D3D12_CONSTANT_BUFFER_VIEW_DESC xs_decode_cbv(const UINT32 *dw)
     return view;
 }
 
+/* Inline SRVs encode a byte count for raw views and a record count for
+ * structured views. Equal host extents do not imply equal shader metadata. */
+static inline bool xs_desc_matches_inline_srv(const struct xs_desc_entry *entry, const UINT32 *dw)
+{
+    return entry->kind == XS_DESC_SRV && entry->is_buf_srv && !entry->mirrored_src_heap_id
+            && entry->gpu_va == (dw[0] | ((UINT64)(dw[1] & 0xffffu) << 32))
+            && entry->buffer_records == dw[2] && entry->srv_stride == dw[1] >> 16;
+}
+
+static inline bool xs_desc_matches_inline_cbv(const struct xs_desc_entry *entry, const UINT32 *dw)
+{
+    D3D12_CONSTANT_BUFFER_VIEW_DESC view = xs_decode_cbv(dw);
+
+    return entry->kind == XS_DESC_CBV && !entry->mirrored_src_heap_id && entry->gpu_va == view.BufferLocation
+            && entry->size_bytes == view.SizeInBytes && entry->buffer_records == dw[2];
+}
+
 struct xs_detached_node
 {
     UINT32 prev, next, ticket;
@@ -1717,11 +1734,11 @@ static void xs_desc_populate_page(struct xs_device *dev, struct xs_desc_heap *h,
                                     && ((dw[1] == h->heap_id && dw[2] == slot_idx && dw[3] == de->gen)
                                         || (dw[1] == de->mirrored_src_heap_id && dw[2] == de->mirrored_src_idx
                                             && dw[3] == de->mirrored_src_gen)))
-                                || (xs_is_cbv(dw) && de->kind == XS_DESC_CBV
-                                    && de->buffer_records == dw[2] && de->gpu_va == xs_decode_cbv(dw).BufferLocation)
-                                || (xs_is_buffer_srv(dw) && de->kind == XS_DESC_SRV && de->is_buf_srv
-                                    && de->buffer_records == dw[2]
-                                    && de->gpu_va == (dw[0] | ((UINT64)(dw[1] & 0xffffu) << 32))))
+                                || (xs_is_cbv(dw) && xs_desc_matches_inline_cbv(de, dw))
+                                || (xs_is_buffer_srv(dw) && xs_desc_matches_inline_srv(de, dw)
+                                    && de->format == (de->srv_stride ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R32_TYPELESS)
+                                    && de->srv_buf_flags == (de->srv_stride ? 0u : D3D12_BUFFER_SRV_FLAG_RAW)
+                                    && de->srv_comp_map == D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING))
                             && (!de->staged_host_va || xs_desc_staged_va_live(dev, de)))
                         continue;
                     /* Use restage_live=false: missing/expired slots still get populated, while
@@ -3533,31 +3550,16 @@ static bool xs_desc_table_slot_reusable(const struct xs_desc_entry *entry, const
     /* A matching inline view only skips the slow path if it already names
      * the full live host buffer. Transient and mirror-ring views are live. */
     if (entry->native_buffer_va_generation && entry->native_buffer_va_generation == generation
-            && entry->staged_host_idx == host_index && entry->staged_pool_gen == pool_generation)
+            && entry->staged_host_idx == host_index && entry->staged_pool_gen == pool_generation
+            && ((xs_is_cbv(dw) && xs_desc_matches_inline_cbv(entry, dw))
+                || (xs_is_buffer_srv(dw) && xs_desc_matches_inline_srv(entry, dw))))
     {
-        if (xs_is_cbv(dw) && entry->kind == XS_DESC_CBV)
-        {
-            D3D12_CONSTANT_BUFFER_VIEW_DESC view = xs_decode_cbv(dw);
-
-            if (entry->gpu_va == view.BufferLocation && entry->size_bytes == view.SizeInBytes && entry->buffer_records == dw[2])
-            {
-                xs_desc_add_va(&va->range, &va->regions, entry->gpu_va);
-                return true;
-            }
-        }
-        else if (xs_is_buffer_srv(dw) && entry->kind == XS_DESC_SRV && entry->is_buf_srv
-                && entry->gpu_va == (dw[0] | ((UINT64)(dw[1] & 0xffffu) << 32))
-                && entry->buffer_records == dw[2] && entry->srv_stride == dw[1] >> 16)
-        {
-            xs_desc_add_va(&va->range, &va->regions, entry->gpu_va);
-            return true;
-        }
+        xs_desc_add_va(&va->range, &va->regions, entry->gpu_va);
+        return true;
     }
     /* A sparse or persistent raw inline SRV keeps its host view across binds. */
     if (pool_generation && entry->staged_host_idx == host_index && entry->staged_pool_gen == pool_generation
-            && entry->is_buf_srv && !entry->mirrored_src_heap_id && xs_is_buffer_srv(dw)
-            && entry->gpu_va == (dw[0] | ((UINT64)(dw[1] & 0xffffu) << 32))
-            && entry->buffer_records == dw[2] && entry->srv_stride == dw[1] >> 16)
+            && xs_is_buffer_srv(dw) && xs_desc_matches_inline_srv(entry, dw))
     {
         if (xs_desc_has_sparse_srv(entry))
             return true;
@@ -4094,29 +4096,10 @@ static inline bool xs_desc_slot_synced_lockless(struct xs_device *dev, struct xs
         if (!restage_live && (!de->staged_host_va || xs_desc_staged_va_live(dev, de))) return true;
         return false;
     }
-    if (xs_is_cbv(dw))
-    {
-        D3D12_CONSTANT_BUFFER_VIEW_DESC cbv = xs_decode_cbv(dw);
-        if (de->kind == XS_DESC_CBV && de->gpu_va == cbv.BufferLocation && de->size_bytes == cbv.SizeInBytes
-                && de->staged_host_va && !de->staged_q_gen
-                && de->native_buffer_va_generation
-                && de->native_buffer_va_generation == ReadAcquire64(&dev->va_index.change))
-            return true;
-        return false;
-    }
-    if (xs_is_buffer_srv(dw))
-    {
-        UINT64 va = (UINT64)dw[0] | (((UINT64)(dw[1] & 0xffffu)) << 32);
-        UINT32 stride = (dw[1] >> 16) & 0x3fffu;
-        UINT64 size = stride ? (UINT64)dw[2] * stride : (UINT64)dw[2];
-        UINT32 eff_stride = stride ? stride : 4u;
-        if (de->kind == XS_DESC_SRV && de->is_buf_srv && de->gpu_va == va && de->size_bytes == size
-                && de->elem_stride == eff_stride && de->staged_host_va && !de->staged_q_gen
-                && de->native_buffer_va_generation
-                && de->native_buffer_va_generation == ReadAcquire64(&dev->va_index.change))
-            return true;
-        return false;
-    }
+    if ((xs_is_cbv(dw) && xs_desc_matches_inline_cbv(de, dw))
+            || (xs_is_buffer_srv(dw) && xs_desc_matches_inline_srv(de, dw)))
+        return de->staged_host_va && !de->staged_q_gen && de->native_buffer_va_generation
+                && de->native_buffer_va_generation == ReadAcquire64(&dev->va_index.change);
     if (!(dw[0] | dw[1] | dw[2] | dw[3]) && de->kind == XS_DESC_EMPTY)
         return true;
     return false;

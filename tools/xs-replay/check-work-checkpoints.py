@@ -54,6 +54,34 @@ def check_lookup(rows):
         assert [m["name"] for m in shader["matches"]] == ["first.spv", "second.spv"]
 
 
+def check_batch_order():
+    lines = ["QUEUE_REPORT report=1 device=123 reason=-4 mode=list",
+             "QUEUE_WINDOW queue=direct report=1 first=8 count=13",
+             "CHECKPOINT queue=direct report=1 stage=0x1 marker=0x20 mode=list"]
+    # Reuse the same host pointer, vary absolute IDs and gaps, and retain
+    # only the last recording of the oldest batch.
+    for pos, begin in enumerate([8, 24, 10, 16, 26, 28, 30, 60, 32, 54, 72, 66, 66], 8):
+        batch, slot = divmod(pos, 3)
+        lines.append(f"QUEUE_HISTORY queue=direct report=1 pos={pos} batch={batch} "
+                     f"index={slot}/3 list=abcd begin={begin:#x}")
+    result, = resolver["resolve"](lines, batch_order=True)
+    assert result["batch_order"] == dict(ranks=[2, 0, 1], matching_count=2, previous=3, following=None)
+    assert result["earliest"]["index"] == "1"
+    original, = resolver["resolve"](lines)
+    assert "batch_order" not in original and original == {k: v for k, v in result.items() if k != "batch_order"}
+    early, = resolver["resolve"]([s.replace("marker=0x20", "marker=0xa") for s in lines], batch_order=True)
+    assert early["batch_order"] == dict(ranks=[2, 0, 1], matching_count=2, previous=None, following=5)
+
+    for bad in (lines[:-1], lines + [lines[-1]],
+                [s.replace("index=1/3", "index=1/4") for s in lines],
+                [s.replace("index=2/3", "index=1/3") for s in lines],
+                [s.replace("marker=0x20", "marker=0x8") for s in lines],
+                [s.replace("marker=0x20", "marker=0x48") for s in lines],
+                [s.replace("marker=0x20", "marker=0x42") for s in lines]):
+        row, = resolver["resolve"](bad, batch_order=True)
+        assert "batch_order" not in row
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("work", type=Path)
@@ -61,4 +89,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     check_lookup(check(args.work, False))
     check(args.evict, True)
+    check_batch_order()
     print("Command checkpoint attribution passed.")

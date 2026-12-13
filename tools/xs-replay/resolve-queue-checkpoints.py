@@ -11,7 +11,7 @@ EVENT = re.compile(r"\b(QUEUE_REPORT|QUEUE_WINDOW|QUEUE_HISTORY|CHECKPOINT) (.*)
 FIELD = re.compile(r"(\w+)=([\w-]+)")
 
 
-def read_reports(lines):
+def read_reports(lines, batch_order=False):
     reports = {}
     queues = collections.defaultdict(lambda: {"entries": {}, "markers": []})
     for line in lines:
@@ -35,6 +35,13 @@ def read_reports(lines):
             queue["markers"].append(data)
         else:
             pos = int(data["pos"])
+            if batch_order:
+                # FIELD only retains the numerator of index=i/count.
+                pair = re.search(r"\bindex=(\d+)/(\d+)(?:\s|$)", payload)
+                if pos in queue["entries"] or not pair:
+                    queue["bad_order"] = True
+                else:
+                    queue.setdefault("counts", {})[pos] = int(pair[2])
             queue["entries"][pos] = dict(pos=pos, batch=int(data["batch"]), index=data["index"],
                                          host_list=data["list"], begin=int(data["begin"], 0))
             if "ops" in data and reports.get(report, {}).get("work") == "1":
@@ -42,8 +49,29 @@ def read_reports(lines):
     return reports, queues
 
 
-def resolve(lines):
-    reports, queues = read_reports(lines)
+def recording_orders(queue):
+    """Rank the begin IDs within each intact batch, independently of other queues and runs."""
+    if queue.get("bad_order"):
+        return {}
+    batches = collections.defaultdict(list)
+    for pos, entry in sorted(queue["entries"].items()):
+        batches[entry["batch"]].append((pos, int(entry["index"]), entry["begin"]))
+
+    orders = {}
+    for batch, rows in batches.items():
+        ids = [row[2] for row in rows]
+        if any(not value or value & 1 for value in ids) or len(set(ids)) != len(ids):
+            continue
+        if any(i != index or pos != rows[0][0] + i or queue["counts"][pos] != len(rows)
+               for i, (pos, index, _) in enumerate(rows)):
+            continue
+        ranks = {value: i for i, value in enumerate(sorted(ids))}
+        orders[batch] = [ranks[value] for value in ids]
+    return orders
+
+
+def resolve(lines, batch_order=False):
+    reports, queues = read_reports(lines, batch_order)
     for number, report in sorted(reports.items()):
         if report["mode"] != "list":
             continue
@@ -60,6 +88,7 @@ def resolve(lines):
                     first <= pos < first + count for pos in entries)
             context = dict(base, queue=name, window_complete=complete, evicted=first,
                            retained=len(entries), last_attempt=entries.get(max(entries, default=-1)))
+            orders = recording_orders(queue) if batch_order and complete else {}
             if not queue["markers"]:
                 yield dict(context, status="CPU history only" if reason == "timeout" else "no marker")
             for data in queue["markers"]:
@@ -94,6 +123,13 @@ def resolve(lines):
                     yield dict(result, status="ambiguous replay")
                 else:
                     pos = matches[0]
+                    batch = entries[pos]["batch"]
+                    if batch_order and batch in orders:
+                        same = [b for b, ranks in orders.items() if ranks == orders[batch]]
+                        i = same.index(batch)
+                        result["batch_order"] = dict(ranks=orders[batch], matching_count=len(same),
+                                                     previous=same[i - 1] if i else None,
+                                                     following=same[i + 1] if i + 1 < len(same) else None)
                     yield dict(result, status="one retained match", previous=entries.get(pos - 1),
                                following=entries.get(pos + 1))
 
@@ -124,10 +160,12 @@ def match_shaders(results, directory):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log")
+    parser.add_argument("--batch-order", action="store_true",
+                        help="Show relative recording IDs and matching batches in this queue window.")
     parser.add_argument("--shader-dir", type=Path, help="Look up stage fingerprints in this run's SPIR-V cache.")
     args = parser.parse_args()
     with open(args.log, errors="replace") as stream:
-        results = list(resolve(stream))
+        results = list(resolve(stream, args.batch_order))
     if not results:
         parser.error("No list reports. Use VKD3D_QUEUE_CHECKPOINTS=1 or 2 without XS_CHECKPOINTS.")
     if args.shader_dir:

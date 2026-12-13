@@ -21909,6 +21909,76 @@ done:
     return out->words != NULL;
 }
 
+/* A clamp can read later arguments before an earlier draw executes. Only
+ * accept our translator's read-only forms. For storage buffers require
+ * both a direct NonWritable decoration and proof that every store targets
+ * an output or local variable. Unknown pointer producers fail closed. */
+bool xs_indirect_stage_read_only(const void *code, SIZE_T bytes, enum xs_indirect_access access)
+{
+    enum { NON_WRITABLE = 1, LOCAL_TYPE = 2, LOCAL_PTR = 4 };
+    const UINT32 *words = code;
+    SIZE_T i, count = bytes / sizeof(*words);
+    BYTE *ids = NULL;
+    bool ok = false;
+    UINT32 bound;
+
+    if (!bytes) return true;
+    if (!code || bytes % sizeof(*words) || count < 5 || words[0] != SpvMagicNumber
+            || (words[2] != WINE_D3D12_SCARLETT_HOST_ONLY_SPIRV_GENERATOR
+            && words[2] != WINE_D3D12_SCARLETT_SPIRV_GENERATOR))
+        return false;
+    bound = words[3];
+    if (access != XS_INDIRECT_TEXEL && (!bound || bound > 0x3fffffu
+            || !(ids = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, bound))))
+        return false;
+
+    for (i = 5; i < count;)
+    {
+        const UINT32 *ins = words + i;
+        UINT32 size = ins[0] >> 16;
+        UINT32 op = ins[0] & 0xffffu;
+
+        if (!size || size > count - i || op == SpvOpImageWrite
+                || (op >= SpvOpAtomicStore && op <= SpvOpAtomicXor)
+                || op == SpvOpAtomicFlagTestAndSet || op == SpvOpAtomicFlagClear
+                || op == SpvOpAtomicFAddEXT || op == SpvOpAtomicFMinEXT || op == SpvOpAtomicFMaxEXT)
+            goto done;
+        if (op == SpvOpTypePointer)
+        {
+            if (size != 4 || ins[1] >= bound || (ins[2] == SpvStorageClassStorageBuffer && !ids)
+                    || (ins[2] == SpvStorageClassPhysicalStorageBuffer && access != XS_INDIRECT_ADDRESS)
+                    || ins[2] == SpvStorageClassCrossWorkgroup || ins[2] == SpvStorageClassGeneric
+                    || ins[2] == SpvStorageClassAtomicCounter)
+                goto done;
+            if (ids && (ins[2] == SpvStorageClassOutput || ins[2] == SpvStorageClassWorkgroup
+                    || ins[2] == SpvStorageClassPrivate || ins[2] == SpvStorageClassFunction))
+                ids[ins[1]] |= LOCAL_TYPE;
+        }
+        else if (op == SpvOpDecorate)
+        {
+            if (size < 3 || ins[1] >= bound || ins[2] == SpvDecorationBufferBlock) goto done;
+            if (ids && ins[2] == SpvDecorationNonWritable) ids[ins[1]] |= NON_WRITABLE;
+        }
+        else if (ids && (op == SpvOpVariable || op == SpvOpAccessChain || op == SpvOpInBoundsAccessChain))
+        {
+            if (size < 4 || ins[1] >= bound || ins[2] >= bound) goto done;
+            if (op == SpvOpVariable && ins[3] == SpvStorageClassStorageBuffer && !(ids[ins[2]] & NON_WRITABLE))
+                goto done;
+            if (ids[ins[1]] & LOCAL_TYPE) ids[ins[2]] |= LOCAL_PTR;
+        }
+        else if (ids && (op == SpvOpStore || op == SpvOpCopyMemory || op == SpvOpCopyMemorySized))
+        {
+            if (size < 3 || ins[1] >= bound || !(ids[ins[1]] & LOCAL_PTR)) goto done;
+        }
+        i += size;
+    }
+    ok = true;
+
+done:
+    if (ids) HeapFree(GetProcessHeap(), 0, ids);
+    return ok;
+}
+
 bool xs_spirv_compile_mesh_batch(const struct xs_fssm_program *prog, const struct xs_root_sig *rs,
         UINT32 a8_rt_mask, const struct xs_mesh_batch_shader *batch, struct xs_spirv_result *out)
 {

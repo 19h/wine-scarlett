@@ -672,6 +672,7 @@ VKD3D_API HRESULT vkd3d_create_mesh_address_batch_root_signature(ID3D12Device *d
         const D3D12_ROOT_SIGNATURE_DESC *desc, ID3D12RootSignature **signature, UINT *address_offset);
 VKD3D_API HRESULT vkd3d_bind_mesh_address_batch(ID3D12GraphicsCommandList *list, UINT64 records_va, UINT record_size);
 VKD3D_API HRESULT vkd3d_get_mesh_batch_address(ID3D12GraphicsCommandList *list, UINT64 va, UINT *record);
+VKD3D_API HRESULT vkd3d_get_mesh_batch_ssbo_address(ID3D12GraphicsCommandList *list, UINT64 va, UINT *record);
 
 VKD3D_API VkFormat vkd3d_get_vk_format(DXGI_FORMAT format);
 

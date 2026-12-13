@@ -169,8 +169,10 @@ keeps their builds separate and lets the first worker warm the driver cache.
 
 ## Counted mesh draws
 
-`XS_EI_MERGE=1` enables the private counted mesh path and implies
-`XS_EI_BATCH=1`. For supported mesh pipelines, consecutive single-record
+Use `XS_INDIRECT_CLAMP=2 XS_EI_MERGE=1` for counted mesh draws. The merge
+switch implies `XS_EI_BATCH=1`. The clamp supplies the argument table and
+is disabled by default. Value 2 selects mesh draws only. For supported
+mesh pipelines, consecutive single-record
 indirect draws can share a host call while retaining their root constants,
 descriptor table bases, and raw root SRV views. The host command reads the
 count and draw records from upload pages retained by the command allocator.
@@ -186,13 +188,22 @@ and indirect count support. It remains opt-in pending native timing.
 With `XS_EI_MERGE=1`, `VKD3D_CONFIG=mesh_batch_addresses` selects an
 address-backed layout on devices with buffer device addresses. The command
 allocator retains the draw records and their backing buffers. Each shader
-read checks the visible root range. Unsupported root layouts use the texel
-view layout. With `XS_SPARSE_BUFFERS=1` and a sparse-capable device, the
-pipeline worker also publishes a counted texel variant for pipelines with a
-root SRV. A draw whose root buffer lacks an address uses that variant when
-ready. Ordinary indirect execution remains available during compilation.
+read checks the visible root range. This layout does not reserve the
+extra descriptor set needed for counted texel views. Storage-buffer SRVs
+require direct NonWritable decorations. External stores, atomics and
+unclassified store destinations prevent grouping. Address records use the
+same tail limit as the ordinary root view. Misaligned or unavailable SSBO
+addresses fall back to ordinary execution. For texel roots with
+`XS_SPARSE_BUFFERS=1`, a sparse-capable device can also publish a counted
+texel pipeline if the extra descriptors fit. Ordinary indirect execution
+remains available during compilation.
+
 Run the guest fixture with the shader pair from `--address-guest-records`
-and the ordinary pair from `--ordinary`. `--guest-null-root` checks a null
+and the ordinary pair from `--ordinary` for texel roots or `--ordinary-ssbo`
+for SSBO roots. The latter translator mode checks that a writable buffer,
+store, copy, atomic or image write prevents grouping. Use `--guest-ssbo`
+to require an SSBO root, check the address and range, and verify two
+submissions with different arguments. `--guest-null-root` checks a null
 root in the second draw. `--guest-offset-view-oob` checks the root's byte
 range after rebasing. `--guest-address-fallback` rejects the second address
 and checks both the earlier counted draw and the ordinary indirect draw.
@@ -202,7 +213,15 @@ and compile the counted fragment with `-DCOUNTED -DADDRESS_RECORDS`.
 and the texel pair from `--shared-guest-records`. It records mixed backing
 in one guest list and remaps the sparse root between fenced executions.
 `--guest-sparse-mix-control` omits the counted texel variant for comparison.
-This path remains opt-in pending native validation.
+This path remains opt-in pending gameplay validation.
+
+Use `--time-guest-short-groups` and `--time-guest-short-control` to time
+recording and close with a scissor change every four draws. For the control
+set `XS_EI_MERGE=0 XS_INDIRECT_CLAMP=0` and keep the same shader arguments.
+Use `--time-guest-short-fence` and `--time-guest-short-fence-control` for
+a shorter list with all argument records active. Each of five submissions
+includes warmup draws and runs through fence completion. Compare the first
+submission separately. These timings include queue and host wait costs.
 
 Build `nonuniform-index.c` against the in-tree XS compiler and run with
 `XS_SPV_ANA=0 XS_SPV_OPT=0` to exercise raw descriptor indexing before

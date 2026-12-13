@@ -2323,6 +2323,8 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
         uint64_t srv_count = (uint64_t)vulkan_info->descriptor_limits.max_srv_descriptor_count
                 + D3D12_MAX_ROOT_COST / 2 + WINE_D3D12_MESH_BATCH_VIEW_COUNT + 1;
 
+        /* The address layout pushes a pointer and needs no extra texel descriptors. */
+        vulkan_info->mesh_batch_addresses = true;
         vulkan_info->mesh_batch = srv_count <= limits->maxPerStageDescriptorUpdateAfterBindSampledImages
                 && srv_count <= limits->maxDescriptorSetUpdateAfterBindSampledImages;
     }
@@ -2729,7 +2731,7 @@ static HRESULT vkd3d_create_vk_device(struct d3d12_device *device,
             || (device->vk_info.KHR_copy_memory_indirect && !device->vk_procs.vkCmdCopyMemoryIndirectKHR)
             || (device->vk_info.NV_copy_memory_indirect && !device->vk_procs.vkCmdCopyMemoryIndirectNV))
         device->vk_info.indirect_copy_queues = 0;
-    device->vk_info.mesh_batch_addresses = device->vk_info.mesh_batch && device->vk_info.KHR_buffer_device_address
+    device->vk_info.mesh_batch_addresses = device->vk_info.mesh_batch_addresses && device->vk_info.KHR_buffer_device_address
             && device->vk_procs.vkGetBufferDeviceAddressKHR
             && (device->vkd3d_instance->config_flags & VKD3D_CONFIG_FLAG_MESH_BATCH_ADDRESSES);
 

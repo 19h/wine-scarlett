@@ -2,6 +2,45 @@
 #include <stdio.h>
 #include <string.h>
 #include "shader_private.h"
+#include "spirv.h"
+
+/* Exercise the eligibility check on the generated root SRV. Mutated
+ * modules are negative tests only and must never reach the host. */
+static bool check_ssbo_access(UINT32 *words, UINT32 count)
+{
+    SIZE_T bytes = count * sizeof(*words);
+    UINT32 i, id = 0, *copy;
+    bool ok;
+
+    if (!xs_indirect_stage_read_only(words, bytes, XS_INDIRECT_SSBO)
+            || xs_indirect_stage_read_only(words, bytes, XS_INDIRECT_TEXEL))
+        return false;
+    for (i = 5; i < count; i += words[i] >> 16)
+    {
+        if ((words[i] & 0xffff) != SpvOpDecorate || words[i + 2] != SpvDecorationNonWritable) continue;
+        id = words[i + 1];
+        words[i + 2] = SpvDecorationCoherent;
+        ok = !xs_indirect_stage_read_only(words, bytes, XS_INDIRECT_SSBO);
+        words[i + 2] = SpvDecorationNonWritable;
+        if (!ok) return false;
+        break;
+    }
+    if (!id || !(copy = HeapAlloc(GetProcessHeap(), 0, bytes + 3 * sizeof(*words)))) return false;
+    memcpy(copy, words, bytes);
+    copy[count] = (3 << 16) | SpvOpStore;
+    copy[count + 1] = id;
+    copy[count + 2] = id;
+    bytes += 3 * sizeof(*words);
+    ok = !xs_indirect_stage_read_only(copy, bytes, XS_INDIRECT_SSBO);
+    copy[count] = (3 << 16) | SpvOpCopyMemory;
+    ok = ok && !xs_indirect_stage_read_only(copy, bytes, XS_INDIRECT_ADDRESS);
+    copy[count] = (3 << 16) | SpvOpAtomicStore;
+    ok = ok && !xs_indirect_stage_read_only(copy, bytes, XS_INDIRECT_ADDRESS);
+    copy[count] = (3 << 16) | SpvOpImageWrite;
+    ok = ok && !xs_indirect_stage_read_only(copy, bytes, XS_INDIRECT_ADDRESS);
+    HeapFree(GetProcessHeap(), 0, copy);
+    return ok;
+}
 
 /* gfx1030 wave32. Lanes 0..3 export a quad whose X offset comes from
  * root constant s10. Lanes 0 and 1 export the two triangles. */
@@ -32,7 +71,8 @@ int __cdecl main(int argc, char **argv)
         {.root_type = XS_ROOT_CONSTANTS, .num_sgprs = 2, .first_user_data = 2, .root_slot = 1},
     };
     const struct xs_root_sig rs = {.params = params, .num_params = 2, .total_pc_const_bytes = 8, .vk_set_count = 2};
-    bool ordinary = argc == 4 && !strcmp(argv[3], "--ordinary");
+    bool ssbo = argc == 4 && !strcmp(argv[3], "--ordinary-ssbo");
+    bool ordinary = ssbo || (argc == 4 && !strcmp(argv[3], "--ordinary"));
     bool shared_guest = argc == 4 && !strcmp(argv[3], "--shared-guest-records");
     bool shared_table = argc == 4 && !strcmp(argv[3], "--shared-table-records");
     bool address_guest = argc == 4 && !strcmp(argv[3], "--address-guest-records");
@@ -54,7 +94,7 @@ int __cdecl main(int argc, char **argv)
     if (argc != 3 && !ordinary && !guest && !table)
     {
         fprintf(stderr, "usage: mesh-record-translate mesh.spv pixel.spv "
-                "[--ordinary|--guest-records|--table-records|--shared-guest-records|--shared-table-records"
+                "[--ordinary|--ordinary-ssbo|--guest-records|--table-records|--shared-guest-records|--shared-table-records"
                 "|--address-guest-records|--address-table-records]\n");
         return 2;
     }
@@ -63,8 +103,12 @@ int __cdecl main(int argc, char **argv)
         prog.stage = i ? XS_STAGE_PS : XS_STAGE_MS;
         prog.code = i ? pixel_code : mesh_code;
         prog.code_dwords = i ? ARRAY_SIZE(pixel_code) : ARRAY_SIZE(mesh_code);
-        if (!(ordinary ? xs_spirv_compile_fssm(&prog, &rs, 0, &result)
+        if (!(ordinary ? xs_spirv_compile_fssm(&prog, &rs, ssbo ? XS_SHADER_SSBO_ROOT_SRV : 0, &result)
                 : xs_spirv_compile_mesh_batch(&prog, &rs, 0, &batch, &result)) || result.unhandled_total)
+            return 1;
+        if (ssbo && i && !check_ssbo_access(result.words, result.word_count)) return 1;
+        if (addresses && (!xs_indirect_stage_read_only(result.words, result.word_count * sizeof(UINT32), XS_INDIRECT_ADDRESS)
+                || xs_indirect_stage_read_only(result.words, result.word_count * sizeof(UINT32), XS_INDIRECT_SSBO)))
             return 1;
         if (!(file = fopen(argv[i + 1], "wb"))) return 1;
         if (fwrite(result.words, sizeof(UINT32), result.word_count, file) != result.word_count)

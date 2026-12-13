@@ -1108,43 +1108,6 @@ bool xs_shader_compile_compute_batch(const void *bytecode, SIZE_T size, const st
     return true;
 }
 
-bool xs_indirect_stage_read_only(const void *code, SIZE_T bytes, bool mesh_address_reads)
-{
-    const UINT32 *words = code;
-    SIZE_T i, count = bytes / sizeof(*words);
-
-    if (!bytes) return true;
-    if (!code || bytes % sizeof(*words) || count < 5 || words[0] != SpvMagicNumber
-            || (words[2] != 0x58534331u && words[2] != WINE_D3D12_SCARLETT_SPIRV_GENERATOR))
-        return false;
-    for (i = 5; i < count;)
-    {
-        UINT32 size = words[i] >> 16;
-        UINT32 op = words[i] & 0xffffu;
-
-        if (!size || size > count - i || op == SpvOpImageWrite
-                || (op >= SpvOpAtomicStore && op <= SpvOpAtomicXor)
-                || op == SpvOpAtomicFlagTestAndSet || op == SpvOpAtomicFlagClear
-                || op == SpvOpAtomicFAddEXT || op == SpvOpAtomicFMinEXT || op == SpvOpAtomicFMaxEXT)
-            return false;
-        /* Our texel-buffer stores use OpImageWrite. Only the counted address
-         * translator can introduce physical pointers here, for raw loads. */
-        if (op == SpvOpTypePointer)
-        {
-            if (size != 4 || words[i + 2] == SpvStorageClassStorageBuffer
-                    || (words[i + 2] == SpvStorageClassPhysicalStorageBuffer && !mesh_address_reads)
-                    || words[i + 2] == SpvStorageClassCrossWorkgroup
-                    || words[i + 2] == SpvStorageClassGeneric
-                    || words[i + 2] == SpvStorageClassAtomicCounter)
-                return false;
-        }
-        if (op == SpvOpDecorate && size >= 3 && words[i + 2] == SpvDecorationBufferBlock)
-            return false;
-        i += size;
-    }
-    return true;
-}
-
 bool xs_shader_compile_mesh_batch(const void *bytecode, SIZE_T size, enum xs_hw_stage stage,
         const struct xs_root_sig *rs, UINT32 flags, const struct xs_mesh_batch_shader *batch,
         void **spirv_out, SIZE_T *spirv_size_out)
@@ -1184,7 +1147,7 @@ bool xs_shader_compile_mesh_batch(const void *bytecode, SIZE_T size, enum xs_hw_
         if (cache_disk_lookup(h0, h1, &cached, &bytes))
         {
             if (((const UINT32 *)cached)[2] == WINE_D3D12_SCARLETT_SPIRV_GENERATOR
-                    && xs_indirect_stage_read_only(cached, bytes, batch->addresses))
+                    && xs_indirect_stage_read_only(cached, bytes, batch->addresses ? XS_INDIRECT_ADDRESS : XS_INDIRECT_TEXEL))
             {
                 __atomic_fetch_add(&xs_shader_stat_disk_hits, 1, __ATOMIC_RELAXED);
                 __atomic_fetch_add(&xs_shader_stat_spv_bytes, (LONG64)bytes, __ATOMIC_RELAXED);
@@ -1204,7 +1167,7 @@ bool xs_shader_compile_mesh_batch(const void *bytecode, SIZE_T size, enum xs_hw_
     bytes = (SIZE_T)result.word_count * sizeof(UINT32);
     if (!ok || result.unhandled_total || result.word_count < 5
             || result.words[2] != WINE_D3D12_SCARLETT_SPIRV_GENERATOR
-            || !xs_indirect_stage_read_only(result.words, bytes, batch->addresses))
+            || !xs_indirect_stage_read_only(result.words, bytes, batch->addresses ? XS_INDIRECT_ADDRESS : XS_INDIRECT_TEXEL))
     {
         HeapFree(GetProcessHeap(), 0, result.words);
         return false;

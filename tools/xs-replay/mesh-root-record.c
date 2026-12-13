@@ -272,26 +272,31 @@ int main(int argc, char **argv)
     const bool table = paged || (argc == 6 && !strcmp(argv[3], "--guest-table"));
     const bool fallback = table || (argc == 6 && !strcmp(argv[3], "--guest-fallback"));
     const bool time_rate = argc == 6 && !strcmp(argv[3], "--time-guest-rate");
-    const bool time_fence = argc == 6 && !strcmp(argv[3], "--time-guest-offset-fence");
-    const bool time_offsets = time_fence || (argc == 6 && !strcmp(argv[3], "--time-guest-offset-views"));
+    const bool short_fence_control = argc == 6 && !strcmp(argv[3], "--time-guest-short-fence-control");
+    const bool short_fence = short_fence_control || (argc == 6 && !strcmp(argv[3], "--time-guest-short-fence"));
+    const bool offset_fence = argc == 6 && !strcmp(argv[3], "--time-guest-offset-fence");
+    const bool time_fence = short_fence || offset_fence;
+    const bool time_offsets = offset_fence || (argc == 6 && !strcmp(argv[3], "--time-guest-offset-views"));
     const bool shared_oob = argc == 6 && !strcmp(argv[3], "--guest-offset-view-oob");
     const bool null_root = argc == 6 && !strcmp(argv[3], "--guest-null-root");
     const bool reject_address = argc == 6 && !strcmp(argv[3], "--guest-address-fallback");
+    const bool ssbo = argc == 6 && !strcmp(argv[3], "--guest-ssbo");
     const bool sparse_control = argc == 8 && !strcmp(argv[3], "--guest-sparse-mix-control");
     const bool sparse_mix = sparse_control || (argc == 8 && !strcmp(argv[3], "--guest-sparse-mix"));
     const bool shared_view = shared_oob || (argc == 6 && !strcmp(argv[3], "--guest-offset-views"));
-    const bool short_groups = argc == 6 && !strcmp(argv[3], "--time-guest-short-groups");
+    const bool short_control = short_fence_control || (argc == 6 && !strcmp(argv[3], "--time-guest-short-control"));
+    const bool short_groups = short_control || short_fence || (argc == 6 && !strcmp(argv[3], "--time-guest-short-groups"));
     const bool time_guest = time_rate || time_offsets || short_groups || (argc == 6 && !strcmp(argv[3], "--time-guest"));
     const bool forward_rate = argc == 6 && !strcmp(argv[3], "--guest-rate-forward");
     const bool default_rate = time_rate || forward_rate || (argc == 6 && !strcmp(argv[3], "--guest-rate-default"));
     const bool coarse_rate = argc == 6 && !strcmp(argv[3], "--guest-rate-coarse");
     const bool rate_combiner = argc == 6 && !strcmp(argv[3], "--guest-rate-combiner");
-    const bool guest = full || fallback || time_guest || shared_view || null_root || reject_address || sparse_mix
+    const bool guest = full || fallback || time_guest || shared_view || null_root || reject_address || sparse_mix || ssbo
             || default_rate || coarse_rate || rate_combiner
             || (argc == 6 && (!strcmp(argv[3], "--guest") || !strcmp(argv[3], "--guest-split")
             || !strcmp(argv[3], "--guest-control")));
     const bool split = paged_split || (guest && !strcmp(argv[3], "--guest-split"));
-    const bool control = guest && !strcmp(argv[3], "--guest-control");
+    const bool control = short_control || (guest && !strcmp(argv[3], "--guest-control"));
     const bool fail_pipeline = argc == 5 && !strcmp(argv[4], "--materialize-fallback");
     const bool address_pipeline = argc == 5 && !strcmp(argv[4], "--materialize-address");
     const bool captured = address_pipeline || fail_pipeline || (argc == 5 && !strcmp(argv[4], "--materialize"));
@@ -433,7 +438,8 @@ int main(int argc, char **argv)
         guest_pso.dev = scarlett;
         guest_pso.rs = guest_root;
         EXPECT(!!guest_root->mesh_merge.host_rs == !control);
-        if (reject_address) EXPECT(guest_root->mesh_merge.addresses && get_mesh_address);
+        if (reject_address || ssbo) EXPECT(guest_root->mesh_merge.addresses && get_mesh_address);
+        if (ssbo) EXPECT(guest_root->ssbo_root_srv && !guest_root->mesh_merge_texel.host_rs);
         if (sparse_mix) EXPECT(guest_root->mesh_merge.addresses && guest_root->mesh_merge_texel.host_rs);
     }
     if (!control)
@@ -575,6 +581,18 @@ int main(int argc, char **argv)
         }
         ID3D12Resource_Unmap(root_buffers[i], 0, NULL);
     }
+    if (ssbo)
+    {
+        UINT64 base = ID3D12Resource_GetGPUVirtualAddress(root_buffers[0]);
+        UINT record[WINE_D3D12_MESH_BATCH_ADDRESS_DWORDS];
+        ID3D12GraphicsCommandList *host = (ID3D12GraphicsCommandList *)list;
+
+        CHECK(get_mesh_address(host, base + 256, record));
+        EXPECT((record[0] || record[1]) && record[2] == (buffer.Width - 256) / 4);
+        EXPECT(get_mesh_address(host, base + 260, record) == E_INVALIDARG);
+        CHECK(get_mesh_address(host, 0, record));
+        EXPECT(!record[0] && !record[1] && !record[2]);
+    }
     if (time_views) return time_view_recording(list, allocator, root, bind_batch, set_view, records, root_buffers);
     if (shared_view)
     {
@@ -700,9 +718,16 @@ int main(int argc, char **argv)
         {
             CHECK(METHOD(guest_list, 9, close_fn)(guest_list));
             QueryPerformanceCounter(&end);
-            EXPECT(guest_list->mesh_merge_runs >= (draws + group_size - 1) / group_size);
-            if (rate_boundary || short_groups) EXPECT(guest_list->mesh_merge_runs == draws / group_size);
-            EXPECT(guest_list->mesh_merge_appended == draws - guest_list->mesh_merge_runs);
+            if (short_control)
+            {
+                EXPECT(!guest_list->mesh_merge_runs && !guest_list->mesh_merge_appended && !scarlett->ei_clamped[3]);
+            }
+            else
+            {
+                EXPECT(guest_list->mesh_merge_runs >= (draws + group_size - 1) / group_size);
+                if (rate_boundary || short_groups) EXPECT(guest_list->mesh_merge_runs == draws / group_size);
+                EXPECT(guest_list->mesh_merge_appended == draws - guest_list->mesh_merge_runs);
+            }
             printf("Recorded and closed %u guest mesh draws in %.3f ms (%u batches including warmup)\n", timed,
                     (double)(end.QuadPart - start.QuadPart) * 1000 / frequency.QuadPart, guest_list->mesh_merge_runs);
             if (time_fence)
@@ -746,6 +771,13 @@ int main(int argc, char **argv)
         if (reject_address) EXPECT(!guest_list->mesh_merge.count && !guest_list->gfx_roots_clobbered);
         else if (!control) EXPECT((published_count = guest_list->mesh_merge.count));
         last_count = full ? (full_draws - 1) % limit + 1 : split || rate_boundary || reject_address || sparse_mix ? 1 : 2;
+        if (two_sources)
+        {
+            /* The second source may start a new clamp table at any draw.
+             * Address records do not consume per-draw texel view slots. */
+            last_count = guest_list->mesh_merge.draws;
+            EXPECT(last_count && last_count <= limit);
+        }
         if (fallback)
         {
             METHOD(guest_list, 34, set_root_fn)(guest_list, guest_root);
@@ -797,11 +829,7 @@ int main(int argc, char **argv)
     ID3D12GraphicsCommandList6_ResourceBarrier(list, 1, &transition);
     if (guest) CHECK(METHOD(guest_list, 9, close_fn)(guest_list));
     else CHECK(ID3D12GraphicsCommandList6_Close(list));
-    if (published_count)
-    {
-        if (two_sources) EXPECT(*published_count && *published_count <= WINE_D3D12_MESH_BATCH_VIEW_COUNT);
-        else EXPECT(*published_count == last_count);
-    }
+    if (published_count) EXPECT(*published_count == last_count);
     if (two_sources && scarlett->ei_clamped[3] < full_draws)
     {
         /* A closed two-source list can keep reading the source through

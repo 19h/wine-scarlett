@@ -3242,6 +3242,20 @@ static void d3d12_device_select_overrides(struct d3d12_device *device,
     }
 }
 
+/* Hash the submitted bytes once. Neither a PSO pointer nor the caller's
+ * bytecode storage is stable by the time the device reports a loss. */
+static uint64_t checkpoint_shader_hash(const D3D12_SHADER_BYTECODE *shader)
+{
+    const uint8_t *bytes = shader->pShaderBytecode;
+    uint64_t hash = 14695981039346656037ull;
+    size_t i;
+
+    if (!bytes || !shader->BytecodeLength) return 0;
+    for (i = 0; i < shader->BytecodeLength; ++i)
+        hash = (hash ^ bytes[i]) * 1099511628211ull;
+    return hash;
+}
+
 static HRESULT d3d12_pipeline_state_init_compute(struct d3d12_pipeline_state *state,
         struct d3d12_device *device, const struct d3d12_pipeline_state_desc *desc)
 {
@@ -3257,6 +3271,13 @@ static HRESULT d3d12_pipeline_state_init_compute(struct d3d12_pipeline_state *st
 
     state->ID3D12PipelineState_iface.lpVtbl = &d3d12_pipeline_state_vtbl;
     state->refcount = 1;
+    if (device->checkpoint_ops)
+    {
+        state->checkpoint_shader = checkpoint_shader_hash(&desc->cs);
+        state->checkpoint_ps = 0;
+        state->checkpoint_shader_size = desc->cs.BytecodeLength;
+        state->checkpoint_ps_size = 0;
+    }
 
     memset(&state->uav_counters, 0, sizeof(state->uav_counters));
 
@@ -3873,6 +3894,15 @@ static HRESULT d3d12_pipeline_state_init_graphics(struct d3d12_pipeline_state *s
     memset(&state->uav_counters, 0, sizeof(state->uav_counters));
     graphics->stage_count = 0;
     graphics->is_mesh_pipeline = !!(desc->ms.pShaderBytecode && desc->ms.BytecodeLength);
+    if (device->checkpoint_ops)
+    {
+        const D3D12_SHADER_BYTECODE *shader = graphics->is_mesh_pipeline ? &desc->ms : &desc->vs;
+
+        state->checkpoint_shader = checkpoint_shader_hash(shader);
+        state->checkpoint_ps = checkpoint_shader_hash(&desc->ps);
+        state->checkpoint_shader_size = shader->BytecodeLength;
+        state->checkpoint_ps_size = desc->ps.BytecodeLength;
+    }
 
     memset(&signature_info, 0, sizeof(signature_info));
     signature_info.type = VKD3D_SHADER_STRUCTURE_TYPE_SCAN_SIGNATURE_INFO;

@@ -11,6 +11,9 @@
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d failed: %s\n", __LINE__, #x); return 1; } } while (0)
 static PFN_vkGetInstanceProcAddr get_instance_proc;
+static PFN_vkd3d_serialize_root_signature serialize;
+static PFN_vkCmdDispatch dispatch;
+static PFN_vkCmdDispatchIndirect dispatch_indirect;
 static PFN_vkGetDeviceProcAddr get_device_proc;
 static PFN_vkCreateDevice create_vk_device;
 static PFN_vkEnumerateDeviceExtensionProperties enumerate_extensions;
@@ -19,10 +22,12 @@ static PFN_vkGetDeviceQueue get_queue;
 static PFN_vkQueueSubmit submit;
 static PFN_vkQueueWaitIdle wait_idle;
 static PFN_vkGetPhysicalDeviceProperties get_properties;
-static uintptr_t markers[8];
+static uintptr_t markers[12];
 static unsigned int marker_count, queries, faults, errors, extension_requests;
 static unsigned int queried_queues;
 static BOOL fail_submit, extra_queue, operations, wrap, unsupported;
+static BOOL work, evict, flooding;
+static unsigned int dispatch_count, indirect_count;
 static char second_queue;
 static const GUID watchdog = {0x5853434b, 0x5054, 0x4450, {0x4d, 0x55, 0x43, 0x4b, 0x50, 0x54, 0x30, 0x31}};
 
@@ -86,8 +91,26 @@ static void WINAPI lookup_queue(VkDevice device, uint32_t family, uint32_t index
 
 static void WINAPI checkpoint(VkCommandBuffer buffer, const void *value)
 {
-    if (!buffer || marker_count >= 8) ++errors;
+    if (flooding) return;
+    if (!buffer || marker_count >= sizeof(markers) / sizeof(*markers)) ++errors;
     else markers[marker_count++] = (uintptr_t)value;
+}
+
+static void WINAPI record_dispatch(VkCommandBuffer buffer, uint32_t x, uint32_t y, uint32_t z)
+{
+    if (flooding) return;
+    if (work && (marker_count != 2 + 2 * dispatch_count || x != 3 + dispatch_count || y != 2 || z != 1))
+        ++errors;
+    ++dispatch_count;
+    dispatch(buffer, x, y, z);
+}
+
+static void WINAPI record_indirect(VkCommandBuffer buffer, VkBuffer args, VkDeviceSize offset)
+{
+    if (work && (marker_count != 6 + 2 * indirect_count || offset != 8 + 16 * indirect_count))
+        ++errors;
+    ++indirect_count;
+    dispatch_indirect(buffer, args, offset);
 }
 
 static void WINAPI read_checkpoints(VkQueue queue, uint32_t *count, VkCheckpointDataNV *data)
@@ -98,7 +121,8 @@ static void WINAPI read_checkpoints(VkQueue queue, uint32_t *count, VkCheckpoint
     ++queries;
     queried_queues |= queue == (VkQueue)&second_queue ? 2 : 1;
     data[0].stage = queue == (VkQueue)&second_queue ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
-    data[0].pCheckpointMarker = (void *)(queue == (VkQueue)&second_queue ? 0 : markers[operations ? 0 : 1]);
+    data[0].pCheckpointMarker = (void *)(queue == (VkQueue)&second_queue ? 0
+            : markers[work ? (extra_queue ? 8 : 3) : operations ? 0 : 1]);
 }
 
 static VkResult WINAPI queue_submit(VkQueue queue, uint32_t count, const VkSubmitInfo *info, VkFence fence)
@@ -116,6 +140,12 @@ static VkResult WINAPI queue_idle(VkQueue queue)
 static PFN_vkVoidFunction WINAPI device_proc(VkDevice device, const char *name)
 {
     PFN_vkVoidFunction orig = get_device_proc(device, name);
+    if (!strcmp(name, "vkCmdDispatch")) { dispatch = (void *)orig; return (PFN_vkVoidFunction)record_dispatch; }
+    if (!strcmp(name, "vkCmdDispatchIndirect"))
+    {
+        dispatch_indirect = (void *)orig;
+        return (PFN_vkVoidFunction)record_indirect;
+    }
     if (!strcmp(name, "vkCmdSetCheckpointNV")) return (PFN_vkVoidFunction)checkpoint;
     if (!strcmp(name, "vkGetQueueCheckpointDataNV")) return (PFN_vkVoidFunction)read_checkpoints;
     if (!strcmp(name, "vkQueueSubmit")) { submit = (void *)orig; return (PFN_vkVoidFunction)queue_submit; }
@@ -162,6 +192,10 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
     ID3D12CommandList *lists[1025];
     unsigned int i, count = wrap ? 1025 : 1 + extra_queue;
     uint32_t marker = 0xabc;
+    ID3D12RootSignature *root = NULL;
+    ID3D12PipelineState *pipeline = NULL;
+    ID3D12CommandSignature *signature = NULL;
+    ID3D12Resource *arguments = NULL;
     ID3D12CommandQueue *queue;
     ID3D12Device *device;
     ID3D12Fence *fence;
@@ -169,12 +203,61 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
 
     fail_submit = FALSE;
     marker_count = queries = queried_queues = faults = errors = extension_requests = 0;
+    dispatch_count = indirect_count = 0;
     CHECK(SUCCEEDED(create(&info, &IID_ID3D12Device, (void **)&device)));
     CHECK(extension_requests == (enabled || operations));
     CHECK(SUCCEEDED(ID3D12Device_CreateCommandQueue(device, &desc, &IID_ID3D12CommandQueue, (void **)&queue)));
     CHECK(SUCCEEDED(ID3D12Device_CreateCommandAllocator(device, desc.Type, &IID_ID3D12CommandAllocator, (void **)&allocator)));
     CHECK(SUCCEEDED(ID3D12Device_CreateCommandList(device, 0, desc.Type, allocator, NULL, &IID_ID3D12GraphicsCommandList, (void **)&list)));
     ID3D12GraphicsCommandList_SetMarker(list, 0, &marker, sizeof(marker));
+    if (work)
+    {
+        /* GLCompute main, local size 1x1x1, empty body. */
+        static const uint32_t cs[] =
+        {
+            0x07230203, 0x00010000, 0, 5, 0,
+            0x00020011, 1, 0x0003000e, 0, 1,
+            0x0005000f, 5, 3, 0x6e69616d, 0,
+            0x00060010, 3, 17, 1, 1, 1,
+            0x00020013, 1, 0x00030021, 2, 1,
+            0x00050036, 1, 3, 0, 2, 0x000200f8, 4,
+            0x000100fd, 0x00010038,
+        };
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pso = {0};
+        D3D12_ROOT_SIGNATURE_DESC rs = {0};
+        D3D12_INDIRECT_ARGUMENT_DESC arg = {.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH};
+        D3D12_COMMAND_SIGNATURE_DESC sig = {.ByteStride = 16, .NumArgumentDescs = 1, .pArgumentDescs = &arg};
+        D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_UPLOAD};
+        D3D12_RESOURCE_DESC resource = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = 64,
+                .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0},
+                .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+        uint32_t *words;
+        ID3DBlob *blob;
+
+        CHECK(SUCCEEDED(serialize(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, NULL)));
+        CHECK(SUCCEEDED(ID3D12Device_CreateRootSignature(device, 0, ID3D10Blob_GetBufferPointer(blob),
+                ID3D10Blob_GetBufferSize(blob), &IID_ID3D12RootSignature, (void **)&root)));
+        ID3D10Blob_Release(blob);
+        pso.pRootSignature = root;
+        pso.CS.pShaderBytecode = cs;
+        pso.CS.BytecodeLength = sizeof(cs);
+        CHECK(SUCCEEDED(ID3D12Device_CreateComputePipelineState(device, &pso,
+                &IID_ID3D12PipelineState, (void **)&pipeline)));
+        ID3D12GraphicsCommandList_SetComputeRootSignature(list, root);
+        ID3D12GraphicsCommandList_SetPipelineState(list, pipeline);
+        ID3D12GraphicsCommandList_Dispatch(list, 3, 2, 1);
+        ID3D12GraphicsCommandList_Dispatch(list, 4, 2, 1);
+        CHECK(dispatch_count == 2 && !errors);
+        CHECK(SUCCEEDED(ID3D12Device_CreateCommandSignature(device, &sig, NULL,
+                &IID_ID3D12CommandSignature, (void **)&signature)));
+        CHECK(SUCCEEDED(ID3D12Device_CreateCommittedResource(device, &heap, 0, &resource,
+                D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&arguments)));
+        CHECK(SUCCEEDED(ID3D12Resource_Map(arguments, 0, NULL, (void **)&words)));
+        words[2] = words[3] = words[4] = words[6] = words[7] = words[8] = 1;
+        ID3D12Resource_Unmap(arguments, 0, NULL);
+        ID3D12GraphicsCommandList_ExecuteIndirect(list, signature, 2, arguments, 8, NULL, 0);
+        CHECK(indirect_count == 2 && !errors);
+    }
     CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Close(list)));
     for (i = 0; i < count; ++i) lists[i] = (ID3D12CommandList *)list;
     ID3D12CommandQueue_ExecuteCommandLists(queue, count, lists);
@@ -187,10 +270,31 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
     CHECK(SUCCEEDED(ID3D12Device_SetPrivateData(device, &watchdog, 0, NULL)));
     CHECK(!queries && !errors);
     CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Reset(list, allocator, NULL)));
+    if (evict)
+    {
+        /* Discard the extra driver commands while exercising the real bounded
+         * checkpoint store. The reset recording is never successfully submitted. */
+        ID3D12GraphicsCommandList_SetComputeRootSignature(list, root);
+        ID3D12GraphicsCommandList_SetPipelineState(list, pipeline);
+        flooding = TRUE;
+        for (i = 0; i < 131072; ++i)
+            ID3D12GraphicsCommandList_Dispatch(list, 1, 1, 1);
+        flooding = FALSE;
+    }
     CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Close(list)));
-    CHECK(marker_count == (enabled ? 4 : operations ? 1 : 0));
+    CHECK(marker_count == (work ? 12 : enabled ? 4 : operations ? 1 : 0));
     if (operations) CHECK(markers[0] == marker);
-    if (enabled)
+    if (work)
+    {
+        CHECK(markers[0] && markers[0] != markers[10] && markers[9] == markers[0]+1 && markers[11] == markers[10]+1);
+        CHECK(markers[1] != markers[3] && markers[2] == markers[1]+1 && markers[4] == markers[3]+1);
+        CHECK(markers[5] != markers[7] && markers[6] == markers[5]+1 && markers[8] == markers[7]+1);
+        ID3D12CommandSignature_Release(signature);
+        ID3D12Resource_Release(arguments);
+        ID3D12PipelineState_Release(pipeline);
+        ID3D12RootSignature_Release(root);
+    }
+    else if (enabled)
         CHECK(markers[0] && markers[0] != markers[2] && markers[1] == markers[0]+1 && markers[3] == markers[2]+1);
     fail_submit = TRUE;
     ID3D12CommandQueue_ExecuteCommandLists(queue, 1, lists);
@@ -218,11 +322,14 @@ int main(int argc, char **argv)
     operations = argc == 2 && !strcmp(argv[1], "--ops");
     unsupported = argc == 2 && !strcmp(argv[1], "--unsupported");
     wrap = argc == 2 && !strcmp(argv[1], "--wrap");
-    enabled = wrap || (argc == 2 && !strcmp(argv[1], "--enabled"));
+    evict = argc == 2 && !strcmp(argv[1], "--evict");
+    work = evict || (argc == 2 && !strcmp(argv[1], "--work"));
+    enabled = wrap || work || (argc == 2 && !strcmp(argv[1], "--enabled"));
     CHECK(argc == 1 || enabled || operations || unsupported);
 
     CHECK((backend = LoadLibraryA("wined3d.dll")) && (vulkan = LoadLibraryA("vulkan-1.dll")));
     CHECK((create = (void *)GetProcAddress(backend, "vkd3d_create_device")));
+    CHECK((serialize = (void *)GetProcAddress(backend, "vkd3d_serialize_root_signature")));
     CHECK((get_instance_proc = (void *)GetProcAddress(vulkan, "vkGetInstanceProcAddr")));
     CHECK((get_properties = (void *)GetProcAddress(vulkan, "vkGetPhysicalDeviceProperties")));
     extra_queue = FALSE;

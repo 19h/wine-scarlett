@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Join NV list boundaries with physical queue submission attempts from one process."""
+"""Join NV recording and command boundaries with physical queue attempts from one process."""
 import argparse
 import collections
+import hashlib
 import json
+from pathlib import Path
 import re
 
 EVENT = re.compile(r"\b(QUEUE_REPORT|QUEUE_WINDOW|QUEUE_HISTORY|CHECKPOINT) (.*)")
@@ -30,11 +32,13 @@ def read_reports(lines):
         if kind == "QUEUE_WINDOW":
             queue["first"], queue["count"] = int(data["first"]), int(data["count"])
         elif kind == "CHECKPOINT":
-            queue["markers"].append((data["stage"], int(data["marker"], 0)))
+            queue["markers"].append(data)
         else:
             pos = int(data["pos"])
             queue["entries"][pos] = dict(pos=pos, batch=int(data["batch"]), index=data["index"],
                                          host_list=data["list"], begin=int(data["begin"], 0))
+            if "ops" in data and reports.get(report, {}).get("work") == "1":
+                queue["entries"][pos]["operations"] = int(data["ops"])
     return reports, queues
 
 
@@ -58,10 +62,29 @@ def resolve(lines):
                            retained=len(entries), last_attempt=entries.get(max(entries, default=-1)))
             if not queue["markers"]:
                 yield dict(context, status="CPU history only" if reason == "timeout" else "no marker")
-            for stage, marker in queue["markers"]:
+            for data in queue["markers"]:
+                marker = int(data["marker"], 0)
+                recording = int(data["recording"], 0) if "recording" in data else marker & ~1
                 matches = sorted(pos for pos, entry in entries.items()
-                                 if marker and entry["begin"] == marker & ~1)
-                result = dict(context, stage=stage, marker=hex(marker), candidates=len(matches))
+                                 if marker and recording and entry["begin"] == recording)
+                result = dict(context, stage=data["stage"], marker=hex(marker), candidates=len(matches))
+                if "recording" in data:
+                    ordinal = int(data["ordinal"])
+                    if not recording or recording & 0xffffff or (marker & ~1) != recording + 2 * ordinal:
+                        raise ValueError("Invalid command checkpoint encoding.")
+                    work = dict(recording=recording, ordinal=ordinal)
+                    if "detail" in data:
+                        work["detail"] = data["detail"]
+                    else:
+                        work.update(command=data["op"], arguments=[int(data[k]) for k in ("a", "b", "c")])
+                        for key, size in (("shader", "bytes"), ("ps", "ps_bytes")):
+                            if int(data[size]):
+                                work[key] = dict(fnv64=data[key], size=int(data[size]))
+                    result["operation"] = work
+                    if not 1 <= ordinal <= 0x7fffff or any(ordinal > entries[pos].get("operations", 0) for pos in matches):
+                        yield dict(result, status="inconsistent operation count")
+                        continue
+                    result["boundary"] = "end" if marker & 1 else "begin"
                 if not matches:
                     yield dict(result, status="unresolved")
                     continue
@@ -75,13 +98,41 @@ def resolve(lines):
                                following=entries.get(pos + 1))
 
 
+def match_shaders(results, directory):
+    """Keep all matching cache names, including aliases. A stage need not be cached."""
+    wanted = collections.defaultdict(list)
+    for row in results:
+        for key in ("shader", "ps"):
+            stage = row.get("operation", {}).get(key)
+            if stage:
+                stage["matches"] = []
+                wanted[stage["size"]].append(stage)
+    if not wanted:
+        return
+    for path in sorted(directory.glob("*.spv")):
+        if path.stat().st_size not in wanted:
+            continue
+        code = path.read_bytes()
+        value = 14695981039346656037
+        for byte in code:
+            value = ((value ^ byte) * 1099511628211) & 0xffffffffffffffff
+        for stage in wanted.get(len(code), []):
+            if stage["fnv64"] == f"{value:016x}":
+                stage["matches"].append(dict(name=path.name, sha256=hashlib.sha256(code).hexdigest()))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log")
+    parser.add_argument("--shader-dir", type=Path, help="Look up stage fingerprints in this run's SPIR-V cache.")
     args = parser.parse_args()
     with open(args.log, errors="replace") as stream:
         results = list(resolve(stream))
     if not results:
-        parser.error("No list reports. Use VKD3D_QUEUE_CHECKPOINTS=1 without XS_CHECKPOINTS.")
+        parser.error("No list reports. Use VKD3D_QUEUE_CHECKPOINTS=1 or 2 without XS_CHECKPOINTS.")
+    if args.shader_dir:
+        if not args.shader_dir.is_dir():
+            parser.error("Shader directory does not exist.")
+        match_shaders(results, args.shader_dir)
     for result in results:
         print(json.dumps(result))

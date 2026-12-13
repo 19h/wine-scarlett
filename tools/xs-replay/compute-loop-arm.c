@@ -1,10 +1,14 @@
-/* Check branches around and following a gfx1030 compute loop. Only the
- * second wave updates the vector values under EXEC. Both waves store
- * after EXEC is restored. Optional output files support GPU execution. */
+/* Check branches around and following gfx1030 compute and mesh loops.
+ * The first wave skips the updates under EXEC. Optional compute output
+ * files support GPU execution. */
 #include <stdio.h>
 #include <string.h>
 #include "shader_private.h"
 #include "spirv.h"
+
+#ifndef SpvOpSetMeshOutputsEXT
+#define SpvOpSetMeshOutputsEXT 5295u
+#endif
 
 /* Assembled with llvm-mc -triple=amdgcn -mcpu=gfx1030. */
 static const UINT32 setup[] =
@@ -37,13 +41,14 @@ static const UINT32 suffix[] =
     0xbefe031c,                         /* restore EXEC */
 };
 
-/* The direct latch has its own entry test. Only a single-entry arm
- * without synchronization may add an outer selection across the loop. */
-static bool check_module(const struct xs_spirv_result *result, bool grouped, bool sync, bool single_suffix)
+/* The compute direct latch has its own entry test. Mesh keeps its PC
+ * checks inside the loop. Only a single-entry arm without synchronization
+ * may add an outer selection across the loop. */
+static bool check_module(const struct xs_spirv_result *result, bool grouped, bool sync, bool single_suffix, bool mesh)
 {
     const UINT32 *w = result->words;
     UINT32 i, n, joins[16], depth = 0, loops = 0, barriers = 0, writes = 0;
-    UINT32 equalities = 0;
+    UINT32 equalities = 0, allocations = 0;
 
     for (i = 5; i < result->word_count; i += n)
     {
@@ -60,23 +65,88 @@ static bool check_module(const struct xs_spirv_result *result, bool grouped, boo
             if (depth && w[i + 1] == joins[depth - 1]) --depth;
             break;
         case SpvOpLoopMerge:
-            if ((depth > 1) != grouped) return false;
+            if ((depth > (mesh ? 0u : 1u)) != grouped) return false;
             ++loops;
             break;
         case SpvOpIEqual:
             ++equalities;
             break;
         case SpvOpControlBarrier:
+            if (mesh && depth) return false;
             ++barriers;
+            break;
+        case SpvOpSetMeshOutputsEXT:
+            if (depth || n != 3) return false;
+            ++allocations;
             break;
         case SpvOpImageWrite:
             ++writes;
             break;
         }
     }
+    if (mesh) return loops == 1 && barriers && allocations == 1;
     /* The suffix uses only less-than comparisons. Only its entry guard
      * should need a PC equality test, even when the loop is capped. */
     return loops == 1 && !!barriers == sync && writes == 4 && (!single_suffix || equalities <= 1);
+}
+
+static bool check_mesh_arms(void)
+{
+    static const UINT32 prefix[] =
+    {
+        0x7e200285, 0x7d8600a0, 0xbe9c3c6a, 0xbe870380, /* v16 = 5, save EXEC, keep id >= 32, s7 = 0 */
+    };
+    static const UINT32 alloc[] =
+    {
+        0x7d840080, 0xbe8e3c6a, 0xbf880002, /* only lane zero requests allocation */
+        0xbefc0380, 0xbf900009,             /* m0 = 0, s_sendmsg(GS_ALLOC_REQ) */
+        0xbefe030e, 0xbf8a0000,             /* restore EXEC, s_barrier */
+    };
+    UINT32 words[ARRAY_SIZE(prefix) + ARRAY_SIZE(arm) + ARRAY_SIZE(alloc) + 3];
+    struct xs_fssm_program prog = {.stage = XS_STAGE_MS, .wave32 = true, .num_vgprs = 32, .num_sgprs = 32,
+            .ms_group_lanes = 128, .ms_hlsl_threads = 128, .ms_max_verts = 128, .ms_max_prims = 64,
+            .ms_out_topology = 2, .vs_output_count = 1, .code = words};
+    struct xs_root_sig rs = {0};
+    UINT32 t;
+
+    for (t = 0; t < 4; ++t)
+    {
+        struct xs_spirv_result result;
+        UINT32 *p = words;
+        bool ok;
+
+        if (t == 3)
+        {
+            memcpy(p, alloc, sizeof(alloc));
+            p += ARRAY_SIZE(alloc);
+        }
+        if (t == 2) *p++ = 0xbf8a0000; /* barrier before the loop */
+        memcpy(p, prefix, sizeof(prefix));
+        p += ARRAY_SIZE(prefix);
+        if (t == 1)
+        {
+            *p++ = 0xbf068007; /* s_cmp_eq_u32 s7, 0 */
+            *p++ = 0xbf850002; /* second edge to the loop header */
+        }
+        memcpy(p, arm, sizeof(arm));
+        p += ARRAY_SIZE(arm);
+        if (t != 3)
+        {
+            memcpy(p, alloc, sizeof(alloc));
+            p += ARRAY_SIZE(alloc);
+        }
+        *p++ = 0xbf810000; /* s_endpgm */
+        prog.code_dwords = p - words;
+        if (!xs_spirv_compile_fssm(&prog, &rs, 0, &result)) return false;
+        ok = !result.unhandled_total && check_module(&result, !t, true, false, true);
+        HeapFree(GetProcessHeap(), 0, result.words);
+        if (!ok)
+        {
+            fprintf(stderr, "Unexpected mesh loop structure in case %u\n", t);
+            return false;
+        }
+    }
+    return true;
 }
 
 int __cdecl main(int argc, char **argv)
@@ -128,7 +198,7 @@ int __cdecl main(int argc, char **argv)
         memcpy(p, tail, sizeof(tail));
         prog.code_dwords = p - words + ARRAY_SIZE(tail);
         if (!xs_spirv_compile_fssm(&prog, &rs, 0, &result) || result.unhandled_total
-                || !check_module(&result, !t, t == 2, t == 3))
+                || !check_module(&result, !t, t == 2, t == 3, false))
         {
             fprintf(stderr, "Unexpected compute loop structure in %s\n", names[t]);
             return 1;
@@ -145,6 +215,7 @@ int __cdecl main(int argc, char **argv)
         }
         HeapFree(GetProcessHeap(), 0, result.words);
     }
-    puts("Compute loop arm, suffix, alternate entries and barrier matched.");
+    if (!check_mesh_arms()) return 1;
+    puts("Compute and mesh loop arms, suffix, alternate entries and barriers matched.");
     return 0;
 }

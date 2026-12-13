@@ -18032,7 +18032,8 @@ struct spv_cfg_ctx
     UINT64                     *bb_in_vcode; /* [num_bbs * 4]: VGPR code-pool bitmask */
     bool                       *bb_reached;  /* [num_bbs] */
     struct spv_cfg_forward_block *forward;
-    bool                        group_loop_arms;
+    struct spv_cfg_forward_block *arm_preds;
+    UINT32                      arm_limit; /* First block that must stay outside a loop arm. */
 };
 
 struct spv_loop_span { UINT32 lo, hi; };
@@ -18871,9 +18872,12 @@ static UINT32 cfg_block_succs(const struct spv_cfg_ctx *cfg, UINT32 b, UINT32 su
     return i1;
 }
 
+enum cfg_forward_mode { CFG_PREDECESSORS, CFG_FORWARD_REGIONS, CFG_DIRECT_BRANCHES };
+
 static struct spv_cfg_forward_block *cfg_find_forward_regions(const struct spv_ctx *c,
-        const struct spv_cfg_ctx *cfg, bool direct_branches)
+        const struct spv_cfg_ctx *cfg, enum cfg_forward_mode mode)
 {
+    bool direct_branches = mode == CFG_DIRECT_BRANCHES;
     UINT32 b, exit = cfg->num_bbs;
     struct spv_cfg_forward_block *blocks = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, exit * sizeof(*blocks));
 
@@ -18897,6 +18901,7 @@ static struct spv_cfg_forward_block *cfg_find_forward_regions(const struct spv_c
             if (blocks[successors[i]].last_pred < b)
                 blocks[successors[i]].last_pred = b;
         }
+        if (mode == CFG_PREDECESSORS) continue;
         if (count == 2)
             second = successors[1] > b ? successors[1] : exit;
         else if (count == 1 && end < cfg->bb_end_inst[b])
@@ -18927,6 +18932,8 @@ static struct spv_cfg_forward_block *cfg_find_forward_regions(const struct spv_c
             }
         }
     }
+
+    if (mode == CFG_PREDECESSORS) return blocks;
 
     /* The join postdominates both successors. Each arm must have a single
      * entry from the branch, no edge from another arm or a later block,
@@ -19032,7 +19039,7 @@ static void emit_cfg_forward_blocks(struct spv_ctx *c, const struct spv_cfg_ctx 
     /* A loop or its enclosing skip can leave the PC outside the suffix. If
      * only its first block has an incoming edge from outside, one guard
      * suffices. Do not feed a bypassed wave's registers through the body. */
-    if (!depth && !entry_guaranteed && cfg->group_loop_arms && lo && hi > lo + 1)
+    if (!depth && !entry_guaranteed && cfg->arm_preds && cfg->forward && lo && hi > lo + 1)
     {
         UINT32 i;
 
@@ -20337,6 +20344,41 @@ static void emit_cfg_direct_latch(struct spv_ctx *c, const struct spv_cfg_ctx *c
     emit_cfg_end_guard(c, entry_guard);
 }
 
+static void cfg_init_loop_arms(const struct spv_ctx *c, struct spv_cfg_ctx *cfg, enum xs_hw_stage stage)
+{
+    UINT32 b, i;
+
+    cfg->arm_preds = NULL;
+    cfg->arm_limit = cfg->num_bbs;
+    if (c->diag_on || !cfg->num_bes || cfg->num_bbs > 4096) return;
+
+    if (stage == XS_STAGE_MS)
+    {
+        /* A bypassing wave must rejoin before the allocation and its
+         * workgroup rendezvous. Keep the PC tests for forward branches
+         * and loop side exits, even inside a single-entry arm. */
+        if (c->opt_cfg_forward || !c->ms_direct_alloc || c->lds_var || c->w64_folded) return;
+        cfg->arm_limit = c->ms_alloc_bb;
+    }
+    else if (stage != XS_STAGE_CS || !cfg->forward)
+        return;
+
+    for (b = 0; b < cfg->arm_limit; ++b)
+    {
+        for (i = cfg->bb_first_inst[b]; i < cfg->bb_end_inst[b]; ++i)
+        {
+            const struct xs_gfx10_inst *in = &cfg->insts[i];
+
+            if (in->enc != GFX10_ENC_DS && !(in->enc == GFX10_ENC_SOPP && in->op == 0x0au)) continue;
+            if (stage == XS_STAGE_CS) return;
+            cfg->arm_limit = b;
+            break;
+        }
+    }
+    if (cfg->arm_limit)
+        cfg->arm_preds = stage == XS_STAGE_CS ? cfg->forward : cfg_find_forward_regions(c, cfg, CFG_PREDECESSORS);
+}
+
 /* Find a conditional branch over one or more complete loop spans. Only
  * the branch itself may enter the fall-through arm from outside. This
  * also excludes a later back edge into the middle of the arm. */
@@ -20350,12 +20392,13 @@ static UINT32 cfg_find_loop_arm(const struct spv_cfg_ctx *cfg, const struct spv_
         UINT32 succ[2], n, end, k, last = i;
 
         cfg_block_succs(cfg, b, succ, &n);
-        if (n != 2 || succ[1] != b + 1 || succ[0] <= spans[i].hi || succ[0] > hi) continue;
+        if (n != 2 || succ[1] != b + 1 || succ[0] <= spans[i].hi || succ[0] > hi
+                || succ[0] > cfg->arm_limit) continue;
         end = succ[0];
         while (last + 1 < count && spans[last + 1].lo < end) ++last;
         if (spans[last].hi >= end) continue;
         for (k = b + 1; k < end; ++k)
-            if (cfg->forward[k].first_pred < b || cfg->forward[k].last_pred >= end)
+            if (cfg->arm_preds[k].first_pred < b || cfg->arm_preds[k].last_pred >= end)
                 break;
         if (k != end) continue;
         *index = last;
@@ -20437,7 +20480,7 @@ static void emit_cfg_region(struct spv_ctx *c, const struct spv_cfg_ctx *cfg,
          * register file through each loop. Preserve the PC at the merge
          * for side exits and capped loops. Bound this extra recursion
          * independently of loop nesting and its per-depth counters. */
-        if (cfg->group_loop_arms && arm_depth < 6
+        if (cfg->arm_preds && arm_depth < 6 && R < cfg->arm_limit
                 && (end = cfg_find_loop_arm(cfg, spans, nspans, &i, cur, hi, &head)))
         {
             UINT32 merge;
@@ -21800,7 +21843,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
         cfg.bb_reached = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)num_bbs * sizeof(bool));
         if (c->opt_cfg_forward)
         {
-            cfg.forward = !c->diag_on ? cfg_find_forward_regions(c, &cfg, true) : NULL;
+            cfg.forward = !c->diag_on ? cfg_find_forward_regions(c, &cfg, CFG_DIRECT_BRANCHES) : NULL;
         }
         else
         {
@@ -21808,7 +21851,8 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
             for (b = 0; compute_forward && b < num_insts; ++b)
                 if (insts[b].enc == GFX10_ENC_SOPP && insts[b].op == 0x0au) compute_forward = false;
             cfg.forward = (compute_forward || prog->stage == XS_STAGE_PS || (!num_bes && prog->stage == XS_STAGE_MS && !c->lds_var))
-                    ? cfg_find_forward_regions(c, &cfg, compute_forward && !c->w64_folded && !c->diag_on) : NULL;
+                    ? cfg_find_forward_regions(c, &cfg, compute_forward && !c->w64_folded && !c->diag_on
+                            ? CFG_DIRECT_BRANCHES : CFG_FORWARD_REGIONS) : NULL;
         }
         if (cfg.bb_in_prov && cfg.bb_reached)
             compute_cfg_provenance(c, &cfg);
@@ -21825,16 +21869,9 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
                 c->uav_noncoherent = xs_spv_feature_on("XS_UAV_NONCOHERENT") && !ana.uav_needs_coherent;
             }
             c->cur_inst_flags = 0x0fu;
-            /* Keep lockstep PC guards for explicit and implicit barriers.
-             * Bound predecessor scans on large graphs where the optimizer
-             * already falls back to local SSA promotion. */
-            cfg.group_loop_arms = cfg.forward && !c->diag_on && prog->stage == XS_STAGE_CS
-                    && num_bes && num_bbs <= 4096;
-            for (b = 0; cfg.group_loop_arms && b < num_insts; ++b)
-                if (insts[b].enc == GFX10_ENC_DS
-                        || (insts[b].enc == GFX10_ENC_SOPP && insts[b].op == 0x0au))
-                    cfg.group_loop_arms = false;
+            cfg_init_loop_arms(c, &cfg, prog->stage);
             emit_cfg_region(c, &cfg, 0, num_bbs, false, 0, 0);
+            if (cfg.arm_preds && cfg.arm_preds != cfg.forward) HeapFree(GetProcessHeap(), 0, cfg.arm_preds);
             c->cur_inst_flags = 0x0fu;
             c->ana = NULL;
             xs_analysis_free(&ana);

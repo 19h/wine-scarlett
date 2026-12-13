@@ -271,6 +271,17 @@ uses the same inputs and forces counted creation to fail after the ordinary
 bind. Neither mode submits captured shader work. Use an isolated software
 Vulkan runner for these fixtures on a desktop host.
 
+## CPU scratch buffer descriptors
+
+Run `xs-native-srv-parity.exe --scratch-inline` and
+`xs-native-srv-parity.exe --scratch-inline-paged` with the matching XS build.
+These tests copy raw and structured address-only SRVs through guest memory
+and CopyDescriptorsSimple, recycle and release the source heap, and bind the
+copies before and after a replacement backing at the same address. The paged
+case spans two guest pages. Explicit resource views, non-default swizzles,
+out-of-range views and typed formats must retain their host descriptors.
+Run `--paged` separately to exercise host page eviction and republication.
+
 ## Transient upload lifetime
 
 Run `xs-native-srv-parity.exe --snapshot-pressure` and

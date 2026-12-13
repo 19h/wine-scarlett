@@ -7446,6 +7446,52 @@ static UINT32 xs_compute_raw_base_mip(const D3D12_RESOURCE_DESC *rdesc,
     return base;
 }
 
+/* The raw entry point receives a layout and an address, with no object
+ * identity to retain. A CPU scratch slot can carry the guest V# itself.
+ * The consuming table then resolves the current mapping at bind time. */
+static bool xs_write_raw_scratch_srv(struct xs_device *dev, const D3D12_RESOURCE_DESC *rdesc,
+        const D3D12XBOX_SHADER_RESOURCE_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst)
+{
+    struct xs_desc_lock_guard guard;
+    struct xs_desc_heap *h;
+    UINT32 idx, gen, page, words[4];
+    UINT32 stride = desc->Buffer.StructureByteStride, n = desc->Buffer.NumElements;
+    UINT32 unit = stride ? stride : 4;
+    UINT64 va = desc->ResourceLocation, size = (UINT64)n * unit;
+
+    if (!rdesc || rdesc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+            || !n || n == UINT_MAX || stride > 0x3fff || stride % 4
+            || desc->Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+            || desc->Format != (stride ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R32_TYPELESS)
+            || desc->Buffer.Flags != (stride ? 0 : D3D12_BUFFER_SRV_FLAG_RAW)
+            || !va || va >= (1ull << 48) || size > XS_BUFFER_SRV_STAGE_LIMIT
+            || desc->Buffer.FirstElement > ((1ull << 48) - va - size) / unit
+            || size > rdesc->Width || desc->Buffer.FirstElement > (rdesc->Width - size) / unit)
+        return false;
+
+    va += desc->Buffer.FirstElement * unit;
+    if ((va & 3) || !xs_desc_resolve_cpu_in_heap(dev, dst, &h, &idx, NULL)
+            || h->desc.Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+            || (h->desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
+            || h->immutable_views || h->xbox_inc < sizeof(words)
+            || dst.ptr != (UINT_PTR)h->shadow_cpu + (SIZE_T)idx * h->xbox_inc)
+        return false;
+
+    words[0] = va;
+    words[1] = (va >> 32) | (stride << 16);
+    words[2] = stride ? n : size;
+    words[3] = stride ? XS_BUFFER_SRV_STRUCTURED_WORD : XS_BUFFER_SRV_RAW_WORD;
+
+    page = idx >> XS_DESC_PAGE_SHIFT;
+    xs_desc_lock_pages(dev, h->heap_id, page, page, &guard);
+    xs_desc_drop_texture_pending(dev, h, idx);
+    gen = h->entries[idx].gen + 1;
+    h->entries[idx] = (struct xs_desc_entry){.gen = gen ? gen : 1, .needs_population = true};
+    memcpy((void *)dst.ptr, words, sizeof(words));
+    xs_desc_unlock_pages(dev, &guard);
+    return true;
+}
+
 void xs_desc_create_placed_raw_srv_x(struct xs_device *dev, const D3D12_RESOURCE_DESC *rdesc,
         const D3D12XBOX_SHADER_RESOURCE_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dst)
 {
@@ -7459,6 +7505,8 @@ void xs_desc_create_placed_raw_srv_x(struct xs_device *dev, const D3D12_RESOURCE
         xs_desc_create_srv_ex(dev, NULL, NULL, 0, dst);
         return;
     }
+    if (desc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER && xs_write_raw_scratch_srv(dev, rdesc, desc, dst))
+        return;
     placed_va = desc->ResourceLocation;
 
     memset(&std_desc, 0, sizeof(std_desc));

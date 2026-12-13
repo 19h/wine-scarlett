@@ -1062,9 +1062,94 @@ static int sparse_inline_tables(HMODULE dll, struct xs_cmd_list *list, struct xs
     return 0;
 }
 
+static int scratch_views(HMODULE dll, struct xs_cmd_list *list, struct xs_desc_heap *heap,
+        struct xs_resource *res, D3D12_GPU_DESCRIPTOR_HANDLE table)
+{
+    typedef void (WINAPI *placed_srv_fn)(void *, struct xs_resource *, const D3D12XBOX_SHADER_RESOURCE_VIEW_DESC *,
+            D3D12_CPU_DESCRIPTOR_HANDLE);
+    typedef void (WINAPI *raw_srv_fn)(void *, const D3D12_RESOURCE_DESC *, const D3D12XBOX_SHADER_RESOURCE_VIEW_DESC *,
+            D3D12_CPU_DESCRIPTOR_HANDLE);
+    const D3D12_DESCRIPTOR_HEAP_DESC desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4};
+    D3D12XBOX_SHADER_RESOURCE_VIEW_DESC srv = {.Format = DXGI_FORMAT_R32_TYPELESS,
+            .ViewDimension = D3D12_SRV_DIMENSION_BUFFER, .ResourceLocation = res->xbox_va,
+            .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            .Buffer = {.FirstElement = 3, .NumElements = 5, .Flags = D3D12_BUFFER_SRV_FLAG_RAW}};
+    struct xs_device *device = heap->dev;
+    raw_srv_fn create = METHOD(device, 70, raw_srv_fn);
+    placed_srv_fn explicit_view = METHOD(device, 46, placed_srv_fn);
+    D3D12_RESOURCE_DESC layout = res->desc;
+    struct xs_resource *other;
+    copy_fn copy = METHOD(device, 24, copy_fn);
+    D3D12_CPU_DESCRIPTOR_HANDLE src, dst = {table.ptr};
+    struct xs_desc_heap *scratch;
+    struct xs_desc_entry *e = heap->entries + (table.ptr - (UINT_PTR)heap->shadow_cpu) / heap->xbox_inc;
+    unsigned int i;
+
+    CHECK(METHOD(device, 14, heap_fn)(device, &desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&scratch));
+    src.ptr = (UINT_PTR)scratch->shadow_cpu;
+    /* An explicit object or a non-default swizzle still needs a host view. */
+    explicit_view(device, res, &srv, src);
+    EXPECT(*(UINT32 *)src.ptr == XS_DESC_TOKEN_MAGIC);
+    srv.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(1, 0, 2, 3);
+    create(device, &layout, &srv, src);
+    EXPECT(*(UINT32 *)src.ptr == XS_DESC_TOKEN_MAGIC);
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    layout.Width = 31;
+    create(device, &layout, &srv, src);
+    EXPECT(*(UINT32 *)src.ptr == XS_DESC_TOKEN_MAGIC);
+
+    /* The five records starting at byte 12 exactly fit a 32-byte layout. */
+    layout.Width = 32;
+    ((UINT32 *)src.ptr)[4] = 0x12345678;
+    create(device, &layout, &srv, src);
+    EXPECT(((UINT32 *)src.ptr)[4] == 0x12345678);
+    EXPECT(*(UINT32 *)src.ptr == (UINT32)(res->xbox_va + 12));
+    layout = res->desc;
+    memcpy((void *)dst.ptr, (void *)src.ptr, heap->xbox_inc);
+    dst.ptr += heap->xbox_inc;
+    copy(device, 1, dst, src, desc.Type);
+    srv.Format = DXGI_FORMAT_UNKNOWN;
+    srv.Buffer.Flags = 0;
+    srv.Buffer.StructureByteStride = 12;
+    srv.Buffer.FirstElement = 7;
+    create(device, &layout, &srv, src);
+    EXPECT(*(UINT32 *)src.ptr == (UINT32)(res->xbox_va + 84));
+    dst.ptr += heap->xbox_inc;
+    copy(device, 1, dst, src, desc.Type);
+    srv.Format = DXGI_FORMAT_R16_UINT;
+    srv.Buffer.StructureByteStride = 0;
+    create(device, &layout, &srv, src);
+    EXPECT(*(UINT32 *)src.ptr == XS_DESC_TOKEN_MAGIC);
+    IUnknown_Release((IUnknown *)scratch);
+
+    bind_and_consume(list, 0, table);
+    for (i = 0; i < 3; ++i)
+    {
+        EXPECT(e[i].staged_host_va == res->host_va + (i == 2 ? 84 : 12));
+        EXPECT(e[i].staged_host_sz == (i == 2 ? 60 : 20));
+        EXPECT(e[i].buffer_records == (i == 2 ? 5 : 20));
+        EXPECT(e[i].native_buffer_va_generation);
+    }
+
+    CHECK(METHOD(device, 44, placed_fn)(device, res->xbox_va, &layout, D3D12_RESOURCE_STATE_COMMON,
+            NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&other));
+    EXPECT(other->host_va != res->host_va);
+    bind_and_consume(list, 0, table);
+    for (i = 0; i < 3; ++i)
+        EXPECT(e[i].staged_host_va == other->host_va + (i == 2 ? 84 : 12));
+    IUnknown_Release((IUnknown *)other);
+    bind_and_consume(list, 0, table);
+    for (i = 0; i < 3; ++i)
+        EXPECT(e[i].staged_host_va == res->host_va + (i == 2 ? 84 : 12));
+    puts("address-only SRV copies, explicit control, replacement and removal passed");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
+    const bool scratch_paged = argc == 2 && !strcmp(argv[1], "--scratch-inline-paged");
+    const bool scratch = scratch_paged || (argc == 2 && !strcmp(argv[1], "--scratch-inline"));
     const bool snapshot_fence = argc == 2 && !strcmp(argv[1], "--snapshot-fence");
     const bool mirror_spills = argc == 2 && !strcmp(argv[1], "--mirror-spills");
     const bool snapshots = snapshot_fence || (argc == 2 && !strcmp(argv[1], "--snapshot-pressure"));
@@ -1113,8 +1198,12 @@ int main(int argc, char **argv)
     const bool paged_clear = argc == 2 && !strcmp(argv[1], "--paged-submit-map-clear");
     const bool paged_submit = paged_guard || paged_clear || (argc == 2 && !strcmp(argv[1], "--paged-submit-map"));
     const bool sparse_tables = argc == 2 && !strcmp(argv[1], "--sparse-tables");
-    const bool paged = pending || paged_textures || paged_submit || (argc == 2 && !strcmp(argv[1], "--paged"));
-    const UINT32 base = sparse_tables ? XS_DESC_RING_BASE - SLOTS / 2 : paged ? XS_DESC_RING_BASE
+    const bool recycle = argc == 2 && !strcmp(argv[1], "--paged");
+    const bool paged = pending || paged_textures || paged_submit || recycle || scratch_paged;
+    /* The first guest page must be evictable for the recycle check. The
+     * start of the paged heap still belongs to the static bindless area. */
+    const UINT32 base = recycle || scratch_paged ? XS_DESC_STATIC_END + (1u << XS_DESC_PAGE_SHIFT) - 1
+            : sparse_tables ? XS_DESC_RING_BASE - SLOTS / 2 : paged ? XS_DESC_RING_BASE
             + (((paged_textures && !texture_identity) || paged_submit ? 17u : 1u) << XS_DESC_PAGE_SHIFT) - SLOTS / 2 : 0;
     const UINT32 slots = submit_split ? SUBMIT_LIST_MIRRORS : paged && !paged_textures && !paged_submit ? XS_DESC_MAX_SYNC_SLOTS
             : mirror_overflow ? SLOTS + 1 : SLOTS;
@@ -1126,7 +1215,8 @@ int main(int argc, char **argv)
             .DescriptorTable = {1, &range}};
     const D3D12_ROOT_SIGNATURE_DESC root_desc = {1, &param};
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            submit_layout ? SUBMIT_MIRRORS : pending ? 1245184 : paged || sparse_tables ? XS_DESC_HEAP_HOST_MAX + 1
+            recycle ? base + (XS_DESC_POOL_PAGES << XS_DESC_PAGE_SHIFT) + 1
+                    : submit_layout ? SUBMIT_MIRRORS : pending ? 1245184 : paged || sparse_tables ? XS_DESC_HEAP_HOST_MAX + 1
                     : adjacent || mirror ? 2 * slots : slots,
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = WIDTH,
@@ -1148,13 +1238,14 @@ int main(int argc, char **argv)
     unsigned int i;
     serialize_fn serialize;
     set_table_fn set_table;
+    int status = 0;
 
     if (argc == 2 && !strcmp(argv[1], "--read-layout")) return read_layout();
     if (argc == 2 && !strcmp(argv[1], "--read-layout-batch")) return read_layout_batch();
     if (argc == 2 && !strcmp(argv[1], "--read-layout-batch-timing")) return read_layout_batch_timing();
     if (argc == 2 && !strcmp(argv[1], "--read-layout-pair")) return read_layout_pair(false);
     if (argc == 2 && !strcmp(argv[1], "--read-layout-write-timing")) return read_layout_pair(true);
-    EXPECT((argc == 1 || benchmark || contended || paged || layout_boundary || sparse_tables
+    EXPECT((argc == 1 || scratch || benchmark || contended || paged || layout_boundary || sparse_tables
             || submit_layout || snapshots || mirror_spills)
             && dll && QueryPerformanceFrequency(&frequency));
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
@@ -1215,6 +1306,11 @@ int main(int argc, char **argv)
     va = (UINT_PTR)data;
     CHECK(METHOD(device, 44, placed_fn)(device, va, &desc, D3D12_RESOURCE_STATE_COMMON,
             NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&first));
+    if (scratch)
+    {
+        status = scratch_views(dll, list, heap, first, table);
+        goto done;
+    }
     if (va_gap)
         CHECK(METHOD(device, 44, placed_fn)(device, va + other_offset, &desc, D3D12_RESOURCE_STATE_COMMON,
                 NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&other_region));
@@ -1469,10 +1565,10 @@ int main(int argc, char **argv)
             UINT32 last_page = (base + slots - 1) >> XS_DESC_PAGE_SHIFT;
             UINT32 old_page = heap->ring_pt[first_page];
 
-            /* No GPU work is in flight. Age the table pages, then fill
-             * the available pool pages using the normal descriptor API. */
+            /* No GPU work is in flight. Recording stamps submit_epoch + 1
+             * and recycling requires a strictly later safe epoch. */
             device->dbg_present_count = 64;
-            device->submit_epoch = 1;
+            device->submit_epoch += 2;
             for (i = last_page + 1; i <= first_page + XS_DESC_POOL_PAGES; ++i)
             {
                 fill.ptr = null_src.ptr + ((SIZE_T)i << XS_DESC_PAGE_SHIFT) * heap->xbox_inc;
@@ -1481,7 +1577,7 @@ int main(int argc, char **argv)
             EXPECT(old_page && !heap->ring_pt[first_page]);
 
             device->dbg_present_count = 128;
-            device->submit_epoch = 2;
+            device->submit_epoch += 2;
             METHOD(device, 24, copy_fn)(device, 1, fill, null_src, heap_desc.Type);
             set_table(list, 0, table);
             EXPECT(heap->ring_pt[first_page] && heap->ring_pt[first_page] != old_page);
@@ -1539,6 +1635,7 @@ int main(int argc, char **argv)
         printf("Native SRVs followed descriptor restoration, resource replacement and readable-tail changes\n");
     }
 
+done:
     IUnknown_Release((IUnknown *)list);
     IUnknown_Release((IUnknown *)root);
     IUnknown_Release((IUnknown *)allocator);
@@ -1547,5 +1644,5 @@ int main(int argc, char **argv)
     IUnknown_Release((IUnknown *)first);
     IUnknown_Release((IUnknown *)device);
     VirtualFree(allocation, 0, MEM_RELEASE);
-    return 0;
+    return status;
 }

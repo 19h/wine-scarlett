@@ -688,6 +688,41 @@ static void add_decor(struct spv_ctx *c, UINT32 target, UINT32 decor)
     spv_put(&c->sec_decor, decor);
 }
 
+/* Several accesses can reuse the same heap index. Keep one NonUniform
+ * decoration per ID even if the optimizer is disabled or fails. */
+static bool deduplicate_nonuniform(struct spv_buf *decor, UINT32 bound)
+{
+    UINT32 i, dst = 0, count;
+    BYTE *seen = NULL;
+
+    for (i = 0; i < decor->count; i += count)
+    {
+        const UINT32 *inst = decor->data + i;
+
+        count = inst[0] >> 16;
+        if (!count || count > decor->count - i) goto failed;
+        if (inst[0] == ((3u << 16) | SpvOpDecorate) && inst[2] == SpvDecorationNonUniform)
+        {
+            UINT32 id = inst[1], mask = 1u << (id & 7);
+
+            if (!id || id >= bound) goto failed;
+            if (!seen && !(seen = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, ((SIZE_T)bound + 7) / 8)))
+                goto failed;
+            if (seen[id / 8] & mask) continue;
+            seen[id / 8] |= mask;
+        }
+        if (i != dst) memmove(decor->data + dst, inst, count * sizeof(*inst));
+        dst += count;
+    }
+    decor->count = dst;
+    HeapFree(GetProcessHeap(), 0, seen);
+    return true;
+
+failed:
+    HeapFree(GetProcessHeap(), 0, seen);
+    return false;
+}
+
 static UINT32 add_global_var(struct spv_ctx *c, UINT32 ptr_tid, UINT32 sc);
 
 static void add_decor1(struct spv_ctx *c, UINT32 target, UINT32 decor, UINT32 arg)
@@ -21771,6 +21806,7 @@ static bool xs_spirv_compile_fssm_internal(const struct xs_fssm_program *prog, c
     spv_put(&fn_hdr, entry_lbl);
 
     /* Final assembly */
+    if (!deduplicate_nonuniform(&c->sec_decor, c->next_id)) goto done;
     spv_ver = (prog->stage == XS_STAGE_MS || batch) ? 0x00010400u : 0x00010300u;
     total_words = 5u + c->sec_caps.count + c->sec_entry.count + c->sec_decor.count
             + c->sec_types.count + c->sec_funcs.count + fn_hdr.count + c->sec_locals.count

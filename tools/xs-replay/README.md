@@ -147,6 +147,13 @@ in one guest list and remaps the sparse root between fenced executions.
 `--guest-sparse-mix-control` omits the counted texel variant for comparison.
 This path remains opt-in pending native validation.
 
+Build `nonuniform-index.c` against the in-tree XS compiler and run with
+`XS_SPV_ANA=0 XS_SPV_OPT=0` to exercise raw descriptor indexing before
+uniformity analysis and SPIR-V optimization. Two buffer loads reuse one
+dynamic heap index. The test requires exactly one `NonUniform` decoration
+on the shared index and on each access chain. Pass an optional output
+filename and check the module with `spirv-val --target-env vulkan1.3`.
+
 Build `sampler-waterfall.c` against the in-tree XS compiler to test direct
 sampler loads copied through VGPRs on complementary EXEC paths. The fixture
 checks the sampler operand of emitted SPIR-V and counts retry loops. It

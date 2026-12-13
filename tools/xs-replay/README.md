@@ -210,13 +210,17 @@ It does not execute the negative cases, which include invalid shader inputs.
 
 Build `compute-loop-arm.c` against the in-tree XS compiler. It checks that
 a branch over a complete compute loop gets a single outer guard. A second
-entry to the loop or a workgroup barrier must prevent grouping. Pass an
-existing directory to save three modules for Vulkan 1.3 validation. To
+entry to the loop or a workgroup barrier must prevent grouping. The test
+also checks that a single-entry suffix needs at most one PC comparison.
+Pass an existing directory to save five modules for Vulkan 1.3 validation. To
 check execution, dispatch one group with a storage texel buffer at set 0,
 binding 0. Read four 32-bit words at each lane's 32-byte stride. Lanes 0–31
 write (5, 7, 9, 9). Lanes 32–63 write (17, 18, 9, 22) except in
 `alternate.spv`, where the second entry skips the assignment of 18 and
-the second word remains 7.
+the second word remains 7. The two suffix cases use a different loop.
+Lanes 32–63 write (17, 18, 12, 10) in `suffix.spv` and (11, 7, 9, 10)
+in `break.spv`, where the loop exits into the middle of the suffix.
+Lanes 0–31 still write (5, 7, 9, 9) in both cases.
 
 Build `mesh-record-translate.c` against the in-tree XS compiler. Run it with
 `--ordinary` and `--shared-guest-records` to generate the two shader pairs for

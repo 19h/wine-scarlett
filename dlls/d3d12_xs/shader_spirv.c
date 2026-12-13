@@ -18904,6 +18904,26 @@ static void emit_cfg_forward_blocks(struct spv_ctx *c, const struct spv_cfg_ctx 
 {
     UINT32 b = lo, next_join = entry_guaranteed ? lo : hi;
 
+    /* A loop or its enclosing skip can leave the PC outside the suffix. If
+     * only its first block has an incoming edge from outside, one guard
+     * suffices. Do not feed a bypassed wave's registers through the body. */
+    if (!depth && !entry_guaranteed && cfg->group_loop_arms && lo && hi > lo + 1)
+    {
+        UINT32 i;
+
+        for (i = lo + 1; i < hi; ++i)
+            if (cfg->forward[i].first_pred < lo || cfg->forward[i].last_pred >= i)
+                break;
+        if (i == hi)
+        {
+            UINT32 merge = emit_cfg_pc_guard(c, lo);
+
+            emit_cfg_forward_blocks(c, cfg, lo, hi, 1, true);
+            emit_cfg_end_guard(c, merge);
+            return;
+        }
+    }
+
     if (depth == 0u && !entry_guaranteed && hi > lo && (hi - lo) >= 32u
             && !cfg_span_has_wg_barrier(c, cfg, lo, hi - 1u)
             && !(c->ms_direct_alloc && c->ms_alloc_merge_bb >= lo && c->ms_alloc_merge_bb < hi))

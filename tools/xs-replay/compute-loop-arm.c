@@ -1,6 +1,6 @@
-/* Check the structure of a gfx1030 branch over a loop. The first
- * wave skips the arm, the second executes it and both store after EXEC
- * is restored. Optional output files are suitable for GPU execution. */
+/* Check branches around and following a gfx1030 compute loop. Only the
+ * second wave updates the vector values under EXEC. Both waves store
+ * after EXEC is restored. Optional output files support GPU execution. */
 #include <stdio.h>
 #include <string.h>
 #include "shader_private.h"
@@ -27,12 +27,23 @@ static const UINT32 tail[] =
     0x4a242481, 0xe0781000, 0x80001018, 0xbf810000, /* ++v18, store v16..19, end */
 };
 
+/* A loop with a conditional in its suffix. An optional break enters
+ * the suffix at the second comparison instead of the first block. */
+static const UINT32 suffix[] =
+{
+    0x7e220292, 0xbf0a8207, 0xbf850001, /* v17 = 18, skip increment if s7 < 2 */
+    0x4a242483,                         /* v18 += 3 */
+    0xbf0a8007, 0xbf850001, 0x4a262681, /* skip increment if s7 < 0, ++v19 */
+    0xbefe031c,                         /* restore EXEC */
+};
+
 /* The direct latch has its own entry test. Only a single-entry arm
  * without synchronization may add an outer selection across the loop. */
-static bool check_module(const struct xs_spirv_result *result, bool grouped, bool sync)
+static bool check_module(const struct xs_spirv_result *result, bool grouped, bool sync, bool single_suffix)
 {
     const UINT32 *w = result->words;
     UINT32 i, n, joins[16], depth = 0, loops = 0, barriers = 0, writes = 0;
+    UINT32 equalities = 0;
 
     for (i = 5; i < result->word_count; i += n)
     {
@@ -52,6 +63,9 @@ static bool check_module(const struct xs_spirv_result *result, bool grouped, boo
             if ((depth > 1) != grouped) return false;
             ++loops;
             break;
+        case SpvOpIEqual:
+            ++equalities;
+            break;
         case SpvOpControlBarrier:
             ++barriers;
             break;
@@ -60,7 +74,9 @@ static bool check_module(const struct xs_spirv_result *result, bool grouped, boo
             break;
         }
     }
-    return loops == 1 && !!barriers == sync && writes == 4;
+    /* The suffix uses only less-than comparisons. Only its entry guard
+     * should need a PC equality test, even when the loop is capped. */
+    return loops == 1 && !!barriers == sync && writes == 4 && (!single_suffix || equalities <= 1);
 }
 
 int __cdecl main(int argc, char **argv)
@@ -69,11 +85,11 @@ int __cdecl main(int argc, char **argv)
     struct xs_fssm_used_res uav = {.res_type = XS_RES_UAV, .root_type = XS_ROOT_DESCRIPTOR,
             .stride = 4, .desc_dwords = 2};
     struct xs_root_sig rs = {.vk_set_count = 1};
-    UINT32 words[ARRAY_SIZE(setup) + ARRAY_SIZE(arm) + ARRAY_SIZE(tail) + 3];
+    UINT32 words[ARRAY_SIZE(setup) + ARRAY_SIZE(arm) + ARRAY_SIZE(suffix) + ARRAY_SIZE(tail)];
     struct xs_fssm_program prog = {.stage = XS_STAGE_CS, .wave32 = true, .num_vgprs = 32, .num_sgprs = 40,
             .root_layout = &root, .root_layout_count = 1, .used_res = &uav, .used_res_count = 1,
             .cs_rsrc2 = 4, .cs_threads = {64, 1, 1}, .code = words};
-    static const char *names[] = {"skip", "alternate", "barrier"};
+    static const char *names[] = {"skip", "alternate", "barrier", "suffix", "break"};
     UINT32 t;
 
     if (argc > 2) return 2;
@@ -89,13 +105,30 @@ int __cdecl main(int argc, char **argv)
             *p++ = 0xbf068007; /* s_cmp_eq_u32 s7, 0 */
             *p++ = 0xbf850002; /* second edge straight to the loop header */
         }
-        memcpy(p, arm, sizeof(arm));
-        p += ARRAY_SIZE(arm);
+        if (t >= 3)
+        {
+            *p++ = 0x80078107; /* ++s7 */
+            *p++ = 0x4a202083; /* v16 += 3 */
+            if (t == 4)
+            {
+                *p++ = 0xbf068207; /* s_cmp_eq_u32 s7, 2 */
+                *p++ = 0xbf850006; /* break into the middle of the suffix */
+            }
+            *p++ = 0xbf0a8407;
+            *p++ = t == 4 ? 0xbf85fffa : 0xbf85fffc; /* repeat while s7 < 4 */
+            memcpy(p, suffix, sizeof(suffix));
+            p += ARRAY_SIZE(suffix);
+        }
+        else
+        {
+            memcpy(p, arm, sizeof(arm));
+            p += ARRAY_SIZE(arm);
+        }
         if (t == 2) *p++ = 0xbf8a0000; /* s_barrier at the join */
         memcpy(p, tail, sizeof(tail));
         prog.code_dwords = p - words + ARRAY_SIZE(tail);
         if (!xs_spirv_compile_fssm(&prog, &rs, 0, &result) || result.unhandled_total
-                || !check_module(&result, !t, t == 2))
+                || !check_module(&result, !t, t == 2, t == 3))
         {
             fprintf(stderr, "Unexpected compute loop structure in %s\n", names[t]);
             return 1;
@@ -112,6 +145,6 @@ int __cdecl main(int argc, char **argv)
         }
         HeapFree(GetProcessHeap(), 0, result.words);
     }
-    puts("Compute loop arm, alternate entry and barrier matched.");
+    puts("Compute loop arm, suffix, alternate entries and barrier matched.");
     return 0;
 }

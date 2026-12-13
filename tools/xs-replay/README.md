@@ -640,6 +640,12 @@ to check write-watch ordering across membership changes. Each submit adds
 original buffers after Close and checks each result through a fenced GPU
 copy before releasing the aliases.
 
+Use `--placed-interleaved-residency-churn` to change page accessibility
+while adding and removing 129 aliases across two watch groups. The fenced
+readback checks both ends of the original allocation after reopening.
+`--placed-snapshot-retire-cache` checks that all surviving resources point
+back to their slots after a release during a borrowed scan.
+
 Run `xs-descriptor-watch --placed-zero-init` with both indirect-copy settings
 to check initialization. The fixture fills the host backing with nonzero
 bytes before the first XS submission, then checks every byte after zeroing

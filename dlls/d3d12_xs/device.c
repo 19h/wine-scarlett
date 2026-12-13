@@ -755,7 +755,8 @@ static void xs_root_sig_init_mesh_merge(struct xs_root_sig *rs, const void *blob
         }
         /* Physical reads cannot replace texel views for our sparse windows.
          * Keep both counted layouts when this device can place sparse buffers. */
-        if (!rs->ssbo_root_srv && (!rs->mesh_merge.addresses || (dev->sparse && address_words)))
+        if (!dev->mesh_merge_direct && !rs->ssbo_root_srv
+                && (!rs->mesh_merge.addresses || (dev->sparse && address_words)))
         {
             texel = rs->mesh_merge.addresses ? &rs->mesh_merge_texel : &rs->mesh_merge;
             texel->shared_srv = address_words && dev->add_mesh_merge_view && words < XS_MESH_MERGE_MAX_DWORDS;
@@ -2128,18 +2129,19 @@ static HRESULT xs_host_create_graphics(struct xs_pso *p, const D3D12_GRAPHICS_PI
     }
 }
 
-static bool xs_mesh_merge_enabled(void)
+static unsigned int xs_mesh_merge_mode(void)
 {
     const char *option = XS_GETENV("XS_EI_MERGE");
     /* Default OFF: mesh_merge_texel allocates ~1800 VkDescriptorSets/frame and breaks
      * pipeline binding coherence (~3400 vkCmdBindPipeline/frame) for net negative CPU+GPU. */
-    return option && !strcmp(option, "1");
+    if (!option) return 0;
+    return !strcmp(option, "2") ? 2 : !strcmp(option, "1");
 }
 
 bool xs_indirect_batch_enabled(void)
 {
     const char *option = XS_GETENV("XS_EI_BATCH");
-    return !option || strcmp(option, "0") || xs_mesh_merge_enabled();
+    return !option || strcmp(option, "0") || xs_mesh_merge_mode();
 }
 
 static void xs_device_init_mesh_merge(struct xs_device *dev)
@@ -2149,8 +2151,9 @@ static void xs_device_init_mesh_merge(struct xs_device *dev)
     UINT (CDECL *draw_limit)(ID3D12Device *);
     HMODULE backend;
 
-    if (!xs_mesh_merge_enabled() || !dev->set_scarlett_descriptor_table
+    if (!xs_mesh_merge_mode() || !dev->set_scarlett_descriptor_table
             || !(backend = GetModuleHandleW(L"wined3d.dll"))) return;
+    dev->mesh_merge_direct = xs_mesh_merge_mode() == 2;
     dev->create_mesh_merge_root = (void *)GetProcAddress(backend, "vkd3d_create_mesh_batch_root_signature");
     dev->bind_mesh_merge = (void *)GetProcAddress(backend, "vkd3d_bind_mesh_batch");
     dev->set_mesh_merge_view = (void *)GetProcAddress(backend, "vkd3d_set_mesh_batch_view");
@@ -4446,6 +4449,8 @@ void xs_device_release(struct xs_device *dev)
         if (dev->indirect_two_source_pso) ID3D12PipelineState_Release(dev->indirect_two_source_pso);
         if (dev->indirect_two_source_rs) ID3D12RootSignature_Release(dev->indirect_two_source_rs);
         if (dev->mesh_merge_signature) ID3D12CommandSignature_Release(dev->mesh_merge_signature);
+        for (unsigned int i = 0; i < ARRAY_SIZE(dev->mesh_stride_signatures); ++i)
+            if (dev->mesh_stride_signatures[i]) ID3D12CommandSignature_Release(dev->mesh_stride_signatures[i]);
         if (dev->indirect_clamp_rs) ID3D12RootSignature_Release(dev->indirect_clamp_rs);
         if (dev->detile_pso) ID3D12PipelineState_Release(dev->detile_pso);
         if (dev->detile_rs) ID3D12RootSignature_Release(dev->detile_rs);

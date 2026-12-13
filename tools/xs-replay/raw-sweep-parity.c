@@ -603,13 +603,72 @@ static int read_texture(HMODULE dll, struct xs_resource *texture, struct xs_cmd_
     return 0;
 }
 
+struct raw_view_worker
+{
+    struct xs_device *device;
+    const D3D12_RESOURCE_DESC *texture;
+    const D3D12XBOX_SHADER_RESOURCE_VIEW_DESC *srv;
+    const D3D12XBOX_UNORDERED_ACCESS_VIEW_DESC *uav;
+    D3D12_CPU_DESCRIPTOR_HANDLE dst;
+};
+
+static DWORD WINAPI create_raw_view(void *arg)
+{
+    const struct raw_view_worker *work = arg;
+
+    if (work->uav)
+        METHOD(work->device, 71, uav_fn)(work->device, work->texture, work->uav, work->dst);
+    else
+        METHOD(work->device, 70, srv_fn)(work->device, work->texture, work->srv, work->dst);
+    return 0;
+}
+
+static int check_raw_publication(struct xs_device *device, struct xs_desc_heap *heap,
+        const D3D12_RESOURCE_DESC *texture, const D3D12XBOX_SHADER_RESOURCE_VIEW_DESC *srv,
+        const D3D12XBOX_UNORDERED_ACCESS_VIEW_DESC *uav)
+{
+    struct raw_view_worker work[2];
+    struct xs_resource *first, *second;
+    HANDLE threads[2];
+    UINT64 deadline, live = device->mem_pools[0].live_bytes;
+    unsigned int i;
+    LONG waiters;
+
+    /* Stop both creators at the allocator, after the cache misses but before
+     * either can publish. Wine's critical section counts waiters above zero. */
+    EnterCriticalSection(&device->pool_lock);
+    for (i = 0; i < ARRAYSIZE(threads); ++i)
+    {
+        work[i] = (struct raw_view_worker){device, texture, srv, uav, ring_descriptor(heap, i)};
+        threads[i] = CreateThread(NULL, 0, create_raw_view, &work[i], 0, NULL);
+        if (!threads[i]) break;
+    }
+    deadline = GetTickCount64() + 5000;
+    while ((waiters = ReadAcquire(&device->pool_lock.LockCount)) < 2 && i == ARRAYSIZE(threads)
+            && GetTickCount64() < deadline)
+        Sleep(1);
+    LeaveCriticalSection(&device->pool_lock);
+    if (i && WaitForMultipleObjects(i, threads, TRUE, 10000) != WAIT_OBJECT_0) ExitProcess(3);
+    while (i) CloseHandle(threads[--i]);
+    EXPECT(waiters == 2);
+    first = heap->entries[XS_DESC_STATIC_END].res;
+    second = heap->entries[XS_DESC_RING_BASE + (1u << XS_DESC_PAGE_SHIFT)].res;
+    printf("Concurrent raw views: copies=%u, live pool bytes added=%llu\n",
+            device->raw_placed_count, (unsigned long long)(device->mem_pools[0].live_bytes - live));
+    EXPECT(first && first == second && first->host_res);
+    EXPECT(device->raw_placed_count == 1 && device->raw_placed_res[0] == first);
+    EXPECT(first->host_is_pooled && device->mem_pools[0].live_bytes == live + first->host_pool_size);
+    return 0;
+}
+
 int main(void)
 {
     const BOOL alias = !!getenv("XS_TEST_SWEEP_ALIAS");
     const BOOL check_index = !!getenv("XS_TEST_SWEEP_INDEX");
     const BOOL dense = !!getenv("XS_TEST_SWEEP_DENSE");
     const BOOL uav = !!getenv("XS_TEST_UAV");
-    const BOOL async = getenv("XS_RAW_SWEEP_ASYNC") && *getenv("XS_RAW_SWEEP_ASYNC") == '1';
+    const BOOL publication = !!getenv("XS_TEST_RAW_PUBLICATION");
+    const BOOL async = !getenv("XS_RAW_SWEEP_ASYNC") || strcmp(getenv("XS_RAW_SWEEP_ASYNC"), "0");
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, XS_DESC_HEAP_HOST_MAX,
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
@@ -625,6 +684,7 @@ int main(void)
     ID3D12Fence *fence;
     void *list, *allocator, *first_memory, *second_memory, *ordinary_memory = NULL;
     HANDLE finished = CreateEventW(NULL, FALSE, FALSE, NULL);
+    UINT64 fence_value = 1;
     unsigned int i;
     DWORD old_protection;
 
@@ -684,6 +744,7 @@ int main(void)
     first_memory = VirtualAlloc(NULL, BACKING_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     second_memory = VirtualAlloc(NULL, alias ? 4 * BACKING_BYTES : BACKING_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     EXPECT(first_memory && second_memory);
+    if (publication) memset(first_memory, 0x5a, TEXTURE_BYTES);
     for (i = 0; i < TEXTURE_BYTES; ++i)
         ((BYTE *)second_memory)[i] = (BYTE)(i * 13 + (i >> 8));
     tex.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -706,8 +767,16 @@ int main(void)
         uav_desc.Format = tex.Format;
         uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
         uav_desc.ResourceLocation = (UINT_PTR)first_memory;
-        METHOD(device, 71, uav_fn)(device, &tex, &uav_desc, ring_descriptor(heap, 0));
+        if (publication)
+        {
+            if (check_raw_publication(device, heap, &tex, NULL, &uav_desc)) return 2;
+        }
+        else METHOD(device, 71, uav_fn)(device, &tex, &uav_desc, ring_descriptor(heap, 0));
         tex.Flags = 0;
+    }
+    else if (publication)
+    {
+        if (check_raw_publication(device, heap, &tex, &srv_desc, NULL)) return 2;
     }
     else
         METHOD(device, 70, srv_fn)(device, &tex, &srv_desc, ring_descriptor(heap, 0));
@@ -780,9 +849,18 @@ int main(void)
         EXPECT(heap->entries[0].res == second && heap->entries[1].res == second);
         EXPECT(!check_sweep_index(device));
     }
-    if (read_texture(dll, second, queue, allocator, fence, finished, 2)) return 5;
+    if (publication && !uav && !alias && read_texture(dll, first, queue, allocator, fence, finished, ++fence_value))
+        return 5;
+    if (read_texture(dll, second, queue, allocator, fence, finished, ++fence_value)) return 5;
     for (i = 0; i < 5; ++i)
         CHECK(present(queue));
+    /* Finish the pre-eviction scan. The next present would otherwise
+     * consume this result instead of starting the first post-eviction scan. */
+    if (device->raw_sweep_work)
+    {
+        WaitForThreadpoolWorkCallbacks(device->raw_sweep_work, FALSE);
+        if (device->raw_sweep_result) CHECK(present(queue));
+    }
     METHOD(device, 70, srv_fn)(device, &tex, &srv_desc, ring_descriptor(heap, XS_DESC_POOL_PAGES));
     EXPECT(!heap->ring_pt[XS_DESC_STATIC_PAGES] && heap->entries[XS_DESC_STATIC_END].res == first);
     EXPECT(heap->ring_pt[XS_DESC_RING_PAGE0 + XS_DESC_POOL_PAGES]);
@@ -835,7 +913,7 @@ int main(void)
     }
     second = heap->entries[XS_DESC_RING_BASE + (1u << XS_DESC_PAGE_SHIFT)].res;
     EXPECT(second && second == device->raw_placed_res[0]);
-    if (read_texture(dll, second, queue, allocator, fence, finished, 3)) return 6;
+    if (read_texture(dll, second, queue, allocator, fence, finished, ++fence_value)) return 6;
     printf("Kept the reachable texture and retired the evicted copy through the grace queue (async=%u, uav=%u)\n",
             async, uav);
     printf("Matched %u GPU-readback bytes before and after the eviction\n", (unsigned int)TEXTURE_BYTES);

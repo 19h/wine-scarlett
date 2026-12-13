@@ -14008,6 +14008,87 @@ enum xs_raw_view_kind
     XS_RAW_STATIC_UPLOAD_WINDOW,
 };
 
+/* Caller holds dev->lock or raw_va_lock shared. Take a reference before
+ * releasing either lock. Replaying a deferred upload requires dev->lock. */
+static struct xs_resource *xs_acquire_cached_raw_view(struct xs_device *dev, UINT32 bucket, UINT64 va,
+        const D3D12_RESOURCE_DESC *desc, UINT32 req_base_mip, enum xs_raw_view_kind kind, bool shared)
+{
+    struct xs_resource *r;
+
+    if (!dev->raw_va_buckets) return NULL;
+    for (r = dev->raw_va_buckets[bucket]; r; r = r->raw_hash_next)
+    {
+        if (r->xbox_va != va || !!r->sparse != (kind == XS_RAW_SPARSE_VIEW)
+                || r->static_upload_window != (kind == XS_RAW_STATIC_UPLOAD_WINDOW)
+                || r->host_base_mip > req_base_mip)
+            continue;
+        if (r->desc.Dimension != desc->Dimension || r->desc.Width != desc->Width
+                || r->desc.Height != desc->Height || r->desc.DepthOrArraySize != desc->DepthOrArraySize
+                || r->desc.MipLevels != desc->MipLevels || r->desc.Format != desc->Format
+                || r->desc.SampleDesc.Count != desc->SampleDesc.Count || r->desc.Layout != desc->Layout
+                || ((r->desc.Flags ^ desc->Flags) & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+            continue;
+
+        if (shared && (__atomic_load_n(&r->raw_deferred_remap, __ATOMIC_ACQUIRE)
+                || __atomic_load_n(&r->raw_deferred_dirty, __ATOMIC_ACQUIRE)))
+            return NULL;
+        xs_raw_ref_locked(shared ? NULL : dev, r, GetTickCount64());
+        InterlockedIncrement(&dev->raw_stat_hit);
+        return r;
+    }
+    return NULL;
+}
+
+/* dev->lock held. Prefer a compatible title resource, which may contain
+ * newer GPU writes than a host copy at the same address. */
+static struct xs_resource *xs_acquire_raw_view_locked(struct xs_device *dev, UINT32 bucket, UINT64 va,
+        const D3D12_RESOURCE_DESC *desc, DXGI_FORMAT view_fmt, UINT32 req_base_mip, enum xs_raw_view_kind kind)
+{
+    struct xs_resource *exact[32];
+    UINT32 i, n_exact;
+
+    n_exact = kind == XS_RAW_VIEW ? xs_va_lookup_exact(dev, va, exact, ARRAY_SIZE(exact)) : 0;
+    for (i = 0; i < n_exact; ++i)
+    {
+        struct xs_resource *cand = exact[i];
+        if (!cand || cand->xbox_va != va || cand->desc.Dimension != desc->Dimension || !cand->host_res)
+            continue;
+        if (cand->host_base_mip > req_base_mip)
+            continue;
+        if (cand->desc.Width == desc->Width
+                && (cand->desc.Height ? cand->desc.Height : 1u) == desc->Height
+                && (cand->desc.DepthOrArraySize ? cand->desc.DepthOrArraySize : 1u) == desc->DepthOrArraySize
+                && cand->desc.SampleDesc.Count == desc->SampleDesc.Count
+                && (desc->MipLevels == 0 || cand->desc.MipLevels == 0 || cand->desc.MipLevels == desc->MipLevels)
+                && xs_formats_compatible(cand->desc.Format, view_fmt))
+        {
+            /* If UAV is requested, ensure candidate supports UAV */
+            if ((desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                    && !(cand->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+                continue;
+            /* If non-raw title resource has exact concrete format mismatch with view_fmt,
+             * only reuse if typeless or ALLOW_UNORDERED_ACCESS (vkd3d sets MUTABLE_FORMAT_BIT). */
+            if (!cand->is_raw_placed && view_fmt != DXGI_FORMAT_UNKNOWN
+                    && xs_sanitize_format(cand->desc.Format) != xs_sanitize_format(view_fmt)
+                    && !(cand->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                    && xs_sanitize_format(cand->desc.Format) != xs_format_to_typeless(xs_sanitize_format(cand->desc.Format)))
+                continue;
+            if (cand->is_raw_placed)
+            {
+                xs_raw_ref_locked(dev, cand, GetTickCount64());
+                InterlockedIncrement(&dev->raw_stat_hit);
+            }
+            else
+            {
+                if (!xs_try_addref_locked(&cand->hdr)) continue;
+            }
+            return cand;
+        }
+    }
+
+    return xs_acquire_cached_raw_view(dev, bucket, va, desc, req_base_mip, kind, false);
+}
+
 /* Lazily resolve or create a host Vulkan texture backing for CreatePlacedRawShaderResourceViewX / UAVX.
  * First reuses any title-created placed texture at exact VA (so GPU-written RTs/copies are sampled directly!),
  * then reuses a cached raw-placed texture for (va, normalized rdesc), otherwise creates & caches one. */
@@ -14017,9 +14098,9 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
     const bool sparse_srv = kind == XS_RAW_SPARSE_VIEW, upload_window = kind == XS_RAW_STATIC_UPLOAD_WINDOW;
     D3D12_RESOURCE_DESC norm, clean;
     D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
-    struct xs_resource *r = NULL;
+    struct xs_resource *r, *existing;
     struct xs_resource *exact[32];
-    UINT32 i, n_exact, bucket;
+    UINT32 n_exact, bucket;
     HRESULT hr;
 
     if (!dev || !va || !rdesc)
@@ -14040,122 +14121,26 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
     norm.Flags            = rdesc->Flags;
     bucket = xs_raw_view_hash(va, norm.Width);
 
-    /* Fast lockless/shared-lock lookup when no non-raw placed texture aliases this VA:
-     * ~99% of streamed raw texture hits avoid dev->lock completely! */
+    /* Most streamed texture lookups need only the shared cache lock. */
     n_exact = kind == XS_RAW_VIEW ? xs_va_lookup_exact(dev, va, exact, ARRAY_SIZE(exact)) : 0;
     if (!n_exact && __atomic_load_n(&dev->raw_va_buckets, __ATOMIC_ACQUIRE))
     {
-        struct xs_resource *cand;
         AcquireSRWLockShared(&dev->raw_va_lock);
-        if (dev->raw_va_buckets)
-        {
-            for (cand = dev->raw_va_buckets[bucket]; cand; cand = cand->raw_hash_next)
-            {
-                if (cand->xbox_va != va || !!cand->sparse != sparse_srv || cand->static_upload_window != upload_window) continue;
-                if (cand->host_base_mip > req_base_mip) continue;
-                if (cand->desc.Dimension == norm.Dimension
-                        && cand->desc.Width == norm.Width
-                        && cand->desc.Height == norm.Height
-                        && cand->desc.DepthOrArraySize == norm.DepthOrArraySize
-                        && cand->desc.MipLevels == norm.MipLevels
-                        && cand->desc.Format == norm.Format
-                        && cand->desc.SampleDesc.Count == norm.SampleDesc.Count
-                        && cand->desc.Layout == norm.Layout
-                        && ((cand->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-                            == (norm.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))
-                {
-                    if (__atomic_load_n(&cand->raw_deferred_remap, __ATOMIC_ACQUIRE)
-                            || __atomic_load_n(&cand->raw_deferred_dirty, __ATOMIC_ACQUIRE))
-                        break; /* slow path acquires dev->lock to re-enqueue deferred dirty upload */
-                    xs_raw_ref_locked(NULL, cand, GetTickCount64());
-                    InterlockedIncrement(&dev->raw_stat_hit);
-                    ReleaseSRWLockShared(&dev->raw_va_lock);
-                    return cand;
-                }
-            }
-        }
+        existing = xs_acquire_cached_raw_view(dev, bucket, va, &norm, req_base_mip, kind, true);
         ReleaseSRWLockShared(&dev->raw_va_lock);
+        if (existing) return existing;
     }
 
     xs_dev_lock_enter(&dev->lock);
-
-    /* 1. Reuse any existing placed/committed texture at exact VA with matching geometry & compatible format
-     *    (critical when the GPU rendered to or copied into a placed texture and a raw SRV aliases it!) */
-    n_exact = kind == XS_RAW_VIEW ? xs_va_lookup_exact(dev, va, exact, ARRAY_SIZE(exact)) : 0;
-    for (i = 0; i < n_exact; ++i)
-    {
-        struct xs_resource *cand = exact[i];
-        if (!cand || cand->xbox_va != va || cand->desc.Dimension != norm.Dimension || !cand->host_res)
-            continue;
-        if (cand->host_base_mip > req_base_mip)
-            continue;
-        if (cand->desc.Width == norm.Width
-                && (cand->desc.Height ? cand->desc.Height : 1u) == norm.Height
-                && (cand->desc.DepthOrArraySize ? cand->desc.DepthOrArraySize : 1u) == norm.DepthOrArraySize
-                && cand->desc.SampleDesc.Count == norm.SampleDesc.Count
-                && (norm.MipLevels == 0 || cand->desc.MipLevels == 0 || cand->desc.MipLevels == norm.MipLevels)
-                && xs_formats_compatible(cand->desc.Format, view_fmt))
-        {
-            /* If UAV is requested, ensure candidate supports UAV */
-            if ((norm.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-                    && !(cand->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
-                continue;
-            /* If non-raw title resource has exact concrete format mismatch with view_fmt,
-             * only reuse if typeless or ALLOW_UNORDERED_ACCESS (vkd3d sets MUTABLE_FORMAT_BIT). */
-            if (!cand->is_raw_placed && view_fmt != DXGI_FORMAT_UNKNOWN
-                    && xs_sanitize_format(cand->desc.Format) != xs_sanitize_format(view_fmt)
-                    && !(cand->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-                    && xs_sanitize_format(cand->desc.Format) != xs_format_to_typeless(xs_sanitize_format(cand->desc.Format)))
-                continue;
-            if (cand->is_raw_placed)
-            {
-                xs_raw_ref_locked(dev, cand, GetTickCount64());
-                InterlockedIncrement(&dev->raw_stat_hit);
-            }
-            else
-            {
-                if (!xs_try_addref_locked(&cand->hdr)) continue;
-            }
-            LeaveCriticalSection(&dev->lock);
-            return cand;
-        }
-    }
-
-    /* 2. Check O(1) exact-VA hash table of previously created raw placed textures */
-    if (dev->raw_va_buckets)
-    {
-        struct xs_resource *cand;
-        for (cand = dev->raw_va_buckets[bucket]; cand; cand = cand->raw_hash_next)
-        {
-            if (cand->xbox_va != va || !!cand->sparse != sparse_srv || cand->static_upload_window != upload_window) continue;
-            if (cand->host_base_mip > req_base_mip) continue;
-            if (cand->desc.Dimension == norm.Dimension
-                    && cand->desc.Width == norm.Width
-                    && cand->desc.Height == norm.Height
-                    && cand->desc.DepthOrArraySize == norm.DepthOrArraySize
-                    && cand->desc.MipLevels == norm.MipLevels
-                    && cand->desc.Format == norm.Format
-                    && cand->desc.SampleDesc.Count == norm.SampleDesc.Count
-                    && cand->desc.Layout == norm.Layout
-                    && ((cand->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-                        == (norm.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))
-            {
-                xs_raw_ref_locked(dev, cand, GetTickCount64());
-                InterlockedIncrement(&dev->raw_stat_hit);
-                LeaveCriticalSection(&dev->lock);
-                return cand;
-            }
-        }
-    }
-
-    if (upload_window && !xs_admit_static_upload_window_locked(dev, va))
+    existing = xs_acquire_raw_view_locked(dev, bucket, va, &norm, view_fmt, req_base_mip, kind);
+    if (existing || (upload_window && !xs_admit_static_upload_window_locked(dev, va)))
     {
         LeaveCriticalSection(&dev->lock);
-        return NULL;
+        return existing;
     }
     LeaveCriticalSection(&dev->lock);
 
-    /* 3. Lazily create a host resource for the guest address. */
+    /* Allocation and the initial upload can block. Keep them outside dev->lock. */
     r = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*r));
     if (!r) return NULL;
     r->hdr.m_pFunction = g_xs_resource_vtbl;
@@ -14279,10 +14264,26 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
     }
 
     xs_dev_lock_enter(&dev->lock);
+    /* A concurrent creator may have published while we were allocating.
+     * Recheck under the insertion lock before exposing a second backing
+     * for the same view. No descriptor has seen our private copy yet. */
+    existing = xs_acquire_raw_view_locked(dev, bucket, va, &norm, view_fmt, req_base_mip, kind);
+    if (existing)
+    {
+        LeaveCriticalSection(&dev->lock);
+        xs_resource_free_body(r, false, false);
+        return existing;
+    }
     if (!dev->raw_va_buckets)
     {
         struct xs_resource **buckets = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
                 XS_RAW_HASH_BUCKETS * sizeof(dev->raw_va_buckets[0]));
+        if (!buckets)
+        {
+            LeaveCriticalSection(&dev->lock);
+            xs_resource_free_body(r, false, false);
+            return NULL;
+        }
         AcquireSRWLockExclusive(&dev->raw_va_lock);
         __atomic_store_n(&dev->raw_va_buckets, buckets, __ATOMIC_RELEASE);
         ReleaseSRWLockExclusive(&dev->raw_va_lock);
@@ -14312,20 +14313,19 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
     dev->raw_host_bytes[r->raw_host_sysmem ? 1u : 0u] += r->raw_host_bytes;
     if (r->raw_host_sysmem && r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
         dev->raw_tex_sysmem_bytes += r->raw_host_bytes;
-    if (dev->raw_va_buckets)
-    {
-        AcquireSRWLockExclusive(&dev->raw_va_lock);
-        r->raw_hash_next = dev->raw_va_buckets[bucket];
-        r->raw_hash_prev = &dev->raw_va_buckets[bucket];
-        if (r->raw_hash_next) r->raw_hash_next->raw_hash_prev = &r->raw_hash_next;
-        dev->raw_va_buckets[bucket] = r;
-        ReleaseSRWLockExclusive(&dev->raw_va_lock);
-    }
     if (!dev->raw_va_min || va < dev->raw_va_min) dev->raw_va_min = va;
     if (va + r->size_bytes > dev->raw_va_max) dev->raw_va_max = va + r->size_bytes;
     xs_raw_enqueue_dirty_locked(dev, r);
     xs_raw_ref_locked(dev, r, GetTickCount64());
     InterlockedIncrement(&dev->raw_stat_new);
+
+    /* Publish to shared-lock readers only after all bookkeeping is ready. */
+    AcquireSRWLockExclusive(&dev->raw_va_lock);
+    r->raw_hash_next = dev->raw_va_buckets[bucket];
+    r->raw_hash_prev = &dev->raw_va_buckets[bucket];
+    if (r->raw_hash_next) r->raw_hash_next->raw_hash_prev = &r->raw_hash_next;
+    dev->raw_va_buckets[bucket] = r;
+    ReleaseSRWLockExclusive(&dev->raw_va_lock);
     LeaveCriticalSection(&dev->lock);
 
     TRACE("Created raw placed resource %p va=%#llx (%ux%ux%u mips=%u fmt=%u layout=%#x size=%#llx)\n",

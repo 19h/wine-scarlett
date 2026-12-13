@@ -30,6 +30,9 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <pthread.h>
+#ifdef HAVE_SCHED_H
+# include <sched.h>
+#endif
 #include <sys/stat.h>
 #ifdef HAVE_SYS_SYSINFO_H
 # include <sys/sysinfo.h>
@@ -47,6 +50,7 @@
 WINE_DEFAULT_DEBUG_CHANNEL(gameos);
 
 static BOOL gameos_mode_enabled;
+ULONG_PTR gameos_worker_mask;
 static ULONG gameos_console_mode_val = WINE_GAMEOS_CONSOLE_ANACONDA;
 
 static size_t wlen16( const WCHAR *s )
@@ -351,6 +355,23 @@ static void ensure_gameos_drives( const char *game_unix_dir )
     }
 }
 
+static void init_worker_mask(void)
+{
+#ifdef HAVE_SCHED_SETAFFINITY
+    const char *opt = getenv( "WINE_GAMEOS_FAST_CORES" );
+    ULONG_PTR mask;
+    cpu_set_t allowed;
+    unsigned int i;
+
+    if (!opt || strcmp( opt, "1" ) || sched_getaffinity( 0, sizeof(allowed), &allowed )) return;
+    mask = get_performance_core_mask();
+    for (i = 0; i < sizeof(mask) * 8; ++i)
+        if (!CPU_ISSET( i, &allowed )) mask &= ~((ULONG_PTR)1 << i);
+    gameos_worker_mask = mask;
+    TRACE( "GameOS preferred worker affinity %lx\n", (unsigned long)mask );
+#endif
+}
+
 void gameos_init(void)
 {
     static const WCHAR prefixW[]   = {'\\','?','?','\\',0};
@@ -438,6 +459,7 @@ void gameos_init(void)
                 "\\Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\OEM",
                 "ConsoleMode", gameos_console_mode_val, mode_override );
         gameos_mode_enabled = TRUE;
+        init_worker_mask();
         TRACE( "GameOS mode enabled (env=%s, has_gameconfig=%d, ConsoleMode=%#x)\n",
                debugstr_a(env), has_gameconfig, gameos_console_mode_val );
         ensure_gameos_drives( game_unix_dir );

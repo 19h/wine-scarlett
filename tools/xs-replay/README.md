@@ -39,6 +39,18 @@ matches, eviction count and window completeness before attributing work.
 A stage marker alone cannot identify a faulting instruction or prove that
 the entire list completed.
 
+Use `--batch-order` to compare recurring submission patterns across runs.
+For a unique match in a complete queue window, `batch_order.ranks` lists
+the ranks of the recording IDs in submission order, starting at zero for
+the smallest ID in the batch. For example, IDs 90, 12, 50 give [2, 0, 1].
+`matching_count` counts batches in the same window with exactly these
+ranks, including the marked batch. The nested `previous` and `following`
+fields give the nearest matching batch IDs. Compare the queue, stage, boundary,
+zero-based list index and ranks across logs. The resolver omits the field
+for incomplete batches or repeated IDs within the batch. Ranks describe
+the order of ID allocation subject to counter wrap. A matching pattern
+does not establish the contents of a recording or identify a shader.
+
 On a 64-bit build, set `VKD3D_QUEUE_CHECKPOINTS=2` to bracket Vulkan draws,
 dispatches, copies, resolves, fills and attachment clears within those same
 recordings. Leave `XS_CHECKPOINTS` unset. This preserves batching, including

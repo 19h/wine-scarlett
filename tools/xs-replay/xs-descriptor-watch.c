@@ -1758,6 +1758,15 @@ int main(int argc, char **argv)
 
             write_view_sized(heap, slot, staged ? staged_view_va(va, slot - first_slot, 0, staged_distinct, staged_stride)
                     : va + (slot % ACTIVE) * 256 + offset, (!paged || va_churn || va_partial) && slot % 2, staged_width);
+            if (va_partial && slot - start == 3)
+            {
+                /* The legacy CBV stores its VA one word later than the native
+                 * CBV at slot 63. Both must follow the distant replacement. */
+                UINT64 address = va + (slot % ACTIVE) * 256 + offset;
+                UINT32 legacy[] = {XS_DESC_CBV_MAGIC, (UINT32)address, address >> 32, 16};
+
+                memcpy((void *)handle(heap, slot).ptr, legacy, sizeof(legacy));
+            }
         }
     }
 

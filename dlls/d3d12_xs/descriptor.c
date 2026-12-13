@@ -2500,6 +2500,33 @@ void xs_desc_publish_pending_textures(struct xs_device *dev)
 
 static inline void xs_desc_add_va(struct xs_va_range *range, struct xs_desc_va_regions *regions, UINT64 va);
 
+/* Only inline buffer SRVs and CBVs depend on a VA lookup in the
+ * watch history. Their first 48 bits hold the guest VA except for
+ * the legacy CBV token, whose address starts in the second word. */
+static inline UINT64 xs_desc_watch_record_va(const UINT32 *dw)
+{
+    if (dw[0] == XS_DESC_CBV_MAGIC && !xs_is_buffer_srv(dw))
+        return xs_decode_cbv(dw).BufferLocation;
+    return dw[0] | ((UINT64)(dw[1] & 0xffffu) << 32);
+}
+
+static inline void xs_desc_watch_map_slot(struct xs_desc_watch_page *page, UINT32 slot, UINT64 va)
+{
+    UINT32 word = slot / 64;
+    UINT64 bit = 1ull << (slot % 64);
+
+    /* Retain a VA dependency only when the captured record is sufficient
+     * to revalidate it without walking the descriptor heap again. */
+    if (xs_desc_watch_record_va(page->records[slot]) != va)
+    {
+        page->accepted[word] &= ~bit;
+        page->mapped[word] &= ~bit;
+        return;
+    }
+    page->mapped[word] |= bit;
+    xs_desc_add_va(&page->va_range, &page->va_regions, va);
+}
+
 static inline bool xs_desc_watch_accept_created(void)
 {
     static int enabled = -1;
@@ -2557,11 +2584,7 @@ static inline void xs_desc_note_synced_watch_slot_locked(struct xs_device *dev, 
     bit = 1ull << (slot % 64);
     memcpy(page->records[slot], dw, sizeof(page->records[0]));
     page->accepted[word] |= bit;
-    if (mapped)
-    {
-        page->mapped[word] |= bit;
-        xs_desc_add_va(&page->va_range, &page->va_regions, de->gpu_va);
-    }
+    if (mapped) xs_desc_watch_map_slot(page, slot, de->gpu_va);
     else page->mapped[word] &= ~bit;
 }
 
@@ -4642,8 +4665,8 @@ static UINT32 xs_desc_watch_host_page(struct xs_desc_heap *h, UINT32 xpage, bool
 /* Preserve independently backed slots when part of a watched block changes.
  * Read the exact mutations for short histories, or use the conservative
  * per-region stamps once the exact lookup would dominate the scan. */
-static DECLSPEC_NOINLINE bool xs_desc_keep_watch_mappings(struct xs_device *dev, const struct xs_desc_heap *h,
-        struct xs_desc_watch_page *page, UINT32 first, UINT64 current, const UINT64 *diff)
+static DECLSPEC_NOINLINE bool xs_desc_keep_watch_mappings(struct xs_device *dev,
+        struct xs_desc_watch_page *page, UINT64 current, const UINT64 *diff)
 {
     const struct xs_va_history *history = &dev->va_history;
     UINT64 previous = page->va_generation, kept[ARRAY_SIZE(page->mapped)] = {0};
@@ -4675,7 +4698,7 @@ static DECLSPEC_NOINLINE bool xs_desc_keep_watch_mappings(struct xs_device *dev,
         while (mapped)
         {
             UINT32 slot = __builtin_ctzll(mapped), j;
-            UINT64 va = h->entries[first + i * 64 + slot].gpu_va;
+            UINT64 va = xs_desc_watch_record_va(page->records[i * 64 + slot]);
 
             mapped &= mapped - 1;
             if (count)
@@ -4893,7 +4916,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
     else if (!xs_desc_va_unchanged(dev, &page->va_range, &page->va_regions, page->va_generation, generation))
     {
         if (st) __atomic_fetch_add(&st->va_miss, 1, __ATOMIC_RELAXED);
-        if (!xs_desc_keep_watch_mappings(dev, h, page, first, generation, diff))
+        if (!xs_desc_keep_watch_mappings(dev, page, generation, diff))
         {
             if (st) __atomic_fetch_add(&st->va_drop, 1, __ATOMIC_RELAXED);
             for (i = 0; i < ARRAY_SIZE(page->mapped); ++i)
@@ -4957,10 +4980,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
                     memcpy(page->records[slot], records[slot], sizeof(records[0]));
                     page->accepted[w] |= bit;
                     if (state == XS_DESC_WATCH_MAPPED)
-                    {
-                        page->mapped[w] |= bit;
-                        xs_desc_add_va(&page->va_range, &page->va_regions, h->entries[first + slot].gpu_va);
-                    }
+                        xs_desc_watch_map_slot(page, slot, h->entries[first + slot].gpu_va);
                 }
                 else if (st)
                     __atomic_fetch_add(&st->slots_recheck, 1, __ATOMIC_RELAXED);
@@ -5001,10 +5021,7 @@ static void xs_desc_scan_watch_block_locked(struct xs_device *dev, struct xs_des
                     memcpy(page->records[slot], records[i], sizeof(records[0]));
                     page->accepted[word] |= bit;
                     if (state == XS_DESC_WATCH_MAPPED)
-                    {
-                        page->mapped[word] |= bit;
-                        xs_desc_add_va(&page->va_range, &page->va_regions, h->entries[first + slot].gpu_va);
-                    }
+                        xs_desc_watch_map_slot(page, slot, h->entries[first + slot].gpu_va);
                 }
             }
             ++i;

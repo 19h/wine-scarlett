@@ -1151,6 +1151,8 @@ struct xs_device
     ID3D12PipelineState *indirect_batch_pso;
     UINT indirect_batch_source_size;
     ID3D12CommandSignature *mesh_merge_signature;
+    ID3D12CommandSignature *mesh_stride_signatures[64];
+    bool mesh_merge_direct;
     bool compute_batch_enabled;
     bool volatile_buffer_clear;
     HRESULT (CDECL *create_mesh_merge_root)(ID3D12Device *, const D3D12_ROOT_SIGNATURE_DESC *, ID3D12RootSignature **, UINT *);
@@ -1991,7 +1993,9 @@ struct xs_cmd_list
         UINT32 *count, *records;
         ID3D12PipelineState *pipeline;
         const struct xs_indirect_job_table *job;
-        UINT first_slot, draws;
+        struct xs_indirect_source source;
+        ID3D12CommandSignature *signature;
+        UINT first_slot, draws, spacing;
         UINT64 token;
     } mesh_merge;
     UINT64                       mesh_merge_tables;

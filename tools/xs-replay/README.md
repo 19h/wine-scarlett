@@ -198,6 +198,20 @@ addresses fall back to ordinary execution. For texel roots with
 texel pipeline if the extra descriptors fit. Ordinary indirect execution
 remains available during compilation.
 
+Use `XS_EI_MERGE=2 XS_INDIRECT_CLAMP=0 VKD3D_CONFIG=mesh_batch_addresses`
+to group single mesh draws directly from one argument buffer. The second
+offset sets the stride (12 to 252 bytes in multiples of four). A changed
+stride, a different source, an ordering boundary or a full batch ends the
+run. The allocator keeps the source alive for replay. This mode requires
+the address layout and uses ordinary draws if an address cannot be resolved.
+It does not validate or clamp GPU-generated arguments. Enabling the clamp
+selects the counted path instead. Both modes are off by default.
+
+Run `--guest-strides` in direct mode to check gaps, repeated offsets and
+backward steps with changing argument contents across three submissions.
+`--guest-two-sources` alternates buffers and drops the caller's reference
+before replay. `--guest-wide` exercises the 256-record boundary.
+
 Run the guest fixture with the shader pair from `--address-guest-records`
 and the ordinary pair from `--ordinary` for texel roots or `--ordinary-ssbo`
 for SSBO roots. The latter translator mode checks that a writable buffer,

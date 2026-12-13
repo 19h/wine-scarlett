@@ -262,11 +262,13 @@ int main(int argc, char **argv)
     const D3D12_ROOT_PARAMETER params[] = {{.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV},
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants = {0, 0, 2}},
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {1, &range}}};
+    static const UINT indices[] = {0, 1, 3, 5, 7, 2, 2, 4, 6, 9, 10};
+    const bool irregular = argc == 6 && !strcmp(argv[3], "--guest-strides");
     const bool two_sources = argc == 6 && !strcmp(argv[3], "--guest-two-sources");
     const bool wide = two_sources || (argc == 6 && !strcmp(argv[3], "--guest-wide"));
     const bool unique = argc == 6 && !strcmp(argv[3], "--guest-unique-views");
-    const bool full = wide || unique || (argc == 6 && !strcmp(argv[3], "--guest-full"));
-    const unsigned full_draws = wide ? 257 : 65;
+    const bool full = irregular || wide || unique || (argc == 6 && !strcmp(argv[3], "--guest-full"));
+    const unsigned full_draws = irregular ? ARRAY_SIZE(indices) : wide ? 257 : 65;
     const bool paged_split = argc == 6 && !strcmp(argv[3], "--guest-paged-table-split");
     const bool paged = paged_split || (argc == 6 && !strcmp(argv[3], "--guest-paged-table"));
     const bool table = paged || (argc == 6 && !strcmp(argv[3], "--guest-table"));
@@ -683,7 +685,7 @@ int main(int argc, char **argv)
             bool sparse_draw = sparse_mix && i && i < draws - 1;
             unsigned colour = full ? (i == full_draws - 1 ? 2 : i == full_draws - 2 ? 1 : 0)
                     : sparse_mix ? sparse_draw : (i & 1);
-            unsigned arg = time_guest ? i % WINE_D3D12_MESH_BATCH_VIEW_COUNT : i;
+            unsigned arg = time_guest ? i % WINE_D3D12_MESH_BATCH_VIEW_COUNT : irregular ? indices[i] : i;
 
             if (time_guest && i == warmup) QueryPerformanceCounter(&start);
             if (split && i) METHOD(guest_list, 22, set_scissor_fn)(guest_list, 1, &half);
@@ -750,14 +752,22 @@ int main(int argc, char **argv)
             }
             return 0;
         }
-        printf("Scarlett recorded %u counted draws and %u appends\n", guest_list->mesh_merge_runs, guest_list->mesh_merge_appended);
+        printf("Scarlett recorded %u %s draws and %u appends\n", guest_list->mesh_merge_runs,
+                scarlett->mesh_merge_direct ? "direct" : "counted", guest_list->mesh_merge_appended);
         if (sparse_mix)
         {
             EXPECT(guest_list->mesh_merge_runs == (sparse_control ? 2 : 3));
             EXPECT(guest_list->mesh_merge_appended == (sparse_control ? 0 : SPARSE_MESH_DRAWS - 3));
         }
+        else if (irregular)
+        {
+            /* 0,1 | 3,5,7 | 2 | 2,4,6 | 9,10. The guest signature's stride is 12. */
+            EXPECT(scarlett->mesh_merge_direct && guest_list->mesh_merge_runs == 5);
+            EXPECT(guest_list->mesh_merge_appended == full_draws - 5);
+        }
         else if (two_sources)
         {
+            if (scarlett->mesh_merge_direct) EXPECT(guest_list->mesh_merge_runs == full_draws);
             EXPECT(guest_list->mesh_merge_runs >= full_groups);
             EXPECT(guest_list->mesh_merge_runs + guest_list->mesh_merge_appended == full_draws);
         }
@@ -770,7 +780,8 @@ int main(int argc, char **argv)
         if (wide) printf("%ld clamp passes served %u counted mesh draws\n", scarlett->ei_clamped[3], full_draws);
         if (reject_address) EXPECT(!guest_list->mesh_merge.count && !guest_list->gfx_roots_clobbered);
         else if (!control) EXPECT((published_count = guest_list->mesh_merge.count));
-        last_count = full ? (full_draws - 1) % limit + 1 : split || rate_boundary || reject_address || sparse_mix ? 1 : 2;
+        last_count = irregular ? 2 : full ? (full_draws - 1) % limit + 1
+                : split || rate_boundary || reject_address || sparse_mix ? 1 : 2;
         if (two_sources)
         {
             /* The second source may start a new clamp table at any draw.
@@ -794,13 +805,24 @@ int main(int argc, char **argv)
             EXPECT(!guest_list->mesh_merge.count && !guest_list->gfx_roots_clobbered);
             if (paged) EXPECT(guest_heap->ring_pt[XS_DESC_RING_PAGE0 + 2] != XS_DESC_RING_PAGE0 + 2);
         }
-        transition.Transition.pResource = guest_list->indirect_scratch;
-        transition.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        transition.Transition.StateBefore = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
-        ID3D12GraphicsCommandList6_ResourceBarrier(list, 1, &transition);
-        guest_list->indirect_scratch_state = transition.Transition.StateAfter;
-        ID3D12GraphicsCommandList6_CopyBufferRegion(list, readback, 512, guest_list->indirect_scratch, 0, 64);
-        transition.Transition.Subresource = 0;
+        if (scarlett->mesh_merge_direct)
+        {
+            typedef UINT32 (WINAPI *barrier_fn)(void *, UINT, const D3D12_RESOURCE_BARRIER *);
+
+            /* End the guest run before using the underlying host list for readback. */
+            METHOD(guest_list, 26, barrier_fn)(guest_list, 0, NULL);
+            EXPECT(!guest_list->mesh_merge.count && !guest_list->indirect_scratch && !scarlett->ei_clamped[3]);
+        }
+        else
+        {
+            transition.Transition.pResource = guest_list->indirect_scratch;
+            transition.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            transition.Transition.StateBefore = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+            ID3D12GraphicsCommandList6_ResourceBarrier(list, 1, &transition);
+            guest_list->indirect_scratch_state = transition.Transition.StateAfter;
+            ID3D12GraphicsCommandList6_CopyBufferRegion(list, readback, 512, guest_list->indirect_scratch, 0, 64);
+            transition.Transition.Subresource = 0;
+        }
         transition.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
     }
     else
@@ -873,7 +895,8 @@ int main(int argc, char **argv)
         EXPECT(WaitForSingleObject(event, 5000) == WAIT_OBJECT_0);
         CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&words));
         printf("Mesh submission %u yielded %#x and %#x\n", i + 1, words[0], words[3]);
-        if (guest && !two_sources) EXPECT(words[128] == 1 && words[129] == 1 && words[130] == 1
+        if (guest && !scarlett->mesh_merge_direct && !two_sources)
+            EXPECT(words[128] == 1 && words[129] == 1 && words[130] == 1
                 && words[136] == (sparse_mix || (!i && !full)));
         EXPECT(words[0] == colours[0] && words[3] == right);
         if (guest) EXPECT(words[64] == colours[0] && words[67] == (table ? colours[2] : split ? 0 : right));

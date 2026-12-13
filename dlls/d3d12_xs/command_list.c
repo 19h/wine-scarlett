@@ -6397,14 +6397,40 @@ static void xs_cl_begin_cull_job(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
                 cl->ckpt_serial, entry->res->xbox_va, records);
 }
 
+/* UPLOAD memory can be write-combined. Validate each snapshot in cached
+ * memory, then stream it to the upload without reading the mapping back.
+ * The caller keeps the copy disabled until all records have passed. */
+static bool xs_upload_repeated_records(BYTE *dst, const BYTE *src, UINT count, const UINT32 pattern[4])
+{
+    UINT32 block[256][4];
+    SIZE_T read;
+
+    while (count)
+    {
+        UINT records = min(count, ARRAY_SIZE(block));
+        UINT bytes = records * sizeof(block[0]);
+
+        if (!ReadProcessMemory(GetCurrentProcess(), src, block, bytes, &read) || read != bytes)
+            return false;
+        /* Equal adjacent records and a matching first record prove the whole block. */
+        if (memcmp(block[0], pattern, sizeof(block[0]))
+                || memcmp(block, block + 1, bytes - sizeof(block[0])))
+            return false;
+        memcpy(dst, block, bytes);
+        dst += bytes;
+        src += bytes;
+        count -= records;
+    }
+    return true;
+}
+
 static void xs_cl_publish_cull_records(struct xs_cmd_list *cl, bool pack)
 {
     const struct xs_desc_heap *heap = cl->cmp_tbl_heap[0];
     const struct xs_desc_entry *lookup, *output;
     const UINT32 pattern[4] = {0, 1, 1, 0};
-    UINT32 i, n = cl->cull_record_count, size = 16 * n, index = cl->cmp_tbl_idx[0];
+    UINT32 n = cl->cull_record_count, size = 16 * n, index = cl->cmp_tbl_idx[0];
     struct xs_resource *res;
-    SIZE_T read;
     UINT64 off;
     BYTE *data;
 
@@ -6423,10 +6449,7 @@ static void xs_cl_publish_cull_records(struct xs_cmd_list *cl, bool pack)
     off = output->gpu_va - res->xbox_va;
     if (off > res->desc.Width || size > res->desc.Width - off) return;
     data = (BYTE *)cl->cull_upload + VKD3D_DEFERRED_COPY_HEADER_SIZE;
-    if (!ReadProcessMemory(GetCurrentProcess(), (BYTE *)res->cpu_ptr + off, data, size, &read)
-            || read != size) return;
-    for (i = 0; i < size; i += sizeof(pattern))
-        if (memcmp(data + i, pattern, sizeof(pattern))) return;
+    if (!xs_upload_repeated_records(data, (BYTE *)res->cpu_ptr + off, n, pattern)) return;
     if (cl->cull_compute_copy)
     {
         UINT32 header[2];

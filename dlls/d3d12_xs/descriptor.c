@@ -187,9 +187,9 @@ static inline void xs_desc_track_sweep_slot(struct xs_desc_heap *h, UINT32 idx)
             if (entry->res)
             {
                 __atomic_fetch_add(&entry->res->raw_use_generation, 1, __ATOMIC_RELEASE);
-                if (__atomic_load_n(&entry->res->raw_deferred_remap, __ATOMIC_ACQUIRE)
-                        || __atomic_load_n(&entry->res->raw_deferred_dirty, __ATOMIC_ACQUIRE))
-                    xs_raw_replay_deferred_dirty(h->dev, entry->res);
+                /* Page population can make an idle copy visible without a cache lookup. */
+                if (__atomic_load_n(&entry->res->raw_zero_sweeps, __ATOMIC_ACQUIRE))
+                    xs_raw_reactivate(h->dev, entry->res);
             }
         }
         else if (__atomic_load_n(word, __ATOMIC_RELAXED) & bit)

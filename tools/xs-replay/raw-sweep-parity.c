@@ -1,5 +1,6 @@
 /* Run with the candidate DLLs beside this executable. This fixture uses zero-plane presents. */
 #include "d3d12_xs_private.h"
+#include "wine/gameos_memory.h"
 
 #include <stdio.h>
 
@@ -668,6 +669,7 @@ int main(void)
     const BOOL dense = !!getenv("XS_TEST_SWEEP_DENSE");
     const BOOL uav = !!getenv("XS_TEST_UAV");
     const BOOL publication = !!getenv("XS_TEST_RAW_PUBLICATION");
+    const BOOL reactivate = !!getenv("XS_TEST_RAW_REACTIVATE");
     const BOOL async = !getenv("XS_RAW_SWEEP_ASYNC") || strcmp(getenv("XS_RAW_SWEEP_ASYNC"), "0");
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, XS_DESC_HEAP_HOST_MAX,
@@ -744,7 +746,7 @@ int main(void)
     first_memory = VirtualAlloc(NULL, BACKING_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     second_memory = VirtualAlloc(NULL, alias ? 4 * BACKING_BYTES : BACKING_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     EXPECT(first_memory && second_memory);
-    if (publication) memset(first_memory, 0x5a, TEXTURE_BYTES);
+    if (publication || reactivate) memset(first_memory, 0x5a, TEXTURE_BYTES);
     for (i = 0; i < TEXTURE_BYTES; ++i)
         ((BYTE *)second_memory)[i] = (BYTE)(i * 13 + (i >> 8));
     tex.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -866,6 +868,45 @@ int main(void)
     EXPECT(heap->ring_pt[XS_DESC_RING_PAGE0 + XS_DESC_POOL_PAGES]);
     printf("Evicted a real descriptor page after submit epoch %llu\n", (unsigned long long)device->submit_epoch);
 
+    if (reactivate)
+    {
+        const BOOL deferred = !!getenv("XS_TEST_RAW_DEFERRED");
+        LONG (WINAPI *notify)(ULONG, void *, ULONG, void *, ULONG) =
+                (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
+        D3D12_CPU_DESCRIPTOR_HANDLE dst = ring_descriptor(heap, 0);
+        UINT64 notice[] = {(UINT_PTR)first_memory, TEXTURE_BYTES, 0};
+        struct xs_desc_entry *entry = &heap->entries[XS_DESC_STATIC_END];
+        UINT64 generation = first->raw_use_generation;
+
+        EXPECT(notify && !alias && !uav && !publication);
+        if (sweep(device, queue, async)) return 3;
+        EXPECT(entry->res == first && first->raw_zero_sweeps && !first->raw_deferred_dirty);
+        if (deferred)
+        {
+            memset(first_memory, 0x3c, TEXTURE_BYTES);
+            EXPECT(!notify(GAMEOS_NOTIFY_STORAGE_WRITE, notice, sizeof(notice), NULL, 0));
+            CHECK(present(queue));
+            EXPECT(first->raw_zero_sweeps && first->raw_deferred_dirty);
+        }
+
+        /* Populate the page through a neighbour. Explicitly recreating
+         * the first view here would wake its copy through the VA cache. */
+        dst.ptr += heap->xbox_inc;
+        METHOD(device, 70, srv_fn)(device, &tex, &srv_desc, dst);
+        EXPECT(heap->ring_pt[XS_DESC_STATIC_PAGES]);
+        if (read_texture(dll, first, queue, allocator, fence, finished, ++fence_value)) return 7;
+        EXPECT(entry->res == first && first->raw_use_generation > generation);
+        memset(first_memory, 0xa5, TEXTURE_BYTES);
+        EXPECT(!notify(GAMEOS_NOTIFY_STORAGE_WRITE, notice, sizeof(notice), NULL, 0));
+        CHECK(present(queue));
+        if (read_texture(dll, first, queue, allocator, fence, finished, ++fence_value)) return 8;
+        EXPECT(!first->raw_zero_sweeps && !first->raw_deferred_dirty);
+        if (check_index) EXPECT(!check_sweep_index(device));
+        printf("Matched %u bytes on page reactivation and after storage write (async=%u, deferred=%u)\n",
+                (unsigned int)TEXTURE_BYTES, async, deferred);
+        goto done;
+    }
+
     for (i = 0; i < 3; ++i)
         if (sweep(device, queue, async)) return 3;
     EXPECT(!heap->entries[XS_DESC_STATIC_END].res);
@@ -918,6 +959,7 @@ int main(void)
             async, uav);
     printf("Matched %u GPU-readback bytes before and after the eviction\n", (unsigned int)TEXTURE_BYTES);
 
+done:
     ID3D12Fence_Release(fence);
     IUnknown_Release((IUnknown *)heap);
     if (ordinary) IUnknown_Release((IUnknown *)ordinary);

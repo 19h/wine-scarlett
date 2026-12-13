@@ -658,7 +658,8 @@ static int snapshot_pressure(HMODULE dll, struct xs_cmd_list *list, serialize_fn
     return 0;
 }
 
-static int read_mirror_ranges(HMODULE dll, struct xs_cmd_list *list, const struct xs_desc_entry *entries, UINT32 count)
+static int read_mirror_ranges(HMODULE dll, struct xs_cmd_list *list, const struct xs_desc_entry *entries,
+        UINT32 count, UINT32 references)
 {
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {D3D12_COMMAND_LIST_TYPE_DIRECT};
     const D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
@@ -672,7 +673,7 @@ static int read_mirror_ranges(HMODULE dll, struct xs_cmd_list *list, const struc
     UINT32 *values, i;
     HANDLE done = CreateEventW(NULL, FALSE, FALSE, NULL);
 
-    EXPECT(done && list->sref_count == count);
+    EXPECT(done);
     CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
     CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
     CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &heap, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -684,14 +685,54 @@ static int read_mirror_ranges(HMODULE dll, struct xs_cmd_list *list, const struc
     for (i = 0; i < count; ++i) *(UINT32 *)(UINT_PTR)entries[i].gpu_va = 0x515a0000 + i;
     if (submit_descriptor_list(queue, list, fence, done, 1)) return 2;
     CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&values));
-    for (i = 0; i < count; ++i) EXPECT(values[i] == 0x515a0000 + i);
+    for (i = 0; i < count; ++i)
+    {
+        if (values[i] != 0x515a0000 + i)
+            fprintf(stderr, "Mirror %u after Close returned %#x, expected %#x\n", i, values[i], 0x515a0000 + i);
+        EXPECT(values[i] == 0x515a0000 + i);
+    }
     ID3D12Resource_Unmap(readback, 0, NULL);
     ID3D12Resource_Release(readback);
     ID3D12Fence_Release(fence);
     IUnknown_Release((IUnknown *)queue);
     CloseHandle(done);
     printf("%u mirror ranges refreshed after Close and matched fenced readback\n", count);
+    EXPECT(list->sref_count == references);
     return 0;
+}
+
+static int check_mirror_density(HMODULE dll, struct xs_cmd_list *list, struct xs_desc_heap *heap,
+        D3D12_GPU_DESCRIPTOR_HANDLE table)
+{
+    /* A 512 MiB ring can hold almost two million 256-byte slots. Keep
+     * one recording live across the old one-million-entry limit. */
+    enum { BOUNDARY = 1u << 20, COUNT = BOUNDARY + SLOTS };
+    static const UINT indices[] = {0, BOUNDARY - 2, BOUNDARY - 1, COUNT - 1};
+    struct xs_desc_entry saved[ARRAYSIZE(indices)];
+    struct xs_device *device = list->dev;
+    BYTE *data;
+    UINT i, j;
+    int ret;
+
+    EXPECT((data = VirtualAlloc(NULL, COUNT * RECORD, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    for (i = 0; i < COUNT; i += SLOTS)
+    {
+        for (j = 0; j < SLOTS; ++j)
+            write_srv(heap, j, (UINT_PTR)(data + (i + j) * RECORD), RECORD);
+        bind_and_consume(list, 0, table);
+        for (j = 0; j < ARRAYSIZE(indices); ++j)
+        {
+            if (indices[j] < i || indices[j] >= i + SLOTS) continue;
+            saved[j] = heap->entries[indices[j] - i];
+            EXPECT(saved[j].gpu_va == (UINT_PTR)(data + indices[j] * RECORD));
+            EXPECT(saved[j].staged_host_va - device->transient_gpu_va < device->transient_size);
+        }
+    }
+    printf("Dense mirrors %u recorded, %u references, %u committed entries\n",
+            COUNT, list->sref_count, device->stage_ent_commit);
+    ret = read_mirror_ranges(dll, list, saved, ARRAYSIZE(indices), COUNT);
+    VirtualFree(data, 0, MEM_RELEASE);
+    return ret;
 }
 
 static int check_mirror_spills(struct xs_cmd_list *list, struct xs_desc_heap *heap,
@@ -755,7 +796,6 @@ static int check_submit_layout(HMODULE dll, struct xs_cmd_list *list, struct xs_
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
             .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     struct xs_device *device = list->dev;
-    set_table_fn set_table = METHOD(list, 35, set_table_fn);
     struct xs_cmd_list *lists[SUBMIT_MIRRORS / SUBMIT_LIST_MIRRORS];
     struct xs_cmd_list *ordered[ARRAYSIZE(lists)];
     const UINT32 list_count = split ? ARRAYSIZE(lists) : 1;
@@ -799,11 +839,11 @@ static int check_submit_layout(HMODULE dll, struct xs_cmd_list *list, struct xs_
         {
             D3D12_GPU_DESCRIPTOR_HANDLE table = {(UINT_PTR)heap->shadow_cpu + (SIZE_T)i * heap->xbox_inc};
 
-            set_table(lists[l], 0, table);
+            bind_and_consume(lists[l], 0, table);
             if (overlap)
             {
                 table.ptr -= overlap * heap->xbox_inc;
-                set_table(lists[l], 0, table);
+                bind_and_consume(lists[l], 0, table);
             }
         }
         EXPECT(lists[l]->sref_count == mirrors_per_list + overlap);
@@ -1201,6 +1241,7 @@ int main(int argc, char **argv)
     const bool scratch = scratch_paged || (argc == 2 && !strcmp(argv[1], "--scratch-inline"));
     const bool snapshot_fence = argc == 2 && !strcmp(argv[1], "--snapshot-fence");
     const bool mirror_spills = argc == 2 && !strcmp(argv[1], "--mirror-spills");
+    const bool mirror_density = argc == 2 && !strcmp(argv[1], "--mirror-density");
     const bool snapshots = snapshot_fence || (argc == 2 && !strcmp(argv[1], "--snapshot-pressure"));
     const bool live_contended = argc == 2 && !strcmp(argv[1], "--contended-live");
     const bool mirror_contended = argc == 2 && !strcmp(argv[1], "--contended-mirrors");
@@ -1296,7 +1337,7 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "--read-layout-pair")) return read_layout_pair(false);
     if (argc == 2 && !strcmp(argv[1], "--read-layout-write-timing")) return read_layout_pair(true);
     EXPECT((argc == 1 || scratch || benchmark || contended || paged || layout_boundary || sparse_tables
-            || submit_layout || snapshots || mirror_spills)
+            || submit_layout || snapshots || mirror_spills || mirror_density)
             && dll && QueryPerformanceFrequency(&frequency));
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
@@ -1318,6 +1359,8 @@ int main(int argc, char **argv)
     set_table = bind_and_consume;
     table.ptr = (UINT_PTR)(heap->shadow_cpu + (SIZE_T)base * heap->xbox_inc);
     next_table.ptr = table.ptr + slots * heap->xbox_inc;
+
+    if (mirror_density) return check_mirror_density(dll, list, heap, table);
 
     if (submit_layout)
     {
@@ -1456,7 +1499,7 @@ int main(int argc, char **argv)
         METHOD(list, 32, set_heaps_fn)(list, 1, (void *const *)&heap);
         METHOD(list, 33, set_root_fn)(list, root);
         set_table(list, 0, table);
-        if (read_mirror_ranges(dll, list, entries, mirror_ranges)) return 2;
+        if (read_mirror_ranges(dll, list, entries, mirror_ranges, mirror_ranges)) return 2;
 
         /* A protection change invalidates the view. A wrap around pinned
          * pages must preserve both the address and the original note. */
@@ -1549,7 +1592,7 @@ int main(int argc, char **argv)
             EXPECT(entries[distant_start].staged_host_va == other_region->host_va + 64 * distant_start);
             puts("both root table backings followed replacement and removal");
         }
-        if (va_gap_mirror && read_mirror_ranges(dll, list, entries, 1)) return 2;
+        if (va_gap_mirror && read_mirror_ranges(dll, list, entries, 1, 1)) return 2;
     }
     else if (benchmark)
     {

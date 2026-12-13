@@ -1373,26 +1373,6 @@ static UINT32 xs_stage_find_locked(struct xs_device *dev, UINT64 key_va, const B
     return 0;
 }
 
-static void xs_stage_grow_hash_locked(struct xs_device *dev, UINT32 bits)
-{
-    UINT32 *heads, e;
-
-    if (!(heads = VirtualAlloc(NULL, sizeof(*heads) << bits, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))) return;
-    /* Growth runs only when the free list is empty. Keep the entries
-     * and their quarter links in place for recorded command lists. */
-    for (e = 1; e < dev->stage_ent_count; ++e)
-    {
-        struct xs_stage_ent *s = &dev->stage_ents[e];
-        UINT32 b = xs_stage_bucket(s->key_va, s->size, bits);
-
-        s->hash_next = heads[b];
-        heads[b] = e;
-    }
-    VirtualFree(dev->stage_heads, 0, MEM_RELEASE);
-    dev->stage_heads = heads;
-    dev->stage_hash_bits = bits;
-}
-
 /* dev->stage_lock held. Returns 0 when no entry can be had. */
 static UINT32 xs_stage_insert_locked(struct xs_device *dev, UINT64 key_va, const BYTE *src, UINT32 size,
         UINT64 ring_off, UINT32 quarter, UINT32 q_gen)
@@ -1402,10 +1382,16 @@ static UINT32 xs_stage_insert_locked(struct xs_device *dev, UINT64 key_va, const
 
     if (!dev->stage_ents)
     {
-        UINT32 *heads = VirtualAlloc(NULL, sizeof(UINT32) << XS_STAGE_HASH_INITIAL_BITS, MEM_RESERVE | MEM_COMMIT,
-                PAGE_READWRITE);
-        struct xs_stage_ent *ents = VirtualAlloc(NULL, (SIZE_T)XS_STAGE_MAX_ENTS * sizeof(*ents), MEM_RESERVE,
-                PAGE_READWRITE);
+        UINT32 bits = XS_STAGE_MIN_BITS, *heads;
+        struct xs_stage_ent *ents;
+
+        /* Reserve one entry per minimum-sized ring allocation, plus the
+         * null index. Round up for spills and retain the old minimum for
+         * small rings. Fix the bucket count here so a busy recording
+         * never needs to rehash the live mirrors under stage_lock. */
+        while ((1ull << bits) <= dev->transient_size / XS_STAGE_ALIGNMENT) ++bits;
+        heads = VirtualAlloc(NULL, sizeof(*heads) << bits, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        ents = VirtualAlloc(NULL, sizeof(*ents) << bits, MEM_RESERVE, PAGE_READWRITE);
         if (!heads || !ents)
         {
             if (heads) VirtualFree(heads, 0, MEM_RELEASE);
@@ -1413,7 +1399,7 @@ static UINT32 xs_stage_insert_locked(struct xs_device *dev, UINT64 key_va, const
             return 0;
         }
         dev->stage_heads = heads;
-        dev->stage_hash_bits = XS_STAGE_HASH_INITIAL_BITS;
+        dev->stage_hash_bits = bits;
         dev->stage_ents = ents;
         dev->stage_ent_count = 1; /* index 0 ends the chains */
         dev->stage_ent_commit = 0;
@@ -1423,10 +1409,7 @@ static UINT32 xs_stage_insert_locked(struct xs_device *dev, UINT64 key_va, const
         dev->stage_free = dev->stage_ents[e].hash_next;
     else
     {
-        if (dev->stage_ent_count >= XS_STAGE_MAX_ENTS) return 0;
-        if (!(dev->stage_ent_count & (dev->stage_ent_count - 1))
-                && dev->stage_ent_count >= (1u << (dev->stage_hash_bits - 1)))
-            xs_stage_grow_hash_locked(dev, __builtin_ctz(dev->stage_ent_count) + 2);
+        if (dev->stage_ent_count >= (1u << dev->stage_hash_bits)) return 0;
         if (dev->stage_ent_count >= dev->stage_ent_commit)
         {
             if (!VirtualAlloc(dev->stage_ents + dev->stage_ent_commit, 4096 * sizeof(*dev->stage_ents),
@@ -2714,7 +2697,8 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
                 s_stage_unlock = !(env && env[0] == '0' && !env[1]);
             }
             /* The allocation can drop the lock while it waits for a writer. */
-            if (!transient_alloc_locked(dev, ((UINT64)size + 255ull) & ~255ull, &dst_off, &q, &q_gen))
+            if (!transient_alloc_locked(dev, ((UINT64)size + XS_STAGE_ALIGNMENT - 1) & ~(XS_STAGE_ALIGNMENT - 1),
+                    &dst_off, &q, &q_gen))
             {
                 /* The wait in the ring allocator can admit a concurrent
                  * creation of the same view. Recheck before taking storage. */

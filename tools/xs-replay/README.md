@@ -342,6 +342,13 @@ and force 64 multi-page views into separate overflow buffers. The test
 interleaves them with native SRVs and checks that rebinding in reverse order
 preserves each backing address and view extent.
 
+Run `xs-native-srv-parity.exe --mirror-density` with a 512 MiB or larger
+transient ring. The test records 1,048,704 distinct 16-byte views on one
+list, then changes four guest words after Close. It checks the reference
+count and reads back the first and last views and the two views on either
+side of the former tracking limit. A full tracking table could previously
+leave a view with its initial bytes even when the ring had space.
+
 ## Raw resource sweep under memory pressure
 
 For descriptor page reactivation, build `raw-sweep-parity.c` with the matching

@@ -315,6 +315,17 @@ case spans two guest pages. Explicit resource views, non-default swizzles,
 out-of-range views and typed formats must retain their host descriptors.
 Run `--paged` separately to exercise host page eviction and republication.
 
+Run `--scratch-rebind` with the default lockless check to exercise a short
+paged table. Switching between a 20-byte raw view and five four-byte
+records at the same address must update the shader-visible record count.
+Use `XS_DESC_LOCKLESS_SYNC=0` for the locked control.
+
+Set `XS_DEFER_PEND_FLUSH=0` for `--paged-pending`, `--paged-victims`,
+`--paged-pending-clean`, `--paged-pending-sparse` and `--paged-pending-dense`.
+These cases drain newly mapped pages at bind time. The last three also
+check that replacing a raw view with a four-byte stride at the same
+address and record count quadruples the byte range.
+
 ## Transient upload lifetime
 
 Run `xs-native-srv-parity.exe --snapshot-pressure` and

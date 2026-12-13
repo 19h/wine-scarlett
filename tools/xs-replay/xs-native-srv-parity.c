@@ -75,6 +75,13 @@ static void write_srv(struct xs_desc_heap *heap, UINT32 slot, UINT64 va, UINT32 
     memcpy(heap->shadow_cpu + (SIZE_T)slot * heap->xbox_inc, view, sizeof(view));
 }
 
+static void write_structured_srv(struct xs_desc_heap *heap, UINT32 slot, UINT64 va, UINT32 stride, UINT32 records)
+{
+    UINT32 view[] = {(UINT32)va, (va >> 32) | (stride << 16), records, 0x11014fac};
+
+    memcpy(heap->shadow_cpu + (SIZE_T)slot * heap->xbox_inc, view, sizeof(view));
+}
+
 static UINT32 oldest_pool_page(const struct xs_desc_heap *heap, UINT32 frame, UINT64 safe_epoch)
 {
     UINT32 i, best = ~0u, best_age = 0;
@@ -84,7 +91,8 @@ static UINT32 oldest_pool_page(const struct xs_desc_heap *heap, UINT32 frame, UI
         UINT32 pool = (heap->pool_cursor + i) % XS_DESC_POOL_PAGES;
         UINT32 age = frame - heap->pool_touch[pool];
 
-        if (age >= 3 && age > best_age && heap->pool_touch_epoch[pool] < safe_epoch)
+        if (heap->pool_owner[pool] > XS_DESC_STATIC_PAGES && age >= 5
+                && age > best_age && heap->pool_touch_epoch[pool] < safe_epoch)
         {
             best_age = age;
             best = pool;
@@ -99,7 +107,7 @@ static int pending_reuse(struct xs_cmd_list *list, struct xs_desc_heap *heap, st
     enum { REPLACEMENTS = 128 };
     struct xs_device *device = heap->dev;
     copy_fn copy = METHOD(device, 24, copy_fn);
-    set_table_fn set_table = METHOD(list, 35, set_table_fn);
+    set_table_fn set_table = bind_and_consume;
     const UINT32 first = base >> XS_DESC_PAGE_SHIFT, last = (base + slots - 1) >> XS_DESC_PAGE_SHIFT;
     const UINT32 newer = first + XS_DESC_POOL_PAGES;
     const D3D12_CPU_DESCRIPTOR_HANDLE src = {(UINT_PTR)heap->shadow_cpu};
@@ -122,11 +130,12 @@ static int pending_reuse(struct xs_cmd_list *list, struct xs_desc_heap *heap, st
 
         /* Exhaust the small oldest group, then admit the youngest group
          * only when the safe epoch advances during replacements. */
-        if (check_victims && page == last + 8) ++device->dbg_present_count;
-        if (check_victims && page == last + 72)
+        if (check_victims && page == XS_DESC_STATIC_PAGES + 8) ++device->dbg_present_count;
+        if (check_victims && page == XS_DESC_STATIC_PAGES + 72)
         {
             ++device->dbg_present_count;
-            ++device->submit_epoch;
+            /* Recording stamps the next epoch. A victim must predate the safe epoch. */
+            device->submit_epoch += 2;
         }
         copy(device, 1, dst, source, heap->desc.Type);
         if (sparse)
@@ -143,8 +152,16 @@ static int pending_reuse(struct xs_cmd_list *list, struct xs_desc_heap *heap, st
     EXPECT(QueryPerformanceFrequency(&frequency));
     if (clean)
     {
-        slot = (newer - 1) << XS_DESC_PAGE_SHIFT;
+        D3D12_CPU_DESCRIPTOR_HANDLE raw = {src.ptr + (SIZE_T)base * heap->xbox_inc}, dst;
+
+        /* Reserve two slots distinct from the sparse page probes. Keep
+         * the record count but change the stride before the page drains. */
+        slot = ((newer - 1) << XS_DESC_PAGE_SHIFT) + 1;
         write_srv(heap, slot, res->xbox_va + RECORD, RECORD);
+        dst.ptr = src.ptr + (SIZE_T)(slot + 1) * heap->xbox_inc;
+        copy(device, 1, dst, raw, heap->desc.Type);
+        EXPECT(heap->entries[slot + 1].staged_host_sz == RECORD && !heap->entries[slot + 1].srv_stride);
+        write_structured_srv(heap, slot + 1, res->xbox_va, 4, RECORD);
         table.ptr = src.ptr + (SIZE_T)base * heap->xbox_inc;
         QueryPerformanceCounter(&before);
         set_table(list, 0, table);
@@ -152,6 +169,7 @@ static int pending_reuse(struct xs_cmd_list *list, struct xs_desc_heap *heap, st
         printf("Pending drain without evictions (%s): %.3f ms\n", dense ? "dense bursts" : sparse ? "sparse" : "empty",
                 1000.0 * (after.QuadPart - before.QuadPart) / frequency.QuadPart);
         EXPECT(!heap->pending_count && heap->entries[slot].staged_host_va == res->host_va + RECORD);
+        EXPECT(heap->entries[slot + 1].srv_stride == 4 && heap->entries[slot + 1].staged_host_sz == 4 * RECORD);
         if (sparse)
         {
             for (page = last + 1; page < newer; ++page)
@@ -170,7 +188,7 @@ static int pending_reuse(struct xs_cmd_list *list, struct xs_desc_heap *heap, st
     /* No command lists are in flight. Reuse an old host slot before its
      * queued descriptor population has run. */
     device->dbg_present_count += 64;
-    if (!check_victims) ++device->submit_epoch;
+    if (!check_victims) device->submit_epoch += 2;
     for (page = newer; page < newer + REPLACEMENTS; ++page)
     {
         D3D12_CPU_DESCRIPTOR_HANDLE dst = {src.ptr + ((SIZE_T)page << XS_DESC_PAGE_SHIFT) * heap->xbox_inc};
@@ -188,7 +206,7 @@ static int pending_reuse(struct xs_cmd_list *list, struct xs_desc_heap *heap, st
                 recent.ptr = src.ptr + ((SIZE_T)(heap->pool_owner[next] - 1) << XS_DESC_PAGE_SHIFT) * heap->xbox_inc;
                 copy(device, 1, recent, src, heap->desc.Type);
             }
-            if (page == newer + 32) ++device->submit_epoch;
+            if (page == newer + 32) device->submit_epoch += 2;
             if (page == newer + 64) ++device->dbg_present_count;
             pool = oldest_pool_page(heap, device->dbg_present_count, device->submit_epoch);
             EXPECT(pool != ~0u);
@@ -224,7 +242,18 @@ static int pending_reuse(struct xs_cmd_list *list, struct xs_desc_heap *heap, st
     EXPECT(!heap->pending_count && heap->entries[slot].staged_host_va == res->host_va + RECORD);
     EXPECT(!restored);
 
-    /* A later explicit use of an evicted page still rebuilds its view. */
+    /* Queue a batch for the opportunistic drain without touching the
+     * first evicted page. Explicit use must still rebuild its view. */
+    EXPECT(evicted_count > 8);
+    device->submit_epoch += 2;
+    device->dbg_present_count += 64;
+    for (page = evicted_count - 8; page < evicted_count; ++page)
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE dst = {src.ptr + ((SIZE_T)evicted[page] << XS_DESC_PAGE_SHIFT) * heap->xbox_inc};
+
+        copy(device, 1, dst, src, heap->desc.Type);
+    }
+    EXPECT(!heap->ring_pt[evicted[0]]);
     slot = evicted[0] << XS_DESC_PAGE_SHIFT;
     table.ptr = src.ptr + (SIZE_T)slot * heap->xbox_inc;
     set_table(list, 0, table);
@@ -1082,7 +1111,8 @@ static int scratch_views(HMODULE dll, struct xs_cmd_list *list, struct xs_desc_h
     copy_fn copy = METHOD(device, 24, copy_fn);
     D3D12_CPU_DESCRIPTOR_HANDLE src, dst = {table.ptr};
     struct xs_desc_heap *scratch;
-    struct xs_desc_entry *e = heap->entries + (table.ptr - (UINT_PTR)heap->shadow_cpu) / heap->xbox_inc;
+    UINT32 base = (table.ptr - (UINT_PTR)heap->shadow_cpu) / heap->xbox_inc;
+    struct xs_desc_entry *e = heap->entries + base;
     unsigned int i;
 
     CHECK(METHOD(device, 14, heap_fn)(device, &desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&scratch));
@@ -1141,6 +1171,24 @@ static int scratch_views(HMODULE dll, struct xs_cmd_list *list, struct xs_desc_h
     bind_and_consume(list, 0, table);
     for (i = 0; i < 3; ++i)
         EXPECT(e[i].staged_host_va == res->host_va + (i == 2 ? 84 : 12));
+
+    /* A raw view of twenty bytes and five four-byte records bind the
+     * same host range. The shader can still read V# word two directly. */
+    for (i = 0; i < 4; ++i)
+    {
+        UINT32 stride = i & 1 ? 0 : 4;
+        UINT32 records = stride ? 5 : 20;
+        UINT64 va = res->xbox_va + 12;
+
+        if (stride) write_structured_srv(heap, base, va, stride, records);
+        else write_srv(heap, base, va, records);
+        bind_and_consume(list, 0, table);
+        EXPECT(e[0].staged_host_va == res->host_va + 12 && e[0].staged_host_sz == 20);
+        EXPECT(e[0].buffer_records == records && e[0].srv_stride == stride);
+        EXPECT(e[1].buffer_records == 20 && e[2].buffer_records == 5);
+        if (heap->stride_ptr)
+            EXPECT(heap->stride_ptr[XS_DESC_RECORDS_BASE + e[0].staged_host_idx] == records);
+    }
     puts("address-only SRV copies, explicit control, replacement and removal passed");
     return 0;
 }
@@ -1148,7 +1196,8 @@ static int scratch_views(HMODULE dll, struct xs_cmd_list *list, struct xs_desc_h
 int main(int argc, char **argv)
 {
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
-    const bool scratch_paged = argc == 2 && !strcmp(argv[1], "--scratch-inline-paged");
+    const bool rebind = argc == 2 && !strcmp(argv[1], "--scratch-rebind");
+    const bool scratch_paged = rebind || (argc == 2 && !strcmp(argv[1], "--scratch-inline-paged"));
     const bool scratch = scratch_paged || (argc == 2 && !strcmp(argv[1], "--scratch-inline"));
     const bool snapshot_fence = argc == 2 && !strcmp(argv[1], "--snapshot-fence");
     const bool mirror_spills = argc == 2 && !strcmp(argv[1], "--mirror-spills");
@@ -1205,7 +1254,8 @@ int main(int argc, char **argv)
     const UINT32 base = recycle || scratch_paged ? XS_DESC_STATIC_END + (1u << XS_DESC_PAGE_SHIFT) - 1
             : sparse_tables ? XS_DESC_RING_BASE - SLOTS / 2 : paged ? XS_DESC_RING_BASE
             + (((paged_textures && !texture_identity) || paged_submit ? 17u : 1u) << XS_DESC_PAGE_SHIFT) - SLOTS / 2 : 0;
-    const UINT32 slots = submit_split ? SUBMIT_LIST_MIRRORS : paged && !paged_textures && !paged_submit ? XS_DESC_MAX_SYNC_SLOTS
+    const UINT32 slots = rebind ? 3 : submit_split ? SUBMIT_LIST_MIRRORS
+            : paged && !paged_textures && !paged_submit ? XS_DESC_MAX_SYNC_SLOTS
             : mirror_overflow ? SLOTS + 1 : SLOTS;
     const UINT32 mirror_slots = mirror_capacity || mirror_overflow ? slots : 3 * slots / 4;
     const UINT32 distant_start = va_gap_mirror ? 1 : slots / 2;

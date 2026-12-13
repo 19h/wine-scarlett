@@ -7,7 +7,7 @@
  * Append --write-payload to --paged-staged-distinct to refresh distinct mirrors.
  * Pass a byte width and watched page count after --write-payload,
  * --keep-payload or --revoke-payload to vary the distinct-view workload.
- * --paged-history-limit checks descriptor reuse above the base history capacity.
+ * --paged-history-limit checks descriptor reuse across a large dirty range.
  * --paged-history-stream checks the same pages in a single submit.
  * --paged-metadata reads back the GPU stride and record-count tables after
  * sparse and dense edits through the guest heap mapping and concurrent
@@ -1607,6 +1607,7 @@ int main(int argc, char **argv)
     const bool metadata = argc == 2 && !strcmp(argv[1], "--paged-metadata");
     const bool paged = metadata || api_paged || va_churn || va_partial || paged_rewrite || scattered || overflow || staged
             || (argc == 2 && !strcmp(argv[1], "--paged-timing"));
+    const bool evict = paged && !rewrite && !va_churn && !va_partial && !scattered && !metadata && !api_paged;
     const bool timing = rewrite || paged || (argc == 2 && !strcmp(argv[1], "--timing"));
     const bool copy_queue = argc == 2 && (!strcmp(argv[1], "--placed-publish-copy") || !strcmp(argv[1], "--upload-scatter-copy"));
     const bool compute_queue = argc == 2 && (!strcmp(argv[1], "--placed-publish-compute") || !strcmp(argv[1], "--upload-scatter-compute"));
@@ -1643,10 +1644,13 @@ int main(int argc, char **argv)
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {.Type = copy_queue ? D3D12_COMMAND_LIST_TYPE_COPY
             : compute_queue ? D3D12_COMMAND_LIST_TYPE_COMPUTE : D3D12_COMMAND_LIST_TYPE_DIRECT};
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            paged ? XS_DESC_HEAP_HOST_MAX + 1 : api_writes ? API_THREADS * API_SLOTS + (api_copy ? 2 : 0)
+            evict ? XS_DESC_STATIC_END + ((XS_DESC_POOL_PAGES + 1u) << XS_DESC_PAGE_SHIFT)
+                    : paged ? XS_DESC_HEAP_HOST_MAX + 1 : api_writes ? API_THREADS * API_SLOTS + (api_copy ? 2 : 0)
                     : timing ? PAGES * PAGE_SLOTS : 2 * PAGE_SLOTS,
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
-    const unsigned int first_slot = paged ? XS_DESC_RING_BASE + 20 * (1u << XS_DESC_PAGE_SHIFT) : 0;
+    /* Pages below the static boundary are permanently resident once mapped. */
+    const unsigned int first_slot = evict ? XS_DESC_STATIC_END
+            : paged ? XS_DESC_RING_BASE + 20 * (1u << XS_DESC_PAGE_SHIFT) : 0;
     const unsigned int page_count = sized ? strtoul(argv[4], NULL, 0)
             : at_history_limit ? 2304 : overflow ? 640 : timing ? PAGES : 2;
     const unsigned int end_slot = first_slot + page_count * PAGE_SLOTS;
@@ -1672,7 +1676,7 @@ int main(int argc, char **argv)
     LARGE_INTEGER before, after, frequency;
     LONGLONG submit_ticks = 0;
     UINT64 va;
-    unsigned int pass, slot, page;
+    unsigned int pass, slot, page, initial_history;
     int ret = 0;
 
     if (argc == 2 && !strcmp(argv[1], "--watch-index"))
@@ -1713,6 +1717,7 @@ int main(int argc, char **argv)
     CHECK(METHOD(device, 14, heap_fn)(device, &heap_desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&heap));
     EXPECT(heap->shadow_watch_active);
     EXPECT(!paged || heap->ring_pt);
+    initial_history = heap->watch_page_count;
     device->in_3d_world = 2;
     EXPECT((data = VirtualAlloc(NULL, guest_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
     va = (UINT_PTR)data;
@@ -1926,9 +1931,9 @@ int main(int argc, char **argv)
             }
             printf("Verified updated bytes in %u distinct staged views after the fence\n", page_count * ACTIVE);
         }
-        if (overflow) printf("Watched %u pages, retained %u of %u committed history blocks\n",
-                page_count, heap->watch_pages_used, heap->watch_page_count);
-        if (history_stream) EXPECT(heap->watch_page_count == 2048);
+        if (overflow) printf("Watched %u pages with %u history blocks (%s)\n", page_count,
+                heap->watch_page_count, heap->watch_page_map ? "mapped" : "direct");
+        if (history_stream) EXPECT(initial_history && heap->watch_page_count == initial_history);
         if (at_history_limit && !history_stream)
         {
             const unsigned int cold_slot = end_slot + 2 * PAGE_SLOTS;
@@ -2038,7 +2043,7 @@ int main(int argc, char **argv)
             enum { EXTRA_PAGES = 1800 };
             unsigned int extra = first_slot + 2048 * PAGE_SLOTS;
 
-            /* Fill more than the history can retain, without exhausting
+            /* Populate another part of the heap without exhausting
              * the host descriptor page pool. */
             EXPECT(extra + EXTRA_PAGES * PAGE_SLOTS <= heap_desc.NumDescriptors);
             for (page = 0; page < EXTRA_PAGES; ++page)
@@ -2055,21 +2060,26 @@ int main(int argc, char **argv)
             write_view(heap, first_slot, va + WIDTH - 256, false);
             if (submit(queue, list, fence, done, PASSES + 4)) return 2;
             EXPECT(heap->entries[first_slot].staged_host_va == first->host_va + WIDTH - 256);
-            puts("scattered watched pages survived history replacement and API publication");
+            puts("scattered watched pages survived additional writes and API publication");
         }
-        if (paged && !rewrite && !va_churn && !va_partial && !scattered)
+        if (evict)
         {
             unsigned int xpage = first_slot >> XS_DESC_PAGE_SHIFT, old_page = heap->ring_pt[xpage];
             unsigned int page, host_page;
 
-            /* All measured lists are fenced. Age the resident pages and
-             * fill the rest of the pool, including one replacement. */
+            /* Recording stamps the next epoch. All measured lists are
+             * fenced, so advance beyond that stamp before replacing pages. */
+            EXPECT(old_page >= XS_DESC_RING_PAGE0 && old_page < XS_DESC_NULL_PAGE);
             device->dbg_present_count += 50;
-            ++device->submit_epoch;
+            device->submit_epoch += 2;
             for (page = end_slot >> XS_DESC_PAGE_SHIFT; page <= xpage + XS_DESC_POOL_PAGES; ++page)
                 METHOD(device, 24, copy_fn)(device, 1, handle(heap, page << XS_DESC_PAGE_SHIFT), handle(heap, 0), heap_desc.Type);
             EXPECT(!heap->ring_pt[xpage]);
 
+            /* The watch does not allocate unmapped ring pages. Bring the
+             * page back via an unused slot, leaving the measured views alone. */
+            METHOD(device, 24, copy_fn)(device, 1, handle(heap, first_slot + ACTIVE), handle(heap, 0), heap_desc.Type);
+            EXPECT(heap->ring_pt[xpage] && heap->ring_pt[xpage] != old_page);
             write_view(heap, first_slot, va + (first_slot % ACTIVE) * 256, false);
             if (submit(queue, list, fence, done, PASSES + (at_history_limit ? 4 : 2))) return 2;
             host_page = heap->ring_pt[xpage];

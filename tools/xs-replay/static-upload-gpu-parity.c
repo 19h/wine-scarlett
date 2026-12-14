@@ -78,6 +78,9 @@ static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished)
     ULONG_PTR count = FRAMES + 1, pfns[FRAMES + 1];
     unsigned int pass, i, submissions = 24;
     BYTE *data, *writer;
+    DWORD protection, old;
+    enum { HOLE = 23 * FRAME, PARTIAL = HOLE / STRIDE - 1, AFTER = (HOLE + FRAME) / STRIDE };
+    BYTE saved[(AFTER - PARTIAL) * WIDTH];
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, VIEWS,
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
@@ -137,6 +140,21 @@ static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished)
         if (pass == 12) EXPECT(MapUserPhysicalPages(writer + 17 * FRAME, 1, pfns + 26));
         if (pass == 14) EXPECT(MapUserPhysicalPages(writer + 17 * FRAME, 1, pfns + 17));
         if (pass == 15) memset(writer, 0x58, FRAMES * FRAME);
+        /* A protected tile clips the preceding view and hides four more.
+         * Keep their old GPU bytes until the reader can see the writes. */
+        if (pass == 17)
+        {
+            memcpy(saved, read + PARTIAL * WIDTH, sizeof(saved));
+            EXPECT(VirtualProtect(data + HOLE, FRAME, PAGE_NOACCESS, &protection));
+        }
+        if (pass >= 17 && pass <= 19)
+        {
+            writer[HOLE - 1] += pass;
+            writer[HOLE] += pass;
+            writer[HOLE + FRAME - 1] += pass;
+            saved[STRIDE - 1] = writer[HOLE - 1];
+        }
+        if (pass == 20) EXPECT(VirtualProtect(data + HOLE, FRAME, protection, &old));
         if (pass % 4)
         {
             for (i = 0; i < FRAMES; i += 9)
@@ -149,8 +167,15 @@ static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished)
         CHECK(METHOD(queue, 16, signal_fn)(queue, fence, pass));
         CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass, finished));
         EXPECT(WaitForSingleObject(finished, 15000) == WAIT_OBJECT_0);
+        /* Verify that this path actually cached the two different prefixes.
+         * Their layout stamps must also expire on the protection change. */
+        EXPECT(views[PARTIAL]->static_upload_read_epoch.sequence);
+        EXPECT(views[PARTIAL + 1]->static_upload_read_epoch.sequence);
+        EXPECT(views[PARTIAL]->static_upload_readable == (pass >= 17 && pass <= 19 ? STRIDE : WIDTH));
+        EXPECT(views[PARTIAL + 1]->static_upload_readable == (pass >= 17 && pass <= 19 ? 0 : WIDTH));
         for (i = 0; i < VIEWS; ++i)
-            if (memcmp(read + i * WIDTH, data + i * STRIDE, WIDTH))
+            if (memcmp(read + i * WIDTH, pass >= 17 && pass <= 19 && i >= PARTIAL && i < AFTER
+                    ? saved + (i - PARTIAL) * WIDTH : data + i * STRIDE, WIDTH))
             {
                 fprintf(stderr, "Fenced physical view %u differed from guest bytes on submission %u\n", i, pass);
                 return 2;

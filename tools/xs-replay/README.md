@@ -925,7 +925,10 @@ Pass `--physical` to check 4,100 overlapping 32 KiB views against fenced
 GPU readback over 24 submissions. This exercises the parallel scan and
 its short final batch. It alternates writes through two aliases, rebinds
 both reader and writer mappings after Close, and includes clean passes
-and a whole-buffer rewrite. Every view is compared on every pass.
+and a whole-buffer rewrite. A protected tile leaves one view partly
+readable and four unreadable for three submissions. The test checks
+that the prefix stays current and the hidden bytes catch up when
+access returns. Every view is compared on every pass.
 Use the GameOS physical page implementation with sparse buffers disabled.
 
 `uav-dword-upload-parity.c` writes one dword of a placed UAV buffer on the host

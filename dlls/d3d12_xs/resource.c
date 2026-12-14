@@ -3515,11 +3515,52 @@ void xs_stage_late_frame(struct xs_device *dev, UINT64 frame)
 }
 
 
+#define XS_RAW_MIRROR_LIMIT (16ull << 20)
+
+/* VirtualQuery reports a suffix starting at the queried page. If a high
+ * address is bound first, using that page as the base cuts off later root
+ * SRVs below it at an arbitrary point in their vertex or index streams.
+ * Find the start of the same committed run on a cold miss. Earlier queries
+ * either cover our page and end at the same address, or stop before it.
+ * Never probe the contents of a guard page or cross a reservation. */
+static UINT64 xs_raw_mirror_base(const MEMORY_BASIC_INFORMATION *region, UINT64 end)
+{
+    UINT64 base = (UINT_PTR)region->BaseAddress, alloc = (UINT_PTR)region->AllocationBase;
+    UINT64 frame = base & ~0xffffull;
+    UINT64 first = end - alloc > XS_RAW_MIRROR_LIMIT ? end - XS_RAW_MIRROR_LIMIT : alloc;
+    UINT64 lo = min(first, max(alloc, frame)), probe = lo;
+    MEMORY_BASIC_INFORMATION mbi;
+
+    while (lo < base)
+    {
+        UINT64 start, stop;
+
+        if (VirtualQuery((const void *)(UINT_PTR)probe, &mbi, sizeof(mbi)) != sizeof(mbi)) break;
+        start = (UINT_PTR)mbi.BaseAddress;
+        stop = start + mbi.RegionSize;
+        if (start < lo || start >= base || stop <= probe) break;
+        if (stop <= base) lo = stop;
+        else if (stop == end && mbi.AllocationBase == region->AllocationBase
+                && mbi.State == MEM_COMMIT && mbi.Protect == region->Protect)
+            base = start;
+        else break; /* The mapping changed while querying it. */
+        probe = lo + (base - lo) / 2;
+    }
+
+    /* If the run is larger than a mirror, keep forward coverage from
+     * the requested Scarlett frame instead of allocating its whole prefix. */
+    if (base == first && first > alloc && first < frame
+            && VirtualQuery((const void *)(UINT_PTR)(first - 1), &mbi, sizeof(mbi)) == sizeof(mbi)
+            && (UINT_PTR)mbi.BaseAddress + mbi.RegionSize == end)
+        base = frame;
+    return base;
+}
+
 /* Raw title memory used by GPU address without a resource object (root SRV/UAV straight at an XMem VA, as Scarlett
  * titles do): snapshotting it into the transient ring loses GPU writes (a compute pass writing counts that a later
  * mesh shader reads) and reads stale CPU memory instead. Back such ranges with an implicit placed UAV buffer so GPU
  * writes persist in its host copy and CPU writes are synced through the usual write-watched shadow. */
-static struct xs_resource *xs_find_or_create_raw_va(struct xs_device *dev,
+static struct xs_resource *xs_create_raw_mirror(struct xs_device *dev,
         D3D12_GPU_VIRTUAL_ADDRESS va, UINT64 *offset)
 {
     static LONG n_mirrors;
@@ -3528,18 +3569,13 @@ static struct xs_resource *xs_find_or_create_raw_va(struct xs_device *dev,
     UINT64 base, end, next = ~0ull;
     struct xs_resource *r = NULL;
     UINT32 i;
-    static int off = -1;
 
-    if ((r = xs_va_lookup(dev, va, offset))) return r;
-    if (off < 0) off = XS_GETENV("XS_NO_RAW_MIRROR") ? 1 : 0;
-    if (off || va < 0x10000ull || va >= 0x0000800000000000ull) return NULL;
     if (VirtualQuery((LPCVOID)(uintptr_t)va, &mbi, sizeof(mbi)) != sizeof(mbi) || mbi.State != MEM_COMMIT
             || !(mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY)) || (mbi.Protect & PAGE_GUARD))
         return xs_va_lookup(dev, va, offset);
-    base = va & ~0xffffull;
-    if (base < (UINT64)(uintptr_t)mbi.BaseAddress) base = (UINT64)(uintptr_t)mbi.BaseAddress;
     end = (UINT64)(uintptr_t)mbi.BaseAddress + mbi.RegionSize;
-    if (end > base + (16ull << 20)) end = base + (16ull << 20);
+    base = xs_raw_mirror_base(&mbi, end);
+    if (end > base + XS_RAW_MIRROR_LIMIT) end = base + XS_RAW_MIRROR_LIMIT;
     xs_dev_lock_enter(&dev->lock);
     for (i = 0; i < dev->va_count; ++i)
     {
@@ -3569,6 +3605,24 @@ static struct xs_resource *xs_find_or_create_raw_va(struct xs_device *dev,
     }
     /* A newer alias may have registered while the mirror was prepared. */
     return xs_va_lookup(dev, va, offset);
+}
+
+static struct xs_resource *xs_find_or_create_raw_va(struct xs_device *dev,
+        D3D12_GPU_VIRTUAL_ADDRESS va, UINT64 *offset)
+{
+    struct xs_resource *r;
+
+    if ((r = xs_va_lookup(dev, va, offset))) return r;
+    if (va < 0x10000ull || va >= 0x0000800000000000ull || XS_GETENV("XS_NO_RAW_MIRROR")) return NULL;
+
+    /* Two recording threads may be the first users of different addresses
+     * in the same window. Publish one GPU backing and one write watch.
+     * Keep the device lock out of host allocation and the hit path. */
+    AcquireSRWLockExclusive(&dev->raw_mirror_lock);
+    if (!(r = xs_va_lookup(dev, va, offset)))
+        r = xs_create_raw_mirror(dev, va, offset);
+    ReleaseSRWLockExclusive(&dev->raw_mirror_lock);
+    return r;
 }
 
 typedef SIZE_T (*xs_uav_clean_prefix_fn)(const BYTE *, const BYTE *, SIZE_T);
@@ -4629,7 +4683,40 @@ static bool xs_va_has_gpu_tex_locked(const struct xs_device *dev, UINT64 va)
 
 static void xs_mark_stream_dirty_resource_locked(struct xs_device *dev, struct xs_resource *res, UINT32 kind)
 {
-    if (!res || res->sparse || xs_tex_is_gpu_owned(res)) return;
+    if (!res || res->sparse) return;
+    if (res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+    {
+        if (kind == GAMEOS_TEX_EVENT_UNMAP)
+        {
+            if (res->static_upload_prev)
+            {
+                res->static_upload_read_epoch.sequence = 0;
+                res->static_upload_watch_epoch.sequence = 0;
+            }
+            return;
+        }
+        xs_resource_mark_cpu_dirty(res);
+        res->last_scan_ms = 0;
+        if (res->static_upload_prev)
+        {
+            res->static_upload_initial = true;
+            res->static_upload_clean_streak = 0;
+            res->static_upload_read_epoch.sequence = 0;
+        }
+        else if (res->is_raw_placed)
+        {
+            if (__atomic_load_n(&res->raw_zero_sweeps, __ATOMIC_ACQUIRE))
+            {
+                __atomic_store_n(&res->raw_deferred_dirty, true, __ATOMIC_RELEASE);
+                return;
+            }
+            xs_raw_enqueue_dirty_locked(dev, res);
+        }
+        if (res->uav_buf_shadow)
+            res->uav_watch_initial = true;
+        return;
+    }
+    if (kind == GAMEOS_TEX_EVENT_UNMAP || xs_tex_is_gpu_owned(res)) return;
     if (res->is_raw_placed && __atomic_load_n(&res->raw_zero_sweeps, __ATOMIC_ACQUIRE))
     {
         /* Dead/unnamed raw copy: skip dirty enqueue unless a new view resurrects it. */
@@ -5341,14 +5428,18 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
         {
             UINT32 cur = scan->next++;
             r = scan->list[cur];
-            /* Settled static views use tiered rotating sweeps so hot/recent views are checked every
-             * submit while deeply cold unchanged views avoid 4x/frame redundant L3/DRAM hashing. */
-            if (r->static_upload_clean_streak >= 64u && ((cur & 31u) != (scan->phase & 31u)))
-                continue;
-            if (r->static_upload_clean_streak >= 16u && ((cur & 7u) != (scan->phase & 7u)))
-                continue;
-            if (r->static_upload_clean_streak >= 8u && ((cur & 3u) != (scan->phase & 3u)))
-                continue;
+            /* Settled large static views use tiered rotating sweeps so hot/recent and small
+             * constant/wind/time views (<= 64 KiB) are checked every submit while deeply cold
+             * large geometry views avoid 4x/frame redundant L3/DRAM hashing. */
+            if (r->desc.Width > 65536u)
+            {
+                if (r->static_upload_clean_streak >= 64u && ((cur & 31u) != (scan->phase & 31u)))
+                    continue;
+                if (r->static_upload_clean_streak >= 16u && ((cur & 7u) != (scan->phase & 7u)))
+                    continue;
+                if (r->static_upload_clean_streak >= 8u && ((cur & 3u) != (scan->phase & 3u)))
+                    continue;
+            }
             views[count++] = r;
             if (!r->static_upload_read_epoch.sequence || !xs_read_epoch_current(&r->static_upload_read_epoch))
             {
@@ -12354,6 +12445,7 @@ static HRESULT xs_alloc_title_resource(struct xs_device *dev, struct xs_resource
 static void xs_resource_free_body(struct xs_resource *r, bool release_dev, bool unregistered)
 {
     if (r->texture_views) xs_release_texture_views(r);
+    if (r->light_views) xs_release_light_views(r);
     if (r->vram_bytes && r->dev) { InterlockedAdd64(&r->dev->vram_placed_bytes, -(LONG64)r->vram_bytes); r->vram_bytes = 0; }
     if (!unregistered && !r->is_raw_placed) xs_va_unregister(r->dev, r);
     if (r->xg_comp)
@@ -13555,6 +13647,93 @@ static void WINAPI xs_res_GetDevice(struct xs_resource *r, REFIID riid, void **o
     }
 }
 
+typedef HRESULT (__cdecl *PFN_XS_XG_COPY_INTO)(void *, void *, UINT32, UINT32, const void *, UINT32, UINT32);
+
+bool xs_resource_tile_into_cpu(struct xs_device *dev, UINT64 src_va, UINT64 res_cookie,
+        const void *linear_src, UINT32 row_pitch, UINT32 slice_pitch,
+        UINT32 copy_off, void *extra_dst, UINT32 extra_bytes)
+{
+    struct xs_resource *res = NULL;
+    volatile bool ok = false;
+
+    if (!dev || !res_cookie || !linear_src || !row_pitch) return false;
+
+    xs_dev_lock_enter(&dev->lock);
+    if (src_va && dev->va_index.small_heads)
+    {
+        const struct xs_va_index *ix = &dev->va_index;
+        UINT32 heads[3] = {
+            ix->small_heads[xs_vai_hash(src_va >> 16, XS_VAI_SMALL_BITS)],
+            ix->large_heads[xs_vai_hash(src_va >> 24, XS_VAI_LARGE_BITS)],
+            ix->huge_head,
+        };
+        UINT32 k, e;
+        for (k = 0; k < 3 && !res; ++k)
+        {
+            for (e = heads[k]; e; e = ix->ents[e].next)
+            {
+                struct xs_resource *cand = ix->ents[e].res;
+                if ((UINT64)(UINT_PTR)cand == res_cookie && cand && xs_try_addref_locked(&cand->hdr))
+                {
+                    res = cand;
+                    break;
+                }
+            }
+        }
+    }
+    else if (!src_va)
+    {
+        UINT32 i;
+        for (i = 0; i < dev->va_count; ++i)
+        {
+            struct xs_resource *cand = dev->va_nodes[i].res;
+            if ((UINT64)(UINT_PTR)cand == res_cookie && cand && xs_try_addref_locked(&cand->hdr))
+            {
+                res = cand;
+                break;
+            }
+        }
+    }
+    LeaveCriticalSection(&dev->lock);
+
+    if (!res) return false;
+    if (!slice_pitch)
+        slice_pitch = row_pitch * (res->desc.Height ? res->desc.Height : 1u);
+    if (res->cpu_ptr && res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+    {
+        bool have_xg = (res->xg_comp && res->xg_sub_count);
+        if (!have_xg)
+        {
+            EnterCriticalSection(&dev->upload_lock);
+            have_xg = ensure_resource_xg_layout(res);
+            LeaveCriticalSection(&dev->upload_lock);
+        }
+        if (have_xg && res->xg_comp && !IsBadWritePtr(res->cpu_ptr,
+                (SIZE_T)(res->size_bytes ? min(res->size_bytes, (UINT64)(1u << 20)) : 4096u)))
+        {
+            void *const *vt = *(void *const *const *)res->xg_comp;
+            PFN_XS_XG_COPY_INTO pCopyInto = (PFN_XS_XG_COPY_INTO)vt[8];
+            __TRY
+            {
+                HRESULT hr = pCopyInto(res->xg_comp, res->cpu_ptr, 0, 0, linear_src, row_pitch, slice_pitch);
+                if (SUCCEEDED(hr))
+                {
+                    ok = true;
+                    if (extra_dst && extra_bytes && (UINT64)copy_off + extra_bytes <= res->size_bytes)
+                        memcpy(extra_dst, (const BYTE *)res->cpu_ptr + copy_off, extra_bytes);
+                }
+            }
+            __EXCEPT_PAGE_FAULT
+            {
+                ok = false;
+            }
+            __ENDTRY
+        }
+    }
+    ID3D12Resource_Release((ID3D12Resource *)res);
+    return ok;
+}
+
 static HRESULT WINAPI xs_res_Map(struct xs_resource *r, UINT subres, const D3D12_RANGE *read_range, void **ppData)
 {
     if (!ppData) return E_POINTER;
@@ -13563,8 +13742,16 @@ static HRESULT WINAPI xs_res_Map(struct xs_resource *r, UINT subres, const D3D12
                 r, subres, (unsigned long long)r->desc.Width, r->desc.Height, (UINT)r->desc.Format, r->is_placed_x ? 1u : 0u);
     if (r->is_placed_x && r->cpu_ptr)
     {
-        r->cpu_dirty = true;
-        r->last_change_ms = GetTickCount64();
+        if (r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+                && __atomic_load_n(&r->gpu_written, __ATOMIC_ACQUIRE))
+        {
+            __atomic_store_n(&r->cpu_read_mapped, true, __ATOMIC_RELEASE);
+        }
+        else if (!read_range || read_range->End <= read_range->Begin)
+        {
+            r->cpu_dirty = true;
+            r->last_change_ms = GetTickCount64();
+        }
         *ppData = r->cpu_ptr;
         return S_OK;
     }
@@ -13606,6 +13793,10 @@ static void WINAPI xs_res_Unmap(struct xs_resource *r, UINT subres, const D3D12_
 {
     if (r->is_placed_x)
     {
+        if ((written_range && written_range->End <= written_range->Begin)
+                || (r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+                    && __atomic_load_n(&r->gpu_written, __ATOMIC_ACQUIRE)))
+            return;
         r->cpu_dirty = true;
         r->last_change_ms = GetTickCount64();
         return;

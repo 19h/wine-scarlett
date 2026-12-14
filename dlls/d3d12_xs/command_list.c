@@ -303,6 +303,7 @@ struct xs_volatile_clear
     struct xs_volatile_clear *next;
     struct xs_desc_heap *heap;
     UINT table;
+    bool shadow_synced;
     struct vkd3d_volatile_buffer_clear arguments;
     struct vkd3d_buffer_clear_span spans[];
 };
@@ -345,7 +346,7 @@ static bool xs_cl_record_volatile_clear(struct xs_cmd_list *cl, const struct xs_
     UINT64 va;
 
     if (!slot->pso->volatile_buffer_clear || slot->pso->compute_batch_xyz
-            || count < 4 || count > ARRAY_SIZE(spans)
+            || !count || count > ARRAY_SIZE(spans)
             || !cl->host_recording || !cl->bound_srv_heap || !cl->bound_srv_heap->ring_pt
             || !rs || rs->num_params != 2 || !InitOnceExecuteOnce(&init, init_volatile_clear, NULL, NULL)
             || !volatile_clear_size || !record_volatile_clear || !prepare_volatile_clear
@@ -401,6 +402,7 @@ static bool xs_cl_record_volatile_clear(struct xs_cmd_list *cl, const struct xs_
     pending->heap = cl->bound_srv_heap;
     IUnknown_AddRef((IUnknown *)pending->heap);
     pending->table = table;
+    pending->shadow_synced = false;
     pending->next = cl->host_recording->volatile_clears;
     cl->host_recording->volatile_clears = pending;
     return true;
@@ -457,7 +459,56 @@ bool xs_host_list_prepare_clears(struct xs_host_list *recording, struct xs_uploa
         if (view->format == DXGI_FORMAT_R16G16B16A16_UINT && view->component_mapping == UINT_MAX
                 && view->resource && SUCCEEDED(prepare_volatile_clear(upload->list, &clear->arguments,
                 heap->host_heap, XS_DESC_TYPED_BASE + twin - 1, view->resource, clear->spans)))
+        {
+            if (!clear->shadow_synced && heap->entries && clear->table < heap->desc.NumDescriptors)
+            {
+                struct xs_resource *xr = heap->entries[clear->table].res;
+                UINT64 view_base = (UINT64)view->first_element * 8ull;
+                UINT s;
+
+                if (xr && xr->host_res == view->resource && xr->uav_buf_shadow && xr->cpu_ptr)
+                {
+                    for (s = 0; s < clear->arguments.count; ++s)
+                    {
+                        UINT64 off = view_base + clear->spans[s].offset;
+                        UINT64 len = clear->spans[s].size;
+
+                        if (off >= xr->desc.Width) continue;
+                        if (len > xr->desc.Width - off) len = xr->desc.Width - off;
+                        if (off + len <= xr->size_bytes)
+                        {
+                            __TRY
+                            {
+                                BYTE *cpu = (BYTE *)xr->cpu_ptr + off;
+                                BYTE *shd = xr->uav_buf_shadow + off;
+                                UINT64 pos = 0;
+
+                                while (pos + 8 <= len)
+                                {
+                                    UINT64 cv, sv;
+                                    memcpy(&cv, cpu + pos, 8);
+                                    memcpy(&sv, shd + pos, 8);
+                                    if (cv == sv) memset(cpu + pos, 0, 8);
+                                    pos += 8;
+                                }
+                                while (pos < len)
+                                {
+                                    if (cpu[pos] == shd[pos]) cpu[pos] = 0;
+                                    ++pos;
+                                }
+                            }
+                            __EXCEPT_PAGE_FAULT
+                            {
+                            }
+                            __ENDTRY
+                        }
+                        memset(xr->uav_buf_shadow + off, 0, (SIZE_T)len);
+                    }
+                }
+                clear->shadow_synced = true;
+            }
             ++prepared;
+        }
     }
     xs_desc_unlock_global(dev);
     if (prepared) TRACE("Prepared %u volatile buffer clears.\n", prepared);
@@ -1468,6 +1519,10 @@ static bool xs_cl_indirect_read_only(const struct xs_cmd_list *cl)
 }
 
 static UINT32 root_table_sync_count(const struct xs_root_sig *rs, UINT param_idx, UINT32 def_cnt);
+static bool xs_tex_wants_cpu_readback(const struct xs_resource *r);
+static void xs_cl_note_tex_readback(struct xs_cmd_list *cl, struct xs_resource *r, D3D12_RESOURCE_STATES state);
+static void xs_cl_update_tex_readback_state(struct xs_cmd_list *cl, struct xs_resource *r, D3D12_RESOURCE_STATES state);
+static void xs_cl_flush_tex_readbacks(struct xs_cmd_list *cl);
 
 static void xs_cl_sync_bound_tables(struct xs_cmd_list *cl, bool is_compute)
 {
@@ -1549,18 +1604,52 @@ static void xs_cl_sync_bound_tables(struct xs_cmd_list *cl, bool is_compute)
             xs_desc_sync_mask(cl->dev, dh, desc_idx, sync_mask, max_slot);
             xs_stage_context.list = NULL;
             for (w = 0; w < XS_PSO_SLOT_WORDS; ++w)
+            {
+                UINT64 bits = sync_mask[w];
                 synced_mask[i][w] |= pso->table_slot_mask[i][w];
+                while (bits)
+                {
+                    UINT32 bit = (UINT32)__builtin_ctzll(bits);
+                    UINT32 slot = w * 64u + bit;
+                    bits &= bits - 1ull;
+                    if (slot < max_slot && desc_idx + slot < dh->desc.NumDescriptors)
+                    {
+                        const struct xs_desc_entry *de = &dh->entries[desc_idx + slot];
+                        if (de->kind == XS_DESC_UAV && de->res && xs_tex_wants_cpu_readback(de->res))
+                        {
+                            __atomic_store_n(&de->res->gpu_written, true, __ATOMIC_RELEASE);
+                            xs_cl_note_tex_readback(cl, de->res, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        }
+                    }
+                }
+            }
             if (max_slot > pin_cnt)
                 xs_note_table_pages(cl->host_recording, dh, desc_idx, max_slot);
             xs_cl_note_table(cl, dh, desc_idx, max_slot);
         }
         else
         {
-            UINT32 sync_cnt = root_table_sync_count(rs, i, 128), k;
+            UINT32 sync_cnt = root_table_sync_count(rs, i, 128), k, r_idx;
             if (!sync_cnt) continue;
             xs_stage_context.list = cl;
             xs_desc_sync_range(cl->dev, dh, desc_idx, sync_cnt);
             xs_stage_context.list = NULL;
+            for (r_idx = 0; r_idx < rs->params[i].num_ranges; ++r_idx)
+            {
+                const struct xs_root_table_range *rg = &rs->params[i].ranges[r_idx];
+                UINT32 r_end;
+                if (rg->range_type != D3D12_DESCRIPTOR_RANGE_TYPE_UAV) continue;
+                r_end = rg->num_descs == ~0u ? sync_cnt : min(sync_cnt, rg->offset_in_descs + rg->num_descs);
+                for (k = rg->offset_in_descs; k < r_end && desc_idx + k < dh->desc.NumDescriptors; ++k)
+                {
+                    const struct xs_desc_entry *de = &dh->entries[desc_idx + k];
+                    if (de->kind == XS_DESC_UAV && de->res && xs_tex_wants_cpu_readback(de->res))
+                    {
+                        __atomic_store_n(&de->res->gpu_written, true, __ATOMIC_RELEASE);
+                        xs_cl_note_tex_readback(cl, de->res, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    }
+                }
+            }
             xs_note_table_pages(cl->host_recording, dh, desc_idx, sync_cnt);
             xs_cl_note_table(cl, dh, desc_idx, sync_cnt);
             synced_dh[i] = dh;
@@ -1702,7 +1791,10 @@ static HRESULT xs_cl_Close_i(struct xs_cmd_list *cl)
 {
     xs_cl_finish_indexed_job(cl);
     xs_cl_eiw_close(cl);
+    xs_cl_close_compute_batch(cl);
+    xs_cl_close_mesh_merge(cl);
     xs_cl_flush_deferred_barriers(cl);
+    xs_cl_flush_tex_readbacks(cl);
     xs_flush_linear_copies(cl);
     memset(cl->indirect_recent_sources, 0, sizeof(cl->indirect_recent_sources));
     xs_cl_leave_scratch(cl);
@@ -1774,6 +1866,7 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
     cl->bound_host_pso = NULL;
     cl->disabled_quad_samples = 0;
     cl->cur_topology = 0;
+    cl->tex_rb_count = 0;
     cl->cur_viewport_count = 0;
     cl->cur_scissor_count = 0;
     cl->cur_host_rtv_count = 0;
@@ -1811,6 +1904,9 @@ static HRESULT WINAPI xs_cl_Reset(struct xs_cmd_list *cl, struct xs_cmd_alloc *a
     cl->dw_count = 0;
     xs_readbacks_release(cl->rb, cl->rb_count);
     cl->rb_count = 0;
+    cl->tex_rb_count = 0;
+    memset(&cl->ib_read_epoch, 0, sizeof(cl->ib_read_epoch));
+    cl->ib_readable = 0;
     cl->stg_count = 0;
     cl->tbl_count = 0;
     xs_cl_sref_reset(cl);
@@ -1916,6 +2012,7 @@ static void WINAPI xs_cl_ClearState(struct xs_cmd_list *cl, struct xs_pso *pso)
     cl->bound_host_pso = NULL;
     cl->disabled_quad_samples = 0;
     cl->cur_topology = 0;
+    cl->tex_rb_count = 0;
     xs_cl_invalidate_gfx_root_args(cl);
     cl->gfx_roots_clobbered = false;
     cl->cmp_roots_clobbered = false;
@@ -2817,6 +2914,129 @@ static void xs_cl_ambient_stand_in(struct xs_cmd_list *cl)
     xs_cl_ClearUAVUint(cl, g, c, de->res, v, 0, NULL);
 }
 
+/* The guest table can be paged and remapped between recording and submit.
+ * The helper kernels use ordinary host descriptors. Keep immutable views of
+ * the producer's actual images instead of keeping a transient heap index. */
+struct xs_light_views
+{
+    ID3D12DescriptorHeap *heap;
+    ID3D12Resource *source, *target;
+};
+
+static void xs_free_light_views(struct xs_device *dev, struct xs_light_views *views)
+{
+    xs_device_retire_host_object(dev, (IUnknown *)views->heap);
+    ID3D12Resource_Release(views->source);
+    if (views->target) ID3D12Resource_Release(views->target);
+    HeapFree(GetProcessHeap(), 0, views);
+}
+
+void xs_release_light_views(struct xs_resource *resource)
+{
+    xs_free_light_views(resource->dev, resource->light_views);
+    resource->light_views = NULL;
+}
+
+static ID3D12DescriptorHeap *xs_get_light_views(struct xs_resource *source, ID3D12Resource *target)
+{
+    struct xs_device *dev = source->dev;
+    struct xs_light_views *views, *old = NULL;
+    ID3D12DescriptorHeap *heap = NULL;
+
+    EnterCriticalSection(&dev->lock);
+    views = source->light_views;
+    if (!views || views->source != source->host_res || views->target != target)
+    {
+        if (!(views = HeapAlloc(GetProcessHeap(), 0, sizeof(*views)))) goto done;
+        if (FAILED(xs_screen_light_views(dev->host_dev0, source->host_res, target, &views->heap)))
+        {
+            HeapFree(GetProcessHeap(), 0, views);
+            goto done;
+        }
+        views->source = source->host_res;
+        views->target = target;
+        ID3D12Resource_AddRef(views->source);
+        if (target) ID3D12Resource_AddRef(target);
+        old = source->light_views;
+        source->light_views = views;
+    }
+    heap = views->heap;
+    ID3D12DescriptorHeap_AddRef(heap);
+done:
+    LeaveCriticalSection(&dev->lock);
+    if (old) xs_free_light_views(dev, old);
+    return heap;
+}
+
+static struct xs_resource *xs_light_uav(const struct xs_desc_entry *entry, DXGI_FORMAT format)
+{
+    struct xs_resource *r = entry->res;
+    if (entry->kind != XS_DESC_UAV || entry->format != format || entry->needs_population
+            || entry->uav_twin_kind || !r || !r->host_res || r->host_base_mip
+            || r->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || r->desc.DepthOrArraySize != 1
+            || r->desc.MipLevels != 1 || r->desc.SampleDesc.Count != 1)
+        return NULL;
+    IUnknown_AddRef((IUnknown *)r);
+    return r;
+}
+
+static bool xs_pso_cs_group_threads(struct xs_pso *p, UINT32 out[3]);
+
+static void xs_cl_screen_light(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
+{
+    struct xs_device *dev = cl->dev;
+    struct xs_desc_heap *dh = cl->cmp_tbl_heap[1];
+    bool resolve = !!(cl->cur_pso->pass_class & XS_PASS_PROBE_RESOLVE);
+    UINT base = cl->cmp_tbl_idx[1], first = resolve ? 16 : 2, last = resolve ? 22 : 2;
+    struct xs_resource *source, *target = NULL;
+    ID3D12DescriptorHeap *views, *heaps[2];
+    struct xs_desc_lock_guard guard;
+    UINT32 group[3], n = 0;
+    static LONG gathers, resolves, rejected;
+
+    if (cl->m_Type != D3D12_COMMAND_LIST_TYPE_DIRECT || cl->indirect_predicated || !x || !y || z != 1
+            || cl->cmp_root_kind[1] != 1 || !dh || dh != cl->bound_srv_heap || !dh->entries
+            || base >= dh->desc.NumDescriptors || last >= dh->desc.NumDescriptors - base
+            || !xs_pso_cs_group_threads(cl->cur_pso, group))
+        return;
+
+    /* The cache exports visible radiance, the temporal probe family exports
+     * current linear depth and diffuse lighting. Both are UAVs at this point.
+     * Refuse other table layouts and partial or layered dispatches. */
+    xs_desc_lock_pages(dev, dh->heap_id, (base + first) >> XS_DESC_PAGE_SHIFT,
+            (base + last) >> XS_DESC_PAGE_SHIFT, &guard);
+    source = xs_light_uav(&dh->entries[base + first], resolve ? DXGI_FORMAT_R16_FLOAT : DXGI_FORMAT_R11G11B10_FLOAT);
+    if (resolve) target = xs_light_uav(&dh->entries[base + last], DXGI_FORMAT_R32_UINT);
+    xs_desc_unlock_pages(dev, &guard);
+
+    if (!source || (resolve && !target) || (UINT64)x * group[0] < source->desc.Width
+            || (UINT64)y * group[1] < source->desc.Height || group[2] != 1
+            || !(views = xs_get_light_views(source, target ? target->host_res : NULL)))
+    {
+        if (InterlockedIncrement(&rejected) <= 4)
+            WARN("Screen light rejected %s input %p output %p dispatch %ux%u groups %ux%ux%u.\n",
+                    resolve ? "resolve" : "gather", source, target, x, y, group[0], group[1], group[2]);
+        goto done;
+    }
+
+    if (InterlockedIncrement(resolve ? &resolves : &gathers) == 1)
+        WARN("Screen light %s %I64ux%u f=%I64u.\n", resolve ? "resolve" : "gather",
+                source->desc.Width, source->desc.Height, dev->dbg_present_count + 1);
+    xs_screen_light_record(&dev->screen_light, (ID3D12GraphicsCommandList *)cl->host_cl,
+            views, source->host_res, target ? target->host_res : NULL, (UINT)dev->dbg_present_count);
+    ID3D12DescriptorHeap_Release(views);
+
+    heaps[n++] = dh->host_heap;
+    if (cl->bound_smp_heap && cl->bound_smp_heap->host_heap) heaps[n++] = cl->bound_smp_heap->host_heap;
+    ID3D12GraphicsCommandList6_SetDescriptorHeaps(cl->host_cl, n, heaps);
+    xs_cl_restore_compute_root_state(cl);
+    if (cl->cur_gfx_rs) cl->gfx_roots_clobbered = true;
+    cl->bound_host_pso = NULL;
+done:
+    if (target) IUnknown_Release((IUnknown *)target);
+    if (source) IUnknown_Release((IUnknown *)source);
+}
+
 static bool xs_cl_skip_sky_miss(const struct xs_cmd_list *cl)
 {
     const struct xs_root_sig *rs = cl->cur_cmp_rs;
@@ -2994,7 +3214,7 @@ static bool xs_cl_emit_compute_batch(struct xs_cmd_list *cl, UINT x, UINT y, UIN
     bool multi = xs_compute_multi_batch_enabled();
 
     if (!cl->dev->compute_batch_enabled || !pso || !pso->is_compute || !rs || pso->rs != rs || !cl->alloc
-            || (pso->pass_class & XS_PASS_PROBE_RESOLVE)
+            || (pso->pass_class & (XS_PASS_PROBE_RESOLVE | XS_PASS_RADIANCE))
             || !x || x > XS_COMPUTE_BATCH_GROUPS || cl->indirect_predicated
             || !(pipeline = ReadPointerAcquire((void *const volatile *)&pso->compute_batch_pso)))
     {
@@ -3206,7 +3426,6 @@ static void xs_trace_meter_tables(struct xs_cmd_list *cl)
             cl->ckpt_serial, tag, line);
 }
 static void xs_cl_publish_cull_records(struct xs_cmd_list *cl, bool pack);
-static void xs_cl_publish_cloth_control(struct xs_cmd_list *cl);
 
 static void xs_cl_Dispatch_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
 {
@@ -3301,9 +3520,6 @@ static void xs_cl_Dispatch_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
     if (!cl->compute_batch_count) xs_cl_prepare_compute_roots(cl);
     if (ensure_host_pso_bound(cl))
     {
-        if (cl->cur_pso->cloth_records && x && y && z && !cl->indirect_predicated
-                && cl->cur_cmp_rs == cl->cur_pso->rs && cl->cmp_root_kind[1] == 1)
-            xs_cl_publish_cloth_control(cl);
         if (XS_GETENV("XS_METER_TABLES") && cl->cur_pso) xs_trace_meter_tables(cl);
         if (cl->dev->dump_collect) xs_dump_ei_arena(cl);
         if (cl->dev->dump_collect && XS_GETENV("XS_DUMP_INDEX_PRE")) xs_dump_index_counts_before_cull(cl, x);
@@ -3394,7 +3610,12 @@ static void xs_cl_Dispatch_i(struct xs_cmd_list *cl, UINT x, UINT y, UINT z)
             if (cl->dev->dlssg && cl->cur_pso && cl->cur_pso->is_dlssg_mv_pso && x && y && z)
                 xs_dlssg_on_mv_dispatch(cl);
             if (cl->bound_host_pso || ensure_host_pso_bound(cl))
+            {
                 ID3D12GraphicsCommandList6_Dispatch(cl->host_cl, x, y, z);
+                if (cl->dev->screen_light.field && cl->cur_pso
+                        && (cl->cur_pso->pass_class & (XS_PASS_PROBE_RESOLVE | XS_PASS_RADIANCE)))
+                    xs_cl_screen_light(cl, x, y, z);
+            }
         }
     }
     /* An explicit diagnostic fill can also run when the title's pipeline is pending. */
@@ -3411,11 +3632,312 @@ static void WINAPI xs_cl_Dispatch(struct xs_cmd_list *cl, UINT x, UINT y, UINT z
     xs_ft_sample_end(XS_FT_DRAW, ft0);
 }
 
+static UINT xs_copy_format_bytes(DXGI_FORMAT f)
+{
+    switch (f)
+    {
+    case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_SINT:
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS: return 16;
+    case DXGI_FORMAT_R32G32B32_FLOAT: case DXGI_FORMAT_R32G32B32_UINT: case DXGI_FORMAT_R32G32B32_SINT:
+    case DXGI_FORMAT_R32G32B32_TYPELESS: return 12;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM: case DXGI_FORMAT_R16G16B16A16_UINT:
+    case DXGI_FORMAT_R16G16B16A16_SNORM: case DXGI_FORMAT_R16G16B16A16_SINT: case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+    case DXGI_FORMAT_R32G32_FLOAT: case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R32G32_SINT:
+    case DXGI_FORMAT_R32G32_TYPELESS: return 8;
+    case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_R32_UINT: case DXGI_FORMAT_R32_SINT: case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT: case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_R8G8B8A8_UINT: case DXGI_FORMAT_R8G8B8A8_SNORM: case DXGI_FORMAT_R8G8B8A8_SINT:
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8X8_UNORM: case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8X8_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM: case DXGI_FORMAT_R10G10B10A2_UINT:
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R11G11B10_FLOAT:
+    case DXGI_FORMAT_R16G16_FLOAT: case DXGI_FORMAT_R16G16_UNORM: case DXGI_FORMAT_R16G16_UINT:
+    case DXGI_FORMAT_R16G16_SNORM: case DXGI_FORMAT_R16G16_SINT: case DXGI_FORMAT_R16G16_TYPELESS: return 4;
+    case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_R16_UINT: case DXGI_FORMAT_R16_SNORM:
+    case DXGI_FORMAT_R16_SINT: case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_D16_UNORM:
+    case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_R8G8_UINT: case DXGI_FORMAT_R8G8_SNORM:
+    case DXGI_FORMAT_R8G8_SINT: case DXGI_FORMAT_R8G8_TYPELESS: return 2;
+    case DXGI_FORMAT_R8_UNORM: case DXGI_FORMAT_R8_UINT: case DXGI_FORMAT_R8_SNORM: case DXGI_FORMAT_R8_SINT:
+    case DXGI_FORMAT_R8_TYPELESS: case DXGI_FORMAT_A8_UNORM: return 1;
+    default: return 0;
+    }
+}
+
+static DXGI_FORMAT xs_concrete_copy_format(DXGI_FORMAT f)
+{
+    f = xs_sanitize_format(f);
+    switch (f)
+    {
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS: return DXGI_FORMAT_R32G32B32A32_UINT;
+    case DXGI_FORMAT_R32G32B32_TYPELESS:    return DXGI_FORMAT_R32G32B32_UINT;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_UINT;
+    case DXGI_FORMAT_R32G32_TYPELESS:       return DXGI_FORMAT_R32G32_UINT;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:  return DXGI_FORMAT_R10G10B10A2_UINT;
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:     return DXGI_FORMAT_R8G8B8A8_UINT;
+    case DXGI_FORMAT_R16G16_TYPELESS:       return DXGI_FORMAT_R16G16_UINT;
+    case DXGI_FORMAT_R32_TYPELESS:          return DXGI_FORMAT_R32_UINT;
+    case DXGI_FORMAT_R8G8_TYPELESS:         return DXGI_FORMAT_R8G8_UINT;
+    case DXGI_FORMAT_R16_TYPELESS:          return DXGI_FORMAT_R16_UINT;
+    case DXGI_FORMAT_R8_TYPELESS:           return DXGI_FORMAT_R8_UINT;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:     return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8X8_TYPELESS:     return DXGI_FORMAT_B8G8R8X8_UNORM;
+    default:                                return f;
+    }
+}
+
+static bool xs_rb_alloc_slot(struct xs_device *dev, UINT64 need_bytes, UINT64 align, UINT64 *out_slot)
+{
+    UINT64 need;
+    if (!dev || !dev->host_dev || !need_bytes || !out_slot) return false;
+    if (align < 256ull) align = 256ull;
+    need = (need_bytes + align - 1ull) & ~(align - 1ull);
+    if (need > (8u << 20)) return false;
+
+    if (!dev->rb_ptr)
+    {
+        D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1 };
+        D3D12_RESOURCE_DESC rd;
+        ID3D12Resource *buf = NULL;
+        void *p = NULL;
+        memset(&rd, 0, sizeof(rd));
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = 128u << 20;
+        rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1; rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(ID3D12Device2_CreateCommittedResource(dev->host_dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+                D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void **)&buf)) || !buf) return false;
+        if (FAILED(ID3D12Resource_Map(buf, 0, NULL, &p)) || !p) { ID3D12Resource_Release(buf); return false; }
+        EnterCriticalSection(&dev->lock);
+        if (!dev->rb_ptr) { dev->rb_buf = buf; dev->rb_size = 128u << 20; dev->rb_ptr = p; buf = NULL; }
+        LeaveCriticalSection(&dev->lock);
+        if (buf) { ID3D12Resource_Unmap(buf, 0, NULL); ID3D12Resource_Release(buf); }
+    }
+    for (;;)
+    {
+        LONG head = dev->rb_head;
+        UINT64 start = ((UINT64)(UINT32)head + align - 1ull) & ~(align - 1ull);
+        LONG next;
+        if (start + need > dev->rb_size) start = 0;
+        next = (LONG)(start + need);
+        if (InterlockedCompareExchange(&dev->rb_head, next, head) == head)
+        {
+            *out_slot = start;
+            return true;
+        }
+    }
+}
+
+static bool xs_cl_push_readback(struct xs_cmd_list *cl, const struct xs_readback *rec)
+{
+    if (cl->rb_count == cl->rb_cap)
+    {
+        UINT32 nc = cl->rb_cap ? cl->rb_cap * 2 : 16;
+        struct xs_readback *nr = cl->rb ? HeapReAlloc(GetProcessHeap(), 0, cl->rb, nc * sizeof(*nr))
+                : HeapAlloc(GetProcessHeap(), 0, nc * sizeof(*nr));
+        if (!nr) return false;
+        cl->rb = nr;
+        cl->rb_cap = nc;
+    }
+    cl->rb[cl->rb_count++] = *rec;
+    return true;
+}
+
+static bool xs_tex_readback_enabled(void)
+{
+    static int s_on = -1;
+    if (s_on < 0)
+    {
+        const char *e = XS_GETENV("XS_TEXTURE_BACK");
+        s_on = !(e && e[0] == '0' && !e[1]) && !XS_GETENV("XS_NO_READBACK");
+    }
+    return s_on != 0;
+}
+
+/* Placed single-mip 2D GPU simulation grids, lookup strips, linear textures, and Map()ped
+ * targets that console CPU code (water buoyancy, swimming heightfields, wave/region queries,
+ * exposure) samples directly through unified memory without an explicit GPU->buffer copy. */
+static bool xs_tex_wants_cpu_readback(const struct xs_resource *r)
+{
+    UINT bpp;
+    UINT64 w, h, row_pitch, pitched_bytes;
+
+    if (xs_linear_readback_enabled() || !xs_tex_readback_enabled() || !r || !r->is_placed_x || r->is_raw_placed
+            || !r->cpu_ptr || !r->host_res || !r->xbox_va)
+        return false;
+    if (r->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || r->desc.MipLevels > 1 || r->desc.DepthOrArraySize > 1 || r->desc.SampleDesc.Count > 1)
+        return false;
+    if ((r->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+            || r->uav_depth_twin || r->uav_stencil_twin)
+        return false;
+    bpp = xs_copy_format_bytes(xs_concrete_copy_format(r->host_desc.Format ? r->host_desc.Format : r->desc.Format));
+    if (!bpp) return false;
+    w = r->desc.Width;
+    h = r->desc.Height;
+    if (!w || !h) return false;
+    row_pitch = (w * bpp + 255ull) & ~255ull;
+    pitched_bytes = row_pitch * h;
+    if (!pitched_bytes || pitched_bytes > (1u << 20))
+        return false;
+    if (!r->is_tiled || __atomic_load_n(&r->cpu_read_mapped, __ATOMIC_RELAXED))
+        return true;
+    if (pitched_bytes > (512u << 10))
+        return false;
+    if (h == 1 && w <= 256)
+        return true;
+    if (!(w & (w - 1ull)) && !(h & (h - 1ull)) && w * h <= 262144ull)
+        return true;
+    return false;
+}
+
+static void xs_cl_note_tex_readback(struct xs_cmd_list *cl, struct xs_resource *r, D3D12_RESOURCE_STATES state)
+{
+    UINT32 i;
+    if (!cl || !r || !xs_tex_wants_cpu_readback(r)) return;
+    for (i = 0; i < cl->tex_rb_count; ++i)
+    {
+        if (cl->tex_rb[i].res == r)
+        {
+            cl->tex_rb[i].state = state;
+            return;
+        }
+    }
+    if (cl->tex_rb_count < XS_CL_MAX_TEX_RB)
+    {
+        cl->tex_rb[cl->tex_rb_count].res = r;
+        cl->tex_rb[cl->tex_rb_count].state = state;
+        cl->tex_rb_count++;
+    }
+}
+
+static void xs_cl_update_tex_readback_state(struct xs_cmd_list *cl, struct xs_resource *r, D3D12_RESOURCE_STATES state)
+{
+    UINT32 i;
+    if (!cl || !r || !cl->tex_rb_count) return;
+    for (i = 0; i < cl->tex_rb_count; ++i)
+    {
+        if (cl->tex_rb[i].res == r)
+        {
+            cl->tex_rb[i].state = state;
+            return;
+        }
+    }
+}
+
+static D3D12_RESOURCE_STATES xs_cl_get_tex_readback_state(const struct xs_cmd_list *cl, const struct xs_resource *r)
+{
+    UINT32 i;
+    if (cl)
+    {
+        for (i = 0; i < cl->tex_rb_count; ++i)
+            if (cl->tex_rb[i].res == r)
+                return cl->tex_rb[i].state;
+    }
+    return r ? r->current_state : D3D12_RESOURCE_STATE_COMMON;
+}
+
+static void xs_cl_flush_tex_readbacks(struct xs_cmd_list *cl)
+{
+    D3D12_RESOURCE_BARRIER pre_b[XS_CL_MAX_TEX_RB], post_b[XS_CL_MAX_TEX_RB];
+    UINT32 i, n_pre = 0, n_post = 0, n;
+
+    if (!cl || !cl->tex_rb_count) return;
+    n = cl->tex_rb_count;
+    cl->tex_rb_count = 0;
+    if (!cl->host_cl || !cl->is_recording || !cl->dev) return;
+
+    for (i = 0; i < n; ++i)
+    {
+        struct xs_resource *sr = cl->tex_rb[i].res;
+        D3D12_RESOURCE_STATES st = cl->tex_rb[i].state & 0x00ffffffu;
+        if (!sr || !sr->host_res) continue;
+        if (cl->host_type == D3D12_COMMAND_LIST_TYPE_COPY)
+            st = (st & (D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_COPY_SOURCE))
+                    ? st : D3D12_RESOURCE_STATE_COMMON;
+        cl->tex_rb[i].state = st;
+        if (st != D3D12_RESOURCE_STATE_COPY_SOURCE)
+        {
+            memset(&pre_b[n_pre], 0, sizeof(pre_b[n_pre]));
+            pre_b[n_pre].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            pre_b[n_pre].Transition.pResource = sr->host_res;
+            pre_b[n_pre].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            pre_b[n_pre].Transition.StateBefore = st;
+            pre_b[n_pre].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            n_pre++;
+        }
+    }
+    if (n_pre)
+        ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, n_pre, pre_b);
+
+    for (i = 0; i < n; ++i)
+    {
+        struct xs_resource *sr = cl->tex_rb[i].res;
+        D3D12_RESOURCE_STATES st = cl->tex_rb[i].state;
+        DXGI_FORMAT copy_fmt;
+        UINT bpp;
+        UINT32 w, h, row_pitch;
+        UINT64 slice_bytes, slot = 0;
+        D3D12_TEXTURE_COPY_LOCATION d, s;
+        struct xs_readback rec;
+
+        if (!sr || !sr->host_res) continue;
+        copy_fmt = xs_concrete_copy_format(sr->host_desc.Format ? sr->host_desc.Format : sr->desc.Format);
+        bpp = xs_copy_format_bytes(copy_fmt);
+        w = (UINT32)sr->desc.Width;
+        h = sr->desc.Height;
+        if (bpp && w && h)
+        {
+            row_pitch = (w * bpp + 255u) & ~255u;
+            slice_bytes = (UINT64)row_pitch * h;
+            if (xs_rb_alloc_slot(cl->dev, slice_bytes, 512ull, &slot))
+            {
+                memset(&d, 0, sizeof(d));
+                d.pResource = cl->dev->rb_buf;
+                d.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                d.PlacedFootprint.Offset = slot;
+                d.PlacedFootprint.Footprint.Format = copy_fmt;
+                d.PlacedFootprint.Footprint.Width = w;
+                d.PlacedFootprint.Footprint.Height = h;
+                d.PlacedFootprint.Footprint.Depth = 1;
+                d.PlacedFootprint.Footprint.RowPitch = row_pitch;
+                memset(&s, 0, sizeof(s));
+                s.pResource = sr->host_res;
+                s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                s.SubresourceIndex = 0;
+                ID3D12GraphicsCommandList6_CopyTextureRegion(cl->host_cl, &d, 0, 0, 0, &s, NULL);
+
+                memset(&rec, 0, sizeof(rec));
+                rec.title_va = sr->xbox_va;
+                rec.res_cookie = (UINT64)(UINT_PTR)sr;
+                rec.rb_off = (UINT32)slot;
+                rec.bytes = (UINT32)slice_bytes;
+                rec.row_pitch = row_pitch;
+                rec.kind = XS_RB_TEXTURE;
+                xs_cl_push_readback(cl, &rec);
+            }
+        }
+        if (st != D3D12_RESOURCE_STATE_COPY_SOURCE)
+        {
+            memset(&post_b[n_post], 0, sizeof(post_b[n_post]));
+            post_b[n_post].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            post_b[n_post].Transition.pResource = sr->host_res;
+            post_b[n_post].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            post_b[n_post].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            post_b[n_post].Transition.StateAfter = st;
+            n_post++;
+        }
+    }
+    if (n_post)
+        ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, n_post, post_b);
+}
+
 static void WINAPI xs_cl_CopyBufferRegion(struct xs_cmd_list *cl, struct xs_resource *dst, UINT64 doff,
         struct xs_resource *src, UINT64 soff, UINT64 bytes)
 {
+    static int s_no_rb = -1;
     xs_cl_cmd_mark(cl, "CopyBufferRegion");
     dbg_bc_site(cl, 5);
+    if (s_no_rb < 0) s_no_rb = XS_GETENV("XS_NO_READBACK") ? 1 : 0;
     if (cl->host_cl && dst && dst->host_res && src && src->host_res && bytes)
     {
         if (cl->dev->dump_collect && XS_GETENV("XS_DUMP_EI_ARENA"))
@@ -3425,6 +3947,23 @@ static void WINAPI xs_cl_CopyBufferRegion(struct xs_cmd_list *cl, struct xs_reso
         cl->hud_copies++;
         xs_diag_copy_add(cl, 0, 1); xs_diag_copy_add(cl, 1, (LONG64)bytes);
         ID3D12GraphicsCommandList6_CopyBufferRegion(cl->host_cl, dst->host_res, doff, src->host_res, soff, bytes);
+        if (!s_no_rb && dst->is_placed_x && dst->cpu_ptr && dst->xbox_va
+                && bytes <= (256u << 10) && doff + bytes <= dst->desc.Width && soff + bytes <= src->desc.Width)
+        {
+            UINT64 slot = 0;
+            if (xs_rb_alloc_slot(cl->dev, bytes, 256ull, &slot))
+            {
+                struct xs_readback rec;
+                ID3D12GraphicsCommandList6_CopyBufferRegion(cl->host_cl, cl->dev->rb_buf, slot,
+                        src->host_res, soff, bytes);
+                memset(&rec, 0, sizeof(rec));
+                rec.title_va = dst->xbox_va + doff;
+                rec.rb_off = (UINT32)slot;
+                rec.bytes = (UINT32)bytes;
+                rec.kind = XS_RB_BUFFER_MERGE;
+                xs_cl_push_readback(cl, &rec);
+            }
+        }
     }
 }
 
@@ -3759,69 +4298,114 @@ static void xs_land_linear_copy(struct xs_device *dev, struct xs_linear_copy *c)
                 c->range.last - c->range.first + 1, status);
 }
 
-/* Put what a GPU copy wrote into a title buffer at the title's address when the list has run.
- * The console shares memory: after a texture-to-buffer copy the title simply reads the bytes (it meters its
- * exposure this way every frame, from 5x1 and 1x1 float targets). Our host buffer for a placed buffer is a separate
- * object, so the copy is repeated into the device's mapped read-back ring and landed by the queue's completion
- * worker (xs_apply_readback), before the values that tell the title the list is done. */
-void xs_apply_readback(struct xs_device *dev, const struct xs_readback *r)
+static void xs_apply_buffer_readback_bytes(struct xs_device *dev, UINT64 title_va, const BYTE *src_bytes,
+        UINT32 bytes, bool merge_shadow)
 {
     UINT64 off = 0;
     struct xs_resource *res;
+
+    if (!dev || !title_va || !src_bytes || !bytes) return;
+    res = xs_va_lookup(dev, title_va, &off);
+    if (!res)
+    {
+        if (!IsBadWritePtr((void *)(UINT_PTR)title_va, bytes))
+            memcpy((void *)(UINT_PTR)title_va, src_bytes, bytes);
+        return;
+    }
+    if (!res->cpu_ptr || off + bytes > res->size_bytes) return;
+    if (IsBadWritePtr((BYTE *)res->cpu_ptr + off, bytes)) return;
+    if (res->sparse)
+    {
+        xs_sparse_accept_readback(res, off, src_bytes, bytes);
+        return;
+    }
+    if (merge_shadow && res->uav_buf_shadow && off + bytes <= res->desc.Width)
+    {
+        BYTE *cpu = (BYTE *)res->cpu_ptr + off;
+        BYTE *shd = res->uav_buf_shadow + off;
+        UINT32 i = 0;
+        EnterCriticalSection(&dev->upload_lock);
+        for (; i + 4u <= bytes; i += 4u)
+        {
+            UINT32 c, s, g;
+            memcpy(&c, cpu + i, 4);
+            memcpy(&s, shd + i, 4);
+            memcpy(&g, src_bytes + i, 4);
+            if (c == s) memcpy(cpu + i, &g, 4);
+            memcpy(shd + i, &g, 4);
+        }
+        for (; i < bytes; ++i)
+        {
+            BYTE g = src_bytes[i];
+            if (cpu[i] == shd[i]) cpu[i] = g;
+            shd[i] = g;
+        }
+        LeaveCriticalSection(&dev->upload_lock);
+        return;
+    }
+    {
+        bool sync_shadow = res->uav_buf_shadow && off + bytes <= res->desc.Width;
+        if (sync_shadow) EnterCriticalSection(&dev->upload_lock);
+        memcpy((BYTE *)res->cpu_ptr + off, src_bytes, bytes);
+        if (res->mapped_upload_ptr && off + bytes <= res->desc.Width)
+            memcpy((BYTE *)res->mapped_upload_ptr + off, src_bytes, bytes);
+        if (sync_shadow)
+        {
+            memcpy(res->uav_buf_shadow + off, src_bytes, bytes);
+            LeaveCriticalSection(&dev->upload_lock);
+        }
+    }
+}
+
+/* Put what a GPU write or copy produced into unified title memory when the list has run,
+ * before bottom-of-pipe timeline labels wake CPU consumers. */
+void xs_apply_readback(struct xs_device *dev, const struct xs_readback *r)
+{
+    const BYTE *src_bytes;
+
     if (r->linear)
     {
         xs_land_linear_copy(dev, r->linear);
         return;
     }
     if (!dev || !dev->rb_ptr || !r->bytes || (UINT64)r->rb_off + r->bytes > dev->rb_size) return;
-    res = xs_va_lookup(dev, r->title_va, &off);
-    if (xs_eiprobe_enabled() && xs_eiprobe_hash_frame(dev->dbg_present_count + 1))
-        WARN("RBLAND f=%I64u va=%#I64x bytes=%u res=%p hash=%016I64x\n", dev->dbg_present_count + 1, r->title_va,
-                r->bytes, res, xs_eiprobe_hash_bytes((UINT_PTR)(dev->rb_ptr + r->rb_off), r->bytes));
-    if (!res || !res->cpu_ptr || off + r->bytes > res->size_bytes) return;
-    if (IsBadWritePtr((BYTE *)res->cpu_ptr + off, r->bytes)) return; /* the title may have unmapped the pages */
-    if (res->sparse)
+    src_bytes = dev->rb_ptr + r->rb_off;
+
+    if (r->kind == XS_RB_TEXTURE)
     {
-        xs_sparse_accept_readback(res, off, dev->rb_ptr + r->rb_off, r->bytes);
+        static LONG s_tex_rb_logs;
+        bool ok = xs_resource_tile_into_cpu(dev, r->title_va, r->res_cookie, src_bytes, r->row_pitch, r->bytes,
+                0, NULL, 0);
+        LONG n = InterlockedIncrement(&s_tex_rb_logs);
+        if (n <= 24 || !(n & (n - 1)))
+            WARN("TEX_RB #%ld f=%I64u va=%#I64x pitch=%u bytes=%u ok=%u w0=%08x\n",
+                    (long)n, dev->dbg_present_count, r->title_va, r->row_pitch, r->bytes, ok ? 1u : 0u,
+                    r->bytes >= 4 ? *(const UINT32 *)src_bytes : 0u);
         return;
     }
+    if (r->kind == XS_RB_TEX_TO_VA)
     {
-        bool sync_shadow = res->uav_buf_shadow && off + r->bytes <= res->desc.Width;
-        if (sync_shadow) EnterCriticalSection(&dev->upload_lock);
-        memcpy((BYTE *)res->cpu_ptr + off, dev->rb_ptr + r->rb_off, r->bytes);
-        /* keep our own copies in step, so that the next CPU-to-GPU sync finds nothing to push */
-        if (res->mapped_upload_ptr && off + r->bytes <= res->desc.Width)
-            memcpy((BYTE *)res->mapped_upload_ptr + off, dev->rb_ptr + r->rb_off, r->bytes);
-        if (sync_shadow)
+        BYTE *tmp = HeapAlloc(GetProcessHeap(), 0, r->bytes);
+        if (tmp)
         {
-            memcpy(res->uav_buf_shadow + off, dev->rb_ptr + r->rb_off, r->bytes);
-            LeaveCriticalSection(&dev->upload_lock);
+            if (xs_resource_tile_into_cpu(dev, 0, r->res_cookie, src_bytes,
+                    r->row_pitch, 0, r->src_sub_off, tmp, r->bytes))
+                xs_apply_buffer_readback_bytes(dev, r->title_va, tmp, r->bytes, true);
+            HeapFree(GetProcessHeap(), 0, tmp);
         }
+        return;
     }
-}
-
-static UINT xs_copy_format_bytes(DXGI_FORMAT f)
-{
-    switch (f)
+    if (r->kind == XS_RB_RAW_VA)
     {
-    case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_SINT:
-    case DXGI_FORMAT_R32G32B32A32_TYPELESS: return 16;
-    case DXGI_FORMAT_R32G32B32_FLOAT: case DXGI_FORMAT_R32G32B32_UINT: case DXGI_FORMAT_R32G32B32_SINT: return 12;
-    case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM: case DXGI_FORMAT_R16G16B16A16_UINT:
-    case DXGI_FORMAT_R16G16B16A16_SNORM: case DXGI_FORMAT_R16G16B16A16_SINT: case DXGI_FORMAT_R16G16B16A16_TYPELESS:
-    case DXGI_FORMAT_R32G32_FLOAT: case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R32G32_SINT:
-    case DXGI_FORMAT_R32G32_TYPELESS: return 8;
-    case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_R32_UINT: case DXGI_FORMAT_R32_SINT: case DXGI_FORMAT_R32_TYPELESS:
-    case DXGI_FORMAT_D32_FLOAT: case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-    case DXGI_FORMAT_R8G8B8A8_UINT: case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM:
-    case DXGI_FORMAT_R10G10B10A2_UNORM: case DXGI_FORMAT_R10G10B10A2_UINT: case DXGI_FORMAT_R11G11B10_FLOAT:
-    case DXGI_FORMAT_R16G16_FLOAT: case DXGI_FORMAT_R16G16_UNORM: case DXGI_FORMAT_R16G16_UINT:
-    case DXGI_FORMAT_R16G16_SNORM: case DXGI_FORMAT_R16G16_SINT: return 4;
-    case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_R16_UINT: case DXGI_FORMAT_R16_SINT:
-    case DXGI_FORMAT_D16_UNORM: case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_R8G8_UINT: return 2;
-    case DXGI_FORMAT_R8_UNORM: case DXGI_FORMAT_R8_UINT: case DXGI_FORMAT_A8_UNORM: return 1;
-    default: return 0;
+        if (!IsBadWritePtr((void *)(UINT_PTR)r->title_va, r->bytes))
+            memcpy((void *)(UINT_PTR)r->title_va, src_bytes, r->bytes);
+        return;
     }
+
+    if (xs_eiprobe_enabled() && xs_eiprobe_hash_frame(dev->dbg_present_count + 1))
+        WARN("RBLAND f=%I64u va=%#I64x bytes=%u kind=%u hash=%016I64x\n", dev->dbg_present_count + 1, r->title_va,
+                r->bytes, (UINT)r->kind, xs_eiprobe_hash_bytes((UINT_PTR)src_bytes, r->bytes));
+    xs_apply_buffer_readback_bytes(dev, r->title_va, src_bytes, r->bytes, r->kind == XS_RB_BUFFER_MERGE);
 }
 
 /* dst: the title's destination (a placed footprint in a title-memory buffer), s: host source location. */
@@ -3830,10 +4414,11 @@ static void xs_cl_note_readback(struct xs_cmd_list *cl, struct xs_resource *dr, 
 {
     struct xs_device *dev = cl->dev;
     const D3D12_SUBRESOURCE_FOOTPRINT *fp = &dst->PlacedFootprint.Footprint;
-    UINT bpp = xs_copy_format_bytes(xs_sanitize_format(fp->Format));
+    UINT bpp = xs_copy_format_bytes(xs_concrete_copy_format(fp->Format));
     UINT64 w = box ? box->right - box->left : fp->Width, h = box ? box->bottom - box->top : fp->Height;
-    UINT64 need, first, bytes, slot;
+    UINT64 need, first, bytes, slot = 0;
     D3D12_TEXTURE_COPY_LOCATION d;
+    struct xs_readback rec;
     static LONG s_logs;
     LONG n = InterlockedIncrement(&s_logs);
 
@@ -3846,57 +4431,23 @@ static void xs_cl_note_readback(struct xs_cmd_list *cl, struct xs_resource *dr, 
     bytes = (h - 1) * fp->RowPitch + w * bpp;
     need = (first + bytes + 511ull) & ~511ull;
     if (need > (8u << 20) || dst->PlacedFootprint.Offset + first + bytes > dr->desc.Width) return;
+    if (!xs_rb_alloc_slot(dev, need, 512ull, &slot)) return;
 
-    if (!dev->rb_ptr)
-    {
-        D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1 };
-        D3D12_RESOURCE_DESC rd;
-        ID3D12Resource *buf = NULL;
-        void *p = NULL;
-        memset(&rd, 0, sizeof(rd));
-        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        rd.Width = 64u << 20;
-        rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1; rd.SampleDesc.Count = 1;
-        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        if (FAILED(ID3D12Device2_CreateCommittedResource(dev->host_dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
-                D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void **)&buf)) || !buf) return;
-        if (FAILED(ID3D12Resource_Map(buf, 0, NULL, &p)) || !p) { ID3D12Resource_Release(buf); return; }
-        EnterCriticalSection(&dev->lock);
-        if (!dev->rb_ptr) { dev->rb_buf = buf; dev->rb_size = 64u << 20; dev->rb_ptr = p; buf = NULL; }
-        LeaveCriticalSection(&dev->lock);
-        if (buf) { ID3D12Resource_Unmap(buf, 0, NULL); ID3D12Resource_Release(buf); }
-    }
-    /* ring: a slot is reused only after 64 MiB of later copies, long after its list has run */
-    for (;;)
-    {
-        LONG head = dev->rb_head, start = head, next;
-        if ((UINT64)start + need > dev->rb_size) start = 0;
-        next = (LONG)(start + need);
-        if (InterlockedCompareExchange(&dev->rb_head, next, head) == head) { slot = (UINT64)start; break; }
-    }
     d = *dst;
     d.pResource = dev->rb_buf;
     d.PlacedFootprint.Offset = slot;
-    d.PlacedFootprint.Footprint.Format = xs_sanitize_format(fp->Format);
+    d.PlacedFootprint.Footprint.Format = xs_concrete_copy_format(fp->Format);
     ID3D12GraphicsCommandList6_CopyTextureRegion(cl->host_cl, &d, x, y, z, s, box);
 
-    if (cl->rb_count == cl->rb_cap)
-    {
-        UINT32 nc = cl->rb_cap ? cl->rb_cap * 2 : 16;
-        struct xs_readback *nr = cl->rb ? HeapReAlloc(GetProcessHeap(), 0, cl->rb, nc * sizeof(*nr))
-                : HeapAlloc(GetProcessHeap(), 0, nc * sizeof(*nr));
-        if (!nr) return;
-        cl->rb = nr;
-        cl->rb_cap = nc;
-    }
-    cl->rb[cl->rb_count].linear = NULL;
-    cl->rb[cl->rb_count].title_va = dr->xbox_va + dst->PlacedFootprint.Offset + first;
-    cl->rb[cl->rb_count].rb_off = (UINT32)(slot + first);
-    cl->rb[cl->rb_count].bytes = (UINT32)bytes;
-    cl->rb_count++;
+    memset(&rec, 0, sizeof(rec));
+    rec.title_va = dr->xbox_va + dst->PlacedFootprint.Offset + first;
+    rec.rb_off = (UINT32)(slot + first);
+    rec.bytes = (UINT32)bytes;
+    rec.kind = XS_RB_BUFFER_DIRECT;
+    if (!xs_cl_push_readback(cl, &rec)) return;
     if (xs_eiprobe_enabled() && xs_eiprobe_hash_frame(dev->dbg_present_count + 1))
         WARN("RBREC f=%I64u cl=%p va=%#I64x bytes=%u fmt=%u %ux%u\n", dev->dbg_present_count + 1, cl,
-                cl->rb[cl->rb_count - 1].title_va, (UINT)bytes, (UINT)fp->Format, (UINT)fp->Width, (UINT)fp->Height);
+                rec.title_va, (UINT)bytes, (UINT)fp->Format, (UINT)fp->Width, (UINT)fp->Height);
 }
 
 static void WINAPI xs_cl_CopyTextureRegion(struct xs_cmd_list *cl, const D3D12_TEXTURE_COPY_LOCATION *dst,
@@ -3927,7 +4478,10 @@ static void WINAPI xs_cl_CopyTextureRegion(struct xs_cmd_list *cl, const D3D12_T
     {
         struct xs_resource *dr = (struct xs_resource *)d.pResource;
         if (dr->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+        {
             __atomic_store_n(&dr->gpu_written, true, __ATOMIC_RELEASE);
+            xs_cl_note_tex_readback(cl, dr, D3D12_RESOURCE_STATE_COPY_DEST);
+        }
         d.pResource = dr->host_res;
     }
     if (s.pResource)
@@ -3990,7 +4544,10 @@ static void WINAPI xs_cl_CopyResource(struct xs_cmd_list *cl, struct xs_resource
         cl->hud_copies++;
         xs_diag_copy_add(cl, 3, 1);
         if (dst->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+        {
             __atomic_store_n(&dst->gpu_written, true, __ATOMIC_RELEASE);
+            xs_cl_note_tex_readback(cl, dst, D3D12_RESOURCE_STATE_COPY_DEST);
+        }
         ID3D12GraphicsCommandList6_CopyResource(cl->host_cl, dst->host_res, src->host_res);
     }
 }
@@ -4009,7 +4566,10 @@ static void WINAPI xs_cl_ResolveSubresource(struct xs_cmd_list *cl, struct xs_re
         cl->hud_copies++;
         xs_diag_copy_add(cl, 3, 1);
         if (dst->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+        {
             __atomic_store_n(&dst->gpu_written, true, __ATOMIC_RELEASE);
+            xs_cl_note_tex_readback(cl, dst, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+        }
         ID3D12GraphicsCommandList6_ResolveSubresource(cl->host_cl, dst->host_res, ds, src->host_res, ss, xs_sanitize_format(fmt));
     }
 }
@@ -4469,69 +5029,6 @@ static inline void xs_cl_emit_full_barrier(struct xs_cmd_list *cl)
     }
 }
 
-/* A byte comparison with the upload shadow misses a repeated CPU constructor
- * when intervening GPU work has overwritten the placed buffer. Publish only
- * the live constructor's CBV and only into its installed native backing. */
-static void xs_cl_copy_cloth_control(struct xs_cmd_list *cl, struct xs_resource *res, UINT64 guest_va)
-{
-    const BYTE *row;
-    UINT64 off, base, upload_va;
-    UINT i, src_off;
-    SIZE_T read;
-    ID3D12Resource *src;
-    BYTE snapshot[80], *data;
-
-    off = guest_va - res->xbox_va;
-    if (off > res->desc.Width || res->desc.Width - off < sizeof(snapshot)) return;
-    row = cl->cur_pso->cloth_records;
-    for (i = 0; i < 1280; ++i, row += 176)
-        if (ReadAcquire64((const LONG64 *)(row + 80)) == guest_va) break;
-    if (i == 1280 || !ReadProcessMemory(GetCurrentProcess(), (BYTE *)res->cpu_ptr + off, snapshot,
-            sizeof(snapshot), &read) || read != sizeof(snapshot) || memcmp(row, snapshot, sizeof(snapshot))
-            || ReadAcquire64((const LONG64 *)(row + 80)) != guest_va) return;
-    base = ID3D12Resource_GetGPUVirtualAddress(res->host_res);
-    if (res->host_va < base || !(data = xs_cmd_alloc_indirect_upload(cl->alloc, sizeof(snapshot), 0,
-            &upload_va, &src, &src_off))) return;
-    memcpy(data, snapshot, sizeof(snapshot));
-    xs_cl_close_compute_batch(cl);
-    xs_cl_flush_deferred_barriers(cl);
-    xs_vkd3d_full_barrier((ID3D12GraphicsCommandList *)cl->host_cl);
-    ID3D12GraphicsCommandList6_CopyBufferRegion(cl->host_cl, res->host_res, res->host_va - base + off,
-            src, src_off, sizeof(snapshot));
-    xs_vkd3d_full_barrier((ID3D12GraphicsCommandList *)cl->host_cl);
-    TRACE("Published cloth control %#I64x from constructor row %u.\n", guest_va, i);
-}
-
-static void xs_cl_publish_cloth_control(struct xs_cmd_list *cl)
-{
-    const struct xs_desc_heap *heap = cl->cmp_tbl_heap[1];
-    UINT64 slot = (UINT64)cl->cmp_tbl_idx[1] + 7, guest_va;
-    const struct xs_desc_entry *entry;
-    struct xs_desc_lock_guard guard;
-    struct xs_resource *res;
-    UINT page;
-
-    if (!heap || !heap->entries || slot >= heap->desc.NumDescriptors
-            || !xs_enhanced_barrier_ready() || !xs_vkd3d_full_barrier) return;
-    page = slot >> XS_DESC_PAGE_SHIFT;
-    xs_desc_lock_pages(cl->dev, heap->heap_id, page, page, &guard);
-    entry = &heap->entries[slot];
-    res = entry->res;
-    guest_va = entry->gpu_va;
-    if (entry->kind == XS_DESC_CBV && entry->size_bytes == 80 && res && res->is_placed_x
-            && res->uav_buf_shadow && res->host_res && res->cpu_ptr && guest_va >= res->xbox_va
-            && entry->staged_host_va == res->host_va + (guest_va - res->xbox_va))
-        IUnknown_AddRef((IUnknown *)res);
-    else
-        res = NULL;
-    xs_desc_unlock_pages(cl->dev, &guard);
-    if (res)
-    {
-        xs_cl_copy_cloth_control(cl, res, guest_va);
-        IUnknown_Release((IUnknown *)res);
-    }
-}
-
 static void xs_cl_emit_transition(ID3D12GraphicsCommandList6 *hcl, ID3D12Resource *res,
         D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
 {
@@ -4944,6 +5441,15 @@ static UINT32 WINAPI xs_cl_ResourceBarrier(struct xs_cmd_list *cl, UINT num, con
             }
             if (cl->dev->dump_collect && ((b.Transition.StateBefore | b.Transition.StateAfter) & D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
                 xs_dump_note_target(cl->dev, xr, 'U', false);
+            if ((b.Transition.StateBefore & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_RENDER_TARGET
+                    | D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_RESOLVE_DEST))
+                    && xs_tex_wants_cpu_readback(xr))
+            {
+                __atomic_store_n(&xr->gpu_written, true, __ATOMIC_RELEASE);
+                xs_cl_note_tex_readback(cl, xr, b.Transition.StateAfter);
+            }
+            else
+                xs_cl_update_tex_readback_state(cl, xr, b.Transition.StateAfter);
             xr->current_state = b.Transition.StateAfter;
             hb[out_n++] = b;
         }
@@ -5758,7 +6264,10 @@ static void WINAPI xs_cl_OMSetRenderTargets(struct xs_cmd_list *cl, UINT num_rt,
             __atomic_store_n(&dr->gpu_written, true, __ATOMIC_RELEASE);
         for (i = 0; i < num_rt; ++i)
             if (new_rts[i] && new_rts[i]->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+            {
                 __atomic_store_n(&new_rts[i]->gpu_written, true, __ATOMIC_RELEASE);
+                xs_cl_note_tex_readback(cl, new_rts[i], D3D12_RESOURCE_STATE_RENDER_TARGET);
+            }
         if (cl->dev->dlssg)
             cl->dlssg_rt0 = num_rt ? new_rts[0] : NULL;
         if (cl->dev->dump_collect || xs_dump_targets_wanted())
@@ -5869,7 +6378,10 @@ static void WINAPI xs_cl_ClearRTV(struct xs_cmd_list *cl, D3D12_CPU_DESCRIPTOR_H
     {
         if (dh && idx < dh->desc.NumDescriptors && dh->entries[idx].res
                 && dh->entries[idx].res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+        {
             __atomic_store_n(&dh->entries[idx].res->gpu_written, true, __ATOMIC_RELEASE);
+            xs_cl_note_tex_readback(cl, dh->entries[idx].res, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        }
         xs_diag_copy_add(cl, 9, 1);
         if (rgba && dh && idx < dh->desc.NumDescriptors && dh->entries[idx].format == DXGI_FORMAT_A8_UNORM)
         {
@@ -5916,7 +6428,10 @@ static void WINAPI xs_cl_ClearUAVUint(struct xs_cmd_list *cl, D3D12_GPU_DESCRIPT
         if (hres)
         {
             if (r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+            {
                 __atomic_store_n(&r->gpu_written, true, __ATOMIC_RELEASE);
+                xs_cl_note_tex_readback(cl, r, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            }
             xs_diag_copy_add(cl, 8, 1);
             ID3D12GraphicsCommandList6_ClearUnorderedAccessViewUint(cl->host_cl, hg, hc, hres, v, nr, rects);
             if (hres == r->uav_depth_twin) InterlockedOr(&r->uav_twin_dirty, 1);
@@ -5948,7 +6463,10 @@ static void WINAPI xs_cl_ClearUAVFloat(struct xs_cmd_list *cl, D3D12_GPU_DESCRIP
         if (hres)
         {
             if (r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+            {
                 __atomic_store_n(&r->gpu_written, true, __ATOMIC_RELEASE);
+                xs_cl_note_tex_readback(cl, r, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            }
             xs_diag_copy_add(cl, 8, 1);
             ID3D12GraphicsCommandList6_ClearUnorderedAccessViewFloat(cl->host_cl, hg, hc, hres, v, nr, rects);
             if (hres == r->uav_depth_twin) InterlockedOr(&r->uav_twin_dirty, 1);
@@ -6361,12 +6879,15 @@ static void xs_cl_collect_indexed_streams(struct xs_cmd_list *cl, UINT groups)
             || index + 185 >= global->desc.NumDescriptors || !local || !local->entries
             || cl->cmp_tbl_idx[1] >= local->desc.NumDescriptors) return;
     table = global->entries + index;
-    if (table[86].res != arena || table[86].kind != XS_DESC_SRV || table[86].gpu_va != arena->xbox_va
+    /* The model, argument templates and sentinel precede their header.
+     * Bound the entire chain by the arena SRV the cull shader actually reads. */
+    width = min(width, (UINT64)table[86].size_bytes);
+    if (!xs_buffer_srv_targets(&table[86], arena, width) || table[86].gpu_va != arena->xbox_va
             || table[185].res != arena || table[185].kind != XS_DESC_UAV || table[185].gpu_va != arena->xbox_va) return;
     table = local->entries + cl->cmp_tbl_idx[1];
-    if (table->kind != XS_DESC_SRV || table->res != arena || table->gpu_va < arena->xbox_va
-            || (off = table->gpu_va - arena->xbox_va) > width || (off & 3)
-            || groups * 4ull > min((UINT64)table->size_bytes, width - off)) return;
+    if (!xs_buffer_srv_targets(table, arena, (UINT64)groups * sizeof(UINT32))) return;
+    off = table->gpu_va - arena->xbox_va;
+    if (off & 3) return;
     __TRY
     {
         const UINT32 *map = (const UINT32 *)(cpu + off);
@@ -6553,7 +7074,8 @@ static void xs_dump_publish_index_test(struct xs_cmd_list *cl, struct xs_resourc
     UINT32 *word;
     SIZE_T read;
 
-    if (!groups || groups > ARRAY_SIZE(offsets) || table->res != arena || !arena->cpu_ptr
+    if (!groups || groups > ARRAY_SIZE(offsets) || !xs_buffer_srv_targets(table, arena, groups * sizeof(UINT32))
+            || !arena->cpu_ptr
             || arena->host_va != ID3D12Resource_GetGPUVirtualAddress(arena->host_res)
             || table->gpu_va < arena->xbox_va || table->gpu_va - arena->xbox_va > width
             || groups * 4 > width - (table->gpu_va - arena->xbox_va)
@@ -6637,11 +7159,11 @@ static void xs_dump_index_counts_before_cull(struct xs_cmd_list *cl, UINT groups
         WARN("INDEX_GROUPS f=%I64d id=%u sh=%08x cl=%#x groups=%u ud2=%u t1=%u kind=%u va=%#I64x bytes=%u parent=%#I64x\n",
                 frame, id, tag, cl->ckpt_serial, groups, cl->cmp_user_data[2], cl->dbg_cmp_tbl_idx[1],
                 entry->kind, entry->gpu_va, entry->size_bytes, entry->res ? entry->res->xbox_va : 0);
-        if (entry->kind == XS_DESC_SRV && groups && groups <= (1u << 18) && entry->size_bytes >= groups * 4)
+        if (groups && groups <= (1u << 18) && xs_buffer_srv_targets(entry, arena, groups * sizeof(UINT32)))
         {
             xs_cl_close_compute_batch(cl);
             xs_vkd3d_full_barrier((ID3D12GraphicsCommandList *)cl->host_cl);
-            xs_eiprobe_span(cl, entry->res, entry->gpu_va, groups * 4, id, 84);
+            xs_eiprobe_span(cl, arena, entry->gpu_va, groups * 4, id, 84);
             xs_vkd3d_full_barrier((ID3D12GraphicsCommandList *)cl->host_cl);
             if (XS_GETENV("XS_DUMP_INDEX_RESET_TEST"))
                 xs_dump_publish_index_test(cl, arena, entry, groups, id);
@@ -6758,6 +7280,8 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
 
     {
         static int s_indirect_clamp = -1;
+        bool domain = clamp_kind == 3u && cl->cur_pso->domain_mesh_1d;
+
         if (s_indirect_clamp < 0)
         {
             const char *e = XS_GETENV("XS_INDIRECT_CLAMP");
@@ -6765,7 +7289,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
             else if (e && e[0] == '2' && !e[1]) s_indirect_clamp = 2;
             else s_indirect_clamp = 0;
         }
-        if (!s_indirect_clamp && clamp_kind == 3u && max_cnt == 1 && !cnt && cl->dev->mesh_merge_direct
+        if (!s_indirect_clamp && !domain && clamp_kind == 3u && max_cnt == 1 && !cnt && cl->dev->mesh_merge_direct
                 && xs_cl_can_merge_mesh(cl) && cl->cur_gfx_rs->mesh_merge.addresses
                 && !cl->cur_pso->dump_indirect_record && !xs_eiprobe_enabled())
         {
@@ -6773,7 +7297,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
 
             if (pipeline && xs_cl_emit_mesh_merge(cl, pipeline, NULL, arg, 0, aoff)) return;
         }
-        if (s_indirect_clamp && !cl->cur_pso->dump_indirect_record
+        if ((s_indirect_clamp || domain) && !cl->cur_pso->dump_indirect_record
                 && (s_indirect_clamp == 1 ? clamp_kind <= 3u : clamp_kind == 3u)
                 && cl->m_Type != D3D12_COMMAND_LIST_TYPE_COPY && (UINT)cl->m_Type < 4u
                 && xs_device_ensure_indirect_clamp(cl->dev))
@@ -6793,8 +7317,11 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                 && xs_cl_get_indirect_initializer(cl, &initializer_stride, &initializer_slot, &initializer_table);
         bool regular_window = false, mesh_merge;
 
-        if (initializer) cl->eiw_res = NULL;
-        if (clamp_kind == 3u && max_cnt == 1 && !cnt && xs_cl_can_merge_mesh(cl))
+        /* A tessellation producer can write the next record between two
+         * executes. Convert exactly the requested span at execution time,
+         * without consuming or publishing a speculative scratch window. */
+        if (initializer || domain) cl->eiw_res = NULL;
+        if (!domain && clamp_kind == 3u && max_cnt == 1 && !cnt && xs_cl_can_merge_mesh(cl))
         {
             mesh_merge_pso = ReadPointerAcquire((void *const volatile *)&cl->cur_pso->mesh_merge_pso);
             if (cl->cur_pso->rs->mesh_merge_texel.host_rs)
@@ -6807,7 +7334,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
             const char *e = XS_GETENV("XS_EI_WINDOW");
             window = !e || strcmp(e, "0");
         }
-        if (!initializer && !mesh_merge && window && max_cnt == 1 && !cnt)
+        if (!domain && !initializer && !mesh_merge && window && max_cnt == 1 && !cnt)
         {
             UINT32 observed_spacing = 0;
 
@@ -6847,7 +7374,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
             }
         }
 
-        if (cl->dev->indirect_batch_pso && max_cnt == 1 && !cnt && clamp_kind != 2u
+        if (!domain && cl->dev->indirect_batch_pso && max_cnt == 1 && !cnt && clamp_kind != 2u
                 && (!regular_window || cl->ei_batch.table)
                 && cl->m_Type == D3D12_COMMAND_LIST_TYPE_DIRECT && cl->alloc && !cl->indirect_predicated
                 && !cl->dbg_bc_buf && !cl->dbg_ts_heap && !cl->dev->dump_collect && xs_cl_indirect_read_only(cl))
@@ -6896,7 +7423,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
         }
         xs_cl_close_indirect_batch(cl);
         xs_cl_close_mesh_merge(cl);
-        if (!initializer && !table && window && max_cnt == 1 && !cnt)
+        if (!domain && !initializer && !table && window && max_cnt == 1 && !cnt)
         {
             /* Open a window here: up to 64 KiB of records at the learned spacing */
             if (arg->ei_spacing >= stride && arg->ei_spacing >= min_stride && !(arg->ei_spacing & 3))
@@ -7014,7 +7541,7 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                 dst_base = dst_off & ~255ull;
                 cnt_base = cnt && cnt_va ? (coff & ~255ull) : 0;
 
-                pc[0] = clamp_kind;
+                pc[0] = domain ? XS_INDIRECT_DOMAIN_MESH : clamp_kind;
                 pc[1] = clamp_stride / 4u;
                 pc[2] = eff_max;
                 pc[3] = (UINT32)((aoff - src_base) / 4u);
@@ -7142,6 +7669,13 @@ static void xs_cl_ExecuteIndirect_i(struct xs_cmd_list *cl, struct xs_cmd_sig *s
                     cl->eiw_kind = clamp_kind;
                     cl->eiw_stride = stride;
                     eff_max = 1;
+                }
+                if (domain)
+                {
+                    static LONG logged;
+                    if (!InterlockedExchange(&logged, 1))
+                        WARN("Converting tessellation mesh indirect records on GPU, stride %u count %u.\n",
+                                stride, eff_max);
                 }
                 ID3D12GraphicsCommandList6_ExecuteIndirect(cl->host_cl, sig->host_sig, eff_max,
                         cl->indirect_scratch, dst_off, cnt ? cnt->host_res : NULL, coff);
@@ -7364,15 +7898,18 @@ static void xs_trace_memop(struct xs_cmd_list *cl, const char *what, UINT64 dst_
 static void WINAPI xs_cl_CopyMemoryToMemoryX(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADDRESS dst_va,
         D3D12_GPU_VIRTUAL_ADDRESS src_va, UINT64 size_bytes, UINT flags)
 {
+    static int s_no_rb = -1;
     UINT64 dst_off = 0, src_off = 0;
     struct xs_resource *dst_r, *src_r;
+    bool resolved = false, async_cpu_queued = false;
+
     xs_cl_cmd_mark(cl, "CopyMemoryToMemoryX");
     dbg_bc_site(cl, 13);
     if (!dst_va || !src_va || !size_bytes) return;
+    if (s_no_rb < 0) s_no_rb = XS_GETENV("XS_NO_READBACK") ? 1 : 0;
 
     dst_r = xs_va_lookup(cl->dev, dst_va, &dst_off);
     src_r = xs_va_lookup(cl->dev, src_va, &src_off);
-    xs_dbg_gpu_write_probe(cl, dst_va, size_bytes, "CopyMemoryToMemoryX", dst_r != NULL);
     xs_trace_timeline_write(cl->dev, dst_va, size_bytes, dst_r, "CopyMemoryToMemoryX");
     xs_trace_memop(cl, "copy", dst_va, size_bytes, dst_r, src_va, src_r);
 
@@ -7385,22 +7922,129 @@ static void WINAPI xs_cl_CopyMemoryToMemoryX(struct xs_cmd_list *cl, D3D12_GPU_V
         xs_diag_copy_add(cl, 4, 1); xs_diag_copy_add(cl, 5, (LONG64)size_bytes);
         ID3D12GraphicsCommandList6_CopyBufferRegion(cl->host_cl,
                 dst_r->host_res, dst_off, src_r->host_res, src_off, size_bytes);
+        resolved = true;
     }
 
-    if (dst_r && dst_r->cpu_ptr && src_r && src_r->cpu_ptr
-            && dst_off + size_bytes <= dst_r->size_bytes
-            && src_off + size_bytes <= src_r->size_bytes)
+    if (!s_no_rb && cl->host_cl && src_r && src_r->host_res
+            && src_r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+            && src_off + size_bytes <= src_r->desc.Width && size_bytes <= (1u << 20)
+            && ((src_r->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) || !src_r->cpu_ptr || !dst_r))
     {
-        bool sync_shadow = dst_r->uav_buf_shadow && dst_off + size_bytes <= dst_r->desc.Width;
-        if (sync_shadow) EnterCriticalSection(&cl->dev->upload_lock);
-        memcpy((BYTE *)dst_r->cpu_ptr + dst_off, (const BYTE *)src_r->cpu_ptr + src_off, (SIZE_T)size_bytes);
-        if (sync_shadow)
+        UINT64 slot = 0;
+        if (xs_rb_alloc_slot(cl->dev, size_bytes, 256ull, &slot))
         {
-            memcpy(dst_r->uav_buf_shadow + dst_off, (const BYTE *)src_r->cpu_ptr + src_off, (SIZE_T)size_bytes);
-            LeaveCriticalSection(&cl->dev->upload_lock);
+            struct xs_readback rec;
+            ID3D12GraphicsCommandList6_CopyBufferRegion(cl->host_cl, cl->dev->rb_buf, slot,
+                    src_r->host_res, src_off, size_bytes);
+            memset(&rec, 0, sizeof(rec));
+            rec.title_va = dst_va;
+            rec.rb_off = (UINT32)slot;
+            rec.bytes = (UINT32)size_bytes;
+            rec.kind = dst_r ? XS_RB_BUFFER_MERGE : XS_RB_RAW_VA;
+            if (xs_cl_push_readback(cl, &rec))
+            {
+                resolved = true;
+                async_cpu_queued = true;
+            }
         }
-        xs_resource_mark_cpu_dirty(dst_r);
     }
+    else if (!s_no_rb && cl->host_cl && src_r && src_r->host_res
+            && src_r->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && src_r->desc.MipLevels <= 1 && src_r->desc.DepthOrArraySize <= 1 && src_r->desc.SampleDesc.Count <= 1
+            && __atomic_load_n(&src_r->gpu_written, __ATOMIC_ACQUIRE) && size_bytes <= (1u << 20))
+    {
+        DXGI_FORMAT copy_fmt = xs_concrete_copy_format(src_r->host_desc.Format ? src_r->host_desc.Format : src_r->desc.Format);
+        UINT bpp = xs_copy_format_bytes(copy_fmt);
+        UINT32 w = (UINT32)src_r->desc.Width, h = src_r->desc.Height;
+        UINT32 row_pitch = (w * bpp + 255u) & ~255u;
+        UINT64 slice_bytes = (UINT64)row_pitch * h, slot = 0;
+        if (bpp && w && h && slice_bytes <= (2u << 20) && xs_rb_alloc_slot(cl->dev, slice_bytes, 512ull, &slot))
+        {
+            D3D12_RESOURCE_STATES st = xs_cl_get_tex_readback_state(cl, src_r) & 0x00ffffffu;
+            D3D12_TEXTURE_COPY_LOCATION d, s;
+            D3D12_RESOURCE_BARRIER b;
+            struct xs_readback rec;
+            if (cl->host_type == D3D12_COMMAND_LIST_TYPE_COPY)
+                st = (st & (D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_COPY_SOURCE))
+                        ? st : D3D12_RESOURCE_STATE_COMMON;
+            xs_cl_close_compute_batch(cl);
+            xs_cl_close_mesh_merge(cl);
+            xs_cl_flush_deferred_barriers(cl);
+            if (st != D3D12_RESOURCE_STATE_COPY_SOURCE)
+            {
+                memset(&b, 0, sizeof(b));
+                b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                b.Transition.pResource = src_r->host_res;
+                b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                b.Transition.StateBefore = st;
+                b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, 1, &b);
+            }
+            memset(&d, 0, sizeof(d));
+            d.pResource = cl->dev->rb_buf;
+            d.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            d.PlacedFootprint.Offset = slot;
+            d.PlacedFootprint.Footprint.Format = copy_fmt;
+            d.PlacedFootprint.Footprint.Width = w;
+            d.PlacedFootprint.Footprint.Height = h;
+            d.PlacedFootprint.Footprint.Depth = 1;
+            d.PlacedFootprint.Footprint.RowPitch = row_pitch;
+            memset(&s, 0, sizeof(s));
+            s.pResource = src_r->host_res;
+            s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            s.SubresourceIndex = 0;
+            ID3D12GraphicsCommandList6_CopyTextureRegion(cl->host_cl, &d, 0, 0, 0, &s, NULL);
+            if (st != D3D12_RESOURCE_STATE_COPY_SOURCE)
+            {
+                b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                b.Transition.StateAfter = st;
+                ID3D12GraphicsCommandList6_ResourceBarrier(cl->host_cl, 1, &b);
+            }
+            memset(&rec, 0, sizeof(rec));
+            rec.title_va = dst_va;
+            rec.res_cookie = (UINT64)(UINT_PTR)src_r;
+            rec.rb_off = (UINT32)slot;
+            rec.bytes = (UINT32)size_bytes;
+            rec.row_pitch = row_pitch;
+            rec.src_sub_off = (UINT32)src_off;
+            rec.kind = XS_RB_TEX_TO_VA;
+            if (xs_cl_push_readback(cl, &rec))
+            {
+                resolved = true;
+                async_cpu_queued = true;
+            }
+        }
+    }
+
+    if (!async_cpu_queued)
+    {
+        const void *cpu_src = (src_r && src_r->cpu_ptr && src_off + size_bytes <= src_r->size_bytes)
+                ? ((const BYTE *)src_r->cpu_ptr + src_off)
+                : (!src_r && !IsBadReadPtr((const void *)(UINT_PTR)src_va, (SIZE_T)size_bytes)
+                    ? (const void *)(UINT_PTR)src_va : NULL);
+        if (cpu_src && dst_r && dst_r->cpu_ptr && dst_off + size_bytes <= dst_r->size_bytes)
+        {
+            bool sync_shadow = dst_r->uav_buf_shadow && dst_off + size_bytes <= dst_r->desc.Width;
+            if (sync_shadow) EnterCriticalSection(&cl->dev->upload_lock);
+            memcpy((BYTE *)dst_r->cpu_ptr + dst_off, cpu_src, (SIZE_T)size_bytes);
+            if (sync_shadow)
+            {
+                memcpy(dst_r->uav_buf_shadow + dst_off, cpu_src, (SIZE_T)size_bytes);
+                LeaveCriticalSection(&cl->dev->upload_lock);
+            }
+            if (!src_r && dst_r->host_res && dst_r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+                    && dst_off + size_bytes <= dst_r->desc.Width)
+                cl_sync_gpu_buf_write(cl, dst_r, dst_off, cpu_src, size_bytes, false);
+            xs_resource_mark_cpu_dirty(dst_r);
+            resolved = true;
+        }
+        else if (cpu_src && !dst_r && !IsBadWritePtr((void *)(UINT_PTR)dst_va, (SIZE_T)size_bytes))
+        {
+            memcpy((void *)(UINT_PTR)dst_va, cpu_src, (SIZE_T)size_bytes);
+            resolved = true;
+        }
+    }
+    xs_dbg_gpu_write_probe(cl, dst_va, size_bytes, "CopyMemoryToMemoryX", resolved || dst_r != NULL);
 }
 
 static void WINAPI xs_cl_FillMemoryWith32BitValueX(struct xs_cmd_list *cl, D3D12_GPU_VIRTUAL_ADDRESS dst_va,
@@ -7743,8 +8387,16 @@ static void WINAPI xs_cl_BeginRenderPass(struct xs_cmd_list *cl, UINT num_rt,
     if (num_rt > 8) num_rt = 8;
     for (i = 0; i < num_rt && rts; ++i)
     {
+        struct xs_desc_heap *rh = NULL;
+        UINT32 ri = 0;
         hrts[i] = rts[i];
-        xs_desc_resolve_cpu(cl->dev, rts[i].cpuDescriptor, NULL, NULL, &hrts[i].cpuDescriptor);
+        if (xs_desc_resolve_cpu(cl->dev, rts[i].cpuDescriptor, &rh, &ri, &hrts[i].cpuDescriptor)
+                && rh && ri < rh->desc.NumDescriptors && rh->entries[ri].res
+                && rh->entries[ri].res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+        {
+            __atomic_store_n(&rh->entries[ri].res->gpu_written, true, __ATOMIC_RELEASE);
+            xs_cl_note_tex_readback(cl, rh->entries[ri].res, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        }
     }
     if (ds)
     {
@@ -7916,6 +8568,7 @@ static void WINAPI xs_cl_Barrier(struct xs_cmd_list *cl, UINT32 num_groups, cons
                                 && xs_barrier_is_read_only_access(tb->AccessBefore)
                                 && xs_barrier_is_read_only_access(tb->AccessAfter))
                         {
+                            xs_cl_update_tex_readback_state(cl, xr, sa);
                             xr->current_state = sa;
                             continue;
                         }
@@ -7985,6 +8638,16 @@ static void WINAPI xs_cl_Barrier(struct xs_cmd_list *cl, UINT32 num_groups, cons
                         }
                         if (cl->dev->dump_collect && ((sb | sa) & D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
                             xs_dump_note_target(cl->dev, xr, 'U', false);
+                        if (!xs_barrier_is_read_only_access(tb->AccessBefore)
+                                && (sb & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_RENDER_TARGET
+                                    | D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_RESOLVE_DEST))
+                                && xs_tex_wants_cpu_readback(xr))
+                        {
+                            __atomic_store_n(&xr->gpu_written, true, __ATOMIC_RELEASE);
+                            xs_cl_note_tex_readback(cl, xr, sa);
+                        }
+                        else
+                            xs_cl_update_tex_readback_state(cl, xr, sa);
                         xr->current_state = sa;
                     }
                     else
@@ -8109,6 +8772,16 @@ static void WINAPI xs_cl_Barrier(struct xs_cmd_list *cl, UINT32 num_groups, cons
                             .Transition = {xr->host_res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, sb, sa}};
                     if (cl->dev->dump_collect && ((sb | sa) & D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
                         xs_dump_note_target(cl->dev, xr, 'U', false);
+                    if (!xs_barrier_is_read_only_access(tb->AccessBefore)
+                            && (sb & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_RENDER_TARGET
+                                | D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_RESOLVE_DEST))
+                            && xs_tex_wants_cpu_readback(xr))
+                    {
+                        __atomic_store_n(&xr->gpu_written, true, __ATOMIC_RELEASE);
+                        xs_cl_note_tex_readback(cl, xr, sa);
+                    }
+                    else
+                        xs_cl_update_tex_readback_state(cl, xr, sa);
                     xr->current_state = sa;
                     if (count == ARRAY_SIZE(barriers))
                     {
@@ -8368,7 +9041,10 @@ static bool xs_cl_cut(struct xs_cmd_list *cl)
         cl->parts = np;
         cl->part_cap = nc;
     }
+    xs_cl_close_compute_batch(cl);
+    xs_cl_close_mesh_merge(cl);
     xs_cl_flush_deferred_barriers(cl);
+    xs_cl_flush_tex_readbacks(cl);
     xs_flush_linear_copies(cl);
     xs_cl_leave_scratch(cl);
     if (cl->eip_done < cl->eip_count) xs_eiprobe_capture(cl);

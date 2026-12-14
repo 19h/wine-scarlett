@@ -23499,14 +23499,30 @@ static bool ic_build_cs(struct xs_spirv_result *out, enum ic_compute_shader shad
     }
     ic_branch(b, lbl_disp_write);
 
-    /* DISPATCH_MESH (3): console supplies only X (1D mesh dispatch); unfilled slots may have X > 65535 */
+    /* The explicit mesh clamp (3) forces 1D. The domain path only expands
+     * active (x,0,0) records. Keep ordinary 3D and partially zero counts
+     * intact. Both paths use the same source bounds and scratch lifetime. */
     ic_label(b, lbl_mesh);
     {
         UINT32 rx = ic_fetch_indirect_word(b, src_img, secondary, use_secondary, src_at);
         UINT32 ok = ic_op2(b, SpvOpULessThanEqual, b->t_bool, rx, mesh_lim);
+        UINT32 y = c_u1, z = c_u1;
+
+        if (shader == IC_INDIRECT_CLAMP)
+        {
+            UINT32 ry = ic_fetch_indirect_word(b, src_img, secondary, use_secondary, ic_op2(b, SpvOpIAdd, b->t_u32, src_at, c_u1));
+            UINT32 rz = ic_fetch_indirect_word(b, src_img, secondary, use_secondary, ic_op2(b, SpvOpIAdd, b->t_u32, src_at, c_u2));
+            UINT32 domain = ic_op2(b, SpvOpIEqual, b->t_bool, kind, ic_const_u32(b, XS_INDIRECT_DOMAIN_MESH));
+            UINT32 empty_yz = ic_op2(b, SpvOpIEqual, b->t_bool, ic_op2(b, SpvOpBitwiseOr, b->t_u32, ry, rz), b->c_u0);
+            UINT32 expand = ic_op2(b, SpvOpLogicalAnd, b->t_bool, empty_yz,
+                    ic_op2(b, SpvOpINotEqual, b->t_bool, rx, b->c_u0));
+
+            y = ic_select(b, domain, ic_select(b, expand, c_u1, ry), c_u1);
+            z = ic_select(b, domain, ic_select(b, expand, c_u1, rz), c_u1);
+        }
         ic_store_var(b, v_w0, ic_select(b, ok, rx, b->c_u0));
-        ic_store_var(b, v_w1, ic_select(b, ok, c_u1, b->c_u0));
-        ic_store_var(b, v_w2, ic_select(b, ok, c_u1, b->c_u0));
+        ic_store_var(b, v_w1, ic_select(b, ok, y, b->c_u0));
+        ic_store_var(b, v_w2, ic_select(b, ok, z, b->c_u0));
     }
     ic_branch(b, lbl_disp_write);
 

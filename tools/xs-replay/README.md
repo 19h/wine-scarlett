@@ -862,6 +862,14 @@ descriptor on each of 144 heap pages. A GPU copy followed by a fence checks
 every buffer byte. The test also checks each descriptor's resolved host
 address. Repeat with `XS_WATCH_PARALLEL=0` for the serial path.
 
+Run `xs-descriptor-watch --upload-fullscan-batch-wide` with
+`XS_COALESCE_MS=0 XS_NO_UAV_WW=1` to exercise large placed buffers without
+a write watch. The fixture seeds five 6 MiB buffers on the GPU. It writes
+guest data after Close, crosses 2 MiB layout and 4 MiB upload boundaries,
+and leaves 24 inaccessible pages in one buffer and a guard page in another.
+Each of 26 fenced readbacks checks every byte, including the GPU seed between
+changed cache lines. Repeat with `XS_WATCH_PARALLEL=0` for the serial path.
+
 Run `xs-descriptor-watch --placed-storage` to check storage writes with a
 cached watch plan. It clears the write watch on a two-page buffer to simulate
 writes through an alias, then presents a storage event overlapping its first

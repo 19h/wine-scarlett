@@ -37,6 +37,7 @@
 #define GAMEOS_PUBLISH_READBACK        0x5853001du
 #define GAMEOS_QUERY_PHYSICAL_MIRRORS  0x5853001eu
 #define GAMEOS_PRIME_WATCH_SPANS       0x5853001fu
+#define GAMEOS_PEEK_PHYSICAL_MIRRORS   0x58530020u
 #define GAMEOS_TEX_EVENT_STORAGE       1u
 #define GAMEOS_TEX_EVENT_MAP           2u
 #define GAMEOS_TEX_EVENT_UNMAP         3u
@@ -289,7 +290,9 @@ struct gameos_watch_batch
  * and returns a gameos_read_epoch per range for the physical content of
  * at most 64 KiB. Zero means no proof. Read the full range after acquiring
  * the epoch and recheck both counters before relying on the mirror. This
- * proof is independent of readable layout and never consumes write watch. */
+ * proof is independent of readable layout and never consumes write watch.
+ * PEEK_PHYSICAL_MIRRORS has the same format, but only reports frames
+ * already protected. It never arms a new frame or alters page access. */
 struct gameos_watch_range
 {
     UINT64 address;

@@ -870,6 +870,16 @@ and leaves 24 inaccessible pages in one buffer and a guard page in another.
 Each of 26 fenced readbacks checks every byte, including the GPU seed between
 changed cache lines. Repeat with `XS_WATCH_PARALLEL=0` for the serial path.
 
+Run `xs-descriptor-watch --upload-fullscan-physical` with
+`XS_COALESCE_MS=0` and `XS_NO_UAV_WW` unset to exercise the same size
+buffers with two aliases of native 64 KiB physical pages. The fixture
+arms physical tracking before each pass. The upload path can only inspect
+existing protection. After Close the fixture writes through the second
+alias outside the notified range. It also remaps pages, hides and restores
+a 4 KiB subrange and invalidates a shadow without changing guest memory.
+Fenced readbacks check all bytes, including untouched GPU data. This test
+requires physical write tracking and the default non-sparse buffer path.
+
 Run `xs-descriptor-watch --placed-storage` to check storage writes with a
 cached watch plan. It clears the write watch on a two-page buffer to simulate
 writes through an alias, then presents a storage event overlapping its first

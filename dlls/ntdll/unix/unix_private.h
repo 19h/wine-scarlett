@@ -792,7 +792,7 @@ extern NTSTATUS gameos_copy_page_mappings( const void *ops, ULONG op_count );
 extern NTSTATUS gameos_enable_write_watch( void *base, SIZE_T size, BOOL private_only );
 struct gameos_watch_range;
 extern NTSTATUS gameos_query_physical_mirrors( const struct gameos_watch_range *ranges, ULONG count,
-        struct gameos_read_epoch *epochs );
+        struct gameos_read_epoch *epochs, BOOL arm );
 struct gameos_private_watch_epoch;
 struct gameos_watch_batch;
 struct gameos_watch_sliced_range;

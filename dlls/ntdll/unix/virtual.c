@@ -10542,9 +10542,9 @@ static UINT64 *mirror_frame_locked( UINT_PTR addr, unsigned int *budget )
 }
 
 NTSTATUS gameos_query_physical_mirrors( const struct gameos_watch_range *ranges, ULONG count,
-        struct gameos_read_epoch *epochs )
+        struct gameos_read_epoch *epochs, BOOL arm )
 {
-    unsigned int i, budget = 8;
+    unsigned int i, budget = arm ? 8 : 0;
     NTSTATUS status = STATUS_NOT_SUPPORTED;
     sigset_t sigset;
 
@@ -10558,7 +10558,7 @@ NTSTATUS gameos_query_physical_mirrors( const struct gameos_watch_range *ranges,
     }
     if (!phys_pool.va_map || phys_pool.file_backed || phys_pool.va_map_overflow
             || phys_pool.frame_size != GAMEOS_PHYS_PAGE_SIZE || phys_pool.writes) goto done;
-    __atomic_store_n( &mirrors_enabled, 1, __ATOMIC_SEQ_CST );
+    if (arm) __atomic_store_n( &mirrors_enabled, 1, __ATOMIC_SEQ_CST );
     memset( epochs, 0, count * sizeof(*epochs) );
     for (i = 0; i < count; ++i)
     {

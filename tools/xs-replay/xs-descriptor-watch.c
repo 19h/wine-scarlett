@@ -475,8 +475,9 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
     const bool tail = !strcmp(mode, "--upload-fullscan-batch-tail");
     const bool holes = !strcmp(mode, "--upload-fullscan-batch-holes");
     const bool wide = !strcmp(mode, "--upload-fullscan-batch-wide");
-    const UINT count = wide ? 5 : tail ? MAX_BUFFERS : 16;
-    const UINT span = wide ? 6 * 1024 * 1024 : tail ? 768 * 1024 : 1536 * 1024;
+    const bool physical = !strcmp(mode, "--upload-fullscan-physical");
+    const UINT count = wide || physical ? 5 : tail ? MAX_BUFFERS : 16;
+    const UINT span = wide || physical ? 6 * 1024 * 1024 : tail ? 768 * 1024 : 1536 * 1024;
     const UINT bytes = count * span;
     const D3D12_HEAP_PROPERTIES up = {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1};
     const D3D12_HEAP_PROPERTIES rb = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
@@ -487,7 +488,10 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
             .Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES};
     ID3D12Resource *seed, *result;
     struct xs_resource *placed[MAX_BUFFERS];
-    BYTE *data[MAX_BUFFERS], *expected, *mapped, *actual;
+    BYTE *data[MAX_BUFFERS], *expected, *mapped, *actual, *pool = NULL, *writer = NULL;
+    ULONG_PTR frames = bytes / 65536 + 1, *pfns = NULL;
+    graphics_call call = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
+    UINT observed = 0;
     LARGE_INTEGER before, after, frequency;
     UINT64 ticks = 0;
     UINT i, pass;
@@ -502,14 +506,37 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
     CHECK(ID3D12Resource_Map(seed, 0, NULL, (void **)&mapped));
     memcpy(mapped, expected, bytes);
     ID3D12Resource_Unmap(seed, 0, NULL);
+    if (physical)
+    {
+        struct gameos_read_epoch epoch;
+        struct gameos_watch_range query;
+        UINT retry;
+
+        EXPECT(call && (pfns = malloc(frames * sizeof(*pfns))));
+        EXPECT(AllocateUserPhysicalPages(GetCurrentProcess(), &frames, pfns) && frames == bytes / 65536 + 1);
+        pool = VirtualAlloc(NULL, bytes, MEM_RESERVE, PAGE_READWRITE);
+        writer = VirtualAlloc(NULL, bytes + 65536, MEM_RESERVE, PAGE_READWRITE);
+        EXPECT(pool && writer && MapUserPhysicalPages(pool, frames - 1, pfns)
+                && MapUserPhysicalPages(writer, frames, pfns));
+        memset(writer, 0, bytes);
+        memset(writer + bytes, 0x5c, 65536);
+        query = (struct gameos_watch_range){(UINT_PTR)pool, 65536};
+        for (retry = 0; retry < 128; ++retry)
+        {
+            if (!call(GAMEOS_PEEK_PHYSICAL_MIRRORS, &query, sizeof(query), &epoch, sizeof(epoch))) break;
+            Sleep(1);
+        }
+        EXPECT(retry < 128 && !epoch.sequence);
+    }
     desc.Width = span;
     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     for (i = 0; i < count; ++i)
     {
-        EXPECT((data[i] = VirtualAlloc(NULL, span, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+        if (physical) data[i] = pool + i * span;
+        else EXPECT((data[i] = VirtualAlloc(NULL, span, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
         CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)data[i], &desc, D3D12_RESOURCE_STATE_COMMON,
                 NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&placed[i]));
-        EXPECT(!placed[i]->uav_watch_active);
+        if (!physical) EXPECT(!placed[i]->uav_watch_active);
         barrier.Transition.pResource = placed[i]->host_res;
         barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
         barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -547,6 +574,47 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
     }
     for (pass = 1; pass <= PASSES + 2; ++pass)
     {
+        if (physical)
+        {
+            UINT off = 4 * 1024 * 1024 + PAGE;
+
+            /* Keep one 4 KiB page hidden inside a 64 KiB tile while
+             * the other mapping changes it. Catch up only on restore. */
+            if (pass == 7)
+            {
+                EXPECT(VirtualProtect(data[4] + off, PAGE, PAGE_NOACCESS, &old_protection));
+                memset(writer + 4 * span + off, 0x9a, RUN);
+            }
+            if (pass == 14)
+            {
+                EXPECT(VirtualProtect(data[4] + off, PAGE, PAGE_READWRITE, &old_protection));
+                memset(expected + 4 * span + off, 0x9a, RUN);
+            }
+            if (pass == 17)
+            {
+                /* A failed publication can change the shadow alone. */
+                EnterCriticalSection(&device->upload_lock);
+                xs_uav_invalidate_tiles(placed[2], off, RUN);
+                placed[2]->uav_buf_shadow[off] ^= 0xff;
+                LeaveCriticalSection(&device->upload_lock);
+                memcpy(expected + 2 * span + off, data[2] + off, RUN);
+            }
+        }
+        if (physical && pass % 4)
+        {
+            /* The writer is a different mapping, and the notice below
+             * will cover only the first word of each placed buffer. */
+            UINT offset = (pass * 3 % count) * span + 65536 * 11 + 12;
+
+            *(UINT32 *)(writer + offset) = 0x81000000 | pass;
+            memcpy(expected + offset - 12, writer + offset - 12, RUN);
+            if (pass == 13)
+            {
+                offset = span * 3 + 9 * 65536;
+                EXPECT(MapUserPhysicalPages(pool + offset, 1, pfns + frames - 1));
+                memset(expected + offset, 0x5c, 65536);
+            }
+        }
         if (wide && pass <= PASSES)
         {
             /* After Close, cross both layout and upload chunk boundaries.
@@ -601,6 +669,33 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
             memset(data[0] + offset, pass, 2 * RUN);
             memset(expected + offset, pass, 2 * RUN);
         }
+        if (physical)
+        {
+            struct gameos_watch_range queries[8];
+            struct gameos_read_epoch epochs[8];
+            UINT j, retry;
+
+            /* Rearm after the write. A saved pointer alone cannot prove
+             * equality once its physical generation changes. */
+            for (i = 0; i < bytes / 65536; i += ARRAYSIZE(queries))
+            {
+                for (j = 0; j < ARRAYSIZE(queries); ++j)
+                    queries[j] = (struct gameos_watch_range){(UINT_PTR)pool + (i + j) * 65536, 65536};
+                for (retry = 0; retry < 128; ++retry)
+                {
+                    if (!call(GAMEOS_QUERY_PHYSICAL_MIRRORS, queries, sizeof(queries), epochs, sizeof(epochs))) break;
+                    Sleep(1);
+                }
+                EXPECT(retry < 128);
+            }
+            for (i = 0; i < count; ++i)
+            {
+                UINT64 notice[] = {(UINT_PTR)data[i], sizeof(UINT32), 0};
+                EXPECT(placed[i]->uav_watch_active);
+                EXPECT(!call(GAMEOS_NOTIFY_STORAGE_WRITE, notice, sizeof(notice), NULL, 0));
+            }
+            CHECK(METHOD(queue, 32, present_fn)(queue, 0, NULL, NULL));
+        }
         QueryPerformanceCounter(&before);
         METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
         QueryPerformanceCounter(&after);
@@ -609,6 +704,15 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
         CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass + 1, done));
         EXPECT(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
         EXPECT(!memcmp(actual, expected, bytes));
+        if (physical)
+        {
+            UINT j;
+
+            for (i = 0; i < count; ++i)
+                if (placed[i]->uav_tiles)
+                    for (j = 0; j < span / 65536; ++j)
+                        if (placed[i]->uav_tiles[j].confirmed) ++observed;
+        }
     }
     if (wide)
     {
@@ -617,15 +721,24 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
         EXPECT(VirtualQuery(data[2] + span - PAGE, &info, sizeof(info)) == sizeof(info));
         EXPECT(info.Protect & PAGE_GUARD);
     }
-    printf("%u fallback buffers matched fenced readback, %.3f ms/submit\n",
-            count, 1000.0 * ticks / frequency.QuadPart / (PASSES - WARMUP));
+    printf("%u %s buffers matched fenced readback, %.3f ms/submit\n",
+            count, physical ? "physical" : "fallback", 1000.0 * ticks / frequency.QuadPart / (PASSES - WARMUP));
     ID3D12Resource_Unmap(result, 0, NULL);
     ID3D12Resource_Release(result);
     ID3D12Resource_Release(seed);
     for (i = 0; i < count; ++i)
     {
         IUnknown_Release((IUnknown *)placed[i]);
-        EXPECT(VirtualFree(data[i], 0, MEM_RELEASE));
+        if (!physical) EXPECT(VirtualFree(data[i], 0, MEM_RELEASE));
+    }
+    if (physical)
+    {
+        EXPECT(observed);
+        printf("%u protected subranges confirmed at submission fences.\n", observed);
+        EXPECT(VirtualFree(pool, 0, MEM_RELEASE));
+        EXPECT(VirtualFree(writer, 0, MEM_RELEASE));
+        EXPECT(FreeUserPhysicalPages(GetCurrentProcess(), &frames, pfns));
+        free(pfns);
     }
     free(expected);
     return 0;
@@ -1731,6 +1844,7 @@ int main(int argc, char **argv)
     const bool full_scan_batch = argc == 2 && (!strcmp(argv[1], "--upload-fullscan-batch")
             || !strcmp(argv[1], "--upload-fullscan-batch-holes")
             || !strcmp(argv[1], "--upload-fullscan-batch-wide")
+            || !strcmp(argv[1], "--upload-fullscan-physical")
             || !strcmp(argv[1], "--upload-fullscan-batch-tail"));
     const bool upload = argc == 2 && (!strcmp(argv[1], "--upload-fragments") || !strcmp(argv[1], "--upload-contiguous")
             || !strcmp(argv[1], "--upload-fragments-large")

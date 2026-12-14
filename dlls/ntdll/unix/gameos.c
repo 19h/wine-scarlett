@@ -646,12 +646,13 @@ NTSTATUS WINAPI NtDirectGraphicsCall( ULONG code, void *in_buf, ULONG in_len,
         if (!in_buf || in_len % sizeof(struct gameos_watch_interval)) return STATUS_INVALID_PARAMETER;
         return gameos_prime_watch_spans( in_buf, in_len / sizeof(struct gameos_watch_interval) );
 
+    case GAMEOS_PEEK_PHYSICAL_MIRRORS:
     case GAMEOS_QUERY_PHYSICAL_MIRRORS:
     {
         ULONG count = in_len / sizeof(struct gameos_watch_range);
         if (!in_buf || !out_buf || !count || count > 128 || (in_len % sizeof(struct gameos_watch_range))
                 || out_len != count * sizeof(struct gameos_read_epoch)) return STATUS_INVALID_PARAMETER;
-        return gameos_query_physical_mirrors( in_buf, count, out_buf );
+        return gameos_query_physical_mirrors( in_buf, count, out_buf, code == GAMEOS_QUERY_PHYSICAL_MIRRORS );
     }
 
     case GAMEOS_COLLECT_WRITE_WATCH:

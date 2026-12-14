@@ -1250,6 +1250,12 @@ void xs_linear_invalidate_locked(struct xs_device *dev, UINT64 base, UINT64 size
 C_ASSERT(offsetof(struct xs_device, m_NullConstantBufferAddress) == 0x10);
 C_ASSERT(offsetof(struct xs_device, m_OutOfLineFlags) == 0x18);
 
+struct xs_uav_tile
+{
+    struct gameos_read_epoch epoch;
+    bool confirmed;
+};
+
 struct xs_resource
 {
     struct xs_unknown_hdr     hdr;
@@ -1370,7 +1376,23 @@ struct xs_resource
     UINT64                    texture_upload_probe; /* predicts where to run the full linear checksum */
     UINT32                    va_registry_slot; /* one-based index in dev->va_nodes, dev->lock */
     UINT64                    host_bda; /* cached VkDeviceAddress of host_res buffer (0 = unknown/unsupported) */
+    struct xs_uav_tile       *uav_tiles; /* per 64 KiB of upload shadow, under upload_lock */
 };
+
+/* A GPU write, a readback merge or a rollback can alter the shadow
+ * independently of guest page protection. Discard the affected proofs. */
+static inline void xs_uav_invalidate_tiles(struct xs_resource *res, UINT64 offset, UINT64 size)
+{
+    UINT64 i;
+
+    if (!res->uav_tiles || !size || offset >= res->desc.Width) return;
+    size = min(size, res->desc.Width - offset);
+    for (i = offset >> 16; i <= (offset + size - 1) >> 16; ++i)
+    {
+        res->uav_tiles[i].confirmed = false;
+        res->uav_tiles[i].epoch.sequence = 0;
+    }
+}
 
 static inline void xs_resource_mark_cpu_dirty(struct xs_resource *res)
 {

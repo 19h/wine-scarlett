@@ -846,6 +846,12 @@ to check write-watch ordering across membership changes. Each submit adds
 original buffers after Close and checks each result through a fenced GPU
 copy before releasing the aliases.
 
+Run `xs-descriptor-watch --placed-storage` to check storage writes with a
+cached watch plan. It clears the write watch on a two-page buffer to simulate
+writes through an alias, then presents a storage event overlapping its first
+word. Fenced copies check both pages and a separate ordinary CPU write on
+each submit. Events cover 1, 17 or 129 buffers without changing the layout.
+
 Use `--placed-interleaved-residency-churn` to change page accessibility
 while adding and removing 129 aliases across two watch groups. The fenced
 readback checks both ends of the original allocation after reopening.

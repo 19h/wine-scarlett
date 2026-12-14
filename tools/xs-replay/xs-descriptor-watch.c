@@ -897,7 +897,9 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     const bool small_shadows = !strcmp(mode, "--placed-small-shadows");
     const bool compute = !strcmp(mode, "--placed-publish-compute");
     const bool burst = !strcmp(mode, "--placed-publish-burst");
-    const bool publish = compute || burst || small_shadows || churn || !strcmp(mode, "--placed-publish")
+    const bool dense = !strcmp(mode, "--placed-publish-dense");
+    const unsigned int copy_width = dense ? PAGE : sizeof(UINT32);
+    const bool publish = dense || compute || burst || small_shadows || churn || !strcmp(mode, "--placed-publish")
             || !strcmp(mode, "--placed-publish-copy");
     const unsigned int count = retire_overflow ? 544 : retire_cache ? 513 : retire_snapshot ? 512
             : small_shadows || churn ? BUFFERS : burst ? 35 : publish ? 144 : BUFFERS;
@@ -910,6 +912,7 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     D3D12_RESOURCE_DESC copy_desc = desc;
     D3D12_RESOURCE_DESC placed_desc = desc;
     struct xs_resource *resources[BUFFERS], *cover = NULL;
+    struct xs_desc_heap *heap = NULL;
     ID3D12Resource *result;
     graphics_call call = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
     struct gameos_watch_plan *probe;
@@ -993,7 +996,16 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
         printf("%u compact buffers, %llu pooled bytes, %u local and %u system blocks, %u committed spills\n",
                 compact, (unsigned long long)bytes, local_blocks, system_blocks, spills);
     }
-    copy_desc.Width = (publish ? count : separated ? SAMPLES : storage ? 3 : 2) * sizeof(*actual);
+    if (dense)
+    {
+        const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                count * PAGE_SLOTS, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+
+        CHECK(METHOD(device, 14, heap_fn)(device, &heap_desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&heap));
+        EXPECT(heap->shadow_watch_active);
+        METHOD(list, 32, set_heaps_fn)(list, 1, &heap);
+    }
+    copy_desc.Width = (publish ? count : separated ? SAMPLES : storage ? 3 : 2) * copy_width;
     CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &readback, 0, &copy_desc,
             D3D12_RESOURCE_STATE_COPY_DEST, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&result));
     CHECK(ID3D12Resource_Map(result, 0, NULL, (void **)&actual));
@@ -1008,9 +1020,9 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
 
                 ID3D12GraphicsCommandList6_ResourceBarrier(list->host_cl, 1, &barrier);
             }
-            ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, i * sizeof(*actual),
+            ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, i * copy_width,
                     resources[i]->host_res, small_shadows ? resources[i]->desc.Width - sizeof(*actual) : 0,
-                    sizeof(*actual));
+                    copy_width);
         }
     else if (separated)
         for (i = 0; i < SAMPLES; ++i)
@@ -1079,7 +1091,16 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
                 if (i >= FIRST) membership_ticks += after.QuadPart - before.QuadPart;
             }
         }
-        if (publish)
+        if (dense)
+        {
+            /* Change every word and rotate the page named by each descriptor
+             * after Close. Both snapshots must be ready for the same submit. */
+            for (j = 0; j < count * PAGE / sizeof(UINT32); ++j)
+                ((UINT32 *)data)[j] = ((j + 1) * 0x9e3779b9u) ^ ((i + 1) * 0x7f4a7c15u);
+            for (j = 0; j < count; ++j)
+                write_view(heap, j * PAGE_SLOTS, (UINT_PTR)(data + ((j + i) % count) * stride), j & 1);
+        }
+        else if (publish)
             for (j = 0; j < count; ++j)
                 *(UINT32 *)(data + j * stride + (small_shadows ? resources[j]->desc.Width - sizeof(*actual) : 0))
                         = (j + 1) << 16 | (i + 1);
@@ -1130,7 +1151,13 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
         CHECK(METHOD(queue, 16, signal_fn)(queue, fence, i + 1));
         CHECK(ID3D12Fence_SetEventOnCompletion(fence, i + 1, done));
         EXPECT(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
-        if (publish)
+        if (dense)
+        {
+            EXPECT(!memcmp(actual, data, (SIZE_T)count * PAGE));
+            for (j = 0; j < count; ++j)
+                EXPECT(heap->entries[j * PAGE_SLOTS].staged_host_va == resources[(j + i) % count]->host_va);
+        }
+        else if (publish)
             for (j = 0; j < count; ++j) EXPECT(actual[j] == ((j + 1) << 16 | (i + 1)));
         else if (separated)
         {
@@ -1297,6 +1324,7 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     }
     ID3D12Resource_Unmap(result, 0, NULL);
     ID3D12Resource_Release(result);
+    if (heap) IUnknown_Release((IUnknown *)heap);
     if (cover) IUnknown_Release((IUnknown *)cover);
     for (i = 0; i < count; ++i)
         if (resources[i]) IUnknown_Release((IUnknown *)resources[i]);
@@ -1659,6 +1687,7 @@ int main(int argc, char **argv)
             || !strcmp(argv[1], "--placed-snapshot-retire-cache") || !strcmp(argv[1], "--placed-snapshot-retire-overflow")
             || !strcmp(argv[1], "--placed-separated") || !strcmp(argv[1], "--placed-separated-dense")
             || !strcmp(argv[1], "--placed-timing") || !strcmp(argv[1], "--placed-idle") || !strcmp(argv[1], "--placed-publish")
+            || !strcmp(argv[1], "--placed-publish-dense")
             || !strcmp(argv[1], "--placed-publish-burst") || !strcmp(argv[1], "--placed-publish-copy")
             || !strcmp(argv[1], "--placed-publish-compute") || !strcmp(argv[1], "--placed-publish-churn"));
     const bool overlap = argc == 2 && !strcmp(argv[1], "--overlap");

@@ -846,6 +846,13 @@ to check write-watch ordering across membership changes. Each submit adds
 original buffers after Close and checks each result through a fenced GPU
 copy before releasing the aliases.
 
+Run `xs-descriptor-watch --placed-publish-dense` with `XS_COALESCE_MS=0`
+to exercise concurrent buffer uploads and descriptor scans. After Close,
+each submit changes every word of 144 page-sized buffers and redirects a
+descriptor on each of 144 heap pages. A GPU copy followed by a fence checks
+every buffer byte. The test also checks each descriptor's resolved host
+address. Repeat with `XS_WATCH_PARALLEL=0` for the serial path.
+
 Run `xs-descriptor-watch --placed-storage` to check storage writes with a
 cached watch plan. It clears the write watch on a two-page buffer to simulate
 writes through an alias, then presents a storage event overlapping its first

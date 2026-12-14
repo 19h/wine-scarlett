@@ -1275,12 +1275,35 @@ static bool ensure_transient_ring_locked(struct xs_device *dev)
 
 /* The transient ring and its mirror slots have their own lock: every recording thread stages title memory at
  * nearly every bind, and dev->lock serialized that with all other device work. Order: dev->lock, then this. */
+/* A mirror lookup or reservation usually holds stage_lock for less than a
+ * scheduler handoff. Parking a writer also queues all arriving readers.
+ * Space out attempts to avoid bouncing the SRW word, then block normally
+ * for a preempted owner or a longer operation such as a ring rollover. */
+static inline bool xs_stage_retry(struct xs_device *dev, bool exclusive)
+{
+    unsigned int i, j;
+
+    for (i = 0; i < 10; ++i)
+    {
+        for (j = 0; j < 4; ++j) YieldProcessor();
+        if (exclusive ? TryAcquireSRWLockExclusive(&dev->stage_lock) : TryAcquireSRWLockShared(&dev->stage_lock))
+            return true;
+    }
+    return false;
+}
+
+static inline void xs_stage_read_lock(struct xs_device *dev)
+{
+    if (!TryAcquireSRWLockShared(&dev->stage_lock) && !xs_stage_retry(dev, false))
+        AcquireSRWLockShared(&dev->stage_lock);
+}
+
 static inline void xs_stage_lock(struct xs_device *dev)
 {
     if (!TryAcquireSRWLockExclusive(&dev->stage_lock))
     {
         LONG64 t0 = xs_ft_now();
-        AcquireSRWLockExclusive(&dev->stage_lock);
+        if (!xs_stage_retry(dev, true)) AcquireSRWLockExclusive(&dev->stage_lock);
         xs_ft_add(XS_FT_DEVLOCK_WAIT, t0);
     }
 }
@@ -2097,7 +2120,7 @@ static bool xs_mirror_pages_note(struct xs_cmd_alloc *a, const struct xs_stage_r
     struct xs_device *dev;
     bool live;
     if (!a || !(dev = a->dev)->mirror_map) return false;
-    if (!locked) AcquireSRWLockShared(&dev->stage_lock);
+    if (!locked) xs_stage_read_lock(dev);
     s = dev->stage_ents + r->ent;
     live = s->key_va == r->key_va && s->src == r->src && s->size == r->size
             && s->quarter == r->quarter && s->q_gen == r->q_gen && s->ring_off == r->ring_off;
@@ -2130,7 +2153,7 @@ void xs_mirror_pages_reset(struct xs_cmd_alloc *a)
 {
     UINT i;
     if (!a->dev->mirror_map) return;
-    AcquireSRWLockShared(&a->dev->stage_lock);
+    xs_stage_read_lock(a->dev);
     AcquireSRWLockExclusive(&a->dev->mirror_map->spill_lock);
     while (a->mirror_spills)
     {
@@ -2576,7 +2599,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
      * existing mirror entry and only need to record a CL sref note + touch quarter. */
     if (cl && dev->transient_gpu_va && (UINT64)size + 4096u + 256u <= (dev->transient_size >> 2))
     {
-        AcquireSRWLockShared(&dev->stage_lock);
+        xs_stage_read_lock(dev);
         if (dev->transient_gpu_va && (e = xs_stage_find_locked(dev, key_va, src, size)))
         {
             struct xs_stage_ref ref;
@@ -2609,7 +2632,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
      * under shared stage_lock and hash/verify completely outside the lock via xs_stage_refresh(). */
     else if (!cl && dev->transient_gpu_va && (UINT64)size + 4096u + 256u <= (dev->transient_size >> 2))
     {
-        AcquireSRWLockShared(&dev->stage_lock);
+        xs_stage_read_lock(dev);
         if (dev->transient_gpu_va)
         {
             e = 0;
@@ -8938,7 +8961,7 @@ static bool xs_stage_copy_live(struct xs_device *dev, const struct xs_stage_gpu_
     bool live;
     if (copy->q_gen == __atomic_load_n(&dev->transient_q_gen[copy->quarter], __ATOMIC_RELAXED)) return true;
     if (!dev->mirror_map) return false;
-    AcquireSRWLockShared(&dev->stage_lock);
+    xs_stage_read_lock(dev);
     e = dev->stage_ents + copy->ent;
     live = e->q_gen == copy->q_gen && e->ring_off == copy->dst_off && e->size == copy->size;
     ReleaseSRWLockShared(&dev->stage_lock);

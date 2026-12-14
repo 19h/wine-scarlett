@@ -875,12 +875,20 @@ static UINT64 xs_mirror_readable_bytes_at(const void *ptr, UINT64 size, struct g
     return limit > address ? min(limit - address, size) : 0;
 }
 
-static void xs_query_read_ranges(struct gameos_read_range *ranges, UINT32 count)
+static void xs_query_read_ranges_at(struct gameos_read_range *ranges, UINT32 count, struct gameos_read_epoch *epochs)
 {
     xs_direct_graphics_call call = xs_watch_graphics_call();
     UINT32 i;
-    if (call && !call(GAMEOS_QUERY_READABLE_RANGES, ranges, count * sizeof(*ranges), NULL, 0)) return;
+    UINT32 bytes = epochs ? count * sizeof(*epochs) : 0;
+
+    if (epochs) memset(epochs, 0, bytes);
+    if (call && !call(GAMEOS_QUERY_READABLE_RANGES, ranges, count * sizeof(*ranges), epochs, bytes)) return;
     for (i = 0; i < count; ++i) ranges[i].readable = ~0ull;
+}
+
+static void xs_query_read_ranges(struct gameos_read_range *ranges, UINT32 count)
+{
+    xs_query_read_ranges_at(ranges, count, NULL);
 }
 
 /* [stage-shared-begin] Content hash of staged title memory. The parts of this file between these marks are also
@@ -5416,6 +5424,7 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
     struct xs_resource *views[128];
     struct xs_resource *qviews[128];
     struct gameos_read_range ranges[ARRAY_SIZE(views)];
+    struct gameos_read_epoch epochs[ARRAY_SIZE(views)];
     UINT32 count, qcount, i, total = 0, changed = 0;
     UINT64 bytes = 0;
     for (;;)
@@ -5445,7 +5454,7 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
                 if (r->static_upload_clean_streak >= 8u && ((cur & 3u) != (scan->phase & 3u)))
                     continue;
             }
-            if (!r->static_upload_read_epoch.sequence || !xs_read_epoch_current(&r->static_upload_read_epoch))
+            if (!xs_read_epoch_current(&r->static_upload_read_epoch))
             {
                 qviews[qcount] = r;
                 ranges[qcount].address = (UINT_PTR)r->cpu_ptr;
@@ -5456,15 +5465,18 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
         }
         if (qcount)
         {
-            xs_query_read_ranges(ranges, qcount);
+            /* Get the readable prefix and its layout stamp under the same VM
+             * lock. This includes holes and zero-length prefixes. The stamp
+             * says nothing about content, so still check the bytes below. */
+            xs_query_read_ranges_at(ranges, qcount, epochs);
             for (i = 0; i < qcount; ++i)
             {
                 UINT64 size = ranges[i].readable;
                 struct xs_resource *view = qviews[i];
                 if (size == ~0ull) size = xs_readable_bytes_at(view->cpu_ptr, view->desc.Width,
                         &view->static_upload_read_epoch);
-                else if (size == view->desc.Width)
-                    xs_readable_bytes_at(view->cpu_ptr, view->desc.Width, &view->static_upload_read_epoch);
+                else view->static_upload_read_epoch = epochs[i];
+                view->static_upload_readable = size;
                 bytes += size;
                 if (xs_sync_static_upload_view(view, size))
                 {
@@ -5478,8 +5490,8 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
         for (i = 0; i < count; ++i)
         {
             struct xs_resource *view = views[i];
-            bytes += view->desc.Width;
-            if (xs_sync_static_upload_view(view, view->desc.Width))
+            bytes += view->static_upload_readable;
+            if (xs_sync_static_upload_view(view, view->static_upload_readable))
             {
                 view->static_upload_clean_streak = 0;
                 ++changed;

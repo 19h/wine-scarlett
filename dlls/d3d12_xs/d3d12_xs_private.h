@@ -1346,11 +1346,15 @@ struct xs_resource
     bool                      xg_upload_all_mips;
     struct gameos_read_epoch  texture_read_epoch; /* collection lock, covers cpu_ptr through size_bytes */
     UINT64                    texture_readable;
-    struct gameos_read_epoch  static_upload_read_epoch; /* upload_lock, covers a complete private mirror */
+    struct gameos_read_epoch  static_upload_read_epoch; /* full private mirror or readable prefix of a scanned view */
     bool                      placed_watch_registered;
     struct xs_resource       *placed_watch_retired_next;
     struct gameos_read_epoch  static_upload_watch_epoch; /* upload_lock, covers watch eligibility */
-    UINT64                    static_upload_watch_base;
+    union
+    {
+        UINT64                static_upload_watch_base; /* private write watch, under upload_lock */
+        UINT64                static_upload_readable;   /* untracked view, under the collector */
+    };
     UINT64                    static_upload_watch_generation;
     bool                      static_upload_window;
     UINT32                    xg_linear_plane_pitch;

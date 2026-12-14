@@ -921,6 +921,13 @@ one address and 128 more addresses on the same page, then requests each
 view again in reverse order. It checks resource identity, hash links and
 bucket distribution independently of GPU timing.
 
+Pass `--physical` to check 4,100 overlapping 32 KiB views against fenced
+GPU readback over 24 submissions. This exercises the parallel scan and
+its short final batch. It alternates writes through two aliases, rebinds
+both reader and writer mappings after Close, and includes clean passes
+and a whole-buffer rewrite. Every view is compared on every pass.
+Use the GameOS physical page implementation with sparse buffers disabled.
+
 `uav-dword-upload-parity.c` writes one dword of a placed UAV buffer on the host
 GPU only, then changes a neighbouring dword in title memory. The next
 submission must upload the CPU dword and keep the GPU dword: the upload diff

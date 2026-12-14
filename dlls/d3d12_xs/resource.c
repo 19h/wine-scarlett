@@ -5421,12 +5421,17 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
     for (;;)
     {
         struct xs_resource *r;
-        AcquireSRWLockExclusive(&scan->lock);
+        /* The collector pins the snapshot until all callbacks finish. Only
+         * range allocation needs to be atomic. Keep the original indices
+         * for rotating sweeps even when a whole range is cold. */
+        UINT32 cur = __atomic_fetch_add(&scan->next, ARRAY_SIZE(views), __ATOMIC_RELAXED);
+        UINT32 end = min(cur + ARRAY_SIZE(views), scan->count);
+
+        if (cur >= scan->count) break;
         count = 0;
         qcount = 0;
-        while (count < ARRAY_SIZE(views) && scan->next < scan->count)
+        for (; cur < end; ++cur)
         {
-            UINT32 cur = scan->next++;
             r = scan->list[cur];
             /* Settled large static views use tiered rotating sweeps so hot/recent and small
              * constant/wind/time views (<= 64 KiB) are checked every submit while deeply cold
@@ -5440,7 +5445,6 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
                 if (r->static_upload_clean_streak >= 8u && ((cur & 3u) != (scan->phase & 3u)))
                     continue;
             }
-            views[count++] = r;
             if (!r->static_upload_read_epoch.sequence || !xs_read_epoch_current(&r->static_upload_read_epoch))
             {
                 qviews[qcount] = r;
@@ -5448,9 +5452,8 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
                 ranges[qcount].size = r->desc.Width;
                 ++qcount;
             }
+            else views[count++] = r;
         }
-        ReleaseSRWLockExclusive(&scan->lock);
-        if (!count) break;
         if (qcount)
         {
             xs_query_read_ranges(ranges, qcount);
@@ -5475,13 +5478,6 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
         for (i = 0; i < count; ++i)
         {
             struct xs_resource *view = views[i];
-            if (qcount)
-            {
-                UINT32 j;
-                bool done = false;
-                for (j = 0; j < qcount; ++j) if (qviews[j] == view) { done = true; break; }
-                if (done) continue;
-            }
             bytes += view->desc.Width;
             if (xs_sync_static_upload_view(view, view->desc.Width))
             {
@@ -5491,7 +5487,7 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
             else if (view->static_upload_clean_streak < 255u)
                 ++view->static_upload_clean_streak;
         }
-        total += count;
+        total += count + qcount;
     }
     AcquireSRWLockExclusive(&scan->lock);
     scan->total += total;
@@ -5549,12 +5545,13 @@ static void xs_sync_static_upload_views(struct xs_device *dev, struct xs_resourc
     PTP_WORK work = NULL;
     UINT32 helpers = 0, i;
 
-    /* The submitting thread drains the same list, including when no pool thread
-     * is available. Keep helper count bounded so background hashing does not
-     * starve the critical command-list recording threads of L3/RAM bandwidth. */
+    /* Extra workers help large sets of small views with independent lookups.
+     * Bound them by payload too, and keep the smaller pool for a few large
+     * buffers. The caller also drains the list if workers are unavailable. */
     if (total_bytes >= 16 * 1024 * 1024)
     {
-        helpers = (UINT32)min(total_bytes / (32 * 1024 * 1024) + 1, 2);
+        UINT32 cap = n >= 4096 ? 8u : 2u;
+        helpers = (UINT32)min(total_bytes / (32 * 1024 * 1024) + 1, cap);
         work = CreateThreadpoolWork(xs_scan_static_upload_views, &scan, NULL);
     }
     if (work)

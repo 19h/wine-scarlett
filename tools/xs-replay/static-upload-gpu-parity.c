@@ -2,6 +2,9 @@
 
 #include <stdio.h>
 
+DECLSPEC_IMPORT BOOL WINAPI AllocateUserPhysicalPages(HANDLE, ULONG_PTR *, ULONG_PTR *);
+DECLSPEC_IMPORT BOOL WINAPI FreeUserPhysicalPages(HANDLE, ULONG_PTR *, ULONG_PTR *);
+
 #define METHOD(object, slot, type) ((type)(*(void ***)(object))[slot])
 #define GUID_EXPORT(name) ((const GUID *)GetProcAddress(dll, #name))
 #define CHECK(call) do { HRESULT hr = (call); if (FAILED(hr)) { \
@@ -67,6 +70,106 @@ static int test_raw_keys(HMODULE dll, struct xs_device *device, BYTE *data)
     return 0;
 }
 
+/* Use overlapping views, a short final batch, and two writable aliases.
+ * Rebinding the reader or writer after Close must affect this submission. */
+static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished)
+{
+    enum { FRAME = 65536, VIEWS = 4100, STRIDE = 16384, WIDTH = 32768, FRAMES = VIEWS * STRIDE / FRAME + 1 };
+    ULONG_PTR count = FRAMES + 1, pfns[FRAMES + 1];
+    unsigned int pass, i, submissions = 24;
+    BYTE *data, *writer;
+    const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
+    const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, VIEWS,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    const D3D12_HEAP_PROPERTIES read_heap = { D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1 };
+    const D3D12_RESOURCE_DESC read_desc = { .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = VIEWS * WIDTH,
+            .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+            .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR };
+    D3D12XBOX_SHADER_RESOURCE_VIEW_DESC srv = {0};
+    D3D12_CPU_DESCRIPTOR_HANDLE handle;
+    struct xs_cmd_queue *queue;
+    struct xs_desc_heap *heap;
+    struct xs_resource *views[VIEWS];
+    struct xs_cmd_list *list;
+    ID3D12Resource *readback;
+    ID3D12Fence *fence;
+    BYTE *read;
+    void *allocator;
+
+    EXPECT(AllocateUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == FRAMES + 1);
+    data = VirtualAlloc(NULL, FRAMES * FRAME, MEM_RESERVE, PAGE_READWRITE);
+    writer = VirtualAlloc(NULL, (FRAMES + 1) * FRAME, MEM_RESERVE, PAGE_READWRITE);
+    EXPECT(data && writer && MapUserPhysicalPages(data, FRAMES, pfns)
+            && MapUserPhysicalPages(writer, FRAMES + 1, pfns));
+    memset(writer, 0x31, FRAMES * FRAME);
+    memset(writer + FRAMES * FRAME, 0x74, FRAME);
+    CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
+    CHECK(METHOD(device, 9, allocator_fn)(device, 0, GUID_EXPORT(IID_ID3D12CommandAllocator), &allocator));
+    CHECK(METHOD(device, 14, heap_fn)(device, &heap_desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&heap));
+    CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
+    CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &read_heap, 0, &read_desc,
+            D3D12_RESOURCE_STATE_COPY_DEST, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&readback));
+    CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&read));
+
+    srv.Format = DXGI_FORMAT_R16_UINT;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Buffer.NumElements = WIDTH / 2;
+    for (i = 0; i < VIEWS; ++i)
+    {
+        srv.ResourceLocation = (UINT_PTR)data + i * STRIDE;
+        handle.ptr = (UINT_PTR)heap->shadow_cpu + i * heap->xbox_inc;
+        METHOD(device, 46, srv_fn)(device, NULL, &srv, handle);
+        views[i] = heap->entries[i].res;
+        EXPECT(views[i] && !views[i]->static_upload_watch && views[i]->mapped_upload_ptr);
+    }
+    EXPECT(device->static_upload_count == VIEWS);
+    for (pass = 1; pass <= submissions; ++pass)
+    {
+        CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL, GUID_EXPORT(IID_ID3D12GraphicsCommandList),
+                (void **)&list));
+        for (i = 0; i < VIEWS; ++i)
+            ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, i * WIDTH, views[i]->host_res,
+                    views[i]->host_pool_idx == XS_MEM_POOL_RAW_SRV ? views[i]->host_pool_off : 0, WIDTH);
+        CHECK(METHOD(list, 9, close_fn)(list));
+        if (pass == 6) EXPECT(MapUserPhysicalPages(data + 3 * FRAME, 1, pfns + FRAMES));
+        if (pass == 9) EXPECT(MapUserPhysicalPages(data + 3 * FRAME, 1, pfns + 3));
+        if (pass == 12) EXPECT(MapUserPhysicalPages(writer + 17 * FRAME, 1, pfns + 26));
+        if (pass == 14) EXPECT(MapUserPhysicalPages(writer + 17 * FRAME, 1, pfns + 17));
+        if (pass == 15) memset(writer, 0x58, FRAMES * FRAME);
+        if (pass % 4)
+        {
+            for (i = 0; i < FRAMES; i += 9)
+                (pass % 2 ? data : writer)[i * FRAME + (pass * 1013) % 4096] += pass;
+            data[(VIEWS - 1) * STRIDE + WIDTH - 1] += pass;
+            writer[17 * FRAME + 6] = 23 + pass;
+            writer[FRAMES * FRAME + 31] = pass;
+        }
+        METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
+        CHECK(METHOD(queue, 16, signal_fn)(queue, fence, pass));
+        CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass, finished));
+        EXPECT(WaitForSingleObject(finished, 15000) == WAIT_OBJECT_0);
+        for (i = 0; i < VIEWS; ++i)
+            if (memcmp(read + i * WIDTH, data + i * STRIDE, WIDTH))
+            {
+                fprintf(stderr, "Fenced physical view %u differed from guest bytes on submission %u\n", i, pass);
+                return 2;
+            }
+        IUnknown_Release((IUnknown *)list);
+    }
+    ID3D12Resource_Unmap(readback, 0, NULL);
+    ID3D12Resource_Release(readback);
+    IUnknown_Release((IUnknown *)fence);
+    IUnknown_Release((IUnknown *)heap);
+    IUnknown_Release((IUnknown *)allocator);
+    IUnknown_Release((IUnknown *)queue);
+    EXPECT(VirtualFree(data, 0, MEM_RELEASE));
+    EXPECT(VirtualFree(writer, 0, MEM_RELEASE));
+    EXPECT(FreeUserPhysicalPages(GetCurrentProcess(), &count, pfns));
+    printf("Fenced readback matched all %u overlapping physical views on all %u submissions.\n", VIEWS, submissions);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const bool wide = argc > 1 && !strcmp(argv[1], "--wide");
@@ -101,9 +204,10 @@ int main(int argc, char **argv)
     EXPECT(dll && finished && data);
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
-    if (argc > 1 && !strcmp(argv[1], "--raw-keys"))
+    if (argc > 1 && (!strcmp(argv[1], "--raw-keys") || !strcmp(argv[1], "--physical")))
     {
-        int result = test_raw_keys(dll, device, data);
+        int result = !strcmp(argv[1], "--physical") ? test_physical(dll, device, finished)
+                : test_raw_keys(dll, device, data);
 
         IUnknown_Release((IUnknown *)device);
         CloseHandle(finished);

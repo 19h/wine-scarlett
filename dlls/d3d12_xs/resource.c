@@ -7573,12 +7573,21 @@ static bool xs_ww_append_copy_job(struct xs_ww_diff_ctx *wctx, BYTE *dst, const 
     return true;
 }
 
-static void xs_ww_run_and_flush_par_slices(struct xs_device *dev, struct xs_upload_recording *upload,
-        struct xs_ww_diff_ctx *wctx, UINT64 total_slice_bytes, bool *dirty_flags, bool *gpu_work)
+static void xs_ww_finish_copy_jobs(struct xs_device *dev, struct xs_ww_diff_ctx *ctx)
+{
+    xs_ww_copy_worker_proc(NULL, ctx, NULL);
+    WaitForThreadpoolWorkCallbacks(dev->ww_copy_work, FALSE);
+    ctx->copy_job_count = 0;
+}
+
+/* Return true if the caller must join the upload writes before reusing
+ * the diff context or submitting the command list. */
+static bool xs_ww_run_and_flush_par_slices(struct xs_device *dev, struct xs_upload_recording *upload,
+        struct xs_ww_diff_ctx *wctx, UINT64 total_slice_bytes, bool *dirty_flags, bool *gpu_work, bool defer_copies)
 {
     UINT32 s;
 
-    if (!wctx || !wctx->slice_count) return;
+    if (!wctx || !wctx->slice_count) return false;
     if (total_slice_bytes >= (64u << 10) && wctx->slice_count >= 2u)
     {
         UINT32 workers = min(XS_WW_DIFF_MAX_WORKERS,
@@ -7712,18 +7721,22 @@ static void xs_ww_run_and_flush_par_slices(struct xs_device *dev, struct xs_uplo
             {
                 UINT32 cworkers = min(8u, min(wctx->copy_job_count, max(2u, (UINT32)(total_copy_bytes / (256u << 10)))));
                 wctx->next_copy_job = 0;
-                for (wi_idx = 1; wi_idx < cworkers; ++wi_idx)
+                for (wi_idx = defer_copies ? 0 : 1; wi_idx < cworkers; ++wi_idx)
                     SubmitThreadpoolWork(dev->ww_copy_work);
-                xs_ww_copy_worker_proc(NULL, wctx, NULL);
-                WaitForThreadpoolWorkCallbacks(dev->ww_copy_work, FALSE);
+                if (defer_copies)
+                {
+                    wctx->slice_count = 0;
+                    return true;
+                }
+                xs_ww_finish_copy_jobs(dev, wctx);
             }
             else
             {
                 UINT32 j;
                 for (j = 0; j < wctx->copy_job_count; ++j)
                     xs_memcpy_wc_avx2(wctx->copy_jobs[j].dst, wctx->copy_jobs[j].src, wctx->copy_jobs[j].bytes);
+                wctx->copy_job_count = 0;
             }
-            wctx->copy_job_count = 0;
         }
     }
     else
@@ -7736,6 +7749,7 @@ static void xs_ww_run_and_flush_par_slices(struct xs_device *dev, struct xs_uplo
         }
     }
     wctx->slice_count = 0;
+    return false;
 }
 #endif
 
@@ -9725,6 +9739,9 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
         static int batching = -1;
         struct xs_ww_collect pre;
         bool use_batch, use_pre = false;
+#if defined(__x86_64__) && !defined(__arm64ec__)
+        struct xs_ww_diff_ctx *pending_copies = NULL;
+#endif
         UINT32 calls = 0, pages = 0, failed = 0, iv_index = 0;
         LONG64 query_ticks = 0, desc_ticks = 0, buf_ticks = 0, sorted;
         void *local_pages[2048];
@@ -9894,7 +9911,12 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                 }
             }
 #if defined(__x86_64__) && !defined(__arm64ec__)
-            xs_ww_run_and_flush_par_slices(dev, upload, wctx, total_slice_bytes, dirty_flags, &gpu_work);
+            /* This is the only slice batch on the pre-collected path.
+             * The workers now read immutable snapshots and write disjoint
+             * upload reservations. The owner can scan descriptors while
+             * upload_lock keeps both the context and the reservations live. */
+            if (xs_ww_run_and_flush_par_slices(dev, upload, wctx, total_slice_bytes, dirty_flags, &gpu_work, true))
+                pending_copies = wctx;
 #endif
             if (buf_start) buf_ticks += xs_ft_now() - buf_start;
         }
@@ -10134,7 +10156,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                         }
 
 #if defined(__x86_64__) && !defined(__arm64ec__)
-                        xs_ww_run_and_flush_par_slices(dev, upload, wctx, total_slice_bytes, dirty_flags, &gpu_work);
+                        xs_ww_run_and_flush_par_slices(dev, upload, wctx, total_slice_bytes, dirty_flags, &gpu_work, false);
 #endif
                     }
 
@@ -10189,6 +10211,15 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                 }
             }
         }
+#if defined(__x86_64__) && !defined(__arm64ec__)
+        if (pending_copies)
+        {
+            LONG64 start = profile ? xs_ft_now() : 0;
+
+            xs_ww_finish_copy_jobs(dev, pending_copies);
+            if (start) buf_ticks += xs_ft_now() - start;
+        }
+#endif
         watch_intervals = iv_index;
         if (use_pre) xs_ww_collect_free(&pre);
         if (have_stage_watch && stage_watch) xs_stage_add_sync_stats(dev, &stage_watch->stats);

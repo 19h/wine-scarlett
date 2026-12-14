@@ -5475,6 +5475,62 @@ static UINT32 xs_acquire_static_mirrors(struct xs_resource **views, UINT32 count
     return n;
 }
 
+/* Every byte of a wide mirror must have a current content stamp. A clean
+ * history can predict when to enroll, never when to skip a comparison. */
+static bool xs_static_mirror_current(const struct xs_resource *view)
+{
+    const struct gameos_read_epoch *epochs = view->static_upload_wide_epochs;
+    UINT64 i, count;
+
+    if (view->desc.Width <= 65536) return xs_read_epoch_current(&view->static_upload_mirror_epoch);
+    if (!epochs) return false;
+    count = 1 + (view->desc.Width - 1) / 65536;
+    for (i = 0; i < count; ++i)
+        if (!xs_read_epoch_current(&epochs[i])) return false;
+    return true;
+}
+
+static bool xs_acquire_wide_mirror(struct xs_resource *view)
+{
+    struct gameos_read_epoch *epochs = view->static_upload_wide_epochs;
+    struct gameos_watch_range ranges[128];
+    UINT64 count = 1 + (view->desc.Width - 1) / 65536;
+    xs_direct_graphics_call call;
+    UINT32 i;
+
+    /* Only valid layout stamps can authorize reuse. Very large ranges
+     * outside a single query keep the ordinary full comparison. */
+    if (count > ARRAY_SIZE(ranges) || !xs_read_epoch_current(&view->static_upload_read_epoch)
+            || !(call = xs_watch_graphics_call())) return false;
+    if (!epochs)
+    {
+        if (!(epochs = HeapAlloc(GetProcessHeap(), 0, count * sizeof(*epochs)))) return false;
+        view->static_upload_wide_epochs = epochs;
+    }
+    for (i = 0; i < count; ++i)
+    {
+        UINT64 off = (UINT64)i * 65536;
+        ranges[i] = (struct gameos_watch_range){(UINT_PTR)view->cpu_ptr + off, min(65536, view->desc.Width - off), 0};
+    }
+    return !call(GAMEOS_QUERY_PHYSICAL_MIRRORS, ranges, count * sizeof(*ranges), epochs, count * sizeof(*epochs));
+}
+
+static bool xs_scan_static_mirror(struct xs_resource *view, UINT64 size, bool mirrors)
+{
+    bool acquired, copied;
+
+    if (view->desc.Width <= 65536) return xs_sync_static_upload_view(view, size);
+    acquired = mirrors && size == view->desc.Width && view->static_upload_clean_streak >= 2
+            && xs_acquire_wide_mirror(view);
+    copied = xs_sync_static_upload_view(view, size);
+    /* A query may cover only some of the pieces. Invalidate the first
+     * stamp on any failure, including a write during the comparison. */
+    if (view->static_upload_wide_epochs && (!acquired || view->cpu_dirty || view->static_upload_partial
+            || !xs_static_mirror_current(view) || !xs_read_epoch_current(&view->static_upload_read_epoch)))
+        view->static_upload_wide_epochs[0].sequence = 0;
+    return copied;
+}
+
 static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
 {
     struct xs_static_upload_scan *scan = context;
@@ -5489,8 +5545,7 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
     {
         struct xs_resource *r;
         /* The collector pins the snapshot until all callbacks finish. Only
-         * range allocation needs to be atomic. Keep the original indices
-         * for rotating sweeps even when a whole range is cold. */
+         * range allocation needs to be atomic. */
         UINT32 cur = __atomic_fetch_add(&scan->next, ARRAY_SIZE(views), __ATOMIC_RELAXED);
         UINT32 end = min(cur + ARRAY_SIZE(views), scan->count);
 
@@ -5500,18 +5555,6 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
         for (; cur < end; ++cur)
         {
             r = scan->list[cur];
-            /* Settled large static views use tiered rotating sweeps so hot/recent and small
-             * constant/wind/time views (<= 64 KiB) are checked every submit while deeply cold
-             * large geometry views avoid 4x/frame redundant L3/DRAM hashing. */
-            if (r->desc.Width > 65536u)
-            {
-                if (r->static_upload_clean_streak >= 64u && ((cur & 31u) != (scan->phase & 31u)))
-                    continue;
-                if (r->static_upload_clean_streak >= 16u && ((cur & 7u) != (scan->phase & 7u)))
-                    continue;
-                if (r->static_upload_clean_streak >= 8u && ((cur & 3u) != (scan->phase & 3u)))
-                    continue;
-            }
             if (!xs_read_epoch_current(&r->static_upload_read_epoch))
             {
                 qviews[qcount] = r;
@@ -5537,7 +5580,7 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
                 else view->static_upload_read_epoch = epochs[i];
                 view->static_upload_readable = size;
                 bytes += size;
-                if (xs_sync_static_upload_view(view, size))
+                if (xs_scan_static_mirror(view, size, scan->mirrors))
                 {
                     view->static_upload_clean_streak = 0;
                     ++changed;
@@ -5557,7 +5600,7 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
             struct xs_resource *view = views[i];
             bool acquired = pos < pending && indices[pos] == i;
 
-            if (!acquired && xs_read_epoch_current(&view->static_upload_mirror_epoch)
+            if (!acquired && xs_static_mirror_current(view)
                     && !view->cpu_dirty && !view->static_upload_partial
                     && view->static_upload_readable == view->desc.Width
                     && xs_read_epoch_current(&view->static_upload_read_epoch))
@@ -5567,7 +5610,7 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
             }
             view->static_upload_mirror_epoch.sequence = 0;
             bytes += view->static_upload_readable;
-            if (xs_sync_static_upload_view(view, view->static_upload_readable))
+            if (xs_scan_static_mirror(view, view->static_upload_readable, scan->mirrors))
             {
                 view->static_upload_clean_streak = 0;
                 ++changed;
@@ -12608,6 +12651,8 @@ static void xs_resource_free_body(struct xs_resource *r, bool release_dev, bool 
         ((ULONG (__cdecl *)(void *))vt[1])(r->xg_comp);
         r->xg_comp = NULL;
     }
+    if (r->is_raw_placed && !r->static_upload_watch && r->desc.Width > 65536 && r->static_upload_wide_epochs)
+        HeapFree(GetProcessHeap(), 0, r->static_upload_wide_epochs);
     if (r->xg_sub_off) HeapFree(GetProcessHeap(), 0, r->xg_sub_off);
     if (r->xg_sub_len) HeapFree(GetProcessHeap(), 0, r->xg_sub_len);
     if (r->xg_host_footprints)

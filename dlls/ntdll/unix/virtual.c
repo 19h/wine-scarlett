@@ -7693,6 +7693,32 @@ static void phys_note_write_range_locked( const void *base, SIZE_T size )
     }
 }
 
+static void gameos_record_texture_event_locked( UINT64 start, UINT64 end, UINT32 kind );
+
+static void phys_notify_other_aliases_locked( const struct phys_va_entry *source, UINT_PTR frame, UINT32 pages )
+{
+    UINT64 key;
+
+    if (!phys_pool.va_map || !phys_pool.alias_heads || !source || !source->key) return;
+    if (!source->prev_alias && !source->next_alias) return;
+    key = phys_pool.alias_heads[source->pfn / (phys_pool.frame_size / page_size)];
+    while (key)
+    {
+        struct phys_va_entry *entry = phys_va_slot_locked( key );
+        UINT_PTR alias = (UINT_PTR)key << page_shift;
+        unsigned int bits = pages & source->valid_pages & entry->valid_pages;
+        while (alias != frame && bits)
+        {
+            unsigned int first = __builtin_ctz( bits ), n = __builtin_ctz( ~(bits >> first) );
+            UINT_PTR begin = alias + first * page_size;
+            SIZE_T len = n * page_size;
+            gameos_record_texture_event_locked( (UINT64)begin, (UINT64)begin + len, GAMEOS_TEX_EVENT_STORAGE );
+            bits &= ~(((1u << n) - 1) << first);
+        }
+        key = entry->next_alias;
+    }
+}
+
 static void phys_note_watch_results_locked( const void *base, SIZE_T size,
         void *const *addresses, ULONG_PTR count, BOOL failed )
 {
@@ -7700,11 +7726,11 @@ static void phys_note_watch_results_locked( const void *base, SIZE_T size,
     ULONG_PTR i = 0;
     SIZE_T frame_size = phys_pool.frame_size;
 
-    if (!phys_pool.writes || (!failed && !count)) return;
+    if ((!phys_pool.writes && !phys_pool.alias_heads) || (!failed && !count)) return;
     if (failed)
     {
         /* An error may follow a partial reset. Preserve all possible writes. */
-        phys_note_write_range_locked( base, size );
+        if (phys_pool.writes) phys_note_write_range_locked( base, size );
         return;
     }
     if ((view = find_view( base, size )) && !view->has_phys_frames) return;
@@ -7723,7 +7749,11 @@ static void phys_note_watch_results_locked( const void *base, SIZE_T size,
             if (++i == count) break;
             address = (UINT_PTR)addresses[i];
         } while ((address & ~(frame_size - 1)) == frame);
-        if (entry) phys_note_mapping_writes_locked( entry, pages, TRUE );
+        if (entry)
+        {
+            phys_note_mapping_writes_locked( entry, pages, TRUE );
+            phys_notify_other_aliases_locked( entry, frame, pages );
+        }
     }
 }
 
@@ -9044,6 +9074,8 @@ static NTSTATUS map_user_physical_pages( void *addr, ULONG_PTR count, ULONG_PTR 
                 set_page_vprot_bits( addr, total_bytes, 0, VPROT_COMMITTED | VPROT_READ | VPROT_WRITE | VPROT_EXEC );
                 for (i = 0; i < count; i++)
                     phys_va_map_del_locked( (char *)addr + i * frame_size );
+                gameos_record_texture_event_locked( (UINT64)(UINT_PTR)addr,
+                        (UINT64)(UINT_PTR)addr + total_bytes, GAMEOS_TEX_EVENT_UNMAP );
             }
         }
         else
@@ -9068,6 +9100,8 @@ static NTSTATUS map_user_physical_pages( void *addr, ULONG_PTR count, ULONG_PTR 
                                          VPROT_COMMITTED | VPROT_READ | VPROT_WRITE | VPROT_EXEC );
                     for (k = 0; k < run_len; k++)
                         phys_va_map_del_locked( va + k * frame_size );
+                    gameos_record_texture_event_locked( (UINT64)(UINT_PTR)va,
+                            (UINT64)(UINT_PTR)va + (UINT64)run_len * frame_size, GAMEOS_TEX_EVENT_UNMAP );
                     i += run_len;
                     continue;
                 }
@@ -9181,6 +9215,8 @@ NTSTATUS gameos_copy_page_mappings( const void *ops_in, ULONG op_count )
                                          VPROT_COMMITTED | VPROT_READ | VPROT_WRITE | VPROT_EXEC );
                     for (i = 0; i < count; i++)
                         phys_va_map_del_locked( dst + i * frame_size );
+                    gameos_record_texture_event_locked( (UINT64)(UINT_PTR)dst,
+                            (UINT64)(UINT_PTR)dst + total_bytes, GAMEOS_TEX_EVENT_UNMAP );
                 }
             }
             else if (flags & 1u)
@@ -9202,6 +9238,9 @@ NTSTATUS gameos_copy_page_mappings( const void *ops_in, ULONG op_count )
                         set_page_vprot( dst, i * frame_size, VPROT_COMMITTED | VPROT_READ | VPROT_WRITE );
                     if (i && (dst_view->protect & VPROT_WRITEWATCH))
                         kernel_writewatch_register_range( dst_view, dst, i * frame_size, FALSE );
+                    if (i)
+                        gameos_record_texture_event_locked( (UINT64)(UINT_PTR)dst,
+                                (UINT64)(UINT_PTR)dst + (UINT64)i * frame_size, GAMEOS_TEX_EVENT_MAP );
                 }
             }
             else
@@ -9236,6 +9275,8 @@ NTSTATUS gameos_copy_page_mappings( const void *ops_in, ULONG op_count )
                                                  VPROT_COMMITTED | VPROT_READ | VPROT_WRITE | VPROT_EXEC );
                             for (k = 0; k < run_len; k++)
                                 phys_va_map_del_locked( va + k * frame_size );
+                            gameos_record_texture_event_locked( (UINT64)(UINT_PTR)va,
+                                    (UINT64)(UINT_PTR)va + (UINT64)run_len * frame_size, GAMEOS_TEX_EVENT_UNMAP );
                         }
                         i += run_len;
                         continue;
@@ -9261,6 +9302,8 @@ NTSTATUS gameos_copy_page_mappings( const void *ops_in, ULONG op_count )
                                 kernel_writewatch_register_range( dst_view, va, run_len * frame_size, FALSE );
                             for (k = 0; k < run_len; k++)
                                 phys_va_map_set_locked( va + k * frame_size, (run_start + k) * pfn_stride );
+                            gameos_record_texture_event_locked( (UINT64)(UINT_PTR)va,
+                                    (UINT64)(UINT_PTR)va + (UINT64)run_len * frame_size, GAMEOS_TEX_EVENT_MAP );
                         }
                         i += run_len;
                     }

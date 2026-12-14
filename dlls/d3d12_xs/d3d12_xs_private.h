@@ -1197,8 +1197,7 @@ struct xs_device
     struct xs_resource *static_upload_watch_views;
     UINT32 static_upload_count;
     struct xs_resource **static_upload_cache;
-    UINT32 static_upload_cache_capacity;
-    UINT64 static_upload_generation, static_upload_cache_generation;
+    UINT32 static_upload_cache_capacity, static_upload_cache_count;
     bool static_upload_snapshot_active; /* dev->lock, serialized by the collector */
     struct xs_upload_chunk *upload_pending; /* fenced batches under upload_lock */
     struct

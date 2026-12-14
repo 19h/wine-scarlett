@@ -78,12 +78,12 @@ static BOOL physical_epoch_current(const struct gameos_read_epoch *epoch)
             *(volatile UINT64 *)(UINT_PTR)epoch->global_address) == epoch->sequence;
 }
 
-static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished, BOOL mirrors)
+static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished, BOOL mirrors, BOOL growth)
 {
     enum { FRAME = 65536, VIEWS = 4100, STRIDE = 16384, WIDTH = 32768, FRAMES = VIEWS * STRIDE / FRAME + 1 };
     enum { EXTRA = 8, WIDE = FRAME + FRAME / 2, BASE = 64 * FRAME };
     ULONG_PTR count = FRAMES + 1, pfns[FRAMES + 1];
-    unsigned int pass, i, submissions = mirrors ? 36 : 24, rewrites = 0, wide_hits = 0;
+    unsigned int pass, i, submissions = mirrors ? 36 : 24, rewrites = 0, wide_hits = 0, registered = 0;
     BYTE *data, *writer;
     DWORD protection, old;
     enum { HOLE = 23 * FRAME, PARTIAL = HOLE / STRIDE - 1, AFTER = (HOLE + FRAME) / STRIDE };
@@ -124,21 +124,29 @@ static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished,
     srv.Format = DXGI_FORMAT_R16_UINT;
     srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
     srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    for (i = 0; i < VIEWS + EXTRA; ++i)
-    {
-        srv.Buffer.NumElements = (i < VIEWS ? WIDTH : WIDE) / 2;
-        srv.ResourceLocation = (UINT_PTR)data + (i < VIEWS ? i * STRIDE : BASE + (i - VIEWS) * STRIDE);
-        handle.ptr = (UINT_PTR)heap->shadow_cpu + i * heap->xbox_inc;
-        METHOD(device, 46, srv_fn)(device, NULL, &srv, handle);
-        views[i] = heap->entries[i].res;
-        EXPECT(views[i] && !views[i]->static_upload_watch && views[i]->mapped_upload_ptr);
-    }
-    EXPECT(device->static_upload_count == VIEWS + EXTRA);
     for (pass = 1; pass <= submissions; ++pass)
     {
+        static const unsigned int counts[] = {192, 193, 231, 357, 4096, 4097, 4099};
+        unsigned int active = growth && pass <= ARRAY_SIZE(counts) ? counts[pass - 1] : VIEWS;
+
+        /* Exercise both growth across a reallocation and new registrations
+         * in spare capacity. Keep every previously registered view live. */
+        for (i = registered; i < active + (pass == 1 ? EXTRA : 0); ++i)
+        {
+            unsigned int slot = i < active ? i : VIEWS + i - active;
+
+            srv.Buffer.NumElements = (slot < VIEWS ? WIDTH : WIDE) / 2;
+            srv.ResourceLocation = (UINT_PTR)data + (slot < VIEWS ? slot * STRIDE : BASE + (slot - VIEWS) * STRIDE);
+            handle.ptr = (UINT_PTR)heap->shadow_cpu + slot * heap->xbox_inc;
+            METHOD(device, 46, srv_fn)(device, NULL, &srv, handle);
+            views[slot] = heap->entries[slot].res;
+            EXPECT(views[slot] && !views[slot]->static_upload_watch && views[slot]->mapped_upload_ptr);
+        }
+        registered = active;
+        EXPECT(device->static_upload_count == active + EXTRA);
         CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL, GUID_EXPORT(IID_ID3D12GraphicsCommandList),
                 (void **)&list));
-        for (i = 0; i < VIEWS; ++i)
+        for (i = 0; i < active; ++i)
             ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, i * WIDTH, views[i]->host_res,
                     views[i]->host_pool_idx == XS_MEM_POOL_RAW_SRV ? views[i]->host_pool_off : 0, WIDTH);
         for (i = 0; i < EXTRA; ++i)
@@ -196,7 +204,7 @@ static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished,
         {
             for (i = 0; i < FRAMES; i += 9)
                 (pass % 2 ? data : writer)[i * FRAME + (pass * 1013) % 4096] += pass;
-            data[(VIEWS - 1) * STRIDE + WIDTH - 1] += pass;
+            data[(active - 1) * STRIDE + WIDTH - 1] += pass;
             writer[17 * FRAME + 6] = 23 + pass;
             writer[FRAMES * FRAME + 31] = pass;
         }
@@ -210,7 +218,7 @@ static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished,
         EXPECT(views[PARTIAL + 1]->static_upload_read_epoch.sequence);
         EXPECT(views[PARTIAL]->static_upload_readable == (pass >= 17 && pass <= 19 ? STRIDE : WIDTH));
         EXPECT(views[PARTIAL + 1]->static_upload_readable == (pass >= 17 && pass <= 19 ? 0 : WIDTH));
-        for (i = 0; i < VIEWS; ++i)
+        for (i = 0; i < active; ++i)
             if (memcmp(read + i * WIDTH, pass >= 17 && pass <= 19 && i >= PARTIAL && i < AFTER
                     ? saved + (i - PARTIAL) * WIDTH : data + i * STRIDE, WIDTH))
             {
@@ -238,6 +246,12 @@ static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished,
     {
         EXPECT(rewrites && wide_hits);
         printf("After-Close writes through an observed alias: %u\n", rewrites);
+    }
+    if (growth)
+    {
+        printf("Fenced readback matched the growing set of up to %u views on %u submissions.\n",
+                VIEWS + EXTRA, submissions);
+        return 0;
     }
     printf("Fenced readback matched all %u overlapping physical views on all %u submissions.\n", VIEWS + EXTRA, submissions);
     return 0;
@@ -278,10 +292,11 @@ int main(int argc, char **argv)
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
     if (argc > 1 && (!strcmp(argv[1], "--raw-keys") || !strcmp(argv[1], "--physical")
-            || !strcmp(argv[1], "--physical-mirrors")))
+            || !strcmp(argv[1], "--physical-mirrors") || !strcmp(argv[1], "--physical-growth")))
     {
         int result = !strcmp(argv[1], "--raw-keys") ? test_raw_keys(dll, device, data)
-                : test_physical(dll, device, finished, !strcmp(argv[1], "--physical-mirrors"));
+                : test_physical(dll, device, finished, !strcmp(argv[1], "--physical-mirrors"),
+                        !strcmp(argv[1], "--physical-growth"));
 
         IUnknown_Release((IUnknown *)device);
         CloseHandle(finished);

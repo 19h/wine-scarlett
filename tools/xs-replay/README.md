@@ -962,6 +962,12 @@ access returns. Writes through the other alias after Close also touch
 the first and third tiles of a wide view after a long clean streak.
 Every view is compared on every pass.
 
+Use `--physical-growth` to add views between submissions. The active
+list grows from 200 to 201, 239, 365, 4,104, 4,105, 4,107 and 4,108
+views. This exercises both snapshot reallocations and appends that fit
+in the existing allocation. The test checks every active view at each
+of 24 fences, including alias rewrites and changes in readability.
+
 On a host with kernel write watch and 4 KiB pages, pass
 `--physical-mirrors` to extend this test to 36 submissions. It locates
 views that actually enrolled, including both parts of a wide view, changes

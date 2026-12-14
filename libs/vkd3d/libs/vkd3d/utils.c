@@ -1084,10 +1084,11 @@ HRESULT hresult_from_vk_result(VkResult vr)
             /* fall-through */
         case VK_ERROR_OUT_OF_HOST_MEMORY:
             return E_OUTOFMEMORY;
+        case VK_ERROR_DEVICE_LOST:
+            return DXGI_ERROR_DEVICE_REMOVED;
         default:
             FIXME("Unhandled VkResult %d.\n", vr);
             /* fall-through */
-        case VK_ERROR_DEVICE_LOST:
         case VK_ERROR_EXTENSION_NOT_PRESENT:
             return E_FAIL;
     }

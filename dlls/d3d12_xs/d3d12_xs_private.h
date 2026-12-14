@@ -1351,7 +1351,11 @@ struct xs_resource
     struct gameos_read_epoch  static_upload_read_epoch; /* full private mirror or readable prefix of a scanned view */
     bool                      placed_watch_registered;
     struct xs_resource       *placed_watch_retired_next;
-    struct gameos_read_epoch  static_upload_watch_epoch; /* upload_lock, covers watch eligibility */
+    union
+    {
+        struct gameos_read_epoch static_upload_watch_epoch; /* private watch eligibility, under upload_lock */
+        struct gameos_read_epoch static_upload_mirror_epoch; /* non-private content, under the collector */
+    };
     union
     {
         UINT64                static_upload_watch_base; /* private write watch, under upload_lock */

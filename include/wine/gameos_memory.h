@@ -35,6 +35,7 @@
 #define GAMEOS_COLLECT_PHYSICAL_WRITE_PROBES 0x5853001bu
 #define GAMEOS_DRAIN_TEXTURE_EVENTS    0x5853001cu
 #define GAMEOS_PUBLISH_READBACK        0x5853001du
+#define GAMEOS_QUERY_PHYSICAL_MIRRORS  0x5853001eu
 #define GAMEOS_TEX_EVENT_STORAGE       1u
 #define GAMEOS_TEX_EVENT_MAP           2u
 #define GAMEOS_TEX_EVENT_UNMAP         3u
@@ -283,6 +284,11 @@ struct gameos_watch_batch
  * dirty pages. Those pages remain dirty in the kernel. Use this only
  * when the physical journal and byte comparisons consume the results. */
 
+/* QUERY_PHYSICAL_MIRRORS accepts up to 128 ranges (allocation_base unused)
+ * and returns a gameos_read_epoch per range for the physical content of
+ * at most 64 KiB. Zero means no proof. Read the full range after acquiring
+ * the epoch and recheck both counters before relying on the mirror. This
+ * proof is independent of readable layout and never consumes write watch. */
 struct gameos_watch_range
 {
     UINT64 address;

@@ -3714,7 +3714,13 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
         if (size >= len)
         {
             if (!info) ret = STATUS_ACCESS_VIOLATION;
-            else get_random( info, len );
+            else
+            {
+                unsigned int tracking = virtual_begin_kernel_write( info, len );
+
+                get_random( info, len );
+                if (tracking) virtual_end_kernel_write( tracking );
+            }
         }
         else ret = STATUS_INFO_LENGTH_MISMATCH;
         break;

@@ -72,11 +72,11 @@ static int test_raw_keys(HMODULE dll, struct xs_device *device, BYTE *data)
 
 /* Use overlapping views, a short final batch, and two writable aliases.
  * Rebinding the reader or writer after Close must affect this submission. */
-static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished)
+static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished, BOOL mirrors)
 {
     enum { FRAME = 65536, VIEWS = 4100, STRIDE = 16384, WIDTH = 32768, FRAMES = VIEWS * STRIDE / FRAME + 1 };
     ULONG_PTR count = FRAMES + 1, pfns[FRAMES + 1];
-    unsigned int pass, i, submissions = 24;
+    unsigned int pass, i, submissions = mirrors ? 36 : 24, rewrites = 0;
     BYTE *data, *writer;
     DWORD protection, old;
     enum { HOLE = 23 * FRAME, PARTIAL = HOLE / STRIDE - 1, AFTER = (HOLE + FRAME) / STRIDE };
@@ -135,6 +135,21 @@ static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished)
             ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, i * WIDTH, views[i]->host_res,
                     views[i]->host_pool_idx == XS_MEM_POOL_RAW_SRV ? views[i]->host_pool_off : 0, WIDTH);
         CHECK(METHOD(list, 9, close_fn)(list));
+        /* Rewrite an actually protected view through its second mapping
+         * after Close. Stay outside the remapped and partially readable
+         * prefix and the ordinary test's first-page edits. */
+        if (mirrors && pass > 24)
+            for (i = 128; i < VIEWS; ++i)
+            {
+                const struct gameos_read_epoch *epoch = &views[i]->static_upload_mirror_epoch;
+                if (epoch->sequence && max(*(volatile UINT64 *)(UINT_PTR)epoch->region_address,
+                        *(volatile UINT64 *)(UINT_PTR)epoch->global_address) == epoch->sequence)
+                {
+                    writer[i * STRIDE + 8192] ^= 0x7d;
+                    ++rewrites;
+                    break;
+                }
+            }
         if (pass == 6) EXPECT(MapUserPhysicalPages(data + 3 * FRAME, 1, pfns + FRAMES));
         if (pass == 9) EXPECT(MapUserPhysicalPages(data + 3 * FRAME, 1, pfns + 3));
         if (pass == 12) EXPECT(MapUserPhysicalPages(writer + 17 * FRAME, 1, pfns + 26));
@@ -191,6 +206,11 @@ static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished)
     EXPECT(VirtualFree(data, 0, MEM_RELEASE));
     EXPECT(VirtualFree(writer, 0, MEM_RELEASE));
     EXPECT(FreeUserPhysicalPages(GetCurrentProcess(), &count, pfns));
+    if (mirrors)
+    {
+        EXPECT(rewrites);
+        printf("After-Close writes through an observed alias: %u\n", rewrites);
+    }
     printf("Fenced readback matched all %u overlapping physical views on all %u submissions.\n", VIEWS, submissions);
     return 0;
 }
@@ -229,10 +249,11 @@ int main(int argc, char **argv)
     EXPECT(dll && finished && data);
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
-    if (argc > 1 && (!strcmp(argv[1], "--raw-keys") || !strcmp(argv[1], "--physical")))
+    if (argc > 1 && (!strcmp(argv[1], "--raw-keys") || !strcmp(argv[1], "--physical")
+            || !strcmp(argv[1], "--physical-mirrors")))
     {
-        int result = !strcmp(argv[1], "--physical") ? test_physical(dll, device, finished)
-                : test_raw_keys(dll, device, data);
+        int result = !strcmp(argv[1], "--raw-keys") ? test_raw_keys(dll, device, data)
+                : test_physical(dll, device, finished, !strcmp(argv[1], "--physical-mirrors"));
 
         IUnknown_Release((IUnknown *)device);
         CloseHandle(finished);

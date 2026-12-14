@@ -5329,7 +5329,8 @@ struct xs_static_upload_scan
     struct xs_resource **list; /* each holds a reference for the scan */
     UINT32 count, next, phase;
     UINT32 total, changed;
-    UINT64 bytes;
+    UINT64 bytes, reused;
+    bool mirrors;
 };
 
 /* Layout and private ownership persist until NTDLL invalidates the epoch.
@@ -5446,6 +5447,34 @@ void xs_device_refresh_private_uploads(struct xs_device *dev)
     LeaveCriticalSection(&dev->lock);
 }
 
+/* The scan list contains only non-private views. Enroll a fraction of
+ * settled chunks per sweep. Missing, busy and unsupported ranges always
+ * take the regular checksum path. The returned indices are in scan order. */
+static UINT32 xs_acquire_static_mirrors(struct xs_resource **views, UINT32 count,
+        struct gameos_read_epoch *epochs, UINT8 *indices)
+{
+    struct gameos_watch_range ranges[128];
+    xs_direct_graphics_call call;
+    UINT32 i, n = 0;
+
+    for (i = 0; i < count; ++i)
+    {
+        struct xs_resource *r = views[i];
+
+        if (r->desc.Width > 65536 || r->static_upload_clean_streak < 8 || r->cpu_dirty
+                || r->static_upload_partial || r->static_upload_readable != r->desc.Width
+                || xs_read_epoch_current(&r->static_upload_mirror_epoch)) continue;
+        indices[n] = i;
+        ranges[n].address = (UINT_PTR)r->cpu_ptr;
+        ranges[n].size = r->desc.Width;
+        ranges[n++].allocation_base = 0;
+    }
+    if (!n || !(call = xs_watch_graphics_call())
+            || call(GAMEOS_QUERY_PHYSICAL_MIRRORS, ranges, n * sizeof(*ranges), epochs, n * sizeof(*epochs)))
+        return 0;
+    return n;
+}
+
 static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
 {
     struct xs_static_upload_scan *scan = context;
@@ -5453,8 +5482,9 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
     struct xs_resource *qviews[128];
     struct gameos_read_range ranges[ARRAY_SIZE(views)];
     struct gameos_read_epoch epochs[ARRAY_SIZE(views)];
-    UINT32 count, qcount, i, total = 0, changed = 0;
-    UINT64 bytes = 0;
+    UINT8 indices[ARRAY_SIZE(views)];
+    UINT32 count, qcount, i, pos, pending, total = 0, changed = 0;
+    UINT64 bytes = 0, reused = 0;
     for (;;)
     {
         struct xs_resource *r;
@@ -5501,6 +5531,7 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
             {
                 UINT64 size = ranges[i].readable;
                 struct xs_resource *view = qviews[i];
+                view->static_upload_mirror_epoch.sequence = 0;
                 if (size == ~0ull) size = xs_readable_bytes_at(view->cpu_ptr, view->desc.Width,
                         &view->static_upload_read_epoch);
                 else view->static_upload_read_epoch = epochs[i];
@@ -5515,9 +5546,26 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
                     ++view->static_upload_clean_streak;
             }
         }
+        /* Use the same epoch storage after finishing the layout queries.
+         * Observe before reading. A new stamp can only certify a complete
+         * copy or comparison made after the last alias was protected. */
+        pos = pending = 0;
+        if (scan->mirrors && !((((end - 1) / ARRAY_SIZE(views)) ^ scan->phase) & 15u))
+            pending = xs_acquire_static_mirrors(views, count, epochs, indices);
         for (i = 0; i < count; ++i)
         {
             struct xs_resource *view = views[i];
+            bool acquired = pos < pending && indices[pos] == i;
+
+            if (!acquired && xs_read_epoch_current(&view->static_upload_mirror_epoch)
+                    && !view->cpu_dirty && !view->static_upload_partial
+                    && view->static_upload_readable == view->desc.Width
+                    && xs_read_epoch_current(&view->static_upload_read_epoch))
+            {
+                reused += view->desc.Width;
+                continue;
+            }
+            view->static_upload_mirror_epoch.sequence = 0;
             bytes += view->static_upload_readable;
             if (xs_sync_static_upload_view(view, view->static_upload_readable))
             {
@@ -5526,6 +5574,13 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
             }
             else if (view->static_upload_clean_streak < 255u)
                 ++view->static_upload_clean_streak;
+            if (acquired)
+            {
+                const struct gameos_read_epoch *epoch = &epochs[pos++];
+                if (!view->cpu_dirty && !view->static_upload_partial && xs_read_epoch_current(epoch)
+                        && xs_read_epoch_current(&view->static_upload_read_epoch))
+                    view->static_upload_mirror_epoch = *epoch;
+            }
         }
         total += count + qcount;
     }
@@ -5533,6 +5588,7 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
     scan->total += total;
     scan->bytes += bytes;
     scan->changed += changed;
+    scan->reused += reused;
     ReleaseSRWLockExclusive(&scan->lock);
 }
 
@@ -5585,6 +5641,9 @@ static void xs_sync_static_upload_views(struct xs_device *dev, struct xs_resourc
     PTP_WORK work = NULL;
     UINT32 helpers = 0, i;
 
+    const char *watch = XS_GETENV("XS_STATIC_PHYSICAL_WATCH");
+
+    scan.mirrors = !watch || strcmp(watch, "0");
     /* Extra workers help large sets of small views with independent lookups.
      * Bound them by payload too, and keep the smaller pool for a few large
      * buffers. The caller also drains the list if workers are unavailable. */
@@ -5603,8 +5662,8 @@ static void xs_sync_static_upload_views(struct xs_device *dev, struct xs_resourc
         CloseThreadpoolWork(work);
     }
     if (scan.total && !(dev->dbg_present_count % 100) && XS_GETENV("XS_WATCH_TIMING"))
-        WARN("STATIC_VIEW_UPLOAD f=%I64u views=%u bytes=%I64u changed=%u\n",
-                dev->dbg_present_count, scan.total, scan.bytes, scan.changed);
+        WARN("STATIC_VIEW_UPLOAD f=%I64u views=%u bytes=%I64u changed=%u reused=%I64u\n",
+                dev->dbg_present_count, scan.total, scan.bytes, scan.changed, scan.reused);
 }
 
 /* Single-pass adaptive flush for CPU-backed CreatePlacedResourceX / CreatePlacedRawSRV/UAVX resources:

@@ -287,6 +287,7 @@ unsigned int server_call_unlocked( void *req_ptr )
     struct thread_data *data = get_thread_data();
     struct __server_request_info * const req = req_ptr;
     unsigned int ret;
+    unsigned int tracking;
     static int s_prof = -1;
     static LONG64 s_req_cnt[REQ_NB_REQUESTS];
     static LONG64 s_req_tot;
@@ -314,8 +315,14 @@ unsigned int server_call_unlocked( void *req_ptr )
         }
     }
 
-    if ((ret = send_request( data->request_fd, req ))) return ret;
-    return wait_reply( data->reply_fd, req );
+    /* A variable-size reply can go directly into a watched physical page.
+     * Prepare before sending so we never acquire virtual_mutex while the
+     * server is blocked writing a reply into the pipe. */
+    tracking = req->u.req.request_header.reply_size
+            ? virtual_begin_kernel_write( req->reply_data, req->u.req.request_header.reply_size ) : 0;
+    if (!(ret = send_request( data->request_fd, req ))) ret = wait_reply( data->reply_fd, req );
+    if (tracking) virtual_end_kernel_write( tracking );
+    return ret;
 }
 
 

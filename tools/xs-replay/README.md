@@ -786,7 +786,8 @@ pointing at the cache this wrote, and leave `XS_CORPUS_DIR` unset while measurin
 | `XS_RAW_WINDOW_SRV=1` | Share 256 KiB texel views of eligible fully backed buffers on Vulkan heaps with robust texel reads. Formatted loads and indexed raw loads that already read slot metadata preserve the original bounds. Combine with `XS_WIDE_BUFFER_SRV=1` for aligned four-dword compute reads through a wide view. Exact primary views also serve transient uploads, offset-only raw loads and descriptor copies. | `VK_FORMAT_R32_UINT` and `VK_FORMAT_R32G32B32A32_UINT` window views and bit 20 of the shader corpus options |
 | `XS_RAW_WINDOW_VECTOR_META=1` | Fetch a raw window and its exact bounds together through a 16-byte texel view of the metadata buffer. Requires `XS_RAW_WINDOW_SRV=1` and host support for the vector view. | `VK_FORMAT_R32G32B32A32_UINT` metadata view and bit 19 of the shader corpus options |
 | `XS_BUFFER_EXEC_GUARD=1` | Guard grouped scalar SRV fetches in ordinary and batched compute shaders with guest EXEC. Three consecutive indexed four-dword SRV reads followed by at least eight lane-local float instructions can share one guard for the reads and arithmetic, including with wide SRVs. Inactive lanes retain their previous registers. The option remains opt-in because software timings depend on mask density. | The compute corpus records bit 23 of the shader options |
-| `XS_STATIC_PRIVATE_WATCH=1` | Update eligible private, typed and structured bindless buffer mirrors through the same dirty-page pass as placed GPU buffers. Shared and unwatchable mappings use the full comparison. | `STATIC_PRIVATE_WATCH`, `STATIC_VIEW_UPLOAD` with `XS_WATCH_TIMING=1` |
+| `XS_STATIC_PRIVATE_WATCH=1` | Update eligible private, typed and structured bindless buffer mirrors through the same dirty-page pass as placed GPU buffers. | `STATIC_PRIVATE_WATCH`, `STATIC_VIEW_UPLOAD` with `XS_WATCH_TIMING=1` |
+| `XS_STATIC_PHYSICAL_WATCH=1` | Reuse a completed upload for settled views up to 64 KiB when the mapping is unchanged and every ordinary physical alias is still protected against writes. Enabled by default on supported GameOS hosts. Set to `0` to compare the bytes at each small-view scan. | `STATIC_VIEW_UPLOAD` reports bytes compared and bytes reused with `XS_WATCH_TIMING=1` |
 | `XS_SPARSE_SCATTER=1` | Apply fragmented CPU writes to shared physical buffer backing in a masked compute dispatch per bank and batch. Requires `XS_SPARSE_BUFFERS=1` and host texel views spanning the bank. | `Scattered … upload runs` with `WINEDEBUG=+d3d12_xs` |
 | `XS_WATCH_SCATTER=1` | Dispatch watched buffer uploads from fenced staging on graphics and compute queues when at least 256 ranges fit one pair of views. The matching backend handles 64–512 byte multiples of 64 at 16-byte alignment with four words per lane. The scalar path handles 64- and 128-byte ranges aligned to four bytes. Other ranges use ordinary copies. | `WATCH_SCATTER` with `XS_WATCH_TRAFFIC=1` |
 | `VKD3D_CONFIG=indirect_buffer_copies` | Exercise Vulkan device addresses and indirect copies during placed-buffer initialization. Eligible non-overlapping ranges of up to 64 KiB use one copy per group of 16–64 ranges on a supported queue. Other ranges use the existing zero fills. | `Zeroed … buffer ranges with one indirect copy` with `VKD3D_DEBUG=trace` |
@@ -942,6 +943,16 @@ and a whole-buffer rewrite. A protected tile leaves one view partly
 readable and four unreadable for three submissions. The test checks
 that the prefix stays current and the hidden bytes catch up when
 access returns. Every view is compared on every pass.
+
+On a host with kernel write watch and 4 KiB pages, pass
+`--physical-mirrors` to extend this test to 36 submissions. It locates
+views that actually enrolled, changes their contents through the second
+mapping after Close, and verifies all 4,100 views at the fence. The
+corresponding `physical-write-watch-parity --physical-mirrors` test
+checks invalidation, write-watch resets, alias and protection changes,
+and file and server writes into protected pages. Run both with physical
+tracking enabled. A host without the required support uses the normal
+comparison path in the runtime.
 Use the GameOS physical page implementation with sparse buffers disabled.
 
 `uav-dword-upload-parity.c` writes one dword of a placed UAV buffer on the host

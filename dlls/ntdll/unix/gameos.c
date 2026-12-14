@@ -642,6 +642,14 @@ NTSTATUS WINAPI NtDirectGraphicsCall( ULONG code, void *in_buf, ULONG in_len,
     case 0x001500C0: /* D3D12X CopyPageMappingsX / CopyPageMappingsBatchX / ClearPageMappingsX */
         if (!in_buf || (in_len % 32) != 0) return STATUS_INVALID_PARAMETER;
         return gameos_copy_page_mappings( in_buf, in_len / 32 );
+    case GAMEOS_QUERY_PHYSICAL_MIRRORS:
+    {
+        ULONG count = in_len / sizeof(struct gameos_watch_range);
+        if (!in_buf || !out_buf || !count || count > 128 || (in_len % sizeof(struct gameos_watch_range))
+                || out_len != count * sizeof(struct gameos_read_epoch)) return STATUS_INVALID_PARAMETER;
+        return gameos_query_physical_mirrors( in_buf, count, out_buf );
+    }
+
     case GAMEOS_COLLECT_WRITE_WATCH:
     case GAMEOS_COLLECT_PHYSICAL_WRITE_WATCH:
     case GAMEOS_COLLECT_PHYSICAL_WRITE_PROBES:
@@ -959,7 +967,7 @@ static NTSTATUS fill_urandom( void *out, ULONG size )
     if (fd < 0) return STATUS_UNSUCCESSFUL;
     while (done < size)
     {
-        ssize_t r = read( fd, (BYTE *)out + done, size - done );
+        ssize_t r = virtual_locked_read( fd, (BYTE *)out + done, size - done );
         if (r <= 0) { close( fd ); return STATUS_UNSUCCESSFUL; }
         done += (ULONG)r;
     }

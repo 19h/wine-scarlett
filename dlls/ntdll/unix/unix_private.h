@@ -329,6 +329,8 @@ extern void virtual_map_user_shared_data(void);
 extern void virtual_init_user_shared_data(void);
 extern NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, void *stack );
 extern unsigned int virtual_locked_server_call( void *req_ptr );
+extern unsigned int virtual_begin_kernel_write( const void *ptr, SIZE_T size );
+extern void virtual_end_kernel_write( unsigned int ticket );
 extern ssize_t virtual_locked_read( int fd, void *addr, size_t size );
 extern ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset );
 extern ssize_t virtual_locked_recvmsg( int fd, struct msghdr *hdr, int flags );
@@ -789,6 +791,8 @@ extern ULONG_PTR gameos_query_physical_page_count( HANDLE section );
 extern NTSTATUS gameos_copy_page_mappings( const void *ops, ULONG op_count );
 extern NTSTATUS gameos_enable_write_watch( void *base, SIZE_T size, BOOL private_only );
 struct gameos_watch_range;
+extern NTSTATUS gameos_query_physical_mirrors( const struct gameos_watch_range *ranges, ULONG count,
+        struct gameos_read_epoch *epochs );
 struct gameos_private_watch_epoch;
 struct gameos_watch_batch;
 struct gameos_watch_sliced_range;

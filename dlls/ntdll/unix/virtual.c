@@ -1026,10 +1026,13 @@ static UINT64 read_layout_global, read_layout_regions[READ_LAYOUT_REGION_COUNT];
 static UINT64 read_layout_pairs[READ_LAYOUT_REGION_COUNT];
 static BOOL read_layout_pairs_enabled;
 
+static void mirror_invalidate_range_locked( UINT_PTR start, UINT_PTR end );
+
 static inline void watch_layout_changed( UINT_PTR start, UINT_PTR end )
 {
     unsigned int slot;
 
+    mirror_invalidate_range_locked( start, end );
     if (!watch_layout_gen) return;
     slot = ++watch_layout_gen % ARRAY_SIZE(watch_layout_changes);
     watch_layout_changes[slot].start = start;
@@ -4812,6 +4815,105 @@ static NTSTATUS grow_thread_stack( struct thread_data *data, char *page, struct 
 }
 
 
+/* Kernel write watch tracks dirty PTEs for other consumers. A physical upload
+ * snapshot cannot reset those PTEs, and an alias can write after a reset.
+ * For selected ordinary physical mappings, independently trap the first
+ * write using Wine's software write-watch bit. Never use both software
+ * watches on the same mapping. */
+#define MIRROR_ACCESS (VPROT_COMMITTED | VPROT_READ | VPROT_WRITE)
+#define MIRROR_WATCHED (MIRROR_ACCESS | VPROT_WRITEWATCH)
+static UINT64 mirror_regions[16384];
+static unsigned int mirrors_enabled, mirror_io[16384 + 2];
+static BOOL mirror_was_armed_locked( const void *addr );
+
+static inline BOOL mirror_possible( UINT_PTR addr )
+{
+    UINT_PTR key = addr >> 21;
+
+    /* Lossy, monotonic filter for kernel destinations. A hit is never
+     * used as evidence about page ownership or content. */
+    return !!(__atomic_load_n( &mirror_regions[(key >> 6) % ARRAY_SIZE(mirror_regions)], __ATOMIC_SEQ_CST )
+            & (1ull << (key & 63)));
+}
+
+static BOOL mirror_unprotect_locked( void *addr )
+{
+    void *base = ROUND_ADDR( addr, 65535 );
+    unsigned int j, size = 65536;
+
+    if (get_page_vprot( addr ) != MIRROR_WATCHED || !mirror_was_armed_locked( addr )) return FALSE;
+    /* Invalidate the whole physical frame before any PTE becomes writable.
+     * Avoid 16 faults on a streaming write. A subsequent protection change
+     * can split an alias, in which case only restore the faulting page. */
+    mirror_invalidate_range_locked( (UINT_PTR)base, (UINT_PTR)base + size );
+    for (j = 0; j < 16; ++j)
+        if ((get_page_vprot( (char *)base + j * 4096 ) & ~VPROT_WRITEWATCH) != MIRROR_ACCESS)
+        {
+            base = ROUND_ADDR( addr, 4095 );
+            size = 4096;
+            break;
+        }
+    if (mprotect_range( base, size, 0, VPROT_WRITEWATCH )) return FALSE;
+    set_page_vprot_bits( base, size, 0, VPROT_WRITEWATCH );
+    return TRUE;
+}
+
+static void mirror_prepare_output_locked( const void *ptr, SIZE_T length )
+{
+    UINT_PTR first = (UINT_PTR)ptr, end = first + length, p;
+
+    if (!mirrors_enabled || !length || end < first || end > (UINT_PTR)address_space_limit) return;
+    for (p = first & ~4095ull; p < end; p += 4096)
+        if (get_page_vprot( (void *)p ) == MIRROR_WATCHED) mirror_unprotect_locked( (void *)p );
+}
+
+/* Kernel writes do not take guest faults and can return a short successful
+ * read at the first protected page. Cover the entire syscall with mirror_io,
+ * including calls in flight at first registration. Don't hold virtual_mutex
+ * across a blocking syscall. The registrar publishes all regions before
+ * checking mirror_io, so either it declines or we see its region. */
+static void mirror_prepare_output( const void *ptr, SIZE_T size )
+{
+    UINT_PTR start = (UINT_PTR)ptr, end = start + size, p;
+    sigset_t sigset;
+
+    if (!__atomic_load_n( &mirrors_enabled, __ATOMIC_SEQ_CST ) || !size
+            || end < start || end > (UINT_PTR)address_space_limit) return;
+    for (p = start & ~2097151ull; p < end; p += 2097152)
+        if (mirror_possible( p ))
+        {
+            server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+            mirror_prepare_output_locked( ptr, size );
+            server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+            break;
+        }
+}
+
+/* Reserve an output region before testing the filter. Unrelated server
+ * replies must not starve enrollment. Collisions only defer enrollment.
+ * Ticket 1 covers vectors and ranges straddling a region, zero is inert. */
+static unsigned int mirror_output_slot( UINT_PTR addr )
+{
+    return 2 + ((addr >> 21) & 16383);
+}
+
+unsigned int virtual_begin_kernel_write( const void *ptr, SIZE_T size )
+{
+    UINT_PTR start = (UINT_PTR)ptr, end = start + size;
+    unsigned int ticket = 1;
+
+    if (!use_kernel_writewatch || !is_gameos_mode()) return 0;
+    if (end > start && (start >> 21) == ((end - 1) >> 21)) ticket = mirror_output_slot( start );
+    __atomic_add_fetch( &mirror_io[ticket], 1, __ATOMIC_SEQ_CST );
+    mirror_prepare_output( ptr, size );
+    return ticket;
+}
+
+void virtual_end_kernel_write( unsigned int ticket )
+{
+    __atomic_sub_fetch( &mirror_io[ticket], 1, __ATOMIC_SEQ_CST );
+}
+
 /***********************************************************************
  *           virtual_handle_fault
  */
@@ -4850,7 +4952,9 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
     {
         if (vprot & VPROT_WRITEWATCH)
         {
-            if (enable_write_exceptions && is_vprot_exec_write( vprot ) && !data->allow_writes)
+            if (mirrors_enabled && vprot == MIRROR_WATCHED && mirror_unprotect_locked( page ))
+                ret = STATUS_SUCCESS;
+            else if (enable_write_exceptions && is_vprot_exec_write( vprot ) && !data->allow_writes)
             {
                 rec->NumberParameters = 3;
                 rec->ExceptionInformation[2] = STATUS_EXECUTABLE_MEMORY_WRITE;
@@ -4870,7 +4974,7 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
         /* ignore fault if page is writable now */
         if (get_unix_prot( get_host_page_vprot( page )) & PROT_WRITE)
         {
-            if ((vprot & VPROT_WRITEWATCH) || is_write_watch_range( page, 1 ))
+            if ((vprot & VPROT_WRITEWATCH) || is_write_watch_range( page, 1 ) || mirror_was_armed_locked( page ))
                 ret = STATUS_SUCCESS;
         }
     }
@@ -4949,6 +5053,8 @@ static NTSTATUS check_write_access( void *base, size_t size, BOOL *has_write_wat
     size_t i;
     char *addr = ROUND_ADDR( base, host_page_mask );
 
+    mirror_prepare_output_locked( base, size );
+
     size = ROUND_SIZE( base, size, host_page_mask );
     for (i = 0; i < size; i += host_page_size)
     {
@@ -4998,7 +5104,11 @@ ssize_t virtual_locked_read( int fd, void *addr, size_t size )
     BOOL has_write_watch = FALSE;
     int err = EFAULT;
 
-    ssize_t ret = read( fd, addr, size );
+    unsigned int tracking = virtual_begin_kernel_write( addr, size );
+    ssize_t ret;
+
+    ret = read( fd, addr, size );
+    if (tracking) virtual_end_kernel_write( tracking );
     if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
@@ -5023,7 +5133,11 @@ ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset )
     BOOL has_write_watch = FALSE;
     int err = EFAULT;
 
-    ssize_t ret = pread( fd, addr, size, offset );
+    unsigned int tracking = virtual_begin_kernel_write( addr, size );
+    ssize_t ret;
+
+    ret = pread( fd, addr, size, offset );
+    if (tracking) virtual_end_kernel_write( tracking );
     if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
@@ -5049,7 +5163,14 @@ ssize_t virtual_locked_recvmsg( int fd, struct msghdr *hdr, int flags )
     BOOL has_write_watch = FALSE;
     int err = EFAULT;
 
-    ssize_t ret = recvmsg( fd, hdr, flags );
+    unsigned int tracking = virtual_begin_kernel_write( NULL, 0 );
+    ssize_t ret;
+
+    if (tracking)
+        for (i = 0; i < hdr->msg_iovlen; ++i)
+            mirror_prepare_output( hdr->msg_iov[i].iov_base, hdr->msg_iov[i].iov_len );
+    ret = recvmsg( fd, hdr, flags );
+    if (tracking) virtual_end_kernel_write( tracking );
     if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
@@ -7624,6 +7745,7 @@ struct phys_va_entry
     UINT64 next_alias; /* VA key, stable when the hash table compacts */
     UINT64 prev_alias;
     UINT32 valid_pages; /* a 64 KiB frame may be partially decommitted */
+    BOOL observed; /* a concurrent fault may arrive after restoring write access */
 };
 
 struct phys_alias
@@ -7723,10 +7845,52 @@ static struct phys_va_entry *phys_va_slot_locked( UINT64 key )
     return NULL;
 }
 
+/* Keep generation addresses stable across unmaps and frame reuse. A small
+ * upload can straddle two frames. Invalidating to all ones and assigning
+ * globally increasing generations on rearm ensures that changing either
+ * frame invalidates even the larger of the two previous generations. */
+static UINT64 mirror_generations[GAMEOS_PHYS_MAX_PAGES], mirror_serial;
+
+static void mirror_invalidate_locked( UINT32 frame )
+{
+    if (__atomic_load_n( &mirror_generations[frame], __ATOMIC_RELAXED ))
+        __atomic_store_n( &mirror_generations[frame], ~0ull, __ATOMIC_RELEASE );
+}
+
+static BOOL mirror_was_armed_locked( const void *addr )
+{
+    const struct phys_va_entry *entry;
+
+    if (!mirrors_enabled || !phys_pool.va_map || !mirror_possible( (UINT_PTR)addr )) return FALSE;
+    entry = phys_va_slot_locked( ((UINT_PTR)addr & ~65535ull) >> page_shift );
+    return entry && entry->key && entry->observed;
+}
+
+static void mirror_invalidate_range_locked( UINT_PTR start, UINT_PTR end )
+{
+    UINT_PTR va;
+
+    if (!mirrors_enabled || !phys_pool.va_map || end <= start) return;
+    if (end - start > (256u << 20))
+    {
+        UINT32 frame;
+        for (frame = 0; frame < GAMEOS_PHYS_MAX_PAGES; ++frame) mirror_invalidate_locked( frame );
+        return;
+    }
+    for (va = start & ~65535ull; va < end; va += 65536)
+    {
+        const struct phys_va_entry *entry;
+        if (mirror_possible( va ) && (entry = phys_va_slot_locked( va >> page_shift )) && entry->key)
+            mirror_invalidate_locked( entry->pfn / 16 );
+        if (end - va <= 65536) break;
+    }
+}
+
 static void phys_note_frame_writes_locked( UINT32 frame, UINT32 pages, BOOL merge_pending )
 {
     UINT64 epoch;
 
+    if (mirrors_enabled) mirror_invalidate_locked( frame );
     if (!phys_pool.writes || !pages || !phys_pool.pins[frame]) return;
     /* No journal reader can have seen a frame epoch newer than the
      * last successful query. Add watch results to that pending event. */
@@ -7746,6 +7910,7 @@ static void phys_note_frame_writes_locked( UINT32 frame, UINT32 pages, BOOL merg
 
 static void phys_note_mapping_writes_locked( const struct phys_va_entry *entry, UINT32 pages, BOOL merge_pending )
 {
+    if (mirrors_enabled && entry->key) mirror_invalidate_locked( entry->pfn / 16 );
     if (phys_pool.writes && entry->key)
         phys_note_frame_writes_locked( entry->pfn / (phys_pool.frame_size / page_size),
                 entry->valid_pages & pages, merge_pending );
@@ -7849,6 +8014,11 @@ static void phys_note_mapping_change_locked( UINT_PTR address, UINT32 before, UI
 {
     struct phys_mapping_change *change;
 
+    if (mirrors_enabled)
+    {
+        mirror_invalidate_locked( before );
+        mirror_invalidate_locked( after );
+    }
     ++phys_pool.mapping_generation;
     /* No alias can depend on changes before the first lease. */
     if (phys_pool.alias_capacity)
@@ -7880,6 +8050,7 @@ static void phys_va_map_set_locked( const void *va, ULONG_PTR pfn )
     {
         /* An alias missing from the index makes a complete census impossible. */
         phys_pool.va_map_overflow = TRUE;
+        mirror_invalidate_range_locked( 0, ~(UINT_PTR)0 );
         phys_note_mapping_change_locked( 0, 0, 0, FALSE );
         return;
     }
@@ -7890,6 +8061,7 @@ static void phys_va_map_set_locked( const void *va, ULONG_PTR pfn )
             entry->key && entry->valid_pages == pages );
     entry->valid_pages = pages;
     if (entry->key && entry->pfn == pfn) return;
+    entry->observed = FALSE;
     if (entry->key) phys_va_unlink_alias_locked( entry );
     else ++phys_pool.va_map_count;
     head = &phys_pool.alias_heads[pfn / stride];
@@ -9038,6 +9210,7 @@ NTSTATUS gameos_free_physical_pages( HANDLE section, ULONG_PTR *count, ULONG_PTR
                 UINT64 bit = 1ull << (idx & 63);
                 if (phys_pool.bitmap[word] & bit)
                 {
+                    if (mirrors_enabled) mirror_invalidate_locked( idx );
                     if (phys_pool.file_backed)
                     {
                         /* Keep the file's disk blocks reserved. */
@@ -10118,6 +10291,103 @@ validated:
     }
     __atomic_sub_fetch( &phys_watch_batches, 1, __ATOMIC_RELEASE );
     return STATUS_SUCCESS;
+}
+
+/* Arm an unleased native frame only if the reverse map accounts for every
+ * ordinary alias. No allocation, destructive watch query, or lock wait in
+ * the upload path. Any unsupported state falls back to the full checksum. */
+static UINT64 *mirror_frame_locked( UINT_PTR addr, unsigned int *budget )
+{
+    struct phys_va_entry *entry, *aliases[4];
+    UINT64 key, *generation;
+    UINT32 i, j, count = 0, frame;
+    BOOL protected[ARRAY_SIZE(aliases)];
+
+    entry = phys_va_slot_locked( (addr & ~65535ull) >> page_shift );
+    if (!entry || !entry->key || entry->valid_pages != 0xffff || (entry->pfn & 15)) return NULL;
+    frame = entry->pfn / 16;
+    if (!frame || frame >= phys_pool.total_pages || phys_pool.pins[frame]
+            || !(phys_pool.bitmap[frame >> 6] & (1ull << (frame & 63)))) return NULL;
+    generation = &mirror_generations[frame];
+    if (*generation && *generation != ~0ull) return generation;
+    if (!*budget || mirror_serial == ~0ull - 1) return NULL;
+    for (key = phys_pool.alias_heads[frame]; key; key = entry->next_alias)
+    {
+        UINT_PTR va = key << page_shift;
+        UINT_PTR region = va >> 21;
+
+        if (count == ARRAY_SIZE(aliases) || !(entry = phys_va_slot_locked( key ))
+                || !entry->key || entry->valid_pages != 0xffff || entry->pfn != frame * 16) return NULL;
+        protected[count] = TRUE;
+        for (j = 0; j < 16; ++j)
+        {
+            BYTE prot = get_page_vprot( (void *)(va + j * 4096) );
+            if ((prot & ~VPROT_WRITEWATCH) != MIRROR_ACCESS) return NULL;
+            if (!(prot & VPROT_WRITEWATCH)) protected[count] = FALSE;
+        }
+        aliases[count++] = entry;
+        __atomic_fetch_or( &mirror_regions[(region >> 6) % ARRAY_SIZE(mirror_regions)],
+                1ull << (region & 63), __ATOMIC_SEQ_CST );
+    }
+    if (!count || __atomic_load_n( &mirror_io[1], __ATOMIC_SEQ_CST )) return NULL;
+    for (i = 0; i < count; ++i)
+    {
+        unsigned int slot = mirror_output_slot( aliases[i]->key << page_shift );
+        if (__atomic_load_n( &mirror_io[slot], __ATOMIC_SEQ_CST )) return NULL;
+    }
+    --*budget;
+    for (i = 0; i < count; ++i)
+    {
+        void *base = (void *)(UINT_PTR)(aliases[i]->key << page_shift);
+        aliases[i]->observed = TRUE;
+        if (protected[i]) continue;
+        if (mprotect_range( base, 65536, VPROT_WRITEWATCH, 0 ))
+        {
+            mprotect_range( base, 65536, 0, 0 );
+            return NULL;
+        }
+        set_page_vprot_bits( base, 65536, VPROT_WRITEWATCH, 0 );
+    }
+    __atomic_store_n( generation, ++mirror_serial, __ATOMIC_RELEASE );
+    return generation;
+}
+
+NTSTATUS gameos_query_physical_mirrors( const struct gameos_watch_range *ranges, ULONG count,
+        struct gameos_read_epoch *epochs )
+{
+    unsigned int i, budget = 8;
+    NTSTATUS status = STATUS_NOT_SUPPORTED;
+    sigset_t sigset;
+
+    if (!use_kernel_writewatch || enable_write_exceptions || sizeof(void *) != sizeof(UINT64)
+            || host_page_size != 4096 || page_size != 4096) return STATUS_NOT_SUPPORTED;
+    if (process_exiting || pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset )) return STATUS_RETRY;
+    if (pthread_mutex_trylock( &virtual_mutex ))
+    {
+        pthread_sigmask( SIG_SETMASK, &sigset, NULL );
+        return STATUS_RETRY;
+    }
+    if (!phys_pool.va_map || phys_pool.file_backed || phys_pool.va_map_overflow
+            || phys_pool.frame_size != GAMEOS_PHYS_PAGE_SIZE || phys_pool.writes) goto done;
+    __atomic_store_n( &mirrors_enabled, 1, __ATOMIC_SEQ_CST );
+    memset( epochs, 0, count * sizeof(*epochs) );
+    for (i = 0; i < count; ++i)
+    {
+        UINT64 lo = ranges[i].address, end = lo + ranges[i].size;
+        UINT64 *first, *last;
+
+        if (!lo || end <= lo || ranges[i].size > 65536 || end > (UINT_PTR)address_space_limit) continue;
+        if (!(first = mirror_frame_locked( lo, &budget ))) continue;
+        last = first;
+        if ((lo ^ (end - 1)) >= 65536 && !(last = mirror_frame_locked( end - 1, &budget ))) continue;
+        epochs[i].region_address = (UINT_PTR)first;
+        epochs[i].global_address = (UINT_PTR)last;
+        epochs[i].sequence = max(*first, *last);
+    }
+    status = STATUS_SUCCESS;
+done:
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return status;
 }
 
 NTSTATUS gameos_enable_write_watch( void *base, SIZE_T size, BOOL private_only )

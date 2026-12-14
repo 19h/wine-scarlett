@@ -1,9 +1,13 @@
 /* Collect CPU writes through guest aliases without consuming another backing's epoch. */
 #include <windows.h>
+#include <winternl.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include "wine/gameos_memory.h"
+
+DECLSPEC_IMPORT BOOL WINAPI AllocateUserPhysicalPages(HANDLE, ULONG_PTR *, ULONG_PTR *);
+DECLSPEC_IMPORT BOOL WINAPI FreeUserPhysicalPages(HANDLE, ULONG_PTR *, ULONG_PTR *);
 
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
 enum { PAGE = 4096, FRAME = 65536, PAGES_PER_FRAME = FRAME / PAGE };
@@ -283,6 +287,159 @@ static int test_watch_observation(graphics_call call)
     return 0;
 }
 
+static BOOL mirror_current(const struct gameos_read_epoch *epoch)
+{
+    UINT64 first, last;
+
+    if (!epoch->sequence) return FALSE;
+    first = __atomic_load_n((const UINT64 *)(UINT_PTR)epoch->region_address, __ATOMIC_ACQUIRE);
+    last = __atomic_load_n((const UINT64 *)(UINT_PTR)epoch->global_address, __ATOMIC_ACQUIRE);
+    return max(first, last) == epoch->sequence;
+}
+
+/* A busy VM or an in-flight kernel write is a legitimate reason to decline
+ * enrollment. Require a usable proof before each invalidation test. */
+static BOOL arm_mirror(graphics_call call, BYTE *ptr, struct gameos_read_epoch *epoch)
+{
+    struct gameos_watch_range range = {(UINT_PTR)ptr, 4};
+    unsigned int i;
+
+    for (i = 0; i < 128; ++i)
+    {
+        if (!call(GAMEOS_QUERY_PHYSICAL_MIRRORS, &range, sizeof(range), epoch, sizeof(*epoch))
+                && mirror_current(epoch)) return TRUE;
+        Sleep(1);
+    }
+    return FALSE;
+}
+
+static int test_physical_mirrors(graphics_call call)
+{
+    struct gameos_read_epoch epoch, old;
+    struct gameos_physical_alias lease = {0};
+    ULONG_PTR pfns[2], count = 2, n;
+    BYTE *data, *writer, *alias, *boundary;
+    DWORD granularity, protect, actual;
+    MEMORY_BASIC_INFORMATION mbi;
+    UINT64 storage[2];
+    void *dirty[4];
+    WCHAR path[MAX_PATH];
+    HANDLE file;
+
+    CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == 2);
+    CHECK((data = VirtualAlloc(NULL, 2 * FRAME, MEM_RESERVE, PAGE_READWRITE)));
+    CHECK((writer = VirtualAlloc(NULL, 2 * FRAME, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE)));
+    CHECK((alias = VirtualAlloc(NULL, FRAME, MEM_RESERVE, PAGE_READWRITE)));
+    CHECK(MapUserPhysicalPages(data, 2, pfns) && MapUserPhysicalPages(writer, 2, pfns));
+    boundary = data + FRAME - 2;
+    CHECK(!ResetWriteWatch(writer, 2 * FRAME));
+    CHECK(arm_mirror(call, boundary, &epoch) && epoch.region_address != epoch.global_address);
+    CHECK(VirtualQuery(writer, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.Protect == PAGE_READWRITE);
+    /* Change the older of two generations and then rearm through an alias.
+     * Neither invalidate nor rearm may leave the old maximum current. */
+    old = epoch;
+    writer[FRAME - 1] = 17;
+    CHECK(!mirror_current(&old) && data[FRAME - 1] == 17);
+    CHECK(arm_mirror(call, boundary, &epoch) && !mirror_current(&old));
+    n = sizeof(dirty) / sizeof(*dirty);
+    CHECK(!GetWriteWatch(WRITE_WATCH_FLAG_RESET, writer, 2 * FRAME, dirty, &n, &granularity));
+    CHECK(n == 1 && granularity == PAGE && dirty[0] == writer + FRAME - PAGE);
+    ((volatile BYTE *)writer)[FRAME] = 0;
+    CHECK(!mirror_current(&epoch));
+    CHECK(arm_mirror(call, boundary, &epoch));
+    CHECK(VirtualProtect(writer + PAGE, PAGE, PAGE_READONLY, &protect) && !mirror_current(&epoch));
+    CHECK(VirtualProtect(writer + PAGE, PAGE, protect, &protect));
+    CHECK(arm_mirror(call, boundary, &epoch));
+    CHECK(MapUserPhysicalPages(alias, 1, pfns) && !mirror_current(&epoch));
+    CHECK(arm_mirror(call, boundary, &epoch));
+    storage[0] = (UINT_PTR)alias;
+    storage[1] = 1;
+    CHECK(!call(GAMEOS_NOTIFY_STORAGE_WRITE, storage, sizeof(storage), NULL, 0) && !mirror_current(&epoch));
+    CHECK(arm_mirror(call, boundary, &epoch));
+    alias[FRAME - 2] = 23;
+    CHECK(!mirror_current(&epoch) && *boundary == 23);
+    CHECK(arm_mirror(call, boundary, &epoch));
+    CHECK(MapUserPhysicalPages(alias, 1, pfns) && !mirror_current(&epoch));
+    CHECK(GetModuleFileNameW(NULL, path, MAX_PATH));
+    file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(file != INVALID_HANDLE_VALUE && arm_mirror(call, boundary, &epoch));
+    CHECK(ReadFile(file, writer + FRAME - PAGE, PAGE * 2, &actual, NULL) && actual == PAGE * 2);
+    CHECK(!mirror_current(&epoch) && !memcmp(data + FRAME - PAGE, "MZ", 2));
+    CloseHandle(file);
+    /* Scatter reads use page-aligned kernel destinations without the
+     * contiguous read path's initial virtual_check_buffer_for_write. */
+    file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING, NULL);
+    CHECK(file != INVALID_HANDLE_VALUE);
+    {
+        FILE_SEGMENT_ELEMENT segments[3] = {0};
+        OVERLAPPED ov = {0};
+
+        segments[0].Buffer = writer + FRAME - PAGE;
+        segments[1].Buffer = writer + FRAME + PAGE;
+        CHECK((ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL)));
+        memset(writer + FRAME - PAGE, 0x7d, PAGE);
+        CHECK(arm_mirror(call, boundary, &epoch));
+        CHECK(ReadFileScatter(file, segments, PAGE * 2, NULL, &ov) || GetLastError() == ERROR_IO_PENDING);
+        CHECK(GetOverlappedResult(file, &ov, &actual, TRUE) && actual == PAGE * 2);
+        CHECK(!mirror_current(&epoch) && !memcmp(data + FRAME - PAGE, "MZ", 2));
+        CloseHandle(ov.hEvent);
+    }
+    CloseHandle(file);
+    /* Server replies write their variable part directly into guest memory. */
+    {
+        UNICODE_STRING name;
+        OBJECT_ATTRIBUTES attrs;
+        HANDLE key;
+        ULONG result;
+        KEY_NAME_INFORMATION *info = (void *)writer;
+
+        RtlInitUnicodeString(&name, L"\\Registry\\Machine\\Software");
+        InitializeObjectAttributes(&attrs, &name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+        CHECK(!NtOpenKey(&key, KEY_READ, &attrs));
+        CHECK(arm_mirror(call, boundary, &epoch));
+        CHECK(!NtQueryKey(key, KeyNameInformation, info, PAGE, &result));
+        CHECK(!mirror_current(&epoch) && info->NameLength > 0 && result == info->NameLength + sizeof(ULONG));
+        CloseHandle(key);
+    }
+    /* Guest device and system information output can bypass file.c. */
+    {
+        UNICODE_STRING name;
+        OBJECT_ATTRIBUTES attrs;
+        IO_STATUS_BLOCK io;
+        HANDLE device;
+        ULONG result = 0;
+        NTSTATUS status;
+        BOOL invalidated;
+
+        RtlInitUnicodeString(&name, L"\\Device\\CNG");
+        InitializeObjectAttributes(&attrs, &name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+        CHECK(!NtOpenFile(&device, GENERIC_READ | SYNCHRONIZE, &attrs, &io,
+                FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT));
+        CHECK(arm_mirror(call, boundary, &epoch));
+        status = NtDeviceIoControlFile(device, NULL, NULL, NULL, &io, 0x00390008,
+                NULL, 0, writer, 32);
+        invalidated = !mirror_current(&epoch);
+        CloseHandle(device);
+        CHECK(arm_mirror(call, boundary, &epoch));
+        CHECK(!NtQuerySystemInformation(SystemInterruptInformation, writer, FRAME, &result));
+        CHECK(result && result <= FRAME && !mirror_current(&epoch));
+        CHECK(!status && io.Information == 32 && invalidated);
+    }
+    CHECK(arm_mirror(call, boundary, &epoch));
+    lease.address = (UINT_PTR)data;
+    lease.size = FRAME;
+    CHECK(!call(GAMEOS_ACQUIRE_PHYSICAL_ALIAS, &lease, sizeof(lease), NULL, 0) && !mirror_current(&epoch));
+    CHECK(!call(GAMEOS_RELEASE_PHYSICAL_ALIAS, &lease, sizeof(lease), NULL, 0));
+    CHECK(arm_mirror(call, boundary, &epoch));
+    CHECK(MapUserPhysicalPages(data + FRAME, 1, NULL) && !mirror_current(&epoch));
+    CHECK(VirtualFree(alias, 0, MEM_RELEASE) && VirtualFree(writer, 0, MEM_RELEASE));
+    CHECK(VirtualFree(data, 0, MEM_RELEASE) && FreeUserPhysicalPages(GetCurrentProcess(), &count, pfns));
+    puts("Physical mirrors invalidated across both tiles, aliases, protection, kernel IO and leases");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     graphics_call call = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
@@ -304,6 +461,7 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "--wide-dirty-probe")) return test_sparse_probe(call, TRUE, TRUE);
     if (argc == 2 && !strcmp(argv[1], "--write-history")) return test_write_history(call);
     if (argc == 2 && !strcmp(argv[1], "--watch-observation")) return test_watch_observation(call);
+    if (argc == 2 && !strcmp(argv[1], "--physical-mirrors")) return test_physical_mirrors(call);
     CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == 2);
     CHECK(!test_watch_slices(call));
     CHECK((guest = VirtualAlloc(NULL, 2 * FRAME, MEM_RESERVE, PAGE_READWRITE)));

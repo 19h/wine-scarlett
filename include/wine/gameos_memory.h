@@ -37,6 +37,7 @@
 #define GAMEOS_PUBLISH_READBACK        0x5853001du
 #define GAMEOS_TEX_EVENT_STORAGE       1u
 #define GAMEOS_TEX_EVENT_MAP           2u
+#define GAMEOS_TEX_EVENT_UNMAP         3u
 #define GAMEOS_WATCH_GROUP_SIZE 128u
 #define GAMEOS_PHYSICAL_MAX_FRAMES 262144u
 /* Distinct from an aligned allocation base or zero (mixed/unknown). */

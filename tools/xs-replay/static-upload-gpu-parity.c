@@ -72,27 +72,34 @@ static int test_raw_keys(HMODULE dll, struct xs_device *device, BYTE *data)
 
 /* Use overlapping views, a short final batch, and two writable aliases.
  * Rebinding the reader or writer after Close must affect this submission. */
+static BOOL physical_epoch_current(const struct gameos_read_epoch *epoch)
+{
+    return epoch->sequence && max(*(volatile UINT64 *)(UINT_PTR)epoch->region_address,
+            *(volatile UINT64 *)(UINT_PTR)epoch->global_address) == epoch->sequence;
+}
+
 static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished, BOOL mirrors)
 {
     enum { FRAME = 65536, VIEWS = 4100, STRIDE = 16384, WIDTH = 32768, FRAMES = VIEWS * STRIDE / FRAME + 1 };
+    enum { EXTRA = 8, WIDE = FRAME + FRAME / 2, BASE = 64 * FRAME };
     ULONG_PTR count = FRAMES + 1, pfns[FRAMES + 1];
-    unsigned int pass, i, submissions = mirrors ? 36 : 24, rewrites = 0;
+    unsigned int pass, i, submissions = mirrors ? 36 : 24, rewrites = 0, wide_hits = 0;
     BYTE *data, *writer;
     DWORD protection, old;
     enum { HOLE = 23 * FRAME, PARTIAL = HOLE / STRIDE - 1, AFTER = (HOLE + FRAME) / STRIDE };
     BYTE saved[(AFTER - PARTIAL) * WIDTH];
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
-    const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, VIEWS,
+    const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, VIEWS + EXTRA,
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     const D3D12_HEAP_PROPERTIES read_heap = { D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1 };
-    const D3D12_RESOURCE_DESC read_desc = { .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = VIEWS * WIDTH,
+    const D3D12_RESOURCE_DESC read_desc = { .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = VIEWS * WIDTH + EXTRA * WIDE,
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
             .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR };
     D3D12XBOX_SHADER_RESOURCE_VIEW_DESC srv = {0};
     D3D12_CPU_DESCRIPTOR_HANDLE handle;
     struct xs_cmd_queue *queue;
     struct xs_desc_heap *heap;
-    struct xs_resource *views[VIEWS];
+    struct xs_resource *views[VIEWS + EXTRA];
     struct xs_cmd_list *list;
     ID3D12Resource *readback;
     ID3D12Fence *fence;
@@ -117,16 +124,16 @@ static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished,
     srv.Format = DXGI_FORMAT_R16_UINT;
     srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
     srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srv.Buffer.NumElements = WIDTH / 2;
-    for (i = 0; i < VIEWS; ++i)
+    for (i = 0; i < VIEWS + EXTRA; ++i)
     {
-        srv.ResourceLocation = (UINT_PTR)data + i * STRIDE;
+        srv.Buffer.NumElements = (i < VIEWS ? WIDTH : WIDE) / 2;
+        srv.ResourceLocation = (UINT_PTR)data + (i < VIEWS ? i * STRIDE : BASE + (i - VIEWS) * STRIDE);
         handle.ptr = (UINT_PTR)heap->shadow_cpu + i * heap->xbox_inc;
         METHOD(device, 46, srv_fn)(device, NULL, &srv, handle);
         views[i] = heap->entries[i].res;
         EXPECT(views[i] && !views[i]->static_upload_watch && views[i]->mapped_upload_ptr);
     }
-    EXPECT(device->static_upload_count == VIEWS);
+    EXPECT(device->static_upload_count == VIEWS + EXTRA);
     for (pass = 1; pass <= submissions; ++pass)
     {
         CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL, GUID_EXPORT(IID_ID3D12GraphicsCommandList),
@@ -134,7 +141,23 @@ static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished,
         for (i = 0; i < VIEWS; ++i)
             ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, i * WIDTH, views[i]->host_res,
                     views[i]->host_pool_idx == XS_MEM_POOL_RAW_SRV ? views[i]->host_pool_off : 0, WIDTH);
+        for (i = 0; i < EXTRA; ++i)
+        {
+            struct xs_resource *view = views[VIEWS + i];
+            ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, VIEWS * WIDTH + i * WIDE,
+                    view->host_res, view->host_pool_idx == XS_MEM_POOL_RAW_SRV ? view->host_pool_off : 0, WIDE);
+        }
         CHECK(METHOD(list, 9, close_fn)(list));
+        /* Leave the wide views unchanged past the former rotation threshold.
+         * View 3 starts 48 KiB into a tile and ends in a third tile. Touch
+         * its tail and its first tile through a different VA after Close. */
+        if (pass == 13 || pass == 23 || pass == 29)
+        {
+            struct gameos_read_epoch *epochs = views[VIEWS + 3]->static_upload_wide_epochs;
+            if (mirrors && epochs && physical_epoch_current(&epochs[0]) && physical_epoch_current(&epochs[1]))
+                ++wide_hits;
+            writer[BASE + (pass == 23 ? 3 * STRIDE : 2 * FRAME) + 319] ^= 0x7d;
+        }
         /* Rewrite an actually protected view through its second mapping
          * after Close. Stay outside the remapped and partially readable
          * prefix and the ordinary test's first-page edits. */
@@ -142,8 +165,7 @@ static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished,
             for (i = 128; i < VIEWS; ++i)
             {
                 const struct gameos_read_epoch *epoch = &views[i]->static_upload_mirror_epoch;
-                if (epoch->sequence && max(*(volatile UINT64 *)(UINT_PTR)epoch->region_address,
-                        *(volatile UINT64 *)(UINT_PTR)epoch->global_address) == epoch->sequence)
+                if (physical_epoch_current(epoch))
                 {
                     writer[i * STRIDE + 8192] ^= 0x7d;
                     ++rewrites;
@@ -195,6 +217,12 @@ static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished,
                 fprintf(stderr, "Fenced physical view %u differed from guest bytes on submission %u\n", i, pass);
                 return 2;
             }
+        for (i = 0; i < EXTRA; ++i)
+            if (memcmp(read + VIEWS * WIDTH + i * WIDE, data + BASE + i * STRIDE, WIDE))
+            {
+                fprintf(stderr, "Fenced wide physical view %u differed on submission %u\n", i, pass);
+                return 2;
+            }
         IUnknown_Release((IUnknown *)list);
     }
     ID3D12Resource_Unmap(readback, 0, NULL);
@@ -208,10 +236,10 @@ static int test_physical(HMODULE dll, struct xs_device *device, HANDLE finished,
     EXPECT(FreeUserPhysicalPages(GetCurrentProcess(), &count, pfns));
     if (mirrors)
     {
-        EXPECT(rewrites);
+        EXPECT(rewrites && wide_hits);
         printf("After-Close writes through an observed alias: %u\n", rewrites);
     }
-    printf("Fenced readback matched all %u overlapping physical views on all %u submissions.\n", VIEWS, submissions);
+    printf("Fenced readback matched all %u overlapping physical views on all %u submissions.\n", VIEWS + EXTRA, submissions);
     return 0;
 }
 

@@ -1361,7 +1361,11 @@ struct xs_resource
         UINT64                static_upload_watch_base; /* private write watch, under upload_lock */
         UINT64                static_upload_readable;   /* untracked view, under the collector */
     };
-    UINT64                    static_upload_watch_generation;
+    union
+    {
+        UINT64                static_upload_watch_generation; /* private write watch */
+        struct gameos_read_epoch *static_upload_wide_epochs; /* non-private views over 64 KiB */
+    };
     bool                      static_upload_window;
     UINT32                    xg_linear_plane_pitch;
     UINT64                    texture_upload_probe; /* predicts where to run the full linear checksum */

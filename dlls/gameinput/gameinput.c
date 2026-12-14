@@ -35,6 +35,7 @@
 #include "xinput.h"
 
 #include "gameinput.h"
+#include "kbm.h"
 #include "unixlib.h"
 #include "wine/debug.h"
 
@@ -256,6 +257,7 @@ struct gi_hub
     POINT                last_cursor;
     BOOL                 have_cursor;
     BOOL                 logged_first_input;
+    BOOL                 kbm_enabled;
 };
 
 static struct gi_hub *g_hub;
@@ -939,7 +941,7 @@ static void update_pad_slot_locked( struct gi_hub *h, uint32_t dev_idx, BOOL con
     }
 }
 
-static void hub_poll_once( struct gi_hub *h )
+static void hub_poll_once( struct gi_hub *h, struct kbm_state *kbm )
 {
     struct gi_unix_poll_params unix_poll;
     BOOL unix_ok = FALSE;
@@ -949,10 +951,10 @@ static void hub_poll_once( struct gi_hub *h )
     GameInputGamepadState pad_state[GI_NUM_PADS];
     GameInputKeyState keys[GI_MAX_KEYS];
     uint32_t key_count = 0;
-    GameInputGamepadState fallback_pad;
+    GameInputGamepadState fallback_pad = {0};
     v0_GameInputMouseState mouse;
     POINT pt = { 0, 0 };
-    BOOL any_phys = FALSE;
+    BOOL have_pad = FALSE;
     uint32_t i, ev_count = 0;
     struct gi_cb_event events[GI_MAX_EVENTS];
     uint64_t ts;
@@ -981,7 +983,7 @@ static void hub_poll_once( struct gi_hub *h )
             pad_state[i].leftThumbstickY = unix_poll.pads[i].left_y;
             pad_state[i].rightThumbstickX = unix_poll.pads[i].right_x;
             pad_state[i].rightThumbstickY = unix_poll.pads[i].right_y;
-            any_phys = TRUE;
+            have_pad = TRUE;
         }
         else
         {
@@ -998,12 +1000,21 @@ static void hub_poll_once( struct gi_hub *h )
                 pad_state[i].leftThumbstickY = norm_xinput_axis( xst.Gamepad.sThumbLY );
                 pad_state[i].rightThumbstickX = norm_xinput_axis( xst.Gamepad.sThumbRX );
                 pad_state[i].rightThumbstickY = norm_xinput_axis( xst.Gamepad.sThumbRY );
-                any_phys = TRUE;
+                have_pad = TRUE;
             }
         }
     }
 
-    sample_keyboard( keys, &key_count, &fallback_pad );
+    /* Keep a single player-one device through physical pad hotplug. Preserve
+     * the real source for rumble, and avoid sending the same keys twice. */
+    if (h->kbm_enabled)
+    {
+        if (!pad_conn[0]) pad_src[0] = GI_SRC_KEYBOARD;
+        pad_conn[0] = TRUE;
+        have_pad = TRUE;
+        if (kbm) kbm_poll( kbm, &pad_state[0] );
+    }
+    else sample_keyboard( keys, &key_count, &fallback_pad );
 
     memset( &mouse, 0, sizeof(mouse) );
     GetCursorPos( &pt );
@@ -1049,8 +1060,8 @@ static void hub_poll_once( struct gi_hub *h )
                                 ts, events, &ev_count, GI_MAX_EVENTS );
     }
 
-    /* Update keyboard stand-in gamepad (active only when no physical pad is connected) */
-    update_pad_slot_locked( h, GI_DEV_FALLBACK, !any_phys, GI_SRC_KEYBOARD, 0, &fallback_pad,
+    /* Only offer the legacy stand-in when all normal slots are empty. */
+    update_pad_slot_locked( h, GI_DEV_FALLBACK, !have_pad, GI_SRC_KEYBOARD, 0, &fallback_pad,
                             ts, events, &ev_count, GI_MAX_EVENTS );
 
     /* Update keyboard device */
@@ -1118,8 +1129,12 @@ static void hub_poll_once( struct gi_hub *h )
 static DWORD WINAPI hub_poll_thread_proc( void *param )
 {
     struct gi_hub *h = param;
+    struct kbm_state kbm = {0};
+
+    if (h->kbm_enabled) kbm_init( &kbm );
     while (WaitForSingleObject( h->stop_event, GI_POLL_MS ) == WAIT_TIMEOUT)
-        hub_poll_once( h );
+        hub_poll_once( h, &kbm );
+    if (h->kbm_enabled) kbm_destroy( &kbm );
     return 0;
 }
 
@@ -1671,6 +1686,7 @@ static const v0_IGameInputVtbl gi_root_vtbl =
 static BOOL CALLBACK init_hub_once( INIT_ONCE *once, void *param, void **ctx )
 {
     struct gi_hub *h;
+    WCHAR value[2];
     uint32_t i;
 
     h = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*h) );
@@ -1684,7 +1700,9 @@ static BOOL CALLBACK init_hub_once( INIT_ONCE *once, void *param, void **ctx )
         init_gi_device( h, i );
 
     /* Prime connected devices & initial readings before returning from GameInputCreate */
-    hub_poll_once( h );
+    h->kbm_enabled = GetEnvironmentVariableW( L"WINE_GAMEINPUT_KBM", value, ARRAY_SIZE(value) ) == 1
+                     && value[0] == '1';
+    hub_poll_once( h, NULL );
     h->poll_thread = CreateThread( NULL, 0, hub_poll_thread_proc, h, 0, NULL );
     g_hub = h;
     return TRUE;

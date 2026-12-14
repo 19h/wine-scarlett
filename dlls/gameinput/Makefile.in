@@ -7,4 +7,5 @@ EXTRADLLFLAGS = -Wb,--prefer-native
 
 SOURCES = \
 	gameinput.c \
+	kbm.c \
 	unixlib.c

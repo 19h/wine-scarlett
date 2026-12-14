@@ -353,7 +353,7 @@ static bool vkd3d_queue_submit_sparse_wait(struct vkd3d_queue *queue)
     if ((vr = VK_CALL(vkQueueSubmit(queue->vk_queue, 1, &submit, VK_NULL_HANDLE))) < 0)
     {
         queue->sparse_failed = true;
-        vkd3d_device_report_checkpoints(queue->device, vr);
+        vkd3d_device_report_fault(queue->device, vr);
         d3d12_device_mark_as_removed(queue->device, hresult_from_vk_result(vr),
                 "Failed to order queue work after a sparse bind, vr %d.", vr);
         return false;
@@ -398,7 +398,10 @@ static VkResult vkd3d_queue_wait_idle(struct vkd3d_queue *queue,
         vkd3d_queue_release(queue);
 
         if (vr < 0)
+        {
             WARN("Failed to wait for queue, vr %d.\n", vr);
+            vkd3d_device_report_fault(queue->device, vr);
+        }
     }
     else
     {
@@ -568,7 +571,7 @@ static void vkd3d_wait_for_gpu_timeline_semaphore(struct vkd3d_fence_worker *wor
         for (n = 0; (vr = VK_CALL(vkWaitSemaphoresKHR(device->vk_device, &wait_info, 5000000000ull))) == VK_TIMEOUT; ++n)
         {
             if (n == 2)
-                vkd3d_device_report_checkpoints(device, vr);
+                vkd3d_device_report_fault(device, vr);
         }
     }
     else
@@ -578,14 +581,12 @@ static void vkd3d_wait_for_gpu_timeline_semaphore(struct vkd3d_fence_worker *wor
     if (vr != VK_SUCCESS)
     {
         ERR("Failed to wait for Vulkan timeline semaphore, vr %d.\n", vr);
-        vkd3d_device_report_checkpoints(device, vr);
+        vkd3d_device_report_fault(device, vr);
         return;
     }
 
     TRACE("Signaling fence %p value %#"PRIx64".\n", waiting_fence->fence, waiting_fence->value);
     d3d12_fence_signal_timeline_semaphore(waiting_fence->fence, waiting_fence->value);
-
-    d3d12_fence_decref(waiting_fence->fence);
 }
 
 static void vkd3d_wait_for_gpu_fence(struct vkd3d_fence_worker *worker,
@@ -602,15 +603,15 @@ static void vkd3d_wait_for_gpu_fence(struct vkd3d_fence_worker *worker,
     if (vr != VK_SUCCESS)
     {
         ERR("Failed to wait for Vulkan fence, vr %d.\n", vr);
-        vkd3d_device_report_checkpoints(device, vr);
+        vkd3d_device_report_fault(device, vr);
+        if (vr == VK_ERROR_DEVICE_LOST)
+            VK_CALL(vkDestroyFence(device->vk_device, waiting_fence->u.vk_fence, NULL));
         return;
     }
 
     TRACE("Signaling fence %p value %#"PRIx64".\n", waiting_fence->fence, waiting_fence->value);
     if (FAILED(hr = d3d12_fence_signal(waiting_fence->fence, waiting_fence->value, waiting_fence->u.vk_fence, false)))
         ERR("Failed to signal d3d12 fence, hr %s.\n", debugstr_hresult(hr));
-
-    d3d12_fence_decref(waiting_fence->fence);
 
     vkd3d_queue_update_sequence_number(worker->queue, waiting_fence->queue_sequence_number, device);
 }
@@ -659,6 +660,7 @@ static void *vkd3d_fence_worker_main(void *arg)
                 vkd3d_wait_for_gpu_timeline_semaphore(worker, &cur_fences[i]);
             else
                 vkd3d_wait_for_gpu_fence(worker, &cur_fences[i]);
+            d3d12_fence_decref(cur_fences[i].fence);
         }
     }
 
@@ -1053,7 +1055,7 @@ static void d3d12_fence_signal_external_events_locked(struct d3d12_fence *fence)
     {
         struct vkd3d_waiting_event *current = &fence->events[i];
 
-        if (current->value <= fence->value)
+        if (current->value <= fence->value || FAILED(d3d12_device_removed_reason(fence->device)))
         {
             current->signal(current->event);
             continue;
@@ -1065,6 +1067,23 @@ static void d3d12_fence_signal_external_events_locked(struct d3d12_fence *fence)
     }
 
     fence->event_count = j;
+}
+
+void d3d12_device_notify_fences(struct d3d12_device *device)
+{
+    struct d3d12_fence *fence;
+
+    /* Registration and destruction take only fences_mutex. Event registration
+     * rechecks removal under the fence lock, including on newly created fences.
+     * Do not advance the real timeline or retire work which did not complete. */
+    vkd3d_mutex_lock(&device->fences_mutex);
+    LIST_FOR_EACH_ENTRY(fence, &device->fences, struct d3d12_fence, device_entry)
+    {
+        vkd3d_mutex_lock(&fence->mutex);
+        d3d12_fence_signal_external_events_locked(fence);
+        vkd3d_mutex_unlock(&fence->mutex);
+    }
+    vkd3d_mutex_unlock(&device->fences_mutex);
 }
 
 static HRESULT d3d12_fence_signal(struct d3d12_fence *fence, uint64_t value, VkFence vk_fence, bool on_cpu)
@@ -1277,6 +1296,10 @@ static void d3d12_fence_decref(struct d3d12_fence *fence)
 
     device = fence->device;
 
+    vkd3d_mutex_lock(&device->fences_mutex);
+    list_remove(&fence->device_entry);
+    vkd3d_mutex_unlock(&device->fences_mutex);
+
     vkd3d_private_store_destroy(&fence->private_store);
 
     d3d12_fence_destroy_vk_objects(fence);
@@ -1353,7 +1376,7 @@ static UINT64 STDMETHODCALLTYPE d3d12_fence_GetCompletedValue(ID3D12Fence1 *ifac
     TRACE("iface %p.\n", iface);
 
     vkd3d_mutex_lock(&fence->mutex);
-    completed_value = fence->value;
+    completed_value = FAILED(d3d12_device_removed_reason(fence->device)) ? UINT64_MAX : fence->value;
     vkd3d_mutex_unlock(&fence->mutex);
     return completed_value;
 }
@@ -1389,7 +1412,7 @@ HRESULT vkd3d_fence_set_completion_callback(ID3D12Fence *iface, uint64_t value,
     vkd3d_mutex_lock(&fence->mutex);
     if (enable)
     {
-        if (value <= fence->value)
+        if (value <= fence->value || FAILED(d3d12_device_removed_reason(fence->device)))
             hr = S_FALSE;
         else if (!d3d12_fence_add_waiting_event(fence, data, NULL, callback, value))
             hr = E_OUTOFMEMORY;
@@ -1422,7 +1445,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_fence_SetEventOnCompletion(ID3D12Fence1 *
 
     vkd3d_mutex_lock(&fence->mutex);
 
-    if (value <= fence->value)
+    if (value <= fence->value || FAILED(d3d12_device_removed_reason(fence->device)))
     {
         if (event)
             fence->device->signal_event(event);
@@ -1581,6 +1604,9 @@ static HRESULT d3d12_fence_init(struct d3d12_fence *fence, struct d3d12_device *
     }
 
     d3d12_device_add_ref(fence->device = device);
+    vkd3d_mutex_lock(&device->fences_mutex);
+    list_add_tail(&device->fences, &fence->device_entry);
+    vkd3d_mutex_unlock(&device->fences_mutex);
 
     return S_OK;
 }
@@ -8499,7 +8525,7 @@ static void vkd3d_queue_report_history(struct vkd3d_queue *queue, const char *na
     vkd3d_free(entries);
 }
 
-void vkd3d_device_report_checkpoints(struct d3d12_device *device, VkResult reason)
+void vkd3d_device_report_fault(struct d3d12_device *device, VkResult reason)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     static const char * const names[] = {"direct", "async_direct", "compute", "copy"};
@@ -8507,6 +8533,9 @@ void vkd3d_device_report_checkpoints(struct d3d12_device *device, VkResult reaso
     struct vkd3d_queue *queues[ARRAY_SIZE(names)];
     uint32_t report;
     unsigned int q, i;
+
+    if (reason == VK_ERROR_DEVICE_LOST)
+        d3d12_device_mark_as_removed(device, DXGI_ERROR_DEVICE_REMOVED, "Vulkan device lost.");
 
     if (!device->vk_info.NV_device_diagnostic_checkpoints)
         return;
@@ -10892,7 +10921,7 @@ static unsigned int d3d12_command_queue_execute(struct d3d12_command_queue *comm
         if (sparse_wait) vkd3d_queue->sparse_failed = true;
         vkd3d_queue_release(vkd3d_queue);
         ERR("Failed to submit queue(s), vr %d.\n", vr);
-        vkd3d_device_report_checkpoints(command_queue->device, vr);
+        vkd3d_device_report_fault(command_queue->device, vr);
         if (execute->signal_count || sparse_wait)
             d3d12_device_mark_as_removed(command_queue->device, hresult_from_vk_result(vr),
                     "Failed to submit command lists with completion signals, vr %d.", vr);
@@ -11223,7 +11252,7 @@ static HRESULT d3d12_command_queue_signal(struct d3d12_command_queue *command_qu
     if (vr < 0)
     {
         WARN("Failed to submit signal operation, vr %d.\n", vr);
-        vkd3d_device_report_checkpoints(device, vr);
+        vkd3d_device_report_fault(device, vr);
         goto fail_vkresult;
     }
 
@@ -11263,7 +11292,8 @@ static HRESULT d3d12_command_queue_signal(struct d3d12_command_queue *command_qu
     }
     else
     {
-        FIXME("Failed to get fence status, vr %d.\n", vr);
+        WARN("Failed to get fence status, vr %d.\n", vr);
+        vkd3d_device_report_fault(device, vr);
         hr = hresult_from_vk_result(vr);
     }
 
@@ -11370,7 +11400,7 @@ static HRESULT d3d12_command_queue_wait_binary_semaphore_locked(struct d3d12_com
     if (vr < 0)
     {
         WARN("Failed to submit wait operation, vr %d.\n", vr);
-        vkd3d_device_report_checkpoints(command_queue->device, vr);
+        vkd3d_device_report_fault(command_queue->device, vr);
         hr = hresult_from_vk_result(vr);
         goto fail;
     }
@@ -11438,7 +11468,7 @@ static HRESULT d3d12_command_queue_wait_locked(struct d3d12_command_queue *comma
     if (vr < 0)
     {
         WARN("Failed to submit wait operation, vr %d.\n", vr);
-        vkd3d_device_report_checkpoints(command_queue->device, vr);
+        vkd3d_device_report_fault(command_queue->device, vr);
         return hresult_from_vk_result(vr);
     }
 
@@ -11721,7 +11751,7 @@ static void d3d12_command_queue_bind_sparse_buffers(struct d3d12_command_queue *
 
 failed:
     queue->sparse_failed = true;
-    vkd3d_device_report_checkpoints(device, vr);
+    vkd3d_device_report_fault(device, vr);
     d3d12_device_mark_as_removed(device, hresult_from_vk_result(vr), "Sparse buffer binding failed, vr %d.", vr);
 done:
     vkd3d_queue_release(queue);

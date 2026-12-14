@@ -4213,6 +4213,7 @@ static ULONG STDMETHODCALLTYPE d3d12_device_Release(ID3D12Device9 *iface)
             device_worker_stop(device);
 
         vkd3d_checkpoint_ops_cleanup(device);
+        vkd3d_mutex_destroy(&device->fences_mutex);
         vkd3d_mutex_destroy(&device->blocked_queues_mutex);
 
         for (i = 0; i < device->transfer_pool_count; ++i)
@@ -4308,7 +4309,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_SetPrivateData(ID3D12Device9 *ifac
 
     if (guid && !memcmp(guid, &xs_dump_checkpoints_guid, sizeof(*guid)))
     {
-        vkd3d_device_report_checkpoints(device, VK_TIMEOUT);
+        vkd3d_device_report_fault(device, VK_TIMEOUT);
         return S_OK;
     }
 
@@ -6110,7 +6111,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_GetDeviceRemovedReason(ID3D12Devic
 
     TRACE("iface %p.\n", iface);
 
-    return device->removed_reason;
+    return d3d12_device_removed_reason(device);
 }
 
 static void d3d12_device_get_copyable_footprints(struct d3d12_device *device,
@@ -6422,7 +6423,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_SetEventOnMultipleFenceCompletion(
 
         vkd3d_mutex_lock(&fence->mutex);
 
-        if (values[i] <= fence->value)
+        if (values[i] <= fence->value || FAILED(d3d12_device_removed_reason(fence->device)))
         {
             vkd3d_mutex_unlock(&fence->mutex);
             signal(s);
@@ -7124,6 +7125,8 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
 
     device->blocked_queue_count = 0;
     vkd3d_mutex_init(&device->blocked_queues_mutex);
+    vkd3d_mutex_init(&device->fences_mutex);
+    list_init(&device->fences);
 
     device->transfer_pool = NULL;
     device->transfer_pool_size = 0;
@@ -7233,14 +7236,21 @@ void d3d12_device_invalidate_fb_cache_view(struct d3d12_device *device, VkImageV
 void d3d12_device_mark_as_removed(struct d3d12_device *device, HRESULT reason,
         const char *message, ...)
 {
+    HRESULT expected = S_OK;
     va_list args;
+
+    /* A failed submit and several fence workers can observe the same loss.
+     * Publish the first reason before waking waiters on any queue. */
+    if (!__atomic_compare_exchange_n(&device->removed_reason, &expected, reason,
+            false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return;
 
     va_start(args, message);
     WARN("Device %p is lost (reason %s, \"%s\").\n",
             device, debugstr_hresult(reason), vkd3d_dbg_vsprintf(message, args));
     va_end(args);
 
-    device->removed_reason = reason;
+    d3d12_device_notify_fences(device);
 }
 
 HRESULT d3d12_device_add_descriptor_heap(struct d3d12_device *device, struct d3d12_descriptor_heap *heap)

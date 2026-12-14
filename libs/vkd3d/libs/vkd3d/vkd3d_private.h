@@ -437,6 +437,7 @@ typedef void (*PFN_vkd3d_waiting_event_cleanup)(HANDLE event);
 struct d3d12_fence
 {
     ID3D12Fence1 ID3D12Fence1_iface;
+    struct list device_entry;
     unsigned int internal_refcount;
     unsigned int refcount;
 
@@ -1952,7 +1953,7 @@ struct vkd3d_desc_object_cache
 };
 
 /* ID3D12Device */
-void vkd3d_device_report_checkpoints(struct d3d12_device *device, VkResult reason);
+void vkd3d_device_report_fault(struct d3d12_device *device, VkResult reason);
 void vkd3d_checkpoint_ops_init(struct d3d12_device *device);
 void vkd3d_checkpoint_ops_cleanup(struct d3d12_device *device);
 
@@ -2060,6 +2061,8 @@ struct d3d12_device
     struct vkd3d_private_store private_store;
 
     HRESULT removed_reason;
+    struct vkd3d_mutex fences_mutex;
+    struct list fences;
     unsigned int queue_checkpoints;
     struct vkd3d_checkpoint_ops *checkpoint_ops;
     uint64_t checkpoint_serial;
@@ -2084,6 +2087,12 @@ HRESULT d3d12_device_create(struct vkd3d_instance *instance,
         const struct vkd3d_device_create_info *create_info, struct d3d12_device **device);
 struct vkd3d_queue *d3d12_device_get_vkd3d_queue(struct d3d12_device *device, D3D12_COMMAND_LIST_TYPE type);
 bool d3d12_device_is_uma(struct d3d12_device *device, bool *coherent);
+static inline HRESULT d3d12_device_removed_reason(const struct d3d12_device *device)
+{
+    return __atomic_load_n(&device->removed_reason, __ATOMIC_ACQUIRE);
+}
+
+void d3d12_device_notify_fences(struct d3d12_device *device);
 void d3d12_device_mark_as_removed(struct d3d12_device *device, HRESULT reason,
         const char *message, ...) VKD3D_PRINTF_FUNC(3, 4);
 struct d3d12_device *unsafe_impl_from_ID3D12Device9(ID3D12Device9 *iface);

@@ -1,4 +1,5 @@
 /* Exercise PresentX with an ordinary DXGI swapchain and a gated host queue. */
+#define INITGUID
 #define WIDL_C_INLINE_WRAPPERS
 #include "d3d12_xs_private.h"
 
@@ -12,6 +13,8 @@
 
 typedef HRESULT (WINAPI *device_fn)(void *, void *, REFIID, void **);
 typedef HRESULT (WINAPI *queue_fn)(void *, const D3D12_COMMAND_QUEUE_DESC *, REFIID, void **);
+typedef HRESULT (WINAPI *fence_fn)(void *, UINT64, D3D12_FENCE_FLAGS, REFIID, void **);
+typedef HRESULT (WINAPI *removed_fn)(void *);
 typedef HRESULT (WINAPI *committed_fn)(void *, const D3D12_HEAP_PROPERTIES *, D3D12_HEAP_FLAGS,
         const D3D12_RESOURCE_DESC *, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE *, REFIID, void **);
 typedef HRESULT (WINAPI *present_fn)(void *, UINT, const D3D12XBOX_PRESENT_PLANE_PARAMETERS *,
@@ -106,6 +109,7 @@ int main(int argc, char **argv)
     static const float colors[][4] = {{1, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1}};
     static const float overwrite[4] = {1, 1, 1, 1};
     const bool expect_deferred = argc == 2 && !strcmp(argv[1], "--deferred");
+    const bool removed = argc == 2 && !strcmp(argv[1], "--removed");
     const bool expect_direct = expect_deferred || (argc == 2 && !strcmp(argv[1], "--direct"));
     const bool expect_overlap = expect_direct || (argc == 2 && !strcmp(argv[1], "--overlap"));
     const bool throughput_direct = argc == 2 && !strcmp(argv[1], "--throughput-direct");
@@ -136,7 +140,7 @@ int main(int argc, char **argv)
     HWND hwnd;
     UINT i, step, index;
 
-    EXPECT(dll && done && (argc == 1 || expect_overlap || throughput));
+    EXPECT(dll && done && (argc == 1 || expect_overlap || throughput || removed));
     cls.hInstance = GetModuleHandleW(NULL);
     EXPECT(RegisterClassW(&cls));
     EXPECT((hwnd = CreateWindowW(cls.lpszClassName, L"XS Present fixture", WS_POPUP | WS_VISIBLE,
@@ -144,6 +148,32 @@ int main(int argc, char **argv)
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
     CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
+    if (removed)
+    {
+        ID3D12Device5 *host;
+        struct xs_fence *fence;
+
+        CHECK(ID3D12Device2_QueryInterface(device->host_dev, &IID_ID3D12Device5, (void **)&host));
+        CHECK(METHOD(device, 36, fence_fn)(device, 7, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
+        EXPECT(fence->gpu_va_mem && *fence->gpu_va_mem == 7);
+        CHECK(METHOD(device, 37, removed_fn)(device));
+        CHECK(ID3D12Fence_SetEventOnCompletion((ID3D12Fence *)fence, 8, done));
+        EXPECT(WaitForSingleObject(done, 0) == WAIT_TIMEOUT);
+        ID3D12Device5_RemoveDevice(host);
+        EXPECT(WaitForSingleObject(done, 1000) == WAIT_OBJECT_0);
+        EXPECT(METHOD(device, 37, removed_fn)(device) == DXGI_ERROR_DEVICE_REMOVED);
+        EXPECT(ID3D12Fence_GetCompletedValue((ID3D12Fence *)fence) == ~(UINT64)0);
+        EXPECT(*fence->gpu_va_mem == 7);
+        EXPECT(METHOD(queue, 32, present_fn)(queue, 0, NULL, NULL) == DXGI_ERROR_DEVICE_REMOVED);
+        IUnknown_Release((IUnknown *)fence);
+        ID3D12Device5_Release(host);
+        IUnknown_Release((IUnknown *)queue);
+        IUnknown_Release((IUnknown *)device);
+        DestroyWindow(hwnd);
+        CloseHandle(done);
+        puts("Device removal woke the guest fence without publishing a label and stopped PresentX.");
+        return 0;
+    }
     CHECK(ID3D12Device2_CreateFence(device->host_dev, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&gate));
     CHECK(ID3D12Device2_CreateFence(device->host_dev, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&done_fence));
     CHECK(ID3D12Device2_CreateCommandAllocator(device->host_dev, 0, GUID_EXPORT(IID_ID3D12CommandAllocator), (void **)&allocator));

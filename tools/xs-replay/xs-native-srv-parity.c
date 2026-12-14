@@ -567,6 +567,122 @@ static int submit_descriptor_list(struct xs_cmd_queue *queue, struct xs_cmd_list
     return 0;
 }
 
+struct root_worker
+{
+    struct xs_cmd_list *list;
+    UINT64 va;
+    HANDLE start;
+};
+
+static DWORD WINAPI bind_root_window(void *arg)
+{
+    struct root_worker *worker = arg;
+
+    if (WaitForSingleObject(worker->start, 5000) != WAIT_OBJECT_0) return 1;
+    METHOD(worker->list, 43, void (WINAPI *)(void *, UINT, UINT64))(worker->list, 0, worker->va);
+    return 0;
+}
+
+/* Root SRVs carry an address but no length. A later binding can read
+ * through the page that was bound first, including across pipeline types. */
+static int root_window(HMODULE dll, struct xs_cmd_list *list, serialize_fn serialize)
+{
+    const D3D12_ROOT_PARAMETER param = {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV};
+    const D3D12_ROOT_SIGNATURE_DESC layout = {1, &param};
+    const D3D12_COMMAND_QUEUE_DESC queue_desc = {D3D12_COMMAND_LIST_TYPE_DIRECT};
+    const D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
+    const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = 2 * sizeof(UINT32),
+            .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+            .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    struct xs_device *device = list->dev;
+    struct xs_cmd_queue *queue;
+    struct xs_resource *res = NULL;
+    ID3D12Resource *readback;
+    ID3D12Fence *fence;
+    ID3DBlob *blob;
+    HANDLE done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    BYTE *data = VirtualAlloc(NULL, 2 * WIDTH, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+    struct root_worker workers[THREADS];
+    HANDLE start = CreateEventW(NULL, TRUE, FALSE, NULL), threads[THREADS];
+    void *allocators[THREADS];
+    UINT64 lo, hi, offset;
+    UINT32 i, *values, mirrors = 0;
+    DWORD old, status;
+    void *root;
+
+    EXPECT(data && done && start && !((UINT_PTR)data % WIDTH));
+    EXPECT(VirtualProtect(data + PAGE, PAGE, PAGE_NOACCESS, &old));
+    EXPECT(VirtualProtect(data + 2 * WIDTH - PAGE, PAGE, PAGE_NOACCESS, &old));
+    lo = (UINT_PTR)data + 3 * PAGE + 48;
+    hi = (UINT_PTR)data + WIDTH + 4 * PAGE + 16;
+    CHECK(serialize(&layout, D3D_ROOT_SIGNATURE_VERSION_1, &blob, NULL));
+    CHECK(METHOD(device, 16, root_fn)(device, 0, ID3D10Blob_GetBufferPointer(blob),
+            ID3D10Blob_GetBufferSize(blob), GUID_EXPORT(IID_ID3D12RootSignature), &root));
+    ID3D10Blob_Release(blob);
+    METHOD(list, 33, set_root_fn)(list, root);
+    METHOD(list, 34, set_root_fn)(list, root);
+    for (i = 0; i < THREADS; ++i)
+    {
+        CHECK(METHOD(device, 9, allocator_fn)(device, 0, GUID_EXPORT(IID_ID3D12CommandAllocator), &allocators[i]));
+        CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocators[i], NULL,
+                GUID_EXPORT(IID_ID3D12GraphicsCommandList), (void **)&workers[i].list));
+        METHOD(workers[i].list, 33, set_root_fn)(workers[i].list, root);
+        workers[i].va = hi + i * PAGE;
+        workers[i].start = start;
+        EXPECT((threads[i] = CreateThread(NULL, 0, bind_root_window, &workers[i], 0, NULL)));
+    }
+    EXPECT(SetEvent(start));
+    EXPECT(WaitForMultipleObjects(THREADS, threads, TRUE, 10000) == WAIT_OBJECT_0);
+    CloseHandle(start);
+    METHOD(list, 43, void (WINAPI *)(void *, UINT, UINT64))(list, 0, hi);
+    METHOD(list, 44, void (WINAPI *)(void *, UINT, UINT64))(list, 0, lo);
+    for (i = 0; i < THREADS; ++i)
+    {
+        EXPECT(GetExitCodeThread(threads[i], &status) && !status);
+        CloseHandle(threads[i]);
+        EXPECT(workers[i].list->cmp_root_val[0] == list->cmp_root_val[0] + i * PAGE);
+        CHECK(METHOD(workers[i].list, 9, close_fn)(workers[i].list));
+        IUnknown_Release((IUnknown *)workers[i].list);
+        IUnknown_Release((IUnknown *)allocators[i]);
+    }
+    for (i = 0; i < device->va_count; ++i)
+    {
+        const struct xs_va_node *node = &device->va_nodes[i];
+        if (node->base <= hi + (THREADS - 1) * PAGE && node->base + node->size > lo) ++mirrors;
+        if (lo >= node->base && lo - node->base < node->size) res = node->res;
+    }
+    EXPECT(mirrors == 1);
+    EXPECT(res && res->host_res && res->host_va && res->xbox_va <= lo);
+    offset = lo - res->xbox_va;
+    EXPECT(res->xbox_va >= (UINT_PTR)data + 2 * PAGE);
+    EXPECT(res->xbox_va + res->desc.Width <= (UINT_PTR)data + 2 * WIDTH - PAGE);
+    EXPECT(list->gfx_root_val[0] == res->host_va + offset);
+    EXPECT(offset + hi - lo + 2 * PAGE + sizeof(UINT32) <= res->desc.Width);
+    EXPECT(list->gfx_root_val[0] + hi - lo == list->cmp_root_val[0]);
+
+    CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
+    CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
+    CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &heap, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+            NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&readback));
+    ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, 0, res->host_res, offset, sizeof(UINT32));
+    ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, sizeof(UINT32),
+            res->host_res, offset + hi - lo + 2 * PAGE, sizeof(UINT32));
+    CHECK(METHOD(list, 9, close_fn)(list));
+    *(UINT32 *)(UINT_PTR)lo = 0x13572468;
+    *(UINT32 *)(UINT_PTR)(hi + 2 * PAGE) = 0x24681357;
+    if (submit_descriptor_list(queue, list, fence, done, 1)) return 2;
+    CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&values));
+    EXPECT(values[0] == 0x13572468 && values[1] == 0x24681357);
+    ID3D12Resource_Unmap(readback, 0, NULL);
+    ID3D12Resource_Release(readback);
+    ID3D12Fence_Release(fence);
+    IUnknown_Release((IUnknown *)queue);
+    IUnknown_Release((IUnknown *)root);
+    CloseHandle(done);
+    puts("Reverse-order compute and graphics SRVs share a bounded window with both late writes visible.");
+    return 0;
+}
+
 static int snapshot_pressure(HMODULE dll, struct xs_cmd_list *list, serialize_fn serialize, bool pending)
 {
     const D3D12_ROOT_PARAMETER param = {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV};
@@ -1199,6 +1315,31 @@ static int scratch_views(HMODULE dll, struct xs_cmd_list *list, struct xs_desc_h
         EXPECT(e[i].staged_host_sz == (i == 2 ? 60 : 20));
         EXPECT(e[i].buffer_records == (i == 2 ? 5 : 20));
         EXPECT(e[i].native_buffer_va_generation);
+        EXPECT(!e[i].res && xs_buffer_srv_targets(&e[i], res, e[i].size_bytes));
+        EXPECT(!xs_buffer_srv_targets(&e[i], res, (UINT64)e[i].size_bytes + 1));
+    }
+
+    /* A cull table may be address-only, but an upload mirror, an unrelated
+     * explicit object and a truncated view must not identify the arena. */
+    {
+        struct xs_desc_entry v = e[2];
+
+        v.staged_host_sz -= 4;
+        EXPECT(!xs_buffer_srv_targets(&v, res, e[2].size_bytes));
+        v = e[2];
+        v.staged_q_gen = 1;
+        EXPECT(!xs_buffer_srv_targets(&v, res, 4));
+        v = e[2];
+        v.staged_host_va += 4;
+        EXPECT(!xs_buffer_srv_targets(&v, res, 4));
+        v = e[2];
+        v.needs_population = true;
+        EXPECT(!xs_buffer_srv_targets(&v, res, 4));
+        v = e[2];
+        v.gpu_va = res->xbox_va + res->desc.Width - 4;
+        v.staged_host_va = res->host_va + res->desc.Width - 4;
+        EXPECT(xs_buffer_srv_targets(&v, res, 4));
+        EXPECT(!xs_buffer_srv_targets(&v, res, 8));
     }
 
     CHECK(METHOD(device, 44, placed_fn)(device, res->xbox_va, &layout, D3D12_RESOURCE_STATE_COMMON,
@@ -1206,11 +1347,24 @@ static int scratch_views(HMODULE dll, struct xs_cmd_list *list, struct xs_desc_h
     EXPECT(other->host_va != res->host_va);
     bind_and_consume(list, 0, table);
     for (i = 0; i < 3; ++i)
+    {
+        struct xs_desc_entry explicit = e[i];
+
         EXPECT(e[i].staged_host_va == other->host_va + (i == 2 ? 84 : 12));
+        EXPECT(!xs_buffer_srv_targets(&e[i], res, 4));
+        EXPECT(xs_buffer_srv_targets(&e[i], other, e[i].size_bytes));
+        explicit.res = res;
+        explicit.staged_host_va = 0;
+        EXPECT(xs_buffer_srv_targets(&explicit, res, 4));
+        EXPECT(!xs_buffer_srv_targets(&explicit, other, 4));
+    }
     IUnknown_Release((IUnknown *)other);
     bind_and_consume(list, 0, table);
     for (i = 0; i < 3; ++i)
+    {
         EXPECT(e[i].staged_host_va == res->host_va + (i == 2 ? 84 : 12));
+        EXPECT(xs_buffer_srv_targets(&e[i], res, e[i].size_bytes));
+    }
 
     /* A raw view of twenty bytes and five four-byte records bind the
      * same host range. The shader can still read V# word two directly. */
@@ -1236,6 +1390,7 @@ static int scratch_views(HMODULE dll, struct xs_cmd_list *list, struct xs_desc_h
 int main(int argc, char **argv)
 {
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
+    const bool root_range = argc == 2 && !strcmp(argv[1], "--root-window");
     const bool rebind = argc == 2 && !strcmp(argv[1], "--scratch-rebind");
     const bool scratch_paged = rebind || (argc == 2 && !strcmp(argv[1], "--scratch-inline-paged"));
     const bool scratch = scratch_paged || (argc == 2 && !strcmp(argv[1], "--scratch-inline"));
@@ -1337,7 +1492,7 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "--read-layout-pair")) return read_layout_pair(false);
     if (argc == 2 && !strcmp(argv[1], "--read-layout-write-timing")) return read_layout_pair(true);
     EXPECT((argc == 1 || scratch || benchmark || contended || paged || layout_boundary || sparse_tables
-            || submit_layout || snapshots || mirror_spills || mirror_density)
+            || submit_layout || snapshots || mirror_spills || mirror_density || root_range)
             && dll && QueryPerformanceFrequency(&frequency));
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
@@ -1349,6 +1504,7 @@ int main(int argc, char **argv)
     EXPECT(!paged || heap->ring_pt);
     entries = heap->entries + base;
     EXPECT((serialize = (serialize_fn)GetProcAddress(GetModuleHandleA("wined3d.dll"), "vkd3d_serialize_root_signature")));
+    if (root_range) return root_window(dll, list, serialize);
     if (snapshots) return snapshot_pressure(dll, list, serialize, snapshot_fence);
     CHECK(serialize(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, NULL));
     CHECK(METHOD(device, 16, root_fn)(device, 0, ID3D10Blob_GetBufferPointer(blob), ID3D10Blob_GetBufferSize(blob),

@@ -101,6 +101,7 @@ x86_64-w64-mingw32-gcc -O2 -D_UCRT -D__WINESRC__ -D__WINE_PE_BUILD \
     -o queue-checkpoints.exe "$src/tools/xs-replay/queue-checkpoints.c" -lucrt -luuid
 unset XS_CHECKPOINTS VKD3D_QUEUE_CHECKPOINTS
 "$build/wine" queue-checkpoints.exe
+"$build/wine" queue-checkpoints.exe --wait-loss
 export VKD3D_QUEUE_CHECKPOINTS=1
 "$build/wine" queue-checkpoints.exe --enabled
 "$build/wine" queue-checkpoints.exe --wrap
@@ -111,6 +112,17 @@ export VKD3D_QUEUE_CHECKPOINTS=2
 "$build/wine" queue-checkpoints.exe --evict >evict.log 2>&1
 python3 "$src/tools/xs-replay/check-work-checkpoints.py" work.log evict.log
 ```
+
+The default test injects device loss on a submission without an attached
+signal. With timeline semaphores, `--wait-loss` instead injects loss in the
+fence worker after a successful software wait. Both check that pending and
+new waits on unrelated fences wake and that the device reports removal.
+The watchdog probes before the failure must leave the device healthy.
+
+Run `xs-present-parity.exe --removed` on the same isolated software stack
+with `XS_LINEAR_READBACK=0` and `1`. The test removes the host device through
+ID3D12Device5. The guest fence must wake with UINT64_MAX, its memory label
+must retain the prior value, and PresentX must report device removal.
 
 In the enabled run expect two timeout reports and two loss reports. The
 first loss has one direct match. The second has an ambiguous direct queue
@@ -286,6 +298,28 @@ Lanes 32–63 write (17, 18, 12, 10) in `suffix.spv` and (11, 7, 9, 10)
 in `break.spv`, where the loop exits into the middle of the suffix.
 Lanes 0–31 still write (5, 7, 9, 9) in both cases.
 
+The opt-in `XS_TESS_MESH_1D=1` recognizes tessellation-domain mesh entry
+points in PSV0 runtime info version 3 or later. Some producers populate
+only the X count of a three-word indirect mesh record. In that case the
+host would launch zero groups. For this convention a private compute pass
+converts active `(x,0,0)` records into `(x,1,1)` in scratch at the point of
+execution. It respects the count buffer and mesh limit. A zero X stays
+inactive. The option leaves ordinary mesh pipelines, amplification shaders,
+direct dispatches and multi-argument signatures alone. The older explicit
+`XS_INDIRECT_CLAMP` diagnostic is independent and can affect other draws.
+
+Build `domain-args.c` with the same XS compiler objects and link flags as
+`mesh-record-translate.c`. Run against the bundled D3D12 backend. Each
+optional argument is a DXBC file path prefixed with `+` for an expected
+domain mesh or `-` for a negative control. The fixture checks the parser
+and dispatches the actual conversion kernel with sparse records, a count
+limit, inactive and multidimensional examples, and padding sentinels. It
+checks the input is unchanged. For live validation compare a close and
+distant view of the same terrain. Look for `Converting tessellation mesh`
+and check surface color, material and depth along with frame time. The
+extra dispatch and barrier per execute can cost time. Keep this opt-in
+until other domain producers, shadows and performance are verified.
+
 Build `mesh-record-translate.c` against the in-tree XS compiler. Run it with
 `--ordinary` and `--shared-guest-records` to generate the two shader pairs for
 `mesh-root-record.c`. For a backend that lacks `vkd3d_add_mesh_batch_view`,
@@ -330,7 +364,11 @@ Run `xs-native-srv-parity.exe --scratch-inline` and
 These tests copy raw and structured address-only SRVs through guest memory
 and CopyDescriptorsSimple, recycle and release the source heap, and bind the
 copies before and after a replacement backing at the same address. The paged
-case spans two guest pages. Explicit resource views, non-default swizzles,
+case spans two guest pages. Both cases check the buffer identity used to
+publish indexed draw counts. An inline view must match the installed host
+range of the live arena even when its resource pointer is empty. The tests
+reject a different backing, a transient copy, an incomplete slot and a
+read past either the view or the buffer. Explicit resource views, non-default swizzles,
 out-of-range views and typed formats must retain their host descriptors.
 Run `--paged` separately to exercise host page eviction and republication.
 
@@ -346,6 +384,12 @@ check that replacing a raw view with a four-byte stride at the same
 address and record count quadruples the byte range.
 
 ## Transient upload lifetime
+
+Run `xs-native-srv-parity.exe --root-window` with implicit mirrors enabled.
+Several compute command lists bind different high addresses concurrently.
+A graphics list then binds a lower address in the preceding 64 KiB frame.
+The test checks that they share a single host buffer bounded by inaccessible
+pages and that writes made after Close reach both ends of a fenced readback.
 
 Run `xs-native-srv-parity.exe --snapshot-pressure` and
 `xs-native-srv-parity.exe --snapshot-fence` with the matching XS build and
@@ -1074,6 +1118,51 @@ For water-light comparisons, `XS_WATER_WAVE_EXACT=1` runs the two known tiled-li
 shaders with their original wave64 reduction order and non-IEEE FP32 addition.
 Compare open water, shoreline and boat wakes with the switch unset and with it
 set. Capture the volume output and GPU time of both passes.
+
+### Screen-space indirect light
+
+`XS_AMBIENT=screen` enables an experimental diffuse bounce on direct lists
+in single-queue mode with the guest acceleration structure builder disabled.
+Leave it unset to keep the original probe output. Numeric `XS_AMBIENT` values
+still select the old constant diagnostic clear. No guest shader cache
+invalidation is required.
+
+The cache pass produces a coarse, weighted estimate of visible radiance.
+Before modifying the RGB9E5 output of a compatible temporal resolve, a
+reduction measures how much of the view reaches into the distance and how
+widely the diffuse light is distributed. The resolve lifts deficient values.
+In enclosed views with highly concentrated illumination it also reduces
+extreme outliers, preserving channel ratios up to packing error. A stale or
+wrong-size field or invalid surface depth leaves the destination unchanged.
+
+This is a screen-space approximation. It cannot see off-camera emitters,
+reconstruct ray visibility, repair missing geometry or restore sun shadows.
+It can attenuate an actual bright patch in a close view, miss a leak near a
+window or briefly use the previous view's light after a cut. Compare depth,
+incoming light, pre-bloom HDR and the final frame as the camera moves between
+the interior and outdoors. Check actual lamps, openings and sunlit surfaces.
+
+From `tools/xs-replay`, build the host-side fixture with the same kernels
+that ship in the XS DLL.
+
+```sh
+x86_64-w64-mingw32-gcc -O2 -Wall -DWIDL_C_INLINE_WRAPPERS \
+    screen-light-parity.c ../../dlls/d3d12_xs/screen_light.c \
+    -o "$scratch/screen-light-parity.exe" -ld3d12 -luuid
+```
+
+Run the executable with no arguments to test cold and expired history,
+invalid depth, and the same colored highlight in enclosed, deep and broadly
+illuminated views.
+For a captured input use `width height radiance.raw
+depth.raw diffuse.raw`. Supply tightly packed rows in half-resolution
+R11G11B10_FLOAT, full-resolution R16_FLOAT and full-resolution R32_UINT
+respectively. The source bindings are cache table 1 slot 2 and probe resolve
+table 1 slots 16 and 22. Check each capture's descriptor log. Use consecutive
+frames to test motion. Feeding the same frame's cache back tests a stationary
+approximation. The fixture checks the compute passes and their resource
+barriers. A live run must also verify the producer bindings, guest state
+restoration and subsequent passes.
 
 ### Replay captured frames
 

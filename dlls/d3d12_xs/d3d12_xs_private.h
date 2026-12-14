@@ -1189,6 +1189,7 @@ struct xs_device
     ID3D12RootSignature *indirect_two_source_rs;
     ID3D12PipelineState *indirect_two_source_pso;
     bool placed_watch_snapshot_active; /* dev->lock, at most one upload scan */
+    bool placed_watch_notified; /* dev->lock, consume on a buffer snapshot */
     struct xs_resource *placed_watch_retired; /* final releases during the borrowed scan */
     bool wide_buffer_robust_reads;
     bool host_push_root_cbv;
@@ -1294,6 +1295,7 @@ struct xs_resource
     bool                      uav_watch_initial;
     UINT8                     uav_watch_retry;     /* submissions since the last attempt to (re)arm the write watch */
     bool                      uav_shadow_on_heap;
+    bool                      uav_watch_notified;  /* storage or mapping event, under dev->lock */
     UINT64                    dbg_watch_compared, dbg_watch_uploaded;
     UINT32                    dbg_watch_copies;
     UINT64                    dbg_meter_copy; /* texture-copy byte offset and count, for XS_EXPOSURE_TRACE */

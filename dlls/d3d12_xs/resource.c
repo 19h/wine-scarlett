@@ -4721,7 +4721,12 @@ static void xs_mark_stream_dirty_resource_locked(struct xs_device *dev, struct x
             xs_raw_enqueue_dirty_locked(dev, res);
         }
         if (res->uav_buf_shadow)
-            res->uav_watch_initial = true;
+        {
+            /* Present can drain events while a submission is scanning its
+             * snapshot. Leave uav_watch_initial to the upload thread. */
+            res->uav_watch_notified = true;
+            dev->placed_watch_notified = true;
+        }
         return;
     }
     if (kind == GAMEOS_TEX_EVENT_UNMAP || xs_tex_is_gpu_owned(res)) return;
@@ -7755,7 +7760,7 @@ struct xs_watch_plan
     struct xs_watched_item *order;
     UINT32 order_count;
     UINT32 item_count, pending_count, layout_change_group;
-    UINT32 replaced[16], replaced_count;
+    UINT32 replaced[128], replaced_count;
     bool retained, prepared, grouped;
 };
 
@@ -7809,7 +7814,7 @@ static void xs_refresh_prepared_watch_group(struct xs_watch_plan *plan,
         struct xs_resource *const *bufs, UINT32 first);
 
 static struct xs_watch_plan *xs_query_watch_plan(struct xs_device *dev, xs_direct_graphics_call call,
-        struct xs_resource **bufs, UINT32 count, UINT64 buffer_generation)
+        struct xs_resource **bufs, UINT32 count, UINT64 buffer_generation, bool notified)
 {
     static LONG unsupported, indexed_unsupported, grouped_unsupported;
     struct xs_watch_plan *plan = dev->watch_plan;
@@ -7875,7 +7880,8 @@ static struct xs_watch_plan *xs_query_watch_plan(struct xs_device *dev, xs_direc
      * snapshot can also skip an object whose last reference is being released. */
     plan->replaced_count = 0;
     plan->layout_change_group = UINT_MAX;
-    if (changed || plan->buffer_generation != buffer_generation || memcmp(plan->resources, bufs, count * sizeof(*bufs)))
+    if (changed || notified || plan->buffer_generation != buffer_generation
+            || memcmp(plan->resources, bufs, count * sizeof(*bufs)))
     {
         UINT32 pending = 0;
 
@@ -7899,7 +7905,8 @@ static struct xs_watch_plan *xs_query_watch_plan(struct xs_device *dev, xs_direc
                 continue;
             }
             /* The cached items name ranges and positions in bufs. A new
-             * backing at the same position still needs its first upload. */
+             * backing or a storage write through an alias can require a
+             * full comparison even if the watched ranges are unchanged. */
             if (!res->uav_watch_active || (res->uav_watch_initial
                     && plan->replaced_count == ARRAY_SIZE(plan->replaced)))
                 plan->prepared = false;
@@ -9250,7 +9257,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
     static LONG watch_slices_unsupported;
     bool queried_slices = false;
     bool batch_active = false;
-    bool refresh_watch_group = false;
+    bool refresh_watch_group = false, notified = false;
     bool profile_scan;
     bool verify_frame;
     BOOL pending;
@@ -9361,6 +9368,20 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
         }
     }
     nplaced = nbufs;
+    if (sync_bufs && dev->placed_watch_notified)
+    {
+        /* Do not drop notifications on descriptor-only submissions or
+         * when allocation failure limited us to a partial snapshot. */
+        for (i = 0; i < nplaced; ++i)
+        {
+            if (!bufs[i]->uav_watch_notified) continue;
+            bufs[i]->uav_watch_notified = false;
+            bufs[i]->uav_watch_initial = true;
+            notified = true;
+        }
+        if (borrowed_placed || (cached_placed && dev->wbuf_count <= cap) || rebuild_placed_cache)
+            dev->placed_watch_notified = false;
+    }
     if (dev->static_upload_watch_count)
     {
         struct xs_resource *res;
@@ -9451,7 +9472,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
 
     if (nheaps) xs_ft_add(XS_FT_UP_HEAPS, ft_sec);
     ft_sec = xs_ft_now();
-    watch_plan = xs_query_watch_plan(dev, query_ranges, bufs, nplaced, buffer_generation);
+    watch_plan = xs_query_watch_plan(dev, query_ranges, bufs, nplaced, buffer_generation, notified);
     full_scans.count = 0;
     full_scans.bytes = 0;
     full_scans.compare = sync_bufs && xs_watch_parallel_enabled() ? xs_uav_full_scan_prefix() : NULL;

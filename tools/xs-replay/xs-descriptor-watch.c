@@ -58,6 +58,7 @@ typedef void (WINAPI *raw_srv_fn)(void *, const D3D12_RESOURCE_DESC *, const D3D
 typedef HRESULT (WINAPI *remap_fn)(void *, UINT, const void *, UINT64, UINT, UINT);
 typedef HRESULT (WINAPI *clear_mapping_fn)(void *, UINT64, UINT, UINT);
 typedef LONG (WINAPI *graphics_call)(ULONG, void *, ULONG, void *, ULONG);
+typedef HRESULT (WINAPI *present_fn)(void *, UINT, const void *, const void *);
 
 enum { PAGE = 4096, WIDTH = 16 * PAGE, PAGE_SLOTS = PAGE / XS_DESC_INC_CBV_SRV_UAV, PAGES = 256,
         ACTIVE = 96, WARMUP = 4, PASSES = 24, STAGED_MAX_WIDTH = 4096 };
@@ -881,6 +882,7 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     const bool interleaved_residency = !strcmp(mode, "--placed-interleaved-residency-churn");
     const bool interleaved_membership = !strcmp(mode, "--placed-interleaved-membership-churn");
     const bool changing_count = !strcmp(mode, "--placed-changing-count");
+    const bool storage = !strcmp(mode, "--placed-storage");
     const bool churn = !strcmp(mode, "--placed-publish-churn");
     const bool layout_overlap = !strcmp(mode, "--placed-layout-burst-overlap");
     const bool layout_burst = layout_overlap || !strcmp(mode, "--placed-layout-burst");
@@ -899,7 +901,7 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
             || !strcmp(mode, "--placed-publish-copy");
     const unsigned int count = retire_overflow ? 544 : retire_cache ? 513 : retire_snapshot ? 512
             : small_shadows || churn ? BUFFERS : burst ? 35 : publish ? 144 : BUFFERS;
-    const UINT32 stride = separated ? 512 * 1024 : fragmented ? 2 * PAGE : PAGE;
+    const UINT32 stride = separated ? 512 * 1024 : fragmented || storage ? 2 * PAGE : PAGE;
     const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = PAGE,
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
             .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
@@ -958,6 +960,7 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
         const unsigned int index = interleaved ? (i % 16) * (BUFFERS / 16) + i / 16 : i;
 
         if (small_shadows) placed_desc.Width = widths[i % ARRAYSIZE(widths)];
+        if (storage) placed_desc.Width = stride;
         CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)(data + index * stride), &placed_desc, D3D12_RESOURCE_STATE_COMMON,
                 NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&resources[index]));
     }
@@ -990,7 +993,7 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
         printf("%u compact buffers, %llu pooled bytes, %u local and %u system blocks, %u committed spills\n",
                 compact, (unsigned long long)bytes, local_blocks, system_blocks, spills);
     }
-    copy_desc.Width = (publish ? count : separated ? SAMPLES : 2) * sizeof(*actual);
+    copy_desc.Width = (publish ? count : separated ? SAMPLES : storage ? 3 : 2) * sizeof(*actual);
     CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &readback, 0, &copy_desc,
             D3D12_RESOURCE_STATE_COPY_DEST, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&result));
     CHECK(ID3D12Resource_Map(result, 0, NULL, (void **)&actual));
@@ -1018,7 +1021,9 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
                 resources[count - 1]->host_res, 0, sizeof(*actual));
     if (cover) ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, sizeof(*actual), cover->host_res,
             (count - 1) * PAGE, sizeof(*actual));
-    if (covered_churn) ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, sizeof(*actual),
+    if (storage) ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, 2 * sizeof(*actual),
+            resources[count - 1]->host_res, PAGE, sizeof(*actual));
+    if (covered_churn || storage) ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, sizeof(*actual),
             resources[0]->host_res, 0, sizeof(*actual));
     CHECK(METHOD(list, 9, close_fn)(list));
 
@@ -1091,6 +1096,31 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
                 }
             gap_watch[0] = i + 1;
         }
+        else if (storage)
+        {
+            /* Simulate writes through another mapping once the plan is
+             * warm. An event covering one or many buffers only touches
+             * the first word of the last buffer. Its second page needs
+             * refreshing too. Keep the ordinary write at the other end. */
+            BYTE *last = data + (count - 1) * stride;
+            UINT32 extra = i % 3 == 0 ? 128 : i % 3 == 1 ? 16 : 0;
+            UINT64 notice[] = {(UINT_PTR)last - extra * stride, extra * stride + sizeof(UINT32), 0};
+            ULONG_PTR dirty_count = 1;
+            void *dirty;
+            DWORD gran;
+
+            *(UINT32 *)data = first_value = 0x4de10000 | i;
+            *(UINT32 *)last = i;
+            *(UINT32 *)(last + PAGE) = ~i;
+            if (i >= FIRST)
+            {
+                EXPECT(device->watch_plan && resources[count - 1]->uav_watch_active);
+                EXPECT(!ResetWriteWatch(last, stride));
+                EXPECT(!call(GAMEOS_NOTIFY_STORAGE_WRITE, notice, sizeof(notice), NULL, 0));
+                CHECK(METHOD(queue, 32, present_fn)(queue, 0, NULL, NULL));
+                EXPECT(!GetWriteWatch(0, last, stride, &dirty, &dirty_count, &gran) && !dirty_count);
+            }
+        }
         else if (!idle)
             data[(count - 1) * stride] = i;
         QueryPerformanceCounter(&before);
@@ -1114,7 +1144,8 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
         }
         else
             EXPECT(actual[0] == (idle ? 0 : i) && (!cover || actual[1] == i));
-        if (covered_churn) EXPECT(actual[1] == first_value);
+        if (storage) EXPECT(actual[2] == ~i);
+        if (covered_churn || storage) EXPECT(actual[1] == first_value);
         for (j = 0; j < alias_count; ++j) IUnknown_Release(aliases[j]);
         if (unrelated)
         {
@@ -1140,6 +1171,7 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
             1000.0 * ticks / frequency.QuadPart / MEASURED,
             resource_churn ? " with resource churn" : interleaved_membership ? " with membership churn"
             : changing_count ? " with changing membership count"
+            : storage ? " with storage notifications and ordinary watched writes"
             : layout_overlap ? " with overlapping layout churn and journal wrap"
             : layout_burst ? " with disjoint layout churn and journal wrap"
             : protection_churn ? " with protection churn"
@@ -1621,6 +1653,7 @@ int main(int argc, char **argv)
             || !strcmp(argv[1], "--placed-interleaved-gap-churn") || !strcmp(argv[1], "--placed-interleaved-residency-churn")
             || !strcmp(argv[1], "--placed-interleaved-membership-churn") || !strcmp(argv[1], "--placed-interleaved")
             || !strcmp(argv[1], "--placed-changing-count")
+            || !strcmp(argv[1], "--placed-storage")
             || !strcmp(argv[1], "--placed-overlapping") || !strcmp(argv[1], "--placed-fragmented")
             || !strcmp(argv[1], "--placed-small-shadows") || !strcmp(argv[1], "--placed-snapshot-retire")
             || !strcmp(argv[1], "--placed-snapshot-retire-cache") || !strcmp(argv[1], "--placed-snapshot-retire-overflow")

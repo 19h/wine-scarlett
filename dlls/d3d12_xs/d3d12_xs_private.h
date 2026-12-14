@@ -40,6 +40,7 @@
 #include "wine/d3d12_private.h"
 #include "wine/debug.h"
 #include "wine/gameos_memory.h"
+#include "screen_light.h"
 
 /* The environment does not change while the title runs, and getenv() compares every variable of the block on
  * each call, which draws, binds and submissions paid for every debug switch they test. Each call site reads it
@@ -1020,6 +1021,7 @@ struct xs_device
     ID3D12PipelineState       *detile_pso;
     bool                       detile_attempted;
     ID3D12RootSignature       *depth_copy_rs;
+    struct xs_screen_light     screen_light;
     struct {
         bool                   is_u16;
         DXGI_FORMAT            dsv_fmt;
@@ -1062,6 +1064,8 @@ struct xs_device
     HANDLE                     precompile_threads[16];
     UINT32                     precompile_thread_count;
     HANDLE                     pso_host_sem;   /* caps concurrent heavy (1..4 MiB SPV) compiles to bound peak RSS */
+    HANDLE                     pso_in3d_sem;   /* caps concurrent host PSO compiles to 3 workers during active 3D gameplay */
+    UINT32                     pso_inflight_stages[32]; /* active shader stage tags being compiled (precompile_lock) */
     CRITICAL_SECTION           pso_giant_lock; /* unused: kept for its Initialize/Delete pairing */
     HANDLE                     pso_giant_sem;  /* caps concurrent giant (>= 4 MiB SPV) compiles (XS_GIANT_PARALLEL) */
     LONG                       giant_workers;  /* precompile workers that take giant PSOs, = the cap */
@@ -1232,6 +1236,7 @@ struct xs_device
     /* Opt-in Streamline 2.14.16 DLSS-G state (NULL when XS_DLSSG is off) */
     struct xs_dlssg_state *dlssg;
     struct xs_linear_pool *linear_pool;
+    SRWLOCK raw_mirror_lock; /* implicit root buffer creation, before dev->lock */
 };
 void xs_linear_pool_release(struct xs_linear_pool *pool);
 void xs_linear_invalidate_locked(struct xs_device *dev, UINT64 base, UINT64 size);
@@ -1261,6 +1266,7 @@ struct xs_resource
     DXGI_FORMAT               uav_depth_twin_fmt;
     ID3D12Resource           *uav_stencil_twin;
     ID3D12DescriptorHeap     *uav_depth_twin_srv_heap;
+    struct xs_light_views   *light_views;
     ID3D12DescriptorHeap     *uav_depth_dsv_heap;
     volatile LONG             uav_twin_dirty; /* bit 0: depth twin written, bit 1: stencil twin written */
     D3D12_RESOURCE_DESC       host_desc;
@@ -1318,6 +1324,9 @@ struct xs_resource
     bool                      cpu_dirty;
     bool                      stream_dirty;       /* frame-boundary streamed/remapped texture recheck */
     bool                      gpu_written;        /* GPU wrote this texture (RT/DS/UAV/Copy/Resolve): never overwrite from CPU */
+    bool                      cpu_read_mapped;    /* title explicitly Map()ped this GPU-written texture for CPU read */
+    bool                      is_implicit_raw_va; /* implicit UAV buffer created by xs_find_or_create_raw_va */
+    UINT64                    raw_va_touch_frame; /* last dbg_present_count when implicit raw VA buffer was used */
     UINT64                    uploaded_subres_mask;
     UINT32                    uploaded_subres_count;
     UINT64                    last_upload_checksum;
@@ -1353,6 +1362,26 @@ static inline bool xs_buffer_has_current_host_backing(const struct xs_resource *
     return res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
             && (!res->is_placed_x || !res->cpu_ptr
                 || (!res->mapped_upload_ptr && (res->uav_buf_shadow || res->sparse)));
+}
+
+/* An inline V# names an address, so it need not hold a resource pointer.
+ * At use, match the installed host range against the caller's live resource.
+ * Looking up the guest address again could select a newer overlapping buffer. */
+static inline bool xs_buffer_srv_targets(const struct xs_desc_entry *view,
+        const struct xs_resource *res, UINT64 bytes)
+{
+    UINT64 offset;
+
+    if (view->kind != XS_DESC_SRV || view->needs_population || !bytes || bytes > view->size_bytes
+            || res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || view->gpu_va < res->xbox_va)
+        return false;
+    offset = view->gpu_va - res->xbox_va;
+    if (offset >= res->desc.Width || bytes > res->desc.Width - offset) return false;
+    if (view->res) return view->res == res;
+
+    return view->is_buf_srv && !view->staged_q_gen && res->host_res && res->host_va
+            && view->staged_host_sz >= bytes && view->staged_host_va >= res->host_va
+            && view->staged_host_va - res->host_va == offset;
 }
 
 static inline UINT32 xs_native_buffer_va_generation(const struct xs_device *dev, UINT64 generation)
@@ -1626,6 +1655,7 @@ struct xs_pso
     UINT8                            orig_ring;           /* original ring (0..3) before any heavy/giant deferral */
     bool                             stream_has_depth_state; /* the creation stream carried a depth-stencil subobject */
     bool                             depth_bounds_enable; /* DEPTH_STENCIL1.DepthBoundsTestEnable */
+    bool                             domain_mesh_1d;      /* Opt-in compact indirect argument convention. */
     volatile LONG                    compile_done;
     volatile LONG                    used_compute_captured;
     bool                             compile_failed;
@@ -1663,7 +1693,6 @@ struct xs_pso
     bool                             indirect_initializer;
     bool                             cull_setup, cull_batch, cull_pack;
     bool                             indexed_setup, indexed_cull;
-    const BYTE                      *cloth_records;
     bool                             compute_batch_xyz;
 #define XS_PSO_MAX_TABLES 8u
 #define XS_PSO_SLOT_WORDS 8u /* 512 descriptor slots per root table */
@@ -1832,12 +1861,26 @@ void xs_stage_late_frame(struct xs_device *dev, UINT64 frame);
 struct xs_stage_watch_cache *xs_stage_watch_get_worker(struct xs_device *dev, UINT32 worker_idx);
 void xs_cl_sref_reset(struct xs_cmd_list *cl);
 void xs_cl_sref_merge(struct xs_cmd_list *cl, const struct xs_cmd_list *bundle);
-/* A GPU copy into title memory (texture-to-buffer copy): the host copies into the device's read-back ring at rb_off,
- * and the bytes are put at the title's address when the list has run (see xs_cl_note_readback). */
+enum xs_readback_kind
+{
+    XS_RB_BUFFER_DIRECT = 0,
+    XS_RB_BUFFER_MERGE  = 1,
+    XS_RB_RAW_VA        = 2,
+    XS_RB_TEXTURE       = 3,
+    XS_RB_TEX_TO_VA     = 4,
+};
+
+/* A GPU copy into title memory: the host copies into the device's read-back ring at rb_off,
+ * and the bytes are put at the title's address when the list has run (see xs_apply_readback). */
 struct xs_readback
 {
     UINT64 title_va;
-    UINT32 rb_off, bytes;
+    UINT64 res_cookie;
+    UINT32 rb_off;
+    UINT32 bytes;
+    UINT32 row_pitch;
+    UINT32 src_sub_off;
+    UINT8  kind;
     struct xs_linear_copy *linear;
 };
 void xs_readbacks_ref(const struct xs_readback *records, UINT count);
@@ -1856,6 +1899,9 @@ struct xs_dwrite_batch
 };
 void xs_apply_readback(struct xs_device *dev, const struct xs_readback *r);
 void xs_apply_va_write(struct xs_device *dev, UINT64 va, UINT64 val, UINT32 size, bool streamed);
+bool xs_resource_tile_into_cpu(struct xs_device *dev, UINT64 src_va, UINT64 res_cookie,
+        const void *linear_src, UINT32 row_pitch, UINT32 slice_pitch,
+        UINT32 copy_off, void *extra_dst, UINT32 extra_bytes);
 
 struct xs_cmd_list
 {
@@ -2072,6 +2118,15 @@ struct xs_cmd_list
     UINT32                      defer_mem_aa;
     UINT32                      defer_img_n;
     void                       *defer_imgs;
+#define XS_CL_MAX_TEX_RB 32u
+    struct
+    {
+        struct xs_resource   *res;
+        D3D12_RESOURCE_STATES state;
+    } tex_rb[XS_CL_MAX_TEX_RB];
+    UINT32                      tex_rb_count;
+    struct gameos_read_epoch    ib_read_epoch;
+    UINT64                      ib_readable;
 };
 C_ASSERT(offsetof(struct xs_cmd_list, m_Type) == 0x10);
 C_ASSERT(offsetof(struct xs_cmd_list, m_InlineBlock) == 0x18);
@@ -2281,6 +2336,8 @@ bool xs_bvh_builder_enabled(void);
 #define XS_PASS_LEFT_OUT      0x01u  /* never built, never run while the title's ray tracing has no structures */
 #define XS_PASS_RAY_MISS      0x02u  /* CS_RayMiss_<hash>: dropped for the opaque and transparent layers */
 #define XS_PASS_PROBE_RESOLVE 0x04u  /* CS_ScreenProbes_TemporalResolve: the indirect-light stand-in follows it */
+#define XS_PASS_RADIANCE      0x08u  /* CS_CacheScreenSpaceRadiance: outgoing light from visible surfaces */
+void xs_release_light_views(struct xs_resource *resource);
 bool xs_pso_left_out(const struct xs_pso *p);
 bool xs_single_queue_mode(void);
 bool xs_shader_report_mode(void);

@@ -157,6 +157,55 @@ static void parse_psv0_mesh_threads(const BYTE *pay, SIZE_T size, struct xs_fssm
     if (n && n <= 0xffffu) out->ms_hlsl_threads = (UINT16)n;
 }
 
+/* The console tessellation compiler emits mesh entry points in the MST_DS_
+ * family. Use the actual PSV entry string, never a path or an incidental
+ * occurrence in the program. Older runtime info has no entry name. */
+bool xs_dxbc_is_domain_mesh(const void *blob, SIZE_T size)
+{
+    static const char prefix[] = "MST_DS_";
+    const BYTE *data = blob;
+    UINT32 total, parts, i;
+
+    if (!data || size < 32 || memcmp(data, "DXBC", 4)) return false;
+    total = rd_u32(data, 24);
+    parts = rd_u32(data, 28);
+    if (total < 32 || total > size || parts > (total - 32) / 4 || parts > 64) return false;
+    for (i = 0; i < parts; ++i)
+    {
+        UINT32 off = rd_u32(data, 32 + 4 * i), bytes, info, entry, resources, stride, strings;
+        const BYTE *p;
+        SIZE_T pos;
+
+        if (off < 32 + 4 * parts || off > total - 8 || memcmp(data + off, "PSV0", 4)) continue;
+        bytes = rd_u32(data, off + 4);
+        if (bytes < 4 || bytes > total - off - 8) return false;
+        p = data + off + 8;
+        info = rd_u32(p, 0);
+        if (info < 52 || info > bytes - 4 || p[4 + 24] != 13) return false;
+        entry = rd_u32(p, 4 + 48);
+        pos = 4 + info;
+        if (bytes - pos < 4) return false;
+        resources = rd_u32(p, pos);
+        pos += 4;
+        if (resources)
+        {
+            if (bytes - pos < 4) return false;
+            stride = rd_u32(p, pos);
+            pos += 4;
+            if (!stride || resources > (bytes - pos) / stride) return false;
+            pos += resources * stride;
+        }
+        if (bytes - pos < 4) return false;
+        strings = rd_u32(p, pos);
+        pos += 4;
+        if (strings > bytes - pos || entry >= strings || strings - entry <= sizeof(prefix)) return false;
+        p += pos + entry;
+        return !memcmp(p, prefix, sizeof(prefix) - 1) && p[sizeof(prefix) - 1]
+                && memchr(p, 0, strings - entry) != NULL;
+    }
+    return false;
+}
+
 static voidpf xs_zalloc(voidpf opaque, uInt items, uInt size)
 {
     return HeapAlloc(GetProcessHeap(), 0, (SIZE_T)items * size);

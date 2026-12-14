@@ -253,6 +253,10 @@ static UINT64 WINAPI xs_fence_GetCompletedValue(struct xs_fence *f)
 {
     ID3D12Fence *fence = f->published_fence ? f->published_fence : f->host_fence;
     UINT64 v = fence ? ID3D12Fence_GetCompletedValue(fence) : f->shadow_val;
+    /* A removed device wakes every waiter. It did not write the guest label. */
+    if (v == ~(UINT64)0 && f->dev && f->dev->host_dev
+            && FAILED(ID3D12Device2_GetDeviceRemovedReason(f->dev->host_dev)))
+        return v;
     /* never move the GPU-address copy backwards: a queue signal may have published a value still in flight */
     if (f->gpu_va_mem && *f->gpu_va_mem < v) *f->gpu_va_mem = v;
     return v;
@@ -1116,6 +1120,7 @@ static struct xs_pso *xs_pso_create_quad_variant(struct xs_pso *p, UINT32 mask)
 
     if (!v) return NULL;
     v->is_mesh = p->is_mesh;
+    v->domain_mesh_1d = p->domain_mesh_1d;
     v->depth_bounds_enable = p->depth_bounds_enable;
     v->gfx_desc = p->gfx_desc;
     v->quad_pixel_mask = mask;
@@ -1236,37 +1241,6 @@ static bool xs_has_cull_record_constructor(void)
     return !memcmp(digest, expected, sizeof(expected));
 }
 
-/* This build's loop constructs 1,280 cloth controls. Each row retains the
- * destination of its 80-byte CPU copy. The checked loop includes the RIP
- * displacement to the table and both the allocation and all three stores. */
-static const BYTE *xs_get_cloth_record_table(const struct xs_pso *p)
-{
-    static const BYTE program[32] = {
-        0xdc,0x64,0xc0,0xaa,0xb1,0xa2,0x2b,0x1e,0x13,0x5f,0xff,0xac,0xf1,0xc7,0xdc,0xcc,
-        0x88,0x19,0xe4,0xe8,0xa3,0xf2,0xd6,0x7c,0xb4,0xbb,0x8e,0xbf,0xde,0x51,0x90,0xb5};
-    static const BYTE constructor[32] = {
-        0xd5,0xec,0x63,0xe1,0xf2,0x18,0x7b,0x2b,0x65,0x9b,0x1a,0xd6,0x3c,0x5d,0x54,0x70,
-        0x8e,0x74,0x1d,0x6b,0x62,0x08,0x76,0x40,0x52,0x5f,0x53,0x14,0x15,0x60,0xe6,0xf7};
-    const BYTE *base, *table;
-    MEMORY_BASIC_INFORMATION mbi;
-    BYTE code[0xa9], digest[32];
-    SIZE_T read;
-
-    if (!p->rs || p->rs->blob_hash != UINT64_C(0xee382a7c9f7f5d5e) || p->cs.size != 15848) return NULL;
-    base = (const BYTE *)GetModuleHandleW(NULL);
-    xs_sha256(p->cs.data, p->cs.size, digest);
-    if (!base || memcmp(digest, program, sizeof(digest))
-            || !ReadProcessMemory(GetCurrentProcess(), base + 0x2bd26b0, code, sizeof(code), &read)
-            || read != sizeof(code)) return NULL;
-    xs_sha256(code, sizeof(code), digest);
-    if (memcmp(digest, constructor, sizeof(digest))) return NULL;
-    table = base + 0x7be0378;
-    if (!VirtualQuery(table, &mbi, sizeof(mbi)) || mbi.AllocationBase != base || mbi.State != MEM_COMMIT
-            || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))
-            || table + 1280 * 176 > (BYTE *)mbi.BaseAddress + mbi.RegionSize) return NULL;
-    return table;
-}
-
 static bool xs_has_indexed_record_constructor(void)
 {
     static const BYTE expected[32] = {
@@ -1308,7 +1282,6 @@ static void xs_pso_classify(struct xs_pso *p)
     };
     const BYTE *m;
     if (!p->is_compute || !p->cs.data) return;
-    p->cloth_records = xs_get_cloth_record_table(p);
     if (p->rs && (!XS_GETENV("XS_CULL_JOB_PUBLISH") || strcmp(XS_GETENV("XS_CULL_JOB_PUBLISH"), "0"))
             && ((p->cs.size == 784 && p->rs->blob_hash == UINT64_C(0xd287378b8c828fdb))
             || (p->cs.size == 3856 && p->rs->blob_hash == UINT64_C(0x6ef88ada5ea579ef))
@@ -1418,12 +1391,15 @@ static void xs_pso_classify(struct xs_pso *p)
     }
     if (xs_blob_find(&p->cs, "CS_ScreenProbes_TemporalResolve"))
         p->pass_class |= XS_PASS_PROBE_RESOLVE;
+    if (p->dev->screen_light.field && xs_blob_find(&p->cs, "CS_CacheScreenSpaceRadiance"))
+        p->pass_class |= XS_PASS_RADIANCE;
     if (p->is_bvh_builder || p->pass_class)
     {
-        static LONG n_cls[4];
-        UINT c = p->is_bvh_builder ? 0 : (p->pass_class & XS_PASS_LEFT_OUT) ? 1 : (p->pass_class & XS_PASS_RAY_MISS) ? 2 : 3;
+        static LONG n_cls[5];
+        UINT c = p->is_bvh_builder ? 0 : (p->pass_class & XS_PASS_LEFT_OUT) ? 1 :
+                (p->pass_class & XS_PASS_RAY_MISS) ? 2 : (p->pass_class & XS_PASS_RADIANCE) ? 4 : 3;
         LONG n = InterlockedIncrement(&n_cls[c]);
-        static const char *const names[4] = { "structure builder", "left out", "ray miss", "probe resolve" };
+        static const char *const names[] = { "structure builder", "left out", "ray miss", "probe resolve", "radiance" };
         if (n <= 2 || !(n & (n - 1)))
             WARN("PASS_CLASS %s #%ld (%Iu bytes)%s\n", names[c], (long)n, (SIZE_T)p->cs.size,
                     xs_pso_left_out(p) ? ": never built, never run" : "");
@@ -1709,6 +1685,11 @@ HRESULT xs_pso_create_stream(struct xs_device *dev, const D3D12_PIPELINE_STATE_S
     {
         if (xs_addr_in_module(p->cmp_desc.CS.pShaderBytecode, L"XboxBvhBuilder.dll")) p->is_bvh_builder = true;
         xs_pso_classify(p);
+    }
+    else if (p->is_mesh && !p->as.data)
+    {
+        const char *opt = XS_GETENV("XS_TESS_MESH_1D");
+        p->domain_mesh_1d = opt && !strcmp(opt, "1") && xs_dxbc_is_domain_mesh(p->ms.data, p->ms.size);
     }
     xs_pso_scan_table_slots(p);
     xs_dlssg_classify_pso(p);
@@ -4460,6 +4441,7 @@ void xs_device_release(struct xs_device *dev)
                 if (dev->depth_copy_psos[dc].pso) ID3D12PipelineState_Release(dev->depth_copy_psos[dc].pso);
             dev->depth_copy_pso_count = 0;
         }
+        xs_screen_light_cleanup(&dev->screen_light);
         if (dev->depth_copy_rs) ID3D12RootSignature_Release(dev->depth_copy_rs);
         if (dev->pending_zero)
         {
@@ -5006,7 +4988,10 @@ static HRESULT WINAPI xs_dev_CreateFence(struct xs_device *dev, UINT64 val, D3D1
 {
     return xs_fence_create(dev, val, fl, riid, out);
 }
-static HRESULT WINAPI xs_dev_GetDeviceRemovedReason(struct xs_device *dev) { return S_OK; }
+static HRESULT WINAPI xs_dev_GetDeviceRemovedReason(struct xs_device *dev)
+{
+    return dev->host_dev ? ID3D12Device2_GetDeviceRemovedReason(dev->host_dev) : S_OK;
+}
 static void WINAPI xs_dev_GetCopyableFootprints(struct xs_device *dev, const D3D12_RESOURCE_DESC *desc,
         UINT first, UINT num, UINT64 base_off, D3D12_PLACED_SUBRESOURCE_FOOTPRINT *layouts,
         UINT *num_rows, UINT64 *row_sizes, UINT64 *total_bytes)
@@ -5688,6 +5673,7 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     InitializeSRWLock(&dev->indirect_upload_lock);
     InitializeSRWLock(&dev->desc_global_lock);
     InitializeSRWLock(&dev->raw_va_lock);
+    InitializeSRWLock(&dev->raw_mirror_lock);
     {
         UINT si;
         const char *stripe_env = XS_GETENV("XS_DESC_STRIPE_LOCK");
@@ -5818,6 +5804,15 @@ HRESULT xs_device_create(const D3D12XBOX_CREATE_DEVICE_PARAMETERS *params, REFII
     xs_device_init_mesh_merge(dev);
     xs_device_init_compute_batch(dev);
     xs_device_init_watch_scatter(dev);
+    if (XS_GETENV("XS_AMBIENT") && !strcmp(XS_GETENV("XS_AMBIENT"), "screen")
+            && !xs_bvh_builder_enabled() && xs_single_queue_mode())
+    {
+        HRESULT light_hr = xs_screen_light_init(&dev->screen_light, dev->host_dev0, xs_host_D3D12SerializeRootSignature);
+        if (FAILED(light_hr))
+            WARN("Screen-space indirect light unavailable, hr %#x.\n", (unsigned)light_hr);
+        else
+            WARN("Screen-space indirect light enabled for direct-queue probe resolves.\n");
+    }
     xs_sparse_init(dev);
     {
         const char *windows = XS_GETENV("XS_STATIC_UPLOAD_WINDOWS");

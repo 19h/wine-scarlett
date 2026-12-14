@@ -207,6 +207,7 @@ bool xs_dxbc_parse_fssm(const void *blob, SIZE_T size, enum xs_hw_stage expected
         struct xs_fssm_program *out);
 bool xs_dxbc_parse_input_sig(const void *blob, SIZE_T size,
         struct xs_sig_elem *elems, UINT32 *count_out);
+bool xs_dxbc_is_domain_mesh(const void *blob, SIZE_T size);
 void xs_fssm_free(struct xs_fssm_program *prog);
 
 /* ============================================================================
@@ -506,6 +507,7 @@ bool xs_spirv_build_detile_cs(struct xs_spirv_result *out);
  * the destination dword index, followed by the captured dword. */
 #define XS_SPARSE_PATCH_WORD_BITS 28u
 #define XS_INDIRECT_JOB_SECOND_SOURCE (1u << 31)
+#define XS_INDIRECT_DOMAIN_MESH 4u /* Private GPU argument conversion, not a guest signature type. */
 bool xs_spirv_build_sparse_scatter_cs(struct xs_spirv_result *out);
 bool xs_spirv_build_linear_upload_cs(struct xs_spirv_result *out);
 bool xs_spirv_build_watch_scatter_cs(struct xs_spirv_result *out, bool vector, bool pairs);

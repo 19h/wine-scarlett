@@ -2759,6 +2759,7 @@ static DWORD WINAPI xs_dw_worker_proc(void *arg)
     {
         struct xs_dwrite_batch *b;
         ID3D12Fence *fence;
+        bool removed;
         UINT32 i;
         EnterCriticalSection(&dw->lock);
         if (!(b = dw->head))
@@ -2779,13 +2780,21 @@ static DWORD WINAPI xs_dw_worker_proc(void *arg)
             else
                 while (ID3D12Fence_GetCompletedValue(fence) < b->fence_value) Sleep(1);
         }
-        /* what the GPU copied into title memory lands first, then the values that tell the title the work is done */
-        if (b->rb_n && ID3D12Fence_GetCompletedValue(fence) != ~(UINT64)0)
+        /* Removal wakes the relay without completing the queued copies. Drop
+         * their references without publishing data, labels or timestamps. */
+        removed = ID3D12Fence_GetCompletedValue(fence) == ~(UINT64)0 && dw->dev->host_dev
+                && FAILED(ID3D12Device2_GetDeviceRemovedReason(dw->dev->host_dev));
+        if (!removed)
             for (i = 0; i < b->rb_n; ++i)
                 xs_apply_readback(dw->dev, &b->rb[i]);
         xs_readbacks_release(b->rb, b->rb_n);
         for (i = 0; i < b->n; ++i)
-            xs_apply_dwrite(dw->dev, &b->w[i]);
+        {
+            if (!removed)
+                xs_apply_dwrite(dw->dev, &b->w[i]);
+            else if (b->w[i].kind == 3 && b->w[i].fence)
+                IUnknown_Release((IUnknown *)b->w[i].fence);
+        }
         /* out of the line first (xs_wait_pending_value reads the entries under the lock), then freed */
         EnterCriticalSection(&dw->lock);
         if (!(dw->head = b->next)) dw->tail = NULL;
@@ -5969,7 +5978,13 @@ static HRESULT WINAPI xs_cq_PresentX(struct xs_cmd_queue *q, UINT plane_count,
         const D3D12XBOX_PRESENT_PLANE_PARAMETERS *planes, const D3D12XBOX_PRESENT_PARAMETERS *params)
 {
     LONG64 ft0 = xs_ft_now();
-    HRESULT hr = xs_cq_present_inner(q, plane_count, planes, params);
+    HRESULT hr;
+
+    if (q->dev && q->dev->host_dev && FAILED(ID3D12Device2_GetDeviceRemovedReason(q->dev->host_dev)))
+        return DXGI_ERROR_DEVICE_REMOVED;
+    hr = xs_cq_present_inner(q, plane_count, planes, params);
+    if (q->dev && q->dev->host_dev && FAILED(ID3D12Device2_GetDeviceRemovedReason(q->dev->host_dev)))
+        return DXGI_ERROR_DEVICE_REMOVED;
     if (q->dev) xs_desc_publish_pending_textures(q->dev);
     xs_ft_add(XS_FT_PRESENT, ft0);
     xs_frame_stat(q);

@@ -2696,7 +2696,7 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
                  * a sparse buffer and keep their individual offsets. */
                 if (!registered && dev->sparse)
                     stable = xs_resource_get_or_create_sparse_srv(dev, va, size, true);
-                if (!stable && !registered && stride)
+                if (!stable && !registered)
                     stable = xs_resource_get_or_create_static_upload_window(dev, va, size);
                 if (!stable) stable = xs_persistent_buffer_view(dev, va, size);
             }
@@ -2705,7 +2705,7 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
         {
             D3D12_SHADER_RESOURCE_VIEW_DESC view = {0};
             UINT64 offset = va - stable->xbox_va;
-            if (stride) xs_resource_track_static_upload(stable);
+            xs_resource_track_static_upload(stable);
             view.Format = DXGI_FORMAT_R32_TYPELESS;
             view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
             view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
@@ -2981,6 +2981,35 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
             }
             return;
         }
+        if (!src_gen)
+        {
+            /* On Scarlett/RDNA2, clearing dw[2..3] zeroes the descriptor TYPE/NUM_RECORDS words in place,
+             * turning the slot into a hardware NULL descriptor while leaving dw[0..1] intact. Never bind
+             * slot 0 of the source/detached heap for a cleared token. */
+            D3D12_CPU_DESCRIPTOR_HANDLE hdst;
+            UINT32 gen = de->gen;
+
+            if (!folded && (!paged || (cur_pool_gen != 0 && de->staged_host_idx == host_idx
+                    && de->staged_pool_gen == cur_pool_gen))
+                    && de->kind == XS_DESC_EMPTY && de->mirrored_src_heap_id == src_hid
+                    && de->mirrored_src_idx == src_idx && de->mirrored_src_gen == 0)
+                return;
+            xs_desc_drop_texture_pending(dev, dst_heap, idx);
+            xs_desc_invalidate_table_slot(dst_heap, idx);
+            hdst.ptr = dst_heap->host_cpu_start.ptr + (SIZE_T)host_idx * dst_heap->host_inc;
+            if (dst_heap->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                ID3D12Device2_CreateConstantBufferView(dev->host_dev, NULL, hdst);
+            memset(de, 0, sizeof(*de));
+            de->gen = gen;
+            de->mirrored_src_heap_id = src_hid;
+            de->mirrored_src_idx = src_idx;
+            de->mirrored_src_gen = 0;
+            de->staged_host_idx = host_idx;
+            de->staged_pool_gen = cur_pool_gen;
+            xs_desc_set_slot_meta(dst_heap, idx, host_idx, 0, 0);
+            xs_desc_note_synced_watch_slot_locked(dev, dst_heap, idx, dw, host_idx, cur_pool_gen);
+            return;
+        }
         {
             struct xs_desc_heap *sh = (src_hid == dst_heap->heap_id) ? dst_heap : find_heap_by_id(dev, src_hid);
             if (sh && sh->host_heap && src_idx < sh->desc.NumDescriptors
@@ -3006,10 +3035,10 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
                 if (se_gen != src_gen)
                 {
                     static LONG s_stale_gen = 0, s_stale_3d = 0;
+                    UINT32 gen = de->gen;
                     InterlockedIncrement(&dev->stale_gen_stat);
                     if (sh->immutable_views)
                     {
-                        UINT32 gen = de->gen;
                         if (xs_desc_stale_log_frame(dev->dbg_present_count))
                             WARN("STALE_VIEW f=%I64u dst=%u[%u] src=%u[%u] tok_gen=%u cur_gen=%u kind=%u res=%p(%I64ux%u fmt=%u va=%#I64x) had=%u/%u[%u]g%u\n",
                                     dev->dbg_present_count, dst_heap->heap_id, idx, src_hid, src_idx, src_gen, se_gen,
@@ -3017,24 +3046,27 @@ static void xs_desc_sync_slot_at_locked(struct xs_device *dev, struct xs_desc_he
                                     se->res ? se->res->desc.Height : 0u, se->res ? (UINT)se->res->desc.Format : 0u,
                                     se->res ? se->res->xbox_va : 0ull, (UINT)de->kind, de->mirrored_src_heap_id,
                                     de->mirrored_src_idx, de->mirrored_src_gen);
-                        hdst.ptr = dst_heap->host_cpu_start.ptr + (SIZE_T)host_idx * dst_heap->host_inc;
-                        ID3D12Device2_CreateConstantBufferView(dev->host_dev, NULL, hdst);
-                        memset(de, 0, sizeof(*de));
-                        de->gen = gen;
-                        de->mirrored_src_heap_id = src_hid;
-                        de->mirrored_src_idx = src_idx;
-                        de->mirrored_src_gen = src_gen;
-                        de->staged_host_idx = host_idx;
-                        de->staged_pool_gen = cur_pool_gen;
-                        xs_desc_set_slot_meta(dst_heap, idx, host_idx, 0, 0);
-                        return;
                     }
-                    if (InterlockedIncrement(&s_stale_gen) <= 10 || xs_desc_stale_log_frame(dev->dbg_present_count)
+                    else if (InterlockedIncrement(&s_stale_gen) <= 10 || xs_desc_stale_log_frame(dev->dbg_present_count)
                             || (dev->dbg_present_count >= 700 && InterlockedIncrement(&s_stale_3d) <= 25))
+                    {
                         WARN("STALE_SRC_GEN f=%I64u dst=%u[%u] src=%u[%u](det=%u) tok_gen=%u cur_gen=%u kind=%u res=%p(%I64ux%u)\n",
                                 dev->dbg_present_count, dst_heap->heap_id, idx, src_hid, src_idx,
                                 sh->is_detached ? 1u : 0u, src_gen, se_gen, (UINT)se->kind,
                                 se->res, se->res ? se->res->desc.Width : 0ull, se->res ? se->res->desc.Height : 0u);
+                    }
+                    hdst.ptr = dst_heap->host_cpu_start.ptr + (SIZE_T)host_idx * dst_heap->host_inc;
+                    if (dst_heap->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                        ID3D12Device2_CreateConstantBufferView(dev->host_dev, NULL, hdst);
+                    memset(de, 0, sizeof(*de));
+                    de->gen = gen;
+                    de->mirrored_src_heap_id = src_hid;
+                    de->mirrored_src_idx = src_idx;
+                    de->mirrored_src_gen = src_gen;
+                    de->staged_host_idx = host_idx;
+                    de->staged_pool_gen = cur_pool_gen;
+                    xs_desc_set_slot_meta(dst_heap, idx, host_idx, 0, 0);
+                    return;
                 }
                 hdst.ptr = dst_heap->host_cpu_start.ptr + (SIZE_T)host_idx * dst_heap->host_inc;
                 if (se->kind == XS_DESC_CBV && se->gpu_va && se->size_bytes)

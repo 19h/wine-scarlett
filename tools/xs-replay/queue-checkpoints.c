@@ -20,6 +20,9 @@ static PFN_vkEnumerateDeviceExtensionProperties enumerate_extensions;
 static PFN_vkGetPhysicalDeviceQueueFamilyProperties get_families;
 static PFN_vkGetDeviceQueue get_queue;
 static PFN_vkQueueSubmit submit;
+static PFN_vkWaitSemaphoresKHR wait_semaphores;
+static LONG fail_wait;
+static BOOL wait_loss;
 static PFN_vkQueueWaitIdle wait_idle;
 static PFN_vkGetPhysicalDeviceProperties get_properties;
 static uintptr_t markers[12];
@@ -137,9 +140,27 @@ static VkResult WINAPI queue_idle(VkQueue queue)
     return queue == (VkQueue)&second_queue ? VK_SUCCESS : wait_idle(queue);
 }
 
+static VkResult WINAPI wait_timeline(VkDevice device, const VkSemaphoreWaitInfoKHR *info, uint64_t timeout)
+{
+    VkResult vr = wait_semaphores(device, info, timeout);
+
+    /* Finish the real software work, then fail only the worker's observation. */
+    if (vr == VK_SUCCESS && InterlockedExchange(&fail_wait, 0))
+    {
+        ++faults;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    return vr;
+}
+
 static PFN_vkVoidFunction WINAPI device_proc(VkDevice device, const char *name)
 {
     PFN_vkVoidFunction orig = get_device_proc(device, name);
+    if (wait_loss && orig && (!strcmp(name, "vkWaitSemaphoresKHR") || !strcmp(name, "vkWaitSemaphores")))
+    {
+        wait_semaphores = (void *)orig;
+        return (PFN_vkVoidFunction)wait_timeline;
+    }
     if (!strcmp(name, "vkCmdDispatch")) { dispatch = (void *)orig; return (PFN_vkVoidFunction)record_dispatch; }
     if (!strcmp(name, "vkCmdDispatchIndirect"))
     {
@@ -198,8 +219,8 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
     ID3D12Resource *arguments = NULL;
     ID3D12CommandQueue *queue;
     ID3D12Device *device;
-    ID3D12Fence *fence;
-    HANDLE event;
+    ID3D12Fence *fence, *idle;
+    HANDLE event, idle_event;
 
     fail_submit = FALSE;
     marker_count = queries = queried_queues = faults = errors = extension_requests = 0;
@@ -296,14 +317,41 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
     }
     else if (enabled)
         CHECK(markers[0] && markers[0] != markers[2] && markers[1] == markers[0]+1 && markers[3] == markers[2]+1);
-    fail_submit = TRUE;
-    ID3D12CommandQueue_ExecuteCommandLists(queue, 1, lists);
-    ID3D12CommandQueue_ExecuteCommandLists(queue, 1, lists);
-    fail_submit = FALSE;
+    /* A failed execute has no attached signal. Waiters, including those on
+     * other fences, must still see removal without another submission. */
+    CHECK(ID3D12Device_GetDeviceRemovedReason(device) == S_OK);
+    CHECK(SUCCEEDED(ID3D12Device_CreateFence(device, 0, 0, &IID_ID3D12Fence, (void **)&idle)));
+    CHECK((idle_event = CreateEventW(NULL, FALSE, FALSE, NULL)));
+    CHECK(SUCCEEDED(ID3D12Fence_SetEventOnCompletion(fence, 2, event)));
+    CHECK(SUCCEEDED(ID3D12Fence_SetEventOnCompletion(idle, UINT64_MAX, idle_event)));
+    CHECK(WaitForSingleObject(event, 0) == WAIT_TIMEOUT);
+    CHECK(WaitForSingleObject(idle_event, 0) == WAIT_TIMEOUT);
+    if (wait_loss)
+    {
+        CHECK(wait_semaphores);
+        InterlockedExchange(&fail_wait, 1);
+        CHECK(SUCCEEDED(ID3D12CommandQueue_Signal(queue, fence, 2)));
+    }
+    else
+    {
+        fail_submit = TRUE;
+        ID3D12CommandQueue_ExecuteCommandLists(queue, 1, lists);
+        ID3D12CommandQueue_ExecuteCommandLists(queue, 1, lists);
+        fail_submit = FALSE;
+    }
+    CHECK(WaitForSingleObject(event, 1000) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(idle_event, 1000) == WAIT_OBJECT_0);
     printf("extra=%d requested=%u markers=%u faults=%u queries=%u errors=%u\n",
             extra_queue, extension_requests, marker_count, faults, queries, errors);
-    CHECK(faults == 2 && queries == (enabled || operations ? 1 + extra_queue : 0) && !errors);
+    CHECK(faults == (wait_loss ? 1 : 2) && queries == (enabled || operations ? 1 + extra_queue : 0) && !errors);
     CHECK(queried_queues == (enabled || operations ? (extra_queue ? 3 : 1) : 0));
+    CHECK(ID3D12Device_GetDeviceRemovedReason(device) == DXGI_ERROR_DEVICE_REMOVED);
+    CHECK(ID3D12Fence_GetCompletedValue(fence) == UINT64_MAX);
+    CHECK(ID3D12Fence_GetCompletedValue(idle) == UINT64_MAX);
+    CHECK(SUCCEEDED(ID3D12Fence_SetEventOnCompletion(idle, 1, idle_event)));
+    CHECK(WaitForSingleObject(idle_event, 0) == WAIT_OBJECT_0);
+    ID3D12Fence_Release(idle);
+    CloseHandle(idle_event);
     CloseHandle(event);
     ID3D12Fence_Release(fence);
     ID3D12GraphicsCommandList_Release(list);
@@ -325,7 +373,8 @@ int main(int argc, char **argv)
     evict = argc == 2 && !strcmp(argv[1], "--evict");
     work = evict || (argc == 2 && !strcmp(argv[1], "--work"));
     enabled = wrap || work || (argc == 2 && !strcmp(argv[1], "--enabled"));
-    CHECK(argc == 1 || enabled || operations || unsupported);
+    wait_loss = argc == 2 && !strcmp(argv[1], "--wait-loss");
+    CHECK(argc == 1 || enabled || operations || unsupported || wait_loss);
 
     CHECK((backend = LoadLibraryA("wined3d.dll")) && (vulkan = LoadLibraryA("vulkan-1.dll")));
     CHECK((create = (void *)GetProcAddress(backend, "vkd3d_create_device")));

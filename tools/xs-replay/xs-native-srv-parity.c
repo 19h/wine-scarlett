@@ -817,6 +817,151 @@ static int read_mirror_ranges(HMODULE dll, struct xs_cmd_list *list, const struc
     return 0;
 }
 
+/* Stop a live descriptor refresh in its completed-epoch query, after
+ * lookup and comparison but before it reacquires the publication lock.
+ * A second, idle queue supplies the timing probe, never the GPU wait. */
+struct mirror_gate
+{
+    ID3D12Fence iface;
+    HANDLE entered, resume;
+    struct xs_desc_heap *heap;
+    DWORD worker;
+    LONG samples;
+    BOOL timed_out;
+};
+
+static UINT64 WINAPI mirror_completed(ID3D12Fence *iface)
+{
+    struct mirror_gate *gate = CONTAINING_RECORD(iface, struct mirror_gate, iface);
+
+    if (GetCurrentThreadId() == gate->worker && InterlockedIncrement(&gate->samples) == 1)
+    {
+        SetEvent(gate->entered);
+        gate->timed_out = WaitForSingleObject(gate->resume, 5000) != WAIT_OBJECT_0;
+    }
+    return 1;
+}
+
+static DWORD WINAPI copy_mirror_descriptor(void *arg)
+{
+    struct mirror_gate *gate = arg;
+    struct xs_desc_heap *heap = gate->heap;
+    D3D12_CPU_DESCRIPTOR_HANDLE src = {(SIZE_T)heap->shadow_cpu}, dst = {src.ptr + 2 * heap->xbox_inc};
+
+    gate->worker = GetCurrentThreadId();
+    METHOD(heap->dev, 24, copy_fn)(heap->dev, 2, dst, src, heap->desc.Type);
+    return 0;
+}
+
+static int check_mirror_handoff(HMODULE dll, struct xs_cmd_list *list, struct xs_desc_heap *heap,
+        D3D12_GPU_DESCRIPTOR_HANDLE table, UINT32 bytes)
+{
+    static const ID3D12FenceVtbl probe_vtbl = {.GetCompletedValue = mirror_completed};
+    const D3D12_COMMAND_QUEUE_DESC queue_desc = {D3D12_COMMAND_LIST_TYPE_DIRECT};
+    const D3D12_DESCRIPTOR_HEAP_DESC cpu = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4};
+    const D3D12_HEAP_PROPERTIES props = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
+    const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = sizeof(UINT32),
+            .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+            .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    const UINT32 first = 0x11223344, next = 0x55667788;
+    struct mirror_gate gate = {.iface.lpVtbl = &probe_vtbl};
+    struct xs_device *device = list->dev;
+    struct xs_cmd_queue *queue, *idle;
+    ID3D12Fence *fence, *block, *saved;
+    struct xs_stage_ent *slot;
+    ID3D12Resource *readback;
+    HANDLE done, thread;
+    DWORD stopped, joined;
+    UINT32 *data, *mapped, held, after;
+    UINT64 off, prior, submitted, completed;
+    HRESULT wait_hr = E_FAIL;
+
+    EXPECT((done = CreateEventW(NULL, FALSE, FALSE, NULL)));
+    EXPECT((gate.entered = CreateEventW(NULL, FALSE, FALSE, NULL)));
+    EXPECT((gate.resume = CreateEventW(NULL, FALSE, FALSE, NULL)));
+    CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
+    CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&idle));
+    CHECK(METHOD(device, 14, heap_fn)(device, &cpu, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&gate.heap));
+    CHECK(METHOD(device, 36, fence_fn)(device, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
+    CHECK(ID3D12Device2_CreateFence(device->host_dev, 0, 0, GUID_EXPORT(IID_ID3D12Fence), (void **)&block));
+    CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &props, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+            NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&readback));
+    EXPECT((data = VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    *data = first;
+    write_srv(heap, 0, (UINT_PTR)data, bytes);
+    bind_and_consume(list, 0, table);
+    EXPECT(list->sref_count == 1 && list->sref[0].key_va == (UINT_PTR)data);
+    off = heap->entries[0].staged_host_va - device->transient_gpu_va;
+    EXPECT(off < device->transient_size && off == list->sref[0].ring_off);
+    ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, 0, device->transient_buf, off, sizeof(UINT32));
+    CHECK(METHOD(list, 9, close_fn)(list));
+    if (submit_descriptor_list(queue, list, fence, done, 1)) return 2;
+    CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&mapped));
+    EXPECT(*mapped == first);
+    *mapped = 0; /* A missed second execution must not pass on old readback data. */
+    ID3D12Resource_Unmap(readback, 0, NULL);
+    slot = device->stage_ents + list->sref[0].ent;
+    prior = slot->sync_epoch;
+    EXPECT(prior && prior <= ID3D12Fence_GetCompletedValue(queue->epoch_fence));
+    EXPECT(idle != queue && !idle->epoch_last);
+    /* Copy on a separate CPU heap so the handoff can use the list's
+     * shader-visible heap independently of the refresh being tested. */
+    write_srv(gate.heap, 0, (UINT_PTR)data, bytes);
+    *data = next;
+    AcquireSRWLockExclusive(&device->epoch_queues_lock);
+    saved = idle->epoch_fence;
+    idle->epoch_fence = &gate.iface;
+    idle->epoch_last = 1;
+    ReleaseSRWLockExclusive(&device->epoch_queues_lock);
+    thread = CreateThread(NULL, 0, copy_mirror_descriptor, &gate, 0, NULL);
+    stopped = thread ? WaitForSingleObject(gate.entered, 5000) : WAIT_FAILED;
+    if (stopped == WAIT_OBJECT_0)
+    {
+        /* Reserve the same, unchanged bytes for another real submission.
+         * Its GPU read cannot execute until the CPU refresh has returned. */
+        *data = first;
+        wait_hr = ID3D12CommandQueue_Wait(queue->host_queue, block, 1);
+        if (SUCCEEDED(wait_hr)) METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
+        *data = next;
+    }
+    submitted = queue->epoch_last;
+    SetEvent(gate.resume);
+    joined = thread ? WaitForSingleObject(thread, 5000) : WAIT_FAILED;
+    completed = ID3D12Fence_GetCompletedValue(queue->epoch_fence);
+    CHECK(ID3D12Fence_Signal(block, 1));
+    AcquireSRWLockExclusive(&device->epoch_queues_lock);
+    idle->epoch_fence = saved;
+    idle->epoch_last = 0;
+    ReleaseSRWLockExclusive(&device->epoch_queues_lock);
+    EXPECT(stopped == WAIT_OBJECT_0 && joined == WAIT_OBJECT_0 && !gate.timed_out);
+    CHECK(wait_hr);
+    EXPECT(submitted > prior && completed < submitted && slot->sync_epoch > prior);
+    CHECK(METHOD(queue, 16, signal_fn)(queue, fence, 2));
+    CHECK(ID3D12Fence_SetEventOnCompletion(fence, 2, done));
+    EXPECT(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
+    CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&mapped));
+    held = *mapped;
+    ID3D12Resource_Unmap(readback, 0, NULL);
+    if (submit_descriptor_list(queue, list, fence, done, 3)) return 2;
+    CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&mapped));
+    after = *mapped;
+    ID3D12Resource_Unmap(readback, 0, NULL);
+    printf("Handoff of %u bytes returned %#x before the update and %#x after it.\n", bytes, held, after);
+    EXPECT(held == first && after == next);
+    CloseHandle(thread);
+    CloseHandle(gate.resume);
+    CloseHandle(gate.entered);
+    CloseHandle(done);
+    ID3D12Resource_Release(readback);
+    ID3D12Fence_Release(block);
+    ID3D12Fence_Release(fence);
+    IUnknown_Release((IUnknown *)gate.heap);
+    IUnknown_Release((IUnknown *)idle);
+    IUnknown_Release((IUnknown *)queue);
+    VirtualFree(data, 0, MEM_RELEASE);
+    return 0;
+}
+
 static int check_mirror_density(HMODULE dll, struct xs_cmd_list *list, struct xs_desc_heap *heap,
         D3D12_GPU_DESCRIPTOR_HANDLE table)
 {
@@ -1397,6 +1542,8 @@ int main(int argc, char **argv)
     const bool snapshot_fence = argc == 2 && !strcmp(argv[1], "--snapshot-fence");
     const bool mirror_spills = argc == 2 && !strcmp(argv[1], "--mirror-spills");
     const bool mirror_density = argc == 2 && !strcmp(argv[1], "--mirror-density");
+    const UINT32 handoff = argc == 2 && !strcmp(argv[1], "--mirror-handoff") ? 256
+            : argc == 2 && !strcmp(argv[1], "--mirror-handoff-large") ? 5 * (1u << 19) : 0;
     const bool snapshots = snapshot_fence || (argc == 2 && !strcmp(argv[1], "--snapshot-pressure"));
     const bool live_contended = argc == 2 && !strcmp(argv[1], "--contended-live");
     const bool mirror_contended = argc == 2 && !strcmp(argv[1], "--contended-mirrors");
@@ -1492,7 +1639,7 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "--read-layout-pair")) return read_layout_pair(false);
     if (argc == 2 && !strcmp(argv[1], "--read-layout-write-timing")) return read_layout_pair(true);
     EXPECT((argc == 1 || scratch || benchmark || contended || paged || layout_boundary || sparse_tables
-            || submit_layout || snapshots || mirror_spills || mirror_density || root_range)
+            || submit_layout || snapshots || mirror_spills || mirror_density || handoff || root_range)
             && dll && QueryPerformanceFrequency(&frequency));
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
@@ -1516,6 +1663,7 @@ int main(int argc, char **argv)
     table.ptr = (UINT_PTR)(heap->shadow_cpu + (SIZE_T)base * heap->xbox_inc);
     next_table.ptr = table.ptr + slots * heap->xbox_inc;
 
+    if (handoff) return check_mirror_handoff(dll, list, heap, table, handoff);
     if (mirror_density) return check_mirror_density(dll, list, heap, table);
 
     if (submit_layout)

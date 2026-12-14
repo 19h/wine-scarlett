@@ -2453,6 +2453,7 @@ struct xs_stage_view
     const BYTE *src;
     UINT64      ring_off, h_lo, h_hi, sync_epoch;
     UINT32      size, avail, q_gen, ent, hashed, content_generation;
+    LONG        sync_serial;
     struct gameos_read_epoch read_epoch;
     UINT64      readable;
 };
@@ -2465,6 +2466,7 @@ static inline void xs_stage_view_locked(const struct xs_stage_ent *s, UINT32 e, 
     v->h_lo = s->h_lo;
     v->h_hi = s->h_hi;
     v->sync_epoch = s->sync_epoch;
+    v->sync_serial = s->sync_serial;
     v->size = s->size;
     v->avail = s->avail;
     v->q_gen = s->q_gen;
@@ -2500,7 +2502,11 @@ static bool xs_stage_publish_locked(struct xs_device *dev, const struct xs_stage
         ++stats->same; /* another thread already published these bytes */
     else
     {
-        bool in_flight = v->sync_epoch > safe_epoch;
+        /* A list captures the previous reader's epoch just before reserving
+         * its own. Another handoff can reserve the slot while we compare
+         * unlocked, even if it did not change the bytes or the hash. */
+        bool in_flight = v->sync_epoch > safe_epoch
+                || (s->sync_serial != v->sync_serial && s->sync_epoch > safe_epoch);
         bool defer_gpu = in_flight || (dev->stage_gpu_copy_batch && s->gpu_copy_batch == dev->stage_gpu_copy_batch);
 
         stats->pending += in_flight;

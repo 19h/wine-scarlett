@@ -6976,7 +6976,7 @@ struct xs_uav_full_scan_job
     struct xs_resource *res;
     bool *dirty;
     const struct gameos_read_epoch *epoch;
-    UINT32 epoch_count;
+    UINT32 epoch_count, tile_count;
     struct xs_uav_full_scan_extent extents[16];
     UINT32 extent_count;
     bool comparable;
@@ -7045,7 +7045,7 @@ struct xs_ww_copy_job
 struct xs_ww_diff_ctx
 {
     struct xs_ww_diff_slice *slices;
-    const struct xs_uav_full_scan_job *full_scans;
+    struct xs_uav_full_scan_job *full_scans;
     UINT32 slice_count;
     UINT32 slice_cap;
     struct xs_ww_copy_job *copy_jobs;
@@ -7767,7 +7767,7 @@ static bool xs_ww_run_and_flush_par_slices(struct xs_device *dev, struct xs_uplo
     UINT32 s;
 
     if (!wctx || !wctx->slice_count) return false;
-    if (total_slice_bytes >= (64u << 10) && wctx->slice_count >= 2u)
+    if (wctx->full_scans || (total_slice_bytes >= (64u << 10) && wctx->slice_count >= 2u))
     {
         UINT32 workers = min(XS_WW_DIFF_MAX_WORKERS,
                 min(wctx->slice_count, max(2u, (UINT32)(total_slice_bytes / (64u << 10)))));
@@ -7798,7 +7798,7 @@ static bool xs_ww_run_and_flush_par_slices(struct xs_device *dev, struct xs_uplo
 
             if (wctx->full_scans && (!s || wctx->slices[s - 1].buf_idx != sl->buf_idx))
             {
-                const struct xs_uav_full_scan_job *job = &wctx->full_scans[sl->buf_idx];
+                struct xs_uav_full_scan_job *job = &wctx->full_scans[sl->buf_idx];
                 bool retry = !job->epoch_count;
                 UINT32 e, end = s;
 
@@ -7809,8 +7809,14 @@ static bool xs_ww_run_and_flush_par_slices(struct xs_device *dev, struct xs_uplo
                 }
                 for (e = 0; !retry && e < job->epoch_count; ++e)
                     retry = !xs_read_epoch_current(&job->epoch[e]);
+                for (e = 0; !retry && e < job->tile_count; ++e)
+                {
+                    const struct xs_uav_tile *tile = res->uav_tiles + e;
+                    if (tile->confirmed && !xs_read_epoch_current(&tile->epoch)) retry = true;
+                }
                 if (retry)
                 {
+                    job->tile_count = 0;
                     xs_uav_full_scan_buf(dev, upload, res, dirty, gpu_work);
                     s = end;
                     continue;
@@ -7859,6 +7865,7 @@ static bool xs_ww_run_and_flush_par_slices(struct xs_device *dev, struct xs_uplo
                 if (!host_cl) host_cl = upload->list ? upload->list : xs_get_upload_list(upload);
                 if (!host_cl || !(chunk = xs_reserve_upload(dev, grp_bytes, 16, &aligned)))
                 {
+                    if (wctx->full_scans) wctx->full_scans[sl->buf_idx].tile_count = 0;
                     /* Roll back shadow mismatch markers so the next pass re-uploads cleanly. */
                     for (k = s; k < grp_end; ++k)
                     {
@@ -7871,6 +7878,7 @@ static bool xs_ww_run_and_flush_par_slices(struct xs_device *dev, struct xs_uplo
                         {
                             const struct xs_uav_upload_run *rn = &wk->runs[ksl->run_first + r];
                             UINT64 off;
+                            xs_uav_invalidate_tiles(res, rn->start, rn->size);
                             for (off = 0; off < rn->size; off += 64)
                                 res->uav_buf_shadow[rn->start + off] ^= 0xffu;
                             if (rn->size > 1)
@@ -7954,6 +7962,45 @@ static bool xs_ww_run_and_flush_par_slices(struct xs_device *dev, struct xs_uplo
     return false;
 }
 
+/* A storage notification is not a bound on the writes. Reuse an equal
+ * portion of the shadow only while every physical alias stays protected.
+ * Peek before the comparison, never consuming the ordinary write watch
+ * or arming new protections on buffers the guest may be filling. */
+static void xs_uav_peek_tiles(struct xs_uav_full_scan_job *job, xs_direct_graphics_call call)
+{
+    struct gameos_watch_range ranges[128];
+    struct gameos_read_epoch epochs[ARRAY_SIZE(ranges)];
+    UINT32 i = 0, j, count, indices[ARRAY_SIZE(ranges)];
+    struct xs_resource *res = job->res;
+    UINT64 width = res->desc.Width;
+    UINT32 tiles = (width + 65535) >> 16;
+
+    if (!res->uav_watch_active || width < 65536 || (width & 63)) return;
+    if (!res->uav_tiles && !(res->uav_tiles = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+            tiles * sizeof(*res->uav_tiles)))) return;
+    job->tile_count = tiles;
+    while (i < tiles)
+    {
+        count = 0;
+        for (; i < tiles && count < ARRAY_SIZE(ranges); ++i)
+        {
+            struct xs_uav_tile *tile = &res->uav_tiles[i];
+            UINT64 offset = (UINT64)i << 16;
+
+            if (tile->confirmed && xs_read_epoch_current(&tile->epoch)) continue;
+            tile->confirmed = false;
+            tile->epoch.sequence = 0;
+            ranges[count] = (struct gameos_watch_range){(UINT_PTR)res->cpu_ptr + offset,
+                    min(65536ull, width - offset)};
+            indices[count++] = i;
+        }
+        if (!count || call(GAMEOS_PEEK_PHYSICAL_MIRRORS, ranges, count * sizeof(*ranges),
+                epochs, count * sizeof(*epochs))) continue;
+        for (j = 0; j < count; ++j)
+            res->uav_tiles[indices[j]].epoch = epochs[j];
+    }
+}
+
 /* Split large resources before asking for read epochs. A 2 MiB piece
  * touches at most two adjacent NTDLL layout regions even when unaligned.
  * The query covers the whole piece, including any inaccessible holes. */
@@ -7993,6 +8040,7 @@ static bool xs_ww_snapshot_full_scans(struct xs_device *dev, struct xs_upload_re
         UINT32 first = n, begin = q;
         bool valid = true;
 
+        xs_uav_peek_tiles(job, call);
         while (offset < res->desc.Width)
         {
             UINT64 end = offset + ranges[q].size;
@@ -8015,6 +8063,8 @@ static bool xs_ww_snapshot_full_scans(struct xs_device *dev, struct xs_upload_re
                 if (next <= offset) { valid = false; break; }
                 if (!readable)
                 {
+                    /* A tile intersecting a hole has not been compared in full. */
+                    if (job->tile_count) xs_uav_invalidate_tiles(job->res, offset, next - offset);
                     offset = next;
                     continue;
                 }
@@ -8024,6 +8074,19 @@ static bool xs_ww_snapshot_full_scans(struct xs_device *dev, struct xs_upload_re
                 while (offset < next)
                 {
                     UINT64 stop = offset + min(next - offset, (UINT64)XS_FULL_SCAN_TASK_CHUNK);
+                    if (job->tile_count)
+                    {
+                        UINT64 p = (offset | 65535ull) + 1;
+                        UINT64 tile_end = min(p, res->desc.Width);
+
+                        if (!(offset & 65535) && tile_end <= next && res->uav_tiles[offset >> 16].confirmed)
+                        {
+                            offset = tile_end;
+                            continue;
+                        }
+                        for (; p < stop; p += 65536)
+                            if (res->uav_tiles[p >> 16].confirmed) { stop = p; break; }
+                    }
                     if (n == max_slices) return false;
                     ctx->slices[n++] = (struct xs_ww_diff_slice){.res = job->res, .buf_idx = i,
                             .start = offset, .end = stop};
@@ -8044,7 +8107,6 @@ static bool xs_ww_snapshot_full_scans(struct xs_device *dev, struct xs_upload_re
             ctx->slices[n++] = (struct xs_ww_diff_slice){.res = job->res, .buf_idx = i};
         }
     }
-    if (bytes < (64u << 10) || n < 2) return false;
 
     /* Only the upload owner uses this context. Join shadow and WC writes
      * before the ordinary write-watch pass can reuse the same storage. */
@@ -8052,6 +8114,20 @@ static bool xs_ww_snapshot_full_scans(struct xs_device *dev, struct xs_upload_re
     ctx->full_scans = batch->jobs;
     xs_ww_run_and_flush_par_slices(dev, upload, ctx, bytes, NULL, gpu_work, false);
     ctx->full_scans = NULL;
+
+    /* All snapshots and shadow copies have joined. A retry or failed
+     * reservation cancels certification for the entire resource. */
+    for (i = 0; i < batch->count; ++i)
+    {
+        const struct xs_uav_full_scan_job *job = &batch->jobs[i];
+        UINT32 t;
+
+        for (t = 0; t < job->tile_count; ++t)
+        {
+            struct xs_uav_tile *tile = job->res->uav_tiles + t;
+            tile->confirmed = xs_read_epoch_current(&tile->epoch);
+        }
+    }
     return true;
 }
 #endif
@@ -12905,6 +12981,7 @@ static void xs_resource_free_body(struct xs_resource *r, bool release_dev, bool 
             if (pXMemFree) pXMemFree(r->xmem_committed_ptr, 0x00808000ull);
         }
     }
+    if (r->uav_tiles) HeapFree(GetProcessHeap(), 0, r->uav_tiles);
     if (r->uav_buf_shadow)
     {
         if (r->uav_shadow_on_heap)

@@ -69,6 +69,13 @@ static UINT xs_cl_guest_table_index(const struct xs_cmd_list *cl, const struct x
     return UINT_MAX;
 }
 
+/* Caller serializes the shadow with upload_lock. */
+static void xs_replace_uav_shadow(struct xs_resource *res, UINT64 offset, const void *data, SIZE_T size)
+{
+    xs_uav_invalidate_tiles(res, offset, size);
+    memcpy(res->uav_buf_shadow + offset, data, size);
+}
+
 /* Write bytes to the host buffer in stream order. update_shadow: the title memory already holds the same bytes (a
  * fill or memory copy writes both at record time), so the upload diff must not see them as a CPU change. A label
  * reaches title memory only when the list completes; its shadow follows then (xs_apply_va_write), because a shadow
@@ -81,7 +88,11 @@ static void cl_sync_gpu_buf_write(struct xs_cmd_list *cl, struct xs_resource *re
             || !size_bytes || off + size_bytes > res->desc.Width)
         return;
     if (update_shadow && res->uav_buf_shadow && off + size_bytes <= res->desc.Width)
-        memcpy(res->uav_buf_shadow + off, data, (SIZE_T)size_bytes);
+    {
+        EnterCriticalSection(&cl->dev->upload_lock);
+        xs_replace_uav_shadow(res, off, data, (SIZE_T)size_bytes);
+        LeaveCriticalSection(&cl->dev->upload_lock);
+    }
     if (size_bytes <= 16ull * 1024 * 1024)
     {
         UINT offset;
@@ -109,7 +120,7 @@ void xs_apply_va_write(struct xs_device *dev, UINT64 va, UINT64 val, UINT32 size
         if (res->mapped_upload_ptr && off + size <= res->desc.Width)
             memcpy((BYTE *)res->mapped_upload_ptr + off, &val, size);
         else if (sync_shadow)
-            memcpy(res->uav_buf_shadow + off, &val, size);
+            xs_replace_uav_shadow(res, off, &val, size);
         if (sync_shadow) LeaveCriticalSection(&dev->upload_lock);
         xs_resource_mark_cpu_dirty(res);
     }
@@ -502,6 +513,7 @@ bool xs_host_list_prepare_clears(struct xs_host_list *recording, struct xs_uploa
                             }
                             __ENDTRY
                         }
+                        xs_uav_invalidate_tiles(xr, off, len);
                         memset(xr->uav_buf_shadow + off, 0, (SIZE_T)len);
                     }
                 }
@@ -4325,6 +4337,7 @@ static void xs_apply_buffer_readback_bytes(struct xs_device *dev, UINT64 title_v
         BYTE *shd = res->uav_buf_shadow + off;
         UINT32 i = 0;
         EnterCriticalSection(&dev->upload_lock);
+        xs_uav_invalidate_tiles(res, off, bytes);
         for (; i + 4u <= bytes; i += 4u)
         {
             UINT32 c, s, g;
@@ -4351,7 +4364,7 @@ static void xs_apply_buffer_readback_bytes(struct xs_device *dev, UINT64 title_v
             memcpy((BYTE *)res->mapped_upload_ptr + off, src_bytes, bytes);
         if (sync_shadow)
         {
-            memcpy(res->uav_buf_shadow + off, src_bytes, bytes);
+            xs_replace_uav_shadow(res, off, src_bytes, bytes);
             LeaveCriticalSection(&dev->upload_lock);
         }
     }
@@ -8029,7 +8042,7 @@ static void WINAPI xs_cl_CopyMemoryToMemoryX(struct xs_cmd_list *cl, D3D12_GPU_V
             memcpy((BYTE *)dst_r->cpu_ptr + dst_off, cpu_src, (SIZE_T)size_bytes);
             if (sync_shadow)
             {
-                memcpy(dst_r->uav_buf_shadow + dst_off, cpu_src, (SIZE_T)size_bytes);
+                xs_replace_uav_shadow(dst_r, dst_off, cpu_src, (SIZE_T)size_bytes);
                 LeaveCriticalSection(&cl->dev->upload_lock);
             }
             if (!src_r && dst_r->host_res && dst_r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
@@ -8071,7 +8084,7 @@ static void WINAPI xs_cl_FillMemoryWith32BitValueX(struct xs_cmd_list *cl, D3D12
         {
             if (sync_shadow)
             {
-                memcpy(dst_r->uav_buf_shadow + off, p, (SIZE_T)size_bytes);
+                xs_replace_uav_shadow(dst_r, off, p, (SIZE_T)size_bytes);
                 LeaveCriticalSection(&cl->dev->upload_lock);
             }
             cl_sync_gpu_buf_write(cl, dst_r, off, p, size_bytes, false);
@@ -8103,7 +8116,7 @@ static void WINAPI xs_cl_FillMemoryWith64BitValueX(struct xs_cmd_list *cl, D3D12
         {
             if (sync_shadow)
             {
-                memcpy(dst_r->uav_buf_shadow + off, p, (SIZE_T)size_bytes);
+                xs_replace_uav_shadow(dst_r, off, p, (SIZE_T)size_bytes);
                 LeaveCriticalSection(&cl->dev->upload_lock);
             }
             cl_sync_gpu_buf_write(cl, dst_r, off, p, size_bytes, false);
@@ -8141,7 +8154,7 @@ static void WINAPI xs_cl_FillMemoryWith128BitValueX(struct xs_cmd_list *cl, D3D1
         {
             if (sync_shadow)
             {
-                memcpy(dst_r->uav_buf_shadow + off, p, (SIZE_T)size_bytes);
+                xs_replace_uav_shadow(dst_r, off, p, (SIZE_T)size_bytes);
                 LeaveCriticalSection(&cl->dev->upload_lock);
             }
             cl_sync_gpu_buf_write(cl, dst_r, off, p, size_bytes, false);

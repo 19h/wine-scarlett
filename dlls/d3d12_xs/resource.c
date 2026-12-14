@@ -10323,7 +10323,14 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
         }
 #endif
         watch_intervals = iv_index;
-        if (use_pre) xs_ww_collect_free(&pre);
+        if (use_pre)
+        {
+            /* Enroll only after the last parallel walk. The next collection
+             * still has to observe clean pages under protection. */
+            if (pre.n && pre.n <= 1000000)
+                query_ranges(GAMEOS_PRIME_WATCH_SPANS, pre.iv, pre.n * sizeof(*pre.iv), NULL, 0);
+            xs_ww_collect_free(&pre);
+        }
         if (have_stage_watch && stage_watch) xs_stage_add_sync_stats(dev, &stage_watch->stats);
         if (profile == 2)
         {

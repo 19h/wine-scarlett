@@ -10160,6 +10160,166 @@ static void gameos_probe_watches( const struct gameos_watch_batch *batch,
 #endif
 }
 
+/* A range may bypass the PTE walk only after a normal clean query made
+ * with every physical tile already protected. The ordinary view check
+ * still runs. Every write, alias change or remap invalidates the old
+ * generation before writable access resumes. Rearming assigns a strictly
+ * newer serial, including when exactly the same PFN returns at this VA. */
+struct watch_span
+{
+    UINT64 start, end, through;
+    UINT32 busy, last_use, clean, cooldown, count;
+    UINT32 *frames;
+};
+
+#define SPAN_WAYS 4
+static struct watch_span short_spans[16384], medium_spans[2048], long_spans[128];
+static UINT32 short_frames[16384][32], medium_frames[2048][256], long_frames[128][4096];
+static UINT32 span_pass;
+static UINT64 *mirror_frame_locked( UINT_PTR addr, unsigned int *budget );
+
+static inline void release_watch_span( struct watch_span *span )
+{
+    __atomic_store_n( &span->busy, 0, __ATOMIC_RELEASE );
+}
+
+/* Slots are bounded, process-owned, and claimed until the query completes.
+ * Contention and table limits always fall back to the original collector. */
+static struct watch_span *claim_watch_span( const struct gameos_watch_interval *iv, BOOL find_only )
+{
+    UINT64 hash = ((iv->start >> 12) * 0x9e3779b97f4a7c15ull) ^ ((iv->end >> 12) * 0xbf58476d1ce4e5b9ull);
+    UINT64 n = ((iv->end - 1) >> 16) - (iv->start >> 16) + 1;
+    struct watch_span *table, *slot = NULL;
+    UINT32 i, first, size, best = ~0u, pass = __atomic_load_n( &span_pass, __ATOMIC_RELAXED );
+
+    if (n <= ARRAY_SIZE(short_frames[0]))
+    {
+        table = short_spans;
+        size = ARRAY_SIZE(short_spans);
+    }
+    else if (n <= ARRAY_SIZE(medium_frames[0]))
+    {
+        table = medium_spans;
+        size = ARRAY_SIZE(medium_spans);
+    }
+    else if (n <= ARRAY_SIZE(long_frames[0]))
+    {
+        table = long_spans;
+        size = ARRAY_SIZE(long_spans);
+    }
+    else return NULL;
+
+    first = ((hash ^ (hash >> 32)) % (size / SPAN_WAYS)) * SPAN_WAYS;
+    for (i = first; i < first + SPAN_WAYS; ++i)
+    {
+        struct watch_span *s = &table[i];
+        unsigned int rank;
+
+        if (__atomic_exchange_n( &s->busy, 1, __ATOMIC_ACQUIRE )) continue;
+        if (s->start == iv->start && s->end == iv->end)
+        {
+            if (slot) release_watch_span( slot );
+            s->last_use = pass;
+            return s;
+        }
+
+        /* Prefer unused slots, then intervals not seen in recent batches. */
+        rank = !s->end ? 0 : (pass - s->last_use > 96 ? 1 : 2 + !!s->through);
+        if (!find_only && rank < best)
+        {
+            if (slot) release_watch_span( slot );
+            slot = s;
+            best = rank;
+        }
+        else release_watch_span( s );
+    }
+    if (!slot) return NULL;
+    slot->start = iv->start;
+    slot->end = iv->end;
+    slot->count = n;
+    slot->last_use = pass;
+    slot->through = slot->clean = slot->cooldown = 0;
+    i = slot - table;
+    if (table == short_spans) slot->frames = short_frames[i];
+    else if (table == medium_spans) slot->frames = medium_frames[i];
+    else slot->frames = long_frames[i];
+    return slot;
+}
+
+static BOOL watch_span_current( struct watch_span *s )
+{
+    UINT32 i;
+
+    if (!s->clean || !s->through) return FALSE;
+    for (i = 0; i < s->count; ++i)
+    {
+        if (__atomic_load_n( &mirror_generations[s->frames[i]], __ATOMIC_ACQUIRE ) > s->through)
+        {
+            s->through = s->clean = 0;
+            s->cooldown = 32;
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+/* Protection can take the mmap writer lock. Only request new protection
+ * after joining the parallel readers, with bounds on both new frames and
+ * candidates. A subsequent real clean scan is required even if every
+ * frame was protected: writes can precede the last alias being armed. */
+NTSTATUS gameos_prime_watch_spans( const struct gameos_watch_interval *iv, ULONG count )
+{
+    static unsigned int cursor;
+    unsigned int pos, i, j, budget = 32, attempts = 0, visits = 0;
+    sigset_t sigset;
+
+    if (!count || !iv || count > 1000000) return STATUS_INVALID_PARAMETER;
+    if (!__atomic_load_n( &mirrors_enabled, __ATOMIC_ACQUIRE )
+            || __atomic_load_n( &watch_views_disabled, __ATOMIC_ACQUIRE )) return STATUS_NOT_SUPPORTED;
+    if (process_exiting || pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset )) return STATUS_RETRY;
+    if (pthread_mutex_trylock( &virtual_mutex ))
+    {
+        pthread_sigmask( SIG_SETMASK, &sigset, NULL );
+        return STATUS_RETRY;
+    }
+    if (!phys_pool.va_map || phys_pool.file_backed || phys_pool.va_map_overflow
+            || phys_pool.frame_size != GAMEOS_PHYS_PAGE_SIZE || phys_pool.writes) goto done;
+
+    __atomic_add_fetch( &span_pass, 1, __ATOMIC_RELAXED );
+    pos = cursor % count;
+    for (i = 0; i < min(count, 448u) && budget && attempts < 32 && visits < 4096; ++i)
+    {
+        const struct gameos_watch_interval *item = &iv[pos];
+        struct watch_span *s;
+
+        if (++pos == count) pos = 0;
+        if (item->count || item->end <= item->start || ((item->start | item->end) & page_mask)
+                || !(s = claim_watch_span( item, TRUE ))) continue;
+        if (!s->through && !s->cooldown && s->clean >= 16)
+        {
+            ++attempts;
+            for (j = 0; j < s->count; ++j)
+            {
+                UINT64 *tag = mirror_frame_locked( (s->start & ~65535ull) + j * 65536ull, &budget );
+                ++visits;
+                if (!tag) break;
+                s->frames[j] = tag - mirror_generations;
+            }
+            if (j == s->count)
+            {
+                s->through = mirror_serial;
+                s->clean = 0;
+            }
+            else if (budget) s->cooldown = 128;
+        }
+        release_watch_span( s );
+    }
+    cursor = pos;
+done:
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return STATUS_SUCCESS;
+}
+
 /* Consume exactly the requested ranges, preserving all write watches in the gaps.
  * A full result resumes after its last page. Later intervals remain untouched.
  * Validate against cached view extents or the view tree under virtual_mutex.
@@ -10170,6 +10330,8 @@ NTSTATUS gameos_collect_write_watch( struct gameos_watch_batch *batch, BOOL phys
 {
     ULONG i, used = 0, requested = batch->requested;
     BOOL valid[ARRAY_SIZE(batch->intervals)];
+    struct watch_span *spans[ARRAY_SIZE(batch->intervals)];
+    BOOL check_spans;
     struct gameos_watch_probe probes[ARRAY_SIZE(batch->intervals)];
     BOOL failed_scan = FALSE;
     UINT_PTR allocations[ARRAY_SIZE(batch->intervals)];
@@ -10227,6 +10389,20 @@ NTSTATUS gameos_collect_write_watch( struct gameos_watch_batch *batch, BOOL phys
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
 validated:
+    check_spans = !physical && __atomic_load_n( &mirrors_enabled, __ATOMIC_ACQUIRE )
+            && !__atomic_load_n( &watch_views_disabled, __ATOMIC_ACQUIRE );
+    if (check_spans)
+    {
+        for (i = 0; i < requested; ++i)
+        {
+            struct watch_span *s = spans[i] = allocations[i] ? claim_watch_span( &batch->intervals[i], FALSE ) : NULL;
+            if (s && watch_span_current( s ))
+            {
+                allocations[i] = 0; /* Also exclude it from the read-only group probe. */
+                probes[i].count = 0;
+            }
+        }
+    }
     /* For clean-only probing (!probe_writes), dirty intervals still fall through to
      * exact kernel_get_write_watches(..., TRUE) resets, so probing from i=0 never leaves
      * stale dirty PTEs while collapsing clean intervals into a few read-only probes. */
@@ -10274,6 +10450,19 @@ validated:
         }
     }
     batch->completed = i;
+    if (check_spans)
+    {
+        for (i = 0; i < requested; ++i)
+        {
+            struct watch_span *s = spans[i];
+            if (!s) continue;
+            if (s->cooldown) --s->cooldown;
+            if (i >= batch->completed || batch->intervals[i].count)
+                s->through = s->clean = 0;
+            else if (s->clean < 16) ++s->clean;
+            release_watch_span( s );
+        }
+    }
     if (clean) TRACE( "Kept %u of %u watches armed after a covering probe.\n", clean, i );
     if (retained) TRACE( "Recorded %u dirty intervals without resetting their watches.\n", retained );
     /* Clean batches have nothing to publish. A failed reset can have

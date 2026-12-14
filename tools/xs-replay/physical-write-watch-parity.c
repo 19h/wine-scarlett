@@ -313,6 +313,73 @@ static BOOL arm_mirror(graphics_call call, BYTE *ptr, struct gameos_read_epoch *
     return FALSE;
 }
 
+/* Prime immediately after a clean observation, with unobserved writes
+ * either just before protection or after reuse. Rearm before the query
+ * to make sure reusing the same frames cannot revive the old proof. */
+static int test_watch_spans(graphics_call call, BYTE *writer, BYTE *boundary,
+        const struct gameos_read_epoch *epoch)
+{
+    struct gameos_watch_batch batch = {.requested = 2};
+    const UINT64 *first = (const UINT64 *)(UINT_PTR)epoch->region_address;
+    const UINT64 *last = (const UINT64 *)(UINT_PTR)epoch->global_address;
+    struct gameos_read_epoch renewed;
+    unsigned int pass, i, retry;
+    DWORD granularity;
+    ULONG_PTR n;
+    void *dirty[4];
+
+    batch.intervals[0].start = (UINT_PTR)writer;
+    batch.intervals[0].end = (UINT_PTR)writer + 7 * PAGE;
+    batch.intervals[1].start = (UINT_PTR)writer + 10 * PAGE;
+    batch.intervals[1].end = (UINT_PTR)writer + 2 * FRAME;
+    for (pass = 0; pass < 16; ++pass)
+    {
+        for (i = 0; i < 48; ++i)
+        {
+            CHECK(!call(GAMEOS_COLLECT_WRITE_WATCH, &batch, sizeof(batch), NULL, 0));
+            CHECK(batch.completed == 2 && !batch.intervals[0].count && !batch.intervals[1].count);
+        }
+        if (!(pass & 1))
+        {
+            writer[2 * PAGE + 3] ^= 0x37;
+            writer[8 * PAGE + 6] ^= 0x19;
+            writer[FRAME + 7 * PAGE + 9] ^= 0x73;
+            CHECK(__atomic_load_n(first, __ATOMIC_ACQUIRE) == ~(UINT64)0);
+            CHECK(__atomic_load_n(last, __ATOMIC_ACQUIRE) == ~(UINT64)0);
+        }
+        for (retry = 0; retry < 128; ++retry)
+        {
+            if (!call(GAMEOS_PRIME_WATCH_SPANS, batch.intervals,
+                    batch.requested * sizeof(batch.intervals[0]), NULL, 0)
+                    && __atomic_load_n(first, __ATOMIC_ACQUIRE) != ~(UINT64)0
+                    && __atomic_load_n(last, __ATOMIC_ACQUIRE) != ~(UINT64)0) break;
+            Sleep(1);
+        }
+        CHECK(retry < 128);
+        if (pass & 1)
+        {
+            for (i = 0; i < 24; ++i)
+            {
+                CHECK(!call(GAMEOS_COLLECT_WRITE_WATCH, &batch, sizeof(batch), NULL, 0));
+                CHECK(batch.completed == 2 && !batch.intervals[0].count && !batch.intervals[1].count);
+            }
+            writer[2 * PAGE + 3] ^= 0x37;
+            writer[8 * PAGE + 6] ^= 0x19;
+            writer[FRAME + 7 * PAGE + 9] ^= 0x73;
+            CHECK(arm_mirror(call, boundary, &renewed));
+        }
+        CHECK(!call(GAMEOS_COLLECT_WRITE_WATCH, &batch, sizeof(batch), NULL, 0));
+        CHECK(batch.completed == 2 && batch.intervals[0].count == 1 && batch.intervals[1].count == 1);
+        CHECK(batch.pages[batch.intervals[0].first] == (UINT_PTR)writer + 2 * PAGE);
+        CHECK(batch.pages[batch.intervals[1].first] == (UINT_PTR)writer + FRAME + 7 * PAGE);
+        n = sizeof(dirty) / sizeof(*dirty);
+        CHECK(!GetWriteWatch(WRITE_WATCH_FLAG_RESET, writer, 2 * FRAME, dirty, &n, &granularity));
+        CHECK(n == 1 && dirty[0] == writer + 8 * PAGE);
+    }
+    printf("Verified writes before protection and after reuse across 16 interval pairs.\n");
+    return 0;
+}
+
 static int test_physical_mirrors(graphics_call call)
 {
     struct gameos_read_epoch epoch, old;
@@ -335,6 +402,8 @@ static int test_physical_mirrors(graphics_call call)
     CHECK(!ResetWriteWatch(writer, 2 * FRAME));
     CHECK(arm_mirror(call, boundary, &epoch) && epoch.region_address != epoch.global_address);
     CHECK(VirtualQuery(writer, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.Protect == PAGE_READWRITE);
+    CHECK(!test_watch_spans(call, writer, boundary, &epoch));
+    CHECK(arm_mirror(call, boundary, &epoch));
     /* Change the older of two generations and then rearm through an alias.
      * Neither invalidate nor rearm may leave the old maximum current. */
     old = epoch;

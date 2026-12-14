@@ -1741,6 +1741,80 @@ static void free_view( struct file_view *view )
 }
 
 
+/* Remember only that an interval fits in a single write-watch view. The
+ * kernel still checks the PTEs and resets the requested pages on every pass.
+ * Cache by the 64K cell containing the first byte. Collisions and large or
+ * mixed views fall back to find_view() under virtual_mutex.
+ *
+ * The base page and page count fit in one atomic word for ordinary 64-bit
+ * views. Never publish a pointer to a file_view, which can be recycled as
+ * soon as virtual_mutex is released. Fills and invalidations hold that lock. */
+#define WATCH_VIEW_SIZE_BITS 24
+#define WATCH_VIEW_SIZE_MASK ((1ull << WATCH_VIEW_SIZE_BITS) - 1)
+static UINT64 watch_views[16384][4];
+static BOOL watch_views_used, watch_views_disabled;
+
+static inline UINT64 *watch_view_bucket( UINT64 cell )
+{
+    return watch_views[((cell * 2654435761u) >> 18) % ARRAY_SIZE(watch_views)];
+}
+
+static UINT_PTR lookup_watch_view( const struct gameos_watch_interval *iv )
+{
+    UINT64 *bucket = watch_view_bucket( iv->start >> 16 );
+    unsigned int i;
+
+    if (iv->end <= iv->start || ((iv->start | iv->end) & page_mask)) return 0;
+    for (i = 0; i < ARRAY_SIZE(watch_views[0]); ++i)
+    {
+        UINT64 entry = __atomic_load_n( &bucket[i], __ATOMIC_ACQUIRE );
+        UINT64 base = (entry >> WATCH_VIEW_SIZE_BITS) << page_shift;
+
+        if (base && iv->start >= base && iv->end - base <= (entry & WATCH_VIEW_SIZE_MASK) << page_shift)
+            return base;
+    }
+    return 0;
+}
+
+static void remember_watch_view( const struct file_view *view, UINT64 start )
+{
+    UINT64 *bucket = watch_view_bucket( start >> 16 ), base = (UINT_PTR)view->base >> page_shift;
+    UINT64 size = view->size >> page_shift, entry;
+    unsigned int i;
+
+    if (!base || base > (~(UINT64)0 >> WATCH_VIEW_SIZE_BITS) || size > WATCH_VIEW_SIZE_MASK) return;
+    entry = (base << WATCH_VIEW_SIZE_BITS) | size;
+    for (i = 0; i < ARRAY_SIZE(watch_views[0]); ++i)
+    {
+        if (bucket[i] == entry) return;
+        if (!bucket[i]) break;
+    }
+    if (i == ARRAY_SIZE(watch_views[0])) i = (base >> 4) % ARRAY_SIZE(watch_views[0]);
+    watch_views_used = TRUE;
+    __atomic_store_n( &bucket[i], entry, __ATOMIC_RELEASE );
+}
+
+/* Forget the old extent on removal, split, or conversion to a placeholder.
+ * Bound eviction work by the size of the table even for a large reservation. */
+static void forget_watch_view( const struct file_view *view )
+{
+    UINT64 base, first, count, i;
+    unsigned int j;
+
+    if (!watch_views_used || !(view->protect & VPROT_WRITEWATCH)) return;
+    base = (UINT_PTR)view->base >> page_shift;
+    first = (UINT_PTR)view->base >> 16;
+    count = (((UINT_PTR)view->base + view->size - 1) >> 16) - first + 1;
+    for (i = 0; i < min( count, ARRAY_SIZE(watch_views) ); ++i)
+    {
+        UINT64 *bucket = count >= ARRAY_SIZE(watch_views) ? watch_views[i] : watch_view_bucket( first + i );
+
+        for (j = 0; j < ARRAY_SIZE(watch_views[0]); ++j)
+            if ((bucket[j] >> WATCH_VIEW_SIZE_BITS) == base)
+                __atomic_store_n( &bucket[j], 0, __ATOMIC_RELEASE );
+    }
+}
+
 /***********************************************************************
  *           unregister_view
  *
@@ -1748,6 +1822,7 @@ static void free_view( struct file_view *view )
  */
 static void unregister_view( struct file_view *view )
 {
+    forget_watch_view( view );
     watch_layout_changed( (UINT_PTR)view->base, (UINT_PTR)view->base + view->size );
     mem_area_remove_view( view );
     wine_rb_remove( &views_tree, &view->entry );
@@ -2588,6 +2663,7 @@ static NTSTATUS free_pages_preserve_placeholder( struct file_view *view, char *b
     }
 
     if (view->has_phys_frames) phys_va_forget_range_locked( view->base, view->size );
+    forget_watch_view( view );
     view->protect = VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER;
     view->gameos_write_watch = FALSE;
     reset_page_vprot( view->base, view->size );
@@ -8648,7 +8724,10 @@ NTSTATUS gameos_query_physical_writes( struct gameos_physical_writes *writes, UL
         status = STATUS_NOT_SUPPORTED;
         goto done;
     }
-    if (__atomic_load_n( &phys_watch_batches, __ATOMIC_ACQUIRE ))
+    /* Close the lock-free validation path before the first physical
+     * observation. A collector which already passed the gate is counted. */
+    if (!phys_pool.writes) __atomic_store_n( &watch_views_disabled, TRUE, __ATOMIC_SEQ_CST );
+    if (__atomic_load_n( &phys_watch_batches, __ATOMIC_SEQ_CST ))
     {
         status = STATUS_RETRY;
         goto done;
@@ -9910,9 +9989,10 @@ static void gameos_probe_watches( const struct gameos_watch_batch *batch,
 
 /* Consume exactly the requested ranges, preserving all write watches in the gaps.
  * A full result resumes after its last page. Later intervals remain untouched.
- * The ranges are validated under virtual_mutex; the kernel scans run outside it,
- * so that several threads can collect disjoint batches at once. A view changed
- * in between can only make its scan fail or report pages the caller rereads. */
+ * Validate against cached view extents or the view tree under virtual_mutex.
+ * The kernel scans run outside the lock so several threads can collect disjoint
+ * batches at once. A view changed in between can only make its scan fail or
+ * report pages the caller rereads. */
 NTSTATUS gameos_collect_write_watch( struct gameos_watch_batch *batch, BOOL physical, BOOL probe_writes )
 {
     ULONG i, used = 0, requested = batch->requested;
@@ -9927,6 +10007,26 @@ NTSTATUS gameos_collect_write_watch( struct gameos_watch_batch *batch, BOOL phys
     if (!use_kernel_writewatch || enable_write_exceptions || sizeof(void *) != sizeof(UINT64)
             || host_page_size != 4096) return STATUS_NOT_SUPPORTED;
     if (requested > ARRAY_SIZE(batch->intervals)) return STATUS_INVALID_PARAMETER;
+
+    /* A reader taking the physical journal's first snapshot and an unlocked
+     * collector must never both miss each other. Register before testing the
+     * gate, ordered against its close and batch-count check in the reader.
+     * Physical collections retain their original validation and publication. */
+    if (!physical && !__atomic_load_n( &watch_views_disabled, __ATOMIC_RELAXED ))
+    {
+        __atomic_add_fetch( &phys_watch_batches, 1, __ATOMIC_SEQ_CST );
+        if (!__atomic_load_n( &watch_views_disabled, __ATOMIC_SEQ_CST ))
+        {
+            for (i = 0; i < requested; ++i)
+            {
+                if (!(allocations[i] = lookup_watch_view( &batch->intervals[i] ))) break;
+                valid[i] = TRUE;
+                probes[i].count = ~0u;
+            }
+            if (i == requested) goto validated;
+        }
+        __atomic_sub_fetch( &phys_watch_batches, 1, __ATOMIC_RELEASE );
+    }
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     __atomic_add_fetch( &phys_watch_batches, 1, __ATOMIC_RELAXED );
     for (i = 0; i < requested; ++i)
@@ -9944,11 +10044,16 @@ NTSTATUS gameos_collect_write_watch( struct gameos_watch_batch *batch, BOOL phys
         if (view)
         {
             valid[i] = !!(view->protect & VPROT_WRITEWATCH);
-            if (valid[i]) allocations[i] = (UINT_PTR)view->base;
+            if (valid[i])
+            {
+                allocations[i] = (UINT_PTR)view->base;
+                if (!physical && !watch_views_disabled) remember_watch_view( view, iv->start );
+            }
         }
         else valid[i] = is_write_watch_range( base, size );
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+validated:
     /* For clean-only probing (!probe_writes), dirty intervals still fall through to
      * exact kernel_get_write_watches(..., TRUE) resets, so probing from i=0 never leaves
      * stale dirty PTEs while collapsing clean intervals into a few read-only probes. */

@@ -725,12 +725,19 @@ static void CALLBACK work2_cb(TP_CALLBACK_INSTANCE *instance, void *userdata, TP
     InterlockedExchangeAdd((LONG *)userdata, 0x10000);
 }
 
+static void CALLBACK long_work_cb(TP_CALLBACK_INSTANCE *instance, void *userdata, TP_WORK *work)
+{
+    NTSTATUS *status = userdata;
+
+    *status = pTpCallbackMayRunLong(instance);
+}
+
 static void test_tp_work(void)
 {
     TP_CALLBACK_ENVIRON environment;
     TP_WORK *work;
     TP_POOL *pool;
-    NTSTATUS status;
+    NTSTATUS status, result = STATUS_PENDING;
     LONG userdata;
     int i;
 
@@ -763,8 +770,15 @@ static void test_tp_work(void)
         pTpPostWork(work);
     pTpWaitForWork(work, TRUE);
     ok(userdata < 10, "expected userdata < 10, got %lu\n", userdata);
+    pTpReleaseWork(work);
 
-    /* cleanup */
+    /* A cancelled queue entry must not occupy the spare worker. */
+    pTpSetPoolMaxThreads(pool, 2);
+    status = pTpAllocWork(&work, long_work_cb, &result, &environment);
+    ok(!status, "TpAllocWork failed with status %lx\n", status);
+    pTpPostWork(work);
+    pTpWaitForWork(work, FALSE);
+    ok(!result, "TpCallbackMayRunLong returned %08lx\n", result);
     pTpReleaseWork(work);
     pTpReleasePool(pool);
 }

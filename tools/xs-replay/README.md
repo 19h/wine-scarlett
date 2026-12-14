@@ -1038,6 +1038,22 @@ or ambiguous frame returns status 1. Incomplete ranges, duplicate frames,
 multi-frame samples, non-world records and discontinuous clocks fail with
 status 2. Use at least one full group of frames.
 
+Add `--uploads` to compare upload work over the full interval, the slowest
+one percent of frames by wall time and the worst rolling window. The report
+includes mean and 95th percentile milliseconds, mean calls per frame and
+mean staged MiB when all frames report volume. It joins split `FRAME_T2`
+lines by frame number. Counters absent throughout the interval are omitted.
+An unused counter in a particular frame contributes zero.
+
+Set `XS_WATCH_TIMING=all` while recording to split `up_ww` into watch
+collection (`ww_query`), precollected buffer diff and upload (`ww_buffer`)
+and watched heap synchronization (`ww_desc`). This adds timer reads and
+three counter updates per watch pass and keeps the sampled `WATCH_TIMING`
+lines. Calls for these three counters count passes, including empty phases.
+Serial fallback work and bookkeeping can remain outside the breakdown.
+The times are nested within `uploads`. Counters can cross a present boundary
+or overlap GPU execution, so their sum does not measure GPU idle time.
+
 For diagnostic builds that also log `CPUZONE name start end` in the same
 counter domain, add `--zone show` or another recorded name. The tool merges
 overlapping spans before clipping them to each frame. Overlap measures

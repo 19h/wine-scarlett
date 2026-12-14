@@ -960,6 +960,19 @@ incomplete the runtime compares the readable bytes on every sweep.
 Use `XS_STATIC_PHYSICAL_WATCH=0` with `--physical` to check that path.
 Use the GameOS physical page implementation with sparse buffers disabled.
 
+The same physical mirror test checks ordinary disjoint write-watch
+intervals. It writes one page in each interval and one in the gap,
+before enrolling the intervals or after several clean collections.
+Rearming the very same frames must not hide either write. Neither
+collection may consume the pending write in the gap.
+
+After parallel collection, the runtime can protect all the physical
+tiles of a settled interval. It still needs a subsequent clean kernel
+query before reusing that result. A busy VM, a journal owner, an
+unsupported alias, a missing tile or a changed generation leaves the
+ordinary query in charge. The cache keeps no references to guest
+storage and never resets an intervening range.
+
 `uav-dword-upload-parity.c` writes one dword of a placed UAV buffer on the host
 GPU only, then changes a neighbouring dword in title memory. The next
 submission must upload the CPU dword and keep the GPU dword: the upload diff

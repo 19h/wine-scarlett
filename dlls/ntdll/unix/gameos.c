@@ -642,6 +642,10 @@ NTSTATUS WINAPI NtDirectGraphicsCall( ULONG code, void *in_buf, ULONG in_len,
     case 0x001500C0: /* D3D12X CopyPageMappingsX / CopyPageMappingsBatchX / ClearPageMappingsX */
         if (!in_buf || (in_len % 32) != 0) return STATUS_INVALID_PARAMETER;
         return gameos_copy_page_mappings( in_buf, in_len / 32 );
+    case GAMEOS_PRIME_WATCH_SPANS:
+        if (!in_buf || in_len % sizeof(struct gameos_watch_interval)) return STATUS_INVALID_PARAMETER;
+        return gameos_prime_watch_spans( in_buf, in_len / sizeof(struct gameos_watch_interval) );
+
     case GAMEOS_QUERY_PHYSICAL_MIRRORS:
     {
         ULONG count = in_len / sizeof(struct gameos_watch_range);

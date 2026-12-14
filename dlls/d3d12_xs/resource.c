@@ -5316,7 +5316,6 @@ void xs_resource_track_static_upload(struct xs_resource *r)
             }
             dev->static_upload_bytes += r->desc.Width;
             ++dev->static_upload_count;
-            ++dev->static_upload_generation;
             head = &dev->static_upload_views;
         }
         r->static_upload_next = *head;
@@ -5663,17 +5662,22 @@ static UINT32 xs_static_upload_snapshot_locked(struct xs_device *dev, struct xs_
         {
             dev->static_upload_cache = list;
             dev->static_upload_cache_capacity = capacity;
+            dev->static_upload_cache_count = 0;
         }
     }
     if (n >= 64 && n <= dev->static_upload_cache_capacity)
     {
-        if (dev->static_upload_cache_generation != dev->static_upload_generation)
-        {
-            for (r = dev->static_upload_views; r; r = r->static_upload_next) dev->static_upload_cache[i++] = r;
-            dev->static_upload_cache_generation = dev->static_upload_generation;
-        }
+        UINT32 prefix = n - dev->static_upload_cache_count;
+
+        /* New views are linked at the head. Keep the cached list at the
+         * end of the allocation so the old suffix stays in place. Unlink
+         * and resize invalidate it. Only membership is cached here, the
+         * collector still checks the contents of every view. */
+        list = dev->static_upload_cache + (dev->static_upload_cache_capacity - n);
+        for (r = dev->static_upload_views; i < prefix; r = r->static_upload_next) list[i++] = r;
+        dev->static_upload_cache_count = n;
         *borrowed = dev->static_upload_snapshot_active = true;
-        *out = dev->static_upload_cache;
+        *out = list;
         return n;
     }
     if (!n || !(list = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)n * sizeof(*list)))) return 0;
@@ -13244,7 +13248,7 @@ static void xs_raw_unlink_lists_locked(struct xs_device *dev, struct xs_resource
         {
             dev->static_upload_bytes -= r->desc.Width;
             --dev->static_upload_count;
-            ++dev->static_upload_generation;
+            dev->static_upload_cache_count = 0;
         }
     }
 
@@ -15027,6 +15031,7 @@ void xs_device_release_raw_placed_resources(struct xs_device *dev)
     if (dev->static_upload_cache) HeapFree(GetProcessHeap(), 0, dev->static_upload_cache);
     dev->static_upload_cache = NULL;
     dev->static_upload_cache_capacity = 0;
+    dev->static_upload_cache_count = 0;
     if (dev->raw_range_index.ents) HeapFree(GetProcessHeap(), 0, dev->raw_range_index.ents);
     if (dev->raw_range_index.small_heads) VirtualFree(dev->raw_range_index.small_heads, 0, MEM_RELEASE);
     if (dev->raw_range_index.large_heads) VirtualFree(dev->raw_range_index.large_heads, 0, MEM_RELEASE);

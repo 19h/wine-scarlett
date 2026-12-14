@@ -8395,8 +8395,9 @@ static void CALLBACK xs_ww_collect_proc(PTP_CALLBACK_INSTANCE instance, void *co
             if (!resumed && (i += batch.completed) < hi) cur = c->iv[i].start;
         }
 
-        /* GameOS already recorded these writes against the physical frames. */
-        if (c->journal_only) continue;
+        /* Physical writes are already journaled. Empty chunks have no
+         * page offsets to rebase and need no shared result allocation. */
+        if (c->journal_only || !nlocal) continue;
         AcquireSRWLockExclusive(&c->lock);
         if (!xs_ww_reserve(&c->pages, &c->cap, c->npages + nlocal))
         {
@@ -8404,7 +8405,7 @@ static void CALLBACK xs_ww_collect_proc(PTP_CALLBACK_INSTANCE instance, void *co
         }
         else
         {
-            if (nlocal) memcpy(c->pages + c->npages, local, (SIZE_T)nlocal * sizeof(*local));
+            memcpy(c->pages + c->npages, local, (SIZE_T)nlocal * sizeof(*local));
             for (i = lo; i < hi; ++i)
                 if (c->iv[i].count != ~0u) c->iv[i].first += c->npages;
             c->npages += nlocal;
@@ -9249,7 +9250,11 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
     if (!dev)
         return false;
     if (traffic < 0) traffic = XS_GETENV("XS_WATCH_TRAFFIC") != NULL;
-    if (profile < 0) profile = XS_GETENV("XS_WATCH_TIMING") != NULL;
+    if (profile < 0)
+    {
+        const char *opt = XS_GETENV("XS_WATCH_TIMING");
+        profile = opt && !strcmp(opt, "all") ? 2 : !!opt;
+    }
     if (audit_static < 0) audit_static = XS_GETENV("XS_AUDIT_STATIC_PRIVATE_WATCH") != NULL;
     if (audit_typed < 0) audit_typed = XS_GETENV("XS_AUDIT_TYPED_UPLOAD") != NULL;
     profile_scan = profile && dev->in_3d_world >= 2 && !(dev->dbg_present_count % 50);
@@ -9943,7 +9948,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                         if (item->is_heap)
                         {
                             struct xs_stage_watch_cache *previous = xs_stage_context.watch;
-                            LONG64 start = profile_scan ? xs_ft_now() : 0;
+                            LONG64 start = profile_scan || profile == 2 ? xs_ft_now() : 0;
 
                             if (!have_stage_watch)
                             {
@@ -10134,7 +10139,13 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
         watch_intervals = iv_index;
         if (use_pre) xs_ww_collect_free(&pre);
         if (have_stage_watch && stage_watch) xs_stage_add_sync_stats(dev, &stage_watch->stats);
-        if (profile && dev->in_3d_world >= 2 && !(dev->dbg_present_count % 50))
+        if (profile == 2)
+        {
+            xs_ft_add_ticks(XS_FT_WW_QUERY, query_ticks);
+            xs_ft_add_ticks(XS_FT_WW_BUFFER, buf_ticks);
+            xs_ft_add_ticks(XS_FT_WW_DESC, desc_ticks);
+        }
+        if (profile_scan)
         {
             LARGE_INTEGER freq;
             LONG64 end = xs_ft_now();

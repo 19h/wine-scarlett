@@ -19,6 +19,53 @@ static void set_interval(struct gameos_watch_interval *iv, BYTE *base, UINT star
     iv->end = (UINT_PTR)(base + end * PAGE_BYTES);
 }
 
+static int check_watch_reuse(graphics_call call)
+{
+    LONG (WINAPI *release)(HANDLE, void **, SIZE_T *, ULONG) =
+            (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtFreeVirtualMemory");
+    struct gameos_watch_batch batch = {0};
+    const SIZE_T cell = 16 * PAGE_BYTES;
+    BYTE *base = VirtualAlloc(NULL, 3 * cell, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+    SIZE_T size = cell;
+    void *hole;
+    UINT i;
+
+    CHECK(base && release && !ResetWriteWatch(base, 3 * cell));
+    batch.requested = 3;
+    for (i = 0; i < 3; ++i) set_interval(&batch.intervals[i], base, 16 * i, 16 * i + 2);
+    for (i = 0; i < 3; ++i)
+    {
+        base[i * cell] = i + 1;
+        CHECK(!call(GAMEOS_COLLECT_WRITE_WATCH, &batch, sizeof(batch), NULL, 0));
+        CHECK(batch.completed == 3 && batch.intervals[i].count == 1
+                && batch.pages[batch.intervals[i].first] == (UINT_PTR)(base + i * cell));
+        CHECK(!batch.intervals[(i + 1) % 3].count && !batch.intervals[(i + 2) % 3].count);
+    }
+
+    /* A cached extent must not bridge a released hole, even if its first
+     * page still belongs to the same write-watch allocation. */
+    hole = base + cell;
+    CHECK(!release(GetCurrentProcess(), &hole, &size, MEM_RELEASE));
+    batch.requested = 1;
+    set_interval(&batch.intervals[0], base, 0, 17);
+    CHECK(!call(GAMEOS_COLLECT_WRITE_WATCH, &batch, sizeof(batch), NULL, 0));
+    CHECK(batch.completed == 1 && batch.intervals[0].count == ~0u);
+    CHECK(VirtualAlloc(hole, cell, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == hole);
+    set_interval(&batch.intervals[0], base, 16, 18);
+    CHECK(!call(GAMEOS_COLLECT_WRITE_WATCH, &batch, sizeof(batch), NULL, 0));
+    CHECK(batch.completed == 1 && batch.intervals[0].count == ~0u);
+    CHECK(VirtualFree(hole, 0, MEM_RELEASE));
+    CHECK(VirtualFree(base, 0, MEM_RELEASE) && VirtualFree(base + 2 * cell, 0, MEM_RELEASE));
+    CHECK(VirtualAlloc(base, 3 * cell, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) == base);
+    CHECK(!ResetWriteWatch(base, 3 * cell));
+    base[cell + PAGE_BYTES] = 9;
+    CHECK(!call(GAMEOS_COLLECT_WRITE_WATCH, &batch, sizeof(batch), NULL, 0));
+    CHECK(batch.completed == 1 && batch.intervals[0].count == 1
+            && batch.pages[0] == (UINT_PTR)(base + cell + PAGE_BYTES));
+    CHECK(VirtualFree(base, 0, MEM_RELEASE));
+    return 0;
+}
+
 static BOOL epoch_current(const struct gameos_read_epoch *epoch)
 {
     UINT64 region, global;
@@ -46,7 +93,7 @@ int main(int argc, char **argv)
     BYTE *read_view, *write_view;
     ULONG_PTR pfns[2];
 
-    CHECK(call && base);
+    CHECK(call && base && !check_watch_reuse(call));
     CHECK(!ResetWriteWatch(base, 16 * PAGE_BYTES));
     base[PAGE_BYTES] = 9;
     base[3 * PAGE_BYTES] = 11;

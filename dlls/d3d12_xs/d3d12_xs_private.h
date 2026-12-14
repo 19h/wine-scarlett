@@ -519,6 +519,9 @@ enum xs_ft_kind
     XS_FT_UP_TEX_GPU,     /* GPU detile dispatch recording */
     XS_FT_PRESENT_PUMP,   /* PresentX: scheduler flush and pump of held work */
     XS_FT_PRESENT_SWAP,   /* PresentX: host swapchain present (blocks for a free image) */
+    XS_FT_WW_QUERY,       /* write-watch collection, including parallel dispatch and join */
+    XS_FT_WW_BUFFER,      /* precollected buffer diff, snapshot and upload */
+    XS_FT_WW_DESC,        /* watched descriptor page synchronization */
     XS_FT_COUNT
 };
 extern LONG64 xs_ft_ticks[XS_FT_COUNT];
@@ -586,10 +589,14 @@ extern LONG   xs_dp_calls[16];
  * 5=mask_reuse 6=range_reuse 7=cl_memo_skip 8=sync_mask_miss 9=sync_range_miss
  * 10=global_lock 11=create_srv 12=create_uav 13=copy_desc 14=pages_global 15=no_tcache */
 static inline LONG64 xs_ft_now(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
+static inline void xs_ft_add_ticks(enum xs_ft_kind k, LONG64 ticks)
+{
+    __atomic_fetch_add(&xs_ft_ticks[k], ticks, __ATOMIC_SEQ_CST);
+    InterlockedIncrement(&xs_ft_calls[k]);
+}
 static inline void xs_ft_add(enum xs_ft_kind k, LONG64 t0)
 {
-    __atomic_fetch_add(&xs_ft_ticks[k], xs_ft_now() - t0, __ATOMIC_SEQ_CST);
-    InterlockedIncrement(&xs_ft_calls[k]);
+    xs_ft_add_ticks(k, xs_ft_now() - t0);
 }
 
 #define XS_FT_SAMPLE_BITS 5u

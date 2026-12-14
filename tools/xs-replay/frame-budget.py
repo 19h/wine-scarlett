@@ -6,12 +6,17 @@ import re
 from math import ceil
 
 FRAME = re.compile(rb"\bFRAME_T f=(\d+) frames=(\d+) in3d=(\d+) wall=(\d+\.\d)ms\b")
+CONTINUATION = re.compile(rb"\bFRAME_T2 f=(\d+)\b")
 CLOCK = re.compile(rb" qpc=(\d+)\.\.(\d+)@(\d+)\b")
 ZONE = re.compile(rb"\bCPUZONE (\w+) (\d+) (\d+)\b")
+UPLOAD = re.compile(rb" (uploads|up_collect|up_lock|up_heaps|up_fullscan|up_ww|up_tex|up_tex_gpu"
+                    rb"|ww_query|ww_buffer|ww_desc|devlock_wait|pso_wait|pso_compile)=(\d+\.\d+)\((\d+)\)")
+VOLUME = re.compile(rb" upload=(\d+\.\d+)MiB\(tex (\d+\.\d+)\)")
 
 
-def read(lines, first, last, zone):
+def read(lines, first, last, zone, uploads=None):
     records, spans = [], []
+    continued = set()
     expected = first
     for line in lines:
         if zone and b"CPUZONE " in line:
@@ -21,6 +26,14 @@ def read(lines, first, last, zone):
                     if b < a:
                         raise ValueError("Reversed CPU zone")
                     spans.append((a, b))
+        if uploads is not None and b"FRAME_T2 " in line:
+            more = CONTINUATION.search(line)
+            if more and first <= int(more[1]) <= last:
+                index = int(more[1]) - first
+                if index >= len(uploads) or index in continued:
+                    raise ValueError(f"Unexpected FRAME_T2 record at {first + index}")
+                continued.add(index)
+                uploads[index] = uploads[index].rstrip() + line[more.end():].rstrip()
         if b"FRAME_T " not in line:
             continue
         match = FRAME.search(line)
@@ -32,6 +45,8 @@ def read(lines, first, last, zone):
         if frame != expected or count != 1 or world != 2:
             raise ValueError(f"Expected single world frame {expected}, got {match[0].decode()}")
         expected += 1
+        if uploads is not None:
+            uploads.append(line[match.end():])
         tenths = int(match[4].replace(b".", b""))
         clock = CLOCK.match(line, match.end())
         if clock:
@@ -49,6 +64,11 @@ def read(lines, first, last, zone):
         raise ValueError(f"Incomplete interval, expected frame {expected}")
     if zone and (not spans or records[0][2] is None):
         raise ValueError("Zone analysis needs XS_FRAME_CLOCK and matching CPUZONE records")
+    if uploads is not None:
+        for i, line in enumerate(uploads):
+            phases = {name.decode(): (float(ms), int(calls)) for name, ms, calls in UPLOAD.findall(line)}
+            volume = VOLUME.search(line)
+            uploads[i] = phases, tuple(map(float, volume.groups())) if volume else None
     return records, spans
 
 
@@ -74,7 +94,23 @@ def overlap(records, spans):
     return result
 
 
-def summarize(records, spans, first, fps, zone):
+def upload_summary(uploads, indices, names):
+    """FRAME_T omits unused counters. Nested phases and worker times are not additive."""
+    n = len(indices)
+    phases = {}
+    for name in names:
+        times, calls = zip(*(uploads[i][0].get(name, (0.0, 0)) for i in indices))
+        phases[name] = {"mean_ms": round(sum(times) / n, 3), "p95_ms": sorted(times)[ceil(.95 * n) - 1],
+                        "mean_calls": round(sum(calls) / n, 3)}
+    result = {"count": n, "phases": phases}
+    sizes = [uploads[i][1] for i in indices if uploads[i][1] is not None]
+    if len(sizes) == n:
+        result["mean_mib"] = round(sum(s[0] for s in sizes) / n, 3)
+        result["mean_texture_mib"] = round(sum(s[1] for s in sizes) / n, 3)
+    return result
+
+
+def summarize(records, spans, first, fps, zone, uploads=None):
     hz = records[0][2]
     rate = hz or 10000
     ticks = [b - a for a, b, _ in records]
@@ -116,6 +152,15 @@ def summarize(records, spans, first, fps, zone):
         result["zone"] = {"name": zone.decode(), "total_ms": ms(sum(covered)),
                           "frames_touched": sum(t > 0 for t in covered),
                           "slowest_percent_touched": sum(covered[i] > 0 for i in tail)}
+    if uploads is not None:
+        names = sorted({key for counters, _ in uploads for key in counters})
+        if len(uploads) != n or "uploads" not in names:
+            raise ValueError("Upload analysis needs FRAME_T upload counters in the selected interval")
+        result["uploads"] = {
+            "all": upload_summary(uploads, range(n), names),
+            "slowest_percent": upload_summary(uploads, tail, names),
+            "worst_window": upload_summary(uploads, range(worst, worst + fps), names),
+        }
     return result
 
 
@@ -125,6 +170,7 @@ def main():
     parser.add_argument("--frames", type=int, nargs=2, required=True, metavar=("FIRST", "LAST"))
     parser.add_argument("--fps", type=int, default=30)
     parser.add_argument("--zone", help="Intersect CPUZONE NAME START END records in the same QPC domain")
+    parser.add_argument("--uploads", action="store_true", help="Report nested upload counters by wall-time cohort")
     parser.add_argument("--check", action="store_true", help="Exit 1 on any missed or ambiguous deadline")
     args = parser.parse_args()
     first, last = args.frames
@@ -132,8 +178,9 @@ def main():
         parser.error("Expected an inclusive frame range and a positive integer frame rate")
     zone = args.zone.encode() if args.zone else None
     try:
-        records, spans = read(args.log, first, last, zone)
-        result = summarize(records, spans, first, args.fps, zone)
+        uploads = [] if args.uploads else None
+        records, spans = read(args.log, first, last, zone, uploads)
+        result = summarize(records, spans, first, args.fps, zone, uploads)
     except ValueError as error:
         parser.error(str(error))
     print(json.dumps(result, indent=2))

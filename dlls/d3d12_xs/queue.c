@@ -2096,7 +2096,8 @@ static void xs_frame_stat(struct xs_cmd_queue *pq)
 {
     static const char *const names[XS_FT_COUNT] = { "exec", "uploads", "fence_wait", "transient_wait", "present", "close", "draw", "sync_wait", "pso_wait", "pso_compile", "pso_host",
             "up_collect", "up_lock", "up_heaps", "up_fullscan", "up_ww", "up_tex", "devlock_wait", "stage", "stage_sync",
-            "sweep", "sweep_scan", "sweep_desc_wait", "gfx_root_skip", "up_tex_gpu", "pr_pump", "pr_swap" };
+            "sweep", "sweep_scan", "sweep_desc_wait", "gfx_root_skip", "up_tex_gpu", "pr_pump", "pr_swap",
+            "ww_query", "ww_buffer", "ww_desc" };
     static struct
     {
         LONG64 ft_ticks[XS_FT_COUNT];

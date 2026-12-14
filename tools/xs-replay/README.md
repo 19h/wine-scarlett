@@ -405,6 +405,14 @@ and force 64 multi-page views into separate overflow buffers. The test
 interleaves them with native SRVs and checks that rebinding in reverse order
 preserves each backing address and view extent.
 
+With `XS_COALESCE_MS=0`, run `xs-native-srv-parity.exe --mirror-handoff`
+and `--mirror-handoff-large`. They stop an independent descriptor copy in
+its completed-epoch query, submit another read of the same mirror behind
+a host fence, and let the copy finish. Fenced readback must show the old
+word on the blocked list and the new word on its next execution. The
+256-byte case covers a captured update and the 2.5 MiB case a fresh
+read from guest memory under the publication lock.
+
 Run `xs-native-srv-parity.exe --mirror-density` with a 512 MiB or larger
 transient ring. The test records 1,048,704 distinct 16-byte views on one
 list, then changes four guest words after Close. It checks the reference

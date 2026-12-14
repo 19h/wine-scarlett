@@ -474,8 +474,9 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
     enum { MAX_BUFFERS = 33, RUN = 64, WARMUP = 4, PASSES = 24 };
     const bool tail = !strcmp(mode, "--upload-fullscan-batch-tail");
     const bool holes = !strcmp(mode, "--upload-fullscan-batch-holes");
-    const UINT count = tail ? MAX_BUFFERS : 16;
-    const UINT span = tail ? 768 * 1024 : 1536 * 1024;
+    const bool wide = !strcmp(mode, "--upload-fullscan-batch-wide");
+    const UINT count = wide ? 5 : tail ? MAX_BUFFERS : 16;
+    const UINT span = wide ? 6 * 1024 * 1024 : tail ? 768 * 1024 : 1536 * 1024;
     const UINT bytes = count * span;
     const D3D12_HEAP_PROPERTIES up = {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1};
     const D3D12_HEAP_PROPERTIES rb = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
@@ -530,6 +531,14 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
     if (holes)
         for (i = 0; i < count; ++i)
             EXPECT(VirtualProtect(data[i] + span / 2, PAGE, PAGE_NOACCESS, &old_protection));
+    if (wide)
+    {
+        /* Leave more than sixteen readable extents in one resource. The
+         * gaps and all unchanged lines must retain the GPU seed. */
+        for (i = 1; i < 48; i += 2)
+            EXPECT(VirtualProtect(data[1] + span - i * PAGE, PAGE, PAGE_NOACCESS, &old_protection));
+        EXPECT(VirtualProtect(data[2] + span - PAGE, PAGE, PAGE_READWRITE | PAGE_GUARD, &old_protection));
+    }
     EXPECT(QueryPerformanceFrequency(&frequency));
     if (getenv("XS_WATCH_TRAFFIC"))
     {
@@ -538,6 +547,24 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
     }
     for (pass = 1; pass <= PASSES + 2; ++pass)
     {
+        if (wide && pass <= PASSES)
+        {
+            /* After Close, cross both layout and upload chunk boundaries.
+             * A single changed byte publishes its complete cache line. */
+            UINT size = 4 * 1024 * 1024 + RUN;
+            UINT offset = 2 * 1024 * 1024 - RUN;
+
+            memset(data[0], pass, size);
+            memset(expected, pass, size);
+            data[1][offset + 7] = pass;
+            memcpy(expected + span + offset, data[1] + offset, RUN);
+            for (i = 2; i <= 48; i += 2)
+            {
+                offset = span - i * PAGE;
+                memset(data[1] + offset, pass, RUN);
+                memset(expected + span + offset, pass, RUN);
+            }
+        }
         if (pass == PASSES + 1)
         {
             UINT offset = span / 2 + (holes ? 10 : 1) * PAGE;
@@ -562,6 +589,7 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
         {
             UINT offset = ((i * 17 + pass * 13) % (span / PAGE)) * PAGE + PAGE - RUN;
 
+            if (wide && offset >= span - 48 * PAGE) offset -= 48 * PAGE;
             if (holes && offset / PAGE == span / (2 * PAGE)) offset += PAGE;
             memset(data[i] + offset, pass, RUN);
             memset(expected + i * span + offset, pass, RUN);
@@ -581,6 +609,13 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
         CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass + 1, done));
         EXPECT(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
         EXPECT(!memcmp(actual, expected, bytes));
+    }
+    if (wide)
+    {
+        MEMORY_BASIC_INFORMATION info;
+
+        EXPECT(VirtualQuery(data[2] + span - PAGE, &info, sizeof(info)) == sizeof(info));
+        EXPECT(info.Protect & PAGE_GUARD);
     }
     printf("%u fallback buffers matched fenced readback, %.3f ms/submit\n",
             count, 1000.0 * ticks / frequency.QuadPart / (PASSES - WARMUP));
@@ -1695,6 +1730,7 @@ int main(int argc, char **argv)
             || !strcmp(argv[1], "--remap-timing") || !strcmp(argv[1], "--remap-small") || !strcmp(argv[1], "--remap-wide"));
     const bool full_scan_batch = argc == 2 && (!strcmp(argv[1], "--upload-fullscan-batch")
             || !strcmp(argv[1], "--upload-fullscan-batch-holes")
+            || !strcmp(argv[1], "--upload-fullscan-batch-wide")
             || !strcmp(argv[1], "--upload-fullscan-batch-tail"));
     const bool upload = argc == 2 && (!strcmp(argv[1], "--upload-fragments") || !strcmp(argv[1], "--upload-contiguous")
             || !strcmp(argv[1], "--upload-fragments-large")

@@ -1086,6 +1086,10 @@ a base-only rewrite stages just the base level after warmup. Build both
 `xg_xs` and `d3d12_xs` from the tree under test. Use `--raw-tail-batch`
 to repeat this check with 128 arrays. The 1,280 subresources cross both
 CPU packing and host copy batch boundaries, including a split within an array.
+Use `--raw-tail-stream` to submit 311 arrays after storage notifications.
+This puts 3,110 subresources through five CPU batches. It checks every
+row after repeated buffer reuse and after revoking and restoring access to
+the first array. The list stays unchanged across submissions.
 
 Use `--raw-first-refresh` with CPU detiling to force a refresh of unchanged
 raw texture arrays immediately after the initial upload. It must reserve
@@ -1136,11 +1140,14 @@ suspend an active image. Leave sweeps enabled and run both sweep modes.
 
 With `XS_TEST_TEXTURE_PRESSURE=1`, the fixture puts the tail of a 1,024-image
 dirty queue in the rotating cold scan. It checks the byte count before
-present and reads back the last image. It then changes an unsampled texel
-in each of 640 placed images and reports a storage write. Limiting the
-queue to eight output slots must leave 632 checks pending. The next
-submission must pick up every deferred image. The test reads a deferred
-image back and compares all of its pixels.
+present and reads back the last image. Then eight clean checks exhaust the
+initial drain budget. The cold scan and late drain both see the next two
+changes. Each image must be uploaded once, with valid layout transitions.
+
+The fixture also changes an unsampled texel in each of 640 placed images
+and reports a storage write. Limiting the queue to eight output slots must
+leave 632 checks pending. The next submission must pick up every deferred
+image. The test reads a deferred image back and compares all of its pixels.
 
 `texture-publication-parity.c` checks the experimental compatible-texture
 publication guard (`XS_TEXTURE_PUBLISH_HOLD=1`). A replacement immutable

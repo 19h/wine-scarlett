@@ -10947,7 +10947,8 @@ static bool xs_prepare_gpu_detile(struct xs_cmd_queue *q,
 struct xs_texture_upload_status
 {
     UINT64 checksum;
-    bool started, forced, refreshed, failed, compared, unchanged, base_ready;
+    UINT32 hash_head, hash_next; /* One-based indices within this submission. */
+    bool started, forced, refreshed, failed, compared, unchanged, base_ready, superseded;
 };
 
 #define XS_TEXTURE_MAX_BANDS 16u
@@ -11024,6 +11025,13 @@ typedef HRESULT (__cdecl *xs_copy_texture_upload_rows_fn)(ID3D12GraphicsCommandL
         const struct vkd3d_texture_upload_region *, const UINT *);
 typedef HRESULT (__cdecl *xs_copy_texture_span_fn)(void *, void *, UINT32, const void *, UINT64, UINT64, UINT32, UINT32);
 
+struct xs_texture_workset
+{
+    struct xs_texture_upload *jobs;
+    struct xs_texture_pack_task *tasks;
+    UINT32 count;
+};
+
 struct xs_texture_upload_batch
 {
     struct xs_upload_recording *upload;
@@ -11036,11 +11044,10 @@ struct xs_texture_upload_batch
     xg_get_texture_band_layout_fn get_bands;
     xg_copy_texture_band_fn copy_band;
     xg_copy_texture_rows_fn copy_rows;
-    struct xs_texture_upload *jobs;
-    struct xs_texture_pack_task *tasks;
+    struct xs_texture_workset current, pending;
     ID3D12Resource *detile_scratch;
     UINT64 cpu_bytes, detile_bytes;
-    UINT32 count, capacity;
+    UINT32 capacity;
     bool recorded, check_only;
 };
 
@@ -11053,10 +11060,15 @@ C_ASSERT(XS_TEXTURE_PACK_BATCH_SIZE <= UINT16_MAX);
 
 /* One CPU worker join can cover many ordered host copy batches. Keep
  * the row tasks with their jobs so only the small fallback uses the stack. */
-struct xs_texture_upload_storage
+struct xs_texture_pack_buffer
 {
     struct xs_texture_upload jobs[XS_TEXTURE_PACK_BATCH_SIZE];
     struct xs_texture_pack_task tasks[XS_TEXTURE_PACK_BATCH_SIZE * XS_TEXTURE_PACK_WORKERS];
+};
+
+struct xs_texture_upload_storage
+{
+    struct xs_texture_pack_buffer buffers[2]; /* One packing, one owned by the submitter. */
 };
 
 struct xs_texture_pack
@@ -11484,11 +11496,11 @@ static bool xs_record_texture_regions(struct xs_texture_upload_batch *batch, UIN
     bool partial = false;
     UINT32 i, count = 0;
 
-    *end = batch->count;
+    *end = batch->current.count;
     if (!batch->copy_uploads) return false;
-    for (i = first; i < batch->count; ++i)
+    for (i = first; i < batch->current.count; ++i)
     {
-        const struct xs_texture_upload *job = &batch->jobs[i];
+        const struct xs_texture_upload *job = &batch->current.jobs[i];
         const struct xs_resource *res = job->res;
         UINT32 j, spans = max(job->band_span_count, 1);
 
@@ -11522,7 +11534,7 @@ static UINT32 xs_record_texture_uploads(struct xs_device *dev, struct xs_texture
 
     for (i = first; i < end; ++i)
     {
-        struct xs_texture_upload *job = &batch->jobs[i];
+        struct xs_texture_upload *job = &batch->current.jobs[i];
         struct xs_resource *res = job->res;
 
         if (!job->copied)
@@ -11587,23 +11599,17 @@ static UINT32 xs_record_texture_uploads(struct xs_device *dev, struct xs_texture
     return end;
 }
 
-static bool xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_upload_batch *batch)
+static bool xs_start_texture_pack(struct xs_device *dev, struct xs_texture_upload_batch *batch)
 {
-    struct xs_texture_pack pack = {.dev = dev, .jobs = batch->jobs, .tasks = batch->tasks, .copy_span = batch->copy_span,
+    struct xs_texture_pack pack = {.dev = dev, .jobs = batch->current.jobs, .tasks = batch->current.tasks, .copy_span = batch->copy_span,
             .get_bands = batch->get_bands, .copy_band = batch->copy_band, .reserve_lock = SRWLOCK_INIT,
             .check_only = batch->check_only};
-    D3D12_RESOURCE_BARRIER scratch = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-            .Transition = {batch->detile_scratch, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE}};
-    PTP_WORK work = NULL;
     UINT32 i;
-    bool dump;
 
-    if (!batch->count) return true;
     if (batch->cpu_bytes >= (256u << 10)) pack.copy_rows = batch->copy_rows;
-    for (i = 0; i < batch->count; ++i)
+    for (i = 0; i < batch->current.count; ++i)
     {
-        struct xs_texture_upload *job = &batch->jobs[i];
+        struct xs_texture_upload *job = &batch->current.jobs[i];
         UINT32 part;
 
         if (job->gpu_detile) continue;
@@ -11611,9 +11617,9 @@ static bool xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_up
         {
             UINT32 first = i;
 
-            while (i + 1 < batch->count)
+            while (i + 1 < batch->current.count)
             {
-                const struct xs_texture_upload *next = &batch->jobs[i + 1];
+                const struct xs_texture_upload *next = &batch->current.jobs[i + 1];
 
                 if (next->res != job->res || next->src_offset != job->src_offset || next->src_size != job->src_size
                         || next->gpu_detile || !next->try_delta || next->source->unsupported)
@@ -11635,6 +11641,7 @@ static bool xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_up
                     part * job->rows / XS_TEXTURE_PACK_WORKERS, (part + 1) * job->rows / XS_TEXTURE_PACK_WORKERS};
         job->copied = true;
     }
+    TRACE("Scheduled %u texture subresources in %u CPU tasks.\n", batch->current.count, pack.count);
     if (batch->cpu_bytes >= (64u << 10) && pack.count > 1)
     {
         struct xs_texture_pack *shared_pack = dev->tex_detile_pack;
@@ -11649,26 +11656,36 @@ static bool xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_up
         {
             UINT32 nhelpers = min(pack.count, XS_TEXTURE_PACK_WORKERS);
             *shared_pack = pack;
-            work = dev->tex_detile_work;
-            for (i = 1; i < nhelpers; ++i) SubmitThreadpoolWork(work);
-            xs_detile_uploads(NULL, shared_pack, NULL);
-            WaitForThreadpoolWorkCallbacks(work, FALSE);
-            pack.next = shared_pack->next;
+            for (i = 1; i < nhelpers; ++i) SubmitThreadpoolWork(dev->tex_detile_work);
+            return true;
         }
-        else
-            xs_detile_uploads(NULL, &pack, NULL);
     }
-    else
-        xs_detile_uploads(NULL, &pack, NULL);
+    xs_detile_uploads(NULL, &pack, NULL);
+    return false;
+}
 
-    for (i = 0; i < batch->count; ++i)
-        if (batch->jobs[i].rows_failed)
-            batch->jobs[i].copied = xs_pack_texture_subresource(&batch->jobs[i]);
+static void xs_join_texture_pack(struct xs_device *dev)
+{
+    xs_detile_uploads(NULL, dev->tex_detile_pack, NULL);
+    WaitForThreadpoolWorkCallbacks(dev->tex_detile_work, FALSE);
+}
+
+static bool xs_finish_texture_uploads(struct xs_device *dev, struct xs_texture_upload_batch *batch)
+{
+    D3D12_RESOURCE_BARRIER scratch = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            .Transition = {batch->detile_scratch, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE}};
+    UINT32 i;
+    bool dump;
+
+    for (i = 0; i < batch->current.count; ++i)
+        if (batch->current.jobs[i].rows_failed)
+            batch->current.jobs[i].copied = xs_pack_texture_subresource(&batch->current.jobs[i]);
 
     if (!batch->list)
-        for (i = 0; i < batch->count; ++i)
+        for (i = 0; i < batch->current.count; ++i)
         {
-            const struct xs_texture_upload *job = &batch->jobs[i];
+            const struct xs_texture_upload *job = &batch->current.jobs[i];
 
             if (batch->check_only)
             {
@@ -11681,7 +11698,6 @@ static bool xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_up
             }
         }
 
-    TRACE("Prepared %u texture subresources in %u CPU tasks.\n", batch->count, pack.count);
     dump = XS_GETENV("XS_DUMP_FRAME") && dev->dbg_present_count >= 798 && dev->dbg_present_count <= 812;
     if (batch->detile_bytes)
     {
@@ -11692,9 +11708,9 @@ static bool xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_up
          * One transition makes every range visible to the ordered copies. */
         ID3D12GraphicsCommandList_SetComputeRootSignature(batch->list, dev->detile_rs);
         ID3D12GraphicsCommandList_SetPipelineState(batch->list, dev->detile_pso);
-        for (i = 0; i < batch->count; ++i)
+        for (i = 0; i < batch->current.count; ++i)
         {
-            const struct xs_texture_upload *job = &batch->jobs[i];
+            const struct xs_texture_upload *job = &batch->current.jobs[i];
 
             if (!job->gpu_detile) continue;
             ID3D12GraphicsCommandList_SetComputeRoot32BitConstants(batch->list, 0,
@@ -11707,7 +11723,7 @@ static bool xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_up
         __atomic_fetch_add(&xs_ft_ticks[XS_FT_UP_TEX_GPU], xs_ft_now() - recorded_at, __ATOMIC_RELAXED);
         ID3D12GraphicsCommandList_ResourceBarrier(batch->list, 1, &scratch);
     }
-    for (i = 0; i < batch->count; )
+    for (i = 0; i < batch->current.count; )
         i = xs_record_texture_uploads(dev, batch, i, dump);
     if (batch->detile_bytes)
     {
@@ -11716,9 +11732,74 @@ static bool xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_up
         ID3D12GraphicsCommandList_ResourceBarrier(batch->list, 1, &scratch);
         batch->detile_bytes = 0;
     }
-    batch->count = 0;
-    batch->cpu_bytes = 0;
     return true;
+}
+
+/* Dispatch at most one CPU pack at a time. While it runs the submitter
+ * can record the preceding pack and lay out the next one. Both operations
+ * stay on the original thread and all copies retain their input order. */
+static bool xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_upload_batch *batch, bool last)
+{
+    bool pending = batch->pending.count != 0;
+    bool running;
+
+    if (pending) xs_join_texture_pack(dev);
+    running = batch->current.count && xs_start_texture_pack(dev, batch);
+    if (pending)
+    {
+        struct xs_texture_workset current = batch->current;
+        bool ok;
+
+        batch->current = batch->pending;
+        ok = xs_finish_texture_uploads(dev, batch);
+        batch->pending.count = 0;
+        batch->current = current;
+        if (!ok)
+        {
+            if (running) xs_join_texture_pack(dev);
+            return false;
+        }
+    }
+
+    batch->cpu_bytes = 0;
+    if (running && !last && batch->pending.jobs)
+    {
+        struct xs_texture_workset spare = batch->pending;
+
+        batch->pending = batch->current;
+        batch->current = spare;
+        return true;
+    }
+    if (running) xs_join_texture_pack(dev);
+    if (batch->current.count && !xs_finish_texture_uploads(dev, batch)) return false;
+    batch->current.count = 0;
+    return true;
+}
+
+/* The late raw drain follows descriptor publication. It can observe a
+ * different readable mip set for an image already returned by the first
+ * collection. Keep its newest check, in order, and leave all references
+ * with the submitter. No two CPU packs may update the same mip history. */
+static void xs_plan_texture_checks(const struct xs_dirty_tex_item *texs,
+        struct xs_texture_upload_status *status, UINT32 count)
+{
+    UINT32 i;
+
+    for (i = 0; i < count; ++i)
+    {
+        UINT_PTR key = (UINT_PTR)texs[i].res >> 4;
+        UINT32 slot = (key ^ (key >> 17)) % count;
+        UINT32 link;
+
+        for (link = status[slot].hash_head; link; link = status[link - 1].hash_next)
+        {
+            if (texs[link - 1].res != texs[i].res) continue;
+            status[link - 1].superseded = true;
+            break;
+        }
+        status[i].hash_next = status[slot].hash_head;
+        status[slot].hash_head = i + 1;
+    }
 }
 
 static bool xs_process_placed_textures(struct xs_upload_recording *upload,
@@ -11729,8 +11810,9 @@ static bool xs_process_placed_textures(struct xs_upload_recording *upload,
     struct xs_texture_upload_status stack_status[256] = {0}, *status = stack_status;
     struct xs_texture_upload inline_jobs[VKD3D_TEXTURE_UPLOAD_BATCH_SIZE];
     struct xs_texture_pack_task inline_tasks[VKD3D_TEXTURE_UPLOAD_BATCH_SIZE * XS_TEXTURE_PACK_WORKERS];
-    struct xs_texture_upload_batch batch = {.upload = upload, .list = upload->list, .jobs = inline_jobs,
-            .tasks = inline_tasks, .capacity = ARRAY_SIZE(inline_jobs), .check_only = check_only};
+    struct xs_texture_upload_batch batch = {.upload = upload, .list = upload->list,
+            .current = {.jobs = inline_jobs, .tasks = inline_tasks},
+            .capacity = ARRAY_SIZE(inline_jobs), .check_only = check_only};
     struct xs_texture_upload_storage *storage = dev->texture_upload_storage;
     bool grow = !storage;
     static xs_copy_texture_uploads_fn copy_uploads;
@@ -11747,14 +11829,16 @@ static bool xs_process_placed_textures(struct xs_upload_recording *upload,
 
     if (storage)
     {
-        batch.jobs = storage->jobs;
-        batch.tasks = storage->tasks;
-        batch.capacity = ARRAY_SIZE(storage->jobs);
+        batch.current.jobs = storage->buffers[0].jobs;
+        batch.current.tasks = storage->buffers[0].tasks;
+        batch.capacity = ARRAY_SIZE(storage->buffers[0].jobs);
     }
 
     if (count > ARRAY_SIZE(stack_status)
             && !(status = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)count * sizeof(*status))))
         return false;
+
+    if (count > 1) xs_plan_texture_checks(texs, status, count);
 
     if (InitOnceBeginInitialize(&copy_init, 0, &pending, NULL) && pending)
     {
@@ -11791,7 +11875,7 @@ static bool xs_process_placed_textures(struct xs_upload_recording *upload,
         D3D12_RESOURCE_DESC clean;
         UINT32 sub, first, end;
 
-        if (!res || !res->host_res || !res->cpu_ptr || !res->xg_comp)
+        if (status[ti].superseded || !res || !res->host_res || !res->cpu_ptr || !res->xg_comp)
             continue;
         readable_set_changed = res->uploaded_subres_mask != texs[ti].readable_mask
                 || res->uploaded_subres_count != texs[ti].readable_count;
@@ -11896,19 +11980,27 @@ static bool xs_process_placed_textures(struct xs_upload_recording *upload,
 
             /* Grow only on overflow. A failed allocation leaves both
              * inline arrays usable for the remainder of this upload. */
-            if (batch.count == batch.capacity && grow)
+            if (batch.current.count == batch.capacity && grow)
             {
                 grow = false;
                 if ((storage = HeapAlloc(GetProcessHeap(), 0, sizeof(*storage))))
                 {
                     dev->texture_upload_storage = storage;
-                    memcpy(storage->jobs, inline_jobs, sizeof(inline_jobs));
-                    batch.jobs = storage->jobs;
-                    batch.tasks = storage->tasks;
-                    batch.capacity = ARRAY_SIZE(storage->jobs);
+                    memcpy(storage->buffers[0].jobs, inline_jobs, sizeof(inline_jobs));
+                    batch.current.jobs = storage->buffers[0].jobs;
+                    batch.current.tasks = storage->buffers[0].tasks;
+                    batch.capacity = ARRAY_SIZE(storage->buffers[0].jobs);
                 }
             }
-            if (batch.count == batch.capacity && !xs_flush_texture_uploads(dev, &batch)) goto retry;
+            if (batch.current.count == batch.capacity)
+            {
+                if (storage && !check_only && !try_gpu && !batch.pending.jobs)
+                {
+                    batch.pending.jobs = storage->buffers[1].jobs;
+                    batch.pending.tasks = storage->buffers[1].tasks;
+                }
+                if (!xs_flush_texture_uploads(dev, &batch, false)) goto retry;
+            }
             if (check_only)
             {
                 if (!job.defer_checksum && ((!job.try_delta || !job.source->captured || job.source->unsupported)
@@ -11920,7 +12012,7 @@ static bool xs_process_placed_textures(struct xs_upload_recording *upload,
                             job.rows, &job.footprint, &job.detile))
             {
                 if (job.bytes > XS_GPU_DETILE_SCRATCH - batch.detile_bytes
-                        && !xs_flush_texture_uploads(dev, &batch)) goto retry;
+                        && !xs_flush_texture_uploads(dev, &batch, true)) goto retry;
                 job.footprint.Offset = batch.detile_bytes;
                 batch.detile_bytes += (job.bytes + 511) & ~(UINT64)511;
                 job.buffer = batch.detile_scratch = q->detile_scratch;
@@ -11928,18 +12020,22 @@ static bool xs_process_placed_textures(struct xs_upload_recording *upload,
             }
             else
             {
-                if (!((job.try_delta || job.try_bands) && job.source->captured && !job.source->unsupported)
-                        && !xs_reserve_texture_upload(dev, &job))
+                bool reserve = !((job.try_delta || job.try_bands) && job.source->captured && !job.source->unsupported);
+
+                /* A previous pack can still be reserving changed spans from
+                 * the same upload chunks. Share its reservation lock. */
+                if (reserve && !(batch.pending.count ? xs_ensure_texture_upload(dev->tex_detile_pack, &job)
+                        : xs_reserve_texture_upload(dev, &job)))
                 {
                     status[ti].failed = true;
                     break;
                 }
                 batch.cpu_bytes += job.linear_copy ? job.src_size : job.bytes;
             }
-            batch.jobs[batch.count++] = job;
+            batch.current.jobs[batch.current.count++] = job;
         }
     }
-    if (!xs_flush_texture_uploads(dev, &batch)) goto retry;
+    if (!xs_flush_texture_uploads(dev, &batch, true)) goto retry;
     xs_texture_upload_target(&batch, NULL);
 
     for (ti = 0; ti < count; ++ti)

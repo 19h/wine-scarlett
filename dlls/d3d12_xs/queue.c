@@ -2974,6 +2974,7 @@ enum { XS_HELD_PART, XS_HELD_SIGNAL, XS_HELD_FENCE_WAIT, XS_HELD_PRESENT };
 struct xs_held
 {
     struct xs_held             *next;
+    struct xs_submission_ticket ticket;
     UINT8                       kind;
     bool                        deferred;    /* coalesced: waits for the next ordering point (xs_sched_flush_locked) */
     struct xs_host_list        *recording;   /* retained until this submission reaches the host queue */
@@ -3688,9 +3689,31 @@ static bool xs_sched_fence_ready(struct xs_device *dev, struct xs_held *h)
     return ID3D12Fence_GetCompletedValue(h->host_fence) >= h->fence_val;
 }
 
+/* Keep a handoff visible until its host epoch is published. A delayed
+ * piece inherits the original serial before ExecuteCommandLists returns,
+ * including when it is already being pumped on another thread. */
+static void xs_ticket_begin(struct xs_device *dev, struct xs_submission_ticket *ticket, UINT64 serial)
+{
+    AcquireSRWLockExclusive(&dev->ticket_lock);
+    ticket->serial = serial ? serial : ++dev->ticket_serial;
+    ticket->prev = &dev->tickets;
+    if ((ticket->next = dev->tickets)) ticket->next->prev = &ticket->next;
+    dev->tickets = ticket;
+    ReleaseSRWLockExclusive(&dev->ticket_lock);
+}
+
+static void xs_ticket_end(struct xs_device *dev, struct xs_submission_ticket *ticket)
+{
+    AcquireSRWLockExclusive(&dev->ticket_lock);
+    *ticket->prev = ticket->next;
+    if (ticket->next) ticket->next->prev = ticket->prev;
+    ReleaseSRWLockExclusive(&dev->ticket_lock);
+}
+
 static void xs_held_free(struct xs_device *dev, struct xs_held *h)
 {
     if (!h) return;
+    if (h->kind == XS_HELD_PART) xs_ticket_end(dev, &h->ticket);
     xs_readbacks_release(h->rb, h->rb_count);
     if (h->recording) xs_device_put_host_list(dev, h->recording);
     if (h->fence_event) xs_set_fence_callback(h->host_fence, h->fence_val, h, xs_sched_fence_completed, FALSE);
@@ -3736,12 +3759,13 @@ static void xs_held_land_signal(struct xs_cmd_queue *q, const struct xs_held *h)
 }
 
 static bool xs_cq_hold_unit(struct xs_cmd_queue *q, const struct xs_unit *u, bool deferred, UINT64 stage_seq,
-        bool stage_writes, struct xs_stage_late *late)
+        bool stage_writes, struct xs_stage_late *late, UINT64 serial)
 {
     struct xs_held *h = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*h) + u->wait_count * sizeof(*h->waits)
             + u->dw_count * sizeof(*h->dw) + u->rb_count * sizeof(*h->rb));
     if (!h) return false;
     h->kind = XS_HELD_PART;
+    xs_ticket_begin(q->dev, &h->ticket, serial);
     h->deferred = deferred;
     h->stage_seq = stage_seq;
     h->stage_writes = stage_writes;
@@ -4507,7 +4531,7 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
 
 /* ExecuteCommandLists with the queue order of "Queue order" above. */
 static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd_list *const *lists, UINT64 stage_seq,
-        bool stage_writes, struct xs_stage_late *late)
+        bool stage_writes, struct xs_stage_late *late, UINT64 serial)
 {
     struct xs_device *dev = q->dev;
     struct xs_unit stack_units[64], *units = stack_units;
@@ -4621,7 +4645,7 @@ static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd
     for (i = k; i < n; ++i)
     {
         if (!units[i].recording) continue;
-        if (!xs_cq_hold_unit(q, &units[i], defer, stage_seq, stage_writes, late))
+        if (!xs_cq_hold_unit(q, &units[i], defer, stage_seq, stage_writes, late, serial))
         {
             hold_failed = true;
             break;
@@ -4672,9 +4696,11 @@ static void xs_cq_exec_ordered(struct xs_cmd_queue *q, UINT count, struct xs_cmd
 
 static void WINAPI xs_cq_ExecuteCommandLists(struct xs_cmd_queue *q, UINT count, struct xs_cmd_list *const *lists)
 {
+    struct xs_submission_ticket ticket = {0};
     LONG64 ft0 = xs_ft_now();
     UINT64 stage_seq = 0;
     bool stage_writes = false;
+    if (q->dev) xs_ticket_begin(q->dev, &ticket, 0);
     /* a submission ends the validity of staged snapshots of title memory (see xs_stage_va_to_transient_ring) */
     if (q->dev) InterlockedIncrement(&q->dev->stage_epoch);
     /* Mirror slots of title memory are brought up to date here, where the title hands the lists over, and not where
@@ -4690,13 +4716,14 @@ static void WINAPI xs_cq_ExecuteCommandLists(struct xs_cmd_queue *q, UINT count,
     {
         struct xs_stage_late *late = xs_stage_late_capture(q->dev, lists, count);
 
-        xs_cq_exec_ordered(q, count, lists, stage_seq, stage_writes, late);
+        xs_cq_exec_ordered(q, count, lists, stage_seq, stage_writes, late, ticket.serial);
         xs_stage_late_release(late);
     }
-    else xs_cq_exec_ordered(q, count, lists, stage_seq, stage_writes, NULL);
+    else xs_cq_exec_ordered(q, count, lists, stage_seq, stage_writes, NULL, ticket.serial);
     if (q->dev)
     {
         UINT qt = (UINT)q->m_Type <= 3u ? (UINT)q->m_Type : 1u;
+        xs_ticket_end(q->dev, &ticket);
         __atomic_fetch_add(&q->dev->hud_q_submits[qt], 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&q->dev->hud_q_cls, (LONG)count, __ATOMIC_RELAXED);
     }

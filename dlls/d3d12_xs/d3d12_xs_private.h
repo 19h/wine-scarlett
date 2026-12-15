@@ -735,6 +735,13 @@ struct xs_desc_token
 };
 
 /* Deferred host Vulkan resource release entry */
+/* One CPU handoff can split into several independently held queue pieces. */
+struct xs_submission_ticket
+{
+    struct xs_submission_ticket *next, **prev;
+    UINT64 serial;
+};
+
 struct xs_retired_host_res
 {
     ID3D12Resource *res;
@@ -743,12 +750,13 @@ struct xs_retired_host_res
     bool            unmap;
     bool            is_pooled;
     bool            swept_raw;
+    bool            armed;
     UINT8           pool_idx;
     UINT32          pool_block;
     UINT64          pool_off;
     UINT64          pool_size;
     ULONGLONG       retire_ms;
-    UINT64          retire_frame, retire_epoch;
+    UINT64          retire_frame, retire_epoch, retire_serial;
 };
 
 /* 0 = DEFAULT non-RT/DS textures, 1 = DEFAULT buffers, 2 = UPLOAD buffers (one host mapping per block) */
@@ -906,6 +914,9 @@ struct xs_device
     struct xs_cmd_queue  *epoch_queues[16];
     LONG                  epoch_queue_count;
     LONG64                submit_epoch;
+    SRWLOCK               ticket_lock;
+    UINT64                ticket_serial;
+    struct xs_submission_ticket *tickets;
     LONG64                vram_placed_bytes; /* device-local bytes backing title resources (budgeted) */
     UINT64                local_raw_pool_bytes; /* CPU-mapped VRAM reserved by the raw SRV pool, under pool_lock */
     ID3D12Resource       *diag_buf;          /* XS_DIAG_TAGS: CPU-readable R32_UINT ring */

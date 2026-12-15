@@ -12802,7 +12802,7 @@ growth_done:
 static bool xs_retired_in_order(const struct xs_retired_host_res *prev, const struct xs_retired_host_res *next)
 {
     return prev->swept_raw == next->swept_raw
-            && prev->retire_ms <= next->retire_ms && prev->retire_epoch <= next->retire_epoch
+            && prev->retire_ms <= next->retire_ms
             && prev->retire_frame <= next->retire_frame;
 }
 
@@ -12862,7 +12862,7 @@ static void xs_device_defer_release_host_ex(struct xs_device *dev, ID3D12Resourc
     *entry = (struct xs_retired_host_res){.res = res, .obj = obj, .sparse = sparse,
             .unmap = unmap, .is_pooled = is_pooled, .swept_raw = swept_raw, .pool_idx = pool_idx, .pool_block = pool_block,
             .pool_off = pool_off, .pool_size = pool_size, .retire_ms = GetTickCount64(),
-            .retire_frame = dev->dbg_present_count, .retire_epoch = (UINT64)dev->submit_epoch};
+            .retire_frame = dev->dbg_present_count, .retire_epoch = __atomic_load_n(&dev->submit_epoch, __ATOMIC_ACQUIRE)};
     if (dev->retired_count && !xs_retired_in_order(entry - 1, entry))
         dev->retired_unordered = true;
     dev->retired_count++;
@@ -12898,29 +12898,71 @@ void xs_device_retire_host_object(struct xs_device *dev, IUnknown *obj)
     xs_device_defer_release_host_ex(dev, NULL, obj, false, false, false, 0, 0, 0, 0, NULL);
 }
 
-static bool xs_retired_due(const struct xs_retired_host_res *entry, ULONGLONG now_ms,
-        UINT64 safe_epoch, UINT64 now_frame, UINT64 grace_frames)
+static bool xs_retired_settled(const struct xs_retired_host_res *entry, ULONGLONG now_ms,
+        UINT64 now_frame, UINT64 grace_frames)
 {
+    if (entry->armed || entry->retire_serial) return true;
     if (entry->swept_raw)
         /* RAW_SWEEP already verified 0 descriptor references in all heaps across two sweeps.
          * Release after the GPU finishes all prior submissions plus a 2 s / 32-frame safety margin. */
         return now_ms >= entry->retire_ms && now_ms - entry->retire_ms >= 2000
-                && entry->retire_epoch <= safe_epoch
                 && now_frame >= entry->retire_frame + 32;
     /* A 15 s cap on the frame grace keeps slow presents from exhausting video memory. */
     return now_ms >= entry->retire_ms && now_ms - entry->retire_ms >= 3000
-            && entry->retire_epoch <= safe_epoch
             && (now_frame >= entry->retire_frame + grace_frames || now_ms - entry->retire_ms >= 15000);
+}
+
+struct xs_retire_window
+{
+    UINT64 serial, handed_off, submitted, completed;
+    UINT32 delayed_cpu, delayed_gpu;
+};
+
+static void xs_retire_snapshot(struct xs_device *dev, struct xs_retire_window *window)
+{
+    struct xs_submission_ticket *ticket;
+
+    AcquireSRWLockShared(&dev->ticket_lock);
+    window->handed_off = window->serial = dev->ticket_serial;
+    for (ticket = dev->tickets; ticket; ticket = ticket->next)
+        if (ticket->serial <= window->handed_off) window->handed_off = ticket->serial - 1;
+    window->submitted = __atomic_load_n(&dev->submit_epoch, __ATOMIC_ACQUIRE);
+    ReleaseSRWLockShared(&dev->ticket_lock);
+    window->completed = xs_device_gpu_safe_epoch(dev);
+}
+
+/* A release-time fence misses work that reaches the queue through an old
+ * binding during the grace period. Freeze the CPU cutoff once, let those
+ * handoffs finish, then freeze the GPU cutoff. Never wait for newer work
+ * on every present or a continuously busy queue would prevent retirement. */
+static bool xs_retired_due(struct xs_retired_host_res *entry, struct xs_retire_window *window)
+{
+    if (!entry->armed)
+    {
+        if (!entry->retire_serial)
+        {
+            entry->retire_serial = window->serial;
+            if (entry->retire_epoch <= window->completed && entry->retire_serial > window->handed_off)
+                ++window->delayed_cpu;
+        }
+        if (entry->retire_serial > window->handed_off) return false;
+        if (entry->retire_epoch <= window->completed && window->submitted > window->completed)
+            ++window->delayed_gpu;
+        entry->retire_epoch = max(entry->retire_epoch, window->submitted);
+        entry->armed = true;
+    }
+    return entry->retire_epoch <= window->completed;
 }
 
 void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all)
 {
+    struct xs_retire_window window = {0};
     struct xs_retired_host_res stack_due[64];
     struct xs_retired_host_res *due = stack_due, *allocated = NULL, *entries;
     UINT32 due_cap = ARRAY_SIZE(stack_due), due_cnt = 0;
     UINT32 i, keep = 0;
     ULONGLONG now_ms;
-    UINT64 safe_epoch, now_frame;
+    UINT64 now_frame;
     static UINT64 grace_frames = ~0ull;
     if (!dev) return;
     now_ms = force_all ? 0 : GetTickCount64();
@@ -12928,8 +12970,8 @@ void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all)
      * resource AND a grace period: Scarlett keeps freed memory mapped, so stale descriptors left in heaps merely
      * read old data there, whereas a destroyed VkBuffer/VkImage faults the GPU (MMU / Xid 31). */
     if (grace_frames == ~0ull) { const char *e = XS_GETENV("XS_RELEASE_FRAMES"); grace_frames = (e && *e) ? strtoull(e, NULL, 0) : 240; }
-    safe_epoch = force_all ? 0 : xs_device_gpu_safe_epoch(dev);
     now_frame = dev->dbg_present_count;
+    if (!force_all) xs_retire_snapshot(dev, &window);
 
     xs_dev_lock_enter(&dev->lock);
     if (!dev->retired_res)
@@ -12949,27 +12991,23 @@ void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all)
     else if (dev->retired_count && !dev->retired_unordered
             && entries[dev->retired_count - 1].retire_frame <= UINT64_MAX - grace_frames)
     {
-        /* All parts of the retirement test are ordered, so only a prefix
-         * can be due. Leave the protected suffix in place on the present path. */
-        if (xs_retired_due(entries, now_ms, safe_epoch, now_frame, grace_frames))
+        /* Arm a bounded batch together even if the first entry still waits
+         * on its fence. The first unexpired entry protects the suffix. */
+        UINT32 limit = min(dev->retired_count, dev->retired_count > 4096u ? 2048u : 1024u);
+
+        for (i = 0; i < limit; ++i)
         {
-            UINT32 lo = 1, hi = dev->retired_count;
-            UINT32 max_drain = dev->retired_count > 4096u ? 2048u : 1024u;
-
-            while (lo < hi)
-            {
-                UINT32 mid = lo + (hi - lo) / 2;
-
-                if (xs_retired_due(&entries[mid], now_ms, safe_epoch, now_frame, grace_frames)) lo = mid + 1;
-                else hi = mid;
-            }
-            if (lo > max_drain) lo = max_drain;
-            if (lo > due_cap && (allocated = HeapAlloc(GetProcessHeap(), 0, lo * sizeof(*due))))
+            if (!xs_retired_settled(&entries[i], now_ms, now_frame, grace_frames)) break;
+            if (xs_retired_due(&entries[i], &window) && i == due_cnt) ++due_cnt;
+        }
+        if (due_cnt)
+        {
+            if (due_cnt > due_cap && (allocated = HeapAlloc(GetProcessHeap(), 0, due_cnt * sizeof(*due))))
             {
                 due = allocated;
-                due_cap = lo;
+                due_cap = due_cnt;
             }
-            due_cnt = min(lo, due_cap);
+            due_cnt = min(due_cnt, due_cap);
             memcpy(due, entries, due_cnt * sizeof(*due));
             dev->retired_first += due_cnt;
             dev->retired_count -= due_cnt;
@@ -12983,9 +13021,10 @@ void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all)
             UINT32 max_drain = dev->retired_count > 4096u ? 2048u : 1024u;
             for (i = 0; i < dev->retired_count; ++i)
             {
-                const struct xs_retired_host_res *entry = &entries[i];
+                struct xs_retired_host_res *entry = &entries[i];
 
-                if (due_cnt < max_drain && xs_retired_due(entry, now_ms, safe_epoch, now_frame, grace_frames))
+                if (due_cnt < max_drain && xs_retired_settled(entry, now_ms, now_frame, grace_frames)
+                        && xs_retired_due(entry, &window))
                 {
                     if (due_cnt == due_cap)
                     {
@@ -13022,6 +13061,10 @@ void xs_device_drain_retired_resources(struct xs_device *dev, bool force_all)
     }
     LeaveCriticalSection(&dev->lock);
 
+    if (window.delayed_cpu || window.delayed_gpu)
+        WARN("RETIRE_WINDOW f=%I64u cpu=%u gpu=%u handed=%I64u/%I64u completed=%I64u/%I64u drain=%u\n",
+                now_frame, window.delayed_cpu, window.delayed_gpu, window.handed_off, window.serial,
+                window.completed, window.submitted, due_cnt);
     for (i = 0; i < due_cnt; ++i)
     {
         if (due[i].obj)

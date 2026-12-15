@@ -165,6 +165,78 @@ static int check_pool_growth(HMODULE dll, struct xs_device *device)
     return 0;
 }
 
+/* Model a queue that accepts more work during the retirement grace period.
+ * Advance its real fence explicitly so the test has no GPU timing dependency. */
+static int check_retire_window(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue)
+{
+    struct xs_submission_ticket delayed = {0};
+    const D3D12_RESOURCE_DESC tex = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 256, 256, 1, 1,
+            DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, 0};
+    struct xs_mem_pool *pool = &device->mem_pools[0];
+    struct xs_resource *image;
+    UINT64 live, epoch;
+
+    EXPECT(queue->epoch_fence && !device->retired_count);
+    CHECK(METHOD(device, 44, placed_fn)(device, 0, &tex, D3D12_RESOURCE_STATE_COMMON,
+            NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&image));
+    EXPECT(image->host_is_pooled && !image->host_pool_idx);
+    live = pool->live_bytes;
+    IUnknown_Release((IUnknown *)image);
+    EXPECT(device->retired_count == 1 && live);
+    device->retired_res[device->retired_first].retire_ms = GetTickCount64() - 16000;
+    epoch = InterlockedIncrement64(&device->submit_epoch);
+    queue->epoch_last = epoch;
+    CHECK(present(queue));
+    EXPECT(device->retired_count == 1 && pool->live_bytes == live);
+    CHECK(ID3D12Fence_Signal(queue->epoch_fence, epoch));
+    /* A later, unrelated submission must not move the goalpost. */
+    queue->epoch_last = InterlockedIncrement64(&device->submit_epoch);
+    CHECK(present(queue));
+    EXPECT(!device->retired_count && !pool->live_bytes);
+    CHECK(ID3D12Fence_Signal(queue->epoch_fence, queue->epoch_last));
+    CHECK(METHOD(device, 44, placed_fn)(device, 0, &tex, D3D12_RESOURCE_STATE_COMMON,
+            NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&image));
+    IUnknown_Release((IUnknown *)image);
+    device->retired_res[device->retired_first].retire_ms = GetTickCount64() - 16000;
+    /* A delayed CPU handoff has no GPU fence value yet. */
+    delayed.serial = ++device->ticket_serial;
+    device->tickets = &delayed;
+    CHECK(present(queue));
+    EXPECT(device->retired_count == 1 && pool->live_bytes == live);
+    EXPECT(!device->retired_res[device->retired_first].armed);
+    queue->epoch_last = InterlockedIncrement64(&device->submit_epoch);
+    /* Leave newer work pending while the earlier handoff finishes. */
+    delayed.serial = ++device->ticket_serial;
+    CHECK(present(queue));
+    EXPECT(device->retired_count == 1 && pool->live_bytes == live);
+    EXPECT(device->retired_res[device->retired_first].armed);
+    CHECK(ID3D12Fence_Signal(queue->epoch_fence, queue->epoch_last));
+    CHECK(present(queue));
+    EXPECT(!device->retired_count && !pool->live_bytes);
+    device->tickets = NULL;
+    if (getenv("XS_TEST_RETIRE_HELD"))
+    {
+        void *allocator, *list;
+        UINT64 serial = device->ticket_serial;
+
+        CHECK(METHOD(device, 9, allocator_fn)(device, 0, GUID_EXPORT(IID_ID3D12CommandAllocator), &allocator));
+        CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL, GUID_EXPORT(IID_ID3D12GraphicsCommandList), &list));
+        CHECK(METHOD(list, 9, close_fn)(list));
+        EnterCriticalSection(&device->submit_lock);
+        METHOD(queue, 10, submit_fn)(queue, 1, &list);
+        EXPECT(queue->held_head && device->tickets && device->tickets->serial == serial + 1);
+        CHECK(present(queue));
+        EXPECT(!device->tickets && !queue->held_head);
+        LeaveCriticalSection(&device->submit_lock);
+        CHECK(ID3D12Fence_SetEventOnCompletion(queue->epoch_fence, queue->epoch_last, NULL));
+        EXPECT(ID3D12Fence_GetCompletedValue(queue->epoch_fence) == queue->epoch_last);
+        IUnknown_Release((IUnknown *)list);
+        IUnknown_Release((IUnknown *)allocator);
+    }
+    puts("Retirement covered late submissions and ignored unrelated work.");
+    return 0;
+}
+
 static int check_pool_growth_retire(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue)
 {
     const D3D12_RESOURCE_DESC tex = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 2048, 2048, 1, 1,
@@ -1072,9 +1144,10 @@ int main(void)
         CloseHandle(finished);
         return status;
     }
-    if (getenv("XS_TEST_POOL_GROWTH_RETIRE"))
+    if (getenv("XS_TEST_POOL_GROWTH_RETIRE") || getenv("XS_TEST_RETIRE_WINDOW"))
     {
-        int status = check_pool_growth_retire(dll, device, queue);
+        int status = getenv("XS_TEST_RETIRE_WINDOW") ? check_retire_window(dll, device, queue)
+                : check_pool_growth_retire(dll, device, queue);
 
         IUnknown_Release((IUnknown *)queue);
         IUnknown_Release((IUnknown *)device);

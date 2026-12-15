@@ -564,6 +564,17 @@ scan confirms the idle set after the first observation. Three presents
 drain it while retaining both views reused after the first batch and the
 original live binding. Add `XS_TEST_SWEEP_STOP=1` to exit with a pending batch.
 
+Run `raw-sweep-parity.exe` with `XS_TEST_RETIRE_WINDOW=1` to check a pooled
+texture released before later work enters the host queue. The test advances
+the queue fence manually and checks that continued submissions cannot starve
+retirement. Add `XS_TEST_RETIRE_HELD=1 XS_COALESCE_MS=1000` to test an actual
+deferred command list through a zero-plane present. Rebuild the fixture with
+the matching private header. In a title log, `RETIRE_WINDOW` counts newly
+delayed entries whose original release fence had already passed. An entry
+can appear at both the CPU handoff and GPU completion stages. The counters
+measure exposure to late submissions, without asserting a particular draw
+used the retired object.
+
 Under pressure each present examines at most 2,560 previously confirmed
 candidates and removes at most 2,048 copies. The next present rechecks the
 remaining candidates against current ownership, generation and age. The

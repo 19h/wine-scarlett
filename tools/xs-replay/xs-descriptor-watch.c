@@ -8,6 +8,8 @@
  * --paged-staged-wrap forces ring reuse between watched views in one submit.
  * Pass a byte width and watched page count after --write-payload,
  * --keep-payload or --revoke-payload to vary the distinct-view workload.
+ * Revocation alternates inaccessible and live payloads across descriptor pages,
+ * then restores access without moving the views.
  * --paged-history-limit checks descriptor reuse across a large dirty range.
  * --paged-history-stream checks the same pages in a single submit.
  * --paged-metadata reads back the GPU stride and record-count tables after
@@ -2156,7 +2158,8 @@ int main(int argc, char **argv)
             unsigned int variant = ((paged && !rewrite) || va_dense ? pass / 2 : pass) % 2;
             bool use_distant = ((pass + 1) / 2) % 2;
             bool revoked = revoke_payload && pass == WARMUP + 2;
-            DWORD protection;
+            SIZE_T payload_pitch = 2 * staged_stride * PAGE_SLOTS;
+            DWORD protections[PAGES], ignored;
             BYTE marker = 0x80 + pass;
 
             if (staged_rewrite && !staged_distinct) memset((BYTE *)data + WIDTH - 8, marker, 24);
@@ -2193,7 +2196,8 @@ int main(int argc, char **argv)
                 slot = page_slot(first_slot, page, scattered);
 
                 if (write_payload)
-                    memset((BYTE *)data + WIDTH + 2 * staged_stride * (slot - first_slot), marker, 2 * staged_stride * count);
+                    memset((BYTE *)data + WIDTH + 2 * staged_stride * (slot - first_slot),
+                            marker + page, 2 * staged_stride * count);
                 for (i = 0; i < count; ++i)
                     write_view_sized(heap, slot + i, staged ? staged_view_va(va, slot + i - first_slot, variant, staged_distinct, staged_stride)
                             : va + ((slot + i) % ACTIVE + variant) * 256, (!paged || va_dense) && i % 2, staged_width);
@@ -2206,9 +2210,17 @@ int main(int argc, char **argv)
             }
             device->dbg_present_count = 50 * pass;
             if (bound) QueryPerformanceCounter(&before);
-            if (revoked) EXPECT(VirtualProtect((BYTE *)data + WIDTH, PAGE, PAGE_NOACCESS, &protection));
+            /* Each descriptor page starts on a payload page boundary. Only
+             * the revoked sources should keep their previous snapshot. */
+            if (revoked)
+                for (page = 0; page < page_count; page += 2)
+                    EXPECT(VirtualProtect((BYTE *)data + WIDTH + page * payload_pitch, PAGE,
+                            PAGE_NOACCESS, &protections[page]));
             if (submit(queue, list, fence, done, pass + 1)) return 2;
-            if (revoked) EXPECT(VirtualProtect((BYTE *)data + WIDTH, PAGE, protection, &protection));
+            if (revoked)
+                for (page = 0; page < page_count; page += 2)
+                    EXPECT(VirtualProtect((BYTE *)data + WIDTH + page * payload_pitch, PAGE,
+                            protections[page], &ignored));
             if (bound)
             {
                 QueryPerformanceCounter(&after);
@@ -2216,21 +2228,25 @@ int main(int argc, char **argv)
             }
             if (staged)
             {
-                const struct xs_desc_entry *entry = &heap->entries[first_slot];
-                UINT64 offset = entry->staged_host_va - device->transient_gpu_va;
-
-                EXPECT(entry->gpu_va == staged_view_va(va, 0, variant, staged_distinct, staged_stride)
-                        && entry->staged_host_sz == staged_width);
-                EXPECT(!entry->native_buffer_va_generation);
-                EXPECT(offset < device->transient_size);
-                if ((staged_rewrite && !staged_distinct) || write_payload)
+                for (page = 0; page < (revoke_payload ? page_count : 1); ++page)
                 {
-                    BYTE expected[STAGED_MAX_WIDTH];
+                    const unsigned int index = page * PAGE_SLOTS;
+                    const struct xs_desc_entry *entry = &heap->entries[first_slot + index];
+                    UINT64 offset = entry->staged_host_va - device->transient_gpu_va;
 
-                    /* Each submit must refresh the shared range even when
-                     * it uses the same slot and layout as an older submit. */
-                    memset(expected, revoked ? marker - 2 : marker, staged_width);
-                    EXPECT(!memcmp((const BYTE *)device->transient_ptr + offset, expected, staged_width));
+                    EXPECT(entry->gpu_va == staged_view_va(va, index, variant, staged_distinct, staged_stride)
+                            && entry->staged_host_sz == staged_width);
+                    EXPECT(!entry->native_buffer_va_generation);
+                    EXPECT(offset < device->transient_size && staged_width <= device->transient_size - offset);
+                    if ((staged_rewrite && !staged_distinct) || write_payload)
+                    {
+                        BYTE expected[STAGED_MAX_WIDTH];
+
+                        /* Each submit must refresh the shared range even when
+                         * it uses the same slot and layout as an older submit. */
+                        memset(expected, marker + page - (revoked && !(page & 1) ? 2 : 0), staged_width);
+                        EXPECT(!memcmp((const BYTE *)device->transient_ptr + offset, expected, staged_width));
+                    }
                 }
             }
             else EXPECT(heap->entries[first_slot].staged_host_va == first->host_va + (first_slot % ACTIVE + variant) * 256);
@@ -2289,11 +2305,11 @@ int main(int argc, char **argv)
         {
             BYTE expected[STAGED_MAX_WIDTH];
 
-            memset(expected, 0x80 + PASSES, staged_width);
             for (page = 0; page < page_count; ++page)
             {
                 unsigned int start = page_slot(first_slot, page, false);
 
+                memset(expected, 0x80 + PASSES + page, staged_width);
                 for (slot = start; slot < start + ACTIVE; ++slot)
                 {
                     const struct xs_desc_entry *entry = &heap->entries[slot];

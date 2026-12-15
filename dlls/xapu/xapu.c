@@ -33,6 +33,7 @@
 #include "winbase.h"
 #include "winerror.h"
 #include "wine/debug.h"
+#include "unixlib.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(xapu);
 
@@ -71,7 +72,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(xapu);
 #define XAPU_STATE_NEED_MORE_INPUT       2u
 #define XAPU_STATE_MORE_OUTPUT_AVAILABLE 4u
 
-#define XAPU_MAX_OPUS_FRAMES 5760u
+static BOOL unix_ready;
 
 struct xapu_connect_input
 {
@@ -151,6 +152,7 @@ struct xapu_fbuf
 
 struct xapu_stream
 {
+    void            *decoder;
     bool             active;
     uint32_t         channels;
     bool             has_converter;
@@ -181,6 +183,9 @@ struct xapu_session
     uint32_t            res_count;
     uint32_t            commands;
     uint32_t            dequeued;
+    UINT                failed;
+    bool                heard;
+    float               pcm[2 * XAPU_MAX_OPUS_FRAMES];
 };
 
 static float clamp_pitch( float p )
@@ -232,49 +237,58 @@ static void fbuf_free( struct xapu_fbuf *b )
 
 static void stream_deactivate( struct xapu_stream *st )
 {
+    if (st->decoder) HeapFree( GetProcessHeap(), 0, st->decoder );
     fbuf_free( &st->in_buf );
     fbuf_free( &st->out_buf );
     memset( st, 0, sizeof(*st) );
 }
 
-/* RFC 6716 Opus TOC parser: returns exact 48 kHz PCM frame count in packet */
-static uint32_t opus_packet_samples_48k( const uint8_t *pkt, uint32_t len )
+static HRESULT init_decoder( struct xapu_stream *st, UINT channels )
 {
-    uint8_t toc, cfg, code;
-    uint32_t frame_samples, frames;
+    struct opus_init_params params = {0};
 
-    if (!pkt || len == 0) return 0;
-    toc = pkt[0];
-    cfg = (toc >> 3) & 0x1fu;
-    code = toc & 0x03u;
+    params.channels = channels;
+    params.decoder = (ULONG_PTR)st->decoder;
+    if (!st->decoder)
+    {
+        if (!unix_ready || WINE_UNIX_CALL( opus_init, &params )) return E_NOTIMPL;
+        if (!(st->decoder = HeapAlloc( GetProcessHeap(), 0, params.size ))) return E_OUTOFMEMORY;
+        params.decoder = (ULONG_PTR)st->decoder;
+    }
+    if (!WINE_UNIX_CALL( opus_init, &params )) return S_OK;
+    stream_deactivate( st );
+    return E_FAIL;
+}
 
-    if (cfg < 12)
-    {
-        static const uint32_t silk_tab[4] = { 480, 960, 1920, 2880 };
-        frame_samples = silk_tab[cfg & 3];
-    }
-    else if (cfg < 16)
-    {
-        frame_samples = (cfg & 1) ? 960u : 480u;
-    }
-    else
-    {
-        static const uint32_t celt_tab[4] = { 120, 240, 480, 960 };
-        frame_samples = celt_tab[cfg & 3];
-    }
+/* Decode the entire packet to advance prediction history even for preroll.
+ * Enqueue serializes access to the connection's scratch space. */
+static HRESULT decode_packet( struct xapu_session *s, struct xapu_stream *st,
+                              const struct xapu_process *cmd, const float **samples, UINT *frames )
+{
+    struct opus_decode_params params = {0};
+    UINT first, i;
 
-    if (code == 0) frames = 1;
-    else if (code == 1 || code == 2) frames = 2;
-    else
+    params.decoder = (ULONG_PTR)st->decoder;
+    params.input = (ULONG_PTR)cmd->input;
+    params.length = cmd->input_length;
+    params.output = (ULONG_PTR)s->pcm;
+    if (WINE_UNIX_CALL( opus_decode, &params ))
     {
-        if (len < 2) return 0;
-        frames = pkt[1] & 0x3fu;
-        if (frames == 0) frames = 1;
+        if (!s->failed++) WARN( "Invalid Opus packet, process %u, length %u.\n", s->process, params.length );
+        return XAPU_E_BAD_PACKET;
     }
-
-    if (frame_samples * frames > XAPU_MAX_OPUS_FRAMES)
-        return XAPU_MAX_OPUS_FRAMES;
-    return frame_samples * frames;
+    first = min( cmd->first_frame, params.frames );
+    *frames = min( cmd->frame_count, params.frames - first );
+    *samples = s->pcm + first * st->channels;
+    if (!s->heard && TRACE_ON(xapu))
+        for (i = 0; i < *frames * st->channels; ++i)
+            if (fabsf( (*samples)[i] ) > 0.0001f)
+            {
+                TRACE( "Opus PCM active, process %u, channels %u, frames %u.\n", s->process, st->channels, *frames );
+                s->heard = true;
+                break;
+            }
+    return S_OK;
 }
 
 static size_t converter_run( struct xapu_stream *st, float target, float ramp )
@@ -327,7 +341,8 @@ static float read_f32_unaligned( const uint8_t *src )
 static void process_decode_only( struct xapu_session *s, struct xapu_stream *st,
                                  const struct xapu_process *cmd, struct xapu_result *res )
 {
-    uint32_t decoded, first, frames, max_out_frames, bytes;
+    UINT frames, max_out_frames, bytes, i;
+    const float *samples;
 
     res->input = cmd->input;
     res->input_length = cmd->input_length;
@@ -339,21 +354,20 @@ static void process_decode_only( struct xapu_session *s, struct xapu_stream *st,
         return;
     }
 
-    decoded = opus_packet_samples_48k( cmd->input, cmd->input_length );
-    if (!decoded)
-    {
-        res->error = XAPU_E_BAD_PACKET;
-        return;
-    }
-
-    first = cmd->first_frame < decoded ? cmd->first_frame : decoded;
-    frames = decoded - first;
-    if (frames > cmd->frame_count) frames = cmd->frame_count;
+    if (FAILED( res->error = decode_packet( s, st, cmd, &samples, &frames ) )) return;
     max_out_frames = cmd->output_length / (4u * st->channels);
     if (frames > max_out_frames) frames = max_out_frames;
 
     bytes = frames * st->channels * 4u;
-    if (bytes) memset( cmd->output, 0, bytes );
+    if (st->channels == 2 && (s->options & XAPU_CONN_OPT_DEINTERLEAVED_OUTPUT))
+    {
+        for (i = 0; i < frames; ++i)
+        {
+            write_f32_unaligned( cmd->output + i * 4, samples[2 * i] );
+            write_f32_unaligned( cmd->output + (frames + i) * 4, samples[2 * i + 1] );
+        }
+    }
+    else if (bytes) memcpy( cmd->output, samples, bytes );
 
     res->frames = frames;
     res->output_length = bytes;
@@ -374,7 +388,7 @@ static void process_convert( struct xapu_session *s, struct xapu_stream *st,
     res->input_length = cmd->input_length;
     res->output = cmd->output;
 
-    if (!cmd->input || !cmd->output)
+    if ((!cmd->input && cmd->input_length) || !cmd->output)
     {
         res->error = E_INVALIDARG;
         return;
@@ -384,17 +398,15 @@ static void process_convert( struct xapu_session *s, struct xapu_stream *st,
     {
         if (cmd->input_length > 0)
         {
-            uint32_t decoded = opus_packet_samples_48k( cmd->input, cmd->input_length );
-            uint32_t first, count;
-            if (!decoded)
+            const float *samples;
+            UINT count;
+
+            if (FAILED( res->error = decode_packet( s, st, cmd, &samples, &count ) )) return;
+            if (!fbuf_append( &st->in_buf, samples, (size_t)count * ch ))
             {
-                res->error = XAPU_E_BAD_PACKET;
+                res->error = E_OUTOFMEMORY;
                 return;
             }
-            first = cmd->first_frame < decoded ? cmd->first_frame : decoded;
-            count = decoded - first;
-            if (count > cmd->frame_count) count = cmd->frame_count;
-            if (count) fbuf_append( &st->in_buf, NULL, (size_t)count * ch );
             added_frames = count;
         }
     }
@@ -625,6 +637,8 @@ HRESULT WINAPI XApuEnqueueCommand( struct xapu_session *s, const void *cmd_ptr, 
         else
         {
             memset( st, 0, sizeof(*st) );
+            if (s->process != XAPU_PROC_CONVERT_PCM &&
+                FAILED( res.error = init_decoder( st, act.channels ) )) break;
             st->active = true;
             st->channels = act.channels;
             st->has_converter = (s->process != XAPU_PROC_DECODE_OPUS);
@@ -638,6 +652,7 @@ HRESULT WINAPI XApuEnqueueCommand( struct xapu_session *s, const void *cmd_ptr, 
         stream_deactivate( st );
         break;
     case XAPU_CMD_RESET:
+        if (st->decoder && FAILED( res.error = init_decoder( st, st->channels ) )) break;
         if (st->active && st->has_converter && !(id.options & XAPU_CMD_OPT_RESET_DECODER))
         {
             st->in_buf.len = 0;
@@ -720,6 +735,10 @@ HRESULT WINAPI XApuGetUtilization( struct xapu_session *s, void *util )
 
 BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, void *reserved )
 {
-    if (reason == DLL_PROCESS_ATTACH) DisableThreadLibraryCalls( inst );
+    if (reason == DLL_PROCESS_ATTACH)
+    {
+        DisableThreadLibraryCalls( inst );
+        unix_ready = !__wine_init_unix_call();
+    }
     return TRUE;
 }

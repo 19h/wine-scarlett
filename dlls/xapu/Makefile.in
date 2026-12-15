@@ -1,5 +1,7 @@
 MODULE    = xapu.dll
+UNIXLIB   = xapu.so
 IMPORTS   = kernel32
 
 SOURCES = \
+	unixlib.c \
 	xapu.c

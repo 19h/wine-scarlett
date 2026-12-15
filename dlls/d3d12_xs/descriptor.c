@@ -7149,6 +7149,14 @@ static void xs_desc_create_srv_ex(struct xs_device *dev, struct xs_resource *res
     bool tried_snapshot = false;
     void *view = NULL;
 
+    /* A placed buffer can overlap a registered image. The VA lookup
+     * returns the newest allocation of any dimension. An image cannot
+     * back a linear SRV, and its view cache has neither the buffer's
+     * base address nor its lifetime. Resolve the bytes by VA instead. */
+    if (placed_va && desc && desc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER
+            && res && res->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+        res = NULL;
+
     if (placed_va && desc && desc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER
             && desc->Buffer.NumElements != UINT_MAX
             && (desc->Buffer.Flags == D3D12_BUFFER_SRV_FLAG_RAW

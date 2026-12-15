@@ -9957,8 +9957,9 @@ static BOOL watch_plan_current( UINT64 gen, UINT64 first_page, UINT64 end_page,
     return TRUE;
 }
 
-static ULONG classify_watch_slices( struct gameos_watch_sliced_range *ranges, ULONG count,
-        struct gameos_watch_slice *slices, ULONG capacity, UINT64 *first_page, UINT64 *end_page )
+static ULONG classify_memory_slices( struct gameos_watch_sliced_range *ranges, ULONG count,
+        struct gameos_watch_slice *slices, ULONG capacity, UINT64 *first_page, UINT64 *end_page,
+        struct gameos_read_epoch *epochs )
 {
     const BYTE access = VPROT_READ | VPROT_WRITE | VPROT_WRITECOPY | VPROT_EXEC;
     const BYTE mask = VPROT_COMMITTED | VPROT_GUARD | access;
@@ -9974,6 +9975,11 @@ static ULONG classify_watch_slices( struct gameos_watch_sliced_range *ranges, UL
 
         range->first = first;
         range->count = ~0u;
+        if (epochs)
+        {
+            epochs[i].sequence = 0;
+            if (range->size > (1u << READ_LAYOUT_REGION_SHIFT)) continue;
+        }
         if (!range->size || address != range->address || address > ~(UINT_PTR)0 - page_mask
                 || range->size > ~(UINT_PTR)0 - address - page_mask) continue;
         cur = address & ~page_mask;
@@ -9993,7 +9999,7 @@ static ULONG classify_watch_slices( struct gameos_watch_sliced_range *ranges, UL
 
                 next = cur + get_vprot_range_size( (char *)cur, view_end - cur, mask, &vprot );
                 if (!(vprot & VPROT_COMMITTED) || (vprot & VPROT_GUARD) || !(vprot & access)) continue;
-                if (!(view->protect & VPROT_WRITEWATCH)) goto incomplete;
+                if (!epochs && !(view->protect & VPROT_WRITEWATCH)) goto incomplete;
 
                 if (used != first && slices[used - 1].end == cur
                         && slices[used - 1].allocation_base == (UINT_PTR)view->base)
@@ -10006,6 +10012,7 @@ static ULONG classify_watch_slices( struct gameos_watch_sliced_range *ranges, UL
         }
         if (cur == end)
         {
+            if (epochs) gameos_read_layout_epoch( &epochs[i], address, address + range->size );
             range->count = used - first;
             continue;
         }
@@ -10013,6 +10020,20 @@ incomplete:
         used = first;
     }
     return used;
+}
+
+/* A scan needs all accessible pages, including those without write-watch.
+ * Classify them and sample their layout under the same lock. */
+NTSTATUS gameos_query_scan_slices( struct gameos_watch_sliced_range *ranges, ULONG count,
+        struct gameos_read_epoch *epochs, struct gameos_watch_slice *slices, ULONG capacity )
+{
+    UINT64 first_page, end_page;
+    sigset_t sigset;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    classify_memory_slices( ranges, count, slices, capacity, &first_page, &end_page, epochs );
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS gameos_query_watch_slices( struct gameos_watch_sliced_range *ranges, ULONG count,
@@ -10028,7 +10049,7 @@ NTSTATUS gameos_query_watch_slices( struct gameos_watch_sliced_range *ranges, UL
     if (!plan || !watch_plan_current( plan->validated_generation, plan->first_page, plan->end_page,
             ranges, count, spans, span_count ))
     {
-        classify_watch_slices( ranges, count, slices, capacity, &first_page, &end_page );
+        classify_memory_slices( ranges, count, slices, capacity, &first_page, &end_page, NULL );
         if (plan)
         {
             plan->first_page = first_page;
@@ -10065,7 +10086,7 @@ NTSTATUS gameos_query_grouped_watch_plan( struct gameos_watch_plan *plan, ULONG 
                     ranges, n, NULL, 0 ))
             {
                 memcpy( classified, ranges, n * sizeof(*classified) );
-                used = classify_watch_slices( classified, n, scratch, 3 * n, &groups->first_page, &groups->end_page );
+                used = classify_memory_slices( classified, n, scratch, 3 * n, &groups->first_page, &groups->end_page, NULL );
                 /* A protection change may leave the readable slices intact.
                  * Retain the caller's prepared entries when that happens. */
                 changed = !groups->validated_generation || used != groups->slice_count

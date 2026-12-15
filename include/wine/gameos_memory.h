@@ -41,6 +41,10 @@
 /* As QUERY_READABLE_RANGES, but a returned epoch also certifies that
  * there are no readable runs after the prefix in this reservation. */
 #define GAMEOS_QUERY_STAGE_RANGES      0x58530021u
+/* Input/output is an array of gameos_watch_sliced_range, each at most 2 MiB.
+ * Output is one gameos_read_epoch per range followed by gameos_watch_slice
+ * entries. A scan describes readable memory regardless of write-watch. */
+#define GAMEOS_QUERY_SCAN_SLICES       0x58530022u
 #define GAMEOS_TEX_EVENT_STORAGE       1u
 #define GAMEOS_TEX_EVENT_MAP           2u
 #define GAMEOS_TEX_EVENT_UNMAP         3u

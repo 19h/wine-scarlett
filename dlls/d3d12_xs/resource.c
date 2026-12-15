@@ -7193,9 +7193,14 @@ struct xs_ww_copy_job
     const struct xs_ww_diff_slice *commit;
 };
 
+#define XS_UAV_SCAN_SLICES 2048u
+
 struct xs_ww_diff_ctx
 {
     struct xs_ww_diff_slice *slices;
+    /* The upload owner retains these proofs until all snapshot work joins. */
+    DECLSPEC_ALIGN(8) BYTE scan_layout[2 * XS_UAV_FULL_SCAN_BATCH * sizeof(struct gameos_read_epoch)
+            + XS_UAV_SCAN_SLICES * sizeof(struct gameos_watch_slice)];
     struct xs_uav_full_scan_job *full_scans;
     UINT32 slice_count;
     UINT32 slice_cap;
@@ -8175,9 +8180,10 @@ static void xs_uav_peek_tiles(struct xs_uav_full_scan_job *job, xs_direct_graphi
 static bool xs_ww_snapshot_full_scans(struct xs_device *dev, struct xs_upload_recording *upload,
         struct xs_uav_full_scan_batch *batch, xs_direct_graphics_call call, bool *gpu_work)
 {
-    enum { piece_size = 2u << 20, max_slices = 2048 };
-    struct gameos_read_range ranges[2 * XS_UAV_FULL_SCAN_BATCH];
-    struct gameos_read_epoch epochs[ARRAY_SIZE(ranges)];
+    enum { piece_size = 2u << 20 };
+    struct gameos_watch_sliced_range ranges[2 * XS_UAV_FULL_SCAN_BATCH];
+    struct gameos_read_epoch *epochs;
+    struct gameos_watch_slice *slices;
     struct xs_ww_diff_ctx *ctx;
     UINT32 i, n = 0, q = 0, count = 0;
     UINT64 bytes = 0;
@@ -8193,12 +8199,15 @@ static bool xs_ww_snapshot_full_scans(struct xs_device *dev, struct xs_upload_re
         {
             if (count == ARRAY_SIZE(ranges)) return false;
             size = min((UINT64)piece_size, res->desc.Width - pos);
-            ranges[count++] = (struct gameos_read_range){(UINT_PTR)res->cpu_ptr + pos, size};
+            ranges[count++] = (struct gameos_watch_sliced_range){(UINT_PTR)res->cpu_ptr + pos, size};
         }
     }
-    if (call(GAMEOS_QUERY_READABLE_RANGES, ranges, count * sizeof(*ranges), epochs, count * sizeof(*epochs)))
+    if (!(ctx = xs_ww_begin_diff(dev)) || !xs_ww_reserve_slices(ctx, XS_UAV_SCAN_SLICES)) return false;
+    epochs = (void *)ctx->scan_layout;
+    slices = (void *)(epochs + count);
+    if (call(GAMEOS_QUERY_SCAN_SLICES, ranges, count * sizeof(*ranges), epochs,
+            count * sizeof(*epochs) + XS_UAV_SCAN_SLICES * sizeof(*slices)))
         return false;
-    if (!(ctx = xs_ww_begin_diff(dev)) || !xs_ww_reserve_slices(ctx, max_slices)) return false;
 
     for (i = 0; i < batch->count; ++i)
     {
@@ -8211,34 +8220,30 @@ static bool xs_ww_snapshot_full_scans(struct xs_device *dev, struct xs_upload_re
         xs_uav_peek_tiles(job, call);
         while (offset < res->desc.Width)
         {
-            UINT64 end = offset + ranges[q].size;
-            UINT64 prefix = ranges[q].readable;
+            struct gameos_watch_sliced_range *range = &ranges[q];
+            UINT64 end = offset + range->size;
 
             if (!xs_read_epoch_current(&epochs[q++])) valid = false;
             while (valid && offset < end)
             {
-                bool readable = true;
-                UINT64 next;
+                const struct gameos_watch_slice *slice = range->count ? &slices[range->first] : NULL;
+                UINT64 base = (UINT_PTR)res->cpu_ptr, next;
 
-                if (prefix)
+                /* NTDLL returns whole pages. Clip both edges to this piece. */
+                if (!slice || base + offset < slice->start)
                 {
-                    if (prefix > end - offset) { valid = false; break; }
-                    next = offset + prefix;
-                    prefix = 0;
-                }
-                else
-                    next = xs_uav_scan_region(res->cpu_ptr, offset, end, &readable);
-                if (next <= offset) { valid = false; break; }
-                if (!readable)
-                {
+                    next = slice ? min(end, slice->start - base) : end;
                     /* A tile intersecting a hole has not been compared in full. */
                     if (job->tile_count) xs_uav_invalidate_tiles(job->res, offset, next - offset);
                     offset = next;
                     continue;
                 }
+                next = min(end, slice->end - base);
+                ++range->first;
+                --range->count;
                 /* Preserve full-scan cache-line granularity. The WW edge
                  * path compares individual dwords on partial lines. */
-                if ((offset | next) & 63) { valid = false; break; }
+                if (next <= offset || ((offset | next) & 63)) { valid = false; break; }
                 while (offset < next)
                 {
                     UINT64 stop = offset + min(next - offset, (UINT64)XS_FULL_SCAN_TASK_CHUNK);
@@ -8255,7 +8260,7 @@ static bool xs_ww_snapshot_full_scans(struct xs_device *dev, struct xs_upload_re
                         for (; p < stop; p += 65536)
                             if (res->uav_tiles[p >> 16].confirmed) { stop = p; break; }
                     }
-                    if (n == max_slices) return false;
+                    if (n == XS_UAV_SCAN_SLICES) return false;
                     ctx->slices[n++] = (struct xs_ww_diff_slice){.res = job->res, .buf_idx = i,
                             .start = offset, .end = stop};
                     accepted += stop - offset;
@@ -8271,7 +8276,7 @@ static bool xs_ww_snapshot_full_scans(struct xs_device *dev, struct xs_upload_re
         /* Keep a place for a serial retry, even for an empty resource. */
         if (first == n)
         {
-            if (n == max_slices) return false;
+            if (n == XS_UAV_SCAN_SLICES) return false;
             ctx->slices[n++] = (struct xs_ww_diff_slice){.res = job->res, .buf_idx = i};
         }
     }

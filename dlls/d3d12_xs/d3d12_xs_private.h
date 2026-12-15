@@ -1244,6 +1244,7 @@ struct xs_device
     struct xs_dlssg_state *dlssg;
     struct xs_linear_pool *linear_pool;
     SRWLOCK raw_mirror_lock; /* implicit root buffer creation, before dev->lock */
+    UINT64 wbuf_changed_groups; /* dev->lock, changes since the last borrowed snapshot */
 };
 void xs_linear_pool_release(struct xs_linear_pool *pool);
 void xs_linear_invalidate_locked(struct xs_device *dev, UINT64 base, UINT64 size);

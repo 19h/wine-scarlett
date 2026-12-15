@@ -569,6 +569,14 @@ static bool xs_needs_placed_watch(const struct xs_resource *res)
 
 #define XS_PLACED_WATCH_SORT_MIN (4 * GAMEOS_WATCH_GROUP_SIZE)
 
+/* The borrowed array only changes by append and swap-delete. Mark its
+ * affected positions, including a replacement at a recycled address.
+ * Large arrays alias bits and only make us recheck more groups. */
+static UINT64 xs_watch_slot_group(UINT32 slot)
+{
+    return 1ull << ((slot / GAMEOS_WATCH_GROUP_SIZE) & 63);
+}
+
 static bool xs_update_placed_watch_order(struct xs_device *dev, struct xs_resource *res, bool add)
 {
     struct xs_resource **bufs = dev->wbuf_cache;
@@ -582,6 +590,7 @@ static bool xs_update_placed_watch_order(struct xs_device *dev, struct xs_resour
      * shifting thousands of entries and blowing away plan->prepared. */
     if (add)
     {
+        dev->wbuf_changed_groups |= xs_watch_slot_group(count);
         bufs[count] = res;
         res->wbuf_idx = count;
         ++dev->wbuf_count;
@@ -594,6 +603,7 @@ static bool xs_update_placed_watch_order(struct xs_device *dev, struct xs_resour
             for (idx = 0; idx < count && bufs[idx] != res; ++idx) ;
             if (idx == count) return false;
         }
+        dev->wbuf_changed_groups |= xs_watch_slot_group(idx);
         --dev->wbuf_count;
         if (idx < dev->wbuf_count)
         {
@@ -4904,6 +4914,10 @@ static void xs_mark_stream_dirty_resource_locked(struct xs_device *dev, struct x
         {
             /* Present can drain events while a submission is scanning its
              * snapshot. Leave uav_watch_initial to the upload thread. */
+            if (res->wbuf_idx < dev->wbuf_count && dev->wbuf_cache[res->wbuf_idx] == res)
+                dev->wbuf_changed_groups |= xs_watch_slot_group(res->wbuf_idx);
+            else
+                dev->wbuf_changed_groups = ~0ull;
             res->uav_watch_notified = true;
             dev->placed_watch_notified = true;
         }
@@ -8416,7 +8430,8 @@ static void xs_recheck_watch_group(struct xs_watch_plan *plan, UINT32 index)
 }
 
 static struct xs_watch_plan *xs_query_watch_plan(struct xs_device *dev, xs_direct_graphics_call call,
-        struct xs_resource **bufs, UINT32 count, UINT64 buffer_generation, bool notified)
+        struct xs_resource **bufs, UINT32 count, UINT64 buffer_generation, bool notified,
+        UINT64 changed_groups)
 {
     static LONG unsupported, indexed_unsupported, grouped_unsupported;
     struct xs_watch_plan *plan = dev->watch_plan;
@@ -8482,11 +8497,26 @@ static struct xs_watch_plan *xs_query_watch_plan(struct xs_device *dev, xs_direc
     {
         UINT32 pending = 0;
 
+        /* Only the borrowed slot order can certify stable inputs. The
+         * grouped VM query below still checks every group's layout. */
+        if (!incremental || !plan->prepared) changed_groups = ~0ull;
         for (i = 0; i < count; ++i)
         {
             struct gameos_watch_sliced_range *range = &plan->query->ranges[i];
-            const struct xs_resource *res = bufs[i];
-            UINT64 addr = (UINT_PTR)res->cpu_ptr, size = res->desc.Width;
+            const struct xs_resource *res;
+            UINT64 addr, size;
+
+            if (!(i % GAMEOS_WATCH_GROUP_SIZE) && !(changed_groups & xs_watch_slot_group(i)))
+            {
+                UINT32 next = i + min(count - i, GAMEOS_WATCH_GROUP_SIZE);
+
+                while (pending < plan->pending_count && plan->pending[pending] < next) ++pending;
+                i = next - 1;
+                continue;
+            }
+            res = bufs[i];
+            addr = (UINT_PTR)res->cpu_ptr;
+            size = res->desc.Width;
 
             if (range->address != addr || range->size != size)
             {
@@ -9756,13 +9786,14 @@ static int __cdecl xs_compare_placed_watch_address(const void *left, const void 
 
 static void xs_resource_free_body(struct xs_resource *r, bool release_dev, bool unregistered);
 
-static void xs_end_placed_watch_snapshot(struct xs_device *dev)
+static void xs_end_placed_watch_snapshot(struct xs_device *dev, bool queried)
 {
     struct xs_resource *retired, *next;
     UINT32 i;
 
     xs_dev_lock_enter(&dev->lock);
     dev->placed_watch_snapshot_active = false;
+    if (!queried) dev->wbuf_changed_groups = ~0ull;
     if (dev->placed_watch_generation - dev->wbuf_generation == dev->placed_watch_change_count)
     {
         for (i = 0; i < dev->placed_watch_change_count; ++i)
@@ -9823,6 +9854,7 @@ static void xs_rebuild_placed_watch_cache(struct xs_device *dev, struct xs_resou
         }
         dev->wbuf_count = count;
         dev->wbuf_generation = generation;
+        dev->wbuf_changed_groups = ~0ull;
     }
     LeaveCriticalSection(&dev->lock);
 }
@@ -9853,7 +9885,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
     UINT32 wcap = ARRAY_SIZE(stack_watched);
     UINT32 nheaps = 0, nbufs = 0, nplaced, nwatched = 0, inaccessible = 0, i;
     UINT32 slot_count, placed_walk, walk, watch_intervals = 0;
-    UINT64 buffer_generation;
+    UINT64 buffer_generation, changed_groups = ~0ull;
     bool gpu_work = false;
     bool use_prepared, cached_placed, borrowed_placed = false, rebuild_placed_cache = false;
     bool sync_bufs = (upload && dev && dev->placed_uav_buf_count > 0);
@@ -9976,12 +10008,27 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
         }
     }
     nplaced = nbufs;
+    /* Take the mask under the same lock as the order and notifications.
+     * Later writes and deferred swaps belong to the next snapshot. A
+     * temporary array can omit retiring objects and shift every index. */
+    if (borrowed_placed)
+    {
+        changed_groups = dev->wbuf_changed_groups;
+        dev->wbuf_changed_groups = 0;
+    }
+    else if (sync_bufs)
+        dev->wbuf_changed_groups = ~0ull;
     if (sync_bufs && dev->placed_watch_notified)
     {
         /* Do not drop notifications on descriptor-only submissions or
          * when allocation failure limited us to a partial snapshot. */
         for (i = 0; i < nplaced; ++i)
         {
+            if (!(i % GAMEOS_WATCH_GROUP_SIZE) && !(changed_groups & xs_watch_slot_group(i)))
+            {
+                i += min(nplaced - i, GAMEOS_WATCH_GROUP_SIZE) - 1;
+                continue;
+            }
             if (!bufs[i]->uav_watch_notified) continue;
             bufs[i]->uav_watch_notified = false;
             bufs[i]->uav_watch_initial = true;
@@ -10080,7 +10127,8 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
 
     if (nheaps) xs_ft_add(XS_FT_UP_HEAPS, ft_sec);
     ft_sec = xs_ft_now();
-    watch_plan = xs_query_watch_plan(dev, query_ranges, bufs, nplaced, buffer_generation, notified);
+    watch_plan = xs_query_watch_plan(dev, query_ranges, bufs, nplaced, buffer_generation,
+            notified, changed_groups);
     full_scans.count = 0;
     full_scans.bytes = 0;
     full_scans.compare = sync_bufs && xs_watch_parallel_enabled() ? xs_uav_full_scan_prefix() : NULL;
@@ -10833,7 +10881,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
     }
     xs_watch_count_traffic = false;
     if (borrowed_placed)
-        xs_end_placed_watch_snapshot(dev);
+        xs_end_placed_watch_snapshot(dev, watch_plan != NULL);
     else if (bufs != stack_bufs)
     {
         HeapFree(GetProcessHeap(), 0, bufs);

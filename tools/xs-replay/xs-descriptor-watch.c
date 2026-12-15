@@ -1099,6 +1099,7 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
         struct xs_cmd_alloc *allocator, ID3D12Fence *fence, HANDLE done, const char *mode)
 {
     enum { BUFFERS = 2048, MEASURED = 64, FIRST = 8, SAMPLES = 8, BURST_OFFSET = 128 * 1024 * 1024 };
+    enum { WRAP_BUFFERS = 64 * GAMEOS_WATCH_GROUP_SIZE + 16 };
     const bool idle = !strcmp(mode, "--placed-idle");
     const bool retire_cache = !strcmp(mode, "--placed-snapshot-retire-cache");
     const bool retire_overflow = !strcmp(mode, "--placed-snapshot-retire-overflow");
@@ -1110,7 +1111,8 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     const bool interleaved_residency = !strcmp(mode, "--placed-interleaved-residency-churn");
     const bool interleaved_membership = !strcmp(mode, "--placed-interleaved-membership-churn");
     const bool changing_count = !strcmp(mode, "--placed-changing-count");
-    const bool storage_residency = !strcmp(mode, "--placed-storage-residency");
+    const bool storage_wrap = !strcmp(mode, "--placed-storage-wrap");
+    const bool storage_residency = storage_wrap || !strcmp(mode, "--placed-storage-residency");
     const bool storage = storage_residency || !strcmp(mode, "--placed-storage");
     const bool churn = !strcmp(mode, "--placed-publish-churn");
     const bool layout_overlap = !strcmp(mode, "--placed-layout-burst-overlap");
@@ -1132,7 +1134,8 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     const bool publish = dense || compute || burst || small_shadows || churn || !strcmp(mode, "--placed-publish")
             || !strcmp(mode, "--placed-publish-copy");
     const unsigned int count = retire_overflow ? 544 : retire_cache ? 513 : retire_snapshot ? 512
-            : small_shadows || churn ? BUFFERS : burst ? 35 : publish ? 144 : BUFFERS;
+            : storage_wrap ? WRAP_BUFFERS : small_shadows || churn ? BUFFERS
+            : burst ? 35 : publish ? 144 : BUFFERS;
     const UINT32 stride = separated ? 512 * 1024 : fragmented || storage ? 2 * PAGE : PAGE;
     const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = PAGE,
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
@@ -1141,7 +1144,7 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     const D3D12_HEAP_PROPERTIES readback = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
     D3D12_RESOURCE_DESC copy_desc = desc;
     D3D12_RESOURCE_DESC placed_desc = desc;
-    struct xs_resource *resources[BUFFERS], *cover = NULL;
+    struct xs_resource *resources[WRAP_BUFFERS], *cover = NULL;
     struct xs_desc_heap *heap = NULL;
     ID3D12Resource *result;
     graphics_call call = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
@@ -1190,7 +1193,7 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     for (i = 0; i < count; ++i)
     {
         static const UINT32 widths[] = {8, 1040, 1040, PAGE, PAGE};
-        const unsigned int index = interleaved ? (i % 16) * (BUFFERS / 16) + i / 16 : i;
+        const unsigned int index = interleaved ? (i % 16) * (count / 16) + i / 16 : i;
 
         if (small_shadows) placed_desc.Width = widths[i % ARRAYSIZE(widths)];
         if (storage) placed_desc.Width = stride;
@@ -1390,6 +1393,15 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
                 EXPECT(device->watch_plan && resources[count - 1]->uav_watch_active);
                 EXPECT(!ResetWriteWatch(last, stride));
                 EXPECT(!call(GAMEOS_NOTIFY_STORAGE_WRITE, notice, sizeof(notice), NULL, 0));
+                /* A partial final group can share a mask bit with the first
+                 * group. Exercise both notifications and ordinary writes. */
+                if (storage_wrap && (i & 1))
+                {
+                    UINT64 first[] = {(UINT_PTR)data, sizeof(UINT32), 0};
+
+                    EXPECT(!ResetWriteWatch(data, stride));
+                    EXPECT(!call(GAMEOS_NOTIFY_STORAGE_WRITE, first, sizeof(first), NULL, 0));
+                }
                 CHECK(METHOD(queue, 32, present_fn)(queue, 0, NULL, NULL));
                 EXPECT(!GetWriteWatch(0, last, stride, &dirty, &dirty_count, &gran) && !dirty_count);
             }
@@ -1936,6 +1948,7 @@ int main(int argc, char **argv)
             || !strcmp(argv[1], "--placed-interleaved-membership-churn") || !strcmp(argv[1], "--placed-interleaved")
             || !strcmp(argv[1], "--placed-changing-count")
             || !strcmp(argv[1], "--placed-storage") || !strcmp(argv[1], "--placed-storage-residency")
+            || !strcmp(argv[1], "--placed-storage-wrap")
             || !strcmp(argv[1], "--placed-overlapping") || !strcmp(argv[1], "--placed-fragmented")
             || !strcmp(argv[1], "--placed-small-shadows") || !strcmp(argv[1], "--placed-snapshot-retire")
             || !strcmp(argv[1], "--placed-snapshot-retire-cache") || !strcmp(argv[1], "--placed-snapshot-retire-overflow")

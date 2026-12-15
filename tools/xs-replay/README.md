@@ -937,6 +937,10 @@ each submit. Events cover 1, 17 or 129 buffers without changing the layout.
 eight disjoint views that alternate between readable and inaccessible. Each
 view must retain its GPU data while hidden and publish the new bytes when
 it reopens, even when the ordinary write watch has already been reset.
+`--placed-storage-wrap` repeats this test with 64 complete watch groups
+and a partial group. On alternate submits, it clears the first buffer's
+write watch too and notifies both ends of the array. Fenced readback checks
+that groups sharing a mask bit still refresh independently.
 
 Use `--placed-interleaved-residency-churn` to change page accessibility
 while adding and removing 129 aliases across two watch groups. The fenced

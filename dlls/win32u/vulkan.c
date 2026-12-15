@@ -25,6 +25,7 @@
 #include "config.h"
 
 #include <dlfcn.h>
+#include <inttypes.h>
 #include <pthread.h>
 #include <unistd.h>
 
@@ -43,6 +44,7 @@ static void *vulkan_handle;
 static struct vulkan_funcs vulkan_funcs;
 
 WINE_DECLARE_DEBUG_CHANNEL(fps);
+WINE_DECLARE_DEBUG_CHANNEL(vkmemory);
 
 static const struct vulkan_driver_funcs *driver_funcs;
 
@@ -120,6 +122,7 @@ struct device_memory
     struct vulkan_device_memory obj;
     VkDeviceSize size;
     void *vm_map;
+    unsigned int account;
 
     D3DKMT_HANDLE local;
     D3DKMT_HANDLE global;
@@ -984,6 +987,46 @@ static VkResult import_semaphore_from_d3dkmt_sync( struct vulkan_device *device,
     }
 }
 
+enum memory_account { MEMORY_NONE, MEMORY_LOCAL, MEMORY_VISIBLE_LOCAL, MEMORY_SYSTEM, MEMORY_IMPORTED, MEMORY_COUNT };
+
+/* Count successful allocations across all devices in this process. Keep
+ * imports separate since they can alias backing already counted elsewhere.
+ * These are requested bytes, not a measure of driver residency. */
+static void trace_memory( const struct device_memory *memory, BOOL freeing )
+{
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static ULONGLONG live[MEMORY_COUNT], allocated, freed, objects;
+    static DWORD previous;
+    DWORD now;
+
+    pthread_mutex_lock( &lock );
+    if (memory)
+    {
+        if (freeing)
+        {
+            freed += memory->size;
+            live[memory->account] -= memory->size;
+            objects--;
+        }
+        else
+        {
+            allocated += memory->size;
+            live[memory->account] += memory->size;
+            objects++;
+        }
+    }
+    now = NtGetTickCount();
+    if (!previous || now - previous >= 2000 || (freeing && !objects))
+    {
+        previous = now;
+        TRACE_(vkmemory)( "VK_MEMORY tick=%u local=%"PRIu64" visible_local=%"PRIu64" system=%"PRIu64
+                " imported=%"PRIu64" allocated=%"PRIu64" freed=%"PRIu64" objects=%"PRIu64" pid=%d\n",
+                now, live[MEMORY_LOCAL], live[MEMORY_VISIBLE_LOCAL],
+                live[MEMORY_SYSTEM], live[MEMORY_IMPORTED], allocated, freed, objects, getpid() );
+    }
+    pthread_mutex_unlock( &lock );
+}
+
 static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryAllocateInfo *client_alloc_info,
                                          const VkAllocationCallbacks *allocator, VkDeviceMemory *ret )
 {
@@ -1139,6 +1182,14 @@ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryA
     vulkan_object_init( &memory->obj.obj, host_device_memory );
     memory->size = alloc_info->allocationSize;
     memory->vm_map = mapping;
+    if (TRACE_ON(vkmemory))
+    {
+        if (pointer_info || import_win32) memory->account = MEMORY_IMPORTED;
+        else if (!(mem_flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) memory->account = MEMORY_SYSTEM;
+        else if (mem_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) memory->account = MEMORY_VISIBLE_LOCAL;
+        else memory->account = MEMORY_LOCAL;
+        trace_memory( memory, FALSE );
+    }
     instance->p_insert_object( instance, &memory->obj.obj );
 
     *ret = memory->obj.client.device_memory;
@@ -1177,6 +1228,7 @@ static void win32u_vkFreeMemory( VkDevice client_device, VkDeviceMemory client_m
     }
 
     device->p_vkFreeMemory( device->host.device, memory->obj.host.device_memory, NULL );
+    if (memory->account) trace_memory( memory, TRUE );
     instance->p_remove_object( instance, &memory->obj.obj );
 
     if (memory->vm_map)
@@ -2192,6 +2244,7 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
 
     if (swapchains != swapchains_buffer) free( swapchains );
 
+    if (TRACE_ON(vkmemory)) trace_memory( NULL, FALSE );
     if (TRACE_ON( fps ))
     {
         static unsigned long frames, frames_total;

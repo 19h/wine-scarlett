@@ -101,6 +101,19 @@ def check_fault(path, fault_only):
 
 def check_summary():
     reporter = runpy.run_path(str(root / "xs-fault-report.py"))
+    block = ["memory: usage 300kB, limit 300kB, failcnt 3", "swap: usage 10kB, limit 10kB, failcnt 1",
+             "Memory cgroup stats for /a/target.scope:", "kernel 128", "anon 64",
+             "Memory cgroup stats for /a/other.scope:", "kernel 16"]
+    stats = reporter["oom_snapshot"](block, "target.scope")
+    assert stats["kernel"] == 128 and stats["memory"]["usage"] == 307200
+    assert reporter["oom_snapshot"](block, "absent.scope") is None
+    trace = ["XS_RUN pid=42 scope=test.scope"]
+    for pid, tick, freed in [(42, 0, 0), (42, 120000, 32), (999, 130000, 1), (42, 140000, 64)]:
+        trace.append(f"trace VK_MEMORY tick={tick} local={64-freed} visible_local=0 system=0 imported=0 "
+                     f"allocated=64 freed={freed} objects={int(freed < 64)} pid={pid}")
+    summary = reporter["collect"](trace)["vulkan_memory"]
+    assert summary["samples"] == 3 and summary["last"]["live"] == 0
+    assert summary["peak"]["live"] == 64 and summary["change_since_baseline"]["live"] == -32
     data = reporter["collect"](["XS_RUN pid=42", "PRESENT_HB f=51", "Failed to submit queue(s), vr -4.",
                                 "PRESENT_HB f=52", "Failed to wait, vr -4.", "QUEUE_REPORT report=1"])
     assert data["run"]["pid"] == "42" and data["signals"]["device_loss"]["line"] == 3

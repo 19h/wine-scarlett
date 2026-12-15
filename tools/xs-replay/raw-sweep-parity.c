@@ -1,5 +1,6 @@
 /* Run with the candidate DLLs beside this executable. This fixture uses zero-plane presents. */
 #include "d3d12_xs_private.h"
+#include "../xg_xs/xg_xs_private.h"
 #include "wine/gameos_memory.h"
 
 #include <stdio.h>
@@ -564,8 +565,9 @@ static int check_sweep_index(const struct xs_device *device)
     return 0;
 }
 
-static int read_texture(HMODULE dll, struct xs_resource *texture, struct xs_cmd_queue *queue,
-        void *allocator, ID3D12Fence *fence, HANDLE finished, UINT64 value)
+static int read_texture_region(HMODULE dll, struct xs_resource *texture, struct xs_cmd_queue *queue,
+        void *allocator, ID3D12Fence *fence, HANDLE finished, UINT64 value,
+        const D3D12_BOX *box, const void *expected)
 {
     const D3D12_HEAP_PROPERTIES heap = { .Type = D3D12_HEAP_TYPE_READBACK,
             .CreationNodeMask = 1, .VisibleNodeMask = 1 };
@@ -587,7 +589,7 @@ static int read_texture(HMODULE dll, struct xs_resource *texture, struct xs_cmd_
     CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &heap, 0, &buffer,
             D3D12_RESOURCE_STATE_COPY_DEST, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&dst.pResource));
     ID3D12GraphicsCommandList6_ResourceBarrier(list->host_cl, 1, &barrier);
-    ID3D12GraphicsCommandList6_CopyTextureRegion(list->host_cl, &dst, 0, 0, 0, &src, NULL);
+    ID3D12GraphicsCommandList6_CopyTextureRegion(list->host_cl, &dst, 0, 0, 0, &src, box);
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
     ID3D12GraphicsCommandList6_ResourceBarrier(list->host_cl, 1, &barrier);
@@ -597,10 +599,146 @@ static int read_texture(HMODULE dll, struct xs_resource *texture, struct xs_cmd_
     CHECK(ID3D12Fence_SetEventOnCompletion(fence, value, finished));
     EXPECT(WaitForSingleObject(finished, 15000) == WAIT_OBJECT_0);
     CHECK(ID3D12Resource_Map(dst.pResource, 0, NULL, &bytes));
-    EXPECT(!memcmp(bytes, texture->cpu_ptr, buffer.Width));
+    EXPECT(!memcmp(bytes, expected, buffer.Width));
     ID3D12Resource_Unmap(dst.pResource, 0, NULL);
     ID3D12Resource_Release(dst.pResource);
     IUnknown_Release((IUnknown *)list);
+    return 0;
+}
+
+static int read_texture(HMODULE dll, struct xs_resource *texture, struct xs_cmd_queue *queue,
+        void *allocator, ID3D12Fence *fence, HANDLE finished, UINT64 value)
+{
+    return read_texture_region(dll, texture, queue, allocator, fence, finished, value, NULL, texture->cpu_ptr);
+}
+
+static int submit_texture_uploads(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue,
+        void *allocator, ID3D12Fence *fence, HANDLE finished, UINT64 value)
+{
+    void *list;
+
+    CHECK(METHOD(device, 12, list_fn)(device, 0, 0, allocator, NULL, GUID_EXPORT(IID_ID3D12GraphicsCommandList), &list));
+    CHECK(METHOD(list, 9, close_fn)(list));
+    METHOD(queue, 10, submit_fn)(queue, 1, &list);
+    CHECK(METHOD(queue, 16, signal_fn)(queue, fence, value));
+    CHECK(ID3D12Fence_SetEventOnCompletion(fence, value, finished));
+    EXPECT(WaitForSingleObject(finished, 15000) == WAIT_OBJECT_0);
+    IUnknown_Release((IUnknown *)list);
+    CHECK(present(queue));
+    return 0;
+}
+
+/* Exercise raw placed SRVs through the public creation and copy paths. Make mip 0
+ * unreadable for one submission while an independent image in that batch succeeds. */
+static int check_mip_publication(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue, HANDLE finished)
+{
+    typedef HRESULT (__cdecl *create_comp_fn)(const void *, void **);
+    typedef HRESULT (__cdecl *layout_fn)(void *, XG_RESOURCE_LAYOUT *);
+    typedef HRESULT (__cdecl *tile_fn)(void *, void *, UINT32, UINT32, const void *, UINT32, UINT32);
+    typedef ULONG (__cdecl *release_comp_fn)(void *);
+    const D3D12_DESCRIPTOR_HEAP_DESC desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 5,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    const D3D12_RESOURCE_DESC tex = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            .Width = 256, .Height = 256, .DepthOrArraySize = 1, .MipLevels = 3,
+            .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc.Count = 1, .Layout = 0x105};
+    const D3D12_BOX box = {0, 0, 0, TEXTURE_SIDE, TEXTURE_SIDE, 1};
+    D3D12XBOX_SHADER_RESOURCE_VIEW_DESC srv = {.Format = tex.Format, .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
+            .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, .Texture2D = {2, 1}};
+    LONG (WINAPI *notify)(ULONG, void *, ULONG, void *, ULONG) =
+            (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
+    HMODULE xg = LoadLibraryA("xg_xs.dll");
+    D3D12_CPU_DESCRIPTOR_HANDLE slots[5];
+    struct xs_resource *coarse, *fine, *other;
+    struct xs_desc_heap *heap;
+    XG_RESOURCE_LAYOUT layout;
+    ID3D12Fence *fence;
+    void *allocator, *computer, *old_view, *view;
+    BYTE *a, *b, *linear, *guard;
+    UINT64 notice[3] = {0};
+    DWORD protection;
+    UINT i;
+
+    EXPECT(xg && notify);
+    CHECK(((create_comp_fn)GetProcAddress(xg, "XGCreateTextureComputer"))(&tex, &computer));
+    CHECK(METHOD(computer, 2, layout_fn)(computer, &layout));
+    a = VirtualAlloc(NULL, layout.SizeBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    b = VirtualAlloc(NULL, layout.SizeBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    linear = VirtualAlloc(NULL, tex.Width * tex.Height * 4, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    EXPECT(a && b && linear);
+    memset(a, 0x5a, layout.SizeBytes);
+    memset(b, 0x73, layout.SizeBytes);
+    memset(linear, 0x82, tex.Width * tex.Height * 4);
+    CHECK(METHOD(computer, 8, tile_fn)(computer, a, 0, 0, linear, tex.Width * 4, 0));
+    METHOD(computer, 1, release_comp_fn)(computer);
+    guard = a + layout.Plane[0].BaseOffsetBytes + layout.Plane[0].MipLayout[0].OffsetBytes + 8192;
+
+    CHECK(METHOD(device, 9, allocator_fn)(device, 0, GUID_EXPORT(IID_ID3D12CommandAllocator), &allocator));
+    CHECK(METHOD(device, 14, heap_fn)(device, &desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&heap));
+    CHECK(METHOD(device, 36, fence_fn)(device, 0, D3D12_FENCE_FLAG_NONE, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
+    srv.ResourceLocation = (UINT_PTR)a;
+    for (i = 0; i < ARRAY_SIZE(slots); ++i)
+    {
+        slots[i].ptr = (UINT_PTR)heap->shadow_cpu + (SIZE_T)i * heap->xbox_inc;
+        METHOD(device, 70, srv_fn)(device, &tex, &srv, slots[i]);
+    }
+    coarse = heap->entries[0].res;
+    EXPECT(coarse && coarse->host_base_mip == 2);
+    if (submit_texture_uploads(dll, device, queue, allocator, fence, finished, 1)) return 3;
+    memset(linear, 0x5a, TEXTURE_BYTES);
+    if (read_texture_region(dll, coarse, queue, allocator, fence, finished, 2, &box, linear)) return 4;
+    memcpy(&old_view, (void *)heap->host_cpu_start.ptr, sizeof(old_view));
+    EXPECT(old_view && coarse->texture_upload_epoch && coarse->texture_upload_epoch != UINT64_MAX);
+
+    srv.Texture2D.MostDetailedMip = 0;
+    srv.Texture2D.MipLevels = 3;
+    METHOD(device, 70, srv_fn)(device, &tex, &srv, slots[0]);
+    EXPECT(heap->pending_textures && heap->pending_textures->old_res == coarse);
+    fine = heap->pending_textures->new_res;
+    EXPECT(fine && fine != coarse && !fine->host_base_mip);
+    METHOD(device, 24, copy_fn)(device, 1, slots[1], slots[0], desc.Type);
+    METHOD(device, 70, srv_fn)(device, &tex, &srv, slots[2]);
+    EXPECT(heap->pending_tex_count == 3 && device->pending_tex_total == 3);
+
+    /* A different VA is an immediate replacement despite the identical shape.
+     * Copying it over a pending promotion must cancel that promotion. */
+    srv.ResourceLocation = (UINT_PTR)b;
+    METHOD(device, 70, srv_fn)(device, &tex, &srv, slots[3]);
+    other = heap->entries[3].res;
+    EXPECT(other && other->cpu_ptr == b && !other->host_base_mip);
+    METHOD(device, 24, copy_fn)(device, 1, slots[2], slots[3], desc.Type);
+    EXPECT(heap->entries[2].res == other && heap->pending_tex_count == 2);
+    EXPECT(VirtualProtect(guard, 4096, PAGE_NOACCESS, &protection));
+    if (submit_texture_uploads(dll, device, queue, allocator, fence, finished, 3)) return 5;
+    memset(linear, 0x73, TEXTURE_BYTES);
+    if (read_texture_region(dll, other, queue, allocator, fence, finished, 4, &box, linear)) return 6;
+    CHECK(present(queue));
+    memcpy(&view, (void *)heap->host_cpu_start.ptr, sizeof(view));
+    EXPECT(view == old_view && heap->entries[0].res == coarse && heap->entries[1].res == coarse);
+    EXPECT(device->pending_tex_total == 2 && !device->pending_tex_pub_stat);
+    EXPECT(!fine->texture_upload_epoch || fine->texture_upload_epoch == UINT64_MAX);
+
+    EXPECT(VirtualProtect(guard, 4096, protection, &protection));
+    notice[0] = (UINT_PTR)a;
+    notice[1] = layout.SizeBytes;
+    EXPECT(!notify(GAMEOS_NOTIFY_STORAGE_WRITE, notice, sizeof(notice), NULL, 0));
+    if (submit_texture_uploads(dll, device, queue, allocator, fence, finished, 5)) return 7;
+    memset(linear, 0x82, TEXTURE_BYTES);
+    if (read_texture_region(dll, fine, queue, allocator, fence, finished, 6, &box, linear)) return 8;
+    CHECK(present(queue));
+    memcpy(&view, (void *)heap->host_cpu_start.ptr, sizeof(view));
+    EXPECT(view && view != old_view && heap->entries[0].res == fine && heap->entries[1].res == fine);
+    EXPECT(heap->entries[2].res == other && heap->entries[4].res == coarse);
+    EXPECT(!heap->pending_textures && !heap->pending_tex_count && !device->pending_tex_total);
+    EXPECT(device->pending_tex_pub_stat == 2 && !heap->pending_tex_bits[0]);
+    printf("Verified static mip promotion, independent upload, pending copy and overwrite.\n");
+
+    ID3D12Fence_Release(fence);
+    IUnknown_Release((IUnknown *)heap);
+    IUnknown_Release((IUnknown *)allocator);
+    VirtualFree(linear, 0, MEM_RELEASE);
+    VirtualFree(a, 0, MEM_RELEASE);
+    VirtualFree(b, 0, MEM_RELEASE);
+    FreeLibrary(xg);
     return 0;
 }
 
@@ -702,6 +840,14 @@ int main(void)
         return status;
     }
     CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
+    if (getenv("XS_TEST_MIP_PUBLICATION"))
+    {
+        int status = check_mip_publication(dll, device, queue, finished);
+        IUnknown_Release((IUnknown *)queue);
+        IUnknown_Release((IUnknown *)device);
+        CloseHandle(finished);
+        return status;
+    }
     if (getenv("XS_TEST_SWEEP_BACKLOG"))
     {
         int status = check_sweep_backlog(dll, device, queue, async);

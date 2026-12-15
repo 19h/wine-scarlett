@@ -858,6 +858,12 @@ and longer runs use buffer copies. Software fixtures cover alias visibility
 and mixed copy and compute batches. Hardware frame time still needs a
 matched title run on an isolated test GPU.
 
+Run `xs-descriptor-watch --paged-scattered` with `XS_COALESCE_MS=0` to
+check publication across disjoint heap ranges. The final submission dirties
+seven 4 KiB blocks. Splitting the list every two blocks would separate both
+halves of two descriptor pages, including the last page. Repeat with
+`XS_DESC_PAR_SCAN=0` to compare with serial publication.
+
 Run `xs-descriptor-watch --paged-metadata` with `XS_COALESCE_MS=0` to check
 the GPU stride and record-count tables after each fence. Twelve API writers
 update paged slots after Close while the test also changes dense and sparse

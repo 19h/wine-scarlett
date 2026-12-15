@@ -5146,6 +5146,7 @@ struct xs_desc_page_scan_job
     void (CDECL *begin_write_batch)(ID3D12Device *, struct vkd3d_descriptor_write_batch *);
     void (CDECL *end_write_batch)(struct vkd3d_descriptor_write_batch *);
     void (CDECL *set_group_batch)(ID3D12DescriptorHeap *);
+    UINT32 claim_size;
     volatile LONG next_idx;
     volatile LONG worker_seq;
 };
@@ -5246,6 +5247,23 @@ static void xs_desc_sync_page_slice(const struct xs_desc_page_scan_job *job, ULO
     if (changed) __atomic_store_n(&dirty->pending, 1, __ATOMIC_RELEASE);
 }
 
+/* Two 4 KiB watch blocks make up a view heap page. When a gap in
+ * the sorted list puts the two halves on opposite sides of a claim,
+ * move the shared boundary past the second half. Each worker computes
+ * both cuts from the same immutable list, including at the odd tail. */
+static inline ULONG_PTR xs_desc_scan_cut(const struct xs_desc_page_scan_job *job, ULONG_PTR pos)
+{
+    const UINT32 page_bytes = XS_DESC_INC_CBV_SRV_UAV << XS_DESC_PAGE_SHIFT;
+    UINT64 va;
+
+    if (!pos || pos >= job->count) return min(pos, job->count);
+    va = (ULONG_PTR)job->pages[pos];
+    if (job->inc == XS_DESC_INC_CBV_SRV_UAV && (va - job->base_va) % page_bytes == job->gran
+            && va - (ULONG_PTR)job->pages[pos - 1] == job->gran)
+        ++pos;
+    return pos;
+}
+
 static void CALLBACK xs_desc_sync_page_worker(PTP_CALLBACK_INSTANCE inst, void *ctx, PTP_WORK work)
 {
     struct xs_desc_page_scan_job *job = ctx;
@@ -5268,11 +5286,18 @@ static void CALLBACK xs_desc_sync_page_worker(PTP_CALLBACK_INSTANCE inst, void *
     if (job->set_group_batch) job->set_group_batch(job->h->host_heap);
     for (;;)
     {
-        LONG first = __atomic_fetch_add(&job->next_idx, 16, __ATOMIC_RELAXED);
+        LONG first = __atomic_fetch_add(&job->next_idx, job->claim_size, __ATOMIC_RELAXED);
         ULONG_PTR d0, d1;
+
         if (first < 0 || (ULONG_PTR)first >= job->count) break;
         d0 = (ULONG_PTR)first;
-        d1 = min(d0 + 16u, job->count);
+        d1 = min(d0 + job->claim_size, job->count);
+        if (job->claim_size == 2)
+        {
+            d0 = xs_desc_scan_cut(job, d0);
+            d1 = xs_desc_scan_cut(job, d1);
+            if (d0 == d1) break;
+        }
         xs_desc_sync_page_slice(job, d0, d1, job->stats ? &local : NULL);
     }
     if (job->set_group_batch) job->set_group_batch(NULL);
@@ -5397,8 +5422,23 @@ void xs_desc_sync_heap_page_list(struct xs_device *dev, struct xs_desc_heap *h,
 
     if (s_par_scan && dev->desc_stripe_enabled && h->watch_pages && gran == 4096 && job.count >= 4)
     {
-        UINT32 helpers = (UINT32)min(max(job.count / 16u, 1u), 12u), i;
         struct xs_desc_page_scan_job *pjob = (struct xs_desc_page_scan_job *)dev->desc_scan_job;
+        UINT32 helpers, i;
+
+        /* Dense rewrites benefit from adjacent descriptor and metadata
+         * writes. Scattered pages have uneven work and can share lock
+         * stripes, so split them more finely at logical page boundaries. */
+        if ((ULONG_PTR)job.pages[job.count - 1] - (ULONG_PTR)job.pages[0] == (job.count - 1) * gran)
+        {
+            job.claim_size = 16;
+            helpers = (UINT32)min(max(job.count / 16u, 1u), 12u);
+        }
+        else
+        {
+            job.claim_size = 2;
+            helpers = (UINT32)min(job.count / 4u, 12u);
+        }
+
         if (!pjob)
         {
             pjob = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*pjob));

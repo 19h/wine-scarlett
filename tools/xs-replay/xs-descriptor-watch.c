@@ -1031,6 +1031,7 @@ struct placed_snapshot_probe
     ID3D12Fence *fence;
     HANDLE done;
     UINT64 first;
+    unsigned int min_passes;
     LONG stop;
 };
 
@@ -1039,7 +1040,9 @@ static DWORD WINAPI submit_placed_snapshot_probe(void *argument)
     const struct placed_snapshot_probe *probe = argument;
     unsigned int i;
 
-    for (i = 0; i < 32 && !ReadAcquire(&probe->stop); ++i)
+    /* A fixed number of short scans can finish before the observer gets
+     * scheduled. Keep submitting until observation or its deadline. */
+    for (i = 0; i < probe->min_passes || !ReadAcquire(&probe->stop); ++i)
         if (submit(probe->queue, probe->list, probe->fence, probe->done, probe->first + i)) return 1;
     return 0;
 }
@@ -1047,7 +1050,7 @@ static DWORD WINAPI submit_placed_snapshot_probe(void *argument)
 static int placed_snapshot_retirement(struct xs_device *device, struct xs_cmd_queue *queue, struct xs_cmd_list *list,
         ID3D12Fence *fence, HANDLE done, UINT64 first, struct xs_resource **victims, UINT count, bool check_cache)
 {
-    struct placed_snapshot_probe probe = {queue, list, fence, done, first, 0};
+    struct placed_snapshot_probe probe = {queue, list, fence, done, first, check_cache ? 0 : 32, 0};
     ULONGLONG deadline = GetTickCount64() + 5000;
     HANDLE thread;
     DWORD status;
@@ -1074,17 +1077,20 @@ static int placed_snapshot_retirement(struct xs_device *device, struct xs_cmd_qu
                             && retiring->host_res && !retiring->placed_watch_registered
                             && device->placed_watch_generation == generation + 1;
                 }
-                if (check_cache) InterlockedExchange(&probe.stop, 1);
+                InterlockedExchange(&probe.stop, 1);
             }
             LeaveCriticalSection(&device->lock);
             if (!victims[0]) break;
         }
         SwitchToThread();
     }
+    InterlockedExchange(&probe.stop, 1);
     EXPECT(WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0);
     EXPECT(GetExitCodeThread(thread, &status));
     CloseHandle(thread);
-    EXPECT(verified && !status && !device->placed_watch_retired && !device->placed_watch_snapshot_active);
+    EXPECT(!status);
+    EXPECT(verified);
+    EXPECT(!device->placed_watch_retired && !device->placed_watch_snapshot_active);
     puts("Last releases unregistered the buffers while the snapshot still held their backing through scan completion.");
     return 0;
 }
@@ -1566,7 +1572,7 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
         CHECK(METHOD(list, 9, close_fn)(list));
         *(UINT32 *)data = replacement;
         *(UINT32 *)(data + (count - 1) * stride) = replacement + 1;
-        if (submit(queue, list, fence, done, FIRST + MEASURED + 35)) return 2;
+        if (submit(queue, list, fence, done, ID3D12Fence_GetCompletedValue(fence) + 1)) return 2;
         EXPECT(actual[0] == replacement && actual[1] == replacement + 1);
         puts("The next scan published the write to the replacement at the same guest address.");
     }
@@ -2395,6 +2401,7 @@ int main(int argc, char **argv)
         }
         if (scattered)
         {
+            static const unsigned int blocks[] = {0, 2, 3, 65, 66, 68, 69};
             enum { EXTRA_PAGES = 1800 };
             unsigned int extra = first_slot + 2048 * PAGE_SLOTS;
 
@@ -2415,6 +2422,20 @@ int main(int argc, char **argv)
             write_view(heap, first_slot, va + WIDTH - 256, false);
             if (submit(queue, list, fence, done, PASSES + 4)) return 2;
             EXPECT(heap->entries[first_slot].staged_host_va == first->host_va + WIDTH - 256);
+            /* Leave a gap before each pair so two dirty blocks of one
+             * descriptor page straddle a claim boundary. The last pair
+             * also consumes the odd tail of the sorted watch list. */
+            for (page = 0; page < ARRAY_SIZE(blocks); ++page)
+            {
+                slot = page_slot(first_slot, blocks[page], true) + ACTIVE - 1;
+                write_view(heap, slot, va + WIDTH - (page + 1) * 256, false);
+            }
+            if (submit(queue, list, fence, done, PASSES + 5)) return 2;
+            for (page = 0; page < ARRAY_SIZE(blocks); ++page)
+            {
+                slot = page_slot(first_slot, blocks[page], true) + ACTIVE - 1;
+                EXPECT(heap->entries[slot].staged_host_va == first->host_va + WIDTH - (page + 1) * 256);
+            }
             puts("scattered watched pages survived additional writes and API publication");
         }
         if (evict)

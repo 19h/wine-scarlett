@@ -21,7 +21,72 @@ FIELDS = re.compile(r"\b(\w+)=([^\s]+)")
 PROGRESS = ("PRESENT_HB ", "FRAME_T ", "DLSSG_STAT ")
 
 
+def monitor(log, scope):
+    """Run outside the limited scope. Follow only the launcher PID in that scope."""
+    for _ in range(100):
+        with log.open("rb") as stream:
+            match = re.search(rb"^XS_RUN pid=(\d+)$", stream.read(16384), re.M)
+        if match:
+            break
+        time.sleep(.1)
+    else:
+        return
+    pid = int(match[1])
+    proc = Path("/proc") / str(pid)
+    try:
+        group = (proc / "cgroup").read_text().strip().removeprefix("0::")
+        if not group.startswith("/") or Path(group).name != scope:
+            return
+        cg = Path("/sys/fs/cgroup") / group.lstrip("/")
+        with log.with_suffix(".memory.jsonl").open("x") as out:
+            while (proc / "cgroup").read_text().strip() == "0::" + group:
+                row = dict(time=time.monotonic(), pid=pid, scope=scope)
+                for key in ("current", "swap.current", "peak", "max", "swap.max"):
+                    value = (cg / ("memory." + key)).read_text().strip()
+                    if value.isdigit():
+                        row[key] = int(value)
+                stats = dict(line.split() for line in (cg / "memory.stat").read_text().splitlines())
+                for key in ("anon", "file", "shmem", "kernel", "kernel_stack", "slab", "pagetables",
+                            "vmalloc", "sock", "pgmajfault", "pgscan"):
+                    if key in stats:
+                        row[key] = int(stats[key])
+                for key, value in re.findall(r"^(VmPin|VmLck|RssAnon|RssFile|RssShmem):\s+(\d+) kB",
+                                             (proc / "status").read_text(), re.M):
+                    row[key] = int(value) * 1024
+                print(json.dumps(row), file=out, flush=True)
+                time.sleep(2)
+    except (FileNotFoundError, ProcessLookupError):
+        return  # The title or its transient scope exited between reads.
+
+
+def memory_summary(samples, clock, scale):
+    if not samples:
+        return None
+    start, last = samples[0], samples[-1]
+    anchor = next((s for s in samples if (s[clock] - start[clock]) * scale >= 120), start)
+    keys = [k for k in start if k not in (clock, "scope", "pid") and k in last and k in anchor]
+    return dict(samples=len(samples), seconds=round((last[clock] - start[clock]) * scale, 2),
+                first=start, last=last, baseline=anchor,
+                change_since_baseline={k: last[k] - anchor[k] for k in keys},
+                peak={k: max(s.get(k, 0) for s in samples) for k in keys})
+
+
+def read_memory(log, run):
+    path = log.with_suffix(".memory.jsonl")
+    samples = []
+    if path.is_file():
+        with path.open() as stream:
+            for line in stream:
+                if not line.endswith("\n"):
+                    break
+                row = json.loads(line)
+                if str(row["pid"]) == run.get("pid") and row["scope"] == run.get("scope"):
+                    samples.append(row)
+    return memory_summary(samples, "time", 1)
+
+
 def collect(stream):
+    vulkan = []
     run, binaries, counters, diagnostics = {}, {}, collections.Counter(), []
     markers, raw, warnings = [], [], []
     progress = {name.strip(): collections.deque(maxlen=4) for name in PROGRESS}
@@ -30,7 +95,14 @@ def collect(stream):
     for number, line in enumerate(stream, 1):
         # Only retain the last few heartbeats and the first failure of each
         # kind. Hundreds of downstream wait errors can follow one bad submit.
-        if line.startswith("XS_RUN "):
+        if " VK_MEMORY tick=" in line:
+            data = dict(FIELDS.findall(line.split(" VK_MEMORY ", 1)[1]))
+            keys = ("tick", "local", "visible_local", "system", "imported", "allocated", "freed", "objects")
+            if data.get("pid") == run.get("pid", data.get("pid")) and all(data.get(k, "").isdigit() for k in keys):
+                sample = {k: int(data[k]) for k in keys}
+                sample["live"] = sample["allocated"] - sample["freed"]
+                vulkan.append(sample)
+        elif line.startswith("XS_RUN "):
             run.update(dict(FIELDS.findall(line)))
         elif line.startswith("XS_BINARY "):
             data = dict(FIELDS.findall(line))
@@ -93,6 +165,7 @@ def collect(stream):
     if any(not q.get("window_complete") for q in queues):
         warnings.append("Queue history is incomplete. Some recording attempts may be missing.")
     return dict(run=run, binaries=binaries, signals=first, signal_lines=counters, preceding_errors=list(errors),
+                vulkan_memory=memory_summary(vulkan, "tick", .001),
                 before_first_signal=before, latest={k: list(v) for k, v in progress.items()},
                 diagnostics=diagnostics, queues=queues, raw_markers=raw, warnings=warnings)
 
@@ -115,6 +188,25 @@ def kernel_events(lines, pid, scope):
     return events
 
 
+def oom_snapshot(lines, scope):
+    """Keep only the kernel accounting block for this exact cgroup."""
+    for i, line in enumerate(lines):
+        if not line.startswith("Memory cgroup stats for /") or not line.endswith("/" + scope + ":"):
+            continue
+        stats = {}
+        for item in lines[max(0, i - 2):i]:
+            match = re.fullmatch(r"(memory|swap): usage (\d+)kB, limit (\d+)kB, failcnt (\d+)", item)
+            if match:
+                stats[match[1]] = dict(usage=int(match[2]) * 1024, limit=int(match[3]) * 1024,
+                                       failcnt=int(match[4]))
+        for item in lines[i+1:]:
+            match = re.fullmatch(r"([a-z0-9_]+) (\d+)", item)
+            if not match:
+                break
+            stats[match[1]] = int(match[2])
+        return stats
+
+
 def journal(start, end):
     return subprocess.run(["journalctl", "--no-pager", "-k", "-b", "-o", "short-iso-precise",
                            "--since", f"@{start}", "--until", f"@{end}",
@@ -126,6 +218,10 @@ def analyze(log, exit_code=None, shader_dir=None, use_journal=False, start=None,
     with log.open(errors="replace") as stream:
         result = collect(stream)
     run = result["run"]
+    try:
+        result["scope_memory"] = read_memory(log, run)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        result["warnings"].append(f"Memory samples unavailable ({error}).")
     result.update(log=str(log.resolve()), exit_code=exit_code, kernel=[])
     if use_journal:
         try:
@@ -140,6 +236,12 @@ def analyze(log, exit_code=None, shader_dir=None, use_journal=False, start=None,
             if proc.returncode not in (0, 1) or proc.stderr.strip():
                 result["warnings"].append(f"Check kernel journal access (exit {proc.returncode}).")
             result["kernel"] = kernel_events(proc.stdout.splitlines(), pid, run.get("scope"))
+            if run.get("scope") and any(e["kind"] == "oom" for e in result["kernel"]):
+                block = subprocess.run(["journalctl", "--no-pager", "-k", "-b", "-o", "cat",
+                                        "--since", f"@{start}", "--until", f"@{end}",
+                                        "-g", "^(memory: usage|swap: usage|Memory cgroup stats for |[a-z0-9_]+ [0-9]+$)"],
+                                       capture_output=True, text=True, errors="replace", timeout=10)
+                result["oom_snapshot"] = oom_snapshot(block.stdout.splitlines(), run["scope"])
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:
             result["warnings"].append(f"Could not read the kernel journal ({error}).")
     if shader_dir and result["queues"]:
@@ -155,6 +257,7 @@ def analyze(log, exit_code=None, shader_dir=None, use_journal=False, start=None,
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
+    parser.add_argument("--monitor", metavar="SCOPE", help="Sample the named cgroup during play, then exit.")
     parser.add_argument("--output", type=Path, help="Write a new JSON file instead of stdout.")
     parser.add_argument("--shader-dir", type=Path)
     parser.add_argument("--exit-code", type=int)
@@ -163,6 +266,9 @@ def main():
     parser.add_argument("--end", type=int, help="Unix seconds. Defaults to now.")
     parser.add_argument("--pid", type=int, help="Title process. Defaults to XS_RUN pid in the log.")
     args = parser.parse_args()
+    if args.monitor:
+        monitor(args.log, args.monitor)
+        return
     result = analyze(args.log, args.exit_code, args.shader_dir, args.journal, args.start, args.end, args.pid)
     text = json.dumps(result, indent=2)
     if args.output:

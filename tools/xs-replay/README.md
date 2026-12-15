@@ -57,6 +57,23 @@ PID are marked as time-only evidence. The report also accepts `--exit-code N`.
 Keep the source log, matching binaries and cache. If a log ends during
 a report the decoded window can be incomplete.
 
+### Memory pressure
+
+With `trace+vkmemory` in WINEDEBUG, win32u samples process-wide allocations
+and frees at Vulkan memory and present calls about every two seconds.
+The counters cover successful explicit allocation requests. Imported
+memory can alias other allocations. Driver-private memory and actual
+residency cannot be inferred by adding up these counters.
+
+On Linux the launcher can run `xs-fault-report.py run.log --monitor UNIT.scope`
+outside the title scope after writing `XS_RUN scope=UNIT.scope` and
+`XS_RUN pid=PID` to the log. It writes `run.memory.jsonl` until the process
+leaves the scope. Run the normal report after exit. It compares observed
+peaks and changes since the first sample after two minutes, falling back
+to the start on shorter runs. Data sizes use bytes. The cgroup's shmem is
+included in file, and process RSS can count aliases multiple times.
+When available, the journal supplies the matching cgroup's OOM snapshot.
+
 ## Queue checkpoints after a GPU stall
 
 Set `VKD3D_QUEUE_CHECKPOINTS=1` on a device with

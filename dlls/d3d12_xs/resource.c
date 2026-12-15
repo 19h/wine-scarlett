@@ -13128,7 +13128,12 @@ static HRESULT xs_alloc_title_resource(struct xs_device *dev, struct xs_resource
 
 static void xs_resource_free_body(struct xs_resource *r, bool release_dev, bool unregistered)
 {
-    if (r->texture_views) xs_release_texture_views(r);
+    if (r->texture_views)
+    {
+        xs_desc_lock_global(r->dev);
+        xs_release_texture_views_locked(r);
+        xs_desc_unlock_global(r->dev);
+    }
     if (r->light_views) xs_release_light_views(r);
     if (r->vram_bytes && r->dev) { InterlockedAdd64(&r->dev->vram_placed_bytes, -(LONG64)r->vram_bytes); r->vram_bytes = 0; }
     if (!unregistered && !r->is_raw_placed) xs_va_unregister(r->dev, r);
@@ -13924,7 +13929,7 @@ static struct xs_raw_sweep *xs_collect_raw_sweep(struct xs_device *dev)
         {
             struct xs_desc_heap *h = dev->desc_heaps[i];
             LONG refs;
-            if (!h || !h->entries || h->desc.Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) continue;
+            if (!h || h->immutable_views || !h->entries || h->desc.Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) continue;
             do
             {
                 if ((refs = ReadAcquire(&h->hdr.m_RefCount)) <= 0) break;
@@ -14194,6 +14199,12 @@ static struct xs_raw_sweep *xs_apply_raw_sweep(struct xs_device *dev, struct xs_
     dev->raw_dropped += n_drop;
     dev->raw_dropped_bytes[0] += st->dropped_bytes[0] - previous[0];
     dev->raw_dropped_bytes[1] += st->dropped_bytes[1] - previous[1];
+
+    /* Weak view tokens must be invalid before another scanner can resolve
+     * an evicted source, even if its final host release runs asynchronously. */
+    for (i = 0; i < n_drop; ++i)
+        if (sweep->drop[i]->texture_views)
+            xs_release_texture_views_locked(sweep->drop[i]);
 
     /* Release desc_global_lock before Phase 2. Unlink static_upload and raw_dirty_list
      * synchronously under dev->lock. The release worker removes the range entries. */

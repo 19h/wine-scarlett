@@ -2415,7 +2415,8 @@ int main(int argc, char **argv)
         if (scattered)
         {
             static const unsigned int blocks[] = {0, 2, 3, 65, 66, 68, 69};
-            enum { EXTRA_PAGES = 1800 };
+            enum { EXTRA_PAGES = 1800, ISLANDS = PAGES / 2 - 1 };
+            DWORD protect[ISLANDS], old;
             unsigned int extra = first_slot + 2048 * PAGE_SLOTS;
 
             /* Populate another part of the heap without exhausting
@@ -2449,7 +2450,71 @@ int main(int argc, char **argv)
                 slot = page_slot(first_slot, blocks[page], true) + ACTIVE - 1;
                 EXPECT(heap->entries[slot].staged_host_va == first->host_va + WIDTH - (page + 1) * 256);
             }
-            puts("scattered watched pages survived additional writes and API publication");
+            /* Split one heap across a non-integral number of query chunks.
+             * The protected pages are dirty too. Leave those slots alone
+             * and publish every block on either side of the holes. */
+            EXPECT(!(handle(heap, first_slot).ptr % PAGE));
+            for (page = 0; page < ISLANDS; ++page)
+            {
+                slot = page_slot(first_slot, 2 * page, true);
+                write_view(heap, slot, va + (1 + page % ACTIVE) * 256, false);
+                write_view(heap, slot + PAGE_SLOTS, va + WIDTH - 256, false);
+                EXPECT(VirtualProtect((void *)handle(heap, slot + PAGE_SLOTS).ptr, PAGE, PAGE_NOACCESS, &protect[page]));
+            }
+            write_view(heap, page_slot(first_slot, 2 * ISLANDS, true), va + 512, false);
+            if (submit(queue, list, fence, done, PASSES + 6)) return 2;
+            EXPECT(heap->entries[page_slot(first_slot, 2 * ISLANDS, true)].staged_host_va == first->host_va + 512);
+            {
+                typedef void (WINAPI *island_uav_fn)(void *, void *, void *,
+                        const D3D12_UNORDERED_ACCESS_VIEW_DESC *, D3D12_CPU_DESCRIPTOR_HANDLE);
+                D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {.Format = DXGI_FORMAT_R32_UINT,
+                        .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D};
+                unsigned int j, reverse;
+
+                /* Raw guest copies of the 32-byte view outlive a direct write to
+                 * its origin, independent of which address gets scanned first. */
+                for (reverse = 0; reverse < 2; ++reverse)
+                {
+                    for (j = 0; j < ISLANDS - 1; j += 2)
+                    {
+                        unsigned int src = page_slot(first_slot, 2 * (j + reverse), true) + 71;
+                        unsigned int dst = page_slot(first_slot, 2 * (j + 1 - reverse), true) + 73;
+                        const UINT32 *dw = (const UINT32 *)handle(heap, src).ptr;
+
+                        METHOD(device, 19, island_uav_fn)(device, NULL, NULL, &uav, handle(heap, src));
+                        EXPECT(heap->entries[src].kind == XS_DESC_UAV);
+                        EXPECT(dw[0] == XS_DESC_TOKEN_MAGIC && dw[3]);
+                        memcpy((void *)handle(heap, dst).ptr, dw, heap->xbox_inc);
+                        write_view(heap, src, va + WIDTH - (2 + j) * 256, false);
+                    }
+                    if (submit(queue, list, fence, done, PASSES + 7 + reverse)) return 2;
+                    for (j = 0; j < ISLANDS - 1; j += 2)
+                    {
+                        unsigned int src = page_slot(first_slot, 2 * (j + reverse), true) + 71;
+                        unsigned int dst = page_slot(first_slot, 2 * (j + 1 - reverse), true) + 73;
+                        EXPECT(heap->entries[src].kind == XS_DESC_SRV);
+                        EXPECT(heap->entries[dst].kind == XS_DESC_UAV);
+                        EXPECT(heap->entries[dst].format == uav.Format);
+                    }
+                }
+            }
+            for (page = 0; page < ISLANDS; ++page)
+            {
+                slot = page_slot(first_slot, 2 * page, true);
+                EXPECT(heap->entries[slot].staged_host_va == first->host_va + (1 + page % ACTIVE) * 256);
+                slot += PAGE_SLOTS;
+                EXPECT(heap->entries[slot].staged_host_va == first->host_va + (slot % ACTIVE) * 256);
+                EXPECT(VirtualProtect((void *)handle(heap, slot).ptr, PAGE, protect[page], &old));
+                EXPECT(old == PAGE_NOACCESS);
+                write_view(heap, slot, va + WIDTH - 512, false);
+            }
+            if (submit(queue, list, fence, done, PASSES + 9)) return 2;
+            for (page = 0; page < ISLANDS; ++page)
+            {
+                slot = page_slot(first_slot, 2 * page + 1, true);
+                EXPECT(heap->entries[slot].staged_host_va == first->host_va + WIDTH - 512);
+            }
+            puts("scattered watched pages survived gaps, restored access and API publication");
         }
         if (evict)
         {

@@ -4403,8 +4403,8 @@ void xs_device_release(struct xs_device *dev)
         if (dev->pso_host_sem) CloseHandle(dev->pso_host_sem);
         if (dev->pso_giant_sem) CloseHandle(dev->pso_giant_sem);
         xs_device_stop_host_sweep(dev);
-        xs_device_release_detached_heaps(dev);
         xs_device_release_raw_placed_resources(dev);
+        xs_device_release_detached_heaps(dev);
         if (xs_sparse_finish(dev))
         {
             xs_device_drain_retired_resources(dev, true);

@@ -2464,7 +2464,7 @@ void xs_device_release_dirty_tex_refs(const struct xs_dirty_tex_item *texs, UINT
 HRESULT xs_desc_heap_create(struct xs_device *dev, const D3D12_DESCRIPTOR_HEAP_DESC *desc, REFIID riid, void **out);
 void xs_desc_heap_release(struct xs_desc_heap *h);
 void xs_device_release_detached_heaps(struct xs_device *dev);
-void xs_release_texture_views(struct xs_resource *res);
+void xs_release_texture_views_locked(struct xs_resource *res);
 UINT32 xs_desc_host_index(struct xs_desc_heap *h, UINT32 xbox_idx);
 bool xs_desc_resolve_cpu(struct xs_device *dev, D3D12_CPU_DESCRIPTOR_HANDLE h,
         struct xs_desc_heap **heap_out, UINT32 *idx_out, D3D12_CPU_DESCRIPTOR_HANDLE *host_out);

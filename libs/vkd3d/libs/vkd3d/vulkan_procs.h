@@ -225,6 +225,9 @@ VK_DEVICE_EXT_PFN(vkCmdDrawMeshTasksEXT)
 VK_DEVICE_EXT_PFN(vkCmdDrawMeshTasksIndirectEXT)
 VK_DEVICE_EXT_PFN(vkCmdDrawMeshTasksIndirectCountEXT)
 
+/* VK_EXT_device_fault */
+VK_DEVICE_EXT_PFN(vkGetDeviceFaultInfoEXT)
+
 /* VK_NV_device_diagnostic_checkpoints */
 VK_DEVICE_EXT_PFN(vkCmdSetCheckpointNV)
 VK_DEVICE_EXT_PFN(vkGetQueueCheckpointDataNV)

@@ -176,24 +176,27 @@ struct xs_desc_watch_page
 
 static inline void xs_desc_track_sweep_slot(struct xs_desc_heap *h, UINT32 idx)
 {
+    const struct xs_desc_entry *entry;
+
+    if (!h->entries || h->desc.Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) return;
+    entry = &h->entries[idx];
     if (h->raw_copy_slots)
     {
-        const struct xs_desc_entry *entry = &h->entries[idx];
         UINT64 bit = 1ull << (idx % 64), *word = &h->raw_copy_slots[idx / 64];
 
         if (entry->raw_copy)
-        {
             __atomic_fetch_or(word, bit, __ATOMIC_RELAXED);
-            if (entry->res)
-            {
-                __atomic_fetch_add(&entry->res->raw_use_generation, 1, __ATOMIC_RELEASE);
-                /* Page population can make an idle copy visible without a cache lookup. */
-                if (__atomic_load_n(&entry->res->raw_zero_sweeps, __ATOMIC_ACQUIRE))
-                    xs_raw_reactivate(h->dev, entry->res);
-            }
-        }
         else if (__atomic_load_n(word, __ATOMIC_RELAXED) & bit)
             __atomic_fetch_and(word, ~bit, __ATOMIC_RELAXED);
+    }
+
+    /* A descriptor copy or page population can expose a dormant image without
+     * a cache lookup, even when allocation of the optional bitmap failed. */
+    if (entry->raw_copy && entry->res)
+    {
+        __atomic_fetch_add(&entry->res->raw_use_generation, 1, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&entry->res->raw_idle, __ATOMIC_ACQUIRE))
+            xs_raw_reactivate(h->dev, entry->res);
     }
 }
 
@@ -2375,7 +2378,7 @@ static bool xs_desc_same_texture_shape_res(const struct xs_desc_entry *old, cons
  * that slot until the replacement copy completes. Similar shape alone cannot
  * identify a texture, especially after VA reuse or a change of CPU ownership. */
 static UINT64 xs_desc_texture_hold_epoch(struct xs_device *dev, const struct xs_desc_heap *heap, UINT32 idx,
-        const struct xs_desc_entry *old, const struct xs_resource *next, DXGI_FORMAT format,
+        const struct xs_desc_entry *old, struct xs_resource *next, DXGI_FORMAT format,
         UINT8 tclass, UINT32 meta)
 {
     const struct xs_resource *prev = old->res;
@@ -2402,6 +2405,10 @@ static UINT64 xs_desc_texture_hold_epoch(struct xs_device *dev, const struct xs_
         if (!previous || previous == UINT64_MAX) return 0;
     }
     if (!xs_desc_same_texture_shape_res(old, next, tclass, meta)) return 0;
+    /* A deferred remap invalidates the epoch on reactivation. A pending
+     * publication must wait for that upload even before slot metadata changes. */
+    if (next && next->is_raw_placed && __atomic_load_n(&next->raw_idle, __ATOMIC_ACQUIRE))
+        xs_raw_reactivate(dev, next);
     if (!(epoch = xs_desc_texture_epoch(next))) return 0;
     safe = xs_device_gpu_safe_epoch(dev);
     return previous <= safe && safe < epoch ? epoch : 0;

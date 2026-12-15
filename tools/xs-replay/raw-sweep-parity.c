@@ -5,6 +5,9 @@
 
 #include <stdio.h>
 
+DECLSPEC_IMPORT BOOL WINAPI AllocateUserPhysicalPages(HANDLE process, ULONG_PTR *count, ULONG_PTR *pages);
+DECLSPEC_IMPORT BOOL WINAPI FreeUserPhysicalPages(HANDLE process, ULONG_PTR *count, ULONG_PTR *pages);
+
 #define METHOD(object, slot, type) ((type)(*(void ***)(object))[slot])
 #define GUID_EXPORT(name) ((const GUID *)GetProcAddress(dll, #name))
 #define CHECK(call) do { HRESULT hr = (call); if (FAILED(hr)) { \
@@ -612,6 +615,23 @@ static int read_texture(HMODULE dll, struct xs_resource *texture, struct xs_cmd_
     return read_texture_region(dll, texture, queue, allocator, fence, finished, value, NULL, texture->cpu_ptr);
 }
 
+static int sweep_now(struct xs_device *device, struct xs_cmd_queue *queue)
+{
+    if (device->raw_sweep_work)
+    {
+        WaitForThreadpoolWorkCallbacks(device->raw_sweep_work, FALSE);
+        if (device->raw_sweep_result) CHECK(present(queue));
+    }
+    device->raw_sweep_ms = 0;
+    CHECK(present(queue));
+    if (device->raw_sweep_work)
+    {
+        WaitForThreadpoolWorkCallbacks(device->raw_sweep_work, FALSE);
+        if (device->raw_sweep_result) CHECK(present(queue));
+    }
+    return 0;
+}
+
 static int submit_texture_uploads(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue,
         void *allocator, ID3D12Fence *fence, HANDLE finished, UINT64 value)
 {
@@ -662,7 +682,7 @@ static int check_mip_publication(HMODULE dll, struct xs_device *device, struct x
     CHECK(((create_comp_fn)GetProcAddress(xg, "XGCreateTextureComputer"))(&tex, &computer));
     CHECK(METHOD(computer, 2, layout_fn)(computer, &layout));
     a = VirtualAlloc(NULL, layout.SizeBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    b = VirtualAlloc(NULL, layout.SizeBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    b = VirtualAlloc(NULL, (layout.SizeBytes + 65535) & ~65535ull, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     linear = VirtualAlloc(NULL, tex.Width * tex.Height * 4, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     EXPECT(a && b && linear);
     memset(a, 0x5a, layout.SizeBytes);
@@ -732,12 +752,66 @@ static int check_mip_publication(HMODULE dll, struct xs_device *device, struct x
     EXPECT(device->pending_tex_pub_stat == 2 && !heap->pending_tex_bits[0]);
     printf("Verified static mip promotion, independent upload, pending copy and overwrite.\n");
 
+    if (getenv("XS_TEST_DETACHED_UPLOAD"))
+    {
+        typedef HRESULT (WINAPI *remap_fn)(void *, UINT, const void *, UINT64, UINT, UINT);
+        const struct { UINT kind, first, count; } range = {1, 0, (layout.SizeBytes + 65535) >> 16};
+        const struct { UINT64 va; UINT count; const void *ranges; } batch = {(UINT_PTR)b, 1, &range};
+        UINT32 token[8] = {0};
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu = {(UINT_PTR)token};
+        ULONG_PTR count = 1, frame;
+        BYTE *page;
+
+        /* Keep a freestanding CPU descriptor and remove both visible names. */
+        METHOD(device, 70, srv_fn)(device, &tex, &srv, cpu);
+        METHOD(device, 24, copy_fn)(device, 1, slots[2], slots[0], desc.Type);
+        METHOD(device, 24, copy_fn)(device, 1, slots[3], slots[0], desc.Type);
+        EXPECT(heap->entries[2].res == fine && heap->entries[3].res == fine);
+        if (sweep_now(device, queue)) return 9;
+        EXPECT(other->raw_idle == XS_RAW_DETACHED_ONLY && other->raw_deferred_dirty);
+        EXPECT(fine->raw_idle == XS_RAW_ACTIVE && coarse->raw_idle == XS_RAW_ACTIVE);
+
+        memset(b, 0x41, layout.SizeBytes);
+        notice[0] = (UINT_PTR)b;
+        EXPECT(!notify(GAMEOS_NOTIFY_STORAGE_WRITE, notice, sizeof(notice), NULL, 0));
+        if (submit_texture_uploads(dll, device, queue, allocator, fence, finished, 7)) return 10;
+        memset(linear, 0x73, TEXTURE_BYTES);
+        if (read_texture_region(dll, other, queue, allocator, fence, finished, 8, &box, linear)) return 11;
+        EXPECT(other->raw_idle == XS_RAW_DETACHED_ONLY && !other->in_raw_dirty_list);
+
+        /* The later remap supersedes the write. A detached name still prevents
+         * retirement, and copying the token back must replay the remap first. */
+        EXPECT((page = VirtualAlloc(NULL, 65536, MEM_RESERVE, PAGE_READWRITE)));
+        EXPECT(AllocateUserPhysicalPages(GetCurrentProcess(), &count, &frame) && count == 1);
+        EXPECT(MapUserPhysicalPages(page, 1, &frame));
+        memset(page, 0x96, 65536);
+        CHECK(METHOD(queue, 31, remap_fn)(queue, 1, &batch, (UINT_PTR)page, 1, 0));
+        EXPECT(other->raw_deferred_remap && !other->in_raw_dirty_list);
+        EXPECT(b[0] == 0x96);
+        if (sweep_now(device, queue)) return 12;
+        EXPECT(other->raw_idle == XS_RAW_DETACHED_ONLY && other->raw_deferred_remap);
+        METHOD(device, 24, copy_fn)(device, 1, slots[2], cpu, desc.Type);
+        EXPECT(heap->entries[2].res == other && other->raw_idle == XS_RAW_ACTIVE);
+        EXPECT(!other->raw_deferred_remap && !other->raw_deferred_dirty && other->cpu_dirty);
+        EXPECT(!other->texture_upload_epoch && other->in_raw_dirty_list);
+        if (submit_texture_uploads(dll, device, queue, allocator, fence, finished, 9)) return 13;
+        memset(linear, 0x96, TEXTURE_BYTES);
+        if (read_texture_region(dll, other, queue, allocator, fence, finished, 10, &box, linear)) return 14;
+        if (sweep_now(device, queue)) return 15;
+        EXPECT(other->raw_idle == XS_RAW_ACTIVE && other->texture_upload_epoch && !other->cpu_dirty);
+        EXPECT(VirtualFree(page, 0, MEM_RELEASE));
+        EXPECT(VirtualFree(b, 0, MEM_RELEASE));
+        b = NULL;
+        EXPECT(FreeUserPhysicalPages(GetCurrentProcess(), &count, &frame));
+        printf("Verified detached-only retention, deferred writes, remap replay and visible copy.\n");
+    }
+
     ID3D12Fence_Release(fence);
     IUnknown_Release((IUnknown *)heap);
     IUnknown_Release((IUnknown *)allocator);
     VirtualFree(linear, 0, MEM_RELEASE);
     VirtualFree(a, 0, MEM_RELEASE);
-    VirtualFree(b, 0, MEM_RELEASE);
+    if (b) VirtualFree(b, 0, MEM_RELEASE);
     FreeLibrary(xg);
     return 0;
 }
@@ -840,7 +914,7 @@ int main(void)
         return status;
     }
     CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
-    if (getenv("XS_TEST_MIP_PUBLICATION"))
+    if (getenv("XS_TEST_MIP_PUBLICATION") || getenv("XS_TEST_DETACHED_UPLOAD"))
     {
         int status = check_mip_publication(dll, device, queue, finished);
         IUnknown_Release((IUnknown *)queue);
@@ -1026,13 +1100,13 @@ int main(void)
 
         EXPECT(notify && !alias && !uav && !publication);
         if (sweep(device, queue, async)) return 3;
-        EXPECT(entry->res == first && first->raw_zero_sweeps && !first->raw_deferred_dirty);
+        EXPECT(entry->res == first && first->raw_idle == XS_RAW_UNNAMED && !first->raw_deferred_dirty);
         if (deferred)
         {
             memset(first_memory, 0x3c, TEXTURE_BYTES);
             EXPECT(!notify(GAMEOS_NOTIFY_STORAGE_WRITE, notice, sizeof(notice), NULL, 0));
             CHECK(present(queue));
-            EXPECT(first->raw_zero_sweeps && first->raw_deferred_dirty);
+            EXPECT(first->raw_idle == XS_RAW_UNNAMED && first->raw_deferred_dirty);
         }
 
         /* Populate the page through a neighbour. Explicitly recreating
@@ -1046,7 +1120,7 @@ int main(void)
         EXPECT(!notify(GAMEOS_NOTIFY_STORAGE_WRITE, notice, sizeof(notice), NULL, 0));
         CHECK(present(queue));
         if (read_texture(dll, first, queue, allocator, fence, finished, ++fence_value)) return 8;
-        EXPECT(!first->raw_zero_sweeps && !first->raw_deferred_dirty);
+        EXPECT(first->raw_idle == XS_RAW_ACTIVE && !first->raw_deferred_dirty);
         if (check_index) EXPECT(!check_sweep_index(device));
         printf("Matched %u bytes on page reactivation and after storage write (async=%u, deferred=%u)\n",
                 (unsigned int)TEXTURE_BYTES, async, deferred);

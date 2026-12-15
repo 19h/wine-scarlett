@@ -483,6 +483,7 @@ struct xs_retired_wide_twin
  * (below the ring base of a paged heap, or any slot of another heap of the title), a slot of the paged ring whose
  * page is mapped, or a slot of the device's own heap behind descriptors the title keeps in its memory. */
 enum xs_raw_at { XS_RAW_AT_STATIC, XS_RAW_AT_RING, XS_RAW_AT_DETACHED, XS_RAW_AT_COUNT };
+enum xs_raw_idle_state { XS_RAW_ACTIVE, XS_RAW_DETACHED_ONLY, XS_RAW_UNNAMED };
 /* [rawsweep-shared-end] */
 
 /* Frame budget accounting: wall-clock time spent inside d3d12_xs entry points, reported at PresentX as a
@@ -1321,13 +1322,12 @@ struct xs_resource
     /* host copy of a raw title texture (is_raw_placed), see xs_device_sweep_host_copies in resource.c */
     UINT32                    wbuf_idx;           /* slot in dev->wbuf_cache[] (dev->lock) */
     UINT32                    raw_index;          /* slot in dev->raw_placed_res[], ~0u = not listed (dev->lock) */
-    UINT8                     raw_zero_sweeps;    /* the last sweep found no descriptor entry naming it and nobody
-                                                   * asked for it since (dev->lock) */
+    UINT8                     raw_idle;           /* enum xs_raw_idle_state, changed under dev->lock */
     bool                      raw_host_sysmem;    /* its host memory is in a system-memory pool block */
     bool                      defer_host_release; /* xs_resource_free_body: the host image leaves through the retire queue */
     bool                      swept_raw_release;  /* dropped by RAW_SWEEP (0 descriptor refs verified across 2 sweeps) */
-    bool                      raw_deferred_dirty; /* stream_dirty arrived while raw_zero_sweeps != 0; replay on reuse */
-    bool                      raw_deferred_remap; /* remap arrived while raw_zero_sweeps != 0; replay on reuse */
+    bool                      raw_deferred_dirty; /* stream_dirty arrived while idle; replay on reuse */
+    bool                      raw_deferred_remap; /* remap arrived while idle; replay on reuse */
     ULONGLONG                 raw_touch_ms;       /* when it was made or last asked for (dev->lock) */
     UINT64                    raw_use_generation; /* changes when a caller obtains the cached copy (dev->lock) */
     UINT64                    raw_host_bytes;     /* host memory it takes */

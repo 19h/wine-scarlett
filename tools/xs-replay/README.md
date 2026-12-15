@@ -1125,6 +1125,15 @@ host base mip, and a completed predecessor. It keeps the old native view
 until the replacement base is resident and its submit epoch is GPU-safe.
 The broader shape-based experiment below remains opt-in.
 
+With `XS_TEST_DETACHED_UPLOAD=1`, the same fixture also keeps a freestanding
+CPU descriptor after overwriting the last two shader-visible slots. A sweep
+can then suspend refreshes of the read-only raw image while retaining its
+backing. The test checks that a storage notification leaves the old GPU
+pixels intact, remaps the guest allocation to a different physical page,
+and copies the CPU descriptor back to a visible slot. It verifies the new
+pixels by GPU readback and checks that the remaining CPU descriptor cannot
+suspend an active image. Leave sweeps enabled and run both sweep modes.
+
 `texture-publication-parity.c` checks the experimental compatible-texture
 publication guard (`XS_TEXTURE_PUBLISH_HOLD=1`). A replacement immutable
 texture records its upload epoch; the previous native view and its resource

@@ -3617,7 +3617,7 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
         }
     }
     xs_queue_defer_writes(q, u, NULL, n, epoch, dw_total, rb_total);
-    for (i = 0; i < n_held; ++i) xs_texture_publish_epoch(held_texs[i].res, epoch);
+    for (i = 0; i < n_held; ++i) xs_texture_publish_epoch(&held_texs[i], epoch);
     {
         LONG64 ep_t0 = xs_exec_prof_enabled() ? xs_ft_now() : 0;
         xs_desc_publish_pending_textures(q->dev);
@@ -4484,7 +4484,7 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
             }
         }
     }
-    for (i = 0; i < n_held; ++i) xs_texture_publish_epoch(held_texs[i].res, epoch);
+    for (i = 0; i < n_held; ++i) xs_texture_publish_epoch(&held_texs[i], epoch);
     if (q->dev && q->dev->dlssg && lists)
     {
         for (i = 0; i < count; ++i)

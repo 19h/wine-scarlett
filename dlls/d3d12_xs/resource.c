@@ -11003,7 +11003,7 @@ static bool xs_prepare_gpu_detile(struct xs_cmd_queue *q,
 struct xs_texture_upload_status
 {
     UINT64 checksum;
-    bool started, forced, refreshed, failed, compared, unchanged;
+    bool started, forced, refreshed, failed, compared, unchanged, base_ready;
 };
 
 #define XS_TEXTURE_MAX_BANDS 16u
@@ -11587,6 +11587,7 @@ static UINT32 xs_record_texture_uploads(struct xs_device *dev, struct xs_texture
             continue;
         }
         job->status->refreshed = true;
+        if (job->sub == res->host_base_mip) job->status->base_ready = true;
         if (job->unchanged)
         {
             job->status->unchanged = true;
@@ -11594,8 +11595,6 @@ static UINT32 xs_record_texture_uploads(struct xs_device *dev, struct xs_texture
                 job->source->bands->capture_mask = job->source->bands->last_changed = 0;
             continue;
         }
-        if (!__atomic_load_n(&res->texture_upload_epoch, __ATOMIC_RELAXED))
-            __atomic_store_n(&res->texture_upload_epoch, UINT64_MAX, __ATOMIC_RELEASE);
         if (!batched)
         {
             D3D12_TEXTURE_COPY_LOCATION src = {.pResource = job->buffer,
@@ -11779,7 +11778,7 @@ static bool xs_flush_texture_uploads(struct xs_device *dev, struct xs_texture_up
 }
 
 static bool xs_process_placed_textures(struct xs_upload_recording *upload,
-        const struct xs_dirty_tex_item *texs, UINT32 count, bool try_gpu, bool check_only, bool *recorded)
+        struct xs_dirty_tex_item *texs, UINT32 count, bool try_gpu, bool check_only, bool *recorded)
 {
     struct xs_cmd_queue *q = upload->queue;
     struct xs_device *dev = q->dev;
@@ -11914,7 +11913,9 @@ static bool xs_process_placed_textures(struct xs_upload_recording *upload,
 
             row_size = xs_get_texture_upload_footprint(dev, &clean, &job);
             if (!job.bytes) continue;
-            if (!__atomic_load_n(&res->texture_upload_epoch, __ATOMIC_RELAXED))
+            /* Arm before reading the backing. A remap during packing clears the arm, so
+             * neither recording nor submission may recreate it for the old bytes. */
+            if (sub == res->host_base_mip && !__atomic_load_n(&res->texture_upload_epoch, __ATOMIC_RELAXED))
                 __atomic_store_n(&res->texture_upload_epoch, UINT64_MAX, __ATOMIC_RELEASE);
             job.defer_checksum = texs[ti].defer_checksum;
             job.linear_copy = job.defer_checksum && row_size == clean.Width && job.rows == clean.Height
@@ -12001,6 +12002,9 @@ static bool xs_process_placed_textures(struct xs_upload_recording *upload,
     {
         struct xs_resource *res = texs[ti].res;
 
+        /* A submission can contain a mix of successful, guarded and failed images.
+         * Only a copied base (or a byte-identical resident base) proves visibility. */
+        texs[ti].publish_epoch = status[ti].base_ready && !status[ti].failed;
         if (status[ti].failed)
             xs_device_retry_placed_textures(dev, &texs[ti], 1);
         else if (status[ti].refreshed)
@@ -12033,7 +12037,7 @@ retry:
 }
 
 bool xs_device_upload_placed_textures(struct xs_upload_recording *upload,
-        const struct xs_dirty_tex_item *texs, UINT32 count, bool *recorded)
+        struct xs_dirty_tex_item *texs, UINT32 count, bool *recorded)
 {
     const char *gpu_option = XS_GETENV("XS_GPU_DETILE");
     bool try_gpu = gpu_option && !strcmp(gpu_option, "1");
@@ -12075,10 +12079,10 @@ void xs_device_retry_placed_textures(struct xs_device *dev, const struct xs_dirt
     LeaveCriticalSection(&dev->lock);
 }
 
-void xs_texture_publish_epoch(struct xs_resource *res, UINT64 epoch)
+void xs_texture_publish_epoch(const struct xs_dirty_tex_item *tex, UINT64 epoch)
 {
-    if (res && epoch)
-        __atomic_compare_exchange_n(&res->texture_upload_epoch, &(UINT64){UINT64_MAX}, epoch,
+    if (tex->publish_epoch && epoch)
+        __atomic_compare_exchange_n(&tex->res->texture_upload_epoch, &(UINT64){UINT64_MAX}, epoch,
                 false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
 }
 

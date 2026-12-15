@@ -367,8 +367,6 @@ struct xs_desc_texture_pending
 {
     struct xs_desc_texture_pending *next;
     struct xs_resource *old_res, *new_res;
-    struct xs_desc_entry old_entry;
-    struct xs_desc_heap *old_heap;
     UINT32 index, src_heap, src_idx, src_gen;
     UINT64 epoch;
 };
@@ -1526,6 +1524,7 @@ struct xs_desc_heap
     struct xs_retired_wide_twin *retired_wide_twins;
     UINT32                      retired_wide_twin_count;
     bool                        raw_metadata_view;
+    UINT32                     *pending_tex_bits; /* allocated on first hold, one bit per destination */
 };
 
 struct xs_root_table_range
@@ -2416,6 +2415,7 @@ struct xs_dirty_tex_item
     UINT32              readable_count;
     bool                whole_readable;
     bool                defer_checksum;
+    bool                publish_epoch; /* submitted batch populated the first host mip */
     UINT64              upload_probe;
     struct gameos_read_epoch read_epoch;
 };
@@ -2449,13 +2449,13 @@ bool xs_collect_physical_watches(struct gameos_watch_interval *intervals, UINT32
 bool xs_watch_parallel_enabled(void);
 void xs_device_refresh_private_uploads(struct xs_device *dev);
 void xs_device_retire_uploads(struct xs_device *dev, ID3D12Fence *fence, UINT64 value);
-void xs_texture_publish_epoch(struct xs_resource *res, UINT64 epoch);
+void xs_texture_publish_epoch(const struct xs_dirty_tex_item *tex, UINT64 epoch);
 void xs_device_destroy_uploads(struct xs_device *dev);
 void xs_device_init_watch_scatter(struct xs_device *dev);
 bool xs_record_linear_upload(struct xs_cmd_list *cl, ID3D12Resource *source, UINT offset,
         struct xs_resource *target, UINT size);
 bool xs_device_upload_placed_textures(struct xs_upload_recording *upload,
-        const struct xs_dirty_tex_item *texs, UINT32 count, bool *recorded);
+        struct xs_dirty_tex_item *texs, UINT32 count, bool *recorded);
 bool xs_stage_flush_gpu_copies(struct xs_device *dev, struct xs_upload_recording *upload,
         bool *recorded, UINT64 max_stage_seq);
 void xs_device_retry_placed_textures(struct xs_device *dev, const struct xs_dirty_tex_item *texs, UINT32 count);

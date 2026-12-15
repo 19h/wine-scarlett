@@ -1110,6 +1110,21 @@ XS_GPU_DETILE=1 XS_TEST_DETILE_RETRY=1 \
     "$wine_build/wine" "$scene/detile-parity.exe" 28 0x105 0
 ```
 
+For the default raw mip promotion path, build `raw-sweep-parity.c` with
+the matching private headers and set `XS_TEST_MIP_PUBLICATION=1`. Leave
+`XS_TEXTURE_PUBLISH_HOLD` unset. The test creates a completed coarse mip
+in static shader-visible slots, requests a finer image of the same tiled
+allocation, and copies a pending descriptor. It guards part of the top mip
+while another image in the same submission succeeds. Fenced readbacks check
+both images and the subsequent retry. An overwrite must cancel its pending
+swap. Run with `XS_RAW_SWEEP_ASYNC=0` and `=1`.
+
+The default path requires a compatible read-only raw texture at the same
+guest address with the same layout, extent, format and mip count, a smaller
+host base mip, and a completed predecessor. It keeps the old native view
+until the replacement base is resident and its submit epoch is GPU-safe.
+The broader shape-based experiment below remains opt-in.
+
 `texture-publication-parity.c` checks the experimental compatible-texture
 publication guard (`XS_TEXTURE_PUBLISH_HOLD=1`). A replacement immutable
 texture records its upload epoch; the previous native view and its resource

@@ -18,6 +18,45 @@ Build the Vulkan layer, its JSON manifest, and the `gfxrecon-replay`, `gfxrecon-
 for replacement validation. Keep traces, screenshots, and shader corpora in
 the private runtime workspace.
 
+## Device loss reports
+
+Set `VKD3D_REPORT_FAULT=1` before device creation to request
+`VK_EXT_device_fault` where available. Combine it with
+`VKD3D_QUEUE_CHECKPOINTS=2` for nearby commands. Both diagnostics are
+opt-in in Wine. The `FAULT_READY` line shows which facilities were enabled.
+On confirmed device loss, one thread per device asks the driver for the
+description, up to 64 addresses and eight vendor records. An empty address
+list is valid. The driver can also return partial data. No vendor binary
+or full shader dump is requested.
+
+For read and write faults, `VKFAULT_NATIVE` compares the entire address
+precision range against registered native buffer addresses and the last
+4,096 unregistrations. `VKFAULT_BUFFER` gives up to eight matches per class,
+newest first for retired buffers. The default synthetic VA space, guest
+aliases, images and unregistered allocations are outside this lookup.
+The live registry and retired ring describe the time of the query. A hit
+can reflect address reuse. A resource pointer is only a numerical identifier.
+
+`CHECKPOINT_NEAR` records up to three neighbouring commands on each side
+of a tracked operation, or up to four commands at the indicated list edge.
+These records come from the same recording ID. They indicate recorded
+order only. The driver marker remains separate, including after a replay.
+The extra search runs only after device loss.
+
+Save one process per log. The following offline command writes a report
+with the first error of each kind, the surrounding present and frame
+generation counters, fault data, queue positions and cache matches.
+
+```sh
+python3 tools/xs-replay/xs-fault-report.py run.log --shader-dir /path/to/run-cache --output run.fault.json
+```
+
+On Linux add `--journal --pid PID --start START --end END` with Unix
+seconds from the current boot to correlate kernel events. Xids without a
+PID are marked as time-only evidence. The report also accepts `--exit-code N`.
+Keep the source log, matching binaries and cache. If a log ends during
+a report the decoded window can be incomplete.
+
 ## Queue checkpoints after a GPU stall
 
 Set `VKD3D_QUEUE_CHECKPOINTS=1` on a device with
@@ -133,6 +172,20 @@ The command tests use a real compute pipeline, two direct dispatches and
 two indirect records at offsets 8 and 24. They exercise reset, release,
 replay, eviction and cache aliases. The eviction case intercepts additional
 dispatches before they reach the CPU driver.
+
+For the simulated address queries use the same isolated software stack,
+a 64-bit build and a CPU driver with buffer device addresses. The first
+case exercises live and retired native addresses, partial vendor data and
+list-edge markers. The second has no checkpoints and no fault addresses.
+
+```sh
+unset XS_CHECKPOINTS
+export VKD3D_REPORT_FAULT=1 VKD3D_QUEUE_CHECKPOINTS=2
+WINE_D3D12_CUDA_INTEROP=probe "$build/wine" queue-checkpoints.exe --fault >fault.log 2>&1
+"$build/wine" queue-checkpoints.exe --fault-only >fault-only.log 2>&1
+python3 "$src/tools/xs-replay/check-work-checkpoints.py" work.log evict.log \
+    --fault fault.log --fault-only fault-only.log
+```
 
 ## Single-sample quad coverage
 

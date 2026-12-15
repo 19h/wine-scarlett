@@ -118,6 +118,7 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
     VK_EXTENSION(EXT_DEPTH_CLIP_ENABLE, EXT_depth_clip_enable),
     VK_EXTENSION(EXT_DEPTH_RANGE_UNRESTRICTED, EXT_depth_range_unrestricted),
     VK_EXTENSION(EXT_DESCRIPTOR_INDEXING, EXT_descriptor_indexing),
+    VK_EXTENSION(EXT_DEVICE_FAULT, EXT_device_fault),
     VK_EXTENSION(EXT_EXTERNAL_MEMORY_HOST, EXT_external_memory_host),
     VK_EXTENSION(EXT_EXTENDED_DYNAMIC_STATE, EXT_extended_dynamic_state),
     VK_EXTENSION(EXT_FRAGMENT_SHADER_INTERLOCK, EXT_fragment_shader_interlock),
@@ -942,6 +943,7 @@ struct vkd3d_physical_device_info
     VkPhysicalDeviceConditionalRenderingFeaturesEXT conditional_rendering_features;
     VkPhysicalDeviceDepthClipEnableFeaturesEXT depth_clip_features;
     VkPhysicalDeviceDescriptorIndexingFeaturesEXT descriptor_indexing_features;
+    VkPhysicalDeviceFaultFeaturesEXT fault_features;
     VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT fragment_shader_interlock_features;
     VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR fragment_shader_barycentric_features;
     VkPhysicalDeviceRobustness2FeaturesEXT robustness2_features;
@@ -1002,6 +1004,8 @@ static void vkd3d_chain_physical_device_info_structures(struct vkd3d_physical_de
         vk_prepend_struct(&info->features2, &info->depth_clip_features);
     if (vulkan_info->EXT_descriptor_indexing)
         vk_prepend_struct(&info->features2, &info->descriptor_indexing_features);
+    if (vulkan_info->EXT_device_fault)
+        vk_prepend_struct(&info->features2, &info->fault_features);
     if (vulkan_info->EXT_extended_dynamic_state)
         vk_prepend_struct(&info->features2, &info->extended_dynamic_state_features);
     if (vulkan_info->EXT_fragment_shader_interlock)
@@ -1071,6 +1075,7 @@ static void vkd3d_physical_device_info_init(struct vkd3d_physical_device_info *i
     info->conditional_rendering_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT;
     info->depth_clip_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT;
     info->descriptor_indexing_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES_EXT;
+    info->fault_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT;
     info->fragment_shader_interlock_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT;
     info->fragment_shader_barycentric_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR;
     info->robustness2_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT;
@@ -1916,6 +1921,13 @@ static void vkd3d_override_caps(struct d3d12_device *device)
     }
 }
 
+static bool vkd3d_report_fault_enabled(void)
+{
+    const char *option = getenv("VKD3D_REPORT_FAULT");
+
+    return option && !strcmp(option, "1");
+}
+
 static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
         const struct vkd3d_device_create_info *create_info,
         struct vkd3d_physical_device_info *physical_device_info,
@@ -1946,7 +1958,12 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
             device_extension_count, user_extension_supported)))
         return hr;
 
+    if (!vkd3d_report_fault_enabled())
+        vulkan_info->EXT_device_fault = false;
     vkd3d_physical_device_info_init(physical_device_info, device);
+    if (!physical_device_info->fault_features.deviceFault)
+        vulkan_info->EXT_device_fault = false;
+    physical_device_info->fault_features.deviceFaultVendorBinary = VK_FALSE;
 
     vkd3d_trace_physical_device(physical_device, physical_device_info, vk_procs);
     vkd3d_trace_physical_device_features(physical_device_info);
@@ -3166,6 +3183,11 @@ void vkd3d_gpu_va_allocator_unregister_native(struct vkd3d_gpu_va_allocator *all
         return;
     }
 
+    if (allocator->retired)
+    {
+        allocator->retired[allocator->retired_count++ % VKD3D_RETIRED_BUFFER_COUNT] =
+                (struct vkd3d_retired_buffer){allocation->base, allocation->size, (uintptr_t)allocation->ptr};
+    }
     index = allocation - allocator->native_allocations;
     --allocator->native_allocation_count;
     if (index != allocator->native_allocation_count)
@@ -3312,6 +3334,7 @@ static void vkd3d_gpu_va_allocator_cleanup(struct vkd3d_gpu_va_allocator *alloca
     vkd3d_free(allocator->slabs);
     vkd3d_free(allocator->fallback_allocations);
     vkd3d_free(allocator->native_allocations);
+    vkd3d_free(allocator->retired);
     vkd3d_mutex_unlock(&allocator->mutex);
     vkd3d_mutex_destroy(&allocator->mutex);
 }
@@ -7121,6 +7144,9 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
 
     vkd3d_render_pass_cache_init(&device->render_pass_cache);
     vkd3d_gpu_va_allocator_init(&device->gpu_va_allocator);
+    if (device->vk_info.EXT_device_fault)
+        device->gpu_va_allocator.retired = vkd3d_calloc(VKD3D_RETIRED_BUFFER_COUNT,
+                sizeof(*device->gpu_va_allocator.retired));
     vkd3d_time_domains_init(device);
 
     device->blocked_queue_count = 0;
@@ -7157,6 +7183,11 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
     device_init_descriptor_pool_sizes(device);
     if (device->queue_checkpoints == 2)
         vkd3d_checkpoint_ops_init(device);
+    if (vkd3d_report_fault_enabled())
+        ERR("FAULT_READY address=%u proc=%u checkpoint=%u queue=%u work=%u retired=%u\n",
+                device->vk_info.EXT_device_fault, !!device->vk_procs.vkGetDeviceFaultInfoEXT,
+                device->vk_info.NV_device_diagnostic_checkpoints, device->queue_checkpoints,
+                !!device->checkpoint_ops, !!device->gpu_va_allocator.retired);
 
     if ((device->parent = create_info->parent))
         IUnknown_AddRef(device->parent);

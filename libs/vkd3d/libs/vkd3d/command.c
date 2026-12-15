@@ -8525,6 +8525,156 @@ static void vkd3d_queue_report_history(struct vkd3d_queue *queue, const char *na
     vkd3d_free(entries);
 }
 
+/* Only the native buffer registry uses the same address space as the driver.
+ * Copy numbers under its lock. Neither a retired object nor a live pointer
+ * observed here may be dereferenced once the allocation lock is dropped. */
+static void vkd3d_report_fault_buffers(struct vkd3d_gpu_va_allocator *allocator, uint32_t report,
+        unsigned int index, const VkDeviceFaultAddressInfoEXT *address)
+{
+    struct vkd3d_retired_buffer matches[2][8];
+    uint64_t mask = address->addressPrecision - 1;
+    uint64_t low = address->reportedAddress & ~mask, high = address->reportedAddress | mask;
+    size_t i, n, live, retired, counts[2] = {0};
+    unsigned int j;
+
+    if ((address->addressType != VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT
+            && address->addressType != VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT)
+            || !address->addressPrecision || (mask & address->addressPrecision))
+        return;
+
+    vkd3d_mutex_lock(&allocator->mutex);
+    live = allocator->native_allocation_count;
+    retired = min(allocator->retired_count, VKD3D_RETIRED_BUFFER_COUNT);
+    for (j = 0; j < 2; ++j)
+    {
+        n = j ? retired : live;
+        for (i = 0; i < n; ++i)
+        {
+            struct vkd3d_retired_buffer buffer;
+
+            if (j)
+                buffer = allocator->retired[(allocator->retired_count - 1 - i) % VKD3D_RETIRED_BUFFER_COUNT];
+            else
+            {
+                const struct vkd3d_gpu_va_allocation *a = &allocator->native_allocations[i];
+                buffer = (struct vkd3d_retired_buffer){a->base, a->size, (uintptr_t)a->ptr};
+            }
+            if (buffer.base > high || (buffer.base < low && low - buffer.base >= buffer.size))
+                continue;
+            if (counts[j] < ARRAY_SIZE(matches[j]))
+                matches[j][counts[j]] = buffer;
+            ++counts[j];
+        }
+    }
+    vkd3d_mutex_unlock(&allocator->mutex);
+
+    ERR("VKFAULT_NATIVE report=%u index=%u low=%#"PRIx64" high=%#"PRIx64
+            " live=%zu retired=%zu live_hits=%zu retired_hits=%zu\n",
+            report, index, low, high, live, retired, counts[0], counts[1]);
+    for (j = 0; j < 2; ++j)
+        for (i = 0; i < min(counts[j], ARRAY_SIZE(matches[j])); ++i)
+            ERR("VKFAULT_BUFFER report=%u index=%u state=%s base=%#"PRIx64" size=%"PRIu64" resource=%#"PRIx64"\n",
+                    report, index, j ? "retired" : "live", matches[j][i].base, matches[j][i].size,
+                    (uint64_t)matches[j][i].resource);
+}
+
+static void vkd3d_report_fault_addresses(struct d3d12_device *device, uint32_t report)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    VkDeviceFaultCountsEXT counts = {.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
+    VkDeviceFaultInfoEXT info = {.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT};
+    VkDeviceFaultAddressInfoEXT addresses[64];
+    VkDeviceFaultVendorInfoEXT vendors[8];
+    unsigned int i;
+    VkResult vr;
+
+    if (!device->vk_info.EXT_device_fault || !vk_procs->vkGetDeviceFaultInfoEXT)
+        return;
+
+    /* Avoid allocating on a failing device. Ask for the description even
+     * when the driver has no addresses and preserve partial results. */
+    vr = VK_CALL(vkGetDeviceFaultInfoEXT(device->vk_device, &counts, NULL));
+    ERR("VKFAULT_COUNTS report=%u result=%d addresses=%u vendor=%u binary=%"PRIu64"\n", report, vr,
+            counts.addressInfoCount, counts.vendorInfoCount, (uint64_t)counts.vendorBinarySize);
+    if (vr != VK_SUCCESS) return;
+
+    counts.addressInfoCount = min(counts.addressInfoCount, ARRAY_SIZE(addresses));
+    counts.vendorInfoCount = min(counts.vendorInfoCount, ARRAY_SIZE(vendors));
+    counts.vendorBinarySize = 0;
+    info.pAddressInfos = addresses;
+    info.pVendorInfos = vendors;
+    vr = VK_CALL(vkGetDeviceFaultInfoEXT(device->vk_device, &counts, &info));
+    if (vr != VK_SUCCESS && vr != VK_INCOMPLETE)
+    {
+        ERR("VKFAULT_DETAIL report=%u result=%d\n", report, vr);
+        return;
+    }
+    ERR("VKFAULT_DETAIL report=%u result=%d description=%.*s\n", report, vr,
+            (int)sizeof(info.description), info.description);
+    for (i = 0; i < min(counts.addressInfoCount, ARRAY_SIZE(addresses)); ++i)
+    {
+        ERR("VKFAULT_ADDRESS report=%u index=%u type=%u address=%#"PRIx64" precision=%#"PRIx64"\n",
+                report, i, addresses[i].addressType, (uint64_t)addresses[i].reportedAddress,
+                (uint64_t)addresses[i].addressPrecision);
+        vkd3d_report_fault_buffers(&device->gpu_va_allocator, report, i, &addresses[i]);
+    }
+    for (i = 0; i < min(counts.vendorInfoCount, ARRAY_SIZE(vendors)); ++i)
+        ERR("VKFAULT_VENDOR report=%u code=%#"PRIx64" data=%#"PRIx64" description=%.*s\n",
+                report, (uint64_t)vendors[i].vendorFaultCode, (uint64_t)vendors[i].vendorFaultData,
+                (int)sizeof(vendors[i].description), vendors[i].description);
+}
+
+/* A driver may stop at a list boundary, or just outside the interesting
+ * draw. Recover adjacent commands of that exact recording, even when other
+ * threads interleaved their writes to the ring. Never inspect a live PSO. */
+static void vkd3d_report_checkpoint(struct d3d12_device *device, const char *queue,
+        uint32_t report, const VkCheckpointDataNV *data)
+{
+    uintptr_t marker = (uintptr_t)data->pCheckpointMarker;
+    uintptr_t recording = marker & ~(uintptr_t)VKD3D_CHECKPOINT_MASK;
+    unsigned int ordinal = (marker & VKD3D_CHECKPOINT_MASK) >> 1;
+    struct vkd3d_checkpoint_ops *ops = device->checkpoint_ops;
+    struct vkd3d_checkpoint_op window[7] = {0};
+    unsigned int i, center = ordinal;
+
+    if (!ops || !ordinal)
+        ERR("CHECKPOINT queue=%s stage=%#x marker=%#"PRIx64" report=%u mode=%s\n",
+                queue, data->stage, (uint64_t)marker, report, device->queue_checkpoints ? "list" : "op");
+    if (!ops || !marker) return;
+
+    vkd3d_mutex_lock(&ops->mutex);
+    for (i = 0; i < ARRAY_SIZE(ops->entries); ++i)
+    {
+        const struct vkd3d_checkpoint_op *op = &ops->entries[(ops->cursor - 1 - i) % ARRAY_SIZE(ops->entries)];
+        unsigned int index;
+
+        if (!op->id || (op->id & ~(uintptr_t)VKD3D_CHECKPOINT_MASK) != recording) continue;
+        index = (op->id & VKD3D_CHECKPOINT_MASK) >> 1;
+        if (!center) center = marker & 1 ? index : 1;
+        if (index + 3 < center) break;
+        if (index <= center + 3) window[index + 3 - center] = *op;
+    }
+    vkd3d_mutex_unlock(&ops->mutex);
+
+    if (ordinal && !window[3].id)
+        ERR("CHECKPOINT queue=%s stage=%#x marker=%#"PRIx64" report=%u mode=list"
+                " recording=%#"PRIx64" ordinal=%u detail=%s\n", queue, data->stage,
+                (uint64_t)marker, report, (uint64_t)recording, ordinal,
+                ordinal == (VKD3D_CHECKPOINT_MASK >> 1) ? "overflow" : "evicted");
+
+    for (i = 0; i < ARRAY_SIZE(window); ++i)
+    {
+        const struct vkd3d_checkpoint_op *op = &window[i];
+        if (!op->id) continue;
+        ERR("%s queue=%s stage=%#x marker=%#"PRIx64" report=%u mode=list"
+                " recording=%#"PRIx64" ordinal=%u op=%s shader=%016"PRIx64" ps=%016"PRIx64
+                " bytes=%zu ps_bytes=%zu a=%"PRIu64" b=%"PRIu64" c=%"PRIu64"\n",
+                ordinal && i == 3 ? "CHECKPOINT" : "CHECKPOINT_NEAR", queue, data->stage,
+                (uint64_t)marker, report, (uint64_t)recording, center + i - 3, op->name,
+                op->shader, op->ps, op->shader_size, op->ps_size, op->a, op->b, op->c);
+    }
+}
+
 void vkd3d_device_report_fault(struct d3d12_device *device, VkResult reason)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
@@ -8537,7 +8687,8 @@ void vkd3d_device_report_fault(struct d3d12_device *device, VkResult reason)
     if (reason == VK_ERROR_DEVICE_LOST)
         d3d12_device_mark_as_removed(device, DXGI_ERROR_DEVICE_REMOVED, "Vulkan device lost.");
 
-    if (!device->vk_info.NV_device_diagnostic_checkpoints)
+    if (!device->vk_info.NV_device_diagnostic_checkpoints
+            && !(reason == VK_ERROR_DEVICE_LOST && device->vk_info.EXT_device_fault))
         return;
     if (reason == VK_TIMEOUT)
     {
@@ -8548,6 +8699,10 @@ void vkd3d_device_report_fault(struct d3d12_device *device, VkResult reason)
         return;
 
     report = vkd3d_atomic_increment_u32(&report_serial);
+    if (reason == VK_ERROR_DEVICE_LOST)
+        vkd3d_report_fault_addresses(device, report);
+    if (!device->vk_info.NV_device_diagnostic_checkpoints)
+        return;
     ERR("QUEUE_REPORT report=%u device=%p reason=%d mode=%s work=%u\n", report, device, reason,
             device->queue_checkpoints ? "list" : "op", !!device->checkpoint_ops);
     queues[0] = device->direct_queue;
@@ -8582,46 +8737,7 @@ void vkd3d_device_report_fault(struct d3d12_device *device, VkResult reason)
             data[i].sType = VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV;
         VK_CALL(vkGetQueueCheckpointDataNV(queues[q]->vk_queue, &count, data));
         for (i = 0; i < count; ++i)
-        {
-            struct vkd3d_checkpoint_ops *ops = device->checkpoint_ops;
-            uintptr_t marker = (uintptr_t)data[i].pCheckpointMarker;
-
-            if (ops && (marker & (VKD3D_CHECKPOINT_MASK - 1)))
-            {
-                uintptr_t recording = marker & ~(uintptr_t)VKD3D_CHECKPOINT_MASK;
-                unsigned int ordinal = (marker & VKD3D_CHECKPOINT_MASK) >> 1;
-                struct vkd3d_checkpoint_op op = {0};
-                unsigned int j;
-
-                /* Search only on confirmed loss, never during submission.
-                 * Neither a list nor its PSO has to be alive at this point. */
-                vkd3d_mutex_lock(&ops->mutex);
-                for (j = 0; j < ARRAY_SIZE(ops->entries); ++j)
-                {
-                    if (ops->entries[j].id != (marker & ~(uintptr_t)1)) continue;
-                    op = ops->entries[j];
-                    break;
-                }
-                vkd3d_mutex_unlock(&ops->mutex);
-                if (op.id)
-                {
-                    ERR("CHECKPOINT queue=%s stage=%#x marker=%#"PRIx64" report=%u mode=list"
-                            " recording=%#"PRIx64" ordinal=%u op=%s shader=%016"PRIx64" ps=%016"PRIx64
-                            " bytes=%zu ps_bytes=%zu a=%"PRIu64" b=%"PRIu64" c=%"PRIu64"\n", names[q], data[i].stage,
-                            (uint64_t)marker, report, (uint64_t)recording, ordinal, op.name,
-                            op.shader, op.ps, op.shader_size, op.ps_size, op.a, op.b, op.c);
-                }
-                else
-                    ERR("CHECKPOINT queue=%s stage=%#x marker=%#"PRIx64" report=%u mode=list"
-                            " recording=%#"PRIx64" ordinal=%u detail=%s\n", names[q], data[i].stage,
-                            (uint64_t)marker, report, (uint64_t)recording, ordinal,
-                            ordinal == (VKD3D_CHECKPOINT_MASK >> 1) ? "overflow" : "evicted");
-                continue;
-            }
-            ERR("CHECKPOINT queue=%s stage=%#x marker=%#"PRIx64" report=%u mode=%s\n", names[q], data[i].stage,
-                    (uint64_t)(uintptr_t)data[i].pCheckpointMarker, report,
-                    device->queue_checkpoints ? "list" : "op");
-        }
+            vkd3d_report_checkpoint(device, names[q], report, &data[i]);
         vkd3d_free(data);
     }
     if (device->queue_checkpoints)

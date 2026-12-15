@@ -31,10 +31,13 @@ def check(path, evicted):
         assert op["ordinal"] == index
         if evicted:
             assert op["detail"] == "evicted" and "command" not in op and "shader" not in op
+            assert "nearby" not in row
         elif index == 2:
             assert op["command"] == "vkCmdDispatch" and op["arguments"] == [4, 2, 1]
         else:
             assert op["command"] == "vkCmdDispatchIndirect" and op["arguments"] == [24, 1, 0]
+        if not evicted:
+            assert [o["ordinal"] for o in row["nearby"]] == [n for n in range(1, 5) if n != index]
     return rows
 
 
@@ -52,6 +55,64 @@ def check_lookup(rows):
         shader = row["operation"]["shader"]
         assert shader["size"] == len(code)
         assert [m["name"] for m in shader["matches"]] == ["first.spv", "second.spv"]
+        assert all(op["shader"]["matches"] == shader["matches"] for op in row["nearby"])
+
+
+def check_fault(path, fault_only):
+    reporter = runpy.run_path(str(root / "xs-fault-report.py"))
+    run = reporter["analyze"](path)
+    assert "Queue checkpoint checks passed." in path.read_text(errors="replace")
+    assert "device_loss" in run["signals"]
+
+    def records(kind):
+        return [r for r in run["diagnostics"] if r["kind"] == kind]
+
+    assert len(records("FAULT_READY")) == 2
+    assert len(records("VKFAULT_COUNTS")) == len(records("VKFAULT_DETAIL")) == 2
+    assert all(r["description"] == "Synthetic loss" for r in records("VKFAULT_DETAIL"))
+    if fault_only:
+        assert not run["queues"] and not records("VKFAULT_ADDRESS")
+        assert all(r["addresses"] == "0" for r in records("VKFAULT_COUNTS"))
+        return
+
+    # Synthetic losses at both list boundaries, on either side of four
+    # dispatches. A repeated submission is still ambiguous.
+    rows = [r for r in run["queues"] if r.get("candidates")]
+    assert [r["boundary"] for r in rows] == ["begin", "end"]
+    assert [r["candidates"] for r in rows] == [1, 2]
+    for row in rows:
+        assert "operation" not in row
+        assert [op["ordinal"] for op in row["nearby"]] == [1, 2, 3, 4]
+        assert [op["arguments"][0] for op in row["nearby"]] == [3, 4, 8, 24]
+    assert [r["result"] for r in records("VKFAULT_DETAIL")] == ["0", "5"]  # VK_INCOMPLETE
+    assert [r["report"] for r in records("VKFAULT_COUNTS")] == ["2", "4"]
+    assert len(records("VKFAULT_ADDRESS")) == 8
+    assert [r["code"] for r in records("VKFAULT_VENDOR")] == ["0x2a", "0x2a"]
+    assert [(r["index"], r["state"]) for r in records("VKFAULT_BUFFER")] == [
+            ("0", "live"), ("1", "retired")] * 2
+    for entry in records("VKFAULT_NATIVE"):
+        if entry["index"] == "2":
+            assert int(entry["high"], 0) == 2**64 - 1
+            assert entry["live_hits"] == entry["retired_hits"] == "0"
+        else:
+            assert entry["index"] in ("0", "1")  # Exclude instruction pointers.
+    assert len(records("VKFAULT_NATIVE")) == 6
+
+
+def check_summary():
+    reporter = runpy.run_path(str(root / "xs-fault-report.py"))
+    data = reporter["collect"](["XS_RUN pid=42", "PRESENT_HB f=51", "Failed to submit queue(s), vr -4.",
+                                "PRESENT_HB f=52", "Failed to wait, vr -4.", "QUEUE_REPORT report=1"])
+    assert data["run"]["pid"] == "42" and data["signals"]["device_loss"]["line"] == 3
+    assert data["before_first_signal"]["PRESENT_HB"][-1]["text"].endswith("f=51")
+    assert data["latest"]["PRESENT_HB"][-1]["text"].endswith("f=52")
+    assert data["signal_lines"]["device_loss"] == 2 and data["warnings"]
+    events = reporter["kernel_events"](["NVRM: Xid (PCI:0): 13, pid=42, MMU Fault",
+                                        "NVRM: Xid (PCI:0): 31, pid=402, other",
+                                        "NVRM: Xid (PCI:0): 109, no owner",
+                                        "oom-kill:task_memcg=/example.scope,pid=42"], 42, "example.scope")
+    assert [(e["kind"], e["match"]) for e in events] == [
+            ("xid", "pid"), ("xid", "time only"), ("oom", "scope or pid")]
 
 
 def check_batch_order():
@@ -86,8 +147,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("work", type=Path)
     parser.add_argument("evict", type=Path)
+    parser.add_argument("--fault", type=Path)
+    parser.add_argument("--fault-only", type=Path)
     args = parser.parse_args()
     check_lookup(check(args.work, False))
     check(args.evict, True)
     check_batch_order()
+    check_summary()
+    if args.fault:
+        check_fault(args.fault, False)
+    if args.fault_only:
+        check_fault(args.fault_only, True)
     print("Command checkpoint attribution passed.")

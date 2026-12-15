@@ -31,6 +31,10 @@ static unsigned int queried_queues;
 static BOOL fail_submit, extra_queue, operations, wrap, unsupported;
 static BOOL work, evict, flooding;
 static unsigned int dispatch_count, indirect_count;
+static PFN_vkGetPhysicalDeviceFeatures2KHR get_features;
+static BOOL fault_info, fault_only;
+static unsigned int fault_requests, fault_queries;
+static VkDeviceAddress retired_va, live_va;
 static char second_queue;
 static const GUID watchdog = {0x5853434b, 0x5054, 0x4450, {0x4d, 0x55, 0x43, 0x4b, 0x50, 0x54, 0x30, 0x31}};
 
@@ -41,14 +45,83 @@ static VkResult WINAPI extensions(VkPhysicalDevice physical, const char *layer, 
 
     vr = enumerate_extensions(physical, layer, count, props);
     if (vr != VK_SUCCESS || layer || unsupported) return vr;
-    if (props)
+    if (!fault_only)
     {
-        if (*count >= cap) return VK_INCOMPLETE;
-        strcpy(props[*count].extensionName, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
-        props[*count].specVersion = VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_SPEC_VERSION;
+        if (props)
+        {
+            if (*count >= cap) return VK_INCOMPLETE;
+            strcpy(props[*count].extensionName, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+            props[*count].specVersion = VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_SPEC_VERSION;
+        }
+        ++*count;
     }
-    ++*count;
+    if (fault_info)
+    {
+        if (props)
+        {
+            if (*count >= cap) return VK_INCOMPLETE;
+            strcpy(props[*count].extensionName, VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+            props[*count].specVersion = VK_EXT_DEVICE_FAULT_SPEC_VERSION;
+        }
+        ++*count;
+    }
     return VK_SUCCESS;
+}
+
+/* The test owns the feature chain during each intercepted call. Remove the
+ * simulated feature before forwarding to validation and restore it after. */
+static VkBaseOutStructure *fault_parent(VkBaseOutStructure *head)
+{
+    while (head && head->pNext && head->pNext->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT)
+        head = head->pNext;
+    return head && head->pNext ? head : NULL;
+}
+
+static void WINAPI features(VkPhysicalDevice physical, VkPhysicalDeviceFeatures2KHR *info)
+{
+    VkBaseOutStructure *parent = fault_parent((VkBaseOutStructure *)info);
+    VkPhysicalDeviceFaultFeaturesEXT *fault = parent ? (void *)parent->pNext : NULL;
+
+    if (fault) parent->pNext = fault->pNext;
+    get_features(physical, info);
+    if (fault)
+    {
+        parent->pNext = (VkBaseOutStructure *)fault;
+        fault->deviceFault = fault->deviceFaultVendorBinary = VK_TRUE;
+    }
+}
+
+static VkResult WINAPI read_fault(VkDevice device, VkDeviceFaultCountsEXT *counts, VkDeviceFaultInfoEXT *info)
+{
+    if (!faults || !device || !counts || counts->sType != VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT
+            || counts->pNext || fault_queries++ != !!info)
+        ++errors;
+    if (!info)
+    {
+        counts->addressInfoCount = fault_only ? 0 : 4;
+        counts->vendorInfoCount = fault_only ? 0 : extra_queue ? 10 : 1;
+        counts->vendorBinarySize = 0;
+        return VK_SUCCESS;
+    }
+    if (info->sType != VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT || info->pNext || info->pVendorBinaryData
+            || counts->vendorBinarySize) ++errors;
+    strcpy(info->description, "Synthetic loss");
+    if (fault_only) return VK_SUCCESS;
+    if (counts->addressInfoCount != 4 || !info->pAddressInfos || !info->pVendorInfos
+            || counts->vendorInfoCount != (extra_queue ? 8 : 1))
+    {
+        ++errors;
+        return VK_ERROR_UNKNOWN;
+    }
+    info->pAddressInfos[0] = (VkDeviceFaultAddressInfoEXT){VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT, live_va + 63, 16};
+    info->pAddressInfos[1] = (VkDeviceFaultAddressInfoEXT){VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT, retired_va, 1};
+    info->pAddressInfos[2] = (VkDeviceFaultAddressInfoEXT){VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT, UINT64_MAX, 4096};
+    info->pAddressInfos[3] = (VkDeviceFaultAddressInfoEXT){VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_FAULT_EXT, live_va, 1};
+    counts->vendorInfoCount = 1;
+    strcpy(info->pVendorInfos[0].description, "Test vendor");
+    info->pVendorInfos[0].vendorFaultCode = 42;
+    info->pVendorInfos[0].vendorFaultData = 17;
+    return extra_queue ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
 static void WINAPI families(VkPhysicalDevice physical, uint32_t *count, VkQueueFamilyProperties *props)
@@ -61,6 +134,9 @@ static VkResult WINAPI make_device(VkPhysicalDevice physical, const VkDeviceCrea
         const VkAllocationCallbacks *allocator, VkDevice *out)
 {
     VkDeviceCreateInfo copy = *info;
+    VkBaseOutStructure *parent = fault_parent((VkBaseOutStructure *)&copy);
+    VkPhysicalDeviceFaultFeaturesEXT *fault = parent ? (void *)parent->pNext : NULL;
+    VkResult vr;
     const char *names[256];
     VkDeviceQueueCreateInfo queue;
     VkPhysicalDeviceProperties properties;
@@ -80,10 +156,16 @@ static VkResult WINAPI make_device(VkPhysicalDevice physical, const VkDeviceCrea
     {
         if (!strcmp(info->ppEnabledExtensionNames[i], VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME))
             ++extension_requests;
+        else if (!strcmp(info->ppEnabledExtensionNames[i], VK_EXT_DEVICE_FAULT_EXTENSION_NAME))
+            ++fault_requests;
         else
             names[copy.enabledExtensionCount++] = info->ppEnabledExtensionNames[i];
     }
-    return create_vk_device(physical, &copy, allocator, out);
+    if (!!fault != !!fault_info || (fault && (!fault->deviceFault || fault->deviceFaultVendorBinary))) ++errors;
+    if (fault) parent->pNext = fault->pNext;
+    vr = create_vk_device(physical, &copy, allocator, out);
+    if (fault) parent->pNext = (VkBaseOutStructure *)fault;
+    return vr;
 }
 
 static void WINAPI lookup_queue(VkDevice device, uint32_t family, uint32_t index, VkQueue *out)
@@ -125,7 +207,7 @@ static void WINAPI read_checkpoints(VkQueue queue, uint32_t *count, VkCheckpoint
     queried_queues |= queue == (VkQueue)&second_queue ? 2 : 1;
     data[0].stage = queue == (VkQueue)&second_queue ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
     data[0].pCheckpointMarker = (void *)(queue == (VkQueue)&second_queue ? 0
-            : markers[work ? (extra_queue ? 8 : 3) : operations ? 0 : 1]);
+            : markers[fault_info ? (extra_queue ? 9 : 0) : work ? (extra_queue ? 8 : 3) : operations ? 0 : 1]);
 }
 
 static VkResult WINAPI queue_submit(VkQueue queue, uint32_t count, const VkSubmitInfo *info, VkFence fence)
@@ -156,6 +238,7 @@ static VkResult WINAPI wait_timeline(VkDevice device, const VkSemaphoreWaitInfoK
 static PFN_vkVoidFunction WINAPI device_proc(VkDevice device, const char *name)
 {
     PFN_vkVoidFunction orig = get_device_proc(device, name);
+    if (fault_info && !strcmp(name, "vkGetDeviceFaultInfoEXT")) return (PFN_vkVoidFunction)read_fault;
     if (wait_loss && orig && (!strcmp(name, "vkWaitSemaphoresKHR") || !strcmp(name, "vkWaitSemaphores")))
     {
         wait_semaphores = (void *)orig;
@@ -178,6 +261,11 @@ static PFN_vkVoidFunction WINAPI device_proc(VkDevice device, const char *name)
 static PFN_vkVoidFunction WINAPI instance_proc(VkInstance instance, const char *name)
 {
     PFN_vkVoidFunction orig = get_instance_proc(instance, name);
+    if (fault_info && orig && (!strcmp(name, "vkGetPhysicalDeviceFeatures2KHR") || !strcmp(name, "vkGetPhysicalDeviceFeatures2")))
+    {
+        get_features = (void *)orig;
+        return (PFN_vkVoidFunction)features;
+    }
     if (!strcmp(name, "vkGetDeviceProcAddr")) { get_device_proc = (void *)orig; return (PFN_vkVoidFunction)device_proc; }
     if (!strcmp(name, "vkCreateDevice")) { create_vk_device = (void *)orig; return (PFN_vkVoidFunction)make_device; }
     if (!strcmp(name, "vkGetPhysicalDeviceQueueFamilyProperties"))
@@ -216,7 +304,7 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
     ID3D12RootSignature *root = NULL;
     ID3D12PipelineState *pipeline = NULL;
     ID3D12CommandSignature *signature = NULL;
-    ID3D12Resource *arguments = NULL;
+    ID3D12Resource *arguments = NULL, *live = NULL;
     ID3D12CommandQueue *queue;
     ID3D12Device *device;
     ID3D12Fence *fence, *idle;
@@ -225,8 +313,10 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
     fail_submit = FALSE;
     marker_count = queries = queried_queues = faults = errors = extension_requests = 0;
     dispatch_count = indirect_count = 0;
+    fault_requests = fault_queries = 0;
     CHECK(SUCCEEDED(create(&info, &IID_ID3D12Device, (void **)&device)));
     CHECK(extension_requests == (enabled || operations));
+    CHECK(fault_requests == !!fault_info);
     CHECK(SUCCEEDED(ID3D12Device_CreateCommandQueue(device, &desc, &IID_ID3D12CommandQueue, (void **)&queue)));
     CHECK(SUCCEEDED(ID3D12Device_CreateCommandAllocator(device, desc.Type, &IID_ID3D12CommandAllocator, (void **)&allocator)));
     CHECK(SUCCEEDED(ID3D12Device_CreateCommandList(device, 0, desc.Type, allocator, NULL, &IID_ID3D12GraphicsCommandList, (void **)&list)));
@@ -278,6 +368,14 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
         ID3D12Resource_Unmap(arguments, 0, NULL);
         ID3D12GraphicsCommandList_ExecuteIndirect(list, signature, 2, arguments, 8, NULL, 0);
         CHECK(indirect_count == 2 && !errors);
+        if (fault_info)
+        {
+            CHECK(SUCCEEDED(ID3D12Device_CreateCommittedResource(device, &heap, 0, &resource,
+                    D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&live)));
+            live_va = ID3D12Resource_GetGPUVirtualAddress(live);
+            retired_va = ID3D12Resource_GetGPUVirtualAddress(arguments);
+            CHECK(live_va && retired_va && live_va != retired_va);
+        }
     }
     CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Close(list)));
     for (i = 0; i < count; ++i) lists[i] = (ID3D12CommandList *)list;
@@ -289,7 +387,7 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
     CHECK(WaitForSingleObject(event, 5000) == WAIT_OBJECT_0);
     CHECK(SUCCEEDED(ID3D12Device_SetPrivateData(device, &watchdog, 0, NULL)));
     CHECK(SUCCEEDED(ID3D12Device_SetPrivateData(device, &watchdog, 0, NULL)));
-    CHECK(!queries && !errors);
+    CHECK(!queries && !fault_queries && !errors);
     CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Reset(list, allocator, NULL)));
     if (evict)
     {
@@ -345,6 +443,8 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
             extra_queue, extension_requests, marker_count, faults, queries, errors);
     CHECK(faults == (wait_loss ? 1 : 2) && queries == (enabled || operations ? 1 + extra_queue : 0) && !errors);
     CHECK(queried_queues == (enabled || operations ? (extra_queue ? 3 : 1) : 0));
+    CHECK(fault_queries == (fault_info ? 2 : 0));
+    if (live) ID3D12Resource_Release(live);
     CHECK(ID3D12Device_GetDeviceRemovedReason(device) == DXGI_ERROR_DEVICE_REMOVED);
     CHECK(ID3D12Fence_GetCompletedValue(fence) == UINT64_MAX);
     CHECK(ID3D12Fence_GetCompletedValue(idle) == UINT64_MAX);
@@ -371,10 +471,12 @@ int main(int argc, char **argv)
     unsupported = argc == 2 && !strcmp(argv[1], "--unsupported");
     wrap = argc == 2 && !strcmp(argv[1], "--wrap");
     evict = argc == 2 && !strcmp(argv[1], "--evict");
-    work = evict || (argc == 2 && !strcmp(argv[1], "--work"));
+    fault_only = argc == 2 && !strcmp(argv[1], "--fault-only");
+    fault_info = fault_only || (argc == 2 && !strcmp(argv[1], "--fault"));
+    work = evict || (fault_info && !fault_only) || (argc == 2 && !strcmp(argv[1], "--work"));
     enabled = wrap || work || (argc == 2 && !strcmp(argv[1], "--enabled"));
     wait_loss = argc == 2 && !strcmp(argv[1], "--wait-loss");
-    CHECK(argc == 1 || enabled || operations || unsupported || wait_loss);
+    CHECK(argc == 1 || enabled || operations || unsupported || wait_loss || fault_only);
 
     CHECK((backend = LoadLibraryA("wined3d.dll")) && (vulkan = LoadLibraryA("vulkan-1.dll")));
     CHECK((create = (void *)GetProcAddress(backend, "vkd3d_create_device")));

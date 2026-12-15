@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import re
 
-EVENT = re.compile(r"\b(QUEUE_REPORT|QUEUE_WINDOW|QUEUE_HISTORY|CHECKPOINT) (.*)")
+EVENT = re.compile(r"\b(QUEUE_REPORT|QUEUE_WINDOW|QUEUE_HISTORY|CHECKPOINT_NEAR|CHECKPOINT) (.*)")
 FIELD = re.compile(r"(\w+)=([\w-]+)")
 
 
@@ -31,6 +31,9 @@ def read_reports(lines, batch_order=False):
         queue = queues[report, data["queue"]]
         if kind == "QUEUE_WINDOW":
             queue["first"], queue["count"] = int(data["first"]), int(data["count"])
+        elif kind == "CHECKPOINT_NEAR":
+            key = data["stage"], int(data["marker"], 0)
+            queue.setdefault("near", {}).setdefault(key, []).append(operation(data))
         elif kind == "CHECKPOINT":
             queue["markers"].append(data)
         else:
@@ -70,6 +73,18 @@ def recording_orders(queue):
     return orders
 
 
+def operation(data):
+    work = dict(recording=int(data["recording"], 0), ordinal=int(data["ordinal"]))
+    if "detail" in data:
+        work["detail"] = data["detail"]
+    else:
+        work.update(command=data["op"], arguments=[int(data[k]) for k in ("a", "b", "c")])
+        for key, size in (("shader", "bytes"), ("ps", "ps_bytes")):
+            if int(data[size]):
+                work[key] = dict(fnv64=data[key], size=int(data[size]))
+    return work
+
+
 def resolve(lines, batch_order=False):
     reports, queues = read_reports(lines, batch_order)
     for number, report in sorted(reports.items()):
@@ -101,19 +116,18 @@ def resolve(lines, batch_order=False):
                     ordinal = int(data["ordinal"])
                     if not recording or recording & 0xffffff or (marker & ~1) != recording + 2 * ordinal:
                         raise ValueError("Invalid command checkpoint encoding.")
-                    work = dict(recording=recording, ordinal=ordinal)
-                    if "detail" in data:
-                        work["detail"] = data["detail"]
-                    else:
-                        work.update(command=data["op"], arguments=[int(data[k]) for k in ("a", "b", "c")])
-                        for key, size in (("shader", "bytes"), ("ps", "ps_bytes")):
-                            if int(data[size]):
-                                work[key] = dict(fnv64=data[key], size=int(data[size]))
-                    result["operation"] = work
+                    result["operation"] = operation(data)
                     if not 1 <= ordinal <= 0x7fffff or any(ordinal > entries[pos].get("operations", 0) for pos in matches):
                         yield dict(result, status="inconsistent operation count")
                         continue
                     result["boundary"] = "end" if marker & 1 else "begin"
+                near = queue.get("near", {}).get((data["stage"], marker), [])
+                if near:
+                    if any(op["recording"] != recording or not 1 <= op["ordinal"] < 0x7fffff
+                           or any(op["ordinal"] > entries[pos].get("operations", 0) for pos in matches)
+                           for op in near):
+                        raise ValueError("Invalid neighbouring command.")
+                    result["nearby"] = sorted(near, key=lambda op: op["ordinal"])
                 if not matches:
                     yield dict(result, status="unresolved")
                     continue
@@ -138,11 +152,11 @@ def match_shaders(results, directory):
     """Keep all matching cache names, including aliases. A stage need not be cached."""
     wanted = collections.defaultdict(list)
     for row in results:
-        for key in ("shader", "ps"):
-            stage = row.get("operation", {}).get(key)
-            if stage:
-                stage["matches"] = []
-                wanted[stage["size"]].append(stage)
+        for op in [row.get("operation", {})] + row.get("nearby", []):
+            for key in ("shader", "ps"):
+                if stage := op.get(key):
+                    stage["matches"] = []
+                    wanted[stage["size"]].append(stage)
     if not wanted:
         return
     for path in sorted(directory.glob("*.spv")):

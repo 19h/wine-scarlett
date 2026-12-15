@@ -155,6 +155,7 @@ struct vkd3d_vulkan_info
     bool EXT_depth_clip_enable;
     bool EXT_depth_range_unrestricted;
     bool EXT_descriptor_indexing;
+    bool EXT_device_fault;
     bool EXT_extended_dynamic_state;
     bool EXT_fragment_shader_interlock;
     bool EXT_mesh_shader;
@@ -294,6 +295,15 @@ struct vkd3d_gpu_va_slab
     void *ptr;
 };
 
+/* Diagnostic copies. A resource address is an identity only, never a reference. */
+struct vkd3d_retired_buffer
+{
+    uint64_t base, size;
+    uintptr_t resource;
+};
+
+#define VKD3D_RETIRED_BUFFER_COUNT 4096
+
 struct vkd3d_gpu_va_allocator
 {
     struct vkd3d_mutex mutex;
@@ -306,6 +316,8 @@ struct vkd3d_gpu_va_allocator
     struct vkd3d_gpu_va_allocation *native_allocations;
     size_t native_allocations_size;
     size_t native_allocation_count;
+    struct vkd3d_retired_buffer *retired;
+    uint64_t retired_count;
     bool has_native_allocations;
     D3D12_GPU_VIRTUAL_ADDRESS native_min;
     D3D12_GPU_VIRTUAL_ADDRESS native_max;

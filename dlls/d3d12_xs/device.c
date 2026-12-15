@@ -328,6 +328,7 @@ HRESULT xs_fence_create(struct xs_device *dev, UINT64 init_val, D3D12_FENCE_FLAG
 #define XS_INDIRECT_UPLOAD_POOL_PAGE (1024u * 1024u)
 #define XS_INDIRECT_UPLOAD_SLAB_SIZE (32ull * 1024u * 1024u)
 #define XS_INDIRECT_UPLOAD_FREE_MAX  256u
+#define XS_INDIRECT_UPLOAD_LARGE_MAX (256ull * 1024 * 1024)
 
 static struct xs_indirect_upload *xs_device_alloc_indirect_upload_page(struct xs_device *dev, UINT alloc_size)
 {
@@ -397,6 +398,26 @@ static struct xs_indirect_upload *xs_device_alloc_indirect_upload_page(struct xs
         }
         ReleaseSRWLockExclusive(&dev->indirect_upload_lock);
     }
+    else
+    {
+        struct xs_indirect_upload **link;
+
+        /* Group slightly different view lengths into reusable size classes. */
+        if (alloc_size <= UINT_MAX - (XS_INDIRECT_UPLOAD_SIZE - 1))
+            desc.Width = (alloc_size + XS_INDIRECT_UPLOAD_SIZE - 1) & ~(XS_INDIRECT_UPLOAD_SIZE - 1);
+        AcquireSRWLockExclusive(&dev->indirect_upload_lock);
+        for (link = &dev->indirect_upload_large; (page = *link); link = &page->next)
+        {
+            if (page->size != desc.Width) continue;
+            *link = page->next;
+            dev->indirect_upload_large_bytes -= page->size;
+            ++dev->indirect_upload_large_hits;
+            page->next = NULL;
+            break;
+        }
+        ReleaseSRWLockExclusive(&dev->indirect_upload_lock);
+        if (page) return page;
+    }
 
     if (!(page = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*page))))
     {
@@ -425,8 +446,24 @@ static struct xs_indirect_upload *xs_device_alloc_indirect_upload_page(struct xs
     }
     page->va = ID3D12Resource_GetGPUVirtualAddress(page->resource);
     page->size = desc.Width;
+    if (page->size > XS_INDIRECT_UPLOAD_POOL_PAGE)
+        __atomic_fetch_add(&dev->indirect_upload_large_allocated, page->size, __ATOMIC_RELAXED);
     TRACE("Created %u-byte indirect upload page.\n", page->size);
     return page;
+}
+
+static void xs_free_indirect_upload_pages(struct xs_device *dev, struct xs_indirect_upload *page)
+{
+    while (page)
+    {
+        struct xs_indirect_upload *next = page->next;
+        ID3D12Resource_Unmap(page->resource, 0, NULL);
+        ID3D12Resource_Release(page->resource);
+        if (page->size > XS_INDIRECT_UPLOAD_POOL_PAGE)
+            __atomic_fetch_add(&dev->indirect_upload_large_freed, page->size, __ATOMIC_RELAXED);
+        HeapFree(GetProcessHeap(), 0, page);
+        page = next;
+    }
 }
 
 static void xs_device_recycle_indirect_upload_page(struct xs_device *dev, struct xs_indirect_upload *page)
@@ -444,9 +481,50 @@ static void xs_device_recycle_indirect_upload_page(struct xs_device *dev, struct
         }
         ReleaseSRWLockExclusive(&dev->indirect_upload_lock);
     }
-    ID3D12Resource_Unmap(page->resource, 0, NULL);
-    ID3D12Resource_Release(page->resource);
-    HeapFree(GetProcessHeap(), 0, page);
+    page->next = NULL;
+    xs_free_indirect_upload_pages(dev, page);
+}
+
+/* A growing view can strand a dedicated resource at every previous size.
+ * Keep slab pages local, but share idle dedicated pages across allocators
+ * after successful reset. Prefer the most recently returned batch. */
+static void xs_reset_indirect_upload_pages(struct xs_cmd_alloc *alloc)
+{
+    struct xs_indirect_upload *first = NULL, **tail = &first, **link, *page;
+    struct xs_device *dev = alloc->dev;
+    UINT64 bytes = 0;
+
+    for (link = &alloc->indirect_uploads; (page = *link);)
+    {
+        if (page->size <= XS_INDIRECT_UPLOAD_POOL_PAGE)
+        {
+            link = &page->next;
+            continue;
+        }
+        *link = page->next;
+        *tail = page;
+        tail = &page->next;
+        bytes += page->size;
+    }
+    if (!first) return;
+
+    AcquireSRWLockExclusive(&dev->indirect_upload_lock);
+    *tail = dev->indirect_upload_large;
+    dev->indirect_upload_large = first;
+    dev->indirect_upload_large_bytes += bytes;
+    if (dev->indirect_upload_large_bytes > XS_INDIRECT_UPLOAD_LARGE_MAX)
+    {
+        bytes = 0;
+        for (link = &dev->indirect_upload_large; (page = *link); link = &page->next)
+        {
+            if (bytes + page->size > XS_INDIRECT_UPLOAD_LARGE_MAX) break;
+            bytes += page->size;
+        }
+        *link = NULL;
+        dev->indirect_upload_large_bytes = bytes;
+    }
+    ReleaseSRWLockExclusive(&dev->indirect_upload_lock);
+    xs_free_indirect_upload_pages(dev, page);
 }
 
 /* Closed lists and their replay keep using these pages until the allocator
@@ -593,6 +671,7 @@ static HRESULT WINAPI xs_ca_Reset(struct xs_cmd_alloc *a)
     if (SUCCEEDED(hr))
     {
         xs_mirror_pages_reset(a);
+        xs_reset_indirect_upload_pages(a);
         a->indirect_upload = a->indirect_uploads;
         a->indirect_upload_offset = 0;
         a->ia_snapshot.size = 0;
@@ -4463,14 +4542,8 @@ void xs_device_release(struct xs_device *dev)
         if (dev->direct_heap_rs) ID3D12RootSignature_Release(dev->direct_heap_rs);
         if (dev->null_cbv_res) ID3D12Resource_Release(dev->null_cbv_res);
         xs_desc_flush_pool_destroy(dev);
-        while (dev->indirect_upload_free)
-        {
-            struct xs_indirect_upload *page = dev->indirect_upload_free;
-            dev->indirect_upload_free = page->next;
-            ID3D12Resource_Unmap(page->resource, 0, NULL);
-            ID3D12Resource_Release(page->resource);
-            HeapFree(GetProcessHeap(), 0, page);
-        }
+        xs_free_indirect_upload_pages(dev, dev->indirect_upload_free);
+        xs_free_indirect_upload_pages(dev, dev->indirect_upload_large);
         if (dev->indirect_upload_slabs)
         {
             UINT32 si;

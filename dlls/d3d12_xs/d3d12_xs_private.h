@@ -1208,6 +1208,9 @@ struct xs_device
     SRWLOCK indirect_upload_lock;
     struct xs_indirect_upload *indirect_upload_free;
     UINT32 indirect_upload_free_count;
+    struct xs_indirect_upload *indirect_upload_large;
+    UINT64 indirect_upload_large_bytes;
+    UINT64 indirect_upload_large_allocated, indirect_upload_large_freed, indirect_upload_large_hits;
     ID3D12Heap **indirect_upload_slabs;
     UINT32 indirect_upload_slab_count, indirect_upload_slab_cap;
     UINT64 indirect_upload_slab_off;

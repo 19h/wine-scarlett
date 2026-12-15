@@ -120,6 +120,60 @@ static int read_snapshot(HMODULE dll, struct xs_cmd_list *list, const BYTE *sour
     return 0;
 }
 
+/* Increasing an IA view in small steps must not pin every previous
+ * dedicated upload until destruction of a long-lived command allocator. */
+static int check_growth(struct xs_cmd_list *list, void *allocator, BYTE *source)
+{
+    struct xs_cmd_alloc *alloc = list->alloc;
+    struct xs_device *dev = alloc->dev;
+    const struct xs_indirect_upload *page;
+    UINT64 peak = 0, idle = 0, first = 0;
+    UINT i;
+
+    for (i = 1; i <= 256; ++i)
+    {
+        UINT size = 1024 * 1024 + i * 512;
+        UINT64 bytes = 0, va, offset;
+        ID3D12Resource *resource;
+        const BYTE *snapshot;
+
+        source[size - 1] = i;
+        va = bind_snapshot(list, source, size);
+        if (i == 1) first = va;
+        EXPECT(va == first);
+        snapshot = snapshot_data(list, va, size, &resource, &offset);
+        EXPECT(snapshot && !memcmp(snapshot, source, size));
+        for (page = alloc->indirect_uploads; page; page = page->next) bytes += page->size;
+        if (bytes > peak) peak = bytes;
+        CHECK(METHOD(list, 9, close_fn)(list));
+        CHECK(METHOD(allocator, 8, close_fn)(allocator));
+        EXPECT(!alloc->indirect_uploads && dev->indirect_upload_large_bytes == SOURCE_BYTES);
+        CHECK(METHOD(list, 10, reset_fn)(list, allocator, NULL));
+    }
+    printf("Increasing IA sizes retained up to %llu bytes per allocator.\n", (unsigned long long)peak);
+    EXPECT(peak <= 2 * SOURCE_BYTES);
+    EXPECT(dev->indirect_upload_large_hits == 255 && dev->indirect_upload_large_allocated == SOURCE_BYTES);
+
+    /* A single recording may exceed the idle budget. Only trim at reset. */
+    for (i = 0; i < 240; ++i)
+    {
+        source[0] = i;
+        EXPECT(bind_snapshot(list, source, SOURCE_BYTES));
+    }
+    for (page = alloc->indirect_uploads; page; page = page->next) idle += page->size;
+    EXPECT(idle == 240ull * SOURCE_BYTES && !dev->indirect_upload_large_bytes);
+    CHECK(METHOD(list, 9, close_fn)(list));
+    CHECK(METHOD(allocator, 8, close_fn)(allocator));
+    idle = 0;
+    for (page = dev->indirect_upload_large; page; page = page->next) idle += page->size;
+    EXPECT(!alloc->indirect_uploads && idle == dev->indirect_upload_large_bytes);
+    EXPECT(idle && idle <= 256ull * 1024 * 1024);
+    EXPECT(dev->indirect_upload_large_allocated - dev->indirect_upload_large_freed == idle);
+    printf("Idle dedicated pages after a 270 MiB recording: %llu bytes.\n", (unsigned long long)idle);
+    CHECK(METHOD(list, 10, reset_fn)(list, allocator, NULL));
+    return 0;
+}
+
 int main(void)
 {
     const unsigned int num_workers = getenv("XS_TEST_STAGE_SERIAL") ? 1 : WORKERS;
@@ -155,6 +209,11 @@ int main(void)
                 .count = wrap ? 1 : BINDS, .repeat = repeat, .reverse = reverse};
     }
 
+    if (getenv("XS_TEST_STAGE_GROWTH"))
+    {
+        if (check_growth(work[0].list, allocators[0], data)) return 2;
+        goto cleanup;
+    }
     init_offset = bind_snapshot(work[0].list, data, 256);
     init_offset -= device->transient_gpu_va;
     EXPECT(device->transient_buf && init_offset >= 4096 && init_offset < device->transient_size);
@@ -328,6 +387,7 @@ int main(void)
         }
     }
 
+cleanup:
     for (i = 0; i < num_workers; ++i)
     {
         IUnknown_Release((IUnknown *)work[i].list);

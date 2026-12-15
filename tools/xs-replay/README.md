@@ -1134,6 +1134,14 @@ and copies the CPU descriptor back to a visible slot. It verifies the new
 pixels by GPU readback and checks that the remaining CPU descriptor cannot
 suspend an active image. Leave sweeps enabled and run both sweep modes.
 
+With `XS_TEST_TEXTURE_PRESSURE=1`, the fixture puts the tail of a 1,024-image
+dirty queue in the rotating cold scan. It checks the byte count before
+present and reads back the last image. It then changes an unsampled texel
+in each of 640 placed images and reports a storage write. Limiting the
+queue to eight output slots must leave 632 checks pending. The next
+submission must pick up every deferred image. The test reads a deferred
+image back and compares all of its pixels.
+
 `texture-publication-parity.c` checks the experimental compatible-texture
 publication guard (`XS_TEXTURE_PUBLISH_HOLD=1`). A replacement immutable
 texture records its upload epoch; the previous native view and its resource

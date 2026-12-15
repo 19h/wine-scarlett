@@ -632,7 +632,7 @@ static int sweep_now(struct xs_device *device, struct xs_cmd_queue *queue)
     return 0;
 }
 
-static int submit_texture_uploads(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue,
+static int flush_texture_uploads(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue,
         void *allocator, ID3D12Fence *fence, HANDLE finished, UINT64 value)
 {
     void *list;
@@ -644,7 +644,112 @@ static int submit_texture_uploads(HMODULE dll, struct xs_device *device, struct 
     CHECK(ID3D12Fence_SetEventOnCompletion(fence, value, finished));
     EXPECT(WaitForSingleObject(finished, 15000) == WAIT_OBJECT_0);
     IUnknown_Release((IUnknown *)list);
+    return 0;
+}
+
+static int submit_texture_uploads(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue,
+        void *allocator, ID3D12Fence *fence, HANDLE finished, UINT64 value)
+{
+    if (flush_texture_uploads(dll, device, queue, allocator, fence, finished, value)) return 1;
     CHECK(present(queue));
+    return 0;
+}
+
+/* The raw queue and the rotating cold scan may name the same image. Also
+ * exercise the case where more checks succeed than fit in the submission. */
+static int check_texture_pressure(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue, HANDLE finished)
+{
+    typedef UINT64 (__cdecl *texel_offset_fn)(void *, UINT32, UINT32, UINT64, UINT32, UINT32, UINT32, UINT32 *);
+    enum { RAW_COUNT = 1024, PLACED_COUNT = 640, TILE = 65536, LIMIT = 8 };
+    const D3D12_DESCRIPTOR_HEAP_DESC desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, RAW_COUNT,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    const D3D12_RESOURCE_DESC tex = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            .Width = TEXTURE_SIDE, .Height = TEXTURE_SIDE, .DepthOrArraySize = 1, .MipLevels = 1,
+            .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc.Count = 1, .Layout = 0x105};
+    D3D12XBOX_SHADER_RESOURCE_VIEW_DESC srv = {.Format = tex.Format, .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
+            .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, .Texture2D.MipLevels = 1};
+    LONG (WINAPI *notify)(ULONG, void *, ULONG, void *, ULONG) =
+            (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
+    struct xs_resource *placed[PLACED_COUNT];
+    struct xs_desc_heap *heap;
+    D3D12_CPU_DESCRIPTOR_HANDLE dst;
+    UINT i, capacity, ready = 0, pending = 0;
+    ID3D12Fence *fence;
+    void *allocator;
+    UINT64 before, offset, notice[3] = {0};
+    BYTE *data, expected[TEXTURE_BYTES];
+
+    CHECK(METHOD(device, 9, allocator_fn)(device, 0, GUID_EXPORT(IID_ID3D12CommandAllocator), &allocator));
+    CHECK(METHOD(device, 14, heap_fn)(device, &desc, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&heap));
+    CHECK(METHOD(device, 36, fence_fn)(device, 0, D3D12_FENCE_FLAG_NONE, GUID_EXPORT(IID_ID3D12Fence), (void **)&fence));
+    data = VirtualAlloc(NULL, (RAW_COUNT + PLACED_COUNT) * TILE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    EXPECT(data);
+    for (i = 0; i < RAW_COUNT + PLACED_COUNT; ++i)
+        memset(data + i * TILE, 1 + i % 251, TILE);
+    for (i = 0; i < RAW_COUNT; ++i)
+    {
+        srv.ResourceLocation = (UINT_PTR)(data + i * TILE);
+        dst.ptr = (UINT_PTR)heap->shadow_cpu + (SIZE_T)i * heap->xbox_inc;
+        METHOD(device, 70, srv_fn)(device, &tex, &srv, dst);
+    }
+    EXPECT(device->raw_dirty_count == RAW_COUNT);
+    device->raw_cold_cursor = RAW_COUNT - 256;
+    before = device->upload_tex_bytes;
+    if (flush_texture_uploads(dll, device, queue, allocator, fence, finished, 1)) return 3;
+    EXPECT(device->upload_tex_bytes - before == RAW_COUNT * TEXTURE_BYTES);
+    EXPECT(!device->raw_dirty_count);
+    CHECK(present(queue));
+    if (read_texture(dll, heap->entries[RAW_COUNT - 1].res, queue, allocator, fence, finished, 2)) return 3;
+    CHECK(present(queue));
+
+    for (i = 0; i < PLACED_COUNT; ++i)
+        CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)(data + (RAW_COUNT + i) * TILE), &tex,
+                D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&placed[i]));
+
+    /* A storage write changes a texel outside the periodic checksum. Only
+     * the notification prompts a full comparison of this already current tile. */
+    if (submit_texture_uploads(dll, device, queue, allocator, fence, finished, 3)) return 4;
+    EXPECT(notify && placed[0]->xg_comp);
+    offset = METHOD(placed[0]->xg_comp, 6, texel_offset_fn)(placed[0]->xg_comp, 0, 0, 6, 0, 0, 0, NULL);
+    EXPECT(offset >= 8 && offset < TILE);
+    for (i = 0; i < PLACED_COUNT; ++i)
+    {
+        EXPECT(placed[i]->uploaded_subres_count == 1 && !placed[i]->cpu_dirty && !placed[i]->last_full_checksum);
+        data[(RAW_COUNT + i) * TILE + offset] ^= 0x71;
+    }
+    notice[0] = (UINT_PTR)(data + RAW_COUNT * TILE);
+    notice[1] = PLACED_COUNT * TILE;
+    EXPECT(!notify(GAMEOS_NOTIFY_STORAGE_WRITE, notice, sizeof(notice), NULL, 0));
+    CHECK(present(queue));
+    EXPECT(placed[0]->stream_dirty && placed[PLACED_COUNT - 1]->stream_dirty);
+
+    /* Limit the existing output array without changing the amount of work. */
+    capacity = queue->held_texs_cap;
+    EXPECT(capacity >= PLACED_COUNT);
+    queue->held_texs_cap = LIMIT;
+    if (submit_texture_uploads(dll, device, queue, allocator, fence, finished, 4)) return 5;
+    queue->held_texs_cap = capacity;
+    for (i = 0; i < PLACED_COUNT; ++i)
+    {
+        if (placed[i]->last_full_checksum) ++ready;
+        else if (placed[i]->stream_dirty) ++pending;
+    }
+    EXPECT(ready == LIMIT && pending == PLACED_COUNT - LIMIT);
+    for (i = 0; i < PLACED_COUNT && !placed[i]->stream_dirty; ++i) {}
+    EXPECT(i < PLACED_COUNT);
+    memset(expected, 1 + (RAW_COUNT + i) % 251, sizeof(expected));
+    expected[6 * 4] ^= 0x71;
+    if (read_texture_region(dll, placed[i], queue, allocator, fence, finished, 5, NULL, expected)) return 6;
+    for (i = 0; i < PLACED_COUNT; ++i)
+    {
+        EXPECT(placed[i]->last_full_checksum && !placed[i]->stream_dirty);
+        IUnknown_Release((IUnknown *)placed[i]);
+    }
+    ID3D12Fence_Release(fence);
+    IUnknown_Release((IUnknown *)allocator);
+    IUnknown_Release((IUnknown *)heap);
+    VirtualFree(data, 0, MEM_RELEASE);
+    printf("Verified %u unique raw uploads and %u deferred placed uploads.\n", RAW_COUNT, pending);
     return 0;
 }
 
@@ -914,9 +1019,11 @@ int main(void)
         return status;
     }
     CHECK(METHOD(device, 8, queue_fn)(device, &queue_desc, GUID_EXPORT(IID_ID3D12CommandQueue), (void **)&queue));
-    if (getenv("XS_TEST_MIP_PUBLICATION") || getenv("XS_TEST_DETACHED_UPLOAD"))
+    if (getenv("XS_TEST_TEXTURE_PRESSURE") || getenv("XS_TEST_MIP_PUBLICATION") || getenv("XS_TEST_DETACHED_UPLOAD"))
     {
-        int status = check_mip_publication(dll, device, queue, finished);
+        int status = getenv("XS_TEST_TEXTURE_PRESSURE")
+                ? check_texture_pressure(dll, device, queue, finished)
+                : check_mip_publication(dll, device, queue, finished);
         IUnknown_Release((IUnknown *)queue);
         IUnknown_Release((IUnknown *)device);
         CloseHandle(finished);

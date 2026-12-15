@@ -908,6 +908,10 @@ cached watch plan. It clears the write watch on a two-page buffer to simulate
 writes through an alias, then presents a storage event overlapping its first
 word. Fenced copies check both pages and a separate ordinary CPU write on
 each submit. Events cover 1, 17 or 129 buffers without changing the layout.
+`--placed-storage-residency` combines those events with a changing tail and
+eight disjoint views that alternate between readable and inaccessible. Each
+view must retain its GPU data while hidden and publish the new bytes when
+it reopens, even when the ordinary write watch has already been reset.
 
 Use `--placed-interleaved-residency-churn` to change page accessibility
 while adding and removing 129 aliases across two watch groups. The fenced

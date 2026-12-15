@@ -1030,11 +1030,13 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
     const bool interleaved_residency = !strcmp(mode, "--placed-interleaved-residency-churn");
     const bool interleaved_membership = !strcmp(mode, "--placed-interleaved-membership-churn");
     const bool changing_count = !strcmp(mode, "--placed-changing-count");
-    const bool storage = !strcmp(mode, "--placed-storage");
+    const bool storage_residency = !strcmp(mode, "--placed-storage-residency");
+    const bool storage = storage_residency || !strcmp(mode, "--placed-storage");
     const bool churn = !strcmp(mode, "--placed-publish-churn");
     const bool layout_overlap = !strcmp(mode, "--placed-layout-burst-overlap");
     const bool layout_burst = layout_overlap || !strcmp(mode, "--placed-layout-burst");
-    const bool interleaved = interleaved_gap || interleaved_residency || interleaved_membership || changing_count
+    const bool interleaved = storage_residency || interleaved_gap || interleaved_residency
+            || interleaved_membership || changing_count
             || !strcmp(mode, "--placed-interleaved");
     const bool gap_churn = interleaved_gap || !strcmp(mode, "--placed-gap-churn");
     const bool residency_churn = layout_overlap || interleaved_residency || !strcmp(mode, "--placed-residency-churn");
@@ -1153,7 +1155,8 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
         EXPECT(heap->shadow_watch_active);
         METHOD(list, 32, set_heaps_fn)(list, 1, &heap);
     }
-    copy_desc.Width = (publish ? count : separated ? SAMPLES : storage ? 3 : 2) * copy_width;
+    copy_desc.Width = (publish ? count : separated ? SAMPLES : storage_residency ? 3 + SAMPLES : storage ? 3 : 2)
+            * copy_width;
     CHECK(ID3D12Device2_CreateCommittedResource(device->host_dev, &readback, 0, &copy_desc,
             D3D12_RESOURCE_STATE_COPY_DEST, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&result));
     CHECK(ID3D12Resource_Map(result, 0, NULL, (void **)&actual));
@@ -1183,6 +1186,10 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
             (count - 1) * PAGE, sizeof(*actual));
     if (storage) ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, 2 * sizeof(*actual),
             resources[count - 1]->host_res, PAGE, sizeof(*actual));
+    if (storage_residency)
+        for (i = 0; i < SAMPLES; ++i)
+            ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, (3 + i) * sizeof(*actual),
+                    resources[(i + 1) * count / (SAMPLES + 1)]->host_res, PAGE, sizeof(*actual));
     if (covered_churn || storage) ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, result, sizeof(*actual),
             resources[0]->host_res, 0, sizeof(*actual));
     CHECK(METHOD(list, 9, close_fn)(list));
@@ -1224,7 +1231,7 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
             CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)(data + index * stride), &desc,
                     D3D12_RESOURCE_STATE_COMMON, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&aliases[j]));
         }
-        if (interleaved_membership || (changing_count && (i & 1)))
+        if (interleaved_membership || (changing_count && (i & 1)) || (storage_residency && (i & 4)))
         {
             /* Alternate an appended buffer with a view that sorts into a
              * complete group. Only the latter should disturb earlier groups. */
@@ -1278,6 +1285,23 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
             void *dirty;
             DWORD gran;
 
+            /* Change several disjoint groups during a storage notification.
+             * Hidden buffers must retain their bytes. Reopening must capture
+             * the new contents even with no remaining dirty bit. */
+            if (storage_residency)
+            {
+                for (j = 0; j < SAMPLES; ++j)
+                {
+                    BYTE *view = data + ((j + 1) * count / (SAMPLES + 1)) * stride;
+                    BOOL visible = i < FIRST || (i & 1);
+
+                    if (i >= FIRST)
+                        EXPECT(VirtualProtect(view, stride, visible ? PAGE_READWRITE : PAGE_NOACCESS, &previous));
+                    if (!visible) continue;
+                    *(UINT32 *)(view + PAGE) = sampled_values[j] = ((j + 1) << 16) | i;
+                    if (i >= FIRST) EXPECT(!ResetWriteWatch(view, stride));
+                }
+            }
             *(UINT32 *)data = first_value = 0x4de10000 | i;
             *(UINT32 *)last = i;
             *(UINT32 *)(last + PAGE) = ~i;
@@ -1320,6 +1344,8 @@ static int placed_timing(HMODULE dll, struct xs_device *device, struct xs_cmd_qu
         else
             EXPECT(actual[0] == (idle ? 0 : i) && (!cover || actual[1] == i));
         if (storage) EXPECT(actual[2] == ~i);
+        if (storage_residency)
+            for (j = 0; j < SAMPLES; ++j) EXPECT(actual[3 + j] == sampled_values[j]);
         if (covered_churn || storage) EXPECT(actual[1] == first_value);
         for (j = 0; j < alias_count; ++j) IUnknown_Release(aliases[j]);
         if (unrelated)
@@ -1829,7 +1855,7 @@ int main(int argc, char **argv)
             || !strcmp(argv[1], "--placed-interleaved-gap-churn") || !strcmp(argv[1], "--placed-interleaved-residency-churn")
             || !strcmp(argv[1], "--placed-interleaved-membership-churn") || !strcmp(argv[1], "--placed-interleaved")
             || !strcmp(argv[1], "--placed-changing-count")
-            || !strcmp(argv[1], "--placed-storage")
+            || !strcmp(argv[1], "--placed-storage") || !strcmp(argv[1], "--placed-storage-residency")
             || !strcmp(argv[1], "--placed-overlapping") || !strcmp(argv[1], "--placed-fragmented")
             || !strcmp(argv[1], "--placed-small-shadows") || !strcmp(argv[1], "--placed-snapshot-retire")
             || !strcmp(argv[1], "--placed-snapshot-retire-cache") || !strcmp(argv[1], "--placed-snapshot-retire-overflow")

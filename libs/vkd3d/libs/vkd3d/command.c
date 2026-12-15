@@ -8678,7 +8678,7 @@ static void vkd3d_report_checkpoint(struct d3d12_device *device, const char *que
 void vkd3d_device_report_fault(struct d3d12_device *device, VkResult reason)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
-    static const char * const names[] = {"direct", "async_direct", "compute", "copy"};
+    static const char * const names[] = {"direct", "async_direct", "compute", "copy", "fg_render", "fg_present", "fg_compute"};
     static uint32_t report_serial;
     struct vkd3d_queue *queues[ARRAY_SIZE(names)];
     uint32_t report;
@@ -8709,6 +8709,9 @@ void vkd3d_device_report_fault(struct d3d12_device *device, VkResult reason)
     queues[1] = device->async_direct_queue;
     queues[2] = device->compute_queue;
     queues[3] = device->copy_queue;
+    queues[4] = device->latency_queues[0];
+    queues[5] = device->latency_queues[1];
+    queues[6] = device->latency_compute_queue;
     for (q = 0; q < ARRAY_SIZE(queues); ++q)
     {
         VkCheckpointDataNV *data;
@@ -10606,6 +10609,76 @@ static inline struct d3d12_command_queue *impl_from_ID3D12CommandQueue(ID3D12Com
     return CONTAINING_RECORD(iface, struct d3d12_command_queue, ID3D12CommandQueue_iface);
 }
 
+static const GUID iid_latency_queue = {0x40ed3f96,0xe773,0xe9bc,{0xfc,0x0c,0xe9,0x55,0x60,0xc9,0x9a,0xd6}};
+
+struct vkd3d_latency_queue_vtbl
+{
+    HRESULT (STDMETHODCALLTYPE *query)(IUnknown *, REFIID, void **);
+    ULONG (STDMETHODCALLTYPE *addref)(IUnknown *);
+    ULONG (STDMETHODCALLTYPE *release)(IUnknown *);
+    HRESULT (STDMETHODCALLTYPE *notify)(IUnknown *, UINT);
+};
+
+static struct d3d12_command_queue *latency_queue(IUnknown *iface)
+{
+    return CONTAINING_RECORD(iface, struct d3d12_command_queue, latency_vtbl);
+}
+
+static HRESULT STDMETHODCALLTYPE latency_queue_query(IUnknown *iface, REFIID iid, void **out)
+{
+    return ID3D12CommandQueue_QueryInterface(&latency_queue(iface)->ID3D12CommandQueue_iface, iid, out);
+}
+
+static ULONG STDMETHODCALLTYPE latency_queue_addref(IUnknown *iface)
+{
+    return ID3D12CommandQueue_AddRef(&latency_queue(iface)->ID3D12CommandQueue_iface);
+}
+
+static ULONG STDMETHODCALLTYPE latency_queue_release(IUnknown *iface)
+{
+    return ID3D12CommandQueue_Release(&latency_queue(iface)->ID3D12CommandQueue_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE latency_queue_notify(IUnknown *iface, UINT type)
+{
+    struct d3d12_command_queue *queue = latency_queue(iface);
+    struct vkd3d_queue *target;
+    HRESULT hr = S_OK;
+
+    if (type >= ARRAY_SIZE(queue->device->latency_queues)) return E_INVALIDARG;
+    target = queue->device->latency_queues[type];
+    if (type == VK_OUT_OF_BAND_QUEUE_TYPE_RENDER_NV && queue->desc.Type == D3D12_COMMAND_LIST_TYPE_COMPUTE
+            && queue->device->compute_queue != queue->device->direct_queue)
+        target = queue->device->latency_compute_queue;
+    if (!target)
+    {
+        WARN("No spare hardware queue for low latency type %u.\n", type);
+        return E_NOTIMPL;
+    }
+
+    vkd3d_mutex_lock(&queue->op_mutex);
+    if (queue->vkd3d_queue != target)
+    {
+        /* The fence worker and its pending sequence numbers must never
+         * change physical queues once work has been submitted. */
+        if (queue->submitted || queue->op_queue.count || queue->is_flushing
+                || target->vk_family_index != queue->vkd3d_queue->vk_family_index)
+        {
+            WARN("Cannot reassign live or incompatible queue %p to type %u.\n", queue, type);
+            hr = E_NOTIMPL;
+        }
+        else
+            queue->fence_worker.queue = queue->vkd3d_queue = target;
+    }
+    vkd3d_mutex_unlock(&queue->op_mutex);
+    return hr;
+}
+
+static const struct vkd3d_latency_queue_vtbl latency_queue_vtbl =
+{
+    latency_queue_query, latency_queue_addref, latency_queue_release, latency_queue_notify,
+};
+
 static HRESULT STDMETHODCALLTYPE d3d12_command_queue_QueryInterface(ID3D12CommandQueue *iface,
         REFIID riid, void **object)
 {
@@ -10619,6 +10692,13 @@ static HRESULT STDMETHODCALLTYPE d3d12_command_queue_QueryInterface(ID3D12Comman
     {
         ID3D12CommandQueue_AddRef(iface);
         *object = iface;
+        return S_OK;
+    }
+
+    if (IsEqualGUID(riid, &iid_latency_queue) && impl_from_ID3D12CommandQueue(iface)->device->latency.semaphore)
+    {
+        ID3D12CommandQueue_AddRef(iface);
+        *object = &impl_from_ID3D12CommandQueue(iface)->latency_vtbl;
         return S_OK;
     }
 
@@ -11881,6 +11961,7 @@ static HRESULT d3d12_command_queue_flush_ops_locked(struct d3d12_command_queue *
     unsigned int i;
     HRESULT hr;
 
+    queue->submitted = true;
     queue->is_flushing = true;
 
     VKD3D_ASSERT(queue->aux_op_queue.count == 0);
@@ -12019,6 +12100,8 @@ static HRESULT d3d12_command_queue_init(struct d3d12_command_queue *queue,
     HRESULT hr;
 
     queue->ID3D12CommandQueue_iface.lpVtbl = &d3d12_command_queue_vtbl;
+    queue->latency_vtbl = &latency_queue_vtbl;
+    queue->submitted = false;
     queue->refcount = 1;
 
     queue->desc = *desc;

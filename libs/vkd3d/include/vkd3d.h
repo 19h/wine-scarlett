@@ -405,6 +405,8 @@ VKD3D_API HRESULT vkd3d_create_device(const struct vkd3d_device_create_info *cre
         REFIID iid, void **device);
 VKD3D_API IUnknown *vkd3d_get_device_parent(ID3D12Device *device);
 VKD3D_API VkDevice vkd3d_get_vk_device(ID3D12Device *device);
+VKD3D_API BOOL vkd3d_latency_swapchain(ID3D12Device *device, VkSwapchainKHR old_chain, VkSwapchainKHR new_chain);
+VKD3D_API uint64_t vkd3d_latency_present_id(ID3D12Device *device);
 VKD3D_API VkPhysicalDevice vkd3d_get_vk_physical_device(ID3D12Device *device);
 VKD3D_API struct vkd3d_instance *vkd3d_instance_from_device(ID3D12Device *device);
 

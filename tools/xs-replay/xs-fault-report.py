@@ -18,7 +18,7 @@ EXCEPTION = re.compile(r"unhandled (?:page fault|exception)|exception [0-9a-f]{8
 XID = re.compile(r"NVRM: Xid .*?\):\s*(\d+)\b")
 PID = re.compile(r"\bpid[=: ]+(\d+)\b")
 FIELDS = re.compile(r"\b(\w+)=([^\s]+)")
-PROGRESS = ("PRESENT_HB ", "FRAME_T ", "DLSSG_STAT ")
+PROGRESS = ("PRESENT_HB ", "FRAME_T ", "DLSSG_STAT ", "UPLOAD_SLAB ", "UPLOAD_LARGE ", "RAW_SWEEP #")
 
 
 def monitor(log, scope):
@@ -64,11 +64,15 @@ def memory_summary(samples, clock, scale):
         return None
     start, last = samples[0], samples[-1]
     anchor = next((s for s in samples if (s[clock] - start[clock]) * scale >= 120), start)
-    keys = [k for k in start if k not in (clock, "scope", "pid") and k in last and k in anchor]
+    # A dying process loses its RSS fields while its cgroup still exists.
+    # Keep the peak and last resident sample independent of the exit row.
+    keys = sorted(set().union(*(s.keys() for s in samples)) - {clock, "scope", "pid"})
+    resident = next((s for s in reversed(samples) if "RssAnon" in s), None)
     return dict(samples=len(samples), seconds=round((last[clock] - start[clock]) * scale, 2),
                 first=start, last=last, baseline=anchor,
-                change_since_baseline={k: last[k] - anchor[k] for k in keys},
-                peak={k: max(s.get(k, 0) for s in samples) for k in keys})
+                change_since_baseline={k: last[k] - anchor[k] for k in keys if k in last and k in anchor},
+                peak={k: max(s[k] for s in samples if k in s) for k in keys},
+                **({"last_resident": resident} if resident else {}))
 
 
 def read_memory(log, run):
@@ -90,6 +94,7 @@ def collect(stream):
     run, binaries, counters, diagnostics = {}, {}, collections.Counter(), []
     markers, raw, warnings = [], [], []
     progress = {name.strip(): collections.deque(maxlen=4) for name in PROGRESS}
+    pools = {}
     errors = collections.deque(maxlen=8)
     first, before = {}, {}
     for number, line in enumerate(stream, 1):
@@ -104,6 +109,11 @@ def collect(stream):
                 vulkan.append(sample)
         elif line.startswith("XS_RUN "):
             run.update(dict(FIELDS.findall(line)))
+        elif " MEM_POOL[" in line:
+            match = re.search(r"MEM_POOL\[(\d+)\] blocks=(\d+) \((\d+) MiB cap, (\d+) MiB live\)", line)
+            if match:
+                pools[match[1]] = dict(line=number, blocks=int(match[2]), capacity_mib=int(match[3]),
+                                       live_mib=int(match[4]))
         elif line.startswith("XS_BINARY "):
             data = dict(FIELDS.findall(line))
             if "module" in data and "sha256" in data:
@@ -165,7 +175,7 @@ def collect(stream):
     if any(not q.get("window_complete") for q in queues):
         warnings.append("Queue history is incomplete. Some recording attempts may be missing.")
     return dict(run=run, binaries=binaries, signals=first, signal_lines=counters, preceding_errors=list(errors),
-                vulkan_memory=memory_summary(vulkan, "tick", .001),
+                vulkan_memory=memory_summary(vulkan, "tick", .001), last_pool_growth=pools,
                 before_first_signal=before, latest={k: list(v) for k, v in progress.items()},
                 diagnostics=diagnostics, queues=queues, raw_markers=raw, warnings=warnings)
 

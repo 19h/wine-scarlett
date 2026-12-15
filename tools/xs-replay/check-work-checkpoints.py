@@ -114,6 +114,13 @@ def check_summary():
     summary = reporter["collect"](trace)["vulkan_memory"]
     assert summary["samples"] == 3 and summary["last"]["live"] == 0
     assert summary["peak"]["live"] == 64 and summary["change_since_baseline"]["live"] == -32
+    summary = reporter["memory_summary"]([dict(time=0, current=10), dict(time=1, current=90, RssAnon=42),
+                                          dict(time=2, current=8)], "time", 1)
+    assert summary["peak"]["RssAnon"] == 42 and summary["last_resident"]["current"] == 90
+    assert summary["last"]["current"] == 8 and "RssAnon" not in summary["change_since_baseline"]
+    pools = reporter["collect"](["trace MEM_POOL[1] blocks=8 (512 MiB cap, 500 MiB live)",
+                                 "trace MEM_POOL[0] blocks=16 (1024 MiB cap, 1010 MiB live)"])["last_pool_growth"]
+    assert pools["1"]["live_mib"] == 500 and pools["0"]["capacity_mib"] == 1024
     data = reporter["collect"](["XS_RUN pid=42", "PRESENT_HB f=51", "Failed to submit queue(s), vr -4.",
                                 "PRESENT_HB f=52", "Failed to wait, vr -4.", "QUEUE_REPORT report=1"])
     assert data["run"]["pid"] == "42" and data["signals"]["device_loss"]["line"] == 3

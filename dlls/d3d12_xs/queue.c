@@ -6002,6 +6002,15 @@ static HRESULT WINAPI xs_cq_PresentX(struct xs_cmd_queue *q, UINT plane_count,
         LONG cur = __atomic_load_n(&q->dev->pending_tex_total, __ATOMIC_RELAXED);
         LONG stale = __atomic_load_n(&q->dev->stale_gen_stat, __ATOMIC_RELAXED);
         LONG ovf = __atomic_load_n(&q->dev->raw_dirty_overflow_stat, __ATOMIC_RELAXED);
+        UINT64 idle, hits;
+
+        AcquireSRWLockShared(&q->dev->indirect_upload_lock);
+        idle = q->dev->indirect_upload_large_bytes;
+        hits = q->dev->indirect_upload_large_hits;
+        ReleaseSRWLockShared(&q->dev->indirect_upload_lock);
+        WARN("UPLOAD_LARGE f=%I64u allocated=%I64u freed=%I64u idle=%I64u hits=%I64u\n",
+                q->present_count, __atomic_load_n(&q->dev->indirect_upload_large_allocated, __ATOMIC_RELAXED),
+                __atomic_load_n(&q->dev->indirect_upload_large_freed, __ATOMIC_RELAXED), idle, hits);
         WARN("DESC_DIAG f=%I64u stale_gen=%ld raw_ovf=%ld tex_hold=%ld/%ld/%ld\n",
                 q->present_count, (long)stale, (long)ovf, (long)held, (long)pub, (long)cur);
     }

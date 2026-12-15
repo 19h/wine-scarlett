@@ -232,6 +232,13 @@ VK_DEVICE_EXT_PFN(vkGetDeviceFaultInfoEXT)
 VK_DEVICE_EXT_PFN(vkCmdSetCheckpointNV)
 VK_DEVICE_EXT_PFN(vkGetQueueCheckpointDataNV)
 
+/* VK_NV_low_latency2 */
+VK_DEVICE_EXT_PFN(vkSetLatencySleepModeNV)
+VK_DEVICE_EXT_PFN(vkLatencySleepNV)
+VK_DEVICE_EXT_PFN(vkSetLatencyMarkerNV)
+VK_DEVICE_EXT_PFN(vkGetLatencyTimingsNV)
+VK_DEVICE_EXT_PFN(vkQueueNotifyOutOfBandNV)
+
 /* VK_NVX_binary_import */
 VK_DEVICE_EXT_PFN(vkCreateCuModuleNVX)
 VK_DEVICE_EXT_PFN(vkCreateCuFunctionNVX)

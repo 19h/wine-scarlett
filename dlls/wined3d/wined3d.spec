@@ -424,6 +424,8 @@
 @ cdecl vkd3d_get_device_parent(ptr)
 @ cdecl vkd3d_get_dxgi_format(long)
 @ cdecl vkd3d_get_vk_device(ptr)
+@ cdecl vkd3d_latency_swapchain(ptr int64 int64)
+@ cdecl -ret64 vkd3d_latency_present_id(ptr)
 @ cdecl vkd3d_get_vk_format(long)
 @ cdecl vkd3d_get_vk_physical_device(ptr)
 @ cdecl vkd3d_get_vk_queue_family_index(ptr)

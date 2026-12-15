@@ -1161,6 +1161,7 @@ struct dxgi_vk_funcs
     PFN_vkGetPhysicalDeviceWin32PresentationSupportKHR p_vkGetPhysicalDeviceWin32PresentationSupportKHR;
     PFN_vkGetSwapchainImagesKHR p_vkGetSwapchainImagesKHR;
     PFN_vkQueuePresentKHR p_vkQueuePresentKHR;
+    PFN_vkSetLatencyMarkerNV p_vkSetLatencyMarkerNV;
     PFN_vkQueueSubmit p_vkQueueSubmit;
     PFN_vkQueueWaitIdle p_vkQueueWaitIdle;
     PFN_vkResetFences p_vkResetFences;
@@ -1234,6 +1235,7 @@ struct d3d12_swapchain
     unsigned int vk_swapchain_width;
     unsigned int vk_swapchain_height;
     VkPresentModeKHR present_mode;
+    PFN_vkSetLatencyMarkerNV latency_marker;
     DXGI_SWAP_CHAIN_DESC1 backend_desc;
 
     ID3D12Fence *present_fence;
@@ -1279,6 +1281,7 @@ struct d3d12_swapchain_op
             VkImage vk_image;
             VkImageLayout source_layout;
             uint64_t frame_number;
+            uint64_t latency_id;
             ID3D12Resource *source;
         } present;
         struct
@@ -1913,6 +1916,8 @@ static HRESULT d3d12_swapchain_create_vulkan_swapchain(struct d3d12_swapchain *s
     VkPhysicalDevice vk_physical_device = swapchain->vk_physical_device;
     const struct dxgi_vk_funcs *vk_funcs = &swapchain->vk_funcs;
     VkSwapchainCreateInfoKHR vk_swapchain_desc;
+    VkSwapchainLatencyCreateInfoNV latency = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV,
+            .latencyModeEnable = VK_TRUE};
     VkDevice vk_device = swapchain->vk_device;
     unsigned int width, height, image_count;
     VkSurfaceCapabilitiesKHR surface_caps;
@@ -1934,6 +1939,7 @@ static HRESULT d3d12_swapchain_create_vulkan_swapchain(struct d3d12_swapchain *s
     }
 
     image_count = swapchain->backend_desc.BufferCount;
+    if (swapchain->latency_marker) image_count = max(image_count, 3);
     image_count = max(image_count, surface_caps.minImageCount);
     if (surface_caps.maxImageCount)
         image_count = min(image_count, surface_caps.maxImageCount);
@@ -1980,7 +1986,7 @@ static HRESULT d3d12_swapchain_create_vulkan_swapchain(struct d3d12_swapchain *s
     }
 
     vk_swapchain_desc.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
-    vk_swapchain_desc.pNext = NULL;
+    vk_swapchain_desc.pNext = swapchain->latency_marker ? &latency : NULL;
     vk_swapchain_desc.flags = 0;
     vk_swapchain_desc.surface = swapchain->vk_surface;
     vk_swapchain_desc.minImageCount = image_count;
@@ -2004,8 +2010,15 @@ static HRESULT d3d12_swapchain_create_vulkan_swapchain(struct d3d12_swapchain *s
         return hresult_from_vk_result(vr);
     }
 
+    if (swapchain->latency_marker)
+    {
+        vkd3d_latency_swapchain(swapchain->device, swapchain->vk_swapchain, vk_swapchain);
+        WARN("Low latency presentation enabled, mode %u, requested %u images.\n",
+                swapchain->present_mode, image_count);
+    }
     if (swapchain->vk_swapchain)
         vk_funcs->p_vkDestroySwapchainKHR(swapchain->vk_device, swapchain->vk_swapchain, NULL);
+    swapchain->vk_swapchain = vk_swapchain;
 
     if ((vr = vk_funcs->p_vkGetSwapchainImagesKHR(vk_device, vk_swapchain, &image_count, NULL)) < 0)
     {
@@ -2025,7 +2038,6 @@ static HRESULT d3d12_swapchain_create_vulkan_swapchain(struct d3d12_swapchain *s
         return hresult_from_vk_result(vr);
     }
 
-    swapchain->vk_swapchain = vk_swapchain;
     swapchain->vk_swapchain_width = width;
     swapchain->vk_swapchain_height = height;
 
@@ -2156,6 +2168,8 @@ static void d3d12_swapchain_destroy(struct d3d12_swapchain *swapchain)
     if (swapchain->vk_device)
     {
         vk_funcs->p_vkDestroyFence(swapchain->vk_device, swapchain->vk_fence, NULL);
+        if (swapchain->latency_marker && swapchain->vk_swapchain)
+            vkd3d_latency_swapchain(swapchain->device, swapchain->vk_swapchain, VK_NULL_HANDLE);
         vk_funcs->p_vkDestroySwapchainKHR(swapchain->vk_device, swapchain->vk_swapchain, NULL);
     }
 
@@ -2299,6 +2313,8 @@ static HRESULT d3d12_swapchain_set_sync_interval(struct d3d12_swapchain *swapcha
 static VkResult d3d12_swapchain_queue_present(struct d3d12_swapchain *swapchain, const struct d3d12_swapchain_op *op)
 {
     const struct dxgi_vk_funcs *vk_funcs = &swapchain->vk_funcs;
+    VkSetLatencyMarkerInfoNV marker = {.sType = VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV,
+            .presentID = op->present.latency_id};
     VkPresentInfoKHR present_info;
     VkCommandBuffer vk_cmd_buffer;
     VkSubmitInfo submit_info;
@@ -2368,8 +2384,18 @@ static VkResult d3d12_swapchain_queue_present(struct d3d12_swapchain *swapchain,
     present_info.pImageIndices = &swapchain->vk_image_index;
     present_info.pResults = NULL;
 
+    if (marker.presentID)
+    {
+        marker.marker = VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_START_NV;
+        swapchain->latency_marker(swapchain->vk_device, swapchain->vk_swapchain, &marker);
+    }
     if ((vr = vk_funcs->p_vkQueuePresentKHR(vk_queue, &present_info)) >= 0)
         swapchain->vk_image_index = INVALID_VK_IMAGE_INDEX;
+    if (marker.presentID)
+    {
+        marker.marker = VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_END_NV;
+        swapchain->latency_marker(swapchain->vk_device, swapchain->vk_swapchain, &marker);
+    }
 
     vkd3d_release_vk_queue(swapchain->command_queue);
 
@@ -2478,6 +2504,8 @@ static HRESULT d3d12_swapchain_present(struct d3d12_swapchain *swapchain,
     op->type = D3D12_SWAPCHAIN_OP_PRESENT;
     op->present.sync_interval = sync_interval;
     op->present.frame_number = swapchain->frame_number;
+    if (swapchain->latency_marker)
+        op->present.latency_id = vkd3d_latency_present_id(swapchain->device);
     if (source)
     {
         if (FAILED(hr = swapchain->queue_present_source(swapchain->command_queue, source, source_state,
@@ -3332,6 +3360,7 @@ static BOOL init_vk_funcs(struct dxgi_vk_funcs *dxgi, VkInstance vk_instance, Vk
     LOAD_DEVICE_PFN(vkResetFences)
     LOAD_DEVICE_PFN(vkWaitForFences)
 #undef LOAD_DEVICE_PFN
+    dxgi->p_vkSetLatencyMarkerNV = (void *)vkGetDeviceProcAddr(vk_device, "vkSetLatencyMarkerNV");
 
     return TRUE;
 }
@@ -3517,6 +3546,8 @@ static HRESULT d3d12_swapchain_init(struct d3d12_swapchain *swapchain, IWineDXGI
 
     ID3D12CommandQueue_AddRef(swapchain->command_queue = queue);
     ID3D12Device_AddRef(swapchain->device = device);
+    if (vkd3d_latency_swapchain(device, VK_NULL_HANDLE, VK_NULL_HANDLE))
+        swapchain->latency_marker = swapchain->vk_funcs.p_vkSetLatencyMarkerNV;
 
     if (FAILED(hr = d3d12_swapchain_create_d3d12_resources(swapchain)))
     {

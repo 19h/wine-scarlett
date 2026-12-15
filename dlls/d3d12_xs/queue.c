@@ -5921,7 +5921,9 @@ static HRESULT xs_cq_present_inner(struct xs_cmd_queue *q, UINT plane_count,
     }
     slot = &q->present_slots[bb_idx];
     sync_option = XS_GETENV("XS_PRESENT_SYNC");
-    sync_interval = sync_option ? atoi(sync_option) : (xs_dlssg_is_active(q->dev) ? 0 : 1);
+    /* A generated frame and its source must both reach the compositor.
+     * Immediate/mailbox can replace the first before the next refresh. */
+    sync_interval = sync_option ? atoi(sync_option) : 1;
 
     if (direct_present && plane_count == 1 && planes[0].ResourceCount == 1
             && (present_source = (void *)GetProcAddress(GetModuleHandleW(L"dxgi.dll"), "WineDXGIPresentSource")))

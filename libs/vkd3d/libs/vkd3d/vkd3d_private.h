@@ -162,6 +162,8 @@ struct vkd3d_vulkan_info
     bool KHR_spirv_1_4;
     bool NV_copy_memory_indirect;
     bool NV_device_diagnostic_checkpoints;
+    bool NV_low_latency2;
+    bool KHR_present_id;
     bool NV_device_diagnostics_config;
     bool NVX_binary_import;
     bool NVX_image_view_handle;
@@ -1838,6 +1840,8 @@ struct d3d12_command_queue_op_array
 struct d3d12_command_queue
 {
     ID3D12CommandQueue ID3D12CommandQueue_iface;
+    const struct vkd3d_latency_queue_vtbl *latency_vtbl;
+    bool submitted;
     unsigned int refcount;
 
     D3D12_COMMAND_QUEUE_DESC desc;
@@ -1975,6 +1979,15 @@ struct d3d12_device
     vkd3d_d3d12_device_ext ID3D12DeviceExt2_iface;
     unsigned int refcount;
     enum vkd3d_cuda_interop_mode cuda_interop_mode;
+    struct
+    {
+        const struct vkd3d_latency_vtbl *vtbl;
+        struct vkd3d_mutex mutex;
+        VkSwapchainKHR swapchain;
+        VkSemaphore semaphore;
+        VkLatencySleepModeInfoNV mode;
+        uint64_t value, present, async_present;
+    } latency;
 
     VkDevice vk_device;
     VkPhysicalDevice vk_physical_device;
@@ -2031,6 +2044,8 @@ struct d3d12_device
 
     struct vkd3d_queue *direct_queue;
     struct vkd3d_queue *async_direct_queue;
+    struct vkd3d_queue *latency_queues[2];
+    struct vkd3d_queue *latency_compute_queue;
     struct vkd3d_queue *compute_queue;
     struct vkd3d_queue *copy_queue;
     uint32_t queue_family_indices[VKD3D_MAX_QUEUE_FAMILY_COUNT];

@@ -74,6 +74,27 @@ to the start on shorter runs. Data sizes use bytes. The cgroup's shmem is
 included in file, and process RSS can count aliases multiple times.
 When available, the journal supplies the matching cgroup's OOM snapshot.
 
+The report also preserves recent upload and texture pool counters. Each
+`UPLOAD_SLAB` heap holds 32 one-MiB pages. Available pages include unused
+space in partially occupied heaps. `UPLOAD_LARGE` tracks dedicated bytes
+separately. Subtract freed from allocated to include both active and idle
+dedicated pages.
+When the title exits before the monitor, `scope_memory.last_resident`
+preserves the last sample with process RSS. `last_pool_growth` gives the
+most recent logged expansion per pool, including textures (0) and buffers
+(1). These sparse snapshots can predate the final live allocation counts.
+
+For a bounded Wayland pacing capture, add `WAYLAND_DEBUG=client` to an
+`XS_DLSSG=1` launch and run `python3 tools/xs-replay/xs-frame-pacing.py run.log`.
+The tool measures intervals within successful FG-on periods for the surface
+with the most buffer attachments. It uses compositor timestamps for displayed
+frames. A null result means insufficient observations. Buffer attachments and
+Streamline counts alone cannot establish what reached the display.
+The `_45_55` fields select non-overlapping windows of 50 intervals averaging
+45–55 FPS within each stream, retaining both short and long intervals.
+The default synchronized path preserves generated frames in FIFO order.
+`XS_PRESENT_SYNC=0` selects the unsynchronized comparison path.
+
 ## Queue checkpoints after a GPU stall
 
 Set `VKD3D_QUEUE_CHECKPOINTS=1` on a device with

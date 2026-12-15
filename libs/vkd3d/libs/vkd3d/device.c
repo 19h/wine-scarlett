@@ -102,6 +102,7 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
     VK_EXTENSION(KHR_MAINTENANCE_4, KHR_maintenance4),
     VK_EXTENSION(KHR_MAINTENANCE_8, KHR_maintenance8),
     VK_EXTENSION(KHR_PORTABILITY_SUBSET, KHR_portability_subset),
+    VK_EXTENSION(KHR_PRESENT_ID, KHR_present_id),
     VK_EXTENSION(KHR_PUSH_DESCRIPTOR, KHR_push_descriptor),
     VK_EXTENSION(KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE, KHR_sampler_mirror_clamp_to_edge),
     VK_EXTENSION(KHR_SHADER_FLOAT_CONTROLS, KHR_shader_float_controls),
@@ -139,6 +140,7 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
     VK_EXTENSION(NV_COPY_MEMORY_INDIRECT, NV_copy_memory_indirect),
     VK_EXTENSION(NV_DEVICE_DIAGNOSTIC_CHECKPOINTS, NV_device_diagnostic_checkpoints),
     VK_EXTENSION(NV_DEVICE_DIAGNOSTICS_CONFIG, NV_device_diagnostics_config),
+    VK_EXTENSION(NV_LOW_LATENCY_2, NV_low_latency2),
     VK_EXTENSION(NVX_BINARY_IMPORT, NVX_binary_import),
     VK_EXTENSION(NVX_IMAGE_VIEW_HANDLE, NVX_image_view_handle),
 };
@@ -955,6 +957,7 @@ struct vkd3d_physical_device_info
     VkPhysicalDeviceTransformFeedbackFeaturesEXT xfb_features;
     VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT vertex_divisor_features;
     VkPhysicalDeviceTimelineSemaphoreFeaturesKHR timeline_semaphore_features;
+    VkPhysicalDevicePresentIdFeaturesKHR present_id_features;
     VkPhysicalDeviceMaintenance4FeaturesKHR maintenance4_features;
     VkPhysicalDeviceMaintenance8FeaturesKHR maintenance8_features;
     VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mutable_features;
@@ -988,6 +991,8 @@ static void vkd3d_chain_physical_device_info_structures(struct vkd3d_physical_de
         vk_prepend_struct(&info->features2, &info->indirect_copy_nv_features);
     if (vulkan_info->KHR_timeline_semaphore)
         vk_prepend_struct(&info->features2, &info->timeline_semaphore_features);
+    if (vulkan_info->KHR_present_id)
+        vk_prepend_struct(&info->features2, &info->present_id_features);
     if (vulkan_info->KHR_maintenance4)
         vk_prepend_struct(&info->features2, &info->maintenance4_features);
     if (vulkan_info->KHR_maintenance8)
@@ -1087,6 +1092,7 @@ static void vkd3d_physical_device_info_init(struct vkd3d_physical_device_info *i
     info->xfb_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT;
     info->vertex_divisor_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT;
     info->timeline_semaphore_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES_KHR;
+    info->present_id_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR;
     info->maintenance4_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES_KHR;
     info->maintenance8_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR;
     info->mutable_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT;
@@ -1806,6 +1812,19 @@ static HRESULT vkd3d_check_device_extensions(struct d3d12_device *device,
             *user_extension_supported, vulkan_info, "device",
             device->vkd3d_instance->config_flags & VKD3D_CONFIG_FLAG_VULKAN_DEBUG);
 
+    if (vulkan_info->NV_low_latency2 || vulkan_info->KHR_present_id)
+    {
+        const char *fg = getenv("XS_DLSSG");
+        unsigned int i;
+
+        for (i = 0; i < create_info->device_extension_count; ++i)
+            if (!strcmp(create_info->device_extensions[i], VK_KHR_SWAPCHAIN_EXTENSION_NAME)) break;
+        if (!fg || !atoi(fg) || i == create_info->device_extension_count
+                || !vulkan_info->KHR_timeline_semaphore || !vulkan_info->NV_low_latency2
+                || !vulkan_info->KHR_present_id || !vulkan_info->KHR_get_physical_device_properties2)
+            vulkan_info->NV_low_latency2 = vulkan_info->KHR_present_id = false;
+    }
+
     if (!(device->vkd3d_instance->config_flags & VKD3D_CONFIG_FLAG_INDIRECT_BUFFER_COPIES)
             || !vulkan_info->KHR_buffer_device_address || !vulkan_info->KHR_get_physical_device_properties2)
     {
@@ -2111,6 +2130,8 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
         vulkan_info->EXT_mutable_descriptor_type = false;
     if (!physical_device_info->timeline_semaphore_features.timelineSemaphore)
         vulkan_info->KHR_timeline_semaphore = false;
+    if (!vulkan_info->KHR_timeline_semaphore || !physical_device_info->present_id_features.presentId)
+        vulkan_info->NV_low_latency2 = vulkan_info->KHR_present_id = false;
     if (!physical_device_info->maintenance4_features.maintenance4)
         vulkan_info->KHR_maintenance4 = false;
     if (!physical_device_info->maintenance8_features.maintenance8)
@@ -2447,6 +2468,18 @@ struct vkd3d_device_queue_info
 
 static void d3d12_device_destroy_vkd3d_queues(struct d3d12_device *device)
 {
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(device->latency_queues); ++i)
+    {
+        if (device->latency_queues[i]) vkd3d_queue_destroy(device->latency_queues[i], device);
+        device->latency_queues[i] = NULL;
+    }
+    if (device->latency_compute_queue)
+    {
+        vkd3d_queue_destroy(device->latency_compute_queue, device);
+        device->latency_compute_queue = NULL;
+    }
     if (device->direct_queue)
         vkd3d_queue_destroy(device->direct_queue, device);
     if (device->async_direct_queue && device->async_direct_queue != device->direct_queue)
@@ -2469,6 +2502,7 @@ static HRESULT d3d12_device_create_vkd3d_queues(struct d3d12_device *device,
     uint32_t transfer_family_index = queue_info->family_index[VKD3D_QUEUE_FAMILY_TRANSFER];
     uint32_t compute_family_index = queue_info->family_index[VKD3D_QUEUE_FAMILY_COMPUTE];
     uint32_t direct_family_index = queue_info->family_index[VKD3D_QUEUE_FAMILY_DIRECT];
+    unsigned int i;
     HRESULT hr;
 
     device->direct_queue = NULL;
@@ -2493,6 +2527,30 @@ static HRESULT d3d12_device_create_vkd3d_queues(struct d3d12_device *device,
     }
     else
         device->async_direct_queue = device->direct_queue;
+
+    if (device->vk_info.NV_low_latency2 && device->vk_procs.vkQueueNotifyOutOfBandNV)
+    {
+        /* Never classify a queue that also carries ordinary application work. */
+        for (i = 0; i < ARRAY_SIZE(device->latency_queues)
+                && i + 2 < queue_info->vk_queue_create_info[VKD3D_QUEUE_FAMILY_DIRECT].queueCount; ++i)
+        {
+            VkOutOfBandQueueTypeInfoNV type = {.sType = VK_STRUCTURE_TYPE_OUT_OF_BAND_QUEUE_TYPE_INFO_NV,
+                    .queueType = i};
+            if (FAILED(vkd3d_queue_create(device, direct_family_index, i + 2,
+                    &queue_info->vk_properties[VKD3D_QUEUE_FAMILY_DIRECT], &device->latency_queues[i])))
+                continue;
+            device->vk_procs.vkQueueNotifyOutOfBandNV(device->latency_queues[i]->vk_queue, &type);
+        }
+        if (compute_family_index != direct_family_index
+                && queue_info->vk_properties[VKD3D_QUEUE_FAMILY_COMPUTE].queueCount >= 2
+                && SUCCEEDED(vkd3d_queue_create(device, compute_family_index, 1,
+                &queue_info->vk_properties[VKD3D_QUEUE_FAMILY_COMPUTE], &device->latency_compute_queue)))
+        {
+            VkOutOfBandQueueTypeInfoNV type = {.sType = VK_STRUCTURE_TYPE_OUT_OF_BAND_QUEUE_TYPE_INFO_NV,
+                    .queueType = VK_OUT_OF_BAND_QUEUE_TYPE_RENDER_NV};
+            device->vk_procs.vkQueueNotifyOutOfBandNV(device->latency_compute_queue->vk_queue, &type);
+        }
+    }
 
     if (compute_family_index == direct_family_index)
         device->compute_queue = device->direct_queue;
@@ -2521,7 +2579,7 @@ out_destroy_queues:
     return hr;
 }
 
-static float queue_priorities[] = {1.0f, 1.0f};
+static const float queue_priorities[] = {1.0f, 1.0f, 1.0f, 1.0f};
 
 static HRESULT vkd3d_select_queues(const struct vkd3d_instance *vkd3d_instance,
         VkPhysicalDevice physical_device, struct vkd3d_device_queue_info *info)
@@ -2698,6 +2756,18 @@ static HRESULT vkd3d_create_vk_device(struct d3d12_device *device,
         }
     }
     device_info.flags = 0;
+    if (device->vk_info.NV_low_latency2)
+    {
+        unsigned int i;
+
+        device_queue_info.vk_queue_create_info[VKD3D_QUEUE_FAMILY_DIRECT].queueCount =
+                min(ARRAY_SIZE(queue_priorities), device_queue_info.vk_properties[VKD3D_QUEUE_FAMILY_DIRECT].queueCount);
+        for (i = 1; i < device_queue_info.vk_family_count; ++i)
+            if (device_queue_info.vk_queue_create_info[i].queueFamilyIndex ==
+                    device_queue_info.family_index[VKD3D_QUEUE_FAMILY_COMPUTE])
+                device_queue_info.vk_queue_create_info[i].queueCount =
+                        min(2u, device_queue_info.vk_properties[VKD3D_QUEUE_FAMILY_COMPUTE].queueCount);
+    }
     device_info.queueCreateInfoCount = device_queue_info.vk_family_count;
     device_info.pQueueCreateInfos = device_queue_info.vk_queue_create_info;
     device_info.enabledLayerCount = 0;
@@ -4142,6 +4212,210 @@ static inline struct d3d12_device *impl_from_ID3D12Device9(ID3D12Device9 *iface)
     return CONTAINING_RECORD(iface, struct d3d12_device, ID3D12Device9_iface);
 }
 
+/* ID3DLowLatencyDevice is queried by the NVAPI bridge on the D3D device.
+ * The Vulkan presentation target belongs to DXGI and can change on resize. */
+static const GUID iid_latency_device = {0xf3112584,0x41f9,0x348d,{0xa5,0x9b,0x00,0xb7,0xe1,0xd2,0x85,0xd6}};
+
+struct vkd3d_latency_report
+{
+    uint64_t time[14];
+    uint32_t active_us, frame_us;
+    BYTE reserved[120];
+};
+
+struct vkd3d_latency_results
+{
+    UINT version;
+    struct vkd3d_latency_report frames[64];
+    BYTE reserved[32];
+};
+
+struct vkd3d_latency_vtbl
+{
+    HRESULT (STDMETHODCALLTYPE *query)(IUnknown *, REFIID, void **);
+    ULONG (STDMETHODCALLTYPE *addref)(IUnknown *);
+    ULONG (STDMETHODCALLTYPE *release)(IUnknown *);
+    BOOL (STDMETHODCALLTYPE *supported)(IUnknown *);
+    HRESULT (STDMETHODCALLTYPE *sleep)(IUnknown *);
+    HRESULT (STDMETHODCALLTYPE *mode)(IUnknown *, BOOL, BOOL, UINT);
+    HRESULT (STDMETHODCALLTYPE *marker)(IUnknown *, uint64_t, UINT);
+    HRESULT (STDMETHODCALLTYPE *timings)(IUnknown *, struct vkd3d_latency_results *);
+};
+
+static struct d3d12_device *latency_device(IUnknown *iface)
+{
+    return CONTAINING_RECORD(iface, struct d3d12_device, latency);
+}
+
+static HRESULT STDMETHODCALLTYPE latency_query(IUnknown *iface, REFIID iid, void **out)
+{
+    return ID3D12Device9_QueryInterface(&latency_device(iface)->ID3D12Device9_iface, iid, out);
+}
+
+static ULONG STDMETHODCALLTYPE latency_addref(IUnknown *iface)
+{
+    return ID3D12Device9_AddRef(&latency_device(iface)->ID3D12Device9_iface);
+}
+
+static ULONG STDMETHODCALLTYPE latency_release(IUnknown *iface)
+{
+    return ID3D12Device9_Release(&latency_device(iface)->ID3D12Device9_iface);
+}
+
+static BOOL STDMETHODCALLTYPE latency_supported(IUnknown *iface)
+{
+    return !!latency_device(iface)->latency.semaphore;
+}
+
+static HRESULT STDMETHODCALLTYPE latency_sleep(IUnknown *iface)
+{
+    struct d3d12_device *device = latency_device(iface);
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    VkLatencySleepInfoNV sleep = {.sType = VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV};
+    VkSemaphoreWaitInfoKHR wait = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO_KHR};
+    VkResult vr = VK_NOT_READY;
+
+    vkd3d_mutex_lock(&device->latency.mutex);
+    if (device->latency.swapchain)
+    {
+        sleep.signalSemaphore = device->latency.semaphore;
+        sleep.value = ++device->latency.value;
+        vr = VK_CALL(vkLatencySleepNV(device->vk_device, device->latency.swapchain, &sleep));
+    }
+    vkd3d_mutex_unlock(&device->latency.mutex);
+    if (vr == VK_NOT_READY) return S_FALSE;
+    if (vr != VK_SUCCESS) return hresult_from_vk_result(vr);
+
+    wait.semaphoreCount = 1;
+    wait.pSemaphores = &sleep.signalSemaphore;
+    wait.pValues = &sleep.value;
+    vr = VK_CALL(vkWaitSemaphoresKHR(device->vk_device, &wait, UINT64_MAX));
+    return vr == VK_SUCCESS ? S_OK : hresult_from_vk_result(vr);
+}
+
+static HRESULT STDMETHODCALLTYPE latency_mode(IUnknown *iface, BOOL enabled, BOOL boost, UINT interval)
+{
+    struct d3d12_device *device = latency_device(iface);
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    VkLatencySleepModeInfoNV mode = {.sType = VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV};
+    VkResult vr = VK_SUCCESS;
+
+    mode.lowLatencyMode = !!enabled;
+    mode.lowLatencyBoost = !!boost;
+    mode.minimumIntervalUs = interval;
+    vkd3d_mutex_lock(&device->latency.mutex);
+    if (device->latency.swapchain)
+        vr = VK_CALL(vkSetLatencySleepModeNV(device->vk_device, device->latency.swapchain, &mode));
+    if (vr == VK_SUCCESS) device->latency.mode = mode;
+    vkd3d_mutex_unlock(&device->latency.mutex);
+    return vr == VK_SUCCESS ? S_OK : hresult_from_vk_result(vr);
+}
+
+static HRESULT STDMETHODCALLTYPE latency_marker(IUnknown *iface, uint64_t id, UINT marker)
+{
+    struct d3d12_device *device = latency_device(iface);
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    VkSetLatencyMarkerInfoNV info = {.sType = VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV};
+
+    if (marker > VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_END_NV) return E_INVALIDARG;
+    info.marker = marker;
+    info.presentID = id;
+    vkd3d_mutex_lock(&device->latency.mutex);
+    /* Async markers must bracket QueuePresent on the worker, not the enqueue. */
+    if (marker == VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_START_NV)
+        device->latency.async_present = id;
+    else if (marker == VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_END_NV)
+        device->latency.async_present = 0;
+    else
+    {
+        if (marker == VK_LATENCY_MARKER_PRESENT_START_NV) device->latency.present = id;
+        if (marker == VK_LATENCY_MARKER_PRESENT_END_NV) device->latency.present = 0;
+        if (device->latency.swapchain)
+            VK_CALL(vkSetLatencyMarkerNV(device->vk_device, device->latency.swapchain, &info));
+    }
+    vkd3d_mutex_unlock(&device->latency.mutex);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE latency_timings(IUnknown *iface, struct vkd3d_latency_results *results)
+{
+    struct d3d12_device *device = latency_device(iface);
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    VkGetLatencyMarkerInfoNV info = {.sType = VK_STRUCTURE_TYPE_GET_LATENCY_MARKER_INFO_NV};
+    VkLatencyTimingsFrameReportNV frames[64] = {0};
+    uint64_t previous_end = 0;
+    unsigned int i;
+
+    if (!results) return E_POINTER;
+    memset(results->frames, 0, sizeof(results->frames));
+    for (i = 0; i < ARRAY_SIZE(frames); ++i)
+        frames[i].sType = VK_STRUCTURE_TYPE_LATENCY_TIMINGS_FRAME_REPORT_NV;
+    vkd3d_mutex_lock(&device->latency.mutex);
+    if (device->latency.swapchain)
+    {
+        VK_CALL(vkGetLatencyTimingsNV(device->vk_device, device->latency.swapchain, &info));
+        if (info.timingCount >= ARRAY_SIZE(frames))
+        {
+            info.timingCount = ARRAY_SIZE(frames);
+            info.pTimings = frames;
+            VK_CALL(vkGetLatencyTimingsNV(device->vk_device, device->latency.swapchain, &info));
+        }
+    }
+    vkd3d_mutex_unlock(&device->latency.mutex);
+    if (info.timingCount != ARRAY_SIZE(frames)) return S_OK;
+    for (i = 0; i < ARRAY_SIZE(frames); ++i)
+    {
+        struct vkd3d_latency_report *dst = &results->frames[i];
+        const VkLatencyTimingsFrameReportNV *src = &frames[i];
+
+        if (!src->presentID) continue;
+        memcpy(dst->time, &src->presentID, sizeof(dst->time));
+        if (src->gpuRenderStartTimeUs && src->gpuRenderEndTimeUs > src->gpuRenderStartTimeUs)
+            dst->active_us = src->gpuRenderEndTimeUs - src->gpuRenderStartTimeUs;
+        if (previous_end && src->gpuRenderEndTimeUs > previous_end)
+            dst->frame_us = src->gpuRenderEndTimeUs - previous_end;
+        previous_end = src->gpuRenderEndTimeUs;
+    }
+    return S_OK;
+}
+
+static const struct vkd3d_latency_vtbl latency_vtbl =
+{
+    latency_query, latency_addref, latency_release, latency_supported,
+    latency_sleep, latency_mode, latency_marker, latency_timings,
+};
+
+BOOL vkd3d_latency_swapchain(ID3D12Device *iface, VkSwapchainKHR old_chain, VkSwapchainKHR new_chain)
+{
+    struct d3d12_device *device = impl_from_ID3D12Device9((ID3D12Device9 *)iface);
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    VkResult vr;
+
+    if (!device->latency.semaphore) return FALSE;
+    if (!old_chain && !new_chain) return TRUE;
+    vkd3d_mutex_lock(&device->latency.mutex);
+    if (new_chain || device->latency.swapchain == old_chain)
+    {
+        device->latency.swapchain = new_chain;
+        if (new_chain && device->latency.mode.sType && (vr = VK_CALL(vkSetLatencySleepModeNV(
+                device->vk_device, new_chain, &device->latency.mode))) < 0)
+            WARN("Could not restore swapchain latency mode, vr %d.\n", vr);
+    }
+    vkd3d_mutex_unlock(&device->latency.mutex);
+    return TRUE;
+}
+
+uint64_t vkd3d_latency_present_id(ID3D12Device *iface)
+{
+    struct d3d12_device *device = impl_from_ID3D12Device9((ID3D12Device9 *)iface);
+    uint64_t id;
+
+    vkd3d_mutex_lock(&device->latency.mutex);
+    id = device->latency.async_present ? device->latency.async_present : device->latency.present;
+    vkd3d_mutex_unlock(&device->latency.mutex);
+    return id;
+}
+
 static HRESULT STDMETHODCALLTYPE d3d12_device_QueryInterface(ID3D12Device9 *iface,
         REFIID riid, void **object)
 {
@@ -4162,6 +4436,13 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_QueryInterface(ID3D12Device9 *ifac
     {
         ID3D12Device9_AddRef(iface);
         *object = iface;
+        return S_OK;
+    }
+
+    if (IsEqualGUID(riid, &iid_latency_device) && impl_from_ID3D12Device9(iface)->latency.semaphore)
+    {
+        ID3D12Device9_AddRef(iface);
+        *object = &impl_from_ID3D12Device9(iface)->latency;
         return S_OK;
     }
 
@@ -4237,6 +4518,9 @@ static ULONG STDMETHODCALLTYPE d3d12_device_Release(ID3D12Device9 *iface)
 
         vkd3d_checkpoint_ops_cleanup(device);
         vkd3d_mutex_destroy(&device->fences_mutex);
+        if (device->latency.semaphore)
+            VK_CALL(vkDestroySemaphore(device->vk_device, device->latency.semaphore, NULL));
+        vkd3d_mutex_destroy(&device->latency.mutex);
         vkd3d_mutex_destroy(&device->blocked_queues_mutex);
 
         for (i = 0; i < device->transfer_pool_count; ++i)
@@ -7078,6 +7362,9 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
     HRESULT hr;
 
     device->ID3D12Device9_iface.lpVtbl = &d3d12_device_vtbl;
+    memset(&device->latency, 0, sizeof(device->latency));
+    memset(device->latency_queues, 0, sizeof(device->latency_queues));
+    device->latency_compute_queue = NULL;
     device->ID3D12DeviceExt2_iface.lpVtbl = &d3d12_device_ext_vtbl;
     device->cuda_interop_mode = vkd3d_get_cuda_interop_mode();
     device->refcount = 1;
@@ -7152,6 +7439,15 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
     device->blocked_queue_count = 0;
     vkd3d_mutex_init(&device->blocked_queues_mutex);
     vkd3d_mutex_init(&device->fences_mutex);
+    vkd3d_mutex_init(&device->latency.mutex);
+    device->latency.vtbl = &latency_vtbl;
+    if (device->vk_info.NV_low_latency2 && device->vk_procs.vkLatencySleepNV
+            && device->vk_procs.vkSetLatencySleepModeNV && device->vk_procs.vkSetLatencyMarkerNV
+            && device->vk_procs.vkGetLatencyTimingsNV && device->vk_procs.vkWaitSemaphoresKHR)
+    {
+        if (vkd3d_create_timeline_semaphore(device, 0, &device->latency.semaphore) < 0)
+            device->latency.semaphore = VK_NULL_HANDLE;
+    }
     list_init(&device->fences);
 
     device->transfer_pool = NULL;

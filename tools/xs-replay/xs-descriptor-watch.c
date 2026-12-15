@@ -476,6 +476,7 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
     const bool holes = !strcmp(mode, "--upload-fullscan-batch-holes");
     const bool wide = !strcmp(mode, "--upload-fullscan-batch-wide");
     const bool physical = !strcmp(mode, "--upload-fullscan-physical");
+    const bool rearm = !strcmp(mode, "--upload-fullscan-rearm");
     const UINT count = wide || physical ? 5 : tail ? MAX_BUFFERS : 16;
     const UINT span = wide || physical ? 6 * 1024 * 1024 : tail ? 768 * 1024 : 1536 * 1024;
     const UINT bytes = count * span;
@@ -528,15 +529,35 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
         }
         EXPECT(retry < 128 && !epoch.sequence);
     }
+    if (rearm)
+    {
+        /* Start with an uncommitted reservation ending in a missing
+         * allocation. Complete the reservation before the first submit.
+         * Commit both parts only after the GPU seed. */
+        pool = VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_TOP_DOWN, PAGE_READWRITE);
+        EXPECT(pool && VirtualFree(pool, 0, MEM_RELEASE));
+        for (i = 0; i < count; ++i)
+        {
+            data[i] = pool + i * span;
+            EXPECT(VirtualAlloc(data[i], span - 65536, MEM_RESERVE | MEM_WRITE_WATCH,
+                    PAGE_READWRITE) == data[i]);
+        }
+    }
     desc.Width = span;
     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     for (i = 0; i < count; ++i)
     {
         if (physical) data[i] = pool + i * span;
-        else EXPECT((data[i] = VirtualAlloc(NULL, span, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+        else if (!rearm) EXPECT((data[i] = VirtualAlloc(NULL, span, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
         CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)data[i], &desc, D3D12_RESOURCE_STATE_COMMON,
                 NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&placed[i]));
         if (!physical) EXPECT(!placed[i]->uav_watch_active);
+        if (rearm)
+        {
+            BYTE *tail = data[i] + span - 65536;
+
+            EXPECT(VirtualAlloc(tail, 65536, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) == tail);
+        }
         barrier.Transition.pResource = placed[i]->host_res;
         barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
         barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -555,6 +576,15 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
     CHECK(METHOD(list, 9, close_fn)(list));
 
     CHECK(ID3D12Resource_Map(result, 0, NULL, (void **)&actual));
+    if (rearm)
+        for (i = 0; i < count; ++i)
+        {
+            BYTE *tail = data[i] + span - 65536;
+
+            EXPECT(!placed[i]->uav_watch_active);
+            EXPECT(VirtualAlloc(data[i], span - 65536, MEM_COMMIT, PAGE_READWRITE) == data[i]);
+            EXPECT(VirtualAlloc(tail, 65536, MEM_COMMIT, PAGE_READWRITE) == tail);
+        }
     if (holes)
         for (i = 0; i < count; ++i)
             EXPECT(VirtualProtect(data[i] + span / 2, PAGE, PAGE_NOACCESS, &old_protection));
@@ -696,6 +726,14 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
             }
             CHECK(METHOD(queue, 32, present_fn)(queue, 0, NULL, NULL));
         }
+        if (rearm && pass == 1)
+            for (i = 0; i < count; ++i)
+            {
+                memset(data[i] + span - RUN, 0xc6, RUN);
+                memset(expected + (i + 1) * span - RUN, 0xc6, RUN);
+                EXPECT(!ResetWriteWatch(data[i], span - 65536));
+                EXPECT(!ResetWriteWatch(data[i] + span - 65536, 65536));
+            }
         QueryPerformanceCounter(&before);
         METHOD(queue, 10, submit_fn)(queue, 1, (void **)&list);
         QueryPerformanceCounter(&after);
@@ -704,6 +742,8 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
         CHECK(ID3D12Fence_SetEventOnCompletion(fence, pass + 1, done));
         EXPECT(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
         EXPECT(!memcmp(actual, expected, bytes));
+        if (rearm)
+            for (i = 0; i < count; ++i) EXPECT(placed[i]->uav_watch_active);
         if (physical)
         {
             UINT j;
@@ -722,13 +762,15 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
         EXPECT(info.Protect & PAGE_GUARD);
     }
     printf("%u %s buffers matched fenced readback, %.3f ms/submit\n",
-            count, physical ? "physical" : "fallback", 1000.0 * ticks / frequency.QuadPart / (PASSES - WARMUP));
+            count, physical ? "physical" : rearm ? "rearmed" : "fallback",
+            1000.0 * ticks / frequency.QuadPart / (PASSES - WARMUP));
     ID3D12Resource_Unmap(result, 0, NULL);
     ID3D12Resource_Release(result);
     ID3D12Resource_Release(seed);
     for (i = 0; i < count; ++i)
     {
         IUnknown_Release((IUnknown *)placed[i]);
+        if (rearm) EXPECT(VirtualFree(data[i] + span - 65536, 0, MEM_RELEASE));
         if (!physical) EXPECT(VirtualFree(data[i], 0, MEM_RELEASE));
     }
     if (physical)
@@ -1870,7 +1912,7 @@ int main(int argc, char **argv)
     const bool full_scan_batch = argc == 2 && (!strcmp(argv[1], "--upload-fullscan-batch")
             || !strcmp(argv[1], "--upload-fullscan-batch-holes")
             || !strcmp(argv[1], "--upload-fullscan-batch-wide")
-            || !strcmp(argv[1], "--upload-fullscan-physical")
+            || !strcmp(argv[1], "--upload-fullscan-physical") || !strcmp(argv[1], "--upload-fullscan-rearm")
             || !strcmp(argv[1], "--upload-fullscan-batch-tail"));
     const bool upload = argc == 2 && (!strcmp(argv[1], "--upload-fragments") || !strcmp(argv[1], "--upload-contiguous")
             || !strcmp(argv[1], "--upload-fragments-large")

@@ -351,6 +351,65 @@ static int stage_layout(void)
     return 0;
 }
 
+static int scan_layout(void)
+{
+    graphics_call call = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
+    struct gameos_watch_sliced_range ranges[6];
+    struct
+    {
+        struct gameos_read_epoch epochs[ARRAYSIZE(ranges)];
+        struct gameos_watch_slice slices[4];
+    } result;
+    MEMORY_BASIC_INFORMATION mbi;
+    UINT_PTR base;
+    BYTE *data;
+    DWORD old;
+    UINT32 i;
+
+    EXPECT(call && (data = VirtualAlloc(NULL, 3 * READ_REGION, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    base = (((UINT_PTR)data + READ_REGION - 1) & ~(UINT_PTR)(READ_REGION - 1)) + READ_REGION - 3 * PAGE;
+    EXPECT(VirtualProtect((void *)(base + PAGE), PAGE, PAGE_READWRITE | PAGE_GUARD, &old));
+    EXPECT(VirtualFree((void *)(base + 3 * PAGE), PAGE, MEM_DECOMMIT));
+    EXPECT(VirtualProtect((void *)(base + 5 * PAGE), PAGE, PAGE_NOACCESS, &old));
+    ranges[0] = (struct gameos_watch_sliced_range){base + 29, 6 * PAGE - 41};
+    ranges[1] = (struct gameos_watch_sliced_range){base + PAGE + 3, 42};
+    ranges[2] = (struct gameos_watch_sliced_range){base + 4 * PAGE + 7, 1};
+    ranges[3] = (struct gameos_watch_sliced_range){base, READ_REGION + 1};
+    ranges[4] = (struct gameos_watch_sliced_range){~(UINT64)0 - 4, 9};
+    ranges[5] = (struct gameos_watch_sliced_range){base, 0};
+
+    EXPECT(call(GAMEOS_QUERY_SCAN_SLICES, ranges, sizeof(ranges) - 1, &result, sizeof(result)) == STATUS_INVALID_PARAMETER);
+    EXPECT(call(GAMEOS_QUERY_SCAN_SLICES, ranges, sizeof(ranges), &result, sizeof(result.epochs) - 1)
+            == STATUS_INVALID_PARAMETER);
+    EXPECT(call(GAMEOS_QUERY_SCAN_SLICES, ranges, sizeof(ranges), &result, sizeof(result) - 1) == STATUS_INVALID_PARAMETER);
+    /* A short result must not publish the prefix of a fragmented range.
+     * Its unused slots are available to later ranges in the same query. */
+    memset(&result, 0xff, sizeof(result));
+    EXPECT(!call(GAMEOS_QUERY_SCAN_SLICES, ranges, sizeof(ranges), &result,
+            sizeof(result.epochs) + 2 * sizeof(result.slices[0])));
+    EXPECT(ranges[0].count == ~0u && !result.epochs[0].sequence);
+    EXPECT(!ranges[1].count && result.epochs[1].sequence);
+    EXPECT(!ranges[2].first && ranges[2].count == 1 && result.epochs[2].sequence);
+    for (i = 3; i < ARRAYSIZE(ranges); ++i) EXPECT(ranges[i].count == ~0u && !result.epochs[i].sequence);
+
+    EXPECT(!call(GAMEOS_QUERY_SCAN_SLICES, ranges, sizeof(ranges), &result, sizeof(result)));
+    EXPECT(!ranges[0].first && ranges[0].count == 3 && result.epochs[0].sequence);
+    EXPECT(!ranges[1].count && ranges[2].first == 3 && ranges[2].count == 1);
+    for (i = 0; i < 3; ++i)
+    {
+        EXPECT(result.slices[i].start == base + 2 * i * PAGE && result.slices[i].end == base + (2 * i + 1) * PAGE);
+        EXPECT(result.slices[i].allocation_base == (UINT_PTR)data);
+    }
+    EXPECT(VirtualQuery((void *)(base + PAGE), &mbi, sizeof(mbi)) == sizeof(mbi) && (mbi.Protect & PAGE_GUARD));
+    EXPECT(read_epoch(&result.epochs[0]) == result.epochs[0].sequence);
+    EXPECT(VirtualAlloc((void *)(base + 3 * PAGE), PAGE, MEM_COMMIT, PAGE_READWRITE));
+    EXPECT(read_epoch(&result.epochs[0]) != result.epochs[0].sequence);
+    EXPECT(!call(GAMEOS_QUERY_SCAN_SLICES, ranges, sizeof(ranges), &result, sizeof(result)));
+    EXPECT(ranges[0].count == 2 && result.slices[1].start == base + 2 * PAGE && result.slices[1].end == base + 5 * PAGE);
+    EXPECT(VirtualFree(data, 0, MEM_RELEASE));
+    return 0;
+}
+
 static int read_layout_batch(void)
 {
     graphics_call call = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall");
@@ -1815,6 +1874,7 @@ int main(int argc, char **argv)
 
     if (argc == 2 && !strcmp(argv[1], "--read-layout")) return read_layout();
     if (argc == 2 && !strcmp(argv[1], "--stage-layout")) return stage_layout();
+    if (argc == 2 && !strcmp(argv[1], "--scan-layout")) return scan_layout();
     if (argc == 2 && !strcmp(argv[1], "--read-layout-batch")) return read_layout_batch();
     if (argc == 2 && !strcmp(argv[1], "--read-layout-batch-timing")) return read_layout_batch_timing();
     if (argc == 2 && !strcmp(argv[1], "--read-layout-pair")) return read_layout_pair(false);

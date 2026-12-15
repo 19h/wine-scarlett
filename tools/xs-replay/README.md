@@ -899,6 +899,19 @@ has seeded their contents, both reservations become readable. The test
 clears the dirty bits before the retry and checks the full fenced readback
 after the initial comparison and subsequent ordinary writes.
 
+Run `xs-native-srv-parity --scan-layout` to check bounded scan results on
+ordinary memory, including empty and partial results, guards, decommit,
+recommit and layout invalidation across a 2 MiB boundary. A short slice
+array must leave the entire affected range unproved and return its slots
+to the batch.
+
+Run `xs-descriptor-watch --upload-fullscan-split` to exercise the scan
+through adjacent reservations. It resets write watch and notifies a
+single word before repeated submissions, changes data in both reservations
+and checks every byte after the GPU fence. A guarded page must stay
+guarded, and a neighboring inaccessible page becomes writable and then
+inaccessible again.
+
 Run `xs-descriptor-watch --upload-fullscan-physical` with
 `XS_COALESCE_MS=0` and `XS_NO_UAV_WW` unset to exercise the same size
 buffers with two aliases of native 64 KiB physical pages. The fixture

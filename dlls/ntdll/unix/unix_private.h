@@ -805,6 +805,8 @@ extern NTSTATUS gameos_prime_watch_spans( const struct gameos_watch_interval *iv
 extern NTSTATUS gameos_collect_write_watch( struct gameos_watch_batch *batch, BOOL physical, BOOL probe_writes );
 extern NTSTATUS gameos_query_watch_allocations( struct gameos_watch_range *ranges, ULONG count, ULONG query,
         struct gameos_private_watch_epoch *epochs );
+extern NTSTATUS gameos_query_scan_slices( struct gameos_watch_sliced_range *ranges, ULONG count,
+        struct gameos_read_epoch *epochs, struct gameos_watch_slice *slices, ULONG capacity );
 extern NTSTATUS gameos_query_watch_slices( struct gameos_watch_sliced_range *ranges, ULONG count,
         struct gameos_watch_slice *slices, ULONG capacity, struct gameos_watch_plan *plan,
         const struct gameos_watch_span *spans, ULONG span_count );

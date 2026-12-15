@@ -476,7 +476,8 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
     const bool holes = !strcmp(mode, "--upload-fullscan-batch-holes");
     const bool wide = !strcmp(mode, "--upload-fullscan-batch-wide");
     const bool physical = !strcmp(mode, "--upload-fullscan-physical");
-    const bool rearm = !strcmp(mode, "--upload-fullscan-rearm");
+    const bool split = !strcmp(mode, "--upload-fullscan-split");
+    const bool rearm = split || !strcmp(mode, "--upload-fullscan-rearm");
     const UINT count = wide || physical ? 5 : tail ? MAX_BUFFERS : 16;
     const UINT span = wide || physical ? 6 * 1024 * 1024 : tail ? 768 * 1024 : 1536 * 1024;
     const UINT bytes = count * span;
@@ -584,6 +585,11 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
             EXPECT(!placed[i]->uav_watch_active);
             EXPECT(VirtualAlloc(data[i], span - 65536, MEM_COMMIT, PAGE_READWRITE) == data[i]);
             EXPECT(VirtualAlloc(tail, 65536, MEM_COMMIT, PAGE_READWRITE) == tail);
+            if (split)
+            {
+                EXPECT(VirtualProtect(tail - PAGE, PAGE, PAGE_READWRITE | PAGE_GUARD, &old_protection));
+                EXPECT(VirtualProtect(tail + PAGE, PAGE, PAGE_NOACCESS, &old_protection));
+            }
         }
     if (holes)
         for (i = 0; i < count; ++i)
@@ -688,6 +694,7 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
             UINT offset = ((i * 17 + pass * 13) % (span / PAGE)) * PAGE + PAGE - RUN;
 
             if (wide && offset >= span - 48 * PAGE) offset -= 48 * PAGE;
+            if (split && offset >= span - 65536 - PAGE) offset -= 65536 + PAGE;
             if (holes && offset / PAGE == span / (2 * PAGE)) offset += PAGE;
             memset(data[i] + offset, pass, RUN);
             memset(expected + i * span + offset, pass, RUN);
@@ -726,7 +733,25 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
             }
             CHECK(METHOD(queue, 32, present_fn)(queue, 0, NULL, NULL));
         }
-        if (rearm && pass == 1)
+        if (split)
+        {
+            /* The notification names one word. Both pieces can be written
+             * independently before the ordinary write watch is reset. */
+            for (i = 0; i < count; ++i)
+            {
+                UINT64 notice[] = {(UINT_PTR)data[i], sizeof(UINT32), 0};
+                UINT offset = span - 65536;
+
+                if (pass == 7) EXPECT(VirtualProtect(data[i] + offset + PAGE, PAGE, PAGE_READWRITE, &old_protection));
+                if (pass == 15) EXPECT(VirtualProtect(data[i] + offset + PAGE, PAGE, PAGE_NOACCESS, &old_protection));
+                if (pass >= 7 && pass < 15) offset += PAGE;
+                memset(data[i] + offset, pass, RUN);
+                memset(expected + i * span + offset, pass, RUN);
+                if (pass > 1) EXPECT(!call(GAMEOS_NOTIFY_STORAGE_WRITE, notice, sizeof(notice), NULL, 0));
+            }
+            if (pass > 1) CHECK(METHOD(queue, 32, present_fn)(queue, 0, NULL, NULL));
+        }
+        if (rearm && (pass == 1 || split))
             for (i = 0; i < count; ++i)
             {
                 memset(data[i] + span - RUN, 0xc6, RUN);
@@ -744,6 +769,13 @@ static int fullscan_batch_parity(HMODULE dll, struct xs_device *device, struct x
         EXPECT(!memcmp(actual, expected, bytes));
         if (rearm)
             for (i = 0; i < count; ++i) EXPECT(placed[i]->uav_watch_active);
+        if (split)
+            for (i = 0; i < count; ++i)
+            {
+                MEMORY_BASIC_INFORMATION info;
+                EXPECT(VirtualQuery(data[i] + span - 65536 - PAGE, &info, sizeof(info)) == sizeof(info));
+                EXPECT(info.Protect & PAGE_GUARD);
+            }
         if (physical)
         {
             UINT j;
@@ -1913,6 +1945,7 @@ int main(int argc, char **argv)
             || !strcmp(argv[1], "--upload-fullscan-batch-holes")
             || !strcmp(argv[1], "--upload-fullscan-batch-wide")
             || !strcmp(argv[1], "--upload-fullscan-physical") || !strcmp(argv[1], "--upload-fullscan-rearm")
+            || !strcmp(argv[1], "--upload-fullscan-split")
             || !strcmp(argv[1], "--upload-fullscan-batch-tail"));
     const bool upload = argc == 2 && (!strcmp(argv[1], "--upload-fragments") || !strcmp(argv[1], "--upload-contiguous")
             || !strcmp(argv[1], "--upload-fragments-large")

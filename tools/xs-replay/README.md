@@ -893,6 +893,12 @@ and leaves 24 inaccessible pages in one buffer and a guard page in another.
 Each of 26 fenced readbacks checks every byte, including the GPU seed between
 changed cache lines. Repeat with `XS_WATCH_PARALLEL=0` for the serial path.
 
+Run `xs-descriptor-watch --upload-fullscan-rearm` with write watch enabled.
+It creates sixteen large views with an initially absent tail. Once the GPU
+has seeded their contents, both reservations become readable. The test
+clears the dirty bits before the retry and checks the full fenced readback
+after the initial comparison and subsequent ordinary writes.
+
 Run `xs-descriptor-watch --upload-fullscan-physical` with
 `XS_COALESCE_MS=0` and `XS_NO_UAV_WW` unset to exercise the same size
 buffers with two aliases of native 64 KiB physical pages. The fixture

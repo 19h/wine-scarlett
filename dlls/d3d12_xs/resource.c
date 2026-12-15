@@ -7576,6 +7576,23 @@ static void xs_uav_flush_full_scan_batch(struct xs_uav_full_scan_batch *batch, s
     batch->bytes = 0;
 }
 
+/* A newly armed watch only covers future writes. Compare the current
+ * contents just as for a new backing, before any overlapping watch can
+ * reset its dirty bits. The batch joins before the ordinary page query. */
+static void xs_uav_request_full_scan(struct xs_uav_full_scan_batch *batch, struct xs_device *dev,
+        struct xs_upload_recording *upload, struct xs_resource *res, bool *dirty, bool *gpu_work, bool verify)
+{
+    if (!batch->compare || res->desc.Width < (256u << 10) || (verify && res->uav_watch_active))
+    {
+        xs_uav_full_scan_buf(dev, upload, res, dirty, gpu_work);
+        return;
+    }
+    if (batch->count == ARRAY_SIZE(batch->jobs))
+        xs_uav_flush_full_scan_batch(batch, dev, upload, gpu_work);
+    batch->jobs[batch->count++] = (struct xs_uav_full_scan_job){.res = res, .dirty = dirty};
+    batch->bytes += res->desc.Width;
+}
+
 #if defined(__x86_64__) && !defined(__arm64ec__)
 static inline void xs_ww_append_run(struct xs_ww_diff_worker *w, UINT32 run_first,
         UINT64 rstart, UINT64 rsize, UINT32 slice_snap)
@@ -10072,14 +10089,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
             struct xs_resource *res = bufs[index];
 
             res->uav_watch_initial = false;
-            if (full_scans.compare && res->desc.Width >= (256u << 10))
-            {
-                if (full_scans.count == ARRAY_SIZE(full_scans.jobs))
-                    xs_uav_flush_full_scan_batch(&full_scans, dev, upload, &gpu_work);
-                full_scans.jobs[full_scans.count++] = (struct xs_uav_full_scan_job){.res = res, .dirty = &dirty_flags[index]};
-                full_scans.bytes += res->desc.Width;
-            }
-            else xs_uav_full_scan_buf(dev, upload, res, &dirty_flags[index], &gpu_work);
+            xs_uav_request_full_scan(&full_scans, dev, upload, res, &dirty_flags[index], &gpu_work, verify_frame);
             if (!watch_plan->prepared) break;
         }
         xs_uav_flush_full_scan_batch(&full_scans, dev, upload, &gpu_work);
@@ -10184,14 +10194,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                 res->uav_watch_retry = res->uav_watch_active ? 0 : 1;
             }
             res->uav_watch_initial = false;
-            if (!res->uav_watch_active && full_scans.compare && res->desc.Width >= (256u << 10))
-            {
-                if (full_scans.count == ARRAY_SIZE(full_scans.jobs))
-                    xs_uav_flush_full_scan_batch(&full_scans, dev, upload, &gpu_work);
-                full_scans.jobs[full_scans.count++] = (struct xs_uav_full_scan_job){.res = res, .dirty = &dirty_flags[i]};
-                full_scans.bytes += res->desc.Width;
-            }
-            else xs_uav_full_scan_buf(dev, upload, res, &dirty_flags[i], &gpu_work);
+            xs_uav_request_full_scan(&full_scans, dev, upload, res, &dirty_flags[i], &gpu_work, verify_frame);
             if (use_prepared && res->uav_watch_active) xs_recheck_watch_group(watch_plan, i);
         }
         else
@@ -10201,14 +10204,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
             if (res->uav_watch_initial || verify_frame)
             {
                 res->uav_watch_initial = false;
-                if (!verify_frame && full_scans.compare && res->desc.Width >= (256u << 10))
-                {
-                    if (full_scans.count == ARRAY_SIZE(full_scans.jobs))
-                        xs_uav_flush_full_scan_batch(&full_scans, dev, upload, &gpu_work);
-                    full_scans.jobs[full_scans.count++] = (struct xs_uav_full_scan_job){.res = res, .dirty = &dirty_flags[i]};
-                    full_scans.bytes += res->desc.Width;
-                }
-                else xs_uav_full_scan_buf(dev, upload, res, &dirty_flags[i], &gpu_work);
+                xs_uav_request_full_scan(&full_scans, dev, upload, res, &dirty_flags[i], &gpu_work, verify_frame);
             }
             if (layout_range && layout_range->count != ~0u)
             {

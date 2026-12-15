@@ -4710,7 +4710,7 @@ static void xs_mark_remapped_resource(struct xs_device *dev, struct xs_resource 
     if (res->is_raw_placed)
     {
         if (res->sparse) return;
-        if (__atomic_load_n(&res->raw_zero_sweeps, __ATOMIC_ACQUIRE))
+        if (__atomic_load_n(&res->raw_idle, __ATOMIC_ACQUIRE))
         {
             /* Dead/unnamed raw copy: defer dirtying until/unless a view resurrects it. */
             __atomic_store_n(&res->raw_deferred_remap, true, __ATOMIC_RELEASE);
@@ -4903,7 +4903,7 @@ static void xs_mark_stream_dirty_resource_locked(struct xs_device *dev, struct x
         }
         else if (res->is_raw_placed)
         {
-            if (__atomic_load_n(&res->raw_zero_sweeps, __ATOMIC_ACQUIRE))
+            if (__atomic_load_n(&res->raw_idle, __ATOMIC_ACQUIRE))
             {
                 __atomic_store_n(&res->raw_deferred_dirty, true, __ATOMIC_RELEASE);
                 return;
@@ -4924,7 +4924,7 @@ static void xs_mark_stream_dirty_resource_locked(struct xs_device *dev, struct x
         return;
     }
     if (kind == GAMEOS_TEX_EVENT_UNMAP || xs_tex_is_gpu_owned(res)) return;
-    if (res->is_raw_placed && __atomic_load_n(&res->raw_zero_sweeps, __ATOMIC_ACQUIRE))
+    if (res->is_raw_placed && __atomic_load_n(&res->raw_idle, __ATOMIC_ACQUIRE))
     {
         /* Dead/unnamed raw copy: skip dirty enqueue unless a new view resurrects it. */
         __atomic_store_n(&res->raw_deferred_dirty, true, __ATOMIC_RELEASE);
@@ -6117,7 +6117,7 @@ static UINT32 xs_device_collect_dirty_placed_resources_inner(struct xs_device *d
         {
             struct xs_resource *res = dev->raw_placed_res[(rstart + i) % rn];
             if (!res || res->sparse || res->collect_gen == gen
-                    || __atomic_load_n(&res->raw_zero_sweeps, __ATOMIC_ACQUIRE)) continue;
+                    || __atomic_load_n(&res->raw_idle, __ATOMIC_ACQUIRE)) continue;
             if (!xs_collect_add_locked(&check, &n_cand, cand_cap, res, false, gen))
                 xs_check_dirty_placed_tex_locked(res, now_ms, false, true, out_texs, &n_dirty, cap);
         }
@@ -13432,17 +13432,17 @@ enum xs_sweep_verdict
 };
 
 /* What a sweep makes of one copy. m: its row of the table, with cand as noted before the scan. refs and
- * zero_sweeps: the reference count and raw_zero_sweeps of the copy now, under dev->lock. idle_ms: time since it
+ * unnamed: the reference count and whether the copy is still unnamed under dev->lock. idle_ms: time since it
  * was made or asked for.
- * Asking for a copy (xs_raw_ref_locked) clears raw_zero_sweeps. So "noted before the scan and still set" says that
+ * Asking for a copy (xs_raw_ref_locked) clears raw_idle. So "noted before the scan and still set" says that
  * nobody has asked since the sweep before, and with the single reference of the cache that no view of the copy is
  * being created: every entry that names it was there for the scan to see. */
-static enum xs_sweep_verdict xs_sweep_judge(const struct xs_sweep_mark *m, LONG refs, UINT8 zero_sweeps,
+static enum xs_sweep_verdict xs_sweep_judge(const struct xs_sweep_mark *m, LONG refs, bool unnamed,
         ULONGLONG idle_ms)
 {
     if (m->n[XS_RAW_AT_STATIC] || m->n[XS_RAW_AT_RING] || m->n[XS_RAW_AT_DETACHED])
         return XS_SWEEP_NAMED;
-    if (refs != 1 || (m->cand && !zero_sweeps))
+    if (refs != 1 || (m->cand && !unnamed))
         return XS_SWEEP_BUSY;
     if (!m->cand)
         return XS_SWEEP_FIRST;
@@ -13454,7 +13454,7 @@ static enum xs_sweep_verdict xs_sweep_judge(const struct xs_sweep_mark *m, LONG 
 static void xs_raw_touch_locked(struct xs_device *dev, struct xs_resource *r, ULONGLONG now_ms)
 {
     __atomic_store_n(&r->raw_touch_ms, now_ms, __ATOMIC_RELAXED);
-    if (!r->raw_zero_sweeps) return;
+    if (!r->raw_idle) return;
     if (__atomic_exchange_n(&r->raw_deferred_remap, false, __ATOMIC_ACQ_REL))
     {
         __atomic_store_n(&r->raw_deferred_dirty, false, __ATOMIC_RELEASE);
@@ -13470,7 +13470,7 @@ static void xs_raw_touch_locked(struct xs_device *dev, struct xs_resource *r, UL
         r->last_scan_ms = 0;
         xs_raw_enqueue_dirty_locked(dev, r);
     }
-    __atomic_store_n(&r->raw_zero_sweeps, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&r->raw_idle, XS_RAW_ACTIVE, __ATOMIC_RELEASE);
 }
 
 /* A shared raw_va_lock lookup (dev == NULL) only accepts active copies.
@@ -13726,6 +13726,18 @@ static enum xs_raw_at xs_sweep_named_at(const struct xs_sweep_mark *mark)
     return XS_RAW_AT_COUNT;
 }
 
+/* Detached descriptors are CPU copies. They keep the image alive so that it
+ * can be copied into a real heap later. Static and mapped ring slots can
+ * independently name the same image, including while a detached copy exists. */
+static bool xs_sweep_detached_only(const struct xs_sweep_mark *mark)
+{
+    const struct xs_resource *r = mark->res;
+
+    return mark->n[XS_RAW_AT_DETACHED] && !mark->n[XS_RAW_AT_STATIC] && !mark->n[XS_RAW_AT_RING]
+            && !r->sparse && r->is_tiled && !r->uav_depth_twin && !r->uav_stencil_twin
+            && !xs_tex_is_gpu_owned(r);
+}
+
 static void xs_free_raw_sweep(struct xs_raw_sweep *sweep)
 {
     if (!sweep) return;
@@ -13851,7 +13863,7 @@ static struct xs_raw_sweep *xs_collect_raw_sweep(struct xs_device *dev)
             if (!r) continue;
             m = xs_sweep_slot(sweep->tab, mask, r);
             m->res = r;
-            m->cand = __atomic_load_n(&r->raw_zero_sweeps, __ATOMIC_ACQUIRE) != 0;
+            m->cand = __atomic_load_n(&r->raw_idle, __ATOMIC_ACQUIRE) == XS_RAW_UNNAMED;
             m->use_generation = __atomic_load_n(&r->raw_use_generation, __ATOMIC_ACQUIRE);
         }
         HeapFree(GetProcessHeap(), 0, snap);
@@ -13918,7 +13930,8 @@ static struct xs_raw_sweep *xs_collect_raw_sweep(struct xs_device *dev)
 
             if (!r) continue;
             at = xs_sweep_named_at(mark);
-            if (!mark->cand && at != XS_RAW_AT_COUNT)
+            if (!mark->cand && at != XS_RAW_AT_COUNT
+                    && xs_sweep_detached_only(mark) == (__atomic_load_n(&r->raw_idle, __ATOMIC_ACQUIRE) == XS_RAW_DETACHED_ONLY))
             {
                 __atomic_store_n(&r->raw_touch_ms, sweep->now, __ATOMIC_RELAXED);
                 sweep->st.named[at]++;
@@ -13928,7 +13941,7 @@ static struct xs_raw_sweep *xs_collect_raw_sweep(struct xs_device *dev)
                     && !(r->uav_depth_twin || r->uav_stencil_twin
                          || (r->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
                     && ReadAcquire(&r->hdr.m_RefCount) == 1
-                    && __atomic_load_n(&r->raw_zero_sweeps, __ATOMIC_ACQUIRE) != 0
+                    && __atomic_load_n(&r->raw_idle, __ATOMIC_ACQUIRE) == XS_RAW_UNNAMED
                     && __atomic_load_n(&r->raw_use_generation, __ATOMIC_ACQUIRE) == mark->use_generation)
             {
                 ULONGLONG touch_ms = __atomic_load_n(&r->raw_touch_ms, __ATOMIC_RELAXED);
@@ -14048,10 +14061,19 @@ static struct xs_raw_sweep *xs_apply_raw_sweep(struct xs_device *dev, struct xs_
         if (dev->static_upload_snapshot_active && r->static_upload_prev && !r->static_upload_watch) refs = max(refs, 2);
         age = now > r->raw_touch_ms ? now - r->raw_touch_ms : 0;
         adj_idle = age >= eff_idle ? XS_RAW_IDLE_MS : 0;
-        switch (xs_sweep_judge(&tab[i], refs, r->raw_zero_sweeps, adj_idle))
+        switch (xs_sweep_judge(&tab[i], refs, r->raw_idle == XS_RAW_UNNAMED, adj_idle))
         {
         case XS_SWEEP_NAMED:
-            xs_raw_touch_locked(dev, r, now);
+            if (refs == 1 && !r->in_raw_dirty_list && xs_sweep_detached_only(&tab[i]))
+            {
+                /* Skip polling too. Recheck even unannounced CPU writes when a
+                 * descriptor or cache lookup next makes the image reachable. */
+                __atomic_store_n(&r->raw_deferred_dirty, true, __ATOMIC_RELEASE);
+                __atomic_store_n(&r->raw_touch_ms, now, __ATOMIC_RELAXED);
+                __atomic_store_n(&r->raw_idle, XS_RAW_DETACHED_ONLY, __ATOMIC_RELEASE);
+            }
+            else
+                xs_raw_touch_locked(dev, r, now);
             at = xs_sweep_named_at(&tab[i]);
             st->named[at]++;
             st->named_bytes[at] += r->raw_host_bytes;
@@ -14062,7 +14084,7 @@ static struct xs_raw_sweep *xs_apply_raw_sweep(struct xs_device *dev, struct xs_
             break;
         case XS_SWEEP_FIRST:
             /* Start idle grace timer from the first sweep that observes zero descriptor refs. */
-            __atomic_store_n(&r->raw_zero_sweeps, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&r->raw_idle, XS_RAW_UNNAMED, __ATOMIC_RELEASE);
             __atomic_store_n(&r->raw_touch_ms, now, __ATOMIC_RELAXED);
             st->first++;
             break;
@@ -14100,7 +14122,7 @@ static struct xs_raw_sweep *xs_apply_raw_sweep(struct xs_device *dev, struct xs_
         if (r->raw_index >= dev->raw_placed_count || dev->raw_placed_res[r->raw_index] != r
                 || __atomic_load_n(&r->raw_use_generation, __ATOMIC_ACQUIRE) != use_gen
                 || ReadAcquire(&r->hdr.m_RefCount) != 1
-                || !r->raw_zero_sweeps
+                || r->raw_idle != XS_RAW_UNNAMED
                 || (dev->static_upload_snapshot_active && r->static_upload_prev && !r->static_upload_watch))
         {
             st->busy++;
@@ -14874,7 +14896,7 @@ static struct xs_resource *xs_acquire_cached_raw_view(struct xs_device *dev, UIN
                 || ((r->desc.Flags ^ desc->Flags) & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
             continue;
 
-        if (shared && __atomic_load_n(&r->raw_zero_sweeps, __ATOMIC_ACQUIRE))
+        if (shared && __atomic_load_n(&r->raw_idle, __ATOMIC_ACQUIRE))
             return NULL;
         xs_raw_ref_locked(shared ? NULL : dev, r, GetTickCount64());
         InterlockedIncrement(&dev->raw_stat_hit);

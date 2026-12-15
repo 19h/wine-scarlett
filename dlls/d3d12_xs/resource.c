@@ -854,13 +854,59 @@ bool xs_read_epoch_current(const struct gameos_read_epoch *epoch)
 
 /* Cache layout only. Guest data is still read at the ordinary staging and
  * submission points, under their existing fault handling. */
+struct xs_readable_entry
+{
+    struct gameos_read_range range;
+    struct gameos_read_epoch epoch;
+};
+
+static bool xs_readable_match(const struct xs_readable_entry *entry, UINT64 first, UINT64 size)
+{
+    return entry->range.address == first && entry->range.size == size && xs_read_epoch_current(&entry->epoch);
+}
+
+/* Different workers scan neighboring heap pages and stage the same source
+ * ranges. Share NTDLL's layout proof on a local miss. Never wait for another
+ * worker or hold a bucket while entering NTDLL. */
+static bool xs_readable_query(struct xs_readable_entry *entry, UINT64 first, UINT64 size, xs_direct_graphics_call call)
+{
+    enum { cache_bits = 13 };
+    static struct DECLSPEC_ALIGN(64) xs_layout_bucket
+    {
+        SRWLOCK lock;
+        struct xs_readable_entry entry;
+    } shared[1u << cache_bits];
+    struct xs_layout_bucket *bucket = &shared[xs_vai_hash((first >> 12) ^ (size << 8), cache_bits)];
+    bool hit;
+
+    if (TryAcquireSRWLockExclusive(&bucket->lock))
+    {
+        hit = xs_readable_match(&bucket->entry, first, size);
+        if (hit) *entry = bucket->entry;
+        ReleaseSRWLockExclusive(&bucket->lock);
+        if (hit) return true;
+    }
+
+    entry->range = (struct gameos_read_range){first, size, ~0ull};
+    entry->epoch = (struct gameos_read_epoch){0};
+    if (call(GAMEOS_QUERY_STAGE_RANGES, &entry->range, sizeof(entry->range), &entry->epoch, sizeof(entry->epoch))
+            || entry->range.readable > size)
+    {
+        entry->epoch.sequence = 0;
+        return false;
+    }
+
+    if (entry->epoch.sequence && TryAcquireSRWLockExclusive(&bucket->lock))
+    {
+        bucket->entry = *entry;
+        ReleaseSRWLockExclusive(&bucket->lock);
+    }
+    return true;
+}
+
 static UINT64 xs_mirror_readable_bytes_at(const void *ptr, UINT64 size, struct gameos_read_epoch *epoch)
 {
-    static __thread struct xs_readable_entry
-    {
-        struct gameos_read_range range;
-        struct gameos_read_epoch epoch;
-    } cache[64];
+    static __thread struct xs_readable_entry cache[64];
     UINT64 address = (UINT_PTR)ptr, first = address & ~4095ull, end;
     xs_direct_graphics_call call = xs_watch_graphics_call();
     struct xs_readable_entry *entry;
@@ -872,14 +918,8 @@ static UINT64 xs_mirror_readable_bytes_at(const void *ptr, UINT64 size, struct g
 
     end = (address + size + 4095u) & ~4095ull;
     entry = &cache[(first >> 12 ^ end >> 16) % ARRAY_SIZE(cache)];
-    if (entry->range.address != first || entry->range.size != end - first || !xs_read_epoch_current(&entry->epoch))
-    {
-        entry->range = (struct gameos_read_range){first, end - first, ~0ull};
-        entry->epoch = (struct gameos_read_epoch){0};
-        if (call(GAMEOS_QUERY_STAGE_RANGES, &entry->range, sizeof(entry->range), &entry->epoch, sizeof(entry->epoch))
-                || entry->range.readable == ~0ull)
-            return readable_bytes_at(ptr, size);
-    }
+    if (!xs_readable_match(entry, first, end - first) && !xs_readable_query(entry, first, end - first, call))
+        return readable_bytes_at(ptr, size);
     if (epoch) *epoch = entry->epoch;
     limit = first + entry->range.readable;
     return limit > address ? min(limit - address, size) : 0;

@@ -5908,19 +5908,20 @@ static bool xs_texture_check_due(const struct xs_resource *res, ULONGLONG now_ms
     return !res->last_scan_ms || now_ms - res->last_scan_ms >= (res->is_tiled ? 64u : 16u);
 }
 
+enum xs_texture_check_state { XS_CHECK_COLD, XS_CHECK_HOT, XS_CHECK_RETRY };
+
 /* Texture contents are hashed outside dev->lock, on several threads: each candidate holds a reference, and only
  * the collect (serialized by xs_collect_lock) writes the scan state of a placed texture. */
 struct xs_texture_check
 {
     SRWLOCK lock;
     struct xs_resource **cand;
-    bool *hot;
+    BYTE *state;
     UINT32 count, next;
     ULONGLONG now_ms;
     struct xs_dirty_tex_item *out;
     UINT32 n_dirty, cap;
-    struct xs_resource **overflow;
-    UINT32 n_overflow, overflow_cap;
+    bool retry;
 };
 
 static void CALLBACK xs_texture_check_proc(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
@@ -5930,16 +5931,18 @@ static void CALLBACK xs_texture_check_proc(PTP_CALLBACK_INSTANCE instance, void 
     {
         struct xs_dirty_tex_item item;
         struct xs_resource *res;
-        UINT32 n = 0;
+        UINT32 index, n = 0;
         bool hot;
+
         AcquireSRWLockExclusive(&c->lock);
         if (c->next >= c->count)
         {
             ReleaseSRWLockExclusive(&c->lock);
             break;
         }
-        res = c->cand[c->next];
-        hot = c->hot[c->next++];
+        index = c->next++;
+        res = c->cand[index];
+        hot = c->state[index] == XS_CHECK_HOT;
         ReleaseSRWLockExclusive(&c->lock);
         xs_check_dirty_placed_tex_locked(res, c->now_ms, hot, !hot, &item, &n, 1);
         if (!n) continue;
@@ -5949,10 +5952,10 @@ static void CALLBACK xs_texture_check_proc(PTP_CALLBACK_INSTANCE instance, void 
             c->out[c->n_dirty++] = item;
             n = 0;
         }
-        else if (c->overflow && c->n_overflow < c->overflow_cap)
+        else
         {
-            c->overflow[c->n_overflow++] = item.res;
-            n = 0;
+            c->state[index] = XS_CHECK_RETRY;
+            c->retry = true;
         }
         ReleaseSRWLockExclusive(&c->lock);
         if (n) IUnknown_Release((IUnknown *)item.res);
@@ -5964,11 +5967,13 @@ static bool xs_collect_add_locked(struct xs_texture_check *c, UINT32 *n, UINT32 
         bool hot, UINT32 gen)
 {
     if (res->collect_gen == gen) return true;    /* already a candidate of this collection */
+    /* A synchronous check also consumes the candidate. A cold scan later
+     * in this collection must not enqueue the same upload a second time. */
+    res->collect_gen = gen;
     if (*n >= cap) return false;
     if (!xs_try_addref_locked(&res->hdr)) return true;    /* being destroyed */
-    res->collect_gen = gen;
     c->cand[*n] = res;
-    c->hot[(*n)++] = hot;
+    c->state[(*n)++] = hot ? XS_CHECK_HOT : XS_CHECK_COLD;
     return true;
 }
 
@@ -5986,6 +5991,81 @@ static void CALLBACK xs_tex_check_pool_proc(PTP_CALLBACK_INSTANCE instance, void
     struct xs_tex_check_pool_slot *slot = context;
     struct xs_texture_check *chk = __atomic_load_n(&slot->cur, __ATOMIC_ACQUIRE);
     if (chk) xs_texture_check_proc(instance, chk, work);
+}
+
+static UINT32 xs_run_texture_checks(struct xs_device *dev, struct xs_texture_check *check, UINT32 count,
+        UINT64 now_ms, struct xs_dirty_tex_item *out, UINT32 n_dirty, UINT32 cap)
+{
+    struct xs_tex_check_pool_slot *slot = NULL;
+    PTP_WORK work = NULL;
+    UINT32 i, s, helpers;
+
+    if (!count) return n_dirty;
+    helpers = min((count - 1u) / 2u, 7u);
+    InitializeSRWLock(&check->lock);
+    check->count = count;
+    check->now_ms = now_ms;
+    check->out = out;
+    check->n_dirty = n_dirty;
+    check->cap = cap;
+
+    if (helpers)
+    {
+        for (s = 0; s < ARRAY_SIZE(xs_tex_check_pool); ++s)
+        {
+            if (InterlockedCompareExchange(&xs_tex_check_pool[s].in_use, 1, 0) == 0)
+            {
+                slot = &xs_tex_check_pool[s];
+                if (!slot->work)
+                    slot->work = CreateThreadpoolWork(xs_tex_check_pool_proc, slot, NULL);
+                if (slot->work)
+                {
+                    __atomic_store_n(&slot->cur, check, __ATOMIC_RELEASE);
+                    work = slot->work;
+                }
+                else
+                {
+                    InterlockedExchange(&slot->in_use, 0);
+                    slot = NULL;
+                }
+                break;
+            }
+        }
+        if (!work) work = CreateThreadpoolWork(xs_texture_check_proc, check, NULL);
+        if (work)
+            for (i = 0; i < helpers; ++i) SubmitThreadpoolWork(work);
+    }
+    xs_texture_check_proc(NULL, check, NULL);
+    if (work)
+    {
+        WaitForThreadpoolWorkCallbacks(work, FALSE);
+        if (slot)
+        {
+            __atomic_store_n(&slot->cur, NULL, __ATOMIC_RELEASE);
+            InterlockedExchange(&slot->in_use, 0);
+        }
+        else CloseThreadpoolWork(work);
+    }
+    /* More candidates can change than there are output slots. The scan
+     * consumed their stream notifications. Re-arm every unsubmitted image
+     * before giving up its candidate reference, including late raw views. */
+    if (check->retry)
+    {
+        xs_dev_lock_enter(&dev->lock);
+        for (i = 0; i < count; ++i)
+        {
+            struct xs_resource *r = check->cand[i];
+
+            if (check->state[i] != XS_CHECK_RETRY) continue;
+            __atomic_store_n(&r->stream_dirty, true, __ATOMIC_RELEASE);
+            if (r->is_raw_placed && r->raw_index < dev->raw_placed_count
+                    && dev->raw_placed_res[r->raw_index] == r)
+                xs_raw_enqueue_dirty_locked(dev, r);
+        }
+        LeaveCriticalSection(&dev->lock);
+    }
+    for (i = 0; i < count; ++i) IUnknown_Release((IUnknown *)check->cand[i]);
+    return check->n_dirty;
 }
 
 static SRWLOCK xs_collect_lock = SRWLOCK_INIT;
@@ -6045,10 +6125,14 @@ static UINT32 xs_device_collect_dirty_placed_resources_inner(struct xs_device *d
     cold_start = va_n ? (dev->placed_cold_cursor % va_n) : 0;
     if (out_texs)
     {
-        UINT32 want = va_n + 512u + 256u;
-        if ((check.cand = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)want * (sizeof(*check.cand) + 1))))
+        /* Reserve room for the dirty queue we can actually drain, plus the
+         * rotating cold scan. A burst should be checked outside dev->lock. */
+        UINT64 want = (UINT64)va_n + min(dev->raw_dirty_count, cap) + min(dev->raw_placed_count, 256u);
+
+        if (want && want <= UINT32_MAX && want <= ~(SIZE_T)0 / (sizeof(*check.cand) + 1)
+                && (check.cand = HeapAlloc(GetProcessHeap(), 0, want * (sizeof(*check.cand) + 1))))
         {
-            check.hot = (bool *)(check.cand + want);
+            check.state = (BYTE *)(check.cand + want);
             cand_cap = want;
         }
     }
@@ -6126,77 +6210,7 @@ static UINT32 xs_device_collect_dirty_placed_resources_inner(struct xs_device *d
 
     LeaveCriticalSection(&dev->lock);
 
-    if (n_cand)
-    {
-        struct xs_resource *overflow_buf[512];
-        struct xs_tex_check_pool_slot *slot = NULL;
-        PTP_WORK work = NULL;
-        UINT32 helpers = (n_cand >= 2u) ? min((n_cand + 1u) / 2u - 1u, 7u) : 0u, s;
-        InitializeSRWLock(&check.lock);
-        check.count = n_cand;
-        check.now_ms = now_ms;
-        check.out = out_texs;
-        check.n_dirty = n_dirty;
-        check.cap = cap;
-        check.overflow = overflow_buf;
-        check.n_overflow = 0;
-        check.overflow_cap = ARRAY_SIZE(overflow_buf);
-        if (helpers)
-        {
-            for (s = 0; s < ARRAY_SIZE(xs_tex_check_pool); ++s)
-            {
-                if (InterlockedCompareExchange(&xs_tex_check_pool[s].in_use, 1, 0) == 0)
-                {
-                    slot = &xs_tex_check_pool[s];
-                    if (!slot->work)
-                        slot->work = CreateThreadpoolWork(xs_tex_check_pool_proc, slot, NULL);
-                    if (slot->work)
-                    {
-                        __atomic_store_n(&slot->cur, &check, __ATOMIC_RELEASE);
-                        work = slot->work;
-                    }
-                    else
-                    {
-                        InterlockedExchange(&slot->in_use, 0);
-                        slot = NULL;
-                    }
-                    break;
-                }
-            }
-            if (!work) work = CreateThreadpoolWork(xs_texture_check_proc, &check, NULL);
-            if (work)
-                for (i = 0; i < helpers; ++i) SubmitThreadpoolWork(work);
-        }
-        xs_texture_check_proc(NULL, &check, NULL);
-        if (work)
-        {
-            WaitForThreadpoolWorkCallbacks(work, FALSE);
-            if (slot)
-            {
-                __atomic_store_n(&slot->cur, NULL, __ATOMIC_RELEASE);
-                InterlockedExchange(&slot->in_use, 0);
-            }
-            else CloseThreadpoolWork(work);
-        }
-        n_dirty = check.n_dirty;
-        if (check.n_overflow)
-        {
-            xs_dev_lock_enter(&dev->lock);
-            for (i = 0; i < check.n_overflow; ++i)
-            {
-                struct xs_resource *r = overflow_buf[i];
-                if (!r) continue;
-                __atomic_store_n(&r->stream_dirty, true, __ATOMIC_RELEASE);
-                if (r->is_raw_placed && r->raw_index < dev->raw_placed_count
-                        && dev->raw_placed_res[r->raw_index] == r)
-                    xs_raw_enqueue_dirty_locked(dev, r);
-            }
-            LeaveCriticalSection(&dev->lock);
-            for (i = 0; i < check.n_overflow; ++i)
-                if (overflow_buf[i]) IUnknown_Release((IUnknown *)overflow_buf[i]);
-        }
-        for (i = 0; i < n_cand; ++i) IUnknown_Release((IUnknown *)check.cand[i]);
-    }
+    n_dirty = xs_run_texture_checks(dev, &check, n_cand, now_ms, out_texs, n_dirty, cap);
     if (check.cand) HeapFree(GetProcessHeap(), 0, check.cand);
     return n_dirty;
 }
@@ -6211,7 +6225,7 @@ UINT32 xs_device_collect_raw_dirty_textures(struct xs_device *dev,
     UINT32 i, n_dirty = start, n_cand = 0, cand_cap = 0, gen;
 
     struct xs_resource *stack_cand[128];
-    bool stack_hot[128];
+    BYTE stack_state[128];
     bool heap_cand = false;
 
     if (!dev || !out_texs || start >= cap
@@ -6234,12 +6248,12 @@ UINT32 xs_device_collect_raw_dirty_textures(struct xs_device *dev,
         if (limit <= ARRAY_SIZE(stack_cand))
         {
             check.cand = stack_cand;
-            check.hot = stack_hot;
+            check.state = stack_state;
             cand_cap = limit;
         }
         else if ((check.cand = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)limit * (sizeof(*check.cand) + 1))))
         {
-            check.hot = (bool *)(check.cand + limit);
+            check.state = (BYTE *)(check.cand + limit);
             cand_cap = limit;
             heap_cand = true;
         }
@@ -6260,77 +6274,7 @@ UINT32 xs_device_collect_raw_dirty_textures(struct xs_device *dev,
     }
     LeaveCriticalSection(&dev->lock);
 
-    if (n_cand)
-    {
-        struct xs_resource *overflow_buf[512];
-        struct xs_tex_check_pool_slot *slot = NULL;
-        PTP_WORK work = NULL;
-        UINT32 helpers = (n_cand >= 2u) ? min((n_cand + 1u) / 2u - 1u, 7u) : 0u, s;
-        InitializeSRWLock(&check.lock);
-        check.count = n_cand;
-        check.now_ms = now_ms;
-        check.out = out_texs;
-        check.n_dirty = n_dirty;
-        check.cap = cap;
-        check.overflow = overflow_buf;
-        check.n_overflow = 0;
-        check.overflow_cap = ARRAY_SIZE(overflow_buf);
-        if (helpers)
-        {
-            for (s = 0; s < ARRAY_SIZE(xs_tex_check_pool); ++s)
-            {
-                if (InterlockedCompareExchange(&xs_tex_check_pool[s].in_use, 1, 0) == 0)
-                {
-                    slot = &xs_tex_check_pool[s];
-                    if (!slot->work)
-                        slot->work = CreateThreadpoolWork(xs_tex_check_pool_proc, slot, NULL);
-                    if (slot->work)
-                    {
-                        __atomic_store_n(&slot->cur, &check, __ATOMIC_RELEASE);
-                        work = slot->work;
-                    }
-                    else
-                    {
-                        InterlockedExchange(&slot->in_use, 0);
-                        slot = NULL;
-                    }
-                    break;
-                }
-            }
-            if (!work) work = CreateThreadpoolWork(xs_texture_check_proc, &check, NULL);
-            if (work)
-                for (i = 0; i < helpers; ++i) SubmitThreadpoolWork(work);
-        }
-        xs_texture_check_proc(NULL, &check, NULL);
-        if (work)
-        {
-            WaitForThreadpoolWorkCallbacks(work, FALSE);
-            if (slot)
-            {
-                __atomic_store_n(&slot->cur, NULL, __ATOMIC_RELEASE);
-                InterlockedExchange(&slot->in_use, 0);
-            }
-            else CloseThreadpoolWork(work);
-        }
-        n_dirty = check.n_dirty;
-        if (check.n_overflow)
-        {
-            xs_dev_lock_enter(&dev->lock);
-            for (i = 0; i < check.n_overflow; ++i)
-            {
-                struct xs_resource *r = overflow_buf[i];
-                if (!r) continue;
-                __atomic_store_n(&r->stream_dirty, true, __ATOMIC_RELEASE);
-                if (r->is_raw_placed && r->raw_index < dev->raw_placed_count
-                        && dev->raw_placed_res[r->raw_index] == r)
-                    xs_raw_enqueue_dirty_locked(dev, r);
-            }
-            LeaveCriticalSection(&dev->lock);
-            for (i = 0; i < check.n_overflow; ++i)
-                if (overflow_buf[i]) IUnknown_Release((IUnknown *)overflow_buf[i]);
-        }
-        for (i = 0; i < n_cand; ++i) IUnknown_Release((IUnknown *)check.cand[i]);
-    }
+    n_dirty = xs_run_texture_checks(dev, &check, n_cand, now_ms, out_texs, n_dirty, cap);
     if (heap_cand && check.cand) HeapFree(GetProcessHeap(), 0, check.cand);
     return n_dirty;
 }

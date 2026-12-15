@@ -405,6 +405,29 @@ and force 64 multi-page views into separate overflow buffers. The test
 interleaves them with native SRVs and checks that rebinding in reverse order
 preserves each backing address and view extent.
 
+Run `xs-native-srv-parity.exe --stage-layout` and `--read-layout` to
+check all 16 four-page visibility patterns, invalidation of an empty
+range on reservation, and the original prefix query. The staging query
+certifies a prefix only if no other readable run follows within the
+reservation. The proof covers the layout. Write detection still samples
+the bytes at submission.
+
+Use `XS_COALESCE_MS=0` for `--mirror-unreadable`, `--mirror-restore`,
+`--mirror-pieces` and `--mirror-remap`. These compare fenced readbacks
+of adjacent 4 MiB views with the expected contents, including the full
+zero area, a write after Close, a gap inside a view, a guard, a decommit,
+and a return to the original bytes. A wholly inaccessible new view reads
+zero. A populated view retains its previous image while wholly hidden.
+Repeat with `XS_STAGE_LEGACY=1` for snapshot refresh and with
+`XS_STAGE_UNLOCK=0` for a fresh mirror filled under the lock.
+
+For the unbound heap scan set `XS_DESC_WATCH_SCAN_UNMAPPED=1` and
+`XS_COALESCE_MS=0`. Run `--paged-submit-map`, `--paged-submit-map-guard`
+and `--paged-submit-map-clear`. The test evicts a dynamic page and submits
+a separate recording so bound-table refresh cannot mask the result.
+Check that a protected neighbour keeps its guard and becomes readable
+after restoring access.
+
 With `XS_COALESCE_MS=0`, run `xs-native-srv-parity.exe --mirror-handoff`
 and `--mirror-handoff-large`. They stop an independent descriptor copy in
 its completed-epoch query, submit another read of the same mirror behind

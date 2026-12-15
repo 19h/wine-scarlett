@@ -772,7 +772,7 @@ struct gameos_read_epoch;
 struct gameos_readback;
 extern NTSTATUS gameos_publish_readback( const struct gameos_readback *copy );
 extern NTSTATUS gameos_query_readable_ranges( struct gameos_read_range *ranges, ULONG count,
-        struct gameos_read_epoch *epoch );
+        struct gameos_read_epoch *epoch, BOOL stage );
 extern NTSTATUS gameos_physical_alias( ULONG op, struct gameos_physical_alias *args,
                                       void *map, ULONG map_size );
 extern NTSTATUS gameos_check_physical_aliases( struct gameos_physical_alias_batch *batch, ULONG size,

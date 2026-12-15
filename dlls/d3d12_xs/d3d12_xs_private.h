@@ -1887,6 +1887,7 @@ extern __thread struct xs_stage_context
     struct xs_stage_watch_cache *watch;
 } xs_stage_context;
 bool xs_read_epoch_current(const struct gameos_read_epoch *epoch);
+bool xs_desc_memory_readable(const void *ptr, SIZE_T size);
 bool xs_stage_capture_view(struct xs_cmd_list *cl, UINT64 va, UINT32 size, UINT64 host_va,
         struct xs_stage_ref *ref, struct gameos_read_epoch *epoch);
 bool xs_stage_reuse_view(struct xs_cmd_list *cl, const struct xs_stage_ref *ref);

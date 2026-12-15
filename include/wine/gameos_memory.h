@@ -38,6 +38,9 @@
 #define GAMEOS_QUERY_PHYSICAL_MIRRORS  0x5853001eu
 #define GAMEOS_PRIME_WATCH_SPANS       0x5853001fu
 #define GAMEOS_PEEK_PHYSICAL_MIRRORS   0x58530020u
+/* As QUERY_READABLE_RANGES, but a returned epoch also certifies that
+ * there are no readable runs after the prefix in this reservation. */
+#define GAMEOS_QUERY_STAGE_RANGES      0x58530021u
 #define GAMEOS_TEX_EVENT_STORAGE       1u
 #define GAMEOS_TEX_EVENT_MAP           2u
 #define GAMEOS_TEX_EVENT_UNMAP         3u

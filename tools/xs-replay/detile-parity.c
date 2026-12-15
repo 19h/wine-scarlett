@@ -1,4 +1,5 @@
 #include "d3d12_xs_private.h"
+#include "wine/gameos_memory.h"
 #include "../xg_xs/xg_xs_private.h"
 
 #include <stdio.h>
@@ -23,6 +24,7 @@ typedef void (WINAPI *copy_fn)(void *, const D3D12_TEXTURE_COPY_LOCATION *, UINT
         const D3D12_TEXTURE_COPY_LOCATION *, const D3D12_BOX *);
 typedef HRESULT (WINAPI *close_fn)(void *);
 typedef HRESULT (WINAPI *reset_fn)(void *, void *, void *);
+typedef HRESULT (WINAPI *present_fn)(void *, UINT, const void *, const void *);
 typedef void (WINAPI *submit_fn)(void *, UINT, void *const *);
 typedef HRESULT (WINAPI *fence_fn)(void *, UINT64, D3D12_FENCE_FLAGS, REFIID, void **);
 typedef HRESULT (WINAPI *signal_fn)(void *, ID3D12Fence *, UINT64);
@@ -112,7 +114,8 @@ static int submit_with_busy_texture_slot(HMODULE dll, struct xs_cmd_queue *queue
 
 static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mode)
 {
-    enum { TEXTURES = 16, SMALL_TEXTURES = 128, MIPS = 5, SLICES = 2, PASSES = 16, WARMUP = 4, BURST = 4 };
+    enum { TEXTURES = 16, SMALL_TEXTURES = 128, STREAM_TEXTURES = 311,
+            MIPS = 5, SLICES = 2, PASSES = 16, WARMUP = 4, BURST = 4 };
     static const D3D12_RESOURCE_STATES states[] = {D3D12_RESOURCE_STATE_COPY_SOURCE,
             D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST};
     const bool linear_planes = !strncmp(mode, "--linear-planes", 15);
@@ -121,7 +124,8 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
     const bool alpha_planes = !strcmp(mode, "--linear-planes-alpha");
     const bool mip_updates = !strcmp(mode, "--resident-mips");
     const bool stream = !strcmp(mode, "--stream-recheck");
-    const bool tail_batch = !strcmp(mode, "--raw-tail-batch");
+    const bool tail_stream = !strcmp(mode, "--raw-tail-stream");
+    const bool tail_batch = tail_stream || !strcmp(mode, "--raw-tail-batch");
     const bool tail = tail_batch || !strcmp(mode, "--raw-tail");
     const bool eager_slot = !strcmp(mode, "--raw-upload-slot-eager");
     const bool busy_slot = eager_slot || !strcmp(mode, "--raw-upload-slot");
@@ -147,7 +151,8 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
     const bool bc7 = !strcmp(mode, "--raw-band-large-bc7");
     const bool compressed = bc1 || bc3 || bc7;
     const UINT texture_count = linear_planes ? (half_planes ? 4 : 2)
-            : large || busy_slot || stream ? 1 : small_mips || tail_batch ? SMALL_TEXTURES : bc3 ? 4 : TEXTURES;
+            : large || busy_slot || stream ? 1 : tail_stream ? STREAM_TEXTURES
+            : small_mips || tail_batch ? SMALL_TEXTURES : bc3 ? 4 : TEXTURES;
     const UINT list_count = burst ? BURST : 1;
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
     const D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1 };
@@ -170,12 +175,14 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[MIPS * SLICES];
     UINT rows[MIPS * SLICES], i, sub, pass, row, byte, slot, sub_count = guest.MipLevels * guest.DepthOrArraySize;
     UINT64 row_size[MIPS * SLICES], size, stride, guest_size, pass_stride;
-    struct xs_resource *textures[SMALL_TEXTURES], *readback;
+    LONG (WINAPI *notify)(ULONG, void *, ULONG, void *, ULONG) = tail_stream
+            ? (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDirectGraphicsCall") : NULL;
+    struct xs_resource *textures[STREAM_TEXTURES], *readback;
     struct xs_device *device;
     struct xs_cmd_queue *queue;
     struct xs_cmd_list *list, *lists[BURST];
     struct xs_desc_heap *views = NULL;
-    BYTE *tiled[SMALL_TEXTURES], *linear, *output;
+    BYTE *tiled[STREAM_TEXTURES], *linear, *output;
     XG_RESOURCE_LAYOUT layout;
     void *allocator, *computer;
     LARGE_INTEGER before, after, frequency;
@@ -386,8 +393,22 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
                 }
                 CHECK(METHOD(computer, 8, tile_fn)(computer, tiled[i], 0, sub, base, pitch, 0));
             }
-            if (stream && pass && pass < PASSES) textures[i]->stream_dirty = true;
+            if (tail_stream)
+            {
+                UINT64 notice[3] = {(UINT_PTR)tiled[i], guest_size, 0};
+
+                if (!notify || notify(GAMEOS_NOTIFY_STORAGE_WRITE, notice, sizeof(notice), NULL, 0)) return 4;
+            }
+            else if (stream && pass && pass < PASSES) textures[i]->stream_dirty = true;
             else if (!linear_planes || pass == PASSES + 1) textures[i]->cpu_dirty = true;
+        }
+        if (tail_stream)
+        {
+            /* The burst exceeds the cold-scan window. Drain real storage
+             * notifications before submitting the unchanged command list. */
+            CHECK(METHOD(queue, 32, present_fn)(queue, 0, NULL, NULL));
+            bytes_before = device->upload_tex_bytes;
+            reserved_before = device->upload_bytes;
         }
         if (busy_slot && (pass == 1 || pass == 2))
         {
@@ -521,7 +542,8 @@ int main(int argc, char **argv)
     if (!dll || !xg || !finished) return 2;
     if (argc == 2 && (!strncmp(argv[1], "--linear-planes", 15) || !strcmp(argv[1], "--batch")
             || !strcmp(argv[1], "--resident-mips") || !strcmp(argv[1], "--small-mips") || !strcmp(argv[1], "--raw-tail")
-            || !strcmp(argv[1], "--raw-tail-batch") || !strcmp(argv[1], "--raw-first-refresh")
+            || !strcmp(argv[1], "--raw-tail-batch") || !strcmp(argv[1], "--raw-tail-stream")
+            || !strcmp(argv[1], "--raw-first-refresh")
             || !strcmp(argv[1], "--raw-mip-updates") || !strcmp(argv[1], "--raw-xor-updates") || !strcmp(argv[1], "--raw-all-mips")
             || !strcmp(argv[1], "--raw-upload-burst") || !strcmp(argv[1], "--raw-band-updates")
             || !strcmp(argv[1], "--raw-upload-slot") || !strcmp(argv[1], "--raw-upload-slot-eager")

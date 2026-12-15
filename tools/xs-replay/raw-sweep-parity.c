@@ -702,13 +702,47 @@ static int check_texture_pressure(HMODULE dll, struct xs_device *device, struct 
     if (read_texture(dll, heap->entries[RAW_COUNT - 1].res, queue, allocator, fence, finished, 2)) return 3;
     CHECK(present(queue));
 
+    /* Prime the full checksums of the next queue prefix. These checks
+     * consume the drain budget without producing any uploads. The cold
+     * scan and the late raw drain then encounter the same two changes. */
+    notice[1] = TILE;
+    for (i = 0; i < LIMIT; ++i)
+    {
+        notice[0] = (UINT_PTR)(data + i * TILE);
+        EXPECT(!notify(GAMEOS_NOTIFY_STORAGE_WRITE, notice, sizeof(notice), NULL, 0));
+    }
+    CHECK(present(queue));
+    if (submit_texture_uploads(dll, device, queue, allocator, fence, finished, 3)) return 3;
+    for (i = 0; i < LIMIT + 2; ++i)
+    {
+        if (i < LIMIT) EXPECT(heap->entries[i].res->last_full_checksum);
+        else memset(data + i * TILE, 0x43 + i, TILE);
+        notice[0] = (UINT_PTR)(data + i * TILE);
+        EXPECT(!notify(GAMEOS_NOTIFY_STORAGE_WRITE, notice, sizeof(notice), NULL, 0));
+    }
+    CHECK(present(queue));
+    EXPECT(device->raw_dirty_count == LIMIT + 2);
+    device->raw_cold_cursor = 0;
+    capacity = queue->held_texs_cap;
+    queue->held_texs_cap = LIMIT;
+    before = device->upload_tex_bytes;
+    if (flush_texture_uploads(dll, device, queue, allocator, fence, finished, 4)) return 3;
+    queue->held_texs_cap = capacity;
+    printf("Late raw drain copied %llu bytes, remaining %u.\n",
+            (unsigned long long)(device->upload_tex_bytes - before), device->raw_dirty_count);
+    EXPECT(!device->raw_dirty_count && device->upload_tex_bytes - before == 2 * TEXTURE_BYTES);
+    CHECK(present(queue));
+    if (read_texture(dll, heap->entries[LIMIT].res, queue, allocator, fence, finished, 5)) return 3;
+    if (read_texture(dll, heap->entries[LIMIT + 1].res, queue, allocator, fence, finished, 6)) return 3;
+    CHECK(present(queue));
+
     for (i = 0; i < PLACED_COUNT; ++i)
         CHECK(METHOD(device, 44, placed_fn)(device, (UINT_PTR)(data + (RAW_COUNT + i) * TILE), &tex,
                 D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&placed[i]));
 
     /* A storage write changes a texel outside the periodic checksum. Only
      * the notification prompts a full comparison of this already current tile. */
-    if (submit_texture_uploads(dll, device, queue, allocator, fence, finished, 3)) return 4;
+    if (submit_texture_uploads(dll, device, queue, allocator, fence, finished, 7)) return 4;
     EXPECT(notify && placed[0]->xg_comp);
     offset = METHOD(placed[0]->xg_comp, 6, texel_offset_fn)(placed[0]->xg_comp, 0, 0, 6, 0, 0, 0, NULL);
     EXPECT(offset >= 8 && offset < TILE);
@@ -727,7 +761,7 @@ static int check_texture_pressure(HMODULE dll, struct xs_device *device, struct 
     capacity = queue->held_texs_cap;
     EXPECT(capacity >= PLACED_COUNT);
     queue->held_texs_cap = LIMIT;
-    if (submit_texture_uploads(dll, device, queue, allocator, fence, finished, 4)) return 5;
+    if (submit_texture_uploads(dll, device, queue, allocator, fence, finished, 8)) return 5;
     queue->held_texs_cap = capacity;
     for (i = 0; i < PLACED_COUNT; ++i)
     {
@@ -739,7 +773,7 @@ static int check_texture_pressure(HMODULE dll, struct xs_device *device, struct 
     EXPECT(i < PLACED_COUNT);
     memset(expected, 1 + (RAW_COUNT + i) % 251, sizeof(expected));
     expected[6 * 4] ^= 0x71;
-    if (read_texture_region(dll, placed[i], queue, allocator, fence, finished, 5, NULL, expected)) return 6;
+    if (read_texture_region(dll, placed[i], queue, allocator, fence, finished, 9, NULL, expected)) return 6;
     for (i = 0; i < PLACED_COUNT; ++i)
     {
         EXPECT(placed[i]->last_full_checksum && !placed[i]->stream_dirty);

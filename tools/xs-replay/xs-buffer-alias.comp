@@ -1,0 +1,16 @@
+/* glslangValidator -V --target-env vulkan1.1 -o buffer-alias.spv xs-buffer-alias.comp
+ * xs-texture-srv-cache-parity.exe 1 2 --buffer-alias buffer-alias.spv
+ * XS_SSBO_BUF_SRV=0 xs-texture-srv-cache-parity.exe 1 2 --buffer-alias
+ *
+ * The fixture has no root descriptors or static samplers. The mutable
+ * heap follows the sampler and counter sets. Slots 0 and 1 are an XS
+ * buffer SRV and the output UAV, both storage buffer descriptors.
+ */
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 2, binding = 0, std430) buffer View { uint data[]; } views[2];
+
+void main()
+{
+    views[1].data[0] = views[0].data[3];
+}

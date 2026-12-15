@@ -13,6 +13,8 @@
 
 typedef HRESULT (WINAPI *device_fn)(void *, void *, REFIID, void **);
 typedef HRESULT (WINAPI *heap_fn)(void *, const D3D12_DESCRIPTOR_HEAP_DESC *, REFIID, void **);
+typedef HRESULT (WINAPI *placed_fn)(void *, UINT64, const D3D12_RESOURCE_DESC *,
+        D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE *, REFIID, void **);
 typedef HRESULT (WINAPI *committed_fn)(void *, const D3D12_HEAP_PROPERTIES *, D3D12_HEAP_FLAGS,
         const D3D12_RESOURCE_DESC *, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE *, REFIID, void **);
 typedef void (WINAPI *srv_fn)(void *, void *, const D3D12_SHADER_RESOURCE_VIEW_DESC *, D3D12_CPU_DESCRIPTOR_HANDLE);
@@ -352,8 +354,10 @@ int main(int argc, char **argv)
             "[numthreads(1,1,1)] void main() { output[0] = image.Load(int4(0,0,0,0)); }";
     static const char buffer_source[] = "ByteAddressBuffer stage : register(t0); RWBuffer<uint> output : register(u0); "
             "[numthreads(1,1,1)] void main() { output[0] = stage.Load(12); }";
+    const bool alias = argc > 3 && !strcmp(argv[3], "--buffer-alias");
+    const bool storage = alias && argc > 4;
     const bool retained = argc > 3 && !strcmp(argv[3], "--retained-buffer");
-    const bool buffer = retained || (argc > 3 && !strcmp(argv[3], "--buffer"));
+    const bool buffer = alias || retained || (argc > 3 && !strcmp(argv[3], "--buffer"));
     const bool copy_dense = argc > 3 && !strcmp(argv[3], "--copy-dense");
     const bool copy_paged = argc > 3 && !strcmp(argv[3], "--copy-paged");
     const bool copy_cap = argc > 3 && !strcmp(argv[3], "--copy-cap");
@@ -362,7 +366,7 @@ int main(int argc, char **argv)
     const bool write_paged = argc > 3 && !strcmp(argv[3], "--write-paged");
     const bool write = write_dense || write_paged || (argc > 3 && !strcmp(argv[3], "--write"));
     const bool paged = copy_paged || write_paged;
-    const bool submit_xs = copy || write;
+    const bool submit_xs = alias || copy || write;
     const UINT32 first_slot = paged ? XS_DESC_RING_BASE : 0;
     const char *source = buffer ? buffer_source : texture_source;
     const UINT32 pattern[] = {0x1234cafe, 0x8765beef, 0x13572468, 0xfedcba98, 0x65431111, 0xabbb342d};
@@ -413,12 +417,22 @@ int main(int argc, char **argv)
     bool raw = raw_scratch || (argc > 3 && !strcmp(argv[3], "--raw"));
     BYTE saved_token[XS_DESC_INC_CBV_SRV_UAV];
     void *guest_storage = NULL;
+    BYTE alias_views[6][XS_DESC_INC_CBV_SRV_UAV];
     UINT32 *values;
 
     EXPECT(dll && event && count && count <= WORKERS);
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(dll, IID_ID3D12Device), (void **)&xs_device));
     device = xs_device->host_dev0;
+    /* DXBC ByteAddressBuffer expects a texel buffer. Pass the compiled
+     * xs-buffer-alias.comp path for the native XS storage buffer layout. */
+    if (alias && (storage ? !xs_device->create_ssbo_srv || !xs_device->create_ssbo_uav
+            : !!xs_device->create_ssbo_srv))
+    {
+        fprintf(stderr, "Expected %s. Use --buffer-alias file.spv for SSBOs or XS_SSBO_BUF_SRV=0 for DXBC.\n",
+                storage ? "mutable storage buffers" : "texel buffers");
+        return 2;
+    }
     if (submit_xs)
     {
         CHECK(METHOD(xs_device, 8, queue_fn)(xs_device, &queue_desc,
@@ -463,7 +477,14 @@ int main(int argc, char **argv)
     CHECK(D3D12SerializeRootSignature(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &root_blob, NULL));
     CHECK(ID3D12Device_CreateRootSignature(device, 0, ID3D10Blob_GetBufferPointer(root_blob),
             ID3D10Blob_GetBufferSize(root_blob), &IID_ID3D12RootSignature, (void **)&root));
-    CHECK(D3DCompile(source, strlen(source), NULL, NULL, NULL, "main", "cs_5_0", 0, 0, &shader, NULL));
+    if (storage)
+    {
+        WCHAR path[MAX_PATH];
+
+        EXPECT(MultiByteToWideChar(CP_ACP, 0, argv[4], -1, path, ARRAYSIZE(path)));
+        CHECK(D3DReadFileToBlob(path, &shader));
+    }
+    else CHECK(D3DCompile(source, strlen(source), NULL, NULL, NULL, "main", "cs_5_0", 0, 0, &shader, NULL));
     pipeline_desc.pRootSignature = root;
     pipeline_desc.CS.pShaderBytecode = ID3D10Blob_GetBufferPointer(shader);
     pipeline_desc.CS.BytecodeLength = ID3D10Blob_GetBufferSize(shader);
@@ -472,7 +493,37 @@ int main(int argc, char **argv)
     ID3D10Blob_Release(root_blob);
 
     srv.ptr = (UINT_PTR)xs_heap->shadow_cpu + first_slot * xs_heap->xbox_inc;
-    if (buffer)
+    if (alias)
+    {
+        const D3D12_RESOURCE_DESC image = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 128, 128, 1, 1,
+                DXGI_FORMAT_R32_UINT, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, 0};
+        const D3D12_RESOURCE_DESC linear = buffer_desc(256, 0);
+        D3D12XBOX_SHADER_RESOURCE_VIEW_DESC view = {0};
+
+        EXPECT((guest_storage = VirtualAlloc(NULL, 1 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+        CHECK(METHOD(xs_device, 44, placed_fn)(xs_device, (UINT_PTR)guest_storage, &image,
+                D3D12_RESOURCE_STATE_COMMON, NULL, GUID_EXPORT(dll, IID_ID3D12Resource), (void **)&xs_image));
+        EXPECT(xs_image->va_registry_slot && xs_image->size_bytes >= 4096);
+        view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        view.Buffer.FirstElement = 4;
+        view.Buffer.NumElements = 16;
+        for (i = 0; i < ARRAYSIZE(alias_views); ++i)
+        {
+            D3D12_CPU_DESCRIPTOR_HANDLE dst = {srv.ptr + (2 + i) * xs_heap->xbox_inc};
+
+            /* Equal shapes at different addresses must remain distinct after
+             * a byte copy, even when the covering image has been released. */
+            view.Format = i < 3 ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_UNKNOWN;
+            view.Buffer.Flags = i < 3 ? D3D12_BUFFER_SRV_FLAG_RAW : 0;
+            view.Buffer.StructureByteStride = i < 3 ? 0 : 4;
+            view.ResourceLocation = (UINT_PTR)guest_storage + (i + 1) * 256;
+            *(UINT32 *)(UINT_PTR)(view.ResourceLocation + 28) = pattern[i];
+            METHOD(xs_device, 70, raw_srv_fn)(xs_device, &linear, &view, dst);
+            memcpy(alias_views[i], (const void *)dst.ptr, sizeof(alias_views[i]));
+        }
+    }
+    else if (buffer)
     {
         CHECK(ID3D12Device_CreateCommittedResource(device, &upload_heap, 0, &upload_desc, D3D12_RESOURCE_STATE_GENERIC_READ,
                 NULL, &IID_ID3D12Resource, (void **)&upload));
@@ -546,15 +597,21 @@ int main(int argc, char **argv)
     view_desc.Format = DXGI_FORMAT_R32_UINT;
     view_desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
     view_desc.Buffer.NumElements = 1;
-    ID3D12Device_CreateUnorderedAccessView(device, gpu, NULL, &view_desc, uav);
+    if (storage) EXPECT(xs_device->create_ssbo_uav(device, gpu, 0, gpu_desc.Width, uav));
+    else ID3D12Device_CreateUnorderedAccessView(device, gpu, NULL, &view_desc, uav);
     if (!buffer) write_srv(xs_device, xs_image, 0, (D3D12_CPU_DESCRIPTOR_HANDLE){0});
 
-    for (pass = 0; pass <= (buffer ? 2 : raw_scratch ? 17 : 16); ++pass)
+    for (pass = 0; pass <= (alias ? ARRAYSIZE(alias_views) - 1 : buffer ? 2 : raw_scratch ? 17 : 16); ++pass)
     {
         unsigned int target = pass % ARRAYSIZE(pattern);
         struct xs_cmd_list *xs_list = NULL;
 
-        if (buffer && pass == 2)
+        if (alias && pass + 1 == ARRAYSIZE(alias_views))
+        {
+            IUnknown_Release((IUnknown *)xs_image);
+            xs_image = NULL;
+        }
+        else if (!alias && buffer && pass == 2)
         {
             const D3D12_SHADER_RESOURCE_VIEW_DESC replacement = {.Format = DXGI_FORMAT_R32_TYPELESS,
                     .ViewDimension = D3D12_SRV_DIMENSION_BUFFER, .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
@@ -610,7 +667,10 @@ int main(int argc, char **argv)
             D3D12_CPU_DESCRIPTOR_HANDLE intermediate = {srv.ptr + 2 * xs_heap->xbox_inc};
 
             CHECK(METHOD(xs_list, 9, close_fn)(xs_list));
-            if (write)
+            if (alias)
+                METHOD(xs_device, 24, copy_fn)(xs_device, 1, srv,
+                        (D3D12_CPU_DESCRIPTOR_HANDLE){(SIZE_T)alias_views[pass]}, heap_desc.Type);
+            else if (write)
                 write_srv(xs_device, xs_image, target, srv);
             else
             {
@@ -687,6 +747,7 @@ int main(int argc, char **argv)
         }
         CHECK(ID3D12Fence_SetEventOnCompletion(fence, fence_value, event));
         EXPECT(WaitForSingleObject(event, 15000) == WAIT_OBJECT_0);
+        if (alias) printf("alias pass=%u result=%#x expected=%#x\n", pass, values[0], pattern[target]);
         EXPECT(values[0] == pattern[target]);
         if (xs_list) IUnknown_Release((IUnknown *)xs_list);
         else ID3D12GraphicsCommandList_Release(list);
@@ -700,7 +761,7 @@ int main(int argc, char **argv)
     if (copy_cap)
         for (i = 0; i < ARRAYSIZE(sampler_heaps); ++i) IUnknown_Release((IUnknown *)sampler_heaps[i]);
     ID3D12Resource_Release(readback);
-    ID3D12Resource_Release(upload);
+    if (!alias) ID3D12Resource_Release(upload);
     if (xs_image) IUnknown_Release((IUnknown *)xs_image);
     ID3D12Resource_Release(gpu);
     ID3D12PipelineState_Release(pipeline);
@@ -719,7 +780,8 @@ int main(int argc, char **argv)
     IUnknown_Release((IUnknown *)xs_device);
     if (guest_storage) VirtualFree(guest_storage, 0, MEM_RELEASE);
     CloseHandle(event);
-    if (write) puts("Texture SRVs created after Close matched all 17 fenced shader readbacks.");
+    if (alias) puts("Placed raw and structured buffer views matched six readbacks across overlapping texture release.");
+    else if (write) puts("Texture SRVs created after Close matched all 17 fenced shader readbacks.");
     else if (copy) puts("Texture SRVs copied after Close matched all 17 fenced shader readbacks after source replacement.");
     else if (retained) puts("Reused an unbound buffer view and matched fenced readbacks after cache eviction and resource replacement.");
     else if (buffer) puts("Buffer descriptors kept through size and offset eviction matched fenced readbacks after resource replacement.");

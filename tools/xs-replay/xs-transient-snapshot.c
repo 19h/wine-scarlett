@@ -120,6 +120,44 @@ static int read_snapshot(HMODULE dll, struct xs_cmd_list *list, const BYTE *sour
     return 0;
 }
 
+static int check_slabs(struct xs_cmd_list *list, void *allocator, BYTE *source)
+{
+    struct xs_device *dev = list->alloc->dev;
+    const UINT size = 1024 * 1024;
+    UINT round, i;
+
+    for (round = 0; round < 3; ++round)
+    {
+        UINT64 first = 0, offset;
+        const BYTE *snapshot;
+        ID3D12Resource *resource;
+
+        for (i = 0; i < 320; ++i)
+        {
+            UINT64 va;
+            source[0] = i;
+            va = bind_snapshot(list, source, size);
+            EXPECT(va);
+            if (!i) first = va;
+            if (i == 158)
+            {
+                CHECK(METHOD(list, 9, close_fn)(list));
+                CHECK(METHOD(list, 10, reset_fn)(list, allocator, NULL));
+            }
+        }
+        snapshot = snapshot_data(list, first, size, &resource, &offset);
+        EXPECT(snapshot && !snapshot[0]);
+        EXPECT(dev->indirect_upload_slab_count == 10 && !dev->indirect_upload_free_count);
+        CHECK(METHOD(list, 9, close_fn)(list));
+        CHECK(METHOD(allocator, 8, close_fn)(allocator));
+        EXPECT(!list->alloc->indirect_uploads);
+        EXPECT(dev->indirect_upload_slab_count == 8 && dev->indirect_upload_free_count == 256);
+        CHECK(METHOD(list, 10, reset_fn)(list, allocator, NULL));
+    }
+    puts("Slabs trimmed from 320 to 256 MiB after each allocator reset.");
+    return 0;
+}
+
 /* Increasing an IA view in small steps must not pin every previous
  * dedicated upload until destruction of a long-lived command allocator. */
 static int check_growth(struct xs_cmd_list *list, void *allocator, BYTE *source)
@@ -209,6 +247,11 @@ int main(void)
                 .count = wrap ? 1 : BINDS, .repeat = repeat, .reverse = reverse};
     }
 
+    if (getenv("XS_TEST_STAGE_SLABS"))
+    {
+        if (check_slabs(work[0].list, allocators[0], data)) return 2;
+        goto cleanup;
+    }
     if (getenv("XS_TEST_STAGE_GROWTH"))
     {
         if (check_growth(work[0].list, allocators[0], data)) return 2;

@@ -330,6 +330,66 @@ HRESULT xs_fence_create(struct xs_device *dev, UINT64 init_val, D3D12_FENCE_FLAG
 #define XS_INDIRECT_UPLOAD_FREE_MAX  256u
 #define XS_INDIRECT_UPLOAD_LARGE_MAX (256ull * 1024 * 1024)
 
+/* Only slabs with available pages are linked. A page is checked out before
+ * creating its resource, so another thread cannot trim its heap during Map. */
+#define XS_UPLOAD_SLAB_PAGES (XS_INDIRECT_UPLOAD_SLAB_SIZE / XS_INDIRECT_UPLOAD_POOL_PAGE)
+struct xs_upload_slab
+{
+    struct xs_upload_slab *next, **prev;
+    ID3D12Heap *heap;
+    struct xs_indirect_upload *free;
+    UINT count;
+    struct xs_indirect_upload pages[XS_UPLOAD_SLAB_PAGES];
+};
+
+static void xs_link_upload_slab(struct xs_device *dev, struct xs_upload_slab *slab)
+{
+    if ((slab->next = dev->indirect_upload_available)) slab->next->prev = &slab->next;
+    slab->prev = &dev->indirect_upload_available;
+    dev->indirect_upload_available = slab;
+}
+
+static void xs_unlink_upload_slab(struct xs_upload_slab *slab)
+{
+    if (slab->next) slab->next->prev = slab->prev;
+    *slab->prev = slab->next;
+}
+
+static void xs_destroy_upload_slab(struct xs_upload_slab *slab)
+{
+    UINT i;
+
+    for (i = 0; i < XS_UPLOAD_SLAB_PAGES; ++i)
+    {
+        ID3D12Resource *resource = slab->pages[i].resource;
+        if (!resource) continue;
+        ID3D12Resource_Unmap(resource, 0, NULL);
+        ID3D12Resource_Release(resource);
+    }
+    ID3D12Heap_Release(slab->heap);
+    HeapFree(GetProcessHeap(), 0, slab);
+}
+
+static void xs_return_upload_page(struct xs_device *dev, struct xs_indirect_upload *page)
+{
+    struct xs_upload_slab *slab = page->slab;
+
+    AcquireSRWLockExclusive(&dev->indirect_upload_lock);
+    if (!slab->count) xs_link_upload_slab(dev, slab);
+    page->next = slab->free;
+    slab->free = page;
+    ++dev->indirect_upload_free_count;
+    if (++slab->count == XS_UPLOAD_SLAB_PAGES && dev->indirect_upload_free_count > XS_INDIRECT_UPLOAD_FREE_MAX)
+    {
+        xs_unlink_upload_slab(slab);
+        --dev->indirect_upload_slab_count;
+        dev->indirect_upload_free_count -= XS_UPLOAD_SLAB_PAGES;
+    }
+    else slab = NULL;
+    ReleaseSRWLockExclusive(&dev->indirect_upload_lock);
+    if (slab) xs_destroy_upload_slab(slab);
+}
+
 static struct xs_indirect_upload *xs_device_alloc_indirect_upload_page(struct xs_device *dev, UINT alloc_size)
 {
     struct xs_indirect_upload *page = NULL;
@@ -337,66 +397,54 @@ static struct xs_indirect_upload *xs_device_alloc_indirect_upload_page(struct xs
     D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
             .Width = alloc_size, .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1,
             .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
-    ID3D12Heap *slab = NULL;
-    UINT64 slab_off = 0;
+    struct xs_upload_slab *slab = NULL;
 
     if (alloc_size <= XS_INDIRECT_UPLOAD_POOL_PAGE)
     {
-        UINT pool_sz = XS_INDIRECT_UPLOAD_POOL_PAGE;
         AcquireSRWLockExclusive(&dev->indirect_upload_lock);
-        if (dev->indirect_upload_free)
-        {
-            page = dev->indirect_upload_free;
-            dev->indirect_upload_free = page->next;
-            --dev->indirect_upload_free_count;
-            page->next = NULL;
-            ReleaseSRWLockExclusive(&dev->indirect_upload_lock);
-            return page;
-        }
-        /* Suballocate 1 MiB placed buffer from a 32 MiB UPLOAD heap slab (1 vkAllocateMemory per 32 pages). */
-        if (!dev->indirect_upload_slab_count || dev->indirect_upload_slab_off + pool_sz > XS_INDIRECT_UPLOAD_SLAB_SIZE)
+        if (!(slab = dev->indirect_upload_available))
         {
             D3D12_HEAP_DESC hd = {0};
-            ID3D12Heap *new_slab = NULL;
+            UINT i;
+
             hd.SizeInBytes = XS_INDIRECT_UPLOAD_SLAB_SIZE;
             hd.Properties = heap;
             hd.Alignment = 65536;
             hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
-            if (SUCCEEDED(ID3D12Device2_CreateHeap(dev->host_dev, &hd, &IID_ID3D12Heap, (void **)&new_slab)))
+            if ((slab = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*slab))))
             {
-                if (dev->indirect_upload_slab_count == dev->indirect_upload_slab_cap)
+                if (FAILED(ID3D12Device2_CreateHeap(dev->host_dev, &hd, &IID_ID3D12Heap, (void **)&slab->heap)))
                 {
-                    UINT32 nc = dev->indirect_upload_slab_cap ? dev->indirect_upload_slab_cap * 2 : 8;
-                    ID3D12Heap **ns = dev->indirect_upload_slabs
-                            ? HeapReAlloc(GetProcessHeap(), 0, dev->indirect_upload_slabs, nc * sizeof(*ns))
-                            : HeapAlloc(GetProcessHeap(), 0, nc * sizeof(*ns));
-                    if (ns)
-                    {
-                        dev->indirect_upload_slabs = ns;
-                        dev->indirect_upload_slab_cap = nc;
-                    }
-                    else
-                    {
-                        ID3D12Heap_Release(new_slab);
-                        new_slab = NULL;
-                    }
+                    HeapFree(GetProcessHeap(), 0, slab);
+                    slab = NULL;
                 }
-                if (new_slab)
+                else
                 {
-                    dev->indirect_upload_slabs[dev->indirect_upload_slab_count++] = new_slab;
-                    dev->indirect_upload_slab_off = 0;
+                    for (i = 0; i < XS_UPLOAD_SLAB_PAGES; ++i)
+                    {
+                        slab->pages[i].slab = slab;
+                        slab->pages[i].next = slab->free;
+                        slab->free = &slab->pages[i];
+                    }
+                    slab->count = XS_UPLOAD_SLAB_PAGES;
+                    xs_link_upload_slab(dev, slab);
+                    dev->indirect_upload_free_count += XS_UPLOAD_SLAB_PAGES;
+                    ++dev->indirect_upload_slab_count;
+                    dev->indirect_upload_slab_peak = max(dev->indirect_upload_slab_peak, dev->indirect_upload_slab_count);
                 }
             }
         }
-        if (dev->indirect_upload_slab_count && dev->indirect_upload_slab_off + pool_sz <= XS_INDIRECT_UPLOAD_SLAB_SIZE)
+        if (slab)
         {
-            slab = dev->indirect_upload_slabs[dev->indirect_upload_slab_count - 1];
-            ID3D12Heap_AddRef(slab);
-            slab_off = dev->indirect_upload_slab_off;
-            dev->indirect_upload_slab_off += pool_sz;
-            desc.Width = pool_sz;
+            page = slab->free;
+            slab->free = page->next;
+            page->next = NULL;
+            --dev->indirect_upload_free_count;
+            if (!--slab->count) xs_unlink_upload_slab(slab);
+            desc.Width = XS_INDIRECT_UPLOAD_POOL_PAGE;
         }
         ReleaseSRWLockExclusive(&dev->indirect_upload_lock);
+        if (page && page->resource) return page;
     }
     else
     {
@@ -419,23 +467,20 @@ static struct xs_indirect_upload *xs_device_alloc_indirect_upload_page(struct xs
         if (page) return page;
     }
 
-    if (!(page = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*page))))
-    {
-        if (slab) ID3D12Heap_Release(slab);
-        return NULL;
-    }
     if (slab)
     {
-        HRESULT hr = ID3D12Device2_CreatePlacedResource(dev->host_dev, slab, slab_off, &desc,
+        UINT64 offset = (page - slab->pages) * (UINT64)XS_INDIRECT_UPLOAD_POOL_PAGE;
+        HRESULT hr = ID3D12Device2_CreatePlacedResource(dev->host_dev, slab->heap, offset, &desc,
                 D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&page->resource);
-        ID3D12Heap_Release(slab);
         if (FAILED(hr) || FAILED(ID3D12Resource_Map(page->resource, 0, NULL, (void **)&page->data)))
         {
             if (page->resource) ID3D12Resource_Release(page->resource);
-            HeapFree(GetProcessHeap(), 0, page);
+            page->resource = NULL;
+            xs_return_upload_page(dev, page);
             return NULL;
         }
     }
+    else if (!(page = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*page)))) return NULL;
     else if (FAILED(ID3D12Device2_CreateCommittedResource(dev->host_dev, &heap, D3D12_HEAP_FLAG_NONE,
             &desc, D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&page->resource))
             || FAILED(ID3D12Resource_Map(page->resource, 0, NULL, (void **)&page->data)))
@@ -468,40 +513,31 @@ static void xs_free_indirect_upload_pages(struct xs_device *dev, struct xs_indir
 
 static void xs_device_recycle_indirect_upload_page(struct xs_device *dev, struct xs_indirect_upload *page)
 {
-    if (page->size == XS_INDIRECT_UPLOAD_POOL_PAGE)
+    if (page->slab)
     {
-        AcquireSRWLockExclusive(&dev->indirect_upload_lock);
-        if (dev->indirect_upload_free_count < XS_INDIRECT_UPLOAD_FREE_MAX)
-        {
-            page->next = dev->indirect_upload_free;
-            dev->indirect_upload_free = page;
-            ++dev->indirect_upload_free_count;
-            ReleaseSRWLockExclusive(&dev->indirect_upload_lock);
-            return;
-        }
-        ReleaseSRWLockExclusive(&dev->indirect_upload_lock);
+        xs_return_upload_page(dev, page);
+        return;
     }
     page->next = NULL;
     xs_free_indirect_upload_pages(dev, page);
 }
 
-/* A growing view can strand a dedicated resource at every previous size.
- * Keep slab pages local, but share idle dedicated pages across allocators
- * after successful reset. Prefer the most recently returned batch. */
+/* Return all snapshots at the allocator boundary. Per-allocator high water
+ * marks otherwise accumulate even when recording peaks never overlap. */
 static void xs_reset_indirect_upload_pages(struct xs_cmd_alloc *alloc)
 {
     struct xs_indirect_upload *first = NULL, **tail = &first, **link, *page;
     struct xs_device *dev = alloc->dev;
     UINT64 bytes = 0;
 
-    for (link = &alloc->indirect_uploads; (page = *link);)
+    while ((page = alloc->indirect_uploads))
     {
+        alloc->indirect_uploads = page->next;
         if (page->size <= XS_INDIRECT_UPLOAD_POOL_PAGE)
         {
-            link = &page->next;
+            xs_device_recycle_indirect_upload_page(dev, page);
             continue;
         }
-        *link = page->next;
         *tail = page;
         tail = &page->next;
         bytes += page->size;
@@ -540,28 +576,11 @@ void *xs_cmd_alloc_indirect_upload(struct xs_cmd_alloc *alloc, UINT size, UINT p
     if (!page || offset > page->size || size > page->size - offset)
     {
         struct xs_indirect_upload **next = page ? &page->next : &alloc->indirect_uploads;
-        struct xs_indirect_upload **cand = next;
+        UINT alloc_size = max(XS_INDIRECT_UPLOAD_SIZE, max(size, page_size));
 
-        /* Scan forward through this allocator's own remaining pages before
-         * creating a new resource (avoids per-frame vkAllocateMemory). */
-        while (*cand && (*cand)->size < size)
-            cand = &(*cand)->next;
-        if (*cand && cand != next)
-        {
-            struct xs_indirect_upload *found = *cand;
-            *cand = found->next;
-            found->next = *next;
-            *next = found;
-        }
-        if (!*next || (*next)->size < size)
-        {
-            UINT alloc_size = max(XS_INDIRECT_UPLOAD_SIZE, max(size, page_size));
-            if (!(page = xs_device_alloc_indirect_upload_page(alloc->dev, alloc_size)))
-                return NULL;
-            page->next = *next;
-            *next = page;
-        }
-        page = *next;
+        if (!(page = xs_device_alloc_indirect_upload_page(alloc->dev, alloc_size)))
+            return NULL;
+        *next = page;
         offset = 0;
         alloc->indirect_upload = page;
     }
@@ -4542,14 +4561,12 @@ void xs_device_release(struct xs_device *dev)
         if (dev->direct_heap_rs) ID3D12RootSignature_Release(dev->direct_heap_rs);
         if (dev->null_cbv_res) ID3D12Resource_Release(dev->null_cbv_res);
         xs_desc_flush_pool_destroy(dev);
-        xs_free_indirect_upload_pages(dev, dev->indirect_upload_free);
         xs_free_indirect_upload_pages(dev, dev->indirect_upload_large);
-        if (dev->indirect_upload_slabs)
+        while (dev->indirect_upload_available)
         {
-            UINT32 si;
-            for (si = 0; si < dev->indirect_upload_slab_count; ++si)
-                ID3D12Heap_Release(dev->indirect_upload_slabs[si]);
-            HeapFree(GetProcessHeap(), 0, dev->indirect_upload_slabs);
+            struct xs_upload_slab *slab = dev->indirect_upload_available;
+            xs_unlink_upload_slab(slab);
+            xs_destroy_upload_slab(slab);
         }
         xs_device_destroy_host_list_pool(dev);
         xs_linear_pool_release(dev->linear_pool);

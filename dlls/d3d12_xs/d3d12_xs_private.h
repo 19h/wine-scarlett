@@ -1206,14 +1206,12 @@ struct xs_device
     } placed_watch_changes[16]; /* dev->lock, applied after the borrowed scan */
     UINT32 placed_watch_change_count;
     SRWLOCK indirect_upload_lock;
-    struct xs_indirect_upload *indirect_upload_free;
+    struct xs_upload_slab *indirect_upload_available;
     UINT32 indirect_upload_free_count;
     struct xs_indirect_upload *indirect_upload_large;
     UINT64 indirect_upload_large_bytes;
     UINT64 indirect_upload_large_allocated, indirect_upload_large_freed, indirect_upload_large_hits;
-    ID3D12Heap **indirect_upload_slabs;
-    UINT32 indirect_upload_slab_count, indirect_upload_slab_cap;
-    UINT64 indirect_upload_slab_off;
+    UINT32 indirect_upload_slab_count, indirect_upload_slab_peak;
     struct xs_desc_flush_pool *desc_flush_pool;
     ID3D12RootSignature *indirect_initializer_rs;
     ID3D12PipelineState *indirect_initializer_pso;
@@ -1781,6 +1779,7 @@ struct xs_indirect_source
 struct xs_indirect_upload
 {
     struct xs_indirect_upload *next;
+    struct xs_upload_slab *slab;
     ID3D12Resource *resource;
     BYTE *data;
     UINT64 va;

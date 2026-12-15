@@ -669,6 +669,18 @@ int main(int argc, char **argv)
                 ID3D12Device_CopyDescriptorsSimple(device, 1, xs_heap->host_cpu_start, held, heap_desc.Type);
                 target = (WRITES - 1) % slices;
             }
+            else if (raw && !raw_scratch)
+            {
+                D3D12_CPU_DESCRIPTOR_HANDLE origin = {srv.ptr + 3 * xs_heap->xbox_inc};
+
+                /* Inline guest copies must keep the original slice after an
+                 * API write replaces the source, including raw placed views. */
+                write_srv(xs_device, xs_image, target, origin);
+                memcpy(saved_token, (const void *)origin.ptr, sizeof(saved_token));
+                write_srv(xs_device, xs_image, (target + 1) % ARRAYSIZE(pattern), origin);
+                METHOD(xs_device, 24, copy_fn)(xs_device, 1, srv,
+                        (D3D12_CPU_DESCRIPTOR_HANDLE){(SIZE_T)saved_token}, heap_desc.Type);
+            }
             else write_srv(xs_device, xs_image, target, srv);
             ID3D12CommandQueue_ExecuteCommandLists(queue, 1, (ID3D12CommandList *const *)&list);
             CHECK(ID3D12CommandQueue_Signal(queue, fence, ++fence_value));

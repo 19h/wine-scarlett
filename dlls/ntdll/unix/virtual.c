@@ -9707,7 +9707,8 @@ static void gameos_read_layout_epoch( struct gameos_read_epoch *epoch, UINT_PTR 
 
 /* Bound the protection walk to the bytes the GPU consumer will actually read.
  * The ordinary memory query handles server-managed sections and ranges spanning views. */
-NTSTATUS gameos_query_readable_ranges( struct gameos_read_range *ranges, ULONG count, struct gameos_read_epoch *epochs )
+NTSTATUS gameos_query_readable_ranges( struct gameos_read_range *ranges, ULONG count,
+        struct gameos_read_epoch *epochs, BOOL stage )
 {
     struct
     {
@@ -9720,7 +9721,8 @@ NTSTATUS gameos_query_readable_ranges( struct gameos_read_range *ranges, ULONG c
     for (i = 0; i < count; ++i)
     {
         struct gameos_read_epoch *epoch = epochs ? &epochs[i] : NULL;
-        UINT_PTR address = ranges[i].address, end, page;
+        UINT_PTR address = ranges[i].address, end, page, prefix_end = 0;
+        BOOL hole = FALSE;
         ranges[i].readable = ~(UINT64)0;
         if (address != ranges[i].address || address > ~(UINT_PTR)0 - page_mask
                 || ranges[i].size > ~(UINT_PTR)0 - address - page_mask) continue;
@@ -9736,6 +9738,14 @@ NTSTATUS gameos_query_readable_ranges( struct gameos_read_range *ranges, ULONG c
             {
                 const struct file_view *view = find_view( (void *)address, ranges[i].size );
 
+                /* An unallocated first byte cannot identify a reservation.
+                 * Do not follow such a descriptor into another mapping. */
+                if (!view && stage && !find_view( (void *)address, 1 ))
+                {
+                    ranges[i].readable = 0;
+                    if (epoch) gameos_read_layout_epoch( epoch, address, address + 1 );
+                    continue;
+                }
                 if (!view || (view->protect & SEC_RESERVE)) continue;
                 cache[current].view_start = (UINT_PTR)view->base;
                 cache[current].view_end = (UINT_PTR)view->base + view->size;
@@ -9751,9 +9761,22 @@ NTSTATUS gameos_query_readable_ranges( struct gameos_read_range *ranges, ULONG c
             SIZE_T run = get_vprot_range_size( (char *)page, (end + page_mask - page) & ~page_mask,
                     VPROT_COMMITTED | VPROT_GUARD | VPROT_READ | VPROT_WRITE | VPROT_WRITECOPY, &vprot );
             if (!(vprot & VPROT_COMMITTED) || (vprot & VPROT_GUARD)
-                    || !(vprot & (VPROT_READ | VPROT_WRITE | VPROT_WRITECOPY))) break;
+                    || !(vprot & (VPROT_READ | VPROT_WRITE | VPROT_WRITECOPY)))
+            {
+                if (!stage || !epoch) break;
+                if (!hole) prefix_end = page;
+                hole = TRUE;
+            }
+            else if (hole)
+            {
+                /* A staged prefix is reusable only when the rest is
+                 * entirely inaccessible. Leave scattered reads unproved. */
+                epoch = NULL;
+                break;
+            }
             page += run;
         }
+        if (hole) page = prefix_end;
         cache[current].readable_end = page;
         ranges[i].readable = page <= address ? 0 : min( page, end ) - address;
         if (epoch) gameos_read_layout_epoch( epoch, address, end );

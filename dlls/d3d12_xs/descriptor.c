@@ -1659,7 +1659,7 @@ static void xs_desc_populate_page(struct xs_device *dev, struct xs_desc_heap *h,
         UINT32 n, j;
         SIZE_T bytes;
 
-        if (!h->shadow_external)
+        if (!h->shadow_external && xs_desc_memory_readable(src, (SIZE_T)(count - k) * h->xbox_inc))
         {
             readable = true;
             n = count - k;
@@ -3315,6 +3315,7 @@ static bool xs_desc_read_records_mask(UINT32 (*records)[XS_DESC_INC_CBV_SRV_UAV 
         const BYTE *shadow, const UINT64 *mask, UINT32 limit, UINT32 xbox_inc)
 {
     volatile bool ok = true;
+    bool whole = xs_desc_memory_readable(shadow, (SIZE_T)limit * xbox_inc);
 
     __TRY
     {
@@ -3327,8 +3328,14 @@ static bool xs_desc_read_records_mask(UINT32 (*records)[XS_DESC_INC_CBV_SRV_UAV 
             while (bits)
             {
                 UINT32 k = w * 64u + (UINT32)__builtin_ctzll(bits);
+                const BYTE *src = shadow + (SIZE_T)k * xbox_inc;
                 bits &= bits - 1ull;
-                memcpy(records[k], shadow + (SIZE_T)k * xbox_inc, xbox_inc);
+                if (!whole && !xs_desc_memory_readable(src, xbox_inc))
+                {
+                    ok = false;
+                    break;
+                }
+                memcpy(records[k], src, xbox_inc);
             }
         }
     }
@@ -4619,6 +4626,8 @@ static void xs_desc_scan_slot_range_locked(struct xs_device *dev, struct xs_desc
 static bool xs_desc_read_records(void *dst, const void *src, SIZE_T bytes)
 {
     volatile bool readable = true;
+
+    if (!xs_desc_memory_readable(src, bytes)) return false;
 
     __TRY
     {

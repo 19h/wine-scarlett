@@ -771,6 +771,13 @@ struct xs_resource *xs_va_lookup(struct xs_device *dev, D3D12_GPU_VIRTUAL_ADDRES
 typedef LONG (WINAPI *xs_direct_graphics_call)(ULONG, void *, ULONG, void *, ULONG);
 static xs_direct_graphics_call xs_watch_graphics_call(void);
 
+static bool xs_region_readable(const MEMORY_BASIC_INFORMATION *mbi)
+{
+    return mbi->State == MEM_COMMIT && !(mbi->Protect & (PAGE_GUARD | PAGE_NOACCESS))
+            && (mbi->Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY
+            | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY));
+}
+
 static UINT64 xs_virtual_readable_bytes_at(const void *ptr, UINT64 max_bytes)
 {
     const BYTE *cur = (const BYTE *)ptr;
@@ -779,16 +786,8 @@ static UINT64 xs_virtual_readable_bytes_at(const void *ptr, UINT64 max_bytes)
 
     while (total < max_bytes)
     {
-        SIZE_T q = VirtualQuery(cur, &mbi, sizeof(mbi));
-        DWORD p;
         UINT64 avail;
-        if (!q || mbi.State != MEM_COMMIT || !mbi.RegionSize)
-            break;
-        p = mbi.Protect;
-        if ((p & (PAGE_GUARD | PAGE_NOACCESS)) ||
-            !(p & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
-                   PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
-            break;
+        if (!VirtualQuery(cur, &mbi, sizeof(mbi)) || !xs_region_readable(&mbi)) break;
         if ((const BYTE *)mbi.BaseAddress + mbi.RegionSize <= cur)
             break;
         avail = (UINT64)(((const BYTE *)mbi.BaseAddress + mbi.RegionSize) - cur);
@@ -857,6 +856,7 @@ static UINT64 xs_mirror_readable_bytes_at(const void *ptr, UINT64 size, struct g
     struct xs_readable_entry *entry;
     UINT64 limit;
 
+    if (epoch) epoch->sequence = 0;
     if (!call || !ptr || !size || address > UINT64_MAX - 4095u || size > UINT64_MAX - address - 4095u)
         return readable_bytes_at(ptr, size);
 
@@ -866,13 +866,27 @@ static UINT64 xs_mirror_readable_bytes_at(const void *ptr, UINT64 size, struct g
     {
         entry->range = (struct gameos_read_range){first, end - first, ~0ull};
         entry->epoch = (struct gameos_read_epoch){0};
-        if (call(GAMEOS_QUERY_READABLE_RANGES, &entry->range, sizeof(entry->range), &entry->epoch, sizeof(entry->epoch))
+        if (call(GAMEOS_QUERY_STAGE_RANGES, &entry->range, sizeof(entry->range), &entry->epoch, sizeof(entry->epoch))
                 || entry->range.readable == ~0ull)
             return readable_bytes_at(ptr, size);
     }
     if (epoch) *epoch = entry->epoch;
     limit = first + entry->range.readable;
     return limit > address ? min(limit - address, size) : 0;
+}
+
+/* A guest may protect individual pages even in a Wine-allocated heap.
+ * Amortize layout queries across adjacent descriptors, without treating
+ * the layout stamp as a proof of the contents. */
+bool xs_desc_memory_readable(const void *ptr, SIZE_T size)
+{
+    UINT_PTR address = (UINT_PTR)ptr, base = address & ~(UINT_PTR)65535;
+    UINT32 offset = address - base;
+
+    if (!size) return true;
+    if (size <= 65536 - offset && xs_mirror_readable_bytes_at((const void *)base, 65536, NULL) >= offset + size)
+        return true;
+    return xs_mirror_readable_bytes_at(ptr, size, NULL) == size;
 }
 
 static void xs_query_read_ranges_at(struct gameos_read_range *ranges, UINT32 count, struct gameos_read_epoch *epochs)
@@ -1176,6 +1190,8 @@ void xs_mirror_pages_destroy(struct xs_device *dev)
     HeapFree(GetProcessHeap(), 0, dev->mirror_map);
 }
 
+#define XS_STAGE_MAX_BYTES (8u * 1024 * 1024)
+
 static bool ensure_transient_ring_locked(struct xs_device *dev)
 {
     static const UINT sizes_mib[] = {512, 256, 64};
@@ -1251,7 +1267,7 @@ static bool ensure_transient_ring_locked(struct xs_device *dev)
         dev->transient_gpu_va = dev->transient_size = 0;
         return false;
     }
-    dev->transient_head = 4096;
+    dev->transient_head = XS_STAGE_MAX_BYTES;
     dev->transient_wrap_gen = 1;
     dev->transient_fence_seq = 0;
     dev->transient_q_dirty = 0;
@@ -1267,7 +1283,9 @@ static bool ensure_transient_ring_locked(struct xs_device *dev)
         ID3D12Device2_CreateFence(dev->host_dev, 0, D3D12_FENCE_FLAG_NONE,
                 &IID_ID3D12Fence, (void **)&dev->transient_fence);
     memset(dev->stage_cache, 0, sizeof(dev->stage_cache));
-    memset(dev->transient_ptr, 0, 4096); /* offset 0..4095 reserved as valid zeroed scratch page */
+    /* A missing source may be bound with the full staging range. Keep
+     * those bytes zero and outside every allocation, including wraps. */
+    memset(dev->transient_ptr, 0, XS_STAGE_MAX_BYTES);
     TRACE("Allocated %I64uMB Scarlett UMA transient staging ring host_va=%#I64x\n",
             dev->transient_size >> 20, dev->transient_gpu_va);
     return true;
@@ -1596,7 +1614,7 @@ static bool transient_alloc_locked(struct xs_device *dev, UINT64 alloc_sz,
                     dev->mirror_map->reserved[p] = ReadAcquire(&dev->mirror_map->users[p])
                             || dev->mirror_map->pending_signal[p] > dev->transient_fence_seq;
             }
-            dev->transient_head = (next_q == 0) ? 4096 : ((UINT64)next_q * q_sz);
+            dev->transient_head = next_q ? (UINT64)next_q * q_sz : XS_STAGE_MAX_BYTES;
             {
                 /* one atomic store: xs_stage_mirror() reads the generation without the lock */
                 UINT32 gen = dev->transient_q_gen[next_q] + 1u;
@@ -1711,10 +1729,130 @@ static bool xs_stage_copy_guarded(BYTE *dst, const void *src, UINT32 size)
 
 /* At ExecuteCommandLists: bring the record-time snapshots of these lists up to date with title memory.
  * Compare cached guest RAM via 128-bit hash instead of reading back from write-combined transient_ptr! */
+/* A readable prefix says nothing about the bytes beyond the first
+ * inaccessible page. Gather disjoint runs from the same reservation,
+ * allocating a zero-filled image only when there is a readable suffix.
+ * Never follow an invalid descriptor into an unrelated allocation. */
+static BYTE *xs_stage_gather(const BYTE *src, UINT32 size, UINT32 prefix)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    const void *base;
+    UINT32 off = prefix;
+    BYTE *image = NULL;
+
+    if (size - off <= 4096 - (((UINT_PTR)src + off) & 4095)
+            || (UINT_PTR)src > UINTPTR_MAX - size
+            || !VirtualQuery(src, &mbi, sizeof(mbi)) || !(base = mbi.AllocationBase))
+        return NULL;
+
+    while (off < size)
+    {
+        UINT_PTR address = (UINT_PTR)src + off, end;
+        UINT32 len;
+
+        if (off && (!VirtualQuery((const void *)address, &mbi, sizeof(mbi))
+                || mbi.AllocationBase != base)) break;
+        end = (UINT_PTR)mbi.BaseAddress + mbi.RegionSize;
+        if (end <= address) break;
+        len = min(end - address, size - off);
+        if (xs_region_readable(&mbi))
+        {
+            if (!image)
+            {
+                if (!(image = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, size))) return NULL;
+                if (prefix && !xs_stage_copy_guarded(image, src, prefix)) goto failed;
+            }
+            if (!xs_stage_copy_guarded(image + off, src + off, len)) goto failed;
+        }
+        off += len;
+    }
+    return image;
+
+failed:
+    HeapFree(GetProcessHeap(), 0, image);
+    return NULL;
+}
+
+static bool xs_stage_sample_snapshot(const struct xs_stg_rec *r, struct xs_h128 *hash, BYTE **image)
+{
+    UINT64 avail = xs_mirror_readable_bytes_at(r->src, r->size, NULL);
+
+    *image = NULL;
+    if (avail == r->size)
+    {
+        if (hash && !xs_hash128_guarded(NULL, r->src, r->size, hash)) return false;
+    }
+    else
+    {
+        if (!(*image = xs_stage_gather(r->src, r->size, avail)))
+        {
+            if (!avail || !(*image = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, r->size))) return false;
+            if (!xs_stage_copy_guarded(*image, r->src, avail))
+            {
+                HeapFree(GetProcessHeap(), 0, *image);
+                return false;
+            }
+        }
+        if (hash) *hash = xs_hash128(NULL, *image, r->size);
+    }
+    if (hash) *hash = xs_stage_snapshot_key(*hash, r->size, r->copy_sz);
+    return true;
+}
+
+/* A snapshot may have been refreshed through another list sharing its
+ * bytes. Only the live cache entry still certifies the recorded hash. */
+static bool xs_stage_refresh_snapshot(struct xs_device *dev, const struct xs_cmd_list *cl,
+        const struct xs_stg_rec *r, const BYTE *source, const struct xs_h128 *hash)
+{
+    UINT32 slot, w;
+    bool stored = false;
+
+    /* Overflow bytes have no shared cache entry to certify them. The
+     * recording itself must stay immutable across queue submissions. */
+    if (r->overflow)
+    {
+        xs_stage_lock(dev);
+        stored = xs_stage_copy_guarded(r->overflow, source, r->size);
+        xs_stage_unlock(dev);
+        return stored;
+    }
+
+    slot = (UINT32)((((r->key_va >> 6) ^ (r->key_va >> 16) ^ (r->copy_sz >> 4))
+            & ((XS_STAGE_CACHE_SIZE / 4u) - 1u)) * 4u);
+    if (hash->lo == r->hash_lo && hash->hi == r->hash_hi)
+    {
+        xs_stage_read_lock(dev);
+        for (w = 0; w < 4u; ++w)
+        {
+            const struct xs_stage_cache_entry *ce = &dev->stage_cache[slot + w];
+            if (ce->host_va == dev->transient_gpu_va + r->ring_off && ce->quarter == r->quarter
+                    && ce->wrap_gen == r->q_gen && ce->hash_lo == hash->lo && ce->hash_hi == hash->hi)
+                break;
+        }
+        ReleaseSRWLockShared(&dev->stage_lock);
+        if (w != 4u) return false;
+    }
+
+    xs_stage_lock(dev);
+    if (xs_snapshot_live(cl, r))
+    {
+        /* Even a faulting copy may have overwritten part of the slot. */
+        for (w = 0; w < 4u; ++w)
+        {
+            struct xs_stage_cache_entry *ce = &dev->stage_cache[slot + w];
+            if (ce->host_va == dev->transient_gpu_va + r->ring_off) ce->quarter = 4;
+        }
+        stored = xs_stage_copy_guarded(dev->transient_ptr + r->ring_off, source, r->size);
+        xs_transient_touch(dev, r->quarter);
+    }
+    xs_stage_unlock(dev);
+    return stored;
+}
+
 void xs_stage_refresh_snapshots(struct xs_device *dev, struct xs_cmd_list *const *lists, UINT count)
 {
     LONG refreshed = 0;
-    UINT i, j, w;
+    UINT i, j;
     UINT64 seen_off[32];
     UINT32 seen_gen[32], seen_n = 0;
 
@@ -1727,9 +1865,9 @@ void xs_stage_refresh_snapshots(struct xs_device *dev, struct xs_cmd_list *const
         {
             const struct xs_stg_rec *r = &cl->stg[j];
             struct xs_h128 cur_hash;
-            UINT32 cache_slot, s;
+            UINT32 s;
             bool already = false;
-            BYTE *snap;
+            BYTE *image;
 
             if (!r->overflow && (r->quarter >= 4 || !xs_snapshot_live(cl, r))) continue;
             for (s = 0; s < seen_n; ++s)
@@ -1741,30 +1879,10 @@ void xs_stage_refresh_snapshots(struct xs_device *dev, struct xs_cmd_list *const
                 seen_gen[seen_n] = r->q_gen;
                 ++seen_n;
             }
-            if (!xs_hash128_guarded(NULL, r->src, r->size, &cur_hash)) continue;
-            cur_hash = xs_stage_snapshot_key(cur_hash, r->size, r->copy_sz);
-            if (cur_hash.lo == r->hash_lo && cur_hash.hi == r->hash_hi) continue;
-            if (r->overflow)
-            {
-                if (xs_stage_copy_guarded(r->overflow, r->src, r->size)) ++refreshed;
-                continue;
-            }
-            snap = dev->transient_ptr + r->ring_off;
-            xs_stage_lock(dev);
-            if (xs_snapshot_live(cl, r)
-                    && xs_stage_copy_guarded(snap, r->src, r->size))
-            {
-                cache_slot = (UINT32)((((r->key_va >> 6) ^ (r->key_va >> 16) ^ (r->copy_sz >> 4))
-                        & ((XS_STAGE_CACHE_SIZE / 4u) - 1u)) * 4u);
-                for (w = 0; w < 4u; ++w)
-                {
-                    struct xs_stage_cache_entry *ce = &dev->stage_cache[cache_slot + w];
-                    if (ce->host_va == dev->transient_gpu_va + r->ring_off) ce->quarter = 4;
-                }
-                xs_transient_touch(dev, r->quarter);
+            if (!xs_stage_sample_snapshot(r, r->overflow ? NULL : &cur_hash, &image)) continue;
+            if (xs_stage_refresh_snapshot(dev, cl, r, image ? image : r->src, r->overflow ? NULL : &cur_hash))
                 ++refreshed;
-            }
-            xs_stage_unlock(dev);
+            if (image) HeapFree(GetProcessHeap(), 0, image);
         }
     }
     if (refreshed) InterlockedExchangeAdd(&dev->stage_n_refresh, refreshed);
@@ -1799,9 +1917,10 @@ void xs_queue_stage_check(struct xs_device *dev, struct xs_cmd_list *const *list
 
 /* [stage-shared-begin] Staging of raw title memory: a snapshot per call (addresses that are baked into a host list),
  * and the mirror slots (descriptor heap slots). */
+static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_for_list(struct xs_device *dev, struct xs_cmd_list *cl,
+        D3D12_GPU_VIRTUAL_ADDRESS key_va, const void *src_ptr, UINT64 byte_size);
 static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_device *dev, struct xs_cmd_list *cl,
         D3D12_GPU_VIRTUAL_ADDRESS key_va, const void *src_ptr, UINT64 byte_size);
-static bool xs_hash128_guarded(void *dst, const void *src, UINT64 len, struct xs_h128 *out);
 static inline LONG64 xs_stage_timing_begin(void)
 {
     static __thread struct xs_ft_sampler timing;
@@ -1836,7 +1955,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_devic
     bool large, hashed = false;
 
     copy_sz = byte_size ? byte_size : 65536;
-    if (copy_sz > 8ull * 1024 * 1024) copy_sz = 8ull * 1024 * 1024;
+    copy_sz = min(copy_sz, XS_STAGE_MAX_BYTES);
     large = copy_sz >= XS_STAGE_LARGE_SNAPSHOT;
     cache_slot = (UINT32)((((key_va >> 6) ^ (key_va >> 16) ^ (copy_sz >> 4)) & ((XS_STAGE_CACHE_SIZE / 4u) - 1u)) * 4u);
 
@@ -1873,10 +1992,15 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_devic
     }
 
     avail = readable_bytes_at(src_ptr, copy_sz);
+    /* A prefix snapshot cannot track a hole which becomes readable
+     * before ExecuteCommandLists. Use the list's pinned mirror instead. */
+    if (avail != copy_sz) return xs_stage_mirror_for_list(dev, cl, key_va, src_ptr, copy_sz);
 
-    if (avail && !large)
+    if (!large)
     {
-        hash = xs_stage_snapshot_key(xs_hash128(NULL, src_ptr, avail), avail, copy_sz);
+        if (!xs_hash128_guarded(NULL, src_ptr, avail, &hash))
+            return xs_stage_mirror_for_list(dev, cl, key_va, src_ptr, copy_sz);
+        hash = xs_stage_snapshot_key(hash, avail, copy_sz);
         hashed = true;
     }
 
@@ -1885,12 +2009,6 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_devic
     {
         xs_stage_unlock(dev);
         return dev->m_NullConstantBufferAddress ? dev->m_NullConstantBufferAddress : 0;
-    }
-    if (!avail)
-    {
-        D3D12_GPU_VIRTUAL_ADDRESS zero_va = dev->transient_gpu_va;
-        xs_stage_unlock(dev);
-        return zero_va;
     }
     if (large)
     {
@@ -1968,23 +2086,28 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_devic
     if (avail > alloc_sz) avail = alloc_sz;
     if (cl) xs_pin_transient_range(cl->alloc, dst_off, alloc_sz);
     else xs_stage_hold_for_submit(dev, dst_off, alloc_sz, NULL);
-    if (large)
     {
         BYTE *dst = dev->transient_ptr + dst_off;
         bool copied;
 
-        /* Reserve the bytes under the ring lock, then let other producers
-         * allocate and publish while we fill this slot. A wrap waits for
-         * the writer as well as the GPU. */
-        ++dev->transient_writes[q];
-        xs_stage_unlock(dev);
+        /* On a miss publish the hash of the actual copy. The guest may
+         * have rewritten or unmapped the source since the lookup. Large
+         * copies can drop the lock while a writer pin prevents wrap. */
+        if (large)
+        {
+            ++dev->transient_writes[q];
+            xs_stage_unlock(dev);
+        }
         copied = xs_hash128_guarded(dst, src_ptr, avail, &hash);
         if (!copied) memset(dst, 0, (SIZE_T)alloc_sz);
         else if (avail < copy_sz && copy_sz <= alloc_sz)
             memset(dst + avail, 0, (SIZE_T)(copy_sz - avail));
-        xs_stage_lock(dev);
-        xs_transient_touch(dev, q);
-        if (!--dev->transient_writes[q]) WakeAllConditionVariable(&dev->transient_write_idle);
+        if (large)
+        {
+            xs_stage_lock(dev);
+            xs_transient_touch(dev, q);
+            if (!--dev->transient_writes[q]) WakeAllConditionVariable(&dev->transient_write_idle);
+        }
         if (!copied)
         {
             InterlockedIncrement(&dev->stage_n_fault);
@@ -1992,12 +2115,6 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_va_to_transient_ring_i(struct xs_devic
             return dev->transient_gpu_va + dst_off;
         }
         hash = xs_stage_snapshot_key(hash, avail, copy_sz);
-    }
-    else
-    {
-        memcpy(dev->transient_ptr + dst_off, src_ptr, (SIZE_T)avail);
-        if (avail < copy_sz && copy_sz <= alloc_sz)
-            memset(dev->transient_ptr + dst_off + avail, 0, (SIZE_T)(copy_sz - avail));
     }
     {
         D3D12_GPU_VIRTUAL_ADDRESS out_va = dev->transient_gpu_va + dst_off;
@@ -2268,7 +2385,7 @@ void xs_cl_sref_merge(struct xs_cmd_list *cl, const struct xs_cmd_list *bundle)
 static inline UINT32 xs_stage_size(UINT64 byte_size)
 {
     if (!byte_size) return 65536u;
-    return byte_size > 8ull * 1024 * 1024 ? 8u * 1024 * 1024 : (UINT32)byte_size;
+    return min(byte_size, XS_STAGE_MAX_BYTES);
 }
 
 /* Hash (with dst: and copy) title memory that can go away during the read. False: it did, and *out is not set. */
@@ -2350,14 +2467,14 @@ static inline void xs_stage_set_contents(struct xs_stage_ent *s, UINT32 avail, c
 
 /* dev->stage_lock held. While s->hashed, the digest describes the first s->avail bytes and the tail is zero.
  * A fresh slot starts with ring garbage and leaves here fully initialized. */
-static void xs_stage_store_locked(struct xs_device *dev, struct xs_stage_ent *s, UINT64 avail, bool fresh,
+static void xs_stage_store_locked(struct xs_device *dev, struct xs_stage_ent *s, const BYTE *src, UINT64 avail, bool fresh,
         struct xs_stage_sync_stats *stats)
 {
     BYTE *dst = s->spill ? s->spill->data : dev->transient_ptr + s->ring_off;
     struct xs_h128 h;
 
     if (avail > s->size) avail = s->size;
-    if (avail && xs_stage_content_guarded(dst, s->src, avail, &h))
+    if (avail && xs_stage_content_guarded(dst, src, avail, &h))
     {
         if (avail < s->size && !(s->hashed && s->avail == (UINT32)avail))
             memset(dst + avail, 0, (SIZE_T)(s->size - avail));
@@ -2488,6 +2605,9 @@ static bool xs_stage_publish_locked(struct xs_device *dev, const struct xs_stage
         const struct gameos_read_epoch *epoch, UINT64 copy_seq, struct xs_stage_sync_stats *stats)
 {
     struct xs_stage_ent *s = &dev->stage_ents[v->ent];
+    struct xs_h128 content;
+    BYTE *image = NULL;
+    bool partial = avail < v->size;
 
     if (!xs_stage_view_matches(v, s)) return false;
     /* A copy made outside the lock must not replace a newer publication
@@ -2498,6 +2618,20 @@ static bool xs_stage_publish_locked(struct xs_device *dev, const struct xs_stage
         snapshot = NULL;
         observed = NULL;
     }
+    if (partial && (!epoch || !xs_read_epoch_current(epoch)))
+    {
+        /* No contiguous layout proof covers the suffix. Sample the live
+         * reservation after rechecking the mirror generation, and use the
+         * same ordered publication path as for a contiguous change. */
+        if ((image = xs_stage_gather(v->src, v->size, avail)))
+        {
+            avail = v->size;
+            snapshot = image;
+            content = xs_stage_content(NULL, image, avail);
+            observed = &content;
+        }
+    }
+    if (!avail) return false; /* Wholly hidden: keep the previous GPU contents. */
     if (observed && s->hashed && s->avail == avail && s->h_lo == observed->lo && s->h_hi == observed->hi)
         ++stats->same; /* another thread already published these bytes */
     else
@@ -2521,9 +2655,10 @@ static bool xs_stage_publish_locked(struct xs_device *dev, const struct xs_stage
             ++stats->copied;
             stats->bytes += avail;
         }
-        else xs_stage_store_locked(dev, s, avail, false, stats);
+        else xs_stage_store_locked(dev, s, s->src, avail, false, stats);
     }
-    return s->hashed && s->avail == s->size;
+    if (image) HeapFree(GetProcessHeap(), 0, image);
+    return !partial && s->hashed && s->avail == s->size;
 }
 
 /* dev->lock NOT held. Make the slot of the entry seen as v equal to title memory.
@@ -2536,15 +2671,21 @@ static bool xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *
         const struct xs_h128 *observed, struct gameos_read_epoch *epoch, UINT64 copy_seq,
         struct xs_stage_sync_stats *stats)
 {
+    struct gameos_read_epoch local = {0};
     BYTE snapshot[2048], *capture = NULL;
     bool queried_layout = avail == ~0ull;
     struct xs_h128 h;
     bool have_h = false, complete;
     UINT64 safe;
 
+    if (!epoch)
+    {
+        if (!queried_layout && v->readable == avail) local = v->read_epoch;
+        epoch = &local;
+    }
     if (queried_layout) avail = xs_mirror_readable_bytes_at(v->src, v->size, epoch);
-    if (!avail) return false; /* unmapped: the slot keeps what the GPU last saw */
-    if (v->hashed && avail == v->avail)
+    if (!avail && epoch->sequence) return false;
+    if (v->hashed && avail == v->avail && (avail == v->size || epoch->sequence))
     {
         if (observed)
         {
@@ -2553,7 +2694,7 @@ static bool xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *
         }
         else
         {
-            if (epoch && epoch->sequence && avail == v->size && avail <= sizeof(snapshot)
+            if (epoch->sequence && avail == v->size && avail <= sizeof(snapshot)
                     && v->content_generation != UINT32_MAX)
                 capture = snapshot;
             have_h = xs_stage_content_guarded(capture, v->src, avail, &h);
@@ -2572,7 +2713,7 @@ static bool xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *
             have_h ? capture : NULL, epoch, copy_seq, stats);
     /* A changed range already owns the publish lock. Retain its new
      * layout proof so the next view lookup can use the bounded read. */
-    if (complete && queried_layout && epoch && avail == v->size && xs_read_epoch_current(epoch))
+    if (complete && queried_layout && avail == v->size && xs_read_epoch_current(epoch))
     {
         struct xs_stage_ent *s = &dev->stage_ents[v->ent];
 
@@ -2586,10 +2727,12 @@ static bool xs_stage_refresh(struct xs_device *dev, const struct xs_stage_view *
 /* Find or make the slot under the device lock and note it in the list. */
 static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, struct xs_cmd_list *cl,
         struct xs_stage_ref *cached, struct xs_stage_watch_entry *watched,
-        struct xs_stage_watch_cache *watch, D3D12_GPU_VIRTUAL_ADDRESS key_va, const BYTE *src, UINT32 size)
+        struct xs_stage_watch_cache *watch, D3D12_GPU_VIRTUAL_ADDRESS key_va, const BYTE *src, UINT32 size,
+        BYTE **image)
 {
     enum { WATCH_CAPTURE_LIMIT = 1024 };
-    D3D12_GPU_VIRTUAL_ADDRESS out_va;
+    D3D12_GPU_VIRTUAL_ADDRESS out_va, zero_va = 0;
+    const BYTE *bytes = src;
     struct gameos_read_epoch epoch = {0};
     struct xs_stage_view v;
     struct xs_stage_ent *s;
@@ -2603,7 +2746,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
 
     /* Fast shared-read path for recording threads: ~98% of slow-path misses hit an
      * existing mirror entry and only need to record a CL sref note + touch quarter. */
-    if (cl && dev->transient_gpu_va && (UINT64)size + 4096u + 256u <= (dev->transient_size >> 2))
+    if (cl && dev->transient_gpu_va)
     {
         xs_stage_read_lock(dev);
         if (dev->transient_gpu_va && (e = xs_stage_find_locked(dev, key_va, src, size)))
@@ -2630,13 +2773,14 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
         }
         else
         {
+            zero_va = dev->transient_gpu_va;
             ReleaseSRWLockShared(&dev->stage_lock);
         }
     }
     /* Fast shared-read path for watch-scan workers (cl == NULL, watch != NULL) and page-flush workers
      * (cl == NULL, watch == NULL): ~95% of entries already exist and have unchanged hashes, so look up
      * under shared stage_lock and hash/verify completely outside the lock via xs_stage_refresh(). */
-    else if (!cl && dev->transient_gpu_va && (UINT64)size + 4096u + 256u <= (dev->transient_size >> 2))
+    else if (!cl && dev->transient_gpu_va)
     {
         xs_stage_read_lock(dev);
         if (dev->transient_gpu_va)
@@ -2688,123 +2832,115 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
                 return out_va;
             }
         }
+        zero_va = dev->transient_gpu_va;
         ReleaseSRWLockShared(&dev->stage_lock);
     }
 
-    xs_stage_lock(dev);
-    if (!ensure_transient_ring_locked(dev))
+    /* A miss in the shared lookup needs no writer lock for the VM
+     * probe. A heap walk may immediately use the immutable zero range,
+     * but a recorded reference needs its own slot for post-bind writes. */
+    if (!zero_va)
     {
-        xs_stage_unlock(dev);
-        return dev->m_NullConstantBufferAddress ? dev->m_NullConstantBufferAddress : 0;
-    }
-    if ((UINT64)size + 4096u + 256u > (dev->transient_size >> 2))
-    {
-        /* a ring too small for a slot of this size: snapshot, clamped there */
-        xs_stage_unlock(dev);
-        return xs_stage_va_to_transient_ring_i(dev, cl, key_va, src, size);
-    }
-    e = 0;
-    /* A walk across consecutive guest ranges often revisits consecutive
-     * entries. A hint can survive alias changes and quarter reuse, so
-     * check the same complete key as the hash table under the ring lock. */
-    if (watch && (hint = watch->lookup_hint) && (UINT32)key_va - (UINT32)(hint >> 32) <= 4096
-            && (UINT32)hint < dev->stage_ent_count)
-    {
-        s = &dev->stage_ents[(UINT32)hint];
-        if (s->key_va == key_va && s->src == src && s->size == size) e = (UINT32)hint;
-    }
-    if (!e && !(e = xs_stage_find_locked(dev, key_va, src, size)))
-    {
-        /* First use of the range: it needs a slot. Probe the memory without the lock. */
-        xs_stage_unlock(dev);
-        avail = xs_mirror_readable_bytes_at(src, size, &epoch);
         xs_stage_lock(dev);
-        if (!avail)
+        if (!ensure_transient_ring_locked(dev))
         {
-            out_va = dev->transient_gpu_va; /* zeroed scratch page, as for a snapshot */
             xs_stage_unlock(dev);
-            return out_va;
+            return dev->m_NullConstantBufferAddress ? dev->m_NullConstantBufferAddress : 0;
+        }
+        zero_va = dev->transient_gpu_va;
+        if ((e = xs_stage_find_locked(dev, key_va, src, size))) goto found;
+        xs_stage_unlock(dev);
+    }
+
+    avail = xs_mirror_readable_bytes_at(src, size, &epoch);
+    if (avail < size && !epoch.sequence && (*image = xs_stage_gather(src, size, avail)))
+        bytes = *image;
+    else if (!cl && !avail)
+        return zero_va;
+
+    xs_stage_lock(dev);
+    if (!(e = xs_stage_find_locked(dev, key_va, src, size)))
+    {
+        static int s_stage_unlock = -1;
+        if (s_stage_unlock < 0)
+        {
+            const char *env = XS_GETENV("XS_STAGE_UNLOCK");
+            s_stage_unlock = !(env && env[0] == '0' && !env[1]);
+        }
+        /* The allocation can drop the lock while it waits for a writer. */
+        if (!transient_alloc_locked(dev, ((UINT64)size + XS_STAGE_ALIGNMENT - 1) & ~(XS_STAGE_ALIGNMENT - 1),
+                &dst_off, &q, &q_gen))
+        {
+            /* The wait in the ring allocator can admit a concurrent
+             * creation of the same view. Recheck before taking storage. */
+            if (!(e = xs_stage_find_locked(dev, key_va, src, size)))
+            {
+                struct xs_mirror_spill *spill = xs_allocate_mirror_spill(dev, size);
+                q = dev->transient_head / (dev->transient_size >> 2);
+                q_gen = dev->transient_q_gen[q];
+                if (!spill || !(e = xs_stage_insert_locked(dev, key_va, src, size,
+                        spill->va - dev->transient_gpu_va, q, q_gen)))
+                {
+                    if (spill) spill->occupied = false;
+                    xs_stage_unlock(dev);
+                    return 0;
+                }
+                dev->stage_ents[e].spill = spill;
+                created = true;
+            }
         }
         if (!(e = xs_stage_find_locked(dev, key_va, src, size)))
         {
-            static int s_stage_unlock = -1;
-            if (s_stage_unlock < 0)
+            if (s_stage_unlock)
             {
-                const char *env = XS_GETENV("XS_STAGE_UNLOCK");
-                s_stage_unlock = !(env && env[0] == '0' && !env[1]);
-            }
-            /* The allocation can drop the lock while it waits for a writer. */
-            if (!transient_alloc_locked(dev, ((UINT64)size + XS_STAGE_ALIGNMENT - 1) & ~(XS_STAGE_ALIGNMENT - 1),
-                    &dst_off, &q, &q_gen))
-            {
-                /* The wait in the ring allocator can admit a concurrent
-                 * creation of the same view. Recheck before taking storage. */
-                if (!(e = xs_stage_find_locked(dev, key_va, src, size)))
+                /* Pin quarter q via transient_writes[q], then copy & hash outside stage_lock so
+                 * cold guest page touches and large memcpys never stall sibling recording threads. */
+                BYTE *dst = dev->transient_ptr + dst_off;
+                pre_avail = *image ? size : avail;
+                ++dev->transient_writes[q];
+                xs_stage_unlock(dev);
+                pre_copied = pre_avail && xs_stage_content_guarded(dst, bytes, pre_avail, &pre_h);
+                if (pre_copied)
                 {
-                    struct xs_mirror_spill *spill = xs_allocate_mirror_spill(dev, size);
-                    q = dev->transient_head / (dev->transient_size >> 2);
-                    q_gen = dev->transient_q_gen[q];
-                    if (!spill || !(e = xs_stage_insert_locked(dev, key_va, src, size,
-                            spill->va - dev->transient_gpu_va, q, q_gen)))
-                    {
-                        if (spill) spill->occupied = false;
-                        xs_stage_unlock(dev);
-                        return 0;
-                    }
-                    dev->stage_ents[e].spill = spill;
-                    created = true;
+                    if (pre_avail < size) memset(dst + pre_avail, 0, (SIZE_T)(size - pre_avail));
                 }
+                else
+                    memset(dst, 0, size);
+                xs_stage_lock(dev);
+                xs_transient_touch(dev, q);
+                if (!--dev->transient_writes[q]) WakeAllConditionVariable(&dev->transient_write_idle);
+                pre_filled = true;
             }
             if (!(e = xs_stage_find_locked(dev, key_va, src, size)))
             {
-                if (s_stage_unlock)
+                if (!(e = xs_stage_insert_locked(dev, key_va, src, size, dst_off, q, q_gen)))
                 {
-                    /* Pin quarter q via transient_writes[q], then copy & hash outside stage_lock so
-                     * cold guest page touches and large memcpys never stall sibling recording threads. */
-                    BYTE *dst = dev->transient_ptr + dst_off;
-                    pre_avail = avail > size ? (UINT64)size : avail;
-                    ++dev->transient_writes[q];
+                    /* no entry to be had: a copy of this moment that nobody shares or follows up */
+                    static LONG s_full;
+                    LONG n = InterlockedIncrement(&s_full);
+                    if (n <= 8 || !(n & (n - 1)))
+                        WARN("STAGE_MIRROR_FULL #%ld va=%#I64x size=%u entries=%u\n", (long)n, key_va, size,
+                                dev->stage_ent_count);
+                    if (!pre_filled)
+                    {
+                        BYTE *dst = dev->transient_ptr + dst_off;
+                        struct xs_h128 h;
+                        if (*image) avail = size;
+                        if (!xs_hash128_guarded(dst, bytes, avail, &h)) avail = 0;
+                        if (avail < size) memset(dst + avail, 0, (SIZE_T)(size - avail));
+                    }
+                    out_va = dev->transient_gpu_va + dst_off;
+                    if (cl) xs_pin_transient_range(cl->alloc, dst_off, size);
+                    else xs_stage_hold_for_submit(dev, dst_off, size, NULL);
                     xs_stage_unlock(dev);
-                    pre_copied = pre_avail && xs_stage_content_guarded(dst, src, pre_avail, &pre_h);
-                    if (pre_copied)
-                    {
-                        if (pre_avail < size) memset(dst + pre_avail, 0, (SIZE_T)(size - pre_avail));
-                    }
-                    else
-                        memset(dst, 0, size);
-                    xs_stage_lock(dev);
-                    xs_transient_touch(dev, q);
-                    if (!--dev->transient_writes[q]) WakeAllConditionVariable(&dev->transient_write_idle);
-                    pre_filled = true;
+                    return out_va;
                 }
-                if (!(e = xs_stage_find_locked(dev, key_va, src, size)))
-                {
-                    if (!(e = xs_stage_insert_locked(dev, key_va, src, size, dst_off, q, q_gen)))
-                    {
-                        /* no entry to be had: a copy of this moment that nobody shares or follows up */
-                        static LONG s_full;
-                        LONG n = InterlockedIncrement(&s_full);
-                        if (n <= 8 || !(n & (n - 1)))
-                            WARN("STAGE_MIRROR_FULL #%ld va=%#I64x size=%u entries=%u\n", (long)n, key_va, size,
-                                    dev->stage_ent_count);
-                        if (!pre_filled)
-                        {
-                            BYTE *dst = dev->transient_ptr + dst_off;
-                            struct xs_h128 h;
-                            if (!xs_hash128_guarded(dst, src, avail, &h)) avail = 0;
-                            if (avail < size) memset(dst + avail, 0, (SIZE_T)(size - avail));
-                        }
-                        out_va = dev->transient_gpu_va + dst_off;
-                        if (cl) xs_pin_transient_range(cl->alloc, dst_off, size);
-                        else xs_stage_hold_for_submit(dev, dst_off, size, NULL);
-                        xs_stage_unlock(dev);
-                        return out_va;
-                    }
-                    created = true;
-                }
+                created = true;
             }
         }
     }
+
+found:
     s = &dev->stage_ents[e];
     if (watch) watch->lookup_hint = (key_va << 32) | (e + 1);
     out_va = dev->transient_gpu_va + s->ring_off;
@@ -2854,10 +2990,10 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
             }
         }
         else
-            xs_stage_store_locked(dev, s, avail, true, stats);
+            xs_stage_store_locked(dev, s, bytes, *image ? size : avail, true, stats);
         s->read_epoch = epoch;
         s->readable = avail;
-        if (watched && s->hashed && s->avail == s->size) watched->epoch = epoch;
+        if (watched && avail == size && s->hashed && s->avail == size) watched->epoch = epoch;
         if (watched) ++stats->created;
         else InterlockedIncrement(&dev->stage_n_new);
         xs_stage_unlock(dev);
@@ -2930,22 +3066,21 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_slow(struct xs_device *dev, str
 
 /* Host address of the mirror slot of byte_size bytes of title memory at src_ptr, used through Xbox address key_va.
  * A descriptor table bind notes the slot in its list; other callers bring it up to date before returning. */
-static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror(struct xs_device *dev,
+static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror_for_list(struct xs_device *dev, struct xs_cmd_list *cl,
         D3D12_GPU_VIRTUAL_ADDRESS key_va, const void *src_ptr, UINT64 byte_size)
 {
     struct xs_stage_ref *ref = NULL, *cached = NULL;
     struct xs_stage_watch_entry *watched = NULL;
     struct xs_stage_context *context;
     struct xs_stage_watch_cache *watch = NULL;
-    struct xs_cmd_list *cl;
+    BYTE *image = NULL;
     D3D12_GPU_VIRTUAL_ADDRESS r;
     UINT32 size;
     LONG64 ft0;
 
-    if (xs_stage_legacy()) return xs_stage_va_to_transient_ring(dev, xs_stage_context.list, key_va, src_ptr, byte_size);
     size = xs_stage_size(byte_size);
     context = &xs_stage_context;
-    if ((cl = context->list))
+    if (cl)
     {
         /* This recording owns a pin. Other pages of the same quarter can
          * be recycled without invalidating the list's address. */
@@ -3007,9 +3142,17 @@ static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror(struct xs_device *dev,
         }
     }
     ft0 = xs_stage_timing_begin();
-    r = xs_stage_mirror_slow(dev, cl, cached, watched, watched ? watch : NULL, key_va, src_ptr, size);
+    r = xs_stage_mirror_slow(dev, cl, cached, watched, watched ? watch : NULL, key_va, src_ptr, size, &image);
+    if (image) HeapFree(GetProcessHeap(), 0, image);
     xs_ft_sample_end(XS_FT_STAGE, ft0);
     return r;
+}
+
+static D3D12_GPU_VIRTUAL_ADDRESS xs_stage_mirror(struct xs_device *dev,
+        D3D12_GPU_VIRTUAL_ADDRESS key_va, const void *src_ptr, UINT64 byte_size)
+{
+    if (xs_stage_legacy()) return xs_stage_va_to_transient_ring(dev, xs_stage_context.list, key_va, src_ptr, byte_size);
+    return xs_stage_mirror_for_list(dev, xs_stage_context.list, key_va, src_ptr, byte_size);
 }
 
 #define XS_STAGE_SYNC_BATCH 64u
@@ -3028,7 +3171,8 @@ static UINT64 xs_stage_view_readable(const struct xs_stage_view *view)
 static FORCEINLINE bool xs_stage_read_matches(const struct xs_stage_view *view, struct xs_stage_read *read, UINT64 avail)
 {
     read->avail = avail;
-    if (!view->hashed || !avail || avail != view->avail) return false;
+    if (!view->hashed || !avail || avail != view->avail
+            || (avail != view->size && !view->read_epoch.sequence)) return false;
     read->hash = xs_stage_content(NULL, view->src, avail);
     return read->hash.lo == view->h_lo && read->hash.hi == view->h_hi;
 }
@@ -3087,13 +3231,13 @@ static void xs_stage_publish_views(struct xs_device *dev, const struct xs_stage_
         const struct xs_stage_view *view = &views[i];
         UINT64 avail = reads ? reads[i].avail : xs_stage_view_readable(view);
 
-        if (!avail) continue;
-        if (!reads || avail == ~0ull || view->size > byte_limit)
+        if (!reads || avail != view->size || view->size > byte_limit)
         {
             if (count) xs_stage_unlock(dev);
             count = bytes = 0;
             xs_stage_refresh(dev, view, &safe_epoch, avail,
-                    reads && view->hashed && avail == view->avail ? &reads[i].hash : NULL, NULL, copy_seq, stats);
+                    reads && view->hashed && avail == view->size && avail == view->avail
+                    ? &reads[i].hash : NULL, NULL, copy_seq, stats);
             continue;
         }
         /* Bound the lock hold by the whole slot, including any tail that
@@ -3132,7 +3276,7 @@ static void xs_stage_query_layout(struct xs_device *dev, struct xs_stage_view *v
 
     if ((needed == 1 || !ReadAcquire(&batch_unavailable)) && (call = xs_watch_graphics_call()))
     {
-        status = call(GAMEOS_QUERY_READABLE_RANGES, ranges, needed * sizeof(*ranges), epochs, needed * sizeof(*epochs));
+        status = call(GAMEOS_QUERY_STAGE_RANGES, ranges, needed * sizeof(*ranges), epochs, needed * sizeof(*epochs));
         if (needed > 1 && (status == STATUS_INVALID_PARAMETER || status == STATUS_NOT_SUPPORTED
                 || status == STATUS_NOT_IMPLEMENTED)) InterlockedExchange(&batch_unavailable, 1);
     }
@@ -3353,11 +3497,11 @@ struct xs_stage_late *xs_stage_late_capture(struct xs_device *dev, struct xs_cmd
         {
             struct xs_stg_rec *r = &late->stg[late->stg_count];
             struct xs_h128 h;
+            BYTE *image;
 
             *r = cl->stg[j];
-            /* the hand-over may have refreshed the snapshot: what counts is the memory as it is now */
-            if (r->quarter >= 4 || !r->size || !xs_hash128_guarded(NULL, r->src, r->size, &h)) continue;
-            h = xs_stage_snapshot_key(h, r->size, r->copy_sz);
+            if (r->quarter >= 4 || !r->size || !xs_stage_sample_snapshot(r, &h, &image)) continue;
+            if (image) HeapFree(GetProcessHeap(), 0, image);
             r->hash_lo = h.lo;
             r->hash_hi = h.hi;
             ++late->stg_count;
@@ -3486,12 +3630,16 @@ UINT64 xs_stage_late_sync(struct xs_device *dev, struct xs_stage_late *const *la
         {
             struct xs_stg_rec *r = &late->stg[j];
             struct xs_h128 h;
+            BYTE *image;
 
             if (!r->size || dev->transient_q_gen[r->quarter] != r->q_gen) continue;
             ++snaps;
-            if (!xs_hash128_guarded(NULL, r->src, r->size, &h)) continue;
-            h = xs_stage_snapshot_key(h, r->size, r->copy_sz);
-            if (h.lo == r->hash_lo && h.hi == r->hash_hi) continue;
+            if (!xs_stage_sample_snapshot(r, &h, &image)) continue;
+            if (h.lo == r->hash_lo && h.hi == r->hash_hi)
+            {
+                if (image) HeapFree(GetProcessHeap(), 0, image);
+                continue;
+            }
             ++snap_changed;
             bytes += r->size;
             if (!first_va)
@@ -3501,12 +3649,15 @@ UINT64 xs_stage_late_sync(struct xs_device *dev, struct xs_stage_late *const *la
             }
             r->hash_lo = h.lo;
             r->hash_hi = h.hi;
-            if (!resync || !dev->transient_ptr) continue;
-            xs_stage_lock(dev);
-            if (dev->transient_q_gen[r->quarter] == r->q_gen
-                    && xs_stage_copy_guarded(dev->transient_ptr + r->ring_off, r->src, r->size))
-                xs_transient_touch(dev, r->quarter);
-            xs_stage_unlock(dev);
+            if (resync && dev->transient_ptr)
+            {
+                xs_stage_lock(dev);
+                if (dev->transient_q_gen[r->quarter] == r->q_gen
+                        && xs_stage_copy_guarded(dev->transient_ptr + r->ring_off, image ? image : r->src, r->size))
+                    xs_transient_touch(dev, r->quarter);
+                xs_stage_unlock(dev);
+            }
+            if (image) HeapFree(GetProcessHeap(), 0, image);
         }
     }
     if (resync) xs_stage_add_sync_stats(dev, &stats);

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 import runpy
+import struct
 import subprocess
 import time
 
@@ -291,7 +292,97 @@ def journal(start, end):
                           capture_output=True, text=True, errors="replace", timeout=10)
 
 
-def analyze(log, exit_code=None, shader_dir=None, use_journal=False, start=None, end=None, pid=None):
+def dump_exception(stream):
+    """Read MINIDUMP_EXCEPTION_STREAM and bounded evidence from the saved context."""
+    def read(offset, size):
+        stream.seek(offset)
+        data = stream.read(size)
+        if len(data) != size:
+            raise ValueError("Truncated minidump")
+        return data
+
+    def unpack(offset, fmt):
+        return struct.unpack(fmt, read(offset, struct.calcsize(fmt)))
+
+    signature, version, count, directory, _, timestamp, _ = unpack(0, "<4sIIIIIQ")
+    if signature != b"MDMP" or version & 0xffff != 0xa793 or count > 256:
+        raise ValueError("Invalid minidump header")
+    streams = {}
+    for kind, size, offset in struct.iter_unpack("<III", read(directory, 12 * count)):
+        if kind in (3, 4, 6, 7, 0xfff0):
+            if kind in streams:
+                raise ValueError(f"Duplicate minidump stream {kind}")
+            streams[kind] = offset, size
+
+    def entries(kind, stride):
+        if kind not in streams:
+            return
+        offset, size = streams[kind]
+        n, = unpack(offset, "<I")
+        if n > 16384 or 4 + stride * n > size:
+            raise ValueError(f"Invalid record count in minidump stream {kind}")
+        for i in range(n):
+            yield offset + 4 + i * stride
+
+    if 6 not in streams or streams[6][1] < 168:
+        raise ValueError("Missing or short minidump exception stream")
+    offset = streams[6][0]
+    tid, code, pc, n = unpack(offset, "<I4xI12xQI")
+    if n > 15:
+        raise ValueError("Invalid exception parameter count")
+
+    # The second list is Wine's native module stream (dbghelp/minidump.c).
+    modules = []
+    for kind in (4, 0xfff0):
+        for entry in entries(kind, 108):
+            base, size, name = unpack(entry, "<QI8xI")
+            modules.append((base, base + size, name, kind))
+
+    def resolve(address):
+        for lo, hi, name, kind in modules:
+            if lo <= address < hi:
+                length, = unpack(name, "<I")
+                if length > 65536 or length % 2:
+                    raise ValueError("Invalid minidump module name")
+                path = read(name + 4, length).decode("utf-16le", errors="replace")
+                return dict(module=path.replace("\\", "/").rsplit("/", 1)[-1],
+                            rva=hex(address - lo), native=kind == 0xfff0)
+        return None
+
+    result = dict(timestamp=timestamp, thread=hex(tid), code=f"0x{code:08x}",
+                  pc=hex(pc), location=resolve(pc))
+    if code in (0xc0000005, 0xc0000006) and n >= 2:
+        access, address = unpack(offset + 40, "<QQ")
+        result.update(access={0: "read", 1: "write", 8: "execute"}.get(access, "unknown"),
+                      fault_address=hex(address))
+
+    # A reporting thread can enter the dump handler much later. Use the
+    # exception's AMD64 CONTEXT_CONTROL.Rsp, never the handler's current RSP.
+    length, context = unpack(offset + 160, "<II")
+    if (7 not in streams or streams[7][1] < 2 or unpack(streams[7][0], "<H")[0] != 9
+            or length < 256 or unpack(context + 48, "<I")[0] & 0x100001 != 0x100001):
+        return result
+    sp, = unpack(context + 152, "<Q")
+    for entry in entries(3, 48):
+        thread, start, size, data = unpack(entry, "<I20xQII")
+        if thread != tid or not data or not start <= sp < start + size:
+            continue
+        # These are pointers into images, not unwound calls. Never export
+        # unrelated stack data, paths or instructions.
+        candidates = []
+        stack = read(data + sp - start, min(start + size - sp, 4096) & ~7)
+        for i, (word,) in enumerate(struct.iter_unpack("<Q", stack)):
+            location = resolve(word)
+            if location:
+                candidates.append(dict(stack_offset=hex(8 * i), **location))
+                if len(candidates) == 16:
+                    break
+        result["stack_candidates"] = candidates
+        break
+    return result
+
+
+def analyze(log, exit_code=None, shader_dir=None, use_journal=False, start=None, end=None, pid=None, minidump=None):
     with log.open(errors="replace") as stream:
         result = collect(stream)
     run = result["run"]
@@ -300,6 +391,12 @@ def analyze(log, exit_code=None, shader_dir=None, use_journal=False, start=None,
     except (OSError, ValueError, KeyError, TypeError) as error:
         result["warnings"].append(f"Memory samples unavailable ({error}).")
     result.update(log=str(log.resolve()), exit_code=exit_code, kernel=[])
+    if minidump is not None:
+        try:
+            with minidump.open("rb") as stream:
+                result["minidump"] = dump_exception(stream)
+        except (OSError, ValueError) as error:
+            result["warnings"].append(f"Minidump unavailable ({error}).")
     if use_journal:
         try:
             start = int(start or run.get("start", 0))
@@ -337,6 +434,7 @@ def main():
     parser.add_argument("--monitor", metavar="SCOPE", help="Sample the named cgroup during play, then exit.")
     parser.add_argument("--output", type=Path, help="Write a new JSON file instead of stdout.")
     parser.add_argument("--shader-dir", type=Path)
+    parser.add_argument("--minidump", type=Path, help="Read the matching title exception dump.")
     parser.add_argument("--exit-code", type=int)
     parser.add_argument("--journal", action="store_true", help="Read matching kernel events from this boot.")
     parser.add_argument("--start", type=int, help="Unix seconds. Defaults to XS_RUN start in the log.")
@@ -346,7 +444,8 @@ def main():
     if args.monitor:
         monitor(args.log, args.monitor)
         return
-    result = analyze(args.log, args.exit_code, args.shader_dir, args.journal, args.start, args.end, args.pid)
+    result = analyze(args.log, args.exit_code, args.shader_dir, args.journal, args.start, args.end, args.pid,
+                     args.minidump)
     text = json.dumps(result, indent=2)
     if args.output:
         with args.output.open("x") as stream:

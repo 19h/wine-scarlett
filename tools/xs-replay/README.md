@@ -1319,6 +1319,12 @@ new owner intact and must not map the evicted page. In `DESC_DIAG`,
 discarded off-page entries since device creation. Neither counter includes
 hidden source tokens or the separate raw image sweep.
 
+Run `0 --parallel-revoke` to exercise eight concurrent descriptor publishers
+on separate pages of one heap. The test forces owner hash collisions, then
+releases every other resource while the workers keep copying live views.
+It checks both heaps after each phase and after final release. Repeat with
+`XS_DESC_STRIPE_LOCK=0` for the global locking path.
+
 `xs-texture-srv-cache-parity.c` creates SRVs through the Scarlett device
 and verifies the resulting host descriptors through fenced shader readback.
 Its arguments are whether to expect cached views, the number of recording

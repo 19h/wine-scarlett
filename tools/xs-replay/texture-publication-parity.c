@@ -64,6 +64,112 @@ static void *host_view(const struct xs_desc_heap *heap)
     return view;
 }
 
+enum { PUBLISHERS = 8, SLOTS = 1u << XS_DESC_PAGE_SHIFT, OWNERS = 160 };
+
+struct publisher
+{
+    struct xs_device *device;
+    struct xs_desc_heap *dst, *src;
+    HANDLE start;
+    UINT page, odd_only;
+};
+
+static DWORD WINAPI publish_page(void *arg)
+{
+    struct publisher *p = arg;
+    copy_desc_fn copy = METHOD(p->device, 24, copy_desc_fn);
+    UINT pass, i, base = p->page * SLOTS;
+
+    if (WaitForSingleObject(p->start, 5000) != WAIT_OBJECT_0) return 1;
+    for (pass = 0; pass < 16; ++pass)
+    {
+        for (i = p->odd_only; i < SLOTS / 2; i += 1 + p->odd_only)
+        {
+            /* Mix hot chains, repeated copies and moves between buckets.
+             * The final pass restores the source order on every page. */
+            UINT from = pass == 15 ? i : pass % 4 == 0 ? p->odd_only : (i + 14 * (pass / 2)) % (SLOTS / 2);
+            D3D12_CPU_DESCRIPTOR_HANDLE dst = {(SIZE_T)p->dst->shadow_cpu + (base + 2 * i) * p->dst->xbox_inc};
+            D3D12_CPU_DESCRIPTOR_HANDLE src = {(SIZE_T)p->src->shadow_cpu + (base + 2 * from) * p->src->xbox_inc};
+
+            /* A single token can be deferred until the next bind or submit. */
+            copy(p->device, 2, dst, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
+    }
+    return 0;
+}
+
+static int check_parallel_revocation(HMODULE dll, struct xs_device *device)
+{
+    const D3D12_DESCRIPTOR_HEAP_DESC visible = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            PUBLISHERS * SLOTS, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    const D3D12_DESCRIPTOR_HEAP_DESC cpu = {visible.Type, visible.NumDescriptors};
+    const D3D12_RESOURCE_DESC desc = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 4, 4, 1, 1,
+            DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, 0};
+    const D3D12_HEAP_PROPERTIES props = {D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1};
+    struct publisher jobs[PUBLISHERS];
+    struct xs_resource *owners[OWNERS];
+    struct xs_desc_heap *dst, *src;
+    HANDLE threads[PUBLISHERS], start;
+    UINT phase, i;
+    DWORD result;
+
+    CHECK(METHOD(device, 14, heap_fn)(device, &visible, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&dst));
+    CHECK(METHOD(device, 14, heap_fn)(device, &cpu, GUID_EXPORT(IID_ID3D12DescriptorHeap), (void **)&src));
+    /* More owners than buckets forces collisions even with ideal hashing. */
+    for (i = 0; i < OWNERS; ++i)
+        CHECK(METHOD(device, 27, committed_fn)(device, &props, 0, &desc, D3D12_RESOURCE_STATE_COMMON,
+                NULL, GUID_EXPORT(IID_ID3D12Resource), (void **)&owners[i]));
+    for (i = 0; i < cpu.NumDescriptors; ++i)
+        METHOD(device, 18, srv_fn)(device, owners[i / 2 % OWNERS], NULL,
+                (D3D12_CPU_DESCRIPTOR_HANDLE){(SIZE_T)src->shadow_cpu + i * src->xbox_inc});
+
+    for (phase = 0; phase < 2; ++phase)
+    {
+        EXPECT((start = CreateEventW(NULL, TRUE, FALSE, NULL)));
+        for (i = 0; i < PUBLISHERS; ++i)
+        {
+            jobs[i] = (struct publisher){device, dst, src, start, i, phase};
+            EXPECT((threads[i] = CreateThread(NULL, 0, publish_page, &jobs[i], 0, NULL)));
+        }
+        EXPECT(SetEvent(start));
+        /* Release even owners while the workers rewrite only odd pairs.
+         * Publishers and release can share chains but never a live source. */
+        if (phase)
+            for (i = 0; i < OWNERS; i += 2)
+            {
+                EXPECT(!IUnknown_Release((IUnknown *)owners[i]));
+                owners[i] = NULL;
+            }
+        EXPECT(WaitForMultipleObjects(PUBLISHERS, threads, TRUE, 10000) == WAIT_OBJECT_0);
+        for (i = 0; i < PUBLISHERS; ++i)
+        {
+            EXPECT(GetExitCodeThread(threads[i], &result) && !result);
+            CloseHandle(threads[i]);
+        }
+        CloseHandle(start);
+        for (i = 0; i < visible.NumDescriptors; ++i)
+        {
+            if (dst->entries[i].res != owners[i / 2 % OWNERS] || src->entries[i].res != owners[i / 2 % OWNERS])
+            {
+                fprintf(stderr, "phase %u slot %u expected %p, source %p, destination %p\n",
+                        phase, i, owners[i / 2 % OWNERS], src->entries[i].res, dst->entries[i].res);
+                return 2;
+            }
+        }
+    }
+    for (i = 1; i < OWNERS; i += 2)
+        EXPECT(!IUnknown_Release((IUnknown *)owners[i]));
+    for (i = 0; i < visible.NumDescriptors; ++i)
+    {
+        EXPECT(!dst->entries[i].res && dst->entries[i].kind == XS_DESC_EMPTY);
+        EXPECT(!src->entries[i].res && src->entries[i].kind == XS_DESC_EMPTY);
+    }
+    IUnknown_Release((IUnknown *)src);
+    IUnknown_Release((IUnknown *)dst);
+    puts("Parallel descriptor copies, collision handling and concurrent revocation passed.");
+    return 0;
+}
+
 static int check_revocation(HMODULE dll, struct xs_device *device, bool paged)
 {
     const UINT32 step = 1u << XS_DESC_PAGE_SHIFT, base = XS_DESC_STATIC_END;
@@ -144,6 +250,7 @@ int main(int argc, char **argv)
     const BOOL hold = argc == 2 && !strcmp(argv[1], "--hold");
     const BOOL paged = argc == 2 && !strcmp(argv[1], "--revoke-paged");
     const BOOL revoke = paged || (argc == 2 && !strcmp(argv[1], "--revoke"));
+    const BOOL parallel = argc == 2 && !strcmp(argv[1], "--parallel-revoke");
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
     struct xs_device *device;
     struct xs_cmd_queue *queue;
@@ -163,12 +270,12 @@ int main(int argc, char **argv)
     void *old_view;
     UINT i;
 
-    EXPECT((argc == 1 || hold || revoke) && dll);
+    EXPECT((argc == 1 || hold || revoke || parallel) && dll);
     CHECK(((device_fn)GetProcAddress(dll, "D3D12XboxCreateDevice"))(
             NULL, NULL, GUID_EXPORT(IID_ID3D12Device), (void **)&device));
-    if (revoke)
+    if (revoke || parallel)
     {
-        int status = check_revocation(dll, device, paged);
+        int status = parallel ? check_parallel_revocation(dll, device) : check_revocation(dll, device, paged);
         IUnknown_Release((IUnknown *)device);
         return status;
     }

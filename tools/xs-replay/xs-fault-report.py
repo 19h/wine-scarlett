@@ -19,7 +19,7 @@ XID = re.compile(r"NVRM: Xid .*?\):\s*(\d+)\b")
 PID = re.compile(r"\bpid[=: ]+(\d+)\b")
 FIELDS = re.compile(r"\b(\w+)=([^\s]+)")
 PROGRESS = ("PRESENT_HB ", "FRAME_T ", "DLSSG_STAT ", "UPLOAD_SLAB ", "UPLOAD_LARGE ", "RAW_SWEEP #",
-            "RETIRE_WINDOW ")
+            "RETIRE_WINDOW ", "DESC_DIAG ")
 
 
 def monitor(log, scope):

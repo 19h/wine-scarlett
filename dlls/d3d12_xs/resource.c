@@ -13211,7 +13211,9 @@ static HRESULT xs_alloc_title_resource(struct xs_device *dev, struct xs_resource
 
 static void xs_resource_free_body(struct xs_resource *r, bool release_dev, bool unregistered)
 {
-    if (r->texture_views)
+    /* CPU-only UAVs and the fallback when immutable view allocation fails
+     * can have published copies without an immutable source record. */
+    if (r->texture_views || (!r->is_raw_placed && r->desc.Dimension >= D3D12_RESOURCE_DIMENSION_TEXTURE1D))
     {
         xs_desc_lock_global(r->dev);
         xs_release_texture_views_locked(r);

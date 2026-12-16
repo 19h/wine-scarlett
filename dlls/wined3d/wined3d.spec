@@ -402,6 +402,7 @@
 @ cdecl vkd3d_get_mesh_batch_ssbo_address(ptr int64 ptr)
 @ cdecl vkd3d_create_sparse_buffer(ptr int64 ptr ptr)
 @ cdecl vkd3d_create_sparse_buffer_window(ptr int64 int64 ptr ptr)
+@ cdecl vkd3d_get_memory_pool(ptr ptr)
 @ cdecl vkd3d_prepare_compact_buffer(ptr ptr long ptr ptr)
 @ cdecl vkd3d_bind_compact_buffer(ptr ptr int64 int64)
 @ cdecl vkd3d_supports_raw_buffer_srv_range(ptr int64 int64)

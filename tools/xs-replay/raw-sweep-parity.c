@@ -55,7 +55,7 @@ static HRESULT present(struct xs_cmd_queue *queue)
     return METHOD(queue, 32, present_fn)(queue, 0, NULL, NULL);
 }
 
-static ID3D12Device2Vtbl *growth_host_vtbl;
+static const ID3D12Device2Vtbl *growth_host_vtbl;
 static LONG growth_heap_calls;
 static bool growth_inject_failure;
 static HANDLE growth_entered, growth_resume;
@@ -276,7 +276,7 @@ static int check_pool_growth_retire(HMODULE dll, struct xs_device *device, struc
     done = thread ? WaitForSingleObject(thread, 7000) : WAIT_FAILED;
     device->host_dev->lpVtbl = growth_host_vtbl;
     EXPECT(done == WAIT_OBJECT_0 && GetExitCodeThread(thread, &status) && !status);
-    CHECK(hr);
+    EXPECT(SUCCEEDED(hr));
     CloseHandle(thread);
     CloseHandle(work.start);
     CloseHandle(growth_entered);
@@ -289,6 +289,163 @@ static int check_pool_growth_retire(HMODULE dll, struct xs_device *device, struc
     EXPECT(work.image->host_pool_block == (expect_shared ? 0 : 1) && !work.image->host_pool_off);
     IUnknown_Release((IUnknown *)work.image);
     for (i = 1; i < ARRAYSIZE(images); ++i) IUnknown_Release((IUnknown *)images[i]);
+    return 0;
+}
+
+/* Redirect a DEFAULT request below XS. This exercises the backing query
+ * without exhausting the device's memory. A Vulkan fault-injection layer
+ * can instead fail the first local allocation of each size. */
+static HRESULT WINAPI backing_create_heap(ID3D12Device2 *iface, const D3D12_HEAP_DESC *desc, REFIID iid, void **out)
+{
+    D3D12_HEAP_DESC spill = *desc;
+
+    spill.Properties.Type = D3D12_HEAP_TYPE_CUSTOM;
+    spill.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+    spill.Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
+    return growth_host_vtbl->CreateHeap(iface, &spill, iid, out);
+}
+
+static HRESULT WINAPI backing_create_committed(ID3D12Device2 *iface, const D3D12_HEAP_PROPERTIES *props,
+        D3D12_HEAP_FLAGS flags, const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES state,
+        const D3D12_CLEAR_VALUE *cv, REFIID iid, void **out)
+{
+    const D3D12_HEAP_PROPERTIES spill = {D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+            D3D12_MEMORY_POOL_L0, 1, 1};
+
+    return growth_host_vtbl->CreateCommittedResource(iface, &spill, flags, desc, state, cv, iid, out);
+}
+
+static int check_pool_backing(HMODULE dll, struct xs_device *device, struct xs_cmd_queue *queue)
+{
+    const bool inject = !!getenv("XS_TEST_POOL_DRIVER_FALLBACK");
+    const bool buffers = !!getenv("XS_TEST_POOL_BUDGET_BUFFER");
+    const UINT64 block_bytes = 64ull << 20, slice_bytes = 16ull << 20;
+    const GUID *iid = GUID_EXPORT(IID_ID3D12Resource);
+    D3D12_MEMORY_POOL (CDECL *get_pool)(ID3D12Heap *, ID3D12Resource *);
+    D3D12_RESOURCE_DESC desc = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 2048, 2048, 1, 1,
+            DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, 0};
+    D3D12_RESOURCE_DESC rt = desc;
+    struct xs_mem_pool *pool = &device->mem_pools[buffers ? 1 : 0];
+    ID3D12Device2Vtbl vtbl = *device->host_dev->lpVtbl;
+    struct xs_resource *resources[5], *replacement, *dedicated;
+    D3D12_MEMORY_POOL backing;
+    unsigned int i, local = 1;
+    HRESULT result;
+
+    get_pool = (void *)GetProcAddress(GetModuleHandleA("wined3d.dll"), "vkd3d_get_memory_pool");
+    EXPECT(get_pool && get_pool(NULL, NULL) == D3D12_MEMORY_POOL_UNKNOWN);
+    EXPECT(get_pool((ID3D12Heap *)device->host_dev, NULL) == D3D12_MEMORY_POOL_UNKNOWN);
+    EXPECT(get_pool(NULL, (ID3D12Resource *)device->host_dev) == D3D12_MEMORY_POOL_UNKNOWN);
+    EXPECT(!device->vram_placed_bytes && !pool->block_count);
+    if (buffers)
+    {
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = slice_bytes;
+        desc.Height = 1;
+        desc.Format = DXGI_FORMAT_UNKNOWN;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    }
+
+    growth_host_vtbl = device->host_dev->lpVtbl;
+    vtbl.CreateHeap = backing_create_heap;
+    vtbl.CreateCommittedResource = backing_create_committed;
+    if (!inject) device->host_dev->lpVtbl = &vtbl;
+    result = METHOD(device, 44, placed_fn)(device, 0, &desc, D3D12_RESOURCE_STATE_COMMON,
+            NULL, iid, (void **)&resources[0]);
+    device->host_dev->lpVtbl = growth_host_vtbl;
+    CHECK(result);
+    EXPECT(resources[0]->host_is_pooled && pool->block_count == 1);
+    backing = get_pool(pool->blocks[0].heap, NULL);
+    EXPECT(backing == get_pool(NULL, resources[0]->host_res));
+    EXPECT(get_pool(pool->blocks[0].heap, resources[0]->host_res) == D3D12_MEMORY_POOL_UNKNOWN);
+    if (!inject && backing == D3D12_MEMORY_POOL_UNKNOWN)
+    {
+        EXPECT(!pool->blocks[0].sysmem && !resources[0]->host_in_sysmem && device->vram_placed_bytes == block_bytes);
+        IUnknown_Release((IUnknown *)resources[0]);
+        puts("No distinct memory pools, requested placement preserved.");
+        return 0;
+    }
+    EXPECT(backing == D3D12_MEMORY_POOL_L0 && pool->blocks[0].sysmem);
+    EXPECT(resources[0]->host_in_sysmem && !device->vram_placed_bytes);
+
+    if (getenv("XS_TEST_POOL_FIT_LARGE"))
+    {
+        /* Fill the remaining slots without allocating their payloads. The
+         * next growth rebuilds the index around the original spill. */
+        local = 64;
+        EXPECT(pool->block_cap < local && !device->pool_fits[buffers ? 1 : 0]);
+        EXPECT((pool->blocks = HeapReAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                pool->blocks, local * sizeof(*pool->blocks))));
+        for (i = 1; i < local; ++i)
+        {
+            struct xs_pool_block *full = &pool->blocks[i];
+
+            full->heap = pool->blocks[0].heap;
+            ID3D12Heap_AddRef(full->heap);
+            full->size = full->used = block_bytes;
+            full->sysmem = full->default_heap = true;
+            pool->live_bytes += block_bytes;
+        }
+        pool->block_count = pool->block_cap = local;
+    }
+
+    rt.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    rt.Width = rt.Height = 1024;
+    if (!inject) device->host_dev->lpVtbl = &vtbl;
+    result = METHOD(device, 44, placed_fn)(device, 0, &rt, D3D12_RESOURCE_STATE_COMMON,
+            NULL, iid, (void **)&dedicated);
+    device->host_dev->lpVtbl = growth_host_vtbl;
+    CHECK(result);
+    EXPECT(!dedicated->host_is_pooled && dedicated->host_in_sysmem && !dedicated->vram_bytes);
+    EXPECT(get_pool(NULL, dedicated->host_res) == D3D12_MEMORY_POOL_L0 && !device->vram_placed_bytes);
+    IUnknown_Release((IUnknown *)dedicated);
+
+    for (i = 1; i < ARRAYSIZE(resources); ++i)
+    {
+        CHECK(METHOD(device, 44, placed_fn)(device, 0, &desc, D3D12_RESOURCE_STATE_COMMON,
+                NULL, iid, (void **)&resources[i]));
+        EXPECT(resources[i]->host_is_pooled && resources[i]->host_pool_block == (i == 4 ? local : 0));
+        EXPECT(resources[i]->host_in_sysmem == (i < 4));
+    }
+    EXPECT(pool->block_count == local + 1 && device->vram_placed_bytes == block_bytes);
+    if (local > 1) EXPECT(device->pool_fits[buffers ? 1 : 0]);
+    EXPECT(get_pool(NULL, resources[4]->host_res) == D3D12_MEMORY_POOL_L1);
+
+    /* A hole in the lower-index spill must not win over available local space. */
+    IUnknown_Release((IUnknown *)resources[0]);
+    Sleep(3100);
+    CHECK(present(queue));
+    EXPECT(!device->retired_count);
+    CHECK(METHOD(device, 44, placed_fn)(device, 0, &desc, D3D12_RESOURCE_STATE_COMMON,
+            NULL, iid, (void **)&replacement));
+    EXPECT(replacement->host_is_pooled && !replacement->host_in_sysmem
+            && replacement->host_pool_block == local && replacement->host_pool_off == slice_bytes);
+    EXPECT(device->vram_placed_bytes == block_bytes && pool->block_count == local + 1);
+    if (inject && buffers && getenv("XS_TEST_POOL_COMPACT"))
+    {
+        struct xs_resource *fill[2], *compact;
+
+        /* Fill the local block. The recovered hole is physically L0 but
+         * still has a DEFAULT heap, so sub-64 KiB binding remains legal. */
+        for (i = 0; i < ARRAYSIZE(fill); ++i)
+        {
+            CHECK(METHOD(device, 44, placed_fn)(device, 0, &desc, D3D12_RESOURCE_STATE_COMMON,
+                    NULL, iid, (void **)&fill[i]));
+            EXPECT(fill[i]->host_is_pooled && fill[i]->host_pool_block == local);
+        }
+        desc.Width = 256;
+        CHECK(METHOD(device, 44, placed_fn)(device, 0, &desc, D3D12_RESOURCE_STATE_COMMON,
+                NULL, iid, (void **)&compact));
+        EXPECT(compact->host_is_pooled && compact->host_in_sysmem && !compact->host_pool_block
+                && compact->host_pool_size < D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+        EXPECT(get_pool(NULL, compact->host_res) == D3D12_MEMORY_POOL_L0);
+        EXPECT(device->vram_placed_bytes == block_bytes && pool->block_count == local + 1);
+        IUnknown_Release((IUnknown *)compact);
+        for (i = 0; i < ARRAYSIZE(fill); ++i) IUnknown_Release((IUnknown *)fill[i]);
+    }
+    IUnknown_Release((IUnknown *)replacement);
+    for (i = 1; i < ARRAYSIZE(resources); ++i) IUnknown_Release((IUnknown *)resources[i]);
+    puts("Pooled and dedicated fallback accounted, local space reused after retirement.");
     return 0;
 }
 
@@ -461,6 +618,7 @@ static int check_pool_fit(HMODULE dll, struct xs_device *device, struct xs_cmd_q
 
             ID3D12Heap_AddRef(heap);
             mock->heap = heap;
+            mock->default_heap = true;
             mock->size = mock->used = block_bytes;
             if (timing)
             {
@@ -1163,9 +1321,10 @@ int main(void)
         CloseHandle(finished);
         return status;
     }
-    if (getenv("XS_TEST_POOL_BUDGET"))
+    if (getenv("XS_TEST_POOL_BUDGET") || getenv("XS_TEST_POOL_BACKING"))
     {
-        int status = getenv("XS_TEST_POOL_BUDGET_MIXED") ? check_pool_budget_mixed(dll, device, queue)
+        int status = getenv("XS_TEST_POOL_BACKING") ? check_pool_backing(dll, device, queue)
+                : getenv("XS_TEST_POOL_BUDGET_MIXED") ? check_pool_budget_mixed(dll, device, queue)
                 : check_pool_budget(dll, device, queue);
 
         IUnknown_Release((IUnknown *)queue);

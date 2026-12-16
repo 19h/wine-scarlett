@@ -795,6 +795,7 @@ struct xs_pool_block
     UINT64                size;
     UINT64                used;
     bool                  sysmem;
+    bool                  default_heap; /* compact bindings require the requested heap type */
     struct xs_pool_range *free_ranges;
     UINT32                free_count;
     UINT32                free_cap;
@@ -1318,7 +1319,7 @@ struct xs_resource
     UINT32                    host_base_mip;
     bool                      host_is_pooled;
     UINT64                    vram_bytes;      /* device-local bytes charged to dev->vram_placed_bytes */
-    bool                      host_in_sysmem;  /* backed by system memory (VRAM budget exceeded) */
+    bool                      host_in_sysmem;  /* backing is in system memory, including driver fallback */
     UINT8                     host_pool_idx;
     UINT32                    host_pool_block;
     UINT64                    host_pool_off;

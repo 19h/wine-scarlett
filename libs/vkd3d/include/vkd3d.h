@@ -474,6 +474,9 @@ VKD3D_API HRESULT vkd3d_create_sparse_buffer(ID3D12Device *device, uint64_t size
  * Bind offsets are relative to the sparse buffer, including the prefix. */
 VKD3D_API HRESULT vkd3d_create_sparse_buffer_window(ID3D12Device *device, uint64_t size,
         uint64_t offset, struct vkd3d_sparse_buffer *sparse, ID3D12Resource **resource);
+/* Query the actual backing of one heap or bound resource. Unknown when
+ * there is no distinct local memory pool or no allocation to inspect. */
+VKD3D_API D3D12_MEMORY_POOL CDECL vkd3d_get_memory_pool(ID3D12Heap *heap, ID3D12Resource *resource);
 /* Internal placement path for callers that own the heap suballocator.
  * Bind the returned buffer before exposing it to any command list. */
 VKD3D_API HRESULT vkd3d_prepare_compact_buffer(ID3D12Device *device, const D3D12_RESOURCE_DESC *desc,

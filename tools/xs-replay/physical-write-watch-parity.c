@@ -380,6 +380,48 @@ static int test_watch_spans(graphics_call call, BYTE *writer, BYTE *boundary,
     return 0;
 }
 
+/* A resumed streaming writer should not take a fault per 64 KiB.
+ * Released neighbours lose their proofs before writes can reach them,
+ * while the ordinary write watch still reports just the actual stores. */
+static int test_mirror_run(graphics_call call)
+{
+    enum { FRAMES = 12 };
+    struct gameos_read_epoch epoch[FRAMES], fresh;
+    ULONG_PTR pfns[FRAMES], count = FRAMES, n;
+    MEMORY_BASIC_INFORMATION mbi;
+    DWORD granularity, protect;
+    BYTE *data, *writer;
+    void *dirty[8];
+    UINT i;
+
+    CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == FRAMES);
+    CHECK((data = VirtualAlloc(NULL, FRAMES * FRAME, MEM_RESERVE, PAGE_READWRITE)));
+    CHECK((writer = VirtualAlloc(NULL, FRAMES * FRAME, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE)));
+    CHECK(MapUserPhysicalPages(data, FRAMES, pfns) && MapUserPhysicalPages(writer, FRAMES, pfns));
+    CHECK(!ResetWriteWatch(writer, FRAMES * FRAME));
+    for (i = 0; i < FRAMES; ++i) CHECK(arm_mirror(call, data + i * FRAME, &epoch[i]));
+
+    /* The run must stop before a split frame, even when the first pages
+     * of the split frame are still guarded. */
+    CHECK(VirtualProtect(writer + 5 * FRAME + PAGE, PAGE, PAGE_READONLY, &protect));
+    ((volatile BYTE *)writer)[PAGE] = 17;
+    CHECK(!mirror_current(&epoch[0]) && mirror_current(&epoch[1]));
+    ((volatile BYTE *)writer)[FRAME + 2 * PAGE] = 18;
+    for (i = 1; i < 5; ++i) CHECK(!mirror_current(&epoch[i]));
+    CHECK(VirtualQuery(writer + 5 * FRAME + PAGE, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.Protect == PAGE_READONLY);
+    for (i = 6; i < FRAMES; ++i) CHECK(mirror_current(&epoch[i]));
+    n = sizeof(dirty) / sizeof(*dirty);
+    CHECK(!GetWriteWatch(WRITE_WATCH_FLAG_RESET, writer, FRAMES * FRAME, dirty, &n, &granularity));
+    CHECK(n == 2 && granularity == PAGE && dirty[0] == writer + PAGE && dirty[1] == writer + FRAME + 2 * PAGE);
+
+    CHECK(arm_mirror(call, data + 3 * FRAME, &fresh) && !mirror_current(&epoch[3]));
+    writer[3 * FRAME] = 19;
+    CHECK(!mirror_current(&fresh) && data[3 * FRAME] == 19);
+    CHECK(VirtualFree(writer, 0, MEM_RELEASE) && VirtualFree(data, 0, MEM_RELEASE));
+    CHECK(FreeUserPhysicalPages(GetCurrentProcess(), &count, pfns));
+    return 0;
+}
+
 static int test_physical_mirrors(graphics_call call)
 {
     struct gameos_read_epoch epoch, old;
@@ -505,6 +547,7 @@ static int test_physical_mirrors(graphics_call call)
     CHECK(MapUserPhysicalPages(data + FRAME, 1, NULL) && !mirror_current(&epoch));
     CHECK(VirtualFree(alias, 0, MEM_RELEASE) && VirtualFree(writer, 0, MEM_RELEASE));
     CHECK(VirtualFree(data, 0, MEM_RELEASE) && FreeUserPhysicalPages(GetCurrentProcess(), &count, pfns));
+    CHECK(!test_mirror_run(call));
     puts("Physical mirrors invalidated across both tiles, aliases, protection, kernel IO and leases");
     return 0;
 }

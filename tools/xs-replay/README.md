@@ -531,9 +531,10 @@ pages and that writes made after Close reach both ends of a fenced readback.
 
 Run `xs-native-srv-parity.exe --snapshot-pressure` and
 `xs-native-srv-parity.exe --snapshot-fence` with the matching XS build and
-the default submit-time snapshot refresh. The first case limits the logical
-ring to one root CBV per quarter and records a fifth binding before submit.
-The second forces a wrap while the next quarter has an incomplete fence.
+the default submit-time snapshot refresh. The first case preserves the
+reserved zero range, fills all four quarters with root CBVs and records
+one more binding before submit. The second forces a wrap while the next
+quarter has an incomplete fence.
 Both change the guest words after Close and check the recorded GPU addresses
 by reading back copies after queue completion. The fence case also checks
 that a busy quarter did not advance its generation.

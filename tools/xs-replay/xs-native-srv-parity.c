@@ -790,7 +790,8 @@ static int snapshot_pressure(HMODULE dll, struct xs_cmd_list *list, serialize_fn
     const D3D12_ROOT_SIGNATURE_DESC layout = {1, &param};
     const D3D12_COMMAND_QUEUE_DESC queue_desc = {D3D12_COMMAND_LIST_TYPE_DIRECT};
     const D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
-    const UINT count = pending ? 2 : 5, stride = 65536;
+    enum { CAPACITY = 1024, STRIDE = 65536 };
+    UINT count = pending ? 2 : CAPACITY, per_quarter = 0;
     D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = count * sizeof(UINT32),
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
             .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
@@ -800,8 +801,9 @@ static int snapshot_pressure(HMODULE dll, struct xs_cmd_list *list, serialize_fn
     ID3D12Fence *fence;
     ID3DBlob *blob;
     HANDLE done = CreateEventW(NULL, FALSE, FALSE, NULL);
-    BYTE *data = VirtualAlloc(NULL, count * stride, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    BYTE *data = VirtualAlloc(NULL, count * STRIDE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     UINT32 i, gen = 0, *values;
+    UINT64 quarter = 0;
     void *root;
 
     EXPECT(data && done);
@@ -819,26 +821,42 @@ static int snapshot_pressure(HMODULE dll, struct xs_cmd_list *list, serialize_fn
         ID3D12Resource *src = NULL;
         UINT64 va, off;
 
-        *(UINT32 *)(data + i * stride) = i + 1;
-        METHOD(list, 41, void (WINAPI *)(void *, UINT, UINT64))(list, 0, (UINT_PTR)(data + i * stride));
+        *(UINT32 *)(data + i * STRIDE) = i + 1;
+        METHOD(list, 41, void (WINAPI *)(void *, UINT, UINT64))(list, 0, (UINT_PTR)(data + i * STRIDE));
         va = list->cmp_root_val[0];
         EXPECT(va && device->transient_buf && device->transient_fence);
         if (!i)
         {
-            /* Leave room for just one full CBV per quarter. Alternatively
-             * force a wrap with an outstanding submission in quarter zero. */
             gen = device->transient_q_gen[0];
             if (pending)
             {
+                /* Force a wrap with an outstanding submission in quarter zero. */
                 device->transient_q_fence[0] = ++device->transient_fence_seq;
                 device->transient_head = device->transient_size - 256;
             }
-            else device->transient_size = 8 * stride;
+            else
+            {
+                UINT64 prefix = va - device->transient_gpu_va;
+
+                /* Preserve the zero range at the front of quarter zero.
+                 * The first snapshot follows it, including after wrap. */
+                EXPECT(prefix < device->transient_size && !(prefix % STRIDE));
+                quarter = prefix + 2 * STRIDE;
+                EXPECT(quarter <= device->transient_size / 4);
+                device->transient_size = 4 * quarter;
+                /* The allocator never leaves its head exactly on a
+                 * boundary. The last CBV must use overflow storage. */
+                per_quarter = quarter / STRIDE - 1;
+                EXPECT(per_quarter <= (CAPACITY - 2) / 3);
+                count = 2 + 3 * per_quarter;
+            }
         }
         off = va - device->transient_gpu_va;
         if (i + 1 < count)
         {
-            EXPECT(off < device->transient_size && off / (device->transient_size / 4) == i);
+            EXPECT(off < device->transient_size);
+            if (i) EXPECT(off == (1 + (i - 1) / per_quarter) * quarter + (i - 1) % per_quarter * STRIDE);
+            else EXPECT(off < device->transient_size / 4);
             src = device->transient_buf;
         }
         else
@@ -861,7 +879,7 @@ static int snapshot_pressure(HMODULE dll, struct xs_cmd_list *list, serialize_fn
         ID3D12GraphicsCommandList6_CopyBufferRegion(list->host_cl, readback, i * sizeof(UINT32), src, off, sizeof(UINT32));
     }
     CHECK(METHOD(list, 9, close_fn)(list));
-    for (i = 0; i < count; ++i) *(UINT32 *)(data + i * stride) = 0xace00000 + i;
+    for (i = 0; i < count; ++i) *(UINT32 *)(data + i * STRIDE) = 0xace00000 + i;
     if (submit_descriptor_list(queue, list, fence, done, 1)) return 2;
     CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&values));
     for (i = 0; i < count; ++i) EXPECT(values[i] == 0xace00000 + i);

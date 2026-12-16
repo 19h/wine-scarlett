@@ -5483,6 +5483,9 @@ static void xs_audit_typed_upload(const struct xs_resource *r, const char *point
     }
 }
 
+/* Any range up to 2 MiB fits at most two adjacent NTDLL layout regions. */
+#define XS_STATIC_REGION_LIMIT (2u * 1024 * 1024)
+
 void xs_resource_track_static_upload(struct xs_resource *r)
 {
     struct xs_device *dev = r->dev;
@@ -5499,6 +5502,11 @@ void xs_resource_track_static_upload(struct xs_resource *r)
         if ((!watch || strcmp(watch, "0")) && call
                 && !call(GAMEOS_ENABLE_PRIVATE_WATCH, range, sizeof(range), NULL, 0))
         {
+            if (!r->static_upload_watch && r->desc.Width > XS_STATIC_REGION_LIMIT && r->static_upload_regions)
+            {
+                HeapFree(GetProcessHeap(), 0, r->static_upload_regions);
+                r->static_upload_regions = NULL;
+            }
             r->static_upload_watch = true;
             r->static_upload_initial = true;
             ++dev->static_upload_watch_count;
@@ -5527,6 +5535,10 @@ void xs_resource_track_static_upload(struct xs_resource *r)
         if (r->static_upload_next) r->static_upload_next->static_upload_prev = &r->static_upload_next;
         *head = r;
         r->static_upload_prev = head;
+        if (r->desc.Width > XS_STATIC_REGION_LIMIT && XS_GETENV("XS_WATCH_TIMING"))
+            WARN("STATIC_WIDE f=%I64u va=%#I64x width=%I64u private=%u regions=%u\n",
+                    dev->dbg_present_count, r->xbox_va, r->desc.Width, r->static_upload_watch,
+                    !r->static_upload_watch && !!r->static_upload_regions);
     }
     LeaveCriticalSection(&dev->lock);
 }
@@ -5695,6 +5707,167 @@ static UINT32 xs_acquire_static_mirrors(struct xs_resource **views, UINT32 count
     return n;
 }
 
+/* A whole-view layout stamp cannot cover a buffer spanning three or
+ * more VM regions. Keep the comparison and its two validity proofs at
+ * the granularity of bounded runs of physical frames. A run of seven
+ * unaligned pieces can touch at most eight frames, the query's budget. */
+#define XS_STATIC_PIECE_BYTES 65536u
+#define XS_STATIC_PIECE_COUNT 7u
+#define XS_STATIC_REGION_BYTES (XS_STATIC_PIECE_BYTES * XS_STATIC_PIECE_COUNT)
+
+struct xs_static_upload_piece
+{
+    struct gameos_read_epoch content;
+    UINT64 checksum;
+    UINT32 length;
+    bool changed;
+};
+
+struct xs_static_upload_region
+{
+    struct gameos_read_epoch layout;
+    UINT32 length;
+    struct xs_static_upload_piece pieces[XS_STATIC_PIECE_COUNT];
+};
+
+/* When enrolling, observe before the whole-view comparison. Otherwise
+ * update only stale pieces. A length of zero means no piece hash yet. */
+static bool xs_update_static_region(struct xs_resource *view, UINT64 off, UINT32 len,
+        xs_direct_graphics_call call, bool initial, UINT64 *bytes, UINT64 *reused)
+{
+    struct xs_static_upload_region *region = &view->static_upload_regions[off / XS_STATIC_REGION_BYTES];
+    struct gameos_watch_range ranges[XS_STATIC_PIECE_COUNT];
+    struct gameos_read_epoch content[XS_STATIC_PIECE_COUNT];
+    const BYTE *src = (const BYTE *)view->cpu_ptr + off;
+    UINT32 count = (len + XS_STATIC_PIECE_BYTES - 1) / XS_STATIC_PIECE_BYTES;
+    bool layout = region->length == len && xs_read_epoch_current(&region->layout);
+    UINT32 pending[XS_STATIC_PIECE_COUNT], next = 0, n = 0, i;
+    bool copied = false;
+
+    if (!layout)
+    {
+        struct gameos_read_range range = {(UINT_PTR)src, len};
+        region->length = len;
+        for (i = 0; i < XS_STATIC_PIECE_COUNT; ++i) region->pieces[i].content.sequence = 0;
+        xs_query_read_ranges_at(&range, 1, &region->layout);
+        layout = range.readable == len && xs_read_epoch_current(&region->layout);
+        if (!layout) region->layout.sequence = 0;
+    }
+    /* A store to a protected frame is expensive. Only rearm a
+     * changed piece after one equal comparison. Keep comparing its
+     * contents on every intervening submission. */
+    for (i = 0; layout && call && i < count; ++i)
+    {
+        struct xs_static_upload_piece *piece = &region->pieces[i];
+        UINT32 pos = i * XS_STATIC_PIECE_BYTES;
+
+        if (piece->content.sequence || piece->changed) continue;
+        ranges[n] = (struct gameos_watch_range){(UINT_PTR)(src + pos), min(XS_STATIC_PIECE_BYTES, len - pos)};
+        pending[n++] = i;
+    }
+    if (n && call(GAMEOS_QUERY_PHYSICAL_MIRRORS, ranges, n * sizeof(*ranges), content, n * sizeof(*content)))
+        n = 0;
+
+    for (i = 0; i < count; ++i)
+    {
+        struct xs_static_upload_piece *piece = &region->pieces[i];
+        UINT32 pos = i * XS_STATIC_PIECE_BYTES;
+        UINT32 part = min(XS_STATIC_PIECE_BYTES, len - pos);
+        UINT64 sum;
+
+        if (layout && xs_read_epoch_current(&piece->content))
+        {
+            *reused += part;
+            continue;
+        }
+        piece->content.sequence = 0;
+        if (next < n && pending[next] == i) piece->content = content[next++];
+        if (initial) continue;
+        *bytes += part;
+        if (piece->length == part && xs_linear_checksum(NULL, src + pos, part, &sum)
+                && piece->checksum == sum)
+        {
+            piece->changed = false;
+            continue;
+        }
+        view->static_upload_partial = true;
+        if (!xs_linear_checksum((BYTE *)view->mapped_upload_ptr + off + pos, src + pos, part, &piece->checksum))
+        {
+            piece->content.sequence = 0;
+            piece->length = 0;
+            xs_resource_mark_cpu_dirty(view);
+            continue;
+        }
+        piece->length = part;
+        piece->changed = true;
+        copied = true;
+    }
+    return copied;
+}
+
+/* Probe only for eligibility. A missing stamp here falls back to the
+ * regular full comparison. No probe authorizes skipping any bytes. */
+static bool xs_alloc_static_regions(struct xs_resource *view, UINT64 size, xs_direct_graphics_call call)
+{
+    struct gameos_watch_range range = {(UINT_PTR)view->cpu_ptr, min(size, XS_STATIC_PIECE_BYTES)};
+    UINT64 groups = 1 + (view->desc.Width - 1) / XS_STATIC_REGION_BYTES;
+    struct gameos_read_epoch epoch;
+
+    if (!call || XS_GETENV("XS_AUDIT_TYPED_UPLOAD") || groups > ~(SIZE_T)0 / sizeof(*view->static_upload_regions)
+            || call(GAMEOS_QUERY_PHYSICAL_MIRRORS, &range, sizeof(range), &epoch, sizeof(epoch))
+            || !xs_read_epoch_current(&epoch)) return false;
+    view->static_upload_regions = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+            (SIZE_T)groups * sizeof(*view->static_upload_regions));
+    return !!view->static_upload_regions;
+}
+
+static bool xs_scan_static_regions(struct xs_resource *view, UINT64 size, UINT64 *bytes, UINT64 *reused)
+{
+    xs_direct_graphics_call call = xs_watch_graphics_call();
+    bool initial = !view->static_upload_regions, copied = false;
+    UINT64 off;
+
+    if (!size) return false;
+    if (initial)
+    {
+        if (!xs_alloc_static_regions(view, size, call))
+        {
+            *bytes += size;
+            return xs_sync_static_upload_view(view, size);
+        }
+    }
+    else if (__atomic_load_n(&view->cpu_dirty, __ATOMIC_ACQUIRE))
+    {
+        UINT64 groups = 1 + (view->desc.Width - 1) / XS_STATIC_REGION_BYTES;
+
+        memset(view->static_upload_regions, 0, (SIZE_T)groups * sizeof(*view->static_upload_regions));
+        initial = true;
+    }
+
+    for (off = 0; off < size; off += XS_STATIC_REGION_BYTES)
+        copied |= xs_update_static_region(view, off, min(XS_STATIC_REGION_BYTES, size - off),
+                call, initial, bytes, reused);
+    if (!initial) return copied;
+
+    *bytes += size;
+    return xs_sync_static_upload_view(view, size);
+}
+
+/* Cover the creation copy too. Descriptor publication can be followed by a
+ * large number of submissions before any other CPU write to the view. */
+static bool xs_seed_raw_upload(struct xs_resource *view, UINT64 size)
+{
+    if (size > XS_STATIC_REGION_LIMIT && !view->desc.Flags)
+    {
+        const char *watch = XS_GETENV("XS_STATIC_PHYSICAL_WATCH");
+        UINT64 bytes = 0, reused = 0;
+
+        if (!watch || strcmp(watch, "0"))
+            return xs_scan_static_regions(view, size, &bytes, &reused);
+    }
+    return xs_linear_checksum(view->mapped_upload_ptr, view->cpu_ptr, size, &view->last_upload_checksum);
+}
+
 /* Every byte of a wide mirror must have a current content stamp. A clean
  * history can predict when to enroll, never when to skip a comparison. */
 static bool xs_static_mirror_current(const struct xs_resource *view)
@@ -5703,6 +5876,7 @@ static bool xs_static_mirror_current(const struct xs_resource *view)
     UINT64 i, count;
 
     if (view->desc.Width <= 65536) return xs_read_epoch_current(&view->static_upload_mirror_epoch);
+    if (view->desc.Width > XS_STATIC_REGION_LIMIT) return false;
     if (!epochs) return false;
     count = 1 + (view->desc.Width - 1) / 65536;
     for (i = 0; i < count; ++i)
@@ -5718,8 +5892,7 @@ static bool xs_acquire_wide_mirror(struct xs_resource *view)
     xs_direct_graphics_call call;
     UINT32 i;
 
-    /* Only valid layout stamps can authorize reuse. Very large ranges
-     * outside a single query keep the ordinary full comparison. */
+    /* This path needs a single layout stamp covering the entire view. */
     if (count > ARRAY_SIZE(ranges) || !xs_read_epoch_current(&view->static_upload_read_epoch)
             || !(call = xs_watch_graphics_call())) return false;
     if (!epochs)
@@ -5735,12 +5908,16 @@ static bool xs_acquire_wide_mirror(struct xs_resource *view)
     return !call(GAMEOS_QUERY_PHYSICAL_MIRRORS, ranges, count * sizeof(*ranges), epochs, count * sizeof(*epochs));
 }
 
-static bool xs_scan_static_mirror(struct xs_resource *view, UINT64 size, bool mirrors)
+static bool xs_scan_static_mirror(struct xs_resource *view, UINT64 size, bool mirrors,
+        UINT64 *bytes, UINT64 *reused)
 {
     bool acquired, copied;
 
-    if (view->desc.Width <= 65536) return xs_sync_static_upload_view(view, size);
-    acquired = mirrors && size == view->desc.Width && view->static_upload_clean_streak >= 2
+    if (mirrors && view->desc.Width > XS_STATIC_REGION_LIMIT)
+        return xs_scan_static_regions(view, size, bytes, reused);
+    *bytes += size;
+    if (!mirrors || view->desc.Width <= 65536) return xs_sync_static_upload_view(view, size);
+    acquired = size == view->desc.Width && view->static_upload_clean_streak >= 2
             && xs_acquire_wide_mirror(view);
     copied = xs_sync_static_upload_view(view, size);
     /* A query may cover only some of the pieces. Invalidate the first
@@ -5799,8 +5976,7 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
                         &view->static_upload_read_epoch);
                 else view->static_upload_read_epoch = epochs[i];
                 view->static_upload_readable = size;
-                bytes += size;
-                if (xs_scan_static_mirror(view, size, scan->mirrors))
+                if (xs_scan_static_mirror(view, size, scan->mirrors, &bytes, &reused))
                 {
                     view->static_upload_clean_streak = 0;
                     ++changed;
@@ -5829,8 +6005,7 @@ static void CALLBACK xs_scan_static_upload_views(PTP_CALLBACK_INSTANCE instance,
                 continue;
             }
             view->static_upload_mirror_epoch.sequence = 0;
-            bytes += view->static_upload_readable;
-            if (xs_scan_static_mirror(view, view->static_upload_readable, scan->mirrors))
+            if (xs_scan_static_mirror(view, view->static_upload_readable, scan->mirrors, &bytes, &reused))
             {
                 view->static_upload_clean_streak = 0;
                 ++changed;
@@ -5910,6 +6085,7 @@ static void xs_sync_static_upload_views(struct xs_device *dev, struct xs_resourc
     UINT32 helpers = 0, i;
 
     const char *watch = XS_GETENV("XS_STATIC_PHYSICAL_WATCH");
+    const char *timing = XS_GETENV("XS_WATCH_TIMING");
 
     scan.mirrors = !watch || strcmp(watch, "0");
     /* Extra workers help large sets of small views with independent lookups.
@@ -5929,7 +6105,7 @@ static void xs_sync_static_upload_views(struct xs_device *dev, struct xs_resourc
         WaitForThreadpoolWorkCallbacks(work, TRUE);
         CloseThreadpoolWork(work);
     }
-    if (scan.total && !(dev->dbg_present_count % 100) && XS_GETENV("XS_WATCH_TIMING"))
+    if (scan.total && timing && (!(dev->dbg_present_count % 100) || !strcmp(timing, "all")))
         WARN("STATIC_VIEW_UPLOAD f=%I64u views=%u bytes=%I64u changed=%u reused=%I64u\n",
                 dev->dbg_present_count, scan.total, scan.bytes, scan.changed, scan.reused);
 }
@@ -6144,8 +6320,7 @@ static UINT32 xs_device_collect_dirty_placed_resources_inner(struct xs_device *d
     now_ms = GetTickCount64();
     memset(&check, 0, sizeof(check));
 
-    /* Static views are rehashed in full at every sync: outside dev->lock, which every
-     * recording thread needs. */
+    /* Validate static views outside dev->lock, which every recording thread needs. */
     if (dev->static_upload_views)
     {
         struct xs_resource **list;
@@ -13239,8 +13414,13 @@ static void xs_resource_free_body(struct xs_resource *r, bool release_dev, bool 
         ((ULONG (__cdecl *)(void *))vt[1])(r->xg_comp);
         r->xg_comp = NULL;
     }
-    if (r->is_raw_placed && !r->static_upload_watch && r->desc.Width > 65536 && r->static_upload_wide_epochs)
-        HeapFree(GetProcessHeap(), 0, r->static_upload_wide_epochs);
+    if (r->is_raw_placed && !r->static_upload_watch && r->desc.Width > 65536)
+    {
+        if (r->desc.Width > XS_STATIC_REGION_LIMIT)
+            HeapFree(GetProcessHeap(), 0, r->static_upload_regions);
+        else
+            HeapFree(GetProcessHeap(), 0, r->static_upload_wide_epochs);
+    }
     if (r->xg_sub_off) HeapFree(GetProcessHeap(), 0, r->xg_sub_off);
     if (r->xg_sub_len) HeapFree(GetProcessHeap(), 0, r->xg_sub_len);
     if (r->xg_host_footprints)
@@ -15236,7 +15416,7 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
         }
         if (SUCCEEDED(hr))
         {
-            if (!xs_linear_checksum(r->mapped_upload_ptr, r->cpu_ptr, available, &r->last_upload_checksum))
+            if (!xs_seed_raw_upload(r, available))
                 hr = E_FAIL;
             else
             {

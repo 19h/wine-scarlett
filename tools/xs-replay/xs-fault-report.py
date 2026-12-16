@@ -15,6 +15,10 @@ LOSS = re.compile(r"\b(?:vr|VkResult)\s*[=:]?\s*-4\b|VK_ERROR_DEVICE_LOST|DXGI_E
                   r"|Vulkan device lost|QUEUE_REPORT .*reason=-4\b", re.I)
 EXCEPTION = re.compile(r"unhandled (?:page fault|exception)|exception [0-9a-f]{8} in system thread|"
                        r"assertion .*failed|wine: page fault", re.I)
+CRITICAL_WAIT = re.compile(r"\bRtlpWaitForCriticalSection section ((?:0x)?[0-9a-fA-F]+) .*?"
+                           r" wait timed out in thread ([0-9a-fA-F]+), blocked by ([0-9a-fA-F]+),"
+                           r" retrying \((\d+) sec\)")
+FRAME = re.compile(r"\b(?:PRESENT_HB|FRAME_T) f=(\d+)\b")
 XID = re.compile(r"NVRM: Xid .*?\):\s*(\d+)\b")
 PID = re.compile(r"\bpid[=: ]+(\d+)\b")
 FIELDS = re.compile(r"\b(\w+)=([^\s]+)")
@@ -122,6 +126,11 @@ def address_summary(records):
     return list(rows.values())
 
 
+def frame_number(line):
+    match = FRAME.search(line)
+    return int(match[1]) if match else None
+
+
 def collect(stream):
     vulkan = []
     run, binaries, counters, diagnostics = {}, {}, collections.Counter(), []
@@ -130,6 +139,8 @@ def collect(stream):
     pools = {}
     errors = collections.deque(maxlen=8)
     first, before = {}, {}
+    waits = collections.deque(maxlen=32)
+    last_frame_line = ""
     for number, line in enumerate(stream, 1):
         # Only retain the last few heartbeats and the first failure of each
         # kind. Hundreds of downstream wait errors can follow one bad submit.
@@ -168,13 +179,34 @@ def collect(stream):
         for name in PROGRESS:
             if name in line:
                 progress[name.strip()].append(dict(line=number, text=line.rstrip()[:2048]))
+                if name in ("PRESENT_HB ", "FRAME_T "):
+                    last_frame_line = line
+                    if waits and waits[-1]["next_frame"] is None:
+                        frame = frame_number(line)
+                        if frame is not None:
+                            for wait in reversed(waits):
+                                if wait["next_frame"] is not None:
+                                    break
+                                if wait["previous_frame"] is None or frame > wait["previous_frame"]:
+                                    wait["next_frame"] = frame
                 break
         if not first and (":err:" in line or "VUID-" in line) and "FAULT_READY " not in line:
             errors.append(dict(line=number, text=line.strip()[:512]))
-        if LOSS.search(line):
+        # Repeated frame and command records dominate long sessions. Avoid
+        # two case-insensitive regex scans when no alternative can match.
+        lower = line.lower()
+        if ("-4" in line or "lost" in lower or "dxgi_error_device_" in lower or not line.isascii()) and LOSS.search(line):
             kind = "device_loss"
-        elif EXCEPTION.search(line):
+        elif ("exception" in lower or "fault" in lower or "assertion" in lower or not line.isascii()) and EXCEPTION.search(line):
             kind = "exception"
+        elif "RtlpWaitForCriticalSection" in line and (match := CRITICAL_WAIT.search(line)):
+            # An owner is a Wine thread ID observed at timeout. A later
+            # present shows frame progress only, not release of this lock.
+            stamp = re.match(r"^(\d+\.\d+):", line)
+            waits.append(dict(line=number, section=match[1], waiter=match[2], owner=match[3],
+                              retry_seconds=int(match[4]), log_seconds=float(stamp[1]) if stamp else None,
+                              previous_frame=frame_number(last_frame_line), next_frame=None))
+            kind = "critical_section_timeout"
         elif "STALL_WATCHDOG:" in line or ("QUEUE_REPORT " in line and "reason=2 " in line):
             kind = "timeout"
         elif "VK_ERROR_OUT_OF_DEVICE_MEMORY" in line or "VK_ERROR_OUT_OF_HOST_MEMORY" in line:
@@ -209,6 +241,7 @@ def collect(stream):
         warnings.append("Queue history is incomplete. Some recording attempts may be missing.")
     return dict(run=run, binaries=binaries, signals=first, signal_lines=counters, preceding_errors=list(errors),
                 vulkan_memory=memory_summary(vulkan, "tick", .001), last_pool_growth=pools,
+                critical_section_waits=list(waits),
                 before_first_signal=before, latest={k: list(v) for k, v in progress.items()},
                 diagnostics=diagnostics, addresses=address_summary(diagnostics),
                 queues=queues, raw_markers=raw, warnings=warnings)

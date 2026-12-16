@@ -5,7 +5,8 @@ from math import ceil, isfinite
 import re
 
 CAL = re.compile(rb"VKCAL q=([\da-fA-F]+) clock=\d+ cpu=(\d+) freq=(\d+) gpu=(\d+) ns=([\d.]+) err=(\d+) ticks=(\d+)")
-SPAN = re.compile(rb"VKSPAN q=([\da-fA-F]+) seq=(\d+) cpu=(\d+) begin=(\d+) end=(\d+) n=\d+ wait=\d+ signal=\d+")
+SPAN = re.compile(rb"VKSPAN q=([\da-fA-F]+) seq=(\d+) cpu=(\d+) begin=(\d+) end=(\d+) n=(\d+) wait=\d+ signal=\d+"
+                  rb"(?: up=(\d+) prefix=(\d+) extra=(\d+))?")
 ZONE = re.compile(rb"\bCPUZONE XS_FT_(\w+) (\d+) (\d+)\b")
 WINE = re.compile(rb"(\d+)\.\d{3}:[\da-fA-F]+:(?:warn|fixme|trace|err):")
 OTHER = re.compile(rb"vkd3d:[\da-fA-F]+:(?:warn|fixme|trace|err):vkd3d:|WAIT_EDGE ")
@@ -42,6 +43,7 @@ class QueueTrace:
         self.submissions = defaultdict(list)
         self.zones = defaultdict(list)
         self.rejoined = 0
+        self.tagged = None
 
     def observe(self, lines):
         """Keep Wine lines intact for FRAME_T, even when they interrupt a Vulkan record."""
@@ -98,7 +100,20 @@ class QueueTrace:
         if (m := CAL.fullmatch(row)):
             self.clocks[m[1]].append((int(m[2]), int(m[3]), int(m[4]), float(m[5]), int(m[6]), int(m[7])))
         elif (m := SPAN.fullmatch(row)):
-            self.submissions[m[1]].append(tuple(map(int, m.groups()[1:])))
+            tagged = m[7] is not None
+            if self.tagged is not None and tagged != self.tagged:
+                raise ValueError("Inconsistent upload marker coverage")
+            self.tagged = tagged
+            seq, sent, begin, end, count = map(int, m.groups()[1:6])
+            boundary = None
+            if tagged:
+                up, prefix, extra = map(int, m.groups()[6:])
+                if extra or prefix > count or (not prefix and up) or (prefix and not begin <= up <= end):
+                    raise ValueError("Invalid or noncontiguous upload prefix")
+                if prefix and prefix == count and up != end:
+                    raise ValueError("Incomplete upload-only interval")
+                boundary = up if prefix else begin
+            self.submissions[m[1]].append((seq, sent, begin, end, boundary))
         elif row.startswith((b"VKSPAN", b"VKCAL")):
             raise ValueError("Malformed queue record")
 
@@ -107,6 +122,7 @@ class QueueTrace:
         if not hz or not self.submissions or self.submissions.keys() != self.clocks.keys():
             raise ValueError("Queue overlap needs FRAME_T QPC, VKCAL and VKSPAN for each queue")
         timed, pending = [], []
+        self.prefixes, self.bodies = [], []
         self.max_bracket = self.max_early = self.max_drift = 0
         for queue, rows in self.submissions.items():
             anchors = self.clocks[queue]
@@ -137,7 +153,7 @@ class QueueTrace:
             if rows[-1][1] < last:
                 raise ValueError("Frame range extends into the unreported queue tail")
             previous = cpu[0]
-            for expected, (seq, sent, begin, end) in enumerate(rows, 1):
+            for expected, (seq, sent, begin, end, boundary) in enumerate(rows, 1):
                 if seq != expected or sent < previous or end < begin:
                     raise ValueError("Missing, reversed or out-of-order queue record")
                 previous = sent
@@ -152,6 +168,12 @@ class QueueTrace:
                 self.max_early = max(self.max_early, sent - a)
                 if b > a:
                     timed.append((a, b))
+                    if boundary is not None:
+                        mid = a if boundary == begin else b if boundary == end else convert(boundary)[0]
+                        if mid > a:
+                            self.prefixes.append((a, mid))
+                        if mid < b:
+                            self.bodies.append((mid, b))
                 if b > min(a, sent):
                     pending.append((min(a, sent), b))
         if min(rows[0][1] for rows in self.submissions.values()) > first:
@@ -182,16 +204,28 @@ class QueueTrace:
         wall = [b - a for a, b, _ in records]
         waiting = [s - g for s, g in zip(submitted, gpu)]
         other = [w - s - u for w, s, u in zip(wall, submitted, uncovered)]
+        if self.tagged:
+            prefix = overlap(records, self.prefixes)
+            body = overlap(records, self.bodies)
+            # Another queue may be executing ordinary command lists while
+            # this one uploads. Only remove time outside the union of bodies.
+            exclusive = [g - b for g, b in zip(gpu, body)]
 
         def summary(indices):
             def mean(values):
                 return round(sum(values[i] for i in indices) * 1000 / (rate * len(indices)), 4)
 
-            return {"count": len(indices), "timed_ms": mean(gpu),
-                    "pending_only_ms": mean(waiting), "upload_zone_ms": mean(upload_time),
-                    "uncovered_upload_ms": mean(uncovered), "uncovered_other_ms": mean(other),
-                    "uncovered_phases_ms": {name: mean(values) for name, values in phases.items()},
-                    "late_without_uncovered_upload": sum((wall[i] - uncovered[i]) * fps > rate for i in indices)}
+            result = {"count": len(indices), "timed_ms": mean(gpu),
+                      "pending_only_ms": mean(waiting), "upload_zone_ms": mean(upload_time),
+                      "uncovered_upload_ms": mean(uncovered), "uncovered_other_ms": mean(other),
+                      "uncovered_phases_ms": {name: mean(values) for name, values in phases.items()},
+                      "late_without_uncovered_upload": sum((wall[i] - uncovered[i]) * fps > rate for i in indices)}
+            if self.tagged:
+                result["tagged_uploads"] = {
+                    "prefix_ms": mean(prefix), "prefix_only_ms": mean(exclusive), "other_timed_ms": mean(body),
+                    "late_without_uncovered_and_prefix_only": sum(
+                        (wall[i] - uncovered[i] - exclusive[i]) * fps > rate for i in indices)}
+            return result
 
         return {"queues": len(self.clocks), "rejoined": self.rejoined,
                 "max_calibration_bracket_us": round(self.max_bracket, 3),

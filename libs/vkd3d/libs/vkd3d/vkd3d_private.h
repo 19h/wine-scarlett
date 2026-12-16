@@ -1655,6 +1655,7 @@ struct d3d12_command_list
 
     bool is_recording;
     bool is_valid;
+    bool upload_pre_barrier;
     VkCommandBuffer vk_command_buffer;
     uintptr_t checkpoint_id;
     unsigned int checkpoint_operations;
@@ -1794,6 +1795,7 @@ struct vkd3d_cs_execute
 {
     VkCommandBuffer *buffers;
     unsigned int buffer_count, signal_count;
+    unsigned int upload_prefix, extra_uploads;
 };
 
 struct vkd3d_cs_update_mappings

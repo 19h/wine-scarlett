@@ -251,7 +251,7 @@ static void vkd3d_queue_record_checkpoints(struct vkd3d_queue *queue, const stru
     vkd3d_mutex_unlock(&history->mutex);
 }
 
-/* Opt-in execution intervals. Keep both timestamps inside the original
+/* Opt-in execution intervals. Keep the timestamps inside the original
  * submit, including its semaphore dependencies. Only read an old slot
  * after its fence signals. The caller holds the physical queue mutex. */
 #define VKD3D_INTERVAL_COUNT 128
@@ -261,13 +261,15 @@ struct vkd3d_queue_interval
     VkFence fence;
     uint64_t serial, sent;
     unsigned int buffers, waits, signals;
+    unsigned int upload_prefix, extra_uploads;
 };
 
 struct vkd3d_queue_intervals
 {
     VkCommandPool pool;
     VkQueryPool queries;
-    VkCommandBuffer stamps[2 * VKD3D_INTERVAL_COUNT];
+    /* Start, end, and an optional boundary after leading upload lists. */
+    VkCommandBuffer stamps[3 * VKD3D_INTERVAL_COUNT];
     struct vkd3d_queue_interval slots[VKD3D_INTERVAL_COUNT];
     VkCommandBuffer *buffers;
     size_t capacity;
@@ -321,16 +323,16 @@ static bool vkd3d_intervals_init(struct vkd3d_queue *queue)
 
         if (VK_CALL(vkBeginCommandBuffer(cb, &begin)) != VK_SUCCESS)
             return false;
-        if (!(i & 1))
+        if (!(i % 3))
         {
             VkFence fence;
 
             if (VK_CALL(vkCreateFence(device, &fence_info, NULL, &fence)) != VK_SUCCESS)
                 return false;
-            t->slots[i / 2].fence = fence;
-            VK_CALL(vkCmdResetQueryPool(cb, t->queries, i, 2));
+            t->slots[i / 3].fence = fence;
+            VK_CALL(vkCmdResetQueryPool(cb, t->queries, i, 3));
         }
-        VK_CALL(vkCmdWriteTimestamp(cb, i & 1 ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT
+        VK_CALL(vkCmdWriteTimestamp(cb, i % 3 ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT
                 : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, t->queries, i));
         if (VK_CALL(vkEndCommandBuffer(cb)) != VK_SUCCESS)
             return false;
@@ -364,14 +366,18 @@ static bool vkd3d_intervals_read(struct vkd3d_queue *queue, unsigned int index)
     const struct vkd3d_vk_device_procs *vk_procs = &queue->device->vk_procs;
     struct vkd3d_queue_intervals *t = queue->intervals;
     const struct vkd3d_queue_interval *s = &t->slots[index];
-    uint64_t timestamps[2];
+    unsigned int count = s->upload_prefix && s->upload_prefix < s->buffers ? 3 : 2;
+    uint64_t timestamps[3], upload_end = 0;
 
-    if (VK_CALL(vkGetQueryPoolResults(queue->device->vk_device, t->queries, 2 * index, 2, sizeof(timestamps),
+    if (VK_CALL(vkGetQueryPoolResults(queue->device->vk_device, t->queries, 3 * index, count, sizeof(timestamps),
             timestamps, sizeof(timestamps[0]), VK_QUERY_RESULT_64_BIT)) != VK_SUCCESS)
         return false;
-    fprintf(stderr, "VKSPAN q=%p seq=%llu cpu=%llu begin=%llu end=%llu n=%u wait=%u signal=%u\n",
-            queue, (unsigned long long)s->serial, (unsigned long long)s->sent,
-            (unsigned long long)timestamps[0], (unsigned long long)timestamps[1], s->buffers, s->waits, s->signals);
+    if (s->upload_prefix)
+        upload_end = timestamps[count - 1];
+    fprintf(stderr, "VKSPAN q=%p seq=%llu cpu=%llu begin=%llu end=%llu n=%u wait=%u signal=%u"
+            " up=%llu prefix=%u extra=%u\n", queue, (unsigned long long)s->serial, (unsigned long long)s->sent,
+            (unsigned long long)timestamps[0], (unsigned long long)timestamps[1], s->buffers, s->waits, s->signals,
+            (unsigned long long)upload_end, s->upload_prefix, s->extra_uploads);
     return true;
 }
 
@@ -416,13 +422,15 @@ static void vkd3d_intervals_destroy(struct vkd3d_queue *queue)
     vkd3d_free(t);
 }
 
-static DECLSPEC_NOINLINE VkResult vkd3d_submit_interval(struct vkd3d_queue *queue, const VkSubmitInfo *submit)
+static DECLSPEC_NOINLINE VkResult vkd3d_submit_interval(struct vkd3d_queue *queue, const VkSubmitInfo *submit,
+        const struct vkd3d_cs_execute *execute)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &queue->device->vk_procs;
     struct vkd3d_queue_intervals *t = queue->intervals;
     VkDevice device = queue->device->vk_device;
     unsigned int index = t->submitted % ARRAY_SIZE(t->slots);
     struct vkd3d_queue_interval *s = &t->slots[index];
+    unsigned int prefix = execute->upload_prefix, count = 0;
     VkSubmitInfo marked = *submit;
     LARGE_INTEGER now;
     VkResult vr;
@@ -434,8 +442,8 @@ static DECLSPEC_NOINLINE VkResult vkd3d_submit_interval(struct vkd3d_queue *queu
         vkd3d_intervals_stop(queue, "reuse");
     else if (!index && !vkd3d_intervals_calibrate(queue))
         vkd3d_intervals_stop(queue, "clock");
-    else if (submit->commandBufferCount > UINT32_MAX - 2 || !vkd3d_array_reserve((void **)&t->buffers,
-            &t->capacity, submit->commandBufferCount + 2, sizeof(*t->buffers)))
+    else if (submit->commandBufferCount > UINT32_MAX - 3 || !vkd3d_array_reserve((void **)&t->buffers,
+            &t->capacity, submit->commandBufferCount + 3, sizeof(*t->buffers)))
         vkd3d_intervals_stop(queue, "buffers");
 
     if (!t->stopped && s->serial)
@@ -447,12 +455,25 @@ static DECLSPEC_NOINLINE VkResult vkd3d_submit_interval(struct vkd3d_queue *queu
     if (t->stopped)
         return VK_CALL(vkQueueSubmit(queue->vk_queue, 1, submit, VK_NULL_HANDLE));
 
-    t->buffers[0] = t->stamps[2 * index];
-    if (submit->commandBufferCount)
-        memcpy(t->buffers + 1, submit->pCommandBuffers, submit->commandBufferCount * sizeof(*t->buffers));
-    t->buffers[submit->commandBufferCount + 1] = t->stamps[2 * index + 1];
+    t->buffers[count++] = t->stamps[3 * index];
+    if (prefix)
+    {
+        memcpy(t->buffers + count, submit->pCommandBuffers, prefix * sizeof(*t->buffers));
+        count += prefix;
+        if (prefix < submit->commandBufferCount)
+            t->buffers[count++] = t->stamps[3 * index + 2];
+    }
+    if (prefix < submit->commandBufferCount)
+    {
+        memcpy(t->buffers + count, submit->pCommandBuffers + prefix,
+                (submit->commandBufferCount - prefix) * sizeof(*t->buffers));
+        count += submit->commandBufferCount - prefix;
+    }
+    t->buffers[count++] = t->stamps[3 * index + 1];
     marked.pCommandBuffers = t->buffers;
-    marked.commandBufferCount += 2;
+    marked.commandBufferCount = count;
+    s->upload_prefix = prefix;
+    s->extra_uploads = execute->extra_uploads;
     s->buffers = submit->commandBufferCount;
     s->waits = submit->waitSemaphoreCount;
     s->signals = submit->signalSemaphoreCount;
@@ -2022,6 +2043,7 @@ static HRESULT d3d12_command_list_begin_command_buffer(struct d3d12_command_list
     list->vk_command_buffer = buffer;
     list->is_recording = true;
     list->is_valid = true;
+    list->upload_pre_barrier = false;
 
     return S_OK;
 }
@@ -9528,6 +9550,7 @@ HRESULT vkd3d_upload_pre_barrier(ID3D12GraphicsCommandList *iface)
         return E_INVALIDARG;
     vk_procs = &list->device->vk_procs;
     d3d12_command_list_end_current_render_pass(list);
+    list->upload_pre_barrier = true;
     /* Serialize subsequent upload copies (TRANSFER_WRITE) after prior work on this queue
      * without stalling non-transfer stages or invalidating read caches across ALL_COMMANDS. */
     barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
@@ -11366,7 +11389,7 @@ static unsigned int d3d12_command_queue_execute(struct d3d12_command_queue *comm
         vr = vkd3d_queue_execute_after_sparse(vkd3d_queue, &submit_desc, &timeline);
     }
     else if (vkd3d_queue->intervals && !vkd3d_queue->intervals->stopped)
-        vr = vkd3d_submit_interval(vkd3d_queue, &submit_desc);
+        vr = vkd3d_submit_interval(vkd3d_queue, &submit_desc, execute);
     else
         vr = VK_CALL(vkQueueSubmit(vk_queue, 1, &submit_desc, VK_NULL_HANDLE));
     if (vr < 0)
@@ -11420,6 +11443,7 @@ static HRESULT d3d12_command_queue_enqueue_execute_sync(struct d3d12_command_que
     struct vkd3d_cs_op_data ops[VKD3D_MAX_EXECUTE_WAITS + 1 + VKD3D_MAX_EXECUTE_SIGNALS];
     struct d3d12_descriptor_heap *flushed_heaps[8];
     unsigned int flushed_heap_count = 0, j;
+    unsigned int upload_prefix = 0, extra_uploads = 0;
     struct d3d12_command_list *cmd_list;
     VkCommandBuffer *buffers;
     bool start, flushed = false;
@@ -11469,6 +11493,15 @@ static HRESULT d3d12_command_queue_enqueue_execute_sync(struct d3d12_command_que
         }
 
         buffers[i] = cmd_list->vk_command_buffer;
+        /* Snapshot the tag before the caller can reset the list. Only a
+         * contiguous prefix can be measured with one additional marker. */
+        if (cmd_list->upload_pre_barrier && queue->vkd3d_queue->intervals)
+        {
+            if (i == upload_prefix)
+                ++upload_prefix;
+            else
+                ++extra_uploads;
+        }
         if (queue->device->queue_checkpoints)
         {
             struct vkd3d_checkpoint_recording *recordings = (struct vkd3d_checkpoint_recording *)&buffers[command_list_count];
@@ -11483,7 +11516,8 @@ static HRESULT d3d12_command_queue_enqueue_execute_sync(struct d3d12_command_que
         ops[i].u.wait = (struct vkd3d_cs_wait){unsafe_impl_from_ID3D12Fence(waits[i].fence), waits[i].value};
     }
     ops[wait_count].opcode = VKD3D_CS_OP_EXECUTE;
-    ops[wait_count].u.execute = (struct vkd3d_cs_execute){buffers, command_list_count, signal_count};
+    ops[wait_count].u.execute = (struct vkd3d_cs_execute){buffers, command_list_count, signal_count,
+            upload_prefix, extra_uploads};
     for (i = 0; i < signal_count; ++i)
     {
         ops[wait_count + 1 + i].opcode = VKD3D_CS_OP_SIGNAL;

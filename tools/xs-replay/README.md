@@ -1486,8 +1486,10 @@ channels to record both sides of the upload path in one log. This enables
 the frame clock and detailed watch counters. `CPUZONE XS_FT_UPLOADS` covers
 each upload pass, with nested zones for phases of at least 50 microseconds.
 The bundled backend records `VKCAL` calibration points and `VKSPAN` intervals
-for command list batches. It inserts two timestamp command buffers in each
-execute submission and checks an older fence on slot reuse. The probe adds
+for command list batches. It timestamps the beginning and end of each
+execute submission and checks an older fence on slot reuse. When a batch
+starts with XS upload lists and continues with ordinary lists, it inserts
+one more timestamp between them in the same submission. The probe adds
 GPU commands, CPU work and log traffic. Leave it off for final FPS runs.
 
 Use `--queue-overlap` to separate upload preparation that overlaps outstanding
@@ -1525,6 +1527,18 @@ from each recorded frame with all other timings fixed. It is an arithmetic
 check on the proposed saving. The queue marks can include waits and omit
 other work on the device. Inspect calibration brackets, clock corrections
 and actual frame times in a matched run before attributing a speedup.
+
+New logs include `tagged_uploads` for lists marked by the XS upload
+pre-barrier. Copy lists and alternate barrier paths can be unmarked.
+`prefix_ms` measures the union of those leading intervals across queues.
+It includes barriers and time waiting on earlier work. `prefix_only_ms`
+excludes any overlap with the rest of the measured lists, so it sums with
+`other_timed_ms` to `timed_ms`. `late_without_uncovered_and_prefix_only`
+also subtracts that exclusive time from each frame after removing uncovered
+CPU upload time. This calculation holds the remaining work fixed. GPU
+stages may overlap the marker and removing work can change the schedule.
+A tagged list after an ordinary list, inconsistent formats or a boundary
+outside its batch invalidates the breakdown. Legacy logs omit this section.
 
 The queue coalescing fixture holds a producer behind a CPU fence, queues a
 dependent copy on another Scarlett queue, then releases the producer. It

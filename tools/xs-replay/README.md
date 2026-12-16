@@ -967,7 +967,7 @@ pointing at the cache this wrote, and leave `XS_CORPUS_DIR` unset while measurin
 | `XS_RAW_WINDOW_VECTOR_META=1` | Fetch a raw window and its exact bounds together through a 16-byte texel view of the metadata buffer. Requires `XS_RAW_WINDOW_SRV=1` and host support for the vector view. | `VK_FORMAT_R32G32B32A32_UINT` metadata view and bit 19 of the shader corpus options |
 | `XS_BUFFER_EXEC_GUARD=1` | Guard grouped scalar SRV fetches in ordinary and batched compute shaders with guest EXEC. Three consecutive indexed four-dword SRV reads followed by at least eight lane-local float instructions can share one guard for the reads and arithmetic, including with wide SRVs. Inactive lanes retain their previous registers. The option remains opt-in because software timings depend on mask density. | The compute corpus records bit 23 of the shader options |
 | `XS_STATIC_PRIVATE_WATCH=1` | Update eligible private, typed and structured bindless buffer mirrors through the same dirty-page pass as placed GPU buffers. | `STATIC_PRIVATE_WATCH`, `STATIC_VIEW_UPLOAD` with `XS_WATCH_TIMING=1` |
-| `XS_STATIC_PHYSICAL_WATCH=1` | Reuse static upload bytes while their layout and the write protection of every physical alias still hold. Enabled by default on supported GameOS hosts. Set to `0` to compare all readable bytes on every scan. | `XS_WATCH_TIMING=1` samples `STATIC_VIEW_UPLOAD` bytes compared and reused. Use `all` for every scan. `STATIC_WIDE` records the size and initial tracking mode of views over 2 MiB. |
+| `XS_STATIC_PHYSICAL_WATCH=1` | Reuse static buffer and inactive linear plane uploads while their layout and the write protection of every physical alias still hold. Enabled by default on supported GameOS hosts. Set to `0` to compare all readable bytes on every scan. | `XS_WATCH_TIMING=1` samples `STATIC_VIEW_UPLOAD` bytes compared and reused. Use `all` for every scan. `STATIC_WIDE` records the size and initial tracking mode of views over 2 MiB. `LINEAR_UPLOAD_REUSE` samples whole planes that avoided a scan every 100 presents. |
 | `XS_SPARSE_SCATTER=1` | Apply fragmented CPU writes to shared physical buffer backing in a masked compute dispatch per bank and batch. Requires `XS_SPARSE_BUFFERS=1` and host texel views spanning the bank. | `Scattered … upload runs` with `WINEDEBUG=+d3d12_xs` |
 | `XS_WATCH_SCATTER=1` | Dispatch watched buffer uploads from fenced staging on graphics and compute queues when at least 256 ranges fit one pair of views. The matching backend handles 64–512 byte multiples of 64 at 16-byte alignment with four words per lane. The scalar path handles 64- and 128-byte ranges aligned to four bytes. Other ranges use ordinary copies. | `WATCH_SCATTER` with `XS_WATCH_TRAFFIC=1` |
 | `VKD3D_CONFIG=indirect_buffer_copies` | Exercise Vulkan device addresses and indirect copies during placed-buffer initialization. Eligible non-overlapping ranges of up to 64 KiB use one copy per group of 16–64 ranges on a supported queue. Other ranges use the existing zero fills. | `Zeroed … buffer ranges with one indirect copy` with `VKD3D_DEBUG=trace` |
@@ -1269,6 +1269,22 @@ the sampled bytes, an ordinary upload restores it, and a second notification
 repeats the change. The fenced readback must reflect each update. A subsequent
 all-zero mapping must preserve the previous image until data arrives.
 The test also checks every mip after losing and restoring CPU access.
+
+Run `detile-parity --linear-planes-physical` on a GameOS host with kernel
+write watch and sparse buffers disabled. It waits for the initial upload to
+leave the three-second hot window, then checks two R8 images with three
+CPU addresses each. It replaces a physical tile and writes through both
+alternate addresses after Close. Every submission checks the fenced result,
+including loss and restoration of CPU access. Repeat with
+`XS_STATIC_PHYSICAL_WATCH=0` to exercise the full comparisons.
+
+An inactive plane can skip a scan only after a full comparison confirmed
+its current contents under protection. The mapping and every 64 KiB piece
+must still be current. A write through any alias, a change to the mapping
+or a pending refresh requires the normal scan. For sequential writes, Wine
+restores access to adjoining protected frames in one operation. All affected
+content stamps expire before access is restored. The ordinary write watch
+continues to report only the pages that were written.
 
 ```sh
 x86_64-w64-mingw32-gcc -O2 -I dlls/d3d12_xs -I "$wine_build/include" \

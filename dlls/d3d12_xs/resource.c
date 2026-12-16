@@ -5258,10 +5258,87 @@ static bool xs_texture_check_stream(const struct xs_resource *res, UINT32 start_
     return complete;
 }
 
+/* A readable mapping and unchanged backing are independent requirements.
+ * A physical stamp covers a piece only while every writable alias is
+ * observed. NTDLL may arm only part of the range in one call. */
+static bool xs_mirror_pieces_current(const struct gameos_read_epoch *epochs, UINT64 size)
+{
+    UINT64 off;
+
+    for (off = 0; off < size; off += 65536)
+        if (!xs_read_epoch_current(epochs++)) return false;
+    return true;
+}
+
+static bool xs_query_mirror_pieces(const BYTE *src, UINT64 size, struct gameos_read_epoch *epochs)
+{
+    struct gameos_watch_range ranges[GAMEOS_WATCH_GROUP_SIZE];
+    xs_direct_graphics_call call = xs_watch_graphics_call();
+    UINT32 i, count;
+
+    if (!call || !size || size > (UINT64)ARRAY_SIZE(ranges) * 65536) return false;
+    count = 1 + (size - 1) / 65536;
+    for (i = 0; i < count; ++i)
+    {
+        UINT64 off = (UINT64)i * 65536;
+        ranges[i] = (struct gameos_watch_range){(UINT_PTR)(src + off), min(65536, size - off)};
+    }
+    return !call(GAMEOS_QUERY_PHYSICAL_MIRRORS, ranges, count * sizeof(*ranges), epochs, count * sizeof(*epochs));
+}
+
+struct xs_linear_upload_watch
+{
+    struct gameos_read_epoch layout;
+    UINT64 checksum;
+    struct gameos_read_epoch pieces[];
+};
+
+/* Linear planes are checked every collection, including dormant planes.
+ * Use the existing hot window only to decide when to arm protection. After
+ * any invalidation leave the frame writable until the next full comparison.
+ * Only an unchanged full scan can confirm a newly observed plane. */
+static bool xs_reuse_linear_upload(struct xs_resource *res, bool eligible, struct xs_linear_upload_watch **pending)
+{
+    const char *opt = XS_GETENV("XS_STATIC_PHYSICAL_WATCH");
+    struct xs_linear_upload_watch *watch = res->linear_upload_watch;
+    struct gameos_read_epoch epochs[GAMEOS_WATCH_GROUP_SIZE];
+    UINT64 size = res->xg_sub_len[0], offset = res->xg_sub_off[0];
+    SIZE_T bytes;
+
+    if (!eligible || (opt && !strcmp(opt, "0")) || size < 65536 || size > (UINT64)ARRAY_SIZE(epochs) * 65536
+            || offset > res->texture_readable || size > res->texture_readable - offset
+            || !xs_read_epoch_current(&res->texture_read_epoch)
+            || res->uploaded_subres_count != 1 || res->uploaded_subres_mask != 1
+            || __atomic_load_n(&res->cpu_dirty, __ATOMIC_ACQUIRE))
+    {
+        if (watch) watch->layout.sequence = 0;
+        return false;
+    }
+    if (watch && watch->layout.sequence)
+    {
+        if (watch->checksum == res->last_upload_checksum && xs_read_epoch_current(&watch->layout)
+                && xs_mirror_pieces_current(watch->pieces, size)) return true;
+        watch->layout.sequence = 0;
+        return false;
+    }
+    if (!xs_query_mirror_pieces((const BYTE *)res->cpu_ptr + offset, size, epochs)
+            || !xs_mirror_pieces_current(epochs, size)) return false;
+    bytes = (1 + (size - 1) / 65536) * sizeof(*epochs);
+    if (!watch)
+    {
+        if (!(watch = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*watch) + bytes))) return false;
+        res->linear_upload_watch = watch;
+    }
+    memcpy(watch->pieces, epochs, bytes);
+    *pending = watch;
+    return false;
+}
+
 static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG now_ms,
         bool is_hot, bool in_cold_win, struct xs_dirty_tex_item *out_texs, UINT32 *n_dirty, UINT32 cap)
 {
     UINT32 start_sub;
+    struct xs_linear_upload_watch *pending = NULL;
     bool whole_readable, defer_checksum = false, stream_recheck = false;
     UINT64 readable_mask = 0;
     UINT32 readable_count = 0;
@@ -5331,6 +5408,14 @@ static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG 
         }
     }
     whole_readable = readable_prefix && readable_prefix == res->size_bytes;
+    if (res->xg_linear_plane_pitch && xs_reuse_linear_upload(res, !is_hot && !stream_recheck && whole_readable, &pending))
+    {
+        if (!(res->dev->dbg_present_count % 100) && XS_GETENV("XS_WATCH_TIMING"))
+            WARN("LINEAR_UPLOAD_REUSE f=%I64u va=%#I64x bytes=%I64u\n", res->dev->dbg_present_count,
+                    res->xbox_va, res->xg_sub_len[0]);
+        res->last_scan_ms = now_ms;
+        return;
+    }
 
     if (whole_readable)
     {
@@ -5377,6 +5462,11 @@ static void xs_check_dirty_placed_tex_locked(struct xs_resource *res, ULONGLONG 
         }
         else
         {
+            if (pending)
+            {
+                pending->checksum = combined_csum;
+                pending->layout = res->texture_read_epoch;
+            }
             res->last_scan_ms = now_ms;
             return;
         }
@@ -5872,40 +5962,24 @@ static bool xs_seed_raw_upload(struct xs_resource *view, UINT64 size)
  * history can predict when to enroll, never when to skip a comparison. */
 static bool xs_static_mirror_current(const struct xs_resource *view)
 {
-    const struct gameos_read_epoch *epochs = view->static_upload_wide_epochs;
-    UINT64 i, count;
-
     if (view->desc.Width <= 65536) return xs_read_epoch_current(&view->static_upload_mirror_epoch);
-    if (view->desc.Width > XS_STATIC_REGION_LIMIT) return false;
-    if (!epochs) return false;
-    count = 1 + (view->desc.Width - 1) / 65536;
-    for (i = 0; i < count; ++i)
-        if (!xs_read_epoch_current(&epochs[i])) return false;
-    return true;
+    if (view->desc.Width > XS_STATIC_REGION_LIMIT || !view->static_upload_wide_epochs) return false;
+    return xs_mirror_pieces_current(view->static_upload_wide_epochs, view->desc.Width);
 }
 
 static bool xs_acquire_wide_mirror(struct xs_resource *view)
 {
     struct gameos_read_epoch *epochs = view->static_upload_wide_epochs;
-    struct gameos_watch_range ranges[128];
     UINT64 count = 1 + (view->desc.Width - 1) / 65536;
-    xs_direct_graphics_call call;
-    UINT32 i;
 
     /* This path needs a single layout stamp covering the entire view. */
-    if (count > ARRAY_SIZE(ranges) || !xs_read_epoch_current(&view->static_upload_read_epoch)
-            || !(call = xs_watch_graphics_call())) return false;
+    if (count > GAMEOS_WATCH_GROUP_SIZE || !xs_read_epoch_current(&view->static_upload_read_epoch)) return false;
     if (!epochs)
     {
         if (!(epochs = HeapAlloc(GetProcessHeap(), 0, count * sizeof(*epochs)))) return false;
         view->static_upload_wide_epochs = epochs;
     }
-    for (i = 0; i < count; ++i)
-    {
-        UINT64 off = (UINT64)i * 65536;
-        ranges[i] = (struct gameos_watch_range){(UINT_PTR)view->cpu_ptr + off, min(65536, view->desc.Width - off), 0};
-    }
-    return !call(GAMEOS_QUERY_PHYSICAL_MIRRORS, ranges, count * sizeof(*ranges), epochs, count * sizeof(*epochs));
+    return xs_query_mirror_pieces(view->cpu_ptr, view->desc.Width, epochs);
 }
 
 static bool xs_scan_static_mirror(struct xs_resource *view, UINT64 size, bool mirrors,
@@ -13414,7 +13488,11 @@ static void xs_resource_free_body(struct xs_resource *r, bool release_dev, bool 
         ((ULONG (__cdecl *)(void *))vt[1])(r->xg_comp);
         r->xg_comp = NULL;
     }
-    if (r->is_raw_placed && !r->static_upload_watch && r->desc.Width > 65536)
+    if (r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+    {
+        if (r->linear_upload_watch) HeapFree(GetProcessHeap(), 0, r->linear_upload_watch);
+    }
+    else if (r->is_raw_placed && !r->static_upload_watch && r->desc.Width > 65536)
     {
         if (r->desc.Width > XS_STATIC_REGION_LIMIT)
             HeapFree(GetProcessHeap(), 0, r->static_upload_regions);

@@ -4,6 +4,9 @@
 
 #include <stdio.h>
 
+DECLSPEC_IMPORT BOOL WINAPI AllocateUserPhysicalPages(HANDLE, ULONG_PTR *, ULONG_PTR *);
+DECLSPEC_IMPORT BOOL WINAPI FreeUserPhysicalPages(HANDLE, ULONG_PTR *, ULONG_PTR *);
+
 #define METHOD(object, slot, type) ((type)(*(void ***)(object))[slot])
 #define GUID_EXPORT(name) ((const GUID *)GetProcAddress(dll, #name))
 #define CHECK(call) do { if (FAILED(hr = (call))) { \
@@ -112,6 +115,30 @@ static int submit_with_busy_texture_slot(HMODULE dll, struct xs_cmd_queue *queue
     return waited == expect_wait ? 0 : 7;
 }
 
+struct plane_aliases
+{
+    BYTE *reservation, *writer, *second;
+    ULONG_PTR *pfns;
+};
+
+static BYTE *map_plane(struct plane_aliases *a, SIZE_T size)
+{
+    ULONG_PTR frames = size / 65536, count = frames + 1;
+    BYTE *base;
+
+    if (!(a->pfns = HeapAlloc(GetProcessHeap(), 0, count * sizeof(*a->pfns)))
+            || !AllocateUserPhysicalPages(GetCurrentProcess(), &count, a->pfns) || count != frames + 1) return NULL;
+    /* Keep the reader within two adjacent layout regions. The writer also
+     * maps a spare frame for replacing one tile underneath the reader. */
+    if (!(a->reservation = VirtualAlloc(NULL, size + 0x200000, MEM_RESERVE, PAGE_READWRITE))
+            || !(a->writer = VirtualAlloc(NULL, size + 65536, MEM_RESERVE, PAGE_READWRITE))
+            || !(a->second = VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_READWRITE))) return NULL;
+    base = (BYTE *)(((UINT_PTR)a->reservation + 0x1fffff) & ~0x1fffffull);
+    if (!MapUserPhysicalPages(base, frames, a->pfns) || !MapUserPhysicalPages(a->writer, count, a->pfns)
+            || !MapUserPhysicalPages(a->second, frames, a->pfns)) return NULL;
+    return base;
+}
+
 static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mode)
 {
     enum { TEXTURES = 16, SMALL_TEXTURES = 128, STREAM_TEXTURES = 311,
@@ -121,6 +148,7 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
     const bool linear_planes = !strncmp(mode, "--linear-planes", 15);
     const bool half_planes = !strcmp(mode, "--linear-planes-half");
     const bool static_planes = !strcmp(mode, "--linear-planes-clean");
+    const bool physical_planes = !strcmp(mode, "--linear-planes-physical");
     const bool alpha_planes = !strcmp(mode, "--linear-planes-alpha");
     const bool mip_updates = !strcmp(mode, "--resident-mips");
     const bool stream = !strcmp(mode, "--stream-recheck");
@@ -183,6 +211,7 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
     struct xs_cmd_list *list, *lists[BURST];
     struct xs_desc_heap *views = NULL;
     BYTE *tiled[STREAM_TEXTURES], *linear, *output;
+    struct plane_aliases planes[2];
     XG_RESOURCE_LAYOUT layout;
     void *allocator, *computer;
     LARGE_INTEGER before, after, frequency;
@@ -224,7 +253,11 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
     {
         D3D12_RESOURCE_STATES state = states[mixed_states ? i % ARRAYSIZE(states) : 0];
 
-        if (!(tiled[i] = VirtualAlloc(NULL, guest_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))) return 3;
+        if (physical_planes)
+        {
+            if (i >= ARRAYSIZE(planes) || !(tiled[i] = map_plane(&planes[i], guest_size))) return 3;
+        }
+        else if (!(tiled[i] = VirtualAlloc(NULL, guest_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))) return 3;
         if (first_refresh)
         {
             memset(tiled[i], i + 1, guest_size);
@@ -306,6 +339,13 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
         BYTE update = burst && pass ? (BYTE)(pass ^ (pass - 1)) : 0x71;
         UINT first_check, check;
         bool timed = pass >= WARMUP && pass < PASSES;
+        bool unchanged = static_planes && pass;
+
+        if (physical_planes)
+        {
+            if (pass == 1) Sleep(3100); /* Let the first upload leave the hot window. */
+            unchanged = pass && pass != 10 && pass != 12 && pass != 14 && pass != PASSES + 1;
+        }
 
         if (pass == PASSES && !VirtualProtect(tiled[0], guest_size, PAGE_NOACCESS, &old_protection)) return 4;
         if (pass == PASSES + 1 && !VirtualProtect(tiled[0], guest_size, PAGE_READWRITE, &old_protection)) return 4;
@@ -328,6 +368,52 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
         {
             if (pass == PASSES && !i) continue;
             if (static_planes && pass) continue;
+            if (physical_planes && pass)
+            {
+                const XG_PLANE_LAYOUT *pl = &layout.Plane[0];
+                BYTE *base = linear + i * stride + footprints[0].Offset;
+                UINT dst_pitch = footprints[0].Footprint.RowPitch, pitch = pl->MipLayout[0].PitchBytes;
+                struct plane_aliases *a = &planes[i];
+
+                if (pl->BaseOffsetBytes || pl->MipLayout[0].OffsetBytes || !pitch || 131072 % pitch
+                        || 131072 / pitch >= rows[0] || row_size[0] <= 113) return 4;
+                if (pass == 10)
+                {
+                    const char *watch = getenv("XS_STATIC_PHYSICAL_WATCH");
+
+                    if ((!watch || strcmp(watch, "0")) && !textures[i]->linear_upload_watch)
+                    {
+                        fprintf(stderr, "Physical plane %u never acquired its content stamps.\n", i);
+                        return 7;
+                    }
+                }
+                /* Write outside the probe through either alias after Close.
+                 * The second reader is remapped while its proof is live. */
+                if ((!i && pass == 10) || (i && pass == 14))
+                {
+                    UINT64 row = i ? rows[0] - 1 : 0, col = i ? row_size[0] - 1 : 11;
+
+                    (i ? a->second : a->writer)[row * pitch + col] ^= update;
+                    base[row * dst_pitch + col] ^= update;
+                }
+                if (i && (pass == 10 || pass == 12))
+                {
+                    if (pass == 10)
+                    {
+                        memcpy(a->writer + guest_size, a->writer + 131072, 65536);
+                        a->writer[guest_size + 113] ^= update;
+                    }
+                    if (!MapUserPhysicalPages(tiled[i] + 131072, 1, a->pfns + (pass == 10 ? guest_size / 65536 : 2)))
+                        return 4;
+                    base[131072 / pitch * dst_pitch + 113] ^= update;
+                }
+                if (!i && pass == PASSES + 1)
+                {
+                    a->second[19] ^= update;
+                    base[19] ^= update;
+                }
+                continue;
+            }
             if (stream && pass && pass <= 4)
             {
                 /* An event changes an unsampled texel. An ordinary upload restores
@@ -436,7 +522,7 @@ static int batch_parity(HMODULE dll, HMODULE xg, HANDLE finished, const char *mo
             uploaded += device->upload_tex_bytes - bytes_before;
             reserved += device->upload_bytes - reserved_before;
         }
-        if (linear_planes && pass < PASSES && (device->upload_tex_bytes == bytes_before) != (static_planes && pass))
+        if (linear_planes && (pass < PASSES || physical_planes) && (device->upload_tex_bytes == bytes_before) != unchanged)
             return 7;
         if (tail && timed && !(pass & 1) && device->upload_tex_bytes - bytes_before
                 != texture_count * SLICES * ((rows[0] - 1) * footprints[0].Footprint.RowPitch + row_size[0]))
@@ -505,7 +591,16 @@ check_output:
     for (i = 0; i < texture_count; ++i)
     {
         IUnknown_Release((IUnknown *)textures[i]);
-        VirtualFree(tiled[i], 0, MEM_RELEASE);
+        if (physical_planes)
+        {
+            ULONG_PTR count = guest_size / 65536 + 1;
+
+            if (!VirtualFree(planes[i].reservation, 0, MEM_RELEASE) || !VirtualFree(planes[i].writer, 0, MEM_RELEASE)
+                    || !VirtualFree(planes[i].second, 0, MEM_RELEASE)
+                    || !FreeUserPhysicalPages(GetCurrentProcess(), &count, planes[i].pfns)) return 4;
+            HeapFree(GetProcessHeap(), 0, planes[i].pfns);
+        }
+        else VirtualFree(tiled[i], 0, MEM_RELEASE);
     }
     if (views) IUnknown_Release((IUnknown *)views);
     METHOD(computer, 1, release_comp_fn)(computer);

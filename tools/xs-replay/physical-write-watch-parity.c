@@ -27,6 +27,67 @@ static LONG query(graphics_call call, struct write_sample *sample)
             + sample->frame_count * sizeof(*sample->frames), NULL, 0);
 }
 
+static int test_private_delta(graphics_call call)
+{
+    const SIZE_T size = 48 * FRAME;
+    struct gameos_watch_batch batch = {.requested = 1};
+    struct gameos_private_delta a, b;
+    ULONG_PTR count = 4;
+    DWORD granularity, old;
+    void *dirty[4];
+    UINT64 watch[2];
+    BYTE *data;
+
+    CHECK((data = VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+    a = (struct gameos_private_delta){(UINT_PTR)data + 17, size - 34};
+    CHECK(call(GAMEOS_QUERY_PRIVATE_DELTA, &a, sizeof(a), NULL, 0));
+    watch[0] = (UINT_PTR)data;
+    watch[1] = size;
+    CHECK(!call(GAMEOS_ENABLE_PRIVATE_WATCH, watch, sizeof(watch), NULL, 0));
+    CHECK(!ResetWriteWatch(data, size));
+    CHECK(!call(GAMEOS_QUERY_PRIVATE_DELTA, &a, sizeof(a), NULL, 0));
+    CHECK(a.sequence && !a.first && a.end == a.size);
+    b = a;
+    CHECK(!call(GAMEOS_QUERY_PRIVATE_DELTA, &a, sizeof(a), NULL, 0) && !a.end);
+
+    /* A peek does not reset the ordinary consumer. A destructive read
+     * must leave a record for each mirror, even after it rearms the PTE. */
+    data[2 * PAGE] = 9;
+    CHECK(!call(GAMEOS_QUERY_PRIVATE_DELTA, &a, sizeof(a), NULL, 0));
+    CHECK(a.first == 2 * PAGE - 17 && a.end == 3 * PAGE - 17);
+    CHECK(!GetWriteWatch(WRITE_WATCH_FLAG_RESET, data, size, dirty, &count, &granularity));
+    CHECK(count == 1 && dirty[0] == data + 2 * PAGE);
+    CHECK(!call(GAMEOS_QUERY_PRIVATE_DELTA, &a, sizeof(a), NULL, 0));
+    CHECK(!a.first && a.end == FRAME - 17);
+    CHECK(!call(GAMEOS_QUERY_PRIVATE_DELTA, &a, sizeof(a), NULL, 0) && !a.end);
+    data[25 * FRAME + 127] = 1;
+    batch.intervals[0].start = (UINT_PTR)data;
+    batch.intervals[0].end = (UINT_PTR)data + size;
+    CHECK(!call(GAMEOS_COLLECT_WRITE_WATCH, &batch, sizeof(batch), NULL, 0));
+    CHECK(batch.completed == 1 && batch.intervals[0].count == 1 && batch.pages[0] == (UINT_PTR)data + 25 * FRAME);
+    CHECK(!call(GAMEOS_QUERY_PRIVATE_DELTA, &a, sizeof(a), NULL, 0));
+    CHECK(a.first == 25 * FRAME - 17 && a.end == 26 * FRAME - 17);
+    CHECK(!call(GAMEOS_QUERY_PRIVATE_DELTA, &b, sizeof(b), NULL, 0));
+    CHECK(!b.first && b.end == a.end);
+    data[size - 18] = 2;
+    CHECK(!ResetWriteWatch(data + size - PAGE, PAGE));
+    CHECK(!call(GAMEOS_QUERY_PRIVATE_DELTA, &a, sizeof(a), NULL, 0));
+    CHECK(a.first == size - FRAME - 17 && a.end == a.size);
+    CHECK(VirtualProtect(data + FRAME, PAGE, PAGE_NOACCESS, &old));
+    CHECK(call(GAMEOS_QUERY_PRIVATE_DELTA, &a, sizeof(a), NULL, 0));
+    CHECK(VirtualProtect(data + FRAME, PAGE, old, &old));
+    CHECK(!call(GAMEOS_QUERY_PRIVATE_DELTA, &a, sizeof(a), NULL, 0));
+    CHECK(a.first <= FRAME - 17 && a.end >= FRAME + PAGE - 17);
+    CHECK(VirtualFree(data, 0, MEM_RELEASE));
+    CHECK(VirtualAlloc(data, size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) == data);
+    CHECK(!call(GAMEOS_QUERY_PRIVATE_DELTA, &a, sizeof(a), NULL, 0));
+    CHECK(!a.first && a.end == a.size);
+    CHECK(!call(GAMEOS_QUERY_PRIVATE_DELTA, &a, sizeof(a), NULL, 0) && !a.end);
+    CHECK(VirtualFree(data, 0, MEM_RELEASE));
+    puts("Private watch preserved overlapping readers, resets, inaccessible pages and replacement.");
+    return 0;
+}
+
 static int test_watch_slices(graphics_call call)
 {
     struct gameos_watch_sliced_range ranges[5];
@@ -574,6 +635,7 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "--write-history")) return test_write_history(call);
     if (argc == 2 && !strcmp(argv[1], "--watch-observation")) return test_watch_observation(call);
     if (argc == 2 && !strcmp(argv[1], "--physical-mirrors")) return test_physical_mirrors(call);
+    if (argc == 2 && !strcmp(argv[1], "--private-delta")) return test_private_delta(call);
     CHECK(AllocateUserPhysicalPages(GetCurrentProcess(), &count, pfns) && count == 2);
     CHECK(!test_watch_slices(call));
     CHECK((guest = VirtualAlloc(NULL, 2 * FRAME, MEM_RESERVE, PAGE_READWRITE)));

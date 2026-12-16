@@ -88,6 +88,17 @@ static DXGI_FORMAT pick_swapchain_format(DXGI_FORMAT src_fmt)
     }
 }
 
+/* Record the actual interval rather than charging the whole elapsed
+ * time to the frame that happened to collect the counter. */
+void xs_log_upload_interval(const char *name, LONG64 start, LONG64 end)
+{
+    LARGE_INTEGER freq;
+
+    QueryPerformanceFrequency(&freq);
+    if (end - start >= freq.QuadPart / 20000 || !strcmp(name, "XS_FT_UPLOADS"))
+        WARN("CPUZONE %s %I64d %I64d\n", name, start, end);
+}
+
 LONG64 xs_ft_ticks[XS_FT_COUNT];
 LONG   xs_ft_calls[XS_FT_COUNT];
 struct xs_ft_recording_shard xs_ft_recording[XS_FT_RECORDING_SHARDS];
@@ -333,7 +344,7 @@ static UINT32 xs_ac_join(void)
     WaitForSingleObject(xs_ac.done, INFINITE);
     n = xs_ac.result;
     ReleaseSRWLockExclusive(&xs_ac.busy);
-    xs_ft_add(XS_FT_UP_COLLECT, ft0);
+    xs_ft_add_upload(XS_FT_UP_COLLECT, ft0);
     return n;
 }
 
@@ -523,7 +534,7 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
         {
             LONG64 ft0 = xs_ft_now();
             EnterCriticalSection(&q->dev->upload_lock);
-            xs_ft_add(XS_FT_UP_LOCK, ft0);
+            xs_ft_add_upload(XS_FT_UP_LOCK, ft0);
         }
         slot = q->upload_slot % XS_UPLOAD_SLOTS;
         upload.slot = slot;
@@ -571,7 +582,7 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
                     xs_device_release_dirty_tex_refs(held_texs, n_dirty);
                     return NULL;
                 }
-                xs_ft_add(XS_FT_UP_TEX, ft0);
+                xs_ft_add_upload(XS_FT_UP_TEX, ft0);
                 if (up_p) __atomic_fetch_add(&g_up_prof.tex_up, xs_ft_now() - ft0, __ATOMIC_RELAXED);
             }
         }
@@ -610,7 +621,7 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
         n_dirty = xs_device_collect_dirty_placed_resources(q->dev,
                 (cl_type == D3D12_COMMAND_LIST_TYPE_DIRECT) ? held_texs : NULL,
                 held_cap);
-        xs_ft_add(XS_FT_UP_COLLECT, ft0);
+        xs_ft_add_upload(XS_FT_UP_COLLECT, ft0);
     }
 #define XS_AC_JOIN() do { if (async) { n_dirty = xs_ac_join(); async = false; } } while (0)
     if (!n_dirty && !has_uav_bufs && cl_type == D3D12_COMMAND_LIST_TYPE_COPY)
@@ -619,7 +630,7 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
     {
         LONG64 ft0 = xs_ft_now();
         EnterCriticalSection(&q->dev->upload_lock);
-        xs_ft_add(XS_FT_UP_LOCK, ft0);
+        xs_ft_add_upload(XS_FT_UP_LOCK, ft0);
     }
     has_uav_bufs = (q->dev->placed_uav_buf_count > 0 || q->dev->sparse);
     if (!has_uav_bufs) XS_AC_JOIN();
@@ -683,7 +694,7 @@ static ID3D12CommandList *record_pre_submit_uploads(struct xs_cmd_queue *q, bool
                 xs_device_retire_uploads(q->dev, NULL, 0);
                 goto failed;
             }
-            xs_ft_add(XS_FT_UP_TEX, ft0);
+            xs_ft_add_upload(XS_FT_UP_TEX, ft0);
             if (up_p) __atomic_fetch_add(&g_up_prof.tex_up, xs_ft_now() - ft0, __ATOMIC_RELAXED);
         }
         if (q->dev->sparse && !xs_record_sparse_uploads(&upload, &recorded))
@@ -2271,7 +2282,7 @@ static void xs_frame_stat(struct xs_cmd_queue *pq)
     {
         /* Identify the measured interval, independent of when the log line
          * reaches stderr. Retain the counter precision near a frame deadline. */
-        if (XS_GETENV("XS_FRAME_CLOCK"))
+        if (XS_GETENV("XS_FRAME_CLOCK") || xs_upload_intervals_enabled())
             o += snprintf(buf + o, sizeof(buf) - o, " qpc=%I64d..%I64d@%I64d", s_last, now, fq.QuadPart);
         for (k = 0; k < XS_FT_COUNT && o < (int)sizeof(buf) - 64; ++k)
         {
@@ -3440,7 +3451,7 @@ static bool xs_cq_submit_units_ex(struct xs_cmd_queue *q, const struct xs_unit *
         if (host_cls != stack_cls) HeapFree(GetProcessHeap(), 0, host_cls);
         return false;
     }
-    if (sync || q->dev->sparse || upload_cl) xs_ft_add(XS_FT_UPLOADS, ft0);
+    if (sync || q->dev->sparse || upload_cl) xs_ft_add_upload(XS_FT_UPLOADS, ft0);
     gp_t0 = xs_ft_now();
     {
         struct xs_device *dev = q->dev;
@@ -4354,7 +4365,7 @@ static void xs_cq_exec_inner(struct xs_cmd_queue *q, UINT count, struct xs_cmd_l
         LONG64 ft0 = xs_ft_now();
         upload_cl = record_pre_submit_uploads(q, true, &upload_locked, &upload_slot,
                 held_texs, held_cap, &n_held, NULL, lists, count, UINT64_MAX);
-        xs_ft_add(XS_FT_UPLOADS, ft0);
+        xs_ft_add_upload(XS_FT_UPLOADS, ft0);
     }
     if (xs_sparse_failed(q->dev))
     {

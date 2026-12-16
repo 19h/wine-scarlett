@@ -6,6 +6,7 @@
  * Use --rewrite for hosts whose descriptor limit is below the XS paged heap size.
  * Append --write-payload to --paged-staged-distinct to refresh distinct mirrors.
  * --paged-staged-share checks overlapping mirrors across workers and submissions.
+ * --queue-intervals also advances PresentX across a timestamp ring wrap.
  * --paged-staged-wrap forces ring reuse between watched views in one submit.
  * Pass a byte width and watched page count after --write-payload,
  * --keep-payload or --revoke-payload to vary the distinct-view workload.
@@ -109,10 +110,11 @@ static int submit(struct xs_cmd_queue *queue, struct xs_cmd_list *list, ID3D12Fe
 /* Repeated page-local and cross-worker references must see the same
  * complete image, including a rewrite between two uses of the same key. */
 static int shared_mirrors(struct xs_device *device, struct xs_cmd_queue *queue, struct xs_cmd_list *list,
-        struct xs_desc_heap *heap, ID3D12Fence *fence, HANDLE done, unsigned int first)
+        struct xs_desc_heap *heap, ID3D12Fence *fence, HANDLE done, unsigned int first, bool intervals)
 {
     enum { BLOCKS = 64, VIEWS = 4, LARGE = 40 * WIDTH };
     const UINT32 sizes[VIEWS] = {LARGE, 2 * WIDTH, LARGE - PAGE, 2 * PAGE};
+    const unsigned int passes = intervals ? 192 : PASSES;
     UINT64 offsets[VIEWS], addresses[VIEWS];
     LARGE_INTEGER before, after, freq;
     unsigned int pass, block, i;
@@ -123,7 +125,7 @@ static int shared_mirrors(struct xs_device *device, struct xs_cmd_queue *queue, 
     EXPECT(QueryPerformanceFrequency(&freq));
     for (i = 0; i < VIEWS; ++i)
         addresses[i] = (UINT_PTR)(data + (i / 2) * LARGE);
-    for (pass = 0; pass < PASSES; ++pass)
+    for (pass = 0; pass < passes; ++pass)
     {
         memset(data, pass + 1, LARGE);
         memset(data + LARGE, 0x80 + pass, LARGE);
@@ -142,6 +144,7 @@ static int shared_mirrors(struct xs_device *device, struct xs_cmd_queue *queue, 
         if (submit(queue, list, fence, done, pass + 1)) return 2;
         QueryPerformanceCounter(&after);
         if (pass >= WARMUP) ticks += after.QuadPart - before.QuadPart;
+        if (intervals) CHECK(METHOD(queue, 32, present_fn)(queue, 0, NULL, NULL));
 
         for (block = 0; block < BLOCKS; ++block)
             for (i = 0; i < VIEWS; ++i)
@@ -163,7 +166,7 @@ static int shared_mirrors(struct xs_device *device, struct xs_cmd_queue *queue, 
     }
     VirtualFree(data, 0, MEM_RELEASE);
     printf("Shared mirrors matched across %u scattered pages and %u submits, %.3f ms warm\n",
-            BLOCKS, PASSES, ticks * 1000.0 / freq.QuadPart / (PASSES - WARMUP));
+            BLOCKS, passes, ticks * 1000.0 / freq.QuadPart / (passes - WARMUP));
     return 0;
 }
 
@@ -1969,7 +1972,8 @@ int main(int argc, char **argv)
             || (argc == 4 && api_distinct && !strcmp(argv[3], "--copy-records")));
     const bool bound = argc == 3 && !strcmp(argv[2], "--bound");
     const bool paged_rewrite = argc >= 2 && !strcmp(argv[1], "--paged-rewrite");
-    const bool staged_share = argc == 2 && !strcmp(argv[1], "--paged-staged-share");
+    const bool intervals = argc == 2 && !strcmp(argv[1], "--queue-intervals");
+    const bool staged_share = intervals || (argc == 2 && !strcmp(argv[1], "--paged-staged-share"));
     const bool staged_wrap = argc == 2 && !strcmp(argv[1], "--paged-staged-wrap");
     const bool staged_distinct = staged_wrap || (argc >= 2 && !strcmp(argv[1], "--paged-staged-distinct"));
     const bool revoke_payload = staged_distinct && argc == 5 && !strcmp(argv[2], "--revoke-payload");
@@ -2141,7 +2145,7 @@ int main(int argc, char **argv)
 
     if (staged_share)
     {
-        ret = shared_mirrors(device, queue, list, heap, fence, done, first_slot);
+        ret = shared_mirrors(device, queue, list, heap, fence, done, first_slot, intervals);
         goto cleanup;
     }
 

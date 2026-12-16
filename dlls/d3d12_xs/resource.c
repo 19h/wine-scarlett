@@ -10298,7 +10298,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
     if (profile < 0)
     {
         const char *opt = XS_GETENV("XS_WATCH_TIMING");
-        profile = opt && !strcmp(opt, "all") ? 2 : !!opt;
+        profile = xs_upload_intervals_enabled() || (opt && !strcmp(opt, "all")) ? 2 : !!opt;
     }
     if (audit_static < 0) audit_static = XS_GETENV("XS_AUDIT_STATIC_PRIVATE_WATCH") != NULL;
     if (audit_typed < 0) audit_typed = XS_GETENV("XS_AUDIT_TYPED_UPLOAD") != NULL;
@@ -10514,7 +10514,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
         }
     }
 
-    if (nheaps) xs_ft_add(XS_FT_UP_HEAPS, ft_sec);
+    if (nheaps) xs_ft_add_upload(XS_FT_UP_HEAPS, ft_sec);
     ft_sec = xs_ft_now();
     watch_plan = xs_query_watch_plan(dev, query_ranges, bufs, nplaced, buffer_generation,
             notified, changed_groups);
@@ -10707,7 +10707,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
         }
     }
 
-    if (nbufs) xs_ft_add(XS_FT_UP_FULLSCAN, ft_sec);
+    if (nbufs) xs_ft_add_upload(XS_FT_UP_FULLSCAN, ft_sec);
     ft_sec = xs_ft_now();
     if (nwatched)
     {
@@ -10754,7 +10754,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
             if (use_pre) use_batch = false;
             if (profile)
             {
-                query_ticks += xs_ft_now() - start;
+                query_ticks += xs_upload_ticks("XS_FT_WW_QUERY", start);
                 calls += use_pre ? pre.n : 0;
             }
         }
@@ -10874,7 +10874,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
             if (xs_ww_run_and_flush_par_slices(dev, upload, wctx, total_slice_bytes, dirty_flags, &gpu_work, true))
                 pending_copies = wctx;
 #endif
-            if (buf_start) buf_ticks += xs_ft_now() - buf_start;
+            if (buf_start) buf_ticks += xs_upload_ticks("XS_FT_WW_BUFFER", buf_start);
         }
         while (wi < nwatched)
         {
@@ -10901,7 +10901,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                     use_batch = false;
                 if (profile)
                 {
-                    query_ticks += xs_ft_now() - start;
+                    query_ticks += xs_upload_ticks("XS_FT_WW_QUERY", start);
                     ++calls;
                 }
             }
@@ -10952,7 +10952,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                             (SIZE_T)(iv_end - q_start), dirty_pages, &cnt, &gran);
                     if (profile)
                     {
-                        query_ticks += xs_ft_now() - start;
+                        query_ticks += xs_upload_ticks("XS_FT_WW_QUERY", start);
                         ++calls;
                     }
                 }
@@ -11006,7 +11006,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
                             if (stage_watch) xs_stage_context.watch = stage_watch;
                             xs_desc_sync_heap_page_list(dev, heaps[item->item_idx], dirty_pages, cnt, gran);
                             xs_stage_context.watch = previous;
-                            if (start) desc_ticks += xs_ft_now() - start;
+                            if (start) desc_ticks += xs_upload_ticks("XS_FT_WW_DESC", start);
                         }
                     }
 
@@ -11150,7 +11150,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
             LONG64 start = profile ? xs_ft_now() : 0;
 
             xs_ww_finish_copy_jobs(dev, pending_copies);
-            if (start) buf_ticks += xs_ft_now() - start;
+            if (start) buf_ticks += xs_upload_ticks("XS_FT_WW_BUFFER", start);
         }
 #endif
         watch_intervals = iv_index;
@@ -11240,7 +11240,7 @@ bool xs_device_sync_watched_gpu_memory(struct xs_device *dev, struct xs_upload_r
             WARN("STATIC_PRIVATE_WATCH f=%I64u watched=%u refresh=%u checked=%u missed=%u raced=%u\n",
                     dev->dbg_present_count, nbufs - nplaced, refreshed, checked, missed, raced);
     }
-    if (nwatched) xs_ft_add(XS_FT_UP_WW, ft_sec);
+    if (nwatched) xs_ft_add_upload(XS_FT_UP_WW, ft_sec);
     if (xs_watch_count_traffic && copies.regions_recorded)
         WARN("WATCH_COPY_BATCH f=%I64u qtype=%u regions=%u commands=%u\n", dev->dbg_present_count,
                 cl_type, copies.regions_recorded, copies.commands);

@@ -251,17 +251,236 @@ static void vkd3d_queue_record_checkpoints(struct vkd3d_queue *queue, const stru
     vkd3d_mutex_unlock(&history->mutex);
 }
 
+/* Opt-in execution intervals. Keep both timestamps inside the original
+ * submit, including its semaphore dependencies. Only read an old slot
+ * after its fence signals. The caller holds the physical queue mutex. */
+#define VKD3D_INTERVAL_COUNT 128
+
+struct vkd3d_queue_interval
+{
+    VkFence fence;
+    uint64_t serial, sent;
+    unsigned int buffers, waits, signals;
+};
+
+struct vkd3d_queue_intervals
+{
+    VkCommandPool pool;
+    VkQueryPool queries;
+    VkCommandBuffer stamps[2 * VKD3D_INTERVAL_COUNT];
+    struct vkd3d_queue_interval slots[VKD3D_INTERVAL_COUNT];
+    VkCommandBuffer *buffers;
+    size_t capacity;
+    uint64_t submitted;
+    bool stopped;
+};
+
+static void vkd3d_intervals_stop(struct vkd3d_queue *queue, const char *reason)
+{
+    if (!queue->intervals || queue->intervals->stopped)
+        return;
+
+    fprintf(stderr, "VKSPAN_SKIP q=%p reason=%s\n", queue, reason);
+    queue->intervals->stopped = true;
+}
+
+static bool vkd3d_intervals_init(struct vkd3d_queue *queue)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &queue->device->vk_procs;
+    struct vkd3d_queue_intervals *t = queue->intervals;
+    VkDevice device = queue->device->vk_device;
+    VkCommandPoolCreateInfo pool = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            .queueFamilyIndex = queue->vk_family_index};
+    VkQueryPoolCreateInfo queries = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = ARRAY_SIZE(t->stamps)};
+    VkCommandBufferAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = queries.queryCount};
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkCommandPool command_pool;
+    VkQueryPool query_pool;
+    unsigned int i;
+
+    /* Some transfer-only queues support timestamps but cannot record
+     * vkCmdResetQueryPool. Check on first use, not at device creation. */
+    if (!(queue->vk_queue_flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))
+            || queue->timestamp_bits != 64 || !queue->device->vk_info.EXT_calibrated_timestamps)
+        return false;
+
+    if (VK_CALL(vkCreateCommandPool(device, &pool, NULL, &command_pool)) != VK_SUCCESS)
+        return false;
+    t->pool = alloc.commandPool = command_pool;
+    if (VK_CALL(vkCreateQueryPool(device, &queries, NULL, &query_pool)) != VK_SUCCESS)
+        return false;
+    t->queries = query_pool;
+    if (VK_CALL(vkAllocateCommandBuffers(device, &alloc, t->stamps)) != VK_SUCCESS)
+        return false;
+    for (i = 0; i < ARRAY_SIZE(t->stamps); ++i)
+    {
+        VkCommandBuffer cb = t->stamps[i];
+
+        if (VK_CALL(vkBeginCommandBuffer(cb, &begin)) != VK_SUCCESS)
+            return false;
+        if (!(i & 1))
+        {
+            VkFence fence;
+
+            if (VK_CALL(vkCreateFence(device, &fence_info, NULL, &fence)) != VK_SUCCESS)
+                return false;
+            t->slots[i / 2].fence = fence;
+            VK_CALL(vkCmdResetQueryPool(cb, t->queries, i, 2));
+        }
+        VK_CALL(vkCmdWriteTimestamp(cb, i & 1 ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT
+                : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, t->queries, i));
+        if (VK_CALL(vkEndCommandBuffer(cb)) != VK_SUCCESS)
+            return false;
+    }
+    return true;
+}
+
+static bool vkd3d_intervals_calibrate(struct vkd3d_queue *queue)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &queue->device->vk_procs;
+    VkCalibratedTimestampInfoEXT info = {.sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT,
+            .timeDomain = VK_TIME_DOMAIN_DEVICE_EXT};
+    LARGE_INTEGER before, after, freq;
+    uint64_t gpu, deviation;
+
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&before);
+    if (VK_CALL(vkGetCalibratedTimestampsEXT(queue->device->vk_device, 1, &info, &gpu, &deviation)) != VK_SUCCESS)
+        return false;
+    QueryPerformanceCounter(&after);
+    fprintf(stderr, "VKCAL q=%p clock=%llu cpu=%llu freq=%llu gpu=%llu ns=%.9f err=%llu ticks=%llu\n",
+            queue, (unsigned long long)GetTickCount64(),
+            (unsigned long long)(before.QuadPart + (after.QuadPart - before.QuadPart) / 2),
+            (unsigned long long)freq.QuadPart, (unsigned long long)gpu, queue->device->vk_info.device_limits.timestampPeriod,
+            (unsigned long long)deviation, (unsigned long long)(after.QuadPart - before.QuadPart));
+    return true;
+}
+
+static bool vkd3d_intervals_read(struct vkd3d_queue *queue, unsigned int index)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &queue->device->vk_procs;
+    struct vkd3d_queue_intervals *t = queue->intervals;
+    const struct vkd3d_queue_interval *s = &t->slots[index];
+    uint64_t timestamps[2];
+
+    if (VK_CALL(vkGetQueryPoolResults(queue->device->vk_device, t->queries, 2 * index, 2, sizeof(timestamps),
+            timestamps, sizeof(timestamps[0]), VK_QUERY_RESULT_64_BIT)) != VK_SUCCESS)
+        return false;
+    fprintf(stderr, "VKSPAN q=%p seq=%llu cpu=%llu begin=%llu end=%llu n=%u wait=%u signal=%u\n",
+            queue, (unsigned long long)s->serial, (unsigned long long)s->sent,
+            (unsigned long long)timestamps[0], (unsigned long long)timestamps[1], s->buffers, s->waits, s->signals);
+    return true;
+}
+
+static void vkd3d_intervals_destroy(struct vkd3d_queue *queue)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &queue->device->vk_procs;
+    struct vkd3d_queue_intervals *t = queue->intervals;
+    VkDevice device = queue->device->vk_device;
+    unsigned int i;
+
+    if (!t)
+        return;
+
+    if (t->submitted)
+    {
+        uint64_t first = t->submitted > ARRAY_SIZE(t->slots) ? t->submitted - ARRAY_SIZE(t->slots) : 0;
+        uint64_t j;
+        VkFence fences[VKD3D_INTERVAL_COUNT];
+        unsigned int count = 0;
+
+        /* Later, unmeasured submissions can be blocked on unrelated
+         * waits. Only the marked submissions own these query objects. */
+        for (i = 0; i < ARRAY_SIZE(t->slots); ++i)
+            if (t->slots[i].serial)
+                fences[count++] = t->slots[i].fence;
+        if (count && VK_CALL(vkWaitForFences(device, count, fences, VK_TRUE, UINT64_MAX)) != VK_SUCCESS)
+            vkd3d_intervals_stop(queue, "retire");
+        if (!t->stopped && !vkd3d_intervals_calibrate(queue))
+            vkd3d_intervals_stop(queue, "clock");
+        for (j = first; !t->stopped && j < t->submitted; ++j)
+            if (!vkd3d_intervals_read(queue, j % ARRAY_SIZE(t->slots)))
+                vkd3d_intervals_stop(queue, "read");
+    }
+    for (i = 0; i < ARRAY_SIZE(t->slots); ++i)
+        if (t->slots[i].fence)
+            VK_CALL(vkDestroyFence(device, t->slots[i].fence, NULL));
+    if (t->pool)
+        VK_CALL(vkDestroyCommandPool(device, t->pool, NULL));
+    if (t->queries)
+        VK_CALL(vkDestroyQueryPool(device, t->queries, NULL));
+    vkd3d_free(t->buffers);
+    vkd3d_free(t);
+}
+
+static DECLSPEC_NOINLINE VkResult vkd3d_submit_interval(struct vkd3d_queue *queue, const VkSubmitInfo *submit)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &queue->device->vk_procs;
+    struct vkd3d_queue_intervals *t = queue->intervals;
+    VkDevice device = queue->device->vk_device;
+    unsigned int index = t->submitted % ARRAY_SIZE(t->slots);
+    struct vkd3d_queue_interval *s = &t->slots[index];
+    VkSubmitInfo marked = *submit;
+    LARGE_INTEGER now;
+    VkResult vr;
+
+    if (!t->submitted && !vkd3d_intervals_init(queue))
+        vkd3d_intervals_stop(queue, "setup");
+    else if (s->serial && (VK_CALL(vkGetFenceStatus(device, s->fence)) != VK_SUCCESS
+            || !vkd3d_intervals_read(queue, index)))
+        vkd3d_intervals_stop(queue, "reuse");
+    else if (!index && !vkd3d_intervals_calibrate(queue))
+        vkd3d_intervals_stop(queue, "clock");
+    else if (submit->commandBufferCount > UINT32_MAX - 2 || !vkd3d_array_reserve((void **)&t->buffers,
+            &t->capacity, submit->commandBufferCount + 2, sizeof(*t->buffers)))
+        vkd3d_intervals_stop(queue, "buffers");
+
+    if (!t->stopped && s->serial)
+    {
+        s->serial = 0;
+        if (VK_CALL(vkResetFences(device, 1, &s->fence)) != VK_SUCCESS)
+            vkd3d_intervals_stop(queue, "reset");
+    }
+    if (t->stopped)
+        return VK_CALL(vkQueueSubmit(queue->vk_queue, 1, submit, VK_NULL_HANDLE));
+
+    t->buffers[0] = t->stamps[2 * index];
+    if (submit->commandBufferCount)
+        memcpy(t->buffers + 1, submit->pCommandBuffers, submit->commandBufferCount * sizeof(*t->buffers));
+    t->buffers[submit->commandBufferCount + 1] = t->stamps[2 * index + 1];
+    marked.pCommandBuffers = t->buffers;
+    marked.commandBufferCount += 2;
+    s->buffers = submit->commandBufferCount;
+    s->waits = submit->waitSemaphoreCount;
+    s->signals = submit->signalSemaphoreCount;
+    QueryPerformanceCounter(&now);
+    s->sent = now.QuadPart;
+    vr = VK_CALL(vkQueueSubmit(queue->vk_queue, 1, &marked, s->fence));
+    if (vr == VK_SUCCESS)
+        s->serial = ++t->submitted;
+    else
+        vkd3d_intervals_stop(queue, "submit");
+    return vr;
+}
+
 HRESULT vkd3d_queue_create(struct d3d12_device *device,
         uint32_t family_index, uint32_t queue_index, const VkQueueFamilyProperties *properties, struct vkd3d_queue **queue)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     struct vkd3d_queue *object;
+    const char *intervals = getenv("VKD3D_QUEUE_INTERVALS");
 
     if (!(object = vkd3d_malloc(sizeof(*object))))
         return E_OUTOFMEMORY;
 
     vkd3d_mutex_init(&object->mutex);
     object->checkpoint_history = NULL;
+    object->intervals = NULL;
+    if (intervals && !strcmp(intervals, "1") && !(object->intervals = vkd3d_calloc(1, sizeof(*object->intervals))))
+        fprintf(stderr, "VKSPAN_SKIP q=%p reason=allocation\n", object);
     if (device->queue_checkpoints)
     {
         if ((object->checkpoint_history = vkd3d_calloc(1, sizeof(*object->checkpoint_history))))
@@ -304,6 +523,8 @@ void vkd3d_queue_destroy(struct vkd3d_queue *queue, struct d3d12_device *device)
     unsigned int i;
 
     vkd3d_mutex_lock(&queue->mutex);
+
+    vkd3d_intervals_destroy(queue);
 
     if (queue->sparse_timeline)
     {
@@ -11140,7 +11361,12 @@ static unsigned int d3d12_command_queue_execute(struct d3d12_command_queue *comm
     }
     vkd3d_queue_record_checkpoints(vkd3d_queue, execute);
     if ((sparse_wait = vkd3d_queue->sparse_wait_pending))
+    {
+        vkd3d_intervals_stop(vkd3d_queue, "sparse");
         vr = vkd3d_queue_execute_after_sparse(vkd3d_queue, &submit_desc, &timeline);
+    }
+    else if (vkd3d_queue->intervals && !vkd3d_queue->intervals->stopped)
+        vr = vkd3d_submit_interval(vkd3d_queue, &submit_desc);
     else
         vr = VK_CALL(vkQueueSubmit(vk_queue, 1, &submit_desc, VK_NULL_HANDLE));
     if (vr < 0)

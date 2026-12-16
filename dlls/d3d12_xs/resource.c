@@ -12660,6 +12660,50 @@ static void xs_va_overlap_stats(struct xs_device *dev)
     HeapFree(GetProcessHeap(), 0, copy);
 }
 
+/* A successful DEFAULT allocation can be backed by system memory after
+ * a failed device-local allocation. Keep the requested policy on UMA and
+ * on backends without a physical memory query. */
+static bool xs_host_in_sysmem(ID3D12Heap *heap, ID3D12Resource *resource, bool requested)
+{
+    static D3D12_MEMORY_POOL (CDECL *get_pool)(ID3D12Heap *, ID3D12Resource *);
+    static INIT_ONCE init = INIT_ONCE_STATIC_INIT;
+    D3D12_MEMORY_POOL pool;
+    BOOL pending;
+
+    if (!InitOnceBeginInitialize(&init, 0, &pending, NULL)) return requested;
+    if (pending)
+    {
+        HMODULE module = GetModuleHandleW(L"wined3d.dll");
+
+        if (module) get_pool = (void *)GetProcAddress(module, "vkd3d_get_memory_pool");
+        InitOnceComplete(&init, 0, NULL);
+    }
+    if (!get_pool || (pool = get_pool(heap, resource)) == D3D12_MEMORY_POOL_UNKNOWN) return requested;
+    return pool == D3D12_MEMORY_POOL_L0;
+}
+
+/* Reuse local capacity before a spilled DEFAULT heap, then explicit L0.
+ * A spilled DEFAULT heap still accepts compact bindings. Upload blocks
+ * have their own pools and remain in allocation order. */
+enum xs_pool_class
+{
+    XS_POOL_LOCAL,
+    XS_POOL_SPILLED,
+    XS_POOL_OTHER,
+    XS_POOL_CLASS_COUNT,
+};
+
+static enum xs_pool_class xs_pool_class(const struct xs_pool_block *blk)
+{
+    if (!blk->default_heap) return XS_POOL_OTHER;
+    return blk->sysmem ? XS_POOL_SPILLED : XS_POOL_LOCAL;
+}
+
+static struct xs_pool_fit *xs_pool_class_fits(struct xs_pool_fit *fits, UINT32 capacity, enum xs_pool_class kind)
+{
+    return fits ? fits + (SIZE_T)kind * 2 * capacity : NULL;
+}
+
 static struct xs_pool_fit xs_pool_block_fit(const struct xs_pool_block *block)
 {
     struct xs_pool_fit fit = {0};
@@ -12674,12 +12718,17 @@ static struct xs_pool_fit xs_pool_block_fit(const struct xs_pool_block *block)
 static struct xs_pool_fit *xs_pool_rebuild_fits(const struct xs_mem_pool *pool, struct xs_pool_fit *old)
 {
     struct xs_pool_fit *fits = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
-            (SIZE_T)pool->block_cap * 2 * sizeof(*fits));
+            (SIZE_T)pool->block_cap * 2 * XS_POOL_CLASS_COUNT * sizeof(*fits));
     UINT32 i;
 
     if (fits)
         for (i = 0; i < pool->block_count; ++i)
-            xs_pool_set_fit(fits, pool->block_cap, i, xs_pool_block_fit(&pool->blocks[i]));
+        {
+            const struct xs_pool_block *blk = &pool->blocks[i];
+
+            xs_pool_set_fit(xs_pool_class_fits(fits, pool->block_cap, xs_pool_class(blk)),
+                    pool->block_cap, i, xs_pool_block_fit(blk));
+        }
     if (old) HeapFree(GetProcessHeap(), 0, old);
     return fits;
 }
@@ -12705,7 +12754,7 @@ static void xs_pool_free_slice(struct xs_device *dev, UINT8 pool_idx, UINT32 blk
         return;
     }
     blk = &pool->blocks[blk_idx];
-    fits = dev->pool_fits[pool_idx];
+    fits = xs_pool_class_fits(dev->pool_fits[pool_idx], pool->block_cap, xs_pool_class(blk));
 
     /* Find sorted insertion position */
     for (i = 0; i < blk->free_count; ++i)
@@ -12776,6 +12825,7 @@ static void xs_pool_free_slice(struct xs_device *dev, UINT8 pool_idx, UINT32 blk
                 else InterlockedAdd64(&dev->vram_placed_bytes, -(LONG64)blk->size);
             }
             blk->sysmem = false;
+            blk->default_heap = false;
             blk->heap = NULL;
             if (blk->free_ranges) HeapFree(GetProcessHeap(), 0, blk->free_ranges);
             blk->free_ranges = NULL;
@@ -12834,12 +12884,10 @@ void xs_device_destroy_mem_pools(struct xs_device *dev)
     dev->wbuf_count = dev->wbuf_cap = 0;
 }
 
-/* pool_lock held. Prefer the earliest fitting block and range. */
-static ID3D12Heap *xs_pool_take_slice_locked(struct xs_device *dev, UINT8 pool_idx,
-        UINT64 size, UINT64 align, bool local_only, UINT32 *block, UINT64 *offset)
+/* pool_lock held. Prefer the earliest fitting block and range in this class. */
+static ID3D12Heap *xs_pool_take_class_locked(struct xs_mem_pool *pool, struct xs_pool_fit *fits,
+        enum xs_pool_class kind, UINT64 size, UINT64 align, UINT32 *block, UINT64 *offset)
 {
-    struct xs_mem_pool *pool = &dev->mem_pools[pool_idx];
-    struct xs_pool_fit *fits = dev->pool_fits[pool_idx];
     UINT32 bi, ri;
 
     for (bi = 0; bi < pool->block_count; ++bi)
@@ -12849,7 +12897,7 @@ static ID3D12Heap *xs_pool_take_slice_locked(struct xs_device *dev, UINT8 pool_i
         if (fits && (bi = xs_pool_find_fit(fits, pool->block_cap, bi, size, align)) >= pool->block_count)
             break;
         blk = &pool->blocks[bi];
-        if (!blk->heap || (local_only && blk->sysmem) || blk->size - blk->used < size) continue;
+        if (!blk->heap || xs_pool_class(blk) != kind || blk->size - blk->used < size) continue;
         for (ri = 0; ri < blk->free_count; ++ri)
         {
             UINT64 r0 = blk->free_ranges[ri].off;
@@ -12915,6 +12963,26 @@ static ID3D12Heap *xs_pool_take_slice_locked(struct xs_device *dev, UINT8 pool_i
     return NULL;
 }
 
+static ID3D12Heap *xs_pool_take_slice_locked(struct xs_device *dev, UINT8 pool_idx,
+        UINT64 size, UINT64 align, enum xs_pool_class last, UINT32 *block, UINT64 *offset, bool *sysmem)
+{
+    struct xs_mem_pool *pool = &dev->mem_pools[pool_idx];
+    enum xs_pool_class kind;
+    ID3D12Heap *heap;
+
+    for (kind = pool_idx >= XS_MEM_POOL_UPLOAD ? XS_POOL_OTHER : XS_POOL_LOCAL; kind <= last; ++kind)
+    {
+        struct xs_pool_fit *fits = xs_pool_class_fits(dev->pool_fits[pool_idx], pool->block_cap, kind);
+
+        if ((heap = xs_pool_take_class_locked(pool, fits, kind, size, align, block, offset)))
+        {
+            *sysmem = pool->blocks[*block].sysmem;
+            return heap;
+        }
+    }
+    return NULL;
+}
+
 enum xs_pool_allocation
 {
     XS_POOL_DEFAULT,
@@ -12935,7 +13003,7 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
 {
     const bool upload = allocation == XS_POOL_UPLOAD;
     const bool reuse_local = allocation == XS_POOL_REUSE_LOCAL;
-    const bool local_only = reuse_local || compact;
+    const enum xs_pool_class last = reuse_local ? XS_POOL_LOCAL : compact ? XS_POOL_SPILLED : XS_POOL_OTHER;
     D3D12_RESOURCE_DESC placed_desc;
     D3D12_RESOURCE_ALLOCATION_INFO info;
     struct xs_mem_pool *pool;
@@ -12944,7 +13012,7 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
     UINT8 pool_idx;
     UINT32 blk_idx = 0, bi;
     UINT64 max_alloc, align, size, aligned_off = 0;
-    bool stats_due = false;
+    bool stats_due = false, sysmem;
     HRESULT hr;
 
     if (!dev || !dev->host_dev || !r || !clean) return E_INVALIDARG;
@@ -13007,7 +13075,7 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
     pool = &dev->mem_pools[pool_idx];
 
     EnterCriticalSection(&dev->pool_lock);
-    heap = xs_pool_take_slice_locked(dev, pool_idx, size, align, local_only, &blk_idx, &aligned_off);
+    heap = xs_pool_take_slice_locked(dev, pool_idx, size, align, last, &blk_idx, &aligned_off, &sysmem);
     LeaveCriticalSection(&dev->pool_lock);
 
     if (!heap)
@@ -13022,7 +13090,7 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
          * callers can still take or return slices in existing blocks. */
         AcquireSRWLockExclusive(&dev->pool_growth[pool_idx]);
         EnterCriticalSection(&dev->pool_lock);
-        heap = xs_pool_take_slice_locked(dev, pool_idx, size, align, local_only, &blk_idx, &aligned_off);
+        heap = xs_pool_take_slice_locked(dev, pool_idx, size, align, last, &blk_idx, &aligned_off, &sysmem);
         LeaveCriticalSection(&dev->pool_lock);
         if (heap) goto growth_done;
 
@@ -13078,10 +13146,12 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
             }
         }
         hr = local_raw ? S_OK : xs_dbg_ch(__LINE__, dev, &hd, &IID_ID3D12Heap, (void **)&new_heap);
+        if (SUCCEEDED(hr) && new_heap)
+            sysmem = upload ? !local_raw : xs_host_in_sysmem(new_heap, NULL, spill);
 
         EnterCriticalSection(&dev->pool_lock);
         /* A retired slice may have become usable during heap creation. */
-        heap = xs_pool_take_slice_locked(dev, pool_idx, size, align, local_only, &blk_idx, &aligned_off);
+        heap = xs_pool_take_slice_locked(dev, pool_idx, size, align, last, &blk_idx, &aligned_off, &sysmem);
         if (heap || FAILED(hr) || !new_heap)
         {
             if (local_raw) dev->local_raw_pool_bytes -= XS_POOL_BLOCK_SIZE;
@@ -13120,17 +13190,18 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
             struct xs_pool_block *blk = &pool->blocks[blk_idx];
             UINT32 live_blocks = 0;
             blk->heap = new_heap;
-            blk->sysmem = spill || (upload && !local_raw);
-            /* budget counts pool capacity; upload blocks and system-memory blocks are not video memory */
-            if (!upload && !spill)
+            blk->sysmem = sysmem;
+            blk->default_heap = hd.Properties.Type == D3D12_HEAP_TYPE_DEFAULT;
+            if (!upload && !sysmem)
                 InterlockedAdd64(&dev->vram_placed_bytes, (LONG64)XS_POOL_BLOCK_SIZE);
-            else if (spill)
+            else if (!upload)
             {
                 static LONG n_sys;
                 LONG n = InterlockedIncrement(&n_sys);
                 if (n <= 3 || !(n & (n - 1)))
-                    WARN("MEM_POOL[%u] block #%ld in system memory (video-memory budget %I64u MiB reached)\n",
-                            (UINT)pool_idx, (long)n, xs_vram_budget() >> 20);
+                    WARN("MEM_POOL[%u] block #%ld in system memory (%s, budget %I64u MiB)\n",
+                            (UINT)pool_idx, (long)n, spill ? "budget reached" : "DEFAULT fallback",
+                            xs_vram_budget() >> 20);
             }
             blk->size = XS_POOL_BLOCK_SIZE;
             blk->used = size;
@@ -13147,7 +13218,7 @@ static HRESULT xs_pool_alloc_placed(struct xs_device *dev, struct xs_resource *r
                 else
                     blk->free_count = 0;
             }
-            if ((fits = dev->pool_fits[pool_idx]))
+            if ((fits = xs_pool_class_fits(dev->pool_fits[pool_idx], pool->block_cap, xs_pool_class(blk))))
                 xs_pool_set_fit(fits, pool->block_cap, blk_idx, xs_pool_block_fit(blk));
             pool->live_bytes += size;
             pool->total_allocs++;
@@ -13204,6 +13275,7 @@ growth_done:
     }
 
     r->host_is_pooled = true;
+    r->host_in_sysmem = sysmem;
     r->host_pool_idx = pool_idx;
     r->host_pool_block = blk_idx;
     r->host_pool_off = aligned_off;
@@ -13601,6 +13673,8 @@ static HRESULT xs_alloc_title_resource(struct xs_device *dev, struct xs_resource
         hr = xs_dbg_ccr(__LINE__, dev, &sys, flags, clean, state, cv, &IID_ID3D12Resource, (void **)&r->host_res);
         if (SUCCEEDED(hr) && r->host_res)
         {
+            if (!xs_host_in_sysmem(NULL, r->host_res, true))
+                goto charge_local;
             r->host_in_sysmem = true;
             if (InterlockedIncrement(&n_log) <= 5 || !(n_log & 1023))
                 WARN("VRAM budget (%I64u MiB) reached: resource #%ld (%I64u KiB, dim %u) in system memory\n",
@@ -13613,11 +13687,12 @@ static HRESULT xs_alloc_title_resource(struct xs_device *dev, struct xs_resource
         hr = xs_pool_alloc_placed(dev, r, clean, state, cv, XS_POOL_DEFAULT, NULL);
     if (FAILED(hr) || !r->host_res)
         hr = xs_dbg_ccr(__LINE__, dev, hp, flags, clean, state, cv, &IID_ID3D12Resource, (void **)&r->host_res);
-    if (SUCCEEDED(hr) && r->host_res && device_local && !r->host_is_pooled)
-    {
-        r->vram_bytes = ai.SizeInBytes;
-        InterlockedAdd64(&dev->vram_placed_bytes, (LONG64)ai.SizeInBytes);
-    }
+    if (FAILED(hr) || !r->host_res || !device_local || r->host_is_pooled) return hr;
+    if ((r->host_in_sysmem = xs_host_in_sysmem(NULL, r->host_res, false))) return hr;
+
+charge_local:
+    r->vram_bytes = ai.SizeInBytes;
+    InterlockedAdd64(&dev->vram_placed_bytes, (LONG64)ai.SizeInBytes);
     return hr;
 }
 
@@ -13843,20 +13918,6 @@ static bool xs_range_any_readable(const void *ptr, UINT64 size)
         cur = next;
     }
     return false;
-}
-
-/* Is the pool block that holds the host memory of r one of those in system memory? */
-static bool xs_pool_slice_in_sysmem(struct xs_device *dev, const struct xs_resource *r)
-{
-    const struct xs_mem_pool *pool;
-    bool sys = false;
-
-    if (!r->host_is_pooled || r->host_pool_idx >= XS_MEM_POOL_COUNT) return false;
-    pool = &dev->mem_pools[r->host_pool_idx];
-    EnterCriticalSection(&dev->pool_lock);
-    if (r->host_pool_block < pool->block_count) sys = pool->blocks[r->host_pool_block].sysmem;
-    LeaveCriticalSection(&dev->pool_lock);
-    return sys;
 }
 
 /* Does the copy hold what only the GPU wrote, so that it has to stay although no entry names it? dev->lock is held. */
@@ -15658,16 +15719,14 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
     }
     else hr = xs_pool_alloc_placed(dev, r, &clean, r->current_state, NULL, XS_POOL_DEFAULT, NULL);
     if (FAILED(hr) || !r->host_res)
-        hr = xs_dbg_ccr(__LINE__, dev, &hp, D3D12_HEAP_FLAG_NONE,
-                &clean, r->current_state, NULL, &IID_ID3D12Resource, (void **)&r->host_res);
+        hr = xs_alloc_title_resource(dev, r, &hp, D3D12_HEAP_FLAG_NONE, &clean, r->current_state, NULL, false);
     if ((FAILED(hr) || !r->host_res) && clean.Format != xs_sanitize_format(norm.Format))
     {
         clean.Format = xs_sanitize_format(norm.Format);
         r->host_desc = clean;
         hr = xs_pool_alloc_placed(dev, r, &clean, r->current_state, NULL, XS_POOL_DEFAULT, NULL);
         if (FAILED(hr) || !r->host_res)
-            hr = xs_dbg_ccr(__LINE__, dev, &hp, D3D12_HEAP_FLAG_NONE,
-                    &clean, r->current_state, NULL, &IID_ID3D12Resource, (void **)&r->host_res);
+            hr = xs_alloc_title_resource(dev, r, &hp, D3D12_HEAP_FLAG_NONE, &clean, r->current_state, NULL, false);
     }
     if (FAILED(hr) || !r->host_res)
     {
@@ -15682,8 +15741,8 @@ static struct xs_resource *xs_resource_get_or_create_raw_view(struct xs_device *
     if (!r->sparse)
     {
         r->raw_host_bytes = r->host_is_pooled ? r->host_pool_size : estimate_resource_bytes(dev, &r->host_desc);
-        r->raw_host_sysmem = r->host_is_pooled ? xs_pool_slice_in_sysmem(dev, r)
-                : clean.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || r->host_in_sysmem;
+        r->raw_host_sysmem = r->host_in_sysmem
+                || (!r->host_is_pooled && clean.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
     }
 
     xs_dev_lock_enter(&dev->lock);

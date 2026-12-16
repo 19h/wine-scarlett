@@ -2715,6 +2715,31 @@ HRESULT d3d12_placed_resource_create(struct d3d12_device *device, struct d3d12_h
     return S_OK;
 }
 
+D3D12_MEMORY_POOL CDECL vkd3d_get_memory_pool(ID3D12Heap *heap_iface, ID3D12Resource *resource_iface)
+{
+    const struct d3d12_heap *heap;
+
+    if (heap_iface)
+    {
+        if (resource_iface || heap_iface->lpVtbl != &d3d12_heap_vtbl)
+            return D3D12_MEMORY_POOL_UNKNOWN;
+        heap = impl_from_ID3D12Heap(heap_iface);
+    }
+    else
+    {
+        if (!resource_iface || resource_iface->lpVtbl != (const ID3D12ResourceVtbl *)&d3d12_resource_vtbl)
+            return D3D12_MEMORY_POOL_UNKNOWN;
+        heap = impl_from_ID3D12Resource(resource_iface)->heap;
+    }
+
+    /* A DEFAULT allocation can fall back to a non-local memory type.
+     * GetDesc and GetHeapProperties must still report the requested heap. */
+    if (!heap || !heap->vk_memory || d3d12_device_is_uma(heap->device, NULL))
+        return D3D12_MEMORY_POOL_UNKNOWN;
+    return d3d12_heap_get_memory_property_flags(heap) & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+            ? D3D12_MEMORY_POOL_L1 : D3D12_MEMORY_POOL_L0;
+}
+
 HRESULT vkd3d_prepare_compact_buffer(ID3D12Device *iface, const D3D12_RESOURCE_DESC *desc,
         D3D12_RESOURCE_STATES state, D3D12_RESOURCE_ALLOCATION_INFO *info, ID3D12Resource **out)
 {

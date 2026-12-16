@@ -601,6 +601,19 @@ leave a view with its initial bytes even when the ring had space.
 
 ## Raw resource sweep under memory pressure
 
+Run `raw-sweep-parity.exe` with `XS_TEST_POOL_BACKING=1 XS_VRAM_BUDGET_MB=256 XS_RELEASE_FRAMES=0`
+and repeat with `XS_TEST_POOL_BUDGET_BUFFER=1`. On a discrete adapter the
+fixture redirects one DEFAULT pool block and one committed render target
+to L0 below XS. It verifies the actual backing through both heap and
+resource, the VRAM charge and local-first reuse after fenced retirement.
+Add `XS_TEST_POOL_FIT_LARGE=1` to exercise the indexed search after table
+growth. On UMA it checks the requested-placement fallback. With a test Vulkan
+layer that rejects the first local 64 MiB block and 4 MiB render target,
+set `XS_TEST_POOL_DRIVER_FALLBACK=1` to exercise the backend's retry
+instead of redirecting the calls. This mode requires distinct memory types.
+For a driver with compact buffer support, add `XS_TEST_POOL_COMPACT=1`
+in the buffer case to verify sub-64 KiB reuse on the spilled DEFAULT heap.
+
 For descriptor page reactivation, build `raw-sweep-parity.c` with the matching
 private header and set `XS_TEST_RAW_REACTIVATE=1 XS_TEST_SWEEP_INDEX=1
 XS_RAW_SWEEP=1 XS_RAW_SWEEP_MS=1000 XS_RAW_IDLE_MS=2000`. Run with

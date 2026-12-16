@@ -1026,6 +1026,31 @@ static UINT64 read_layout_global, read_layout_regions[READ_LAYOUT_REGION_COUNT];
 static UINT64 read_layout_pairs[READ_LAYOUT_REGION_COUNT];
 static BOOL read_layout_pairs_enabled;
 
+/* Larger private watches have no single or paired region stamp. Remember
+ * a bounded set of their exact ranges. Callers hold counter addresses, so
+ * the counters stay put even after invalidation and slot reuse. All slot
+ * updates are serialized by virtual_mutex. */
+static struct
+{
+    UINT_PTR start, end;
+    UINT64 sequence;
+} private_watch_ranges[64];
+static unsigned int private_watch_count, private_watch_next;
+static UINT64 private_watch_sequence;
+
+static void invalidate_private_watches( UINT_PTR start, UINT_PTR end )
+{
+    unsigned int i;
+
+    for (i = 0; i < private_watch_count; ++i)
+    {
+        if (private_watch_ranges[i].start >= end || private_watch_ranges[i].end <= start) continue;
+        private_watch_ranges[i].end = 0;
+        __atomic_store_n( &private_watch_ranges[i].sequence, 0, __ATOMIC_RELEASE );
+    }
+    while (private_watch_count && !private_watch_ranges[private_watch_count - 1].end) --private_watch_count;
+}
+
 static void mirror_invalidate_range_locked( UINT_PTR start, UINT_PTR end );
 
 static inline void watch_layout_changed( UINT_PTR start, UINT_PTR end )
@@ -1034,6 +1059,7 @@ static inline void watch_layout_changed( UINT_PTR start, UINT_PTR end )
 
     mirror_invalidate_range_locked( start, end );
     if (!watch_layout_gen) return;
+    if (private_watch_count) invalidate_private_watches( start, end );
     slot = ++watch_layout_gen % ARRAY_SIZE(watch_layout_changes);
     watch_layout_changes[slot].start = start;
     watch_layout_changes[slot].end = end;
@@ -9837,6 +9863,38 @@ NTSTATUS gameos_publish_readback( const struct gameos_readback *copy )
     return status;
 }
 
+static void private_watch_layout_epoch( struct gameos_read_epoch *epoch, UINT_PTR start, UINT_PTR end )
+{
+    unsigned int i, slot = private_watch_count;
+    UINT64 *sequence;
+
+    gameos_read_layout_epoch( epoch, start, end );
+    if (epoch->sequence) return;
+    if (!watch_layout_gen) watch_layout_gen = 1;
+    for (i = 0; i < private_watch_count; ++i)
+    {
+        if (private_watch_ranges[i].start == start && private_watch_ranges[i].end == end)
+        {
+            slot = i;
+            break;
+        }
+        if (!private_watch_ranges[i].end) slot = i;
+    }
+    /* Recycling a slot also invalidates the previous range. The journal
+     * can still establish that its mapping did not actually change. */
+    if (i == private_watch_count)
+    {
+        if (slot == ARRAY_SIZE(private_watch_ranges)) slot = private_watch_next++ % ARRAY_SIZE(private_watch_ranges);
+        else if (slot == private_watch_count) ++private_watch_count;
+        private_watch_ranges[slot].start = start;
+        private_watch_ranges[slot].end = end;
+        __atomic_store_n( &private_watch_ranges[slot].sequence, ++private_watch_sequence, __ATOMIC_RELEASE );
+    }
+    sequence = &private_watch_ranges[slot].sequence;
+    epoch->region_address = epoch->global_address = (UINT_PTR)sequence;
+    epoch->sequence = *sequence;
+}
+
 /* Most GPU buffers occupy one committed extent. Check a batch under one
  * virtual_mutex acquisition. Mixed views and protections use the ordinary
  * VirtualQuery path in the caller, including server-owned SEC_RESERVE ranges. */
@@ -9878,13 +9936,10 @@ NTSTATUS gameos_query_watch_allocations( struct gameos_watch_range *ranges, ULON
             {
                 const struct gameos_watch_span span = {(UINT_PTR)base, (UINT_PTR)base + size};
 
-                gameos_read_layout_epoch( &epoch->layout, span.start, span.end );
-                if (epoch->layout.sequence)
-                {
-                    epoch->generation = watch_layout_gen;
-                    epoch->unchanged = previous_base == ranges[i].allocation_base
-                            && watch_plan_current( generation, span.start, span.end, NULL, 0, &span, 1 );
-                }
+                private_watch_layout_epoch( &epoch->layout, span.start, span.end );
+                epoch->generation = watch_layout_gen;
+                epoch->unchanged = previous_base == ranges[i].allocation_base
+                        && watch_plan_current( generation, span.start, span.end, NULL, 0, &span, 1 );
             }
         }
     }

@@ -180,12 +180,12 @@ struct xs_desc_watch_page
  * the heap, so copying an entry never copies list membership. */
 struct xs_texture_link
 {
-    UINT32 prev, next;
+    UINT32 prev, next, bucket;
 };
 
 struct xs_texture_index
 {
-    SRWLOCK lock;
+    struct { SRWLOCK lock; BYTE pad[64 - sizeof(SRWLOCK)]; } locks[XS_DESC_STRIPE_COUNT];
     UINT32 count, mask;
     struct xs_texture_link slots[];
 };
@@ -203,32 +203,42 @@ static void xs_unlink_texture_slot(struct xs_texture_index *index, struct xs_tex
     UINT32 prev = slot->prev;
 
     index->slots[prev - 1].next = slot->next;
-    if (slot->next) __atomic_store_n(&index->slots[slot->next - 1].prev, prev, __ATOMIC_RELAXED);
-    __atomic_store_n(&slot->prev, 0, __ATOMIC_RELAXED);
+    if (slot->next) index->slots[slot->next - 1].prev = prev;
+    slot->prev = slot->next = slot->bucket = 0;
 }
 
 static inline void xs_track_texture_slot(struct xs_desc_heap *h, UINT32 idx, const struct xs_desc_entry *entry)
 {
     struct xs_texture_index *index = h->texture_index;
     struct xs_texture_link *slot;
+    SRWLOCK *lock;
     UINT32 bucket;
 
     if (!index || h->immutable_views) return;
     slot = &index->slots[idx];
     bucket = entry->explicit_texture && entry->res ? xs_texture_bucket(index, entry->res) : 0;
-    /* Only the destination stripe can change membership. Other stripes
-     * can change a nonzero predecessor while editing the same chain. */
-    if (!bucket && !__atomic_load_n(&slot->prev, __ATOMIC_RELAXED)) return;
-    AcquireSRWLockExclusive(&index->lock);
-    if (slot->prev) xs_unlink_texture_slot(index, slot);
-    if (bucket)
+    /* The destination stripe owns membership. Only the neighbours can
+     * change under other publishers, so never use prev to select a lock.
+     * A hash collision needs no move: revocation tests the actual owner. */
+    if (slot->bucket == bucket) return;
+
+    /* Revocation holds every destination stripe and cannot see the gap.
+     * Never hold two chain locks, even on a move between different owners. */
+    if (slot->bucket)
     {
-        slot->next = index->slots[bucket - 1].next;
-        if (slot->next) __atomic_store_n(&index->slots[slot->next - 1].prev, idx + 1, __ATOMIC_RELAXED);
-        slot->prev = bucket;
-        index->slots[bucket - 1].next = idx + 1;
+        lock = &index->locks[slot->bucket & XS_DESC_STRIPE_MASK].lock;
+        AcquireSRWLockExclusive(lock);
+        xs_unlink_texture_slot(index, slot);
+        ReleaseSRWLockExclusive(lock);
     }
-    ReleaseSRWLockExclusive(&index->lock);
+    if (!bucket) return;
+    lock = &index->locks[bucket & XS_DESC_STRIPE_MASK].lock;
+    AcquireSRWLockExclusive(lock);
+    slot->next = index->slots[bucket - 1].next;
+    if (slot->next) index->slots[slot->next - 1].prev = idx + 1;
+    slot->bucket = slot->prev = bucket;
+    index->slots[bucket - 1].next = idx + 1;
+    ReleaseSRWLockExclusive(lock);
 }
 
 static inline void xs_desc_track_sweep_slot(struct xs_desc_heap *h, UINT32 idx)

@@ -29,7 +29,7 @@ static uintptr_t markers[12];
 static unsigned int marker_count, queries, faults, errors, extension_requests;
 static unsigned int queried_queues;
 static BOOL fail_submit, extra_queue, operations, wrap, unsupported;
-static BOOL work, evict, flooding;
+static BOOL work, evict, flooding, grouped, short_group;
 static unsigned int dispatch_count, indirect_count;
 static PFN_vkGetPhysicalDeviceFeatures2KHR get_features;
 static BOOL fault_info, fault_only;
@@ -183,8 +183,10 @@ static void WINAPI checkpoint(VkCommandBuffer buffer, const void *value)
 
 static void WINAPI record_dispatch(VkCommandBuffer buffer, uint32_t x, uint32_t y, uint32_t z)
 {
+    unsigned int expected = grouped ? 1 + (dispatch_count + indirect_count) / 16 : 2 + 2 * dispatch_count;
+
     if (flooding) return;
-    if (work && (marker_count != 2 + 2 * dispatch_count || x != 3 + dispatch_count || y != 2 || z != 1))
+    if (work && (marker_count != expected || x != 3 + dispatch_count || y != 2 || z != 1))
         ++errors;
     ++dispatch_count;
     dispatch(buffer, x, y, z);
@@ -192,7 +194,7 @@ static void WINAPI record_dispatch(VkCommandBuffer buffer, uint32_t x, uint32_t 
 
 static void WINAPI record_indirect(VkCommandBuffer buffer, VkBuffer args, VkDeviceSize offset)
 {
-    if (work && (marker_count != 6 + 2 * indirect_count || offset != 8 + 16 * indirect_count))
+    if (work && (marker_count != (grouped ? 1 : 6 + 2 * indirect_count) || offset != 8 + 16 * indirect_count))
         ++errors;
     ++indirect_count;
     dispatch_indirect(buffer, args, offset);
@@ -207,6 +209,7 @@ static void WINAPI read_checkpoints(VkQueue queue, uint32_t *count, VkCheckpoint
     queried_queues |= queue == (VkQueue)&second_queue ? 2 : 1;
     data[0].stage = queue == (VkQueue)&second_queue ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
     data[0].pCheckpointMarker = (void *)(queue == (VkQueue)&second_queue ? 0
+            : grouped ? markers[short_group ? extra_queue : 1 + extra_queue]
             : markers[fault_info ? (extra_queue ? 9 : 0) : work ? (extra_queue ? 8 : 3) : operations ? 0 : 1]);
 }
 
@@ -368,6 +371,12 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
         ID3D12Resource_Unmap(arguments, 0, NULL);
         ID3D12GraphicsCommandList_ExecuteIndirect(list, signature, 2, arguments, 8, NULL, 0);
         CHECK(indirect_count == 2 && !errors);
+        if (grouped && !short_group)
+        {
+            for (i = 0; i < 33; ++i)
+                ID3D12GraphicsCommandList_Dispatch(list, 5 + i, 2, 1);
+            CHECK(dispatch_count == 35 && !errors);
+        }
         if (fault_info)
         {
             CHECK(SUCCEEDED(ID3D12Device_CreateCommittedResource(device, &heap, 0, &resource,
@@ -401,13 +410,21 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
         flooding = FALSE;
     }
     CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Close(list)));
-    CHECK(marker_count == (work ? 12 : enabled ? 4 : operations ? 1 : 0));
+    CHECK(marker_count == (grouped ? (short_group ? 4 : 6) : work ? 12 : enabled ? 4 : operations ? 1 : 0));
     if (operations) CHECK(markers[0] == marker);
     if (work)
     {
-        CHECK(markers[0] && markers[0] != markers[10] && markers[9] == markers[0]+1 && markers[11] == markers[10]+1);
-        CHECK(markers[1] != markers[3] && markers[2] == markers[1]+1 && markers[4] == markers[3]+1);
-        CHECK(markers[5] != markers[7] && markers[6] == markers[5]+1 && markers[8] == markers[7]+1);
+        unsigned int next = marker_count - 2;
+
+        CHECK(markers[0] && markers[0] != markers[next] && markers[next - 1] == markers[0] + 1
+                && markers[next + 1] == markers[next] + 1);
+        if (!grouped)
+        {
+            CHECK(markers[1] != markers[3] && markers[2] == markers[1]+1 && markers[4] == markers[3]+1);
+            CHECK(markers[5] != markers[7] && markers[6] == markers[5]+1 && markers[8] == markers[7]+1);
+        }
+        else if (!short_group)
+            CHECK(markers[1] == markers[0] + 2 * 16 + 1 && markers[2] == markers[0] + 2 * 32 + 1);
         ID3D12CommandSignature_Release(signature);
         ID3D12Resource_Release(arguments);
         ID3D12PipelineState_Release(pipeline);
@@ -470,10 +487,12 @@ int main(int argc, char **argv)
     operations = argc == 2 && !strcmp(argv[1], "--ops");
     unsupported = argc == 2 && !strcmp(argv[1], "--unsupported");
     wrap = argc == 2 && !strcmp(argv[1], "--wrap");
-    evict = argc == 2 && !strcmp(argv[1], "--evict");
+    short_group = argc == 2 && !strcmp(argv[1], "--group-short");
+    grouped = short_group || (argc == 2 && (!strcmp(argv[1], "--group") || !strcmp(argv[1], "--group-evict")));
+    evict = argc == 2 && (!strcmp(argv[1], "--evict") || !strcmp(argv[1], "--group-evict"));
     fault_only = argc == 2 && !strcmp(argv[1], "--fault-only");
     fault_info = fault_only || (argc == 2 && !strcmp(argv[1], "--fault"));
-    work = evict || (fault_info && !fault_only) || (argc == 2 && !strcmp(argv[1], "--work"));
+    work = grouped || evict || (fault_info && !fault_only) || (argc == 2 && !strcmp(argv[1], "--work"));
     enabled = wrap || work || (argc == 2 && !strcmp(argv[1], "--enabled"));
     wait_loss = argc == 2 && !strcmp(argv[1], "--wait-loss");
     CHECK(argc == 1 || enabled || operations || unsupported || wait_loss || fault_only);

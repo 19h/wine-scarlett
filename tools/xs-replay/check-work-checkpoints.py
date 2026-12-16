@@ -11,6 +11,32 @@ root = Path(__file__).resolve().parent
 resolver = runpy.run_path(str(root / "resolve-queue-checkpoints.py"))
 
 
+def check_group(path, short=False, evicted=False):
+    log = path.read_text(errors="replace")
+    assert "Queue checkpoint checks passed." in log
+    assert not re.search("VUID-|SYNC-HAZARD|Validation Error|Unhandled exception", log)
+    rows = list(resolver["resolve"](log.splitlines()))
+    assert len(rows) == 6 and all(row["checkpoint_stride"] == 16 for row in rows)
+    assert rows[1]["status"] == "one retained match" and rows[5]["status"] == "ambiguous replay"
+    assert "following_group" not in rows[4] and rows[4]["status"] == "unresolved"
+    if short:
+        assert "operation" not in rows[1] and rows[1]["boundary"] == "begin"
+        assert rows[1]["following_group"] == dict(first=1, last=4, retained=4, complete=True)
+        assert rows[5]["boundary"] == "end" and "following_group" not in rows[5]
+        assert [op["ordinal"] for op in rows[1]["nearby"]] == [1, 2, 3, 4]
+        return
+    for row, start, end in ((rows[1], 17, 32), (rows[5], 33, 37)):
+        assert row["earliest"]["operations"] == 37 and row["boundary"] == "end"
+        assert row["operation"]["ordinal"] == start - 1
+        assert row["following_group"] == dict(first=start, last=end, retained=0 if evicted else end - start + 1,
+                                              complete=not evicted)
+        if evicted:
+            assert row["operation"]["detail"] == "evicted" and "nearby" not in row
+        else:
+            assert [op["ordinal"] for op in row["nearby"] if op["ordinal"] >= start] == list(range(start, end + 1))
+            assert row["nearby"][-1]["arguments"] == [end, 2, 1]
+
+
 def check(path, evicted):
     log = path.read_text(errors="replace")
     assert "Queue checkpoint checks passed." in log
@@ -169,6 +195,7 @@ if __name__ == "__main__":
     parser.add_argument("evict", type=Path)
     parser.add_argument("--fault", type=Path)
     parser.add_argument("--fault-only", type=Path)
+    parser.add_argument("--group", nargs=3, metavar=("NORMAL", "SHORT", "EVICTED"), type=Path)
     args = parser.parse_args()
     check_lookup(check(args.work, False))
     check(args.evict, True)
@@ -178,4 +205,8 @@ if __name__ == "__main__":
         check_fault(args.fault, False)
     if args.fault_only:
         check_fault(args.fault_only, True)
+    if args.group:
+        check_group(args.group[0])
+        check_group(args.group[1], short=True)
+        check_group(args.group[2], evicted=True)
     print("Command checkpoint attribution passed.")

@@ -137,6 +137,19 @@ for fault isolation and keep it out of performance comparisons. An unsupported
 extension disables queue checkpoints. Failure to allocate the ring or a
 32-bit host falls back to list boundaries.
 
+For longer runs, combine `VKD3D_QUEUE_CHECKPOINTS=2` with
+`VKD3D_CHECKPOINT_STRIDE=16`. The CPU still records each operation. The
+GPU receives one marker after each group of 16 operations, plus the two
+list boundaries. Values from 2 through 32 select a group size. The default,
+1, keeps both markers per command. Invalid values fall back to 1.
+
+The resolver reports `checkpoint_stride` for grouped runs. A stage can
+stop anywhere before the next marker. Where the recording is known,
+`following_group` gives the inclusive ordinal range after the marker and
+the number of records still present in `nearby`. Check `complete` before
+using this range. A list-end marker has no following group. A stage marker
+alone cannot identify a faulting instruction or prove a shader caused a loss.
+
 Run `python3 tools/xs-replay/resolve-queue-checkpoints.py run.log --shader-dir /path/to/run-cache`
 after the run. The optional lookup compares byte count and 64-bit FNV-1a
 of each submitted stage with the top-level `*.spv` files. It lists all
@@ -188,6 +201,11 @@ export VKD3D_QUEUE_CHECKPOINTS=2
 "$build/wine" queue-checkpoints.exe --work >work.log 2>&1
 "$build/wine" queue-checkpoints.exe --evict >evict.log 2>&1
 python3 "$src/tools/xs-replay/check-work-checkpoints.py" work.log evict.log
+VKD3D_CHECKPOINT_STRIDE=16 "$build/wine" queue-checkpoints.exe --group >group.log 2>&1
+VKD3D_CHECKPOINT_STRIDE=16 "$build/wine" queue-checkpoints.exe --group-short >short.log 2>&1
+VKD3D_CHECKPOINT_STRIDE=16 "$build/wine" queue-checkpoints.exe --group-evict >group-evict.log 2>&1
+python3 "$src/tools/xs-replay/check-work-checkpoints.py" work.log evict.log \
+    --group group.log short.log group-evict.log
 ```
 
 The default test injects device loss on a submission without an attached

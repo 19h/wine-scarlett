@@ -33,6 +33,11 @@ static BOOL work, evict, flooding, grouped, short_group;
 static unsigned int dispatch_count, indirect_count;
 static PFN_vkGetPhysicalDeviceFeatures2KHR get_features;
 static BOOL fault_info, fault_only;
+static BOOL bindings, no_binding_feature;
+static unsigned int binding_requests;
+static VkDebugUtilsMessengerCreateInfoEXT messenger;
+static PFN_vkBindBufferMemory bind_buffer;
+static BOOL placed_bindings;
 static unsigned int fault_requests, fault_queries;
 static VkDeviceAddress retired_va, live_va;
 static char second_queue;
@@ -65,30 +70,114 @@ static VkResult WINAPI extensions(VkPhysicalDevice physical, const char *layer, 
         }
         ++*count;
     }
+    if (bindings)
+    {
+        if (props)
+        {
+            if (*count >= cap) return VK_INCOMPLETE;
+            strcpy(props[*count].extensionName, VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME);
+            props[*count].specVersion = VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_SPEC_VERSION;
+        }
+        ++*count;
+    }
     return VK_SUCCESS;
 }
 
 /* The test owns the feature chain during each intercepted call. Remove the
  * simulated feature before forwarding to validation and restore it after. */
-static VkBaseOutStructure *fault_parent(VkBaseOutStructure *head)
+static VkBaseOutStructure *feature_parent(VkBaseOutStructure *head, VkStructureType type)
 {
-    while (head && head->pNext && head->pNext->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT)
+    while (head && head->pNext && head->pNext->sType != type)
         head = head->pNext;
     return head && head->pNext ? head : NULL;
 }
 
 static void WINAPI features(VkPhysicalDevice physical, VkPhysicalDeviceFeatures2KHR *info)
 {
-    VkBaseOutStructure *parent = fault_parent((VkBaseOutStructure *)info);
+    VkBaseOutStructure *parent = feature_parent((VkBaseOutStructure *)info, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT);
     VkPhysicalDeviceFaultFeaturesEXT *fault = parent ? (void *)parent->pNext : NULL;
+    VkPhysicalDeviceAddressBindingReportFeaturesEXT *binding;
+    VkBaseOutStructure *prev;
 
     if (fault) parent->pNext = fault->pNext;
+    prev = feature_parent((VkBaseOutStructure *)info, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT);
+    binding = prev ? (void *)prev->pNext : NULL;
+    if (binding) prev->pNext = binding->pNext;
     get_features(physical, info);
+    if (binding)
+    {
+        prev->pNext = (VkBaseOutStructure *)binding;
+        binding->reportAddressBinding = !no_binding_feature;
+    }
     if (fault)
     {
         parent->pNext = (VkBaseOutStructure *)fault;
         fault->deviceFault = fault->deviceFaultVendorBinary = VK_TRUE;
     }
+}
+
+static VkResult WINAPI create_messenger(VkInstance instance, const VkDebugUtilsMessengerCreateInfoEXT *info,
+        const VkAllocationCallbacks *allocator, VkDebugUtilsMessengerEXT *out)
+{
+    if (!instance || messenger.pfnUserCallback || !info->pfnUserCallback || !info->pUserData
+            || !(info->messageSeverity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT)
+            || info->messageType != VK_DEBUG_UTILS_MESSAGE_TYPE_DEVICE_ADDRESS_BINDING_BIT_EXT) ++errors;
+    messenger = *info;
+    *out = (VkDebugUtilsMessengerEXT)(uintptr_t)&messenger;
+    return VK_SUCCESS;
+}
+
+static void WINAPI destroy_messenger(VkInstance instance, VkDebugUtilsMessengerEXT handle,
+        const VkAllocationCallbacks *allocator)
+{
+    if (!instance || handle != (VkDebugUtilsMessengerEXT)(uintptr_t)&messenger || !messenger.pfnUserCallback)
+        ++errors;
+    messenger.pfnUserCallback = NULL;
+}
+
+static void notify_binding(VkObjectType type, uint64_t object, uint64_t address, uint64_t size, BOOL unbind)
+{
+    VkDeviceAddressBindingCallbackDataEXT binding = {.sType = VK_STRUCTURE_TYPE_DEVICE_ADDRESS_BINDING_CALLBACK_DATA_EXT,
+            .baseAddress = address, .size = size, .bindingType = unbind
+            ? VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT : VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT};
+    VkDebugUtilsObjectNameInfoEXT name = {.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT,
+            .objectType = type, .objectHandle = object};
+    VkDebugUtilsMessengerCallbackDataEXT data = {.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CALLBACK_DATA_EXT,
+            .pNext = &binding, .objectCount = 1, .pObjects = &name};
+
+    if (messenger.pfnUserCallback(VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT,
+            VK_DEBUG_UTILS_MESSAGE_TYPE_DEVICE_ADDRESS_BINDING_BIT_EXT, &data, messenger.pUserData)) ++errors;
+}
+
+static VkResult WINAPI bind_placed(VkDevice device, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset)
+{
+    VkResult vr = bind_buffer(device, buffer, memory, offset);
+
+    /* Simulate a driver reporting the entire shared heap for both buffers. */
+    if (vr == VK_SUCCESS && placed_bindings)
+        notify_binding(VK_OBJECT_TYPE_BUFFER, (uint64_t)buffer, live_va - 65536, 131072, FALSE);
+    return vr;
+}
+
+static void binding_history(void)
+{
+    unsigned int i;
+
+    /* A long-lived allocation must survive a full turn of the unbind ring. */
+    notify_binding(VK_OBJECT_TYPE_DEVICE_MEMORY, 1, live_va, 64, FALSE);
+    notify_binding(VK_OBJECT_TYPE_BUFFER, 2, retired_va, 1, FALSE);
+    notify_binding(VK_OBJECT_TYPE_BUFFER, 2, retired_va, 1, TRUE);
+    for (i = 0; i < 65536; ++i)
+    {
+        notify_binding(VK_OBJECT_TYPE_BUFFER, 3, 0x1000, 0x1000, FALSE);
+        notify_binding(VK_OBJECT_TYPE_BUFFER, 3, 0x1000, 0x1000, TRUE);
+    }
+    /* Reuse a handle at another address and leave only a partial overlap
+     * with the driver's first precision interval. */
+    notify_binding(VK_OBJECT_TYPE_IMAGE, 4, retired_va, 16, FALSE);
+    notify_binding(VK_OBJECT_TYPE_IMAGE, 4, retired_va, 16, TRUE);
+    notify_binding(VK_OBJECT_TYPE_IMAGE, 4, live_va + 48, 8, FALSE);
+    notify_binding(VK_OBJECT_TYPE_BUFFER, 5, UINT64_MAX - 4095, 4096, FALSE);
 }
 
 static VkResult WINAPI read_fault(VkDevice device, VkDeviceFaultCountsEXT *counts, VkDeviceFaultInfoEXT *info)
@@ -134,8 +223,10 @@ static VkResult WINAPI make_device(VkPhysicalDevice physical, const VkDeviceCrea
         const VkAllocationCallbacks *allocator, VkDevice *out)
 {
     VkDeviceCreateInfo copy = *info;
-    VkBaseOutStructure *parent = fault_parent((VkBaseOutStructure *)&copy);
+    VkBaseOutStructure *parent = feature_parent((VkBaseOutStructure *)&copy, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT);
     VkPhysicalDeviceFaultFeaturesEXT *fault = parent ? (void *)parent->pNext : NULL;
+    VkPhysicalDeviceAddressBindingReportFeaturesEXT *binding;
+    VkBaseOutStructure *prev;
     VkResult vr;
     const char *names[256];
     VkDeviceQueueCreateInfo queue;
@@ -158,12 +249,19 @@ static VkResult WINAPI make_device(VkPhysicalDevice physical, const VkDeviceCrea
             ++extension_requests;
         else if (!strcmp(info->ppEnabledExtensionNames[i], VK_EXT_DEVICE_FAULT_EXTENSION_NAME))
             ++fault_requests;
+        else if (!strcmp(info->ppEnabledExtensionNames[i], VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME))
+            ++binding_requests;
         else
             names[copy.enabledExtensionCount++] = info->ppEnabledExtensionNames[i];
     }
     if (!!fault != !!fault_info || (fault && (!fault->deviceFault || fault->deviceFaultVendorBinary))) ++errors;
     if (fault) parent->pNext = fault->pNext;
+    prev = feature_parent((VkBaseOutStructure *)&copy, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT);
+    binding = prev ? (void *)prev->pNext : NULL;
+    if (!!binding != (bindings && !no_binding_feature) || (binding && !binding->reportAddressBinding)) ++errors;
+    if (binding) prev->pNext = binding->pNext;
     vr = create_vk_device(physical, &copy, allocator, out);
+    if (binding) prev->pNext = (VkBaseOutStructure *)binding;
     if (fault) parent->pNext = (VkBaseOutStructure *)fault;
     return vr;
 }
@@ -241,6 +339,11 @@ static VkResult WINAPI wait_timeline(VkDevice device, const VkSemaphoreWaitInfoK
 static PFN_vkVoidFunction WINAPI device_proc(VkDevice device, const char *name)
 {
     PFN_vkVoidFunction orig = get_device_proc(device, name);
+    if (bindings && !strcmp(name, "vkBindBufferMemory"))
+    {
+        bind_buffer = (void *)orig;
+        return (PFN_vkVoidFunction)bind_placed;
+    }
     if (fault_info && !strcmp(name, "vkGetDeviceFaultInfoEXT")) return (PFN_vkVoidFunction)read_fault;
     if (wait_loss && orig && (!strcmp(name, "vkWaitSemaphoresKHR") || !strcmp(name, "vkWaitSemaphores")))
     {
@@ -264,6 +367,8 @@ static PFN_vkVoidFunction WINAPI device_proc(VkDevice device, const char *name)
 static PFN_vkVoidFunction WINAPI instance_proc(VkInstance instance, const char *name)
 {
     PFN_vkVoidFunction orig = get_instance_proc(instance, name);
+    if (bindings && !strcmp(name, "vkCreateDebugUtilsMessengerEXT")) return (PFN_vkVoidFunction)create_messenger;
+    if (bindings && !strcmp(name, "vkDestroyDebugUtilsMessengerEXT")) return (PFN_vkVoidFunction)destroy_messenger;
     if (fault_info && orig && (!strcmp(name, "vkGetPhysicalDeviceFeatures2KHR") || !strcmp(name, "vkGetPhysicalDeviceFeatures2")))
     {
         get_features = (void *)orig;
@@ -308,6 +413,7 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
     ID3D12PipelineState *pipeline = NULL;
     ID3D12CommandSignature *signature = NULL;
     ID3D12Resource *arguments = NULL, *live = NULL;
+    ID3D12Resource *placed[2] = {NULL, NULL};
     ID3D12CommandQueue *queue;
     ID3D12Device *device;
     ID3D12Fence *fence, *idle;
@@ -316,10 +422,12 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
     fail_submit = FALSE;
     marker_count = queries = queried_queues = faults = errors = extension_requests = 0;
     dispatch_count = indirect_count = 0;
-    fault_requests = fault_queries = 0;
+    binding_requests = fault_requests = fault_queries = 0;
     CHECK(SUCCEEDED(create(&info, &IID_ID3D12Device, (void **)&device)));
     CHECK(extension_requests == (enabled || operations));
     CHECK(fault_requests == !!fault_info);
+    CHECK(binding_requests == (bindings && !no_binding_feature));
+    CHECK(!!messenger.pfnUserCallback == !!bindings);
     CHECK(SUCCEEDED(ID3D12Device_CreateCommandQueue(device, &desc, &IID_ID3D12CommandQueue, (void **)&queue)));
     CHECK(SUCCEEDED(ID3D12Device_CreateCommandAllocator(device, desc.Type, &IID_ID3D12CommandAllocator, (void **)&allocator)));
     CHECK(SUCCEEDED(ID3D12Device_CreateCommandList(device, 0, desc.Type, allocator, NULL, &IID_ID3D12GraphicsCommandList, (void **)&list)));
@@ -384,6 +492,20 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
             live_va = ID3D12Resource_GetGPUVirtualAddress(live);
             retired_va = ID3D12Resource_GetGPUVirtualAddress(arguments);
             CHECK(live_va && retired_va && live_va != retired_va);
+            if (binding_requests)
+            {
+                D3D12_HEAP_DESC hd = {.SizeInBytes = 131072, .Properties = heap, .Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS};
+                ID3D12Heap *pool;
+
+                CHECK(live_va > 65536);
+                CHECK(SUCCEEDED(ID3D12Device_CreateHeap(device, &hd, &IID_ID3D12Heap, (void **)&pool)));
+                placed_bindings = TRUE;
+                for (i = 0; i < 2; ++i)
+                    CHECK(SUCCEEDED(ID3D12Device_CreatePlacedResource(device, pool, i * 65536, &resource,
+                            D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&placed[i])));
+                placed_bindings = FALSE;
+                ID3D12Heap_Release(pool);
+            }
         }
     }
     CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Close(list)));
@@ -432,6 +554,7 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
     }
     else if (enabled)
         CHECK(markers[0] && markers[0] != markers[2] && markers[1] == markers[0]+1 && markers[3] == markers[2]+1);
+    if (binding_requests) binding_history();
     /* A failed execute has no attached signal. Waiters, including those on
      * other fences, must still see removal without another submission. */
     CHECK(ID3D12Device_GetDeviceRemovedReason(device) == S_OK);
@@ -461,6 +584,8 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
     CHECK(faults == (wait_loss ? 1 : 2) && queries == (enabled || operations ? 1 + extra_queue : 0) && !errors);
     CHECK(queried_queues == (enabled || operations ? (extra_queue ? 3 : 1) : 0));
     CHECK(fault_queries == (fault_info ? 2 : 0));
+    for (i = 0; i < 2; ++i)
+        if (placed[i]) ID3D12Resource_Release(placed[i]);
     if (live) ID3D12Resource_Release(live);
     CHECK(ID3D12Device_GetDeviceRemovedReason(device) == DXGI_ERROR_DEVICE_REMOVED);
     CHECK(ID3D12Fence_GetCompletedValue(fence) == UINT64_MAX);
@@ -475,6 +600,7 @@ static int exercise(PFN_vkd3d_create_device create, BOOL enabled)
     ID3D12CommandAllocator_Release(allocator);
     ID3D12CommandQueue_Release(queue);
     ID3D12Device_Release(device);
+    CHECK(!messenger.pfnUserCallback && !errors);
     return 0;
 }
 
@@ -491,7 +617,9 @@ int main(int argc, char **argv)
     grouped = short_group || (argc == 2 && (!strcmp(argv[1], "--group") || !strcmp(argv[1], "--group-evict")));
     evict = argc == 2 && (!strcmp(argv[1], "--evict") || !strcmp(argv[1], "--group-evict"));
     fault_only = argc == 2 && !strcmp(argv[1], "--fault-only");
-    fault_info = fault_only || (argc == 2 && !strcmp(argv[1], "--fault"));
+    no_binding_feature = argc == 2 && !strcmp(argv[1], "--bindings-unsupported");
+    bindings = no_binding_feature || (argc == 2 && !strcmp(argv[1], "--bindings"));
+    fault_info = bindings || fault_only || (argc == 2 && !strcmp(argv[1], "--fault"));
     work = grouped || evict || (fault_info && !fault_only) || (argc == 2 && !strcmp(argv[1], "--work"));
     enabled = wrap || work || (argc == 2 && !strcmp(argv[1], "--enabled"));
     wait_loss = argc == 2 && !strcmp(argv[1], "--wait-loss");

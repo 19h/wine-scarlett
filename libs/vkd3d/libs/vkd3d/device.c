@@ -70,6 +70,7 @@ static const struct vkd3d_optional_extension_info optional_instance_extensions[]
     VK_EXTENSION(KHR_EXTERNAL_MEMORY_CAPABILITIES, KHR_external_memory_capabilities),
     /* EXT extensions */
     VK_DEBUG_EXTENSION(EXT_DEBUG_REPORT, EXT_debug_report),
+    VK_EXTENSION(EXT_DEBUG_UTILS, EXT_debug_utils),
 };
 
 static const char * const required_device_extensions[] =
@@ -120,6 +121,7 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
     VK_EXTENSION(EXT_DEPTH_RANGE_UNRESTRICTED, EXT_depth_range_unrestricted),
     VK_EXTENSION(EXT_DESCRIPTOR_INDEXING, EXT_descriptor_indexing),
     VK_EXTENSION(EXT_DEVICE_FAULT, EXT_device_fault),
+    VK_EXTENSION(EXT_DEVICE_ADDRESS_BINDING_REPORT, EXT_device_address_binding_report),
     VK_EXTENSION(EXT_EXTERNAL_MEMORY_HOST, EXT_external_memory_host),
     VK_EXTENSION(EXT_EXTENDED_DYNAMIC_STATE, EXT_extended_dynamic_state),
     VK_EXTENSION(EXT_FRAGMENT_SHADER_INTERLOCK, EXT_fragment_shader_interlock),
@@ -621,17 +623,207 @@ static uint64_t vkd3d_init_config_flags(void)
 /* TICKSPERSEC from Wine */
 #define VKD3D_DEFAULT_HOST_TICKS_PER_SECOND 10000000
 
+/* A fault address is chosen by the driver, even for an application using
+ * synthetic D3D12 VAs. Keep the driver's live bindings separately from the
+ * recent unbind history so transient allocations cannot evict long-lived
+ * heaps. All indices into the live pool are one-based. */
+struct vkd3d_address_range
+{
+    uint64_t base, size, object;
+    uint64_t bind_ms, unbind_ms;
+    uint64_t resource, heap, allocation, offset, span;
+    uint32_t type, flags;
+};
+
+struct vkd3d_binding_history
+{
+    struct vkd3d_mutex mutex;
+    uint64_t events, lost, unmatched, unbinds;
+    uint64_t annotated, missing;
+    uint32_t count, used, free_head;
+    uint32_t buckets[65536], next[262144];
+    struct vkd3d_address_range live[262144], recent[65536];
+};
+
+static uint32_t *vkd3d_binding_bucket(struct vkd3d_binding_history *history, uint64_t object)
+{
+    uint64_t key = object ^ (object >> 32);
+    return &history->buckets[(key ^ (key >> 16)) % ARRAY_SIZE(history->buckets)];
+}
+
+/* Some drivers report the entire allocation for every resource in it. The
+ * actual binding offset is known after vkBind*Memory succeeds, including
+ * image alignment adjustments and fallback to a dedicated allocation. */
+void vkd3d_annotate_binding(struct vkd3d_instance *instance, const struct d3d12_resource *resource, uint64_t size)
+{
+    struct vkd3d_binding_history *history = instance->binding_history;
+    bool buffer = d3d12_resource_is_buffer(resource);
+    VkObjectType type = buffer ? VK_OBJECT_TYPE_BUFFER : VK_OBJECT_TYPE_IMAGE;
+    uint64_t object = buffer ? (uint64_t)resource->u.vk_buffer : (uint64_t)resource->u.vk_image;
+    uint32_t idx;
+
+    if (!history || !object) return;
+    vkd3d_mutex_lock(&history->mutex);
+    for (idx = *vkd3d_binding_bucket(history, object); idx; idx = history->next[idx - 1])
+    {
+        struct vkd3d_address_range *entry = &history->live[idx - 1];
+
+        if (entry->object != object || entry->type != type || entry->flags || entry->resource) continue;
+        entry->resource = (uintptr_t)resource;
+        entry->heap = (uint64_t)resource->heap->vk_memory;
+        entry->allocation = resource->heap->desc.SizeInBytes;
+        entry->offset = resource->heap_offset;
+        entry->span = size;
+        break;
+    }
+    if (idx) ++history->annotated;
+    else ++history->missing;
+    vkd3d_mutex_unlock(&history->mutex);
+}
+
+static void vkd3d_record_binding(struct vkd3d_binding_history *history,
+        const VkDeviceAddressBindingCallbackDataEXT *binding, const VkDebugUtilsObjectNameInfoEXT *object)
+{
+    struct vkd3d_address_range range = {.base = binding->baseAddress, .size = binding->size,
+            .object = object ? object->objectHandle : 0, .type = object ? object->objectType : VK_OBJECT_TYPE_UNKNOWN,
+            .flags = binding->flags};
+    uint32_t *link = vkd3d_binding_bucket(history, range.object);
+    uint32_t idx;
+    uint64_t now;
+
+    /* Driver callbacks may be concurrent. Never allocate, call Vulkan or
+     * take a device or queue lock from here. Handles are numeric labels. */
+    vkd3d_mutex_lock(&history->mutex);
+    now = GetTickCount64();
+    ++history->events;
+    if (binding->bindingType == VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT)
+    {
+        if (history->free_head)
+        {
+            idx = history->free_head - 1;
+            history->free_head = history->next[idx];
+        }
+        else if (history->used < ARRAY_SIZE(history->live))
+            idx = history->used++;
+        else
+        {
+            ++history->lost;
+            vkd3d_mutex_unlock(&history->mutex);
+            return;
+        }
+
+        range.bind_ms = now;
+        history->live[idx] = range;
+        history->next[idx] = *link;
+        *link = idx + 1;
+        ++history->count;
+    }
+    else
+    {
+        while (*link)
+        {
+            const struct vkd3d_address_range *entry = &history->live[*link - 1];
+
+            idx = *link - 1;
+            if (entry->base == range.base && entry->size == range.size
+                    && entry->type == range.type && entry->object == range.object && entry->flags == range.flags)
+                break;
+            link = &history->next[idx];
+        }
+        if (*link)
+        {
+            idx = *link - 1;
+            range = history->live[idx];
+            history->live[idx].size = 0;
+            *link = history->next[idx];
+            history->next[idx] = history->free_head;
+            history->free_head = idx + 1;
+            --history->count;
+        }
+        else
+            ++history->unmatched;
+
+        range.unbind_ms = now;
+        history->recent[history->unbinds++ % ARRAY_SIZE(history->recent)] = range;
+    }
+    vkd3d_mutex_unlock(&history->mutex);
+}
+
+void vkd3d_report_address_bindings(struct vkd3d_instance *instance, unsigned int report,
+        unsigned int index, const VkDeviceFaultAddressInfoEXT *address)
+{
+    struct vkd3d_binding_history *history = instance->binding_history;
+    uint64_t mask = address->addressPrecision - 1, low = address->reportedAddress & ~mask;
+    uint64_t high = address->reportedAddress | mask, events, lost, unmatched, unbinds;
+    struct vkd3d_address_range hits[2][8];
+    unsigned int counts[2] = {0}, i, j, n, live, outside = 0;
+    uint64_t annotated, missing;
+
+    if (!history || !address->addressPrecision || (mask & address->addressPrecision))
+        return;
+
+    vkd3d_mutex_lock(&history->mutex);
+    events = history->events;
+    live = history->count;
+    lost = history->lost;
+    unmatched = history->unmatched;
+    annotated = history->annotated;
+    missing = history->missing;
+    unbinds = history->unbinds;
+    for (j = 0; j < 2; ++j)
+    {
+        n = j ? min(unbinds, ARRAY_SIZE(history->recent)) : history->used;
+        for (i = 0; i < n; ++i)
+        {
+            const struct vkd3d_address_range *r = j
+                    ? &history->recent[(unbinds - 1 - i) % ARRAY_SIZE(history->recent)] : &history->live[i];
+
+            if (!r->size || r->base > high || (r->base < low && low - r->base >= r->size)) continue;
+            if (r->span && r->size == r->allocation && r->offset <= r->size && r->span <= r->size - r->offset
+                    && (r->offset > high - r->base || (r->base + r->offset < low && low - r->base - r->offset >= r->span)))
+            {
+                ++outside;
+                continue;
+            }
+            if (counts[j] < ARRAY_SIZE(hits[j])) hits[j][counts[j]] = *r;
+            ++counts[j];
+        }
+    }
+    vkd3d_mutex_unlock(&history->mutex);
+
+    ERR("VKFAULT_BINDINGS report=%u index=%u events=%"PRIu64" live=%u unbinds=%"PRIu64
+            " dropped=%"PRIu64" unmatched=%"PRIu64" annotated=%"PRIu64" missing=%"PRIu64
+            " outside=%u live_hits=%u unbound_hits=%u\n", report, index, events, live, unbinds,
+            lost, unmatched, annotated, missing, outside, counts[0], counts[1]);
+    for (j = 0; j < 2; ++j)
+        for (i = 0; i < min(counts[j], ARRAY_SIZE(hits[j])); ++i)
+        {
+            const struct vkd3d_address_range *r = &hits[j][i];
+
+            ERR("VKFAULT_BINDING report=%u index=%u state=%s base=%#"PRIx64" size=%"PRIu64
+                    " type=%u handle=%#"PRIx64" flags=%#x bind_ms=%"PRIu64" unbind_ms=%"PRIu64
+                    " resource=%#"PRIx64" heap=%#"PRIx64" allocation=%"PRIu64" offset=%"PRIu64" span=%"PRIu64"\n",
+                    report, index, j ? "unbound" : "live", r->base, r->size, r->type, r->object,
+                    r->flags, r->bind_ms, r->unbind_ms, r->resource, r->heap, r->allocation, r->offset, r->span);
+        }
+}
+
+static bool vkd3d_report_fault_enabled(void);
+
+static bool vkd3d_report_bindings_enabled(void)
+{
+    const char *option = getenv("VKD3D_REPORT_BINDINGS");
+
+    return option && !strcmp(option, "1") && vkd3d_report_fault_enabled();
+}
+
 /* VKD3D_WATCH_VA=<hex GPU address> (debug): report through VK_EXT_device_address_binding_report every driver
  * binding and unbinding of a GPU address range that contains the address, with the object, so that a recurring
  * MMU fault address (kernel Xid 31) can be tied to the object that lived there. */
 static uint64_t vkd3d_watch_va(void)
 {
-    static uint64_t va = ~(uint64_t)0;
-    const char *e;
-
-    if (va == ~(uint64_t)0)
-        va = (e = getenv("VKD3D_WATCH_VA")) ? strtoull(e, NULL, 16) : 0;
-    return va;
+    const char *e = getenv("VKD3D_WATCH_VA");
+    return e ? strtoull(e, NULL, 16) : 0;
 }
 
 static VkBool32 VKAPI_PTR vkd3d_watch_va_callback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
@@ -641,20 +833,26 @@ static VkBool32 VKAPI_PTR vkd3d_watch_va_callback(VkDebugUtilsMessageSeverityFla
      * cover it ("hit") and their neighbours within 32 MiB ("near"); the first events and every 50000th show that
      * the driver reports at all. */
     static const uint64_t near_span = 32ull << 20;
-    static unsigned int binds;
+    struct vkd3d_instance *instance = user;
+    unsigned int binds;
     const VkDeviceAddressBindingCallbackDataEXT *b;
     const VkBaseInStructure *s;
-    uint64_t va = vkd3d_watch_va(), end;
+    uint64_t va = instance->watch_va;
     const char *what;
 
     for (s = data ? data->pNext : NULL; s; s = s->pNext)
     {
         if (s->sType != VK_STRUCTURE_TYPE_DEVICE_ADDRESS_BINDING_CALLBACK_DATA_EXT) continue;
         b = (const VkDeviceAddressBindingCallbackDataEXT *)s;
-        ++binds;
-        end = b->baseAddress + b->size;
-        if (va >= b->baseAddress && va < end) what = "hit";
-        else if (end + near_span > va && b->baseAddress < va + near_span) what = "near";
+        if (!b->size || (b->bindingType != VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT
+                && b->bindingType != VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT)) continue;
+        if (instance->binding_history)
+            vkd3d_record_binding(instance->binding_history, b, data->objectCount == 1 ? data->pObjects : NULL);
+        if (!va) continue;
+        binds = vkd3d_atomic_increment_u32(&instance->watch_events);
+        if (va >= b->baseAddress && va - b->baseAddress < b->size) what = "hit";
+        else if (va < b->baseAddress ? b->baseAddress - va < near_span
+                : va - b->baseAddress - b->size < near_span) what = "near";
         else if (binds <= 4 || !(binds % 50000)) what = "sample";
         else continue;
         ERR("VA_WATCH %s %s base %#"PRIx64" size %#"PRIx64" flags %#x object type %d handle %#"PRIx64
@@ -774,6 +972,12 @@ static HRESULT vkd3d_instance_init(struct vkd3d_instance *instance,
     }
 
     optional_extensions = vkd3d_find_struct(create_info->next, OPTIONAL_INSTANCE_EXTENSIONS_INFO);
+    instance->watch_va = vkd3d_watch_va();
+    instance->watch_events = 0;
+    instance->binding_history = NULL;
+    instance->binding_messenger = VK_NULL_HANDLE;
+    if (!instance->watch_va && !vkd3d_report_bindings_enabled())
+        instance->vk_info.EXT_debug_utils = false;
 
     instance_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     instance_info.pNext = NULL;
@@ -789,8 +993,6 @@ static HRESULT vkd3d_instance_init(struct vkd3d_instance *instance,
             user_extension_supported, &instance->vk_info);
     instance_info.ppEnabledExtensionNames = extensions;
     vkd3d_free(user_extension_supported);
-    if (vkd3d_watch_va())
-        extensions[instance_info.enabledExtensionCount++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
 
     vr = vk_global_procs->vkCreateInstance(&instance_info, NULL, &vk_instance);
     vkd3d_free(extensions);
@@ -827,21 +1029,23 @@ static HRESULT vkd3d_instance_init(struct vkd3d_instance *instance,
     if (instance->vk_info.EXT_debug_report)
         vkd3d_init_debug_report(instance);
 
-    if (vkd3d_watch_va())
+    if (instance->vk_info.EXT_debug_utils && instance->vk_procs.vkCreateDebugUtilsMessengerEXT
+            && instance->vk_procs.vkDestroyDebugUtilsMessengerEXT)
     {
-        PFN_vkCreateDebugUtilsMessengerEXT create_messenger = (PFN_vkCreateDebugUtilsMessengerEXT)
-                vk_global_procs->vkGetInstanceProcAddr(vk_instance, "vkCreateDebugUtilsMessengerEXT");
         VkDebugUtilsMessengerCreateInfoEXT messenger_info = {VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
-        VkDebugUtilsMessengerEXT messenger; /* lives as long as the instance: a debug aid */
 
-        messenger_info.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT
-                | VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT
-                | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+        if (vkd3d_report_bindings_enabled() && (instance->binding_history =
+                vkd3d_calloc(1, sizeof(*instance->binding_history))))
+            vkd3d_mutex_init(&instance->binding_history->mutex);
+        messenger_info.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT;
         messenger_info.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_DEVICE_ADDRESS_BINDING_BIT_EXT;
         messenger_info.pfnUserCallback = vkd3d_watch_va_callback;
-        vr = create_messenger ? create_messenger(vk_instance, &messenger_info, NULL, &messenger)
-                : VK_ERROR_EXTENSION_NOT_PRESENT;
-        ERR("VA_WATCH %#"PRIx64": address binding messenger vr %d.\n", vkd3d_watch_va(), vr);
+        messenger_info.pUserData = instance;
+        vr = instance->vk_procs.vkCreateDebugUtilsMessengerEXT(vk_instance, &messenger_info,
+                NULL, &instance->binding_messenger);
+        if (vr != VK_SUCCESS) instance->binding_messenger = VK_NULL_HANDLE;
+        if (instance->watch_va || vr != VK_SUCCESS)
+            ERR("VA_WATCH %#"PRIx64": address binding messenger vr %d.\n", instance->watch_va, vr);
     }
 
     return S_OK;
@@ -886,6 +1090,17 @@ static void vkd3d_destroy_instance(struct vkd3d_instance *instance)
 
     if (instance->vk_debug_callback)
         VK_CALL(vkDestroyDebugReportCallbackEXT(vk_instance, instance->vk_debug_callback, NULL));
+    if (instance->binding_messenger)
+        VK_CALL(vkDestroyDebugUtilsMessengerEXT(vk_instance, instance->binding_messenger, NULL));
+    if (instance->binding_history)
+    {
+        if (instance->watch_va)
+            ERR("VA_WATCH events=%"PRIu64" annotated=%"PRIu64" missing=%"PRIu64" dropped=%"PRIu64
+                    " unmatched=%"PRIu64"\n", instance->binding_history->events, instance->binding_history->annotated,
+                    instance->binding_history->missing, instance->binding_history->lost, instance->binding_history->unmatched);
+        vkd3d_mutex_destroy(&instance->binding_history->mutex);
+        vkd3d_free(instance->binding_history);
+    }
 
     VK_CALL(vkDestroyInstance(vk_instance, NULL));
 
@@ -946,6 +1161,7 @@ struct vkd3d_physical_device_info
     VkPhysicalDeviceDepthClipEnableFeaturesEXT depth_clip_features;
     VkPhysicalDeviceDescriptorIndexingFeaturesEXT descriptor_indexing_features;
     VkPhysicalDeviceFaultFeaturesEXT fault_features;
+    VkPhysicalDeviceAddressBindingReportFeaturesEXT binding_features;
     VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT fragment_shader_interlock_features;
     VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR fragment_shader_barycentric_features;
     VkPhysicalDeviceRobustness2FeaturesEXT robustness2_features;
@@ -1011,6 +1227,8 @@ static void vkd3d_chain_physical_device_info_structures(struct vkd3d_physical_de
         vk_prepend_struct(&info->features2, &info->descriptor_indexing_features);
     if (vulkan_info->EXT_device_fault)
         vk_prepend_struct(&info->features2, &info->fault_features);
+    if (vulkan_info->EXT_device_address_binding_report)
+        vk_prepend_struct(&info->features2, &info->binding_features);
     if (vulkan_info->EXT_extended_dynamic_state)
         vk_prepend_struct(&info->features2, &info->extended_dynamic_state_features);
     if (vulkan_info->EXT_fragment_shader_interlock)
@@ -1081,6 +1299,7 @@ static void vkd3d_physical_device_info_init(struct vkd3d_physical_device_info *i
     info->depth_clip_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT;
     info->descriptor_indexing_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES_EXT;
     info->fault_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT;
+    info->binding_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT;
     info->fragment_shader_interlock_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT;
     info->fragment_shader_barycentric_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR;
     info->robustness2_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT;
@@ -1979,9 +2198,15 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
 
     if (!vkd3d_report_fault_enabled())
         vulkan_info->EXT_device_fault = false;
+    if (!device->vkd3d_instance->binding_messenger || (!device->vkd3d_instance->watch_va
+            && (!device->vkd3d_instance->binding_history || !vulkan_info->EXT_device_fault)))
+        vulkan_info->EXT_device_address_binding_report = false;
     vkd3d_physical_device_info_init(physical_device_info, device);
     if (!physical_device_info->fault_features.deviceFault)
         vulkan_info->EXT_device_fault = false;
+    if (!physical_device_info->binding_features.reportAddressBinding
+            || (!device->vkd3d_instance->watch_va && !vulkan_info->EXT_device_fault))
+        vulkan_info->EXT_device_address_binding_report = false;
     physical_device_info->fault_features.deviceFaultVendorBinary = VK_FALSE;
 
     vkd3d_trace_physical_device(physical_device, physical_device_info, vk_procs);
@@ -2782,19 +3007,6 @@ static HRESULT vkd3d_create_vk_device(struct d3d12_device *device,
     device_info.ppEnabledExtensionNames = extensions;
     device_info.pEnabledFeatures = &physical_device_info.features2.features;
     vkd3d_free(user_extension_supported);
-    {
-        /* VKD3D_WATCH_VA: the driver reports address bindings to the instance's messenger */
-        static VkPhysicalDeviceAddressBindingReportFeaturesEXT report;
-
-        if (vkd3d_watch_va())
-        {
-            report.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT;
-            report.pNext = (void *)device_info.pNext;
-            report.reportAddressBinding = VK_TRUE;
-            device_info.pNext = &report;
-            extensions[device_info.enabledExtensionCount++] = VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME;
-        }
-    }
 
     vr = VK_CALL(vkCreateDevice(physical_device, &device_info, NULL, &vk_device));
     vkd3d_free(extensions);
@@ -7480,10 +7692,11 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
     if (device->queue_checkpoints == 2)
         vkd3d_checkpoint_ops_init(device);
     if (vkd3d_report_fault_enabled())
-        ERR("FAULT_READY address=%u proc=%u checkpoint=%u queue=%u work=%u retired=%u\n",
+        ERR("FAULT_READY address=%u proc=%u checkpoint=%u queue=%u work=%u retired=%u bindings=%u\n",
                 device->vk_info.EXT_device_fault, !!device->vk_procs.vkGetDeviceFaultInfoEXT,
                 device->vk_info.NV_device_diagnostic_checkpoints, device->queue_checkpoints,
-                !!device->checkpoint_ops, !!device->gpu_va_allocator.retired);
+                !!device->checkpoint_ops, !!device->gpu_va_allocator.retired,
+                device->vk_info.EXT_device_address_binding_report && !!instance->binding_history);
 
     if ((device->parent = create_info->parent))
         IUnknown_AddRef(device->parent);

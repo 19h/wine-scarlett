@@ -8641,6 +8641,8 @@ static void vkd3d_report_fault_addresses(struct d3d12_device *device, uint32_t r
                 report, i, addresses[i].addressType, (uint64_t)addresses[i].reportedAddress,
                 (uint64_t)addresses[i].addressPrecision);
         vkd3d_report_fault_buffers(&device->gpu_va_allocator, report, i, &addresses[i]);
+        if (device->vk_info.EXT_device_address_binding_report)
+            vkd3d_report_address_bindings(device->vkd3d_instance, report, i, &addresses[i]);
     }
     for (i = 0; i < min(counts.vendorInfoCount, ARRAY_SIZE(vendors)); ++i)
         ERR("VKFAULT_VENDOR report=%u code=%#"PRIx64" data=%#"PRIx64" description=%.*s\n",

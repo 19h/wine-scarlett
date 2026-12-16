@@ -2550,7 +2550,11 @@ static HRESULT vkd3d_allocate_resource_memory(
     heap_desc.Alignment = 0;
     heap_desc.Flags = heap_flags;
     if (SUCCEEDED(hr = d3d12_heap_create(device, &heap_desc, resource, NULL, &resource->heap)))
+    {
         resource->flags |= VKD3D_RESOURCE_DEDICATED_HEAP;
+        if (device->vk_info.EXT_device_address_binding_report)
+            vkd3d_annotate_binding(device->vkd3d_instance, resource, resource->heap->desc.SizeInBytes);
+    }
     return hr;
 }
 
@@ -2670,6 +2674,8 @@ static HRESULT vkd3d_bind_heap_memory(struct d3d12_device *device,
         resource->heap_offset = heap_offset;
         resource->heap_size = requirements.size;
         vkd3d_atomic_increment_u32(&heap->internal_refcount);
+        if (device->vk_info.EXT_device_address_binding_report)
+            vkd3d_annotate_binding(device->vkd3d_instance, resource, requirements.size);
     }
     else
     {

@@ -37,6 +37,31 @@ aliases, images and unregistered allocations are outside this lookup.
 The live registry and retired ring describe the time of the query. A hit
 can reflect address reuse. A resource pointer is only a numerical identifier.
 
+Set `VKD3D_REPORT_BINDINGS=1` alongside `VKD3D_REPORT_FAULT=1` to match
+driver addresses even with synthetic D3D12 VAs. This requires
+`VK_EXT_debug_utils` and `VK_EXT_device_address_binding_report`.
+Check `FAULT_READY bindings=1`. The instance keeps up to 262,144 active
+ranges and the last 65,536 unbinds, using about 29 MiB and a callback per
+driver binding event. Use this for diagnosis and measure its CPU cost.
+Each `VKFAULT_BINDINGS` line reports coverage and hit counts over the
+driver's address precision interval. `dropped` counts live pool overflows
+and `unmatched` counts unbinds without an exact recorded bind.
+`VKFAULT_BINDING` lists up to eight hits per state, including object type,
+handle, range, flags and uptime in milliseconds. Handle zero means the
+event lacked a single object. An unbind with no observed bind has
+`bind_ms=0`. For D3D12 resources, `annotated` and `missing` count successful
+and unsuccessful joins by Vulkan handle at bind time. If the driver reports
+an entire heap, the lookup uses the bound resource offset and Vulkan memory
+requirement size. `outside` counts excluded neighbours. The history covers
+the instance and may include other devices.
+Use timestamps to check reuse. Neither a hit nor an empty result establishes
+which descriptor a shader read.
+The JSON `addresses` section joins each fault with binding coverage, matching
+objects and the separate native registry. With Vulkan validation, handle
+wrapping can prevent resource joins. For this check only, use
+`VK_LAYER_DISABLES=VK_VALIDATION_FEATURE_DISABLE_UNIQUE_HANDLES_EXT`
+and verify the `annotated` and `missing` counts.
+
 `CHECKPOINT_NEAR` records up to three neighbouring commands on each side
 of a tracked operation, or up to four commands at the indicated list edge.
 These records come from the same recording ID. They indicate recorded
@@ -239,8 +264,12 @@ unset XS_CHECKPOINTS
 export VKD3D_REPORT_FAULT=1 VKD3D_QUEUE_CHECKPOINTS=2
 WINE_D3D12_CUDA_INTEROP=probe "$build/wine" queue-checkpoints.exe --fault >fault.log 2>&1
 "$build/wine" queue-checkpoints.exe --fault-only >fault-only.log 2>&1
+export VKD3D_REPORT_BINDINGS=1 WINE_D3D12_CUDA_INTEROP=probe
+"$build/wine" queue-checkpoints.exe --bindings >bindings.log 2>&1
+"$build/wine" queue-checkpoints.exe --bindings-unsupported >unsupported.log 2>&1
 python3 "$src/tools/xs-replay/check-work-checkpoints.py" work.log evict.log \
-    --fault fault.log --fault-only fault-only.log
+    --fault fault.log --fault-only fault-only.log \
+    --bindings bindings.log --bindings-unsupported unsupported.log
 ```
 
 ## Single-sample quad coverage
